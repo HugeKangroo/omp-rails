@@ -1,17 +1,21 @@
 import { randomUUID } from "node:crypto";
 import type { PendingInputClassification } from "../core/types.ts";
+import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { snapshotFromCheckpoint } from "../flow/state.ts";
 import { enrichAuthoritativeFlowPayload, SessionDispatchGuard } from "./flow-delivery.ts";
 import { collectNonTerminalFlowCandidates, decorateFlowDeliveryPayload } from "./hub-helpers.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
 const PURE_PROGRESS_QUERY_RE = /^(?:(?:现在|目前|目前为止|当前|任务|那个|这个)?(?:做到哪(?:儿|里)?了|进度(?:怎么样|如何)?|状态(?:怎么样|如何)?|跑(?:得|的)?怎么样了|好了吗|完了吗|完成(?:了)?吗|还在跑吗|怎么样了)[？?。!！\s]*|(?:status|progress|any\s+update|how(?:'s|\s+is)\s+it\s+going|where\s+are\s+we|done\s+yet)[?.\s!]*)$/i;
-const SEPARATE_ORDER_RE = /(?:保留原单|保留(?:原来的|原本的|之前的|第一(?:个|单))|原单(?:不变|继续|留着)|(?:另|再)(?:做|开|建|起)一(?:个|单|份)|单独(?:再)?(?:做|开|建)|keep\s+(?:the\s+)?(?:original|first|existing)|separate\s+(?:order|task|flow)|in\s+addition,?\s+(?:make|create|start))/i;
+const NEGATED_SEPARATE_RE = /(?:不要|别|不用|不必|无需|不是|并非|勿|don['’]?t|do\s+not|not)\s*(?:再)?(?:保留原|保留(?:原来的|原本的|之前的|第一)|另|再|单独|keep\s+(?:the\s+)?(?:original|first|existing)|separate|open\s+a\s+new)/i;
+const IN_PLACE_REPLACE_RE = /(?:把这(?:一)?单|把原单|原单直接|就地|(?:改|换)(?:成|为)|replace\s+(?:this|the\s+current)\s+(?:order|task|flow))/i;
+const SEPARATE_ORDER_RE = /(?:保留(?:原单|(?:原来的|原本的|之前的|第一(?:个|单))(?:任务|订单|单子?|流程|版本|蓝版|红版)?(?=[，,。；;\s]|$))|原单(?:不变|继续|留着)|(?:另|再)(?:做|开|建|起)一(?:个|单|份)|单独(?:再)?(?:做|开|建)|keep\s+(?:the\s+)?(?:original|first|existing)\s+(?:order|task|flow|one)|separate\s+(?:order|task|flow)|in\s+addition,?\s+(?:make|create|start))/i;
 
 export function classifyBusyUserInput(rawText: string): PendingInputClassification {
   const clean = rawText.trim();
   if (!clean) return "query";
   if (PURE_PROGRESS_QUERY_RE.test(clean)) return "query";
+  if (NEGATED_SEPARATE_RE.test(clean) || IN_PLACE_REPLACE_RE.test(clean)) return "pending";
   if (SEPARATE_ORDER_RE.test(clean)) return "separate_order";
   return "pending";
 }
@@ -177,12 +181,20 @@ export class FlowInputSyncCoordinator {
     }
   }
 
-  onForegroundTurnEnd(sessionId: string): void {
+  onForegroundTurnEnd(sessionId: string, ctx?: any): void {
     const open = this.openInputFlowBySession.get(sessionId);
     if (!open || open.awaitingNextTurn) return;
     this.openInputFlowBySession.delete(sessionId);
     if (!open.ws.store.isClosed()) {
-      try { open.ws.store.resolvePendingFlowInput(open.flowId, { inputId: open.inputId, classification: "query", status: "resolved" }); } catch {}
+      try {
+        open.ws.store.resolvePendingFlowInput(open.flowId, { inputId: open.inputId, classification: "query", status: "resolved" });
+        if (open.ws.store.listOpenPendingFlowInputs(open.flowId).length === 0) {
+          const cp = open.ws.store.getFlowCheckpoint(open.flowId);
+          if (cp?.status === "interrupted" && snapshotFromCheckpoint(cp, open.ws.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX)) {
+            void open.ws.resumeManagedFlow(ctx ?? { cwd: open.ws.cwd, hasUI: false }, Boolean(ctx?.hasUI), undefined, open.ws, open.flowId).catch(() => {});
+          }
+        }
+      } catch {}
     }
   }
 

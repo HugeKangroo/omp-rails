@@ -356,10 +356,10 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
     }
     if (hasTable(db, "flow_pending_inputs")) {
       const resolveId = input.resolvePendingInputId?.trim() || input.sourceMessageId?.trim() || reqId;
-      if (resolveId) {
-        db.query("UPDATE flow_pending_inputs SET status = 'resolved', classification = 'revision', resolved_at = ? WHERE flow_id = ? AND input_id = ? AND status = 'pending'")
-          .run(ts, targetFlowId, resolveId);
-      } else if (scopeChanged || input.steer) {
+      const res = resolveId
+        ? db.query("UPDATE flow_pending_inputs SET status = 'resolved', classification = 'revision', resolved_at = ? WHERE flow_id = ? AND input_id = ? AND status = 'pending'").run(ts, targetFlowId, resolveId)
+        : null;
+      if ((scopeChanged || input.steer) && (!res || res.changes === 0)) {
         db.query("UPDATE flow_pending_inputs SET status = 'resolved', classification = 'revision', resolved_at = ? WHERE flow_id = ? AND status = 'pending'")
           .run(ts, targetFlowId);
       }

@@ -8,7 +8,8 @@ import type { EnhanceStore } from "../core/store.ts";
 import type { FlowRunResult, FlowStepResult, FlowUserSteer, HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
 import {
   appendBoardEntrySafe, applyMandateMachineChecksToRole, buildStaleMandateNodeEvent, finalizeMandateOrBlockState,
-  renderBoardContextForNode, resolveGraphContractTargetNodeId, resolveLiveNodeBrief, waitForPendingInputAdjudication,
+  formatPendingHoldReason, renderBoardContextForNode, resolveGraphContractTargetNodeId, resolveLiveNodeBrief,
+  waitForPendingInputAdjudication,
 } from "./board.ts";
 import {
   applyLivePatchOnState, resolveUpstreamHandoff, runDeterministicGate, snapshotReferencedRoles,
@@ -47,9 +48,11 @@ export async function executeFlowGraph(
         roleSnapshots: snapshotReferencedRoles(effectiveSpec, input.roles), nowIso: nowIso(),
       });
   if (!state.roleSnapshots) state.roleSnapshots = snapshotReferencedRoles(state.spec, input.roles);
+  if (state.initialMandateRev === undefined) state.initialMandateRev = input.initialState ? 1 : input.mandate.rev;
+  if (state.initialGoal === undefined) state.initialGoal = input.initialState ? state.spec.goal : input.mandate.goal;
   const roleOf = (roleId: string): RoleSpec | undefined => state.roleSnapshots?.[roleId] ?? input.roles.get(roleId);
   const isRo = (roleId: string): boolean => isRoleReadOnly(roleOf(roleId));
-  const initialMandateRev = input.mandate.rev, initialGoal = input.mandate.goal;
+  const initialMandateRev = state.initialMandateRev, initialGoal = state.initialGoal;
   const resolveLiveMandate = (): Mandate => {
     const latest = !input.store.isClosed() ? input.store.getMandate(input.mandate.id) : null;
     const eff = latest && latest.rev >= input.mandate.rev ? latest : input.mandate;
@@ -181,16 +184,26 @@ export async function executeFlowGraph(
       return;
     }
     if (env.verdict === "blocked") { pushEvent({ type: "NODE_BLOCKED", nodeId: cmd.nodeId, handoff: env, reason: env.summary }); return; }
+    const hasDownstream = state.spec.nodes.some((n) => n.dependsOn.includes(cmd.nodeId) && state.nodes[n.id]?.status !== "skipped");
+    const holdForPending = (openInputs: readonly { text: string }[]): void => {
+      const rt = state.nodes[cmd.nodeId];
+      if (rt) { rt.lastHandoff = env; rt.status = "ready"; rt.activeStageId = null; }
+      state.lastHandoffId = env.id; state.status = "interrupted"; state.pendingInputHeld = true;
+      state.reason = formatPendingHoldReason(openInputs); state.endedAt = nowIso();
+      input.onStateChange?.(state);
+    };
     if (env.verdict === "rejected") {
-      await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, nodeSignal);
+      const wRej = !hasDownstream ? await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, nodeSignal) : { settled: true, openInputs: [] };
       const staleRej = buildStaleMandateNodeEvent({ state, nodeId: cmd.nodeId, readOnly: isRoleReadOnly(effRole), store: input.store, mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g) });
       if (staleRej) { pushEvent(staleRej); return; }
+      if (!wRej.settled) { holdForPending(wRej.openInputs); return; }
       pushEvent({ type: "NODE_REJECTED", nodeId: cmd.nodeId, handoff: env, ...(env.toTarget && state.nodes[env.toTarget] ? { targetNodeId: env.toTarget } : {}), feedback: env.feedbackForUpstream ?? env.summary });
       return;
     }
-    await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, nodeSignal);
+    const wOk = !hasDownstream ? await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, nodeSignal) : { settled: true, openInputs: [] };
     const staleEv = buildStaleMandateNodeEvent({ state, nodeId: cmd.nodeId, readOnly: isRoleReadOnly(effRole), store: input.store, mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g) });
     if (staleEv) { pushEvent(staleEv); return; }
+    if (!wOk.settled) { holdForPending(wOk.openInputs); return; }
     let commitRef: string | null = (previewUpdated as { commitRef: string; commitSha: string } | null)?.commitRef ?? null;
     const commitSha: string | null = (previewUpdated as { commitRef: string; commitSha: string } | null)?.commitSha ?? null;
     if (cmd.worktreePath && input.worktreeManager) {
@@ -258,16 +271,9 @@ export async function executeFlowGraph(
             const pinnedCommit = cmd.targetCommitSha ?? cmd.targetCommitRef;
             let g: Awaited<ReturnType<typeof runDeterministicGate>>;
             if (pinnedCommit) {
-              if (!input.worktreeManager?.withCommitWorktree) {
-                throw new Error(`Worktree manager unavailable to evaluate candidate ref "${pinnedCommit}" for gate "${cmd.nodeId}".`);
-              }
-              g = await input.worktreeManager.withCommitWorktree(
-                { cwd: input.cwd, flowId: input.flowId, nodeId: cmd.nodeId, commitRef: pinnedCommit },
-                ({ worktreePath, commitSha }) => evalGate(worktreePath, commitSha),
-              );
-            } else {
-              g = await evalGate(cmd.worktreePath ?? input.cwd);
-            }
+              if (!input.worktreeManager?.withCommitWorktree) throw new Error(`Worktree manager unavailable to evaluate candidate ref "${pinnedCommit}" for gate "${cmd.nodeId}".`);
+              g = await input.worktreeManager.withCommitWorktree({ cwd: input.cwd, flowId: input.flowId, nodeId: cmd.nodeId, commitRef: pinnedCommit }, ({ worktreePath, commitSha }) => evalGate(worktreePath, commitSha));
+            } else { g = await evalGate(cmd.worktreePath ?? input.cwd); }
             if (isInternalAbort()) return;
             steps.push({ stepIndex: state.nodeOrder.indexOf(cmd.nodeId), roleId: cmd.nodeId, round: state.nodes[cmd.nodeId]!.repairRound, envelope: g.handoff });
             pushEvent({ type: "GATE_COMPLETED", nodeId: cmd.nodeId, passed: g.passed, evidence: g.evidence, handoff: g.handoff, ...(g.feedback ? { feedback: g.feedback } : {}) });
@@ -276,11 +282,7 @@ export async function executeFlowGraph(
         case "RUN_MERGE_NODE":
           launchAsync(cmd.nodeId, async (_nodeSignal, isInternalAbort) => {
             if (!input.worktreeManager) throw new Error(`Worktree manager unavailable for merge node "${cmd.nodeId}".`);
-            const m = await input.worktreeManager.mergeWorktrees({
-              cwd: input.cwd, flowId: input.flowId, nodeId: cmd.nodeId,
-              sourceRefs: cmd.sourceRefs, landingMode: cmd.config.landingMode ?? "apply",
-              ...(cmd.baseCommitSha ? { baseCommitSha: cmd.baseCommitSha } : {}),
-            });
+            const m = await input.worktreeManager.mergeWorktrees({ cwd: input.cwd, flowId: input.flowId, nodeId: cmd.nodeId, sourceRefs: cmd.sourceRefs, landingMode: cmd.config.landingMode ?? "apply", ...(cmd.baseCommitSha ? { baseCommitSha: cmd.baseCommitSha } : {}) });
             if (isInternalAbort()) return;
             const handoff: HandoffEnvelope = {
               id: `ho-merge-${randomUUID()}`, mandateId: input.mandate.id, mandateRev: input.mandate.rev,
@@ -290,10 +292,7 @@ export async function executeFlowGraph(
               feedbackForUpstream: null, observedUsage: { inputTokens: 0, outputTokens: 0, costUsd: 0 }, createdAt: nowIso(),
             };
             if (!input.store.isClosed()) input.store.saveHandoff(handoff);
-            pushEvent({
-              type: "MERGE_COMPLETED", nodeId: cmd.nodeId, ok: m.ok,
-              mergedRef: m.mergedRef, mergedCommitSha: m.mergedCommitSha, summary: m.summary, conflicts: m.conflicts, handoff,
-            });
+            pushEvent({ type: "MERGE_COMPLETED", nodeId: cmd.nodeId, ok: m.ok, mergedRef: m.mergedRef, mergedCommitSha: m.mergedCommitSha, summary: m.summary, conflicts: m.conflicts, handoff });
           });
           break;
         case "ABORT_NODE":
@@ -376,6 +375,18 @@ export async function executeFlowGraph(
         }
       });
     });
+    if (state.pendingInputHeld) {
+      const liveM = resolveLiveMandate(), openP = !input.store.isClosed() ? input.store.listOpenPendingFlowInputs(input.flowId) : [];
+      const heldNode = state.nodeOrder.map((id) => state.nodes[id]!).find((n) => n.status === "ready" && n.lastHandoff);
+      state.pendingInputHeld = false; state.reason = undefined;
+      if (openP.length === 0 && heldNode?.lastHandoff && heldNode.lastHandoff.mandateRev >= liveM.rev) {
+        heldNode.status = "succeeded"; state.status = "completed"; state.endedAt = nowIso();
+        const doneState = finalizeMandateOrBlockState(state, input.store, input.mandate.id, heldNode.lastHandoff);
+        state = doneState; input.onStateChange?.(state);
+        return { status: state.status === "completed" ? "completed" : "blocked", cwd: input.cwd, steps, finalEnvelope: heldNode.lastHandoff, ...(state.reason ? { reason: state.reason } : {}), finalState: state };
+      }
+      if (heldNode) heldNode.lastRepairFeedback = "Mandate revised while held; supersede prior draft and execute strictly against latest revision.";
+    }
     pushEvent(
       state.status === "draft"
         ? { type: "FLOW_START" }
@@ -392,7 +403,7 @@ export async function executeFlowGraph(
         }
         if (pendingPatches.length > 0) await processPendingPatches();
       }
-      if (isFlowTerminal(state.status) || state.status === "waiting_input") break;
+      if (isFlowTerminal(state.status) || state.status === "waiting_input" || state.status === "interrupted") break;
       if (inFlight.size === 0) break;
       await new Promise<void>((resolve) => { wakeResolve = resolve; });
     }
@@ -408,7 +419,7 @@ export async function executeFlowGraph(
     input.signal?.removeEventListener("abort", onExternalAbort);
     for (const ac of nodeAborts.values()) ac.abort();
     if (inFlight.size > 0) await Promise.allSettled([...inFlight.values()]);
-    if (isFlowTerminal(state.status)) await input.sessionPool?.disposeFlow(input.flowId);
+    if (isFlowTerminal(state.status) || state.pendingInputHeld) await input.sessionPool?.disposeFlow(input.flowId);
   }
 
   const finalEnvelope = (state.lastHandoffId ? input.store.getHandoff(state.lastHandoffId) : null)
@@ -418,7 +429,7 @@ export async function executeFlowGraph(
   const finalized = finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope);
   if (finalized !== state) { state = finalized; input.onStateChange?.(state); }
   const resultStatus: FlowRunResult["status"] =
-    state.status === "completed" || state.status === "waiting_input" || state.status === "rejected_max_rounds" ||
+    state.status === "completed" || state.status === "waiting_input" || state.status === "interrupted" || state.status === "rejected_max_rounds" ||
     state.status === "stagnated" || state.status === "blocked" || state.status === "violation" ||
     state.status === "aborted_by_supervisor" || state.status === "cancelled"
       ? state.status

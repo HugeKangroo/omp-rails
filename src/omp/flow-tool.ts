@@ -1,12 +1,13 @@
 import { canRoleUseCompanionTool } from "../core/policy.ts";
 import { ProjectBusyError } from "../core/store.ts";
 import type { FlowMachineState } from "../core/types.ts";
+import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { evaluateHumanReply } from "../flow/human-policy.ts";
 import { getUnmetResumeDependencies } from "../flow/machine-helpers.ts";
 import { isCheckpointResumable, parseDirectedSteer, snapshotFromCheckpoint } from "../flow/state.ts";
 import { migrateLegacySubStateMachine, resolveLegacyTargetNodeId } from "../flow/workflow.ts";
 import { captureUserTranscriptCursor, enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
-import { waitForFlowSettlement } from "./flow-input-sync.ts";
+import { classifyBusyUserInput, waitForFlowSettlement } from "./flow-input-sync.ts";
 import { applySteerScopeRevision } from "./flow-scope-sync.ts";
 import { buildFlowToolParameters, type SchemaKitLike } from "./flow-schema.ts";
 import { executeStartFlowTool } from "./flow-tool-start.ts";
@@ -187,6 +188,16 @@ export function registerFlowTool(
             const updatedCp = targetWs.store.getFlowCheckpoint(resolvedFlowId);
             if (updatedCp) targetWs.room.syncFromCheckpoint(updatedCp, ctx);
           }
+          const heldPending = liveCp.status === "interrupted" && (
+            Boolean(scopeRev.result?.changed) || Boolean(snapshotFromCheckpoint(liveCp, targetWs.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX))
+          );
+          if (heldPending) {
+            const background = params.wait === true ? false : Boolean(ctx?.hasUI);
+            const resumed = await targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, resolvedFlowId);
+            hub.syncGlobalUi(ctx, originWs);
+            const dec = decorateFlowDeliveryPayload({ ok: true, steerId: appended.steerId, ...scopeMeta, ...(resumed as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) });
+            return toolResult(background ? dec : enrichAuthoritativeFlowPayload(targetWs, dec, { flowId: resolvedFlowId, mandateId: liveCp.mandateId }));
+          }
           if (params.wait === true && liveCp.status === "running") {
             const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, signal });
             return toolResult({ ok: true, steerId: appended.steerId, ...scopeMeta, ...settled });
@@ -258,6 +269,14 @@ export function registerFlowTool(
               error: `Flow "${targetFlowId}" paused awaiting user input. Relay the specialist's questions to the user in plain language and wait for a new explicit user message before calling resume.`,
             }, true);
           }
+          const resumeCursor = waitingNow ? captureUserTranscriptCursor(ctx) : null;
+          if (waitingNow && resumeCursor && resumeCursor.count > 0 && classifyBusyUserInput(resumeCursor.lastUserText) === "query") {
+            return toolResult({
+              started: false, resumed: false, awaitingUserReply: true, queryNotAnswer: true, cwd: targetWs.cwd, flowId: targetFlowId,
+              status: cp?.status ?? "waiting_input", actualUserMessage: resumeCursor.lastUserText,
+              error: `Latest user message (${JSON.stringify(resumeCursor.lastUserText)}) is a progress query, not an answer to the pending question. Report status and wait for the user's explicit answer.`,
+            }, true);
+          }
 
           const msg = asString(params.message);
           const rawNodeId = asString(params.nodeId);
@@ -266,9 +285,10 @@ export function registerFlowTool(
             ? persistedMachine.nodeOrder.filter((id) => persistedMachine!.nodes[id]?.status === "waiting_input")
             : [];
           const hasHumanWaiting = waitingIds.some((id) => persistedMachine?.spec.nodes.find((n) => n.id === id)?.kind === "human");
-          const queuedSteers = !msg && waitingNow && !hasHumanWaiting && cp?.status !== "cancelled" && !targetWs.store.isClosed()
+          const rawQueuedSteers = !msg && waitingNow && cp?.status !== "cancelled" && !targetWs.store.isClosed()
             ? targetWs.store.listFlowSteers(targetFlowId, { unconsumedOnly: true })
             : [];
+          const queuedSteers = hasHumanWaiting ? rawQueuedSteers.filter((s) => Boolean(s.steerId?.startsWith("reply-"))) : rawQueuedSteers;
           const effectiveReplyText = msg ?? (queuedSteers.length > 0 ? queuedSteers.map((s) => s.text).join("\n") : undefined);
           if (waitingNow && !effectiveReplyText) {
             return toolResult({
@@ -327,24 +347,23 @@ export function registerFlowTool(
             }
           }
           let savedReply = false;
-          const resumeCursor = waitingNow ? captureUserTranscriptCursor(ctx) : null;
           const consumedKey = resumeCursor && resumeCursor.count > 0 ? resumeCursor.lastUserTurnKey : null;
+          const replySteerIds: string[] = queuedSteers.map((s) => s.steerId).filter((s): s is string => Boolean(s));
           if (msg) {
             const { text: steerText, targetRole } = parseDirectedSteer(msg);
             const effTargetRole = reqNodeId ?? targetRole ?? null;
+            const replySteerId = `reply-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
             if (!targetWs.store.isClosed() && cp) {
-              targetWs.store.commitWaitingResumeReply(targetFlowId, {
-                steer: { text: steerText, targetRole: effTargetRole },
-                ...(consumedKey ? { consumedTurnKey: consumedKey } : {}),
+              const saved = targetWs.store.commitWaitingResumeReply(targetFlowId, {
+                steer: { steerId: replySteerId, text: steerText, targetRole: effTargetRole },
               });
+              if (saved.steer?.steerId) replySteerIds.push(saved.steer.steerId);
               const refreshed = targetWs.store.getFlowCheckpoint(targetFlowId);
               if (refreshed) targetWs.room.syncFromCheckpoint(refreshed, ctx);
             } else {
               await targetWs.room.postUserSteer(msg, ctx);
             }
             savedReply = true;
-          } else if (waitingNow && consumedKey && !targetWs.store.isClosed() && cp) {
-            targetWs.store.commitWaitingResumeReply(targetFlowId, { consumedTurnKey: consumedKey });
           }
 
           if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId !== targetFlowId) {
@@ -360,7 +379,12 @@ export function registerFlowTool(
             const background = params.wait === true ? false : Boolean(ctx?.hasUI);
             const res = await targetWs.resumeManagedFlow(
               ctx, background, background ? undefined : signal, originWs, targetFlowId,
-              { ...(reqNodeId ? { targetNodeId: reqNodeId } : {}), ...(effectiveReplyText ? { replyText: effectiveReplyText } : {}) },
+              {
+                ...(reqNodeId ? { targetNodeId: reqNodeId } : {}),
+                ...(effectiveReplyText ? { replyText: effectiveReplyText } : {}),
+                ...(waitingNow && consumedKey ? { waitingConsumedTurnKey: consumedKey } : {}),
+                ...(hasHumanWaiting && replySteerIds.length > 0 ? { consumedReplySteerIds: replySteerIds } : {}),
+              },
             );
             hub.syncGlobalUi(ctx, originWs);
             const dec = decorateFlowDeliveryPayload({ ...(res as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) });

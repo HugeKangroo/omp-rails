@@ -141,6 +141,7 @@ export interface FlowMachineState {
   nextStageSeq: number; boardSeq: number; initialHandoffId: string | null; lastHandoffId: string | null;
   mergedRef: string | null; mergedCommitSha?: string | null; reason?: string;
   roleSnapshots?: Record<string, RoleSpec>;
+  initialMandateRev?: number; initialGoal?: string; pendingInputHeld?: boolean;
   startedAt: string | null; endedAt: string | null;
 }
 

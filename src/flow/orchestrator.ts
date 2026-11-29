@@ -10,8 +10,8 @@ import type {
 } from "../core/types.ts";
 import { renderConditioningBlock } from "../roles/conditioning.ts";
 import {
-  applyMandateMachineChecksToRole, evaluateMandateCompletionGuard, resolveLinearContractTargetIndex,
-  waitForPendingInputAdjudication,
+  applyMandateMachineChecksToRole, evaluateMandateCompletionGuard, formatPendingHoldReason,
+  resolveLinearContractTargetIndex, waitForPendingInputAdjudication,
 } from "./board.ts";
 import type { ActiveStageControls, FlowObserver } from "./state.ts";
 
@@ -222,7 +222,7 @@ export interface ExecuteRoleFlowInput {
   cwd: string; store: EnhanceStore; roles: readonly RoleSpec[]; mandate: Mandate;
   flowId?: string | null; initialHandoff?: HandoffEnvelope | null; userSteers?: readonly FlowUserSteer[];
   runner: RoleSessionRunner; maxRepairRounds?: number; startIndex?: number; initialRepairRound?: number;
-  initialStageSeq?: number; initialLastRejectionSig?: string | null;
+  initialStageSeq?: number; initialLastRejectionSig?: string | null; pendingInputHeld?: boolean;
   supervisor?: RoleSupervisorConfig; observer?: FlowObserver; signal?: AbortSignal;
 }
 
@@ -231,13 +231,28 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
   const maxRepairRounds = input.maxRepairRounds ?? 2, steps: FlowStepResult[] = [];
   const isPureReadOnlyAuditFlow = input.roles.every((r) => isRoleReadOnly(r));
   const repairTargetIdx = resolveRepairTargetIndex(input.roles), repairTargetRoleId = input.roles[repairTargetIdx]!.id;
-  const contractTargetIdx = resolveLinearContractTargetIndex(input.roles), initialMandateRev = input.mandate.rev;
+  const contractTargetIdx = resolveLinearContractTargetIndex(input.roles);
+  const initialMandateRev = input.initialStageSeq || input.pendingInputHeld ? 1 : input.mandate.rev;
   let repairRound = input.initialRepairRound ?? 0, lastRejectionSig: string | null = input.initialLastRejectionSig ?? null;
   let upstream = input.initialHandoff ?? null;
-  let currentMandate = input.mandate;
+  let currentMandate = (!input.store.isClosed() ? input.store.getMandate(input.mandate.id) : null) ?? input.mandate;
   let scopeRevisionFeedback: string | undefined;
   let preemptCount = 0;
   let idx = Math.max(0, Math.min(input.startIndex ?? 0, input.roles.length - 1)), seq = input.initialStageSeq ?? 0;
+
+  if (input.pendingInputHeld && upstream) {
+    const openPending = input.flowId && !input.store.isClosed() ? input.store.listOpenPendingFlowInputs(input.flowId) : [];
+    if (openPending.length === 0 && upstream.mandateRev >= currentMandate.rev) {
+      input.store.completeMandate(input.mandate.id, upstream.mandateRev);
+      return { status: "completed", cwd: input.cwd, steps, finalEnvelope: upstream };
+    }
+    if (currentMandate.rev > upstream.mandateRev) {
+      idx = repairTargetIdx;
+      scopeRevisionFeedback = evaluateMandateCompletionGuard(input.store, input.mandate.id, upstream).ok
+        ? "Mandate was revised while awaiting user input; execute strictly against the latest mandate revision."
+        : (evaluateMandateCompletionGuard(input.store, input.mandate.id, upstream) as { ok: false; feedback: string }).feedback;
+    }
+  }
 
   while (idx < input.roles.length) {
     const latestMandate = !input.store.isClosed() ? input.store.getMandate(input.mandate.id) : null;
@@ -297,7 +312,7 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
     if (env.verdict === "blocked") return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: env.summary };
     if (env.verdict === "rejected") {
       if (isPureReadOnlyAuditFlow && idx === input.roles.length - 1) {
-        await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, input.signal);
+        const waitRes = await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, input.signal);
         const guard = evaluateMandateCompletionGuard(input.store, input.mandate.id, env);
         if (!guard.ok) {
           currentMandate = guard.latestMandate;
@@ -307,6 +322,10 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
             continue;
           }
           return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: guard.feedback };
+        }
+        if (!waitRes.settled) {
+          input.observer?.onProgress?.({ currentIndex: idx, repairRound, lastHandoffId: env.id, lastRejectionSig, nextStageSeq: seq });
+          return { status: "interrupted", cwd: input.cwd, steps, finalEnvelope: env, reason: formatPendingHoldReason(waitRes.openInputs) };
         }
         input.observer?.onProgress?.({ currentIndex: idx + 1, repairRound, lastHandoffId: env.id, lastRejectionSig, nextStageSeq: seq });
         const done = input.store.completeMandate(input.mandate.id, env.mandateRev);
@@ -330,7 +349,7 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
       continue;
     }
     if (idx === input.roles.length - 1) {
-      await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, input.signal);
+      const waitRes = await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, input.signal);
       const guard = evaluateMandateCompletionGuard(input.store, input.mandate.id, env);
       if (!guard.ok) {
         input.observer?.onMandateSynced?.(guard.latestMandate.goal);
@@ -340,6 +359,10 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
           continue;
         }
         return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: guard.feedback };
+      }
+      if (!waitRes.settled) {
+        input.observer?.onProgress?.({ currentIndex: idx, repairRound, lastHandoffId: env.id, lastRejectionSig, nextStageSeq: seq });
+        return { status: "interrupted", cwd: input.cwd, steps, finalEnvelope: env, reason: formatPendingHoldReason(waitRes.openInputs) };
       }
     }
     upstream = env; idx += 1;

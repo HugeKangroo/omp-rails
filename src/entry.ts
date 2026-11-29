@@ -109,7 +109,7 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       hub.setForegroundTurnActive(false);
       const ws = hub.getWorkspace(ctx);
       const sid = sessionKey(ctx);
-      hub.inputSync.onForegroundTurnEnd(sid);
+      hub.inputSync.onForegroundTurnEnd(sid, ctx);
       if (ws.getActiveRole(ctx)) {
         const tracker = ws.trackers.get(sid);
         if (turnFailedOrAborted(event)) tracker.markTurnFailed();

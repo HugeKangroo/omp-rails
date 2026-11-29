@@ -141,8 +141,10 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       lastReportedKeys.set(dedupKey, r.settlementKey);
       pendingWakeups.delete(dedupKey);
       pendingWakeups.delete(`${r.recipientSessionId}::${r.flowId}`);
-      if (r.flowStatus === "waiting_input" && cursor) waitingWakeupUserCounts.set(r.flowId, cursor.count);
-      else if (r.flowStatus && r.flowStatus !== "waiting_input") waitingWakeupUserCounts.delete(r.flowId);
+      if (r.flowStatus === "waiting_input" && cursor && !waitingWakeupUserCounts.has(r.flowId)) {
+        const w = hub.findWorkspaceByFlowId(r.flowId, ctx), cp = w && !w.store.isClosed() ? w.store.getFlowCheckpoint(r.flowId) : null;
+        waitingWakeupUserCounts.set(r.flowId, cp?.waitingUserMsgCount ?? cursor.count);
+      } else if (r.flowStatus && r.flowStatus !== "waiting_input") waitingWakeupUserCounts.delete(r.flowId);
     },
   });
 
@@ -358,14 +360,15 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     isSelfResumeBlockedDuringWakeup(flowId, ctx): boolean {
       const cursor = captureUserTranscriptCursor(ctx);
       if (cursor === null) return false;
-      const recorded = waitingWakeupUserCounts.get(flowId);
-      if (recorded !== undefined && cursor.count <= recorded) return true;
       const ws = hub.findWorkspaceByFlowId(flowId, ctx);
       const cp = ws && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
       if (cp) {
         if (cp.waitingUserMsgCount != null && cursor.count <= cp.waitingUserMsgCount) return true;
         if (cp.waitingLastUserTurnKey && cursor.lastUserTurnKey === cp.waitingLastUserTurnKey) return true;
         if (cp.waitingConsumedTurnKey && cursor.lastUserTurnKey === cp.waitingConsumedTurnKey) return true;
+      } else {
+        const recorded = waitingWakeupUserCounts.get(flowId);
+        if (recorded !== undefined && cursor.count <= recorded) return true;
       }
       waitingWakeupUserCounts.delete(flowId);
       return false;
@@ -425,8 +428,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       const runningFlows = summaries.filter((s) => s.status === "running"), waitingFlows = summaries.filter((s) => s.status === "waiting_input");
       const runningJobs = hub.getAllRunningJobs();
       if (!role && runningFlows.length === 0 && waitingFlows.length === 0 && runningJobs.length === 0) {
-        try { ctx?.ui?.setStatus?.("omp-enhance", undefined); } catch {}
-        try { ctx?.ui?.setWidget?.("omp-enhance-flow", undefined); } catch {}
+        try { ctx?.ui?.setStatus?.("omp-enhance", undefined); ctx?.ui?.setWidget?.("omp-enhance-flow", undefined); } catch {}
         return;
       }
       if (!fgWs.settings.showStatusBar) { try { ctx?.ui?.setStatus?.("omp-enhance", undefined); } catch {} return; }
@@ -438,10 +440,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     },
     disposeAll(): void {
       clearWakeupTimer(); pendingWakeups.clear(); foregroundTurnActive = false; inputSync.disposeAll();
-      for (const ws of workspaces.values()) {
-        try { ws.room.dispose(); } catch {} try { ws.store.close(); } catch {}
-        ws.trackers.clear(); ws.baselines.clear();
-      }
+      for (const ws of workspaces.values()) { try { ws.room.dispose(); } catch {} try { ws.store.close(); } catch {} ws.trackers.clear(); ws.baselines.clear(); }
       workspaces.clear(); hydratedRoots.clear();
     },
   };

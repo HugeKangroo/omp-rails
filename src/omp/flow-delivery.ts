@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { computeSettlementKey, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
 import type { FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
+import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { aggregatePendingVerification } from "../flow/handoff.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
 import { collectWaitingNodes, formatFlowEventReport, toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
@@ -159,6 +160,7 @@ export function buildRevisionContextLine(ws: ManagedWorkspace, mandate: Mandate)
 export interface UserTranscriptCursor {
   count: number;
   lastUserTurnKey: string;
+  lastUserText: string;
 }
 
 function extractEntryText(msg: any): string {
@@ -212,12 +214,13 @@ export function captureUserTranscriptCursor(ctx: any): UserTranscriptCursor | nu
       const m = e?.type === "message" ? e.message : e;
       if (m?.role === "user") { count += 1; lastEntry = e; lastMsg = m; }
     }
-    if (count === 0) return { count: 0, lastUserTurnKey: "empty:0" };
+    if (count === 0) return { count: 0, lastUserTurnKey: "empty:0", lastUserText: "" };
+    const lastUserText = extractEntryText(lastMsg);
     const digest = createHash("sha256")
-      .update(JSON.stringify({ id: typeof lastEntry?.id === "string" ? lastEntry.id : null, text: extractEntryText(lastMsg) }))
+      .update(JSON.stringify({ id: typeof lastEntry?.id === "string" ? lastEntry.id : null, text: lastUserText }))
       .digest("hex")
       .slice(0, 16);
-    return { count, lastUserTurnKey: `u:${count}:${digest}` };
+    return { count, lastUserTurnKey: `u:${count}:${digest}`, lastUserText };
   } catch { return null; }
 }
 
@@ -243,7 +246,8 @@ export function buildAtomicSettlementSeed(input: {
   error?: unknown;
 }): SettlementOutboxSeed | undefined {
   const status = input.error ? "failed" : (input.result?.status ?? input.snap.status);
-  if (status === "cancelled" || status === "running" || status === "idle") return undefined;
+  const isPendingHold = status === "interrupted" && Boolean((input.result?.reason ?? input.snap.reason)?.startsWith(PENDING_INPUT_HOLD_PREFIX));
+  if (status === "cancelled" || status === "running" || status === "idle" || isPendingHold) return undefined;
   const settlementKey = computeSettlementKey(input.snap) ?? `${input.flowId}:${status}:${input.snap.stages.length}`;
   const reportText = formatFlowEventReport({
     targetWs: input.targetWs, originWs: input.originWs, ctx: input.ctx, flowId: input.flowId,
@@ -292,7 +296,7 @@ export function settleManagedFlowOutcome(input: {
   };
   if (result) ws.room.finishFlow(result, ctx, makeSeed);
   else ws.room.failFlow(error, ctx, makeSeed);
-  if (result?.status === "cancelled") return;
+  if (result?.status === "cancelled" || (result?.status === "interrupted" && result.reason?.startsWith(PENDING_INPUT_HOLD_PREFIX))) return;
   if (isBackground) {
     onBackgroundFlowSettled?.({
       targetWs: ws, originWs, ctx, flowId, mandate: settledMandate, roleChain,

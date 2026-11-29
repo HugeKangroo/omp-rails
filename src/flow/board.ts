@@ -101,6 +101,11 @@ export type MandateCompletionGuardResult =
   | { ok: true; latestMandate: Mandate | null }
   | { ok: false; staleRev: number; latestMandate: Mandate; feedback: string };
 
+export const PENDING_INPUT_HOLD_PREFIX = "Holding settlement pending user input adjudication";
+
+export const formatPendingHoldReason = (openInputs: readonly { text: string }[]): string =>
+  `${PENDING_INPUT_HOLD_PREFIX}: ${openInputs.map((p) => JSON.stringify(p.text)).join("; ")}`;
+
 export async function waitForPendingInputAdjudication(
   store: EnhanceStore,
   flowId: string | null | undefined,
@@ -108,17 +113,23 @@ export async function waitForPendingInputAdjudication(
   currentRev: number,
   signal?: AbortSignal,
   maxWaitMs = 5_000,
-): Promise<void> {
-  if (!flowId || store.isClosed()) return;
-  if (store.listOpenPendingFlowInputs(flowId).length === 0) return;
+): Promise<{ settled: boolean; openInputs: Array<{ inputId: string; text: string }> }> {
+  if (!flowId || store.isClosed()) return { settled: true, openInputs: [] };
+  let open = store.listOpenPendingFlowInputs(flowId);
+  if (open.length === 0) return { settled: true, openInputs: [] };
   const deadline = Date.now() + maxWaitMs;
   while (Date.now() < deadline) {
-    if (signal?.aborted || store.isClosed()) return;
+    if (signal?.aborted || store.isClosed()) break;
     const latest = store.getMandate(mandateId);
-    if (latest && latest.rev > currentRev) return;
-    if (store.listOpenPendingFlowInputs(flowId).length === 0) return;
+    if (latest && latest.rev > currentRev) return { settled: true, openInputs: [] };
+    open = store.listOpenPendingFlowInputs(flowId);
+    if (open.length === 0) return { settled: true, openInputs: [] };
     await new Promise((r) => setTimeout(r, 50));
   }
+  const latest = !store.isClosed() ? store.getMandate(mandateId) : null;
+  if (latest && latest.rev > currentRev) return { settled: true, openInputs: [] };
+  open = !store.isClosed() ? store.listOpenPendingFlowInputs(flowId) : [];
+  return { settled: open.length === 0, openInputs: open.map((p) => ({ inputId: p.inputId, text: p.text })) };
 }
 
 export function evaluateMandateCompletionGuard(

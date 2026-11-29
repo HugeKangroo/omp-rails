@@ -304,6 +304,7 @@ export function serializeFlowSnapshotJson(snap: FlowRoomSnapshot): string {
 export function mapFlowRunStatusToRoomStatus(status: string): FlowRoomStatus {
   if (status === "completed") return "completed";
   if (status === "waiting_input") return "waiting_input";
+  if (status === "interrupted") return "interrupted";
   if (status === "cancelled") return "cancelled";
   if (status === "violation") return "violation";
   if (status === "blocked" || status === "rejected_max_rounds" || status === "stagnated") return "blocked";

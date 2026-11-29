@@ -182,16 +182,17 @@ export function enqueueSettlementOutboxTx(
 
 export function applyWaitingGuardTx(db: Database, flowId: string, guard: WaitingGuardPatch): void {
   if (!hasTable(db, "flow_runs") || !hasCol(db, "flow_runs", "waiting_question_key")) return;
+  const cur = db.query("SELECT waiting_question_key FROM flow_runs WHERE flow_id = ?").get(flowId) as { waiting_question_key?: string | null } | null;
+  const isNewQuestion = Boolean(guard.waitingQuestionKey && guard.waitingQuestionKey !== (cur?.waiting_question_key ?? null));
+  if (isNewQuestion) {
+    db.query(
+      "UPDATE flow_runs SET waiting_question_key = ?, waiting_user_msg_count = ?, waiting_last_user_turn_key = ?, waiting_consumed_turn_key = NULL WHERE flow_id = ?",
+    ).run(guard.waitingQuestionKey!, guard.waitingUserMsgCount ?? null, guard.waitingLastUserTurnKey ?? null, flowId);
+    return;
+  }
   db.query(
-    "UPDATE flow_runs SET waiting_question_key = COALESCE(?, waiting_question_key), waiting_user_msg_count = CASE WHEN ? IS NULL THEN waiting_user_msg_count WHEN waiting_user_msg_count IS NULL OR ? > waiting_user_msg_count THEN ? ELSE waiting_user_msg_count END, waiting_last_user_turn_key = COALESCE(?, waiting_last_user_turn_key) WHERE flow_id = ?",
-  ).run(
-    guard.waitingQuestionKey ?? null,
-    guard.waitingUserMsgCount ?? null,
-    guard.waitingUserMsgCount ?? null,
-    guard.waitingUserMsgCount ?? null,
-    guard.waitingLastUserTurnKey ?? null,
-    flowId,
-  );
+    "UPDATE flow_runs SET waiting_question_key = COALESCE(waiting_question_key, ?), waiting_user_msg_count = COALESCE(waiting_user_msg_count, ?), waiting_last_user_turn_key = COALESCE(waiting_last_user_turn_key, ?) WHERE flow_id = ?",
+  ).run(guard.waitingQuestionKey ?? null, guard.waitingUserMsgCount ?? null, guard.waitingLastUserTurnKey ?? null, flowId);
 }
 
 export function claimUndeliveredOutboxTx(
@@ -339,7 +340,7 @@ export function commitWaitingResumeReplyTx(
   if (input.steer) {
     savedSteer = runAppendFlowSteerTx(db, input.flowId, input.steer, input.ts, { allowCancelledResume: true });
   }
-  if (hasCol(db, "flow_runs", "waiting_consumed_turn_key")) {
+  if (input.consumedTurnKey !== undefined && hasCol(db, "flow_runs", "waiting_consumed_turn_key")) {
     db.query(
       "UPDATE flow_runs SET waiting_consumed_turn_key = COALESCE(?, waiting_consumed_turn_key), cancelled_from_status = NULL, updated_at = ? WHERE flow_id = ?",
     ).run(input.consumedTurnKey ?? null, input.ts, input.flowId);
