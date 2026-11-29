@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { computeSettlementKey, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
 import type { FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
@@ -51,53 +51,20 @@ export function collectAllWorkspaceFlowSummaries(workspaces: Iterable<ManagedWor
   return out.sort((a, b) => (FLOW_PRIORITY_ORDER[a.status] ?? 9) - (FLOW_PRIORITY_ORDER[b.status] ?? 9));
 }
 
-export interface AuthoritativeRevisionSummary {
-  rev: number;
-  goal: string;
-  changedFields: string[];
-  sourceSessionId?: string | null;
-  createdAt: string;
-}
-
-export interface SessionDispatchRecord {
-  sessionId: string;
-  userTurnKey: string;
-  cwd: string;
-  flowId: string;
-  mandateId: string;
-  initialMandateRev: number;
-  initialGoal: string;
-  createdAt: string;
-}
+export interface AuthoritativeRevisionSummary { rev: number; goal: string; changedFields: string[]; sourceSessionId?: string | null; createdAt: string; }
+export interface SessionDispatchRecord { sessionId: string; userTurnKey: string; cwd: string; flowId: string; mandateId: string; initialMandateRev: number; initialGoal: string; createdAt: string; }
 
 export function extractDeliveredArtifactPaths(
-  envelopes: readonly (HandoffEnvelope | null | undefined)[],
-  inheritedChecks?: readonly import("../core/types.ts").VerificationCheckItem[],
-): string[] {
-  const agg = aggregatePendingVerification(envelopes, { inheritedChecks });
-  return agg.sourceArtifacts.map((a) => a.path);
-}
+  envelopes: readonly (HandoffEnvelope | null | undefined)[], inheritedChecks?: readonly import("../core/types.ts").VerificationCheckItem[],
+): string[] { return aggregatePendingVerification(envelopes, { inheritedChecks }).sourceArtifacts.map((a) => a.path); }
 
 export function compactRevisionHistory(revs: readonly MandateRevisionRecord[]): AuthoritativeRevisionSummary[] {
-  return revs.map((r) => ({
-    rev: r.rev,
-    goal: r.goal,
-    changedFields: r.changedFields,
-    ...(r.sourceSessionId ? { sourceSessionId: r.sourceSessionId } : {}),
-    createdAt: r.createdAt,
-  }));
+  return revs.map((r) => ({ rev: r.rev, goal: r.goal, changedFields: r.changedFields, ...(r.sourceSessionId ? { sourceSessionId: r.sourceSessionId } : {}), createdAt: r.createdAt }));
 }
 
 export function enrichAuthoritativeFlowPayload<T extends object>(
-  ws: ManagedWorkspace,
-  payload: T,
-  opts?: {
-    flowId?: string | null;
-    mandateId?: string | null;
-    initialMandateRev?: number;
-    initialGoal?: string;
-    extraEnvelopes?: readonly (HandoffEnvelope | null | undefined)[];
-  },
+  ws: ManagedWorkspace, payload: T,
+  opts?: { flowId?: string | null; mandateId?: string | null; initialMandateRev?: number; initialGoal?: string; extraEnvelopes?: readonly (HandoffEnvelope | null | undefined)[] },
 ): T & Record<string, unknown> {
   const rec = payload as Record<string, unknown>;
   const flowId = (opts?.flowId ?? (typeof rec.flowId === "string" ? rec.flowId : undefined) ?? ws.room.getSnapshot().flowId) || undefined;
@@ -108,48 +75,32 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const rev1 = revisions.find((r) => r.rev === 1);
   const effectiveInitialRev = opts?.initialMandateRev ?? (revisions.length > 0 ? revisions[0]!.rev : mandate?.rev);
   const revisedInFlight = Boolean(mandate && effectiveInitialRev !== undefined && mandate.rev > effectiveInitialRev);
-
-  const fromSteps = Array.isArray(rec.steps)
-    ? (rec.steps as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope)
-    : [];
-  const fromStages = Array.isArray(rec.stages)
-    ? (rec.stages as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope)
-    : [];
+  const fromSteps = Array.isArray(rec.steps) ? (rec.steps as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope) : [];
+  const fromStages = Array.isArray(rec.stages) ? (rec.stages as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope) : [];
   const cpSnap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : null;
   const fromCpStages = cpSnap ? cpSnap.stages.map((s) => s.envelope) : [];
-  const finalEnv = (rec.finalEnvelope as HandoffEnvelope | null | undefined)
-    ?? (cp?.lastHandoffId && !ws.store.isClosed() ? ws.store.getHandoff(cp.lastHandoffId) : null);
+  const finalEnv = (rec.finalEnvelope as HandoffEnvelope | null | undefined) ?? (cp?.lastHandoffId && !ws.store.isClosed() ? ws.store.getHandoff(cp.lastHandoffId) : null);
   const allEnvs = [...(opts?.extraEnvelopes ?? []), ...fromCpStages, ...fromSteps, ...fromStages, finalEnv].filter(Boolean) as HandoffEnvelope[];
-  const seenEnv = new Set<string>();
-  const uniqEnvs = allEnvs.filter((e) => (seenEnv.has(e.id) ? false : (seenEnv.add(e.id), true)));
+  const seenEnv = new Set<string>(), uniqEnvs = allEnvs.filter((e) => (seenEnv.has(e.id) ? false : (seenEnv.add(e.id), true)));
   const curRevEnvs = mandate && mandate.rev > 1 ? uniqEnvs.filter((e) => e.mandateRev === mandate.rev) : uniqEnvs;
   const activeEnvs = curRevEnvs.length > 0 ? curRevEnvs : uniqEnvs;
   const negatedSet = new Set(mandate ? extractAcceptanceFileRefs(mandate.acceptance).negated.map((p) => p.toLowerCase()) : []);
   const deliveredArtifacts = extractDeliveredArtifactPaths(activeEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !negatedSet.has(p.toLowerCase()));
   const historicalArtifacts = extractDeliveredArtifactPaths(uniqEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !deliveredArtifacts.includes(p));
-
-  const supersededGoal = revisedInFlight ? (opts?.initialGoal ?? rev1?.goal) : undefined;
-  const lastRevRec = revisions.at(-1);
+  const supersededGoal = revisedInFlight ? (opts?.initialGoal ?? rev1?.goal) : undefined, lastRevRec = revisions.at(-1);
   const revisionNotice = revisedInFlight && mandate
     ? `AUTHORITATIVE USER REVISION: The user formally revised Flow "${flowId ?? "current"}" in-flight from rev ${effectiveInitialRev} to rev ${mandate.rev}${lastRevRec?.sourceSessionId ? ` (via session ${lastRevRec.sourceSessionId})` : ""}. Authoritative goal is now "${mandate.goal}"${supersededGoal ? ` (superseding "${supersededGoal}")` : ""}. Treat this rev-${mandate.rev} result as the user's latest approved delivery and report it directly — do NOT treat it as an error and do NOT re-dispatch rev ${effectiveInitialRev}.`
     : undefined;
-
+  const preservedFindings = rec.status === "violation" && flowId && !ws.store.isClosed()
+    ? ws.store.listFlowBoardEvents(flowId).filter((e) => e.kind === "finding").map((e) => e.text.trim()).filter(Boolean) : [];
   return {
-    ...payload,
-    ...(flowId ? { flowId } : {}),
-    ...(mandateId ? { mandateId } : {}),
+    ...payload, ...(flowId ? { flowId } : {}), ...(mandateId ? { mandateId } : {}),
     ...(mandate ? { mandateRev: mandate.rev, goal: mandate.goal, constraints: mandate.constraints, acceptance: mandate.acceptance } : {}),
     ...(effectiveInitialRev !== undefined ? { initialMandateRev: effectiveInitialRev } : {}),
     ...(deliveredArtifacts.length > 0 ? { deliveredArtifacts } : {}),
     ...(historicalArtifacts.length > 0 ? { historicalArtifacts } : {}),
-    ...(revisedInFlight
-      ? {
-          revisedInFlight: true,
-          ...(supersededGoal ? { supersededGoal } : {}),
-          ...(revisions.length > 1 ? { revisions: compactRevisionHistory(revisions) } : {}),
-          ...(revisionNotice ? { revisionNotice } : {}),
-        }
-      : {}),
+    ...(preservedFindings.length > 0 ? { preservedFindings } : {}),
+    ...(revisedInFlight ? { revisedInFlight: true, ...(supersededGoal ? { supersededGoal } : {}), ...(revisions.length > 1 ? { revisions: compactRevisionHistory(revisions) } : {}), ...(revisionNotice ? { revisionNotice } : {}) } : {}),
   };
 }
 
@@ -230,87 +181,77 @@ export function captureUserTranscriptCursor(ctx: any): UserTranscriptCursor | nu
   } catch { return null; }
 }
 
-export function computeWaitingQuestionKey(snap: FlowRoomSnapshot, reason?: string): string {
+export function collectWaitingCandidateDigests(ws: ManagedWorkspace, mandateId: string, lastHandoffId?: string | null): Array<{ path: string; sha256: string }> {
+  if (ws.store.isClosed()) return [];
+  const env = lastHandoffId ? ws.store.getHandoff(lastHandoffId) : null;
+  const arts = env?.artifacts.length ? env.artifacts : ws.store.listArtifacts(mandateId);
+  const byPath = new Map<string, string>();
+  for (const a of arts) {
+    let digest = a.sha256;
+    try {
+      const abs = path.resolve(ws.cwd, a.path);
+      if (existsSync(abs)) {
+        const st = statSync(abs);
+        if (st.isFile()) digest = st.size <= 8 * 1024 * 1024 ? createHash("sha256").update(readFileSync(abs)).digest("hex") : `stat:${st.size}:${Math.trunc(st.mtimeMs)}`;
+      }
+    } catch {}
+    byPath.set(a.path, digest);
+  }
+  return [...byPath.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([p, sha256]) => ({ path: p, sha256 }));
+}
+
+export function computeWaitingQuestionKey(
+  snap: FlowRoomSnapshot, reason?: string, opts?: { lastHandoffId?: string | null; candidateArtifacts?: readonly { path: string; sha256: string }[] },
+): string {
   const waiting = collectWaitingNodes(snap);
   const digest = createHash("sha256")
-    .update(JSON.stringify({ stages: snap.stages.length, waiting, reason: reason ?? snap.reason ?? "" }))
+    .update(JSON.stringify({
+      stages: snap.stages.length, waiting, reason: reason ?? snap.reason ?? "",
+      ...(opts?.lastHandoffId ? { lastHandoffId: opts.lastHandoffId } : {}),
+      ...(opts?.candidateArtifacts?.length ? { candidateArtifacts: opts.candidateArtifacts } : {}),
+    }))
     .digest("hex")
     .slice(0, 16);
   return `wq:${digest}`;
 }
 
 export function buildAtomicSettlementSeed(input: {
-  targetWs: ManagedWorkspace;
-  originWs: ManagedWorkspace;
-  ctx: any;
-  flowId: string;
-  mandate: Mandate;
-  roleChain: string[];
-  snap: FlowRoomSnapshot;
-  isBackground?: boolean;
-  result?: FlowRunResult;
-  error?: unknown;
+  targetWs: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; flowId: string; mandate: Mandate;
+  roleChain: string[]; snap: FlowRoomSnapshot; isBackground?: boolean; result?: FlowRunResult; error?: unknown;
 }): SettlementOutboxSeed | undefined {
   const status = input.error ? "failed" : (input.result?.status ?? input.snap.status);
   const isPendingHold = status === "interrupted" && Boolean((input.result?.reason ?? input.snap.reason)?.startsWith(PENDING_INPUT_HOLD_PREFIX));
   if (status === "cancelled" || status === "running" || status === "idle" || isPendingHold) return undefined;
   const settlementKey = computeSettlementKey(input.snap) ?? `${input.flowId}:${status}:${input.snap.stages.length}`;
-  const reportText = formatFlowEventReport({
-    targetWs: input.targetWs, originWs: input.originWs, ctx: input.ctx, flowId: input.flowId,
-    mandate: input.mandate, roleChain: input.roleChain,
-    ...(input.result ? { result: input.result } : {}),
-    ...(input.error !== undefined ? { error: input.error } : {}),
-  });
-  const originSid = input.originWs.getSessionId(input.ctx);
-  const cursor = status === "waiting_input" ? captureUserTranscriptCursor(input.ctx) : null;
+  const reportText = formatFlowEventReport({ targetWs: input.targetWs, originWs: input.originWs, ctx: input.ctx, flowId: input.flowId, mandate: input.mandate, roleChain: input.roleChain, ...(input.result ? { result: input.result } : {}), ...(input.error !== undefined ? { error: input.error } : {}) });
+  const originSid = input.originWs.getSessionId(input.ctx), cursor = status === "waiting_input" ? captureUserTranscriptCursor(input.ctx) : null;
   const lockTranscript = Boolean(cursor && (cursor.count > 0 || input.isBackground));
+  const lastHId = input.result?.finalEnvelope?.id ?? input.snap.stages.at(-1)?.envelope?.id ?? null;
   return {
-    settlementKey,
-    reportText,
-    recipientSessionIds: originSid ? [originSid] : undefined,
-    ...(status === "waiting_input"
-      ? {
-          waitingQuestionKey: computeWaitingQuestionKey(input.snap, input.result?.reason),
-          ...(lockTranscript && cursor ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey } : {}),
-        }
-      : {}),
+    settlementKey, reportText, recipientSessionIds: originSid ? [originSid] : undefined,
+    ...(status === "waiting_input" ? {
+      waitingQuestionKey: computeWaitingQuestionKey(input.snap, input.result?.reason, { lastHandoffId: lastHId, candidateArtifacts: collectWaitingCandidateDigests(input.targetWs, input.mandate.id, lastHId) }),
+      ...(lockTranscript && cursor ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey } : {}),
+    } : {}),
   };
 }
 
 export function settleManagedFlowOutcome(input: {
-  ws: ManagedWorkspace;
-  originWs: ManagedWorkspace;
-  ctx: any;
-  flowId: string;
-  mandate: Mandate;
-  roleChain: string[];
-  isBackground: boolean;
-  onBackgroundFlowSettled?: (s: BackgroundFlowSettlement) => void;
-  result?: FlowRunResult;
-  error?: unknown;
+  ws: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; flowId: string; mandate: Mandate; roleChain: string[];
+  isBackground: boolean; onBackgroundFlowSettled?: (s: BackgroundFlowSettlement) => void; result?: FlowRunResult; error?: unknown;
 }): void {
   const { ws, originWs, ctx, flowId, roleChain, isBackground, onBackgroundFlowSettled, result, error } = input;
   const settledMandate = (!ws.store.isClosed() ? ws.store.getMandate(input.mandate.id) : null) ?? input.mandate;
   let atomicSeedKey: string | null = null;
   const makeSeed = (snap: FlowRoomSnapshot) => {
-    const seed = buildAtomicSettlementSeed({
-      targetWs: ws, originWs, ctx, flowId, mandate: settledMandate, roleChain, snap, isBackground,
-      ...(result ? { result } : {}), ...(error !== undefined ? { error } : {}),
-    });
-    atomicSeedKey = seed?.settlementKey ?? null;
-    return seed;
+    const seed = buildAtomicSettlementSeed({ targetWs: ws, originWs, ctx, flowId, mandate: settledMandate, roleChain, snap, isBackground, ...(result ? { result } : {}), ...(error !== undefined ? { error } : {}) });
+    atomicSeedKey = seed?.settlementKey ?? null; return seed;
   };
-  if (result) ws.room.finishFlow(result, ctx, makeSeed);
-  else ws.room.failFlow(error, ctx, makeSeed);
-  if (result?.status === "cancelled" || (result?.status === "interrupted" && result.reason?.startsWith(PENDING_INPUT_HOLD_PREFIX))) return;
-  if (isBackground) {
-    onBackgroundFlowSettled?.({
-      targetWs: ws, originWs, ctx, flowId, mandate: settledMandate, roleChain,
-      ...(result ? { result } : {}), ...(error !== undefined ? { error } : {}),
-    });
-  } else if (atomicSeedKey && !ws.store.isClosed()) {
-    try { ws.store.markFlowSettlementDelivered(flowId, atomicSeedKey, originWs.getSessionId(ctx)); } catch {}
-  }
+  if (result) ws.room.finishFlow(result, ctx, makeSeed); else ws.room.failFlow(error, ctx, makeSeed);
+  const settledSnap = ws.room.getSnapshot();
+  if (result?.status === "cancelled" || (settledSnap.status === "interrupted" && (settledSnap.reason?.startsWith(PENDING_INPUT_HOLD_PREFIX) || settledSnap.reason?.startsWith("Paused by user")))) return;
+  if (isBackground) onBackgroundFlowSettled?.({ targetWs: ws, originWs, ctx, flowId, mandate: settledMandate, roleChain, ...(result ? { result } : {}), ...(error !== undefined ? { error } : {}) });
+  else if (atomicSeedKey && !ws.store.isClosed()) { try { ws.store.markFlowSettlementDelivered(flowId, atomicSeedKey, originWs.getSessionId(ctx)); } catch {} }
 }
 
 export function deliverClaimedOutboxRecords(input: {

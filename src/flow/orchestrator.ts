@@ -199,8 +199,14 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
   if (allViolations.length > 0) {
     const protHits = findProtectedViolations(input.cwd, before, input.role.permissions.protected ?? [], after);
     const label = protHits.length > 0 ? "modified protected paths" : "violated workspace boundaries";
-    const note = evalBound.externalSuspected ? " (possible external concurrent edit; no observed tool call referenced these paths)" : "";
-    const reason = `Role "${input.role.id}" ${label}: ${allViolations.join(", ")}${note}`;
+    const subNote = evalBound.nestedSubprojects.length > 0 ? `; nested subproject(s): ${evalBound.nestedSubprojects.join(", ")}` : "";
+    const findings = input.flowId && !input.store.isClosed()
+      ? input.store.listFlowBoardEvents(input.flowId).filter((e) => e.kind === "finding").slice(-3)
+          .map((e) => e.text.trim()).filter(Boolean)
+      : [];
+    const note = evalBound.externalSuspected ? ` (possible external concurrent edit; no observed tool call referenced these paths${subNote})` : (subNote ? ` (${subNote.slice(2)})` : "");
+    const findingNote = findings.length > 0 ? ` | Preserved findings: ${findings.map((f) => f.slice(0, 180)).join(" ; ")}` : "";
+    const reason = `Role "${input.role.id}" ${label}: ${allViolations.join(", ")}${note}${findingNote}`;
     input.observer?.onStageEnd?.(stageId, { status: "violation", outcome, reason });
     return { ok: false, status: "violation", violations: allViolations, reason };
   }

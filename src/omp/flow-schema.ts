@@ -79,7 +79,8 @@ export function buildFlowToolParameters(kit: SchemaKitLike): unknown {
   const joinRoleSchema = kit.obj({ id: kit.str(), role: kit.str(), title: kit.str(), brief }, ["role"]);
 
   return kit.obj({
-    action: kit.en(["start", "status", "list", "steer", "cancel", "resume", "patch"]),
+    action: kit.en(["start", "status", "list", "steer", "pause", "cancel", "resume", "patch"]),
+    steerMode: kit.en(["supplement", "revise"]),
     cwd: kit.str(), flowId: kit.str(), mandateId: kit.str(), verifyFromFlowId: kit.str(), nodeId: kit.str(), roles: kit.arr(kit.str()), goal: kit.str(),
     constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()), nonGoals: kit.arr(kit.str()), expectedCoverage: kit.arr(coverageSchema), evidenceContracts: kit.arr(evidenceContractSchema),
     requestId: kit.str(), idempotencyKey: kit.str(), steerId: kit.str(), baseRev: kit.num(), sourceMessageId: kit.str(),

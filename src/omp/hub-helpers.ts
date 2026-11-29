@@ -262,6 +262,10 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
   if (mergedRef) lines.push(`Delivery ref: ${mergedRef}${mergedSha ? ` (${mergedSha})` : ""}`);
   if (isRejectedAudit && env?.feedbackForUpstream) lines.push(`Findings: ${env.feedbackForUpstream}`);
   else if (result?.reason && result.reason !== summary) lines.push(`Detail: ${result.reason}`);
+  if (status === "violation" && !targetWs.store.isClosed()) {
+    const boardFindings = targetWs.store.listFlowBoardEvents(flowId).filter((e) => e.kind === "finding").map((e) => e.text.trim()).filter(Boolean);
+    if (boardFindings.length > 0) lines.push("Preserved findings (do NOT drop despite violation):", ...boardFindings.slice(-3).map((f) => `- ${f.slice(0, 240)}`));
+  }
   if (env?.artifacts.length) lines.push(`Artifacts: ${env.artifacts.map((a) => `${a.path} [${a.role}]`).join(", ")}`);
   if (env?.deletedFiles?.length) lines.push(`Deleted files: ${env.deletedFiles.join(", ")}`);
   if (env?.verifiedFacts.length) lines.push("Claimed facts (self-reported with evidenceRef):", ...env.verifiedFacts.map((f) => `- ${f.claim} (evidence: ${f.evidenceRef})`));
@@ -280,6 +284,8 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
   if (env?.openRisks.length) lines.push("Open risks:", ...env.openRisks.map((r) => `- ${r}`));
   const waitingNodes = status === "waiting_input" ? collectWaitingNodes(snap) : [];
   if (waitingNodes.length > 0) {
+    const cands = env?.artifacts.length ? env.artifacts : (!targetWs.store.isClosed() ? targetWs.store.listArtifacts(mandate.id) : []);
+    if (cands.length > 0) lines.push(`Candidate artifacts: ${cands.slice(-6).map((a) => `${a.path}@${a.sha256.slice(0, 8)}`).join(", ")}`);
     lines.push(
       "Questions for user:",
       ...waitingNodes.flatMap((w) => w.questions.map((q) => `- [${w.nodeId}] ${q}`)),

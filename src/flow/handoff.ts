@@ -37,24 +37,34 @@ export class BoundaryViolationError extends Error {
   }
 }
 
+function findNestedEnhanceSubproject(cwd: string, relPath: string): string | null {
+  const segs = normalizeRelPath(relPath).split("/").filter(Boolean);
+  for (let i = segs.length - 1; i >= 1; i -= 1) {
+    const prefix = segs.slice(0, i).join("/");
+    if (existsSync(path.join(cwd, prefix, ".omp-enhance"))) return prefix;
+  }
+  return null;
+}
+
 export function evaluateRoleBoundaryViolations(input: {
   cwd: string; role: RoleSpec; before: ReadonlyMap<string, SnapshotEntry>; after: ReadonlyMap<string, SnapshotEntry>;
   beforeIntegrity?: ReadonlyMap<string, SnapshotEntry>; observedCalls?: readonly ObservedToolCall[];
-}): { violations: string[]; externalConcurrentChanges: string[]; externalSuspected: boolean } {
+}): { violations: string[]; externalConcurrentChanges: string[]; externalSuspected: boolean; nestedSubprojects: string[] } {
   const raw = findBoundaryViolations({
     cwd: input.cwd, before: input.before, after: input.after, permissions: input.role.permissions,
     ...(input.beforeIntegrity ? { beforeIntegrity: input.beforeIntegrity } : {}),
   });
-  if (raw.length === 0) return { violations: [], externalConcurrentChanges: [], externalSuspected: false };
+  if (raw.length === 0) return { violations: [], externalConcurrentChanges: [], externalSuspected: false, nestedSubprojects: [] };
+  const nestedSubprojects = [...new Set(raw.map((rel) => findNestedEnhanceSubproject(input.cwd, rel)).filter((p): p is string => Boolean(p)))].sort();
   const calls = input.observedCalls ?? [], readOnly = isRoleReadOnly(input.role);
   if (isPhysicallyReadOnlyTurn(input.role, readOnly, calls, isCompanionTool)) {
-    return { violations: [], externalConcurrentChanges: raw, externalSuspected: true };
+    return { violations: [], externalConcurrentChanges: raw, externalSuspected: true, nestedSubprojects };
   }
   const referenced = raw.some((rel) => calls.some((c) =>
     (c.touchedPaths ?? []).some((p) => normalizeRelPath(p) === rel)
     || (typeof c.command === "string" && (c.command.includes(rel) || c.command.includes(path.basename(rel)))),
   ));
-  return { violations: raw, externalConcurrentChanges: [], externalSuspected: readOnly && calls.length > 0 && !referenced };
+  return { violations: raw, externalConcurrentChanges: [], externalSuspected: (calls.length > 0 && !referenced) || nestedSubprojects.length > 0, nestedSubprojects };
 }
 
 export interface CreateHandoffInput {
@@ -104,8 +114,9 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
       ...(checkIntegrity && input.baselineConfigSnapshot ? { beforeIntegrity: input.baselineConfigSnapshot } : {}),
     });
     if (evalRes.violations.length > 0) {
+      const subNote = evalRes.nestedSubprojects.length > 0 ? `; nested subproject(s): ${evalRes.nestedSubprojects.join(", ")}` : "";
       const fb = input.verdict === "rejected" && feedbackForUpstream ? `; preserved rejected feedback: ${feedbackForUpstream.slice(0, 180)}` : "";
-      const note = evalRes.externalSuspected ? `(possible external concurrent edit; no observed tool call referenced these paths${fb})` : (fb ? `(${fb.slice(2)})` : undefined);
+      const note = evalRes.externalSuspected ? `(possible external concurrent edit; no observed tool call referenced these paths${subNote}${fb})` : (subNote || fb ? `(${`${subNote}${fb}`.slice(2)})` : undefined);
       throw new BoundaryViolationError(input.role.id, evalRes.violations, note);
     }
     externalConcurrentSet = new Set(evalRes.externalConcurrentChanges);

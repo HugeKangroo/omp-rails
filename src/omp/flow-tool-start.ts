@@ -26,6 +26,33 @@ export interface StartFlowToolInput {
   toolResult: (payload: unknown, isError?: boolean) => unknown;
 }
 
+export async function executePauseFlow(
+  hub: WorkspaceHub, originWs: ManagedWorkspace, params: { flowId?: string; cwd?: string; message?: string }, ctx: any,
+): Promise<{ paused: boolean; resumable: boolean; cwd: string; flowId: string | null; status: string; alreadyPaused?: boolean; reason?: string }> {
+  const reqFlowId = params.flowId?.trim() || undefined, reqCwd = params.cwd?.trim() || undefined;
+  const targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx, (w) => w.room.hasActiveLeaseOwnership());
+  const snap = targetWs.room.getSnapshot();
+  const targetFlowId = reqFlowId ?? snap.flowId ?? undefined;
+  if (targetFlowId && targetWs.room.hasActiveLeaseOwnership() && snap.flowId === targetFlowId) {
+    const paused = await targetWs.room.pauseActiveFlow(params.message, ctx);
+    for (let i = 0; i < 40 && targetWs.room.getSnapshot().status === "running"; i += 1) await Bun.sleep(25);
+    if (!targetWs.store.isClosed()) { try { targetWs.store.resolvePendingFlowInput(targetFlowId, { classification: "pause", status: "resolved" }); } catch {} }
+    hub.syncGlobalUi(ctx, originWs);
+    const after = targetWs.room.getSnapshot();
+    return { paused, resumable: targetWs.room.isResumable(), cwd: targetWs.cwd, flowId: targetFlowId, status: after.status, ...(after.reason ? { reason: after.reason } : {}) };
+  }
+  const cp = targetFlowId && !targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(targetFlowId) : null;
+  if (cp && (cp.status === "waiting_input" || cp.status === "interrupted")) {
+    if (!targetWs.store.isClosed()) { try { targetWs.store.resolvePendingFlowInput(cp.flowId, { classification: "pause", status: "resolved" }); } catch {} }
+    return { paused: true, alreadyPaused: true, resumable: true, cwd: targetWs.cwd, flowId: cp.flowId, status: cp.status };
+  }
+  const activeLease = !targetWs.store.isClosed() ? targetWs.store.getProjectFlowLease() : null;
+  if (activeLease) {
+    return { paused: false, resumable: false, cwd: targetWs.cwd, flowId: activeLease.flowId, status: "running", reason: `Flow "${activeLease.flowId}" is actively running in another OMP window (pid=${activeLease.ownerPid}).` };
+  }
+  return { paused: false, resumable: false, cwd: targetWs.cwd, flowId: targetFlowId ?? null, status: cp?.status ?? snap.status, reason: "No running Flow in target workspace to pause." };
+}
+
 export async function executeStartFlowTool(input: StartFlowToolInput): Promise<unknown> {
   const { hub, originWs, activeRole, params, reqCwd, ctx, signal, toolResult } = input;
   const targetWs = hub.resolveTargetWorkspace(originWs, reqCwd, ctx);

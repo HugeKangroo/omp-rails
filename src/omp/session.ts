@@ -12,28 +12,19 @@ import { buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCate
 const MAX_CONSULTATION_DEPTH = 3;
 
 export function sanitizeHostError(raw: string): string {
-  const redacted = raw
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]")
+  const redacted = raw.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]")
     .replace(/\b(api[_-]?key|token|secret|password|authorization)\s*([=:])\s*([^\s"',;}\]]+)/gi, "$1$2[REDACTED]")
-    .replace(/(https?:\/\/)([^/@\s:]+):([^/@\s]+)@/gi, "$1[REDACTED]:[REDACTED]@")
-    .replace(/\s+/g, " ")
-    .trim();
+    .replace(/(https?:\/\/)([^/@\s:]+):([^/@\s]+)@/gi, "$1[REDACTED]:[REDACTED]@").replace(/\s+/g, " ").trim();
   return redacted.length > 600 ? `${redacted.slice(0, 599)}…` : redacted;
 }
 
 export function extractSessionHostError(session: any): string | null {
   const inspectMsg = (m: any): string | null => {
     if (!m || m.stopReason === "aborted") return null;
-    const rawErr = typeof m.errorMessage === "string" && m.errorMessage.trim()
-      ? m.errorMessage
-      : typeof m.error === "string" && m.error.trim()
-        ? m.error
-        : typeof m.error?.message === "string" && m.error.message.trim()
-          ? m.error.message
-          : m.stopReason === "error"
-            ? "Model turn terminated with stopReason=error"
-            : null;
+    const rawErr = (typeof m.errorMessage === "string" && m.errorMessage.trim()) ? m.errorMessage
+      : (typeof m.error === "string" && m.error.trim()) ? m.error
+      : (typeof m.error?.message === "string" && m.error.message.trim()) ? m.error.message
+      : m.stopReason === "error" ? "Model turn terminated with stopReason=error" : null;
     return rawErr ? sanitizeHostError(rawErr) : null;
   };
   const fromLast = inspectMsg(session?.getLastAssistantMessage?.());
@@ -41,10 +32,7 @@ export function extractSessionHostError(session: any): string | null {
   const msgs: any[] = Array.isArray(session?.messages) ? session.messages : [];
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i];
-    if (m?.role === "assistant" || m?.stopReason || m?.errorMessage || m?.error) {
-      const hit = inspectMsg(m);
-      if (hit) return hit;
-    }
+    if (m?.role === "assistant" || m?.stopReason || m?.errorMessage || m?.error) { const hit = inspectMsg(m); if (hit) return hit; }
   }
   return null;
 }
@@ -265,7 +253,13 @@ export function createOmpRoleSessionRunner(
             cur.stepCtx.observer?.bindControls?.(null, cur.stageId);
             return { content: [{ type: "text", text: JSON.stringify(envelope, null, 2) }] };
           } catch (error) {
-            if (error instanceof BoundaryViolationError) cur.boundaryViolations.push(...error.violations);
+            if (error instanceof BoundaryViolationError) {
+              cur.boundaryViolations.push(...error.violations);
+              const fb = params.verdict === "rejected" ? String(params.feedbackForUpstream ?? params.summary ?? "").trim() : "";
+              if (fb && cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
+                try { cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: cur.stepCtx.role.id, target: cur.stepCtx.repairTargetRoleId ?? "all", text: fb }); } catch {}
+              }
+            }
             return { content: [{ type: "text", text: JSON.stringify({ error: error instanceof Error ? error.message : String(error) }, null, 2) }], isError: true };
           }
         },

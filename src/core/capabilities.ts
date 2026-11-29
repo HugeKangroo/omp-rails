@@ -74,9 +74,9 @@ export function roleHasLocalMutationCapability(role: RoleSpec, readOnly: boolean
 }
 
 export function isPhysicallyReadOnlyTurn(
-  role: RoleSpec, readOnly: boolean, observedCalls: readonly ObservedToolCall[], isCompanion: (name: string) => boolean,
+  _role: RoleSpec, _readOnly: boolean, observedCalls: readonly ObservedToolCall[], isCompanion: (name: string) => boolean,
 ): boolean {
-  if (!readOnly || observedCalls.length === 0) return false;
+  if (observedCalls.length === 0) return false;
   return !observedCalls.some((c) => {
     if (c.toolName === "enhance_job") return true;
     if (isCompanion(c.toolName)) return false;

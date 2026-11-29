@@ -51,10 +51,10 @@ function collectCommandInputFileDigests(command: string, cwd: string): Array<{ p
   const skipNext = new Set([">", ">>", "1>", "1>>", "2>", "2>>", "&>", "-o", "--output"]);
   const seen = new Map<string, string>();
   const scriptFiles: string[] = [];
-  const tryAdd = (raw: string): string | null => {
+  const tryAdd = (raw: string, baseDir = root): string | null => {
     const clean = raw.replace(/^["']|["']$/g, "").replace(/^[a-zA-Z_][a-zA-Z0-9_]*=/, "");
     if (!clean || clean.startsWith("-") || clean.includes("://")) return null;
-    const abs = path.resolve(root, clean);
+    const abs = path.resolve(baseDir, clean);
     const rel = path.relative(root, abs).replaceAll(path.sep, "/");
     if (!rel || rel.startsWith("../") || rel === ".." || rel.startsWith(".omp-enhance/")) return null;
     if (seen.has(rel)) return abs;
@@ -81,11 +81,12 @@ function collectCommandInputFileDigests(command: string, cwd: string): Array<{ p
           for (const m of line.matchAll(/["']([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})["']/g)) written.add(m[1]!.replace(/^\.\//, ""));
         }
       }
+      const scriptDir = path.dirname(sf);
       for (const line of lines) {
         if (WRITE_LINE_RE.test(line)) continue;
         for (const m of line.matchAll(/["']([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})["']/g)) {
           const cand = m[1]!.replace(/^\.\//, "");
-          if (!written.has(cand)) tryAdd(cand);
+          if (!written.has(cand)) tryAdd(cand, scriptDir) ?? tryAdd(cand, root);
         }
       }
     } catch {}

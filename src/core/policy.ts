@@ -74,7 +74,7 @@ export function canRoleUseCompanionTool(
     return { allowed: true };
   }
   if (toolName === "enhance_flow") {
-    if (norm === "status" || norm === "cancel") return { allowed: true };
+    if (norm === "status" || norm === "cancel" || norm === "pause") return { allowed: true };
     if (isRoleReadOnly(role)) {
       if (targetRoles && targetRoles.length > 0 && targetRoles.every((r) => isRoleReadOnly(r))) return { allowed: true };
       return { allowed: false, reason: `Read-only role "${role.id}" cannot start or steer write-capable Flows.` };

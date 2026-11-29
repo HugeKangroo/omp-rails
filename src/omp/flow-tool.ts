@@ -10,7 +10,7 @@ import { captureUserTranscriptCursor, enrichAuthoritativeFlowPayload } from "./f
 import { classifyBusyUserInput, waitForFlowSettlement } from "./flow-input-sync.ts";
 import { applySteerScopeRevision } from "./flow-scope-sync.ts";
 import { buildFlowToolParameters, type SchemaKitLike } from "./flow-schema.ts";
-import { executeStartFlowTool } from "./flow-tool-start.ts";
+import { executePauseFlow, executeStartFlowTool } from "./flow-tool-start.ts";
 import { parsePatchObject } from "./graph-dispatch.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import { collectNonTerminalFlowCandidates, collectResumableFlowCandidates, decorateFlowDeliveryPayload, persistHeldHumanDecision } from "./hub-helpers.ts";
@@ -116,6 +116,7 @@ export function registerFlowTool(
         }
 
         if (action === "cancel") return toolResult(await executeCancelFlow(hub, originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx));
+        if (action === "pause") return toolResult(await executePauseFlow(hub, originWs, { flowId: reqFlowId, cwd: reqCwd, message: asString(params.message) }, ctx));
 
         if (action === "steer") {
           const perm = canRoleUseCompanionTool(activeRole, "enhance_flow", "steer");
@@ -158,19 +159,26 @@ export function registerFlowTool(
           if (scopeRev.conflict) {
             return toolResult({ ok: false, conflict: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...scopeRev.conflict }, true);
           }
-          const scopeMeta = scopeRev.mandate
-            ? {
-                ...(scopeRev.scopeUpdated ? { scopeUpdated: true } : {}),
-                mandateRev: scopeRev.mandate.rev,
-                goal: scopeRev.mandate.goal,
-                ...(scopeRev.result?.deduped ? { deduped: true, appliedRev: scopeRev.result.appliedRev, superseded: scopeRev.result.superseded } : {}),
-              }
-            : {};
+          const scopeMeta = {
+            ...(scopeRev.steerMode ? { steerMode: scopeRev.steerMode } : {}),
+            ...(scopeRev.mandate
+              ? {
+                  ...(scopeRev.scopeUpdated ? { scopeUpdated: true } : {}),
+                  mandateRev: scopeRev.mandate.rev,
+                  goal: scopeRev.mandate.goal,
+                  ...(scopeRev.result?.deduped ? { deduped: true, appliedRev: scopeRev.result.appliedRev, superseded: scopeRev.result.superseded } : {}),
+                }
+              : {}),
+          };
           if (ownsLive) {
+            const extraC = scopeRev.steerMode === "supplement" && Array.isArray(params.constraints)
+              ? params.constraints.filter((c): c is string => typeof c === "string" && c.trim().length > 0).map((c) => c.trim())
+              : [];
+            const liveMsg = extraC.length > 0 ? `${msg}\nAdditional constraints: ${extraC.join("; ")}` : msg;
             const res = scopeRev.result?.deduped
               ? { deliveryState: "deduped", delivered: true, deduped: true, activeStageId: targetWs.room.getSnapshot().activeStageId }
-              : await targetWs.room.postUserSteer(msg, ctx);
-            if (scopeRev.result?.changed) await targetWs.room.preemptActiveStageForRevision();
+              : await targetWs.room.postUserSteer(liveMsg, ctx);
+            if (scopeRev.preemptRecommended && scopeRev.result?.changed) await targetWs.room.preemptActiveStageForRevision();
             if (params.wait === true) {
               const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, signal });
               markSettledOutboxDelivered(targetWs, resolvedFlowId, sid, settled);

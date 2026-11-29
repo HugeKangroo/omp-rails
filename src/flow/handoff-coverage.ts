@@ -4,6 +4,7 @@ import type {
   ArtifactRecord, EvidenceContractSpec, ExpectedCoverageSpec, Mandate, ObservedToolCall, VerificationScope, VerifiedFact,
 } from "../core/types.ts";
 import { stripEvidenceSelectorAndNotes } from "./evidence.ts";
+import { MEDIA_DELIVERABLE_EXT_RE, verifyMediaDeliverableSpec } from "./media-check.ts";
 
 export {
   aggregatePendingVerification,
@@ -298,10 +299,14 @@ export function verifyAcceptanceDeliverables(input: {
   for (const req of requiredFiles) {
     const isRelPath = req.path.includes("/");
     const matched = afterSet.has(req.path) ? req.path : (!isRelPath ? input.afterPaths.find((p) => p.endsWith(`/${req.path}`)) : undefined);
+    const checkContent = (hit: string): void => {
+      if (!input.cwd || isMissingKeyDisclosed(req.path, input.scope)) return;
+      const abs = path.resolve(input.cwd, hit);
+      if (hit.toLowerCase().endsWith(".ppm")) verifyPpmDeliverableContent(abs, hit, req.clause, req.criterion);
+      else if (MEDIA_DELIVERABLE_EXT_RE.test(hit)) verifyMediaDeliverableSpec(abs, hit, req.clause, req.criterion, input.scope);
+    };
     if (input.mandate.rev <= 1) {
-      if (matched && input.cwd && matched.toLowerCase().endsWith(".ppm") && !isMissingKeyDisclosed(req.path, input.scope)) {
-        verifyPpmDeliverableContent(path.resolve(input.cwd, matched), matched, req.clause, req.criterion);
-      }
+      if (matched) checkContent(matched);
       continue;
     }
     if (!matched) {
@@ -314,9 +319,7 @@ export function verifyAcceptanceDeliverables(input: {
         throw new Error(`Unverified deliverable "${matched}" for mandate rev ${input.mandate.rev} acceptance ("${req.criterion}"): deliverable was not written or verified during this revision.`);
       }
     }
-    if (input.cwd && matched.toLowerCase().endsWith(".ppm") && !isMissingKeyDisclosed(req.path, input.scope)) {
-      verifyPpmDeliverableContent(path.resolve(input.cwd, matched), matched, req.clause, req.criterion);
-    }
+    checkContent(matched);
   }
 }
 

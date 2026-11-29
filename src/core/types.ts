@@ -105,7 +105,7 @@ export interface MandateRevisionRecord {
   createdAt: string;
 }
 
-export type PendingInputClassification = "pending" | "revision" | "query" | "separate_order" | "ambiguous";
+export type PendingInputClassification = "pending" | "revision" | "supplement" | "pause" | "cancel" | "query" | "separate_order" | "ambiguous";
 export type PendingInputStatus = "pending" | "resolved" | "dismissed";
 
 export interface PendingFlowUserInput {

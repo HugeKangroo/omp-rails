@@ -7,6 +7,10 @@ import { collectNonTerminalFlowCandidates, decorateFlowDeliveryPayload } from ".
 import type { ManagedWorkspace } from "./workspace.ts";
 
 const PURE_PROGRESS_QUERY_RE = /^(?:(?:现在|目前|目前为止|当前|任务|那个|这个)?(?:做到哪(?:儿|里)?了|进度(?:怎么样|如何)?|状态(?:怎么样|如何)?|跑(?:得|的)?怎么样了|好了吗|完了吗|完成(?:了)?吗|还在跑吗|怎么样了)[？?。!！\s]*|(?:status|progress|any\s+update|how(?:'s|\s+is)\s+it\s+going|where\s+are\s+we|done\s+yet)[?.\s!]*)$/i;
+const EXPLANATORY_QUERY_RE = /(?:^(?:(?:你|你们|当前|现在|这里|刚才|这个|为什么|为啥|为何|怎么|什么|哪个|哪几个|用了|用的是|是用|是不是|有没有|能否说明).{0,60}[？?]|(?:why|what|which|how)\s+(?:model|tool|approach|did\s+you|are\s+you|isn't|aren't|not)\b[^.!]{0,80}\??)$)/i;
+const ACTION_OR_MUTATION_RE = /(?:改成|换成|改为|换为|改用|换用|改一下|换一下|停掉|暂停|先停|别往下|取消|算了|(?<!为什么|为啥|为何)(?:不要|别用|不用)|避开|加上|补充|参考|注意|保留原|另(?:做|开|建)|change\s+to|switch\s+to|replace|stop|pause|cancel|abort|don['’]?t\s+use|avoid|instead\s+of|use\s+.+\s+instead)/i;
+const PAUSE_INTENT_RE = /^(?:先(?:停一下|暂停|别往下(?:跑|做|生成|执行)了?)|暂停(?:一下|当前(?:任务|流程))?|等(?:一下|会儿?)[，,。\s]*(?:先)?(?:别往下|我(?:先)?看)|hold\s+on|pause(?:\s+(?:this|the)\s+(?:flow|task))?)[？?。!！\s]*$/i;
+const CANCEL_INTENT_RE = /^(?:(?:算了[，,\s]*)?(?:取消|彻底停掉|终止)(?:这个|当前)?(?:任务|流程|吧)?|不要(?:做了|继续了|再跑了)|cancel(?:\s+(?:this|the)\s+(?:flow|task))?|abort(?:\s+(?:this|the)\s+(?:flow|task))?)[？?。!！\s]*$/i;
 const NEGATED_SEPARATE_RE = /(?:不要|别|不用|不必|无需|不是|并非|勿|don['’]?t|do\s+not|not)\s*(?:再)?(?:保留原|保留(?:原来的|原本的|之前的|第一)|另|再|单独|keep\s+(?:the\s+)?(?:original|first|existing)|separate|open\s+a\s+new)/i;
 const IN_PLACE_REPLACE_RE = /(?:把这(?:一)?单|把原单|原单直接|就地|(?:改|换)(?:成|为)|replace\s+(?:this|the\s+current)\s+(?:order|task|flow))/i;
 const SEPARATE_ORDER_RE = /(?:保留(?:原单|(?:原来的|原本的|之前的|第一(?:个|单))(?:任务|订单|单子?|流程|版本|蓝版|红版)?(?=[，,。；;\s]|$))|原单(?:不变|继续|留着)|(?:另|再)(?:做|开|建|起)一(?:个|单|份)|单独(?:再)?(?:做|开|建)|keep\s+(?:the\s+)?(?:original|first|existing)\s+(?:order|task|flow|one)|separate\s+(?:order|task|flow)|in\s+addition,?\s+(?:make|create|start))/i;
@@ -15,51 +19,26 @@ export function classifyBusyUserInput(rawText: string): PendingInputClassificati
   const clean = rawText.trim();
   if (!clean) return "query";
   if (PURE_PROGRESS_QUERY_RE.test(clean)) return "query";
+  if (PAUSE_INTENT_RE.test(clean)) return "pause";
+  if (CANCEL_INTENT_RE.test(clean)) return "cancel";
+  if (EXPLANATORY_QUERY_RE.test(clean) && !ACTION_OR_MUTATION_RE.test(clean)) return "query";
   if (NEGATED_SEPARATE_RE.test(clean) || IN_PLACE_REPLACE_RE.test(clean)) return "pending";
   if (SEPARATE_ORDER_RE.test(clean)) return "separate_order";
   return "pending";
 }
 
 export function extractIncomingHostInput(event: any): { text: string; inputId: string } | null {
-  const raw = typeof event === "string"
-    ? event
-    : typeof event?.text === "string"
-      ? event.text
-      : typeof event?.prompt === "string"
-        ? event.prompt
-        : typeof event?.content === "string"
-          ? event.content
-          : typeof event?.message === "string"
-            ? event.message
-            : typeof event?.message?.text === "string"
-              ? event.message.text
-              : "";
+  const raw = typeof event === "string" ? event : typeof event?.text === "string" ? event.text : typeof event?.prompt === "string" ? event.prompt
+    : typeof event?.content === "string" ? event.content : typeof event?.message === "string" ? event.message : typeof event?.message?.text === "string" ? event.message.text : "";
   const text = raw.trim();
   if (!text) return null;
-  const rawId = typeof event?.id === "string" && event.id.trim()
-    ? event.id.trim()
-    : typeof event?.messageId === "string" && event.messageId.trim()
-      ? event.messageId.trim()
-      : typeof event?.inputId === "string" && event.inputId.trim()
-        ? event.inputId.trim()
-        : `uin-${randomUUID()}`;
+  const rawId = (typeof event?.id === "string" && event.id.trim()) ? event.id.trim()
+    : (typeof event?.messageId === "string" && event.messageId.trim()) ? event.messageId.trim()
+    : (typeof event?.inputId === "string" && event.inputId.trim()) ? event.inputId.trim() : `uin-${randomUUID()}`;
   return { text, inputId: rawId };
 }
-
-export interface SyncWaitHandle {
-  sessionId: string;
-  flowId: string;
-  ws: ManagedWorkspace;
-  detach: (payload: Record<string, unknown>) => void;
-}
-
-export interface RemoteWatchEntry {
-  flowId: string;
-  sessionId: string;
-  ws: ManagedWorkspace;
-  minRev: number;
-  timer: ReturnType<typeof setInterval>;
-}
+export interface SyncWaitHandle { sessionId: string; flowId: string; ws: ManagedWorkspace; detach: (payload: Record<string, unknown>) => void; }
+export interface RemoteWatchEntry { flowId: string; sessionId: string; ws: ManagedWorkspace; minRev: number; timer: ReturnType<typeof setInterval>; }
 
 export class FlowInputSyncCoordinator {
   readonly dispatchGuard = new SessionDispatchGuard();
@@ -72,24 +51,13 @@ export class FlowInputSyncCoordinator {
   setCurrentUserTurn(sessionId: string, turnKey: string): void {
     this.userTurnKeyBySession.set(sessionId, turnKey);
     const open = this.openInputFlowBySession.get(sessionId);
-    if (open && open.awaitingNextTurn) open.awaitingNextTurn = false;
+    if (open?.awaitingNextTurn) open.awaitingNextTurn = false;
   }
-
-  getCurrentUserTurn(sessionId: string): string | null {
-    return this.userTurnKeyBySession.get(sessionId) ?? null;
-  }
-
-  getLastInputId(sessionId: string): string | null {
-    return this.lastInputIdBySession.get(sessionId) ?? null;
-  }
-
+  getCurrentUserTurn(sessionId: string): string | null { return this.userTurnKeyBySession.get(sessionId) ?? null; }
+  getLastInputId(sessionId: string): string | null { return this.lastInputIdBySession.get(sessionId) ?? null; }
   registerSyncWait(handle: SyncWaitHandle): () => void {
     this.syncWaitsBySession.set(handle.sessionId, handle);
-    return () => {
-      if (this.syncWaitsBySession.get(handle.sessionId) === handle) {
-        this.syncWaitsBySession.delete(handle.sessionId);
-      }
-    };
+    return () => { if (this.syncWaitsBySession.get(handle.sessionId) === handle) this.syncWaitsBySession.delete(handle.sessionId); };
   }
 
   onHostUserInput(
@@ -112,14 +80,8 @@ export class FlowInputSyncCoordinator {
     if (candidates.length > 1) {
       if (activeWait) {
         activeWait.detach({
-          detachedOnUserInput: true,
-          ambiguous: true,
-          inputClassification: "ambiguous",
-          flowId: activeWait.flowId,
-          cwd: activeWait.ws.cwd,
-          status: "running",
-          pendingInputId: incoming.inputId,
-          pendingUserInput: incoming.text,
+          detachedOnUserInput: true, ambiguous: true, inputClassification: "ambiguous", flowId: activeWait.flowId, cwd: activeWait.ws.cwd, status: "running",
+          pendingInputId: incoming.inputId, pendingUserInput: incoming.text,
           candidates: candidates.map(({ cwd, flowId, status, goal, roleChain }) => ({ cwd, flowId, status, goal, roleChain })),
           actionRequired: "Multiple active/paused Flows exist. Ask ONE brief disambiguation question before modifying any Flow.",
         });
@@ -140,43 +102,42 @@ export class FlowInputSyncCoordinator {
     if (cls === "query" || cls === "separate_order") {
       if (activeWait) {
         activeWait.detach({
-          detachedOnUserInput: true,
-          inputClassification: cls,
-          flowId: target.flowId,
-          cwd: target.ws.cwd,
-          status: cp?.status ?? "running",
+          detachedOnUserInput: true, inputClassification: cls, flowId: target.flowId, cwd: target.ws.cwd, status: cp?.status ?? "running",
           ...(mandate ? { mandateId: mandate.id, mandateRev: mandate.rev, goal: mandate.goal } : {}),
-          pendingInputId: incoming.inputId,
-          pendingUserInput: incoming.text,
+          pendingInputId: incoming.inputId, pendingUserInput: incoming.text,
           actionRequired: cls === "query"
-            ? "User is only asking for progress. Report the current Flow status in plain language WITHOUT modifying the mandate or starting a second Flow."
-            : "User explicitly requested keeping the original Flow and creating a separate order. Keep this Flow untouched and start a separate Flow for the new order.",
+            ? "User is asking a progress or explanatory question. Answer directly in plain language (note that the background Flow continues untouched) WITHOUT modifying the mandate or starting a second Flow."
+            : "User explicitly requested keeping the original Flow and creating a separate order. Acknowledge keeping the original Flow untouched and start a separate Flow for the new order.",
         });
       }
       return;
     }
 
-    // Potential mid-flight revision on the single running Flow: persist pending input & detach sync wait immediately.
+    // Potential mid-flight interruption (supplement / revise / pause / cancel / ambiguous): hold premature completion until adjudicated.
     if (!target.ws.store.isClosed()) {
       try {
         target.ws.store.recordPendingFlowInput({
-          inputId: incoming.inputId, flowId: target.flowId, sessionId: sid, text: incoming.text, classification: "pending",
+          inputId: incoming.inputId, flowId: target.flowId, sessionId: sid, text: incoming.text, classification: cls,
         });
         this.openInputFlowBySession.set(sid, { ws: target.ws, flowId: target.flowId, inputId: incoming.inputId, awaitingNextTurn: Boolean(activeWait) });
       } catch {}
     }
 
     if (activeWait) {
+      const guidance = cls === "pause"
+        ? `User asked to pause Flow "${target.flowId}": "${incoming.text}". Call enhance_flow(action="pause", flowId="${target.flowId}", message=...) to halt safely while keeping checkpoints & partial artifacts resumable, and acknowledge in 1 line.`
+        : cls === "cancel"
+          ? `User asked to cancel Flow "${target.flowId}": "${incoming.text}". Call enhance_flow(action="cancel", flowId="${target.flowId}") and acknowledge in 1 line.`
+          : `New user message arrived while Flow "${target.flowId}" is running: "${incoming.text}". Classify the interruption cleanly before acting (always open your reply with a 1-line acknowledgment of how you handled it): `
+            + `(1) Additive info/hint/reference (same goal) -> enhance_flow(action="steer", steerMode="supplement", flowId="${target.flowId}", requestId="${incoming.inputId}", message=...); `
+            + `(2) Direction pivot / changed goal or acceptance -> enhance_flow(action="steer", steerMode="revise", flowId="${target.flowId}", requestId="${incoming.inputId}", message=..., goal=..., acceptance=[...], nonGoals=[...], wait=true); `
+            + `(3) Soft pause / cancel -> action="pause" or action="cancel"; `
+            + `(4) Pure question -> answer directly (auto-releases hold); `
+            + `(5) Genuinely ambiguous -> do NOT mutate; ask ONE concise disambiguation question with 2-3 short options.`;
       activeWait.detach({
-        detachedOnUserInput: true,
-        inputClassification: "pending",
-        flowId: target.flowId,
-        cwd: target.ws.cwd,
-        status: cp?.status ?? "running",
+        detachedOnUserInput: true, inputClassification: cls, flowId: target.flowId, cwd: target.ws.cwd, status: cp?.status ?? "running",
         ...(mandate ? { mandateId: mandate.id, mandateRev: mandate.rev, goal: mandate.goal } : {}),
-        pendingInputId: incoming.inputId,
-        pendingUserInput: incoming.text,
-        actionRequired: `A new user message arrived while Flow "${target.flowId}" is running: "${incoming.text}". Do NOT start a second Flow for a revision. Immediately call enhance_flow(action="steer", flowId="${target.flowId}", requestId="${incoming.inputId}", message=..., goal=..., acceptance=[...], nonGoals=[...], wait=true) to revise the existing Flow in place (or answer directly if it is only a progress question).`,
+        pendingInputId: incoming.inputId, pendingUserInput: incoming.text, actionRequired: guidance,
       });
     }
   }

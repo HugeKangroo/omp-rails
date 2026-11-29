@@ -34,7 +34,7 @@ export class FlowRoomManager {
   private flowAbortController: AbortController | null = null;
   private leaseToken: string | null = null; private stateVersion = 0; private originSessionId: string | null = null; private activeStageMandateRev = 0;
   private steerPollTimer: ReturnType<typeof setInterval> | null = null; private drainingSteers = false;
-  private cancelled = false; private disposed = false; private seq = 0; private cwd: string | undefined;
+  private cancelled = false; private pauseRequestedReason: string | null = null; private disposed = false; private seq = 0; private cwd: string | undefined;
   private readonly selfStartToken = captureProcessStartToken(process.pid);
   private readonly listeners = new Set<() => void>();
 
@@ -182,10 +182,7 @@ export class FlowRoomManager {
     };
   }
 
-  getSnapshot(): FlowRoomSnapshot {
-    return cloneFlowRoomSnapshot(this.buildRawSnapshot());
-  }
-
+  getSnapshot(): FlowRoomSnapshot { return cloneFlowRoomSnapshot(this.buildRawSnapshot()); }
   private insertBeforeRunning(entry: RoomEntry): void {
     const idx = this.activeStageId ? this.entries.findIndex((e) => e.id === `stage-${this.activeStageId}`) : -1;
     if (idx >= 0) this.entries.splice(idx, 0, entry); else this.entries.push(entry);
@@ -204,10 +201,7 @@ export class FlowRoomManager {
       });
       if (this.mandateId && this.activeStageMandateRev > 0) {
         const liveM = this.store.getMandate(this.mandateId);
-        if (liveM && liveM.rev > this.activeStageMandateRev) {
-          this.syncGoal(liveM.goal);
-          await this.preemptActiveStageForRevision();
-        }
+        if (liveM && liveM.rev > this.activeStageMandateRev) { this.syncGoal(liveM.goal); await this.preemptActiveStageForRevision(); }
       }
       return drained;
     } finally { this.drainingSteers = false; }
@@ -239,7 +233,7 @@ export class FlowRoomManager {
     this.maxRepairRounds = input.maxRepairRounds ?? 2; this.nextStageSeq = 0; this.lastRejectionSig = null;
     this.userSteers = []; this.status = "running"; this.reason = undefined;
     this.startedAt = new Date().toISOString(); this.endedAt = null; this.activeStageId = null;
-    this.controlStack = []; this.flowAbortController = new AbortController(); this.cancelled = false; this.stages = [];
+    this.controlStack = []; this.flowAbortController = new AbortController(); this.cancelled = false; this.pauseRequestedReason = null; this.stages = [];
     this.entries = [{ id: `user-${this.seq}-init`, side: "right", speaker: "你", badge: "目标", tone: "success", text: input.initiatorText ?? input.goal, timestamp: this.startedAt }];
     this.persist(); this.startSteerPoll(); this.ui?.mountWidget?.(this, input.ctx); this.notify();
     return this.flowId;
@@ -264,7 +258,7 @@ export class FlowRoomManager {
     if (this.store && !this.store.isClosed()) { cp = this.store.getFlowCheckpoint(leaseFlowId) ?? cp; if (cp) this.applyCheckpointState(cp); }
     this.leaseToken = acq.leaseToken; this.stateVersion = acq.stateVersion;
 
-    this.disposed = false; this.status = "running"; this.cancelled = false;
+    this.disposed = false; this.status = "running"; this.cancelled = false; this.pauseRequestedReason = null;
     this.endedAt = null; this.reason = undefined; this.controlStack = [];
     this.flowAbortController = new AbortController(); this.activeStageId = null; this.seq += 1;
     const now = new Date().toISOString();
@@ -328,11 +322,19 @@ export class FlowRoomManager {
 
   async cancelActiveFlow(ctx?: any): Promise<boolean> {
     if (this.status !== "running") return false;
-    this.cancelled = true; this.stopSteerPoll(); this.flowAbortController?.abort(); this.seq += 1;
+    this.pauseRequestedReason = null; this.cancelled = true; this.stopSteerPoll(); this.flowAbortController?.abort(); this.seq += 1;
     this.insertBeforeRunning({ id: `user-${this.seq}-cancel`, side: "right", speaker: "你", badge: "中止", tone: "warning", text: "停止当前协作 Flow", timestamp: new Date().toISOString() });
     for (const item of [...this.controlStack].reverse()) { try { await item.controls.abort(); } catch {} }
-    this.ui?.clearWidget?.(ctx); this.persist(); this.notify();
-    return true;
+    this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); return true;
+  }
+  async pauseActiveFlow(reason?: string, ctx?: any): Promise<boolean> {
+    if (this.status !== "running") return false;
+    const label = reason?.trim() || "Paused by user";
+    this.pauseRequestedReason = label.startsWith("Paused by user") ? label : `Paused by user: ${label}`;
+    this.cancelled = true; this.stopSteerPoll(); this.flowAbortController?.abort(); this.seq += 1;
+    this.insertBeforeRunning({ id: `user-${this.seq}-pause`, side: "right", speaker: "你", badge: "⏸ 暂停", tone: "warning", text: `暂停当前协作 Flow（保留现场）：${label}`, timestamp: new Date().toISOString() });
+    for (const item of [...this.controlStack].reverse()) { try { await item.controls.abort(); } catch {} }
+    this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); return true;
   }
 
   createObserver(_ctx?: any): FlowObserver {
@@ -395,11 +397,7 @@ export class FlowRoomManager {
     };
   }
 
-  private settleRoom(
-    summary: string,
-    ctx?: any,
-    buildSettlement?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined,
-  ): FlowRoomSnapshot {
+  private settleRoom(summary: string, ctx?: any, buildSettlement?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot {
     this.activeStageId = null; this.controlStack = []; this.flowAbortController = null; this.activeStageMandateRev = 0;
     this.ui?.clearWidget?.(ctx);
     const seed = buildSettlement?.(this.buildRawSnapshot());
@@ -410,13 +408,17 @@ export class FlowRoomManager {
     this.ui?.sendSummaryCard?.(snap, summary, ctx);
     this.notify(); return snap;
   }
-  finishFlow(
-    result: FlowRunResult,
-    ctx?: any,
-    buildSettlement?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined,
-  ): FlowRoomSnapshot {
+  finishFlow(result: FlowRunResult, ctx?: any, buildSettlement?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot {
     if (this.disposed) return this.getSnapshot();
     this.stopSteerPoll(); this.endedAt = new Date().toISOString();
+    const pausedReason = result.status === "cancelled" ? this.pauseRequestedReason : null;
+    this.pauseRequestedReason = null;
+    if (pausedReason) {
+      this.status = "interrupted"; this.reason = pausedReason;
+      const rec = recoverInterruptedMachineJson(this.machineStateJson, this.endedAt);
+      if (rec) { this.machineStateJson = rec.machineStateJson; this.graphSnapshot = rec.graphSnapshot; }
+      return this.settleRoom(pausedReason, ctx, undefined);
+    }
     this.reason = result.reason; this.status = mapFlowRunStatusToRoomStatus(result.status);
     if (result.status === "rejected_max_rounds" || result.status === "stagnated") {
       this.seq += 1;
@@ -424,13 +426,9 @@ export class FlowRoomManager {
     }
     return this.settleRoom(result.finalEnvelope?.summary ?? result.reason ?? this.status, ctx, buildSettlement);
   }
-  failFlow(
-    error: unknown,
-    ctx?: any,
-    buildSettlement?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined,
-  ): FlowRoomSnapshot {
+  failFlow(error: unknown, ctx?: any, buildSettlement?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot {
     if (this.disposed) return this.getSnapshot();
-    this.stopSteerPoll(); const msg = error instanceof Error ? error.message : String(error);
+    this.stopSteerPoll(); this.pauseRequestedReason = null; const msg = error instanceof Error ? error.message : String(error);
     this.endedAt = new Date().toISOString(); this.status = "failed"; this.reason = msg; this.seq += 1;
     this.entries.push({ id: `err-${this.seq}`, side: "left", speaker: "flow", target: "user", badge: "✕ 错误", tone: "error", text: msg, timestamp: this.endedAt });
     return this.settleRoom(msg, ctx, buildSettlement);
