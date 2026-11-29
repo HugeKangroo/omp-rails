@@ -1,6 +1,7 @@
 import type { FlowBoardEntry, FlowEvent, FlowMachineState, FlowNodeSpec, NodeBrief } from "../core/graph-types.ts";
+import { isRoleReadOnly } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
-import type { HandoffEnvelope, Mandate } from "../core/types.ts";
+import type { HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
 
 const DEFAULT_MAX_BOARD_CHARS = 3_600;
 
@@ -45,9 +46,80 @@ export function resolveLiveNodeBrief(
   return `${header}\n${formatNodeBrief(revised, mandate.goal)}`;
 }
 
+export function resolveLinearContractTargetIndex(roles: readonly RoleSpec[]): number {
+  for (let i = roles.length - 1; i >= 0; i--) {
+    if (!isRoleReadOnly(roles[i]!)) return i;
+  }
+  return roles.length - 1;
+}
+
+export function resolveGraphContractTargetNodeId(
+  nodes: readonly FlowNodeSpec[],
+  roleOf: (roleId: string) => RoleSpec | undefined,
+): string | undefined {
+  const rev = [...nodes].reverse();
+  const finalPhase = rev.find((n) => n.kind === "role" && n.isFinalWorkflowPhase && n.role && !isRoleReadOnly(roleOf(n.role)));
+  if (finalPhase) return finalPhase.id;
+  return (
+    rev.find((n) => n.kind === "role" && n.role && !isRoleReadOnly(roleOf(n.role)))
+    ?? rev.find((n) => n.kind === "role")
+  )?.id;
+}
+
+export function applyMandateMachineChecksToRole(
+  role: RoleSpec,
+  mandate: Mandate,
+  opts: { isContractTarget: boolean; initialMandateRev: number },
+): RoleSpec {
+  if (!opts.isContractTarget) return role;
+  const revised = mandate.rev > opts.initialMandateRev;
+  const hasCov = mandate.expectedCoverage !== undefined;
+  const hasCon = mandate.evidenceContracts !== undefined;
+  if (!hasCov && !hasCon) return role;
+  if (!revised && role.exit.expectedCoverage?.length && hasCov && !hasCon) return role;
+  const nextCov = hasCov
+    ? (revised
+        ? (mandate.expectedCoverage!.length > 0 ? [...mandate.expectedCoverage!] : undefined)
+        : (role.exit.expectedCoverage?.length ? role.exit.expectedCoverage : (mandate.expectedCoverage!.length > 0 ? [...mandate.expectedCoverage!] : undefined)))
+    : role.exit.expectedCoverage;
+  const nextCon = hasCon
+    ? (revised
+        ? (mandate.evidenceContracts!.length > 0 ? [...mandate.evidenceContracts!] : undefined)
+        : (role.exit.evidenceContracts?.length ? role.exit.evidenceContracts : (mandate.evidenceContracts!.length > 0 ? [...mandate.evidenceContracts!] : undefined)))
+    : role.exit.evidenceContracts;
+  return {
+    ...role,
+    exit: {
+      ...role.exit,
+      expectedCoverage: nextCov,
+      evidenceContracts: nextCon,
+    },
+  };
+}
+
 export type MandateCompletionGuardResult =
   | { ok: true; latestMandate: Mandate | null }
   | { ok: false; staleRev: number; latestMandate: Mandate; feedback: string };
+
+export async function waitForPendingInputAdjudication(
+  store: EnhanceStore,
+  flowId: string | null | undefined,
+  mandateId: string,
+  currentRev: number,
+  signal?: AbortSignal,
+  maxWaitMs = 5_000,
+): Promise<void> {
+  if (!flowId || store.isClosed()) return;
+  if (store.listOpenPendingFlowInputs(flowId).length === 0) return;
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    if (signal?.aborted || store.isClosed()) return;
+    const latest = store.getMandate(mandateId);
+    if (latest && latest.rev > currentRev) return;
+    if (store.listOpenPendingFlowInputs(flowId).length === 0) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
 
 export function evaluateMandateCompletionGuard(
   store: EnhanceStore,
@@ -76,7 +148,7 @@ export function buildStaleMandateNodeEvent(input: {
   if (guard.ok) return null;
   input.state.spec = { ...input.state.spec, goal: guard.latestMandate.goal };
   input.onSynced?.(guard.latestMandate.goal);
-  return !input.readOnly && input.state.repairRound < input.state.maxRepairRounds
+  return input.state.repairRound < input.state.maxRepairRounds
     ? { type: "NODE_REJECTED", nodeId: input.nodeId, handoff: input.env, targetNodeId: input.nodeId, feedback: guard.feedback }
     : { type: "NODE_BLOCKED", nodeId: input.nodeId, handoff: input.env, reason: guard.feedback };
 }

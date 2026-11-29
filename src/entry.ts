@@ -47,6 +47,15 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
     hub.disposeAll();
   });
 
+  pi.on("input", (event: any, ctx: any) => {
+    try {
+      hub.inputSync.onHostUserInput(event, ctx, (c) => {
+        const originWs = hub.getWorkspace(c);
+        return { originWs, allWorkspaces: hub.hydrateTrackedWorkspaces(originWs, c) };
+      });
+    } catch {}
+  });
+
   pi.on("before_agent_start", async (event: any, ctx: any) => {
     try {
       hub.setForegroundTurnActive(true);
@@ -76,7 +85,13 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
 
       ws.trackers.get(sid).beginTurn(ws.cwd, true);
       const userTurn = extractLatestUserTurn(event, ctx);
-      if (userTurn) fgWorkflow.observeUserTurn(sid, userTurn);
+      if (userTurn) {
+        fgWorkflow.observeUserTurn(sid, userTurn);
+        hub.inputSync.setCurrentUserTurn(sid, userTurn.turnKey);
+      } else {
+        const fallbackInputId = hub.inputSync.getLastInputId(sid);
+        if (fallbackInputId) hub.inputSync.setCurrentUserTurn(sid, fallbackInputId);
+      }
       const mandate = ws.store.getActiveMandate({ sessionId: sid });
       const fgPhase = fgWorkflow.getActivePhaseContext(sid, ws.cwd, role, mandate?.goal);
       const effectiveRole = fgPhase?.effectiveRole ?? role;
@@ -111,8 +126,10 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
     try {
       hub.setForegroundTurnActive(false);
       const ws = hub.getWorkspace(ctx);
+      const sid = sessionKey(ctx);
+      hub.inputSync.onForegroundTurnEnd(sid);
       if (ws.getActiveRole(ctx)) {
-        const tracker = ws.trackers.get(sessionKey(ctx));
+        const tracker = ws.trackers.get(sid);
         if (turnFailedOrAborted(event)) tracker.markTurnFailed();
         else tracker.completeTurn();
       }

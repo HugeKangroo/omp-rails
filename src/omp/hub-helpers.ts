@@ -10,6 +10,7 @@ import { buildFlowGraphSnapshot, transitionFlow } from "../flow/machine.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import { discoverRolesWithDiagnostics } from "../roles/loader.ts";
+import { buildRevisionContextLine } from "./flow-delivery.ts";
 import { readTrustStore, sameProjectPath, type TrustEvaluation } from "./trust.ts";
 import type { BackgroundFlowSettlement, EmitMessageOptions, ManagedWorkspace } from "./workspace.ts";
 
@@ -251,9 +252,10 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
   const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks });
   const pendingVerification = status === "completed" && !isRejectedAudit ? aggScope.pending : [];
   const statusTag = isRejectedAudit ? " (audit_rejected)" : pendingVerification.length > 0 ? " (pending_verification)" : "";
+  const revLine = buildRevisionContextLine(targetWs, mandate);
   const lines = [
-    `[Flow Event · ${status}${statusTag}] flowId=${flowId} · cwd=${targetWs.cwd} · chain=${roleChain.join(" → ")}`,
-    `Goal: ${mandate.goal}`, `Summary: ${summary}`,
+    `[Flow Event · ${status}${statusTag}] flowId=${flowId} · rev=${mandate.rev} · cwd=${targetWs.cwd} · chain=${roleChain.join(" → ")}`,
+    `Goal: ${mandate.goal}`, ...(revLine ? [revLine] : []), `Summary: ${summary}`,
   ];
   const mergedRef = result?.mergedRef ?? snap.graphSnapshot?.mergedRef;
   const mergedSha = result?.mergedCommitSha ?? snap.graphSnapshot?.mergedCommitSha;

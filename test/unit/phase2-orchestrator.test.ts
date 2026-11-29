@@ -1204,9 +1204,9 @@ describe("entry extension (SuperAgent /coord, zero-intrusion default off, and co
     const initialToolsSnapshot = ["read", "grep", "glob", "find", "ls", "lsp", "bash", "edit", "write", "web_search"];
     const harness = createHarness(cwd, root);
 
-    // Only the 3 converged commands exist; legacy /enhance-handoff and /enhance-status are gone, and @file input hook is gone!
+    // Only the 3 converged commands exist; legacy /enhance-handoff and /enhance-status are gone, and input hook NEVER transforms/consumes @file input!
     expect([...harness.commands.keys()].sort()).toEqual(["coord", "flow", "role"]);
-    expect(harness.handlers.has("input")).toBe(false);
+    expect(await harness.runHook("input", { text: "@src/app.ts check this" })).toBeUndefined();
 
     // 1) Medium-2: Real OMP pi.registerTool appends enhance_* to initial activeTools (10 native + 4 enhance_* = 14);
     // session_start strips ONLY the 4 enhance_* tools down to exact 10 native active tools without activating deferred tools (ast_grep/ast_edit/debug),

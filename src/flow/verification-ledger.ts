@@ -2,6 +2,11 @@ import type { ArtifactRecord, HandoffEnvelope, VerificationCheckItem } from "../
 
 const normScopeItem = (s: string): string => s.trim().toLowerCase().replace(/[\s:：,，;；]+/g, " ");
 const normCheckId = (s: string): string => s.trim().toLowerCase().replace(/\s+/g, " ");
+const normArtPath = (p?: string): string => (p ? p.trim().replace(/^\.\//, "") : "");
+const checkCompositeKey = (id: string, artifactPath?: string): string => {
+  const nId = normCheckId(id), nPath = normArtPath(artifactPath);
+  return nPath ? `${nId}::${nPath}` : nId;
+};
 
 export interface LiveArtifactState {
   path: string;
@@ -31,46 +36,81 @@ export function aggregatePendingVerification(
   envelopes: readonly (HandoffEnvelope | null | undefined)[],
   options?: { inheritedChecks?: readonly VerificationCheckItem[] },
 ): AggregatedVerificationLedger {
-  const checksById = new Map<string, VerificationCheckItem>();
+  const checksByKey = new Map<string, VerificationCheckItem>();
   const legacyCheckedMap = new Map<string, string>();
   const legacyPendingMap = new Map<string, string>();
   const deliverablesByPath = new Map<string, ArtifactRecord>();
   const inspectedByPath = new Map<string, ArtifactRecord>();
   const latestShaByPath = new Map<string, string>();
 
+  const findExistingCheckKey = (id: string, explicitPath?: string): string => {
+    const nId = normCheckId(id), nPath = normArtPath(explicitPath);
+    if (nPath) {
+      const exact = checkCompositeKey(id, nPath);
+      if (checksByKey.has(exact)) return exact;
+      // Only migrate a legacy unpathed entry with the same ID if no other pathed entry exists for this ID.
+      const unpathed = checksByKey.get(nId);
+      const hasOtherPathed = [...checksByKey.entries()].some(([k, v]) => k !== nId && normCheckId(v.id) === nId);
+      if (unpathed && !unpathed.artifactPath && !hasOtherPathed) {
+        checksByKey.delete(nId);
+        checksByKey.set(exact, { ...unpathed, artifactPath: nPath });
+      }
+      return exact;
+    }
+    const matches = [...checksByKey.entries()].filter(([, v]) => normCheckId(v.id) === nId);
+    return matches.length === 1 ? matches[0]![0] : nId;
+  };
+
   for (const seed of options?.inheritedChecks ?? []) {
     const id = seed.id.trim();
     if (!id) continue;
-    const key = normCheckId(id);
-    checksById.set(key, { ...seed, id });
-    if (seed.artifactPath && seed.artifactSha256) latestShaByPath.set(seed.artifactPath, seed.artifactSha256);
+    const artPath = normArtPath(seed.artifactPath) || undefined;
+    const key = checkCompositeKey(id, artPath);
+    checksByKey.set(key, { ...seed, id, ...(artPath ? { artifactPath: artPath } : {}) });
+    if (artPath && seed.artifactSha256) latestShaByPath.set(artPath, seed.artifactSha256);
   }
 
   for (const env of envelopes) {
     if (!env) continue;
-    for (const delPath of env.deletedFiles ?? []) {
+    for (const rawDel of env.deletedFiles ?? []) {
+      const delPath = normArtPath(rawDel);
+      if (!delPath) continue;
       deliverablesByPath.delete(delPath);
+      inspectedByPath.delete(delPath);
       latestShaByPath.delete(delPath);
+      for (const [k, item] of checksByKey.entries()) {
+        if (normArtPath(item.artifactPath) === delPath) {
+          const next: VerificationCheckItem = {
+            id: item.id,
+            ...(item.label ? { label: item.label } : {}),
+            status: "pending",
+            artifactPath: item.artifactPath,
+            detail: "stale: artifact deleted",
+          };
+          checksByKey.set(k, next);
+        }
+      }
     }
     const updatedPathsThisStage = new Map<string, { prevSha?: string; nextSha: string }>();
     for (const art of env.artifacts ?? []) {
-      const prevSha = latestShaByPath.get(art.path);
+      const artPath = normArtPath(art.path);
+      const prevSha = latestShaByPath.get(artPath);
       if (art.role !== "inspected") {
-        deliverablesByPath.set(art.path, art);
-        if (prevSha && prevSha !== art.sha256) updatedPathsThisStage.set(art.path, { prevSha, nextSha: art.sha256 });
-        latestShaByPath.set(art.path, art.sha256);
+        deliverablesByPath.set(artPath, { ...art, path: artPath });
+        if (prevSha && prevSha !== art.sha256) updatedPathsThisStage.set(artPath, { prevSha, nextSha: art.sha256 });
+        latestShaByPath.set(artPath, art.sha256);
       } else {
-        inspectedByPath.set(art.path, art);
-        if (prevSha && prevSha !== art.sha256) updatedPathsThisStage.set(art.path, { prevSha, nextSha: art.sha256 });
-        latestShaByPath.set(art.path, art.sha256);
+        inspectedByPath.set(artPath, { ...art, path: artPath });
+        if (prevSha && prevSha !== art.sha256) updatedPathsThisStage.set(artPath, { prevSha, nextSha: art.sha256 });
+        latestShaByPath.set(artPath, art.sha256);
       }
     }
 
-    // Reopen previously passed checks bound to any artifact whose SHA-256 changed in this stage!
+    // Reopen previously passed checks bound to any artifact whose SHA-256 changed in this stage.
     for (const [changedPath, { prevSha, nextSha }] of updatedPathsThisStage.entries()) {
-      for (const [k, item] of checksById.entries()) {
-        if (item.status === "passed" && item.artifactPath === changedPath && item.artifactSha256 && item.artifactSha256 !== nextSha) {
-          checksById.set(k, {
+      for (const [k, item] of checksByKey.entries()) {
+        if (item.status === "passed" && normArtPath(item.artifactPath) === changedPath && item.artifactSha256 && item.artifactSha256 !== nextSha) {
+          checksByKey.set(k, {
             ...item,
             status: "pending",
             artifactSha256: nextSha,
@@ -83,56 +123,72 @@ export function aggregatePendingVerification(
     const scope = env.verificationScope;
     if (!scope) continue;
 
-    // 1) Structured version-bound checks (exact ID match ONLY; never substring!)
+    // 1) Structured artifact- and version-bound checks (composite key: checkId + artifactPath).
     for (const rawCheck of scope.checks ?? []) {
       const id = rawCheck.id.trim();
       if (!id) continue;
-      const key = normCheckId(id);
-      const prev = checksById.get(key);
-      const artPath = rawCheck.artifactPath?.trim() || prev?.artifactPath;
+      const explicitPath = normArtPath(rawCheck.artifactPath) || undefined;
+      const key = findExistingCheckKey(id, explicitPath);
+      const prev = checksByKey.get(key);
+      const artPath = explicitPath || (prev?.artifactPath ? normArtPath(prev.artifactPath) : undefined);
       const liveSha = artPath ? latestShaByPath.get(artPath) : undefined;
       const effSha = rawCheck.artifactSha256?.trim() || liveSha || prev?.artifactSha256;
       const isStalePass = Boolean(rawCheck.status === "passed" && artPath && liveSha && effSha && effSha !== liveSha);
+      const isMissingTargetPass = Boolean(rawCheck.status === "passed" && artPath && !liveSha && !rawCheck.artifactSha256?.trim());
+      const nextStatus = isStalePass || isMissingTargetPass ? "pending" : rawCheck.status;
+      const nextDetail = isStalePass
+        ? `stale: receipt sha ${effSha!.slice(0, 8)} != current ${liveSha!.slice(0, 8)}`
+        : isMissingTargetPass
+          ? "stale: artifact missing or unverified"
+          : rawCheck.detail?.trim() || undefined;
       const nextItem: VerificationCheckItem = {
         id: prev?.id ?? id,
         ...(rawCheck.label?.trim() ? { label: rawCheck.label.trim() } : prev?.label ? { label: prev.label } : {}),
-        status: isStalePass ? "pending" : rawCheck.status,
+        status: nextStatus,
         ...(artPath ? { artifactPath: artPath } : {}),
-        ...(effSha ? { artifactSha256: isStalePass ? liveSha : effSha } : {}),
+        ...(isMissingTargetPass ? {} : effSha ? { artifactSha256: isStalePass ? liveSha : effSha } : {}),
         ...(rawCheck.evidenceRef?.trim() ? { evidenceRef: rawCheck.evidenceRef.trim() } : {}),
-        ...(isStalePass
-          ? { detail: `stale: receipt sha ${effSha!.slice(0, 8)} != current ${liveSha!.slice(0, 8)}` }
-          : rawCheck.detail?.trim() ? { detail: rawCheck.detail.trim() } : {}),
+        ...(nextDetail ? { detail: nextDetail } : {}),
       };
-      checksById.set(key, nextItem);
-      // If a structured check explicitly passes by exact ID, also close any matching legacy pending key with the exact same ID.
+      checksByKey.set(key, nextItem);
       if (nextItem.status === "passed") {
-        legacyPendingMap.delete(normScopeItem(id));
-        if (nextItem.label) legacyPendingMap.delete(normScopeItem(nextItem.label));
+        const hasOtherOpenSameId = [...checksByKey.values()].some((c) => normCheckId(c.id) === normCheckId(id) && c.status !== "passed");
+        if (!hasOtherOpenSameId) {
+          legacyPendingMap.delete(normScopeItem(id));
+          if (nextItem.label) legacyPendingMap.delete(normScopeItem(nextItem.label));
+        }
       }
     }
 
-    // 2) Legacy string verificationScope (exact normalized match ONLY — NO substring closing!)
+    // 2) Legacy string verificationScope: closes legacy unstructured pending entries AND non-stale legacy seeds,
+    //    but NEVER closes structured checks or checks reopened by artifact drift/deletion.
     for (const raw of scope.checked ?? []) {
       const item = raw.trim();
       if (!item) continue;
       const key = normScopeItem(item);
       if (!legacyCheckedMap.has(key)) legacyCheckedMap.set(key, item);
       legacyPendingMap.delete(key);
-      const exactCheck = checksById.get(normCheckId(item));
-      if (exactCheck && exactCheck.status === "pending") {
-        checksById.set(normCheckId(item), { ...exactCheck, status: "passed", detail: undefined });
+      for (const [ck, existing] of checksByKey.entries()) {
+        if (
+          existing.source === "legacy"
+          && existing.status === "pending"
+          && !existing.detail?.startsWith("stale:")
+          && normCheckId(existing.id) === normCheckId(item)
+        ) {
+          checksByKey.set(ck, { ...existing, status: "passed", detail: undefined });
+        }
       }
     }
     for (const raw of [...(scope.unchecked ?? []), ...(scope.environmentGaps ?? [])]) {
       const item = raw.trim();
       if (!item) continue;
       const key = normScopeItem(item);
-      if (!checksById.has(normCheckId(item)) && !legacyPendingMap.has(key)) legacyPendingMap.set(key, item);
+      const hasStructuredMatch = [...checksByKey.values()].some((c) => normCheckId(c.id) === normCheckId(item));
+      if (!hasStructuredMatch && !legacyPendingMap.has(key)) legacyPendingMap.set(key, item);
     }
   }
 
-  const allChecks = [...checksById.values()];
+  const allChecks = [...checksByKey.values()];
   const openChecks = allChecks.filter((c) => c.status !== "passed");
   const failedChecks = allChecks.filter((c) => c.status === "failed");
   const checkedList = [
@@ -159,20 +215,21 @@ export function buildInheritedCheckSeeds(
   ledger: AggregatedVerificationLedger,
   liveArtifacts?: readonly LiveArtifactState[],
 ): VerificationCheckItem[] {
-  const byId = new Map<string, VerificationCheckItem>();
-  const liveByPath = new Map((liveArtifacts ?? []).map((a) => [a.path, a]));
+  const byKey = new Map<string, VerificationCheckItem>();
+  const liveByPath = new Map((liveArtifacts ?? []).map((a) => [normArtPath(a.path), a]));
   const defaultArt = ledger.sourceArtifacts.length === 1 ? ledger.sourceArtifacts[0] : undefined;
   for (const c of ledger.checks) {
-    const artPath = c.artifactPath ?? defaultArt?.path;
+    const artPath = normArtPath(c.artifactPath ?? defaultArt?.path) || undefined;
     const live = artPath ? liveByPath.get(artPath) : undefined;
     const drifted = Boolean(live && (live.integrity !== "unchanged" || (live.currentSha256 && c.artifactSha256 && live.currentSha256 !== c.artifactSha256)));
+    const key = checkCompositeKey(c.id, artPath);
     if (c.status === "passed") {
       if (drifted && live) {
         const prevShort = (c.artifactSha256 ?? live.expectedSha256).slice(0, 8);
         const detail = live.integrity === "missing"
           ? "stale: artifact missing on disk"
           : `stale: artifact changed between sessions (${prevShort} -> ${live.currentSha256!.slice(0, 8)})`;
-        byId.set(normCheckId(c.id), {
+        byKey.set(key, {
           id: c.id,
           ...(c.label ? { label: c.label } : {}),
           status: "pending",
@@ -181,7 +238,7 @@ export function buildInheritedCheckSeeds(
           detail,
         });
       } else {
-        byId.set(normCheckId(c.id), { ...c, ...(artPath ? { artifactPath: artPath } : {}) });
+        byKey.set(key, { ...c, ...(artPath ? { artifactPath: artPath } : {}) });
       }
       continue;
     }
@@ -191,22 +248,26 @@ export function buildInheritedCheckSeeds(
       delete nextOpen.artifactSha256;
       nextOpen.detail = nextOpen.detail ? `${nextOpen.detail}; artifact missing on disk` : "stale: artifact missing on disk";
     }
-    byId.set(normCheckId(c.id), nextOpen);
+    byKey.set(key, nextOpen);
   }
   for (const label of ledger.pending) {
     const alreadyCovered = ledger.openChecks.some((c) => formatOpenCheckLabel(c) === label);
     if (alreadyCovered) continue;
-    const key = normCheckId(label);
-    if (!byId.has(key)) {
-      const live = defaultArt ? liveByPath.get(defaultArt.path) : undefined;
+    const artPath = defaultArt?.path ? normArtPath(defaultArt.path) : undefined;
+    const key = checkCompositeKey(label, artPath);
+    if (!byKey.has(key)) {
+      const live = artPath ? liveByPath.get(artPath) : undefined;
       const sha = live?.integrity === "modified" ? (live.currentSha256 ?? defaultArt?.sha256) : live?.integrity === "missing" ? undefined : defaultArt?.sha256;
-      byId.set(key, {
+      const drifted = Boolean(live && live.integrity !== "unchanged");
+      byKey.set(key, {
         id: label,
         status: "pending",
-        ...(defaultArt ? { artifactPath: defaultArt.path } : {}),
+        source: drifted ? "structured" : "legacy",
+        ...(artPath ? { artifactPath: artPath } : {}),
         ...(sha ? { artifactSha256: sha } : {}),
+        ...(drifted ? { detail: live?.integrity === "missing" ? "stale: artifact missing on disk" : `stale: artifact changed between sessions` } : {}),
       });
     }
   }
-  return [...byId.values()];
+  return [...byKey.values()];
 }

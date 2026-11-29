@@ -38,7 +38,8 @@ export interface WorkspaceRuntime {
     initialHandoff: HandoffEnvelope | null; maxRepairRounds: number; background: boolean; initiatorText?: string;
     signal?: AbortSignal; graphSpec?: FlowGraphSpec; graphValidation?: GraphValidationResult;
     verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[];
-  }): Promise<{ started: true; flowId: string; cwd: string; background: true; status: "running"; roleChain: string[]; goal: string } | FlowRunResult>;
+    registerSyncWait?: (handle: { flowId: string; detach: (payload: Record<string, unknown>) => void }) => () => void;
+  }): Promise<{ started: true; flowId: string; cwd: string; background: true; status: "running"; roleChain: string[]; goal: string } | FlowRunResult | Record<string, unknown>>;
   resumeManagedFlow(
     ctx: any, background: boolean, signal?: AbortSignal, originWs?: ManagedWorkspace, targetFlowId?: string,
     opts?: { targetNodeId?: string; replyText?: string },
@@ -247,7 +248,7 @@ export function createManagedWorkspace(
   const worktreeManager = createGitWorktreeManager();
   let activePatchTarget: { flowId: string; handler: LivePatchHandler } | null = null;
 
-  const runFlowTask = (fCtx: any, originWs: ManagedWorkspace, background: boolean, flowId: string, execInput: {
+  const runFlowTask = (fCtx: any, originWs: ManagedWorkspace, isBg: () => boolean, flowId: string, execInput: {
     roles: RoleSpec[]; mandate: Mandate; initialHandoff: HandoffEnvelope | null; maxRepairRounds: number;
     startIndex?: number; initialRepairRound?: number; initialStageSeq?: number; initialLastRejectionSig?: string | null; signal?: AbortSignal;
     graphSpec?: FlowGraphSpec; graphValidation?: GraphValidationResult; resumeGraph?: boolean; resumeTargetNodeId?: string; resumeReplyText?: string;
@@ -280,14 +281,14 @@ export function createManagedWorkspace(
           res = await executeRoleFlow({ cwd, store, flowId, ...execInput, runner: ws.runnerFor(fCtx), supervisor: ws.supervisorFor(fCtx), observer: room.createObserver(fCtx) });
         }
         room.finishFlow(res, fCtx);
-        if (background && res.status !== "cancelled") {
+        if (isBg() && res.status !== "cancelled") {
           const settledMandate = (!store.isClosed() ? store.getMandate(execInput.mandate.id) : null) ?? execInput.mandate;
           hooks?.onBackgroundFlowSettled?.({ targetWs: ws, originWs, ctx: fCtx, flowId, mandate: settledMandate, roleChain, result: res });
         }
         return res;
       } catch (err) {
         room.failFlow(err, fCtx);
-        if (background) {
+        if (isBg()) {
           const settledMandate = (!store.isClosed() ? store.getMandate(execInput.mandate.id) : null) ?? execInput.mandate;
           hooks?.onBackgroundFlowSettled?.({ targetWs: ws, originWs, ctx: fCtx, flowId, mandate: settledMandate, roleChain, error: err });
         }
@@ -374,22 +375,26 @@ export function createManagedWorkspace(
       }
       return await activePatchTarget.handler(patch, patchRoles ?? ws.roles);
     },
-    startManagedFlow: async ({ ctx: c, originWs, flowId: explicitId, roles: rList, mandate, initialHandoff, maxRepairRounds, background, initiatorText, signal, graphSpec, graphValidation, verifiedSourceFlowId, inheritedVerificationChecks }) => {
+    startManagedFlow: async ({ ctx: c, originWs, flowId: explicitId, roles: rList, mandate, initialHandoff, maxRepairRounds, background, initiatorText, signal, graphSpec, graphValidation, verifiedSourceFlowId, inheritedVerificationChecks, registerSyncWait }) => {
       const roleChain = graphSpec ? graphSpec.nodes.map((n) => n.id) : rList.map((r) => r.id);
       const roleSnapshots: Record<string, RoleSpec> = {};
       for (const r of rList) roleSnapshots[r.id] = structuredClone(r);
       const flowId = room.beginFlow({
         flowId: explicitId, mandateId: mandate.id, goal: mandate.goal, roleChain, maxRepairRounds,
-        lastHandoffId: initialHandoff?.id ?? null, initiatorText, roleSnapshots, ctx: c,
+        lastHandoffId: initialHandoff?.id ?? null, initiatorText, roleSnapshots, originSessionId: (originWs ?? ws).getSessionId(c), ctx: c,
         ...(verifiedSourceFlowId ? { verifiedSourceFlowId } : {}),
         ...(inheritedVerificationChecks?.length ? { inheritedVerificationChecks } : {}),
         ...(graphValidation ? { leaseMode: graphValidation.leaseMode } : {}),
       });
+      let detachedToBg = background;
       const effSignal = combineAbortSignals(signal, room.getAbortSignal());
-      const p = runFlowTask(c, originWs ?? ws, background, flowId, { roles: rList, mandate, initialHandoff, maxRepairRounds, signal: effSignal, graphSpec, graphValidation });
-      if (!background) return await p;
-      void p.catch(() => {});
-      return { started: true, flowId, cwd, background: true, status: "running", roleChain, goal: mandate.goal };
+      const p = runFlowTask(c, originWs ?? ws, () => detachedToBg, flowId, { roles: rList, mandate, initialHandoff, maxRepairRounds, signal: effSignal, graphSpec, graphValidation });
+      if (background) { void p.catch(() => {}); return { started: true, flowId, cwd, background: true, status: "running", roleChain, goal: mandate.goal }; }
+      if (!registerSyncWait) return await p;
+      let resolveDetach!: (payload: Record<string, unknown>) => void;
+      const detachP = new Promise<Record<string, unknown>>((r) => { resolveDetach = r; });
+      const unregister = registerSyncWait({ flowId, detach: (payload) => { detachedToBg = true; void p.catch(() => {}); resolveDetach(payload); } });
+      try { return await Promise.race([p, detachP]); } finally { unregister(); }
     },
     resumeManagedFlow: async (c, background, signal, originWs, targetFlowId, opts) => {
       const effectiveFlowId = targetFlowId ?? room.getSnapshot().flowId;
@@ -425,7 +430,7 @@ export function createManagedWorkspace(
         initialHandoff = plan.lastHandoffId ? store.getHandoff(plan.lastHandoffId) : null;
       } catch (setupErr) { room.failFlow(setupErr, c); throw setupErr; }
       const effSignal = combineAbortSignals(signal, room.getAbortSignal());
-      const p = runFlowTask(c, originWs ?? ws, background, plan.flowId, {
+      const p = runFlowTask(c, originWs ?? ws, () => background, plan.flowId, {
         roles: rList, mandate, initialHandoff, maxRepairRounds: plan.maxRepairRounds,
         startIndex: plan.startIndex, initialRepairRound: plan.repairRound, initialStageSeq: plan.initialStageSeq,
         initialLastRejectionSig: plan.lastRejectionSig, signal: effSignal,

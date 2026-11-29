@@ -5,10 +5,11 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type {
   ArtifactDigestKind, ArtifactRecord, BackgroundJob, EpistemicItem, EpistemicKind, EpistemicStatus,
-  FlowLeaseMode, FlowMachineState, FlowStageTrace, FlowUserSteer, HandoffEnvelope, JobStatus, Mandate, MandateStatus,
-  PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
+  EvidenceContractSpec, ExpectedCoverageSpec, FlowLeaseMode, FlowMachineState, FlowStageTrace, FlowUserSteer,
+  HandoffEnvelope, JobStatus, Mandate, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
+export const CURRENT_SCHEMA_VERSION = 23;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
 export const STEERABLE_FLOW_STATUSES: ReadonlySet<string> = new Set(["running", "waiting_input", "interrupted", "failed"]);
 const DIRECTED_STEER_RE = /^(?:\[@([a-zA-Z0-9][a-zA-Z0-9_-]*)\]|@([a-zA-Z0-9][a-zA-Z0-9_-]*))\s+([\s\S]+)$/;
@@ -101,7 +102,9 @@ export const SCHEMA_INDEXES = [
 ].join("\n");
 
 export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: string]> = [
-  ["mandates", "session_id", "TEXT"], ["mandates", "flow_id", "TEXT"], ["artifacts", "digest_kind", "TEXT"],
+  ["mandates", "session_id", "TEXT"], ["mandates", "flow_id", "TEXT"],
+  ["mandates", "expected_coverage", "TEXT"], ["mandates", "evidence_contracts", "TEXT"],
+  ["artifacts", "digest_kind", "TEXT"],
   ["handoffs", "deleted_files", "TEXT"], ["handoffs", "questions_for_user", "TEXT"], ["handoffs", "verification_evidence", "TEXT"],
   ["handoffs", "verification_scope", "TEXT"], ["handoffs", "rework_category", "TEXT"],
   ["jobs", "owner_pid", "INTEGER"], ["jobs", "process_start_token", "TEXT"], ["jobs", "idempotency_key", "TEXT"],
@@ -113,6 +116,7 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
 
 export interface MandateRow {
   id: string; rev: number; goal: string; constraints: string; acceptance: string;
+  expected_coverage?: string | null; evidence_contracts?: string | null;
   status: MandateStatus; session_id: string | null; flow_id: string | null; created_at: string; updated_at: string;
 }
 export interface EpistemicRow {
@@ -140,12 +144,19 @@ export interface SteerRow {
   created_at: string; consumed_at: string | null; consumed_by_stage: string | null;
 }
 
-export const toMandate = (r: MandateRow): Mandate => ({
-  id: r.id, rev: r.rev, goal: r.goal,
-  constraints: safeParseArray(r.constraints), acceptance: safeParseArray(r.acceptance), status: r.status,
-  ...(r.session_id ? { sessionId: r.session_id } : {}), ...(r.flow_id ? { flowId: r.flow_id } : {}),
-  createdAt: r.created_at, updatedAt: r.updated_at,
-});
+export const toMandate = (r: MandateRow): Mandate => {
+  const expectedCoverage = r.expected_coverage != null ? safeParseArray<ExpectedCoverageSpec>(r.expected_coverage) : undefined;
+  const evidenceContracts = r.evidence_contracts != null ? safeParseArray<EvidenceContractSpec>(r.evidence_contracts) : undefined;
+  return {
+    id: r.id, rev: r.rev, goal: r.goal,
+    constraints: safeParseArray(r.constraints), acceptance: safeParseArray(r.acceptance),
+    ...(expectedCoverage !== undefined ? { expectedCoverage } : {}),
+    ...(evidenceContracts !== undefined ? { evidenceContracts } : {}),
+    status: r.status,
+    ...(r.session_id ? { sessionId: r.session_id } : {}), ...(r.flow_id ? { flowId: r.flow_id } : {}),
+    createdAt: r.created_at, updatedAt: r.updated_at,
+  };
+};
 export const toEpistemicItem = (r: EpistemicRow): EpistemicItem => ({
   id: r.id, mandateId: r.mandate_id, kind: r.kind, statement: r.statement,
   evidenceRef: r.evidence_ref, verificationPlan: r.verification_plan, status: r.status, createdAt: r.created_at,
@@ -205,6 +216,8 @@ export const toFlowCheckpoint = (row: Record<string, unknown>, tableSteers?: rea
     ...(row.lease_mode != null ? { leaseMode: String(row.lease_mode) as FlowLeaseMode } : {}),
     ...(row.has_pending_verification != null ? { hasPendingVerification: Boolean(Number(row.has_pending_verification)) } : {}),
     ...(row.verified_source_flow_id != null ? { verifiedSourceFlowId: String(row.verified_source_flow_id) } : {}),
+    ...(row.origin_session_id != null ? { originSessionId: String(row.origin_session_id) } : {}),
+    ...(row.reviser_session_ids != null ? { reviserSessionIds: safeParseArray<string>(String(row.reviser_session_ids)) } : {}),
   };
 };
 export const toLease = (r: LeaseRow): ProjectFlowLease => ({
@@ -325,35 +338,6 @@ export function listFlowSteersQuery(db: Database, flowId: string, opts?: { after
   return rows.map(toFlowSteer);
 }
 type SteererRowAlias = SteerRow;
-
-export function runUpsertMandateTx(
-  db: Database,
-  input: { id?: string; goal: string; constraints?: string[]; acceptance?: string[]; status?: MandateStatus; sessionId?: string | null; flowId?: string | null },
-  ts: string, newId: () => string,
-): Mandate {
-  const existingRow = input.id ? (db.query("SELECT * FROM mandates WHERE id = ?").get(input.id) as MandateRow | null) : null;
-  if (!existingRow) {
-    const id = input.id ?? newId(), status = input.status ?? "active", sessionId = input.sessionId ?? null, flowId = input.flowId ?? null;
-    if (status === "active") {
-      if (flowId) db.query("UPDATE mandates SET status = 'archived', updated_at = ? WHERE status = 'active' AND flow_id = ?").run(ts, flowId);
-      else if (sessionId) db.query("UPDATE mandates SET status = 'archived', updated_at = ? WHERE status = 'active' AND flow_id IS NULL AND (session_id IS NULL OR session_id = ?)").run(ts, sessionId);
-      else db.query("UPDATE mandates SET status = 'archived', updated_at = ? WHERE status = 'active' AND flow_id IS NULL").run(ts);
-    }
-    db.query("INSERT INTO mandates (id, rev, goal, constraints, acceptance, status, session_id, flow_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(id, 1, input.goal, JSON.stringify(input.constraints ?? []), JSON.stringify(input.acceptance ?? []), status, sessionId, flowId, ts, ts);
-    return toMandate(db.query("SELECT * FROM mandates WHERE id = ?").get(id) as MandateRow);
-  }
-  const existing = toMandate(existingRow);
-  const constraints = input.constraints ?? existing.constraints, acceptance = input.acceptance ?? existing.acceptance;
-  const status = input.status ?? existing.status;
-  const sessionId = input.sessionId === undefined ? (existingRow.session_id ?? null) : input.sessionId;
-  const flowId = input.flowId === undefined ? (existingRow.flow_id ?? null) : input.flowId;
-  const changed = input.goal !== existing.goal || JSON.stringify(constraints) !== JSON.stringify(existing.constraints) || JSON.stringify(acceptance) !== JSON.stringify(existing.acceptance);
-  const rev = changed ? existing.rev + 1 : existing.rev;
-  db.query("UPDATE mandates SET rev = ?, goal = ?, constraints = ?, acceptance = ?, status = ?, session_id = ?, flow_id = ?, updated_at = ? WHERE id = ?")
-    .run(rev, input.goal, JSON.stringify(constraints), JSON.stringify(acceptance), status, sessionId, flowId, ts, existing.id);
-  return toMandate(db.query("SELECT * FROM mandates WHERE id = ?").get(existing.id) as MandateRow);
-}
 
 export function runAcquireProjectLeaseTx(
   db: Database, dbPath: string, targetFlowId: string, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string,

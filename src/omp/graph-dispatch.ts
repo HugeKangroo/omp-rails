@@ -2,12 +2,13 @@ import type {
   FlowGraphPatch, FlowGraphSpec, FlowNodeSpec, FlowPolicies, GraphValidationResult,
 } from "../core/graph-types.ts";
 import { isInternalRole, isRoleReadOnly } from "../core/policy.ts";
-import type { EvidenceContractSpec, ExpectedCoverageSpec, RoleSpec } from "../core/types.ts";
+import type { RoleSpec } from "../core/types.ts";
 import {
   compileContractParallelVerify, compileExperimentLoop, compileFanOutJoin, compileLinearChain,
   normalizePolicies, validateFlowGraph, type FanOutShardInput,
 } from "../flow/graph.ts";
 import { isGitRepo } from "../flow/worktree.ts";
+import { parsePatchEvidenceContracts, parsePatchExpectedCoverage } from "./flow-scope-sync.ts";
 
 function asStr(v: unknown): string | undefined {
   return typeof v === "string" && v.trim() ? v.trim() : undefined;
@@ -18,46 +19,14 @@ function asStrArr(v: unknown): string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
-function parseExpectedCoverage(raw: unknown): ExpectedCoverageSpec[] | undefined {
-  if (!Array.isArray(raw) || raw.length === 0) return undefined;
-  const out: ExpectedCoverageSpec[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const r = item as Record<string, unknown>;
-    const filePath = asStr(r.filePath), keyField = asStr(r.keyField);
-    const req = Array.isArray(r.requiredKeys)
-      ? r.requiredKeys.filter((k): k is string | number => (typeof k === "string" && k.trim().length > 0) || (typeof k === "number" && Number.isFinite(k)))
-      : [];
-    if (!filePath || !keyField || req.length === 0) continue;
-    out.push({
-      filePath, keyField, requiredKeys: req,
-      ...(asStr(r.arrayPath) ? { arrayPath: asStr(r.arrayPath) } : {}),
-      ...(asStr(r.label) ? { label: asStr(r.label) } : {}),
-    });
-  }
-  return out.length > 0 ? out : undefined;
-}
-
-function parseEvidenceContracts(raw: unknown): EvidenceContractSpec[] | undefined {
-  if (!Array.isArray(raw) || raw.length === 0) return undefined;
-  const out: EvidenceContractSpec[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const r = item as Record<string, unknown>;
-    const c: EvidenceContractSpec = {
-      ...(asStr(r.filePath) ? { filePath: asStr(r.filePath) } : {}),
-      ...(asStr(r.expectedCountField) ? { expectedCountField: asStr(r.expectedCountField) } : {}),
-      ...(asStr(r.actualCountField) ? { actualCountField: asStr(r.actualCountField) } : {}),
-      ...(asStr(r.cursorField) ? { cursorField: asStr(r.cursorField) } : {}),
-      ...(asStr(r.hasMoreField) ? { hasMoreField: asStr(r.hasMoreField) } : {}),
-      ...(asStr(r.checkStatusField) ? { checkStatusField: asStr(r.checkStatusField) } : {}),
-      ...(asStrArr(r.incompleteStatusValues) ? { incompleteStatusValues: asStrArr(r.incompleteStatusValues) } : {}),
-      ...(asStr(r.missingArrayField) ? { missingArrayField: asStr(r.missingArrayField) } : {}),
-    };
-    if (Object.keys(c).length > 0) out.push(c);
-  }
-  return out.length > 0 ? out : undefined;
-}
+const parseExpectedCoverage = (raw: unknown) => {
+  const p = parsePatchExpectedCoverage(raw);
+  return p && p.length > 0 ? p : undefined;
+};
+const parseEvidenceContracts = (raw: unknown) => {
+  const p = parsePatchEvidenceContracts(raw);
+  return p && p.length > 0 ? p : undefined;
+};
 
 export function parseNodeSpecs(rawNodes: unknown): FlowNodeSpec[] {
   if (!Array.isArray(rawNodes) || rawNodes.length === 0) throw new Error("nodes must be a non-empty array.");

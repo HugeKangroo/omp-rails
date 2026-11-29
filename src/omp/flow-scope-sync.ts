@@ -1,12 +1,67 @@
-import type { Mandate } from "../core/types.ts";
+import {
+  type EnhanceStore, MandateRevisionConflictError, type ReviseMandateResult,
+} from "../core/store.ts";
+import type {
+  EpistemicKind, EpistemicStatus, EvidenceContractSpec, ExpectedCoverageSpec, Mandate, MandateStatus,
+} from "../core/types.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
+const EPISTEMIC_KINDS: readonly EpistemicKind[] = ["fact", "hypothesis", "inquiry", "decision"];
+const EPISTEMIC_STATUSES: readonly EpistemicStatus[] = ["open", "verified", "falsified", "deferred"];
+const MANDATE_STATUSES: readonly MandateStatus[] = ["active", "completed", "archived"];
+
 const asString = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-const asStringArray = (v: unknown): string[] | undefined => {
+
+/** Distinguishes omitted (`undefined` / `null`) from an explicit empty array (`[]` -> clear). */
+export function parsePatchStringArray(v: unknown): string[] | undefined {
+  if (v === undefined || v === null) return undefined;
   if (!Array.isArray(v)) return undefined;
-  const items = v.filter((it): it is string => typeof it === "string" && it.trim().length > 0).map((it) => it.trim());
-  return items.length > 0 ? items : undefined;
-};
+  return v.filter((it): it is string => typeof it === "string" && it.trim().length > 0).map((it) => it.trim());
+}
+
+export function parsePatchExpectedCoverage(raw: unknown): ExpectedCoverageSpec[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) return undefined;
+  const out: ExpectedCoverageSpec[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    const filePath = asString(r.filePath), keyField = asString(r.keyField);
+    const req = Array.isArray(r.requiredKeys)
+      ? r.requiredKeys.filter((k): k is string | number => (typeof k === "string" && k.trim().length > 0) || (typeof k === "number" && Number.isFinite(k)))
+      : [];
+    if (!filePath || !keyField || req.length === 0) continue;
+    out.push({
+      filePath, keyField, requiredKeys: req,
+      ...(asString(r.arrayPath) ? { arrayPath: asString(r.arrayPath) } : {}),
+      ...(asString(r.label) ? { label: asString(r.label) } : {}),
+    });
+  }
+  return out;
+}
+
+export function parsePatchEvidenceContracts(raw: unknown): EvidenceContractSpec[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) return undefined;
+  const out: EvidenceContractSpec[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    const incVals = parsePatchStringArray(r.incompleteStatusValues);
+    const c: EvidenceContractSpec = {
+      ...(asString(r.filePath) ? { filePath: asString(r.filePath) } : {}),
+      ...(asString(r.expectedCountField) ? { expectedCountField: asString(r.expectedCountField) } : {}),
+      ...(asString(r.actualCountField) ? { actualCountField: asString(r.actualCountField) } : {}),
+      ...(asString(r.cursorField) ? { cursorField: asString(r.cursorField) } : {}),
+      ...(asString(r.hasMoreField) ? { hasMoreField: asString(r.hasMoreField) } : {}),
+      ...(asString(r.checkStatusField) ? { checkStatusField: asString(r.checkStatusField) } : {}),
+      ...(incVals && incVals.length > 0 ? { incompleteStatusValues: incVals } : {}),
+      ...(asString(r.missingArrayField) ? { missingArrayField: asString(r.missingArrayField) } : {}),
+    };
+    if (Object.keys(c).length > 0) out.push(c);
+  }
+  return out;
+}
 
 export function syncMandateScopeToWorkspaceFlow(
   ws: ManagedWorkspace,
@@ -14,52 +69,230 @@ export function syncMandateScopeToWorkspaceFlow(
   opts?: { flowId?: string },
 ): { syncedFlowId?: string } {
   const roomSnap = ws.room.getSnapshot();
+  if (opts?.flowId) {
+    const existsInRoom = roomSnap.flowId === opts.flowId;
+    const cp = !ws.store.isClosed() ? ws.store.getFlowCheckpoint(opts.flowId) : null;
+    if (!existsInRoom && !cp) return {};
+    if (cp && cp.mandateId !== mandate.id) return {};
+    if (existsInRoom) ws.room.syncGoal(mandate.goal);
+    if (cp && !ws.store.isClosed()) ws.store.updateFlowRunGoal(opts.flowId, mandate.goal);
+    return { syncedFlowId: opts.flowId };
+  }
   const byMandate = !ws.store.isClosed() ? ws.store.findFlowCheckpointByMandate(mandate.id) : null;
-  const targetFlowId = opts?.flowId
-    ?? mandate.flowId
+  const targetFlowId = (mandate.flowId && !ws.store.isClosed() && ws.store.getFlowCheckpoint(mandate.flowId)?.mandateId === mandate.id ? mandate.flowId : undefined)
     ?? byMandate?.flowId
     ?? (roomSnap.mandateId === mandate.id ? roomSnap.flowId ?? undefined : undefined);
   if (!targetFlowId) return {};
-  if (roomSnap.flowId === targetFlowId) {
-    ws.room.syncGoal(mandate.goal);
-  }
-  if (!ws.store.isClosed()) {
-    ws.store.updateFlowRunGoal(targetFlowId, mandate.goal);
-  }
+  if (roomSnap.flowId === targetFlowId) ws.room.syncGoal(mandate.goal);
+  if (!ws.store.isClosed()) ws.store.updateFlowRunGoal(targetFlowId, mandate.goal);
   return { syncedFlowId: targetFlowId };
+}
+
+export interface ScopeRevisionOutcome {
+  scopeUpdated: boolean;
+  mandate?: Mandate;
+  result?: ReviseMandateResult;
+  conflict?: {
+    mandateId: string; baseRev: number; currentRev: number;
+    conflictingFields: string[]; currentMandate: Mandate; error: string;
+  };
 }
 
 export function applySteerScopeRevision(
   ws: ManagedWorkspace,
   flowId: string,
   params: Record<string, unknown>,
-): { scopeUpdated: boolean; mandate?: Mandate } {
+  opts?: {
+    sourceSessionId?: string | null;
+    sourceMessageId?: string | null;
+    steer?: { steerId?: string; text: string; targetRole?: string | null } | null;
+    resolvePendingInputId?: string | null;
+  },
+): ScopeRevisionOutcome {
   const nextGoal = asString(params.goal);
-  const nextConstraints = asStringArray(params.constraints);
-  const nextAcceptance = asStringArray(params.acceptance);
-  const nonGoals = asStringArray(params.nonGoals);
-  if (!nextGoal && !nextConstraints && !nextAcceptance && !nonGoals) {
+  const nextConstraints = parsePatchStringArray(params.constraints);
+  const nextAcceptance = parsePatchStringArray(params.acceptance);
+  const nextNonGoals = parsePatchStringArray(params.nonGoals);
+  const nextCoverage = parsePatchExpectedCoverage(params.expectedCoverage);
+  const nextContracts = parsePatchEvidenceContracts(params.evidenceContracts);
+  const requestId = asString(params.requestId) ?? asString(params.idempotencyKey) ?? asString(params.steerId);
+  const baseRev = typeof params.baseRev === "number" && Number.isInteger(params.baseRev) ? params.baseRev : undefined;
+  const hasScopePatch = nextGoal !== undefined || nextConstraints !== undefined || nextAcceptance !== undefined
+    || nextNonGoals !== undefined || nextCoverage !== undefined || nextContracts !== undefined;
+  if (!hasScopePatch && !opts?.steer) {
     return { scopeUpdated: false };
   }
-  const roomSnap = ws.room.getSnapshot();
-  const cp = !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
-  const mandateId = (roomSnap.flowId === flowId ? roomSnap.mandateId : undefined) ?? cp?.mandateId;
-  const existing = mandateId && !ws.store.isClosed() ? ws.store.getMandate(mandateId) : null;
-  const effectiveGoal = nextGoal ?? existing?.goal ?? cp?.goal ?? roomSnap.goal;
-  if (!effectiveGoal) return { scopeUpdated: false };
+  if (ws.store.isClosed()) return { scopeUpdated: false };
+  try {
+    const res = ws.store.reviseMandate({
+      flowId,
+      ...(asString(params.mandateId) ? { mandateId: asString(params.mandateId) } : {}),
+      ...(nextGoal !== undefined ? { goal: nextGoal } : {}),
+      ...(nextConstraints !== undefined ? { constraints: nextConstraints } : {}),
+      ...(nextNonGoals !== undefined ? { nonGoals: nextNonGoals } : {}),
+      ...(nextAcceptance !== undefined ? { acceptance: nextAcceptance } : {}),
+      ...(nextCoverage !== undefined ? { expectedCoverage: nextCoverage } : {}),
+      ...(nextContracts !== undefined ? { evidenceContracts: nextContracts } : {}),
+      ...(requestId ? { requestId } : {}),
+      ...(baseRev !== undefined ? { baseRev } : {}),
+      ...(opts?.sourceSessionId ? { sourceSessionId: opts.sourceSessionId } : {}),
+      ...(opts?.sourceMessageId ? { sourceMessageId: opts.sourceMessageId } : {}),
+      ...(opts?.steer ? { steer: opts.steer } : {}),
+      ...(opts?.resolvePendingInputId ? { resolvePendingInputId: opts.resolvePendingInputId } : {}),
+    });
+    if (res.syncedFlowId && ws.room.getSnapshot().flowId === res.syncedFlowId) {
+      ws.room.syncGoal(res.mandate.goal);
+    }
+    return { scopeUpdated: res.changed || res.deduped, mandate: res.mandate, result: res };
+  } catch (err) {
+    if (err instanceof MandateRevisionConflictError) {
+      return {
+        scopeUpdated: false,
+        mandate: err.currentMandate,
+        conflict: {
+          mandateId: err.mandateId, baseRev: err.baseRev, currentRev: err.currentRev,
+          conflictingFields: err.conflictingFields, currentMandate: err.currentMandate, error: err.message,
+        },
+      };
+    }
+    throw err;
+  }
+}
 
-  const nonGoalConstraints = (nonGoals ?? []).map((g) => (g.toLowerCase().startsWith("non-goal") ? g : `Non-goal: ${g}`));
-  const baseConstraints = nextConstraints ?? existing?.constraints ?? [];
-  const mergedConstraints = [...new Set([...baseConstraints, ...nonGoalConstraints])];
-  const mergedAcceptance = nextAcceptance ?? existing?.acceptance ?? [];
+export function applyMandateToolSet(
+  ws: ManagedWorkspace,
+  params: Record<string, unknown>,
+  scope?: { sessionId?: string | null; lockedMandate?: Mandate },
+  validStatuses?: readonly MandateStatus[],
+): { mandate: Mandate; epistemicItems: ReturnType<ManagedWorkspace["store"]["listEpistemicItems"]>; syncedFlowId?: string; deduped?: boolean; superseded?: boolean; conflict?: ScopeRevisionOutcome["conflict"] } {
+  const goal = asString(params.goal) ?? scope?.lockedMandate?.goal;
+  const explicitFlowId = asString(params.flowId);
+  const explicitMandateId = scope?.lockedMandate?.id ?? asString(params.mandateId);
+  const status = asString(params.status);
+  if (status && validStatuses && !validStatuses.includes(status as MandateStatus)) {
+    throw new Error(`Invalid mandate status "${status}".`);
+  }
+  const constraints = parsePatchStringArray(params.constraints);
+  const nonGoals = parsePatchStringArray(params.nonGoals);
+  const acceptance = parsePatchStringArray(params.acceptance);
+  const expectedCoverage = parsePatchExpectedCoverage(params.expectedCoverage);
+  const evidenceContracts = parsePatchEvidenceContracts(params.evidenceContracts);
+  const requestId = asString(params.requestId) ?? asString(params.idempotencyKey);
+  const sourceMessageId = asString(params.sourceMessageId);
+  const baseRev = typeof params.baseRev === "number" && Number.isInteger(params.baseRev) ? params.baseRev : undefined;
+  const hasAnyPatch = goal !== undefined || constraints !== undefined || nonGoals !== undefined
+    || acceptance !== undefined || expectedCoverage !== undefined || evidenceContracts !== undefined || status !== undefined;
+  if (!hasAnyPatch) throw new Error("enhance_mandate set requires a goal or fields to update.");
+  try {
+    const res = ws.store.reviseMandate({
+      ...(explicitFlowId ? { flowId: explicitFlowId } : {}),
+      ...(explicitMandateId ? { mandateId: explicitMandateId } : {}),
+      ...(scope?.sessionId && !scope?.lockedMandate && !explicitFlowId ? { sessionId: scope.sessionId } : {}),
+      ...(scope?.sessionId ? { sourceSessionId: scope.sessionId } : {}),
+      ...(goal !== undefined ? { goal } : {}),
+      ...(constraints !== undefined ? { constraints } : {}),
+      ...(nonGoals !== undefined ? { nonGoals } : {}),
+      ...(acceptance !== undefined ? { acceptance } : {}),
+      ...(expectedCoverage !== undefined ? { expectedCoverage } : {}),
+      ...(evidenceContracts !== undefined ? { evidenceContracts } : {}),
+      ...(status ? { status: status as MandateStatus } : {}),
+      ...(requestId ? { requestId } : {}),
+      ...(sourceMessageId ? { sourceMessageId } : {}),
+      ...(baseRev !== undefined ? { baseRev } : {}),
+      allowCreate: !explicitFlowId && !explicitMandateId,
+    });
+    if (res.syncedFlowId && ws.room.getSnapshot().flowId === res.syncedFlowId) {
+      ws.room.syncGoal(res.mandate.goal);
+    }
+    return {
+      mandate: res.mandate,
+      epistemicItems: ws.store.listEpistemicItems(res.mandate.id),
+      ...(res.syncedFlowId ? { syncedFlowId: res.syncedFlowId } : {}),
+      ...(res.deduped ? { deduped: true, superseded: res.superseded } : {}),
+    };
+  } catch (err) {
+    if (err instanceof MandateRevisionConflictError) {
+      return {
+        mandate: err.currentMandate,
+        epistemicItems: ws.store.listEpistemicItems(err.currentMandate.id),
+        conflict: {
+          mandateId: err.mandateId, baseRev: err.baseRev, currentRev: err.currentRev,
+          conflictingFields: err.conflictingFields, currentMandate: err.currentMandate, error: err.message,
+        },
+      };
+    }
+    throw err;
+  }
+}
 
-  const updated = ws.store.upsertMandate({
-    ...(existing?.id ? { id: existing.id } : mandateId ? { id: mandateId } : {}),
-    flowId,
-    goal: effectiveGoal,
-    constraints: mergedConstraints,
-    acceptance: mergedAcceptance,
-  });
-  syncMandateScopeToWorkspaceFlow(ws, updated, { flowId });
-  return { scopeUpdated: true, mandate: updated };
+export function executeMandateParams(
+  store: EnhanceStore, params: Record<string, unknown>, scope?: { sessionId?: string | null; lockedMandate?: Mandate },
+) {
+  const action = asString(params.action) ?? "get";
+  if (action === "get") {
+    const explicitFlowId = asString(params.flowId), explicitMandateId = asString(params.mandateId);
+    const mandate = scope?.lockedMandate
+      ? (store.getMandate(scope.lockedMandate.id) ?? scope.lockedMandate)
+      : (explicitFlowId || explicitMandateId
+          ? store.resolveMandateBinding({ flowId: explicitFlowId, mandateId: explicitMandateId, sessionId: scope?.sessionId }).mandate
+          : store.getActiveMandate({ sessionId: scope?.sessionId }));
+    return { mandate, epistemicItems: mandate ? store.listEpistemicItems(mandate.id) : [] };
+  }
+  if (action === "set") {
+    const goal = asString(params.goal) ?? scope?.lockedMandate?.goal;
+    const status = asString(params.status);
+    if (status && !MANDATE_STATUSES.includes(status as MandateStatus)) throw new Error(`Invalid mandate status "${status}".`);
+    const explicitFlowId = asString(params.flowId), explicitMandateId = scope?.lockedMandate?.id ?? asString(params.mandateId);
+    const constraints = parsePatchStringArray(params.constraints), nonGoals = parsePatchStringArray(params.nonGoals);
+    const acceptance = parsePatchStringArray(params.acceptance);
+    const expectedCoverage = parsePatchExpectedCoverage(params.expectedCoverage);
+    const evidenceContracts = parsePatchEvidenceContracts(params.evidenceContracts);
+    const requestId = asString(params.requestId) ?? asString(params.idempotencyKey);
+    const baseRev = typeof params.baseRev === "number" && Number.isInteger(params.baseRev) ? params.baseRev : undefined;
+    if (goal === undefined && constraints === undefined && nonGoals === undefined && acceptance === undefined && expectedCoverage === undefined && evidenceContracts === undefined && !status) {
+      throw new Error("enhance_mandate set requires a goal.");
+    }
+    const res = store.reviseMandate({
+      ...(explicitFlowId ? { flowId: explicitFlowId } : {}), ...(explicitMandateId ? { mandateId: explicitMandateId } : {}),
+      ...(scope?.sessionId && !scope?.lockedMandate && !explicitFlowId ? { sessionId: scope.sessionId } : {}),
+      ...(scope?.sessionId ? { sourceSessionId: scope.sessionId } : {}),
+      ...(goal !== undefined ? { goal } : {}), ...(constraints !== undefined ? { constraints } : {}),
+      ...(nonGoals !== undefined ? { nonGoals } : {}), ...(acceptance !== undefined ? { acceptance } : {}),
+      ...(expectedCoverage !== undefined ? { expectedCoverage } : {}), ...(evidenceContracts !== undefined ? { evidenceContracts } : {}),
+      ...(status ? { status: status as MandateStatus } : {}), ...(requestId ? { requestId } : {}),
+      ...(asString(params.sourceMessageId) ? { sourceMessageId: asString(params.sourceMessageId) } : {}),
+      ...(baseRev !== undefined ? { baseRev } : {}), allowCreate: !explicitFlowId && !explicitMandateId,
+    });
+    return {
+      mandate: res.mandate, epistemicItems: store.listEpistemicItems(res.mandate.id),
+      ...(res.syncedFlowId ? { syncedFlowId: res.syncedFlowId } : {}),
+      ...(res.deduped ? { deduped: true, superseded: res.superseded } : {}),
+    };
+  }
+  if (action === "add_item") {
+    const explicitFlowId = asString(params.flowId), explicitMandateId = asString(params.mandateId);
+    const resolved = scope?.lockedMandate
+      ? scope.lockedMandate.id
+      : (explicitFlowId || explicitMandateId
+          ? store.resolveMandateBinding({ flowId: explicitFlowId, mandateId: explicitMandateId, sessionId: scope?.sessionId }).mandate?.id
+          : store.getActiveMandate({ sessionId: scope?.sessionId })?.id);
+    if (!resolved) throw new Error("enhance_mandate add_item requires an active mandate.");
+    const kind = asString(params.kind), statement = asString(params.statement), status = asString(params.status);
+    if (!kind || !EPISTEMIC_KINDS.includes(kind as EpistemicKind)) throw new Error("add_item requires kind fact|hypothesis|inquiry|decision.");
+    if (!statement) throw new Error("enhance_mandate add_item requires a statement.");
+    if (status && !EPISTEMIC_STATUSES.includes(status as EpistemicStatus)) throw new Error(`Invalid epistemic status "${status}".`);
+    return {
+      item: store.addEpistemicItem({
+        mandateId: resolved, kind: kind as EpistemicKind, statement,
+        evidenceRef: asString(params.evidenceRef), verificationPlan: asString(params.verificationPlan),
+        ...(status ? { status: status as EpistemicStatus } : {}),
+      }),
+    };
+  }
+  if (action === "update_item") {
+    const itemId = asString(params.itemId), status = asString(params.status);
+    if (!itemId || !status || !EPISTEMIC_STATUSES.includes(status as EpistemicStatus)) throw new Error("update_item requires itemId and a valid status.");
+    return { item: store.updateEpistemicStatus(itemId, status as EpistemicStatus, asString(params.evidenceRef)) };
+  }
+  throw new Error(`Unknown enhance_mandate action "${action}".`);
 }

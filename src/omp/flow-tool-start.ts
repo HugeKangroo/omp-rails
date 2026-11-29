@@ -1,5 +1,7 @@
 import { canRoleUseCompanionTool } from "../core/policy.ts";
 import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
+import { enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
+import { parsePatchEvidenceContracts, parsePatchExpectedCoverage } from "./flow-scope-sync.ts";
 import { buildAndValidateStartGraph, formatGraphWavesSummary } from "./graph-dispatch.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import { decorateFlowDeliveryPayload, resolveVerifyFollowupContext } from "./hub-helpers.ts";
@@ -50,6 +52,14 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   const { roles, spec, validation, isGraphMode } = built;
   const perm = canRoleUseCompanionTool(activeRole, "enhance_flow", "start", roles);
   if (!perm.allowed) throw new Error(perm.reason);
+  const dispatchCheck = hub.inputSync.dispatchGuard.checkStartAllowed({
+    ws: targetWs,
+    sessionId: sid,
+    userTurnKey: hub.inputSync.getCurrentUserTurn(sid),
+    basedOnFlowId: asString(params.basedOnFlowId),
+    basedOnRev: typeof params.basedOnRev === "number" && Number.isInteger(params.basedOnRev) ? params.basedOnRev : undefined,
+  });
+  if (!dispatchCheck.allowed) return toolResult(dispatchCheck.payload);
   if (targetWs.room.hasActiveLeaseOwnership()) {
     const activeId = targetWs.room.getSnapshot().flowId ?? "unknown";
     return toolResult({
@@ -86,8 +96,14 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   try {
     const reqConstraints = [...new Set([...(followup?.mergedConstraints ?? []), ...(asStringArray(params.constraints) ?? [])])];
     const reqAcceptance = [...new Set([...(followup?.pendingVerification ?? []), ...(asStringArray(params.acceptance) ?? [])])];
+    const reqCoverage = parsePatchExpectedCoverage(params.expectedCoverage);
+    const reqContracts = parsePatchEvidenceContracts(params.evidenceContracts);
     const mandate = (goal || followup)
-      ? targetWs.store.upsertMandate({ goal: effectiveGoal, constraints: reqConstraints, acceptance: reqAcceptance, flowId })
+      ? targetWs.store.upsertMandate({
+          goal: effectiveGoal, constraints: reqConstraints, acceptance: reqAcceptance, flowId,
+          ...(reqCoverage !== undefined ? { expectedCoverage: reqCoverage } : {}),
+          ...(reqContracts !== undefined ? { evidenceContracts: reqContracts } : {}),
+        })
       : existingMandate!;
     const initialHandoffId = asString(params.initialHandoffId);
     let initialHandoff: HandoffEnvelope | null = initialHandoffId
@@ -99,20 +115,36 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     }
     const maxRepairRounds = spec.policies.maxRepairRounds;
     const background = params.wait === true ? false : Boolean(ctx?.hasUI);
+    const initialMandateRev = mandate.rev, initialGoal = mandate.goal;
+    const curTurnKey = hub.inputSync.getCurrentUserTurn(sid);
+    if (curTurnKey) {
+      hub.inputSync.dispatchGuard.recordDispatch({
+        sessionId: sid, userTurnKey: curTurnKey, cwd: targetWs.cwd, flowId,
+        mandateId: mandate.id, initialMandateRev, initialGoal, createdAt: new Date().toISOString(),
+      });
+    }
     const started = await targetWs.startManagedFlow({
       ctx, originWs, flowId, roles, mandate, initialHandoff, maxRepairRounds, background,
-      ...(background ? {} : { signal }),
+      ...(background ? {} : { signal, registerSyncWait: (h) => hub.inputSync.registerSyncWait({ sessionId: sid, ws: targetWs, ...h }) }),
       ...(isGraphMode ? { graphSpec: spec, graphValidation: validation } : {}),
       ...(followup ? { verifiedSourceFlowId: followup.sourceFlowId, inheritedVerificationChecks: followup.inheritedChecks } : {}),
     });
     hub.syncGlobalUi(ctx, originWs);
+    if ((started as Record<string, unknown>)?.detachedOnUserInput === true) {
+      return toolResult(started);
+    }
     const meta = followup
       ? { verifiedSourceFlowId: followup.sourceFlowId, artifactIntegrity: followup.artifactChecks, hasArtifactDrift: followup.hasArtifactDrift }
       : {};
-    return toolResult(decorateFlowDeliveryPayload(
+    const decorated = decorateFlowDeliveryPayload(
       { ...(started as object), ...meta, ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) },
       followup ? { inheritedChecks: followup.inheritedChecks } : undefined,
-    ));
+    );
+    return toolResult(
+      background
+        ? { ...decorated, mandateId: mandate.id, mandateRev: mandate.rev }
+        : enrichAuthoritativeFlowPayload(targetWs, decorated, { flowId, mandateId: mandate.id, initialMandateRev, initialGoal }),
+    );
   } catch (startErr) {
     if (!targetWs.room.hasActiveLeaseOwnership() || targetWs.room.getSnapshot().flowId !== flowId) {
       try { targetWs.store.releaseProjectFlowLease(flowId, preflightLease.leaseToken); } catch {}

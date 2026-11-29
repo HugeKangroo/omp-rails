@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type {
-  EvidenceContractSpec, ExpectedCoverageSpec, ObservedToolCall, VerificationScope, VerifiedFact,
+  ArtifactRecord, EvidenceContractSpec, ExpectedCoverageSpec, Mandate, ObservedToolCall, VerificationScope, VerifiedFact,
 } from "../core/types.ts";
 import { stripEvidenceSelectorAndNotes } from "./evidence.ts";
 
@@ -191,6 +191,114 @@ function tryExtractJsonObjects(raw: string): unknown[] {
   return [];
 }
 
+const ACCEPTANCE_FILE_TOKEN_RE = /(?:^|[\s`"'(\[（【：:,，])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,7})(?=$|[\s`"'.,;:!?)\]）】。，；！？])/g;
+const NON_FILE_EXTS = new Set(["com", "org", "net", "io", "dev", "ai", "edu", "gov", "eg", "ie", "vs", "etc"]);
+const NEGATED_ACCEPTANCE_CTX_RE = /(?:\b(?:no|not|without|remove|removed|delete|deleted|drop|dropped|exclude|excluded|omit|omitted|obsolete|cancel|cancelled|avoid|never|forbid|forbidden|absent)\b|不要|不得|删除|移除|去掉|取消|不生成|不交付|作废|排除|不应)/i;
+
+function extractPositiveAcceptanceFileRefs(acceptance: readonly string[]): Array<{ path: string; criterion: string }> {
+  const out: Array<{ path: string; criterion: string }> = [];
+  const seen = new Set<string>();
+  for (const criterion of acceptance) {
+    for (const m of criterion.matchAll(ACCEPTANCE_FILE_TOKEN_RE)) {
+      const token = m[1]!.replace(/^\.\//, "");
+      const idx = (m.index ?? 0) + m[0].indexOf(m[1]!);
+      if (idx >= 3 && criterion.slice(idx - 3, idx) === "://") continue;
+      if (idx >= 1 && criterion[idx - 1] === "@") continue;
+      const ext = token.slice(token.lastIndexOf(".") + 1).toLowerCase();
+      if (NON_FILE_EXTS.has(ext)) continue;
+      const prefix = criterion.slice(Math.max(0, idx - 32), idx);
+      const suffix = criterion.slice(idx + m[1]!.length, idx + m[1]!.length + 18);
+      if (NEGATED_ACCEPTANCE_CTX_RE.test(prefix) || NEGATED_ACCEPTANCE_CTX_RE.test(suffix)) continue;
+      const key = token.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ path: token, criterion });
+    }
+  }
+  return out;
+}
+
+export function verifyAcceptanceDeliverables(input: {
+  mandate: Mandate;
+  afterPaths: readonly string[];
+  artifacts: readonly ArtifactRecord[];
+  observedCalls: readonly ObservedToolCall[];
+  verifiedFacts: readonly VerifiedFact[];
+  scope?: VerificationScope;
+}): void {
+  if (input.mandate.rev <= 1 || input.mandate.acceptance.length === 0) return;
+  const requiredFiles = extractPositiveAcceptanceFileRefs(input.mandate.acceptance);
+  if (requiredFiles.length === 0) return;
+  const afterSet = new Set(input.afterPaths);
+  const touchedSet = new Set<string>([
+    ...input.artifacts.map((a) => a.path),
+    ...input.observedCalls.flatMap((c) => c.touchedPaths ?? []).map((p) => p.replace(/^\.\//, "")),
+  ]);
+  for (const req of requiredFiles) {
+    const matched = afterSet.has(req.path)
+      ? req.path
+      : input.afterPaths.find((p) => p.endsWith(`/${req.path}`));
+    if (!matched) {
+      if (isMissingKeyDisclosed(req.path, input.scope)) continue;
+      throw new Error(
+        `Missing required deliverable "${req.path}" for mandate rev ${input.mandate.rev} acceptance ("${req.criterion}"). Create and verify "${req.path}" or explicitly disclose the gap in verificationScope.`,
+      );
+    }
+    const wasTouched = touchedSet.has(matched)
+      || touchedSet.has(req.path)
+      || input.verifiedFacts.some((f) => f.evidenceRef.includes(matched) || f.evidenceRef.includes(req.path));
+    if (!wasTouched && !isMissingKeyDisclosed(req.path, input.scope)) {
+      throw new Error(
+        `Unverified deliverable "${matched}" for mandate rev ${input.mandate.rev} acceptance ("${req.criterion}"): deliverable was not written or verified during this revision.`,
+      );
+    }
+  }
+}
+
+function collectOpenDisclosureTexts(scope?: VerificationScope): string[] {
+  if (!scope) return [];
+  return [
+    ...(scope.unchecked ?? []),
+    ...(scope.environmentGaps ?? []),
+    ...(scope.checks ?? []).filter((c) => c.status !== "passed").flatMap((c) => [c.id, c.label ?? "", c.artifactPath ?? "", c.detail ?? ""]),
+  ].map((s) => s.trim()).filter(Boolean);
+}
+
+const GAP_STOP_TOKENS = new Set(["status", "value", "true", "false", "item", "items", "count", "total", "checked", "expected", "actual", "result", "state"]);
+
+function isSingleEvidenceGapDisclosed(filePath: string | undefined, gap: string, scope?: VerificationScope): boolean {
+  const openTexts = collectOpenDisclosureTexts(scope);
+  if (openTexts.length === 0) return false;
+  if (filePath) {
+    const base = path.basename(filePath);
+    if (openTexts.some((t) => t.toLowerCase().includes(filePath.toLowerCase()) || t.toLowerCase().includes(base.toLowerCase()))) return true;
+  }
+  const ratio = /^([^=]+)=(\d+)\s*<\s*([^=]+)=(\d+)$/.exec(gap.trim());
+  if (ratio) {
+    const [, actField, actVal, expField, expVal] = ratio;
+    const ratioRe = new RegExp(`(?<!\\d)${actVal}\\s*\\/\\s*${expVal}(?!\\d)`);
+    if (openTexts.some((t) => ratioRe.test(t))) return true;
+    const nounTokens = [...toSnakeKey(actField!).split("_"), ...toSnakeKey(expField!).split("_")].filter((t) => t.length >= 3 && !GAP_STOP_TOKENS.has(t));
+    if (nounTokens.length > 0 && openTexts.some((t) => nounTokens.some((tok) => new RegExp(`\\b${escapeRe(tok)}\\b`, "i").test(t)))) return true;
+    return false;
+  }
+  const arrMatch = /^([^=]+)=\[([^\]]+)\]$/.exec(gap.trim());
+  if (arrMatch) {
+    const keys = arrMatch[2]!.split(",").map((s) => s.trim()).filter(Boolean);
+    if (keys.length > 0 && keys.every((k) => isMissingKeyDisclosed(k, scope))) return true;
+  }
+  const eqMatch = /^([^=]+)=(.+)$/.exec(gap.trim());
+  if (eqMatch) {
+    const snakeField = toSnakeKey(eqMatch[1]!);
+    if (snakeField === "has_more" || snakeField === "partial" || snakeField === "incomplete" || snakeField === "truncated" || snakeField.includes("cursor")) {
+      return openTexts.some((t) => /(?:cursor|page|more|truncat|partial|incomplete|分页|未完|截断|部分)/i.test(t));
+    }
+    const tokens = snakeField.split("_").filter((t) => t.length >= 3 && !GAP_STOP_TOKENS.has(t));
+    if (tokens.length > 0 && openTexts.some((t) => tokens.some((tok) => new RegExp(`\\b${escapeRe(tok)}\\b`, "i").test(t)))) return true;
+  }
+  return false;
+}
+
 export function verifyEvidenceGapConsistency(
   cwd: string,
   observedCalls: readonly ObservedToolCall[],
@@ -199,17 +307,13 @@ export function verifyEvidenceGapConsistency(
   scope?: VerificationScope,
   contracts?: readonly EvidenceContractSpec[],
 ): void {
-  const hasOpenScope = (scope?.unchecked?.length ?? 0) > 0
-    || (scope?.environmentGaps?.length ?? 0) > 0
-    || Boolean(scope?.checks?.some((c) => c.status !== "passed"));
-  if (hasOpenScope) return;
   const hasContracts = Boolean(contracts && contracts.length > 0);
   if (hasContracts) {
     for (const contract of contracts!) {
       if (!contract.filePath) continue;
       const parsed = readJsonAtPath(path.resolve(cwd, contract.filePath));
       if (parsed === undefined) continue;
-      const gaps = detectStructuredEvidenceGaps(parsed, [contract]);
+      const gaps = detectStructuredEvidenceGaps(parsed, [contract]).filter((g) => !isSingleEvidenceGapDisclosed(contract.filePath, g, scope));
       if (gaps.length > 0) {
         throw new Error(
           `Contradictory ready handoff: evidence contract "${contract.filePath}" reports incomplete/unverified state (${gaps.join("; ")}), yet ready handoff did not record the gap in verificationScope.checks / unchecked / environmentGaps.`,
@@ -225,32 +329,39 @@ export function verifyEvidenceGapConsistency(
     const filtered = relPath ? contracts.filter((c) => !c.filePath || c.filePath === relPath) : contracts;
     return filtered.length > 0 ? filtered : undefined;
   };
-  const inspectRef = (ref: string): string[] => {
-    const found: string[] = [];
+  const inspectRef = (ref: string): Array<{ filePath?: string; gap: string }> => {
+    const found: Array<{ filePath?: string; gap: string }> = [];
+    const seen = new Set<string>();
+    const add = (filePath: string | undefined, list: readonly string[]) => {
+      for (const gap of list) {
+        const k = `${filePath ?? ""}\0${gap}`;
+        if (!seen.has(k)) { seen.add(k); found.push({ filePath, gap }); }
+      }
+    };
     const call = callById.get(ref);
     if (call) {
       if (call.outputSnippet) {
-        for (const obj of tryExtractJsonObjects(call.outputSnippet)) found.push(...detectStructuredEvidenceGaps(obj, matchContracts()));
+        for (const obj of tryExtractJsonObjects(call.outputSnippet)) add(undefined, detectStructuredEvidenceGaps(obj, matchContracts()));
       }
       for (const p of call.touchedPaths ?? []) {
         if (!p.toLowerCase().endsWith(".json")) continue;
         const parsed = readJsonAtPath(path.resolve(cwd, p));
-        if (parsed !== undefined) found.push(...detectStructuredEvidenceGaps(parsed, matchContracts(p)));
+        if (parsed !== undefined) add(p, detectStructuredEvidenceGaps(parsed, matchContracts(p)));
       }
     } else {
       const stripped = stripEvidenceSelectorAndNotes(ref);
       if (stripped.toLowerCase().endsWith(".json")) {
         const parsed = readJsonAtPath(path.resolve(cwd, stripped));
-        if (parsed !== undefined) found.push(...detectStructuredEvidenceGaps(parsed, matchContracts(stripped)));
+        if (parsed !== undefined) add(stripped, detectStructuredEvidenceGaps(parsed, matchContracts(stripped)));
       }
     }
-    return [...new Set(found)];
+    return found;
   };
   for (const fact of verifiedFacts) {
-    const gaps = inspectRef(fact.evidenceRef.trim());
-    if (gaps.length > 0) {
+    const undisclosed = inspectRef(fact.evidenceRef.trim()).filter((it) => !isSingleEvidenceGapDisclosed(it.filePath, it.gap, scope));
+    if (undisclosed.length > 0) {
       throw new Error(
-        `Contradictory ready handoff: evidence "${fact.evidenceRef}" reports incomplete/unverified state (${gaps.join("; ")}), yet claim "${fact.claim}" asserts full completion without recording the gap in verificationScope.checks / unchecked / environmentGaps.`,
+        `Contradictory ready handoff: evidence "${fact.evidenceRef}" reports incomplete/unverified state (${undisclosed.map((u) => u.gap).join("; ")}), yet claim "${fact.claim}" asserts full completion without recording the gap in verificationScope.checks / unchecked / environmentGaps.`,
       );
     }
   }

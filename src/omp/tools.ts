@@ -10,7 +10,7 @@ import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.
 import { executeRoleStep, type RoleStepContext, type RoleSupervisorConfig } from "../flow/orchestrator.ts";
 import { cancelJob, readJobLogTail, reconcileJobs, startBackgroundJob } from "../jobs/runner.ts";
 import { watchBackgroundJob, type SupervisorInspector } from "../jobs/supervisor.ts";
-import { syncMandateScopeToWorkspaceFlow } from "./flow-scope-sync.ts";
+import { applyMandateToolSet, executeMandateParams } from "./flow-scope-sync.ts";
 import { registerFlowTool } from "./flow-tool.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import type { ForegroundWorkflowController } from "./workflow-fg.ts";
@@ -121,56 +121,6 @@ function extractForegroundUsage(ctx: any): UsageSummary | null {
 
 const toolResult = (payload: unknown, isError = false) => ({ content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], ...(isError ? { isError: true } : {}) });
 const toolError = (error: unknown) => toolResult({ error: error instanceof Error ? error.message : String(error) }, true);
-
-function executeMandateParams(
-  store: EnhanceStore, params: Record<string, unknown>, scope?: { sessionId?: string | null; lockedMandate?: Mandate },
-) {
-  const action = asString(params.action) ?? "get";
-  if (action === "get") {
-    const mandate = scope?.lockedMandate
-      ? (store.getMandate(scope.lockedMandate.id) ?? scope.lockedMandate)
-      : store.getActiveMandate({ sessionId: scope?.sessionId });
-    return { mandate, epistemicItems: mandate ? store.listEpistemicItems(mandate.id) : [] };
-  }
-  if (action === "set") {
-    const goal = asString(params.goal) ?? scope?.lockedMandate?.goal;
-    if (!goal) throw new Error("enhance_mandate set requires a goal.");
-    const status = asString(params.status);
-    if (status && !MANDATE_STATUSES.includes(status as MandateStatus)) throw new Error(`Invalid mandate status "${status}".`);
-    const explicitFlowId = asString(params.flowId);
-    const flowCp = explicitFlowId ? store.getFlowCheckpoint(explicitFlowId) : null;
-    const mandateId = scope?.lockedMandate?.id ?? asString(params.mandateId) ?? flowCp?.mandateId;
-    const mandate = store.upsertMandate({
-      ...(mandateId ? { id: mandateId } : {}),
-      ...(explicitFlowId ? { flowId: explicitFlowId } : {}),
-      ...(scope?.sessionId && !scope?.lockedMandate && !explicitFlowId ? { sessionId: scope.sessionId } : {}),
-      goal, constraints: asStringArray(params.constraints), acceptance: asStringArray(params.acceptance),
-      ...(status ? { status: status as MandateStatus } : {}),
-    });
-    return { mandate, epistemicItems: store.listEpistemicItems(mandate.id) };
-  }
-  if (action === "add_item") {
-    const mandateId = scope?.lockedMandate?.id ?? asString(params.mandateId) ?? store.getActiveMandate({ sessionId: scope?.sessionId })?.id;
-    if (!mandateId) throw new Error("enhance_mandate add_item requires an active mandate.");
-    const kind = asString(params.kind), statement = asString(params.statement), status = asString(params.status);
-    if (!kind || !EPISTEMIC_KINDS.includes(kind as EpistemicKind)) throw new Error("add_item requires kind fact|hypothesis|inquiry|decision.");
-    if (!statement) throw new Error("enhance_mandate add_item requires a statement.");
-    if (status && !EPISTEMIC_STATUSES.includes(status as EpistemicStatus)) throw new Error(`Invalid epistemic status "${status}".`);
-    return {
-      item: store.addEpistemicItem({
-        mandateId, kind: kind as EpistemicKind, statement,
-        evidenceRef: asString(params.evidenceRef), verificationPlan: asString(params.verificationPlan),
-        ...(status ? { status: status as EpistemicStatus } : {}),
-      }),
-    };
-  }
-  if (action === "update_item") {
-    const itemId = asString(params.itemId), status = asString(params.status);
-    if (!itemId || !status || !EPISTEMIC_STATUSES.includes(status as EpistemicStatus)) throw new Error("update_item requires itemId and a valid status.");
-    return { item: store.updateEpistemicStatus(itemId, status as EpistemicStatus, asString(params.evidenceRef)) };
-  }
-  throw new Error(`Unknown enhance_mandate action "${action}".`);
-}
 
 async function executeJobParams(input: {
   store: EnhanceStore; cwd: string; role: RoleSpec | null; params: Record<string, unknown>;
@@ -315,18 +265,23 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
     description: "Set or read the active Mandate, and add/update epistemic-board items (optionally scoped to cwd).",
     parameters: kit.obj({
       action: kit.en(["set", "get", "add_item", "update_item"]), cwd: kit.str(), goal: kit.str(),
-      constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()), mandateId: kit.str(),
-      status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES]), kind: kit.en(EPISTEMIC_KINDS),
+      constraints: kit.arr(kit.str()), nonGoals: kit.arr(kit.str()), acceptance: kit.arr(kit.str()),
+      expectedCoverage: kit.arr(kit.obj({ filePath: kit.str(), arrayPath: kit.str(), keyField: kit.str(), requiredKeys: kit.arr(kit.anyOf([kit.str(), kit.num()])), label: kit.str() }, ["filePath", "keyField", "requiredKeys"])),
+      evidenceContracts: kit.arr(kit.obj({ filePath: kit.str(), expectedCountField: kit.str(), actualCountField: kit.str(), cursorField: kit.str(), hasMoreField: kit.str(), checkStatusField: kit.str(), incompleteStatusValues: kit.arr(kit.str()), missingArrayField: kit.str() }, [])),
+      requestId: kit.str(), idempotencyKey: kit.str(), baseRev: kit.num(), sourceMessageId: kit.str(),
+      mandateId: kit.str(), status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES]), kind: kit.en(EPISTEMIC_KINDS),
       flowId: kit.str(), statement: kit.str(), evidenceRef: kit.str(), verificationPlan: kit.str(), itemId: kit.str(),
     }, ["action"]),
     async execute(params, ctx) {
       try {
         const originWs = hub.getWorkspace(ctx), ws = hub.resolveTargetWorkspace(originWs, asString(params.cwd), ctx);
-        const res = executeMandateParams(ws.store, params, { sessionId: originWs.getSessionId(ctx) });
-        const synced = asString(params.action) === "set" && "mandate" in res && res.mandate
-          ? syncMandateScopeToWorkspaceFlow(ws, res.mandate, { flowId: asString(params.flowId) })
-          : {};
-        return toolResult({ cwd: ws.cwd, ...res, ...synced });
+        const sid = originWs.getSessionId(ctx);
+        if (asString(params.action) === "set") {
+          const out = applyMandateToolSet(ws, params, { sessionId: sid }, MANDATE_STATUSES);
+          if (out.conflict) return toolResult({ ok: false, conflict: true, cwd: ws.cwd, ...out.conflict }, true);
+          return toolResult({ cwd: ws.cwd, ...out });
+        }
+        return toolResult({ cwd: ws.cwd, ...executeMandateParams(ws.store, params, { sessionId: sid }) });
       } catch (err) { return toolError(err); }
     },
   });

@@ -327,7 +327,7 @@ export function handleRejection(
 ): void {
   const fromSpec = getNodeSpec(next, fromNodeId);
   const descMap = computeDescendantMap(next.spec.nodes);
-  if (isPureReadOnlyGraph(next, opts?.isRoleReadOnly) && (descMap.get(fromNodeId)?.size ?? 0) === 0) {
+  if (!explicitTarget && isPureReadOnlyGraph(next, opts?.isRoleReadOnly) && (descMap.get(fromNodeId)?.size ?? 0) === 0) {
     next.nodes[fromNodeId]!.status = "succeeded"; next.nodes[fromNodeId]!.endedAt = nowIso; next.reason = feedback;
     evaluateFlowSettlement(next, commands, nowIso);
     return;

@@ -1,42 +1,21 @@
 import { randomUUID } from "node:crypto";
 import type {
-  FlowCommand,
-  FlowEvent,
-  FlowGraphPatch,
-  FlowGraphSpec,
-  FlowMachineState,
-  GraphValidationResult,
+  FlowCommand, FlowEvent, FlowGraphPatch, FlowGraphSpec, FlowMachineState, GraphValidationResult,
 } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveNodeEffectiveRole } from "../core/scope.ts";
 import type { EnhanceStore } from "../core/store.ts";
-import type {
-  FlowRunResult,
-  FlowStepResult,
-  FlowUserSteer,
-  HandoffEnvelope,
-  Mandate,
-  RoleSpec,
-} from "../core/types.ts";
+import type { FlowRunResult, FlowStepResult, FlowUserSteer, HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
 import {
-  appendBoardEntrySafe, buildStaleMandateNodeEvent, finalizeMandateOrBlockState, renderBoardContextForNode, resolveLiveNodeBrief,
+  appendBoardEntrySafe, applyMandateMachineChecksToRole, buildStaleMandateNodeEvent, finalizeMandateOrBlockState,
+  renderBoardContextForNode, resolveGraphContractTargetNodeId, resolveLiveNodeBrief, waitForPendingInputAdjudication,
 } from "./board.ts";
 import {
-  applyLivePatchOnState,
-  resolveUpstreamHandoff,
-  runDeterministicGate,
-  snapshotReferencedRoles,
-  type LivePatchHandler,
-  type LivePatchResult,
-  type WorktreeManagerLike,
+  applyLivePatchOnState, resolveUpstreamHandoff, runDeterministicGate, snapshotReferencedRoles,
+  type LivePatchHandler, type LivePatchResult, type WorktreeManagerLike,
 } from "./executor-gate.ts";
 import { createInitialFlowState, isFlowTerminal, transitionFlow } from "./machine.ts";
-import {
-  executeRoleStep,
-  type RoleSessionPoolLike,
-  type RoleSessionRunner,
-  type RoleSupervisorConfig,
-} from "./orchestrator.ts";
+import { executeRoleStep, type RoleSessionPoolLike, type RoleSessionRunner, type RoleSupervisorConfig } from "./orchestrator.ts";
 import type { FlowObserver } from "./state.ts";
 import { migrateLegacySubStateMachine } from "./workflow.ts";
 
@@ -113,6 +92,7 @@ export async function executeFlowGraph(
     cmd: Extract<FlowCommand, { type: "DISPATCH_ROLE_NODE" }>,
     nodeSignal: AbortSignal,
     isInternalAbort: () => boolean,
+    preemptDepth = 0,
   ): Promise<void> => {
     const spec = state.spec.nodes.find((n) => n.id === cmd.nodeId);
     if (!spec || !spec.role) {
@@ -132,7 +112,9 @@ export async function executeFlowGraph(
       return;
     }
     const currentMandate = resolveLiveMandate();
-    const effRole = spec.isWorkflowPhase ? { ...narrowed.role, id: `${baseRole.id}__${spec.id.split("__").slice(1).join("__") || spec.id}` } : narrowed.role;
+    const contractTargetId = resolveGraphContractTargetNodeId(state.spec.nodes, roleOf);
+    const checkedRole = applyMandateMachineChecksToRole(narrowed.role, currentMandate, { isContractTarget: spec.id === contractTargetId, initialMandateRev });
+    const effRole = spec.isWorkflowPhase ? { ...checkedRole, id: `${baseRole.id}__${spec.id.split("__").slice(1).join("__") || spec.id}` } : checkedRole;
     const boardContext = renderBoardContextForNode({ store: input.store, flowId: input.flowId, nodeSpec: spec });
     const nodeBrief = resolveLiveNodeBrief(spec.brief, currentMandate, initialMandateRev, initialGoal);
     const toTarget = state.spec.nodes.find((n) => n.dependsOn.includes(spec.id))?.id ?? "user";
@@ -174,6 +156,10 @@ export async function executeFlowGraph(
       : await runStepInCwd(effCwd);
     if (isInternalAbort()) return;
     if (!res.ok) {
+      if (res.status === "revision_preempted" && preemptDepth < 4) {
+        await executeRoleDispatch({ ...cmd, stageId: `${cmd.stageId}-rev${preemptDepth + 1}`, reuseSession: false, repairFeedback: "Mandate was revised mid-stage; supersede prior draft and execute strictly against the latest revision." }, nodeSignal, isInternalAbort, preemptDepth + 1);
+        return;
+      }
       if (res.status === "cancelled") {
         if (input.signal?.aborted || input.observer?.isCancelled?.()) pushEvent({ type: "FLOW_CANCEL", reason: res.reason });
         return;
@@ -196,17 +182,14 @@ export async function executeFlowGraph(
     }
     if (env.verdict === "blocked") { pushEvent({ type: "NODE_BLOCKED", nodeId: cmd.nodeId, handoff: env, reason: env.summary }); return; }
     if (env.verdict === "rejected") {
-      pushEvent({
-        type: "NODE_REJECTED", nodeId: cmd.nodeId, handoff: env,
-        ...(env.toTarget && state.nodes[env.toTarget] ? { targetNodeId: env.toTarget } : {}),
-        feedback: env.feedbackForUpstream ?? env.summary,
-      });
+      await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, nodeSignal);
+      const staleRej = buildStaleMandateNodeEvent({ state, nodeId: cmd.nodeId, readOnly: isRoleReadOnly(effRole), store: input.store, mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g) });
+      if (staleRej) { pushEvent(staleRej); return; }
+      pushEvent({ type: "NODE_REJECTED", nodeId: cmd.nodeId, handoff: env, ...(env.toTarget && state.nodes[env.toTarget] ? { targetNodeId: env.toTarget } : {}), feedback: env.feedbackForUpstream ?? env.summary });
       return;
     }
-    const staleEv = buildStaleMandateNodeEvent({
-      state, nodeId: cmd.nodeId, readOnly: isRoleReadOnly(effRole), store: input.store,
-      mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g),
-    });
+    await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, nodeSignal);
+    const staleEv = buildStaleMandateNodeEvent({ state, nodeId: cmd.nodeId, readOnly: isRoleReadOnly(effRole), store: input.store, mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g) });
     if (staleEv) { pushEvent(staleEv); return; }
     let commitRef: string | null = (previewUpdated as { commitRef: string; commitSha: string } | null)?.commitRef ?? null;
     const commitSha: string | null = (previewUpdated as { commitRef: string; commitSha: string } | null)?.commitSha ?? null;

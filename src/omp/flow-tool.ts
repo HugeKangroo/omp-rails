@@ -5,6 +5,8 @@ import { evaluateHumanReply } from "../flow/human-policy.ts";
 import { getUnmetResumeDependencies } from "../flow/machine-helpers.ts";
 import { isCheckpointResumable, parseDirectedSteer, snapshotFromCheckpoint } from "../flow/state.ts";
 import { migrateLegacySubStateMachine, resolveLegacyTargetNodeId } from "../flow/workflow.ts";
+import { enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
+import { waitForFlowSettlement } from "./flow-input-sync.ts";
 import { applySteerScopeRevision } from "./flow-scope-sync.ts";
 import { buildFlowToolParameters, type SchemaKitLike } from "./flow-schema.ts";
 import { executeStartFlowTool } from "./flow-tool-start.ts";
@@ -148,24 +150,58 @@ export function registerFlowTool(
             resolvedFlowId = candidates[0]?.flowId ?? targetWs.room.getSnapshot().flowId ?? undefined;
           }
           if (!resolvedFlowId) throw new Error(`No active or resumable Flow found in ${targetWs.cwd}.`);
-          const scopeRev = applySteerScopeRevision(targetWs, resolvedFlowId, params);
-          const scopeMeta = scopeRev.scopeUpdated && scopeRev.mandate
-            ? { scopeUpdated: true, mandateRev: scopeRev.mandate.rev, goal: scopeRev.mandate.goal }
+          const sid = originWs.getSessionId(ctx);
+          const { text: steerText, targetRole } = parseDirectedSteer(msg);
+          const ownsLive = targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === resolvedFlowId;
+          const steerIdParam = asString(params.steerId) ?? asString(params.requestId) ?? asString(params.idempotencyKey);
+          const scopeRev = applySteerScopeRevision(targetWs, resolvedFlowId, params, {
+            sourceSessionId: sid,
+            sourceMessageId: asString(params.sourceMessageId),
+            resolvePendingInputId: asString(params.requestId) ?? asString(params.sourceMessageId),
+            ...(!ownsLive ? { steer: { ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null } } : {}),
+          });
+          if (scopeRev.conflict) {
+            return toolResult({ ok: false, conflict: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...scopeRev.conflict }, true);
+          }
+          const scopeMeta = scopeRev.mandate
+            ? {
+                ...(scopeRev.scopeUpdated ? { scopeUpdated: true } : {}),
+                mandateRev: scopeRev.mandate.rev,
+                goal: scopeRev.mandate.goal,
+                ...(scopeRev.result?.deduped ? { deduped: true, appliedRev: scopeRev.result.appliedRev, superseded: scopeRev.result.superseded } : {}),
+              }
             : {};
-          if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === resolvedFlowId) {
-            const res = await targetWs.room.postUserSteer(msg, ctx);
+          if (ownsLive) {
+            const res = scopeRev.result?.deduped
+              ? { deliveryState: "deduped", delivered: true, deduped: true, activeStageId: targetWs.room.getSnapshot().activeStageId }
+              : await targetWs.room.postUserSteer(msg, ctx);
+            if (scopeRev.result?.changed) await targetWs.room.preemptActiveStageForRevision();
+            if (params.wait === true) {
+              const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, signal });
+              return toolResult({ ok: true, ...scopeMeta, ...settled });
+            }
             return toolResult({ ok: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...scopeMeta, ...res, status: targetWs.room.getSnapshot().status });
           }
-          const { text: steerText, targetRole } = parseDirectedSteer(msg);
           const liveCp = !targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(resolvedFlowId) : null;
           if (!liveCp) throw new Error(`Unknown flowId "${resolvedFlowId}".`);
-          const appended = targetWs.store.appendFlowSteer(resolvedFlowId, { text: steerText, targetRole: targetRole ?? null });
+          const appended = scopeRev.result?.steer ?? targetWs.store.appendFlowSteer(resolvedFlowId, {
+            ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null,
+          });
           if (!targetWs.room.isRunning() && targetWs.room.getSnapshot().flowId === resolvedFlowId && liveCp.status !== "running") {
             const updatedCp = targetWs.store.getFlowCheckpoint(resolvedFlowId);
             if (updatedCp) targetWs.room.syncFromCheckpoint(updatedCp, ctx);
           }
+          if (params.wait === true && liveCp.status === "running") {
+            const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, signal });
+            return toolResult({ ok: true, steerId: appended.steerId, ...scopeMeta, ...settled });
+          }
+          if (liveCp.status === "running") {
+            hub.watchRemoteFlowSettlement(targetWs, resolvedFlowId, sid, scopeRev.mandate?.rev ?? 1, originWs, ctx);
+          }
           return toolResult({
-            ok: true, deliveryState: "saved_pending_delivery", delivered: false, savedToCheckpoint: true, steerId: appended.steerId,
+            ok: true, deliveryState: scopeRev.result?.deduped ? "deduped" : "saved_pending_delivery", delivered: false,
+            savedToCheckpoint: true, steerId: appended.steerId,
+            ...(liveCp.status === "running" ? { deliveryNote: "Original Flow revised in-flight and is still running; do NOT announce final delivery until settlement completes (pass wait=true to await final verified result)." } : {}),
             ...(targetRole ? { queuedForRole: targetRole } : {}), ...scopeMeta, cwd: targetWs.cwd, flowId: resolvedFlowId, status: liveCp.status, activeStageId: null,
           });
         }
@@ -314,7 +350,8 @@ export function registerFlowTool(
               { ...(reqNodeId ? { targetNodeId: reqNodeId } : {}), ...(effectiveReplyText ? { replyText: effectiveReplyText } : {}) },
             );
             hub.syncGlobalUi(ctx, originWs);
-            return toolResult(decorateFlowDeliveryPayload({ ...(res as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) }));
+            const dec = decorateFlowDeliveryPayload({ ...(res as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) });
+            return toolResult(background ? dec : enrichAuthoritativeFlowPayload(targetWs, dec, { flowId: targetFlowId }));
           } catch (err) {
             if (err instanceof ProjectBusyError) {
               return toolResult({

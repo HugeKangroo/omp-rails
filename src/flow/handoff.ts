@@ -17,7 +17,8 @@ import {
   stripEvidenceSelectorAndNotes, verifyAlgoDeliverables, verifyQaTestExecution,
 } from "./evidence.ts";
 import {
-  aggregatePendingVerification, buildInheritedCheckSeeds, verifyDeliverableCoverage, verifyEvidenceGapConsistency,
+  aggregatePendingVerification, buildInheritedCheckSeeds, verifyAcceptanceDeliverables,
+  verifyDeliverableCoverage, verifyEvidenceGapConsistency,
 } from "./handoff-coverage.ts";
 
 export { aggregatePendingVerification, buildInheritedCheckSeeds, isRecognizedTestCommand };
@@ -278,6 +279,9 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     const liveArt = relArtPath ? after.get(relArtPath) : undefined;
     const evidenceRef = raw.evidenceRef?.trim();
     if (raw.status === "passed") {
+      if (relArtPath && !liveArt) {
+        throw new Error(`Cannot mark verification check "${id}" as passed: artifact "${relArtPath}" does not exist on disk.`);
+      }
       if (evidenceRef) {
         const stripped = stripEvidenceSelectorAndNotes(evidenceRef);
         const normEv = stripped ? normalizeRelPath(path.relative(resolvedCwd, path.resolve(resolvedCwd, stripped))) : "";
@@ -326,6 +330,9 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     if (coverageSpecs.length > 0) verifyDeliverableCoverage(resolvedCwd, coverageSpecs, normalizedScope);
     const contracts = [...(input.role.exit.evidenceContracts ?? []), ...(input.evidenceContracts ?? [])];
     verifyEvidenceGapConsistency(resolvedCwd, observedCalls, verifiedFacts, summary, normalizedScope, contracts);
+    verifyAcceptanceDeliverables({
+      mandate, afterPaths, artifacts, observedCalls, verifiedFacts, scope: normalizedScope,
+    });
   }
   const envelope: HandoffEnvelope = {
     id: randomUUID(), mandateId: mandate.id, mandateRev: mandate.rev,

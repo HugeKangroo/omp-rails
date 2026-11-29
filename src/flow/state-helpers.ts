@@ -1,11 +1,43 @@
 import type { EnhanceStore, PersistedFlowCheckpoint } from "../core/store.ts";
 import { markMachineStateInterrupted } from "../core/store-schema.ts";
 import type {
-  FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowStageTrace, FlowUserSteer, RoomEntry,
+  FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowStageTrace, FlowUserSteer,
+  HandoffEnvelope, ObservedToolCall, RoleSpec, RoomEntry, SupervisorDecision, UsageSummary, VerificationCheckItem,
 } from "../core/types.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
-import type { ActiveStageControls, FlowRoomSnapshot, StageTurnSummaryLike } from "./state.ts";
 import { aggregatePendingVerification } from "./verification-ledger.ts";
+
+export interface ActiveStageControls {
+  steer: (message: string) => Promise<void>;
+  abort: () => Promise<void>;
+  preemptForRevision?: () => Promise<void>;
+}
+export interface StageTurnSummaryLike {
+  envelope: HandoffEnvelope | null; observedCalls: ObservedToolCall[]; assistantText: string; usage: UsageSummary | null;
+  abortedBySupervisor?: SupervisorDecision | null; cancelledByUser?: boolean; hostError?: string | null;
+}
+export interface FlowObserver {
+  isCancelled?: () => boolean;
+  allocateStageId?: (info: { roleId: string; round: number; stepIndex: number }) => string;
+  getUserSteers?: () => readonly FlowUserSteer[];
+  drainPendingSteers?: (info?: { roleId?: string; stageId?: string; phase?: "pre_stage" | "mid_stage" }) => Promise<number>;
+  bindControls?: (controls: ActiveStageControls | null, stageId?: string) => void;
+  onProgress?: (info: { currentIndex: number; repairRound: number; lastHandoffId: string | null; lastRejectionSig?: string | null; nextStageSeq?: number }) => void;
+  onMandateSynced?: (goal: string) => void;
+  onStageStart?: (info: { stageId: string; role: RoleSpec; round: number; toTarget: string; modelLabel: string; mandateRev?: number }) => void;
+  onStageModelResolved?: (stageId: string, modelLabel: string) => void;
+  onToolStart?: (stageId: string, summary: string) => void;
+  onToolEnd?: (stageId: string, call: ObservedToolCall) => void;
+  onSupervisorNote?: (stageId: string, note: string) => void;
+  onStageEnd?: (stageId: string, info: { status: "ready" | "needs_input" | "rejected" | "blocked" | "violation" | "host_error" | "missing_handoff" | "aborted"; outcome: StageTurnSummaryLike | null; reason?: string; hostError?: string | null }) => void;
+}
+export interface FlowRoomSnapshot {
+  flowId: string | null; mandateId?: string; goal: string; cwd?: string; roleChain: string[]; status: FlowRoomStatus; reason?: string;
+  currentIndex?: number; repairRound?: number; startedAt: string | null; endedAt: string | null; activeStageId: string | null;
+  entries: RoomEntry[]; stages: FlowStageTrace[]; userSteers?: FlowUserSteer[]; graphSnapshot?: FlowGraphSnapshot | null;
+  roleSnapshots?: Record<string, RoleSpec>; remoteOwnerPid?: number | null; updatedAt?: string;
+  verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[];
+}
 
 const MAX_ASSISTANT_TEXT_CHARS = 16_384;
 const DIRECTED_STEER_RE = /^(?:\[@([a-zA-Z0-9][a-zA-Z0-9_-]*)\]|@([a-zA-Z0-9][a-zA-Z0-9_-]*))\s+([\s\S]+)$/;
@@ -311,7 +343,7 @@ export function buildPersistedFlowCheckpoint(
   meta: {
     lastHandoffId: string | null; maxRepairRounds: number; ownerPid: number | null; ownerStartToken: string | null;
     leaseToken: string | null; stateVersion: number; nextStageSeq: number; lastRejectionSig: string | null;
-    graphSpecJson: string | null; machineStateJson: string | null; leaseMode: FlowLeaseMode; updatedAt: string;
+    graphSpecJson: string | null; machineStateJson: string | null; leaseMode: FlowLeaseMode; originSessionId?: string | null; updatedAt: string;
   },
 ): PersistedFlowCheckpoint {
   const hasPendingVerification = snap.status === "completed"
@@ -326,6 +358,7 @@ export function buildPersistedFlowCheckpoint(
     ...(meta.machineStateJson ? { machineStateJson: meta.machineStateJson } : {}),
     leaseMode: meta.leaseMode, hasPendingVerification,
     ...(snap.verifiedSourceFlowId ? { verifiedSourceFlowId: snap.verifiedSourceFlowId } : {}),
+    ...(meta.originSessionId ? { originSessionId: meta.originSessionId } : {}),
     updatedAt: meta.updatedAt,
   };
 }

@@ -1,31 +1,39 @@
 import { Database } from "bun:sqlite";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   BOARD_SCHEMA_INDEX, BOARD_SCHEMA_TABLE, findFlowCheckpointByMandateQuery, findFlowLeaseRow,
   GRAPH_COLUMN_MIGRATIONS, listActiveLeasesQuery, listBoardEventsQuery, listOpenActionableCheckpointsQuery,
-  listUndeliveredSettlementsQuery, markFlowSettlementDeliveredTx, markSourceFlowPendingClosedTx,
+  listUndeliveredSettlementsQuery, markFlowSettlementDeliveredTx,
   recordFlowSettlementOutboxTx, releaseScopedLeaseQuery, runAcquireScopedLeaseTx, runAppendBoardEventTx,
-  runCompleteMandateTx, runEvictArchivedFlowsTx, runReclaimDeadCheckpointTx, runReleaseFlowOwnershipTx,
-  runTransitionJobStatusTx, runUpdateFlowGoalTx, type UndeliveredSettlementRecord,
+  runCompleteMandateTx, runReclaimDeadCheckpointTx, runReleaseFlowOwnershipTx,
+  runSaveFlowCheckpointTx, runTransitionJobStatusTx, runUpdateFlowGoalTx, type UndeliveredSettlementRecord,
 } from "./store-board.ts";
 import {
-  type ArtifactRow, captureProcessStartToken, type EpistemicRow, type HandoffRow, hasCol, hasTable,
+  listMandateRevisionsQuery, listOpenPendingFlowInputsQuery, MANDATE_REVISION_SCHEMA_INDEXES,
+  MANDATE_REVISION_SCHEMA_TABLES, MandateBindingError, MandateRevisionConflictError, needsSchemaMigration,
+  recordPendingFlowInputTx, type ResolvedMandateBinding, resolveMandateFlowBindingQuery, resolvePendingFlowInputTx,
+  type ReviseMandateInput, type ReviseMandateResult, runReviseMandateTx, runUpsertMandateTx, type UpsertMandateInput,
+} from "./store-mandate.ts";
+import {
+  type ArtifactRow, captureProcessStartToken, CURRENT_SCHEMA_VERSION, type EpistemicRow, type HandoffRow, hasCol, hasTable,
   isProcessAliveWithToken, type JobRow, LeaseLostError, type LeaseRow, listFlowSteersQuery, type MandateRow,
-  type MandateScope, MAX_ARCHIVED_FLOW_RUNS, mergeSteerLists, mergeSteersIntoSnapshotJson, MIGRATIONS,
-  ProjectBusyError, type ProjectFlowLease, runAcquireProjectLeaseTx, runAppendFlowSteerTx,
-  runCancelCheckpointTx, runUpsertMandateTx, type SaveFlowCheckpointOptions, SCHEMA_INDEXES, SCHEMA_TABLES,
+  type MandateScope, MIGRATIONS, ProjectBusyError, type ProjectFlowLease, runAcquireProjectLeaseTx,
+  runAppendFlowSteerTx, runCancelCheckpointTx, type SaveFlowCheckpointOptions, SCHEMA_INDEXES, SCHEMA_TABLES,
   toArtifact, toEpistemicItem, toFlowCheckpoint, toHandoff, toJob, toLease, toMandate,
 } from "./store-schema.ts";
 import type {
   ArtifactRecord, BackgroundJob, EpistemicItem, EpistemicKind, EpistemicStatus, FlowBoardEntry,
-  FlowLeaseMode, FlowUserSteer, HandoffEnvelope, JobStatus, Mandate, MandateStatus, PersistedFlowCheckpoint,
+  FlowLeaseMode, FlowUserSteer, HandoffEnvelope, JobStatus, Mandate, MandateRevisionRecord,
+  PendingFlowUserInput, PendingInputClassification, PendingInputStatus, PersistedFlowCheckpoint,
 } from "./types.ts";
 
 export {
-  captureProcessStartToken, isProcessAliveWithToken, LeaseLostError, type MandateScope,
-  ProjectBusyError, type ProjectFlowLease, type SaveFlowCheckpointOptions, type UndeliveredSettlementRecord,
+  captureProcessStartToken, isProcessAliveWithToken, LeaseLostError, MandateBindingError,
+  MandateRevisionConflictError, type MandateScope, ProjectBusyError, type ProjectFlowLease,
+  type ResolvedMandateBinding, type ReviseMandateInput, type ReviseMandateResult,
+  type SaveFlowCheckpointOptions, type UndeliveredSettlementRecord, type UpsertMandateInput,
 };
 export type { PersistedFlowCheckpoint } from "./types.ts";
 
@@ -55,7 +63,11 @@ export class EnhanceStore {
         cols = new Set((db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((r) => r.name));
         colsByTable.set(table, cols);
       }
-      if (!cols.has(col)) { db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`); cols.add(col); }
+      if (!cols.has(col)) {
+        try { db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`); }
+        catch (err) { if (!(err instanceof Error && /duplicate column name/i.test(err.message))) throw err; }
+        cols.add(col);
+      }
     }
   }
 
@@ -70,10 +82,21 @@ export class EnhanceStore {
     if (path.basename(dir) === ".omp-enhance") {
       try { const gi = path.join(dir, ".gitignore"); if (!existsSync(gi)) writeFileSync(gi, "*\n", "utf8"); } catch {}
     }
-    this.db = new Database(this.dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
-    this.db.exec(`${SCHEMA_TABLES}\n${BOARD_SCHEMA_TABLE}`); this.migrateSchema(this.db); this.db.exec(`${SCHEMA_INDEXES}\n${BOARD_SCHEMA_INDEX}`);
-    return this.db;
+    const db = new Database(this.dbPath);
+    try {
+      db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
+      db.transaction(() => {
+        db.exec(`${SCHEMA_TABLES}\n${BOARD_SCHEMA_TABLE}\n${MANDATE_REVISION_SCHEMA_TABLES}`);
+        this.migrateSchema(db);
+        db.exec(`${SCHEMA_INDEXES}\n${BOARD_SCHEMA_INDEX}\n${MANDATE_REVISION_SCHEMA_INDEXES}`);
+        db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+      }).immediate();
+      this.db = db;
+      return db;
+    } catch (err) {
+      try { db.close(); } catch {}
+      throw err;
+    }
   }
 
   private readConn(): Database | null {
@@ -85,17 +108,58 @@ export class EnhanceStore {
       if (existsSync(walPath) && statSync(walPath).size > 0 && !existsSync(`${this.dbPath}-shm`)) return this.writeConn(false);
       const ro = new Database(this.dbPath, { readonly: true });
       ro.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
+      if (needsSchemaMigration(ro)) {
+        try { ro.close(); } catch {}
+        try { return this.writeConn(false); } catch {
+          const fallback = new Database(this.dbPath, { readonly: true });
+          this.roDb = fallback;
+          return fallback;
+        }
+      }
       this.roDb = ro;
       return ro;
     } catch { return this.writeConn(false); }
   }
 
-  upsertMandate(input: {
-    id?: string; goal: string; constraints?: string[]; acceptance?: string[];
-    status?: MandateStatus; sessionId?: string | null; flowId?: string | null;
-  }): Mandate {
+  upsertMandate(input: UpsertMandateInput): Mandate {
     const db = this.writeConn(true)!;
     return db.transaction(() => runUpsertMandateTx(db, input, nowIso(), randomUUID)).immediate();
+  }
+
+  reviseMandate(input: ReviseMandateInput): ReviseMandateResult {
+    const db = this.writeConn(Boolean(input.allowCreate));
+    if (!db) throw new MandateBindingError(input.flowId ? `Unknown flowId "${input.flowId}".` : "No mandate database available.");
+    return db.transaction(() => runReviseMandateTx(db, input, nowIso(), randomUUID)).immediate();
+  }
+
+  resolveMandateBinding(ref: { flowId?: string | null; mandateId?: string | null; sessionId?: string | null }): ResolvedMandateBinding {
+    const db = this.readConn();
+    if (!db) {
+      if (ref.flowId?.trim()) throw new MandateBindingError(`Unknown flowId "${ref.flowId.trim()}".`);
+      if (ref.mandateId?.trim()) throw new MandateBindingError(`Unknown mandateId "${ref.mandateId.trim()}".`);
+      return { flowId: null, mandate: null, flowExists: false };
+    }
+    return resolveMandateFlowBindingQuery(db, ref);
+  }
+
+  listMandateRevisions(mandateId: string): MandateRevisionRecord[] {
+    const db = this.readConn();
+    return db ? listMandateRevisionsQuery(db, mandateId) : [];
+  }
+
+  recordPendingFlowInput(input: { inputId: string; flowId: string; sessionId: string; text: string; classification?: PendingInputClassification }): PendingFlowUserInput | null {
+    const db = !this.closed ? this.writeConn(false) : null;
+    return db ? db.transaction(() => recordPendingFlowInputTx(db, input, nowIso())).immediate() : null;
+  }
+
+  resolvePendingFlowInput(flowId: string, opts: { inputId?: string; classification?: PendingInputClassification; status?: PendingInputStatus } = {}): number {
+    const db = !this.closed ? this.writeConn(false) : null;
+    return db ? db.transaction(() => resolvePendingFlowInputTx(db, flowId, opts, nowIso())).immediate() : 0;
+  }
+
+  listOpenPendingFlowInputs(flowId: string, maxAgeMs = 15_000): PendingFlowUserInput[] {
+    const db = this.readConn();
+    return db ? listOpenPendingFlowInputsQuery(db, flowId, maxAgeMs) : [];
   }
 
   completeMandate(id: string, expectedRev?: number): Mandate | null {
@@ -267,84 +331,7 @@ export class EnhanceStore {
   saveFlowCheckpoint(cp: PersistedFlowCheckpoint, options?: SaveFlowCheckpointOptions): PersistedFlowCheckpoint | null {
     if (this.closed) return null;
     const db = this.writeConn(true)!;
-    return db.transaction(() => {
-      const strict = options?.expectedLeaseToken !== undefined || options?.expectedStateVersion !== undefined;
-      const hasExplicitToken = options?.expectedLeaseToken !== undefined || cp.leaseToken !== undefined;
-      const callerToken = options?.expectedLeaseToken !== undefined ? options.expectedLeaseToken : (cp.leaseToken ?? null);
-      const activeLease = findFlowLeaseRow(db, cp.flowId);
-      const existingRow = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(cp.flowId) as Record<string, unknown> | null;
-      const leaseLive = Boolean(
-        activeLease && (activeLease.owner_pid === process.pid || isProcessAliveWithToken(activeLease.owner_pid, activeLease.owner_start_token)),
-      );
-      const refuse = (actualTok: string | null, actualPid: number | null, msg?: string): PersistedFlowCheckpoint | null => {
-        if (strict) {
-          throw new LeaseLostError({ flowId: cp.flowId, expectedLeaseToken: callerToken, actualLeaseToken: actualTok, actualOwnerPid: actualPid, ...(msg ? { message: msg } : {}) });
-        }
-        return existingRow ? toFlowCheckpoint(existingRow, listFlowSteersQuery(db, cp.flowId)) : null;
-      };
-
-      if (options?.expectedLeaseToken !== undefined) {
-        if (options.expectedLeaseToken !== null) {
-          if (!activeLease || !leaseLive || activeLease.flow_id !== cp.flowId || activeLease.lease_token !== options.expectedLeaseToken) {
-            return refuse(activeLease?.lease_token ?? null, activeLease?.owner_pid ?? null);
-          }
-        } else if (activeLease && leaseLive && activeLease.flow_id === cp.flowId) {
-          return refuse(activeLease.lease_token, activeLease.owner_pid);
-        }
-      } else if (activeLease && leaseLive) {
-        if (activeLease.flow_id === cp.flowId) {
-          const callerPid = cp.ownerPid ?? process.pid;
-          const mismatch = hasExplicitToken && activeLease.lease_token != null
-            ? callerToken !== activeLease.lease_token
-            : activeLease.owner_pid !== callerPid;
-          if (mismatch) return refuse(activeLease.lease_token, activeLease.owner_pid);
-        } else if (cp.status === "running") {
-          return refuse(activeLease.lease_token, activeLease.owner_pid);
-        }
-      }
-
-      if (options?.expectedStateVersion !== undefined && existingRow && Number(existingRow.state_version ?? 0) !== options.expectedStateVersion) {
-        return refuse(
-          String(existingRow.lease_token ?? "") || null,
-          existingRow.owner_pid != null ? Number(existingRow.owner_pid) : null,
-          `Flow "${cp.flowId}" stateVersion mismatch (expected=${options.expectedStateVersion}, actual=${Number(existingRow.state_version ?? 0)}).`,
-        );
-      }
-
-      const nextVer = existingRow ? Number(existingRow.state_version ?? 0) + 1 : Math.max(1, cp.stateVersion ?? 1);
-      const savedLeaseTok = cp.status === "running"
-        ? (callerToken ?? (activeLease?.flow_id === cp.flowId ? activeLease.lease_token : null))
-        : null;
-      const mergedSteers = mergeSteerLists(cp.userSteers ?? [], listFlowSteersQuery(db, cp.flowId));
-      const nextSnap = mergedSteers.length > 0 ? mergeSteersIntoSnapshotJson(cp.snapshotJson, mergedSteers) : cp.snapshotJson;
-      const steersJson = cp.userSteers !== undefined || mergedSteers.length > 0 ? JSON.stringify(mergedSteers) : null;
-
-      db.query(
-        "INSERT INTO flow_runs (flow_id, mandate_id, goal, cwd, role_chain, status, current_index, repair_round, last_handoff_id, max_repair_rounds, snapshot_json, owner_pid, owner_start_token, lease_token, state_version, next_stage_seq, last_rejection_sig, user_steers, graph_spec_json, machine_state_json, lease_mode, has_pending_verification, verified_source_flow_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(flow_id) DO UPDATE SET mandate_id=excluded.mandate_id, goal=excluded.goal, cwd=excluded.cwd, role_chain=excluded.role_chain, status=excluded.status, current_index=excluded.current_index, repair_round=excluded.repair_round, last_handoff_id=excluded.last_handoff_id, max_repair_rounds=excluded.max_repair_rounds, snapshot_json=excluded.snapshot_json, owner_pid=excluded.owner_pid, owner_start_token=excluded.owner_start_token, lease_token=excluded.lease_token, state_version=excluded.state_version, next_stage_seq=excluded.next_stage_seq, last_rejection_sig=excluded.last_rejection_sig, user_steers=excluded.user_steers, graph_spec_json=COALESCE(excluded.graph_spec_json, flow_runs.graph_spec_json), machine_state_json=COALESCE(excluded.machine_state_json, flow_runs.machine_state_json), lease_mode=COALESCE(excluded.lease_mode, flow_runs.lease_mode), has_pending_verification=excluded.has_pending_verification, verified_source_flow_id=COALESCE(excluded.verified_source_flow_id, flow_runs.verified_source_flow_id), updated_at=excluded.updated_at",
-      ).run(
-        cp.flowId, cp.mandateId, cp.goal, cp.cwd ?? null, JSON.stringify(cp.roleChain), cp.status, cp.currentIndex, cp.repairRound,
-        cp.lastHandoffId, cp.maxRepairRounds, nextSnap, cp.ownerPid ?? null, cp.ownerStartToken ?? null, savedLeaseTok, nextVer,
-        cp.nextStageSeq ?? null, cp.lastRejectionSig ?? null, steersJson, cp.graphSpecJson ?? null, cp.machineStateJson ?? null,
-        cp.leaseMode ?? null, cp.hasPendingVerification ? 1 : 0, cp.verifiedSourceFlowId ?? null, cp.updatedAt,
-      );
-
-      for (const s of cp.userSteers ?? []) {
-        const sid = s.steerId?.trim() || `steer-inline-${createHash("sha256").update(`${cp.flowId}\0${s.createdAt}\0${s.targetRole ?? ""}\0${s.text}`).digest("hex").slice(0, 16)}`;
-        db.query("INSERT OR IGNORE INTO flow_steers (steer_id, flow_id, text, target_role, created_at, consumed_at, consumed_by_stage) VALUES (?, ?, ?, ?, ?, ?, ?)")
-          .run(sid, cp.flowId, s.text, s.targetRole ?? null, s.createdAt, s.consumedAt ?? null, s.consumedByStage ?? null);
-      }
-
-      if (cp.status === "completed" && cp.verifiedSourceFlowId) {
-        markSourceFlowPendingClosedTx(db, cp.verifiedSourceFlowId);
-      }
-      if (cp.status !== "running" && activeLease && activeLease.flow_id === cp.flowId) {
-        const canRelease = hasExplicitToken ? activeLease.lease_token === callerToken : activeLease.owner_pid === process.pid;
-        if (canRelease) releaseScopedLeaseQuery(db, cp.flowId, hasExplicitToken ? callerToken : undefined);
-      }
-      runEvictArchivedFlowsTx(db, cp.flowId, MAX_ARCHIVED_FLOW_RUNS);
-      const row = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(cp.flowId) as Record<string, unknown> | null;
-      return row ? toFlowCheckpoint(row, listFlowSteersQuery(db, cp.flowId)) : cp;
-    }).immediate();
+    return db.transaction(() => runSaveFlowCheckpointTx(db, cp, options)).immediate();
   }
 
   appendFlowSteer(flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; createdAt?: string }): FlowUserSteer {

@@ -9,7 +9,10 @@ import type {
   ObservedToolCall, RoleSpec, SupervisorDecision, SupervisorPulse, UsageSummary,
 } from "../core/types.ts";
 import { renderConditioningBlock } from "../roles/conditioning.ts";
-import { evaluateMandateCompletionGuard } from "./board.ts";
+import {
+  applyMandateMachineChecksToRole, evaluateMandateCompletionGuard, resolveLinearContractTargetIndex,
+  waitForPendingInputAdjudication,
+} from "./board.ts";
 import type { ActiveStageControls, FlowObserver } from "./state.ts";
 
 export type { ActiveStageControls, FlowObserver } from "./state.ts";
@@ -51,6 +54,7 @@ export interface RoleTurnOutcome {
   assistantText: string; usage: UsageSummary | null;
   abortedBySupervisor?: SupervisorDecision | null;
   cancelledByUser?: boolean;
+  preemptedForRevision?: boolean;
   boundaryViolations?: string[];
   hostError?: string | null;
   retryableHostError?: boolean;
@@ -79,6 +83,7 @@ export type ExecuteRoleStepResult =
   | { ok: false; status: "stalled"; reason: string; idleSec: number; modelLabel?: string }
   | { ok: false; status: "missing_handoff"; reason: string }
   | { ok: false; status: "aborted_by_supervisor"; reason: string; decision: SupervisorDecision }
+  | { ok: false; status: "revision_preempted"; reason: string }
   | { ok: false; status: "cancelled"; reason: string };
 
 function taskPromptFor(input: {
@@ -137,7 +142,7 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
 
   input.observer?.onStageStart?.({
     stageId, role: input.role, round: input.round ?? 0, toTarget: input.toTarget,
-    modelLabel: input.modelLabel ?? input.role.model ?? "default",
+    modelLabel: input.modelLabel ?? input.role.model ?? "default", mandateRev: input.mandate.rev,
   });
 
   const outcome = await input.runner.runRoleTurn({
@@ -166,6 +171,11 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),
   });
 
+  if (outcome.preemptedForRevision && !outcome.envelope && !input.signal?.aborted && !input.observer?.isCancelled?.()) {
+    const reason = `[stage:${input.role.id}] Superseded by mandate revision; restarting on latest revision.`;
+    input.observer?.onStageEnd?.(stageId, { status: "aborted", outcome, reason });
+    return { ok: false, status: "revision_preempted", reason };
+  }
   if (outcome.cancelledByUser || input.signal?.aborted || input.observer?.isCancelled?.()) {
     input.observer?.onStageEnd?.(stageId, { status: "aborted", outcome, reason: "Cancelled by user." });
     return { ok: false, status: "cancelled", reason: "Cancelled by user." };
@@ -221,10 +231,12 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
   const maxRepairRounds = input.maxRepairRounds ?? 2, steps: FlowStepResult[] = [];
   const isPureReadOnlyAuditFlow = input.roles.every((r) => isRoleReadOnly(r));
   const repairTargetIdx = resolveRepairTargetIndex(input.roles), repairTargetRoleId = input.roles[repairTargetIdx]!.id;
+  const contractTargetIdx = resolveLinearContractTargetIndex(input.roles), initialMandateRev = input.mandate.rev;
   let repairRound = input.initialRepairRound ?? 0, lastRejectionSig: string | null = input.initialLastRejectionSig ?? null;
   let upstream = input.initialHandoff ?? null;
   let currentMandate = input.mandate;
   let scopeRevisionFeedback: string | undefined;
+  let preemptCount = 0;
   let idx = Math.max(0, Math.min(input.startIndex ?? 0, input.roles.length - 1)), seq = input.initialStageSeq ?? 0;
 
   while (idx < input.roles.length) {
@@ -237,7 +249,9 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
     if (input.signal?.aborted || input.observer?.isCancelled?.()) {
       return { status: "cancelled", cwd: input.cwd, steps, finalEnvelope: upstream, reason: "Cancelled by user." };
     }
-    const role = input.roles[idx]!;
+    const role = applyMandateMachineChecksToRole(input.roles[idx]!, currentMandate, {
+      isContractTarget: idx === contractTargetIdx, initialMandateRev,
+    });
     const toTarget = idx + 1 < input.roles.length ? input.roles[idx + 1]!.id : "user";
     seq += 1;
     const stageId = input.observer?.allocateStageId?.({ roleId: role.id, round: repairRound, stepIndex: idx }) ?? `step-${seq}-r${repairRound}-${idx}-${role.id}`;
@@ -255,6 +269,11 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
       ...(input.supervisor ? { supervisor: input.supervisor } : {}), ...(input.signal ? { signal: input.signal } : {}),
     });
     if (!res.ok) {
+      if (res.status === "revision_preempted" && preemptCount < 4) {
+        preemptCount += 1;
+        scopeRevisionFeedback = "Mandate was revised mid-stage; supersede prior draft and execute strictly against the latest mandate revision.";
+        continue;
+      }
       const status = res.status === "cancelled"
         ? "cancelled"
         : res.status === "aborted_by_supervisor"
@@ -278,8 +297,22 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
     if (env.verdict === "blocked") return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: env.summary };
     if (env.verdict === "rejected") {
       if (isPureReadOnlyAuditFlow && idx === input.roles.length - 1) {
+        await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, input.signal);
+        const guard = evaluateMandateCompletionGuard(input.store, input.mandate.id, env);
+        if (!guard.ok) {
+          currentMandate = guard.latestMandate;
+          input.observer?.onMandateSynced?.(guard.latestMandate.goal);
+          if (repairRound < maxRepairRounds) {
+            repairRound += 1; upstream = env; scopeRevisionFeedback = guard.feedback;
+            continue;
+          }
+          return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: guard.feedback };
+        }
         input.observer?.onProgress?.({ currentIndex: idx + 1, repairRound, lastHandoffId: env.id, lastRejectionSig, nextStageSeq: seq });
-        input.store.completeMandate(input.mandate.id);
+        const done = input.store.completeMandate(input.mandate.id, env.mandateRev);
+        if (!done && input.store.getMandate(input.mandate.id)?.rev !== env.mandateRev) {
+          return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: `Mandate revised before completion (expected rev ${env.mandateRev}).` };
+        }
         return { status: "completed", cwd: input.cwd, steps, finalEnvelope: env, reason: env.feedbackForUpstream ?? env.summary };
       }
       if (!hasWritableSoFar || idx <= repairTargetIdx) {
@@ -297,6 +330,7 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
       continue;
     }
     if (idx === input.roles.length - 1) {
+      await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, input.signal);
       const guard = evaluateMandateCompletionGuard(input.store, input.mandate.id, env);
       if (!guard.ok) {
         input.observer?.onMandateSynced?.(guard.latestMandate.goal);

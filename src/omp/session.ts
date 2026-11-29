@@ -171,7 +171,7 @@ export function createOmpRoleSessionRunner(
 
   return {
     async runRoleTurn(stepCtx: RoleStepContext): Promise<RoleTurnOutcome> {
-      let cancelledByUser = false, supervisorAborted = false, abortSent = false, thrownHostError: string | null = null;
+      let cancelledByUser = false, supervisorAborted = false, preemptedForRevision = false, abortSent = false, thrownHostError: string | null = null;
       const isCancelledNow = (): boolean =>
         cancelledByUser || Boolean(stepCtx.signal?.aborted) || Boolean(stepCtx.observer?.isCancelled?.());
       if (isCancelledNow()) {
@@ -356,6 +356,7 @@ export function createOmpRoleSessionRunner(
         stepCtx.observer?.bindControls?.({
           steer: async (msg: string) => { watchdog.touch(); await childSession.steer?.(`[User interjection in Flow room]: ${msg}`); },
           abort: async () => { await triggerSessionAbort(false); },
+          preemptForRevision: async () => { if (!turnRef.current.submittedEnvelope) { preemptedForRevision = true; abortSent = true; await childSession?.abort?.(); } },
         }, stageId);
         await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, stageId, phase: "mid_stage" });
 
@@ -366,11 +367,12 @@ export function createOmpRoleSessionRunner(
             if (stepCtx.store.getHandoff(cur.submittedEnvelope.id)) stepCtx.store.saveHandoff(cur.submittedEnvelope);
           }
           const cancelled = isCancelledNow();
+          const preempted = preemptedForRevision && !cancelled && !cur.submittedEnvelope;
           const stalled = stalledInfo ?? watchdog.wasStalled();
-          const hostError = !cur.submittedEnvelope && !cancelled && !abortedBySupervisor && !stalled
+          const hostError = !cur.submittedEnvelope && !cancelled && !preempted && !abortedBySupervisor && !stalled
             ? (thrownHostError ?? extractSessionHostError(childSession)) : null;
           shouldKeepWarm = Boolean(
-            stepCtx.keepSessionWarm && pool && activeHandle && !cancelled && !abortedBySupervisor &&
+            stepCtx.keepSessionWarm && pool && activeHandle && !cancelled && !preempted && !abortedBySupervisor &&
             (cur.submittedEnvelope?.verdict === "ready" || cur.submittedEnvelope?.verdict === "needs_input" || Boolean(stalled) || isRetryableHostError(hostError)),
           );
           return {
@@ -379,6 +381,7 @@ export function createOmpRoleSessionRunner(
             ...(shouldKeepWarm ? { sessionWarm: true } : {}),
             ...(stalled && !cur.submittedEnvelope ? { stalled: { idleSec: stalled.idleSec, currentModel: modelLabel } } : {}),
             ...(abortedBySupervisor && !cur.submittedEnvelope ? { abortedBySupervisor } : {}),
+            ...(preempted ? { preemptedForRevision: true } : {}),
             ...(cancelled ? { cancelledByUser: true } : {}),
             ...(cur.boundaryViolations.length > 0 ? { boundaryViolations: cur.boundaryViolations } : {}),
             ...(hostError ? { hostError, retryableHostError: isRetryableHostError(hostError) } : {}),
@@ -392,11 +395,11 @@ export function createOmpRoleSessionRunner(
               : stepCtx.taskPrompt;
             await childSession.prompt(promptText);
             if (!turnRef.current.submittedEnvelope) await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, stageId, phase: "mid_stage" });
-            if (!control.aborted && !isCancelledNow() && !stalledInfo && !turnRef.current.submittedEnvelope && !lastAssistantErroredOrAborted(childSession)) {
+            if (!control.aborted && !isCancelledNow() && !preemptedForRevision && !stalledInfo && !turnRef.current.submittedEnvelope && !lastAssistantErroredOrAborted(childSession)) {
               await childSession.prompt("Submit your final role conclusion now using the enhance_handoff tool.");
             }
           } catch (err) {
-            if (!isCancelledNow() && !supervisorAborted && !control.aborted && !stalledInfo) {
+            if (!isCancelledNow() && !preemptedForRevision && !supervisorAborted && !control.aborted && !stalledInfo) {
               thrownHostError = sanitizeHostError(err instanceof Error ? err.message : String(err));
             }
           }

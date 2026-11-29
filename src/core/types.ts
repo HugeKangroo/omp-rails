@@ -69,8 +69,40 @@ export type MandateStatus = "active" | "completed" | "archived";
 
 export interface Mandate {
   id: string; rev: number; goal: string; constraints: string[]; acceptance: string[];
+  expectedCoverage?: ExpectedCoverageSpec[];
+  evidenceContracts?: EvidenceContractSpec[];
   status: MandateStatus; sessionId?: string | null; flowId?: string | null;
   createdAt: string; updatedAt: string;
+}
+
+export interface MandateRevisionRecord {
+  mandateId: string;
+  rev: number;
+  requestId?: string | null;
+  baseRev?: number | null;
+  sourceSessionId?: string | null;
+  sourceMessageId?: string | null;
+  changedFields: string[];
+  goal: string;
+  constraints: string[];
+  acceptance: string[];
+  expectedCoverage?: ExpectedCoverageSpec[];
+  evidenceContracts?: EvidenceContractSpec[];
+  createdAt: string;
+}
+
+export type PendingInputClassification = "pending" | "revision" | "query" | "separate_order" | "ambiguous";
+export type PendingInputStatus = "pending" | "resolved" | "dismissed";
+
+export interface PendingFlowUserInput {
+  inputId: string;
+  flowId: string;
+  sessionId: string;
+  text: string;
+  classification: PendingInputClassification;
+  status: PendingInputStatus;
+  createdAt: string;
+  resolvedAt?: string | null;
 }
 
 export type EpistemicKind = "fact" | "hypothesis" | "inquiry" | "decision";
@@ -108,6 +140,7 @@ export interface VerificationCheckItem {
   artifactSha256?: string;
   evidenceRef?: string;
   detail?: string;
+  source?: "structured" | "legacy";
 }
 
 export interface VerificationScope {
@@ -192,6 +225,7 @@ export interface PersistedFlowCheckpoint {
   leaseToken?: string | null; stateVersion?: number; nextStageSeq?: number; lastRejectionSig?: string | null;
   userSteers?: FlowUserSteer[]; graphSpecJson?: string | null; machineStateJson?: string | null;
   leaseMode?: FlowLeaseMode; hasPendingVerification?: boolean; verifiedSourceFlowId?: string | null;
+  originSessionId?: string | null; reviserSessionIds?: string[];
 }
 
 export interface FlowStepResult { stepIndex: number; roleId: string; round: number; envelope: HandoffEnvelope; }
