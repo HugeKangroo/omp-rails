@@ -160,16 +160,7 @@ export function narrowRolePermissions(
     normalized.push(norm);
   }
 
-  return {
-    ok: true,
-    role: {
-      ...role,
-      permissions: {
-        ...role.permissions,
-        writable: normalized,
-      },
-    },
-  };
+  return { ok: true, role: { ...role, permissions: { ...role.permissions, writable: normalized } } };
 }
 
 export function resolveEffectiveWritableScope(
@@ -383,6 +374,19 @@ export function resolveTopologicalWorkflowPhases(
     if (lastRole) terminalRolePhaseIds.add(lastRole.id);
   }
   return { ordered, depsById, referencedByInner, terminalRolePhaseIds };
+}
+
+export function hasHardExitContract(
+  roleExit: RoleSpec["exit"],
+  outerNode?: Pick<FlowNodeSpec, "requiredArtifacts" | "requiredChecks" | "expectedCoverage" | "evidenceContracts">,
+): boolean {
+  return Boolean(
+    roleExit.requiredArtifacts?.length || roleExit.requiredChecks?.length || roleExit.requiredTools?.length ||
+    roleExit.expectedCoverage?.length || roleExit.evidenceContracts?.length ||
+    roleExit.requireTestExecution || roleExit.requireAlgoDeliverables ||
+    outerNode?.requiredArtifacts?.length || outerNode?.requiredChecks?.length ||
+    outerNode?.expectedCoverage?.length || outerNode?.evidenceContracts?.length,
+  );
 }
 
 export function resolveWorkflowDeliveryPhaseIds(

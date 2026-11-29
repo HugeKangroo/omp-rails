@@ -287,15 +287,22 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
   const nextGoal = input.goal !== undefined ? input.goal.trim() : existing.goal;
   if (!nextGoal) throw new MandateBindingError("Mandate goal cannot be empty.");
   let nextConstraints = input.constraints !== undefined ? [...input.constraints] : [...existing.constraints];
+  const nextAcceptance = input.acceptance !== undefined ? [...input.acceptance] : [...existing.acceptance];
   if (input.nonGoals !== undefined) {
     if (input.nonGoals.length === 0 && input.constraints === undefined) {
       nextConstraints = nextConstraints.filter((c) => !/^non-goal\s*:/i.test(c.trim()));
     } else if (input.nonGoals.length > 0) {
       const ng = input.nonGoals.map((g) => (g.toLowerCase().startsWith("non-goal") ? g : `Non-goal: ${g}`));
+      if (input.constraints === undefined) {
+        const negTokens = [...new Set([...input.nonGoals, ...nextAcceptance.filter((a) => /(?:not|no|不要|不得|不再|不产|不交付)/i.test(a))]
+          .flatMap((s) => [...s.matchAll(/([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,6}|proof\.py\s+\w+)/gi)].map((m) => m[1]!.toLowerCase())))];
+        if (negTokens.length > 0) {
+          nextConstraints = nextConstraints.filter((c) => /^non-goal\s*:/i.test(c.trim()) || /(?:not|no|不要|不得|不再|不产|不交付)/i.test(c) || !negTokens.some((tok) => c.toLowerCase().includes(tok)));
+        }
+      }
       nextConstraints = [...new Set([...nextConstraints, ...ng])];
     }
   }
-  const nextAcceptance = input.acceptance !== undefined ? [...input.acceptance] : [...existing.acceptance];
   const nextCoverage = input.expectedCoverage !== undefined ? input.expectedCoverage : existing.expectedCoverage;
   const nextContracts = input.evidenceContracts !== undefined ? input.evidenceContracts : existing.evidenceContracts;
   const nextStatus = input.status ?? existing.status;

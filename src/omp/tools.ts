@@ -259,13 +259,13 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
   const kit = schemaKit(pi);
   const registerTool = (input: {
     name: string; label: string; description: string; approval?: "read" | "write" | "exec"; parameters: unknown;
-    execute: (params: Record<string, unknown>, ctx: any, signal?: AbortSignal) => Promise<unknown>;
+    execute: (params: Record<string, unknown>, ctx: any, signal?: AbortSignal, toolCallId?: string) => Promise<unknown>;
   }): void => {
     pi.registerTool({
       name: input.name, label: input.label, description: input.description,
       loadMode: "essential", ...(input.approval ? { approval: input.approval } : {}), parameters: input.parameters,
-      execute: (_id: string, params: Record<string, unknown>, signal: unknown, _onUpdate: unknown, ctx: any) =>
-        input.execute(params, ctx, signal instanceof AbortSignal ? signal : undefined),
+      execute: (toolCallId: string, params: Record<string, unknown>, signal: unknown, _onUpdate: unknown, ctx: any) =>
+        input.execute(params, ctx, signal instanceof AbortSignal ? signal : undefined, toolCallId),
     });
   };
 
@@ -281,12 +281,12 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
       mandateId: kit.str(), status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES]), kind: kit.en(EPISTEMIC_KINDS),
       flowId: kit.str(), statement: kit.str(), evidenceRef: kit.str(), verificationPlan: kit.str(), itemId: kit.str(),
     }, ["action"]),
-    async execute(params, ctx) {
+    async execute(params, ctx, _signal, toolCallId) {
       try {
         const originWs = hub.getWorkspace(ctx), ws = hub.resolveTargetWorkspace(originWs, asString(params.cwd), ctx);
         const sid = originWs.getSessionId(ctx);
         if (asString(params.action) === "set") {
-          const out = applyMandateToolSet(ws, params, { sessionId: sid }, MANDATE_STATUSES);
+          const out = applyMandateToolSet(ws, params, { sessionId: sid, toolCallId }, MANDATE_STATUSES);
           if (out.conflict) return toolResult({ ok: false, conflict: true, cwd: ws.cwd, ...out.conflict }, true);
           return toolResult({ cwd: ws.cwd, ...out });
         }

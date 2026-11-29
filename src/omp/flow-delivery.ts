@@ -5,6 +5,7 @@ import { computeSettlementKey, type OutboxRecord, type SettlementOutboxSeed, typ
 import type { FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { aggregatePendingVerification } from "../flow/handoff.ts";
+import { extractAcceptanceFileRefs } from "../flow/handoff-coverage.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
 import { collectWaitingNodes, formatFlowEventReport, toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
 import type { BackgroundFlowSettlement, ManagedWorkspace } from "./workspace.ts";
@@ -121,7 +122,11 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const allEnvs = [...(opts?.extraEnvelopes ?? []), ...fromCpStages, ...fromSteps, ...fromStages, finalEnv].filter(Boolean) as HandoffEnvelope[];
   const seenEnv = new Set<string>();
   const uniqEnvs = allEnvs.filter((e) => (seenEnv.has(e.id) ? false : (seenEnv.add(e.id), true)));
-  const deliveredArtifacts = extractDeliveredArtifactPaths(uniqEnvs, cpSnap?.inheritedVerificationChecks);
+  const curRevEnvs = mandate && mandate.rev > 1 ? uniqEnvs.filter((e) => e.mandateRev === mandate.rev) : uniqEnvs;
+  const activeEnvs = curRevEnvs.length > 0 ? curRevEnvs : uniqEnvs;
+  const negatedSet = new Set(mandate ? extractAcceptanceFileRefs(mandate.acceptance).negated.map((p) => p.toLowerCase()) : []);
+  const deliveredArtifacts = extractDeliveredArtifactPaths(activeEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !negatedSet.has(p.toLowerCase()));
+  const historicalArtifacts = extractDeliveredArtifactPaths(uniqEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !deliveredArtifacts.includes(p));
 
   const supersededGoal = revisedInFlight ? (opts?.initialGoal ?? rev1?.goal) : undefined;
   const lastRevRec = revisions.at(-1);
@@ -136,6 +141,7 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
     ...(mandate ? { mandateRev: mandate.rev, goal: mandate.goal, constraints: mandate.constraints, acceptance: mandate.acceptance } : {}),
     ...(effectiveInitialRev !== undefined ? { initialMandateRev: effectiveInitialRev } : {}),
     ...(deliveredArtifacts.length > 0 ? { deliveredArtifacts } : {}),
+    ...(historicalArtifacts.length > 0 ? { historicalArtifacts } : {}),
     ...(revisedInFlight
       ? {
           revisedInFlight: true,

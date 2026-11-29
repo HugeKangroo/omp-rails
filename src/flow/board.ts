@@ -1,7 +1,9 @@
 import type { FlowBoardEntry, FlowEvent, FlowMachineState, FlowNodeSpec, NodeBrief } from "../core/graph-types.ts";
+import { snapshotWorkspace } from "../core/fs.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
-import type { HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
+import type { EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, Mandate, RoleSpec, VerificationScope } from "../core/types.ts";
+import { verifyAcceptanceDeliverables, verifyDeliverableCoverage, verifyEvidenceGapConsistency } from "./handoff-coverage.ts";
 
 const DEFAULT_MAX_BOARD_CHARS = 3_600;
 
@@ -164,15 +166,62 @@ export function buildStaleMandateNodeEvent(input: {
     : { type: "NODE_BLOCKED", nodeId: input.nodeId, handoff: input.env, reason: guard.feedback };
 }
 
+export function verifyFinalFlowContracts(input: {
+  cwd: string; mandate: Mandate | null; initialMandateRev?: number;
+  roles: readonly RoleSpec[]; extraCoverage?: readonly ExpectedCoverageSpec[]; extraContracts?: readonly EvidenceContractSpec[];
+  finalEnvelope: HandoffEnvelope | null; scopes?: readonly (VerificationScope | undefined)[];
+}): string | null {
+  const m = input.mandate, revised = Boolean(m && m.rev > (input.initialMandateRev ?? 1));
+  const mergedScope: VerificationScope | undefined = (() => {
+    const valid = (input.scopes ?? [input.finalEnvelope?.verificationScope]).filter((s): s is VerificationScope => Boolean(s));
+    if (valid.length === 0) return undefined;
+    return {
+      checked: [...new Set(valid.flatMap((s) => s.checked))],
+      unchecked: [...new Set(valid.flatMap((s) => s.unchecked ?? []))],
+      environmentGaps: [...new Set(valid.flatMap((s) => s.environmentGaps ?? []))],
+      checks: valid.flatMap((s) => s.checks ?? []),
+    };
+  })();
+  const covs: ExpectedCoverageSpec[] = m?.expectedCoverage !== undefined && revised
+    ? [...m.expectedCoverage]
+    : [...(m?.expectedCoverage ?? []), ...(input.extraCoverage ?? []), ...input.roles.flatMap((r) => r.exit.expectedCoverage ?? [])];
+  const cons: EvidenceContractSpec[] = m?.evidenceContracts !== undefined && revised
+    ? [...m.evidenceContracts]
+    : [...(m?.evidenceContracts ?? []), ...(input.extraContracts ?? []), ...input.roles.flatMap((r) => r.exit.evidenceContracts ?? [])];
+  try {
+    if (covs.length > 0) verifyDeliverableCoverage(input.cwd, covs, mergedScope);
+    if (cons.length > 0) verifyEvidenceGapConsistency(input.cwd, [], [], "", mergedScope, cons);
+    if (m && m.acceptance.length > 0 && (m.rev > 1 || m.acceptance.some((a) => /\.ppm\b/i.test(a)))) {
+      const afterPaths = [...snapshotWorkspace(input.cwd).keys()];
+      verifyAcceptanceDeliverables({
+        cwd: input.cwd, mandate: m, afterPaths, artifacts: input.finalEnvelope?.artifacts ?? [],
+        observedCalls: [], verifiedFacts: input.finalEnvelope?.verifiedFacts ?? [], scope: mergedScope, finalDiskCheck: true,
+      });
+    }
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
 export function finalizeMandateOrBlockState(
   state: FlowMachineState, store: EnhanceStore, mandateId: string, finalEnvelope: HandoffEnvelope | null,
 ): FlowMachineState {
   if (state.status !== "completed") return state;
   const guard = evaluateMandateCompletionGuard(store, mandateId, finalEnvelope);
-  const done = guard.ok ? store.completeMandate(mandateId, finalEnvelope?.mandateRev) : null;
-  if (guard.ok && (done || !finalEnvelope || store.getMandate(mandateId)?.rev === finalEnvelope.mandateRev)) return state;
-  const reason = !guard.ok ? guard.feedback : `Mandate revised before completion (expected rev ${finalEnvelope?.mandateRev ?? "?"}).`;
-  return { ...state, status: "blocked", reason };
+  if (!guard.ok) return { ...state, status: "blocked", reason: guard.feedback };
+  const roles = Object.values(state.roleSnapshots ?? {});
+  const scopes = state.nodeOrder.map((id) => state.nodes[id]?.lastHandoff?.verificationScope).filter(Boolean);
+  const diskErr = verifyFinalFlowContracts({
+    cwd: state.cwd, mandate: guard.latestMandate, initialMandateRev: state.initialMandateRev,
+    roles, extraCoverage: state.spec.nodes.flatMap((n) => n.expectedCoverage ?? []),
+    extraContracts: state.spec.nodes.flatMap((n) => n.evidenceContracts ?? []),
+    finalEnvelope, scopes: scopes.length > 0 ? scopes : [finalEnvelope?.verificationScope],
+  });
+  if (diskErr) return { ...state, status: "failed", reason: diskErr };
+  const done = store.completeMandate(mandateId, finalEnvelope?.mandateRev);
+  if (done || !finalEnvelope || store.getMandate(mandateId)?.rev === finalEnvelope.mandateRev) return state;
+  return { ...state, status: "blocked", reason: `Mandate revised before completion (expected rev ${finalEnvelope?.mandateRev ?? "?"}).` };
 }
 
 export function appendBoardEntrySafe(

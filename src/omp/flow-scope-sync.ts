@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   type EnhanceStore, MandateRevisionConflictError, type ReviseMandateResult,
 } from "../core/store.ts";
@@ -98,6 +99,11 @@ export interface ScopeRevisionOutcome {
   };
 }
 
+const deriveImplicitRequestId = (toolCallId: string | undefined, payload: unknown): string | undefined =>
+  toolCallId?.trim()
+    ? `tc:${toolCallId.trim()}:${createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16)}`
+    : undefined;
+
 export function applySteerScopeRevision(
   ws: ManagedWorkspace,
   flowId: string,
@@ -105,6 +111,7 @@ export function applySteerScopeRevision(
   opts?: {
     sourceSessionId?: string | null;
     sourceMessageId?: string | null;
+    toolCallId?: string;
     steer?: { steerId?: string; text: string; targetRole?: string | null } | null;
     resolvePendingInputId?: string | null;
   },
@@ -115,7 +122,8 @@ export function applySteerScopeRevision(
   const nextNonGoals = parsePatchStringArray(params.nonGoals);
   const nextCoverage = parsePatchExpectedCoverage(params.expectedCoverage);
   const nextContracts = parsePatchEvidenceContracts(params.evidenceContracts);
-  const requestId = asString(params.requestId) ?? asString(params.idempotencyKey) ?? asString(params.steerId);
+  const requestId = asString(params.requestId) ?? asString(params.idempotencyKey) ?? asString(params.steerId)
+    ?? deriveImplicitRequestId(opts?.toolCallId, { flowId, nextGoal, nextConstraints, nextAcceptance, nextNonGoals, nextCoverage, nextContracts, text: opts?.steer?.text });
   const baseRev = typeof params.baseRev === "number" && Number.isInteger(params.baseRev) ? params.baseRev : undefined;
   const hasScopePatch = nextGoal !== undefined || nextConstraints !== undefined || nextAcceptance !== undefined
     || nextNonGoals !== undefined || nextCoverage !== undefined || nextContracts !== undefined;
@@ -162,7 +170,7 @@ export function applySteerScopeRevision(
 export function applyMandateToolSet(
   ws: ManagedWorkspace,
   params: Record<string, unknown>,
-  scope?: { sessionId?: string | null; lockedMandate?: Mandate },
+  scope?: { sessionId?: string | null; lockedMandate?: Mandate; toolCallId?: string },
   validStatuses?: readonly MandateStatus[],
 ): { mandate: Mandate; epistemicItems: ReturnType<ManagedWorkspace["store"]["listEpistemicItems"]>; syncedFlowId?: string; deduped?: boolean; superseded?: boolean; conflict?: ScopeRevisionOutcome["conflict"] } {
   const goal = asString(params.goal) ?? scope?.lockedMandate?.goal;
@@ -177,7 +185,8 @@ export function applyMandateToolSet(
   const acceptance = parsePatchStringArray(params.acceptance);
   const expectedCoverage = parsePatchExpectedCoverage(params.expectedCoverage);
   const evidenceContracts = parsePatchEvidenceContracts(params.evidenceContracts);
-  const requestId = asString(params.requestId) ?? asString(params.idempotencyKey);
+  const requestId = asString(params.requestId) ?? asString(params.idempotencyKey)
+    ?? deriveImplicitRequestId(scope?.toolCallId, { explicitFlowId, explicitMandateId, goal, constraints, nonGoals, acceptance, expectedCoverage, evidenceContracts, status });
   const sourceMessageId = asString(params.sourceMessageId);
   const baseRev = typeof params.baseRev === "number" && Number.isInteger(params.baseRev) ? params.baseRev : undefined;
   const hasAnyPatch = goal !== undefined || constraints !== undefined || nonGoals !== undefined

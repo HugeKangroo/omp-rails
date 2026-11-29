@@ -38,34 +38,16 @@ export class BoundaryViolationError extends Error {
 }
 
 export interface CreateHandoffInput {
-  store: EnhanceStore;
-  role: RoleSpec;
-  cwd: string;
-  summary: string;
-  verdict: HandoffVerdict;
-  mandate?: Mandate | null;
-  defaultGoal?: string;
-  sessionId?: string | null;
-  flowId?: string | null;
-  stageId?: string;
-  parentHandoffId?: string | null;
-  toTarget?: string;
-  artifactPaths?: readonly string[];
-  baselineSnapshot?: ReadonlyMap<string, SnapshotEntry> | null;
-  baselineConfigSnapshot?: ReadonlyMap<string, SnapshotEntry> | null;
-  afterSnapshot?: ReadonlyMap<string, SnapshotEntry> | null;
-  enforceConfigIntegrity?: boolean;
-  observedCalls?: readonly ObservedToolCall[];
-  verifiedFacts?: readonly VerifiedFact[];
-  verificationScope?: VerificationScope | null;
-  expectedCoverage?: readonly ExpectedCoverageSpec[];
-  evidenceContracts?: readonly EvidenceContractSpec[];
-  reworkCategory?: ReworkCategory | null;
-  openRisks?: readonly string[];
-  questionsForUser?: readonly string[];
-  feedbackForUpstream?: string | null;
-  observedUsage?: UsageSummary | null;
-  isConsultation?: boolean;
+  store: EnhanceStore; role: RoleSpec; cwd: string; summary: string; verdict: HandoffVerdict;
+  mandate?: Mandate | null; defaultGoal?: string; sessionId?: string | null; flowId?: string | null;
+  stageId?: string; parentHandoffId?: string | null; toTarget?: string; artifactPaths?: readonly string[];
+  baselineSnapshot?: ReadonlyMap<string, SnapshotEntry> | null; baselineConfigSnapshot?: ReadonlyMap<string, SnapshotEntry> | null;
+  afterSnapshot?: ReadonlyMap<string, SnapshotEntry> | null; enforceConfigIntegrity?: boolean;
+  observedCalls?: readonly ObservedToolCall[]; verifiedFacts?: readonly VerifiedFact[];
+  verificationScope?: VerificationScope | null; expectedCoverage?: readonly ExpectedCoverageSpec[];
+  evidenceContracts?: readonly EvidenceContractSpec[]; reworkCategory?: ReworkCategory | null;
+  openRisks?: readonly string[]; questionsForUser?: readonly string[]; feedbackForUpstream?: string | null;
+  observedUsage?: UsageSummary | null; isConsultation?: boolean;
 }
 
 export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelope {
@@ -80,24 +62,15 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
 
   const observedCalls = input.observedCalls ?? [];
   if (input.verdict === "ready") {
-    if (
-      input.role.exit.requireToolEvidence &&
-      !observedCalls.some((call) => isValidExecutionEvidence(call.toolName, call.isError, call))
-    ) {
-      throw new Error(
-        `Role "${input.role.id}" requires at least one successful non-companion tool execution before a ready handoff.`,
-      );
+    if (input.role.exit.requireToolEvidence && !observedCalls.some((c) => isValidExecutionEvidence(c.toolName, c.isError, c))) {
+      throw new Error(`Role "${input.role.id}" requires at least one successful non-companion tool execution before a ready handoff.`);
     }
     const reqTools = !input.isConsultation ? (input.role.exit.requiredTools ?? []) : [];
     if (reqTools.length > 0) {
-      const okTools = new Set(
-        observedCalls.filter((c) => isValidExecutionEvidence(c.toolName, c.isError, c)).map((c) => c.toolName),
-      );
+      const okTools = new Set(observedCalls.filter((c) => isValidExecutionEvidence(c.toolName, c.isError, c)).map((c) => c.toolName));
       const missingTools = reqTools.filter((req) => !okTools.has(req) && !(req === "bash" && okTools.has("enhance_job")));
       if (missingTools.length > 0) {
-        throw new Error(
-          `Role "${input.role.id}" cannot submit verdict="ready" without executing required verification tool(s): ${missingTools.join(", ")}.`,
-        );
+        throw new Error(`Role "${input.role.id}" cannot submit verdict="ready" without executing required verification tool(s): ${missingTools.join(", ")}.`);
       }
     }
   }
@@ -177,12 +150,16 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     });
   }
 
+  const mutatingCallPaths = new Set(observedCalls.filter((c) => c.toolName === "write" || c.toolName === "edit" || c.toolName === "apply_patch" || c.toolName === "bash").flatMap((c) => c.touchedPaths ?? []).map((p) => normalizeRelPath(p)));
+  const readOnlyCallPaths = new Set(observedCalls.filter((c) => c.toolName === "read" || c.toolName === "grep" || c.toolName === "glob").flatMap((c) => c.touchedPaths ?? []).map((p) => normalizeRelPath(p)));
   const artifacts: ArtifactRecord[] = [...candidates]
     .filter((relPath) => after.has(relPath))
     .map((relPath): ArtifactRecord => {
       const entry = after.get(relPath)!;
       const beforeSha = input.baselineSnapshot?.get(relPath)?.sha256;
-      const unchanged = beforeSha !== undefined ? beforeSha === entry.sha256 : isRoleReadOnly(input.role);
+      const unchanged = beforeSha !== undefined
+        ? beforeSha === entry.sha256
+        : (isRoleReadOnly(input.role) || (readOnlyCallPaths.has(relPath) && !mutatingCallPaths.has(relPath)));
       const digestKind = entry.digestKind === "sha256" || entry.digestKind === "stat_fingerprint" ? entry.digestKind : undefined;
       const role = unchanged
         ? "inspected"
@@ -331,7 +308,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     const contracts = [...(input.role.exit.evidenceContracts ?? []), ...(input.evidenceContracts ?? [])];
     verifyEvidenceGapConsistency(resolvedCwd, observedCalls, verifiedFacts, summary, normalizedScope, contracts);
     verifyAcceptanceDeliverables({
-      mandate, afterPaths, artifacts, observedCalls, verifiedFacts, scope: normalizedScope,
+      cwd: resolvedCwd, mandate, afterPaths, artifacts, observedCalls, verifiedFacts, scope: normalizedScope,
     });
   }
   const envelope: HandoffEnvelope = {

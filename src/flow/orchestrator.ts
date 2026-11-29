@@ -11,7 +11,7 @@ import type {
 import { renderConditioningBlock } from "../roles/conditioning.ts";
 import {
   applyMandateMachineChecksToRole, evaluateMandateCompletionGuard, formatPendingHoldReason,
-  resolveLinearContractTargetIndex, waitForPendingInputAdjudication,
+  resolveLinearContractTargetIndex, verifyFinalFlowContracts, waitForPendingInputAdjudication,
 } from "./board.ts";
 import type { ActiveStageControls, FlowObserver } from "./state.ts";
 
@@ -369,6 +369,12 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
     input.observer?.onProgress?.({ currentIndex: idx, repairRound, lastHandoffId: upstream?.id ?? null, lastRejectionSig, nextStageSeq: seq });
   }
 
+  const finalMandate = (!input.store.isClosed() ? input.store.getMandate(input.mandate.id) : null) ?? currentMandate;
+  const diskErr = verifyFinalFlowContracts({
+    cwd: input.cwd, mandate: finalMandate, initialMandateRev, roles: input.roles,
+    finalEnvelope: upstream, scopes: steps.map((s) => s.envelope.verificationScope),
+  });
+  if (diskErr) return { status: "failed", cwd: input.cwd, steps, finalEnvelope: upstream, reason: diskErr };
   const completed = input.store.completeMandate(input.mandate.id, upstream?.mandateRev);
   if (!completed && upstream) {
     const guard = evaluateMandateCompletionGuard(input.store, input.mandate.id, upstream);

@@ -22,6 +22,9 @@ export interface AggregatedVerificationLedger {
   openChecks: VerificationCheckItem[];
   failedChecks: VerificationCheckItem[];
   sourceArtifacts: ArtifactRecord[];
+  inspectedArtifacts: ArtifactRecord[];
+  trackedArtifacts: ArtifactRecord[];
+  checkInputDeps?: Record<string, string[]>;
 }
 
 export function formatOpenCheckLabel(item: VerificationCheckItem): string {
@@ -42,6 +45,7 @@ export function aggregatePendingVerification(
   const deliverablesByPath = new Map<string, ArtifactRecord>();
   const inspectedByPath = new Map<string, ArtifactRecord>();
   const latestShaByPath = new Map<string, string>();
+  const checkInputDepsByKey = new Map<string, Set<string>>();
 
   const findExistingCheckKey = (id: string, explicitPath?: string): string => {
     const nId = normCheckId(id), nPath = normArtPath(explicitPath);
@@ -122,6 +126,7 @@ export function aggregatePendingVerification(
 
     const scope = env.verificationScope;
     if (!scope) continue;
+    const envInspected = (env.artifacts ?? []).filter((a) => a.role === "inspected").map((a) => normArtPath(a.path)).filter(Boolean);
 
     // 1) Structured artifact- and version-bound checks (composite key: checkId + artifactPath).
     for (const rawCheck of scope.checks ?? []) {
@@ -129,6 +134,11 @@ export function aggregatePendingVerification(
       if (!id) continue;
       const explicitPath = normArtPath(rawCheck.artifactPath) || undefined;
       const key = findExistingCheckKey(id, explicitPath);
+      if (envInspected.length > 0) {
+        const deps = checkInputDepsByKey.get(key) ?? new Set<string>();
+        for (const p of envInspected) deps.add(p);
+        checkInputDepsByKey.set(key, deps);
+      }
       const prev = checksByKey.get(key);
       const artPath = explicitPath || (prev?.artifactPath ? normArtPath(prev.artifactPath) : undefined);
       const liveSha = artPath ? latestShaByPath.get(artPath) : undefined;
@@ -201,6 +211,11 @@ export function aggregatePendingVerification(
   ];
   const mergedDeliverables = [...deliverablesByPath.values()].sort((a, b) => a.path.localeCompare(b.path));
   const mergedInspected = [...inspectedByPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+  const trackedMap = new Map<string, ArtifactRecord>();
+  for (const a of mergedInspected) trackedMap.set(a.path, a);
+  for (const a of mergedDeliverables) trackedMap.set(a.path, a);
+  const checkInputDeps: Record<string, string[]> = {};
+  for (const [k, s] of checkInputDepsByKey.entries()) if (s.size > 0) checkInputDeps[k] = [...s].sort();
   return {
     checked: [...new Set(checkedList)],
     pending: [...new Set(pendingList)],
@@ -208,6 +223,9 @@ export function aggregatePendingVerification(
     openChecks,
     failedChecks,
     sourceArtifacts: mergedDeliverables.length > 0 ? mergedDeliverables : mergedInspected,
+    inspectedArtifacts: mergedInspected,
+    trackedArtifacts: [...trackedMap.values()].sort((a, b) => a.path.localeCompare(b.path)),
+    ...(Object.keys(checkInputDeps).length > 0 ? { checkInputDeps } : {}),
   };
 }
 
@@ -218,23 +236,25 @@ export function buildInheritedCheckSeeds(
   const byKey = new Map<string, VerificationCheckItem>();
   const liveByPath = new Map((liveArtifacts ?? []).map((a) => [normArtPath(a.path), a]));
   const defaultArt = ledger.sourceArtifacts.length === 1 ? ledger.sourceArtifacts[0] : undefined;
+  const inspectedPaths = ledger.inspectedArtifacts.map((a) => normArtPath(a.path));
   for (const c of ledger.checks) {
     const artPath = normArtPath(c.artifactPath ?? defaultArt?.path) || undefined;
     const live = artPath ? liveByPath.get(artPath) : undefined;
-    const drifted = Boolean(live && (live.integrity !== "unchanged" || (live.currentSha256 && c.artifactSha256 && live.currentSha256 !== c.artifactSha256)));
+    const ownDrifted = Boolean(live && (live.integrity !== "unchanged" || (live.currentSha256 && c.artifactSha256 && live.currentSha256 !== c.artifactSha256)));
     const key = checkCompositeKey(c.id, artPath);
+    const depPaths = ledger.checkInputDeps?.[key] ?? (artPath ? [] : inspectedPaths);
+    const driftedDep = depPaths.map((p) => liveByPath.get(p)).find((l) => l && l.integrity !== "unchanged");
     if (c.status === "passed") {
-      if (drifted && live) {
-        const prevShort = (c.artifactSha256 ?? live.expectedSha256).slice(0, 8);
-        const detail = live.integrity === "missing"
-          ? "stale: artifact missing on disk"
-          : `stale: artifact changed between sessions (${prevShort} -> ${live.currentSha256!.slice(0, 8)})`;
+      if ((ownDrifted && live) || driftedDep) {
+        const refLive = ownDrifted && live ? live : driftedDep!;
+        const prevShort = ((ownDrifted ? c.artifactSha256 : undefined) ?? refLive.expectedSha256).slice(0, 8);
+        const detail = refLive.integrity === "missing"
+          ? `stale: ${ownDrifted ? "artifact" : `input "${refLive.path}"`} missing on disk`
+          : `stale: ${ownDrifted ? "artifact" : `input "${refLive.path}"`} changed between sessions (${prevShort} -> ${refLive.currentSha256!.slice(0, 8)})`;
         byKey.set(key, {
-          id: c.id,
-          ...(c.label ? { label: c.label } : {}),
-          status: "pending",
+          id: c.id, ...(c.label ? { label: c.label } : {}), status: "pending",
           ...(artPath ? { artifactPath: artPath } : {}),
-          ...(live.currentSha256 ? { artifactSha256: live.currentSha256 } : {}),
+          ...(live?.currentSha256 ? { artifactSha256: live.currentSha256 } : {}),
           detail,
         });
       } else {
@@ -249,6 +269,13 @@ export function buildInheritedCheckSeeds(
       nextOpen.detail = nextOpen.detail ? `${nextOpen.detail}; artifact missing on disk` : "stale: artifact missing on disk";
     }
     byKey.set(key, nextOpen);
+  }
+  if (ledger.checks.length === 0 && ledger.checked.length > 0 && liveArtifacts?.some((a) => a.integrity !== "unchanged")) {
+    const driftedList = liveArtifacts.filter((a) => a.integrity !== "unchanged").map((a) => a.path).join(", ");
+    for (const label of ledger.checked) {
+      const key = checkCompositeKey(label, defaultArt?.path);
+      if (!byKey.has(key)) byKey.set(key, { id: label, status: "pending", source: "structured", ...(defaultArt?.path ? { artifactPath: normArtPath(defaultArt.path) } : {}), detail: `stale: artifact changed (${driftedList})` });
+    }
   }
   for (const label of ledger.pending) {
     const alreadyCovered = ledger.openChecks.some((c) => formatOpenCheckLabel(c) === label);

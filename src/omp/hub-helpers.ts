@@ -184,7 +184,7 @@ export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyF
     : [];
   const allEnvs = dedupeEnvelopes([...persistedHandoffs, ...snap.stages.map((s) => s.envelope)]);
   const agg = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks });
-  const artifactChecks: VerifyFollowupArtifactCheck[] = agg.sourceArtifacts.map((art) => {
+  const artifactChecks: VerifyFollowupArtifactCheck[] = agg.trackedArtifacts.map((art) => {
     const abs = path.resolve(targetWs.cwd, art.path);
     if (!existsSync(abs)) return { path: art.path, expectedSha256: art.sha256, currentSha256: null, integrity: "missing" };
     const currentSha256 = createHash("sha256").update(readFileSync(abs)).digest("hex");

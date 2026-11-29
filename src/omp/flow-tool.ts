@@ -1,5 +1,5 @@
 import { canRoleUseCompanionTool } from "../core/policy.ts";
-import { ProjectBusyError } from "../core/store.ts";
+import { computeSettlementKey, ProjectBusyError } from "../core/store.ts";
 import type { FlowMachineState } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { evaluateHumanReply } from "../flow/human-policy.ts";
@@ -13,22 +13,12 @@ import { buildFlowToolParameters, type SchemaKitLike } from "./flow-schema.ts";
 import { executeStartFlowTool } from "./flow-tool-start.ts";
 import { parsePatchObject } from "./graph-dispatch.ts";
 import type { WorkspaceHub } from "./hub.ts";
-import {
-  collectNonTerminalFlowCandidates,
-  collectResumableFlowCandidates,
-  decorateFlowDeliveryPayload,
-  persistHeldHumanDecision,
-} from "./hub-helpers.ts";
+import { collectNonTerminalFlowCandidates, collectResumableFlowCandidates, decorateFlowDeliveryPayload, persistHeldHumanDecision } from "./hub-helpers.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
 const asString = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-
-const toolResult = (payload: unknown, isError = false) => ({
-  content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-  ...(isError ? { isError: true } : {}),
-});
-const toolError = (error: unknown) =>
-  toolResult({ error: error instanceof Error ? error.message : String(error) }, true);
+const toolResult = (payload: unknown, isError = false) => ({ content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], ...(isError ? { isError: true } : {}) });
+const toolError = (error: unknown) => toolResult({ error: error instanceof Error ? error.message : String(error) }, true);
 
 export async function executeCancelFlow(
   hub: WorkspaceHub, originWs: ManagedWorkspace, params: { flowId?: string; cwd?: string }, ctx: any,
@@ -61,10 +51,17 @@ export async function executeCancelFlow(
   return { cancelled: false, cwd: targetWs.cwd, flowId: snap.flowId, status: snap.status, reason: "No running Flow in target workspace." };
 }
 
+const markSettledOutboxDelivered = (ws: ManagedWorkspace, flowId: string, sid: string, settled: Record<string, unknown>): void => {
+  if (settled.waitTimedOut || ws.store.isClosed()) return;
+  const cpDone = ws.store.getFlowCheckpoint(flowId);
+  const sk = cpDone ? computeSettlementKey(snapshotFromCheckpoint(cpDone, ws.cwd)) : null;
+  if (sk) { try { ws.store.markFlowSettlementDelivered(flowId, sk, sid); } catch {} }
+};
+
 export function registerFlowTool(
   registerTool: (input: {
     name: string; label: string; description: string; approval?: "read" | "write" | "exec"; parameters: unknown;
-    execute: (params: Record<string, unknown>, ctx: any, signal?: AbortSignal) => Promise<unknown>;
+    execute: (params: Record<string, unknown>, ctx: any, signal?: AbortSignal, toolCallId?: string) => Promise<unknown>;
   }) => void,
   kit: SchemaKitLike,
   hub: WorkspaceHub,
@@ -75,7 +72,7 @@ export function registerFlowTool(
     approval: "exec",
     description: "Start, resume, list/inspect status, steer, patch, or cancel Markov-isolated specialist Flows (linear roles or DAG nodes/presets) across one or multiple project directories (cwd).",
     parameters: buildFlowToolParameters(kit),
-    async execute(params, ctx, signal) {
+    async execute(params, ctx, signal, toolCallId) {
       try {
         const originWs = hub.getWorkspace(ctx);
         originWs.refresh(ctx);
@@ -154,6 +151,7 @@ export function registerFlowTool(
           const scopeRev = applySteerScopeRevision(targetWs, resolvedFlowId, params, {
             sourceSessionId: sid,
             sourceMessageId: asString(params.sourceMessageId),
+            toolCallId,
             resolvePendingInputId: asString(params.requestId) ?? asString(params.sourceMessageId),
             ...(!ownsLive ? { steer: { ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null } } : {}),
           });
@@ -175,6 +173,7 @@ export function registerFlowTool(
             if (scopeRev.result?.changed) await targetWs.room.preemptActiveStageForRevision();
             if (params.wait === true) {
               const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, signal });
+              markSettledOutboxDelivered(targetWs, resolvedFlowId, sid, settled);
               return toolResult({ ok: true, ...scopeMeta, ...settled });
             }
             return toolResult({ ok: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...scopeMeta, ...res, status: targetWs.room.getSnapshot().status });
@@ -188,9 +187,7 @@ export function registerFlowTool(
             const updatedCp = targetWs.store.getFlowCheckpoint(resolvedFlowId);
             if (updatedCp) targetWs.room.syncFromCheckpoint(updatedCp, ctx);
           }
-          const heldPending = liveCp.status === "interrupted" && (
-            Boolean(scopeRev.result?.changed) || Boolean(snapshotFromCheckpoint(liveCp, targetWs.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX))
-          );
+          const heldPending = liveCp.status === "interrupted" && (Boolean(scopeRev.result?.changed) || Boolean(snapshotFromCheckpoint(liveCp, targetWs.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX)));
           if (heldPending) {
             const background = params.wait === true ? false : Boolean(ctx?.hasUI);
             const resumed = await targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, resolvedFlowId);
@@ -200,6 +197,7 @@ export function registerFlowTool(
           }
           if (params.wait === true && liveCp.status === "running") {
             const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, signal });
+            markSettledOutboxDelivered(targetWs, resolvedFlowId, sid, settled);
             return toolResult({ ok: true, steerId: appended.steerId, ...scopeMeta, ...settled });
           }
           if (liveCp.status === "running") {

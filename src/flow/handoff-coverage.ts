@@ -194,40 +194,101 @@ function tryExtractJsonObjects(raw: string): unknown[] {
 const ACCEPTANCE_FILE_TOKEN_RE = /(?:^|[\s`"'(\[（【：:,，])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,7})(?=$|[\s`"'.,;:!?)\]）】。，；！？])/g;
 const NON_FILE_EXTS = new Set(["com", "org", "net", "io", "dev", "ai", "edu", "gov", "eg", "ie", "vs", "etc"]);
 const NEGATED_ACCEPTANCE_CTX_RE = /(?:\b(?:no|not|without|remove|removed|delete|deleted|drop|dropped|exclude|excluded|omit|omitted|obsolete|cancel|cancelled|avoid|never|forbid|forbidden|absent|missing)\b|不要|不得|不存在|不保留|不生成|不交付|不产|不再|删除|移除|去掉|取消|作废|排除|不应|未生成|未交付|未落盘|没有|不含|未含|已删|禁止|无需)/i;
+const ACCEPTANCE_CLAUSE_SPLIT_RE = /[;；。！？!?\n]+|(?:\s*[,，]\s*)(?=(?:do\s+not|don['’]?t|no\b|not\b|without\b|never\b|avoid\b|不要|不得|不再|不保留|不生成|不交付|无需|禁止|删除|移除))/i;
 
-function extractPositiveAcceptanceFileRefs(acceptance: readonly string[]): Array<{ path: string; criterion: string }> {
-  const out: Array<{ path: string; criterion: string }> = [];
-  const seen = new Set<string>();
+export function extractAcceptanceFileRefs(acceptance: readonly string[]): {
+  required: Array<{ path: string; clause: string; criterion: string }>;
+  negated: string[];
+} {
+  const required: Array<{ path: string; clause: string; criterion: string }> = [];
+  const reqSeen = new Set<string>(), negSet = new Set<string>();
   for (const criterion of acceptance) {
-    for (const m of criterion.matchAll(ACCEPTANCE_FILE_TOKEN_RE)) {
-      const token = m[1]!.replace(/^\.\//, "");
-      const idx = (m.index ?? 0) + m[0].indexOf(m[1]!);
-      if (idx >= 3 && criterion.slice(idx - 3, idx) === "://") continue;
-      if (idx >= 1 && criterion[idx - 1] === "@") continue;
-      const ext = token.slice(token.lastIndexOf(".") + 1).toLowerCase();
-      if (NON_FILE_EXTS.has(ext)) continue;
-      const prefix = criterion.slice(Math.max(0, idx - 32), idx);
-      const suffix = criterion.slice(idx + m[1]!.length, idx + m[1]!.length + 18);
-      if (NEGATED_ACCEPTANCE_CTX_RE.test(prefix) || NEGATED_ACCEPTANCE_CTX_RE.test(suffix)) continue;
-      const key = token.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({ path: token, criterion });
+    for (const rawClause of criterion.split(ACCEPTANCE_CLAUSE_SPLIT_RE)) {
+      const clause = rawClause.trim();
+      if (!clause) continue;
+      for (const m of clause.matchAll(ACCEPTANCE_FILE_TOKEN_RE)) {
+        const token = m[1]!.replace(/^\.\//, "");
+        const idx = (m.index ?? 0) + m[0].indexOf(m[1]!);
+        if ((idx >= 3 && clause.slice(idx - 3, idx) === "://") || (idx >= 1 && clause[idx - 1] === "@")) continue;
+        if (NON_FILE_EXTS.has(token.slice(token.lastIndexOf(".") + 1).toLowerCase())) continue;
+        const prefix = clause.slice(Math.max(0, idx - 32), idx);
+        const suffix = clause.slice(idx + m[1]!.length, idx + m[1]!.length + 18);
+        const key = token.toLowerCase();
+        if (NEGATED_ACCEPTANCE_CTX_RE.test(prefix) || NEGATED_ACCEPTANCE_CTX_RE.test(suffix)) { negSet.add(token); continue; }
+        if (!reqSeen.has(key)) { reqSeen.add(key); required.push({ path: token, clause, criterion }); }
+      }
     }
   }
-  return out;
+  return { required, negated: [...negSet].filter((p) => !reqSeen.has(p.toLowerCase())) };
+}
+
+function verifyPpmDeliverableContent(absPath: string, relPath: string, clause: string, criterion: string): void {
+  const buf = readFileSync(absPath);
+  let i = 0;
+  const tokens: string[] = [];
+  const isWs = (b: number) => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
+  while (tokens.length < 4 && i < buf.length) {
+    while (i < buf.length && (isWs(buf[i]!) || buf[i] === 0x23)) {
+      if (buf[i] === 0x23) { while (i < buf.length && buf[i] !== 0x0a) i++; } else i++;
+    }
+    const start = i;
+    while (i < buf.length && !isWs(buf[i]!) && buf[i] !== 0x23) i++;
+    if (i > start) tokens.push(buf.subarray(start, i).toString("ascii"));
+  }
+  const [magic, wStr, hStr, mStr] = tokens;
+  const w = Number(wStr), h = Number(hStr), maxv = Number(mStr);
+  if (tokens.length < 4 || (magic !== "P6" && magic !== "P3") || !Number.isInteger(w) || !Number.isInteger(h) || !Number.isInteger(maxv) || w <= 0 || h <= 0 || maxv <= 0 || maxv > 65535) {
+    throw new Error(`Deliverable "${relPath}" is not a valid PPM image (${tokens.join(" ") || "empty"}).`);
+  }
+  const count = w * h, pixels: Array<[number, number, number]> = [];
+  if (magic === "P6") {
+    if (i >= buf.length || !isWs(buf[i]!)) throw new Error(`Deliverable "${relPath}" has malformed P6 header.`);
+    i += 1;
+    const bpc = maxv < 256 ? 1 : 2, need = count * 3 * bpc;
+    if (buf.length - i < need) throw new Error(`Deliverable "${relPath}" has truncated P6 pixel payload (${buf.length - i}B < ${need}B).`);
+    for (let p = 0; p < count; p++) {
+      const o = i + p * 3 * bpc;
+      pixels.push(bpc === 1 ? [buf[o]!, buf[o + 1]!, buf[o + 2]!] : [buf.readUInt16BE(o), buf.readUInt16BE(o + 2), buf.readUInt16BE(o + 4)]);
+    }
+  } else {
+    const nums = buf.subarray(i).toString("ascii").replace(/#[^\n]*/g, "").trim().split(/\s+/).map(Number);
+    if (nums.length < count * 3 || nums.some((n) => !Number.isInteger(n))) throw new Error(`Deliverable "${relPath}" has invalid P3 pixel payload.`);
+    for (let p = 0; p < count; p++) pixels.push([nums[p * 3]!, nums[p * 3 + 1]!, nums[p * 3 + 2]!]);
+  }
+  const dimM = /\b(\d+)\s*[x×]\s*(\d+)\b/i.exec(clause);
+  const expCount = dimM ? Number(dimM[1]) * Number(dimM[2]) : (/\b(?:four|4)\s+(?:pure\s+\w+\s+)?pixels?\b|(?:四|4)\s*个?(?:纯[红蓝绿白黑])?像素/i.test(clause) ? 4 : null);
+  if (expCount !== null && count !== expCount) {
+    throw new Error(`Deliverable "${relPath}" failed pixel count check for "${criterion}": expected ${expCount} pixel(s), found ${count} (${w}x${h}).`);
+  }
+  const colorRule: Array<[RegExp, string, [number, number, number]]> = [
+    [/pure\s+red|\ball\s+red\b|纯红|全红|\(255,\s*0,\s*0\)/i, "pure red", [maxv, 0, 0]],
+    [/pure\s+blue|\ball\s+blue\b|纯蓝|全蓝|\(0,\s*0,\s*255\)/i, "pure blue", [0, 0, maxv]],
+    [/pure\s+green|\ball\s+green\b|纯绿|全绿|\(0,\s*255,\s*0\)/i, "pure green", [0, maxv, 0]],
+    [/pure\s+white|\ball\s+white\b|纯白|全白|\(255,\s*255,\s*255\)/i, "pure white", [maxv, maxv, maxv]],
+    [/pure\s+black|\ball\s+black\b|纯黑|全黑|\(0,\s*0,\s*0\)/i, "pure black", [0, 0, 0]],
+  ];
+  const hit = colorRule.find(([re]) => re.test(clause));
+  if (hit) {
+    const [, cname, [er, eg, eb]] = hit;
+    const bad = pixels.find(([r, g, b]) => r !== er || g !== eg || b !== eb);
+    if (bad) {
+      throw new Error(`Deliverable "${relPath}" failed PPM pixel color check for "${criterion}": expected all ${count} pixel(s) to be ${cname} (${er},${eg},${eb}), found (${bad[0]},${bad[1]},${bad[2]}).`);
+    }
+  }
 }
 
 export function verifyAcceptanceDeliverables(input: {
+  cwd?: string;
   mandate: Mandate;
   afterPaths: readonly string[];
   artifacts: readonly ArtifactRecord[];
   observedCalls: readonly ObservedToolCall[];
   verifiedFacts: readonly VerifiedFact[];
   scope?: VerificationScope;
+  finalDiskCheck?: boolean;
 }): void {
-  if (input.mandate.rev <= 1 || input.mandate.acceptance.length === 0) return;
-  const requiredFiles = extractPositiveAcceptanceFileRefs(input.mandate.acceptance);
+  if (input.mandate.acceptance.length === 0) return;
+  const { required: requiredFiles } = extractAcceptanceFileRefs(input.mandate.acceptance);
   if (requiredFiles.length === 0) return;
   const afterSet = new Set(input.afterPaths);
   const touchedSet = new Set<string>([
@@ -235,22 +296,26 @@ export function verifyAcceptanceDeliverables(input: {
     ...input.observedCalls.flatMap((c) => c.touchedPaths ?? []).map((p) => p.replace(/^\.\//, "")),
   ]);
   for (const req of requiredFiles) {
-    const matched = afterSet.has(req.path)
-      ? req.path
-      : input.afterPaths.find((p) => p.endsWith(`/${req.path}`));
+    const isRelPath = req.path.includes("/");
+    const matched = afterSet.has(req.path) ? req.path : (!isRelPath ? input.afterPaths.find((p) => p.endsWith(`/${req.path}`)) : undefined);
+    if (input.mandate.rev <= 1) {
+      if (matched && input.cwd && matched.toLowerCase().endsWith(".ppm") && !isMissingKeyDisclosed(req.path, input.scope)) {
+        verifyPpmDeliverableContent(path.resolve(input.cwd, matched), matched, req.clause, req.criterion);
+      }
+      continue;
+    }
     if (!matched) {
       if (isMissingKeyDisclosed(req.path, input.scope)) continue;
-      throw new Error(
-        `Missing required deliverable "${req.path}" for mandate rev ${input.mandate.rev} acceptance ("${req.criterion}"). Create and verify "${req.path}" or explicitly disclose the gap in verificationScope.`,
-      );
+      throw new Error(`Missing required deliverable "${req.path}" for mandate rev ${input.mandate.rev} acceptance ("${req.criterion}"). Create and verify "${req.path}" or explicitly disclose the gap in verificationScope.`);
     }
-    const wasTouched = touchedSet.has(matched)
-      || touchedSet.has(req.path)
-      || input.verifiedFacts.some((f) => f.evidenceRef.includes(matched) || f.evidenceRef.includes(req.path));
-    if (!wasTouched && !isMissingKeyDisclosed(req.path, input.scope)) {
-      throw new Error(
-        `Unverified deliverable "${matched}" for mandate rev ${input.mandate.rev} acceptance ("${req.criterion}"): deliverable was not written or verified during this revision.`,
-      );
+    if (!input.finalDiskCheck) {
+      const wasTouched = touchedSet.has(matched) || touchedSet.has(req.path) || input.verifiedFacts.some((f) => f.evidenceRef.includes(matched) || f.evidenceRef.includes(req.path));
+      if (!wasTouched && !isMissingKeyDisclosed(req.path, input.scope)) {
+        throw new Error(`Unverified deliverable "${matched}" for mandate rev ${input.mandate.rev} acceptance ("${req.criterion}"): deliverable was not written or verified during this revision.`);
+      }
+    }
+    if (input.cwd && matched.toLowerCase().endsWith(".ppm") && !isMissingKeyDisclosed(req.path, input.scope)) {
+      verifyPpmDeliverableContent(path.resolve(input.cwd, matched), matched, req.clause, req.criterion);
     }
   }
 }

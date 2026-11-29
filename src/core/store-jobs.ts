@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { BackgroundJob, JobStatus } from "./types.ts";
 import { hasCol, hasTable, isProcessAliveWithToken, type JobRow, toJob } from "./store-schema.ts";
@@ -20,7 +20,7 @@ export class JobIdempotencyConflictError extends Error {
     requestedCommand: string; requestedCwd: string;
   }) {
     super(
-      `Background job idempotencyKey "${input.idempotencyKey}" already bound to job "${input.existingJobId}" with different command/cwd ("${input.existingCommand}" in ${input.existingCwd} vs requested "${input.requestedCommand}" in ${input.requestedCwd}). Use a new idempotencyKey for revised inputs.`,
+      `Background job idempotencyKey "${input.idempotencyKey}" already bound to job "${input.existingJobId}" with different command/cwd/inputs ("${input.existingCommand}" in ${input.existingCwd} vs requested "${input.requestedCommand}" in ${input.requestedCwd}). Use a new idempotencyKey for revised inputs.`,
     );
     this.name = "JobIdempotencyConflictError";
     this.idempotencyKey = input.idempotencyKey;
@@ -32,9 +32,71 @@ export class JobIdempotencyConflictError extends Error {
   }
 }
 
+const MAX_INPUT_HASH_BYTES = 2 * 1024 * 1024;
+const SCRIPT_EXT_RE = /\.(?:py|sh|bash|zsh|js|mjs|cjs|ts|rb)$/i;
+const WRITE_LINE_RE = /(?:\.write_(?:text|bytes)|writeFile|>>?|\bopen\([^)]*['"][wa])/i;
+
+function hashWorkspaceFile(absPath: string): string | null {
+  try {
+    const st = statSync(absPath);
+    if (!st.isFile()) return null;
+    if (st.size <= MAX_INPUT_HASH_BYTES) return createHash("sha256").update(readFileSync(absPath)).digest("hex");
+    return `stat:${st.size}:${Math.trunc(st.mtimeMs)}`;
+  } catch { return null; }
+}
+
+function collectCommandInputFileDigests(command: string, cwd: string): Array<{ path: string; digest: string }> {
+  const root = path.resolve(cwd);
+  const rawTokens = command.match(/"[^"]*"|'[^']*'|[^\s;|&]+/g) ?? [];
+  const skipNext = new Set([">", ">>", "1>", "1>>", "2>", "2>>", "&>", "-o", "--output"]);
+  const seen = new Map<string, string>();
+  const scriptFiles: string[] = [];
+  const tryAdd = (raw: string): string | null => {
+    const clean = raw.replace(/^["']|["']$/g, "").replace(/^[a-zA-Z_][a-zA-Z0-9_]*=/, "");
+    if (!clean || clean.startsWith("-") || clean.includes("://")) return null;
+    const abs = path.resolve(root, clean);
+    const rel = path.relative(root, abs).replaceAll(path.sep, "/");
+    if (!rel || rel.startsWith("../") || rel === ".." || rel.startsWith(".omp-enhance/")) return null;
+    if (seen.has(rel)) return abs;
+    const dig = hashWorkspaceFile(abs);
+    if (!dig) return null;
+    seen.set(rel, dig);
+    return abs;
+  };
+  let skip = false;
+  for (const tok of rawTokens) {
+    if (skip) { skip = false; continue; }
+    if (skipNext.has(tok)) { skip = true; continue; }
+    if (/^(?:1|2|&)?>>?/.test(tok)) continue;
+    const abs = tryAdd(tok);
+    if (abs && SCRIPT_EXT_RE.test(abs)) scriptFiles.push(abs);
+  }
+  for (const sf of scriptFiles.slice(0, 4)) {
+    try {
+      if (statSync(sf).size > 65_536) continue;
+      const lines = readFileSync(sf, "utf8").split("\n");
+      const written = new Set<string>();
+      for (const line of lines) {
+        if (WRITE_LINE_RE.test(line)) {
+          for (const m of line.matchAll(/["']([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})["']/g)) written.add(m[1]!.replace(/^\.\//, ""));
+        }
+      }
+      for (const line of lines) {
+        if (WRITE_LINE_RE.test(line)) continue;
+        for (const m of line.matchAll(/["']([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})["']/g)) {
+          const cand = m[1]!.replace(/^\.\//, "");
+          if (!written.has(cand)) tryAdd(cand);
+        }
+      }
+    } catch {}
+  }
+  return [...seen.entries()].sort(([a], [b]) => a.localeCompare(b)).slice(0, 16).map(([p, digest]) => ({ path: p, digest }));
+}
+
 export function computeJobInputDigest(command: string, cwd: string): string {
+  const inputFiles = collectCommandInputFileDigests(command, cwd);
   return createHash("sha256")
-    .update(JSON.stringify({ command: command.trim(), cwd: path.resolve(cwd) }))
+    .update(JSON.stringify({ command: command.trim(), cwd: path.resolve(cwd), ...(inputFiles.length > 0 ? { inputFiles } : {}) }))
     .digest("hex");
 }
 

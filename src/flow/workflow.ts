@@ -1,11 +1,7 @@
 import type { FlowGraphSpec, FlowMachineState, FlowNodeRuntime, FlowNodeSpec, GraphValidationResult, RoleWorkflowSpec } from "../core/graph-types.ts";
 import {
-  applyPhasePermissions,
-  narrowRolePermissions,
-  narrowRoleTools,
-  resolveGateRepairTargetPhase,
-  resolveTopologicalWorkflowPhases,
-  resolveWorkflowDeliveryPhaseIds,
+  applyPhasePermissions, hasHardExitContract, narrowRolePermissions, narrowRoleTools,
+  resolveGateRepairTargetPhase, resolveTopologicalWorkflowPhases, resolveWorkflowDeliveryPhaseIds,
 } from "../core/scope.ts";
 import type { RoleSpec } from "../core/types.ts";
 import { formatNodeBrief } from "./board.ts";
@@ -51,13 +47,7 @@ function expandSingleRoleNode(
   const phaseRoles = new Map<string, RoleSpec>(), lockedById: Record<string, string[]> = {}, nodes: FlowNodeSpec[] = [];
   const locksAfter = new Map<string, string[]>();
   const outerBriefText = outerNode.brief ? formatNodeBrief(outerNode.brief, outerGoal) : undefined;
-  const hasExitContract = Boolean(
-    baseRole.exit.requiredArtifacts?.length || baseRole.exit.requiredChecks?.length ||
-    baseRole.exit.expectedCoverage?.length || baseRole.exit.evidenceContracts?.length ||
-    baseRole.exit.requireAlgoDeliverables ||
-    outerNode.requiredArtifacts?.length || outerNode.requiredChecks?.length ||
-    outerNode.expectedCoverage?.length || outerNode.evidenceContracts?.length,
-  );
+  const hasExitContract = hasHardExitContract(baseRole.exit, outerNode);
   const deliveryCheck = resolveWorkflowDeliveryPhaseIds(wf, topo, hasExitContract);
   if (!deliveryCheck.ok) throw new Error(`Node "${outerNode.id}": ${deliveryCheck.reason}`);
 
