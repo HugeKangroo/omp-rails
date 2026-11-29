@@ -111,13 +111,13 @@ export interface RoleWorkflowExitGateSpec {
 export interface RoleWorkflowPhaseSpec {
   id: string; title?: string; kind?: "role" | "gate" | "human"; dependsOn?: string[];
   tools?: string[]; writable?: string[]; lockProtected?: string[]; exitArtifacts?: string[]; requiredChecks?: string[];
-  exitGate?: RoleWorkflowExitGateSpec; prompt?: string; brief?: string;
+  exitGate?: RoleWorkflowExitGateSpec; repairTarget?: string; prompt?: string; brief?: string;
   options?: string[]; allowFreeText?: boolean; mode?: HumanNodeMode; optionActions?: Record<string, HumanOptionAction>;
   maxAttempts?: number; fallbackModels?: string[];
 }
 
 export interface RoleWorkflowSpec {
-  session?: "reuse" | "fresh"; repairEntry?: string; maxRepairRounds?: number;
+  session?: "reuse" | "fresh"; repairEntry?: string; deliveryPhase?: string; maxRepairRounds?: number;
   phases: RoleWorkflowPhaseSpec[];
 }
 

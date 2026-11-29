@@ -1163,6 +1163,7 @@ function createHarness(cwd: string, root: string) {
   ompEnhance(pi, {
     globalRolesDir: path.join(root, "global-roles"),
     builtinRolesDir: path.resolve(import.meta.dir, "../../roles"),
+    pluginLockPath: path.join(root, "plugins.lock.json"),
   });
   const runHook = async (name: string, event: Record<string, unknown>, customCtx: TestContext = ctx): Promise<unknown> => {
     let result: unknown;

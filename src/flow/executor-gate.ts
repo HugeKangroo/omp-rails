@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -154,30 +155,26 @@ function treeFingerprint(cwd: string): string {
   return h.digest("hex").slice(0, 16);
 }
 
-export async function runDeterministicGate(input: {
-  cwd: string; flowId: string; mandate: Mandate; store: EnhanceStore; nodeId: string; stageId: string;
-  config: GateNodeConfig; testedCommitSha?: string; signal?: AbortSignal;
-}): Promise<{ passed: boolean; evidence: VerificationEvidenceRecord; handoff: HandoffEnvelope; feedback?: string }> {
-  const effCwd = input.config.cwd ? path.resolve(input.cwd, input.config.cwd) : input.cwd;
-  const timeoutMs = Math.max(1_000, (input.config.timeoutSec ?? 180) * 1000);
-  const expectExit = input.config.expectExitCode ?? 0;
-  const proc = Bun.spawn(["bash", "-lc", input.config.command], {
-    cwd: effCwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, OMP_ENHANCE_SUBPROCESS: "1" },
-  });
-  let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; try { proc.kill("SIGTERM"); } catch {} }, timeoutMs);
-  const onAbort = () => { try { proc.kill("SIGTERM"); } catch {} };
-  input.signal?.addEventListener("abort", onAbort, { once: true });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]).finally(() => {
-    clearTimeout(timer);
-    input.signal?.removeEventListener("abort", onAbort);
-  });
+export interface GateEvaluationOutcome {
+  passed: boolean;
+  evidence: VerificationEvidenceRecord;
+  feedback?: string;
+}
 
-  const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n").trim();
+export function evaluateGateExecutionResult(input: {
+  cwd: string;
+  config: GateNodeConfig;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  timeoutMs: number;
+  stageId: string;
+  testedCommitSha?: string;
+}): GateEvaluationOutcome {
+  const effCwd = input.config.cwd ? path.resolve(input.cwd, input.config.cwd) : input.cwd;
+  const expectExit = input.config.expectExitCode ?? 0;
+  const combined = [input.stdout.trim(), input.stderr.trim()].filter(Boolean).join("\n").trim();
   const snippet = combined.length > 600 ? `…${combined.slice(-599)}` : (combined || "(no output)");
   const fp = treeFingerprint(effCwd);
   let metricsNote = "";
@@ -197,24 +194,76 @@ export async function runDeterministicGate(input: {
       }
     }
   }
-  const passed = !timedOut && exitCode === expectExit && metricsOk;
+  const passed = !input.timedOut && input.exitCode === expectExit && metricsOk;
   const evidence: VerificationEvidenceRecord = {
-    command: input.config.command, exitCode: timedOut ? -1 : exitCode,
+    command: input.config.command,
+    exitCode: input.timedOut ? -1 : input.exitCode,
     outputSnippet: metricsNote ? `${metricsNote} | ${snippet}` : snippet,
-    testedTreeFingerprint: fp, toolCallId: `gate-${input.stageId}`, stageId: input.stageId,
+    testedTreeFingerprint: fp,
+    toolCallId: `gate-${input.stageId}`,
+    stageId: input.stageId,
     ...(input.testedCommitSha ? { testedCommitSha: input.testedCommitSha } : {}),
   };
   const shaNote = input.testedCommitSha ? `, commit ${input.testedCommitSha.slice(0, 12)}` : "";
   const feedback = passed
     ? undefined
-    : timedOut
-      ? `Gate "${input.config.command}" timed out after ${Math.round(timeoutMs / 1000)}s.`
-      : `Gate "${input.config.command}" failed (exit ${exitCode}${shaNote}): ${evidence.outputSnippet}`;
+    : input.timedOut
+      ? `Gate "${input.config.command}" timed out after ${Math.round(input.timeoutMs / 1000)}s.`
+      : `Gate "${input.config.command}" failed (exit ${input.exitCode}${shaNote}): ${evidence.outputSnippet}`;
+  return { passed, evidence, ...(feedback ? { feedback } : {}) };
+}
+
+export function runDeterministicGateSync(input: {
+  cwd: string;
+  config: GateNodeConfig;
+  stageId: string;
+  testedCommitSha?: string;
+}): GateEvaluationOutcome {
+  const effCwd = input.config.cwd ? path.resolve(input.cwd, input.config.cwd) : input.cwd;
+  const timeoutMs = Math.max(1_000, (input.config.timeoutSec ?? 180) * 1000);
+  const res = spawnSync("bash", ["-lc", input.config.command], {
+    cwd: effCwd, encoding: "utf8", timeout: timeoutMs, env: { ...process.env, OMP_ENHANCE_SUBPROCESS: "1" },
+  });
+  const timedOut = (res.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+  const exitCode = timedOut ? -1 : (res.status ?? 1);
+  return evaluateGateExecutionResult({
+    cwd: input.cwd, config: input.config, exitCode, stdout: res.stdout ?? "", stderr: res.stderr ?? "",
+    timedOut, timeoutMs, stageId: input.stageId, testedCommitSha: input.testedCommitSha,
+  });
+}
+
+export async function runDeterministicGate(input: {
+  cwd: string; flowId: string; mandate: Mandate; store: EnhanceStore; nodeId: string; stageId: string;
+  config: GateNodeConfig; testedCommitSha?: string; signal?: AbortSignal;
+}): Promise<{ passed: boolean; evidence: VerificationEvidenceRecord; handoff: HandoffEnvelope; feedback?: string }> {
+  const effCwd = input.config.cwd ? path.resolve(input.cwd, input.config.cwd) : input.cwd;
+  const timeoutMs = Math.max(1_000, (input.config.timeoutSec ?? 180) * 1000);
+  const proc = Bun.spawn(["bash", "-lc", input.config.command], {
+    cwd: effCwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, OMP_ENHANCE_SUBPROCESS: "1" },
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; try { proc.kill("SIGTERM"); } catch {} }, timeoutMs);
+  const onAbort = () => { try { proc.kill("SIGTERM"); } catch {} };
+  input.signal?.addEventListener("abort", onAbort, { once: true });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]).finally(() => {
+    clearTimeout(timer);
+    input.signal?.removeEventListener("abort", onAbort);
+  });
+
+  const { passed, evidence, feedback } = evaluateGateExecutionResult({
+    cwd: input.cwd, config: input.config, exitCode, stdout, stderr, timedOut, timeoutMs,
+    stageId: input.stageId, testedCommitSha: input.testedCommitSha,
+  });
+  const shaNote = input.testedCommitSha ? `, commit ${input.testedCommitSha.slice(0, 12)}` : "";
   const handoff: HandoffEnvelope = {
     id: `ho-gate-${randomUUID()}`, mandateId: input.mandate.id, mandateRev: input.mandate.rev,
     parentHandoffId: null, fromRole: input.nodeId, toTarget: passed ? "user" : (input.config.repairTargetNodeId ?? "user"),
     verdict: passed ? "ready" : "rejected",
-    summary: passed ? `Gate passed: ${input.config.command} (exit ${exitCode}, tree ${fp}${shaNote})` : feedback!,
+    summary: passed ? `Gate passed: ${input.config.command} (exit ${exitCode}, tree ${evidence.testedTreeFingerprint}${shaNote})` : feedback!,
     artifacts: [],
     verifiedFacts: [{ claim: `Executed gate "${input.config.command}" with exit=${exitCode}${shaNote}`, evidenceRef: `gate-${input.stageId}` }],
     verificationEvidence: [evidence], openRisks: [], feedbackForUpstream: passed ? null : feedback!,

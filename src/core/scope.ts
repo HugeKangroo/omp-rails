@@ -1,5 +1,5 @@
 import { matchesGlobList, normalizeRelPath } from "./fs.ts";
-import type { FlowNodeSpec, RoleWorkflowPhaseSpec } from "./graph-types.ts";
+import type { FlowNodeSpec, RoleWorkflowPhaseSpec, RoleWorkflowSpec } from "./graph-types.ts";
 import { isRoleReadOnly } from "./policy.ts";
 import type { RoleSpec } from "./types.ts";
 
@@ -383,4 +383,63 @@ export function resolveTopologicalWorkflowPhases(
     if (lastRole) terminalRolePhaseIds.add(lastRole.id);
   }
   return { ordered, depsById, referencedByInner, terminalRolePhaseIds };
+}
+
+export function resolveWorkflowDeliveryPhaseIds(
+  wf: Pick<RoleWorkflowSpec, "phases" | "deliveryPhase">,
+  topo: ResolvedWorkflowTopology,
+  hasExitContract: boolean,
+): { ok: true; deliveryPhaseIds: Set<string> } | { ok: false; reason: string } {
+  if (wf.deliveryPhase) {
+    const target = wf.phases.find((p) => p.id === wf.deliveryPhase);
+    if (!target || (target.kind ?? "role") !== "role") {
+      return { ok: false, reason: `workflow.delivery_phase "${wf.deliveryPhase}" must reference a role phase in workflow.phases.` };
+    }
+    return { ok: true, deliveryPhaseIds: new Set([target.id]) };
+  }
+  if (topo.terminalRolePhaseIds.size <= 1) {
+    return { ok: true, deliveryPhaseIds: new Set(topo.terminalRolePhaseIds) };
+  }
+  if (hasExitContract) {
+    const ids = [...topo.terminalRolePhaseIds].sort().join(", ");
+    return {
+      ok: false,
+      reason: `Workflow has multiple terminal role phases (${ids}) while role/flow exit contracts require a single delivery owner; add a terminal join phase or set workflow.delivery_phase.`,
+    };
+  }
+  return { ok: true, deliveryPhaseIds: new Set<string>() };
+}
+
+export function resolveGateRepairTargetPhase(
+  phase: Pick<RoleWorkflowPhaseSpec, "id" | "repairTarget">,
+  topo: ResolvedWorkflowTopology,
+  phaseKindById: ReadonlyMap<string, string>,
+): { ok: true; targetPhaseId?: string } | { ok: false; reason: string } {
+  const ancestorsOf = (startId: string): Set<string> => {
+    const out = new Set<string>(), stack = [...(topo.depsById.get(startId) ?? [])];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (out.has(cur) || cur === startId) continue;
+      out.add(cur);
+      for (const d of topo.depsById.get(cur) ?? []) stack.push(d);
+    }
+    return out;
+  };
+  const ancestorRoles = [...ancestorsOf(phase.id)].filter((id) => phaseKindById.get(id) === "role");
+  if (phase.repairTarget) {
+    if (!ancestorRoles.includes(phase.repairTarget)) {
+      return {
+        ok: false,
+        reason: `Gate phase "${phase.id}" repair_target "${phase.repairTarget}" must be an upstream role ancestor (found: ${ancestorRoles.sort().join(", ") || "none"}).`,
+      };
+    }
+    return { ok: true, targetPhaseId: phase.repairTarget };
+  }
+  const frontier = ancestorRoles.filter((r) => !ancestorRoles.some((other) => other !== r && ancestorsOf(other).has(r)));
+  if (frontier.length === 0) return { ok: true };
+  if (frontier.length === 1) return { ok: true, targetPhaseId: frontier[0] };
+  return {
+    ok: false,
+    reason: `Gate phase "${phase.id}" has multiple independent upstream role branches (${frontier.sort().join(", ")}); specify repair_target explicitly or add a join phase.`,
+  };
 }

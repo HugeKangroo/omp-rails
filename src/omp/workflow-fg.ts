@@ -1,7 +1,7 @@
-import { spawnSync } from "node:child_process";
 import type { FlowMachineState, RoleWorkflowPhaseSpec } from "../core/graph-types.ts";
 import { MUTATING_HOST_TOOLS } from "../core/policy.ts";
-import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
+import type { HandoffEnvelope, RoleSpec, VerificationEvidenceRecord } from "../core/types.ts";
+import { runDeterministicGateSync } from "../flow/executor-gate.ts";
 import { validateFlowGraph } from "../flow/graph.ts";
 import {
   evaluateHumanReply,
@@ -109,7 +109,10 @@ export class ForegroundWorkflowController {
 
   onPhaseHandoff(input: {
     sessionId: string; cwd: string; role: RoleSpec; handoff: HandoffEnvelope; userReplyText?: string; userTurnKey?: string;
-  }): { advanced: boolean; completed?: boolean; cancelled?: boolean; held?: boolean; nextPhaseId?: string; humanPrompt?: string; userReply?: string; gateError?: string } {
+  }): {
+    advanced: boolean; completed?: boolean; cancelled?: boolean; held?: boolean;
+    nextPhaseId?: string; humanPrompt?: string; userReply?: string; gateError?: string; gateEvidence?: VerificationEvidenceRecord;
+  } {
     const entry = this.bySession.get(input.sessionId);
     if (!entry || entry.roleId !== input.role.id || input.handoff.verdict !== "ready") return { advanced: false };
     if (entry.state.status === "cancelled") {
@@ -163,18 +166,28 @@ export class ForegroundWorkflowController {
       entry.state = transitionFlow(entry.state, { type: "NODE_SUCCEEDED", nodeId: activeId, handoff: input.handoff }, now).state;
     }
 
-    const gateId = entry.state.nodeOrder.find((id) => entry.state.spec.nodes.find((s) => s.id === id)?.kind === "gate" && entry.state.nodes[id]!.status === "running");
-    if (gateId) {
+    let gateGuard = entry.state.nodeOrder.length + 1;
+    while (gateGuard-- > 0) {
+      const gateId = entry.state.nodeOrder.find(
+        (id) => entry.state.spec.nodes.find((s) => s.id === id)?.kind === "gate" && entry.state.nodes[id]!.status === "running",
+      );
+      if (!gateId) break;
       const gateSpec = entry.state.spec.nodes.find((s) => s.id === gateId)!.gate!;
-      const res = spawnSync("bash", ["-lc", gateSpec.command], { cwd: input.cwd, encoding: "utf8", timeout: Math.max(1_000, (gateSpec.timeoutSec ?? 120) * 1000), env: { ...process.env, OMP_ENHANCE_SUBPROCESS: "1" } });
-      const exitCode = res.status ?? 1, passed = exitCode === (gateSpec.expectExitCode ?? 0);
-      const snippet = [res.stdout?.trim(), res.stderr?.trim()].filter(Boolean).join("\n").slice(-400) || "(no output)";
+      const gateRes = runDeterministicGateSync({ cwd: input.cwd, config: gateSpec, stageId: `fg-${gateId}` });
       entry.state = transitionFlow(entry.state, {
-        type: "GATE_COMPLETED", nodeId: gateId, passed,
-        evidence: { command: gateSpec.command, exitCode, outputSnippet: snippet, testedTreeFingerprint: "fg", toolCallId: `fg-${gateId}` },
-        ...(!passed ? { feedback: `Phase gate "${gateSpec.command}" failed (exit ${exitCode}): ${snippet}` } : {}),
+        type: "GATE_COMPLETED",
+        nodeId: gateId,
+        passed: gateRes.passed,
+        evidence: gateRes.evidence,
+        ...(gateRes.feedback ? { feedback: gateRes.feedback } : {}),
       }, new Date().toISOString()).state;
-      if (!passed) return { advanced: false, gateError: `Phase gate "${gateSpec.command}" failed (exit ${exitCode}): ${snippet}` };
+      if (!gateRes.passed) {
+        return {
+          advanced: false,
+          gateError: gateRes.feedback ?? `Gate "${gateSpec.command}" failed.`,
+          gateEvidence: gateRes.evidence,
+        };
+      }
     }
 
     if (entry.state.status === "completed") {

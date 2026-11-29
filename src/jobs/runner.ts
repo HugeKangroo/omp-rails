@@ -2,8 +2,13 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { captureProcessStartToken, isProcessAliveWithToken, type EnhanceStore } from "../core/store.ts";
+import {
+  captureProcessStartToken, computeJobInputDigest, isLiveJobReservation, isProcessAliveWithToken,
+  JobIdempotencyConflictError, type EnhanceStore,
+} from "../core/store.ts";
 import type { BackgroundJob } from "../core/types.ts";
+
+export { JobIdempotencyConflictError };
 
 export interface StartBackgroundJobInput {
   store: EnhanceStore;
@@ -74,28 +79,23 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
   const mandateId = input.mandateId?.trim() || null;
   const hypothesisId = input.hypothesisId?.trim() || null;
   const idempotencyKey = input.idempotencyKey?.trim() || null;
-
-  if (idempotencyKey) {
-    try { reconcileJobs(input.store); } catch {}
-    const existing = input.store.findJobByIdempotencyKey(idempotencyKey, mandateId);
-    if (existing && (existing.status === "running" || existing.status === "completed")) {
-      return { ...existing, reused: true };
-    }
-  }
-
   const jobsDir = path.join(input.cwd, ".omp-enhance", "jobs");
   const jobId = randomUUID();
   const logPath = path.join(jobsDir, `${jobId}.log`), exitFilePath = path.join(jobsDir, `${jobId}.exit`);
   const startedAt = new Date().toISOString();
+  const ownerStartToken = captureProcessStartToken(process.pid);
+  const inputDigest = computeJobInputDigest(input.command, input.cwd);
 
-  // 1) Pre-spawn DB registration: validates FK & DB write health before creating files or spawning a process.
+  // 1) Atomic pre-spawn reservation: reconciles stale keys, checks input digest, and reserves idempotencyKey in one BEGIN IMMEDIATE tx.
   const initialJob: BackgroundJob = {
     jobId, mandateId, hypothesisId, ...(idempotencyKey ? { idempotencyKey } : {}),
-    command: input.command, cwd: input.cwd, pid: 0, pgid: 0, ownerPid: process.pid, processStartToken: null,
+    command: input.command, cwd: input.cwd, pid: 0, pgid: 0, ownerPid: process.pid, ownerStartToken,
+    processStartToken: null, inputDigest,
     logPath, exitFilePath, status: "running", exitCode: null, startedAt, endedAt: null,
   };
   input.onBeforeInitialSave?.();
-  input.store.saveJob(initialJob);
+  const reserved = input.store.reserveBackgroundJob(initialJob, ownerStartToken);
+  if (reserved.action === "reused") return reserved.job;
 
   // 2) Spawn gated wrapper child (blocked on stdin `read __omp_go` before running user command).
   let child: ReturnType<typeof spawn> | null = null;
@@ -184,6 +184,7 @@ function reconcileRunningJobRecord(store: EnhanceStore, job: BackgroundJob): Bac
 
   const first = parseExitCode(job.exitFilePath);
   if (first !== null) return finishWithCode(first);
+  if (job.pid === 0 && isLiveJobReservation(job)) return job;
   if (isProcessAliveWithToken(job.pid, job.processStartToken)) return job;
 
   const second = parseExitCode(job.exitFilePath);

@@ -84,8 +84,8 @@ export function needsSchemaMigration(db: Database): boolean {
     if (!hasTable(db, "flow_runs")) return false;
     const verRow = db.query("PRAGMA user_version").get() as { user_version?: number } | null;
     if ((verRow?.user_version ?? 0) < CURRENT_SCHEMA_VERSION) return true;
-    if (!hasTable(db, "flow_board_events") || !hasTable(db, "mandate_revisions") || !hasTable(db, "flow_pending_inputs")) return true;
-    if (!hasCol(db, "flow_runs", "has_pending_verification") || !hasCol(db, "flow_runs", "settled_event_key") || !hasCol(db, "flow_runs", "reviser_session_ids")) {
+    if (!hasTable(db, "flow_board_events") || !hasTable(db, "mandate_revisions") || !hasTable(db, "flow_pending_inputs") || !hasTable(db, "flow_settlement_outbox")) return true;
+    if (!hasCol(db, "flow_runs", "has_pending_verification") || !hasCol(db, "flow_runs", "settled_event_key") || !hasCol(db, "flow_runs", "reviser_session_ids") || !hasCol(db, "flow_runs", "cancelled_from_status")) {
       return true;
     }
     if (hasTable(db, "mandates") && (!hasCol(db, "mandates", "expected_coverage") || !hasCol(db, "mandates", "evidence_contracts"))) {

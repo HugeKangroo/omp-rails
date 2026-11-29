@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { diffSnapshots, snapshotWorkspace } from "../core/fs.ts";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
 import { loadEnhanceSettings, resolveDefaultGlobalRolesDir } from "../core/settings.ts";
+import { captureProcessStartToken, computeSettlementKey, type OutboxRecord, type WaitingGuardPatch } from "../core/store.ts";
 import type { BackgroundJob, HandoffEnvelope, Mandate } from "../core/types.ts";
 import { createAndVerifyHandoff } from "../flow/handoff.ts";
 import type { RoleSessionRunner } from "../flow/orchestrator.ts";
@@ -10,7 +12,12 @@ import { snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts"
 import { reconcileJobs } from "../jobs/runner.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import type { FlowMonitorTarget } from "../ui/flow-room.ts";
-import { collectAllWorkspaceFlowSummaries } from "./flow-delivery.ts";
+import {
+  captureUserTranscriptCursor,
+  collectAllWorkspaceFlowSummaries,
+  deliverClaimedOutboxRecords,
+  normalizeRecipientSessionId,
+} from "./flow-delivery.ts";
 import { FlowInputSyncCoordinator } from "./flow-input-sync.ts";
 import {
   collectTrustedPeerProjectRoles,
@@ -23,7 +30,7 @@ import {
 import { evaluateWorkspaceTrust, grantProjectTrust, resolveTrustedProjectsFilePath, revokeProjectTrust } from "./trust.ts";
 import { createManagedWorkspace, type BackgroundFlowSettlement, type ManagedWorkspace } from "./workspace.ts";
 
-export { resolveHubProjectsFilePath, type HubFlowSummary };
+export { computeSettlementKey, resolveHubProjectsFilePath, type HubFlowSummary };
 
 export interface HubOptions {
   globalRolesDir?: string; builtinRolesDir?: string; pluginLockPath?: string;
@@ -31,7 +38,8 @@ export interface HubOptions {
 }
 
 export interface PendingWakeup {
-  flowId: string; settlementKey: string; targetWs: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; report: string;
+  flowId: string; settlementKey: string; recipientSessionId: string; status: string;
+  targetWs: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; report: string;
 }
 
 export interface WorkspaceHub {
@@ -45,8 +53,6 @@ export interface WorkspaceHub {
   findWorkspaceByJobId(jobId: string): ManagedWorkspace | undefined;
   resolveFlowWorkspace(originWs: ManagedWorkspace, params: { flowId?: string; cwd?: string }, ctx: any, predicate?: (ws: ManagedWorkspace) => boolean): ManagedWorkspace;
   seedLocalChangesHandoff(ws: ManagedWorkspace, sid: string, mandate: Mandate, firstRoleId: string): HandoffEnvelope | null;
-  markFlowSnapshotObserved(ws: ManagedWorkspace, flowId?: string): void;
-  markAllSettledFlowsObserved(): void;
   setForegroundTurnActive(active: boolean): void;
   flushPendingWakeups(ctx?: any): void;
   replayUndeliveredSettlements(ctx: any, originWs?: ManagedWorkspace): number;
@@ -65,30 +71,10 @@ export interface WorkspaceHub {
   disposeAll(): void;
 }
 
-export function computeSettlementKey(snap: Pick<FlowRoomSnapshot, "flowId" | "status" | "stages" | "graphSnapshot" | "reason">): string | null {
-  if (!snap.flowId || snap.status === "idle" || snap.status === "running") return null;
-  const waitSig = snap.status === "waiting_input" && snap.graphSnapshot?.nodes?.length
-    ? snap.graphSnapshot.nodes.filter((n) => n.status === "waiting_input").map((n) => `${n.nodeId}@${n.activeStageId ?? n.attempt}`).join(",")
-    : "";
-  const extra = waitSig || (snap.status === "waiting_input" ? (snap.reason ?? "") : (snap.graphSnapshot?.mergedCommitSha ?? ""));
-  return `${snap.flowId}:${snap.status}:${snap.stages.length}${extra ? `:${extra}` : ""}`;
-}
-
 function assertExistingDir(targetCwd: string): void {
   let isDir = false;
   try { isDir = existsSync(targetCwd) && statSync(targetCwd).isDirectory(); } catch { isDir = false; }
   if (!isDir) throw new Error(`Target project directory does not exist: ${targetCwd}`);
-}
-
-function countBranchUserMessages(ctx: any): number | null {
-  const fn = ctx?.sessionManager?.getBranch ?? ctx?.sessionManager?.getEntries;
-  if (typeof fn !== "function") return null;
-  try {
-    const entries: any[] = fn.call(ctx.sessionManager) ?? [];
-    let count = 0;
-    for (const e of entries) if (e?.type === "message" && e?.message?.role === "user") count += 1;
-    return count;
-  } catch { return null; }
 }
 
 export function createWorkspaceHub(pi: any, options: HubOptions = {}): WorkspaceHub {
@@ -96,6 +82,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
   const lastReportedKeys = new Map<string, string>(), pendingWakeups = new Map<string, PendingWakeup>();
   const waitingWakeupUserCounts = new Map<string, number>(), inputSync = new FlowInputSyncCoordinator();
   const hubProjectsPath = resolveHubProjectsFilePath(options), trustStorePath = resolveTrustedProjectsFilePath(options);
+  const claimerId = `hub-${randomUUID()}`, selfStartToken = captureProcessStartToken(process.pid);
   let primaryCwd = path.resolve(pi?.cwd ?? process.cwd()), foregroundTurnActive = false;
   let wakeupTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -128,7 +115,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         scheduleFallbackFlush(30_000);
         return;
       }
-      hub.flushPendingWakeups();
+      try { hub.flushPendingWakeups(); } catch {}
     }, ms);
     wakeupTimer.unref?.();
   };
@@ -137,26 +124,49 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     if (typeof pi?.sendMessage !== "function") return false;
     const shouldWake = Boolean(ctx?.hasUI && canRoleDispatch(originWs.getActiveRole(ctx)));
     try {
-      pi.sendMessage({ customType: "omp-enhance-flow-event", content, display: false, excludeFromContext: false }, { triggerTurn: shouldWake, deliverAs: "followUp" });
-      return true;
+      const res = pi.sendMessage({ customType: "omp-enhance-flow-event", content, display: false, excludeFromContext: false }, { triggerTurn: shouldWake, deliverAs: "followUp" });
+      return res !== false;
     } catch { return false; }
   };
+
+  const deliverClaimedRecords = (
+    claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }>,
+    fgWs: ManagedWorkspace,
+    ctx: any,
+    curSid: string,
+  ): number => deliverClaimedOutboxRecords({
+    claimedGroups, fgWs, ctx, curSid, claimerId, emit: emitEventMessage,
+    onDelivered: (r, cursor) => {
+      const dedupKey = `${curSid}::${r.flowId}`;
+      lastReportedKeys.set(dedupKey, r.settlementKey);
+      pendingWakeups.delete(dedupKey);
+      pendingWakeups.delete(`${r.recipientSessionId}::${r.flowId}`);
+      if (r.flowStatus === "waiting_input" && cursor) waitingWakeupUserCounts.set(r.flowId, cursor.count);
+      else if (r.flowStatus && r.flowStatus !== "waiting_input") waitingWakeupUserCounts.delete(r.flowId);
+    },
+  });
 
   const onBackgroundFlowSettled = (settlement: BackgroundFlowSettlement): void => {
     if (typeof pi?.sendMessage !== "function") return;
     const snap = settlement.targetWs.room.getSnapshot();
     const status = settlement.error ? "failed" : (settlement.result?.status ?? snap.status);
     const key = computeSettlementKey(snap) ?? `${settlement.flowId}:${status}:${snap.stages.length}`;
-    if (lastReportedKeys.get(settlement.flowId) === key) return;
+    const recipientSessionId = normalizeRecipientSessionId(settlement.originWs.getSessionId(settlement.ctx));
+    const dedupKey = `${recipientSessionId}::${settlement.flowId}`;
+    if (lastReportedKeys.get(dedupKey) === key) return;
     const report = formatFlowEventReport(settlement);
-    const originSid = settlement.originWs.getSessionId(settlement.ctx);
+    const cursor = status === "waiting_input" ? captureUserTranscriptCursor(settlement.ctx) : null;
     if (!settlement.targetWs.store.isClosed()) {
-      try { settlement.targetWs.store.recordFlowSettlementOutbox(settlement.flowId, key, report, originSid); } catch {}
+      const wg: WaitingGuardPatch | undefined = status === "waiting_input" && cursor
+        ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey }
+        : undefined;
+      try { settlement.targetWs.store.recordFlowSettlementOutbox(settlement.flowId, key, report, recipientSessionId, wg); } catch {}
     }
-    if (status === "waiting_input") { const uc = countBranchUserMessages(settlement.ctx); if (uc !== null) waitingWakeupUserCounts.set(settlement.flowId, uc); }
+    if (status === "waiting_input" && cursor) waitingWakeupUserCounts.set(settlement.flowId, cursor.count);
     else waitingWakeupUserCounts.delete(settlement.flowId);
-    pendingWakeups.set(settlement.flowId, {
-      flowId: settlement.flowId, settlementKey: key, targetWs: settlement.targetWs, originWs: settlement.originWs, ctx: settlement.ctx, report,
+    pendingWakeups.set(dedupKey, {
+      flowId: settlement.flowId, settlementKey: key, recipientSessionId, status,
+      targetWs: settlement.targetWs, originWs: settlement.originWs, ctx: settlement.ctx, report,
     });
     if (settlement.ctx?.isIdle?.() === false) {
       scheduleFallbackFlush();
@@ -267,85 +277,98 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         });
       } catch { return null; }
     },
-    markFlowSnapshotObserved(ws, flowId): void {
-      const ownsLive = ws.room.hasActiveLeaseOwnership(), targetId = flowId ?? ws.room.getSnapshot().flowId;
-      const cp = targetId && (!ownsLive || ws.room.getSnapshot().flowId !== targetId) && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(targetId) : null;
-      const snap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : ws.room.getSnapshot();
-      const key = computeSettlementKey(snap);
-      if (!key || !snap.flowId) return;
-      lastReportedKeys.set(snap.flowId, key);
-      if (!ws.store.isClosed()) { try { ws.store.markFlowSettlementDelivered(snap.flowId, key); } catch {} }
-      if (pendingWakeups.get(snap.flowId)?.settlementKey === key) { pendingWakeups.delete(snap.flowId); if (pendingWakeups.size === 0) clearWakeupTimer(); }
-    },
-    markAllSettledFlowsObserved(): void { for (const ws of workspaces.values()) hub.markFlowSnapshotObserved(ws); },
     setForegroundTurnActive(active): void { foregroundTurnActive = active; },
     flushPendingWakeups(ctx): void {
       clearWakeupTimer();
       if (pendingWakeups.size === 0) return;
-      const items = [...pendingWakeups.values()].filter((it) => lastReportedKeys.get(it.flowId) !== it.settlementKey);
-      if (items.length === 0) { pendingWakeups.clear(); return; }
-      const sent = emitEventMessage(items.map((it) => it.report).join("\n\n---\n\n"), items[0]!.originWs, ctx ?? items[0]!.ctx);
-      if (!sent) return;
-      for (const item of items) {
-        pendingWakeups.delete(item.flowId);
-        lastReportedKeys.set(item.flowId, item.settlementKey);
-        if (!item.targetWs.store.isClosed()) {
-          try { item.targetWs.store.markFlowSettlementDelivered(item.flowId, item.settlementKey); } catch {}
+      const explicitWs = ctx ? hub.getWorkspace(ctx) : null;
+      const explicitSid = explicitWs ? normalizeRecipientSessionId(explicitWs.getSessionId(ctx)) : null;
+      const matching: PendingWakeup[] = [];
+      for (const [k, it] of [...pendingWakeups.entries()]) {
+        const liveSid = explicitSid ?? normalizeRecipientSessionId(it.originWs.getSessionId(it.ctx));
+        const sameSession = it.recipientSessionId === liveSid || it.recipientSessionId === "__default__";
+        if (!sameSession) { pendingWakeups.delete(k); continue; }
+        if (lastReportedKeys.get(`${liveSid}::${it.flowId}`) === it.settlementKey) { pendingWakeups.delete(k); continue; }
+        matching.push(it);
+      }
+      if (matching.length === 0) return;
+      const flushCtx = ctx ?? matching[0]!.ctx;
+      const flushOriginWs = explicitWs ?? matching[0]!.originWs;
+      const curSid = explicitSid ?? normalizeRecipientSessionId(flushOriginWs.getSessionId(flushCtx));
+      const claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }> = [];
+      const fallbackMem: PendingWakeup[] = [];
+      const seenWs = new Set<ManagedWorkspace>();
+      for (const it of matching) {
+        if (!it.targetWs.store.isClosed()) {
+          if (seenWs.has(it.targetWs)) continue;
+          seenWs.add(it.targetWs);
+          try {
+            const recs = it.targetWs.store.claimUndeliveredOutbox(curSid, claimerId, selfStartToken);
+            if (recs.length > 0) claimedGroups.push({ ws: it.targetWs, records: recs });
+          } catch {}
+        } else {
+          fallbackMem.push(it);
+        }
+      }
+      if (claimedGroups.length > 0) {
+        const delivered = deliverClaimedRecords(claimedGroups, flushOriginWs, flushCtx, curSid);
+        if (delivered > 0) for (const it of matching) pendingWakeups.delete(`${it.recipientSessionId}::${it.flowId}`);
+      } else if (fallbackMem.length === 0) {
+        for (const it of matching) pendingWakeups.delete(`${it.recipientSessionId}::${it.flowId}`);
+      }
+      if (fallbackMem.length > 0 && emitEventMessage(fallbackMem.map((it) => it.report).join("\n\n---\n\n"), flushOriginWs, flushCtx)) {
+        for (const it of fallbackMem) {
+          lastReportedKeys.set(`${curSid}::${it.flowId}`, it.settlementKey);
+          pendingWakeups.delete(`${it.recipientSessionId}::${it.flowId}`);
         }
       }
     },
     replayUndeliveredSettlements(ctx, originWs): number {
       const fgWs = originWs ?? hub.getWorkspace(ctx);
-      const curSid = fgWs.getSessionId(ctx);
+      const curSid = normalizeRecipientSessionId(fgWs.getSessionId(ctx));
       const targets = hub.hydrateTrackedWorkspaces(fgWs, ctx);
-      const due: Array<{ ws: ManagedWorkspace; flowId: string; settlementKey: string; report: string }> = [];
+      const claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }> = [];
       for (const ws of targets) {
         if (ws.store.isClosed()) continue;
-        for (const rec of ws.store.listUndeliveredSettlements(curSid)) {
-          if (lastReportedKeys.get(rec.flowId) === rec.settlementKey || pendingWakeups.has(rec.flowId)) continue;
-          due.push({ ws, flowId: rec.flowId, settlementKey: rec.settlementKey, report: rec.report });
-        }
+        try {
+          const recs = ws.store.claimUndeliveredOutbox(curSid, claimerId, selfStartToken);
+          if (recs.length > 0) claimedGroups.push({ ws, records: recs });
+        } catch {}
       }
-      if (due.length === 0) return 0;
-      const sent = emitEventMessage(due.map((d) => d.report).join("\n\n---\n\n"), fgWs, ctx);
-      if (!sent) return 0;
-      for (const d of due) {
-        lastReportedKeys.set(d.flowId, d.settlementKey);
-        try { d.ws.store.markFlowSettlementDelivered(d.flowId, d.settlementKey); } catch {}
-      }
-      return due.length;
+      return deliverClaimedRecords(claimedGroups, fgWs, ctx, curSid);
     },
     watchRemoteFlowSettlement(targetWs, flowId, sessionId, minRev, originWs, ctx): void {
+      const normSid = normalizeRecipientSessionId(sessionId);
       inputSync.watchRemoteFlowSettlement({
-        ws: targetWs, flowId, sessionId, minRev,
+        ws: targetWs, flowId, sessionId: normSid, minRev,
         buildReport: (ws, fid) => {
           const cp = ws.store.getFlowCheckpoint(fid);
           if (!cp || cp.status === "running") return null;
           const m = ws.store.getMandate(cp.mandateId);
           const snap = snapshotFromCheckpoint(cp, ws.cwd);
           const key = computeSettlementKey(snap) ?? `${fid}:${cp.status}:${snap.stages.length}`;
-          const finalEnv = cp.lastHandoffId ? ws.store.getHandoff(cp.lastHandoffId) : null;
-          const report = formatFlowEventReport({
-            targetWs: ws, originWs, ctx, flowId: fid,
-            mandate: m ?? { id: cp.mandateId, rev: minRev, goal: cp.goal, constraints: [], acceptance: [], status: "active", createdAt: cp.updatedAt, updatedAt: cp.updatedAt },
-            roleChain: cp.roleChain,
-            result: { status: cp.status as any, cwd: ws.cwd, steps: [], finalEnvelope: finalEnv, ...(snap.reason ? { reason: snap.reason } : {}) },
-          });
-          return { settlementKey: `${key}:r${m?.rev ?? minRev}`, report, mandateRev: m?.rev ?? minRev };
+          return { settlementKey: key, report: "", mandateRev: m?.rev ?? minRev };
         },
-        onSettled: ({ flowId: fid, settlementKey, report }) => {
-          const dedupKey = `${sessionId}::${fid}`;
-          if (lastReportedKeys.get(dedupKey) === settlementKey) return;
-          if (emitEventMessage(report, originWs, ctx)) lastReportedKeys.set(dedupKey, settlementKey);
+        onSettled: () => {
+          const recs = !targetWs.store.isClosed() ? targetWs.store.claimUndeliveredOutbox(normSid, claimerId, selfStartToken) : [];
+          if (recs.length > 0) deliverClaimedRecords([{ ws: targetWs, records: recs }], originWs, ctx, normSid);
         },
       });
     },
     isSelfResumeBlockedDuringWakeup(flowId, ctx): boolean {
+      const cursor = captureUserTranscriptCursor(ctx);
+      if (cursor === null) return false;
       const recorded = waitingWakeupUserCounts.get(flowId);
-      if (recorded === undefined) return false;
-      const cur = countBranchUserMessages(ctx);
-      if (cur === null || cur > recorded) { waitingWakeupUserCounts.delete(flowId); return false; }
-      return true;
+      if (recorded !== undefined && cursor.count <= recorded) return true;
+      const ws = hub.findWorkspaceByFlowId(flowId, ctx);
+      const cp = ws && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
+      if (cp) {
+        if (cp.waitingUserMsgCount != null && cursor.count <= cp.waitingUserMsgCount) return true;
+        if (cp.waitingLastUserTurnKey && cursor.lastUserTurnKey === cp.waitingLastUserTurnKey) return true;
+        if (cp.waitingConsumedTurnKey && cursor.lastUserTurnKey === cp.waitingConsumedTurnKey) return true;
+      }
+      waitingWakeupUserCounts.delete(flowId);
+      return false;
     },
     hydrateTrackedWorkspaces(originWs, ctx): ManagedWorkspace[] {
       hydrateTrackedProjectsFor(primaryCwd, ctx, true);

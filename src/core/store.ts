@@ -5,11 +5,14 @@ import path from "node:path";
 import {
   BOARD_SCHEMA_INDEX, BOARD_SCHEMA_TABLE, findFlowCheckpointByMandateQuery, findFlowLeaseRow,
   GRAPH_COLUMN_MIGRATIONS, listActiveLeasesQuery, listBoardEventsQuery, listOpenActionableCheckpointsQuery,
-  listUndeliveredSettlementsQuery, markFlowSettlementDeliveredTx,
-  recordFlowSettlementOutboxTx, releaseScopedLeaseQuery, runAcquireScopedLeaseTx, runAppendBoardEventTx,
+  releaseScopedLeaseQuery, runAcquireScopedLeaseTx, runAppendBoardEventTx,
   runCompleteMandateTx, runReclaimDeadCheckpointTx, runReleaseFlowOwnershipTx,
-  runSaveFlowCheckpointTx, runTransitionJobStatusTx, runUpdateFlowGoalTx, type UndeliveredSettlementRecord,
+  runSaveFlowCheckpointTx, runUpdateFlowGoalTx, type UndeliveredSettlementRecord,
 } from "./store-board.ts";
+import {
+  computeJobInputDigest, findJobByIdempotencyKeyQuery, isLiveJobReservation, JobIdempotencyConflictError,
+  reserveBackgroundJobTx, runTransitionJobStatusTx, saveJobTx,
+} from "./store-jobs.ts";
 import {
   listMandateRevisionsQuery, listOpenPendingFlowInputsQuery, MANDATE_REVISION_SCHEMA_INDEXES,
   MANDATE_REVISION_SCHEMA_TABLES, MandateBindingError, MandateRevisionConflictError, needsSchemaMigration,
@@ -17,11 +20,17 @@ import {
   type ReviseMandateInput, type ReviseMandateResult, runReviseMandateTx, runUpsertMandateTx, type UpsertMandateInput,
 } from "./store-mandate.ts";
 import {
+  backfillLegacyOutboxTx, claimUndeliveredOutboxTx, commitWaitingResumeReplyTx,
+  computeSettlementKey, confirmOutboxDeliveredTx, enqueueSettlementOutboxTx,
+  listUndeliveredOutboxQuery, migrateColumnsTx, OUTBOX_SCHEMA_INDEXES,
+  OUTBOX_SCHEMA_TABLE, type OutboxRecord, releaseOutboxClaimTx, type WaitingGuardPatch,
+} from "./store-outbox.ts";
+import {
   type ArtifactRow, captureProcessStartToken, CURRENT_SCHEMA_VERSION, type EpistemicRow, type HandoffRow, hasCol, hasTable,
   isProcessAliveWithToken, type JobRow, LeaseLostError, type LeaseRow, listFlowSteersQuery, type MandateRow,
   type MandateScope, MIGRATIONS, ProjectBusyError, type ProjectFlowLease, runAcquireProjectLeaseTx,
   runAppendFlowSteerTx, runCancelCheckpointTx, type SaveFlowCheckpointOptions, SCHEMA_INDEXES, SCHEMA_TABLES,
-  toArtifact, toEpistemicItem, toFlowCheckpoint, toHandoff, toJob, toLease, toMandate,
+  type SettlementOutboxSeed, toArtifact, toEpistemicItem, toFlowCheckpoint, toHandoff, toJob, toLease, toMandate,
 } from "./store-schema.ts";
 import type {
   ArtifactRecord, BackgroundJob, EpistemicItem, EpistemicKind, EpistemicStatus, FlowBoardEntry,
@@ -30,10 +39,11 @@ import type {
 } from "./types.ts";
 
 export {
-  captureProcessStartToken, isProcessAliveWithToken, LeaseLostError, MandateBindingError,
-  MandateRevisionConflictError, type MandateScope, ProjectBusyError, type ProjectFlowLease,
-  type ResolvedMandateBinding, type ReviseMandateInput, type ReviseMandateResult,
-  type SaveFlowCheckpointOptions, type UndeliveredSettlementRecord, type UpsertMandateInput,
+  captureProcessStartToken, computeJobInputDigest, computeSettlementKey, isLiveJobReservation, isProcessAliveWithToken,
+  JobIdempotencyConflictError, LeaseLostError, MandateBindingError, MandateRevisionConflictError, type MandateScope,
+  type OutboxRecord, ProjectBusyError, type ProjectFlowLease, type ResolvedMandateBinding, type ReviseMandateInput,
+  type ReviseMandateResult, type SaveFlowCheckpointOptions, type SettlementOutboxSeed, type UndeliveredSettlementRecord,
+  type UpsertMandateInput, type WaitingGuardPatch,
 };
 export type { PersistedFlowCheckpoint } from "./types.ts";
 
@@ -55,22 +65,6 @@ export class EnhanceStore {
     this.roDb = null; this.db = null;
   }
 
-  private migrateSchema(db: Database): void {
-    const colsByTable = new Map<string, Set<string>>();
-    for (const [table, col, ddl] of [...MIGRATIONS, ...GRAPH_COLUMN_MIGRATIONS]) {
-      let cols = colsByTable.get(table);
-      if (!cols) {
-        cols = new Set((db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((r) => r.name));
-        colsByTable.set(table, cols);
-      }
-      if (!cols.has(col)) {
-        try { db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`); }
-        catch (err) { if (!(err instanceof Error && /duplicate column name/i.test(err.message))) throw err; }
-        cols.add(col);
-      }
-    }
-  }
-
   private writeConn(create: boolean): Database | null {
     if (this.closed) { if (!create) return null; throw new Error("EnhanceStore is closed."); }
     if (this.db) return this.db;
@@ -86,9 +80,10 @@ export class EnhanceStore {
     try {
       db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
       db.transaction(() => {
-        db.exec(`${SCHEMA_TABLES}\n${BOARD_SCHEMA_TABLE}\n${MANDATE_REVISION_SCHEMA_TABLES}`);
-        this.migrateSchema(db);
-        db.exec(`${SCHEMA_INDEXES}\n${BOARD_SCHEMA_INDEX}\n${MANDATE_REVISION_SCHEMA_INDEXES}`);
+        db.exec(`${SCHEMA_TABLES}\n${BOARD_SCHEMA_TABLE}\n${MANDATE_REVISION_SCHEMA_TABLES}\n${OUTBOX_SCHEMA_TABLE}`);
+        migrateColumnsTx(db, [...MIGRATIONS, ...GRAPH_COLUMN_MIGRATIONS]);
+        db.exec(`${SCHEMA_INDEXES}\n${BOARD_SCHEMA_INDEX}\n${MANDATE_REVISION_SCHEMA_INDEXES}\n${OUTBOX_SCHEMA_INDEXES}`);
+        backfillLegacyOutboxTx(db, nowIso());
         db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
       }).immediate();
       this.db = db;
@@ -257,32 +252,23 @@ export class EnhanceStore {
   getHandoff(id: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE id = ?").get(id) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }
   getLatestHandoff(mandateId?: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE (? IS NULL OR mandate_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT 1").get(mandateId ?? null, mandateId ?? null) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }
   listHandoffs(mandateId?: string, limit?: number): HandoffEnvelope[] { const db = this.readConn(); return db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE (? IS NULL OR mandate_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT COALESCE(?, -1)").all(mandateId ?? null, mandateId ?? null, limit ?? null) as HandoffRow[]).map(toHandoff) : []; }
-  saveJob(job: BackgroundJob): void {
-    this.writeConn(true)!.query("INSERT OR REPLACE INTO jobs (job_id, mandate_id, hypothesis_id, idempotency_key, command, cwd, pid, pgid, owner_pid, process_start_token, log_path, exit_file_path, status, exit_code, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(job.jobId, job.mandateId, job.hypothesisId, job.idempotencyKey ?? null, job.command, job.cwd, job.pid, job.pgid, job.ownerPid ?? null, job.processStartToken ?? null, job.logPath, job.exitFilePath, job.status, job.exitCode, job.startedAt, job.endedAt);
+  saveJob(job: BackgroundJob): void { saveJobTx(this.writeConn(true)!, job); }
+  reserveBackgroundJob(job: BackgroundJob, ownerStartToken: string | null): { action: "reserved" | "reused"; job: BackgroundJob } {
+    const db = this.writeConn(true)!, inputDigest = job.inputDigest ?? computeJobInputDigest(job.command, job.cwd);
+    return db.transaction(() => reserveBackgroundJobTx(db, { job, ownerStartToken, inputDigest, ts: nowIso(), persistReserved: (j) => this.saveJob(j) })).immediate();
   }
-
   transitionJobStatus(jobId: string, expectedStatuses: readonly JobStatus[], patch: { status: JobStatus; exitCode?: number | null; endedAt?: string | null }): BackgroundJob | null {
     const db = this.writeConn(false);
     return db ? db.transaction(() => runTransitionJobStatusTx(db, jobId, expectedStatuses, patch)).immediate() : null;
   }
-
   getJob(jobId: string): BackgroundJob | null {
     const db = this.readConn(), row = db && hasTable(db, "jobs") ? (db.query("SELECT * FROM jobs WHERE job_id = ?").get(jobId) as JobRow | null) : null;
     return row ? toJob(row) : null;
   }
-
   findJobByIdempotencyKey(idempotencyKey: string, mandateId?: string | null): BackgroundJob | null {
-    const key = idempotencyKey.trim();
-    if (!key) return null;
     const db = this.readConn();
-    if (!db || !hasTable(db, "jobs") || !(this.db !== null || hasCol(db, "jobs", "idempotency_key"))) return null;
-    const row = db.query(
-      "SELECT * FROM jobs WHERE idempotency_key = ? AND (? IS NULL OR mandate_id = ?) ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END, started_at DESC, rowid DESC LIMIT 1",
-    ).get(key, mandateId ?? null, mandateId ?? null) as JobRow | null;
-    return row ? toJob(row) : null;
+    return db ? findJobByIdempotencyKeyQuery(db, this.db !== null, idempotencyKey, mandateId) : null;
   }
-
   listJobs(status?: JobStatus, limit = 200): BackgroundJob[] {
     const db = this.readConn();
     return db && hasTable(db, "jobs") ? db.query("SELECT * FROM jobs WHERE (? IS NULL OR status = ?) ORDER BY started_at DESC, rowid DESC LIMIT ?")
@@ -388,15 +374,38 @@ export class EnhanceStore {
     return db ? db.transaction(() => runUpdateFlowGoalTx(db, flowId, nextGoal, nowIso())).immediate() : null;
   }
   listOpenActionableCheckpoints(): PersistedFlowCheckpoint[] { const db = this.readConn(); return db ? listOpenActionableCheckpointsQuery(db) : []; }
-  recordFlowSettlementOutbox(flowId: string, settlementKey: string, report: string, originSessionId?: string | null): void {
+  recordFlowSettlementOutbox(flowId: string, settlementKey: string, report: string, originSessionId?: string | null, waitingGuard?: WaitingGuardPatch): void {
     const db = !this.closed ? this.writeConn(false) : null;
-    if (db) db.transaction(() => recordFlowSettlementOutboxTx(db, flowId, settlementKey, report, originSessionId)).immediate();
+    if (!db) return;
+    db.transaction(() => enqueueSettlementOutboxTx(db, { flowId, status: "completed", settlementKey, reportText: report, ...(originSessionId ? { recipientSessionIds: [originSessionId] } : {}), ...(waitingGuard ? { waitingGuard } : {}), ts: nowIso() })).immediate();
   }
-  markFlowSettlementDelivered(flowId: string, settlementKey: string): void {
+  markFlowSettlementDelivered(flowId: string, settlementKey: string, recipientSessionId?: string | null, waitingGuard?: WaitingGuardPatch): void {
     const db = !this.closed ? this.writeConn(false) : null;
-    if (db) db.transaction(() => markFlowSettlementDeliveredTx(db, flowId, settlementKey)).immediate();
+    if (db) db.transaction(() => confirmOutboxDeliveredTx(db, { items: [{ flowId, settlementKey, recipientSessionId }], ts: nowIso(), ...(waitingGuard ? { waitingGuard } : {}) })).immediate();
   }
-  listUndeliveredSettlements(sessionId?: string | null): UndeliveredSettlementRecord[] { const db = this.readConn(); return db ? listUndeliveredSettlementsQuery(db, sessionId) : []; }
+  claimUndeliveredOutbox(sessionId: string | null | undefined, claimerId: string, startToken?: string | null): OutboxRecord[] {
+    const db = !this.closed ? this.writeConn(false) : null;
+    if (!db) return [];
+    const tok = startToken !== undefined ? startToken : captureProcessStartToken(process.pid);
+    return db.transaction(() => claimUndeliveredOutboxTx(db, { sessionId, claimerId, pid: process.pid, startToken: tok, ts: nowIso() })).immediate();
+  }
+  confirmOutboxDelivered(claimerId: string, items: ReadonlyArray<{ flowId: string; settlementKey: string; recipientSessionId?: string | null }>, waitingGuard?: WaitingGuardPatch): number {
+    const db = !this.closed ? this.writeConn(false) : null;
+    return db ? db.transaction(() => confirmOutboxDeliveredTx(db, { claimerId, items, ts: nowIso(), ...(waitingGuard ? { waitingGuard } : {}) })).immediate() : 0;
+  }
+  releaseOutboxClaim(claimerId: string, items?: ReadonlyArray<{ flowId: string; settlementKey: string; recipientSessionId: string }>): number {
+    const db = !this.closed ? this.writeConn(false) : null;
+    return db ? db.transaction(() => releaseOutboxClaimTx(db, { claimerId, items })).immediate() : 0;
+  }
+  listUndeliveredSettlements(sessionId?: string | null): UndeliveredSettlementRecord[] {
+    const db = this.readConn();
+    return db ? listUndeliveredOutboxQuery(db, sessionId).map((r) => ({ flowId: r.flowId, settlementKey: r.settlementKey, report: r.report, originSessionId: r.recipientSessionId, updatedAt: r.createdAt })) : [];
+  }
+  commitWaitingResumeReply(flowId: string, opts: { steer?: { steerId?: string; text: string; targetRole?: string | null; createdAt?: string }; consumedTurnKey?: string | null }): { steer?: FlowUserSteer } {
+    const db = this.writeConn(false);
+    if (!db || !hasTable(db, "flow_runs")) throw new Error(`Unknown flowId "${flowId}".`);
+    return db.transaction(() => commitWaitingResumeReplyTx(db, { flowId, ...opts, ts: nowIso() })).immediate();
+  }
 
   getFlowCheckpoint(flowId: string): PersistedFlowCheckpoint | null {
     const db = this.readConn();

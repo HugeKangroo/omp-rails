@@ -657,20 +657,22 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     await Bun.sleep(40);
     expect(sentEvents).toHaveLength(0);
 
-    // Coordinator calls enhance_flow(status, flowId=s1.flowId) mid-turn -> s1 is ALREADY seen and consumed!
+    // Coordinator calls enhance_flow(status, flowId=s1.flowId) mid-turn -> read-only status has ZERO delivery side effects!
     const status1 = JSON.parse((await flowTool.execute("st-1", { action: "status", flowId: s1.flowId }, null, null, ctx)).content[0].text);
     expect(status1.status).toBe("completed");
 
-    // Turn ends (agent_end) -> s2 and s3 flush together in ONE single merged omp-enhance-flow-event (and s1 is NOT duplicated)!
+    // Turn ends (agent_end) -> ALL 3 settled flows (s1, s2, s3) flush together in ONE single merged omp-enhance-flow-event, and a second flush emits nothing!
     streaming = false;
     await handlers.get("agent_end")![0]!({ messages: [] }, ctx);
     expect(sentEvents).toHaveLength(1);
     expect(sentEvents[0]!.msg.display).toBe(false);
     expect(sentEvents[0]!.msg.excludeFromContext).toBe(false);
     expect(sentEvents[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
-    expect(sentEvents[0]!.msg.content).not.toContain(s1.flowId);
+    expect(sentEvents[0]!.msg.content).toContain(s1.flowId);
     expect(sentEvents[0]!.msg.content).toContain(s2.flowId);
     expect(sentEvents[0]!.msg.content).toContain(s3.flowId);
+    await handlers.get("agent_end")![0]!({ messages: [] }, ctx);
+    expect(sentEvents).toHaveLength(1);
 
     await handlers.get("session_shutdown")?.[0]?.({}, ctx);
   });

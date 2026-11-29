@@ -474,15 +474,23 @@ describe("background jobs (src/jobs/runner.ts)", () => {
       expect(reusedWhileRunning.jobId).toBe(inFlight.jobId);
 
       await waitUntil(() => existsSync(inFlight.exitFilePath));
-      // Retry after completion ALSO reuses the completed job with zero duplicate execution!
+      // Retry after completion with the SAME command ALSO reuses the completed job with zero duplicate execution!
       const reusedAfterComplete = startBackgroundJob({
         store, cwd, mandateId: mandate.id, idempotencyKey: "exp-001",
-        command: `printf "run_ok\\n" >> "${idemRunsLog}"`,
+        command: `sleep 0.08 && printf "run_ok\\n" >> "${idemRunsLog}"`,
       });
       expect(reusedAfterComplete.reused).toBe(true);
       expect(reusedAfterComplete.jobId).toBe(inFlight.jobId);
       expect(reusedAfterComplete.status).toBe("completed");
       expect(await Bun.file(idemRunsLog).text()).toBe("run_ok\n");
+
+      // Reusing the same idempotencyKey with a DIFFERENT command MUST conflict instead of silently returning the old job!
+      expect(() =>
+        startBackgroundJob({
+          store, cwd, mandateId: mandate.id, idempotencyKey: "exp-001",
+          command: `printf "different\\n" >> "${idemRunsLog}"`,
+        }),
+      ).toThrow(/different command\/cwd/);
     } finally {
       store.close();
     }

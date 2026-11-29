@@ -193,7 +193,7 @@ function tryExtractJsonObjects(raw: string): unknown[] {
 
 const ACCEPTANCE_FILE_TOKEN_RE = /(?:^|[\s`"'(\[（【：:,，])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,7})(?=$|[\s`"'.,;:!?)\]）】。，；！？])/g;
 const NON_FILE_EXTS = new Set(["com", "org", "net", "io", "dev", "ai", "edu", "gov", "eg", "ie", "vs", "etc"]);
-const NEGATED_ACCEPTANCE_CTX_RE = /(?:\b(?:no|not|without|remove|removed|delete|deleted|drop|dropped|exclude|excluded|omit|omitted|obsolete|cancel|cancelled|avoid|never|forbid|forbidden|absent)\b|不要|不得|删除|移除|去掉|取消|不生成|不交付|作废|排除|不应)/i;
+const NEGATED_ACCEPTANCE_CTX_RE = /(?:\b(?:no|not|without|remove|removed|delete|deleted|drop|dropped|exclude|excluded|omit|omitted|obsolete|cancel|cancelled|avoid|never|forbid|forbidden|absent|missing)\b|不要|不得|不存在|不保留|不生成|不交付|不产|不再|删除|移除|去掉|取消|作废|排除|不应|未生成|未交付|未落盘|没有|不含|未含|已删|禁止|无需)/i;
 
 function extractPositiveAcceptanceFileRefs(acceptance: readonly string[]): Array<{ path: string; criterion: string }> {
   const out: Array<{ path: string; criterion: string }> = [];

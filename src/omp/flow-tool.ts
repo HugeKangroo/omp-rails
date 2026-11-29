@@ -5,7 +5,7 @@ import { evaluateHumanReply } from "../flow/human-policy.ts";
 import { getUnmetResumeDependencies } from "../flow/machine-helpers.ts";
 import { isCheckpointResumable, parseDirectedSteer, snapshotFromCheckpoint } from "../flow/state.ts";
 import { migrateLegacySubStateMachine, resolveLegacyTargetNodeId } from "../flow/workflow.ts";
-import { enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
+import { captureUserTranscriptCursor, enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
 import { waitForFlowSettlement } from "./flow-input-sync.ts";
 import { applySteerScopeRevision } from "./flow-scope-sync.ts";
 import { buildFlowToolParameters, type SchemaKitLike } from "./flow-schema.ts";
@@ -84,7 +84,6 @@ export function registerFlowTool(
         const reqCwd = asString(params.cwd);
 
         if (action === "list") {
-          hub.markAllSettledFlowsObserved();
           const flows = hub.getAllFlowSummaries();
           const pendingFollowUps = flows.filter((f) => f.pendingFollowUp);
           return toolResult({ cwd: originWs.cwd, flows, ...(pendingFollowUps.length ? { pendingFollowUps } : {}), runningJobs: hub.getAllRunningJobs() });
@@ -93,7 +92,6 @@ export function registerFlowTool(
         if (action === "status") {
           if (reqFlowId) {
             const targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx);
-            hub.markFlowSnapshotObserved(targetWs, reqFlowId);
             if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === reqFlowId) {
               return toolResult(decorateFlowDeliveryPayload({ cwd: targetWs.cwd, ...targetWs.room.getSnapshot(), resumable: targetWs.room.isResumable() }));
             }
@@ -104,12 +102,10 @@ export function registerFlowTool(
           }
           if (reqCwd) {
             const targetWs = hub.resolveTargetWorkspace(originWs, reqCwd, ctx);
-            hub.markFlowSnapshotObserved(targetWs);
             const latest = !targetWs.room.hasActiveLeaseOwnership() && !targetWs.store.isClosed() ? targetWs.store.getLatestFlowCheckpoint() : null;
             const snap = latest ? snapshotFromCheckpoint(latest, targetWs.cwd) : targetWs.room.getSnapshot();
             return toolResult(decorateFlowDeliveryPayload({ cwd: targetWs.cwd, ...snap, resumable: latest ? isCheckpointResumable(latest) : targetWs.room.isResumable(), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) }));
           }
-          hub.markAllSettledFlowsObserved();
           const latestOrigin = !originWs.room.hasActiveLeaseOwnership() && !originWs.store.isClosed() ? originWs.store.getLatestFlowCheckpoint() : null;
           const baseSnap = latestOrigin ? snapshotFromCheckpoint(latestOrigin, originWs.cwd) : originWs.room.getSnapshot();
           const flows = hub.getAllFlowSummaries();
@@ -241,32 +237,42 @@ export function registerFlowTool(
             : null;
           if (reqFlowId && !cp && targetWs.room.getSnapshot().flowId !== reqFlowId) throw new Error(`Unknown flowId "${reqFlowId}".`);
           if (cp && !isCheckpointResumable(cp)) throw new Error(`Flow "${cp.flowId}" 当前状态为 ${cp.status}，无法断点续跑。`);
-          const waitingNow = (cp?.status ?? targetWs.room.getSnapshot().status) === "waiting_input";
+          let persistedMachine: FlowMachineState | null = null;
+          if (cp?.machineStateJson) { try { persistedMachine = JSON.parse(cp.machineStateJson) as FlowMachineState; } catch {} }
+          else if (targetWs.room.getSnapshot().flowId === targetFlowId) persistedMachine = targetWs.room.getPersistedMachineState();
+          if (persistedMachine) persistedMachine = migrateLegacySubStateMachine(persistedMachine, targetWs.roles);
+          const waitingNow = (cp?.status ?? targetWs.room.getSnapshot().status) === "waiting_input"
+            || cp?.cancelledFromStatus === "waiting_input"
+            || persistedMachine?.status === "waiting_input";
+          const reqQuestionKey = asString(params.questionKey);
+          if (waitingNow && reqQuestionKey && cp?.waitingQuestionKey && reqQuestionKey !== cp.waitingQuestionKey) {
+            return toolResult({
+              started: false, resumed: false, staleQuestion: true, cwd: targetWs.cwd, flowId: targetFlowId,
+              expectedQuestionKey: cp.waitingQuestionKey, receivedQuestionKey: reqQuestionKey, status: cp.status,
+              error: `Flow "${targetFlowId}" is waiting on a different question (${cp.waitingQuestionKey}); stale answer for ${reqQuestionKey} rejected.`,
+            }, true);
+          }
           if (waitingNow && hub.isSelfResumeBlockedDuringWakeup(targetFlowId, ctx)) {
             return toolResult({
-              started: false, resumed: false, awaitingUserReply: true, cwd: targetWs.cwd, flowId: targetFlowId, status: "waiting_input",
-              error: `Flow "${targetFlowId}" just paused awaiting user input. Relay the specialist's questions to the user in plain language and wait for an explicit user message before calling resume.`,
+              started: false, resumed: false, awaitingUserReply: true, cwd: targetWs.cwd, flowId: targetFlowId, status: cp?.status ?? "waiting_input",
+              error: `Flow "${targetFlowId}" paused awaiting user input. Relay the specialist's questions to the user in plain language and wait for a new explicit user message before calling resume.`,
             }, true);
           }
 
           const msg = asString(params.message);
           const rawNodeId = asString(params.nodeId);
-          let persistedMachine: FlowMachineState | null = null;
-          if (cp?.machineStateJson) { try { persistedMachine = JSON.parse(cp.machineStateJson) as FlowMachineState; } catch {} }
-          else if (targetWs.room.getSnapshot().flowId === targetFlowId) persistedMachine = targetWs.room.getPersistedMachineState();
-          if (persistedMachine) persistedMachine = migrateLegacySubStateMachine(persistedMachine, targetWs.roles);
           const reqNodeId = persistedMachine ? resolveLegacyTargetNodeId(persistedMachine, rawNodeId) : rawNodeId;
           const waitingIds = persistedMachine?.status === "waiting_input"
             ? persistedMachine.nodeOrder.filter((id) => persistedMachine!.nodes[id]?.status === "waiting_input")
             : [];
           const hasHumanWaiting = waitingIds.some((id) => persistedMachine?.spec.nodes.find((n) => n.id === id)?.kind === "human");
-          const queuedSteers = !msg && waitingNow && !hasHumanWaiting && !targetWs.store.isClosed()
+          const queuedSteers = !msg && waitingNow && !hasHumanWaiting && cp?.status !== "cancelled" && !targetWs.store.isClosed()
             ? targetWs.store.listFlowSteers(targetFlowId, { unconsumedOnly: true })
             : [];
           const effectiveReplyText = msg ?? (queuedSteers.length > 0 ? queuedSteers.map((s) => s.text).join("\n") : undefined);
           if (waitingNow && !effectiveReplyText) {
             return toolResult({
-              started: false, resumed: false, requiresReply: true, cwd: targetWs.cwd, flowId: targetFlowId, status: "waiting_input",
+              started: false, resumed: false, requiresReply: true, cwd: targetWs.cwd, flowId: targetFlowId, status: cp?.status ?? "waiting_input",
               error: `Flow "${targetFlowId}" is waiting for user input; pass the user's explicit non-empty reply in message before resuming.`,
             }, true);
           }
@@ -321,17 +327,24 @@ export function registerFlowTool(
             }
           }
           let savedReply = false;
+          const resumeCursor = waitingNow ? captureUserTranscriptCursor(ctx) : null;
+          const consumedKey = resumeCursor && resumeCursor.count > 0 ? resumeCursor.lastUserTurnKey : null;
           if (msg) {
             const { text: steerText, targetRole } = parseDirectedSteer(msg);
             const effTargetRole = reqNodeId ?? targetRole ?? null;
             if (!targetWs.store.isClosed() && cp) {
-              targetWs.store.appendFlowSteer(targetFlowId, { text: steerText, targetRole: effTargetRole });
+              targetWs.store.commitWaitingResumeReply(targetFlowId, {
+                steer: { text: steerText, targetRole: effTargetRole },
+                ...(consumedKey ? { consumedTurnKey: consumedKey } : {}),
+              });
               const refreshed = targetWs.store.getFlowCheckpoint(targetFlowId);
               if (refreshed) targetWs.room.syncFromCheckpoint(refreshed, ctx);
             } else {
               await targetWs.room.postUserSteer(msg, ctx);
             }
             savedReply = true;
+          } else if (waitingNow && consumedKey && !targetWs.store.isClosed() && cp) {
+            targetWs.store.commitWaitingResumeReply(targetFlowId, { consumedTurnKey: consumedKey });
           }
 
           if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId !== targetFlowId) {

@@ -204,7 +204,8 @@ export interface SupervisorPulse {
 export interface BackgroundJob {
   jobId: string; mandateId: string | null; hypothesisId: string | null;
   idempotencyKey?: string | null; reused?: boolean; command: string; cwd: string;
-  pid: number; pgid: number; ownerPid?: number | null; processStartToken?: string | null;
+  pid: number; pgid: number; ownerPid?: number | null; ownerStartToken?: string | null;
+  processStartToken?: string | null; inputDigest?: string | null;
   logPath: string; exitFilePath: string; status: JobStatus; exitCode: number | null;
   startedAt: string; endedAt: string | null;
 }
@@ -226,6 +227,9 @@ export interface PersistedFlowCheckpoint {
   userSteers?: FlowUserSteer[]; graphSpecJson?: string | null; machineStateJson?: string | null;
   leaseMode?: FlowLeaseMode; hasPendingVerification?: boolean; verifiedSourceFlowId?: string | null;
   originSessionId?: string | null; reviserSessionIds?: string[];
+  waitingQuestionKey?: string | null; waitingUserMsgCount?: number | null;
+  waitingLastUserTurnKey?: string | null; waitingConsumedTurnKey?: string | null;
+  cancelledFromStatus?: string | null;
 }
 
 export interface FlowStepResult { stepIndex: number; roleId: string; round: number; envelope: HandoffEnvelope; }

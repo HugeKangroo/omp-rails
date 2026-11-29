@@ -9,13 +9,25 @@ import type {
   HandoffEnvelope, JobStatus, Mandate, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 23;
+export const CURRENT_SCHEMA_VERSION = 24;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
 export const STEERABLE_FLOW_STATUSES: ReadonlySet<string> = new Set(["running", "waiting_input", "interrupted", "failed"]);
 const DIRECTED_STEER_RE = /^(?:\[@([a-zA-Z0-9][a-zA-Z0-9_-]*)\]|@([a-zA-Z0-9][a-zA-Z0-9_-]*))\s+([\s\S]+)$/;
 
 export interface MandateScope { sessionId?: string | null; flowId?: string | null }
-export interface SaveFlowCheckpointOptions { expectedLeaseToken?: string | null; expectedStateVersion?: number }
+export interface SettlementOutboxSeed {
+  settlementKey: string;
+  reportText?: string;
+  recipientSessionIds?: readonly string[];
+  waitingQuestionKey?: string | null;
+  waitingUserMsgCount?: number | null;
+  waitingLastUserTurnKey?: string | null;
+}
+export interface SaveFlowCheckpointOptions {
+  expectedLeaseToken?: string | null;
+  expectedStateVersion?: number;
+  settlementOutbox?: SettlementOutboxSeed;
+}
 export interface ProjectFlowLease {
   flowId: string; ownerPid: number; ownerStartToken: string | null; leaseToken: string | null; acquiredAt: string;
 }
@@ -107,7 +119,8 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
   ["artifacts", "digest_kind", "TEXT"],
   ["handoffs", "deleted_files", "TEXT"], ["handoffs", "questions_for_user", "TEXT"], ["handoffs", "verification_evidence", "TEXT"],
   ["handoffs", "verification_scope", "TEXT"], ["handoffs", "rework_category", "TEXT"],
-  ["jobs", "owner_pid", "INTEGER"], ["jobs", "process_start_token", "TEXT"], ["jobs", "idempotency_key", "TEXT"],
+  ["jobs", "owner_pid", "INTEGER"], ["jobs", "owner_start_token", "TEXT"], ["jobs", "process_start_token", "TEXT"],
+  ["jobs", "idempotency_key", "TEXT"], ["jobs", "input_digest", "TEXT"],
   ["flow_runs", "cwd", "TEXT"], ["flow_runs", "owner_pid", "INTEGER"], ["flow_runs", "owner_start_token", "TEXT"],
   ["flow_runs", "lease_token", "TEXT"], ["flow_runs", "state_version", "INTEGER DEFAULT 0"],
   ["flow_runs", "next_stage_seq", "INTEGER"], ["flow_runs", "last_rejection_sig", "TEXT"], ["flow_runs", "user_steers", "TEXT"],
@@ -133,8 +146,8 @@ export interface HandoffRow {
 }
 export interface JobRow {
   job_id: string; mandate_id: string | null; hypothesis_id: string | null; idempotency_key: string | null; command: string; cwd: string;
-  pid: number; pgid: number; owner_pid: number | null; process_start_token: string | null;
-  log_path: string; exit_file_path: string; status: JobStatus; exit_code: number | null; started_at: string; ended_at: string | null;
+  pid: number; pgid: number; owner_pid: number | null; owner_start_token?: string | null; process_start_token: string | null;
+  input_digest?: string | null; log_path: string; exit_file_path: string; status: JobStatus; exit_code: number | null; started_at: string; ended_at: string | null;
 }
 export interface LeaseRow {
   lease_key: string; flow_id: string; owner_pid: number; owner_start_token: string | null; lease_token: string | null; acquired_at: string;
@@ -184,7 +197,10 @@ export const toJob = (r: JobRow): BackgroundJob => ({
   jobId: r.job_id, mandateId: r.mandate_id, hypothesisId: r.hypothesis_id,
   ...(r.idempotency_key != null ? { idempotencyKey: r.idempotency_key } : {}),
   command: r.command, cwd: r.cwd, pid: r.pid, pgid: r.pgid,
-  ...(r.owner_pid != null ? { ownerPid: r.owner_pid } : {}), ...(r.process_start_token != null ? { processStartToken: r.process_start_token } : {}),
+  ...(r.owner_pid != null ? { ownerPid: r.owner_pid } : {}),
+  ...(r.owner_start_token != null ? { ownerStartToken: r.owner_start_token } : {}),
+  ...(r.process_start_token != null ? { processStartToken: r.process_start_token } : {}),
+  ...(r.input_digest != null ? { inputDigest: r.input_digest } : {}),
   logPath: r.log_path, exitFilePath: r.exit_file_path, status: r.status, exitCode: r.exit_code, startedAt: r.started_at, endedAt: r.ended_at,
 });
 export const toFlowSteer = (r: SteerRow): FlowUserSteer => ({
@@ -218,6 +234,11 @@ export const toFlowCheckpoint = (row: Record<string, unknown>, tableSteers?: rea
     ...(row.verified_source_flow_id != null ? { verifiedSourceFlowId: String(row.verified_source_flow_id) } : {}),
     ...(row.origin_session_id != null ? { originSessionId: String(row.origin_session_id) } : {}),
     ...(row.reviser_session_ids != null ? { reviserSessionIds: safeParseArray<string>(String(row.reviser_session_ids)) } : {}),
+    ...(row.waiting_question_key != null ? { waitingQuestionKey: String(row.waiting_question_key) } : {}),
+    ...(row.waiting_user_msg_count != null ? { waitingUserMsgCount: Number(row.waiting_user_msg_count) } : {}),
+    ...(row.waiting_last_user_turn_key != null ? { waitingLastUserTurnKey: String(row.waiting_last_user_turn_key) } : {}),
+    ...(row.waiting_consumed_turn_key != null ? { waitingConsumedTurnKey: String(row.waiting_consumed_turn_key) } : {}),
+    ...(row.cancelled_from_status != null ? { cancelledFromStatus: String(row.cancelled_from_status) } : {}),
   };
 };
 export const toLease = (r: LeaseRow): ProjectFlowLease => ({
@@ -379,10 +400,12 @@ export function runAcquireProjectLeaseTx(
 
 export function runAppendFlowSteerTx(
   db: Database, flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; createdAt?: string }, ts: string,
+  opts?: { allowCancelledResume?: boolean },
 ): FlowUserSteer {
   const row = db.query("SELECT status FROM flow_runs WHERE flow_id = ?").get(flowId) as { status: string } | null;
   if (!row) throw new Error(`Unknown flowId "${flowId}".`);
-  if (!STEERABLE_FLOW_STATUSES.has(row.status)) throw new Error(`Flow "${flowId}" is in terminal status "${row.status}" and cannot accept steers.`);
+  const allowed = STEERABLE_FLOW_STATUSES.has(row.status) || (Boolean(opts?.allowCancelledResume) && row.status === "cancelled");
+  if (!allowed) throw new Error(`Flow "${flowId}" is in terminal status "${row.status}" and cannot accept steers.`);
   const norm = normalizeCheckpointSteer(steer, ts);
   const dup = db.query("SELECT * FROM flow_steers WHERE steer_id = ?").get(norm.steerId) as SteerRow | null;
   if (dup) return toFlowSteer(dup);
@@ -412,8 +435,8 @@ export function runCancelCheckpointTx(
     }
   }
   const nextVer = Number(row.state_version ?? 0) + 1;
-  db.query("UPDATE flow_runs SET status = 'cancelled', owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, state_version = ?, snapshot_json = ?, updated_at = ? WHERE flow_id = ?")
-    .run(nextVer, mutateSnapshotForCancel(cp.snapshotJson, ts), ts, flowId);
+  db.query("UPDATE flow_runs SET status = 'cancelled', cancelled_from_status = ?, owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, state_version = ?, snapshot_json = ?, updated_at = ? WHERE flow_id = ?")
+    .run(cp.status, nextVer, mutateSnapshotForCancel(cp.snapshotJson, ts), ts, flowId);
   const updated = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown>;
   return { cancelled: true, checkpoint: toFlowCheckpoint(updated, listFlowSteersQuery(db, flowId)) };
 }

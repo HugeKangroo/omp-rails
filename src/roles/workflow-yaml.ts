@@ -5,14 +5,21 @@ import type {
   RoleWorkflowPhaseSpec,
   RoleWorkflowSpec,
 } from "../core/graph-types.ts";
-import { applyPhasePermissions, resolveTopologicalWorkflowPhases } from "../core/scope.ts";
+import {
+  applyPhasePermissions,
+  resolveGateRepairTargetPhase,
+  resolveTopologicalWorkflowPhases,
+  resolveWorkflowDeliveryPhaseIds,
+} from "../core/scope.ts";
 import type { EvidenceContractSpec, ExpectedCoverageSpec, RoleSpec } from "../core/types.ts";
 
 const PHASE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const WORKFLOW_KEYS: Record<string, true> = { session: true, repair_entry: true, max_repair_rounds: true, phases: true };
+const WORKFLOW_KEYS: Record<string, true> = {
+  session: true, repair_entry: true, delivery_phase: true, max_repair_rounds: true, phases: true,
+};
 const PHASE_KEYS: Record<string, true> = {
   id: true, title: true, kind: true, depends_on: true, tools: true, writable: true,
-  lock_protected: true, exit_artifacts: true, required_checks: true, exit_gate: true, prompt: true, brief: true,
+  lock_protected: true, exit_artifacts: true, required_checks: true, exit_gate: true, repair_target: true, prompt: true, brief: true,
   options: true, allow_free_text: true, mode: true, option_actions: true,
   max_attempts: true, fallback_models: true,
 };
@@ -113,6 +120,7 @@ export function parseRoleWorkflowYaml(raw: unknown, baseRole: RoleSpec, filePath
       ...(p.exit_artifacts !== undefined ? { exitArtifacts: readStrList(p.exit_artifacts, `workflow.phases[${i}].exit_artifacts`, filePath) } : {}),
       ...(p.required_checks !== undefined ? { requiredChecks: readStrList(p.required_checks, `workflow.phases[${i}].required_checks`, filePath) } : {}),
       ...(p.exit_gate !== undefined ? { exitGate: parseExitGate(p.exit_gate, `workflow.phases[${i}].exit_gate`, filePath) } : {}),
+      ...(p.repair_target !== undefined ? { repairTarget: readStr(p.repair_target, `workflow.phases[${i}].repair_target`, filePath) } : {}),
       ...(p.prompt !== undefined ? { prompt: readStr(p.prompt, `workflow.phases[${i}].prompt`, filePath) } : {}),
       ...(p.brief !== undefined ? { brief: readStr(p.brief, `workflow.phases[${i}].brief`, filePath) } : {}),
       ...(p.options !== undefined ? { options: readStrList(p.options, `workflow.phases[${i}].options`, filePath) } : {}),
@@ -128,6 +136,11 @@ export function parseRoleWorkflowYaml(raw: unknown, baseRole: RoleSpec, filePath
   if (wf.repair_entry !== undefined) {
     repairEntry = readStr(wf.repair_entry, "workflow.repair_entry", filePath);
     if (!seenIds.has(repairEntry)) throw new Error(`workflow.repair_entry "${repairEntry}" not found in phases in ${filePath}`);
+  }
+  let deliveryPhase: string | undefined;
+  if (wf.delivery_phase !== undefined) {
+    deliveryPhase = readStr(wf.delivery_phase, "workflow.delivery_phase", filePath);
+    if (!seenIds.has(deliveryPhase)) throw new Error(`workflow.delivery_phase "${deliveryPhase}" not found in phases in ${filePath}`);
   }
 
   const depMap = new Map<string, string[]>();
@@ -150,19 +163,39 @@ export function parseRoleWorkflowYaml(raw: unknown, baseRole: RoleSpec, filePath
   for (const ph of phases) dfs(ph.id);
 
   const topo = resolveTopologicalWorkflowPhases(phases);
+  const phaseKindById = new Map(phases.map((p) => [p.id, p.kind ?? "role"]));
+  const hasRoleExitContract = Boolean(
+    baseRole.exit.requiredArtifacts?.length || baseRole.exit.requiredChecks?.length ||
+    baseRole.exit.expectedCoverage?.length || baseRole.exit.evidenceContracts?.length ||
+    baseRole.exit.requireAlgoDeliverables,
+  );
+  const deliveryCheck = resolveWorkflowDeliveryPhaseIds({ phases, deliveryPhase }, topo, hasRoleExitContract);
+  if (!deliveryCheck.ok) throw new Error(`Invalid workflow in ${filePath}: ${deliveryCheck.reason}`);
+  for (const ph of topo.ordered) {
+    if ((ph.kind ?? "role") === "gate") {
+      const targetCheck = resolveGateRepairTargetPhase(ph, topo, phaseKindById);
+      if (!targetCheck.ok) throw new Error(`Invalid workflow in ${filePath}: ${targetCheck.reason}`);
+    }
+  }
   const locksAfter = new Map<string, string[]>();
   for (const ph of topo.ordered) {
     const deps = topo.depsById.get(ph.id) ?? [];
     const inherited = [...new Set(deps.flatMap((d) => locksAfter.get(d) ?? []))];
     if ((ph.kind ?? "role") === "role") {
-      const checked = applyPhasePermissions(baseRole, ph, inherited, topo.terminalRolePhaseIds.has(ph.id));
+      const checked = applyPhasePermissions(baseRole, ph, inherited, deliveryCheck.deliveryPhaseIds.has(ph.id));
       if (!checked.ok) throw new Error(`Invalid workflow in ${filePath}: ${checked.reason}`);
       locksAfter.set(ph.id, checked.nextCumulativeProtected);
     } else {
       locksAfter.set(ph.id, inherited);
     }
   }
-  return { ...(session ? { session } : {}), ...(repairEntry ? { repairEntry } : {}), ...(maxRepairRounds !== undefined ? { maxRepairRounds } : {}), phases };
+  return {
+    ...(session ? { session } : {}),
+    ...(repairEntry ? { repairEntry } : {}),
+    ...(deliveryPhase ? { deliveryPhase } : {}),
+    ...(maxRepairRounds !== undefined ? { maxRepairRounds } : {}),
+    phases,
+  };
 }
 
 export function serializeRoleWorkflowYaml(workflow: RoleWorkflowSpec): string[] {
@@ -170,6 +203,7 @@ export function serializeRoleWorkflowYaml(workflow: RoleWorkflowSpec): string[] 
   const lines = ["workflow:"];
   if (workflow.session !== undefined) lines.push(`  session: ${workflow.session}`);
   if (workflow.repairEntry !== undefined) lines.push(`  repair_entry: ${JSON.stringify(workflow.repairEntry)}`);
+  if (workflow.deliveryPhase !== undefined) lines.push(`  delivery_phase: ${JSON.stringify(workflow.deliveryPhase)}`);
   if (workflow.maxRepairRounds !== undefined) lines.push(`  max_repair_rounds: ${workflow.maxRepairRounds}`);
   lines.push("  phases:");
   for (const ph of workflow.phases) {
@@ -188,6 +222,7 @@ export function serializeRoleWorkflowYaml(workflow: RoleWorkflowSpec): string[] 
       if (ph.exitGate.expectExitCode !== undefined) lines.push(`        expect_exit_code: ${ph.exitGate.expectExitCode}`);
       if (ph.exitGate.parseJsonMetricsPath !== undefined) lines.push(`        parse_json_metrics_path: ${JSON.stringify(ph.exitGate.parseJsonMetricsPath)}`);
     }
+    if (ph.repairTarget !== undefined) lines.push(`      repair_target: ${JSON.stringify(ph.repairTarget)}`);
     if (ph.prompt !== undefined) lines.push(`      prompt: ${JSON.stringify(ph.prompt)}`);
     if (ph.brief !== undefined) lines.push(`      brief: ${JSON.stringify(ph.brief)}`);
     if (ph.options !== undefined) lines.push(`      options: ${arr(ph.options)}`);

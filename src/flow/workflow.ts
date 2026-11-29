@@ -1,5 +1,12 @@
 import type { FlowGraphSpec, FlowMachineState, FlowNodeRuntime, FlowNodeSpec, GraphValidationResult, RoleWorkflowSpec } from "../core/graph-types.ts";
-import { applyPhasePermissions, narrowRolePermissions, narrowRoleTools, resolveTopologicalWorkflowPhases } from "../core/scope.ts";
+import {
+  applyPhasePermissions,
+  narrowRolePermissions,
+  narrowRoleTools,
+  resolveGateRepairTargetPhase,
+  resolveTopologicalWorkflowPhases,
+  resolveWorkflowDeliveryPhaseIds,
+} from "../core/scope.ts";
 import type { RoleSpec } from "../core/types.ts";
 import { formatNodeBrief } from "./board.ts";
 import { normalizePolicies } from "./graph-presets.ts";
@@ -11,7 +18,11 @@ export interface CompiledRoleWorkflow {
 
 export function resolveWorkflowRepairEntry(workflow: RoleWorkflowSpec): string {
   if (workflow.repairEntry && workflow.phases.some((p) => p.id === workflow.repairEntry)) return workflow.repairEntry;
-  const { ordered } = resolveTopologicalWorkflowPhases(workflow.phases);
+  if (workflow.deliveryPhase && workflow.phases.some((p) => p.id === workflow.deliveryPhase && (p.kind ?? "role") === "role")) {
+    return workflow.deliveryPhase;
+  }
+  const { ordered, terminalRolePhaseIds } = resolveTopologicalWorkflowPhases(workflow.phases);
+  if (terminalRolePhaseIds.size === 1) return [...terminalRolePhaseIds][0]!;
   const rolePhases = ordered.filter((p) => (p.kind ?? "role") === "role");
   return rolePhases.at(-1)?.id ?? ordered[0]!.id;
 }
@@ -40,7 +51,15 @@ function expandSingleRoleNode(
   const phaseRoles = new Map<string, RoleSpec>(), lockedById: Record<string, string[]> = {}, nodes: FlowNodeSpec[] = [];
   const locksAfter = new Map<string, string[]>();
   const outerBriefText = outerNode.brief ? formatNodeBrief(outerNode.brief, outerGoal) : undefined;
-  let lastRoleFlatId: string | undefined;
+  const hasExitContract = Boolean(
+    baseRole.exit.requiredArtifacts?.length || baseRole.exit.requiredChecks?.length ||
+    baseRole.exit.expectedCoverage?.length || baseRole.exit.evidenceContracts?.length ||
+    baseRole.exit.requireAlgoDeliverables ||
+    outerNode.requiredArtifacts?.length || outerNode.requiredChecks?.length ||
+    outerNode.expectedCoverage?.length || outerNode.evidenceContracts?.length,
+  );
+  const deliveryCheck = resolveWorkflowDeliveryPhaseIds(wf, topo, hasExitContract);
+  if (!deliveryCheck.ok) throw new Error(`Node "${outerNode.id}": ${deliveryCheck.reason}`);
 
   // Pass 2: Emit nodes in topological order with pre-computed exitAlias wiring & ancestor locks
   for (let i = 0; i < topo.ordered.length; i++) {
@@ -69,8 +88,9 @@ function expandSingleRoleNode(
       continue;
     }
     if (kind === "gate") {
-      const upstreamRoleDep = [...rawDeps].reverse().find((d) => phaseKindById.get(d) === "role");
-      const gateRepairTarget = upstreamRoleDep ? flatId(upstreamRoleDep) : lastRoleFlatId;
+      const targetCheck = resolveGateRepairTargetPhase(ph, topo, phaseKindById);
+      if (!targetCheck.ok) throw new Error(`Node "${outerNode.id}": ${targetCheck.reason}`);
+      const gateRepairTarget = targetCheck.targetPhaseId ? flatId(targetCheck.targetPhaseId) : undefined;
       nodes.push({
         id, title: ph.title ?? `Gate: ${ph.exitGate!.command}`, kind: "gate", dependsOn: deps, parentGroupId: outerNode.id,
         ...(gateRepairTarget ? { repairTargetNodeId: gateRepairTarget } : {}), localRepairBudget: wf.maxRepairRounds ?? 3,
@@ -86,7 +106,7 @@ function expandSingleRoleNode(
       continue;
     }
 
-    const isFinal = topo.terminalRolePhaseIds.has(ph.id);
+    const isFinal = deliveryCheck.deliveryPhaseIds.has(ph.id);
     const mergedChecks = [
       ...new Set([
         ...(isFinal ? (baseRole.exit.requiredChecks ?? []) : []),
@@ -117,7 +137,6 @@ function expandSingleRoleNode(
         }
       : applied.role;
     phaseRoles.set(id, { ...effPhaseRole, id: `${baseRole.id}__${ph.id}`, name: ph.title ?? `${baseRole.name} · ${ph.id}` });
-    lastRoleFlatId = id;
 
     const lockHint = phaseLocks.length > 0 ? `Locked read-only paths (DO NOT modify): ${phaseLocks.join(", ")}` : undefined;
     const phaseBrief = [

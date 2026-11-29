@@ -18,6 +18,7 @@ import { migrateLegacySubStateMachine } from "../flow/workflow.ts";
 import { createGitWorktreeManager, isGitRepo } from "../flow/worktree.ts";
 import { discoverRolesWithDiagnostics } from "../roles/loader.ts";
 import { createFlowRoomUiAdapter, type FlowMonitorTarget } from "../ui/flow-room.ts";
+import { settleManagedFlowOutcome } from "./flow-delivery.ts";
 import { emitWorkspaceMessage } from "./hub-helpers.ts";
 import { createOmpRoleSessionRunner, createOmpSupervisorInspector } from "./session.ts";
 import { FlowSessionPool } from "./session-pool.ts";
@@ -256,6 +257,11 @@ export function createManagedWorkspace(
     const roleChain = execInput.graphSpec ? execInput.graphSpec.nodes.map((n) => n.id) : execInput.roles.map((r) => r.id);
     ws.syncStatusBar(fCtx);
     return (async () => {
+      const settle = (res?: FlowRunResult, err?: unknown) => settleManagedFlowOutcome({
+        ws, originWs, ctx: fCtx, flowId, mandate: execInput.mandate, roleChain,
+        isBackground: isBg(), onBackgroundFlowSettled: hooks?.onBackgroundFlowSettled,
+        ...(res ? { result: res } : {}), ...(err !== undefined ? { error: err } : {}),
+      });
       try {
         let res: FlowRunResult;
         if (execInput.graphSpec) {
@@ -280,18 +286,10 @@ export function createManagedWorkspace(
         } else {
           res = await executeRoleFlow({ cwd, store, flowId, ...execInput, runner: ws.runnerFor(fCtx), supervisor: ws.supervisorFor(fCtx), observer: room.createObserver(fCtx) });
         }
-        room.finishFlow(res, fCtx);
-        if (isBg() && res.status !== "cancelled") {
-          const settledMandate = (!store.isClosed() ? store.getMandate(execInput.mandate.id) : null) ?? execInput.mandate;
-          hooks?.onBackgroundFlowSettled?.({ targetWs: ws, originWs, ctx: fCtx, flowId, mandate: settledMandate, roleChain, result: res });
-        }
+        settle(res);
         return res;
       } catch (err) {
-        room.failFlow(err, fCtx);
-        if (isBg()) {
-          const settledMandate = (!store.isClosed() ? store.getMandate(execInput.mandate.id) : null) ?? execInput.mandate;
-          hooks?.onBackgroundFlowSettled?.({ targetWs: ws, originWs, ctx: fCtx, flowId, mandate: settledMandate, roleChain, error: err });
-        }
+        settle(undefined, err);
         throw err;
       } finally {
         ws.syncStatusBar(fCtx);

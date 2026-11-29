@@ -1,4 +1,4 @@
-import { captureProcessStartToken, isProcessAliveWithToken, LeaseLostError, type EnhanceStore, type PersistedFlowCheckpoint } from "../core/store.ts";
+import { captureProcessStartToken, isProcessAliveWithToken, LeaseLostError, type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed } from "../core/store.ts";
 import type {
   FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult, FlowStageTrace,
   FlowUserSteer, RoleSpec, RoomEntry, VerificationCheckItem,
@@ -93,7 +93,7 @@ export class FlowRoomManager {
   }
   private stopSteerPoll(): void { if (this.steerPollTimer !== null) { clearInterval(this.steerPollTimer); this.steerPollTimer = null; } }
 
-  private persist(opts?: { allowUnfencedRecovery?: boolean; throwOnError?: boolean }): void {
+  private persist(opts?: { allowUnfencedRecovery?: boolean; throwOnError?: boolean; settlementOutbox?: SettlementOutboxSeed }): void {
     if (this.disposed || !this.store || this.store.isClosed() || !this.flowId || !this.mandateId) return;
     if (!this.leaseToken && !opts?.allowUnfencedRecovery) return;
     try {
@@ -106,7 +106,10 @@ export class FlowRoomManager {
         graphSpecJson: this.graphSpecJson, machineStateJson: this.machineStateJson,
         leaseMode: this.leaseMode, originSessionId: this.originSessionId, updatedAt: new Date().toISOString(),
       });
-      const saved = this.store.saveFlowCheckpoint(cp, this.leaseToken ? { expectedLeaseToken: this.leaseToken } : undefined);
+      const saveOpts = this.leaseToken || opts?.settlementOutbox
+        ? { ...(this.leaseToken ? { expectedLeaseToken: this.leaseToken } : {}), ...(opts?.settlementOutbox ? { settlementOutbox: opts.settlementOutbox } : {}) }
+        : undefined;
+      const saved = this.store.saveFlowCheckpoint(cp, saveOpts);
       if (saved) {
         if (typeof saved.stateVersion === "number") this.stateVersion = saved.stateVersion;
         if (Array.isArray(saved.userSteers)) this.userSteers = saved.userSteers.map((u) => ({ ...u }));
@@ -392,16 +395,26 @@ export class FlowRoomManager {
     };
   }
 
-  private settleRoom(summary: string, ctx?: any): FlowRoomSnapshot {
+  private settleRoom(
+    summary: string,
+    ctx?: any,
+    buildSettlement?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined,
+  ): FlowRoomSnapshot {
     this.activeStageId = null; this.controlStack = []; this.flowAbortController = null; this.activeStageMandateRev = 0;
-    this.ui?.clearWidget?.(ctx); this.persist();
+    this.ui?.clearWidget?.(ctx);
+    const seed = buildSettlement?.(this.buildRawSnapshot());
+    this.persist(seed ? { settlementOutbox: seed } : undefined);
     const tok = this.leaseToken; this.leaseToken = null;
     if (tok) { try { this.store?.releaseProjectFlowLease(this.flowId ?? undefined, tok); } catch {} }
     const snap = this.getSnapshot();
     this.ui?.sendSummaryCard?.(snap, summary, ctx);
     this.notify(); return snap;
   }
-  finishFlow(result: FlowRunResult, ctx?: any): FlowRoomSnapshot {
+  finishFlow(
+    result: FlowRunResult,
+    ctx?: any,
+    buildSettlement?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined,
+  ): FlowRoomSnapshot {
     if (this.disposed) return this.getSnapshot();
     this.stopSteerPoll(); this.endedAt = new Date().toISOString();
     this.reason = result.reason; this.status = mapFlowRunStatusToRoomStatus(result.status);
@@ -409,14 +422,18 @@ export class FlowRoomManager {
       this.seq += 1;
       this.entries.push({ id: `sys-${this.seq}`, side: "left", speaker: "flow", target: "user", badge: result.status === "stagnated" ? "! 停滞升级" : "! 超轮次升级", tone: "warning", text: result.reason ?? "多轮修复未收敛，请介入决策。", timestamp: this.endedAt });
     }
-    return this.settleRoom(result.finalEnvelope?.summary ?? result.reason ?? this.status, ctx);
+    return this.settleRoom(result.finalEnvelope?.summary ?? result.reason ?? this.status, ctx, buildSettlement);
   }
-  failFlow(error: unknown, ctx?: any): FlowRoomSnapshot {
+  failFlow(
+    error: unknown,
+    ctx?: any,
+    buildSettlement?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined,
+  ): FlowRoomSnapshot {
     if (this.disposed) return this.getSnapshot();
     this.stopSteerPoll(); const msg = error instanceof Error ? error.message : String(error);
     this.endedAt = new Date().toISOString(); this.status = "failed"; this.reason = msg; this.seq += 1;
     this.entries.push({ id: `err-${this.seq}`, side: "left", speaker: "flow", target: "user", badge: "✕ 错误", tone: "error", text: msg, timestamp: this.endedAt });
-    return this.settleRoom(msg, ctx);
+    return this.settleRoom(msg, ctx, buildSettlement);
   }
   dispose(ctx?: any): void {
     this.disposed = true; this.cancelled = true; this.stopSteerPoll(); this.flowAbortController?.abort(); this.flowAbortController = null;

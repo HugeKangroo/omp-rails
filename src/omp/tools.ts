@@ -1,6 +1,6 @@
 import { canRoleDelegateTo, canRoleUseCompanionTool } from "../core/policy.ts";
 import { normalizeUsageSummary } from "../core/settings.ts";
-import type { EnhanceStore } from "../core/store.ts";
+import { JobIdempotencyConflictError, type EnhanceStore } from "../core/store.ts";
 import type {
   EnhanceSettings, EpistemicKind, EpistemicStatus, HandoffVerdict, Mandate, MandateStatus,
   ReworkCategory, RoleSpec, UsageSummary, VerificationCheckItem, VerificationCheckStatus,
@@ -120,7 +120,16 @@ function extractForegroundUsage(ctx: any): UsageSummary | null {
 }
 
 const toolResult = (payload: unknown, isError = false) => ({ content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], ...(isError ? { isError: true } : {}) });
-const toolError = (error: unknown) => toolResult({ error: error instanceof Error ? error.message : String(error) }, true);
+const toolError = (error: unknown) => {
+  if (error instanceof JobIdempotencyConflictError) {
+    return toolResult({
+      ok: false, conflict: true, idempotencyKey: error.idempotencyKey,
+      existingJobId: error.existingJobId, existingCommand: error.existingCommand, existingCwd: error.existingCwd,
+      requestedCommand: error.requestedCommand, requestedCwd: error.requestedCwd, error: error.message,
+    }, true);
+  }
+  return toolResult({ error: error instanceof Error ? error.message : String(error) }, true);
+};
 
 async function executeJobParams(input: {
   store: EnhanceStore; cwd: string; role: RoleSpec | null; params: Record<string, unknown>;
@@ -346,13 +355,25 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
             mandate: ws.store.getMandate(envelope.mandateId)!, toTarget: active?.id ?? "user",
             runner: ws.runnerFor(ctx), supervisor: ws.supervisorFor(ctx), signal,
           });
-          return toolResult({ handoff: envelope, delegated }, !delegated.ok);
+          const workflowGatesBypassed = Boolean(targetRole.workflow);
+          const advisoryNotice = workflowGatesBypassed
+            ? `Advisory consultation only: single-turn delegateNow to "${targetRole.id}" bypassed its multi-phase workflow and deterministic gates. Do NOT treat this as formal workflow delivery; run enhance_flow(action="start", roles=["${targetRole.id}"]) for gated delivery.`
+            : "Advisory single-turn consultation only.";
+          return toolResult({
+            handoff: envelope,
+            delegated: { ...delegated, consultationOnly: true, workflowGatesBypassed },
+            consultationOnly: true,
+            deliveryScope: "advisory_consultation",
+            workflowGatesBypassed,
+            advisoryNotice,
+          }, !delegated.ok);
         }
         if (fgPhase && fgWorkflow) {
           const prog = fgWorkflow.onPhaseHandoff({ sessionId: sid, cwd: ws.cwd, role, handoff: envelope });
           if (prog.gateError) {
             return toolResult({
               handoff: envelope, error: prog.gateError, phaseAdvanced: false,
+              ...(prog.gateEvidence ? { gateEvidence: prog.gateEvidence } : {}),
               ...(prog.cancelled ? { cancelled: true } : {}),
               ...(prog.held ? { held: true } : {}),
             }, true);

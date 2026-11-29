@@ -1,12 +1,16 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import type { FlowBoardEntry, FlowBoardKind, FlowLeaseMode } from "./graph-types.ts";
-import type { BackgroundJob, JobStatus, Mandate, PersistedFlowCheckpoint } from "./types.ts";
+import type { Mandate, PersistedFlowCheckpoint } from "./types.ts";
+import {
+  computeSettlementKey,
+  enqueueSettlementOutboxTx,
+  OUTBOX_SETTLEABLE_STATUSES,
+} from "./store-outbox.ts";
 import {
   hasTable,
   inferStoreCwd,
   isProcessAliveWithToken,
-  type JobRow,
   LeaseLostError,
   type LeaseRow,
   listFlowSteersQuery,
@@ -21,7 +25,6 @@ import {
   safeParseObject,
   type SaveFlowCheckpointOptions,
   toFlowCheckpoint,
-  toJob,
   toLease,
   toMandate,
 } from "./store-schema.ts";
@@ -57,6 +60,11 @@ export const GRAPH_COLUMN_MIGRATIONS: ReadonlyArray<[table: string, column: stri
   ["flow_runs", "settled_report_text", "TEXT"],
   ["flow_runs", "origin_session_id", "TEXT"],
   ["flow_runs", "reviser_session_ids", "TEXT"],
+  ["flow_runs", "waiting_question_key", "TEXT"],
+  ["flow_runs", "waiting_user_msg_count", "INTEGER"],
+  ["flow_runs", "waiting_last_user_turn_key", "TEXT"],
+  ["flow_runs", "waiting_consumed_turn_key", "TEXT"],
+  ["flow_runs", "cancelled_from_status", "TEXT"],
 ];
 
 export function toFlowBoardEntry(row: BoardEventRow): FlowBoardEntry {
@@ -285,45 +293,22 @@ export interface UndeliveredSettlementRecord {
 
 export function listOpenActionableCheckpointsQuery(db: Database): PersistedFlowCheckpoint[] {
   if (!hasTable(db, "flow_runs")) return [];
+  const hasOutbox = hasTable(db, "flow_settlement_outbox");
+  const outboxClause = hasOutbox
+    ? " OR EXISTS (SELECT 1 FROM flow_settlement_outbox o WHERE o.flow_id = flow_runs.flow_id AND o.status != 'delivered')"
+    : "";
   const rows = db.query(
-    "SELECT * FROM flow_runs WHERE status IN ('running', 'waiting_input', 'interrupted') OR (status = 'completed' AND (has_pending_verification = 1 OR (has_pending_verification IS NULL AND snapshot_json LIKE '%\"verificationScope\"%'))) OR (settled_event_key IS NOT NULL AND (delivered_event_key IS NULL OR delivered_event_key != settled_event_key)) ORDER BY updated_at DESC, rowid DESC",
+    `SELECT * FROM flow_runs WHERE status IN ('running', 'waiting_input', 'interrupted') OR (status = 'completed' AND (has_pending_verification = 1 OR (has_pending_verification IS NULL AND snapshot_json LIKE '%"verificationScope"%'))) OR (settled_event_key IS NOT NULL AND (delivered_event_key IS NULL OR delivered_event_key != settled_event_key))${outboxClause} ORDER BY updated_at DESC, rowid DESC`,
   ).all() as Array<Record<string, unknown>>;
   return rows.map((r) => toFlowCheckpoint(r, listFlowSteersQuery(db, String(r.flow_id))));
 }
 
-export function recordFlowSettlementOutboxTx(
-  db: Database, flowId: string, settlementKey: string, report: string, originSessionId?: string | null,
-): void {
-  if (!hasTable(db, "flow_runs")) return;
-  db.query(
-    "UPDATE flow_runs SET settled_event_key = ?, settled_report_text = ?, origin_session_id = COALESCE(?, origin_session_id) WHERE flow_id = ?",
-  ).run(settlementKey, report, originSessionId ?? null, flowId);
-}
-
-export function markFlowSettlementDeliveredTx(db: Database, flowId: string, settlementKey: string): void {
-  if (!hasTable(db, "flow_runs")) return;
-  db.query(
-    "UPDATE flow_runs SET delivered_event_key = ? WHERE flow_id = ? AND (settled_event_key IS NULL OR settled_event_key = ?)",
-  ).run(settlementKey, flowId, settlementKey);
-}
-
-export function listUndeliveredSettlementsQuery(db: Database, sessionId?: string | null): UndeliveredSettlementRecord[] {
-  if (!hasTable(db, "flow_runs")) return [];
-  const rows = db.query(
-    "SELECT flow_id, settled_event_key, settled_report_text, origin_session_id, updated_at FROM flow_runs WHERE settled_event_key IS NOT NULL AND settled_report_text IS NOT NULL AND (delivered_event_key IS NULL OR delivered_event_key != settled_event_key) AND (? IS NULL OR origin_session_id IS NULL OR origin_session_id = 'default' OR origin_session_id = ?) ORDER BY updated_at ASC, rowid ASC",
-  ).all(sessionId ?? null, sessionId ?? null) as Array<Record<string, unknown>>;
-  return rows.map((r) => ({
-    flowId: String(r.flow_id),
-    settlementKey: String(r.settled_event_key),
-    report: String(r.settled_report_text),
-    originSessionId: r.origin_session_id != null ? String(r.origin_session_id) : null,
-    updatedAt: String(r.updated_at),
-  }));
-}
-
 export function runEvictArchivedFlowsTx(db: Database, keepFlowId: string, maxArchived: number): void {
+  const outboxGuard = hasTable(db, "flow_settlement_outbox")
+    ? " AND NOT EXISTS (SELECT 1 FROM flow_settlement_outbox o WHERE o.flow_id = flow_runs.flow_id AND o.status != 'delivered')"
+    : "";
   db.query(
-    "DELETE FROM flow_runs WHERE flow_id != ? AND status NOT IN ('running', 'waiting_input', 'interrupted') AND COALESCE(has_pending_verification, 0) = 0 AND (settled_event_key IS NULL OR delivered_event_key = settled_event_key) AND flow_id NOT IN (SELECT flow_id FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?)",
+    `DELETE FROM flow_runs WHERE flow_id != ? AND status NOT IN ('running', 'waiting_input', 'interrupted') AND COALESCE(has_pending_verification, 0) = 0 AND (settled_event_key IS NULL OR delivered_event_key = settled_event_key)${outboxGuard} AND flow_id NOT IN (SELECT flow_id FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?)`,
   ).run(keepFlowId, maxArchived);
 }
 
@@ -333,21 +318,6 @@ export function runCompleteMandateTx(db: Database, id: string, ts: string, expec
   if (expectedRev !== undefined && existing.rev > expectedRev) return null;
   db.query("UPDATE mandates SET status = 'completed', updated_at = ? WHERE id = ?").run(ts, id);
   return toMandate({ ...existing, status: "completed", updated_at: ts });
-}
-
-export function runTransitionJobStatusTx(
-  db: Database,
-  jobId: string,
-  expectedStatuses: readonly JobStatus[],
-  patch: { status: JobStatus; exitCode?: number | null; endedAt?: string | null },
-): BackgroundJob | null {
-  const row = db.query("SELECT * FROM jobs WHERE job_id = ?").get(jobId) as JobRow | null;
-  if (!row) return null;
-  if (!expectedStatuses.includes(row.status)) return toJob(row);
-  const nextExit = patch.exitCode === undefined ? row.exit_code : patch.exitCode;
-  const nextEnded = patch.endedAt === undefined ? row.ended_at : patch.endedAt;
-  db.query("UPDATE jobs SET status = ?, exit_code = ?, ended_at = ? WHERE job_id = ?").run(patch.status, nextExit, nextEnded, jobId);
-  return toJob({ ...row, status: patch.status, exit_code: nextExit, ended_at: nextEnded });
 }
 
 export function runSaveFlowCheckpointTx(
@@ -416,6 +386,39 @@ export function runSaveFlowCheckpointTx(
       .run(sid, cp.flowId, s.text, s.targetRole ?? null, s.createdAt, s.consumedAt ?? null, s.consumedByStage ?? null);
   }
   if (cp.status === "completed" && cp.verifiedSourceFlowId) markSourceFlowPendingClosedTx(db, cp.verifiedSourceFlowId);
+  if (cp.status === "running") {
+    db.query("UPDATE flow_runs SET cancelled_from_status = NULL WHERE flow_id = ?").run(cp.flowId);
+  }
+  const ob = options?.settlementOutbox;
+  if (ob && ob.settlementKey) {
+    enqueueSettlementOutboxTx(db, {
+      flowId: cp.flowId,
+      status: cp.status,
+      settlementKey: ob.settlementKey,
+      reportText: ob.reportText,
+      recipientSessionIds: ob.recipientSessionIds,
+      ...(cp.status === "waiting_input" && (ob.waitingQuestionKey !== undefined || ob.waitingUserMsgCount !== undefined || ob.waitingLastUserTurnKey !== undefined)
+        ? {
+            waitingGuard: {
+              waitingQuestionKey: ob.waitingQuestionKey,
+              waitingUserMsgCount: ob.waitingUserMsgCount,
+              waitingLastUserTurnKey: ob.waitingLastUserTurnKey,
+            },
+          }
+        : {}),
+      ts: cp.updatedAt,
+    });
+  } else if (OUTBOX_SETTLEABLE_STATUSES.has(cp.status) && (!existingRow || String(existingRow.status) === "running")) {
+    const parsedSnap = safeParseObject<{ stages?: unknown[]; graphSnapshot?: any; reason?: string }>(nextSnap) ?? {};
+    const autoKey = computeSettlementKey({
+      flowId: cp.flowId,
+      status: cp.status,
+      stages: parsedSnap.stages,
+      graphSnapshot: parsedSnap.graphSnapshot,
+      reason: parsedSnap.reason,
+    }) ?? `${cp.flowId}:${cp.status}:${parsedSnap.stages?.length ?? 0}`;
+    enqueueSettlementOutboxTx(db, { flowId: cp.flowId, status: cp.status, settlementKey: autoKey, ts: cp.updatedAt });
+  }
   if (cp.status !== "running" && activeLease && activeLease.flow_id === cp.flowId) {
     const canRelease = hasExplicitToken ? activeLease.lease_token === callerToken : activeLease.owner_pid === process.pid;
     if (canRelease) releaseScopedLeaseQuery(db, cp.flowId, hasExplicitToken ? callerToken : undefined);

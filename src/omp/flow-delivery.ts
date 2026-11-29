@@ -1,8 +1,10 @@
-import type { HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
+import { createHash } from "node:crypto";
+import { computeSettlementKey, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
+import type { FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { aggregatePendingVerification } from "../flow/handoff.ts";
-import { isCheckpointResumable, snapshotFromCheckpoint } from "../flow/state.ts";
-import { toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
-import type { ManagedWorkspace } from "./workspace.ts";
+import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
+import { collectWaitingNodes, formatFlowEventReport, toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
+import type { BackgroundFlowSettlement, ManagedWorkspace } from "./workspace.ts";
 
 const FLOW_PRIORITY_ORDER: Record<string, number> = { waiting_input: 0, running: 1, interrupted: 2, blocked: 2, failed: 2, violation: 2, completed: 3, cancelled: 3, idle: 4 };
 
@@ -150,6 +152,165 @@ export function buildRevisionContextLine(ws: ManagedWorkspace, mandate: Mandate)
   const prevNote = rev1 && rev1.goal !== mandate.goal ? ` (superseded rev 1 goal: "${rev1.goal}")` : "";
   const byNote = latest?.sourceSessionId ? ` by session ${latest.sourceSessionId}` : "";
   return `Authoritative revision: rev ${mandate.rev}${byNote}${prevNote}. Do NOT re-dispatch superseded requirements; report this rev-${mandate.rev} outcome.`;
+}
+
+export interface UserTranscriptCursor {
+  count: number;
+  lastUserTurnKey: string;
+}
+
+function extractEntryText(msg: any): string {
+  if (!msg) return "";
+  if (typeof msg === "string") return msg.trim();
+  if (typeof msg.content === "string") return msg.content.trim();
+  if (Array.isArray(msg.content)) {
+    return msg.content.map((p: any) => (typeof p === "string" ? p : typeof p?.text === "string" ? p.text : "")).filter(Boolean).join("\n").trim();
+  }
+  return typeof msg.text === "string" ? msg.text.trim() : "";
+}
+
+export function normalizeRecipientSessionId(raw: string | null | undefined): string {
+  const s = raw?.trim();
+  return !s || s === "default" ? "__default__" : s;
+}
+
+export function captureUserTranscriptCursor(ctx: any): UserTranscriptCursor | null {
+  const fn = ctx?.sessionManager?.getBranch ?? ctx?.sessionManager?.getEntries;
+  if (typeof fn !== "function") return null;
+  try {
+    const entries: any[] = fn.call(ctx.sessionManager) ?? [];
+    let count = 0;
+    let lastEntry: any = null;
+    let lastMsg: any = null;
+    for (const e of entries) {
+      const m = e?.type === "message" ? e.message : e;
+      if (m?.role === "user") { count += 1; lastEntry = e; lastMsg = m; }
+    }
+    if (count === 0) return { count: 0, lastUserTurnKey: "empty:0" };
+    const digest = createHash("sha256")
+      .update(JSON.stringify({ id: typeof lastEntry?.id === "string" ? lastEntry.id : null, text: extractEntryText(lastMsg) }))
+      .digest("hex")
+      .slice(0, 16);
+    return { count, lastUserTurnKey: `u:${count}:${digest}` };
+  } catch { return null; }
+}
+
+export function computeWaitingQuestionKey(snap: FlowRoomSnapshot, reason?: string): string {
+  const waiting = collectWaitingNodes(snap);
+  const digest = createHash("sha256")
+    .update(JSON.stringify({ stages: snap.stages.length, waiting, reason: reason ?? snap.reason ?? "" }))
+    .digest("hex")
+    .slice(0, 16);
+  return `wq:${digest}`;
+}
+
+export function buildAtomicSettlementSeed(input: {
+  targetWs: ManagedWorkspace;
+  originWs: ManagedWorkspace;
+  ctx: any;
+  flowId: string;
+  mandate: Mandate;
+  roleChain: string[];
+  snap: FlowRoomSnapshot;
+  isBackground?: boolean;
+  result?: FlowRunResult;
+  error?: unknown;
+}): SettlementOutboxSeed | undefined {
+  const status = input.error ? "failed" : (input.result?.status ?? input.snap.status);
+  if (status === "cancelled" || status === "running" || status === "idle") return undefined;
+  const settlementKey = computeSettlementKey(input.snap) ?? `${input.flowId}:${status}:${input.snap.stages.length}`;
+  const reportText = formatFlowEventReport({
+    targetWs: input.targetWs, originWs: input.originWs, ctx: input.ctx, flowId: input.flowId,
+    mandate: input.mandate, roleChain: input.roleChain,
+    ...(input.result ? { result: input.result } : {}),
+    ...(input.error !== undefined ? { error: input.error } : {}),
+  });
+  const originSid = input.originWs.getSessionId(input.ctx);
+  const cursor = status === "waiting_input" ? captureUserTranscriptCursor(input.ctx) : null;
+  const lockTranscript = Boolean(cursor && (cursor.count > 0 || input.isBackground));
+  return {
+    settlementKey,
+    reportText,
+    recipientSessionIds: originSid ? [originSid] : undefined,
+    ...(status === "waiting_input"
+      ? {
+          waitingQuestionKey: computeWaitingQuestionKey(input.snap, input.result?.reason),
+          ...(lockTranscript && cursor ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey } : {}),
+        }
+      : {}),
+  };
+}
+
+export function settleManagedFlowOutcome(input: {
+  ws: ManagedWorkspace;
+  originWs: ManagedWorkspace;
+  ctx: any;
+  flowId: string;
+  mandate: Mandate;
+  roleChain: string[];
+  isBackground: boolean;
+  onBackgroundFlowSettled?: (s: BackgroundFlowSettlement) => void;
+  result?: FlowRunResult;
+  error?: unknown;
+}): void {
+  const { ws, originWs, ctx, flowId, roleChain, isBackground, onBackgroundFlowSettled, result, error } = input;
+  const settledMandate = (!ws.store.isClosed() ? ws.store.getMandate(input.mandate.id) : null) ?? input.mandate;
+  let atomicSeedKey: string | null = null;
+  const makeSeed = (snap: FlowRoomSnapshot) => {
+    const seed = buildAtomicSettlementSeed({
+      targetWs: ws, originWs, ctx, flowId, mandate: settledMandate, roleChain, snap, isBackground,
+      ...(result ? { result } : {}), ...(error !== undefined ? { error } : {}),
+    });
+    atomicSeedKey = seed?.settlementKey ?? null;
+    return seed;
+  };
+  if (result) ws.room.finishFlow(result, ctx, makeSeed);
+  else ws.room.failFlow(error, ctx, makeSeed);
+  if (result?.status === "cancelled") return;
+  if (isBackground) {
+    onBackgroundFlowSettled?.({
+      targetWs: ws, originWs, ctx, flowId, mandate: settledMandate, roleChain,
+      ...(result ? { result } : {}), ...(error !== undefined ? { error } : {}),
+    });
+  } else if (atomicSeedKey && !ws.store.isClosed()) {
+    try { ws.store.markFlowSettlementDelivered(flowId, atomicSeedKey, originWs.getSessionId(ctx)); } catch {}
+  }
+}
+
+export function deliverClaimedOutboxRecords(input: {
+  claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }>;
+  fgWs: ManagedWorkspace;
+  ctx: any;
+  curSid: string;
+  claimerId: string;
+  emit: (content: string, originWs: ManagedWorkspace, ctx: any) => boolean;
+  onDelivered: (rec: OutboxRecord, cursor: UserTranscriptCursor | null) => void;
+}): number {
+  const flat = input.claimedGroups.flatMap((g) => g.records.map((r) => ({ ws: g.ws, rec: r })));
+  if (flat.length === 0) return 0;
+  const sent = input.emit(flat.map((d) => d.rec.report).join("\n\n---\n\n"), input.fgWs, input.ctx);
+  if (!sent) {
+    for (const g of input.claimedGroups) {
+      if (!g.ws.store.isClosed()) { try { g.ws.store.releaseOutboxClaim(input.claimerId, g.records); } catch {} }
+    }
+    return 0;
+  }
+  const cursor = captureUserTranscriptCursor(input.ctx);
+  for (const g of input.claimedGroups) {
+    const waitingRecs = g.records.filter((r) => r.flowStatus === "waiting_input");
+    const regularRecs = g.records.filter((r) => r.flowStatus !== "waiting_input");
+    if (!g.ws.store.isClosed()) {
+      if (regularRecs.length > 0) { try { g.ws.store.confirmOutboxDelivered(input.claimerId, regularRecs); } catch {} }
+      if (waitingRecs.length > 0) {
+        const wg: WaitingGuardPatch | undefined = cursor
+          ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey }
+          : undefined;
+        try { g.ws.store.confirmOutboxDelivered(input.claimerId, waitingRecs, wg); } catch {}
+      }
+    }
+    for (const r of g.records) input.onDelivered(r, cursor);
+  }
+  return flat.length;
 }
 
 export class SessionDispatchGuard {
