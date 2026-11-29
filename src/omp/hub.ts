@@ -29,7 +29,9 @@ export interface HubOptions {
   runnerFactory?: (pi: any, ctx: any) => RoleSessionRunner;
 }
 
-export interface PendingWakeup { flowId: string; settlementKey: string; originWs: ManagedWorkspace; ctx: any; report: string; }
+export interface PendingWakeup {
+  flowId: string; settlementKey: string; targetWs: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; report: string;
+}
 
 export interface WorkspaceHub {
   readonly pendingWakeups: Map<string, PendingWakeup>;
@@ -45,6 +47,7 @@ export interface WorkspaceHub {
   markAllSettledFlowsObserved(): void;
   setForegroundTurnActive(active: boolean): void;
   flushPendingWakeups(ctx?: any): void;
+  replayUndeliveredSettlements(ctx: any, originWs?: ManagedWorkspace): number;
   isSelfResumeBlockedDuringWakeup(flowId: string, ctx?: any): boolean;
   hydrateTrackedWorkspaces(originWs: ManagedWorkspace, ctx?: any): ManagedWorkspace[];
   collectTrustedPeerRoles(originWs: ManagedWorkspace, ctx?: any): TrustedPeerRoleGroup[];
@@ -115,18 +118,27 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
   const getActiveTargets = (): readonly FlowMonitorTarget[] =>
     [...workspaces.values()].map((w) => ({ cwd: w.cwd, room: w.room, getSnapshot: () => getEffectiveSnapshotFor(w) }));
 
-  const scheduleFallbackFlush = (): void => {
+  const scheduleFallbackFlush = (delayMs?: number): void => {
     clearWakeupTimer();
-    wakeupTimer = setTimeout(() => { wakeupTimer = null; hub.flushPendingWakeups(); }, foregroundTurnActive ? 30_000 : 30);
+    const ms = delayMs ?? (foregroundTurnActive ? 30_000 : 30);
+    wakeupTimer = setTimeout(() => {
+      wakeupTimer = null;
+      if (foregroundTurnActive && delayMs !== undefined && delayMs < 1_000) {
+        scheduleFallbackFlush(30_000);
+        return;
+      }
+      hub.flushPendingWakeups();
+    }, ms);
     wakeupTimer.unref?.();
   };
 
-  const emitEventMessage = (content: string, originWs: ManagedWorkspace, ctx: any): void => {
-    if (typeof pi?.sendMessage !== "function") return;
+  const emitEventMessage = (content: string, originWs: ManagedWorkspace, ctx: any): boolean => {
+    if (typeof pi?.sendMessage !== "function") return false;
     const shouldWake = Boolean(ctx?.hasUI && canRoleDispatch(originWs.getActiveRole(ctx)));
     try {
       pi.sendMessage({ customType: "omp-enhance-flow-event", content, display: false, excludeFromContext: false }, { triggerTurn: shouldWake, deliverAs: "followUp" });
-    } catch {}
+      return true;
+    } catch { return false; }
   };
 
   const onBackgroundFlowSettled = (settlement: BackgroundFlowSettlement): void => {
@@ -136,14 +148,20 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     const key = computeSettlementKey(snap) ?? `${settlement.flowId}:${status}:${snap.stages.length}`;
     if (lastReportedKeys.get(settlement.flowId) === key) return;
     const report = formatFlowEventReport(settlement);
+    const originSid = settlement.originWs.getSessionId(settlement.ctx);
+    if (!settlement.targetWs.store.isClosed()) {
+      try { settlement.targetWs.store.recordFlowSettlementOutbox(settlement.flowId, key, report, originSid); } catch {}
+    }
     if (status === "waiting_input") { const uc = countBranchUserMessages(settlement.ctx); if (uc !== null) waitingWakeupUserCounts.set(settlement.flowId, uc); }
     else waitingWakeupUserCounts.delete(settlement.flowId);
+    pendingWakeups.set(settlement.flowId, {
+      flowId: settlement.flowId, settlementKey: key, targetWs: settlement.targetWs, originWs: settlement.originWs, ctx: settlement.ctx, report,
+    });
     if (settlement.ctx?.isIdle?.() === false) {
-      pendingWakeups.set(settlement.flowId, { flowId: settlement.flowId, settlementKey: key, originWs: settlement.originWs, ctx: settlement.ctx, report });
-      scheduleFallbackFlush(); return;
+      scheduleFallbackFlush();
+      return;
     }
-    lastReportedKeys.set(settlement.flowId, key); pendingWakeups.delete(settlement.flowId);
-    emitEventMessage(report, settlement.originWs, settlement.ctx);
+    if (!wakeupTimer) scheduleFallbackFlush(60);
   };
 
   const ensureWorkspace = (cwd: string, effectiveCtx: any): ManagedWorkspace => {
@@ -254,6 +272,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       const key = computeSettlementKey(snap);
       if (!key || !snap.flowId) return;
       lastReportedKeys.set(snap.flowId, key);
+      if (!ws.store.isClosed()) { try { ws.store.markFlowSettlementDelivered(snap.flowId, key); } catch {} }
       if (pendingWakeups.get(snap.flowId)?.settlementKey === key) { pendingWakeups.delete(snap.flowId); if (pendingWakeups.size === 0) clearWakeupTimer(); }
     },
     markAllSettledFlowsObserved(): void { for (const ws of workspaces.values()) hub.markFlowSnapshotObserved(ws); },
@@ -262,10 +281,37 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       clearWakeupTimer();
       if (pendingWakeups.size === 0) return;
       const items = [...pendingWakeups.values()].filter((it) => lastReportedKeys.get(it.flowId) !== it.settlementKey);
-      pendingWakeups.clear();
-      if (items.length === 0) return;
-      for (const item of items) lastReportedKeys.set(item.flowId, item.settlementKey);
-      emitEventMessage(items.map((it) => it.report).join("\n\n---\n\n"), items[0]!.originWs, ctx ?? items[0]!.ctx);
+      if (items.length === 0) { pendingWakeups.clear(); return; }
+      const sent = emitEventMessage(items.map((it) => it.report).join("\n\n---\n\n"), items[0]!.originWs, ctx ?? items[0]!.ctx);
+      if (!sent) return;
+      for (const item of items) {
+        pendingWakeups.delete(item.flowId);
+        lastReportedKeys.set(item.flowId, item.settlementKey);
+        if (!item.targetWs.store.isClosed()) {
+          try { item.targetWs.store.markFlowSettlementDelivered(item.flowId, item.settlementKey); } catch {}
+        }
+      }
+    },
+    replayUndeliveredSettlements(ctx, originWs): number {
+      const fgWs = originWs ?? hub.getWorkspace(ctx);
+      const curSid = fgWs.getSessionId(ctx);
+      const targets = hub.hydrateTrackedWorkspaces(fgWs, ctx);
+      const due: Array<{ ws: ManagedWorkspace; flowId: string; settlementKey: string; report: string }> = [];
+      for (const ws of targets) {
+        if (ws.store.isClosed()) continue;
+        for (const rec of ws.store.listUndeliveredSettlements(curSid)) {
+          if (lastReportedKeys.get(rec.flowId) === rec.settlementKey || pendingWakeups.has(rec.flowId)) continue;
+          due.push({ ws, flowId: rec.flowId, settlementKey: rec.settlementKey, report: rec.report });
+        }
+      }
+      if (due.length === 0) return 0;
+      const sent = emitEventMessage(due.map((d) => d.report).join("\n\n---\n\n"), fgWs, ctx);
+      if (!sent) return 0;
+      for (const d of due) {
+        lastReportedKeys.set(d.flowId, d.settlementKey);
+        try { d.ws.store.markFlowSettlementDelivered(d.flowId, d.settlementKey); } catch {}
+      }
+      return due.length;
     },
     isSelfResumeBlockedDuringWakeup(flowId, ctx): boolean {
       const recorded = waitingWakeupUserCounts.get(flowId);
@@ -307,8 +353,14 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
           out.push(toFlowSummary(ws.cwd, roomSnap, ws.room.isResumable()));
           seen.add(roomSnap.flowId); emittedForWs += 1;
         }
-        const cps = !ws.store.isClosed() ? ws.store.listFlowCheckpoints(20) : [];
-        const parsedCps = cps.map((rawCp) => {
+        const recentCps = !ws.store.isClosed() ? ws.store.listFlowCheckpoints(20) : [];
+        const openCps = !ws.store.isClosed() ? ws.store.listOpenActionableCheckpoints() : [];
+        const mergedCps = [...recentCps];
+        const cpSeen = new Set(recentCps.map((c) => c.flowId));
+        for (const ocp of openCps) {
+          if (!cpSeen.has(ocp.flowId)) { cpSeen.add(ocp.flowId); mergedCps.push(ocp); }
+        }
+        const parsedCps = mergedCps.map((rawCp) => {
           const cp = rawCp.status === "running" ? (ws.store.reclaimDeadCheckpoint(rawCp.flowId) ?? rawCp) : rawCp;
           const snap = snapshotFromCheckpoint(cp, ws.cwd);
           const effSnap = cp.status === "running" ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap;
@@ -354,7 +406,13 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       reconcileAllStores();
       const lines: string[] = [];
       for (const s of hub.getAllFlowSummaries()) {
-        if (!s.flowId || s.status === "idle" || s.status === "completed" || s.status === "cancelled") continue;
+        if (!s.flowId || s.status === "idle" || s.status === "cancelled") continue;
+        if (s.status === "completed") {
+          if (s.pendingFollowUp && s.pendingVerification?.length) {
+            lines.push(`[flow ${s.flowId}] cwd=${s.cwd} status=pending_verification goal=${JSON.stringify(s.goal)} pending=${JSON.stringify(s.pendingVerification)}`);
+          }
+          continue;
+        }
         const qHint = s.questionsForUser?.length ? ` questions=${JSON.stringify(s.questionsForUser)}` : "";
         lines.push(`[flow ${s.flowId}] cwd=${s.cwd} status=${s.status} chain=${s.roleChain.join("->")} stage=${s.currentIndex + 1}/${Math.max(1, s.roleChain.length)} goal=${JSON.stringify(s.goal)}${qHint}`);
       }

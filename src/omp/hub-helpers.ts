@@ -198,16 +198,21 @@ export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyF
         : `artifact_drift: ${a.path} is ${a.integrity} since ${verifyFromFlowId} (expected=${a.expectedSha256}, current=${a.currentSha256 ?? "missing"})`,
     ),
   ];
+  const hasArtifactDrift = artifactChecks.some((c) => c.integrity !== "unchanged");
+  const inheritedChecks = buildInheritedCheckSeeds(agg, artifactChecks);
+  const effectivePending = hasArtifactDrift
+    ? aggregatePendingVerification([], { inheritedChecks }).pending
+    : agg.pending;
   return {
     sourceFlowId: verifyFromFlowId,
     priorGoal,
     defaultGoal: `Re-verify delivered artifacts from ${verifyFromFlowId}: ${priorGoal}`,
     mergedConstraints,
-    pendingVerification: agg.pending,
+    pendingVerification: effectivePending,
     checkedVerification: agg.checked,
-    inheritedChecks: buildInheritedCheckSeeds(agg),
+    inheritedChecks,
     artifactChecks,
-    hasArtifactDrift: artifactChecks.some((c) => c.integrity !== "unchanged"),
+    hasArtifactDrift,
     initialHandoff: allEnvs.at(-1) ?? null,
   };
 }
@@ -295,7 +300,10 @@ export function collectResumableFlowCandidates(workspaces: readonly ManagedWorks
     const persistedIds = new Set<string>();
     const initialSnap = ws.room.getSnapshot();
     if (!ws.store.isClosed()) {
-      for (const raw of ws.store.listFlowCheckpoints(50)) {
+      const merged = [...ws.store.listFlowCheckpoints(50)];
+      const seenCp = new Set(merged.map((c) => c.flowId));
+      for (const o of ws.store.listOpenActionableCheckpoints()) if (!seenCp.has(o.flowId)) { seenCp.add(o.flowId); merged.push(o); }
+      for (const raw of merged) {
         persistedIds.add(raw.flowId);
         const cp = raw.status === "running" && (!ws.room.hasActiveLeaseOwnership() || initialSnap.flowId !== raw.flowId)
           ? (ws.store.reclaimDeadCheckpoint(raw.flowId) ?? raw) : raw;
@@ -332,7 +340,10 @@ export function collectNonTerminalFlowCandidates(workspaces: readonly ManagedWor
     const persistedIds = new Set<string>();
     const snap = ws.room.getSnapshot();
     if (!ws.store.isClosed()) {
-      for (const c of ws.store.listFlowCheckpoints(50)) {
+      const merged = [...ws.store.listFlowCheckpoints(50)];
+      const seenCp = new Set(merged.map((c) => c.flowId));
+      for (const o of ws.store.listOpenActionableCheckpoints()) if (!seenCp.has(o.flowId)) { seenCp.add(o.flowId); merged.push(o); }
+      for (const c of merged) {
         persistedIds.add(c.flowId);
         if (snap.flowId === c.flowId && c.status !== "running" && snap.status !== c.status) ws.room.syncFromCheckpoint(c);
         if (NON_TERMINAL_FLOW_STATUSES.has(c.status)) add(ws, c.flowId, c.status, c.goal, c.roleChain);

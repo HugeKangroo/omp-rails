@@ -10,6 +10,7 @@ import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.
 import { executeRoleStep, type RoleStepContext, type RoleSupervisorConfig } from "../flow/orchestrator.ts";
 import { cancelJob, readJobLogTail, reconcileJobs, startBackgroundJob } from "../jobs/runner.ts";
 import { watchBackgroundJob, type SupervisorInspector } from "../jobs/supervisor.ts";
+import { syncMandateScopeToWorkspaceFlow } from "./flow-scope-sync.ts";
 import { registerFlowTool } from "./flow-tool.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import type { ForegroundWorkflowController } from "./workflow-fg.ts";
@@ -136,10 +137,13 @@ function executeMandateParams(
     if (!goal) throw new Error("enhance_mandate set requires a goal.");
     const status = asString(params.status);
     if (status && !MANDATE_STATUSES.includes(status as MandateStatus)) throw new Error(`Invalid mandate status "${status}".`);
-    const mandateId = scope?.lockedMandate?.id ?? asString(params.mandateId);
+    const explicitFlowId = asString(params.flowId);
+    const flowCp = explicitFlowId ? store.getFlowCheckpoint(explicitFlowId) : null;
+    const mandateId = scope?.lockedMandate?.id ?? asString(params.mandateId) ?? flowCp?.mandateId;
     const mandate = store.upsertMandate({
       ...(mandateId ? { id: mandateId } : {}),
-      ...(scope?.sessionId && !scope?.lockedMandate ? { sessionId: scope.sessionId } : {}),
+      ...(explicitFlowId ? { flowId: explicitFlowId } : {}),
+      ...(scope?.sessionId && !scope?.lockedMandate && !explicitFlowId ? { sessionId: scope.sessionId } : {}),
       goal, constraints: asStringArray(params.constraints), acceptance: asStringArray(params.acceptance),
       ...(status ? { status: status as MandateStatus } : {}),
     });
@@ -313,12 +317,16 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
       action: kit.en(["set", "get", "add_item", "update_item"]), cwd: kit.str(), goal: kit.str(),
       constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()), mandateId: kit.str(),
       status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES]), kind: kit.en(EPISTEMIC_KINDS),
-      statement: kit.str(), evidenceRef: kit.str(), verificationPlan: kit.str(), itemId: kit.str(),
+      flowId: kit.str(), statement: kit.str(), evidenceRef: kit.str(), verificationPlan: kit.str(), itemId: kit.str(),
     }, ["action"]),
     async execute(params, ctx) {
       try {
         const originWs = hub.getWorkspace(ctx), ws = hub.resolveTargetWorkspace(originWs, asString(params.cwd), ctx);
-        return toolResult({ cwd: ws.cwd, ...executeMandateParams(ws.store, params, { sessionId: originWs.getSessionId(ctx) }) });
+        const res = executeMandateParams(ws.store, params, { sessionId: originWs.getSessionId(ctx) });
+        const synced = asString(params.action) === "set" && "mandate" in res && res.mandate
+          ? syncMandateScopeToWorkspaceFlow(ws, res.mandate, { flowId: asString(params.flowId) })
+          : {};
+        return toolResult({ cwd: ws.cwd, ...res, ...synced });
       } catch (err) { return toolError(err); }
     },
   });

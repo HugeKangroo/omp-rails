@@ -5,6 +5,7 @@ import { evaluateHumanReply } from "../flow/human-policy.ts";
 import { getUnmetResumeDependencies } from "../flow/machine-helpers.ts";
 import { isCheckpointResumable, parseDirectedSteer, snapshotFromCheckpoint } from "../flow/state.ts";
 import { migrateLegacySubStateMachine, resolveLegacyTargetNodeId } from "../flow/workflow.ts";
+import { applySteerScopeRevision } from "./flow-scope-sync.ts";
 import { buildFlowToolParameters, type SchemaKitLike } from "./flow-schema.ts";
 import { executeStartFlowTool } from "./flow-tool-start.ts";
 import { parsePatchObject } from "./graph-dispatch.ts";
@@ -82,7 +83,9 @@ export function registerFlowTool(
 
         if (action === "list") {
           hub.markAllSettledFlowsObserved();
-          return toolResult({ cwd: originWs.cwd, flows: hub.getAllFlowSummaries(), runningJobs: hub.getAllRunningJobs() });
+          const flows = hub.getAllFlowSummaries();
+          const pendingFollowUps = flows.filter((f) => f.pendingFollowUp);
+          return toolResult({ cwd: originWs.cwd, flows, ...(pendingFollowUps.length ? { pendingFollowUps } : {}), runningJobs: hub.getAllRunningJobs() });
         }
 
         if (action === "status") {
@@ -107,7 +110,13 @@ export function registerFlowTool(
           hub.markAllSettledFlowsObserved();
           const latestOrigin = !originWs.room.hasActiveLeaseOwnership() && !originWs.store.isClosed() ? originWs.store.getLatestFlowCheckpoint() : null;
           const baseSnap = latestOrigin ? snapshotFromCheckpoint(latestOrigin, originWs.cwd) : originWs.room.getSnapshot();
-          return toolResult(decorateFlowDeliveryPayload({ cwd: originWs.cwd, ...baseSnap, resumable: latestOrigin ? isCheckpointResumable(latestOrigin) : originWs.room.isResumable(), flows: hub.getAllFlowSummaries(), runningJobs: hub.getAllRunningJobs() }));
+          const flows = hub.getAllFlowSummaries();
+          const pendingFollowUps = flows.filter((f) => f.pendingFollowUp);
+          return toolResult(decorateFlowDeliveryPayload({
+            cwd: originWs.cwd, ...baseSnap,
+            resumable: latestOrigin ? isCheckpointResumable(latestOrigin) : originWs.room.isResumable(),
+            flows, ...(pendingFollowUps.length ? { pendingFollowUps } : {}), runningJobs: hub.getAllRunningJobs(),
+          }));
         }
 
         if (action === "cancel") return toolResult(await executeCancelFlow(hub, originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx));
@@ -139,9 +148,13 @@ export function registerFlowTool(
             resolvedFlowId = candidates[0]?.flowId ?? targetWs.room.getSnapshot().flowId ?? undefined;
           }
           if (!resolvedFlowId) throw new Error(`No active or resumable Flow found in ${targetWs.cwd}.`);
+          const scopeRev = applySteerScopeRevision(targetWs, resolvedFlowId, params);
+          const scopeMeta = scopeRev.scopeUpdated && scopeRev.mandate
+            ? { scopeUpdated: true, mandateRev: scopeRev.mandate.rev, goal: scopeRev.mandate.goal }
+            : {};
           if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === resolvedFlowId) {
             const res = await targetWs.room.postUserSteer(msg, ctx);
-            return toolResult({ ok: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...res, status: targetWs.room.getSnapshot().status });
+            return toolResult({ ok: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...scopeMeta, ...res, status: targetWs.room.getSnapshot().status });
           }
           const { text: steerText, targetRole } = parseDirectedSteer(msg);
           const liveCp = !targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(resolvedFlowId) : null;
@@ -153,7 +166,7 @@ export function registerFlowTool(
           }
           return toolResult({
             ok: true, deliveryState: "saved_pending_delivery", delivered: false, savedToCheckpoint: true, steerId: appended.steerId,
-            ...(targetRole ? { queuedForRole: targetRole } : {}), cwd: targetWs.cwd, flowId: resolvedFlowId, status: liveCp.status, activeStageId: null,
+            ...(targetRole ? { queuedForRole: targetRole } : {}), ...scopeMeta, cwd: targetWs.cwd, flowId: resolvedFlowId, status: liveCp.status, activeStageId: null,
           });
         }
 

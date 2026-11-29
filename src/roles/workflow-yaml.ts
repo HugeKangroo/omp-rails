@@ -5,8 +5,8 @@ import type {
   RoleWorkflowPhaseSpec,
   RoleWorkflowSpec,
 } from "../core/graph-types.ts";
-import { applyPhasePermissions } from "../core/scope.ts";
-import type { RoleSpec } from "../core/types.ts";
+import { applyPhasePermissions, resolveTopologicalWorkflowPhases } from "../core/scope.ts";
+import type { EvidenceContractSpec, ExpectedCoverageSpec, RoleSpec } from "../core/types.ts";
 
 const PHASE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const WORKFLOW_KEYS: Record<string, true> = { session: true, repair_entry: true, max_repair_rounds: true, phases: true };
@@ -149,13 +149,17 @@ export function parseRoleWorkflowYaml(raw: unknown, baseRole: RoleSpec, filePath
   };
   for (const ph of phases) dfs(ph.id);
 
-  let cumulativeLocks: string[] = [];
-  for (let i = 0; i < phases.length; i++) {
-    const ph = phases[i]!;
+  const topo = resolveTopologicalWorkflowPhases(phases);
+  const locksAfter = new Map<string, string[]>();
+  for (const ph of topo.ordered) {
+    const deps = topo.depsById.get(ph.id) ?? [];
+    const inherited = [...new Set(deps.flatMap((d) => locksAfter.get(d) ?? []))];
     if ((ph.kind ?? "role") === "role") {
-      const checked = applyPhasePermissions(baseRole, ph, cumulativeLocks, i === phases.length - 1);
+      const checked = applyPhasePermissions(baseRole, ph, inherited, topo.terminalRolePhaseIds.has(ph.id));
       if (!checked.ok) throw new Error(`Invalid workflow in ${filePath}: ${checked.reason}`);
-      cumulativeLocks = checked.nextCumulativeProtected;
+      locksAfter.set(ph.id, checked.nextCumulativeProtected);
+    } else {
+      locksAfter.set(ph.id, inherited);
     }
   }
   return { ...(session ? { session } : {}), ...(repairEntry ? { repairEntry } : {}), ...(maxRepairRounds !== undefined ? { maxRepairRounds } : {}), phases };
@@ -197,6 +201,87 @@ export function serializeRoleWorkflowYaml(workflow: RoleWorkflowSpec): string[] 
     }
     if (ph.maxAttempts !== undefined) lines.push(`      max_attempts: ${ph.maxAttempts}`);
     if (ph.fallbackModels !== undefined) lines.push(`      fallback_models: ${arr(ph.fallbackModels)}`);
+  }
+  return lines;
+}
+
+const COV_KEYS: Record<string, true> = { file_path: true, array_path: true, key_field: true, required_keys: true, label: true };
+const EC_KEYS: Record<string, true> = {
+  file_path: true, expected_count_field: true, actual_count_field: true, cursor_field: true,
+  has_more_field: true, check_status_field: true, incomplete_status_values: true, missing_array_field: true,
+};
+
+export function parseExitExpectedCoverageYaml(raw: unknown, filePath: string): ExpectedCoverageSpec[] {
+  if (!Array.isArray(raw)) throw new Error(`exit.expected_coverage must be an array in ${filePath}`);
+  return raw.map((item, idx) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`exit.expected_coverage[${idx}] must be an object in ${filePath}`);
+    const r = item as Record<string, unknown>;
+    assertAllowed(r, COV_KEYS, `exit.expected_coverage[${idx}]`, filePath);
+    const filePathStr = readStr(r.file_path, `exit.expected_coverage[${idx}].file_path`, filePath);
+    const keyField = readStr(r.key_field, `exit.expected_coverage[${idx}].key_field`, filePath);
+    if (!Array.isArray(r.required_keys) || r.required_keys.length === 0 || r.required_keys.some((k) => (typeof k !== "string" && typeof k !== "number") || (typeof k === "string" && !k.trim()) || (typeof k === "number" && !Number.isFinite(k)))) {
+      throw new Error(`exit.expected_coverage[${idx}].required_keys must be a non-empty array of strings/numbers in ${filePath}`);
+    }
+    return {
+      filePath: filePathStr, keyField, requiredKeys: [...(r.required_keys as Array<string | number>)],
+      ...(r.array_path !== undefined ? { arrayPath: readStr(r.array_path, `exit.expected_coverage[${idx}].array_path`, filePath) } : {}),
+      ...(r.label !== undefined ? { label: readStr(r.label, `exit.expected_coverage[${idx}].label`, filePath) } : {}),
+    };
+  });
+}
+
+export function parseExitEvidenceContractsYaml(raw: unknown, filePath: string): EvidenceContractSpec[] {
+  if (!Array.isArray(raw)) throw new Error(`exit.evidence_contracts must be an array in ${filePath}`);
+  return raw.map((item, idx) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`exit.evidence_contracts[${idx}] must be an object in ${filePath}`);
+    const r = item as Record<string, unknown>;
+    assertAllowed(r, EC_KEYS, `exit.evidence_contracts[${idx}]`, filePath);
+    const opt = (k: string) => (r[k] !== undefined ? readStr(r[k], `exit.evidence_contracts[${idx}].${k}`, filePath) : undefined);
+    const vals = r.incomplete_status_values !== undefined ? readStrList(r.incomplete_status_values, `exit.evidence_contracts[${idx}].incomplete_status_values`, filePath) : undefined;
+    const spec: EvidenceContractSpec = {
+      ...(opt("file_path") ? { filePath: opt("file_path") } : {}),
+      ...(opt("expected_count_field") ? { expectedCountField: opt("expected_count_field") } : {}),
+      ...(opt("actual_count_field") ? { actualCountField: opt("actual_count_field") } : {}),
+      ...(opt("cursor_field") ? { cursorField: opt("cursor_field") } : {}),
+      ...(opt("has_more_field") ? { hasMoreField: opt("has_more_field") } : {}),
+      ...(opt("check_status_field") ? { checkStatusField: opt("check_status_field") } : {}),
+      ...(vals ? { incompleteStatusValues: vals } : {}),
+      ...(opt("missing_array_field") ? { missingArrayField: opt("missing_array_field") } : {}),
+    };
+    if (Object.keys(spec).length === 0) throw new Error(`exit.evidence_contracts[${idx}] must specify at least one field in ${filePath}`);
+    return spec;
+  });
+}
+
+export function serializeExitContractsYaml(
+  expectedCoverage?: readonly ExpectedCoverageSpec[],
+  evidenceContracts?: readonly EvidenceContractSpec[],
+): string[] {
+  const lines: string[] = [];
+  if (expectedCoverage?.length) {
+    lines.push("  expected_coverage:");
+    for (const c of expectedCoverage) {
+      lines.push(`    - file_path: ${JSON.stringify(c.filePath)}`);
+      if (c.arrayPath !== undefined) lines.push(`      array_path: ${JSON.stringify(c.arrayPath)}`);
+      lines.push(`      key_field: ${JSON.stringify(c.keyField)}`);
+      lines.push(`      required_keys: [${c.requiredKeys.map((k) => JSON.stringify(k)).join(", ")}]`);
+      if (c.label !== undefined) lines.push(`      label: ${JSON.stringify(c.label)}`);
+    }
+  }
+  if (evidenceContracts?.length) {
+    lines.push("  evidence_contracts:");
+    for (const ec of evidenceContracts) {
+      const pairs: Array<[string, string]> = [];
+      if (ec.filePath !== undefined) pairs.push(["file_path", JSON.stringify(ec.filePath)]);
+      if (ec.expectedCountField !== undefined) pairs.push(["expected_count_field", JSON.stringify(ec.expectedCountField)]);
+      if (ec.actualCountField !== undefined) pairs.push(["actual_count_field", JSON.stringify(ec.actualCountField)]);
+      if (ec.cursorField !== undefined) pairs.push(["cursor_field", JSON.stringify(ec.cursorField)]);
+      if (ec.hasMoreField !== undefined) pairs.push(["has_more_field", JSON.stringify(ec.hasMoreField)]);
+      if (ec.checkStatusField !== undefined) pairs.push(["check_status_field", JSON.stringify(ec.checkStatusField)]);
+      if (ec.incompleteStatusValues !== undefined) pairs.push(["incomplete_status_values", `[${ec.incompleteStatusValues.map((v) => JSON.stringify(v)).join(", ")}]`]);
+      if (ec.missingArrayField !== undefined) pairs.push(["missing_array_field", JSON.stringify(ec.missingArrayField)]);
+      pairs.forEach(([k, v], i) => lines.push(`${i === 0 ? "    - " : "      "}${k}: ${v}`));
+    }
   }
   return lines;
 }

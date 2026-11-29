@@ -281,12 +281,16 @@ export function createManagedWorkspace(
         }
         room.finishFlow(res, fCtx);
         if (background && res.status !== "cancelled") {
-          hooks?.onBackgroundFlowSettled?.({ targetWs: ws, originWs, ctx: fCtx, flowId, mandate: execInput.mandate, roleChain, result: res });
+          const settledMandate = (!store.isClosed() ? store.getMandate(execInput.mandate.id) : null) ?? execInput.mandate;
+          hooks?.onBackgroundFlowSettled?.({ targetWs: ws, originWs, ctx: fCtx, flowId, mandate: settledMandate, roleChain, result: res });
         }
         return res;
       } catch (err) {
         room.failFlow(err, fCtx);
-        if (background) hooks?.onBackgroundFlowSettled?.({ targetWs: ws, originWs, ctx: fCtx, flowId, mandate: execInput.mandate, roleChain, error: err });
+        if (background) {
+          const settledMandate = (!store.isClosed() ? store.getMandate(execInput.mandate.id) : null) ?? execInput.mandate;
+          hooks?.onBackgroundFlowSettled?.({ targetWs: ws, originWs, ctx: fCtx, flowId, mandate: settledMandate, roleChain, error: err });
+        }
         throw err;
       } finally {
         ws.syncStatusBar(fCtx);

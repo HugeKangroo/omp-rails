@@ -9,7 +9,13 @@ import {
   type RoleThinkingLevel,
   type RoleWorkflowSpec,
 } from "../core/types.ts";
-import { parseRoleWorkflowYaml, serializeRoleWorkflowYaml } from "./workflow-yaml.ts";
+import {
+  parseExitEvidenceContractsYaml,
+  parseExitExpectedCoverageYaml,
+  parseRoleWorkflowYaml,
+  serializeExitContractsYaml,
+  serializeRoleWorkflowYaml,
+} from "./workflow-yaml.ts";
 
 export { ROLE_THINKING_LEVELS };
 
@@ -42,6 +48,8 @@ const EXIT_KEYS: Record<string, true> = {
   required_tools: true,
   required_artifacts: true,
   required_checks: true,
+  expected_coverage: true,
+  evidence_contracts: true,
   require_test_execution: true,
   require_algo_deliverables: true,
   criteria: true,
@@ -129,6 +137,8 @@ export function computeRoleContentSha256(
       requiredTools: role.exit.requiredTools ?? null,
       requiredArtifacts: role.exit.requiredArtifacts ?? null,
       ...(role.exit.requiredChecks ? { requiredChecks: role.exit.requiredChecks } : {}),
+      ...(role.exit.expectedCoverage ? { expectedCoverage: role.exit.expectedCoverage } : {}),
+      ...(role.exit.evidenceContracts ? { evidenceContracts: role.exit.evidenceContracts } : {}),
       requireTestExecution: role.exit.requireTestExecution ?? false,
       requireAlgoDeliverables: role.exit.requireAlgoDeliverables ?? false,
       criteria: role.exit.criteria,
@@ -257,6 +267,14 @@ export function parseRoleYaml(
       exitYaml.required_checks === undefined
         ? undefined
         : stringList(exitYaml.required_checks, "exit.required_checks", filePath);
+    const expectedCoverage =
+      exitYaml.expected_coverage === undefined
+        ? undefined
+        : parseExitExpectedCoverageYaml(exitYaml.expected_coverage, filePath);
+    const evidenceContracts =
+      exitYaml.evidence_contracts === undefined
+        ? undefined
+        : parseExitEvidenceContractsYaml(exitYaml.evidence_contracts, filePath);
     if (exitYaml.require_test_execution !== undefined && typeof exitYaml.require_test_execution !== "boolean") {
       throw new Error(`exit.require_test_execution must be a boolean in ${filePath}`);
     }
@@ -272,6 +290,8 @@ export function parseRoleYaml(
       ...(requiredTools !== undefined ? { requiredTools } : {}),
       ...(requiredArtifacts !== undefined ? { requiredArtifacts } : {}),
       ...(requiredChecks !== undefined ? { requiredChecks } : {}),
+      ...(expectedCoverage !== undefined ? { expectedCoverage } : {}),
+      ...(evidenceContracts !== undefined ? { evidenceContracts } : {}),
       ...(exitYaml.require_test_execution !== undefined ? { requireTestExecution: exitYaml.require_test_execution } : {}),
       ...(exitYaml.require_algo_deliverables !== undefined ? { requireAlgoDeliverables: exitYaml.require_algo_deliverables } : {}),
       criteria,
@@ -356,13 +376,15 @@ export function serializeRoleYaml(
 
   const {
     requireToolEvidence, requiredTools, requiredArtifacts, requiredChecks,
-    requireTestExecution, requireAlgoDeliverables, criteria,
+    expectedCoverage, evidenceContracts, requireTestExecution, requireAlgoDeliverables, criteria,
   } = role.exit;
   if (
     requireToolEvidence ||
     requiredTools !== undefined ||
     requiredArtifacts !== undefined ||
     requiredChecks !== undefined ||
+    expectedCoverage !== undefined ||
+    evidenceContracts !== undefined ||
     requireTestExecution !== undefined ||
     requireAlgoDeliverables !== undefined ||
     criteria.length > 0
@@ -377,6 +399,7 @@ export function serializeRoleYaml(
     if (requiredChecks !== undefined) {
       lines.push(`  required_checks: [${requiredChecks.map((item) => JSON.stringify(item)).join(", ")}]`);
     }
+    lines.push(...serializeExitContractsYaml(expectedCoverage, evidenceContracts));
     if (requireTestExecution !== undefined) {
       lines.push(`  require_test_execution: ${requireTestExecution}`);
     }

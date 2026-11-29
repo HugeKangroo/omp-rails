@@ -9,6 +9,7 @@ import type {
   ObservedToolCall, RoleSpec, SupervisorDecision, SupervisorPulse, UsageSummary,
 } from "../core/types.ts";
 import { renderConditioningBlock } from "../roles/conditioning.ts";
+import { evaluateMandateCompletionGuard } from "./board.ts";
 import type { ActiveStageControls, FlowObserver } from "./state.ts";
 
 export type { ActiveStageControls, FlowObserver } from "./state.ts";
@@ -222,9 +223,16 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
   const repairTargetIdx = resolveRepairTargetIndex(input.roles), repairTargetRoleId = input.roles[repairTargetIdx]!.id;
   let repairRound = input.initialRepairRound ?? 0, lastRejectionSig: string | null = input.initialLastRejectionSig ?? null;
   let upstream = input.initialHandoff ?? null;
+  let currentMandate = input.mandate;
+  let scopeRevisionFeedback: string | undefined;
   let idx = Math.max(0, Math.min(input.startIndex ?? 0, input.roles.length - 1)), seq = input.initialStageSeq ?? 0;
 
   while (idx < input.roles.length) {
+    const latestMandate = !input.store.isClosed() ? input.store.getMandate(input.mandate.id) : null;
+    if (latestMandate && latestMandate.rev >= currentMandate.rev) {
+      if (latestMandate.goal !== currentMandate.goal) input.observer?.onMandateSynced?.(latestMandate.goal);
+      currentMandate = latestMandate;
+    }
     input.observer?.onProgress?.({ currentIndex: idx, repairRound, lastHandoffId: upstream?.id ?? null, lastRejectionSig, nextStageSeq: seq });
     if (input.signal?.aborted || input.observer?.isCancelled?.()) {
       return { status: "cancelled", cwd: input.cwd, steps, finalEnvelope: upstream, reason: "Cancelled by user." };
@@ -235,12 +243,15 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
     const stageId = input.observer?.allocateStageId?.({ roleId: role.id, round: repairRound, stepIndex: idx }) ?? `step-${seq}-r${repairRound}-${idx}-${role.id}`;
     const hasWritableSoFar = input.roles.slice(0, idx + 1).some((r) => !isRoleReadOnly(r));
     const effectiveRepairTarget = hasWritableSoFar && idx > repairTargetIdx ? repairTargetRoleId : "user";
+    const pendingFeedback = scopeRevisionFeedback;
+    scopeRevisionFeedback = undefined;
 
     const res = await executeRoleStep({
-      cwd: input.cwd, store: input.store, role, mandate: input.mandate, upstreamHandoff: upstream,
+      cwd: input.cwd, store: input.store, role, mandate: currentMandate, upstreamHandoff: upstream,
       ...(input.userSteers ? { userSteers: input.userSteers } : {}), runner: input.runner,
       toTarget, repairTargetRoleId: effectiveRepairTarget, ...(input.flowId ? { flowId: input.flowId } : {}),
       stageId, round: repairRound, observer: input.observer,
+      ...(pendingFeedback ? { repairFeedback: pendingFeedback } : {}),
       ...(input.supervisor ? { supervisor: input.supervisor } : {}), ...(input.signal ? { signal: input.signal } : {}),
     });
     if (!res.ok) {
@@ -285,10 +296,29 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
       repairRound += 1; upstream = env; idx = repairTargetIdx;
       continue;
     }
+    if (idx === input.roles.length - 1) {
+      const guard = evaluateMandateCompletionGuard(input.store, input.mandate.id, env);
+      if (!guard.ok) {
+        input.observer?.onMandateSynced?.(guard.latestMandate.goal);
+        currentMandate = guard.latestMandate;
+        if (hasWritableSoFar && repairRound < maxRepairRounds) {
+          repairRound += 1; upstream = env; scopeRevisionFeedback = guard.feedback; idx = repairTargetIdx;
+          continue;
+        }
+        return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: guard.feedback };
+      }
+    }
     upstream = env; idx += 1;
     input.observer?.onProgress?.({ currentIndex: idx, repairRound, lastHandoffId: upstream?.id ?? null, lastRejectionSig, nextStageSeq: seq });
   }
 
-  input.store.completeMandate(input.mandate.id);
+  const completed = input.store.completeMandate(input.mandate.id, upstream?.mandateRev);
+  if (!completed && upstream) {
+    const guard = evaluateMandateCompletionGuard(input.store, input.mandate.id, upstream);
+    if (!guard.ok) {
+      input.observer?.onMandateSynced?.(guard.latestMandate.goal);
+      return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: upstream, reason: guard.feedback };
+    }
+  }
   return { status: "completed", cwd: input.cwd, steps, finalEnvelope: upstream };
 }

@@ -191,7 +191,7 @@ export interface PersistedFlowCheckpoint {
   snapshotJson: string; updatedAt: string; ownerPid?: number | null; ownerStartToken?: string | null;
   leaseToken?: string | null; stateVersion?: number; nextStageSeq?: number; lastRejectionSig?: string | null;
   userSteers?: FlowUserSteer[]; graphSpecJson?: string | null; machineStateJson?: string | null;
-  leaseMode?: FlowLeaseMode;
+  leaseMode?: FlowLeaseMode; hasPendingVerification?: boolean; verifiedSourceFlowId?: string | null;
 }
 
 export interface FlowStepResult { stepIndex: number; roleId: string; round: number; envelope: HandoffEnvelope; }

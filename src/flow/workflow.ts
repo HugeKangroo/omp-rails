@@ -1,5 +1,5 @@
 import type { FlowGraphSpec, FlowMachineState, FlowNodeRuntime, FlowNodeSpec, GraphValidationResult, RoleWorkflowSpec } from "../core/graph-types.ts";
-import { applyPhasePermissions, narrowRolePermissions, narrowRoleTools } from "../core/scope.ts";
+import { applyPhasePermissions, narrowRolePermissions, narrowRoleTools, resolveTopologicalWorkflowPhases } from "../core/scope.ts";
 import type { RoleSpec } from "../core/types.ts";
 import { formatNodeBrief } from "./board.ts";
 import { normalizePolicies } from "./graph-presets.ts";
@@ -11,8 +11,9 @@ export interface CompiledRoleWorkflow {
 
 export function resolveWorkflowRepairEntry(workflow: RoleWorkflowSpec): string {
   if (workflow.repairEntry && workflow.phases.some((p) => p.id === workflow.repairEntry)) return workflow.repairEntry;
-  const rolePhases = workflow.phases.filter((p) => (p.kind ?? "role") === "role");
-  return rolePhases.at(-1)?.id ?? workflow.phases[0]!.id;
+  const { ordered } = resolveTopologicalWorkflowPhases(workflow.phases);
+  const rolePhases = ordered.filter((p) => (p.kind ?? "role") === "role");
+  return rolePhases.at(-1)?.id ?? ordered[0]!.id;
 }
 
 function expandSingleRoleNode(
@@ -26,17 +27,27 @@ function expandSingleRoleNode(
   const scopedBase = baseCheck.role;
 
   const flatId = (phId: string): string => `${outerNode.id}__${phId}`;
-  const finalRolePhaseId = wf.phases.filter((p) => (p.kind ?? "role") === "role").map((p) => p.id).at(-1);
-  const exitAlias = new Map<string, string>(), referencedByInner = new Set<string>();
-  const phaseRoles = new Map<string, RoleSpec>(), lockedById: Record<string, string[]> = {}, nodes: FlowNodeSpec[] = [];
-  const outerBriefText = outerNode.brief ? formatNodeBrief(outerNode.brief, outerGoal) : undefined;
-  let cumulativeLocks: string[] = [], lastRoleFlatId: string | undefined;
+  const topo = resolveTopologicalWorkflowPhases(wf.phases);
+  // Pass 1: Pre-compute every phase's canonical exit node ID independent of declaration order
+  const exitAlias = new Map<string, string>();
+  const phaseKindById = new Map<string, string>();
+  for (const ph of topo.ordered) {
+    const id = flatId(ph.id), kind = ph.kind ?? "role";
+    phaseKindById.set(ph.id, kind);
+    exitAlias.set(ph.id, kind === "role" && ph.exitGate ? `${id}__gate` : id);
+  }
 
-  for (let i = 0; i < wf.phases.length; i++) {
-    const ph = wf.phases[i]!;
-    const rawDeps = ph.dependsOn ?? (i === 0 ? [] : [wf.phases[i - 1]!.id]);
-    for (const d of rawDeps) referencedByInner.add(d);
+  const phaseRoles = new Map<string, RoleSpec>(), lockedById: Record<string, string[]> = {}, nodes: FlowNodeSpec[] = [];
+  const locksAfter = new Map<string, string[]>();
+  const outerBriefText = outerNode.brief ? formatNodeBrief(outerNode.brief, outerGoal) : undefined;
+  let lastRoleFlatId: string | undefined;
+
+  // Pass 2: Emit nodes in topological order with pre-computed exitAlias wiring & ancestor locks
+  for (let i = 0; i < topo.ordered.length; i++) {
+    const ph = topo.ordered[i]!;
+    const rawDeps = topo.depsById.get(ph.id) ?? [];
     const deps = rawDeps.length > 0 ? rawDeps.map((d) => exitAlias.get(d) ?? flatId(d)) : [...outerNode.dependsOn];
+    const inheritedLocks = [...new Set(rawDeps.flatMap((d) => locksAfter.get(d) ?? []))];
     const id = flatId(ph.id), kind = ph.kind ?? "role";
 
     if (kind === "human") {
@@ -54,26 +65,28 @@ function expandSingleRoleNode(
           ...(ph.optionActions ? { optionActions: { ...ph.optionActions } } : {}),
         },
       });
-      exitAlias.set(ph.id, id);
+      locksAfter.set(ph.id, inheritedLocks);
       continue;
     }
     if (kind === "gate") {
+      const upstreamRoleDep = [...rawDeps].reverse().find((d) => phaseKindById.get(d) === "role");
+      const gateRepairTarget = upstreamRoleDep ? flatId(upstreamRoleDep) : lastRoleFlatId;
       nodes.push({
         id, title: ph.title ?? `Gate: ${ph.exitGate!.command}`, kind: "gate", dependsOn: deps, parentGroupId: outerNode.id,
-        ...(lastRoleFlatId ? { repairTargetNodeId: lastRoleFlatId } : {}), localRepairBudget: wf.maxRepairRounds ?? 3,
+        ...(gateRepairTarget ? { repairTargetNodeId: gateRepairTarget } : {}), localRepairBudget: wf.maxRepairRounds ?? 3,
         gate: {
           command: ph.exitGate!.command,
           ...(ph.exitGate!.timeoutSec ? { timeoutSec: ph.exitGate!.timeoutSec } : {}),
           ...(ph.exitGate!.expectExitCode !== undefined ? { expectExitCode: ph.exitGate!.expectExitCode } : {}),
           ...(ph.exitGate!.parseJsonMetricsPath ? { parseJsonMetricsPath: ph.exitGate!.parseJsonMetricsPath } : {}),
-          ...(lastRoleFlatId ? { repairTargetNodeId: lastRoleFlatId } : {}),
+          ...(gateRepairTarget ? { repairTargetNodeId: gateRepairTarget } : {}),
         },
       });
-      exitAlias.set(ph.id, id);
+      locksAfter.set(ph.id, inheritedLocks);
       continue;
     }
 
-    const isFinal = ph.id === finalRolePhaseId;
+    const isFinal = topo.terminalRolePhaseIds.has(ph.id);
     const mergedChecks = [
       ...new Set([
         ...(isFinal ? (baseRole.exit.requiredChecks ?? []) : []),
@@ -81,20 +94,35 @@ function expandSingleRoleNode(
         ...(isFinal ? (outerNode.requiredChecks ?? []) : []),
       ]),
     ];
-    const applied = applyPhasePermissions(scopedBase, ph, cumulativeLocks, isFinal);
+    const outerCov = isFinal && outerNode.expectedCoverage?.length
+      ? outerNode.expectedCoverage.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] }))
+      : undefined;
+    const outerContracts = isFinal && outerNode.evidenceContracts?.length
+      ? outerNode.evidenceContracts.map((c) => ({ ...c, ...(c.incompleteStatusValues ? { incompleteStatusValues: [...c.incompleteStatusValues] } : {}) }))
+      : undefined;
+    const applied = applyPhasePermissions(scopedBase, ph, inheritedLocks, isFinal);
     if (!applied.ok) throw new Error(`Node "${outerNode.id}": ${applied.reason}`);
-    cumulativeLocks = applied.nextCumulativeProtected;
-    lockedById[id] = [...cumulativeLocks];
-    const effPhaseRole: RoleSpec = mergedChecks.length > 0
-      ? { ...applied.role, exit: { ...applied.role.exit, requiredChecks: mergedChecks } }
+    const phaseLocks = applied.nextCumulativeProtected;
+    locksAfter.set(ph.id, phaseLocks);
+    lockedById[id] = [...phaseLocks];
+    const effPhaseRole: RoleSpec = mergedChecks.length > 0 || outerCov?.length || outerContracts?.length
+      ? {
+          ...applied.role,
+          exit: {
+            ...applied.role.exit,
+            ...(mergedChecks.length > 0 ? { requiredChecks: mergedChecks } : {}),
+            ...(outerCov?.length ? { expectedCoverage: [...(applied.role.exit.expectedCoverage ?? []), ...outerCov] } : {}),
+            ...(outerContracts?.length ? { evidenceContracts: [...(applied.role.exit.evidenceContracts ?? []), ...outerContracts] } : {}),
+          },
+        }
       : applied.role;
     phaseRoles.set(id, { ...effPhaseRole, id: `${baseRole.id}__${ph.id}`, name: ph.title ?? `${baseRole.name} · ${ph.id}` });
     lastRoleFlatId = id;
 
-    const lockHint = cumulativeLocks.length > 0 ? `Locked read-only paths (DO NOT modify): ${cumulativeLocks.join(", ")}` : undefined;
+    const lockHint = phaseLocks.length > 0 ? `Locked read-only paths (DO NOT modify): ${phaseLocks.join(", ")}` : undefined;
     const phaseBrief = [
       ...(outerBriefText ? [`[Task Assignment]\n${outerBriefText}`] : []),
-      `[Phase ${i + 1}/${wf.phases.length}: ${ph.id}${ph.title ? ` — ${ph.title}` : ""}]`,
+      `[Phase ${i + 1}/${topo.ordered.length}: ${ph.id}${ph.title ? ` — ${ph.title}` : ""}]`,
       ph.brief ?? `Complete phase "${ph.id}" toward goal: ${outerGoal}`,
       ...(lockHint ? [lockHint] : []),
     ].join("\n");
@@ -111,9 +139,11 @@ function expandSingleRoleNode(
       ...(outerNode.tools ? { tools: [...outerNode.tools] } : {}),
       ...(effTools ? { phaseTools: effTools } : {}),
       ...(effWritable ? { writableScope: effWritable } : {}),
-      ...(cumulativeLocks.length > 0 ? { lockedProtected: [...cumulativeLocks] } : {}),
+      ...(phaseLocks.length > 0 ? { lockedProtected: [...phaseLocks] } : {}),
       ...(ph.exitArtifacts?.length ? { requiredArtifacts: [...ph.exitArtifacts] } : {}),
       ...(mergedChecks.length > 0 ? { requiredChecks: mergedChecks } : {}),
+      ...(outerCov?.length ? { expectedCoverage: outerCov } : {}),
+      ...(outerContracts?.length ? { evidenceContracts: outerContracts } : {}),
       isWorkflowPhase: true, ...(isFinal ? { isFinalWorkflowPhase: true } : {}),
       ...(ph.maxAttempts !== undefined ? { maxAttempts: ph.maxAttempts } : outerNode.maxAttempts !== undefined ? { maxAttempts: outerNode.maxAttempts } : {}),
       ...(ph.fallbackModels ? { fallbackModels: [...ph.fallbackModels] } : outerNode.fallbackModels ? { fallbackModels: [...outerNode.fallbackModels] } : {}),
@@ -132,12 +162,11 @@ function expandSingleRoleNode(
           repairTargetNodeId: id,
         },
       });
-      exitAlias.set(ph.id, gateId);
-    } else exitAlias.set(ph.id, id);
+    }
   }
 
-  const terminalPhases = wf.phases.filter((p) => !referencedByInner.has(p.id));
-  const exitIds = (terminalPhases.length > 0 ? terminalPhases : [wf.phases.at(-1)!]).map((p) => exitAlias.get(p.id) ?? flatId(p.id));
+  const terminalPhases = topo.ordered.filter((p) => !topo.referencedByInner.has(p.id));
+  const exitIds = (terminalPhases.length > 0 ? terminalPhases : [topo.ordered.at(-1)!]).map((p) => exitAlias.get(p.id) ?? flatId(p.id));
   return { nodes, exitIds, repairEntryId: flatId(resolveWorkflowRepairEntry(wf)), lockedById, phaseRoles };
 }
 

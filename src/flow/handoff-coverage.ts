@@ -1,177 +1,19 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type {
-  ArtifactRecord, EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, ObservedToolCall,
-  VerificationCheckItem, VerificationScope, VerifiedFact,
+  EvidenceContractSpec, ExpectedCoverageSpec, ObservedToolCall, VerificationScope, VerifiedFact,
 } from "../core/types.ts";
 import { stripEvidenceSelectorAndNotes } from "./evidence.ts";
 
-const normScopeItem = (s: string): string => s.trim().toLowerCase().replace(/[\s:：,，;；]+/g, " ");
-const normCheckId = (s: string): string => s.trim().toLowerCase().replace(/\s+/g, " ");
+export {
+  aggregatePendingVerification,
+  buildInheritedCheckSeeds,
+  formatOpenCheckLabel,
+  type AggregatedVerificationLedger,
+  type LiveArtifactState,
+} from "./verification-ledger.ts";
+
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-export interface AggregatedVerificationLedger {
-  checked: string[];
-  pending: string[];
-  checks: VerificationCheckItem[];
-  openChecks: VerificationCheckItem[];
-  failedChecks: VerificationCheckItem[];
-  sourceArtifacts: ArtifactRecord[];
-}
-
-function formatOpenCheckLabel(item: VerificationCheckItem): string {
-  const base = item.label && item.label !== item.id ? `${item.id}: ${item.label}` : item.id;
-  const art = item.artifactPath ? ` [${item.artifactPath}${item.artifactSha256 ? `#${item.artifactSha256.slice(0, 8)}` : ""}]` : "";
-  const statusTag = item.status === "failed" ? " (failed)" : "";
-  const detail = item.detail ? ` — ${item.detail}` : "";
-  return `${base}${art}${statusTag}${detail}`;
-}
-
-export function aggregatePendingVerification(
-  envelopes: readonly (HandoffEnvelope | null | undefined)[],
-  options?: { inheritedChecks?: readonly VerificationCheckItem[] },
-): AggregatedVerificationLedger {
-  const checksById = new Map<string, VerificationCheckItem>();
-  const legacyCheckedMap = new Map<string, string>();
-  const legacyPendingMap = new Map<string, string>();
-  const deliverablesByPath = new Map<string, ArtifactRecord>();
-  const inspectedByPath = new Map<string, ArtifactRecord>();
-  const latestShaByPath = new Map<string, string>();
-
-  for (const seed of options?.inheritedChecks ?? []) {
-    const id = seed.id.trim();
-    if (!id) continue;
-    const key = normCheckId(id);
-    checksById.set(key, { ...seed, id });
-    if (seed.artifactPath && seed.artifactSha256) latestShaByPath.set(seed.artifactPath, seed.artifactSha256);
-  }
-
-  for (const env of envelopes) {
-    if (!env) continue;
-    for (const delPath of env.deletedFiles ?? []) {
-      deliverablesByPath.delete(delPath);
-      latestShaByPath.delete(delPath);
-    }
-    const updatedPathsThisStage = new Map<string, { prevSha?: string; nextSha: string }>();
-    for (const art of env.artifacts ?? []) {
-      const prevSha = latestShaByPath.get(art.path);
-      if (art.role !== "inspected") {
-        deliverablesByPath.set(art.path, art);
-        if (prevSha && prevSha !== art.sha256) updatedPathsThisStage.set(art.path, { prevSha, nextSha: art.sha256 });
-        latestShaByPath.set(art.path, art.sha256);
-      } else {
-        inspectedByPath.set(art.path, art);
-        if (!latestShaByPath.has(art.path)) latestShaByPath.set(art.path, art.sha256);
-      }
-    }
-
-    // Reopen previously passed checks bound to any artifact whose SHA-256 changed in this stage!
-    for (const [changedPath, { prevSha, nextSha }] of updatedPathsThisStage.entries()) {
-      for (const [k, item] of checksById.entries()) {
-        if (item.status === "passed" && item.artifactPath === changedPath && item.artifactSha256 && item.artifactSha256 !== nextSha) {
-          checksById.set(k, {
-            ...item,
-            status: "pending",
-            artifactSha256: nextSha,
-            detail: `stale: artifact updated (${prevSha?.slice(0, 8) ?? "?"} -> ${nextSha.slice(0, 8)})`,
-          });
-        }
-      }
-    }
-
-    const scope = env.verificationScope;
-    if (!scope) continue;
-
-    // 1) Structured version-bound checks (exact ID match ONLY; never substring!)
-    for (const rawCheck of scope.checks ?? []) {
-      const id = rawCheck.id.trim();
-      if (!id) continue;
-      const key = normCheckId(id);
-      const prev = checksById.get(key);
-      const artPath = rawCheck.artifactPath?.trim() || prev?.artifactPath;
-      const liveSha = artPath ? latestShaByPath.get(artPath) : undefined;
-      const effSha = rawCheck.artifactSha256?.trim() || liveSha || prev?.artifactSha256;
-      const isStalePass = Boolean(rawCheck.status === "passed" && artPath && liveSha && effSha && effSha !== liveSha);
-      const nextItem: VerificationCheckItem = {
-        id: prev?.id ?? id,
-        ...(rawCheck.label?.trim() ? { label: rawCheck.label.trim() } : prev?.label ? { label: prev.label } : {}),
-        status: isStalePass ? "pending" : rawCheck.status,
-        ...(artPath ? { artifactPath: artPath } : {}),
-        ...(effSha ? { artifactSha256: isStalePass ? liveSha : effSha } : {}),
-        ...(rawCheck.evidenceRef?.trim() ? { evidenceRef: rawCheck.evidenceRef.trim() } : {}),
-        ...(isStalePass
-          ? { detail: `stale: receipt sha ${effSha!.slice(0, 8)} != current ${liveSha!.slice(0, 8)}` }
-          : rawCheck.detail?.trim() ? { detail: rawCheck.detail.trim() } : {}),
-      };
-      checksById.set(key, nextItem);
-      // If a structured check explicitly passes by exact ID, also close any matching legacy pending key with the exact same ID.
-      if (nextItem.status === "passed") {
-        legacyPendingMap.delete(normScopeItem(id));
-        if (nextItem.label) legacyPendingMap.delete(normScopeItem(nextItem.label));
-      }
-    }
-
-    // 2) Legacy string verificationScope (exact normalized match ONLY — NO substring closing!)
-    for (const raw of scope.checked ?? []) {
-      const item = raw.trim();
-      if (!item) continue;
-      const key = normScopeItem(item);
-      if (!legacyCheckedMap.has(key)) legacyCheckedMap.set(key, item);
-      legacyPendingMap.delete(key);
-      const exactCheck = checksById.get(normCheckId(item));
-      if (exactCheck && exactCheck.status === "pending") {
-        checksById.set(normCheckId(item), { ...exactCheck, status: "passed", detail: undefined });
-      }
-    }
-    for (const raw of [...(scope.unchecked ?? []), ...(scope.environmentGaps ?? [])]) {
-      const item = raw.trim();
-      if (!item) continue;
-      const key = normScopeItem(item);
-      if (!checksById.has(normCheckId(item)) && !legacyPendingMap.has(key)) legacyPendingMap.set(key, item);
-    }
-  }
-
-  const allChecks = [...checksById.values()];
-  const openChecks = allChecks.filter((c) => c.status !== "passed");
-  const failedChecks = allChecks.filter((c) => c.status === "failed");
-  const checkedList = [
-    ...allChecks.filter((c) => c.status === "passed").map((c) => (c.label && c.label !== c.id ? `${c.id}: ${c.label}` : c.id)),
-    ...legacyCheckedMap.values(),
-  ];
-  const pendingList = [
-    ...openChecks.map(formatOpenCheckLabel),
-    ...legacyPendingMap.values(),
-  ];
-  const mergedDeliverables = [...deliverablesByPath.values()].sort((a, b) => a.path.localeCompare(b.path));
-  const mergedInspected = [...inspectedByPath.values()].sort((a, b) => a.path.localeCompare(b.path));
-  return {
-    checked: [...new Set(checkedList)],
-    pending: [...new Set(pendingList)],
-    checks: allChecks,
-    openChecks,
-    failedChecks,
-    sourceArtifacts: mergedDeliverables.length > 0 ? mergedDeliverables : mergedInspected,
-  };
-}
-
-export function buildInheritedCheckSeeds(ledger: AggregatedVerificationLedger): VerificationCheckItem[] {
-  const byId = new Map<string, VerificationCheckItem>();
-  const defaultArt = ledger.sourceArtifacts.length === 1 ? ledger.sourceArtifacts[0] : undefined;
-  for (const c of ledger.openChecks) byId.set(normCheckId(c.id), { ...c });
-  for (const label of ledger.pending) {
-    const alreadyCovered = ledger.openChecks.some((c) => formatOpenCheckLabel(c) === label);
-    if (alreadyCovered) continue;
-    const key = normCheckId(label);
-    if (!byId.has(key)) {
-      byId.set(key, {
-        id: label,
-        status: "pending",
-        ...(defaultArt ? { artifactPath: defaultArt.path, artifactSha256: defaultArt.sha256 } : {}),
-      });
-    }
-  }
-  return [...byId.values()];
-}
 
 function readJsonAtPath(absPath: string): unknown {
   if (!existsSync(absPath)) return undefined;

@@ -3,9 +3,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
-  BOARD_SCHEMA_INDEX, BOARD_SCHEMA_TABLE, findFlowLeaseRow, GRAPH_COLUMN_MIGRATIONS,
-  listActiveLeasesQuery, listBoardEventsQuery, releaseScopedLeaseQuery, runAcquireScopedLeaseTx,
-  runAppendBoardEventTx, runReclaimDeadCheckpointTx,
+  BOARD_SCHEMA_INDEX, BOARD_SCHEMA_TABLE, findFlowCheckpointByMandateQuery, findFlowLeaseRow,
+  GRAPH_COLUMN_MIGRATIONS, listActiveLeasesQuery, listBoardEventsQuery, listOpenActionableCheckpointsQuery,
+  listUndeliveredSettlementsQuery, markFlowSettlementDeliveredTx, markSourceFlowPendingClosedTx,
+  recordFlowSettlementOutboxTx, releaseScopedLeaseQuery, runAcquireScopedLeaseTx, runAppendBoardEventTx,
+  runCompleteMandateTx, runEvictArchivedFlowsTx, runReclaimDeadCheckpointTx, runReleaseFlowOwnershipTx,
+  runTransitionJobStatusTx, runUpdateFlowGoalTx, type UndeliveredSettlementRecord,
 } from "./store-board.ts";
 import {
   type ArtifactRow, captureProcessStartToken, type EpistemicRow, type HandoffRow, hasCol, hasTable,
@@ -22,7 +25,7 @@ import type {
 
 export {
   captureProcessStartToken, isProcessAliveWithToken, LeaseLostError, type MandateScope,
-  ProjectBusyError, type ProjectFlowLease, type SaveFlowCheckpointOptions,
+  ProjectBusyError, type ProjectFlowLease, type SaveFlowCheckpointOptions, type UndeliveredSettlementRecord,
 };
 export type { PersistedFlowCheckpoint } from "./types.ts";
 
@@ -95,16 +98,9 @@ export class EnhanceStore {
     return db.transaction(() => runUpsertMandateTx(db, input, nowIso(), randomUUID)).immediate();
   }
 
-  completeMandate(id: string): Mandate | null {
+  completeMandate(id: string, expectedRev?: number): Mandate | null {
     const db = this.writeConn(false);
-    if (!db) return null;
-    return db.transaction(() => {
-      const existing = db.query("SELECT * FROM mandates WHERE id = ?").get(id) as MandateRow | null;
-      if (!existing) return null;
-      const ts = nowIso();
-      db.query("UPDATE mandates SET status = 'completed', updated_at = ? WHERE id = ?").run(ts, id);
-      return toMandate({ ...existing, status: "completed", updated_at: ts });
-    }).immediate();
+    return db ? db.transaction(() => runCompleteMandateTx(db, id, nowIso(), expectedRev)).immediate() : null;
   }
 
   getActiveMandate(scope?: MandateScope): Mandate | null {
@@ -204,16 +200,7 @@ export class EnhanceStore {
 
   transitionJobStatus(jobId: string, expectedStatuses: readonly JobStatus[], patch: { status: JobStatus; exitCode?: number | null; endedAt?: string | null }): BackgroundJob | null {
     const db = this.writeConn(false);
-    if (!db) return null;
-    return db.transaction(() => {
-      const row = db.query("SELECT * FROM jobs WHERE job_id = ?").get(jobId) as JobRow | null;
-      if (!row) return null;
-      if (!expectedStatuses.includes(row.status)) return toJob(row);
-      const nextExit = patch.exitCode === undefined ? row.exit_code : patch.exitCode;
-      const nextEnded = patch.endedAt === undefined ? row.ended_at : patch.endedAt;
-      db.query("UPDATE jobs SET status = ?, exit_code = ?, ended_at = ? WHERE job_id = ?").run(patch.status, nextExit, nextEnded, jobId);
-      return toJob({ ...row, status: patch.status, exit_code: nextExit, ended_at: nextEnded });
-    }).immediate();
+    return db ? db.transaction(() => runTransitionJobStatusTx(db, jobId, expectedStatuses, patch)).immediate() : null;
   }
 
   getJob(jobId: string): BackgroundJob | null {
@@ -333,11 +320,12 @@ export class EnhanceStore {
       const steersJson = cp.userSteers !== undefined || mergedSteers.length > 0 ? JSON.stringify(mergedSteers) : null;
 
       db.query(
-        "INSERT INTO flow_runs (flow_id, mandate_id, goal, cwd, role_chain, status, current_index, repair_round, last_handoff_id, max_repair_rounds, snapshot_json, owner_pid, owner_start_token, lease_token, state_version, next_stage_seq, last_rejection_sig, user_steers, graph_spec_json, machine_state_json, lease_mode, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(flow_id) DO UPDATE SET mandate_id=excluded.mandate_id, goal=excluded.goal, cwd=excluded.cwd, role_chain=excluded.role_chain, status=excluded.status, current_index=excluded.current_index, repair_round=excluded.repair_round, last_handoff_id=excluded.last_handoff_id, max_repair_rounds=excluded.max_repair_rounds, snapshot_json=excluded.snapshot_json, owner_pid=excluded.owner_pid, owner_start_token=excluded.owner_start_token, lease_token=excluded.lease_token, state_version=excluded.state_version, next_stage_seq=excluded.next_stage_seq, last_rejection_sig=excluded.last_rejection_sig, user_steers=excluded.user_steers, graph_spec_json=COALESCE(excluded.graph_spec_json, flow_runs.graph_spec_json), machine_state_json=COALESCE(excluded.machine_state_json, flow_runs.machine_state_json), lease_mode=COALESCE(excluded.lease_mode, flow_runs.lease_mode), updated_at=excluded.updated_at",
+        "INSERT INTO flow_runs (flow_id, mandate_id, goal, cwd, role_chain, status, current_index, repair_round, last_handoff_id, max_repair_rounds, snapshot_json, owner_pid, owner_start_token, lease_token, state_version, next_stage_seq, last_rejection_sig, user_steers, graph_spec_json, machine_state_json, lease_mode, has_pending_verification, verified_source_flow_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(flow_id) DO UPDATE SET mandate_id=excluded.mandate_id, goal=excluded.goal, cwd=excluded.cwd, role_chain=excluded.role_chain, status=excluded.status, current_index=excluded.current_index, repair_round=excluded.repair_round, last_handoff_id=excluded.last_handoff_id, max_repair_rounds=excluded.max_repair_rounds, snapshot_json=excluded.snapshot_json, owner_pid=excluded.owner_pid, owner_start_token=excluded.owner_start_token, lease_token=excluded.lease_token, state_version=excluded.state_version, next_stage_seq=excluded.next_stage_seq, last_rejection_sig=excluded.last_rejection_sig, user_steers=excluded.user_steers, graph_spec_json=COALESCE(excluded.graph_spec_json, flow_runs.graph_spec_json), machine_state_json=COALESCE(excluded.machine_state_json, flow_runs.machine_state_json), lease_mode=COALESCE(excluded.lease_mode, flow_runs.lease_mode), has_pending_verification=excluded.has_pending_verification, verified_source_flow_id=COALESCE(excluded.verified_source_flow_id, flow_runs.verified_source_flow_id), updated_at=excluded.updated_at",
       ).run(
         cp.flowId, cp.mandateId, cp.goal, cp.cwd ?? null, JSON.stringify(cp.roleChain), cp.status, cp.currentIndex, cp.repairRound,
         cp.lastHandoffId, cp.maxRepairRounds, nextSnap, cp.ownerPid ?? null, cp.ownerStartToken ?? null, savedLeaseTok, nextVer,
-        cp.nextStageSeq ?? null, cp.lastRejectionSig ?? null, steersJson, cp.graphSpecJson ?? null, cp.machineStateJson ?? null, cp.leaseMode ?? null, cp.updatedAt,
+        cp.nextStageSeq ?? null, cp.lastRejectionSig ?? null, steersJson, cp.graphSpecJson ?? null, cp.machineStateJson ?? null,
+        cp.leaseMode ?? null, cp.hasPendingVerification ? 1 : 0, cp.verifiedSourceFlowId ?? null, cp.updatedAt,
       );
 
       for (const s of cp.userSteers ?? []) {
@@ -346,13 +334,16 @@ export class EnhanceStore {
           .run(sid, cp.flowId, s.text, s.targetRole ?? null, s.createdAt, s.consumedAt ?? null, s.consumedByStage ?? null);
       }
 
+      if (cp.status === "completed" && cp.verifiedSourceFlowId) {
+        markSourceFlowPendingClosedTx(db, cp.verifiedSourceFlowId);
+      }
       if (cp.status !== "running" && activeLease && activeLease.flow_id === cp.flowId) {
         const canRelease = hasExplicitToken ? activeLease.lease_token === callerToken : activeLease.owner_pid === process.pid;
         if (canRelease) releaseScopedLeaseQuery(db, cp.flowId, hasExplicitToken ? callerToken : undefined);
       }
-      db.query("DELETE FROM flow_runs WHERE status != 'running' AND flow_id NOT IN (SELECT flow_id FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?)").run(MAX_ARCHIVED_FLOW_RUNS);
-      const row = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(cp.flowId) as Record<string, unknown>;
-      return toFlowCheckpoint(row, listFlowSteersQuery(db, cp.flowId));
+      runEvictArchivedFlowsTx(db, cp.flowId, MAX_ARCHIVED_FLOW_RUNS);
+      const row = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(cp.flowId) as Record<string, unknown> | null;
+      return row ? toFlowCheckpoint(row, listFlowSteersQuery(db, cp.flowId)) : cp;
     }).immediate();
   }
 
@@ -398,22 +389,27 @@ export class EnhanceStore {
   releaseFlowOwnership(flowId?: string | null, ownerPid?: number, expectedLeaseToken?: string | null): void {
     if (this.closed) return;
     const db = this.writeConn(false);
-    if (!db) return;
-    db.transaction(() => {
-      if (flowId) {
-        if (expectedLeaseToken !== undefined) {
-          db.query("UPDATE flow_runs SET owner_pid = NULL, owner_start_token = NULL, lease_token = NULL WHERE flow_id = ? AND status = 'running' AND lease_token IS ?").run(flowId, expectedLeaseToken);
-          if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow' AND flow_id = ? AND lease_token IS ?").run(flowId, expectedLeaseToken);
-        } else {
-          db.query("UPDATE flow_runs SET owner_pid = NULL, owner_start_token = NULL, lease_token = NULL WHERE flow_id = ? AND status = 'running'").run(flowId);
-          if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow' AND flow_id = ?").run(flowId);
-        }
-      } else if (ownerPid !== undefined) {
-        db.query("UPDATE flow_runs SET owner_pid = NULL, owner_start_token = NULL, lease_token = NULL WHERE owner_pid = ? AND status = 'running'").run(ownerPid);
-        if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow' AND owner_pid = ?").run(ownerPid);
-      }
-    }).immediate();
+    if (db) db.transaction(() => runReleaseFlowOwnershipTx(db, flowId, ownerPid, expectedLeaseToken)).immediate();
   }
+  findFlowCheckpointByMandate(mandateId: string): PersistedFlowCheckpoint | null {
+    const db = this.readConn();
+    return db ? findFlowCheckpointByMandateQuery(db, mandateId) : null;
+  }
+  updateFlowRunGoal(flowId: string, nextGoal: string): PersistedFlowCheckpoint | null {
+    if (this.closed) return null;
+    const db = this.writeConn(false);
+    return db ? db.transaction(() => runUpdateFlowGoalTx(db, flowId, nextGoal, nowIso())).immediate() : null;
+  }
+  listOpenActionableCheckpoints(): PersistedFlowCheckpoint[] { const db = this.readConn(); return db ? listOpenActionableCheckpointsQuery(db) : []; }
+  recordFlowSettlementOutbox(flowId: string, settlementKey: string, report: string, originSessionId?: string | null): void {
+    const db = !this.closed ? this.writeConn(false) : null;
+    if (db) db.transaction(() => recordFlowSettlementOutboxTx(db, flowId, settlementKey, report, originSessionId)).immediate();
+  }
+  markFlowSettlementDelivered(flowId: string, settlementKey: string): void {
+    const db = !this.closed ? this.writeConn(false) : null;
+    if (db) db.transaction(() => markFlowSettlementDeliveredTx(db, flowId, settlementKey)).immediate();
+  }
+  listUndeliveredSettlements(sessionId?: string | null): UndeliveredSettlementRecord[] { const db = this.readConn(); return db ? listUndeliveredSettlementsQuery(db, sessionId) : []; }
 
   getFlowCheckpoint(flowId: string): PersistedFlowCheckpoint | null {
     const db = this.readConn();

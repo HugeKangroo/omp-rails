@@ -33,7 +33,11 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
   registerRoomMessageRenderer(pi);
 
   const onSessionLifecycle = async (_ev: any, ctx: any): Promise<void> => {
-    try { await hub.getWorkspace(ctx).syncSessionLifecycle(ctx); } catch {}
+    try {
+      const ws = hub.getWorkspace(ctx);
+      await ws.syncSessionLifecycle(ctx);
+      hub.replayUndeliveredSettlements(ctx, ws);
+    } catch {}
   };
   for (const lifecycleEvent of ["session_start", "session_switch", "session_branch", "session_tree"] as const) {
     pi.on(lifecycleEvent, onSessionLifecycle);

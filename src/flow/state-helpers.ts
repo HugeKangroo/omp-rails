@@ -1,8 +1,11 @@
 import type { EnhanceStore, PersistedFlowCheckpoint } from "../core/store.ts";
 import { markMachineStateInterrupted } from "../core/store-schema.ts";
-import type { FlowGraphSnapshot, FlowMachineState, FlowRoomStatus, FlowStageTrace, FlowUserSteer, RoomEntry } from "../core/types.ts";
+import type {
+  FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowStageTrace, FlowUserSteer, RoomEntry,
+} from "../core/types.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
 import type { ActiveStageControls, FlowRoomSnapshot, StageTurnSummaryLike } from "./state.ts";
+import { aggregatePendingVerification } from "./verification-ledger.ts";
 
 const MAX_ASSISTANT_TEXT_CHARS = 16_384;
 const DIRECTED_STEER_RE = /^(?:\[@([a-zA-Z0-9][a-zA-Z0-9_-]*)\]|@([a-zA-Z0-9][a-zA-Z0-9_-]*))\s+([\s\S]+)$/;
@@ -273,4 +276,56 @@ export function mapFlowRunStatusToRoomStatus(status: string): FlowRoomStatus {
   if (status === "violation") return "violation";
   if (status === "blocked" || status === "rejected_max_rounds" || status === "stagnated") return "blocked";
   return "failed";
+}
+
+export function updateJsonGoalField(rawJson: string | null, nextGoal: string, nestedSpec = false): string | null {
+  if (!rawJson) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return rawJson;
+    if (nestedSpec) {
+      const spec = parsed.spec && typeof parsed.spec === "object" ? (parsed.spec as Record<string, unknown>) : null;
+      return spec ? JSON.stringify({ ...parsed, spec: { ...spec, goal: nextGoal } }) : rawJson;
+    }
+    return JSON.stringify({ ...parsed, goal: nextGoal });
+  } catch {
+    return rawJson;
+  }
+}
+
+export function acquireFlowRoomLease(
+  store: EnhanceStore | undefined,
+  flowId: string,
+  leaseMode: FlowLeaseMode,
+  selfStartToken: string | null,
+): { leaseToken: string | null; stateVersion: number } {
+  if (!store || store.isClosed()) return { leaseToken: null, stateVersion: 0 };
+  const acq = leaseMode === "write_main"
+    ? store.acquireProjectFlowLease(flowId, process.pid, selfStartToken)
+    : store.acquireScopedFlowLease(flowId, leaseMode, process.pid, selfStartToken);
+  return { leaseToken: acq.leaseToken, stateVersion: acq.stateVersion };
+}
+
+export function buildPersistedFlowCheckpoint(
+  snap: FlowRoomSnapshot,
+  meta: {
+    lastHandoffId: string | null; maxRepairRounds: number; ownerPid: number | null; ownerStartToken: string | null;
+    leaseToken: string | null; stateVersion: number; nextStageSeq: number; lastRejectionSig: string | null;
+    graphSpecJson: string | null; machineStateJson: string | null; leaseMode: FlowLeaseMode; updatedAt: string;
+  },
+): PersistedFlowCheckpoint {
+  const hasPendingVerification = snap.status === "completed"
+    && aggregatePendingVerification(snap.stages.map((s) => s.envelope), { inheritedChecks: snap.inheritedVerificationChecks }).pending.length > 0;
+  return {
+    flowId: snap.flowId!, mandateId: snap.mandateId!, goal: snap.goal, ...(snap.cwd ? { cwd: snap.cwd } : {}),
+    roleChain: snap.roleChain, status: snap.status, currentIndex: snap.currentIndex ?? 0, repairRound: snap.repairRound ?? 0,
+    lastHandoffId: meta.lastHandoffId, maxRepairRounds: meta.maxRepairRounds, snapshotJson: serializeFlowSnapshotJson(snap),
+    ownerPid: meta.ownerPid, ownerStartToken: meta.ownerStartToken, leaseToken: meta.leaseToken, stateVersion: meta.stateVersion,
+    nextStageSeq: meta.nextStageSeq, lastRejectionSig: meta.lastRejectionSig, userSteers: snap.userSteers,
+    ...(meta.graphSpecJson ? { graphSpecJson: meta.graphSpecJson } : {}),
+    ...(meta.machineStateJson ? { machineStateJson: meta.machineStateJson } : {}),
+    leaseMode: meta.leaseMode, hasPendingVerification,
+    ...(snap.verifiedSourceFlowId ? { verifiedSourceFlowId: snap.verifiedSourceFlowId } : {}),
+    updatedAt: meta.updatedAt,
+  };
 }

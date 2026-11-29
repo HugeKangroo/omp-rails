@@ -1,20 +1,24 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import type { FlowBoardEntry, FlowBoardKind, FlowLeaseMode } from "./graph-types.ts";
-import type { PersistedFlowCheckpoint } from "./types.ts";
+import type { BackgroundJob, JobStatus, Mandate, PersistedFlowCheckpoint } from "./types.ts";
 import {
   hasTable,
   inferStoreCwd,
   isProcessAliveWithToken,
+  type JobRow,
   type LeaseRow,
   listFlowSteersQuery,
+  type MandateRow,
   mutateMachineStateForInterrupt,
   mutateSnapshotForInterrupt,
   ProjectBusyError,
   type ProjectFlowLease,
   safeParseObject,
   toFlowCheckpoint,
+  toJob,
   toLease,
+  toMandate,
 } from "./store-schema.ts";
 
 export interface BoardEventRow {
@@ -41,6 +45,12 @@ export const GRAPH_COLUMN_MIGRATIONS: ReadonlyArray<[table: string, column: stri
   ["flow_runs", "graph_spec_json", "TEXT"],
   ["flow_runs", "machine_state_json", "TEXT"],
   ["flow_runs", "lease_mode", "TEXT"],
+  ["flow_runs", "has_pending_verification", "INTEGER"],
+  ["flow_runs", "verified_source_flow_id", "TEXT"],
+  ["flow_runs", "settled_event_key", "TEXT"],
+  ["flow_runs", "delivered_event_key", "TEXT"],
+  ["flow_runs", "settled_report_text", "TEXT"],
+  ["flow_runs", "origin_session_id", "TEXT"],
 ];
 
 export function toFlowBoardEntry(row: BoardEventRow): FlowBoardEntry {
@@ -196,4 +206,140 @@ export function runReclaimDeadCheckpointTx(db: Database, flowId: string, ts: str
   if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE flow_id = ?").run(flowId);
   const updated = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown>;
   return toFlowCheckpoint(updated, listFlowSteersQuery(db, flowId));
+}
+
+export function runReleaseFlowOwnershipTx(
+  db: Database,
+  flowId?: string | null,
+  ownerPid?: number,
+  expectedLeaseToken?: string | null,
+): void {
+  if (flowId) {
+    if (expectedLeaseToken !== undefined) {
+      db.query("UPDATE flow_runs SET owner_pid = NULL, owner_start_token = NULL, lease_token = NULL WHERE flow_id = ? AND status = 'running' AND lease_token IS ?").run(flowId, expectedLeaseToken);
+      if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow' AND flow_id = ? AND lease_token IS ?").run(flowId, expectedLeaseToken);
+    } else {
+      db.query("UPDATE flow_runs SET owner_pid = NULL, owner_start_token = NULL, lease_token = NULL WHERE flow_id = ? AND status = 'running'").run(flowId);
+      if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow' AND flow_id = ?").run(flowId);
+    }
+  } else if (ownerPid !== undefined) {
+    db.query("UPDATE flow_runs SET owner_pid = NULL, owner_start_token = NULL, lease_token = NULL WHERE owner_pid = ? AND status = 'running'").run(ownerPid);
+    if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow' AND owner_pid = ?").run(ownerPid);
+  }
+}
+
+export function findFlowCheckpointByMandateQuery(db: Database, mandateId: string): PersistedFlowCheckpoint | null {
+  if (!hasTable(db, "flow_runs")) return null;
+  const row = db.query("SELECT * FROM flow_runs WHERE mandate_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1").get(mandateId) as Record<string, unknown> | null;
+  return row ? toFlowCheckpoint(row, listFlowSteersQuery(db, String(row.flow_id))) : null;
+}
+
+export function runUpdateFlowGoalTx(db: Database, flowId: string, nextGoal: string, ts: string): PersistedFlowCheckpoint | null {
+  if (!hasTable(db, "flow_runs")) return null;
+  const row = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown> | null;
+  if (!row) return null;
+  const snapObj = safeParseObject<Record<string, unknown>>(String(row.snapshot_json ?? "{}")) ?? {};
+  const nextSnap = JSON.stringify({ ...snapObj, goal: nextGoal });
+  let nextSpecJson: string | null = row.graph_spec_json != null ? String(row.graph_spec_json) : null;
+  if (nextSpecJson) {
+    const parsedSpec = safeParseObject<Record<string, unknown>>(nextSpecJson);
+    if (parsedSpec) nextSpecJson = JSON.stringify({ ...parsedSpec, goal: nextGoal });
+  }
+  let nextMachineJson: string | null = row.machine_state_json != null ? String(row.machine_state_json) : null;
+  if (nextMachineJson) {
+    const parsedMachine = safeParseObject<Record<string, unknown>>(nextMachineJson);
+    const spec = parsedMachine?.spec && typeof parsedMachine.spec === "object" ? (parsedMachine.spec as Record<string, unknown>) : null;
+    if (parsedMachine && spec) nextMachineJson = JSON.stringify({ ...parsedMachine, spec: { ...spec, goal: nextGoal } });
+  }
+  db.query("UPDATE flow_runs SET goal = ?, snapshot_json = ?, graph_spec_json = ?, machine_state_json = ?, updated_at = ? WHERE flow_id = ?")
+    .run(nextGoal, nextSnap, nextSpecJson, nextMachineJson, ts, flowId);
+  const updated = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown>;
+  return toFlowCheckpoint(updated, listFlowSteersQuery(db, flowId));
+}
+
+export function markSourceFlowPendingClosedTx(db: Database, sourceFlowId: string): void {
+  if (!hasTable(db, "flow_runs")) return;
+  const visited = new Set<string>();
+  let cur: string | null = sourceFlowId;
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    const row = db.query("SELECT verified_source_flow_id FROM flow_runs WHERE flow_id = ?").get(cur) as { verified_source_flow_id: string | null } | null;
+    db.query("UPDATE flow_runs SET has_pending_verification = 0 WHERE flow_id = ?").run(cur);
+    cur = row?.verified_source_flow_id ?? null;
+  }
+}
+
+export interface UndeliveredSettlementRecord {
+  flowId: string;
+  settlementKey: string;
+  report: string;
+  originSessionId: string | null;
+  updatedAt: string;
+}
+
+export function listOpenActionableCheckpointsQuery(db: Database): PersistedFlowCheckpoint[] {
+  if (!hasTable(db, "flow_runs")) return [];
+  const rows = db.query(
+    "SELECT * FROM flow_runs WHERE status IN ('running', 'waiting_input', 'interrupted') OR (status = 'completed' AND (has_pending_verification = 1 OR (has_pending_verification IS NULL AND snapshot_json LIKE '%\"verificationScope\"%'))) OR (settled_event_key IS NOT NULL AND (delivered_event_key IS NULL OR delivered_event_key != settled_event_key)) ORDER BY updated_at DESC, rowid DESC",
+  ).all() as Array<Record<string, unknown>>;
+  return rows.map((r) => toFlowCheckpoint(r, listFlowSteersQuery(db, String(r.flow_id))));
+}
+
+export function recordFlowSettlementOutboxTx(
+  db: Database, flowId: string, settlementKey: string, report: string, originSessionId?: string | null,
+): void {
+  if (!hasTable(db, "flow_runs")) return;
+  db.query(
+    "UPDATE flow_runs SET settled_event_key = ?, settled_report_text = ?, origin_session_id = COALESCE(?, origin_session_id) WHERE flow_id = ?",
+  ).run(settlementKey, report, originSessionId ?? null, flowId);
+}
+
+export function markFlowSettlementDeliveredTx(db: Database, flowId: string, settlementKey: string): void {
+  if (!hasTable(db, "flow_runs")) return;
+  db.query(
+    "UPDATE flow_runs SET delivered_event_key = ? WHERE flow_id = ? AND (settled_event_key IS NULL OR settled_event_key = ?)",
+  ).run(settlementKey, flowId, settlementKey);
+}
+
+export function listUndeliveredSettlementsQuery(db: Database, sessionId?: string | null): UndeliveredSettlementRecord[] {
+  if (!hasTable(db, "flow_runs")) return [];
+  const rows = db.query(
+    "SELECT flow_id, settled_event_key, settled_report_text, origin_session_id, updated_at FROM flow_runs WHERE settled_event_key IS NOT NULL AND settled_report_text IS NOT NULL AND (delivered_event_key IS NULL OR delivered_event_key != settled_event_key) AND (? IS NULL OR origin_session_id IS NULL OR origin_session_id = 'default' OR origin_session_id = ?) ORDER BY updated_at ASC, rowid ASC",
+  ).all(sessionId ?? null, sessionId ?? null) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    flowId: String(r.flow_id),
+    settlementKey: String(r.settled_event_key),
+    report: String(r.settled_report_text),
+    originSessionId: r.origin_session_id != null ? String(r.origin_session_id) : null,
+    updatedAt: String(r.updated_at),
+  }));
+}
+
+export function runEvictArchivedFlowsTx(db: Database, keepFlowId: string, maxArchived: number): void {
+  db.query(
+    "DELETE FROM flow_runs WHERE flow_id != ? AND status NOT IN ('running', 'waiting_input', 'interrupted') AND COALESCE(has_pending_verification, 0) = 0 AND (settled_event_key IS NULL OR delivered_event_key = settled_event_key) AND flow_id NOT IN (SELECT flow_id FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?)",
+  ).run(keepFlowId, maxArchived);
+}
+
+export function runCompleteMandateTx(db: Database, id: string, ts: string, expectedRev?: number): Mandate | null {
+  const existing = db.query("SELECT * FROM mandates WHERE id = ?").get(id) as MandateRow | null;
+  if (!existing) return null;
+  if (expectedRev !== undefined && existing.rev > expectedRev) return null;
+  db.query("UPDATE mandates SET status = 'completed', updated_at = ? WHERE id = ?").run(ts, id);
+  return toMandate({ ...existing, status: "completed", updated_at: ts });
+}
+
+export function runTransitionJobStatusTx(
+  db: Database,
+  jobId: string,
+  expectedStatuses: readonly JobStatus[],
+  patch: { status: JobStatus; exitCode?: number | null; endedAt?: string | null },
+): BackgroundJob | null {
+  const row = db.query("SELECT * FROM jobs WHERE job_id = ?").get(jobId) as JobRow | null;
+  if (!row) return null;
+  if (!expectedStatuses.includes(row.status)) return toJob(row);
+  const nextExit = patch.exitCode === undefined ? row.exit_code : patch.exitCode;
+  const nextEnded = patch.endedAt === undefined ? row.ended_at : patch.endedAt;
+  db.query("UPDATE jobs SET status = ?, exit_code = ?, ended_at = ? WHERE job_id = ?").run(patch.status, nextExit, nextEnded, jobId);
+  return toJob({ ...row, status: patch.status, exit_code: nextExit, ended_at: nextEnded });
 }

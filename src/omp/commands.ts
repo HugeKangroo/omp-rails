@@ -58,7 +58,8 @@ function renderMultiProjectFlowStatus(hub: WorkspaceHub, primaryWs: ManagedWorks
     lines.push(`• ${s.cwd}${s.goal ? ` · ${s.goal}` : ""}｜${nextActionHint(s)}`);
     lines.push(`  状态: ${statusLabel}${s.resumable ? " (可续跑)" : ""}${s.remoteOwnerPid ? ` [另一窗口 pid=${s.remoteOwnerPid}]` : ""} · Flow: ${s.flowId ?? "无"} · 专员链: ${chain}${stageInfo}${s.updatedAt ? ` · 更新: ${s.updatedAt}` : ""}`);
     if (s.pendingVerification?.length) {
-      lines.push(`  待验证项: ${s.pendingVerification.join("；")}（环境就绪后可在 /coord 说“继续验这个资产”发起关联复核）`);
+      const followTag = s.pendingFollowUp ? "[待跟进验收] " : "";
+      lines.push(`  ${followTag}待验证项: ${s.pendingVerification.join("；")}（环境就绪后可在 /coord 说“继续验这个资产”发起关联复核）`);
     }
     if (s.mergedRef) lines.push(`  交付引用: ${s.mergedRef}${s.mergedCommitSha ? ` (${s.mergedCommitSha.slice(0, 12)})` : ""}`);
     if (s.reason) lines.push(`  说明: ${s.reason}`);

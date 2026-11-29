@@ -18,7 +18,9 @@ import type {
   Mandate,
   RoleSpec,
 } from "../core/types.ts";
-import { appendBoardEntrySafe, formatNodeBrief, renderBoardContextForNode } from "./board.ts";
+import {
+  appendBoardEntrySafe, buildStaleMandateNodeEvent, finalizeMandateOrBlockState, renderBoardContextForNode, resolveLiveNodeBrief,
+} from "./board.ts";
 import {
   applyLivePatchOnState,
   resolveUpstreamHandoff,
@@ -68,6 +70,13 @@ export async function executeFlowGraph(
   if (!state.roleSnapshots) state.roleSnapshots = snapshotReferencedRoles(state.spec, input.roles);
   const roleOf = (roleId: string): RoleSpec | undefined => state.roleSnapshots?.[roleId] ?? input.roles.get(roleId);
   const isRo = (roleId: string): boolean => isRoleReadOnly(roleOf(roleId));
+  const initialMandateRev = input.mandate.rev, initialGoal = input.mandate.goal;
+  const resolveLiveMandate = (): Mandate => {
+    const latest = !input.store.isClosed() ? input.store.getMandate(input.mandate.id) : null;
+    const eff = latest && latest.rev >= input.mandate.rev ? latest : input.mandate;
+    if (eff.goal !== state.spec.goal) { state.spec = { ...state.spec, goal: eff.goal }; input.observer?.onMandateSynced?.(eff.goal); }
+    return eff;
+  };
 
   const queue: FlowEvent[] = [];
   const inFlight = new Map<string, Promise<void>>();
@@ -122,9 +131,10 @@ export async function executeFlowGraph(
       pushEvent({ type: "NODE_VIOLATION", nodeId: cmd.nodeId, violations: spec.writableScope ?? [], reason: narrowed.reason });
       return;
     }
+    const currentMandate = resolveLiveMandate();
     const effRole = spec.isWorkflowPhase ? { ...narrowed.role, id: `${baseRole.id}__${spec.id.split("__").slice(1).join("__") || spec.id}` } : narrowed.role;
     const boardContext = renderBoardContextForNode({ store: input.store, flowId: input.flowId, nodeSpec: spec });
-    const nodeBrief = spec.brief ? formatNodeBrief(spec.brief, input.mandate.goal) : undefined;
+    const nodeBrief = resolveLiveNodeBrief(spec.brief, currentMandate, initialMandateRev, initialGoal);
     const toTarget = state.spec.nodes.find((n) => n.dependsOn.includes(spec.id))?.id ?? "user";
     const keepWarm = Boolean(state.spec.policies.enableSessionReuse && spec.sessionMode !== "fresh");
     const sessionSlotId = cmd.sessionGroup ?? spec.sessionGroup ?? cmd.nodeId;
@@ -133,7 +143,7 @@ export async function executeFlowGraph(
     );
 
     const runStepInCwd = async (stepCwd: string) => executeRoleStep({
-      cwd: stepCwd, store: input.store, role: effRole, mandate: input.mandate, upstreamHandoff, userSteers: input.userSteers, toTarget,
+      cwd: stepCwd, store: input.store, role: effRole, mandate: currentMandate, upstreamHandoff, userSteers: input.userSteers, toTarget,
       repairTargetRoleId: spec.repairTargetNodeId ?? "user", flowId: input.flowId, nodeId: cmd.nodeId,
       sessionSlotId,
       runner: input.runner, stageId: cmd.stageId, round: cmd.repairRound, observer: input.observer, supervisor: input.supervisor,
@@ -193,6 +203,11 @@ export async function executeFlowGraph(
       });
       return;
     }
+    const staleEv = buildStaleMandateNodeEvent({
+      state, nodeId: cmd.nodeId, readOnly: isRoleReadOnly(effRole), store: input.store,
+      mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g),
+    });
+    if (staleEv) { pushEvent(staleEv); return; }
     let commitRef: string | null = (previewUpdated as { commitRef: string; commitSha: string } | null)?.commitRef ?? null;
     const commitSha: string | null = (previewUpdated as { commitRef: string; commitSha: string } | null)?.commitSha ?? null;
     if (cmd.worktreePath && input.worktreeManager) {
@@ -254,7 +269,7 @@ export async function executeFlowGraph(
         case "RUN_GATE_NODE":
           launchAsync(cmd.nodeId, async (nodeSignal, isInternalAbort) => {
             const evalGate = (gateCwd: string, testedCommitSha?: string) => runDeterministicGate({
-              cwd: gateCwd, flowId: input.flowId, mandate: input.mandate, store: input.store,
+              cwd: gateCwd, flowId: input.flowId, mandate: resolveLiveMandate(), store: input.store,
               nodeId: cmd.nodeId, stageId: cmd.stageId, config: cmd.config, testedCommitSha, signal: nodeSignal,
             });
             const pinnedCommit = cmd.targetCommitSha ?? cmd.targetCommitRef;
@@ -413,11 +428,12 @@ export async function executeFlowGraph(
     if (isFlowTerminal(state.status)) await input.sessionPool?.disposeFlow(input.flowId);
   }
 
-  if (state.status === "completed") input.store.completeMandate(input.mandate.id);
   const finalEnvelope = (state.lastHandoffId ? input.store.getHandoff(state.lastHandoffId) : null)
     ?? [...state.nodeOrder].reverse().map((id) => state.nodes[id]?.lastHandoff).find(Boolean)
     ?? input.initialHandoff
     ?? null;
+  const finalized = finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope);
+  if (finalized !== state) { state = finalized; input.onStateChange?.(state); }
   const resultStatus: FlowRunResult["status"] =
     state.status === "completed" || state.status === "waiting_input" || state.status === "rejected_max_rounds" ||
     state.status === "stagnated" || state.status === "blocked" || state.status === "violation" ||

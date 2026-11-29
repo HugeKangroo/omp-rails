@@ -282,11 +282,16 @@ export function resolveNodeEffectiveRole(
     const mergedChecks = hasChecks
       ? [...new Set([...(role.exit.requiredChecks ?? []), ...nodeSpec.requiredChecks!])]
       : role.exit.requiredChecks;
+    const dedupeJson = <T>(items: readonly T[]): T[] => {
+      const seen = new Set<string>(), out: T[] = [];
+      for (const it of items) { const k = JSON.stringify(it); if (!seen.has(k)) { seen.add(k); out.push(it); } }
+      return out;
+    };
     const mergedCov = hasCov
-      ? [...(role.exit.expectedCoverage ?? []), ...nodeSpec.expectedCoverage!.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] }))]
+      ? dedupeJson([...(role.exit.expectedCoverage ?? []), ...nodeSpec.expectedCoverage!.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] }))])
       : role.exit.expectedCoverage;
     const mergedContracts = hasContracts
-      ? [...(role.exit.evidenceContracts ?? []), ...nodeSpec.evidenceContracts!.map((c) => ({ ...c }))]
+      ? dedupeJson([...(role.exit.evidenceContracts ?? []), ...nodeSpec.evidenceContracts!.map((c) => ({ ...c, ...(c.incompleteStatusValues ? { incompleteStatusValues: [...c.incompleteStatusValues] } : {}) }))])
       : role.exit.evidenceContracts;
     return {
       ...role,
@@ -317,4 +322,65 @@ export function resolveNodeEffectiveRole(
     Boolean(nodeSpec.isFinalWorkflowPhase),
   );
   return res.ok ? { ok: true, role: nodeSpec.isFinalWorkflowPhase ? attachNodeChecks(res.role) : res.role } : res;
+}
+
+export interface ResolvedWorkflowTopology {
+  ordered: RoleWorkflowPhaseSpec[];
+  depsById: Map<string, string[]>;
+  referencedByInner: Set<string>;
+  terminalRolePhaseIds: Set<string>;
+}
+
+export function resolveTopologicalWorkflowPhases(
+  phases: readonly RoleWorkflowPhaseSpec[],
+): ResolvedWorkflowTopology {
+  const byId = new Map(phases.map((p, idx) => [p.id, { phase: p, idx }]));
+  const depsById = new Map<string, string[]>(), dependents = new Map<string, string[]>(), inDegree = new Map<string, number>();
+  const referencedByInner = new Set<string>();
+  for (let i = 0; i < phases.length; i++) {
+    const ph = phases[i]!;
+    const rawDeps = ph.dependsOn !== undefined ? [...ph.dependsOn] : (i === 0 ? [] : [phases[i - 1]!.id]);
+    const validDeps = [...new Set(rawDeps.filter((d) => byId.has(d) && d !== ph.id))];
+    depsById.set(ph.id, validDeps);
+    inDegree.set(ph.id, validDeps.length);
+    for (const d of validDeps) {
+      referencedByInner.add(d);
+      const list = dependents.get(d);
+      if (list) list.push(ph.id); else dependents.set(d, [ph.id]);
+    }
+  }
+  const ready = phases.filter((p) => (inDegree.get(p.id) ?? 0) === 0).map((p) => p.id);
+  const ordered: RoleWorkflowPhaseSpec[] = [];
+  while (ready.length > 0) {
+    ready.sort((a, b) => byId.get(a)!.idx - byId.get(b)!.idx);
+    const id = ready.shift()!;
+    ordered.push(byId.get(id)!.phase);
+    for (const nextId of dependents.get(id) ?? []) {
+      const rem = (inDegree.get(nextId) ?? 1) - 1;
+      inDegree.set(nextId, rem);
+      if (rem === 0) ready.push(nextId);
+    }
+  }
+  if (ordered.length < phases.length) {
+    const seen = new Set(ordered.map((p) => p.id));
+    for (const p of phases) if (!seen.has(p.id)) ordered.push(p);
+  }
+  const hasDownstreamRole = (startId: string): boolean => {
+    const stack = [...(dependents.get(startId) ?? [])], visited = new Set<string>();
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      const ph = byId.get(cur)?.phase;
+      if (ph && (ph.kind ?? "role") === "role") return true;
+      for (const nxt of dependents.get(cur) ?? []) stack.push(nxt);
+    }
+    return false;
+  };
+  const terminalRolePhaseIds = new Set(ordered.filter((p) => (p.kind ?? "role") === "role" && !hasDownstreamRole(p.id)).map((p) => p.id));
+  if (terminalRolePhaseIds.size === 0) {
+    const lastRole = ordered.filter((p) => (p.kind ?? "role") === "role").at(-1);
+    if (lastRole) terminalRolePhaseIds.add(lastRole.id);
+  }
+  return { ordered, depsById, referencedByInner, terminalRolePhaseIds };
 }

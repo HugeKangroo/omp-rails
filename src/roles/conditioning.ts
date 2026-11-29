@@ -119,12 +119,14 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
           })
         : ["- (none)"]),
       "Composition patterns:",
-      "- dev: quick single-stage code/script edits & local fix verification",
-      "- dev → qa → reviewer: high-assurance implementation, falsification tests & blind review",
+      "- dev (with wait=true for bounded single-stage tasks): fast single-executor short path for script/method reuse, small edits & self-verified direct delivery in 1 turn",
+      "- dev → qa → reviewer: high-assurance implementation, falsification tests & blind review when independent audit adds clear value",
       "- planner or planner → reviewer: architecture blueprints, frontend/backend contracts, cross-project progress audits & research",
       "- algo: ground-truth empirical tuning in isolated algo_work/ with visual & human-alignment gates",
       "- vision: objective pixel/coordinate evidence from plots, sample overlays & curves",
       "- DAG presets (fan_out_join / contract_parallel_verify / experiment_loop / nodes): use for genuinely independent multi-module work (disjoint writableScope + auto git worktree + merge + zero-token gate + fresh reviewer); keep small/coupled tasks on a simple linear chain",
+      "- Mid-flight scope changes: call enhance_flow(action=\"steer\", message=..., goal=..., acceptance=[...], nonGoals=[...]) to atomically update scope + steer active/downstream stages",
+      "- Pending follow-ups: open pending_verification items are listed under Multi-Project Active Workloads below (and in enhance_flow status pendingFollowUps); match them automatically via verifyFromFlowId without asking the user for internal IDs",
       ...(trustedPeerRoles.length > 0
         ? [
             "",
@@ -149,7 +151,12 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     );
   }
 
-  lines.push("", "## Original Mandate");
+  lines.push(
+    "",
+    mandate && mandate.rev > 1
+      ? `## Active Mandate (rev ${mandate.rev} — authoritative latest scope; supersedes earlier drafts)`
+      : "## Original Mandate",
+  );
 
   if (mandate) {
     lines.push(

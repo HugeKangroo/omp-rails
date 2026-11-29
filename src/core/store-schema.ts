@@ -203,6 +203,8 @@ export const toFlowCheckpoint = (row: Record<string, unknown>, tableSteers?: rea
     ...(row.graph_spec_json != null ? { graphSpecJson: String(row.graph_spec_json) } : {}),
     ...(row.machine_state_json != null ? { machineStateJson: String(row.machine_state_json) } : {}),
     ...(row.lease_mode != null ? { leaseMode: String(row.lease_mode) as FlowLeaseMode } : {}),
+    ...(row.has_pending_verification != null ? { hasPendingVerification: Boolean(Number(row.has_pending_verification)) } : {}),
+    ...(row.verified_source_flow_id != null ? { verifiedSourceFlowId: String(row.verified_source_flow_id) } : {}),
   };
 };
 export const toLease = (r: LeaseRow): ProjectFlowLease => ({

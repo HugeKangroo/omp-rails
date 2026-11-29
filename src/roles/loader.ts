@@ -270,6 +270,12 @@ export function cloneRoleSpec(input: {
         ...(input.sourceRole.exit.requiredChecks
           ? { requiredChecks: [...input.sourceRole.exit.requiredChecks] }
           : {}),
+        ...(input.sourceRole.exit.expectedCoverage
+          ? { expectedCoverage: structuredClone(input.sourceRole.exit.expectedCoverage) }
+          : {}),
+        ...(input.sourceRole.exit.evidenceContracts
+          ? { evidenceContracts: structuredClone(input.sourceRole.exit.evidenceContracts) }
+          : {}),
         ...(input.sourceRole.exit.requireTestExecution !== undefined
           ? { requireTestExecution: input.sourceRole.exit.requireTestExecution }
           : {}),
