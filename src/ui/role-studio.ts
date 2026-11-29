@@ -5,7 +5,7 @@ import { splitBraceSafeGlobs } from "../core/fs.ts";
 import {
   canRoleDispatch, COMPANION_TOOL_NAMES, DEFAULT_READONLY_TOOLS, isInternalRole, isRoleReadOnly, READONLY_SUBAGENTS,
 } from "../core/policy.ts";
-import { DEFAULT_ENHANCE_SETTINGS } from "../core/settings.ts";
+import { DEFAULT_ENHANCE_SETTINGS, resolveDefaultRoleId } from "../core/settings.ts";
 import {
   cloneRoleSpec, deleteCustomRole, hasBuiltinRole, listUserVisibleRoles, parseRoleYaml, resetRoleOverride,
   ROLE_THINKING_LEVELS, saveRoleSpec, scaffoldRoleFile, serializeRoleYaml,
@@ -19,6 +19,7 @@ export interface RoleStudioDeps {
   getRoles: () => Map<string, RoleSpec>; refreshRoles: () => Map<string, RoleSpec>;
   getSettings?: () => EnhanceSettings;
   getActiveRoleId: () => string | null; activateRole: (roleId: string | null) => Promise<void>;
+  syncActiveRole?: () => Promise<void>;
 }
 
 const PINNED_MODELS = ["inherit", "@vision", "@advisor", "@default", "@smol", "@slow", "@plan", "@task"];
@@ -195,9 +196,9 @@ async function confirmAndDeleteRole(roleId: string, deps: RoleStudioDeps): Promi
   if ((await ui.confirm?.(`删除 [${delScope}] 自定义角色 "${roleId}"`, msg)) !== true) return false;
   deleteCustomRole({ id: roleId, cwd: deps.cwd, globalRolesDir: deps.globalRolesDir, builtinRolesDir: deps.builtinRolesDir, scope: delScope });
   const roles = deps.refreshRoles();
-  if (deps.getActiveRoleId() === roleId && !roles.has(roleId)) {
-    const pref = (deps.getSettings?.() ?? DEFAULT_ENHANCE_SETTINGS).defaultRole;
-    await deps.activateRole(pref && roles.has(pref) && !isInternalRole(roles.get(pref)) ? pref : null);
+  if (deps.syncActiveRole) await deps.syncActiveRole();
+  else if (deps.getActiveRoleId() === roleId && !roles.has(roleId)) {
+    await deps.activateRole(resolveDefaultRoleId(roles, deps.getSettings?.() ?? DEFAULT_ENHANCE_SETTINGS));
   }
   ui.notify?.(`已删除 [${delScope}] 自定义角色 "${roleId}"${roles.has(roleId) ? `（已回退为 [${roles.get(roleId)!.source}]）` : ""}`, "info");
   return true;

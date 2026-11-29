@@ -15,7 +15,7 @@
       "defaultRole": {
         "type": "string",
         "default": "off",
-        "description": "Role activated automatically on session start ('off' for standard OMP, or 'coordinator')"
+        "description": "Role activated automatically on session start ('off' for standard OMP, 'on'/'coordinator', or a custom role id)"
       },
       "showStatusBar": {
         "type": "boolean",

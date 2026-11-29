@@ -100,12 +100,14 @@ function renderCoordStatusCard(
       ? `前台覆写角色 (${activeId})`
       : "标准原生 OMP (off)";
 
+  const effectiveDefault = defaultRoleId(ws.roles, s, ctx) ?? "off";
+  const supUi = s.supervisorEnabled ? `${s.supervisorModel} (${s.supervisorThinking})` : "已关闭";
   const uiText = [
     "SuperAgent 总控状态",
     `• 当前模式: ${modeDesc}`,
     ...(modelInfo.known ? [`• 当前模型: ${modelInfo.label ?? "未配置（请先执行 /login 登录或 /model 选择模型）"}`] : []),
     `• 可用编制: ${visible.length} 个角色 (${visible.map((r) => r.id).join(", ")})`,
-    `• 运行设置: 默认模式=${s.defaultRole ?? "off"} · 督导模型=${s.supervisorModel} (${s.supervisorThinking}) · 最大返修=${s.flowMaxRepairRounds}轮 · 派单确认=${s.flowRoutingMode}`,
+    `• 运行设置: 默认模式=${effectiveDefault} · 督导=${supUi} · 最大返修=${s.flowMaxRepairRounds}轮 · 派单确认=${s.flowRoutingMode}`,
     "• 受管项目:",
     ...uiProjects,
     "提示: /coord 开启总秘书 · /coord off 退回标准 OMP · /coord trust <dir> 授权子项目配置 · /role 配置专员模型 · /flow 打开只读监控窗",
@@ -115,7 +117,7 @@ function renderCoordStatusCard(
     uiText,
     `Active role: ${activeId ?? "off"}`,
     `Visible roles: ${visible.length} (${visible.map((r) => r.id).join(", ")})`,
-    `Settings: defaultRole=${s.defaultRole ?? "off"}, supervisorModel=${s.supervisorModel}, supervisorThinking=${s.supervisorThinking}, flowMaxRepairRounds=${s.flowMaxRepairRounds}, flowRoutingMode=${s.flowRoutingMode}`,
+    `Settings: defaultRole=${effectiveDefault}, supervisorEnabled=${s.supervisorEnabled}, supervisorModel=${s.supervisorModel}, supervisorThinking=${s.supervisorThinking}, flowMaxRepairRounds=${s.flowMaxRepairRounds}, flowRoutingMode=${s.flowRoutingMode}`,
     "Projects:",
     ...metaProjects,
   ].join("\n");
@@ -130,10 +132,13 @@ export function registerEnhanceCommands(
 ): void {
   const completeRoleIds = (prefix: string, extras: readonly string[] = []) => {
     try {
+      const baseCwd = path.resolve(pi?.cwd ?? process.cwd());
+      const curWs = hub.listWorkspaces().find((w) => w.cwd === baseCwd);
       const roles = discoverRoles({
-        cwd: pi?.cwd ?? process.cwd(),
+        cwd: curWs?.cwd ?? baseCwd,
         globalRolesDir: options.globalRolesDir,
         builtinRolesDir: options.builtinRolesDir,
+        ...(curWs ? { isProjectTrusted: curWs.isTrusted } : {}),
       });
       const q = prefix.trim().toLowerCase();
       return [
@@ -170,17 +175,20 @@ export function registerEnhanceCommands(
         const { head, rest } = splitHeadAndRest(args);
         const sub = head.toLowerCase();
         if (sub === "status") {
+          await ws.syncActiveRole(ctx);
           const { uiText, cmdOutText } = renderCoordStatusCard(pi, hub, ws, ctx);
           return ws.emitMessage(ctx, uiText, { cmdOutText });
         }
         if (sub === "trust") {
           const targetWs = hub.grantProjectTrust(rest || undefined, ws, ctx);
+          await ws.syncActiveRole(ctx);
           hub.syncGlobalUi(ctx, ws);
           const uiText = `✓ 已信任项目目录: ${targetWs.cwd}（已启用项目级 .omp/* 角色与设置覆盖）`;
           return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nTrusted project: ${targetWs.cwd}` });
         }
         if (sub === "untrust") {
           const targetWs = hub.revokeProjectTrust(rest || undefined, ws, ctx);
+          await ws.syncActiveRole(ctx);
           hub.syncGlobalUi(ctx, ws);
           const uiText = `○ 已撤销项目目录信任: ${targetWs.cwd}（仅使用内置与全局角色及设置）`;
           return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nUntrusted project: ${targetWs.cwd}` });
@@ -199,7 +207,7 @@ export function registerEnhanceCommands(
             ? "（⚠ 当前尚未配置默认模型，请先在 OMP 中执行 /login 登录或 /model 选择模型后再发送需求）"
             : "";
           if (curRoleId === coord.id) {
-            ws.syncStatusBar(ctx);
+            await ws.syncActiveRole(ctx);
             const uiText = noModelWarn
               ? `✓ 总秘书模式已在运行中${noModelWarn}（输入 /coord off 退回标准 OMP）。`
               : "✓ 总秘书模式已在运行中 — 直接用自然语言吩咐任务即可（输入 /coord off 退回标准 OMP）。";
@@ -250,6 +258,7 @@ export function registerEnhanceCommands(
           getSettings: () => ws.settings,
           getActiveRoleId: () => ws.getSessionRoleId(ctx),
           activateRole: (id) => ws.applyActiveRole(id, ctx, true),
+          syncActiveRole: () => ws.syncActiveRole(ctx),
         });
         const { head, rest } = splitHeadAndRest(args);
         const trimmed = args.trim();
@@ -337,9 +346,7 @@ export function registerEnhanceCommands(
           try {
             const removed = deleteCustomRole({ id: delId, cwd: ws.cwd, globalRolesDir: ws.globalRolesDir, builtinRolesDir: ws.builtinRolesDir, ...(delScope ? { scope: delScope } : {}) });
             ws.refresh(ctx);
-            if (ws.getSessionRoleId(ctx) === delId && !ws.roles.has(delId)) {
-              await ws.applyActiveRole(defaultRoleId(ws.roles, ws.settings), ctx, true);
-            }
+            await ws.syncActiveRole(ctx);
             const fb = ws.roles.get(delId);
             return ws.emitMessage(ctx, `Deleted custom role "${delId}" (${removed.join(", ")})${fb ? `; now using [${fb.source}]` : ""}.`);
           } catch (err) {

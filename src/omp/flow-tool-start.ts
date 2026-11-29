@@ -1,4 +1,5 @@
 import { canRoleUseCompanionTool } from "../core/policy.ts";
+import { stricterRoutingMode } from "../core/settings.ts";
 import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
 import { enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
 import { parsePatchEvidenceContracts, parsePatchExpectedCoverage } from "./flow-scope-sync.ts";
@@ -68,13 +69,14 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     }, true);
   }
 
-  if (originWs.settings.flowRoutingMode === "manual") {
+  const effectiveRoutingMode = stricterRoutingMode(originWs.settings.flowRoutingMode, targetWs.settings.flowRoutingMode);
+  if (effectiveRoutingMode === "manual") {
     return toolResult({
       started: false, blockedByRoutingMode: "manual",
       suggestion: "Automatic Flow dispatch is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance.",
     });
   }
-  if (originWs.settings.flowRoutingMode === "ask") {
+  if (effectiveRoutingMode === "ask") {
     const planSummary = isGraphMode ? formatGraphWavesSummary(spec, validation) : roles.map((r) => r.id).join(" → ");
     if (ctx?.hasUI) {
       if (typeof ctx?.ui?.confirm !== "function") return toolResult({ started: false, declined: true, reason: "Interactive confirmation unavailable under flowRoutingMode=ask." });

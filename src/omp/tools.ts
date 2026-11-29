@@ -304,7 +304,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
       verificationScope: buildVerificationScopeSchema(kit, false),
       reworkCategory: kit.en(REWORK_CATEGORIES),
       openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()),
-      feedbackForUpstream: kit.str(), delegateNow: kit.bool(),
+      feedbackForUpstream: kit.str(), delegateNow: kit.bool(), confirmed: kit.bool(),
     }, ["verdict", "summary"]),
     async execute(params, ctx, signal) {
       try {
@@ -330,6 +330,20 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
               started: false, blockedByRoutingMode: "manual",
               suggestion: "Automatic delegation is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance.",
             });
+          }
+          if (ws.settings.flowRoutingMode === "ask" && targetRole!.id !== "vision") {
+            if (ctx?.hasUI) {
+              if (typeof ctx?.ui?.confirm !== "function") {
+                return toolResult({ started: false, declined: true, reason: "Interactive confirmation unavailable under flowRoutingMode=ask." });
+              }
+              const ok = (await ctx.ui.confirm("委派专员执行单轮咨询？", `目录: ${ws.cwd}\n目标角色: ${targetRole!.id}\n摘要: ${summary}`)) === true;
+              if (!ok) return toolResult({ started: false, declined: true, reason: "User declined specialist delegation." });
+            } else if (params.confirmed !== true) {
+              return toolResult({
+                started: false, requiresConfirmation: true, cwd: ws.cwd, toTarget: targetRole!.id,
+                reason: 'flowRoutingMode is "ask" without interactive UI; confirm and re-call with confirmed=true.',
+              });
+            }
           }
         }
 

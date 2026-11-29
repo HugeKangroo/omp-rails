@@ -3,7 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { diffSnapshots, snapshotWorkspace } from "../core/fs.ts";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
-import { loadEnhanceSettings, resolveDefaultGlobalRolesDir } from "../core/settings.ts";
+import { resolveDefaultGlobalRolesDir } from "../core/settings.ts";
 import { captureProcessStartToken, computeSettlementKey, type OutboxRecord, type WaitingGuardPatch } from "../core/store.ts";
 import type { BackgroundJob, HandoffEnvelope, Mandate } from "../core/types.ts";
 import { createAndVerifyHandoff } from "../flow/handoff.ts";
@@ -179,7 +179,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     const trustEval = evaluateTrustFor(cwd, effectiveCtx), existing = workspaces.get(cwd);
     if (existing) {
       if (existing.isTrusted !== trustEval.trusted) existing.refresh(effectiveCtx);
-      else { existing.trustNotice = trustEval.trustNotice; existing.settings = loadEnhanceSettings({ cwd, pluginLockPath: options.pluginLockPath, isProjectTrusted: existing.isTrusted }); }
+      else { existing.trustNotice = trustEval.trustNotice; existing.reloadSettings(effectiveCtx); }
       return existing;
     }
     const created = createManagedWorkspace(pi, cwd, trustEval, options, {

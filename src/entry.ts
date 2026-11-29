@@ -11,13 +11,7 @@ import { createWorkspaceHub } from "./omp/hub.ts";
 import { turnFailedOrAborted } from "./omp/session.ts";
 import { registerEnhanceTools } from "./omp/tools.ts";
 import { ForegroundWorkflowController } from "./omp/workflow-fg.ts";
-import {
-  branchOverrideSignature,
-  defaultRoleId,
-  isHostSubagentSession,
-  readSessionRoleOverride,
-  sessionKey,
-} from "./omp/workspace.ts";
+import { isHostSubagentSession, sessionKey } from "./omp/workspace.ts";
 import { renderConditioningBlock } from "./roles/conditioning.ts";
 import { registerRoomMessageRenderer } from "./ui/flow-room.ts";
 
@@ -66,22 +60,7 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       if (!isSub && !ws.store.isClosed()) reconcileJobs(ws.store);
       ws.refresh(ctx);
       const sid = sessionKey(ctx);
-      const curBranchSig = branchOverrideSignature(ctx);
-      if (ws.lastSessionId === undefined) {
-        const ov = readSessionRoleOverride(ctx, ws.roles);
-        await ws.applyActiveRole(ov.found ? ov.roleId : ws.getSessionRoleId(ctx), ctx, false);
-      } else if (sid !== ws.lastSessionId || curBranchSig !== ws.lastBranchOverrideSig) {
-        ws.trackers.reset(sid, ws.cwd);
-        const ov = readSessionRoleOverride(ctx, ws.roles);
-        const next = ov.found
-          ? ov.roleId
-          : ws.rolesBySession.has(sid)
-            ? ws.rolesBySession.get(sid)!
-            : defaultRoleId(ws.roles, ws.settings, ctx);
-        await ws.applyActiveRole(next, ctx, false);
-      } else {
-        ws.baselines.reconcileManualChanges(pi, ctx);
-      }
+      await ws.syncActiveRole(ctx);
       if (!isSub) hub.syncGlobalUi(ctx, ws);
       const role = ws.getActiveRole(ctx);
       if (!role) return undefined;

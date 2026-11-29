@@ -1,7 +1,7 @@
 import path from "node:path";
 import { isCompanionTool, isInternalRole, resolveRoleActiveTools } from "../core/policy.ts";
 import {
-  extractModelSpecThinking, loadEnhanceSettings, resolveDefaultGlobalRolesDir, resolveModelSpec,
+  extractModelSpecThinking, loadEnhanceSettings, resolveDefaultGlobalRolesDir, resolveDefaultRoleId, resolveModelSpec,
 } from "../core/settings.ts";
 import { EnhanceStore } from "../core/store.ts";
 import { markMachineStateInterrupted } from "../core/store-schema.ts";
@@ -30,7 +30,8 @@ export interface WorkspaceRuntime {
   store: EnhanceStore; trackers: SessionTrackerRegistry; room: FlowRoomManager; roles: Map<string, RoleSpec>; settings: EnhanceSettings;
   getSessionId(ctx: any): string; getSessionRoleId(ctx: any): string | null; getActiveRole(ctx: any): RoleSpec | null;
   applyActiveRole(roleId: string | null, ctx: any, persistToSession?: boolean): Promise<void>;
-  refresh(ctx?: any): Map<string, RoleSpec>; syncStatusBar(ctx: any): void;
+  refresh(ctx?: any): Map<string, RoleSpec>; reloadSettings(ctx?: any): EnhanceSettings;
+  syncActiveRole(ctx: any): Promise<void>; syncStatusBar(ctx: any): void;
   runnerFor(ctx: any): RoleSessionRunner; supervisorFor(ctx: any): RoleSupervisorConfig | undefined;
   emitMessage(ctx: any, text: string, options?: EmitMessageOptions): void;
   patchActiveFlow?(expectedFlowId: string, patch: FlowGraphPatch, patchRoles?: ReadonlyMap<string, RoleSpec>): Promise<LivePatchResult>;
@@ -64,23 +65,19 @@ export const isProjectTrusted = (ctx: any, targetCwd?: string): boolean => {
     : Boolean(ctx.isProjectTrusted());
 };
 
-function combineAbortSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
-  if (a && b) return AbortSignal.any([a, b]);
-  return a ?? b;
-}
+const combineAbortSignals = (a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined =>
+  a && b ? AbortSignal.any([a, b]) : (a ?? b);
 
 export { isHostSubagentSession };
 
-export const defaultRoleId = (roles: Map<string, RoleSpec>, settings: EnhanceSettings, ctx?: any): string | null => {
-  if (settings.defaultRole === null || isHostSubagentSession(ctx)) return null;
-  const configured = roles.get(settings.defaultRole);
-  if (configured && !isInternalRole(configured)) return configured.id;
-  return roles.has("coordinator") ? "coordinator" : null;
-};
+export const defaultRoleId = (
+  roles: Map<string, RoleSpec>, settings: EnhanceSettings, ctx?: any, onWarning?: (w: string) => void,
+): string | null => (isHostSubagentSession(ctx) ? null : resolveDefaultRoleId(roles, settings, onWarning));
 
-export function readSessionRoleOverride(
-  ctx: any, roles: ReadonlyMap<string, RoleSpec>,
-): { found: boolean; roleId: string | null } {
+const roleOverrideSig = (role: RoleSpec | null): string =>
+  role ? JSON.stringify([role.id, role.source, role.model ?? null, role.thinking ?? null, role.permissions.tools ?? null, role.permissions.writable ?? null, role.permissions.dispatch ?? null]) : "off";
+
+export function readSessionRoleOverride(ctx: any, roles: ReadonlyMap<string, RoleSpec>): { found: boolean; roleId: string | null } {
   const entries: any[] = ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? [];
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i];
@@ -129,46 +126,35 @@ export class SessionBaselineManager {
   reconcileManualChanges(pi: any, ctx: any): void {
     const curModel = ctx?.model;
     if (curModel !== undefined) {
-      if (this.modelOverridden) {
-        if (!sameModel(curModel, this.overriddenModel)) {
-          this.baseModel = curModel; this.modelOverridden = false; this.overriddenModel = undefined;
-        }
-      } else { this.baseModel = curModel; }
+      if (!this.modelOverridden || !sameModel(curModel, this.overriddenModel)) {
+        this.baseModel = curModel; this.modelOverridden = false; this.overriddenModel = undefined;
+      }
     }
     const curThinking = pi?.getThinkingLevel?.();
     if (typeof curThinking === "string") {
-      if (this.thinkingOverridden) {
-        if (curThinking !== this.overriddenThinking) {
-          this.baseThinking = curThinking; this.thinkingOverridden = false; this.overriddenThinking = undefined;
-        }
-      } else { this.baseThinking = curThinking; }
+      if (!this.thinkingOverridden || curThinking !== this.overriddenThinking) {
+        this.baseThinking = curThinking; this.thinkingOverridden = false; this.overriddenThinking = undefined;
+      }
     }
   }
 
   async applyToolOverrides(role: RoleSpec | null, pi: any): Promise<void> {
     if (!role) {
       if (this.toolsOverridden) {
-        if (this.baseActiveTools !== undefined) {
-          await pi.setActiveTools?.([...this.baseActiveTools]);
-        }
+        if (this.baseActiveTools !== undefined) await pi.setActiveTools?.([...this.baseActiveTools]);
         this.toolsOverridden = false;
         return;
       }
-      if (typeof pi?.getActiveTools === "function") {
-        const curActive = pi.getActiveTools();
-        if (Array.isArray(curActive) && curActive.some((n) => isCompanionTool(n))) {
-          await pi.setActiveTools?.(curActive.filter((n) => !isCompanionTool(n)));
-        }
+      const curActive = typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : null;
+      if (Array.isArray(curActive) && curActive.some((n) => isCompanionTool(n))) {
+        await pi.setActiveTools?.(curActive.filter((n) => !isCompanionTool(n)));
       }
       return;
     }
     if (!this.toolsOverridden) {
       const initialActive: string[] | undefined = typeof pi?.getActiveTools === "function"
-        ? pi.getActiveTools()
-        : pi?.getAllTools?.().map((t: any) => t.name);
-      this.baseActiveTools = Array.isArray(initialActive)
-        ? initialActive.filter((n) => !isCompanionTool(n))
-        : undefined;
+        ? pi.getActiveTools() : pi?.getAllTools?.().map((t: any) => t.name);
+      this.baseActiveTools = Array.isArray(initialActive) ? initialActive.filter((n) => !isCompanionTool(n)) : undefined;
       this.toolsOverridden = true;
     }
     const allNames: string[] = pi?.getAllTools?.().map((t: any) => t.name) ?? [];
@@ -182,23 +168,19 @@ export class SessionBaselineManager {
       if (!this.modelOverridden) this.baseModel = ctx?.model ?? this.baseModel;
       resolvedModel = resolveModelSpec(role.model, ctx, pi);
       if (resolvedModel && typeof pi?.setModel === "function") {
-        await pi.setModel(resolvedModel);
-        this.modelOverridden = true; this.overriddenModel = resolvedModel;
+        await pi.setModel(resolvedModel); this.modelOverridden = true; this.overriddenModel = resolvedModel;
       }
     } else if (this.modelOverridden) {
       if (this.baseModel !== undefined && typeof pi?.setModel === "function") await pi.setModel(this.baseModel);
       this.modelOverridden = false; this.overriddenModel = undefined;
     }
-
     const effectiveThinking = role?.thinking && role.thinking !== "inherit"
       ? role.thinking
       : (role?.model && role.model !== "inherit" ? extractModelSpecThinking(role.model, pi, ctx, resolvedModel) : undefined);
-
     if (effectiveThinking) {
       if (!this.thinkingOverridden) this.baseThinking = pi?.getThinkingLevel?.() ?? this.baseThinking;
       if (typeof pi?.setThinkingLevel === "function") {
-        pi.setThinkingLevel(effectiveThinking);
-        this.thinkingOverridden = true; this.overriddenThinking = effectiveThinking;
+        pi.setThinkingLevel(effectiveThinking); this.thinkingOverridden = true; this.overriddenThinking = effectiveThinking;
       }
     } else if (this.thinkingOverridden) {
       if (this.baseThinking !== undefined && typeof pi?.setThinkingLevel === "function") pi.setThinkingLevel(this.baseThinking);
@@ -209,8 +191,7 @@ export class SessionBaselineManager {
   clear(): void {
     this.baseModel = undefined; this.baseThinking = undefined; this.baseActiveTools = undefined;
     this.modelOverridden = false; this.overriddenModel = undefined;
-    this.thinkingOverridden = false; this.overriddenThinking = undefined;
-    this.toolsOverridden = false;
+    this.thinkingOverridden = false; this.overriddenThinking = undefined; this.toolsOverridden = false;
   }
 }
 
@@ -221,6 +202,7 @@ export interface ManagedWorkspace extends WorkspaceRuntime {
   baselines: SessionBaselineManager;
   lastSessionId?: string;
   lastBranchOverrideSig?: string;
+  lastAppliedRoleSig?: string;
   syncSessionLifecycle(ctx: any): Promise<void>;
 }
 
@@ -305,12 +287,21 @@ export function createManagedWorkspace(
     store, trackers, room, roles, settings, rolesBySession, baselines,
     getSessionId: (c) => sessionKey(c),
     getSessionRoleId: (c) => {
-      const sid = sessionKey(c);
-      if (rolesBySession.has(sid)) return rolesBySession.get(sid)!;
+      if (isHostSubagentSession(c)) return null;
       const ov = readSessionRoleOverride(c, ws.roles);
-      return ov.found ? ov.roleId : defaultRoleId(ws.roles, ws.settings, c);
+      if (ov.found) return ov.roleId;
+      const sid = sessionKey(c);
+      if (rolesBySession.has(sid)) {
+        const exp = rolesBySession.get(sid)!;
+        if (exp === null) return null;
+        const role = ws.roles.get(exp);
+        if (role && !isInternalRole(role)) return role.id;
+        rolesBySession.delete(sid);
+      }
+      return defaultRoleId(ws.roles, ws.settings, c, warnOnce(c));
     },
     getActiveRole: (c) => { const id = ws.getSessionRoleId(c); return id ? ws.roles.get(id) ?? null : null; },
+    reloadSettings: (c) => (ws.settings = loadEnhanceSettings({ cwd, pluginLockPath: options.pluginLockPath, isProjectTrusted: ws.isTrusted, onWarning: warnOnce(c) })),
     refresh: (c) => {
       if (hooks?.evaluateTrust) {
         const ev = hooks.evaluateTrust(cwd, c);
@@ -320,44 +311,51 @@ export function createManagedWorkspace(
       }
       ws.globalRolesDir = resolveGlobalDir();
       ws.roles = discoverRolesWithDiagnostics({ cwd, globalRolesDir: ws.globalRolesDir, builtinRolesDir: options.builtinRolesDir, isProjectTrusted: ws.isTrusted }).roles;
-      ws.settings = loadEnhanceSettings({ cwd, pluginLockPath: options.pluginLockPath, isProjectTrusted: ws.isTrusted, onWarning: warnOnce(c) });
+      ws.reloadSettings(c);
       return ws.roles;
     },
     syncStatusBar: (c) => {
       if (hooks?.syncGlobalUi) { hooks.syncGlobalUi(c, ws); return; }
       const role = ws.getActiveRole(c), snap = room.getSnapshot();
       const hasBg = room.isRunning() || snap.status === "waiting_input";
-      if (!role && !hasBg) {
-        c?.ui?.setStatus?.("omp-enhance", undefined);
-        c?.ui?.setWidget?.("omp-enhance-flow", undefined);
-        return;
-      }
+      if (!role && !hasBg) { c?.ui?.setStatus?.("omp-enhance", undefined); c?.ui?.setWidget?.("omp-enhance-flow", undefined); return; }
       if (!ws.settings.showStatusBar) { c?.ui?.setStatus?.("omp-enhance", undefined); return; }
       const roleBadge = role ? `enhance:${role.id}${role.model ? ` (${role.model})` : ""}` : "enhance:bg";
       const flowBadge = room.isRunning() ? ` · flow:${snap.roleChain.join("→")}` : snap.status === "waiting_input" ? " · waiting_input" : "";
       c?.ui?.setStatus?.("omp-enhance", `${roleBadge}${flowBadge}`);
     },
     applyActiveRole: async (roleId, c, persist = false) => {
-      const sid = sessionKey(c);
-      const validRole = roleId ? ws.roles.get(roleId) ?? null : null;
+      const sid = sessionKey(c), validRole = roleId ? ws.roles.get(roleId) ?? null : null;
       const effectiveId = validRole && !isInternalRole(validRole) ? validRole.id : null;
       const role = effectiveId ? validRole : null;
-      rolesBySession.set(sid, effectiveId);
       if (persist) {
+        rolesBySession.set(sid, effectiveId);
         ws.trackers.reset(sid, ws.cwd);
         try { pi.appendEntry?.("omp-enhance-role", { roleId: effectiveId }); } catch {}
       }
-      ws.lastSessionId = sid; ws.lastBranchOverrideSig = branchOverrideSignature(c);
+      ws.lastSessionId = sid; ws.lastBranchOverrideSig = branchOverrideSignature(c); ws.lastAppliedRoleSig = roleOverrideSig(role);
       await baselines.applyToolOverrides(role, pi);
       await baselines.applyRoleOverrides(sid, role, pi, c);
       ws.syncStatusBar(c);
+    },
+    syncActiveRole: async (c) => {
+      const sid = sessionKey(c), curBranchSig = branchOverrideSignature(c);
+      const sessionChanged = ws.lastSessionId !== undefined && sid !== ws.lastSessionId;
+      const branchChanged = ws.lastSessionId !== undefined && curBranchSig !== ws.lastBranchOverrideSig;
+      if (sessionChanged || branchChanged) ws.trackers.reset(sid, ws.cwd);
+      if (!sessionChanged && branchChanged && !readSessionRoleOverride(c, ws.roles).found) rolesBySession.delete(sid);
+      const desiredId = ws.getSessionRoleId(c), desiredSig = roleOverrideSig(desiredId ? ws.roles.get(desiredId) ?? null : null);
+      if (ws.lastSessionId === undefined || sessionChanged || branchChanged || desiredSig !== ws.lastAppliedRoleSig) {
+        await ws.applyActiveRole(desiredId, c, false);
+      } else { ws.baselines.reconcileManualChanges(pi, c); }
     },
     syncSessionLifecycle: async (c) => {
       ws.refresh(c);
       const sid = sessionKey(c);
       ws.trackers.reset(sid, ws.cwd);
       const ov = readSessionRoleOverride(c, ws.roles);
-      await ws.applyActiveRole(ov.found ? ov.roleId : defaultRoleId(ws.roles, ws.settings, c), c, false);
+      if (!ov.found) rolesBySession.delete(sid);
+      await ws.applyActiveRole(ov.found ? ov.roleId : defaultRoleId(ws.roles, ws.settings, c, warnOnce(c)), c, false);
     },
     runnerFor: (c) => {
       const scopedCtx = bindCtxToCwd(c, cwd);
