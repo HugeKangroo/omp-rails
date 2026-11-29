@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { computeSettlementKey, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
 import type { FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { aggregatePendingVerification } from "../flow/handoff.ts";
@@ -172,6 +174,30 @@ function extractEntryText(msg: any): string {
 export function normalizeRecipientSessionId(raw: string | null | undefined): string {
   const s = raw?.trim();
   return !s || s === "default" ? "__default__" : s;
+}
+
+export function isHostSubagentSession(ctx: any): boolean {
+  if (process.env.OMP_ENHANCE_SUBPROCESS === "1") return true;
+  const sm = ctx?.sessionManager;
+  if (!sm) return false;
+  let sessionFile = "";
+  let parentSession = "";
+  try {
+    const rawFile = typeof sm.getSessionFile === "function" ? sm.getSessionFile() : undefined;
+    if (typeof rawFile === "string") sessionFile = rawFile.trim();
+    const header = typeof sm.getHeader === "function" ? sm.getHeader() : undefined;
+    if (typeof header?.parentSession === "string") parentSession = header.parentSession.trim();
+  } catch {}
+  if (sessionFile && parentSession) {
+    const parentStem = path.resolve(parentSession.replace(/\.jsonl$/i, ""));
+    if (path.resolve(sessionFile).startsWith(`${parentStem}${path.sep}`)) return true;
+  }
+  if (sessionFile) {
+    const parentFile = `${path.dirname(path.resolve(sessionFile))}.jsonl`;
+    try { if (existsSync(parentFile)) return true; } catch {}
+  }
+  if (!sessionFile && parentSession && ctx?.hasUI === false) return true;
+  return false;
 }
 
 export function captureUserTranscriptCursor(ctx: any): UserTranscriptCursor | null {

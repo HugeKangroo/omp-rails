@@ -841,4 +841,105 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
       expect(Boolean(comp.spec.nodes.find((n) => n.id === "reporter__beta")?.isFinalWorkflowPhase)).toBe(false);
     }
   });
+
+  test("7. defaultRole='on' activates on top-level & forked sessions while NEVER hijacking native OMP task or __advisor subagent sessions", async () => {
+    const root = makeTempDir("omp-p23cd-subagent-");
+    const cwd = path.join(root, "proj");
+    const globalDir = path.join(root, "global-roles");
+    const lockPath = path.join(root, "plugins.lock.json");
+    const sessDir = path.join(root, "sessions", "-proj");
+    const mainStem = path.join(sessDir, "2026-11-29T06-36-56_main");
+    const mainFile = `${mainStem}.jsonl`;
+    const forkFile = path.join(sessDir, "2026-11-29T07-00-00_fork.jsonl");
+    const taskSubFile = path.join(mainStem, "PawnshopAssembly.jsonl");
+    const advisorSubFile = path.join(mainStem, "__advisor.jsonl");
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(mainStem, { recursive: true });
+    writeFileSync(mainFile, '{"type":"session","id":"main-1"}\n', "utf8");
+    writeFileSync(lockPath, JSON.stringify({
+      plugins: { "omp-enhance": { enabled: true, version: "0.1.0" } },
+      settings: { "omp-enhance": { defaultRole: "on" } },
+    }), "utf8");
+
+    const makeSessionProbe = (sessionId: string, sessionFile: string, parentSession?: string, hasUI = false) => {
+      let activeTools = ["read", "grep", "bash", "edit", "write", "enhance_mandate", "enhance_handoff", "enhance_flow", "enhance_job"];
+      const handlers = new Map<string, Array<(ev: any, ctx: any) => any>>();
+      const events: any[] = [];
+      const pi: any = {
+        cwd,
+        on(name: string, fn: any) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); },
+        registerTool() {},
+        registerCommand() {},
+        registerMessageRenderer() {},
+        sendMessage(msg: any) { events.push(msg); return true; },
+        getActiveTools: () => [...activeTools],
+        getAllTools: () => ["read", "grep", "bash", "edit", "write", "enhance_mandate", "enhance_handoff", "enhance_flow", "enhance_job"].map((name) => ({ name })),
+        async setActiveTools(next: string[]) { activeTools = [...next]; },
+        getThinkingLevel: () => "medium",
+        setThinkingLevel() {},
+        pi: { settings: {} },
+      };
+      ompEnhance(pi, {
+        globalRolesDir: globalDir,
+        builtinRolesDir: path.resolve(import.meta.dir, "../../roles"),
+        pluginLockPath: lockPath,
+      });
+      const ctx = {
+        cwd,
+        hasUI,
+        isProjectTrusted: true,
+        ui: { notify() {}, setStatus() {}, setWidget() {} },
+        sessionManager: {
+          getSessionId: () => sessionId,
+          getSessionFile: () => sessionFile,
+          getHeader: () => ({ type: "session", id: sessionId, ...(parentSession ? { parentSession } : {}) }),
+          getBranch: () => [],
+          getEntries: () => [],
+        },
+      };
+      const emit = async (name: string, ev: any = {}) => {
+        let out: any;
+        for (const fn of handlers.get(name) ?? []) {
+          const r = await fn(ev, ctx);
+          if (r !== undefined) out = r;
+        }
+        return out;
+      };
+      return { emit, activeTools: () => activeTools, events };
+    };
+
+    // 7a) Top-level main session -> activates coordinator (has enhance_flow, hides write/edit/bash)
+    const pMain = makeSessionProbe("main-1", mainFile, undefined, true);
+    await pMain.emit("session_start");
+    const mainPrompt = await pMain.emit("before_agent_start", { systemPrompt: ["BASE"] });
+    expect(pMain.activeTools()).toContain("enhance_flow");
+    expect(pMain.activeTools()).not.toContain("write");
+    expect(mainPrompt?.systemPrompt?.length).toBeGreaterThan(1);
+    await pMain.emit("session_shutdown");
+
+    // 7b) Top-level forked sibling session (parentSession is sibling .jsonl, NOT enclosing dir) -> STILL activates coordinator!
+    const pFork = makeSessionProbe("fork-1", forkFile, mainFile, true);
+    await pFork.emit("session_start");
+    const forkPrompt = await pFork.emit("before_agent_start", { systemPrompt: ["BASE"] });
+    expect(pFork.activeTools()).toContain("enhance_flow");
+    expect(pFork.activeTools()).not.toContain("write");
+    expect(forkPrompt?.systemPrompt?.length).toBeGreaterThan(1);
+    await pFork.emit("session_shutdown");
+
+    // 7c) Native OMP task subagent (nested inside parent stem + parentSession header) -> BYPASSES defaultRole='on', keeps write/edit/bash!
+    const pTask = makeSessionProbe("sub-asm-1", taskSubFile, mainFile, false);
+    await pTask.emit("session_start");
+    const taskPrompt = await pTask.emit("before_agent_start", { systemPrompt: ["BASE"] });
+    expect(pTask.activeTools()).toEqual(["read", "grep", "bash", "edit", "write"]);
+    expect(taskPrompt).toBeUndefined();
+    await pTask.emit("session_shutdown");
+
+    // 7d) Built-in OMP __advisor sub-session (nested inside parent stem without parentSession header) -> ALSO bypasses defaultRole='on'!
+    const pAdv = makeSessionProbe("sub-adv-1", advisorSubFile, undefined, false);
+    await pAdv.emit("session_start");
+    const advPrompt = await pAdv.emit("before_agent_start", { systemPrompt: ["BASE"] });
+    expect(pAdv.activeTools()).toEqual(["read", "grep", "bash", "edit", "write"]);
+    expect(advPrompt).toBeUndefined();
+    await pAdv.emit("session_shutdown");
+  });
 });

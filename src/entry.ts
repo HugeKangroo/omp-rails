@@ -14,6 +14,7 @@ import { ForegroundWorkflowController } from "./omp/workflow-fg.ts";
 import {
   branchOverrideSignature,
   defaultRoleId,
+  isHostSubagentSession,
   readSessionRoleOverride,
   sessionKey,
 } from "./omp/workspace.ts";
@@ -36,7 +37,7 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
     try {
       const ws = hub.getWorkspace(ctx);
       await ws.syncSessionLifecycle(ctx);
-      hub.replayUndeliveredSettlements(ctx, ws);
+      if (!isHostSubagentSession(ctx)) hub.replayUndeliveredSettlements(ctx, ws);
     } catch {}
   };
   for (const lifecycleEvent of ["session_start", "session_switch", "session_branch", "session_tree"] as const) {
@@ -49,6 +50,7 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
 
   pi.on("input", (event: any, ctx: any) => {
     try {
+      if (isHostSubagentSession(ctx)) return;
       hub.inputSync.onHostUserInput(event, ctx, (c) => {
         const originWs = hub.getWorkspace(c);
         return { originWs, allWorkspaces: hub.hydrateTrackedWorkspaces(originWs, c) };
@@ -58,9 +60,10 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
 
   pi.on("before_agent_start", async (event: any, ctx: any) => {
     try {
-      hub.setForegroundTurnActive(true);
+      const isSub = isHostSubagentSession(ctx);
+      if (!isSub) hub.setForegroundTurnActive(true);
       const ws = hub.getWorkspace(ctx);
-      if (!ws.store.isClosed()) reconcileJobs(ws.store);
+      if (!isSub && !ws.store.isClosed()) reconcileJobs(ws.store);
       ws.refresh(ctx);
       const sid = sessionKey(ctx);
       const curBranchSig = branchOverrideSignature(ctx);
@@ -74,12 +77,12 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
           ? ov.roleId
           : ws.rolesBySession.has(sid)
             ? ws.rolesBySession.get(sid)!
-            : defaultRoleId(ws.roles, ws.settings);
+            : defaultRoleId(ws.roles, ws.settings, ctx);
         await ws.applyActiveRole(next, ctx, false);
       } else {
         ws.baselines.reconcileManualChanges(pi, ctx);
       }
-      hub.syncGlobalUi(ctx, ws);
+      if (!isSub) hub.syncGlobalUi(ctx, ws);
       const role = ws.getActiveRole(ctx);
       if (!role) return undefined;
 

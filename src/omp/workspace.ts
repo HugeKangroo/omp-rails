@@ -18,7 +18,7 @@ import { migrateLegacySubStateMachine } from "../flow/workflow.ts";
 import { createGitWorktreeManager, isGitRepo } from "../flow/worktree.ts";
 import { discoverRolesWithDiagnostics } from "../roles/loader.ts";
 import { createFlowRoomUiAdapter, type FlowMonitorTarget } from "../ui/flow-room.ts";
-import { settleManagedFlowOutcome } from "./flow-delivery.ts";
+import { isHostSubagentSession, settleManagedFlowOutcome } from "./flow-delivery.ts";
 import { emitWorkspaceMessage } from "./hub-helpers.ts";
 import { createOmpRoleSessionRunner, createOmpSupervisorInspector } from "./session.ts";
 import { FlowSessionPool } from "./session-pool.ts";
@@ -69,8 +69,10 @@ function combineAbortSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | un
   return a ?? b;
 }
 
-export const defaultRoleId = (roles: Map<string, RoleSpec>, settings: EnhanceSettings): string | null => {
-  if (settings.defaultRole === null) return null;
+export { isHostSubagentSession };
+
+export const defaultRoleId = (roles: Map<string, RoleSpec>, settings: EnhanceSettings, ctx?: any): string | null => {
+  if (settings.defaultRole === null || isHostSubagentSession(ctx)) return null;
   const configured = roles.get(settings.defaultRole);
   if (configured && !isInternalRole(configured)) return configured.id;
   return roles.has("coordinator") ? "coordinator" : null;
@@ -306,7 +308,7 @@ export function createManagedWorkspace(
       const sid = sessionKey(c);
       if (rolesBySession.has(sid)) return rolesBySession.get(sid)!;
       const ov = readSessionRoleOverride(c, ws.roles);
-      return ov.found ? ov.roleId : defaultRoleId(ws.roles, ws.settings);
+      return ov.found ? ov.roleId : defaultRoleId(ws.roles, ws.settings, c);
     },
     getActiveRole: (c) => { const id = ws.getSessionRoleId(c); return id ? ws.roles.get(id) ?? null : null; },
     refresh: (c) => {
@@ -355,7 +357,7 @@ export function createManagedWorkspace(
       const sid = sessionKey(c);
       ws.trackers.reset(sid, ws.cwd);
       const ov = readSessionRoleOverride(c, ws.roles);
-      await ws.applyActiveRole(ov.found ? ov.roleId : defaultRoleId(ws.roles, ws.settings), c, false);
+      await ws.applyActiveRole(ov.found ? ov.roleId : defaultRoleId(ws.roles, ws.settings, c), c, false);
     },
     runnerFor: (c) => {
       const scopedCtx = bindCtxToCwd(c, cwd);
