@@ -5,7 +5,10 @@ import {
 } from "../core/settings.ts";
 import { EnhanceStore } from "../core/store.ts";
 import { markMachineStateInterrupted } from "../core/store-schema.ts";
-import type { EnhanceSettings, FlowGraphPatch, FlowGraphSpec, FlowRunResult, GraphValidationResult, HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
+import type {
+  EnhanceSettings, FlowGraphPatch, FlowGraphSpec, FlowRunResult, GraphValidationResult, HandoffEnvelope,
+  Mandate, RoleSpec, VerificationCheckItem,
+} from "../core/types.ts";
 import { executeFlowGraph, type LivePatchHandler, type LivePatchResult } from "../flow/executor.ts";
 import { validateFlowGraph } from "../flow/graph.ts";
 import { executeRoleFlow, type RoleSessionRunner, type RoleSupervisorConfig } from "../flow/orchestrator.ts";
@@ -34,6 +37,7 @@ export interface WorkspaceRuntime {
     ctx: any; originWs?: ManagedWorkspace; flowId?: string; roles: RoleSpec[]; mandate: Mandate;
     initialHandoff: HandoffEnvelope | null; maxRepairRounds: number; background: boolean; initiatorText?: string;
     signal?: AbortSignal; graphSpec?: FlowGraphSpec; graphValidation?: GraphValidationResult;
+    verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[];
   }): Promise<{ started: true; flowId: string; cwd: string; background: true; status: "running"; roleChain: string[]; goal: string } | FlowRunResult>;
   resumeManagedFlow(
     ctx: any, background: boolean, signal?: AbortSignal, originWs?: ManagedWorkspace, targetFlowId?: string,
@@ -366,13 +370,15 @@ export function createManagedWorkspace(
       }
       return await activePatchTarget.handler(patch, patchRoles ?? ws.roles);
     },
-    startManagedFlow: async ({ ctx: c, originWs, flowId: explicitId, roles: rList, mandate, initialHandoff, maxRepairRounds, background, initiatorText, signal, graphSpec, graphValidation }) => {
+    startManagedFlow: async ({ ctx: c, originWs, flowId: explicitId, roles: rList, mandate, initialHandoff, maxRepairRounds, background, initiatorText, signal, graphSpec, graphValidation, verifiedSourceFlowId, inheritedVerificationChecks }) => {
       const roleChain = graphSpec ? graphSpec.nodes.map((n) => n.id) : rList.map((r) => r.id);
       const roleSnapshots: Record<string, RoleSpec> = {};
       for (const r of rList) roleSnapshots[r.id] = structuredClone(r);
       const flowId = room.beginFlow({
         flowId: explicitId, mandateId: mandate.id, goal: mandate.goal, roleChain, maxRepairRounds,
         lastHandoffId: initialHandoff?.id ?? null, initiatorText, roleSnapshots, ctx: c,
+        ...(verifiedSourceFlowId ? { verifiedSourceFlowId } : {}),
+        ...(inheritedVerificationChecks?.length ? { inheritedVerificationChecks } : {}),
         ...(graphValidation ? { leaseMode: graphValidation.leaseMode } : {}),
       });
       const effSignal = combineAbortSignals(signal, room.getAbortSignal());

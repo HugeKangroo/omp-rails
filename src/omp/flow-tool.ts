@@ -1,12 +1,13 @@
 import { canRoleUseCompanionTool } from "../core/policy.ts";
 import { ProjectBusyError } from "../core/store.ts";
-import type { FlowMachineState, HandoffEnvelope } from "../core/types.ts";
+import type { FlowMachineState } from "../core/types.ts";
 import { evaluateHumanReply } from "../flow/human-policy.ts";
 import { getUnmetResumeDependencies } from "../flow/machine-helpers.ts";
 import { isCheckpointResumable, parseDirectedSteer, snapshotFromCheckpoint } from "../flow/state.ts";
 import { migrateLegacySubStateMachine, resolveLegacyTargetNodeId } from "../flow/workflow.ts";
 import { buildFlowToolParameters, type SchemaKitLike } from "./flow-schema.ts";
-import { buildAndValidateStartGraph, formatGraphWavesSummary, parsePatchObject } from "./graph-dispatch.ts";
+import { executeStartFlowTool } from "./flow-tool-start.ts";
+import { parsePatchObject } from "./graph-dispatch.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import {
   collectNonTerminalFlowCandidates,
@@ -17,11 +18,6 @@ import {
 import type { ManagedWorkspace } from "./workspace.ts";
 
 const asString = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-const asStringArray = (v: unknown): string[] | undefined => {
-  if (!Array.isArray(v)) return undefined;
-  const items = v.filter((it): it is string => typeof it === "string" && it.trim().length > 0);
-  return items.length > 0 ? items : undefined;
-};
 
 const toolResult = (payload: unknown, isError = false) => ({
   content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
@@ -345,91 +341,7 @@ export function registerFlowTool(
         }
 
         if (action !== "start") throw new Error(`Unknown enhance_flow action "${action}".`);
-
-        const targetWs = hub.resolveTargetWorkspace(originWs, reqCwd, ctx);
-        targetWs.refresh(ctx);
-        const sid = originWs.getSessionId(ctx), goal = asString(params.goal);
-        const priorSessionMandate = targetWs.store.getActiveMandate({ sessionId: sid });
-        const existingMandate = goal ? null : priorSessionMandate;
-        const previewGoal = goal ?? existingMandate?.goal;
-        if (!previewGoal) throw new Error("enhance_flow requires a goal or an active mandate.");
-
-        const built = buildAndValidateStartGraph({
-          params, goal: previewGoal, cwd: targetWs.cwd, rolesMap: targetWs.roles,
-          defaultMaxRepairRounds: targetWs.settings.flowMaxRepairRounds,
-        });
-        if (!built.validation.ok) {
-          return toolResult({
-            started: false,
-            invalidGraph: true,
-            issues: built.validation.issues,
-            error: `Flow graph validation failed: ${built.validation.issues.map((i) => i.message).join(" | ")}`,
-          }, true);
-        }
-        const { roles, spec, validation, isGraphMode } = built;
-        const perm = canRoleUseCompanionTool(activeRole, "enhance_flow", "start", roles);
-        if (!perm.allowed) throw new Error(perm.reason);
-        if (targetWs.room.hasActiveLeaseOwnership()) {
-          const activeId = targetWs.room.getSnapshot().flowId ?? "unknown";
-          return toolResult({
-            error: `项目 ${targetWs.cwd} 已有正在运行的协作 Flow (${activeId})；可通过 steer 留言、/flow 查看或 cancel 取消。`,
-            started: false, busy: true, cwd: targetWs.cwd, activeFlowId: activeId, ownerPid: process.pid,
-          }, true);
-        }
-
-        if (originWs.settings.flowRoutingMode === "manual") {
-          return toolResult({
-            started: false, blockedByRoutingMode: "manual",
-            suggestion: "Automatic Flow dispatch is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance.",
-          });
-        }
-        if (originWs.settings.flowRoutingMode === "ask") {
-          const planSummary = isGraphMode ? formatGraphWavesSummary(spec, validation) : roles.map((r) => r.id).join(" → ");
-          if (ctx?.hasUI) {
-            if (typeof ctx?.ui?.confirm !== "function") return toolResult({ started: false, declined: true, reason: "Interactive confirmation unavailable under flowRoutingMode=ask." });
-            const ok = (await ctx.ui.confirm("启动后台专员协作 Flow？", `目录: ${targetWs.cwd}\n编排计划: ${planSummary}\n目标: ${previewGoal}`)) === true;
-            if (!ok) return toolResult({ started: false, declined: true, reason: "User declined multi-role Flow dispatch." });
-          } else if (params.confirmed !== true) {
-            return toolResult({
-              started: false, requiresConfirmation: true, cwd: targetWs.cwd, goal: previewGoal, planSummary, roles: roles.map((r) => r.id),
-              reason: 'flowRoutingMode is "ask" without interactive UI; confirm the plan and re-call with confirmed=true to start.',
-            });
-          }
-        }
-
-        const flowId = `flow-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-        const effectiveLeaseMode = isGraphMode ? validation.leaseMode : "write_main";
-        const preflightLease = effectiveLeaseMode === "write_main"
-          ? targetWs.store.acquireProjectFlowLease(flowId, process.pid)
-          : targetWs.store.acquireScopedFlowLease(flowId, effectiveLeaseMode, process.pid);
-        try {
-          const reqConstraints = asStringArray(params.constraints);
-          const reqAcceptance = asStringArray(params.acceptance);
-          const mandate = goal
-            ? targetWs.store.upsertMandate({ goal, constraints: reqConstraints, acceptance: reqAcceptance, flowId })
-            : existingMandate!;
-          const initialHandoffId = asString(params.initialHandoffId);
-          let initialHandoff: HandoffEnvelope | null = initialHandoffId
-            ? (targetWs.store.getHandoff(initialHandoffId) ?? (originWs !== targetWs ? originWs.store.getHandoff(initialHandoffId) : null))
-            : (!goal ? targetWs.store.getLatestHandoff(mandate.id) : (priorSessionMandate ? targetWs.store.getLatestHandoff(priorSessionMandate.id) : null));
-          if (!initialHandoff && targetWs.cwd === originWs.cwd && roles.length > 0) {
-            initialHandoff = hub.seedLocalChangesHandoff(originWs, sid, mandate, roles[0]!.id);
-          }
-          const maxRepairRounds = spec.policies.maxRepairRounds;
-          const background = params.wait === true ? false : Boolean(ctx?.hasUI);
-          const started = await targetWs.startManagedFlow({
-            ctx, originWs, flowId, roles, mandate, initialHandoff, maxRepairRounds, background,
-            ...(background ? {} : { signal }),
-            ...(isGraphMode ? { graphSpec: spec, graphValidation: validation } : {}),
-          });
-          hub.syncGlobalUi(ctx, originWs);
-          return toolResult(decorateFlowDeliveryPayload({ ...(started as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) }));
-        } catch (startErr) {
-          if (!targetWs.room.hasActiveLeaseOwnership() || targetWs.room.getSnapshot().flowId !== flowId) {
-            try { targetWs.store.releaseProjectFlowLease(flowId, preflightLease.leaseToken); } catch {}
-          }
-          throw startErr;
-        }
+        return await executeStartFlowTool({ hub, originWs, activeRole, params, reqCwd, ctx, signal, toolResult });
       } catch (error) {
         if (error instanceof ProjectBusyError) {
           return toolResult({

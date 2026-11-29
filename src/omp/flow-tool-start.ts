@@ -1,0 +1,122 @@
+import { canRoleUseCompanionTool } from "../core/policy.ts";
+import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
+import { buildAndValidateStartGraph, formatGraphWavesSummary } from "./graph-dispatch.ts";
+import type { WorkspaceHub } from "./hub.ts";
+import { decorateFlowDeliveryPayload, resolveVerifyFollowupContext } from "./hub-helpers.ts";
+import type { ManagedWorkspace } from "./workspace.ts";
+
+const asString = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+const asStringArray = (v: unknown): string[] | undefined => {
+  if (!Array.isArray(v)) return undefined;
+  const items = v.filter((it): it is string => typeof it === "string" && it.trim().length > 0);
+  return items.length > 0 ? items : undefined;
+};
+
+export interface StartFlowToolInput {
+  hub: WorkspaceHub;
+  originWs: ManagedWorkspace;
+  activeRole: RoleSpec | null;
+  params: Record<string, unknown>;
+  reqCwd?: string;
+  ctx: any;
+  signal?: AbortSignal;
+  toolResult: (payload: unknown, isError?: boolean) => unknown;
+}
+
+export async function executeStartFlowTool(input: StartFlowToolInput): Promise<unknown> {
+  const { hub, originWs, activeRole, params, reqCwd, ctx, signal, toolResult } = input;
+  const targetWs = hub.resolveTargetWorkspace(originWs, reqCwd, ctx);
+  targetWs.refresh(ctx);
+  const sid = originWs.getSessionId(ctx), goal = asString(params.goal);
+  const verifyFromFlowId = asString(params.verifyFromFlowId);
+  const followup = verifyFromFlowId ? resolveVerifyFollowupContext(targetWs, verifyFromFlowId) : null;
+  const priorSessionMandate = targetWs.store.getActiveMandate({ sessionId: sid });
+  const existingMandate = goal || followup ? null : priorSessionMandate;
+  const effectiveGoal = goal ?? followup?.defaultGoal ?? existingMandate?.goal;
+  if (!effectiveGoal) throw new Error("enhance_flow requires a goal or an active mandate.");
+
+  const built = buildAndValidateStartGraph({
+    params, goal: effectiveGoal, cwd: targetWs.cwd, rolesMap: targetWs.roles,
+    defaultMaxRepairRounds: targetWs.settings.flowMaxRepairRounds,
+  });
+  if (!built.validation.ok) {
+    return toolResult({
+      started: false,
+      invalidGraph: true,
+      issues: built.validation.issues,
+      error: `Flow graph validation failed: ${built.validation.issues.map((i) => i.message).join(" | ")}`,
+    }, true);
+  }
+  const { roles, spec, validation, isGraphMode } = built;
+  const perm = canRoleUseCompanionTool(activeRole, "enhance_flow", "start", roles);
+  if (!perm.allowed) throw new Error(perm.reason);
+  if (targetWs.room.hasActiveLeaseOwnership()) {
+    const activeId = targetWs.room.getSnapshot().flowId ?? "unknown";
+    return toolResult({
+      error: `项目 ${targetWs.cwd} 已有正在运行的协作 Flow (${activeId})；可通过 steer 留言、/flow 查看或 cancel 取消。`,
+      started: false, busy: true, cwd: targetWs.cwd, activeFlowId: activeId, ownerPid: process.pid,
+    }, true);
+  }
+
+  if (originWs.settings.flowRoutingMode === "manual") {
+    return toolResult({
+      started: false, blockedByRoutingMode: "manual",
+      suggestion: "Automatic Flow dispatch is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance.",
+    });
+  }
+  if (originWs.settings.flowRoutingMode === "ask") {
+    const planSummary = isGraphMode ? formatGraphWavesSummary(spec, validation) : roles.map((r) => r.id).join(" → ");
+    if (ctx?.hasUI) {
+      if (typeof ctx?.ui?.confirm !== "function") return toolResult({ started: false, declined: true, reason: "Interactive confirmation unavailable under flowRoutingMode=ask." });
+      const ok = (await ctx.ui.confirm("启动后台专员协作 Flow？", `目录: ${targetWs.cwd}\n编排计划: ${planSummary}\n目标: ${effectiveGoal}`)) === true;
+      if (!ok) return toolResult({ started: false, declined: true, reason: "User declined multi-role Flow dispatch." });
+    } else if (params.confirmed !== true) {
+      return toolResult({
+        started: false, requiresConfirmation: true, cwd: targetWs.cwd, goal: effectiveGoal, planSummary, roles: roles.map((r) => r.id),
+        reason: 'flowRoutingMode is "ask" without interactive UI; confirm the plan and re-call with confirmed=true to start.',
+      });
+    }
+  }
+
+  const flowId = `flow-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const effectiveLeaseMode = isGraphMode ? validation.leaseMode : "write_main";
+  const preflightLease = effectiveLeaseMode === "write_main"
+    ? targetWs.store.acquireProjectFlowLease(flowId, process.pid)
+    : targetWs.store.acquireScopedFlowLease(flowId, effectiveLeaseMode, process.pid);
+  try {
+    const reqConstraints = [...new Set([...(followup?.mergedConstraints ?? []), ...(asStringArray(params.constraints) ?? [])])];
+    const reqAcceptance = [...new Set([...(followup?.pendingVerification ?? []), ...(asStringArray(params.acceptance) ?? [])])];
+    const mandate = (goal || followup)
+      ? targetWs.store.upsertMandate({ goal: effectiveGoal, constraints: reqConstraints, acceptance: reqAcceptance, flowId })
+      : existingMandate!;
+    const initialHandoffId = asString(params.initialHandoffId);
+    let initialHandoff: HandoffEnvelope | null = initialHandoffId
+      ? (targetWs.store.getHandoff(initialHandoffId) ?? (originWs !== targetWs ? originWs.store.getHandoff(initialHandoffId) : null))
+      : followup?.initialHandoff
+        ?? (!goal ? targetWs.store.getLatestHandoff(mandate.id) : (priorSessionMandate ? targetWs.store.getLatestHandoff(priorSessionMandate.id) : null));
+    if (!initialHandoff && targetWs.cwd === originWs.cwd && roles.length > 0) {
+      initialHandoff = hub.seedLocalChangesHandoff(originWs, sid, mandate, roles[0]!.id);
+    }
+    const maxRepairRounds = spec.policies.maxRepairRounds;
+    const background = params.wait === true ? false : Boolean(ctx?.hasUI);
+    const started = await targetWs.startManagedFlow({
+      ctx, originWs, flowId, roles, mandate, initialHandoff, maxRepairRounds, background,
+      ...(background ? {} : { signal }),
+      ...(isGraphMode ? { graphSpec: spec, graphValidation: validation } : {}),
+      ...(followup ? { verifiedSourceFlowId: followup.sourceFlowId, inheritedVerificationChecks: followup.inheritedChecks } : {}),
+    });
+    hub.syncGlobalUi(ctx, originWs);
+    const meta = followup
+      ? { verifiedSourceFlowId: followup.sourceFlowId, artifactIntegrity: followup.artifactChecks, hasArtifactDrift: followup.hasArtifactDrift }
+      : {};
+    return toolResult(decorateFlowDeliveryPayload(
+      { ...(started as object), ...meta, ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) },
+      followup ? { inheritedChecks: followup.inheritedChecks } : undefined,
+    ));
+  } catch (startErr) {
+    if (!targetWs.room.hasActiveLeaseOwnership() || targetWs.room.getSnapshot().flowId !== flowId) {
+      try { targetWs.store.releaseProjectFlowLease(flowId, preflightLease.leaseToken); } catch {}
+    }
+    throw startErr;
+  }
+}

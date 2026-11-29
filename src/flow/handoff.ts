@@ -8,15 +8,19 @@ import {
 import { hasWriteBoundary, isRoleReadOnly, isValidExecutionEvidence } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type {
-  ArtifactRecord, HandoffEnvelope, HandoffVerdict, Mandate, ObservedToolCall, ReworkCategory, RoleSpec,
-  UsageSummary, VerificationEvidenceRecord, VerificationScope, VerifiedFact,
+  ArtifactRecord, EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, HandoffVerdict, Mandate,
+  ObservedToolCall, ReworkCategory, RoleSpec, UsageSummary, VerificationCheckItem,
+  VerificationEvidenceRecord, VerificationScope, VerifiedFact,
 } from "../core/types.ts";
 import {
   countFileLines, extractEvidenceLineRange, isRecognizedTestCommand, MAX_LINE_CHECK_BYTES,
   stripEvidenceSelectorAndNotes, verifyAlgoDeliverables, verifyQaTestExecution,
 } from "./evidence.ts";
+import {
+  aggregatePendingVerification, buildInheritedCheckSeeds, verifyDeliverableCoverage, verifyEvidenceGapConsistency,
+} from "./handoff-coverage.ts";
 
-export { isRecognizedTestCommand };
+export { aggregatePendingVerification, buildInheritedCheckSeeds, isRecognizedTestCommand };
 
 const TEST_GLOBS = ["test/**", "tests/**", "**/*.test.*", "**/*.spec.*"] as const;
 
@@ -53,6 +57,8 @@ export interface CreateHandoffInput {
   observedCalls?: readonly ObservedToolCall[];
   verifiedFacts?: readonly VerifiedFact[];
   verificationScope?: VerificationScope | null;
+  expectedCoverage?: readonly ExpectedCoverageSpec[];
+  evidenceContracts?: readonly EvidenceContractSpec[];
   reworkCategory?: ReworkCategory | null;
   openRisks?: readonly string[];
   questionsForUser?: readonly string[];
@@ -264,6 +270,45 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     ...(input.flowId ? { flowId: input.flowId } : {}),
   });
 
+  const normalizeCheckItem = (raw: VerificationCheckItem): VerificationCheckItem | null => {
+    const id = raw.id?.trim();
+    if (!id) return null;
+    const rawArtPath = raw.artifactPath?.trim();
+    const relArtPath = rawArtPath ? normalizeRelPath(path.relative(resolvedCwd, path.resolve(resolvedCwd, rawArtPath))) : undefined;
+    const liveArt = relArtPath ? after.get(relArtPath) : undefined;
+    const evidenceRef = raw.evidenceRef?.trim();
+    if (raw.status === "passed") {
+      if (evidenceRef) {
+        const stripped = stripEvidenceSelectorAndNotes(evidenceRef);
+        const normEv = stripped ? normalizeRelPath(path.relative(resolvedCwd, path.resolve(resolvedCwd, stripped))) : "";
+        const evOk = allowedEvidence.has(evidenceRef) || (hasValidTool && Boolean(normEv && after.has(normEv)));
+        if (!evOk) {
+          throw new Error(`Unverified verificationScope.checks evidenceRef "${evidenceRef}" for passed check "${id}".`);
+        }
+      } else if (input.role.exit.requireToolEvidence && !hasValidTool) {
+        throw new Error(`Passed verification check "${id}" requires observed tool evidence or explicit evidenceRef.`);
+      }
+      if (raw.artifactSha256?.trim() && liveArt && raw.artifactSha256.trim() !== liveArt.sha256) {
+        throw new Error(
+          `Stale artifactSha256 on passed check "${id}" for "${relArtPath}": receipt=${raw.artifactSha256.trim().slice(0, 12)}, current=${liveArt.sha256.slice(0, 12)}.`,
+        );
+      }
+    }
+    const sha = raw.artifactSha256?.trim() || liveArt?.sha256;
+    return {
+      id,
+      ...(raw.label?.trim() ? { label: raw.label.trim() } : {}),
+      status: raw.status,
+      ...(relArtPath ? { artifactPath: relArtPath } : {}),
+      ...(sha ? { artifactSha256: sha } : {}),
+      ...(evidenceRef ? { evidenceRef } : {}),
+      ...(raw.detail?.trim() ? { detail: raw.detail.trim() } : {}),
+    };
+  };
+
+  const normalizedChecks = input.verificationScope?.checks
+    ?.map(normalizeCheckItem)
+    .filter((c): c is VerificationCheckItem => c !== null);
   const normalizedScope = input.verificationScope
     ? {
         checked: input.verificationScope.checked.map((s) => s.trim()).filter(Boolean),
@@ -273,8 +318,15 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
         ...(input.verificationScope.environmentGaps?.length
           ? { environmentGaps: input.verificationScope.environmentGaps.map((s) => s.trim()).filter(Boolean) }
           : {}),
+        ...(normalizedChecks && normalizedChecks.length > 0 ? { checks: normalizedChecks } : {}),
       }
     : undefined;
+  if (input.verdict === "ready" && !input.isConsultation) {
+    const coverageSpecs = [...(input.role.exit.expectedCoverage ?? []), ...(input.expectedCoverage ?? [])];
+    if (coverageSpecs.length > 0) verifyDeliverableCoverage(resolvedCwd, coverageSpecs, normalizedScope);
+    const contracts = [...(input.role.exit.evidenceContracts ?? []), ...(input.evidenceContracts ?? [])];
+    verifyEvidenceGapConsistency(resolvedCwd, observedCalls, verifiedFacts, summary, normalizedScope, contracts);
+  }
   const envelope: HandoffEnvelope = {
     id: randomUUID(), mandateId: mandate.id, mandateRev: mandate.rev,
     parentHandoffId: input.parentHandoffId ?? null, fromRole: input.role.id,

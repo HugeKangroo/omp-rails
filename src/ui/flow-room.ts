@@ -1,7 +1,8 @@
 import path from "node:path";
+import type { ObservedToolCall, RoomEntry } from "../core/types.ts";
+import { aggregatePendingVerification } from "../flow/handoff.ts";
 import type { FlowRoomSnapshot, FlowRoomStatus, FlowRoomUiAdapter } from "../flow/state.ts";
 import { FlowRoomManager } from "../flow/state.ts";
-import type { ObservedToolCall, RoomEntry } from "../core/types.ts";
 import {
   renderConcurrentWidgetSummary, renderGraphNodeInspectorSection, renderWaveOverviewBar,
 } from "./flow-graph-view.ts";
@@ -46,10 +47,20 @@ export function flowStatusIcon(status: string): string {
   return "○";
 }
 
-function snapshotStatusBadge(snap: Pick<FlowRoomSnapshot, "status" | "stages">): { text: string; color: string } {
+function snapshotPendingItems(snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks">): string[] {
+  if (snap.status !== "completed" || snap.stages.at(-1)?.envelope?.verdict === "rejected") return [];
+  return aggregatePendingVerification(snap.stages.map((st) => st.envelope), {
+    inheritedChecks: snap.inheritedVerificationChecks,
+  }).pending;
+}
+
+function snapshotStatusBadge(snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks">): { text: string; color: string } {
   const s = snap.status;
   if (s === "completed" && snap.stages.at(-1)?.envelope?.verdict === "rejected") {
     return { text: "✓ 审查完成（发现阻断项）", color: "warning" };
+  }
+  if (s === "completed" && snapshotPendingItems(snap).length > 0) {
+    return { text: "◐ 已完成（待验证）", color: "warning" };
   }
   return s === "running" ? { text: "● 运行中", color: "accent" }
     : s === "waiting_input" ? { text: "? 待你确认", color: "warning" }
@@ -130,6 +141,15 @@ export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, e
   if (snapshot.graphSnapshot?.mergedRef) {
     const sha = snapshot.graphSnapshot.mergedCommitSha ? ` (${snapshot.graphSnapshot.mergedCommitSha.slice(0, 12)})` : "";
     lines.push(`${fg("border", "│")} ${fg("success", padLeftCell(`📦 交付引用: ${snapshot.graphSnapshot.mergedRef}${sha}`, inner))} ${fg("border", "│")}`);
+  }
+  const pendingItems = snapshotPendingItems(snapshot);
+  if (pendingItems.length > 0) {
+    lines.push(`${fg("border", "│")} ${fg("warning", padLeftCell(`⏳ 待验证项 (${pendingItems.length}):`, inner))} ${fg("border", "│")}`);
+    for (const item of pendingItems) {
+      for (const row of wrapPlainText(`- ${item}`, Math.max(16, inner - 2), 3)) {
+        lines.push(`${fg("border", "│")} ${fg("warning", padLeftCell(`  ${row}`, inner))} ${fg("border", "│")}`);
+      }
+    }
   }
   for (const entry of snapshot.entries) {
     for (const row of renderChatBubbleLines(entry, inner, { maxBodyLines: expanded ? 5 : 2, theme })) lines.push(`${fg("border", "│")} ${row} ${fg("border", "│")}`);
@@ -247,10 +267,15 @@ export function parseFlowOverlayInput(data: string, kb?: any): MonitorInputEvent
 function buildInspectorLines(snap: FlowRoomSnapshot, selected: RoomEntry | undefined, rightW: number, cwd?: string): string[] {
   const stage = selected?.stageId ? snap.stages.find((s) => s.stageId === selected.stageId) : undefined;
   if (!stage) {
+    const pendingItems = snapshotPendingItems(snap);
     const lines = [
       ...(cwd ? [`目录: ${cwd}`] : []),
       `Flow: ${snap.flowId ?? "(空闲)"}`,
       `状态: ${snapshotStatusBadge(snap).text}${snap.remoteOwnerPid ? ` (在另一窗口运行 pid=${snap.remoteOwnerPid})` : ""}`,
+      ...(pendingItems.length > 0 ? [
+        `待验证项 (${pendingItems.length}):`,
+        ...pendingItems.flatMap((it) => wrapPlainText(`- ${it}`, Math.max(16, rightW - 2), 4)),
+      ] : []),
       ...(snap.updatedAt ? [`更新时间: ${snap.updatedAt}`] : []),
       `专员链: ${snap.roleChain.length > 0 ? snap.roleChain.join(" → ") : "(无)"}`, "─".repeat(Math.min(28, rightW)),
       selected ? `发言者: ${selected.speaker} (${selected.badge ?? "消息"})` : "说明: 只读监控窗；任务派发与补充回答请在 /coord 聊天框进行",

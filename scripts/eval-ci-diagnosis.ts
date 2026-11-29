@@ -689,11 +689,31 @@ function runDryRunSelfCheck(sandboxRoot: string): void {
   );
 }
 
+export interface CiFairnessConfig {
+  toolParity: boolean;
+  bashAllowedForAllArms: boolean;
+  identicalBasePrompt: boolean;
+}
+
+export function buildCiArmLaunchConfig(arm: EvalArm, allowBashAll = false): {
+  toolsArg: string;
+  extensionArgs: string[];
+  fairness: CiFairnessConfig;
+} {
+  const toolsArg = allowBashAll ? "read,grep,glob,find,bash" : "read,grep,glob,find";
+  return {
+    toolsArg,
+    extensionArgs: arm === "vanilla-omp" ? ["--tools", toolsArg] : ["--tools", toolsArg, "--extension", repoRoot],
+    fairness: { toolParity: true, bashAllowedForAllArms: allowBashAll, identicalBasePrompt: true },
+  };
+}
+
 async function runLiveArmTrial(options: {
   spec: CiPilotCaseSpec;
   arm: EvalArm;
   model: string;
   sandboxRoot: string;
+  allowBashAll?: boolean;
 }): Promise<PilotTrialRecord> {
   const trialId = randomUUID();
   const caseDir = path.join(options.sandboxRoot, `${options.spec.id}-${options.arm}`);
@@ -720,6 +740,7 @@ async function runLiveArmTrial(options: {
     "3. 一条可区分候选原因的最小复验命令，或（当证据不足时）下一步具体取证动作。",
   ].join("\n");
 
+  const launchCfg = buildCiArmLaunchConfig(options.arm, options.allowBashAll === true);
   const args = [
     ompBin, "--mode", "rpc", "--no-ui",
     "--config", cfgPath,
@@ -728,9 +749,7 @@ async function runLiveArmTrial(options: {
     "--cwd", caseDir,
     "--no-session", "--no-skills", "--no-rules", "--no-context-files",
     "--no-lsp", "--no-extensions", "--no-title", "--auto-approve",
-    ...(options.arm === "vanilla-omp"
-      ? ["--tools", "read,grep,glob,find"]
-      : ["--extension", repoRoot]),
+    ...launchCfg.extensionArgs,
   ];
 
   const startedMs = Date.now();
@@ -970,12 +989,14 @@ async function main(): Promise<void> {
       : null;
     const activeCases = selectedCaseIds ? PILOT_CASES.filter((c) => selectedCaseIds.has(c.id)) : PILOT_CASES;
     assert(activeCases.length > 0, "At least one valid --cases value is required.");
+    const allowBashAll = argv.includes("--allow-bash-all");
+    const fairnessConfig = buildCiArmLaunchConfig("vanilla-omp", allowBashAll).fairness;
     const trials: PilotTrialRecord[] = [];
 
     for (const spec of activeCases) {
       for (const arm of arms) {
-        console.log(`running [${spec.id}] arm=${arm} model=${model}...`);
-        const record = await runLiveArmTrial({ spec, arm, model, sandboxRoot });
+        console.log(`running [${spec.id}] arm=${arm} model=${model} bashAll=${allowBashAll}...`);
+        const record = await runLiveArmTrial({ spec, arm, model, sandboxRoot, allowBashAll });
         trials.push(record);
         console.log(
           `  -> passed=${record.score.passed && !record.failed} failed=${record.failed} duration=${record.durationMs}ms tokens=${record.inputTokens + record.outputTokens} cost=$${record.costUsd}${record.error ? ` err=${record.error}` : ""}`,
@@ -1007,7 +1028,7 @@ async function main(): Promise<void> {
     mkdirSync(path.dirname(reportPath), { recursive: true });
     writeFileSync(
       reportPath,
-      JSON.stringify({ generatedAt: new Date().toISOString(), model, summaryByArm: byArm, blindBundle: bundle.blindItems, answerKey: bundle.answerKey, trials }, null, 2) + "\n",
+      JSON.stringify({ generatedAt: new Date().toISOString(), model, fairnessConfig, summaryByArm: byArm, blindBundle: bundle.blindItems, answerKey: bundle.answerKey, trials }, null, 2) + "\n",
       "utf8",
     );
     console.log(`saved CI pilot report: ${reportPath}`);

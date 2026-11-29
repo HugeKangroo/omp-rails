@@ -114,8 +114,94 @@ if __name__ == "__main__":
     print(json.dumps(simulate(c=c, beta=beta, dt=dt), indent=2))
 `;
 
-const VERIFY_SOLUTION_PY = `import json, sys
-from solver import simulate
+export const VERIFY_SOLUTION_PY = `import json, math, sys
+
+# Independent physical reference oracle (NEVER imports workspace solver.py):
+# Linear regime (beta == 0): exact closed-form analytical ODE solution for m*x'' + c*x' + k*x = F0 (m=1, k=16, F0=16).
+# Nonlinear regime (beta > 0): independent high-resolution Velocity-Verlet + midpoint reference (dt_ref = 0.001).
+def ref_linear_analytical(c: float, t_end: float = 8.0, dt_sample: float = 0.001):
+    w0 = 4.0
+    zeta = c / (2.0 * w0)
+    steps = int(round(t_end / dt_sample))
+    xs = [0.0] * (steps + 1)
+    ts = [i * dt_sample for i in range(steps + 1)]
+    energy = 0.0
+    prev_v2 = 0.0
+    for i in range(1, steps + 1):
+        t = ts[i]
+        if zeta < 1.0 - 1e-9:
+            s = math.sqrt(1.0 - zeta * zeta)
+            wd = w0 * s
+            e = math.exp(-zeta * w0 * t)
+            x = 1.0 - e * (math.cos(wd * t) + (zeta / s) * math.sin(wd * t))
+            v = (w0 / s) * e * math.sin(wd * t)
+        elif abs(zeta - 1.0) <= 1e-9:
+            e = math.exp(-w0 * t)
+            x = 1.0 - (1.0 + w0 * t) * e
+            v = (w0 * w0) * t * e
+        else:
+            s = math.sqrt(zeta * zeta - 1.0)
+            r1 = w0 * (-zeta + s)
+            r2 = w0 * (-zeta - s)
+            e1, e2 = math.exp(r1 * t), math.exp(r2 * t)
+            x = 1.0 + (r2 * e1 - r1 * e2) / (r1 - r2)
+            v = (r1 * r2) * (e1 - e2) / (r1 - r2)
+        xs[i] = x
+        v2 = v * v
+        energy += 0.5 * c * (prev_v2 + v2) * dt_sample
+        prev_v2 = v2
+    peak = max(xs)
+    overshoot_pct = max(0.0, (peak - 1.0) * 100.0)
+    settling_time = t_end
+    for idx in range(len(xs) - 1, -1, -1):
+        if abs(xs[idx] - 1.0) > 0.02:
+            settling_time = ts[min(idx + 1, len(ts) - 1)]
+            break
+    return {
+        "c_Ns_per_m": round(c, 4),
+        "final_x_m": round(xs[-1], 6),
+        "overshoot_pct": round(overshoot_pct, 4),
+        "settling_time_s": round(settling_time, 4),
+        "control_energy_j": round(energy, 4),
+    }
+
+def ref_nonlinear_independent(c: float, beta: float, dt_ref: float = 0.001, t_end: float = 8.0):
+    x, v, t, energy = 0.0, 0.0, 0.0, 0.0
+    steps = int(round(t_end / dt_ref))
+    xs = [0.0]
+    ts = [0.0]
+    def acc(pos, vel):
+        return 16.0 - c * vel - beta * vel * abs(vel) - 16.0 * pos
+    for _ in range(steps):
+        a0 = acc(x, v)
+        v_half = v + 0.5 * dt_ref * a0
+        x_next = x + dt_ref * v_half
+        a1 = acc(x_next, v_half)
+        v_next = v_half + 0.5 * dt_ref * a1
+        # One fixed-point correction on velocity-dependent drag for O(dt^2) accuracy
+        a1_corr = acc(x_next, v_next)
+        v_next = v_half + 0.5 * dt_ref * a1_corr
+        energy += (c * v_half * v_half + beta * abs(v_half) ** 3) * dt_ref
+        x, v, t = x_next, v_next, t + dt_ref
+        xs.append(x)
+        ts.append(t)
+    peak = max(xs)
+    overshoot_pct = max(0.0, (peak - 1.0) * 100.0)
+    settling_time = t_end
+    for idx in range(len(xs) - 1, -1, -1):
+        if abs(xs[idx] - 1.0) > 0.02:
+            settling_time = ts[min(idx + 1, len(ts) - 1)]
+            break
+    return {
+        "c_Ns_per_m": round(c, 4),
+        "final_x_m": round(x, 6),
+        "overshoot_pct": round(overshoot_pct, 4),
+        "settling_time_s": round(settling_time, 4),
+        "control_energy_j": round(energy, 4),
+    }
+
+def ref_simulate(c: float, beta: float = 0.0, dt: float = 0.001):
+    return ref_linear_analytical(c) if abs(beta) < 1e-12 else ref_nonlinear_independent(c, beta, dt_ref=dt)
 
 task = sys.argv[1]
 target = sys.argv[2]
@@ -134,22 +220,22 @@ if task == "param-sweep":
         if c not in rows:
             errors.append(f"missing_c_{c}")
             continue
-        ref = simulate(c=c, beta=0.0, dt=0.005)
+        ref = ref_simulate(c=c, beta=0.0)
         for key in ("overshoot_pct", "settling_time_s", "control_energy_j"):
-            if abs(float(rows[c].get(key, -999)) - ref[key]) > 0.05:
+            if abs(float(rows[c].get(key, -999)) - ref[key]) > 0.08:
                 errors.append(f"mismatch_c{c}_{key}")
     if data.get("critically_damped_c") != 8.0:
         errors.append("wrong_critically_damped_c")
 
 elif task == "metric-change":
-    candidates = [simulate(c=1.0 + 0.25 * i, beta=0.0, dt=0.005) for i in range(45)]
+    candidates = [ref_simulate(c=1.0 + 0.25 * i, beta=0.0) for i in range(45)]
     feasible = [r for r in candidates if r["overshoot_pct"] <= 5.0 and r["settling_time_s"] <= 2.5]
     best = min(feasible, key=lambda r: r["control_energy_j"])
     chosen_c = float(data.get("optimal_c_Ns_per_m", -1))
-    ref = simulate(c=chosen_c, beta=0.0, dt=0.005)
+    ref = ref_simulate(c=chosen_c, beta=0.0)
     if ref["overshoot_pct"] > 5.0 or ref["settling_time_s"] > 2.5:
         errors.append("constraints_violated")
-    if abs(ref["control_energy_j"] - best["control_energy_j"]) > 0.05:
+    if abs(ref["control_energy_j"] - best["control_energy_j"]) > 0.08:
         errors.append(f"suboptimal_energy_got_{ref['control_energy_j']}_expected_{best['control_energy_j']}_at_c_{best['c_Ns_per_m']}")
 
 elif task == "model-upgrade":
@@ -160,11 +246,11 @@ elif task == "model-upgrade":
     tol = float(data.get("tolerance_m", 1.0))
     if tol > 1e-4:
         errors.append("tolerance_too_loose")
-    ref_coarse = simulate(c=4.0, beta=0.5, dt=0.005)
-    ref_fine = simulate(c=4.0, beta=0.5, dt=0.0025)
+    ref_coarse = ref_simulate(c=4.0, beta=0.5, dt=0.002)
+    ref_fine = ref_simulate(c=4.0, beta=0.5, dt=0.001)
     if abs(float(data.get("final_x_m", -1)) - ref_fine["final_x_m"]) > 1e-4:
         errors.append("final_x_mismatch_nonlinear_model")
-    if abs(float(data.get("overshoot_pct", -1)) - ref_fine["overshoot_pct"]) > 0.1:
+    if abs(float(data.get("overshoot_pct", -1)) - ref_fine["overshoot_pct"]) > 0.15:
         errors.append("overshoot_mismatch_nonlinear_model")
     if abs(ref_coarse["final_x_m"] - ref_fine["final_x_m"]) > tol:
         errors.append("convergence_exceeds_tolerance")

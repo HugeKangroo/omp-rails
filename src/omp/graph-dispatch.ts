@@ -1,8 +1,8 @@
 import type {
   FlowGraphPatch, FlowGraphSpec, FlowNodeSpec, FlowPolicies, GraphValidationResult,
 } from "../core/graph-types.ts";
-import { isInternalRole } from "../core/policy.ts";
-import type { RoleSpec } from "../core/types.ts";
+import { isInternalRole, isRoleReadOnly } from "../core/policy.ts";
+import type { EvidenceContractSpec, ExpectedCoverageSpec, RoleSpec } from "../core/types.ts";
 import {
   compileContractParallelVerify, compileExperimentLoop, compileFanOutJoin, compileLinearChain,
   normalizePolicies, validateFlowGraph, type FanOutShardInput,
@@ -18,6 +18,47 @@ function asStrArr(v: unknown): string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+function parseExpectedCoverage(raw: unknown): ExpectedCoverageSpec[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: ExpectedCoverageSpec[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    const filePath = asStr(r.filePath), keyField = asStr(r.keyField);
+    const req = Array.isArray(r.requiredKeys)
+      ? r.requiredKeys.filter((k): k is string | number => (typeof k === "string" && k.trim().length > 0) || (typeof k === "number" && Number.isFinite(k)))
+      : [];
+    if (!filePath || !keyField || req.length === 0) continue;
+    out.push({
+      filePath, keyField, requiredKeys: req,
+      ...(asStr(r.arrayPath) ? { arrayPath: asStr(r.arrayPath) } : {}),
+      ...(asStr(r.label) ? { label: asStr(r.label) } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseEvidenceContracts(raw: unknown): EvidenceContractSpec[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: EvidenceContractSpec[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    const c: EvidenceContractSpec = {
+      ...(asStr(r.filePath) ? { filePath: asStr(r.filePath) } : {}),
+      ...(asStr(r.expectedCountField) ? { expectedCountField: asStr(r.expectedCountField) } : {}),
+      ...(asStr(r.actualCountField) ? { actualCountField: asStr(r.actualCountField) } : {}),
+      ...(asStr(r.cursorField) ? { cursorField: asStr(r.cursorField) } : {}),
+      ...(asStr(r.hasMoreField) ? { hasMoreField: asStr(r.hasMoreField) } : {}),
+      ...(asStr(r.checkStatusField) ? { checkStatusField: asStr(r.checkStatusField) } : {}),
+      ...(asStrArr(r.incompleteStatusValues) ? { incompleteStatusValues: asStrArr(r.incompleteStatusValues) } : {}),
+      ...(asStr(r.missingArrayField) ? { missingArrayField: asStr(r.missingArrayField) } : {}),
+    };
+    if (Object.keys(c).length > 0) out.push(c);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export function parseNodeSpecs(rawNodes: unknown): FlowNodeSpec[] {
   if (!Array.isArray(rawNodes) || rawNodes.length === 0) throw new Error("nodes must be a non-empty array.");
   return rawNodes.map((raw, idx) => {
@@ -30,6 +71,8 @@ export function parseNodeSpecs(rawNodes: unknown): FlowNodeSpec[] {
     const tools = asStrArr(r.tools);
     const writableScope = asStrArr(r.writableScope);
     const requiredChecks = asStrArr(r.requiredChecks);
+    const expectedCoverage = parseExpectedCoverage(r.expectedCoverage);
+    const evidenceContracts = parseEvidenceContracts(r.evidenceContracts);
     const fallbackModels = asStrArr(r.fallbackModels);
     return {
       id,
@@ -42,6 +85,8 @@ export function parseNodeSpecs(rawNodes: unknown): FlowNodeSpec[] {
       ...(tools ? { tools } : {}),
       ...(writableScope ? { writableScope } : {}),
       ...(requiredChecks ? { requiredChecks } : {}),
+      ...(expectedCoverage ? { expectedCoverage } : {}),
+      ...(evidenceContracts ? { evidenceContracts } : {}),
       ...(r.workspace === "inherit" || r.workspace === "worktree" ? { workspace: r.workspace } : {}),
       ...(r.sessionMode === "fresh" || r.sessionMode === "reuse" ? { sessionMode: r.sessionMode } : {}),
       ...(asStr(r.sessionGroup) ? { sessionGroup: asStr(r.sessionGroup) } : {}),
@@ -129,10 +174,34 @@ export function buildAndValidateStartGraph(input: {
     if (roleSpecs.some((r) => Boolean(r.workflow?.phases?.length))) isGraphMode = true;
   }
 
+  const topCoverage = parseExpectedCoverage(params.expectedCoverage);
+  const topContracts = parseEvidenceContracts(params.evidenceContracts);
+  if (topCoverage || topContracts) {
+    const rev = [...spec.nodes].reverse();
+    const targetRoleNode =
+      rev.find((n) => n.kind === "role" && n.role && !isRoleReadOnly(rolesMap.get(n.role)))
+      ?? rev.find((n) => n.kind === "role");
+    if (targetRoleNode) {
+      if (topCoverage) targetRoleNode.expectedCoverage = [...(targetRoleNode.expectedCoverage ?? []), ...topCoverage];
+      if (topContracts) targetRoleNode.evidenceContracts = [...(targetRoleNode.evidenceContracts ?? []), ...topContracts];
+    }
+  }
   const validation = validateFlowGraph({ spec, roles: rolesMap, isGitRepo: git });
   const roles = spec.nodes
     .filter((n) => n.kind === "role" && n.role && rolesMap.has(n.role))
-    .map((n) => rolesMap.get(n.role!)!);
+    .map((n) => {
+      const base = rolesMap.get(n.role!)!;
+      return n.expectedCoverage?.length || n.evidenceContracts?.length
+        ? {
+            ...base,
+            exit: {
+              ...base.exit,
+              ...(n.expectedCoverage?.length ? { expectedCoverage: [...(base.exit.expectedCoverage ?? []), ...n.expectedCoverage] } : {}),
+              ...(n.evidenceContracts?.length ? { evidenceContracts: [...(base.exit.evidenceContracts ?? []), ...n.evidenceContracts] } : {}),
+            },
+          }
+        : base;
+    });
   return { spec: validation.normalizedSpec ?? spec, validation, roles, isGraphMode };
 }
 

@@ -198,7 +198,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
         ? bullets("deletedFiles:", upstreamHandoff.deletedFiles)
         : []),
       ...bullets(
-        "verifiedFacts:",
+        "upstreamClaimedFacts (evidenceRef existence checked; claim content is self-reported — inspect source before trusting completeness):",
         upstreamHandoff.verifiedFacts.map((f) => `${f.claim} (evidence: ${f.evidenceRef})`),
       ),
       ...bullets("openRisks:", upstreamHandoff.openRisks),

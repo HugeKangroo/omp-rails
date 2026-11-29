@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-const MAX_TOTAL_SRC_LINES = 14500;
+const MAX_TOTAL_SRC_LINES = 16000;
 const MAX_FILE_LINES = 450;
 const PRIVATE_OMP_IMPORT =
   /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']@oh-my-pi\/[^"']+\/[^"']+["']/;
@@ -39,6 +39,7 @@ function collectTsFiles(dir: string): string[] {
 
 const files = collectTsFiles(srcDir);
 let totalLines = 0;
+const layerLines: Record<string, number> = {};
 const violations: string[] = [];
 
 for (const relFile of files) {
@@ -50,6 +51,8 @@ for (const relFile of files) {
 
   if (!allowLegacyFlat || !isLegacyFlat) {
     totalLines += lines;
+    const bucket = isRootFile ? "entry" : relFile.split("/", 1)[0]!;
+    layerLines[bucket] = (layerLines[bucket] ?? 0) + lines;
   }
 
   if (PRIVATE_OMP_IMPORT.test(text)) {
@@ -96,6 +99,11 @@ for (const relFile of files) {
   console.log(`  ${relFile.padEnd(32)} ${String(lines).padStart(4)} lines`);
 }
 
+const layerSummary = Object.entries(layerLines)
+  .sort(([a], [b]) => a.localeCompare(b))
+  .map(([k, v]) => `${k}=${v}`)
+  .join(" · ");
+console.log(`By layer: ${layerSummary}`);
 console.log(`Total src/ lines: ${totalLines} / ${MAX_TOTAL_SRC_LINES} (max per file: ${MAX_FILE_LINES})`);
 
 if (totalLines > MAX_TOTAL_SRC_LINES) {

@@ -1,12 +1,13 @@
 import { captureProcessStartToken, isProcessAliveWithToken, LeaseLostError, type EnhanceStore, type PersistedFlowCheckpoint } from "../core/store.ts";
 import type {
   FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult, FlowStageTrace,
-  FlowUserSteer, HandoffEnvelope, ObservedToolCall, RoleSpec, RoomEntry, SupervisorDecision, UsageSummary,
+  FlowUserSteer, HandoffEnvelope, ObservedToolCall, RoleSpec, RoomEntry, SupervisorDecision, UsageSummary, VerificationCheckItem,
 } from "../core/types.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
 import {
   applyStageEndToRoom, cloneFlowRoomSnapshot, computeMaxIdSeq, drainPendingFlowSteers, isCheckpointResumable,
-  markInterruptedStagesAndEntries, parseDirectedSteer, recoverInterruptedMachineJson, snapshotFromCheckpoint, syncSteerRecord,
+  mapFlowRunStatusToRoomStatus, markInterruptedStagesAndEntries, parseDirectedSteer, recoverInterruptedMachineJson,
+  serializeFlowSnapshotJson, snapshotFromCheckpoint, syncSteerRecord,
 } from "./state-helpers.ts";
 
 export { isCheckpointResumable, parseDirectedSteer, snapshotFromCheckpoint };
@@ -36,6 +37,7 @@ export interface FlowRoomSnapshot {
   currentIndex?: number; repairRound?: number; startedAt: string | null; endedAt: string | null; activeStageId: string | null;
   entries: RoomEntry[]; stages: FlowStageTrace[]; userSteers?: FlowUserSteer[]; graphSnapshot?: FlowGraphSnapshot | null;
   roleSnapshots?: Record<string, RoleSpec>; remoteOwnerPid?: number | null; updatedAt?: string;
+  verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[];
 }
 export interface FlowRoomUiAdapter {
   mountWidget?: (room: FlowRoomManager, ctx?: any) => void; clearWidget?: (ctx?: any) => void;
@@ -50,7 +52,7 @@ export class FlowRoomManager {
   private lastRejectionSig: string | null = null; private userSteers: FlowUserSteer[] = [];
   private graphSnapshot: FlowGraphSnapshot | null = null; private graphSpecJson: string | null = null;
   private machineStateJson: string | null = null; private leaseMode: FlowLeaseMode = "write_main";
-  private roleSnapshots: Record<string, RoleSpec> | null = null;
+  private roleSnapshots: Record<string, RoleSpec> | null = null; private verifiedSourceFlowId: string | undefined; private inheritedVerificationChecks: VerificationCheckItem[] | undefined;
   private reason: string | undefined; private startedAt: string | null = null; private endedAt: string | null = null;
   private activeStageId: string | null = null; private entries: RoomEntry[] = []; private stages: FlowStageTrace[] = [];
   private controlStack: Array<{ stageId: string; controls: ActiveStageControls }> = [];
@@ -129,14 +131,7 @@ export class FlowRoomManager {
     if (!this.leaseToken && !opts?.allowUnfencedRecovery) return;
     try {
       const owned = this.status === "running";
-      const snapJson = JSON.stringify({
-        flowId: this.flowId, mandateId: this.mandateId, goal: this.goal, ...(this.cwd ? { cwd: this.cwd } : {}),
-        roleChain: this.roleChain, status: this.status, currentIndex: this.currentIndex, repairRound: this.repairRound,
-        ...(this.reason ? { reason: this.reason } : {}), startedAt: this.startedAt, endedAt: this.endedAt,
-        activeStageId: this.activeStageId, entries: this.entries, stages: this.stages, userSteers: this.userSteers,
-        ...(this.graphSnapshot ? { graphSnapshot: this.graphSnapshot } : {}),
-        ...(this.roleSnapshots ? { roleSnapshots: this.roleSnapshots } : {}),
-      });
+      const snapJson = serializeFlowSnapshotJson(this.buildRawSnapshot());
       const saved = this.store.saveFlowCheckpoint({
         flowId: this.flowId, mandateId: this.mandateId, goal: this.goal, ...(this.cwd ? { cwd: this.cwd } : {}),
         roleChain: this.roleChain, status: this.status, currentIndex: this.currentIndex, repairRound: this.repairRound,
@@ -166,6 +161,7 @@ export class FlowRoomManager {
     this.startedAt = snap.startedAt; this.endedAt = snap.endedAt; this.reason = snap.reason;
     this.entries = snap.entries; this.stages = snap.stages; this.userSteers = snap.userSteers ?? [];
     this.graphSnapshot = snap.graphSnapshot ?? null; this.roleSnapshots = snap.roleSnapshots ?? null; this.graphSpecJson = cp.graphSpecJson ?? null;
+    this.verifiedSourceFlowId = snap.verifiedSourceFlowId; this.inheritedVerificationChecks = snap.inheritedVerificationChecks;
     this.machineStateJson = cp.machineStateJson ?? null; this.leaseMode = cp.leaseMode ?? "write_main";
     this.lastRejectionSig = cp.lastRejectionSig ?? null;
     this.seq = Math.max(this.entries.length, computeMaxIdSeq(this.entries, this.stages)) + 1;
@@ -190,24 +186,26 @@ export class FlowRoomManager {
     this.status = "interrupted"; this.activeStageId = null; this.endedAt = new Date().toISOString();
     this.reason = "上次进程中断，可在总秘书 (/coord) 中断点续跑";
     markInterruptedStagesAndEntries(this.stages, this.entries, this.endedAt);
-    this.recoverInterruptedMachineState(this.endedAt);
+    const rec = recoverInterruptedMachineJson(this.machineStateJson, this.endedAt);
+    if (rec) { this.machineStateJson = rec.machineStateJson; this.graphSnapshot = rec.graphSnapshot; }
     this.persist({ allowUnfencedRecovery: true });
   }
 
-  private recoverInterruptedMachineState(ts: string): void {
-    const rec = recoverInterruptedMachineJson(this.machineStateJson, ts);
-    if (rec) { this.machineStateJson = rec.machineStateJson; this.graphSnapshot = rec.graphSnapshot; }
-  }
-
-  getSnapshot(): FlowRoomSnapshot {
-    return cloneFlowRoomSnapshot({
+  private buildRawSnapshot(): FlowRoomSnapshot {
+    return {
       flowId: this.flowId, mandateId: this.mandateId, goal: this.goal, ...(this.cwd ? { cwd: this.cwd } : {}),
       roleChain: this.roleChain, status: this.status, currentIndex: this.currentIndex, repairRound: this.repairRound,
       ...(this.reason ? { reason: this.reason } : {}), startedAt: this.startedAt, endedAt: this.endedAt,
       activeStageId: this.activeStageId, entries: this.entries, stages: this.stages, userSteers: this.userSteers,
       ...(this.graphSnapshot ? { graphSnapshot: this.graphSnapshot } : {}),
       ...(this.roleSnapshots ? { roleSnapshots: this.roleSnapshots } : {}),
-    });
+      ...(this.verifiedSourceFlowId ? { verifiedSourceFlowId: this.verifiedSourceFlowId } : {}),
+      ...(this.inheritedVerificationChecks?.length ? { inheritedVerificationChecks: this.inheritedVerificationChecks } : {}),
+    };
+  }
+
+  getSnapshot(): FlowRoomSnapshot {
+    return cloneFlowRoomSnapshot(this.buildRawSnapshot());
   }
 
   private insertBeforeRunning(entry: RoomEntry): void {
@@ -231,7 +229,8 @@ export class FlowRoomManager {
 
   beginFlow(input: {
     flowId?: string; mandateId?: string; goal: string; roleChain: string[]; leaseMode?: FlowLeaseMode;
-    maxRepairRounds?: number; lastHandoffId?: string | null; initiatorText?: string; roleSnapshots?: Record<string, RoleSpec>; ctx?: any;
+    maxRepairRounds?: number; lastHandoffId?: string | null; initiatorText?: string; roleSnapshots?: Record<string, RoleSpec>;
+    verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[]; ctx?: any;
   }): string {
     if (this.status === "running") throw new Error("已有正在运行的协作 Flow；可通过 steer 插话、/flow 查看或 cancel 取消。");
     const nextFlowId = input.flowId ?? `flow-${Date.now().toString(36)}-${this.seq + 1}`;
@@ -244,6 +243,7 @@ export class FlowRoomManager {
     } else { this.leaseToken = null; this.stateVersion = 0; }
     this.disposed = false; this.seq += 1; this.flowId = nextFlowId; this.graphSnapshot = null; this.graphSpecJson = null; this.machineStateJson = null;
     this.roleSnapshots = input.roleSnapshots ? { ...input.roleSnapshots } : null;
+    this.verifiedSourceFlowId = input.verifiedSourceFlowId; this.inheritedVerificationChecks = input.inheritedVerificationChecks?.length ? input.inheritedVerificationChecks.map((c) => ({ ...c })) : undefined;
     this.mandateId = input.mandateId ?? ""; this.goal = input.goal; this.roleChain = [...input.roleChain];
     this.currentIndex = 0; this.repairRound = 0; this.lastHandoffId = input.lastHandoffId ?? null;
     this.maxRepairRounds = input.maxRepairRounds ?? 2; this.nextStageSeq = 0; this.lastRejectionSig = null;
@@ -283,7 +283,8 @@ export class FlowRoomManager {
     this.endedAt = null; this.reason = undefined; this.controlStack = [];
     this.flowAbortController = new AbortController(); this.activeStageId = null; this.seq += 1;
     const now = new Date().toISOString();
-    this.recoverInterruptedMachineState(now);
+    const rec = recoverInterruptedMachineJson(this.machineStateJson, now);
+    if (rec) { this.machineStateJson = rec.machineStateJson; this.graphSnapshot = rec.graphSnapshot; }
     for (const st of this.stages) if (st.status === "running") { st.status = "aborted"; st.endedAt = now; st.activeTool = null; }
     const roleId = this.roleChain[this.currentIndex] ?? this.roleChain[0]!;
     this.entries.push({ id: `user-${this.seq}-resume`, side: "right", speaker: "你", badge: "续跑", tone: "success", text: `从阶段 ${this.currentIndex + 1}/${this.roleChain.length} (${roleId}) 断点继续`, timestamp: now });
@@ -411,9 +412,7 @@ export class FlowRoomManager {
     if (this.disposed) return this.getSnapshot();
     this.stopSteerPoll(); this.endedAt = new Date().toISOString(); this.activeStageId = null; this.controlStack = [];
     this.flowAbortController = null; this.reason = result.reason;
-    this.status = result.status === "completed" ? "completed" : result.status === "waiting_input" ? "waiting_input"
-      : result.status === "cancelled" ? "cancelled" : result.status === "violation" ? "violation"
-        : (result.status === "blocked" || result.status === "rejected_max_rounds" || result.status === "stagnated") ? "blocked" : "failed";
+    this.status = mapFlowRunStatusToRoomStatus(result.status);
     if (result.status === "rejected_max_rounds" || result.status === "stagnated") {
       this.seq += 1;
       this.entries.push({ id: `sys-${this.seq}`, side: "left", speaker: "flow", target: "user", badge: result.status === "stagnated" ? "! 停滞升级" : "! 超轮次升级", tone: "warning", text: result.reason ?? "多轮修复未收敛，请介入决策。", timestamp: this.endedAt });

@@ -1,4 +1,4 @@
-import type { HandoffEnvelope, RoleSpec, VerificationEvidenceRecord } from "./types.ts";
+import type { EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, RoleSpec, VerificationEvidenceRecord } from "./types.ts";
 
 export type NodeKind = "role" | "gate" | "merge" | "human";
 export type WorkspaceMode = "inherit" | "worktree";
@@ -48,6 +48,8 @@ export interface FlowNodeSpec {
   workspace?: WorkspaceMode; worktreeGroup?: string;
   sessionMode?: SessionReuseMode; sessionGroup?: string; parentGroupId?: string;
   phaseTools?: string[]; lockedProtected?: string[]; requiredArtifacts?: string[]; requiredChecks?: string[];
+  expectedCoverage?: ExpectedCoverageSpec[];
+  evidenceContracts?: EvidenceContractSpec[];
   isWorkflowPhase?: boolean; isFinalWorkflowPhase?: boolean; localRepairBudget?: number;
   fallbackModels?: string[]; repairTargetNodeId?: string;
   maxAttempts?: number; stallTimeoutSec?: number; skipOnUpstreamFail?: boolean;

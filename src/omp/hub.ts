@@ -308,14 +308,34 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
           seen.add(roomSnap.flowId); emittedForWs += 1;
         }
         const cps = !ws.store.isClosed() ? ws.store.listFlowCheckpoints(20) : [];
-        for (const rawCp of cps) {
-          if (seen.has(rawCp.flowId)) continue;
+        const parsedCps = cps.map((rawCp) => {
           const cp = rawCp.status === "running" ? (ws.store.reclaimDeadCheckpoint(rawCp.flowId) ?? rawCp) : rawCp;
-          const actionable = cp.status === "running" || cp.status === "waiting_input" || cp.status === "interrupted";
+          const snap = snapshotFromCheckpoint(cp, ws.cwd);
+          const effSnap = cp.status === "running" ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap;
+          return { cp, summary: toFlowSummary(ws.cwd, effSnap, isCheckpointResumable(cp)) };
+        });
+        const sourceByFlow = new Map<string, string>();
+        for (const { summary } of parsedCps) {
+          if (summary.flowId && summary.verifiedSourceFlowId) sourceByFlow.set(summary.flowId, summary.verifiedSourceFlowId);
+        }
+        const closedSourceFlowIds = new Set<string>();
+        for (const { summary } of parsedCps) {
+          if (summary.status === "completed" && summary.verifiedSourceFlowId) {
+            let cur: string | undefined = summary.verifiedSourceFlowId;
+            while (cur && !closedSourceFlowIds.has(cur)) {
+              closedSourceFlowIds.add(cur);
+              cur = sourceByFlow.get(cur);
+            }
+          }
+        }
+        for (const { cp, summary } of parsedCps) {
+          if (seen.has(cp.flowId)) continue;
+          const isOpenFollowUp = summary.status === "completed"
+            && summary.deliveryState === "pending_verification"
+            && !closedSourceFlowIds.has(cp.flowId);
+          const actionable = cp.status === "running" || cp.status === "waiting_input" || cp.status === "interrupted" || isOpenFollowUp;
           if (emittedForWs === 0 || actionable) {
-            const snap = snapshotFromCheckpoint(cp, ws.cwd);
-            const effSnap = cp.status === "running" ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap;
-            out.push(toFlowSummary(ws.cwd, effSnap, isCheckpointResumable(cp)));
+            out.push(isOpenFollowUp ? { ...summary, pendingFollowUp: true } : summary);
             seen.add(cp.flowId); emittedForWs += 1;
           }
         }

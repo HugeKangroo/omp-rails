@@ -25,11 +25,32 @@ export interface RolePermissions {
   mcp?: boolean;
 }
 
+export interface ExpectedCoverageSpec {
+  filePath: string;
+  arrayPath?: string;
+  keyField: string;
+  requiredKeys: Array<string | number>;
+  label?: string;
+}
+
+export interface EvidenceContractSpec {
+  filePath?: string;
+  expectedCountField?: string;
+  actualCountField?: string;
+  cursorField?: string;
+  hasMoreField?: string;
+  checkStatusField?: string;
+  incompleteStatusValues?: string[];
+  missingArrayField?: string;
+}
+
 export interface RoleExitSpec {
   requireToolEvidence: boolean;
   requiredTools?: string[];
   requiredArtifacts?: string[];
   requiredChecks?: string[];
+  expectedCoverage?: ExpectedCoverageSpec[];
+  evidenceContracts?: EvidenceContractSpec[];
   requireTestExecution?: boolean;
   requireAlgoDeliverables?: boolean;
   criteria: string[];
@@ -77,10 +98,23 @@ export interface VerificationEvidenceRecord {
 export type HandoffVerdict = "ready" | "needs_input" | "rejected" | "blocked";
 export type ReworkCategory = "goal_revision" | "artifact_fix" | "rubric_revision";
 
+export type VerificationCheckStatus = "pending" | "passed" | "failed";
+
+export interface VerificationCheckItem {
+  id: string;
+  label?: string;
+  status: VerificationCheckStatus;
+  artifactPath?: string;
+  artifactSha256?: string;
+  evidenceRef?: string;
+  detail?: string;
+}
+
 export interface VerificationScope {
   checked: string[];
   unchecked?: string[];
   environmentGaps?: string[];
+  checks?: VerificationCheckItem[];
 }
 
 export interface HandoffEnvelope {

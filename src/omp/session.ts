@@ -7,7 +7,7 @@ import { cancelJobsByIds } from "../jobs/runner.ts";
 import { parseSupervisorDecision, renderSupervisorPrompt, runWithSessionSupervisor, type SessionSupervisorControl, type SupervisorInspector } from "../jobs/supervisor.ts";
 import { formatRuntimeVisionHint } from "../roles/conditioning.ts";
 import { type ActiveTurnBindings, FlowSessionPool, formatResolvedModelLabel, isRetryableHostError, startStallWatchdog, type WarmSessionHandle } from "./session-pool.ts";
-import { buildStageCompanionTools, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
+import { buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
 
 const MAX_CONSULTATION_DEPTH = 3;
 
@@ -165,11 +165,7 @@ export function createOmpRoleSessionRunner(
     artifactPaths: kit.arr(kit.str()),
     verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str() }, ["claim", "evidenceRef"])),
     openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()), feedbackForUpstream: kit.str(),
-    verificationScope: kit.obj({
-      checked: kit.arr(kit.str()),
-      unchecked: kit.arr(kit.str()),
-      environmentGaps: kit.arr(kit.str()),
-    }, []),
+    verificationScope: buildVerificationScopeSchema(kit, false),
     reworkCategory: kit.en(["goal_revision", "artifact_fix", "rubric_revision"]),
   }, ["verdict", "summary"]);
 

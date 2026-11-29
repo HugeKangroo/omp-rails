@@ -47,6 +47,10 @@ export function snapshotFromCheckpoint(cp: PersistedFlowCheckpoint, fallbackCwd?
     userSteers: steers,
     ...(snap.graphSnapshot ? { graphSnapshot: snap.graphSnapshot } : {}),
     ...(snap.roleSnapshots ? { roleSnapshots: snap.roleSnapshots } : {}),
+    ...(typeof snap.verifiedSourceFlowId === "string" && snap.verifiedSourceFlowId ? { verifiedSourceFlowId: snap.verifiedSourceFlowId } : {}),
+    ...(Array.isArray(snap.inheritedVerificationChecks) && snap.inheritedVerificationChecks.length > 0
+      ? { inheritedVerificationChecks: snap.inheritedVerificationChecks.map((c) => ({ ...c })) }
+      : {}),
     ...(cp.status === "running" && cp.ownerPid && cp.ownerPid !== process.pid ? { remoteOwnerPid: cp.ownerPid } : {}),
     ...(cp.updatedAt ? { updatedAt: cp.updatedAt } : {}),
   };
@@ -234,5 +238,39 @@ export function cloneFlowRoomSnapshot(src: FlowRoomSnapshot): FlowRoomSnapshot {
       notes: [...s.notes],
     })),
     ...(src.userSteers ? { userSteers: src.userSteers.map((u) => ({ ...u })) } : {}),
+    ...(src.inheritedVerificationChecks ? { inheritedVerificationChecks: src.inheritedVerificationChecks.map((c) => ({ ...c })) } : {}),
   };
+}
+
+export function serializeFlowSnapshotJson(snap: FlowRoomSnapshot): string {
+  return JSON.stringify({
+    flowId: snap.flowId,
+    mandateId: snap.mandateId,
+    goal: snap.goal,
+    ...(snap.cwd ? { cwd: snap.cwd } : {}),
+    roleChain: snap.roleChain,
+    status: snap.status,
+    currentIndex: snap.currentIndex,
+    repairRound: snap.repairRound,
+    ...(snap.reason ? { reason: snap.reason } : {}),
+    startedAt: snap.startedAt,
+    endedAt: snap.endedAt,
+    activeStageId: snap.activeStageId,
+    entries: snap.entries,
+    stages: snap.stages,
+    userSteers: snap.userSteers,
+    ...(snap.graphSnapshot ? { graphSnapshot: snap.graphSnapshot } : {}),
+    ...(snap.roleSnapshots ? { roleSnapshots: snap.roleSnapshots } : {}),
+    ...(snap.verifiedSourceFlowId ? { verifiedSourceFlowId: snap.verifiedSourceFlowId } : {}),
+    ...(snap.inheritedVerificationChecks?.length ? { inheritedVerificationChecks: snap.inheritedVerificationChecks } : {}),
+  });
+}
+
+export function mapFlowRunStatusToRoomStatus(status: string): FlowRoomStatus {
+  if (status === "completed") return "completed";
+  if (status === "waiting_input") return "waiting_input";
+  if (status === "cancelled") return "cancelled";
+  if (status === "violation") return "violation";
+  if (status === "blocked" || status === "rejected_max_rounds" || status === "stagnated") return "blocked";
+  return "failed";
 }

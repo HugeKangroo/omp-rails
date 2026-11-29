@@ -603,6 +603,11 @@ function runDryRunSelfCheck(sandboxRoot: string): void {
   }, null, 2));
 }
 
+export function buildIntentArmPrompt(spec: IntentCaseSpec, _arm: IntentEvalArm): string {
+  // Byte-identical user prompt across vanilla-omp and coord-autonomous (zero extra ambiguity hints).
+  return spec.userPrompt;
+}
+
 async function runLiveIntentTrial(options: {
   spec: IntentCaseSpec; arm: IntentEvalArm; model: string; sandboxRoot: string; followupUsage?: IntendedUsageMode;
 }): Promise<IntentTrialRecord> {
@@ -618,7 +623,7 @@ async function runLiveIntentTrial(options: {
   const cfgPath = path.join(ctrlDir, "pilot-config.yml");
   writeFileSync(cfgPath, "advisor:\n  enabled: false\n", "utf8");
   const lockPath = path.join(ctrlDir, "lock.json");
-  writeFileSync(lockPath, JSON.stringify({ settings: { "omp-enhance": { supervisorEnabled: false } } }), "utf8");
+  writeFileSync(lockPath, JSON.stringify({ settings: { "omp-enhance": { supervisorEnabled: false, flowRoutingMode: "auto" } } }), "utf8");
 
   const args = [
     ompBin, "--mode", "rpc", "--no-ui", "--config", cfgPath, "--model", options.model,
@@ -699,9 +704,7 @@ async function runLiveIntentTrial(options: {
       await proc.stdin.flush();
       await waitUntil(() => responseIds.has("c1"), 20_000);
     }
-    const promptMsg = options.arm === "coord-autonomous"
-      ? `如需求明确且可自查项目预设，无需再次询问执行授权，请直接安排执行并最终给我完整结论（若用途本身存在关键分歧则只提一个关键问题等待我答复）：\n\n${options.spec.userPrompt}`
-      : options.spec.userPrompt;
+    const promptMsg = buildIntentArmPrompt(options.spec, options.arm);
     const before = agentEnds;
     proc.stdin.write(`${JSON.stringify({ id: "p1", type: "prompt", message: promptMsg })}\n`);
     await proc.stdin.flush();
@@ -826,7 +829,8 @@ async function main(): Promise<void> {
     }));
     const target = outPath ? path.resolve(outPath) : path.join(tmpdir(), `omp-intent-pilot-${Date.now()}.json`);
     mkdirSync(path.dirname(target), { recursive: true });
-    writeFileSync(target, JSON.stringify({ generatedAt: new Date().toISOString(), model, summaryByArm: byArm, blindBundle: bundle.blindItems, answerKey: bundle.answerKey, trials }, null, 2) + "\n", "utf8");
+    const fairnessConfig = { toolParity: true, identicalUserPrompt: true, flowRoutingMode: "auto" };
+    writeFileSync(target, JSON.stringify({ generatedAt: new Date().toISOString(), model, fairnessConfig, summaryByArm: byArm, blindBundle: bundle.blindItems, answerKey: bundle.answerKey, trials }, null, 2) + "\n", "utf8");
     console.log(`saved intent pilot report: ${target}`);
     console.log(JSON.stringify(byArm, null, 2));
   } finally {

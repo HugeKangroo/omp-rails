@@ -20,10 +20,29 @@ function splitHeadAndRest(raw: string): { head: string; rest: string } {
   return idx < 0 ? { head: trimmed, rest: "" } : { head: trimmed.slice(0, idx), rest: trimmed.slice(idx).trim() };
 }
 
-function nextActionHint(s: { status: string; resumable: boolean; questionsForUser?: string[]; remoteOwnerPid?: number | null }): string {
+function detectHostModel(pi: any, ctx: any): { known: boolean; label: string | null } {
+  const raw = ctx?.model ?? (typeof pi?.getModel === "function" ? pi.getModel() : undefined);
+  if (raw && typeof raw === "object") {
+    const id = typeof raw.id === "string" ? raw.id : typeof raw.name === "string" ? raw.name : "";
+    const provider = typeof raw.provider === "string" ? raw.provider : "";
+    if (id) return { known: true, label: provider && !id.includes("/") ? `${provider}/${id}` : id };
+  }
+  if (typeof raw === "string" && raw.trim()) return { known: true, label: raw.trim() };
+  const modelAware = Boolean(ctx?.hasUI === true || (ctx && "model" in ctx) || typeof pi?.getModel === "function");
+  return { known: modelAware, label: null };
+}
+
+function nextActionHint(s: {
+  status: string; resumable: boolean; questionsForUser?: string[]; remoteOwnerPid?: number | null;
+  deliveryState?: "verified" | "pending_verification"; pendingVerification?: string[];
+}): string {
   if (s.status === "waiting_input") return `待你答复: ${s.questionsForUser?.[0] ?? "请在 /coord 中回复确认"}`;
   if (s.status === "running") return s.remoteOwnerPid ? `在另一窗口运行 (pid=${s.remoteOwnerPid})` : "后台执行中 (/flow 查看详情)";
   if (s.resumable) return "需介入: 可在 /coord 续跑或 /flow cancel 取消";
+  if (s.status === "completed" && s.deliveryState === "pending_verification") {
+    const first = s.pendingVerification?.[0];
+    return first ? `已完成（待验证: ${first}）` : "已完成（待验证）";
+  }
   if (s.status === "completed") return "已完成";
   return "待命";
 }
@@ -35,22 +54,27 @@ function renderMultiProjectFlowStatus(hub: WorkspaceHub, primaryWs: ManagedWorks
   for (const s of summaries) {
     const chain = s.roleChain.length > 0 ? s.roleChain.join(" → ") : "待命";
     const stageInfo = s.graphProgress ? ` · 节点 ${s.graphProgress.done}/${s.graphProgress.total}` : (s.roleChain.length > 0 ? ` · 阶段 ${s.currentIndex + 1}/${s.roleChain.length}` : "");
+    const statusLabel = s.status === "completed" && s.deliveryState === "pending_verification" ? "completed (pending_verification)" : s.status;
     lines.push(`• ${s.cwd}${s.goal ? ` · ${s.goal}` : ""}｜${nextActionHint(s)}`);
-    lines.push(`  状态: ${s.status}${s.resumable ? " (可续跑)" : ""}${s.remoteOwnerPid ? ` [另一窗口 pid=${s.remoteOwnerPid}]` : ""} · Flow: ${s.flowId ?? "无"} · 专员链: ${chain}${stageInfo}${s.updatedAt ? ` · 更新: ${s.updatedAt}` : ""}`);
+    lines.push(`  状态: ${statusLabel}${s.resumable ? " (可续跑)" : ""}${s.remoteOwnerPid ? ` [另一窗口 pid=${s.remoteOwnerPid}]` : ""} · Flow: ${s.flowId ?? "无"} · 专员链: ${chain}${stageInfo}${s.updatedAt ? ` · 更新: ${s.updatedAt}` : ""}`);
+    if (s.pendingVerification?.length) {
+      lines.push(`  待验证项: ${s.pendingVerification.join("；")}（环境就绪后可在 /coord 说“继续验这个资产”发起关联复核）`);
+    }
     if (s.mergedRef) lines.push(`  交付引用: ${s.mergedRef}${s.mergedCommitSha ? ` (${s.mergedCommitSha.slice(0, 12)})` : ""}`);
     if (s.reason) lines.push(`  说明: ${s.reason}`);
   }
-  lines.push("提示: 派发或续跑任务请敲 /coord 用自然语言吩咐总秘书 · 紧急停止敲 /flow cancel [flowId]");
+  lines.push("提示: 派发、续跑或补验请敲 /coord 用自然语言吩咐总秘书 · 紧急停止敲 /flow cancel [flowId]");
   return lines.join("\n");
 }
 
 function renderCoordStatusCard(
-  hub: WorkspaceHub, ws: ManagedWorkspace, ctx: any,
+  pi: any, hub: WorkspaceHub, ws: ManagedWorkspace, ctx: any,
 ): { uiText: string; cmdOutText: string } {
   const activeId = ws.getSessionRoleId(ctx);
   const visible = listUserVisibleRoles(ws.roles);
   const s = ws.settings;
   const targets = hub.getMonitorTargets(ws);
+  const modelInfo = detectHostModel(pi, ctx);
   const uiProjects: string[] = [];
   const metaProjects: string[] = [];
 
@@ -58,13 +82,15 @@ function renderCoordStatusCard(
     const w = hub.getWorkspace(t.cwd, ctx);
     if (!w.store.isClosed()) { try { reconcileJobs(w.store); } catch {} }
     const snap = hub.getEffectiveSnapshot(w);
+    const summary = hub.getAllFlowSummaries().find((item) => item.cwd === w.cwd);
+    const pendingTag = summary?.deliveryState === "pending_verification" ? " [待验证]" : "";
     const jobs = !w.store.isClosed() ? w.store.listJobs() : [];
     const runningJobs = jobs.filter((j) => j.status === "running").length;
     const remoteTag = snap.remoteOwnerPid ? ` · 另一窗口 pid=${snap.remoteOwnerPid}` : "";
-    const flowDetail = snap.flowId ? `${snap.status}${remoteTag} (${snap.roleChain.join(" → ")})${snap.goal ? ` · ${snap.goal}` : ""}` : snap.status;
+    const flowDetail = snap.flowId ? `${snap.status}${pendingTag}${remoteTag} (${snap.roleChain.join(" → ")})${snap.goal ? ` · ${snap.goal}` : ""}` : snap.status;
     const trustTag = w.isTrusted ? "trusted" : "untrusted";
     uiProjects.push(`  - ${w.cwd} [${w.isTrusted ? "已信任" : "待信任"}] · 协作流=${flowDetail}${snap.updatedAt ? ` · 更新=${snap.updatedAt}` : ""} · 后台任务=${runningJobs}/${jobs.length}`);
-    metaProjects.push(`- ${w.cwd} [${trustTag}] · flow=${snap.flowId ? `${snap.status} (${snap.flowId}: ${snap.roleChain.join("→")})` : snap.status}${snap.remoteOwnerPid ? ` remotePid=${snap.remoteOwnerPid}` : ""} · jobs=${runningJobs}/${jobs.length}`);
+    metaProjects.push(`- ${w.cwd} [${trustTag}] · flow=${snap.flowId ? `${snap.status}${pendingTag} (${snap.flowId}: ${snap.roleChain.join("→")})` : snap.status}${snap.remoteOwnerPid ? ` remotePid=${snap.remoteOwnerPid}` : ""} · jobs=${runningJobs}/${jobs.length}`);
   }
 
   const modeDesc = activeId === "coordinator"
@@ -76,6 +102,7 @@ function renderCoordStatusCard(
   const uiText = [
     "SuperAgent 总控状态",
     `• 当前模式: ${modeDesc}`,
+    ...(modelInfo.known ? [`• 当前模型: ${modelInfo.label ?? "未配置（请先执行 /login 登录或 /model 选择模型）"}`] : []),
     `• 可用编制: ${visible.length} 个角色 (${visible.map((r) => r.id).join(", ")})`,
     `• 运行设置: 默认模式=${s.defaultRole ?? "off"} · 督导模型=${s.supervisorModel} (${s.supervisorThinking}) · 最大返修=${s.flowMaxRepairRounds}轮 · 派单确认=${s.flowRoutingMode}`,
     "• 受管项目:",
@@ -142,7 +169,7 @@ export function registerEnhanceCommands(
         const { head, rest } = splitHeadAndRest(args);
         const sub = head.toLowerCase();
         if (sub === "status") {
-          const { uiText, cmdOutText } = renderCoordStatusCard(hub, ws, ctx);
+          const { uiText, cmdOutText } = renderCoordStatusCard(pi, hub, ws, ctx);
           return ws.emitMessage(ctx, uiText, { cmdOutText });
         }
         if (sub === "trust") {
@@ -166,13 +193,21 @@ export function registerEnhanceCommands(
         if (!sub || sub === "on" || sub === "toggle") {
           const coord = ws.roles.get("coordinator");
           if (!coord) return ws.emitMessage(ctx, '未找到内置角色 "coordinator"。');
+          const modelInfo = detectHostModel(pi, ctx);
+          const noModelWarn = modelInfo.known && !modelInfo.label
+            ? "（⚠ 当前尚未配置默认模型，请先在 OMP 中执行 /login 登录或 /model 选择模型后再发送需求）"
+            : "";
           if (curRoleId === coord.id) {
             ws.syncStatusBar(ctx);
-            const uiText = "✓ 总秘书模式已在运行中 — 直接用自然语言吩咐任务即可（输入 /coord off 退回标准 OMP）。";
+            const uiText = noModelWarn
+              ? `✓ 总秘书模式已在运行中${noModelWarn}（输入 /coord off 退回标准 OMP）。`
+              : "✓ 总秘书模式已在运行中 — 直接用自然语言吩咐任务即可（输入 /coord off 退回标准 OMP）。";
             return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nActive role: ${coord.id} [${coord.source}]` });
           }
           await ws.applyActiveRole(coord.id, ctx, true);
-          const uiText = "✓ 总秘书模式已开启 — 直接用自然语言描述需求，方案确认后自动派发后台专员（输入 /coord off 退回标准 OMP）。";
+          const uiText = noModelWarn
+            ? `✓ 总秘书模式已开启${noModelWarn}（输入 /coord off 退回标准 OMP）。`
+            : "✓ 总秘书模式已开启 — 直接用自然语言描述需求，方案确认后自动派发后台专员（输入 /coord off 退回标准 OMP）。";
           return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nActive role: ${coord.id} [${coord.source}]` });
         }
         return ws.emitMessage(ctx, "用法: /coord | /coord off | /coord status | /coord trust <dir> | /coord untrust <dir>");

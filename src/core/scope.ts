@@ -244,6 +244,8 @@ export function applyPhasePermissions(
       ...(isFinalPhase && baseRole.exit.requiredTools ? { requiredTools: [...baseRole.exit.requiredTools] } : {}),
       ...(mergedArtifacts.length > 0 ? { requiredArtifacts: mergedArtifacts } : {}),
       ...(mergedChecks.length > 0 ? { requiredChecks: mergedChecks } : {}),
+      ...(isFinalPhase && baseRole.exit.expectedCoverage?.length ? { expectedCoverage: baseRole.exit.expectedCoverage.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] })) } : {}),
+      ...(isFinalPhase && baseRole.exit.evidenceContracts?.length ? { evidenceContracts: baseRole.exit.evidenceContracts.map((c) => ({ ...c })) } : {}),
       ...(isFinalPhase && baseRole.exit.requireTestExecution ? { requireTestExecution: true } : {}),
       ...(isFinalPhase && baseRole.exit.requireAlgoDeliverables ? { requireAlgoDeliverables: true } : {}),
       criteria: phase.brief ? [phase.brief, ...baseRole.exit.criteria] : [...baseRole.exit.criteria],
@@ -273,9 +275,28 @@ export function resolveNodeEffectiveRole(
   const tooled = narrowRoleTools(baseRole, nodeSpec.tools);
   if (!tooled.ok) return tooled;
   const attachNodeChecks = (role: RoleSpec): RoleSpec => {
-    if (!nodeSpec.requiredChecks?.length) return role;
-    const merged = [...new Set([...(role.exit.requiredChecks ?? []), ...nodeSpec.requiredChecks])];
-    return { ...role, exit: { ...role.exit, requiredChecks: merged } };
+    const hasChecks = Boolean(nodeSpec.requiredChecks?.length);
+    const hasCov = Boolean(nodeSpec.expectedCoverage?.length);
+    const hasContracts = Boolean(nodeSpec.evidenceContracts?.length);
+    if (!hasChecks && !hasCov && !hasContracts) return role;
+    const mergedChecks = hasChecks
+      ? [...new Set([...(role.exit.requiredChecks ?? []), ...nodeSpec.requiredChecks!])]
+      : role.exit.requiredChecks;
+    const mergedCov = hasCov
+      ? [...(role.exit.expectedCoverage ?? []), ...nodeSpec.expectedCoverage!.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] }))]
+      : role.exit.expectedCoverage;
+    const mergedContracts = hasContracts
+      ? [...(role.exit.evidenceContracts ?? []), ...nodeSpec.evidenceContracts!.map((c) => ({ ...c }))]
+      : role.exit.evidenceContracts;
+    return {
+      ...role,
+      exit: {
+        ...role.exit,
+        ...(mergedChecks ? { requiredChecks: mergedChecks } : {}),
+        ...(mergedCov ? { expectedCoverage: mergedCov } : {}),
+        ...(mergedContracts ? { evidenceContracts: mergedContracts } : {}),
+      },
+    };
   };
   if (!nodeSpec.isWorkflowPhase) {
     const narrowed = narrowRolePermissions(tooled.role, nodeSpec.writableScope);
@@ -295,5 +316,5 @@ export function resolveNodeEffectiveRole(
     [],
     Boolean(nodeSpec.isFinalWorkflowPhase),
   );
-  return res.ok ? { ok: true, role: res.role } : res;
+  return res.ok ? { ok: true, role: nodeSpec.isFinalWorkflowPhase ? attachNodeChecks(res.role) : res.role } : res;
 }

@@ -3,7 +3,8 @@ import { normalizeUsageSummary } from "../core/settings.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type {
   EnhanceSettings, EpistemicKind, EpistemicStatus, HandoffVerdict, Mandate, MandateStatus,
-  ReworkCategory, RoleSpec, UsageSummary, VerificationScope, VerifiedFact,
+  ReworkCategory, RoleSpec, UsageSummary, VerificationCheckItem, VerificationCheckStatus,
+  VerificationScope, VerifiedFact,
 } from "../core/types.ts";
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
 import { executeRoleStep, type RoleStepContext, type RoleSupervisorConfig } from "../flow/orchestrator.ts";
@@ -37,14 +38,49 @@ const asVerifiedFacts = (v: unknown): VerifiedFact[] | undefined => {
   return facts.length > 0 ? facts : undefined;
 };
 
+const CHECK_STATUSES: readonly VerificationCheckStatus[] = ["pending", "passed", "failed"];
+
 export function parseVerificationScopeParam(v: unknown): VerificationScope | undefined {
   if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
   const r = v as Record<string, unknown>;
   const checked = asStringArray(r.checked) ?? [];
   const unchecked = asStringArray(r.unchecked);
   const environmentGaps = asStringArray(r.environmentGaps);
-  if (checked.length === 0 && !unchecked && !environmentGaps) return undefined;
-  return { checked, ...(unchecked ? { unchecked } : {}), ...(environmentGaps ? { environmentGaps } : {}) };
+  const checks: VerificationCheckItem[] = Array.isArray(r.checks)
+    ? r.checks.flatMap((it): VerificationCheckItem[] => {
+        if (!it || typeof it !== "object" || Array.isArray(it)) return [];
+        const c = it as Record<string, unknown>;
+        const id = asString(c.id), status = asString(c.status);
+        if (!id || !status || !CHECK_STATUSES.includes(status as VerificationCheckStatus)) return [];
+        return [{
+          id,
+          status: status as VerificationCheckStatus,
+          ...(asString(c.label) ? { label: asString(c.label) } : {}),
+          ...(asString(c.artifactPath) ? { artifactPath: asString(c.artifactPath) } : {}),
+          ...(asString(c.artifactSha256) ? { artifactSha256: asString(c.artifactSha256) } : {}),
+          ...(asString(c.evidenceRef) ? { evidenceRef: asString(c.evidenceRef) } : {}),
+          ...(asString(c.detail) ? { detail: asString(c.detail) } : {}),
+        }];
+      })
+    : [];
+  if (checked.length === 0 && !unchecked && !environmentGaps && checks.length === 0) return undefined;
+  return {
+    checked,
+    ...(unchecked ? { unchecked } : {}),
+    ...(environmentGaps ? { environmentGaps } : {}),
+    ...(checks.length > 0 ? { checks } : {}),
+  };
+}
+
+export function buildVerificationScopeSchema(kit: ReturnType<typeof schemaKit>, requireChecked = false): unknown {
+  const checkItemSchema = kit.obj({
+    id: kit.str(), label: kit.str(), status: kit.en(CHECK_STATUSES),
+    artifactPath: kit.str(), artifactSha256: kit.str(), evidenceRef: kit.str(), detail: kit.str(),
+  }, ["id", "status"]);
+  return kit.obj({
+    checked: kit.arr(kit.str()), unchecked: kit.arr(kit.str()), environmentGaps: kit.arr(kit.str()),
+    checks: kit.arr(checkItemSchema),
+  }, requireChecked ? ["checked"] : []);
 }
 
 export function parseReworkCategoryParam(v: unknown): ReworkCategory | undefined {
@@ -293,7 +329,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
     parameters: kit.obj({
       verdict: kit.en(VERDICTS), summary: kit.str(), toTarget: kit.str(), artifactPaths: kit.arr(kit.str()),
       verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str() }, ["claim", "evidenceRef"])),
-      verificationScope: kit.obj({ checked: kit.arr(kit.str()), unchecked: kit.arr(kit.str()), environmentGaps: kit.arr(kit.str()) }, ["checked"]),
+      verificationScope: buildVerificationScopeSchema(kit, false),
       reworkCategory: kit.en(REWORK_CATEGORIES),
       openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()),
       feedbackForUpstream: kit.str(), delegateNow: kit.bool(),

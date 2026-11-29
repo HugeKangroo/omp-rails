@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
-import type { FlowMachineState, FlowRoomStatus, HandoffEnvelope, PersistedFlowCheckpoint } from "../core/types.ts";
+import type { FlowMachineState, FlowRoomStatus, HandoffEnvelope, PersistedFlowCheckpoint, VerificationCheckItem } from "../core/types.ts";
 import { appendBoardEntrySafe } from "../flow/board.ts";
+import { aggregatePendingVerification, buildInheritedCheckSeeds } from "../flow/handoff.ts";
 import { buildFlowGraphSnapshot, transitionFlow } from "../flow/machine.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
@@ -23,6 +25,9 @@ export interface HubFlowSummary {
   deliveryState?: "verified" | "pending_verification";
   verificationIncomplete?: boolean;
   pendingVerification?: string[];
+  failedVerificationChecks?: string[];
+  verifiedSourceFlowId?: string;
+  pendingFollowUp?: boolean;
 }
 
 export interface ResumableFlowCandidate {
@@ -100,26 +105,110 @@ export function collectWaitingNodes(snap: FlowRoomSnapshot): Array<{ nodeId: str
   return env?.questionsForUser?.length ? [{ nodeId: env.fromRole, questions: [...env.questionsForUser] }] : [];
 }
 
-export function collectPendingVerification(env: HandoffEnvelope | null | undefined): string[] {
-  const scope = env?.verificationScope;
-  if (!scope) return [];
-  return [...new Set([...(scope.unchecked ?? []), ...(scope.environmentGaps ?? [])].map((s) => s.trim()).filter(Boolean))];
+function dedupeEnvelopes(list: readonly (HandoffEnvelope | null | undefined)[]): HandoffEnvelope[] {
+  const seen = new Set<string>(), out: HandoffEnvelope[] = [];
+  for (const env of list) {
+    if (!env || seen.has(env.id)) continue;
+    seen.add(env.id);
+    out.push(env);
+  }
+  return out;
 }
 
-export function decorateFlowDeliveryPayload<T extends object>(payload: T): T {
+export function collectPendingVerification(
+  envOrList: HandoffEnvelope | null | undefined | readonly (HandoffEnvelope | null | undefined)[],
+  inheritedChecks?: readonly VerificationCheckItem[],
+): string[] {
+  const list = Array.isArray(envOrList) ? envOrList : [envOrList];
+  return aggregatePendingVerification(dedupeEnvelopes(list), { inheritedChecks }).pending;
+}
+
+export function decorateFlowDeliveryPayload<T extends object>(
+  payload: T,
+  opts?: { extraEnvelopes?: readonly (HandoffEnvelope | null | undefined)[]; inheritedChecks?: readonly VerificationCheckItem[] },
+): T {
   const rec = payload as Record<string, unknown>;
-  const status = rec.status;
-  const finalEnv = (rec.finalEnvelope as HandoffEnvelope | null | undefined)
-    ?? (Array.isArray(rec.stages) ? ([...(rec.stages as Array<{ envelope?: HandoffEnvelope | null }>)].reverse().find((s) => s.envelope)?.envelope ?? null) : null);
-  if (status !== "completed") return payload;
-  const pending = collectPendingVerification(finalEnv);
-  if (pending.length === 0) return payload;
+  if (rec.status !== "completed") return payload;
+  const fromSteps = Array.isArray(rec.steps)
+    ? (rec.steps as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope)
+    : [];
+  const fromStages = Array.isArray(rec.stages)
+    ? (rec.stages as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope)
+    : [];
+  const finalEnv = rec.finalEnvelope as HandoffEnvelope | null | undefined;
+  const inherited = opts?.inheritedChecks
+    ?? (Array.isArray(rec.inheritedVerificationChecks) ? (rec.inheritedVerificationChecks as VerificationCheckItem[]) : undefined);
+  const envelopes = dedupeEnvelopes([...(opts?.extraEnvelopes ?? []), ...fromSteps, ...fromStages, finalEnv]);
+  const agg = aggregatePendingVerification(envelopes, { inheritedChecks: inherited });
+  if (agg.pending.length === 0) return payload;
   return {
     ...payload,
     deliveryState: "pending_verification",
     verificationIncomplete: true,
-    pendingVerification: pending,
-    ...(finalEnv?.verificationScope?.checked?.length ? { checkedVerification: [...finalEnv.verificationScope.checked] } : {}),
+    pendingVerification: agg.pending,
+    ...(agg.checked.length ? { checkedVerification: agg.checked } : {}),
+    ...(agg.checks.length ? { verificationChecks: agg.checks } : {}),
+    ...(agg.failedChecks.length ? { failedVerificationChecks: agg.failedChecks.map((c) => c.id) } : {}),
+  };
+}
+
+export interface VerifyFollowupArtifactCheck {
+  path: string;
+  expectedSha256: string;
+  currentSha256: string | null;
+  integrity: "unchanged" | "modified" | "missing";
+}
+
+export interface VerifyFollowupContext {
+  sourceFlowId: string;
+  priorGoal: string;
+  defaultGoal: string;
+  mergedConstraints: string[];
+  pendingVerification: string[];
+  checkedVerification: string[];
+  inheritedChecks: VerificationCheckItem[];
+  artifactChecks: VerifyFollowupArtifactCheck[];
+  hasArtifactDrift: boolean;
+  initialHandoff: HandoffEnvelope | null;
+}
+
+export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyFromFlowId: string): VerifyFollowupContext {
+  const cp = !targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(verifyFromFlowId) : null;
+  const liveSnap = targetWs.room.getSnapshot();
+  const snap = cp ? snapshotFromCheckpoint(cp, targetWs.cwd) : (liveSnap.flowId === verifyFromFlowId ? liveSnap : null);
+  if (!snap) throw new Error(`Unknown source flowId "${verifyFromFlowId}" for follow-up verification.`);
+  const mandate = snap.mandateId && !targetWs.store.isClosed() ? targetWs.store.getMandate(snap.mandateId) : null;
+  const persistedHandoffs = snap.mandateId && !targetWs.store.isClosed()
+    ? [...targetWs.store.listHandoffs(snap.mandateId)].reverse()
+    : [];
+  const allEnvs = dedupeEnvelopes([...persistedHandoffs, ...snap.stages.map((s) => s.envelope)]);
+  const agg = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks });
+  const artifactChecks: VerifyFollowupArtifactCheck[] = agg.sourceArtifacts.map((art) => {
+    const abs = path.resolve(targetWs.cwd, art.path);
+    if (!existsSync(abs)) return { path: art.path, expectedSha256: art.sha256, currentSha256: null, integrity: "missing" };
+    const currentSha256 = createHash("sha256").update(readFileSync(abs)).digest("hex");
+    return { path: art.path, expectedSha256: art.sha256, currentSha256, integrity: currentSha256 === art.sha256 ? "unchanged" : "modified" };
+  });
+  const priorGoal = mandate?.goal ?? snap.goal;
+  const mergedConstraints = [
+    ...(mandate?.constraints ?? []),
+    ...artifactChecks.map((a) =>
+      a.integrity === "unchanged"
+        ? `Target artifact ${a.path} sha256=${a.expectedSha256} (unchanged since ${verifyFromFlowId})`
+        : `artifact_drift: ${a.path} is ${a.integrity} since ${verifyFromFlowId} (expected=${a.expectedSha256}, current=${a.currentSha256 ?? "missing"})`,
+    ),
+  ];
+  return {
+    sourceFlowId: verifyFromFlowId,
+    priorGoal,
+    defaultGoal: `Re-verify delivered artifacts from ${verifyFromFlowId}: ${priorGoal}`,
+    mergedConstraints,
+    pendingVerification: agg.pending,
+    checkedVerification: agg.checked,
+    inheritedChecks: buildInheritedCheckSeeds(agg),
+    artifactChecks,
+    hasArtifactDrift: artifactChecks.some((c) => c.integrity !== "unchanged"),
+    initialHandoff: allEnvs.at(-1) ?? null,
   };
 }
 
@@ -128,8 +217,11 @@ export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: bo
   const allQuestions = waitingNodes.flatMap((w) => w.questions.map((q) => (waitingNodes.length > 1 ? `[${w.nodeId}] ${q}` : q)));
   const gNodes = snap.graphSnapshot?.nodes;
   const graphProgress = gNodes?.length ? { done: gNodes.filter((n) => n.status === "succeeded" || n.status === "skipped").length, total: gNodes.length } : undefined;
-  const lastEnv = [...snap.stages].reverse().find((s) => s.envelope)?.envelope ?? null;
-  const pendingVerification = snap.status === "completed" ? collectPendingVerification(lastEnv) : [];
+  const agg = snap.status === "completed"
+    ? aggregatePendingVerification(snap.stages.map((s) => s.envelope), { inheritedChecks: snap.inheritedVerificationChecks })
+    : null;
+  const pendingVerification = agg?.pending ?? [];
+  const failedChecks = agg?.failedChecks.map((c) => c.id) ?? [];
   return {
     cwd, flowId: snap.flowId, status: snap.status, resumable, roleChain: snap.roleChain,
     currentIndex: snap.currentIndex ?? 0, repairRound: snap.repairRound ?? 0, goal: snap.goal,
@@ -138,7 +230,9 @@ export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: bo
     ...(snap.graphSnapshot?.mergedCommitSha ? { mergedCommitSha: snap.graphSnapshot.mergedCommitSha } : {}),
     ...(graphProgress ? { graphProgress } : {}), ...(snap.remoteOwnerPid ? { remoteOwnerPid: snap.remoteOwnerPid } : {}),
     ...(snap.updatedAt ? { updatedAt: snap.updatedAt } : {}),
+    ...(snap.verifiedSourceFlowId ? { verifiedSourceFlowId: snap.verifiedSourceFlowId } : {}),
     ...(pendingVerification.length > 0 ? { deliveryState: "pending_verification" as const, verificationIncomplete: true, pendingVerification } : {}),
+    ...(failedChecks.length > 0 ? { failedVerificationChecks: failedChecks } : {}),
   };
 }
 
@@ -148,7 +242,9 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
   const status = error ? "failed" : (result?.status ?? "failed"), env = result?.finalEnvelope ?? null;
   const summary = error ? (error instanceof Error ? error.message : String(error)) : (env?.summary ?? result?.reason ?? status);
   const isRejectedAudit = status === "completed" && env?.verdict === "rejected";
-  const pendingVerification = status === "completed" && !isRejectedAudit ? collectPendingVerification(env) : [];
+  const allEnvs = dedupeEnvelopes([...(result?.steps?.map((s) => s.envelope) ?? []), ...snap.stages.map((s) => s.envelope), env]);
+  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks });
+  const pendingVerification = status === "completed" && !isRejectedAudit ? aggScope.pending : [];
   const statusTag = isRejectedAudit ? " (audit_rejected)" : pendingVerification.length > 0 ? " (pending_verification)" : "";
   const lines = [
     `[Flow Event · ${status}${statusTag}] flowId=${flowId} · cwd=${targetWs.cwd} · chain=${roleChain.join(" → ")}`,
@@ -161,17 +257,16 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
   else if (result?.reason && result.reason !== summary) lines.push(`Detail: ${result.reason}`);
   if (env?.artifacts.length) lines.push(`Artifacts: ${env.artifacts.map((a) => `${a.path} [${a.role}]`).join(", ")}`);
   if (env?.deletedFiles?.length) lines.push(`Deleted files: ${env.deletedFiles.join(", ")}`);
-  if (env?.verifiedFacts.length) lines.push("Verified facts:", ...env.verifiedFacts.map((f) => `- ${f.claim} (evidence: ${f.evidenceRef})`));
-  if (env?.verificationScope) {
-    const s = env.verificationScope;
-    const parts = [`checked=[${s.checked.join(", ")}]`];
-    if (s.unchecked?.length) parts.push(`unchecked=[${s.unchecked.join(", ")}]`);
-    if (s.environmentGaps?.length) parts.push(`environmentGaps=[${s.environmentGaps.join(", ")}]`);
+  if (env?.verifiedFacts.length) lines.push("Claimed facts (self-reported with evidenceRef):", ...env.verifiedFacts.map((f) => `- ${f.claim} (evidence: ${f.evidenceRef})`));
+  if (aggScope.checked.length > 0 || aggScope.pending.length > 0) {
+    const parts: string[] = [];
+    if (aggScope.checked.length) parts.push(`checked=[${aggScope.checked.join(", ")}]`);
+    if (aggScope.pending.length) parts.push(`pending=[${aggScope.pending.join(", ")}]`);
     lines.push(`Verification scope: ${parts.join("; ")}`);
   }
   if (pendingVerification.length > 0) {
     lines.push(
-      `Delivery notice (pending_verification): Pre-checks completed, but end-to-end verification is still pending for [${pendingVerification.join("; ")}]. Tell the user what passed pre-checks AND clearly flag these pending items — do NOT claim full target-side acceptance passed.`,
+      `Delivery notice (pending_verification): Pre-checks completed, but end-to-end verification is still pending for [${pendingVerification.join("; ")}]. Lead your reply with what passed pre-checks AND clearly flag these pending items (do NOT open with bare "完成" or claim full target-side acceptance passed). When the missing environment/engine is ready, start a linked follow-up verification with enhance_flow(action="start", verifyFromFlowId="${flowId}", cwd="${targetWs.cwd}", ...).`,
     );
   }
   if (env?.reworkCategory) lines.push(`Rework category: ${env.reworkCategory}`);

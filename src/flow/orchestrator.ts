@@ -91,7 +91,7 @@ function taskPromptFor(input: {
   if (input.boardContext) extra.push(input.boardContext);
   if (input.repairFeedback) extra.push(`Repair feedback from downstream verification (address this directly): ${input.repairFeedback}`);
   if (input.replyText) extra.push(`User reply to your previous question: ${input.replyText}`);
-  if (h?.verifiedFacts?.length) extra.push(`Upstream verifiedFacts: ${h.verifiedFacts.map((f) => `${f.claim} [${f.evidenceRef}]`).join("; ")}`);
+  if (h?.verifiedFacts?.length) extra.push(`Upstream claimedFacts (self-reported; verify against source before trusting completeness): ${h.verifiedFacts.map((f) => `${f.claim} [${f.evidenceRef}]`).join("; ")}`);
   if (h?.deletedFiles?.length) extra.push(`Upstream deletedFiles: ${h.deletedFiles.join(", ")}`);
   if (h?.questionsForUser?.length) extra.push(`Upstream questionsForUser: ${h.questionsForUser.join(" | ")}`);
   const steers = input.userSteers.filter((s) => !s.targetRole || s.targetRole === input.role.id);

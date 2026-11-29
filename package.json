@@ -89,7 +89,8 @@
     "verify:omp": "bun run scripts/verify-omp-e2e.ts",
     "eval:ci-pilot": "bun run scripts/eval-ci-diagnosis.ts",
     "eval:ambiguous-pilot": "bun run scripts/eval-ambiguous-intent.ts",
-    "eval:sim-pilot": "bun run scripts/eval-sim-ops.ts"
+    "eval:sim-pilot": "bun run scripts/eval-sim-ops.ts",
+    "eval:partial-pilot": "bun run scripts/eval-partial-data.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.3.14",

@@ -37,10 +37,22 @@ export function buildFlowToolParameters(kit: SchemaKitLike): unknown {
     ...(kit.rec ? { optionActions: kit.rec(humanActionEnum) } : {}),
   }, ["prompt"]);
 
+  const coverageSchema = kit.obj({
+    filePath: kit.str(), arrayPath: kit.str(), keyField: kit.str(),
+    requiredKeys: kit.arr(kit.anyOf ? kit.anyOf([kit.str(), kit.num()]) : kit.str()),
+    label: kit.str(),
+  }, ["filePath", "keyField", "requiredKeys"]);
+  const evidenceContractSchema = kit.obj({
+    filePath: kit.str(), expectedCountField: kit.str(), actualCountField: kit.str(),
+    cursorField: kit.str(), hasMoreField: kit.str(), checkStatusField: kit.str(),
+    incompleteStatusValues: kit.arr(kit.str()), missingArrayField: kit.str(),
+  }, []);
+
   const nodeSchema = kit.obj({
     id: kit.str(), title: kit.str(), kind: kit.en(["role", "gate", "merge", "human"]),
     role: kit.str(), dependsOn: kit.arr(kit.str()), join: kit.en(["all", "any"]), brief,
     tools: kit.arr(kit.str()), writableScope: kit.arr(kit.str()), requiredChecks: kit.arr(kit.str()),
+    expectedCoverage: kit.arr(coverageSchema), evidenceContracts: kit.arr(evidenceContractSchema),
     workspace: wsEnum, sessionMode: kit.en(["fresh", "reuse"]), sessionGroup: kit.str(),
     fallbackModels: kit.arr(kit.str()), repairTargetNodeId: kit.str(), maxAttempts: kit.num(),
     stallTimeoutSec: kit.num(), skipOnUpstreamFail: kit.bool(),
@@ -68,8 +80,8 @@ export function buildFlowToolParameters(kit: SchemaKitLike): unknown {
 
   return kit.obj({
     action: kit.en(["start", "status", "list", "steer", "cancel", "resume", "patch"]),
-    cwd: kit.str(), flowId: kit.str(), nodeId: kit.str(), roles: kit.arr(kit.str()), goal: kit.str(),
-    constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()),
+    cwd: kit.str(), flowId: kit.str(), verifyFromFlowId: kit.str(), nodeId: kit.str(), roles: kit.arr(kit.str()), goal: kit.str(),
+    constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()), expectedCoverage: kit.arr(coverageSchema), evidenceContracts: kit.arr(evidenceContractSchema),
     preset: kit.en(["linear", "fan_out_join", "contract_parallel_verify", "experiment_loop", "custom"]),
     nodes: kit.arr(nodeSchema), policies: policiesSchema, patch: patchSchema,
     shards: kit.arr(shardSchema), workers: kit.arr(shardSchema), contract: contractSchema,
