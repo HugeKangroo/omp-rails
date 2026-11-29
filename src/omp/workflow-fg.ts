@@ -1,19 +1,22 @@
 import type { FlowMachineState, RoleWorkflowPhaseSpec } from "../core/graph-types.ts";
 import { MUTATING_HOST_TOOLS } from "../core/policy.ts";
-import type { HandoffEnvelope, RoleSpec, VerificationEvidenceRecord } from "../core/types.ts";
+import type { HandoffEnvelope, RoleCapability, RoleSpec, VerificationEvidenceRecord } from "../core/types.ts";
 import { runDeterministicGateSync } from "../flow/executor-gate.ts";
 import { validateFlowGraph } from "../flow/graph.ts";
-import {
-  evaluateHumanReply,
-  inferHumanNodeMode,
-  isStatusOrProgressQuery,
-} from "../flow/human-policy.ts";
+import { evaluateHumanReply, inferHumanNodeMode, isStatusOrProgressQuery } from "../flow/human-policy.ts";
 import { createInitialFlowState, transitionFlow } from "../flow/machine.ts";
 import { compileRoleWorkflow, type CompiledRoleWorkflow } from "../flow/workflow.ts";
 
 export { isStatusOrProgressQuery };
 
 const MUTATING_SET = new Set<string>(MUTATING_HOST_TOOLS);
+const RO_CAP_SET = new Set<RoleCapability>(["fs_read", "web_read", "ui_interact"]);
+const clampReadOnlyPermissions = (p: RoleSpec["permissions"]): RoleSpec["permissions"] => ({
+  ...(p.capabilities ? { capabilities: p.capabilities.filter((c) => RO_CAP_SET.has(c)) } : {}),
+  ...(p.tools ? { tools: p.tools.filter((t) => !MUTATING_SET.has(t)) } : {}),
+  ...(p.denyTools ? { denyTools: [...p.denyTools] } : {}),
+  writable: [], protected: ["**"],
+});
 
 interface ForegroundWorkflowEntry {
   roleId: string; roleSha: string; compiled: CompiledRoleWorkflow; state: FlowMachineState;
@@ -64,7 +67,7 @@ export class ForegroundWorkflowController {
     if (entry.state.status === "cancelled") {
       const readOnlyRole: RoleSpec = {
         ...role,
-        permissions: { ...(role.permissions.tools ? { tools: role.permissions.tools.filter((t) => !MUTATING_SET.has(t)) } : {}), writable: [], protected: ["**"] },
+        permissions: clampReadOnlyPermissions(role.permissions),
         exit: { requireToolEvidence: false, criteria: [] },
       };
       return {
@@ -88,7 +91,7 @@ export class ForegroundWorkflowController {
     const effectiveRole: RoleSpec = waitingHumanPrompt
       ? {
           ...role,
-          permissions: { ...(role.permissions.tools ? { tools: role.permissions.tools.filter((t) => !MUTATING_SET.has(t)) } : {}), writable: [], protected: ["**"] },
+          permissions: clampReadOnlyPermissions(role.permissions),
           exit: { requireToolEvidence: false, criteria: [waitingHumanPrompt] },
         }
       : { ...phaseRole, id: role.id, name: role.name };

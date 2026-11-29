@@ -30,25 +30,23 @@ const targetDirFor = (deps: RoleStudioDeps, scope: "global" | "project"): string
   scope === "project" ? path.join(deps.cwd, ".omp", "roles") : deps.globalRolesDir;
 
 function stripRoleDraft(role: RoleSpec): Omit<RoleSpec, "source" | "filePath" | "contentSha256"> {
+  const p = role.permissions, e = role.exit;
   return {
     id: role.id, name: role.name, description: role.description,
-    ...(role.model !== undefined ? { model: role.model } : {}),
-    ...(role.thinking !== undefined ? { thinking: role.thinking } : {}),
-    ...(role.internal !== undefined ? { internal: role.internal } : {}),
-    stance: role.stance, method: [...role.method],
+    ...(role.model !== undefined ? { model: role.model } : {}), ...(role.thinking !== undefined ? { thinking: role.thinking } : {}),
+    ...(role.internal !== undefined ? { internal: role.internal } : {}), stance: role.stance, method: [...role.method],
     permissions: {
-      ...(role.permissions.tools ? { tools: [...role.permissions.tools] } : {}),
-      ...(role.permissions.writable ? { writable: [...role.permissions.writable] } : {}),
-      ...(role.permissions.protected ? { protected: [...role.permissions.protected] } : {}),
-      ...(role.permissions.dispatch !== undefined ? { dispatch: role.permissions.dispatch } : {}),
+      ...(p.capabilities ? { capabilities: [...p.capabilities] } : {}), ...(p.tools ? { tools: [...p.tools] } : {}),
+      ...(p.denyTools ? { denyTools: [...p.denyTools] } : {}), ...(p.writable ? { writable: [...p.writable] } : {}),
+      ...(p.protected ? { protected: [...p.protected] } : {}), ...(p.dispatch !== undefined ? { dispatch: p.dispatch } : {}),
+      ...(p.mcp !== undefined ? { mcp: p.mcp } : {}),
     },
     exit: {
-      requireToolEvidence: role.exit.requireToolEvidence,
-      ...(role.exit.requiredTools ? { requiredTools: [...role.exit.requiredTools] } : {}),
-      ...(role.exit.requiredArtifacts ? { requiredArtifacts: [...role.exit.requiredArtifacts] } : {}),
-      ...(role.exit.requireTestExecution !== undefined ? { requireTestExecution: role.exit.requireTestExecution } : {}),
-      ...(role.exit.requireAlgoDeliverables !== undefined ? { requireAlgoDeliverables: role.exit.requireAlgoDeliverables } : {}),
-      criteria: [...role.exit.criteria],
+      requireToolEvidence: e.requireToolEvidence, ...(e.requiredTools ? { requiredTools: [...e.requiredTools] } : {}),
+      ...(e.requiredArtifacts ? { requiredArtifacts: [...e.requiredArtifacts] } : {}),
+      ...(e.requireTestExecution !== undefined ? { requireTestExecution: e.requireTestExecution } : {}),
+      ...(e.requireAlgoDeliverables !== undefined ? { requireAlgoDeliverables: e.requireAlgoDeliverables } : {}),
+      criteria: [...e.criteria],
     },
     ...(role.workflow ? { workflow: structuredClone(role.workflow) } : {}),
   };
@@ -211,8 +209,10 @@ async function openAdvancedRoleSettings(
   while (true) {
     const role = deps.refreshRoles().get(roleId);
     if (!role) return;
+    const toolSummary = role.permissions.tools ? `[${role.permissions.tools.join(", ") || "none"}]`
+      : (role.permissions.capabilities ? `能力组 [${role.permissions.capabilities.join(", ") || "none"}]` : "不限制");
     const advItems = [
-      `可用工具列表: ${role.permissions.tools ? `[${role.permissions.tools.join(", ") || "none"}]` : "不限制"}`,
+      `可用工具列表: ${toolSummary}`,
       `可写路径 Globs: ${role.permissions.writable ? `[${role.permissions.writable.join(", ") || "readonly"}]` : "*"}`,
       `受保护路径 Globs: ${role.permissions.protected?.length ? `[${role.permissions.protected.join(", ")}]` : "none"}`,
       `要求工具执行证据: ${role.exit.requireToolEvidence ? "开启" : "关闭"}`, "返回",
@@ -222,7 +222,7 @@ async function openAdvancedRoleSettings(
     if (choice.startsWith("可用工具列表:")) {
       const tools = await pickRoleTools(role, deps);
       if (tools !== null) {
-        persist(role, (d) => { if (tools === undefined) delete d.permissions.tools; else d.permissions.tools = tools; });
+        persist(role, (d) => { delete d.permissions.capabilities; if (tools === undefined) delete d.permissions.tools; else d.permissions.tools = tools; });
         if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
       }
     } else if (choice.startsWith("可写路径 Globs:")) {
@@ -348,7 +348,7 @@ function buildStudioDetailRows(sel: RoleSpec | undefined, builtinDir?: string): 
     { text: `${roleGroupBadge(sel)} ${sel.id} — ${sel.name} [${sel.source}${builtin ? " · 内置保护" : " · 自定义"}]`, style: "head" },
     { text: sel.description || "(无描述)" },
     { text: `模型绑定: ${sel.model ?? "inherit (跟随会话)"} · 推理档位: ${sel.thinking ?? "inherit"}` },
-    { text: `工具范围: ${sel.permissions.tools ? (sel.permissions.tools.join(", ") || "none") : "不限制"}${isCoord ? " · 总控调度: 开启" : ""}` },
+    { text: `工具范围: ${sel.permissions.tools ? (sel.permissions.tools.join(", ") || "none") : (sel.permissions.capabilities ? `能力组(${sel.permissions.capabilities.join(", ") || "none"})` : "不限制")}${isCoord ? " · 总控调度: 开启" : ""}` },
     { text: `委派规则: ${subRule}` },
     { text: `可写路径: ${sel.permissions.writable ? (sel.permissions.writable.join(", ") || "只读 []") : "*"} · 受保护: ${sel.permissions.protected?.join(", ") || "无"}` },
     { text: `角色准则: ${sel.stance.trim().replace(/\s+/g, " ")}` },

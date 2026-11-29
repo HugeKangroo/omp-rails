@@ -1,4 +1,4 @@
-import { canRoleDelegateTo, isRoleReadOnly, resolveRoleActiveTools, summarizeToolCall, TurnTracker } from "../core/policy.ts";
+import { canRoleDelegateTo, isRoleReadOnly, resolveRoleActiveTools, roleAllowsMcp, summarizeToolCall, TurnTracker } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, normalizeUsageSummary, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
 import type { EnhanceSettings, HandoffEnvelope, ObservedToolCall, RoleSpec, SupervisorDecision, UsageSummary } from "../core/types.ts";
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
@@ -274,7 +274,9 @@ export function createOmpRoleSessionRunner(
       const childGuardExt = (childPi: any): void => {
         childPi.on("tool_call", (ev: any) => {
           const cur = turnRef.current; cur.touchActivity();
-          const decision = cur.childTracker.checkToolCallAllowed(cur.stepCtx.cwd, cur.stepCtx.role, { toolName: ev.toolName ?? ev.name ?? "", input: ev.input ?? ev.args }, roles, "stage");
+          const toolName = ev.toolName ?? ev.name ?? "";
+          const toolMeta = pi.getAllTools?.().find((t: any) => t?.name === toolName);
+          const decision = cur.childTracker.checkToolCallAllowed(cur.stepCtx.cwd, cur.stepCtx.role, { toolName, input: ev.input ?? ev.args, ...(toolMeta ? { toolMeta } : {}) }, roles, "stage");
           return decision.block ? decision : undefined;
         });
         childPi.on("tool_execution_start", (ev: any) => {
@@ -296,7 +298,7 @@ export function createOmpRoleSessionRunner(
         });
       };
 
-      const available = pi.getAllTools?.().map((t: any) => t.name) ?? ["read", "write", "edit", "grep", "bash"];
+      const available = pi.getAllTools?.() ?? ["read", "write", "edit", "grep", "bash"];
       const allowedTools = resolveRoleActiveTools(stepCtx.role, available, "stage");
       const { model: defaultModel, thinkingLevel } = resolveRoleRuntimeConfig(stepCtx.role, pi, hostCtx, settings);
       const overrideModel = stepCtx.modelOverride ? resolveModelSpec(stepCtx.modelOverride, hostCtx, pi) : undefined;
@@ -327,7 +329,7 @@ export function createOmpRoleSessionRunner(
           ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
           settings: createChildSettingsProxy(pi.pi.settings),
           hasUI: false, autoApprove: true, enableMemory: false, bindProcessState: false, disableExtensionDiscovery: true,
-          noContextFiles: false, enableMCP: Boolean(isProjectTrusted && stepCtx.role.permissions.mcp === true), enableLsp: allowedTools.includes("lsp"),
+          noContextFiles: false, enableMCP: Boolean(isProjectTrusted && roleAllowsMcp(stepCtx.role)), enableLsp: allowedTools.includes("lsp"),
           preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [],
           customSystemPrompt: sysPrompt, customTools: [childHandoffTool, ...extraStageTools],
           preloadedPreparedExtensions: [{ path: "<enhance-guard>", resolvedPath: "<enhance-guard>", factory: childGuardExt, error: null }],

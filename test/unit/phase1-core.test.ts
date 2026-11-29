@@ -605,13 +605,13 @@ describe("roles loader, serializer, and conditioning", () => {
     const coordinator = roles.get("coordinator")!;
     expect(canRoleDispatch(coordinator)).toBe(true);
     expect(coordinator.permissions.dispatch).toBe(true);
-    expect(coordinator.permissions.tools).toEqual(["read", "grep", "glob", "find", "ls", "lsp"]);
+    expect(coordinator.permissions.capabilities).toEqual(["fs_read", "web_read", "ui_interact"]);
     expect(coordinator.permissions.writable).toEqual([]);
     expect(coordinator.permissions.protected).toEqual(["**"]);
     expect(coordinator.exit.requireToolEvidence).toBe(false);
 
     const planner = roles.get("planner")!;
-    expect(planner.permissions.tools).toEqual(["read", "grep", "glob", "find", "ls", "lsp"]);
+    expect(planner.permissions.capabilities).toEqual(["fs_read", "web_read", "subagent_read"]);
     expect(planner.permissions.writable).toEqual([]);
     expect(planner.permissions.protected).toEqual(["**"]);
     expect(planner.exit.requireToolEvidence).toBe(true);

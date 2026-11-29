@@ -17,8 +17,22 @@ export interface EnhanceSettings {
   supervisorInitialDelaySec: number; flowMaxRepairRounds: number; flowRoutingMode: FlowRoutingMode;
 }
 
+export const ROLE_CAPABILITIES = [
+  "fs_read", "web_read", "ui_interact", "subagent_read", "fs_write", "exec", "state_mutate", "mcp",
+] as const;
+export type RoleCapability = (typeof ROLE_CAPABILITIES)[number];
+
+export interface HostToolMeta {
+  name: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+}
+
 export interface RolePermissions {
+  capabilities?: RoleCapability[];
   tools?: string[];
+  denyTools?: string[];
   writable?: string[];
   protected?: string[];
   dispatch?: boolean;

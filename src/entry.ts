@@ -129,7 +129,8 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       const effectiveRole = fgPhase?.effectiveRole ?? role;
       const tracker = ws.trackers.get(sid);
       const toolName = event?.toolName ?? event?.name ?? "", input = event?.input ?? event?.args;
-      const decision = tracker.checkToolCallAllowed(ws.cwd, effectiveRole, { toolName, input }, ws.roles);
+      const toolMeta = pi.getAllTools?.().find((t: any) => t?.name === toolName);
+      const decision = tracker.checkToolCallAllowed(ws.cwd, effectiveRole, { toolName, input, ...(toolMeta ? { toolMeta } : {}) }, ws.roles);
       return decision.block ? decision : undefined;
     } catch { return undefined; }
   });

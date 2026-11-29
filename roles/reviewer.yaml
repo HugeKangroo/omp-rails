@@ -14,7 +14,7 @@ method:
   - 存在阻断性缺陷、评分误判或验证越界时标为 rejected，附定位依据与 reworkCategory；无阻断问题时标为 ready 并填写自身 verificationScope 与残余风险
 
 permissions:
-  tools: [read, grep, glob, find, lsp, task, wait]
+  capabilities: [fs_read, web_read, subagent_read]
   writable: []
   protected: ["**"]
 

@@ -5,7 +5,7 @@ import {
   diffSnapshots, findBoundaryViolations, matchesGlobList, normalizeRelPath, snapshotWorkspace,
   type SnapshotEntry,
 } from "../core/fs.ts";
-import { hasWriteBoundary, isRoleReadOnly, isValidExecutionEvidence } from "../core/policy.ts";
+import { hasWriteBoundary, isCompanionTool, isPhysicallyReadOnlyTurn, isRoleReadOnly, isValidExecutionEvidence } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type {
   ArtifactRecord, EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, HandoffVerdict, Mandate,
@@ -28,13 +28,33 @@ const TEST_GLOBS = ["test/**", "tests/**", "**/*.test.*", "**/*.spec.*"] as cons
 export class BoundaryViolationError extends Error {
   readonly violations: string[];
   readonly roleId: string;
-  constructor(roleId: string, violations: readonly string[]) {
+  constructor(roleId: string, violations: readonly string[], note?: string) {
     const sorted = [...new Set(violations)].sort();
-    super(`Role "${roleId}" violated workspace boundaries: ${sorted.join(", ")}`);
+    super(`Role "${roleId}" violated workspace boundaries: ${sorted.join(", ")}${note ? ` ${note}` : ""}`);
     this.name = "BoundaryViolationError";
     this.roleId = roleId;
     this.violations = sorted;
   }
+}
+
+export function evaluateRoleBoundaryViolations(input: {
+  cwd: string; role: RoleSpec; before: ReadonlyMap<string, SnapshotEntry>; after: ReadonlyMap<string, SnapshotEntry>;
+  beforeIntegrity?: ReadonlyMap<string, SnapshotEntry>; observedCalls?: readonly ObservedToolCall[];
+}): { violations: string[]; externalConcurrentChanges: string[]; externalSuspected: boolean } {
+  const raw = findBoundaryViolations({
+    cwd: input.cwd, before: input.before, after: input.after, permissions: input.role.permissions,
+    ...(input.beforeIntegrity ? { beforeIntegrity: input.beforeIntegrity } : {}),
+  });
+  if (raw.length === 0) return { violations: [], externalConcurrentChanges: [], externalSuspected: false };
+  const calls = input.observedCalls ?? [], readOnly = isRoleReadOnly(input.role);
+  if (isPhysicallyReadOnlyTurn(input.role, readOnly, calls, isCompanionTool)) {
+    return { violations: [], externalConcurrentChanges: raw, externalSuspected: true };
+  }
+  const referenced = raw.some((rel) => calls.some((c) =>
+    (c.touchedPaths ?? []).some((p) => normalizeRelPath(p) === rel)
+    || (typeof c.command === "string" && (c.command.includes(rel) || c.command.includes(path.basename(rel)))),
+  ));
+  return { violations: raw, externalConcurrentChanges: [], externalSuspected: readOnly && calls.length > 0 && !referenced };
 }
 
 export interface CreateHandoffInput {
@@ -76,13 +96,19 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   }
 
   const after = input.afterSnapshot ?? snapshotWorkspace(input.cwd);
+  let externalConcurrentSet = new Set<string>();
   if (input.baselineSnapshot) {
     const checkIntegrity = input.enforceConfigIntegrity === true || hasWriteBoundary(input.role);
-    const violations = findBoundaryViolations({
-      cwd: input.cwd, before: input.baselineSnapshot, after, permissions: input.role.permissions,
+    const evalRes = evaluateRoleBoundaryViolations({
+      cwd: input.cwd, role: input.role, before: input.baselineSnapshot, after, observedCalls,
       ...(checkIntegrity && input.baselineConfigSnapshot ? { beforeIntegrity: input.baselineConfigSnapshot } : {}),
     });
-    if (violations.length > 0) throw new BoundaryViolationError(input.role.id, violations);
+    if (evalRes.violations.length > 0) {
+      const fb = input.verdict === "rejected" && feedbackForUpstream ? `; preserved rejected feedback: ${feedbackForUpstream.slice(0, 180)}` : "";
+      const note = evalRes.externalSuspected ? `(possible external concurrent edit; no observed tool call referenced these paths${fb})` : (fb ? `(${fb.slice(2)})` : undefined);
+      throw new BoundaryViolationError(input.role.id, evalRes.violations, note);
+    }
+    externalConcurrentSet = new Set(evalRes.externalConcurrentChanges);
   }
 
   const afterPaths = [...after.keys()];
@@ -90,10 +116,11 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   if (input.baselineSnapshot) {
     const diff = diffSnapshots(input.baselineSnapshot, after);
     for (const relPath of [...diff.added, ...diff.modified]) {
+      if (externalConcurrentSet.has(relPath)) continue;
       candidates.add(relPath);
       turnChangedSet.add(relPath);
     }
-    for (const relPath of diff.deleted) deletedSet.add(relPath);
+    for (const relPath of diff.deleted) if (!externalConcurrentSet.has(relPath)) deletedSet.add(relPath);
   }
   const explicitRelPaths = new Set<string>();
   for (const artifactPath of input.artifactPaths ?? []) {
@@ -311,6 +338,15 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
       cwd: resolvedCwd, mandate, afterPaths, artifacts, observedCalls, verifiedFacts, scope: normalizedScope,
     });
   }
+  const extraRisks: string[] = [];
+  if (externalConcurrentSet.size > 0) {
+    const extList = [...externalConcurrentSet].sort();
+    extraRisks.push(`External concurrent workspace change(s) observed during read-only turn: ${extList.join(", ")}`);
+    const driftedInputs = extList.filter((rel) => readOnlyCallPaths.has(rel) || explicitRelPaths.has(rel));
+    if (driftedInputs.length > 0) {
+      extraRisks.push(`Input file(s) changed concurrently during read-only inspection (input_drift): ${driftedInputs.join(", ")}`);
+    }
+  }
   const envelope: HandoffEnvelope = {
     id: randomUUID(), mandateId: mandate.id, mandateRev: mandate.rev,
     parentHandoffId: input.parentHandoffId ?? null, fromRole: input.role.id,
@@ -319,7 +355,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     ...(verificationEvidence ? { verificationEvidence } : {}),
     ...(normalizedScope ? { verificationScope: normalizedScope } : {}),
     ...(input.reworkCategory ? { reworkCategory: input.reworkCategory } : {}),
-    openRisks: [...(input.openRisks ?? [])],
+    openRisks: [...(input.openRisks ?? []), ...extraRisks],
     ...(questionsForUser.length > 0 ? { questionsForUser } : {}),
     feedbackForUpstream, observedUsage: input.observedUsage ?? null, createdAt: new Date().toISOString(),
   };

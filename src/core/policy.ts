@@ -1,26 +1,26 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
-import type { ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
+import type { HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
 import { computeSnapshotFingerprint, matchesGlobList, resolveSafeTargetRealpath, snapshotConfigIntegrity, snapshotWorkspace, type SnapshotEntry } from "./fs.ts";
+import {
+  classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn,
+  roleAllowsMcp, roleHasLocalMutationCapability,
+} from "./capabilities.ts";
+
+export { classifyHostTool, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability };
 
 export const COMPANION_TOOL_NAMES = ["enhance_mandate", "enhance_handoff", "enhance_flow", "enhance_job"] as const;
 export const READONLY_SUBAGENTS = ["scout", "reviewer", "security-reviewer"] as const;
 export const WRITE_TOOLS: Readonly<Record<string, true>> = { write: true, edit: true, apply_patch: true, ast_edit: true };
 export const MUTATING_HOST_TOOLS = [
-  "write", "edit", "apply_patch", "ast_edit", "bash", "eval",
+  "write", "edit", "apply_patch", "ast_edit", "bash", "eval", "python",
   "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context",
 ] as const;
 export const DEFAULT_READONLY_TOOLS = ["read", "grep", "glob", "find", "lsp", "task", "wait"] as const;
-
-const GLOB_META = /[*?[\]{}]/;
-const READONLY_SUBAGENT_SET = new Set<string>(READONLY_SUBAGENTS);
-const STRICT_READONLY_BLOCKED_TOOLS = new Set<string>([
-  "write", "edit", "apply_patch", "ast_edit", "eval",
-  "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context",
-]);
+const GLOB_META = /[*?[\]{}]/, READONLY_SUBAGENT_SET = new Set<string>(READONLY_SUBAGENTS);
+const STRICT_READONLY_BLOCKED_TOOLS = new Set<string>(["write", "edit", "apply_patch", "ast_edit", "eval", "python", "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context"]);
 const COORDINATOR_BLOCKED_DIRECT_TOOLS = new Set<string>([...MUTATING_HOST_TOOLS]);
-const FG_COORD_HINT = "(/coord off 退回标准 OMP，或 /coord 切回总秘书)";
-const ANSI_STRIP_RE = /\x1b\[[0-9;:?]*[A-Za-z]/g;
+const FG_COORD_HINT = "(/coord off 退回标准 OMP，或 /coord 切回总秘书)", ANSI_STRIP_RE = /\x1b\[[0-9;:?]*[A-Za-z]/g;
 const BG_LAUNCH_OUTPUT_RE = /^\s*(?:Started background job|Background job started|Launched background|bg_[a-zA-Z0-9_-]+\s+started)\b/i;
 
 export const isCompanionTool = (toolName: string): boolean => (COMPANION_TOOL_NAMES as readonly string[]).includes(toolName);
@@ -34,7 +34,11 @@ export const hasWriteBoundary = (role: RoleSpec | null | undefined): boolean =>
   Boolean(role && (role.permissions.writable !== undefined || (role.permissions.protected?.length ?? 0) > 0));
 export function roleAllowsBash(role: RoleSpec | null | undefined): boolean {
   if (!role) return true;
-  return role.permissions.tools !== undefined ? role.permissions.tools.includes("bash") : !isRoleReadOnly(role);
+  if (role.permissions.denyTools?.includes("bash")) return false;
+  if (role.permissions.tools !== undefined || role.permissions.capabilities !== undefined) {
+    return Boolean(role.permissions.tools?.includes("bash") || role.permissions.capabilities?.includes("exec"));
+  }
+  return !isRoleReadOnly(role);
 }
 
 export function canRoleDelegateTo(fromRole: RoleSpec | null | undefined, targetRole: RoleSpec | null | undefined): { allowed: boolean; reason?: string } {
@@ -81,23 +85,21 @@ export function canRoleUseCompanionTool(
 }
 
 export function resolveEffectiveActiveTools(
-  role: RoleSpec | null | undefined, allAvailableToolNames: readonly string[], mode: "foreground" | "stage" = "foreground",
+  role: RoleSpec | null | undefined, allAvailableTools: readonly (string | HostToolMeta)[], mode: "foreground" | "stage" = "foreground",
 ): string[] | null {
-  return role ? resolveRoleActiveTools(role, allAvailableToolNames, mode) : null;
+  return role ? resolveRoleActiveTools(role, allAvailableTools, mode) : null;
 }
 
 export function resolveRoleActiveTools(
-  role: RoleSpec, allAvailableToolNames: readonly string[], mode: "foreground" | "stage" = "foreground",
+  role: RoleSpec, allAvailableTools: readonly (string | HostToolMeta)[], mode: "foreground" | "stage" = "foreground",
 ): string[] {
   const readOnly = isRoleReadOnly(role), dispatch = canRoleDispatch(role);
-  const explicitTools = role.permissions.tools ? new Set<string>(role.permissions.tools) : null;
-  const allowMcpWildcard = role.permissions.mcp === true && !(role.permissions.tools?.some((t) => t.startsWith("mcp_")) ?? false);
-  const hostFiltered = allAvailableToolNames.filter((toolName) => {
-    if (isCompanionTool(toolName)) return false;
-    if (allowMcpWildcard && toolName.startsWith("mcp_")) return true;
-    if (explicitTools) return explicitTools.has(toolName) && !(readOnly && STRICT_READONLY_BLOCKED_TOOLS.has(toolName));
-    return !(readOnly && (MUTATING_HOST_TOOLS as readonly string[]).includes(toolName));
-  });
+  const hostFiltered = allAvailableTools
+    .filter((tool) => {
+      const name = hostToolName(tool);
+      return !isCompanionTool(name) && isHostToolPermitted(role, tool, mode, readOnly, dispatch);
+    })
+    .map(hostToolName);
   const baseCompanions = dispatch
     ? ["enhance_mandate", "enhance_flow", "enhance_job"]
     : (mode === "stage" ? ["enhance_handoff", "enhance_mandate"] : ["enhance_mandate", "enhance_handoff", "enhance_flow"]);
@@ -244,7 +246,7 @@ export function extractWriteTargetPaths(cwd: string, toolName: string, input: un
 }
 
 export function checkToolCallAllowed(
-  cwd: string, role: RoleSpec | null, event: { toolName: string; input?: unknown },
+  cwd: string, role: RoleSpec | null, event: { toolName: string; input?: unknown; toolMeta?: HostToolMeta },
   rolesMap?: ReadonlyMap<string, RoleSpec>, mode: "foreground" | "stage" = "foreground",
 ): { block: boolean; reason?: string } {
   if (!role) return { block: false };
@@ -275,26 +277,23 @@ export function checkToolCallAllowed(
     return compCheck.allowed ? { block: false } : { block: true, reason: compCheck.reason };
   }
 
-  if (canRoleDispatch(role) && COORDINATOR_BLOCKED_DIRECT_TOOLS.has(event.toolName)) {
+  const readOnly = isRoleReadOnly(role), dispatch = canRoleDispatch(role);
+  if (dispatch && COORDINATOR_BLOCKED_DIRECT_TOOLS.has(event.toolName)) {
     return {
       block: true,
       reason: `Role "${role.id}" is a pure coordinator and never mutates files or runs shell commands directly — dispatch a background specialist (e.g. ["dev"] or ["dev","qa"]) via enhance_flow instead.`,
     };
   }
-
-  const allowedTools = role.permissions.tools;
-  const allowMcpWildcard = role.permissions.mcp === true && !(allowedTools?.some((t) => t.startsWith("mcp_")) ?? false);
-  if (allowedTools && !allowedTools.includes(event.toolName) && !(allowMcpWildcard && event.toolName.startsWith("mcp_"))) {
-    const base = `Role "${role.id}" does not permit tool "${event.toolName}".`;
+  if (!isHostToolPermitted(role, event.toolMeta ?? event.toolName, mode, readOnly, dispatch)) {
     const isMut = Boolean(WRITE_TOOLS[event.toolName] || COORDINATOR_BLOCKED_DIRECT_TOOLS.has(event.toolName));
-    return { block: true, reason: !canRoleDispatch(role) && isMut ? addFgHint(base) : base };
-  }
-
-  if (isRoleReadOnly(role)) {
-    if (STRICT_READONLY_BLOCKED_TOOLS.has(event.toolName)) {
+    if (readOnly && STRICT_READONLY_BLOCKED_TOOLS.has(event.toolName)) {
       return { block: true, reason: addFgHint(`Role "${role.id}" is read-only; tool "${event.toolName}" is not permitted.`) };
     }
-    if (event.toolName === "bash" && !allowedTools) return { block: true, reason: addFgHint(`Role "${role.id}" is read-only; bash is not permitted.`) };
+    if (readOnly && event.toolName === "bash" && !role.permissions.tools && !role.permissions.capabilities) {
+      return { block: true, reason: addFgHint(`Role "${role.id}" is read-only; bash is not permitted.`) };
+    }
+    const base = `Role "${role.id}" does not permit tool "${event.toolName}".`;
+    return { block: true, reason: !dispatch && isMut ? addFgHint(base) : base };
   }
 
   const boundary = hasWriteBoundary(role);
@@ -401,11 +400,9 @@ export class TurnTracker {
   markTurnFailed(): void { this.turnFailed = true; this.inFlightTool = null; }
   completeTurn(): void { this.turnOpen = false; this.turnFailed = false; this.inFlightTool = null; }
   checkToolCallAllowed(
-    cwd: string, role: RoleSpec | null, event: { toolName: string; input?: unknown },
+    cwd: string, role: RoleSpec | null, event: { toolName: string; input?: unknown; toolMeta?: HostToolMeta },
     rolesMap?: ReadonlyMap<string, RoleSpec>, mode: "foreground" | "stage" = "foreground",
-  ): { block: boolean; reason?: string } {
-    return checkToolCallAllowed(cwd, role, event, rolesMap, mode);
-  }
+  ): { block: boolean; reason?: string } { return checkToolCallAllowed(cwd, role, event, rolesMap, mode); }
   recordToolExecutionStart(toolName: string, input?: unknown, toolCallId?: string): void {
     this.inFlightTool = { name: toolName, startedMs: Date.now(), summary: summarizeToolCall(toolName, input) };
     this.lastStartInput = { toolName, input };

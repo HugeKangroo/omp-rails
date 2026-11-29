@@ -1,5 +1,5 @@
 import {
-  findBoundaryViolations, findProtectedViolations, snapshotConfigIntegrity, snapshotWorkspace,
+  findProtectedViolations, snapshotConfigIntegrity, snapshotWorkspace,
   type SnapshotEntry,
 } from "../core/fs.ts";
 import { isRoleReadOnly, roleAllowsBash } from "../core/policy.ts";
@@ -13,6 +13,7 @@ import {
   applyMandateMachineChecksToRole, evaluateMandateCompletionGuard, formatPendingHoldReason,
   resolveLinearContractTargetIndex, verifyFinalFlowContracts, waitForPendingInputAdjudication,
 } from "./board.ts";
+import { evaluateRoleBoundaryViolations } from "./handoff.ts";
 import type { ActiveStageControls, FlowObserver } from "./state.ts";
 
 export type { ActiveStageControls, FlowObserver } from "./state.ts";
@@ -191,12 +192,15 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
   }
 
   const after = snapshotWorkspace(input.cwd);
-  const boundaryViolations = findBoundaryViolations({ cwd: input.cwd, before, after, permissions: input.role.permissions, beforeIntegrity });
-  const allViolations = [...new Set([...(outcome.boundaryViolations ?? []), ...boundaryViolations])].sort();
+  const evalBound = evaluateRoleBoundaryViolations({
+    cwd: input.cwd, role: input.role, before, after, beforeIntegrity, observedCalls: outcome.observedCalls,
+  });
+  const allViolations = [...new Set([...(outcome.boundaryViolations ?? []), ...evalBound.violations])].sort();
   if (allViolations.length > 0) {
     const protHits = findProtectedViolations(input.cwd, before, input.role.permissions.protected ?? [], after);
     const label = protHits.length > 0 ? "modified protected paths" : "violated workspace boundaries";
-    const reason = `Role "${input.role.id}" ${label}: ${allViolations.join(", ")}`;
+    const note = evalBound.externalSuspected ? " (possible external concurrent edit; no observed tool call referenced these paths)" : "";
+    const reason = `Role "${input.role.id}" ${label}: ${allViolations.join(", ")}${note}`;
     input.observer?.onStageEnd?.(stageId, { status: "violation", outcome, reason });
     return { ok: false, status: "violation", violations: allViolations, reason };
   }

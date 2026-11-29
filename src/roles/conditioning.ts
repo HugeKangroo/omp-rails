@@ -38,9 +38,9 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     ...(role.model || role.thinking ? [`ModelPref: model=${role.model ?? "inherit"}; thinking=${role.thinking ?? "inherit"}`] : []),
     ...(visionHint ? [visionHint] : []), "Stance:", sanitizeConditioningText(role.stance.trim()),
     "Method:", ...role.method.map((step, index) => `${index + 1}. ${sanitizeConditioningText(step)}`),
-    `Permissions: tools=${permissions.tools?.join(", ") || (permissions.tools ? "(none)" : "(unrestricted)")}; writable=${permissions.writable?.join(", ") || (permissions.writable ? "(none)" : "(unrestricted)")}; protected=${permissions.protected?.join(", ") || "(none)"}${permissions.dispatch ? "; dispatch=true" : ""}${permissions.mcp ? "; mcp=true" : ""}`,
+    `Permissions: ${permissions.capabilities ? `capabilities=${permissions.capabilities.join(", ") || "(none)"}; ` : ""}tools=${permissions.tools?.join(", ") || (permissions.tools ? "(none)" : (permissions.capabilities ? "(by-capability)" : "(unrestricted)"))}${permissions.denyTools?.length ? `; deny=${permissions.denyTools.join(", ")}` : ""}; writable=${permissions.writable?.join(", ") || (permissions.writable ? "(none)" : "(unrestricted)")}; protected=${permissions.protected?.join(", ") || "(none)"}${permissions.dispatch ? "; dispatch=true" : ""}${permissions.mcp ? "; mcp=true" : ""}`,
     `Exit: require_tool_evidence=${role.exit.requireToolEvidence}`,
-    ...(!canRoleDispatch(role) ? ["VerificationScope rule: Put ONLY unsatisfied mandate-required acceptance checks or missing prerequisites blocking required checks in verificationScope.unchecked / environmentGaps; put unrequested FYI notes in openRisks."] : []),
+    ...(!canRoleDispatch(role) ? ["VerificationScope rule: Put ONLY unsatisfied mandate-required acceptance checks or missing prerequisites blocking required checks in verificationScope.unchecked / environmentGaps; put unrequested FYI notes in openRisks. Prompt/spec text is NEVER proof — verify actual measured outputs/files."] : []),
     ...(role.exit.requiredChecks?.length ? bullets("Required checks (must run and pass before verdict=ready):", role.exit.requiredChecks) : []),
     ...bullets("Exit criteria:", role.exit.criteria),
   ];
@@ -58,7 +58,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
             const w = spec.permissions.writable
               ? spec.permissions.writable.join(", ") || "read-only"
               : "unrestricted";
-            const t = spec.permissions.tools?.join(", ") || "unrestricted";
+            const t = spec.permissions.tools?.join(", ") || (spec.permissions.capabilities ? `caps:${spec.permissions.capabilities.join(",")}` : "unrestricted");
             return `- ${spec.id} (${sanitizeConditioningText(spec.name)}): ${sanitizeConditioningText(spec.description)} [writable=${w}; tools=${t}]`;
           })
         : ["- (none)"]),

@@ -158,8 +158,8 @@ export class SessionBaselineManager {
       this.baseActiveTools = Array.isArray(initialActive) ? initialActive.filter((n) => !isCompanionTool(n)) : undefined;
       this.toolsOverridden = true;
     }
-    const allNames: string[] = pi?.getAllTools?.().map((t: any) => t.name) ?? [];
-    await pi.setActiveTools?.(resolveRoleActiveTools(role, allNames, "foreground"));
+    const allTools = pi?.getAllTools?.() ?? [];
+    await pi.setActiveTools?.(resolveRoleActiveTools(role, allTools, "foreground"));
   }
 
   async applyRoleOverrides(_sessionId: string, role: RoleSpec | null, pi: any, ctx: any): Promise<void> {

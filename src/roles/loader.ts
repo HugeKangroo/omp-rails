@@ -1,108 +1,58 @@
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { canRoleDispatch, DEFAULT_READONLY_TOOLS, isInternalRole } from "../core/policy.ts";
 import { resolveDefaultGlobalRolesDir } from "../core/settings.ts";
 import type { RoleLoadDiagnostic, RoleSource, RoleSpec } from "../core/types.ts";
-import {
-  formatYamlScalar,
-  parseRoleYaml,
-  ROLE_ID_PATTERN,
-  ROLE_THINKING_LEVELS,
-  serializeRoleYaml,
-} from "./serializer.ts";
+import { formatYamlScalar, parseRoleYaml, ROLE_ID_PATTERN, ROLE_THINKING_LEVELS, serializeRoleYaml } from "./serializer.ts";
 
-export {
-  canRoleDispatch,
-  formatYamlScalar,
-  isInternalRole,
-  parseRoleYaml,
-  ROLE_ID_PATTERN,
-  ROLE_THINKING_LEVELS,
-  serializeRoleYaml,
-};
+export { canRoleDispatch, formatYamlScalar, isInternalRole, parseRoleYaml, ROLE_ID_PATTERN, ROLE_THINKING_LEVELS, serializeRoleYaml };
 
 const DEFAULT_BUILTIN_ROLES_DIR = path.resolve(import.meta.dir, "..", "..", "roles");
 
 export interface DiscoverRolesOptions {
-  cwd: string;
-  globalRolesDir?: string;
-  builtinRolesDir?: string;
-  profile?: string;
-  isProjectTrusted?: boolean;
-  strict?: boolean;
+  cwd: string; globalRolesDir?: string; builtinRolesDir?: string;
+  profile?: string; isProjectTrusted?: boolean; strict?: boolean;
 }
 
 function safeStatIsFile(filePath: string): boolean {
-  try {
-    return statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
+  try { return statSync(filePath).isFile(); } catch { return false; }
 }
 
 function listYamlEntries(dir: string): string[] {
   if (!existsSync(dir)) return [];
   try {
     return readdirSync(dir, { withFileTypes: true })
-      .filter(
-        (entry) =>
-          /\.ya?ml$/i.test(entry.name) &&
-          (entry.isFile() || (entry.isSymbolicLink() && safeStatIsFile(path.join(dir, entry.name)))),
-      )
+      .filter((entry) => /\.ya?ml$/i.test(entry.name) && (entry.isFile() || (entry.isSymbolicLink() && safeStatIsFile(path.join(dir, entry.name)))))
       .map((entry) => entry.name);
-  } catch {
-    return [];
-  }
+  } catch { return []; }
 }
 
 function findExactRoleFiles(dir: string, id: string): string[] {
-  return listYamlEntries(dir)
-    .filter((name) => name === `${id}.yaml` || name === `${id}.yml`)
-    .map((name) => path.join(dir, name));
+  return listYamlEntries(dir).filter((name) => name === `${id}.yaml` || name === `${id}.yml`).map((name) => path.join(dir, name));
 }
 
 function findCaseCollidingFiles(dir: string, id: string): string[] {
-  const lowerYaml = `${id.toLowerCase()}.yaml`;
-  const lowerYml = `${id.toLowerCase()}.yml`;
+  const lowerYaml = `${id.toLowerCase()}.yaml`, lowerYml = `${id.toLowerCase()}.yml`;
   return listYamlEntries(dir)
-    .filter((name) => {
-      const lower = name.toLowerCase();
-      return (lower === lowerYaml || lower === lowerYml) && name !== `${id}.yaml` && name !== `${id}.yml`;
-    })
+    .filter((name) => { const low = name.toLowerCase(); return (low === lowerYaml || low === lowerYml) && name !== `${id}.yaml` && name !== `${id}.yml`; })
     .map((name) => path.join(dir, name));
 }
 
 function sortRoleFilesYamlPreferred(files: readonly string[]): string[] {
   return [...files].sort((left, right) => {
-    const leftStem = left.replace(/\.ya?ml$/i, "");
-    const rightStem = right.replace(/\.ya?ml$/i, "");
-    if (leftStem !== rightStem) return leftStem.localeCompare(rightStem);
-    const leftIsYaml = /\.yaml$/i.test(left) ? 1 : 0;
-    const rightIsYaml = /\.yaml$/i.test(right) ? 1 : 0;
-    return leftIsYaml - rightIsYaml;
+    const ls = left.replace(/\.ya?ml$/i, ""), rs = right.replace(/\.ya?ml$/i, "");
+    return ls !== rs ? ls.localeCompare(rs) : (/\.yaml$/i.test(left) ? 1 : 0) - (/\.yaml$/i.test(right) ? 1 : 0);
   });
 }
 
 function writeAtomicUtf8(filePath: string, content: string): void {
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now().toString(36)}`;
-  writeFileSync(tmpPath, content, "utf8");
-  renameSync(tmpPath, filePath);
+  writeFileSync(tmpPath, content, "utf8"); renameSync(tmpPath, filePath);
 }
 
 export function inferRoleSource(targetDir: string, globalRolesDir?: string): RoleSource {
   const resolvedTarget = path.resolve(targetDir);
-  if (globalRolesDir && resolvedTarget === path.resolve(globalRolesDir)) {
-    return "global";
-  }
+  if (globalRolesDir && resolvedTarget === path.resolve(globalRolesDir)) return "global";
   return resolvedTarget.replaceAll(path.sep, "/").endsWith("/.omp/roles") ? "project" : "global";
 }
 
@@ -243,21 +193,13 @@ export function cloneRoleSpec(input: {
       stance: input.sourceRole.stance,
       method: [...input.sourceRole.method],
       permissions: {
-        ...(input.sourceRole.permissions.tools
-          ? { tools: [...input.sourceRole.permissions.tools] }
-          : {}),
-        ...(input.sourceRole.permissions.writable
-          ? { writable: [...input.sourceRole.permissions.writable] }
-          : {}),
-        ...(input.sourceRole.permissions.protected
-          ? { protected: [...input.sourceRole.permissions.protected] }
-          : {}),
-        ...(input.sourceRole.permissions.dispatch !== undefined
-          ? { dispatch: input.sourceRole.permissions.dispatch }
-          : {}),
-        ...(input.sourceRole.permissions.mcp !== undefined
-          ? { mcp: input.sourceRole.permissions.mcp }
-          : {}),
+        ...(input.sourceRole.permissions.capabilities ? { capabilities: [...input.sourceRole.permissions.capabilities] } : {}),
+        ...(input.sourceRole.permissions.tools ? { tools: [...input.sourceRole.permissions.tools] } : {}),
+        ...(input.sourceRole.permissions.denyTools ? { denyTools: [...input.sourceRole.permissions.denyTools] } : {}),
+        ...(input.sourceRole.permissions.writable ? { writable: [...input.sourceRole.permissions.writable] } : {}),
+        ...(input.sourceRole.permissions.protected ? { protected: [...input.sourceRole.permissions.protected] } : {}),
+        ...(input.sourceRole.permissions.dispatch !== undefined ? { dispatch: input.sourceRole.permissions.dispatch } : {}),
+        ...(input.sourceRole.permissions.mcp !== undefined ? { mcp: input.sourceRole.permissions.mcp } : {}),
       },
       exit: {
         requireToolEvidence: input.sourceRole.exit.requireToolEvidence,

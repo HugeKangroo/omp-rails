@@ -1,6 +1,6 @@
 import { matchesGlobList, normalizeRelPath } from "./fs.ts";
 import type { FlowNodeSpec, RoleWorkflowPhaseSpec, RoleWorkflowSpec } from "./graph-types.ts";
-import { isRoleReadOnly } from "./policy.ts";
+import { canRoleDispatch, isHostToolPermitted, isRoleReadOnly } from "./policy.ts";
 import type { RoleSpec } from "./types.ts";
 
 const GLOB_META = /[*?[\]{}]/;
@@ -175,22 +175,16 @@ export function resolveEffectiveWritableScope(
 }
 
 export function applyPhasePermissions(
-  baseRole: RoleSpec,
-  phase: RoleWorkflowPhaseSpec,
-  cumulativeProtected: readonly string[] = [],
-  isFinalPhase = false,
+  baseRole: RoleSpec, phase: RoleWorkflowPhaseSpec, cumulativeProtected: readonly string[] = [], isFinalPhase = false,
 ): { ok: true; role: RoleSpec; nextCumulativeProtected: string[] } | { ok: false; reason: string } {
-  const baseTools = baseRole.permissions.tools;
-  let nextTools = baseTools ? [...baseTools] : undefined;
+  let nextTools = baseRole.permissions.tools ? [...baseRole.permissions.tools] : undefined;
+  let nextCaps = baseRole.permissions.capabilities ? [...baseRole.permissions.capabilities] : undefined;
   if (phase.tools !== undefined) {
-    if (baseTools) {
-      const allowed = new Set(baseTools);
-      const illegal = phase.tools.find((t) => !allowed.has(t));
-      if (illegal) {
-        return { ok: false, reason: `Phase "${phase.id}" requests tool "${illegal}" outside base role "${baseRole.id}" permissions.` };
-      }
-    }
+    const ro = isRoleReadOnly(baseRole), disp = canRoleDispatch(baseRole);
+    const illegal = phase.tools.find((t) => !isHostToolPermitted(baseRole, t, "stage", ro, disp));
+    if (illegal) return { ok: false, reason: `Phase "${phase.id}" requests tool "${illegal}" outside base role "${baseRole.id}" permissions.` };
     nextTools = [...phase.tools];
+    nextCaps = undefined;
   }
 
   const nextLocks: string[] = [...cumulativeProtected];
@@ -203,9 +197,8 @@ export function applyPhasePermissions(
 
   let nextWritable = baseRole.permissions.writable ? [...baseRole.permissions.writable] : undefined;
   if (phase.writable !== undefined) {
-    if (phase.writable.length === 0) {
-      nextWritable = [];
-    } else {
+    if (phase.writable.length === 0) nextWritable = [];
+    else {
       const narrowed = narrowRolePermissions(baseRole, phase.writable);
       if (!narrowed.ok) return { ok: false, reason: `Phase "${phase.id}": ${narrowed.reason}` };
       nextWritable = [...(narrowed.role.permissions.writable ?? [])];
@@ -214,22 +207,19 @@ export function applyPhasePermissions(
 
   const mergedProtected = [...new Set([...(baseRole.permissions.protected ?? []), ...nextLocks])];
   const phaseArtifacts = phase.exitArtifacts?.length ? [...phase.exitArtifacts] : [];
-  const mergedArtifacts = isFinalPhase
-    ? [...new Set([...(baseRole.exit.requiredArtifacts ?? []), ...phaseArtifacts])]
-    : phaseArtifacts;
+  const mergedArtifacts = isFinalPhase ? [...new Set([...(baseRole.exit.requiredArtifacts ?? []), ...phaseArtifacts])] : phaseArtifacts;
   const phaseChecks = phase.requiredChecks?.length ? [...phase.requiredChecks] : [];
-  const mergedChecks = isFinalPhase
-    ? [...new Set([...(baseRole.exit.requiredChecks ?? []), ...phaseChecks])]
-    : phaseChecks;
+  const mergedChecks = isFinalPhase ? [...new Set([...(baseRole.exit.requiredChecks ?? []), ...phaseChecks])] : phaseChecks;
+  const perms: RoleSpec["permissions"] = {
+    ...baseRole.permissions,
+    ...(nextTools !== undefined ? { tools: nextTools } : {}),
+    ...(nextWritable !== undefined ? { writable: nextWritable } : {}),
+    ...(mergedProtected.length > 0 ? { protected: mergedProtected } : {}),
+  };
+  if (nextCaps === undefined) delete perms.capabilities;
+  else perms.capabilities = nextCaps;
   const phaseRole: RoleSpec = {
-    ...baseRole,
-    workflow: undefined,
-    permissions: {
-      ...baseRole.permissions,
-      ...(nextTools !== undefined ? { tools: nextTools } : {}),
-      ...(nextWritable !== undefined ? { writable: nextWritable } : {}),
-      ...(mergedProtected.length > 0 ? { protected: mergedProtected } : {}),
-    },
+    ...baseRole, workflow: undefined, permissions: perms,
     exit: {
       requireToolEvidence: baseRole.exit.requireToolEvidence,
       ...(isFinalPhase && baseRole.exit.requiredTools ? { requiredTools: [...baseRole.exit.requiredTools] } : {}),
@@ -246,17 +236,15 @@ export function applyPhasePermissions(
 }
 
 export function narrowRoleTools(
-  baseRole: RoleSpec,
-  tools?: readonly string[],
+  baseRole: RoleSpec, tools?: readonly string[],
 ): { ok: true; role: RoleSpec } | { ok: false; reason: string } {
   if (tools === undefined) return { ok: true, role: baseRole };
-  const baseTools = baseRole.permissions.tools;
-  if (baseTools) {
-    const allowed = new Set(baseTools);
-    const illegal = tools.find((t) => !allowed.has(t));
-    if (illegal) return { ok: false, reason: `Tool "${illegal}" exceeds base permissions of role "${baseRole.id}".` };
-  }
-  return { ok: true, role: { ...baseRole, permissions: { ...baseRole.permissions, tools: [...tools] } } };
+  const ro = isRoleReadOnly(baseRole), disp = canRoleDispatch(baseRole);
+  const illegal = tools.find((t) => !isHostToolPermitted(baseRole, t, "stage", ro, disp));
+  if (illegal) return { ok: false, reason: `Tool "${illegal}" exceeds base permissions of role "${baseRole.id}".` };
+  const nextPerms: RoleSpec["permissions"] = { ...baseRole.permissions, tools: [...tools] };
+  delete nextPerms.capabilities;
+  return { ok: true, role: { ...baseRole, permissions: nextPerms } };
 }
 
 export function resolveNodeEffectiveRole(
