@@ -1,8 +1,17 @@
 import type { SnapshotEntry } from "../core/fs.ts";
 import type { TurnTracker } from "../core/policy.ts";
 import { resolveModelSpec } from "../core/settings.ts";
-import type { HandoffEnvelope } from "../core/types.ts";
-import type { RoleSessionPoolLike, RoleStepContext } from "../flow/orchestrator.ts";
+import type { ConsultationRecord, HandoffEnvelope, SupervisorActiveConsultation } from "../core/types.ts";
+import type { FlowObserver, RoleSessionPoolLike, RoleStepContext } from "../flow/orchestrator.ts";
+
+export interface ActiveConsultationState {
+  targetRole: string;
+  startedMs: number;
+  lastProgressMs: number;
+  childCalls: number;
+  lastChildActivity?: string;
+  abortController: AbortController;
+}
 
 export interface ActiveTurnBindings {
   stepCtx: RoleStepContext;
@@ -15,6 +24,9 @@ export interface ActiveTurnBindings {
   submittedEnvelope: HandoffEnvelope | null;
   boundaryViolations: string[];
   touchActivity: () => void;
+  activeConsultation: ActiveConsultationState | null;
+  consultations: ConsultationRecord[];
+  visionCapable: boolean | null;
 }
 
 export interface WarmSessionHandle {
@@ -25,8 +37,76 @@ export interface WarmSessionHandle {
   cwd: string;
   session: any;
   modelLabel: string;
+  visionCapable: boolean | null;
   turnRef: { current: ActiveTurnBindings };
   disposed: boolean;
+}
+
+export function formatActiveConsultationPulse(
+  c: ActiveConsultationState | null, now = Date.now(),
+): SupervisorActiveConsultation | null {
+  if (!c) return null;
+  return {
+    targetRole: c.targetRole,
+    elapsedSec: Math.max(0, Math.round((now - c.startedMs) / 100) / 10),
+    childIdleSec: Math.max(0, Math.round((now - c.lastProgressMs) / 100) / 10),
+    childCalls: c.childCalls,
+    ...(c.lastChildActivity ? { lastChildActivity: c.lastChildActivity } : {}),
+  };
+}
+
+export function createConsultationBridge(cur: ActiveTurnBindings, targetRole: string, parentSignal?: AbortSignal): {
+  observer: FlowObserver; signal: AbortSignal; getInspectedPaths: () => string[]; finish: () => void;
+} {
+  const ctrl = new AbortController(), now = Date.now(), inspected = new Set<string>();
+  const state: ActiveConsultationState = {
+    targetRole, startedMs: now, lastProgressMs: now, childCalls: 0, lastChildActivity: "starting", abortController: ctrl,
+  };
+  cur.activeConsultation = state;
+  const onParentAbort = () => ctrl.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) ctrl.abort();
+    else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const base = cur.stepCtx.observer;
+  const markProgress = (activity?: string, incCalls = false): void => {
+    state.lastProgressMs = Date.now();
+    if (incCalls) state.childCalls += 1;
+    if (activity) state.lastChildActivity = activity;
+    cur.touchActivity();
+  };
+  const observer: FlowObserver = {
+    isCancelled: () => ctrl.signal.aborted || Boolean(base?.isCancelled?.()),
+    allocateStageId: base?.allocateStageId,
+    getUserSteers: base?.getUserSteers,
+    drainPendingSteers: base?.drainPendingSteers,
+    bindControls: base?.bindControls,
+    onProgress: base?.onProgress,
+    onMandateSynced: base?.onMandateSynced,
+    onStageStart: (info) => { markProgress(`stage ${info.role.id} started`); base?.onStageStart?.(info); },
+    onStageModelResolved: (sid, label) => { markProgress(`model ${label}`); base?.onStageModelResolved?.(sid, label); },
+    onToolStart: (sid, summary) => {
+      markProgress(summary);
+      base?.onToolStart?.(sid, summary);
+      base?.onToolStart?.(cur.stageId, `等待 ${targetRole}: ${summary}`);
+    },
+    onToolEnd: (sid, call) => {
+      markProgress(call.summary ?? call.toolName, true);
+      for (const p of call.touchedPaths ?? []) if (p) inspected.add(p);
+      base?.onToolEnd?.(sid, call);
+    },
+    onSupervisorNote: (sid, note) => { markProgress(note); base?.onSupervisorNote?.(sid, note); },
+    onStageEnd: (sid, info) => { markProgress(`stage ${info.status}`); base?.onStageEnd?.(sid, info); },
+  };
+  return {
+    observer, signal: ctrl.signal,
+    getInspectedPaths: () => [...inspected].sort(),
+    finish: () => {
+      if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+      if (cur.activeConsultation === state) cur.activeConsultation = null;
+      cur.touchActivity();
+    },
+  };
 }
 
 const poolKey = (flowId: string, nodeId: string): string => `${flowId}::${nodeId}`;

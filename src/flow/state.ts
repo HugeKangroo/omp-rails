@@ -356,6 +356,9 @@ export class FlowRoomManager {
         this.persist();
       },
       onMandateSynced: (goal) => this.syncGoal(goal),
+      onStageMandateSynced: (stageId, mandate) => {
+        if (this.activeStageId === stageId && this.mandateId === mandate.id) this.activeStageMandateRev = Math.max(this.activeStageMandateRev, mandate.rev);
+      },
       onStageStart: ({ stageId, role, round, toTarget, modelLabel, mandateRev }) => {
         if (typeof mandateRev === "number") this.activeStageMandateRev = mandateRev;
         const existing = this.stages.find((s) => s.stageId === stageId);

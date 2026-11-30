@@ -8,8 +8,8 @@ import {
 import { hasWriteBoundary, isCompanionTool, isPhysicallyReadOnlyTurn, isRoleReadOnly, isValidExecutionEvidence } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type {
-  ArtifactRecord, EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, HandoffVerdict, Mandate,
-  ObservedToolCall, ReworkCategory, RoleSpec, UsageSummary, VerificationCheckItem,
+  ArtifactRecord, ConsultationRecord, EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, HandoffVerdict,
+  Mandate, ObservedToolCall, ReworkCategory, RoleSpec, UsageSummary, VerificationCheckItem,
   VerificationEvidenceRecord, VerificationScope, VerifiedFact,
 } from "../core/types.ts";
 import {
@@ -24,6 +24,33 @@ import {
 export { aggregatePendingVerification, buildInheritedCheckSeeds, isRecognizedTestCommand };
 
 const TEST_GLOBS = ["test/**", "tests/**", "**/*.test.*", "**/*.spec.*"] as const;
+export const VISUAL_ARTIFACT_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|ppm|pgm|mp4|mov|mkv|webm|avi|m4v|svg)$/i;
+export const CREATIVE_MEDIA_EXT_RE = /\.(?:mp4|mov|mkv|webm|avi|m4v|wav|mp3|flac|aac|m4a|ogg|png|jpe?g|webp)$/i;
+const EXPLICIT_REPLACE_IN_PLACE_RE = /(?:覆写|覆盖原|原地替换|直接替换|替换原文件|overwrite\s+(?:in[\s-]?place|existing|original)|replace\s+in[\s-]?place)/i;
+const EVIDENCE_ID_PREFIX_RE = /^(?:call_id|toolcallid|tool_call_id|callid|id)\s*[:=]\s*/i;
+
+function registerAllowedCallId(allowed: Set<string>, rawId: string): void {
+  const trimmed = rawId.trim();
+  if (!trimmed) return;
+  allowed.add(trimmed);
+  if (trimmed.includes("|") || trimmed.includes("::")) {
+    for (const seg of trimmed.split(/\||::/)) {
+      const clean = seg.trim();
+      if (clean.length >= 6) allowed.add(clean);
+    }
+  }
+}
+
+function matchesAllowedEvidenceId(allowed: ReadonlySet<string>, rawRef: string): boolean {
+  const trimmed = rawRef.trim();
+  if (!trimmed) return false;
+  if (allowed.has(trimmed)) return true;
+  const unquoted = trimmed.replace(/^[`"']+|[`"']+$/g, "").trim();
+  const noPrefix = unquoted.replace(EVIDENCE_ID_PREFIX_RE, "").replace(/^[`"']+|[`"']+$/g, "").trim();
+  if (noPrefix && allowed.has(noPrefix)) return true;
+  const stripped = stripEvidenceSelectorAndNotes(noPrefix || unquoted).replace(EVIDENCE_ID_PREFIX_RE, "").trim();
+  return Boolean(stripped && allowed.has(stripped));
+}
 
 export class BoundaryViolationError extends Error {
   readonly violations: string[];
@@ -78,6 +105,7 @@ export interface CreateHandoffInput {
   evidenceContracts?: readonly EvidenceContractSpec[]; reworkCategory?: ReworkCategory | null;
   openRisks?: readonly string[]; questionsForUser?: readonly string[]; feedbackForUpstream?: string | null;
   observedUsage?: UsageSummary | null; isConsultation?: boolean;
+  visionCapable?: boolean | null; hasVisionConsultant?: boolean; consultations?: readonly ConsultationRecord[];
 }
 
 export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelope {
@@ -217,7 +245,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   const validCallIds: string[] = [];
   for (const call of observedCalls) {
     if (isValidExecutionEvidence(call.toolName, call.isError, call)) {
-      allowedEvidence.add(call.toolCallId);
+      registerAllowedCallId(allowedEvidence, call.toolCallId);
       validCallIds.push(call.toolCallId);
     }
   }
@@ -234,7 +262,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   const lineCountCache = new Map<string, number>();
   for (const fact of verifiedFacts) {
     const evidenceRef = fact.evidenceRef?.trim();
-    let verified = Boolean(evidenceRef && allowedEvidence.has(evidenceRef));
+    let verified = Boolean(evidenceRef && matchesAllowedEvidenceId(allowedEvidence, evidenceRef));
     if (!verified && evidenceRef) {
       const lineRange = extractEvidenceLineRange(evidenceRef);
       if (lineRange?.malformed) {
@@ -300,7 +328,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
       if (evidenceRef) {
         const stripped = stripEvidenceSelectorAndNotes(evidenceRef);
         const normEv = stripped ? normalizeRelPath(path.relative(resolvedCwd, path.resolve(resolvedCwd, stripped))) : "";
-        const evOk = allowedEvidence.has(evidenceRef) || (hasValidTool && Boolean(normEv && after.has(normEv)));
+        const evOk = matchesAllowedEvidenceId(allowedEvidence, evidenceRef) || (hasValidTool && Boolean(normEv && after.has(normEv)));
         if (!evOk) {
           throw new Error(`Unverified verificationScope.checks evidenceRef "${evidenceRef}" for passed check "${id}".`);
         }
@@ -348,8 +376,27 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     verifyAcceptanceDeliverables({
       cwd: resolvedCwd, mandate, afterPaths, artifacts, observedCalls, verifiedFacts, scope: normalizedScope,
     });
+    if (input.visionCapable === false && input.hasVisionConsultant === true) {
+      const visualDeliverables = artifacts.filter((a) => a.role !== "inspected" && VISUAL_ARTIFACT_EXT_RE.test(a.path));
+      const hasCompletedVision = (input.consultations ?? []).some((c) => c.targetRole === "vision" && c.verdict === "ready");
+      if (visualDeliverables.length > 0 && !hasCompletedVision) {
+        const sample = visualDeliverables.map((a) => a.path).slice(0, 6).join(", ");
+        throw new Error(`Role "${input.role.id}" is running on a text-only model (visionCapable=false) and produced visual deliverable(s) (${sample}) without a completed "vision" consultation. Extract key frames if needed and call enhance_handoff(toTarget="vision", delegateNow=true, verdict="ready", artifactPaths=[...], summary="...") to inspect them before final verdict="ready" (or submit verdict="blocked" if visual inspection cannot be completed).`);
+      }
+    }
   }
   const extraRisks: string[] = [];
+  if (input.baselineSnapshot && !input.isConsultation) {
+    const mandateScopeText = [mandate.goal, ...mandate.constraints, ...mandate.acceptance].join("\n");
+    if (!EXPLICIT_REPLACE_IN_PLACE_RE.test(mandateScopeText)) {
+      for (const relPath of [...turnChangedSet].sort()) {
+        const prev = input.baselineSnapshot.get(relPath);
+        if (prev && CREATIVE_MEDIA_EXT_RE.test(relPath)) {
+          extraRisks.push(`Creative media file "${relPath}" was overwritten in place without explicit replace-in-place instruction (original baselineSha256=${prev.sha256}); prefer preserving original deliverables and writing a separately named candidate for A/B comparison.`);
+        }
+      }
+    }
+  }
   if (externalConcurrentSet.size > 0) {
     const extList = [...externalConcurrentSet].sort();
     extraRisks.push(`External concurrent workspace change(s) observed during read-only turn: ${extList.join(", ")}`);
@@ -358,6 +405,8 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
       extraRisks.push(`Input file(s) changed concurrently during read-only inspection (input_drift): ${driftedInputs.join(", ")}`);
     }
   }
+  const consultations = input.consultations?.length
+    ? input.consultations.map((c) => ({ ...c, inspectedPaths: [...c.inspectedPaths] })) : undefined;
   const envelope: HandoffEnvelope = {
     id: randomUUID(), mandateId: mandate.id, mandateRev: mandate.rev,
     parentHandoffId: input.parentHandoffId ?? null, fromRole: input.role.id,
@@ -366,6 +415,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     ...(verificationEvidence ? { verificationEvidence } : {}),
     ...(normalizedScope ? { verificationScope: normalizedScope } : {}),
     ...(input.reworkCategory ? { reworkCategory: input.reworkCategory } : {}),
+    ...(consultations ? { consultations } : {}),
     openRisks: [...(input.openRisks ?? []), ...extraRisks],
     ...(questionsForUser.length > 0 ? { questionsForUser } : {}),
     feedbackForUpstream, observedUsage: input.observedUsage ?? null, createdAt: new Date().toISOString(),

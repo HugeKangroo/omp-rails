@@ -1,4 +1,4 @@
-import { canRoleDelegateTo, canRoleUseCompanionTool } from "../core/policy.ts";
+import { canRoleDelegateTo, canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import { normalizeUsageSummary } from "../core/settings.ts";
 import { JobIdempotencyConflictError, type EnhanceStore } from "../core/store.ts";
 import type {
@@ -193,11 +193,12 @@ async function executeJobParams(input: {
 
 export function buildStageCompanionTools(
   pi: any, stepCtx: RoleStepContext, settings: EnhanceSettings, onJobStarted?: (jobId: string) => void,
+  opts?: { getStepCtx?: () => RoleStepContext; onSelfMandateUpdated?: (mandate: Mandate) => void },
 ): any[] {
-  const kit = schemaKit(pi);
+  const kit = schemaKit(pi), getCtx = (): RoleStepContext => opts?.getStepCtx?.() ?? stepCtx;
   const tools: any[] = [{
     name: "enhance_mandate", label: "Stage Mandate, Epistemic & Flow Board", loadMode: "essential",
-    description: "Read the active Mandate, update epistemic-board items, or post/read shared Flow Board findings inside this stage.",
+    description: "Read the active Mandate, draft/refine acceptance & constraints before editing (when empty), update epistemic-board items, or post/read shared Flow Board findings inside this stage.",
     parameters: kit.obj({
       action: kit.en(["set", "get", "add_item", "update_item", "post_board", "read_board"]), goal: kit.str(),
       constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()),
@@ -207,28 +208,29 @@ export function buildStageCompanionTools(
     }, ["action"]),
     async execute(_id: string, params: Record<string, unknown>) {
       try {
-        const action = asString(params.action);
+        const ctx = getCtx(), action = asString(params.action);
         if (action === "post_board") {
           const text = asString(params.text) ?? asString(params.statement);
           if (!text) throw new Error("enhance_mandate post_board requires non-empty text.");
-          if (!stepCtx.flowId) throw new Error("post_board is only available inside an active Flow.");
-          const entry = stepCtx.store.appendFlowBoardEvent(stepCtx.flowId, {
-            nodeId: stepCtx.nodeId ?? stepCtx.role.id, kind: "finding",
-            speaker: stepCtx.nodeId ?? stepCtx.role.id, target: asString(params.target) ?? "all", text,
-          });
+          if (!ctx.flowId) throw new Error("post_board is only available inside an active Flow.");
+          const entry = ctx.store.appendFlowBoardEvent(ctx.flowId, { nodeId: ctx.nodeId ?? ctx.role.id, kind: "finding", speaker: ctx.nodeId ?? ctx.role.id, target: asString(params.target) ?? "all", text });
           return toolResult({ entry });
         }
         if (action === "read_board") {
-          if (!stepCtx.flowId) return toolResult({ entries: [] });
-          const entries = stepCtx.store.listFlowBoardEvents(stepCtx.flowId, {
-            afterSeq: typeof params.afterSeq === "number" ? params.afterSeq : undefined,
-            limit: typeof params.limit === "number" ? params.limit : 30,
-          });
-          return toolResult({ entries });
+          if (!ctx.flowId) return toolResult({ entries: [] });
+          return toolResult({ entries: ctx.store.listFlowBoardEvents(ctx.flowId, { afterSeq: typeof params.afterSeq === "number" ? params.afterSeq : undefined, limit: typeof params.limit === "number" ? params.limit : 30 }) });
         }
-        return toolResult(executeMandateParams(stepCtx.store, params, { lockedMandate: stepCtx.mandate }));
-      }
-      catch (err) { return toolError(err); }
+        if (action === "set") {
+          const curMandate = ctx.mandate, reqGoal = asString(params.goal);
+          if (reqGoal && !canRoleDispatch(ctx.role) && reqGoal !== curMandate.goal) throw new Error(`Specialist stage "${ctx.role.id}" cannot replace the Mandate goal; refine acceptance/constraints only.`);
+          const liveBefore = ctx.store.getMandate(curMandate.id) ?? curMandate;
+          if (liveBefore.rev > curMandate.rev) throw new Error(`Active Mandate was revised externally (rev ${liveBefore.rev} > ${curMandate.rev}); await preemption before updating acceptance.`);
+          const out = executeMandateParams(ctx.store, { ...params, goal: curMandate.goal }, { lockedMandate: curMandate, sessionId: `stage:${ctx.role.id}` });
+          if (out && "mandate" in out && out.mandate) opts?.onSelfMandateUpdated?.(out.mandate);
+          return toolResult(out);
+        }
+        return toolResult(executeMandateParams(ctx.store, params, { lockedMandate: ctx.mandate }));
+      } catch (err) { return toolError(err); }
     },
   }];
   if (canRoleUseCompanionTool(stepCtx.role, "enhance_job", "start").allowed) {
@@ -242,11 +244,10 @@ export function buildStageCompanionTools(
       }, ["action"]),
       async execute(_id: string, params: Record<string, unknown>, toolSignal?: unknown) {
         try {
-          const sig = toolSignal instanceof AbortSignal ? toolSignal : stepCtx.signal;
+          const ctx = getCtx(), sig = toolSignal instanceof AbortSignal ? toolSignal : ctx.signal;
           return toolResult(await executeJobParams({
-            store: stepCtx.store, cwd: stepCtx.cwd, role: stepCtx.role, params, settings,
-            supervisor: stepCtx.supervisor, defaultMandateId: stepCtx.mandate.id, defaultGoal: stepCtx.mandate.goal,
-            signal: sig, onJobStarted,
+            store: ctx.store, cwd: ctx.cwd, role: ctx.role, params, settings, supervisor: ctx.supervisor,
+            defaultMandateId: ctx.mandate.id, defaultGoal: ctx.mandate.goal, signal: sig, onJobStarted,
           }));
         } catch (err) { return toolError(err); }
       },

@@ -1,12 +1,15 @@
 import { canRoleDelegateTo, isRoleReadOnly, resolveRoleActiveTools, roleAllowsMcp, summarizeToolCall, TurnTracker } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, normalizeUsageSummary, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
-import type { EnhanceSettings, HandoffEnvelope, ObservedToolCall, RoleSpec, SupervisorDecision, UsageSummary } from "../core/types.ts";
+import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, ObservedToolCall, RoleSpec, SupervisorDecision, UsageSummary } from "../core/types.ts";
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
 import { executeRoleStep, type RoleSessionRunner, type RoleStepContext, type RoleTurnOutcome } from "../flow/orchestrator.ts";
 import { cancelJobsByIds } from "../jobs/runner.ts";
 import { parseSupervisorDecision, renderSupervisorPrompt, runWithSessionSupervisor, type SessionSupervisorControl, type SupervisorInspector } from "../jobs/supervisor.ts";
 import { formatRuntimeVisionHint } from "../roles/conditioning.ts";
-import { type ActiveTurnBindings, FlowSessionPool, formatResolvedModelLabel, isRetryableHostError, startStallWatchdog, type WarmSessionHandle } from "./session-pool.ts";
+import {
+  type ActiveTurnBindings, createConsultationBridge, FlowSessionPool, formatActiveConsultationPulse,
+  formatResolvedModelLabel, isRetryableHostError, startStallWatchdog, type WarmSessionHandle,
+} from "./session-pool.ts";
 import { buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
 
 const MAX_CONSULTATION_DEPTH = 3;
@@ -52,19 +55,14 @@ export function isolateModelRegistry<T>(registry: T): T {
   return new Proxy(registry as object, {
     get(target, prop) {
       if (prop === "syncExtensionSources" || prop === "clearSourceRegistrations") return () => {};
-      const value = Reflect.get(target, prop, target);
-      return typeof value === "function" ? value.bind(target) : value;
+      const value = Reflect.get(target, prop, target); return typeof value === "function" ? value.bind(target) : value;
     },
   }) as T;
 }
-
 const childSettingOverride = (key: string): unknown =>
   key === "advisor.enabled" || key === "autolearn.enabled" ? false : key === "memory.backend" ? "off" : undefined;
-
 export function createChildSettingsProxy(rawSettings: any): any {
-  if (!rawSettings || typeof rawSettings !== "object") {
-    return { advisor: { enabled: false }, memory: { backend: "off", enabled: false }, autolearn: { enabled: false }, get: childSettingOverride };
-  }
+  if (!rawSettings || typeof rawSettings !== "object") return { advisor: { enabled: false }, memory: { backend: "off", enabled: false }, autolearn: { enabled: false }, get: childSettingOverride };
   if (typeof rawSettings.overlay === "function") {
     try { return rawSettings.overlay({ "advisor.enabled": false, "memory.backend": "off", "autolearn.enabled": false }); }
     catch { try { return rawSettings.overlay({ "advisor.enabled": false, "memory.backend": "off" }); } catch {} }
@@ -76,12 +74,10 @@ export function createChildSettingsProxy(rawSettings: any): any {
       if (prop === "memory") return { ...obj(target?.memory), backend: "off", enabled: false };
       if (prop === "autolearn") return { ...obj(target?.autolearn), enabled: false };
       if (prop === "get") return (k: string) => childSettingOverride(k) ?? (typeof target?.get === "function" ? target.get(k) : undefined);
-      const value = Reflect.get(target, prop, target);
-      return typeof value === "function" ? value.bind(target) : value;
+      const value = Reflect.get(target, prop, target); return typeof value === "function" ? value.bind(target) : value;
     },
   });
 }
-
 export function countActiveAsyncJobs(session: any, hostCtx?: any): number {
   for (const source of [session, hostCtx]) {
     if (!source) continue;
@@ -94,7 +90,6 @@ export function countActiveAsyncJobs(session: any, hostCtx?: any): number {
   }
   return 0;
 }
-
 function extractSessionUsage(session: any): UsageSummary | null {
   const messages: any[] = Array.isArray(session?.messages) ? session.messages : [];
   let inputTokens = 0, outputTokens = 0, costUsd = 0, found = false;
@@ -105,11 +100,9 @@ function extractSessionUsage(session: any): UsageSummary | null {
   }
   return found ? { inputTokens, outputTokens, costUsd } : normalizeUsageSummary(session?.getLastAssistantMessage?.()?.usage);
 }
-
 const lastAssistantErroredOrAborted = (session: any): boolean => {
   const last = session?.getLastAssistantMessage?.();
-  return Boolean(last && (last.stopReason === "error" || last.stopReason === "aborted" || last.errorMessage)) ||
-    turnFailedOrAborted({ messages: session?.messages });
+  return Boolean(last && (last.stopReason === "error" || last.stopReason === "aborted" || last.errorMessage)) || turnFailedOrAborted({ messages: session?.messages });
 };
 
 export function createOmpSupervisorInspector(pi: any, hostCtx: any, settings?: EnhanceSettings): SupervisorInspector {
@@ -130,41 +123,30 @@ export function createOmpSupervisorInspector(pi: any, hostCtx: any, settings?: E
         customSystemPrompt: renderSupervisorPrompt(supervisorRole, pulse.targetKind),
       });
       try {
-        const schema = pulse.targetKind === "job"
-          ? '{"action":"continue"|"abort","reason":"...","nextCheckSec":60,"evidence":"..."}'
-          : '{"action":"continue"|"steer"|"abort","reason":"...","nextCheckSec":60,"evidence":"...","steerMessage":"..."}';
+        const schema = pulse.targetKind === "job" ? '{"action":"continue"|"abort","reason":"...","nextCheckSec":60,"evidence":"..."}' : '{"action":"continue"|"steer"|"abort","reason":"...","nextCheckSec":60,"evidence":"...","steerMessage":"..."}';
         await created.session.prompt(["Runtime pulse:", JSON.stringify(pulse), `Reply ONLY with JSON: ${schema}.`].join("\n"));
-        const text = created.session.getLastAssistantText?.() ?? "";
-        const decision = parseSupervisorDecision(text);
+        const text = created.session.getLastAssistantText?.() ?? "", decision = parseSupervisorDecision(text);
         if (!decision) throw new Error(`Supervisor returned an invalid decision: ${text.slice(0, 500)}`);
         return decision;
       } finally { await created.session.dispose(); }
     },
   };
 }
-
 export function createOmpRoleSessionRunner(
   pi: any, hostCtx: any, settings?: EnhanceSettings, roles?: ReadonlyMap<string, RoleSpec>, consultationDepth = 0, isProjectTrusted = false,
 ): RoleSessionRunner {
   const kit = schemaKit(pi);
   const handoffSchema = kit.obj({
-    verdict: kit.en(["ready", "needs_input", "rejected", "blocked"]),
-    summary: kit.str(), toTarget: kit.str(), delegateNow: kit.bool(),
-    artifactPaths: kit.arr(kit.str()),
-    verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str() }, ["claim", "evidenceRef"])),
+    verdict: kit.en(["ready", "needs_input", "rejected", "blocked"]), summary: kit.str(), toTarget: kit.str(), delegateNow: kit.bool(),
+    artifactPaths: kit.arr(kit.str()), verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str() }, ["claim", "evidenceRef"])),
     openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()), feedbackForUpstream: kit.str(),
-    verificationScope: buildVerificationScopeSchema(kit, false),
-    reworkCategory: kit.en(["goal_revision", "artifact_fix", "rubric_revision"]),
+    verificationScope: buildVerificationScopeSchema(kit, false), reworkCategory: kit.en(["goal_revision", "artifact_fix", "rubric_revision"]),
   }, ["verdict", "summary"]);
-
   return {
     async runRoleTurn(stepCtx: RoleStepContext): Promise<RoleTurnOutcome> {
       let cancelledByUser = false, supervisorAborted = false, preemptedForRevision = false, abortSent = false, thrownHostError: string | null = null;
-      const isCancelledNow = (): boolean =>
-        cancelledByUser || Boolean(stepCtx.signal?.aborted) || Boolean(stepCtx.observer?.isCancelled?.());
-      if (isCancelledNow()) {
-        return { envelope: null, observedCalls: [], assistantText: "", usage: null, cancelledByUser: true };
-      }
+      const isCancelledNow = (): boolean => cancelledByUser || Boolean(stepCtx.signal?.aborted) || Boolean(stepCtx.observer?.isCancelled?.());
+      if (isCancelledNow()) return { envelope: null, observedCalls: [], assistantText: "", usage: null, cancelledByUser: true };
 
       const childTracker = new TurnTracker();
       childTracker.beginTurn(stepCtx.cwd, false);
@@ -182,6 +164,7 @@ export function createOmpRoleSessionRunner(
       const bindings: ActiveTurnBindings = {
         stepCtx, childTracker, baselineSnap, baselineConfigSnap, stageId, turnStartMessageIndex: 0,
         stageStartedJobIds: new Set<string>(), submittedEnvelope: null, boundaryViolations: [], touchActivity: () => watchdog.touch(),
+        activeConsultation: null, consultations: [], visionCapable: warmHandle ? warmHandle.visionCapable : null,
       };
       const turnRef = warmHandle ? warmHandle.turnRef : { current: bindings };
       if (warmHandle) warmHandle.turnRef.current = bindings;
@@ -228,6 +211,7 @@ export function createOmpRoleSessionRunner(
             const effectiveTarget = consultRole ? consultRole.id : (params.verdict === "rejected" ? (cur.stepCtx.repairTargetRoleId ?? "user") : cur.stepCtx.toTarget);
             const questionsForUser = Array.isArray(params.questionsForUser)
               ? params.questionsForUser.filter((q: unknown): q is string => typeof q === "string" && q.trim().length > 0) : undefined;
+            const hasVisionConsultant = Boolean(roles?.has("vision") && cur.stepCtx.role.id !== "vision" && canRoleDelegateTo(cur.stepCtx.role, roles.get("vision")).allowed);
             const envelope = createAndVerifyHandoff({
               store: cur.stepCtx.store, role: cur.stepCtx.role, cwd: cur.stepCtx.cwd, mandate: cur.stepCtx.mandate,
               flowId: cur.stepCtx.flowId, stageId: cur.stageId, parentHandoffId: cur.stepCtx.upstreamHandoff?.id ?? null,
@@ -239,15 +223,25 @@ export function createOmpRoleSessionRunner(
               verificationScope: parseVerificationScopeParam(params.verificationScope),
               reworkCategory: parseReworkCategoryParam(params.reworkCategory),
               observedUsage: extractSessionUsage(childSession), isConsultation: Boolean(consultRole),
+              visionCapable: cur.visionCapable, hasVisionConsultant, consultations: cur.consultations,
             });
             if (consultRole) {
-              const delegated = await executeRoleStep({
-                cwd: cur.stepCtx.cwd, store: cur.stepCtx.store, role: consultRole, mandate: cur.stepCtx.mandate,
-                upstreamHandoff: envelope, userSteers: cur.stepCtx.userSteers, toTarget: cur.stepCtx.role.id,
-                flowId: cur.stepCtx.flowId, observer: cur.stepCtx.observer, supervisor: cur.stepCtx.supervisor, signal: cur.stepCtx.signal,
-                runner: createOmpRoleSessionRunner(pi, hostCtx, settings, roles, consultationDepth + 1, isProjectTrusted),
-              });
-              return { content: [{ type: "text", text: JSON.stringify({ handoff: envelope, delegated }, null, 2) }], ...(!delegated.ok ? { isError: true } : {}) };
+              const bridge = createConsultationBridge(cur, consultRole.id, cur.stepCtx.signal);
+              try {
+                const delegated = await executeRoleStep({
+                  cwd: cur.stepCtx.cwd, store: cur.stepCtx.store, role: consultRole, mandate: cur.stepCtx.mandate,
+                  upstreamHandoff: envelope, userSteers: cur.stepCtx.userSteers, toTarget: cur.stepCtx.role.id,
+                  flowId: cur.stepCtx.flowId, observer: bridge.observer, supervisor: cur.stepCtx.supervisor, signal: bridge.signal,
+                  runner: createOmpRoleSessionRunner(pi, hostCtx, settings, roles, consultationDepth + 1, isProjectTrusted),
+                });
+                const inspectedPaths = [...new Set([...bridge.getInspectedPaths(), ...(delegated.ok ? delegated.envelope.artifacts.map((a) => a.path) : [])])].sort();
+                const rec: ConsultationRecord = { targetRole: consultRole.id, ...(delegated.ok ? { handoffId: delegated.envelope.id } : {}), verdict: delegated.ok ? delegated.envelope.verdict : delegated.status, inspectedPaths, returnedAt: new Date().toISOString() };
+                cur.consultations.push(rec);
+                if (cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
+                  try { cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: consultRole.id, target: cur.stepCtx.role.id, text: `Consultation @${consultRole.id} -> ${rec.verdict}${inspectedPaths.length ? ` (${inspectedPaths.slice(0, 6).join(", ")})` : ""}` }); } catch {}
+                }
+                return { content: [{ type: "text", text: JSON.stringify({ handoff: envelope, delegated, consultation: rec }, null, 2) }], ...(!delegated.ok ? { isError: true } : {}) };
+              } finally { bridge.finish(); }
             }
             cur.submittedEnvelope = envelope;
             cur.stepCtx.observer?.bindControls?.(null, cur.stageId);
@@ -299,20 +293,22 @@ export function createOmpRoleSessionRunner(
       const model = overrideModel ?? defaultModel;
       let modelLabel = formatResolvedModelLabel(model, stepCtx.modelOverride ?? stepCtx.role.model ?? "default");
       let activeHandle: WarmSessionHandle | null = warmHandle;
+      bindings.visionCapable = warmHandle ? warmHandle.visionCapable : modelSupportsVision(model);
 
       if (warmHandle) {
         childSession = warmHandle.session;
         modelLabel = warmHandle.modelLabel;
-        if (typeof childSession.setActiveTools === "function") {
-          try { await childSession.setActiveTools(allowedTools); } catch {}
-        }
+        if (typeof childSession.setActiveTools === "function") { try { await childSession.setActiveTools(allowedTools); } catch {} }
         if (overrideModel && typeof childSession.setModel === "function") {
-          try { await childSession.setModel(overrideModel); modelLabel = formatResolvedModelLabel(overrideModel, stepCtx.modelOverride ?? modelLabel); warmHandle.modelLabel = modelLabel; } catch {}
+          try { await childSession.setModel(overrideModel); modelLabel = formatResolvedModelLabel(overrideModel, stepCtx.modelOverride ?? modelLabel); warmHandle.modelLabel = modelLabel; warmHandle.visionCapable = modelSupportsVision(overrideModel); bindings.visionCapable = warmHandle.visionCapable; } catch {}
         }
         stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
       } else {
-        const extraStageTools = buildStageCompanionTools(pi, stepCtx, settings ?? DEFAULT_ENHANCE_SETTINGS, (jobId) => turnRef.current.stageStartedJobIds.add(jobId));
-        const vHint = !stepCtx.conditioningPrompt.includes("\nRuntimeVision: ") ? formatRuntimeVisionHint(modelSupportsVision(model), stepCtx.role.id) : null;
+        const extraStageTools = buildStageCompanionTools(pi, stepCtx, settings ?? DEFAULT_ENHANCE_SETTINGS, (jobId) => turnRef.current.stageStartedJobIds.add(jobId), {
+          getStepCtx: () => turnRef.current.stepCtx,
+          onSelfMandateUpdated: (m) => { turnRef.current.stepCtx.mandate = m; turnRef.current.stepCtx.observer?.onStageMandateSynced?.(turnRef.current.stageId, m); },
+        });
+        const vHint = !stepCtx.conditioningPrompt.includes("\nRuntimeVision: ") ? formatRuntimeVisionHint(bindings.visionCapable, stepCtx.role.id) : null;
         const sysPrompt = vHint ? stepCtx.conditioningPrompt.replace("\nStance:\n", `\n${vHint}\nStance:\n`) : stepCtx.conditioningPrompt;
         stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
         const inMemorySession = pi?.pi?.SessionManager?.inMemory?.(stepCtx.cwd);
@@ -331,7 +327,7 @@ export function createOmpRoleSessionRunner(
         });
         childSession = created.session;
         if (pool && stepCtx.flowId) {
-          activeHandle = { key: `${stepCtx.flowId}::${nodeKeyId}`, flowId: stepCtx.flowId, nodeId: nodeKeyId, roleId: stepCtx.role.id, cwd: stepCtx.cwd, session: childSession, modelLabel, turnRef, disposed: false };
+          activeHandle = { key: `${stepCtx.flowId}::${nodeKeyId}`, flowId: stepCtx.flowId, nodeId: nodeKeyId, roleId: stepCtx.role.id, cwd: stepCtx.cwd, session: childSession, modelLabel, visionCapable: bindings.visionCapable, turnRef, disposed: false };
         }
       }
       bindings.turnStartMessageIndex = Array.isArray(childSession?.messages) ? childSession.messages.length : 0;
@@ -341,6 +337,7 @@ export function createOmpRoleSessionRunner(
         if (!isStall) cancelledByUser = true;
         if (abortSent) return;
         abortSent = true;
+        turnRef.current.activeConsultation?.abortController.abort();
         await childSession?.abort?.();
       };
       const onExternalAbort = () => { void triggerSessionAbort(false); };
@@ -412,6 +409,7 @@ export function createOmpRoleSessionRunner(
             const calls = collectObservedCalls(), handoffErrs = calls.filter((c) => c.toolName === "enhance_handoff" && c.isError).length;
             return {
               calls: calls.length, activeTool: turnRef.current.childTracker.getActiveTool(),
+              activeConsultation: formatActiveConsultationPulse(turnRef.current.activeConsultation),
               summary: calls.slice(-3).map((c) => `${c.toolName}${c.isError ? (c.toolName === "enhance_handoff" && handoffErrs < 3 ? ":validation_retry" : ":error") : ""}`).join(", "),
               roleId: stepCtx.role.id, readOnly: isRoleReadOnly(stepCtx.role), allowedTools, activeAsyncJobs: countActiveAsyncJobs(childSession, hostCtx),
             };
@@ -421,7 +419,7 @@ export function createOmpRoleSessionRunner(
             stepCtx.observer?.onSupervisorNote?.(stageId, `↺ steer: ${message}`);
             await childSession.steer?.(framed);
           },
-          onAbort: async () => { supervisorAborted = true; abortSent = true; stepCtx.observer?.onSupervisorNote?.(stageId, "✕ aborted by supervisor"); await childSession.abort?.(); },
+          onAbort: async () => { supervisorAborted = true; abortSent = true; turnRef.current.activeConsultation?.abortController.abort(); stepCtx.observer?.onSupervisorNote?.(stageId, "✕ aborted by supervisor"); await childSession.abort?.(); },
           run: runTurn,
         });
         if (supervised.aborted && !turnRef.current.submittedEnvelope) { supervisorAborted = true; return finish(supervised.aborted); }

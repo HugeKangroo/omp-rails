@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { hashFileSync, normalizeRelPath } from "../core/fs.ts";
 import { computeSettlementKey, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
-import type { FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
+import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
-import { aggregatePendingVerification } from "../flow/handoff.ts";
+import { aggregatePendingVerification, CREATIVE_MEDIA_EXT_RE } from "../flow/handoff.ts";
 import { extractAcceptanceFileRefs } from "../flow/handoff-coverage.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
 import { collectWaitingNodes, formatFlowEventReport, toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
@@ -62,6 +63,47 @@ export function compactRevisionHistory(revs: readonly MandateRevisionRecord[]): 
   return revs.map((r) => ({ rev: r.rev, goal: r.goal, changedFields: r.changedFields, ...(r.sourceSessionId ? { sourceSessionId: r.sourceSessionId } : {}), createdAt: r.createdAt }));
 }
 
+const VARIANT_SUFFIX_RE = /(?:[-_.](?:v\d+|rev\d+|candidate[\w-]*|alt[\w-]*|new|edit[\w-]*|draft[\w-]*|fixed[\w-]*|bright[\w-]*|dark[\w-]*|opt[\w-]*))+$/i;
+const mediaBaseStem = (relPath: string): string => path.basename(relPath, path.extname(relPath)).toLowerCase().replace(VARIANT_SUFFIX_RE, "");
+
+function buildCandidateComparison(
+  cwd: string, activeEnvs: readonly HandoffEnvelope[], uniqEnvs: readonly HandoffEnvelope[],
+): { preservedOriginals: Array<{ path: string; sha256: string; byteSize: number }>; candidates: Array<{ path: string; sha256: string; byteSize: number }> } | undefined {
+  const changedMap = new Map<string, { path: string; sha256: string; byteSize: number }>();
+  for (const e of activeEnvs) {
+    for (const a of e.artifacts) {
+      if (a.role !== "inspected" && CREATIVE_MEDIA_EXT_RE.test(a.path)) changedMap.set(a.path, { path: a.path, sha256: a.sha256, byteSize: a.byteSize });
+    }
+  }
+  if (changedMap.size === 0) return undefined;
+  const preservedMap = new Map<string, { path: string; sha256: string; byteSize: number }>();
+  for (const e of uniqEnvs) {
+    for (const a of e.artifacts) {
+      if (changedMap.has(a.path) || preservedMap.has(a.path) || !CREATIVE_MEDIA_EXT_RE.test(a.path)) continue;
+      const h = hashFileSync(path.resolve(cwd, a.path));
+      if (h && h.sha256 === a.sha256) preservedMap.set(a.path, { path: a.path, sha256: h.sha256, byteSize: h.byteSize });
+    }
+  }
+  for (const cand of changedMap.values()) {
+    const dirRel = path.dirname(cand.path), dirAbs = path.resolve(cwd, dirRel), candStem = mediaBaseStem(cand.path), candExt = path.extname(cand.path).toLowerCase();
+    let entries: string[] = [];
+    try { entries = readdirSync(dirAbs); } catch { continue; }
+    for (const name of entries) {
+      const sibRel = normalizeRelPath(dirRel === "." ? name : path.posix.join(dirRel.replaceAll("\\", "/"), name));
+      if (changedMap.has(sibRel) || preservedMap.has(sibRel) || path.extname(name).toLowerCase() !== candExt) continue;
+      const sibStem = mediaBaseStem(sibRel);
+      if (!sibStem || !candStem || (sibStem !== candStem && !candStem.startsWith(sibStem) && !sibStem.startsWith(candStem))) continue;
+      const h = hashFileSync(path.join(dirAbs, name));
+      if (h) preservedMap.set(sibRel, { path: sibRel, sha256: h.sha256, byteSize: h.byteSize });
+    }
+  }
+  if (preservedMap.size === 0) return undefined;
+  return {
+    preservedOriginals: [...preservedMap.values()].sort((a, b) => a.path.localeCompare(b.path)),
+    candidates: [...changedMap.values()].sort((a, b) => a.path.localeCompare(b.path)),
+  };
+}
+
 export function enrichAuthoritativeFlowPayload<T extends object>(
   ws: ManagedWorkspace, payload: T,
   opts?: { flowId?: string | null; mandateId?: string | null; initialMandateRev?: number; initialGoal?: string; extraEnvelopes?: readonly (HandoffEnvelope | null | undefined)[] },
@@ -74,7 +116,8 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const revisions = mandate && !ws.store.isClosed() ? ws.store.listMandateRevisions(mandate.id) : [];
   const rev1 = revisions.find((r) => r.rev === 1);
   const effectiveInitialRev = opts?.initialMandateRev ?? (revisions.length > 0 ? revisions[0]!.rev : mandate?.rev);
-  const revisedInFlight = Boolean(mandate && effectiveInitialRev !== undefined && mandate.rev > effectiveInitialRev);
+  const userRevisions = revisions.filter((r) => r.rev > (effectiveInitialRev ?? 1) && !r.sourceSessionId?.startsWith("stage:"));
+  const revisedInFlight = Boolean(mandate && effectiveInitialRev !== undefined && mandate.rev > effectiveInitialRev && (revisions.length === 0 || userRevisions.length > 0));
   const fromSteps = Array.isArray(rec.steps) ? (rec.steps as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope) : [];
   const fromStages = Array.isArray(rec.stages) ? (rec.stages as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope) : [];
   const cpSnap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : null;
@@ -87,7 +130,13 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const negatedSet = new Set(mandate ? extractAcceptanceFileRefs(mandate.acceptance).negated.map((p) => p.toLowerCase()) : []);
   const deliveredArtifacts = extractDeliveredArtifactPaths(activeEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !negatedSet.has(p.toLowerCase()));
   const historicalArtifacts = extractDeliveredArtifactPaths(uniqEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !deliveredArtifacts.includes(p));
-  const supersededGoal = revisedInFlight ? (opts?.initialGoal ?? rev1?.goal) : undefined, lastRevRec = revisions.at(-1);
+  const consultations: ConsultationRecord[] = [], seenConsult = new Set<string>();
+  for (const e of activeEnvs) for (const c of e.consultations ?? []) {
+    const k = c.handoffId ?? `${c.targetRole}:${c.returnedAt}`;
+    if (!seenConsult.has(k)) { seenConsult.add(k); consultations.push(c); }
+  }
+  const candidateComparison = buildCandidateComparison(ws.cwd, activeEnvs, uniqEnvs);
+  const supersededGoal = revisedInFlight ? (opts?.initialGoal ?? rev1?.goal) : undefined, lastRevRec = userRevisions.at(-1) ?? revisions.at(-1);
   const revisionNotice = revisedInFlight && mandate
     ? `AUTHORITATIVE USER REVISION: The user formally revised Flow "${flowId ?? "current"}" in-flight from rev ${effectiveInitialRev} to rev ${mandate.rev}${lastRevRec?.sourceSessionId ? ` (via session ${lastRevRec.sourceSessionId})` : ""}. Authoritative goal is now "${mandate.goal}"${supersededGoal ? ` (superseding "${supersededGoal}")` : ""}. Treat this rev-${mandate.rev} result as the user's latest approved delivery and report it directly — do NOT treat it as an error and do NOT re-dispatch rev ${effectiveInitialRev}.`
     : undefined;
@@ -99,6 +148,8 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
     ...(effectiveInitialRev !== undefined ? { initialMandateRev: effectiveInitialRev } : {}),
     ...(deliveredArtifacts.length > 0 ? { deliveredArtifacts } : {}),
     ...(historicalArtifacts.length > 0 ? { historicalArtifacts } : {}),
+    ...(consultations.length > 0 ? { consultations } : {}),
+    ...(candidateComparison ? { candidateComparison } : {}),
     ...(preservedFindings.length > 0 ? { preservedFindings } : {}),
     ...(revisedInFlight ? { revisedInFlight: true, ...(supersededGoal ? { supersededGoal } : {}), ...(revisions.length > 1 ? { revisions: compactRevisionHistory(revisions) } : {}), ...(revisionNotice ? { revisionNotice } : {}) } : {}),
   };

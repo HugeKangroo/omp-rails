@@ -2,7 +2,7 @@ import type { EnhanceStore, PersistedFlowCheckpoint } from "../core/store.ts";
 import { markMachineStateInterrupted } from "../core/store-schema.ts";
 import type {
   FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowStageTrace, FlowUserSteer,
-  HandoffEnvelope, ObservedToolCall, RoleSpec, RoomEntry, SupervisorDecision, UsageSummary, VerificationCheckItem,
+  HandoffEnvelope, Mandate, ObservedToolCall, RoleSpec, RoomEntry, SupervisorDecision, UsageSummary, VerificationCheckItem,
 } from "../core/types.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
 import { aggregatePendingVerification } from "./verification-ledger.ts";
@@ -24,6 +24,7 @@ export interface FlowObserver {
   bindControls?: (controls: ActiveStageControls | null, stageId?: string) => void;
   onProgress?: (info: { currentIndex: number; repairRound: number; lastHandoffId: string | null; lastRejectionSig?: string | null; nextStageSeq?: number }) => void;
   onMandateSynced?: (goal: string) => void;
+  onStageMandateSynced?: (stageId: string, mandate: Mandate) => void;
   onStageStart?: (info: { stageId: string; role: RoleSpec; round: number; toTarget: string; modelLabel: string; mandateRev?: number }) => void;
   onStageModelResolved?: (stageId: string, modelLabel: string) => void;
   onToolStart?: (stageId: string, summary: string) => void;

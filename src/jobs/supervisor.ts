@@ -1,8 +1,8 @@
 import { existsSync, statSync } from "node:fs";
 import type { EnhanceStore } from "../core/store.ts";
 import type {
-  BackgroundJob, JobStatus, RoleSpec, SupervisorActiveTool, SupervisorDecision,
-  SupervisorPriorDecision, SupervisorPulse,
+  BackgroundJob, JobStatus, RoleSpec, SupervisorActiveConsultation, SupervisorActiveTool,
+  SupervisorDecision, SupervisorPriorDecision, SupervisorPulse,
 } from "../core/types.ts";
 import { cancelJob, readJobLogTail, reconcileSingleJob } from "./runner.ts";
 
@@ -24,6 +24,7 @@ export interface RunWithSessionSupervisorInput<T> {
   run: (control: SessionSupervisorControl) => Promise<T>;
   getPulse: () => {
     calls: number; summary: string; activeTool?: SupervisorActiveTool | null;
+    activeConsultation?: SupervisorActiveConsultation | null;
     roleId?: string; readOnly?: boolean; allowedTools?: string[]; activeAsyncJobs?: number;
   };
   onSteer?: (message: string) => void | Promise<void>;
@@ -132,6 +133,7 @@ export function renderSupervisorPrompt(
         'When action is "steer", provide a concise steerMessage and avoid repeating identical steers while activeTool is running.',
         'When pulse.readOnly is true or pulse.allowedTools does not include "bash", NEVER steer the role to execute shell/CLI/test commands (bash, npm test, node, pytest, etc.) — static read/grep/find/lsp inspection is its intended verification mode.',
         "When pulse.activeAsyncJobs > 0, native background jobs are actively running; waiting on them is active progress, not an idle stall.",
+        "When pulse.activeConsultation is non-null, this role is waiting on a delegated specialist consultation (e.g. vision). If childCalls are growing or childIdleSec is low, treat it as active progress (continue); only intervene if childIdleSec grows persistently with zero child progress.",
       ].join("\n");
   return [
     `You are "${role.id}" (${role.name}), the runtime supervisor for omp-enhance.`,
@@ -263,19 +265,24 @@ export async function watchBackgroundJob(input: WatchBackgroundJobInput): Promis
 type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
 
 function formatSessionDeltaSummary(
-  delta: number, previousCalls: number, summary: string, activeTool: SupervisorActiveTool | null, activeAsyncJobs = 0,
+  delta: number, previousCalls: number, summary: string, activeTool: SupervisorActiveTool | null,
+  activeAsyncJobs = 0, activeConsultation: SupervisorActiveConsultation | null = null,
 ): string {
   const asyncNote = activeAsyncJobs > 0 ? `${activeAsyncJobs} active async job(s)` : "";
+  const consultNote = activeConsultation
+    ? `waiting on nested consultation @${activeConsultation.targetRole} (${activeConsultation.elapsedSec}s elapsed, ${activeConsultation.childCalls} child call(s), childIdle=${activeConsultation.childIdleSec}s${activeConsultation.lastChildActivity ? `, last=${activeConsultation.lastChildActivity}` : ""})`
+    : "";
+  const joinNotes = (base: string): string => [base, consultNote, asyncNote].filter(Boolean).join("; ");
   if (activeTool) {
     const label = activeTool.summary || activeTool.name;
     const base = delta > 0
       ? `${delta} new tool calls (${summary || "completed"}); active tool running: ${label} (${activeTool.elapsedSec}s)`
       : `0 completed calls in window; active tool running: ${label} (${activeTool.elapsedSec}s)`;
-    return asyncNote ? `${base}; ${asyncNote}` : base;
+    return joinNotes(base);
   }
-  if (asyncNote) {
-    if (delta > 0) return `${summary || `${delta} new tool calls`}; ${asyncNote}`;
-    return previousCalls === 0 && summary ? `${summary}; ${asyncNote}` : `0 completed calls in window; ${asyncNote}`;
+  if (consultNote || asyncNote) {
+    if (delta > 0) return joinNotes(summary || `${delta} new tool calls`);
+    return joinNotes(previousCalls === 0 && summary ? summary : "0 completed parent calls in window");
   }
   return delta > 0 ? (summary || `${delta} new tool calls`) : (previousCalls === 0 && summary ? summary : "no new tool calls");
 }
@@ -288,7 +295,7 @@ export async function runWithSessionSupervisor<T>(
   const maxIntervalMs = input.maxIntervalMs ?? MAX_MS, startedMs = Date.now();
   const decisions: SupervisorDecision[] = [], priorDecisions: SupervisorPriorDecision[] = [];
   let aborted: SupervisorDecision | null = null, isSettled = false;
-  let checks = 0, consecutiveErrors = 0, lastCalls = 0, lastActivityMs = startedMs, nextWaitMs = Math.max(0, initialDelayMs);
+  let checks = 0, consecutiveErrors = 0, lastCalls = 0, lastConsultCalls = 0, lastConsultRole: string | null = null, lastActivityMs = startedMs, nextWaitMs = Math.max(0, initialDelayMs);
 
   const control: SessionSupervisorControl = { get aborted() { return aborted !== null; }, get decisions() { return decisions; } };
   const settled: Promise<Settled<T>> = Promise.resolve().then(() => input.run(control)).then(
@@ -319,22 +326,32 @@ export async function runWithSessionSupervisor<T>(
     if (tick.kind === "signal_abort") return await abortExternally();
 
     const snapshot = input.getPulse(), now = Date.now(), previousCalls = lastCalls;
-    const delta = Math.max(0, snapshot.calls - lastCalls), activeTool = snapshot.activeTool ?? null;
+    const parentDelta = Math.max(0, snapshot.calls - lastCalls), activeTool = snapshot.activeTool ?? null;
+    const activeConsultation = snapshot.activeConsultation ?? null;
+    const sameConsult = Boolean(activeConsultation && lastConsultRole === activeConsultation.targetRole && activeConsultation.childCalls >= lastConsultCalls);
+    const consultDelta = activeConsultation ? Math.max(0, activeConsultation.childCalls - (sameConsult ? lastConsultCalls : 0)) : 0;
+    lastConsultRole = activeConsultation?.targetRole ?? null;
+    lastConsultCalls = activeConsultation?.childCalls ?? 0;
+    const delta = parentDelta + consultDelta;
     const activeAsyncJobs = typeof snapshot.activeAsyncJobs === "number" && Number.isFinite(snapshot.activeAsyncJobs)
       ? Math.max(0, Math.floor(snapshot.activeAsyncJobs)) : undefined;
     const hasAsyncJobs = (activeAsyncJobs ?? 0) > 0;
-    if (delta > 0 || activeTool || hasAsyncJobs) lastActivityMs = now;
+    if (parentDelta > 0 || consultDelta > 0 || activeTool || hasAsyncJobs) lastActivityMs = now;
     lastCalls = snapshot.calls; checks += 1;
+    const idleSec = activeConsultation
+      ? activeConsultation.childIdleSec
+      : (activeTool || hasAsyncJobs ? 0 : Math.round((now - lastActivityMs) / 100) / 10);
 
     const pulse: SupervisorPulse = {
       targetKind: "role_session", goal: input.goal, checkNumber: checks, deltaBytesOrCalls: delta,
       elapsedSec: Math.round((now - startedMs) / 100) / 10,
-      idleSec: activeTool || hasAsyncJobs ? 0 : Math.round((now - lastActivityMs) / 100) / 10,
-      deltaSummary: formatSessionDeltaSummary(delta, previousCalls, snapshot.summary, activeTool, activeAsyncJobs ?? 0),
+      idleSec,
+      deltaSummary: formatSessionDeltaSummary(parentDelta, previousCalls, snapshot.summary, activeTool, activeAsyncJobs ?? 0, activeConsultation),
       ...(snapshot.roleId !== undefined ? { roleId: snapshot.roleId } : {}),
       ...(snapshot.readOnly !== undefined ? { readOnly: snapshot.readOnly } : {}),
       ...(snapshot.allowedTools !== undefined ? { allowedTools: [...snapshot.allowedTools] } : {}),
       ...(activeAsyncJobs !== undefined ? { activeAsyncJobs } : {}),
+      ...(activeConsultation ? { activeConsultation } : {}),
       activeTool, priorDecisions: priorDecisions.slice(-5),
     };
 

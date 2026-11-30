@@ -2,20 +2,12 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import type { HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
 import { computeSnapshotFingerprint, matchesGlobList, resolveSafeTargetRealpath, snapshotConfigIntegrity, snapshotWorkspace, type SnapshotEntry } from "./fs.ts";
-import {
-  classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn,
-  roleAllowsMcp, roleHasLocalMutationCapability,
-} from "./capabilities.ts";
-
+import { classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability } from "./capabilities.ts";
 export { classifyHostTool, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability };
-
 export const COMPANION_TOOL_NAMES = ["enhance_mandate", "enhance_handoff", "enhance_flow", "enhance_job"] as const;
 export const READONLY_SUBAGENTS = ["scout", "reviewer", "security-reviewer"] as const;
 export const WRITE_TOOLS: Readonly<Record<string, true>> = { write: true, edit: true, apply_patch: true, ast_edit: true };
-export const MUTATING_HOST_TOOLS = [
-  "write", "edit", "apply_patch", "ast_edit", "bash", "eval", "python",
-  "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context",
-] as const;
+export const MUTATING_HOST_TOOLS = ["write", "edit", "apply_patch", "ast_edit", "bash", "eval", "python", "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context"] as const;
 export const DEFAULT_READONLY_TOOLS = ["read", "grep", "glob", "find", "lsp", "task", "wait"] as const;
 const GLOB_META = /[*?[\]{}]/, READONLY_SUBAGENT_SET = new Set<string>(READONLY_SUBAGENTS);
 const STRICT_READONLY_BLOCKED_TOOLS = new Set<string>(["write", "edit", "apply_patch", "ast_edit", "eval", "python", "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context"]);
@@ -244,6 +236,13 @@ export function extractWriteTargetPaths(cwd: string, toolName: string, input: un
   });
   return [...new Set(resolved)];
 }
+function extractObservedTouchedPaths(cwd: string, toolName: string, input: unknown): string[] {
+  if (WRITE_TOOLS[toolName]) return extractWriteTargetPaths(cwd, toolName, input);
+  if (toolName !== "read") return [];
+  const r = typeof input === "object" && input !== null && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
+  const raw = [r.path, r.file_path, r.filePath, ...(Array.isArray(r.paths) ? r.paths : [])].filter((v): v is string => typeof v === "string" && Boolean(v.trim()));
+  return [...new Set(raw.flatMap((t) => { const s = resolveSafeTargetRealpath(cwd, t.trim()); return !s.escapesWorkspace && s.relPath && !isExistingDir(s.resolvedPath) ? [s.relPath] : []; }))];
+}
 
 export function checkToolCallAllowed(
   cwd: string, role: RoleSpec | null, event: { toolName: string; input?: unknown; toolMeta?: HostToolMeta },
@@ -419,7 +418,7 @@ export class TurnTracker {
     const captureTree = (event.toolName === "bash" || event.toolName === "enhance_job") && !(event.isError ?? false) && !meta.isBackgroundLaunch && (meta.exitCode === undefined || meta.exitCode === 0);
     const call: ObservedToolCall = {
       toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError ?? false,
-      touchedPaths: extractWriteTargetPaths(cwd, event.toolName, effArgs), timestamp: new Date().toISOString(),
+      touchedPaths: extractObservedTouchedPaths(cwd, event.toolName, effArgs), timestamp: new Date().toISOString(),
       summary: summarizeToolCall(event.toolName, effArgs), ...meta,
       ...(event.stageId ? { stageId: event.stageId } : {}), ...(captureTree ? { testedTreeFingerprint: computeSnapshotFingerprint(snapshotWorkspace(cwd)) } : {}),
     };

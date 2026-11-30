@@ -164,6 +164,10 @@ export interface VerificationScope {
   checks?: VerificationCheckItem[];
 }
 
+export interface ConsultationRecord {
+  targetRole: string; handoffId?: string; verdict: string; inspectedPaths: string[]; returnedAt: string;
+}
+
 export interface HandoffEnvelope {
   id: string; mandateId: string; mandateRev: number; parentHandoffId: string | null;
   fromRole: string; toTarget: "user" | string; verdict: HandoffVerdict; summary: string;
@@ -171,6 +175,7 @@ export interface HandoffEnvelope {
   verificationEvidence?: VerificationEvidenceRecord[];
   verificationScope?: VerificationScope;
   reworkCategory?: ReworkCategory;
+  consultations?: ConsultationRecord[];
   openRisks: string[];
   questionsForUser?: string[]; feedbackForUpstream: string | null;
   observedUsage: UsageSummary | null; createdAt: string;
@@ -206,13 +211,17 @@ export interface SupervisorDecision {
   action: SupervisorAction; reason: string; nextCheckSec: number; evidence?: string; steerMessage?: string;
 }
 export interface SupervisorActiveTool { name: string; elapsedSec: number; summary?: string; }
+export interface SupervisorActiveConsultation {
+  targetRole: string; elapsedSec: number; childIdleSec: number; childCalls: number; lastChildActivity?: string;
+}
 export interface SupervisorPriorDecision { checkNumber: number; action: SupervisorAction; reason: string; }
 
 export interface SupervisorPulse {
   targetKind: "job" | "role_session"; goal: string; checkNumber: number; elapsedSec: number;
   idleSec: number; deltaBytesOrCalls: number; deltaSummary: string;
   roleId?: string; readOnly?: boolean; allowedTools?: string[]; activeAsyncJobs?: number;
-  activeTool?: SupervisorActiveTool | null; priorDecisions?: SupervisorPriorDecision[];
+  activeTool?: SupervisorActiveTool | null; activeConsultation?: SupervisorActiveConsultation | null;
+  priorDecisions?: SupervisorPriorDecision[];
 }
 
 export interface BackgroundJob {
