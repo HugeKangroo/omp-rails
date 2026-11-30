@@ -17,16 +17,21 @@ import {
   stripEvidenceSelectorAndNotes, verifyAlgoDeliverables, verifyQaTestExecution,
 } from "./evidence.ts";
 import {
-  aggregatePendingVerification, buildInheritedCheckSeeds, verifyAcceptanceDeliverables,
-  verifyDeliverableCoverage, verifyEvidenceGapConsistency,
+  aggregatePendingVerification, buildInheritedCheckSeeds, getEffectiveMandateAcceptance,
+  getEffectiveMandateConstraints, verifyAcceptanceDeliverables, verifyDeliverableCoverage,
+  verifyEvidenceGapConsistency,
 } from "./handoff-coverage.ts";
+import {
+  CREATIVE_MEDIA_EXT_RE, evaluateCreativeMediaIntegrity, IMAGE_ARTIFACT_EXT_RE,
+  verifyTextOnlyVisualConsultations, VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE,
+} from "./media-check.ts";
 
-export { aggregatePendingVerification, buildInheritedCheckSeeds, isRecognizedTestCommand };
+export {
+  aggregatePendingVerification, buildInheritedCheckSeeds, CREATIVE_MEDIA_EXT_RE, IMAGE_ARTIFACT_EXT_RE,
+  isRecognizedTestCommand, VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE,
+};
 
 const TEST_GLOBS = ["test/**", "tests/**", "**/*.test.*", "**/*.spec.*"] as const;
-export const VISUAL_ARTIFACT_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|ppm|pgm|mp4|mov|mkv|webm|avi|m4v|svg)$/i;
-export const CREATIVE_MEDIA_EXT_RE = /\.(?:mp4|mov|mkv|webm|avi|m4v|wav|mp3|flac|aac|m4a|ogg|png|jpe?g|webp)$/i;
-const EXPLICIT_REPLACE_IN_PLACE_RE = /(?:覆写|覆盖原|原地替换|直接替换|替换原文件|overwrite\s+(?:in[\s-]?place|existing|original)|replace\s+in[\s-]?place)/i;
 const EVIDENCE_ID_PREFIX_RE = /^(?:call_id|toolcallid|tool_call_id|callid|id)\s*[:=]\s*/i;
 
 function registerAllowedCallId(allowed: Set<string>, rawId: string): void {
@@ -34,22 +39,19 @@ function registerAllowedCallId(allowed: Set<string>, rawId: string): void {
   if (!trimmed) return;
   allowed.add(trimmed);
   if (trimmed.includes("|") || trimmed.includes("::")) {
-    for (const seg of trimmed.split(/\||::/)) {
-      const clean = seg.trim();
-      if (clean.length >= 6) allowed.add(clean);
-    }
+    for (const seg of trimmed.split(/\||::/)) { const clean = seg.trim(); if (clean.length >= 6) allowed.add(clean); }
   }
 }
 
-function matchesAllowedEvidenceId(allowed: ReadonlySet<string>, rawRef: string): boolean {
+function matchesAllowedCallOrHash(allowedIds: ReadonlySet<string>, rawRef: string): boolean {
   const trimmed = rawRef.trim();
   if (!trimmed) return false;
-  if (allowed.has(trimmed)) return true;
+  if (allowedIds.has(trimmed)) return true;
   const unquoted = trimmed.replace(/^[`"']+|[`"']+$/g, "").trim();
   const noPrefix = unquoted.replace(EVIDENCE_ID_PREFIX_RE, "").replace(/^[`"']+|[`"']+$/g, "").trim();
-  if (noPrefix && allowed.has(noPrefix)) return true;
+  if (noPrefix && allowedIds.has(noPrefix)) return true;
   const stripped = stripEvidenceSelectorAndNotes(noPrefix || unquoted).replace(EVIDENCE_ID_PREFIX_RE, "").trim();
-  return Boolean(stripped && allowed.has(stripped));
+  return Boolean(stripped && allowedIds.has(stripped));
 }
 
 export class BoundaryViolationError extends Error {
@@ -106,6 +108,7 @@ export interface CreateHandoffInput {
   openRisks?: readonly string[]; questionsForUser?: readonly string[]; feedbackForUpstream?: string | null;
   observedUsage?: UsageSummary | null; isConsultation?: boolean;
   visionCapable?: boolean | null; hasVisionConsultant?: boolean; consultations?: readonly ConsultationRecord[];
+  nodeId?: string; nodeAcceptance?: readonly string[];
 }
 
 export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelope {
@@ -241,11 +244,11 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     .sort((left, right) => left.path.localeCompare(right.path));
   const deletedFiles = [...deletedSet].sort();
 
-  const allowedEvidence = new Set<string>();
+  const allowedCallAndHash = new Set<string>(), allowedFilePaths = new Set<string>();
   const validCallIds: string[] = [];
   for (const call of observedCalls) {
     if (isValidExecutionEvidence(call.toolName, call.isError, call)) {
-      registerAllowedCallId(allowedEvidence, call.toolCallId);
+      registerAllowedCallId(allowedCallAndHash, call.toolCallId);
       validCallIds.push(call.toolCallId);
     }
   }
@@ -253,8 +256,8 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   for (const artifact of [...artifacts, ...mandateArtifacts]) {
     const live = after.get(artifact.path);
     if (live && live.sha256 === artifact.sha256) {
-      allowedEvidence.add(artifact.sha256);
-      allowedEvidence.add(artifact.path);
+      allowedCallAndHash.add(artifact.sha256);
+      allowedFilePaths.add(artifact.path);
     }
   }
 
@@ -262,7 +265,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   const lineCountCache = new Map<string, number>();
   for (const fact of verifiedFacts) {
     const evidenceRef = fact.evidenceRef?.trim();
-    let verified = Boolean(evidenceRef && matchesAllowedEvidenceId(allowedEvidence, evidenceRef));
+    let verified = Boolean(evidenceRef && matchesAllowedCallOrHash(allowedCallAndHash, evidenceRef));
     if (!verified && evidenceRef) {
       const lineRange = extractEvidenceLineRange(evidenceRef);
       if (lineRange?.malformed) {
@@ -280,7 +283,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
             normRel !== ".omp-enhance" && !normRel.startsWith(".omp-enhance/")
           ) {
             const fileEntry = after.get(normRel);
-            const fileAllowed = allowedEvidence.has(normRel) || (hasValidTool && fileEntry !== undefined);
+            const fileAllowed = allowedFilePaths.has(normRel) || (hasValidTool && fileEntry !== undefined);
             if (fileAllowed && lineRange && fileEntry && fileEntry.byteSize <= MAX_LINE_CHECK_BYTES && existsSync(absTarget)) {
               let totalLines = lineCountCache.get(absTarget);
               if (totalLines === undefined) {
@@ -326,9 +329,17 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
         throw new Error(`Cannot mark verification check "${id}" as passed: artifact "${relArtPath}" does not exist on disk.`);
       }
       if (evidenceRef) {
+        const lineRange = extractEvidenceLineRange(evidenceRef);
+        if (lineRange?.malformed) throw new Error(`Invalid verificationScope.checks line range "${evidenceRef}" for passed check "${id}".`);
         const stripped = stripEvidenceSelectorAndNotes(evidenceRef);
         const normEv = stripped ? normalizeRelPath(path.relative(resolvedCwd, path.resolve(resolvedCwd, stripped))) : "";
-        const evOk = matchesAllowedEvidenceId(allowedEvidence, evidenceRef) || (hasValidTool && Boolean(normEv && after.has(normEv)));
+        const evOk = matchesAllowedCallOrHash(allowedCallAndHash, evidenceRef)
+          || ((allowedFilePaths.has(normEv) || (hasValidTool && Boolean(normEv && after.has(normEv)))) && (!lineRange || (() => {
+            const absEv = path.resolve(resolvedCwd, normEv), ent = after.get(normEv);
+            if (!ent || ent.byteSize > MAX_LINE_CHECK_BYTES || !existsSync(absEv)) return true;
+            const total = countFileLines(absEv);
+            return lineRange.start >= 1 && lineRange.end <= total;
+          })()));
         if (!evOk) {
           throw new Error(`Unverified verificationScope.checks evidenceRef "${evidenceRef}" for passed check "${id}".`);
         }
@@ -375,28 +386,18 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     verifyEvidenceGapConsistency(resolvedCwd, observedCalls, verifiedFacts, summary, normalizedScope, contracts);
     verifyAcceptanceDeliverables({
       cwd: resolvedCwd, mandate, afterPaths, artifacts, observedCalls, verifiedFacts, scope: normalizedScope,
+      nodeId: input.nodeId, nodeAcceptance: input.nodeAcceptance, readOnly: isRoleReadOnly(input.role),
+      includeUserGlobal: !input.nodeId || input.toTarget === "user" || mandate.rev > 1,
     });
     if (input.visionCapable === false && input.hasVisionConsultant === true) {
-      const visualDeliverables = artifacts.filter((a) => a.role !== "inspected" && VISUAL_ARTIFACT_EXT_RE.test(a.path));
-      const hasCompletedVision = (input.consultations ?? []).some((c) => c.targetRole === "vision" && c.verdict === "ready");
-      if (visualDeliverables.length > 0 && !hasCompletedVision) {
-        const sample = visualDeliverables.map((a) => a.path).slice(0, 6).join(", ");
-        throw new Error(`Role "${input.role.id}" is running on a text-only model (visionCapable=false) and produced visual deliverable(s) (${sample}) without a completed "vision" consultation. Extract key frames if needed and call enhance_handoff(toTarget="vision", delegateNow=true, verdict="ready", artifactPaths=[...], summary="...") to inspect them before final verdict="ready" (or submit verdict="blocked" if visual inspection cannot be completed).`);
-      }
+      verifyTextOnlyVisualConsultations({ cwd: resolvedCwd, roleId: input.role.id, artifacts, consultations: input.consultations });
     }
   }
-  const extraRisks: string[] = [];
-  if (input.baselineSnapshot && !input.isConsultation) {
-    const mandateScopeText = [mandate.goal, ...mandate.constraints, ...mandate.acceptance].join("\n");
-    if (!EXPLICIT_REPLACE_IN_PLACE_RE.test(mandateScopeText)) {
-      for (const relPath of [...turnChangedSet].sort()) {
-        const prev = input.baselineSnapshot.get(relPath);
-        if (prev && CREATIVE_MEDIA_EXT_RE.test(relPath)) {
-          extraRisks.push(`Creative media file "${relPath}" was overwritten in place without explicit replace-in-place instruction (original baselineSha256=${prev.sha256}); prefer preserving original deliverables and writing a separately named candidate for A/B comparison.`);
-        }
-      }
-    }
-  }
+  const mandateScopeText = [mandate.goal, ...getEffectiveMandateConstraints(mandate), ...getEffectiveMandateAcceptance(mandate, { nodeAcceptance: input.nodeAcceptance })].join("\n");
+  const extraRisks: string[] = evaluateCreativeMediaIntegrity({
+    cwd: resolvedCwd, verdict: input.verdict, isConsultation: input.isConsultation, mandateScopeText,
+    baselineSnapshot: input.baselineSnapshot, turnChangedSet, deletedSet,
+  });
   if (externalConcurrentSet.size > 0) {
     const extList = [...externalConcurrentSet].sort();
     extraRisks.push(`External concurrent workspace change(s) observed during read-only turn: ${extList.join(", ")}`);

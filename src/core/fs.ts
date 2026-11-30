@@ -170,6 +170,8 @@ export function computeSnapshotFingerprint(snapshot: ReadonlyMap<string, Snapsho
 
 export const computeWorkspaceFingerprint = (cwd: string, options?: SnapshotWorkspaceOptions): string =>
   computeSnapshotFingerprint(snapshotWorkspace(cwd, options));
+/** Stream-hash a file to full 64-hex SHA-256 regardless of byte size (never returns stat_fingerprint). */
+export const hashFileExactSync = (fullPath: string): SnapshotEntry | null => hashFileSync(fullPath, Number.POSITIVE_INFINITY);
 
 /** Hash `.omp/plugin-overrides.json`, `.omp/roles/**`, and legacy `.omp/enhance.y*ml` for tamper detection. */
 export function snapshotConfigIntegrity(cwd: string): Map<string, SnapshotEntry> {

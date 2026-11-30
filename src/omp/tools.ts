@@ -1,18 +1,20 @@
 import { canRoleDelegateTo, canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
-import { normalizeUsageSummary } from "../core/settings.ts";
-import { JobIdempotencyConflictError, type EnhanceStore } from "../core/store.ts";
+import { modelSupportsVision, normalizeUsageSummary } from "../core/settings.ts";
+import { JobIdempotencyConflictError, MandateRevisionConflictError, type EnhanceStore } from "../core/store.ts";
 import type {
-  EnhanceSettings, EpistemicKind, EpistemicStatus, HandoffVerdict, Mandate, MandateStatus,
+  ConsultationRecord, EnhanceSettings, EpistemicKind, EpistemicStatus, HandoffVerdict, Mandate, MandateStatus,
   ReworkCategory, RoleSpec, UsageSummary, VerificationCheckItem, VerificationCheckStatus,
   VerificationScope, VerifiedFact,
 } from "../core/types.ts";
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
+import { backupProtectedMediaBaselines } from "../flow/media-check.ts";
 import { executeRoleStep, type RoleStepContext, type RoleSupervisorConfig } from "../flow/orchestrator.ts";
 import { cancelJob, readJobLogTail, reconcileJobs, startBackgroundJob } from "../jobs/runner.ts";
 import { watchBackgroundJob, type SupervisorInspector } from "../jobs/supervisor.ts";
-import { applyMandateToolSet, executeMandateParams } from "./flow-scope-sync.ts";
+import { applyMandateToolSet, executeMandateParams, parsePatchStringArray } from "./flow-scope-sync.ts";
 import { registerFlowTool } from "./flow-tool.ts";
 import type { WorkspaceHub } from "./hub.ts";
+import { captureConsultationSourceArtifacts, createForegroundConsultationObserver } from "./session-pool.ts";
 import type { ForegroundWorkflowController } from "./workflow-fg.ts";
 import type { WorkspaceRuntime } from "./workspace.ts";
 export type { WorkspaceRuntime };
@@ -40,73 +42,44 @@ const asVerifiedFacts = (v: unknown): VerifiedFact[] | undefined => {
 };
 
 const CHECK_STATUSES: readonly VerificationCheckStatus[] = ["pending", "passed", "failed"];
-
 export function parseVerificationScopeParam(v: unknown): VerificationScope | undefined {
   if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
-  const r = v as Record<string, unknown>;
-  const checked = asStringArray(r.checked) ?? [];
-  const unchecked = asStringArray(r.unchecked);
-  const environmentGaps = asStringArray(r.environmentGaps);
+  const r = v as Record<string, unknown>, checked = asStringArray(r.checked) ?? [], unchecked = asStringArray(r.unchecked), environmentGaps = asStringArray(r.environmentGaps);
   const checks: VerificationCheckItem[] = Array.isArray(r.checks)
     ? r.checks.flatMap((it): VerificationCheckItem[] => {
         if (!it || typeof it !== "object" || Array.isArray(it)) return [];
-        const c = it as Record<string, unknown>;
-        const id = asString(c.id), status = asString(c.status);
+        const c = it as Record<string, unknown>, id = asString(c.id), status = asString(c.status);
         if (!id || !status || !CHECK_STATUSES.includes(status as VerificationCheckStatus)) return [];
         return [{
-          id,
-          status: status as VerificationCheckStatus,
-          ...(asString(c.label) ? { label: asString(c.label) } : {}),
-          ...(asString(c.artifactPath) ? { artifactPath: asString(c.artifactPath) } : {}),
-          ...(asString(c.artifactSha256) ? { artifactSha256: asString(c.artifactSha256) } : {}),
-          ...(asString(c.evidenceRef) ? { evidenceRef: asString(c.evidenceRef) } : {}),
+          id, status: status as VerificationCheckStatus,
+          ...(asString(c.label) ? { label: asString(c.label) } : {}), ...(asString(c.artifactPath) ? { artifactPath: asString(c.artifactPath) } : {}),
+          ...(asString(c.artifactSha256) ? { artifactSha256: asString(c.artifactSha256) } : {}), ...(asString(c.evidenceRef) ? { evidenceRef: asString(c.evidenceRef) } : {}),
           ...(asString(c.detail) ? { detail: asString(c.detail) } : {}),
         }];
       })
     : [];
   if (checked.length === 0 && !unchecked && !environmentGaps && checks.length === 0) return undefined;
-  return {
-    checked,
-    ...(unchecked ? { unchecked } : {}),
-    ...(environmentGaps ? { environmentGaps } : {}),
-    ...(checks.length > 0 ? { checks } : {}),
-  };
+  return { checked, ...(unchecked ? { unchecked } : {}), ...(environmentGaps ? { environmentGaps } : {}), ...(checks.length > 0 ? { checks } : {}) };
 }
-
 export function buildVerificationScopeSchema(kit: ReturnType<typeof schemaKit>, requireChecked = false): unknown {
-  const checkItemSchema = kit.obj({
-    id: kit.str(), label: kit.str(), status: kit.en(CHECK_STATUSES),
-    artifactPath: kit.str(), artifactSha256: kit.str(), evidenceRef: kit.str(), detail: kit.str(),
-  }, ["id", "status"]);
-  return kit.obj({
-    checked: kit.arr(kit.str()), unchecked: kit.arr(kit.str()), environmentGaps: kit.arr(kit.str()),
-    checks: kit.arr(checkItemSchema),
-  }, requireChecked ? ["checked"] : []);
+  const checkItemSchema = kit.obj({ id: kit.str(), label: kit.str(), status: kit.en(CHECK_STATUSES), artifactPath: kit.str(), artifactSha256: kit.str(), evidenceRef: kit.str(), detail: kit.str() }, ["id", "status"]);
+  return kit.obj({ checked: kit.arr(kit.str()), unchecked: kit.arr(kit.str()), environmentGaps: kit.arr(kit.str()), checks: kit.arr(checkItemSchema) }, requireChecked ? ["checked"] : []);
 }
-
-export function parseReworkCategoryParam(v: unknown): ReworkCategory | undefined {
-  const s = asString(v);
-  return s && REWORK_CATEGORIES.includes(s as ReworkCategory) ? (s as ReworkCategory) : undefined;
-}
-
+export const parseReworkCategoryParam = (v: unknown): ReworkCategory | undefined => { const s = asString(v); return s && REWORK_CATEGORIES.includes(s as ReworkCategory) ? (s as ReworkCategory) : undefined; };
 export function schemaKit(pi: any) {
   const T = pi?.typebox?.Type;
   const opt = (v: unknown): unknown => (!T?.Optional ? v : (T.Union && T.Null ? T.Optional(T.Union([v, T.Null()])) : T.Optional(v)));
   return {
-    str: (): unknown => (T?.String ? T.String() : { type: "string" }),
-    num: (): unknown => (T?.Number ? T.Number() : { type: "number" }),
-    bool: (): unknown => (T?.Boolean ? T.Boolean() : { type: "boolean" }),
-    arr: (item: unknown): unknown => (T?.Array ? T.Array(item) : { type: "array", items: item }),
+    str: (): unknown => (T?.String ? T.String() : { type: "string" }), num: (): unknown => (T?.Number ? T.Number() : { type: "number" }),
+    bool: (): unknown => (T?.Boolean ? T.Boolean() : { type: "boolean" }), arr: (item: unknown): unknown => (T?.Array ? T.Array(item) : { type: "array", items: item }),
     en: (values: readonly string[]): unknown => (T?.Union ? T.Union(values.map((v: string) => T.Literal(v))) : { type: "string", enum: values }),
     anyOf: (variants: readonly unknown[]): unknown => (T?.Union ? T.Union([...variants]) : { anyOf: [...variants] }),
     rec: (value: unknown): unknown => (T?.Record ? T.Record(T.String(), value) : { type: "object", additionalProperties: value }),
     obj: (props: Record<string, unknown>, req: string[]): unknown =>
-      T?.Object
-        ? T.Object(Object.fromEntries(Object.entries(props).map(([k, v]) => [k, req.includes(k) ? v : opt(v)])), { additionalProperties: false })
+      T?.Object ? T.Object(Object.fromEntries(Object.entries(props).map(([k, v]) => [k, req.includes(k) ? v : opt(v)])), { additionalProperties: false })
         : { type: "object", properties: props, required: req, additionalProperties: false },
   };
 }
-
 function extractForegroundUsage(ctx: any): UsageSummary | null {
   const direct = normalizeUsageSummary(ctx?.getLastAssistantMessage?.()?.usage);
   if (direct) return direct;
@@ -118,18 +91,10 @@ function extractForegroundUsage(ctx: any): UsageSummary | null {
   }
   return null;
 }
-
 const toolResult = (payload: unknown, isError = false) => ({ content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], ...(isError ? { isError: true } : {}) });
-const toolError = (error: unknown) => {
-  if (error instanceof JobIdempotencyConflictError) {
-    return toolResult({
-      ok: false, conflict: true, idempotencyKey: error.idempotencyKey,
-      existingJobId: error.existingJobId, existingCommand: error.existingCommand, existingCwd: error.existingCwd,
-      requestedCommand: error.requestedCommand, requestedCwd: error.requestedCwd, error: error.message,
-    }, true);
-  }
-  return toolResult({ error: error instanceof Error ? error.message : String(error) }, true);
-};
+const toolError = (error: unknown) => error instanceof JobIdempotencyConflictError
+  ? toolResult({ ok: false, conflict: true, idempotencyKey: error.idempotencyKey, existingJobId: error.existingJobId, existingCommand: error.existingCommand, existingCwd: error.existingCwd, requestedCommand: error.requestedCommand, requestedCwd: error.requestedCwd, error: error.message }, true)
+  : toolResult({ error: error instanceof Error ? error.message : String(error) }, true);
 
 async function executeJobParams(input: {
   store: EnhanceStore; cwd: string; role: RoleSpec | null; params: Record<string, unknown>;
@@ -193,12 +158,12 @@ async function executeJobParams(input: {
 
 export function buildStageCompanionTools(
   pi: any, stepCtx: RoleStepContext, settings: EnhanceSettings, onJobStarted?: (jobId: string) => void,
-  opts?: { getStepCtx?: () => RoleStepContext; onSelfMandateUpdated?: (mandate: Mandate) => void },
+  opts?: { getStepCtx?: () => RoleStepContext; isConsultationStage?: boolean; onSelfMandateUpdated?: (mandate: Mandate) => void; onLocalChecklistUpdated?: (cl: { acceptance: string[]; constraints: string[] }) => void },
 ): any[] {
   const kit = schemaKit(pi), getCtx = (): RoleStepContext => opts?.getStepCtx?.() ?? stepCtx;
   const tools: any[] = [{
     name: "enhance_mandate", label: "Stage Mandate, Epistemic & Flow Board", loadMode: "essential",
-    description: "Read the active Mandate, draft/refine acceptance & constraints before editing (when empty), update epistemic-board items, or post/read shared Flow Board findings inside this stage.",
+    description: "Read the active Mandate, save an additive stage acceptance/constraints draft (or consultation-local checklist), update epistemic-board items, or post/read Flow Board findings.",
     parameters: kit.obj({
       action: kit.en(["set", "get", "add_item", "update_item", "post_board", "read_board"]), goal: kit.str(),
       constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()),
@@ -213,21 +178,35 @@ export function buildStageCompanionTools(
           const text = asString(params.text) ?? asString(params.statement);
           if (!text) throw new Error("enhance_mandate post_board requires non-empty text.");
           if (!ctx.flowId) throw new Error("post_board is only available inside an active Flow.");
-          const entry = ctx.store.appendFlowBoardEvent(ctx.flowId, { nodeId: ctx.nodeId ?? ctx.role.id, kind: "finding", speaker: ctx.nodeId ?? ctx.role.id, target: asString(params.target) ?? "all", text });
-          return toolResult({ entry });
+          return toolResult({ entry: ctx.store.appendFlowBoardEvent(ctx.flowId, { nodeId: ctx.nodeId ?? ctx.role.id, kind: "finding", speaker: ctx.nodeId ?? ctx.role.id, target: asString(params.target) ?? "all", text }) });
         }
         if (action === "read_board") {
-          if (!ctx.flowId) return toolResult({ entries: [] });
-          return toolResult({ entries: ctx.store.listFlowBoardEvents(ctx.flowId, { afterSeq: typeof params.afterSeq === "number" ? params.afterSeq : undefined, limit: typeof params.limit === "number" ? params.limit : 30 }) });
+          return toolResult({ entries: ctx.flowId ? ctx.store.listFlowBoardEvents(ctx.flowId, { afterSeq: typeof params.afterSeq === "number" ? params.afterSeq : undefined, limit: typeof params.limit === "number" ? params.limit : 30 }) : [] });
         }
         if (action === "set") {
           const curMandate = ctx.mandate, reqGoal = asString(params.goal);
-          if (reqGoal && !canRoleDispatch(ctx.role) && reqGoal !== curMandate.goal) throw new Error(`Specialist stage "${ctx.role.id}" cannot replace the Mandate goal; refine acceptance/constraints only.`);
-          const liveBefore = ctx.store.getMandate(curMandate.id) ?? curMandate;
-          if (liveBefore.rev > curMandate.rev) throw new Error(`Active Mandate was revised externally (rev ${liveBefore.rev} > ${curMandate.rev}); await preemption before updating acceptance.`);
-          const out = executeMandateParams(ctx.store, { ...params, goal: curMandate.goal }, { lockedMandate: curMandate, sessionId: `stage:${ctx.role.id}` });
-          if (out && "mandate" in out && out.mandate) opts?.onSelfMandateUpdated?.(out.mandate);
-          return toolResult(out);
+          const acceptance = parsePatchStringArray(params.acceptance), constraints = parsePatchStringArray(params.constraints);
+          if (opts?.isConsultationStage) {
+            const localChecklist = { acceptance: acceptance ?? [], constraints: constraints ?? [] };
+            opts.onLocalChecklistUpdated?.(localChecklist);
+            return toolResult({ scope: "consultation_local", localChecklist, mandate: curMandate, note: "Saved to consultation-local checklist without modifying global Mandate." });
+          }
+          if (reqGoal && !canRoleDispatch(ctx.role) && reqGoal !== curMandate.goal) {
+            throw new Error(`Specialist stage "${ctx.role.id}" cannot replace the Mandate goal; save additive acceptance/constraints draft only.`);
+          }
+          if (!canRoleDispatch(ctx.role)) {
+            if (acceptance === undefined && constraints === undefined) throw new Error("Stage enhance_mandate set requires acceptance or constraints.");
+            try {
+              const saved = ctx.store.saveMandateStageDraft({ mandateId: curMandate.id, baseRev: curMandate.rev, authorRole: ctx.role.id, nodeId: ctx.nodeId, acceptance, constraints });
+              opts?.onSelfMandateUpdated?.(saved.mandate);
+              return toolResult({ scope: "stage_draft", mandate: saved.mandate, stageDraft: saved.draft, epistemicItems: ctx.store.listEpistemicItems(saved.mandate.id) });
+            } catch (err) {
+              if (err instanceof MandateRevisionConflictError) {
+                return toolResult({ ok: false, conflict: true, mandateId: err.mandateId, baseRev: err.baseRev, currentRev: err.currentRev, currentMandate: err.currentMandate, error: err.message }, true);
+              }
+              throw err;
+            }
+          }
         }
         return toolResult(executeMandateParams(ctx.store, params, { lockedMandate: ctx.mandate }));
       } catch (err) { return toolError(err); }
@@ -351,6 +330,9 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
         const sid = ws.getSessionId(ctx), tracker = ws.trackers.get(sid), mandate = ws.store.getActiveMandate({ sessionId: sid });
         const fgPhase = !targetRole ? fgWorkflow?.getActivePhaseContext(sid, ws.cwd, role, mandate?.goal) : null;
         const effectiveRole = fgPhase?.effectiveRole ?? role;
+        const fgVisionCapable = ctx?.model ? modelSupportsVision(ctx.model) : null;
+        const fgHasVision = Boolean(ws.roles.has("vision") && effectiveRole.id !== "vision" && canRoleDelegateTo(effectiveRole, ws.roles.get("vision")).allowed);
+        if (mandate) backupProtectedMediaBaselines(ws.cwd, [mandate.goal, ...mandate.constraints, ...mandate.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
         const envelope = createAndVerifyHandoff({
           store: ws.store, role: effectiveRole, cwd: ws.cwd, mandate, sessionId: sid, toTarget,
           parentHandoffId: mandate ? ws.store.getLatestHandoff(mandate.id)?.id ?? null : null,
@@ -361,26 +343,34 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
           reworkCategory: parseReworkCategoryParam(params.reworkCategory),
           openRisks: asStringArray(params.openRisks), questionsForUser: asStringArray(params.questionsForUser),
           feedbackForUpstream: asString(params.feedbackForUpstream), observedUsage: extractForegroundUsage(ctx),
-          isConsultation: Boolean(targetRole),
+          isConsultation: Boolean(targetRole), visionCapable: fgVisionCapable, hasVisionConsultant: fgHasVision,
+          consultations: tracker.getConsultations(),
         });
 
         if (wantDelegate && targetRole) {
+          const sourceArtifacts = captureConsultationSourceArtifacts(ws.cwd, envelope.artifacts);
+          const fgObs = createForegroundConsultationObserver(ws.cwd);
           const delegated = await executeRoleStep({
             cwd: ws.cwd, store: ws.store, role: targetRole, upstreamHandoff: envelope,
             mandate: ws.store.getMandate(envelope.mandateId)!, toTarget: active?.id ?? "user",
-            runner: ws.runnerFor(ctx), supervisor: ws.supervisorFor(ctx), signal,
+            observer: fgObs.observer, runner: ws.runnerFor(ctx), supervisor: ws.supervisorFor(ctx), signal,
           });
+          const inspectedFiles = fgObs.getInspectedFiles();
+          const inspectedPaths = [...new Set([...fgObs.getInspectedPaths(), ...(delegated.ok ? delegated.envelope.artifacts.map((a) => a.path) : [])])].sort();
+          const consultation: ConsultationRecord = {
+            targetRole: targetRole.id, ...(delegated.ok ? { handoffId: delegated.envelope.id } : {}),
+            verdict: delegated.ok ? delegated.envelope.verdict : delegated.status, inspectedPaths,
+            ...(inspectedFiles.length > 0 ? { inspectedFiles } : {}),
+            ...(sourceArtifacts.length > 0 ? { sourceArtifacts } : {}), returnedAt: new Date().toISOString(),
+          };
+          tracker.recordConsultation(consultation);
           const workflowGatesBypassed = Boolean(targetRole.workflow);
           const advisoryNotice = workflowGatesBypassed
             ? `Advisory consultation only: single-turn delegateNow to "${targetRole.id}" bypassed its multi-phase workflow and deterministic gates. Do NOT treat this as formal workflow delivery; run enhance_flow(action="start", roles=["${targetRole.id}"]) for gated delivery.`
             : "Advisory single-turn consultation only.";
           return toolResult({
-            handoff: envelope,
-            delegated: { ...delegated, consultationOnly: true, workflowGatesBypassed },
-            consultationOnly: true,
-            deliveryScope: "advisory_consultation",
-            workflowGatesBypassed,
-            advisoryNotice,
+            handoff: envelope, delegated: { ...delegated, consultationOnly: true, workflowGatesBypassed }, consultation,
+            consultationOnly: true, deliveryScope: "advisory_consultation", workflowGatesBypassed, advisoryNotice,
           }, !delegated.ok);
         }
         if (fgPhase && fgWorkflow) {

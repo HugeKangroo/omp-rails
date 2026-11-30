@@ -6,10 +6,10 @@ import path from "node:path";
 import type {
   ArtifactDigestKind, ArtifactRecord, BackgroundJob, ConsultationRecord, EpistemicItem, EpistemicKind, EpistemicStatus,
   EvidenceContractSpec, ExpectedCoverageSpec, FlowLeaseMode, FlowMachineState, FlowStageTrace, FlowUserSteer,
-  HandoffEnvelope, JobStatus, Mandate, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
+  HandoffEnvelope, JobStatus, Mandate, MandateStageDraft, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 25;
+export const CURRENT_SCHEMA_VERSION = 26;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
 export const STEERABLE_FLOW_STATUSES: ReadonlySet<string> = new Set(["running", "waiting_input", "interrupted", "failed"]);
 const DIRECTED_STEER_RE = /^(?:\[@([a-zA-Z0-9][a-zA-Z0-9_-]*)\]|@([a-zA-Z0-9][a-zA-Z0-9_-]*))\s+([\s\S]+)$/;
@@ -115,7 +115,7 @@ export const SCHEMA_INDEXES = [
 
 export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: string]> = [
   ["mandates", "session_id", "TEXT"], ["mandates", "flow_id", "TEXT"],
-  ["mandates", "expected_coverage", "TEXT"], ["mandates", "evidence_contracts", "TEXT"],
+  ["mandates", "expected_coverage", "TEXT"], ["mandates", "evidence_contracts", "TEXT"], ["mandates", "stage_draft", "TEXT"],
   ["artifacts", "digest_kind", "TEXT"],
   ["handoffs", "deleted_files", "TEXT"], ["handoffs", "questions_for_user", "TEXT"], ["handoffs", "verification_evidence", "TEXT"],
   ["handoffs", "verification_scope", "TEXT"], ["handoffs", "rework_category", "TEXT"], ["handoffs", "consultations", "TEXT"],
@@ -128,7 +128,7 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
 ];
 
 export interface MandateRow {
-  id: string; rev: number; goal: string; constraints: string; acceptance: string;
+  id: string; rev: number; goal: string; constraints: string; acceptance: string; stage_draft?: string | null;
   expected_coverage?: string | null; evidence_contracts?: string | null;
   status: MandateStatus; session_id: string | null; flow_id: string | null; created_at: string; updated_at: string;
 }
@@ -160,12 +160,11 @@ export interface SteerRow {
 export const toMandate = (r: MandateRow): Mandate => {
   const expectedCoverage = r.expected_coverage != null ? safeParseArray<ExpectedCoverageSpec>(r.expected_coverage) : undefined;
   const evidenceContracts = r.evidence_contracts != null ? safeParseArray<EvidenceContractSpec>(r.evidence_contracts) : undefined;
+  const stageDraft = r.stage_draft != null ? safeParseObject<MandateStageDraft>(r.stage_draft) : null;
   return {
-    id: r.id, rev: r.rev, goal: r.goal,
-    constraints: safeParseArray(r.constraints), acceptance: safeParseArray(r.acceptance),
-    ...(expectedCoverage !== undefined ? { expectedCoverage } : {}),
-    ...(evidenceContracts !== undefined ? { evidenceContracts } : {}),
-    status: r.status,
+    id: r.id, rev: r.rev, goal: r.goal, constraints: safeParseArray(r.constraints), acceptance: safeParseArray(r.acceptance),
+    ...(stageDraft ? { stageDraft } : {}), ...(expectedCoverage !== undefined ? { expectedCoverage } : {}),
+    ...(evidenceContracts !== undefined ? { evidenceContracts } : {}), status: r.status,
     ...(r.session_id ? { sessionId: r.session_id } : {}), ...(r.flow_id ? { flowId: r.flow_id } : {}),
     createdAt: r.created_at, updatedAt: r.updated_at,
   };

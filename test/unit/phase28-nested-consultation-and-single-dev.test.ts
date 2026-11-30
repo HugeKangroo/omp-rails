@@ -396,10 +396,12 @@ describe("Phase 28 — Nested Consultation Supervision, Compound EvidenceRef & S
     expect(goalChangeBlocked).toBe(true);
     expect(missingAcceptanceBlocked).toBe(true);
     expect(res.status).toBe("completed");
-    expect(res.finalEnvelope?.mandateRev).toBe(2);
+    expect(res.finalEnvelope?.mandateRev).toBe(1);
     const savedMandate = store.getMandate(mandate.id)!;
-    expect(savedMandate.acceptance).toEqual(["out/report.md exists", "out/report.md contains summary"]);
-    expect(savedMandate.constraints).toEqual(["keep output concise"]);
+    expect(savedMandate.rev).toBe(1);
+    expect(savedMandate.acceptance).toEqual([]);
+    expect(savedMandate.stageDraft?.acceptance).toEqual(["out/report.md exists", "out/report.md contains summary"]);
+    expect(savedMandate.stageDraft?.constraints).toEqual(["keep output concise"]);
 
     const fakeWs = { cwd, store, room } as unknown as ManagedWorkspace;
     const enriched = enrichAuthoritativeFlowPayload(fakeWs, res, { flowId, mandateId: mandate.id, initialMandateRev: 1 });
@@ -428,7 +430,7 @@ describe("Phase 28 — Nested Consultation Supervision, Compound EvidenceRef & S
       store, role: devRole, cwd, mandate, verdict: "ready", summary: "Rendered poster",
       baselineSnapshot: before, afterSnapshot: after, observedCalls: [writeCall],
       visionCapable: false, hasVisionConsultant: true, consultations: [],
-    })).toThrow(/text-only model \(visionCapable=false\).*without a completed "vision" consultation/);
+    })).toThrow(/text-only model \(visionCapable=false\).*(?:without|lack) a completed "vision" consultation/);
 
     // Text-only submitting verdict="blocked" -> ALLOWED
     const blockedEnv = createAndVerifyHandoff({
@@ -439,11 +441,12 @@ describe("Phase 28 — Nested Consultation Supervision, Compound EvidenceRef & S
     expect(blockedEnv.verdict).toBe("blocked");
 
     // Text-only after completed vision consultation -> ALLOWED & consultations recorded
+    const posterSha = hashFileSync(path.join(cwd, "out/poster.png"))!.sha256;
     const consultedEnv = createAndVerifyHandoff({
       store, role: devRole, cwd, mandate, verdict: "ready", summary: "Poster verified by vision",
       baselineSnapshot: before, afterSnapshot: after, observedCalls: [writeCall],
       visionCapable: false, hasVisionConsultant: true,
-      consultations: [{ targetRole: "vision", handoffId: "h-vis-1", verdict: "ready", inspectedPaths: ["out/poster.png"], returnedAt: "2026-11-30T10:00:00Z" }],
+      consultations: [{ targetRole: "vision", handoffId: "h-vis-1", verdict: "ready", inspectedPaths: ["out/poster.png"], inspectedFiles: [{ path: "out/poster.png", sha256: posterSha }], returnedAt: "2026-11-30T10:00:00Z" }],
     });
     expect(consultedEnv.verdict).toBe("ready");
     expect(consultedEnv.consultations?.[0]?.handoffId).toBe("h-vis-1");

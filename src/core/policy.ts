@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
-import type { HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
+import type { ConsultationRecord, HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
 import { computeSnapshotFingerprint, matchesGlobList, resolveSafeTargetRealpath, snapshotConfigIntegrity, snapshotWorkspace, type SnapshotEntry } from "./fs.ts";
 import { classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability } from "./capabilities.ts";
 export { classifyHostTool, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability };
@@ -378,6 +378,7 @@ export class TurnTracker {
   private configBaseline: Map<string, SnapshotEntry> | null = null;
   private lastCwd: string | null = null;
   private calls: ObservedToolCall[] = [];
+  private consultations: ConsultationRecord[] = [];
   private pendingInputs = new Map<string, unknown>();
   private lastStartInput: { toolName: string; input: unknown } | null = null;
   private inFlightTool: { name: string; startedMs: number; summary?: string } | null = null;
@@ -386,16 +387,18 @@ export class TurnTracker {
 
   resetTurn(cwd?: string): void {
     if (cwd) this.lastCwd = cwd;
-    this.baseline = null; this.configBaseline = null; this.calls = []; this.pendingInputs.clear(); this.lastStartInput = null;
-    this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
+    this.baseline = null; this.configBaseline = null; this.calls = []; this.consultations = [];
+    this.pendingInputs.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
   }
   beginTurn(cwd: string, preserveIfIncomplete = true): void {
     this.lastCwd = cwd;
     if (preserveIfIncomplete && this.turnOpen && this.baseline !== null) return;
     this.baseline = snapshotWorkspace(cwd); this.configBaseline = snapshotConfigIntegrity(cwd);
-    this.calls = []; this.pendingInputs.clear(); this.lastStartInput = null;
+    this.calls = []; this.consultations = []; this.pendingInputs.clear(); this.lastStartInput = null;
     this.inFlightTool = null; this.turnOpen = true; this.turnFailed = false;
   }
+  recordConsultation(rec: ConsultationRecord): void { this.consultations.push(rec); }
+  getConsultations(): ConsultationRecord[] { return [...this.consultations]; }
   markTurnFailed(): void { this.turnFailed = true; this.inFlightTool = null; }
   completeTurn(): void { this.turnOpen = false; this.turnFailed = false; this.inFlightTool = null; }
   checkToolCallAllowed(

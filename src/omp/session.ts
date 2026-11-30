@@ -7,8 +7,9 @@ import { cancelJobsByIds } from "../jobs/runner.ts";
 import { parseSupervisorDecision, renderSupervisorPrompt, runWithSessionSupervisor, type SessionSupervisorControl, type SupervisorInspector } from "../jobs/supervisor.ts";
 import { formatRuntimeVisionHint } from "../roles/conditioning.ts";
 import {
-  type ActiveTurnBindings, createConsultationBridge, FlowSessionPool, formatActiveConsultationPulse,
-  formatResolvedModelLabel, isRetryableHostError, startStallWatchdog, type WarmSessionHandle,
+  type ActiveTurnBindings, captureConsultationSourceArtifacts, createConsultationBridge, FlowSessionPool,
+  formatActiveConsultationPulse, formatResolvedModelLabel, isRetryableHostError, isSupervisorSteerSubscribeEvent,
+  startStallWatchdog, type WarmSessionHandle,
 } from "./session-pool.ts";
 import { buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
 
@@ -152,15 +153,11 @@ export function createOmpRoleSessionRunner(
       childTracker.beginTurn(stepCtx.cwd, false);
       const baselineSnap = stepCtx.beforeSnapshot ?? childTracker.getBaselineSnapshot(stepCtx.cwd);
       const baselineConfigSnap = stepCtx.beforeConfigSnapshot ?? childTracker.getBaselineConfigSnapshot(stepCtx.cwd);
-      const stageId = stepCtx.stageId ?? `${stepCtx.role.id}-${Date.now()}`;
-      const pool = stepCtx.sessionPool instanceof FlowSessionPool ? stepCtx.sessionPool : null;
+      const stageId = stepCtx.stageId ?? `${stepCtx.role.id}-${Date.now()}`, pool = stepCtx.sessionPool instanceof FlowSessionPool ? stepCtx.sessionPool : null;
       const nodeKeyId = stepCtx.sessionSlotId ?? stepCtx.nodeId ?? stepCtx.role.id;
       const warmHandle = stepCtx.reuseSession && pool && stepCtx.flowId ? pool.getWarm(stepCtx.flowId, nodeKeyId) : null;
       let childSession: any = null, stalledInfo: { idleSec: number } | null = null;
-      const watchdog = startStallWatchdog({
-        timeoutMs: stepCtx.stallTimeoutMs,
-        onStall: (idleSec) => { stalledInfo = { idleSec }; void triggerSessionAbort(true); },
-      });
+      const watchdog = startStallWatchdog({ timeoutMs: stepCtx.stallTimeoutMs, onStall: (idleSec) => { stalledInfo = { idleSec }; void triggerSessionAbort(true); } });
       const bindings: ActiveTurnBindings = {
         stepCtx, childTracker, baselineSnap, baselineConfigSnap, stageId, turnStartMessageIndex: 0,
         stageStartedJobIds: new Set<string>(), submittedEnvelope: null, boundaryViolations: [], touchActivity: () => watchdog.touch(),
@@ -168,17 +165,12 @@ export function createOmpRoleSessionRunner(
       };
       const turnRef = warmHandle ? warmHandle.turnRef : { current: bindings };
       if (warmHandle) warmHandle.turnRef.current = bindings;
-
       const collectObservedCalls = (): ObservedToolCall[] => {
         const cur = turnRef.current, calls = new Map<string, ObservedToolCall>();
         for (const call of cur.childTracker.getObservedCalls()) calls.set(call.toolCallId, call);
-        const allMessages: any[] = Array.isArray(childSession?.messages) ? childSession.messages : [];
-        const messages = allMessages.slice(cur.turnStartMessageIndex);
+        const messages: any[] = (Array.isArray(childSession?.messages) ? childSession.messages : []).slice(cur.turnStartMessageIndex);
         const argsByCallId = new Map<string, unknown>();
-        for (const m of messages) {
-          if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
-          for (const part of m.content) if (part?.type === "toolCall" && typeof part.id === "string") argsByCallId.set(part.id, part.arguments ?? part.input ?? part.args);
-        }
+        for (const m of messages) if (m?.role === "assistant" && Array.isArray(m.content)) for (const part of m.content) if (part?.type === "toolCall" && typeof part.id === "string") argsByCallId.set(part.id, part.arguments ?? part.input ?? part.args);
         const fallbackTracker = new TurnTracker();
         for (const m of messages) {
           if (m?.role !== "toolResult" || typeof m.toolCallId !== "string" || calls.has(m.toolCallId)) continue;
@@ -224,8 +216,10 @@ export function createOmpRoleSessionRunner(
               reworkCategory: parseReworkCategoryParam(params.reworkCategory),
               observedUsage: extractSessionUsage(childSession), isConsultation: Boolean(consultRole),
               visionCapable: cur.visionCapable, hasVisionConsultant, consultations: cur.consultations,
+              nodeId: cur.stepCtx.nodeId, nodeAcceptance: cur.stepCtx.nodeAcceptance,
             });
             if (consultRole) {
+              const sourceArtifacts = captureConsultationSourceArtifacts(cur.stepCtx.cwd, envelope.artifacts);
               const bridge = createConsultationBridge(cur, consultRole.id, cur.stepCtx.signal);
               try {
                 const delegated = await executeRoleStep({
@@ -234,8 +228,14 @@ export function createOmpRoleSessionRunner(
                   flowId: cur.stepCtx.flowId, observer: bridge.observer, supervisor: cur.stepCtx.supervisor, signal: bridge.signal,
                   runner: createOmpRoleSessionRunner(pi, hostCtx, settings, roles, consultationDepth + 1, isProjectTrusted),
                 });
+                const inspectedFiles = bridge.getInspectedFiles();
                 const inspectedPaths = [...new Set([...bridge.getInspectedPaths(), ...(delegated.ok ? delegated.envelope.artifacts.map((a) => a.path) : [])])].sort();
-                const rec: ConsultationRecord = { targetRole: consultRole.id, ...(delegated.ok ? { handoffId: delegated.envelope.id } : {}), verdict: delegated.ok ? delegated.envelope.verdict : delegated.status, inspectedPaths, returnedAt: new Date().toISOString() };
+                const rec: ConsultationRecord = {
+                  targetRole: consultRole.id, ...(delegated.ok ? { handoffId: delegated.envelope.id } : {}),
+                  verdict: delegated.ok ? delegated.envelope.verdict : delegated.status, inspectedPaths,
+                  ...(inspectedFiles.length > 0 ? { inspectedFiles } : {}),
+                  ...(sourceArtifacts.length > 0 ? { sourceArtifacts } : {}), returnedAt: new Date().toISOString(),
+                };
                 cur.consultations.push(rec);
                 if (cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
                   try { cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: consultRole.id, target: cur.stepCtx.role.id, text: `Consultation @${consultRole.id} -> ${rec.verdict}${inspectedPaths.length ? ` (${inspectedPaths.slice(0, 6).join(", ")})` : ""}` }); } catch {}
@@ -305,11 +305,13 @@ export function createOmpRoleSessionRunner(
         stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
       } else {
         const extraStageTools = buildStageCompanionTools(pi, stepCtx, settings ?? DEFAULT_ENHANCE_SETTINGS, (jobId) => turnRef.current.stageStartedJobIds.add(jobId), {
-          getStepCtx: () => turnRef.current.stepCtx,
+          getStepCtx: () => turnRef.current.stepCtx, isConsultationStage: consultationDepth > 0,
           onSelfMandateUpdated: (m) => { turnRef.current.stepCtx.mandate = m; turnRef.current.stepCtx.observer?.onStageMandateSynced?.(turnRef.current.stageId, m); },
+          onLocalChecklistUpdated: (cl) => { turnRef.current.localChecklist = cl; },
         });
-        const vHint = !stepCtx.conditioningPrompt.includes("\nRuntimeVision: ") ? formatRuntimeVisionHint(bindings.visionCapable, stepCtx.role.id) : null;
-        const sysPrompt = vHint ? stepCtx.conditioningPrompt.replace("\nStance:\n", `\n${vHint}\nStance:\n`) : stepCtx.conditioningPrompt;
+        const baseCond = consultationDepth > 0 ? stepCtx.conditioningPrompt.replace(/^Acceptance-Draft rule:[^\n]*\n?/m, "") : stepCtx.conditioningPrompt;
+        const vHint = !baseCond.includes("\nRuntimeVision: ") ? formatRuntimeVisionHint(bindings.visionCapable, stepCtx.role.id) : null;
+        const sysPrompt = vHint ? baseCond.replace("\nStance:\n", `\n${vHint}\nStance:\n`) : baseCond;
         stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
         const inMemorySession = pi?.pi?.SessionManager?.inMemory?.(stepCtx.cwd);
         const stageAgentId = `enhance-stage-${stageId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
@@ -332,7 +334,12 @@ export function createOmpRoleSessionRunner(
       }
       bindings.turnStartMessageIndex = Array.isArray(childSession?.messages) ? childSession.messages.length : 0;
 
-      const unsubActivity = typeof childSession?.subscribe === "function" ? childSession.subscribe(() => watchdog.touch()) : null;
+      let suppressSteerUntilMs = 0, sessionStreamEvents = 0;
+      const unsubActivity = typeof childSession?.subscribe === "function" ? childSession.subscribe((ev?: any) => {
+        if (Date.now() < suppressSteerUntilMs || isSupervisorSteerSubscribeEvent(ev)) return;
+        sessionStreamEvents += 1; watchdog.touch();
+        turnRef.current.stepCtx.observer?.onSessionActivity?.(turnRef.current.stageId, typeof ev?.type === "string" ? ev.type : "streaming");
+      }) : null;
       const triggerSessionAbort = async (isStall = false): Promise<void> => {
         if (!isStall) cancelledByUser = true;
         if (abortSent) return;
@@ -349,7 +356,7 @@ export function createOmpRoleSessionRunner(
         stepCtx.observer?.bindControls?.({
           steer: async (msg: string) => { watchdog.touch(); await childSession.steer?.(`[User interjection in Flow room]: ${msg}`); },
           abort: async () => { await triggerSessionAbort(false); },
-          preemptForRevision: async () => { if (!turnRef.current.submittedEnvelope) { preemptedForRevision = true; abortSent = true; await childSession?.abort?.(); } },
+          preemptForRevision: async () => { if (!turnRef.current.submittedEnvelope) { preemptedForRevision = true; abortSent = true; turnRef.current.activeConsultation?.abortController.abort(); await childSession?.abort?.(); } },
         }, stageId);
         await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, stageId, phase: "mid_stage" });
 
@@ -408,7 +415,7 @@ export function createOmpRoleSessionRunner(
             void stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, stageId, phase: "mid_stage" });
             const calls = collectObservedCalls(), handoffErrs = calls.filter((c) => c.toolName === "enhance_handoff" && c.isError).length;
             return {
-              calls: calls.length, activeTool: turnRef.current.childTracker.getActiveTool(),
+              calls: calls.length, streamEvents: sessionStreamEvents, activeTool: turnRef.current.childTracker.getActiveTool(),
               activeConsultation: formatActiveConsultationPulse(turnRef.current.activeConsultation),
               summary: calls.slice(-3).map((c) => `${c.toolName}${c.isError ? (c.toolName === "enhance_handoff" && handoffErrs < 3 ? ":validation_retry" : ":error") : ""}`).join(", "),
               roleId: stepCtx.role.id, readOnly: isRoleReadOnly(stepCtx.role), allowedTools, activeAsyncJobs: countActiveAsyncJobs(childSession, hostCtx),
@@ -417,6 +424,7 @@ export function createOmpRoleSessionRunner(
           onSteer: async (message) => {
             const framed = message.startsWith("[Supervisor]:") ? message : `[Supervisor]: ${message}`;
             stepCtx.observer?.onSupervisorNote?.(stageId, `↺ steer: ${message}`);
+            suppressSteerUntilMs = Date.now() + 30;
             await childSession.steer?.(framed);
           },
           onAbort: async () => { supervisorAborted = true; abortSent = true; turnRef.current.activeConsultation?.abortController.abort(); stepCtx.observer?.onSupervisorNote?.(stageId, "✕ aborted by supervisor"); await childSession.abort?.(); },

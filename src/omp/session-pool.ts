@@ -1,7 +1,11 @@
-import type { SnapshotEntry } from "../core/fs.ts";
+import path from "node:path";
+import { hashFileExactSync, type SnapshotEntry } from "../core/fs.ts";
 import type { TurnTracker } from "../core/policy.ts";
 import { resolveModelSpec } from "../core/settings.ts";
-import type { ConsultationRecord, HandoffEnvelope, SupervisorActiveConsultation } from "../core/types.ts";
+import type {
+  ArtifactRecord, ConsultationRecord, HandoffEnvelope, InspectedArtifactRef, SupervisorActiveConsultation,
+} from "../core/types.ts";
+import { VISUAL_ARTIFACT_EXT_RE } from "../flow/media-check.ts";
 import type { FlowObserver, RoleSessionPoolLike, RoleStepContext } from "../flow/orchestrator.ts";
 
 export interface ActiveConsultationState {
@@ -9,6 +13,7 @@ export interface ActiveConsultationState {
   startedMs: number;
   lastProgressMs: number;
   childCalls: number;
+  childEvents: number;
   lastChildActivity?: string;
   abortController: AbortController;
 }
@@ -27,6 +32,7 @@ export interface ActiveTurnBindings {
   activeConsultation: ActiveConsultationState | null;
   consultations: ConsultationRecord[];
   visionCapable: boolean | null;
+  localChecklist?: { acceptance: string[]; constraints: string[] } | null;
 }
 
 export interface WarmSessionHandle {
@@ -42,6 +48,24 @@ export interface WarmSessionHandle {
   disposed: boolean;
 }
 
+export function isSupervisorSteerSubscribeEvent(ev: any): boolean {
+  if (!ev || typeof ev !== "object") return false;
+  if (ev.type === "supervisor_steer" || ev.source === "supervisor") return true;
+  const msg = ev.message ?? ev;
+  const text = typeof msg?.content === "string" ? msg.content : (typeof msg?.text === "string" ? msg.text : "");
+  return text.startsWith("[Supervisor]:");
+}
+
+export function captureConsultationSourceArtifacts(cwd: string, artifacts: readonly ArtifactRecord[]): InspectedArtifactRef[] {
+  const byKey = new Map<string, InspectedArtifactRef>();
+  for (const a of artifacts) {
+    if (a.role === "inspected" || !VISUAL_ARTIFACT_EXT_RE.test(a.path)) continue;
+    const h = hashFileExactSync(path.resolve(cwd, a.path));
+    if (h) byKey.set(`${a.path}\0${h.sha256}`, { path: a.path, sha256: h.sha256 });
+  }
+  return [...byKey.values()].sort((a, b) => a.path.localeCompare(b.path));
+}
+
 export function formatActiveConsultationPulse(
   c: ActiveConsultationState | null, now = Date.now(),
 ): SupervisorActiveConsultation | null {
@@ -51,16 +75,40 @@ export function formatActiveConsultationPulse(
     elapsedSec: Math.max(0, Math.round((now - c.startedMs) / 100) / 10),
     childIdleSec: Math.max(0, Math.round((now - c.lastProgressMs) / 100) / 10),
     childCalls: c.childCalls,
+    ...(c.childEvents > 0 ? { childEvents: c.childEvents } : {}),
     ...(c.lastChildActivity ? { lastChildActivity: c.lastChildActivity } : {}),
   };
 }
 
-export function createConsultationBridge(cur: ActiveTurnBindings, targetRole: string, parentSignal?: AbortSignal): {
-  observer: FlowObserver; signal: AbortSignal; getInspectedPaths: () => string[]; finish: () => void;
+export function createForegroundConsultationObserver(cwd: string): {
+  observer: FlowObserver; getInspectedPaths: () => string[]; getInspectedFiles: () => InspectedArtifactRef[];
 } {
-  const ctrl = new AbortController(), now = Date.now(), inspected = new Set<string>();
+  const inspected = new Set<string>(), files = new Map<string, InspectedArtifactRef>();
+  return {
+    observer: {
+      onToolEnd: (_sid, call) => {
+        if (call.isError || call.toolName !== "read") return;
+        for (const p of call.touchedPaths ?? []) {
+          if (!p) continue;
+          inspected.add(p);
+          const h = hashFileExactSync(path.resolve(cwd, p));
+          if (h) files.set(`${p}\0${h.sha256}`, { path: p, sha256: h.sha256 });
+        }
+      },
+    },
+    getInspectedPaths: () => [...inspected].sort(),
+    getInspectedFiles: () => [...files.values()].sort((a, b) => a.path.localeCompare(b.path)),
+  };
+}
+
+export function createConsultationBridge(cur: ActiveTurnBindings, targetRole: string, parentSignal?: AbortSignal): {
+  observer: FlowObserver; signal: AbortSignal; getInspectedPaths: () => string[];
+  getInspectedFiles: () => InspectedArtifactRef[]; finish: () => void;
+} {
+  const ctrl = new AbortController(), now = Date.now();
+  const inspected = new Set<string>(), inspectedFiles = new Map<string, InspectedArtifactRef>();
   const state: ActiveConsultationState = {
-    targetRole, startedMs: now, lastProgressMs: now, childCalls: 0, lastChildActivity: "starting", abortController: ctrl,
+    targetRole, startedMs: now, lastProgressMs: now, childCalls: 0, childEvents: 0, lastChildActivity: "starting", abortController: ctrl,
   };
   cur.activeConsultation = state;
   const onParentAbort = () => ctrl.abort();
@@ -68,10 +116,11 @@ export function createConsultationBridge(cur: ActiveTurnBindings, targetRole: st
     if (parentSignal.aborted) ctrl.abort();
     else parentSignal.addEventListener("abort", onParentAbort, { once: true });
   }
-  const base = cur.stepCtx.observer;
-  const markProgress = (activity?: string, incCalls = false): void => {
+  const base = cur.stepCtx.observer, cwd = cur.stepCtx.cwd;
+  const markProgress = (activity?: string, incCalls = false, incEvents = false): void => {
     state.lastProgressMs = Date.now();
     if (incCalls) state.childCalls += 1;
+    if (incEvents) state.childEvents += 1;
     if (activity) state.lastChildActivity = activity;
     cur.touchActivity();
   };
@@ -83,8 +132,10 @@ export function createConsultationBridge(cur: ActiveTurnBindings, targetRole: st
     bindControls: base?.bindControls,
     onProgress: base?.onProgress,
     onMandateSynced: base?.onMandateSynced,
+    onStageMandateSynced: base?.onStageMandateSynced,
     onStageStart: (info) => { markProgress(`stage ${info.role.id} started`); base?.onStageStart?.(info); },
     onStageModelResolved: (sid, label) => { markProgress(`model ${label}`); base?.onStageModelResolved?.(sid, label); },
+    onSessionActivity: (sid, summary) => { markProgress(summary || "streaming", false, true); base?.onSessionActivity?.(sid, summary); },
     onToolStart: (sid, summary) => {
       markProgress(summary);
       base?.onToolStart?.(sid, summary);
@@ -92,15 +143,23 @@ export function createConsultationBridge(cur: ActiveTurnBindings, targetRole: st
     },
     onToolEnd: (sid, call) => {
       markProgress(call.summary ?? call.toolName, true);
-      for (const p of call.touchedPaths ?? []) if (p) inspected.add(p);
+      if (!call.isError && call.toolName === "read") {
+        for (const p of call.touchedPaths ?? []) {
+          if (!p) continue;
+          inspected.add(p);
+          const h = hashFileExactSync(path.resolve(cwd, p));
+          if (h) inspectedFiles.set(`${p}\0${h.sha256}`, { path: p, sha256: h.sha256 });
+        }
+      }
       base?.onToolEnd?.(sid, call);
     },
-    onSupervisorNote: (sid, note) => { markProgress(note); base?.onSupervisorNote?.(sid, note); },
+    onSupervisorNote: (sid, note) => { base?.onSupervisorNote?.(sid, note); },
     onStageEnd: (sid, info) => { markProgress(`stage ${info.status}`); base?.onStageEnd?.(sid, info); },
   };
   return {
     observer, signal: ctrl.signal,
     getInspectedPaths: () => [...inspected].sort(),
+    getInspectedFiles: () => [...inspectedFiles.values()].sort((a, b) => a.path.localeCompare(b.path)),
     finish: () => {
       if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
       if (cur.activeConsultation === state) cur.activeConsultation = null;

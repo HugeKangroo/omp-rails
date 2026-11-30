@@ -14,6 +14,7 @@ import {
   resolveLinearContractTargetIndex, verifyFinalFlowContracts, waitForPendingInputAdjudication,
 } from "./board.ts";
 import { evaluateRoleBoundaryViolations } from "./handoff.ts";
+import { backupProtectedMediaBaselines } from "./media-check.ts";
 import type { ActiveStageControls, FlowObserver } from "./state.ts";
 
 export type { ActiveStageControls, FlowObserver } from "./state.ts";
@@ -47,7 +48,7 @@ export interface RoleStepContext {
   beforeConfigSnapshot?: ReadonlyMap<string, SnapshotEntry>;
   reuseSession?: boolean; keepSessionWarm?: boolean;
   modelOverride?: string; repairFeedback?: string; replyText?: string;
-  nodeBrief?: string; boardContext?: string; stallTimeoutMs?: number;
+  nodeBrief?: string; nodeAcceptance?: readonly string[]; boardContext?: string; stallTimeoutMs?: number;
   sessionPool?: RoleSessionPoolLike;
 }
 export interface RoleTurnOutcome {
@@ -74,7 +75,7 @@ export interface ExecuteRoleStepInput {
   observer?: FlowObserver; supervisor?: RoleSupervisorConfig; signal?: AbortSignal;
   reuseSession?: boolean; keepSessionWarm?: boolean;
   modelOverride?: string; repairFeedback?: string; replyText?: string;
-  nodeBrief?: string; boardContext?: string; stallTimeoutMs?: number;
+  nodeBrief?: string; nodeAcceptance?: readonly string[]; boardContext?: string; stallTimeoutMs?: number;
   sessionPool?: RoleSessionPoolLike;
 }
 export type ExecuteRoleStepResult =
@@ -133,6 +134,7 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
   }
   const stageId = input.stageId ?? `${input.role.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const before = snapshotWorkspace(input.cwd), beforeIntegrity = snapshotConfigIntegrity(input.cwd);
+  backupProtectedMediaBaselines(input.cwd, [input.mandate.goal, ...input.mandate.constraints, ...input.mandate.acceptance, ...(input.nodeAcceptance ?? [])].join("\n"), before);
   await input.observer?.drainPendingSteers?.({ roleId: input.role.id, stageId, phase: "pre_stage" });
   const epistemicItems = input.store.listEpistemicItems(input.mandate.id);
   const userSteers = input.userSteers ?? input.observer?.getUserSteers?.() ??
@@ -168,6 +170,7 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     ...(input.modelOverride ? { modelOverride: input.modelOverride } : {}),
     ...(input.repairFeedback ? { repairFeedback: input.repairFeedback } : {}),
     ...(input.replyText ? { replyText: input.replyText } : {}),
+    ...(input.nodeAcceptance?.length ? { nodeAcceptance: input.nodeAcceptance } : {}),
     ...(input.stallTimeoutMs ? { stallTimeoutMs: input.stallTimeoutMs } : {}),
     ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),
   });

@@ -24,7 +24,7 @@ export interface RunWithSessionSupervisorInput<T> {
   run: (control: SessionSupervisorControl) => Promise<T>;
   getPulse: () => {
     calls: number; summary: string; activeTool?: SupervisorActiveTool | null;
-    activeConsultation?: SupervisorActiveConsultation | null;
+    activeConsultation?: SupervisorActiveConsultation | null; streamEvents?: number;
     roleId?: string; readOnly?: boolean; allowedTools?: string[]; activeAsyncJobs?: number;
   };
   onSteer?: (message: string) => void | Promise<void>;
@@ -270,7 +270,7 @@ function formatSessionDeltaSummary(
 ): string {
   const asyncNote = activeAsyncJobs > 0 ? `${activeAsyncJobs} active async job(s)` : "";
   const consultNote = activeConsultation
-    ? `waiting on nested consultation @${activeConsultation.targetRole} (${activeConsultation.elapsedSec}s elapsed, ${activeConsultation.childCalls} child call(s), childIdle=${activeConsultation.childIdleSec}s${activeConsultation.lastChildActivity ? `, last=${activeConsultation.lastChildActivity}` : ""})`
+    ? `waiting on nested consultation @${activeConsultation.targetRole} (${activeConsultation.elapsedSec}s elapsed, ${activeConsultation.childCalls} child call(s)${activeConsultation.childEvents ? `, ${activeConsultation.childEvents} stream event(s)` : ""}, childIdle=${activeConsultation.childIdleSec}s${activeConsultation.lastChildActivity ? `, last=${activeConsultation.lastChildActivity}` : ""})`
     : "";
   const joinNotes = (base: string): string => [base, consultNote, asyncNote].filter(Boolean).join("; ");
   if (activeTool) {
@@ -295,7 +295,7 @@ export async function runWithSessionSupervisor<T>(
   const maxIntervalMs = input.maxIntervalMs ?? MAX_MS, startedMs = Date.now();
   const decisions: SupervisorDecision[] = [], priorDecisions: SupervisorPriorDecision[] = [];
   let aborted: SupervisorDecision | null = null, isSettled = false;
-  let checks = 0, consecutiveErrors = 0, lastCalls = 0, lastConsultCalls = 0, lastConsultRole: string | null = null, lastActivityMs = startedMs, nextWaitMs = Math.max(0, initialDelayMs);
+  let checks = 0, consecutiveErrors = 0, lastCalls = 0, lastStreamEvents = 0, lastConsultProgress = 0, lastConsultRole: string | null = null, lastActivityMs = startedMs, nextWaitMs = Math.max(0, initialDelayMs);
 
   const control: SessionSupervisorControl = { get aborted() { return aborted !== null; }, get decisions() { return decisions; } };
   const settled: Promise<Settled<T>> = Promise.resolve().then(() => input.run(control)).then(
@@ -327,16 +327,20 @@ export async function runWithSessionSupervisor<T>(
 
     const snapshot = input.getPulse(), now = Date.now(), previousCalls = lastCalls;
     const parentDelta = Math.max(0, snapshot.calls - lastCalls), activeTool = snapshot.activeTool ?? null;
+    const streamNow = typeof snapshot.streamEvents === "number" && Number.isFinite(snapshot.streamEvents) ? Math.max(0, Math.floor(snapshot.streamEvents)) : 0;
+    const streamDelta = Math.max(0, streamNow - lastStreamEvents);
+    lastStreamEvents = streamNow;
     const activeConsultation = snapshot.activeConsultation ?? null;
-    const sameConsult = Boolean(activeConsultation && lastConsultRole === activeConsultation.targetRole && activeConsultation.childCalls >= lastConsultCalls);
-    const consultDelta = activeConsultation ? Math.max(0, activeConsultation.childCalls - (sameConsult ? lastConsultCalls : 0)) : 0;
+    const consultProgress = activeConsultation ? activeConsultation.childCalls + (activeConsultation.childEvents ?? 0) : 0;
+    const sameConsult = Boolean(activeConsultation && lastConsultRole === activeConsultation.targetRole && consultProgress >= lastConsultProgress);
+    const consultDelta = activeConsultation ? Math.max(0, consultProgress - (sameConsult ? lastConsultProgress : 0)) : 0;
     lastConsultRole = activeConsultation?.targetRole ?? null;
-    lastConsultCalls = activeConsultation?.childCalls ?? 0;
-    const delta = parentDelta + consultDelta;
+    lastConsultProgress = consultProgress;
+    const delta = parentDelta + streamDelta + consultDelta;
     const activeAsyncJobs = typeof snapshot.activeAsyncJobs === "number" && Number.isFinite(snapshot.activeAsyncJobs)
       ? Math.max(0, Math.floor(snapshot.activeAsyncJobs)) : undefined;
     const hasAsyncJobs = (activeAsyncJobs ?? 0) > 0;
-    if (parentDelta > 0 || consultDelta > 0 || activeTool || hasAsyncJobs) lastActivityMs = now;
+    if (parentDelta > 0 || streamDelta > 0 || consultDelta > 0 || activeTool || hasAsyncJobs) lastActivityMs = now;
     lastCalls = snapshot.calls; checks += 1;
     const idleSec = activeConsultation
       ? activeConsultation.childIdleSec

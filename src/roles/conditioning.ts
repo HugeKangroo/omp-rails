@@ -41,7 +41,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     `Permissions: ${permissions.capabilities ? `capabilities=${permissions.capabilities.join(", ") || "(none)"}; ` : ""}tools=${permissions.tools?.join(", ") || (permissions.tools ? "(none)" : (permissions.capabilities ? "(by-capability)" : "(unrestricted)"))}${permissions.denyTools?.length ? `; deny=${permissions.denyTools.join(", ")}` : ""}; writable=${permissions.writable?.join(", ") || (permissions.writable ? "(none)" : "(unrestricted)")}; protected=${permissions.protected?.join(", ") || "(none)"}${permissions.dispatch ? "; dispatch=true" : ""}${permissions.mcp ? "; mcp=true" : ""}`,
     `Exit: require_tool_evidence=${role.exit.requireToolEvidence}`,
     ...(!canRoleDispatch(role) ? ["VerificationScope rule: Put ONLY unsatisfied mandate-required acceptance checks or missing prerequisites blocking required checks in verificationScope.unchecked / environmentGaps; put unrequested FYI notes in openRisks. Prompt/spec text is NEVER proof — verify actual measured outputs/files."] : []),
-    ...(!canRoleDispatch(role) && mandate && mandate.acceptance.length === 0 ? ['Acceptance-Draft rule: Mandate acceptance is currently empty. Before your first file edit or render, call enhance_mandate(action="set", acceptance=[...], constraints=[...]) once to persist concrete, measurable acceptance criteria (file paths, media/spec targets, visual/check gates) so final-disk verification enforces them.'] : []),
+    ...(!canRoleDispatch(role) && role.id !== "vision" && mandate && mandate.acceptance.length === 0 && !(mandate.stageDraft?.baseRev === mandate.rev && mandate.stageDraft.acceptance.length > 0) ? ['Acceptance-Draft rule: Mandate acceptance is currently empty. Before your first file edit or render, call enhance_mandate(action="set", acceptance=[...], constraints=[...]) once to persist concrete, measurable stage-draft acceptance criteria (file paths, media/spec targets, visual/check gates) without modifying the user goal.'] : []),
     ...(role.exit.requiredChecks?.length ? bullets("Required checks (must run and pass before verdict=ready):", role.exit.requiredChecks) : []),
     ...bullets("Exit criteria:", role.exit.criteria),
   ];
@@ -104,10 +104,13 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
   );
 
   if (mandate) {
+    const activeDraft = mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
     lines.push(
       `Goal: ${sanitizeConditioningText(mandate.goal)}`,
       ...bullets("Constraints:", mandate.constraints),
       ...bullets("Acceptance:", mandate.acceptance),
+      ...(activeDraft?.constraints.length ? bullets("Stage-Draft Constraints (additive):", activeDraft.constraints) : []),
+      ...(activeDraft?.acceptance.length ? bullets("Stage-Draft Acceptance (additive):", activeDraft.acceptance) : []),
     );
   } else {
     lines.push("(none)");

@@ -195,7 +195,32 @@ function tryExtractJsonObjects(raw: string): unknown[] {
 const ACCEPTANCE_FILE_TOKEN_RE = /(?:^|[\s`"'(\[（【：:,，])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,7})(?=$|[\s`"'.,;:!?)\]）】。，；！？])/g;
 const NON_FILE_EXTS = new Set(["com", "org", "net", "io", "dev", "ai", "edu", "gov", "eg", "ie", "vs", "etc"]);
 const NEGATED_ACCEPTANCE_CTX_RE = /(?:\b(?:no|not|without|remove|removed|delete|deleted|drop|dropped|exclude|excluded|omit|omitted|obsolete|cancel|cancelled|avoid|never|forbid|forbidden|absent|missing)\b|不要|不得|不存在|不保留|不生成|不交付|不产|不再|删除|移除|去掉|取消|作废|排除|不应|未生成|未交付|未落盘|没有|不含|未含|已删|禁止|无需)/i;
+const COMMAND_RUNNER_PREFIX_RE = /\b(?:python3?|bun|node|bash|sh|zsh|pytest|vitest|npx|uv\s+run)\s+$/i;
 const ACCEPTANCE_CLAUSE_SPLIT_RE = /[;；。！？!?\n]+|(?:\s*[,，]\s*)(?=(?:do\s+not|don['’]?t|no\b|not\b|without\b|never\b|avoid\b|不要|不得|不再|不保留|不生成|不交付|无需|禁止|删除|移除))/i;
+
+export function getEffectiveMandateAcceptance(
+  mandate: Mandate, opts?: { nodeId?: string; nodeAcceptance?: readonly string[]; includeUserGlobal?: boolean; includeAllDrafts?: boolean },
+): string[] {
+  const out: string[] = [];
+  if (opts?.includeUserGlobal !== false) out.push(...mandate.acceptance);
+  if (opts?.nodeAcceptance?.length) out.push(...opts.nodeAcceptance);
+  const draft = mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
+  if (draft) {
+    if (opts?.includeAllDrafts !== false || !opts?.nodeId) out.push(...draft.acceptance);
+    else if (draft.entries?.[opts.nodeId]) out.push(...draft.entries[opts.nodeId]!.acceptance);
+  }
+  return [...new Set(out.map((s) => s.trim()).filter(Boolean))];
+}
+
+export function getEffectiveMandateConstraints(mandate: Mandate, opts?: { nodeId?: string; includeAllDrafts?: boolean }): string[] {
+  const out = [...mandate.constraints];
+  const draft = mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
+  if (draft) {
+    if (opts?.includeAllDrafts !== false || !opts?.nodeId) out.push(...draft.constraints);
+    else if (draft.entries?.[opts.nodeId]) out.push(...draft.entries[opts.nodeId]!.constraints);
+  }
+  return [...new Set(out.map((s) => s.trim()).filter(Boolean))];
+}
 
 export function extractAcceptanceFileRefs(acceptance: readonly string[]): {
   required: Array<{ path: string; clause: string; criterion: string }>;
@@ -214,6 +239,7 @@ export function extractAcceptanceFileRefs(acceptance: readonly string[]): {
         if (NON_FILE_EXTS.has(token.slice(token.lastIndexOf(".") + 1).toLowerCase())) continue;
         const prefix = clause.slice(Math.max(0, idx - 32), idx);
         const suffix = clause.slice(idx + m[1]!.length, idx + m[1]!.length + 18);
+        if (COMMAND_RUNNER_PREFIX_RE.test(prefix)) continue;
         const key = token.toLowerCase();
         if (NEGATED_ACCEPTANCE_CTX_RE.test(prefix) || NEGATED_ACCEPTANCE_CTX_RE.test(suffix)) { negSet.add(token); continue; }
         if (!reqSeen.has(key)) { reqSeen.add(key); required.push({ path: token, clause, criterion }); }
@@ -279,23 +305,26 @@ function verifyPpmDeliverableContent(absPath: string, relPath: string, clause: s
 }
 
 export function verifyAcceptanceDeliverables(input: {
-  cwd?: string;
-  mandate: Mandate;
-  afterPaths: readonly string[];
-  artifacts: readonly ArtifactRecord[];
-  observedCalls: readonly ObservedToolCall[];
-  verifiedFacts: readonly VerifiedFact[];
-  scope?: VerificationScope;
-  finalDiskCheck?: boolean;
+  cwd?: string; mandate: Mandate; afterPaths: readonly string[]; artifacts: readonly ArtifactRecord[];
+  observedCalls: readonly ObservedToolCall[]; verifiedFacts: readonly VerifiedFact[];
+  scope?: VerificationScope; finalDiskCheck?: boolean;
+  nodeId?: string; nodeAcceptance?: readonly string[]; readOnly?: boolean; includeUserGlobal?: boolean;
 }): void {
-  if (input.mandate.acceptance.length === 0) return;
-  const { required: requiredFiles } = extractAcceptanceFileRefs(input.mandate.acceptance);
+  const effectiveCriteria = getEffectiveMandateAcceptance(input.mandate, {
+    nodeId: input.nodeId, nodeAcceptance: input.nodeAcceptance,
+    includeUserGlobal: input.includeUserGlobal ?? (input.finalDiskCheck === true || !input.nodeId || input.mandate.rev > 1),
+    includeAllDrafts: input.finalDiskCheck === true || !input.nodeId,
+  });
+  if (effectiveCriteria.length === 0) return;
+  const { required: requiredFiles } = extractAcceptanceFileRefs(effectiveCriteria);
   if (requiredFiles.length === 0) return;
   const afterSet = new Set(input.afterPaths);
   const touchedSet = new Set<string>([
     ...input.artifacts.map((a) => a.path),
     ...input.observedCalls.flatMap((c) => c.touchedPaths ?? []).map((p) => p.replace(/^\.\//, "")),
   ]);
+  const strictDraftOrNode = Boolean((input.nodeAcceptance?.length ?? 0) > 0 || (input.mandate.stageDraft?.baseRev === input.mandate.rev && input.mandate.stageDraft.acceptance.length > 0));
+  const enforceMissing = input.finalDiskCheck === true || input.mandate.rev > 1 || (!input.readOnly && (strictDraftOrNode || input.mandate.acceptance.length > 0));
   for (const req of requiredFiles) {
     const isRelPath = req.path.includes("/");
     const matched = afterSet.has(req.path) ? req.path : (!isRelPath ? input.afterPaths.find((p) => p.endsWith(`/${req.path}`)) : undefined);
@@ -305,15 +334,12 @@ export function verifyAcceptanceDeliverables(input: {
       if (hit.toLowerCase().endsWith(".ppm")) verifyPpmDeliverableContent(abs, hit, req.clause, req.criterion);
       else if (MEDIA_DELIVERABLE_EXT_RE.test(hit)) verifyMediaDeliverableSpec(abs, hit, req.clause, req.criterion, input.scope);
     };
-    if (input.mandate.rev <= 1) {
-      if (matched) checkContent(matched);
-      continue;
-    }
+    if (!enforceMissing) { if (matched) checkContent(matched); continue; }
     if (!matched) {
       if (isMissingKeyDisclosed(req.path, input.scope)) continue;
       throw new Error(`Missing required deliverable "${req.path}" for mandate rev ${input.mandate.rev} acceptance ("${req.criterion}"). Create and verify "${req.path}" or explicitly disclose the gap in verificationScope.`);
     }
-    if (!input.finalDiskCheck) {
+    if (!input.finalDiskCheck && input.mandate.rev > 1) {
       const wasTouched = touchedSet.has(matched) || touchedSet.has(req.path) || input.verifiedFacts.some((f) => f.evidenceRef.includes(matched) || f.evidenceRef.includes(req.path));
       if (!wasTouched && !isMissingKeyDisclosed(req.path, input.scope)) {
         throw new Error(`Unverified deliverable "${matched}" for mandate rev ${input.mandate.rev} acceptance ("${req.criterion}"): deliverable was not written or verified during this revision.`);
@@ -325,30 +351,19 @@ export function verifyAcceptanceDeliverables(input: {
 
 function collectOpenDisclosureTexts(scope?: VerificationScope): string[] {
   if (!scope) return [];
-  return [
-    ...(scope.unchecked ?? []),
-    ...(scope.environmentGaps ?? []),
-    ...(scope.checks ?? []).filter((c) => c.status !== "passed").flatMap((c) => [c.id, c.label ?? "", c.artifactPath ?? "", c.detail ?? ""]),
-  ].map((s) => s.trim()).filter(Boolean);
+  return [...(scope.unchecked ?? []), ...(scope.environmentGaps ?? []), ...(scope.checks ?? []).filter((c) => c.status !== "passed").flatMap((c) => [c.id, c.label ?? "", c.artifactPath ?? "", c.detail ?? ""])].map((s) => s.trim()).filter(Boolean);
 }
-
 const GAP_STOP_TOKENS = new Set(["status", "value", "true", "false", "item", "items", "count", "total", "checked", "expected", "actual", "result", "state"]);
-
 function isSingleEvidenceGapDisclosed(filePath: string | undefined, gap: string, scope?: VerificationScope): boolean {
   const openTexts = collectOpenDisclosureTexts(scope);
   if (openTexts.length === 0) return false;
-  if (filePath) {
-    const base = path.basename(filePath);
-    if (openTexts.some((t) => t.toLowerCase().includes(filePath.toLowerCase()) || t.toLowerCase().includes(base.toLowerCase()))) return true;
-  }
+  if (filePath && openTexts.some((t) => t.toLowerCase().includes(filePath.toLowerCase()) || t.toLowerCase().includes(path.basename(filePath).toLowerCase()))) return true;
   const ratio = /^([^=]+)=(\d+)\s*<\s*([^=]+)=(\d+)$/.exec(gap.trim());
   if (ratio) {
     const [, actField, actVal, expField, expVal] = ratio;
-    const ratioRe = new RegExp(`(?<!\\d)${actVal}\\s*\\/\\s*${expVal}(?!\\d)`);
-    if (openTexts.some((t) => ratioRe.test(t))) return true;
+    if (openTexts.some((t) => new RegExp(`(?<!\\d)${actVal}\\s*\\/\\s*${expVal}(?!\\d)`).test(t))) return true;
     const nounTokens = [...toSnakeKey(actField!).split("_"), ...toSnakeKey(expField!).split("_")].filter((t) => t.length >= 3 && !GAP_STOP_TOKENS.has(t));
-    if (nounTokens.length > 0 && openTexts.some((t) => nounTokens.some((tok) => new RegExp(`\\b${escapeRe(tok)}\\b`, "i").test(t)))) return true;
-    return false;
+    return nounTokens.length > 0 && openTexts.some((t) => nounTokens.some((tok) => new RegExp(`\\b${escapeRe(tok)}\\b`, "i").test(t)));
   }
   const arrMatch = /^([^=]+)=\[([^\]]+)\]$/.exec(gap.trim());
   if (arrMatch) {
@@ -362,18 +377,13 @@ function isSingleEvidenceGapDisclosed(filePath: string | undefined, gap: string,
       return openTexts.some((t) => /(?:cursor|page|more|truncat|partial|incomplete|分页|未完|截断|部分)/i.test(t));
     }
     const tokens = snakeField.split("_").filter((t) => t.length >= 3 && !GAP_STOP_TOKENS.has(t));
-    if (tokens.length > 0 && openTexts.some((t) => tokens.some((tok) => new RegExp(`\\b${escapeRe(tok)}\\b`, "i").test(t)))) return true;
+    return tokens.length > 0 && openTexts.some((t) => tokens.some((tok) => new RegExp(`\\b${escapeRe(tok)}\\b`, "i").test(t)));
   }
   return false;
 }
-
 export function verifyEvidenceGapConsistency(
-  cwd: string,
-  observedCalls: readonly ObservedToolCall[],
-  verifiedFacts: readonly VerifiedFact[],
-  summary: string,
-  scope?: VerificationScope,
-  contracts?: readonly EvidenceContractSpec[],
+  cwd: string, observedCalls: readonly ObservedToolCall[], verifiedFacts: readonly VerifiedFact[],
+  summary: string, scope?: VerificationScope, contracts?: readonly EvidenceContractSpec[],
 ): void {
   const hasContracts = Boolean(contracts && contracts.length > 0);
   if (hasContracts) {
@@ -382,11 +392,7 @@ export function verifyEvidenceGapConsistency(
       const parsed = readJsonAtPath(path.resolve(cwd, contract.filePath));
       if (parsed === undefined) continue;
       const gaps = detectStructuredEvidenceGaps(parsed, [contract]).filter((g) => !isSingleEvidenceGapDisclosed(contract.filePath, g, scope));
-      if (gaps.length > 0) {
-        throw new Error(
-          `Contradictory ready handoff: evidence contract "${contract.filePath}" reports incomplete/unverified state (${gaps.join("; ")}), yet ready handoff did not record the gap in verificationScope.checks / unchecked / environmentGaps.`,
-        );
-      }
+      if (gaps.length > 0) throw new Error(`Contradictory ready handoff: evidence contract "${contract.filePath}" reports incomplete/unverified state (${gaps.join("; ")}), yet ready handoff did not record the gap in verificationScope.checks / unchecked / environmentGaps.`);
     }
   }
   const claimTexts = [summary, ...verifiedFacts.map((f) => f.claim)];
@@ -398,19 +404,13 @@ export function verifyEvidenceGapConsistency(
     return filtered.length > 0 ? filtered : undefined;
   };
   const inspectRef = (ref: string): Array<{ filePath?: string; gap: string }> => {
-    const found: Array<{ filePath?: string; gap: string }> = [];
-    const seen = new Set<string>();
+    const found: Array<{ filePath?: string; gap: string }> = [], seen = new Set<string>();
     const add = (filePath: string | undefined, list: readonly string[]) => {
-      for (const gap of list) {
-        const k = `${filePath ?? ""}\0${gap}`;
-        if (!seen.has(k)) { seen.add(k); found.push({ filePath, gap }); }
-      }
+      for (const gap of list) { const k = `${filePath ?? ""}\0${gap}`; if (!seen.has(k)) { seen.add(k); found.push({ filePath, gap }); } }
     };
     const call = callById.get(ref);
     if (call) {
-      if (call.outputSnippet) {
-        for (const obj of tryExtractJsonObjects(call.outputSnippet)) add(undefined, detectStructuredEvidenceGaps(obj, matchContracts()));
-      }
+      if (call.outputSnippet) for (const obj of tryExtractJsonObjects(call.outputSnippet)) add(undefined, detectStructuredEvidenceGaps(obj, matchContracts()));
       for (const p of call.touchedPaths ?? []) {
         if (!p.toLowerCase().endsWith(".json")) continue;
         const parsed = readJsonAtPath(path.resolve(cwd, p));
@@ -427,10 +427,6 @@ export function verifyEvidenceGapConsistency(
   };
   for (const fact of verifiedFacts) {
     const undisclosed = inspectRef(fact.evidenceRef.trim()).filter((it) => !isSingleEvidenceGapDisclosed(it.filePath, it.gap, scope));
-    if (undisclosed.length > 0) {
-      throw new Error(
-        `Contradictory ready handoff: evidence "${fact.evidenceRef}" reports incomplete/unverified state (${undisclosed.map((u) => u.gap).join("; ")}), yet claim "${fact.claim}" asserts full completion without recording the gap in verificationScope.checks / unchecked / environmentGaps.`,
-      );
-    }
+    if (undisclosed.length > 0) throw new Error(`Contradictory ready handoff: evidence "${fact.evidenceRef}" reports incomplete/unverified state (${undisclosed.map((u) => u.gap).join("; ")}), yet claim "${fact.claim}" asserts full completion without recording the gap in verificationScope.checks / unchecked / environmentGaps.`);
   }
 }

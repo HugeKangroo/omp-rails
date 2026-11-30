@@ -169,6 +169,7 @@ export function buildStaleMandateNodeEvent(input: {
 export function verifyFinalFlowContracts(input: {
   cwd: string; mandate: Mandate | null; initialMandateRev?: number;
   roles: readonly RoleSpec[]; extraCoverage?: readonly ExpectedCoverageSpec[]; extraContracts?: readonly EvidenceContractSpec[];
+  extraAcceptance?: readonly string[];
   finalEnvelope: HandoffEnvelope | null; scopes?: readonly (VerificationScope | undefined)[];
 }): string | null {
   const m = input.mandate, revised = Boolean(m && m.rev > (input.initialMandateRev ?? 1));
@@ -188,14 +189,17 @@ export function verifyFinalFlowContracts(input: {
   const cons: EvidenceContractSpec[] = m?.evidenceContracts !== undefined && revised
     ? [...m.evidenceContracts]
     : [...(m?.evidenceContracts ?? []), ...(input.extraContracts ?? []), ...input.roles.flatMap((r) => r.exit.evidenceContracts ?? [])];
+  const nodeAcc = !revised ? (input.extraAcceptance ?? []) : [];
+  const hasDraftAcc = Boolean(m?.stageDraft?.baseRev === m?.rev && (m?.stageDraft?.acceptance.length ?? 0) > 0);
   try {
     if (covs.length > 0) verifyDeliverableCoverage(input.cwd, covs, mergedScope);
     if (cons.length > 0) verifyEvidenceGapConsistency(input.cwd, [], [], "", mergedScope, cons);
-    if (m && m.acceptance.length > 0 && (m.rev > 1 || m.acceptance.some((a) => /\.ppm\b/i.test(a)))) {
+    if (m && (m.acceptance.length > 0 || hasDraftAcc || nodeAcc.length > 0)) {
       const afterPaths = [...snapshotWorkspace(input.cwd).keys()];
       verifyAcceptanceDeliverables({
         cwd: input.cwd, mandate: m, afterPaths, artifacts: input.finalEnvelope?.artifacts ?? [],
-        observedCalls: [], verifiedFacts: input.finalEnvelope?.verifiedFacts ?? [], scope: mergedScope, finalDiskCheck: true,
+        observedCalls: [], verifiedFacts: input.finalEnvelope?.verifiedFacts ?? [], scope: mergedScope,
+        finalDiskCheck: true, nodeAcceptance: nodeAcc, includeUserGlobal: true,
       });
     }
     return null;
@@ -212,10 +216,13 @@ export function finalizeMandateOrBlockState(
   if (!guard.ok) return { ...state, status: "blocked", reason: guard.feedback };
   const roles = Object.values(state.roleSnapshots ?? {});
   const scopes = state.nodeOrder.map((id) => state.nodes[id]?.lastHandoff?.verificationScope).filter(Boolean);
+  const extraAcceptance = state.spec.nodes
+    .filter((n) => state.nodes[n.id]?.status !== "skipped")
+    .flatMap((n) => (n.brief && typeof n.brief === "object" ? n.brief.acceptance : []));
   const diskErr = verifyFinalFlowContracts({
     cwd: state.cwd, mandate: guard.latestMandate, initialMandateRev: state.initialMandateRev,
     roles, extraCoverage: state.spec.nodes.flatMap((n) => n.expectedCoverage ?? []),
-    extraContracts: state.spec.nodes.flatMap((n) => n.evidenceContracts ?? []),
+    extraContracts: state.spec.nodes.flatMap((n) => n.evidenceContracts ?? []), extraAcceptance,
     finalEnvelope, scopes: scopes.length > 0 ? scopes : [finalEnvelope?.verificationScope],
   });
   if (diskErr) return { ...state, status: "failed", reason: diskErr };

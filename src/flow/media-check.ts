@@ -1,8 +1,96 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import type { VerificationScope } from "../core/types.ts";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import { hashFileExactSync, type SnapshotEntry } from "../core/fs.ts";
+import type { ArtifactRecord, ConsultationRecord, HandoffVerdict, VerificationScope } from "../core/types.ts";
 
 export const MEDIA_DELIVERABLE_EXT_RE = /\.(?:wav|mp4|mov|mkv|webm|m4a|mp3|flac)$/i;
+export const IMAGE_ARTIFACT_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|ppm|pgm|svg)$/i;
+export const VIDEO_ARTIFACT_EXT_RE = /\.(?:mp4|mov|mkv|webm|avi|m4v)$/i;
+export const VISUAL_ARTIFACT_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|ppm|pgm|mp4|mov|mkv|webm|avi|m4v|svg)$/i;
+export const CREATIVE_MEDIA_EXT_RE = /\.(?:mp4|mov|mkv|webm|avi|m4v|wav|mp3|flac|aac|m4a|ogg|png|jpe?g|webp|ppm)$/i;
+
+const PROTECT_ORIGINAL_RE = /(?:(?:不要|别|勿|不得|禁止|切勿|不能|不可|无需|避免)\s*(?:覆盖|覆写|替换|修改|改动|删除|删掉|破坏)|保留原(?:文件|片|版|视频|音频|图|始|件)|原(?:文件|片|版|始|件)[^，。；\n]{0,16}(?:保留|不动|不变|不要动|不得改|勿动)|\b(?:do\s+not|don['’]?t|never|must\s+not)\s+(?:overwrite|replace|modify|delete|remove)\b|\b(?:keep|preserve|retain)\s+(?:the\s+)?(?:original|existing|source)\b)/i;
+const AFFIRMATIVE_REPLACE_RE = /(?<!不要|别|勿|不得|禁止|不能|不可|切勿|避免|不|do\s+not\s+|don't\s+|don’t\s+|never\s+)(?:原地(?:覆写|覆盖|替换)|直接(?:覆写|覆盖|替换)原|覆盖原文件|覆写原文件|替换原文件|\boverwrite\s+(?:in[\s-]?place|existing|original)\b|\breplace\s+in[\s-]?place\b)/i;
+const MAX_PROTECTED_BACKUP_BYTES = 128 * 1024 * 1024;
+
+export const hasOriginalMediaProtectionIntent = (text: string): boolean => PROTECT_ORIGINAL_RE.test(text);
+export const hasAffirmativeReplaceInPlaceIntent = (text: string): boolean => !PROTECT_ORIGINAL_RE.test(text) && AFFIRMATIVE_REPLACE_RE.test(text);
+
+export function backupProtectedMediaBaselines(
+  cwd: string, scopeText: string, baseline: ReadonlyMap<string, SnapshotEntry> | null | undefined,
+): void {
+  if (!baseline || !hasOriginalMediaProtectionIntent(scopeText)) return;
+  const dir = path.join(cwd, ".omp-enhance", "baselines");
+  for (const [relPath, entry] of baseline) {
+    if (!CREATIVE_MEDIA_EXT_RE.test(relPath) || entry.byteSize > MAX_PROTECTED_BACKUP_BYTES) continue;
+    const src = path.resolve(cwd, relPath);
+    if (!existsSync(src)) continue;
+    try {
+      const exact = entry.digestKind === "sha256" ? entry : hashFileExactSync(src);
+      if (!exact) continue;
+      mkdirSync(dir, { recursive: true });
+      const dest = path.join(dir, `${exact.sha256}${path.extname(relPath).toLowerCase()}`);
+      if (!existsSync(dest)) copyFileSync(src, dest);
+    } catch {}
+  }
+}
+
+export function verifyTextOnlyVisualConsultations(input: {
+  cwd: string; roleId: string; artifacts: readonly ArtifactRecord[]; consultations?: readonly ConsultationRecord[];
+}): void {
+  const visual = input.artifacts.filter((a) => a.role !== "inspected" && VISUAL_ARTIFACT_EXT_RE.test(a.path));
+  if (visual.length === 0) return;
+  const completedVision = (input.consultations ?? []).filter((c) => c.targetRole === "vision" && c.verdict === "ready");
+  const uncovered: string[] = [];
+  for (const art of visual) {
+    const abs = path.resolve(input.cwd, art.path);
+    const live = existsSync(abs) ? hashFileExactSync(abs) : null;
+    if (!live) { uncovered.push(`${art.path} (missing on disk)`); continue; }
+    const sha = live.sha256;
+    const isVideo = VIDEO_ARTIFACT_EXT_RE.test(art.path);
+    const covered = completedVision.some((c) => {
+      const files = c.inspectedFiles ?? [];
+      if (!isVideo) return files.some((f) => f.sha256 === sha);
+      const sawImage = files.some((f) => IMAGE_ARTIFACT_EXT_RE.test(f.path));
+      const boundSource = (c.sourceArtifacts ?? []).some((s) => s.sha256 === sha) || files.some((f) => f.sha256 === sha);
+      return sawImage && boundSource;
+    });
+    if (!covered) uncovered.push(`${art.path} (sha256=${sha.slice(0, 12)})`);
+  }
+  if (uncovered.length > 0) {
+    throw new Error(
+      `Role "${input.roleId}" is running on a text-only model (visionCapable=false) and visual deliverable(s) lack a completed "vision" consultation bound to their current content SHA-256: ${uncovered.slice(0, 6).join(", ")}. Inspect the exact final version (or extracted frames after rendering this version) via enhance_handoff(toTarget="vision", delegateNow=true, verdict="ready", artifactPaths=[...], summary="...") before final verdict="ready" (or submit verdict="blocked" / "needs_input").`,
+    );
+  }
+}
+
+export function evaluateCreativeMediaIntegrity(input: {
+  cwd: string; verdict: HandoffVerdict; isConsultation?: boolean; mandateScopeText: string;
+  baselineSnapshot?: ReadonlyMap<string, SnapshotEntry> | null;
+  turnChangedSet: ReadonlySet<string>; deletedSet: ReadonlySet<string>;
+}): string[] {
+  if (!input.baselineSnapshot || input.isConsultation) return [];
+  const protect = hasOriginalMediaProtectionIntent(input.mandateScopeText);
+  const allowReplace = hasAffirmativeReplaceInPlaceIntent(input.mandateScopeText);
+  const overwritten = [...input.turnChangedSet].sort().filter((p) => input.baselineSnapshot!.has(p) && CREATIVE_MEDIA_EXT_RE.test(p));
+  const deleted = [...input.deletedSet].sort().filter((p) => input.baselineSnapshot!.has(p) && CREATIVE_MEDIA_EXT_RE.test(p));
+  if (overwritten.length === 0 && deleted.length === 0) return [];
+  const describe = (relPath: string, verb: "overwritten" | "deleted"): string => {
+    const prev = input.baselineSnapshot!.get(relPath)!;
+    const bak = path.join(input.cwd, ".omp-enhance", "baselines", `${prev.sha256}${path.extname(relPath).toLowerCase()}`);
+    const bakNote = existsSync(bak) && statSync(bak).isFile() ? `; immutable baseline preserved at .omp-enhance/baselines/${path.basename(bak)}` : "";
+    return `Creative media file "${relPath}" was ${verb} (original baselineSha256=${prev.sha256}${bakNote})`;
+  };
+  const issues = [...overwritten.map((p) => describe(p, "overwritten")), ...deleted.map((p) => describe(p, "deleted"))];
+  if (protect && input.verdict === "ready") {
+    throw new Error(`Protected original media file(s) cannot be modified or deleted under this Mandate: ${issues.join("; ")}. Restore the original file and write a separately named candidate instead.`);
+  }
+  if (protect || !allowReplace) {
+    return issues.map((msg) => `${msg} without affirmative replace-in-place instruction; prefer preserving original deliverables and writing a separately named candidate for A/B comparison.`);
+  }
+  return [];
+}
 
 interface ExpectedMediaSpec {
   durationSec?: number; exactDuration?: boolean; sampleRate?: number; channels?: number;

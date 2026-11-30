@@ -17,7 +17,8 @@ import {
   listMandateRevisionsQuery, listOpenPendingFlowInputsQuery, MANDATE_REVISION_SCHEMA_INDEXES,
   MANDATE_REVISION_SCHEMA_TABLES, MandateBindingError, MandateRevisionConflictError, needsSchemaMigration,
   recordPendingFlowInputTx, type ResolvedMandateBinding, resolveMandateFlowBindingQuery, resolvePendingFlowInputTx,
-  type ReviseMandateInput, type ReviseMandateResult, runReviseMandateTx, runUpsertMandateTx, type UpsertMandateInput,
+  type ReviseMandateInput, type ReviseMandateResult, runReviseMandateTx, runSaveMandateStageDraftTx,
+  runUpsertMandateTx, type SaveMandateStageDraftInput, type UpsertMandateInput,
 } from "./store-mandate.ts";
 import {
   backfillLegacyOutboxTx, claimUndeliveredOutboxTx, commitWaitingResumeReplyTx,
@@ -34,7 +35,7 @@ import {
 } from "./store-schema.ts";
 import type {
   ArtifactRecord, BackgroundJob, EpistemicItem, EpistemicKind, EpistemicStatus, FlowBoardEntry,
-  FlowLeaseMode, FlowUserSteer, HandoffEnvelope, JobStatus, Mandate, MandateRevisionRecord,
+  FlowLeaseMode, FlowUserSteer, HandoffEnvelope, JobStatus, Mandate, MandateRevisionRecord, MandateStageDraft,
   PendingFlowUserInput, PendingInputClassification, PendingInputStatus, PersistedFlowCheckpoint,
 } from "./types.ts";
 
@@ -42,7 +43,7 @@ export {
   captureProcessStartToken, computeJobInputDigest, computeSettlementKey, isLiveJobReservation, isProcessAliveWithToken,
   JobIdempotencyConflictError, LeaseLostError, MandateBindingError, MandateRevisionConflictError, type MandateScope,
   type OutboxRecord, ProjectBusyError, type ProjectFlowLease, type ResolvedMandateBinding, type ReviseMandateInput,
-  type ReviseMandateResult, type SaveFlowCheckpointOptions, type SettlementOutboxSeed, type UndeliveredSettlementRecord,
+  type ReviseMandateResult, type SaveFlowCheckpointOptions, type SaveMandateStageDraftInput, type SettlementOutboxSeed, type UndeliveredSettlementRecord,
   type UpsertMandateInput, type WaitingGuardPatch,
 };
 export type { PersistedFlowCheckpoint } from "./types.ts";
@@ -125,6 +126,11 @@ export class EnhanceStore {
     const db = this.writeConn(Boolean(input.allowCreate));
     if (!db) throw new MandateBindingError(input.flowId ? `Unknown flowId "${input.flowId}".` : "No mandate database available.");
     return db.transaction(() => runReviseMandateTx(db, input, nowIso(), randomUUID)).immediate();
+  }
+  saveMandateStageDraft(input: SaveMandateStageDraftInput): { mandate: Mandate; draft: MandateStageDraft } {
+    const db = this.writeConn(false);
+    if (!db) throw new MandateBindingError(`No mandate database available for "${input.mandateId}".`);
+    return db.transaction(() => runSaveMandateStageDraftTx(db, input, nowIso())).immediate();
   }
 
   resolveMandateBinding(ref: { flowId?: string | null; mandateId?: string | null; sessionId?: string | null }): ResolvedMandateBinding {

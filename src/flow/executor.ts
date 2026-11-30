@@ -120,6 +120,7 @@ export async function executeFlowGraph(
     const effRole = spec.isWorkflowPhase ? { ...checkedRole, id: `${baseRole.id}__${spec.id.split("__").slice(1).join("__") || spec.id}` } : checkedRole;
     const boardContext = renderBoardContextForNode({ store: input.store, flowId: input.flowId, nodeSpec: spec });
     const nodeBrief = resolveLiveNodeBrief(spec.brief, currentMandate, initialMandateRev, initialGoal);
+    const nodeAcceptance = spec.brief && typeof spec.brief === "object" && currentMandate.rev <= initialMandateRev ? spec.brief.acceptance : undefined;
     const toTarget = state.spec.nodes.find((n) => n.dependsOn.includes(spec.id))?.id ?? "user";
     const keepWarm = Boolean(state.spec.policies.enableSessionReuse && spec.sessionMode !== "fresh");
     const sessionSlotId = cmd.sessionGroup ?? spec.sessionGroup ?? cmd.nodeId;
@@ -136,6 +137,7 @@ export async function executeFlowGraph(
       ...(cmd.modelOverride ? { modelOverride: cmd.modelOverride } : {}),
       ...(cmd.repairFeedback ? { repairFeedback: cmd.repairFeedback } : {}),
       ...(cmd.replyText ? { replyText: cmd.replyText } : {}), ...(nodeBrief ? { nodeBrief } : {}),
+      ...(nodeAcceptance?.length ? { nodeAcceptance } : {}),
       ...(boardContext ? { boardContext } : {}), ...(spec.stallTimeoutSec ? { stallTimeoutMs: spec.stallTimeoutSec * 1000 } : {}),
       ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),
     });

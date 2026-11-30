@@ -29,6 +29,7 @@ export interface FlowObserver {
   onStageModelResolved?: (stageId: string, modelLabel: string) => void;
   onToolStart?: (stageId: string, summary: string) => void;
   onToolEnd?: (stageId: string, call: ObservedToolCall) => void;
+  onSessionActivity?: (stageId: string, summary?: string) => void;
   onSupervisorNote?: (stageId: string, note: string) => void;
   onStageEnd?: (stageId: string, info: { status: "ready" | "needs_input" | "rejected" | "blocked" | "violation" | "host_error" | "missing_handoff" | "aborted"; outcome: StageTurnSummaryLike | null; reason?: string; hostError?: string | null }) => void;
 }

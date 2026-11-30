@@ -81,8 +81,16 @@ export interface RoleSpec {
 export interface RoleLoadDiagnostic { filePath: string; source: RoleSource; error: string; }
 export type MandateStatus = "active" | "completed" | "archived";
 
+export interface StageDraftEntry {
+  acceptance: string[]; constraints: string[]; authorRole: string; nodeId?: string; updatedAt: string;
+}
+export interface MandateStageDraft {
+  acceptance: string[]; constraints: string[]; authorRole: string; baseRev: number;
+  draftRev: number; updatedAt: string; entries?: Record<string, StageDraftEntry>;
+}
 export interface Mandate {
   id: string; rev: number; goal: string; constraints: string[]; acceptance: string[];
+  stageDraft?: MandateStageDraft | null;
   expectedCoverage?: ExpectedCoverageSpec[];
   evidenceContracts?: EvidenceContractSpec[];
   status: MandateStatus; sessionId?: string | null; flowId?: string | null;
@@ -164,8 +172,10 @@ export interface VerificationScope {
   checks?: VerificationCheckItem[];
 }
 
+export interface InspectedArtifactRef { path: string; sha256: string; }
 export interface ConsultationRecord {
-  targetRole: string; handoffId?: string; verdict: string; inspectedPaths: string[]; returnedAt: string;
+  targetRole: string; handoffId?: string; verdict: string; inspectedPaths: string[];
+  inspectedFiles?: InspectedArtifactRef[]; sourceArtifacts?: InspectedArtifactRef[]; returnedAt: string;
 }
 
 export interface HandoffEnvelope {
@@ -212,7 +222,8 @@ export interface SupervisorDecision {
 }
 export interface SupervisorActiveTool { name: string; elapsedSec: number; summary?: string; }
 export interface SupervisorActiveConsultation {
-  targetRole: string; elapsedSec: number; childIdleSec: number; childCalls: number; lastChildActivity?: string;
+  targetRole: string; elapsedSec: number; childIdleSec: number; childCalls: number;
+  childEvents?: number; lastChildActivity?: string;
 }
 export interface SupervisorPriorDecision { checkNumber: number; action: SupervisorAction; reason: string; }
 
