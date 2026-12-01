@@ -22,23 +22,12 @@ export interface HubFlowSummary {
   roleChain: string[]; currentIndex: number; repairRound: number; goal: string;
   reason?: string; questionsForUser?: string[]; waitingNodes?: Array<{ nodeId: string; questions: string[] }>;
   mergedRef?: string | null; mergedCommitSha?: string | null; graphProgress?: { done: number; total: number };
-  remoteOwnerPid?: number | null; updatedAt?: string;
-  deliveryState?: "verified" | "pending_verification";
-  verificationIncomplete?: boolean;
-  pendingVerification?: string[];
-  failedVerificationChecks?: string[];
-  verifiedSourceFlowId?: string;
-  pendingFollowUp?: boolean;
+  remoteOwnerPid?: number | null; updatedAt?: string; deliveryState?: "verified" | "pending_verification";
+  verificationIncomplete?: boolean; pendingVerification?: string[]; failedVerificationChecks?: string[];
+  verifiedSourceFlowId?: string; pendingFollowUp?: boolean;
 }
-
-export interface ResumableFlowCandidate {
-  ws: ManagedWorkspace; cwd: string; flowId: string; status: string; goal: string;
-  waitingNodes?: Array<{ nodeId: string; questions: string[] }>;
-}
-
-export interface NonTerminalFlowCandidate {
-  ws: ManagedWorkspace; cwd: string; flowId: string; status: string; goal: string; roleChain: string[];
-}
+export interface ResumableFlowCandidate { ws: ManagedWorkspace; cwd: string; flowId: string; status: string; goal: string; waitingNodes?: Array<{ nodeId: string; questions: string[] }>; }
+export interface NonTerminalFlowCandidate { ws: ManagedWorkspace; cwd: string; flowId: string; status: string; goal: string; roleChain: string[]; }
 
 export function emitWorkspaceMessage(pi: any, ctx: any, text: string, options?: EmitMessageOptions): void {
   const outPath = process.env.OMP_ENHANCE_CMD_OUT;
@@ -153,24 +142,11 @@ export function decorateFlowDeliveryPayload<T extends object>(
   };
 }
 
-export interface VerifyFollowupArtifactCheck {
-  path: string;
-  expectedSha256: string;
-  currentSha256: string | null;
-  integrity: "unchanged" | "modified" | "missing";
-}
-
+export interface VerifyFollowupArtifactCheck { path: string; expectedSha256: string; currentSha256: string | null; integrity: "unchanged" | "modified" | "missing"; }
 export interface VerifyFollowupContext {
-  sourceFlowId: string;
-  priorGoal: string;
-  defaultGoal: string;
-  mergedConstraints: string[];
-  pendingVerification: string[];
-  checkedVerification: string[];
-  inheritedChecks: VerificationCheckItem[];
-  artifactChecks: VerifyFollowupArtifactCheck[];
-  hasArtifactDrift: boolean;
-  initialHandoff: HandoffEnvelope | null;
+  sourceFlowId: string; priorGoal: string; defaultGoal: string; mergedConstraints: string[];
+  pendingVerification: string[]; checkedVerification: string[]; inheritedChecks: VerificationCheckItem[];
+  artifactChecks: VerifyFollowupArtifactCheck[]; hasArtifactDrift: boolean; initialHandoff: HandoffEnvelope | null;
 }
 
 export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyFromFlowId: string): VerifyFollowupContext {
@@ -179,9 +155,7 @@ export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyF
   const snap = cp ? snapshotFromCheckpoint(cp, targetWs.cwd) : (liveSnap.flowId === verifyFromFlowId ? liveSnap : null);
   if (!snap) throw new Error(`Unknown source flowId "${verifyFromFlowId}" for follow-up verification.`);
   const mandate = snap.mandateId && !targetWs.store.isClosed() ? targetWs.store.getMandate(snap.mandateId) : null;
-  const persistedHandoffs = snap.mandateId && !targetWs.store.isClosed()
-    ? [...targetWs.store.listHandoffs(snap.mandateId)].reverse()
-    : [];
+  const persistedHandoffs = snap.mandateId && !targetWs.store.isClosed() ? [...targetWs.store.listHandoffs(snap.mandateId)].reverse() : [];
   const allEnvs = dedupeEnvelopes([...persistedHandoffs, ...snap.stages.map((s) => s.envelope)]);
   const agg = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks });
   const artifactChecks: VerifyFollowupArtifactCheck[] = agg.trackedArtifacts.map((art) => {
@@ -191,30 +165,17 @@ export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyF
     return { path: art.path, expectedSha256: art.sha256, currentSha256, integrity: currentSha256 === art.sha256 ? "unchanged" : "modified" };
   });
   const priorGoal = mandate?.goal ?? snap.goal;
-  const mergedConstraints = [
-    ...(mandate?.constraints ?? []),
-    ...artifactChecks.map((a) =>
-      a.integrity === "unchanged"
-        ? `Target artifact ${a.path} sha256=${a.expectedSha256} (unchanged since ${verifyFromFlowId})`
-        : `artifact_drift: ${a.path} is ${a.integrity} since ${verifyFromFlowId} (expected=${a.expectedSha256}, current=${a.currentSha256 ?? "missing"})`,
-    ),
-  ];
+  const mergedConstraints = [...(mandate?.constraints ?? []), ...artifactChecks.map((a) =>
+    a.integrity === "unchanged" ? `Target artifact ${a.path} sha256=${a.expectedSha256} (unchanged since ${verifyFromFlowId})`
+      : `artifact_drift: ${a.path} is ${a.integrity} since ${verifyFromFlowId} (expected=${a.expectedSha256}, current=${a.currentSha256 ?? "missing"})`,
+  )];
   const hasArtifactDrift = artifactChecks.some((c) => c.integrity !== "unchanged");
   const inheritedChecks = buildInheritedCheckSeeds(agg, artifactChecks);
-  const effectivePending = hasArtifactDrift
-    ? aggregatePendingVerification([], { inheritedChecks }).pending
-    : agg.pending;
+  const effectivePending = hasArtifactDrift ? aggregatePendingVerification([], { inheritedChecks }).pending : agg.pending;
   return {
-    sourceFlowId: verifyFromFlowId,
-    priorGoal,
-    defaultGoal: `Re-verify delivered artifacts from ${verifyFromFlowId}: ${priorGoal}`,
-    mergedConstraints,
-    pendingVerification: effectivePending,
-    checkedVerification: agg.checked,
-    inheritedChecks,
-    artifactChecks,
-    hasArtifactDrift,
-    initialHandoff: allEnvs.at(-1) ?? null,
+    sourceFlowId: verifyFromFlowId, priorGoal, defaultGoal: `Re-verify delivered artifacts from ${verifyFromFlowId}: ${priorGoal}`,
+    mergedConstraints, pendingVerification: effectivePending, checkedVerification: agg.checked, inheritedChecks,
+    artifactChecks, hasArtifactDrift, initialHandoff: allEnvs.at(-1) ?? null,
   };
 }
 
@@ -367,69 +328,39 @@ export function collectNonTerminalFlowCandidates(workspaces: readonly ManagedWor
 }
 
 export function collectTrustedPeerProjectRoles(input: {
-  workspaces: ReadonlyMap<string, ManagedWorkspace>;
-  originWs: ManagedWorkspace;
-  trustStorePath: string;
-  evaluateTrust: (targetCwd: string, ctx?: any) => TrustEvaluation;
-  globalRolesDir: string;
-  builtinRolesDir?: string;
-  ctx?: any;
+  workspaces: ReadonlyMap<string, ManagedWorkspace>; originWs: ManagedWorkspace; trustStorePath: string;
+  evaluateTrust: (targetCwd: string, ctx?: any) => TrustEvaluation; globalRolesDir: string; builtinRolesDir?: string; ctx?: any;
 }): TrustedPeerRoleGroup[] {
   const candidatePaths: string[] = [];
   const addCandidate = (rawPath: string): void => {
     const resolved = path.resolve(rawPath);
-    if (sameProjectPath(resolved, input.originWs.cwd)) return;
-    if (!candidatePaths.some((p) => sameProjectPath(p, resolved))) candidatePaths.push(resolved);
+    if (!sameProjectPath(resolved, input.originWs.cwd) && !candidatePaths.some((p) => sameProjectPath(p, resolved))) candidatePaths.push(resolved);
   };
   for (const ws of input.workspaces.values()) addCandidate(ws.cwd);
   for (const trustedPath of readTrustStore(input.trustStorePath).trustedProjects) addCandidate(trustedPath);
-
   const groups: TrustedPeerRoleGroup[] = [];
   for (const peerCwd of candidatePaths.sort()) {
     let isDir = false;
-    try { isDir = existsSync(peerCwd) && statSync(peerCwd).isDirectory(); } catch { isDir = false; }
+    try { isDir = existsSync(peerCwd) && statSync(peerCwd).isDirectory(); } catch {}
     if (!isDir || !input.evaluateTrust(peerCwd, input.ctx).trusted) continue;
     const loaded = [...input.workspaces.values()].find((w) => sameProjectPath(w.cwd, peerCwd));
-    const roleMap = loaded
-      ? loaded.refresh(input.ctx)
-      : discoverRolesWithDiagnostics({
-          cwd: peerCwd, globalRolesDir: input.globalRolesDir, builtinRolesDir: input.builtinRolesDir, isProjectTrusted: true,
-        }).roles;
-    const projectSpecialists = [...roleMap.values()]
-      .filter((r) => r.source === "project" && !isInternalRole(r) && !canRoleDispatch(r))
-      .sort((a, b) => a.id.localeCompare(b.id))
-      .map((r) => ({ id: r.id, name: r.name, description: r.description }));
+    const roleMap = loaded ? loaded.refresh(input.ctx) : discoverRolesWithDiagnostics({ cwd: peerCwd, globalRolesDir: input.globalRolesDir, builtinRolesDir: input.builtinRolesDir, isProjectTrusted: true }).roles;
+    const projectSpecialists = [...roleMap.values()].filter((r) => r.source === "project" && !isInternalRole(r) && !canRoleDispatch(r)).sort((a, b) => a.id.localeCompare(b.id)).map((r) => ({ id: r.id, name: r.name, description: r.description }));
     if (projectSpecialists.length > 0) groups.push({ cwd: peerCwd, roles: projectSpecialists });
   }
   return groups;
 }
 
 export function persistHeldHumanDecision(input: {
-  targetWs: ManagedWorkspace; cp: PersistedFlowCheckpoint | null; persistedMachine: FlowMachineState;
-  flowId: string; nodeId: string; replyText: string; ctx?: any;
+  targetWs: ManagedWorkspace; cp: PersistedFlowCheckpoint | null; persistedMachine: FlowMachineState; flowId: string; nodeId: string; replyText: string; ctx?: any;
 }): { state: FlowMachineState; reason?: string } {
   const now = new Date().toISOString();
   const out = transitionFlow(input.persistedMachine, { type: "FLOW_RESUME", targetNodeId: input.nodeId, replyText: input.replyText }, now);
-  for (const cmd of out.commands) {
-    if (cmd.type === "APPEND_BOARD") {
-      const saved = appendBoardEntrySafe(input.targetWs.store, input.flowId, cmd.entry);
-      if (saved?.seq) out.state.boardSeq = Math.max(out.state.boardSeq, saved.seq);
-    }
-  }
+  for (const cmd of out.commands) if (cmd.type === "APPEND_BOARD") { const saved = appendBoardEntrySafe(input.targetWs.store, input.flowId, cmd.entry); if (saved?.seq) out.state.boardSeq = Math.max(out.state.boardSeq, saved.seq); }
   if (!input.targetWs.store.isClosed() && input.cp) {
-    const prevSnap = snapshotFromCheckpoint(input.cp, input.targetWs.cwd);
-    const updatedSnap = {
-      ...prevSnap, status: "waiting_input" as const,
-      ...(out.state.reason ? { reason: out.state.reason } : {}),
-      graphSnapshot: buildFlowGraphSnapshot(out.state),
-    };
-    const savedCp = input.targetWs.store.saveFlowCheckpoint({
-      ...input.cp, status: "waiting_input", ownerPid: null, ownerStartToken: null, leaseToken: null,
-      snapshotJson: JSON.stringify(updatedSnap), machineStateJson: JSON.stringify(out.state), updatedAt: now,
-    });
-    if (savedCp && input.targetWs.room.getSnapshot().flowId === input.flowId) {
-      input.targetWs.room.syncFromCheckpoint(savedCp, input.ctx);
-    }
+    const updatedSnap = { ...snapshotFromCheckpoint(input.cp, input.targetWs.cwd), status: "waiting_input" as const, ...(out.state.reason ? { reason: out.state.reason } : {}), graphSnapshot: buildFlowGraphSnapshot(out.state) };
+    const savedCp = input.targetWs.store.saveFlowCheckpoint({ ...input.cp, status: "waiting_input", ownerPid: null, ownerStartToken: null, leaseToken: null, snapshotJson: JSON.stringify(updatedSnap), machineStateJson: JSON.stringify(out.state), updatedAt: now });
+    if (savedCp && input.targetWs.room.getSnapshot().flowId === input.flowId) input.targetWs.room.syncFromCheckpoint(savedCp, input.ctx);
   }
   return { state: out.state, ...(out.state.reason ? { reason: out.state.reason } : {}) };
 }

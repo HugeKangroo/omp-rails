@@ -199,25 +199,27 @@ const COMMAND_RUNNER_PREFIX_RE = /\b(?:python3?|bun|node|bash|sh|zsh|pytest|vite
 const ACCEPTANCE_CLAUSE_SPLIT_RE = /[;；。！？!?\n]+|(?:\s*[,，]\s*)(?=(?:do\s+not|don['’]?t|no\b|not\b|without\b|never\b|avoid\b|不要|不得|不再|不保留|不生成|不交付|无需|禁止|删除|移除))/i;
 
 export function getEffectiveMandateAcceptance(
-  mandate: Mandate, opts?: { nodeId?: string; nodeAcceptance?: readonly string[]; includeUserGlobal?: boolean; includeAllDrafts?: boolean },
+  mandate: Mandate, opts?: { nodeId?: string; stageKey?: string; nodeAcceptance?: readonly string[]; includeUserGlobal?: boolean; includeAllDrafts?: boolean },
 ): string[] {
   const out: string[] = [];
   if (opts?.includeUserGlobal !== false) out.push(...mandate.acceptance);
   if (opts?.nodeAcceptance?.length) out.push(...opts.nodeAcceptance);
   const draft = mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
+  const entryKey = opts?.nodeId ?? opts?.stageKey;
   if (draft) {
-    if (opts?.includeAllDrafts !== false || !opts?.nodeId) out.push(...draft.acceptance);
-    else if (draft.entries?.[opts.nodeId]) out.push(...draft.entries[opts.nodeId]!.acceptance);
+    if (opts?.includeAllDrafts !== false || !entryKey) out.push(...draft.acceptance);
+    else if (draft.entries?.[entryKey]) out.push(...draft.entries[entryKey]!.acceptance);
   }
   return [...new Set(out.map((s) => s.trim()).filter(Boolean))];
 }
 
-export function getEffectiveMandateConstraints(mandate: Mandate, opts?: { nodeId?: string; includeAllDrafts?: boolean }): string[] {
+export function getEffectiveMandateConstraints(mandate: Mandate, opts?: { nodeId?: string; stageKey?: string; includeAllDrafts?: boolean }): string[] {
   const out = [...mandate.constraints];
   const draft = mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
+  const entryKey = opts?.nodeId ?? opts?.stageKey;
   if (draft) {
-    if (opts?.includeAllDrafts !== false || !opts?.nodeId) out.push(...draft.constraints);
-    else if (draft.entries?.[opts.nodeId]) out.push(...draft.entries[opts.nodeId]!.constraints);
+    if (opts?.includeAllDrafts !== false || !entryKey) out.push(...draft.constraints);
+    else if (draft.entries?.[entryKey]) out.push(...draft.entries[entryKey]!.constraints);
   }
   return [...new Set(out.map((s) => s.trim()).filter(Boolean))];
 }
@@ -227,7 +229,7 @@ export function extractAcceptanceFileRefs(acceptance: readonly string[]): {
   negated: string[];
 } {
   const required: Array<{ path: string; clause: string; criterion: string }> = [];
-  const reqSeen = new Set<string>(), negSet = new Set<string>();
+  const reqPathSet = new Set<string>(), reqCondSet = new Set<string>(), negSet = new Set<string>();
   for (const criterion of acceptance) {
     for (const rawClause of criterion.split(ACCEPTANCE_CLAUSE_SPLIT_RE)) {
       const clause = rawClause.trim();
@@ -242,11 +244,13 @@ export function extractAcceptanceFileRefs(acceptance: readonly string[]): {
         if (COMMAND_RUNNER_PREFIX_RE.test(prefix)) continue;
         const key = token.toLowerCase();
         if (NEGATED_ACCEPTANCE_CTX_RE.test(prefix) || NEGATED_ACCEPTANCE_CTX_RE.test(suffix)) { negSet.add(token); continue; }
-        if (!reqSeen.has(key)) { reqSeen.add(key); required.push({ path: token, clause, criterion }); }
+        reqPathSet.add(key);
+        const condKey = `${key}\0${clause.toLowerCase().replace(/\s+/g, " ")}`;
+        if (!reqCondSet.has(condKey)) { reqCondSet.add(condKey); required.push({ path: token, clause, criterion }); }
       }
     }
   }
-  return { required, negated: [...negSet].filter((p) => !reqSeen.has(p.toLowerCase())) };
+  return { required, negated: [...negSet].filter((p) => !reqPathSet.has(p.toLowerCase())) };
 }
 
 function verifyPpmDeliverableContent(absPath: string, relPath: string, clause: string, criterion: string): void {
@@ -308,12 +312,13 @@ export function verifyAcceptanceDeliverables(input: {
   cwd?: string; mandate: Mandate; afterPaths: readonly string[]; artifacts: readonly ArtifactRecord[];
   observedCalls: readonly ObservedToolCall[]; verifiedFacts: readonly VerifiedFact[];
   scope?: VerificationScope; finalDiskCheck?: boolean;
-  nodeId?: string; nodeAcceptance?: readonly string[]; readOnly?: boolean; includeUserGlobal?: boolean;
+  nodeId?: string; roleId?: string; nodeAcceptance?: readonly string[]; readOnly?: boolean; includeUserGlobal?: boolean;
 }): void {
+  const includeGlobal = input.includeUserGlobal ?? (input.finalDiskCheck === true || !input.nodeId);
   const effectiveCriteria = getEffectiveMandateAcceptance(input.mandate, {
-    nodeId: input.nodeId, nodeAcceptance: input.nodeAcceptance,
-    includeUserGlobal: input.includeUserGlobal ?? (input.finalDiskCheck === true || !input.nodeId || input.mandate.rev > 1),
-    includeAllDrafts: input.finalDiskCheck === true || !input.nodeId,
+    nodeId: input.nodeId, stageKey: input.roleId, nodeAcceptance: input.nodeAcceptance,
+    includeUserGlobal: includeGlobal,
+    includeAllDrafts: input.finalDiskCheck === true || includeGlobal,
   });
   if (effectiveCriteria.length === 0) return;
   const { required: requiredFiles } = extractAcceptanceFileRefs(effectiveCriteria);
@@ -323,8 +328,7 @@ export function verifyAcceptanceDeliverables(input: {
     ...input.artifacts.map((a) => a.path),
     ...input.observedCalls.flatMap((c) => c.touchedPaths ?? []).map((p) => p.replace(/^\.\//, "")),
   ]);
-  const strictDraftOrNode = Boolean((input.nodeAcceptance?.length ?? 0) > 0 || (input.mandate.stageDraft?.baseRev === input.mandate.rev && input.mandate.stageDraft.acceptance.length > 0));
-  const enforceMissing = input.finalDiskCheck === true || input.mandate.rev > 1 || (!input.readOnly && (strictDraftOrNode || input.mandate.acceptance.length > 0));
+  const enforceMissing = input.finalDiskCheck === true || (includeGlobal && input.mandate.rev > 1) || !input.readOnly;
   for (const req of requiredFiles) {
     const isRelPath = req.path.includes("/");
     const matched = afterSet.has(req.path) ? req.path : (!isRelPath ? input.afterPaths.find((p) => p.endsWith(`/${req.path}`)) : undefined);

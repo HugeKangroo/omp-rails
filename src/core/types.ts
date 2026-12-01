@@ -82,11 +82,16 @@ export interface RoleLoadDiagnostic { filePath: string; source: RoleSource; erro
 export type MandateStatus = "active" | "completed" | "archived";
 
 export interface StageDraftEntry {
-  acceptance: string[]; constraints: string[]; authorRole: string; nodeId?: string; updatedAt: string;
+  acceptance: string[]; constraints: string[]; authorRole: string; nodeId?: string; reason?: string; updatedAt: string;
+}
+export interface StageDraftHistoryEntry {
+  draftRev: number; authorRole: string; nodeId?: string; acceptance: string[]; constraints: string[];
+  reason?: string; droppedAcceptance?: string[]; updatedAt: string;
 }
 export interface MandateStageDraft {
   acceptance: string[]; constraints: string[]; authorRole: string; baseRev: number;
-  draftRev: number; updatedAt: string; entries?: Record<string, StageDraftEntry>;
+  draftRev: number; reason?: string; updatedAt: string; entries?: Record<string, StageDraftEntry>;
+  history?: StageDraftHistoryEntry[];
 }
 export interface Mandate {
   id: string; rev: number; goal: string; constraints: string[]; acceptance: string[];
@@ -172,10 +177,17 @@ export interface VerificationScope {
   checks?: VerificationCheckItem[];
 }
 
-export interface InspectedArtifactRef { path: string; sha256: string; }
+export interface InspectedArtifactRef { path: string; sha256: string; storedPath?: string; }
+export interface ConsultationSampleProvenance {
+  samplePath: string; sampleSha256: string; sourcePath: string; sourceSha256: string;
+  method: "direct_read" | "pixel_match" | "derived"; mae?: number;
+}
+export interface ConsultationLocalChecklist { acceptance: string[]; constraints: string[]; }
 export interface ConsultationRecord {
   targetRole: string; handoffId?: string; verdict: string; inspectedPaths: string[];
-  inspectedFiles?: InspectedArtifactRef[]; sourceArtifacts?: InspectedArtifactRef[]; returnedAt: string;
+  inspectedFiles?: InspectedArtifactRef[]; sourceArtifacts?: InspectedArtifactRef[];
+  sampleProvenance?: ConsultationSampleProvenance[]; localChecklist?: ConsultationLocalChecklist;
+  observations?: string[]; uncoveredItems?: string[]; returnedAt: string;
 }
 
 export interface HandoffEnvelope {

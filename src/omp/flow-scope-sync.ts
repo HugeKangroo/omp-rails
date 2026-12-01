@@ -258,37 +258,6 @@ export function executeMandateParams(
           : store.getActiveMandate({ sessionId: scope?.sessionId }));
     return { mandate, epistemicItems: mandate ? store.listEpistemicItems(mandate.id) : [] };
   }
-  if (action === "set") {
-    const goal = asString(params.goal) ?? scope?.lockedMandate?.goal;
-    const status = asString(params.status);
-    if (status && !MANDATE_STATUSES.includes(status as MandateStatus)) throw new Error(`Invalid mandate status "${status}".`);
-    const explicitFlowId = asString(params.flowId), explicitMandateId = scope?.lockedMandate?.id ?? asString(params.mandateId);
-    const constraints = parsePatchStringArray(params.constraints), nonGoals = parsePatchStringArray(params.nonGoals);
-    const acceptance = parsePatchStringArray(params.acceptance);
-    const expectedCoverage = parsePatchExpectedCoverage(params.expectedCoverage);
-    const evidenceContracts = parsePatchEvidenceContracts(params.evidenceContracts);
-    const requestId = asString(params.requestId) ?? asString(params.idempotencyKey);
-    const baseRev = typeof params.baseRev === "number" && Number.isInteger(params.baseRev) ? params.baseRev : undefined;
-    if (goal === undefined && constraints === undefined && nonGoals === undefined && acceptance === undefined && expectedCoverage === undefined && evidenceContracts === undefined && !status) {
-      throw new Error("enhance_mandate set requires a goal.");
-    }
-    const res = store.reviseMandate({
-      ...(explicitFlowId ? { flowId: explicitFlowId } : {}), ...(explicitMandateId ? { mandateId: explicitMandateId } : {}),
-      ...(scope?.sessionId && !scope?.lockedMandate && !explicitFlowId ? { sessionId: scope.sessionId } : {}),
-      ...(scope?.sessionId ? { sourceSessionId: scope.sessionId } : {}),
-      ...(goal !== undefined ? { goal } : {}), ...(constraints !== undefined ? { constraints } : {}),
-      ...(nonGoals !== undefined ? { nonGoals } : {}), ...(acceptance !== undefined ? { acceptance } : {}),
-      ...(expectedCoverage !== undefined ? { expectedCoverage } : {}), ...(evidenceContracts !== undefined ? { evidenceContracts } : {}),
-      ...(status ? { status: status as MandateStatus } : {}), ...(requestId ? { requestId } : {}),
-      ...(asString(params.sourceMessageId) ? { sourceMessageId: asString(params.sourceMessageId) } : {}),
-      ...(baseRev !== undefined ? { baseRev } : {}), allowCreate: !explicitFlowId && !explicitMandateId,
-    });
-    return {
-      mandate: res.mandate, epistemicItems: store.listEpistemicItems(res.mandate.id),
-      ...(res.syncedFlowId ? { syncedFlowId: res.syncedFlowId } : {}),
-      ...(res.deduped ? { deduped: true, superseded: res.superseded } : {}),
-    };
-  }
   if (action === "add_item") {
     const explicitFlowId = asString(params.flowId), explicitMandateId = asString(params.mandateId);
     const resolved = scope?.lockedMandate

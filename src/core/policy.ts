@@ -19,17 +19,14 @@ export const isCompanionTool = (toolName: string): boolean => (COMPANION_TOOL_NA
 export const isInternalRole = (role: RoleSpec | null | undefined): boolean => Boolean(role?.internal || role?.id === "supervisor");
 export const canRoleDispatch = (role: RoleSpec | null | undefined): boolean => Boolean(role?.permissions.dispatch);
 export function isRoleReadOnly(role: RoleSpec | null | undefined): boolean {
-  if (!role) return false;
-  return role.permissions.writable !== undefined ? role.permissions.writable.length === 0 : (role.permissions.protected ?? []).includes("**");
+  return role ? (role.permissions.writable !== undefined ? role.permissions.writable.length === 0 : (role.permissions.protected ?? []).includes("**")) : false;
 }
 export const hasWriteBoundary = (role: RoleSpec | null | undefined): boolean =>
   Boolean(role && (role.permissions.writable !== undefined || (role.permissions.protected?.length ?? 0) > 0));
 export function roleAllowsBash(role: RoleSpec | null | undefined): boolean {
   if (!role) return true;
   if (role.permissions.denyTools?.includes("bash")) return false;
-  if (role.permissions.tools !== undefined || role.permissions.capabilities !== undefined) {
-    return Boolean(role.permissions.tools?.includes("bash") || role.permissions.capabilities?.includes("exec"));
-  }
+  if (role.permissions.tools !== undefined || role.permissions.capabilities !== undefined) return Boolean(role.permissions.tools?.includes("bash") || role.permissions.capabilities?.includes("exec"));
   return !isRoleReadOnly(role);
 }
 
@@ -76,22 +73,13 @@ export function canRoleUseCompanionTool(
   return { allowed: false, reason: `Unknown companion tool "${toolName}".` };
 }
 
-export function resolveEffectiveActiveTools(
-  role: RoleSpec | null | undefined, allAvailableTools: readonly (string | HostToolMeta)[], mode: "foreground" | "stage" = "foreground",
-): string[] | null {
+export function resolveEffectiveActiveTools(role: RoleSpec | null | undefined, allAvailableTools: readonly (string | HostToolMeta)[], mode: "foreground" | "stage" = "foreground"): string[] | null {
   return role ? resolveRoleActiveTools(role, allAvailableTools, mode) : null;
 }
 
-export function resolveRoleActiveTools(
-  role: RoleSpec, allAvailableTools: readonly (string | HostToolMeta)[], mode: "foreground" | "stage" = "foreground",
-): string[] {
+export function resolveRoleActiveTools(role: RoleSpec, allAvailableTools: readonly (string | HostToolMeta)[], mode: "foreground" | "stage" = "foreground"): string[] {
   const readOnly = isRoleReadOnly(role), dispatch = canRoleDispatch(role);
-  const hostFiltered = allAvailableTools
-    .filter((tool) => {
-      const name = hostToolName(tool);
-      return !isCompanionTool(name) && isHostToolPermitted(role, tool, mode, readOnly, dispatch);
-    })
-    .map(hostToolName);
+  const hostFiltered = allAvailableTools.filter((t) => { const n = hostToolName(t); return !isCompanionTool(n) && isHostToolPermitted(role, t, mode, readOnly, dispatch); }).map(hostToolName);
   const baseCompanions = dispatch
     ? ["enhance_mandate", "enhance_flow", "enhance_job"]
     : (mode === "stage" ? ["enhance_handoff", "enhance_mandate"] : ["enhance_mandate", "enhance_handoff", "enhance_flow"]);
@@ -236,12 +224,19 @@ export function extractWriteTargetPaths(cwd: string, toolName: string, input: un
   });
   return [...new Set(resolved)];
 }
+const READ_TIME_SELECTOR_RE = /(?::\d+(?:\.\d+)?s?(?:-\d+(?:\.\d+)?s?)?(?::raw)?|:raw)$/i;
 function extractObservedTouchedPaths(cwd: string, toolName: string, input: unknown): string[] {
   if (WRITE_TOOLS[toolName]) return extractWriteTargetPaths(cwd, toolName, input);
   if (toolName !== "read") return [];
   const r = typeof input === "object" && input !== null && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
   const raw = [r.path, r.file_path, r.filePath, ...(Array.isArray(r.paths) ? r.paths : [])].filter((v): v is string => typeof v === "string" && Boolean(v.trim()));
-  return [...new Set(raw.flatMap((t) => { const s = resolveSafeTargetRealpath(cwd, t.trim()); return !s.escapesWorkspace && s.relPath && !isExistingDir(s.resolvedPath) ? [s.relPath] : []; }))];
+  return [...new Set(raw.flatMap((t) => {
+    const clean = t.trim().replace(READ_TIME_SELECTOR_RE, "");
+    if (!clean) return [];
+    const s = resolveSafeTargetRealpath(cwd, clean);
+    if (!s.escapesWorkspace && s.relPath && !isExistingDir(s.resolvedPath)) return [s.relPath];
+    return s.escapesWorkspace && existsSync(s.resolvedPath) && !isExistingDir(s.resolvedPath) ? [s.resolvedPath] : [];
+  }))];
 }
 
 export function checkToolCallAllowed(
@@ -379,6 +374,7 @@ export class TurnTracker {
   private lastCwd: string | null = null;
   private calls: ObservedToolCall[] = [];
   private consultations: ConsultationRecord[] = [];
+  private observedMandateRevs = new Map<string, number>();
   private pendingInputs = new Map<string, unknown>();
   private lastStartInput: { toolName: string; input: unknown } | null = null;
   private inFlightTool: { name: string; startedMs: number; summary?: string } | null = null;
@@ -387,7 +383,7 @@ export class TurnTracker {
 
   resetTurn(cwd?: string): void {
     if (cwd) this.lastCwd = cwd;
-    this.baseline = null; this.configBaseline = null; this.calls = []; this.consultations = [];
+    this.baseline = null; this.configBaseline = null; this.calls = []; this.consultations = []; this.observedMandateRevs.clear();
     this.pendingInputs.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
   }
   beginTurn(cwd: string, preserveIfIncomplete = true): void {
@@ -397,10 +393,12 @@ export class TurnTracker {
     this.calls = []; this.consultations = []; this.pendingInputs.clear(); this.lastStartInput = null;
     this.inFlightTool = null; this.turnOpen = true; this.turnFailed = false;
   }
+  recordObservedMandateRev(mandateId: string, rev: number, overwrite = false): void { if (overwrite || !this.observedMandateRevs.has(mandateId)) this.observedMandateRevs.set(mandateId, rev); }
+  getObservedMandateRev(mandateId: string): number | undefined { return this.observedMandateRevs.get(mandateId); }
   recordConsultation(rec: ConsultationRecord): void { this.consultations.push(rec); }
   getConsultations(): ConsultationRecord[] { return [...this.consultations]; }
   markTurnFailed(): void { this.turnFailed = true; this.inFlightTool = null; }
-  completeTurn(): void { this.turnOpen = false; this.turnFailed = false; this.inFlightTool = null; }
+  completeTurn(): void { this.turnOpen = false; this.turnFailed = false; this.inFlightTool = null; this.observedMandateRevs.clear(); }
   checkToolCallAllowed(
     cwd: string, role: RoleSpec | null, event: { toolName: string; input?: unknown; toolMeta?: HostToolMeta },
     rolesMap?: ReadonlyMap<string, RoleSpec>, mode: "foreground" | "stage" = "foreground",

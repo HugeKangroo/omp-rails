@@ -16,14 +16,8 @@ const asStringArray = (v: unknown): string[] | undefined => {
 };
 
 export interface StartFlowToolInput {
-  hub: WorkspaceHub;
-  originWs: ManagedWorkspace;
-  activeRole: RoleSpec | null;
-  params: Record<string, unknown>;
-  reqCwd?: string;
-  ctx: any;
-  signal?: AbortSignal;
-  toolResult: (payload: unknown, isError?: boolean) => unknown;
+  hub: WorkspaceHub; originWs: ManagedWorkspace; activeRole: RoleSpec | null; params: Record<string, unknown>;
+  reqCwd?: string; ctx: any; signal?: AbortSignal; toolResult: (payload: unknown, isError?: boolean) => unknown;
 }
 
 export async function executePauseFlow(
@@ -65,55 +59,29 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   const effectiveGoal = goal ?? followup?.defaultGoal ?? existingMandate?.goal;
   if (!effectiveGoal) throw new Error("enhance_flow requires a goal or an active mandate.");
 
-  const built = buildAndValidateStartGraph({
-    params, goal: effectiveGoal, cwd: targetWs.cwd, rolesMap: targetWs.roles,
-    defaultMaxRepairRounds: targetWs.settings.flowMaxRepairRounds,
-  });
-  if (!built.validation.ok) {
-    return toolResult({
-      started: false,
-      invalidGraph: true,
-      issues: built.validation.issues,
-      error: `Flow graph validation failed: ${built.validation.issues.map((i) => i.message).join(" | ")}`,
-    }, true);
-  }
+  const built = buildAndValidateStartGraph({ params, goal: effectiveGoal, cwd: targetWs.cwd, rolesMap: targetWs.roles, defaultMaxRepairRounds: targetWs.settings.flowMaxRepairRounds });
+  if (!built.validation.ok) return toolResult({ started: false, invalidGraph: true, issues: built.validation.issues, error: `Flow graph validation failed: ${built.validation.issues.map((i) => i.message).join(" | ")}` }, true);
   const { roles, spec, validation, isGraphMode } = built;
   const perm = canRoleUseCompanionTool(activeRole, "enhance_flow", "start", roles);
   if (!perm.allowed) throw new Error(perm.reason);
   const dispatchCheck = hub.inputSync.dispatchGuard.checkStartAllowed({
-    ws: targetWs,
-    sessionId: sid,
-    userTurnKey: hub.inputSync.getCurrentUserTurn(sid),
-    basedOnFlowId: asString(params.basedOnFlowId),
+    ws: targetWs, sessionId: sid, userTurnKey: hub.inputSync.getCurrentUserTurn(sid), basedOnFlowId: asString(params.basedOnFlowId),
     basedOnRev: typeof params.basedOnRev === "number" && Number.isInteger(params.basedOnRev) ? params.basedOnRev : undefined,
   });
   if (!dispatchCheck.allowed) return toolResult(dispatchCheck.payload);
   if (targetWs.room.hasActiveLeaseOwnership()) {
     const activeId = targetWs.room.getSnapshot().flowId ?? "unknown";
-    return toolResult({
-      error: `项目 ${targetWs.cwd} 已有正在运行的协作 Flow (${activeId})；可通过 steer 留言、/flow 查看或 cancel 取消。`,
-      started: false, busy: true, cwd: targetWs.cwd, activeFlowId: activeId, ownerPid: process.pid,
-    }, true);
+    return toolResult({ error: `项目 ${targetWs.cwd} 已有正在运行的协作 Flow (${activeId})；可通过 steer 留言、/flow 查看或 cancel 取消。`, started: false, busy: true, cwd: targetWs.cwd, activeFlowId: activeId, ownerPid: process.pid }, true);
   }
-
   const effectiveRoutingMode = stricterRoutingMode(originWs.settings.flowRoutingMode, targetWs.settings.flowRoutingMode);
-  if (effectiveRoutingMode === "manual") {
-    return toolResult({
-      started: false, blockedByRoutingMode: "manual",
-      suggestion: "Automatic Flow dispatch is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance.",
-    });
-  }
+  if (effectiveRoutingMode === "manual") return toolResult({ started: false, blockedByRoutingMode: "manual", suggestion: "Automatic Flow dispatch is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance." });
   if (effectiveRoutingMode === "ask") {
     const planSummary = isGraphMode ? formatGraphWavesSummary(spec, validation) : roles.map((r) => r.id).join(" → ");
     if (ctx?.hasUI) {
       if (typeof ctx?.ui?.confirm !== "function") return toolResult({ started: false, declined: true, reason: "Interactive confirmation unavailable under flowRoutingMode=ask." });
-      const ok = (await ctx.ui.confirm("启动后台专员协作 Flow？", `目录: ${targetWs.cwd}\n编排计划: ${planSummary}\n目标: ${effectiveGoal}`)) === true;
-      if (!ok) return toolResult({ started: false, declined: true, reason: "User declined multi-role Flow dispatch." });
+      if ((await ctx.ui.confirm("启动后台专员协作 Flow？", `目录: ${targetWs.cwd}\n编排计划: ${planSummary}\n目标: ${effectiveGoal}`)) !== true) return toolResult({ started: false, declined: true, reason: "User declined multi-role Flow dispatch." });
     } else if (params.confirmed !== true) {
-      return toolResult({
-        started: false, requiresConfirmation: true, cwd: targetWs.cwd, goal: effectiveGoal, planSummary, roles: roles.map((r) => r.id),
-        reason: 'flowRoutingMode is "ask" without interactive UI; confirm the plan and re-call with confirmed=true to start.',
-      });
+      return toolResult({ started: false, requiresConfirmation: true, cwd: targetWs.cwd, goal: effectiveGoal, planSummary, roles: roles.map((r) => r.id), reason: 'flowRoutingMode is "ask" without interactive UI; confirm the plan and re-call with confirmed=true to start.' });
     }
   }
 

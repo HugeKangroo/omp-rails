@@ -130,8 +130,8 @@ export async function executeFlowGraph(
 
     const runStepInCwd = async (stepCwd: string) => executeRoleStep({
       cwd: stepCwd, store: input.store, role: effRole, mandate: currentMandate, upstreamHandoff, userSteers: input.userSteers, toTarget,
-      repairTargetRoleId: spec.repairTargetNodeId ?? "user", flowId: input.flowId, nodeId: cmd.nodeId,
-      sessionSlotId,
+      repairTargetRoleId: spec.repairTargetNodeId ?? "user", flowId: input.flowId, nodeId: cmd.nodeId, sessionSlotId,
+      isFinalContractStage: spec.id === contractTargetId || toTarget === "user",
       runner: input.runner, stageId: cmd.stageId, round: cmd.repairRound, observer: input.observer, supervisor: input.supervisor,
       signal: nodeSignal, reuseSession: reuseSharedWarm, keepSessionWarm: keepWarm,
       ...(cmd.modelOverride ? { modelOverride: cmd.modelOverride } : {}),

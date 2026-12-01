@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import type {
   EvidenceContractSpec, ExpectedCoverageSpec, FlowUserSteer, Mandate, MandateRevisionRecord,
-  MandateStageDraft, MandateStatus, PendingFlowUserInput, PendingInputClassification, PendingInputStatus, StageDraftEntry,
+  MandateStageDraft, MandateStatus, PendingFlowUserInput, PendingInputClassification, PendingInputStatus,
+  StageDraftEntry, StageDraftHistoryEntry,
 } from "./types.ts";
 import {
   CURRENT_SCHEMA_VERSION, hasCol, hasTable, type MandateRow, runAppendFlowSteerTx,
@@ -46,7 +47,7 @@ export interface ReviseMandateInput {
 }
 export interface SaveMandateStageDraftInput {
   mandateId: string; baseRev: number; authorRole: string; nodeId?: string;
-  acceptance?: string[]; constraints?: string[]; expectedDraftRev?: number;
+  acceptance?: string[]; constraints?: string[]; reason?: string; expectedDraftRev?: number;
 }
 export interface ReviseMandateResult {
   mandate: Mandate; changed: boolean; changedFields: string[];
@@ -372,17 +373,26 @@ export function runSaveMandateStageDraftTx(
   }
   const entryKey = input.nodeId?.trim() || input.authorRole.trim() || "stage";
   const entries: Record<string, StageDraftEntry> = { ...(prev?.entries ?? {}) };
-  const prevEntry = entries[entryKey];
+  const prevEntry = entries[entryKey], reason = input.reason?.trim() || undefined;
+  const nextAcc = input.acceptance !== undefined ? [...new Set(input.acceptance)] : [...(prevEntry?.acceptance ?? [])];
+  const nextCon = input.constraints !== undefined ? [...new Set(input.constraints)] : [...(prevEntry?.constraints ?? [])];
+  const droppedAcceptance = (prevEntry?.acceptance ?? []).filter((a) => !nextAcc.includes(a));
   entries[entryKey] = {
-    acceptance: input.acceptance !== undefined ? [...new Set(input.acceptance)] : [...(prevEntry?.acceptance ?? [])],
-    constraints: input.constraints !== undefined ? [...new Set(input.constraints)] : [...(prevEntry?.constraints ?? [])],
-    authorRole: input.authorRole, ...(input.nodeId?.trim() ? { nodeId: input.nodeId.trim() } : {}), updatedAt: ts,
+    acceptance: nextAcc, constraints: nextCon, authorRole: input.authorRole,
+    ...(input.nodeId?.trim() ? { nodeId: input.nodeId.trim() } : {}), ...(reason ? { reason } : {}), updatedAt: ts,
   };
-  const allEntries = Object.values(entries);
+  const nextDraftRev = (prev?.draftRev ?? 0) + 1, allEntries = Object.values(entries);
+  const histItem: StageDraftHistoryEntry = {
+    draftRev: nextDraftRev, authorRole: input.authorRole, ...(input.nodeId?.trim() ? { nodeId: input.nodeId.trim() } : {}),
+    acceptance: nextAcc, constraints: nextCon, ...(reason ? { reason } : {}),
+    ...(droppedAcceptance.length > 0 ? { droppedAcceptance } : {}), updatedAt: ts,
+  };
+  const history = [...(prev?.history ?? []), histItem].slice(-20);
   const draft: MandateStageDraft = {
     acceptance: [...new Set(allEntries.flatMap((e) => e.acceptance))],
     constraints: [...new Set(allEntries.flatMap((e) => e.constraints))],
-    authorRole: input.authorRole, baseRev: existing.rev, draftRev: (prev?.draftRev ?? 0) + 1, updatedAt: ts, entries,
+    authorRole: input.authorRole, baseRev: existing.rev, draftRev: nextDraftRev,
+    ...(reason ? { reason } : {}), updatedAt: ts, entries, history,
   };
   db.query("UPDATE mandates SET stage_draft = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(draft), ts, existing.id);
   const updated = toMandate(db.query("SELECT * FROM mandates WHERE id = ?").get(existing.id) as MandateRow);

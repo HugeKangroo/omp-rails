@@ -12,21 +12,9 @@ import { snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts"
 import { reconcileJobs } from "../jobs/runner.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import type { FlowMonitorTarget } from "../ui/flow-room.ts";
-import {
-  captureUserTranscriptCursor,
-  collectAllWorkspaceFlowSummaries,
-  deliverClaimedOutboxRecords,
-  normalizeRecipientSessionId,
-} from "./flow-delivery.ts";
+import { captureUserTranscriptCursor, collectAllWorkspaceFlowSummaries, deliverClaimedOutboxRecords, isHostSubagentSession, normalizeRecipientSessionId } from "./flow-delivery.ts";
 import { FlowInputSyncCoordinator } from "./flow-input-sync.ts";
-import {
-  collectTrustedPeerProjectRoles,
-  formatFlowEventReport,
-  persistSecondaryProject,
-  readHubProjectsMap,
-  resolveHubProjectsFilePath,
-  type HubFlowSummary,
-} from "./hub-helpers.ts";
+import { collectTrustedPeerProjectRoles, formatFlowEventReport, persistSecondaryProject, readHubProjectsMap, resolveHubProjectsFilePath, type HubFlowSummary } from "./hub-helpers.ts";
 import { evaluateWorkspaceTrust, grantProjectTrust, resolveTrustedProjectsFilePath, revokeProjectTrust } from "./trust.ts";
 import { createManagedWorkspace, type BackgroundFlowSettlement, type ManagedWorkspace } from "./workspace.ts";
 
@@ -34,6 +22,7 @@ export { computeSettlementKey, resolveHubProjectsFilePath, type HubFlowSummary }
 
 export interface HubOptions {
   globalRolesDir?: string; builtinRolesDir?: string; pluginLockPath?: string;
+  remoteWaitTimeoutMs?: number;
   runnerFactory?: (pi: any, ctx: any) => RoleSessionRunner;
 }
 
@@ -45,6 +34,7 @@ export interface PendingWakeup {
 export interface WorkspaceHub {
   readonly pendingWakeups: Map<string, PendingWakeup>;
   readonly inputSync: FlowInputSyncCoordinator;
+  readonly remoteWaitTimeoutMs?: number;
   getWorkspace(ctxOrCwd: any, hostCtx?: any): ManagedWorkspace;
   resolveTargetWorkspace(originWs: ManagedWorkspace, rawCwd: string | undefined, ctx: any): ManagedWorkspace;
   grantProjectTrust(rawCwd: string | undefined, originWs: ManagedWorkspace, ctx: any): ManagedWorkspace;
@@ -122,7 +112,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
 
   const emitEventMessage = (content: string, originWs: ManagedWorkspace, ctx: any): boolean => {
     if (typeof pi?.sendMessage !== "function") return false;
-    const shouldWake = Boolean(ctx?.hasUI && canRoleDispatch(originWs.getActiveRole(ctx)));
+    const shouldWake = Boolean(!isHostSubagentSession(ctx) && canRoleDispatch(originWs.getActiveRole(ctx)));
     try {
       const res = pi.sendMessage({ customType: "omp-enhance-flow-event", content, display: false, excludeFromContext: false }, { triggerTurn: shouldWake, deliverAs: "followUp" });
       return res !== false;
@@ -203,6 +193,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
   const hub: WorkspaceHub = {
     pendingWakeups,
     inputSync,
+    ...(options.remoteWaitTimeoutMs ? { remoteWaitTimeoutMs: options.remoteWaitTimeoutMs } : {}),
     getWorkspace(ctxOrCwd: any, hostCtx?: any): ManagedWorkspace {
       const isDirectCwd = typeof ctxOrCwd === "string";
       const cwd = path.resolve(isDirectCwd ? ctxOrCwd : (ctxOrCwd?.cwd ?? hostCtx?.cwd ?? process.cwd()));
@@ -326,16 +317,11 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       }
     },
     replayUndeliveredSettlements(ctx, originWs): number {
-      const fgWs = originWs ?? hub.getWorkspace(ctx);
-      const curSid = normalizeRecipientSessionId(fgWs.getSessionId(ctx));
-      const targets = hub.hydrateTrackedWorkspaces(fgWs, ctx);
+      const fgWs = originWs ?? hub.getWorkspace(ctx), curSid = normalizeRecipientSessionId(fgWs.getSessionId(ctx));
       const claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }> = [];
-      for (const ws of targets) {
+      for (const ws of hub.hydrateTrackedWorkspaces(fgWs, ctx)) {
         if (ws.store.isClosed()) continue;
-        try {
-          const recs = ws.store.claimUndeliveredOutbox(curSid, claimerId, selfStartToken);
-          if (recs.length > 0) claimedGroups.push({ ws, records: recs });
-        } catch {}
+        try { const recs = ws.store.claimUndeliveredOutbox(curSid, claimerId, selfStartToken); if (recs.length > 0) claimedGroups.push({ ws, records: recs }); } catch {}
       }
       return deliverClaimedRecords(claimedGroups, fgWs, ctx, curSid);
     },
@@ -353,7 +339,14 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         },
         onSettled: () => {
           const recs = !targetWs.store.isClosed() ? targetWs.store.claimUndeliveredOutbox(normSid, claimerId, selfStartToken) : [];
-          if (recs.length > 0) deliverClaimedRecords([{ ws: targetWs, records: recs }], originWs, ctx, normSid);
+          if (recs.length === 0) return false;
+          if (foregroundTurnActive || ctx?.isIdle?.() === false) {
+            try { targetWs.store.releaseOutboxClaim(claimerId, recs); } catch {}
+            for (const r of recs) pendingWakeups.set(`${normSid}::${r.flowId}`, { flowId: r.flowId, settlementKey: r.settlementKey, recipientSessionId: normSid, status: r.flowStatus ?? "completed", targetWs, originWs, ctx, report: r.report });
+            scheduleFallbackFlush();
+            return true;
+          }
+          return deliverClaimedRecords([{ ws: targetWs, records: recs }], originWs, ctx, normSid) > 0;
         },
       });
     },
@@ -381,13 +374,8 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     collectTrustedPeerRoles(originWs, ctx): TrustedPeerRoleGroup[] {
       hub.hydrateTrackedWorkspaces(originWs, ctx);
       return collectTrustedPeerProjectRoles({
-        workspaces,
-        originWs,
-        trustStorePath,
-        evaluateTrust: evaluateTrustFor,
-        globalRolesDir: options.globalRolesDir ?? resolveDefaultGlobalRolesDir(),
-        builtinRolesDir: options.builtinRolesDir,
-        ctx,
+        workspaces, originWs, trustStorePath, evaluateTrust: evaluateTrustFor,
+        globalRolesDir: options.globalRolesDir ?? resolveDefaultGlobalRolesDir(), builtinRolesDir: options.builtinRolesDir, ctx,
       });
     },
     listWorkspaces: () => [...workspaces.values()],

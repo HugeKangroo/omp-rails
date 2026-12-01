@@ -12,6 +12,7 @@ import type {
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { executeFlowGraph, type LivePatchHandler, type LivePatchResult } from "../flow/executor.ts";
 import { validateFlowGraph } from "../flow/graph.ts";
+import { backupProtectedMediaBaselines } from "../flow/media-check.ts";
 import { executeRoleFlow, type RoleSessionRunner, type RoleSupervisorConfig } from "../flow/orchestrator.ts";
 import { FlowRoomManager, isCheckpointResumable, snapshotFromCheckpoint } from "../flow/state.ts";
 import { SessionTrackerRegistry } from "../flow/tracker.ts";
@@ -115,14 +116,9 @@ const bindCtxToCwd = (ctx: any, cwd: string): any =>
   ctx && typeof ctx === "object" && ctx.cwd !== cwd ? Object.create(ctx, { cwd: { value: cwd, enumerable: true } }) : (ctx ?? { cwd });
 
 export class SessionBaselineManager {
-  private baseModel: unknown = undefined;
-  private baseThinking: string | undefined = undefined;
-  private baseActiveTools: string[] | undefined = undefined;
-  private modelOverridden = false;
-  private overriddenModel: unknown = undefined;
-  private thinkingOverridden = false;
-  private overriddenThinking: string | undefined = undefined;
-  private toolsOverridden = false;
+  private baseModel: unknown = undefined; private baseThinking: string | undefined = undefined; private baseActiveTools: string[] | undefined = undefined;
+  private modelOverridden = false; private overriddenModel: unknown = undefined;
+  private thinkingOverridden = false; private overriddenThinking: string | undefined = undefined; private toolsOverridden = false;
 
   reconcileManualChanges(pi: any, ctx: any): void {
     const curModel = ctx?.model;
@@ -199,11 +195,8 @@ export class SessionBaselineManager {
 export { emitWorkspaceMessage as emitMessage };
 
 export interface ManagedWorkspace extends WorkspaceRuntime {
-  rolesBySession: Map<string, string | null>;
-  baselines: SessionBaselineManager;
-  lastSessionId?: string;
-  lastBranchOverrideSig?: string;
-  lastAppliedRoleSig?: string;
+  rolesBySession: Map<string, string | null>; baselines: SessionBaselineManager;
+  lastSessionId?: string; lastBranchOverrideSig?: string; lastAppliedRoleSig?: string;
   syncSessionLifecycle(ctx: any): Promise<void>;
 }
 
@@ -332,6 +325,11 @@ export function createManagedWorkspace(
       if (persist) {
         rolesBySession.set(sid, effectiveId);
         ws.trackers.reset(sid, ws.cwd);
+        const curM = !store.isClosed() ? store.getActiveMandate({ sessionId: sid }) : null;
+        if (curM) {
+          ws.trackers.get(sid).recordObservedMandateRev(curM.id, curM.rev);
+          backupProtectedMediaBaselines(ws.cwd, [curM.goal, ...curM.constraints, ...curM.acceptance].join("\n"), ws.trackers.get(sid).getBaselineSnapshot(ws.cwd));
+        }
         try { pi.appendEntry?.("omp-enhance-role", { roleId: effectiveId }); } catch {}
       }
       ws.lastSessionId = sid; ws.lastBranchOverrideSig = branchOverrideSignature(c); ws.lastAppliedRoleSig = roleOverrideSig(role);

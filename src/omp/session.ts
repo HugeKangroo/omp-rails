@@ -7,9 +7,9 @@ import { cancelJobsByIds } from "../jobs/runner.ts";
 import { parseSupervisorDecision, renderSupervisorPrompt, runWithSessionSupervisor, type SessionSupervisorControl, type SupervisorInspector } from "../jobs/supervisor.ts";
 import { formatRuntimeVisionHint } from "../roles/conditioning.ts";
 import {
-  type ActiveTurnBindings, captureConsultationSourceArtifacts, createConsultationBridge, FlowSessionPool,
-  formatActiveConsultationPulse, formatResolvedModelLabel, isRetryableHostError, isSupervisorSteerSubscribeEvent,
-  startStallWatchdog, type WarmSessionHandle,
+  type ActiveTurnBindings, buildConsultationRecord, captureConsultationSourceArtifacts, createConsultationBridge,
+  FlowSessionPool, formatActiveConsultationPulse, formatResolvedModelLabel, isRetryableHostError,
+  isSupervisorSteerSubscribeEvent, startStallWatchdog, type WarmSessionHandle,
 } from "./session-pool.ts";
 import { buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
 
@@ -217,6 +217,7 @@ export function createOmpRoleSessionRunner(
               observedUsage: extractSessionUsage(childSession), isConsultation: Boolean(consultRole),
               visionCapable: cur.visionCapable, hasVisionConsultant, consultations: cur.consultations,
               nodeId: cur.stepCtx.nodeId, nodeAcceptance: cur.stepCtx.nodeAcceptance,
+              isFinalContractStage: cur.stepCtx.isFinalContractStage,
             });
             if (consultRole) {
               const sourceArtifacts = captureConsultationSourceArtifacts(cur.stepCtx.cwd, envelope.artifacts);
@@ -226,19 +227,16 @@ export function createOmpRoleSessionRunner(
                   cwd: cur.stepCtx.cwd, store: cur.stepCtx.store, role: consultRole, mandate: cur.stepCtx.mandate,
                   upstreamHandoff: envelope, userSteers: cur.stepCtx.userSteers, toTarget: cur.stepCtx.role.id,
                   flowId: cur.stepCtx.flowId, observer: bridge.observer, supervisor: cur.stepCtx.supervisor, signal: bridge.signal,
+                  isConsultation: true,
                   runner: createOmpRoleSessionRunner(pi, hostCtx, settings, roles, consultationDepth + 1, isProjectTrusted),
                 });
-                const inspectedFiles = bridge.getInspectedFiles();
-                const inspectedPaths = [...new Set([...bridge.getInspectedPaths(), ...(delegated.ok ? delegated.envelope.artifacts.map((a) => a.path) : [])])].sort();
-                const rec: ConsultationRecord = {
-                  targetRole: consultRole.id, ...(delegated.ok ? { handoffId: delegated.envelope.id } : {}),
-                  verdict: delegated.ok ? delegated.envelope.verdict : delegated.status, inspectedPaths,
-                  ...(inspectedFiles.length > 0 ? { inspectedFiles } : {}),
-                  ...(sourceArtifacts.length > 0 ? { sourceArtifacts } : {}), returnedAt: new Date().toISOString(),
-                };
+                const rec = buildConsultationRecord({
+                  cwd: cur.stepCtx.cwd, targetRole: consultRole.id, delegated,
+                  inspectedPaths: bridge.getInspectedPaths(), inspectedFiles: bridge.getInspectedFiles(), sourceArtifacts,
+                });
                 cur.consultations.push(rec);
                 if (cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
-                  try { cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: consultRole.id, target: cur.stepCtx.role.id, text: `Consultation @${consultRole.id} -> ${rec.verdict}${inspectedPaths.length ? ` (${inspectedPaths.slice(0, 6).join(", ")})` : ""}` }); } catch {}
+                  try { cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: consultRole.id, target: cur.stepCtx.role.id, text: `Consultation @${consultRole.id} -> ${rec.verdict}${rec.inspectedPaths.length ? ` (${rec.inspectedPaths.slice(0, 6).join(", ")})` : ""}` }); } catch {}
                 }
                 return { content: [{ type: "text", text: JSON.stringify({ handoff: envelope, delegated, consultation: rec }, null, 2) }], ...(!delegated.ok ? { isError: true } : {}) };
               } finally { bridge.finish(); }
@@ -304,12 +302,14 @@ export function createOmpRoleSessionRunner(
         }
         stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
       } else {
+        const isConsultStage = consultationDepth > 0 || stepCtx.isConsultation === true;
         const extraStageTools = buildStageCompanionTools(pi, stepCtx, settings ?? DEFAULT_ENHANCE_SETTINGS, (jobId) => turnRef.current.stageStartedJobIds.add(jobId), {
-          getStepCtx: () => turnRef.current.stepCtx, isConsultationStage: consultationDepth > 0,
+          getStepCtx: () => turnRef.current.stepCtx, isConsultationStage: isConsultStage,
           onSelfMandateUpdated: (m) => { turnRef.current.stepCtx.mandate = m; turnRef.current.stepCtx.observer?.onStageMandateSynced?.(turnRef.current.stageId, m); },
+          getLocalChecklist: () => turnRef.current.localChecklist ?? null,
           onLocalChecklistUpdated: (cl) => { turnRef.current.localChecklist = cl; },
         });
-        const baseCond = consultationDepth > 0 ? stepCtx.conditioningPrompt.replace(/^Acceptance-Draft rule:[^\n]*\n?/m, "") : stepCtx.conditioningPrompt;
+        const baseCond = isConsultStage ? stepCtx.conditioningPrompt.replace(/^Acceptance-Draft rule:[^\n]*\n?/m, "") : stepCtx.conditioningPrompt;
         const vHint = !baseCond.includes("\nRuntimeVision: ") ? formatRuntimeVisionHint(bindings.visionCapable, stepCtx.role.id) : null;
         const sysPrompt = vHint ? baseCond.replace("\nStance:\n", `\n${vHint}\nStance:\n`) : baseCond;
         stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
@@ -385,6 +385,7 @@ export function createOmpRoleSessionRunner(
             ...(cancelled ? { cancelledByUser: true } : {}),
             ...(cur.boundaryViolations.length > 0 ? { boundaryViolations: cur.boundaryViolations } : {}),
             ...(hostError ? { hostError, retryableHostError: isRetryableHostError(hostError) } : {}),
+            ...(cur.localChecklist ? { localChecklist: cur.localChecklist } : {}),
           };
         };
 

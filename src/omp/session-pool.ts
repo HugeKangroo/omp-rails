@@ -1,51 +1,29 @@
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { hashFileExactSync, type SnapshotEntry } from "../core/fs.ts";
 import type { TurnTracker } from "../core/policy.ts";
 import { resolveModelSpec } from "../core/settings.ts";
 import type {
-  ArtifactRecord, ConsultationRecord, HandoffEnvelope, InspectedArtifactRef, SupervisorActiveConsultation,
+  ArtifactRecord, ConsultationLocalChecklist, ConsultationRecord, ConsultationSampleProvenance,
+  HandoffEnvelope, InspectedArtifactRef, ObservedToolCall, SupervisorActiveConsultation,
 } from "../core/types.ts";
-import { VISUAL_ARTIFACT_EXT_RE } from "../flow/media-check.ts";
-import type { FlowObserver, RoleSessionPoolLike, RoleStepContext } from "../flow/orchestrator.ts";
+import { IMAGE_ARTIFACT_EXT_RE, verifySampleMatchesVideo, VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE } from "../flow/media-check.ts";
+import type { ExecuteRoleStepResult, FlowObserver, RoleSessionPoolLike, RoleStepContext } from "../flow/orchestrator.ts";
 
 export interface ActiveConsultationState {
-  targetRole: string;
-  startedMs: number;
-  lastProgressMs: number;
-  childCalls: number;
-  childEvents: number;
-  lastChildActivity?: string;
-  abortController: AbortController;
+  targetRole: string; startedMs: number; lastProgressMs: number; childCalls: number;
+  childEvents: number; lastChildActivity?: string; abortController: AbortController;
 }
-
 export interface ActiveTurnBindings {
-  stepCtx: RoleStepContext;
-  childTracker: TurnTracker;
-  baselineSnap: ReadonlyMap<string, SnapshotEntry> | null;
-  baselineConfigSnap: ReadonlyMap<string, SnapshotEntry> | null;
-  stageId: string;
-  turnStartMessageIndex: number;
-  stageStartedJobIds: Set<string>;
-  submittedEnvelope: HandoffEnvelope | null;
-  boundaryViolations: string[];
-  touchActivity: () => void;
-  activeConsultation: ActiveConsultationState | null;
-  consultations: ConsultationRecord[];
-  visionCapable: boolean | null;
-  localChecklist?: { acceptance: string[]; constraints: string[] } | null;
+  stepCtx: RoleStepContext; childTracker: TurnTracker; baselineSnap: ReadonlyMap<string, SnapshotEntry> | null;
+  baselineConfigSnap: ReadonlyMap<string, SnapshotEntry> | null; stageId: string; turnStartMessageIndex: number;
+  stageStartedJobIds: Set<string>; submittedEnvelope: HandoffEnvelope | null; boundaryViolations: string[];
+  touchActivity: () => void; activeConsultation: ActiveConsultationState | null; consultations: ConsultationRecord[];
+  visionCapable: boolean | null; localChecklist?: { acceptance: string[]; constraints: string[] } | null;
 }
-
 export interface WarmSessionHandle {
-  key: string;
-  flowId: string;
-  nodeId: string;
-  roleId: string;
-  cwd: string;
-  session: any;
-  modelLabel: string;
-  visionCapable: boolean | null;
-  turnRef: { current: ActiveTurnBindings };
-  disposed: boolean;
+  key: string; flowId: string; nodeId: string; roleId: string; cwd: string; session: any;
+  modelLabel: string; visionCapable: boolean | null; turnRef: { current: ActiveTurnBindings }; disposed: boolean;
 }
 
 export function isSupervisorSteerSubscribeEvent(ev: any): boolean {
@@ -80,22 +58,94 @@ export function formatActiveConsultationPulse(
   };
 }
 
+const READ_SELECTOR_TAIL_RE = /(?::\d+(?:\.\d+)?s?(?:-\d+(?:\.\d+)?s?)?(?::raw)?|:raw)$/i;
+const MAX_SAMPLE_COPY_BYTES = 24 * 1024 * 1024;
+
+function captureConsultationReadCall(
+  cwd: string, call: ObservedToolCall, inspected: Set<string>, files: Map<string, InspectedArtifactRef>,
+): void {
+  if (call.isError || call.toolName !== "read") return;
+  const resolvedRoot = path.resolve(cwd);
+  for (const raw of call.touchedPaths ?? []) {
+    if (!raw) continue;
+    inspected.add(raw);
+    const clean = raw.replace(READ_SELECTOR_TAIL_RE, "");
+    if (!clean) continue;
+    const abs = path.isAbsolute(clean) ? clean : path.resolve(resolvedRoot, clean);
+    const h = hashFileExactSync(abs);
+    if (!h) continue;
+    let storedPath: string | undefined;
+    const relFromRoot = path.relative(resolvedRoot, abs);
+    const outside = relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot);
+    if (outside && VISUAL_ARTIFACT_EXT_RE.test(abs) && h.byteSize <= MAX_SAMPLE_COPY_BYTES) {
+      try {
+        const dir = path.join(resolvedRoot, ".omp-enhance", "consult-samples");
+        mkdirSync(dir, { recursive: true });
+        const ext = path.extname(abs).toLowerCase() || ".bin";
+        const destAbs = path.join(dir, `${h.sha256}${ext}`);
+        if (!existsSync(destAbs)) copyFileSync(abs, destAbs);
+        storedPath = `.omp-enhance/consult-samples/${h.sha256}${ext}`;
+      } catch {}
+    }
+    const key = `${clean}\0${h.sha256}`;
+    files.set(key, { path: clean, sha256: h.sha256, ...(storedPath ? { storedPath } : {}) });
+  }
+}
+
+export function buildConsultationRecord(input: {
+  cwd: string; targetRole: string; delegated: ExecuteRoleStepResult;
+  inspectedPaths: readonly string[]; inspectedFiles: readonly InspectedArtifactRef[];
+  sourceArtifacts: readonly InspectedArtifactRef[];
+}): ConsultationRecord {
+  const { cwd, targetRole, delegated, sourceArtifacts } = input;
+  const inspectedFiles = [...input.inspectedFiles];
+  const inspectedPaths = [...new Set([...input.inspectedPaths, ...(delegated.ok ? delegated.envelope.artifacts.map((a) => a.path) : [])])].sort();
+  const sampleProvenance: ConsultationSampleProvenance[] = [];
+  for (const src of sourceArtifacts) {
+    if (inspectedFiles.some((f) => f.sha256 === src.sha256)) {
+      sampleProvenance.push({ samplePath: src.path, sampleSha256: src.sha256, sourcePath: src.path, sourceSha256: src.sha256, method: "direct_read" });
+      continue;
+    }
+    if (!VIDEO_ARTIFACT_EXT_RE.test(src.path)) continue;
+    const vidAbs = path.resolve(cwd, src.path);
+    if (!existsSync(vidAbs)) continue;
+    for (const f of inspectedFiles) {
+      if (!IMAGE_ARTIFACT_EXT_RE.test(f.path)) continue;
+      const sampleAbs = f.storedPath ? path.resolve(cwd, f.storedPath) : (path.isAbsolute(f.path) ? f.path : path.resolve(cwd, f.path));
+      if (!existsSync(sampleAbs)) continue;
+      const px = verifySampleMatchesVideo(vidAbs, src.sha256, sampleAbs);
+      if (px.decodable && px.matched) {
+        sampleProvenance.push({ samplePath: f.path, sampleSha256: f.sha256, sourcePath: src.path, sourceSha256: src.sha256, method: "pixel_match", ...(px.mae !== undefined ? { mae: px.mae } : {}) });
+      }
+    }
+  }
+  const observations = delegated.ok
+    ? [delegated.envelope.summary, ...delegated.envelope.verifiedFacts.map((v) => `${v.claim} [${v.evidenceRef}]`)].map((s) => s.trim()).filter(Boolean).slice(0, 12)
+    : [];
+  const uncoveredItems = delegated.ok
+    ? [...delegated.envelope.openRisks, ...(delegated.envelope.verificationScope?.unchecked ?? []), ...(delegated.envelope.verificationScope?.environmentGaps ?? [])].map((s) => s.trim()).filter(Boolean)
+    : [];
+  const localChecklist: ConsultationLocalChecklist | undefined = delegated.ok && delegated.localChecklist && (delegated.localChecklist.acceptance.length > 0 || delegated.localChecklist.constraints.length > 0)
+    ? delegated.localChecklist : undefined;
+  return {
+    targetRole, ...(delegated.ok ? { handoffId: delegated.envelope.id } : {}),
+    verdict: delegated.ok ? delegated.envelope.verdict : delegated.status, inspectedPaths,
+    ...(inspectedFiles.length > 0 ? { inspectedFiles } : {}),
+    ...(sourceArtifacts.length > 0 ? { sourceArtifacts: [...sourceArtifacts] } : {}),
+    ...(sampleProvenance.length > 0 ? { sampleProvenance } : {}),
+    ...(localChecklist ? { localChecklist } : {}),
+    ...(observations.length > 0 ? { observations } : {}),
+    ...(uncoveredItems.length > 0 ? { uncoveredItems } : {}),
+    returnedAt: new Date().toISOString(),
+  };
+}
+
 export function createForegroundConsultationObserver(cwd: string): {
   observer: FlowObserver; getInspectedPaths: () => string[]; getInspectedFiles: () => InspectedArtifactRef[];
 } {
   const inspected = new Set<string>(), files = new Map<string, InspectedArtifactRef>();
   return {
-    observer: {
-      onToolEnd: (_sid, call) => {
-        if (call.isError || call.toolName !== "read") return;
-        for (const p of call.touchedPaths ?? []) {
-          if (!p) continue;
-          inspected.add(p);
-          const h = hashFileExactSync(path.resolve(cwd, p));
-          if (h) files.set(`${p}\0${h.sha256}`, { path: p, sha256: h.sha256 });
-        }
-      },
-    },
+    observer: { onToolEnd: (_sid, call) => captureConsultationReadCall(cwd, call, inspected, files) },
     getInspectedPaths: () => [...inspected].sort(),
     getInspectedFiles: () => [...files.values()].sort((a, b) => a.path.localeCompare(b.path)),
   };
@@ -143,14 +193,7 @@ export function createConsultationBridge(cur: ActiveTurnBindings, targetRole: st
     },
     onToolEnd: (sid, call) => {
       markProgress(call.summary ?? call.toolName, true);
-      if (!call.isError && call.toolName === "read") {
-        for (const p of call.touchedPaths ?? []) {
-          if (!p) continue;
-          inspected.add(p);
-          const h = hashFileExactSync(path.resolve(cwd, p));
-          if (h) inspectedFiles.set(`${p}\0${h.sha256}`, { path: p, sha256: h.sha256 });
-        }
-      }
+      captureConsultationReadCall(cwd, call, inspected, inspectedFiles);
       base?.onToolEnd?.(sid, call);
     },
     onSupervisorNote: (sid, note) => { base?.onSupervisorNote?.(sid, note); },

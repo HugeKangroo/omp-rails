@@ -164,23 +164,26 @@ export class FlowInputSyncCoordinator {
     flowId: string;
     sessionId: string;
     minRev: number;
-    onSettled: (reportPayload: { flowId: string; settlementKey: string; report: string; mandateRev: number }) => void;
+    onSettled: (reportPayload: { flowId: string; settlementKey: string; report: string; mandateRev: number }) => boolean | void;
     buildReport: (ws: ManagedWorkspace, flowId: string) => { settlementKey: string; report: string; mandateRev: number } | null;
   }): void {
     const key = `${input.sessionId}::${input.flowId}`;
     const prev = this.remoteWatches.get(key);
     if (prev) { clearInterval(prev.timer); this.remoteWatches.delete(key); }
+    let emptyTicks = 0;
     const timer = setInterval(() => {
       if (input.ws.store.isClosed()) { clearInterval(timer); this.remoteWatches.delete(key); return; }
       const cp = input.ws.store.getFlowCheckpoint(input.flowId);
       if (!cp || cp.status === "running") return;
       const mandate = input.ws.store.getMandate(cp.mandateId);
       if (mandate && mandate.rev < input.minRev) return;
-      clearInterval(timer);
-      this.remoteWatches.delete(key);
       const built = input.buildReport(input.ws, input.flowId);
-      if (built) input.onSettled({ flowId: input.flowId, ...built });
-    }, 400);
+      const handled = built ? input.onSettled({ flowId: input.flowId, ...built }) : false;
+      if (handled !== false || ++emptyTicks >= 6) {
+        clearInterval(timer);
+        this.remoteWatches.delete(key);
+      }
+    }, 200);
     timer.unref?.();
     this.remoteWatches.set(key, { flowId: input.flowId, sessionId: input.sessionId, ws: input.ws, minRev: input.minRev, timer });
   }

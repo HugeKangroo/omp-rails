@@ -1,9 +1,10 @@
-import { canRoleDispatch } from "./core/policy.ts";
+import { canRoleDispatch, MUTATING_HOST_TOOLS } from "./core/policy.ts";
 import {
   modelSupportsVision,
   resolveDefaultGlobalRolesDir,
   resolveModelSpec,
 } from "./core/settings.ts";
+import { backupProtectedMediaBaselines } from "./flow/media-check.ts";
 import type { RoleSessionRunner } from "./flow/orchestrator.ts";
 import { reconcileJobs } from "./jobs/runner.ts";
 import { registerEnhanceCommands } from "./omp/commands.ts";
@@ -65,7 +66,8 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       const role = ws.getActiveRole(ctx);
       if (!role) return undefined;
 
-      ws.trackers.get(sid).beginTurn(ws.cwd, true);
+      const tracker = ws.trackers.get(sid);
+      tracker.beginTurn(ws.cwd, true);
       const userTurn = extractLatestUserTurn(event, ctx);
       if (userTurn) {
         fgWorkflow.observeUserTurn(sid, userTurn);
@@ -75,6 +77,10 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
         if (fallbackInputId) hub.inputSync.setCurrentUserTurn(sid, fallbackInputId);
       }
       const mandate = ws.store.getActiveMandate({ sessionId: sid });
+      if (mandate) {
+        tracker.recordObservedMandateRev(mandate.id, mandate.rev);
+        backupProtectedMediaBaselines(ws.cwd, [mandate.goal, ...mandate.constraints, ...mandate.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
+      }
       const fgPhase = fgWorkflow.getActivePhaseContext(sid, ws.cwd, role, mandate?.goal);
       const effectiveRole = fgPhase?.effectiveRole ?? role;
       const effectiveModel =
@@ -131,6 +137,10 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       const toolName = event?.toolName ?? event?.name ?? "", input = event?.input ?? event?.args;
       const toolMeta = pi.getAllTools?.().find((t: any) => t?.name === toolName);
       const decision = tracker.checkToolCallAllowed(ws.cwd, effectiveRole, { toolName, input, ...(toolMeta ? { toolMeta } : {}) }, ws.roles);
+      if (!decision.block && (MUTATING_HOST_TOOLS as readonly string[]).includes(toolName)) {
+        const m = !ws.store.isClosed() ? ws.store.getActiveMandate({ sessionId: sid }) : null;
+        if (m) backupProtectedMediaBaselines(ws.cwd, [m.goal, ...m.constraints, ...m.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
+      }
       return decision.block ? decision : undefined;
     } catch { return undefined; }
   });

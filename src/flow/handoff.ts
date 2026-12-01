@@ -108,7 +108,7 @@ export interface CreateHandoffInput {
   openRisks?: readonly string[]; questionsForUser?: readonly string[]; feedbackForUpstream?: string | null;
   observedUsage?: UsageSummary | null; isConsultation?: boolean;
   visionCapable?: boolean | null; hasVisionConsultant?: boolean; consultations?: readonly ConsultationRecord[];
-  nodeId?: string; nodeAcceptance?: readonly string[];
+  nodeId?: string; nodeAcceptance?: readonly string[]; isFinalContractStage?: boolean;
 }
 
 export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelope {
@@ -379,21 +379,26 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
         ...(normalizedChecks && normalizedChecks.length > 0 ? { checks: normalizedChecks } : {}),
       }
     : undefined;
+  const mandateScopeText = [mandate.goal, ...getEffectiveMandateConstraints(mandate), ...getEffectiveMandateAcceptance(mandate, { nodeAcceptance: input.nodeAcceptance })].join("\n");
   if (input.verdict === "ready" && !input.isConsultation) {
     const coverageSpecs = [...(input.role.exit.expectedCoverage ?? []), ...(input.expectedCoverage ?? [])];
     if (coverageSpecs.length > 0) verifyDeliverableCoverage(resolvedCwd, coverageSpecs, normalizedScope);
     const contracts = [...(input.role.exit.evidenceContracts ?? []), ...(input.evidenceContracts ?? [])];
     verifyEvidenceGapConsistency(resolvedCwd, observedCalls, verifiedFacts, summary, normalizedScope, contracts);
+    const includeGlobal = input.isFinalContractStage ?? (input.toTarget === undefined || input.toTarget === "user");
     verifyAcceptanceDeliverables({
       cwd: resolvedCwd, mandate, afterPaths, artifacts, observedCalls, verifiedFacts, scope: normalizedScope,
-      nodeId: input.nodeId, nodeAcceptance: input.nodeAcceptance, readOnly: isRoleReadOnly(input.role),
-      includeUserGlobal: !input.nodeId || input.toTarget === "user" || mandate.rev > 1,
+      nodeId: input.nodeId, roleId: input.role.id, nodeAcceptance: input.nodeAcceptance,
+      readOnly: isRoleReadOnly(input.role), includeUserGlobal: includeGlobal,
     });
     if (input.visionCapable === false && input.hasVisionConsultant === true) {
-      verifyTextOnlyVisualConsultations({ cwd: resolvedCwd, roleId: input.role.id, artifacts, consultations: input.consultations });
+      verifyTextOnlyVisualConsultations({
+        cwd: resolvedCwd, roleId: input.role.id, artifacts, consultations: input.consultations,
+        baselineSnapshot: input.baselineSnapshot, explicitRelPaths, afterPaths,
+        mandateScopeText, summary, verifiedFacts, scope: normalizedScope,
+      });
     }
   }
-  const mandateScopeText = [mandate.goal, ...getEffectiveMandateConstraints(mandate), ...getEffectiveMandateAcceptance(mandate, { nodeAcceptance: input.nodeAcceptance })].join("\n");
   const extraRisks: string[] = evaluateCreativeMediaIntegrity({
     cwd: resolvedCwd, verdict: input.verdict, isConsultation: input.isConsultation, mandateScopeText,
     baselineSnapshot: input.baselineSnapshot, turnChangedSet, deletedSet,

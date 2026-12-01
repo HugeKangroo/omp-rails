@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { hashFileExactSync, normalizeRelPath } from "../core/fs.ts";
 import { computeSettlementKey, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
@@ -74,21 +74,39 @@ const isVariantSiblingStem = (sibPath: string, candPath: string): boolean => {
     || (sRaw.startsWith(cRaw) && /^[-_.\s]/.test(sRaw.slice(cRaw.length)));
 };
 
-function buildCandidateComparison(
-  cwd: string, activeEnvs: readonly HandoffEnvelope[], uniqEnvs: readonly HandoffEnvelope[],
-): { preservedOriginals: Array<{ path: string; sha256: string; byteSize: number }>; candidates: Array<{ path: string; sha256: string; byteSize: number }> } | undefined {
-  const changedMap = new Map<string, { path: string; sha256: string; byteSize: number }>();
-  for (const e of activeEnvs) {
-    for (const a of e.artifacts) {
-      if (a.role === "inspected" || !CREATIVE_MEDIA_EXT_RE.test(a.path)) continue;
-      const live = hashFileExactSync(path.resolve(cwd, a.path));
-      if (!live) continue;
-      if (a.digestKind !== "stat_fingerprint" && live.sha256 !== a.sha256) continue;
-      changedMap.set(a.path, { path: a.path, sha256: live.sha256, byteSize: live.byteSize });
+interface LiveMediaArtifact { path: string; sha256: string; byteSize: number; }
+interface DriftedArtifactRecord { path: string; expectedSha256: string; status: "missing" | "modified"; actualSha256?: string; }
+
+function resolveLiveDeliveredInventory(
+  cwd: string, activeEnvs: readonly HandoffEnvelope[], inheritedChecks: readonly import("../core/types.ts").VerificationCheckItem[] | undefined, negatedSet: ReadonlySet<string>,
+): { liveAll: LiveMediaArtifact[]; liveMedia: LiveMediaArtifact[]; drifted: DriftedArtifactRecord[] } {
+  const agg = aggregatePendingVerification(activeEnvs, { inheritedChecks });
+  const metaByPath = new Map<string, { sha256: string; digestKind?: string; role?: string }>();
+  for (const e of activeEnvs) for (const a of e.artifacts) if (a.role !== "inspected") metaByPath.set(a.path, { sha256: a.sha256, digestKind: a.digestKind, role: a.role });
+  const liveAll: LiveMediaArtifact[] = [], liveMedia: LiveMediaArtifact[] = [], drifted: DriftedArtifactRecord[] = [];
+  for (const s of agg.sourceArtifacts) {
+    if (negatedSet.has(s.path.toLowerCase())) continue;
+    const meta = metaByPath.get(s.path);
+    const expSha = meta?.sha256 ?? s.sha256;
+    const live = hashFileExactSync(path.resolve(cwd, s.path));
+    if (!live) { drifted.push({ path: s.path, expectedSha256: expSha, status: "missing" }); continue; }
+    if (meta?.digestKind !== "stat_fingerprint" && expSha && live.sha256 !== expSha) {
+      drifted.push({ path: s.path, expectedSha256: expSha, actualSha256: live.sha256, status: "modified" });
+      continue;
     }
+    const item: LiveMediaArtifact = { path: s.path, sha256: live.sha256, byteSize: live.byteSize };
+    liveAll.push(item);
+    if (CREATIVE_MEDIA_EXT_RE.test(s.path)) liveMedia.push(item);
   }
-  if (changedMap.size === 0) return undefined;
-  const preservedMap = new Map<string, { path: string; sha256: string; byteSize: number }>();
+  return { liveAll, liveMedia, drifted };
+}
+
+function buildCandidateComparison(
+  cwd: string, liveCandidates: readonly LiveMediaArtifact[], uniqEnvs: readonly HandoffEnvelope[],
+): { preservedOriginals: LiveMediaArtifact[]; candidates: LiveMediaArtifact[] } | undefined {
+  if (liveCandidates.length === 0) return undefined;
+  const changedMap = new Map(liveCandidates.map((c) => [c.path, c]));
+  const preservedMap = new Map<string, LiveMediaArtifact>();
   for (const e of uniqEnvs) {
     for (const a of e.artifacts) {
       if (changedMap.has(a.path) || preservedMap.has(a.path) || !CREATIVE_MEDIA_EXT_RE.test(a.path)) continue;
@@ -141,14 +159,16 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const curRevEnvs = mandate && mandate.rev > 1 ? uniqEnvs.filter((e) => e.mandateRev === mandate.rev) : uniqEnvs;
   const activeEnvs = curRevEnvs.length > 0 ? curRevEnvs : uniqEnvs;
   const negatedSet = new Set(mandate ? extractAcceptanceFileRefs(mandate.acceptance).negated.map((p) => p.toLowerCase()) : []);
-  const deliveredArtifacts = extractDeliveredArtifactPaths(activeEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !negatedSet.has(p.toLowerCase()));
-  const historicalArtifacts = extractDeliveredArtifactPaths(uniqEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !deliveredArtifacts.includes(p));
+  const inv = resolveLiveDeliveredInventory(ws.cwd, activeEnvs, cpSnap?.inheritedVerificationChecks, negatedSet);
+  const deliveredArtifacts = inv.liveAll.map((a) => a.path);
+  const driftedSet = new Set(inv.drifted.map((d) => d.path));
+  const historicalArtifacts = extractDeliveredArtifactPaths(uniqEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !deliveredArtifacts.includes(p) && !driftedSet.has(p));
   const consultations: ConsultationRecord[] = [], seenConsult = new Set<string>();
   for (const e of activeEnvs) for (const c of e.consultations ?? []) {
     const k = c.handoffId ?? `${c.targetRole}:${c.returnedAt}`;
     if (!seenConsult.has(k)) { seenConsult.add(k); consultations.push(c); }
   }
-  const candidateComparison = buildCandidateComparison(ws.cwd, activeEnvs, uniqEnvs);
+  const candidateComparison = buildCandidateComparison(ws.cwd, inv.liveMedia, uniqEnvs);
   const supersededGoal = revisedInFlight ? (opts?.initialGoal ?? rev1?.goal) : undefined, lastRevRec = userRevisions.at(-1) ?? revisions.at(-1);
   const revisionNotice = revisedInFlight && mandate
     ? `AUTHORITATIVE USER REVISION: The user formally revised Flow "${flowId ?? "current"}" in-flight from rev ${effectiveInitialRev} to rev ${mandate.rev}${lastRevRec?.sourceSessionId ? ` (via session ${lastRevRec.sourceSessionId})` : ""}. Authoritative goal is now "${mandate.goal}"${supersededGoal ? ` (superseding "${supersededGoal}")` : ""}. Treat this rev-${mandate.rev} result as the user's latest approved delivery and report it directly — do NOT treat it as an error and do NOT re-dispatch rev ${effectiveInitialRev}.`
@@ -156,8 +176,10 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const preservedFindings = rec.status === "violation" && flowId && !ws.store.isClosed()
     ? ws.store.listFlowBoardEvents(flowId).filter((e) => e.kind === "finding").map((e) => e.text.trim()).filter(Boolean) : [];
   const activeStageDraft = mandate && mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
+  const driftPatch = inv.drifted.length > 0
+    ? { driftedArtifacts: inv.drifted, ...(rec.status === "completed" ? { deliveryState: "artifact_drift" } : {}) } : {};
   return {
-    ...payload, ...(flowId ? { flowId } : {}), ...(mandateId ? { mandateId } : {}),
+    ...payload, ...driftPatch, ...(flowId ? { flowId } : {}), ...(mandateId ? { mandateId } : {}),
     ...(mandate ? { mandateRev: mandate.rev, goal: mandate.goal, constraints: getEffectiveMandateConstraints(mandate), acceptance: getEffectiveMandateAcceptance(mandate), ...(activeStageDraft ? { userAcceptance: mandate.acceptance, stageDraft: activeStageDraft } : {}) } : {}),
     ...(effectiveInitialRev !== undefined ? { initialMandateRev: effectiveInitialRev } : {}),
     ...(deliveredArtifacts.length > 0 ? { deliveredArtifacts } : {}),
@@ -252,15 +274,8 @@ export function collectWaitingCandidateDigests(ws: ManagedWorkspace, mandateId: 
   const arts = env?.artifacts.length ? env.artifacts : ws.store.listArtifacts(mandateId);
   const byPath = new Map<string, string>();
   for (const a of arts) {
-    let digest = a.sha256;
-    try {
-      const abs = path.resolve(ws.cwd, a.path);
-      if (existsSync(abs)) {
-        const st = statSync(abs);
-        if (st.isFile()) digest = st.size <= 8 * 1024 * 1024 ? createHash("sha256").update(readFileSync(abs)).digest("hex") : `stat:${st.size}:${Math.trunc(st.mtimeMs)}`;
-      }
-    } catch {}
-    byPath.set(a.path, digest);
+    const live = hashFileExactSync(path.resolve(ws.cwd, a.path));
+    byPath.set(a.path, live?.sha256 ?? a.sha256);
   }
   return [...byPath.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([p, sha256]) => ({ path: p, sha256 }));
 }
@@ -357,51 +372,24 @@ export function deliverClaimedOutboxRecords(input: {
 
 export class SessionDispatchGuard {
   private readonly lastBySessionCwd = new Map<string, SessionDispatchRecord>();
-
-  private key(sessionId: string, cwd: string): string {
-    return `${sessionId}::${cwd}`;
-  }
-
-  recordDispatch(rec: SessionDispatchRecord): void {
-    this.lastBySessionCwd.set(this.key(rec.sessionId, rec.cwd), rec);
-  }
-
-  checkStartAllowed(input: {
-    ws: ManagedWorkspace;
-    sessionId: string;
-    userTurnKey: string | null;
-    basedOnFlowId?: string;
-    basedOnRev?: number;
-  }): { allowed: true } | { allowed: false; payload: Record<string, unknown> } {
+  private key(sessionId: string, cwd: string): string { return `${sessionId}::${cwd}`; }
+  recordDispatch(rec: SessionDispatchRecord): void { this.lastBySessionCwd.set(this.key(rec.sessionId, rec.cwd), rec); }
+  checkStartAllowed(input: { ws: ManagedWorkspace; sessionId: string; userTurnKey: string | null; basedOnFlowId?: string; basedOnRev?: number }): { allowed: true } | { allowed: false; payload: Record<string, unknown> } {
     const { ws, sessionId, userTurnKey, basedOnFlowId, basedOnRev } = input;
     if (ws.store.isClosed()) return { allowed: true };
-
-    // 1) Explicit stale revision provenance guard
     if (basedOnFlowId && basedOnRev !== undefined) {
-      const cp = ws.store.getFlowCheckpoint(basedOnFlowId);
-      const mandate = cp ? ws.store.getMandate(cp.mandateId) : null;
+      const cp = ws.store.getFlowCheckpoint(basedOnFlowId), mandate = cp ? ws.store.getMandate(cp.mandateId) : null;
       if (cp && mandate && mandate.rev > basedOnRev) {
-        const snap = snapshotFromCheckpoint(cp, ws.cwd);
-        const finalEnvelope = cp.lastHandoffId ? ws.store.getHandoff(cp.lastHandoffId) : null;
+        const snap = snapshotFromCheckpoint(cp, ws.cwd), finalEnvelope = cp.lastHandoffId ? ws.store.getHandoff(cp.lastHandoffId) : null;
         return {
           allowed: false,
           payload: enrichAuthoritativeFlowPayload(ws, {
-            started: false,
-            staleRevisionBlocked: true,
-            staleRedispatchBlocked: true,
-            cwd: ws.cwd,
-            flowId: cp.flowId,
-            status: cp.status,
-            basedOnRev,
-            finalEnvelope,
-            stages: snap.stages,
+            started: false, staleRevisionBlocked: true, staleRedispatchBlocked: true, cwd: ws.cwd, flowId: cp.flowId, status: cp.status, basedOnRev, finalEnvelope, stages: snap.stages,
             error: `Refused stale dispatch based on Flow "${cp.flowId}" rev ${basedOnRev}: authoritative revision is now rev ${mandate.rev} ("${mandate.goal}"). Report the rev-${mandate.rev} result instead.`,
           }, { flowId: cp.flowId, mandateId: cp.mandateId, initialMandateRev: basedOnRev }),
         };
       }
     }
-
-    // 2) Same-user-turn re-dispatch guard after cross-window / mid-flight revision
     if (userTurnKey) {
       const prior = this.lastBySessionCwd.get(this.key(sessionId, ws.cwd));
       if (prior && prior.userTurnKey === userTurnKey) {
@@ -409,20 +397,12 @@ export class SessionDispatchGuard {
         const revs = latestMandate ? ws.store.listMandateRevisions(latestMandate.id) : [];
         const hasUserRev = revs.length === 0 || revs.some((r) => r.rev > prior.initialMandateRev && !r.sourceSessionId?.startsWith("stage:"));
         if (latestMandate && latestMandate.rev > prior.initialMandateRev && hasUserRev) {
-          const cp = ws.store.getFlowCheckpoint(prior.flowId);
-          const snap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : ws.room.getSnapshot();
+          const cp = ws.store.getFlowCheckpoint(prior.flowId), snap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : ws.room.getSnapshot();
           const finalEnvelope = cp?.lastHandoffId ? ws.store.getHandoff(cp.lastHandoffId) : null;
           return {
             allowed: false,
             payload: enrichAuthoritativeFlowPayload(ws, {
-              started: false,
-              staleRedispatchBlocked: true,
-              supersededByFlowId: prior.flowId,
-              cwd: ws.cwd,
-              flowId: prior.flowId,
-              status: cp?.status ?? snap.status,
-              finalEnvelope,
-              stages: snap.stages,
+              started: false, staleRedispatchBlocked: true, supersededByFlowId: prior.flowId, cwd: ws.cwd, flowId: prior.flowId, status: cp?.status ?? snap.status, finalEnvelope, stages: snap.stages,
               error: `Blocked re-dispatching superseded rev-${prior.initialMandateRev} goal in the same user turn: Flow "${prior.flowId}" was formally revised in-flight to rev ${latestMandate.rev} ("${latestMandate.goal}") with no new user instruction in this window. Report the authoritative rev-${latestMandate.rev} result to the user (a new user message is required to start a separate order).`,
             }, { flowId: prior.flowId, mandateId: prior.mandateId, initialMandateRev: prior.initialMandateRev, initialGoal: prior.initialGoal }),
           };

@@ -14,7 +14,7 @@ import { watchBackgroundJob, type SupervisorInspector } from "../jobs/supervisor
 import { applyMandateToolSet, executeMandateParams, parsePatchStringArray } from "./flow-scope-sync.ts";
 import { registerFlowTool } from "./flow-tool.ts";
 import type { WorkspaceHub } from "./hub.ts";
-import { captureConsultationSourceArtifacts, createForegroundConsultationObserver } from "./session-pool.ts";
+import { buildConsultationRecord, captureConsultationSourceArtifacts, createForegroundConsultationObserver } from "./session-pool.ts";
 import type { ForegroundWorkflowController } from "./workflow-fg.ts";
 import type { WorkspaceRuntime } from "./workspace.ts";
 export type { WorkspaceRuntime };
@@ -158,7 +158,11 @@ async function executeJobParams(input: {
 
 export function buildStageCompanionTools(
   pi: any, stepCtx: RoleStepContext, settings: EnhanceSettings, onJobStarted?: (jobId: string) => void,
-  opts?: { getStepCtx?: () => RoleStepContext; isConsultationStage?: boolean; onSelfMandateUpdated?: (mandate: Mandate) => void; onLocalChecklistUpdated?: (cl: { acceptance: string[]; constraints: string[] }) => void },
+  opts?: {
+    getStepCtx?: () => RoleStepContext; isConsultationStage?: boolean; onSelfMandateUpdated?: (mandate: Mandate) => void;
+    getLocalChecklist?: () => { acceptance: string[]; constraints: string[] } | null;
+    onLocalChecklistUpdated?: (cl: { acceptance: string[]; constraints: string[] }) => void;
+  },
 ): any[] {
   const kit = schemaKit(pi), getCtx = (): RoleStepContext => opts?.getStepCtx?.() ?? stepCtx;
   const tools: any[] = [{
@@ -166,7 +170,7 @@ export function buildStageCompanionTools(
     description: "Read the active Mandate, save an additive stage acceptance/constraints draft (or consultation-local checklist), update epistemic-board items, or post/read Flow Board findings.",
     parameters: kit.obj({
       action: kit.en(["set", "get", "add_item", "update_item", "post_board", "read_board"]), goal: kit.str(),
-      constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()),
+      constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()), reason: kit.str(),
       status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES]), kind: kit.en(EPISTEMIC_KINDS),
       statement: kit.str(), evidenceRef: kit.str(), verificationPlan: kit.str(), itemId: kit.str(),
       text: kit.str(), target: kit.str(), afterSeq: kit.num(), limit: kit.num(),
@@ -183,29 +187,31 @@ export function buildStageCompanionTools(
         if (action === "read_board") {
           return toolResult({ entries: ctx.flowId ? ctx.store.listFlowBoardEvents(ctx.flowId, { afterSeq: typeof params.afterSeq === "number" ? params.afterSeq : undefined, limit: typeof params.limit === "number" ? params.limit : 30 }) : [] });
         }
+        if (action === "get" && opts?.isConsultationStage) {
+          return toolResult({ scope: "consultation_local", localChecklist: opts.getLocalChecklist?.() ?? { acceptance: [], constraints: [] }, ...executeMandateParams(ctx.store, params, { lockedMandate: ctx.mandate }) });
+        }
         if (action === "set") {
-          const curMandate = ctx.mandate, reqGoal = asString(params.goal);
+          const curMandate = ctx.mandate, reqGoal = asString(params.goal), reason = asString(params.reason);
           const acceptance = parsePatchStringArray(params.acceptance), constraints = parsePatchStringArray(params.constraints);
           if (opts?.isConsultationStage) {
             const localChecklist = { acceptance: acceptance ?? [], constraints: constraints ?? [] };
             opts.onLocalChecklistUpdated?.(localChecklist);
             return toolResult({ scope: "consultation_local", localChecklist, mandate: curMandate, note: "Saved to consultation-local checklist without modifying global Mandate." });
           }
-          if (reqGoal && !canRoleDispatch(ctx.role) && reqGoal !== curMandate.goal) {
-            throw new Error(`Specialist stage "${ctx.role.id}" cannot replace the Mandate goal; save additive acceptance/constraints draft only.`);
+          if (reqGoal && reqGoal !== curMandate.goal) {
+            throw new Error(`Stage "${ctx.role.id}" cannot replace the user Mandate goal; save an additive acceptance/constraints draft only.`);
           }
-          if (!canRoleDispatch(ctx.role)) {
-            if (acceptance === undefined && constraints === undefined) throw new Error("Stage enhance_mandate set requires acceptance or constraints.");
-            try {
-              const saved = ctx.store.saveMandateStageDraft({ mandateId: curMandate.id, baseRev: curMandate.rev, authorRole: ctx.role.id, nodeId: ctx.nodeId, acceptance, constraints });
-              opts?.onSelfMandateUpdated?.(saved.mandate);
-              return toolResult({ scope: "stage_draft", mandate: saved.mandate, stageDraft: saved.draft, epistemicItems: ctx.store.listEpistemicItems(saved.mandate.id) });
-            } catch (err) {
-              if (err instanceof MandateRevisionConflictError) {
-                return toolResult({ ok: false, conflict: true, mandateId: err.mandateId, baseRev: err.baseRev, currentRev: err.currentRev, currentMandate: err.currentMandate, error: err.message }, true);
-              }
-              throw err;
+          if (acceptance === undefined && constraints === undefined) throw new Error("Stage enhance_mandate set requires acceptance or constraints.");
+          try {
+            const saved = ctx.store.saveMandateStageDraft({ mandateId: curMandate.id, baseRev: curMandate.rev, authorRole: ctx.role.id, nodeId: ctx.nodeId, acceptance, constraints, ...(reason ? { reason } : {}) });
+            backupProtectedMediaBaselines(ctx.cwd, [saved.mandate.goal, ...saved.mandate.constraints, ...saved.mandate.acceptance, ...saved.draft.constraints, ...saved.draft.acceptance].join("\n"), ctx.beforeSnapshot);
+            opts?.onSelfMandateUpdated?.(saved.mandate);
+            return toolResult({ scope: "stage_draft", mandate: saved.mandate, stageDraft: saved.draft, epistemicItems: ctx.store.listEpistemicItems(saved.mandate.id) });
+          } catch (err) {
+            if (err instanceof MandateRevisionConflictError) {
+              return toolResult({ ok: false, conflict: true, mandateId: err.mandateId, baseRev: err.baseRev, currentRev: err.currentRev, currentMandate: err.currentMandate, error: err.message }, true);
             }
+            throw err;
           }
         }
         return toolResult(executeMandateParams(ctx.store, params, { lockedMandate: ctx.mandate }));
@@ -257,20 +263,48 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
       constraints: kit.arr(kit.str()), nonGoals: kit.arr(kit.str()), acceptance: kit.arr(kit.str()),
       expectedCoverage: kit.arr(kit.obj({ filePath: kit.str(), arrayPath: kit.str(), keyField: kit.str(), requiredKeys: kit.arr(kit.anyOf([kit.str(), kit.num()])), label: kit.str() }, ["filePath", "keyField", "requiredKeys"])),
       evidenceContracts: kit.arr(kit.obj({ filePath: kit.str(), expectedCountField: kit.str(), actualCountField: kit.str(), cursorField: kit.str(), hasMoreField: kit.str(), checkStatusField: kit.str(), incompleteStatusValues: kit.arr(kit.str()), missingArrayField: kit.str() }, [])),
-      requestId: kit.str(), idempotencyKey: kit.str(), baseRev: kit.num(), sourceMessageId: kit.str(),
+      requestId: kit.str(), idempotencyKey: kit.str(), baseRev: kit.num(), sourceMessageId: kit.str(), reason: kit.str(),
       mandateId: kit.str(), status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES]), kind: kit.en(EPISTEMIC_KINDS),
       flowId: kit.str(), statement: kit.str(), evidenceRef: kit.str(), verificationPlan: kit.str(), itemId: kit.str(),
     }, ["action"]),
     async execute(params, ctx, _signal, toolCallId) {
       try {
         const originWs = hub.getWorkspace(ctx), ws = hub.resolveTargetWorkspace(originWs, asString(params.cwd), ctx);
-        const sid = originWs.getSessionId(ctx);
-        if (asString(params.action) === "set") {
+        const sid = originWs.getSessionId(ctx), tracker = ws.trackers.get(sid), activeRole = originWs.getActiveRole(ctx);
+        const action = asString(params.action);
+        if (action === "set") {
+          const explicitFlowId = asString(params.flowId), explicitMandateId = asString(params.mandateId);
+          if (activeRole && !canRoleDispatch(activeRole)) {
+            const bound = (explicitFlowId || explicitMandateId)
+              ? ws.store.resolveMandateBinding({ flowId: explicitFlowId, mandateId: explicitMandateId, sessionId: sid }).mandate
+              : ws.store.getActiveMandate({ sessionId: sid });
+            if (bound) {
+              const reqGoal = asString(params.goal), reason = asString(params.reason);
+              if (reqGoal && reqGoal !== bound.goal) throw new Error(`Foreground specialist "${activeRole.id}" cannot replace the user Mandate goal; save an additive acceptance/constraints draft only.`);
+              const acceptance = parsePatchStringArray(params.acceptance), constraints = parsePatchStringArray(params.constraints);
+              if (acceptance === undefined && constraints === undefined) throw new Error("Specialist enhance_mandate set requires acceptance or constraints.");
+              const baseRev = (typeof params.baseRev === "number" && Number.isInteger(params.baseRev)) ? params.baseRev : (tracker.getObservedMandateRev(bound.id) ?? bound.rev);
+              try {
+                const saved = ws.store.saveMandateStageDraft({ mandateId: bound.id, baseRev, authorRole: activeRole.id, acceptance, constraints, ...(reason ? { reason } : {}) });
+                backupProtectedMediaBaselines(ws.cwd, [saved.mandate.goal, ...saved.mandate.constraints, ...saved.mandate.acceptance, ...saved.draft.constraints, ...saved.draft.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
+                return toolResult({ scope: "stage_draft", cwd: ws.cwd, mandate: saved.mandate, stageDraft: saved.draft, epistemicItems: ws.store.listEpistemicItems(saved.mandate.id) });
+              } catch (err) {
+                if (err instanceof MandateRevisionConflictError) {
+                  return toolResult({ ok: false, conflict: true, cwd: ws.cwd, mandateId: err.mandateId, baseRev: err.baseRev, currentRev: err.currentRev, currentMandate: err.currentMandate, error: err.message }, true);
+                }
+                throw err;
+              }
+            }
+          }
           const out = applyMandateToolSet(ws, params, { sessionId: sid, toolCallId }, MANDATE_STATUSES);
           if (out.conflict) return toolResult({ ok: false, conflict: true, cwd: ws.cwd, ...out.conflict }, true);
+          tracker.recordObservedMandateRev(out.mandate.id, out.mandate.rev, true);
+          backupProtectedMediaBaselines(ws.cwd, [out.mandate.goal, ...out.mandate.constraints, ...out.mandate.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
           return toolResult({ cwd: ws.cwd, ...out });
         }
-        return toolResult({ cwd: ws.cwd, ...executeMandateParams(ws.store, params, { sessionId: sid }) });
+        const got = executeMandateParams(ws.store, params, { sessionId: sid });
+        if (action === "get" && "mandate" in got && got.mandate) tracker.recordObservedMandateRev(got.mandate.id, got.mandate.rev, true);
+        return toolResult({ cwd: ws.cwd, ...got });
       } catch (err) { return toolError(err); }
     },
   });
@@ -306,23 +340,15 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
           const delCheck = canRoleDelegateTo(active ?? role, targetRole);
           if (!delCheck.allowed) throw new Error(delCheck.reason ?? `Unknown delegation target role "${toTarget}".`);
           if (ws.settings.flowRoutingMode === "manual" && targetRole!.id !== "vision") {
-            return toolResult({
-              started: false, blockedByRoutingMode: "manual",
-              suggestion: "Automatic delegation is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance.",
-            });
+            return toolResult({ started: false, blockedByRoutingMode: "manual", suggestion: "Automatic delegation is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance." });
           }
           if (ws.settings.flowRoutingMode === "ask" && targetRole!.id !== "vision") {
             if (ctx?.hasUI) {
-              if (typeof ctx?.ui?.confirm !== "function") {
-                return toolResult({ started: false, declined: true, reason: "Interactive confirmation unavailable under flowRoutingMode=ask." });
-              }
+              if (typeof ctx?.ui?.confirm !== "function") return toolResult({ started: false, declined: true, reason: "Interactive confirmation unavailable under flowRoutingMode=ask." });
               const ok = (await ctx.ui.confirm("委派专员执行单轮咨询？", `目录: ${ws.cwd}\n目标角色: ${targetRole!.id}\n摘要: ${summary}`)) === true;
               if (!ok) return toolResult({ started: false, declined: true, reason: "User declined specialist delegation." });
             } else if (params.confirmed !== true) {
-              return toolResult({
-                started: false, requiresConfirmation: true, cwd: ws.cwd, toTarget: targetRole!.id,
-                reason: 'flowRoutingMode is "ask" without interactive UI; confirm and re-call with confirmed=true.',
-              });
+              return toolResult({ started: false, requiresConfirmation: true, cwd: ws.cwd, toTarget: targetRole!.id, reason: 'flowRoutingMode is "ask" without interactive UI; confirm and re-call with confirmed=true.' });
             }
           }
         }
@@ -332,7 +358,6 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
         const effectiveRole = fgPhase?.effectiveRole ?? role;
         const fgVisionCapable = ctx?.model ? modelSupportsVision(ctx.model) : null;
         const fgHasVision = Boolean(ws.roles.has("vision") && effectiveRole.id !== "vision" && canRoleDelegateTo(effectiveRole, ws.roles.get("vision")).allowed);
-        if (mandate) backupProtectedMediaBaselines(ws.cwd, [mandate.goal, ...mandate.constraints, ...mandate.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
         const envelope = createAndVerifyHandoff({
           store: ws.store, role: effectiveRole, cwd: ws.cwd, mandate, sessionId: sid, toTarget,
           parentHandoffId: mandate ? ws.store.getLatestHandoff(mandate.id)?.id ?? null : null,
@@ -353,16 +378,12 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
           const delegated = await executeRoleStep({
             cwd: ws.cwd, store: ws.store, role: targetRole, upstreamHandoff: envelope,
             mandate: ws.store.getMandate(envelope.mandateId)!, toTarget: active?.id ?? "user",
-            observer: fgObs.observer, runner: ws.runnerFor(ctx), supervisor: ws.supervisorFor(ctx), signal,
+            observer: fgObs.observer, runner: ws.runnerFor(ctx), supervisor: ws.supervisorFor(ctx), signal, isConsultation: true,
           });
-          const inspectedFiles = fgObs.getInspectedFiles();
-          const inspectedPaths = [...new Set([...fgObs.getInspectedPaths(), ...(delegated.ok ? delegated.envelope.artifacts.map((a) => a.path) : [])])].sort();
-          const consultation: ConsultationRecord = {
-            targetRole: targetRole.id, ...(delegated.ok ? { handoffId: delegated.envelope.id } : {}),
-            verdict: delegated.ok ? delegated.envelope.verdict : delegated.status, inspectedPaths,
-            ...(inspectedFiles.length > 0 ? { inspectedFiles } : {}),
-            ...(sourceArtifacts.length > 0 ? { sourceArtifacts } : {}), returnedAt: new Date().toISOString(),
-          };
+          const consultation = buildConsultationRecord({
+            cwd: ws.cwd, targetRole: targetRole.id, delegated,
+            inspectedPaths: fgObs.getInspectedPaths(), inspectedFiles: fgObs.getInspectedFiles(), sourceArtifacts,
+          });
           tracker.recordConsultation(consultation);
           const workflowGatesBypassed = Boolean(targetRole.workflow);
           const advisoryNotice = workflowGatesBypassed
@@ -375,14 +396,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
         }
         if (fgPhase && fgWorkflow) {
           const prog = fgWorkflow.onPhaseHandoff({ sessionId: sid, cwd: ws.cwd, role, handoff: envelope });
-          if (prog.gateError) {
-            return toolResult({
-              handoff: envelope, error: prog.gateError, phaseAdvanced: false,
-              ...(prog.gateEvidence ? { gateEvidence: prog.gateEvidence } : {}),
-              ...(prog.cancelled ? { cancelled: true } : {}),
-              ...(prog.held ? { held: true } : {}),
-            }, true);
-          }
+          if (prog.gateError) return toolResult({ handoff: envelope, error: prog.gateError, phaseAdvanced: false, ...(prog.gateEvidence ? { gateEvidence: prog.gateEvidence } : {}), ...(prog.cancelled ? { cancelled: true } : {}), ...(prog.held ? { held: true } : {}) }, true);
           return toolResult({ handoff: envelope, workflowProgress: prog });
         }
         return toolResult({ handoff: envelope });

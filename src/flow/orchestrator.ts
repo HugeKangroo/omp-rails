@@ -49,7 +49,7 @@ export interface RoleStepContext {
   reuseSession?: boolean; keepSessionWarm?: boolean;
   modelOverride?: string; repairFeedback?: string; replyText?: string;
   nodeBrief?: string; nodeAcceptance?: readonly string[]; boardContext?: string; stallTimeoutMs?: number;
-  sessionPool?: RoleSessionPoolLike;
+  sessionPool?: RoleSessionPoolLike; isConsultation?: boolean; isFinalContractStage?: boolean;
 }
 export interface RoleTurnOutcome {
   envelope: HandoffEnvelope | null; observedCalls: ObservedToolCall[];
@@ -63,6 +63,7 @@ export interface RoleTurnOutcome {
   stalled?: { idleSec: number; currentModel?: string } | null;
   sessionWarm?: boolean;
   modelLabel?: string;
+  localChecklist?: { acceptance: string[]; constraints: string[] } | null;
 }
 export interface RoleSessionRunner {
   runRoleTurn(ctx: RoleStepContext): Promise<RoleTurnOutcome>;
@@ -76,10 +77,10 @@ export interface ExecuteRoleStepInput {
   reuseSession?: boolean; keepSessionWarm?: boolean;
   modelOverride?: string; repairFeedback?: string; replyText?: string;
   nodeBrief?: string; nodeAcceptance?: readonly string[]; boardContext?: string; stallTimeoutMs?: number;
-  sessionPool?: RoleSessionPoolLike;
+  sessionPool?: RoleSessionPoolLike; isConsultation?: boolean; isFinalContractStage?: boolean;
 }
 export type ExecuteRoleStepResult =
-  | { ok: true; envelope: HandoffEnvelope; sessionWarm?: boolean; modelLabel?: string }
+  | { ok: true; envelope: HandoffEnvelope; sessionWarm?: boolean; modelLabel?: string; localChecklist?: { acceptance: string[]; constraints: string[] } | null }
   | { ok: false; status: "violation"; violations: string[]; reason: string }
   | { ok: false; status: "host_error"; reason: string; hostError: string; retryable?: boolean; modelLabel?: string }
   | { ok: false; status: "stalled"; reason: string; idleSec: number; modelLabel?: string }
@@ -173,6 +174,8 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     ...(input.nodeAcceptance?.length ? { nodeAcceptance: input.nodeAcceptance } : {}),
     ...(input.stallTimeoutMs ? { stallTimeoutMs: input.stallTimeoutMs } : {}),
     ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),
+    ...(input.isConsultation ? { isConsultation: true } : {}),
+    ...(input.isFinalContractStage !== undefined ? { isFinalContractStage: input.isFinalContractStage } : {}),
   });
 
   if (outcome.preemptedForRevision && !outcome.envelope && !input.signal?.aborted && !input.observer?.isCancelled?.()) {
@@ -228,7 +231,11 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     if (input.store.getHandoff(outcome.envelope.id)) input.store.saveHandoff(outcome.envelope);
   }
   input.observer?.onStageEnd?.(stageId, { status: outcome.envelope.verdict, outcome });
-  return { ok: true, envelope: outcome.envelope, ...(outcome.sessionWarm ? { sessionWarm: true } : {}), ...(outcome.modelLabel ? { modelLabel: outcome.modelLabel } : {}) };
+  return {
+    ok: true, envelope: outcome.envelope, ...(outcome.sessionWarm ? { sessionWarm: true } : {}),
+    ...(outcome.modelLabel ? { modelLabel: outcome.modelLabel } : {}),
+    ...(outcome.localChecklist ? { localChecklist: outcome.localChecklist } : {}),
+  };
 }
 
 export interface ExecuteRoleFlowInput {
@@ -292,6 +299,7 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
       cwd: input.cwd, store: input.store, role, mandate: currentMandate, upstreamHandoff: upstream,
       ...(input.userSteers ? { userSteers: input.userSteers } : {}), runner: input.runner,
       toTarget, repairTargetRoleId: effectiveRepairTarget, ...(input.flowId ? { flowId: input.flowId } : {}),
+      isFinalContractStage: idx === contractTargetIdx || toTarget === "user",
       stageId, round: repairRound, observer: input.observer,
       ...(pendingFeedback ? { repairFeedback: pendingFeedback } : {}),
       ...(input.supervisor ? { supervisor: input.supervisor } : {}), ...(input.signal ? { signal: input.signal } : {}),
