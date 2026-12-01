@@ -1,13 +1,33 @@
-import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
+import { canRoleDispatch, isHostToolPermitted, isInternalRole, isRoleReadOnly } from "../core/policy.ts";
 import type { EpistemicItem, FlowUserSteer, HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
 
 const DEFAULT_MAX_EPISTEMIC_ITEMS = 50;
+const EXTERNAL_PROBE_TOOLS = ["web_search", "search_web", "read", "web_fetch", "fetch", "bash"] as const;
 
 export const sanitizeConditioningText = (text: string): string =>
   text.replace(/<\/?omp-enhance-conditioning\s*>/gi, (tag) => tag.replaceAll("<", "&lt;").replaceAll(">", "&gt;"));
 
 const bullets = (title: string, values: readonly string[]): string[] =>
   [title, ...(values.length ? values.map((v) => `- ${sanitizeConditioningText(v)}`) : ["- (none)"])];
+
+export function formatExternalLookupHint(role: RoleSpec, availableTools?: readonly string[]): string {
+  const ro = isRoleReadOnly(role), disp = canRoleDispatch(role);
+  const tools = new Set(
+    availableTools !== undefined
+      ? availableTools
+      : EXTERNAL_PROBE_TOOLS.filter((t) => isHostToolPermitted(role, t, "stage", ro, disp)),
+  );
+  const search = ["web_search", "search_web"].filter((t) => tools.has(t));
+  const fullText = [
+    ...(tools.has("read") ? ["read(url)"] : []),
+    ...["web_fetch", "fetch"].filter((t) => tools.has(t)),
+    ...(tools.has("bash") ? ["bash(curl)"] : []),
+  ];
+  if (search.length === 0 && fullText.length === 0) {
+    return "ExternalLookup: unavailable (restricted by role/project policy — do not invent external facts; disclose missing external access in openRisks/environmentGaps)";
+  }
+  return `ExternalLookup: search=[${search.join(", ") || "none"}]; full_text=[${fullText.join(", ") || "none"}]`;
+}
 
 export function formatRuntimeVisionHint(visionCapable: boolean | null | undefined, roleId?: string): string | null {
   if (visionCapable === true) {
@@ -26,21 +46,27 @@ export function formatRuntimeVisionHint(visionCapable: boolean | null | undefine
 export interface TrustedPeerRoleGroup { cwd: string; roles: readonly { id: string; name: string; description: string }[]; }
 export interface RenderConditioningBlockInput {
   role: RoleSpec; mandate?: Mandate | null; epistemicItems?: readonly EpistemicItem[]; upstreamHandoff?: HandoffEnvelope | null;
-  visionCapable?: boolean | null; userSteers?: readonly FlowUserSteer[]; availableRoles?: readonly RoleSpec[];
-  trustedPeerRoles?: readonly TrustedPeerRoleGroup[]; activeWorkloads?: readonly string[]; maxEpistemicItems?: number;
+  visionCapable?: boolean | null; availableTools?: readonly string[]; userSteers?: readonly FlowUserSteer[];
+  availableRoles?: readonly RoleSpec[]; trustedPeerRoles?: readonly TrustedPeerRoleGroup[];
+  activeWorkloads?: readonly string[]; maxEpistemicItems?: number;
 }
 
 export function renderConditioningBlock(input: RenderConditioningBlockInput): string {
-  const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, visionCapable, userSteers = [], availableRoles = [], trustedPeerRoles = [], activeWorkloads = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS } = input;
+  const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, visionCapable, availableTools, userSteers = [], availableRoles = [], trustedPeerRoles = [], activeWorkloads = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS } = input;
   const permissions = role.permissions, visionHint = formatRuntimeVisionHint(visionCapable, role.id);
+  const externalLookupHint = formatExternalLookupHint(role, availableTools);
   const lines = [
     "<omp-enhance-conditioning>", `## Active Role: ${role.id}`, `Name: ${sanitizeConditioningText(role.name)}`, `Source: ${role.source}`,
     ...(role.model || role.thinking ? [`ModelPref: model=${role.model ?? "inherit"}; thinking=${role.thinking ?? "inherit"}`] : []),
-    ...(visionHint ? [visionHint] : []), "Stance:", sanitizeConditioningText(role.stance.trim()),
+    ...(visionHint ? [visionHint] : []), externalLookupHint, "Stance:", sanitizeConditioningText(role.stance.trim()),
     "Method:", ...role.method.map((step, index) => `${index + 1}. ${sanitizeConditioningText(step)}`),
     `Permissions: ${permissions.capabilities ? `capabilities=${permissions.capabilities.join(", ") || "(none)"}; ` : ""}tools=${permissions.tools?.join(", ") || (permissions.tools ? "(none)" : (permissions.capabilities ? "(by-capability)" : "(unrestricted)"))}${permissions.denyTools?.length ? `; deny=${permissions.denyTools.join(", ")}` : ""}; writable=${permissions.writable?.join(", ") || (permissions.writable ? "(none)" : "(unrestricted)")}; protected=${permissions.protected?.join(", ") || "(none)"}${permissions.dispatch ? "; dispatch=true" : ""}${permissions.mcp ? "; mcp=true" : ""}`,
     `Exit: require_tool_evidence=${role.exit.requireToolEvidence}`,
-    ...(!canRoleDispatch(role) ? ["VerificationScope rule: Put ONLY unsatisfied mandate-required acceptance checks or missing prerequisites blocking required checks in verificationScope.unchecked / environmentGaps; put unrequested FYI notes in openRisks. Prompt/spec text is NEVER proof — verify actual measured outputs/files."] : []),
+    "Research rule: Verify locally when workspace primary sources suffice (skip unnecessary web searches). When external standards/APIs/practices affect a decision and local evidence is missing, stale, or conflicting, read primary sources directly: one clear authoritative rule closes a factual question (stop researching once the authoritative primary text closes the question — avoid secondary specs or speculative detours unless a concrete conflict remains); compare multiple sources only for open design choices or conflicts. Search snippets, HTTP 200 status, or thin/truncated page reads (<1KB or TOC-only) are NOT full-text proof.",
+    ...(!canRoleDispatch(role) ? [
+      "Key-premise self-check: Before final handoff, re-read every premise justifying narrowing scope, skipping a feature/format, or rejecting an option; test one concrete counterexample against the primary source. Cite full accessed URL + section in verifiedFacts[].evidenceRef (with impact=\"what changed/kept/pending\"); mark unverified assumptions basis=\"executor_inference\" and disclose in openRisks. In open/unfamiliar domains without a fixed draft, first check proven industry methods and assumptions that risk broad rework; leave aesthetic/business tradeoffs to the user.",
+      "VerificationScope rule: Put ONLY unsatisfied mandate-required acceptance checks or missing prerequisites blocking required checks in verificationScope.unchecked / environmentGaps; put unrequested FYI notes in openRisks. Prompt/spec text is NEVER proof — verify actual measured outputs/files.",
+    ] : []),
     ...(!canRoleDispatch(role) && role.id !== "vision" && mandate && mandate.acceptance.length === 0 && !(mandate.stageDraft?.baseRev === mandate.rev && mandate.stageDraft.acceptance.length > 0) ? ['Acceptance-Draft rule: Mandate acceptance is currently empty. Before your first file edit or render, call enhance_mandate(action="set", acceptance=[...], constraints=[...]) once to persist concrete, measurable stage-draft acceptance criteria (file paths, media/spec targets, visual/check gates) without modifying the user goal.'] : []),
     ...(role.exit.requiredChecks?.length ? bullets("Required checks (must run and pass before verdict=ready):", role.exit.requiredChecks) : []),
     ...bullets("Exit criteria:", role.exit.criteria),
@@ -117,23 +143,26 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
   }
 
   lines.push("", "## Epistemic Board");
-  const activeItems = epistemicItems.filter(
-    (item) => item.status !== "falsified" && item.status !== "deferred",
-  );
-  if (activeItems.length === 0) {
+  const activeItems = epistemicItems.filter((item) => item.status !== "falsified" && item.status !== "deferred");
+  const falsifiedItems = epistemicItems.filter((item) => item.status === "falsified");
+  if (activeItems.length === 0 && falsifiedItems.length === 0) {
     lines.push("- (none)");
   } else {
-    const omittedCount =
-      maxEpistemicItems > 0 && activeItems.length > maxEpistemicItems
-        ? activeItems.length - maxEpistemicItems
-        : 0;
+    const omittedCount = maxEpistemicItems > 0 && activeItems.length > maxEpistemicItems ? activeItems.length - maxEpistemicItems : 0;
     const visibleItems = omittedCount > 0 ? activeItems.slice(-maxEpistemicItems) : activeItems;
-    if (omittedCount > 0) {
-      lines.push(`- (... ${omittedCount} older item(s) omitted ...)`);
-    }
+    if (omittedCount > 0) lines.push(`- (... ${omittedCount} older item(s) omitted ...)`);
     for (const item of visibleItems) {
       const ev = item.evidenceRef ? ` (evidence: ${sanitizeConditioningText(item.evidenceRef)})` : "";
-      lines.push(`- [${item.kind}/${item.status}] ${sanitizeConditioningText(item.statement)}${ev}`);
+      const plan = item.verificationPlan ? ` (plan: ${sanitizeConditioningText(item.verificationPlan)})` : "";
+      lines.push(`- [${item.kind}/${item.status}] ${sanitizeConditioningText(item.statement)}${ev}${plan}`);
+    }
+    if (falsifiedItems.length > 0) {
+      const falsifiedCap = maxEpistemicItems > 0 ? Math.min(10, maxEpistemicItems) : 10;
+      lines.push("Ruled-out / falsified paths (do NOT repeat without contradicting evidence):");
+      for (const item of falsifiedItems.slice(-falsifiedCap)) {
+        const ev = item.evidenceRef ? ` (evidence: ${sanitizeConditioningText(item.evidenceRef)})` : "";
+        lines.push(`- [${item.kind}/falsified] ${sanitizeConditioningText(item.statement)}${ev}`);
+      }
     }
   }
 
@@ -144,7 +173,8 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       `summary: ${sanitizeConditioningText(upstreamHandoff.summary)}`,
       ...bullets("artifacts:", upstreamHandoff.artifacts.map((a) => `${a.path} [${a.role}] sha256=${a.sha256}`)),
       ...(upstreamHandoff.deletedFiles?.length ? bullets("deletedFiles:", upstreamHandoff.deletedFiles) : []),
-      ...bullets("upstreamClaimedFacts (evidenceRef existence checked; claim content is self-reported — inspect source before trusting completeness):", upstreamHandoff.verifiedFacts.map((f) => `${f.claim} (evidence: ${f.evidenceRef})`)),
+      ...bullets("upstreamClaimedFacts (evidenceRef existence checked; claim content is self-reported — inspect source before trusting completeness):", upstreamHandoff.verifiedFacts.map((f) => `${f.basis === "executor_inference" ? "[executor_inference] " : ""}${f.claim} (evidence: ${f.evidenceRef}${f.impact ? `; impact: ${f.impact}` : ""})`)),
+      ...(upstreamHandoff.externalSources?.length ? bullets("externalSources (host-observed; re-open URL to audit primary text):", upstreamHandoff.externalSources.map((s) => `${s.url}${s.canonicalUrl ? ` -> ${s.canonicalUrl}` : ""} [${s.kind}, accessed=${s.accessedAt}${s.bodyChars !== undefined ? `, ${s.bodyChars} chars` : ""}${s.thinContent ? ", THIN_CONTENT" : ""}] (call=${s.toolCallId})`)) : []),
       ...bullets("openRisks:", upstreamHandoff.openRisks),
       ...(upstreamHandoff.verificationScope ? [
         ...bullets("verificationScope.checked:", upstreamHandoff.verificationScope.checked),

@@ -192,83 +192,40 @@ export function parseRoleYaml(
   return { ...draft, source, filePath, contentSha256: computeRoleContentSha256(draft) };
 }
 
-export function serializeRoleYaml(
-  role: Omit<RoleSpec, "source" | "filePath" | "contentSha256">,
-): string {
-  const normalizedStance = role.stance.replace(/\r\n/g, "\n");
-  const stanceHeader = !normalizedStance.endsWith("\n")
-    ? "stance: |2-"
-    : normalizedStance.endsWith("\n\n")
-      ? "stance: |2+"
-      : "stance: |2";
-  const stanceBody = normalizedStance.endsWith("\n")
-    ? normalizedStance.slice(0, -1)
-    : normalizedStance;
-  const stanceLines = stanceBody.split("\n").map((line) => (line ? `  ${line}` : ""));
-
+export function serializeRoleYaml(role: Omit<RoleSpec, "source" | "filePath" | "contentSha256">): string {
+  const norm = role.stance.replace(/\r\n/g, "\n");
+  const stanceHeader = !norm.endsWith("\n") ? "stance: |2-" : norm.endsWith("\n\n") ? "stance: |2+" : "stance: |2";
+  const stanceLines = (norm.endsWith("\n") ? norm.slice(0, -1) : norm).split("\n").map((l) => (l ? `  ${l}` : ""));
   const lines = [
-    `id: ${formatYamlScalar(role.id)}`,
-    `name: ${JSON.stringify(role.name)}`,
-    `description: ${JSON.stringify(role.description)}`,
+    `id: ${formatYamlScalar(role.id)}`, `name: ${JSON.stringify(role.name)}`, `description: ${JSON.stringify(role.description)}`,
     ...(role.model !== undefined ? [`model: ${JSON.stringify(role.model)}`] : []),
     ...(role.thinking !== undefined ? [`thinking: ${formatYamlScalar(role.thinking)}`] : []),
     ...(role.internal !== undefined ? [`internal: ${role.internal}`] : []),
-    stanceHeader,
-    ...stanceLines,
-    "method:",
-    ...role.method.map((step) => `  - ${JSON.stringify(step)}`),
+    stanceHeader, ...stanceLines, "method:", ...role.method.map((step) => `  - ${JSON.stringify(step)}`),
   ];
-
+  const arr = (k: string, v: readonly string[]) => `  ${k}: [${v.map((i) => JSON.stringify(i)).join(", ")}]`;
   const { capabilities, tools, denyTools, writable, protected: prot, dispatch, mcp } = role.permissions;
   if (capabilities !== undefined || tools !== undefined || denyTools !== undefined || writable !== undefined || prot !== undefined || dispatch !== undefined || mcp !== undefined) {
     lines.push("permissions:");
-    if (capabilities !== undefined) lines.push(`  capabilities: [${capabilities.map((item) => JSON.stringify(item)).join(", ")}]`);
-    if (tools !== undefined) lines.push(`  tools: [${tools.map((item) => JSON.stringify(item)).join(", ")}]`);
-    if (denyTools !== undefined) lines.push(`  deny_tools: [${denyTools.map((item) => JSON.stringify(item)).join(", ")}]`);
-    if (writable !== undefined) lines.push(`  writable: [${writable.map((item) => JSON.stringify(item)).join(", ")}]`);
-    if (prot !== undefined) lines.push(`  protected: [${prot.map((item) => JSON.stringify(item)).join(", ")}]`);
+    if (capabilities !== undefined) lines.push(arr("capabilities", capabilities));
+    if (tools !== undefined) lines.push(arr("tools", tools));
+    if (denyTools !== undefined) lines.push(arr("deny_tools", denyTools));
+    if (writable !== undefined) lines.push(arr("writable", writable));
+    if (prot !== undefined) lines.push(arr("protected", prot));
     if (dispatch !== undefined) lines.push(`  dispatch: ${dispatch}`);
     if (mcp !== undefined) lines.push(`  mcp: ${mcp}`);
   }
-
-  const {
-    requireToolEvidence, requiredTools, requiredArtifacts, requiredChecks,
-    expectedCoverage, evidenceContracts, requireTestExecution, requireAlgoDeliverables, criteria,
-  } = role.exit;
-  if (
-    requireToolEvidence ||
-    requiredTools !== undefined ||
-    requiredArtifacts !== undefined ||
-    requiredChecks !== undefined ||
-    expectedCoverage !== undefined ||
-    evidenceContracts !== undefined ||
-    requireTestExecution !== undefined ||
-    requireAlgoDeliverables !== undefined ||
-    criteria.length > 0
-  ) {
+  const { requireToolEvidence, requiredTools, requiredArtifacts, requiredChecks, expectedCoverage, evidenceContracts, requireTestExecution, requireAlgoDeliverables, criteria } = role.exit;
+  if (requireToolEvidence || requiredTools !== undefined || requiredArtifacts !== undefined || requiredChecks !== undefined || expectedCoverage !== undefined || evidenceContracts !== undefined || requireTestExecution !== undefined || requireAlgoDeliverables !== undefined || criteria.length > 0) {
     lines.push("exit:", `  require_tool_evidence: ${requireToolEvidence}`);
-    if (requiredTools !== undefined) {
-      lines.push(`  required_tools: [${requiredTools.map((item) => JSON.stringify(item)).join(", ")}]`);
-    }
-    if (requiredArtifacts !== undefined) {
-      lines.push(`  required_artifacts: [${requiredArtifacts.map((item) => JSON.stringify(item)).join(", ")}]`);
-    }
-    if (requiredChecks !== undefined) {
-      lines.push(`  required_checks: [${requiredChecks.map((item) => JSON.stringify(item)).join(", ")}]`);
-    }
+    if (requiredTools !== undefined) lines.push(arr("required_tools", requiredTools));
+    if (requiredArtifacts !== undefined) lines.push(arr("required_artifacts", requiredArtifacts));
+    if (requiredChecks !== undefined) lines.push(arr("required_checks", requiredChecks));
     lines.push(...serializeExitContractsYaml(expectedCoverage, evidenceContracts));
-    if (requireTestExecution !== undefined) {
-      lines.push(`  require_test_execution: ${requireTestExecution}`);
-    }
-    if (requireAlgoDeliverables !== undefined) {
-      lines.push(`  require_algo_deliverables: ${requireAlgoDeliverables}`);
-    }
-    if (criteria.length > 0) {
-      lines.push("  criteria:", ...criteria.map((item) => `    - ${JSON.stringify(item)}`));
-    }
+    if (requireTestExecution !== undefined) lines.push(`  require_test_execution: ${requireTestExecution}`);
+    if (requireAlgoDeliverables !== undefined) lines.push(`  require_algo_deliverables: ${requireAlgoDeliverables}`);
+    if (criteria.length > 0) lines.push("  criteria:", ...criteria.map((i) => `    - ${JSON.stringify(i)}`));
   }
-  if (role.workflow) {
-    lines.push(...serializeRoleWorkflowYaml(role.workflow));
-  }
+  if (role.workflow) lines.push(...serializeRoleWorkflowYaml(role.workflow));
   return `${lines.join("\n")}\n`;
 }

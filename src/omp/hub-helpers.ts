@@ -95,6 +95,23 @@ export function collectWaitingNodes(snap: FlowRoomSnapshot): Array<{ nodeId: str
   return env?.questionsForUser?.length ? [{ nodeId: env.fromRole, questions: [...env.questionsForUser] }] : [];
 }
 
+export function dedupeWaitingQuestions(
+  waitingNodes: ReadonlyArray<{ nodeId: string; questions: readonly string[] }>,
+): Array<{ question: string; nodeIds: string[] }> {
+  const byKey = new Map<string, { question: string; nodeIds: string[] }>();
+  for (const w of waitingNodes) {
+    for (const rawQ of w.questions) {
+      const q = rawQ.trim();
+      if (!q) continue;
+      const key = q.toLowerCase().replace(/[\s?!？！。.,，:;；'"`()（）[\]【】]+/g, "") || q.toLowerCase();
+      const existing = byKey.get(key);
+      if (existing) { if (!existing.nodeIds.includes(w.nodeId)) existing.nodeIds.push(w.nodeId); }
+      else byKey.set(key, { question: q, nodeIds: [w.nodeId] });
+    }
+  }
+  return [...byKey.values()];
+}
+
 function dedupeEnvelopes(list: readonly (HandoffEnvelope | null | undefined)[]): HandoffEnvelope[] {
   const seen = new Set<string>(), out: HandoffEnvelope[] = [];
   for (const env of list) {
@@ -181,7 +198,8 @@ export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyF
 
 export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: boolean): HubFlowSummary {
   const waitingNodes = snap.status === "waiting_input" ? collectWaitingNodes(snap) : [];
-  const allQuestions = waitingNodes.flatMap((w) => w.questions.map((q) => (waitingNodes.length > 1 ? `[${w.nodeId}] ${q}` : q)));
+  const dedupedQ = dedupeWaitingQuestions(waitingNodes);
+  const allQuestions = dedupedQ.map((g) => (waitingNodes.length > 1 ? `[${g.nodeIds.join(", ")}] ${g.question}` : g.question));
   const gNodes = snap.graphSnapshot?.nodes;
   const graphProgress = gNodes?.length ? { done: gNodes.filter((n) => n.status === "succeeded" || n.status === "skipped").length, total: gNodes.length } : undefined;
   const agg = snap.status === "completed"
@@ -229,7 +247,8 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
   }
   if (env?.artifacts.length) lines.push(`Artifacts: ${env.artifacts.map((a) => `${a.path} [${a.role}]`).join(", ")}`);
   if (env?.deletedFiles?.length) lines.push(`Deleted files: ${env.deletedFiles.join(", ")}`);
-  if (env?.verifiedFacts.length) lines.push("Claimed facts (self-reported with evidenceRef):", ...env.verifiedFacts.map((f) => `- ${f.claim} (evidence: ${f.evidenceRef})`));
+  if (env?.verifiedFacts.length) lines.push("Claimed facts (self-reported with evidenceRef):", ...env.verifiedFacts.map((f) => `- ${f.basis === "executor_inference" ? "[executor_inference] " : ""}${f.claim} (evidence: ${f.evidenceRef}${f.impact ? `; impact: ${f.impact}` : ""})`));
+  if (env?.externalSources?.length) lines.push("External sources (host-observed):", ...env.externalSources.map((s) => `- ${s.url}${s.canonicalUrl ? ` -> ${s.canonicalUrl}` : ""} [${s.kind}${s.bodyChars !== undefined ? `, ${s.bodyChars} chars` : ""}${s.thinContent ? ", THIN_CONTENT" : ""}]`));
   if (aggScope.checked.length > 0 || aggScope.pending.length > 0) {
     const parts: string[] = [];
     if (aggScope.checked.length) parts.push(`checked=[${aggScope.checked.join(", ")}]`);
@@ -247,10 +266,11 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
   if (waitingNodes.length > 0) {
     const cands = env?.artifacts.length ? env.artifacts : (!targetWs.store.isClosed() ? targetWs.store.listArtifacts(mandate.id) : []);
     if (cands.length > 0) lines.push(`Candidate artifacts: ${cands.slice(-6).map((a) => `${a.path}@${a.sha256.slice(0, 8)}`).join(", ")}`);
+    const deduped = dedupeWaitingQuestions(waitingNodes);
     lines.push(
       "Questions for user:",
-      ...waitingNodes.flatMap((w) => w.questions.map((q) => `- [${w.nodeId}] ${q}`)),
-      `Action required: Relay ALL questions above to the user in plain language and STOP to wait for their reply — do NOT guess or answer on the user's behalf. Resume each answered node individually with enhance_flow(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", nodeId="<nodeId>", message="<user's exact answer>").`,
+      ...deduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}`),
+      `Action required: Ask each distinct question ONCE in plain language (merge overlapping questions so the user never answers the same question twice) and STOP to wait for their reply — do NOT guess or answer on the user's behalf. Once the user replies, resume each affected node with enhance_flow(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", nodeId="<nodeId>", message="<user's exact answer>").`,
     );
   }
   return lines.join("\n");

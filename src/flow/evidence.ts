@@ -226,7 +226,7 @@ export function verifyQaTestExecution(
 }
 
 const stripTrailingEvidenceNotes = (rawRef: string): string =>
-  rawRef.trim().replace(/\s+\([^)]*\)\s*$/, "").replace(/\s+(?:—|--)\s+[\s\S]*$/, "").replace(/\s*;\s+[\s\S]*$/, "").trim();
+  rawRef.trim().replace(/\s+\([^)]*\)\s*$/, "").replace(/\s+(?:—|--)\s+[\s\S]*$/, "").replace(/\s*(?:;\s+|；)[\s\S]*$/, "").replace(/\s+§[\s\S]*$/, "").replace(/\s+\([^)]*\)\s*$/, "").trim();
 
 export function extractEvidenceLineRange(rawRef: string): { start: number; end: number; malformed?: boolean } | null {
   const cleaned = stripTrailingEvidenceNotes(rawRef).replace(/:(?:raw|summary)$/i, "").trim();

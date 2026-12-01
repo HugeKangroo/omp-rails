@@ -146,7 +146,13 @@ export type ArtifactDigestKind = "sha256" | "stat_fingerprint";
 export interface ArtifactRecord {
   path: string; sha256: string; byteSize: number; role: ArtifactRole; digestKind?: ArtifactDigestKind;
 }
-export interface VerifiedFact { claim: string; evidenceRef: string; }
+export type ExternalSourceKind = "search" | "page_read" | "http_fetch";
+export interface ExternalSourceRecord {
+  url: string; canonicalUrl?: string; accessedAt: string; toolCallId: string; toolName: string;
+  kind: ExternalSourceKind; bodyChars?: number; thinContent?: boolean; query?: string;
+}
+export type VerifiedFactBasis = "verified_source" | "executor_inference";
+export interface VerifiedFact { claim: string; evidenceRef: string; basis?: VerifiedFactBasis; impact?: string; }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
 
 export interface VerificationEvidenceRecord {
@@ -194,6 +200,7 @@ export interface HandoffEnvelope {
   id: string; mandateId: string; mandateRev: number; parentHandoffId: string | null;
   fromRole: string; toTarget: "user" | string; verdict: HandoffVerdict; summary: string;
   artifacts: ArtifactRecord[]; deletedFiles?: string[]; verifiedFacts: VerifiedFact[];
+  externalSources?: ExternalSourceRecord[];
   verificationEvidence?: VerificationEvidenceRecord[];
   verificationScope?: VerificationScope;
   reworkCategory?: ReworkCategory;
@@ -206,7 +213,7 @@ export interface HandoffEnvelope {
 export interface ObservedToolCall {
   toolCallId: string; toolName: string; isError: boolean; touchedPaths: string[]; timestamp: string;
   summary?: string; command?: string; exitCode?: number | null; outputSnippet?: string;
-  isBackgroundLaunch?: boolean; stageId?: string; testedTreeFingerprint?: string;
+  externalSources?: ExternalSourceRecord[]; isBackgroundLaunch?: boolean; stageId?: string; testedTreeFingerprint?: string;
 }
 
 export interface RoomEntry {

@@ -5,13 +5,13 @@ import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.
 import { executeRoleStep, type RoleSessionRunner, type RoleStepContext, type RoleTurnOutcome } from "../flow/orchestrator.ts";
 import { cancelJobsByIds } from "../jobs/runner.ts";
 import { parseSupervisorDecision, renderSupervisorPrompt, runWithSessionSupervisor, type SessionSupervisorControl, type SupervisorInspector } from "../jobs/supervisor.ts";
-import { formatRuntimeVisionHint } from "../roles/conditioning.ts";
+import { formatExternalLookupHint, formatRuntimeVisionHint } from "../roles/conditioning.ts";
 import {
   type ActiveTurnBindings, buildConsultationRecord, captureConsultationSourceArtifacts, createConsultationBridge,
   FlowSessionPool, formatActiveConsultationPulse, formatResolvedModelLabel, isRetryableHostError,
   isSupervisorSteerSubscribeEvent, startStallWatchdog, type WarmSessionHandle,
 } from "./session-pool.ts";
-import { buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
+import { asVerifiedFacts, buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
 
 const MAX_CONSULTATION_DEPTH = 3;
 
@@ -44,13 +44,9 @@ export function extractSessionHostError(session: any): string | null {
 export function turnFailedOrAborted(event: any): boolean {
   if (event?.stopReason === "error" || event?.stopReason === "aborted" || Boolean(event?.error)) return true;
   const msgs = Array.isArray(event?.messages) ? event.messages : [];
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    if (m?.role === "assistant" || m?.stopReason) return m.stopReason === "error" || m.stopReason === "aborted" || Boolean(m.errorMessage);
-  }
+  for (let i = msgs.length - 1; i >= 0; i--) { const m = msgs[i]; if (m?.role === "assistant" || m?.stopReason) return m.stopReason === "error" || m.stopReason === "aborted" || Boolean(m.errorMessage); }
   return false;
 }
-
 export function isolateModelRegistry<T>(registry: T): T {
   if (!registry || typeof registry !== "object") return registry;
   return new Proxy(registry as object, {
@@ -139,7 +135,7 @@ export function createOmpRoleSessionRunner(
   const kit = schemaKit(pi);
   const handoffSchema = kit.obj({
     verdict: kit.en(["ready", "needs_input", "rejected", "blocked"]), summary: kit.str(), toTarget: kit.str(), delegateNow: kit.bool(),
-    artifactPaths: kit.arr(kit.str()), verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str() }, ["claim", "evidenceRef"])),
+    artifactPaths: kit.arr(kit.str()), verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str(), basis: kit.en(["verified_source", "executor_inference"]), impact: kit.str() }, ["claim", "evidenceRef"])),
     openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()), feedbackForUpstream: kit.str(),
     verificationScope: buildVerificationScopeSchema(kit, false), reworkCategory: kit.en(["goal_revision", "artifact_fix", "rubric_revision"]),
   }, ["verdict", "summary"]);
@@ -210,7 +206,7 @@ export function createOmpRoleSessionRunner(
               toTarget: effectiveTarget, verdict: params.verdict, summary: params.summary,
               artifactPaths: params.artifactPaths, baselineSnapshot: cur.baselineSnap,
               baselineConfigSnapshot: cur.baselineConfigSnap, enforceConfigIntegrity: true,
-              observedCalls: collectObservedCalls(), verifiedFacts: params.verifiedFacts,
+              observedCalls: collectObservedCalls(), verifiedFacts: asVerifiedFacts(params.verifiedFacts),
               openRisks: params.openRisks, questionsForUser, feedbackForUpstream: params.feedbackForUpstream,
               verificationScope: parseVerificationScopeParam(params.verificationScope),
               reworkCategory: parseReworkCategoryParam(params.reworkCategory),
@@ -310,8 +306,10 @@ export function createOmpRoleSessionRunner(
           onLocalChecklistUpdated: (cl) => { turnRef.current.localChecklist = cl; },
         });
         const baseCond = isConsultStage ? stepCtx.conditioningPrompt.replace(/^Acceptance-Draft rule:[^\n]*\n?/m, "") : stepCtx.conditioningPrompt;
-        const vHint = !baseCond.includes("\nRuntimeVision: ") ? formatRuntimeVisionHint(bindings.visionCapable, stepCtx.role.id) : null;
-        const sysPrompt = vHint ? baseCond.replace("\nStance:\n", `\n${vHint}\nStance:\n`) : baseCond;
+        const extHint = formatExternalLookupHint(stepCtx.role, allowedTools);
+        const withExt = /^ExternalLookup:[^\n]*$/m.test(baseCond) ? baseCond.replace(/^ExternalLookup:[^\n]*$/m, extHint) : baseCond.replace("\nStance:\n", `\n${extHint}\nStance:\n`);
+        const vHint = !withExt.includes("\nRuntimeVision: ") ? formatRuntimeVisionHint(bindings.visionCapable, stepCtx.role.id) : null;
+        const sysPrompt = vHint ? withExt.replace("\nStance:\n", `\n${vHint}\nStance:\n`) : withExt;
         stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
         const inMemorySession = pi?.pi?.SessionManager?.inMemory?.(stepCtx.cwd);
         const stageAgentId = `enhance-stage-${stageId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;

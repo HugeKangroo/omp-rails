@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import type { ConsultationRecord, HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
+import { extractExternalSourcesFromTool } from "./external-sources.ts";
 import { computeSnapshotFingerprint, matchesGlobList, resolveSafeTargetRealpath, snapshotConfigIntegrity, snapshotWorkspace, type SnapshotEntry } from "./fs.ts";
 import { classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability } from "./capabilities.ts";
 export { classifyHostTool, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability };
@@ -8,7 +9,7 @@ export const COMPANION_TOOL_NAMES = ["enhance_mandate", "enhance_handoff", "enha
 export const READONLY_SUBAGENTS = ["scout", "reviewer", "security-reviewer"] as const;
 export const WRITE_TOOLS: Readonly<Record<string, true>> = { write: true, edit: true, apply_patch: true, ast_edit: true };
 export const MUTATING_HOST_TOOLS = ["write", "edit", "apply_patch", "ast_edit", "bash", "eval", "python", "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context"] as const;
-export const DEFAULT_READONLY_TOOLS = ["read", "grep", "glob", "find", "lsp", "task", "wait"] as const;
+export const DEFAULT_READONLY_TOOLS = ["read", "grep", "glob", "find", "lsp", "web_search", "fetch", "web_fetch", "task", "wait"] as const;
 const GLOB_META = /[*?[\]{}]/, READONLY_SUBAGENT_SET = new Set<string>(READONLY_SUBAGENTS);
 const STRICT_READONLY_BLOCKED_TOOLS = new Set<string>(["write", "edit", "apply_patch", "ast_edit", "eval", "python", "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context"]);
 const COORDINATOR_BLOCKED_DIRECT_TOOLS = new Set<string>([...MUTATING_HOST_TOOLS]);
@@ -100,9 +101,9 @@ export function extractTaskSubagents(input: unknown): string[] {
 
 export function summarizeToolCall(toolName: string, input: unknown): string {
   const r = typeof input === "object" && input !== null && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
-  const clip = (s: string, n = 44): string => { const c = s.replace(/\s+/g, " ").trim(); return c.length > n ? `${c.slice(0, n - 1)}…` : c; };
+  const clip = (s: string, n = 44): string => { const c = s.replace(/\s+/g, " ").trim(); const lim = /^https?:\/\//i.test(c) ? 200 : n; return c.length > lim ? `${c.slice(0, lim - 1)}…` : c; };
   if (toolName === "task") return `task → ${extractTaskSubagents(input).join(", ")}`;
-  for (const key of ["command", "cmd", "path", "file_path", "filePath", "pattern", "query", "summary"] as const) {
+  for (const key of ["command", "cmd", "url", "path", "file_path", "filePath", "pattern", "query", "summary"] as const) {
     if (typeof r[key] === "string" && r[key]!.trim()) return `${toolName} ${clip(String(r[key]))}`;
   }
   return Array.isArray(r.paths) && typeof r.paths[0] === "string" ? `${toolName} ${clip(String(r.paths[0]))}` : toolName;
@@ -232,7 +233,7 @@ function extractObservedTouchedPaths(cwd: string, toolName: string, input: unkno
   const raw = [r.path, r.file_path, r.filePath, ...(Array.isArray(r.paths) ? r.paths : [])].filter((v): v is string => typeof v === "string" && Boolean(v.trim()));
   return [...new Set(raw.flatMap((t) => {
     const clean = t.trim().replace(READ_TIME_SELECTOR_RE, "");
-    if (!clean) return [];
+    if (!clean || /^https?:\/\//i.test(clean)) return [];
     const s = resolveSafeTargetRealpath(cwd, clean);
     if (!s.escapesWorkspace && s.relPath && !isExistingDir(s.resolvedPath)) return [s.relPath];
     return s.escapesWorkspace && existsSync(s.resolvedPath) && !isExistingDir(s.resolvedPath) ? [s.resolvedPath] : [];
@@ -338,8 +339,9 @@ function extractToolResultText(rawResult: unknown, rawOutput?: unknown): string 
 
 function extractToolOutcomeMeta(
   toolName: string, args: unknown,
-  event: { isError?: boolean; result?: unknown; output?: unknown; details?: unknown; exitCode?: number | null },
-): Pick<ObservedToolCall, "command" | "exitCode" | "outputSnippet" | "isBackgroundLaunch"> {
+  event: { toolCallId?: string; isError?: boolean; result?: unknown; output?: unknown; details?: unknown; exitCode?: number | null },
+  accessedAt: string,
+): Pick<ObservedToolCall, "command" | "exitCode" | "outputSnippet" | "isBackgroundLaunch" | "externalSources"> {
   const rec = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
   const isExec = toolName === "bash" || toolName === "enhance_job";
   const rawCmd = isExec ? ([rec.command, rec.cmd].find((v): v is string => typeof v === "string" && Boolean(v.trim()))?.trim()) : undefined;
@@ -362,9 +364,12 @@ function extractToolOutcomeMeta(
   }
   if (exitCode === undefined && rawText) { const m = /(?:Exit code:|exited with code)\s*(-?\d+)/i.exec(rawText); if (m) exitCode = Number.parseInt(m[1]!, 10); }
   if (exitCode === undefined && (isExec || event.result !== undefined || event.output !== undefined)) exitCode = isBackgroundLaunch ? null : (event.isError ? 1 : 0);
+  const externalSources = !(event.isError ?? false) && (exitCode === undefined || exitCode === 0 || exitCode === null)
+    ? extractExternalSourcesFromTool({ toolName, args, rawText, details, toolCallId: event.toolCallId ?? "call", accessedAt }) : [];
   return {
     ...(rawCmd !== undefined ? { command: rawCmd } : {}), ...(exitCode !== undefined ? { exitCode } : {}),
     ...(outputSnippet !== undefined ? { outputSnippet } : {}), ...(isBackgroundLaunch ? { isBackgroundLaunch: true } : {}),
+    ...(externalSources.length > 0 ? { externalSources } : {}),
   };
 }
 
@@ -415,11 +420,12 @@ export class TurnTracker {
     this.inFlightTool = null;
     const effArgs = event.args ?? event.input ?? this.pendingInputs.get(event.toolCallId) ?? (this.lastStartInput?.toolName === event.toolName ? this.lastStartInput.input : undefined);
     this.pendingInputs.delete(event.toolCallId); this.lastStartInput = null;
-    const meta = extractToolOutcomeMeta(event.toolName, effArgs, event);
+    const accessedAt = new Date().toISOString();
+    const meta = extractToolOutcomeMeta(event.toolName, effArgs, event, accessedAt);
     const captureTree = (event.toolName === "bash" || event.toolName === "enhance_job") && !(event.isError ?? false) && !meta.isBackgroundLaunch && (meta.exitCode === undefined || meta.exitCode === 0);
     const call: ObservedToolCall = {
       toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError ?? false,
-      touchedPaths: extractObservedTouchedPaths(cwd, event.toolName, effArgs), timestamp: new Date().toISOString(),
+      touchedPaths: extractObservedTouchedPaths(cwd, event.toolName, effArgs), timestamp: accessedAt,
       summary: summarizeToolCall(event.toolName, effArgs), ...meta,
       ...(event.stageId ? { stageId: event.stageId } : {}), ...(captureTree ? { testedTreeFingerprint: computeSnapshotFingerprint(snapshotWorkspace(cwd)) } : {}),
     };

@@ -427,8 +427,8 @@ describe("Role Studio strict UI, glob parsing, coordinator/specialist grouping, 
     const parsedCreated = parseRoleYaml(readFileSync(createdPath, "utf8"), "project", createdPath);
     expect(parsedCreated.model).toBe("@slow");
     expect(parsedCreated.description).toBe("Hardened security auditor");
-    // Unloaded tools (find, glob, lsp, task, wait) were NOT wiped when toggling bash!
-    expect(parsedCreated.permissions.tools).toEqual(["bash", "find", "glob", "grep", "lsp", "read", "task", "wait"]);
+    // Unloaded tools (find, glob, lsp, web_search, fetch, web_fetch, task, wait) were NOT wiped when toggling bash!
+    expect(parsedCreated.permissions.tools).toEqual([...DEFAULT_READONLY_TOOLS, "bash"].sort());
     expect(parsedCreated.permissions.protected).toEqual(["**"]);
     expect(parsedCreated.permissions.writable).toEqual(["src/**/*.{ts,tsx}", "test/**"]);
     expect(h.notifications.some((n) => n.level === "warning" && n.text.includes("unknown_field"))).toBe(true);

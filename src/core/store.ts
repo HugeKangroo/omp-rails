@@ -244,11 +244,12 @@ export class EnhanceStore {
 
   saveHandoff(envelope: HandoffEnvelope): void {
     this.writeConn(true)!.query(
-      "INSERT OR REPLACE INTO handoffs (id, mandate_id, mandate_rev, parent_handoff_id, from_role, to_target, verdict, summary, artifacts, deleted_files, verified_facts, verification_evidence, verification_scope, rework_category, consultations, open_risks, questions_for_user, feedback_for_upstream, observed_usage, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO handoffs (id, mandate_id, mandate_rev, parent_handoff_id, from_role, to_target, verdict, summary, artifacts, deleted_files, verified_facts, external_sources, verification_evidence, verification_scope, rework_category, consultations, open_risks, questions_for_user, feedback_for_upstream, observed_usage, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     ).run(
       envelope.id, envelope.mandateId, envelope.mandateRev, envelope.parentHandoffId, envelope.fromRole,
       envelope.toTarget, envelope.verdict, envelope.summary, JSON.stringify(envelope.artifacts),
       envelope.deletedFiles !== undefined ? JSON.stringify(envelope.deletedFiles) : null, JSON.stringify(envelope.verifiedFacts),
+      envelope.externalSources?.length ? JSON.stringify(envelope.externalSources) : null,
       envelope.verificationEvidence !== undefined ? JSON.stringify(envelope.verificationEvidence) : null,
       envelope.verificationScope !== undefined ? JSON.stringify(envelope.verificationScope) : null, envelope.reworkCategory ?? null,
       envelope.consultations?.length ? JSON.stringify(envelope.consultations) : null,

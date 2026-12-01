@@ -1,4 +1,4 @@
-import { canRoleDispatch, MUTATING_HOST_TOOLS } from "./core/policy.ts";
+import { canRoleDispatch, MUTATING_HOST_TOOLS, resolveRoleActiveTools } from "./core/policy.ts";
 import {
   modelSupportsVision,
   resolveDefaultGlobalRolesDir,
@@ -85,12 +85,14 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       const effectiveRole = fgPhase?.effectiveRole ?? role;
       const effectiveModel =
         effectiveRole.model && effectiveRole.model !== "inherit" ? resolveModelSpec(effectiveRole.model, ctx, pi) : ctx?.model;
+      const hostTools = pi.getAllTools?.();
       const baseBlock = renderConditioningBlock({
         role: effectiveRole,
         mandate,
         epistemicItems: mandate ? ws.store.listEpistemicItems(mandate.id) : [],
         upstreamHandoff: mandate ? ws.store.getLatestHandoff(mandate.id) : null,
         visionCapable: modelSupportsVision(effectiveModel),
+        ...(Array.isArray(hostTools) ? { availableTools: resolveRoleActiveTools(effectiveRole, hostTools, "foreground") } : {}),
         ...(canRoleDispatch(effectiveRole)
           ? {
               availableRoles: [...ws.roles.values()],

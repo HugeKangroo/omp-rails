@@ -5,10 +5,11 @@ import {
   diffSnapshots, findBoundaryViolations, matchesGlobList, normalizeRelPath, snapshotWorkspace,
   type SnapshotEntry,
 } from "../core/fs.ts";
+import { collectObservedExternalSources, verifyExternalEvidenceRef } from "../core/external-sources.ts";
 import { hasWriteBoundary, isCompanionTool, isPhysicallyReadOnlyTurn, isRoleReadOnly, isValidExecutionEvidence } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type {
-  ArtifactRecord, ConsultationRecord, EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, HandoffVerdict,
+  ArtifactRecord, ConsultationRecord, EvidenceContractSpec, ExpectedCoverageSpec, ExternalSourceRecord, HandoffEnvelope, HandoffVerdict,
   Mandate, ObservedToolCall, ReworkCategory, RoleSpec, UsageSummary, VerificationCheckItem,
   VerificationEvidenceRecord, VerificationScope, VerifiedFact,
 } from "../core/types.ts";
@@ -32,7 +33,7 @@ export {
 };
 
 const TEST_GLOBS = ["test/**", "tests/**", "**/*.test.*", "**/*.spec.*"] as const;
-const EVIDENCE_ID_PREFIX_RE = /^(?:call_id|toolcallid|tool_call_id|callid|id)\s*[:=]\s*/i;
+const EVIDENCE_ID_PREFIX_RE = /^(?:call_id|toolcallid|tool_call_id|callid|id|sha256|sha-256)\s*[:=]\s*/i;
 
 function registerAllowedCallId(allowed: Set<string>, rawId: string): void {
   const trimmed = rawId.trim();
@@ -180,43 +181,22 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
       if (matched.length === 0) missingPatterns.push(pattern);
       else for (const hit of matched) candidates.add(hit);
     }
-    if (missingPatterns.length > 0) {
-      throw new Error(
-        `Role "${input.role.id}" cannot submit verdict="ready" without required deliverable artifact(s): ${missingPatterns.join(", ")}.`,
-      );
-    }
+    if (missingPatterns.length > 0) throw new Error(`Role "${input.role.id}" cannot submit verdict="ready" without required deliverable artifact(s): ${missingPatterns.join(", ")}.`);
   }
 
   let verificationEvidence: VerificationEvidenceRecord[] | undefined;
   const hasRequiredChecks = (input.role.exit.requiredChecks?.length ?? 0) > 0;
   if (input.verdict === "ready" && !input.isConsultation && (input.role.exit.requireTestExecution || hasRequiredChecks)) {
-    verificationEvidence = verifyQaTestExecution(
-      input.role.id,
-      observedCalls,
-      after,
-      input.store,
-      input.stageId,
-      input.role.exit.requiredChecks,
-    );
+    verificationEvidence = verifyQaTestExecution(input.role.id, observedCalls, after, input.store, input.stageId, input.role.exit.requiredChecks);
   }
 
-  const existingMandate = input.mandate ?? input.store.getActiveMandate({
-    ...(input.flowId ? { flowId: input.flowId } : {}),
-    ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-  });
+  const existingMandate = input.mandate ?? input.store.getActiveMandate({ ...(input.flowId ? { flowId: input.flowId } : {}), ...(input.sessionId ? { sessionId: input.sessionId } : {}) });
   const mandateArtifacts = existingMandate ? input.store.listArtifacts(existingMandate.id) : [];
 
   const resolvedCwd = path.resolve(input.cwd);
   if (input.verdict === "ready" && !input.isConsultation && input.role.exit.requireAlgoDeliverables) {
-    const mandateMetricsSet = new Set(
-      mandateArtifacts
-        .filter((a) => (a.role === "metrics" || a.role === "changed") && after.get(a.path)?.sha256 === a.sha256)
-        .map((a) => a.path),
-    );
-    verifyAlgoDeliverables({
-      roleId: input.role.id, resolvedCwd, after, afterPaths,
-      hasBaselineSnapshot: Boolean(input.baselineSnapshot), turnChangedSet, mandateMetricsSet, explicitRelPaths,
-    });
+    const mandateMetricsSet = new Set(mandateArtifacts.filter((a) => (a.role === "metrics" || a.role === "changed") && after.get(a.path)?.sha256 === a.sha256).map((a) => a.path));
+    verifyAlgoDeliverables({ roleId: input.role.id, resolvedCwd, after, afterPaths, hasBaselineSnapshot: Boolean(input.baselineSnapshot), turnChangedSet, mandateMetricsSet, explicitRelPaths });
   }
 
   const mutatingCallPaths = new Set(observedCalls.filter((c) => c.toolName === "write" || c.toolName === "edit" || c.toolName === "apply_patch" || c.toolName === "bash").flatMap((c) => c.touchedPaths ?? []).map((p) => normalizeRelPath(p)));
@@ -261,11 +241,21 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     }
   }
 
+  const observedExternalSources = collectObservedExternalSources(observedCalls);
+  const citedSearchSources: ExternalSourceRecord[] = [], externalThinWarnings: string[] = [];
   const verifiedFacts = [...(input.verifiedFacts ?? [])];
   const lineCountCache = new Map<string, number>();
   for (const fact of verifiedFacts) {
     const evidenceRef = fact.evidenceRef?.trim();
     let verified = Boolean(evidenceRef && matchesAllowedCallOrHash(allowedCallAndHash, evidenceRef));
+    if (!verified && evidenceRef) {
+      const ext = verifyExternalEvidenceRef({ rawRef: evidenceRef, label: `claim "${fact.claim}"`, basis: fact.basis, sources: observedExternalSources, validCallIds });
+      if (ext.isExternal) {
+        verified = true;
+        if (ext.source.kind === "search") citedSearchSources.push(ext.source);
+        if (ext.thinWarning) externalThinWarnings.push(ext.thinWarning);
+      }
+    }
     if (!verified && evidenceRef) {
       const lineRange = extractEvidenceLineRange(evidenceRef);
       if (lineRange?.malformed) {
@@ -305,8 +295,8 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     }
     if (!verified) {
       const hint = validCallIds.length > 0
-        ? `valid toolCallIds: ${validCallIds.join(", ")}, or workspace path[:line]`
-        : "run a verification tool first and cite its toolCallId, artifact sha256, or workspace path[:line]";
+        ? `valid toolCallIds: ${validCallIds.join(", ")}, accessed external URL, or workspace path[:line]`
+        : "run a verification tool first and cite its toolCallId, accessed URL, artifact sha256, or workspace path[:line]";
       throw new Error(`Unverified verifiedFacts evidenceRef "${fact.evidenceRef}" for claim "${fact.claim}" (${hint}).`);
     }
   }
@@ -329,19 +319,22 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
         throw new Error(`Cannot mark verification check "${id}" as passed: artifact "${relArtPath}" does not exist on disk.`);
       }
       if (evidenceRef) {
-        const lineRange = extractEvidenceLineRange(evidenceRef);
-        if (lineRange?.malformed) throw new Error(`Invalid verificationScope.checks line range "${evidenceRef}" for passed check "${id}".`);
-        const stripped = stripEvidenceSelectorAndNotes(evidenceRef);
-        const normEv = stripped ? normalizeRelPath(path.relative(resolvedCwd, path.resolve(resolvedCwd, stripped))) : "";
-        const evOk = matchesAllowedCallOrHash(allowedCallAndHash, evidenceRef)
-          || ((allowedFilePaths.has(normEv) || (hasValidTool && Boolean(normEv && after.has(normEv)))) && (!lineRange || (() => {
-            const absEv = path.resolve(resolvedCwd, normEv), ent = after.get(normEv);
-            if (!ent || ent.byteSize > MAX_LINE_CHECK_BYTES || !existsSync(absEv)) return true;
-            const total = countFileLines(absEv);
-            return lineRange.start >= 1 && lineRange.end <= total;
-          })()));
-        if (!evOk) {
-          throw new Error(`Unverified verificationScope.checks evidenceRef "${evidenceRef}" for passed check "${id}".`);
+        const ext = verifyExternalEvidenceRef({ rawRef: evidenceRef, label: `passed check "${id}"`, sources: observedExternalSources, validCallIds });
+        if (ext.isExternal) {
+          if (ext.thinWarning) externalThinWarnings.push(ext.thinWarning);
+        } else {
+          const lineRange = extractEvidenceLineRange(evidenceRef);
+          if (lineRange?.malformed) throw new Error(`Invalid verificationScope.checks line range "${evidenceRef}" for passed check "${id}".`);
+          const stripped = stripEvidenceSelectorAndNotes(evidenceRef);
+          const normEv = stripped ? normalizeRelPath(path.relative(resolvedCwd, path.resolve(resolvedCwd, stripped))) : "";
+          const evOk = matchesAllowedCallOrHash(allowedCallAndHash, evidenceRef)
+            || ((allowedFilePaths.has(normEv) || (hasValidTool && Boolean(normEv && after.has(normEv)))) && (!lineRange || (() => {
+              const absEv = path.resolve(resolvedCwd, normEv), ent = after.get(normEv);
+              if (!ent || ent.byteSize > MAX_LINE_CHECK_BYTES || !existsSync(absEv)) return true;
+              const total = countFileLines(absEv);
+              return lineRange.start >= 1 && lineRange.end <= total;
+            })()));
+          if (!evOk) throw new Error(`Unverified verificationScope.checks evidenceRef "${evidenceRef}" for passed check "${id}".`);
         }
       } else if (input.role.exit.requireToolEvidence && !hasValidTool) {
         throw new Error(`Passed verification check "${id}" requires observed tool evidence or explicit evidenceRef.`);
@@ -411,6 +404,13 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
       extraRisks.push(`Input file(s) changed concurrently during read-only inspection (input_drift): ${driftedInputs.join(", ")}`);
     }
   }
+  if (externalThinWarnings.length > 0) {
+    const disclosed = [...(input.openRisks ?? []), ...(normalizedScope?.unchecked ?? []), ...(normalizedScope?.environmentGaps ?? [])].join("\n");
+    if (!/(?:thin|truncat|incomplete|toc|missing.*(?:body|section|text)|未含.*正文|正文.*缺失|截断)/i.test(disclosed)) {
+      extraRisks.push(...new Set(externalThinWarnings));
+    }
+  }
+  const externalSources = [...observedExternalSources.filter((s) => s.kind !== "search"), ...citedSearchSources.filter((s, i, arr) => arr.findIndex((x) => x.url === s.url) === i)];
   const consultations = input.consultations?.length
     ? input.consultations.map((c) => ({ ...c, inspectedPaths: [...c.inspectedPaths] })) : undefined;
   const envelope: HandoffEnvelope = {
@@ -418,6 +418,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     parentHandoffId: input.parentHandoffId ?? null, fromRole: input.role.id,
     toTarget: input.toTarget ?? "user", verdict: input.verdict, summary, artifacts,
     ...(deletedFiles.length > 0 ? { deletedFiles } : {}), verifiedFacts,
+    ...(externalSources.length > 0 ? { externalSources } : {}),
     ...(verificationEvidence ? { verificationEvidence } : {}),
     ...(normalizedScope ? { verificationScope: normalizedScope } : {}),
     ...(input.reworkCategory ? { reworkCategory: input.reworkCategory } : {}),

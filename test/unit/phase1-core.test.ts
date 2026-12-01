@@ -816,6 +816,9 @@ describe("roles loader, serializer, and conditioning", () => {
     const falsified: EpistemicItem = {
       ...item, id: "item-2", statement: "FALSE_CLAIM", status: "falsified",
     };
+    const deferred: EpistemicItem = {
+      ...item, id: "item-3", statement: "DEFERRED_CLAIM", status: "deferred",
+    };
     const handoff: HandoffEnvelope = {
       id: "handoff-1", mandateId: mandate.id, mandateRev: mandate.rev, parentHandoffId: null,
       fromRole: "dev", toTarget: "qa", verdict: "ready", summary: "Implemented auth guard",
@@ -829,7 +832,7 @@ describe("roles loader, serializer, and conditioning", () => {
     };
 
     const block = renderConditioningBlock({
-      role, mandate, epistemicItems: [item, falsified], upstreamHandoff: handoff,
+      role, mandate, epistemicItems: [item, falsified, deferred], upstreamHandoff: handoff,
       userSteers: [
         { text: "Verify expired refresh tokens", targetRole: "qa", createdAt: "2026-01-02T00:01:00.000Z" },
         { text: "Dev-only note", targetRole: "dev", createdAt: "2026-01-02T00:01:00.000Z" },
@@ -847,7 +850,9 @@ describe("roles loader, serializer, and conditioning", () => {
     ]) {
       expect(block).toContain(expected);
     }
-    expect(block).not.toContain("FALSE_CLAIM");
+    expect(block).toContain("Ruled-out / falsified paths");
+    expect(block).toContain("[fact/falsified] FALSE_CLAIM (evidence: call-1)");
+    expect(block).not.toContain("DEFERRED_CLAIM");
     expect(block).not.toContain("Dev-only note");
 
     // Coordinator renders Available Specialists (excluding internal supervisor & self) + Multi-Project Active Workloads

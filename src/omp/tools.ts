@@ -31,12 +31,14 @@ const asStringArray = (v: unknown): string[] | undefined => {
   const items = v.filter((it): it is string => typeof it === "string" && it.trim().length > 0);
   return items.length > 0 ? items : undefined;
 };
-const asVerifiedFacts = (v: unknown): VerifiedFact[] | undefined => {
+export const asVerifiedFacts = (v: unknown): VerifiedFact[] | undefined => {
   if (!Array.isArray(v)) return undefined;
   const facts = v.flatMap((it): VerifiedFact[] => {
     if (typeof it !== "object" || it === null) return [];
     const r = it as Record<string, unknown>, claim = asString(r.claim), evidenceRef = asString(r.evidenceRef);
-    return claim && evidenceRef ? [{ claim, evidenceRef }] : [];
+    const basis = r.basis === "verified_source" || r.basis === "executor_inference" ? r.basis : undefined;
+    const impact = asString(r.impact);
+    return claim && evidenceRef ? [{ claim, evidenceRef, ...(basis ? { basis } : {}), ...(impact ? { impact } : {}) }] : [];
   });
   return facts.length > 0 ? facts : undefined;
 };
@@ -314,7 +316,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
     description: "Create a verified HandoffEnvelope for the active role; optionally delegate immediately.",
     parameters: kit.obj({
       verdict: kit.en(VERDICTS), summary: kit.str(), toTarget: kit.str(), artifactPaths: kit.arr(kit.str()),
-      verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str() }, ["claim", "evidenceRef"])),
+      verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str(), basis: kit.en(["verified_source", "executor_inference"]), impact: kit.str() }, ["claim", "evidenceRef"])),
       verificationScope: buildVerificationScopeSchema(kit, false),
       reworkCategory: kit.en(REWORK_CATEGORIES),
       openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()),
