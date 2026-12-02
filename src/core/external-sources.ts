@@ -8,9 +8,67 @@ const CANONICAL_HTML_RE = /<link[^>]+rel=["']canonical["'][^>]+href=["'](https?:
 const SHELL_HTTP_RE = /\b(?:curl|wget|http|xh|lynx|w3m)\b|\b(?:python3?|node|bun)\b[\s\S]*(?:urllib|requests|httpx|fetch\(|http\.get)/i;
 const SHELL_WRITES_FILE_RE = /(?:^|\s)(?:-o|--output|-O)(?:\s|=)|(?<![2&])>\s*\S+/;
 const SEARCH_TOOL_NAMES = new Set(["web_search", "search_web"]);
+const SUBAGENT_TOOL_NAMES = new Set(["task", "subagent", "delegate", "spawn_agent", "invoke_subagent"]);
 const READ_URL_KEYS = ["url", "uri", "href", "path", "file_path", "filePath"] as const;
 const THIN_PAGE_READ_CHARS = 1000;
 const THIN_HTTP_FETCH_CHARS = 200;
+const CALL_ID_PREFIX_RE = /^(?:observed\s+)?(?:call_id|toolcallid|tool_call_id|callid|id)\s*[:=]\s*/i;
+const SPECIFIC_CLAUSE_RE = /(?:\b(?:Example|Table|Figure|Appendix)\s+[A-Z0-9]+(?:\.\d+)*\b|§\s*\d+(?:\.\d+)*|\bSection\s+\d+(?:\.\d+)*|(?:示例|表|图|附录)\s*[A-Z0-9]+(?:\.\d+)*)/gi;
+const deliveredTextCache = new Map<string, string>();
+
+function rememberDeliveredText(callId: string, text: string): void {
+  if (!callId || !text) return;
+  if (deliveredTextCache.size >= 160) { const first = deliveredTextCache.keys().next().value; if (first) deliveredTextCache.delete(first); }
+  deliveredTextCache.set(callId, text);
+}
+
+export function extractTruncationMeta(rawText: string, details?: Record<string, unknown>, argsRec?: Record<string, unknown>): {
+  truncated?: boolean; shownLineStart?: number; shownLineEnd?: number; totalLines?: number;
+} {
+  const trObj = details?.truncation && typeof details.truncation === "object" ? (details.truncation as Record<string, unknown>) : null;
+  const shObj = (details?.shownRange ?? details?.lineRange) as Record<string, unknown> | undefined;
+  const argOff = typeof argsRec?.offset === "number" ? argsRec.offset : (typeof argsRec?.startLine === "number" ? argsRec.startLine : undefined);
+  const argLim = typeof argsRec?.limit === "number" ? argsRec.limit : undefined;
+  let start = typeof shObj?.start === "number" ? shObj.start : (typeof details?.startLine === "number" ? details.startLine : (typeof trObj?.startLine === "number" ? trObj.startLine : argOff));
+  let end = typeof shObj?.end === "number" ? shObj.end : (typeof details?.endLine === "number" ? details.endLine : (typeof trObj?.endLine === "number" ? trObj.endLine : (argOff !== undefined && argLim !== undefined ? argOff + argLim - 1 : undefined)));
+  let total = typeof details?.totalLines === "number" ? details.totalLines : (typeof trObj?.totalLines === "number" ? trObj.totalLines : undefined);
+  let truncated = details?.truncated === true || trObj?.truncated === true;
+  const m = /(?:Showing|Lines?)\s+(?:lines?\s+)?(\d+)\s*[-–]\s*(\d+)\s+of\s+(\d+)/i.exec(rawText);
+  if (m) {
+    start ??= Number(m[1]); end ??= Number(m[2]); total ??= Number(m[3]);
+    if (total !== undefined && (start ?? 1) === 1 && (end ?? total) < total) truncated = true;
+  }
+  if (!truncated && /(?:\[\d+\s+more\s+lines?\s+not\s+shown|\bcontent\s+truncated\b|\boutput\s+truncated\b)/i.test(rawText)) truncated = true;
+  if (end === undefined && typeof trObj?.outputLines === "number" && (start ?? 1) >= 1) {
+    start ??= 1; end = start + trObj.outputLines - 1;
+  }
+  if (total !== undefined && end !== undefined && (start ?? 1) === 1 && end < total && details?.truncated !== false) truncated = true;
+  return {
+    ...(truncated ? { truncated: true } : {}),
+    ...(start !== undefined ? { shownLineStart: start } : {}),
+    ...(end !== undefined ? { shownLineEnd: end } : {}),
+    ...(total !== undefined ? { totalLines: total } : {}),
+  };
+}
+
+export function extractSubagentReceiptMeta(toolName: string, args: unknown, rawText: string, details?: Record<string, unknown>): {
+  subagentRole?: string; subagentSummary?: string;
+} {
+  if (!SUBAGENT_TOOL_NAMES.has(toolName)) return {};
+  const rec = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
+  const role = [rec.agent, rec.role, rec.subagent_type, rec.typeName, details?.agent, details?.role]
+    .find((v): v is string => typeof v === "string" && Boolean(v.trim()))?.trim();
+  const ids = new Set<string>();
+  if (role) { ids.add(`task:${role}`); ids.add(`@${role}`); ids.add(role); }
+  for (const k of ["taskId", "id", "agentId", "sessionId", "subagentId", "conversationId"] as const) {
+    const v = details?.[k] ?? rec[k];
+    if (typeof v === "string" && v.trim()) ids.add(v.trim());
+  }
+  for (const m of rawText.matchAll(/(?:task[_-]?id|agent[_-]?id|session[_-]?id|subagent[_-]?id|id)\s*[:=]\s*["']?([A-Za-z0-9_.:-]{4,80})/gi)) {
+    if (m[1]) ids.add(m[1]);
+  }
+  return { ...(role ? { subagentRole: role } : {}), ...(ids.size > 0 ? { subagentSummary: [...ids].join("|") } : {}) };
+}
 
 const SHELL_FOR_LOOP_RE = /\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+);/g;
 
@@ -64,6 +122,7 @@ export function extractExternalSourcesFromTool(input: {
   if (SEARCH_TOOL_NAMES.has(toolName)) {
     const query = ([rec.query, rec.q, rec.pattern].find((v): v is string => typeof v === "string" && Boolean(v.trim())) ?? "").trim();
     const urls = new Set<string>(); collectUrlsFromValue(details, urls); collectUrlsFromValue(rawText, urls);
+    if (urls.size === 0 && rawText) urls.add(`https://search.invalid/?q=${encodeURIComponent(query || toolCallId)}`);
     return [...urls].map((url) => ({ url, accessedAt, toolCallId, toolName, kind: "search" as const, ...(query ? { query } : {}) }));
   }
   if (toolName === "bash") {
@@ -76,6 +135,7 @@ export function extractExternalSourcesFromTool(input: {
       if (varRe.test(cmd)) for (const val of vals) collectUrlsFromValue(cmd.replace(varRe, val), urls);
     }
     const writesFile = SHELL_WRITES_FILE_RE.test(cmd); const bodyChars = rawText.length;
+    if (!writesFile && rawText) rememberDeliveredText(toolCallId, rawText);
     return [...urls].map((url) => { const canonicalUrl = detectCanonicalUrl(url, rawText, details); return { url, ...(canonicalUrl ? { canonicalUrl } : {}), accessedAt, toolCallId, toolName, kind: "http_fetch" as const, ...(!writesFile ? { bodyChars, ...(bodyChars < THIN_HTTP_FETCH_CHARS ? { thinContent: true } : {}) } : {}) }; });
   }
   const directUrls = new Set<string>();
@@ -83,7 +143,19 @@ export function extractExternalSourcesFromTool(input: {
   for (const k of ["urls", "paths"] as const) if (Array.isArray(rec[k])) for (const it of rec[k] as unknown[]) if (typeof it === "string") { const n = normalizeExternalUrl(it); if (n) directUrls.add(n.full); }
   if (directUrls.size === 0) return [];
   const bodyChars = rawText.length;
-  return [...directUrls].map((url) => { const canonicalUrl = detectCanonicalUrl(url, rawText, details); return { url, ...(canonicalUrl ? { canonicalUrl } : {}), accessedAt, toolCallId, toolName, kind: "page_read" as const, bodyChars, ...(bodyChars < THIN_PAGE_READ_CHARS ? { thinContent: true } : {}) }; });
+  const trunc = extractTruncationMeta(rawText, details, rec);
+  if (rawText) rememberDeliveredText(toolCallId, rawText);
+  return [...directUrls].map((url) => {
+    const canonicalUrl = detectCanonicalUrl(url, rawText, details);
+    return {
+      url, ...(canonicalUrl ? { canonicalUrl } : {}), accessedAt, toolCallId, toolName, kind: "page_read" as const,
+      bodyChars, ...(bodyChars < THIN_PAGE_READ_CHARS ? { thinContent: true } : {}),
+      ...(trunc.truncated ? { truncated: true } : {}),
+      ...(trunc.shownLineStart !== undefined ? { shownLineStart: trunc.shownLineStart } : {}),
+      ...(trunc.shownLineEnd !== undefined ? { shownLineEnd: trunc.shownLineEnd } : {}),
+      ...(trunc.totalLines !== undefined ? { totalLines: trunc.totalLines } : {}),
+    };
+  });
 }
 
 export function collectObservedExternalSources(calls: readonly ObservedToolCall[]): ExternalSourceRecord[] {
@@ -91,11 +163,14 @@ export function collectObservedExternalSources(calls: readonly ObservedToolCall[
   for (const c of calls) {
     if (c.isError || (typeof c.exitCode === "number" && c.exitCode !== 0) || !c.externalSources?.length) continue;
     for (const src of c.externalSources) {
+      if (src.url.startsWith("https://search.invalid/")) continue;
       const norm = normalizeExternalUrl(src.url);
       if (!norm) continue;
       const key = `${norm.base}\0${src.kind === "search" ? "search" : "fetched"}`;
       const prev = byKey.get(key);
-      if (!prev || (prev.thinContent && !src.thinContent) || (src.bodyChars ?? 0) > (prev.bodyChars ?? 0) || (!prev.canonicalUrl && src.canonicalUrl)) {
+      const preferNext = !prev || (prev.thinContent && !src.thinContent) || (prev.truncated && !src.truncated)
+        || (!src.truncated && (src.bodyChars ?? 0) > (prev.bodyChars ?? 0)) || (!prev.canonicalUrl && src.canonicalUrl);
+      if (preferNext) {
         byKey.set(key, { ...src, url: norm.full, ...(!src.canonicalUrl && prev?.canonicalUrl ? { canonicalUrl: prev.canonicalUrl } : {}) });
       }
     }
@@ -104,24 +179,109 @@ export function collectObservedExternalSources(calls: readonly ObservedToolCall[
   return [...byKey.values()].filter((s) => s.kind !== "search" || !fetchedBases.has(normalizeExternalUrl(s.url)?.base ?? ""));
 }
 
+function cleanCallIdRef(rawRef: string): string {
+  return rawRef.trim().replace(/^[`"']+|[`"']+$/g, "").trim().replace(CALL_ID_PREFIX_RE, "").replace(/^[`"']+|[`"']+$/g, "").split(/\s+/)[0]?.trim() ?? "";
+}
+
+function clauseMatchKind(delivered: string, anchor: string, bare: string): "missing" | "toc_only" | "body" {
+  const rawLines = delivered.split(/\r?\n/);
+  const aLow = anchor.toLowerCase(), bLow = bare.toLowerCase();
+  const hitIndices: number[] = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const low = rawLines[i]!.toLowerCase();
+    if (low.includes(aLow) || (bLow && low.includes(bLow))) hitIndices.push(i);
+  }
+  if (hitIndices.length === 0) return "missing";
+  const isSectionHeaderLine = (s: string): boolean => /^\s*(?:section\s+|§\s*)?\d+(?:\.\d+)+\b/i.test(s.trim()) && s.trim().length <= 100 && !/[.;:?!。；？！]\s+\S/.test(s);
+  const isTocEntry = (idx: number): boolean => {
+    const ln = rawLines[idx]!.trim();
+    if (/(?:\.{2,}|…+|·{2,})\s*(?:page\s+|p\.\s*)?\d+\s*$/i.test(ln)) return true;
+    if (/\b(?:page|p\.)\s*\d+\s*$/i.test(ln) || /\s{3,}\d+\s*$/.test(ln)) return true;
+    const nextNonEmpty: string[] = [];
+    for (let j = idx + 1; j < rawLines.length && nextNonEmpty.length < 2; j++) if (rawLines[j]!.trim()) nextNonEmpty.push(rawLines[j]!.trim());
+    if (nextNonEmpty.length > 0 && nextNonEmpty.every(isSectionHeaderLine)) return true;
+    return false;
+  };
+  return hitIndices.some((idx) => !isTocEntry(idx)) ? "body" : "toc_only";
+}
+
 export function verifyExternalEvidenceRef(input: {
   rawRef: string; label: string; basis?: VerifiedFact["basis"];
-  sources: readonly ExternalSourceRecord[]; validCallIds: readonly string[];
+  sources: readonly ExternalSourceRecord[]; validCallIds: readonly string[]; observedCalls?: readonly ObservedToolCall[];
 }): { isExternal: false } | { isExternal: true; source: ExternalSourceRecord; thinWarning?: string } {
-  const parsed = extractExternalUrlRef(input.rawRef);
-  if (!parsed) return { isExternal: false };
-  const matchesSource = (s: ExternalSourceRecord): boolean => {
-    const u = normalizeExternalUrl(s.url), c = s.canonicalUrl ? normalizeExternalUrl(s.canonicalUrl) : null;
-    return Boolean((u && (u.full === parsed.url || u.base === parsed.base)) || (c && (c.full === parsed.url || c.base === parsed.base)));
-  };
-  const fetched = input.sources.find((s) => s.kind !== "search" && !s.thinContent && matchesSource(s))
-    ?? input.sources.find((s) => s.kind !== "search" && matchesSource(s));
-  if (fetched) {
+  const evaluateFetched = (fetched: ExternalSourceRecord): { isExternal: true; source: ExternalSourceRecord; thinWarning?: string } => {
+    if (fetched.truncated) {
+      const base = normalizeExternalUrl(fetched.url)?.base;
+      const sameUrlCallIds = new Set<string>([
+        fetched.toolCallId,
+        ...(input.observedCalls ?? []).flatMap((c) => (c.externalSources ?? []).filter((s) => s.kind !== "search" && normalizeExternalUrl(s.url)?.base === base).map((s) => s.toolCallId)),
+      ]);
+      const combinedDelivered = [...sameUrlCallIds].map((id) => deliveredTextCache.get(id) ?? "").filter(Boolean).join("\n");
+      const hasFullRead = (input.observedCalls ?? []).some((c) => (c.externalSources ?? []).some((s) => s.kind !== "search" && !s.truncated && normalizeExternalUrl(s.url)?.base === base));
+      const rangeDesc = fetched.shownLineStart !== undefined && fetched.shownLineEnd !== undefined
+        ? `lines ${fetched.shownLineStart}-${fetched.shownLineEnd}${fetched.totalLines ? ` of ${fetched.totalLines}` : ""}`
+        : `${fetched.bodyChars ?? 0} chars`;
+      if (!hasFullRead && combinedDelivered) {
+        const probeText = `${input.rawRef} ${input.label}`;
+        const anchors = [...probeText.matchAll(SPECIFIC_CLAUSE_RE)];
+        for (const m of anchors) {
+          const anchor = m[0]!.trim(), bare = anchor.replace(/^(?:§|Section)\s*/i, "").trim();
+          const kind = bare ? clauseMatchKind(combinedDelivered, anchor, bare) : "body";
+          if (kind === "missing" && input.basis !== "executor_inference") {
+            throw new Error(`Truncated external read of "${fetched.url}" only delivered ${rangeDesc} and did not include "${anchor}" for ${input.label}; read the target line range first or mark basis="executor_inference".`);
+          }
+          if (kind === "toc_only") {
+            if (input.basis !== "executor_inference") {
+              throw new Error(`Truncated external read of "${fetched.url}" only matched "${anchor}" in a Table-of-Contents entry (${rangeDesc}) without normative body text for ${input.label}; read the target section body first or mark basis="executor_inference".`);
+            }
+            return {
+              isExternal: true, source: fetched,
+              thinWarning: `Truncated external read (${rangeDesc}) only matched "${anchor}" in a Table-of-Contents entry (${fetched.url}) — normative body text still pending verification.`,
+            };
+          }
+        }
+        if (input.basis !== "executor_inference" && (anchors.length > 0 || (fetched.shownLineStart !== undefined && fetched.shownLineStart > 1))) {
+          return { isExternal: true, source: fetched };
+        }
+      }
+      if (!hasFullRead && input.basis !== "executor_inference") {
+        return {
+          isExternal: true, source: fetched,
+          thinWarning: `Truncated external read (${rangeDesc}) cited for ${input.label} (${fetched.url}) — confirm cited clauses fall within the delivered range.`,
+        };
+      }
+    }
     const thinWarning = fetched.thinContent && input.basis !== "executor_inference"
       ? `Thin external read (${fetched.bodyChars ?? 0} chars) cited for ${input.label} (${fetched.url}) — confirm normative text was retrieved rather than a truncated TOC/header.`
       : undefined;
     return { isExternal: true, source: fetched, ...(thinWarning ? { thinWarning } : {}) };
+  };
+
+  const parsed = extractExternalUrlRef(input.rawRef);
+  if (!parsed) {
+    const cleanId = cleanCallIdRef(input.rawRef);
+    if (!cleanId) return { isExternal: false };
+    const matchedCall = (input.observedCalls ?? []).find((c) => !c.isError && c.toolCallId === cleanId);
+    const callSources = matchedCall?.externalSources ?? input.sources.filter((s) => s.toolCallId === cleanId);
+    if (matchedCall && SEARCH_TOOL_NAMES.has(matchedCall.toolName)) {
+      if (input.basis === "executor_inference") {
+        const syn = callSources[0] ?? { url: "https://search.invalid/", accessedAt: matchedCall.timestamp, toolCallId: cleanId, toolName: matchedCall.toolName, kind: "search" as const };
+        return { isExternal: true, source: syn };
+      }
+      throw new Error(`Search-snippet-only toolCallId "${cleanId}" for ${input.label} — web_search snippets alone are not full-text proof; open the primary source via read/fetch/curl first (or mark basis="executor_inference" and disclose in openRisks).`);
+    }
+    const fetchedByCall = callSources.find((s) => s.kind !== "search");
+    if (fetchedByCall) return evaluateFetched(fetchedByCall);
+    return { isExternal: false };
   }
+  const matchesSource = (s: ExternalSourceRecord): boolean => {
+    const u = normalizeExternalUrl(s.url), c = s.canonicalUrl ? normalizeExternalUrl(s.canonicalUrl) : null;
+    return Boolean((u && (u.full === parsed.url || u.base === parsed.base)) || (c && (c.full === parsed.url || c.base === parsed.base)));
+  };
+  const fetched = input.sources.find((s) => s.kind !== "search" && !s.thinContent && !s.truncated && matchesSource(s))
+    ?? input.sources.find((s) => s.kind !== "search" && !s.thinContent && matchesSource(s))
+    ?? input.sources.find((s) => s.kind !== "search" && matchesSource(s));
+  if (fetched) return evaluateFetched(fetched);
   const searchHit = input.sources.find((s) => s.kind === "search" && matchesSource(s));
   if (searchHit) {
     if (input.basis === "executor_inference") return { isExternal: true, source: searchHit };

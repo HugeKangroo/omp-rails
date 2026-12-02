@@ -1,14 +1,9 @@
 import path from "node:path";
 import { isCompanionTool, isInternalRole, resolveRoleActiveTools } from "../core/policy.ts";
-import {
-  extractModelSpecThinking, loadEnhanceSettings, resolveDefaultGlobalRolesDir, resolveDefaultRoleId, resolveModelSpec,
-} from "../core/settings.ts";
+import { extractModelSpecThinking, loadEnhanceSettings, resolveDefaultGlobalRolesDir, resolveDefaultRoleId, resolveModelSpec } from "../core/settings.ts";
 import { EnhanceStore } from "../core/store.ts";
 import { markMachineStateInterrupted } from "../core/store-schema.ts";
-import type {
-  EnhanceSettings, FlowGraphPatch, FlowGraphSpec, FlowRunResult, GraphValidationResult, HandoffEnvelope,
-  Mandate, RoleSpec, VerificationCheckItem,
-} from "../core/types.ts";
+import type { EnhanceSettings, FlowGraphPatch, FlowGraphSpec, FlowRunResult, GraphValidationResult, HandoffEnvelope, Mandate, RoleSpec, VerificationCheckItem } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { executeFlowGraph, type LivePatchHandler, type LivePatchResult } from "../flow/executor.ts";
 import { validateFlowGraph } from "../flow/graph.ts";
@@ -26,7 +21,7 @@ import { createOmpRoleSessionRunner, createOmpSupervisorInspector } from "./sess
 import { FlowSessionPool } from "./session-pool.ts";
 import type { TrustEvaluation } from "./trust.ts";
 
-export interface EmitMessageOptions { excludeFromContext?: boolean; cmdOutText?: string; }
+export interface EmitMessageOptions { excludeFromContext?: boolean; cmdOutText?: string }
 export interface WorkspaceRuntime {
   cwd: string; globalRolesDir: string; builtinRolesDir?: string; isTrusted: boolean; trustNotice?: string;
   store: EnhanceStore; trackers: SessionTrackerRegistry; room: FlowRoomManager; roles: Map<string, RoleSpec>; settings: EnhanceSettings;
@@ -38,15 +33,14 @@ export interface WorkspaceRuntime {
   emitMessage(ctx: any, text: string, options?: EmitMessageOptions): void;
   patchActiveFlow?(expectedFlowId: string, patch: FlowGraphPatch, patchRoles?: ReadonlyMap<string, RoleSpec>): Promise<LivePatchResult>;
   startManagedFlow(input: {
-    ctx: any; originWs?: ManagedWorkspace; flowId?: string; roles: RoleSpec[]; mandate: Mandate;
-    initialHandoff: HandoffEnvelope | null; maxRepairRounds: number; background: boolean; initiatorText?: string;
-    signal?: AbortSignal; graphSpec?: FlowGraphSpec; graphValidation?: GraphValidationResult;
-    verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[];
+    ctx: any; originWs?: ManagedWorkspace; flowId?: string; roles: RoleSpec[]; mandate: Mandate; initialHandoff: HandoffEnvelope | null;
+    maxRepairRounds: number; background: boolean; initiatorText?: string; signal?: AbortSignal; graphSpec?: FlowGraphSpec;
+    graphValidation?: GraphValidationResult; verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[];
     registerSyncWait?: (handle: { flowId: string; detach: (payload: Record<string, unknown>) => void }) => () => void;
   }): Promise<{ started: true; flowId: string; cwd: string; background: true; status: "running"; roleChain: string[]; goal: string } | FlowRunResult | Record<string, unknown>>;
   resumeManagedFlow(
     ctx: any, background: boolean, signal?: AbortSignal, originWs?: ManagedWorkspace, targetFlowId?: string,
-    opts?: { targetNodeId?: string; replyText?: string; waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[] },
+    opts?: { targetNodeId?: string; replyText?: string; waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[]; preExistingWaitingIds?: string[] },
   ): Promise<{ resumed: true; flowId: string; cwd: string; startIndex: number; background: true; status: "running"; roleChain: string[] } | FlowRunResult>;
 }
 export interface BackgroundFlowSettlement {
@@ -57,27 +51,14 @@ export interface WorkspaceHubHooks {
   onBackgroundFlowSettled?: (settlement: BackgroundFlowSettlement) => void; evaluateTrust?: (targetCwd: string, ctx?: any) => TrustEvaluation;
 }
 
-export const sessionKey = (ctx: any): string =>
-  ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionManager?.getSessionFile?.() ?? "__default__";
-
-export const isProjectTrusted = (ctx: any, targetCwd?: string): boolean => {
-  if (typeof ctx?.isProjectTrusted !== "function") return true;
-  return targetCwd && ctx.isProjectTrusted.length >= 1
-    ? Boolean(ctx.isProjectTrusted(path.resolve(targetCwd)))
-    : Boolean(ctx.isProjectTrusted());
-};
-
-const combineAbortSignals = (a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined =>
-  a && b ? AbortSignal.any([a, b]) : (a ?? b);
-
+export const sessionKey = (ctx: any): string => ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionManager?.getSessionFile?.() ?? "__default__";
+export const isProjectTrusted = (ctx: any, targetCwd?: string): boolean =>
+  typeof ctx?.isProjectTrusted !== "function" ? true : (targetCwd && ctx.isProjectTrusted.length >= 1 ? Boolean(ctx.isProjectTrusted(path.resolve(targetCwd))) : Boolean(ctx.isProjectTrusted()));
+const combineAbortSignals = (a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined => a && b ? AbortSignal.any([a, b]) : (a ?? b);
 export { isHostSubagentSession };
-
-export const defaultRoleId = (
-  roles: Map<string, RoleSpec>, settings: EnhanceSettings, ctx?: any, onWarning?: (w: string) => void,
-): string | null => (isHostSubagentSession(ctx) ? null : resolveDefaultRoleId(roles, settings, onWarning));
-
-const roleOverrideSig = (role: RoleSpec | null): string =>
-  role ? JSON.stringify([role.id, role.source, role.model ?? null, role.thinking ?? null, role.permissions]) : "off";
+export const defaultRoleId = (roles: Map<string, RoleSpec>, settings: EnhanceSettings, ctx?: any, onWarning?: (w: string) => void): string | null =>
+  isHostSubagentSession(ctx) ? null : resolveDefaultRoleId(roles, settings, onWarning);
+const roleOverrideSig = (role: RoleSpec | null): string => role ? JSON.stringify([role.id, role.source, role.model ?? null, role.thinking ?? null, role.permissions]) : "off";
 
 export function readSessionRoleOverride(ctx: any, roles: ReadonlyMap<string, RoleSpec>): { found: boolean; roleId: string | null } {
   const entries: any[] = ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? [];
@@ -231,6 +212,7 @@ export function createManagedWorkspace(
     roles: RoleSpec[]; mandate: Mandate; initialHandoff: HandoffEnvelope | null; maxRepairRounds: number;
     startIndex?: number; initialRepairRound?: number; initialStageSeq?: number; initialLastRejectionSig?: string | null; pendingInputHeld?: boolean; signal?: AbortSignal;
     graphSpec?: FlowGraphSpec; graphValidation?: GraphValidationResult; resumeGraph?: boolean; resumeTargetNodeId?: string; resumeReplyText?: string;
+    preExistingWaitingIds?: string[];
   }): Promise<FlowRunResult> => {
     const roleChain = execInput.graphSpec ? execInput.graphSpec.nodes.map((n) => n.id) : execInput.roles.map((r) => r.id);
     ws.syncStatusBar(fCtx);
@@ -238,6 +220,7 @@ export function createManagedWorkspace(
       const settle = (res?: FlowRunResult, err?: unknown) => settleManagedFlowOutcome({
         ws, originWs, ctx: fCtx, flowId, mandate: execInput.mandate, roleChain,
         isBackground: isBg(), onBackgroundFlowSettled: hooks?.onBackgroundFlowSettled,
+        ...(execInput.preExistingWaitingIds ? { preExistingWaitingIds: execInput.preExistingWaitingIds } : {}),
         ...(res ? { result: res } : {}), ...(err !== undefined ? { error: err } : {}),
       });
       try {
@@ -259,6 +242,7 @@ export function createManagedWorkspace(
             ...(execInput.resumeReplyText ? { resumeReplyText: execInput.resumeReplyText } : {}),
             initialHandoff: execInput.initialHandoff, observer: room.createObserver(fCtx), supervisor: ws.supervisorFor(fCtx),
             signal: execInput.signal, sessionPool, worktreeManager, onStateChange: (st, opts) => room.setGraphState(st, opts),
+            getReuseAttestations: () => room.getPersistedMachineState()?.reuseAttestations,
             registerLivePatchHandler: (h) => { activePatchTarget = h ? { flowId, handler: h } : null; },
           });
         } else {
@@ -435,6 +419,7 @@ export function createManagedWorkspace(
         ...(persistedSpec ? { graphSpec: persistedSpec, resumeGraph: true } : {}),
         ...(opts?.targetNodeId ? { resumeTargetNodeId: opts.targetNodeId } : {}),
         ...(opts?.replyText ? { resumeReplyText: opts.replyText } : {}),
+        ...(opts?.preExistingWaitingIds ? { preExistingWaitingIds: opts.preExistingWaitingIds } : {}),
       });
       if (!background) return await p;
       void p.catch(() => {});

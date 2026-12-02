@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { RolePermissions } from "./types.ts";
 
@@ -52,7 +52,10 @@ function getCompiledGlob(pattern: string): Bun.Glob | null {
 export function matchesGlobList(relPath: string, globs: readonly string[]): boolean {
   if (globs.length === 0) return false;
   const normalized = normalizeRelPath(relPath);
-  for (const rawPattern of globs) if (getCompiledGlob(rawPattern)?.match(normalized)) return true;
+  for (const rawPattern of globs) {
+    const p = rawPattern.endsWith("/") && rawPattern !== "/" ? `${rawPattern.replace(/\/+$/, "")}/**` : rawPattern;
+    if (getCompiledGlob(p)?.match(normalized)) return true;
+  }
   return false;
 }
 
@@ -253,4 +256,55 @@ export function findProtectedViolations(
   if (protectedGlobs.length === 0) return [];
   const diff = diffSnapshots(before, after ?? snapshotWorkspace(cwd));
   return [...diff.added, ...diff.modified, ...diff.deleted].filter((relPath) => matchesGlobList(relPath, protectedGlobs)).sort();
+}
+
+const MAX_PROTECTED_BACKUP_FILE_BYTES = 2 * 1024 * 1024, MAX_PROTECTED_BACKUP_TOTAL_BYTES = 32 * 1024 * 1024;
+
+export function snapshotProtectedFiles(
+  cwd: string, before: ReadonlyMap<string, SnapshotEntry>, protectedGlobs: readonly string[],
+): Map<string, Buffer> {
+  const backup = new Map<string, Buffer>();
+  if (protectedGlobs.length === 0 || protectedGlobs.includes("**")) return backup;
+  let totalBytes = 0;
+  for (const [relPath, entry] of before) {
+    if (entry.digestKind === "symlink" || entry.byteSize > MAX_PROTECTED_BACKUP_FILE_BYTES) continue;
+    if (!matchesGlobList(relPath, protectedGlobs)) continue;
+    if (totalBytes + entry.byteSize > MAX_PROTECTED_BACKUP_TOTAL_BYTES) break;
+    try {
+      const buf = readFileSync(path.join(cwd, relPath));
+      backup.set(relPath, buf);
+      totalBytes += buf.byteLength;
+    } catch {}
+  }
+  return backup;
+}
+
+export function restoreProtectedFiles(
+  cwd: string, before: ReadonlyMap<string, SnapshotEntry>, after: ReadonlyMap<string, SnapshotEntry>,
+  protectedGlobs: readonly string[], backup: ReadonlyMap<string, Buffer>,
+  attributableDigests?: ReadonlyMap<string, string | null>,
+): string[] {
+  if (protectedGlobs.length === 0 || protectedGlobs.includes("**")) return [];
+  const canRollback = (relPath: string): boolean => {
+    if (!attributableDigests) return true;
+    if (!attributableDigests.has(relPath)) return false;
+    return (after.get(relPath)?.sha256 ?? null) === attributableDigests.get(relPath);
+  };
+  const restored: string[] = [], diff = diffSnapshots(before, after);
+  for (const relPath of diff.added) {
+    if (!matchesGlobList(relPath, protectedGlobs) || !canRollback(relPath)) continue;
+    try { rmSync(path.join(cwd, relPath), { force: true }); restored.push(relPath); } catch {}
+  }
+  for (const relPath of [...diff.modified, ...diff.deleted]) {
+    if (!matchesGlobList(relPath, protectedGlobs) || !canRollback(relPath)) continue;
+    const orig = backup.get(relPath);
+    if (!orig) continue;
+    try {
+      const full = path.join(cwd, relPath);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, orig);
+      restored.push(relPath);
+    } catch {}
+  }
+  return restored.sort();
 }

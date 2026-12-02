@@ -1,43 +1,22 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import {
-  ROLE_THINKING_LEVELS,
-  type EnhanceSettings,
-  type FlowRoutingMode,
-  type RoleSpec,
-  type RoleThinkingLevel,
-  type UsageSummary,
-} from "./types.ts";
+import { ROLE_THINKING_LEVELS, type EnhanceSettings, type FlowRoutingMode, type RoleSpec, type RoleThinkingLevel, type UsageSummary } from "./types.ts";
 
 export const PLUGIN_NAME = "omp-enhance";
-
-export const OMP_MODEL_ROLE_IDS = [
-  "default", "smol", "slow", "vision", "plan", "commit", "tiny", "memory",
-  "task", "advisor", "widget", "image", "web", "speech", "dictation", "judge",
-] as const;
+export const OMP_MODEL_ROLE_IDS = ["default", "smol", "slow", "vision", "plan", "commit", "tiny", "memory", "task", "advisor", "widget", "image", "web", "speech", "dictation", "judge"] as const;
 
 const MODEL_ROLE_SET = new Set<string>(OMP_MODEL_ROLE_IDS);
 const THINKING_SET = new Set<string>(ROLE_THINKING_LEVELS);
 const EXPLICIT_THINKING_SET = new Set<string>(ROLE_THINKING_LEVELS.filter((level) => level !== "inherit"));
 const ROUTING_MODES = new Set<string>(["ask", "auto", "manual"]);
 const ROUTING_STRICTNESS: Record<FlowRoutingMode, number> = { auto: 0, ask: 1, manual: 2 };
-const BOOL_TRUE = new Set(["true", "1", "yes", "on"]);
-const BOOL_FALSE = new Set(["false", "0", "no", "off"]);
-const DEFAULT_ROLE_OFF = new Set(["", "off", "false", "none", "null", "0", "no", "disabled"]);
-const DEFAULT_ROLE_ON = new Set(["on", "true", "1", "yes", "enabled"]);
+const BOOL_TRUE = new Set(["true", "1", "yes", "on"]), BOOL_FALSE = new Set(["false", "0", "no", "off"]);
+const DEFAULT_ROLE_OFF = new Set(["", "off", "false", "none", "null", "0", "no", "disabled"]), DEFAULT_ROLE_ON = new Set(["on", "true", "1", "yes", "enabled"]);
+const clampInt = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, Math.round(value)));
+export const stricterRoutingMode = (a: FlowRoutingMode, b: FlowRoutingMode): FlowRoutingMode => ROUTING_STRICTNESS[b] > ROUTING_STRICTNESS[a] ? b : a;
 
-const clampInt = (value: number, min: number, max: number): number =>
-  Math.min(max, Math.max(min, Math.round(value)));
-
-export const stricterRoutingMode = (a: FlowRoutingMode, b: FlowRoutingMode): FlowRoutingMode =>
-  ROUTING_STRICTNESS[b] > ROUTING_STRICTNESS[a] ? b : a;
-
-export function resolveDefaultRoleId(
-  roles: ReadonlyMap<string, RoleSpec>,
-  settings: EnhanceSettings,
-  onWarning?: (warning: string) => void,
-): string | null {
+export function resolveDefaultRoleId(roles: ReadonlyMap<string, RoleSpec>, settings: EnhanceSettings, onWarning?: (warning: string) => void): string | null {
   if (settings.defaultRole === null) return null;
   const configured = roles.get(settings.defaultRole);
   if (configured && configured.internal !== true) return configured.id;
@@ -47,38 +26,23 @@ export function resolveDefaultRoleId(
 }
 
 export const DEFAULT_ENHANCE_SETTINGS: EnhanceSettings = {
-  defaultRole: null,
-  showStatusBar: true,
-  supervisorEnabled: true,
-  supervisorModel: "@advisor",
-  supervisorThinking: "inherit",
-  supervisorInitialDelaySec: 30,
-  flowMaxRepairRounds: 2,
-  flowRoutingMode: "auto",
+  defaultRole: null, showStatusBar: true, supervisorEnabled: true, supervisorModel: "@advisor",
+  supervisorThinking: "inherit", supervisorInitialDelaySec: 30, flowMaxRepairRounds: 2, flowRoutingMode: "auto",
 };
 
 export interface LoadEnhanceSettingsOptions {
-  cwd: string;
-  pluginLockPath?: string;
-  profile?: string;
-  isProjectTrusted?: boolean;
-  onWarning?: (warning: string) => void;
+  cwd: string; pluginLockPath?: string; profile?: string; isProjectTrusted?: boolean; onWarning?: (warning: string) => void;
 }
 
 export function resolveActiveOmpProfile(explicitProfile?: string): string | undefined {
-  const raw = explicitProfile ?? process.env.OMP_PROFILE ?? process.env.PI_PROFILE;
-  const trimmed = raw?.trim();
-  return trimmed ? trimmed : undefined;
+  const trimmed = (explicitProfile ?? process.env.OMP_PROFILE ?? process.env.PI_PROFILE)?.trim();
+  return trimmed || undefined;
 }
 
 export function resolveDefaultPluginLockPath(explicitProfile?: string): string {
-  if (process.env.OMP_ENHANCE_PLUGIN_LOCK_PATH?.trim()) {
-    return process.env.OMP_ENHANCE_PLUGIN_LOCK_PATH.trim();
-  }
+  if (process.env.OMP_ENHANCE_PLUGIN_LOCK_PATH?.trim()) return process.env.OMP_ENHANCE_PLUGIN_LOCK_PATH.trim();
   const profile = resolveActiveOmpProfile(explicitProfile);
-  if (profile) {
-    return path.join(homedir(), ".omp", "profiles", profile, "plugins", "omp-plugins.lock.json");
-  }
+  if (profile) return path.join(homedir(), ".omp", "profiles", profile, "plugins", "omp-plugins.lock.json");
   const agentDir = process.env.OMP_CODING_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR;
   if (agentDir?.trim()) {
     const candidate = path.join(path.resolve(agentDir.trim(), ".."), "plugins", "omp-plugins.lock.json");
@@ -88,9 +52,7 @@ export function resolveDefaultPluginLockPath(explicitProfile?: string): string {
 }
 
 export function resolveDefaultGlobalRolesDir(explicitProfile?: string): string {
-  if (process.env.OMP_ENHANCE_GLOBAL_ROLES_DIR?.trim()) {
-    return process.env.OMP_ENHANCE_GLOBAL_ROLES_DIR.trim();
-  }
+  if (process.env.OMP_ENHANCE_GLOBAL_ROLES_DIR?.trim()) return process.env.OMP_ENHANCE_GLOBAL_ROLES_DIR.trim();
   const profile = resolveActiveOmpProfile(explicitProfile);
   if (profile) {
     const profileDir = path.join(homedir(), ".omp", "profiles", profile, "enhance", "roles");
@@ -99,19 +61,13 @@ export function resolveDefaultGlobalRolesDir(explicitProfile?: string): string {
   return path.join(homedir(), ".omp", "enhance", "roles");
 }
 
-function readJsonRecord(
-  filePath: string,
-  onWarning?: (warning: string) => void,
-): Record<string, unknown> | null {
+function readJsonRecord(filePath: string, onWarning?: (warning: string) => void): Record<string, unknown> | null {
   if (!existsSync(filePath)) return null;
   try {
     const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    onWarning?.(`Ignored malformed settings file ${filePath}: ${detail}`);
+    onWarning?.(`Ignored malformed settings file ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   }
 }
@@ -309,59 +265,24 @@ export function extractModelSpecThinking(spec: string | undefined, pi: any, host
 }
 
 export function resolveRoleRuntimeConfig(
-  role: RoleSpec,
-  pi: any,
-  hostCtx: any,
-  settings: EnhanceSettings = DEFAULT_ENHANCE_SETTINGS,
+  role: RoleSpec, pi: any, hostCtx: any, settings: EnhanceSettings = DEFAULT_ENHANCE_SETTINGS,
 ): { model: unknown; thinkingLevel: string | undefined } {
   const isSup = role.id === "supervisor";
-  const modelSpec = isSup
-    ? role.source !== "builtin" && role.model !== undefined
-      ? role.model
-      : settings.supervisorModel
-    : role.model;
-  const thinkSpec = isSup
-    ? role.source !== "builtin" && role.thinking !== undefined
-      ? role.thinking
-      : settings.supervisorThinking
-    : role.thinking;
+  const modelSpec = isSup ? (role.source !== "builtin" && role.model !== undefined ? role.model : settings.supervisorModel) : role.model;
+  const thinkSpec = isSup ? (role.source !== "builtin" && role.thinking !== undefined ? role.thinking : settings.supervisorThinking) : role.thinking;
   const model = resolveModelSpec(modelSpec, hostCtx, pi);
   const explicitThinking = thinkSpec && thinkSpec !== "inherit" ? thinkSpec : undefined;
-  const roleSuffixThinking = explicitThinking
-    ? undefined
-    : extractModelSpecThinking(modelSpec, pi, hostCtx, model);
-  return {
-    model,
-    thinkingLevel: explicitThinking ?? roleSuffixThinking ?? pi?.getThinkingLevel?.(),
-  };
+  const roleSuffixThinking = explicitThinking ? undefined : extractModelSpecThinking(modelSpec, pi, hostCtx, model);
+  return { model, thinkingLevel: explicitThinking ?? roleSuffixThinking ?? pi?.getThinkingLevel?.() };
 }
 
-/** Normalize OMP runtime usage (`{ input, output, cost: { total } }`) or `UsageSummary`. */
 export function normalizeUsageSummary(raw: unknown): UsageSummary | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const u = raw as Record<string, unknown>;
-  const inputTokens =
-    typeof u.inputTokens === "number"
-      ? u.inputTokens
-      : typeof u.input === "number"
-        ? u.input
-        : undefined;
-  const outputTokens =
-    typeof u.outputTokens === "number"
-      ? u.outputTokens
-      : typeof u.output === "number"
-        ? u.output
-        : undefined;
-  const costObj =
-    typeof u.cost === "object" && u.cost !== null ? (u.cost as Record<string, unknown>) : null;
-  const costUsd =
-    typeof u.costUsd === "number"
-      ? u.costUsd
-      : typeof costObj?.total === "number"
-        ? costObj.total
-        : typeof u.cost === "number"
-          ? u.cost
-          : 0;
+  const inputTokens = typeof u.inputTokens === "number" ? u.inputTokens : typeof u.input === "number" ? u.input : undefined;
+  const outputTokens = typeof u.outputTokens === "number" ? u.outputTokens : typeof u.output === "number" ? u.output : undefined;
+  const costObj = typeof u.cost === "object" && u.cost !== null ? (u.cost as Record<string, unknown>) : null;
+  const costUsd = typeof u.costUsd === "number" ? u.costUsd : typeof costObj?.total === "number" ? costObj.total : typeof u.cost === "number" ? u.cost : 0;
   if (inputTokens === undefined && outputTokens === undefined) return null;
   return {
     inputTokens: Number.isFinite(inputTokens) ? inputTokens! : 0,

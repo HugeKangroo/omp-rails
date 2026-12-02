@@ -140,7 +140,7 @@ export function buildAndValidateStartGraph(input: {
       return r;
     });
     spec = compileLinearChain(roleSpecs, goal, { ...rawPolicies, maxRepairRounds });
-    if (roleSpecs.some((r) => Boolean(r.workflow?.phases?.length))) isGraphMode = true;
+    isGraphMode = true;
   }
 
   const topCoverage = parseExpectedCoverage(params.expectedCoverage);

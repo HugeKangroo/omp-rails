@@ -1,88 +1,58 @@
 import { createHash } from "node:crypto";
-import {
-  type EnhanceStore, MandateRevisionConflictError, type ReviseMandateResult,
-} from "../core/store.ts";
-import type {
-  EpistemicKind, EpistemicStatus, EvidenceContractSpec, ExpectedCoverageSpec, Mandate, MandateStatus,
-} from "../core/types.ts";
+import path from "node:path";
+import { type EnhanceStore, MandateRevisionConflictError, type ReviseMandateResult } from "../core/store.ts";
+import type { EpistemicKind, EpistemicStatus, EvidenceContractSpec, ExpectedCoverageSpec, Mandate, MandateStatus } from "../core/types.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
 const EPISTEMIC_KINDS: readonly EpistemicKind[] = ["fact", "hypothesis", "inquiry", "decision"];
 const EPISTEMIC_STATUSES: readonly EpistemicStatus[] = ["open", "verified", "falsified", "deferred"];
 const MANDATE_STATUSES: readonly MandateStatus[] = ["active", "completed", "archived"];
-
 const asString = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 
-/** Distinguishes omitted (`undefined` / `null`) from an explicit empty array (`[]` -> clear). */
 export function parsePatchStringArray(v: unknown): string[] | undefined {
-  if (v === undefined || v === null) return undefined;
-  if (!Array.isArray(v)) return undefined;
-  return v.filter((it): it is string => typeof it === "string" && it.trim().length > 0).map((it) => it.trim());
+  return Array.isArray(v) ? v.filter((it): it is string => typeof it === "string" && it.trim().length > 0).map((it) => it.trim()) : undefined;
 }
 
 export function parsePatchExpectedCoverage(raw: unknown): ExpectedCoverageSpec[] | undefined {
-  if (raw === undefined || raw === null) return undefined;
   if (!Array.isArray(raw)) return undefined;
   const out: ExpectedCoverageSpec[] = [];
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const r = item as Record<string, unknown>;
-    const filePath = asString(r.filePath), keyField = asString(r.keyField);
-    const req = Array.isArray(r.requiredKeys)
-      ? r.requiredKeys.filter((k): k is string | number => (typeof k === "string" && k.trim().length > 0) || (typeof k === "number" && Number.isFinite(k)))
-      : [];
-    if (!filePath || !keyField || req.length === 0) continue;
-    out.push({
-      filePath, keyField, requiredKeys: req,
-      ...(asString(r.arrayPath) ? { arrayPath: asString(r.arrayPath) } : {}),
-      ...(asString(r.label) ? { label: asString(r.label) } : {}),
-    });
+    const r = item as Record<string, unknown>, filePath = asString(r.filePath), keyField = asString(r.keyField);
+    const req = Array.isArray(r.requiredKeys) ? r.requiredKeys.filter((k): k is string | number => (typeof k === "string" && k.trim().length > 0) || (typeof k === "number" && Number.isFinite(k))) : [];
+    if (filePath && keyField && req.length > 0) out.push({ filePath, keyField, requiredKeys: req, ...(asString(r.arrayPath) ? { arrayPath: asString(r.arrayPath) } : {}), ...(asString(r.label) ? { label: asString(r.label) } : {}) });
   }
   return out;
 }
 
 export function parsePatchEvidenceContracts(raw: unknown): EvidenceContractSpec[] | undefined {
-  if (raw === undefined || raw === null) return undefined;
   if (!Array.isArray(raw)) return undefined;
   const out: EvidenceContractSpec[] = [];
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const r = item as Record<string, unknown>;
-    const incVals = parsePatchStringArray(r.incompleteStatusValues);
+    const r = item as Record<string, unknown>, incVals = parsePatchStringArray(r.incompleteStatusValues);
     const c: EvidenceContractSpec = {
-      ...(asString(r.filePath) ? { filePath: asString(r.filePath) } : {}),
-      ...(asString(r.expectedCountField) ? { expectedCountField: asString(r.expectedCountField) } : {}),
-      ...(asString(r.actualCountField) ? { actualCountField: asString(r.actualCountField) } : {}),
-      ...(asString(r.cursorField) ? { cursorField: asString(r.cursorField) } : {}),
-      ...(asString(r.hasMoreField) ? { hasMoreField: asString(r.hasMoreField) } : {}),
-      ...(asString(r.checkStatusField) ? { checkStatusField: asString(r.checkStatusField) } : {}),
-      ...(incVals && incVals.length > 0 ? { incompleteStatusValues: incVals } : {}),
-      ...(asString(r.missingArrayField) ? { missingArrayField: asString(r.missingArrayField) } : {}),
+      ...(asString(r.filePath) ? { filePath: asString(r.filePath) } : {}), ...(asString(r.expectedCountField) ? { expectedCountField: asString(r.expectedCountField) } : {}),
+      ...(asString(r.actualCountField) ? { actualCountField: asString(r.actualCountField) } : {}), ...(asString(r.cursorField) ? { cursorField: asString(r.cursorField) } : {}),
+      ...(asString(r.hasMoreField) ? { hasMoreField: asString(r.hasMoreField) } : {}), ...(asString(r.checkStatusField) ? { checkStatusField: asString(r.checkStatusField) } : {}),
+      ...(incVals?.length ? { incompleteStatusValues: incVals } : {}), ...(asString(r.missingArrayField) ? { missingArrayField: asString(r.missingArrayField) } : {}),
     };
     if (Object.keys(c).length > 0) out.push(c);
   }
   return out;
 }
 
-export function syncMandateScopeToWorkspaceFlow(
-  ws: ManagedWorkspace,
-  mandate: Mandate,
-  opts?: { flowId?: string },
-): { syncedFlowId?: string } {
+export function syncMandateScopeToWorkspaceFlow(ws: ManagedWorkspace, mandate: Mandate, opts?: { flowId?: string }): { syncedFlowId?: string } {
   const roomSnap = ws.room.getSnapshot();
   if (opts?.flowId) {
-    const existsInRoom = roomSnap.flowId === opts.flowId;
-    const cp = !ws.store.isClosed() ? ws.store.getFlowCheckpoint(opts.flowId) : null;
-    if (!existsInRoom && !cp) return {};
-    if (cp && cp.mandateId !== mandate.id) return {};
+    const existsInRoom = roomSnap.flowId === opts.flowId, cp = !ws.store.isClosed() ? ws.store.getFlowCheckpoint(opts.flowId) : null;
+    if ((!existsInRoom && !cp) || (cp && cp.mandateId !== mandate.id)) return {};
     if (existsInRoom) ws.room.syncGoal(mandate.goal);
     if (cp && !ws.store.isClosed()) ws.store.updateFlowRunGoal(opts.flowId, mandate.goal);
     return { syncedFlowId: opts.flowId };
   }
   const byMandate = !ws.store.isClosed() ? ws.store.findFlowCheckpointByMandate(mandate.id) : null;
-  const targetFlowId = (mandate.flowId && !ws.store.isClosed() && ws.store.getFlowCheckpoint(mandate.flowId)?.mandateId === mandate.id ? mandate.flowId : undefined)
-    ?? byMandate?.flowId
-    ?? (roomSnap.mandateId === mandate.id ? roomSnap.flowId ?? undefined : undefined);
+  const targetFlowId = (mandate.flowId && !ws.store.isClosed() && ws.store.getFlowCheckpoint(mandate.flowId)?.mandateId === mandate.id ? mandate.flowId : undefined) ?? byMandate?.flowId ?? (roomSnap.mandateId === mandate.id ? roomSnap.flowId ?? undefined : undefined);
   if (!targetFlowId) return {};
   if (roomSnap.flowId === targetFlowId) ws.room.syncGoal(mandate.goal);
   if (!ws.store.isClosed()) ws.store.updateFlowRunGoal(targetFlowId, mandate.goal);
@@ -90,15 +60,46 @@ export function syncMandateScopeToWorkspaceFlow(
 }
 
 export interface ScopeRevisionOutcome {
-  scopeUpdated: boolean;
-  steerMode?: "supplement" | "revise";
-  preemptRecommended?: boolean;
-  mandate?: Mandate;
-  result?: ReviseMandateResult;
-  conflict?: {
-    mandateId: string; baseRev: number; currentRev: number;
-    conflictingFields: string[]; currentMandate: Mandate; error: string;
-  };
+  scopeUpdated: boolean; steerMode?: "supplement" | "revise"; preemptRecommended?: boolean; mandate?: Mandate; result?: ReviseMandateResult;
+  conflict?: { mandateId: string; baseRev: number; currentRev: number; conflictingFields: string[]; currentMandate: Mandate; error: string; requiresRevise?: boolean; conflictingObligations?: string[] };
+}
+
+const EXCLUSIVE_REPLACE_RE = /(?:改交|改为交付|换成交付|唯一交付物?(?:改为|为|是)|只要[^，。；\n]{1,24}(?:色样|版本|文件|方案|结果)[，,。；\s]*(?:不要|不作|不再|蓝|旧|原)|不作交付|不再交付|不是交付物|取消交付|不用交付|\b(?:only\s+deliver|sole\s+deliverable|replace\s+.*\s+with|instead\s+of\s+delivering|do\s+not\s+deliver)\b)/i;
+const FILE_TOKEN_RE = /([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,8})/g;
+
+export function detectSupplementMandateConflict(mandate: Mandate, suppText: string): string[] {
+  const clean = suppText.trim();
+  if (!clean) return [];
+  const conflicts: string[] = [];
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const reqFiles = new Set<string>();
+  for (const src of [mandate.goal, ...mandate.acceptance]) {
+    if (/(?:不|勿|不要|禁止|\bnot\b|\bno\b)/i.test(src) && !/(?:非空|不得手写|不得伪造|不得仅凭)/.test(src)) continue;
+    for (const m of src.matchAll(FILE_TOKEN_RE)) reqFiles.add(m[1]!);
+  }
+  if (EXCLUSIVE_REPLACE_RE.test(clean)) {
+    conflicts.push(`directive replaces or cancels active deliverable scope (goal="${mandate.goal}")`);
+  }
+  for (const rf of reqFiles) {
+    const base = path.basename(rf);
+    const negRe = new RegExp(`(?:${esc(rf)}|${esc(base)})[^。；\\n]{0,24}(?:不作交付|不再交付|不是交付物|不用交|取消|作废)|(?:不作交付|不再交付|不是交付物|不用交|取消)[^。；\\n]{0,24}(?:${esc(rf)}|${esc(base)})`, "i");
+    if (negRe.test(clean)) conflicts.push(`negates required deliverable "${rf}" in active acceptance`);
+  }
+  for (const c of mandate.constraints) {
+    if (!/^non-goal\s*:/i.test(c.trim())) continue;
+    const body = c.replace(/^non-goal\s*:\s*/i, "").trim();
+    const asciiToks = [...body.matchAll(/[A-Za-z0-9_.-]{3,}/g)].map((m) => m[0]!.toLowerCase())
+      .filter((t) => !["not", "the", "and", "for", "with", "any", "other", "new", "file", "files", "ppm", "json", "md", "txt", "py"].includes(t));
+    for (const tok of asciiToks) {
+      const hitRe = new RegExp(`(?<![A-Za-z0-9_.-])${esc(tok)}(?![A-Za-z0-9_.-])`, "i");
+      const negInSupp = new RegExp(`(?:不|不要|禁止|未|无需|\\bno\\b|\\bnot\\b)[^，。；\\n]{0,16}${esc(tok)}`, "i");
+      if (hitRe.test(clean) && !negInSupp.test(clean)) {
+        conflicts.push(`requests "${tok}" which is barred by active constraint "${c}"`);
+        break;
+      }
+    }
+  }
+  return [...new Set(conflicts)];
 }
 
 const deriveImplicitRequestId = (toolCallId: string | undefined, payload: unknown): string | undefined =>
@@ -141,16 +142,30 @@ export function applySteerScopeRevision(
   if (ws.store.isClosed()) return { scopeUpdated: false, steerMode: effectiveMode, preemptRecommended: false };
 
   if (effectiveMode === "supplement") {
+    const cp = ws.store.getFlowCheckpoint(flowId);
+    const curMandate = cp ? ws.store.getMandate(cp.mandateId) : null;
+    const suppText = [
+      opts?.steer?.text ?? asString(params.message) ?? "",
+      ...(nextConstraints?.length ? [`Additional constraints: ${nextConstraints.join("; ")}`] : []),
+    ].filter(Boolean).join("\n");
+    if (curMandate && suppText) {
+      const suppConflicts = detectSupplementMandateConflict(curMandate, suppText);
+      if (suppConflicts.length > 0) {
+        return {
+          scopeUpdated: false, steerMode: "supplement", preemptRecommended: false, mandate: curMandate,
+          conflict: {
+            mandateId: curMandate.id, baseRev: curMandate.rev, currentRev: curMandate.rev,
+            conflictingFields: ["goal", "acceptance", "nonGoals"], currentMandate: curMandate,
+            requiresRevise: true, conflictingObligations: suppConflicts,
+            error: `steerMode="supplement" conflicts with active Mandate rev ${curMandate.rev} obligations (${suppConflicts.join("; ")}). Re-call enhance_flow(action="steer", steerMode="revise", flowId="${flowId}", goal=..., acceptance=[...], constraints=[...], nonGoals=[...]) so all windows share the updated authoritative scope.`,
+          },
+        };
+      }
+    }
     const resolveId = opts?.resolvePendingInputId?.trim();
     try {
       ws.store.resolvePendingFlowInput(flowId, { ...(resolveId ? { inputId: resolveId } : {}), classification: "supplement", status: "resolved" });
     } catch {}
-    const cp = ws.store.getFlowCheckpoint(flowId);
-    const curMandate = cp ? ws.store.getMandate(cp.mandateId) : null;
-    const suppText = [
-      opts?.steer?.text ?? "",
-      ...(nextConstraints?.length ? [`Additional constraints: ${nextConstraints.join("; ")}`] : []),
-    ].filter(Boolean).join("\n");
     const appended = opts?.steer && suppText
       ? ws.store.appendFlowSteer(flowId, { ...opts.steer, text: suppText })
       : undefined;
@@ -275,13 +290,14 @@ export function executeMandateParams(
         mandateId: resolved, kind: kind as EpistemicKind, statement,
         evidenceRef: asString(params.evidenceRef), verificationPlan: asString(params.verificationPlan),
         ...(status ? { status: status as EpistemicStatus } : {}),
+        ...(scope?.lockedMandate ? { mandateRev: scope.lockedMandate.rev } : {}),
       }),
     };
   }
   if (action === "update_item") {
     const itemId = asString(params.itemId), status = asString(params.status);
     if (!itemId || !status || !EPISTEMIC_STATUSES.includes(status as EpistemicStatus)) throw new Error("update_item requires itemId and a valid status.");
-    return { item: store.updateEpistemicStatus(itemId, status as EpistemicStatus, asString(params.evidenceRef)) };
+    return { item: store.updateEpistemicStatus(itemId, status as EpistemicStatus, asString(params.evidenceRef), scope?.lockedMandate?.rev) };
   }
   throw new Error(`Unknown enhance_mandate action "${action}".`);
 }

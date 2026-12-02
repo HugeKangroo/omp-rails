@@ -1,19 +1,19 @@
 import {
-  findProtectedViolations, snapshotConfigIntegrity, snapshotWorkspace,
-  type SnapshotEntry,
+  findProtectedViolations, restoreProtectedFiles, snapshotConfigIntegrity, snapshotProtectedFiles,
+  snapshotWorkspace, type SnapshotEntry,
 } from "../core/fs.ts";
 import { isRoleReadOnly, roleAllowsBash } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type {
-  EpistemicItem, FlowRunResult, FlowStepResult, FlowUserSteer, HandoffEnvelope, Mandate,
+  EpistemicItem, FlowRunResult, FlowUserSteer, HandoffEnvelope, Mandate,
   ObservedToolCall, RoleSpec, SupervisorDecision, SupervisorPulse, UsageSummary,
 } from "../core/types.ts";
 import { renderConditioningBlock } from "../roles/conditioning.ts";
-import {
-  applyMandateMachineChecksToRole, evaluateMandateCompletionGuard, formatPendingHoldReason,
-  resolveLinearContractTargetIndex, verifyFinalFlowContracts, waitForPendingInputAdjudication,
-} from "./board.ts";
+import { evaluateMandateCompletionGuard } from "./board.ts";
+import { executeFlowGraph } from "./executor.ts";
+import { compileLinearChain, validateFlowGraph } from "./graph.ts";
 import { evaluateRoleBoundaryViolations } from "./handoff.ts";
+import { createInitialFlowState } from "./machine.ts";
 import { backupProtectedMediaBaselines } from "./media-check.ts";
 import type { ActiveStageControls, FlowObserver } from "./state.ts";
 
@@ -40,6 +40,7 @@ export interface RoleSessionPoolLike {
 export interface RoleStepContext {
   cwd: string; store: EnhanceStore; role: RoleSpec; mandate: Mandate;
   epistemicItems: readonly EpistemicItem[]; upstreamHandoff: HandoffEnvelope | null;
+  upstreamHandoffs?: readonly HandoffEnvelope[];
   userSteers?: readonly FlowUserSteer[]; toTarget: string; repairTargetRoleId?: string;
   flowId?: string | null; nodeId?: string; sessionSlotId?: string; conditioningPrompt: string; taskPrompt: string;
   stageId?: string; round?: number; observer?: FlowObserver; supervisor?: RoleSupervisorConfig;
@@ -50,6 +51,7 @@ export interface RoleStepContext {
   modelOverride?: string; repairFeedback?: string; replyText?: string;
   nodeBrief?: string; nodeAcceptance?: readonly string[]; boardContext?: string; stallTimeoutMs?: number;
   sessionPool?: RoleSessionPoolLike; isConsultation?: boolean; isFinalContractStage?: boolean;
+  concurrentPeerWritableGlobs?: readonly string[]; downstreamObligations?: readonly string[];
 }
 export interface RoleTurnOutcome {
   envelope: HandoffEnvelope | null; observedCalls: ObservedToolCall[];
@@ -70,7 +72,8 @@ export interface RoleSessionRunner {
 }
 export interface ExecuteRoleStepInput {
   cwd: string; store: EnhanceStore; role: RoleSpec; mandate: Mandate;
-  upstreamHandoff: HandoffEnvelope | null; userSteers?: readonly FlowUserSteer[];
+  upstreamHandoff: HandoffEnvelope | null; upstreamHandoffs?: readonly HandoffEnvelope[];
+  userSteers?: readonly FlowUserSteer[];
   toTarget: string; repairTargetRoleId?: string; flowId?: string | null; nodeId?: string; sessionSlotId?: string;
   runner: RoleSessionRunner; stageId?: string; round?: number; modelLabel?: string;
   observer?: FlowObserver; supervisor?: RoleSupervisorConfig; signal?: AbortSignal;
@@ -78,6 +81,8 @@ export interface ExecuteRoleStepInput {
   modelOverride?: string; repairFeedback?: string; replyText?: string;
   nodeBrief?: string; nodeAcceptance?: readonly string[]; boardContext?: string; stallTimeoutMs?: number;
   sessionPool?: RoleSessionPoolLike; isConsultation?: boolean; isFinalContractStage?: boolean;
+  concurrentPeerWritableGlobs?: readonly string[]; downstreamObligations?: readonly string[];
+  availableRoles?: readonly RoleSpec[];
 }
 export type ExecuteRoleStepResult =
   | { ok: true; envelope: HandoffEnvelope; sessionWarm?: boolean; modelLabel?: string; localChecklist?: { acceptance: string[]; constraints: string[] } | null }
@@ -90,19 +95,22 @@ export type ExecuteRoleStepResult =
   | { ok: false; status: "cancelled"; reason: string };
 
 function taskPromptFor(input: {
-  role: RoleSpec; mandate: Mandate; upstreamHandoff: HandoffEnvelope | null; userSteers: readonly FlowUserSteer[];
-  nodeBrief?: string; boardContext?: string; repairFeedback?: string; replyText?: string;
+  role: RoleSpec; mandate: Mandate; upstreamHandoff: HandoffEnvelope | null; upstreamHandoffs?: readonly HandoffEnvelope[];
+  userSteers: readonly FlowUserSteer[]; nodeBrief?: string; boardContext?: string; repairFeedback?: string; replyText?: string;
 }): string {
-  const h = input.upstreamHandoff;
-  const upstream = h ? `${h.fromRole} -> ${h.toTarget} [${h.verdict}]: ${h.summary}` : "(none)";
+  const ups = input.upstreamHandoffs?.length ? input.upstreamHandoffs : (input.upstreamHandoff ? [input.upstreamHandoff] : []);
+  const upstream = ups.length > 0 ? ups.map((h) => `${h.nodeId ? `[from ${h.nodeId}] ` : ""}${h.fromRole} -> ${h.toTarget} [${h.verdict}]: ${h.summary}`).join(" || ") : "(none)";
   const extra: string[] = [];
   if (input.nodeBrief) extra.push(`Node assignment:\n${input.nodeBrief}`);
   if (input.boardContext) extra.push(input.boardContext);
   if (input.repairFeedback) extra.push(`Repair feedback from downstream verification (address this directly): ${input.repairFeedback}`);
   if (input.replyText) extra.push(`User reply to your previous question: ${input.replyText}`);
-  if (h?.verifiedFacts?.length) extra.push(`Upstream claimedFacts (self-reported; verify against source before trusting completeness): ${h.verifiedFacts.map((f) => `${f.claim} [${f.evidenceRef}]`).join("; ")}`);
-  if (h?.deletedFiles?.length) extra.push(`Upstream deletedFiles: ${h.deletedFiles.join(", ")}`);
-  if (h?.questionsForUser?.length) extra.push(`Upstream questionsForUser: ${h.questionsForUser.join(" | ")}`);
+  const facts = ups.flatMap((h) => (h.verifiedFacts ?? []).map((f) => `${h.nodeId && ups.length > 1 ? `[from ${h.nodeId}] ` : ""}${f.claim} [${f.evidenceRef}]`));
+  if (facts.length) extra.push(`Upstream claimedFacts (self-reported; verify against source before trusting completeness): ${facts.join("; ")}`);
+  const deleted = [...new Set(ups.flatMap((h) => h.deletedFiles ?? []))];
+  if (deleted.length) extra.push(`Upstream deletedFiles: ${deleted.join(", ")}`);
+  const qs = ups.flatMap((h) => h.questionsForUser ?? []);
+  if (qs.length) extra.push(`Upstream questionsForUser: ${qs.join(" | ")}`);
   const steers = input.userSteers.filter((s) => !s.targetRole || s.targetRole === input.role.id);
   if (steers.length > 0) {
     extra.push(`User interjections: ${steers.map((s) => (s.targetRole ? `[@${s.targetRole}] ${s.text}` : s.text)).join(" | ")}`);
@@ -135,13 +143,17 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
   }
   const stageId = input.stageId ?? `${input.role.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const before = snapshotWorkspace(input.cwd), beforeIntegrity = snapshotConfigIntegrity(input.cwd);
+  const protGlobs = input.role.permissions.protected ?? [];
+  const protSnap = snapshotProtectedFiles(input.cwd, before, protGlobs);
   backupProtectedMediaBaselines(input.cwd, [input.mandate.goal, ...input.mandate.constraints, ...input.mandate.acceptance, ...(input.nodeAcceptance ?? [])].join("\n"), before);
   await input.observer?.drainPendingSteers?.({ roleId: input.role.id, stageId, phase: "pre_stage" });
-  const epistemicItems = input.store.listEpistemicItems(input.mandate.id);
+  const epistemicItems = input.store.listEpistemicItems(input.mandate.id).filter((it) => (it.mandateRev ?? 1) === input.mandate.rev);
   const userSteers = input.userSteers ?? input.observer?.getUserSteers?.() ??
     (input.flowId ? input.store.listFlowSteers(input.flowId) : []);
   const conditioningPrompt = renderConditioningBlock({
-    role: input.role, mandate: input.mandate, epistemicItems, upstreamHandoff: input.upstreamHandoff, userSteers,
+    role: input.role, mandate: input.mandate, epistemicItems, upstreamHandoff: input.upstreamHandoff,
+    upstreamHandoffs: input.upstreamHandoffs, userSteers, availableRoles: input.availableRoles,
+    downstreamObligations: input.downstreamObligations,
   });
 
   input.observer?.onStageStart?.({
@@ -151,14 +163,15 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
 
   const outcome = await input.runner.runRoleTurn({
     cwd: input.cwd, store: input.store, role: input.role, mandate: input.mandate, epistemicItems,
-    upstreamHandoff: input.upstreamHandoff, userSteers, toTarget: input.toTarget,
+    upstreamHandoff: input.upstreamHandoff, ...(input.upstreamHandoffs?.length ? { upstreamHandoffs: input.upstreamHandoffs } : {}),
+    userSteers, toTarget: input.toTarget,
     ...(input.repairTargetRoleId ? { repairTargetRoleId: input.repairTargetRoleId } : {}),
     ...(input.flowId ? { flowId: input.flowId } : {}),
     ...(input.nodeId ? { nodeId: input.nodeId } : {}),
     ...(input.sessionSlotId ? { sessionSlotId: input.sessionSlotId } : {}),
     conditioningPrompt,
     taskPrompt: taskPromptFor({
-      role: input.role, mandate: input.mandate, upstreamHandoff: input.upstreamHandoff, userSteers,
+      role: input.role, mandate: input.mandate, upstreamHandoff: input.upstreamHandoff, upstreamHandoffs: input.upstreamHandoffs, userSteers,
       ...(input.nodeBrief ? { nodeBrief: input.nodeBrief } : {}),
       ...(input.boardContext ? { boardContext: input.boardContext } : {}),
       ...(input.repairFeedback ? { repairFeedback: input.repairFeedback } : {}),
@@ -176,6 +189,8 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),
     ...(input.isConsultation ? { isConsultation: true } : {}),
     ...(input.isFinalContractStage !== undefined ? { isFinalContractStage: input.isFinalContractStage } : {}),
+    ...(input.concurrentPeerWritableGlobs?.length ? { concurrentPeerWritableGlobs: input.concurrentPeerWritableGlobs } : {}),
+    ...(input.downstreamObligations?.length ? { downstreamObligations: input.downstreamObligations } : {}),
   });
 
   if (outcome.preemptedForRevision && !outcome.envelope && !input.signal?.aborted && !input.observer?.isCancelled?.()) {
@@ -200,10 +215,14 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
   const after = snapshotWorkspace(input.cwd);
   const evalBound = evaluateRoleBoundaryViolations({
     cwd: input.cwd, role: input.role, before, after, beforeIntegrity, observedCalls: outcome.observedCalls,
+    concurrentPeerWritableGlobs: input.concurrentPeerWritableGlobs,
   });
   const allViolations = [...new Set([...(outcome.boundaryViolations ?? []), ...evalBound.violations])].sort();
   if (allViolations.length > 0) {
-    const protHits = findProtectedViolations(input.cwd, before, input.role.permissions.protected ?? [], after);
+    const protHits = findProtectedViolations(input.cwd, before, protGlobs, after);
+    const selfWritten = new Map<string, string | null>();
+    for (const c of outcome.observedCalls ?? []) for (const [p, dig] of Object.entries(c.writtenDigests ?? {})) selfWritten.set(p, dig);
+    if (protHits.length > 0 && (protSnap.size > 0 || selfWritten.size > 0)) restoreProtectedFiles(input.cwd, before, after, protGlobs, protSnap, selfWritten);
     const label = protHits.length > 0 ? "modified protected paths" : "violated workspace boundaries";
     const subNote = evalBound.nestedSubprojects.length > 0 ? `; nested subproject(s): ${evalBound.nestedSubprojects.join(", ")}` : "";
     const findings = input.flowId && !input.store.isClosed()
@@ -248,161 +267,57 @@ export interface ExecuteRoleFlowInput {
 
 export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<FlowRunResult> {
   if (input.roles.length < 1) throw new Error("executeRoleFlow requires at least one role.");
-  const maxRepairRounds = input.maxRepairRounds ?? 2, steps: FlowStepResult[] = [];
-  const isPureReadOnlyAuditFlow = input.roles.every((r) => isRoleReadOnly(r));
-  const repairTargetIdx = resolveRepairTargetIndex(input.roles), repairTargetRoleId = input.roles[repairTargetIdx]!.id;
-  const contractTargetIdx = resolveLinearContractTargetIndex(input.roles);
-  const initialMandateRev = input.initialStageSeq || input.pendingInputHeld ? 1 : input.mandate.rev;
-  let repairRound = input.initialRepairRound ?? 0, lastRejectionSig: string | null = input.initialLastRejectionSig ?? null;
-  let upstream = input.initialHandoff ?? null;
-  let currentMandate = (!input.store.isClosed() ? input.store.getMandate(input.mandate.id) : null) ?? input.mandate;
-  let scopeRevisionFeedback: string | undefined;
-  let preemptCount = 0;
-  let idx = Math.max(0, Math.min(input.startIndex ?? 0, input.roles.length - 1)), seq = input.initialStageSeq ?? 0;
-
-  if (input.pendingInputHeld && upstream) {
-    const openPending = input.flowId && !input.store.isClosed() ? input.store.listOpenPendingFlowInputs(input.flowId) : [];
-    if (openPending.length === 0 && upstream.mandateRev >= currentMandate.rev) {
-      input.store.completeMandate(input.mandate.id, upstream.mandateRev);
-      return { status: "completed", cwd: input.cwd, steps, finalEnvelope: upstream };
-    }
-    if (currentMandate.rev > upstream.mandateRev) {
-      idx = repairTargetIdx;
-      scopeRevisionFeedback = evaluateMandateCompletionGuard(input.store, input.mandate.id, upstream).ok
-        ? "Mandate was revised while awaiting user input; execute strictly against the latest mandate revision."
-        : (evaluateMandateCompletionGuard(input.store, input.mandate.id, upstream) as { ok: false; feedback: string }).feedback;
-    }
-  }
-
-  while (idx < input.roles.length) {
-    const latestMandate = !input.store.isClosed() ? input.store.getMandate(input.mandate.id) : null;
-    if (latestMandate && latestMandate.rev >= currentMandate.rev) {
-      if (latestMandate.goal !== currentMandate.goal) input.observer?.onMandateSynced?.(latestMandate.goal);
-      currentMandate = latestMandate;
-    }
-    input.observer?.onProgress?.({ currentIndex: idx, repairRound, lastHandoffId: upstream?.id ?? null, lastRejectionSig, nextStageSeq: seq });
-    if (input.signal?.aborted || input.observer?.isCancelled?.()) {
-      return { status: "cancelled", cwd: input.cwd, steps, finalEnvelope: upstream, reason: "Cancelled by user." };
-    }
-    const role = applyMandateMachineChecksToRole(input.roles[idx]!, currentMandate, {
-      isContractTarget: idx === contractTargetIdx, initialMandateRev,
-    });
-    const toTarget = idx + 1 < input.roles.length ? input.roles[idx + 1]!.id : "user";
-    seq += 1;
-    const stageId = input.observer?.allocateStageId?.({ roleId: role.id, round: repairRound, stepIndex: idx }) ?? `step-${seq}-r${repairRound}-${idx}-${role.id}`;
-    const hasWritableSoFar = input.roles.slice(0, idx + 1).some((r) => !isRoleReadOnly(r));
-    const effectiveRepairTarget = hasWritableSoFar && idx > repairTargetIdx ? repairTargetRoleId : "user";
-    const pendingFeedback = scopeRevisionFeedback;
-    scopeRevisionFeedback = undefined;
-
-    const res = await executeRoleStep({
-      cwd: input.cwd, store: input.store, role, mandate: currentMandate, upstreamHandoff: upstream,
-      ...(input.userSteers ? { userSteers: input.userSteers } : {}), runner: input.runner,
-      toTarget, repairTargetRoleId: effectiveRepairTarget, ...(input.flowId ? { flowId: input.flowId } : {}),
-      isFinalContractStage: idx === contractTargetIdx || toTarget === "user",
-      stageId, round: repairRound, observer: input.observer,
-      ...(pendingFeedback ? { repairFeedback: pendingFeedback } : {}),
-      ...(input.supervisor ? { supervisor: input.supervisor } : {}), ...(input.signal ? { signal: input.signal } : {}),
-    });
-    if (!res.ok) {
-      if (res.status === "revision_preempted" && preemptCount < 4) {
-        preemptCount += 1;
-        scopeRevisionFeedback = "Mandate was revised mid-stage; supersede prior draft and execute strictly against the latest mandate revision.";
-        continue;
-      }
-      const status = res.status === "cancelled"
-        ? "cancelled"
-        : res.status === "aborted_by_supervisor"
-          ? "aborted_by_supervisor"
-          : res.status === "violation"
-            ? "violation"
-            : "failed";
-      return { status, cwd: input.cwd, steps, finalEnvelope: upstream, reason: res.reason };
-    }
-    let env = res.envelope;
-    if (env.verdict === "rejected" && env.toTarget !== effectiveRepairTarget) {
-      env = { ...env, toTarget: effectiveRepairTarget };
-      if (input.store.getHandoff(env.id)) input.store.saveHandoff(env);
-    }
-    steps.push({ stepIndex: idx, roleId: role.id, round: repairRound, envelope: env });
-    if (env.verdict === "needs_input") {
-      input.observer?.onProgress?.({ currentIndex: idx, repairRound, lastHandoffId: env.id, lastRejectionSig, nextStageSeq: seq });
-      const qs = env.questionsForUser?.length ? ` (${env.questionsForUser.join("; ")})` : "";
-      return { status: "waiting_input", cwd: input.cwd, steps, finalEnvelope: env, reason: `${env.summary}${qs}` };
-    }
-    if (env.verdict === "blocked") return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: env.summary };
-    if (env.verdict === "rejected") {
-      if (isPureReadOnlyAuditFlow && idx === input.roles.length - 1) {
-        const waitRes = await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, input.signal);
-        const guard = evaluateMandateCompletionGuard(input.store, input.mandate.id, env);
-        if (!guard.ok) {
-          currentMandate = guard.latestMandate;
-          input.observer?.onMandateSynced?.(guard.latestMandate.goal);
-          if (repairRound < maxRepairRounds) {
-            repairRound += 1; upstream = env; scopeRevisionFeedback = guard.feedback;
-            continue;
-          }
-          return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: guard.feedback };
-        }
-        if (!waitRes.settled) {
-          input.observer?.onProgress?.({ currentIndex: idx, repairRound, lastHandoffId: env.id, lastRejectionSig, nextStageSeq: seq });
-          return { status: "interrupted", cwd: input.cwd, steps, finalEnvelope: env, reason: formatPendingHoldReason(waitRes.openInputs) };
-        }
-        input.observer?.onProgress?.({ currentIndex: idx + 1, repairRound, lastHandoffId: env.id, lastRejectionSig, nextStageSeq: seq });
-        const done = input.store.completeMandate(input.mandate.id, env.mandateRev);
-        if (!done && input.store.getMandate(input.mandate.id)?.rev !== env.mandateRev) {
-          return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: `Mandate revised before completion (expected rev ${env.mandateRev}).` };
-        }
-        return { status: "completed", cwd: input.cwd, steps, finalEnvelope: env, reason: env.feedbackForUpstream ?? env.summary };
-      }
-      if (!hasWritableSoFar || idx <= repairTargetIdx) {
-        return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: env.feedbackForUpstream ?? env.summary };
-      }
-      const signature = (env.feedbackForUpstream ?? env.summary).trim().toLowerCase().replace(/\s+/g, " ");
-      if (lastRejectionSig !== null && signature === lastRejectionSig) {
-        return { status: "stagnated", cwd: input.cwd, steps, finalEnvelope: env, reason: "Identical rejection feedback repeated without progress." };
-      }
-      lastRejectionSig = signature;
-      if (repairRound >= maxRepairRounds) {
-        return { status: "rejected_max_rounds", cwd: input.cwd, steps, finalEnvelope: env, reason: `Exceeded maxRepairRounds (${maxRepairRounds}).` };
-      }
-      repairRound += 1; upstream = env; idx = repairTargetIdx;
-      continue;
-    }
-    if (idx === input.roles.length - 1) {
-      const waitRes = await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, input.signal);
-      const guard = evaluateMandateCompletionGuard(input.store, input.mandate.id, env);
-      if (!guard.ok) {
-        input.observer?.onMandateSynced?.(guard.latestMandate.goal);
-        currentMandate = guard.latestMandate;
-        if (hasWritableSoFar && repairRound < maxRepairRounds) {
-          repairRound += 1; upstream = env; scopeRevisionFeedback = guard.feedback; idx = repairTargetIdx;
-          continue;
-        }
-        return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: env, reason: guard.feedback };
-      }
-      if (!waitRes.settled) {
-        input.observer?.onProgress?.({ currentIndex: idx, repairRound, lastHandoffId: env.id, lastRejectionSig, nextStageSeq: seq });
-        return { status: "interrupted", cwd: input.cwd, steps, finalEnvelope: env, reason: formatPendingHoldReason(waitRes.openInputs) };
-      }
-    }
-    upstream = env; idx += 1;
-    input.observer?.onProgress?.({ currentIndex: idx, repairRound, lastHandoffId: upstream?.id ?? null, lastRejectionSig, nextStageSeq: seq });
-  }
-
-  const finalMandate = (!input.store.isClosed() ? input.store.getMandate(input.mandate.id) : null) ?? currentMandate;
-  const diskErr = verifyFinalFlowContracts({
-    cwd: input.cwd, mandate: finalMandate, initialMandateRev, roles: input.roles,
-    finalEnvelope: upstream, scopes: steps.map((s) => s.envelope.verificationScope),
+  const flowId = input.flowId ?? `flow-lin-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const rolesMap = new Map<string, RoleSpec>(input.roles.map((r) => [r.id, r]));
+  const compiled = compileLinearChain(input.roles, input.mandate.goal, {
+    maxConcurrency: 1, maxRepairRounds: input.maxRepairRounds ?? 2,
+    workspaceStrategy: "inherit_only", pauseOnWaitingInput: "whole_flow", enableSessionReuse: false,
   });
-  if (diskErr) return { status: "failed", cwd: input.cwd, steps, finalEnvelope: upstream, reason: diskErr };
-  const completed = input.store.completeMandate(input.mandate.id, upstream?.mandateRev);
-  if (!completed && upstream) {
-    const guard = evaluateMandateCompletionGuard(input.store, input.mandate.id, upstream);
-    if (!guard.ok) {
-      input.observer?.onMandateSynced?.(guard.latestMandate.goal);
-      return { status: "blocked", cwd: input.cwd, steps, finalEnvelope: upstream, reason: guard.feedback };
+  const spec = { ...compiled, nodes: compiled.nodes.map((n) => ({ ...n, maxAttempts: 1 })) };
+  const validation = validateFlowGraph({ spec, roles: rolesMap, isGitRepo: false });
+  let initialState = createInitialFlowState({
+    flowId, mandateId: input.mandate.id, cwd: input.cwd, spec, validation,
+    initialHandoffId: input.initialHandoff?.id ?? null, nowIso: new Date().toISOString(),
+  });
+  initialState.initialMandateRev = input.initialStageSeq || input.pendingInputHeld ? 1 : input.mandate.rev;
+  initialState.repairRound = input.initialRepairRound ?? 0;
+  initialState.nextStageSeq = input.initialStageSeq ?? 0;
+  initialState.lastRejectionSig = input.initialLastRejectionSig ?? null;
+
+  let startIdx = Math.max(0, Math.min(input.startIndex ?? 0, initialState.nodeOrder.length - 1));
+  if (input.pendingInputHeld && input.initialHandoff) {
+    const currentMandate = (!input.store.isClosed() ? input.store.getMandate(input.mandate.id) : null) ?? input.mandate;
+    const openPending = input.flowId && !input.store.isClosed() ? input.store.listOpenPendingFlowInputs(input.flowId) : [];
+    if (openPending.length === 0 && input.initialHandoff.mandateRev >= currentMandate.rev) {
+      input.store.completeMandate(input.mandate.id, input.initialHandoff.mandateRev);
+      return { status: "completed", cwd: input.cwd, steps: [], finalEnvelope: input.initialHandoff };
+    }
+    if (currentMandate.rev > input.initialHandoff.mandateRev) {
+      startIdx = resolveRepairTargetIndex(input.roles);
+      const guard = evaluateMandateCompletionGuard(input.store, input.mandate.id, input.initialHandoff);
+      const targetId = initialState.nodeOrder[startIdx]!;
+      initialState.nodes[targetId]!.lastRepairFeedback = guard.ok
+        ? "Mandate was revised while awaiting user input; execute strictly against the latest mandate revision."
+        : guard.feedback;
     }
   }
-  return { status: "completed", cwd: input.cwd, steps, finalEnvelope: upstream };
+  if (startIdx > 0) {
+    initialState.status = "interrupted";
+    for (let i = 0; i < startIdx; i++) {
+      const nid = initialState.nodeOrder[i]!;
+      initialState.nodes[nid]!.status = "succeeded";
+      if (i === startIdx - 1 && input.initialHandoff) {
+        initialState.nodes[nid]!.lastHandoff = input.initialHandoff;
+        initialState.nodes[nid]!.lastHandoffId = input.initialHandoff.id;
+      }
+    }
+    initialState.nodes[initialState.nodeOrder[startIdx]!]!.status = "ready";
+  }
+  const { finalState: _fs, ...res } = await executeFlowGraph({
+    cwd: input.cwd, store: input.store, flowId, mandate: input.mandate, spec, validation,
+    roles: rolesMap, runner: input.runner, initialState, initialHandoff: input.initialHandoff,
+    userSteers: input.userSteers, observer: input.observer, supervisor: input.supervisor,
+    signal: input.signal, propagateRunnerException: true,
+  });
+  return res;
 }

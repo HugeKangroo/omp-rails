@@ -7,21 +7,19 @@ import { cancelJobsByIds } from "../jobs/runner.ts";
 import { parseSupervisorDecision, renderSupervisorPrompt, runWithSessionSupervisor, type SessionSupervisorControl, type SupervisorInspector } from "../jobs/supervisor.ts";
 import { formatExternalLookupHint, formatRuntimeVisionHint } from "../roles/conditioning.ts";
 import {
-  type ActiveTurnBindings, buildConsultationRecord, captureConsultationSourceArtifacts, createConsultationBridge,
-  FlowSessionPool, formatActiveConsultationPulse, formatResolvedModelLabel, isRetryableHostError,
-  isSupervisorSteerSubscribeEvent, startStallWatchdog, type WarmSessionHandle,
+  type ActiveTurnBindings, buildConsultationRecord, captureConsultationSourceArtifacts, createConsultationBridge, FlowSessionPool,
+  formatActiveConsultationPulse, formatConsultationResultPayload, formatResolvedModelLabel, isRetryableHostError,
+  isSupervisorSteerSubscribeEvent, recordWarmConditioningBaseline, startStallWatchdog, syncWarmConditioningDelta, type WarmSessionHandle,
 } from "./session-pool.ts";
 import { asVerifiedFacts, buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
 
 const MAX_CONSULTATION_DEPTH = 3;
-
 export function sanitizeHostError(raw: string): string {
   const redacted = raw.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]")
     .replace(/\b(api[_-]?key|token|secret|password|authorization)\s*([=:])\s*([^\s"',;}\]]+)/gi, "$1$2[REDACTED]")
     .replace(/(https?:\/\/)([^/@\s:]+):([^/@\s]+)@/gi, "$1[REDACTED]:[REDACTED]@").replace(/\s+/g, " ").trim();
   return redacted.length > 600 ? `${redacted.slice(0, 599)}…` : redacted;
 }
-
 export function extractSessionHostError(session: any): string | null {
   const inspectMsg = (m: any): string | null => {
     if (!m || m.stopReason === "aborted") return null;
@@ -151,7 +149,7 @@ export function createOmpRoleSessionRunner(
       const baselineConfigSnap = stepCtx.beforeConfigSnapshot ?? childTracker.getBaselineConfigSnapshot(stepCtx.cwd);
       const stageId = stepCtx.stageId ?? `${stepCtx.role.id}-${Date.now()}`, pool = stepCtx.sessionPool instanceof FlowSessionPool ? stepCtx.sessionPool : null;
       const nodeKeyId = stepCtx.sessionSlotId ?? stepCtx.nodeId ?? stepCtx.role.id;
-      const warmHandle = stepCtx.reuseSession && pool && stepCtx.flowId ? pool.getWarm(stepCtx.flowId, nodeKeyId) : null;
+      const warmHandle = stepCtx.reuseSession && pool && stepCtx.flowId ? pool.getWarm(stepCtx.flowId, nodeKeyId, stepCtx.cwd) : null;
       let childSession: any = null, stalledInfo: { idleSec: number } | null = null;
       const watchdog = startStallWatchdog({ timeoutMs: stepCtx.stallTimeoutMs, onStall: (idleSec) => { stalledInfo = { idleSec }; void triggerSessionAbort(true); } });
       const bindings: ActiveTurnBindings = {
@@ -213,7 +211,7 @@ export function createOmpRoleSessionRunner(
               observedUsage: extractSessionUsage(childSession), isConsultation: Boolean(consultRole),
               visionCapable: cur.visionCapable, hasVisionConsultant, consultations: cur.consultations,
               nodeId: cur.stepCtx.nodeId, nodeAcceptance: cur.stepCtx.nodeAcceptance,
-              isFinalContractStage: cur.stepCtx.isFinalContractStage,
+              isFinalContractStage: cur.stepCtx.isFinalContractStage, concurrentPeerWritableGlobs: cur.stepCtx.concurrentPeerWritableGlobs,
             });
             if (consultRole) {
               const sourceArtifacts = captureConsultationSourceArtifacts(cur.stepCtx.cwd, envelope.artifacts);
@@ -223,7 +221,7 @@ export function createOmpRoleSessionRunner(
                   cwd: cur.stepCtx.cwd, store: cur.stepCtx.store, role: consultRole, mandate: cur.stepCtx.mandate,
                   upstreamHandoff: envelope, userSteers: cur.stepCtx.userSteers, toTarget: cur.stepCtx.role.id,
                   flowId: cur.stepCtx.flowId, observer: bridge.observer, supervisor: cur.stepCtx.supervisor, signal: bridge.signal,
-                  isConsultation: true,
+                  isConsultation: true, availableRoles: roles ? [...roles.values()] : undefined,
                   runner: createOmpRoleSessionRunner(pi, hostCtx, settings, roles, consultationDepth + 1, isProjectTrusted),
                 });
                 const rec = buildConsultationRecord({
@@ -234,7 +232,7 @@ export function createOmpRoleSessionRunner(
                 if (cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
                   try { cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: consultRole.id, target: cur.stepCtx.role.id, text: `Consultation @${consultRole.id} -> ${rec.verdict}${rec.inspectedPaths.length ? ` (${rec.inspectedPaths.slice(0, 6).join(", ")})` : ""}` }); } catch {}
                 }
-                return { content: [{ type: "text", text: JSON.stringify({ handoff: envelope, delegated, consultation: rec }, null, 2) }], ...(!delegated.ok ? { isError: true } : {}) };
+                return { content: [{ type: "text", text: JSON.stringify(formatConsultationResultPayload({ envelope, delegated, consultation: rec, targetRole: consultRole }), null, 2) }], ...(!delegated.ok ? { isError: true } : {}) };
               } finally { bridge.finish(); }
             }
             cur.submittedEnvelope = envelope;
@@ -328,6 +326,7 @@ export function createOmpRoleSessionRunner(
         childSession = created.session;
         if (pool && stepCtx.flowId) {
           activeHandle = { key: `${stepCtx.flowId}::${nodeKeyId}`, flowId: stepCtx.flowId, nodeId: nodeKeyId, roleId: stepCtx.role.id, cwd: stepCtx.cwd, session: childSession, modelLabel, visionCapable: bindings.visionCapable, turnRef, disposed: false };
+          recordWarmConditioningBaseline(activeHandle, stepCtx);
         }
       }
       bindings.turnStartMessageIndex = Array.isArray(childSession?.messages) ? childSession.messages.length : 0;
@@ -389,8 +388,9 @@ export function createOmpRoleSessionRunner(
 
         const runTurn = async (control: SessionSupervisorControl): Promise<RoleTurnOutcome> => {
           try {
+            const warmDelta = warmHandle ? syncWarmConditioningDelta(warmHandle, stepCtx) : null;
             const promptText = warmHandle
-              ? [stepCtx.replyText ? `User reply: ${stepCtx.replyText}` : "", stepCtx.repairFeedback ? `Repair / continuation feedback: ${stepCtx.repairFeedback}` : "", stepCtx.taskPrompt].filter(Boolean).join("\n\n")
+              ? [warmDelta ?? "", stepCtx.replyText ? `User reply: ${stepCtx.replyText}` : "", stepCtx.repairFeedback ? `Repair / continuation feedback: ${stepCtx.repairFeedback}` : "", stepCtx.taskPrompt].filter(Boolean).join("\n\n")
               : stepCtx.taskPrompt;
             await childSession.prompt(promptText);
             if (!turnRef.current.submittedEnvelope) await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, stageId, phase: "mid_stage" });

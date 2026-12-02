@@ -6,9 +6,15 @@ import type { RoleSpec } from "./types.ts";
 const GLOB_META = /[*?[\]{}]/;
 const ROOT_EXT_GLOB_RE = /^(?:\*\*\/)?\*(\.[a-zA-Z0-9_-]+)$/;
 
+export function normalizeScopeGlob(raw: string): string {
+  const t = normalizeRelPath(raw.trim());
+  if (!t || t === "." || t === "/") return "";
+  return /\/+$/.test(t) ? `${t.replace(/\/+$/, "")}/**` : t;
+}
+
 export function staticPrefixOfGlob(raw: string): string {
-  const norm = normalizeRelPath(raw.trim()).replace(/\/+$/, "");
-  if (!norm || norm === ".") return "";
+  const norm = normalizeScopeGlob(raw);
+  if (!norm) return "";
   const segs: string[] = [];
   for (const seg of norm.split("/")) {
     if (GLOB_META.test(seg)) break;
@@ -18,8 +24,8 @@ export function staticPrefixOfGlob(raw: string): string {
 }
 
 function synthesizeProbePaths(rawGlob: string): string[] {
-  const norm = normalizeRelPath(rawGlob.trim()).replace(/\/+$/, "");
-  if (!norm || norm === ".") return ["__probe__"];
+  const norm = normalizeScopeGlob(rawGlob);
+  if (!norm) return ["__probe__"];
   const segs = norm.split("/").filter(Boolean);
   const concrete = segs
     .map((seg) =>
@@ -50,8 +56,7 @@ function isDisjointRootExtension(a: string, b: string): boolean {
 }
 
 export function singleGlobsMayOverlap(rawA: string, rawB: string): boolean {
-  const a = normalizeRelPath(rawA.trim()).replace(/\/+$/, "");
-  const b = normalizeRelPath(rawB.trim()).replace(/\/+$/, "");
+  const a = normalizeScopeGlob(rawA), b = normalizeScopeGlob(rawB);
   if (!a || !b) return true;
   if (a === b) return true;
   if (!GLOB_META.test(a) && !GLOB_META.test(b)) {
@@ -89,9 +94,9 @@ export function globScopesMayOverlap(
 }
 
 export function isGlobContainedIn(narrowGlob: string, parentGlobs: readonly string[]): boolean {
-  const norm = normalizeRelPath(narrowGlob.trim()).replace(/\/+$/, "");
-  if (!norm || norm === ".") return false;
-  if (parentGlobs.some((p) => normalizeRelPath(p.trim()) === "**" || normalizeRelPath(p.trim()) === norm)) {
+  const norm = normalizeScopeGlob(narrowGlob);
+  if (!norm) return false;
+  if (parentGlobs.some((p) => normalizeScopeGlob(p) === "**" || normalizeScopeGlob(p) === norm)) {
     return true;
   }
   const probes = synthesizeProbePaths(norm);
@@ -99,12 +104,12 @@ export function isGlobContainedIn(narrowGlob: string, parentGlobs: readonly stri
   const narrowPre = staticPrefixOfGlob(norm);
   if (!narrowPre) {
     return parentGlobs.some((p) => {
-      const pNorm = normalizeRelPath(p.trim());
+      const pNorm = normalizeScopeGlob(p);
       return pNorm === "**" || pNorm === norm || (!staticPrefixOfGlob(pNorm) && probes.every((pr) => matchesGlobList(pr, [pNorm])));
     });
   }
   return parentGlobs.some((p) => {
-    const pNorm = normalizeRelPath(p.trim());
+    const pNorm = normalizeScopeGlob(p);
     const pPre = staticPrefixOfGlob(pNorm);
     const prefixCompatible = !pPre || narrowPre === pPre || narrowPre.startsWith(`${pPre}/`);
     return prefixCompatible && probes.every((pr) => matchesGlobList(pr, [pNorm]));
@@ -142,7 +147,7 @@ export function narrowRolePermissions(
   for (const raw of writableScope) {
     const err = validateScopePattern(raw);
     if (err) return { ok: false, reason: err };
-    const norm = normalizeRelPath(raw.trim()).replace(/\/+$/, "");
+    const norm = normalizeScopeGlob(raw);
     for (const pGlob of protectedGlobs) {
       if (singleGlobsMayOverlap(norm, pGlob)) {
         return {
@@ -169,7 +174,7 @@ export function resolveEffectiveWritableScope(
 ): readonly string[] | undefined {
   if (isRoleReadOnly(role)) return [];
   if (writableScope && writableScope.length > 0) {
-    return writableScope.map((g) => normalizeRelPath(g.trim()).replace(/\/+$/, ""));
+    return writableScope.map((g) => normalizeScopeGlob(g));
   }
   return role.permissions.writable;
 }
@@ -191,7 +196,7 @@ export function applyPhasePermissions(
   for (const rawLock of phase.lockProtected ?? []) {
     const err = validateScopePattern(rawLock);
     if (err) return { ok: false, reason: `Phase "${phase.id}" lock_protected: ${err}` };
-    const norm = normalizeRelPath(rawLock.trim()).replace(/\/+$/, "");
+    const norm = normalizeScopeGlob(rawLock);
     if (!nextLocks.includes(norm)) nextLocks.push(norm);
   }
 

@@ -32,13 +32,13 @@ export class MandateRevisionConflictError extends Error {
   }
 }
 export interface UpsertMandateInput {
-  id?: string; goal: string; constraints?: string[]; acceptance?: string[];
+  id?: string; goal: string; userPrompt?: string; constraints?: string[]; acceptance?: string[];
   expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[];
   status?: MandateStatus; sessionId?: string | null; flowId?: string | null;
 }
 export interface ReviseMandateInput {
   flowId?: string | null; mandateId?: string | null; sessionId?: string | null;
-  goal?: string; constraints?: string[]; nonGoals?: string[]; acceptance?: string[];
+  goal?: string; userPrompt?: string; constraints?: string[]; nonGoals?: string[]; acceptance?: string[];
   expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[];
   status?: MandateStatus; requestId?: string | null; baseRev?: number | null;
   sourceSessionId?: string | null; sourceMessageId?: string | null;
@@ -64,7 +64,8 @@ export function needsSchemaMigration(db: Database): boolean {
     if ((verRow?.user_version ?? 0) < CURRENT_SCHEMA_VERSION) return true;
     if (!hasTable(db, "flow_board_events") || !hasTable(db, "mandate_revisions") || !hasTable(db, "flow_pending_inputs") || !hasTable(db, "flow_settlement_outbox")) return true;
     if (!hasCol(db, "flow_runs", "has_pending_verification") || !hasCol(db, "flow_runs", "settled_event_key") || !hasCol(db, "flow_runs", "reviser_session_ids") || !hasCol(db, "flow_runs", "cancelled_from_status")) return true;
-    if (hasTable(db, "mandates") && (!hasCol(db, "mandates", "expected_coverage") || !hasCol(db, "mandates", "evidence_contracts") || !hasCol(db, "mandates", "stage_draft"))) return true;
+    if (hasTable(db, "mandates") && (!hasCol(db, "mandates", "expected_coverage") || !hasCol(db, "mandates", "evidence_contracts") || !hasCol(db, "mandates", "stage_draft") || !hasCol(db, "mandates", "user_prompt"))) return true;
+    if ((hasTable(db, "epistemic_items") && !hasCol(db, "epistemic_items", "mandate_rev")) || (hasTable(db, "jobs") && !hasCol(db, "jobs", "mandate_rev")) || (hasTable(db, "handoffs") && !hasCol(db, "handoffs", "node_id"))) return true;
     return false;
   } catch { return true; }
 }
@@ -175,8 +176,9 @@ export function runUpsertMandateTx(db: Database, input: UpsertMandateInput, ts: 
     }
     const covJson = input.expectedCoverage !== undefined ? JSON.stringify(input.expectedCoverage) : null;
     const conJson = input.evidenceContracts !== undefined ? JSON.stringify(input.evidenceContracts) : null;
-    db.query("INSERT INTO mandates (id, rev, goal, constraints, acceptance, expected_coverage, evidence_contracts, status, session_id, flow_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(id, 1, input.goal, JSON.stringify(input.constraints ?? []), JSON.stringify(input.acceptance ?? []), covJson, conJson, status, sessionId, flowId, ts, ts);
+    const userPrompt = input.userPrompt?.trim() || null;
+    db.query("INSERT INTO mandates (id, rev, goal, user_prompt, constraints, acceptance, expected_coverage, evidence_contracts, status, session_id, flow_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(id, 1, input.goal, userPrompt, JSON.stringify(input.constraints ?? []), JSON.stringify(input.acceptance ?? []), covJson, conJson, status, sessionId, flowId, ts, ts);
     const created = toMandate(db.query("SELECT * FROM mandates WHERE id = ?").get(id) as MandateRow);
     insertRevisionRecordTx(db, { mandate: created, sourceSessionId: sessionId, changedFields: [...SCOPE_FIELDS], ts });
     return created;
@@ -186,6 +188,7 @@ export function runUpsertMandateTx(db: Database, input: UpsertMandateInput, ts: 
   const acceptance = input.acceptance !== undefined ? input.acceptance : existing.acceptance;
   const expectedCoverage = input.expectedCoverage !== undefined ? input.expectedCoverage : existing.expectedCoverage;
   const evidenceContracts = input.evidenceContracts !== undefined ? input.evidenceContracts : existing.evidenceContracts;
+  const userPrompt = input.userPrompt !== undefined ? (input.userPrompt.trim() || null) : (existingRow.user_prompt ?? null);
   const status = input.status ?? existing.status;
   const sessionId = input.sessionId === undefined ? (existingRow.session_id ?? null) : input.sessionId;
   const flowId = input.flowId === undefined ? (existingRow.flow_id ?? null) : input.flowId;
@@ -196,13 +199,8 @@ export function runUpsertMandateTx(db: Database, input: UpsertMandateInput, ts: 
   if (JSON.stringify(expectedCoverage ?? null) !== JSON.stringify(existing.expectedCoverage ?? null)) changedFields.push("expectedCoverage");
   if (JSON.stringify(evidenceContracts ?? null) !== JSON.stringify(existing.evidenceContracts ?? null)) changedFields.push("evidenceContracts");
   const rev = changedFields.length > 0 ? existing.rev + 1 : existing.rev;
-  db.query("UPDATE mandates SET rev = ?, goal = ?, constraints = ?, acceptance = ?, expected_coverage = ?, evidence_contracts = ?, status = ?, session_id = ?, flow_id = ?, updated_at = ? WHERE id = ?")
-    .run(
-      rev, input.goal, JSON.stringify(constraints), JSON.stringify(acceptance),
-      expectedCoverage !== undefined ? JSON.stringify(expectedCoverage) : null,
-      evidenceContracts !== undefined ? JSON.stringify(evidenceContracts) : null,
-      status, sessionId, flowId, ts, existing.id,
-    );
+  db.query("UPDATE mandates SET rev = ?, goal = ?, user_prompt = ?, constraints = ?, acceptance = ?, expected_coverage = ?, evidence_contracts = ?, status = ?, session_id = ?, flow_id = ?, updated_at = ? WHERE id = ?")
+    .run(rev, input.goal, userPrompt, JSON.stringify(constraints), JSON.stringify(acceptance), expectedCoverage !== undefined ? JSON.stringify(expectedCoverage) : null, evidenceContracts !== undefined ? JSON.stringify(evidenceContracts) : null, status, sessionId, flowId, ts, existing.id);
   const updated = toMandate(db.query("SELECT * FROM mandates WHERE id = ?").get(existing.id) as MandateRow);
   if (changedFields.length > 0) insertRevisionRecordTx(db, { mandate: updated, sourceSessionId: sessionId, changedFields, ts });
   return updated;
@@ -266,11 +264,9 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
     } else if (input.nonGoals.length > 0) {
       const ng = input.nonGoals.map((g) => (g.toLowerCase().startsWith("non-goal") ? g : `Non-goal: ${g}`));
       if (input.constraints === undefined) {
-        const negTokens = [...new Set([...input.nonGoals, ...nextAcceptance.filter((a) => /(?:not|no|不要|不得|不再|不产|不交付)/i.test(a))]
+        const negTokens = [...new Set([...input.nonGoals, ...nextAcceptance.filter((a) => /(?:not|no|不要|不得|不把|不作|不再|不产|不交付)/i.test(a))]
           .flatMap((s) => [...s.matchAll(/([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,6}|proof\.py\s+\w+)/gi)].map((m) => m[1]!.toLowerCase())))];
-        if (negTokens.length > 0) {
-          nextConstraints = nextConstraints.filter((c) => /^non-goal\s*:/i.test(c.trim()) || /(?:not|no|不要|不得|不再|不产|不交付)/i.test(c) || !negTokens.some((tok) => c.toLowerCase().includes(tok)));
-        }
+        nextConstraints = nextConstraints.filter((c) => !/^non-goal\s*:/i.test(c.trim()) && (negTokens.length === 0 || /(?:not|no|不要|不得|不把|不作|不再|不产|不交付)/i.test(c) || !negTokens.some((tok) => c.toLowerCase().includes(tok))));
       }
       nextConstraints = [...new Set([...nextConstraints, ...ng])];
     }

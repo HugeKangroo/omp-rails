@@ -1,8 +1,3 @@
-/**
- * Core data contracts for omp-enhance.
- * Unifies single-agent daily work (N = 1) and multi-agent collaboration (N > 1)
- * under RoleSpec (M_r) and HandoffEnvelope (H).
- */
 export * from "./graph-types.ts";
 import type { FlowLeaseMode, NodeKind, RoleWorkflowSpec } from "./graph-types.ts";
 
@@ -12,201 +7,108 @@ export type RoleThinkingLevel = (typeof ROLE_THINKING_LEVELS)[number];
 export type FlowRoutingMode = "ask" | "auto" | "manual";
 
 export interface EnhanceSettings {
-  defaultRole: string | null; showStatusBar: boolean; supervisorEnabled: boolean;
-  supervisorModel: string; supervisorThinking: RoleThinkingLevel;
-  supervisorInitialDelaySec: number; flowMaxRepairRounds: number; flowRoutingMode: FlowRoutingMode;
+  defaultRole: string | null; showStatusBar: boolean; supervisorEnabled: boolean; supervisorModel: string;
+  supervisorThinking: RoleThinkingLevel; supervisorInitialDelaySec: number; flowMaxRepairRounds: number; flowRoutingMode: FlowRoutingMode;
 }
 
-export const ROLE_CAPABILITIES = [
-  "fs_read", "web_read", "ui_interact", "subagent_read", "fs_write", "exec", "state_mutate", "mcp",
-] as const;
+export const ROLE_CAPABILITIES = ["fs_read", "web_read", "ui_interact", "subagent_read", "fs_write", "exec", "state_mutate", "mcp"] as const;
 export type RoleCapability = (typeof ROLE_CAPABILITIES)[number];
 
 export interface HostToolMeta {
-  name: string;
-  readOnlyHint?: boolean;
-  destructiveHint?: boolean;
+  name: string; readOnlyHint?: boolean; destructiveHint?: boolean;
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
 }
-
 export interface RolePermissions {
-  capabilities?: RoleCapability[];
-  tools?: string[];
-  denyTools?: string[];
-  writable?: string[];
-  protected?: string[];
-  dispatch?: boolean;
-  mcp?: boolean;
+  capabilities?: RoleCapability[]; tools?: string[]; denyTools?: string[];
+  writable?: string[]; protected?: string[]; dispatch?: boolean; mcp?: boolean;
 }
-
 export interface ExpectedCoverageSpec {
-  filePath: string;
-  arrayPath?: string;
-  keyField: string;
-  requiredKeys: Array<string | number>;
-  label?: string;
+  filePath: string; arrayPath?: string; keyField: string; requiredKeys: Array<string | number>; label?: string;
 }
-
 export interface EvidenceContractSpec {
-  filePath?: string;
-  expectedCountField?: string;
-  actualCountField?: string;
-  cursorField?: string;
-  hasMoreField?: string;
-  checkStatusField?: string;
-  incompleteStatusValues?: string[];
-  missingArrayField?: string;
+  filePath?: string; expectedCountField?: string; actualCountField?: string; cursorField?: string;
+  hasMoreField?: string; checkStatusField?: string; incompleteStatusValues?: string[]; missingArrayField?: string;
 }
-
 export interface RoleExitSpec {
-  requireToolEvidence: boolean;
-  requiredTools?: string[];
-  requiredArtifacts?: string[];
-  requiredChecks?: string[];
-  expectedCoverage?: ExpectedCoverageSpec[];
-  evidenceContracts?: EvidenceContractSpec[];
-  requireTestExecution?: boolean;
-  requireAlgoDeliverables?: boolean;
-  criteria: string[];
+  requireToolEvidence: boolean; requiredTools?: string[]; requiredArtifacts?: string[]; requiredChecks?: string[];
+  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[];
+  requireTestExecution?: boolean; requireAlgoDeliverables?: boolean; criteria: string[];
 }
-
 export interface RoleSpec {
-  id: string; name: string; description: string;
-  /** Explicit "inherit" overrides builtin defaults (e.g. supervisor) to inherit session model. */
-  model?: "inherit" | (string & {}); thinking?: RoleThinkingLevel; internal?: boolean;
+  id: string; name: string; description: string; model?: "inherit" | (string & {}); thinking?: RoleThinkingLevel; internal?: boolean;
   stance: string; method: string[]; permissions: RolePermissions; exit: RoleExitSpec;
   workflow?: RoleWorkflowSpec; source: RoleSource; filePath: string; contentSha256: string;
 }
-
-export interface RoleLoadDiagnostic { filePath: string; source: RoleSource; error: string; }
+export interface RoleLoadDiagnostic { filePath: string; source: RoleSource; error: string }
 export type MandateStatus = "active" | "completed" | "archived";
 
-export interface StageDraftEntry {
-  acceptance: string[]; constraints: string[]; authorRole: string; nodeId?: string; reason?: string; updatedAt: string;
-}
-export interface StageDraftHistoryEntry {
-  draftRev: number; authorRole: string; nodeId?: string; acceptance: string[]; constraints: string[];
-  reason?: string; droppedAcceptance?: string[]; updatedAt: string;
-}
+export interface StageDraftEntry { acceptance: string[]; constraints: string[]; authorRole: string; nodeId?: string; reason?: string; updatedAt: string }
+export interface StageDraftHistoryEntry { draftRev: number; authorRole: string; nodeId?: string; acceptance: string[]; constraints: string[]; reason?: string; droppedAcceptance?: string[]; updatedAt: string }
 export interface MandateStageDraft {
-  acceptance: string[]; constraints: string[]; authorRole: string; baseRev: number;
-  draftRev: number; reason?: string; updatedAt: string; entries?: Record<string, StageDraftEntry>;
-  history?: StageDraftHistoryEntry[];
+  acceptance: string[]; constraints: string[]; authorRole: string; baseRev: number; draftRev: number;
+  reason?: string; updatedAt: string; entries?: Record<string, StageDraftEntry>; history?: StageDraftHistoryEntry[];
 }
 export interface Mandate {
-  id: string; rev: number; goal: string; constraints: string[]; acceptance: string[];
-  stageDraft?: MandateStageDraft | null;
-  expectedCoverage?: ExpectedCoverageSpec[];
-  evidenceContracts?: EvidenceContractSpec[];
-  status: MandateStatus; sessionId?: string | null; flowId?: string | null;
-  createdAt: string; updatedAt: string;
+  id: string; rev: number; goal: string; userPrompt?: string; constraints: string[]; acceptance: string[];
+  stageDraft?: MandateStageDraft | null; expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[];
+  status: MandateStatus; sessionId?: string | null; flowId?: string | null; createdAt: string; updatedAt: string;
 }
-
 export interface MandateRevisionRecord {
-  mandateId: string;
-  rev: number;
-  requestId?: string | null;
-  baseRev?: number | null;
-  sourceSessionId?: string | null;
-  sourceMessageId?: string | null;
-  changedFields: string[];
-  goal: string;
-  constraints: string[];
-  acceptance: string[];
-  expectedCoverage?: ExpectedCoverageSpec[];
-  evidenceContracts?: EvidenceContractSpec[];
-  createdAt: string;
+  mandateId: string; rev: number; requestId?: string | null; baseRev?: number | null; sourceSessionId?: string | null; sourceMessageId?: string | null;
+  changedFields: string[]; goal: string; constraints: string[]; acceptance: string[];
+  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; createdAt: string;
 }
-
 export type PendingInputClassification = "pending" | "revision" | "supplement" | "pause" | "cancel" | "query" | "separate_order" | "ambiguous";
 export type PendingInputStatus = "pending" | "resolved" | "dismissed";
-
 export interface PendingFlowUserInput {
-  inputId: string;
-  flowId: string;
-  sessionId: string;
-  text: string;
-  classification: PendingInputClassification;
-  status: PendingInputStatus;
-  createdAt: string;
-  resolvedAt?: string | null;
+  inputId: string; flowId: string; sessionId: string; text: string;
+  classification: PendingInputClassification; status: PendingInputStatus; createdAt: string; resolvedAt?: string | null;
 }
-
 export type EpistemicKind = "fact" | "hypothesis" | "inquiry" | "decision";
 export type EpistemicStatus = "open" | "verified" | "falsified" | "deferred";
-
 export interface EpistemicItem {
-  id: string; mandateId: string; kind: EpistemicKind; statement: string;
+  id: string; mandateId: string; mandateRev?: number; kind: EpistemicKind; statement: string;
   evidenceRef: string | null; verificationPlan: string | null; status: EpistemicStatus; createdAt: string;
 }
-
 export type ArtifactRole = "input" | "inspected" | "changed" | "test" | "report" | "metrics";
 export type ArtifactDigestKind = "sha256" | "stat_fingerprint";
-
-export interface ArtifactRecord {
-  path: string; sha256: string; byteSize: number; role: ArtifactRole; digestKind?: ArtifactDigestKind;
-}
+export interface ArtifactRecord { path: string; sha256: string; byteSize: number; role: ArtifactRole; digestKind?: ArtifactDigestKind }
 export type ExternalSourceKind = "search" | "page_read" | "http_fetch";
 export interface ExternalSourceRecord {
-  url: string; canonicalUrl?: string; accessedAt: string; toolCallId: string; toolName: string;
-  kind: ExternalSourceKind; bodyChars?: number; thinContent?: boolean; query?: string;
+  url: string; canonicalUrl?: string; accessedAt: string; toolCallId: string; toolName: string; kind: ExternalSourceKind;
+  bodyChars?: number; thinContent?: boolean; query?: string; truncated?: boolean; shownLineStart?: number; shownLineEnd?: number; totalLines?: number;
 }
 export type VerifiedFactBasis = "verified_source" | "executor_inference";
-export interface VerifiedFact { claim: string; evidenceRef: string; basis?: VerifiedFactBasis; impact?: string; }
-export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
-
+export interface VerifiedFact { claim: string; evidenceRef: string; basis?: VerifiedFactBasis; impact?: string }
+export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number }
 export interface VerificationEvidenceRecord {
-  command: string; exitCode: number; outputSnippet: string; testedTreeFingerprint: string;
-  toolCallId: string; stageId?: string; testedCommitSha?: string;
+  command: string; exitCode: number; outputSnippet: string; testedTreeFingerprint: string; toolCallId: string; stageId?: string; testedCommitSha?: string;
 }
-
 export type HandoffVerdict = "ready" | "needs_input" | "rejected" | "blocked";
 export type ReworkCategory = "goal_revision" | "artifact_fix" | "rubric_revision";
-
 export type VerificationCheckStatus = "pending" | "passed" | "failed";
-
 export interface VerificationCheckItem {
-  id: string;
-  label?: string;
-  status: VerificationCheckStatus;
-  artifactPath?: string;
-  artifactSha256?: string;
-  evidenceRef?: string;
-  detail?: string;
-  source?: "structured" | "legacy";
+  id: string; label?: string; status: VerificationCheckStatus; artifactPath?: string; artifactSha256?: string;
+  evidenceRef?: string; detail?: string; source?: "structured" | "legacy"; verifierId?: string; scenario?: string;
+  inputDigests?: Record<string, string>; supersedesCheckId?: string;
 }
-
-export interface VerificationScope {
-  checked: string[];
-  unchecked?: string[];
-  environmentGaps?: string[];
-  checks?: VerificationCheckItem[];
-}
-
-export interface InspectedArtifactRef { path: string; sha256: string; storedPath?: string; }
+export interface VerificationScope { checked: string[]; unchecked?: string[]; environmentGaps?: string[]; checks?: VerificationCheckItem[] }
+export interface InspectedArtifactRef { path: string; sha256: string; storedPath?: string }
 export interface ConsultationSampleProvenance {
-  samplePath: string; sampleSha256: string; sourcePath: string; sourceSha256: string;
-  method: "direct_read" | "pixel_match" | "derived"; mae?: number;
+  samplePath: string; sampleSha256: string; sourcePath: string; sourceSha256: string; method: "direct_read" | "pixel_match" | "derived"; mae?: number;
 }
-export interface ConsultationLocalChecklist { acceptance: string[]; constraints: string[]; }
+export interface ConsultationLocalChecklist { acceptance: string[]; constraints: string[] }
 export interface ConsultationRecord {
   targetRole: string; handoffId?: string; verdict: string; inspectedPaths: string[];
-  inspectedFiles?: InspectedArtifactRef[]; sourceArtifacts?: InspectedArtifactRef[];
-  sampleProvenance?: ConsultationSampleProvenance[]; localChecklist?: ConsultationLocalChecklist;
-  observations?: string[]; uncoveredItems?: string[]; returnedAt: string;
+  inspectedFiles?: InspectedArtifactRef[]; sourceArtifacts?: InspectedArtifactRef[]; sampleProvenance?: ConsultationSampleProvenance[];
+  localChecklist?: ConsultationLocalChecklist; observations?: string[]; uncoveredItems?: string[]; returnedAt: string;
 }
-
 export interface HandoffEnvelope {
   id: string; mandateId: string; mandateRev: number; parentHandoffId: string | null;
-  fromRole: string; toTarget: "user" | string; verdict: HandoffVerdict; summary: string;
-  artifacts: ArtifactRecord[]; deletedFiles?: string[]; verifiedFacts: VerifiedFact[];
-  externalSources?: ExternalSourceRecord[];
-  verificationEvidence?: VerificationEvidenceRecord[];
-  verificationScope?: VerificationScope;
-  reworkCategory?: ReworkCategory;
-  consultations?: ConsultationRecord[];
-  openRisks: string[];
-  questionsForUser?: string[]; feedbackForUpstream: string | null;
+  fromRole: string; nodeId?: string; toTarget: "user" | string; verdict: HandoffVerdict; summary: string;
+  artifacts: ArtifactRecord[]; deletedFiles?: string[]; verifiedFacts: VerifiedFact[]; externalSources?: ExternalSourceRecord[];
+  verificationEvidence?: VerificationEvidenceRecord[]; verificationScope?: VerificationScope; reworkCategory?: ReworkCategory;
+  consultations?: ConsultationRecord[]; openRisks: string[]; questionsForUser?: string[]; feedbackForUpstream: string | null;
   observedUsage: UsageSummary | null; createdAt: string;
 }
 
@@ -214,6 +116,8 @@ export interface ObservedToolCall {
   toolCallId: string; toolName: string; isError: boolean; touchedPaths: string[]; timestamp: string;
   summary?: string; command?: string; exitCode?: number | null; outputSnippet?: string;
   externalSources?: ExternalSourceRecord[]; isBackgroundLaunch?: boolean; stageId?: string; testedTreeFingerprint?: string;
+  subagentRole?: string; subagentSummary?: string; writtenDigests?: Record<string, string | null>;
+  truncated?: boolean; shownLineStart?: number; shownLineEnd?: number; totalLines?: number;
 }
 
 export interface RoomEntry {
@@ -255,7 +159,7 @@ export interface SupervisorPulse {
 }
 
 export interface BackgroundJob {
-  jobId: string; mandateId: string | null; hypothesisId: string | null;
+  jobId: string; mandateId: string | null; mandateRev?: number | null; hypothesisId: string | null;
   idempotencyKey?: string | null; reused?: boolean; command: string; cwd: string;
   pid: number; pgid: number; ownerPid?: number | null; ownerStartToken?: string | null;
   processStartToken?: string | null; inputDigest?: string | null;

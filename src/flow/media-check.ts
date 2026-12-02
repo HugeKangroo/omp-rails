@@ -12,7 +12,7 @@ export const VIDEO_ARTIFACT_EXT_RE = /\.(?:mp4|mov|mkv|webm|avi|m4v)$/i;
 export const VISUAL_ARTIFACT_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|ppm|pgm|mp4|mov|mkv|webm|avi|m4v|svg)$/i;
 export const CREATIVE_MEDIA_EXT_RE = /\.(?:mp4|mov|mkv|webm|avi|m4v|wav|mp3|flac|aac|m4a|ogg|png|jpe?g|webp|ppm)$/i;
 
-const PROTECT_ORIGINAL_RE = /(?:(?:不要|别|勿|不得|禁止|切勿|不能|不可|无需|避免)\s*(?:覆盖|覆写|替换|修改|改动|删除|删掉|破坏|重剪|重渲染|改写)|保留(?:现在|当前|现有|目前|这|此|原|旧|首)?(?:这|那|一)?(?:版|版本|成片|片子?|文件|视频|音频|图|图片|素材|原件|原版|原片|成品)|(?:现在|当前|现有|目前|这|原|旧|首)(?:这|一)?(?:版|版本|成片|片子?|文件|视频|音频|图|素材|原件|成品)[^，。；\n]{0,16}(?:保留|留着|不动|不变|不要动|不得改|勿动|不改|别动|别改)|\b(?:do\s+not|don['’]?t|never|must\s+not)\s+(?:overwrite|replace|modify|delete|remove|touch)\b|\b(?:keep|preserve|retain)\s+(?:the\s+)?(?:original|existing|current|previous|this|old|v1|baseline)\b)/i;
+const PROTECT_ORIGINAL_RE = /(?:(?:不要|别|勿|不得|禁止|切勿|不能|不可|无需|避免)\s*(?:覆盖|覆写|替换|修改|改动|删除|删掉|破坏|重剪|重渲染|改写)|保留\s*[A-Za-z0-9_./-]+\.[A-Za-z0-9]{2,6}\s*(?:不动|不变|不改)|保留(?:现在|当前|现有|目前|这|此|原|旧|首)?(?:这|那|一)?(?:版|版本|成片|片子?|文件|视频|音频|图|图片|素材|原件|原版|原片|成品)|(?:现在|当前|现有|目前|这|原|旧|首)(?:这|一)?(?:版|版本|成片|片子?|文件|视频|音频|图|素材|原件|成品)[^，。；\n]{0,16}(?:保留|留着|不动|不变|不要动|不得改|勿动|不改|别动|别改)|\b(?:do\s+not|don['’]?t|never|must\s+not)\s+(?:overwrite|replace|modify|delete|remove|touch)\b|\b(?:keep|preserve|retain)\s+(?:the\s+)?(?:original|existing|current|previous|this|old|v1|baseline)\b)/i;
 const AFFIRMATIVE_REPLACE_RE = /(?<!不要|别|勿|不得|禁止|不能|不可|切勿|避免|不|do\s+not\s+|don't\s+|don’t\s+|never\s+)(?:原地(?:覆写|覆盖|替换)|直接(?:覆写|覆盖|替换)原|覆盖原文件|覆写原文件|替换原文件|\boverwrite\s+(?:in[\s-]?place|existing|original)\b|\breplace\s+in[\s-]?place\b)/i;
 const MAX_PROTECTED_BACKUP_BYTES = 128 * 1024 * 1024;
 const PIXEL_MATCH_MAX_MAE = 26;
@@ -212,8 +212,13 @@ export function evaluateCreativeMediaIntegrity(input: {
   if (!input.baselineSnapshot || input.isConsultation) return [];
   const protect = hasOriginalMediaProtectionIntent(input.mandateScopeText);
   const allowReplace = hasAffirmativeReplaceInPlaceIntent(input.mandateScopeText);
+  const isExplicitDeleteAllowed = (rel: string): boolean => {
+    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), b = esc(path.basename(rel)), r = esc(rel);
+    if (new RegExp(`(?:保留|不动|不删|不要删|不得(?:删|改)|勿删|\\bkeep\\b|\\bpreserve\\b|\\bdo\\s+not\\s+(?:delete|modify|touch)\\b)[^，,。；;\\n]{0,24}(?:${r}|${b})`, "i").test(input.mandateScopeText)) return false;
+    return new RegExp(`(?:删除|移除|清理|删掉|delete|remove)[^，,。；;\\n]{0,48}(?:${r}|${b})|(?:${r}|${b})[^，,。；;\\n]{0,32}(?:不存在|已删除|does\\s+not\\s+exist)`, "i").test(input.mandateScopeText);
+  };
   const overwritten = [...input.turnChangedSet].sort().filter((p) => input.baselineSnapshot!.has(p) && CREATIVE_MEDIA_EXT_RE.test(p));
-  const deleted = [...input.deletedSet].sort().filter((p) => input.baselineSnapshot!.has(p) && CREATIVE_MEDIA_EXT_RE.test(p));
+  const deleted = [...input.deletedSet].sort().filter((p) => input.baselineSnapshot!.has(p) && CREATIVE_MEDIA_EXT_RE.test(p) && !isExplicitDeleteAllowed(p));
   if (overwritten.length === 0 && deleted.length === 0) return [];
   const describe = (relPath: string, verb: "overwritten" | "deleted"): string => {
     const prev = input.baselineSnapshot!.get(relPath)!;

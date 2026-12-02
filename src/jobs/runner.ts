@@ -86,9 +86,10 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
   const ownerStartToken = captureProcessStartToken(process.pid);
   const inputDigest = computeJobInputDigest(input.command, input.cwd);
 
-  // 1) Atomic pre-spawn reservation: reconciles stale keys, checks input digest, and reserves idempotencyKey in one BEGIN IMMEDIATE tx.
+  // 1) Atomic pre-spawn reservation: reconciles stale keys, checks input digest + mandateRev, and reserves idempotencyKey in one BEGIN IMMEDIATE tx.
+  const mandateRev = mandateId && !input.store.isClosed() ? input.store.getMandate(mandateId)?.rev : undefined;
   const initialJob: BackgroundJob = {
-    jobId, mandateId, hypothesisId, ...(idempotencyKey ? { idempotencyKey } : {}),
+    jobId, mandateId, ...(mandateRev !== undefined ? { mandateRev } : {}), hypothesisId, ...(idempotencyKey ? { idempotencyKey } : {}),
     command: input.command, cwd: input.cwd, pid: 0, pgid: 0, ownerPid: process.pid, ownerStartToken,
     processStartToken: null, inputDigest,
     logPath, exitFilePath, status: "running", exitCode: null, startedAt, endedAt: null,
@@ -150,6 +151,13 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
     } catch {}
     throw error;
   }
+  const afterPidSave = input.store.getJob(jobId);
+  if (!afterPidSave || afterPidSave.status !== "running" || afterPidSave.pid !== pid) {
+    try { child.stdin!.destroy(); } catch {}
+    bestEffortTerminatePid(pid);
+    try { child.unref(); } catch {}
+    return afterPidSave ?? { ...runningJob, status: "cancelled", endedAt: new Date().toISOString() };
+  }
 
   // 4) Release child to execute user command ONLY AFTER PID & token are durably recorded in SQLite.
   try {
@@ -172,7 +180,7 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
 
   child.unref();
   input.onAfterRelease?.();
-  return runningJob;
+  return input.store.getJob(jobId) ?? runningJob;
 }
 
 function reconcileRunningJobRecord(store: EnhanceStore, job: BackgroundJob): BackgroundJob {

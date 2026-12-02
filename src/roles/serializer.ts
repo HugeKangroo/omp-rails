@@ -1,55 +1,30 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import {
-  ROLE_CAPABILITIES, ROLE_THINKING_LEVELS,
-  type RoleCapability, type RoleExitSpec, type RolePermissions, type RoleSource,
-  type RoleSpec, type RoleThinkingLevel, type RoleWorkflowSpec,
-} from "../core/types.ts";
-import {
-  parseExitEvidenceContractsYaml, parseExitExpectedCoverageYaml,
-  parseRoleWorkflowYaml, serializeExitContractsYaml, serializeRoleWorkflowYaml,
-} from "./workflow-yaml.ts";
+import { ROLE_CAPABILITIES, ROLE_THINKING_LEVELS, type RoleCapability, type RoleExitSpec, type RolePermissions, type RoleSource, type RoleSpec, type RoleThinkingLevel, type RoleWorkflowSpec } from "../core/types.ts";
+import { parseExitEvidenceContractsYaml, parseExitExpectedCoverageYaml, parseRoleWorkflowYaml, serializeExitContractsYaml, serializeRoleWorkflowYaml } from "./workflow-yaml.ts";
 
 export { ROLE_THINKING_LEVELS };
 export const ROLE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
-
-const TOP_KEYS: Record<string, true> = {
-  id: true, name: true, description: true, model: true, thinking: true, internal: true,
-  stance: true, method: true, permissions: true, exit: true, workflow: true,
-};
-const PERMISSION_KEYS: Record<string, true> = {
-  capabilities: true, tools: true, deny_tools: true, writable: true, protected: true, dispatch: true, mcp: true,
-};
-const EXIT_KEYS: Record<string, true> = {
-  require_tool_evidence: true, required_tools: true, required_artifacts: true, required_checks: true,
-  expected_coverage: true, evidence_contracts: true, require_test_execution: true, require_algo_deliverables: true, criteria: true,
-};
+const TOP_KEYS: Record<string, true> = { id: true, name: true, description: true, model: true, thinking: true, internal: true, stance: true, method: true, permissions: true, exit: true, workflow: true };
+const PERMISSION_KEYS: Record<string, true> = { capabilities: true, tools: true, deny_tools: true, writable: true, protected: true, dispatch: true, mcp: true };
+const EXIT_KEYS: Record<string, true> = { require_tool_evidence: true, required_tools: true, required_artifacts: true, required_checks: true, expected_coverage: true, evidence_contracts: true, require_test_execution: true, require_algo_deliverables: true, criteria: true };
 
 function assertKeys(value: Record<string, unknown>, allowed: Record<string, true>, scope: string, filePath: string): void {
   for (const key of Object.keys(value)) if (!allowed[key]) throw new Error(`Unknown ${scope} field "${key}" in ${filePath}`);
 }
-
 function stringValue(value: unknown, field: string, filePath: string, allowEmpty = false): string {
   if (typeof value !== "string") throw new Error(`${field} must be a string in ${filePath}`);
   if (!allowEmpty && !value.trim()) throw new Error(`${field} must be a non-empty string in ${filePath}`);
   return value;
 }
-
 function stringList(value: unknown, field: string, filePath: string, allowEmpty = true): string[] {
-  if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || !entry.trim())) {
-    throw new Error(`${field} must be an array of non-empty strings in ${filePath}`);
-  }
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || !entry.trim())) throw new Error(`${field} must be an array of non-empty strings in ${filePath}`);
   if (!allowEmpty && value.length === 0) throw new Error(`${field} must not be empty in ${filePath}`);
   return value as string[];
 }
-
 function capabilityList(value: unknown, filePath: string): RoleCapability[] {
   const items = stringList(value, "permissions.capabilities", filePath);
-  for (const cap of items) {
-    if (!(ROLE_CAPABILITIES as readonly string[]).includes(cap)) {
-      throw new Error(`permissions.capabilities contains unknown capability "${cap}" (expected ${ROLE_CAPABILITIES.join(", ")}) in ${filePath}`);
-    }
-  }
+  for (const cap of items) if (!(ROLE_CAPABILITIES as readonly string[]).includes(cap)) throw new Error(`permissions.capabilities contains unknown capability "${cap}" (expected ${ROLE_CAPABILITIES.join(", ")}) in ${filePath}`);
   return items as RoleCapability[];
 }
 

@@ -6,7 +6,7 @@ import { computeSettlementKey, type OutboxRecord, type SettlementOutboxSeed, typ
 import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { aggregatePendingVerification, CREATIVE_MEDIA_EXT_RE } from "../flow/handoff.ts";
-import { extractAcceptanceFileRefs, getEffectiveMandateAcceptance, getEffectiveMandateConstraints } from "../flow/handoff-coverage.ts";
+import { extractAcceptanceFileRefs, filterActiveRevisionEnvelopes, getEffectiveMandateAcceptance, getEffectiveMandateConstraints } from "../flow/handoff-coverage.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
 import { collectWaitingNodes, formatFlowEventReport, toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
 import type { BackgroundFlowSettlement, ManagedWorkspace } from "./workspace.ts";
@@ -156,8 +156,18 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const finalEnv = (rec.finalEnvelope as HandoffEnvelope | null | undefined) ?? (cp?.lastHandoffId && !ws.store.isClosed() ? ws.store.getHandoff(cp.lastHandoffId) : null);
   const allEnvs = [...(opts?.extraEnvelopes ?? []), ...fromCpStages, ...fromSteps, ...fromStages, finalEnv].filter(Boolean) as HandoffEnvelope[];
   const seenEnv = new Set<string>(), uniqEnvs = allEnvs.filter((e) => (seenEnv.has(e.id) ? false : (seenEnv.add(e.id), true)));
-  const curRevEnvs = mandate && mandate.rev > 1 ? uniqEnvs.filter((e) => e.mandateRev === mandate.rev) : uniqEnvs;
-  const activeEnvs = curRevEnvs.length > 0 ? curRevEnvs : uniqEnvs;
+  const reusedIds = new Set<string>(Array.isArray(rec.reusedHandoffIds) ? (rec.reusedHandoffIds as string[]) : []);
+  const liveMs = ws.room.getSnapshot().flowId === flowId ? ws.room.getPersistedMachineState?.() : null;
+  const rawMsJson = cp?.machineStateJson ?? (liveMs ? JSON.stringify(liveMs) : null);
+  if (rawMsJson && mandate && mandate.rev > 1) {
+    try {
+      const ms = JSON.parse(rawMsJson);
+      for (const att of ms?.reuseAttestations ?? []) {
+        if (att.toRev === mandate.rev) { const hid = ms?.nodes?.[att.nodeId]?.lastHandoff?.id; if (hid) reusedIds.add(hid); }
+      }
+    } catch {}
+  }
+  const activeEnvs = mandate && mandate.rev > 1 ? filterActiveRevisionEnvelopes(uniqEnvs, mandate.rev, reusedIds) : uniqEnvs;
   const negatedSet = new Set(mandate ? extractAcceptanceFileRefs(mandate.acceptance).negated.map((p) => p.toLowerCase()) : []);
   const inv = resolveLiveDeliveredInventory(ws.cwd, activeEnvs, cpSnap?.inheritedVerificationChecks, negatedSet);
   const deliveredArtifacts = inv.liveAll.map((a) => a.path);
@@ -176,10 +186,17 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const preservedFindings = rec.status === "violation" && flowId && !ws.store.isClosed()
     ? ws.store.listFlowBoardEvents(flowId).filter((e) => e.kind === "finding").map((e) => e.text.trim()).filter(Boolean) : [];
   const activeStageDraft = mandate && mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
+  const effStatus = String(rec.status ?? cp?.status ?? "unknown");
+  const pendingItems = effStatus === "completed" ? aggregatePendingVerification(activeEnvs, { inheritedChecks: cpSnap?.inheritedVerificationChecks, cwd: ws.cwd }).pending : [];
+  const effDeliveryState = inv.drifted.length > 0 && rec.status === "completed"
+    ? "artifact_drift"
+    : (typeof rec.deliveryState === "string" ? rec.deliveryState : (pendingItems.length > 0 ? "pending_verification" : undefined));
+  const userFacingStatusSummary = `Flow ${flowId ?? "current"} [${effStatus}${effDeliveryState ? ` · ${effDeliveryState}` : ""}] rev ${mandate?.rev ?? 1}${deliveredArtifacts.length ? ` · delivered: ${deliveredArtifacts.join(", ")}` : ""}${pendingItems.length ? ` · pending: ${pendingItems.join("; ")}` : ""}`;
   const driftPatch = inv.drifted.length > 0
-    ? { driftedArtifacts: inv.drifted, ...(rec.status === "completed" ? { deliveryState: "artifact_drift" } : {}) } : {};
+    ? { driftedArtifacts: inv.drifted, ...(rec.status === "completed" ? { deliveryState: "artifact_drift" } : {}) }
+    : (pendingItems.length > 0 && !rec.deliveryState ? { deliveryState: "pending_verification", pendingVerification: pendingItems } : {});
   return {
-    ...payload, ...driftPatch, ...(flowId ? { flowId } : {}), ...(mandateId ? { mandateId } : {}),
+    ...payload, ...driftPatch, userFacingStatusSummary, ...(flowId ? { flowId } : {}), ...(mandateId ? { mandateId } : {}),
     ...(mandate ? { mandateRev: mandate.rev, goal: mandate.goal, constraints: getEffectiveMandateConstraints(mandate), acceptance: getEffectiveMandateAcceptance(mandate), ...(activeStageDraft ? { userAcceptance: mandate.acceptance, stageDraft: activeStageDraft } : {}) } : {}),
     ...(effectiveInitialRev !== undefined ? { initialMandateRev: effectiveInitialRev } : {}),
     ...(deliveredArtifacts.length > 0 ? { deliveredArtifacts } : {}),
@@ -298,6 +315,7 @@ export function computeWaitingQuestionKey(
 export function buildAtomicSettlementSeed(input: {
   targetWs: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; flowId: string; mandate: Mandate;
   roleChain: string[]; snap: FlowRoomSnapshot; isBackground?: boolean; result?: FlowRunResult; error?: unknown;
+  preExistingWaitingIds?: readonly string[];
 }): SettlementOutboxSeed | undefined {
   const status = input.error ? "failed" : (input.result?.status ?? input.snap.status);
   const isPendingHold = status === "interrupted" && Boolean((input.result?.reason ?? input.snap.reason)?.startsWith(PENDING_INPUT_HOLD_PREFIX));
@@ -307,10 +325,13 @@ export function buildAtomicSettlementSeed(input: {
   const originSid = input.originWs.getSessionId(input.ctx), cursor = status === "waiting_input" ? captureUserTranscriptCursor(input.ctx) : null;
   const lockTranscript = Boolean(cursor && (cursor.count > 0 || input.isBackground));
   const lastHId = input.result?.finalEnvelope?.id ?? input.snap.stages.at(-1)?.envelope?.id ?? null;
+  const postWaiting = status === "waiting_input" ? collectWaitingNodes(input.snap) : [];
+  const preserveExisting = Boolean(status === "waiting_input" && input.preExistingWaitingIds?.length && postWaiting.length > 0 && postWaiting.every((w) => input.preExistingWaitingIds!.includes(w.nodeId)));
   return {
     settlementKey, reportText, recipientSessionIds: originSid ? [originSid] : undefined,
     ...(status === "waiting_input" ? {
       waitingQuestionKey: computeWaitingQuestionKey(input.snap, input.result?.reason, { lastHandoffId: lastHId, candidateArtifacts: collectWaitingCandidateDigests(input.targetWs, input.mandate.id, lastHId) }),
+      ...(preserveExisting ? { preserveExistingWaitingGuard: true } : {}),
       ...(lockTranscript && cursor ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey } : {}),
     } : {}),
   };
@@ -319,12 +340,13 @@ export function buildAtomicSettlementSeed(input: {
 export function settleManagedFlowOutcome(input: {
   ws: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; flowId: string; mandate: Mandate; roleChain: string[];
   isBackground: boolean; onBackgroundFlowSettled?: (s: BackgroundFlowSettlement) => void; result?: FlowRunResult; error?: unknown;
+  preExistingWaitingIds?: readonly string[];
 }): void {
-  const { ws, originWs, ctx, flowId, roleChain, isBackground, onBackgroundFlowSettled, result, error } = input;
+  const { ws, originWs, ctx, flowId, roleChain, isBackground, onBackgroundFlowSettled, result, error, preExistingWaitingIds } = input;
   const settledMandate = (!ws.store.isClosed() ? ws.store.getMandate(input.mandate.id) : null) ?? input.mandate;
   let atomicSeedKey: string | null = null;
   const makeSeed = (snap: FlowRoomSnapshot) => {
-    const seed = buildAtomicSettlementSeed({ targetWs: ws, originWs, ctx, flowId, mandate: settledMandate, roleChain, snap, isBackground, ...(result ? { result } : {}), ...(error !== undefined ? { error } : {}) });
+    const seed = buildAtomicSettlementSeed({ targetWs: ws, originWs, ctx, flowId, mandate: settledMandate, roleChain, snap, isBackground, ...(preExistingWaitingIds ? { preExistingWaitingIds } : {}), ...(result ? { result } : {}), ...(error !== undefined ? { error } : {}) });
     atomicSeedKey = seed?.settlementKey ?? null; return seed;
   };
   if (result) ws.room.finishFlow(result, ctx, makeSeed); else ws.room.failFlow(error, ctx, makeSeed);
@@ -359,10 +381,16 @@ export function deliverClaimedOutboxRecords(input: {
     if (!g.ws.store.isClosed()) {
       if (regularRecs.length > 0) { try { g.ws.store.confirmOutboxDelivered(input.claimerId, regularRecs); } catch {} }
       if (waitingRecs.length > 0) {
+        const sameOriginRecs = waitingRecs.filter((r) => {
+          const cp = g.ws.store.getFlowCheckpoint(r.flowId);
+          return !cp?.originSessionId || input.curSid === normalizeRecipientSessionId(cp.originSessionId);
+        });
+        const crossOriginRecs = waitingRecs.filter((r) => !sameOriginRecs.includes(r));
         const wg: WaitingGuardPatch | undefined = cursor
           ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey }
           : undefined;
-        try { g.ws.store.confirmOutboxDelivered(input.claimerId, waitingRecs, wg); } catch {}
+        if (sameOriginRecs.length > 0) { try { g.ws.store.confirmOutboxDelivered(input.claimerId, sameOriginRecs, wg); } catch {} }
+        if (crossOriginRecs.length > 0) { try { g.ws.store.confirmOutboxDelivered(input.claimerId, crossOriginRecs); } catch {} }
       }
     }
     for (const r of g.records) input.onDelivered(r, cursor);
@@ -396,14 +424,17 @@ export class SessionDispatchGuard {
         const latestMandate = ws.store.getMandate(prior.mandateId);
         const revs = latestMandate ? ws.store.listMandateRevisions(latestMandate.id) : [];
         const hasUserRev = revs.length === 0 || revs.some((r) => r.rev > prior.initialMandateRev && !r.sourceSessionId?.startsWith("stage:"));
-        if (latestMandate && latestMandate.rev > prior.initialMandateRev && hasUserRev) {
+        const openPending = ws.store.listOpenPendingFlowInputs(prior.flowId, 120_000);
+        if ((latestMandate && latestMandate.rev > prior.initialMandateRev && hasUserRev) || openPending.length > 0) {
           const cp = ws.store.getFlowCheckpoint(prior.flowId), snap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : ws.room.getSnapshot();
           const finalEnvelope = cp?.lastHandoffId ? ws.store.getHandoff(cp.lastHandoffId) : null;
           return {
             allowed: false,
             payload: enrichAuthoritativeFlowPayload(ws, {
               started: false, staleRedispatchBlocked: true, supersededByFlowId: prior.flowId, cwd: ws.cwd, flowId: prior.flowId, status: cp?.status ?? snap.status, finalEnvelope, stages: snap.stages,
-              error: `Blocked re-dispatching superseded rev-${prior.initialMandateRev} goal in the same user turn: Flow "${prior.flowId}" was formally revised in-flight to rev ${latestMandate.rev} ("${latestMandate.goal}") with no new user instruction in this window. Report the authoritative rev-${latestMandate.rev} result to the user (a new user message is required to start a separate order).`,
+              error: openPending.length > 0
+                ? `Blocked re-dispatching superseded rev-${prior.initialMandateRev} goal in the same user turn: Flow "${prior.flowId}" has an unresolved cross-window user instruction ("${openPending[0]!.text}"). Resolve the scope revision on "${prior.flowId}" first instead of re-dispatching the old order.`
+                : `Blocked re-dispatching superseded rev-${prior.initialMandateRev} goal in the same user turn: Flow "${prior.flowId}" was formally revised in-flight to rev ${latestMandate!.rev} ("${latestMandate!.goal}") with no new user instruction in this window. Report the authoritative rev-${latestMandate!.rev} result to the user (a new user message is required to start a separate order).`,
             }, { flowId: prior.flowId, mandateId: prior.mandateId, initialMandateRev: prior.initialMandateRev, initialGoal: prior.initialGoal }),
           };
         }

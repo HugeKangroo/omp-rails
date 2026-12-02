@@ -2,32 +2,24 @@ import path from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { EnhanceSettings, RoleSpec, RoleThinkingLevel } from "../core/types.ts";
 import { splitBraceSafeGlobs } from "../core/fs.ts";
-import {
-  canRoleDispatch, COMPANION_TOOL_NAMES, DEFAULT_READONLY_TOOLS, isInternalRole, isRoleReadOnly, READONLY_SUBAGENTS,
-} from "../core/policy.ts";
+import { canRoleDispatch, COMPANION_TOOL_NAMES, DEFAULT_READONLY_TOOLS, isInternalRole, isRoleReadOnly, READONLY_SUBAGENTS } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, resolveDefaultRoleId } from "../core/settings.ts";
-import {
-  cloneRoleSpec, deleteCustomRole, hasBuiltinRole, listUserVisibleRoles, parseRoleYaml, resetRoleOverride,
-  ROLE_THINKING_LEVELS, saveRoleSpec, scaffoldRoleFile, serializeRoleYaml,
-} from "../roles/loader.ts";
+import { cloneRoleSpec, deleteCustomRole, hasBuiltinRole, listUserVisibleRoles, parseRoleYaml, resetRoleOverride, ROLE_THINKING_LEVELS, saveRoleSpec, scaffoldRoleFile, serializeRoleYaml } from "../roles/loader.ts";
 import { computeScrollWindow, padLeftCell as padCell, parseOverlayKey } from "./kit.ts";
 
 export { parseOverlayKey };
 
 export interface RoleStudioDeps {
   cwd: string; globalRolesDir: string; builtinRolesDir?: string; pi: any; ctx: any;
-  getRoles: () => Map<string, RoleSpec>; refreshRoles: () => Map<string, RoleSpec>;
-  getSettings?: () => EnhanceSettings;
-  getActiveRoleId: () => string | null; activateRole: (roleId: string | null) => Promise<void>;
-  syncActiveRole?: () => Promise<void>;
+  getRoles: () => Map<string, RoleSpec>; refreshRoles: () => Map<string, RoleSpec>; getSettings?: () => EnhanceSettings;
+  getActiveRoleId: () => string | null; activateRole: (roleId: string | null) => Promise<void>; syncActiveRole?: () => Promise<void>;
 }
 
 const PINNED_MODELS = ["inherit", "@vision", "@advisor", "@default", "@smol", "@slow", "@plan", "@task"];
 const FALLBACK_TOOLS = ["read", "grep", "glob", "find", "ls", "lsp", "edit", "write", "apply_patch", "bash", "task", "wait"];
 const PRESET_CHOICES = ["writable (允许修改工作区文件)", "readonly (纯只读验证，受保护路径 **)"];
 const roleGroupBadge = (role: RoleSpec): string => (canRoleDispatch(role) ? "[总控入口]" : "[后台专员]");
-const targetDirFor = (deps: RoleStudioDeps, scope: "global" | "project"): string =>
-  scope === "project" ? path.join(deps.cwd, ".omp", "roles") : deps.globalRolesDir;
+const targetDirFor = (deps: RoleStudioDeps, scope: "global" | "project"): string => scope === "project" ? path.join(deps.cwd, ".omp", "roles") : deps.globalRolesDir;
 
 function stripRoleDraft(role: RoleSpec): Omit<RoleSpec, "source" | "filePath" | "contentSha256"> {
   const p = role.permissions, e = role.exit;

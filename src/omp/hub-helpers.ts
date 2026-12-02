@@ -5,8 +5,8 @@ import path from "node:path";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
 import type { FlowMachineState, FlowRoomStatus, HandoffEnvelope, PersistedFlowCheckpoint, VerificationCheckItem } from "../core/types.ts";
 import { appendBoardEntrySafe } from "../flow/board.ts";
-import { aggregatePendingVerification, buildInheritedCheckSeeds } from "../flow/handoff.ts";
-import { buildFlowGraphSnapshot, transitionFlow } from "../flow/machine.ts";
+import { aggregatePendingVerification, buildInheritedCheckSeeds, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
+import { areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, transitionFlow } from "../flow/machine.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import { discoverRolesWithDiagnostics } from "../roles/loader.ts";
@@ -86,27 +86,33 @@ export function persistSecondaryProject(filePath: string, primaryCwd: string, ta
   } catch {}
 }
 
-export function collectWaitingNodes(snap: FlowRoomSnapshot): Array<{ nodeId: string; questions: string[] }> {
+export function collectWaitingNodes(snap: FlowRoomSnapshot): Array<{ nodeId: string; questions: string[]; options?: string[]; optionsSig?: string }> {
   const fromGraph = (snap.graphSnapshot?.nodes ?? [])
     .filter((n) => n.status === "waiting_input")
-    .map((n) => ({ nodeId: n.nodeId, questions: n.questionsForUser?.length ? [...n.questionsForUser] : [n.summary ?? "需要用户确认"] }));
+    .map((n) => ({
+      nodeId: n.nodeId,
+      questions: n.questionsForUser?.length ? [...n.questionsForUser] : [n.summary ?? "需要用户确认"],
+      ...(n.humanOptions?.length ? { options: [...n.humanOptions] } : {}),
+      ...(n.humanOptionsSig ? { optionsSig: n.humanOptionsSig } : {}),
+    }));
   if (fromGraph.length > 0) return fromGraph;
   const env = [...snap.stages].reverse().find((s) => s.envelope?.questionsForUser?.length)?.envelope;
   return env?.questionsForUser?.length ? [{ nodeId: env.fromRole, questions: [...env.questionsForUser] }] : [];
 }
 
 export function dedupeWaitingQuestions(
-  waitingNodes: ReadonlyArray<{ nodeId: string; questions: readonly string[] }>,
-): Array<{ question: string; nodeIds: string[] }> {
-  const byKey = new Map<string, { question: string; nodeIds: string[] }>();
+  waitingNodes: ReadonlyArray<{ nodeId: string; questions: readonly string[]; options?: readonly string[]; optionsSig?: string }>,
+): Array<{ question: string; nodeIds: string[]; options?: string[] }> {
+  const byKey = new Map<string, { question: string; nodeIds: string[]; options?: string[] }>();
   for (const w of waitingNodes) {
+    const optSig = w.optionsSig ?? (w.options?.length ? JSON.stringify(w.options.map((o) => o.trim().toLowerCase())) : "free");
     for (const rawQ of w.questions) {
       const q = rawQ.trim();
       if (!q) continue;
-      const key = q.toLowerCase().replace(/[\s?!？！。.,，:;；'"`()（）[\]【】]+/g, "") || q.toLowerCase();
+      const key = `${normalizeWaitingQuestionKeyText(q)}::${optSig}`;
       const existing = byKey.get(key);
       if (existing) { if (!existing.nodeIds.includes(w.nodeId)) existing.nodeIds.push(w.nodeId); }
-      else byKey.set(key, { question: q, nodeIds: [w.nodeId] });
+      else byKey.set(key, { question: q, nodeIds: [w.nodeId], ...(w.options?.length ? { options: [...w.options] } : {}) });
     }
   }
   return [...byKey.values()];
@@ -132,7 +138,7 @@ export function collectPendingVerification(
 
 export function decorateFlowDeliveryPayload<T extends object>(
   payload: T,
-  opts?: { extraEnvelopes?: readonly (HandoffEnvelope | null | undefined)[]; inheritedChecks?: readonly VerificationCheckItem[] },
+  opts?: { extraEnvelopes?: readonly (HandoffEnvelope | null | undefined)[]; inheritedChecks?: readonly VerificationCheckItem[]; reusedHandoffIds?: ReadonlySet<string>; targetRev?: number },
 ): T {
   const rec = payload as Record<string, unknown>;
   if (rec.status !== "completed") return payload;
@@ -145,8 +151,9 @@ export function decorateFlowDeliveryPayload<T extends object>(
   const finalEnv = rec.finalEnvelope as HandoffEnvelope | null | undefined;
   const inherited = opts?.inheritedChecks
     ?? (Array.isArray(rec.inheritedVerificationChecks) ? (rec.inheritedVerificationChecks as VerificationCheckItem[]) : undefined);
-  const envelopes = dedupeEnvelopes([...(opts?.extraEnvelopes ?? []), ...fromSteps, ...fromStages, finalEnv]);
-  const agg = aggregatePendingVerification(envelopes, { inheritedChecks: inherited });
+  const reusedSet = opts?.reusedHandoffIds ?? (Array.isArray(rec.reusedHandoffIds) ? new Set(rec.reusedHandoffIds as string[]) : undefined);
+  const envelopes = filterActiveRevisionEnvelopes(dedupeEnvelopes([...(opts?.extraEnvelopes ?? []), ...fromSteps, ...fromStages, finalEnv]), opts?.targetRev, reusedSet);
+  const agg = aggregatePendingVerification(envelopes, { inheritedChecks: inherited, ...(typeof rec.cwd === "string" ? { cwd: rec.cwd } : {}) });
   if (agg.pending.length === 0) return payload;
   return {
     ...payload,
@@ -173,8 +180,18 @@ export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyF
   if (!snap) throw new Error(`Unknown source flowId "${verifyFromFlowId}" for follow-up verification.`);
   const mandate = snap.mandateId && !targetWs.store.isClosed() ? targetWs.store.getMandate(snap.mandateId) : null;
   const persistedHandoffs = snap.mandateId && !targetWs.store.isClosed() ? [...targetWs.store.listHandoffs(snap.mandateId)].reverse() : [];
-  const allEnvs = dedupeEnvelopes([...persistedHandoffs, ...snap.stages.map((s) => s.envelope)]);
-  const agg = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks });
+  const reusedIds = new Set<string>();
+  if (cp?.machineStateJson) {
+    try {
+      const ms = JSON.parse(cp.machineStateJson) as FlowMachineState;
+      const curRev = mandate?.rev ?? ms.reconciledMandateRev ?? 1;
+      for (const att of ms.reuseAttestations ?? []) {
+        if (att.toRev === curRev) { const hid = ms.nodes?.[att.nodeId]?.lastHandoff?.id; if (hid) reusedIds.add(hid); }
+      }
+    } catch {}
+  }
+  const allEnvs = filterActiveRevisionEnvelopes(dedupeEnvelopes([...persistedHandoffs, ...snap.stages.map((s) => s.envelope)]), mandate?.rev, reusedIds);
+  const agg = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks, cwd: targetWs.cwd });
   const artifactChecks: VerifyFollowupArtifactCheck[] = agg.trackedArtifacts.map((art) => {
     const abs = path.resolve(targetWs.cwd, art.path);
     if (!existsSync(abs)) return { path: art.path, expectedSha256: art.sha256, currentSha256: null, integrity: "missing" };
@@ -202,8 +219,9 @@ export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: bo
   const allQuestions = dedupedQ.map((g) => (waitingNodes.length > 1 ? `[${g.nodeIds.join(", ")}] ${g.question}` : g.question));
   const gNodes = snap.graphSnapshot?.nodes;
   const graphProgress = gNodes?.length ? { done: gNodes.filter((n) => n.status === "succeeded" || n.status === "skipped").length, total: gNodes.length } : undefined;
+  const reusedSet = snap.reusedHandoffIds?.length ? new Set(snap.reusedHandoffIds) : undefined;
   const agg = snap.status === "completed"
-    ? aggregatePendingVerification(snap.stages.map((s) => s.envelope), { inheritedChecks: snap.inheritedVerificationChecks })
+    ? aggregatePendingVerification(filterActiveRevisionEnvelopes(dedupeEnvelopes(snap.stages.map((s) => s.envelope)), undefined, reusedSet), { inheritedChecks: snap.inheritedVerificationChecks, cwd })
     : null;
   const pendingVerification = agg?.pending ?? [];
   const failedChecks = agg?.failedChecks.map((c) => c.id) ?? [];
@@ -227,8 +245,13 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
   const status = error ? "failed" : (result?.status ?? "failed"), env = result?.finalEnvelope ?? null;
   const summary = error ? (error instanceof Error ? error.message : String(error)) : (env?.summary ?? result?.reason ?? status);
   const isRejectedAudit = status === "completed" && env?.verdict === "rejected";
-  const allEnvs = dedupeEnvelopes([...(result?.steps?.map((s) => s.envelope) ?? []), ...snap.stages.map((s) => s.envelope), env]);
-  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks });
+  const reusedSet = new Set<string>(snap.reusedHandoffIds ?? []);
+  const liveMs = targetWs.room.getPersistedMachineState?.();
+  for (const att of liveMs?.reuseAttestations ?? []) {
+    if (att.toRev === mandate.rev) { const hid = liveMs?.nodes?.[att.nodeId]?.lastHandoff?.id; if (hid) reusedSet.add(hid); }
+  }
+  const allEnvs = filterActiveRevisionEnvelopes(dedupeEnvelopes([...(result?.steps?.map((s) => s.envelope) ?? []), ...snap.stages.map((s) => s.envelope), env]), mandate.rev, reusedSet);
+  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks, cwd: targetWs.cwd });
   const pendingVerification = status === "completed" && !isRejectedAudit ? aggScope.pending : [];
   const statusTag = isRejectedAudit ? " (audit_rejected)" : pendingVerification.length > 0 ? " (pending_verification)" : "";
   const revLine = buildRevisionContextLine(targetWs, mandate);
@@ -267,10 +290,13 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
     const cands = env?.artifacts.length ? env.artifacts : (!targetWs.store.isClosed() ? targetWs.store.listArtifacts(mandate.id) : []);
     if (cands.length > 0) lines.push(`Candidate artifacts: ${cands.slice(-6).map((a) => `${a.path}@${a.sha256.slice(0, 8)}`).join(", ")}`);
     const deduped = dedupeWaitingQuestions(waitingNodes);
+    const resumeHint = deduped.length === 1
+      ? `enhance_flow(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", message="<user's exact answer>")`
+      : `enhance_flow(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", nodeId="<nodeId>", message="<user's exact answer>")`;
     lines.push(
       "Questions for user:",
-      ...deduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}`),
-      `Action required: Ask each distinct question ONCE in plain language (merge overlapping questions so the user never answers the same question twice) and STOP to wait for their reply — do NOT guess or answer on the user's behalf. Once the user replies, resume each affected node with enhance_flow(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", nodeId="<nodeId>", message="<user's exact answer>").`,
+      ...deduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}${g.options?.length ? ` (options: ${g.options.join(" / ")})` : ""}`),
+      `Action required: Ask each distinct question ONCE in plain language (merge overlapping questions so the user never answers the same question twice) and STOP to wait for their reply — do NOT guess or answer on the user's behalf. Once the user replies, resume with ${resumeHint}.`,
     );
   }
   return lines.join("\n");
@@ -370,6 +396,8 @@ export function collectTrustedPeerProjectRoles(input: {
   }
   return groups;
 }
+
+export { areWaitingNodesSingleGroup, computeHumanOptionsSig };
 
 export function persistHeldHumanDecision(input: {
   targetWs: ManagedWorkspace; cp: PersistedFlowCheckpoint | null; persistedMachine: FlowMachineState; flowId: string; nodeId: string; replyText: string; ctx?: any;

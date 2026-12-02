@@ -1,12 +1,4 @@
-import type {
-  FlowGraphPatch,
-  FlowGraphSpec,
-  FlowLeaseMode,
-  FlowNodeSpec,
-  GraphValidationIssue,
-  GraphValidationResult,
-  WorkspaceMode,
-} from "../core/graph-types.ts";
+import type { FlowGraphPatch, FlowGraphSpec, FlowLeaseMode, FlowNodeSpec, GraphValidationIssue, GraphValidationResult, WorkspaceMode } from "../core/graph-types.ts";
 import { isInternalRole, isRoleReadOnly } from "../core/policy.ts";
 import { globScopesMayOverlap, resolveEffectiveWritableScope, resolveNodeEffectiveRole } from "../core/scope.ts";
 import type { RoleSpec } from "../core/types.ts";
@@ -14,32 +6,20 @@ import { normalizePolicies } from "./graph-presets.ts";
 import { findAmbiguousApprovalOptions } from "./human-policy.ts";
 import { expandGraphRoleWorkflows } from "./workflow.ts";
 
-export {
-  compileContractParallelVerify,
-  compileExperimentLoop,
-  compileFanOutJoin,
-  compileLinearChain,
-  normalizePolicies,
-  type FanOutShardInput,
-} from "./graph-presets.ts";
+export { compileContractParallelVerify, compileExperimentLoop, compileFanOutJoin, compileLinearChain, normalizePolicies, type FanOutShardInput } from "./graph-presets.ts";
 
 const NODE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export function computeAncestorMap(nodes: readonly FlowNodeSpec[]): Map<string, Set<string>> {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const memo = new Map<string, Set<string>>();
+  const byId = new Map(nodes.map((n) => [n.id, n])), memo = new Map<string, Set<string>>();
   const visit = (id: string, stack: Set<string>): Set<string> => {
     const cached = memo.get(id);
     if (cached) return cached;
     const out = new Set<string>();
     if (stack.has(id)) return out;
     stack.add(id);
-    for (const dep of byId.get(id)?.dependsOn ?? []) {
-      out.add(dep);
-      for (const anc of visit(dep, stack)) out.add(anc);
-    }
-    stack.delete(id);
-    memo.set(id, out);
+    for (const dep of byId.get(id)?.dependsOn ?? []) { out.add(dep); for (const anc of visit(dep, stack)) out.add(anc); }
+    stack.delete(id); memo.set(id, out);
     return out;
   };
   for (const n of nodes) visit(n.id, new Set());
@@ -47,18 +27,14 @@ export function computeAncestorMap(nodes: readonly FlowNodeSpec[]): Map<string, 
 }
 
 export function computeDescendantMap(nodes: readonly FlowNodeSpec[]): Map<string, Set<string>> {
-  const ancMap = computeAncestorMap(nodes);
-  const desc = new Map<string, Set<string>>(nodes.map((n) => [n.id, new Set()]));
+  const ancMap = computeAncestorMap(nodes), desc = new Map<string, Set<string>>(nodes.map((n) => [n.id, new Set()]));
   for (const [nodeId, ancs] of ancMap) for (const a of ancs) desc.get(a)?.add(nodeId);
   return desc;
 }
 
 function validateNodeConfigs(
-  nodes: readonly FlowNodeSpec[],
-  byId: ReadonlyMap<string, FlowNodeSpec>,
-  roles: ReadonlyMap<string, RoleSpec>,
-  issues: GraphValidationIssue[],
-  writableRoleByNode: Map<string, RoleSpec>,
+  nodes: readonly FlowNodeSpec[], byId: ReadonlyMap<string, FlowNodeSpec>, roles: ReadonlyMap<string, RoleSpec>,
+  issues: GraphValidationIssue[], writableRoleByNode: Map<string, RoleSpec>,
 ): void {
   for (const node of nodes) {
     for (const dep of node.dependsOn) {

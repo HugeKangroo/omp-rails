@@ -1,20 +1,15 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { snapshotWorkspace } from "../core/fs.ts";
 import type {
-  FlowCommand,
-  FlowGraphPatch,
-  FlowGraphSpec,
-  FlowMachineState,
-  FlowNodeSpec,
-  GateNodeConfig,
-  GraphValidationIssue,
+  FlowCommand, FlowGraphPatch, FlowGraphSpec, FlowMachineState, FlowNodeSpec, GateNodeConfig, GraphValidationIssue,
 } from "../core/graph-types.ts";
+import { resolveEffectiveWritableScope } from "../core/scope.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, Mandate, RoleSpec, VerificationEvidenceRecord } from "../core/types.ts";
-import { validateGraphPatch } from "./graph.ts";
+import { computeAncestorMap, computeDescendantMap, validateGraphPatch } from "./graph.ts";
 import { isFlowTerminal, transitionFlow } from "./machine.ts";
 
 export interface WorktreeManagerLike {
@@ -55,12 +50,67 @@ export function resolveUpstreamHandoff(
   initialHandoff: HandoffEnvelope | null,
 ): HandoffEnvelope | null {
   for (let i = node.dependsOn.length - 1; i >= 0; i--) {
-    const dep = state.nodes[node.dependsOn[i]!];
-    if (dep?.lastHandoff) return dep.lastHandoff;
+    const depId = node.dependsOn[i]!, dep = state.nodes[depId];
+    if (dep?.lastHandoff) return dep.lastHandoff.nodeId ? dep.lastHandoff : { ...dep.lastHandoff, nodeId: depId };
   }
   const selfRt = state.nodes[node.id];
   if (selfRt?.lastHandoff && selfRt.repairRound > 0) return selfRt.lastHandoff;
   return initialHandoff;
+}
+
+export function resolveUpstreamHandoffs(
+  state: FlowMachineState,
+  node: FlowNodeSpec,
+  initialHandoff: HandoffEnvelope | null,
+): HandoffEnvelope[] {
+  const fromDeps: HandoffEnvelope[] = [];
+  for (const depId of node.dependsOn) {
+    const dep = state.nodes[depId];
+    if (dep?.lastHandoff) fromDeps.push(dep.lastHandoff.nodeId ? dep.lastHandoff : { ...dep.lastHandoff, nodeId: depId });
+  }
+  if (fromDeps.length > 0) return fromDeps;
+  const selfRt = state.nodes[node.id];
+  if (selfRt?.lastHandoff && selfRt.repairRound > 0) return [selfRt.lastHandoff];
+  return initialHandoff ? [initialHandoff] : [];
+}
+
+export function computeConcurrentPeerWritableGlobs(
+  state: FlowMachineState,
+  node: FlowNodeSpec,
+  roleOf: (roleId: string) => RoleSpec | undefined,
+): string[] {
+  if (state.nodes[node.id]?.effectiveWorkspace !== "inherit") return [];
+  const ancestors = computeAncestorMap(state.spec.nodes).get(node.id);
+  const descendants = computeDescendantMap(state.spec.nodes).get(node.id);
+  const peerGlobs = new Set<string>();
+  for (const peer of state.spec.nodes) {
+    if (peer.id === node.id || peer.kind !== "role" || state.nodes[peer.id]?.status === "skipped") continue;
+    if (state.nodes[peer.id]?.effectiveWorkspace !== "inherit") continue;
+    if (ancestors?.has(peer.id) || descendants?.has(peer.id)) continue;
+    const peerRole = peer.role ? roleOf(peer.role) : undefined;
+    if (!peerRole) continue;
+    const globs = resolveEffectiveWritableScope(peerRole, peer.writableScope);
+    if (!globs || globs.includes("**") || globs.includes("*")) continue;
+    for (const g of globs) peerGlobs.add(g);
+  }
+  return [...peerGlobs].sort();
+}
+
+export function computeDownstreamObligations(state: FlowMachineState, nodeId: string): string[] {
+  const desc = computeDescendantMap(state.spec.nodes).get(nodeId);
+  if (!desc || desc.size === 0) return [];
+  const out: string[] = [];
+  for (const d of state.spec.nodes) {
+    if (!desc.has(d.id) || state.nodes[d.id]?.status === "skipped") continue;
+    if (d.kind === "gate" && d.gate?.command) out.push(`gate "${d.id}": ${d.gate.command}`);
+    else if (d.kind === "role" && d.role) {
+      const briefText = typeof d.brief === "string" ? d.brief : (d.brief ? d.brief.owns : "");
+      if (d.role === "reviewer" || d.role === "qa" || briefText) {
+        out.push(`node "${d.id}" (${d.role})${briefText ? `: ${briefText.slice(0, 140)}` : ""}`);
+      }
+    }
+  }
+  return out;
 }
 
 export function snapshotReferencedRoles(
@@ -232,32 +282,57 @@ export function runDeterministicGateSync(input: {
   });
 }
 
+export async function runDeterministicGateExec(input: {
+  cwd: string; config: GateNodeConfig; stageId: string; testedCommitSha?: string; signal?: AbortSignal;
+}): Promise<GateEvaluationOutcome> {
+  const effCwd = input.config.cwd ? path.resolve(input.cwd, input.config.cwd) : input.cwd;
+  const timeoutMs = Math.max(1_000, (input.config.timeoutSec ?? 180) * 1000);
+  const child = spawn("bash", ["-lc", input.config.command], {
+    cwd: effCwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, OMP_ENHANCE_SUBPROCESS: "1" },
+  });
+  let stdout = "", stderr = "", timedOut = false, killTimer: ReturnType<typeof setTimeout> | null = null;
+  const appendCap = (cur: string, chunk: Buffer): string => {
+    const next = cur + chunk.toString("utf8");
+    return next.length > 65_536 ? next.slice(-65_536) : next;
+  };
+  child.stdout?.on("data", (d: Buffer) => { stdout = appendCap(stdout, d); });
+  child.stderr?.on("data", (d: Buffer) => { stderr = appendCap(stderr, d); });
+  const terminateGroup = () => {
+    const pid = child.pid;
+    if (pid && pid > 0) {
+      try { process.kill(-pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch {} }
+      killTimer = setTimeout(() => {
+        try { process.kill(-pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
+        try { child.stdout?.destroy(); child.stderr?.destroy(); } catch {}
+      }, 200);
+      killTimer.unref?.();
+    }
+  };
+  const timer = setTimeout(() => { timedOut = true; terminateGroup(); }, timeoutMs);
+  const onAbort = () => terminateGroup();
+  input.signal?.addEventListener("abort", onAbort, { once: true });
+  const exitCode = await new Promise<number>((resolve) => {
+    child.on("error", () => resolve(1));
+    child.on("close", (code) => resolve(timedOut ? -1 : (code ?? 1)));
+  }).finally(() => {
+    clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
+    input.signal?.removeEventListener("abort", onAbort);
+  });
+  return evaluateGateExecutionResult({
+    cwd: input.cwd, config: input.config, exitCode, stdout, stderr, timedOut, timeoutMs,
+    stageId: input.stageId, testedCommitSha: input.testedCommitSha,
+  });
+}
+
 export async function runDeterministicGate(input: {
   cwd: string; flowId: string; mandate: Mandate; store: EnhanceStore; nodeId: string; stageId: string;
   config: GateNodeConfig; testedCommitSha?: string; signal?: AbortSignal;
 }): Promise<{ passed: boolean; evidence: VerificationEvidenceRecord; handoff: HandoffEnvelope; feedback?: string }> {
-  const effCwd = input.config.cwd ? path.resolve(input.cwd, input.config.cwd) : input.cwd;
-  const timeoutMs = Math.max(1_000, (input.config.timeoutSec ?? 180) * 1000);
-  const proc = Bun.spawn(["bash", "-lc", input.config.command], {
-    cwd: effCwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, OMP_ENHANCE_SUBPROCESS: "1" },
+  const { passed, evidence, feedback } = await runDeterministicGateExec({
+    cwd: input.cwd, config: input.config, stageId: input.stageId, testedCommitSha: input.testedCommitSha, signal: input.signal,
   });
-  let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; try { proc.kill("SIGTERM"); } catch {} }, timeoutMs);
-  const onAbort = () => { try { proc.kill("SIGTERM"); } catch {} };
-  input.signal?.addEventListener("abort", onAbort, { once: true });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]).finally(() => {
-    clearTimeout(timer);
-    input.signal?.removeEventListener("abort", onAbort);
-  });
-
-  const { passed, evidence, feedback } = evaluateGateExecutionResult({
-    cwd: input.cwd, config: input.config, exitCode, stdout, stderr, timedOut, timeoutMs,
-    stageId: input.stageId, testedCommitSha: input.testedCommitSha,
-  });
+  const exitCode = evidence.exitCode;
   const shaNote = input.testedCommitSha ? `, commit ${input.testedCommitSha.slice(0, 12)}` : "";
   const handoff: HandoffEnvelope = {
     id: `ho-gate-${randomUUID()}`, mandateId: input.mandate.id, mandateRev: input.mandate.rev,

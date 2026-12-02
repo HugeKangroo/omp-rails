@@ -1,8 +1,10 @@
+import path from "node:path";
 import type { FlowBoardEntry, FlowEvent, FlowMachineState, FlowNodeSpec, NodeBrief } from "../core/graph-types.ts";
-import { snapshotWorkspace } from "../core/fs.ts";
+import { hashFileExactSync, snapshotWorkspace } from "../core/fs.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, Mandate, RoleSpec, VerificationScope } from "../core/types.ts";
+import { computeAncestorMap } from "./graph.ts";
 import { verifyAcceptanceDeliverables, verifyDeliverableCoverage, verifyEvidenceGapConsistency } from "./handoff-coverage.ts";
 
 const DEFAULT_MAX_BOARD_CHARS = 3_600;
@@ -17,111 +19,58 @@ export function formatNodeBrief(brief: NodeBrief | string | undefined, fallbackG
   return lines.join("\n");
 }
 
-export function resolveLiveNodeBrief(
-  specBrief: NodeBrief | string | undefined,
-  mandate: Mandate,
-  initialMandateRev: number,
-  initialGoal?: string,
-): string | undefined {
-  if (mandate.rev <= initialMandateRev) {
-    return specBrief ? formatNodeBrief(specBrief, mandate.goal) : undefined;
-  }
+export function resolveLiveNodeBrief(specBrief: NodeBrief | string | undefined, mandate: Mandate, initialMandateRev: number, initialGoal?: string): string | undefined {
+  if (mandate.rev <= initialMandateRev) return specBrief ? formatNodeBrief(specBrief, mandate.goal) : undefined;
   const header = `[Scope Revised · Mandate rev ${mandate.rev} — authoritative latest scope; supersedes initial draft]`;
   if (!specBrief || typeof specBrief === "string") {
     const baseOwns = !specBrief || (initialGoal && specBrief.trim() === initialGoal.trim())
-      ? `Goal: ${mandate.goal}`
-      : `Goal: ${mandate.goal}\nOriginal role focus (apply ONLY within revised scope): ${specBrief}`;
+      ? `Goal: ${mandate.goal}` : `Goal: ${mandate.goal}\nOriginal role focus (apply ONLY within revised scope): ${specBrief}`;
     const lines = [header, baseOwns];
     if (mandate.constraints.length) lines.push("Revised Constraints / Non-goals:", ...mandate.constraints.map((c) => `- ${c}`));
     if (mandate.acceptance.length) lines.push("Revised Definition of Done:", ...mandate.acceptance.map((a) => `- ${a}`));
     return lines.join("\n");
   }
   const mergedNonGoals = [...new Set([...(specBrief.nonGoals ?? []), ...mandate.constraints])];
-  const effectiveAcceptance = mandate.acceptance.length > 0 ? mandate.acceptance : specBrief.acceptance;
   const effectiveOwns = initialGoal && specBrief.owns.trim() === initialGoal.trim() ? mandate.goal : specBrief.owns;
   const revised: NodeBrief = {
-    owns: effectiveOwns,
-    ...(mergedNonGoals.length ? { nonGoals: mergedNonGoals } : {}),
-    acceptance: effectiveAcceptance,
+    owns: effectiveOwns, ...(mergedNonGoals.length ? { nonGoals: mergedNonGoals } : {}),
+    acceptance: mandate.acceptance.length > 0 ? mandate.acceptance : specBrief.acceptance,
     ...(specBrief.contextRefs?.length ? { contextRefs: specBrief.contextRefs } : {}),
   };
   return `${header}\n${formatNodeBrief(revised, mandate.goal)}`;
 }
 
 export function resolveLinearContractTargetIndex(roles: readonly RoleSpec[]): number {
-  for (let i = roles.length - 1; i >= 0; i--) {
-    if (!isRoleReadOnly(roles[i]!)) return i;
-  }
+  for (let i = roles.length - 1; i >= 0; i--) if (!isRoleReadOnly(roles[i]!)) return i;
   return roles.length - 1;
 }
 
-export function resolveGraphContractTargetNodeId(
-  nodes: readonly FlowNodeSpec[],
-  roleOf: (roleId: string) => RoleSpec | undefined,
-): string | undefined {
+export function resolveGraphContractTargetNodeId(nodes: readonly FlowNodeSpec[], roleOf: (roleId: string) => RoleSpec | undefined): string | undefined {
   const rev = [...nodes].reverse();
   const finalPhase = rev.find((n) => n.kind === "role" && n.isFinalWorkflowPhase && n.role && !isRoleReadOnly(roleOf(n.role)));
-  if (finalPhase) return finalPhase.id;
-  return (
-    rev.find((n) => n.kind === "role" && n.role && !isRoleReadOnly(roleOf(n.role)))
-    ?? rev.find((n) => n.kind === "role")
-  )?.id;
+  return (finalPhase ?? rev.find((n) => n.kind === "role" && n.role && !isRoleReadOnly(roleOf(n.role))) ?? rev.find((n) => n.kind === "role"))?.id;
 }
 
-export function applyMandateMachineChecksToRole(
-  role: RoleSpec,
-  mandate: Mandate,
-  opts: { isContractTarget: boolean; initialMandateRev: number },
-): RoleSpec {
+export function applyMandateMachineChecksToRole(role: RoleSpec, mandate: Mandate, opts: { isContractTarget: boolean; initialMandateRev: number }): RoleSpec {
   if (!opts.isContractTarget) return role;
-  const revised = mandate.rev > opts.initialMandateRev;
-  const hasCov = mandate.expectedCoverage !== undefined;
-  const hasCon = mandate.evidenceContracts !== undefined;
+  const revised = mandate.rev > opts.initialMandateRev, hasCov = mandate.expectedCoverage !== undefined, hasCon = mandate.evidenceContracts !== undefined;
   if (!hasCov && !hasCon) return role;
   if (!revised && role.exit.expectedCoverage?.length && hasCov && !hasCon) return role;
-  const nextCov = hasCov
-    ? (revised
-        ? (mandate.expectedCoverage!.length > 0 ? [...mandate.expectedCoverage!] : undefined)
-        : (role.exit.expectedCoverage?.length ? role.exit.expectedCoverage : (mandate.expectedCoverage!.length > 0 ? [...mandate.expectedCoverage!] : undefined)))
-    : role.exit.expectedCoverage;
-  const nextCon = hasCon
-    ? (revised
-        ? (mandate.evidenceContracts!.length > 0 ? [...mandate.evidenceContracts!] : undefined)
-        : (role.exit.evidenceContracts?.length ? role.exit.evidenceContracts : (mandate.evidenceContracts!.length > 0 ? [...mandate.evidenceContracts!] : undefined)))
-    : role.exit.evidenceContracts;
-  return {
-    ...role,
-    exit: {
-      ...role.exit,
-      expectedCoverage: nextCov,
-      evidenceContracts: nextCon,
-    },
-  };
+  const nextCov = hasCov ? (revised ? (mandate.expectedCoverage!.length > 0 ? [...mandate.expectedCoverage!] : undefined) : (role.exit.expectedCoverage?.length ? role.exit.expectedCoverage : (mandate.expectedCoverage!.length > 0 ? [...mandate.expectedCoverage!] : undefined))) : role.exit.expectedCoverage;
+  const nextCon = hasCon ? (revised ? (mandate.evidenceContracts!.length > 0 ? [...mandate.evidenceContracts!] : undefined) : (role.exit.evidenceContracts?.length ? role.exit.evidenceContracts : (mandate.evidenceContracts!.length > 0 ? [...mandate.evidenceContracts!] : undefined))) : role.exit.evidenceContracts;
+  return { ...role, exit: { ...role.exit, expectedCoverage: nextCov, evidenceContracts: nextCon } };
 }
 
-export type MandateCompletionGuardResult =
-  | { ok: true; latestMandate: Mandate | null }
-  | { ok: false; staleRev: number; latestMandate: Mandate; feedback: string };
-
+export type MandateCompletionGuardResult = { ok: true; latestMandate: Mandate | null } | { ok: false; staleRev: number; latestMandate: Mandate; feedback: string };
 export const PENDING_INPUT_HOLD_PREFIX = "Holding settlement pending user input adjudication";
+export const formatPendingHoldReason = (openInputs: readonly { text: string }[]): string => `${PENDING_INPUT_HOLD_PREFIX}: ${openInputs.map((p) => JSON.stringify(p.text)).join("; ")}`;
 
-export const formatPendingHoldReason = (openInputs: readonly { text: string }[]): string =>
-  `${PENDING_INPUT_HOLD_PREFIX}: ${openInputs.map((p) => JSON.stringify(p.text)).join("; ")}`;
-
-export async function waitForPendingInputAdjudication(
-  store: EnhanceStore,
-  flowId: string | null | undefined,
-  mandateId: string,
-  currentRev: number,
-  signal?: AbortSignal,
-  maxWaitMs = 5_000,
-): Promise<{ settled: boolean; openInputs: Array<{ inputId: string; text: string }> }> {
+export async function waitForPendingInputAdjudication(store: EnhanceStore, flowId: string | null | undefined, mandateId: string, currentRev: number, signal?: AbortSignal, maxWaitMs = 5_000): Promise<{ settled: boolean; openInputs: Array<{ inputId: string; text: string }> }> {
   if (!flowId || store.isClosed()) return { settled: true, openInputs: [] };
   let open = store.listOpenPendingFlowInputs(flowId);
   if (open.length === 0) return { settled: true, openInputs: [] };
   const deadline = Date.now() + maxWaitMs;
-  while (Date.now() < deadline) {
-    if (signal?.aborted || store.isClosed()) break;
+  while (Date.now() < deadline && !signal?.aborted && !store.isClosed()) {
     const latest = store.getMandate(mandateId);
     if (latest && latest.rev > currentRev) return { settled: true, openInputs: [] };
     open = store.listOpenPendingFlowInputs(flowId);
@@ -134,36 +83,101 @@ export async function waitForPendingInputAdjudication(
   return { settled: open.length === 0, openInputs: open.map((p) => ({ inputId: p.inputId, text: p.text })) };
 }
 
-export function evaluateMandateCompletionGuard(
-  store: EnhanceStore,
-  mandateId: string,
-  env: { mandateRev: number } | null | undefined,
-): MandateCompletionGuardResult {
+export function evaluateMandateCompletionGuard(store: EnhanceStore, mandateId: string, env: { mandateRev: number } | null | undefined): MandateCompletionGuardResult {
   const latest = !store.isClosed() ? store.getMandate(mandateId) : null;
   if (!latest || !env || env.mandateRev >= latest.rev) return { ok: true, latestMandate: latest };
   const cons = latest.constraints.length ? `; constraints=[${latest.constraints.join("; ")}]` : "";
   const acc = latest.acceptance.length ? `; acceptance=[${latest.acceptance.join("; ")}]` : "";
-  return {
-    ok: false,
-    staleRev: env.mandateRev,
-    latestMandate: latest,
-    feedback: `Mandate revised while stage was in flight (rev ${env.mandateRev} -> rev ${latest.rev}): goal="${latest.goal}"${cons}${acc}. Preserve still-valid artifacts/evidence and reconcile deliverables & verification against the revised scope.`,
-  };
+  return { ok: false, staleRev: env.mandateRev, latestMandate: latest, feedback: `Mandate revised while stage was in flight (rev ${env.mandateRev} -> rev ${latest.rev}): goal="${latest.goal}"${cons}${acc}. Preserve still-valid artifacts/evidence and reconcile deliverables & verification against the revised scope.` };
+}
+
+const PRESENTATION_STOPWORDS = new Set([
+  "write", "written", "report", "reported", "output", "print", "printed", "publish", "published", "render", "rendered",
+  "display", "show", "format", "formatted", "formatting", "style", "styled", "all", "capitals", "capital", "uppercase",
+  "lowercase", "markdown", "json", "csv", "tsv", "html", "yaml", "xml", "table", "bullet", "bullets", "prefix", "suffix",
+  "header", "title", "pretty", "indent", "usd", "with", "in", "the", "a", "an", "to", "as", "of", "for", "and", "by", "into", "from", "please",
+]);
+const CJK_PRESENTATION_RE = /全大写|全小写|大写|小写|格式|排版|样式|输出|写入|打印|展示|汇报|前缀|后缀|标题|表格|单位|请|把|将|中|的|为|成|以/g;
+
+function extractPurposeKernel(text: string): string[] {
+  const cleaned = text.toLowerCase().replace(CJK_PRESENTATION_RE, " ");
+  const ascii = [...cleaned.matchAll(/[a-z0-9_.-]+/g)].map((m) => m[0]!).filter((w) => !PRESENTATION_STOPWORDS.has(w));
+  const cjk = [...cleaned.matchAll(/[\u4e00-\u9fff]+/g)].flatMap((m) => {
+    const s = m[0]!;
+    return s.length <= 2 ? [s] : Array.from({ length: s.length - 1 }, (_, i) => s.slice(i, i + 2));
+  });
+  return [...new Set([...ascii, ...cjk])].sort();
+}
+
+export function isNodeValidlyReused(state: FlowMachineState, nodeId: string, targetRev: number): boolean {
+  const att = (state.reuseAttestations ?? []).find((a) => a.nodeId === nodeId && a.toRev === targetRev && a.reason.trim().length > 0);
+  if (!att) return false;
+  const ho = state.nodes[nodeId]?.lastHandoff;
+  const shaEntries = Object.entries(att.artifactShas);
+  if (shaEntries.length === 0 && (ho?.externalSources?.length ?? 0) === 0) return false;
+  for (const [rel, expectedSha] of shaEntries) {
+    if (hashFileExactSync(path.resolve(state.cwd, rel))?.sha256 !== expectedSha) return false;
+  }
+  if (att.fromGoal !== undefined && att.toGoal !== undefined) {
+    const fromK = extractPurposeKernel([att.fromGoal, ...(att.fromAcceptance ?? [])].join(" "));
+    const toK = extractPurposeKernel([att.toGoal, ...(att.toAcceptance ?? [])].join(" "));
+    const toSet = new Set(toK), fromSet = new Set(fromK);
+    if (fromK.some((t) => !toSet.has(t))) return false;
+    const added = toK.filter((t) => !fromSet.has(t));
+    if (added.length > 0) {
+      const factBlob = (ho?.verifiedFacts ?? []).map((f) => f.claim.toLowerCase()).join(" ");
+      if (!factBlob || added.some((t) => !factBlob.includes(t))) return false;
+    }
+  }
+  return true;
+}
+
+export function collectStaleMandateRootNodeIds(
+  state: FlowMachineState,
+  targetRev: number,
+  extraStaleNodeId?: string,
+): string[] {
+  const ancMap = computeAncestorMap(state.spec.nodes);
+  const stale = new Set<string>();
+  for (const id of state.nodeOrder) {
+    const rt = state.nodes[id];
+    if (!rt || rt.status === "skipped") continue;
+    if (id === extraStaleNodeId) { stale.add(id); continue; }
+    if (rt.lastHandoff && rt.lastHandoff.mandateRev < targetRev && !isNodeValidlyReused(state, id, targetRev)) stale.add(id);
+  }
+  return [...stale].filter((id) => ![...(ancMap.get(id) ?? [])].some((a) => stale.has(a)));
 }
 
 export function buildStaleMandateNodeEvent(input: {
   state: FlowMachineState; nodeId: string; readOnly: boolean; store: EnhanceStore; mandateId: string; env: HandoffEnvelope;
   onSynced?: (goal: string) => void;
 }): FlowEvent | null {
-  const hasDownstream = input.state.spec.nodes.some((n) => n.dependsOn.includes(input.nodeId) && input.state.nodes[n.id]?.status !== "skipped");
-  if (hasDownstream) return null;
-  const guard = evaluateMandateCompletionGuard(input.store, input.mandateId, input.env);
+  const latest = !input.store.isClosed() ? input.store.getMandate(input.mandateId) : null;
+  if (!latest) return null;
+  const ancs = computeAncestorMap(input.state.spec.nodes).get(input.nodeId) ?? new Set<string>();
+  const staleAncRevs = [...ancs]
+    .filter((id) => Boolean(input.state.nodes[id]?.lastHandoff && input.state.nodes[id]!.lastHandoff!.mandateRev < latest.rev && !isNodeValidlyReused(input.state, id, latest.rev)))
+    .map((id) => input.state.nodes[id]!.lastHandoff!.mandateRev);
+  if (input.env.mandateRev >= latest.rev && staleAncRevs.length === 0) return null;
+  const minStaleRev = Math.min(input.env.mandateRev, ...staleAncRevs);
+  const guard = evaluateMandateCompletionGuard(input.store, input.mandateId, { mandateRev: minStaleRev });
   if (guard.ok) return null;
   input.state.spec = { ...input.state.spec, goal: guard.latestMandate.goal };
   input.onSynced?.(guard.latestMandate.goal);
-  return input.state.repairRound < input.state.maxRepairRounds
-    ? { type: "NODE_REJECTED", nodeId: input.nodeId, handoff: input.env, targetNodeId: input.nodeId, feedback: guard.feedback }
-    : { type: "NODE_BLOCKED", nodeId: input.nodeId, handoff: input.env, reason: guard.feedback };
+  const roots = collectStaleMandateRootNodeIds(
+    input.state, guard.latestMandate.rev, input.env.mandateRev < guard.latestMandate.rev ? input.nodeId : undefined,
+  );
+  const targets = roots.length > 0 ? roots : [input.nodeId];
+  if (input.state.repairRound >= input.state.maxRepairRounds) {
+    return { type: "NODE_BLOCKED", nodeId: input.nodeId, handoff: input.env, reason: guard.feedback };
+  }
+  if ((input.state.reconciledMandateRev ?? 0) < guard.latestMandate.rev) {
+    return {
+      type: "MANDATE_REVISED", mandateRev: guard.latestMandate.rev, goal: guard.latestMandate.goal,
+      targetNodeIds: targets, feedback: guard.feedback, fromNodeId: input.nodeId, handoff: input.env,
+    };
+  }
+  return { type: "NODE_REJECTED", nodeId: input.nodeId, handoff: input.env, targetNodeId: targets[0]!, feedback: guard.feedback };
 }
 
 export function verifyFinalFlowContracts(input: {
@@ -210,17 +224,24 @@ export function verifyFinalFlowContracts(input: {
 
 export function finalizeMandateOrBlockState(
   state: FlowMachineState, store: EnhanceStore, mandateId: string, finalEnvelope: HandoffEnvelope | null,
+  verificationCwd?: string,
 ): FlowMachineState {
   if (state.status !== "completed") return state;
   const guard = evaluateMandateCompletionGuard(store, mandateId, finalEnvelope);
   if (!guard.ok) return { ...state, status: "blocked", reason: guard.feedback };
+  if (guard.latestMandate) {
+    const staleAncs = collectStaleMandateRootNodeIds(state, guard.latestMandate.rev);
+    if (staleAncs.length > 0) {
+      return { ...state, status: "blocked", reason: `Upstream node(s) [${staleAncs.join(", ")}] hold unattested receipts older than Mandate rev ${guard.latestMandate.rev}.` };
+    }
+  }
   const roles = Object.values(state.roleSnapshots ?? {});
   const scopes = state.nodeOrder.map((id) => state.nodes[id]?.lastHandoff?.verificationScope).filter(Boolean);
   const extraAcceptance = state.spec.nodes
     .filter((n) => state.nodes[n.id]?.status !== "skipped")
     .flatMap((n) => (n.brief && typeof n.brief === "object" ? n.brief.acceptance : []));
   const diskErr = verifyFinalFlowContracts({
-    cwd: state.cwd, mandate: guard.latestMandate, initialMandateRev: state.initialMandateRev,
+    cwd: verificationCwd ?? state.cwd, mandate: guard.latestMandate, initialMandateRev: state.initialMandateRev,
     roles, extraCoverage: state.spec.nodes.flatMap((n) => n.expectedCoverage ?? []),
     extraContracts: state.spec.nodes.flatMap((n) => n.evidenceContracts ?? []), extraAcceptance,
     finalEnvelope, scopes: scopes.length > 0 ? scopes : [finalEnvelope?.verificationScope],
@@ -256,7 +277,7 @@ export function renderBoardContextForNode(input: {
   if (all.length === 0) return "";
   const depSet = new Set(nodeSpec.dependsOn);
   const relevant = all.filter((e) => {
-    if (e.kind === "brief") return false;
+    if (e.kind === "brief" || e.speaker === "reuse_attestation") return false;
     if (e.target === nodeSpec.id || (nodeSpec.role && e.target === nodeSpec.role)) return true;
     if (e.nodeId && depSet.has(e.nodeId)) return true;
     return e.kind === "finding" || e.kind === "gate_result" || e.kind === "merge_result" || e.kind === "repair_feedback";

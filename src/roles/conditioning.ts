@@ -1,4 +1,4 @@
-import { canRoleDispatch, isHostToolPermitted, isInternalRole, isRoleReadOnly } from "../core/policy.ts";
+import { canRoleDelegateTo, canRoleDispatch, isHostToolPermitted, isInternalRole, isRoleReadOnly } from "../core/policy.ts";
 import type { EpistemicItem, FlowUserSteer, HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
 
 const DEFAULT_MAX_EPISTEMIC_ITEMS = 50;
@@ -45,14 +45,15 @@ export function formatRuntimeVisionHint(visionCapable: boolean | null | undefine
 
 export interface TrustedPeerRoleGroup { cwd: string; roles: readonly { id: string; name: string; description: string }[]; }
 export interface RenderConditioningBlockInput {
-  role: RoleSpec; mandate?: Mandate | null; epistemicItems?: readonly EpistemicItem[]; upstreamHandoff?: HandoffEnvelope | null;
+  role: RoleSpec; mandate?: Mandate | null; epistemicItems?: readonly EpistemicItem[];
+  upstreamHandoff?: HandoffEnvelope | null; upstreamHandoffs?: readonly HandoffEnvelope[];
   visionCapable?: boolean | null; availableTools?: readonly string[]; userSteers?: readonly FlowUserSteer[];
   availableRoles?: readonly RoleSpec[]; trustedPeerRoles?: readonly TrustedPeerRoleGroup[];
-  activeWorkloads?: readonly string[]; maxEpistemicItems?: number;
+  activeWorkloads?: readonly string[]; downstreamObligations?: readonly string[]; maxEpistemicItems?: number;
 }
 
 export function renderConditioningBlock(input: RenderConditioningBlockInput): string {
-  const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, visionCapable, availableTools, userSteers = [], availableRoles = [], trustedPeerRoles = [], activeWorkloads = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS } = input;
+  const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, upstreamHandoffs, visionCapable, availableTools, userSteers = [], availableRoles = [], trustedPeerRoles = [], activeWorkloads = [], downstreamObligations = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS } = input;
   const permissions = role.permissions, visionHint = formatRuntimeVisionHint(visionCapable, role.id);
   const externalLookupHint = formatExternalLookupHint(role, availableTools);
   const lines = [
@@ -64,7 +65,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     `Exit: require_tool_evidence=${role.exit.requireToolEvidence}`,
     "Research rule: Verify locally when workspace primary sources suffice (skip unnecessary web searches). When external standards/APIs/practices affect a decision and local evidence is missing, stale, or conflicting, read primary sources directly: one clear authoritative rule closes a factual question (stop researching once the authoritative primary text closes the question — avoid secondary specs or speculative detours unless a concrete conflict remains); compare multiple sources only for open design choices or conflicts. Search snippets, HTTP 200 status, or thin/truncated page reads (<1KB or TOC-only) are NOT full-text proof.",
     ...(!canRoleDispatch(role) ? [
-      "Key-premise self-check: Before final handoff, re-read every premise justifying narrowing scope, skipping a feature/format, or rejecting an option; test one concrete counterexample against the primary source. Cite full accessed URL + section in verifiedFacts[].evidenceRef (with impact=\"what changed/kept/pending\"); mark unverified assumptions basis=\"executor_inference\" and disclose in openRisks. In open/unfamiliar domains without a fixed draft, first check proven industry methods and assumptions that risk broad rework; leave aesthetic/business tradeoffs to the user.",
+      "Key-premise self-check: Before final handoff, re-read every premise justifying narrowing scope, skipping a feature/format, or rejecting an option; test one concrete counterexample against the primary source and verify exact entity/pair scope (never extrapolate a constraint written for pair A+B onto C+B, or promise external platform permanence without citing its retention policy). Cite full accessed URL + section in verifiedFacts[].evidenceRef (with impact=\"what changed/kept/pending\"); mark unverified assumptions basis=\"executor_inference\" and disclose in openRisks. When pausing with verdict=\"needs_input\", do NOT overwrite formal target deliverable paths with tentative multi-option notes before the user replies; once the user clarifies, call enhance_mandate(action=\"set\", acceptance=[...], constraints=[...]) if needed to replace any superseded exploratory stage-draft items.",
       "VerificationScope rule: Put ONLY unsatisfied mandate-required acceptance checks or missing prerequisites blocking required checks in verificationScope.unchecked / environmentGaps; put unrequested FYI notes in openRisks. Prompt/spec text is NEVER proof — verify actual measured outputs/files.",
     ] : []),
     ...(!canRoleDispatch(role) && role.id !== "vision" && mandate && mandate.acceptance.length === 0 && !(mandate.stageDraft?.baseRev === mandate.rev && mandate.stageDraft.acceptance.length > 0) ? ['Acceptance-Draft rule: Mandate acceptance is currently empty. Before your first file edit or render, call enhance_mandate(action="set", acceptance=[...], constraints=[...]) once to persist concrete, measurable stage-draft acceptance criteria (file paths, media/spec targets, visual/check gates) without modifying the user goal.'] : []),
@@ -120,6 +121,24 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       "",
       ...bullets("## Multi-Project Active Workloads", activeWorkloads),
     );
+  } else {
+    const consultable = availableRoles
+      .filter((c) => !isInternalRole(c) && !canRoleDispatch(c) && c.id !== role.id && canRoleDelegateTo(role, c).allowed)
+      .sort((a, b) => a.id.localeCompare(b.id));
+    if (consultable.length > 0) {
+      lines.push(
+        "",
+        "## Consultable Specialists (single-turn advisory via enhance_handoff delegateNow=true)",
+        ...consultable.map((c) => `- ${c.id} (${sanitizeConditioningText(c.name)}): ${sanitizeConditioningText(c.description)}`),
+      );
+    }
+    if (downstreamObligations.length > 0) {
+      lines.push(
+        "",
+        "## Downstream Planned Verification (already scheduled in outer Flow — do NOT duplicate unless checking a distinct local gap)",
+        ...downstreamObligations.map((d) => `- ${sanitizeConditioningText(d)}`),
+      );
+    }
   }
 
   lines.push(
@@ -132,6 +151,9 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
   if (mandate) {
     const activeDraft = mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
     lines.push(
+      ...(mandate.rev === 1 && mandate.userPrompt && mandate.userPrompt.trim() !== mandate.goal.trim()
+        ? [`User Request (verbatim — fulfill ALL deliverables & exclusions stated here): ${sanitizeConditioningText(mandate.userPrompt)}`]
+        : []),
       `Goal: ${sanitizeConditioningText(mandate.goal)}`,
       ...bullets("Constraints:", mandate.constraints),
       ...bullets("Acceptance:", mandate.acceptance),
@@ -166,25 +188,31 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     }
   }
 
-  lines.push("", "## Upstream Handoff");
-  if (upstreamHandoff) {
-    lines.push(
-      `fromRole: ${sanitizeConditioningText(upstreamHandoff.fromRole)}`, `verdict: ${upstreamHandoff.verdict}`,
-      `summary: ${sanitizeConditioningText(upstreamHandoff.summary)}`,
-      ...bullets("artifacts:", upstreamHandoff.artifacts.map((a) => `${a.path} [${a.role}] sha256=${a.sha256}`)),
-      ...(upstreamHandoff.deletedFiles?.length ? bullets("deletedFiles:", upstreamHandoff.deletedFiles) : []),
-      ...bullets("upstreamClaimedFacts (evidenceRef existence checked; claim content is self-reported — inspect source before trusting completeness):", upstreamHandoff.verifiedFacts.map((f) => `${f.basis === "executor_inference" ? "[executor_inference] " : ""}${f.claim} (evidence: ${f.evidenceRef}${f.impact ? `; impact: ${f.impact}` : ""})`)),
-      ...(upstreamHandoff.externalSources?.length ? bullets("externalSources (host-observed; re-open URL to audit primary text):", upstreamHandoff.externalSources.map((s) => `${s.url}${s.canonicalUrl ? ` -> ${s.canonicalUrl}` : ""} [${s.kind}, accessed=${s.accessedAt}${s.bodyChars !== undefined ? `, ${s.bodyChars} chars` : ""}${s.thinContent ? ", THIN_CONTENT" : ""}] (call=${s.toolCallId})`)) : []),
-      ...bullets("openRisks:", upstreamHandoff.openRisks),
-      ...(upstreamHandoff.verificationScope ? [
-        ...bullets("verificationScope.checked:", upstreamHandoff.verificationScope.checked),
-        ...(upstreamHandoff.verificationScope.unchecked?.length ? bullets("verificationScope.unchecked:", upstreamHandoff.verificationScope.unchecked) : []),
-        ...(upstreamHandoff.verificationScope.environmentGaps?.length ? bullets("verificationScope.environmentGaps:", upstreamHandoff.verificationScope.environmentGaps) : []),
+  const allUpstreams = upstreamHandoffs && upstreamHandoffs.length > 0
+    ? upstreamHandoffs
+    : (upstreamHandoff ? [upstreamHandoff] : []);
+  lines.push("", allUpstreams.length > 1 ? "## Upstream Handoffs (fan-in branches)" : "## Upstream Handoff");
+  if (allUpstreams.length > 0) {
+    const renderSingleUpstream = (ho: HandoffEnvelope, prefix = ""): string[] => [
+      `${prefix}fromRole: ${sanitizeConditioningText(ho.nodeId ? `${ho.fromRole} (node=${ho.nodeId})` : ho.fromRole)}`,
+      `${prefix}verdict: ${ho.verdict}`,
+      `${prefix}summary: ${sanitizeConditioningText(ho.summary)}`,
+      ...bullets(`${prefix}artifacts:`, ho.artifacts.map((a) => `${a.path} [${a.role}] sha256=${a.sha256}`)),
+      ...(ho.deletedFiles?.length ? bullets(`${prefix}deletedFiles:`, ho.deletedFiles) : []),
+      ...bullets(`${prefix}upstreamClaimedFacts (evidenceRef existence checked; claim content is self-reported — inspect source before trusting completeness):`, ho.verifiedFacts.map((f) => `${f.basis === "executor_inference" ? "[executor_inference] " : ""}${f.claim} (evidence: ${f.evidenceRef}${f.impact ? `; impact: ${f.impact}` : ""})`)),
+      ...(ho.externalSources?.length ? bullets(`${prefix}externalSources (host-observed; re-open URL to audit primary text):`, ho.externalSources.map((s) => `${s.url}${s.canonicalUrl ? ` -> ${s.canonicalUrl}` : ""} [${s.kind}, accessed=${s.accessedAt}${s.bodyChars !== undefined ? `, ${s.bodyChars} chars` : ""}${s.shownLineStart !== undefined && s.shownLineEnd !== undefined ? `, lines=${s.shownLineStart}-${s.shownLineEnd}${s.totalLines ? `/${s.totalLines}` : ""}` : ""}${s.truncated ? ", TRUNCATED" : ""}${s.thinContent ? ", THIN_CONTENT" : ""}] (call=${s.toolCallId})`)) : []),
+      ...bullets(`${prefix}openRisks:`, ho.openRisks),
+      ...(ho.verificationScope ? [
+        ...bullets(`${prefix}verificationScope.checked:`, ho.verificationScope.checked),
+        ...(ho.verificationScope.unchecked?.length ? bullets(`${prefix}verificationScope.unchecked:`, ho.verificationScope.unchecked) : []),
+        ...(ho.verificationScope.environmentGaps?.length ? bullets(`${prefix}verificationScope.environmentGaps:`, ho.verificationScope.environmentGaps) : []),
       ] : []),
-      ...(upstreamHandoff.reworkCategory ? [`reworkCategory: ${upstreamHandoff.reworkCategory}`] : []),
-      ...(upstreamHandoff.questionsForUser?.length ? bullets("questionsForUser:", upstreamHandoff.questionsForUser) : []),
-      `feedbackForUpstream: ${upstreamHandoff.feedbackForUpstream ? sanitizeConditioningText(upstreamHandoff.feedbackForUpstream) : "(none)"}`,
-    );
+      ...(ho.reworkCategory ? [`${prefix}reworkCategory: ${ho.reworkCategory}`] : []),
+      ...(ho.questionsForUser?.length ? bullets(`${prefix}questionsForUser:`, ho.questionsForUser) : []),
+      `${prefix}feedbackForUpstream: ${ho.feedbackForUpstream ? sanitizeConditioningText(ho.feedbackForUpstream) : "(none)"}`,
+    ];
+    if (allUpstreams.length === 1) lines.push(...renderSingleUpstream(allUpstreams[0]!));
+    else allUpstreams.forEach((ho, idx) => lines.push(`### Branch ${idx + 1}: ${sanitizeConditioningText(ho.nodeId ?? ho.fromRole)}`, ...renderSingleUpstream(ho)));
   } else lines.push("(none)");
   const relevantSteers = userSteers.filter((s) => !s.targetRole || s.targetRole === role.id);
   if (relevantSteers.length > 0) {

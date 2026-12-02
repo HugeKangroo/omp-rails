@@ -1,42 +1,26 @@
-import type {
-  FlowCommand,
-  FlowGraphNodeView,
-  FlowGraphSnapshot,
-  FlowMachineState,
-  FlowNodeRuntime,
-  FlowNodeSpec,
-  NodeStatus,
-} from "../core/graph-types.ts";
+import type { FlowCommand, FlowGraphNodeView, FlowGraphSnapshot, FlowMachineState, FlowNodeRuntime, FlowNodeSpec, NodeStatus } from "../core/graph-types.ts";
 import { computeAncestorMap, computeDescendantMap } from "./graph.ts";
 
-export interface MachineTransitionOptions {
-  isRoleReadOnly?: (roleId: string) => boolean;
-}
-
+export interface MachineTransitionOptions { isRoleReadOnly?: (roleId: string) => boolean }
 const HARD_FAILURE_NODE_STATUSES = new Set<NodeStatus>(["failed", "violation", "blocked", "cancelled"]);
 
 export function makeNodeRuntime(node: FlowNodeSpec, waveIndex: number, effectiveWorkspace: "inherit" | "worktree"): FlowNodeRuntime {
   return {
-    nodeId: node.id, status: "pending", waveIndex, effectiveWorkspace, sessionResidency: "none",
-    attempt: 0, repairRound: 0, activeStageId: null, worktreePath: null, commitRef: null,
-    currentModel: null, triedModels: [], lastHandoffId: null, lastHandoff: null,
-    lastGateEvidence: null, lastError: null, lastRepairFeedback: null, questionsForUser: [],
-    startedAt: null, endedAt: null,
+    nodeId: node.id, status: "pending", waveIndex, effectiveWorkspace, sessionResidency: "none", attempt: 0, repairRound: 0,
+    activeStageId: null, worktreePath: null, commitRef: null, currentModel: null, triedModels: [], lastHandoffId: null,
+    lastHandoff: null, lastGateEvidence: null, lastError: null, lastRepairFeedback: null, questionsForUser: [], startedAt: null, endedAt: null,
   };
 }
 
 export function cloneState(state: FlowMachineState): FlowMachineState {
   const nodes: Record<string, FlowNodeRuntime> = {};
-  for (const [id, rt] of Object.entries(state.nodes)) {
-    nodes[id] = { ...rt, triedModels: [...rt.triedModels], questionsForUser: [...rt.questionsForUser] };
-  }
+  for (const [id, rt] of Object.entries(state.nodes)) nodes[id] = { ...rt, triedModels: [...rt.triedModels], questionsForUser: [...rt.questionsForUser] };
   return {
     ...state,
     spec: { ...state.spec, nodes: state.spec.nodes.map((n) => ({ ...n, dependsOn: [...n.dependsOn] })), policies: { ...state.spec.policies } },
-    nodes,
-    nodeOrder: [...state.nodeOrder],
-    waves: state.waves.map((w) => [...w]),
+    nodes, nodeOrder: [...state.nodeOrder], waves: state.waves.map((w) => [...w]),
     ...(state.roleSnapshots ? { roleSnapshots: { ...state.roleSnapshots } } : {}),
+    ...(state.reuseAttestations ? { reuseAttestations: state.reuseAttestations.map((a) => ({ ...a, artifactShas: { ...a.artifactShas } })) } : {}),
   };
 }
 
@@ -44,38 +28,56 @@ export function getUnmetResumeDependencies(state: FlowMachineState, nodeId: stri
   const spec = getNodeSpec(state, nodeId);
   if (!spec || spec.dependsOn.length === 0) return [];
   const deps = spec.dependsOn.map((d) => ({ nodeId: d, status: (state.nodes[d]?.status ?? "failed") as NodeStatus }));
-  if ((spec.join ?? "all") === "any") {
-    return deps.some((d) => d.status === "succeeded") ? [] : deps;
-  }
+  if ((spec.join ?? "all") === "any") return deps.some((d) => d.status === "succeeded") ? [] : deps;
   return deps.filter((d) => d.status !== "succeeded" && d.status !== "skipped");
 }
 
-export const getNodeSpec = (state: FlowMachineState, nodeId: string): FlowNodeSpec | undefined =>
-  state.spec.nodes.find((n) => n.id === nodeId);
+export const getNodeSpec = (state: FlowMachineState, nodeId: string): FlowNodeSpec | undefined => state.spec.nodes.find((n) => n.id === nodeId);
+
+export function computeHumanOptionsSig(spec?: FlowNodeSpec): string {
+  if (spec?.kind !== "human" || !spec.human) return "free";
+  return JSON.stringify({ mode: spec.human.mode ?? "approval", free: Boolean(spec.human.allowFreeText), opts: (spec.human.options ?? []).map((o) => o.trim().toLowerCase()) });
+}
+
+export function normalizeWaitingQuestionKeyText(raw: string): string {
+  const q = raw.trim().toLowerCase();
+  return q.replace(/(?<!\d)\.(?!\d)/g, "").replace(/[\s?!？！。,，:;；'"`()（）[\]【】]+/g, "") || q;
+}
+
+export function areWaitingNodesSingleGroup(state: FlowMachineState, waitingIds: readonly string[]): boolean {
+  if (waitingIds.length <= 1) return true;
+  let sharedKey: string | null = null;
+  for (const id of waitingIds) {
+    const rt = state.nodes[id], spec = getNodeSpec(state, id), sig = computeHumanOptionsSig(spec);
+    const qs = rt?.questionsForUser?.length ? rt.questionsForUser : [rt?.questionPrompt ?? "需要用户确认"];
+    for (const q of qs) {
+      const k = `${normalizeWaitingQuestionKeyText(q)}::${sig}`;
+      if (sharedKey === null) sharedKey = k; else if (sharedKey !== k) return false;
+    }
+  }
+  return sharedKey !== null;
+}
 
 export function buildFlowGraphSnapshot(state: FlowMachineState): FlowGraphSnapshot {
   const specById = new Map(state.spec.nodes.map((n) => [n.id, n]));
   const nodes: FlowGraphNodeView[] = state.nodeOrder.map((id) => {
     const spec = specById.get(id)!, rt = state.nodes[id]!;
+    const humanOptions = spec.kind === "human" && spec.human?.options?.length ? [...spec.human.options] : undefined;
+    const humanOptionsSig = spec.kind === "human" ? computeHumanOptionsSig(spec) : undefined;
     return {
-      nodeId: id, title: spec.title ?? spec.role ?? id, kind: spec.kind,
-      ...(spec.role ? { role: spec.role } : {}), waveIndex: rt.waveIndex, dependsOn: [...spec.dependsOn],
-      status: rt.status, workspace: rt.effectiveWorkspace, worktreePath: rt.worktreePath,
-      ...(spec.writableScope ? { writableScope: [...spec.writableScope] } : {}),
-      sessionResidency: rt.sessionResidency, attempt: rt.attempt, repairRound: rt.repairRound,
-      currentModel: rt.currentModel, triedModels: [...rt.triedModels], activeStageId: rt.activeStageId,
-      ...(spec.parentGroupId ? { parentGroupId: spec.parentGroupId } : {}),
-      ...(rt.questionsForUser.length > 0 ? { questionsForUser: [...rt.questionsForUser] } : {}),
+      nodeId: id, title: spec.title ?? spec.role ?? id, kind: spec.kind, ...(spec.role ? { role: spec.role } : {}),
+      waveIndex: rt.waveIndex, dependsOn: [...spec.dependsOn], status: rt.status, workspace: rt.effectiveWorkspace, worktreePath: rt.worktreePath,
+      ...(spec.writableScope ? { writableScope: [...spec.writableScope] } : {}), sessionResidency: rt.sessionResidency, attempt: rt.attempt,
+      repairRound: rt.repairRound, currentModel: rt.currentModel, triedModels: [...rt.triedModels], activeStageId: rt.activeStageId,
+      ...(spec.parentGroupId ? { parentGroupId: spec.parentGroupId } : {}), ...(rt.questionsForUser.length > 0 ? { questionsForUser: [...rt.questionsForUser] } : {}),
+      ...(humanOptions ? { humanOptions } : {}), ...(humanOptionsSig ? { humanOptionsSig } : {}),
       ...(rt.lastHandoff?.summary ? { summary: rt.lastHandoff.summary } : rt.lastReply ? { summary: rt.lastReply } : rt.lastError ? { summary: rt.lastError } : {}),
     };
   });
-  return {
-    preset: state.spec.preset ?? "custom", waves: state.waves.map((w) => [...w]), nodes,
-    mergedRef: state.mergedRef, ...(state.mergedCommitSha ? { mergedCommitSha: state.mergedCommitSha } : {}),
-  };
+  return { preset: state.spec.preset ?? "custom", waves: state.waves.map((w) => [...w]), nodes, mergedRef: state.mergedRef, ...(state.mergedCommitSha ? { mergedCommitSha: state.mergedCommitSha } : {}) };
 }
 
-function inferNearestWritableAncestor(state: FlowMachineState, fromNodeId: string, isRoleReadOnly?: (roleId: string) => boolean): string | null {
+export function inferNearestWritableAncestor(state: FlowMachineState, fromNodeId: string, isRoleReadOnly?: (roleId: string) => boolean): string | null {
   const ancestors = computeAncestorMap(state.spec.nodes).get(fromNodeId);
   if (!ancestors || ancestors.size === 0) return null;
   const specById = new Map(state.spec.nodes.map((n) => [n.id, n]));
@@ -371,6 +373,49 @@ export function handleRejection(
     rt.lastRepairFeedback = id === targetId ? feedback : null;
   }
   commands.push({ type: "APPEND_BOARD", entry: { nodeId: fromNodeId, kind: "repair_feedback", speaker: fromNodeId, target: targetId, text: `[R${roundLabel}] ${feedback}` } });
+  scheduleReadyNodes(next, commands, nowIso);
+  evaluateFlowSettlement(next, commands, nowIso);
+}
+
+export function handleMandateRevised(
+  next: FlowMachineState,
+  event: Extract<import("../core/graph-types.ts").FlowEvent, { type: "MANDATE_REVISED" }>,
+  commands: FlowCommand[],
+  nowIso: string,
+): void {
+  next.spec = { ...next.spec, goal: event.goal };
+  next.reconciledMandateRev = event.mandateRev;
+  next.repairRound += 1;
+  next.lastRejectionSig = null;
+  if (event.reuseAttestations?.length) {
+    next.reuseAttestations = [
+      ...(next.reuseAttestations ?? []).filter((a) => !event.reuseAttestations!.some((n) => n.nodeId === a.nodeId && n.toRev === a.toRev)),
+      ...event.reuseAttestations,
+    ];
+  }
+  const descMap = computeDescendantMap(next.spec.nodes), dirty = new Set<string>();
+  for (const tId of event.targetNodeIds) {
+    if (!next.nodes[tId] || next.nodes[tId]!.status === "skipped") continue;
+    dirty.add(tId);
+    for (const d of descMap.get(tId) ?? []) if (next.nodes[d] && next.nodes[d]!.status !== "skipped") dirty.add(d);
+  }
+  const disposedSlots = new Set<string>();
+  for (const id of dirty) {
+    const rt = next.nodes[id]!, spec = getNodeSpec(next, id);
+    if (rt.status === "running" && id !== event.fromNodeId) commands.push({ type: "ABORT_NODE", nodeId: id, reason: `Invalidated by Mandate rev ${event.mandateRev}` });
+    if (rt.sessionResidency === "warm" || rt.sessionResidency === "hibernated") {
+      rt.sessionResidency = "disposed";
+      const slot = spec?.sessionGroup ?? id;
+      if (!disposedSlots.has(slot)) { disposedSlots.add(slot); commands.push({ type: "DISPOSE_SESSION", nodeId: slot }); }
+    }
+    const isRootTarget = event.targetNodeIds.includes(id);
+    const keepSelfHo = isRootTarget && (spec?.dependsOn.length ?? 0) === 0 ? (id === event.fromNodeId && event.handoff ? event.handoff : rt.lastHandoff) : null;
+    rt.status = "pending"; rt.activeStageId = null; rt.endedAt = null; rt.lastError = null;
+    rt.repairRound = next.repairRound; rt.lastHandoff = keepSelfHo; rt.lastHandoffId = keepSelfHo?.id ?? null;
+    rt.questionsForUser = []; rt.worktreePath = null;
+    rt.lastRepairFeedback = isRootTarget ? event.feedback : null;
+  }
+  commands.push({ type: "APPEND_BOARD", entry: { kind: "system", speaker: "coordinator", target: "all", text: `[Mandate rev ${event.mandateRev}] Reconciling [${event.targetNodeIds.join(", ")}]: ${event.goal}` } });
   scheduleReadyNodes(next, commands, nowIso);
   evaluateFlowSettlement(next, commands, nowIso);
 }

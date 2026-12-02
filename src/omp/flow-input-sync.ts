@@ -44,16 +44,19 @@ export class FlowInputSyncCoordinator {
   readonly dispatchGuard = new SessionDispatchGuard();
   private readonly syncWaitsBySession = new Map<string, SyncWaitHandle>();
   private readonly userTurnKeyBySession = new Map<string, string>();
+  private readonly userTextBySession = new Map<string, string>();
   private readonly lastInputIdBySession = new Map<string, string>();
   private readonly openInputFlowBySession = new Map<string, { ws: ManagedWorkspace; flowId: string; inputId: string; awaitingNextTurn: boolean }>();
   private readonly remoteWatches = new Map<string, RemoteWatchEntry>();
 
-  setCurrentUserTurn(sessionId: string, turnKey: string): void {
+  setCurrentUserTurn(sessionId: string, turnKey: string, userText?: string): void {
     this.userTurnKeyBySession.set(sessionId, turnKey);
+    if (userText?.trim()) this.userTextBySession.set(sessionId, userText.trim());
     const open = this.openInputFlowBySession.get(sessionId);
     if (open?.awaitingNextTurn) open.awaitingNextTurn = false;
   }
   getCurrentUserTurn(sessionId: string): string | null { return this.userTurnKeyBySession.get(sessionId) ?? null; }
+  getCurrentUserText(sessionId: string): string | null { return this.userTextBySession.get(sessionId) ?? null; }
   getLastInputId(sessionId: string): string | null { return this.lastInputIdBySession.get(sessionId) ?? null; }
   registerSyncWait(handle: SyncWaitHandle): () => void {
     this.syncWaitsBySession.set(handle.sessionId, handle);
@@ -70,6 +73,7 @@ export class FlowInputSyncCoordinator {
     const { originWs, allWorkspaces } = resolveWorkspaces(ctx);
     const sid = originWs.getSessionId(ctx);
     this.lastInputIdBySession.set(sid, incoming.inputId);
+    this.userTextBySession.set(sid, incoming.text);
 
     const activeWait = this.syncWaitsBySession.get(sid);
     const candidates = collectNonTerminalFlowCandidates(allWorkspaces);

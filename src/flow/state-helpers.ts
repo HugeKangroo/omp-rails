@@ -38,7 +38,23 @@ export interface FlowRoomSnapshot {
   currentIndex?: number; repairRound?: number; startedAt: string | null; endedAt: string | null; activeStageId: string | null;
   entries: RoomEntry[]; stages: FlowStageTrace[]; userSteers?: FlowUserSteer[]; graphSnapshot?: FlowGraphSnapshot | null;
   roleSnapshots?: Record<string, RoleSpec>; remoteOwnerPid?: number | null; updatedAt?: string;
-  verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[];
+  verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[]; reusedHandoffIds?: string[];
+}
+
+export function extractReusedHandoffIdsFromMachineJson(machineStateJson: string | null | undefined, targetRev?: number): string[] {
+  if (!machineStateJson) return [];
+  try {
+    const ms = JSON.parse(machineStateJson) as FlowMachineState;
+    const effRev = targetRev ?? ms.reconciledMandateRev;
+    const out = new Set<string>();
+    for (const att of ms.reuseAttestations ?? []) {
+      if (effRev === undefined || att.toRev === effRev) {
+        const hid = ms.nodes?.[att.nodeId]?.lastHandoff?.id;
+        if (hid) out.add(hid);
+      }
+    }
+    return [...out];
+  } catch { return []; }
 }
 
 const MAX_ASSISTANT_TEXT_CHARS = 16_384;
@@ -88,6 +104,10 @@ export function snapshotFromCheckpoint(cp: PersistedFlowCheckpoint, fallbackCwd?
     ...(Array.isArray(snap.inheritedVerificationChecks) && snap.inheritedVerificationChecks.length > 0
       ? { inheritedVerificationChecks: snap.inheritedVerificationChecks.map((c) => ({ ...c })) }
       : {}),
+    ...(() => {
+      const rIds = extractReusedHandoffIdsFromMachineJson(cp.machineStateJson);
+      return rIds.length > 0 ? { reusedHandoffIds: rIds } : (Array.isArray(snap.reusedHandoffIds) && snap.reusedHandoffIds.length > 0 ? { reusedHandoffIds: [...snap.reusedHandoffIds] } : {});
+    })(),
     ...(cp.status === "running" && cp.ownerPid && cp.ownerPid !== process.pid ? { remoteOwnerPid: cp.ownerPid } : {}),
     ...(cp.updatedAt ? { updatedAt: cp.updatedAt } : {}),
   };
@@ -266,52 +286,31 @@ export function markInterruptedStagesAndEntries(
 
 export function cloneFlowRoomSnapshot(src: FlowRoomSnapshot): FlowRoomSnapshot {
   return {
-    ...src,
-    roleChain: [...src.roleChain],
-    entries: src.entries.map((e) => ({ ...e })),
-    stages: src.stages.map((s) => ({
-      ...s,
-      calls: s.calls.map((c) => ({ ...c, touchedPaths: [...c.touchedPaths] })),
-      notes: [...s.notes],
-    })),
+    ...src, roleChain: [...src.roleChain], entries: src.entries.map((e) => ({ ...e })),
+    stages: src.stages.map((s) => ({ ...s, calls: s.calls.map((c) => ({ ...c, touchedPaths: [...c.touchedPaths] })), notes: [...s.notes] })),
     ...(src.userSteers ? { userSteers: src.userSteers.map((u) => ({ ...u })) } : {}),
     ...(src.inheritedVerificationChecks ? { inheritedVerificationChecks: src.inheritedVerificationChecks.map((c) => ({ ...c })) } : {}),
+    ...(src.reusedHandoffIds ? { reusedHandoffIds: [...src.reusedHandoffIds] } : {}),
   };
 }
 
 export function serializeFlowSnapshotJson(snap: FlowRoomSnapshot): string {
   return JSON.stringify({
-    flowId: snap.flowId,
-    mandateId: snap.mandateId,
-    goal: snap.goal,
-    ...(snap.cwd ? { cwd: snap.cwd } : {}),
-    roleChain: snap.roleChain,
-    status: snap.status,
-    currentIndex: snap.currentIndex,
-    repairRound: snap.repairRound,
-    ...(snap.reason ? { reason: snap.reason } : {}),
-    startedAt: snap.startedAt,
-    endedAt: snap.endedAt,
-    activeStageId: snap.activeStageId,
-    entries: snap.entries,
-    stages: snap.stages,
-    userSteers: snap.userSteers,
-    ...(snap.graphSnapshot ? { graphSnapshot: snap.graphSnapshot } : {}),
-    ...(snap.roleSnapshots ? { roleSnapshots: snap.roleSnapshots } : {}),
+    flowId: snap.flowId, mandateId: snap.mandateId, goal: snap.goal, ...(snap.cwd ? { cwd: snap.cwd } : {}),
+    roleChain: snap.roleChain, status: snap.status, currentIndex: snap.currentIndex, repairRound: snap.repairRound,
+    ...(snap.reason ? { reason: snap.reason } : {}), startedAt: snap.startedAt, endedAt: snap.endedAt,
+    activeStageId: snap.activeStageId, entries: snap.entries, stages: snap.stages, userSteers: snap.userSteers,
+    ...(snap.graphSnapshot ? { graphSnapshot: snap.graphSnapshot } : {}), ...(snap.roleSnapshots ? { roleSnapshots: snap.roleSnapshots } : {}),
     ...(snap.verifiedSourceFlowId ? { verifiedSourceFlowId: snap.verifiedSourceFlowId } : {}),
     ...(snap.inheritedVerificationChecks?.length ? { inheritedVerificationChecks: snap.inheritedVerificationChecks } : {}),
+    ...(snap.reusedHandoffIds?.length ? { reusedHandoffIds: snap.reusedHandoffIds } : {}),
   });
 }
 
-export function mapFlowRunStatusToRoomStatus(status: string): FlowRoomStatus {
-  if (status === "completed") return "completed";
-  if (status === "waiting_input") return "waiting_input";
-  if (status === "interrupted") return "interrupted";
-  if (status === "cancelled") return "cancelled";
-  if (status === "violation") return "violation";
-  if (status === "blocked" || status === "rejected_max_rounds" || status === "stagnated") return "blocked";
-  return "failed";
-}
+export const mapFlowRunStatusToRoomStatus = (status: string): FlowRoomStatus =>
+  status === "completed" ? "completed" : status === "waiting_input" ? "waiting_input" : status === "interrupted" ? "interrupted"
+    : status === "cancelled" ? "cancelled" : status === "violation" ? "violation"
+    : (status === "blocked" || status === "rejected_max_rounds" || status === "stagnated") ? "blocked" : "failed";
 
 export function updateJsonGoalField(rawJson: string | null, nextGoal: string, nestedSpec = false): string | null {
   if (!rawJson) return null;
@@ -323,21 +322,12 @@ export function updateJsonGoalField(rawJson: string | null, nextGoal: string, ne
       return spec ? JSON.stringify({ ...parsed, spec: { ...spec, goal: nextGoal } }) : rawJson;
     }
     return JSON.stringify({ ...parsed, goal: nextGoal });
-  } catch {
-    return rawJson;
-  }
+  } catch { return rawJson; }
 }
 
-export function acquireFlowRoomLease(
-  store: EnhanceStore | undefined,
-  flowId: string,
-  leaseMode: FlowLeaseMode,
-  selfStartToken: string | null,
-): { leaseToken: string | null; stateVersion: number } {
+export function acquireFlowRoomLease(store: EnhanceStore | undefined, flowId: string, leaseMode: FlowLeaseMode, selfStartToken: string | null): { leaseToken: string | null; stateVersion: number } {
   if (!store || store.isClosed()) return { leaseToken: null, stateVersion: 0 };
-  const acq = leaseMode === "write_main"
-    ? store.acquireProjectFlowLease(flowId, process.pid, selfStartToken)
-    : store.acquireScopedFlowLease(flowId, leaseMode, process.pid, selfStartToken);
+  const acq = leaseMode === "write_main" ? store.acquireProjectFlowLease(flowId, process.pid, selfStartToken) : store.acquireScopedFlowLease(flowId, leaseMode, process.pid, selfStartToken);
   return { leaseToken: acq.leaseToken, stateVersion: acq.stateVersion };
 }
 

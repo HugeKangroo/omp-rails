@@ -180,7 +180,12 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
 
     async prepareNodeWorktree({ cwd, flowId, nodeId, baseCommitSha }) {
       const { gitRoot, relSubdir } = resolveGitLayout(cwd);
-      const baseRef = baseCommitSha ?? captureOrGetBaseRef(gitRoot, flowId);
+      let defaultBase: string | undefined;
+      if (!baseCommitSha) {
+        const landed = runGit(gitRoot, ["rev-parse", "--verify", `${flowRefPrefix(flowId)}/landed`]);
+        if (landed.ok && landed.stdout) defaultBase = landed.stdout;
+      }
+      const baseRef = baseCommitSha ?? defaultBase ?? captureOrGetBaseRef(gitRoot, flowId);
       const root = worktreeRoot(gitRoot, flowId);
       mkdirSync(root, { recursive: true });
       const wtPath = path.join(root, safeToken(nodeId));

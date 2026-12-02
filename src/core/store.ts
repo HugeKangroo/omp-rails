@@ -79,7 +79,7 @@ export class EnhanceStore {
     }
     const db = new Database(this.dbPath);
     try {
-      db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
+      db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
       db.transaction(() => {
         db.exec(`${SCHEMA_TABLES}\n${BOARD_SCHEMA_TABLE}\n${MANDATE_REVISION_SCHEMA_TABLES}\n${OUTBOX_SCHEMA_TABLE}`);
         migrateColumnsTx(db, [...MIGRATIONS, ...GRAPH_COLUMN_MIGRATIONS]);
@@ -192,20 +192,23 @@ export class EnhanceStore {
   }
 
   addEpistemicItem(input: {
-    mandateId: string; kind: EpistemicKind; statement: string; evidenceRef?: string | null; verificationPlan?: string | null; status?: EpistemicStatus;
+    mandateId: string; mandateRev?: number | null; kind: EpistemicKind; statement: string;
+    evidenceRef?: string | null; verificationPlan?: string | null; status?: EpistemicStatus;
   }): EpistemicItem {
     const evidenceRef = input.evidenceRef?.trim() || null;
     if (input.kind === "fact" && !evidenceRef) throw new Error("Epistemic item of kind 'fact' requires a non-empty evidenceRef.");
+    const db = this.writeConn(true)!;
+    const rev = input.mandateRev ?? ((db.query("SELECT rev FROM mandates WHERE id = ?").get(input.mandateId) as { rev?: number } | null)?.rev ?? 1);
     const item: EpistemicItem = {
-      id: randomUUID(), mandateId: input.mandateId, kind: input.kind, statement: input.statement,
+      id: randomUUID(), mandateId: input.mandateId, mandateRev: rev, kind: input.kind, statement: input.statement,
       evidenceRef, verificationPlan: input.verificationPlan?.trim() || null, status: input.status ?? "open", createdAt: nowIso(),
     };
-    this.writeConn(true)!.query("INSERT INTO epistemic_items (id, mandate_id, kind, statement, evidence_ref, verification_plan, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(item.id, item.mandateId, item.kind, item.statement, item.evidenceRef, item.verificationPlan, item.status, item.createdAt);
+    db.query("INSERT INTO epistemic_items (id, mandate_id, mandate_rev, kind, statement, evidence_ref, verification_plan, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(item.id, item.mandateId, rev, item.kind, item.statement, item.evidenceRef, item.verificationPlan, item.status, item.createdAt);
     return item;
   }
 
-  updateEpistemicStatus(id: string, status: EpistemicStatus, evidenceRef?: string | null): EpistemicItem {
+  updateEpistemicStatus(id: string, status: EpistemicStatus, evidenceRef?: string | null, mandateRev?: number | null): EpistemicItem {
     const db = this.writeConn(false);
     if (!db) throw new Error(`Epistemic item "${id}" not found.`);
     return db.transaction(() => {
@@ -213,8 +216,9 @@ export class EnhanceStore {
       if (!row) throw new Error(`Epistemic item "${id}" not found.`);
       const nextEvidence = evidenceRef === undefined ? row.evidence_ref : evidenceRef?.trim() || null;
       if (row.kind === "fact" && !nextEvidence) throw new Error("Epistemic item of kind 'fact' requires a non-empty evidenceRef.");
-      db.query("UPDATE epistemic_items SET status = ?, evidence_ref = ? WHERE id = ?").run(status, nextEvidence, id);
-      return { ...toEpistemicItem(row), status, evidenceRef: nextEvidence };
+      const nextRev = mandateRev !== undefined ? mandateRev : (row.mandate_rev ?? null);
+      db.query("UPDATE epistemic_items SET status = ?, evidence_ref = ?, mandate_rev = ? WHERE id = ?").run(status, nextEvidence, nextRev, id);
+      return { ...toEpistemicItem(row), status, evidenceRef: nextEvidence, ...(nextRev != null ? { mandateRev: nextRev } : {}) };
     }).immediate();
   }
 
@@ -244,9 +248,9 @@ export class EnhanceStore {
 
   saveHandoff(envelope: HandoffEnvelope): void {
     this.writeConn(true)!.query(
-      "INSERT OR REPLACE INTO handoffs (id, mandate_id, mandate_rev, parent_handoff_id, from_role, to_target, verdict, summary, artifacts, deleted_files, verified_facts, external_sources, verification_evidence, verification_scope, rework_category, consultations, open_risks, questions_for_user, feedback_for_upstream, observed_usage, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO handoffs (id, mandate_id, mandate_rev, parent_handoff_id, from_role, node_id, to_target, verdict, summary, artifacts, deleted_files, verified_facts, external_sources, verification_evidence, verification_scope, rework_category, consultations, open_risks, questions_for_user, feedback_for_upstream, observed_usage, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     ).run(
-      envelope.id, envelope.mandateId, envelope.mandateRev, envelope.parentHandoffId, envelope.fromRole,
+      envelope.id, envelope.mandateId, envelope.mandateRev, envelope.parentHandoffId, envelope.fromRole, envelope.nodeId ?? null,
       envelope.toTarget, envelope.verdict, envelope.summary, JSON.stringify(envelope.artifacts),
       envelope.deletedFiles !== undefined ? JSON.stringify(envelope.deletedFiles) : null, JSON.stringify(envelope.verifiedFacts),
       envelope.externalSources?.length ? JSON.stringify(envelope.externalSources) : null,
@@ -260,7 +264,7 @@ export class EnhanceStore {
   getHandoff(id: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE id = ?").get(id) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }
   getLatestHandoff(mandateId?: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE (? IS NULL OR mandate_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT 1").get(mandateId ?? null, mandateId ?? null) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }
   listHandoffs(mandateId?: string, limit?: number): HandoffEnvelope[] { const db = this.readConn(); return db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE (? IS NULL OR mandate_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT COALESCE(?, -1)").all(mandateId ?? null, mandateId ?? null, limit ?? null) as HandoffRow[]).map(toHandoff) : []; }
-  saveJob(job: BackgroundJob): void { saveJobTx(this.writeConn(true)!, job); }
+  saveJob(job: BackgroundJob): void { const db = this.writeConn(true)!; db.transaction(() => saveJobTx(db, job)).immediate(); }
   reserveBackgroundJob(job: BackgroundJob, ownerStartToken: string | null): { action: "reserved" | "reused"; job: BackgroundJob } {
     const db = this.writeConn(true)!, inputDigest = job.inputDigest ?? computeJobInputDigest(job.command, job.cwd);
     return db.transaction(() => reserveBackgroundJobTx(db, { job, ownerStartToken, inputDigest, ts: nowIso(), persistReserved: (j) => this.saveJob(j) })).immediate();
@@ -416,34 +420,24 @@ export class EnhanceStore {
   }
 
   getFlowCheckpoint(flowId: string): PersistedFlowCheckpoint | null {
-    const db = this.readConn();
-    const row = db && hasTable(db, "flow_runs") ? (db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown> | null) : null;
+    const db = this.readConn(), row = db && hasTable(db, "flow_runs") ? (db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown> | null) : null;
     return row && db ? toFlowCheckpoint(row, listFlowSteersQuery(db, flowId)) : null;
   }
-
   reclaimDeadCheckpoint(flowId: string): PersistedFlowCheckpoint | null {
     const ro = this.readConn();
     if (!ro || !hasTable(ro, "flow_runs")) return null;
     const peek = ro.query("SELECT status, owner_pid, owner_start_token FROM flow_runs WHERE flow_id = ?").get(flowId) as { status: string; owner_pid: number | null; owner_start_token: string | null } | null;
     if (!peek) return null;
-    if (peek.status !== "running" || (peek.owner_pid != null && isProcessAliveWithToken(peek.owner_pid, peek.owner_start_token))) {
-      return this.getFlowCheckpoint(flowId);
-    }
+    if (peek.status !== "running" || (peek.owner_pid != null && isProcessAliveWithToken(peek.owner_pid, peek.owner_start_token))) return this.getFlowCheckpoint(flowId);
     const db = this.writeConn(false);
     return db ? db.transaction(() => runReclaimDeadCheckpointTx(db, flowId, nowIso())).immediate() : this.getFlowCheckpoint(flowId);
   }
-
   getLatestFlowCheckpoint(): PersistedFlowCheckpoint | null {
-    const db = this.readConn();
-    const row = db && hasTable(db, "flow_runs") ? (db.query("SELECT * FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT 1").get() as Record<string, unknown> | null) : null;
+    const db = this.readConn(), row = db && hasTable(db, "flow_runs") ? (db.query("SELECT * FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT 1").get() as Record<string, unknown> | null) : null;
     return row && db ? toFlowCheckpoint(row, listFlowSteersQuery(db, String(row.flow_id))) : null;
   }
-
   listFlowCheckpoints(limit = 50): PersistedFlowCheckpoint[] {
     const db = this.readConn();
-    return db && hasTable(db, "flow_runs")
-      ? (db.query("SELECT * FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?").all(limit > 0 ? limit : -1) as Array<Record<string, unknown>>)
-          .map((r) => toFlowCheckpoint(r, listFlowSteersQuery(db, String(r.flow_id))))
-      : [];
+    return db && hasTable(db, "flow_runs") ? (db.query("SELECT * FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?").all(limit > 0 ? limit : -1) as Array<Record<string, unknown>>).map((r) => toFlowCheckpoint(r, listFlowSteersQuery(db, String(r.flow_id)))) : [];
   }
 }

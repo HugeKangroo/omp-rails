@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { BackgroundJob, JobStatus } from "./types.ts";
@@ -45,33 +45,68 @@ function hashWorkspaceFile(absPath: string): string | null {
   } catch { return null; }
 }
 
-function collectCommandInputFileDigests(command: string, cwd: string): Array<{ path: string; digest: string }> {
+const DEST_LAST_VERBS = new Set(["cp", "mv", "install", "ln"]);
+const MAX_TRACKED_JOB_INPUTS = 512;
+
+function collectCommandInputFileDigests(command: string, cwd: string): { files: Array<{ path: string; digest: string }>; unbounded: boolean } {
   const root = path.resolve(cwd);
-  const rawTokens = command.match(/"[^"]*"|'[^']*'|[^\s;|&]+/g) ?? [];
-  const skipNext = new Set([">", ">>", "1>", "1>>", "2>", "2>>", "&>", "-o", "--output"]);
-  const seen = new Map<string, string>();
-  const scriptFiles: string[] = [];
-  const tryAdd = (raw: string, baseDir = root): string | null => {
-    const clean = raw.replace(/^["']|["']$/g, "").replace(/^[a-zA-Z_][a-zA-Z0-9_]*=/, "");
-    if (!clean || clean.startsWith("-") || clean.includes("://")) return null;
+  const skipNext = new Set([">", ">>", "1>", "1>>", "2>", "2>>", "&>", "-o", "--output", "-t", "--target-directory"]);
+  const seen = new Map<string, string>(), scriptFiles: string[] = [];
+  let unbounded = false;
+  const tryAddSingle = (clean: string, baseDir = root): string | null => {
     const abs = path.resolve(baseDir, clean);
     const rel = path.relative(root, abs).replaceAll(path.sep, "/");
     if (!rel || rel.startsWith("../") || rel === ".." || rel.startsWith(".omp-enhance/")) return null;
     if (seen.has(rel)) return abs;
     const dig = hashWorkspaceFile(abs);
     if (!dig) return null;
+    if (seen.size >= MAX_TRACKED_JOB_INPUTS) { unbounded = true; return abs; }
     seen.set(rel, dig);
     return abs;
   };
-  let skip = false;
-  for (const tok of rawTokens) {
-    if (skip) { skip = false; continue; }
-    if (skipNext.has(tok)) { skip = true; continue; }
-    if (/^(?:1|2|&)?>>?/.test(tok)) continue;
-    const abs = tryAdd(tok);
-    if (abs && SCRIPT_EXT_RE.test(abs)) scriptFiles.push(abs);
+  const tryAdd = (raw: string, baseDir = root): string | null => {
+    const clean = raw.replace(/^["']|["']$/g, "").replace(/^[a-zA-Z_][a-zA-Z0-9_]*=/, "");
+    if (!clean || clean.startsWith("-") || clean.includes("://")) return null;
+    if (/[*?[\]]/.test(clean) && !path.isAbsolute(clean) && !clean.startsWith("..")) {
+      try {
+        const matches = [...new Bun.Glob(clean).scanSync({ cwd: baseDir, onlyFiles: true })].sort();
+        if (matches.length === 0) { seen.set(`glob:${clean}`, "empty"); return null; }
+        let last: string | null = null;
+        for (const m of matches) {
+          last = tryAddSingle(m, baseDir) ?? last;
+          if (unbounded) break;
+        }
+        return last;
+      } catch { return null; }
+    }
+    return tryAddSingle(clean, baseDir);
+  };
+  for (const seg of command.split(/(?:\|\||&&|[;|])/)) {
+    const segTokens = seg.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? [];
+    const filtered: string[] = [];
+    let skip = false, hasTargetDirFlag = false;
+    for (const tok of segTokens) {
+      if (tok === "-t" || tok === "--target-directory" || tok.startsWith("--target-directory=")) hasTargetDirFlag = true;
+      if (skip) { skip = false; continue; }
+      if (skipNext.has(tok)) { skip = true; continue; }
+      if (/^(?:1|2|&)?>>?/.test(tok)) continue;
+      filtered.push(tok);
+    }
+    let verbIdx = filtered.findIndex((t) => !/^[a-zA-Z_][a-zA-Z0-9_]*=/.test(t));
+    if (verbIdx >= 0 && (filtered[verbIdx] === "env" || filtered[verbIdx] === "command" || filtered[verbIdx] === "nohup")) verbIdx += 1;
+    const verb = verbIdx >= 0 ? path.basename(filtered[verbIdx]!.replace(/^["']|["']$/g, "")) : "";
+    let excludeIdx = -1;
+    if (DEST_LAST_VERBS.has(verb) && !hasTargetDirFlag) {
+      const posIndices = filtered.map((t, i) => (i > verbIdx && !t.replace(/^["']|["']$/g, "").startsWith("-") ? i : -1)).filter((i) => i >= 0);
+      if (posIndices.length >= 2) excludeIdx = posIndices.at(-1)!;
+    }
+    for (let i = 0; i < filtered.length; i++) {
+      if (i === excludeIdx) continue;
+      const abs = tryAdd(filtered[i]!);
+      if (abs && SCRIPT_EXT_RE.test(abs)) scriptFiles.push(abs);
+    }
   }
-  for (const sf of scriptFiles.slice(0, 4)) {
+  for (const sf of scriptFiles.slice(0, 16)) {
     try {
       if (statSync(sf).size > 65_536) continue;
       const lines = readFileSync(sf, "utf8").split("\n");
@@ -91,11 +126,12 @@ function collectCommandInputFileDigests(command: string, cwd: string): Array<{ p
       }
     } catch {}
   }
-  return [...seen.entries()].sort(([a], [b]) => a.localeCompare(b)).slice(0, 16).map(([p, digest]) => ({ path: p, digest }));
+  return { files: [...seen.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([p, digest]) => ({ path: p, digest })), unbounded };
 }
 
 export function computeJobInputDigest(command: string, cwd: string): string {
-  const inputFiles = collectCommandInputFileDigests(command, cwd);
+  const { files: inputFiles, unbounded } = collectCommandInputFileDigests(command, cwd);
+  if (unbounded) return `unbounded:${randomUUID()}`;
   return createHash("sha256")
     .update(JSON.stringify({ command: command.trim(), cwd: path.resolve(cwd), ...(inputFiles.length > 0 ? { inputFiles } : {}) }))
     .digest("hex");
@@ -122,6 +158,28 @@ export function isLiveJobReservation(
 }
 
 export function saveJobTx(db: Database, job: BackgroundJob): void {
+  if (job.status === "running" && job.pid > 0) {
+    const committed = db.query(
+      "UPDATE jobs SET pid = ?, pgid = ?, process_start_token = ?, input_digest = COALESCE(?, input_digest), started_at = ? WHERE job_id = ? AND status = 'running' AND (pid = 0 OR pid = ?) AND (? IS NULL OR owner_pid IS NULL OR owner_pid = ?) AND (? IS NULL OR owner_start_token IS NULL OR owner_start_token = ?)",
+    ).run(
+      job.pid, job.pgid, job.processStartToken ?? null, job.inputDigest ?? null, job.startedAt,
+      job.jobId, job.pid, job.ownerPid ?? null, job.ownerPid ?? null, job.ownerStartToken ?? null, job.ownerStartToken ?? null,
+    );
+    if (committed.changes > 0) return;
+    if (db.query("SELECT 1 FROM jobs WHERE job_id = ?").get(job.jobId)) return;
+  }
+  const existing = db.query("SELECT mandate_rev FROM jobs WHERE job_id = ?").get(job.jobId) as Pick<JobRow, "mandate_rev"> | null;
+  const hasRev = hasCol(db, "jobs", "mandate_rev");
+  if (hasRev) {
+    db.query(
+      "INSERT OR REPLACE INTO jobs (job_id, mandate_id, mandate_rev, hypothesis_id, idempotency_key, command, cwd, pid, pgid, owner_pid, owner_start_token, process_start_token, input_digest, log_path, exit_file_path, status, exit_code, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      job.jobId, job.mandateId, job.mandateRev ?? existing?.mandate_rev ?? null, job.hypothesisId, job.idempotencyKey ?? null, job.command, job.cwd,
+      job.pid, job.pgid, job.ownerPid ?? null, job.ownerStartToken ?? null, job.processStartToken ?? null,
+      job.inputDigest ?? null, job.logPath, job.exitFilePath, job.status, job.exitCode, job.startedAt, job.endedAt,
+    );
+    return;
+  }
   db.query(
     "INSERT OR REPLACE INTO jobs (job_id, mandate_id, hypothesis_id, idempotency_key, command, cwd, pid, pgid, owner_pid, owner_start_token, process_start_token, input_digest, log_path, exit_file_path, status, exit_code, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   ).run(
@@ -196,8 +254,13 @@ export function reserveBackgroundJobTx(
       }
       if (existing.status === "running" || existing.status === "completed") {
         const existingDigest = existing.inputDigest || computeJobInputDigest(existing.command, existing.cwd);
-        if (existingDigest === input.inputDigest) {
+        const unbounded = input.inputDigest.startsWith("unbounded:") || existingDigest.startsWith("unbounded:");
+        const sameRev = input.job.mandateRev === undefined || existing.mandateRev === undefined || existing.mandateRev === input.job.mandateRev;
+        if (!unbounded && existingDigest === input.inputDigest && sameRev) {
           return { action: "reused", job: { ...existing, reused: true } };
+        }
+        if (unbounded && existing.status === "completed" && sameRev && existing.command.trim() === input.job.command.trim() && path.resolve(existing.cwd) === path.resolve(input.job.cwd)) {
+          continue;
         }
         throw new JobIdempotencyConflictError({
           idempotencyKey: key,

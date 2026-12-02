@@ -2,10 +2,10 @@ import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { hashFileExactSync, type SnapshotEntry } from "../core/fs.ts";
 import type { TurnTracker } from "../core/policy.ts";
-import { resolveModelSpec } from "../core/settings.ts";
+import { modelSupportsVision, resolveModelSpec } from "../core/settings.ts";
 import type {
   ArtifactRecord, ConsultationLocalChecklist, ConsultationRecord, ConsultationSampleProvenance,
-  HandoffEnvelope, InspectedArtifactRef, ObservedToolCall, SupervisorActiveConsultation,
+  HandoffEnvelope, InspectedArtifactRef, ObservedToolCall, RoleSpec, SupervisorActiveConsultation,
 } from "../core/types.ts";
 import { IMAGE_ARTIFACT_EXT_RE, verifySampleMatchesVideo, VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE } from "../flow/media-check.ts";
 import type { ExecuteRoleStepResult, FlowObserver, RoleSessionPoolLike, RoleStepContext } from "../flow/orchestrator.ts";
@@ -21,9 +21,14 @@ export interface ActiveTurnBindings {
   touchActivity: () => void; activeConsultation: ActiveConsultationState | null; consultations: ConsultationRecord[];
   visionCapable: boolean | null; localChecklist?: { acceptance: string[]; constraints: string[] } | null;
 }
+export interface WarmSessionSyncState {
+  mandateRev: number; goal: string; constraintsKey: string; acceptanceKey: string;
+  stageDraftKey: string; protectedKey: string; epistemicSigs: Map<string, string>; externalSourceKeys: Set<string>;
+}
 export interface WarmSessionHandle {
   key: string; flowId: string; nodeId: string; roleId: string; cwd: string; session: any;
   modelLabel: string; visionCapable: boolean | null; turnRef: { current: ActiveTurnBindings }; disposed: boolean;
+  syncedState?: WarmSessionSyncState;
 }
 
 export function isSupervisorSteerSubscribeEvent(ev: any): boolean {
@@ -140,6 +145,81 @@ export function buildConsultationRecord(input: {
   };
 }
 
+export function formatConsultationResultPayload(input: {
+  envelope: HandoffEnvelope; delegated: ExecuteRoleStepResult; consultation: ConsultationRecord; targetRole: RoleSpec;
+}): Record<string, unknown> {
+  const { envelope, delegated, consultation, targetRole } = input;
+  const ex = targetRole.exit;
+  const exitGatesBypassed = Boolean(ex.requiredArtifacts?.length || ex.requiredChecks?.length || ex.expectedCoverage?.length || ex.evidenceContracts?.length);
+  const workflowGatesBypassed = Boolean(targetRole.workflow) || exitGatesBypassed;
+  const advisoryNotice = workflowGatesBypassed
+    ? `Advisory consultation only: single-turn delegateNow to "${targetRole.id}" bypassed its multi-phase workflow and deterministic gates. Do NOT treat this as formal workflow delivery; run enhance_flow(action="start", roles=["${targetRole.id}"]) for gated delivery.`
+    : "Advisory single-turn consultation only.";
+  return {
+    handoff: envelope,
+    delegated: { ...delegated, consultationOnly: true, workflowGatesBypassed, ...(exitGatesBypassed ? { exitGatesBypassed: true } : {}) },
+    consultation,
+    consultationOnly: true,
+    deliveryScope: "advisory_consultation",
+    workflowGatesBypassed,
+    ...(exitGatesBypassed ? { exitGatesBypassed: true } : {}),
+    advisoryNotice,
+  };
+}
+
+function buildWarmStateSnapshot(stepCtx: RoleStepContext): WarmSessionSyncState {
+  const m = stepCtx.mandate;
+  const draft = m.stageDraft && m.stageDraft.baseRev === m.rev ? JSON.stringify([m.stageDraft.acceptance, m.stageDraft.constraints ?? []]) : "";
+  const epistemicSigs = new Map<string, string>();
+  for (const it of stepCtx.epistemicItems) {
+    epistemicSigs.set(it.id, `${it.status}|${it.statement}|${it.evidenceRef ?? ""}|${it.verificationPlan ?? ""}`);
+  }
+  const externalSourceKeys = new Set<string>();
+  const upstreams = stepCtx.upstreamHandoffs?.length ? stepCtx.upstreamHandoffs : (stepCtx.upstreamHandoff ? [stepCtx.upstreamHandoff] : []);
+  for (const h of upstreams) for (const s of h.externalSources ?? []) externalSourceKeys.add(`${s.url}|${s.toolCallId ?? ""}`);
+  return {
+    mandateRev: m.rev, goal: m.goal, constraintsKey: JSON.stringify(m.constraints), acceptanceKey: JSON.stringify(m.acceptance),
+    stageDraftKey: draft, protectedKey: JSON.stringify(stepCtx.role.permissions.protected ?? []), epistemicSigs, externalSourceKeys,
+  };
+}
+
+export function recordWarmConditioningBaseline(handle: WarmSessionHandle, stepCtx: RoleStepContext): void {
+  handle.syncedState = buildWarmStateSnapshot(stepCtx);
+}
+
+export function syncWarmConditioningDelta(handle: WarmSessionHandle, stepCtx: RoleStepContext): string | null {
+  const next = buildWarmStateSnapshot(stepCtx), prev = handle.syncedState;
+  handle.syncedState = next;
+  if (!prev) return null;
+  const lines: string[] = [];
+  const m = stepCtx.mandate;
+  if (prev.mandateRev !== next.mandateRev || prev.goal !== next.goal || prev.constraintsKey !== next.constraintsKey || prev.acceptanceKey !== next.acceptanceKey) {
+    lines.push(`Mandate updated (rev ${m.rev}): Goal: ${m.goal}`);
+    if (m.constraints.length) lines.push(`Constraints: ${m.constraints.join("; ")}`);
+    if (m.acceptance.length) lines.push(`Acceptance: ${m.acceptance.join("; ")}`);
+  }
+  if (prev.stageDraftKey !== next.stageDraftKey && m.stageDraft && m.stageDraft.baseRev === m.rev) {
+    if (m.stageDraft.acceptance.length) lines.push(`Stage Acceptance Draft: ${m.stageDraft.acceptance.join("; ")}`);
+    if (m.stageDraft.constraints?.length) lines.push(`Stage Constraints Draft: ${m.stageDraft.constraints.join("; ")}`);
+  }
+  if (prev.protectedKey !== next.protectedKey && stepCtx.role.permissions.protected?.length) {
+    lines.push(`Protected paths: ${stepCtx.role.permissions.protected.join(", ")}`);
+  }
+  const changedEpistemic = stepCtx.epistemicItems.filter((it) => prev.epistemicSigs.get(it.id) !== next.epistemicSigs.get(it.id));
+  if (changedEpistemic.length > 0) {
+    lines.push("Epistemic ledger updates:");
+    for (const it of changedEpistemic) {
+      lines.push(`- [${it.id}] (${it.kind}, ${it.status}) ${it.statement}${it.evidenceRef ? ` [evidence: ${it.evidenceRef}]` : ""}${it.verificationPlan ? ` [plan: ${it.verificationPlan}]` : ""}`);
+    }
+  }
+  const upstreams = stepCtx.upstreamHandoffs?.length ? stepCtx.upstreamHandoffs : (stepCtx.upstreamHandoff ? [stepCtx.upstreamHandoff] : []);
+  const newSources = upstreams.flatMap((h) => h.externalSources ?? []).filter((s) => !prev.externalSourceKeys.has(`${s.url}|${s.toolCallId ?? ""}`));
+  if (newSources.length > 0) {
+    lines.push("New upstream external sources:", ...newSources.map((s) => `- [${s.kind}] ${s.url}${s.toolCallId ? ` (call=${s.toolCallId})` : ""}`));
+  }
+  return lines.length > 0 ? ["[Conditioning Sync · Authoritative Delta]", ...lines].join("\n") : null;
+}
+
 export function createForegroundConsultationObserver(cwd: string): {
   observer: FlowObserver; getInspectedPaths: () => string[]; getInspectedFiles: () => InspectedArtifactRef[];
 } {
@@ -179,11 +259,10 @@ export function createConsultationBridge(cur: ActiveTurnBindings, targetRole: st
     allocateStageId: base?.allocateStageId,
     getUserSteers: base?.getUserSteers,
     drainPendingSteers: base?.drainPendingSteers,
-    bindControls: base?.bindControls,
     onProgress: base?.onProgress,
     onMandateSynced: base?.onMandateSynced,
     onStageMandateSynced: base?.onStageMandateSynced,
-    onStageStart: (info) => { markProgress(`stage ${info.role.id} started`); base?.onStageStart?.(info); },
+    onStageStart: (info) => { markProgress(`stage ${info.role.id} started`); base?.onStageStart?.({ ...info, mandateRev: undefined }); },
     onStageModelResolved: (sid, label) => { markProgress(`model ${label}`); base?.onStageModelResolved?.(sid, label); },
     onSessionActivity: (sid, summary) => { markProgress(summary || "streaming", false, true); base?.onSessionActivity?.(sid, summary); },
     onToolStart: (sid, summary) => {
@@ -213,10 +292,8 @@ export function createConsultationBridge(cur: ActiveTurnBindings, targetRole: st
 
 const poolKey = (flowId: string, nodeId: string): string => `${flowId}::${nodeId}`;
 
-export function isRetryableHostError(message: string | null | undefined): boolean {
-  if (!message) return false;
-  return /\b(429|500|502|503|504|529|rate[_ -]?limit|timeout|timed out|overloaded|stream|ECONNRESET|ETIMEDOUT|fetch failed|network)\b/i.test(message);
-}
+export const isRetryableHostError = (message: string | null | undefined): boolean =>
+  Boolean(message && /\b(429|500|502|503|504|529|rate[_ -]?limit|timeout|timed out|overloaded|stream|ECONNRESET|ETIMEDOUT|fetch failed|network)\b/i.test(message));
 
 export function formatResolvedModelLabel(model: unknown, fallback = "default"): string {
   if (!model || typeof model !== "object") return fallback;
@@ -226,19 +303,17 @@ export function formatResolvedModelLabel(model: unknown, fallback = "default"): 
 
 export class FlowSessionPool implements RoleSessionPoolLike {
   private readonly handles = new Map<string, WarmSessionHandle>();
-
   constructor(private readonly pi?: any, private readonly hostCtx?: any) {}
 
   hasWarm(flowId: string, nodeId: string): boolean {
     const h = this.handles.get(poolKey(flowId, nodeId));
     return Boolean(h && !h.disposed);
   }
-
-  getWarm(flowId: string, nodeId: string): WarmSessionHandle | null {
+  getWarm(flowId: string, nodeId: string, expectedCwd?: string): WarmSessionHandle | null {
     const h = this.handles.get(poolKey(flowId, nodeId));
-    return h && !h.disposed ? h : null;
+    if (!h || h.disposed || (expectedCwd && path.resolve(h.cwd) !== path.resolve(expectedCwd))) return null;
+    return h;
   }
-
   putWarm(handle: WarmSessionHandle): void {
     const existing = this.handles.get(handle.key);
     if (existing && existing !== handle && !existing.disposed) {
@@ -247,94 +322,46 @@ export class FlowSessionPool implements RoleSessionPoolLike {
     }
     this.handles.set(handle.key, handle);
   }
-
-  async switchModelInPlace(
-    flowId: string,
-    nodeId: string,
-    nextModelSpec: string,
-  ): Promise<{ switched: boolean; modelLabel?: string; reason?: string }> {
+  async switchModelInPlace(flowId: string, nodeId: string, nextModelSpec: string): Promise<{ switched: boolean; modelLabel?: string; reason?: string }> {
     const handle = this.getWarm(flowId, nodeId);
     if (!handle) return { switched: false, reason: `No warm session found for node "${nodeId}".` };
-    const hasRegistry = Boolean(this.hostCtx?.modelRegistry || this.pi?.modelRegistry);
-    const resolved = hasRegistry ? resolveModelSpec(nextModelSpec, this.hostCtx, this.pi) : nextModelSpec;
+    const resolved = Boolean(this.hostCtx?.modelRegistry || this.pi?.modelRegistry) ? resolveModelSpec(nextModelSpec, this.hostCtx, this.pi) : nextModelSpec;
     if (!resolved) return { switched: false, reason: `Could not resolve fallback model "${nextModelSpec}".` };
     try { await handle.session.abort?.(); } catch {}
-    if (typeof handle.session?.setModel !== "function") {
-      return { switched: false, reason: "Child session does not support in-place setModel()." };
-    }
+    if (typeof handle.session?.setModel !== "function") return { switched: false, reason: "Child session does not support in-place setModel()." };
     try {
       await handle.session.setModel(resolved);
       handle.modelLabel = typeof resolved === "string" ? resolved : formatResolvedModelLabel(resolved, nextModelSpec);
+      if (typeof resolved !== "string") handle.visionCapable = modelSupportsVision(resolved);
       return { switched: true, modelLabel: handle.modelLabel };
-    } catch (err) {
-      return { switched: false, reason: err instanceof Error ? err.message : String(err) };
-    }
+    } catch (err) { return { switched: false, reason: err instanceof Error ? err.message : String(err) }; }
   }
-
   async disposeNode(flowId: string, nodeId: string): Promise<void> {
-    const key = poolKey(flowId, nodeId);
-    const h = this.handles.get(key);
+    const key = poolKey(flowId, nodeId), h = this.handles.get(key);
     if (!h) return;
     this.handles.delete(key);
     if (h.disposed) return;
     h.disposed = true;
     try { await h.session?.dispose?.(); } catch {}
   }
-
   async disposeFlow(flowId: string): Promise<void> {
-    const prefix = `${flowId}::`;
-    const toDispose: WarmSessionHandle[] = [];
-    for (const [k, h] of this.handles) {
-      if (k.startsWith(prefix)) {
-        this.handles.delete(k);
-        toDispose.push(h);
-      }
-    }
-    await Promise.allSettled(
-      toDispose.map(async (h) => {
-        if (h.disposed) return;
-        h.disposed = true;
-        try { await h.session?.dispose?.(); } catch {}
-      }),
-    );
+    const prefix = `${flowId}::`, toDispose: WarmSessionHandle[] = [];
+    for (const [k, h] of this.handles) if (k.startsWith(prefix)) { this.handles.delete(k); toDispose.push(h); }
+    await Promise.allSettled(toDispose.map(async (h) => { if (!h.disposed) { h.disposed = true; try { await h.session?.dispose?.(); } catch {} } }));
   }
 }
 
-export interface StallWatchdogHandle {
-  touch(): void;
-  wasStalled(): { idleSec: number } | null;
-  stop(): void;
-}
+export interface StallWatchdogHandle { touch(): void; wasStalled(): { idleSec: number } | null; stop(): void }
 
-export function startStallWatchdog(input: {
-  timeoutMs?: number;
-  onStall: (idleSec: number) => void;
-}): StallWatchdogHandle {
+export function startStallWatchdog(input: { timeoutMs?: number; onStall: (idleSec: number) => void }): StallWatchdogHandle {
   const timeoutMs = input.timeoutMs ?? 0;
-  let lastActivityMs = Date.now();
-  let stalledInfo: { idleSec: number } | null = null;
-  let stopped = false;
-
-  if (timeoutMs <= 0) {
-    return { touch: () => { lastActivityMs = Date.now(); }, wasStalled: () => null, stop: () => { stopped = true; } };
-  }
-
-  const checkEveryMs = Math.max(25, Math.min(2_000, Math.floor(timeoutMs / 4)));
+  let lastActivityMs = Date.now(), stalledInfo: { idleSec: number } | null = null, stopped = false;
+  if (timeoutMs <= 0) return { touch: () => { lastActivityMs = Date.now(); }, wasStalled: () => null, stop: () => { stopped = true; } };
   const timer = setInterval(() => {
     if (stopped || stalledInfo) return;
     const elapsedMs = Date.now() - lastActivityMs;
-    if (elapsedMs >= timeoutMs) {
-      stalledInfo = { idleSec: Math.max(1, Math.round(elapsedMs / 1000)) };
-      stopped = true;
-      clearInterval(timer);
-      input.onStall(stalledInfo.idleSec);
-    }
-  }, checkEveryMs);
+    if (elapsedMs >= timeoutMs) { stalledInfo = { idleSec: Math.max(1, Math.round(elapsedMs / 1000)) }; stopped = true; clearInterval(timer); input.onStall(stalledInfo.idleSec); }
+  }, Math.max(25, Math.min(2_000, Math.floor(timeoutMs / 4))));
   timer.unref?.();
-
-  return {
-    touch() { if (!stopped) lastActivityMs = Date.now(); },
-    wasStalled() { return stalledInfo; },
-    stop() { stopped = true; clearInterval(timer); },
-  };
+  return { touch() { if (!stopped) lastActivityMs = Date.now(); }, wasStalled() { return stalledInfo; }, stop() { stopped = true; clearInterval(timer); } };
 }

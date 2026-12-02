@@ -1,27 +1,21 @@
 import { captureProcessStartToken, isProcessAliveWithToken, LeaseLostError, type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed } from "../core/store.ts";
-import type {
-  FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult, FlowStageTrace,
-  FlowUserSteer, RoleSpec, RoomEntry, VerificationCheckItem,
-} from "../core/types.ts";
+import type { FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult, FlowStageTrace, FlowUserSteer, RoleSpec, RoomEntry, VerificationCheckItem } from "../core/types.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
 import {
-  acquireFlowRoomLease, applyStageEndToRoom, buildPersistedFlowCheckpoint, cloneFlowRoomSnapshot, computeMaxIdSeq,
-  drainPendingFlowSteers, isCheckpointResumable, mapFlowRunStatusToRoomStatus, markInterruptedStagesAndEntries,
-  parseDirectedSteer, recoverInterruptedMachineJson, snapshotFromCheckpoint, syncSteerRecord, updateJsonGoalField,
-  type ActiveStageControls, type FlowObserver, type FlowRoomSnapshot, type StageTurnSummaryLike,
+  acquireFlowRoomLease, applyStageEndToRoom, buildPersistedFlowCheckpoint, cloneFlowRoomSnapshot, computeMaxIdSeq, drainPendingFlowSteers,
+  extractReusedHandoffIdsFromMachineJson, isCheckpointResumable, mapFlowRunStatusToRoomStatus, markInterruptedStagesAndEntries, parseDirectedSteer, recoverInterruptedMachineJson,
+  snapshotFromCheckpoint, syncSteerRecord, updateJsonGoalField, type ActiveStageControls, type FlowObserver, type FlowRoomSnapshot, type StageTurnSummaryLike,
 } from "./state-helpers.ts";
 
 export { isCheckpointResumable, parseDirectedSteer, snapshotFromCheckpoint };
-export type { ActiveStageControls, FlowObserver, FlowRoomSnapshot, StageTurnSummaryLike };
-export type { FlowRoomStatus } from "../core/types.ts";
+export type { ActiveStageControls, FlowObserver, FlowRoomSnapshot, StageTurnSummaryLike, FlowRoomStatus };
 export interface FlowRoomUiAdapter {
   mountWidget?: (room: FlowRoomManager, ctx?: any) => void; clearWidget?: (ctx?: any) => void;
   sendSummaryCard?: (snapshot: FlowRoomSnapshot, summary: string, ctx?: any) => void; requestRender?: () => void;
 }
 
 export class FlowRoomManager {
-  private flowId: string | null = null;
-  private mandateId = ""; private goal = ""; private roleChain: string[] = [];
+  private flowId: string | null = null; private mandateId = ""; private goal = ""; private roleChain: string[] = [];
   private status: FlowRoomStatus = "idle"; private currentIndex = 0; private repairRound = 0;
   private lastHandoffId: string | null = null; private maxRepairRounds = 2; private nextStageSeq = 0;
   private lastRejectionSig: string | null = null; private userSteers: FlowUserSteer[] = [];
@@ -30,28 +24,26 @@ export class FlowRoomManager {
   private roleSnapshots: Record<string, RoleSpec> | null = null; private verifiedSourceFlowId: string | undefined; private inheritedVerificationChecks: VerificationCheckItem[] | undefined;
   private reason: string | undefined; private startedAt: string | null = null; private endedAt: string | null = null;
   private activeStageId: string | null = null; private entries: RoomEntry[] = []; private stages: FlowStageTrace[] = [];
-  private controlStack: Array<{ stageId: string; controls: ActiveStageControls }> = [];
-  private flowAbortController: AbortController | null = null;
+  private controlStack: Array<{ stageId: string; controls: ActiveStageControls }> = []; private flowAbortController: AbortController | null = null;
   private leaseToken: string | null = null; private stateVersion = 0; private originSessionId: string | null = null; private activeStageMandateRev = 0;
   private steerPollTimer: ReturnType<typeof setInterval> | null = null; private drainingSteers = false;
   private cancelled = false; private pauseRequestedReason: string | null = null; private disposed = false; private seq = 0; private cwd: string | undefined;
-  private readonly selfStartToken = captureProcessStartToken(process.pid);
-  private readonly listeners = new Set<() => void>();
+  private readonly selfStartToken = captureProcessStartToken(process.pid); private readonly listeners = new Set<() => void>();
 
-  constructor(private readonly ui?: FlowRoomUiAdapter, private readonly store?: EnhanceStore, cwd?: string) {
-    this.cwd = cwd; this.hydrateFromStore();
-  }
+  constructor(private readonly ui?: FlowRoomUiAdapter, private readonly store?: EnhanceStore, cwd?: string) { this.cwd = cwd; this.hydrateFromStore(); }
 
   setGraphState(state: FlowMachineState, opts?: { strictPersist?: boolean }): number {
-    const prev = [this.graphSnapshot, this.graphSpecJson, this.machineStateJson, this.repairRound, this.lastHandoffId, this.lastRejectionSig, this.nextStageSeq, this.roleSnapshots] as const;
+    const prev = [this.graphSnapshot, this.graphSpecJson, this.machineStateJson, this.currentIndex, this.repairRound, this.lastHandoffId, this.lastRejectionSig, this.nextStageSeq, this.roleSnapshots] as const;
     this.graphSnapshot = buildFlowGraphSnapshot(state); this.graphSpecJson = JSON.stringify(state.spec);
     this.machineStateJson = JSON.stringify(state); this.repairRound = state.repairRound;
+    const remIdx = state.nodeOrder.findIndex((id) => state.nodes[id]?.status !== "succeeded" && state.nodes[id]?.status !== "skipped");
+    this.currentIndex = remIdx >= 0 ? remIdx : state.nodeOrder.length;
     this.lastHandoffId = state.lastHandoffId; this.lastRejectionSig = state.lastRejectionSig;
     this.nextStageSeq = Math.max(this.nextStageSeq, state.nextStageSeq);
     if (state.roleSnapshots) this.roleSnapshots = { ...state.roleSnapshots };
     try { this.persist({ throwOnError: opts?.strictPersist }); }
     catch (err) {
-      [this.graphSnapshot, this.graphSpecJson, this.machineStateJson, this.repairRound, this.lastHandoffId, this.lastRejectionSig, this.nextStageSeq, this.roleSnapshots] = prev;
+      [this.graphSnapshot, this.graphSpecJson, this.machineStateJson, this.currentIndex, this.repairRound, this.lastHandoffId, this.lastRejectionSig, this.nextStageSeq, this.roleSnapshots] = prev;
       throw err;
     }
     this.notify(); return this.stateVersion;
@@ -60,6 +52,13 @@ export class FlowRoomManager {
     if (!this.machineStateJson) return null;
     try { return JSON.parse(this.machineStateJson) as FlowMachineState; } catch { return null; }
   }
+  recordReuseAttestations(attestations: readonly import("../core/graph-types.ts").MandateReuseAttestation[]): void {
+    const st = this.getPersistedMachineState();
+    if (!st || attestations.length === 0) return;
+    st.reuseAttestations = [...(st.reuseAttestations ?? []).filter((a) => !attestations.some((n) => n.nodeId === a.nodeId && n.toRev === a.toRev)), ...attestations];
+    this.machineStateJson = JSON.stringify(st);
+    if (this.hasActiveLeaseOwnership()) this.persist();
+  }
   isRunning(): boolean { return this.status === "running"; }
   getUserSteers(): readonly FlowUserSteer[] { return this.userSteers; }
   getAbortSignal(): AbortSignal | undefined { return this.flowAbortController?.signal; }
@@ -67,17 +66,12 @@ export class FlowRoomManager {
     if (this.status !== "running" || !this.flowId) return false;
     if (!this.store || this.store.isClosed()) return true;
     if (!this.leaseToken) return false;
-    try {
-      const live = this.store.getProjectFlowLease(this.flowId);
-      return Boolean(live && live.flowId === this.flowId && live.leaseToken === this.leaseToken);
-    } catch { return false; }
+    try { const live = this.store.getProjectFlowLease(this.flowId); return Boolean(live && live.flowId === this.flowId && live.leaseToken === this.leaseToken); }
+    catch { return false; }
   }
   isResumable(): boolean {
-    return Boolean(
-      this.flowId && this.mandateId && this.roleChain.length > 0 &&
-      (this.graphSnapshot !== null || this.currentIndex < this.roleChain.length) &&
-      (this.status === "waiting_input" || this.status === "interrupted" || this.status === "failed" || this.status === "cancelled"),
-    );
+    return Boolean(this.flowId && this.mandateId && this.roleChain.length > 0 && (this.graphSnapshot !== null || this.currentIndex < this.roleChain.length) &&
+      (this.status === "waiting_input" || this.status === "interrupted" || this.status === "failed" || this.status === "cancelled"));
   }
 
   subscribe(fn: () => void): () => void { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; }
@@ -85,10 +79,7 @@ export class FlowRoomManager {
   private startSteerPoll(): void {
     this.stopSteerPoll();
     if (!this.store || this.store.isClosed() || this.status !== "running") return;
-    this.steerPollTimer = setInterval(() => {
-      if (this.status !== "running") { this.stopSteerPoll(); return; }
-      void this.drainPendingSteersInternal({ phase: "mid_stage" });
-    }, 150);
+    this.steerPollTimer = setInterval(() => { if (this.status !== "running") { this.stopSteerPoll(); return; } void this.drainPendingSteersInternal({ phase: "mid_stage" }); }, 150);
     this.steerPollTimer.unref?.();
   }
   private stopSteerPoll(): void { if (this.steerPollTimer !== null) { clearInterval(this.steerPollTimer); this.steerPollTimer = null; } }
@@ -179,6 +170,7 @@ export class FlowRoomManager {
       ...(this.roleSnapshots ? { roleSnapshots: this.roleSnapshots } : {}),
       ...(this.verifiedSourceFlowId ? { verifiedSourceFlowId: this.verifiedSourceFlowId } : {}),
       ...(this.inheritedVerificationChecks?.length ? { inheritedVerificationChecks: this.inheritedVerificationChecks } : {}),
+      ...(() => { const rIds = extractReusedHandoffIdsFromMachineJson(this.machineStateJson); return rIds.length > 0 ? { reusedHandoffIds: rIds } : {}; })(),
     };
   }
 

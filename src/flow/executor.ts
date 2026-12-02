@@ -1,21 +1,23 @@
 import { randomUUID } from "node:crypto";
 import type {
-  FlowCommand, FlowEvent, FlowGraphPatch, FlowGraphSpec, FlowMachineState, GraphValidationResult,
+  FlowCommand, FlowEvent, FlowGraphPatch, FlowGraphSpec, FlowMachineState, GraphValidationResult, MandateReuseAttestation,
 } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveNodeEffectiveRole } from "../core/scope.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { FlowRunResult, FlowStepResult, FlowUserSteer, HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
 import {
-  appendBoardEntrySafe, applyMandateMachineChecksToRole, buildStaleMandateNodeEvent, finalizeMandateOrBlockState,
-  formatPendingHoldReason, renderBoardContextForNode, resolveGraphContractTargetNodeId, resolveLiveNodeBrief,
-  waitForPendingInputAdjudication,
+  appendBoardEntrySafe, applyMandateMachineChecksToRole, buildStaleMandateNodeEvent, collectStaleMandateRootNodeIds,
+  finalizeMandateOrBlockState, formatPendingHoldReason, renderBoardContextForNode, resolveGraphContractTargetNodeId,
+  resolveLiveNodeBrief, waitForPendingInputAdjudication,
 } from "./board.ts";
 import {
-  applyLivePatchOnState, resolveUpstreamHandoff, runDeterministicGate, snapshotReferencedRoles,
+  applyLivePatchOnState, computeConcurrentPeerWritableGlobs, computeDownstreamObligations, resolveUpstreamHandoff,
+  resolveUpstreamHandoffs, runDeterministicGate, snapshotReferencedRoles,
   type LivePatchHandler, type LivePatchResult, type WorktreeManagerLike,
 } from "./executor-gate.ts";
 import { createInitialFlowState, isFlowTerminal, transitionFlow } from "./machine.ts";
+import { inferNearestWritableAncestor } from "./machine-helpers.ts";
 import { executeRoleStep, type RoleSessionPoolLike, type RoleSessionRunner, type RoleSupervisorConfig } from "./orchestrator.ts";
 import type { FlowObserver } from "./state.ts";
 import { migrateLegacySubStateMachine } from "./workflow.ts";
@@ -31,7 +33,9 @@ export interface ExecuteFlowGraphInput {
   observer?: FlowObserver; supervisor?: RoleSupervisorConfig; signal?: AbortSignal;
   sessionPool?: RoleSessionPoolLike; worktreeManager?: WorktreeManagerLike;
   onStateChange?: (state: FlowMachineState, opts?: { strictPersist?: boolean }) => number | void;
+  getReuseAttestations?: () => readonly MandateReuseAttestation[] | undefined;
   registerLivePatchHandler?: (handler: LivePatchHandler | null) => void;
+  propagateRunnerException?: boolean;
 }
 
 const nowIso = (): string => new Date().toISOString();
@@ -59,12 +63,23 @@ export async function executeFlowGraph(
     if (eff.goal !== state.spec.goal) { state.spec = { ...state.spec, goal: eff.goal }; input.observer?.onMandateSynced?.(eff.goal); }
     return eff;
   };
+  const syncLiveReuseAttestations = (): void => {
+    const fromBoard = !input.store.isClosed() ? input.store.listFlowBoardEvents(input.flowId).filter((e) => e.speaker === "reuse_attestation").flatMap((e) => { try { return JSON.parse(e.text) as MandateReuseAttestation[]; } catch { return []; } }) : [];
+    const live = [...fromBoard, ...(input.getReuseAttestations?.() ?? [])];
+    if (!live.length) return;
+    state.reuseAttestations = [...(state.reuseAttestations ?? []).filter((a) => !live.some((n) => n.nodeId === a.nodeId && n.toRev === a.toRev)), ...live];
+  };
+  if (input.signal?.aborted || input.observer?.isCancelled?.()) {
+    state = { ...state, status: "cancelled", reason: "Cancelled by user.", endedAt: nowIso() };
+    return { status: "cancelled", cwd: input.cwd, steps: [], finalEnvelope: input.initialHandoff ?? null, reason: "Cancelled by user.", finalState: state };
+  }
 
   const queue: FlowEvent[] = [];
   const inFlight = new Map<string, Promise<void>>();
   const nodeAborts = new Map<string, AbortController>();
   const steps: FlowStepResult[] = [];
   let wakeResolve: (() => void) | null = null;
+  let uncaughtRunnerError: unknown;
 
   const pushEvent = (ev: FlowEvent): void => {
     queue.push(ev);
@@ -81,6 +96,7 @@ export async function executeFlowGraph(
     const isInternalAbort = () => ac.signal.aborted && !input.signal?.aborted && !input.observer?.isCancelled?.();
     const p: Promise<void> = fn(effSignal, isInternalAbort).catch((err) => {
       if (isInternalAbort()) return;
+      if (input.propagateRunnerException) { uncaughtRunnerError = err; pushEvent({ type: "FLOW_CANCEL", reason: "Runner exception" }); return; }
       const msg = err instanceof Error ? err.message : String(err);
       pushEvent({ type: "NODE_HOST_ERROR", nodeId, error: msg, retryable: false });
     }).finally(() => {
@@ -109,6 +125,9 @@ export async function executeFlowGraph(
     }
     const effCwd = cmd.worktreePath ?? input.cwd;
     const upstreamHandoff = resolveUpstreamHandoff(state, spec, input.initialHandoff ?? null);
+    const upstreamHandoffs = resolveUpstreamHandoffs(state, spec, input.initialHandoff ?? null);
+    const concurrentPeerWritableGlobs = !cmd.worktreePath ? computeConcurrentPeerWritableGlobs(state, spec, roleOf) : [];
+    const downstreamObligations = computeDownstreamObligations(state, spec.id);
     const narrowed = resolveNodeEffectiveRole(baseRole, spec);
     if (!narrowed.ok) {
       pushEvent({ type: "NODE_VIOLATION", nodeId: cmd.nodeId, violations: spec.writableScope ?? [], reason: narrowed.reason });
@@ -116,30 +135,31 @@ export async function executeFlowGraph(
     }
     const currentMandate = resolveLiveMandate();
     const contractTargetId = resolveGraphContractTargetNodeId(state.spec.nodes, roleOf);
+    const writableSinks = state.spec.nodes.filter((n) => n.kind === "role" && n.role && !isRo(n.role) && !state.spec.nodes.some((d) => d.dependsOn.includes(n.id) && state.nodes[d.id]?.status !== "skipped"));
+    const isFinalContractStage = writableSinks.length > 1 ? spec.id === contractTargetId : (spec.id === contractTargetId || !state.spec.nodes.some((n) => n.dependsOn.includes(spec.id)));
     const checkedRole = applyMandateMachineChecksToRole(narrowed.role, currentMandate, { isContractTarget: spec.id === contractTargetId, initialMandateRev });
     const effRole = spec.isWorkflowPhase ? { ...checkedRole, id: `${baseRole.id}__${spec.id.split("__").slice(1).join("__") || spec.id}` } : checkedRole;
     const boardContext = renderBoardContextForNode({ store: input.store, flowId: input.flowId, nodeSpec: spec });
     const nodeBrief = resolveLiveNodeBrief(spec.brief, currentMandate, initialMandateRev, initialGoal);
     const nodeAcceptance = spec.brief && typeof spec.brief === "object" && currentMandate.rev <= initialMandateRev ? spec.brief.acceptance : undefined;
     const toTarget = state.spec.nodes.find((n) => n.dependsOn.includes(spec.id))?.id ?? "user";
+    const effRepairTarget = spec.repairTargetNodeId ?? inferNearestWritableAncestor(state, spec.id, isRo) ?? "user";
     const keepWarm = Boolean(state.spec.policies.enableSessionReuse && spec.sessionMode !== "fresh");
     const sessionSlotId = cmd.sessionGroup ?? spec.sessionGroup ?? cmd.nodeId;
-    const reuseSharedWarm = Boolean(
-      cmd.reuseSession || (spec.sessionGroup && keepWarm && input.sessionPool?.hasWarm(input.flowId, sessionSlotId)),
-    );
+    const reuseSharedWarm = Boolean(cmd.reuseSession || (spec.sessionGroup && keepWarm && input.sessionPool?.hasWarm(input.flowId, sessionSlotId)));
 
     const runStepInCwd = async (stepCwd: string) => executeRoleStep({
-      cwd: stepCwd, store: input.store, role: effRole, mandate: currentMandate, upstreamHandoff, userSteers: input.userSteers, toTarget,
-      repairTargetRoleId: spec.repairTargetNodeId ?? "user", flowId: input.flowId, nodeId: cmd.nodeId, sessionSlotId,
-      isFinalContractStage: spec.id === contractTargetId || toTarget === "user",
+      cwd: stepCwd, store: input.store, role: effRole, mandate: currentMandate, upstreamHandoff, upstreamHandoffs,
+      userSteers: input.userSteers, toTarget, repairTargetRoleId: effRepairTarget, flowId: input.flowId, nodeId: cmd.nodeId, sessionSlotId,
+      isFinalContractStage, availableRoles: [...input.roles.values()],
+      ...(concurrentPeerWritableGlobs.length ? { concurrentPeerWritableGlobs } : {}),
+      ...(downstreamObligations.length ? { downstreamObligations } : {}),
       runner: input.runner, stageId: cmd.stageId, round: cmd.repairRound, observer: input.observer, supervisor: input.supervisor,
       signal: nodeSignal, reuseSession: reuseSharedWarm, keepSessionWarm: keepWarm,
-      ...(cmd.modelOverride ? { modelOverride: cmd.modelOverride } : {}),
-      ...(cmd.repairFeedback ? { repairFeedback: cmd.repairFeedback } : {}),
+      ...(cmd.modelOverride ? { modelOverride: cmd.modelOverride } : {}), ...(cmd.repairFeedback ? { repairFeedback: cmd.repairFeedback } : {}),
       ...(cmd.replyText ? { replyText: cmd.replyText } : {}), ...(nodeBrief ? { nodeBrief } : {}),
-      ...(nodeAcceptance?.length ? { nodeAcceptance } : {}),
-      ...(boardContext ? { boardContext } : {}), ...(spec.stallTimeoutSec ? { stallTimeoutMs: spec.stallTimeoutSec * 1000 } : {}),
-      ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),
+      ...(nodeAcceptance?.length ? { nodeAcceptance } : {}), ...(boardContext ? { boardContext } : {}),
+      ...(spec.stallTimeoutSec ? { stallTimeoutMs: spec.stallTimeoutSec * 1000 } : {}), ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),
     });
 
     let previewUpdated: { commitRef: string; commitSha: string } | null = null;
@@ -162,6 +182,12 @@ export async function executeFlowGraph(
     if (isInternalAbort()) return;
     if (!res.ok) {
       if (res.status === "revision_preempted" && preemptDepth < 4) {
+        syncLiveReuseAttestations();
+        const latestM = resolveLiveMandate(), roots = collectStaleMandateRootNodeIds(state, latestM.rev, cmd.nodeId);
+        if (roots.some((r) => r !== cmd.nodeId)) {
+          pushEvent({ type: "MANDATE_REVISED", mandateRev: latestM.rev, goal: latestM.goal, targetNodeIds: roots, feedback: "Mandate was revised mid-stage; supersede prior draft and execute strictly against the latest revision.", fromNodeId: cmd.nodeId });
+          return;
+        }
         await executeRoleDispatch({ ...cmd, stageId: `${cmd.stageId}-rev${preemptDepth + 1}`, reuseSession: false, repairFeedback: "Mandate was revised mid-stage; supersede prior draft and execute strictly against the latest revision." }, nodeSignal, isInternalAbort, preemptDepth + 1);
         return;
       }
@@ -179,7 +205,12 @@ export async function executeFlowGraph(
       });
       return;
     }
-    const env = res.envelope;
+    let env = res.envelope;
+    if (env.verdict === "rejected" && env.toTarget !== effRepairTarget) {
+      const targetRoleName = state.spec.nodes.find((n) => n.id === effRepairTarget)?.role ?? effRepairTarget;
+      env = { ...env, toTarget: targetRoleName };
+      if (!input.store.isClosed() && input.store.getHandoff(env.id)) input.store.saveHandoff(env);
+    }
     steps.push({ stepIndex: state.nodeOrder.indexOf(cmd.nodeId), roleId: effRole.id, round: cmd.repairRound, envelope: env });
     if (env.verdict === "needs_input") {
       pushEvent({ type: "NODE_NEEDS_INPUT", nodeId: cmd.nodeId, handoff: env, questions: env.questionsForUser ?? [env.summary], sessionWarm: res.sessionWarm });
@@ -194,15 +225,17 @@ export async function executeFlowGraph(
       state.reason = formatPendingHoldReason(openInputs); state.endedAt = nowIso();
       input.onStateChange?.(state);
     };
+    syncLiveReuseAttestations();
     if (env.verdict === "rejected") {
       const wRej = !hasDownstream ? await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, nodeSignal) : { settled: true, openInputs: [] };
       const staleRej = buildStaleMandateNodeEvent({ state, nodeId: cmd.nodeId, readOnly: isRoleReadOnly(effRole), store: input.store, mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g) });
       if (staleRej) { pushEvent(staleRej); return; }
       if (!wRej.settled) { holdForPending(wRej.openInputs); return; }
-      pushEvent({ type: "NODE_REJECTED", nodeId: cmd.nodeId, handoff: env, ...(env.toTarget && state.nodes[env.toTarget] ? { targetNodeId: env.toTarget } : {}), feedback: env.feedbackForUpstream ?? env.summary });
+      pushEvent({ type: "NODE_REJECTED", nodeId: cmd.nodeId, handoff: env, ...(effRepairTarget !== "user" && state.nodes[effRepairTarget] ? { targetNodeId: effRepairTarget } : {}), feedback: env.feedbackForUpstream ?? env.summary });
       return;
     }
     const wOk = !hasDownstream ? await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, nodeSignal) : { settled: true, openInputs: [] };
+    syncLiveReuseAttestations();
     const staleEv = buildStaleMandateNodeEvent({ state, nodeId: cmd.nodeId, readOnly: isRoleReadOnly(effRole), store: input.store, mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g) });
     if (staleEv) { pushEvent(staleEv); return; }
     if (!wOk.settled) { holdForPending(wOk.openInputs); return; }
@@ -228,9 +261,14 @@ export async function executeFlowGraph(
           if (saved?.seq) state.boardSeq = Math.max(state.boardSeq, saved.seq);
           break;
         }
-        case "PERSIST_STATE":
+        case "PERSIST_STATE": {
           input.onStateChange?.(state);
+          if (!input.onStateChange && input.observer?.onProgress) {
+            const remIdx = state.nodeOrder.findIndex((id) => state.nodes[id]?.status !== "succeeded" && state.nodes[id]?.status !== "skipped");
+            input.observer.onProgress({ currentIndex: remIdx >= 0 ? remIdx : state.nodeOrder.length, repairRound: state.repairRound, lastHandoffId: state.lastHandoffId, lastRejectionSig: state.lastRejectionSig, nextStageSeq: state.nextStageSeq });
+          }
           break;
+        }
         case "PREPARE_WORKTREE":
           launchAsync(cmd.nodeId, async () => {
             if (!input.worktreeManager) throw new Error(`Worktree manager unavailable for node "${cmd.nodeId}".`);
@@ -314,45 +352,26 @@ export async function executeFlowGraph(
     }
   };
 
-  const pendingPatches: Array<{
-    patch: FlowGraphPatch;
-    patchRoles?: ReadonlyMap<string, RoleSpec>;
-    resolve: (result: LivePatchResult) => void;
-  }> = [];
+  const pendingPatches: Array<{ patch: FlowGraphPatch; patchRoles?: ReadonlyMap<string, RoleSpec>; resolve: (result: LivePatchResult) => void }> = [];
   let loopEnded = false;
 
   const processPendingPatches = async (): Promise<void> => {
     while (pendingPatches.length > 0) {
       const req = pendingPatches.shift()!;
       const applied = applyLivePatchOnState({
-        state,
-        flowId: input.flowId,
-        cwd: input.cwd,
-        patch: req.patch,
-        baseRoles: input.roles,
-        patchRoles: req.patchRoles,
-        isGitRepo: input.worktreeManager ? input.worktreeManager.isGitRepo(input.cwd) : false,
-        isRoleReadOnly: isRo,
-        nowIso: nowIso(),
+        state, flowId: input.flowId, cwd: input.cwd, patch: req.patch, baseRoles: input.roles, patchRoles: req.patchRoles,
+        isGitRepo: input.worktreeManager ? input.worktreeManager.isGitRepo(input.cwd) : false, isRoleReadOnly: isRo, nowIso: nowIso(),
       });
       if (applied.nextState && applied.commands) {
         let stateVersion: number | undefined;
         if (input.onStateChange) {
-          try {
-            const ver = input.onStateChange(applied.nextState, { strictPersist: true });
-            if (typeof ver === "number") stateVersion = ver;
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            req.resolve({ patched: false, retryable: true, error: `Failed to persist patched Flow checkpoint: ${detail}` });
-            continue;
-          }
+          try { const ver = input.onStateChange(applied.nextState, { strictPersist: true }); if (typeof ver === "number") stateVersion = ver; }
+          catch (err) { req.resolve({ patched: false, retryable: true, error: `Failed to persist patched Flow checkpoint: ${err instanceof Error ? err.message : String(err)}` }); continue; }
         }
         state = applied.nextState;
         const remaining = applied.commands.filter((c) => c.type !== "PERSIST_STATE");
         await executeCommands(remaining);
-        if (remaining.length > 0) {
-          try { input.onStateChange?.(state); } catch {}
-        }
+        if (remaining.length > 0) { try { input.onStateChange?.(state); } catch {} }
         req.resolve({ ...applied.result, ...(stateVersion !== undefined ? { stateVersion } : {}) });
         continue;
       }
@@ -362,20 +381,8 @@ export async function executeFlowGraph(
 
   try {
     input.registerLivePatchHandler?.((patch, patchRoles) => {
-      if (loopEnded || isFlowTerminal(state.status)) {
-        return Promise.resolve({
-          patched: false,
-          error: `Flow "${input.flowId}" is no longer active and could not be patched.`,
-        });
-      }
-      return new Promise<LivePatchResult>((resolve) => {
-        pendingPatches.push({ patch, patchRoles, resolve });
-        if (wakeResolve) {
-          const r = wakeResolve;
-          wakeResolve = null;
-          r();
-        }
-      });
+      if (loopEnded || isFlowTerminal(state.status)) return Promise.resolve({ patched: false, error: `Flow "${input.flowId}" is no longer active and could not be patched.` });
+      return new Promise<LivePatchResult>((resolve) => { pendingPatches.push({ patch, patchRoles, resolve }); if (wakeResolve) { const r = wakeResolve; wakeResolve = null; r(); } });
     });
     if (state.pendingInputHeld) {
       const liveM = resolveLiveMandate(), openP = !input.store.isClosed() ? input.store.listOpenPendingFlowInputs(input.flowId) : [];
@@ -383,63 +390,51 @@ export async function executeFlowGraph(
       state.pendingInputHeld = false; state.reason = undefined;
       if (openP.length === 0 && heldNode?.lastHandoff && heldNode.lastHandoff.mandateRev >= liveM.rev) {
         heldNode.status = "succeeded"; state.status = "completed"; state.endedAt = nowIso();
-        const doneState = finalizeMandateOrBlockState(state, input.store, input.mandate.id, heldNode.lastHandoff);
-        state = doneState; input.onStateChange?.(state);
+        state = finalizeMandateOrBlockState(state, input.store, input.mandate.id, heldNode.lastHandoff);
+        input.onStateChange?.(state);
         return { status: state.status === "completed" ? "completed" : "blocked", cwd: input.cwd, steps, finalEnvelope: heldNode.lastHandoff, ...(state.reason ? { reason: state.reason } : {}), finalState: state };
       }
       if (heldNode) heldNode.lastRepairFeedback = "Mandate revised while held; supersede prior draft and execute strictly against latest revision.";
     }
-    pushEvent(
-      state.status === "draft"
-        ? { type: "FLOW_START" }
-        : { type: "FLOW_RESUME", ...(input.resumeReplyText ? { replyText: input.resumeReplyText } : {}), ...(input.resumeTargetNodeId ? { targetNodeId: input.resumeTargetNodeId } : {}) },
-    );
+    pushEvent(state.status === "draft" ? { type: "FLOW_START" } : { type: "FLOW_RESUME", ...(input.resumeReplyText ? { replyText: input.resumeReplyText } : {}), ...(input.resumeTargetNodeId ? { targetNodeId: input.resumeTargetNodeId } : {}) });
 
     while (true) {
       while (queue.length > 0 || pendingPatches.length > 0) {
         while (queue.length > 0) {
-          const ev = queue.shift()!;
-          const out = transitionFlow(state, ev, nowIso(), { isRoleReadOnly: isRo });
+          const out = transitionFlow(state, queue.shift()!, nowIso(), { isRoleReadOnly: isRo });
           state = out.state;
           await executeCommands(out.commands);
         }
         if (pendingPatches.length > 0) await processPendingPatches();
       }
-      if (isFlowTerminal(state.status) || state.status === "waiting_input" || state.status === "interrupted") break;
-      if (inFlight.size === 0) break;
+      if (isFlowTerminal(state.status) || state.status === "waiting_input" || state.status === "interrupted" || inFlight.size === 0) break;
       await new Promise<void>((resolve) => { wakeResolve = resolve; });
     }
   } finally {
     loopEnded = true;
     input.registerLivePatchHandler?.(null);
-    while (pendingPatches.length > 0) {
-      pendingPatches.shift()!.resolve({
-        patched: false,
-        error: `Flow "${input.flowId}" ended (${state.status}) before patch could be applied.`,
-      });
-    }
+    while (pendingPatches.length > 0) pendingPatches.shift()!.resolve({ patched: false, error: `Flow "${input.flowId}" ended (${state.status}) before patch could be applied.` });
     input.signal?.removeEventListener("abort", onExternalAbort);
     for (const ac of nodeAborts.values()) ac.abort();
     if (inFlight.size > 0) await Promise.allSettled([...inFlight.values()]);
     if (isFlowTerminal(state.status) || state.pendingInputHeld) await input.sessionPool?.disposeFlow(input.flowId);
   }
+  if (uncaughtRunnerError !== undefined) throw uncaughtRunnerError;
 
   const finalEnvelope = (state.lastHandoffId ? input.store.getHandoff(state.lastHandoffId) : null)
-    ?? [...state.nodeOrder].reverse().map((id) => state.nodes[id]?.lastHandoff).find(Boolean)
-    ?? input.initialHandoff
-    ?? null;
-  const finalized = finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope);
+    ?? [...state.nodeOrder].reverse().map((id) => state.nodes[id]?.lastHandoff).find(Boolean) ?? input.initialHandoff ?? null;
+  const previewCommit = state.status === "completed" && state.mergedRef?.includes("/preview") ? (state.mergedCommitSha ?? state.mergedRef) : null;
+  const finalized = previewCommit && input.worktreeManager?.withCommitWorktree
+    ? await input.worktreeManager.withCommitWorktree({ cwd: input.cwd, flowId: input.flowId, nodeId: "final-check", commitRef: previewCommit }, async ({ worktreePath }) => finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope, worktreePath))
+    : finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope);
   if (finalized !== state) { state = finalized; input.onStateChange?.(state); }
   const resultStatus: FlowRunResult["status"] =
     state.status === "completed" || state.status === "waiting_input" || state.status === "interrupted" || state.status === "rejected_max_rounds" ||
-    state.status === "stagnated" || state.status === "blocked" || state.status === "violation" ||
-    state.status === "aborted_by_supervisor" || state.status === "cancelled"
-      ? state.status
-      : "failed";
+    state.status === "stagnated" || state.status === "blocked" || state.status === "violation" || state.status === "aborted_by_supervisor" || state.status === "cancelled"
+      ? state.status : "failed";
   return {
     status: resultStatus, cwd: input.cwd, steps, finalEnvelope,
-    ...(state.mergedRef ? { mergedRef: state.mergedRef } : {}),
-    ...(state.mergedCommitSha ? { mergedCommitSha: state.mergedCommitSha } : {}),
+    ...(state.mergedRef ? { mergedRef: state.mergedRef } : {}), ...(state.mergedCommitSha ? { mergedCommitSha: state.mergedCommitSha } : {}),
     ...(state.reason ? { reason: state.reason } : {}), finalState: state,
   };
 }

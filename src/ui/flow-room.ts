@@ -1,75 +1,37 @@
 import path from "node:path";
 import type { ObservedToolCall, RoomEntry } from "../core/types.ts";
-import { aggregatePendingVerification } from "../flow/handoff.ts";
-import type { FlowRoomSnapshot, FlowRoomStatus, FlowRoomUiAdapter } from "../flow/state.ts";
-import { FlowRoomManager } from "../flow/state.ts";
-import {
-  renderConcurrentWidgetSummary, renderGraphNodeInspectorSection, renderWaveOverviewBar,
-} from "./flow-graph-view.ts";
-import {
-  decodeKittyCsiU, padLeftCell, padRightCell, parseOverlayKey,
-  truncateDisplay, wrapPlainText,
-} from "./kit.ts";
+import { aggregatePendingVerification, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
+import { FlowRoomManager, type FlowRoomSnapshot, type FlowRoomStatus, type FlowRoomUiAdapter } from "../flow/state.ts";
+import { renderConcurrentWidgetSummary, renderGraphNodeInspectorSection, renderWaveOverviewBar } from "./flow-graph-view.ts";
+import { decodeKittyCsiU, padLeftCell, padRightCell, parseOverlayKey, truncateDisplay, wrapPlainText } from "./kit.ts";
 
-export {
-  FlowRoomManager, padLeftCell, padRightCell, truncateDisplay, wrapPlainText,
-  type FlowRoomSnapshot, type FlowRoomStatus, type FlowRoomUiAdapter,
-};
-
-export type MonitorInputEvent =
-  | { kind: "escape" } | { kind: "next_project" } | { kind: "prev_project" }
-  | { kind: "up" } | { kind: "down" } | { kind: "scroll_up" } | { kind: "scroll_down" } | { kind: "cancel_flow" };
-
-export interface FlowMonitorTarget { cwd: string; room: FlowRoomManager; getSnapshot?: () => FlowRoomSnapshot; }
-
-export interface FlowRoomOverlayDeps {
-  ctx: any; room?: FlowRoomManager; targets?: readonly FlowMonitorTarget[]; getTargets?: () => readonly FlowMonitorTarget[];
-}
+export { FlowRoomManager, padLeftCell, padRightCell, truncateDisplay, wrapPlainText, type FlowRoomSnapshot, type FlowRoomStatus, type FlowRoomUiAdapter };
+export type MonitorInputEvent = { kind: "escape" | "next_project" | "prev_project" | "up" | "down" | "scroll_up" | "scroll_down" | "cancel_flow" };
+export interface FlowMonitorTarget { cwd: string; room: FlowRoomManager; getSnapshot?: () => FlowRoomSnapshot }
+export interface FlowRoomOverlayDeps { ctx: any; room?: FlowRoomManager; targets?: readonly FlowMonitorTarget[]; getTargets?: () => readonly FlowMonitorTarget[] }
 
 const targetSnap = (t?: FlowMonitorTarget): FlowRoomSnapshot =>
-  t ? (t.getSnapshot ? t.getSnapshot() : t.room.getSnapshot())
-    : { flowId: null, goal: "", roleChain: [], status: "idle", startedAt: null, endedAt: null, activeStageId: null, entries: [], stages: [] };
+  t ? (t.getSnapshot ? t.getSnapshot() : t.room.getSnapshot()) : { flowId: null, goal: "", roleChain: [], status: "idle", startedAt: null, endedAt: null, activeStageId: null, entries: [], stages: [] };
+const toneColor = (t: RoomEntry["tone"]): string => t === "success" ? "success" : t === "warning" ? "warning" : t === "error" ? "error" : "accent";
+export const flowStatusIcon = (status: string): string =>
+  status === "running" ? "●" : status === "waiting_input" ? "?" : status === "completed" ? "✓"
+    : (status === "interrupted" || status === "cancelled") ? "⏸"
+    : ["blocked", "rejected_max_rounds", "stagnated", "violation", "aborted_by_supervisor", "failed"].includes(status) ? "!" : "○";
 
-const toneColor = (t: RoomEntry["tone"]): string =>
-  t === "success" ? "success" : t === "warning" ? "warning" : t === "error" ? "error" : "accent";
-
-export function flowStatusIcon(status: string): string {
-  if (status === "running") return "●";
-  if (status === "waiting_input") return "?";
-  if (status === "completed") return "✓";
-  if (status === "interrupted" || status === "cancelled") return "⏸";
-  if (
-    status === "blocked" || status === "rejected_max_rounds" || status === "stagnated" ||
-    status === "violation" || status === "aborted_by_supervisor" || status === "failed"
-  ) {
-    return "!";
-  }
-  return "○";
-}
-
-function snapshotPendingItems(snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks">): string[] {
+function snapshotPendingItems(snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks" | "reusedHandoffIds" | "cwd">): string[] {
   if (snap.status !== "completed" || snap.stages.at(-1)?.envelope?.verdict === "rejected") return [];
-  return aggregatePendingVerification(snap.stages.map((st) => st.envelope), {
-    inheritedChecks: snap.inheritedVerificationChecks,
-  }).pending;
+  const envs = snap.stages.map((st) => st.envelope).filter((e): e is NonNullable<typeof e> => Boolean(e));
+  return aggregatePendingVerification(filterActiveRevisionEnvelopes(envs, undefined, snap.reusedHandoffIds?.length ? new Set(snap.reusedHandoffIds) : undefined), { inheritedChecks: snap.inheritedVerificationChecks, ...(snap.cwd ? { cwd: snap.cwd } : {}) }).pending;
 }
 
-function snapshotStatusBadge(snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks">): { text: string; color: string } {
+function snapshotStatusBadge(snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks" | "reusedHandoffIds" | "cwd">): { text: string; color: string } {
   const s = snap.status;
-  if (s === "completed" && snap.stages.at(-1)?.envelope?.verdict === "rejected") {
-    return { text: "✓ 审查完成（发现阻断项）", color: "warning" };
-  }
-  if (s === "completed" && snapshotPendingItems(snap).length > 0) {
-    return { text: "◐ 已完成（待验证）", color: "warning" };
-  }
-  return s === "running" ? { text: "● 运行中", color: "accent" }
-    : s === "waiting_input" ? { text: "? 待你确认", color: "warning" }
-      : s === "interrupted" ? { text: "⏸ 中断可续跑", color: "warning" }
-        : s === "completed" ? { text: "✓ 已完成", color: "success" }
-          : s === "blocked" ? { text: "! 需你介入", color: "warning" }
-            : s === "cancelled" ? { text: "⏹ 已取消", color: "muted" }
-              : s === "violation" ? { text: "✕ 越界拦截", color: "error" }
-                : s === "failed" ? { text: "✕ 异常中止", color: "error" } : { text: "○ 空闲", color: "muted" };
+  if (s === "completed" && snap.stages.at(-1)?.envelope?.verdict === "rejected") return { text: "✓ 审查完成（发现阻断项）", color: "warning" };
+  if (s === "completed" && snapshotPendingItems(snap).length > 0) return { text: "◐ 已完成（待验证）", color: "warning" };
+  return s === "running" ? { text: "● 运行中", color: "accent" } : s === "waiting_input" ? { text: "? 待你确认", color: "warning" }
+    : s === "interrupted" ? { text: "⏸ 中断可续跑", color: "warning" } : s === "completed" ? { text: "✓ 已完成", color: "success" }
+    : s === "blocked" ? { text: "! 需你介入", color: "warning" } : s === "cancelled" ? { text: "⏹ 已取消", color: "muted" }
+    : s === "violation" ? { text: "✕ 越界拦截", color: "error" } : s === "failed" ? { text: "✕ 异常中止", color: "error" } : { text: "○ 空闲", color: "muted" };
 }
 
 const shortProjectLabel = (cwd?: string): string => (cwd ? path.basename(cwd) || cwd : "workspace");
@@ -112,7 +74,7 @@ export function renderMultiProjectWidgetLines(
     const snap = item.room.getSnapshot();
     const icon = flowStatusIcon(snap.status);
     const curStage = snap.stages.find((s) => s.stageId === snap.activeStageId) ?? snap.stages.at(-1);
-    const graphSummary = snap.graphSnapshot ? renderConcurrentWidgetSummary(snap.graphSnapshot) : null;
+    const graphSummary = snap.graphSnapshot && snap.graphSnapshot.preset !== "linear" ? renderConcurrentWidgetSummary(snap.graphSnapshot) : null;
     const detail = snap.status === "waiting_input"
       ? (graphSummary ?? `待确认: ${curStage?.envelope?.questionsForUser?.[0] ?? snap.reason ?? snap.goal}`)
       : graphSummary ?? (curStage

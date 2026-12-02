@@ -403,6 +403,7 @@ export function runSaveFlowCheckpointTx(
               waitingQuestionKey: ob.waitingQuestionKey,
               waitingUserMsgCount: ob.waitingUserMsgCount,
               waitingLastUserTurnKey: ob.waitingLastUserTurnKey,
+              ...(ob.preserveExistingWaitingGuard ? { preserveExistingWaitingGuard: true } : {}),
             },
           }
         : {}),

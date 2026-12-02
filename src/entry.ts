@@ -71,7 +71,7 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       const userTurn = extractLatestUserTurn(event, ctx);
       if (userTurn) {
         fgWorkflow.observeUserTurn(sid, userTurn);
-        hub.inputSync.setCurrentUserTurn(sid, userTurn.turnKey);
+        hub.inputSync.setCurrentUserTurn(sid, userTurn.turnKey, userTurn.userText);
       } else {
         const fallbackInputId = hub.inputSync.getLastInputId(sid);
         if (fallbackInputId) hub.inputSync.setCurrentUserTurn(sid, fallbackInputId);
@@ -92,10 +92,10 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
         epistemicItems: mandate ? ws.store.listEpistemicItems(mandate.id) : [],
         upstreamHandoff: mandate ? ws.store.getLatestHandoff(mandate.id) : null,
         visionCapable: modelSupportsVision(effectiveModel),
+        availableRoles: [...ws.roles.values()],
         ...(Array.isArray(hostTools) ? { availableTools: resolveRoleActiveTools(effectiveRole, hostTools, "foreground") } : {}),
         ...(canRoleDispatch(effectiveRole)
           ? {
-              availableRoles: [...ws.roles.values()],
               trustedPeerRoles: hub.collectTrustedPeerRoles(ws, ctx),
               activeWorkloads: hub.collectActiveWorkloads(),
             }

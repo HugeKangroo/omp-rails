@@ -11,7 +11,7 @@ export const OUTBOX_SCHEMA_INDEXES = [
 ].join("\n");
 
 export const OUTBOX_SETTLEABLE_STATUSES: ReadonlySet<string> = new Set([
-  "completed", "waiting_input", "blocked", "failed", "rejected_max_rounds", "stagnated",
+  "completed", "waiting_input", "blocked", "failed", "rejected_max_rounds", "stagnated", "violation", "aborted_by_supervisor",
 ]);
 
 export function computeSettlementKey(snap: {
@@ -35,6 +35,7 @@ export interface OutboxRecord {
 }
 export interface WaitingGuardPatch {
   waitingQuestionKey?: string | null; waitingUserMsgCount?: number | null; waitingLastUserTurnKey?: string | null;
+  preserveExistingWaitingGuard?: boolean;
 }
 
 export function migrateColumnsTx(db: Database, migrations: ReadonlyArray<[table: string, column: string, ddl: string]>): void {
@@ -107,6 +108,11 @@ export function enqueueSettlementOutboxTx(db: Database, input: {
 
 export function applyWaitingGuardTx(db: Database, flowId: string, guard: WaitingGuardPatch): void {
   if (!hasTable(db, "flow_runs") || !hasCol(db, "flow_runs", "waiting_question_key")) return;
+  if (guard.preserveExistingWaitingGuard) {
+    db.query("UPDATE flow_runs SET waiting_question_key = COALESCE(?, waiting_question_key), waiting_user_msg_count = COALESCE(waiting_user_msg_count, ?), waiting_last_user_turn_key = COALESCE(waiting_last_user_turn_key, ?) WHERE flow_id = ?")
+      .run(guard.waitingQuestionKey ?? null, guard.waitingUserMsgCount ?? null, guard.waitingLastUserTurnKey ?? null, flowId);
+    return;
+  }
   const cur = db.query("SELECT waiting_question_key FROM flow_runs WHERE flow_id = ?").get(flowId) as { waiting_question_key?: string | null } | null;
   if (guard.waitingQuestionKey && guard.waitingQuestionKey !== (cur?.waiting_question_key ?? null)) {
     db.query("UPDATE flow_runs SET waiting_question_key = ?, waiting_user_msg_count = ?, waiting_last_user_turn_key = ?, waiting_consumed_turn_key = NULL WHERE flow_id = ?")

@@ -131,10 +131,11 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       lastReportedKeys.set(dedupKey, r.settlementKey);
       pendingWakeups.delete(dedupKey);
       pendingWakeups.delete(`${r.recipientSessionId}::${r.flowId}`);
-      if (r.flowStatus === "waiting_input" && cursor && !waitingWakeupUserCounts.has(r.flowId)) {
+      if (r.flowStatus === "waiting_input" && cursor && !waitingWakeupUserCounts.has(dedupKey)) {
         const w = hub.findWorkspaceByFlowId(r.flowId, ctx), cp = w && !w.store.isClosed() ? w.store.getFlowCheckpoint(r.flowId) : null;
-        waitingWakeupUserCounts.set(r.flowId, cp?.waitingUserMsgCount ?? cursor.count);
-      } else if (r.flowStatus && r.flowStatus !== "waiting_input") waitingWakeupUserCounts.delete(r.flowId);
+        const sameOrigin = !cp?.originSessionId || curSid === normalizeRecipientSessionId(cp.originSessionId);
+        waitingWakeupUserCounts.set(dedupKey, sameOrigin ? (cp?.waitingUserMsgCount ?? cursor.count) : cursor.count);
+      } else if (r.flowStatus && r.flowStatus !== "waiting_input") waitingWakeupUserCounts.delete(dedupKey);
     },
   });
 
@@ -154,8 +155,9 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         : undefined;
       try { settlement.targetWs.store.recordFlowSettlementOutbox(settlement.flowId, key, report, recipientSessionId, wg); } catch {}
     }
-    if (status === "waiting_input" && cursor) waitingWakeupUserCounts.set(settlement.flowId, cursor.count);
-    else waitingWakeupUserCounts.delete(settlement.flowId);
+    const cpSettled = !settlement.targetWs.store.isClosed() ? settlement.targetWs.store.getFlowCheckpoint(settlement.flowId) : null;
+    if (status === "waiting_input" && cursor) waitingWakeupUserCounts.set(dedupKey, cpSettled?.waitingUserMsgCount ?? cursor.count);
+    else waitingWakeupUserCounts.delete(dedupKey);
     pendingWakeups.set(dedupKey, {
       flowId: settlement.flowId, settlementKey: key, recipientSessionId, status,
       targetWs: settlement.targetWs, originWs: settlement.originWs, ctx: settlement.ctx, report,
@@ -353,17 +355,20 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     isSelfResumeBlockedDuringWakeup(flowId, ctx): boolean {
       const cursor = captureUserTranscriptCursor(ctx);
       if (cursor === null) return false;
-      const ws = hub.findWorkspaceByFlowId(flowId, ctx);
+      const ws = hub.findWorkspaceByFlowId(flowId, ctx) ?? (ctx ? hub.getWorkspace(ctx) : undefined);
+      const curSid = ws ? normalizeRecipientSessionId(ws.getSessionId(ctx)) : "__default__";
+      const wKey = `${curSid}::${flowId}`;
       const cp = ws && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
       if (cp) {
-        if (cp.waitingUserMsgCount != null && cursor.count <= cp.waitingUserMsgCount) return true;
+        const sameOrigin = !cp.originSessionId || curSid === normalizeRecipientSessionId(cp.originSessionId);
+        if (sameOrigin && cp.waitingUserMsgCount != null && cursor.count <= cp.waitingUserMsgCount) return true;
+        if (!sameOrigin && cursor.count === 0) return true;
         if (cp.waitingLastUserTurnKey && cursor.lastUserTurnKey === cp.waitingLastUserTurnKey) return true;
         if (cp.waitingConsumedTurnKey && cursor.lastUserTurnKey === cp.waitingConsumedTurnKey) return true;
-      } else {
-        const recorded = waitingWakeupUserCounts.get(flowId);
-        if (recorded !== undefined && cursor.count <= recorded) return true;
       }
-      waitingWakeupUserCounts.delete(flowId);
+      const recorded = waitingWakeupUserCounts.get(wKey);
+      if (recorded !== undefined && cursor.count <= recorded) return true;
+      waitingWakeupUserCounts.delete(wKey);
       return false;
     },
     hydrateTrackedWorkspaces(originWs, ctx): ManagedWorkspace[] {

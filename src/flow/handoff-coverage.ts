@@ -1,18 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import type {
-  ArtifactRecord, EvidenceContractSpec, ExpectedCoverageSpec, Mandate, ObservedToolCall, VerificationScope, VerifiedFact,
-} from "../core/types.ts";
+import type { ArtifactRecord, EvidenceContractSpec, ExpectedCoverageSpec, Mandate, ObservedToolCall, VerificationScope, VerifiedFact } from "../core/types.ts";
 import { stripEvidenceSelectorAndNotes } from "./evidence.ts";
 import { MEDIA_DELIVERABLE_EXT_RE, verifyMediaDeliverableSpec } from "./media-check.ts";
 
-export {
-  aggregatePendingVerification,
-  buildInheritedCheckSeeds,
-  formatOpenCheckLabel,
-  type AggregatedVerificationLedger,
-  type LiveArtifactState,
-} from "./verification-ledger.ts";
+export { aggregatePendingVerification, buildInheritedCheckSeeds, filterActiveRevisionEnvelopes, formatOpenCheckLabel, type AggregatedVerificationLedger, type LiveArtifactState } from "./verification-ledger.ts";
 
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -46,17 +38,13 @@ export function keyMatches(actual: unknown, expected: string | number): boolean 
     }
     return false;
   }
-  return typeof actual === "string" ? actual.trim() === expected.trim() : String(actual).trim() === expected.trim();
+  return (typeof actual === "string" ? actual : String(actual)).trim() === expected.trim();
 }
 
 export function isMissingKeyDisclosed(missingKey: string | number, scope?: VerificationScope): boolean {
   const keyStr = String(missingKey).trim();
   if (!keyStr || !scope) return false;
-  const openTexts = [
-    ...(scope.unchecked ?? []),
-    ...(scope.environmentGaps ?? []),
-    ...(scope.checks ?? []).filter((c) => c.status !== "passed").flatMap((c) => [c.id, c.label ?? "", c.detail ?? ""]),
-  ].filter(Boolean);
+  const openTexts = [...(scope.unchecked ?? []), ...(scope.environmentGaps ?? []), ...(scope.checks ?? []).filter((c) => c.status !== "passed").flatMap((c) => [c.id, c.label ?? "", c.detail ?? ""])].filter(Boolean);
   if (openTexts.length === 0) return false;
   const boundaryRe = new RegExp(`(?<![A-Za-z0-9_.-])${escapeRe(keyStr)}(?![A-Za-z0-9_.-])`, "i");
   return openTexts.some((t) => boundaryRe.test(t));
@@ -194,15 +182,24 @@ function tryExtractJsonObjects(raw: string): unknown[] {
 
 const ACCEPTANCE_FILE_TOKEN_RE = /(?:^|[\s`"'(\[（【：:,，])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,7})(?=$|[\s`"'.,;:!?)\]）】。，；！？])/g;
 const NON_FILE_EXTS = new Set(["com", "org", "net", "io", "dev", "ai", "edu", "gov", "eg", "ie", "vs", "etc"]);
-const NEGATED_ACCEPTANCE_CTX_RE = /(?:\b(?:no|not|without|remove|removed|delete|deleted|drop|dropped|exclude|excluded|omit|omitted|obsolete|cancel|cancelled|avoid|never|forbid|forbidden|absent|missing)\b|不要|不得|不存在|不保留|不生成|不交付|不产|不再|删除|移除|去掉|取消|作废|排除|不应|未生成|未交付|未落盘|没有|不含|未含|已删|禁止|无需)/i;
+const NEGATED_ACCEPTANCE_CTX_RE = /(?:\b(?:no|not|without|remove|removed|delete|deleted|drop|dropped|exclude|excluded|omit|omitted|obsolete|cancel|cancelled|avoid|never|forbid|forbidden|absent|missing)\b|不要|不得|不把|不将|不作|不是交付|非交付|不用交|不算交付|不存在|不保留|不生成|不交付|不产|不再|删除|移除|去掉|取消|作废|排除|不应|未生成|未交付|未落盘|没有|不含|未含|已删|禁止|无需)/i;
 const COMMAND_RUNNER_PREFIX_RE = /\b(?:python3?|bun|node|bash|sh|zsh|pytest|vitest|npx|uv\s+run)\s+$/i;
 const ACCEPTANCE_CLAUSE_SPLIT_RE = /[;；。！？!?\n]+|(?:\s*[,，]\s*)(?=(?:do\s+not|don['’]?t|no\b|not\b|without\b|never\b|avoid\b|不要|不得|不再|不保留|不生成|不交付|无需|禁止|删除|移除))/i;
+
+const USER_PROMPT_OUTPUT_CLAUSE_RE = /(?:生成|输出|写出|写入|整理到|另交|一并交|同时交|交付|导出|存为|放进|保存为|\b(?:write|output|produce|generate|deliver|export|save)\b)/i;
 
 export function getEffectiveMandateAcceptance(
   mandate: Mandate, opts?: { nodeId?: string; stageKey?: string; nodeAcceptance?: readonly string[]; includeUserGlobal?: boolean; includeAllDrafts?: boolean },
 ): string[] {
   const out: string[] = [];
-  if (opts?.includeUserGlobal !== false) out.push(...mandate.acceptance);
+  if (opts?.includeUserGlobal !== false) {
+    out.push(...mandate.acceptance);
+    if (mandate.rev === 1 && mandate.userPrompt) {
+      for (const c of mandate.userPrompt.split(ACCEPTANCE_CLAUSE_SPLIT_RE)) {
+        if (USER_PROMPT_OUTPUT_CLAUSE_RE.test(c)) out.push(c.trim());
+      }
+    }
+  }
   if (opts?.nodeAcceptance?.length) out.push(...opts.nodeAcceptance);
   const draft = mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
   const entryKey = opts?.nodeId ?? opts?.stageKey;
@@ -240,7 +237,7 @@ export function extractAcceptanceFileRefs(acceptance: readonly string[]): {
         if ((idx >= 3 && clause.slice(idx - 3, idx) === "://") || (idx >= 1 && clause[idx - 1] === "@")) continue;
         if (NON_FILE_EXTS.has(token.slice(token.lastIndexOf(".") + 1).toLowerCase())) continue;
         const prefix = clause.slice(Math.max(0, idx - 32), idx);
-        const suffix = clause.slice(idx + m[1]!.length, idx + m[1]!.length + 18);
+        const suffix = clause.slice(idx + m[1]!.length, idx + m[1]!.length + 24);
         if (COMMAND_RUNNER_PREFIX_RE.test(prefix)) continue;
         const key = token.toLowerCase();
         if (NEGATED_ACCEPTANCE_CTX_RE.test(prefix) || NEGATED_ACCEPTANCE_CTX_RE.test(suffix)) { negSet.add(token); continue; }

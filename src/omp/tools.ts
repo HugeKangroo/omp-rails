@@ -14,7 +14,7 @@ import { watchBackgroundJob, type SupervisorInspector } from "../jobs/supervisor
 import { applyMandateToolSet, executeMandateParams, parsePatchStringArray } from "./flow-scope-sync.ts";
 import { registerFlowTool } from "./flow-tool.ts";
 import type { WorkspaceHub } from "./hub.ts";
-import { buildConsultationRecord, captureConsultationSourceArtifacts, createForegroundConsultationObserver } from "./session-pool.ts";
+import { buildConsultationRecord, captureConsultationSourceArtifacts, createForegroundConsultationObserver, formatConsultationResultPayload } from "./session-pool.ts";
 import type { ForegroundWorkflowController } from "./workflow-fg.ts";
 import type { WorkspaceRuntime } from "./workspace.ts";
 export type { WorkspaceRuntime };
@@ -43,6 +43,12 @@ export const asVerifiedFacts = (v: unknown): VerifiedFact[] | undefined => {
   return facts.length > 0 ? facts : undefined;
 };
 
+const parseStringRecord = (v: unknown): Record<string, string> | undefined => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) if (k.trim() && typeof val === "string" && val.trim()) out[k.trim()] = val.trim();
+  return Object.keys(out).length > 0 ? out : undefined;
+};
 const CHECK_STATUSES: readonly VerificationCheckStatus[] = ["pending", "passed", "failed"];
 export function parseVerificationScopeParam(v: unknown): VerificationScope | undefined {
   if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
@@ -50,13 +56,15 @@ export function parseVerificationScopeParam(v: unknown): VerificationScope | und
   const checks: VerificationCheckItem[] = Array.isArray(r.checks)
     ? r.checks.flatMap((it): VerificationCheckItem[] => {
         if (!it || typeof it !== "object" || Array.isArray(it)) return [];
-        const c = it as Record<string, unknown>, id = asString(c.id), status = asString(c.status);
+        const c = it as Record<string, unknown>, id = asString(c.id), status = asString(c.status), inDig = parseStringRecord(c.inputDigests);
         if (!id || !status || !CHECK_STATUSES.includes(status as VerificationCheckStatus)) return [];
         return [{
           id, status: status as VerificationCheckStatus,
           ...(asString(c.label) ? { label: asString(c.label) } : {}), ...(asString(c.artifactPath) ? { artifactPath: asString(c.artifactPath) } : {}),
           ...(asString(c.artifactSha256) ? { artifactSha256: asString(c.artifactSha256) } : {}), ...(asString(c.evidenceRef) ? { evidenceRef: asString(c.evidenceRef) } : {}),
-          ...(asString(c.detail) ? { detail: asString(c.detail) } : {}),
+          ...(asString(c.detail) ? { detail: asString(c.detail) } : {}), ...(asString(c.scenario) ? { scenario: asString(c.scenario) } : {}),
+          ...(asString(c.verifierId) ? { verifierId: asString(c.verifierId) } : {}), ...(asString(c.supersedesCheckId) ? { supersedesCheckId: asString(c.supersedesCheckId) } : {}),
+          ...(inDig ? { inputDigests: inDig } : {}),
         }];
       })
     : [];
@@ -64,7 +72,7 @@ export function parseVerificationScopeParam(v: unknown): VerificationScope | und
   return { checked, ...(unchecked ? { unchecked } : {}), ...(environmentGaps ? { environmentGaps } : {}), ...(checks.length > 0 ? { checks } : {}) };
 }
 export function buildVerificationScopeSchema(kit: ReturnType<typeof schemaKit>, requireChecked = false): unknown {
-  const checkItemSchema = kit.obj({ id: kit.str(), label: kit.str(), status: kit.en(CHECK_STATUSES), artifactPath: kit.str(), artifactSha256: kit.str(), evidenceRef: kit.str(), detail: kit.str() }, ["id", "status"]);
+  const checkItemSchema = kit.obj({ id: kit.str(), label: kit.str(), status: kit.en(CHECK_STATUSES), artifactPath: kit.str(), artifactSha256: kit.str(), evidenceRef: kit.str(), detail: kit.str(), scenario: kit.str(), verifierId: kit.str(), supersedesCheckId: kit.str(), inputDigests: kit.rec(kit.str()) }, ["id", "status"]);
   return kit.obj({ checked: kit.arr(kit.str()), unchecked: kit.arr(kit.str()), environmentGaps: kit.arr(kit.str()), checks: kit.arr(checkItemSchema) }, requireChecked ? ["checked"] : []);
 }
 export const parseReworkCategoryParam = (v: unknown): ReworkCategory | undefined => { const s = asString(v); return s && REWORK_CATEGORIES.includes(s as ReworkCategory) ? (s as ReworkCategory) : undefined; };
@@ -379,7 +387,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
           const fgObs = createForegroundConsultationObserver(ws.cwd);
           const delegated = await executeRoleStep({
             cwd: ws.cwd, store: ws.store, role: targetRole, upstreamHandoff: envelope,
-            mandate: ws.store.getMandate(envelope.mandateId)!, toTarget: active?.id ?? "user",
+            mandate: ws.store.getMandate(envelope.mandateId)!, toTarget: active?.id ?? "user", availableRoles: [...ws.roles.values()],
             observer: fgObs.observer, runner: ws.runnerFor(ctx), supervisor: ws.supervisorFor(ctx), signal, isConsultation: true,
           });
           const consultation = buildConsultationRecord({
@@ -387,18 +395,12 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
             inspectedPaths: fgObs.getInspectedPaths(), inspectedFiles: fgObs.getInspectedFiles(), sourceArtifacts,
           });
           tracker.recordConsultation(consultation);
-          const workflowGatesBypassed = Boolean(targetRole.workflow);
-          const advisoryNotice = workflowGatesBypassed
-            ? `Advisory consultation only: single-turn delegateNow to "${targetRole.id}" bypassed its multi-phase workflow and deterministic gates. Do NOT treat this as formal workflow delivery; run enhance_flow(action="start", roles=["${targetRole.id}"]) for gated delivery.`
-            : "Advisory single-turn consultation only.";
-          return toolResult({
-            handoff: envelope, delegated: { ...delegated, consultationOnly: true, workflowGatesBypassed }, consultation,
-            consultationOnly: true, deliveryScope: "advisory_consultation", workflowGatesBypassed, advisoryNotice,
-          }, !delegated.ok);
+          return toolResult(formatConsultationResultPayload({ envelope, delegated, consultation, targetRole }), !delegated.ok);
         }
         if (fgPhase && fgWorkflow) {
-          const prog = fgWorkflow.onPhaseHandoff({ sessionId: sid, cwd: ws.cwd, role, handoff: envelope });
+          const prog = await fgWorkflow.onPhaseHandoffAsync({ sessionId: sid, cwd: ws.cwd, role, handoff: envelope, signal });
           if (prog.gateError) return toolResult({ handoff: envelope, error: prog.gateError, phaseAdvanced: false, ...(prog.gateEvidence ? { gateEvidence: prog.gateEvidence } : {}), ...(prog.cancelled ? { cancelled: true } : {}), ...(prog.held ? { held: true } : {}) }, true);
+          if (prog.advanced) ws.trackers.reset(sid, ws.cwd);
           return toolResult({ handoff: envelope, workflowProgress: prog });
         }
         return toolResult({ handoff: envelope });

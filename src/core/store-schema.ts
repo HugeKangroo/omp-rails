@@ -9,24 +9,19 @@ import type {
   HandoffEnvelope, JobStatus, Mandate, MandateStageDraft, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 27;
+export const CURRENT_SCHEMA_VERSION = 28;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
 export const STEERABLE_FLOW_STATUSES: ReadonlySet<string> = new Set(["running", "waiting_input", "interrupted", "failed"]);
 const DIRECTED_STEER_RE = /^(?:\[@([a-zA-Z0-9][a-zA-Z0-9_-]*)\]|@([a-zA-Z0-9][a-zA-Z0-9_-]*))\s+([\s\S]+)$/;
 
 export interface MandateScope { sessionId?: string | null; flowId?: string | null }
 export interface SettlementOutboxSeed {
-  settlementKey: string;
-  reportText?: string;
-  recipientSessionIds?: readonly string[];
-  waitingQuestionKey?: string | null;
-  waitingUserMsgCount?: number | null;
-  waitingLastUserTurnKey?: string | null;
+  settlementKey: string; reportText?: string; recipientSessionIds?: readonly string[];
+  waitingQuestionKey?: string | null; waitingUserMsgCount?: number | null; waitingLastUserTurnKey?: string | null;
+  preserveExistingWaitingGuard?: boolean;
 }
 export interface SaveFlowCheckpointOptions {
-  expectedLeaseToken?: string | null;
-  expectedStateVersion?: number;
-  settlementOutbox?: SettlementOutboxSeed;
+  expectedLeaseToken?: string | null; expectedStateVersion?: number; settlementOutbox?: SettlementOutboxSeed;
 }
 export interface ProjectFlowLease {
   flowId: string; ownerPid: number; ownerStartToken: string | null; leaseToken: string | null; acquiredAt: string;
@@ -41,13 +36,8 @@ export class ProjectBusyError extends Error {
 }
 
 export class LeaseLostError extends Error {
-  readonly flowId: string;
-  readonly expectedLeaseToken: string | null;
-  readonly actualLeaseToken: string | null;
-  readonly actualOwnerPid: number | null;
-  constructor(input: {
-    flowId: string; expectedLeaseToken: string | null; actualLeaseToken: string | null; actualOwnerPid: number | null; message?: string;
-  }) {
+  readonly flowId: string; readonly expectedLeaseToken: string | null; readonly actualLeaseToken: string | null; readonly actualOwnerPid: number | null;
+  constructor(input: { flowId: string; expectedLeaseToken: string | null; actualLeaseToken: string | null; actualOwnerPid: number | null; message?: string }) {
     super(input.message ?? `Flow "${input.flowId}" lost execution lease (expected=${input.expectedLeaseToken ?? "none"}, actual=${input.actualLeaseToken ?? "none"}, ownerPid=${input.actualOwnerPid ?? "none"}).`);
     this.name = "LeaseLostError"; this.flowId = input.flowId;
     this.expectedLeaseToken = input.expectedLeaseToken; this.actualLeaseToken = input.actualLeaseToken; this.actualOwnerPid = input.actualOwnerPid;
@@ -90,11 +80,11 @@ export function isProcessAliveWithToken(pid: number, expectedToken?: string | nu
 }
 
 export const SCHEMA_TABLES = [
-  "CREATE TABLE IF NOT EXISTS mandates (id TEXT PRIMARY KEY, rev INTEGER NOT NULL, goal TEXT NOT NULL, constraints TEXT NOT NULL, acceptance TEXT NOT NULL, status TEXT NOT NULL, session_id TEXT, flow_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
-  "CREATE TABLE IF NOT EXISTS epistemic_items (id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK (kind IN ('fact', 'hypothesis', 'inquiry', 'decision')), statement TEXT NOT NULL, evidence_ref TEXT, verification_plan TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL, CHECK (kind != 'fact' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0)));",
+  "CREATE TABLE IF NOT EXISTS mandates (id TEXT PRIMARY KEY, rev INTEGER NOT NULL, goal TEXT NOT NULL, user_prompt TEXT, constraints TEXT NOT NULL, acceptance TEXT NOT NULL, status TEXT NOT NULL, session_id TEXT, flow_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+  "CREATE TABLE IF NOT EXISTS epistemic_items (id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE, mandate_rev INTEGER, kind TEXT NOT NULL CHECK (kind IN ('fact', 'hypothesis', 'inquiry', 'decision')), statement TEXT NOT NULL, evidence_ref TEXT, verification_plan TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL, CHECK (kind != 'fact' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0)));",
   "CREATE TABLE IF NOT EXISTS artifacts (artifact_id INTEGER PRIMARY KEY AUTOINCREMENT, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE, path TEXT NOT NULL, sha256 TEXT NOT NULL, byte_size INTEGER NOT NULL, role TEXT NOT NULL, digest_kind TEXT, created_at TEXT NOT NULL, UNIQUE (mandate_id, path, sha256));",
-  "CREATE TABLE IF NOT EXISTS handoffs (id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE, mandate_rev INTEGER NOT NULL, parent_handoff_id TEXT, from_role TEXT NOT NULL, to_target TEXT NOT NULL, verdict TEXT NOT NULL, summary TEXT NOT NULL, artifacts TEXT NOT NULL, deleted_files TEXT, verified_facts TEXT NOT NULL, external_sources TEXT, verification_evidence TEXT, verification_scope TEXT, rework_category TEXT, consultations TEXT, open_risks TEXT NOT NULL, questions_for_user TEXT, feedback_for_upstream TEXT, observed_usage TEXT, created_at TEXT NOT NULL);",
-  "CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, mandate_id TEXT REFERENCES mandates(id) ON DELETE SET NULL, hypothesis_id TEXT, idempotency_key TEXT, command TEXT NOT NULL, cwd TEXT NOT NULL, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, owner_pid INTEGER, process_start_token TEXT, log_path TEXT NOT NULL, exit_file_path TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, started_at TEXT NOT NULL, ended_at TEXT);",
+  "CREATE TABLE IF NOT EXISTS handoffs (id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE, mandate_rev INTEGER NOT NULL, parent_handoff_id TEXT, from_role TEXT NOT NULL, node_id TEXT, to_target TEXT NOT NULL, verdict TEXT NOT NULL, summary TEXT NOT NULL, artifacts TEXT NOT NULL, deleted_files TEXT, verified_facts TEXT NOT NULL, external_sources TEXT, verification_evidence TEXT, verification_scope TEXT, rework_category TEXT, consultations TEXT, open_risks TEXT NOT NULL, questions_for_user TEXT, feedback_for_upstream TEXT, observed_usage TEXT, created_at TEXT NOT NULL);",
+  "CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, mandate_id TEXT REFERENCES mandates(id) ON DELETE SET NULL, mandate_rev INTEGER, hypothesis_id TEXT, idempotency_key TEXT, command TEXT NOT NULL, cwd TEXT NOT NULL, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, owner_pid INTEGER, process_start_token TEXT, log_path TEXT NOT NULL, exit_file_path TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, started_at TEXT NOT NULL, ended_at TEXT);",
   "CREATE TABLE IF NOT EXISTS flow_runs (flow_id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE, goal TEXT NOT NULL, cwd TEXT, role_chain TEXT NOT NULL, status TEXT NOT NULL, current_index INTEGER NOT NULL, repair_round INTEGER NOT NULL, last_handoff_id TEXT, max_repair_rounds INTEGER NOT NULL, snapshot_json TEXT NOT NULL, owner_pid INTEGER, owner_start_token TEXT, lease_token TEXT, state_version INTEGER NOT NULL DEFAULT 0, next_stage_seq INTEGER, last_rejection_sig TEXT, user_steers TEXT, updated_at TEXT NOT NULL);",
   "CREATE TABLE IF NOT EXISTS project_leases (lease_key TEXT PRIMARY KEY, flow_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_start_token TEXT, lease_token TEXT, acquired_at TEXT NOT NULL);",
   "CREATE TABLE IF NOT EXISTS flow_steers (seq INTEGER PRIMARY KEY AUTOINCREMENT, steer_id TEXT UNIQUE NOT NULL, flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, text TEXT NOT NULL, target_role TEXT, created_at TEXT NOT NULL, consumed_at TEXT, consumed_by_stage TEXT);",
@@ -114,13 +104,15 @@ export const SCHEMA_INDEXES = [
 ].join("\n");
 
 export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: string]> = [
-  ["mandates", "session_id", "TEXT"], ["mandates", "flow_id", "TEXT"],
+  ["mandates", "session_id", "TEXT"], ["mandates", "flow_id", "TEXT"], ["mandates", "user_prompt", "TEXT"],
   ["mandates", "expected_coverage", "TEXT"], ["mandates", "evidence_contracts", "TEXT"], ["mandates", "stage_draft", "TEXT"],
+  ["epistemic_items", "mandate_rev", "INTEGER"],
   ["artifacts", "digest_kind", "TEXT"],
-  ["handoffs", "deleted_files", "TEXT"], ["handoffs", "questions_for_user", "TEXT"], ["handoffs", "external_sources", "TEXT"], ["handoffs", "verification_evidence", "TEXT"],
+  ["handoffs", "node_id", "TEXT"], ["handoffs", "deleted_files", "TEXT"], ["handoffs", "questions_for_user", "TEXT"],
+  ["handoffs", "external_sources", "TEXT"], ["handoffs", "verification_evidence", "TEXT"],
   ["handoffs", "verification_scope", "TEXT"], ["handoffs", "rework_category", "TEXT"], ["handoffs", "consultations", "TEXT"],
-  ["jobs", "owner_pid", "INTEGER"], ["jobs", "owner_start_token", "TEXT"], ["jobs", "process_start_token", "TEXT"],
-  ["jobs", "idempotency_key", "TEXT"], ["jobs", "input_digest", "TEXT"],
+  ["jobs", "mandate_rev", "INTEGER"], ["jobs", "owner_pid", "INTEGER"], ["jobs", "owner_start_token", "TEXT"],
+  ["jobs", "process_start_token", "TEXT"], ["jobs", "idempotency_key", "TEXT"], ["jobs", "input_digest", "TEXT"],
   ["flow_runs", "cwd", "TEXT"], ["flow_runs", "owner_pid", "INTEGER"], ["flow_runs", "owner_start_token", "TEXT"],
   ["flow_runs", "lease_token", "TEXT"], ["flow_runs", "state_version", "INTEGER DEFAULT 0"],
   ["flow_runs", "next_stage_seq", "INTEGER"], ["flow_runs", "last_rejection_sig", "TEXT"], ["flow_runs", "user_steers", "TEXT"],
@@ -128,24 +120,24 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
 ];
 
 export interface MandateRow {
-  id: string; rev: number; goal: string; constraints: string; acceptance: string; stage_draft?: string | null;
+  id: string; rev: number; goal: string; user_prompt?: string | null; constraints: string; acceptance: string; stage_draft?: string | null;
   expected_coverage?: string | null; evidence_contracts?: string | null;
   status: MandateStatus; session_id: string | null; flow_id: string | null; created_at: string; updated_at: string;
 }
 export interface EpistemicRow {
-  id: string; mandate_id: string; kind: EpistemicKind; statement: string;
+  id: string; mandate_id: string; mandate_rev?: number | null; kind: EpistemicKind; statement: string;
   evidence_ref: string | null; verification_plan: string | null; status: EpistemicStatus; created_at: string;
 }
 export interface ArtifactRow { path: string; sha256: string; byte_size: number; role: ArtifactRecord["role"]; digest_kind: ArtifactDigestKind | null }
 export interface HandoffRow {
   id: string; mandate_id: string; mandate_rev: number; parent_handoff_id: string | null;
-  from_role: string; to_target: string; verdict: HandoffEnvelope["verdict"]; summary: string;
+  from_role: string; node_id?: string | null; to_target: string; verdict: HandoffEnvelope["verdict"]; summary: string;
   artifacts: string; deleted_files: string | null; verified_facts: string; external_sources?: string | null; verification_evidence: string | null;
   verification_scope?: string | null; rework_category?: HandoffEnvelope["reworkCategory"] | null; consultations?: string | null;
   open_risks: string; questions_for_user: string | null; feedback_for_upstream: string | null; observed_usage: string | null; created_at: string;
 }
 export interface JobRow {
-  job_id: string; mandate_id: string | null; hypothesis_id: string | null; idempotency_key: string | null; command: string; cwd: string;
+  job_id: string; mandate_id: string | null; mandate_rev?: number | null; hypothesis_id: string | null; idempotency_key: string | null; command: string; cwd: string;
   pid: number; pgid: number; owner_pid: number | null; owner_start_token?: string | null; process_start_token: string | null;
   input_digest?: string | null; log_path: string; exit_file_path: string; status: JobStatus; exit_code: number | null; started_at: string; ended_at: string | null;
 }
@@ -162,7 +154,8 @@ export const toMandate = (r: MandateRow): Mandate => {
   const evidenceContracts = r.evidence_contracts != null ? safeParseArray<EvidenceContractSpec>(r.evidence_contracts) : undefined;
   const stageDraft = r.stage_draft != null ? safeParseObject<MandateStageDraft>(r.stage_draft) : null;
   return {
-    id: r.id, rev: r.rev, goal: r.goal, constraints: safeParseArray(r.constraints), acceptance: safeParseArray(r.acceptance),
+    id: r.id, rev: r.rev, goal: r.goal, ...(r.user_prompt ? { userPrompt: r.user_prompt } : {}),
+    constraints: safeParseArray(r.constraints), acceptance: safeParseArray(r.acceptance),
     ...(stageDraft ? { stageDraft } : {}), ...(expectedCoverage !== undefined ? { expectedCoverage } : {}),
     ...(evidenceContracts !== undefined ? { evidenceContracts } : {}), status: r.status,
     ...(r.session_id ? { sessionId: r.session_id } : {}), ...(r.flow_id ? { flowId: r.flow_id } : {}),
@@ -170,8 +163,9 @@ export const toMandate = (r: MandateRow): Mandate => {
   };
 };
 export const toEpistemicItem = (r: EpistemicRow): EpistemicItem => ({
-  id: r.id, mandateId: r.mandate_id, kind: r.kind, statement: r.statement,
-  evidenceRef: r.evidence_ref, verificationPlan: r.verification_plan, status: r.status, createdAt: r.created_at,
+  id: r.id, mandateId: r.mandate_id, ...(r.mandate_rev != null ? { mandateRev: Number(r.mandate_rev) } : {}),
+  kind: r.kind, statement: r.statement, evidenceRef: r.evidence_ref, verificationPlan: r.verification_plan,
+  status: r.status, createdAt: r.created_at,
 });
 export const toArtifact = (r: ArtifactRow): ArtifactRecord => ({
   path: r.path, sha256: r.sha256, byteSize: r.byte_size, role: r.role, ...(r.digest_kind ? { digestKind: r.digest_kind } : {}),
@@ -185,7 +179,7 @@ export const toHandoff = (r: HandoffRow): HandoffEnvelope => {
   const consultations = r.consultations != null ? safeParseArray<ConsultationRecord>(r.consultations) : undefined;
   return {
     id: r.id, mandateId: r.mandate_id, mandateRev: r.mandate_rev, parentHandoffId: r.parent_handoff_id,
-    fromRole: r.from_role, toTarget: r.to_target, verdict: r.verdict, summary: r.summary,
+    fromRole: r.from_role, ...(r.node_id ? { nodeId: r.node_id } : {}), toTarget: r.to_target, verdict: r.verdict, summary: r.summary,
     artifacts: safeParseArray(r.artifacts), ...(deletedFiles !== undefined ? { deletedFiles } : {}),
     verifiedFacts: safeParseArray(r.verified_facts), ...(externalSources && externalSources.length > 0 ? { externalSources } : {}),
     ...(verificationEvidence !== undefined ? { verificationEvidence } : {}),
@@ -197,8 +191,8 @@ export const toHandoff = (r: HandoffRow): HandoffEnvelope => {
   };
 };
 export const toJob = (r: JobRow): BackgroundJob => ({
-  jobId: r.job_id, mandateId: r.mandate_id, hypothesisId: r.hypothesis_id,
-  ...(r.idempotency_key != null ? { idempotencyKey: r.idempotency_key } : {}),
+  jobId: r.job_id, mandateId: r.mandate_id, ...(r.mandate_rev != null ? { mandateRev: Number(r.mandate_rev) } : {}),
+  hypothesisId: r.hypothesis_id, ...(r.idempotency_key != null ? { idempotencyKey: r.idempotency_key } : {}),
   command: r.command, cwd: r.cwd, pid: r.pid, pgid: r.pgid,
   ...(r.owner_pid != null ? { ownerPid: r.owner_pid } : {}),
   ...(r.owner_start_token != null ? { ownerStartToken: r.owner_start_token } : {}),

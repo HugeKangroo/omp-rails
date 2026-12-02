@@ -1,7 +1,7 @@
 import { canRoleUseCompanionTool } from "../core/policy.ts";
 import { stricterRoutingMode } from "../core/settings.ts";
 import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
-import { enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
+import { captureUserTranscriptCursor, enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
 import { parsePatchEvidenceContracts, parsePatchExpectedCoverage } from "./flow-scope-sync.ts";
 import { buildAndValidateStartGraph, formatGraphWavesSummary } from "./graph-dispatch.ts";
 import type { WorkspaceHub } from "./hub.ts";
@@ -86,22 +86,29 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   }
 
   const flowId = `flow-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-  const effectiveLeaseMode = isGraphMode ? validation.leaseMode : "write_main";
+  const hasExplicitGraph = Array.isArray(params.nodes) || Boolean(asString(params.preset));
+  const effectiveLeaseMode = hasExplicitGraph ? validation.leaseMode : "write_main";
   const preflightLease = effectiveLeaseMode === "write_main"
     ? targetWs.store.acquireProjectFlowLease(flowId, process.pid)
     : targetWs.store.acquireScopedFlowLease(flowId, effectiveLeaseMode, process.pid);
   try {
-    const reqConstraints = [...new Set([...(followup?.mergedConstraints ?? []), ...(asStringArray(params.constraints) ?? [])])];
+    const reqNonGoals = (asStringArray(params.nonGoals) ?? []).map((g) => (g.toLowerCase().startsWith("non-goal") ? g : `Non-goal: ${g}`));
+    const reqConstraints = [...new Set([...(followup?.mergedConstraints ?? []), ...(asStringArray(params.constraints) ?? []), ...reqNonGoals])];
     const reqAcceptance = [...new Set([...(followup?.pendingVerification ?? []), ...(asStringArray(params.acceptance) ?? [])])];
     const reqCoverage = parsePatchExpectedCoverage(params.expectedCoverage);
     const reqContracts = parsePatchEvidenceContracts(params.evidenceContracts);
+    const rawUserPrompt = !followup
+      ? (asString(params.userPrompt) || captureUserTranscriptCursor(ctx)?.lastUserText?.trim() || hub.inputSync.getCurrentUserText(sid)?.trim() || undefined)
+      : undefined;
     const mandate = (goal || followup)
       ? targetWs.store.upsertMandate({
-          goal: effectiveGoal, constraints: reqConstraints, acceptance: reqAcceptance, flowId,
+          goal: effectiveGoal, ...(rawUserPrompt ? { userPrompt: rawUserPrompt } : {}),
+          constraints: reqConstraints, acceptance: reqAcceptance, flowId,
           ...(reqCoverage !== undefined ? { expectedCoverage: reqCoverage } : {}),
           ...(reqContracts !== undefined ? { evidenceContracts: reqContracts } : {}),
         })
-      : existingMandate!;
+      : (existingMandate!.flowId ? existingMandate! : targetWs.store.upsertMandate({ id: existingMandate!.id, goal: existingMandate!.goal, flowId }));
+    const initiatorText = rawUserPrompt || mandate.userPrompt || effectiveGoal;
     const initialHandoffId = asString(params.initialHandoffId);
     let initialHandoff: HandoffEnvelope | null = initialHandoffId
       ? (targetWs.store.getHandoff(initialHandoffId) ?? (originWs !== targetWs ? originWs.store.getHandoff(initialHandoffId) : null))
@@ -120,10 +127,11 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
         mandateId: mandate.id, initialMandateRev, initialGoal, createdAt: new Date().toISOString(),
       });
     }
+    const effValidation = { ...validation, leaseMode: effectiveLeaseMode };
     const started = await targetWs.startManagedFlow({
-      ctx, originWs, flowId, roles, mandate, initialHandoff, maxRepairRounds, background,
+      ctx, originWs, flowId, roles, mandate, initialHandoff, maxRepairRounds, background, initiatorText,
       ...(background ? {} : { signal, registerSyncWait: (h) => hub.inputSync.registerSyncWait({ sessionId: sid, ws: targetWs, ...h }) }),
-      ...(isGraphMode ? { graphSpec: spec, graphValidation: validation } : {}),
+      ...(isGraphMode ? { graphSpec: spec, graphValidation: effValidation } : {}),
       ...(followup ? { verifiedSourceFlowId: followup.sourceFlowId, inheritedVerificationChecks: followup.inheritedChecks } : {}),
     });
     hub.syncGlobalUi(ctx, originWs);

@@ -8,23 +8,14 @@ import type {
 } from "../core/graph-types.ts";
 import { evaluateHumanReply } from "./human-policy.ts";
 import {
-  buildFlowGraphSnapshot,
-  cloneState,
-  dispatchSingleNode,
-  emitTerminalCleanup,
-  evaluateFlowSettlement,
-  formatWaitingNodesReason,
-  getNodeSpec,
-  getUnmetResumeDependencies,
-  handleRejection,
-  handleResilienceRecovery,
-  makeNodeRuntime,
-  scheduleReadyNodes,
-  type MachineTransitionOptions,
+  areWaitingNodesSingleGroup, buildFlowGraphSnapshot, cloneState, computeHumanOptionsSig, dispatchSingleNode,
+  emitTerminalCleanup, evaluateFlowSettlement, formatWaitingNodesReason, getNodeSpec, getUnmetResumeDependencies,
+  handleMandateRevised, handleRejection, handleResilienceRecovery, makeNodeRuntime, normalizeWaitingQuestionKeyText,
+  scheduleReadyNodes, type MachineTransitionOptions,
 } from "./machine-helpers.ts";
 import type { RoleSpec } from "../core/types.ts";
 
-export { buildFlowGraphSnapshot, type MachineTransitionOptions };
+export { areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, type MachineTransitionOptions };
 
 const TERMINAL_FLOW_STATUSES = new Set([
   "completed", "blocked", "stagnated", "rejected_max_rounds",
@@ -92,7 +83,7 @@ export function transitionFlow(
         next.reason = formatWaitingNodesReason(next, waitingNodes);
         return finish();
       }
-      if (next.status === "waiting_input" && !event.targetNodeId && waitingNodes.length > 1) {
+      if (next.status === "waiting_input" && !event.targetNodeId && waitingNodes.length > 1 && !areWaitingNodesSingleGroup(next, waitingNodes)) {
         next.reason = formatWaitingNodesReason(next, waitingNodes);
         return finish();
       }
@@ -341,6 +332,11 @@ export function transitionFlow(
     }
     case "HUMAN_RESOLVED":
       return transitionFlow(next, { type: "FLOW_RESUME", targetNodeId: event.nodeId, replyText: event.replyText }, nowIso, opts);
+    case "MANDATE_REVISED": {
+      if (isFlowTerminal(next.status)) return { state: next, commands };
+      handleMandateRevised(next, event, commands, nowIso);
+      return finish();
+    }
     case "GRAPH_PATCH": {
       if (isFlowTerminal(next.status)) return { state: next, commands };
       const { patch, validated } = event;

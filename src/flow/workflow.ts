@@ -61,17 +61,11 @@ function expandSingleRoleNode(
 
     if (kind === "human") {
       nodes.push({
-        id,
-        title: ph.title ?? ph.id,
-        kind: "human",
-        dependsOn: deps,
-        parentGroupId: outerNode.id,
+        id, title: ph.title ?? ph.id, kind: "human", dependsOn: deps, parentGroupId: outerNode.id,
         human: {
           prompt: ph.prompt ?? ph.brief ?? ph.title ?? `请确认阶段 ${ph.id} 后继续。`,
-          ...(ph.options ? { options: [...ph.options] } : {}),
-          ...(ph.allowFreeText !== undefined ? { allowFreeText: ph.allowFreeText } : {}),
-          ...(ph.mode ? { mode: ph.mode } : {}),
-          ...(ph.optionActions ? { optionActions: { ...ph.optionActions } } : {}),
+          ...(ph.options ? { options: [...ph.options] } : {}), ...(ph.allowFreeText !== undefined ? { allowFreeText: ph.allowFreeText } : {}),
+          ...(ph.mode ? { mode: ph.mode } : {}), ...(ph.optionActions ? { optionActions: { ...ph.optionActions } } : {}),
         },
       });
       locksAfter.set(ph.id, inheritedLocks);
@@ -85,8 +79,7 @@ function expandSingleRoleNode(
         id, title: ph.title ?? `Gate: ${ph.exitGate!.command}`, kind: "gate", dependsOn: deps, parentGroupId: outerNode.id,
         ...(gateRepairTarget ? { repairTargetNodeId: gateRepairTarget } : {}), localRepairBudget: wf.maxRepairRounds ?? 3,
         gate: {
-          command: ph.exitGate!.command,
-          ...(ph.exitGate!.timeoutSec ? { timeoutSec: ph.exitGate!.timeoutSec } : {}),
+          command: ph.exitGate!.command, ...(ph.exitGate!.timeoutSec ? { timeoutSec: ph.exitGate!.timeoutSec } : {}),
           ...(ph.exitGate!.expectExitCode !== undefined ? { expectExitCode: ph.exitGate!.expectExitCode } : {}),
           ...(ph.exitGate!.parseJsonMetricsPath ? { parseJsonMetricsPath: ph.exitGate!.parseJsonMetricsPath } : {}),
           ...(gateRepairTarget ? { repairTargetNodeId: gateRepairTarget } : {}),
@@ -97,30 +90,18 @@ function expandSingleRoleNode(
     }
 
     const isFinal = deliveryCheck.deliveryPhaseIds.has(ph.id);
-    const mergedChecks = [
-      ...new Set([
-        ...(isFinal ? (baseRole.exit.requiredChecks ?? []) : []),
-        ...(ph.requiredChecks ?? []),
-        ...(isFinal ? (outerNode.requiredChecks ?? []) : []),
-      ]),
-    ];
-    const outerCov = isFinal && outerNode.expectedCoverage?.length
-      ? outerNode.expectedCoverage.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] }))
-      : undefined;
-    const outerContracts = isFinal && outerNode.evidenceContracts?.length
-      ? outerNode.evidenceContracts.map((c) => ({ ...c, ...(c.incompleteStatusValues ? { incompleteStatusValues: [...c.incompleteStatusValues] } : {}) }))
-      : undefined;
+    const mergedChecks = [...new Set([...(isFinal ? (baseRole.exit.requiredChecks ?? []) : []), ...(ph.requiredChecks ?? []), ...(isFinal ? (outerNode.requiredChecks ?? []) : [])])];
+    const outerCov = isFinal && outerNode.expectedCoverage?.length ? outerNode.expectedCoverage.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] })) : undefined;
+    const outerContracts = isFinal && outerNode.evidenceContracts?.length ? outerNode.evidenceContracts.map((c) => ({ ...c, ...(c.incompleteStatusValues ? { incompleteStatusValues: [...c.incompleteStatusValues] } : {}) })) : undefined;
     const applied = applyPhasePermissions(scopedBase, ph, inheritedLocks, isFinal);
     if (!applied.ok) throw new Error(`Node "${outerNode.id}": ${applied.reason}`);
     const phaseLocks = applied.nextCumulativeProtected;
-    locksAfter.set(ph.id, phaseLocks);
-    lockedById[id] = [...phaseLocks];
+    locksAfter.set(ph.id, phaseLocks); lockedById[id] = [...phaseLocks];
     const effPhaseRole: RoleSpec = mergedChecks.length > 0 || outerCov?.length || outerContracts?.length
       ? {
           ...applied.role,
           exit: {
-            ...applied.role.exit,
-            ...(mergedChecks.length > 0 ? { requiredChecks: mergedChecks } : {}),
+            ...applied.role.exit, ...(mergedChecks.length > 0 ? { requiredChecks: mergedChecks } : {}),
             ...(outerCov?.length ? { expectedCoverage: [...(applied.role.exit.expectedCoverage ?? []), ...outerCov] } : {}),
             ...(outerContracts?.length ? { evidenceContracts: [...(applied.role.exit.evidenceContracts ?? []), ...outerContracts] } : {}),
           },

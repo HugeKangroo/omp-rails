@@ -1,40 +1,22 @@
-import type {
-  HumanNodeMode,
-  HumanOptionAction,
-  RoleWorkflowExitGateSpec,
-  RoleWorkflowPhaseSpec,
-  RoleWorkflowSpec,
-} from "../core/graph-types.ts";
-import {
-  applyPhasePermissions,
-  resolveGateRepairTargetPhase,
-  resolveTopologicalWorkflowPhases,
-  resolveWorkflowDeliveryPhaseIds,
-} from "../core/scope.ts";
+import type { HumanNodeMode, HumanOptionAction, RoleWorkflowExitGateSpec, RoleWorkflowPhaseSpec, RoleWorkflowSpec } from "../core/graph-types.ts";
+import { applyPhasePermissions, resolveGateRepairTargetPhase, resolveTopologicalWorkflowPhases, resolveWorkflowDeliveryPhaseIds } from "../core/scope.ts";
 import type { EvidenceContractSpec, ExpectedCoverageSpec, RoleSpec } from "../core/types.ts";
 
 const PHASE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const WORKFLOW_KEYS: Record<string, true> = {
-  session: true, repair_entry: true, delivery_phase: true, max_repair_rounds: true, phases: true,
-};
+const WORKFLOW_KEYS: Record<string, true> = { session: true, repair_entry: true, delivery_phase: true, max_repair_rounds: true, phases: true };
 const PHASE_KEYS: Record<string, true> = {
-  id: true, title: true, kind: true, depends_on: true, tools: true, writable: true,
-  lock_protected: true, exit_artifacts: true, required_checks: true, exit_gate: true, repair_target: true, prompt: true, brief: true,
-  options: true, allow_free_text: true, mode: true, option_actions: true,
-  max_attempts: true, fallback_models: true,
+  id: true, title: true, kind: true, depends_on: true, tools: true, writable: true, lock_protected: true, exit_artifacts: true,
+  required_checks: true, exit_gate: true, repair_target: true, prompt: true, brief: true, options: true, allow_free_text: true,
+  mode: true, option_actions: true, max_attempts: true, fallback_models: true,
 };
 const GATE_KEYS: Record<string, true> = { command: true, timeout_sec: true, expect_exit_code: true, parse_json_metrics_path: true };
 const HUMAN_ACTIONS = new Set<HumanOptionAction>(["proceed", "hold", "cancel"]);
 
 function parseOptionActions(raw: unknown, field: string, filePath: string): Record<string, HumanOptionAction> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error(`${field} must be an object mapping option label to proceed|hold|cancel in ${filePath}`);
-  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`${field} must be an object mapping option label to proceed|hold|cancel in ${filePath}`);
   const out: Record<string, HumanOptionAction> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (!k.trim() || typeof v !== "string" || !HUMAN_ACTIONS.has(v as HumanOptionAction)) {
-      throw new Error(`${field}["${k}"] must be "proceed", "hold", or "cancel" in ${filePath}`);
-    }
+    if (!k.trim() || typeof v !== "string" || !HUMAN_ACTIONS.has(v as HumanOptionAction)) throw new Error(`${field}["${k}"] must be "proceed", "hold", or "cancel" in ${filePath}`);
     out[k.trim()] = v as HumanOptionAction;
   }
   return out;
