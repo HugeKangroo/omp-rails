@@ -124,10 +124,10 @@ export type FlowEvent =
   | { type: "NODE_NEEDS_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; questions: string[]; sessionWarm?: boolean }
   | { type: "NODE_REJECTED"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; targetNodeId?: string; feedback: string; syncedGoal?: string }
   | { type: "NODE_BLOCKED"; nodeId: string; stageId?: string; handoff?: HandoffEnvelope; reason: string; syncedGoal?: string }
-  | { type: "NODE_VIOLATION"; nodeId: string; stageId?: string; violations: string[]; reason: string }
-  | { type: "NODE_ABORTED_BY_SUPERVISOR"; nodeId: string; stageId?: string; reason: string }
-  | { type: "NODE_HOST_ERROR"; nodeId: string; stageId?: string; error: string; retryable: boolean; currentModel?: string }
-  | { type: "NODE_STALLED"; nodeId: string; stageId?: string; idleSec: number; currentModel?: string }
+  | { type: "NODE_VIOLATION"; nodeId: string; stageId?: string; violations: string[]; reason: string; observedUsage?: UsageSummary | null }
+  | { type: "NODE_ABORTED_BY_SUPERVISOR"; nodeId: string; stageId?: string; reason: string; observedUsage?: UsageSummary | null }
+  | { type: "NODE_HOST_ERROR"; nodeId: string; stageId?: string; error: string; retryable: boolean; currentModel?: string; observedUsage?: UsageSummary | null }
+  | { type: "NODE_STALLED"; nodeId: string; stageId?: string; idleSec: number; currentModel?: string; observedUsage?: UsageSummary | null }
   | { type: "GATE_COMPLETED"; nodeId: string; stageId?: string; passed: boolean; evidence: VerificationEvidenceRecord; handoff?: HandoffEnvelope; feedback?: string }
   | {
       type: "MERGE_COMPLETED";

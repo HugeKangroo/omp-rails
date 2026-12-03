@@ -814,10 +814,12 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
             for (const fn of guardHandlers.get("tool_execution_end") ?? []) fn({ toolCallId, toolName, args, isError: false });
           };
           const isVision = String(opts.customSystemPrompt).includes("Active Role: vision");
+          const sessionMessages: any[] = [];
           return {
             session: {
-              messages: [{ role: "assistant", usage: { input: 30, output: 15, cost: { total: 0.0005 } } }],
+              messages: sessionMessages,
               async prompt(promptText: string) {
+                sessionMessages.push({ role: "assistant", usage: { input: 30, output: 15, cost: { total: 0.0005 } } });
                 if (isVision) {
                   emitEnd("vis-read-1", "read", { path: "artifacts/vis/badcases.png" });
                   await handoffTool.execute("vh-1", {

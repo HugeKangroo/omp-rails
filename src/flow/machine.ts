@@ -39,15 +39,18 @@ function isStaleNodeEvent(state: FlowMachineState, nodeId: string, eventStageId?
   return false;
 }
 
-function addEnvelopeUsage(state: FlowMachineState, handoff?: HandoffEnvelope | null): void {
-  const u = handoff?.observedUsage;
-  if (!u) return;
+function addObservedUsage(state: FlowMachineState, usage?: import("../core/types.ts").UsageSummary | null): void {
+  if (!usage) return;
   const cur = state.totalUsage ?? { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   state.totalUsage = {
-    inputTokens: cur.inputTokens + u.inputTokens,
-    outputTokens: cur.outputTokens + u.outputTokens,
-    costUsd: cur.costUsd + u.costUsd,
+    inputTokens: cur.inputTokens + usage.inputTokens,
+    outputTokens: cur.outputTokens + usage.outputTokens,
+    costUsd: cur.costUsd + usage.costUsd,
   };
+}
+
+function addEnvelopeUsage(state: FlowMachineState, handoff?: HandoffEnvelope | null): void {
+  addObservedUsage(state, handoff?.observedUsage);
 }
 
 export function createInitialFlowState(input: {
@@ -354,6 +357,7 @@ export function transitionFlow(
     }
     case "NODE_VIOLATION": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      addObservedUsage(next, event.observedUsage);
       const rt = next.nodes[event.nodeId]!;
       rt.status = "violation"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = event.reason;
       for (const id of next.nodeOrder) if (next.nodes[id]!.status === "running") commands.push({ type: "ABORT_NODE", nodeId: id, reason: event.reason });
@@ -363,6 +367,7 @@ export function transitionFlow(
     }
     case "NODE_ABORTED_BY_SUPERVISOR": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      addObservedUsage(next, event.observedUsage);
       const rt = next.nodes[event.nodeId]!;
       rt.status = "failed"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = event.reason;
       for (const id of next.nodeOrder) if (next.nodes[id]!.status === "running") commands.push({ type: "ABORT_NODE", nodeId: id, reason: event.reason });
@@ -372,11 +377,13 @@ export function transitionFlow(
     }
     case "NODE_HOST_ERROR": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      addObservedUsage(next, event.observedUsage);
       handleResilienceRecovery(next, event.nodeId, event.error, event.retryable, event.currentModel, commands, nowIso);
       return finish();
     }
     case "NODE_STALLED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      addObservedUsage(next, event.observedUsage);
       handleResilienceRecovery(next, event.nodeId, `Stream stalled for ${event.idleSec}s`, true, event.currentModel, commands, nowIso);
       return finish();
     }

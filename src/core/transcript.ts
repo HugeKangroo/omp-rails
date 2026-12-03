@@ -1,6 +1,8 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { recordDiagnostic } from "./diagnostics.ts";
+import type { ReadOnlyIsolationMode } from "./sandbox.ts";
+import { MAX_ARCHIVED_FLOW_RUNS } from "./store-schema.ts";
 import type { ObservedToolCall, UsageSummary } from "./types.ts";
 
 export interface StageTranscriptInput {
@@ -19,6 +21,68 @@ export interface StageTranscriptInput {
   messages: readonly unknown[];
   observedCalls: readonly ObservedToolCall[];
   error?: string | null;
+  readOnlyIsolationMode?: ReadOnlyIsolationMode;
+  maxRetainedFlows?: number;
+}
+
+export function redactTranscriptSecrets(raw: string): string {
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]")
+    .replace(/\b([A-Za-z0-9_]*?(?:api[_-]?key|token|secret|password|authorization))\s*([=:])\s*(["']?)([^\s"'\\,;}\]&]+)\3/gi, "$1$2$3[REDACTED]$3")
+    .replace(/(https?:\/\/)([^/@\s:]+):([^/@\s]+)@/gi, "$1[REDACTED]:[REDACTED]@");
+}
+
+function redactStructuredValue<T>(val: T): T {
+  if (typeof val === "string") return redactTranscriptSecrets(val) as unknown as T;
+  if (Array.isArray(val)) return val.map((item) => redactStructuredValue(item)) as unknown as T;
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      out[k] = redactStructuredValue(v);
+    }
+    return out as T;
+  }
+  return val;
+}
+
+function ensureEnhanceGitignore(projectCwd: string): void {
+  const enhanceDir = path.join(projectCwd, ".omp-enhance");
+  const gitignorePath = path.join(enhanceDir, ".gitignore");
+  if (!existsSync(gitignorePath)) {
+    mkdirSync(enhanceDir, { recursive: true });
+    writeFileSync(gitignorePath, "*\n", "utf8");
+  }
+}
+
+export function pruneArchivedTranscriptDirs(
+  projectCwd: string,
+  keepFlowId: string,
+  maxRetainedFlows = MAX_ARCHIVED_FLOW_RUNS,
+): number {
+  const transcriptsRoot = path.join(projectCwd, ".omp-enhance", "transcripts");
+  if (!existsSync(transcriptsRoot) || maxRetainedFlows < 1) return 0;
+  const keepSeg = safeSegment(keepFlowId);
+  const dirs = readdirSync(transcriptsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+  if (dirs.length <= maxRetainedFlows) return 0;
+  const candidates = dirs
+    .filter((d) => d.name !== keepSeg)
+    .map((d) => {
+      const fullPath = path.join(transcriptsRoot, d.name);
+      let mtimeMs = 0;
+      try { mtimeMs = statSync(fullPath).mtimeMs; } catch {}
+      return { name: d.name, fullPath, mtimeMs };
+    })
+    .sort((a, b) => (a.mtimeMs !== b.mtimeMs ? a.mtimeMs - b.mtimeMs : a.name.localeCompare(b.name)));
+  const excess = dirs.length - maxRetainedFlows;
+  let removed = 0;
+  for (let i = 0; i < excess && i < candidates.length; i += 1) {
+    try {
+      rmSync(candidates[i]!.fullPath, { recursive: true, force: true });
+      removed += 1;
+    } catch {}
+  }
+  return removed;
 }
 
 const safeSegment = (raw: string): string =>
@@ -77,10 +141,10 @@ export function persistStageTranscript(input: StageTranscriptInput): string | nu
   try {
     const relPath = resolveStageTranscriptRelPath(input.flowId, input.stageId);
     const absPath = path.join(input.projectCwd, relPath);
+    ensureEnhanceGitignore(input.projectCwd);
     mkdirSync(path.dirname(absPath), { recursive: true });
-    const lines: string[] = [];
-    lines.push(
-      JSON.stringify({
+    const rows: Array<Record<string, unknown>> = [
+      {
         kind: "stage_meta",
         flowId: input.flowId,
         stageId: input.stageId,
@@ -88,46 +152,39 @@ export function persistStageTranscript(input: StageTranscriptInput): string | nu
         roleId: input.roleId,
         modelLabel: input.modelLabel,
         execCwd: input.execCwd,
+        ...(input.readOnlyIsolationMode ? { readOnlyIsolationMode: input.readOnlyIsolationMode } : {}),
         startedAt: input.startedAt,
         endedAt: input.endedAt,
-      }),
-    );
+      },
+    ];
     for (let i = 0; i < input.messages.length; i++) {
-      lines.push(
-        JSON.stringify({
-          kind: "message",
-          index: i,
-          ...summarizeMessageItem(input.messages[i]),
-        }),
-      );
+      rows.push({ kind: "message", index: i, ...summarizeMessageItem(input.messages[i]) });
     }
     for (const call of input.observedCalls) {
-      lines.push(
-        JSON.stringify({
-          kind: "tool_call",
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          isError: call.isError,
-          ...(call.summary ? { summary: call.summary } : {}),
-          ...(call.command ? { command: call.command } : {}),
-          ...(call.exitCode !== undefined ? { exitCode: call.exitCode } : {}),
-          ...(call.outputSnippet ? { outputSnippet: call.outputSnippet } : {}),
-          touchedPaths: call.touchedPaths,
-          timestamp: call.timestamp,
-        }),
-      );
+      rows.push({
+        kind: "tool_call",
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        isError: call.isError,
+        ...(call.summary ? { summary: call.summary } : {}),
+        ...(call.command ? { command: call.command } : {}),
+        ...(call.exitCode !== undefined ? { exitCode: call.exitCode } : {}),
+        ...(call.outputSnippet ? { outputSnippet: call.outputSnippet } : {}),
+        touchedPaths: call.touchedPaths,
+        timestamp: call.timestamp,
+      });
     }
-    lines.push(
-      JSON.stringify({
-        kind: "stage_outcome",
-        verdict: input.verdict,
-        usage: input.usage,
-        assistantText: input.assistantText,
-        ...(input.error ? { error: input.error } : {}),
-        endedAt: input.endedAt,
-      }),
-    );
+    rows.push({
+      kind: "stage_outcome",
+      verdict: input.verdict,
+      usage: input.usage,
+      assistantText: input.assistantText,
+      ...(input.error ? { error: input.error } : {}),
+      endedAt: input.endedAt,
+    });
+    const lines = rows.map((row) => JSON.stringify(redactStructuredValue(row)));
     writeFileSync(absPath, `${lines.join("\n")}\n`, "utf8");
+    pruneArchivedTranscriptDirs(input.projectCwd, input.flowId, input.maxRetainedFlows);
     return relPath;
   } catch (err) {
     recordDiagnostic("transcript:persist", `Failed to write transcript for stage "${input.stageId}"`, {

@@ -230,13 +230,32 @@ export async function executeFlowGraph(
         if (input.signal?.aborted || input.observer?.isCancelled?.()) pushEvent({ type: "FLOW_CANCEL", reason: res.reason });
         return;
       }
-      if (res.status === "violation") { pushEvent({ type: "NODE_VIOLATION", nodeId: cmd.nodeId, stageId: cmd.stageId, violations: res.violations, reason: res.reason }); return; }
-      if (res.status === "aborted_by_supervisor") { pushEvent({ type: "NODE_ABORTED_BY_SUPERVISOR", nodeId: cmd.nodeId, stageId: cmd.stageId, reason: res.reason }); return; }
-      if (res.status === "stalled") { pushEvent({ type: "NODE_STALLED", nodeId: cmd.nodeId, stageId: cmd.stageId, idleSec: res.idleSec, currentModel: res.modelLabel }); return; }
+      if (res.status === "violation") {
+        pushEvent({
+          type: "NODE_VIOLATION", nodeId: cmd.nodeId, stageId: cmd.stageId, violations: res.violations, reason: res.reason,
+          ...(res.observedUsage ? { observedUsage: res.observedUsage } : {}),
+        });
+        return;
+      }
+      if (res.status === "aborted_by_supervisor") {
+        pushEvent({
+          type: "NODE_ABORTED_BY_SUPERVISOR", nodeId: cmd.nodeId, stageId: cmd.stageId, reason: res.reason,
+          ...(res.observedUsage ? { observedUsage: res.observedUsage } : {}),
+        });
+        return;
+      }
+      if (res.status === "stalled") {
+        pushEvent({
+          type: "NODE_STALLED", nodeId: cmd.nodeId, stageId: cmd.stageId, idleSec: res.idleSec, currentModel: res.modelLabel,
+          ...(res.observedUsage ? { observedUsage: res.observedUsage } : {}),
+        });
+        return;
+      }
       pushEvent({
         type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, stageId: cmd.stageId, error: res.reason,
         retryable: res.status === "host_error" ? Boolean(res.retryable) : false,
         ...(res.status === "host_error" && res.modelLabel ? { currentModel: res.modelLabel } : {}),
+        ...(res.observedUsage ? { observedUsage: res.observedUsage } : {}),
       });
       return;
     }

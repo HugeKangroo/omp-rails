@@ -31,6 +31,12 @@ export function isMacOsSandboxExecAvailable(): boolean {
   return cachedSandboxExecAvailable;
 }
 
+export type ReadOnlyIsolationMode = "kernel_sandbox_exec" | "post_turn_snapshot";
+
+export function getReadOnlyIsolationMode(): ReadOnlyIsolationMode {
+  return isMacOsSandboxExecAvailable() ? "kernel_sandbox_exec" : "post_turn_snapshot";
+}
+
 export function buildReadOnlySandboxProfile(writableTempDirs: readonly string[]): string {
   const allowedSubpaths = new Set<string>();
   for (const raw of writableTempDirs) {

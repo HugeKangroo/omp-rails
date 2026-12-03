@@ -67,13 +67,13 @@ export interface ExecuteRoleStepInput {
 }
 export type ExecuteRoleStepResult =
   | { ok: true; envelope: HandoffEnvelope; sessionWarm?: boolean; modelLabel?: string; localChecklist?: { acceptance: string[]; constraints: string[] } | null }
-  | { ok: false; status: "violation"; violations: string[]; reason: string }
-  | { ok: false; status: "host_error"; reason: string; hostError: string; retryable?: boolean; modelLabel?: string }
-  | { ok: false; status: "stalled"; reason: string; idleSec: number; modelLabel?: string }
-  | { ok: false; status: "missing_handoff"; reason: string }
-  | { ok: false; status: "aborted_by_supervisor"; reason: string; decision: SupervisorDecision }
-  | { ok: false; status: "revision_preempted"; reason: string }
-  | { ok: false; status: "cancelled"; reason: string };
+  | { ok: false; status: "violation"; violations: string[]; reason: string; observedUsage?: UsageSummary | null }
+  | { ok: false; status: "host_error"; reason: string; hostError: string; retryable?: boolean; modelLabel?: string; observedUsage?: UsageSummary | null }
+  | { ok: false; status: "stalled"; reason: string; idleSec: number; modelLabel?: string; observedUsage?: UsageSummary | null }
+  | { ok: false; status: "missing_handoff"; reason: string; observedUsage?: UsageSummary | null }
+  | { ok: false; status: "aborted_by_supervisor"; reason: string; decision: SupervisorDecision; observedUsage?: UsageSummary | null }
+  | { ok: false; status: "revision_preempted"; reason: string; observedUsage?: UsageSummary | null }
+  | { ok: false; status: "cancelled"; reason: string; observedUsage?: UsageSummary | null };
 
 function taskPromptFor(input: {
   role: RoleSpec; nodeId?: string; mandate: Mandate; upstreamHandoff: HandoffEnvelope | null; upstreamHandoffs?: readonly HandoffEnvelope[];
@@ -169,20 +169,20 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
   if (outcome.preemptedForRevision && !outcome.envelope && !input.signal?.aborted && !input.observer?.isCancelled?.()) {
     const reason = `[stage:${input.role.id}] Superseded by mandate revision; restarting on latest revision.`;
     input.observer?.onStageEnd?.(stageId, { status: "aborted", outcome, reason });
-    return { ok: false, status: "revision_preempted", reason };
+    return { ok: false, status: "revision_preempted", reason, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
   }
   if (outcome.cancelledByUser || input.signal?.aborted || input.observer?.isCancelled?.()) {
     input.observer?.onStageEnd?.(stageId, { status: "aborted", outcome, reason: "Cancelled by user." });
-    return { ok: false, status: "cancelled", reason: "Cancelled by user." };
+    return { ok: false, status: "cancelled", reason: "Cancelled by user.", ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
   }
   if (outcome.stalled && !outcome.envelope) {
     const reason = `[stage:${input.role.id}] Stream stalled for ${outcome.stalled.idleSec}s.`;
     input.observer?.onStageEnd?.(stageId, { status: "host_error", outcome, reason, hostError: reason });
-    return { ok: false, status: "stalled", reason, idleSec: outcome.stalled.idleSec, modelLabel: outcome.stalled.currentModel ?? outcome.modelLabel };
+    return { ok: false, status: "stalled", reason, idleSec: outcome.stalled.idleSec, modelLabel: outcome.stalled.currentModel ?? outcome.modelLabel, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
   }
   if (outcome.abortedBySupervisor && !outcome.envelope) {
     input.observer?.onStageEnd?.(stageId, { status: "aborted", outcome, reason: outcome.abortedBySupervisor.reason });
-    return { ok: false, status: "aborted_by_supervisor", reason: outcome.abortedBySupervisor.reason, decision: outcome.abortedBySupervisor };
+    return { ok: false, status: "aborted_by_supervisor", reason: outcome.abortedBySupervisor.reason, decision: outcome.abortedBySupervisor, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
   }
 
   const after = snapshotWorkspace(input.cwd);
@@ -199,17 +199,17 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     const findingNote = findings.length > 0 ? ` | Preserved findings: ${findings.map((f) => f.slice(0, 180)).join(" ; ")}` : "";
     const reason = `Role "${input.role.id}" ${label}: ${allViolations.join(", ")}${note}${findingNote}`;
     input.observer?.onStageEnd?.(stageId, { status: "violation", outcome, reason });
-    return { ok: false, status: "violation", violations: allViolations, reason };
+    return { ok: false, status: "violation", violations: allViolations, reason, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
   }
   if (!outcome.envelope) {
     if (outcome.hostError) {
       const reason = `[stage:${input.role.id}] Host/model error: ${outcome.hostError}`;
       input.observer?.onStageEnd?.(stageId, { status: "host_error", outcome, reason, hostError: outcome.hostError });
-      return { ok: false, status: "host_error", reason, hostError: outcome.hostError, retryable: outcome.retryableHostError, modelLabel: outcome.modelLabel };
+      return { ok: false, status: "host_error", reason, hostError: outcome.hostError, retryable: outcome.retryableHostError, modelLabel: outcome.modelLabel, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
     }
     const reason = `[stage:${input.role.id}] Role ended without calling enhance_handoff.`;
     input.observer?.onStageEnd?.(stageId, { status: "missing_handoff", outcome, reason });
-    return { ok: false, status: "missing_handoff", reason };
+    return { ok: false, status: "missing_handoff", reason, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
   }
   if (outcome.usage && !outcome.envelope.observedUsage) {
     outcome.envelope = { ...outcome.envelope, observedUsage: outcome.usage };

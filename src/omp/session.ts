@@ -1,6 +1,6 @@
 import { canRoleDelegateTo, isRoleReadOnly, resolveRoleActiveTools, roleAllowsMcp, summarizeToolCall, TurnTracker } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, normalizeUsageSummary, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
-import { execReadOnlySandboxedBash } from "../core/sandbox.ts";
+import { execReadOnlySandboxedBash, getReadOnlyIsolationMode } from "../core/sandbox.ts";
 import { persistStageTranscript } from "../core/transcript.ts";
 import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, ObservedToolCall, RoleSpec, SupervisorDecision, UsageSummary } from "../core/types.ts";
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
@@ -88,15 +88,20 @@ export function countActiveAsyncJobs(session: any, hostCtx?: any): number {
   }
   return 0;
 }
-function extractSessionUsage(session: any): UsageSummary | null {
-  const messages: any[] = Array.isArray(session?.messages) ? session.messages : [];
-  let inputTokens = 0, outputTokens = 0, costUsd = 0, found = false;
-  for (const msg of messages) {
-    if (msg?.role !== "assistant") continue;
-    const u = normalizeUsageSummary(msg.usage);
-    if (u) { found = true; inputTokens += u.inputTokens; outputTokens += u.outputTokens; costUsd += u.costUsd; }
+export function extractSessionUsage(session: any, startIndex = 0): UsageSummary | null {
+  if (Array.isArray(session?.messages)) {
+    const messages: any[] = session.messages;
+    let inputTokens = 0, outputTokens = 0, costUsd = 0, found = false;
+    for (let i = Math.max(0, startIndex); i < messages.length; i++) {
+      const msg = messages[i];
+      if (msg?.role !== "assistant") continue;
+      const u = normalizeUsageSummary(msg.usage);
+      if (u) { found = true; inputTokens += u.inputTokens; outputTokens += u.outputTokens; costUsd += u.costUsd; }
+    }
+    if (found) return { inputTokens, outputTokens, costUsd };
+    if (startIndex > 0 || messages.length > 0) return null;
   }
-  return found ? { inputTokens, outputTokens, costUsd } : normalizeUsageSummary(session?.getLastAssistantMessage?.()?.usage);
+  return normalizeUsageSummary(session?.getLastAssistantMessage?.()?.usage);
 }
 const lastAssistantErroredOrAborted = (session: any): boolean => {
   const last = session?.getLastAssistantMessage?.();
@@ -231,7 +236,7 @@ export function createOmpRoleSessionRunner(
               openRisks: params.openRisks, questionsForUser, feedbackForUpstream: params.feedbackForUpstream,
               verificationScope: parseVerificationScopeParam(params.verificationScope),
               reworkCategory: parseReworkCategoryParam(params.reworkCategory),
-              observedUsage: extractSessionUsage(childSession), isConsultation: Boolean(consultRole),
+              observedUsage: extractSessionUsage(childSession, cur.turnStartMessageIndex), isConsultation: Boolean(consultRole),
               visionCapable: cur.visionCapable, hasVisionConsultant, consultations: cur.consultations,
               nodeId: cur.stepCtx.nodeId, nodeAcceptance: cur.stepCtx.nodeAcceptance,
               isFinalContractStage: cur.stepCtx.isFinalContractStage, concurrentPeerWritableGlobs: cur.stepCtx.concurrentPeerWritableGlobs,
@@ -433,7 +438,7 @@ export function createOmpRoleSessionRunner(
           recordWarmConditioningBaseline(activeHandle, stepCtx);
         }
       }
-      bindings.turnStartMessageIndex = Array.isArray(childSession?.messages) ? childSession.messages.length : 0;
+      bindings.turnStartMessageIndex = warmHandle && Array.isArray(childSession?.messages) ? childSession.messages.length : 0;
 
       let suppressSteerUntilMs = 0, sessionStreamEvents = 0;
       const unsubActivity = typeof childSession?.subscribe === "function" ? childSession.subscribe((ev?: any) => {
@@ -453,7 +458,7 @@ export function createOmpRoleSessionRunner(
         }, stageId);
         await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, ...(stepCtx.nodeId ? { nodeId: stepCtx.nodeId } : {}), stageId, phase: "mid_stage" });
         const finish = (abortedBySupervisor: SupervisorDecision | null = null, supervisorDecisions: readonly SupervisorDecision[] = []): RoleTurnOutcome => {
-          const cur = turnRef.current, baseUsage = extractSessionUsage(childSession);
+          const cur = turnRef.current, baseUsage = extractSessionUsage(childSession, cur.turnStartMessageIndex);
           let usage: UsageSummary | null = baseUsage ? { ...baseUsage } : null;
           for (const d of supervisorDecisions) {
             if (!d.usage) continue;
@@ -473,26 +478,18 @@ export function createOmpRoleSessionRunner(
             ?? (cancelled ? "cancelled" : preempted ? "revision_preempted" : abortedBySupervisor ? "aborted_by_supervisor" : stalled ? "stalled" : hostError ? "host_error" : "missing_handoff");
           const transcriptPath = stepCtx.flowId
             ? persistStageTranscript({
-                projectCwd: stepCtx.projectCwd ?? stepCtx.cwd,
-                flowId: stepCtx.flowId,
-                stageId,
-                nodeId: stepCtx.nodeId,
-                roleId: stepCtx.role.id,
-                modelLabel: effectiveModelLabel,
-                execCwd: stepCtx.cwd,
-                startedAt: stageStartedAt,
-                endedAt: new Date().toISOString(),
-                verdict: verdictLabel,
-                usage,
-                assistantText,
-                messages: turnMessages,
-                observedCalls,
+                projectCwd: stepCtx.projectCwd ?? stepCtx.cwd, flowId: stepCtx.flowId, stageId, nodeId: stepCtx.nodeId,
+                roleId: stepCtx.role.id, modelLabel: effectiveModelLabel, execCwd: stepCtx.cwd,
+                ...(isRoleReadOnly(stepCtx.role) ? { readOnlyIsolationMode: getReadOnlyIsolationMode() } : {}),
+                startedAt: stageStartedAt, endedAt: new Date().toISOString(), verdict: verdictLabel,
+                usage, assistantText, messages: turnMessages, observedCalls,
                 error: hostError ?? abortedBySupervisor?.reason ?? null,
               })
             : null;
           if (cur.submittedEnvelope) {
             let updated = false;
-            if (usage && !cur.submittedEnvelope.observedUsage) {
+            const prevU = cur.submittedEnvelope.observedUsage;
+            if (usage && (!prevU || prevU.inputTokens !== usage.inputTokens || prevU.outputTokens !== usage.outputTokens || prevU.costUsd !== usage.costUsd)) {
               cur.submittedEnvelope = { ...cur.submittedEnvelope, observedUsage: usage };
               updated = true;
             }

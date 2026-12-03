@@ -76,9 +76,17 @@ export async function executeCancelFlow(
     const snap = targetWs.room.getSnapshot();
     return { cancelled, cwd: targetWs.cwd, flowId: snap.flowId, status: snap.status };
   }
-  const activeLease = !targetWs.store.isClosed() ? targetWs.store.getProjectFlowLease() : null;
+  const activeLease = !targetWs.store.isClosed()
+    ? (targetWs.store.getProjectFlowLease() ?? targetWs.store.listActiveFlowLeases()[0] ?? null)
+    : null;
   if (activeLease) {
-    return { cancelled: false, cwd: targetWs.cwd, flowId: activeLease.flowId, status: "running", reason: `Flow "${activeLease.flowId}" is actively running in another OMP window (pid=${activeLease.ownerPid}).` };
+    return {
+      cancelled: false,
+      cwd: targetWs.cwd,
+      flowId: activeLease.flowId,
+      status: "running",
+      reason: `Flow "${activeLease.flowId}" is actively running in another OMP window (pid=${activeLease.ownerPid}).`,
+    };
   }
   const snap = targetWs.room.getSnapshot();
   return { cancelled: false, cwd: targetWs.cwd, flowId: snap.flowId, status: snap.status, reason: "No running Flow in target workspace." };

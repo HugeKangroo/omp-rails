@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
+import { getReadOnlyIsolationMode } from "../core/sandbox.ts";
 import { formatStageTranscriptPreview, listFlowTranscriptFiles } from "../core/transcript.ts";
 import { auditDecisionTrail, formatDecisionTrail, getDecisionTrailPath } from "../flow/decision-trail.ts";
 import { inspectFlowDiff, undoFlowChanges } from "../flow/worktree.ts";
@@ -132,19 +133,27 @@ function renderCoordStatusCard(
   const escThreshold = s.escalateToBrainAfterFailures ?? 2;
   const escUi = s.brainModel?.trim() && escThreshold > 0 ? `连续失败 ${escThreshold} 次自动升级大脑` : "未启用";
   const rSrc = routingSourceLabel(ws), packsUi = s.enabledPacks?.length ? s.enabledPacks.join(",") : "无(纯通用默认)";
+  const roIso = getReadOnlyIsolationMode();
+  const roIsoUi = roIso === "kernel_sandbox_exec" ? "kernel_sandbox_exec (macOS sandbox-exec)" : "post_turn_snapshot (快照兜底)";
   const uiText = [
     "SuperAgent 总控状态", `• 当前模式: ${modeDesc}`,
     ...(modelInfo.known ? [`• 当前模型: ${modelInfo.label ?? "未配置（请先执行 /login 登录或 /model 选择模型）"}`] : []),
     `• 双模型协作: 大脑=${brainLabel} · 执行=${workerLabel} · 卡壳升级=${escUi}`,
     `• 可用编制: ${visible.length} 个角色 (${visible.map((r) => r.id).join(", ")})`,
     `• 运行设置: 默认模式=${effectiveDefault} · 督导=${supUi} · 最大返修=${s.flowMaxRepairRounds}轮 · 派单确认=${s.flowRoutingMode}${rSrc.detail} · 特化包=${packsUi}`,
+    `• 安全隔离: 只读专员=${roIsoUi}`,
     "• 受管项目:", ...uiProjects,
     "提示: /coord 开启总秘书 · /coord skill 显式思考技能 · /coord btw 不打断顺便问 · /coord trust <dir> 授权项目 · /role 配置专员 · /flow 监控/trail 审计",
   ].join("\n");
+  const packsSummary = s.enabledPacks?.length ? s.enabledPacks.join(",") : "none";
+  const settingsLine = `Settings: defaultRole=${effectiveDefault}, supervisorEnabled=${s.supervisorEnabled}, supervisorModel=${s.supervisorModel}, `
+    + `supervisorThinking=${s.supervisorThinking}, flowMaxRepairRounds=${s.flowMaxRepairRounds}, `
+    + `flowRoutingMode=${s.flowRoutingMode} (${ws.settingSources?.flowRoutingMode?.layer ?? "default"}), `
+    + `brainModel=${brainLabel}, workerModel=${workerLabel}, escalateToBrainAfterFailures=${escThreshold}, `
+    + `enabledPacks=${packsSummary}, readOnlyIsolation=${roIso}`;
   const cmdOutText = [
     uiText, `Active role: ${activeId ?? "off"}`, `Visible roles: ${visible.length} (${visible.map((r) => r.id).join(", ")})`,
-    `Settings: defaultRole=${effectiveDefault}, supervisorEnabled=${s.supervisorEnabled}, supervisorModel=${s.supervisorModel}, supervisorThinking=${s.supervisorThinking}, flowMaxRepairRounds=${s.flowMaxRepairRounds}, flowRoutingMode=${s.flowRoutingMode} (${ws.settingSources?.flowRoutingMode?.layer ?? "default"}), brainModel=${brainLabel}, workerModel=${workerLabel}, escalateToBrainAfterFailures=${escThreshold}, enabledPacks=${s.enabledPacks?.length ? s.enabledPacks.join(",") : "none"}`,
-    "Projects:", ...metaProjects,
+    settingsLine, "Projects:", ...metaProjects,
   ].join("\n");
   return { uiText, cmdOutText };
 }

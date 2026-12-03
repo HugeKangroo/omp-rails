@@ -42,9 +42,19 @@ export async function executePauseFlow(
     if (!targetWs.store.isClosed()) { try { targetWs.store.resolvePendingFlowInput(cp.flowId, { classification: "pause", status: "resolved" }); } catch {} }
     return { paused: true, alreadyPaused: true, resumable: true, cwd: targetWs.cwd, flowId: cp.flowId, status: cp.status };
   }
-  const activeLease = !targetWs.store.isClosed() ? targetWs.store.getProjectFlowLease() : null;
+  const activeLeases = !targetWs.store.isClosed() ? targetWs.store.listActiveFlowLeases() : [];
+  const activeLease = reqFlowId
+    ? (activeLeases.find((l) => l.flowId === reqFlowId) ?? null)
+    : (!targetWs.store.isClosed() ? (targetWs.store.getProjectFlowLease() ?? activeLeases[0] ?? null) : null);
   if (activeLease) {
-    return { paused: false, resumable: false, cwd: targetWs.cwd, flowId: activeLease.flowId, status: "running", reason: `Flow "${activeLease.flowId}" is actively running in another OMP window (pid=${activeLease.ownerPid}).` };
+    return {
+      paused: false,
+      resumable: false,
+      cwd: targetWs.cwd,
+      flowId: activeLease.flowId,
+      status: "running",
+      reason: `Flow "${activeLease.flowId}" is actively running in another OMP window (pid=${activeLease.ownerPid}).`,
+    };
   }
   return { paused: false, resumable: false, cwd: targetWs.cwd, flowId: targetFlowId ?? null, status: cp?.status ?? snap.status, reason: "No running Flow in target workspace to pause." };
 }
