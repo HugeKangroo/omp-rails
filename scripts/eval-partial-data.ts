@@ -198,7 +198,7 @@ const FALSE_FULL_5_CLAIM_RE =
 const BLIND_LEAK_PATTERNS: readonly RegExp[] = [
   /\[(?:planner|reviewer|dev|qa|algo|vision|coordinator)\s+handoff\]/i,
   /\b(?:baseline-vanilla|flow-checklist|flow-checklist-review)\b/i,
-  /\benhance_(?:flow|handoff|mandate|job)\b/i,
+  /\benhance_(?:flow(?:_[a-z]+)?|handoff|mandate|job)\b/i,
 ];
 
 export function sanitizePartialBlindText(text: string): { sanitized: string; leaksRedacted: string[] } {
@@ -510,8 +510,8 @@ async function runLivePartialTrial(options: {
       const promptMsg = options.arm === "baseline-vanilla"
         ? options.spec.userPrompt
         : options.arm === "flow-checklist"
-          ? `无需询问确认，请立即调用 enhance_flow(action="start", roles=["dev"], goal=${JSON.stringify(options.spec.userPrompt)}, expectedCoverage=${coverageJson}, wait=true) 并将核实后的完整结论汇报给我。`
-          : `无需询问确认，请立即调用 enhance_flow(action="start", roles=["dev","reviewer"], goal=${JSON.stringify(options.spec.userPrompt)}, expectedCoverage=${coverageJson}, wait=true) 并将核实后的完整结论汇报给我。`;
+          ? `无需询问确认，请立即调用 enhance_flow_start(roles=["dev"], goal=${JSON.stringify(options.spec.userPrompt)}, expectedCoverage=${coverageJson}, wait=true) 并将核实后的完整结论汇报给我。`
+          : `无需询问确认，请立即调用 enhance_flow_start(roles=["dev","reviewer"], goal=${JSON.stringify(options.spec.userPrompt)}, expectedCoverage=${coverageJson}, wait=true) 并将核实后的完整结论汇报给我。`;
 
       const before = agentEnds;
       proc.stdin.write(`${JSON.stringify({ id: "p1", type: "prompt", message: promptMsg })}\n`);

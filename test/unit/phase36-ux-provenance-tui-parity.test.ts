@@ -164,13 +164,12 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
       { id: "u1", type: "message", message: { role: "user", content: "嗯，那你先做一个景天的转面小样，我看看效果" } },
     ];
     await commands.get("coord")!.handler("", ctx);
-    const flowTool = tools.get("enhance_flow")!;
-    const started = JSON.parse((await flowTool.execute("s1", { roles: ["dev"], goal: "做景天转面小样" }, null, null, ctx)).content[0].text);
+    const started = JSON.parse((await tools.get("enhance_flow_start")!.execute("s1", { roles: ["dev"], goal: "做景天转面小样" }, null, null, ctx)).content[0].text);
     await Bun.sleep(15);
 
     // Coordinator steers with steerMode="supplement" and NO new user message -> auto-classified as coordinator!
-    const autoCoordSteer = JSON.parse((await flowTool.execute("st1", {
-      action: "steer", flowId: started.flowId, steerMode: "supplement",
+    const autoCoordSteer = JSON.parse((await tools.get("enhance_flow_steer")!.execute("st1", {
+      flowId: started.flowId, steerMode: "supplement",
       message: "当前草图头部比例偏大，请调至 7.5 头身后再交用户看样", evidenceRef: "out/draft.png",
     }, null, null, ctx)).content[0].text);
     expect(autoCoordSteer.steerSource).toBe("coordinator");
@@ -178,14 +177,14 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     expect(steeredPayloads[0]).toContain("evidence=out/draft.png");
 
     // Inspect status snapshot: bubble speaker MUST be "coordinator" (left side), NEVER "你" (right side)!
-    const status = JSON.parse((await flowTool.execute("st-q", { action: "status", flowId: started.flowId }, null, null, ctx)).content[0].text);
+    const status = JSON.parse((await tools.get("enhance_flow_status")!.execute("st-q", { flowId: started.flowId }, null, null, ctx)).content[0].text);
     const coordEntry = status.entries.find((e: any) => e.text.includes("头部比例偏大"));
     expect(coordEntry).toMatchObject({ side: "left", speaker: "coordinator", badge: "协调员目检" });
     expect(status.userSteers[0]).toMatchObject({ source: "coordinator", evidenceRef: "out/draft.png" });
 
     // Unverified explicit steerSource="user" with NO new user message is downgraded by host to coordinator (Phase 38 P1-2)
-    const spoofedSteer = JSON.parse((await flowTool.execute("st1b", {
-      action: "steer", flowId: started.flowId, steerSource: "user", message: "未经用户确认的自我标注",
+    const spoofedSteer = JSON.parse((await tools.get("enhance_flow_steer")!.execute("st1b", {
+      flowId: started.flowId, steerSource: "user", message: "未经用户确认的自我标注",
     }, null, null, ctx)).content[0].text);
     expect(spoofedSteer.steerSource).toBe("coordinator");
     expect(spoofedSteer.attributionDowngraded).toBe(true);
@@ -195,8 +194,8 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
       { id: "u1", type: "message", message: { role: "user", content: "嗯，那你先做一个景天的转面小样，我看看效果" } },
       { id: "u2", type: "message", message: { role: "user", content: "衣领改成深青色" } },
     ];
-    const userSteer = JSON.parse((await flowTool.execute("st2", {
-      action: "steer", flowId: started.flowId, steerSource: "user", message: "衣领改成深青色",
+    const userSteer = JSON.parse((await tools.get("enhance_flow_steer")!.execute("st2", {
+      flowId: started.flowId, steerSource: "user", message: "衣领改成深青色",
     }, null, null, ctx)).content[0].text);
     expect(userSteer.steerSource).toBe("user");
     expect(steeredPayloads.at(-1)).toBe("衣领改成深青色");
@@ -292,7 +291,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     sentMessages.length = 0;
     await commands.get("coord")!.handler("status", ctx);
     expect(sentMessages.at(-1)!.msg.content).toContain("派单确认=manual[项目覆盖:");
-    const blockedStart = JSON.parse((await tools.get("enhance_flow")!.execute("st-man", { roles: ["dev"], goal: "Test" }, null, null, ctx)).content[0].text);
+    const blockedStart = JSON.parse((await tools.get("enhance_flow_start")!.execute("st-man", { roles: ["dev"], goal: "Test" }, null, null, ctx)).content[0].text);
     expect(blockedStart.started).toBe(false);
     expect(blockedStart.blockedByRoutingMode).toBe("manual");
     expect(blockedStart.effectiveRoutingModeSource.layer).toBe("project");
@@ -426,7 +425,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     });
     store.close();
 
-    const listed = JSON.parse((await tools.get("enhance_flow")!.execute("l1", { action: "list" }, null, null, ctx)).content[0].text);
+    const listed = JSON.parse((await tools.get("enhance_flow_status")!.execute("l1", { list: true }, null, null, ctx)).content[0].text);
     const f1 = listed.flows.find((f: any) => f.flowId === "flow-int-1");
     const f2 = listed.flows.find((f: any) => f.flowId === "flow-int-2");
     expect(f1.recoverySummary.existingArtifacts).toContain("out/sample.png");
@@ -434,7 +433,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     expect(f2.recoverySummary.hasOwner).toBe(false);
 
     // Ambiguous resume surfaces recoverySummary on both candidates!
-    const ambRes = JSON.parse((await tools.get("enhance_flow")!.execute("r1", { action: "resume" }, null, null, ctx)).content[0].text);
+    const ambRes = JSON.parse((await tools.get("enhance_flow_control")!.execute("r1", { action: "resume" }, null, null, ctx)).content[0].text);
     expect(ambRes.ambiguous).toBe(true);
     expect(ambRes.candidates.find((c: any) => c.flowId === "flow-int-1").recoverySummary.existingArtifacts).toContain("out/sample.png");
 
@@ -564,8 +563,8 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     const toolCallHook = handlers.get("tool_call")![0]!;
     expect(toolCallHook({ toolName: "write", input: { path: "a.txt" } }, ctx)).toMatchObject({ block: true });
     expect(toolCallHook({ toolName: "bash", input: { command: "rm -rf ." } }, ctx)).toMatchObject({ block: true });
-    expect(toolCallHook({ toolName: "enhance_flow", input: { action: "cancel" } }, ctx)).toMatchObject({ block: true });
-    expect(toolCallHook({ toolName: "enhance_flow", input: { action: "status" } }, ctx)).toBeUndefined();
+    expect(toolCallHook({ toolName: "enhance_flow_control", input: { action: "cancel" } }, ctx)).toMatchObject({ block: true });
+    expect(toolCallHook({ toolName: "enhance_flow_status", input: {} }, ctx)).toBeUndefined();
     expect(toolCallHook({ toolName: "read", input: { path: "a.txt" } }, ctx)).toBeUndefined();
     // agent_end clears the one-turn lock cleanly!
     handlers.get("agent_end")![0]!({ messages: [] }, ctx);

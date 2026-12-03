@@ -47,12 +47,13 @@ function createHarness(input: {
   const tools = new Map<string, any>();
   const sentMessages: Array<{ content: string; customType?: string }> = [];
   const entries = input.branchEntries ?? [];
-  let activeTools = [...(input.initialTools ?? ["read", "write", "edit", "grep", "bash", "enhance_flow", "enhance_handoff", "enhance_mandate", "enhance_job"])];
+  let activeTools = [...(input.initialTools ?? ["read", "write", "edit", "grep", "bash", "enhance_flow_start", "enhance_flow_status", "enhance_flow_steer", "enhance_flow_control", "enhance_handoff", "enhance_mandate", "enhance_job"])];
   let currentModel = input.initialModel ?? { provider: "openai", id: "gpt-default" };
   let currentThinking = input.initialThinking ?? "low";
   const allTools = [
     { name: "read" }, { name: "write" }, { name: "edit" }, { name: "grep" }, { name: "bash" },
-    { name: "enhance_flow" }, { name: "enhance_handoff" }, { name: "enhance_mandate" }, { name: "enhance_job" },
+    { name: "enhance_flow_start" }, { name: "enhance_flow_status" }, { name: "enhance_flow_steer" }, { name: "enhance_flow_control" },
+    { name: "enhance_handoff" }, { name: "enhance_mandate" }, { name: "enhance_job" },
   ];
 
   const pi: any = {
@@ -544,7 +545,7 @@ describe("Phase 24 — Settings parsing, open-session hot-reload, trust rollback
 
       // Trust project B -> B's flowRoutingMode=manual MUST block auto-dispatch from A!
       await h.commands.get("coord")!.handler(`trust ${cwdB}`, ctx);
-      const manualBlocked = JSON.parse((await h.tools.get("enhance_flow")!.execute("fl-1", {
+      const manualBlocked = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("fl-1", {
         cwd: cwdB, roles: ["reviewer"], goal: "Audit B", wait: true,
       }, null, null, ctx)).content[0].text);
       expect(manualBlocked.started).toBe(false);
@@ -555,7 +556,7 @@ describe("Phase 24 — Settings parsing, open-session hot-reload, trust rollback
       writeText(path.join(cwdB, ".omp", "plugin-overrides.json"), JSON.stringify({
         settings: { "omp-enhance": { flowRoutingMode: "ask" } },
       }));
-      const askBlocked = JSON.parse((await h.tools.get("enhance_flow")!.execute("fl-2", {
+      const askBlocked = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("fl-2", {
         cwd: cwdB, roles: ["reviewer"], goal: "Audit B", wait: true,
       }, null, null, ctx)).content[0].text);
       expect(askBlocked.started).toBe(false);

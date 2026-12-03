@@ -1122,7 +1122,7 @@ function createHarness(cwd: string, root: string) {
   const allToolNames = [
     "read", "grep", "glob", "find", "ls", "lsp", "bash", "edit", "write", "web_search",
     "ast_grep", "ast_edit", "debug",
-    "enhance_mandate", "enhance_handoff", "enhance_flow", "enhance_job",
+    "enhance_mandate", "enhance_handoff", "enhance_flow_start", "enhance_flow_status", "enhance_flow_steer", "enhance_flow_control", "enhance_job",
   ];
   const ctx: TestContext & { sessionManager?: { getBranch(): unknown[] } } = {
     cwd,
@@ -1212,7 +1212,7 @@ describe("entry extension (SuperAgent /coord, zero-intrusion default off, and co
     // 1) Medium-2: Real OMP pi.registerTool appends enhance_* to initial activeTools (10 native + 4 enhance_* = 14);
     // session_start strips ONLY the 4 enhance_* tools down to exact 10 native active tools without activating deferred tools (ast_grep/ast_edit/debug),
     // and subsequent off turns make ZERO redundant setActiveTools calls!
-    expect(harness.activeTools()).toHaveLength(14);
+    expect(harness.activeTools()).toHaveLength(17);
     await harness.runHook("session_start", {});
     expect(harness.setActiveToolsCalls()).toBe(1);
     expect(harness.activeTools()).toEqual(initialToolsSnapshot);
@@ -1240,7 +1240,8 @@ describe("entry extension (SuperAgent /coord, zero-intrusion default off, and co
 
     expect(harness.statusHistory.at(-1)).toContain("enhance:coordinator");
     expect(harness.activeTools()).toContain("read");
-    expect(harness.activeTools()).toContain("enhance_flow");
+    expect(harness.activeTools()).toContain("enhance_flow_start");
+    expect(harness.activeTools()).not.toContain("enhance_flow");
     expect(harness.activeTools()).not.toContain("enhance_handoff");
     expect(harness.activeTools()).not.toContain("write");
     expect(harness.activeTools()).not.toContain("bash");
@@ -1250,7 +1251,7 @@ describe("entry extension (SuperAgent /coord, zero-intrusion default off, and co
     expect(coordWriteBlock.reason).toContain("pure coordinator");
     expect(await harness.runHook("tool_call", { toolName: "bash", input: { command: "ls" } })).toMatchObject({ block: true });
     expect(await harness.runHook("tool_call", { toolName: "enhance_job", input: { action: "start", command: "sleep 1" } })).toMatchObject({ block: true });
-    expect(await harness.runHook("tool_call", { toolName: "enhance_flow", input: { action: "start", roles: ["dev", "qa"], goal: "Ship feature" } })).toBeUndefined();
+    expect(await harness.runHook("tool_call", { toolName: "enhance_flow_start", input: { roles: ["dev", "qa"], goal: "Ship feature" } })).toBeUndefined();
 
     const mandatePayload = await harness.execTool("enhance_mandate", {
       action: "set", goal: "MANDATE_X", constraints: ["no deps"], acceptance: ["tests pass"],
@@ -1286,7 +1287,7 @@ describe("entry extension (SuperAgent /coord, zero-intrusion default off, and co
     expect(harness.activeTools()).not.toContain("ast_grep");
     expect(harness.activeTools()).not.toContain("ast_edit");
     expect(harness.activeTools()).not.toContain("debug");
-    expect(harness.activeTools()).not.toContain("enhance_flow");
+    expect(harness.activeTools()).not.toContain("enhance_flow_start");
     expect(harness.statusHistory.at(-1)).toBeUndefined();
 
     // 4) /role blocks internal supervisor and renders human-readable YAML/cards without Box-in-Box borders!
@@ -1314,7 +1315,11 @@ describe("entry extension (SuperAgent /coord, zero-intrusion default off, and co
     await harness.runCommand("role", "dev --foreground");
     expect(harness.tools.get("enhance_mandate")!.approval).toBeUndefined();
     expect(harness.tools.get("enhance_handoff")!.approval).toBeUndefined();
-    expect(harness.tools.get("enhance_flow")!.approval).toBe("exec");
+    expect(harness.tools.get("enhance_flow_start")!.approval).toBe("exec");
+    expect(harness.tools.get("enhance_flow_status")!.approval).toBe("read");
+    expect(harness.tools.get("enhance_flow_steer")!.approval).toBe("exec");
+    expect(harness.tools.get("enhance_flow_control")!.approval).toBe("exec");
+    expect(harness.tools.has("enhance_flow")).toBe(false);
     expect(harness.tools.get("enhance_job")!.approval).toBe("exec");
     let capturedObjOpts: unknown = null;
     const kit = schemaKit({

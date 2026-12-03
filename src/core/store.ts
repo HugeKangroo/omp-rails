@@ -27,11 +27,12 @@ import {
   OUTBOX_SCHEMA_TABLE, type OutboxRecord, releaseOutboxClaimTx, type WaitingGuardPatch,
 } from "./store-outbox.ts";
 import {
-  type ArtifactRow, captureProcessStartToken, CURRENT_SCHEMA_VERSION, type EpistemicRow, type HandoffRow, hasCol, hasTable,
-  isProcessAliveWithToken, type JobRow, LeaseLostError, type LeaseRow, listFlowSteersQuery, type MandateRow,
+  type ArtifactRow, captureProcessStartToken, computeLeaseExpiresIso, CURRENT_SCHEMA_VERSION, DEFAULT_LEASE_HEARTBEAT_MS,
+  DEFAULT_LEASE_TTL_MS, type EpistemicRow, type HandoffRow, hasCol, hasTable, isLeaseHolderAlive, isProcessAliveWithToken,
+  type JobRow, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery, type MandateRow,
   type MandateScope, MIGRATIONS, ProjectBusyError, type ProjectFlowLease, runAcquireProjectLeaseTx,
   runAppendFlowSteerTx, runCancelCheckpointTx, type SaveFlowCheckpointOptions, SCHEMA_INDEXES, SCHEMA_TABLES,
-  type SettlementOutboxSeed, toArtifact, toEpistemicItem, toFlowCheckpoint, toHandoff, toJob, toLease, toMandate,
+  SchemaVersionTooNewError, type SettlementOutboxSeed, toArtifact, toEpistemicItem, toFlowCheckpoint, toHandoff, toJob, toLease, toMandate,
 } from "./store-schema.ts";
 import type {
   ArtifactRecord, BackgroundJob, EpistemicItem, EpistemicKind, EpistemicStatus, FlowBoardEntry,
@@ -40,10 +41,12 @@ import type {
 } from "./types.ts";
 
 export {
-  captureProcessStartToken, computeJobInputDigest, computeSettlementKey, isLiveJobReservation, isProcessAliveWithToken,
+  captureProcessStartToken, computeJobInputDigest, computeSettlementKey, DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS,
+  isLeaseHolderAlive, isLiveJobReservation, isProcessAliveWithToken,
   JobIdempotencyConflictError, LeaseLostError, MandateBindingError, MandateRevisionConflictError, type MandateScope,
   type OutboxRecord, ProjectBusyError, type ProjectFlowLease, type ResolvedMandateBinding, type ReviseMandateInput,
-  type ReviseMandateResult, type SaveFlowCheckpointOptions, type SaveMandateStageDraftInput, type SettlementOutboxSeed, type UndeliveredSettlementRecord,
+  type ReviseMandateResult, type SaveFlowCheckpointOptions, type SaveMandateStageDraftInput, SchemaVersionTooNewError,
+  type SettlementOutboxSeed, type UndeliveredSettlementRecord,
   type UpsertMandateInput, type WaitingGuardPatch,
 };
 export type { PersistedFlowCheckpoint } from "./types.ts";
@@ -80,12 +83,19 @@ export class EnhanceStore {
     const db = new Database(this.dbPath);
     try {
       db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
+      const verRow = db.query("PRAGMA user_version").get() as { user_version?: number } | null;
+      const existingVer = Number(verRow?.user_version ?? 0);
+      if (existingVer > CURRENT_SCHEMA_VERSION) {
+        throw new SchemaVersionTooNewError(this.dbPath, existingVer, CURRENT_SCHEMA_VERSION);
+      }
       db.transaction(() => {
-        db.exec(`${SCHEMA_TABLES}\n${BOARD_SCHEMA_TABLE}\n${MANDATE_REVISION_SCHEMA_TABLES}\n${OUTBOX_SCHEMA_TABLE}`);
-        migrateColumnsTx(db, [...MIGRATIONS, ...GRAPH_COLUMN_MIGRATIONS]);
-        db.exec(`${SCHEMA_INDEXES}\n${BOARD_SCHEMA_INDEX}\n${MANDATE_REVISION_SCHEMA_INDEXES}\n${OUTBOX_SCHEMA_INDEXES}`);
-        backfillLegacyOutboxTx(db, nowIso());
-        db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+        if (existingVer < CURRENT_SCHEMA_VERSION || needsSchemaMigration(db)) {
+          db.exec(`${SCHEMA_TABLES}\n${BOARD_SCHEMA_TABLE}\n${MANDATE_REVISION_SCHEMA_TABLES}\n${OUTBOX_SCHEMA_TABLE}`);
+          migrateColumnsTx(db, [...MIGRATIONS, ...GRAPH_COLUMN_MIGRATIONS]);
+          db.exec(`${SCHEMA_INDEXES}\n${BOARD_SCHEMA_INDEX}\n${MANDATE_REVISION_SCHEMA_INDEXES}\n${OUTBOX_SCHEMA_INDEXES}`);
+          if (existingVer < 30) backfillLegacyOutboxTx(db, nowIso());
+          db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+        }
       }).immediate();
       this.db = db;
       return db;
@@ -104,6 +114,11 @@ export class EnhanceStore {
       if (existsSync(walPath) && statSync(walPath).size > 0 && !existsSync(`${this.dbPath}-shm`)) return this.writeConn(false);
       const ro = new Database(this.dbPath, { readonly: true });
       ro.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
+      const roVer = Number((ro.query("PRAGMA user_version").get() as { user_version?: number } | null)?.user_version ?? 0);
+      if (roVer > CURRENT_SCHEMA_VERSION) {
+        try { ro.close(); } catch {}
+        throw new SchemaVersionTooNewError(this.dbPath, roVer, CURRENT_SCHEMA_VERSION);
+      }
       if (needsSchemaMigration(ro)) {
         try { ro.close(); } catch {}
         try { return this.writeConn(false); } catch {
@@ -114,7 +129,10 @@ export class EnhanceStore {
       }
       this.roDb = ro;
       return ro;
-    } catch { return this.writeConn(false); }
+    } catch (err) {
+      if (err instanceof SchemaVersionTooNewError) throw err;
+      return this.writeConn(false);
+    }
   }
 
   upsertMandate(input: UpsertMandateInput): Mandate {
@@ -318,11 +336,20 @@ export class EnhanceStore {
     const db = this.writeConn(false);
     return db ? releaseScopedLeaseQuery(db, flowId, expectedLeaseToken) : false;
   }
+  renewFlowLease(flowId: string, leaseToken: string, ttlMs = DEFAULT_LEASE_TTL_MS): boolean {
+    if (this.closed) return false;
+    const db = this.writeConn(false);
+    if (!db || !hasTable(db, "project_leases")) return false;
+    const ts = nowIso(), expIso = computeLeaseExpiresIso(ts, ttlMs);
+    return db.query("UPDATE project_leases SET heartbeat_at = ?, expires_at = ? WHERE flow_id = ? AND lease_token = ?")
+      .run(ts, expIso, flowId, leaseToken).changes > 0;
+  }
+
   getProjectFlowLease(flowId?: string): ProjectFlowLease | null {
     const db = this.readConn();
     if (!db || !hasTable(db, "project_leases")) return null;
     const row = flowId ? findFlowLeaseRow(db, flowId) : (db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow'").get() as LeaseRow | null);
-    return row ? toLease(row) : null;
+    return row && isLeaseHolderAlive(row) ? toLease(row) : null;
   }
   listActiveFlowLeases(): Array<ProjectFlowLease & { leaseKey: string }> { const db = this.readConn(); return db ? listActiveLeasesQuery(db) : []; }
   appendFlowBoardEvent(flowId: string, entry: Omit<FlowBoardEntry, "seq" | "eventId" | "flowId" | "createdAt"> & { eventId?: string; createdAt?: string }): FlowBoardEntry {
@@ -446,6 +473,10 @@ export class EnhanceStore {
   }
   listFlowCheckpoints(limit = 50): PersistedFlowCheckpoint[] {
     const db = this.readConn();
-    return db && hasTable(db, "flow_runs") ? (db.query("SELECT * FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?").all(limit > 0 ? limit : -1) as Array<Record<string, unknown>>).map((r) => toFlowCheckpoint(r, listFlowSteersQuery(db, String(r.flow_id)))) : [];
+    if (!db || !hasTable(db, "flow_runs")) return [];
+    const rows = db.query("SELECT * FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?")
+      .all(limit > 0 ? limit : -1) as Array<Record<string, unknown>>;
+    const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
+    return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
   }
 }

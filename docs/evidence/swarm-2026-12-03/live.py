@@ -133,7 +133,7 @@ def assistant_events(path):
             blocks = msg.get("content") or []
             final = "".join(t.get("text", "") for t in blocks if t.get("type") == "text") if stop == "stop" else None
             for t in blocks:
-                if t.get("type") == "toolCall" and t.get("name") == "enhance_flow":
+                if t.get("type") == "toolCall" and str(t.get("name") or "").startswith("enhance_flow"):
                     args = t.get("arguments") or {}
                     actions.append({k: args[k] for k in ("action", "flowId", "roles", "nodes", "goal", "acceptance") if k in args})
     return {"flow_actions": actions, "stop_reason": stop, "final_reply": final}

@@ -9,7 +9,9 @@ import type {
   HandoffEnvelope, JobStatus, Mandate, MandateStageDraft, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 30;
+export const CURRENT_SCHEMA_VERSION = 31;
+export const DEFAULT_LEASE_TTL_MS = 20_000;
+export const DEFAULT_LEASE_HEARTBEAT_MS = 5_000;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
 export const STEERABLE_FLOW_STATUSES: ReadonlySet<string> = new Set(["running", "waiting_input", "interrupted", "failed"]);
 const DIRECTED_STEER_RE = /^(?:\[@([a-zA-Z0-9][a-zA-Z0-9_-]*)\]|@([a-zA-Z0-9][a-zA-Z0-9_-]*))\s+([\s\S]+)$/;
@@ -24,7 +26,19 @@ export interface SaveFlowCheckpointOptions {
   expectedLeaseToken?: string | null; expectedStateVersion?: number; settlementOutbox?: SettlementOutboxSeed;
 }
 export interface ProjectFlowLease {
-  flowId: string; ownerPid: number; ownerStartToken: string | null; leaseToken: string | null; acquiredAt: string;
+  flowId: string; ownerPid: number; ownerStartToken: string | null; leaseToken: string | null;
+  acquiredAt: string; heartbeatAt?: string | null; expiresAt?: string | null;
+}
+
+export class SchemaVersionTooNewError extends Error {
+  readonly dbVersion: number;
+  readonly supportedVersion: number;
+  constructor(dbPath: string, dbVersion: number, supportedVersion = CURRENT_SCHEMA_VERSION) {
+    super(`Database "${dbPath}" has schema user_version=${dbVersion}, which is newer than supported version ${supportedVersion}. Upgrade omp-enhance instead of downgrading.`);
+    this.name = "SchemaVersionTooNewError";
+    this.dbVersion = dbVersion;
+    this.supportedVersion = supportedVersion;
+  }
 }
 
 export class ProjectBusyError extends Error {
@@ -120,7 +134,7 @@ export const SCHEMA_TABLES = [
   ].join(" "),
   "CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, mandate_id TEXT REFERENCES mandates(id) ON DELETE SET NULL, mandate_rev INTEGER, hypothesis_id TEXT, idempotency_key TEXT, command TEXT NOT NULL, cwd TEXT NOT NULL, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, owner_pid INTEGER, process_start_token TEXT, log_path TEXT NOT NULL, exit_file_path TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, started_at TEXT NOT NULL, ended_at TEXT);",
   "CREATE TABLE IF NOT EXISTS flow_runs (flow_id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE, goal TEXT NOT NULL, cwd TEXT, role_chain TEXT NOT NULL, status TEXT NOT NULL, current_index INTEGER NOT NULL, repair_round INTEGER NOT NULL, last_handoff_id TEXT, max_repair_rounds INTEGER NOT NULL, snapshot_json TEXT NOT NULL, owner_pid INTEGER, owner_start_token TEXT, lease_token TEXT, state_version INTEGER NOT NULL DEFAULT 0, next_stage_seq INTEGER, last_rejection_sig TEXT, user_steers TEXT, updated_at TEXT NOT NULL);",
-  "CREATE TABLE IF NOT EXISTS project_leases (lease_key TEXT PRIMARY KEY, flow_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_start_token TEXT, lease_token TEXT, acquired_at TEXT NOT NULL);",
+  "CREATE TABLE IF NOT EXISTS project_leases (lease_key TEXT PRIMARY KEY, flow_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_start_token TEXT, lease_token TEXT, acquired_at TEXT NOT NULL, heartbeat_at TEXT, expires_at TEXT);",
   "CREATE TABLE IF NOT EXISTS flow_steers (seq INTEGER PRIMARY KEY AUTOINCREMENT, steer_id TEXT UNIQUE NOT NULL, flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, text TEXT NOT NULL, target_role TEXT, source TEXT, evidence_ref TEXT, created_at TEXT NOT NULL, consumed_at TEXT, consumed_by_stage TEXT);",
 ].join("\n");
 
@@ -151,7 +165,7 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
   ["flow_runs", "cwd", "TEXT"], ["flow_runs", "owner_pid", "INTEGER"], ["flow_runs", "owner_start_token", "TEXT"],
   ["flow_runs", "lease_token", "TEXT"], ["flow_runs", "state_version", "INTEGER DEFAULT 0"],
   ["flow_runs", "next_stage_seq", "INTEGER"], ["flow_runs", "last_rejection_sig", "TEXT"], ["flow_runs", "user_steers", "TEXT"],
-  ["project_leases", "lease_token", "TEXT"],
+  ["project_leases", "lease_token", "TEXT"], ["project_leases", "heartbeat_at", "TEXT"], ["project_leases", "expires_at", "TEXT"],
   ["flow_steers", "source", "TEXT"], ["flow_steers", "evidence_ref", "TEXT"],
 ];
 
@@ -179,7 +193,8 @@ export interface JobRow {
   input_digest?: string | null; log_path: string; exit_file_path: string; status: JobStatus; exit_code: number | null; started_at: string; ended_at: string | null;
 }
 export interface LeaseRow {
-  lease_key: string; flow_id: string; owner_pid: number; owner_start_token: string | null; lease_token: string | null; acquired_at: string;
+  lease_key: string; flow_id: string; owner_pid: number; owner_start_token: string | null; lease_token: string | null;
+  acquired_at: string; heartbeat_at?: string | null; expires_at?: string | null;
 }
 export interface SteerRow {
   seq: number; steer_id: string; flow_id: string; text: string; target_role: string | null;
@@ -282,8 +297,22 @@ export const toFlowCheckpoint = (row: Record<string, unknown>, tableSteers?: rea
   };
 };
 export const toLease = (r: LeaseRow): ProjectFlowLease => ({
-  flowId: r.flow_id, ownerPid: r.owner_pid, ownerStartToken: r.owner_start_token, leaseToken: r.lease_token ?? null, acquiredAt: r.acquired_at,
+  flowId: r.flow_id, ownerPid: r.owner_pid, ownerStartToken: r.owner_start_token, leaseToken: r.lease_token ?? null,
+  acquiredAt: r.acquired_at, ...(r.heartbeat_at ? { heartbeatAt: r.heartbeat_at } : {}), ...(r.expires_at ? { expiresAt: r.expires_at } : {}),
 });
+
+export const computeLeaseExpiresIso = (fromIso: string, ttlMs = DEFAULT_LEASE_TTL_MS): string => {
+  const baseMs = Date.parse(fromIso);
+  return new Date((Number.isFinite(baseMs) ? baseMs : Date.now()) + Math.max(1_000, ttlMs)).toISOString();
+};
+
+export function isLeaseHolderAlive(lease: LeaseRow, callerPid = process.pid, nowMs = Date.now()): boolean {
+  if (lease.expires_at) {
+    const expMs = Date.parse(lease.expires_at);
+    if (Number.isFinite(expMs) && expMs <= nowMs) return false;
+  }
+  return lease.owner_pid === callerPid || isProcessAliveWithToken(lease.owner_pid, lease.owner_start_token);
+}
 
 export const hasTable = (db: Database, name: string): boolean =>
   Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1").get(name));
@@ -370,12 +399,26 @@ export function listFlowSteersQuery(db: Database, flowId: string, opts?: { after
   const rows = db.query("SELECT * FROM flow_steers WHERE flow_id = ? AND (? IS NULL OR seq > ?) AND (? = 0 OR consumed_at IS NULL) ORDER BY seq ASC").all(flowId, opts?.afterSeq ?? null, opts?.afterSeq ?? null, opts?.unconsumedOnly ? 1 : 0) as SteerRow[];
   return rows.map(toFlowSteer);
 }
-export function runAcquireProjectLeaseTx(db: Database, dbPath: string, targetFlowId: string, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string): { leaseToken: string; stateVersion: number } {
+export function listFlowSteersBatchQuery(db: Database, flowIds: readonly string[]): Map<string, FlowUserSteer[]> {
+  const out = new Map<string, FlowUserSteer[]>();
+  if (flowIds.length === 0 || !hasTable(db, "flow_steers")) return out;
+  const uniqueIds = [...new Set(flowIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return out;
+  const placeholders = uniqueIds.map(() => "?").join(", ");
+  const rows = db.query(`SELECT * FROM flow_steers WHERE flow_id IN (${placeholders}) ORDER BY seq ASC`).all(...uniqueIds) as SteerRow[];
+  for (const r of rows) {
+    const list = out.get(r.flow_id);
+    if (list) list.push(toFlowSteer(r));
+    else out.set(r.flow_id, [toFlowSteer(r)]);
+  }
+  return out;
+}
+export function runAcquireProjectLeaseTx(db: Database, dbPath: string, targetFlowId: string, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS): { leaseToken: string; stateVersion: number } {
   const existing = db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow'").get() as LeaseRow | null;
   const sameOwnerReacquire = Boolean(existing && existing.flow_id === targetFlowId && (reqLeaseToken ? existing.lease_token === reqLeaseToken : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))));
   if (existing && !sameOwnerReacquire) {
     const flowRow = db.query("SELECT status, cwd, snapshot_json, machine_state_json FROM flow_runs WHERE flow_id = ?").get(existing.flow_id) as { status: string; cwd: string | null; snapshot_json: string; machine_state_json: string | null } | null;
-    if (!(flowRow && flowRow.status !== "running") && (existing.owner_pid === pid || isProcessAliveWithToken(existing.owner_pid, existing.owner_start_token))) {
+    if (!(flowRow && flowRow.status !== "running") && isLeaseHolderAlive(existing, pid)) {
       throw new ProjectBusyError({ cwd: inferStoreCwd(dbPath, flowRow?.cwd), activeFlowId: existing.flow_id, ownerPid: existing.owner_pid });
     }
     if (flowRow && flowRow.status === "running") {
@@ -386,7 +429,9 @@ export function runAcquireProjectLeaseTx(db: Database, dbPath: string, targetFlo
   const effectiveLeaseToken = sameOwnerReacquire ? (reqLeaseToken?.trim() || existing!.lease_token || randomUUID()) : (reqLeaseToken?.trim() || randomUUID());
   const targetRow = db.query("SELECT state_version FROM flow_runs WHERE flow_id = ?").get(targetFlowId) as { state_version: number | null } | null;
   const nextVersion = Number(targetRow?.state_version ?? 0) + 1;
-  db.query("INSERT OR REPLACE INTO project_leases (lease_key, flow_id, owner_pid, owner_start_token, lease_token, acquired_at) VALUES ('active_flow', ?, ?, ?, ?, ?)").run(targetFlowId, pid, token ?? null, effectiveLeaseToken, ts);
+  const expIso = computeLeaseExpiresIso(ts, ttlMs);
+  db.query("INSERT OR REPLACE INTO project_leases (lease_key, flow_id, owner_pid, owner_start_token, lease_token, acquired_at, heartbeat_at, expires_at) VALUES ('active_flow', ?, ?, ?, ?, ?, ?, ?)")
+    .run(targetFlowId, pid, token ?? null, effectiveLeaseToken, ts, ts, expIso);
   if (targetRow) db.query("UPDATE flow_runs SET lease_token = ?, owner_pid = ?, owner_start_token = ?, state_version = ?, updated_at = ? WHERE flow_id = ?").run(effectiveLeaseToken, pid, token ?? null, nextVersion, ts, targetFlowId);
   return { leaseToken: effectiveLeaseToken, stateVersion: nextVersion };
 }
@@ -411,7 +456,7 @@ export function runCancelCheckpointTx(db: Database, flowId: string, ts: string, 
   if (cp.status !== "waiting_input" && cp.status !== "interrupted" && cp.status !== "failed" && !deadRunning) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" cannot be checkpoint-cancelled while in status "${cp.status}".` };
   const activeLease = db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow'").get() as LeaseRow | null;
   if (activeLease && activeLease.flow_id === flowId) {
-    const live = activeLease.owner_pid === process.pid || isProcessAliveWithToken(activeLease.owner_pid, activeLease.owner_start_token);
+    const live = isLeaseHolderAlive(activeLease, process.pid);
     if (live && expectedLeaseToken !== undefined && activeLease.lease_token !== expectedLeaseToken) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" is actively owned by another runner.` };
     if (!live || expectedLeaseToken === undefined || activeLease.lease_token === expectedLeaseToken) db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow' AND flow_id = ?").run(flowId);
   }

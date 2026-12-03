@@ -136,7 +136,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
     const ctx1 = { cwd, hasUI: true, ui: { setWidget() {}, setStatus() {}, notify() {} } };
     await h1.emit("session_start", {}, ctx1);
 
-    const started = JSON.parse((await h1.tools.get("enhance_flow")!.execute("f1", {
+    const started = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("f1", {
       roles: ["dev", "qa", "reviewer"], goal: "Ship resilient feature",
     }, null, null, ctx1)).content[0].text);
     expect(started.status).toBe("running");
@@ -196,16 +196,14 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
     // Default role is null ("off") with zero running flows -> status bar is hidden (undefined)!
     expect(statusBadges2.at(-1)).toBeUndefined();
 
-    const hydrated = JSON.parse((await h2.tools.get("enhance_flow")!.execute("st", {
-      action: "status",
-    }, null, null, ctx2)).content[0].text);
+    const hydrated = JSON.parse((await h2.tools.get("enhance_flow_status")!.execute("st", {}, null, null, ctx2)).content[0].text);
     expect(hydrated.status).toBe("interrupted");
     expect(hydrated.resumable).toBe(true);
     expect(hydrated.currentIndex).toBe(1);
     expect(hydrated.entries.some((e: any) => e.speaker === "dev" && e.badge === "✓ ready")).toBe(true);
     expect(hydrated.entries.some((e: any) => e.speaker === "qa" && e.badge === "⏸ 中断")).toBe(true);
 
-    const resumeOut = JSON.parse((await h2.tools.get("enhance_flow")!.execute("res-1", {
+    const resumeOut = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("res-1", {
       action: "resume", wait: true,
     }, null, null, ctx2)).content[0].text);
     expect(resumeOut.status).toBe("completed");
@@ -257,7 +255,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
 
     const h1 = createHarness({ cwd, globalDir, lockPath, runner: r1CrashRunner });
     const ctx1 = { cwd, hasUI: true, ui: { setWidget() {}, setStatus() {}, notify() {} } };
-    await h1.tools.get("enhance_flow")!.execute("f-r1", { roles: ["dev", "qa"], goal: "Test Round 1 resume" }, null, null, ctx1);
+    await h1.tools.get("enhance_flow_start")!.execute("f-r1", { roles: ["dev", "qa"], goal: "Test Round 1 resume" }, null, null, ctx1);
     for (let i = 0; i < 40 && !reachedRound1Dev; i++) await Bun.sleep(5);
     expect(reachedRound1Dev).toBe(true);
 
@@ -290,12 +288,12 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
 
     const h2 = createHarness({ cwd, globalDir, lockPath, runner: h2Runner });
     const ctx2 = { cwd, hasUI: false };
-    const out = JSON.parse((await h2.tools.get("enhance_flow")!.execute("res-r1", {
+    const out = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("res-r1", {
       action: "resume", wait: true,
     }, null, null, ctx2)).content[0].text);
     expect(out.status).toBe("stagnated");
 
-    const snap = JSON.parse((await h2.tools.get("enhance_flow")!.execute("st", { action: "status" }, null, null, ctx2)).content[0].text);
+    const snap = JSON.parse((await h2.tools.get("enhance_flow_status")!.execute("st", {}, null, null, ctx2)).content[0].text);
     // Round 0's `ROUND0_DEV_SUMMARY` was NOT clobbered in place by Round 1's `ROUND1_DEV_SUMMARY`!
     expect(snap.entries.some((e: any) => e.text === "ROUND0_DEV_SUMMARY" && e.badge === "✓ ready")).toBe(true);
     expect(snap.entries.some((e: any) => e.text === "ROUND1_DEV_SUMMARY" && e.badge === "✓ ready")).toBe(true);
@@ -312,10 +310,10 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       },
     };
     const hv = createHarness({ cwd: cwdViol, globalDir, lockPath, runner: violRunner });
-    await hv.tools.get("enhance_flow")!.execute("f-viol", {
-      action: "start", roles: ["qa"], goal: "Verify protected", wait: true,
+    await hv.tools.get("enhance_flow_start")!.execute("f-viol", {
+      roles: ["qa"], goal: "Verify protected", wait: true,
     }, null, null, { cwd: cwdViol, hasUI: false });
-    const violStatus = JSON.parse((await hv.tools.get("enhance_flow")!.execute("st-v", { action: "status" }, null, null, { cwd: cwdViol, hasUI: false })).content[0].text);
+    const violStatus = JSON.parse((await hv.tools.get("enhance_flow_status")!.execute("st-v", {}, null, null, { cwd: cwdViol, hasUI: false })).content[0].text);
     expect(violStatus.status).toBe("violation");
     expect(violStatus.resumable).toBe(false);
     await hv.emit("session_shutdown", {}, { cwd: cwdViol, hasUI: false });
@@ -345,7 +343,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       sessionManager: { getSessionId: () => "sess-1", getBranch: () => sharedSessionBranch },
     };
     await h1.emit("session_start", {}, ctx1);
-    await h1.tools.get("enhance_flow")!.execute("fw-1", { roles: ["planner"], goal: "Plan deploy", wait: true }, null, null, ctx1);
+    await h1.tools.get("enhance_flow_start")!.execute("fw-1", { roles: ["planner"], goal: "Plan deploy", wait: true }, null, null, ctx1);
     await h1.commands.get("role")!.handler("off", ctx1);
     await h1.commands.get("role")!.handler("create temp-role --project Temporary custom role", ctx1);
     await h1.commands.get("role")!.handler("temp-role --foreground", ctx1);
@@ -363,7 +361,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
     h2.sentMessages.length = 0;
     await h2.commands.get("coord")!.handler("status", ctx2);
     expect(h2.sentMessages.at(-1)!.content).toContain("总秘书运行中 (coordinator)");
-    const hydratedWait = JSON.parse((await h2.tools.get("enhance_flow")!.execute("st-w", { action: "status" }, null, null, ctx2)).content[0].text);
+    const hydratedWait = JSON.parse((await h2.tools.get("enhance_flow_status")!.execute("st-w", {}, null, null, ctx2)).content[0].text);
     expect(hydratedWait.status).toBe("waiting_input");
     expect(hydratedWait.resumable).toBe(true);
     await h2.emit("session_shutdown", {}, ctx2);
@@ -570,7 +568,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       const h1 = createHarness({ cwd: primaryCwd, globalDir, lockPath, runner: subRunner });
       const ctx1 = { cwd: primaryCwd, hasUI: false };
       await h1.emit("session_start", {}, ctx1);
-      const startedSub = JSON.parse((await h1.tools.get("enhance_flow")!.execute("f-sub", {
+      const startedSub = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("f-sub", {
         cwd: subCwd, roles: ["planner"], goal: "Audit subproject", wait: true,
       }, null, null, ctx1)).content[0].text);
       expect(startedSub.status).toBe("waiting_input");
@@ -587,8 +585,8 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       const h2 = createHarness({ cwd: primaryCwd, globalDir, lockPath });
       const ctx2 = { cwd: primaryCwd, hasUI: false };
       await h2.emit("session_start", {}, ctx2);
-      const listOut = JSON.parse((await h2.tools.get("enhance_flow")!.execute("fl-2", {
-        action: "list",
+      const listOut = JSON.parse((await h2.tools.get("enhance_flow_status")!.execute("fl-2", {
+        list: true,
       }, null, null, ctx2)).content[0].text);
       expect(listOut.flows.find((f: any) => f.cwd === subCwd)).toMatchObject({
         status: "waiting_input",
@@ -639,13 +637,13 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
     const ctx2 = { cwd: cwdSame, hasUI: true, ui: { setWidget() {}, setStatus() {}, notify() {} } };
 
     // 1) h1 acquires lease on cwdSame -> h2 attempting start on cwdSame gets busy=true & 0 duplicate running rows!
-    const s1 = JSON.parse((await h1.tools.get("enhance_flow")!.execute("l1", {
+    const s1 = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("l1", {
       roles: ["reviewer"], goal: "Owner 1 Flow",
     }, null, null, ctx1)).content[0].text);
     expect(s1.started).toBe(true);
     for (let i = 0; i < 20 && !firstEntered; i++) await Bun.sleep(5);
 
-    const conflictRaw = await h2.tools.get("enhance_flow")!.execute("l2", {
+    const conflictRaw = await h2.tools.get("enhance_flow_start")!.execute("l2", {
       roles: ["reviewer"], goal: "Conflicting Owner 2 Flow",
     }, null, null, ctx2);
     expect(conflictRaw.isError).toBe(true);
@@ -653,14 +651,14 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
     expect(conflictPayload).toMatchObject({ started: false, busy: true, cwd: cwdSame, activeFlowId: s1.flowId });
 
     // Meanwhile h2 CAN dispatch in parallel to a distinct project directory cwdOther!
-    const parallelOther = JSON.parse((await h2.tools.get("enhance_flow")!.execute("l-other", {
+    const parallelOther = JSON.parse((await h2.tools.get("enhance_flow_start")!.execute("l-other", {
       cwd: cwdOther, roles: ["reviewer"], goal: "Parallel Project Flow", wait: true,
     }, null, null, ctx2)).content[0].text);
     expect(parallelOther.status).toBe("completed");
 
     releaseFirst!();
     for (let i = 0; i < 30; i++) {
-      const st = JSON.parse((await h1.tools.get("enhance_flow")!.execute("ls", { action: "status", flowId: s1.flowId }, null, null, ctx1)).content[0].text);
+      const st = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("ls", { flowId: s1.flowId }, null, null, ctx1)).content[0].text);
       if (st.status === "completed") break;
       await Bun.sleep(10);
     }
@@ -681,7 +679,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       inspectStore.close();
     }
 
-    const recoveredRun = JSON.parse((await h2.tools.get("enhance_flow")!.execute("l-rec", {
+    const recoveredRun = JSON.parse((await h2.tools.get("enhance_flow_start")!.execute("l-rec", {
       roles: ["reviewer"], goal: "Recovered after dead PID", wait: true,
     }, null, null, ctx2)).content[0].text);
     expect(recoveredRun.status).toBe("completed");
@@ -754,7 +752,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       const ctxA = { cwd: cwdA, hasUI: false, isProjectTrusted: () => true };
 
       // 1) Before `/coord trust`, dispatching to cwdB MUST NOT inherit A's trust: B's .omp/roles & plugin-overrides are skipped!
-      const untrustedResB = JSON.parse((await h1.tools.get("enhance_flow")!.execute("tb-1", {
+      const untrustedResB = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("tb-1", {
         cwd: cwdB, roles: ["reviewer"], goal: "Audit untrusted B", wait: true,
       }, null, null, ctxA)).content[0].text);
       expect(untrustedResB.status).toBe("completed");
@@ -769,7 +767,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       expect(h1.sentMessages.at(-1)!.content).toContain(cwdB);
       expect(existsSync(path.join(fakeHome, ".omp", "enhance", "trusted-projects.json"))).toBe(true);
 
-      const trustedResB = JSON.parse((await h1.tools.get("enhance_flow")!.execute("tb-2", {
+      const trustedResB = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("tb-2", {
         cwd: cwdB, roles: ["reviewer"], goal: "Audit trusted B", wait: true,
       }, null, null, ctxA)).content[0].text);
       expect(trustedResB.trustNotice).toBeUndefined();
@@ -778,7 +776,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       const checkBStore = new EnhanceStore(path.join(cwdB, ".omp-enhance", "state.sqlite"));
       try { expect(checkBStore.getLatestFlowCheckpoint()?.maxRepairRounds).toBe(7); } finally { checkBStore.close(); }
 
-      await h1.tools.get("enhance_flow")!.execute("tc-1", {
+      await h1.tools.get("enhance_flow_start")!.execute("tc-1", {
         cwd: cwdC, roles: ["reviewer"], goal: "Audit still-untrusted C", wait: true,
       }, null, null, ctxA);
       expect(seenRolePrompts[2]?.source).toBe("builtin");
@@ -787,13 +785,13 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
 
       // 3) Restart in h2 -> cwdB trust persists across restart; `/coord untrust <cwdB>` revokes it cleanly!
       const h2 = createHarness({ cwd: cwdA, globalDir, lockPath, runner: inspectRunner });
-      await h2.tools.get("enhance_flow")!.execute("tb-3", {
+      await h2.tools.get("enhance_flow_start")!.execute("tb-3", {
         cwd: cwdB, roles: ["reviewer"], goal: "Audit B after restart", wait: true,
       }, null, null, ctxA);
       expect(seenRolePrompts[3]?.source).toBe("project");
 
       await h2.commands.get("coord")!.handler(`untrust ${cwdB}`, ctxA);
-      await h2.tools.get("enhance_flow")!.execute("tb-4", {
+      await h2.tools.get("enhance_flow_start")!.execute("tb-4", {
         cwd: cwdB, roles: ["reviewer"], goal: "Audit B after untrust", wait: true,
       }, null, null, ctxA);
       expect(seenRolePrompts[4]?.source).toBe("builtin");
@@ -839,20 +837,20 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
     const customYamlPath = path.join(globalDir, "ephemeral-spec.yaml");
     const savedYaml = readFileSync(customYamlPath, "utf8");
 
-    const paused = JSON.parse((await h.tools.get("enhance_flow")!.execute("f-eph", {
+    const paused = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f-eph", {
       roles: ["ephemeral-spec", "reviewer"], goal: "Validate schema v2", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(paused.status).toBe("waiting_input");
 
     // Remove the custom role YAML and attempt resume -> diagnostic error, checkpoint stays waiting_input, lease stays null!
     rmSync(customYamlPath, { force: true });
-    const failedResume = await h.tools.get("enhance_flow")!.execute("res-missing", {
+    const failedResume = await h.tools.get("enhance_flow_control")!.execute("res-missing", {
       action: "resume", message: "Yes, use schema v2", wait: true,
     }, null, null, ctx);
     expect(failedResume.isError).toBe(true);
     expect(JSON.parse(failedResume.content[0].text).error).toContain('Unknown role "ephemeral-spec"');
 
-    const statusMid = JSON.parse((await h.tools.get("enhance_flow")!.execute("st-mid", { action: "status" }, null, null, ctx)).content[0].text);
+    const statusMid = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-mid", {}, null, null, ctx)).content[0].text);
     expect(statusMid.status).toBe("waiting_input");
     expect(statusMid.resumable).toBe(true);
     const checkStore = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
@@ -865,7 +863,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
 
     // Restore the custom role YAML -> resume immediately succeeds from the preserved checkpoint!
     writeText(customYamlPath, savedYaml);
-    const okResume = JSON.parse((await h.tools.get("enhance_flow")!.execute("res-restored", {
+    const okResume = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res-restored", {
       action: "resume", message: "Yes, use schema v2", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(okResume.status).toBe("completed");
@@ -893,11 +891,11 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
     };
     const winA = createHarness({ cwd, globalDir, lockPath, runner: pauseRunnerA });
     const ctxA = { cwd, hasUI: false };
-    const pausedOut = JSON.parse((await winA.tools.get("enhance_flow")!.execute("start-x", {
+    const pausedOut = JSON.parse((await winA.tools.get("enhance_flow_start")!.execute("start-x", {
       roles: ["dev", "reviewer"], goal: "Cross-window Flow X", wait: true,
     }, null, null, ctxA)).content[0].text);
     expect(pausedOut.status).toBe("waiting_input");
-    const flowXId = (JSON.parse((await winA.tools.get("enhance_flow")!.execute("st-x", { action: "status" }, null, null, ctxA)).content[0].text)).flowId as string;
+    const flowXId = (JSON.parse((await winA.tools.get("enhance_flow_status")!.execute("st-x", {}, null, null, ctxA)).content[0].text)).flowId as string;
 
     // 2. Spawn REAL independent Bun OS Process B to resume Flow X and interleave progress saves!
     const bReadyFile = path.join(ctrlDir, "b-in-stage.json");
@@ -981,7 +979,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       };
 
       ompEnhance(pi, { builtinRolesDir, globalRolesDir: globalDir, pluginLockPath: lockPath, runnerFactory: () => runner });
-      const res = JSON.parse((await tools.get("enhance_flow")!.execute("res-b", {
+      const res = JSON.parse((await tools.get("enhance_flow_control")!.execute("res-b", {
         action: "resume", flowId: flowXId, message: "Use WAL", wait: true,
       }, null, null, { cwd, hasUI: false })).content[0].text);
       writeFileSync(bSummaryFile, JSON.stringify({ status: res.status, liveSteersReceived, reviewerPrompt }), "utf8");
@@ -996,8 +994,8 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       expect(bInfo.pid).not.toBe(process.pid);
 
       // 3. Repro (a): Window A steers WITHOUT flowId while Window B is executing Flow X!
-      const steerNoId = JSON.parse((await winA.tools.get("enhance_flow")!.execute("st-noid", {
-        action: "steer", message: "A_OMITTED_ID_REPLY_WAL",
+      const steerNoId = JSON.parse((await winA.tools.get("enhance_flow_steer")!.execute("st-noid", {
+        message: "A_OMITTED_ID_REPLY_WAL",
       }, null, null, ctxA)).content[0].text);
       expect(steerNoId).toMatchObject({
         ok: true, flowId: flowXId, deliveryState: "saved_pending_delivery",
@@ -1016,7 +1014,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       }
 
       const executorY = createHarness({ cwd, globalDir, lockPath, runner: pauseRunnerA });
-      const yAttempt = await executorY.tools.get("enhance_flow")!.execute("start-y", {
+      const yAttempt = await executorY.tools.get("enhance_flow_start")!.execute("start-y", {
         roles: ["dev"], goal: "Intruder Y",
       }, null, null, { cwd, hasUI: false });
       expect(yAttempt.isError).toBe(true);
@@ -1026,14 +1024,14 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       await executorY.emit("session_shutdown", {}, { cwd });
 
       // 4. Repro (b): Window A steers WITH explicit flowId=X (+ directed [@reviewer] steer), then Window B saves progress 3 times!
-      const steerExplicit = JSON.parse((await winA.tools.get("enhance_flow")!.execute("st-exp", {
-        action: "steer", flowId: flowXId, message: "A_EXPLICIT_ID_REPLY_STRICT",
+      const steerExplicit = JSON.parse((await winA.tools.get("enhance_flow_steer")!.execute("st-exp", {
+        flowId: flowXId, message: "A_EXPLICIT_ID_REPLY_STRICT",
       }, null, null, ctxA)).content[0].text);
       expect(steerExplicit).toMatchObject({
         ok: true, flowId: flowXId, deliveryState: "saved_pending_delivery", delivered: false, savedToCheckpoint: true,
       });
-      await winA.tools.get("enhance_flow")!.execute("st-rev", {
-        action: "steer", flowId: flowXId, message: "[@reviewer] CHECK_WAL_LOCKING",
+      await winA.tools.get("enhance_flow_steer")!.execute("st-rev", {
+        flowId: flowXId, message: "[@reviewer] CHECK_WAL_LOCKING",
       }, null, null, ctxA);
 
       writeText(pulseGateFile, "go\n");

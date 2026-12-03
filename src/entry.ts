@@ -9,6 +9,7 @@ import { backupProtectedMediaBaselines } from "./flow/media-check.ts";
 import type { RoleSessionRunner } from "./flow/orchestrator.ts";
 import { reconcileJobs } from "./jobs/runner.ts";
 import { registerEnhanceCommands } from "./omp/commands.ts";
+import { adaptOmpHost } from "./omp/host-adapter.ts";
 import { createWorkspaceHub } from "./omp/hub.ts";
 import { turnFailedOrAborted } from "./omp/session.ts";
 import { registerEnhanceTools } from "./omp/tools.ts";
@@ -24,7 +25,8 @@ export interface EnhanceOptions {
   runnerFactory?: (pi: any, ctx: any) => RoleSessionRunner;
 }
 
-export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void {
+export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): void {
+  const { raw: pi } = adaptOmpHost(rawPi);
   const hub = createWorkspaceHub(pi, options);
   const fgWorkflow = new ForegroundWorkflowController();
   registerRoomMessageRenderer(pi);
@@ -147,7 +149,7 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       if (hub.inputSync.isBtwTurn(sid)) {
         const act = typeof input?.action === "string" ? input.action.trim().toLowerCase() : "";
         const readOnlyComp =
-          (toolName === "enhance_flow" && (act === "status" || act === "list"))
+          toolName === "enhance_flow_status"
           || (toolName === "enhance_mandate" && (act === "get" || act === "list" || act === "status"))
           || (toolName === "enhance_job" && (act === "list" || act === "tail" || act === "reconcile"));
         if ((MUTATING_HOST_TOOLS as readonly string[]).includes(toolName) || toolName.startsWith("mcp_") || (toolName.startsWith("enhance_") && !readOnlyComp)) {

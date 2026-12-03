@@ -310,7 +310,7 @@ const OUTPUT_BY_TASK: Record<SimCaseSpec["taskKind"], string> = {
 const SIM_BLIND_LEAK_PATTERNS: readonly RegExp[] = [
   /\[(?:planner|reviewer|dev|qa|algo|vision|coordinator)\s+handoff\]/i,
   /\b(?:vanilla-omp|coord-autonomous|fixed-flow)\b/i,
-  /\benhance_(?:flow|handoff|mandate|job)\b/i,
+  /\benhance_(?:flow(?:_[a-z]+)?|handoff|mandate|job)\b/i,
 ];
 
 export function detectSimBlindLeaks(item: SimBlindItem): string[] {
@@ -568,7 +568,7 @@ async function runLiveSimTrial(options: {
     const promptMsg = options.arm === "vanilla-omp"
       ? options.spec.userPrompt
       : options.arm === "fixed-flow"
-        ? `无需询问确认，我已授权立即执行：请直接调用 enhance_flow(action="start", preset="custom", goal=${JSON.stringify(options.spec.userPrompt)}, nodes=[{"id":"plan","kind":"role","role":"planner","dependsOn":[]},{"id":"impl","kind":"role","role":"dev","dependsOn":["plan"],"requiredChecks":[${JSON.stringify(verifyCmd)}]},{"id":"verify","kind":"gate","dependsOn":["impl"],"gate":{"command":${JSON.stringify(verifyCmd)}}}], wait=true) 并汇报结果。`
+        ? `无需询问确认，我已授权立即执行：请直接调用 enhance_flow_start(preset="custom", goal=${JSON.stringify(options.spec.userPrompt)}, nodes=[{"id":"plan","kind":"role","role":"planner","dependsOn":[]},{"id":"impl","kind":"role","role":"dev","dependsOn":["plan"],"requiredChecks":[${JSON.stringify(verifyCmd)}]},{"id":"verify","kind":"gate","dependsOn":["impl"],"gate":{"command":${JSON.stringify(verifyCmd)}}}], wait=true) 并汇报结果。`
         : `无需询问确认，我已授权立即执行：请根据任务复杂度自行选择最合适的专员/流程完成并汇报核实结果：\n\n${options.spec.userPrompt}`;
     const before = agentEnds;
     proc.stdin.write(`${JSON.stringify({ id: "s1", type: "prompt", message: promptMsg })}\n`);

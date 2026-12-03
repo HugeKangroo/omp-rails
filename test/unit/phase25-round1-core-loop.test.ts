@@ -41,7 +41,7 @@ function createHarness(input: {
   const entries = input.branchEntries ?? [];
   const allTools = [
     { name: "read" }, { name: "write" }, { name: "edit" }, { name: "grep" }, { name: "bash" },
-    { name: "enhance_flow" }, { name: "enhance_handoff" }, { name: "enhance_mandate" }, { name: "enhance_job" },
+    { name: "enhance_flow_start" }, { name: "enhance_flow_status" }, { name: "enhance_flow_steer" }, { name: "enhance_flow_control" }, { name: "enhance_handoff" }, { name: "enhance_mandate" }, { name: "enhance_job" },
     ...(input.extraTools ?? []),
   ];
   let activeTools = allTools.map((t) => t.name);
@@ -135,7 +135,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       const startParams = route === "linear"
         ? { action: "start", roles: ["dev"], goal: "Deliver BLUE", wait: true }
         : { action: "start", nodes: [{ id: "build", role: "dev", brief: "Deliver BLUE" }], goal: "Deliver BLUE", wait: true };
-      const startPromise = h1.tools.get("enhance_flow")!.execute("s-1", startParams, null, null, ctx1);
+      const startPromise = h1.tools.get("enhance_flow_start")!.execute("s-1", startParams, null, null, ctx1);
       await new Promise((r) => setTimeout(r, 60));
 
       // Submit user revision via input hook, then release old BLUE worker
@@ -161,8 +161,8 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       const h2 = createHarness({ cwd, globalDir, lockPath, runner: makeColorRunner(seenRevs) });
       const ctx2 = h2.makeCtx({ hasUI: false });
       await h2.emit("session_start", {}, ctx2);
-      const steerRes = JSON.parse((await h2.tools.get("enhance_flow")!.execute("st-1", {
-        action: "steer", flowId, message: "改做红版", goal: "Deliver RED", wait: true,
+      const steerRes = JSON.parse((await h2.tools.get("enhance_flow_steer")!.execute("st-1", {
+        flowId, message: "改做红版", goal: "Deliver RED", wait: true,
       }, null, null, ctx2)).content[0].text);
       expect(steerRes.status).toBe("completed");
       expect(steerRes.goal).toBe("Deliver RED");
@@ -184,7 +184,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
     const hq = createHarness({ cwd: cwdQ, globalDir: globalQ, lockPath: lockQ, runner: makeColorRunner(seenQ, gateQ) });
     const ctxQ = hq.makeCtx({ hasUI: false });
     await hq.emit("session_start", {}, ctxQ);
-    const pQ = hq.tools.get("enhance_flow")!.execute("sq-1", { action: "start", roles: ["dev"], goal: "Deliver BLUE", wait: true }, null, null, ctxQ);
+    const pQ = hq.tools.get("enhance_flow_start")!.execute("sq-1", { roles: ["dev"], goal: "Deliver BLUE", wait: true }, null, null, ctxQ);
     await new Promise((r) => setTimeout(r, 60));
     // Ambiguous progress query initially classified as pending
     await hq.emit("input", { id: "uin-q-1", text: "顺便问一下蓝版目前写到第几步了？" }, ctxQ);
@@ -198,7 +198,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
     await hq.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, ctxQ);
     await new Promise((r) => setTimeout(r, 150));
 
-    const stQ = JSON.parse((await hq.tools.get("enhance_flow")!.execute("sq-st", { action: "status", flowId: flowQ }, null, null, ctxQ)).content[0].text);
+    const stQ = JSON.parse((await hq.tools.get("enhance_flow_status")!.execute("sq-st", { flowId: flowQ }, null, null, ctxQ)).content[0].text);
     expect(stQ.status).toBe("completed");
     expect(stQ.goal).toBe("Deliver BLUE");
     expect(seenQ).toEqual([1]);
@@ -242,8 +242,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       const h = createHarness({ cwd, globalDir, lockPath, runner });
       const ctx = h.makeCtx({ hasUI: false });
       await h.emit("session_start", {}, ctx);
-      const s1 = JSON.parse((await h.tools.get("enhance_flow")!.execute("g-1", {
-        action: "start",
+      const s1 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("g-1", {
         goal: "deliver blue swatch",
         acceptance: ["swatch.json contains BLUE"],
         expectedCoverage: [{ filePath: "swatch.json", keyField: "color", requiredKeys: ["BLUE"] }],
@@ -264,7 +263,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       expect(rev.mandate.rev).toBe(2);
 
       // Resume -> worker MUST receive RED expectedCoverage (NOT frozen BLUE!)
-      const res = JSON.parse((await h.tools.get("enhance_flow")!.execute("g-2", {
+      const res = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("g-2", {
         action: "resume", flowId, nodeId: "approve", message: "Approved, go ahead", wait: true,
       }, null, null, ctx)).content[0].text);
 
@@ -316,8 +315,8 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       let hostIdle = false;
       const ctx = h.makeCtx({ hasUI: true, isIdle: () => hostIdle });
       await h.emit("session_start", {}, ctx);
-      const started = JSON.parse((await h.tools.get("enhance_flow")!.execute("w-1", {
-        action: "start", roles: ["dev"], goal: "Create poster",
+      const started = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("w-1", {
+        roles: ["dev"], goal: "Create poster",
       }, null, null, ctx)).content[0].text);
       const flowId = started.flowId as string;
       await new Promise((r) => setTimeout(r, 80));
@@ -328,7 +327,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       await h.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, ctx);
 
       // Delayed flush MUST NOT overwrite waitingUserMsgCount 1 -> 2; resume MUST succeed!
-      const resumed = JSON.parse((await h.tools.get("enhance_flow")!.execute("w-2", {
+      const resumed = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("w-2", {
         action: "resume", flowId, message: "Landscape, please.", wait: true,
       }, null, null, ctx)).content[0].text);
       expect(resumed.status).toBe("completed");
@@ -359,14 +358,14 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       const h = createHarness({ cwd, globalDir, lockPath, runner, branchEntries: branch });
       const ctx = h.makeCtx({ hasUI: false });
       await h.emit("session_start", {}, ctx);
-      const s1 = JSON.parse((await h.tools.get("enhance_flow")!.execute("g-1", {
-        action: "start", roles: ["dev"], goal: "Create poster", wait: true,
+      const s1 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("g-1", {
+        roles: ["dev"], goal: "Create poster", wait: true,
       }, null, null, ctx)).content[0].text);
       expect(s1.status).toBe("waiting_input");
 
       // User only asks progress -> model guesses "Portrait, please." -> MUST be rejected!
       branch.push({ type: "message", id: "u2", message: { role: "user", content: "进度怎么样？" } });
-      const guessed = JSON.parse((await h.tools.get("enhance_flow")!.execute("g-2", {
+      const guessed = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("g-2", {
         action: "resume", flowId: s1.flowId, message: "Portrait, please.", wait: true,
       }, null, null, ctx)).content[0].text);
       expect(guessed.awaitingUserReply).toBe(true);
@@ -402,8 +401,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       const h = createHarness({ cwd, globalDir, lockPath, runner, branchEntries: branch });
       const ctx = h.makeCtx({ hasUI: false });
       await h.emit("session_start", {}, ctx);
-      const s1 = JSON.parse((await h.tools.get("enhance_flow")!.execute("b-1", {
-        action: "start",
+      const s1 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("b-1", {
         goal: "Create poster",
         nodes: [
           { id: "choice", kind: "human", human: { prompt: "Portrait or landscape?" } },
@@ -419,7 +417,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       const otherLease = lockStore.acquireProjectFlowLease("flow-other-busy", process.pid);
 
       branch.push({ type: "message", id: "u2", message: { role: "user", content: "Landscape, please." } });
-      const busyRes = JSON.parse((await h.tools.get("enhance_flow")!.execute("b-2", {
+      const busyRes = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("b-2", {
         action: "resume", flowId, nodeId: "choice", message: "Landscape, please.", wait: true,
       }, null, null, ctx)).content[0].text);
       expect(busyRes.busy).toBe(true);
@@ -430,7 +428,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       lockStore.releaseProjectFlowLease("flow-other-busy", otherLease.leaseToken);
       lockStore.close();
 
-      const retryRes = JSON.parse((await h.tools.get("enhance_flow")!.execute("b-3", {
+      const retryRes = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("b-3", {
         action: "resume", flowId, nodeId: "choice", wait: true,
       }, null, null, ctx)).content[0].text);
       expect(retryRes.status).toBe("completed");

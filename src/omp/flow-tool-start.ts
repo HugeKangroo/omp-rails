@@ -60,7 +60,7 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   const priorSessionMandate = targetWs.store.getActiveMandate({ sessionId: sid });
   const existingMandate = goal || followup ? null : priorSessionMandate;
   const effectiveGoal = goal ?? followup?.defaultGoal ?? existingMandate?.goal;
-  if (!effectiveGoal) throw new Error("enhance_flow requires a goal or an active mandate.");
+  if (!effectiveGoal) throw new Error("enhance_flow_start requires a goal or an active mandate.");
 
   const built = buildAndValidateStartGraph({
     params, goal: effectiveGoal, cwd: targetWs.cwd, rolesMap: targetWs.roles,
@@ -72,7 +72,7 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   });
   if (!built.validation.ok) return toolResult({ started: false, invalidGraph: true, issues: built.validation.issues, error: `Flow graph validation failed: ${built.validation.issues.map((i) => i.message).join(" | ")}` }, true);
   const { roles, spec, validation, isGraphMode } = built;
-  const perm = canRoleUseCompanionTool(activeRole, "enhance_flow", "start", roles);
+  const perm = canRoleUseCompanionTool(activeRole, "enhance_flow_start", "start", roles);
   if (!perm.allowed) throw new Error(perm.reason);
   const dispatchCheck = hub.inputSync.dispatchGuard.checkStartAllowed({
     ws: targetWs, sessionId: sid, userTurnKey: hub.inputSync.getCurrentUserTurn(sid), basedOnFlowId: asString(params.basedOnFlowId),

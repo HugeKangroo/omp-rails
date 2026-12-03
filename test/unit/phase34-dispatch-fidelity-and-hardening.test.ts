@@ -154,8 +154,8 @@ describe("Phase 34: Execution Fidelity, Isolation, Work-Package Delegation & Pha
         }),
       });
       try {
-        const res = JSON.parse((await tools.get("enhance_flow").execute("st", {
-          action: "start", goal: "Check stock", wait: true,
+        const res = JSON.parse((await tools.get("enhance_flow_start").execute("st", {
+          goal: "Check stock", wait: true,
           nodes: [{ id: "maker", kind: "role", role: "dev", dependsOn: [], brief: "Compute stock delta" }],
         }, null, () => {}, ctx)).content[0].text);
         expect(res.status).toBe("completed");

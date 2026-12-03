@@ -125,7 +125,7 @@ export function applySteerScopeRevision(
       if (suppConflicts.length > 0) {
         return {
           scopeUpdated: false, steerMode: "supplement", preemptRecommended: false, mandate: curMandate,
-          conflict: { mandateId: curMandate.id, baseRev: curMandate.rev, currentRev: curMandate.rev, conflictingFields: ["goal", "acceptance", "nonGoals"], currentMandate: curMandate, requiresRevise: true, conflictingObligations: suppConflicts, error: `steerMode="supplement" conflicts with active Mandate rev ${curMandate.rev} obligations (${suppConflicts.join("; ")}). Re-call enhance_flow(action="steer", steerMode="revise", flowId="${flowId}", goal=..., acceptance=[...], constraints=[...], nonGoals=[...]) so all windows share the updated authoritative scope.` },
+          conflict: { mandateId: curMandate.id, baseRev: curMandate.rev, currentRev: curMandate.rev, conflictingFields: ["goal", "acceptance", "nonGoals"], currentMandate: curMandate, requiresRevise: true, conflictingObligations: suppConflicts, error: `steerMode="supplement" conflicts with active Mandate rev ${curMandate.rev} obligations (${suppConflicts.join("; ")}). Re-call enhance_flow_steer(steerMode="revise", flowId="${flowId}", goal=..., acceptance=[...], constraints=[...], nonGoals=[...]) so all windows share the updated authoritative scope.` },
         };
       }
       const rev1Prompt = curMandate.rev === 1 && curMandate.acceptance.length === 0 && curMandate.userPrompt ? [curMandate.userPrompt] : [];

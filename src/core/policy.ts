@@ -5,7 +5,8 @@ import { extractExternalSourcesFromTool, extractSubagentReceiptMeta } from "./ex
 import { captureReadToolDigests, computeSnapshotFingerprint, hashFileExactSync, isExplicitBashWriteTarget, matchesGlobList, resolveSafeTargetRealpath, snapshotConfigIntegrity, snapshotWorkspace, type SnapshotEntry } from "./fs.ts";
 import { checkStageHygieneGuard, classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext } from "./capabilities.ts";
 export { checkStageHygieneGuard, classifyHostTool, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext };
-export const COMPANION_TOOL_NAMES = ["enhance_mandate", "enhance_handoff", "enhance_flow", "enhance_job"] as const;
+export const FLOW_TOOL_NAMES = ["enhance_flow_start", "enhance_flow_status", "enhance_flow_steer", "enhance_flow_control"] as const;
+export const COMPANION_TOOL_NAMES = ["enhance_mandate", "enhance_handoff", ...FLOW_TOOL_NAMES, "enhance_job"] as const;
 export const READONLY_SUBAGENTS = ["scout", "reviewer", "security-reviewer"] as const;
 export const WRITE_TOOLS: Readonly<Record<string, true>> = { write: true, edit: true, apply_patch: true, ast_edit: true };
 export const MUTATING_HOST_TOOLS = ["write", "edit", "apply_patch", "ast_edit", "bash", "eval", "python", "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context"] as const;
@@ -16,6 +17,7 @@ const COORDINATOR_BLOCKED_DIRECT_TOOLS = new Set<string>([...MUTATING_HOST_TOOLS
 const FG_COORD_HINT = "(/coord off 退回标准 OMP，或 /coord 切回总秘书)", ANSI_STRIP_RE = /\x1b\[[0-9;:?]*[A-Za-z]/g;
 const BG_LAUNCH_OUTPUT_RE = /^\s*(?:Started background job|Background job started|Launched background|bg_[a-zA-Z0-9_-]+\s+started)\b/i;
 
+export const isFlowCompanionTool = (toolName: string): boolean => (FLOW_TOOL_NAMES as readonly string[]).includes(toolName);
 export const isCompanionTool = (toolName: string): boolean => (COMPANION_TOOL_NAMES as readonly string[]).includes(toolName);
 export const isInternalRole = (role: RoleSpec | null | undefined): boolean => Boolean(role?.internal || role?.id === "supervisor");
 export const canRoleDispatch = (role: RoleSpec | null | undefined): boolean => Boolean(role?.permissions.dispatch);
@@ -47,11 +49,11 @@ export function canRoleUseCompanionTool(
   if (!role || toolName === "enhance_mandate") return { allowed: true };
   const norm = action?.trim().toLowerCase();
   if (canRoleDispatch(role)) {
-    if (toolName === "enhance_handoff") return { allowed: false, reason: `Role "${role.id}" dispatches specialists via enhance_flow and never submits stage handoffs directly.` };
-    if (toolName === "enhance_flow") return { allowed: true };
+    if (toolName === "enhance_handoff") return { allowed: false, reason: `Role "${role.id}" dispatches specialists via enhance_flow_start and never submits stage handoffs directly.` };
+    if (isFlowCompanionTool(toolName)) return { allowed: true };
     if (toolName === "enhance_job") {
       if (norm === "list" || norm === "reconcile" || norm === "tail" || norm === "watch" || norm === "cancel") return { allowed: true };
-      return { allowed: false, reason: `Role "${role.id}" never spawns shell commands directly — dispatch a specialist (e.g. ["worker"] or ["algo"]) via enhance_flow to run background jobs.` };
+      return { allowed: false, reason: `Role "${role.id}" never spawns shell commands directly — dispatch a specialist (e.g. ["worker"] or ["algo"]) via enhance_flow_start to run background jobs.` };
     }
     return { allowed: false, reason: `Unknown companion tool "${toolName}".` };
   }
@@ -63,10 +65,15 @@ export function canRoleUseCompanionTool(
     }
     return { allowed: true };
   }
-  if (toolName === "enhance_flow") {
-    if (norm === "status" || norm === "cancel" || norm === "pause") return { allowed: true };
+  if (toolName === "enhance_flow_status") return { allowed: true };
+  if (toolName === "enhance_flow_control") {
+    if (norm === "cancel" || norm === "pause") return { allowed: true };
+    if (isRoleReadOnly(role)) return { allowed: false, reason: `Read-only role "${role.id}" cannot start or steer write-capable Flows.` };
+    return { allowed: true };
+  }
+  if (toolName === "enhance_flow_start" || toolName === "enhance_flow_steer") {
     if (isRoleReadOnly(role)) {
-      if (targetRoles && targetRoles.length > 0 && targetRoles.every((r) => isRoleReadOnly(r))) return { allowed: true };
+      if (toolName === "enhance_flow_start" && targetRoles && targetRoles.length > 0 && targetRoles.every((r) => isRoleReadOnly(r))) return { allowed: true };
       return { allowed: false, reason: `Read-only role "${role.id}" cannot start or steer write-capable Flows.` };
     }
     return { allowed: true };
@@ -82,8 +89,8 @@ export function resolveRoleActiveTools(role: RoleSpec, allAvailableTools: readon
   const readOnly = isRoleReadOnly(role), dispatch = canRoleDispatch(role);
   const hostFiltered = allAvailableTools.filter((t) => { const n = hostToolName(t); return !isCompanionTool(n) && isHostToolPermitted(role, t, mode, readOnly, dispatch); }).map(hostToolName);
   const baseCompanions = dispatch
-    ? ["enhance_mandate", "enhance_flow", "enhance_job"]
-    : (mode === "stage" ? ["enhance_handoff", "enhance_mandate"] : ["enhance_mandate", "enhance_handoff", "enhance_flow"]);
+    ? ["enhance_mandate", ...FLOW_TOOL_NAMES, "enhance_job"]
+    : (mode === "stage" ? ["enhance_handoff", "enhance_mandate"] : ["enhance_mandate", "enhance_handoff", ...FLOW_TOOL_NAMES]);
   if (!dispatch && canRoleUseCompanionTool(role, "enhance_job", "start").allowed) baseCompanions.push("enhance_job");
   return [...new Set([...hostFiltered, ...baseCompanions])];
 }
@@ -261,7 +268,7 @@ export function checkToolCallAllowed(
         }
       }
     }
-    const targetRoles = event.toolName === "enhance_flow" && rolesMap && Array.isArray(record.roles)
+    const targetRoles = event.toolName === "enhance_flow_start" && rolesMap && Array.isArray(record.roles)
       ? record.roles.map((id) => (typeof id === "string" ? rolesMap.get(id.trim()) : undefined)).filter((r): r is RoleSpec => Boolean(r))
       : undefined;
     const spawnsViaWatch = event.toolName === "enhance_job" && action?.trim().toLowerCase() === "watch"
@@ -273,7 +280,7 @@ export function checkToolCallAllowed(
   }
 
   const readOnly = isRoleReadOnly(role), dispatch = canRoleDispatch(role);
-  if (dispatch && COORDINATOR_BLOCKED_DIRECT_TOOLS.has(event.toolName)) return { block: true, reason: `Role "${role.id}" is a pure coordinator and never mutates files or runs shell commands directly — dispatch a background specialist (e.g. ["worker"] or ["worker","verifier"]) via enhance_flow instead.` };
+  if (dispatch && COORDINATOR_BLOCKED_DIRECT_TOOLS.has(event.toolName)) return { block: true, reason: `Role "${role.id}" is a pure coordinator and never mutates files or runs shell commands directly — dispatch a background specialist (e.g. ["worker"] or ["worker","verifier"]) via enhance_flow_start instead.` };
   if (!isHostToolPermitted(role, event.toolMeta ?? event.toolName, mode, readOnly, dispatch)) {
     const isMut = Boolean(WRITE_TOOLS[event.toolName] || COORDINATOR_BLOCKED_DIRECT_TOOLS.has(event.toolName));
     if (readOnly && STRICT_READONLY_BLOCKED_TOOLS.has(event.toolName)) return { block: true, reason: addFgHint(`Role "${role.id}" is read-only; tool "${event.toolName}" is not permitted.`) };

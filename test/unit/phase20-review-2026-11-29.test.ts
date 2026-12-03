@@ -163,17 +163,16 @@ describe("Phase 20 (review-2026-11-29): Artifact-Bound Verification Ledger, Doma
 
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
 
     // Source Flow leaves BOTH engine_import and unit_scale pending
-    const r1 = JSON.parse((await flowTool.execute("f1", { action: "start", roles: ["dev"], goal: "Prepare table", wait: true }, null, null, ctx)).content[0].text);
+    const r1 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f1", { roles: ["dev"], goal: "Prepare table", wait: true }, null, null, ctx)).content[0].text);
     expect(r1.deliveryState).toBe("pending_verification");
     expect(r1.pendingVerification.length).toBe(2);
-    const flowA = JSON.parse((await flowTool.execute("s1", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flowA = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("s1", {}, null, null, ctx)).content[0].text).flowId;
 
     // Follow-up 1 verifies ONLY engine_import -> MUST remain pending_verification with unit_scale still listed!
     mode = "only_engine";
-    const r2 = JSON.parse((await flowTool.execute("f2", { action: "start", roles: ["reviewer"], verifyFromFlowId: flowA, wait: true }, null, null, ctx)).content[0].text);
+    const r2 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f2", { roles: ["reviewer"], verifyFromFlowId: flowA, wait: true }, null, null, ctx)).content[0].text);
     expect(r2.status).toBe("completed");
     expect(r2.deliveryState).toBe("pending_verification");
     expect(r2.pendingVerification.some((p: string) => p.includes("unit_scale"))).toBe(true);
@@ -181,19 +180,19 @@ describe("Phase 20 (review-2026-11-29): Artifact-Bound Verification Ledger, Doma
     await h.commands.get("flow")!.handler("status", ctx);
     expect(h.messages.at(-1)!.content).toContain("unit_scale");
     expect(h.messages.at(-1)!.content).toContain("已完成（待验证:");
-    const flowB = JSON.parse((await flowTool.execute("s2", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flowB = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("s2", {}, null, null, ctx)).content[0].text).flowId;
 
     // Follow-up 2 runs unit_scale and gets exit 1 (failed) -> MUST stay pending_verification with failed check exposed!
     mode = "unit_scale_fail";
-    const r3 = JSON.parse((await flowTool.execute("f3", { action: "start", roles: ["reviewer"], verifyFromFlowId: flowB, wait: true }, null, null, ctx)).content[0].text);
+    const r3 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f3", { roles: ["reviewer"], verifyFromFlowId: flowB, wait: true }, null, null, ctx)).content[0].text);
     expect(r3.deliveryState).toBe("pending_verification");
     expect(r3.failedVerificationChecks).toEqual(["unit_scale"]);
     expect(r3.pendingVerification.some((p: string) => p.includes("unit_scale") && p.includes("failed"))).toBe(true);
-    const flowC = JSON.parse((await flowTool.execute("s3", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flowC = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("s3", {}, null, null, ctx)).content[0].text).flowId;
 
     // Follow-up 3 verifies unit_scale cleanly -> now BOTH items are closed and Flow finishes clean completed!
     mode = "both_pass";
-    const r4 = JSON.parse((await flowTool.execute("f4", { action: "start", roles: ["reviewer"], verifyFromFlowId: flowC, wait: true }, null, null, ctx)).content[0].text);
+    const r4 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f4", { roles: ["reviewer"], verifyFromFlowId: flowC, wait: true }, null, null, ctx)).content[0].text);
     expect(r4.status).toBe("completed");
     expect(r4.deliveryState).toBeUndefined();
     expect(r4.pendingVerification).toBeUndefined();
@@ -270,22 +269,21 @@ describe("Phase 20 (review-2026-11-29): Artifact-Bound Verification Ledger, Doma
 
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
 
-    await flowTool.execute("s1", {
-      action: "start", goal: "Build and package asset", wait: true,
+    await h.tools.get("enhance_flow_start")!.execute("s1", {
+      goal: "Build and package asset", wait: true,
       nodes: [
         { id: "build", kind: "role", role: "dev", dependsOn: [] },
         { id: "pack", kind: "role", role: "dev", dependsOn: ["build"] },
       ],
     }, null, null, ctx);
-    const flowId = JSON.parse((await flowTool.execute("st1", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st1", {}, null, null, ctx)).content[0].text).flowId;
 
     // Modify Stage 1's main asset (NOT Stage 2's README) -> follow-up MUST detect drift on assets/main_mesh.json!
     writeText(path.join(cwd, "assets/main_mesh.json"), '{"v":2,"edited":true}\n');
     stageMode = "followup";
-    const followRes = JSON.parse((await flowTool.execute("s2", {
-      action: "start", roles: ["reviewer"], verifyFromFlowId: flowId, wait: true,
+    const followRes = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("s2", {
+      roles: ["reviewer"], verifyFromFlowId: flowId, wait: true,
     }, null, null, ctx)).content[0].text);
 
     expect(followRes.hasArtifactDrift).toBe(true);
@@ -334,8 +332,8 @@ describe("Phase 20 (review-2026-11-29): Artifact-Bound Verification Ledger, Doma
 
       const h = makeHarness({ cwd: subDir, globalDir, lockPath, runner });
       const ctx = { cwd: subDir, hasUI: false };
-      const res = JSON.parse((await h.tools.get("enhance_flow")!.execute(`run-${mutateMainAsset}`, {
-        action: "start", goal: "Build and package", wait: true,
+      const res = JSON.parse((await h.tools.get("enhance_flow_start")!.execute(`run-${mutateMainAsset}`, {
+        goal: "Build and package", wait: true,
         nodes: [
           { id: "build", kind: "role", role: "dev", dependsOn: [] },
           { id: "pack", kind: "role", role: "dev", dependsOn: ["build"] },
@@ -504,10 +502,9 @@ describe("Phase 20 (review-2026-11-29): Artifact-Bound Verification Ledger, Doma
 
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
 
-    await flowTool.execute("old", { action: "start", roles: ["dev"], goal: "Old asset awaiting engine", wait: true }, null, null, ctx);
-    const oldSnap = JSON.parse((await flowTool.execute("st-old", { action: "status" }, null, null, ctx)).content[0].text);
+    await h.tools.get("enhance_flow_start")!.execute("old", { roles: ["dev"], goal: "Old asset awaiting engine", wait: true }, null, null, ctx);
+    const oldSnap = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-old", {}, null, null, ctx)).content[0].text);
     const oldFlowId = oldSnap.flowId;
 
     // Terminal card wraps each pending item onto its own separate line!
@@ -517,10 +514,10 @@ describe("Phase 20 (review-2026-11-29): Artifact-Bound Verification Ledger, Doma
 
     // Run a completely unrelated normal Flow the "next day"
     runKind = "normal_new";
-    await flowTool.execute("new", { action: "start", roles: ["planner"], goal: "Next day normal task", wait: true }, null, null, ctx);
+    await h.tools.get("enhance_flow_start")!.execute("new", { roles: ["planner"], goal: "Next day normal task", wait: true }, null, null, ctx);
 
     // enhance_flow(list) and /flow status MUST still surface the unclosed pending_verification Flow!
-    const listAfterNormal = JSON.parse((await flowTool.execute("ls1", { action: "list" }, null, null, ctx)).content[0].text);
+    const listAfterNormal = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("ls1", { list: true }, null, null, ctx)).content[0].text);
     const foundOld = listAfterNormal.flows.find((f: any) => f.flowId === oldFlowId);
     expect(foundOld).toBeDefined();
     expect(foundOld.deliveryState).toBe("pending_verification");
@@ -533,10 +530,10 @@ describe("Phase 20 (review-2026-11-29): Artifact-Bound Verification Ledger, Doma
 
     // Once follow-up verification closes ALL checks cleanly, oldFlowId automatically leaves the open follow-up list!
     runKind = "close_old";
-    const closeRes = JSON.parse((await flowTool.execute("cls", { action: "start", roles: ["reviewer"], verifyFromFlowId: oldFlowId, wait: true }, null, null, ctx)).content[0].text);
+    const closeRes = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("cls", { roles: ["reviewer"], verifyFromFlowId: oldFlowId, wait: true }, null, null, ctx)).content[0].text);
     expect(closeRes.deliveryState).toBeUndefined();
 
-    const listAfterClose = JSON.parse((await flowTool.execute("ls2", { action: "list" }, null, null, ctx)).content[0].text);
+    const listAfterClose = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("ls2", { list: true }, null, null, ctx)).content[0].text);
     expect(listAfterClose.flows.some((f: any) => f.flowId === oldFlowId)).toBe(false);
   });
 

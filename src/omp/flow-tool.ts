@@ -9,19 +9,50 @@ import { migrateLegacySubStateMachine, resolveLegacyTargetNodeId } from "../flow
 import { captureUserTranscriptCursor, enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
 import { classifyBusyUserInput, isReadOnlySlashCommand, waitForFlowSettlement } from "./flow-input-sync.ts";
 import { applySteerScopeRevision } from "./flow-scope-sync.ts";
-import { buildFlowToolParameters, type SchemaKitLike } from "./flow-schema.ts";
+import {
+  buildFlowControlParameters,
+  buildFlowStartParameters,
+  buildFlowStatusParameters,
+  buildFlowSteerParameters,
+  type SchemaKitLike,
+} from "./flow-schema.ts";
 import { executePauseFlow, executeStartFlowTool } from "./flow-tool-start.ts";
 import { parsePatchObject } from "./graph-dispatch.ts";
 import type { WorkspaceHub } from "./hub.ts";
-import { areWaitingNodesSingleGroup, collectNonTerminalFlowCandidates, collectResumableFlowCandidates, decorateFlowDeliveryPayload, persistHeldHumanDecision } from "./hub-helpers.ts";
+import {
+  areWaitingNodesSingleGroup,
+  collectNonTerminalFlowCandidates,
+  collectResumableFlowCandidates,
+  decorateFlowDeliveryPayload,
+  persistHeldHumanDecision,
+} from "./hub-helpers.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
 const asString = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-const toolResult = (payload: unknown, isError = false) => ({ content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], ...(isError ? { isError: true } : {}) });
-const toolError = (error: unknown) => toolResult({ error: error instanceof Error ? error.message : String(error) }, true);
+const toolResult = (payload: unknown, isError = false) => ({
+  content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+  ...(isError ? { isError: true } : {}),
+});
+const toolError = (error: unknown) =>
+  error instanceof ProjectBusyError
+    ? toolResult(
+        {
+          error: error.message,
+          started: false,
+          busy: true,
+          cwd: error.cwd,
+          activeFlowId: error.activeFlowId,
+          ownerPid: error.ownerPid,
+        },
+        true,
+      )
+    : toolResult({ error: error instanceof Error ? error.message : String(error) }, true);
 
 export async function executeCancelFlow(
-  hub: WorkspaceHub, originWs: ManagedWorkspace, params: { flowId?: string; cwd?: string }, ctx: any,
+  hub: WorkspaceHub,
+  originWs: ManagedWorkspace,
+  params: { flowId?: string; cwd?: string },
+  ctx: any,
 ): Promise<{ cancelled: boolean; cwd: string; flowId: string | null; status: string; reason?: string }> {
   const reqFlowId = params.flowId?.trim() || undefined, reqCwd = params.cwd?.trim() || undefined;
   const targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx, (w) => w.room.hasActiveLeaseOwnership());
@@ -60,198 +91,252 @@ const markSettledOutboxDelivered = (ws: ManagedWorkspace, flowId: string, sid: s
   if (sk) { try { ws.store.markFlowSettlementDelivered(flowId, sk, sid); } catch {} }
 };
 
-export function registerFlowTool(
-  registerTool: (input: {
-    name: string; label: string; description: string; approval?: "read" | "write" | "exec"; parameters: unknown;
-    execute: (params: Record<string, unknown>, ctx: any, signal?: AbortSignal, toolCallId?: string) => Promise<unknown>;
-  }) => void,
-  kit: SchemaKitLike,
-  hub: WorkspaceHub,
-): void {
+type RegisterToolFn = (input: {
+  name: string;
+  label: string;
+  description: string;
+  approval?: "read" | "write" | "exec";
+  parameters: unknown;
+  execute: (params: Record<string, unknown>, ctx: any, signal?: AbortSignal, toolCallId?: string) => Promise<unknown>;
+}) => void;
+
+export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLike, hub: WorkspaceHub): void {
   registerTool({
-    name: "enhance_flow",
-    label: "Enhance Flow",
+    name: "enhance_flow_start",
+    label: "Enhance Flow Start",
     approval: "exec",
-    description: "Start, resume, list/inspect status, steer, patch, or cancel Markov-isolated specialist Flows (linear roles or DAG nodes/presets) across one or multiple project directories (cwd).",
-    parameters: buildFlowToolParameters(kit),
-    async execute(params, ctx, signal, toolCallId) {
+    description: "Start a Markov-isolated specialist Flow (linear roles or DAG nodes/presets) in the current or specified project directory (cwd).",
+    parameters: buildFlowStartParameters(kit),
+    async execute(params, ctx, signal) {
       try {
         const originWs = hub.getWorkspace(ctx);
         originWs.refresh(ctx);
-        const action = asString(params.action) ?? "start";
         const activeRole = originWs.getActiveRole(ctx);
-        const reqFlowId = asString(params.flowId);
-        const reqCwd = asString(params.cwd);
+        return await executeStartFlowTool({ hub, originWs, activeRole, params, reqCwd: asString(params.cwd), ctx, signal, toolResult });
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
 
-        if (action === "list") {
+  registerTool({
+    name: "enhance_flow_status",
+    label: "Enhance Flow Status",
+    approval: "read",
+    description: "Inspect status, stage transcripts, pending verification items, or list all specialist Flows across workspaces.",
+    parameters: buildFlowStatusParameters(kit),
+    async execute(params, ctx) {
+      try {
+        const originWs = hub.getWorkspace(ctx);
+        originWs.refresh(ctx);
+        const reqFlowId = asString(params.flowId), reqCwd = asString(params.cwd);
+        if (params.list === true) {
           const flows = hub.getAllFlowSummaries();
           const pendingFollowUps = flows.filter((f) => f.pendingFollowUp);
           return toolResult({ cwd: originWs.cwd, flows, ...(pendingFollowUps.length ? { pendingFollowUps } : {}), runningJobs: hub.getAllRunningJobs() });
         }
-
-        if (action === "status") {
-          const enrichStatus = (ws: ManagedWorkspace, raw: Record<string, unknown>) => {
-            const dec = decorateFlowDeliveryPayload(raw);
-            return typeof raw.flowId === "string" && raw.flowId ? enrichAuthoritativeFlowPayload(ws, dec, { flowId: raw.flowId }) : dec;
-          };
-          if (reqFlowId) {
-            const targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx);
-            if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === reqFlowId) {
-              return toolResult(enrichStatus(targetWs, { cwd: targetWs.cwd, ...targetWs.room.getSnapshot(), resumable: targetWs.room.isResumable() }));
-            }
-            const cp = !targetWs.store.isClosed() ? targetWs.store.reclaimDeadCheckpoint(reqFlowId) : null;
-            if (cp) return toolResult(enrichStatus(targetWs, { cwd: targetWs.cwd, ...snapshotFromCheckpoint(cp, targetWs.cwd), resumable: isCheckpointResumable(cp) }));
-            if (targetWs.room.getSnapshot().flowId === reqFlowId) return toolResult(enrichStatus(targetWs, { cwd: targetWs.cwd, ...targetWs.room.getSnapshot(), resumable: targetWs.room.isResumable() }));
-            throw new Error(`Unknown flowId "${reqFlowId}".`);
+        const enrichStatus = (ws: ManagedWorkspace, raw: Record<string, unknown>) => {
+          const dec = decorateFlowDeliveryPayload(raw);
+          return typeof raw.flowId === "string" && raw.flowId ? enrichAuthoritativeFlowPayload(ws, dec, { flowId: raw.flowId }) : dec;
+        };
+        if (reqFlowId) {
+          const targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx);
+          if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === reqFlowId) {
+            return toolResult(enrichStatus(targetWs, { cwd: targetWs.cwd, ...targetWs.room.getSnapshot(), resumable: targetWs.room.isResumable() }));
           }
-          if (reqCwd) {
-            const targetWs = hub.resolveTargetWorkspace(originWs, reqCwd, ctx);
-            const latest = !targetWs.room.hasActiveLeaseOwnership() && !targetWs.store.isClosed() ? targetWs.store.getLatestFlowCheckpoint() : null;
-            const snap = latest ? snapshotFromCheckpoint(latest, targetWs.cwd) : targetWs.room.getSnapshot();
-            return toolResult(enrichStatus(targetWs, { cwd: targetWs.cwd, ...snap, resumable: latest ? isCheckpointResumable(latest) : targetWs.room.isResumable(), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) }));
-          }
-          const latestOrigin = !originWs.room.hasActiveLeaseOwnership() && !originWs.store.isClosed() ? originWs.store.getLatestFlowCheckpoint() : null;
-          const baseSnap = latestOrigin ? snapshotFromCheckpoint(latestOrigin, originWs.cwd) : originWs.room.getSnapshot();
-          const flows = hub.getAllFlowSummaries();
-          const pendingFollowUps = flows.filter((f) => f.pendingFollowUp);
-          return toolResult(enrichStatus(originWs, {
-            cwd: originWs.cwd, ...baseSnap,
-            resumable: latestOrigin ? isCheckpointResumable(latestOrigin) : originWs.room.isResumable(),
-            flows, ...(pendingFollowUps.length ? { pendingFollowUps } : {}), runningJobs: hub.getAllRunningJobs(),
-          }));
+          const cp = !targetWs.store.isClosed() ? targetWs.store.reclaimDeadCheckpoint(reqFlowId) : null;
+          if (cp) return toolResult(enrichStatus(targetWs, { cwd: targetWs.cwd, ...snapshotFromCheckpoint(cp, targetWs.cwd), resumable: isCheckpointResumable(cp) }));
+          if (targetWs.room.getSnapshot().flowId === reqFlowId) return toolResult(enrichStatus(targetWs, { cwd: targetWs.cwd, ...targetWs.room.getSnapshot(), resumable: targetWs.room.isResumable() }));
+          throw new Error(`Unknown flowId "${reqFlowId}".`);
         }
+        if (reqCwd) {
+          const targetWs = hub.resolveTargetWorkspace(originWs, reqCwd, ctx);
+          const latest = !targetWs.room.hasActiveLeaseOwnership() && !targetWs.store.isClosed() ? targetWs.store.getLatestFlowCheckpoint() : null;
+          const snap = latest ? snapshotFromCheckpoint(latest, targetWs.cwd) : targetWs.room.getSnapshot();
+          return toolResult(enrichStatus(targetWs, { cwd: targetWs.cwd, ...snap, resumable: latest ? isCheckpointResumable(latest) : targetWs.room.isResumable(), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) }));
+        }
+        const latestOrigin = !originWs.room.hasActiveLeaseOwnership() && !originWs.store.isClosed() ? originWs.store.getLatestFlowCheckpoint() : null;
+        const baseSnap = latestOrigin ? snapshotFromCheckpoint(latestOrigin, originWs.cwd) : originWs.room.getSnapshot();
+        const flows = hub.getAllFlowSummaries();
+        const pendingFollowUps = flows.filter((f) => f.pendingFollowUp);
+        return toolResult(enrichStatus(originWs, {
+          cwd: originWs.cwd, ...baseSnap,
+          resumable: latestOrigin ? isCheckpointResumable(latestOrigin) : originWs.room.isResumable(),
+          flows, ...(pendingFollowUps.length ? { pendingFollowUps } : {}), runningJobs: hub.getAllRunningJobs(),
+        }));
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
+
+  registerTool({
+    name: "enhance_flow_steer",
+    label: "Enhance Flow Steer",
+    approval: "exec",
+    description: "Send supplemental guidance (supplement) or atomically revise goal/acceptance/constraints (revise) on an active or paused Flow.",
+    parameters: buildFlowSteerParameters(kit),
+    async execute(params, ctx, signal, toolCallId) {
+      try {
+        const originWs = hub.getWorkspace(ctx);
+        originWs.refresh(ctx);
+        const activeRole = originWs.getActiveRole(ctx);
+        const perm = canRoleUseCompanionTool(activeRole, "enhance_flow_steer");
+        if (!perm.allowed) throw new Error(perm.reason);
+        const reqFlowId = asString(params.flowId), reqCwd = asString(params.cwd);
+        const msg = asString(params.message) ?? asString(params.goal);
+        if (!msg) throw new Error("enhance_flow_steer requires a message.");
+        let targetWs: ManagedWorkspace;
+        let resolvedFlowId = reqFlowId;
+        if (reqFlowId) {
+          targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx);
+        } else {
+          const scopeWorkspaces = reqCwd ? [hub.resolveTargetWorkspace(originWs, reqCwd, ctx)] : hub.hydrateTrackedWorkspaces(originWs, ctx);
+          const candidates = collectNonTerminalFlowCandidates(scopeWorkspaces);
+          if (candidates.length > 1) {
+            const choices = candidates.map((c) => `${c.flowId} (${c.cwd}) [${c.status}: ${c.goal}]`).join("; ");
+            return toolResult({
+              ok: false, ambiguous: true, requiresFlowId: true,
+              ...(reqCwd ? { cwd: scopeWorkspaces[0]!.cwd } : {}),
+              candidates: candidates.map(({ cwd, flowId, status, goal, roleChain }) => ({ cwd, flowId, status, goal, roleChain })),
+              error: `Multiple active/paused Flows exist; specify flowId or cwd (${choices}).`,
+            }, true);
+          }
+          targetWs = candidates[0]?.ws ?? scopeWorkspaces[0] ?? originWs;
+          resolvedFlowId = candidates[0]?.flowId ?? targetWs.room.getSnapshot().flowId ?? undefined;
+        }
+        if (!resolvedFlowId) throw new Error(`No active or resumable Flow found in ${targetWs.cwd}.`);
+        const sid = originWs.getSessionId(ctx);
+        const { text: steerText, targetRole } = parseDirectedSteer(msg);
+        const ownsLive = targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === resolvedFlowId;
+        const steerIdParam = asString(params.steerId) ?? asString(params.requestId) ?? asString(params.idempotencyKey);
+        const prevCp = !targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(resolvedFlowId) : null;
+        const prevMandate = prevCp && !targetWs.store.isClosed() ? targetWs.store.getMandate(prevCp.mandateId) : null;
+        const rawSteerSource = asString(params.steerSource), evidenceRef = asString(params.evidenceRef);
+        const openPendingNow = !targetWs.store.isClosed() ? targetWs.store.listOpenPendingFlowInputs(resolvedFlowId) : [];
+        const userCur = captureUserTranscriptCursor(ctx), startCur = hub.inputSync.dispatchGuard.getFlowStartCursor(resolvedFlowId);
+        const hasVerifiedNewUser = openPendingNow.length > 0 || Boolean(
+          userCur && userCur.count > 0 && !isReadOnlySlashCommand(userCur.lastUserText) && classifyBusyUserInput(userCur.lastUserText) !== "query"
+          && (startCur ? userCur.lastUserTurnKey !== startCur.turnKey : userCur.lastUserText.trim() !== (prevMandate?.userPrompt ?? "").trim()),
+        );
+        const forceCoord = rawSteerSource === "coordinator" || (canRoleDispatch(activeRole) && !hasVerifiedNewUser && (userCur !== null || asString(params.steerMode) === "supplement"));
+        const steerSource: "user" | "coordinator" = forceCoord ? "coordinator" : "user";
+        const attributionDowngraded = rawSteerSource === "user" && steerSource === "coordinator";
+        const verifiedUserMessage = steerSource === "user" ? (openPendingNow.at(-1)?.text ?? userCur?.lastUserText?.trim() ?? undefined) : undefined;
+        const scopeRev = applySteerScopeRevision(targetWs, resolvedFlowId, params, {
+          sourceSessionId: sid, sourceMessageId: asString(params.sourceMessageId), toolCallId, steerSource,
+          resolvePendingInputId: steerSource === "coordinator" ? null : (asString(params.requestId) ?? asString(params.sourceMessageId) ?? hub.inputSync.getLastInputId(sid)),
+          ...(!ownsLive ? { steer: { ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null, source: steerSource, ...(evidenceRef ? { evidenceRef } : {}) } } : {}),
+        });
+        if (scopeRev.conflict) return toolResult({ ok: false, conflict: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...scopeRev.conflict }, true);
+        const reuseIds = Array.isArray(params.reuseNodeIds) ? params.reuseNodeIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim()) : [];
+        if (scopeRev.mandate && reuseIds.length > 0) {
+          const st = targetWs.room.getSnapshot().flowId === resolvedFlowId
+            ? targetWs.room.getPersistedMachineState()
+            : (() => { try { const j = targetWs.store.getFlowCheckpoint(resolvedFlowId)?.machineStateJson; return j ? JSON.parse(j) as FlowMachineState : null; } catch { return null; } })();
+          const reason = asString(params.reuseReason) ?? steerText;
+          const atts = reuseIds.flatMap((nid) => {
+            const ho = st?.nodes[nid]?.lastHandoff;
+            if (!ho) return [];
+            const artifactShas: Record<string, string> = {};
+            for (const a of ho.artifacts) artifactShas[a.path] = a.sha256;
+            for (const ch of ho.verificationScope?.checks ?? []) for (const [ip, sha] of Object.entries(ch.inputDigests ?? {})) if (!(ip in artifactShas)) artifactShas[ip] = sha;
+            return [{
+              nodeId: nid, fromRev: ho.mandateRev, toRev: scopeRev.mandate!.rev, reason, artifactShas,
+              ...(prevMandate ? { fromGoal: prevMandate.goal, fromAcceptance: prevMandate.acceptance, fromConstraints: prevMandate.constraints } : {}),
+              toGoal: scopeRev.mandate!.goal, toAcceptance: scopeRev.mandate!.acceptance, toConstraints: scopeRev.mandate!.constraints,
+            }];
+          });
+          if (atts.length > 0) {
+            targetWs.room.recordReuseAttestations(atts);
+            appendBoardEntrySafe(targetWs.store, resolvedFlowId, { kind: "gate_result", speaker: "reuse_attestation", text: JSON.stringify(atts) });
+          }
+        }
+        const scopeMeta = {
+          ...(scopeRev.steerMode ? { steerMode: scopeRev.steerMode } : {}), steerSource,
+          ...(attributionDowngraded ? { attributionDowngraded: true } : {}), ...(verifiedUserMessage ? { verifiedUserMessage } : {}),
+          ...(scopeRev.mandate ? {
+            ...(scopeRev.scopeUpdated ? { scopeUpdated: true } : {}), mandateRev: scopeRev.mandate.rev, goal: scopeRev.mandate.goal,
+            ...(scopeRev.result?.deduped ? { deduped: true, appliedRev: scopeRev.result.appliedRev, superseded: scopeRev.result.superseded } : {}),
+          } : {}),
+        };
+        if (ownsLive) {
+          const extraC = scopeRev.steerMode === "supplement" && Array.isArray(params.constraints)
+            ? params.constraints.filter((c): c is string => typeof c === "string" && c.trim().length > 0).map((c) => c.trim())
+            : [];
+          const liveMsg = extraC.length > 0 ? `${msg}\nAdditional constraints: ${extraC.join("; ")}` : msg;
+          const res = scopeRev.result?.deduped
+            ? { deliveryState: "deduped", delivered: true, deduped: true, activeStageId: targetWs.room.getSnapshot().activeStageId }
+            : await targetWs.room.postUserSteer(liveMsg, ctx, { source: steerSource, ...(evidenceRef ? { evidenceRef } : {}) });
+          if (scopeRev.preemptRecommended && scopeRev.result?.changed) await targetWs.room.preemptActiveStageForRevision();
+          if (params.wait === true) {
+            const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, signal });
+            markSettledOutboxDelivered(targetWs, resolvedFlowId, sid, settled);
+            return toolResult({ ok: true, ...scopeMeta, ...settled });
+          }
+          return toolResult({ ok: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...scopeMeta, ...res, status: targetWs.room.getSnapshot().status });
+        }
+        const liveCp = !targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(resolvedFlowId) : null;
+        if (!liveCp) throw new Error(`Unknown flowId "${resolvedFlowId}".`);
+        const appended = scopeRev.result?.steer ?? targetWs.store.appendFlowSteer(resolvedFlowId, {
+          ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null, source: steerSource, ...(evidenceRef ? { evidenceRef } : {}),
+        });
+        if (!targetWs.room.isRunning() && targetWs.room.getSnapshot().flowId === resolvedFlowId && liveCp.status !== "running") {
+          const updatedCp = targetWs.store.getFlowCheckpoint(resolvedFlowId);
+          if (updatedCp) targetWs.room.syncFromCheckpoint(updatedCp, ctx);
+        }
+        const heldPending = liveCp.status === "interrupted" && (Boolean(scopeRev.result?.changed) || Boolean(snapshotFromCheckpoint(liveCp, targetWs.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX)));
+        if (heldPending) {
+          const background = params.wait === true ? false : Boolean(ctx?.hasUI);
+          const resumed = await targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, resolvedFlowId);
+          hub.syncGlobalUi(ctx, originWs);
+          const dec = decorateFlowDeliveryPayload({ ok: true, steerId: appended.steerId, ...scopeMeta, ...(resumed as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) });
+          return toolResult(background ? dec : enrichAuthoritativeFlowPayload(targetWs, dec, { flowId: resolvedFlowId, mandateId: liveCp.mandateId }));
+        }
+        if (params.wait === true && liveCp.status === "running") {
+          const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, timeoutMs: hub.remoteWaitTimeoutMs, signal });
+          if (settled.waitTimedOut) {
+            hub.watchRemoteFlowSettlement(targetWs, resolvedFlowId, sid, scopeRev.mandate?.rev ?? 1, originWs, ctx);
+            return toolResult({ ok: true, steerId: appended.steerId, ...scopeMeta, ...settled, deliveryState: "watching_remote_settlement", deliveryNote: "Revised Flow is still running after sync wait timeout; background settlement subscription is active and will deliver the final verified result automatically once finished." });
+          }
+          markSettledOutboxDelivered(targetWs, resolvedFlowId, sid, settled);
+          return toolResult({ ok: true, steerId: appended.steerId, ...scopeMeta, ...settled });
+        }
+        if (liveCp.status === "running") {
+          hub.watchRemoteFlowSettlement(targetWs, resolvedFlowId, sid, scopeRev.mandate?.rev ?? 1, originWs, ctx);
+        }
+        return toolResult({
+          ok: true, deliveryState: scopeRev.result?.deduped ? "deduped" : "saved_pending_delivery", delivered: false,
+          savedToCheckpoint: true, steerId: appended.steerId,
+          ...(liveCp.status === "running" ? { deliveryNote: "Original Flow revised in-flight and is still running; do NOT announce final delivery until settlement completes (pass wait=true to await final verified result)." } : {}),
+          ...(targetRole ? { queuedForRole: targetRole } : {}), ...scopeMeta, cwd: targetWs.cwd, flowId: resolvedFlowId, status: liveCp.status, activeStageId: null,
+        });
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  });
+
+  registerTool({
+    name: "enhance_flow_control",
+    label: "Enhance Flow Control",
+    approval: "exec",
+    description: "Pause, resume (with optional user reply), cancel, or dynamically patch nodes of a specialist Flow.",
+    parameters: buildFlowControlParameters(kit),
+    async execute(params, ctx, signal) {
+      try {
+        const originWs = hub.getWorkspace(ctx);
+        originWs.refresh(ctx);
+        const action = asString(params.action);
+        if (!action) throw new Error("enhance_flow_control requires an action (pause | resume | cancel | patch).");
+        const activeRole = originWs.getActiveRole(ctx);
+        const reqFlowId = asString(params.flowId), reqCwd = asString(params.cwd);
 
         if (action === "cancel") return toolResult(await executeCancelFlow(hub, originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx));
         if (action === "pause") return toolResult(await executePauseFlow(hub, originWs, { flowId: reqFlowId, cwd: reqCwd, message: asString(params.message) }, ctx));
 
-        if (action === "steer") {
-          const perm = canRoleUseCompanionTool(activeRole, "enhance_flow", "steer");
-          if (!perm.allowed) throw new Error(perm.reason);
-          const msg = asString(params.message) ?? asString(params.goal);
-          if (!msg) throw new Error("enhance_flow steer requires a message.");
-          let targetWs: ManagedWorkspace;
-          let resolvedFlowId = reqFlowId;
-          if (reqFlowId) {
-            targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx);
-          } else {
-            const scopeWorkspaces = reqCwd
-              ? [hub.resolveTargetWorkspace(originWs, reqCwd, ctx)]
-              : hub.hydrateTrackedWorkspaces(originWs, ctx);
-            const candidates = collectNonTerminalFlowCandidates(scopeWorkspaces);
-            if (candidates.length > 1) {
-              const choices = candidates.map((c) => `${c.flowId} (${c.cwd}) [${c.status}: ${c.goal}]`).join("; ");
-              return toolResult({
-                ok: false, ambiguous: true, requiresFlowId: true,
-                ...(reqCwd ? { cwd: scopeWorkspaces[0]!.cwd } : {}),
-                candidates: candidates.map(({ cwd, flowId, status, goal, roleChain }) => ({ cwd, flowId, status, goal, roleChain })),
-                error: `Multiple active/paused Flows exist; specify flowId or cwd (${choices}).`,
-              }, true);
-            }
-            targetWs = candidates[0]?.ws ?? scopeWorkspaces[0] ?? originWs;
-            resolvedFlowId = candidates[0]?.flowId ?? targetWs.room.getSnapshot().flowId ?? undefined;
-          }
-          if (!resolvedFlowId) throw new Error(`No active or resumable Flow found in ${targetWs.cwd}.`);
-          const sid = originWs.getSessionId(ctx);
-          const { text: steerText, targetRole } = parseDirectedSteer(msg);
-          const ownsLive = targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === resolvedFlowId;
-          const steerIdParam = asString(params.steerId) ?? asString(params.requestId) ?? asString(params.idempotencyKey);
-          const prevCp = !targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(resolvedFlowId) : null;
-          const prevMandate = prevCp && !targetWs.store.isClosed() ? targetWs.store.getMandate(prevCp.mandateId) : null;
-          const rawSteerSource = asString(params.steerSource), evidenceRef = asString(params.evidenceRef);
-          const openPendingNow = !targetWs.store.isClosed() ? targetWs.store.listOpenPendingFlowInputs(resolvedFlowId) : [];
-          const userCur = captureUserTranscriptCursor(ctx), startCur = hub.inputSync.dispatchGuard.getFlowStartCursor(resolvedFlowId);
-          const hasVerifiedNewUser = openPendingNow.length > 0 || Boolean(userCur && userCur.count > 0 && !isReadOnlySlashCommand(userCur.lastUserText) && classifyBusyUserInput(userCur.lastUserText) !== "query" && (startCur ? userCur.lastUserTurnKey !== startCur.turnKey : userCur.lastUserText.trim() !== (prevMandate?.userPrompt ?? "").trim()));
-          const forceCoord = rawSteerSource === "coordinator" || (canRoleDispatch(activeRole) && !hasVerifiedNewUser && (userCur !== null || asString(params.steerMode) === "supplement"));
-          const steerSource: "user" | "coordinator" = forceCoord ? "coordinator" : "user";
-          const attributionDowngraded = rawSteerSource === "user" && steerSource === "coordinator";
-          const verifiedUserMessage = steerSource === "user" ? (openPendingNow.at(-1)?.text ?? userCur?.lastUserText?.trim() ?? undefined) : undefined;
-          const scopeRev = applySteerScopeRevision(targetWs, resolvedFlowId, params, {
-            sourceSessionId: sid, sourceMessageId: asString(params.sourceMessageId), toolCallId, steerSource,
-            resolvePendingInputId: steerSource === "coordinator" ? null : (asString(params.requestId) ?? asString(params.sourceMessageId) ?? hub.inputSync.getLastInputId(sid)),
-            ...(!ownsLive ? { steer: { ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null, source: steerSource, ...(evidenceRef ? { evidenceRef } : {}) } } : {}),
-          });
-          if (scopeRev.conflict) return toolResult({ ok: false, conflict: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...scopeRev.conflict }, true);
-          const reuseIds = Array.isArray(params.reuseNodeIds) ? params.reuseNodeIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim()) : [];
-          if (scopeRev.mandate && reuseIds.length > 0) {
-            const st = targetWs.room.getSnapshot().flowId === resolvedFlowId ? targetWs.room.getPersistedMachineState() : (() => { try { const j = targetWs.store.getFlowCheckpoint(resolvedFlowId)?.machineStateJson; return j ? JSON.parse(j) as FlowMachineState : null; } catch { return null; } })();
-            const reason = asString(params.reuseReason) ?? steerText;
-            const atts = reuseIds.flatMap((nid) => {
-              const ho = st?.nodes[nid]?.lastHandoff;
-              if (!ho) return [];
-              const artifactShas: Record<string, string> = {};
-              for (const a of ho.artifacts) artifactShas[a.path] = a.sha256;
-              for (const ch of ho.verificationScope?.checks ?? []) for (const [ip, sha] of Object.entries(ch.inputDigests ?? {})) if (!(ip in artifactShas)) artifactShas[ip] = sha;
-              return [{
-                nodeId: nid, fromRev: ho.mandateRev, toRev: scopeRev.mandate!.rev, reason, artifactShas,
-                ...(prevMandate ? { fromGoal: prevMandate.goal, fromAcceptance: prevMandate.acceptance, fromConstraints: prevMandate.constraints } : {}),
-                toGoal: scopeRev.mandate!.goal, toAcceptance: scopeRev.mandate!.acceptance, toConstraints: scopeRev.mandate!.constraints,
-              }];
-            });
-            if (atts.length > 0) { targetWs.room.recordReuseAttestations(atts); appendBoardEntrySafe(targetWs.store, resolvedFlowId, { kind: "gate_result", speaker: "reuse_attestation", text: JSON.stringify(atts) }); }
-          }
-          const scopeMeta = {
-            ...(scopeRev.steerMode ? { steerMode: scopeRev.steerMode } : {}), steerSource,
-            ...(attributionDowngraded ? { attributionDowngraded: true } : {}), ...(verifiedUserMessage ? { verifiedUserMessage } : {}),
-            ...(scopeRev.mandate ? {
-              ...(scopeRev.scopeUpdated ? { scopeUpdated: true } : {}), mandateRev: scopeRev.mandate.rev, goal: scopeRev.mandate.goal,
-              ...(scopeRev.result?.deduped ? { deduped: true, appliedRev: scopeRev.result.appliedRev, superseded: scopeRev.result.superseded } : {}),
-            } : {}),
-          };
-          if (ownsLive) {
-            const extraC = scopeRev.steerMode === "supplement" && Array.isArray(params.constraints)
-              ? params.constraints.filter((c): c is string => typeof c === "string" && c.trim().length > 0).map((c) => c.trim())
-              : [];
-            const liveMsg = extraC.length > 0 ? `${msg}\nAdditional constraints: ${extraC.join("; ")}` : msg;
-            const res = scopeRev.result?.deduped
-              ? { deliveryState: "deduped", delivered: true, deduped: true, activeStageId: targetWs.room.getSnapshot().activeStageId }
-              : await targetWs.room.postUserSteer(liveMsg, ctx, { source: steerSource, ...(evidenceRef ? { evidenceRef } : {}) });
-            if (scopeRev.preemptRecommended && scopeRev.result?.changed) await targetWs.room.preemptActiveStageForRevision();
-            if (params.wait === true) {
-              const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, signal });
-              markSettledOutboxDelivered(targetWs, resolvedFlowId, sid, settled);
-              return toolResult({ ok: true, ...scopeMeta, ...settled });
-            }
-            return toolResult({ ok: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...scopeMeta, ...res, status: targetWs.room.getSnapshot().status });
-          }
-          const liveCp = !targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(resolvedFlowId) : null;
-          if (!liveCp) throw new Error(`Unknown flowId "${resolvedFlowId}".`);
-          const appended = scopeRev.result?.steer ?? targetWs.store.appendFlowSteer(resolvedFlowId, {
-            ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null, source: steerSource, ...(evidenceRef ? { evidenceRef } : {}),
-          });
-          if (!targetWs.room.isRunning() && targetWs.room.getSnapshot().flowId === resolvedFlowId && liveCp.status !== "running") {
-            const updatedCp = targetWs.store.getFlowCheckpoint(resolvedFlowId);
-            if (updatedCp) targetWs.room.syncFromCheckpoint(updatedCp, ctx);
-          }
-          const heldPending = liveCp.status === "interrupted" && (Boolean(scopeRev.result?.changed) || Boolean(snapshotFromCheckpoint(liveCp, targetWs.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX)));
-          if (heldPending) {
-            const background = params.wait === true ? false : Boolean(ctx?.hasUI);
-            const resumed = await targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, resolvedFlowId);
-            hub.syncGlobalUi(ctx, originWs);
-            const dec = decorateFlowDeliveryPayload({ ok: true, steerId: appended.steerId, ...scopeMeta, ...(resumed as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) });
-            return toolResult(background ? dec : enrichAuthoritativeFlowPayload(targetWs, dec, { flowId: resolvedFlowId, mandateId: liveCp.mandateId }));
-          }
-          if (params.wait === true && liveCp.status === "running") {
-            const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, timeoutMs: hub.remoteWaitTimeoutMs, signal });
-            if (settled.waitTimedOut) {
-              hub.watchRemoteFlowSettlement(targetWs, resolvedFlowId, sid, scopeRev.mandate?.rev ?? 1, originWs, ctx);
-              return toolResult({ ok: true, steerId: appended.steerId, ...scopeMeta, ...settled, deliveryState: "watching_remote_settlement", deliveryNote: "Revised Flow is still running after sync wait timeout; background settlement subscription is active and will deliver the final verified result automatically once finished." });
-            }
-            markSettledOutboxDelivered(targetWs, resolvedFlowId, sid, settled);
-            return toolResult({ ok: true, steerId: appended.steerId, ...scopeMeta, ...settled });
-          }
-          if (liveCp.status === "running") {
-            hub.watchRemoteFlowSettlement(targetWs, resolvedFlowId, sid, scopeRev.mandate?.rev ?? 1, originWs, ctx);
-          }
-          return toolResult({
-            ok: true, deliveryState: scopeRev.result?.deduped ? "deduped" : "saved_pending_delivery", delivered: false,
-            savedToCheckpoint: true, steerId: appended.steerId,
-            ...(liveCp.status === "running" ? { deliveryNote: "Original Flow revised in-flight and is still running; do NOT announce final delivery until settlement completes (pass wait=true to await final verified result)." } : {}),
-            ...(targetRole ? { queuedForRole: targetRole } : {}), ...scopeMeta, cwd: targetWs.cwd, flowId: resolvedFlowId, status: liveCp.status, activeStageId: null,
-          });
-        }
-
         if (action === "resume") {
-          const perm = canRoleUseCompanionTool(activeRole, "enhance_flow", "resume");
+          const perm = canRoleUseCompanionTool(activeRole, "enhance_flow_control", "resume");
           if (!perm.allowed) throw new Error(perm.reason);
           let targetWs: ManagedWorkspace, targetFlowId = reqFlowId;
           if (reqFlowId) {
@@ -371,7 +456,6 @@ export function registerFlowTool(
             }
             savedReply = true;
           }
-
           if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId !== targetFlowId) {
             const activeFlowId = targetWs.room.getSnapshot().flowId ?? "unknown";
             return toolResult({
@@ -380,30 +464,22 @@ export function registerFlowTool(
               reason: `Project "${targetWs.cwd}" already has active Flow "${activeFlowId}" owned by PID ${process.pid}.`,
             });
           }
-
-          try {
-            const background = params.wait === true ? false : Boolean(ctx?.hasUI);
-            const otherWaitingIds = reqNodeId ? waitingIds.filter((id) => id !== reqNodeId) : [];
-            const isPartialBatch = otherWaitingIds.length > 0;
-            const res = await targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, targetFlowId, {
-              ...(reqNodeId ? { targetNodeId: reqNodeId } : {}), ...(effectiveReplyText ? { replyText: effectiveReplyText } : {}),
-              ...(!isPartialBatch && waitingNow && consumedKey ? { waitingConsumedTurnKey: consumedKey } : {}),
-              ...(isPartialBatch ? { preExistingWaitingIds: otherWaitingIds } : {}),
-              ...(hasHumanWaiting && replySteerIds.length > 0 ? { consumedReplySteerIds: replySteerIds } : {}),
-            });
-            hub.syncGlobalUi(ctx, originWs);
-            const dec = decorateFlowDeliveryPayload({ ...(res as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) });
-            return toolResult(background ? dec : enrichAuthoritativeFlowPayload(targetWs, dec, { flowId: targetFlowId }));
-          } catch (err) {
-            if (err instanceof ProjectBusyError) {
-              return toolResult({ started: false, resumed: false, busy: true, cwd: targetWs.cwd, flowId: targetFlowId, status: (!targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(targetFlowId)?.status : undefined) ?? cp?.status ?? "waiting_input", activeFlowId: err.activeFlowId, ownerPid: err.ownerPid, savedReply, reason: err.message });
-            }
-            throw err;
-          }
+          const background = params.wait === true ? false : Boolean(ctx?.hasUI);
+          const otherWaitingIds = reqNodeId ? waitingIds.filter((id) => id !== reqNodeId) : [];
+          const isPartialBatch = otherWaitingIds.length > 0;
+          const res = await targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, targetFlowId, {
+            ...(reqNodeId ? { targetNodeId: reqNodeId } : {}), ...(effectiveReplyText ? { replyText: effectiveReplyText } : {}),
+            ...(!isPartialBatch && waitingNow && consumedKey ? { waitingConsumedTurnKey: consumedKey } : {}),
+            ...(isPartialBatch ? { preExistingWaitingIds: otherWaitingIds } : {}),
+            ...(hasHumanWaiting && replySteerIds.length > 0 ? { consumedReplySteerIds: replySteerIds } : {}),
+          });
+          hub.syncGlobalUi(ctx, originWs);
+          const dec = decorateFlowDeliveryPayload({ ...(res as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) });
+          return toolResult(background ? dec : enrichAuthoritativeFlowPayload(targetWs, dec, { flowId: targetFlowId }));
         }
 
         if (action === "patch") {
-          const perm = canRoleUseCompanionTool(activeRole, "enhance_flow", "steer");
+          const perm = canRoleUseCompanionTool(activeRole, "enhance_flow_control", "patch");
           if (!perm.allowed) throw new Error(perm.reason);
           const targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx, (w) => w.room.hasActiveLeaseOwnership());
           targetWs.refresh(ctx);
@@ -428,14 +504,16 @@ export function registerFlowTool(
           return toolResult({ flowId: targetFlowId, ...patchRes }, !patchRes.patched);
         }
 
-        if (action !== "start") throw new Error(`Unknown enhance_flow action "${action}".`);
-        return await executeStartFlowTool({ hub, originWs, activeRole, params, reqCwd, ctx, signal, toolResult });
+        throw new Error(`Unknown enhance_flow_control action "${action}".`);
       } catch (error) {
-        if (error instanceof ProjectBusyError) {
+        if (error instanceof ProjectBusyError && asString(params.action) === "resume") {
+          const originWs = hub.getWorkspace(ctx), reqFlowId = asString(params.flowId), reqCwd = asString(params.cwd);
+          const targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx);
           return toolResult({
-            error: error.message, started: false, busy: true,
-            cwd: error.cwd, activeFlowId: error.activeFlowId, ownerPid: error.ownerPid,
-          }, true);
+            started: false, resumed: false, busy: true, cwd: targetWs.cwd, flowId: reqFlowId ?? error.activeFlowId,
+            status: (!targetWs.store.isClosed() && reqFlowId ? targetWs.store.getFlowCheckpoint(reqFlowId)?.status : undefined) ?? "waiting_input",
+            activeFlowId: error.activeFlowId, ownerPid: error.ownerPid, savedReply: Boolean(asString(params.message)), reason: error.message,
+          });
         }
         return toolError(error);
       }

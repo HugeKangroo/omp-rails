@@ -146,16 +146,15 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
 
     const h = makeHarness({ cwd, globalDir, lockPath, runner, maxRepairRounds: 1 });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
 
-    const runP = flowTool.execute("lin-start", {
-      action: "start", roles: ["dev"], goal: "交付蓝版 blue.txt", acceptance: ["生成 blue.txt"], wait: true,
+    const runP = h.tools.get("enhance_flow_start")!.execute("lin-start", {
+      roles: ["dev"], goal: "交付蓝版 blue.txt", acceptance: ["生成 blue.txt"], wait: true,
     }, null, null, ctx);
 
     await firstTurnEnteredP;
-    const activeId = JSON.parse((await flowTool.execute("lin-st", { action: "status" }, null, null, ctx)).content[0].text).flowId as string;
-    await flowTool.execute("lin-steer", {
-      action: "steer", flowId: activeId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"], nonGoals: ["不再以 blue.txt 结项"],
+    const activeId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("lin-st", {}, null, null, ctx)).content[0].text).flowId as string;
+    await h.tools.get("enhance_flow_steer")!.execute("lin-steer", {
+      flowId: activeId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"], nonGoals: ["不再以 blue.txt 结项"],
     }, null, null, ctx);
     releaseFirstTurn();
 
@@ -169,7 +168,7 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
 
     // Reloaded status points to red!
     const hReload = makeHarness({ cwd, globalDir, lockPath });
-    const reloaded = JSON.parse((await hReload.tools.get("enhance_flow")!.execute("lin-re", { action: "status", flowId: activeId }, null, null, ctx)).content[0].text);
+    const reloaded = JSON.parse((await hReload.tools.get("enhance_flow_status")!.execute("lin-re", { flowId: activeId }, null, null, ctx)).content[0].text);
     expect(reloaded.status).toBe("completed");
     expect(reloaded.goal).toBe("交付红版 red.txt");
 
@@ -189,13 +188,13 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
     };
     const hBlk = makeHarness({ cwd: cwdBlk, globalDir, lockPath: path.join(makeTmpDir("p22-blk-l"), "lock.json"), runner: blkRunner, maxRepairRounds: 0 });
     const blkCtx = { cwd: cwdBlk, hasUI: false };
-    const blkP = hBlk.tools.get("enhance_flow")!.execute("blk-start", {
-      action: "start", roles: ["dev"], goal: "交付蓝版 blue.txt", acceptance: ["生成 blue.txt"], maxRepairRounds: 0, wait: true,
+    const blkP = hBlk.tools.get("enhance_flow_start")!.execute("blk-start", {
+      roles: ["dev"], goal: "交付蓝版 blue.txt", acceptance: ["生成 blue.txt"], maxRepairRounds: 0, wait: true,
     }, null, null, blkCtx);
     await blkEnteredP;
-    const blkId = JSON.parse((await hBlk.tools.get("enhance_flow")!.execute("blk-st", { action: "status" }, null, null, blkCtx)).content[0].text).flowId as string;
-    await hBlk.tools.get("enhance_flow")!.execute("blk-steer", {
-      action: "steer", flowId: blkId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"],
+    const blkId = JSON.parse((await hBlk.tools.get("enhance_flow_status")!.execute("blk-st", {}, null, null, blkCtx)).content[0].text).flowId as string;
+    await hBlk.tools.get("enhance_flow_steer")!.execute("blk-steer", {
+      flowId: blkId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"],
     }, null, null, blkCtx);
     releaseBlk();
 
@@ -249,19 +248,17 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
 
     const h = makeHarness({ cwd, globalDir, lockPath, runner, maxRepairRounds: 1 });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
 
-    const runP = flowTool.execute("dag-start", {
-      action: "start",
+    const runP = h.tools.get("enhance_flow_start")!.execute("dag-start", {
       goal: "交付蓝版 blue.txt",
       nodes: [{ id: "worker", kind: "role", role: "dev", dependsOn: [], brief: { owns: "生成蓝版", acceptance: ["生成 blue.txt"] } }],
       wait: true,
     }, null, null, ctx);
 
     await enteredP;
-    const flowId = JSON.parse((await flowTool.execute("dag-st", { action: "status" }, null, null, ctx)).content[0].text).flowId as string;
-    await flowTool.execute("dag-steer", {
-      action: "steer", flowId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"],
+    const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("dag-st", {}, null, null, ctx)).content[0].text).flowId as string;
+    await h.tools.get("enhance_flow_steer")!.execute("dag-steer", {
+      flowId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"],
     }, null, null, ctx);
     release();
 
@@ -289,17 +286,16 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
       },
     });
     const bCtx = { cwd: cwdBlk, hasUI: false };
-    const bP = hBlk.tools.get("enhance_flow")!.execute("dag-b-start", {
-      action: "start",
+    const bP = hBlk.tools.get("enhance_flow_start")!.execute("dag-b-start", {
       goal: "交付蓝版 blue.txt",
       nodes: [{ id: "worker", kind: "role", role: "dev", dependsOn: [], brief: { owns: "生成蓝版", acceptance: ["生成 blue.txt"] } }],
       policies: { maxRepairRounds: 0 },
       wait: true,
     }, null, null, bCtx);
     await bEntP;
-    const bId = JSON.parse((await hBlk.tools.get("enhance_flow")!.execute("dag-b-st", { action: "status" }, null, null, bCtx)).content[0].text).flowId as string;
-    await hBlk.tools.get("enhance_flow")!.execute("dag-b-steer", {
-      action: "steer", flowId: bId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"],
+    const bId = JSON.parse((await hBlk.tools.get("enhance_flow_status")!.execute("dag-b-st", {}, null, null, bCtx)).content[0].text).flowId as string;
+    await hBlk.tools.get("enhance_flow_steer")!.execute("dag-b-steer", {
+      flowId: bId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"],
     }, null, null, bCtx);
     bRel();
     const bOut = JSON.parse((await bP).content[0].text);
@@ -320,8 +316,8 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
     const h1 = makeHarness({ cwd: cwd1, globalDir, lockPath: lockPath1, runner: fastRunner, shouldSendThrow: () => failSend });
     const ctx1 = { cwd: cwd1, sessionId: "sess-alpha", hasUI: true, isIdle: () => true, ui: { setWidget() {}, setStatus() {}, notify() {} } };
 
-    const s1 = JSON.parse((await h1.tools.get("enhance_flow")!.execute("o1", {
-      action: "start", roles: ["reviewer"], goal: "Audit report retry",
+    const s1 = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("o1", {
+      roles: ["reviewer"], goal: "Audit report retry",
     }, null, null, ctx1)).content[0].text);
     expect(s1.started).toBe(true);
 
@@ -346,8 +342,8 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
     const h2 = makeHarness({ cwd: cwd2, globalDir, lockPath: lockPath2, runner: fastRunner });
     const busyCtx = { cwd: cwd2, sessionId: "sess-beta", hasUI: true, isIdle: () => false, ui: { setWidget() {}, setStatus() {}, notify() {} } };
     for (const fn of h2.handlers.get("before_agent_start") ?? []) await fn({ systemPrompt: [] }, busyCtx);
-    const s2 = JSON.parse((await h2.tools.get("enhance_flow")!.execute("o2", {
-      action: "start", roles: ["reviewer"], goal: "Audit before crash",
+    const s2 = JSON.parse((await h2.tools.get("enhance_flow_start")!.execute("o2", {
+      roles: ["reviewer"], goal: "Audit before crash",
     }, null, null, busyCtx)).content[0].text);
     await Bun.sleep(60);
     expect(h2.messages.filter((m) => m.customType === "omp-enhance-flow-event")).toHaveLength(0);
@@ -393,11 +389,11 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
 
     const h1 = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    const waitStart = JSON.parse((await h1.tools.get("enhance_flow")!.execute("w1", {
-      action: "start", roles: ["dev"], goal: "配置主题色", wait: true,
+    const waitStart = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("w1", {
+      roles: ["dev"], goal: "配置主题色", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(waitStart.status).toBe("waiting_input");
-    const waitFlowId = JSON.parse((await h1.tools.get("enhance_flow")!.execute("wst", { action: "status" }, null, null, ctx)).content[0].text).flowId as string;
+    const waitFlowId = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("wst", {}, null, null, ctx)).content[0].text).flowId as string;
 
     // Insert 55 newer completed normal Flows (exceeding both 20-row summary & 50-row archive/resume caps!)
     const store = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
@@ -421,7 +417,7 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
     // Fresh restarted harness finds waiting_input in status, /flow status, activeWorkloads, AND ID-less resume!
     phase = "finish";
     const h2 = makeHarness({ cwd, globalDir, lockPath, runner });
-    const st = JSON.parse((await h2.tools.get("enhance_flow")!.execute("st-55", { action: "status" }, null, null, ctx)).content[0].text);
+    const st = JSON.parse((await h2.tools.get("enhance_flow_status")!.execute("st-55", {}, null, null, ctx)).content[0].text);
     expect((st.flows as any[]).some((f) => f.flowId === waitFlowId && f.status === "waiting_input")).toBe(true);
 
     await h2.commands.get("flow")!.handler("status", ctx);
@@ -436,7 +432,7 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
     expect(sysPrompt.join("\n")).toContain("status=waiting_input");
 
     // ID-less resume (NO flowId passed!) MUST locate waitFlowId and finish!
-    const resumed = JSON.parse((await h2.tools.get("enhance_flow")!.execute("res-idless", {
+    const resumed = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("res-idless", {
       action: "resume", message: "选深色主题", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(resumed.status).toBe("completed");

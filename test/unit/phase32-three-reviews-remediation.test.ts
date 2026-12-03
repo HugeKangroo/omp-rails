@@ -86,7 +86,9 @@ function mountHost(cwd: string, runRoleTurn: (ctx: RoleStepContext) => Promise<R
     tools,
     callFlow: async (action: string, args: Record<string, unknown> = {}, ctxOverride?: any) => {
       const execCtx = ctxOverride ?? { cwd, hasUI: false };
-      const res = await tools.get("enhance_flow").execute(action, { action, ...args }, null, null, execCtx);
+      const toolName = action === "start" ? "enhance_flow_start" : action === "status" || action === "list" ? "enhance_flow_status" : action === "steer" ? "enhance_flow_steer" : "enhance_flow_control";
+      const payload = action === "list" ? { list: true, ...args } : action === "start" || action === "status" || action === "steer" ? { ...args } : { action, ...args };
+      const res = await tools.get(toolName).execute(action, payload, null, null, execCtx);
       return JSON.parse(res.content[0].text);
     },
     callHandoff: async (args: Record<string, unknown>, ctxOverride?: any) => {

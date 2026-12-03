@@ -47,7 +47,7 @@ function createHarness(input: { cwd: string; globalDir: string; lockPath: string
     registerTool(spec: any) { tools.set(spec.name, spec); },
     sendMessage() { return true; },
     appendEntry() {},
-    getAllTools: () => [{ name: "read" }, { name: "write" }, { name: "bash" }, { name: "enhance_flow" }, { name: "enhance_mandate" }],
+    getAllTools: () => [{ name: "read" }, { name: "write" }, { name: "bash" }, { name: "enhance_flow_start" }, { name: "enhance_flow_status" }, { name: "enhance_flow_steer" }, { name: "enhance_flow_control" }, { name: "enhance_mandate" }],
     getActiveTools: () => ["read", "write", "bash"],
     setActiveTools: async () => {},
     setModel: async () => {},
@@ -126,8 +126,8 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
       const h = createHarness({ cwd, globalDir, lockPath, runner: noTestRunner });
       const ctx = h.makeCtx();
       await h.emit("session_start", {}, ctx);
-      const ambig = JSON.parse((await h.tools.get("enhance_flow")!.execute("m1", {
-        action: "start", roles: ["studio"], goal: "Ship release", wait: true,
+      const ambig = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("m1", {
+        roles: ["studio"], goal: "Ship release", wait: true,
       }, null, null, ctx)).content[0].text);
       expect(ambig.started).toBe(false);
       expect(ambig.invalidGraph).toBe(true);
@@ -135,8 +135,8 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
 
       // With explicit delivery_phase=release and zero tests/bash -> MUST fail at runtime!
       writeText(path.join(globalDir, "studio.yaml"), makeRoleYaml("release"));
-      const explicit = JSON.parse((await h.tools.get("enhance_flow")!.execute("m2", {
-        action: "start", roles: ["studio"], goal: "Ship release", wait: true,
+      const explicit = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("m2", {
+        roles: ["studio"], goal: "Ship release", wait: true,
       }, null, null, ctx)).content[0].text);
       expect(explicit.status).not.toBe("completed");
       await h.emit("session_shutdown", {}, ctx);
@@ -204,8 +204,8 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
       const h = createHarness({ cwd, globalDir, lockPath, runner });
       const ctx = h.makeCtx();
       await h.emit("session_start", {}, ctx);
-      const res = JSON.parse((await h.tools.get("enhance_flow")!.execute("ep-1", {
-        action: "start", roles: ["packer"], goal: "Verify red report and package", wait: true,
+      const res = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("ep-1", {
+        roles: ["packer"], goal: "Verify red report and package", wait: true,
       }, null, null, ctx)).content[0].text);
       if (mode === "early-valid") expect(res.status).toBe("completed");
       else {
@@ -279,13 +279,13 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
         const startParams = route === "linear"
           ? { action: "start", roles: ["dev"], goal: "Deliver delivery/blue.ppm", acceptance: ["Deliver delivery/blue.ppm with four pure blue pixels."], wait: true }
           : { action: "start", nodes: [{ id: "work", role: "dev", brief: "Deliver swatch" }], goal: "Deliver delivery/blue.ppm", acceptance: ["Deliver delivery/blue.ppm with four pure blue pixels."], wait: true };
-        const pStart = h.tools.get("enhance_flow")!.execute("st-0", startParams, null, null, ctx);
+        const pStart = h.tools.get("enhance_flow_start")!.execute("st-0", startParams, null, null, ctx);
         await new Promise((r) => setTimeout(r, 50));
         await h.emit("input", { id: "uin-1", text: "改做红版" }, ctx);
         releaseBlue();
         const det = JSON.parse((await pStart).content[0].text);
-        const res = JSON.parse((await h.tools.get("enhance_flow")!.execute("st-rev", {
-          action: "steer", flowId: det.flowId, message: "只要红版", goal: "Deliver delivery/red.ppm",
+        const res = JSON.parse((await h.tools.get("enhance_flow_steer")!.execute("st-rev", {
+          flowId: det.flowId, message: "只要红版", goal: "Deliver delivery/red.ppm",
           acceptance: [acceptText], nonGoals: ["Do not deliver delivery/blue.ppm"], wait: true,
         }, null, null, ctx)).content[0].text);
 
@@ -335,8 +335,8 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
       const h = createHarness({ cwd, globalDir, lockPath, runner });
       const ctx = h.makeCtx();
       await h.emit("session_start", {}, ctx);
-      const first = JSON.parse((await h.tools.get("enhance_flow")!.execute("a1", {
-        action: "start", roles: ["dev"], goal: "Inspect model.obj and write report.json", wait: true,
+      const first = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("a1", {
+        roles: ["dev"], goal: "Inspect model.obj and write report.json", wait: true,
       }, null, null, ctx)).content[0].text);
       expect(first.status).toBe("completed");
 
@@ -357,8 +357,8 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
       const h2 = createHarness({ cwd, globalDir, lockPath, runner: followupRunner });
       const ctx2 = h2.makeCtx();
       await h2.emit("session_start", {}, ctx2);
-      const follow = JSON.parse((await h2.tools.get("enhance_flow")!.execute("a2", {
-        action: "start", roles: ["reviewer"], verifyFromFlowId: first.flowId, wait: true,
+      const follow = JSON.parse((await h2.tools.get("enhance_flow_start")!.execute("a2", {
+        roles: ["reviewer"], verifyFromFlowId: first.flowId, wait: true,
       }, null, null, ctx2)).content[0].text);
 
       const checkedPaths = (follow.artifactIntegrity ?? []).map((x: any) => x.path).sort();
@@ -406,19 +406,19 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
     await hA.emit("session_start", {}, ctxA);
     await hB.emit("session_start", {}, ctxB);
 
-    const pA = hA.tools.get("enhance_flow")!.execute("start-1", {
-      action: "start", roles: ["dev"], goal: "Deliver BLUE",
+    const pA = hA.tools.get("enhance_flow_start")!.execute("start-1", {
+      roles: ["dev"], goal: "Deliver BLUE",
       constraints: ["Must run proof.py blue", "Do not edit proof.py"],
       wait: true,
     }, null, null, ctxA);
     await new Promise((r) => setTimeout(r, 60));
 
-    const stA = JSON.parse((await hB.tools.get("enhance_flow")!.execute("st-list", { action: "list" }, null, null, ctxB)).content[0].text);
+    const stA = JSON.parse((await hB.tools.get("enhance_flow_status")!.execute("st-list", { list: true }, null, null, ctxB)).content[0].text);
     const flowId = stA.flows[0].flowId as string;
 
     // 1) Window B sends RED revision WITHOUT explicit requestId (only toolCallId="tc-red-1") + nonGoals forbidding proof.py blue
-    const rRed = JSON.parse((await hB.tools.get("enhance_flow")!.execute("tc-red-1", {
-      action: "steer", flowId, message: "Switch to RED", goal: "Deliver RED",
+    const rRed = JSON.parse((await hB.tools.get("enhance_flow_steer")!.execute("tc-red-1", {
+      flowId, message: "Switch to RED", goal: "Deliver RED",
       nonGoals: ["Do not run proof.py blue or produce delivery/blue.ppm"],
     }, null, null, ctxB)).content[0].text);
     expect(rRed.mandateRev).toBe(2);
@@ -430,14 +430,14 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
     expect(m2.constraints.some((c) => c.includes("Do not edit proof.py"))).toBe(true);
 
     // 2) Window B sends GREEN revision (rev 3)
-    const rGreen = JSON.parse((await hB.tools.get("enhance_flow")!.execute("tc-green-1", {
-      action: "steer", flowId, message: "Switch to GREEN", goal: "Deliver GREEN",
+    const rGreen = JSON.parse((await hB.tools.get("enhance_flow_steer")!.execute("tc-green-1", {
+      flowId, message: "Switch to GREEN", goal: "Deliver GREEN",
     }, null, null, ctxB)).content[0].text);
     expect(rGreen.mandateRev).toBe(3);
 
     // 3) Late replay of IDENTICAL toolCallId="tc-red-1" and params WITHOUT explicit requestId -> MUST dedupe and stay rev 3 GREEN!
-    const pReplay = hB.tools.get("enhance_flow")!.execute("tc-red-1", {
-      action: "steer", flowId, message: "Switch to RED", goal: "Deliver RED",
+    const pReplay = hB.tools.get("enhance_flow_steer")!.execute("tc-red-1", {
+      flowId, message: "Switch to RED", goal: "Deliver RED",
       nonGoals: ["Do not run proof.py blue or produce delivery/blue.ppm"], wait: true,
     }, null, null, ctxB);
     releaseStage();

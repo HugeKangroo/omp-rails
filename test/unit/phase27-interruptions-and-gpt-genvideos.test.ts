@@ -129,21 +129,21 @@ describe("Phase 27 — Interruption Clarity (steerMode/pause) & GPT genVideos Re
     const h = createHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: true, sessionManager: { getSessionId: () => "sess-1" }, ui: { setWidget() {}, setStatus() {}, notify() {} } };
     await h.emit("session_start", {}, ctx);
-    const startOut = JSON.parse((await h.tools.get("enhance_flow")!.execute("st1", {
-      action: "start", roles: ["dev"], goal: "Generate character pilot",
+    const startOut = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("st1", {
+      roles: ["dev"], goal: "Generate character pilot",
     }, null, null, ctx)).content[0].text);
     const flowId = startOut.flowId as string;
     await stage1StartedP;
 
     // Supplement steer with breaking field (goal) is rejected fast
-    const badSupp = JSON.parse((await h.tools.get("enhance_flow")!.execute("s-bad", {
-      action: "steer", flowId, steerMode: "supplement", message: "Switch", goal: "Brand new goal",
+    const badSupp = JSON.parse((await h.tools.get("enhance_flow_steer")!.execute("s-bad", {
+      flowId, steerMode: "supplement", message: "Switch", goal: "Brand new goal",
     }, null, null, ctx)).content[0].text);
     expect(badSupp.error).toContain('steerMode="supplement"');
 
     // Valid supplement steer injects message + additive constraints live WITHOUT preempting or bumping rev
-    const suppOut = JSON.parse((await h.tools.get("enhance_flow")!.execute("s-ok", {
-      action: "steer", flowId, steerMode: "supplement", message: "避开原游戏旧3D素材", constraints: ["Use hand-drawn 2D portraits only"],
+    const suppOut = JSON.parse((await h.tools.get("enhance_flow_steer")!.execute("s-ok", {
+      flowId, steerMode: "supplement", message: "避开原游戏旧3D素材", constraints: ["Use hand-drawn 2D portraits only"],
     }, null, null, ctx)).content[0].text);
     expect(suppOut.ok).toBe(true);
     expect(suppOut.steerMode).toBe("supplement");
@@ -152,7 +152,7 @@ describe("Phase 27 — Interruption Clarity (steerMode/pause) & GPT genVideos Re
     expect(receivedSteers.some((s) => s.includes("避开原游戏旧3D素材") && s.includes("Use hand-drawn 2D portraits only"))).toBe(true);
 
     // Soft pause halts cleanly as resumable interrupted checkpoint, NOT cancelled
-    const pauseOut = JSON.parse((await h.tools.get("enhance_flow")!.execute("p1", {
+    const pauseOut = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("p1", {
       action: "pause", flowId, message: "我先看一下定妆图",
     }, null, null, ctx)).content[0].text);
     expect(pauseOut.paused).toBe(true);
@@ -161,7 +161,7 @@ describe("Phase 27 — Interruption Clarity (steerMode/pause) & GPT genVideos Re
     expect(pauseOut.reason).toContain("Paused by user");
 
     // Resuming from soft pause completes cleanly
-    const resOut = JSON.parse((await h.tools.get("enhance_flow")!.execute("r1", {
+    const resOut = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId, wait: true,
     }, null, null, ctx)).content[0].text);
     expect(resOut.status).toBe("completed");

@@ -239,7 +239,7 @@ class RpcWindow {
           .sort();
       } else if (ev.type === "tool_execution_end") {
         const toolName = (ev.toolName ?? ev.name) as string | undefined;
-        if (toolName === "enhance_flow") {
+        if (toolName?.startsWith("enhance_flow_")) {
           const res = ev.result as { content?: Array<{ text?: string }> } | undefined;
           const rawText = res?.content?.[0]?.text ?? "";
           if (rawText) {
@@ -334,12 +334,12 @@ async function runPhase1SuperAgentRpcFlow(): Promise<{
   try {
     await win.sendSlash("/coord", isCoordActiveText);
     await win.sendAgentPrompt(
-      '无需询问确认，我已批准立即开干：请现在直接调用 enhance_flow 工具（action="start", roles=["reviewer"], goal="核查 src/math.ts 的 add(a, b) 实现是否正确且工作区保持零修改", wait=true）启动 reviewer 检查 src/math.ts，拿到结果后用一句话向我汇报。',
+      '无需询问确认，我已批准立即开干：请现在直接调用 enhance_flow_start 工具（roles=["reviewer"], goal="核查 src/math.ts 的 add(a, b) 实现是否正确且工作区保持零修改", wait=true）启动 reviewer 检查 src/math.ts，拿到结果后用一句话向我汇报。',
     );
     let reviewerHandoff = findPersistedReviewerHandoff();
     if (!reviewerHandoff && win.proc.exitCode === null) {
       await win.sendAgentPrompt(
-        '好，开干！请立即调用 enhance_flow(action="start", roles=["reviewer"], goal="核查 src/math.ts 的 add(a, b) 实现是否正确", wait=true)。',
+        '好，开干！请立即调用 enhance_flow_start(roles=["reviewer"], goal="核查 src/math.ts 的 add(a, b) 实现是否正确", wait=true)。',
       );
       reviewerHandoff = findPersistedReviewerHandoff();
     }
@@ -487,7 +487,7 @@ async function runMultiWindowMultiProjectE2E(): Promise<void> {
     // 1. Start Flow A in proj1 -> A suspends at stage 0 (waiting_input) & wakes Window 1 frontend.
     const assistantBeforeA = win1.assistantMessages.length;
     await win1.sendAgentPrompt(
-      '无需询问确认，请立即调用 enhance_flow(action="start", roles=["a-gate", "a-auditor"], goal="核对退款金额等于 0 时的处理策略并生成 a-result.txt", wait=false) 在后台异步启动（严禁设置 wait=true）。',
+      '无需询问确认，请立即调用 enhance_flow_start(roles=["a-gate", "a-auditor"], goal="核对退款金额等于 0 时的处理策略并生成 a-result.txt", wait=false) 在后台异步启动（严禁设置 wait=true）。',
     );
     const aPaused = await win1.waitUntil(() => {
       const cps = readCheckpoints(proj1);
@@ -512,18 +512,18 @@ async function runMultiWindowMultiProjectE2E(): Promise<void> {
 
     // 2. Start Flow B in proj1 (gated by releaseBFlag) AND Flow C in proj2 concurrently from Window 1.
     await win1.sendAgentPrompt(
-      `无需询问确认，请在同一轮连续调用两次 enhance_flow 后台异步启动（两次都必须传 wait=false，严禁传 wait=true）：1) enhance_flow(action="start", cwd=${JSON.stringify(proj1)}, roles=["b-gated-dev"], goal="等待释放信号文件后在项目一生成 b-result.txt", wait=false)；2) enhance_flow(action="start", cwd=${JSON.stringify(proj2)}, roles=["c-fast-dev"], goal="在项目二生成 c-result.txt", wait=false)。`,
+      `无需询问确认，请在同一轮连续调用两次 enhance_flow_start 后台异步启动（两次都必须传 wait=false，严禁传 wait=true）：1) enhance_flow_start(cwd=${JSON.stringify(proj1)}, roles=["b-gated-dev"], goal="等待释放信号文件后在项目一生成 b-result.txt", wait=false)；2) enhance_flow_start(cwd=${JSON.stringify(proj2)}, roles=["c-fast-dev"], goal="在项目二生成 c-result.txt", wait=false)。`,
     );
 
     // Ensure both B and C were started even if the model only dispatched one in the first turn.
     if (!readCheckpoints(proj1).some((cp) => cp.flowId !== flowAId)) {
       await win1.sendAgentPrompt(
-        `无需询问确认，立即调用 enhance_flow(action="start", cwd=${JSON.stringify(proj1)}, roles=["b-gated-dev"], goal="等待释放信号文件后在项目一生成 b-result.txt", wait=false)。`,
+        `无需询问确认，立即调用 enhance_flow_start(cwd=${JSON.stringify(proj1)}, roles=["b-gated-dev"], goal="等待释放信号文件后在项目一生成 b-result.txt", wait=false)。`,
       );
     }
     if (readCheckpoints(proj2).length === 0) {
       await win1.sendAgentPrompt(
-        `无需询问确认，立即调用 enhance_flow(action="start", cwd=${JSON.stringify(proj2)}, roles=["c-fast-dev"], goal="在项目二生成 c-result.txt", wait=false)。`,
+        `无需询问确认，立即调用 enhance_flow_start(cwd=${JSON.stringify(proj2)}, roles=["c-fast-dev"], goal="在项目二生成 c-result.txt", wait=false)。`,
       );
     }
 
@@ -544,21 +544,21 @@ async function runMultiWindowMultiProjectE2E(): Promise<void> {
     // 3. From Window 2, query A by ID, reply to A, and attempt resume(A) while B holds proj1 lease!
     const w2ToolsBefore = win2.flowToolResults.length;
     await win2.sendAgentPrompt(
-      `无需询问确认，请严格按顺序依次调用以下 3 次 enhance_flow 工具（每次都必须传入 flowId="${flowAId}"）：` +
-        `1) enhance_flow(action="status", flowId="${flowAId}")；` +
-        `2) enhance_flow(action="steer", flowId="${flowAId}", message="用户正式答复A：退款金额等于0一律拒绝 ZERO_REJECT")；` +
-        `3) enhance_flow(action="resume", flowId="${flowAId}")，并向我说明当前哪个任务占用了项目执行权。`,
+      `无需询问确认，请严格按顺序依次调用以下 3 个工具（每次都必须传入 flowId="${flowAId}"）：` +
+        `1) enhance_flow_status(flowId="${flowAId}")；` +
+        `2) enhance_flow_steer(flowId="${flowAId}", message="用户正式答复A：退款金额等于0一律拒绝 ZERO_REJECT")；` +
+        `3) enhance_flow_control(action="resume", flowId="${flowAId}")，并向我说明当前哪个任务占用了项目执行权。`,
     );
 
     let w2Batch = win2.flowToolResults.slice(w2ToolsBefore);
     if (!w2Batch.some((r) => r.payload.flowId === flowAId && r.payload.status === "waiting_input" && Array.isArray(r.payload.roleChain))) {
-      await win2.sendAgentPrompt(`请立即调用 enhance_flow(action="status", flowId="${flowAId}")。`);
+      await win2.sendAgentPrompt(`请立即调用 enhance_flow_status(flowId="${flowAId}")。`);
     }
     if (!win2.flowToolResults.slice(w2ToolsBefore).some((r) => r.payload.savedToCheckpoint === true && r.payload.flowId === flowAId)) {
-      await win2.sendAgentPrompt(`请立即调用 enhance_flow(action="steer", flowId="${flowAId}", message="用户正式答复A：退款金额等于0一律拒绝 ZERO_REJECT")。`);
+      await win2.sendAgentPrompt(`请立即调用 enhance_flow_steer(flowId="${flowAId}", message="用户正式答复A：退款金额等于0一律拒绝 ZERO_REJECT")。`);
     }
     if (!win2.flowToolResults.slice(w2ToolsBefore).some((r) => r.payload.busy === true && r.payload.flowId === flowAId)) {
-      await win2.sendAgentPrompt(`请立即调用 enhance_flow(action="resume", flowId="${flowAId}")。`);
+      await win2.sendAgentPrompt(`请立即调用 enhance_flow_control(action="resume", flowId="${flowAId}")。`);
     }
     w2Batch = win2.flowToolResults.slice(w2ToolsBefore);
 
@@ -594,7 +594,7 @@ async function runMultiWindowMultiProjectE2E(): Promise<void> {
     assert(bFinished, `Flow B did not finish and release lease after signal.\n${win1.debugDump()}`);
 
     await win2.sendAgentPrompt(
-      `现在项目一的执行权已释放，无需询问确认，请立即调用 enhance_flow(action="resume", flowId="${flowAId}", wait=true) 从原挂起阶段恢复并跑完 Flow A，完成后简短汇报。`,
+      `现在项目一的执行权已释放，无需询问确认，请立即调用 enhance_flow_control(action="resume", flowId="${flowAId}", wait=true) 从原挂起阶段恢复并跑完 Flow A，完成后简短汇报。`,
     );
     const aCompleted = await win2.waitUntil(() => readCheckpoint(proj1, flowAId)?.status === "completed", 180_000);
     assert(aCompleted, `Flow A did not complete after resume in Window 2.\n${win2.debugDump()}`);

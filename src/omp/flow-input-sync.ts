@@ -141,13 +141,13 @@ export class FlowInputSyncCoordinator {
 
     if (activeWait) {
       const guidance = cls === "pause"
-        ? `User asked to pause Flow "${target.flowId}": "${incoming.text}". Call enhance_flow(action="pause", flowId="${target.flowId}", message=...) to halt safely while keeping checkpoints & partial artifacts resumable, and acknowledge in 1 line.`
+        ? `User asked to pause Flow "${target.flowId}": "${incoming.text}". Call enhance_flow_control(action="pause", flowId="${target.flowId}", message=...) to halt safely while keeping checkpoints & partial artifacts resumable, and acknowledge in 1 line.`
         : cls === "cancel"
-          ? `User asked to cancel Flow "${target.flowId}": "${incoming.text}". Call enhance_flow(action="cancel", flowId="${target.flowId}") and acknowledge in 1 line.`
+          ? `User asked to cancel Flow "${target.flowId}": "${incoming.text}". Call enhance_flow_control(action="cancel", flowId="${target.flowId}") and acknowledge in 1 line.`
           : `New user message arrived while Flow "${target.flowId}" is running: "${incoming.text}". Classify the interruption cleanly before acting (always open your reply with a 1-line acknowledgment of how you handled it): `
-            + `(1) Additive info/hint/reference (same goal) -> enhance_flow(action="steer", steerMode="supplement", flowId="${target.flowId}", requestId="${incoming.inputId}", message=...); `
-            + `(2) Direction pivot / changed goal or acceptance -> enhance_flow(action="steer", steerMode="revise", flowId="${target.flowId}", requestId="${incoming.inputId}", message=..., goal=..., acceptance=[...], nonGoals=[...], wait=true); `
-            + `(3) Soft pause / cancel -> action="pause" or action="cancel"; `
+            + `(1) Additive info/hint/reference (same goal) -> enhance_flow_steer(steerMode="supplement", flowId="${target.flowId}", requestId="${incoming.inputId}", message=...); `
+            + `(2) Direction pivot / changed goal or acceptance -> enhance_flow_steer(steerMode="revise", flowId="${target.flowId}", requestId="${incoming.inputId}", message=..., goal=..., acceptance=[...], nonGoals=[...], wait=true); `
+            + `(3) Soft pause / cancel -> enhance_flow_control(action="pause"|"cancel", flowId="${target.flowId}"); `
             + `(4) Pure question -> answer directly (auto-releases hold); `
             + `(5) Genuinely ambiguous -> do NOT mutate; ask ONE concise disambiguation question with 2-3 short options.`;
       activeWait.detach({

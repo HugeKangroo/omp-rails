@@ -98,7 +98,9 @@ function createTestHost(
   };
   const callFlow = async (action: string, args: Record<string, unknown> = {}, uiOverride?: boolean) => {
     const callCtx = uiOverride === undefined ? ctx : { ...ctx, hasUI: uiOverride };
-    const res = await tools.get("enhance_flow").execute(`tc-${action}-${Date.now()}`, { action, ...args }, null, () => {}, callCtx);
+    const toolName = action === "start" ? "enhance_flow_start" : action === "status" || action === "list" ? "enhance_flow_status" : action === "steer" ? "enhance_flow_steer" : "enhance_flow_control";
+    const payload = action === "list" ? { list: true, ...args } : action === "start" || action === "status" || action === "steer" ? { ...args } : { action, ...args };
+    const res = await tools.get(toolName).execute(`tc-${action}-${Date.now()}`, payload, null, () => {}, callCtx);
     return JSON.parse(res.content[0].text);
   };
   return { tools, events, ctx, handle, pushUserInput, callFlow };

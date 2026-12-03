@@ -124,11 +124,9 @@ describe("Phase 16 — Cross-Domain Extension & Ambiguous-Intent-to-Verifiable-T
       },
     };
     const { tools } = makeHarness({ cwd, globalDir, lockPath, runner });
-    const flowTool = tools.get("enhance_flow")!;
     const ctx = { cwd, sessionManager: { getSessionId: () => "s1", getEntries: () => [] }, isProjectTrusted: true };
 
-    const res = await flowTool.execute("tc-1", {
-      action: "start",
+    const res = await tools.get("enhance_flow_start")!.execute("tc-1", {
       roles: ["dev"],
       goal: "Orient table model upright with feet grounded at y=0",
       constraints: ["Keep assets/table_raw.json immutable", "  ", "Preserve uniform scale 1.0"],
@@ -425,8 +423,7 @@ describe("Phase 16 — Cross-Domain Extension & Ambiguous-Intent-to-Verifiable-T
 
     const hBad = makeHarness({ cwd, globalDir, lockPath, runner: badRunner });
     const ctx = { cwd, sessionManager: { getSessionId: () => "s1", getEntries: () => [] }, isProjectTrusted: true };
-    const badRes = await hBad.tools.get("enhance_flow")!.execute("tc-bad", {
-      action: "start",
+    const badRes = await hBad.tools.get("enhance_flow_start")!.execute("tc-bad", {
       goal: "Run damping sweep and verify",
       maxRepairRounds: 0,
       nodes: trialNodes,
@@ -452,8 +449,7 @@ describe("Phase 16 — Cross-Domain Extension & Ambiguous-Intent-to-Verifiable-T
       },
     };
     const hGood = makeHarness({ cwd, globalDir, lockPath, runner: goodRunner });
-    const goodRes = await hGood.tools.get("enhance_flow")!.execute("tc-good", {
-      action: "start",
+    const goodRes = await hGood.tools.get("enhance_flow_start")!.execute("tc-good", {
       goal: "Run damping sweep and verify",
       nodes: trialNodes,
       wait: true,

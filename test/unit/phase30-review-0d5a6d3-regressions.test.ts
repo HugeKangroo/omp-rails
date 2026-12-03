@@ -191,12 +191,12 @@ describe("Phase 30 (review-0d5a6d3) — Unified Mandate Ownership, Online Window
     await winA.hub.getWorkspace(ctxA).applyActiveRole("coordinator", ctxA, true);
     await winB.hub.getWorkspace(ctxB).applyActiveRole("coordinator", ctxB, true);
 
-    const startP = winA.tools.get("enhance_flow")!.execute("start-a", { action: "start", roles: ["dev"], goal: "Blue cut", wait: true }, undefined, undefined, ctxA);
+    const startP = winA.tools.get("enhance_flow_start")!.execute("start-a", { roles: ["dev"], goal: "Blue cut", wait: true }, undefined, undefined, ctxA);
     await stageStartedP;
 
     // Window B steers with wait=true and hits the 80ms sync timeout while Window A is still executing rev 2!
-    const steerOut = JSON.parse((await winB.tools.get("enhance_flow")!.execute("steer-b", {
-      action: "steer", steerMode: "revise", message: "Switch to diag only", goal: "Red diagnosis", acceptance: ["diag.md exists"], wait: true,
+    const steerOut = JSON.parse((await winB.tools.get("enhance_flow_steer")!.execute("steer-b", {
+      steerMode: "revise", message: "Switch to diag only", goal: "Red diagnosis", acceptance: ["diag.md exists"], wait: true,
     }, undefined, undefined, ctxB)).content[0].text);
     expect(steerOut.waitTimedOut).toBe(true);
     expect(steerOut.deliveryState).toBe("watching_remote_settlement");

@@ -148,26 +148,26 @@ workflow:
     const ctx = { cwd, hasUI: false };
 
     // 1. Backend: start -> paused at gate1; empty/whitespace resume MUST fail and NEVER write "已确认放行"
-    const s1 = JSON.parse((await h.tools.get("enhance_flow")!.execute("s1", {
-      action: "start", roles: ["two-gates"], goal: "Test A1", wait: true,
+    const s1 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("s1", {
+      roles: ["two-gates"], goal: "Test A1", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(s1.status).toBe("waiting_input");
-    const flowId = JSON.parse((await h.tools.get("enhance_flow")!.execute("st1", { action: "status" }, null, null, ctx)).content[0].text).flowId as string;
+    const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st1", {}, null, null, ctx)).content[0].text).flowId as string;
 
-    const emptyRes = await h.tools.get("enhance_flow")!.execute("r-empty", {
+    const emptyRes = await h.tools.get("enhance_flow_control")!.execute("r-empty", {
       action: "resume", flowId, nodeId: "two-gates__gate1", wait: true,
     }, null, null, ctx);
     expect(emptyRes.isError).toBe(true);
     expect(JSON.parse(emptyRes.content[0].text).requiresReply).toBe(true);
 
-    const wsRes = await h.tools.get("enhance_flow")!.execute("r-ws", {
+    const wsRes = await h.tools.get("enhance_flow_control")!.execute("r-ws", {
       action: "resume", flowId, nodeId: "two-gates__gate1", message: "   ", wait: true,
     }, null, null, ctx);
     expect(wsRes.isError).toBe(true);
     expect(workerRuns).toBe(0);
 
     // Explicit approval advances gate1 ONLY -> pauses at gate2, recording verbatim reply
-    const okG1 = JSON.parse((await h.tools.get("enhance_flow")!.execute("r-g1", {
+    const okG1 = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r-g1", {
       action: "resume", flowId, nodeId: "two-gates__gate1", message: "同意方案一", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(okG1.status).toBe("waiting_input");
@@ -272,29 +272,29 @@ workflow:
     });
     const ctx = { cwd, hasUI: false };
 
-    const startRes = JSON.parse((await h.tools.get("enhance_flow")!.execute("s", {
-      action: "start", roles: ["dual-ask"], goal: "Parallel role questions", wait: true,
+    const startRes = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("s", {
+      roles: ["dual-ask"], goal: "Parallel role questions", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(startRes.status).toBe("waiting_input");
-    const listRes = JSON.parse((await h.tools.get("enhance_flow")!.execute("l", { action: "list" }, null, null, ctx)).content[0].text);
+    const listRes = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("l", { list: true }, null, null, ctx)).content[0].text);
     const flow = listRes.flows[0];
     expect(flow.waitingNodes.map((w: any) => w.nodeId)).toEqual(["dual-ask__ask_a", "dual-ask__ask_b"]);
 
     // Ambiguous resume without nodeId fails
-    const ambig = await h.tools.get("enhance_flow")!.execute("r0", { action: "resume", flowId: flow.flowId, message: "答复", wait: true }, null, null, ctx);
+    const ambig = await h.tools.get("enhance_flow_control")!.execute("r0", { action: "resume", flowId: flow.flowId, message: "答复", wait: true }, null, null, ctx);
     expect(ambig.isError).toBe(true);
     expect(JSON.parse(ambig.content[0].text).requiresNodeId).toBe(true);
 
     // Answer A first -> still waiting_input for B only
-    const ansA = JSON.parse((await h.tools.get("enhance_flow")!.execute("r1", {
+    const ansA = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId: flow.flowId, nodeId: "dual-ask__ask_a", message: "采用特征集 V2", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(ansA.status).toBe("waiting_input");
-    const listMid = JSON.parse((await h.tools.get("enhance_flow")!.execute("l2", { action: "list" }, null, null, ctx)).content[0].text);
+    const listMid = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("l2", { list: true }, null, null, ctx)).content[0].text);
     expect(listMid.flows[0].waitingNodes.map((w: any) => w.nodeId)).toEqual(["dual-ask__ask_b"]);
 
     // Answer B -> runs work and completes with both verbatim replies on the board
-    const ansB = JSON.parse((await h.tools.get("enhance_flow")!.execute("r2", {
+    const ansB = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r2", {
       action: "resume", flowId: flow.flowId, nodeId: "dual-ask__ask_b", message: "最多 20 分钟", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(ansB.status).toBe("completed");
@@ -312,8 +312,8 @@ workflow:
     const h = makeHarness({ cwd, globalDir, lockPath });
     const ctx = { cwd, hasUI: true, isIdle: () => true };
 
-    await h.tools.get("enhance_flow")!.execute("s", {
-      action: "start", goal: "Consecutive human gates",
+    await h.tools.get("enhance_flow_start")!.execute("s", {
+      goal: "Consecutive human gates",
       nodes: [
         { id: "h1", kind: "human", dependsOn: [], human: { prompt: "确认第一步？" } },
         { id: "h2", kind: "human", dependsOn: ["h1"], human: { prompt: "确认第二步？" } },
@@ -325,24 +325,24 @@ workflow:
     expect(eventMsgs()).toHaveLength(1);
     expect(eventMsgs()[0]!.msg.content).toContain("确认第一步？");
 
-    const flowId = JSON.parse((await h.tools.get("enhance_flow")!.execute("l1", { action: "list" }, null, null, ctx)).content[0].text).flows[0].flowId as string;
-    const snap1 = JSON.parse((await h.tools.get("enhance_flow")!.execute("st1", { action: "status", flowId }, null, null, ctx)).content[0].text);
+    const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("l1", { list: true }, null, null, ctx)).content[0].text).flows[0].flowId as string;
+    const snap1 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st1", { flowId }, null, null, ctx)).content[0].text);
     const key1a = computeSettlementKey(snap1);
     const key1b = computeSettlementKey(snap1);
     expect(key1a).toBe(key1b);
 
     // Resume h1 -> hits h2 -> MUST emit a 2nd notification despite 0 role stages!
-    await h.tools.get("enhance_flow")!.execute("r1", {
+    await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId, nodeId: "h1", message: "第一步同意",
     }, null, null, ctx);
     for (let i = 0; i < 40 && eventMsgs().length < 2; i++) await Bun.sleep(15);
     expect(eventMsgs()).toHaveLength(2);
     expect(eventMsgs()[1]!.msg.content).toContain("确认第二步？");
-    const snap2 = JSON.parse((await h.tools.get("enhance_flow")!.execute("st2", { action: "status", flowId }, null, null, ctx)).content[0].text);
+    const snap2 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st2", { flowId }, null, null, ctx)).content[0].text);
     expect(computeSettlementKey(snap2)).not.toBe(key1a);
 
     // Resume h2 -> completes -> emits 3rd notification
-    await h.tools.get("enhance_flow")!.execute("r2", {
+    await h.tools.get("enhance_flow_control")!.execute("r2", {
       action: "resume", flowId, nodeId: "h2", message: "第二步同意",
     }, null, null, ctx);
     for (let i = 0; i < 40 && eventMsgs().length < 3; i++) await Bun.sleep(15);
@@ -429,11 +429,11 @@ workflow:
     });
     const ctx = { cwd, hasUI: false };
 
-    const stOld = JSON.parse((await h.tools.get("enhance_flow")!.execute("st", { action: "status", flowId: "flow-old" }, null, null, ctx)).content[0].text);
+    const stOld = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st", { flowId: "flow-old" }, null, null, ctx)).content[0].text);
     expect(stOld.status).toBe("interrupted");
     expect(stOld.resumable).toBe(true);
 
-    const resOld = JSON.parse((await h.tools.get("enhance_flow")!.execute("res", { action: "resume", flowId: "flow-old", wait: true }, null, null, ctx)).content[0].text);
+    const resOld = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res", { action: "resume", flowId: "flow-old", wait: true }, null, null, ctx)).content[0].text);
     expect(resOld.status).toBe("completed");
     expect(dispatched).toEqual(["s2"]); // ONLY s2 re-dispatched, s1 preserved!
 
@@ -551,8 +551,8 @@ workflow:
           },
         }),
       });
-      const res = JSON.parse((await h.tools.get("enhance_flow")!.execute("s", {
-        action: "start", roles: ["strict-role"], goal: "Union check", wait: true,
+      const res = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("s", {
+        roles: ["strict-role"], goal: "Union check", wait: true,
       }, null, null, { cwd, hasUI: false })).content[0].text);
       await h.emit("session_shutdown", {}, { cwd });
       return res;
@@ -844,14 +844,19 @@ workflow:
 
     // Instance 1: verify cleaned tool schema (no native_task / spawn_resolver / fork), start Flow -> pauses at confirm
     const h1 = makeHarness({ cwd: pkgCwd, globalDir, lockPath, runnerFactory });
-    const schemaStr = JSON.stringify(h1.tools.get("enhance_flow")!.parameters);
+    const schemaStr = JSON.stringify([
+      h1.tools.get("enhance_flow_start")!.parameters,
+      h1.tools.get("enhance_flow_status")!.parameters,
+      h1.tools.get("enhance_flow_steer")!.parameters,
+      h1.tools.get("enhance_flow_control")!.parameters,
+    ]);
     expect(schemaStr).not.toContain("native_task");
     expect(schemaStr).not.toContain("spawn_resolver");
     expect(schemaStr).not.toContain('"fork"');
 
     const ctx1 = { cwd: pkgCwd, hasUI: false };
-    const started = JSON.parse((await h1.tools.get("enhance_flow")!.execute("e2e-s", {
-      action: "start", goal: "Monorepo E2E preview delivery", wait: true,
+    const started = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("e2e-s", {
+      goal: "Monorepo E2E preview delivery", wait: true,
       nodes: [
         { id: "w1", kind: "role", role: "dev", dependsOn: [], workspace: "worktree", writableScope: ["app.txt"] },
         { id: "merge", kind: "merge", dependsOn: ["w1"], merge: { sourceNodeIds: ["w1"], landingMode: "branch_preview", conflictPolicy: "fail" } },
@@ -860,13 +865,13 @@ workflow:
       ],
     }, null, null, ctx1)).content[0].text);
     expect(started.status).toBe("waiting_input");
-    const flowId = JSON.parse((await h1.tools.get("enhance_flow")!.execute("e2e-st", { action: "status" }, null, null, ctx1)).content[0].text).flowId as string;
+    const flowId = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("e2e-st", {}, null, null, ctx1)).content[0].text).flowId as string;
     await h1.emit("session_shutdown", {}, ctx1);
 
     // Instance 2 (fresh restart!): resume with verbatim reply -> gate verifies pinned SHA -> cleans up -> files retrievable!
     const h2 = makeHarness({ cwd: pkgCwd, globalDir, lockPath, runnerFactory });
     const ctx2 = { cwd: pkgCwd, hasUI: false };
-    const resumed = JSON.parse((await h2.tools.get("enhance_flow")!.execute("e2e-r", {
+    const resumed = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("e2e-r", {
       action: "resume", flowId, nodeId: "confirm", message: "确认交付预览分支", wait: true,
     }, null, null, ctx2)).content[0].text);
     expect(resumed.status).toBe("completed");
@@ -874,7 +879,7 @@ workflow:
     expect(resumed.mergedCommitSha).toBeTruthy();
 
     // Check permanent summary card renders DAG wave bar + delivery ref/SHA
-    const finalSnap = JSON.parse((await h2.tools.get("enhance_flow")!.execute("e2e-st2", { action: "status", flowId }, null, null, ctx2)).content[0].text);
+    const finalSnap = JSON.parse((await h2.tools.get("enhance_flow_status")!.execute("e2e-st2", { flowId }, null, null, ctx2)).content[0].text);
     const card = renderRoomCardLines(finalSnap, 100, true).join("\n");
     expect(card).toContain("W0[✓ w1:wt]");
     expect(card).toContain("交付引用:");

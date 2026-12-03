@@ -153,7 +153,6 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
       runner: { async runRoleTurn(stepCtx) { return makeStepHandoff(stepCtx, "Need confirmation", { verdict: "needs_input", questionsForUser: ["Continue?"] }); } },
     });
     const ctx = { cwd, hasUI: false, sessionManager: { getSessionId: () => "sess-main" } };
-    const flowTool = h.tools.get("enhance_flow")!;
     const mandateTool = h.tools.get("enhance_mandate")!;
 
     // Create private session draft
@@ -161,11 +160,11 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
 
     // Pause Flow A and Flow B
     const covBlue: ExpectedCoverageSpec[] = [{ filePath: "asset.json", arrayPath: "swatches", keyField: "color", requiredKeys: ["BLUE"] }];
-    const fA = JSON.parse((await flowTool.execute("start-a", {
-      action: "start", roles: ["dev"], goal: "Task A", constraints: ["public links only"], acceptance: ["also deliver mobile"], expectedCoverage: covBlue, wait: true,
+    const fA = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start-a", {
+      roles: ["dev"], goal: "Task A", constraints: ["public links only"], acceptance: ["also deliver mobile"], expectedCoverage: covBlue, wait: true,
     }, null, null, ctx)).content[0].text);
-    const fB = JSON.parse((await flowTool.execute("start-b", {
-      action: "start", roles: ["dev"], goal: "Task B", constraints: ["B constraint"], acceptance: ["B acceptance"], wait: true,
+    const fB = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start-b", {
+      roles: ["dev"], goal: "Task B", constraints: ["B constraint"], acceptance: ["B acceptance"], wait: true,
     }, null, null, ctx)).content[0].text);
 
     // enhance_mandate(get) with flowId A returns Task A (NOT private session draft)
@@ -187,8 +186,8 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     expect(storeBefore.getActiveMandate({ flowId: "absent-flow-data" })).toBeNull();
 
     // Explicit empty arrays via BOTH steer and enhance_mandate(set) actually clear fields!
-    const steerClear = JSON.parse((await flowTool.execute("steer-clear", {
-      action: "steer", flowId: fA.flowId, message: "clear extra restrictions", constraints: [], acceptance: [], expectedCoverage: [],
+    const steerClear = JSON.parse((await h.tools.get("enhance_flow_steer")!.execute("steer-clear", {
+      flowId: fA.flowId, message: "clear extra restrictions", constraints: [], acceptance: [], expectedCoverage: [],
     }, null, null, ctx)).content[0].text);
     expect(steerClear.ok).toBe(true);
     const afterClearA = storeBefore.getMandate(fA.mandateId)!;
@@ -272,7 +271,7 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     expect(injectedPrompt).toContain("Active Role: coordinator");
     expect(injectedPrompt).toContain("flow-wait-old");
 
-    const resumed = JSON.parse((await h.tools.get("enhance_flow")!.execute("idless-resume", {
+    const resumed = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("idless-resume", {
       action: "resume", message: "确认继续", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(resumed.status).toBe("completed");
@@ -300,8 +299,8 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
         },
       });
       const graph = route === "linear" ? { roles: ["reviewer"] } : { nodes: [{ id: "audit", kind: "role", role: "reviewer", dependsOn: [] }] };
-      const resOk = JSON.parse((await hOk.tools.get("enhance_flow")!.execute("ro-ok", {
-        action: "start", goal: "review red-spec", ...graph, wait: true,
+      const resOk = JSON.parse((await hOk.tools.get("enhance_flow_start")!.execute("ro-ok", {
+        goal: "review red-spec", ...graph, wait: true,
       }, null, null, { cwd: cwdOk, hasUI: false })).content[0].text);
       expect(resOk.status).toBe("completed");
       expect(resOk.finalEnvelope.verdict).toBe("rejected");
@@ -319,7 +318,7 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
             seenRevs.push(stepCtx.mandate.rev);
             if (stepCtx.mandate.rev === 1) {
               await flowToolRef.execute("ro-steer", {
-                action: "steer", flowId: stepCtx.flowId, message: "Switch review to blue-spec", goal: "review blue-spec", acceptance: ["review blue-spec.txt"],
+                flowId: stepCtx.flowId, message: "Switch review to blue-spec", goal: "review blue-spec", acceptance: ["review blue-spec.txt"],
               }, null, null, { cwd: cwdRev, hasUI: false });
               return makeStepHandoff(stepCtx, "Red rejected", { verdict: "rejected", toolName: "read", artifactPaths: ["red-spec.txt"], feedbackForUpstream: "Red fails spec" });
             }
@@ -327,9 +326,9 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
           },
         },
       });
-      flowToolRef = hRev.tools.get("enhance_flow")!;
-      const resRev = JSON.parse((await flowToolRef.execute("ro-rev", {
-        action: "start", goal: "review red-spec", ...graph, wait: true,
+      flowToolRef = hRev.tools.get("enhance_flow_steer")!;
+      const resRev = JSON.parse((await hRev.tools.get("enhance_flow_start")!.execute("ro-rev", {
+        goal: "review red-spec", ...graph, wait: true,
       }, null, null, { cwd: cwdRev, hasUI: false })).content[0].text);
       expect(seenRevs).toEqual([1, 2]);
       expect(resRev.status).toBe("completed");
@@ -345,15 +344,15 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
         runner: {
           async runRoleTurn(stepCtx) {
             await flowToolBlk.execute("ro-steer-blk", {
-              action: "steer", flowId: stepCtx.flowId, message: "Switch to blue", goal: "review blue-spec",
+              flowId: stepCtx.flowId, message: "Switch to blue", goal: "review blue-spec",
             }, null, null, { cwd: cwdBlk, hasUI: false });
             return makeStepHandoff(stepCtx, "Red rejected", { verdict: "rejected", toolName: "read", artifactPaths: ["red-spec.txt"], feedbackForUpstream: "Red fails" });
           },
         },
       });
-      flowToolBlk = hBlk.tools.get("enhance_flow")!;
-      const resBlk = JSON.parse((await flowToolBlk.execute("ro-blk", {
-        action: "start", goal: "review red-spec", ...graph, policies: { maxRepairRounds: 0 }, wait: true,
+      flowToolBlk = hBlk.tools.get("enhance_flow_steer")!;
+      const resBlk = JSON.parse((await hBlk.tools.get("enhance_flow_start")!.execute("ro-blk", {
+        goal: "review red-spec", ...graph, policies: { maxRepairRounds: 0 }, wait: true,
       }, null, null, { cwd: cwdBlk, hasUI: false })).content[0].text);
       expect(resBlk.status).toBe("blocked");
     }
@@ -463,10 +462,8 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     });
     const ctxA = { cwd, hasUI: false, sessionManager: { getSessionId: () => "win-A", getEntries: () => [{ id: "u-1", type: "message", message: { role: "user", content: "Make blue" } }] } };
     for (const fn of h.handlers.get("before_agent_start") ?? []) await fn({ systemPrompt: [], prompt: "Make blue" }, ctxA);
-
-    const flowTool = h.tools.get("enhance_flow")!;
-    const startP = flowTool.execute("start-blue", {
-      action: "start", roles: ["dev"], goal: "Deliver BLUE", acceptance: ["blue.txt must contain BLUE"], wait: true,
+    const startP = h.tools.get("enhance_flow_start")!.execute("start-blue", {
+      roles: ["dev"], goal: "Deliver BLUE", acceptance: ["blue.txt must contain BLUE"], wait: true,
     }, null, null, ctxA);
 
     await workerEnteredP;
@@ -481,12 +478,12 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     // Even if rev-1 worker finishes BEFORE steer arrives, pending-input gate holds completion until steer runs!
     releaseWorker();
     await new Promise((r) => setTimeout(r, 80));
-    const midStatus = JSON.parse((await flowTool.execute("mid-st", { action: "status", flowId }, null, null, ctxA)).content[0].text);
+    const midStatus = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("mid-st", { flowId }, null, null, ctxA)).content[0].text);
     expect(midStatus.status).toBe("running");
 
     // Coordinator steers in place with wait=true using requestId=pendingInputId
-    const steerSettled = JSON.parse((await flowTool.execute("steer-red", {
-      action: "steer", flowId, requestId: "msg-rev-red", message: "只要红版 red.txt",
+    const steerSettled = JSON.parse((await h.tools.get("enhance_flow_steer")!.execute("steer-red", {
+      flowId, requestId: "msg-rev-red", message: "只要红版 red.txt",
       goal: "Deliver RED", acceptance: ["red.txt must contain RED"], wait: true,
     }, null, null, ctxA)).content[0].text);
     expect(steerSettled.status).toBe("completed");
@@ -505,8 +502,8 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
         async runRoleTurn(stepCtx) {
           if (stepCtx.mandate.rev === 1) {
             // Simulate Window B revising A's Flow mid-flight!
-            await hDual.tools.get("enhance_flow")!.execute("winB-steer", {
-              action: "steer", flowId: stepCtx.flowId, message: "改交红版 red.txt",
+            await hDual.tools.get("enhance_flow_steer")!.execute("winB-steer", {
+              flowId: stepCtx.flowId, message: "改交红版 red.txt",
               goal: "Deliver RED", acceptance: ["red.txt must contain RED"],
             }, null, null, { cwd: cwdDual, hasUI: false, sessionManager: { getSessionId: () => "win-B" } });
             writeText(path.join(stepCtx.cwd, "blue.txt"), "BLUE");
@@ -520,10 +517,8 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     const dualEntries: any[] = [{ id: "turn-A-1", type: "message", message: { role: "user", content: "做蓝版" } }];
     const ctxDualA = { cwd: cwdDual, hasUI: false, sessionManager: { getSessionId: () => "win-A", getEntries: () => dualEntries } };
     for (const fn of hDual.handlers.get("before_agent_start") ?? []) await fn({ systemPrompt: [], prompt: "做蓝版" }, ctxDualA);
-
-    const dualFlowTool = hDual.tools.get("enhance_flow")!;
-    const aFirst = JSON.parse((await dualFlowTool.execute("a-start-1", {
-      action: "start", roles: ["dev"], goal: "Deliver BLUE", acceptance: ["blue.txt must contain BLUE"], wait: true,
+    const aFirst = JSON.parse((await hDual.tools.get("enhance_flow_start")!.execute("a-start-1", {
+      roles: ["dev"], goal: "Deliver BLUE", acceptance: ["blue.txt must contain BLUE"], wait: true,
     }, null, null, ctxDualA)).content[0].text);
     expect(aFirst.status).toBe("completed");
     expect(aFirst.mandateRev).toBe(2);
@@ -531,8 +526,8 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     expect(aFirst.supersededGoal).toBe("Deliver BLUE");
 
     // Window A tries to re-dispatch blue in the SAME turn (turn-A-1, NO new user message!) -> BLOCKED!
-    const aRogue = JSON.parse((await dualFlowTool.execute("a-rogue-blue", {
-      action: "start", roles: ["dev"], goal: "Deliver BLUE again", acceptance: ["blue.txt must contain BLUE"], wait: true,
+    const aRogue = JSON.parse((await hDual.tools.get("enhance_flow_start")!.execute("a-rogue-blue", {
+      roles: ["dev"], goal: "Deliver BLUE again", acceptance: ["blue.txt must contain BLUE"], wait: true,
     }, null, null, ctxDualA)).content[0].text);
     expect(aRogue.started).toBe(false);
     expect(aRogue.staleRedispatchBlocked).toBe(true);
@@ -541,8 +536,8 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     // Explicit stale basedOnFlowId + basedOnRev=1 -> ALSO BLOCKED even on a new turn!
     dualEntries.push({ id: "turn-A-2", type: "message", message: { role: "user", content: "保留原单，另做一个蓝版" } });
     for (const fn of hDual.handlers.get("before_agent_start") ?? []) await fn({ systemPrompt: [], prompt: "保留原单，另做一个蓝版" }, ctxDualA);
-    const explicitStale = JSON.parse((await dualFlowTool.execute("a-explicit-stale", {
-      action: "start", roles: ["dev"], goal: "Deliver BLUE", basedOnFlowId: aFirst.flowId, basedOnRev: 1, wait: true,
+    const explicitStale = JSON.parse((await hDual.tools.get("enhance_flow_start")!.execute("a-explicit-stale", {
+      roles: ["dev"], goal: "Deliver BLUE", basedOnFlowId: aFirst.flowId, basedOnRev: 1, wait: true,
     }, null, null, ctxDualA)).content[0].text);
     expect(explicitStale.started).toBe(false);
     expect(explicitStale.staleRevisionBlocked).toBe(true);
@@ -553,8 +548,8 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
       runner: { async runRoleTurn(stepCtx) { writeText(path.join(stepCtx.cwd, "blue2.txt"), "BLUE2"); return makeStepHandoff(stepCtx, "Separate blue order", { artifactPaths: ["blue2.txt"] }); } },
     });
     for (const fn of hNew.handlers.get("before_agent_start") ?? []) await fn({ systemPrompt: [], prompt: "保留原单，另做一个蓝版" }, ctxDualA);
-    const separateOk = JSON.parse((await hNew.tools.get("enhance_flow")!.execute("a-new-order", {
-      action: "start", roles: ["dev"], goal: "Separate blue order", acceptance: ["blue2.txt"], wait: true,
+    const separateOk = JSON.parse((await hNew.tools.get("enhance_flow_start")!.execute("a-new-order", {
+      roles: ["dev"], goal: "Separate blue order", acceptance: ["blue2.txt"], wait: true,
     }, null, null, ctxDualA)).content[0].text);
     expect(separateOk.status).toBe("completed");
     expect(separateOk.flowId).not.toBe(aFirst.flowId);
@@ -581,9 +576,8 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
       },
     });
     const ctx = { cwd, hasUI: false, sessionManager: { getSessionId: () => "win-Q" } };
-    const flowTool = h.tools.get("enhance_flow")!;
-    const startP = flowTool.execute("q-start", {
-      action: "start", roles: ["dev"], goal: "Deliver BLUE", acceptance: ["blue.txt"], wait: true,
+    const startP = h.tools.get("enhance_flow_start")!.execute("q-start", {
+      roles: ["dev"], goal: "Deliver BLUE", acceptance: ["blue.txt"], wait: true,
     }, null, null, ctx);
     await enteredP;
 
@@ -636,15 +630,15 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     const ctxWinA = { cwd: cwdW, hasUI: true, sessionManager: { getSessionId: () => "win-A-proc" } };
     const ctxWinB = { cwd: cwdW, hasUI: true, sessionManager: { getSessionId: () => "win-B-proc" } };
 
-    const aP = hWinA.tools.get("enhance_flow")!.execute("wa-start", {
-      action: "start", roles: ["dev"], goal: "Deliver BLUE", acceptance: ["blue.txt"], wait: true,
+    const aP = hWinA.tools.get("enhance_flow_start")!.execute("wa-start", {
+      roles: ["dev"], goal: "Deliver BLUE", acceptance: ["blue.txt"], wait: true,
     }, null, null, ctxWinA);
     await winAEnteredP;
-    const activeId = JSON.parse((await hWinA.tools.get("enhance_flow")!.execute("wa-st", { action: "status" }, null, null, ctxWinA)).content[0].text).flowId as string;
+    const activeId = JSON.parse((await hWinA.tools.get("enhance_flow_status")!.execute("wa-st", {}, null, null, ctxWinA)).content[0].text).flowId as string;
 
     // Window B (separate harness instance sharing the same SQLite DB!) steers without wait=true
-    const bSteer = JSON.parse((await hWinB.tools.get("enhance_flow")!.execute("wb-steer", {
-      action: "steer", flowId: activeId, message: "改红 red.txt", goal: "Deliver RED", acceptance: ["red.txt"],
+    const bSteer = JSON.parse((await hWinB.tools.get("enhance_flow_steer")!.execute("wb-steer", {
+      flowId: activeId, message: "改红 red.txt", goal: "Deliver RED", acceptance: ["red.txt"],
     }, null, null, ctxWinB)).content[0].text);
     expect(bSteer.ok).toBe(true);
     expect(bSteer.mandateRev).toBe(2);

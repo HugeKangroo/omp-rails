@@ -125,7 +125,7 @@ export function formatConsultationResultPayload(input: {
   const exitGatesBypassed = Boolean(ex.requiredArtifacts?.length || ex.requiredChecks?.length || ex.expectedCoverage?.length || ex.evidenceContracts?.length);
   const workflowGatesBypassed = Boolean(targetRole.workflow) || exitGatesBypassed;
   const advisoryNotice = workflowGatesBypassed
-    ? `Advisory consultation only: single-turn delegateNow to "${targetRole.id}" bypassed its multi-phase workflow and deterministic gates. Do NOT treat this as formal workflow delivery; re-call enhance_handoff(toTarget="${targetRole.id}", delegateNow=true, delegationMode="work_package", ...) or enhance_flow(action="start", roles=["${targetRole.id}"]) for gated delivery.`
+    ? `Advisory consultation only: single-turn delegateNow to "${targetRole.id}" bypassed its multi-phase workflow and deterministic gates. Do NOT treat this as formal workflow delivery; re-call enhance_handoff(toTarget="${targetRole.id}", delegateNow=true, delegationMode="work_package", ...) or enhance_flow_start(roles=["${targetRole.id}"]) for gated delivery.`
     : "Advisory single-turn consultation only.";
   return {
     handoff: envelope, delegated: { ...delegated, consultationOnly: true, workflowGatesBypassed, ...(exitGatesBypassed ? { exitGatesBypassed: true } : {}) },

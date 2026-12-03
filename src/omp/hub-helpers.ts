@@ -281,7 +281,7 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
   }
   if (pendingVerification.length > 0) {
     lines.push(
-      `Delivery notice (pending_verification): Pre-checks completed, but end-to-end verification is still pending for [${pendingVerification.join("; ")}]. Lead your reply with what passed pre-checks AND clearly flag these pending items (do NOT open with bare "完成" or claim full target-side acceptance passed). When the missing environment/engine is ready, start a linked follow-up verification with enhance_flow(action="start", verifyFromFlowId="${flowId}", cwd="${targetWs.cwd}", ...).`,
+      `Delivery notice (pending_verification): Pre-checks completed, but end-to-end verification is still pending for [${pendingVerification.join("; ")}]. Lead your reply with what passed pre-checks AND clearly flag these pending items (do NOT open with bare "完成" or claim full target-side acceptance passed). When the missing environment/engine is ready, start a linked follow-up verification with enhance_flow_start(verifyFromFlowId="${flowId}", cwd="${targetWs.cwd}", ...).`,
     );
   }
   if (env?.reworkCategory) lines.push(`Rework category: ${env.reworkCategory}`);
@@ -292,8 +292,8 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
     if (cands.length > 0) lines.push(`Candidate artifacts: ${cands.slice(-6).map((a) => `${a.path}@${a.sha256.slice(0, 8)}`).join(", ")}`);
     const deduped = dedupeWaitingQuestions(waitingNodes);
     const resumeHint = deduped.length === 1
-      ? `enhance_flow(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", message="<user's exact answer>")`
-      : `enhance_flow(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", nodeId="<nodeId>", message="<user's exact answer>")`;
+      ? `enhance_flow_control(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", message="<user's exact answer>")`
+      : `enhance_flow_control(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", nodeId="<nodeId>", message="<user's exact answer>")`;
     lines.push(
       "Questions for user:",
       ...deduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}${g.options?.length ? ` (options: ${g.options.join(" / ")})` : ""}`),

@@ -60,7 +60,7 @@ function makeHarness(opts: {
       return true;
     },
     getActiveTools: () => ["read", "grep", "bash", "edit", "write"],
-    getAllTools: () => ["read", "grep", "bash", "edit", "write", "enhance_mandate", "enhance_handoff", "enhance_flow", "enhance_job"].map((name) => ({ name })),
+    getAllTools: () => ["read", "grep", "bash", "edit", "write", "enhance_mandate", "enhance_handoff", "enhance_flow_start", "enhance_flow_status", "enhance_flow_steer", "enhance_flow_control", "enhance_job"].map((name) => ({ name })),
     async setActiveTools() {},
     getThinkingLevel: () => "medium",
     setThinkingLevel() {},
@@ -151,15 +151,15 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
     await h1.commands.get("coord")!.handler("", ctxLive);
     await h1.emitHook("before_agent_start", { systemPrompt: [] }, ctxLive);
 
-    const started = await h1.callTool("enhance_flow", { action: "start", roles: ["dev"], goal: "Review item" }, ctxLive);
+    const started = await h1.callTool("enhance_flow_start", { roles: ["dev"], goal: "Review item" }, ctxLive);
     expect(started.started).toBe(true);
     const flowId = started.flowId as string;
 
     // Session B revises the running Flow so BOTH A (origin) and B (reviser) become settlement recipients!
     const ctxB = makeCtx(cwd, () => "reviser-session-B", [{ id: "u-b1", type: "message", message: { role: "user", content: "revise to v2" } }], { hasUI: true });
     await h1.commands.get("coord")!.handler("", ctxB);
-    const steered = await h1.callTool("enhance_flow", {
-      action: "steer", flowId, message: "Review item v2", goal: "Review item v2",
+    const steered = await h1.callTool("enhance_flow_steer", {
+      flowId, message: "Review item v2", goal: "Review item v2",
     }, ctxB);
     expect(steered.ok).toBe(true);
 
@@ -167,7 +167,7 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
     releaseWorker();
     const waitDone = Date.now() + 3_000;
     while (Date.now() < waitDone) {
-      const st = await h1.callTool("enhance_flow", { action: "status", flowId }, ctxLive);
+      const st = await h1.callTool("enhance_flow_status", { flowId }, ctxLive);
       if (st.status === "completed") break;
       await Bun.sleep(15);
     }
@@ -176,13 +176,13 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
     // Unrelated Session C polls BOTH list and status -> ZERO delivery side effects!
     const ctxC = makeCtx(cwd, () => "unrelated-session-C", [], { hasUI: true });
     await h1.commands.get("coord")!.handler("", ctxC);
-    const listC = await h1.callTool("enhance_flow", { action: "list" }, ctxC);
+    const listC = await h1.callTool("enhance_flow_status", { list: true }, ctxC);
     expect(listC.flows.some((f: any) => f.flowId === flowId && f.status === "completed")).toBe(true);
-    const statusC = await h1.callTool("enhance_flow", { action: "status", flowId }, ctxC);
+    const statusC = await h1.callTool("enhance_flow_status", { flowId }, ctxC);
     expect(statusC.status).toBe("completed");
     // Even Session A calling list/status has ZERO delivery side effects!
-    await h1.callTool("enhance_flow", { action: "list" }, ctxLive);
-    await h1.callTool("enhance_flow", { action: "status", flowId }, ctxLive);
+    await h1.callTool("enhance_flow_status", { list: true }, ctxLive);
+    await h1.callTool("enhance_flow_status", { flowId }, ctxLive);
 
     // Live switch: host switches from original-session-001 -> unrelated-session-C BEFORE agent_end flushes!
     activeSid = "unrelated-session-C";
@@ -346,13 +346,13 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
     const h1 = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx1 = makeCtx(cwd, () => "wait-sess-1", transcript, { hasUI: true });
     await h1.commands.get("coord")!.handler("", ctx1);
-    const s1 = await h1.callTool("enhance_flow", { action: "start", roles: ["dev"], goal: "Build sample", wait: true }, ctx1);
+    const s1 = await h1.callTool("enhance_flow_start", { roles: ["dev"], goal: "Build sample", wait: true }, ctx1);
     expect(s1.status).toBe("waiting_input");
     const flowId = s1.flowId as string;
     expect(workerCalls).toBe(1);
 
     // Before restart: model tries to guess-resume on same transcript -> BLOCKED!
-    const guessBefore = await h1.callTool("enhance_flow", { action: "resume", flowId, message: "guess blue", wait: true }, ctx1);
+    const guessBefore = await h1.callTool("enhance_flow_control", { action: "resume", flowId, message: "guess blue", wait: true }, ctx1);
     expect(guessBefore.awaitingUserReply).toBe(true);
     expect(workerCalls).toBe(1);
     await h1.emitHook("session_shutdown", {}, ctx1);
@@ -361,25 +361,25 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
     const h2 = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx2 = makeCtx(cwd, () => "wait-sess-1", [...transcript], { hasUI: true });
     await h2.commands.get("coord")!.handler("", ctx2);
-    const guessAfterRestart = await h2.callTool("enhance_flow", { action: "resume", flowId, message: "guess after restart", wait: true }, ctx2);
+    const guessAfterRestart = await h2.callTool("enhance_flow_control", { action: "resume", flowId, message: "guess after restart", wait: true }, ctx2);
     expect(guessAfterRestart.awaitingUserReply).toBe(true);
     expect(workerCalls).toBe(1);
 
     // Stale questionKey rejected!
-    const staleQ = await h2.callTool("enhance_flow", { action: "resume", flowId, questionKey: "wq:outdated", message: "red", wait: true }, ctx2);
+    const staleQ = await h2.callTool("enhance_flow_control", { action: "resume", flowId, questionKey: "wq:outdated", message: "red", wait: true }, ctx2);
     expect(staleQ.staleQuestion).toBe(true);
 
     // 3b) cancel_while_waiting consistency: cancel the waiting Flow!
-    const cancelled = await h2.callTool("enhance_flow", { action: "cancel", flowId }, ctx2);
+    const cancelled = await h2.callTool("enhance_flow_control", { action: "cancel", flowId }, ctx2);
     expect(cancelled.cancelled).toBe(true);
     expect(cancelled.status).toBe("cancelled");
 
     // Standalone steer on cancelled Flow is still rejected!
-    const steerCancelled = await h2.callTool("enhance_flow", { action: "steer", flowId, message: "late steer" }, ctx2);
+    const steerCancelled = await h2.callTool("enhance_flow_steer", { flowId, message: "late steer" }, ctx2);
     expect(String(steerCancelled.error ?? "")).toContain("cancelled");
 
     // Empty resume on waiting-cancelled Flow is BLOCKED (requiresReply, NEVER skips to completed)!
-    const emptyResume = await h2.callTool("enhance_flow", { action: "resume", flowId, wait: true }, ctx2);
+    const emptyResume = await h2.callTool("enhance_flow_control", { action: "resume", flowId, wait: true }, ctx2);
     expect(emptyResume.resumed).toBe(false);
     expect(emptyResume.awaitingUserReply === true || emptyResume.requiresReply === true).toBe(true);
     expect(workerCalls).toBe(1);
@@ -390,12 +390,12 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
       { id: "u-2", type: "message", message: { role: "user", content: "Use crimson red" } },
     ];
     const ctx2WithReply = makeCtx(cwd, () => "wait-sess-1", transcriptWithReply, { hasUI: true });
-    const emptyEvenAfterReply = await h2.callTool("enhance_flow", { action: "resume", flowId, wait: true }, ctx2WithReply);
+    const emptyEvenAfterReply = await h2.callTool("enhance_flow_control", { action: "resume", flowId, wait: true }, ctx2WithReply);
     expect(emptyEvenAfterReply.requiresReply).toBe(true);
     expect(workerCalls).toBe(1);
 
     // Genuine user reply via resume(message=...) SUCCEEDS and forwards the real answer!
-    const resumedOk = await h2.callTool("enhance_flow", { action: "resume", flowId, message: "Use crimson red", wait: true }, ctx2WithReply);
+    const resumedOk = await h2.callTool("enhance_flow_control", { action: "resume", flowId, message: "Use crimson red", wait: true }, ctx2WithReply);
     expect(resumedOk.status).toBe("completed");
     expect(seenSteers).toContain("Use crimson red");
 
@@ -597,8 +597,8 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
       const hManaged = makeHarness({ cwd, globalDir, lockPath, runner });
       const ctxM = makeCtx(cwd, () => `m-${c.mode}`, [], { hasUI: false });
       await hManaged.commands.get("coord")!.handler("", ctxM);
-      const mRes = await hManaged.callTool("enhance_flow", {
-        action: "start", roles: ["measurer"], goal: `Test ${c.mode}`, maxRepairRounds: 0, wait: true,
+      const mRes = await hManaged.callTool("enhance_flow_start", {
+        roles: ["measurer"], goal: `Test ${c.mode}`, maxRepairRounds: 0, wait: true,
       }, ctxM);
       if (c.expectPass) {
         expect(mRes.status).toBe("completed");
@@ -862,7 +862,7 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
     }), "utf8");
 
     const makeSessionProbe = (sessionId: string, sessionFile: string, parentSession?: string, hasUI = false) => {
-      let activeTools = ["read", "grep", "bash", "edit", "write", "enhance_mandate", "enhance_handoff", "enhance_flow", "enhance_job"];
+      let activeTools = ["read", "grep", "bash", "edit", "write", "enhance_mandate", "enhance_handoff", "enhance_flow_start", "enhance_flow_status", "enhance_flow_steer", "enhance_flow_control", "enhance_job"];
       const handlers = new Map<string, Array<(ev: any, ctx: any) => any>>();
       const events: any[] = [];
       const pi: any = {
@@ -873,7 +873,7 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
         registerMessageRenderer() {},
         sendMessage(msg: any) { events.push(msg); return true; },
         getActiveTools: () => [...activeTools],
-        getAllTools: () => ["read", "grep", "bash", "edit", "write", "enhance_mandate", "enhance_handoff", "enhance_flow", "enhance_job"].map((name) => ({ name })),
+        getAllTools: () => ["read", "grep", "bash", "edit", "write", "enhance_mandate", "enhance_handoff", "enhance_flow_start", "enhance_flow_status", "enhance_flow_steer", "enhance_flow_control", "enhance_job"].map((name) => ({ name })),
         async setActiveTools(next: string[]) { activeTools = [...next]; },
         getThinkingLevel: () => "medium",
         setThinkingLevel() {},
@@ -908,11 +908,11 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
       return { emit, activeTools: () => activeTools, events };
     };
 
-    // 7a) Top-level main session -> activates coordinator (has enhance_flow, hides write/edit/bash)
+    // 7a) Top-level main session -> activates coordinator (has enhance_flow_start, hides write/edit/bash)
     const pMain = makeSessionProbe("main-1", mainFile, undefined, true);
     await pMain.emit("session_start");
     const mainPrompt = await pMain.emit("before_agent_start", { systemPrompt: ["BASE"] });
-    expect(pMain.activeTools()).toContain("enhance_flow");
+    expect(pMain.activeTools()).toContain("enhance_flow_start");
     expect(pMain.activeTools()).not.toContain("write");
     expect(mainPrompt?.systemPrompt?.length).toBeGreaterThan(1);
     await pMain.emit("session_shutdown");
@@ -921,7 +921,7 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
     const pFork = makeSessionProbe("fork-1", forkFile, mainFile, true);
     await pFork.emit("session_start");
     const forkPrompt = await pFork.emit("before_agent_start", { systemPrompt: ["BASE"] });
-    expect(pFork.activeTools()).toContain("enhance_flow");
+    expect(pFork.activeTools()).toContain("enhance_flow_start");
     expect(pFork.activeTools()).not.toContain("write");
     expect(forkPrompt?.systemPrompt?.length).toBeGreaterThan(1);
     await pFork.emit("session_shutdown");

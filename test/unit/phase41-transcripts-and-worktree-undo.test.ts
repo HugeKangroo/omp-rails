@@ -81,9 +81,7 @@ describe("Phase 2a: Specialist Transcript Persistence & Default Git Worktree San
     ompEnhance(pi, { globalRolesDir: globalDir, builtinRolesDir: BUILTIN_ROLES_DIR, pluginLockPath: lockPath });
 
     try {
-      const flowTool = tools.get("enhance_flow")!;
-      const resRaw = await flowTool.execute("c-start", {
-        action: "start",
+      const resRaw = await tools.get("enhance_flow_start")!.execute("c-start", {
         roles: ["worker"],
         goal: "Update app.txt to v2",
         wait: true,
@@ -168,15 +166,14 @@ describe("Phase 2a: Specialist Transcript Persistence & Default Git Worktree San
     });
 
     try {
-      const flowTool = tools.get("enhance_flow")!;
       // Case A: Mid-stage failure -> main working tree stays 100% ORIGINAL!
-      const crashRes = JSON.parse((await flowTool.execute("c1", { action: "start", roles: ["worker"], goal: "Crash test", wait: true }, undefined, undefined, ctx)).content[0].text);
+      const crashRes = JSON.parse((await tools.get("enhance_flow_start")!.execute("c1", { roles: ["worker"], goal: "Crash test", wait: true }, undefined, undefined, ctx)).content[0].text);
       expect(crashRes.status).toBe("failed");
       expect(readFileSync(path.join(cwd, "shared.txt"), "utf8")).toBe("ORIGINAL\n");
 
       // Case B: Concurrent user edit during background run -> pauses in waiting_input, preserves user's edit AND saves preview branch!
       mode = "user_conflict";
-      const confRes = JSON.parse((await flowTool.execute("c2", { action: "start", roles: ["worker"], goal: "Conflict test", wait: true }, undefined, undefined, ctx)).content[0].text);
+      const confRes = JSON.parse((await tools.get("enhance_flow_start")!.execute("c2", { roles: ["worker"], goal: "Conflict test", wait: true }, undefined, undefined, ctx)).content[0].text);
       expect(confRes.status).toBe("waiting_input");
       expect(confRes.mergedRef).toBeTruthy();
       expect(readFileSync(path.join(cwd, "shared.txt"), "utf8")).toBe("USER_CONCURRENT_EDIT\n");

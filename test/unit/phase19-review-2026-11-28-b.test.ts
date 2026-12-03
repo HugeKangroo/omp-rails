@@ -165,9 +165,7 @@ describe("Phase 19: Onboarding, Unified pending_verification, Follow-up Verify, 
 
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
-    const startRes = JSON.parse((await flowTool.execute("start-pv", {
-      action: "start",
+    const startRes = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start-pv", {
       roles: ["dev", "reviewer"],
       goal: "Orient table asset for engine import",
       wait: true,
@@ -191,7 +189,7 @@ describe("Phase 19: Onboarding, Unified pending_verification, Follow-up Verify, 
     expect(flowStatusText).toContain("继续验这个资产");
 
     // 2c) /flow TUI panel renders warning badge "◐ 已完成（待验证）" + pending items line (NOT green "✓ 已完成")
-    const statusJson = JSON.parse((await flowTool.execute("st-pv", { action: "status" }, null, null, ctx)).content[0].text);
+    const statusJson = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-pv", {}, null, null, ctx)).content[0].text);
     const cardText = renderRoomCardLines(statusJson, 100, false).join("\n");
     expect(cardText).toContain("◐ 已完成（待验证）");
     expect(cardText).not.toContain("[✓ 已完成]");
@@ -228,8 +226,8 @@ describe("Phase 19: Onboarding, Unified pending_verification, Follow-up Verify, 
     };
 
     const h1 = makeHarness({ cwd, globalDir, lockPath, runner });
-    await h1.tools.get("enhance_flow")!.execute("s1", {
-      action: "start", roles: ["dev", "reviewer"], goal: "Build asset", wait: true,
+    await h1.tools.get("enhance_flow_start")!.execute("s1", {
+      roles: ["dev", "reviewer"], goal: "Build asset", wait: true,
     }, null, null, { cwd, hasUI: false });
 
     // Fresh second harness simulating another OMP window / restart reading SQLite checkpoint only
@@ -278,19 +276,18 @@ describe("Phase 19: Onboarding, Unified pending_verification, Follow-up Verify, 
 
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
 
     // Initial flow ends as completed (pending_verification)
-    const initRes = JSON.parse((await flowTool.execute("f1", {
-      action: "start", roles: ["dev"], goal: "Prepare 3D table", wait: true,
+    const initRes = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f1", {
+      roles: ["dev"], goal: "Prepare 3D table", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(initRes.deliveryState).toBe("pending_verification");
-    const initFlowId = JSON.parse((await flowTool.execute("st1", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const initFlowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st1", {}, null, null, ctx)).content[0].text).flowId;
 
     // 4a) Engine ready, artifact unchanged -> verifyFromFlowId runs linked verification & closes cleanly!
     phase = "followup_ok";
-    const f2Res = JSON.parse((await flowTool.execute("f2", {
-      action: "start", roles: ["reviewer"], verifyFromFlowId: initFlowId, wait: true,
+    const f2Res = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f2", {
+      roles: ["reviewer"], verifyFromFlowId: initFlowId, wait: true,
     }, null, null, ctx)).content[0].text);
     expect(f2Res.status).toBe("completed");
     expect(f2Res.deliveryState).toBeUndefined();
@@ -303,8 +300,8 @@ describe("Phase 19: Onboarding, Unified pending_verification, Follow-up Verify, 
     // 4b) Artifact modified on disk before follow-up -> verifyFromFlowId flags artifact_drift explicitly!
     writeText(path.join(cwd, "assets/table_oriented.json"), '{"upright":false,"tampered":true}\n');
     phase = "followup_drift";
-    const f3Res = JSON.parse((await flowTool.execute("f3", {
-      action: "start", roles: ["reviewer"], verifyFromFlowId: initFlowId, wait: true,
+    const f3Res = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f3", {
+      roles: ["reviewer"], verifyFromFlowId: initFlowId, wait: true,
     }, null, null, ctx)).content[0].text);
     expect(f3Res.hasArtifactDrift).toBe(true);
     expect(f3Res.artifactIntegrity[0]).toMatchObject({ path: "assets/table_oriented.json", integrity: "modified" });

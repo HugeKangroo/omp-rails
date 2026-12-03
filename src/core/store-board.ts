@@ -4,7 +4,8 @@ import type { FlowBoardEntry, FlowBoardKind, FlowLeaseMode } from "./graph-types
 import type { Mandate, PersistedFlowCheckpoint } from "./types.ts";
 import { computeSettlementKey, enqueueSettlementOutboxTx, OUTBOX_SETTLEABLE_STATUSES } from "./store-outbox.ts";
 import {
-  hasTable, inferStoreCwd, isProcessAliveWithToken, LeaseLostError, type LeaseRow, listFlowSteersQuery, type MandateRow, MAX_ARCHIVED_FLOW_RUNS,
+  computeLeaseExpiresIso, DEFAULT_LEASE_TTL_MS, hasTable, inferStoreCwd, isLeaseHolderAlive, isProcessAliveWithToken,
+  LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery, type MandateRow, MAX_ARCHIVED_FLOW_RUNS,
   mergeSteerLists, mergeSteersIntoSnapshotJson, mutateMachineStateForInterrupt, mutateSnapshotForInterrupt, ProjectBusyError, type ProjectFlowLease,
   safeParseObject, type SaveFlowCheckpointOptions, toFlowCheckpoint, toLease, toMandate,
 } from "./store-schema.ts";
@@ -68,14 +69,14 @@ export function listBoardEventsQuery(
 }
 
 export function runAcquireScopedLeaseTx(
-  db: Database, dbPath: string, targetFlowId: string, mode: FlowLeaseMode, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string,
+  db: Database, dbPath: string, targetFlowId: string, mode: FlowLeaseMode, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS,
 ): { leaseToken: string; stateVersion: number; leaseKey: string } {
   const leaseKey = leaseKeyForMode(targetFlowId, mode);
   const existing = db.query("SELECT * FROM project_leases WHERE lease_key = ?").get(leaseKey) as LeaseRow | null;
   const sameOwner = Boolean(existing && existing.flow_id === targetFlowId && (reqLeaseToken ? existing.lease_token === reqLeaseToken : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))));
   if (existing && !sameOwner) {
     const flowRow = db.query("SELECT status, cwd, snapshot_json, machine_state_json FROM flow_runs WHERE flow_id = ?").get(existing.flow_id) as { status: string; cwd: string | null; snapshot_json: string; machine_state_json: string | null } | null;
-    const holderActive = !(flowRow && flowRow.status !== "running") && (existing.owner_pid === pid || isProcessAliveWithToken(existing.owner_pid, existing.owner_start_token));
+    const holderActive = !(flowRow && flowRow.status !== "running") && isLeaseHolderAlive(existing, pid);
     if (holderActive) throw new ProjectBusyError({ cwd: inferStoreCwd(dbPath, flowRow?.cwd), activeFlowId: existing.flow_id, ownerPid: existing.owner_pid });
     if (flowRow && flowRow.status === "running") {
       db.query("UPDATE flow_runs SET status = 'interrupted', owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, state_version = COALESCE(state_version, 0) + 1, snapshot_json = ?, machine_state_json = ?, updated_at = ? WHERE flow_id = ?")
@@ -85,8 +86,9 @@ export function runAcquireScopedLeaseTx(
   const effectiveLeaseToken = sameOwner ? (reqLeaseToken?.trim() || existing!.lease_token || randomUUID()) : (reqLeaseToken?.trim() || randomUUID());
   const targetRow = db.query("SELECT state_version FROM flow_runs WHERE flow_id = ?").get(targetFlowId) as { state_version: number | null } | null;
   const nextVersion = Number(targetRow?.state_version ?? 0) + 1;
-  db.query("INSERT OR REPLACE INTO project_leases (lease_key, flow_id, owner_pid, owner_start_token, lease_token, acquired_at) VALUES (?, ?, ?, ?, ?, ?)")
-    .run(leaseKey, targetFlowId, pid, token ?? null, effectiveLeaseToken, ts);
+  const expIso = computeLeaseExpiresIso(ts, ttlMs);
+  db.query("INSERT OR REPLACE INTO project_leases (lease_key, flow_id, owner_pid, owner_start_token, lease_token, acquired_at, heartbeat_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    .run(leaseKey, targetFlowId, pid, token ?? null, effectiveLeaseToken, ts, ts, expIso);
   if (targetRow) db.query("UPDATE flow_runs SET lease_token = ?, lease_mode = ?, owner_pid = ?, owner_start_token = ?, state_version = ?, updated_at = ? WHERE flow_id = ?").run(effectiveLeaseToken, mode, pid, token ?? null, nextVersion, ts, targetFlowId);
   return { leaseToken: effectiveLeaseToken, stateVersion: nextVersion, leaseKey };
 }
@@ -172,7 +174,8 @@ export function listOpenActionableCheckpointsQuery(db: Database): PersistedFlowC
   if (!hasTable(db, "flow_runs")) return [];
   const obClause = hasTable(db, "flow_settlement_outbox") ? " OR EXISTS (SELECT 1 FROM flow_settlement_outbox o WHERE o.flow_id = flow_runs.flow_id AND o.status != 'delivered')" : "";
   const rows = db.query(`SELECT * FROM flow_runs WHERE status IN ('running', 'waiting_input', 'interrupted') OR (status = 'completed' AND (has_pending_verification = 1 OR (has_pending_verification IS NULL AND snapshot_json LIKE '%"verificationScope"%'))) OR (settled_event_key IS NOT NULL AND (delivered_event_key IS NULL OR delivered_event_key != settled_event_key))${obClause} ORDER BY updated_at DESC, rowid DESC`).all() as Array<Record<string, unknown>>;
-  return rows.map((r) => toFlowCheckpoint(r, listFlowSteersQuery(db, String(r.flow_id))));
+  const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
+  return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
 }
 export function runEvictArchivedFlowsTx(db: Database, keepFlowId: string, maxArchived: number): void {
   const obGuard = hasTable(db, "flow_settlement_outbox") ? " AND NOT EXISTS (SELECT 1 FROM flow_settlement_outbox o WHERE o.flow_id = flow_runs.flow_id AND o.status != 'delivered')" : "";
@@ -191,7 +194,7 @@ export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoin
   const callerToken = options?.expectedLeaseToken !== undefined ? options.expectedLeaseToken : (cp.leaseToken ?? null);
   const activeLease = findFlowLeaseRow(db, cp.flowId);
   const existingRow = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(cp.flowId) as Record<string, unknown> | null;
-  const leaseLive = Boolean(activeLease && (activeLease.owner_pid === process.pid || isProcessAliveWithToken(activeLease.owner_pid, activeLease.owner_start_token)));
+  const leaseLive = Boolean(activeLease && isLeaseHolderAlive(activeLease));
   const refuse = (actualTok: string | null, actualPid: number | null, msg?: string): PersistedFlowCheckpoint | null => {
     if (strict) throw new LeaseLostError({ flowId: cp.flowId, expectedLeaseToken: callerToken, actualLeaseToken: actualTok, actualOwnerPid: actualPid, ...(msg ? { message: msg } : {}) });
     return existingRow ? toFlowCheckpoint(existingRow, listFlowSteersQuery(db, cp.flowId)) : null;
@@ -221,7 +224,14 @@ export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoin
     db.query("INSERT OR IGNORE INTO flow_steers (steer_id, flow_id, text, target_role, source, evidence_ref, created_at, consumed_at, consumed_by_stage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(sid, cp.flowId, s.text, s.targetRole ?? null, s.source ?? null, s.evidenceRef ?? null, s.createdAt, s.consumedAt ?? null, s.consumedByStage ?? null);
   }
   if (cp.status === "completed" && cp.verifiedSourceFlowId) markSourceFlowPendingClosedTx(db, cp.verifiedSourceFlowId);
-  if (cp.status === "running") db.query("UPDATE flow_runs SET cancelled_from_status = NULL WHERE flow_id = ?").run(cp.flowId);
+  if (cp.status === "running") {
+    db.query("UPDATE flow_runs SET cancelled_from_status = NULL WHERE flow_id = ?").run(cp.flowId);
+    if (activeLease && activeLease.flow_id === cp.flowId && savedLeaseTok === activeLease.lease_token) {
+      const wallNow = new Date().toISOString();
+      db.query("UPDATE project_leases SET heartbeat_at = ?, expires_at = ? WHERE flow_id = ? AND lease_token IS ?")
+        .run(wallNow, computeLeaseExpiresIso(wallNow), cp.flowId, savedLeaseTok);
+    }
+  }
   const ob = options?.settlementOutbox;
   if (ob && ob.settlementKey) {
     enqueueSettlementOutboxTx(db, {

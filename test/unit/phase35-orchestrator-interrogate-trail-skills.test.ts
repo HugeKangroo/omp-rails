@@ -377,7 +377,7 @@ describe("Phase 35: Dual-Model Orchestrator, Empirical Interrogate, Decision Tra
           params: { preset: "interrogate", workers: [{ role: "dev", brief: "edit" }] },
           goal: "Bad mix", cwd, rolesMap: roles, defaultMaxRepairRounds: 2,
         }),
-      ).toThrow(/Conflicting enhance_flow start parameters/);
+      ).toThrow(/Conflicting enhance_flow_start parameters/);
     } finally {
       store.close();
       rmSync(cwd, { recursive: true, force: true });

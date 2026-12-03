@@ -1,5 +1,8 @@
 import { recordDiagnostic } from "../core/diagnostics.ts";
-import { captureProcessStartToken, isProcessAliveWithToken, LeaseLostError, type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed } from "../core/store.ts";
+import {
+  captureProcessStartToken, DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, isProcessAliveWithToken,
+  LeaseLostError, type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed,
+} from "../core/store.ts";
 import type { FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult, FlowStageTrace, FlowUserSteer, RoleSpec, RoomEntry, VerificationCheckItem } from "../core/types.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
 import {
@@ -27,7 +30,9 @@ export class FlowRoomManager {
   private activeStageId: string | null = null; private entries: RoomEntry[] = []; private stages: FlowStageTrace[] = [];
   private controlStack: Array<{ stageId: string; controls: ActiveStageControls }> = []; private flowAbortController: AbortController | null = null;
   private leaseToken: string | null = null; private stateVersion = 0; private originSessionId: string | null = null; private activeStageMandateRev = 0;
-  private steerPollTimer: ReturnType<typeof setInterval> | null = null; private drainingSteers = false;
+  private steerPollTimer: ReturnType<typeof setInterval> | null = null;
+  private leaseHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private drainingSteers = false;
   private cancelled = false; private pauseRequestedReason: string | null = null; private disposed = false; private seq = 0; private cwd: string | undefined;
   private readonly selfStartToken = captureProcessStartToken(process.pid); private readonly listeners = new Set<() => void>();
 
@@ -82,8 +87,19 @@ export class FlowRoomManager {
     if (!this.store || this.store.isClosed() || this.status !== "running") return;
     this.steerPollTimer = setInterval(() => { if (this.status !== "running") { this.stopSteerPoll(); return; } void this.drainPendingSteersInternal({ phase: "mid_stage" }); }, 150);
     this.steerPollTimer.unref?.();
+    this.leaseHeartbeatTimer = setInterval(() => {
+      if (this.status !== "running" || !this.flowId || !this.leaseToken || !this.store || this.store.isClosed()) {
+        this.stopSteerPoll();
+        return;
+      }
+      try { this.store.renewFlowLease(this.flowId, this.leaseToken, DEFAULT_LEASE_TTL_MS); } catch {}
+    }, DEFAULT_LEASE_HEARTBEAT_MS);
+    this.leaseHeartbeatTimer.unref?.();
   }
-  private stopSteerPoll(): void { if (this.steerPollTimer !== null) { clearInterval(this.steerPollTimer); this.steerPollTimer = null; } }
+  private stopSteerPoll(): void {
+    if (this.steerPollTimer !== null) { clearInterval(this.steerPollTimer); this.steerPollTimer = null; }
+    if (this.leaseHeartbeatTimer !== null) { clearInterval(this.leaseHeartbeatTimer); this.leaseHeartbeatTimer = null; }
+  }
 
   private persist(opts?: { allowUnfencedRecovery?: boolean; throwOnError?: boolean; settlementOutbox?: SettlementOutboxSeed }): void {
     if (this.disposed || !this.store || this.store.isClosed() || !this.flowId || !this.mandateId) return;

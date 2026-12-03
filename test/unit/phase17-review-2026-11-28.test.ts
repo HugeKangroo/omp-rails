@@ -167,59 +167,58 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
     };
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
 
     // 1a) Options ["是", "否"] WITHOUT optionActions: answering "否" MUST cancel and write NO side-effect!
-    const s1 = JSON.parse((await flowTool.execute("s1", {
-      action: "start", goal: "Yes/No default approval", wait: true,
+    const s1 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("s1", {
+      goal: "Yes/No default approval", wait: true,
       nodes: [
         { id: "approve", kind: "human", dependsOn: [], human: { prompt: "是否批准执行？", options: ["是", "否"], allowFreeText: false } },
         { id: "exec", kind: "role", role: "dev", dependsOn: ["approve"] },
       ],
     }, null, null, ctx)).content[0].text);
     expect(s1.status).toBe("waiting_input");
-    const flow1 = JSON.parse((await flowTool.execute("st1", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flow1 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st1", {}, null, null, ctx)).content[0].text).flowId;
 
-    const noRes = JSON.parse((await flowTool.execute("r1", {
+    const noRes = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId: flow1, nodeId: "approve", message: "否", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(noRes.status).toBe("cancelled");
     expect(existsSync(path.join(cwd, "side-effect.txt"))).toBe(false);
 
     // 1b) Open-ended approval: "不能执行，预算没批。" MUST stay waiting_input with ZERO side effects; explicit "批准执行" proceeds!
-    const s2 = JSON.parse((await flowTool.execute("s2", {
-      action: "start", goal: "Open approval test", wait: true,
+    const s2 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("s2", {
+      goal: "Open approval test", wait: true,
       nodes: [
         { id: "approve", kind: "human", dependsOn: [], human: { prompt: "是否批准上线发布？", mode: "approval" } },
         { id: "exec", kind: "role", role: "dev", dependsOn: ["approve"] },
       ],
     }, null, null, ctx)).content[0].text);
     expect(s2.status).toBe("waiting_input");
-    const flow2 = JSON.parse((await flowTool.execute("st2", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flow2 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st2", {}, null, null, ctx)).content[0].text).flowId;
 
-    const denied = JSON.parse((await flowTool.execute("r2-deny", {
+    const denied = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r2-deny", {
       action: "resume", flowId: flow2, nodeId: "approve", message: "不能执行，预算没批。", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(denied).toMatchObject({ resumed: false, held: true, decision: "hold", status: "waiting_input" });
     expect(existsSync(path.join(cwd, "side-effect.txt"))).toBe(false);
 
     // Ambiguous neutral remark also stays paused (fail-closed)
-    const neutral = JSON.parse((await flowTool.execute("r2-neutral", {
+    const neutral = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r2-neutral", {
       action: "resume", flowId: flow2, nodeId: "approve", message: "我先同步下财务同事", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(neutral).toMatchObject({ resumed: false, held: true, status: "waiting_input" });
     expect(existsSync(path.join(cwd, "side-effect.txt"))).toBe(false);
 
     // Explicit approval executes downstream once
-    const approved = JSON.parse((await flowTool.execute("r2-ok", {
+    const approved = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r2-ok", {
       action: "resume", flowId: flow2, nodeId: "approve", message: "预算已批，批准执行", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(approved.status).toBe("completed");
     expect(existsSync(path.join(cwd, "side-effect.txt"))).toBe(true);
 
     // 1c) Ambiguous approval options without optionActions rejected at graph validation time
-    const ambig = await flowTool.execute("s3-ambig", {
-      action: "start", goal: "Ambiguous options", wait: true,
+    const ambig = await h.tools.get("enhance_flow_start")!.execute("s3-ambig", {
+      goal: "Ambiguous options", wait: true,
       nodes: [
         { id: "approve", kind: "human", dependsOn: [], human: { prompt: "是否批准发布？", options: ["同意", "先观察两小时"] } },
       ],
@@ -228,16 +227,16 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
     expect(String(ambig.content[0].text)).toContain("optionActions");
 
     // 1d) Positive control: mode="input" still accepts negation constraints ("不要优化均值，以 P99 延迟为准")
-    const s4 = JSON.parse((await flowTool.execute("s4-input", {
-      action: "start", goal: "Input constraint", wait: true,
+    const s4 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("s4-input", {
+      goal: "Input constraint", wait: true,
       nodes: [
         { id: "metric", kind: "human", dependsOn: [], human: { prompt: "请明确优化指标与延迟约束", mode: "input" } },
         { id: "work", kind: "role", role: "planner", dependsOn: ["metric"] },
       ],
     }, null, null, ctx)).content[0].text);
     expect(s4.status).toBe("waiting_input");
-    const flow4 = JSON.parse((await flowTool.execute("st4", { action: "status" }, null, null, ctx)).content[0].text).flowId;
-    const inputRes = JSON.parse((await flowTool.execute("r4-ok", {
+    const flow4 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st4", {}, null, null, ctx)).content[0].text).flowId;
+    const inputRes = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r4-ok", {
       action: "resume", flowId: flow4, nodeId: "metric", message: "不要优化均值，以 P99 延迟为准", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(inputRes.status).toBe("completed");
@@ -266,8 +265,8 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
       };
 
       const h = makeHarness({ cwd, globalDir, lockPath, runner });
-      const res = JSON.parse((await h.tools.get("enhance_flow")!.execute(`start-${order}`, {
-        action: "start", goal: `Dual independent apply (${order})`, wait: true,
+      const res = JSON.parse((await h.tools.get("enhance_flow_start")!.execute(`start-${order}`, {
+        goal: `Dual independent apply (${order})`, wait: true,
         nodes: [
           { id: "left", kind: "role", role: "dev", workspace: "worktree", writableScope: ["left.txt"], dependsOn: [] },
           { id: "right", kind: "role", role: "dev", workspace: "worktree", writableScope: ["right.txt"], dependsOn: [] },
@@ -307,8 +306,8 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
         ? { id: "check", kind: "gate", dependsOn: ["preview"], gate: { command: `test -f product.txt && grep -q "artifact-${mode}" product.txt` } }
         : { id: "check", kind: "role", role: "dev", dependsOn: ["preview"], brief: "Inspect product.txt and keep as-is if valid" };
 
-      const res = JSON.parse((await h.tools.get("enhance_flow")!.execute(`start-${mode}`, {
-        action: "start", goal: `Preview then zero-delta apply (${mode})`, wait: true,
+      const res = JSON.parse((await h.tools.get("enhance_flow_start")!.execute(`start-${mode}`, {
+        goal: `Preview then zero-delta apply (${mode})`, wait: true,
         nodes: [
           { id: "build", kind: "role", role: "dev", workspace: "worktree", dependsOn: [] },
           { id: "preview", kind: "merge", dependsOn: ["build"], merge: { sourceNodeIds: ["build"], landingMode: "branch_preview" } },
@@ -428,8 +427,8 @@ workflow:
         },
       };
       const h = makeHarness({ cwd, globalDir, lockPath, runner });
-      return JSON.parse((await h.tools.get("enhance_flow")!.execute("start", {
-        action: "start", goal: "Verify workflow + outer checks", wait: true, maxRepairRounds: 0,
+      return JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start", {
+        goal: "Verify workflow + outer checks", wait: true, maxRepairRounds: 0,
         nodes: [{
           id: "qa-step", kind: "role", role: "wf-qa", dependsOn: [],
           requiredChecks: ["bun test test/engine.test.ts"],
@@ -481,23 +480,23 @@ workflow:
 
     const h1 = makeHarness({ cwd, globalDir, lockPath, runner: runner1 });
     const ctx = { cwd, hasUI: false };
-    const flowPromise = h1.tools.get("enhance_flow")!.execute("s", {
-      action: "start", goal: "Plan then review", wait: true,
+    const flowPromise = h1.tools.get("enhance_flow_start")!.execute("s", {
+      goal: "Plan then review", wait: true,
       nodes: [{ id: "plan", kind: "role", role: "planner", dependsOn: [] }],
     }, null, null, ctx);
 
     await planStartedReady;
-    const flowId = JSON.parse((await h1.tools.get("enhance_flow")!.execute("st0", { action: "status" }, null, null, ctx)).content[0].text).flowId as string;
+    const flowId = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("st0", {}, null, null, ctx)).content[0].text).flowId as string;
 
     // Live-patch review B depending on plan A while A is still running without a handoff
-    const patched = JSON.parse((await h1.tools.get("enhance_flow")!.execute("p", {
+    const patched = JSON.parse((await h1.tools.get("enhance_flow_control")!.execute("p", {
       action: "patch", flowId,
       patch: { addNodes: [{ id: "review", kind: "role", role: "reviewer", dependsOn: ["plan"] }] },
     }, null, null, ctx)).content[0].text);
     expect(patched.patched).toBe(true);
 
     // Cancel Flow before A finishes
-    await h1.tools.get("enhance_flow")!.execute("c", { action: "cancel", flowId }, null, null, ctx);
+    await h1.tools.get("enhance_flow_control")!.execute("c", { action: "cancel", flowId }, null, null, ctx);
     const cancelledRes = JSON.parse((await flowPromise).content[0].text);
     expect(cancelledRes.status).toBe("cancelled");
     await h1.emit("session_shutdown", {}, ctx);
@@ -526,7 +525,7 @@ workflow:
       },
     };
     const h2 = makeHarness({ cwd, globalDir, lockPath, runner: runner2 });
-    const resumed = JSON.parse((await h2.tools.get("enhance_flow")!.execute("res", {
+    const resumed = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("res", {
       action: "resume", flowId, wait: true,
     }, null, null, ctx)).content[0].text);
     expect(resumed.status).toBe("completed");
@@ -615,41 +614,40 @@ workflow:
     };
     const h1 = makeHarness({ cwd: projA, globalDir, lockPath, runner });
     const ctx1 = { cwd: projA, hasUI: false };
-    const flow1 = h1.tools.get("enhance_flow")!;
 
-    await flow1.execute("sa", {
-      action: "start", cwd: projA, goal: "Wait A", wait: true,
+    await h1.tools.get("enhance_flow_start")!.execute("sa", {
+      cwd: projA, goal: "Wait A", wait: true,
       nodes: [
         { id: "ask", kind: "human", dependsOn: [], human: { prompt: "是否批准 A？" } },
         { id: "go", kind: "role", role: "planner", dependsOn: ["ask"] },
       ],
     }, null, null, ctx1);
-    const flowIdA = JSON.parse((await flow1.execute("sta", { action: "status", cwd: projA }, null, null, ctx1)).content[0].text).flowId;
+    const flowIdA = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("sta", { cwd: projA }, null, null, ctx1)).content[0].text).flowId;
 
-    await flow1.execute("sb", {
-      action: "start", cwd: projB, goal: "Wait B", wait: true,
+    await h1.tools.get("enhance_flow_start")!.execute("sb", {
+      cwd: projB, goal: "Wait B", wait: true,
       nodes: [
         { id: "ask", kind: "human", dependsOn: [], human: { prompt: "是否批准 B？" } },
         { id: "go", kind: "role", role: "planner", dependsOn: ["ask"] },
       ],
     }, null, null, ctx1);
-    const flowIdB = JSON.parse((await flow1.execute("stb", { action: "status", cwd: projB }, null, null, ctx1)).content[0].text).flowId;
+    const flowIdB = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("stb", { cwd: projB }, null, null, ctx1)).content[0].text).flowId;
 
     // Window 2 completes Flow A directly!
     const h2 = makeHarness({ cwd: projA, globalDir, lockPath, runner });
-    const doneA = JSON.parse((await h2.tools.get("enhance_flow")!.execute("w2-res", {
+    const doneA = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("w2-res", {
       action: "resume", cwd: projA, flowId: flowIdA, nodeId: "ask", message: "同意", wait: true,
     }, null, null, { cwd: projA, hasUI: false })).content[0].text);
     expect(doneA.status).toBe("completed");
 
     // Back in Window 1 (whose in-memory snapshot for projA was stale waiting_input):
     // Omitting flowId/cwd MUST NOT show completed A as waiting — it cleanly resumes ONLY B!
-    const resB = JSON.parse((await flow1.execute("w1-res-b", {
+    const resB = JSON.parse((await h1.tools.get("enhance_flow_control")!.execute("w1-res-b", {
       action: "resume", message: "同意", wait: true,
     }, null, null, ctx1)).content[0].text);
     expect(resB.ambiguous).toBeUndefined();
     expect(resB.status).toBe("completed");
-    const stB = JSON.parse((await flow1.execute("stb2", { action: "status", cwd: projB, flowId: flowIdB }, null, null, ctx1)).content[0].text);
+    const stB = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("stb2", { cwd: projB, flowId: flowIdB }, null, null, ctx1)).content[0].text);
     expect(stB.status).toBe("completed");
   });
 
@@ -677,12 +675,12 @@ workflow:
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
 
-    const flowPromise = h.tools.get("enhance_flow")!.execute("s", {
-      action: "start", goal: "Durable patch test", wait: true,
+    const flowPromise = h.tools.get("enhance_flow_start")!.execute("s", {
+      goal: "Durable patch test", wait: true,
       nodes: [{ id: "work", kind: "role", role: "planner", dependsOn: [] }],
     }, null, null, ctx);
     await nodeRunningReady;
-    const flowId = JSON.parse((await h.tools.get("enhance_flow")!.execute("st0", { action: "status" }, null, null, ctx)).content[0].text).flowId as string;
+    const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st0", {}, null, null, ctx)).content[0].text).flowId as string;
 
     // Inject transient SQLite write failure ONLY when saving a checkpoint containing 'added-rev'
     const dbPath = path.join(cwd, ".omp-enhance", "state.sqlite");
@@ -696,7 +694,7 @@ workflow:
       END;
     `);
 
-    const failedPatch = await h.tools.get("enhance_flow")!.execute("p-fail", {
+    const failedPatch = await h.tools.get("enhance_flow_control")!.execute("p-fail", {
       action: "patch", flowId,
       patch: { addNodes: [{ id: "added-rev", kind: "role", role: "reviewer", dependsOn: ["work"] }] },
     }, null, null, ctx);
@@ -712,7 +710,7 @@ workflow:
 
     // Clear fault and retry patch -> MUST persist BEFORE returning patched:true
     faultDb.exec("DROP TRIGGER fail_added_rev_patch;");
-    const okPatch = JSON.parse((await h.tools.get("enhance_flow")!.execute("p-ok", {
+    const okPatch = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("p-ok", {
       action: "patch", flowId,
       patch: { addNodes: [{ id: "added-rev", kind: "role", role: "reviewer", dependsOn: ["work"] }] },
     }, null, null, ctx)).content[0].text);
@@ -770,8 +768,8 @@ exit:
     const h1 = makeHarness({ cwd, globalDir, lockPath, runner: runner1 });
     const ctx = { cwd, hasUI: false, isProjectTrusted: true };
 
-    const flowPromise = h1.tools.get("enhance_flow")!.execute("s", {
-      action: "start", goal: "Deleted role policy test", wait: true,
+    const flowPromise = h1.tools.get("enhance_flow_start")!.execute("s", {
+      goal: "Deleted role policy test", wait: true,
       nodes: [
         { id: "step1", kind: "role", role: "planner", dependsOn: [] },
         { id: "ask", kind: "human", dependsOn: ["step1"], human: { prompt: "是否继续执行已引用角色？" } },
@@ -779,14 +777,14 @@ exit:
       ],
     }, null, null, ctx);
     await isRunning;
-    const flowId = JSON.parse((await h1.tools.get("enhance_flow")!.execute("st0", { action: "status" }, null, null, ctx)).content[0].text).flowId as string;
+    const flowId = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("st0", {}, null, null, ctx)).content[0].text).flowId as string;
 
     // Delete BOTH custom roles from disk mid-Flow
     rmSync(unusedPath, { force: true });
     rmSync(usedPath, { force: true });
 
     // Attempting to patch in deleted unreferenced role MUST be rejected!
-    const badPatch = await h1.tools.get("enhance_flow")!.execute("p-bad", {
+    const badPatch = await h1.tools.get("enhance_flow_control")!.execute("p-bad", {
       action: "patch", flowId,
       patch: { addNodes: [{ id: "bad", kind: "role", role: "temp-unused", dependsOn: ["step1"] }] },
     }, null, null, ctx);
@@ -810,7 +808,7 @@ exit:
         },
       },
     });
-    const blockedResume = await h2.tools.get("enhance_flow")!.execute("res-blocked", {
+    const blockedResume = await h2.tools.get("enhance_flow_control")!.execute("res-blocked", {
       action: "resume", flowId, nodeId: "ask", message: "同意", wait: true,
     }, null, null, ctx);
     expect(blockedResume.isError).toBe(true);
@@ -818,7 +816,7 @@ exit:
 
     // Restore temp-used on disk (even edited to v2!) -> resume succeeds using its frozen v1 snapshot!
     writeText(usedPath, mkRoleYaml("temp-used", "v2-edited-stance"));
-    const resumed = JSON.parse((await h2.tools.get("enhance_flow")!.execute("res-ok", {
+    const resumed = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("res-ok", {
       action: "resume", flowId, nodeId: "ask", message: "同意", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(resumed.status).toBe("completed");
@@ -896,17 +894,16 @@ exit:
     };
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
 
-    const s = JSON.parse((await flowTool.execute("s-cond", {
-      action: "start", goal: "Release approval", wait: true,
+    const s = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("s-cond", {
+      goal: "Release approval", wait: true,
       nodes: [
         { id: "approve", kind: "human", dependsOn: [], human: { prompt: "是否批准本次发布？", mode: "approval" } },
         { id: "publish", kind: "role", role: "dev", dependsOn: ["approve"] },
       ],
     }, null, null, ctx)).content[0].text);
     expect(s.status).toBe("waiting_input");
-    const flowId = JSON.parse((await flowTool.execute("st-cond", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-cond", {}, null, null, ctx)).content[0].text).flowId;
 
     const heldReplies = [
       "方案可以，但这周别发",
@@ -915,7 +912,7 @@ exit:
       "Looks good, but not this week",
     ];
     for (const [idx, msg] of heldReplies.entries()) {
-      const res = JSON.parse((await flowTool.execute(`hold-${idx}`, {
+      const res = JSON.parse((await h.tools.get("enhance_flow_control")!.execute(`hold-${idx}`, {
         action: "resume", flowId, nodeId: "approve", message: msg, wait: true,
       }, null, null, ctx)).content[0].text);
       expect(res).toMatchObject({ resumed: false, held: true, decision: "hold", status: "waiting_input" });
@@ -923,7 +920,7 @@ exit:
     }
 
     // Unconditional explicit approval proceeds and writes marker
-    const ok = JSON.parse((await flowTool.execute("ok-go", {
+    const ok = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("ok-go", {
       action: "resume", flowId, nodeId: "approve", message: "同意", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(ok.status).toBe("completed");
@@ -951,10 +948,9 @@ exit:
     };
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
 
-    const startJson = JSON.parse((await flowTool.execute("s-pv", {
-      action: "start", roles: ["dev"], goal: "Orient table for engine import",
+    const startJson = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("s-pv", {
+      roles: ["dev"], goal: "Orient table for engine import",
       acceptance: ["必须在目标引擎以默认变换重导成功"], wait: true,
     }, null, null, ctx)).content[0].text);
 
@@ -966,7 +962,7 @@ exit:
       "Target engine binary missing in sandbox",
     ]);
 
-    const statusJson = JSON.parse((await flowTool.execute("st-pv", { action: "status" }, null, null, ctx)).content[0].text);
+    const statusJson = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-pv", {}, null, null, ctx)).content[0].text);
     expect(statusJson.deliveryState).toBe("pending_verification");
     expect(statusJson.verificationIncomplete).toBe(true);
 

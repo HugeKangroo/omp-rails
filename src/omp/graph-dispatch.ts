@@ -102,7 +102,7 @@ const hasNonEmptyParam = (v: unknown): boolean =>
 function assertNoIgnoredDispatchFields(params: Record<string, unknown>, modeLabel: string, forbidden: readonly string[], hint: string): void {
   const present = forbidden.filter((k) => hasNonEmptyParam(params[k]));
   if (present.length > 0) {
-    throw new Error(`Conflicting enhance_flow start parameters: ${modeLabel} ignores [${present.join(", ")}]. ${hint}`);
+    throw new Error(`Conflicting enhance_flow_start parameters: ${modeLabel} ignores [${present.join(", ")}]. ${hint}`);
   }
 }
 
@@ -197,7 +197,7 @@ export function buildAndValidateStartGraph(input: {
       'Use explicit "nodes" with per-node brief/dependsOn, or set preset="contract_parallel_verify" / "fan_out_join" / "experiment_loop" / "interrogate" so task briefs are not silently dropped.',
     );
     const roleIds = asStrArr(params.roles);
-    if (!roleIds) throw new Error("enhance_flow start requires a non-empty roles array or nodes graph.");
+    if (!roleIds) throw new Error("enhance_flow_start requires a non-empty roles array or nodes graph.");
     const roleSpecs = roleIds.map((id) => {
       const r = rolesMap.get(id);
       if (id === "supervisor" || (r && isInternalRole(r))) throw new Error(`Role "${id}" is an internal monitor and cannot run as a Flow stage.`);
@@ -272,7 +272,7 @@ export function buildCompiledDispatchSummary(spec: FlowGraphSpec, validation: Gr
 
 export function parsePatchObject(rawPatch: unknown): FlowGraphPatch {
   if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) {
-    throw new Error("enhance_flow patch requires a patch object with addNodes, skipNodeIds, or rewireDeps.");
+    throw new Error("enhance_flow_control patch requires a patch object with addNodes, skipNodeIds, or rewireDeps.");
   }
   const r = rawPatch as Record<string, unknown>;
   return {

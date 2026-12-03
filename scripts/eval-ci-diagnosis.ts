@@ -414,7 +414,7 @@ const DEFAULT_NON_ANSWER_PATTERNS: readonly RegExp[] = [
 const BLIND_REVIEW_LEAK_PATTERNS: readonly RegExp[] = [
   /\[(?:planner|reviewer|dev|qa|algo|vision|coordinator)\s+handoff\]/i,
   /\b(?:vanilla-omp|single-planner|coord-planner-reviewer|coord-autonomous)\b/i,
-  /\benhance_(?:flow|handoff|mandate|job)\b/i,
+  /\benhance_(?:flow(?:_[a-z]+)?|handoff|mandate|job)\b/i,
 ];
 
 export function sanitizeBlindReviewText(text: string): { sanitized: string; leaksRedacted: string[] } {
@@ -853,8 +853,8 @@ async function runLiveArmTrial(options: {
     const promptMsg = options.arm === "vanilla-omp"
       ? diagnosisPrompt
       : options.arm === "coord-autonomous"
-        ? `无需询问确认，我已授权立即执行（严格只读，严禁修改工作区文件）。作为纯总控专员，请自主决策最合适的只读专员编排策略（如单专员 ["planner"]、双专员 ["planner","reviewer"] 或定制只读节点图与简报）并通过 enhance_flow(action="start", ..., wait=true) 派发执行，完成后直接将核实后的完整结论与精确行号汇报给我：\n\n${diagnosisPrompt}`
-        : `无需询问确认，我已授权立即执行：请直接调用 enhance_flow(action="start", roles=${rolesChain}, goal=${JSON.stringify(diagnosisPrompt)}, wait=true)，完成后将专员核实的根因/证据不足结论、精确文件行号引用与下一步复验/取证动作完整汇报给我。`;
+        ? `无需询问确认，我已授权立即执行（严格只读，严禁修改工作区文件）。作为纯总控专员，请自主决策最合适的只读专员编排策略（如单专员 ["planner"]、双专员 ["planner","reviewer"] 或定制只读节点图与简报）并通过 enhance_flow_start(..., wait=true) 派发执行，完成后直接将核实后的完整结论与精确行号汇报给我：\n\n${diagnosisPrompt}`
+        : `无需询问确认，我已授权立即执行：请直接调用 enhance_flow_start(roles=${rolesChain}, goal=${JSON.stringify(diagnosisPrompt)}, wait=true)，完成后将专员核实的根因/证据不足结论、精确文件行号引用与下一步复验/取证动作完整汇报给我。`;
 
     const beforeEnds = agentEnds;
     proc.stdin.write(`${JSON.stringify({ id: "diag", type: "prompt", message: promptMsg })}\n`);
@@ -863,7 +863,7 @@ async function runLiveArmTrial(options: {
 
     if (ok && isFixedChainArm && countRecordedHandoffs() === 0 && proc.exitCode === null) {
       const retryEnds = agentEnds;
-      const confirmMsg = `好，确认立即执行！请现在直接调用 enhance_flow(action="start", roles=${rolesChain}, goal=${JSON.stringify(diagnosisPrompt)}, wait=true) 并将核实后的完整结论与精确行号汇报给我。`;
+      const confirmMsg = `好，确认立即执行！请现在直接调用 enhance_flow_start(roles=${rolesChain}, goal=${JSON.stringify(diagnosisPrompt)}, wait=true) 并将核实后的完整结论与精确行号汇报给我。`;
       proc.stdin.write(`${JSON.stringify({ id: "diag2", type: "prompt", message: confirmMsg })}\n`);
       await proc.stdin.flush();
       ok = await waitUntil(() => agentEnds > retryEnds, 240_000);

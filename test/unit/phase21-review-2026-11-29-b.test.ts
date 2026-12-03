@@ -145,11 +145,11 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
 
     const h1 = makeHarness({ cwd, globalDir, lockPath, runner: runner1 });
     const ctx = { cwd, hasUI: false };
-    const flowAOut = JSON.parse((await h1.tools.get("enhance_flow")!.execute("sA", {
-      action: "start", roles: ["dev"], goal: "Build table v1", wait: true,
+    const flowAOut = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("sA", {
+      roles: ["dev"], goal: "Build table v1", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(flowAOut.deliveryState).toBe("pending_verification");
-    const flowAId = JSON.parse((await h1.tools.get("enhance_flow")!.execute("stA", { action: "status" }, null, null, ctx)).content[0].text).flowId as string;
+    const flowAId = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("stA", {}, null, null, ctx)).content[0].text).flowId as string;
 
     // Between sessions: main artifact is updated on disk from v1 -> v2!
     writeText(path.join(cwd, "assets/table.json"), v2Content);
@@ -177,8 +177,8 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
     };
 
     const h2 = makeHarness({ cwd, globalDir, lockPath, runner: runner2 });
-    const flowBOut = JSON.parse((await h2.tools.get("enhance_flow")!.execute("sB", {
-      action: "start", roles: ["reviewer"], verifyFromFlowId: flowAId, wait: true,
+    const flowBOut = JSON.parse((await h2.tools.get("enhance_flow_start")!.execute("sB", {
+      roles: ["reviewer"], verifyFromFlowId: flowAId, wait: true,
     }, null, null, ctx)).content[0].text);
 
     // Mandate acceptance MUST already mention the reopened engine_import stale check on v2!
@@ -197,7 +197,7 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
     const statusText = h2.messages.at(-1)?.content ?? "";
     expect(statusText).toContain("engine_import");
     expect(statusText).not.toContain("待验证: unit_scale");
-    const flowBId = JSON.parse((await h2.tools.get("enhance_flow")!.execute("stB", { action: "status" }, null, null, ctx)).content[0].text).flowId as string;
+    const flowBId = JSON.parse((await h2.tools.get("enhance_flow_status")!.execute("stB", {}, null, null, ctx)).content[0].text).flowId as string;
 
     const store = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
     try {
@@ -232,8 +232,8 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
       },
     };
     const h3 = makeHarness({ cwd, globalDir, lockPath, runner: runner3 });
-    const flowCOut = JSON.parse((await h3.tools.get("enhance_flow")!.execute("sC", {
-      action: "start", roles: ["reviewer"], verifyFromFlowId: flowBId, wait: true,
+    const flowCOut = JSON.parse((await h3.tools.get("enhance_flow_start")!.execute("sC", {
+      roles: ["reviewer"], verifyFromFlowId: flowBId, wait: true,
     }, null, null, ctx)).content[0].text);
     expect(flowCOut.status).toBe("completed");
     expect(flowCOut.deliveryState).toBeUndefined();
@@ -273,12 +273,10 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
 
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
     const mandateTool = h.tools.get("enhance_mandate")!;
 
     // Start linear dev -> reviewer initially asking for BOTH booth & mobile
-    const runPromise = flowTool.execute("start-1", {
-      action: "start",
+    const runPromise = h.tools.get("enhance_flow_start")!.execute("start-1", {
       roles: ["dev", "reviewer"],
       goal: "制作展台横屏与手机竖屏两版预览片",
       acceptance: ["展台横屏 640x360 无音轨", "手机竖屏 360x640 带原声"],
@@ -286,7 +284,7 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
     }, null, null, ctx);
 
     await devEnteredP;
-    const activeStatus = JSON.parse((await flowTool.execute("st-run", { action: "status" }, null, null, ctx)).content[0].text);
+    const activeStatus = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-run", {}, null, null, ctx)).content[0].text);
     const flowId = activeStatus.flowId as string;
 
     // Mid-flight user cancels mobile version -> update mandate + steer while dev is still running
@@ -299,8 +297,8 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
     }, null, null, ctx)).content[0].text);
     expect(setRes.syncedFlowId).toBe(flowId);
 
-    await flowTool.execute("steer-1", {
-      action: "steer", flowId, message: "中途取消手机版，只要展台横屏无音轨版",
+    await h.tools.get("enhance_flow_steer")!.execute("steer-1", {
+      flowId, message: "中途取消手机版，只要展台横屏无音轨版",
     }, null, null, ctx);
 
     releaseDev();
@@ -316,7 +314,7 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
 
     // Reloading in a brand-new harness MUST show the updated goal, NOT the old 2-channel goal!
     const hReload = makeHarness({ cwd, globalDir, lockPath });
-    const reloaded = JSON.parse((await hReload.tools.get("enhance_flow")!.execute("st-re", { action: "status", flowId }, null, null, ctx)).content[0].text);
+    const reloaded = JSON.parse((await hReload.tools.get("enhance_flow_status")!.execute("st-re", { flowId }, null, null, ctx)).content[0].text);
     expect(reloaded.goal).toBe("仅制作展台横屏预览片");
   });
 
@@ -346,10 +344,8 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
 
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    const flowTool = h.tools.get("enhance_flow")!;
 
-    const runP = flowTool.execute("dag-start", {
-      action: "start",
+    const runP = h.tools.get("enhance_flow_start")!.execute("dag-start", {
       goal: "双渠道视频交付（展台+手机）",
       nodes: [
         { id: "build", kind: "role", role: "dev", dependsOn: [], brief: { owns: "生成展台与手机两版", acceptance: ["展台版完成", "手机版完成"] } },
@@ -359,11 +355,10 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
     }, null, null, ctx);
 
     await devEnteredP;
-    const flowId = JSON.parse((await flowTool.execute("st-dag", { action: "status" }, null, null, ctx)).content[0].text).flowId as string;
+    const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-dag", {}, null, null, ctx)).content[0].text).flowId as string;
 
     // One atomic steer call narrows scope, replaces acceptance, and adds nonGoals!
-    const steerRes = JSON.parse((await flowTool.execute("dag-steer", {
-      action: "steer",
+    const steerRes = JSON.parse((await h.tools.get("enhance_flow_steer")!.execute("dag-steer", {
       flowId,
       message: "取消手机竖屏版，只做展台横屏",
       goal: "仅交付展台横屏版",
@@ -417,10 +412,10 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
 
     const h1 = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
-    await h1.tools.get("enhance_flow")!.execute("init", {
-      action: "start", roles: ["dev"], goal: "Prepare prop asset", wait: true,
+    await h1.tools.get("enhance_flow_start")!.execute("init", {
+      roles: ["dev"], goal: "Prepare prop asset", wait: true,
     }, null, null, ctx);
-    const pendingFlowId = JSON.parse((await h1.tools.get("enhance_flow")!.execute("st0", { action: "status" }, null, null, ctx)).content[0].text).flowId as string;
+    const pendingFlowId = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("st0", {}, null, null, ctx)).content[0].text).flowId as string;
 
     // Persist 55 newer completed normal Flows directly into SQLite (exceeds both 20-row window AND 50-row MAX_ARCHIVED_FLOW_RUNS!)
     const store = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
@@ -444,7 +439,7 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
 
     // Fresh restarted harness finds old pendingFlowId WITHOUT needing its ID!
     const h2 = makeHarness({ cwd, globalDir, lockPath, runner });
-    const stAfter55 = JSON.parse((await h2.tools.get("enhance_flow")!.execute("st55", { action: "status" }, null, null, ctx)).content[0].text);
+    const stAfter55 = JSON.parse((await h2.tools.get("enhance_flow_status")!.execute("st55", {}, null, null, ctx)).content[0].text);
     expect((stAfter55.pendingFollowUps as any[]).some((f) => f.flowId === pendingFlowId && f.pendingFollowUp === true)).toBe(true);
     expect((stAfter55.flows as any[]).some((f) => f.flowId === pendingFlowId && f.pendingFollowUp === true)).toBe(true);
 
@@ -464,12 +459,12 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
 
     // Verify & close pendingFlowId -> disappears from pendingFollowUps & active workloads!
     mode = "close";
-    const verifyCloseOut = JSON.parse((await h2.tools.get("enhance_flow")!.execute("verify-close", {
-      action: "start", roles: ["reviewer"], verifyFromFlowId: pendingFlowId, wait: true,
+    const verifyCloseOut = JSON.parse((await h2.tools.get("enhance_flow_start")!.execute("verify-close", {
+      roles: ["reviewer"], verifyFromFlowId: pendingFlowId, wait: true,
     }, null, null, ctx)).content[0].text);
     expect(verifyCloseOut.status).toBe("completed");
     expect(verifyCloseOut.deliveryState).toBeUndefined();
-    const stClosed = JSON.parse((await h2.tools.get("enhance_flow")!.execute("st-closed", { action: "status" }, null, null, ctx)).content[0].text);
+    const stClosed = JSON.parse((await h2.tools.get("enhance_flow_status")!.execute("st-closed", {}, null, null, ctx)).content[0].text);
     expect(stClosed.pendingFollowUps).toBeUndefined();
     expect((stClosed.flows as any[]).some((f) => f.flowId === pendingFlowId)).toBe(false);
   });
@@ -599,10 +594,9 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
 
     const h = makeHarness({ cwd: cwdHub, globalDir, lockPath, runner });
     const ctx = { cwd: cwdHub, hasUI: true, isIdle: () => true, ui: { setWidget() {}, setStatus() {}, notify() {} } };
-    const flowTool = h.tools.get("enhance_flow")!;
 
-    const s1 = JSON.parse((await flowTool.execute("f1", { action: "start", cwd: cwdOne, roles: ["reviewer"], goal: "Audit proj 1" }, null, null, ctx)).content[0].text);
-    const s2 = JSON.parse((await flowTool.execute("f2", { action: "start", cwd: cwdTwo, roles: ["reviewer"], goal: "Audit proj 2" }, null, null, ctx)).content[0].text);
+    const s1 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f1", { cwd: cwdOne, roles: ["reviewer"], goal: "Audit proj 1" }, null, null, ctx)).content[0].text);
+    const s2 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f2", { cwd: cwdTwo, roles: ["reviewer"], goal: "Audit proj 2" }, null, null, ctx)).content[0].text);
     expect(s1.started).toBe(true);
     expect(s2.started).toBe(true);
 

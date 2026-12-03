@@ -917,13 +917,13 @@ describe("policy & TurnTracker", () => {
     }
     expect(tracker.checkToolCallAllowed(cwd, coordinator, { toolName: "read", input: { path: "src/app.ts" } }, roles))
       .toEqual({ block: false });
-    expect(tracker.checkToolCallAllowed(cwd, coordinator, { toolName: "enhance_flow", input: { action: "start", roles: ["dev", "qa"] } }, roles))
+    expect(tracker.checkToolCallAllowed(cwd, coordinator, { toolName: "enhance_flow_start", input: { roles: ["dev", "qa"] } }, roles))
       .toEqual({ block: false });
     expect(tracker.checkToolCallAllowed(cwd, coordinator, { toolName: "enhance_handoff", input: { verdict: "ready", summary: "nope" } }, roles))
       .toMatchObject({ block: true, reason: expect.stringContaining("never submits stage handoffs") });
     expect(tracker.checkToolCallAllowed(cwd, coordinator, { toolName: "enhance_job", input: { action: "start", command: "bun test" } }, roles)).toEqual({
       block: true,
-      reason: 'Role "coordinator" never spawns shell commands directly — dispatch a specialist (e.g. ["worker"] or ["algo"]) via enhance_flow to run background jobs.',
+      reason: 'Role "coordinator" never spawns shell commands directly — dispatch a specialist (e.g. ["worker"] or ["algo"]) via enhance_flow_start to run background jobs.',
     });
     expect(tracker.checkToolCallAllowed(cwd, coordinator, { toolName: "enhance_job", input: { action: "watch", command: "bun test" } }, roles))
       .toMatchObject({ block: true });
@@ -934,7 +934,7 @@ describe("policy & TurnTracker", () => {
     expect(tracker.checkToolCallAllowed(cwd, coordinator, { toolName: "enhance_mandate", input: { action: "set", goal: "Ship" } }, roles))
       .toEqual({ block: false });
     expect(resolveRoleActiveTools(coordinator, ["read", "grep", "ls", "write", "bash"], "foreground")).toEqual([
-      "read", "grep", "ls", "enhance_mandate", "enhance_flow", "enhance_job",
+      "read", "grep", "ls", "enhance_mandate", "enhance_flow_start", "enhance_flow_status", "enhance_flow_steer", "enhance_flow_control", "enhance_job",
     ]);
 
     for (const toolName of ["edit", "write"] as const) {
@@ -978,7 +978,7 @@ describe("policy & TurnTracker", () => {
       .toMatchObject({ block: true });
     expect(checkToolCallAllowed(cwd, reviewer, { toolName: "enhance_job", input: { action: "list" } }, roles))
       .toEqual({ block: false });
-    expect(checkToolCallAllowed(cwd, reviewer, { toolName: "enhance_flow", input: { action: "start", roles: ["dev"] } }, roles))
+    expect(checkToolCallAllowed(cwd, reviewer, { toolName: "enhance_flow_start", input: { roles: ["dev"] } }, roles))
       .toMatchObject({ block: true });
     expect(checkToolCallAllowed(cwd, reviewer, {
       toolName: "enhance_handoff", input: { delegateNow: true, toTarget: "dev" },

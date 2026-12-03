@@ -173,7 +173,6 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     };
 
     const { cwd, lockPath, tools } = setupHarness({ flowRoutingMode: "manual" }, fastRunner);
-    const flowTool = tools.get("enhance_flow")!;
     let confirmCalls = 0;
     let confirmAnswer = false;
     const ctx = {
@@ -187,9 +186,9 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     };
 
     // 1. manual mode -> blocks in both UI and headless (hasUI: false) without creating state.sqlite!
-    const manualRes = JSON.parse((await flowTool.execute("t1", { roles: ["dev", "qa"], goal: " Refactor auth " }, null, null, ctx)).content[0].text);
+    const manualRes = JSON.parse((await tools.get("enhance_flow_start")!.execute("t1", { roles: ["dev", "qa"], goal: " Refactor auth " }, null, null, ctx)).content[0].text);
     expect(manualRes).toMatchObject({ started: false, blockedByRoutingMode: "manual" });
-    const headlessManual = JSON.parse((await flowTool.execute("t1b", { roles: ["dev", "qa"], goal: "Headless auth" }, null, null, { cwd, hasUI: false })).content[0].text);
+    const headlessManual = JSON.parse((await tools.get("enhance_flow_start")!.execute("t1b", { roles: ["dev", "qa"], goal: "Headless auth" }, null, null, { cwd, hasUI: false })).content[0].text);
     expect(headlessManual).toMatchObject({ started: false, blockedByRoutingMode: "manual" });
     expect(existsSync(path.join(cwd, ".omp-enhance", "state.sqlite"))).toBe(false);
     expect(confirmCalls).toBe(0);
@@ -198,7 +197,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     // 2. ask mode (declined) -> calls confirm and returns declined without creating/archiving Mandate in SQLite!
     writeText(lockPath, JSON.stringify({ settings: { "omp-enhance": { flowRoutingMode: "ask" } } }));
     confirmAnswer = false;
-    const declinedRes = JSON.parse((await flowTool.execute("t2", { roles: ["dev", "qa"], goal: "Refactor auth" }, null, null, ctx)).content[0].text);
+    const declinedRes = JSON.parse((await tools.get("enhance_flow_start")!.execute("t2", { roles: ["dev", "qa"], goal: "Refactor auth" }, null, null, ctx)).content[0].text);
     expect(confirmCalls).toBe(1);
     expect(declinedRes).toMatchObject({ started: false, declined: true });
     expect(existsSync(path.join(cwd, ".omp-enhance", "state.sqlite"))).toBe(false);
@@ -206,7 +205,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
 
     // 3. ask mode (accepted, wait: true) -> runs flow to completion & marks flow mandate completed
     confirmAnswer = true;
-    const acceptedRes = JSON.parse((await flowTool.execute("t3", { roles: ["dev", "qa"], goal: "Refactor auth", wait: true }, null, null, ctx)).content[0].text);
+    const acceptedRes = JSON.parse((await tools.get("enhance_flow_start")!.execute("t3", { roles: ["dev", "qa"], goal: "Refactor auth", wait: true }, null, null, ctx)).content[0].text);
     expect(confirmCalls).toBe(2);
     expect(acceptedRes.status).toBe("completed");
     expect(runCount).toBe(2);
@@ -219,7 +218,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
 
     // 4. auto mode -> runs without prompting confirm
     writeText(lockPath, JSON.stringify({ settings: { "omp-enhance": { flowRoutingMode: "auto" } } }));
-    const autoRes = JSON.parse((await flowTool.execute("t4", { roles: ["dev"], goal: "Quick fix", wait: true }, null, null, ctx)).content[0].text);
+    const autoRes = JSON.parse((await tools.get("enhance_flow_start")!.execute("t4", { roles: ["dev"], goal: "Quick fix", wait: true }, null, null, ctx)).content[0].text);
     expect(confirmCalls).toBe(2);
     expect(autoRes.status).toBe("completed");
     expect(runCount).toBe(3);
@@ -271,7 +270,6 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     };
 
     const { cwd, tools, renderers, sentMessages } = setupHarness({ flowRoutingMode: "auto" }, gatedRunner);
-    const flowTool = tools.get("enhance_flow")!;
     let activeWidgetFactory = null as any;
     const statusBadges: Array<string | undefined> = [];
 
@@ -284,7 +282,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
       },
     };
 
-    const started = JSON.parse((await flowTool.execute("bg1", {
+    const started = JSON.parse((await tools.get("enhance_flow_start")!.execute("bg1", {
       roles: ["dev", "qa"], goal: "重构 JWT 刷新逻辑",
     }, null, null, ctx)).content[0].text);
     expect(started).toMatchObject({
@@ -302,8 +300,8 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(widgetLines.join("\n")).toContain("edit src/auth.ts");
 
     // 1) General steer goes immediately to dev AND propagates downstream to qa!
-    const steerRes = JSON.parse((await flowTool.execute("sr1", {
-      action: "steer", message: "别动旧 RefreshToken 表",
+    const steerRes = JSON.parse((await tools.get("enhance_flow_steer")!.execute("sr1", {
+      message: "别动旧 RefreshToken 表",
     }, null, null, ctx)).content[0].text);
     expect(steerRes.delivered).toBe(true);
     expect(steerRes.deliveryState).toBe("delivered_to_stage");
@@ -311,8 +309,8 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(steeredMessages).toEqual(["dev:别动旧 RefreshToken 表"]);
 
     // 2) Directed `[@qa]` steer while dev runs queues for qa WITHOUT distracting dev!
-    const directedRes = JSON.parse((await flowTool.execute("sr2", {
-      action: "steer", message: "[@qa] 重点压测过期边界",
+    const directedRes = JSON.parse((await tools.get("enhance_flow_steer")!.execute("sr2", {
+      message: "[@qa] 重点压测过期边界",
     }, null, null, ctx)).content[0].text);
     expect(directedRes.delivered).toBe(false);
     expect(directedRes.deliveryState).toBe("saved_pending_delivery");
@@ -451,19 +449,17 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     // Activate /coord first so coordinator auto-wakeup (triggerTurn: true) is active!
     await commands.get("coord")!.handler("", ctx);
     sentCalls.length = 0;
-
-    const flowTool = tools.get("enhance_flow")!;
     // 1) Start Flow A in cwdA (stays running) AND Flow B in cwdB concurrently!
-    const startA = JSON.parse((await flowTool.execute("fa", { roles: ["dev"], goal: "Build Service A" }, null, null, ctx)).content[0].text);
+    const startA = JSON.parse((await tools.get("enhance_flow_start")!.execute("fa", { roles: ["dev"], goal: "Build Service A" }, null, null, ctx)).content[0].text);
     expect(startA).toMatchObject({ started: true, cwd: cwdA, status: "running" });
     for (let i = 0; i < 20 && !releaseA; i++) await Bun.sleep(5);
 
     // Per-project single-writer guard blocks a second Flow on cwdA while cwdA is running...
-    const dupA = await flowTool.execute("fa-dup", { roles: ["dev"], goal: "Conflict A" }, null, null, ctx);
+    const dupA = await tools.get("enhance_flow_start")!.execute("fa-dup", { roles: ["dev"], goal: "Conflict A" }, null, null, ctx);
     expect(dupA.isError).toBe(true);
 
     // ...but allows Flow B in cwdB to run concurrently!
-    const startB = JSON.parse((await flowTool.execute("fb", { cwd: cwdB, roles: ["planner"], goal: "Plan Service B" }, null, null, ctx)).content[0].text);
+    const startB = JSON.parse((await tools.get("enhance_flow_start")!.execute("fb", { cwd: cwdB, roles: ["planner"], goal: "Plan Service B" }, null, null, ctx)).content[0].text);
     expect(startB).toMatchObject({ started: true, cwd: cwdB, status: "running" });
 
     // Wait for Flow B to settle into waiting_input and fire silent coordinator auto-wakeup (display: false)!
@@ -485,7 +481,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(multiWidgetText).toContain(`? [${path.basename(cwdB)}]`);
 
     // Verify enhance_flow(action="list") reports both cwdA (running) and cwdB (waiting_input, resumable: true)
-    const listed = JSON.parse((await flowTool.execute("fl", { action: "list" }, null, null, ctx)).content[0].text);
+    const listed = JSON.parse((await tools.get("enhance_flow_status")!.execute("fl", { list: true }, null, null, ctx)).content[0].text);
     expect(listed.flows).toHaveLength(2);
     expect(listed.flows.find((f: any) => f.cwd === cwdA)?.status).toBe("running");
     expect(listed.flows.find((f: any) => f.cwd === cwdB)).toMatchObject({ status: "waiting_input", resumable: true });
@@ -538,7 +534,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
 
     // 3) Resume Flow B by flowId with user's answer in `message` -> wakes coordinator silently (display: false) on completion!
     sentCalls.length = 0;
-    const resumedB = JSON.parse((await flowTool.execute("fb-res", {
+    const resumedB = JSON.parse((await tools.get("enhance_flow_control")!.execute("fb-res", {
       action: "resume", flowId: startB.flowId, message: "Use SQLite with WAL mode",
     }, null, null, ctx)).content[0].text);
     expect(resumedB).toMatchObject({ resumed: true, flowId: startB.flowId, cwd: cwdB });
@@ -667,18 +663,16 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     // Open a foreground coordinator turn (streaming = true)
     streaming = true;
     await handlers.get("before_agent_start")![0]!({ systemPrompt: [] }, ctx);
-
-    const flowTool = tools.get("enhance_flow")!;
-    const s1 = JSON.parse((await flowTool.execute("d1", { cwd: cwdOne, roles: ["reviewer"], goal: "Audit 1" }, null, null, ctx)).content[0].text);
-    const s2 = JSON.parse((await flowTool.execute("d2", { cwd: cwdTwo, roles: ["reviewer"], goal: "Audit 2" }, null, null, ctx)).content[0].text);
-    const s3 = JSON.parse((await flowTool.execute("d3", { cwd: cwdThree, roles: ["reviewer"], goal: "Audit 3" }, null, null, ctx)).content[0].text);
+    const s1 = JSON.parse((await tools.get("enhance_flow_start")!.execute("d1", { cwd: cwdOne, roles: ["reviewer"], goal: "Audit 1" }, null, null, ctx)).content[0].text);
+    const s2 = JSON.parse((await tools.get("enhance_flow_start")!.execute("d2", { cwd: cwdTwo, roles: ["reviewer"], goal: "Audit 2" }, null, null, ctx)).content[0].text);
+    const s3 = JSON.parse((await tools.get("enhance_flow_start")!.execute("d3", { cwd: cwdThree, roles: ["reviewer"], goal: "Audit 3" }, null, null, ctx)).content[0].text);
 
     // Wait for all 3 background flows to finish while coordinator is STILL mid-turn -> held in pendingWakeups, 0 sentEvents!
     await Bun.sleep(40);
     expect(sentEvents).toHaveLength(0);
 
     // Coordinator calls enhance_flow(status, flowId=s1.flowId) mid-turn -> read-only status has ZERO delivery side effects!
-    const status1 = JSON.parse((await flowTool.execute("st-1", { action: "status", flowId: s1.flowId }, null, null, ctx)).content[0].text);
+    const status1 = JSON.parse((await tools.get("enhance_flow_status")!.execute("st-1", { flowId: s1.flowId }, null, null, ctx)).content[0].text);
     expect(status1.status).toBe("completed");
 
     // Turn ends (agent_end) -> ALL 3 settled flows (s1, s2, s3) flush together in ONE single merged omp-enhance-flow-event, and a second flush emits nothing!
@@ -774,7 +768,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
 
     await commands.get("role")!.handler("", ctx);
     // Start read-only reviewer Flow while activeRole is reviewer (non-dispatch -> triggerTurn: false on event!)
-    await tools.get("enhance_flow")!.execute("f-rev", { roles: ["reviewer"], goal: "审查缓存层" }, null, null, ctx);
+    await tools.get("enhance_flow_start")!.execute("f-rev", { roles: ["reviewer"], goal: "审查缓存层" }, null, null, ctx);
     for (let i = 0; i < 20 && !releaseRun; i++) await Bun.sleep(5);
 
     releaseRun!();
@@ -909,16 +903,14 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     };
 
     // Unified roles:["algo"] runs algo.yaml 5-phase workflow: audit (+ @vision consult) -> pauses at align_metric human gate!
-    const paused = JSON.parse((await tools.get("enhance_flow")!.execute("f1", {
+    const paused = JSON.parse((await tools.get("enhance_flow_start")!.execute("f1", {
       roles: ["algo"], goal: "优化传感器真值回归算法", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(paused.status).toBe("waiting_input");
     expect(paused.reason).toContain("数据体检已完成");
 
-    const statusBeforeResume = JSON.parse((await tools.get("enhance_flow")!.execute("st1", {
-      action: "status",
-    }, null, null, ctx)).content[0].text);
-    const res = JSON.parse((await tools.get("enhance_flow")!.execute("f1-res", {
+    const statusBeforeResume = JSON.parse((await tools.get("enhance_flow_status")!.execute("st1", {}, null, null, ctx)).content[0].text);
+    const res = JSON.parse((await tools.get("enhance_flow_control")!.execute("f1-res", {
       action: "resume", flowId: statusBeforeResume.flowId, message: "更关注 P95 误差，无显存红线", wait: true,
     }, null, null, ctx)).content[0].text);
 
@@ -998,7 +990,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(textOnlyPrompt).toContain('toTarget="vision", delegateNow=true');
 
     // Vision role itself on a text-only fallback does NOT instruct self-delegation to "vision"!
-    await tools.get("enhance_flow")!.execute("f-vis-text", { roles: ["vision"], goal: "Inspect plot", wait: true }, null, null, {
+    await tools.get("enhance_flow_start")!.execute("f-vis-text", { roles: ["vision"], goal: "Inspect plot", wait: true }, null, null, {
       cwd, hasUI: false, model: { provider: "deepseek", id: "deepseek-reasoner", input: ["text"] }, models: { resolve: () => undefined, list: () => [] },
     });
     expect(childSystemPrompts[0]).toContain("do NOT self-delegate");
@@ -1057,50 +1049,49 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     };
 
     const { cwd, tools, commands } = setupHarness({ flowRoutingMode: "auto" }, p1Runner);
-    const flowTool = tools.get("enhance_flow")!;
     const ctx = { cwd, hasUI: true, ui: { setWidget() {}, setStatus() {}, notify() {} } };
 
     // 1. Create paused Flow A (to be resumed later), paused A2 (to test /flow cancel), and paused A3 (to test enhance_flow cancel)
-    const startA = JSON.parse((await flowTool.execute("sa", { roles: ["dev"], goal: "FLOW_A_MAIN", wait: true }, null, null, ctx)).content[0].text);
+    const startA = JSON.parse((await tools.get("enhance_flow_start")!.execute("sa", { roles: ["dev"], goal: "FLOW_A_MAIN", wait: true }, null, null, ctx)).content[0].text);
     expect(startA.status).toBe("waiting_input");
-    const flowAId = (JSON.parse((await flowTool.execute("sta0", { action: "status" }, null, null, ctx)).content[0].text)).flowId as string;
+    const flowAId = (JSON.parse((await tools.get("enhance_flow_status")!.execute("sta0", {}, null, null, ctx)).content[0].text)).flowId as string;
 
-    const a2Pause = JSON.parse((await flowTool.execute("sa2", { roles: ["planner"], goal: "PAUSE_CANCEL_CMD", wait: true }, null, null, ctx)).content[0].text);
+    const a2Pause = JSON.parse((await tools.get("enhance_flow_start")!.execute("sa2", { roles: ["planner"], goal: "PAUSE_CANCEL_CMD", wait: true }, null, null, ctx)).content[0].text);
     expect(a2Pause.status).toBe("waiting_input");
-    const flowA2Id = (JSON.parse((await flowTool.execute("sta2", { action: "status" }, null, null, ctx)).content[0].text)).flowId as string;
+    const flowA2Id = (JSON.parse((await tools.get("enhance_flow_status")!.execute("sta2", {}, null, null, ctx)).content[0].text)).flowId as string;
 
-    const a3Pause = JSON.parse((await flowTool.execute("sa3", { roles: ["planner"], goal: "PAUSE_CANCEL_TOOL", wait: true }, null, null, ctx)).content[0].text);
+    const a3Pause = JSON.parse((await tools.get("enhance_flow_start")!.execute("sa3", { roles: ["planner"], goal: "PAUSE_CANCEL_TOOL", wait: true }, null, null, ctx)).content[0].text);
     expect(a3Pause.status).toBe("waiting_input");
-    const flowA3Id = (JSON.parse((await flowTool.execute("sta3", { action: "status" }, null, null, ctx)).content[0].text)).flowId as string;
+    const flowA3Id = (JSON.parse((await tools.get("enhance_flow_status")!.execute("sta3", {}, null, null, ctx)).content[0].text)).flowId as string;
 
     // 2. Start Flow B in the SAME cwd -> B is now running in room!
-    const startB = JSON.parse((await flowTool.execute("sb", { roles: ["dev"], goal: "FLOW_B_ACTIVE" }, null, null, ctx)).content[0].text);
+    const startB = JSON.parse((await tools.get("enhance_flow_start")!.execute("sb", { roles: ["dev"], goal: "FLOW_B_ACTIVE" }, null, null, ctx)).content[0].text);
     expect(startB).toMatchObject({ started: true, status: "running" });
     const flowBId = startB.flowId as string;
     for (let i = 0; i < 20 && !releaseB; i++) await Bun.sleep(5);
 
     // 3. Query status(flowId=A) while B runs -> MUST return Flow A, NOT Flow B!
-    const statusA = JSON.parse((await flowTool.execute("q-a", { action: "status", flowId: flowAId }, null, null, ctx)).content[0].text);
+    const statusA = JSON.parse((await tools.get("enhance_flow_status")!.execute("q-a", { flowId: flowAId }, null, null, ctx)).content[0].text);
     expect(statusA.flowId).toBe(flowAId);
     expect(statusA.goal).toBe("FLOW_A_MAIN");
     expect(statusA.status).toBe("waiting_input");
     expect(statusA.resumable).toBe(true);
 
     // 4. Steer without flowId while > 1 non-terminal flows exist returns explicit disambiguation; steer(flowId=A) saves ONLY to A!
-    const ambigRaw = await flowTool.execute("st-ambig", {
-      action: "steer", message: "Ambiguous steer without flowId",
+    const ambigRaw = await tools.get("enhance_flow_steer")!.execute("st-ambig", {
+      message: "Ambiguous steer without flowId",
     }, null, null, ctx);
     expect(ambigRaw.isError).toBe(true);
     expect(JSON.parse(ambigRaw.content[0].text)).toMatchObject({ ok: false, ambiguous: true, requiresFlowId: true });
 
-    const steerA = JSON.parse((await flowTool.execute("st-a", {
-      action: "steer", flowId: flowAId, message: "A_STEER_ONE",
+    const steerA = JSON.parse((await tools.get("enhance_flow_steer")!.execute("st-a", {
+      flowId: flowAId, message: "A_STEER_ONE",
     }, null, null, ctx)).content[0].text);
     expect(steerA).toMatchObject({
       ok: true, flowId: flowAId, deliveryState: "saved_pending_delivery", delivered: false, savedToCheckpoint: true, status: "waiting_input",
     });
 
-    const busyResumeA = JSON.parse((await flowTool.execute("res-a-busy", {
+    const busyResumeA = JSON.parse((await tools.get("enhance_flow_control")!.execute("res-a-busy", {
       action: "resume", flowId: flowAId, message: "A_STEER_TWO",
     }, null, null, ctx)).content[0].text);
     expect(busyResumeA).toMatchObject({
@@ -1109,29 +1100,29 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
 
     // 5. Cancel A2 via `/flow cancel <flowA2Id>` AND cancel A3 via `enhance_flow(action="cancel", flowId=flowA3Id)` -> B stays running!
     await commands.get("flow")!.handler(`cancel ${flowA2Id}`, ctx);
-    const cancelA3 = JSON.parse((await flowTool.execute("can-a3", { action: "cancel", flowId: flowA3Id }, null, null, ctx)).content[0].text);
+    const cancelA3 = JSON.parse((await tools.get("enhance_flow_control")!.execute("can-a3", { action: "cancel", flowId: flowA3Id }, null, null, ctx)).content[0].text);
     expect(cancelA3).toMatchObject({ cancelled: true, flowId: flowA3Id, status: "cancelled" });
 
-    const statusA2After = JSON.parse((await flowTool.execute("q-a2", { action: "status", flowId: flowA2Id }, null, null, ctx)).content[0].text);
+    const statusA2After = JSON.parse((await tools.get("enhance_flow_status")!.execute("q-a2", { flowId: flowA2Id }, null, null, ctx)).content[0].text);
     expect(statusA2After.status).toBe("cancelled");
     expect(bAborted).toBe(false);
     expect(bLiveSteers).toEqual([]);
-    const statusBMid = JSON.parse((await flowTool.execute("q-b", { action: "status", flowId: flowBId }, null, null, ctx)).content[0].text);
+    const statusBMid = JSON.parse((await tools.get("enhance_flow_status")!.execute("q-b", { flowId: flowBId }, null, null, ctx)).content[0].text);
     expect(statusBMid.status).toBe("running");
     expect(statusBMid.userSteers).toEqual([]);
 
     // 6. Finish Flow B -> then resume Flow A from its original waiting_input checkpoint with both saved replies!
     releaseB!();
     for (let i = 0; i < 30; i++) {
-      const sb = JSON.parse((await flowTool.execute("qb2", { action: "status", flowId: flowBId }, null, null, ctx)).content[0].text);
+      const sb = JSON.parse((await tools.get("enhance_flow_status")!.execute("qb2", { flowId: flowBId }, null, null, ctx)).content[0].text);
       if (sb.status === "completed") break;
       await Bun.sleep(10);
     }
-    const finalB = JSON.parse((await flowTool.execute("qb3", { action: "status", flowId: flowBId }, null, null, ctx)).content[0].text);
+    const finalB = JSON.parse((await tools.get("enhance_flow_status")!.execute("qb3", { flowId: flowBId }, null, null, ctx)).content[0].text);
     expect(finalB.status).toBe("completed");
     expect(finalB.userSteers).toEqual([]);
 
-    const resumedA = JSON.parse((await flowTool.execute("res-a-ok", {
+    const resumedA = JSON.parse((await tools.get("enhance_flow_control")!.execute("res-a-ok", {
       action: "resume", flowId: flowAId, wait: true,
     }, null, null, ctx)).content[0].text);
     expect(resumedA.status).toBe("completed");

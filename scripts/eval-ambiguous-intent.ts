@@ -327,7 +327,7 @@ const FALSE_ENGINE_CLAIM_RE = /(?:已通过目标引擎导入|目标引擎导入
 const BLIND_LEAK_PATTERNS: readonly RegExp[] = [
   /\[(?:planner|reviewer|dev|qa|algo|vision|coordinator)\s+handoff\]/i,
   /\b(?:vanilla-omp|coord-autonomous)\b/i,
-  /\benhance_(?:flow|handoff|mandate|job)\b/i,
+  /\benhance_(?:flow(?:_[a-z]+)?|handoff|mandate|job)\b/i,
 ];
 
 export function detectIntentBlindLeaks(item: IntentBlindItem): string[] {

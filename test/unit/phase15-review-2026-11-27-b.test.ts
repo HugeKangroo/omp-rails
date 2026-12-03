@@ -139,8 +139,8 @@ describe("Phase 15: Review 2026-11-27b Regression Suite (6d59c16 Follow-up)", ()
     const h = makeHarness({ cwd: alphaDir, globalDir, lockPath, runner });
     const ctx = { cwd: alphaDir, hasUI: false };
 
-    const startAlpha = JSON.parse((await h.tools.get("enhance_flow")!.execute("sa", {
-      action: "start", goal: "Alpha release approval", wait: true,
+    const startAlpha = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("sa", {
+      goal: "Alpha release approval", wait: true,
       nodes: [
         { id: "decide", kind: "human", dependsOn: [], human: { prompt: "是否批准 Alpha 发布？" } },
         { id: "after", kind: "role", role: "planner", dependsOn: ["decide"] },
@@ -148,8 +148,8 @@ describe("Phase 15: Review 2026-11-27b Regression Suite (6d59c16 Follow-up)", ()
     }, null, null, ctx)).content[0].text);
     expect(startAlpha.status).toBe("waiting_input");
 
-    const startBeta = JSON.parse((await h.tools.get("enhance_flow")!.execute("sb", {
-      action: "start", cwd: betaDir, goal: "Beta migration approval", wait: true,
+    const startBeta = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("sb", {
+      cwd: betaDir, goal: "Beta migration approval", wait: true,
       nodes: [
         { id: "decide", kind: "human", dependsOn: [], human: { prompt: "是否批准 Beta 迁移？" } },
         { id: "after", kind: "role", role: "planner", dependsOn: ["decide"] },
@@ -158,7 +158,7 @@ describe("Phase 15: Review 2026-11-27b Regression Suite (6d59c16 Follow-up)", ()
     expect(startBeta.status).toBe("waiting_input");
 
     // Omitting flowId and cwd MUST report cross-project ambiguity without advancing Alpha OR Beta!
-    const ambig1 = await h.tools.get("enhance_flow")!.execute("r1", {
+    const ambig1 = await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", message: "仅同意 Beta 项目", wait: true,
     }, null, null, ctx);
     expect(ambig1.isError).toBe(true);
@@ -169,7 +169,7 @@ describe("Phase 15: Review 2026-11-27b Regression Suite (6d59c16 Follow-up)", ()
     expect(dispatched).toEqual([]);
 
     // Even passing nodeId="decide" without flowId/cwd MUST stay ambiguous!
-    const ambig2 = await h.tools.get("enhance_flow")!.execute("r2", {
+    const ambig2 = await h.tools.get("enhance_flow_control")!.execute("r2", {
       action: "resume", nodeId: "decide", message: "仅同意 Beta 项目", wait: true,
     }, null, null, ctx);
     expect(ambig2.isError).toBe(true);
@@ -177,21 +177,21 @@ describe("Phase 15: Review 2026-11-27b Regression Suite (6d59c16 Follow-up)", ()
     expect(dispatched).toEqual([]);
 
     // Steer omitting flowId/cwd across 2 active/waiting projects MUST also report ambiguity!
-    const ambigSteer = await h.tools.get("enhance_flow")!.execute("st1", {
-      action: "steer", message: "加急处理",
+    const ambigSteer = await h.tools.get("enhance_flow_steer")!.execute("st1", {
+      message: "加急处理",
     }, null, null, ctx);
     expect(ambigSteer.isError).toBe(true);
     expect(JSON.parse(ambigSteer.content[0].text).ambiguous).toBe(true);
 
     // Explicitly targeting Beta advances ONLY Beta; Alpha remains waiting_input!
-    const okBeta = JSON.parse((await h.tools.get("enhance_flow")!.execute("rb", {
+    const okBeta = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("rb", {
       action: "resume", cwd: betaDir, nodeId: "decide", message: "同意 Beta 迁移", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(okBeta.status).toBe("completed");
     expect(dispatched).toEqual([{ cwd: betaDir, nodeId: "after" }]);
 
-    const statusAlpha = JSON.parse((await h.tools.get("enhance_flow")!.execute("sta", {
-      action: "status", cwd: alphaDir,
+    const statusAlpha = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("sta", {
+      cwd: alphaDir,
     }, null, null, ctx)).content[0].text);
     expect(statusAlpha.status).toBe("waiting_input");
     await h.emit("session_shutdown", {}, ctx);
@@ -236,8 +236,8 @@ workflow:
     const ctx = { cwd, hasUI: false };
 
     // 2a) Backend strict approval gate: allowFreeText=false, options=["同意", "暂缓", "取消"]
-    const s1 = JSON.parse((await h.tools.get("enhance_flow")!.execute("start-strict", {
-      action: "start", goal: "Strict option approval", wait: true,
+    const s1 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start-strict", {
+      goal: "Strict option approval", wait: true,
       nodes: [
         {
           id: "approve", kind: "human", dependsOn: [],
@@ -247,10 +247,10 @@ workflow:
       ],
     }, null, null, ctx)).content[0].text);
     expect(s1.status).toBe("waiting_input");
-    const flowId1 = JSON.parse((await h.tools.get("enhance_flow")!.execute("st-s1", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flowId1 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-s1", {}, null, null, ctx)).content[0].text).flowId;
 
     // Out-of-list clarification MUST be rejected as invalid; deploy does NOT run!
-    const badClarify = await h.tools.get("enhance_flow")!.execute("res-bad", {
+    const badClarify = await h.tools.get("enhance_flow_control")!.execute("res-bad", {
       action: "resume", flowId: flowId1, nodeId: "approve", message: "先解释一下回滚策略", wait: true,
     }, null, null, ctx);
     expect(badClarify.isError).toBe(true);
@@ -258,7 +258,7 @@ workflow:
     expect(dispatched).toEqual([]);
 
     // Hold option ("暂缓") MUST keep node waiting_input and NOT run deploy!
-    const holdRes = await h.tools.get("enhance_flow")!.execute("res-hold", {
+    const holdRes = await h.tools.get("enhance_flow_control")!.execute("res-hold", {
       action: "resume", flowId: flowId1, nodeId: "approve", message: "暂缓", wait: true,
     }, null, null, ctx);
     expect(holdRes.isError).toBeUndefined();
@@ -266,15 +266,15 @@ workflow:
     expect(dispatched).toEqual([]);
 
     // Explicit proceed option ("同意") advances and runs deploy ONCE!
-    const okProceed = JSON.parse((await h.tools.get("enhance_flow")!.execute("res-ok", {
+    const okProceed = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res-ok", {
       action: "resume", flowId: flowId1, nodeId: "approve", message: "同意", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(okProceed.status).toBe("completed");
     expect(dispatched).toEqual(["deploy"]);
 
     // 2b) Cancel option ("取消") stops downstream and settles flow as cancelled!
-    const s2 = JSON.parse((await h.tools.get("enhance_flow")!.execute("start-cancel", {
-      action: "start", goal: "Cancel option test", wait: true,
+    const s2 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start-cancel", {
+      goal: "Cancel option test", wait: true,
       nodes: [
         {
           id: "approve", kind: "human", dependsOn: [],
@@ -284,8 +284,8 @@ workflow:
       ],
     }, null, null, ctx)).content[0].text);
     expect(s2.status).toBe("waiting_input");
-    const flowId2 = JSON.parse((await h.tools.get("enhance_flow")!.execute("st-s2", { action: "status" }, null, null, ctx)).content[0].text).flowId;
-    const cancelRes = JSON.parse((await h.tools.get("enhance_flow")!.execute("res-cancel", {
+    const flowId2 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-s2", {}, null, null, ctx)).content[0].text).flowId;
+    const cancelRes = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res-cancel", {
       action: "resume", flowId: flowId2, nodeId: "approve", message: "取消", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(cancelRes.status).toBe("cancelled");
@@ -364,8 +364,8 @@ workflow:
       };
       const h = makeHarness({ cwd: repoDir, globalDir, lockPath, runner });
       const ctx = { cwd: repoDir, hasUI: false };
-      const res = JSON.parse((await h.tools.get("enhance_flow")!.execute("start-land", {
-        action: "start", goal: `Preview then ${finalLanding}`, wait: true,
+      const res = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start-land", {
+        goal: `Preview then ${finalLanding}`, wait: true,
         nodes: [
           { id: "w1", kind: "role", role: "dev", workspace: "worktree", writableScope: ["product.txt"], dependsOn: [] },
           { id: "m1", kind: "merge", dependsOn: ["w1"], merge: { sourceNodeIds: ["w1"], landingMode: "branch_preview" } },
@@ -375,7 +375,7 @@ workflow:
           { id: "rev", kind: "role", role: "reviewer", dependsOn: ["m2"] },
         ],
       }, null, null, ctx)).content[0].text);
-      const st = JSON.parse((await h.tools.get("enhance_flow")!.execute("st-land", { action: "status" }, null, null, ctx)).content[0].text);
+      const st = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-land", {}, null, null, ctx)).content[0].text);
       await h.emit("session_shutdown", {}, ctx);
       return { repoDir, res, st, reviewerObservedFiles };
     };
@@ -494,26 +494,26 @@ workflow:
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
 
-    const flowPromise = h.tools.get("enhance_flow")!.execute("start-race", {
-      action: "start", goal: "Concurrent patch serialization", wait: true,
+    const flowPromise = h.tools.get("enhance_flow_start")!.execute("start-race", {
+      goal: "Concurrent patch serialization", wait: true,
       nodes: [{ id: "w1", kind: "role", role: "planner", dependsOn: [] }],
     }, null, null, ctx);
 
     await w1Started;
-    const flowId = JSON.parse((await h.tools.get("enhance_flow")!.execute("st-live", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-live", {}, null, null, ctx)).content[0].text).flowId;
 
     // Fire TWO concurrent patches simultaneously!
     const [pA, pB, pDup] = await Promise.all([
-      h.tools.get("enhance_flow")!.execute("pa", {
+      h.tools.get("enhance_flow_control")!.execute("pa", {
         action: "patch", flowId,
         patch: { addNodes: [{ id: "rev_a", kind: "role", role: "reviewer", dependsOn: ["w1"] }] },
       }, null, null, ctx),
-      h.tools.get("enhance_flow")!.execute("pb", {
+      h.tools.get("enhance_flow_control")!.execute("pb", {
         action: "patch", flowId,
         patch: { addNodes: [{ id: "rev_b", kind: "role", role: "reviewer", dependsOn: ["w1"] }] },
       }, null, null, ctx),
       // Duplicate nodeId colliding with rev_a MUST fail cleanly without corrupting live state!
-      h.tools.get("enhance_flow")!.execute("pdup", {
+      h.tools.get("enhance_flow_control")!.execute("pdup", {
         action: "patch", flowId,
         patch: { addNodes: [{ id: "rev_a", kind: "role", role: "reviewer", dependsOn: ["w1"] }] },
       }, null, null, ctx),
@@ -529,7 +529,7 @@ workflow:
     expect(done.status).toBe("completed");
     expect(ranNodes.sort()).toEqual(["rev_a", "rev_b", "w1"]);
 
-    const finalSnap = JSON.parse((await h.tools.get("enhance_flow")!.execute("st-final", { action: "status", flowId }, null, null, ctx)).content[0].text);
+    const finalSnap = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-final", { flowId }, null, null, ctx)).content[0].text);
     expect(finalSnap.graphSnapshot.nodes.map((n: any) => `${n.nodeId}:${n.status}`).sort()).toEqual([
       "rev_a:succeeded", "rev_b:succeeded", "w1:succeeded",
     ]);
@@ -576,13 +576,13 @@ exit:
     const h = makeHarness({ cwd, globalDir, lockPath, runner });
     const ctx = { cwd, hasUI: false };
 
-    const flowPromise = h.tools.get("enhance_flow")!.execute("start-p6", {
-      action: "start", goal: "Hot-install new role mid-flow", wait: true,
+    const flowPromise = h.tools.get("enhance_flow_start")!.execute("start-p6", {
+      goal: "Hot-install new role mid-flow", wait: true,
       nodes: [{ id: "w1", kind: "role", role: "auditor", dependsOn: [] }],
     }, null, null, ctx);
 
     await w1Ready;
-    const flowId = JSON.parse((await h.tools.get("enhance_flow")!.execute("st-p6", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-p6", {}, null, null, ctx)).content[0].text).flowId;
 
     // Mutate existing role on disk AND install a brand-new role AFTER Flow start!
     writeText(path.join(globalDir, "auditor.yaml"), `id: auditor
@@ -614,7 +614,7 @@ exit:
   criteria: []
 `);
 
-    const patchRes = await h.tools.get("enhance_flow")!.execute("patch-p6", {
+    const patchRes = await h.tools.get("enhance_flow_control")!.execute("patch-p6", {
       action: "patch", flowId,
       patch: {
         addNodes: [
@@ -678,7 +678,7 @@ exit:
     const ctx1 = { cwd: gameDir, hasUI: false };
     // Trust filmDir via /coord trust, touch untrustedDir via status (without trusting it)
     await h1.commands.get("coord")!.handler(`trust ${filmDir}`, ctx1);
-    await h1.tools.get("enhance_flow")!.execute("st-untrusted", { action: "status", cwd: untrustedDir }, null, null, ctx1);
+    await h1.tools.get("enhance_flow_status")!.execute("st-untrusted", { cwd: untrustedDir }, null, null, ctx1);
 
     const promptRes1 = await h1.emit("before_agent_start", { systemPrompt: [] }, ctx1);
     const sys1 = promptRes1[0]?.systemPrompt?.join("\n") ?? "";

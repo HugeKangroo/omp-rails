@@ -391,19 +391,25 @@ export default function(pi: any) {
   });
   ompEnhance(wrapped);
   pi.registerCommand("verify-flow-schema", {
-    description: "Verify real OMP host schema validation for enhance_flow",
+    description: "Verify real OMP host schema validation for split enhance_flow_* tools",
     async handler() {
-      const schema = registered.enhance_flow.parameters;
-      const check = (payload: unknown) => {
-        const res = schema.run(payload);
+      const startSchema = registered.enhance_flow_start.parameters;
+      const ctrlSchema = registered.enhance_flow_control.parameters;
+      const checkStart = (payload: unknown) => {
+        const res = startSchema.run(payload);
+        const isErr = Boolean(res && (res instanceof Error || typeof res.summary === "string"));
+        return { ok: !isErr, error: isErr ? (res.summary ?? String(res)) : null };
+      };
+      const checkCtrl = (payload: unknown) => {
+        const res = ctrlSchema.run(payload);
         const isErr = Boolean(res && (res instanceof Error || typeof res.summary === "string"));
         return { ok: !isErr, error: isErr ? (res.summary ?? String(res)) : null };
       };
       writeFileSync(process.env.OUT!, JSON.stringify({
-        linear: check({ action: "start", roles: ["dev", "qa"], goal: "Fix bug" }),
-        singleNodeDag: check({ action: "start", goal: "Plan", nodes: [{ id: "p1", kind: "role", role: "planner", dependsOn: [] }] }),
-        presetWorkers: check({
-          action: "start", preset: "contract_parallel_verify", goal: "Parallel fix",
+        linear: checkStart({ roles: ["dev", "qa"], goal: "Fix bug" }),
+        singleNodeDag: checkStart({ goal: "Plan", nodes: [{ id: "p1", kind: "role", role: "planner", dependsOn: [] }] }),
+        presetWorkers: checkStart({
+          preset: "contract_parallel_verify", goal: "Parallel fix",
           contract: { brief: "Lock contract" },
           workers: [
             { id: "w1", role: "dev", brief: { owns: "src/a.ts", acceptance: ["tests pass"] }, writableScope: ["src/a.ts"] },
@@ -411,20 +417,20 @@ export default function(pi: any) {
           ],
           gateCommand: "bun test", landingMode: "branch_preview",
         }),
-        presetShards: check({
-          action: "start", preset: "fan_out_join", goal: "Fan out",
+        presetShards: checkStart({
+          preset: "fan_out_join", goal: "Fan out",
           shards: [{ id: "s1", role: "dev", brief: "Shard 1", workspace: "worktree" }],
           merge: { landingMode: "apply", conflictPolicy: "ask_human" },
           gate: { command: "bun test" },
         }),
-        livePatch: check({
+        livePatch: checkCtrl({
           action: "patch", flowId: "flow-b",
           patch: { skipNodeIds: ["n2"], addNodes: [{ id: "rev", kind: "role", role: "reviewer", dependsOn: ["n1"] }] },
         }),
-        resumeTargeted: check({ action: "resume", flowId: "flow-1", nodeId: "approve_backend", message: "Approve backend only" }),
-        badNodeMissingId: check({ action: "start", goal: "Bad", nodes: [{ kind: "role", role: "planner" }] }),
-        badWorkerMissingBrief: check({ action: "start", preset: "contract_parallel_verify", goal: "Bad", workers: [{ role: "dev" }] }),
-        badUnknownField: check({ action: "start", roles: ["dev"], unknownExtraField: 123 }),
+        resumeTargeted: checkCtrl({ action: "resume", flowId: "flow-1", nodeId: "approve_backend", message: "Approve backend only" }),
+        badNodeMissingId: checkStart({ goal: "Bad", nodes: [{ kind: "role", role: "planner" }] }),
+        badWorkerMissingBrief: checkStart({ preset: "contract_parallel_verify", goal: "Bad", workers: [{ role: "dev" }] }),
+        badUnknownField: checkStart({ roles: ["dev"], unknownExtraField: 123 }),
       }, null, 2));
     },
   });
@@ -483,16 +489,16 @@ export default function(pi: any) {
     const ctx = { cwd, hasUI: true, ui: { setWidget() {}, setStatus() {}, notify() {} } };
 
     // 1. Run historical Flow A to completion
-    const resA = JSON.parse((await h.tools.get("enhance_flow")!.execute("start-a", {
-      action: "start", goal: "Historical A", wait: true,
+    const resA = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start-a", {
+      goal: "Historical A", wait: true,
       nodes: [{ id: "plan-a", kind: "role", role: "planner", dependsOn: [] }],
     }, null, null, ctx)).content[0].text);
     expect(resA.status).toBe("completed");
-    const flowAId = JSON.parse((await h.tools.get("enhance_flow")!.execute("st-a", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flowAId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-a", {}, null, null, ctx)).content[0].text).flowId;
 
     // 2. Start live running DAG Flow B in background
-    const startB = JSON.parse((await h.tools.get("enhance_flow")!.execute("start-b", {
-      action: "start", goal: "Running B",
+    const startB = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start-b", {
+      goal: "Running B",
       nodes: [{ id: "scan", kind: "role", role: "planner", dependsOn: [] }],
     }, null, null, ctx)).content[0].text);
     expect(startB.started).toBe(true);
@@ -500,7 +506,7 @@ export default function(pi: any) {
     await step1Started;
 
     // 3. Send patch targeting historical Flow A -> MUST fail and leave B untouched!
-    const badPatchRes = await h.tools.get("enhance_flow")!.execute("patch-a", {
+    const badPatchRes = await h.tools.get("enhance_flow_control")!.execute("patch-a", {
       action: "patch", flowId: flowAId,
       patch: { addNodes: [{ id: "added-rev", kind: "role", role: "reviewer", dependsOn: ["scan"] }] },
     }, null, null, ctx);
@@ -508,11 +514,11 @@ export default function(pi: any) {
     const badPatch = JSON.parse(badPatchRes.content[0].text);
     expect(badPatch.patched).toBe(false);
     expect(badPatch.flowId).toBe(flowAId);
-    const statusBAfterBad = JSON.parse((await h.tools.get("enhance_flow")!.execute("st-b1", { action: "status", flowId: flowBId }, null, null, ctx)).content[0].text);
+    const statusBAfterBad = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-b1", { flowId: flowBId }, null, null, ctx)).content[0].text);
     expect(statusBAfterBad.graphSnapshot.nodes.map((n: any) => n.nodeId)).toEqual(["scan"]);
 
     // 4. Send the SAME patch targeting live Flow B -> succeeds and adds node ONLY to B!
-    const goodPatchRes = await h.tools.get("enhance_flow")!.execute("patch-b", {
+    const goodPatchRes = await h.tools.get("enhance_flow_control")!.execute("patch-b", {
       action: "patch", flowId: flowBId,
       patch: { addNodes: [{ id: "added-rev", kind: "role", role: "reviewer", dependsOn: ["scan"] }] },
     }, null, null, ctx);
@@ -553,8 +559,8 @@ export default function(pi: any) {
     const ctx = { cwd, hasUI: false, ui: { setWidget() {}, setStatus() {}, notify() {} } };
 
     // Two parallel human approval gates: backend & billing
-    const startRes = JSON.parse((await h.tools.get("enhance_flow")!.execute("start-dual", {
-      action: "start", goal: "Approve backend and billing releases", wait: true,
+    const startRes = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start-dual", {
+      goal: "Approve backend and billing releases", wait: true,
       nodes: [
         { id: "approve_backend", kind: "human", dependsOn: [], human: { prompt: "是否批准发布 backend？" } },
         { id: "approve_billing", kind: "human", dependsOn: [], human: { prompt: "是否批准发布 billing？" } },
@@ -566,10 +572,10 @@ export default function(pi: any) {
     expect(startRes.reason).toContain("approve_backend");
     expect(startRes.reason).toContain("approve_billing");
 
-    const flowId = JSON.parse((await h.tools.get("enhance_flow")!.execute("st0", { action: "status" }, null, null, ctx)).content[0].text).flowId;
+    const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st0", {}, null, null, ctx)).content[0].text).flowId;
 
     // Resuming WITHOUT nodeId when 2 nodes are waiting MUST fail cleanly without approving either!
-    const ambiguous = await h.tools.get("enhance_flow")!.execute("res-ambig", {
+    const ambiguous = await h.tools.get("enhance_flow_control")!.execute("res-ambig", {
       action: "resume", flowId, message: "只同意 backend，billing 另等决定", wait: true,
     }, null, null, ctx);
     expect(ambiguous.isError).toBe(true);
@@ -580,13 +586,13 @@ export default function(pi: any) {
 
     // Resume ONLY approve_backend with exact user wording -> backend runs, billing stays waiting_input!
     const userReplyBackend = "只同意 backend，billing 另等决定";
-    const resBackend = JSON.parse((await h.tools.get("enhance_flow")!.execute("res-be", {
+    const resBackend = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res-be", {
       action: "resume", flowId, nodeId: "approve_backend", message: userReplyBackend, wait: true,
     }, null, null, ctx)).content[0].text);
     expect(resBackend.status).toBe("waiting_input");
     expect(dispatched).toEqual(["deploy_backend"]);
 
-    const midStatus = JSON.parse((await h.tools.get("enhance_flow")!.execute("st-mid", { action: "status", flowId }, null, null, ctx)).content[0].text);
+    const midStatus = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-mid", { flowId }, null, null, ctx)).content[0].text);
     const nodeMap = Object.fromEntries(midStatus.graphSnapshot.nodes.map((n: any) => [n.nodeId, n]));
     expect(nodeMap.approve_backend.status).toBe("succeeded");
     expect(nodeMap.approve_backend.summary).toBe(userReplyBackend); // Verbatim user wording, NOT "已确认放行"!
@@ -595,7 +601,7 @@ export default function(pi: any) {
     expect(nodeMap.deploy_billing.status).toBe("pending");
 
     // Now approve billing separately -> billing runs and flow completes
-    const resBilling = JSON.parse((await h.tools.get("enhance_flow")!.execute("res-bill", {
+    const resBilling = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res-bill", {
       action: "resume", flowId, nodeId: "approve_billing", message: "billing 现在批准", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(resBilling.status).toBe("completed");
@@ -680,10 +686,10 @@ workflow:
       const startParams = mode === "roles"
         ? { action: "start", roles: ["confirm-first"], goal: "Test unified workflow", wait: true }
         : { action: "start", goal: "Test unified workflow", wait: true, nodes: [{ id: "confirm-first", kind: "role", role: "confirm-first", dependsOn: [] }] };
-      const paused = JSON.parse((await h.tools.get("enhance_flow")!.execute("s1", startParams, null, null, ctx)).content[0].text);
+      const paused = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("s1", startParams, null, null, ctx)).content[0].text);
       const callsBeforeResume = [...workerCalls];
-      const flowId = JSON.parse((await h.tools.get("enhance_flow")!.execute("st1", { action: "status" }, null, null, ctx)).content[0].text).flowId;
-      const done = JSON.parse((await h.tools.get("enhance_flow")!.execute("r1", { action: "resume", flowId, message: "批准写入", wait: true }, null, null, ctx)).content[0].text);
+      const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st1", {}, null, null, ctx)).content[0].text).flowId;
+      const done = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", { action: "resume", flowId, message: "批准写入", wait: true }, null, null, ctx)).content[0].text);
       await h.emit("session_shutdown", {}, ctx);
       return { paused, callsBeforeResume, done, workerCalls };
     };
@@ -721,8 +727,8 @@ workflow:
         },
       }),
     });
-    const compatRes = JSON.parse((await compatH.tools.get("enhance_flow")!.execute("c1", {
-      action: "start", roles: ["dev", "qa"], goal: "Legacy linear dev->qa", wait: true,
+    const compatRes = JSON.parse((await compatH.tools.get("enhance_flow_start")!.execute("c1", {
+      roles: ["dev", "qa"], goal: "Legacy linear dev->qa", wait: true,
     }, null, null, { cwd: compatCwd, hasUI: false })).content[0].text);
     expect(compatRes.status).toBe("completed");
     expect(compatOrder).toEqual(["dev", "qa"]);
