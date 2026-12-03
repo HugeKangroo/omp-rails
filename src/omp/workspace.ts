@@ -19,7 +19,7 @@ import { isHostSubagentSession, settleManagedFlowOutcome } from "./flow-delivery
 import { emitWorkspaceMessage } from "./hub-helpers.ts";
 import { createOmpRoleSessionRunner, createOmpSupervisorInspector } from "./session.ts";
 import { FlowSessionPool } from "./session-pool.ts";
-import type { TrustEvaluation } from "./trust.ts";
+import { sameProjectPath, type TrustEvaluation } from "./trust.ts";
 
 export interface EmitMessageOptions { excludeFromContext?: boolean; cmdOutText?: string }
 export interface WorkspaceRuntime {
@@ -52,8 +52,15 @@ export interface WorkspaceHubHooks {
 }
 
 export const sessionKey = (ctx: any): string => ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionManager?.getSessionFile?.() ?? "__default__";
-export const isProjectTrusted = (ctx: any, targetCwd?: string): boolean =>
-  typeof ctx?.isProjectTrusted !== "function" ? true : (targetCwd && ctx.isProjectTrusted.length >= 1 ? Boolean(ctx.isProjectTrusted(path.resolve(targetCwd))) : Boolean(ctx.isProjectTrusted()));
+export const isProjectTrusted = (ctx: any, targetCwd?: string): boolean => {
+  if (typeof ctx?.isProjectTrusted === "function") {
+    return targetCwd && ctx.isProjectTrusted.length >= 1
+      ? Boolean(ctx.isProjectTrusted(path.resolve(targetCwd)))
+      : Boolean(ctx.isProjectTrusted());
+  }
+  if (targetCwd && ctx?.cwd && !sameProjectPath(targetCwd, ctx.cwd)) return false;
+  return Boolean(ctx?.cwd || targetCwd === undefined);
+};
 const combineAbortSignals = (a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined => a && b ? AbortSignal.any([a, b]) : (a ?? b);
 export { isHostSubagentSession };
 export const defaultRoleId = (roles: Map<string, RoleSpec>, settings: EnhanceSettings, ctx?: any, onWarning?: (w: string) => void): string | null =>
@@ -181,6 +188,7 @@ export interface ManagedWorkspace extends WorkspaceRuntime {
   rolesBySession: Map<string, string | null>; baselines: SessionBaselineManager;
   lastSessionId?: string; lastBranchOverrideSig?: string; lastAppliedRoleSig?: string;
   syncSessionLifecycle(ctx: any): Promise<void>;
+  shutdown(): Promise<void>;
 }
 
 export type WorkspaceState = ManagedWorkspace;
@@ -209,6 +217,7 @@ export function createManagedWorkspace(
 
   const sessionPool = new FlowSessionPool(pi, { cwd });
   const worktreeManager = createGitWorktreeManager();
+  const inFlightTasks = new Set<Promise<FlowRunResult>>();
   let activePatchTarget: { flowId: string; handler: LivePatchHandler } | null = null;
 
   const runFlowTask = (fCtx: any, originWs: ManagedWorkspace, isBg: () => boolean, flowId: string, execInput: {
@@ -219,13 +228,16 @@ export function createManagedWorkspace(
   }): Promise<FlowRunResult> => {
     const roleChain = execInput.graphSpec ? execInput.graphSpec.nodes.map((n) => n.id) : execInput.roles.map((r) => r.id);
     ws.syncStatusBar(fCtx);
-    return (async () => {
-      const settle = (res?: FlowRunResult, err?: unknown) => settleManagedFlowOutcome({
-        ws, originWs, ctx: fCtx, flowId, mandate: execInput.mandate, roleChain,
-        isBackground: isBg(), onBackgroundFlowSettled: hooks?.onBackgroundFlowSettled,
-        ...(execInput.preExistingWaitingIds ? { preExistingWaitingIds: execInput.preExistingWaitingIds } : {}),
-        ...(res ? { result: res } : {}), ...(err !== undefined ? { error: err } : {}),
-      });
+    const taskPromise = (async () => {
+      const settle = (res?: FlowRunResult, err?: unknown) => {
+        if (store.isClosed()) return;
+        settleManagedFlowOutcome({
+          ws, originWs, ctx: fCtx, flowId, mandate: execInput.mandate, roleChain,
+          isBackground: isBg(), onBackgroundFlowSettled: hooks?.onBackgroundFlowSettled,
+          ...(execInput.preExistingWaitingIds ? { preExistingWaitingIds: execInput.preExistingWaitingIds } : {}),
+          ...(res ? { result: res } : {}), ...(err !== undefined ? { error: err } : {}),
+        });
+      };
       try {
         let res: FlowRunResult;
         if (execInput.graphSpec) {
@@ -260,6 +272,9 @@ export function createManagedWorkspace(
         ws.syncStatusBar(fCtx);
       }
     })();
+    inFlightTasks.add(taskPromise);
+    void taskPromise.finally(() => { inFlightTasks.delete(taskPromise); }).catch(() => {});
+    return taskPromise;
   };
 
   const ws: ManagedWorkspace = {
@@ -431,6 +446,16 @@ export function createManagedWorkspace(
       if (!background) return await p;
       void p.catch(() => {});
       return { resumed: true, flowId: plan.flowId, cwd, startIndex: plan.startIndex, background: true, status: "running", roleChain: plan.roleChain };
+    },
+    shutdown: async () => {
+      try { room.dispose(); } catch {}
+      if (inFlightTasks.size > 0) {
+        await Promise.race([Promise.allSettled([...inFlightTasks]), Bun.sleep(2_000)]);
+      }
+      try { await sessionPool.disposeAll(); } catch {}
+      try { store.close(); } catch {}
+      ws.trackers.clear();
+      ws.baselines.clear();
     },
   };
   return ws;

@@ -138,7 +138,16 @@ export function collectStaleMandateRootNodeIds(state: FlowMachineState, targetRe
   return [...stale].filter((id) => ![...(ancMap.get(id) ?? [])].some((a) => stale.has(a)));
 }
 
-export function buildStaleMandateNodeEvent(input: { state: FlowMachineState; nodeId: string; readOnly: boolean; store: EnhanceStore; mandateId: string; env: HandoffEnvelope; onSynced?: (goal: string) => void }): FlowEvent | null {
+export function buildStaleMandateNodeEvent(input: {
+  state: FlowMachineState;
+  nodeId: string;
+  stageId?: string;
+  readOnly: boolean;
+  store: EnhanceStore;
+  mandateId: string;
+  env: HandoffEnvelope;
+  onSynced?: (goal: string) => void;
+}): FlowEvent | null {
   const latest = !input.store.isClosed() ? input.store.getMandate(input.mandateId) : null;
   if (!latest) return null;
   const ancs = computeAncestorMap(input.state.spec.nodes).get(input.nodeId) ?? new Set<string>();
@@ -146,13 +155,25 @@ export function buildStaleMandateNodeEvent(input: { state: FlowMachineState; nod
   if (input.env.mandateRev >= latest.rev && staleAncRevs.length === 0) return null;
   const guard = evaluateMandateCompletionGuard(input.store, input.mandateId, { mandateRev: Math.min(input.env.mandateRev, ...staleAncRevs) });
   if (guard.ok) return null;
-  input.state.spec = { ...input.state.spec, goal: guard.latestMandate.goal };
   input.onSynced?.(guard.latestMandate.goal);
   const roots = collectStaleMandateRootNodeIds(input.state, guard.latestMandate.rev, input.env.mandateRev < guard.latestMandate.rev ? input.nodeId : undefined);
   const targets = roots.length > 0 ? roots : [input.nodeId];
-  if (input.state.repairRound >= input.state.maxRepairRounds) return { type: "NODE_BLOCKED", nodeId: input.nodeId, handoff: input.env, reason: guard.feedback };
-  if ((input.state.reconciledMandateRev ?? 0) < guard.latestMandate.rev) return { type: "MANDATE_REVISED", mandateRev: guard.latestMandate.rev, goal: guard.latestMandate.goal, targetNodeIds: targets, feedback: guard.feedback, fromNodeId: input.nodeId, handoff: input.env };
-  return { type: "NODE_REJECTED", nodeId: input.nodeId, handoff: input.env, targetNodeId: targets[0]!, feedback: guard.feedback };
+  if (input.state.repairRound >= input.state.maxRepairRounds) {
+    return {
+      type: "NODE_BLOCKED", nodeId: input.nodeId, ...(input.stageId ? { stageId: input.stageId } : {}),
+      handoff: input.env, reason: guard.feedback, syncedGoal: guard.latestMandate.goal,
+    };
+  }
+  if ((input.state.reconciledMandateRev ?? 0) < guard.latestMandate.rev) {
+    return {
+      type: "MANDATE_REVISED", mandateRev: guard.latestMandate.rev, goal: guard.latestMandate.goal,
+      targetNodeIds: targets, feedback: guard.feedback, fromNodeId: input.nodeId, handoff: input.env,
+    };
+  }
+  return {
+    type: "NODE_REJECTED", nodeId: input.nodeId, ...(input.stageId ? { stageId: input.stageId } : {}),
+    handoff: input.env, targetNodeId: targets[0]!, feedback: guard.feedback, syncedGoal: guard.latestMandate.goal,
+  };
 }
 
 export function verifyFinalFlowContracts(input: { cwd: string; mandate: Mandate | null; initialMandateRev?: number; roles: readonly RoleSpec[]; extraCoverage?: readonly ExpectedCoverageSpec[]; extraContracts?: readonly EvidenceContractSpec[]; extraAcceptance?: readonly string[]; finalEnvelope: HandoffEnvelope | null; scopes?: readonly (VerificationScope | undefined)[] }): string | null {

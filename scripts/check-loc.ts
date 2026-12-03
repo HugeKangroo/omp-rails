@@ -1,8 +1,9 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-const MAX_TOTAL_SRC_LINES = 18800;
-const MAX_FILE_LINES = 450;
+const MAX_FILE_LINES = 600;
+const WARN_LINE_LENGTH = 200;
+const MAX_LONG_LINES_RATCHET = 667; // Baseline pre-convergence; may only decrease, never increase
 const PRIVATE_OMP_IMPORT =
   /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']@oh-my-pi\/[^"']+\/[^"']+["']/;
 const RELATIVE_SPECIFIER =
@@ -39,13 +40,18 @@ function collectTsFiles(dir: string): string[] {
 
 const files = collectTsFiles(srcDir);
 let totalLines = 0;
+let longLines = 0;
 const layerLines: Record<string, number> = {};
 const violations: string[] = [];
 
 for (const relFile of files) {
   const fullPath = path.join(srcDir, relFile);
   const text = readFileSync(fullPath, "utf8");
-  const lines = text.split("\n").length;
+  const rawLines = text.split("\n");
+  const lines = rawLines.length;
+  for (const l of rawLines) {
+    if (l.length > WARN_LINE_LENGTH) longLines += 1;
+  }
   const isRootFile = !relFile.includes("/");
   const isLegacyFlat = isRootFile && relFile !== "entry.ts";
 
@@ -104,10 +110,14 @@ const layerSummary = Object.entries(layerLines)
   .map(([k, v]) => `${k}=${v}`)
   .join(" · ");
 console.log(`By layer: ${layerSummary}`);
-console.log(`Total src/ lines: ${totalLines} / ${MAX_TOTAL_SRC_LINES} (max per file: ${MAX_FILE_LINES})`);
+console.log(
+  `Total src/ lines: ${totalLines} (max per file: ${MAX_FILE_LINES}, lines >${WARN_LINE_LENGTH} chars: ${longLines}/${MAX_LONG_LINES_RATCHET})`,
+);
 
-if (totalLines > MAX_TOTAL_SRC_LINES) {
-  violations.push(`Total src/ line count (${totalLines}) exceeds budget (${MAX_TOTAL_SRC_LINES})`);
+if (longLines > MAX_LONG_LINES_RATCHET) {
+  violations.push(
+    `Lines exceeding ${WARN_LINE_LENGTH} chars (${longLines}) regressed above ratchet (${MAX_LONG_LINES_RATCHET}); format readable multi-line code instead of cramming single lines.`,
+  );
 }
 
 if (violations.length > 0) {

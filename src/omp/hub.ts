@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { diffSnapshots, snapshotWorkspace } from "../core/fs.ts";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
 import { resolveDefaultGlobalRolesDir, resolveEffectiveRoleModelSpec } from "../core/settings.ts";
@@ -59,6 +60,7 @@ export interface WorkspaceHub {
   collectActiveWorkloads(): string[];
   syncGlobalUi(ctx: any, originWs?: ManagedWorkspace): void;
   disposeAll(): void;
+  shutdownAll(): Promise<void>;
 }
 
 function assertExistingDir(targetCwd: string): void {
@@ -75,11 +77,19 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
   const claimerId = `hub-${randomUUID()}`, selfStartToken = captureProcessStartToken(process.pid);
   let primaryCwd = path.resolve(pi?.cwd ?? process.cwd()), foregroundTurnActive = false;
   let wakeupTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastReconcileAtMs = 0;
 
   const clearWakeupTimer = (): void => { if (wakeupTimer !== null) { clearTimeout(wakeupTimer); wakeupTimer = null; } };
   const evaluateTrustFor = (targetCwd: string, ctx?: any) => evaluateWorkspaceTrust({ targetCwd, originCwd: primaryCwd, ctx, trustStorePath });
-  const reconcileAllStores = (): void => {
-    for (const ws of workspaces.values()) if (!ws.store.isClosed()) { try { reconcileJobs(ws.store); } catch {} }
+  const reconcileAllStores = (force = false): void => {
+    const now = Date.now();
+    if (!force && now - lastReconcileAtMs < 1_000) return;
+    lastReconcileAtMs = now;
+    for (const ws of workspaces.values()) {
+      if (!ws.store.isClosed()) {
+        try { reconcileJobs(ws.store); } catch (err) { recordDiagnostic("hub:reconcile", "Failed to reconcile jobs", { cwd: ws.cwd, error: err }); }
+      }
+    }
   };
   const getEffectiveSnapshotFor = (ws: ManagedWorkspace): FlowRoomSnapshot => {
     if (ws.room.hasActiveLeaseOwnership()) return ws.room.getSnapshot();
@@ -396,7 +406,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     },
     getAllFlowSummaries: () => collectAllWorkspaceFlowSummaries(workspaces.values()),
     getAllJobs(status?: BackgroundJob["status"]): BackgroundJob[] {
-      reconcileAllStores();
+      reconcileAllStores(true);
       const jobs: BackgroundJob[] = [];
       for (const ws of workspaces.values()) if (!ws.store.isClosed()) jobs.push(...ws.store.listJobs(status));
       return jobs;
@@ -418,14 +428,17 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         const recHint = r ? ` owner=${r.ownerPid ?? "none"} existing=${JSON.stringify(r.existingArtifacts.slice(0, 4))} missing=${JSON.stringify(r.missingExpectedArtifacts.slice(0, 4))}` : "";
         lines.push(`[flow ${s.flowId}] cwd=${s.cwd} status=${s.status} chain=${s.roleChain.join("->")} stage=${s.currentIndex + 1}/${Math.max(1, s.roleChain.length)} goal=${JSON.stringify(s.goal)}${qHint}${recHint}`);
       }
-      for (const j of hub.getAllRunningJobs()) lines.push(`[job ${j.jobId}] cwd=${j.cwd} status=${j.status} pid=${j.pid} cmd=${JSON.stringify(j.command)}`);
+      const runningJobs: BackgroundJob[] = [];
+      for (const ws of workspaces.values()) if (!ws.store.isClosed()) runningJobs.push(...ws.store.listJobs("running"));
+      for (const j of runningJobs) lines.push(`[job ${j.jobId}] cwd=${j.cwd} status=${j.status} pid=${j.pid} cmd=${JSON.stringify(j.command)}`);
       return lines;
     },
     syncGlobalUi(ctx: any, originWs?: ManagedWorkspace): void {
       reconcileAllStores();
       const fgWs = originWs ?? hub.getWorkspace(ctx), role = fgWs.getActiveRole(ctx), summaries = hub.getAllFlowSummaries();
       const runningFlows = summaries.filter((s) => s.status === "running"), waitingFlows = summaries.filter((s) => s.status === "waiting_input");
-      const runningJobs = hub.getAllRunningJobs();
+      const runningJobs: BackgroundJob[] = [];
+      for (const ws of workspaces.values()) if (!ws.store.isClosed()) runningJobs.push(...ws.store.listJobs("running"));
       if (!role && runningFlows.length === 0 && waitingFlows.length === 0 && runningJobs.length === 0) {
         try { ctx?.ui?.setStatus?.("omp-enhance", undefined); ctx?.ui?.setWidget?.("omp-enhance-flow", undefined); } catch {}
         return;
@@ -440,8 +453,18 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     },
     disposeAll(): void {
       clearWakeupTimer(); pendingWakeups.clear(); foregroundTurnActive = false; inputSync.disposeAll();
-      for (const ws of workspaces.values()) { try { ws.room.dispose(); } catch {} try { ws.store.close(); } catch {} ws.trackers.clear(); ws.baselines.clear(); }
+      for (const ws of workspaces.values()) {
+        try { ws.room.dispose(); } catch (err) { recordDiagnostic("hub:dispose", "Room dispose error", { cwd: ws.cwd, error: err }); }
+        try { ws.store.close(); } catch (err) { recordDiagnostic("hub:dispose", "Store close error", { cwd: ws.cwd, error: err }); }
+        ws.trackers.clear(); ws.baselines.clear();
+      }
       workspaces.clear(); hydratedRoots.clear();
+    },
+    async shutdownAll(): Promise<void> {
+      clearWakeupTimer(); pendingWakeups.clear(); foregroundTurnActive = false; inputSync.disposeAll();
+      const list = [...workspaces.values()];
+      workspaces.clear(); hydratedRoots.clear();
+      await Promise.allSettled(list.map((ws) => ws.shutdown()));
     },
   };
   return hub;

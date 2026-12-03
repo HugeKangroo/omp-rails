@@ -1,3 +1,4 @@
+import { recordDiagnostic } from "./core/diagnostics.ts";
 import { canRoleDispatch, MUTATING_HOST_TOOLS, resolveRoleActiveTools } from "./core/policy.ts";
 import {
   modelSupportsVision,
@@ -33,14 +34,16 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       const ws = hub.getWorkspace(ctx);
       await ws.syncSessionLifecycle(ctx);
       if (!isHostSubagentSession(ctx)) hub.replayUndeliveredSettlements(ctx, ws);
-    } catch {}
+    } catch (err) {
+      recordDiagnostic("entry:lifecycle", "Session lifecycle sync failed", { cwd: ctx?.cwd, error: err });
+    }
   };
   for (const lifecycleEvent of ["session_start", "session_switch", "session_branch", "session_tree"] as const) {
     pi.on(lifecycleEvent, onSessionLifecycle);
   }
 
-  pi.on("session_shutdown", () => {
-    hub.disposeAll();
+  pi.on("session_shutdown", async () => {
+    await hub.shutdownAll();
   });
 
   pi.on("input", (event: any, ctx: any) => {
@@ -50,7 +53,9 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
         const originWs = hub.getWorkspace(c);
         return { originWs, allWorkspaces: hub.hydrateTrackedWorkspaces(originWs, c) };
       });
-    } catch {}
+    } catch (err) {
+      recordDiagnostic("entry:input", "Host input hook failed", { cwd: ctx?.cwd, error: err });
+    }
   });
 
   pi.on("before_agent_start", async (event: any, ctx: any) => {
@@ -108,7 +113,8 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       }
       const existing = Array.isArray(event?.systemPrompt) ? event.systemPrompt : event?.systemPrompt ? [event.systemPrompt] : [];
       return { systemPrompt: [...existing, block] };
-    } catch {
+    } catch (err) {
+      recordDiagnostic("entry:before_agent_start", "Conditioning hook failed", { cwd: ctx?.cwd, error: err });
       return undefined;
     }
   });
@@ -125,7 +131,9 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
         else tracker.completeTurn();
       }
       hub.flushPendingWakeups(ctx);
-    } catch {}
+    } catch (err) {
+      recordDiagnostic("entry:agent_end", "Agent end hook failed", { cwd: ctx?.cwd, error: err });
+    }
   });
 
   pi.on("tool_call", (event: any, ctx: any) => {
@@ -155,7 +163,10 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
         if (m) backupProtectedMediaBaselines(ws.cwd, [m.goal, ...m.constraints, ...m.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
       }
       return decision.block ? decision : undefined;
-    } catch { return undefined; }
+    } catch (err) {
+      recordDiagnostic("entry:tool_call", "Tool guard failed", { cwd: ctx?.cwd, error: err });
+      return undefined;
+    }
   });
 
   pi.on("tool_execution_start", (event: any, ctx: any) => {
@@ -167,7 +178,9 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
         event?.args ?? event?.input,
         event?.toolCallId ?? event?.id,
       );
-    } catch {}
+    } catch (err) {
+      recordDiagnostic("entry:tool_execution_start", "Tool execution start tracking failed", { cwd: ctx?.cwd, error: err });
+    }
   });
 
   pi.on("tool_execution_end", (event: any, ctx: any) => {
@@ -180,7 +193,9 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
         exitCode: typeof event?.exitCode === "number" ? event.exitCode : undefined,
         isError: Boolean(evHasError(event)),
       });
-    } catch {}
+    } catch (err) {
+      recordDiagnostic("entry:tool_execution_end", "Tool execution end tracking failed", { cwd: ctx?.cwd, error: err });
+    }
   });
 
   registerEnhanceTools(pi, hub, fgWorkflow);

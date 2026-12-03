@@ -24,10 +24,15 @@ export function cloneState(state: FlowMachineState): FlowMachineState {
   const workPackages = state.workPackages
     ? Object.fromEntries(Object.entries(state.workPackages).map(([k, p]) => [k, { ...p, nodeIds: [...p.nodeIds], terminalNodeIds: [...p.terminalNodeIds], ...(p.acceptance ? { acceptance: [...p.acceptance] } : {}) }]))
     : undefined;
+  const preparingWorktreeGroups = state.preparingWorktreeGroups
+    ? Object.fromEntries(Object.entries(state.preparingWorktreeGroups).map(([k, ids]) => [k, [...ids]]))
+    : undefined;
   return {
     ...state,
     spec: { ...state.spec, nodes: state.spec.nodes.map((n) => ({ ...n, dependsOn: [...n.dependsOn] })), policies: { ...state.spec.policies } },
     nodes, nodeOrder: [...state.nodeOrder], waves: state.waves.map((w) => [...w]),
+    ...(state.recentRejectionSigs ? { recentRejectionSigs: [...state.recentRejectionSigs] } : {}),
+    ...(preparingWorktreeGroups ? { preparingWorktreeGroups } : {}),
     ...(workPackages ? { workPackages } : {}),
     ...(state.roleSnapshots ? { roleSnapshots: { ...state.roleSnapshots } } : {}),
     ...(state.reuseAttestations ? { reuseAttestations: state.reuseAttestations.map((a) => ({ ...a, artifactShas: { ...a.artifactShas } })) } : {}),
@@ -97,8 +102,22 @@ export function inferNearestWritableAncestor(state: FlowMachineState, fromNodeId
   return candidates[0]?.id ?? null;
 }
 
-const isPureReadOnlyGraph = (state: FlowMachineState, isRoleReadOnly?: (roleId: string) => boolean): boolean =>
-  Boolean(isRoleReadOnly && state.spec.nodes.every((n) => (n.kind === "role" && n.role ? isRoleReadOnly(n.role) : n.kind === "human")));
+function isStandaloneReadOnlyAuditSink(
+  state: FlowMachineState,
+  fromNodeId: string,
+  descMap: ReadonlyMap<string, Set<string>>,
+  isRoleReadOnly?: (roleId: string) => boolean,
+): boolean {
+  if (!isRoleReadOnly) return false;
+  if (fromNodeId.startsWith("wp-")) return false;
+  if (Object.values(state.workPackages ?? {}).some((p) => p.nodeIds.includes(fromNodeId))) return false;
+  if ((descMap.get(fromNodeId)?.size ?? 0) > 0) return false;
+  const primaryNodes = state.spec.nodes.filter((n) => !n.id.startsWith("wp-"));
+  const allReadOnly = primaryNodes.every((n) => (n.kind === "role" && n.role ? isRoleReadOnly(n.role) : n.kind === "human"));
+  if (!allReadOnly) return false;
+  const sinks = primaryNodes.filter((n) => !primaryNodes.some((other) => other.dependsOn.includes(n.id)));
+  return sinks.length === 1 && sinks[0]!.id === fromNodeId;
+}
 
 export function emitTerminalCleanup(next: FlowMachineState, commands: FlowCommand[], kind: "settled" | "conflict" = "settled"): void {
   const disposedSlots = new Set<string>();
@@ -110,7 +129,12 @@ export function emitTerminalCleanup(next: FlowMachineState, commands: FlowComman
       if (!disposedSlots.has(slot)) { disposedSlots.add(slot); commands.push({ type: "DISPOSE_SESSION", nodeId: slot }); }
     }
   }
-  if (next.nodeOrder.some((id) => next.nodes[id]!.worktreePath !== null)) commands.push({ type: "CLEANUP_WORKTREES", flowId: next.flowId });
+  const hadWorktree = next.nodeOrder.some((id) => next.nodes[id]!.worktreePath !== null) || Boolean(next.preparingWorktreeGroups);
+  if (hadWorktree) {
+    for (const id of next.nodeOrder) next.nodes[id]!.worktreePath = null;
+    next.preparingWorktreeGroups = undefined;
+    commands.push({ type: "CLEANUP_WORKTREES", flowId: next.flowId });
+  }
   commands.push({ type: "APPEND_BOARD", entry: { kind: "done", speaker: "flow", target: "all", text: `[${next.status}] ${next.reason ?? next.spec.goal}` } });
   commands.push({ type: "WAKE_COORDINATOR", kind, summary: next.reason ?? next.spec.goal });
 }
@@ -153,11 +177,33 @@ export function dispatchSingleNode(
 ): void {
   const spec = getNodeSpec(next, nodeId)!, rt = next.nodes[nodeId]!;
   if (spec.kind === "role" && rt.effectiveWorkspace === "worktree" && !rt.worktreePath) {
-    const existingGroupWt = spec.worktreeGroup ? next.nodeOrder.map((id) => (getNodeSpec(next, id)?.worktreeGroup === spec.worktreeGroup ? next.nodes[id]!.worktreePath : null)).find(Boolean) : null;
-    if (existingGroupWt) { rt.worktreePath = existingGroupWt; } else {
-      rt.status = "running"; if (!rt.startedAt) rt.startedAt = nowIso;
+    const groupKey = spec.worktreeGroup;
+    const existingGroupWt = groupKey
+      ? next.nodeOrder.map((id) => (getNodeSpec(next, id)?.worktreeGroup === groupKey ? next.nodes[id]!.worktreePath : null)).find(Boolean)
+      : null;
+    if (existingGroupWt) {
+      rt.worktreePath = existingGroupWt;
+    } else if (groupKey && next.preparingWorktreeGroups?.[groupKey]) {
+      if (!next.preparingWorktreeGroups[groupKey]!.includes(nodeId)) {
+        next.preparingWorktreeGroups[groupKey]!.push(nodeId);
+      }
+      rt.status = "running";
+      if (!rt.startedAt) rt.startedAt = nowIso;
+      return;
+    } else {
+      if (groupKey) {
+        next.preparingWorktreeGroups = { ...(next.preparingWorktreeGroups ?? {}), [groupKey]: [nodeId] };
+      }
+      rt.status = "running";
+      if (!rt.startedAt) rt.startedAt = nowIso;
       const base = findUpstreamCommitBase(next, nodeId);
-      commands.push({ type: "PREPARE_WORKTREE", nodeId, ...(spec.worktreeGroup ? { worktreeGroup: spec.worktreeGroup } : {}), ...(base?.commitSha ? { baseCommitSha: base.commitSha } : {}), dependsOn: [...spec.dependsOn] });
+      commands.push({
+        type: "PREPARE_WORKTREE",
+        nodeId,
+        ...(groupKey ? { worktreeGroup: groupKey } : {}),
+        ...(base?.commitSha ? { baseCommitSha: base.commitSha } : {}),
+        dependsOn: [...spec.dependsOn],
+      });
       return;
     }
   }
@@ -339,7 +385,7 @@ export function evaluateFlowSettlement(
 
 export function handleRejection(next: FlowMachineState, fromNodeId: string, feedback: string, explicitTarget: string | undefined, commands: FlowCommand[], nowIso: string, opts?: MachineTransitionOptions): void {
   const fromSpec = getNodeSpec(next, fromNodeId), descMap = computeDescendantMap(next.spec.nodes);
-  if (!explicitTarget && isPureReadOnlyGraph(next, opts?.isRoleReadOnly) && (descMap.get(fromNodeId)?.size ?? 0) === 0) {
+  if (!explicitTarget && isStandaloneReadOnlyAuditSink(next, fromNodeId, descMap, opts?.isRoleReadOnly)) {
     next.nodes[fromNodeId]!.status = "succeeded"; next.nodes[fromNodeId]!.endedAt = nowIso; next.reason = feedback;
     evaluateFlowSettlement(next, commands, nowIso); return;
   }
@@ -349,7 +395,8 @@ export function handleRejection(next: FlowMachineState, fromNodeId: string, feed
     syncWorkPackagesOnState(next, nowIso); evaluateFlowSettlement(next, commands, nowIso); return;
   }
   const sig = `${targetId}:${feedback.trim().toLowerCase().replace(/\s+/g, " ")}`;
-  if (next.lastRejectionSig !== null && next.lastRejectionSig === sig) {
+  const historySigs = next.recentRejectionSigs ?? (next.lastRejectionSig ? [next.lastRejectionSig] : []);
+  if (historySigs.includes(sig)) {
     next.status = "stagnated"; next.endedAt = nowIso; next.reason = "Identical rejection feedback repeated without progress.";
     emitTerminalCleanup(next, commands); return;
   }
@@ -364,6 +411,7 @@ export function handleRejection(next: FlowMachineState, fromNodeId: string, feed
     next.repairRound += 1; roundLabel = next.repairRound;
   }
   next.lastRejectionSig = sig;
+  next.recentRejectionSigs = [...historySigs.slice(-3), sig];
   const dirty = new Set<string>([targetId, ...(descMap.get(targetId) ?? []), fromNodeId]);
   for (const id of dirty) {
     const rt = next.nodes[id]!;
@@ -386,7 +434,11 @@ export function handleMandateRevised(
   next: FlowMachineState, event: Extract<import("../core/graph-types.ts").FlowEvent, { type: "MANDATE_REVISED" }>,
   commands: FlowCommand[], nowIso: string,
 ): void {
-  next.spec = { ...next.spec, goal: event.goal }; next.reconciledMandateRev = event.mandateRev; next.repairRound += 1; next.lastRejectionSig = null;
+  next.spec = { ...next.spec, goal: event.goal };
+  next.reconciledMandateRev = event.mandateRev;
+  next.repairRound += 1;
+  next.lastRejectionSig = null;
+  next.recentRejectionSigs = [];
   if (event.reuseAttestations?.length) {
     next.reuseAttestations = [...(next.reuseAttestations ?? []).filter((a) => !event.reuseAttestations!.some((n) => n.nodeId === a.nodeId && n.toRev === a.toRev)), ...event.reuseAttestations];
   }
@@ -424,9 +476,17 @@ export function handleResilienceRecovery(
   if (activeModel && !rt.triedModels.includes(activeModel)) rt.triedModels.push(activeModel);
   const nextFallback = (spec.fallbackModels ?? []).find((m) => m && !rt.triedModels.includes(m));
   if (nextFallback && spec.kind === "role" && rt.activeStageId) {
-    rt.attempt += 1; rt.currentModel = nextFallback; rt.triedModels.push(nextFallback); rt.status = "running";
-    commands.push({ type: "APPEND_BOARD", entry: { nodeId, kind: "system", speaker: "flow", target: nodeId, text: `模型热切 ${activeModel ?? "default"} → ${nextFallback} (${reason})` } });
-    commands.push({ type: "SWITCH_MODEL_AND_RESUME", nodeId, stageId: rt.activeStageId, nextModel: nextFallback, reason, attempt: rt.attempt });
+    rt.currentModel = nextFallback;
+    rt.triedModels.push(nextFallback);
+    rt.status = "running";
+    commands.push({
+      type: "APPEND_BOARD",
+      entry: { nodeId, kind: "system", speaker: "flow", target: nodeId, text: `模型热切 ${activeModel ?? "default"} → ${nextFallback} (${reason})` },
+    });
+    commands.push({
+      type: "SWITCH_MODEL_AND_RESUME",
+      nodeId, stageId: rt.activeStageId, nextModel: nextFallback, reason, attempt: rt.attempt,
+    });
     return;
   }
   const maxAttempts = spec.maxAttempts ?? 2;

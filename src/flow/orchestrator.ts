@@ -230,7 +230,13 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
   const spec = { ...compiled, nodes: compiled.nodes.map((n) => ({ ...n, maxAttempts: 1 })) };
   const validation = validateFlowGraph({ spec, roles: rolesMap, isGitRepo: false });
   const initialState = createInitialFlowState({ flowId, mandateId: input.mandate.id, cwd: input.cwd, spec, validation, initialHandoffId: input.initialHandoff?.id ?? null, nowIso: new Date().toISOString() });
-  initialState.initialMandateRev = input.initialStageSeq || input.pendingInputHeld ? 1 : input.mandate.rev;
+  if (input.initialStageSeq || input.pendingInputHeld) {
+    const revs = !input.store.isClosed() ? input.store.listMandateRevisions(input.mandate.id) : [];
+    const byFlow = revs.find((r) => r.changedFields.includes("flowId"))?.rev;
+    initialState.initialMandateRev = byFlow ?? revs[0]?.rev ?? input.initialHandoff?.mandateRev ?? input.mandate.rev;
+  } else {
+    initialState.initialMandateRev = input.mandate.rev;
+  }
   initialState.repairRound = input.initialRepairRound ?? 0; initialState.nextStageSeq = input.initialStageSeq ?? 0; initialState.lastRejectionSig = input.initialLastRejectionSig ?? null;
 
   let startIdx = Math.max(0, Math.min(input.startIndex ?? 0, initialState.nodeOrder.length - 1));

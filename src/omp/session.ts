@@ -153,15 +153,31 @@ export function createOmpRoleSessionRunner(
       const nodeKeyId = stepCtx.sessionSlotId ?? stepCtx.nodeId ?? stepCtx.role.id;
       const warmHandle = stepCtx.reuseSession && pool && stepCtx.flowId ? pool.checkoutWarm(stepCtx.flowId, nodeKeyId, stepCtx.cwd) : null;
       let childSession: any = null, stalledInfo: { idleSec: number } | null = null;
-      const watchdog = startStallWatchdog({ timeoutMs: stepCtx.stallTimeoutMs, onStall: (idleSec) => { stalledInfo = { idleSec }; void triggerSessionAbort(true); } });
+      let watchdogRef: ReturnType<typeof startStallWatchdog> | null = null;
       const stageTempDir = createStageTempDir(stepCtx.flowId, stageId), allowedExternalPaths = extractAllowedExternalReadPaths(stepCtx);
       const bindings: ActiveTurnBindings = {
         stepCtx, childTracker, baselineSnap, baselineConfigSnap, stageId, turnStartMessageIndex: 0,
-        stageStartedJobIds: new Set<string>(), submittedEnvelope: null, boundaryViolations: [], touchActivity: () => watchdog.touch(),
+        stageStartedJobIds: new Set<string>(), submittedEnvelope: null, boundaryViolations: [],
+        touchActivity: () => watchdogRef?.touch(),
         activeConsultation: null, consultations: [], visionCapable: warmHandle ? warmHandle.visionCapable : null, stageTempDir, allowedExternalPaths,
       };
       const turnRef = warmHandle ? warmHandle.turnRef : { current: bindings };
       if (warmHandle) warmHandle.turnRef.current = bindings;
+      const triggerSessionAbort = async (isStall = false): Promise<void> => {
+        if (!isStall) cancelledByUser = true;
+        if (abortSent) return;
+        abortSent = true;
+        turnRef.current.activeConsultation?.abortController.abort();
+        await childSession?.abort?.();
+      };
+      const watchdog = startStallWatchdog({
+        timeoutMs: stepCtx.stallTimeoutMs,
+        onStall: (idleSec) => {
+          stalledInfo = { idleSec };
+          void triggerSessionAbort(true);
+        },
+      });
+      watchdogRef = watchdog;
       const collectObservedCalls = (): ObservedToolCall[] => {
         const cur = turnRef.current, calls = new Map<string, ObservedToolCall>();
         for (const call of cur.childTracker.getObservedCalls()) calls.set(call.toolCallId, call);
@@ -366,11 +382,6 @@ export function createOmpRoleSessionRunner(
         sessionStreamEvents += 1; watchdog.touch();
         turnRef.current.stepCtx.observer?.onSessionActivity?.(turnRef.current.stageId, typeof ev?.type === "string" ? ev.type : "streaming");
       }) : null;
-      const triggerSessionAbort = async (isStall = false): Promise<void> => {
-        if (!isStall) cancelledByUser = true;
-        if (abortSent) return;
-        abortSent = true; turnRef.current.activeConsultation?.abortController.abort(); await childSession?.abort?.();
-      };
       const onExternalAbort = () => { void triggerSessionAbort(false); };
       let shouldKeepWarm = false;
       try {

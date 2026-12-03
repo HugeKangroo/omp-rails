@@ -107,7 +107,13 @@ export function validateFlowGraph(input: {
 
   const byId = new Map<string, FlowNodeSpec>();
   for (const node of spec.nodes) {
-    if (!NODE_ID_RE.test(node.id)) issues.push({ code: "invalid_node_id", nodeId: node.id, message: `Invalid node id "${node.id}". Use 1-32 lowercase [a-z0-9_-] starting with a-z0-9.` });
+    if (!NODE_ID_RE.test(node.id)) {
+      issues.push({
+        code: "invalid_node_id",
+        nodeId: node.id,
+        message: `Invalid node id "${node.id}". Use 1-64 lowercase [a-z0-9_-] starting with a-z0-9.`,
+      });
+    }
     if (byId.has(node.id)) issues.push({ code: "duplicate_node_id", nodeId: node.id, message: `Duplicate node id "${node.id}".` });
     else byId.set(node.id, node);
     effectiveWorkspaceByNode[node.id] = node.workspace ?? "inherit";

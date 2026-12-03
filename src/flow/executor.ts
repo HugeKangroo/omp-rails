@@ -51,18 +51,32 @@ export async function executeFlowGraph(
     : createInitialFlowState({
         flowId: input.flowId, mandateId: input.mandate.id, cwd: input.cwd,
         spec: effectiveSpec, validation: input.validation, initialHandoffId: input.initialHandoff?.id ?? null,
-        roleSnapshots: snapshotReferencedRoles(effectiveSpec, input.roles), nowIso: nowIso(),
+        roleSnapshots: snapshotReferencedRoles(effectiveSpec, input.roles),
+        initialMandateRev: input.mandate.rev, initialGoal: input.mandate.goal, nowIso: nowIso(),
       });
   if (!state.roleSnapshots) state.roleSnapshots = snapshotReferencedRoles(state.spec, input.roles);
-  if (state.initialMandateRev === undefined) state.initialMandateRev = input.initialState ? 1 : input.mandate.rev;
+  if (state.initialMandateRev === undefined) {
+    if (input.initialState && !input.store.isClosed()) {
+      const revs = input.store.listMandateRevisions(input.mandate.id);
+      const byFlow = revs.find((r) => r.changedFields.includes("flowId"))?.rev;
+      const byGoal = revs.find((r) => r.goal === (state.initialGoal ?? state.spec.goal))?.rev;
+      state.initialMandateRev = byFlow ?? byGoal ?? revs[0]?.rev ?? input.initialHandoff?.mandateRev ?? input.mandate.rev;
+    } else {
+      state.initialMandateRev = input.mandate.rev;
+    }
+  }
   if (state.initialGoal === undefined) state.initialGoal = input.initialState ? state.spec.goal : input.mandate.goal;
   const roleOf = (roleId: string): RoleSpec | undefined => state.roleSnapshots?.[roleId] ?? input.roles.get(roleId);
   const isRo = (roleId: string): boolean => isRoleReadOnly(roleOf(roleId));
   const initialMandateRev = state.initialMandateRev, initialGoal = state.initialGoal;
+  let lastSyncedGoal = state.spec.goal;
   const resolveLiveMandate = (): Mandate => {
     const latest = !input.store.isClosed() ? input.store.getMandate(input.mandate.id) : null;
     const eff = latest && latest.rev >= input.mandate.rev ? latest : input.mandate;
-    if (eff.goal !== state.spec.goal) { state.spec = { ...state.spec, goal: eff.goal }; input.observer?.onMandateSynced?.(eff.goal); }
+    if (eff.goal !== lastSyncedGoal) {
+      lastSyncedGoal = eff.goal;
+      input.observer?.onMandateSynced?.(eff.goal);
+    }
     return eff;
   };
   const syncLiveReuseAttestations = (): void => {
@@ -91,7 +105,7 @@ export async function executeFlowGraph(
   const onExternalAbort = () => pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." });
   input.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
-  const launchAsync = (nodeId: string, fn: (nodeSignal: AbortSignal, isInternalAbort: () => boolean) => Promise<void>): void => {
+  const launchAsync = (nodeId: string, fn: (nodeSignal: AbortSignal, isInternalAbort: () => boolean) => Promise<void>, stageId?: string): void => {
     const ac = new AbortController();
     nodeAborts.set(nodeId, ac);
     const effSignal = input.signal ? AbortSignal.any([input.signal, ac.signal]) : ac.signal;
@@ -100,7 +114,7 @@ export async function executeFlowGraph(
       if (isInternalAbort()) return;
       if (input.propagateRunnerException) { uncaughtRunnerError = err; pushEvent({ type: "FLOW_CANCEL", reason: "Runner exception" }); return; }
       const msg = err instanceof Error ? err.message : String(err);
-      pushEvent({ type: "NODE_HOST_ERROR", nodeId, error: msg, retryable: false });
+      pushEvent({ type: "NODE_HOST_ERROR", nodeId, ...(stageId ? { stageId } : {}), error: msg, retryable: false });
     }).finally(() => {
       if (inFlight.get(nodeId) === p) inFlight.delete(nodeId);
       if (nodeAborts.get(nodeId) === ac) nodeAborts.delete(nodeId);
@@ -111,9 +125,18 @@ export async function executeFlowGraph(
 
   const executeRoleDispatch = async (cmd: Extract<FlowCommand, { type: "DISPATCH_ROLE_NODE" }>, nodeSignal: AbortSignal, isInternalAbort: () => boolean, preemptDepth = 0): Promise<void> => {
     const spec = state.spec.nodes.find((n) => n.id === cmd.nodeId);
-    if (!spec || !spec.role) { pushEvent({ type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, error: `Missing role spec for node "${cmd.nodeId}".`, retryable: false }); return; }
+    if (!spec || !spec.role) { pushEvent({ type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, stageId: cmd.stageId, error: `Missing role spec for node "${cmd.nodeId}".`, retryable: false }); return; }
     const baseRole = roleOf(spec.role);
-    if (!baseRole) { pushEvent({ type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, error: `Role "${spec.role}" could not be resolved from frozen snapshots.`, retryable: false }); return; }
+    if (!baseRole) {
+      pushEvent({
+        type: "NODE_HOST_ERROR",
+        nodeId: cmd.nodeId,
+        stageId: cmd.stageId,
+        error: `Role "${spec.role}" could not be resolved from frozen snapshots.`,
+        retryable: false,
+      });
+      return;
+    }
     const effCwd = cmd.worktreePath ?? input.cwd;
     const isWpNode = spec.id.startsWith("wp-");
     const baseInitialHo = wpCoord.getInitialHandoff(spec.id, spec.parentGroupId) ?? input.initialHandoff ?? null;
@@ -122,7 +145,7 @@ export async function executeFlowGraph(
     const concurrentPeerWritableGlobs = !cmd.worktreePath ? computeConcurrentPeerWritableGlobs(state, spec, roleOf) : [];
     const downstreamObligations = computeDownstreamObligations(state, spec.id);
     const narrowed = resolveNodeEffectiveRole(baseRole, spec);
-    if (!narrowed.ok) { pushEvent({ type: "NODE_VIOLATION", nodeId: cmd.nodeId, violations: spec.writableScope ?? [], reason: narrowed.reason }); return; }
+    if (!narrowed.ok) { pushEvent({ type: "NODE_VIOLATION", nodeId: cmd.nodeId, stageId: cmd.stageId, violations: spec.writableScope ?? [], reason: narrowed.reason }); return; }
     const currentMandate = resolveLiveMandate();
     const contractTargetId = resolveGraphContractTargetNodeId(state.spec.nodes, roleOf);
     const writableSinks = state.spec.nodes.filter((n) => !n.id.startsWith("wp-") && n.kind === "role" && n.role && !isRo(n.role) && !state.spec.nodes.some((d) => !d.id.startsWith("wp-") && d.dependsOn.includes(n.id) && state.nodes[d.id]?.status !== "skipped"));
@@ -181,18 +204,23 @@ export async function executeFlowGraph(
           pushEvent({ type: "MANDATE_REVISED", mandateRev: latestM.rev, goal: latestM.goal, targetNodeIds: roots, feedback: "Mandate was revised mid-stage; supersede prior draft and execute strictly against the latest revision.", fromNodeId: cmd.nodeId });
           return;
         }
-        await executeRoleDispatch({ ...cmd, stageId: `${cmd.stageId}-rev${preemptDepth + 1}`, reuseSession: false, repairFeedback: "Mandate was revised mid-stage; supersede prior draft and execute strictly against the latest revision." }, nodeSignal, isInternalAbort, preemptDepth + 1);
+        const nextStageId = `${cmd.stageId}-rev${preemptDepth + 1}`;
+        pushEvent({ type: "NODE_DISPATCHED", nodeId: cmd.nodeId, attempt: cmd.attempt, stageId: nextStageId });
+        await executeRoleDispatch({
+          ...cmd, stageId: nextStageId, reuseSession: false,
+          repairFeedback: "Mandate was revised mid-stage; supersede prior draft and execute strictly against the latest revision.",
+        }, nodeSignal, isInternalAbort, preemptDepth + 1);
         return;
       }
       if (res.status === "cancelled") {
         if (input.signal?.aborted || input.observer?.isCancelled?.()) pushEvent({ type: "FLOW_CANCEL", reason: res.reason });
         return;
       }
-      if (res.status === "violation") { pushEvent({ type: "NODE_VIOLATION", nodeId: cmd.nodeId, violations: res.violations, reason: res.reason }); return; }
-      if (res.status === "aborted_by_supervisor") { pushEvent({ type: "NODE_ABORTED_BY_SUPERVISOR", nodeId: cmd.nodeId, reason: res.reason }); return; }
-      if (res.status === "stalled") { pushEvent({ type: "NODE_STALLED", nodeId: cmd.nodeId, idleSec: res.idleSec, currentModel: res.modelLabel }); return; }
+      if (res.status === "violation") { pushEvent({ type: "NODE_VIOLATION", nodeId: cmd.nodeId, stageId: cmd.stageId, violations: res.violations, reason: res.reason }); return; }
+      if (res.status === "aborted_by_supervisor") { pushEvent({ type: "NODE_ABORTED_BY_SUPERVISOR", nodeId: cmd.nodeId, stageId: cmd.stageId, reason: res.reason }); return; }
+      if (res.status === "stalled") { pushEvent({ type: "NODE_STALLED", nodeId: cmd.nodeId, stageId: cmd.stageId, idleSec: res.idleSec, currentModel: res.modelLabel }); return; }
       pushEvent({
-        type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, error: res.reason,
+        type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, stageId: cmd.stageId, error: res.reason,
         retryable: res.status === "host_error" ? Boolean(res.retryable) : false,
         ...(res.status === "host_error" && res.modelLabel ? { currentModel: res.modelLabel } : {}),
       });
@@ -206,30 +234,46 @@ export async function executeFlowGraph(
     }
     steps.push({ stepIndex: state.nodeOrder.indexOf(cmd.nodeId), roleId: effRole.id, round: cmd.repairRound, envelope: env });
     if (env.verdict === "needs_input") {
-      pushEvent({ type: "NODE_NEEDS_INPUT", nodeId: cmd.nodeId, handoff: env, questions: env.questionsForUser ?? [env.summary], sessionWarm: res.sessionWarm });
+      pushEvent({ type: "NODE_NEEDS_INPUT", nodeId: cmd.nodeId, stageId: cmd.stageId, handoff: env, questions: env.questionsForUser ?? [env.summary], sessionWarm: res.sessionWarm });
       return;
     }
-    if (env.verdict === "blocked") { pushEvent({ type: "NODE_BLOCKED", nodeId: cmd.nodeId, handoff: env, reason: env.summary }); return; }
+    if (env.verdict === "blocked") { pushEvent({ type: "NODE_BLOCKED", nodeId: cmd.nodeId, stageId: cmd.stageId, handoff: env, reason: env.summary }); return; }
     const hasDownstream = state.spec.nodes.some((n) => n.dependsOn.includes(cmd.nodeId) && state.nodes[n.id]?.status !== "skipped");
     const holdForPending = (openInputs: readonly { text: string }[]): void => {
-      const rt = state.nodes[cmd.nodeId];
-      if (rt) { rt.lastHandoff = env; rt.status = "ready"; rt.activeStageId = null; }
-      state.lastHandoffId = env.id; state.status = "interrupted"; state.pendingInputHeld = true;
-      state.reason = formatPendingHoldReason(openInputs); state.endedAt = nowIso();
-      input.onStateChange?.(state);
+      pushEvent({
+        type: "FLOW_HOLD_PENDING_INPUT",
+        nodeId: cmd.nodeId,
+        stageId: cmd.stageId,
+        handoff: env,
+        reason: formatPendingHoldReason(openInputs),
+      });
     };
     syncLiveReuseAttestations();
     if (env.verdict === "rejected") {
       const wRej = !hasDownstream ? await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, nodeSignal) : { settled: true, openInputs: [] };
-      const staleRej = buildStaleMandateNodeEvent({ state, nodeId: cmd.nodeId, readOnly: isRoleReadOnly(effRole), store: input.store, mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g) });
+      if (isInternalAbort()) return;
+      if (input.signal?.aborted || input.observer?.isCancelled?.()) { pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." }); return; }
+      const staleRej = buildStaleMandateNodeEvent({
+        state, nodeId: cmd.nodeId, stageId: cmd.stageId, readOnly: isRoleReadOnly(effRole),
+        store: input.store, mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g),
+      });
       if (staleRej) { pushEvent(staleRej); return; }
       if (!wRej.settled) { holdForPending(wRej.openInputs); return; }
-      pushEvent({ type: "NODE_REJECTED", nodeId: cmd.nodeId, handoff: env, ...(effRepairTarget !== "user" && state.nodes[effRepairTarget] ? { targetNodeId: effRepairTarget } : {}), feedback: env.feedbackForUpstream ?? env.summary });
+      pushEvent({
+        type: "NODE_REJECTED", nodeId: cmd.nodeId, stageId: cmd.stageId, handoff: env,
+        ...(effRepairTarget !== "user" && state.nodes[effRepairTarget] ? { targetNodeId: effRepairTarget } : {}),
+        feedback: env.feedbackForUpstream ?? env.summary,
+      });
       return;
     }
     const wOk = !hasDownstream ? await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, nodeSignal) : { settled: true, openInputs: [] };
+    if (isInternalAbort()) return;
+    if (input.signal?.aborted || input.observer?.isCancelled?.()) { pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." }); return; }
     syncLiveReuseAttestations();
-    const staleEv = buildStaleMandateNodeEvent({ state, nodeId: cmd.nodeId, readOnly: isRoleReadOnly(effRole), store: input.store, mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g) });
+    const staleEv = buildStaleMandateNodeEvent({
+      state, nodeId: cmd.nodeId, stageId: cmd.stageId, readOnly: isRoleReadOnly(effRole),
+      store: input.store, mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g),
+    });
     if (staleEv) { pushEvent(staleEv); return; }
     if (!wOk.settled) { holdForPending(wOk.openInputs); return; }
     let commitRef: string | null = (previewUpdated as { commitRef: string; commitSha: string } | null)?.commitRef ?? null;
@@ -238,12 +282,13 @@ export async function executeFlowGraph(
       commitRef = await input.worktreeManager.commitNodeWorktree({
         worktreePath: cmd.worktreePath, flowId: input.flowId, nodeId: cmd.nodeId, summary: env.summary,
       });
+      if (isInternalAbort()) return;
     }
-    pushEvent({ type: "NODE_SUCCEEDED", nodeId: cmd.nodeId, handoff: env, sessionWarm: res.sessionWarm, commitRef, commitSha });
+    pushEvent({ type: "NODE_SUCCEEDED", nodeId: cmd.nodeId, stageId: cmd.stageId, handoff: env, sessionWarm: res.sessionWarm, commitRef, commitSha });
   };
 
   const runRoleDispatch = (cmd: Extract<FlowCommand, { type: "DISPATCH_ROLE_NODE" }>): void => {
-    launchAsync(cmd.nodeId, (nodeSignal, isInternalAbort) => executeRoleDispatch(cmd, nodeSignal, isInternalAbort));
+    launchAsync(cmd.nodeId, (nodeSignal, isInternalAbort) => executeRoleDispatch(cmd, nodeSignal, isInternalAbort), cmd.stageId);
   };
 
   const executeCommands = async (commands: readonly FlowCommand[]): Promise<void> => {
@@ -263,13 +308,19 @@ export async function executeFlowGraph(
           break;
         }
         case "PREPARE_WORKTREE":
-          launchAsync(cmd.nodeId, async () => {
+          launchAsync(cmd.nodeId, async (_sig, isInternalAbort) => {
             if (!input.worktreeManager) throw new Error(`Worktree manager unavailable for node "${cmd.nodeId}".`);
             const wt = await input.worktreeManager.prepareNodeWorktree({
               cwd: input.cwd, flowId: input.flowId, nodeId: cmd.worktreeGroup ?? cmd.nodeId,
               ...(cmd.baseCommitSha ? { baseCommitSha: cmd.baseCommitSha } : {}),
             });
-            pushEvent({ type: "NODE_WORKTREE_READY", nodeId: cmd.nodeId, worktreePath: wt.worktreePath });
+            if (isInternalAbort()) return;
+            pushEvent({
+              type: "NODE_WORKTREE_READY",
+              nodeId: cmd.nodeId,
+              ...(cmd.worktreeGroup ? { worktreeGroup: cmd.worktreeGroup } : {}),
+              worktreePath: wt.worktreePath,
+            });
           });
           break;
         case "DISPATCH_ROLE_NODE":
@@ -293,7 +344,7 @@ export async function executeFlowGraph(
               modelOverride: cmd.nextModel,
               repairFeedback: `Previous attempt interrupted (${cmd.reason}); switched model to ${cmd.nextModel}. Continue and call enhance_handoff when done.`,
             }, nodeSignal, isInternalAbort);
-          });
+          }, cmd.stageId);
           break;
         case "RUN_GATE_NODE":
           launchAsync(cmd.nodeId, async (nodeSignal, isInternalAbort) => {
@@ -309,8 +360,11 @@ export async function executeFlowGraph(
             } else { g = await evalGate(cmd.worktreePath ?? input.cwd); }
             if (isInternalAbort()) return;
             steps.push({ stepIndex: state.nodeOrder.indexOf(cmd.nodeId), roleId: cmd.nodeId, round: state.nodes[cmd.nodeId]!.repairRound, envelope: g.handoff });
-            pushEvent({ type: "GATE_COMPLETED", nodeId: cmd.nodeId, passed: g.passed, evidence: g.evidence, handoff: g.handoff, ...(g.feedback ? { feedback: g.feedback } : {}) });
-          });
+            pushEvent({
+              type: "GATE_COMPLETED", nodeId: cmd.nodeId, stageId: cmd.stageId,
+              passed: g.passed, evidence: g.evidence, handoff: g.handoff, ...(g.feedback ? { feedback: g.feedback } : {}),
+            });
+          }, cmd.stageId);
           break;
         case "RUN_MERGE_NODE":
           launchAsync(cmd.nodeId, async (_nodeSignal, isInternalAbort) => {
@@ -325,8 +379,11 @@ export async function executeFlowGraph(
               feedbackForUpstream: null, observedUsage: { inputTokens: 0, outputTokens: 0, costUsd: 0 }, createdAt: nowIso(),
             };
             if (!input.store.isClosed()) input.store.saveHandoff(handoff);
-            pushEvent({ type: "MERGE_COMPLETED", nodeId: cmd.nodeId, ok: m.ok, mergedRef: m.mergedRef, mergedCommitSha: m.mergedCommitSha, summary: m.summary, conflicts: m.conflicts, handoff });
-          });
+            pushEvent({
+              type: "MERGE_COMPLETED", nodeId: cmd.nodeId, stageId: cmd.stageId, ok: m.ok,
+              mergedRef: m.mergedRef, mergedCommitSha: m.mergedCommitSha, summary: m.summary, conflicts: m.conflicts, handoff,
+            });
+          }, cmd.stageId);
           break;
         case "ABORT_NODE":
           nodeAborts.get(cmd.nodeId)?.abort();

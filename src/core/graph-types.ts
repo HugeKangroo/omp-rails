@@ -96,7 +96,8 @@ export interface MandateReuseAttestation {
 export interface FlowMachineState {
   flowId: string; mandateId: string; cwd: string; spec: FlowGraphSpec; status: FlowMachineStatus;
   nodes: Record<string, FlowNodeRuntime>; nodeOrder: string[]; waves: string[][];
-  repairRound: number; maxRepairRounds: number; lastRejectionSig: string | null;
+  repairRound: number; maxRepairRounds: number; lastRejectionSig: string | null; recentRejectionSigs?: string[];
+  preparingWorktreeGroups?: Record<string, string[]>;
   nextStageSeq: number; nextWorkPackageSeq?: number; boardSeq: number; initialHandoffId: string | null; lastHandoffId: string | null;
   deliveryNodeId?: string | null; workPackages?: Record<string, WorkPackageRecord>;
   mergedRef: string | null; mergedCommitSha?: string | null; reason?: string;
@@ -110,20 +111,31 @@ export type FlowEvent =
   | { type: "FLOW_START" }
   | { type: "FLOW_RESUME"; replyText?: string; targetNodeId?: string }
   | { type: "FLOW_CANCEL"; reason?: string }
+  | { type: "FLOW_HOLD_PENDING_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; reason: string }
   | { type: "USER_STEER"; steerId: string; seq?: number; text: string; targetNodeId?: string; targetRole?: string }
   | { type: "MANDATE_REVISED"; mandateRev: number; goal: string; feedback: string; targetNodeIds: string[]; reuseAttestations?: MandateReuseAttestation[]; fromNodeId?: string; handoff?: HandoffEnvelope }
-  | { type: "NODE_WORKTREE_READY"; nodeId: string; worktreePath: string }
+  | { type: "NODE_WORKTREE_READY"; nodeId: string; worktreeGroup?: string; worktreePath: string }
   | { type: "NODE_DISPATCHED"; nodeId: string; attempt: number; stageId: string; modelLabel?: string }
-  | { type: "NODE_SUCCEEDED"; nodeId: string; handoff: HandoffEnvelope; sessionWarm?: boolean; commitRef?: string | null; commitSha?: string | null }
-  | { type: "NODE_NEEDS_INPUT"; nodeId: string; handoff: HandoffEnvelope; questions: string[]; sessionWarm?: boolean }
-  | { type: "NODE_REJECTED"; nodeId: string; handoff: HandoffEnvelope; targetNodeId?: string; feedback: string }
-  | { type: "NODE_BLOCKED"; nodeId: string; handoff?: HandoffEnvelope; reason: string }
-  | { type: "NODE_VIOLATION"; nodeId: string; violations: string[]; reason: string }
-  | { type: "NODE_ABORTED_BY_SUPERVISOR"; nodeId: string; reason: string }
-  | { type: "NODE_HOST_ERROR"; nodeId: string; error: string; retryable: boolean; currentModel?: string }
-  | { type: "NODE_STALLED"; nodeId: string; idleSec: number; currentModel?: string }
-  | { type: "GATE_COMPLETED"; nodeId: string; passed: boolean; evidence: VerificationEvidenceRecord; handoff?: HandoffEnvelope; feedback?: string }
-  | { type: "MERGE_COMPLETED"; nodeId: string; ok: boolean; mergedRef?: string | null; mergedCommitSha?: string | null; summary: string; conflicts?: string[]; handoff?: HandoffEnvelope }
+  | { type: "NODE_SUCCEEDED"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; sessionWarm?: boolean; commitRef?: string | null; commitSha?: string | null }
+  | { type: "NODE_NEEDS_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; questions: string[]; sessionWarm?: boolean }
+  | { type: "NODE_REJECTED"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; targetNodeId?: string; feedback: string; syncedGoal?: string }
+  | { type: "NODE_BLOCKED"; nodeId: string; stageId?: string; handoff?: HandoffEnvelope; reason: string; syncedGoal?: string }
+  | { type: "NODE_VIOLATION"; nodeId: string; stageId?: string; violations: string[]; reason: string }
+  | { type: "NODE_ABORTED_BY_SUPERVISOR"; nodeId: string; stageId?: string; reason: string }
+  | { type: "NODE_HOST_ERROR"; nodeId: string; stageId?: string; error: string; retryable: boolean; currentModel?: string }
+  | { type: "NODE_STALLED"; nodeId: string; stageId?: string; idleSec: number; currentModel?: string }
+  | { type: "GATE_COMPLETED"; nodeId: string; stageId?: string; passed: boolean; evidence: VerificationEvidenceRecord; handoff?: HandoffEnvelope; feedback?: string }
+  | {
+      type: "MERGE_COMPLETED";
+      nodeId: string;
+      stageId?: string;
+      ok: boolean;
+      mergedRef?: string | null;
+      mergedCommitSha?: string | null;
+      summary: string;
+      conflicts?: string[];
+      handoff?: HandoffEnvelope;
+    }
   | { type: "HUMAN_RESOLVED"; nodeId: string; replyText: string }
   | { type: "GRAPH_PATCH"; patch: FlowGraphPatch; validated?: GraphValidationResult };
 

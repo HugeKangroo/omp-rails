@@ -18,12 +18,26 @@ import type { RoleSpec } from "../core/types.ts";
 
 export { areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, type MachineTransitionOptions };
 
-const TERMINAL_FLOW_STATUSES = new Set([
+const SETTLED_FLOW_STATUSES = new Set([
   "completed", "blocked", "stagnated", "rejected_max_rounds",
   "violation", "aborted_by_supervisor", "failed", "cancelled",
 ]);
 
-export const isFlowTerminal = (status: FlowMachineState["status"]): boolean => TERMINAL_FLOW_STATUSES.has(status);
+const RESUMABLE_FLOW_STATUSES = new Set([
+  "waiting_input", "interrupted", "failed", "cancelled",
+]);
+
+/** True when the current execution loop has reached a settled outcome (note: failed/cancelled remain explicitly resumable via FLOW_RESUME). */
+export const isFlowTerminal = (status: FlowMachineState["status"]): boolean => SETTLED_FLOW_STATUSES.has(status);
+export const isFlowResumable = (status: FlowMachineState["status"]): boolean => RESUMABLE_FLOW_STATUSES.has(status);
+
+function isStaleNodeEvent(state: FlowMachineState, nodeId: string, eventStageId?: string): boolean {
+  const rt = state.nodes[nodeId];
+  if (!rt || isFlowTerminal(state.status) || state.status !== "running") return true;
+  if (rt.status !== "running") return true;
+  if (eventStageId && rt.activeStageId && rt.activeStageId !== eventStageId) return true;
+  return false;
+}
 
 export function createInitialFlowState(input: {
   flowId: string;
@@ -33,6 +47,8 @@ export function createInitialFlowState(input: {
   validation: GraphValidationResult;
   initialHandoffId?: string | null;
   roleSnapshots?: Record<string, RoleSpec>;
+  initialMandateRev?: number;
+  initialGoal?: string;
   nowIso: string;
 }): FlowMachineState {
   const effectiveSpec = input.validation.normalizedSpec ?? input.spec;
@@ -51,6 +67,8 @@ export function createInitialFlowState(input: {
     nextStageSeq: 0, boardSeq: 0, initialHandoffId: input.initialHandoffId ?? null,
     lastHandoffId: input.initialHandoffId ?? null, mergedRef: null,
     ...(input.roleSnapshots ? { roleSnapshots: { ...input.roleSnapshots } } : {}),
+    ...(input.initialMandateRev !== undefined ? { initialMandateRev: input.initialMandateRev } : {}),
+    ...(input.initialGoal !== undefined ? { initialGoal: input.initialGoal } : {}),
     startedAt: null, endedAt: null,
   };
 }
@@ -75,7 +93,7 @@ export function transitionFlow(
       return finish();
     }
     case "FLOW_RESUME": {
-      if (next.status !== "waiting_input" && next.status !== "interrupted" && next.status !== "failed" && next.status !== "cancelled") {
+      if (!isFlowResumable(next.status)) {
         return { state: next, commands };
       }
       const waitingNodes = next.nodeOrder.filter((id) => next.nodes[id]!.status === "waiting_input");
@@ -128,14 +146,12 @@ export function transitionFlow(
         if (spec.kind !== "human" || rt.status !== "waiting_input") continue;
         const evalRes = evaluateHumanReply(spec.human ?? { prompt: rt.questionPrompt ?? "" }, trimmedReply ?? "");
         if (evalRes.decision === "invalid") {
-          next.status = prevStatus;
           next.reason = evalRes.reason ?? formatWaitingNodesReason(next, waitingNodes);
           return finish();
         }
         if (evalRes.decision === "hold") {
           rt.lastReply = trimmedReply!;
           appendHumanReply(id, rt.questionPrompt, "hold");
-          next.status = prevStatus;
           next.reason = evalRes.reason ?? formatWaitingNodesReason(next, waitingNodes);
           return finish();
         }
@@ -185,10 +201,33 @@ export function transitionFlow(
         const rt = next.nodes[id]!;
         if (rt.status === "running") commands.push({ type: "ABORT_NODE", nodeId: id, reason: next.reason });
         if (rt.status === "running" || rt.status === "ready" || rt.status === "pending" || rt.status === "waiting_input" || rt.status === "retrying") {
-          rt.status = "cancelled"; rt.endedAt = nowIso;
+          rt.status = "cancelled"; rt.activeStageId = null; rt.endedAt = nowIso;
         }
       }
       emitTerminalCleanup(next, commands);
+      return finish();
+    }
+    case "FLOW_HOLD_PENDING_INPUT": {
+      if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      const rt = next.nodes[event.nodeId]!;
+      rt.lastHandoff = event.handoff;
+      rt.lastHandoffId = event.handoff.id;
+      rt.status = "ready";
+      rt.activeStageId = null;
+      for (const id of next.nodeOrder) {
+        if (id === event.nodeId) continue;
+        const sibling = next.nodes[id]!;
+        if (sibling.status === "running" || sibling.status === "retrying") {
+          commands.push({ type: "ABORT_NODE", nodeId: id, reason: "Paused while flow awaits user input adjudication." });
+          sibling.status = "ready";
+          sibling.activeStageId = null;
+        }
+      }
+      next.lastHandoffId = event.handoff.id;
+      next.status = "interrupted";
+      next.pendingInputHeld = true;
+      next.reason = event.reason;
+      next.endedAt = nowIso;
       return finish();
     }
     case "USER_STEER": {
@@ -206,13 +245,27 @@ export function transitionFlow(
     case "NODE_WORKTREE_READY": {
       const rt = next.nodes[event.nodeId];
       if (!rt || next.status !== "running") return { state: next, commands };
-      rt.worktreePath = event.worktreePath; rt.status = "ready";
-      dispatchSingleNode(next, event.nodeId, commands, nowIso);
+      const groupKey = event.worktreeGroup ?? getNodeSpec(next, event.nodeId)?.worktreeGroup;
+      const waiters = groupKey && next.preparingWorktreeGroups?.[groupKey]
+        ? [...next.preparingWorktreeGroups[groupKey]!]
+        : [event.nodeId];
+      if (groupKey && next.preparingWorktreeGroups) {
+        const nextGroups = { ...next.preparingWorktreeGroups };
+        delete nextGroups[groupKey];
+        next.preparingWorktreeGroups = Object.keys(nextGroups).length > 0 ? nextGroups : undefined;
+      }
+      for (const wId of waiters) {
+        const wRt = next.nodes[wId];
+        if (!wRt || wRt.status !== "running") continue;
+        wRt.worktreePath = event.worktreePath;
+        wRt.status = "ready";
+        dispatchSingleNode(next, wId, commands, nowIso);
+      }
       return finish();
     }
     case "NODE_DISPATCHED": {
       const rt = next.nodes[event.nodeId];
-      if (rt) {
+      if (rt && rt.status === "running") {
         rt.activeStageId = event.stageId;
         if (event.modelLabel) {
           rt.currentModel = event.modelLabel;
@@ -222,9 +275,9 @@ export function transitionFlow(
       return finish();
     }
     case "NODE_SUCCEEDED": {
-      const rt = next.nodes[event.nodeId];
-      if (!rt || isFlowTerminal(next.status)) return { state: next, commands };
-      rt.status = "succeeded"; rt.endedAt = nowIso; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
+      if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      const rt = next.nodes[event.nodeId]!;
+      rt.status = "succeeded"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.lastError = null; rt.lastRepairFeedback = null; rt.questionsForUser = []; rt.escalatedModel = null;
       rt.sessionResidency = event.sessionWarm ? "warm" : "disposed";
       if (event.commitRef) rt.commitRef = event.commitRef;
@@ -243,9 +296,9 @@ export function transitionFlow(
       return finish();
     }
     case "NODE_NEEDS_INPUT": {
-      const rt = next.nodes[event.nodeId];
-      if (!rt || isFlowTerminal(next.status)) return { state: next, commands };
-      rt.status = "waiting_input"; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
+      if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      const rt = next.nodes[event.nodeId]!;
+      rt.status = "waiting_input"; rt.activeStageId = null; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.questionsForUser = [...event.questions]; rt.sessionResidency = event.sessionWarm ? "warm" : "disposed";
       next.lastHandoffId = event.handoff.id;
       commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "handoff", speaker: event.handoff.fromRole, target: "user", text: `待确认: ${event.questions.join(" | ") || event.handoff.summary}` } });
@@ -254,16 +307,18 @@ export function transitionFlow(
       return finish();
     }
     case "NODE_REJECTED": {
-      const rt = next.nodes[event.nodeId];
-      if (!rt || isFlowTerminal(next.status)) return { state: next, commands };
+      if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      if (event.syncedGoal) next.spec = { ...next.spec, goal: event.syncedGoal };
+      const rt = next.nodes[event.nodeId]!;
       rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id; rt.sessionResidency = "disposed"; next.lastHandoffId = event.handoff.id;
       handleRejection(next, event.nodeId, event.feedback, event.targetNodeId, commands, nowIso, opts);
       return finish();
     }
     case "NODE_BLOCKED": {
-      const rt = next.nodes[event.nodeId];
-      if (!rt || isFlowTerminal(next.status)) return { state: next, commands };
-      rt.status = "blocked"; rt.endedAt = nowIso; rt.lastError = event.reason;
+      if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      if (event.syncedGoal) next.spec = { ...next.spec, goal: event.syncedGoal };
+      const rt = next.nodes[event.nodeId]!;
+      rt.status = "blocked"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = event.reason;
       if (event.handoff) { rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id; next.lastHandoffId = event.handoff.id; }
       syncWorkPackagesOnState(next, nowIso);
       scheduleReadyNodes(next, commands, nowIso);
@@ -271,40 +326,41 @@ export function transitionFlow(
       return finish();
     }
     case "NODE_VIOLATION": {
-      const rt = next.nodes[event.nodeId];
-      if (!rt || isFlowTerminal(next.status)) return { state: next, commands };
-      rt.status = "violation"; rt.endedAt = nowIso; rt.lastError = event.reason;
+      if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      const rt = next.nodes[event.nodeId]!;
+      rt.status = "violation"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = event.reason;
       for (const id of next.nodeOrder) if (next.nodes[id]!.status === "running") commands.push({ type: "ABORT_NODE", nodeId: id, reason: event.reason });
       next.status = "violation"; next.endedAt = nowIso; next.reason = event.reason;
       emitTerminalCleanup(next, commands);
       return finish();
     }
     case "NODE_ABORTED_BY_SUPERVISOR": {
-      const rt = next.nodes[event.nodeId];
-      if (!rt || isFlowTerminal(next.status)) return { state: next, commands };
-      rt.status = "failed"; rt.endedAt = nowIso; rt.lastError = event.reason;
+      if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      const rt = next.nodes[event.nodeId]!;
+      rt.status = "failed"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = event.reason;
+      for (const id of next.nodeOrder) if (next.nodes[id]!.status === "running") commands.push({ type: "ABORT_NODE", nodeId: id, reason: event.reason });
       next.status = "aborted_by_supervisor"; next.endedAt = nowIso; next.reason = event.reason;
       emitTerminalCleanup(next, commands);
       return finish();
     }
     case "NODE_HOST_ERROR": {
-      if (!next.nodes[event.nodeId] || isFlowTerminal(next.status)) return { state: next, commands };
+      if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
       handleResilienceRecovery(next, event.nodeId, event.error, event.retryable, event.currentModel, commands, nowIso);
       return finish();
     }
     case "NODE_STALLED": {
-      if (!next.nodes[event.nodeId] || isFlowTerminal(next.status)) return { state: next, commands };
+      if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
       handleResilienceRecovery(next, event.nodeId, `Stream stalled for ${event.idleSec}s`, true, event.currentModel, commands, nowIso);
       return finish();
     }
     case "GATE_COMPLETED": {
-      const rt = next.nodes[event.nodeId];
-      if (!rt || isFlowTerminal(next.status)) return { state: next, commands };
+      if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      const rt = next.nodes[event.nodeId]!;
       rt.lastGateEvidence = event.evidence;
       if (event.handoff) { rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id; next.lastHandoffId = event.handoff.id; }
       commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "gate_result", speaker: event.nodeId, target: "all", text: `${event.passed ? "PASS" : "FAIL"} (${event.evidence.command}, exit=${event.evidence.exitCode})` } });
       if (event.passed) {
-        rt.status = "succeeded"; rt.endedAt = nowIso; rt.lastError = null;
+        rt.status = "succeeded"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = null;
         syncWorkPackagesOnState(next, nowIso); scheduleReadyNodes(next, commands, nowIso); evaluateFlowSettlement(next, commands, nowIso);
       } else {
         handleRejection(next, event.nodeId, event.feedback ?? `Gate "${event.evidence.command}" failed (exit ${event.evidence.exitCode}): ${event.evidence.outputSnippet}`, undefined, commands, nowIso, opts);
@@ -312,12 +368,13 @@ export function transitionFlow(
       return finish();
     }
     case "MERGE_COMPLETED": {
-      const rt = next.nodes[event.nodeId], spec = getNodeSpec(next, event.nodeId);
-      if (!rt || !spec || isFlowTerminal(next.status)) return { state: next, commands };
+      const spec = getNodeSpec(next, event.nodeId);
+      if (!spec || isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      const rt = next.nodes[event.nodeId]!;
       if (event.handoff) { rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id; next.lastHandoffId = event.handoff.id; }
       commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "merge_result", speaker: event.nodeId, target: "all", text: event.summary } });
       if (event.ok) {
-        rt.status = "succeeded"; rt.endedAt = nowIso; rt.commitRef = event.mergedRef ?? null; rt.commitSha = event.mergedCommitSha ?? null;
+        rt.status = "succeeded"; rt.activeStageId = null; rt.endedAt = nowIso; rt.commitRef = event.mergedRef ?? null; rt.commitSha = event.mergedCommitSha ?? null;
         next.mergedRef = event.mergedRef ?? null; next.mergedCommitSha = event.mergedCommitSha ?? null;
         scheduleReadyNodes(next, commands, nowIso); evaluateFlowSettlement(next, commands, nowIso);
       } else {
@@ -326,10 +383,20 @@ export function transitionFlow(
         const conflictList = (event.conflicts ?? []).join(", ");
         const msg = `Merge conflicts in ${event.nodeId}: ${conflictList || event.summary}`;
         if ((spec.merge?.conflictPolicy ?? "spawn_resolver") === "fail") {
-          rt.status = "blocked"; rt.endedAt = nowIso; rt.lastError = msg; evaluateFlowSettlement(next, commands, nowIso);
+          rt.status = "blocked"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = msg; evaluateFlowSettlement(next, commands, nowIso);
         } else {
-          rt.status = "waiting_input"; rt.lastError = msg;
+          rt.status = "waiting_input"; rt.activeStageId = null; rt.lastError = msg;
           rt.questionsForUser = [`合并冲突文件 (${conflictList || "见摘要"})，请确认保留策略或手动解决后继续。`];
+          for (const id of next.nodeOrder) {
+            if (id === event.nodeId) continue;
+            const sibling = next.nodes[id]!;
+            if (sibling.status === "running" || sibling.status === "retrying") {
+              commands.push({ type: "ABORT_NODE", nodeId: id, reason: "Paused while flow resolves merge conflict." });
+              sibling.status = "ready";
+              sibling.activeStageId = null;
+              if (sibling.sessionResidency === "none") sibling.sessionResidency = "disposed";
+            }
+          }
           next.status = "waiting_input"; next.reason = msg;
           commands.push({ type: "WAKE_COORDINATOR", kind: "conflict", summary: msg, nodeId: event.nodeId });
         }

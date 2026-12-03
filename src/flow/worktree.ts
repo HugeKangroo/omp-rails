@@ -92,28 +92,41 @@ function removeWorktreeSafe(gitRoot: string, wtPath: string): void {
 
 export function createGitWorktreeManager(): WorktreeManagerLike {
   const mergeLocks = new Map<string, Promise<void>>();
-  const withRepoMergeLock = async <T>(repoKey: string, fn: () => Promise<T>): Promise<T> => {
-    const prev = mergeLocks.get(repoKey) ?? Promise.resolve();
+  const prepareLocks = new Map<string, Promise<void>>();
+  const withKeyLock = async <T>(locks: Map<string, Promise<void>>, key: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = locks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const next = new Promise<void>((r) => { release = r; }), tail = prev.then(() => next);
-    mergeLocks.set(repoKey, tail); await prev;
-    try { return await fn(); } finally { release(); if (mergeLocks.get(repoKey) === tail) mergeLocks.delete(repoKey); }
+    locks.set(key, tail); await prev;
+    try { return await fn(); } finally { release(); if (locks.get(key) === tail) locks.delete(key); }
   };
+  const withRepoMergeLock = <T>(repoKey: string, fn: () => Promise<T>): Promise<T> => withKeyLock(mergeLocks, repoKey, fn);
   return {
     isGitRepo,
     async prepareNodeWorktree({ cwd, flowId, nodeId, baseCommitSha }) {
       const { gitRoot, relSubdir } = resolveGitLayout(cwd);
-      const landed = !baseCommitSha ? runGit(gitRoot, ["rev-parse", "--verify", `${flowRefPrefix(flowId)}/landed`]) : null;
-      const baseRef = baseCommitSha ?? (landed?.ok && landed.stdout ? landed.stdout : undefined) ?? captureOrGetBaseRef(gitRoot, flowId);
-      const root = worktreeRoot(gitRoot, flowId); mkdirSync(root, { recursive: true });
-      const wtPath = path.join(root, safeToken(nodeId));
-      if (existsSync(wtPath)) removeWorktreeSafe(gitRoot, wtPath);
-      runGit(gitRoot, ["worktree", "prune"]);
-      const added = runGit(gitRoot, ["worktree", "add", "--detach", wtPath, baseRef]);
-      if (!added.ok) throw new Error(`git worktree add failed for "${nodeId}": ${added.stderr}`);
-      const scopedPath = relSubdir ? path.join(wtPath, relSubdir) : wtPath;
-      if (relSubdir && !existsSync(scopedPath)) mkdirSync(scopedPath, { recursive: true });
-      return { worktreePath: scopedPath, baseRef };
+      const lockKey = `${gitRoot}::${safeToken(flowId)}::${safeToken(nodeId)}`;
+      return await withKeyLock(prepareLocks, lockKey, async () => {
+        const landed = !baseCommitSha ? runGit(gitRoot, ["rev-parse", "--verify", `${flowRefPrefix(flowId)}/landed`]) : null;
+        const baseRef = baseCommitSha ?? (landed?.ok && landed.stdout ? landed.stdout : undefined) ?? captureOrGetBaseRef(gitRoot, flowId);
+        const root = worktreeRoot(gitRoot, flowId); mkdirSync(root, { recursive: true });
+        const wtPath = path.join(root, safeToken(nodeId));
+        if (existsSync(wtPath)) {
+          const curHead = runGit(wtPath, ["rev-parse", "--verify", "HEAD"]);
+          if (curHead.ok && curHead.stdout === baseRef) {
+            const scopedPath = relSubdir ? path.join(wtPath, relSubdir) : wtPath;
+            if (relSubdir && !existsSync(scopedPath)) mkdirSync(scopedPath, { recursive: true });
+            return { worktreePath: scopedPath, baseRef };
+          }
+          removeWorktreeSafe(gitRoot, wtPath);
+        }
+        runGit(gitRoot, ["worktree", "prune"]);
+        const added = runGit(gitRoot, ["worktree", "add", "--detach", wtPath, baseRef]);
+        if (!added.ok) throw new Error(`git worktree add failed for "${nodeId}": ${added.stderr}`);
+        const scopedPath = relSubdir ? path.join(wtPath, relSubdir) : wtPath;
+        if (relSubdir && !existsSync(scopedPath)) mkdirSync(scopedPath, { recursive: true });
+        return { worktreePath: scopedPath, baseRef };
+      });
     },
     async commitNodeWorktree({ worktreePath, flowId, nodeId, summary }) {
       const { gitRoot } = resolveGitLayout(worktreePath), staged = stageAllExcludingEnhance(gitRoot);

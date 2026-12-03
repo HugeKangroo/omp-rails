@@ -54,29 +54,54 @@ export function safeParseObject<T>(raw: string | null | undefined): T | null {
   try { const p: unknown = JSON.parse(raw); return p && typeof p === "object" && !Array.isArray(p) ? (p as T) : null; } catch { return null; }
 }
 
+const pidStartTokenCache = new Map<number, { token: string; expiresAt: number }>();
+const PID_TOKEN_CACHE_TTL_MS = 2_000;
+
 export function captureProcessStartToken(pid: number): string | null {
   if (!Number.isInteger(pid) || pid <= 0) return null;
+  const now = Date.now();
+  const cached = pidStartTokenCache.get(pid);
+  if (cached && cached.expiresAt > now) return cached.token;
   const procStatPath = `/proc/${pid}/stat`;
   if (existsSync(procStatPath)) {
     try {
       const stat = readFileSync(procStatPath, "utf8"), closeParen = stat.lastIndexOf(")");
       const f = closeParen > 0 ? stat.slice(closeParen + 2).trim().split(/\s+/) : [];
-      if (f[19]) return `proc:${f[19]}`;
+      if (f[19]) {
+        const tok = `proc:${f[19]}`;
+        pidStartTokenCache.set(pid, { token: tok, expiresAt: now + PID_TOKEN_CACHE_TTL_MS });
+        return tok;
+      }
     } catch { return null; }
   }
   try {
     const res = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 1_500 });
-    const token = res.status === 0 ? res.stdout.trim() : "";
-    return token ? `ps:${token}` : null;
+    const raw = res.status === 0 ? res.stdout.trim() : "";
+    if (!raw) return null;
+    const tok = `ps:${raw}`;
+    pidStartTokenCache.set(pid, { token: tok, expiresAt: now + PID_TOKEN_CACHE_TTL_MS });
+    return tok;
   } catch { return null; }
 }
 
 export function isProcessAliveWithToken(pid: number, expectedToken?: string | null): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM" && Boolean(expectedToken) && captureProcessStartToken(pid) === expectedToken;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") {
+      pidStartTokenCache.delete(pid);
+      return false;
+    }
+    if (!expectedToken) return true;
+    const tok = captureProcessStartToken(pid);
+    // Fail-safe: if kill(pid, 0) returned EPERM (process definitely exists) and `ps` timed out/failed (null), treat as alive rather than stealing an active lease.
+    return tok === null ? true : tok === expectedToken;
   }
-  return !expectedToken || captureProcessStartToken(pid) === expectedToken;
+  if (!expectedToken) return true;
+  const tok = captureProcessStartToken(pid);
+  // Fail-safe: process exists right now; only declare dead if we obtained a distinct start token (PID reuse).
+  return tok === null ? true : tok === expectedToken;
 }
 
 export const SCHEMA_TABLES = [

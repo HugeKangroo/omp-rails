@@ -113,7 +113,7 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     const reqAssertions = parseCheckAssertionsInput(params.checkAssertions);
     const startCursor = captureUserTranscriptCursor(ctx);
     const rawUserPrompt = !followup
-      ? (asString(params.userPrompt) || startCursor?.lastUserText?.trim() || hub.inputSync.getCurrentUserText(sid)?.trim() || undefined)
+      ? (startCursor?.lastUserText?.trim() || hub.inputSync.getCurrentUserText(sid)?.trim() || undefined)
       : undefined;
     const mandate = (goal || followup)
       ? targetWs.store.upsertMandate({

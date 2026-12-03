@@ -328,6 +328,19 @@ export class FlowSessionPool implements RoleSessionPoolLike {
     for (const [k, h] of this.handles) if (k.startsWith(prefix)) { this.handles.delete(k); toDispose.push(h); }
     await Promise.allSettled(toDispose.map(async (h) => { if (!h.disposed) { h.disposed = true; try { await h.session?.dispose?.(); } catch {} } }));
   }
+  async disposeAll(): Promise<void> {
+    const toDispose = [...this.handles.values()];
+    this.handles.clear();
+    this.checkedOut.clear();
+    await Promise.allSettled(
+      toDispose.map(async (h) => {
+        if (!h.disposed) {
+          h.disposed = true;
+          try { await h.session?.dispose?.(); } catch {}
+        }
+      }),
+    );
+  }
 }
 
 export interface StallWatchdogHandle { touch(): void; wasStalled(): { idleSec: number } | null; stop(): void }

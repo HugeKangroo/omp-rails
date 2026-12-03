@@ -1,0 +1,71 @@
+import { appendFileSync, existsSync, renameSync, statSync } from "node:fs";
+import path from "node:path";
+
+export interface DiagnosticEntry {
+  timestamp: string;
+  scope: string;
+  message: string;
+  error?: string;
+  cwd?: string;
+}
+
+const MAX_BUFFER_ENTRIES = 200;
+const MAX_LOG_FILE_BYTES = 512 * 1024;
+const recentDiagnostics: DiagnosticEntry[] = [];
+
+function formatErrorText(err: unknown): string | undefined {
+  if (err === undefined || err === null) return undefined;
+  if (err instanceof Error) return err.stack || err.message;
+  return String(err);
+}
+
+/**
+ * Records non-fatal internal warnings/errors in an in-memory ring buffer and,
+ * if `<cwd>/.omp-enhance` already exists, appends to `diagnostics.log` with rotation.
+ * Never creates `.omp-enhance` on an untouched read-only directory.
+ */
+export function recordDiagnostic(
+  scope: string,
+  message: string,
+  opts?: { cwd?: string; error?: unknown },
+): DiagnosticEntry {
+  const errText = formatErrorText(opts?.error);
+  const entry: DiagnosticEntry = {
+    timestamp: new Date().toISOString(),
+    scope,
+    message,
+    ...(errText ? { error: errText } : {}),
+    ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+  };
+  recentDiagnostics.push(entry);
+  if (recentDiagnostics.length > MAX_BUFFER_ENTRIES) {
+    recentDiagnostics.splice(0, recentDiagnostics.length - MAX_BUFFER_ENTRIES);
+  }
+  if (opts?.cwd) {
+    const enhanceDir = path.join(opts.cwd, ".omp-enhance");
+    if (existsSync(enhanceDir)) {
+      const logPath = path.join(enhanceDir, "diagnostics.log");
+      try {
+        if (existsSync(logPath) && statSync(logPath).size >= MAX_LOG_FILE_BYTES) {
+          renameSync(logPath, `${logPath}.1`);
+        }
+        appendFileSync(logPath, `${JSON.stringify(entry)}\n`, "utf8");
+      } catch {
+        // Last-resort logger must never throw into host hooks.
+      }
+    }
+  }
+  return entry;
+}
+
+export function getRecentDiagnostics(opts?: { cwd?: string; limit?: number }): DiagnosticEntry[] {
+  const filtered = opts?.cwd
+    ? recentDiagnostics.filter((e) => !e.cwd || e.cwd === opts.cwd)
+    : recentDiagnostics;
+  const limit = opts?.limit ?? 50;
+  return filtered.slice(-limit);
+}
+
+export function clearDiagnosticsForTest(): void {
+  recentDiagnostics.length = 0;
+}

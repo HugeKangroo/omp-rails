@@ -1,3 +1,4 @@
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { captureProcessStartToken, isProcessAliveWithToken, LeaseLostError, type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed } from "../core/store.ts";
 import type { FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult, FlowStageTrace, FlowUserSteer, RoleSpec, RoomEntry, VerificationCheckItem } from "../core/types.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
@@ -106,7 +107,14 @@ export class FlowRoomManager {
         if (Array.isArray(saved.userSteers)) this.userSteers = saved.userSteers.map((u) => ({ ...u }));
       }
     } catch (err) {
-      if (err instanceof LeaseLostError) { this.leaseToken = null; this.cancelled = true; this.stopSteerPoll(); this.flowAbortController?.abort(); }
+      if (err instanceof LeaseLostError) {
+        this.leaseToken = null;
+        this.cancelled = true;
+        this.stopSteerPoll();
+        this.flowAbortController?.abort();
+      } else {
+        recordDiagnostic("room:persist", `Failed to persist Flow "${this.flowId}" checkpoint`, { cwd: this.cwd, error: err });
+      }
       if (opts?.throwOnError) throw err;
     }
   }
@@ -428,11 +436,26 @@ export class FlowRoomManager {
   }
   failFlow(error: unknown, ctx?: any, buildSettlement?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot {
     if (this.disposed) return this.getSnapshot();
-    this.stopSteerPoll(); const wasPause = Boolean(this.pauseRequestedReason); this.pauseRequestedReason = null;
+    this.stopSteerPoll();
+    const pausedReason = this.pauseRequestedReason;
+    this.pauseRequestedReason = null;
     const msg = error instanceof Error ? error.message : String(error);
     this.endedAt = new Date().toISOString();
-    if (this.cancelled && !wasPause) { this.status = "cancelled"; this.reason = "Cancelled by user"; return this.settleRoom(this.reason, ctx, buildSettlement); }
-    this.status = "failed"; this.reason = msg; this.seq += 1;
+    if (pausedReason) {
+      this.status = "interrupted";
+      this.reason = pausedReason;
+      const rec = recoverInterruptedMachineJson(this.machineStateJson, this.endedAt);
+      if (rec) { this.machineStateJson = rec.machineStateJson; this.graphSnapshot = rec.graphSnapshot; }
+      return this.settleRoom(pausedReason, ctx, undefined);
+    }
+    if (this.cancelled) {
+      this.status = "cancelled";
+      this.reason = "Cancelled by user";
+      return this.settleRoom(this.reason, ctx, buildSettlement);
+    }
+    this.status = "failed";
+    this.reason = msg;
+    this.seq += 1;
     this.entries.push({ id: `err-${this.seq}`, side: "left", speaker: "flow", target: "user", badge: "✕ 错误", tone: "error", text: msg, timestamp: this.endedAt });
     return this.settleRoom(msg, ctx, buildSettlement);
   }
