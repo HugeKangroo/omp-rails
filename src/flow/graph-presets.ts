@@ -8,6 +8,10 @@ export function normalizePolicies(raw?: Partial<FlowPolicies>): FlowPolicies {
   const brain = raw?.escalationBrainModel?.trim();
   const escAfter = typeof raw?.escalateAfterFailures === "number" && Number.isFinite(raw.escalateAfterFailures)
     ? Math.max(0, Math.min(6, Math.floor(raw.escalateAfterFailures))) : undefined;
+  const maxCostUsd = typeof raw?.maxCostUsd === "number" && Number.isFinite(raw.maxCostUsd) && raw.maxCostUsd > 0
+    ? Math.min(1_000, raw.maxCostUsd) : undefined;
+  const maxWallClockSec = typeof raw?.maxWallClockSec === "number" && Number.isFinite(raw.maxWallClockSec) && raw.maxWallClockSec > 0
+    ? Math.min(86_400, Math.floor(raw.maxWallClockSec)) : undefined;
   return {
     maxConcurrency: Math.max(1, Math.min(8, Math.floor(raw?.maxConcurrency ?? DEFAULT_FLOW_POLICIES.maxConcurrency))),
     maxRepairRounds: Math.max(0, Math.min(10, Math.floor(raw?.maxRepairRounds ?? DEFAULT_FLOW_POLICIES.maxRepairRounds))),
@@ -16,6 +20,8 @@ export function normalizePolicies(raw?: Partial<FlowPolicies>): FlowPolicies {
     enableSessionReuse: raw?.enableSessionReuse ?? DEFAULT_FLOW_POLICIES.enableSessionReuse,
     ...(brain ? { escalationBrainModel: brain } : {}),
     ...(escAfter !== undefined ? { escalateAfterFailures: escAfter } : {}),
+    ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
+    ...(maxWallClockSec !== undefined ? { maxWallClockSec } : {}),
   };
 }
 

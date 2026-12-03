@@ -190,6 +190,9 @@ describe("Phase 24 — Settings parsing, open-session hot-reload, trust rollback
       workerModel: "",
       escalateToBrainAfterFailures: 2,
       enabledPacks: [],
+      flowMaxCostUsd: 0,
+      flowMaxWallClockSec: 0,
+      maxConcurrentFlows: 4,
     });
     expect(w1).toHaveLength(0);
 

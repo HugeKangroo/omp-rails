@@ -93,6 +93,27 @@
         "type": "string",
         "default": "",
         "description": "Comma-separated built-in specialized role packs added to the default coordinator roster (e.g. 'software,ml-algo,optimizer'); empty keeps universal defaults only"
+      },
+      "flowMaxCostUsd": {
+        "type": "number",
+        "default": 0,
+        "min": 0,
+        "max": 1000,
+        "description": "Default per-Flow cost budget ceiling in USD including specialist and supervisor turns (0 disables limit; pauses in waiting_input when reached)"
+      },
+      "flowMaxWallClockSec": {
+        "type": "number",
+        "default": 0,
+        "min": 0,
+        "max": 86400,
+        "description": "Default per-Flow wall-clock duration ceiling in seconds (0 disables limit; pauses in waiting_input when reached)"
+      },
+      "maxConcurrentFlows": {
+        "type": "number",
+        "default": 4,
+        "min": 1,
+        "max": 16,
+        "description": "Maximum simultaneously running background Flows across all managed workspaces"
       }
     }
   },

@@ -84,7 +84,9 @@ export function renderMultiProjectWidgetLines(targets: readonly FlowMonitorTarge
 export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, expanded: boolean, theme?: any): string[] {
   const inner = Math.max(28, width - 4), fg = (c: string, s: string): string => (typeof theme?.fg === "function" ? theme.fg(c, s) : s);
   const totalCalls = snapshot.stages.reduce((acc, s) => acc + s.calls.length, 0), proj = snapshot.cwd ? `[${shortProjectLabel(snapshot.cwd)}] ` : "";
-  const lines = [fg("border", `╭─ ${padLeftCell(`⇄ 协作纪要 · ${proj}${snapshot.roleChain.join(" → ")} [${snapshotStatusBadge(snapshot).text}] · 工具 ${totalCalls} 次`, inner - 2)} ─╮`)];
+  const totalCost = snapshot.stages.reduce((acc, s) => acc + (s.envelope?.observedUsage?.costUsd ?? 0), 0);
+  const costTag = totalCost > 0 ? ` · $${totalCost.toFixed(4)}` : "";
+  const lines = [fg("border", `╭─ ${padLeftCell(`⇄ 协作纪要 · ${proj}${snapshot.roleChain.join(" → ")} [${snapshotStatusBadge(snapshot).text}] · 工具 ${totalCalls} 次${costTag}`, inner - 2)} ─╮`)];
   if (snapshot.graphSnapshot && snapshot.graphSnapshot.waves.length > 0) lines.push(`${fg("border", "│")} ${padLeftCell(renderWaveOverviewBar(snapshot.graphSnapshot, inner, theme), inner)} ${fg("border", "│")}`);
   if (snapshot.graphSnapshot?.mergedRef) {
     const sha = snapshot.graphSnapshot.mergedCommitSha ? ` (${snapshot.graphSnapshot.mergedCommitSha.slice(0, 12)})` : "";

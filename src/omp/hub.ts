@@ -125,6 +125,10 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     const shouldWake = Boolean(!isHostSubagentSession(ctx) && canRoleDispatch(originWs.getActiveRole(ctx)));
     try {
       const res = pi.sendMessage({ customType: "omp-enhance-flow-event", content, display: false, excludeFromContext: false }, { triggerTurn: shouldWake, deliverAs: "followUp" });
+      if (!shouldWake && ctx?.hasUI) {
+        const firstLine = content.split("\n").map((s) => s.trim()).find(Boolean) ?? "后台任务状态已更新";
+        try { ctx.ui?.notify?.(`[omp-enhance] ${firstLine.slice(0, 120)} (输入 /flow 查看详情或 /coord 处理)`, "info"); } catch {}
+      }
       return res !== false;
     } catch { return false; }
   };

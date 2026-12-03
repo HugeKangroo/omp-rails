@@ -1,5 +1,6 @@
 import { canRoleDelegateTo, isRoleReadOnly, resolveRoleActiveTools, roleAllowsMcp, summarizeToolCall, TurnTracker } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, normalizeUsageSummary, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
+import { execReadOnlySandboxedBash } from "../core/sandbox.ts";
 import { persistStageTranscript } from "../core/transcript.ts";
 import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, ObservedToolCall, RoleSpec, SupervisorDecision, UsageSummary } from "../core/types.ts";
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
@@ -124,7 +125,8 @@ export function createOmpSupervisorInspector(pi: any, hostCtx: any, settings?: E
         await created.session.prompt(["Runtime pulse:", JSON.stringify(pulse), `Reply ONLY with JSON: ${schema}.`].join("\n"));
         const text = created.session.getLastAssistantText?.() ?? "", decision = parseSupervisorDecision(text);
         if (!decision) throw new Error(`Supervisor returned an invalid decision: ${text.slice(0, 500)}`);
-        return decision;
+        const supUsage = extractSessionUsage(created.session);
+        return supUsage ? { ...decision, usage: supUsage } : decision;
       } finally { await created.session.dispose(); }
     },
   };
@@ -340,7 +342,62 @@ export function createOmpRoleSessionRunner(
         const extHint = formatExternalLookupHint(stepCtx.role, allowedTools);
         const withExt = /^ExternalLookup:[^\n]*$/m.test(baseCond) ? baseCond.replace(/^ExternalLookup:[^\n]*$/m, extHint) : baseCond.replace("\nStance:\n", `\n${extHint}\nStance:\n`);
         const vHint = !withExt.includes("\nRuntimeVision: ") ? formatRuntimeVisionHint(bindings.visionCapable, stepCtx.role.id) : null;
-        const providedNames = new Set<string>([childHandoffTool.name, ...extraStageTools.map((t: any) => String(t?.name ?? ""))]);
+        const readOnlyBashTool = isRoleReadOnly(stepCtx.role) && allowedTools.includes("bash")
+          ? [{
+              name: "bash",
+              label: "Read-Only Sandboxed Shell",
+              loadMode: "essential",
+              description: "Execute a read-only verification command in an OS-sandboxed shell (workspace writes denied; scratch files permitted under $TMPDIR).",
+              parameters: kit.obj({ command: kit.str(), timeoutSec: kit.num() }, ["command"]),
+              async execute(toolCallId: string, params: any) {
+                const cur = turnRef.current;
+                cur.touchActivity();
+                const cmd = typeof params?.command === "string" ? params.command : "";
+                if (!cmd.trim()) return { content: [{ type: "text", text: "Empty command." }], isError: true };
+                const alreadyRecordedBefore = cur.childTracker.getObservedCalls().some((c) => c.toolCallId === toolCallId);
+                if (!alreadyRecordedBefore) {
+                  cur.childTracker.recordToolExecutionStart("bash", params, toolCallId);
+                  cur.stepCtx.observer?.onToolStart?.(cur.stageId, summarizeToolCall("bash", params));
+                }
+                const timeoutMs = typeof params?.timeoutSec === "number" && Number.isFinite(params.timeoutSec)
+                  ? Math.max(1_000, Math.min(600_000, Math.round(params.timeoutSec * 1000)))
+                  : 120_000;
+                const execRes = await execReadOnlySandboxedBash({
+                  command: cmd,
+                  cwd: cur.stepCtx.cwd,
+                  stageTempDir: cur.stageTempDir ?? stageTempDir,
+                  timeoutMs,
+                  signal: cur.stepCtx.signal,
+                });
+                cur.touchActivity();
+                const resPayload = {
+                  content: [{ type: "text", text: execRes.output || `(exit ${execRes.exitCode})` }],
+                  details: { exitCode: execRes.exitCode, sandboxed: execRes.sandboxed },
+                  ...(execRes.exitCode !== 0 ? { isError: true } : {}),
+                };
+                if (!cur.childTracker.getObservedCalls().some((c) => c.toolCallId === toolCallId)) {
+                  const call = cur.childTracker.recordToolExecutionEnd(cur.stepCtx.cwd, {
+                    toolCallId,
+                    toolName: "bash",
+                    args: params,
+                    result: resPayload,
+                    output: execRes.output,
+                    details: resPayload.details,
+                    exitCode: execRes.exitCode,
+                    isError: execRes.exitCode !== 0,
+                    stageId: cur.stageId,
+                  });
+                  cur.stepCtx.observer?.onToolEnd?.(cur.stageId, call);
+                }
+                return resPayload;
+              },
+            }]
+          : [];
+        const providedNames = new Set<string>([
+          childHandoffTool.name,
+          ...readOnlyBashTool.map((t) => t.name),
+          ...extraStageTools.map((t: any) => String(t?.name ?? "")),
+        ]);
         const forwardedHost = await resolveForwardedHostTools({ pi, hostCtx, allowedTools, providedNames });
         const unavailHint = forwardedHost.unavailableExpected.length > 0 ? `RuntimeUnavailableTools: ${forwardedHost.unavailableExpected.join(", ")} (not bound in this child session; use an available alternative or report capability gap)` : null;
         const basePrompt = vHint ? withExt.replace("\nStance:\n", `\n${vHint}\nStance:\n`) : withExt;
@@ -357,7 +414,7 @@ export function createOmpRoleSessionRunner(
           hasUI: false, autoApprove: true, enableMemory: false, bindProcessState: false, disableExtensionDiscovery: true,
           noContextFiles: false, enableMCP: Boolean(isProjectTrusted && roleAllowsMcp(stepCtx.role)), enableLsp: allowedTools.includes("lsp"),
           preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [],
-          customSystemPrompt: sysPrompt, customTools: [childHandoffTool, ...extraStageTools, ...forwardedHost.tools],
+          customSystemPrompt: sysPrompt, customTools: [childHandoffTool, ...extraStageTools, ...readOnlyBashTool, ...forwardedHost.tools],
           preloadedPreparedExtensions: [{ path: "<enhance-guard>", resolvedPath: "<enhance-guard>", factory: childGuardExt, error: null }],
           restrictToolNames: true, toolNames: allowedTools, allowRestrictedCustomTools: true,
         }).catch((err: unknown) => { cleanupStageTempDir(stageTempDir); throw err; });
@@ -395,8 +452,16 @@ export function createOmpRoleSessionRunner(
           preemptForRevision: async () => { if (!turnRef.current.submittedEnvelope) { preemptedForRevision = true; abortSent = true; turnRef.current.activeConsultation?.abortController.abort(); await childSession?.abort?.(); } },
         }, stageId);
         await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, stageId, phase: "mid_stage" });
-        const finish = (abortedBySupervisor: SupervisorDecision | null = null): RoleTurnOutcome => {
-          const cur = turnRef.current, usage = extractSessionUsage(childSession);
+        const finish = (abortedBySupervisor: SupervisorDecision | null = null, supervisorDecisions: readonly SupervisorDecision[] = []): RoleTurnOutcome => {
+          const cur = turnRef.current, baseUsage = extractSessionUsage(childSession);
+          let usage: UsageSummary | null = baseUsage ? { ...baseUsage } : null;
+          for (const d of supervisorDecisions) {
+            if (!d.usage) continue;
+            if (!usage) usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+            usage.inputTokens += d.usage.inputTokens;
+            usage.outputTokens += d.usage.outputTokens;
+            usage.costUsd += d.usage.costUsd;
+          }
           const observedCalls = collectObservedCalls();
           const assistantText = childSession?.getLastAssistantText?.() ?? "";
           const cancelled = isCancelledNow(), preempted = preemptedForRevision && !cancelled && !cur.submittedEnvelope, stalled = stalledInfo ?? watchdog.wasStalled();
@@ -483,8 +548,31 @@ export function createOmpRoleSessionRunner(
           onAbort: async () => { supervisorAborted = true; abortSent = true; turnRef.current.activeConsultation?.abortController.abort(); stepCtx.observer?.onSupervisorNote?.(stageId, "✕ aborted by supervisor"); await childSession.abort?.(); },
           run: runTurn,
         });
-        if (supervised.aborted && !turnRef.current.submittedEnvelope) { supervisorAborted = true; return finish(supervised.aborted); }
-        return supervised.result ?? finish();
+        if (supervised.aborted && !turnRef.current.submittedEnvelope) {
+          supervisorAborted = true;
+          return finish(supervised.aborted, supervised.decisions);
+        }
+        if (supervised.result && supervised.decisions.some((d) => Boolean(d.usage))) {
+          const mergedUsage: UsageSummary = {
+            inputTokens: supervised.result.usage?.inputTokens ?? 0,
+            outputTokens: supervised.result.usage?.outputTokens ?? 0,
+            costUsd: supervised.result.usage?.costUsd ?? 0,
+          };
+          for (const d of supervised.decisions) {
+            if (!d.usage) continue;
+            mergedUsage.inputTokens += d.usage.inputTokens;
+            mergedUsage.outputTokens += d.usage.outputTokens;
+            mergedUsage.costUsd += d.usage.costUsd;
+          }
+          supervised.result.usage = mergedUsage;
+          if (supervised.result.envelope) {
+            supervised.result.envelope = { ...supervised.result.envelope, observedUsage: mergedUsage };
+            if (!stepCtx.store.isClosed() && stepCtx.store.getHandoff(supervised.result.envelope.id)) {
+              stepCtx.store.saveHandoff(supervised.result.envelope);
+            }
+          }
+        }
+        return supervised.result ?? finish(null, supervised.decisions);
       } finally {
         watchdog.stop(); if (typeof unsubActivity === "function") { try { unsubActivity(); } catch {} }
         stepCtx.signal?.removeEventListener("abort", onExternalAbort); stepCtx.observer?.bindControls?.(null, stageId);

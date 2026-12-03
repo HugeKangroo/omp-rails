@@ -112,16 +112,20 @@ export function buildAndValidateStartGraph(input: {
   cwd: string;
   rolesMap: ReadonlyMap<string, RoleSpec>;
   defaultMaxRepairRounds: number;
+  defaultMaxCostUsd?: number;
+  defaultMaxWallClockSec?: number;
   escalationBrainModel?: string;
   escalateAfterFailures?: number;
 }): { spec: FlowGraphSpec; validation: GraphValidationResult; roles: RoleSpec[]; isGraphMode: boolean } {
-  const { params, goal, cwd, rolesMap, defaultMaxRepairRounds, escalationBrainModel, escalateAfterFailures } = input;
+  const { params, goal, cwd, rolesMap, defaultMaxRepairRounds, defaultMaxCostUsd, defaultMaxWallClockSec, escalationBrainModel, escalateAfterFailures } = input;
   const userPolicies = (params.policies && typeof params.policies === "object" && !Array.isArray(params.policies)
     ? params.policies : {}) as Partial<FlowPolicies>;
   const brainDefault = escalationBrainModel?.trim();
   const escAfterDefault = escalateAfterFailures ?? 2;
   const rawPolicies: Partial<FlowPolicies> = {
     ...(brainDefault && escAfterDefault > 0 ? { escalationBrainModel: brainDefault, escalateAfterFailures: escAfterDefault } : {}),
+    ...(defaultMaxCostUsd && defaultMaxCostUsd > 0 ? { maxCostUsd: defaultMaxCostUsd } : {}),
+    ...(defaultMaxWallClockSec && defaultMaxWallClockSec > 0 ? { maxWallClockSec: defaultMaxWallClockSec } : {}),
     ...userPolicies,
   };
   const maxRepairRounds = typeof params.maxRepairRounds === "number" ? params.maxRepairRounds : (rawPolicies.maxRepairRounds ?? defaultMaxRepairRounds);

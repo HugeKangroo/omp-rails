@@ -32,6 +32,7 @@ export function cloneState(state: FlowMachineState): FlowMachineState {
     spec: { ...state.spec, nodes: state.spec.nodes.map((n) => ({ ...n, dependsOn: [...n.dependsOn] })), policies: { ...state.spec.policies } },
     nodes, nodeOrder: [...state.nodeOrder], waves: state.waves.map((w) => [...w]),
     ...(state.recentRejectionSigs ? { recentRejectionSigs: [...state.recentRejectionSigs] } : {}),
+    ...(state.totalUsage ? { totalUsage: { ...state.totalUsage } } : {}),
     ...(preparingWorktreeGroups ? { preparingWorktreeGroups } : {}),
     ...(workPackages ? { workPackages } : {}),
     ...(state.roleSnapshots ? { roleSnapshots: { ...state.roleSnapshots } } : {}),

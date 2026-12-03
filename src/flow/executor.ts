@@ -422,6 +422,19 @@ export async function executeFlowGraph(
     resolve: (result: LivePatchResult) => void;
   }> = [];
   let loopEnded = false;
+  let wallClockTimer: ReturnType<typeof setTimeout> | null = null;
+  const maxWallClockSec = state.spec.policies.maxWallClockSec;
+  if (maxWallClockSec && maxWallClockSec > 0) {
+    wallClockTimer = setTimeout(() => {
+      if (!loopEnded && state.status === "running") {
+        pushEvent({
+          type: "FLOW_BUDGET_PAUSE",
+          reason: `Flow reached wall-clock limit (${maxWallClockSec}s). Reply to resume for another window or cancel.`,
+        });
+      }
+    }, maxWallClockSec * 1000);
+    wallClockTimer.unref?.();
+  }
   const wpCoord = createWorkPackageCoordinator({
     flowId: input.flowId, store: input.store, getState: () => state, isLoopEnded: () => loopEnded,
     enqueuePatch: (req) => new Promise<LivePatchResult>((resolve) => { pendingPatches.push({ ...req, resolve }); if (wakeResolve) { const r = wakeResolve; wakeResolve = null; r(); } }),
@@ -478,6 +491,20 @@ export async function executeFlowGraph(
           const ev = queue.shift()!, out = transitionFlow(state, ev, nowIso(), { isRoleReadOnly: isRo });
           state = out.state;
           recordFlowEventToDecisionTrail(input.cwd, input.flowId, ev, state, out.commands);
+          const maxCost = state.spec.policies.maxCostUsd;
+          const segmentSpend = (state.totalUsage?.costUsd ?? 0) - (state.budgetBaselineCostUsd ?? 0);
+          if (maxCost && maxCost > 0 && state.status === "running" && ev.type !== "FLOW_BUDGET_PAUSE" && segmentSpend >= maxCost) {
+            const safeCmds = out.commands.filter((c) => c.type === "APPEND_BOARD" || c.type === "PERSIST_STATE" || c.type === "DISPOSE_SESSION" || c.type === "CLEANUP_WORKTREES");
+            await executeCommands(safeCmds);
+            const pauseOut = transitionFlow(state, {
+              type: "FLOW_BUDGET_PAUSE",
+              reason: `Flow reached cost budget ($${(state.totalUsage?.costUsd ?? 0).toFixed(4)} / segment limit $${maxCost.toFixed(4)}). Reply to approve continuing or cancel.`,
+            }, nowIso(), { isRoleReadOnly: isRo });
+            state = pauseOut.state;
+            await executeCommands(pauseOut.commands);
+            wpCoord.settle();
+            continue;
+          }
           await executeCommands(out.commands);
           wpCoord.settle();
         }
@@ -488,6 +515,7 @@ export async function executeFlowGraph(
     }
   } finally {
     loopEnded = true;
+    if (wallClockTimer !== null) { clearTimeout(wallClockTimer); wallClockTimer = null; }
     wpCoord.settle(true);
     input.registerLivePatchHandler?.(null);
     while (pendingPatches.length > 0) pendingPatches.shift()!.resolve({ patched: false, error: `Flow "${input.flowId}" ended (${state.status}) before patch could be applied.` });

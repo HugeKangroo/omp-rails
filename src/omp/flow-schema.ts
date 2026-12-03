@@ -24,7 +24,12 @@ export function buildFlowToolParameters(kit: SchemaKitLike): unknown {
     stallTimeoutSec: kit.num(), skipOnUpstreamFail: kit.bool(), gate: gateCfg, merge: nodeMergeCfg, human: humanCfg,
   }, ["id"]);
   const shardSchema = kit.obj({ id: kit.str(), title: kit.str(), role: kit.str(), brief, tools: kit.arr(kit.str()), writableScope: kit.arr(kit.str()), workspace: wsEnum, fallbackModels: kit.arr(kit.str()) }, ["role", "brief"]);
-  const policiesSchema = kit.obj({ maxConcurrency: kit.num(), maxRepairRounds: kit.num(), workspaceStrategy: kit.en(["auto_worktree", "strict_scope", "inherit_only"]), pauseOnWaitingInput: kit.en(["branch_only", "whole_flow"]), enableSessionReuse: kit.bool() }, []);
+  const policiesSchema = kit.obj({
+    maxConcurrency: kit.num(), maxRepairRounds: kit.num(),
+    workspaceStrategy: kit.en(["auto_worktree", "strict_scope", "inherit_only"]),
+    pauseOnWaitingInput: kit.en(["branch_only", "whole_flow"]),
+    enableSessionReuse: kit.bool(), maxCostUsd: kit.num(), maxWallClockSec: kit.num(),
+  }, []);
   const patchSchema = kit.obj({ addNodes: kit.arr(nodeSchema), skipNodeIds: kit.arr(kit.str()), rewireDeps: kit.arr(kit.obj({ nodeId: kit.str(), dependsOn: kit.arr(kit.str()) }, ["nodeId", "dependsOn"])) }, []);
   const contractSchema = kit.obj({ id: kit.str(), role: kit.str(), brief, writableScope: kit.arr(kit.str()) }, ["brief"]);
   const joinRoleSchema = kit.obj({ id: kit.str(), role: kit.str(), title: kit.str(), brief }, ["role"]);

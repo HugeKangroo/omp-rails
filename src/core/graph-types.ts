@@ -1,4 +1,4 @@
-import type { EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, RoleSpec, VerificationEvidenceRecord } from "./types.ts";
+import type { EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, RoleSpec, UsageSummary, VerificationEvidenceRecord } from "./types.ts";
 
 export type NodeKind = "role" | "gate" | "merge" | "human";
 export type WorkspaceMode = "inherit" | "worktree";
@@ -36,6 +36,7 @@ export interface FlowPolicies {
   maxConcurrency: number; maxRepairRounds: number; workspaceStrategy: "auto_worktree" | "strict_scope" | "inherit_only";
   pauseOnWaitingInput: "branch_only" | "whole_flow"; enableSessionReuse: boolean;
   escalationBrainModel?: string; escalateAfterFailures?: number;
+  maxCostUsd?: number; maxWallClockSec?: number;
 }
 export const DEFAULT_FLOW_POLICIES: FlowPolicies = {
   maxConcurrency: 3, maxRepairRounds: 2, workspaceStrategy: "auto_worktree", pauseOnWaitingInput: "branch_only", enableSessionReuse: true,
@@ -103,6 +104,7 @@ export interface FlowMachineState {
   mergedRef: string | null; mergedCommitSha?: string | null; reason?: string;
   roleSnapshots?: Record<string, RoleSpec>;
   initialMandateRev?: number; initialGoal?: string; pendingInputHeld?: boolean;
+  totalUsage?: UsageSummary; budgetBaselineCostUsd?: number; segmentStartedAt?: string | null;
   reconciledMandateRev?: number; reuseAttestations?: MandateReuseAttestation[];
   startedAt: string | null; endedAt: string | null;
 }
@@ -111,6 +113,7 @@ export type FlowEvent =
   | { type: "FLOW_START" }
   | { type: "FLOW_RESUME"; replyText?: string; targetNodeId?: string }
   | { type: "FLOW_CANCEL"; reason?: string }
+  | { type: "FLOW_BUDGET_PAUSE"; reason: string }
   | { type: "FLOW_HOLD_PENDING_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; reason: string }
   | { type: "USER_STEER"; steerId: string; seq?: number; text: string; targetNodeId?: string; targetRole?: string }
   | { type: "MANDATE_REVISED"; mandateRev: number; goal: string; feedback: string; targetNodeIds: string[]; reuseAttestations?: MandateReuseAttestation[]; fromNodeId?: string; handoff?: HandoffEnvelope }

@@ -376,10 +376,18 @@ export class TurnTracker {
     this.baseline = null; this.prevSnap = null; this.configBaseline = null; this.calls = []; this.consultations = [];
     this.observedMandateRevs.clear(); this.pendingInputs.clear(); this.preToolShas.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
   }
-  beginTurn(cwd: string, preserveIfIncomplete = true): void {
+  beginTurn(cwd: string, preserveIfIncomplete = true, opts?: { skipWorkspaceSnapshot?: boolean }): void {
     this.lastCwd = cwd;
-    if (preserveIfIncomplete && this.turnOpen && this.baseline !== null) return;
-    this.baseline = snapshotWorkspace(cwd); this.prevSnap = new Map(this.baseline); this.configBaseline = snapshotConfigIntegrity(cwd);
+    if (preserveIfIncomplete && this.turnOpen && (this.baseline !== null || opts?.skipWorkspaceSnapshot)) return;
+    if (opts?.skipWorkspaceSnapshot) {
+      this.baseline = null;
+      this.prevSnap = null;
+      this.configBaseline = null;
+    } else {
+      this.baseline = snapshotWorkspace(cwd);
+      this.prevSnap = new Map(this.baseline);
+      this.configBaseline = snapshotConfigIntegrity(cwd);
+    }
     this.calls = []; this.consultations = []; this.pendingInputs.clear(); this.preToolShas.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = true; this.turnFailed = false;
   }
   recordObservedMandateRev(mandateId: string, rev: number, overwrite = false): void { if (overwrite || !this.observedMandateRevs.has(mandateId)) this.observedMandateRevs.set(mandateId, rev); }
@@ -414,9 +422,18 @@ export class TurnTracker {
     const writtenDigests: Record<string, string | null> = {};
     const readDigests = !(event.isError ?? false) ? captureReadToolDigests(cwd, event.toolName, touchedPaths, extractToolResultText(event.result, event.output), preShas, this.baseline) : {};
     if (!(event.isError ?? false) && (event.toolName === "write" || event.toolName === "edit" || event.toolName === "apply_patch")) {
-      const snapNow = snapshotWorkspace(cwd);
-      for (const rel of touchedPaths) writtenDigests[rel] = snapNow.get(rel)?.sha256 ?? null;
-      this.prevSnap = snapNow;
+      const nextMap = this.prevSnap ? new Map(this.prevSnap) : (this.baseline ? new Map(this.baseline) : snapshotWorkspace(cwd));
+      for (const rel of touchedPaths) {
+        const entry = hashFileExactSync(path.resolve(cwd, rel));
+        if (entry) {
+          nextMap.set(rel, entry);
+          writtenDigests[rel] = entry.sha256;
+        } else {
+          nextMap.delete(rel);
+          writtenDigests[rel] = null;
+        }
+      }
+      this.prevSnap = nextMap;
     } else if (curSnap) {
       const base = this.prevSnap ?? this.baseline;
       if (base && meta.command) {

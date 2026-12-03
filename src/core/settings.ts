@@ -29,6 +29,7 @@ export const DEFAULT_ENHANCE_SETTINGS: EnhanceSettings = {
   defaultRole: null, showStatusBar: true, supervisorEnabled: true, supervisorModel: "@advisor",
   supervisorThinking: "inherit", supervisorInitialDelaySec: 30, flowMaxRepairRounds: 2, flowRoutingMode: "auto",
   brainModel: "", workerModel: "", escalateToBrainAfterFailures: 2, enabledPacks: [],
+  flowMaxCostUsd: 0, flowMaxWallClockSec: 0, maxConcurrentFlows: 4,
 };
 
 export type SettingSourceLayer = "default" | "global" | "project";
@@ -90,6 +91,12 @@ function parseIntSetting(key: string, val: unknown, min: number, max: number, on
   if (val !== undefined) onWarning?.(`Ignored invalid setting "${key}": expected number, got ${JSON.stringify(val)}.`);
   return undefined;
 }
+function parseFloatSetting(key: string, val: unknown, min: number, max: number, onWarning?: (w: string) => void): number | undefined {
+  if (typeof val === "number" && Number.isFinite(val)) return Math.min(max, Math.max(min, val));
+  if (typeof val === "string" && /^-?\d+(?:\.\d+)?$/.test(val.trim())) return Math.min(max, Math.max(min, Number(val.trim())));
+  if (val !== undefined) onWarning?.(`Ignored invalid setting "${key}": expected number, got ${JSON.stringify(val)}.`);
+  return undefined;
+}
 function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: string) => void): EnhanceSettingKey[] {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
   const r = raw as Record<string, unknown>, applied: EnhanceSettingKey[] = [];
@@ -131,6 +138,12 @@ function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: st
     else if (Array.isArray(r.enabledPacks) && r.enabledPacks.every((v) => typeof v === "string")) { target.enabledPacks = [...new Set((r.enabledPacks as string[]).map((s) => s.trim().toLowerCase()).filter(Boolean))]; applied.push("enabledPacks"); }
     else onWarning?.(`Ignored invalid setting "enabledPacks": ${JSON.stringify(r.enabledPacks)}.`);
   }
+  const maxCost = parseFloatSetting("flowMaxCostUsd", r.flowMaxCostUsd, 0, 1_000, onWarning);
+  if (maxCost !== undefined) { target.flowMaxCostUsd = maxCost; applied.push("flowMaxCostUsd"); }
+  const maxWall = parseIntSetting("flowMaxWallClockSec", r.flowMaxWallClockSec, 0, 86_400, onWarning);
+  if (maxWall !== undefined) { target.flowMaxWallClockSec = maxWall; applied.push("flowMaxWallClockSec"); }
+  const maxConc = parseIntSetting("maxConcurrentFlows", r.maxConcurrentFlows, 1, 16, onWarning);
+  if (maxConc !== undefined) { target.maxConcurrentFlows = maxConc; applied.push("maxConcurrentFlows"); }
   return applied;
 }
 export function loadEnhanceSettingsWithSources(options: LoadEnhanceSettingsOptions): EnhanceSettingsWithSources {

@@ -72,7 +72,8 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       if (!role) return undefined;
 
       const tracker = ws.trackers.get(sid);
-      tracker.beginTurn(ws.cwd, true);
+      const isPureDispatch = canRoleDispatch(role);
+      tracker.beginTurn(ws.cwd, true, { skipWorkspaceSnapshot: isPureDispatch });
       const userTurn = extractLatestUserTurn(event, ctx);
       if (userTurn) {
         fgWorkflow.observeUserTurn(sid, userTurn);
@@ -84,7 +85,9 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
       const mandate = ws.store.getActiveMandate({ sessionId: sid });
       if (mandate) {
         tracker.recordObservedMandateRev(mandate.id, mandate.rev);
-        backupProtectedMediaBaselines(ws.cwd, [mandate.goal, ...mandate.constraints, ...mandate.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
+        if (!isPureDispatch) {
+          backupProtectedMediaBaselines(ws.cwd, [mandate.goal, ...mandate.constraints, ...mandate.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
+        }
       }
       const fgPhase = fgWorkflow.getActivePhaseContext(sid, ws.cwd, role, mandate?.goal);
       const effectiveRole = fgPhase?.effectiveRole ?? role;

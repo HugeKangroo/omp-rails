@@ -14,7 +14,7 @@ import {
   scheduleReadyNodes, type MachineTransitionOptions,
 } from "./machine-helpers.ts";
 import { syncWorkPackagesOnState } from "./work-packages.ts";
-import type { RoleSpec } from "../core/types.ts";
+import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
 
 export { areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, type MachineTransitionOptions };
 
@@ -37,6 +37,17 @@ function isStaleNodeEvent(state: FlowMachineState, nodeId: string, eventStageId?
   if (rt.status !== "running") return true;
   if (eventStageId && rt.activeStageId && rt.activeStageId !== eventStageId) return true;
   return false;
+}
+
+function addEnvelopeUsage(state: FlowMachineState, handoff?: HandoffEnvelope | null): void {
+  const u = handoff?.observedUsage;
+  if (!u) return;
+  const cur = state.totalUsage ?? { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+  state.totalUsage = {
+    inputTokens: cur.inputTokens + u.inputTokens,
+    outputTokens: cur.outputTokens + u.outputTokens,
+    costUsd: cur.costUsd + u.costUsd,
+  };
 }
 
 export function createInitialFlowState(input: {
@@ -86,7 +97,7 @@ export function transitionFlow(
   switch (event.type) {
     case "FLOW_START": {
       if (next.status !== "draft") return { state: next, commands };
-      next.status = "running"; next.startedAt = nowIso;
+      next.status = "running"; next.startedAt = nowIso; next.segmentStartedAt = nowIso;
       commands.push({ type: "APPEND_BOARD", entry: { kind: "brief", speaker: "coordinator", target: "all", text: next.spec.goal } });
       scheduleReadyNodes(next, commands, nowIso);
       evaluateFlowSettlement(next, commands, nowIso);
@@ -161,6 +172,8 @@ export function transitionFlow(
       next.status = "running";
       next.endedAt = null;
       next.reason = undefined;
+      next.segmentStartedAt = nowIso;
+      next.budgetBaselineCostUsd = next.totalUsage?.costUsd ?? 0;
       for (const id of targets) {
         const rt = next.nodes[id]!, spec = getNodeSpec(next, id)!;
         if (spec.kind === "human" && rt.status === "waiting_input") {
@@ -205,6 +218,28 @@ export function transitionFlow(
         }
       }
       emitTerminalCleanup(next, commands);
+      return finish();
+    }
+    case "FLOW_BUDGET_PAUSE": {
+      if (next.status !== "running") return { state: next, commands };
+      let targetPauseId: string | undefined;
+      for (const id of next.nodeOrder) {
+        const rt = next.nodes[id]!;
+        if (rt.status === "running" || rt.status === "retrying") {
+          commands.push({ type: "ABORT_NODE", nodeId: id, reason: event.reason });
+          rt.status = "ready";
+          rt.activeStageId = null;
+        }
+        if (!targetPauseId && (rt.status === "ready" || rt.status === "pending")) targetPauseId = id;
+      }
+      if (targetPauseId) {
+        next.nodes[targetPauseId]!.status = "waiting_input";
+        next.nodes[targetPauseId]!.questionsForUser = [event.reason];
+      }
+      next.status = "waiting_input";
+      next.reason = event.reason;
+      commands.push({ type: "APPEND_BOARD", entry: { kind: "system", speaker: "flow", target: "user", text: `⏸ ${event.reason}` } });
+      commands.push({ type: "WAKE_COORDINATOR", kind: "needs_input", summary: event.reason, ...(targetPauseId ? { nodeId: targetPauseId } : {}) });
       return finish();
     }
     case "FLOW_HOLD_PENDING_INPUT": {
@@ -276,6 +311,7 @@ export function transitionFlow(
     }
     case "NODE_SUCCEEDED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      addEnvelopeUsage(next, event.handoff);
       const rt = next.nodes[event.nodeId]!;
       rt.status = "succeeded"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.lastError = null; rt.lastRepairFeedback = null; rt.questionsForUser = []; rt.escalatedModel = null;
@@ -297,6 +333,7 @@ export function transitionFlow(
     }
     case "NODE_NEEDS_INPUT": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      addEnvelopeUsage(next, event.handoff);
       const rt = next.nodes[event.nodeId]!;
       rt.status = "waiting_input"; rt.activeStageId = null; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.questionsForUser = [...event.questions]; rt.sessionResidency = event.sessionWarm ? "warm" : "disposed";
@@ -308,6 +345,7 @@ export function transitionFlow(
     }
     case "NODE_REJECTED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      addEnvelopeUsage(next, event.handoff);
       if (event.syncedGoal) next.spec = { ...next.spec, goal: event.syncedGoal };
       const rt = next.nodes[event.nodeId]!;
       rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id; rt.sessionResidency = "disposed"; next.lastHandoffId = event.handoff.id;
@@ -316,6 +354,7 @@ export function transitionFlow(
     }
     case "NODE_BLOCKED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      addEnvelopeUsage(next, event.handoff);
       if (event.syncedGoal) next.spec = { ...next.spec, goal: event.syncedGoal };
       const rt = next.nodes[event.nodeId]!;
       rt.status = "blocked"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = event.reason;

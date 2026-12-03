@@ -10,6 +10,7 @@ export interface EnhanceSettings {
   defaultRole: string | null; showStatusBar: boolean; supervisorEnabled: boolean; supervisorModel: string;
   supervisorThinking: RoleThinkingLevel; supervisorInitialDelaySec: number; flowMaxRepairRounds: number; flowRoutingMode: FlowRoutingMode;
   brainModel?: string; workerModel?: string; escalateToBrainAfterFailures?: number; enabledPacks?: string[];
+  flowMaxCostUsd?: number; flowMaxWallClockSec?: number; maxConcurrentFlows?: number;
 }
 
 export const ROLE_CAPABILITIES = ["fs_read", "web_read", "ui_interact", "subagent_read", "fs_write", "exec", "state_mutate", "mcp"] as const;
@@ -147,6 +148,7 @@ export type SupervisorAction = "continue" | "steer" | "abort";
 
 export interface SupervisorDecision {
   action: SupervisorAction; reason: string; nextCheckSec: number; evidence?: string; steerMessage?: string;
+  usage?: UsageSummary | null;
 }
 export interface SupervisorActiveTool { name: string; elapsedSec: number; summary?: string; }
 export interface SupervisorActiveConsultation {

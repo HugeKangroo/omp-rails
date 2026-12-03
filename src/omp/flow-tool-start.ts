@@ -63,8 +63,12 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   if (!effectiveGoal) throw new Error("enhance_flow requires a goal or an active mandate.");
 
   const built = buildAndValidateStartGraph({
-    params, goal: effectiveGoal, cwd: targetWs.cwd, rolesMap: targetWs.roles, defaultMaxRepairRounds: targetWs.settings.flowMaxRepairRounds,
-    escalationBrainModel: targetWs.settings.brainModel, escalateAfterFailures: targetWs.settings.escalateToBrainAfterFailures,
+    params, goal: effectiveGoal, cwd: targetWs.cwd, rolesMap: targetWs.roles,
+    defaultMaxRepairRounds: targetWs.settings.flowMaxRepairRounds,
+    defaultMaxCostUsd: targetWs.settings.flowMaxCostUsd,
+    defaultMaxWallClockSec: targetWs.settings.flowMaxWallClockSec,
+    escalationBrainModel: targetWs.settings.brainModel,
+    escalateAfterFailures: targetWs.settings.escalateToBrainAfterFailures,
   });
   if (!built.validation.ok) return toolResult({ started: false, invalidGraph: true, issues: built.validation.issues, error: `Flow graph validation failed: ${built.validation.issues.map((i) => i.message).join(" | ")}` }, true);
   const { roles, spec, validation, isGraphMode } = built;
@@ -78,6 +82,17 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   if (targetWs.room.hasActiveLeaseOwnership()) {
     const activeId = targetWs.room.getSnapshot().flowId ?? "unknown";
     return toolResult({ error: `项目 ${targetWs.cwd} 已有正在运行的协作 Flow (${activeId})；可通过 steer 留言、/flow 查看或 cancel 取消。`, started: false, busy: true, cwd: targetWs.cwd, activeFlowId: activeId, ownerPid: process.pid }, true);
+  }
+  const maxConc = originWs.settings.maxConcurrentFlows ?? 4;
+  const runningGlobal = hub.getAllFlowSummaries().filter((s) => s.status === "running");
+  if (runningGlobal.length >= maxConc) {
+    return toolResult({
+      started: false,
+      busy: true,
+      maxConcurrentFlows: maxConc,
+      runningFlowIds: runningGlobal.map((s) => s.flowId),
+      error: `已达跨项目后台并发上限 (${runningGlobal.length}/${maxConc})；请等待在跑任务完成或在 /settings 中调高 maxConcurrentFlows。`,
+    }, true);
   }
   const effectiveRoutingMode = stricterRoutingMode(originWs.settings.flowRoutingMode, targetWs.settings.flowRoutingMode);
   if (effectiveRoutingMode === "manual") {
