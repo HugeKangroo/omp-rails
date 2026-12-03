@@ -298,7 +298,7 @@ export function createOmpRoleSessionRunner(
           const toolName = ev.toolName ?? ev.name ?? "", input = ev.args ?? ev.input;
           cur.childTracker.recordToolExecutionStart(toolName, input, ev.toolCallId ?? ev.id);
           cur.stepCtx.observer?.onToolStart?.(cur.stageId, summarizeToolCall(toolName, input));
-          void cur.stepCtx.observer?.drainPendingSteers?.({ roleId: cur.stepCtx.role.id, stageId: cur.stageId, phase: "mid_stage" });
+          void cur.stepCtx.observer?.drainPendingSteers?.({ roleId: cur.stepCtx.role.id, ...(cur.stepCtx.nodeId ? { nodeId: cur.stepCtx.nodeId } : {}), stageId: cur.stageId, phase: "mid_stage" });
         });
         childPi.on("tool_execution_end", (ev: any) => {
           const cur = turnRef.current; cur.touchActivity();
@@ -308,7 +308,7 @@ export function createOmpRoleSessionRunner(
             exitCode: typeof ev.exitCode === "number" ? ev.exitCode : undefined, isError: Boolean(ev.isError ?? ev.result?.isError), stageId: cur.stageId,
           });
           cur.stepCtx.observer?.onToolEnd?.(cur.stageId, call);
-          void cur.stepCtx.observer?.drainPendingSteers?.({ roleId: cur.stepCtx.role.id, stageId: cur.stageId, phase: "mid_stage" });
+          void cur.stepCtx.observer?.drainPendingSteers?.({ roleId: cur.stepCtx.role.id, ...(cur.stepCtx.nodeId ? { nodeId: cur.stepCtx.nodeId } : {}), stageId: cur.stageId, phase: "mid_stage" });
         });
       };
 
@@ -451,7 +451,7 @@ export function createOmpRoleSessionRunner(
           abort: async () => { await triggerSessionAbort(false); },
           preemptForRevision: async () => { if (!turnRef.current.submittedEnvelope) { preemptedForRevision = true; abortSent = true; turnRef.current.activeConsultation?.abortController.abort(); await childSession?.abort?.(); } },
         }, stageId);
-        await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, stageId, phase: "mid_stage" });
+        await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, ...(stepCtx.nodeId ? { nodeId: stepCtx.nodeId } : {}), stageId, phase: "mid_stage" });
         const finish = (abortedBySupervisor: SupervisorDecision | null = null, supervisorDecisions: readonly SupervisorDecision[] = []): RoleTurnOutcome => {
           const cur = turnRef.current, baseUsage = extractSessionUsage(childSession);
           let usage: UsageSummary | null = baseUsage ? { ...baseUsage } : null;
@@ -520,7 +520,11 @@ export function createOmpRoleSessionRunner(
               ? [`StageTempDir: ${stageTempDir}`, warmDelta ?? "", stepCtx.replyText ? `User reply: ${stepCtx.replyText}` : "", stepCtx.repairFeedback ? `Repair / continuation feedback: ${stepCtx.repairFeedback}` : "", stepCtx.taskPrompt].filter(Boolean).join("\n\n")
               : stepCtx.taskPrompt;
             await childSession.prompt(promptText);
-            if (!turnRef.current.submittedEnvelope) await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, stageId, phase: "mid_stage" });
+            if (!turnRef.current.submittedEnvelope) {
+              await stepCtx.observer?.drainPendingSteers?.({
+                roleId: stepCtx.role.id, ...(stepCtx.nodeId ? { nodeId: stepCtx.nodeId } : {}), stageId, phase: "mid_stage",
+              });
+            }
             if (!control.aborted && !isCancelledNow() && !preemptedForRevision && !stalledInfo && !turnRef.current.submittedEnvelope && !lastAssistantErroredOrAborted(childSession)) {
               await childSession.prompt("Submit your final role conclusion now using the enhance_handoff tool.");
             }
@@ -535,7 +539,7 @@ export function createOmpRoleSessionRunner(
           supervisorRole: supervisor.role, inspector: supervisor.inspector as SupervisorInspector, goal: stepCtx.mandate.goal,
           initialDelayMs: supervisor.initialDelayMs, minIntervalMs: supervisor.minIntervalMs, maxIntervalMs: supervisor.maxIntervalMs, signal: stepCtx.signal,
           getPulse: () => {
-            void stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, stageId, phase: "mid_stage" });
+            void stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, ...(stepCtx.nodeId ? { nodeId: stepCtx.nodeId } : {}), stageId, phase: "mid_stage" });
             const calls = collectObservedCalls(), handoffErrs = calls.filter((c) => c.toolName === "enhance_handoff" && c.isError).length;
             return {
               calls: calls.length, streamEvents: sessionStreamEvents, activeTool: turnRef.current.childTracker.getActiveTool(),

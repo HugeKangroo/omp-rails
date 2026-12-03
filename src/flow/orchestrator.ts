@@ -76,7 +76,7 @@ export type ExecuteRoleStepResult =
   | { ok: false; status: "cancelled"; reason: string };
 
 function taskPromptFor(input: {
-  role: RoleSpec; mandate: Mandate; upstreamHandoff: HandoffEnvelope | null; upstreamHandoffs?: readonly HandoffEnvelope[];
+  role: RoleSpec; nodeId?: string; mandate: Mandate; upstreamHandoff: HandoffEnvelope | null; upstreamHandoffs?: readonly HandoffEnvelope[];
   userSteers: readonly FlowUserSteer[]; nodeBrief?: string; boardContext?: string; repairFeedback?: string; replyText?: string;
 }): string {
   const ups = input.upstreamHandoffs?.length ? input.upstreamHandoffs : (input.upstreamHandoff ? [input.upstreamHandoff] : []);
@@ -92,7 +92,7 @@ function taskPromptFor(input: {
   if (deleted.length) extra.push(`Upstream deletedFiles: ${deleted.join(", ")}`);
   const qs = ups.flatMap((h) => h.questionsForUser ?? []);
   if (qs.length) extra.push(`Upstream questionsForUser: ${qs.join(" | ")}`);
-  const steers = input.userSteers.filter((s) => !s.targetRole || s.targetRole === input.role.id);
+  const steers = input.userSteers.filter((s) => !s.targetRole || s.targetRole === input.role.id || (input.nodeId && s.targetRole === input.nodeId));
   if (steers.length) extra.push(`User interjections: ${steers.map((s) => (s.targetRole ? `[@${s.targetRole}] ${s.text}` : s.text)).join(" | ")}`);
   const staticOnly = isRoleReadOnly(input.role) && !roleAllowsBash(input.role);
   return [
@@ -114,7 +114,7 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
   const before = snapshotWorkspace(input.cwd), beforeIntegrity = snapshotConfigIntegrity(input.cwd);
   const protGlobs = input.role.permissions.protected ?? [], protSnap = snapshotProtectedFiles(input.cwd, before, protGlobs);
   backupProtectedMediaBaselines(input.cwd, [input.mandate.goal, ...input.mandate.constraints, ...input.mandate.acceptance, ...(input.nodeAcceptance ?? [])].join("\n"), before);
-  await input.observer?.drainPendingSteers?.({ roleId: input.role.id, stageId, phase: "pre_stage" });
+  await input.observer?.drainPendingSteers?.({ roleId: input.role.id, ...(input.nodeId ? { nodeId: input.nodeId } : {}), stageId, phase: "pre_stage" });
   const epistemicItems = input.store.listEpistemicItems(input.mandate.id).filter((it) => (it.mandateRev ?? 1) === input.mandate.rev);
   const userSteers = input.userSteers ?? input.observer?.getUserSteers?.() ?? (input.flowId ? input.store.listFlowSteers(input.flowId) : []);
   const conditioningPrompt = renderConditioningBlock({
@@ -122,7 +122,7 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     upstreamHandoffs: input.upstreamHandoffs, userSteers, availableRoles: input.availableRoles, enabledPacks: input.enabledPacks,
     downstreamObligations: input.downstreamObligations, ...(input.workPackageScope ? { workPackageScope: input.workPackageScope } : {}),
   });
-  input.observer?.onStageStart?.({ stageId, role: input.role, round: input.round ?? 0, toTarget: input.toTarget, modelLabel: input.modelLabel ?? input.role.model ?? "default", mandateRev: input.mandate.rev });
+  input.observer?.onStageStart?.({ stageId, ...(input.nodeId ? { nodeId: input.nodeId } : {}), role: input.role, round: input.round ?? 0, toTarget: input.toTarget, modelLabel: input.modelLabel ?? input.role.model ?? "default", mandateRev: input.mandate.rev });
 
   const wrappedDelegateWorkPackage: WorkPackageDelegateFn | undefined = input.delegateWorkPackage
     ? async (req) => {
@@ -150,7 +150,7 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     ...(input.flowId ? { flowId: input.flowId } : {}), ...(input.nodeId ? { nodeId: input.nodeId } : {}), ...(input.sessionSlotId ? { sessionSlotId: input.sessionSlotId } : {}),
     conditioningPrompt,
     taskPrompt: taskPromptFor({
-      role: input.role, mandate: input.mandate, upstreamHandoff: input.upstreamHandoff, upstreamHandoffs: input.upstreamHandoffs, userSteers,
+      role: input.role, ...(input.nodeId ? { nodeId: input.nodeId } : {}), mandate: input.mandate, upstreamHandoff: input.upstreamHandoff, upstreamHandoffs: input.upstreamHandoffs, userSteers,
       ...(input.nodeBrief ? { nodeBrief: input.nodeBrief } : {}), ...(input.boardContext ? { boardContext: input.boardContext } : {}),
       ...(input.repairFeedback ? { repairFeedback: input.repairFeedback } : {}), ...(input.replyText ? { replyText: input.replyText } : {}),
     }),

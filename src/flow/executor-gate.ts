@@ -3,8 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { snapshotWorkspace } from "../core/fs.ts";
-import type {
-  FlowCommand, FlowGraphPatch, FlowGraphSpec, FlowMachineState, FlowNodeSpec, GateNodeConfig, GraphValidationIssue,
+import {
+  isWorkPackageNodeSpec, type FlowCommand, type FlowGraphPatch, type FlowGraphSpec, type FlowMachineState, type FlowNodeSpec, type GateNodeConfig, type GraphValidationIssue,
 } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveEffectiveWritableScope } from "../core/scope.ts";
@@ -195,7 +195,7 @@ export function applyLivePatchOnState(input: {
   input.onValidatedDraft?.(patchedInput, preAddedIds, nextSpec);
   const out = transitionFlow(patchedInput, { type: "GRAPH_PATCH", patch: input.patch, validated }, input.nowIso, { isRoleReadOnly: input.isRoleReadOnly });
   const addedNodeIds = out.state.nodeOrder.filter((id) => !prevIds.has(id));
-  const isWp = addedNodeIds.some((id) => id.startsWith("wp-"));
+  const isWp = addedNodeIds.some((id) => { const n = out.state.spec.nodes.find((x) => x.id === id); return n ? isWorkPackageNodeSpec(n) : id.startsWith("wp-"); });
   appendDecisionTrailRow(input.cwd, input.flowId, {
     phase: isWp ? "work_package" : "graph_patch",
     decision: addedNodeIds.length > 0 ? `add:${addedNodeIds.join(",")}` : `skip:${(input.patch.skipNodeIds ?? []).join(",") || "none"}`,
@@ -353,7 +353,8 @@ export async function runDeterministicGate(input: {
   const shaNote = input.testedCommitSha ? `, commit ${input.testedCommitSha.slice(0, 12)}` : "";
   const handoff: HandoffEnvelope = {
     id: `ho-gate-${randomUUID()}`, mandateId: input.mandate.id, mandateRev: input.mandate.rev,
-    parentHandoffId: null, fromRole: input.nodeId, toTarget: passed ? "user" : (input.config.repairTargetNodeId ?? "user"),
+    parentHandoffId: null, fromRole: input.nodeId, isGateHandoff: true, isIndependentVerifier: true,
+    toTarget: passed ? "user" : (input.config.repairTargetNodeId ?? "user"),
     verdict: passed ? "ready" : "rejected",
     summary: passed ? `Gate passed: ${input.config.command} (exit ${exitCode}, tree ${evidence.testedTreeFingerprint}${shaNote})` : feedback!,
     artifacts: [],

@@ -13,7 +13,7 @@ const PAUSE_INTENT_RE = /^(?:先(?:停一下|暂停|别往下(?:跑|做|生成|�
 const CANCEL_INTENT_RE = /^(?:(?:算了[，,\s]*)?(?:取消|彻底停掉|终止)(?:这个|当前)?(?:任务|流程|吧)?|不要(?:做了|继续了|再跑了)|cancel(?:\s+(?:this|the)\s+(?:flow|task))?|abort(?:\s+(?:this|the)\s+(?:flow|task))?)[？?。!！\s]*$/i;
 const NEGATED_SEPARATE_RE = /(?:不要|别|不用|不必|无需|不是|并非|勿|don['’]?t|do\s+not|not)\s*(?:再)?(?:保留原|保留(?:原来的|原本的|之前的|第一)|另|再|单独|keep\s+(?:the\s+)?(?:original|first|existing)|separate|open\s+a\s+new)/i;
 const IN_PLACE_REPLACE_RE = /(?:把这(?:一)?单|把原单|原单直接|就地|(?:改|换)(?:成|为)|replace\s+(?:this|the\s+current)\s+(?:order|task|flow))/i;
-const SEPARATE_ORDER_RE = /(?:保留(?:原单|(?:原来的|原本的|之前的|第一(?:个|单))(?:任务|订单|单子?|流程|版本|蓝版|红版)?(?=[，,。；;\s]|$))|原单(?:不变|继续|留着)|(?:另|再)(?:做|开|建|起)一(?:个|单|份)|单独(?:再)?(?:做|开|建)|keep\s+(?:the\s+)?(?:original|first|existing)\s+(?:order|task|flow|one)|separate\s+(?:order|task|flow)|in\s+addition,?\s+(?:make|create|start))/i;
+const SEPARATE_ORDER_RE = /(?:保留(?:原单|(?:原来的|原本的|之前的|第一(?:个|单))(?:任务|订单|单子?|流程|版本)?(?=[，,。；;\s]|$))|原单(?:不变|继续|留着)|(?:另|再)(?:做|开|建|起)一(?:个|单|份)|单独(?:再)?(?:做|开|建)|keep\s+(?:the\s+)?(?:original|first|existing)\s+(?:order|task|flow|one)|separate\s+(?:order|task|flow)|in\s+addition,?\s+(?:make|create|start))/i;
 
 const READONLY_SLASH_CMD_RE = /^\/(?:flow(?:\s+(?:status|hub|room|monitor|trail(?:\s+\S*)?))?|coord\s+(?:status|btw(?:\s+[\s\S]*)?|skill(?:\s+list)?)|role(?:\s+(?:list|studio|show(?:\s+\S*)?))?|hub|jobs|todo|btw(?:\s+[\s\S]*)?|skills|help|status)\s*$/i;
 

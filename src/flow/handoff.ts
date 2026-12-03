@@ -428,10 +428,12 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   const externalSources = [...observedExternalSources.filter((s) => s.kind !== "search"), ...citedSearchSources.filter((s, i, arr) => arr.findIndex((x) => x.url === s.url) === i)];
   const consultations = input.consultations?.length
     ? input.consultations.map((c) => ({ ...c, inspectedPaths: [...(c.inspectedPaths ?? [])] })) : undefined;
+  const isIndepRole = Boolean(input.role.independentVerification || isRoleReadOnly(input.role) || input.role.exit.requireTestExecution || input.role.exit.requireCommandVerification);
   const envelope: HandoffEnvelope = {
     id: randomUUID(), mandateId: mandate.id, mandateRev: mandate.rev,
     parentHandoffId: input.parentHandoffId ?? null, fromRole: input.role.id,
     ...(input.nodeId ? { nodeId: input.nodeId } : {}),
+    ...(isIndepRole ? { isIndependentVerifier: true } : {}),
     toTarget: input.toTarget ?? "user", verdict: input.verdict, summary, artifacts,
     ...(deletedFiles.length > 0 ? { deletedFiles } : {}), verifiedFacts,
     ...(externalSources.length > 0 ? { externalSources } : {}),

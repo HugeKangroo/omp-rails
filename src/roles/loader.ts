@@ -159,6 +159,7 @@ export function cloneRoleSpec(input: {
     id: input.newId, name: trimmedDesc || `${s.name} (copy)`, description: desc,
     ...(s.model !== undefined ? { model: s.model } : {}), ...(s.thinking !== undefined ? { thinking: s.thinking } : {}),
     ...(s.tier !== undefined ? { tier: s.tier } : {}),
+    ...(s.independentVerification !== undefined ? { independentVerification: s.independentVerification } : {}),
     stance: s.stance, method: [...s.method],
     permissions: {
       ...(s.permissions.capabilities ? { capabilities: [...s.permissions.capabilities] } : {}),

@@ -6,8 +6,8 @@ export type SessionReuseMode = "fresh" | "reuse";
 export type JoinStrategy = "all" | "any";
 export type FlowLeaseMode = "read" | "write_main" | "write_worktree";
 export type FlowPreset = "linear" | "fan_out_join" | "contract_parallel_verify" | "experiment_loop" | "interrogate" | "custom";
-export type SessionResidency = "none" | "warm" | "hibernated" | "disposed";
-export type NodeStatus = "pending" | "ready" | "running" | "waiting_input" | "retrying" | "invalidated" | "succeeded" | "blocked" | "violation" | "failed" | "skipped" | "cancelled";
+export type SessionResidency = "none" | "warm" | "disposed";
+export type NodeStatus = "pending" | "ready" | "running" | "waiting_input" | "succeeded" | "blocked" | "violation" | "failed" | "skipped" | "cancelled";
 export type FlowMachineStatus = "draft" | "running" | "waiting_input" | "interrupted" | "completed" | "blocked" | "stagnated" | "rejected_max_rounds" | "violation" | "aborted_by_supervisor" | "failed" | "cancelled";
 
 export type AssertionOp = "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "contains" | "regex";
@@ -25,13 +25,15 @@ export interface HumanNodeConfig { prompt: string; options?: string[]; allowFree
 export interface FlowNodeSpec {
   id: string; title?: string; kind: NodeKind; role?: string; dependsOn: string[]; join?: JoinStrategy; brief?: NodeBrief | string;
   tools?: string[]; writableScope?: string[]; workspace?: WorkspaceMode; worktreeGroup?: string;
-  sessionMode?: SessionReuseMode; sessionGroup?: string; parentGroupId?: string; phaseTools?: string[];
+  sessionMode?: SessionReuseMode; sessionGroup?: string; parentGroupId?: string; workPackageId?: string; phaseTools?: string[];
   lockedProtected?: string[]; requiredArtifacts?: string[]; requiredChecks?: string[];
   expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; checkAssertions?: CheckAssertionSpec[];
   isWorkflowPhase?: boolean; isFinalWorkflowPhase?: boolean; localRepairBudget?: number;
   fallbackModels?: string[]; repairTargetNodeId?: string; maxAttempts?: number; stallTimeoutSec?: number; skipOnUpstreamFail?: boolean;
   gate?: GateNodeConfig; merge?: MergeNodeConfig; human?: HumanNodeConfig;
 }
+export const isWorkPackageNodeSpec = (node: Pick<FlowNodeSpec, "id" | "workPackageId">): boolean =>
+  Boolean(node.workPackageId) || node.id.startsWith("wp-");
 export interface FlowPolicies {
   maxConcurrency: number; maxRepairRounds: number; workspaceStrategy: "auto_worktree" | "strict_scope" | "inherit_only";
   pauseOnWaitingInput: "branch_only" | "whole_flow"; enableSessionReuse: boolean;
@@ -115,7 +117,6 @@ export type FlowEvent =
   | { type: "FLOW_CANCEL"; reason?: string }
   | { type: "FLOW_BUDGET_PAUSE"; reason: string }
   | { type: "FLOW_HOLD_PENDING_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; reason: string }
-  | { type: "USER_STEER"; steerId: string; seq?: number; text: string; targetNodeId?: string; targetRole?: string }
   | { type: "MANDATE_REVISED"; mandateRev: number; goal: string; feedback: string; targetNodeIds: string[]; reuseAttestations?: MandateReuseAttestation[]; fromNodeId?: string; handoff?: HandoffEnvelope }
   | { type: "NODE_WORKTREE_READY"; nodeId: string; worktreeGroup?: string; worktreePath: string }
   | { type: "NODE_DISPATCHED"; nodeId: string; attempt: number; stageId: string; modelLabel?: string }
@@ -139,7 +140,6 @@ export type FlowEvent =
       conflicts?: string[];
       handoff?: HandoffEnvelope;
     }
-  | { type: "HUMAN_RESOLVED"; nodeId: string; replyText: string }
   | { type: "GRAPH_PATCH"; patch: FlowGraphPatch; validated?: GraphValidationResult };
 
 export type FlowCommand =
@@ -152,9 +152,7 @@ export type FlowCommand =
     }
   | { type: "RUN_GATE_NODE"; nodeId: string; stageId: string; attempt: number; worktreePath?: string; targetCommitRef?: string; targetCommitSha?: string; config: GateNodeConfig }
   | { type: "RUN_MERGE_NODE"; nodeId: string; stageId: string; attempt: number; sourceNodeIds: string[]; sourceRefs: Record<string, string>; baseCommitSha?: string; config: MergeNodeConfig }
-  | { type: "RUN_HUMAN_NODE"; nodeId: string; stageId: string; config: HumanNodeConfig }
   | { type: "SWITCH_MODEL_AND_RESUME"; nodeId: string; stageId: string; nextModel: string; reason: string; attempt: number }
-  | { type: "DELIVER_STEER"; nodeId: string; steerId: string; text: string }
   | { type: "ABORT_NODE"; nodeId: string; reason: string }
   | { type: "DISPOSE_SESSION"; nodeId: string }
   | { type: "CLEANUP_WORKTREES"; flowId: string }

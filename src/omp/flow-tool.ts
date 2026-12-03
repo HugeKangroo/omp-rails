@@ -347,7 +347,7 @@ export function registerFlowTool(
             const tRt = persistedMachine.nodes[reqNodeId];
             if (!tRt) return toolResult({ started: false, resumed: false, cwd: targetWs.cwd, flowId: targetFlowId, nodeId: reqNodeId, error: `Unknown nodeId "${reqNodeId}" in Flow "${targetFlowId}".` }, true);
             const unmet = getUnmetResumeDependencies(persistedMachine, reqNodeId);
-            const eligible = (tRt.status === "ready" || tRt.status === "running" || tRt.status === "failed" || tRt.status === "retrying" || tRt.status === "cancelled") && unmet.length === 0;
+            const eligible = (tRt.status === "ready" || tRt.status === "running" || tRt.status === "failed" || tRt.status === "cancelled") && unmet.length === 0;
             if (!eligible) {
               return toolResult({ started: false, resumed: false, cwd: targetWs.cwd, flowId: targetFlowId, nodeId: reqNodeId, nodeStatus: tRt.status, unmetDependencies: unmet, error: `Node "${reqNodeId}" cannot be resumed yet (status=${tRt.status}${unmet.length ? `; unmet dependencies: ${unmet.map((u) => `${u.nodeId} (${u.status})`).join(", ")}` : ""}).` }, true);
             }

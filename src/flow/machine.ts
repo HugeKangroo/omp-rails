@@ -122,7 +122,7 @@ export function transitionFlow(
         if (!tRt) return { state: next, commands };
         const unmet = getUnmetResumeDependencies(next, event.targetNodeId);
         const eligible = tRt.status === "waiting_input" || (
-          (tRt.status === "ready" || tRt.status === "running" || tRt.status === "failed" || tRt.status === "retrying" || tRt.status === "cancelled") &&
+          (tRt.status === "ready" || tRt.status === "running" || tRt.status === "failed" || tRt.status === "cancelled") &&
           unmet.length === 0
         );
         if (!eligible) {
@@ -138,7 +138,7 @@ export function transitionFlow(
           ? waitingNodes
           : next.nodeOrder.filter((id) => {
               const st = next.nodes[id]!.status;
-              return st === "ready" || st === "running" || st === "failed" || st === "retrying" || st === "cancelled";
+              return st === "ready" || st === "running" || st === "failed" || st === "cancelled";
             });
 
       const appendHumanReply = (id: string, prompt: string | null | undefined, decision: string) => {
@@ -213,7 +213,7 @@ export function transitionFlow(
       for (const id of next.nodeOrder) {
         const rt = next.nodes[id]!;
         if (rt.status === "running") commands.push({ type: "ABORT_NODE", nodeId: id, reason: next.reason });
-        if (rt.status === "running" || rt.status === "ready" || rt.status === "pending" || rt.status === "waiting_input" || rt.status === "retrying") {
+        if (rt.status === "running" || rt.status === "ready" || rt.status === "pending" || rt.status === "waiting_input") {
           rt.status = "cancelled"; rt.activeStageId = null; rt.endedAt = nowIso;
         }
       }
@@ -225,7 +225,7 @@ export function transitionFlow(
       let targetPauseId: string | undefined;
       for (const id of next.nodeOrder) {
         const rt = next.nodes[id]!;
-        if (rt.status === "running" || rt.status === "retrying") {
+        if (rt.status === "running") {
           commands.push({ type: "ABORT_NODE", nodeId: id, reason: event.reason });
           rt.status = "ready";
           rt.activeStageId = null;
@@ -252,7 +252,7 @@ export function transitionFlow(
       for (const id of next.nodeOrder) {
         if (id === event.nodeId) continue;
         const sibling = next.nodes[id]!;
-        if (sibling.status === "running" || sibling.status === "retrying") {
+        if (sibling.status === "running") {
           commands.push({ type: "ABORT_NODE", nodeId: id, reason: "Paused while flow awaits user input adjudication." });
           sibling.status = "ready";
           sibling.activeStageId = null;
@@ -263,18 +263,6 @@ export function transitionFlow(
       next.pendingInputHeld = true;
       next.reason = event.reason;
       next.endedAt = nowIso;
-      return finish();
-    }
-    case "USER_STEER": {
-      commands.push({
-        type: "APPEND_BOARD",
-        entry: { ...(event.targetNodeId ? { nodeId: event.targetNodeId } : {}), kind: "user_steer", speaker: "user", target: event.targetNodeId ?? event.targetRole ?? "all", text: event.text },
-      });
-      for (const id of next.nodeOrder) {
-        if (next.nodes[id]!.status !== "running") continue;
-        const hit = event.targetNodeId ? id === event.targetNodeId : (event.targetRole ? getNodeSpec(next, id)?.role === event.targetRole : true);
-        if (hit) commands.push({ type: "DELIVER_STEER", nodeId: id, steerId: event.steerId, text: event.text });
-      }
       return finish();
     }
     case "NODE_WORKTREE_READY": {
@@ -429,7 +417,7 @@ export function transitionFlow(
           for (const id of next.nodeOrder) {
             if (id === event.nodeId) continue;
             const sibling = next.nodes[id]!;
-            if (sibling.status === "running" || sibling.status === "retrying") {
+            if (sibling.status === "running") {
               commands.push({ type: "ABORT_NODE", nodeId: id, reason: "Paused while flow resolves merge conflict." });
               sibling.status = "ready";
               sibling.activeStageId = null;
@@ -442,8 +430,6 @@ export function transitionFlow(
       }
       return finish();
     }
-    case "HUMAN_RESOLVED":
-      return transitionFlow(next, { type: "FLOW_RESUME", targetNodeId: event.nodeId, replyText: event.replyText }, nowIso, opts);
     case "MANDATE_REVISED": {
       if (isFlowTerminal(next.status)) return { state: next, commands };
       handleMandateRevised(next, event, commands, nowIso);

@@ -1,4 +1,4 @@
-import type { FlowCommand, FlowGraphNodeView, FlowGraphSnapshot, FlowMachineState, FlowNodeRuntime, FlowNodeSpec, NodeStatus } from "../core/graph-types.ts";
+import { isWorkPackageNodeSpec, type FlowCommand, type FlowGraphNodeView, type FlowGraphSnapshot, type FlowMachineState, type FlowNodeRuntime, type FlowNodeSpec, type NodeStatus } from "../core/graph-types.ts";
 import { computeAncestorMap, computeDescendantMap } from "./graph.ts";
 import { hasUnsettledParkedWorkPackages, isNodeParked, resolveFlowDeliveryNodeId, syncWorkPackagesOnState } from "./work-packages.ts";
 
@@ -110,10 +110,11 @@ function isStandaloneReadOnlyAuditSink(
   isRoleReadOnly?: (roleId: string) => boolean,
 ): boolean {
   if (!isRoleReadOnly) return false;
-  if (fromNodeId.startsWith("wp-")) return false;
+  const fromSpec = getNodeSpec(state, fromNodeId);
+  if (!fromSpec || isWorkPackageNodeSpec(fromSpec)) return false;
   if (Object.values(state.workPackages ?? {}).some((p) => p.nodeIds.includes(fromNodeId))) return false;
   if ((descMap.get(fromNodeId)?.size ?? 0) > 0) return false;
-  const primaryNodes = state.spec.nodes.filter((n) => !n.id.startsWith("wp-"));
+  const primaryNodes = state.spec.nodes.filter((n) => !isWorkPackageNodeSpec(n));
   const allReadOnly = primaryNodes.every((n) => (n.kind === "role" && n.role ? isRoleReadOnly(n.role) : n.kind === "human"));
   if (!allReadOnly) return false;
   const sinks = primaryNodes.filter((n) => !primaryNodes.some((other) => other.dependsOn.includes(n.id)));
@@ -124,7 +125,7 @@ export function emitTerminalCleanup(next: FlowMachineState, commands: FlowComman
   const disposedSlots = new Set<string>();
   for (const id of next.nodeOrder) {
     const rt = next.nodes[id]!, spec = getNodeSpec(next, id);
-    if (rt.sessionResidency === "warm" || rt.sessionResidency === "hibernated") {
+    if (rt.sessionResidency === "warm") {
       rt.sessionResidency = "disposed";
       const slot = spec?.sessionGroup ?? id;
       if (!disposedSlots.has(slot)) { disposedSlots.add(slot); commands.push({ type: "DISPOSE_SESSION", nodeId: slot }); }
@@ -216,7 +217,6 @@ export function dispatchSingleNode(
 
   if (spec.kind === "human") {
     rt.status = "waiting_input"; rt.questionsForUser = [spec.human!.prompt]; rt.questionPrompt = spec.human!.prompt;
-    commands.push({ type: "RUN_HUMAN_NODE", nodeId, stageId, config: spec.human! });
     commands.push({ type: "APPEND_BOARD", entry: { nodeId, kind: "system", speaker: nodeId, target: "user", text: `等待确认: ${spec.human!.prompt}` } });
     return;
   }
@@ -333,14 +333,14 @@ export function evaluateFlowSettlement(
     const rt = next.nodes[id]!;
     if (rt.status === "running") return !isNodeParked(rt);
     if (rt.status === "ready") return !hasUnsettledParkedWorkPackages(next, rt);
-    return rt.status === "retrying";
+    return false;
   });
   const waitingNodes = next.nodeOrder.filter((id) => next.nodes[id]!.status === "waiting_input");
   const shouldPauseForWaiting = waitingNodes.length > 0 && (!active || (next.spec.policies.pauseOnWaitingInput === "whole_flow" && !allowActiveOnTargetedResume));
   if (shouldPauseForWaiting) {
     for (const id of next.nodeOrder) {
       const rt = next.nodes[id]!;
-      if (rt.status === "running" || rt.status === "retrying") {
+      if (rt.status === "running") {
         commands.push({ type: "ABORT_NODE", nodeId: id, reason: "Paused while flow awaits user input." });
         rt.status = "ready"; rt.activeStageId = null;
         if (rt.sessionResidency === "none") rt.sessionResidency = "disposed";
@@ -452,7 +452,7 @@ export function handleMandateRevised(
   for (const id of dirty) {
     const rt = next.nodes[id]!, spec = getNodeSpec(next, id);
     if (rt.status === "running" && id !== event.fromNodeId) commands.push({ type: "ABORT_NODE", nodeId: id, reason: `Invalidated by Mandate rev ${event.mandateRev}` });
-    if (rt.sessionResidency === "warm" || rt.sessionResidency === "hibernated") {
+    if (rt.sessionResidency === "warm") {
       rt.sessionResidency = "disposed";
       const slot = spec?.sessionGroup ?? id;
       if (!disposedSlots.has(slot)) { disposedSlots.add(slot); commands.push({ type: "DISPOSE_SESSION", nodeId: slot }); }

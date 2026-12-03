@@ -341,7 +341,7 @@ export function mergeSteersIntoSnapshotJson(snapshotJson: string, steers: readon
 export function markMachineStateInterrupted(state: FlowMachineState, ts: string): FlowMachineState {
   const nodes: FlowMachineState["nodes"] = {};
   for (const [id, rt] of Object.entries(state.nodes)) {
-    nodes[id] = rt.status === "running" || rt.status === "retrying" ? { ...rt, status: "ready", activeStageId: null, sessionResidency: "disposed", endedAt: ts } : rt;
+    nodes[id] = rt.status === "running" ? { ...rt, status: "ready", activeStageId: null, sessionResidency: "disposed", endedAt: ts } : rt;
   }
   return state.status === "running" ? { ...state, status: "interrupted", endedAt: ts, reason: "上次进程中断，可在总秘书 (/coord) 中断点续跑", nodes } : { ...state, nodes };
 }
@@ -355,7 +355,7 @@ export function mutateSnapshotForInterrupt(snapshotJson: string, ts: string): st
   const entries = (Array.isArray(snap.entries) ? [...(snap.entries as RoomEntry[])] : []).map((en) => en.badge?.startsWith("●") ? { ...en, badge: "⏸ 中断", tone: "warning" as const, text: "进程中断，可在总秘书 (/coord) 中从本阶段断点续跑" } : en);
   const rawGraph = snap.graphSnapshot && typeof snap.graphSnapshot === "object" ? (snap.graphSnapshot as Record<string, unknown>) : null;
   const graphSnapshot = rawGraph && Array.isArray(rawGraph.nodes)
-    ? { ...rawGraph, nodes: rawGraph.nodes.map((n: any) => (n?.status === "running" || n?.status === "retrying" ? { ...n, status: "ready", activeStageId: null, sessionResidency: "disposed" } : n)) } : rawGraph;
+    ? { ...rawGraph, nodes: rawGraph.nodes.map((n: any) => (n?.status === "running" ? { ...n, status: "ready", activeStageId: null, sessionResidency: "disposed" } : n)) } : rawGraph;
   return JSON.stringify({ ...snap, status: "interrupted", activeStageId: null, endedAt: ts, reason: "上次进程中断，可在总秘书 (/coord) 中断点续跑", stages, entries, ...(graphSnapshot ? { graphSnapshot } : {}) });
 }
 export function mutateSnapshotForCancel(snapshotJson: string, ts: string): string {

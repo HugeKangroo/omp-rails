@@ -4,7 +4,7 @@ import type { FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus
 import { buildFlowGraphSnapshot } from "./machine.ts";
 import {
   acquireFlowRoomLease, applyStageEndToRoom, buildPersistedFlowCheckpoint, cloneFlowRoomSnapshot, computeMaxIdSeq, drainPendingFlowSteers,
-  extractReusedHandoffIdsFromMachineJson, formatWorkerSteerPayload, isCheckpointResumable, mapFlowRunStatusToRoomStatus, markInterruptedStagesAndEntries, parseDirectedSteer, recoverInterruptedMachineJson,
+  extractReusedHandoffIdsFromMachineJson, findMatchingActiveControl, formatWorkerSteerPayload, isCheckpointResumable, mapFlowRunStatusToRoomStatus, markInterruptedStagesAndEntries, parseDirectedSteer, recoverInterruptedMachineJson,
   snapshotFromCheckpoint, syncSteerRecord, updateJsonGoalField, type ActiveStageControls, type FlowObserver, type FlowRoomSnapshot, type StageTurnSummaryLike,
 } from "./state-helpers.ts";
 
@@ -190,7 +190,7 @@ export class FlowRoomManager {
   private syncSteerIntoMemory(s: FlowUserSteer, deliveredLive: boolean, stageId?: string | null): boolean {
     return syncSteerRecord(this.userSteers, (e) => this.insertBeforeRunning(e), this.entries, () => ++this.seq, s, deliveredLive, stageId);
   }
-  private async drainPendingSteersInternal(info?: { roleId?: string; stageId?: string; phase?: "pre_stage" | "mid_stage" }): Promise<number> {
+  private async drainPendingSteersInternal(info?: { roleId?: string; nodeId?: string; stageId?: string; phase?: "pre_stage" | "mid_stage" }): Promise<number> {
     if (this.drainingSteers || this.disposed || this.status !== "running" || !this.flowId || !this.store || this.store.isClosed() || !this.hasActiveLeaseOwnership()) return 0;
     this.drainingSteers = true;
     try {
@@ -283,10 +283,11 @@ export class FlowRoomManager {
     if (!clean) return { deliveryState: "saved_pending_delivery", savedToCheckpoint: false, delivered: false, activeStageId: this.activeStageId };
     const { text: steerText, targetRole } = parseDirectedSteer(clean), now = new Date().toISOString();
     const source = opts?.source, evidenceRef = opts?.evidenceRef?.trim() || undefined;
-    const topControl = this.controlStack.at(-1) ?? null, currentStageId = topControl?.stageId ?? this.activeStageId;
-    const activeStage = currentStageId ? this.stages.find((s) => s.stageId === currentStageId) : undefined;
     const ownsLive = this.hasActiveLeaseOwnership();
-    const canDeliverNow = ownsLive && Boolean(topControl) && (!targetRole || activeStage?.roleId === targetRole);
+    const matched = ownsLive ? findMatchingActiveControl(this.controlStack, this.stages, targetRole, this.activeStageId) : null;
+    const currentStageId = matched?.control.stageId ?? this.activeStageId;
+    const activeStage = matched?.stage ?? (currentStageId ? this.stages.find((s) => s.stageId === currentStageId) : undefined);
+    const canDeliverNow = ownsLive && Boolean(matched);
 
     let steerId: string | undefined, savedToCheckpoint = false;
     if (this.store && !this.store.isClosed() && this.flowId) {
@@ -301,11 +302,11 @@ export class FlowRoomManager {
     }
 
     let delivered = false;
-    if (canDeliverNow && topControl && currentStageId) {
+    if (canDeliverNow && matched && currentStageId) {
       const claimed = savedToCheckpoint && this.store && this.flowId && steerId
         ? this.store.markFlowSteersConsumed(this.flowId, [steerId], currentStageId) > 0 : true;
       if (claimed) {
-        await topControl.controls.steer(formatWorkerSteerPayload(steerText, source, evidenceRef));
+        await matched.control.controls.steer(formatWorkerSteerPayload(steerText, source, evidenceRef));
         if (activeStage) activeStage.notes.push(`${source === "coordinator" ? "协调员目检" : "你插话"}: ${steerText}`);
         const hit = steerId ? this.userSteers.find((u) => u.steerId === steerId) : undefined;
         if (hit) { hit.consumedAt = now; hit.consumedByStage = currentStageId; }
@@ -360,13 +361,13 @@ export class FlowRoomManager {
       onStageMandateSynced: (stageId, mandate) => {
         if (this.activeStageId === stageId && this.mandateId === mandate.id) this.activeStageMandateRev = Math.max(this.activeStageMandateRev, mandate.rev);
       },
-      onStageStart: ({ stageId, role, round, toTarget, modelLabel, mandateRev }) => {
+      onStageStart: ({ stageId, nodeId, role, round, toTarget, modelLabel, mandateRev }) => {
         if (typeof mandateRev === "number") this.activeStageMandateRev = mandateRev;
         const existing = this.stages.find((s) => s.stageId === stageId);
-        if (existing && existing.status === "running") { existing.modelLabel = modelLabel; this.activeStageId = stageId; this.persist(); this.notify(); return; }
+        if (existing && existing.status === "running") { existing.modelLabel = modelLabel; if (nodeId) existing.nodeId = nodeId; this.activeStageId = stageId; this.persist(); this.notify(); return; }
         const finalStageId = existing ? `${stageId}-${++this.nextStageSeq}` : stageId, now = new Date().toISOString();
-        this.insertBeforeRunning({ id: `stage-${finalStageId}`, side: "left", speaker: role.id, target: toTarget, badge: round > 0 ? `● 返修#${round}` : "● 执行中", tone: "info", text: "正在分析上下文并准备执行...", timestamp: now, stageId: finalStageId });
-        this.stages.push({ stageId: finalStageId, roleId: role.id, roleName: role.name, round, status: "running", modelLabel, startedAt: now, endedAt: null, activeTool: null, calls: [], assistantText: "", envelope: null, notes: [] });
+        this.insertBeforeRunning({ id: `stage-${finalStageId}`, side: "left", speaker: nodeId ?? role.id, target: toTarget, badge: round > 0 ? `● 返修#${round}` : "● 执行中", tone: "info", text: "正在分析上下文并准备执行...", timestamp: now, stageId: finalStageId });
+        this.stages.push({ stageId: finalStageId, ...(nodeId ? { nodeId } : {}), roleId: role.id, roleName: role.name, round, status: "running", modelLabel, startedAt: now, endedAt: null, activeTool: null, calls: [], assistantText: "", envelope: null, notes: [] });
         this.activeStageId = finalStageId; this.persist(); this.notify();
       },
       onStageModelResolved: (stageId, modelLabel) => {

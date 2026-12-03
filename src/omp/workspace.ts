@@ -6,9 +6,10 @@ import { markMachineStateInterrupted } from "../core/store-schema.ts";
 import type { EnhanceSettings, FlowGraphPatch, FlowGraphSpec, FlowRunResult, GraphValidationResult, HandoffEnvelope, Mandate, RoleSpec, VerificationCheckItem } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { executeFlowGraph, type LivePatchHandler, type LivePatchResult } from "../flow/executor.ts";
-import { validateFlowGraph } from "../flow/graph.ts";
+import { compileLinearChain, validateFlowGraph } from "../flow/graph.ts";
+import { createInitialFlowState } from "../flow/machine.ts";
 import { backupProtectedMediaBaselines } from "../flow/media-check.ts";
-import { executeRoleFlow, type RoleSessionRunner, type RoleSupervisorConfig } from "../flow/orchestrator.ts";
+import type { RoleSessionRunner, RoleSupervisorConfig } from "../flow/orchestrator.ts";
 import { FlowRoomManager, isCheckpointResumable, snapshotFromCheckpoint } from "../flow/state.ts";
 import { SessionTrackerRegistry } from "../flow/tracker.ts";
 import { migrateLegacySubStateMachine } from "../flow/workflow.ts";
@@ -239,34 +240,58 @@ export function createManagedWorkspace(
         });
       };
       try {
-        let res: FlowRunResult;
-        if (execInput.graphSpec) {
-          const rawPersisted = execInput.resumeGraph ? room.getPersistedMachineState() : null;
-          const effRoles = new Map(ws.roles);
-          for (const [k, v] of Object.entries(rawPersisted?.roleSnapshots ?? {})) effRoles.set(k, v);
-          const migratedPersisted = rawPersisted ? migrateLegacySubStateMachine(rawPersisted, effRoles) : null;
-          const persistedState = migratedPersisted?.status === "running"
-            ? markMachineStateInterrupted(migratedPersisted, new Date().toISOString())
-            : migratedPersisted;
-          const effSpec = persistedState?.spec ?? execInput.graphSpec;
-          const val = execInput.graphValidation ?? validateFlowGraph({ spec: effSpec, roles: effRoles, isGitRepo: isGitRepo(cwd) });
-          res = await executeFlowGraph({
-            cwd, store, flowId, mandate: execInput.mandate, spec: effSpec, validation: val,
-            initialState: persistedState, roles: effRoles, enabledPacks: ws.settings.enabledPacks, runner: ws.runnerFor(fCtx),
-            ...(execInput.resumeTargetNodeId ? { resumeTargetNodeId: execInput.resumeTargetNodeId } : {}),
-            ...(execInput.resumeReplyText ? { resumeReplyText: execInput.resumeReplyText } : {}),
-            initialHandoff: execInput.initialHandoff, observer: room.createObserver(fCtx), supervisor: ws.supervisorFor(fCtx),
-            signal: execInput.signal, sessionPool, worktreeManager, onStateChange: (st, opts) => room.setGraphState(st, opts),
-            getReuseAttestations: () => room.getPersistedMachineState()?.reuseAttestations,
-            registerLivePatchHandler: (h) => { activePatchTarget = h ? { flowId, handler: h } : null; },
+        const effRoles = new Map(ws.roles);
+        for (const r of execInput.roles) effRoles.set(r.id, r);
+        const compiledFallback = execInput.graphSpec ?? compileLinearChain(execInput.roles, execInput.mandate.goal, {
+          maxRepairRounds: execInput.maxRepairRounds,
+          ...(ws.settings.flowMaxCostUsd ? { maxCostUsd: ws.settings.flowMaxCostUsd } : {}),
+          ...(ws.settings.flowMaxWallClockSec ? { maxWallClockSec: ws.settings.flowMaxWallClockSec } : {}),
+        });
+        const isResume = Boolean(execInput.resumeGraph || execInput.startIndex !== undefined);
+        const rawPersisted = isResume ? room.getPersistedMachineState() : null;
+        for (const [k, v] of Object.entries(rawPersisted?.roleSnapshots ?? {})) effRoles.set(k, v);
+        const migratedPersisted = rawPersisted ? migrateLegacySubStateMachine(rawPersisted, effRoles) : null;
+        let persistedState = migratedPersisted?.status === "running"
+          ? markMachineStateInterrupted(migratedPersisted, new Date().toISOString())
+          : migratedPersisted;
+        const effSpec = persistedState?.spec ?? compiledFallback;
+        const val = execInput.graphValidation ?? validateFlowGraph({ spec: effSpec, roles: effRoles, isGitRepo: isGitRepo(cwd) });
+        if (!persistedState && execInput.startIndex !== undefined) {
+          const nowIso = new Date().toISOString();
+          const synth = createInitialFlowState({
+            flowId, mandateId: execInput.mandate.id, cwd, spec: effSpec, validation: val,
+            initialHandoffId: execInput.initialHandoff?.id ?? null, nowIso,
           });
-        } else {
-          res = await executeRoleFlow({
-            cwd, store, flowId, ...execInput, enabledPacks: ws.settings.enabledPacks,
-            runner: ws.runnerFor(fCtx), supervisor: ws.supervisorFor(fCtx), observer: room.createObserver(fCtx),
-            worktreeManager, workspaceStrategy: "auto_worktree",
+          synth.status = "interrupted";
+          synth.repairRound = execInput.initialRepairRound ?? 0;
+          synth.nextStageSeq = execInput.initialStageSeq ?? 0;
+          synth.lastRejectionSig = execInput.initialLastRejectionSig ?? null;
+          if (execInput.pendingInputHeld) synth.pendingInputHeld = true;
+          synth.nodeOrder.forEach((id, idx) => {
+            const rt = synth.nodes[id]!;
+            if (idx < execInput.startIndex!) {
+              rt.status = "succeeded";
+              rt.endedAt = nowIso;
+              if (idx === execInput.startIndex! - 1 && execInput.initialHandoff) {
+                rt.lastHandoff = execInput.initialHandoff;
+                rt.lastHandoffId = execInput.initialHandoff.id;
+              }
+            } else if (idx === execInput.startIndex) {
+              rt.status = "ready";
+            }
           });
+          persistedState = synth;
         }
+        const res = await executeFlowGraph({
+          cwd, store, flowId, mandate: execInput.mandate, spec: effSpec, validation: val,
+          initialState: persistedState, roles: effRoles, enabledPacks: ws.settings.enabledPacks, runner: ws.runnerFor(fCtx),
+          ...(execInput.resumeTargetNodeId ? { resumeTargetNodeId: execInput.resumeTargetNodeId } : {}),
+          ...(execInput.resumeReplyText ? { resumeReplyText: execInput.resumeReplyText } : {}),
+          initialHandoff: execInput.initialHandoff, observer: room.createObserver(fCtx), supervisor: ws.supervisorFor(fCtx),
+          signal: execInput.signal, sessionPool, worktreeManager, onStateChange: (st, opts) => room.setGraphState(st, opts),
+          getReuseAttestations: () => room.getPersistedMachineState()?.reuseAttestations,
+          registerLivePatchHandler: (h) => { activePatchTarget = h ? { flowId, handler: h } : null; },
+        });
         settle(res);
         return res;
       } catch (err) {

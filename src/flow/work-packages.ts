@@ -1,6 +1,6 @@
 import path from "node:path";
 import { hashFileExactSync } from "../core/fs.ts";
-import type { FlowGraphPatch, FlowMachineState, FlowNodeRuntime, WorkPackageRecord, WorkPackageStatus } from "../core/graph-types.ts";
+import { isWorkPackageNodeSpec, type FlowGraphPatch, type FlowMachineState, type FlowNodeRuntime, type WorkPackageRecord, type WorkPackageStatus } from "../core/graph-types.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
 import type { LivePatchResult } from "./executor-gate.ts";
@@ -51,7 +51,7 @@ export function evaluateWorkPackageStatus(state: FlowMachineState, pkg: WorkPack
     if (!rt) return false;
     if (rt.status === "running") return !isNodeParked(rt);
     if (rt.status === "ready") return !hasUnsettledParkedWorkPackages(state, rt);
-    return rt.status === "retrying" || (rt.status === "pending" && !isNodeBlockedByDeps(state, id, memo));
+    return rt.status === "pending" && !isNodeBlockedByDeps(state, id, memo);
   });
   const waitingNodeId = pkg.nodeIds.find((id) => state.nodes[id]?.status === "waiting_input");
   const badNodeId = pkg.nodeIds.find((id) => { const s = state.nodes[id]?.status; return s === "failed" || s === "blocked" || s === "violation" || s === "cancelled"; });
@@ -115,7 +115,7 @@ export function resolveFlowDeliveryNodeId(state: FlowMachineState): string | nul
   const explicit = state.spec.deliveryNodeId;
   if (explicit && state.nodes[explicit] && (state.status !== "completed" || (state.nodes[explicit]!.status === "succeeded" && hasHo(explicit)))) return explicit;
   if (state.status === "completed") {
-    const outer = state.spec.nodes.filter((n) => !n.id.startsWith("wp-") && state.nodes[n.id]?.status !== "skipped");
+    const outer = state.spec.nodes.filter((n) => !isWorkPackageNodeSpec(n) && state.nodes[n.id]?.status !== "skipped");
     const sinks = outer.filter((n) => !outer.some((o) => o.dependsOn.includes(n.id)));
     const okSinks = sinks.filter((n) => state.nodes[n.id]?.status === "succeeded" && hasHo(n.id));
     if (okSinks.length === 1) return okSinks[0]!.id;
@@ -217,10 +217,12 @@ export function createWorkPackageCoordinator(input: {
     }
     const seq = nextWpSequence(state), rootId = `wp-${seq}-${req.targetRole.id.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 24) || "role"}`;
     const patchRes = await input.enqueuePatch({
-      patch: { addNodes: [{ id: rootId, kind: "role", role: req.targetRole.id, dependsOn: [], brief: { owns: req.brief, acceptance: [...(req.acceptance ?? [])] } }] },
+      patch: { addNodes: [{ id: rootId, kind: "role", role: req.targetRole.id, dependsOn: [], workPackageId: rootId, brief: { owns: req.brief, acceptance: [...(req.acceptance ?? [])] } }] },
       patchRoles: new Map([[req.targetRole.id, req.targetRole]]), parkedNodeIds: new Set([req.requesterNodeId]),
       onValidatedDraft: (draft, addedIds, nextSpec) => {
         const nodeIds = addedIds.length > 0 ? addedIds : [rootId];
+        for (const n of nextSpec.nodes) if (nodeIds.includes(n.id)) n.workPackageId = rootId;
+        for (const n of draft.spec.nodes) if (nodeIds.includes(n.id)) n.workPackageId = rootId;
         const termIds = nodeIds.filter((id) => !nodeIds.some((other) => nextSpec.nodes.find((n) => n.id === other)?.dependsOn.includes(id)));
         draft.nextWorkPackageSeq = Math.max(draft.nextWorkPackageSeq ?? 0, seq);
         draft.workPackages = {

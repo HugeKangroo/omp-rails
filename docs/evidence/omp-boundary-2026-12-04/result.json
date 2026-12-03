@@ -1,0 +1,27 @@
+{
+  "omp": "omp/19.4.1",
+  "exports": {
+    "createAgentSession": "function",
+    "runSubprocess": "function",
+    "runSubagentRunRequest": "function",
+    "TaskTool": "function"
+  },
+  "commandContextInvokeTool": "undefined",
+  "syntheticToolListed": true,
+  "listedToolExecute": "undefined",
+  "branch": [
+    [
+      "flow-link",
+      "demo",
+      "one"
+    ],
+    [
+      "user",
+      "sample"
+    ],
+    [
+      "assistant",
+      "example"
+    ]
+  ]
+}

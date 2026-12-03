@@ -1,6 +1,6 @@
 import path from "node:path";
 import { hashFileExactSync } from "../core/fs.ts";
-import type { ArtifactRecord, HandoffEnvelope, VerificationCheckItem } from "../core/types.ts";
+import { isGateEnvelope, type ArtifactRecord, type HandoffEnvelope, type VerificationCheckItem } from "../core/types.ts";
 
 const normScopeItem = (s: string): string => s.trim().toLowerCase().replace(/[\s:：,，;；]+/g, " ");
 const normCheckId = (s: string): string => s.trim().toLowerCase().replace(/\s+/g, " ");
@@ -42,11 +42,11 @@ export function filterActiveRevisionEnvelopes(
 const checkObsTag = (c: { scenario?: string; verifierId?: string }): string =>
   normCheckId(c.scenario?.trim() || c.verifierId?.trim() || "");
 
-const DEFAULT_INDEP_ROLE_RE = /^(?:verifier|reviewer|qa|vision)$/i;
+const LEGACY_INDEP_ROLE_IDS = new Set(["verifier", "reviewer", "qa", "vision"]);
 const isIndependentVerifierId = (id?: string, indep?: ReadonlySet<string>): boolean =>
-  Boolean(id && (indep ? indep.has(id) : DEFAULT_INDEP_ROLE_RE.test(id)));
+  Boolean(id && (indep ? indep.has(id) : LEGACY_INDEP_ROLE_IDS.has(id.toLowerCase())));
 const isIndependentEnv = (env: HandoffEnvelope, indep?: ReadonlySet<string>): boolean =>
-  env.id.startsWith("ho-gate-") || isIndependentVerifierId(env.fromRole, indep)
+  isGateEnvelope(env) || Boolean(env.isIndependentVerifier) || isIndependentVerifierId(env.fromRole, indep)
   || Boolean(env.verificationEvidence?.length && (env.artifacts ?? []).every((a) => a.role === "inspected"));
 
 export function aggregatePendingVerification(
@@ -144,7 +144,7 @@ export function aggregatePendingVerification(
           const p = normArtPath(a.path);
           if (a.role === "inspected" && p && !mutatedInThisEnv.has(p) && a.sha256 === latestShaByPath.get(p)) verifiedNow.set(p, env.fromRole);
         }
-        if (env.id.startsWith("ho-gate-") || (env.verificationEvidence?.length && (env.artifacts ?? []).length === 0)) {
+        if (isGateEnvelope(env) || (env.verificationEvidence?.length && (env.artifacts ?? []).length === 0)) {
           for (const [p] of deliverablesByPath) if (!mutatedInThisEnv.has(p)) verifiedNow.set(p, env.fromRole);
         }
       }

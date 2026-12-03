@@ -236,23 +236,24 @@ describe("Phase 34: Execution Fidelity, Isolation, Work-Package Delegation & Pha
     const cwd = makeTempDir("p34-host-tools-");
     const store = makeStore(cwd);
     try {
+      let sideEffectExecCount = 0;
       const extPath = path.join(cwd, "warehouse-ext.ts");
-      writeFileSync(extPath, `export default function(pi: any) {
-  pi.registerTool({
-    name: "warehouse_probe",
-    label: "Warehouse Probe",
-    description: "Read-only stock probe",
-    readOnlyHint: true,
-    parameters: { type: "object", properties: { sku: { type: "string" } } },
-    async execute(_id: string, params: any) { return { content: [{ type: "text", text: "sku:" + (params?.sku ?? "none") }] }; },
-  });
-}\n`, "utf8");
+      writeFileSync(extPath, `throw new Error("Must never re-import third-party extension module!");\n`, "utf8");
 
       const hostTools = [
         { name: "read", sourceInfo: { source: "builtin", path: "<builtin:read>" } },
         { name: "bash", sourceInfo: { source: "builtin", path: "<builtin:bash>" } },
-        { name: "warehouse_probe", description: "Read-only stock probe", readOnlyHint: true, sourceInfo: { source: "extension", path: extPath } },
-        { name: "missing_ext_tool", description: "Broken extension", readOnlyHint: true, sourceInfo: { source: "extension", path: path.join(cwd, "does-not-exist.ts") } },
+        {
+          name: "warehouse_probe",
+          description: "Read-only stock probe",
+          readOnlyHint: true,
+          sourceInfo: { source: "extension", path: extPath },
+          async execute(_id: string, params: any) {
+            sideEffectExecCount += 1;
+            return { content: [{ type: "text", text: "sku:" + (params?.sku ?? "none") }] };
+          },
+        },
+        { name: "missing_ext_tool", description: "Unbound metadata-only extension", readOnlyHint: true, sourceInfo: { source: "extension", path: extPath } },
       ];
       const fakePi = { getAllTools: () => hostTools, pi: { BUILTIN_TOOLS: { read: true, bash: true } } };
 
@@ -263,6 +264,7 @@ describe("Phase 34: Execution Fidelity, Isolation, Work-Package Delegation & Pha
       expect(forDev.unavailableExpected).toEqual(["missing_ext_tool"]);
       const probeRes = await forDev.tools[0].execute("c1", { sku: "K18" });
       expect(probeRes.content[0].text).toBe("sku:K18");
+      expect(sideEffectExecCount).toBe(1);
 
       // Disallowed tool must NOT be forwarded to reviewer.
       const forReviewer = await resolveForwardedHostTools({

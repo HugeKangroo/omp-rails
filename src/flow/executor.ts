@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type {
-  FlowCommand, FlowEvent, FlowGraphPatch, FlowGraphSpec, FlowMachineState, GraphValidationResult, MandateReuseAttestation,
+import {
+  isWorkPackageNodeSpec, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec, type FlowMachineState, type GraphValidationResult, type MandateReuseAttestation,
 } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveNodeEffectiveRole } from "../core/scope.ts";
@@ -152,7 +152,7 @@ export async function executeFlowGraph(
       return;
     }
     const effCwd = cmd.worktreePath ?? defaultExecCwd;
-    const isWpNode = spec.id.startsWith("wp-");
+    const isWpNode = isWorkPackageNodeSpec(spec);
     const baseInitialHo = wpCoord.getInitialHandoff(spec.id, spec.parentGroupId) ?? input.initialHandoff ?? null;
     const upstreamHandoff = resolveUpstreamHandoff(state, spec, baseInitialHo);
     const upstreamHandoffs = resolveUpstreamHandoffs(state, spec, baseInitialHo);
@@ -162,8 +162,8 @@ export async function executeFlowGraph(
     if (!narrowed.ok) { pushEvent({ type: "NODE_VIOLATION", nodeId: cmd.nodeId, stageId: cmd.stageId, violations: spec.writableScope ?? [], reason: narrowed.reason }); return; }
     const currentMandate = resolveLiveMandate();
     const contractTargetId = resolveGraphContractTargetNodeId(state.spec.nodes, roleOf);
-    const writableSinks = state.spec.nodes.filter((n) => !n.id.startsWith("wp-") && n.kind === "role" && n.role && !isRo(n.role) && !state.spec.nodes.some((d) => !d.id.startsWith("wp-") && d.dependsOn.includes(n.id) && state.nodes[d.id]?.status !== "skipped"));
-    const isFinalContractStage = isWpNode ? false : (writableSinks.length > 1 ? spec.id === contractTargetId : (spec.id === contractTargetId || !state.spec.nodes.some((n) => !n.id.startsWith("wp-") && n.dependsOn.includes(spec.id))));
+    const writableSinks = state.spec.nodes.filter((n) => !isWorkPackageNodeSpec(n) && n.kind === "role" && n.role && !isRo(n.role) && !state.spec.nodes.some((d) => !isWorkPackageNodeSpec(d) && d.dependsOn.includes(n.id) && state.nodes[d.id]?.status !== "skipped"));
+    const isFinalContractStage = isWpNode ? false : (writableSinks.length > 1 ? spec.id === contractTargetId : (spec.id === contractTargetId || !state.spec.nodes.some((n) => !isWorkPackageNodeSpec(n) && n.dependsOn.includes(spec.id))));
     const checkedRole = applyMandateMachineChecksToRole(narrowed.role, currentMandate, { isContractTarget: !isWpNode && spec.id === contractTargetId, initialMandateRev });
     const effRole = spec.isWorkflowPhase ? { ...checkedRole, id: `${baseRole.id}__${spec.id.split("__").slice(1).join("__") || spec.id}` } : checkedRole;
     const boardContext = renderBoardContextForNode({ store: input.store, flowId: input.flowId, nodeSpec: spec, allNodes: state.spec.nodes });
@@ -408,8 +408,6 @@ export async function executeFlowGraph(
         case "CLEANUP_WORKTREES":
           await input.worktreeManager?.cleanupFlowWorktrees(input.cwd, cmd.flowId);
           break;
-        case "RUN_HUMAN_NODE":
-        case "DELIVER_STEER":
         case "WAKE_COORDINATOR":
           break;
       }

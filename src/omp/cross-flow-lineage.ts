@@ -3,7 +3,7 @@ import { hashFileExactSync, normalizeRelPath } from "../core/fs.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import type { OutboxRecord } from "../core/store.ts";
 const normalizeSid = (raw?: string | null): string => { const s = raw?.trim(); return !s || s === "default" ? "__default__" : s; };
-import type { FlowMachineState, HandoffEnvelope, PersistedFlowCheckpoint, RoleSpec, VerificationCheckItem } from "../core/types.ts";
+import { isGateEnvelope, type FlowMachineState, type HandoffEnvelope, type PersistedFlowCheckpoint, type RoleSpec, type VerificationCheckItem } from "../core/types.ts";
 import { aggregatePendingVerification, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
 import { snapshotFromCheckpoint } from "../flow/state.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
@@ -15,12 +15,13 @@ export interface CrossFlowLineageContext {
 }
 
 const isIndependentRoleSpec = (role?: RoleSpec): boolean =>
-  Boolean(role && (isRoleReadOnly(role) || role.exit.requireTestExecution || role.exit.requireCommandVerification));
+  Boolean(role && (role.independentVerification || isRoleReadOnly(role) || role.exit.requireTestExecution || role.exit.requireCommandVerification));
 
 export function collectIndependentRoleIds(roles?: ReadonlyMap<string, RoleSpec>, roleSnapshots?: Readonly<Record<string, RoleSpec>>): Set<string> {
-  const out = new Set<string>(["verifier", "reviewer", "qa", "vision"]);
+  const out = new Set<string>();
   if (roles) for (const r of roles.values()) if (isIndependentRoleSpec(r)) out.add(r.id);
   if (roleSnapshots) for (const r of Object.values(roleSnapshots)) if (isIndependentRoleSpec(r)) out.add(r.id);
+  if (out.size === 0) for (const fallback of ["verifier", "reviewer", "qa", "vision"]) out.add(fallback);
   return out;
 }
 
@@ -46,10 +47,10 @@ function extractIndependentBaselineChecks(cwd: string, cp: PersistedFlowCheckpoi
   for (const env of envelopes) {
     for (const a of env.artifacts ?? []) if (a.role !== "inspected") deliveredPaths.set(normalizeRelPath(a.path), a.sha256);
     if (env.verdict !== "ready") continue;
-    const isIndep = env.id.startsWith("ho-gate-") || independentRoles.has(env.fromRole) || Boolean(env.verificationEvidence?.length && env.artifacts.every((a) => a.role === "inspected"));
+    const isIndep = isGateEnvelope(env) || Boolean(env.isIndependentVerifier) || independentRoles.has(env.fromRole) || Boolean(env.verificationEvidence?.length && env.artifacts.every((a) => a.role === "inspected"));
     if (isIndep) {
       for (const a of env.artifacts ?? []) if (a.role === "inspected") verifiedByPath.set(normalizeRelPath(a.path), { sha256: a.sha256, verifierId: env.fromRole });
-      if (env.id.startsWith("ho-gate-") || (env.verificationEvidence?.length && env.artifacts.length === 0)) for (const [p, sha] of deliveredPaths) verifiedByPath.set(p, { sha256: sha, verifierId: env.fromRole });
+      if (isGateEnvelope(env) || (env.verificationEvidence?.length && env.artifacts.length === 0)) for (const [p, sha] of deliveredPaths) verifiedByPath.set(p, { sha256: sha, verifierId: env.fromRole });
     }
     for (const c of env.consultations ?? []) {
       if (c.verdict !== "ready" || c.uncoveredItems?.length || (c.verificationChecks ?? []).some((x) => x.status !== "passed")) continue;

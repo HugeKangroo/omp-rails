@@ -10,9 +10,9 @@ export interface HumanReplyEvaluation {
 const APPROVAL_PROMPT_RE =
   /(?:是否(?:批准|同意|确认|通过|继续|执行|放行|合并|应用|发布|部署|启动)|批准.{0,8}[？?]?$|确认是否|确定(?:清理|删除|执行|继续|发布|合并)|继续.{0,6}(?:吗|？|\?)|approve|proceed\?|confirm\s+(?:whether|if|to)\b|go\s+ahead)/i;
 const INPUT_PROMPT_RE =
-  /(?:指标|阈值|延迟|漏检|误报|P95|P99|预算|格式|特征|方案|偏好|参数|约束|目标|范围|metric|latency|threshold|budget|format|preference)/i;
+  /(?:指标|阈值|延迟|预算|格式|方案|偏好|参数|约束|目标|范围|metric|latency|threshold|budget|format|preference|parameter)/i;
 const STATUS_QUERY_RE =
-  /(?:进度|进展|状态|情况|到哪|卡在哪|卡在|还要多久|做完了吗|跑完了吗|怎么样了?|status|progress|update|how'?s|where are we|what'?s the status)/i;
+  /(?:(?:现在|目前|当前)?(?:进度|进展|状态|情况)(?:怎么样|如何|是什么|吗|呢)?[？?。!！\s]*$|做到哪|卡在哪|还要多久|做完了吗|跑完了吗|怎么样了[？?。!！\s]*$|^(?:status|progress|any\s+update|how(?:'s|\s+is)\s+it\s+going|where\s+are\s+we|what(?:'s|\s+is)\s+the\s+status)[?.\s!]*$)/i;
 const QUESTION_END_RE = /(?:[?？]|(?:吗|呢|么)[？?。!！\s]*)$/;
 
 const DEFAULT_HOLD_OPTION_RE =
@@ -22,7 +22,7 @@ const DEFAULT_CANCEL_OPTION_RE =
 const DEFAULT_PROCEED_OPTION_RE =
   /^(?:是|好|好的|行|可以|同意|批准|通过|确认|继续|执行|放行|合并|应用|发布|部署|启动|采用|采纳|接受|yes|y|ok|okay|approve|approved|confirm|confirmed|proceed|continue|agree|accept|go|go\s+ahead|lgtm|true)$/i;
 const PURE_HOLD_RE =
-  /(?:暂缓|暂停|稍等|等等|再看看|再看|还没决定|尚未决定|先等等|先别急|等我看看|等我确认|还要看|还需确认|另等通知|hold\s*on|wait\s+a\b|not\s+yet|defer\b|later\b)/i;
+  /^(?:暂缓|暂停|稍等|等等|再看看|再看|还没决定|尚未决定|先等等(?:再定|再说|吧)?|先别急|等我看看|等我确认|还要看|还需确认|另等通知|hold\s*on|wait\s+a\s+moment|not\s+yet|defer|later)[。！？.!?\s]*$/i;
 const PURE_CANCEL_RE =
   /^(?:取消|算了|停止|中止|终止|不做了|放弃|cancel|abort|stop)$|(?:取消(?:任务|流程|执行|本次)|终止(?:任务|流程)|算了不做)/i;
 const APPROVAL_HOLD_RE =

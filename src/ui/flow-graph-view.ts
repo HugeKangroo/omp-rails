@@ -7,7 +7,6 @@ export function nodeStatusGlyph(status: NodeStatus): string {
   if (status === "succeeded") return "✓";
   if (status === "running") return "●";
   if (status === "waiting_input") return "?";
-  if (status === "retrying" || status === "invalidated") return "↺";
   if (status === "failed" || status === "violation") return "✕";
   if (status === "blocked") return "!";
   if (status === "skipped") return "↷";
@@ -18,7 +17,7 @@ export function nodeStatusGlyph(status: NodeStatus): string {
 function nodeStatusTone(status: NodeStatus): string {
   if (status === "succeeded") return "success";
   if (status === "running") return "accent";
-  if (status === "waiting_input" || status === "retrying" || status === "invalidated" || status === "blocked") return "warning";
+  if (status === "waiting_input" || status === "blocked") return "warning";
   if (status === "failed" || status === "violation") return "error";
   return "muted";
 }

@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { modelSupportsVision, resolveModelSpec } from "../core/settings.ts";
 import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, InspectedArtifactRef, RoleSpec } from "../core/types.ts";
 import { appendDecisionTrailRow } from "../flow/decision-trail.ts";
@@ -12,16 +11,13 @@ import type { RoleSessionRunner, WorkPackageResult } from "../flow/orchestrator.
 import { mintWorkPackageReceiptId } from "../flow/work-packages.ts";
 import { type ActiveTurnBindings, captureConsultationSourceArtifacts, formatResolvedModelLabel, type WarmSessionHandle } from "./session-pool.ts";
 
-const ENHANCE_SRC_ROOT = path.resolve(import.meta.dir, "..");
-const extToolCache = new Map<string, { mtimeMs: number; tools: Map<string, any> }>();
-
 export async function resolveForwardedHostTools(input: {
   pi: any; hostCtx?: any; allowedTools: readonly string[]; providedNames: ReadonlySet<string>;
 }): Promise<{ tools: any[]; unavailableExpected: string[] }> {
   const { pi, hostCtx, allowedTools, providedNames } = input;
   const allHost: any[] = Array.isArray(pi?.getAllTools?.()) ? pi.getAllTools() : [];
   const builtins = new Set<string>(Object.keys(pi?.pi?.BUILTIN_TOOLS ?? {}));
-  const allowedSet = new Set(allowedTools), byPath = new Map<string, Set<string>>();
+  const allowedSet = new Set(allowedTools);
   const tools: any[] = [], loaded = new Set<string>(), expected = new Set<string>();
   for (const raw of allHost) {
     if (!raw || typeof raw !== "object" || typeof raw.name !== "string") continue;
@@ -31,12 +27,6 @@ export async function resolveForwardedHostTools(input: {
     if (!(src === "extension" || src === "custom" || typeof raw.execute === "function" || (srcPath && !srcPath.startsWith("<builtin")))) continue;
     expected.add(name);
     if (typeof raw.execute === "function") { tools.push(raw); loaded.add(name); continue; }
-    if (srcPath && existsSync(srcPath)) {
-      const resolved = path.resolve(srcPath);
-      if (!resolved.startsWith(ENHANCE_SRC_ROOT + path.sep) && resolved !== ENHANCE_SRC_ROOT) {
-        const s = byPath.get(resolved) ?? new Set<string>(); s.add(name); byPath.set(resolved, s); continue;
-      }
-    }
     if (typeof hostCtx?.invokeTool === "function") {
       tools.push({
         name, label: raw.label ?? name, description: raw.description ?? name,
@@ -48,25 +38,6 @@ export async function resolveForwardedHostTools(input: {
       });
       loaded.add(name);
     }
-  }
-  for (const [extPath, wanted] of byPath) {
-    try {
-      const mtimeMs = statSync(extPath).mtimeMs;
-      let cached = extToolCache.get(extPath);
-      if (!cached || cached.mtimeMs !== mtimeMs) {
-        const mod = await import(`${pathToFileURL(extPath).href}?v=${mtimeMs}`);
-        const factory = typeof mod?.default === "function" ? mod.default : null, map = new Map<string, any>();
-        if (factory) {
-          const shim = Object.assign(Object.create(Object.getPrototypeOf(pi ?? {})), pi, {
-            registerTool(def: any) { if (def && typeof def.name === "string" && typeof def.execute === "function") map.set(def.name, def); },
-            registerCommand() {}, registerShortcut() {}, registerFlag() {}, registerMessageRenderer() {}, registerProvider() {}, on() {},
-          });
-          await factory(shim);
-        }
-        cached = { mtimeMs, tools: map }; extToolCache.set(extPath, cached);
-      }
-      for (const name of wanted) { const def = cached.tools.get(name); if (def && !loaded.has(name)) { tools.push(def); loaded.add(name); } }
-    } catch {}
   }
   return { tools, unavailableExpected: [...expected].filter((n) => !loaded.has(n)) };
 }

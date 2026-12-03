@@ -39,7 +39,7 @@ export interface RoleExitSpec {
 export type RoleTier = "brain" | "worker";
 export interface RoleSpec {
   id: string; name: string; description: string; model?: "inherit" | (string & {}); thinking?: RoleThinkingLevel;
-  internal?: boolean; pack?: string; tier?: RoleTier;
+  internal?: boolean; pack?: string; tier?: RoleTier; independentVerification?: boolean;
   stance: string; method: string[]; permissions: RolePermissions; exit: RoleExitSpec;
   workflow?: RoleWorkflowSpec; source: RoleSource; filePath: string; contentSha256: string;
 }
@@ -111,12 +111,15 @@ export interface ConsultationRecord {
 }
 export interface HandoffEnvelope {
   id: string; mandateId: string; mandateRev: number; parentHandoffId: string | null;
-  fromRole: string; nodeId?: string; toTarget: "user" | string; verdict: HandoffVerdict; summary: string;
+  fromRole: string; nodeId?: string; isGateHandoff?: boolean; isIndependentVerifier?: boolean;
+  toTarget: "user" | string; verdict: HandoffVerdict; summary: string;
   artifacts: ArtifactRecord[]; deletedFiles?: string[]; verifiedFacts: VerifiedFact[]; externalSources?: ExternalSourceRecord[];
   verificationEvidence?: VerificationEvidenceRecord[]; verificationScope?: VerificationScope; reworkCategory?: ReworkCategory;
   consultations?: ConsultationRecord[]; openRisks: string[]; questionsForUser?: string[]; feedbackForUpstream: string | null;
   observedUsage: UsageSummary | null; transcriptPath?: string; createdAt: string;
 }
+export const isGateEnvelope = (env: Pick<HandoffEnvelope, "id" | "isGateHandoff">): boolean =>
+  Boolean(env.isGateHandoff) || env.id.startsWith("ho-gate-");
 
 export interface ObservedToolCall {
   toolCallId: string; toolName: string; isError: boolean; touchedPaths: string[]; timestamp: string;

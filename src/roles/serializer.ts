@@ -1,13 +1,23 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { ROLE_CAPABILITIES, ROLE_THINKING_LEVELS, type RoleCapability, type RoleExitSpec, type RolePermissions, type RoleSource, type RoleSpec, type RoleThinkingLevel, type RoleTier, type RoleWorkflowSpec } from "../core/types.ts";
+import {
+  ROLE_CAPABILITIES, ROLE_THINKING_LEVELS, type RoleCapability, type RoleExitSpec, type RolePermissions,
+  type RoleSource, type RoleSpec, type RoleThinkingLevel, type RoleTier, type RoleWorkflowSpec,
+} from "../core/types.ts";
 import { parseExitEvidenceContractsYaml, parseExitExpectedCoverageYaml, parseRoleWorkflowYaml, serializeExitContractsYaml, serializeRoleWorkflowYaml } from "./workflow-yaml.ts";
 
 export { ROLE_THINKING_LEVELS };
 export const ROLE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
-const TOP_KEYS: Record<string, true> = { id: true, name: true, description: true, model: true, thinking: true, internal: true, pack: true, tier: true, stance: true, method: true, permissions: true, exit: true, workflow: true };
+const TOP_KEYS: Record<string, true> = {
+  id: true, name: true, description: true, model: true, thinking: true, internal: true, pack: true,
+  tier: true, independent_verification: true, stance: true, method: true, permissions: true, exit: true, workflow: true,
+};
 const PERMISSION_KEYS: Record<string, true> = { capabilities: true, tools: true, deny_tools: true, writable: true, protected: true, dispatch: true, mcp: true };
-const EXIT_KEYS: Record<string, true> = { require_tool_evidence: true, required_tools: true, required_artifacts: true, required_checks: true, expected_coverage: true, evidence_contracts: true, require_test_execution: true, require_command_verification: true, require_algo_deliverables: true, criteria: true };
+const EXIT_KEYS: Record<string, true> = {
+  require_tool_evidence: true, required_tools: true, required_artifacts: true, required_checks: true,
+  expected_coverage: true, evidence_contracts: true, require_test_execution: true, require_command_verification: true,
+  require_algo_deliverables: true, criteria: true,
+};
 
 function assertKeys(value: Record<string, unknown>, allowed: Record<string, true>, scope: string, filePath: string): void {
   for (const key of Object.keys(value)) if (!allowed[key]) throw new Error(`Unknown ${scope} field "${key}" in ${filePath}`);
@@ -42,9 +52,20 @@ export function computeRoleContentSha256(role: Omit<RoleSpec, "source" | "filePa
   const p = role.permissions, e = role.exit;
   const canonical = {
     id: role.id, name: role.name, description: role.description, model: role.model ?? null, thinking: role.thinking ?? null, internal: role.internal ?? false,
-    ...(role.pack ? { pack: role.pack } : {}), ...(role.tier ? { tier: role.tier } : {}), stance: role.stance, method: role.method,
-    permissions: { ...(p.capabilities ? { capabilities: p.capabilities } : {}), tools: p.tools, ...(p.denyTools ? { denyTools: p.denyTools } : {}), writable: p.writable, protected: p.protected, dispatch: p.dispatch ?? false, ...(p.mcp ? { mcp: true } : {}) },
-    exit: { requireToolEvidence: e.requireToolEvidence, requiredTools: e.requiredTools ?? null, requiredArtifacts: e.requiredArtifacts ?? null, ...(e.requiredChecks ? { requiredChecks: e.requiredChecks } : {}), ...(e.expectedCoverage ? { expectedCoverage: e.expectedCoverage } : {}), ...(e.evidenceContracts ? { evidenceContracts: e.evidenceContracts } : {}), requireTestExecution: e.requireTestExecution ?? false, ...(e.requireCommandVerification ? { requireCommandVerification: true } : {}), requireAlgoDeliverables: e.requireAlgoDeliverables ?? false, criteria: e.criteria },
+    ...(role.pack ? { pack: role.pack } : {}), ...(role.tier ? { tier: role.tier } : {}),
+    ...(role.independentVerification ? { independentVerification: true } : {}), stance: role.stance, method: role.method,
+    permissions: {
+      ...(p.capabilities ? { capabilities: p.capabilities } : {}), tools: p.tools,
+      ...(p.denyTools ? { denyTools: p.denyTools } : {}), writable: p.writable,
+      protected: p.protected, dispatch: p.dispatch ?? false, ...(p.mcp ? { mcp: true } : {}),
+    },
+    exit: {
+      requireToolEvidence: e.requireToolEvidence, requiredTools: e.requiredTools ?? null, requiredArtifacts: e.requiredArtifacts ?? null,
+      ...(e.requiredChecks ? { requiredChecks: e.requiredChecks } : {}), ...(e.expectedCoverage ? { expectedCoverage: e.expectedCoverage } : {}),
+      ...(e.evidenceContracts ? { evidenceContracts: e.evidenceContracts } : {}), requireTestExecution: e.requireTestExecution ?? false,
+      ...(e.requireCommandVerification ? { requireCommandVerification: true } : {}),
+      requireAlgoDeliverables: e.requireAlgoDeliverables ?? false, criteria: e.criteria,
+    },
     ...(role.workflow ? { workflow: role.workflow } : {}),
   };
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
@@ -78,6 +99,11 @@ export function parseRoleYaml(yamlText: string, source: RoleSource, filePath: st
     const rawTier = stringValue(roleYaml.tier, "tier", filePath).trim().toLowerCase();
     if (rawTier !== "brain" && rawTier !== "worker") throw new Error(`tier must be "brain" or "worker" in ${filePath}`);
     tier = rawTier;
+  }
+  let independentVerification: boolean | undefined;
+  if (roleYaml.independent_verification !== undefined) {
+    if (typeof roleYaml.independent_verification !== "boolean") throw new Error(`independent_verification must be a boolean in ${filePath}`);
+    independentVerification = roleYaml.independent_verification;
   }
   const stance = stringValue(roleYaml.stance, "stance", filePath).replace(/\r\n/g, "\n"), method = stringList(roleYaml.method, "method", filePath, false);
   let permissions: RolePermissions = {};
@@ -115,7 +141,7 @@ export function parseRoleYaml(yamlText: string, source: RoleSource, filePath: st
       ...(ey.require_algo_deliverables !== undefined ? { requireAlgoDeliverables: ey.require_algo_deliverables } : {}), criteria: ey.criteria === undefined ? [] : stringList(ey.criteria, "exit.criteria", filePath),
     };
   }
-  const baseDraft = { id, name, description, ...(model !== undefined ? { model } : {}), ...(thinking !== undefined ? { thinking } : {}), ...(internal !== undefined ? { internal } : {}), ...(pack !== undefined ? { pack } : {}), ...(tier !== undefined ? { tier } : {}), stance, method, permissions, exit: exitSpec };
+  const baseDraft = { id, name, description, ...(model !== undefined ? { model } : {}), ...(thinking !== undefined ? { thinking } : {}), ...(internal !== undefined ? { internal } : {}), ...(pack !== undefined ? { pack } : {}), ...(tier !== undefined ? { tier } : {}), ...(independentVerification !== undefined ? { independentVerification } : {}), stance, method, permissions, exit: exitSpec };
   const workflow: RoleWorkflowSpec | undefined = roleYaml.workflow !== undefined ? parseRoleWorkflowYaml(roleYaml.workflow, { ...baseDraft, source, filePath, contentSha256: "" }, filePath) : undefined;
   const draft = { ...baseDraft, ...(workflow ? { workflow } : {}) };
   return { ...draft, source, filePath, contentSha256: computeRoleContentSha256(draft) };
@@ -132,6 +158,7 @@ export function serializeRoleYaml(role: Omit<RoleSpec, "source" | "filePath" | "
     ...(role.internal !== undefined ? [`internal: ${role.internal}`] : []),
     ...(role.pack !== undefined ? [`pack: ${formatYamlScalar(role.pack)}`] : []),
     ...(role.tier !== undefined ? [`tier: ${formatYamlScalar(role.tier)}`] : []),
+    ...(role.independentVerification !== undefined ? [`independent_verification: ${role.independentVerification}`] : []),
     stanceHeader, ...stanceLines, "method:", ...role.method.map((step) => `  - ${JSON.stringify(step)}`),
   ];
   const arr = (k: string, v: readonly string[]) => `  ${k}: [${v.map((i) => JSON.stringify(i)).join(", ")}]`;
