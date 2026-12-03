@@ -1,7 +1,9 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
+import { formatStageTranscriptPreview, listFlowTranscriptFiles } from "../core/transcript.ts";
 import { auditDecisionTrail, formatDecisionTrail, getDecisionTrailPath } from "../flow/decision-trail.ts";
+import { inspectFlowDiff, undoFlowChanges } from "../flow/worktree.ts";
 import { reconcileJobs } from "../jobs/runner.ts";
 import { cloneRoleSpec, deleteCustomRole, discoverRoles, hasBuiltinRole, listUserVisibleRoles, scaffoldRoleFile, serializeRoleYaml } from "../roles/loader.ts";
 import { describeFlowStatusAndAction } from "../ui/flow-graph-view.ts";
@@ -364,17 +366,17 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
   });
 
   pi.registerCommand("flow", {
-    description: "打开跨项目只读监控窗 (/flow)、查看进度 (/flow status)、审计轨迹 (/flow trail [flowId]) 或紧急停止 (/flow cancel [flowId]).",
+    description: "打开跨项目只读监控窗 (/flow)、查看进度 (/flow status)、变更对比 (/flow diff)、一键撤回 (/flow undo)、专员日志 (/flow logs)、审计轨迹 (/flow trail) 或紧急停止 (/flow cancel).",
     getArgumentCompletions: (prefix: string) => {
-      if (/^(?:cancel|trail)\s+/i.test(prefix)) {
-        const head = prefix.match(/^(?:cancel|trail)\s+/i)![0], q = prefix.slice(head.length).trim().toLowerCase();
+      if (/^(?:cancel|trail|diff|undo|logs)\s+/i.test(prefix)) {
+        const head = prefix.match(/^(?:cancel|trail|diff|undo|logs)\s+/i)![0], q = prefix.slice(head.length).trim().toLowerCase();
         const isCancel = /^cancel\s+/i.test(head);
         return hub.getAllFlowSummaries()
           .filter((s) => (!isCancel || s.status === "running" || s.resumable) && s.flowId && (!q || s.flowId.toLowerCase().startsWith(q)))
           .map((s) => ({ value: `${head}${s.flowId}`, label: s.flowId!, description: `${s.cwd} [${s.status}]` }));
       }
       const q = prefix.trim().toLowerCase();
-      const base = q ? ["status", "cancel", "trail"] : ["status", "cancel"];
+      const base = q ? ["status", "cancel", "diff", "undo", "logs", "trail"] : ["status", "cancel"];
       return base.filter((v) => !q || v.startsWith(q)).map((v) => ({ value: v, label: v }));
     },
     handler: async (args: string, ctx: any) => {
@@ -385,6 +387,32 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           return ctx?.hasUI ? openFlowRoomOverlay({ ctx, getTargets: () => hub.getMonitorTargets(ws) }) : ws.emitMessage(ctx, renderMultiProjectFlowStatus(hub, ws));
         }
         if (first === "status") return ws.emitMessage(ctx, renderMultiProjectFlowStatus(hub, ws));
+        if (first === "diff") {
+          const reqId = restRaw.trim() || undefined;
+          const targetWs = reqId ? (hub.findWorkspaceByFlowId(reqId, ctx) ?? ws) : ws;
+          const res = inspectFlowDiff(targetWs.cwd, reqId);
+          if (!res.ok) return ws.emitMessage(ctx, res.error ?? "未找到可查看的变更快照。");
+          return ws.emitMessage(ctx, [`Project: ${targetWs.cwd} · Flow: ${res.flowId}`, res.stat || "(无文件统计)", "", res.diff || "(无差异内容)"].join("\n"));
+        }
+        if (first === "undo") {
+          const reqId = restRaw.trim() || undefined;
+          const targetWs = reqId ? (hub.findWorkspaceByFlowId(reqId, ctx) ?? ws) : ws;
+          const res = undoFlowChanges(targetWs.cwd, reqId);
+          if (!res.ok) return ws.emitMessage(ctx, res.error ?? "无法撤回变更。");
+          return ws.emitMessage(ctx, `✓ 已撤回项目 ${targetWs.cwd} 中 Flow "${res.flowId}" 的已落地变更 (${res.restoredFiles?.join(", ") || "无文件"})。`);
+        }
+        if (first === "logs" || first === "transcript") {
+          const parts = restRaw.split(/\s+/).filter(Boolean);
+          const reqId = parts[0], stageFilter = parts[1];
+          const localId = ws.room.getSnapshot().flowId || (!ws.store.isClosed() ? ws.store.listFlowCheckpoints(1)[0]?.flowId : undefined);
+          const targetId = reqId || localId;
+          const targetWs = reqId ? (hub.findWorkspaceByFlowId(reqId, ctx) ?? ws) : ws;
+          if (!targetId) return ws.emitMessage(ctx, "当前受管项目暂无可查看的专员对话记录。");
+          const files = listFlowTranscriptFiles(targetWs.cwd, targetId).filter((f) => !stageFilter || f.includes(stageFilter));
+          if (files.length === 0) return ws.emitMessage(ctx, `未找到 Flow "${targetId}" 的落盘专员对话记录 (.omp-enhance/transcripts/)。`);
+          const rendered = files.flatMap((f) => [`# ${f}`, ...formatStageTranscriptPreview(targetWs.cwd, f, 30), ""]);
+          return ws.emitMessage(ctx, rendered.join("\n").trim());
+        }
         if (first === "trail") {
           const reqId = restRaw.trim() || undefined;
           const localId = ws.room.getSnapshot().flowId || (!ws.store.isClosed() ? ws.store.listFlowCheckpoints(1)[0]?.flowId : undefined);
@@ -406,7 +434,7 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           const res = await executeCancelFlow(hub, ws, { flowId: restRaw || undefined }, ctx);
           return ws.emitMessage(ctx, res.cancelled ? `已中止项目 ${res.cwd} 的协作 Flow (${res.flowId ?? "flow"})。` : (res.reason ?? "当前没有正在运行的协作 Flow。"));
         }
-        return ws.emitMessage(ctx, "用法: /flow (打开跨项目只读监控窗) | /flow status | /flow trail [flowId] | /flow cancel [flowId] — 派发或续跑任务请敲 /coord 用自然语言吩咐总秘书。");
+        return ws.emitMessage(ctx, "用法: /flow | /flow status | /flow diff [flowId] | /flow undo [flowId] | /flow logs [flowId] | /flow trail [flowId] | /flow cancel [flowId]");
       } catch (err) { hub.getWorkspace(ctx).emitMessage(ctx, err instanceof Error ? err.message : String(err)); }
     },
   });

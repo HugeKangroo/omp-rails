@@ -114,7 +114,7 @@ export interface HandoffEnvelope {
   artifacts: ArtifactRecord[]; deletedFiles?: string[]; verifiedFacts: VerifiedFact[]; externalSources?: ExternalSourceRecord[];
   verificationEvidence?: VerificationEvidenceRecord[]; verificationScope?: VerificationScope; reworkCategory?: ReworkCategory;
   consultations?: ConsultationRecord[]; openRisks: string[]; questionsForUser?: string[]; feedbackForUpstream: string | null;
-  observedUsage: UsageSummary | null; createdAt: string;
+  observedUsage: UsageSummary | null; transcriptPath?: string; createdAt: string;
 }
 
 export interface ObservedToolCall {
@@ -137,7 +137,7 @@ export type FlowStageStatus =
 export interface FlowStageTrace {
   stageId: string; nodeId?: string; nodeKind?: NodeKind; roleId: string; roleName: string;
   round: number; status: FlowStageStatus; hostError?: string | null; modelLabel: string;
-  worktreePath?: string | null; sessionReused?: boolean; modelSwitches?: string[];
+  worktreePath?: string | null; sessionReused?: boolean; modelSwitches?: string[]; transcriptPath?: string;
   startedAt: string; endedAt: string | null; activeTool: string | null;
   calls: ObservedToolCall[]; assistantText: string; envelope: HandoffEnvelope | null; notes: string[];
 }

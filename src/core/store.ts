@@ -248,7 +248,14 @@ export class EnhanceStore {
 
   saveHandoff(envelope: HandoffEnvelope): void {
     this.writeConn(true)!.query(
-      "INSERT OR REPLACE INTO handoffs (id, mandate_id, mandate_rev, parent_handoff_id, from_role, node_id, to_target, verdict, summary, artifacts, deleted_files, verified_facts, external_sources, verification_evidence, verification_scope, rework_category, consultations, open_risks, questions_for_user, feedback_for_upstream, observed_usage, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [
+        "INSERT OR REPLACE INTO handoffs (",
+        "id, mandate_id, mandate_rev, parent_handoff_id, from_role, node_id, to_target, verdict, summary,",
+        "artifacts, deleted_files, verified_facts, external_sources, verification_evidence, verification_scope,",
+        "rework_category, consultations, open_risks, questions_for_user, feedback_for_upstream,",
+        "observed_usage, transcript_path, created_at",
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ].join(" "),
     ).run(
       envelope.id, envelope.mandateId, envelope.mandateRev, envelope.parentHandoffId, envelope.fromRole, envelope.nodeId ?? null,
       envelope.toTarget, envelope.verdict, envelope.summary, JSON.stringify(envelope.artifacts),
@@ -258,7 +265,8 @@ export class EnhanceStore {
       envelope.verificationScope !== undefined ? JSON.stringify(envelope.verificationScope) : null, envelope.reworkCategory ?? null,
       envelope.consultations?.length ? JSON.stringify(envelope.consultations) : null,
       JSON.stringify(envelope.openRisks), envelope.questionsForUser !== undefined ? JSON.stringify(envelope.questionsForUser) : null,
-      envelope.feedbackForUpstream, envelope.observedUsage ? JSON.stringify(envelope.observedUsage) : null, envelope.createdAt,
+      envelope.feedbackForUpstream, envelope.observedUsage ? JSON.stringify(envelope.observedUsage) : null,
+      envelope.transcriptPath ?? null, envelope.createdAt,
     );
   }
   getHandoff(id: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE id = ?").get(id) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }

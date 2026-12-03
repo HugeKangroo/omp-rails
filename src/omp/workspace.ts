@@ -261,7 +261,11 @@ export function createManagedWorkspace(
             registerLivePatchHandler: (h) => { activePatchTarget = h ? { flowId, handler: h } : null; },
           });
         } else {
-          res = await executeRoleFlow({ cwd, store, flowId, ...execInput, enabledPacks: ws.settings.enabledPacks, runner: ws.runnerFor(fCtx), supervisor: ws.supervisorFor(fCtx), observer: room.createObserver(fCtx) });
+          res = await executeRoleFlow({
+            cwd, store, flowId, ...execInput, enabledPacks: ws.settings.enabledPacks,
+            runner: ws.runnerFor(fCtx), supervisor: ws.supervisorFor(fCtx), observer: room.createObserver(fCtx),
+            worktreeManager, workspaceStrategy: "auto_worktree",
+          });
         }
         settle(res);
         return res;

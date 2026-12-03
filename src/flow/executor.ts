@@ -90,6 +90,20 @@ export async function executeFlowGraph(
     return { status: "cancelled", cwd: input.cwd, steps: [], finalEnvelope: input.initialHandoff ?? null, reason: "Cancelled by user.", finalState: state };
   }
 
+  const canUseFlowSandbox = Boolean(
+    input.worktreeManager?.hasGitHead?.(input.cwd)
+    && input.worktreeManager.prepareFlowSandbox
+    && input.worktreeManager.landFlowSandbox
+    && state.spec.policies.workspaceStrategy === "auto_worktree"
+    && input.validation.hasWritableNodes
+    && !input.validation.usesWorktree
+    && !state.spec.nodes.some((n) => n.kind === "merge"),
+  );
+  const flowSandbox = canUseFlowSandbox
+    ? await input.worktreeManager!.prepareFlowSandbox!({ cwd: input.cwd, flowId: input.flowId })
+    : null;
+  const defaultExecCwd = flowSandbox?.sandboxCwd ?? input.cwd;
+
   const queue: FlowEvent[] = [];
   const inFlight = new Map<string, Promise<void>>();
   const nodeAborts = new Map<string, AbortController>();
@@ -137,7 +151,7 @@ export async function executeFlowGraph(
       });
       return;
     }
-    const effCwd = cmd.worktreePath ?? input.cwd;
+    const effCwd = cmd.worktreePath ?? defaultExecCwd;
     const isWpNode = spec.id.startsWith("wp-");
     const baseInitialHo = wpCoord.getInitialHandoff(spec.id, spec.parentGroupId) ?? input.initialHandoff ?? null;
     const upstreamHandoff = resolveUpstreamHandoff(state, spec, baseInitialHo);
@@ -166,7 +180,7 @@ export async function executeFlowGraph(
     const reuseSharedWarm = Boolean(cmd.reuseSession || (spec.sessionGroup && keepWarm && input.sessionPool?.hasWarm(input.flowId, sessionSlotId)));
 
     const runStepInCwd = async (stepCwd: string) => executeRoleStep({
-      cwd: stepCwd, store: input.store, role: effRole, mandate: currentMandate, upstreamHandoff, upstreamHandoffs,
+      cwd: stepCwd, projectCwd: input.cwd, store: input.store, role: effRole, mandate: currentMandate, upstreamHandoff, upstreamHandoffs,
       userSteers: input.userSteers, toTarget, repairTargetRoleId: effRepairTarget, flowId: input.flowId, nodeId: cmd.nodeId, sessionSlotId,
       isFinalContractStage, availableRoles: [...input.roles.values()], ...(input.enabledPacks ? { enabledPacks: input.enabledPacks } : {}), delegateWorkPackage: wpCoord.delegate,
       ...(concurrentPeerWritableGlobs.length ? { concurrentPeerWritableGlobs } : {}), ...(downstreamObligations.length ? { downstreamObligations } : {}),
@@ -357,7 +371,7 @@ export async function executeFlowGraph(
             if (pinnedCommit) {
               if (!input.worktreeManager?.withCommitWorktree) throw new Error(`Worktree manager unavailable to evaluate candidate ref "${pinnedCommit}" for gate "${cmd.nodeId}".`);
               g = await input.worktreeManager.withCommitWorktree({ cwd: input.cwd, flowId: input.flowId, nodeId: cmd.nodeId, commitRef: pinnedCommit }, ({ worktreePath, commitSha }) => evalGate(worktreePath, commitSha));
-            } else { g = await evalGate(cmd.worktreePath ?? input.cwd); }
+            } else { g = await evalGate(cmd.worktreePath ?? defaultExecCwd); }
             if (isInternalAbort()) return;
             steps.push({ stepIndex: state.nodeOrder.indexOf(cmd.nodeId), roleId: cmd.nodeId, round: state.nodes[cmd.nodeId]!.repairRound, envelope: g.handoff });
             pushEvent({
@@ -488,8 +502,37 @@ export async function executeFlowGraph(
   const previewCommit = state.status === "completed" && state.mergedRef?.includes("/preview") ? (state.mergedCommitSha ?? state.mergedRef) : null;
   const finalized = previewCommit && input.worktreeManager?.withCommitWorktree
     ? await input.worktreeManager.withCommitWorktree({ cwd: input.cwd, flowId: input.flowId, nodeId: "final-check", commitRef: previewCommit }, async ({ worktreePath }) => finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope, worktreePath))
-    : finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope);
+    : finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope, defaultExecCwd);
   if (finalized !== state) { state = finalized; input.onStateChange?.(state); }
+  if (flowSandbox && input.worktreeManager?.landFlowSandbox) {
+    if (state.status === "completed") {
+      const landRes = await input.worktreeManager.landFlowSandbox({
+        cwd: input.cwd,
+        sandboxCwd: flowSandbox.sandboxCwd,
+        flowId: input.flowId,
+        summary: finalEnvelope?.summary ?? state.spec.goal,
+      });
+      if (landRes.ok) {
+        if (landRes.mergedCommitSha) {
+          state = { ...state, mergedCommitSha: landRes.mergedCommitSha };
+          input.onStateChange?.(state);
+        }
+      } else {
+        state = {
+          ...state,
+          status: "waiting_input",
+          mergedRef: landRes.mergedRef ?? state.mergedRef,
+          ...(landRes.mergedCommitSha ? { mergedCommitSha: landRes.mergedCommitSha } : {}),
+          reason: landRes.summary,
+          endedAt: null,
+        };
+        input.onStateChange?.(state);
+      }
+    }
+    if (state.status !== "waiting_input" && state.status !== "interrupted") {
+      await input.worktreeManager.cleanupFlowWorktrees(input.cwd, input.flowId);
+    }
+  }
   const resultStatus: FlowRunResult["status"] =
     state.status === "completed" || state.status === "waiting_input" || state.status === "interrupted" || state.status === "rejected_max_rounds" ||
     state.status === "stagnated" || state.status === "blocked" || state.status === "violation" || state.status === "aborted_by_supervisor" || state.status === "cancelled"

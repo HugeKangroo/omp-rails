@@ -18,6 +18,7 @@ export interface ActiveStageControls {
 export interface StageTurnSummaryLike {
   envelope: HandoffEnvelope | null; observedCalls: ObservedToolCall[]; assistantText: string; usage: UsageSummary | null;
   abortedBySupervisor?: SupervisorDecision | null; cancelledByUser?: boolean; hostError?: string | null;
+  transcriptPath?: string | null;
 }
 export interface FlowObserver {
   isCancelled?: () => boolean;
@@ -224,6 +225,8 @@ export function applyStageEndToRoom(input: {
     st.status = status; st.endedAt = new Date().toISOString(); st.activeTool = null; if (effHostErr) st.hostError = effHostErr;
     const raw = outcome?.assistantText ?? ""; st.assistantText = raw.length > MAX_ASSISTANT_TEXT_CHARS ? `${raw.slice(0, MAX_ASSISTANT_TEXT_CHARS)}…` : raw;
     st.envelope = outcome?.envelope ?? null;
+    const tPath = outcome?.transcriptPath ?? outcome?.envelope?.transcriptPath;
+    if (tPath) st.transcriptPath = tPath;
     for (const c of outcome?.observedCalls ?? []) if (!st.calls.some((p) => p.toolCallId === c.toolCallId)) st.calls.push(c);
   }
   const en = entries.find((e) => e.id === `stage-${stageId}`);

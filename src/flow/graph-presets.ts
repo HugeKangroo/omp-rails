@@ -37,7 +37,7 @@ export function compileLinearChain(roles: readonly RoleSpec[], goal: string, pol
   }));
   return {
     version: 1, goal, preset: "linear", nodes,
-    policies: normalizePolicies({ maxConcurrency: 1, workspaceStrategy: "inherit_only", pauseOnWaitingInput: "whole_flow", ...policies }),
+    policies: normalizePolicies({ maxConcurrency: 1, workspaceStrategy: "auto_worktree", pauseOnWaitingInput: "whole_flow", ...policies }),
   };
 }
 

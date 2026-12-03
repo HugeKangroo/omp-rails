@@ -3,7 +3,7 @@ import path from "node:path";
 
 const MAX_FILE_LINES = 600;
 const WARN_LINE_LENGTH = 200;
-const MAX_LONG_LINES_RATCHET = 667; // Baseline pre-convergence; may only decrease, never increase
+const MAX_LONG_LINES_RATCHET = 662; // Baseline pre-convergence; may only decrease, never increase
 const PRIVATE_OMP_IMPORT =
   /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']@oh-my-pi\/[^"']+\/[^"']+["']/;
 const RELATIVE_SPECIFIER =

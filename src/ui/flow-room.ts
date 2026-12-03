@@ -1,4 +1,5 @@
 import path from "node:path";
+import { formatStageTranscriptPreview } from "../core/transcript.ts";
 import type { ObservedToolCall, RoomEntry } from "../core/types.ts";
 import { aggregatePendingVerification, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
 import { FlowRoomManager, type FlowRoomSnapshot, type FlowRoomStatus, type FlowRoomUiAdapter } from "../flow/state.ts";
@@ -219,6 +220,16 @@ function buildInspectorLines(snap: FlowRoomSnapshot, selected: RoomEntry | undef
   }
   const conclusion = stage.envelope?.feedbackForUpstream ?? stage.envelope?.summary ?? stage.assistantText;
   if (conclusion) out.push("", "交付结论:", ...wrapPlainText(conclusion, rightW - 2, 8));
+  const transcriptPath = stage.transcriptPath ?? stage.envelope?.transcriptPath;
+  if (transcriptPath) {
+    out.push("", `对话日志: ${transcriptPath}`);
+    if (cwd) {
+      const preview = formatStageTranscriptPreview(cwd, transcriptPath, 8);
+      for (const line of preview.slice(1, 6)) {
+        out.push(...wrapPlainText(`  ${line}`, rightW - 2, 2));
+      }
+    }
+  }
   if (snap.graphSnapshot && snap.graphSnapshot.nodes.length > 0) {
     out.push("", ...renderGraphNodeInspectorSection(snap.graphSnapshot, rightW));
   }

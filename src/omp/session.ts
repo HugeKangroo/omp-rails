@@ -1,5 +1,6 @@
 import { canRoleDelegateTo, isRoleReadOnly, resolveRoleActiveTools, roleAllowsMcp, summarizeToolCall, TurnTracker } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, normalizeUsageSummary, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
+import { persistStageTranscript } from "../core/transcript.ts";
 import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, ObservedToolCall, RoleSpec, SupervisorDecision, UsageSummary } from "../core/types.ts";
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
 import { executeRoleStep, type RoleSessionRunner, type RoleStepContext, type RoleTurnOutcome } from "../flow/orchestrator.ts";
@@ -154,6 +155,7 @@ export function createOmpRoleSessionRunner(
       const warmHandle = stepCtx.reuseSession && pool && stepCtx.flowId ? pool.checkoutWarm(stepCtx.flowId, nodeKeyId, stepCtx.cwd) : null;
       let childSession: any = null, stalledInfo: { idleSec: number } | null = null;
       let watchdogRef: ReturnType<typeof startStallWatchdog> | null = null;
+      const stageStartedAt = new Date().toISOString();
       const stageTempDir = createStageTempDir(stepCtx.flowId, stageId), allowedExternalPaths = extractAllowedExternalReadPaths(stepCtx);
       const bindings: ActiveTurnBindings = {
         stepCtx, childTracker, baselineSnap, baselineConfigSnap, stageId, turnStartMessageIndex: 0,
@@ -395,16 +397,51 @@ export function createOmpRoleSessionRunner(
         await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, stageId, phase: "mid_stage" });
         const finish = (abortedBySupervisor: SupervisorDecision | null = null): RoleTurnOutcome => {
           const cur = turnRef.current, usage = extractSessionUsage(childSession);
-          if (cur.submittedEnvelope && usage && !cur.submittedEnvelope.observedUsage) {
-            cur.submittedEnvelope = { ...cur.submittedEnvelope, observedUsage: usage };
-            if (stepCtx.store.getHandoff(cur.submittedEnvelope.id)) stepCtx.store.saveHandoff(cur.submittedEnvelope);
-          }
+          const observedCalls = collectObservedCalls();
+          const assistantText = childSession?.getLastAssistantText?.() ?? "";
           const cancelled = isCancelledNow(), preempted = preemptedForRevision && !cancelled && !cur.submittedEnvelope, stalled = stalledInfo ?? watchdog.wasStalled();
           const hostError = !cur.submittedEnvelope && !cancelled && !preempted && !abortedBySupervisor && !stalled ? (thrownHostError ?? extractSessionHostError(childSession)) : null;
           shouldKeepWarm = Boolean(stepCtx.keepSessionWarm && pool && activeHandle && !cancelled && !preempted && !abortedBySupervisor && (cur.submittedEnvelope?.verdict === "ready" || cur.submittedEnvelope?.verdict === "needs_input" || Boolean(stalled) || isRetryableHostError(hostError)));
           const effectiveModelLabel = cur.modelLabel ?? modelLabel;
+          const turnMessages: unknown[] = (Array.isArray(childSession?.messages) ? childSession.messages : []).slice(cur.turnStartMessageIndex);
+          const verdictLabel = cur.submittedEnvelope?.verdict
+            ?? (cancelled ? "cancelled" : preempted ? "revision_preempted" : abortedBySupervisor ? "aborted_by_supervisor" : stalled ? "stalled" : hostError ? "host_error" : "missing_handoff");
+          const transcriptPath = stepCtx.flowId
+            ? persistStageTranscript({
+                projectCwd: stepCtx.projectCwd ?? stepCtx.cwd,
+                flowId: stepCtx.flowId,
+                stageId,
+                nodeId: stepCtx.nodeId,
+                roleId: stepCtx.role.id,
+                modelLabel: effectiveModelLabel,
+                execCwd: stepCtx.cwd,
+                startedAt: stageStartedAt,
+                endedAt: new Date().toISOString(),
+                verdict: verdictLabel,
+                usage,
+                assistantText,
+                messages: turnMessages,
+                observedCalls,
+                error: hostError ?? abortedBySupervisor?.reason ?? null,
+              })
+            : null;
+          if (cur.submittedEnvelope) {
+            let updated = false;
+            if (usage && !cur.submittedEnvelope.observedUsage) {
+              cur.submittedEnvelope = { ...cur.submittedEnvelope, observedUsage: usage };
+              updated = true;
+            }
+            if (transcriptPath && !cur.submittedEnvelope.transcriptPath) {
+              cur.submittedEnvelope = { ...cur.submittedEnvelope, transcriptPath };
+              updated = true;
+            }
+            if (updated && !stepCtx.store.isClosed() && stepCtx.store.getHandoff(cur.submittedEnvelope.id)) {
+              stepCtx.store.saveHandoff(cur.submittedEnvelope);
+            }
+          }
           return {
-            envelope: cur.submittedEnvelope, observedCalls: collectObservedCalls(), assistantText: childSession.getLastAssistantText?.() ?? "", usage, modelLabel: effectiveModelLabel,
+            envelope: cur.submittedEnvelope, observedCalls, assistantText, usage, modelLabel: effectiveModelLabel,
+            ...(transcriptPath ? { transcriptPath } : {}),
             ...(shouldKeepWarm ? { sessionWarm: true } : {}), ...(stalled && !cur.submittedEnvelope ? { stalled: { idleSec: stalled.idleSec, currentModel: effectiveModelLabel } } : {}),
             ...(abortedBySupervisor && !cur.submittedEnvelope ? { abortedBySupervisor } : {}), ...(preempted ? { preemptedForRevision: true } : {}),
             ...(cancelled ? { cancelledByUser: true } : {}), ...(cur.boundaryViolations.length > 0 ? { boundaryViolations: cur.boundaryViolations } : {}),

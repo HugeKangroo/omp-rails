@@ -18,6 +18,22 @@ import { cloneState } from "./machine-helpers.ts";
 
 export interface WorktreeManagerLike {
   isGitRepo(cwd: string): boolean;
+  hasGitHead?(cwd: string): boolean;
+  prepareFlowSandbox?(input: { cwd: string; flowId: string }): Promise<{ sandboxCwd: string; baseRef: string }>;
+  landFlowSandbox?(input: {
+    cwd: string;
+    sandboxCwd: string;
+    flowId: string;
+    summary: string;
+  }): Promise<{
+    ok: boolean;
+    noChanges?: boolean;
+    diffStat?: string;
+    mergedRef?: string | null;
+    mergedCommitSha?: string | null;
+    conflicts?: string[];
+    summary: string;
+  }>;
   prepareNodeWorktree(input: { cwd: string; flowId: string; nodeId: string; baseCommitSha?: string }): Promise<{ worktreePath: string; baseRef: string }>;
   commitNodeWorktree(input: { worktreePath: string; flowId: string; nodeId: string; summary: string }): Promise<string | null>;
   commitAndUpdatePreviewRef?(input: {

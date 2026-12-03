@@ -13,6 +13,7 @@ function runGitBuf(cwd: string, args: readonly string[]): { ok: boolean; stdout:
   return { ok: res.status === 0, stdout: res.stdout ?? Buffer.alloc(0), stderr: String(res.stderr ?? "").trim(), status: res.status ?? 1 };
 }
 export function isGitRepo(cwd: string): boolean { const res = runGit(cwd, ["rev-parse", "--is-inside-work-tree"]); return res.ok && res.stdout === "true"; }
+export function hasGitHead(cwd: string): boolean { return isGitRepo(cwd) && runGit(cwd, ["rev-parse", "--verify", "HEAD"]).ok; }
 function resolveGitLayout(cwd: string): { gitRoot: string; relSubdir: string } {
   const top = runGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (!top.ok || !top.stdout) throw new Error(`Target directory is not a Git repository: ${cwd}`);
@@ -22,6 +23,82 @@ function resolveGitLayout(cwd: string): { gitRoot: string; relSubdir: string } {
 const safeToken = (s: string): string => s.replace(/[^a-zA-Z0-9._-]/g, "_");
 const worktreeRoot = (gitRoot: string, flowId: string): string => path.join(gitRoot, ".omp-enhance", "worktrees", safeToken(flowId));
 const flowRefPrefix = (flowId: string): string => `refs/omp-enhance/${safeToken(flowId)}`;
+const undoRefPrefix = (flowId: string): string => `refs/omp-enhance-undo/${safeToken(flowId)}`;
+
+function recordFlowUndoSnapshot(gitRoot: string, flowId: string, beforeSha: string, afterSha: string): void {
+  const prefix = undoRefPrefix(flowId);
+  runGit(gitRoot, ["update-ref", `${prefix}/before`, beforeSha]);
+  runGit(gitRoot, ["update-ref", `${prefix}/after`, afterSha]);
+  const allRefs = runGit(gitRoot, ["for-each-ref", "--sort=-creatordate", "--format=%(refname)", "refs/omp-enhance-undo/"]);
+  if (!allRefs.ok || !allRefs.stdout) return;
+  const seenFlows = new Set<string>();
+  for (const ref of allRefs.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
+    const parts = ref.split("/");
+    const fTok = parts[2];
+    if (!fTok) continue;
+    seenFlows.add(fTok);
+    if (seenFlows.size > 20) runGit(gitRoot, ["update-ref", "-d", ref]);
+  }
+}
+
+function resolveUndoFlowToken(gitRoot: string, requestedFlowId?: string): string | null {
+  if (requestedFlowId?.trim()) {
+    const tok = safeToken(requestedFlowId.trim());
+    return runGit(gitRoot, ["rev-parse", "--verify", `refs/omp-enhance-undo/${tok}/after`]).ok ? tok : null;
+  }
+  const latest = runGit(gitRoot, ["for-each-ref", "--sort=-creatordate", "--format=%(refname)", "refs/omp-enhance-undo/"]);
+  if (!latest.ok || !latest.stdout) return null;
+  for (const ref of latest.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
+    const parts = ref.split("/");
+    if (parts[2] && parts[3] === "after") return parts[2];
+  }
+  return null;
+}
+
+export function inspectFlowDiff(cwd: string, flowId?: string): { ok: boolean; flowId?: string; stat?: string; diff?: string; error?: string } {
+  if (!isGitRepo(cwd)) return { ok: false, error: `目录 ${cwd} 不是 Git 仓库，无法查看 Git Diff。` };
+  const { gitRoot } = resolveGitLayout(cwd);
+  const tok = resolveUndoFlowToken(gitRoot, flowId);
+  if (!tok) return { ok: false, error: flowId ? `未找到 Flow "${flowId}" 的已落地变更快照。` : "当前项目暂无可查看的最近 Flow 变更快照。" };
+  const before = runGit(gitRoot, ["rev-parse", "--verify", `refs/omp-enhance-undo/${tok}/before`]).stdout;
+  const after = runGit(gitRoot, ["rev-parse", "--verify", `refs/omp-enhance-undo/${tok}/after`]).stdout;
+  if (!before || !after) return { ok: false, error: `Flow "${tok}" 的快照引用不完整。` };
+  const stat = runGit(gitRoot, ["diff", "--stat", before, after]).stdout;
+  const diff = runGit(gitRoot, ["diff", before, after]).stdout;
+  return { ok: true, flowId: tok, stat, diff: diff.length > 12_000 ? `${diff.slice(0, 12_000)}\n... (已截断)` : diff };
+}
+
+export function undoFlowChanges(cwd: string, flowId?: string): { ok: boolean; flowId?: string; restoredFiles?: string[]; error?: string } {
+  if (!isGitRepo(cwd)) return { ok: false, error: `目录 ${cwd} 不是 Git 仓库，不支持 /flow undo。` };
+  const { gitRoot } = resolveGitLayout(cwd);
+  const tok = resolveUndoFlowToken(gitRoot, flowId);
+  if (!tok) return { ok: false, error: flowId ? `未找到 Flow "${flowId}" 的可撤回快照（或已撤回）。` : "当前项目暂无可撤回的 Flow 落地记录。" };
+  const beforeRef = `refs/omp-enhance-undo/${tok}/before`, afterRef = `refs/omp-enhance-undo/${tok}/after`;
+  const before = runGit(gitRoot, ["rev-parse", "--verify", beforeRef]).stdout;
+  const after = runGit(gitRoot, ["rev-parse", "--verify", afterRef]).stdout;
+  if (!before || !after) return { ok: false, error: `Flow "${tok}" 的撤回快照不完整。` };
+  const filesRes = runGit(gitRoot, ["diff", "--name-only", before, after]);
+  const touched = filesRes.ok && filesRes.stdout ? filesRes.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : [];
+  const revPatch = runGitBuf(gitRoot, ["diff", "--binary", after, before]);
+  if (!revPatch.ok) return { ok: false, flowId: tok, error: `无法计算反向补丁: ${revPatch.stderr}` };
+  if (revPatch.stdout.length > 0) {
+    const check = spawnSync("git", ["apply", "--check", "--whitespace=nowarn"], { cwd: gitRoot, input: revPatch.stdout });
+    if (check.status !== 0) {
+      return {
+        ok: false,
+        flowId: tok,
+        error: `主工作区文件在 Flow "${tok}" 落地后已被进一步修改，拒绝强行覆盖撤回: ${String(check.stderr ?? "").trim()}`,
+      };
+    }
+    const applied = spawnSync("git", ["apply", "--whitespace=nowarn"], { cwd: gitRoot, input: revPatch.stdout });
+    if (applied.status !== 0) {
+      return { ok: false, flowId: tok, error: `执行撤回补丁失败: ${String(applied.stderr ?? "").trim()}` };
+    }
+  }
+  runGit(gitRoot, ["update-ref", "-d", beforeRef]);
+  runGit(gitRoot, ["update-ref", "-d", afterRef]);
+  return { ok: true, flowId: tok, restoredFiles: touched };
+}
 const isEnhanceInternalPath = (rel: string): boolean => rel === ".omp-enhance" || rel.startsWith(".omp-enhance/") || rel.includes("/.omp-enhance/");
 
 function stageAllExcludingEnhance(gitRoot: string, extraEnv?: Record<string, string>): { ok: boolean; stderr: string } {
@@ -103,6 +180,27 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
   const withRepoMergeLock = <T>(repoKey: string, fn: () => Promise<T>): Promise<T> => withKeyLock(mergeLocks, repoKey, fn);
   return {
     isGitRepo,
+    hasGitHead,
+    async prepareFlowSandbox({ cwd, flowId }) {
+      const { gitRoot, relSubdir } = resolveGitLayout(cwd);
+      const wtPath = path.join(worktreeRoot(gitRoot, flowId), "_flow");
+      const baseExisting = runGit(gitRoot, ["rev-parse", "--verify", `${flowRefPrefix(flowId)}/base`]);
+      if (existsSync(wtPath) && baseExisting.ok && baseExisting.stdout) {
+        const scopedPath = relSubdir ? path.join(wtPath, relSubdir) : wtPath;
+        if (relSubdir && !existsSync(scopedPath)) mkdirSync(scopedPath, { recursive: true });
+        return { sandboxCwd: scopedPath, baseRef: baseExisting.stdout };
+      }
+      const { worktreePath, baseRef } = await this.prepareNodeWorktree({ cwd, flowId, nodeId: "_flow" });
+      return { sandboxCwd: worktreePath, baseRef };
+    },
+    async landFlowSandbox({ cwd, sandboxCwd, flowId, summary }) {
+      const refName = await this.commitNodeWorktree({ worktreePath: sandboxCwd, flowId, nodeId: "_flow", summary });
+      if (!refName) {
+        return { ok: true, noChanges: true, mergedRef: null, mergedCommitSha: null, summary: "No file modifications in Flow sandbox." };
+      }
+      const m = await this.mergeWorktrees({ cwd, flowId, nodeId: "_flow_land", sourceRefs: { _flow: refName }, landingMode: "apply" });
+      return m;
+    },
     async prepareNodeWorktree({ cwd, flowId, nodeId, baseCommitSha }) {
       const { gitRoot, relSubdir } = resolveGitLayout(cwd);
       const lockKey = `${gitRoot}::${safeToken(flowId)}::${safeToken(nodeId)}`;
@@ -214,6 +312,7 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
             }
           }
           runGit(gitRoot, ["update-ref", landedRefName, mergedSha]);
+          if (patchBuf.length > 0) recordFlowUndoSnapshot(gitRoot, flowId, landingBaseRef, mergedSha);
           return { ok: true, mergedRef: null, mergedCommitSha: mergedSha, summary: entries.length > 0 ? `Merged and applied ${entries.length} parallel worktree(s) cleanly to main workspace.${stat ? ` (${stat.split("\n").at(-1)?.trim() ?? ""})` : ""}` : `Applied verified candidate (${mergedSha.slice(0, 12)}) cleanly to main workspace.${stat ? ` (${stat.split("\n").at(-1)?.trim() ?? ""})` : ""}` };
         } finally { removeWorktreeSafe(gitRoot, mergeWt); }
       });

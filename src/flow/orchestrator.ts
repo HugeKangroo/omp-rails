@@ -33,7 +33,7 @@ export interface WorkPackageResult {
 export type WorkPackageDelegateFn = (req: WorkPackageRequest) => Promise<WorkPackageResult>;
 
 export interface RoleStepContext {
-  cwd: string; store: EnhanceStore; role: RoleSpec; mandate: Mandate;
+  cwd: string; projectCwd?: string; store: EnhanceStore; role: RoleSpec; mandate: Mandate;
   epistemicItems: readonly EpistemicItem[]; upstreamHandoff: HandoffEnvelope | null; upstreamHandoffs?: readonly HandoffEnvelope[];
   userSteers?: readonly FlowUserSteer[]; toTarget: string; repairTargetRoleId?: string;
   flowId?: string | null; nodeId?: string; sessionSlotId?: string; conditioningPrompt: string; taskPrompt: string;
@@ -49,11 +49,11 @@ export interface RoleTurnOutcome {
   abortedBySupervisor?: SupervisorDecision | null; cancelledByUser?: boolean; preemptedForRevision?: boolean;
   boundaryViolations?: string[]; hostError?: string | null; retryableHostError?: boolean;
   stalled?: { idleSec: number; currentModel?: string } | null; sessionWarm?: boolean; modelLabel?: string;
-  localChecklist?: { acceptance: string[]; constraints: string[] } | null;
+  localChecklist?: { acceptance: string[]; constraints: string[] } | null; transcriptPath?: string | null;
 }
 export interface RoleSessionRunner { runRoleTurn(ctx: RoleStepContext): Promise<RoleTurnOutcome>; }
 export interface ExecuteRoleStepInput {
-  cwd: string; store: EnhanceStore; role: RoleSpec; mandate: Mandate;
+  cwd: string; projectCwd?: string; store: EnhanceStore; role: RoleSpec; mandate: Mandate;
   upstreamHandoff: HandoffEnvelope | null; upstreamHandoffs?: readonly HandoffEnvelope[]; userSteers?: readonly FlowUserSteer[];
   toTarget: string; repairTargetRoleId?: string; flowId?: string | null; nodeId?: string; sessionSlotId?: string;
   runner: RoleSessionRunner; stageId?: string; round?: number; modelLabel?: string;
@@ -139,7 +139,12 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     : undefined;
 
   const outcome = await input.runner.runRoleTurn({
-    cwd: input.cwd, store: input.store, role: input.role, mandate: input.mandate, epistemicItems,
+    cwd: input.cwd,
+    ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
+    store: input.store,
+    role: input.role,
+    mandate: input.mandate,
+    epistemicItems,
     upstreamHandoff: input.upstreamHandoff, ...(input.upstreamHandoffs?.length ? { upstreamHandoffs: input.upstreamHandoffs } : {}),
     userSteers, toTarget: input.toTarget, ...(input.repairTargetRoleId ? { repairTargetRoleId: input.repairTargetRoleId } : {}),
     ...(input.flowId ? { flowId: input.flowId } : {}), ...(input.nodeId ? { nodeId: input.nodeId } : {}), ...(input.sessionSlotId ? { sessionSlotId: input.sessionSlotId } : {}),
@@ -220,13 +225,21 @@ export interface ExecuteRoleFlowInput {
   runner: RoleSessionRunner; maxRepairRounds?: number; startIndex?: number; initialRepairRound?: number;
   initialStageSeq?: number; initialLastRejectionSig?: string | null; pendingInputHeld?: boolean;
   supervisor?: RoleSupervisorConfig; observer?: FlowObserver; signal?: AbortSignal; enabledPacks?: readonly string[];
+  worktreeManager?: import("./executor-gate.ts").WorktreeManagerLike;
+  workspaceStrategy?: import("../core/graph-types.ts").FlowPolicies["workspaceStrategy"];
 }
 
 export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<FlowRunResult> {
   if (input.roles.length < 1) throw new Error("executeRoleFlow requires at least one role.");
   const flowId = input.flowId ?? `flow-lin-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const rolesMap = new Map<string, RoleSpec>(input.roles.map((r) => [r.id, r]));
-  const compiled = compileLinearChain(input.roles, input.mandate.goal, { maxConcurrency: 1, maxRepairRounds: input.maxRepairRounds ?? 2, workspaceStrategy: "inherit_only", pauseOnWaitingInput: "whole_flow", enableSessionReuse: false });
+  const compiled = compileLinearChain(input.roles, input.mandate.goal, {
+    maxConcurrency: 1,
+    maxRepairRounds: input.maxRepairRounds ?? 2,
+    workspaceStrategy: input.workspaceStrategy ?? "inherit_only",
+    pauseOnWaitingInput: "whole_flow",
+    enableSessionReuse: false,
+  });
   const spec = { ...compiled, nodes: compiled.nodes.map((n) => ({ ...n, maxAttempts: 1 })) };
   const validation = validateFlowGraph({ spec, roles: rolesMap, isGitRepo: false });
   const initialState = createInitialFlowState({ flowId, mandateId: input.mandate.id, cwd: input.cwd, spec, validation, initialHandoffId: input.initialHandoff?.id ?? null, nowIso: new Date().toISOString() });
@@ -263,7 +276,9 @@ export async function executeRoleFlow(input: ExecuteRoleFlowInput): Promise<Flow
   }
   const { finalState: _fs, ...res } = await executeFlowGraph({
     cwd: input.cwd, store: input.store, flowId, mandate: input.mandate, spec, validation, roles: rolesMap, runner: input.runner,
-    initialState, initialHandoff: input.initialHandoff, userSteers: input.userSteers, observer: input.observer, supervisor: input.supervisor, signal: input.signal, ...(input.enabledPacks ? { enabledPacks: input.enabledPacks } : {}), propagateRunnerException: true,
+    initialState, initialHandoff: input.initialHandoff, userSteers: input.userSteers, observer: input.observer, supervisor: input.supervisor,
+    signal: input.signal, ...(input.worktreeManager ? { worktreeManager: input.worktreeManager } : {}),
+    ...(input.enabledPacks ? { enabledPacks: input.enabledPacks } : {}), propagateRunnerException: true,
   });
   return res;
 }
