@@ -6,11 +6,15 @@ import { snapshotWorkspace } from "../core/fs.ts";
 import type {
   FlowCommand, FlowGraphPatch, FlowGraphSpec, FlowMachineState, FlowNodeSpec, GateNodeConfig, GraphValidationIssue,
 } from "../core/graph-types.ts";
+import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveEffectiveWritableScope } from "../core/scope.ts";
 import type { EnhanceStore } from "../core/store.ts";
-import type { HandoffEnvelope, Mandate, RoleSpec, VerificationEvidenceRecord } from "../core/types.ts";
+import type { HandoffEnvelope, Mandate, RoleSpec, VerificationCheckItem, VerificationEvidenceRecord } from "../core/types.ts";
+import { evaluateCheckAssertions } from "./check-assertions.ts";
+import { appendDecisionTrailRow } from "./decision-trail.ts";
 import { computeAncestorMap, computeDescendantMap, validateGraphPatch } from "./graph.ts";
 import { isFlowTerminal, transitionFlow } from "./machine.ts";
+import { cloneState } from "./machine-helpers.ts";
 
 export interface WorktreeManagerLike {
   isGitRepo(cwd: string): boolean;
@@ -32,6 +36,7 @@ export interface WorktreeManagerLike {
 export interface LivePatchResult {
   patched: boolean;
   waves?: string[][];
+  addedNodeIds?: string[];
   stateVersion?: number;
   retryable?: boolean;
   invalidGraph?: boolean;
@@ -44,34 +49,43 @@ export type LivePatchHandler = (
   patchRoles?: ReadonlyMap<string, RoleSpec>,
 ) => Promise<LivePatchResult>;
 
-export function resolveUpstreamHandoff(
-  state: FlowMachineState,
-  node: FlowNodeSpec,
-  initialHandoff: HandoffEnvelope | null,
-): HandoffEnvelope | null {
-  for (let i = node.dependsOn.length - 1; i >= 0; i--) {
-    const depId = node.dependsOn[i]!, dep = state.nodes[depId];
-    if (dep?.lastHandoff) return dep.lastHandoff.nodeId ? dep.lastHandoff : { ...dep.lastHandoff, nodeId: depId };
-  }
-  const selfRt = state.nodes[node.id];
-  if (selfRt?.lastHandoff && selfRt.repairRound > 0) return selfRt.lastHandoff;
-  return initialHandoff;
+function tagHandoffNode(ho: HandoffEnvelope, nodeId: string): HandoffEnvelope {
+  return ho.nodeId ? ho : { ...ho, nodeId };
 }
 
 export function resolveUpstreamHandoffs(
-  state: FlowMachineState,
-  node: FlowNodeSpec,
-  initialHandoff: HandoffEnvelope | null,
+  state: FlowMachineState, node: FlowNodeSpec, initialHandoff: HandoffEnvelope | null,
 ): HandoffEnvelope[] {
-  const fromDeps: HandoffEnvelope[] = [];
-  for (const depId of node.dependsOn) {
-    const dep = state.nodes[depId];
-    if (dep?.lastHandoff) fromDeps.push(dep.lastHandoff.nodeId ? dep.lastHandoff : { ...dep.lastHandoff, nodeId: depId });
-  }
-  if (fromDeps.length > 0) return fromDeps;
+  const byId = new Map(state.spec.nodes.map((n) => [n.id, n]));
+  const out: HandoffEnvelope[] = [], seenNodes = new Set<string>(), seenHo = new Set<string>();
+  const pushHo = (ho: HandoffEnvelope | null | undefined, nodeId: string): void => {
+    if (!ho || seenHo.has(ho.id)) return;
+    seenHo.add(ho.id);
+    out.push(tagHandoffNode(ho, nodeId));
+  };
+  const collect = (depId: string): void => {
+    if (seenNodes.has(depId)) return;
+    seenNodes.add(depId);
+    const depSpec = byId.get(depId), depRt = state.nodes[depId];
+    if (depSpec && (depSpec.kind === "gate" || depSpec.kind === "merge")) {
+      for (const upId of depSpec.dependsOn) collect(upId);
+      pushHo(depRt?.lastHandoff, depId);
+      return;
+    }
+    pushHo(depRt?.lastHandoff, depId);
+  };
+  for (const depId of node.dependsOn) collect(depId);
+  if (out.length > 0) return out;
   const selfRt = state.nodes[node.id];
   if (selfRt?.lastHandoff && selfRt.repairRound > 0) return [selfRt.lastHandoff];
   return initialHandoff ? [initialHandoff] : [];
+}
+
+export function resolveUpstreamHandoff(
+  state: FlowMachineState, node: FlowNodeSpec, initialHandoff: HandoffEnvelope | null,
+): HandoffEnvelope | null {
+  const all = resolveUpstreamHandoffs(state, node, initialHandoff);
+  return all.length > 0 ? all[all.length - 1]! : null;
 }
 
 export function computeConcurrentPeerWritableGlobs(
@@ -105,7 +119,9 @@ export function computeDownstreamObligations(state: FlowMachineState, nodeId: st
     if (d.kind === "gate" && d.gate?.command) out.push(`gate "${d.id}": ${d.gate.command}`);
     else if (d.kind === "role" && d.role) {
       const briefText = typeof d.brief === "string" ? d.brief : (d.brief ? d.brief.owns : "");
-      if (d.role === "reviewer" || d.role === "qa" || briefText) {
+      const rs = state.roleSnapshots?.[d.role];
+      const isVerifier = rs ? (isRoleReadOnly(rs) || Boolean(rs.exit.requireTestExecution || rs.exit.requireCommandVerification)) : (d.role === "verifier" || d.role === "reviewer" || d.role === "qa");
+      if (isVerifier || briefText) {
         out.push(`node "${d.id}" (${d.role})${briefText ? `: ${briefText.slice(0, 140)}` : ""}`);
       }
     }
@@ -129,71 +145,48 @@ export function snapshotReferencedRoles(
 }
 
 export function applyLivePatchOnState(input: {
-  state: FlowMachineState;
-  flowId: string;
-  cwd: string;
-  patch: FlowGraphPatch;
-  baseRoles: ReadonlyMap<string, RoleSpec>;
-  patchRoles?: ReadonlyMap<string, RoleSpec>;
-  isGitRepo: boolean;
-  isRoleReadOnly: (roleId: string) => boolean;
-  nowIso: string;
+  state: FlowMachineState; flowId: string; cwd: string; patch: FlowGraphPatch;
+  baseRoles: ReadonlyMap<string, RoleSpec>; patchRoles?: ReadonlyMap<string, RoleSpec>;
+  isGitRepo: boolean; isRoleReadOnly: (roleId: string) => boolean; nowIso: string;
+  parkedNodeIds?: ReadonlySet<string>;
+  onValidatedDraft?: (draft: FlowMachineState, addedNodeIds: string[], nextSpec: FlowGraphSpec) => void;
 }): { result: LivePatchResult; nextState?: FlowMachineState; commands?: FlowCommand[] } {
   if (isFlowTerminal(input.state.status)) {
     return { result: { patched: false, error: `Flow "${input.flowId}" is already ${input.state.status} and cannot be patched.` } };
   }
-  // Unified role policy: newly added nodes may only reference currently available live roles;
-  // already-referenced roles retain their frozen snapshots.
   const liveRoles = input.patchRoles ?? input.baseRoles;
-  const revokedAdd = (input.patch.addNodes ?? []).find(
-    (n) => (n.kind ?? "role") === "role" && n.role && !liveRoles.has(n.role),
-  );
+  const revokedAdd = (input.patch.addNodes ?? []).find((n) => (n.kind ?? "role") === "role" && n.role && !liveRoles.has(n.role));
   if (revokedAdd) {
     const msg = `Node "${revokedAdd.id}" references unavailable or removed role "${revokedAdd.role}".`;
-    return {
-      result: {
-        patched: false,
-        invalidGraph: true,
-        issues: [{ code: "unknown_role", nodeId: revokedAdd.id, message: msg }],
-        error: msg,
-      },
-    };
+    return { result: { patched: false, invalidGraph: true, issues: [{ code: "unknown_role", nodeId: revokedAdd.id, message: msg }], error: msg } };
   }
   const mergedRoles = new Map<string, RoleSpec>(liveRoles);
-  for (const [id, r] of Object.entries(input.state.roleSnapshots ?? {})) {
-    mergedRoles.set(id, r);
-  }
-  const nodeStatuses = Object.fromEntries(
-    Object.entries(input.state.nodes).map(([k, v]) => [k, v.status]),
-  );
+  for (const [id, r] of Object.entries(input.state.roleSnapshots ?? {})) mergedRoles.set(id, r);
+  const nodeStatuses = Object.fromEntries(Object.entries(input.state.nodes).map(([k, v]) => [k, v.status]));
+  const prevIds = new Set(input.state.nodeOrder);
   const validated = validateGraphPatch({
-    currentSpec: input.state.spec,
-    nodeStatuses,
-    patch: input.patch,
-    roles: mergedRoles,
-    isGitRepo: input.isGitRepo,
+    currentSpec: input.state.spec, nodeStatuses, patch: input.patch, roles: mergedRoles, isGitRepo: input.isGitRepo,
+    ...(input.parkedNodeIds ? { parkedNodeIds: input.parkedNodeIds } : {}),
   });
   if (!validated.ok) {
-    return {
-      result: {
-        patched: false,
-        invalidGraph: true,
-        issues: validated.issues,
-        error: validated.issues.map((i) => i.message).join(" | "),
-      },
-    };
+    return { result: { patched: false, invalidGraph: true, issues: validated.issues, error: validated.issues.map((i) => i.message).join(" | ") } };
   }
   const nextSnapshots = validated.normalizedSpec
-    ? snapshotReferencedRoles(validated.normalizedSpec, mergedRoles, input.state.roleSnapshots)
-    : input.state.roleSnapshots;
-  const patchedInput: FlowMachineState = { ...input.state, ...(nextSnapshots ? { roleSnapshots: nextSnapshots } : {}) };
-  const out = transitionFlow(
-    patchedInput,
-    { type: "GRAPH_PATCH", patch: input.patch, validated },
-    input.nowIso,
-    { isRoleReadOnly: input.isRoleReadOnly },
-  );
-  return { result: { patched: true, waves: validated.waves }, nextState: out.state, commands: out.commands };
+    ? snapshotReferencedRoles(validated.normalizedSpec, mergedRoles, input.state.roleSnapshots) : input.state.roleSnapshots;
+  const patchedInput: FlowMachineState = cloneState({ ...input.state, ...(nextSnapshots ? { roleSnapshots: nextSnapshots } : {}) });
+  const nextSpec = validated.normalizedSpec ?? patchedInput.spec;
+  const preAddedIds = nextSpec.nodes.map((n) => n.id).filter((id) => !prevIds.has(id));
+  input.onValidatedDraft?.(patchedInput, preAddedIds, nextSpec);
+  const out = transitionFlow(patchedInput, { type: "GRAPH_PATCH", patch: input.patch, validated }, input.nowIso, { isRoleReadOnly: input.isRoleReadOnly });
+  const addedNodeIds = out.state.nodeOrder.filter((id) => !prevIds.has(id));
+  const isWp = addedNodeIds.some((id) => id.startsWith("wp-"));
+  appendDecisionTrailRow(input.cwd, input.flowId, {
+    phase: isWp ? "work_package" : "graph_patch",
+    decision: addedNodeIds.length > 0 ? `add:${addedNodeIds.join(",")}` : `skip:${(input.patch.skipNodeIds ?? []).join(",") || "none"}`,
+    why: `add=${addedNodeIds.length}, skip=${input.patch.skipNodeIds?.length ?? 0}, rewire=${input.patch.rewireDeps?.length ?? 0}`,
+    evidence: `flow:${input.flowId}`, result: out.state.status,
+  });
+  return { result: { patched: true, waves: validated.waves, addedNodeIds }, nextState: out.state, commands: out.commands };
 }
 
 function treeFingerprint(cwd: string): string {
@@ -208,6 +201,7 @@ function treeFingerprint(cwd: string): string {
 export interface GateEvaluationOutcome {
   passed: boolean;
   evidence: VerificationEvidenceRecord;
+  checks?: VerificationCheckItem[];
   feedback?: string;
 }
 
@@ -244,7 +238,12 @@ export function evaluateGateExecutionResult(input: {
       }
     }
   }
-  const passed = !input.timedOut && input.exitCode === expectExit && metricsOk;
+  const basePassed = !input.timedOut && input.exitCode === expectExit && metricsOk;
+  const assertRes = basePassed && input.config.assertions?.length
+    ? evaluateCheckAssertions({ cwd: effCwd, assertions: input.config.assertions, observedCalls: [], gateStdout: combined, gateCommand: input.config.command, stageId: input.stageId, currentTreeFp: fp })
+    : null;
+  const assertBlocked = assertRes ? [...assertRes.failures, ...assertRes.pending] : [];
+  const passed = basePassed && assertBlocked.length === 0;
   const evidence: VerificationEvidenceRecord = {
     command: input.config.command,
     exitCode: input.timedOut ? -1 : input.exitCode,
@@ -259,8 +258,10 @@ export function evaluateGateExecutionResult(input: {
     ? undefined
     : input.timedOut
       ? `Gate "${input.config.command}" timed out after ${Math.round(input.timeoutMs / 1000)}s.`
-      : `Gate "${input.config.command}" failed (exit ${input.exitCode}${shaNote}): ${evidence.outputSnippet}`;
-  return { passed, evidence, ...(feedback ? { feedback } : {}) };
+      : assertBlocked.length > 0
+        ? `Gate "${input.config.command}" assertion failed${shaNote}: ${assertBlocked.join(" | ")}`
+        : `Gate "${input.config.command}" failed (exit ${input.exitCode}${shaNote}): ${evidence.outputSnippet}`;
+  return { passed, evidence, ...(assertRes?.checks.length ? { checks: assertRes.checks } : {}), ...(feedback ? { feedback } : {}) };
 }
 
 export function runDeterministicGateSync(input: {
@@ -329,7 +330,7 @@ export async function runDeterministicGate(input: {
   cwd: string; flowId: string; mandate: Mandate; store: EnhanceStore; nodeId: string; stageId: string;
   config: GateNodeConfig; testedCommitSha?: string; signal?: AbortSignal;
 }): Promise<{ passed: boolean; evidence: VerificationEvidenceRecord; handoff: HandoffEnvelope; feedback?: string }> {
-  const { passed, evidence, feedback } = await runDeterministicGateExec({
+  const { passed, evidence, checks, feedback } = await runDeterministicGateExec({
     cwd: input.cwd, config: input.config, stageId: input.stageId, testedCommitSha: input.testedCommitSha, signal: input.signal,
   });
   const exitCode = evidence.exitCode;
@@ -341,7 +342,9 @@ export async function runDeterministicGate(input: {
     summary: passed ? `Gate passed: ${input.config.command} (exit ${exitCode}, tree ${evidence.testedTreeFingerprint}${shaNote})` : feedback!,
     artifacts: [],
     verifiedFacts: [{ claim: `Executed gate "${input.config.command}" with exit=${exitCode}${shaNote}`, evidenceRef: `gate-${input.stageId}` }],
-    verificationEvidence: [evidence], openRisks: [], feedbackForUpstream: passed ? null : feedback!,
+    verificationEvidence: [evidence],
+    ...(checks?.length ? { verificationScope: { checked: checks.filter((c) => c.status === "passed").map((c) => c.label ?? c.id), checks } } : {}),
+    openRisks: [], feedbackForUpstream: passed ? null : feedback!,
     observedUsage: { inputTokens: 0, outputTokens: 0, costUsd: 0 }, createdAt: new Date().toISOString(),
   };
   if (!input.store.isClosed()) input.store.saveHandoff(handoff);

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import type {
-  EvidenceContractSpec, ExpectedCoverageSpec, FlowUserSteer, Mandate, MandateRevisionRecord,
+  CheckAssertionSpec, EvidenceContractSpec, ExpectedCoverageSpec, FlowUserSteer, Mandate, MandateRevisionRecord,
   MandateStageDraft, MandateStatus, PendingFlowUserInput, PendingInputClassification, PendingInputStatus,
   StageDraftEntry, StageDraftHistoryEntry,
 } from "./types.ts";
@@ -33,16 +33,16 @@ export class MandateRevisionConflictError extends Error {
 }
 export interface UpsertMandateInput {
   id?: string; goal: string; userPrompt?: string; constraints?: string[]; acceptance?: string[];
-  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[];
+  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; checkAssertions?: CheckAssertionSpec[];
   status?: MandateStatus; sessionId?: string | null; flowId?: string | null;
 }
 export interface ReviseMandateInput {
   flowId?: string | null; mandateId?: string | null; sessionId?: string | null;
   goal?: string; userPrompt?: string; constraints?: string[]; nonGoals?: string[]; acceptance?: string[];
-  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[];
+  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; checkAssertions?: CheckAssertionSpec[];
   status?: MandateStatus; requestId?: string | null; baseRev?: number | null;
   sourceSessionId?: string | null; sourceMessageId?: string | null;
-  steer?: { steerId?: string; text: string; targetRole?: string | null } | null;
+  steer?: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string } | null;
   resolvePendingInputId?: string | null; allowCreate?: boolean;
 }
 export interface SaveMandateStageDraftInput {
@@ -55,7 +55,7 @@ export interface ReviseMandateResult {
   syncedFlowId?: string; steer?: FlowUserSteer;
 }
 export interface ResolvedMandateBinding { flowId: string | null; mandate: Mandate | null; flowExists: boolean; }
-const SCOPE_FIELDS = ["goal", "constraints", "acceptance", "expectedCoverage", "evidenceContracts"] as const;
+const SCOPE_FIELDS = ["goal", "constraints", "acceptance", "expectedCoverage", "evidenceContracts", "checkAssertions"] as const;
 
 export function needsSchemaMigration(db: Database): boolean {
   try {
@@ -64,78 +64,48 @@ export function needsSchemaMigration(db: Database): boolean {
     if ((verRow?.user_version ?? 0) < CURRENT_SCHEMA_VERSION) return true;
     if (!hasTable(db, "flow_board_events") || !hasTable(db, "mandate_revisions") || !hasTable(db, "flow_pending_inputs") || !hasTable(db, "flow_settlement_outbox")) return true;
     if (!hasCol(db, "flow_runs", "has_pending_verification") || !hasCol(db, "flow_runs", "settled_event_key") || !hasCol(db, "flow_runs", "reviser_session_ids") || !hasCol(db, "flow_runs", "cancelled_from_status")) return true;
-    if (hasTable(db, "mandates") && (!hasCol(db, "mandates", "expected_coverage") || !hasCol(db, "mandates", "evidence_contracts") || !hasCol(db, "mandates", "stage_draft") || !hasCol(db, "mandates", "user_prompt"))) return true;
-    if ((hasTable(db, "epistemic_items") && !hasCol(db, "epistemic_items", "mandate_rev")) || (hasTable(db, "jobs") && !hasCol(db, "jobs", "mandate_rev")) || (hasTable(db, "handoffs") && !hasCol(db, "handoffs", "node_id"))) return true;
+    if (hasTable(db, "mandates") && (!hasCol(db, "mandates", "expected_coverage") || !hasCol(db, "mandates", "evidence_contracts") || !hasCol(db, "mandates", "check_assertions") || !hasCol(db, "mandates", "stage_draft") || !hasCol(db, "mandates", "user_prompt"))) return true;
+    if ((hasTable(db, "epistemic_items") && !hasCol(db, "epistemic_items", "mandate_rev")) || (hasTable(db, "jobs") && !hasCol(db, "jobs", "mandate_rev")) || (hasTable(db, "handoffs") && !hasCol(db, "handoffs", "node_id")) || (hasTable(db, "flow_steers") && !hasCol(db, "flow_steers", "source"))) return true;
     return false;
   } catch { return true; }
 }
 
 export function resolveMandateFlowBindingQuery(
-  db: Database,
-  ref: { flowId?: string | null; mandateId?: string | null; sessionId?: string | null; allowSessionFallback?: boolean },
+  db: Database, ref: { flowId?: string | null; mandateId?: string | null; sessionId?: string | null; allowSessionFallback?: boolean },
 ): ResolvedMandateBinding {
-  const reqFlowId = ref.flowId?.trim() || null;
-  const reqMandateId = ref.mandateId?.trim() || null;
-  const flowRow = reqFlowId && hasTable(db, "flow_runs")
-    ? (db.query("SELECT flow_id, mandate_id FROM flow_runs WHERE flow_id = ?").get(reqFlowId) as { flow_id: string; mandate_id: string } | null)
-    : null;
+  const reqFlowId = ref.flowId?.trim() || null, reqMandateId = ref.mandateId?.trim() || null;
+  const flowRow = reqFlowId && hasTable(db, "flow_runs") ? (db.query("SELECT flow_id, mandate_id FROM flow_runs WHERE flow_id = ?").get(reqFlowId) as { flow_id: string; mandate_id: string } | null) : null;
   if (reqFlowId && !flowRow) throw new MandateBindingError(`Unknown flowId "${reqFlowId}".`);
-
-  const mandateRow = reqMandateId && hasTable(db, "mandates")
-    ? (db.query("SELECT * FROM mandates WHERE id = ?").get(reqMandateId) as MandateRow | null)
-    : null;
+  const mandateRow = reqMandateId && hasTable(db, "mandates") ? (db.query("SELECT * FROM mandates WHERE id = ?").get(reqMandateId) as MandateRow | null) : null;
   if (reqMandateId && !mandateRow) throw new MandateBindingError(`Unknown mandateId "${reqMandateId}".`);
-
   if (flowRow && mandateRow) {
-    if (flowRow.mandate_id !== mandateRow.id || (mandateRow.flow_id && mandateRow.flow_id !== flowRow.flow_id)) {
-      throw new MandateBindingError(
-        `Mismatched flowId "${flowRow.flow_id}" and mandateId "${mandateRow.id}" (flow belongs to mandate "${flowRow.mandate_id}").`,
-      );
-    }
+    if (flowRow.mandate_id !== mandateRow.id || (mandateRow.flow_id && mandateRow.flow_id !== flowRow.flow_id)) throw new MandateBindingError(`Mismatched flowId "${flowRow.flow_id}" and mandateId "${mandateRow.id}" (flow belongs to mandate "${flowRow.mandate_id}").`);
     return { flowId: flowRow.flow_id, mandate: toMandate(mandateRow), flowExists: true };
   }
   if (flowRow) {
-    const linked = hasTable(db, "mandates")
-      ? (db.query("SELECT * FROM mandates WHERE id = ?").get(flowRow.mandate_id) as MandateRow | null)
-      : null;
+    const linked = hasTable(db, "mandates") ? (db.query("SELECT * FROM mandates WHERE id = ?").get(flowRow.mandate_id) as MandateRow | null) : null;
     if (!linked) throw new MandateBindingError(`Flow "${flowRow.flow_id}" references missing mandate "${flowRow.mandate_id}".`);
     return { flowId: flowRow.flow_id, mandate: toMandate(linked), flowExists: true };
   }
   if (mandateRow) {
     const m = toMandate(mandateRow);
-    const linkedFlow = m.flowId && hasTable(db, "flow_runs")
-      ? (db.query("SELECT flow_id FROM flow_runs WHERE flow_id = ?").get(m.flowId) as { flow_id: string } | null)
-      : hasTable(db, "flow_runs")
-        ? (db.query("SELECT flow_id FROM flow_runs WHERE mandate_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1").get(m.id) as { flow_id: string } | null)
-        : null;
+    const linkedFlow = m.flowId && hasTable(db, "flow_runs") ? (db.query("SELECT flow_id FROM flow_runs WHERE flow_id = ?").get(m.flowId) as { flow_id: string } | null)
+      : hasTable(db, "flow_runs") ? (db.query("SELECT flow_id FROM flow_runs WHERE mandate_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1").get(m.id) as { flow_id: string } | null) : null;
     return { flowId: linkedFlow?.flow_id ?? null, mandate: m, flowExists: Boolean(linkedFlow) };
   }
   if (ref.allowSessionFallback === false || !hasTable(db, "mandates")) return { flowId: null, mandate: null, flowExists: false };
-  const sid = ref.sessionId?.trim() || null;
-  const scopedCols = hasCol(db, "mandates", "session_id") && hasCol(db, "mandates", "flow_id");
+  const sid = ref.sessionId?.trim() || null, scopedCols = hasCol(db, "mandates", "session_id") && hasCol(db, "mandates", "flow_id");
   const row = sid && scopedCols
     ? (db.query("SELECT * FROM mandates WHERE status = 'active' AND flow_id IS NULL AND (session_id = ? OR session_id IS NULL) ORDER BY CASE WHEN session_id = ? THEN 0 ELSE 1 END, updated_at DESC, rowid DESC LIMIT 1").get(sid, sid) as MandateRow | null)
-    : scopedCols
-      ? (db.query("SELECT * FROM mandates WHERE status = 'active' AND flow_id IS NULL ORDER BY updated_at DESC, rowid DESC LIMIT 1").get() as MandateRow | null)
-      : (db.query("SELECT * FROM mandates WHERE status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 1").get() as MandateRow | null);
+    : scopedCols ? (db.query("SELECT * FROM mandates WHERE status = 'active' AND flow_id IS NULL ORDER BY updated_at DESC, rowid DESC LIMIT 1").get() as MandateRow | null)
+    : (db.query("SELECT * FROM mandates WHERE status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 1").get() as MandateRow | null);
   return { flowId: null, mandate: row ? toMandate(row) : null, flowExists: false };
 }
 
-function insertRevisionRecordTx(
-  db: Database,
-  input: {
-    mandate: Mandate; requestId?: string | null; baseRev?: number | null;
-    sourceSessionId?: string | null; sourceMessageId?: string | null; changedFields: readonly string[]; ts: string;
-  },
-): void {
+function insertRevisionRecordTx(db: Database, input: { mandate: Mandate; requestId?: string | null; baseRev?: number | null; sourceSessionId?: string | null; sourceMessageId?: string | null; changedFields: readonly string[]; ts: string }): void {
   if (!hasTable(db, "mandate_revisions")) return;
-  db.query(
-    "INSERT INTO mandate_revisions (mandate_id, rev, request_id, base_rev, source_session_id, source_message_id, changed_fields, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-  ).run(
-    input.mandate.id, input.mandate.rev, input.requestId ?? null, input.baseRev ?? null,
-    input.sourceSessionId ?? null, input.sourceMessageId ?? null,
-    JSON.stringify(input.changedFields), JSON.stringify(input.mandate), input.ts,
-  );
+  db.query("INSERT INTO mandate_revisions (mandate_id, rev, request_id, base_rev, source_session_id, source_message_id, changed_fields, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run(input.mandate.id, input.mandate.rev, input.requestId ?? null, input.baseRev ?? null, input.sourceSessionId ?? null, input.sourceMessageId ?? null, JSON.stringify(input.changedFields), JSON.stringify(input.mandate), input.ts);
 }
 
 function syncFlowRunInTx(db: Database, flowId: string, nextGoal: string, reviserSessionId: string | null | undefined, ts: string): boolean {
@@ -176,9 +146,10 @@ export function runUpsertMandateTx(db: Database, input: UpsertMandateInput, ts: 
     }
     const covJson = input.expectedCoverage !== undefined ? JSON.stringify(input.expectedCoverage) : null;
     const conJson = input.evidenceContracts !== undefined ? JSON.stringify(input.evidenceContracts) : null;
+    const asrtJson = input.checkAssertions !== undefined ? JSON.stringify(input.checkAssertions) : null;
     const userPrompt = input.userPrompt?.trim() || null;
-    db.query("INSERT INTO mandates (id, rev, goal, user_prompt, constraints, acceptance, expected_coverage, evidence_contracts, status, session_id, flow_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(id, 1, input.goal, userPrompt, JSON.stringify(input.constraints ?? []), JSON.stringify(input.acceptance ?? []), covJson, conJson, status, sessionId, flowId, ts, ts);
+    db.query("INSERT INTO mandates (id, rev, goal, user_prompt, constraints, acceptance, expected_coverage, evidence_contracts, check_assertions, status, session_id, flow_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(id, 1, input.goal, userPrompt, JSON.stringify(input.constraints ?? []), JSON.stringify(input.acceptance ?? []), covJson, conJson, asrtJson, status, sessionId, flowId, ts, ts);
     const created = toMandate(db.query("SELECT * FROM mandates WHERE id = ?").get(id) as MandateRow);
     insertRevisionRecordTx(db, { mandate: created, sourceSessionId: sessionId, changedFields: [...SCOPE_FIELDS], ts });
     return created;
@@ -188,6 +159,7 @@ export function runUpsertMandateTx(db: Database, input: UpsertMandateInput, ts: 
   const acceptance = input.acceptance !== undefined ? input.acceptance : existing.acceptance;
   const expectedCoverage = input.expectedCoverage !== undefined ? input.expectedCoverage : existing.expectedCoverage;
   const evidenceContracts = input.evidenceContracts !== undefined ? input.evidenceContracts : existing.evidenceContracts;
+  const checkAssertions = input.checkAssertions !== undefined ? input.checkAssertions : existing.checkAssertions;
   const userPrompt = input.userPrompt !== undefined ? (input.userPrompt.trim() || null) : (existingRow.user_prompt ?? null);
   const status = input.status ?? existing.status;
   const sessionId = input.sessionId === undefined ? (existingRow.session_id ?? null) : input.sessionId;
@@ -198,9 +170,10 @@ export function runUpsertMandateTx(db: Database, input: UpsertMandateInput, ts: 
   if (JSON.stringify(acceptance) !== JSON.stringify(existing.acceptance)) changedFields.push("acceptance");
   if (JSON.stringify(expectedCoverage ?? null) !== JSON.stringify(existing.expectedCoverage ?? null)) changedFields.push("expectedCoverage");
   if (JSON.stringify(evidenceContracts ?? null) !== JSON.stringify(existing.evidenceContracts ?? null)) changedFields.push("evidenceContracts");
+  if (JSON.stringify(checkAssertions ?? null) !== JSON.stringify(existing.checkAssertions ?? null)) changedFields.push("checkAssertions");
   const rev = changedFields.length > 0 ? existing.rev + 1 : existing.rev;
-  db.query("UPDATE mandates SET rev = ?, goal = ?, user_prompt = ?, constraints = ?, acceptance = ?, expected_coverage = ?, evidence_contracts = ?, status = ?, session_id = ?, flow_id = ?, updated_at = ? WHERE id = ?")
-    .run(rev, input.goal, userPrompt, JSON.stringify(constraints), JSON.stringify(acceptance), expectedCoverage !== undefined ? JSON.stringify(expectedCoverage) : null, evidenceContracts !== undefined ? JSON.stringify(evidenceContracts) : null, status, sessionId, flowId, ts, existing.id);
+  db.query("UPDATE mandates SET rev = ?, goal = ?, user_prompt = ?, constraints = ?, acceptance = ?, expected_coverage = ?, evidence_contracts = ?, check_assertions = ?, status = ?, session_id = ?, flow_id = ?, updated_at = ? WHERE id = ?")
+    .run(rev, input.goal, userPrompt, JSON.stringify(constraints), JSON.stringify(acceptance), expectedCoverage !== undefined ? JSON.stringify(expectedCoverage) : null, evidenceContracts !== undefined ? JSON.stringify(evidenceContracts) : null, checkAssertions !== undefined ? JSON.stringify(checkAssertions) : null, status, sessionId, flowId, ts, existing.id);
   const updated = toMandate(db.query("SELECT * FROM mandates WHERE id = ?").get(existing.id) as MandateRow);
   if (changedFields.length > 0) insertRevisionRecordTx(db, { mandate: updated, sourceSessionId: sessionId, changedFields, ts });
   return updated;
@@ -223,34 +196,20 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
     const mergedConstraints = [...new Set([...(input.constraints ?? []), ...nonGoalConstraints])];
     const created = runUpsertMandateTx(db, {
       goal: input.goal.trim(), constraints: mergedConstraints, acceptance: input.acceptance ?? [],
-      ...(input.expectedCoverage !== undefined ? { expectedCoverage: input.expectedCoverage } : {}),
-      ...(input.evidenceContracts !== undefined ? { evidenceContracts: input.evidenceContracts } : {}),
-      ...(input.status ? { status: input.status } : {}),
-      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.expectedCoverage !== undefined ? { expectedCoverage: input.expectedCoverage } : {}), ...(input.evidenceContracts !== undefined ? { evidenceContracts: input.evidenceContracts } : {}),
+      ...(input.checkAssertions !== undefined ? { checkAssertions: input.checkAssertions } : {}), ...(input.status ? { status: input.status } : {}), ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     }, ts, newId);
     const reqId = input.requestId?.trim() || input.sourceMessageId?.trim() || null;
-    if (reqId) {
-      db.query("UPDATE mandate_revisions SET request_id = ?, source_message_id = ? WHERE mandate_id = ? AND rev = 1")
-        .run(reqId, input.sourceMessageId ?? null, created.id);
-    }
+    if (reqId) db.query("UPDATE mandate_revisions SET request_id = ?, source_message_id = ? WHERE mandate_id = ? AND rev = 1").run(reqId, input.sourceMessageId ?? null, created.id);
     return { mandate: created, changed: true, changedFields: [...SCOPE_FIELDS], deduped: false, appliedRev: created.rev, currentRev: created.rev, superseded: false };
   }
 
   const reqId = input.requestId?.trim() || input.sourceMessageId?.trim() || null;
   if (reqId && hasTable(db, "mandate_revisions")) {
-    const prev = db.query("SELECT rev FROM mandate_revisions WHERE mandate_id = ? AND request_id = ? LIMIT 1")
-      .get(existing.id, reqId) as { rev: number } | null;
+    const prev = db.query("SELECT rev FROM mandate_revisions WHERE mandate_id = ? AND request_id = ? LIMIT 1").get(existing.id, reqId) as { rev: number } | null;
     if (prev) {
-      let existingSteer: FlowUserSteer | undefined;
-      if (targetFlowId && input.steer) {
-        existingSteer = runAppendFlowSteerTx(db, targetFlowId, { ...input.steer, steerId: input.steer.steerId ?? `steer-req-${reqId}` }, ts);
-      }
-      return {
-        mandate: existing, changed: false, changedFields: [], deduped: true,
-        appliedRev: prev.rev, currentRev: existing.rev, superseded: existing.rev > prev.rev,
-        ...(targetFlowId ? { syncedFlowId: targetFlowId } : {}),
-        ...(existingSteer ? { steer: existingSteer } : {}),
-      };
+      const existingSteer = targetFlowId && input.steer ? runAppendFlowSteerTx(db, targetFlowId, { ...input.steer, steerId: input.steer.steerId ?? `steer-req-${reqId}` }, ts) : undefined;
+      return { mandate: existing, changed: false, changedFields: [], deduped: true, appliedRev: prev.rev, currentRev: existing.rev, superseded: existing.rev > prev.rev, ...(targetFlowId ? { syncedFlowId: targetFlowId } : {}), ...(existingSteer ? { steer: existingSteer } : {}) };
     }
   }
 
@@ -273,6 +232,7 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
   }
   const nextCoverage = input.expectedCoverage !== undefined ? input.expectedCoverage : existing.expectedCoverage;
   const nextContracts = input.evidenceContracts !== undefined ? input.evidenceContracts : existing.evidenceContracts;
+  const nextAssertions = input.checkAssertions !== undefined ? input.checkAssertions : existing.checkAssertions;
   const nextStatus = input.status ?? existing.status;
 
   const changedFields: string[] = [];
@@ -281,118 +241,60 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
   if (JSON.stringify(nextAcceptance) !== JSON.stringify(existing.acceptance)) changedFields.push("acceptance");
   if (JSON.stringify(nextCoverage ?? null) !== JSON.stringify(existing.expectedCoverage ?? null)) changedFields.push("expectedCoverage");
   if (JSON.stringify(nextContracts ?? null) !== JSON.stringify(existing.evidenceContracts ?? null)) changedFields.push("evidenceContracts");
+  if (JSON.stringify(nextAssertions ?? null) !== JSON.stringify(existing.checkAssertions ?? null)) changedFields.push("checkAssertions");
   if (nextStatus !== existing.status) changedFields.push("status");
 
   if (input.baseRev != null && input.baseRev < existing.rev && changedFields.length > 0) {
-    const rows = hasTable(db, "mandate_revisions")
-      ? (db.query("SELECT changed_fields FROM mandate_revisions WHERE mandate_id = ? AND rev > ?").all(existing.id, input.baseRev) as Array<{ changed_fields: string }>)
-      : [];
-    const intervening = new Set<string>(
-      rows.length > 0 ? rows.flatMap((r) => safeParseArray<string>(r.changed_fields)) : [...SCOPE_FIELDS],
-    );
+    const rows = hasTable(db, "mandate_revisions") ? (db.query("SELECT changed_fields FROM mandate_revisions WHERE mandate_id = ? AND rev > ?").all(existing.id, input.baseRev) as Array<{ changed_fields: string }>) : [];
+    const intervening = new Set<string>(rows.length > 0 ? rows.flatMap((r) => safeParseArray<string>(r.changed_fields)) : [...SCOPE_FIELDS]);
     const conflicts = changedFields.filter((f) => intervening.has(f));
-    if (conflicts.length > 0) {
-      throw new MandateRevisionConflictError({
-        mandateId: existing.id, baseRev: input.baseRev, currentRev: existing.rev, conflictingFields: conflicts, currentMandate: existing,
-      });
-    }
+    if (conflicts.length > 0) throw new MandateRevisionConflictError({ mandateId: existing.id, baseRev: input.baseRev, currentRev: existing.rev, conflictingFields: conflicts, currentMandate: existing });
   }
 
-  const scopeChanged = changedFields.some((f) => f !== "status");
-  const nextRev = scopeChanged ? existing.rev + 1 : existing.rev;
+  const scopeChanged = changedFields.some((f) => f !== "status"), nextRev = scopeChanged ? existing.rev + 1 : existing.rev;
   if (changedFields.length > 0) {
     const clearDraft = scopeChanged && hasCol(db, "mandates", "stage_draft");
-    db.query(`UPDATE mandates SET rev = ?, goal = ?, constraints = ?, acceptance = ?, expected_coverage = ?, evidence_contracts = ?, ${clearDraft ? "stage_draft = NULL, " : ""}status = ?, updated_at = ? WHERE id = ?`)
-      .run(
-        nextRev, nextGoal, JSON.stringify(nextConstraints), JSON.stringify(nextAcceptance),
-        nextCoverage !== undefined ? JSON.stringify(nextCoverage) : null,
-        nextContracts !== undefined ? JSON.stringify(nextContracts) : null,
-        nextStatus, ts, existing.id,
-      );
+    db.query(`UPDATE mandates SET rev = ?, goal = ?, constraints = ?, acceptance = ?, expected_coverage = ?, evidence_contracts = ?, check_assertions = ?, ${clearDraft ? "stage_draft = NULL, " : ""}status = ?, updated_at = ? WHERE id = ?`)
+      .run(nextRev, nextGoal, JSON.stringify(nextConstraints), JSON.stringify(nextAcceptance), nextCoverage !== undefined ? JSON.stringify(nextCoverage) : null, nextContracts !== undefined ? JSON.stringify(nextContracts) : null, nextAssertions !== undefined ? JSON.stringify(nextAssertions) : null, nextStatus, ts, existing.id);
     existing = toMandate(db.query("SELECT * FROM mandates WHERE id = ?").get(existing.id) as MandateRow);
   }
-  if (scopeChanged || reqId) {
-    insertRevisionRecordTx(db, {
-      mandate: existing, requestId: reqId, baseRev: input.baseRev ?? null,
-      sourceSessionId: input.sourceSessionId ?? input.sessionId ?? null,
-      sourceMessageId: input.sourceMessageId ?? null, changedFields, ts,
-    });
-  }
+  if (scopeChanged || reqId) insertRevisionRecordTx(db, { mandate: existing, requestId: reqId, baseRev: input.baseRev ?? null, sourceSessionId: input.sourceSessionId ?? input.sessionId ?? null, sourceMessageId: input.sourceMessageId ?? null, changedFields, ts });
 
-  let syncedFlowId: string | undefined;
-  let steer: FlowUserSteer | undefined;
+  let syncedFlowId: string | undefined, steer: FlowUserSteer | undefined;
   if (targetFlowId) {
-    if (syncFlowRunInTx(db, targetFlowId, existing.goal, input.sourceSessionId ?? input.sessionId ?? null, ts)) {
-      syncedFlowId = targetFlowId;
-    }
-    if (input.steer) {
-      steer = runAppendFlowSteerTx(db, targetFlowId, {
-        ...input.steer, ...(reqId && !input.steer.steerId ? { steerId: `steer-req-${reqId}` } : {}),
-      }, ts);
-    }
+    if (syncFlowRunInTx(db, targetFlowId, existing.goal, input.sourceSessionId ?? input.sessionId ?? null, ts)) syncedFlowId = targetFlowId;
+    if (input.steer) steer = runAppendFlowSteerTx(db, targetFlowId, { ...input.steer, ...(reqId && !input.steer.steerId ? { steerId: `steer-req-${reqId}` } : {}) }, ts);
     if (hasTable(db, "flow_pending_inputs")) {
-      const resolveId = input.resolvePendingInputId?.trim() || input.sourceMessageId?.trim() || reqId;
-      const res = resolveId
-        ? db.query("UPDATE flow_pending_inputs SET status = 'resolved', classification = 'revision', resolved_at = ? WHERE flow_id = ? AND input_id = ? AND status = 'pending'").run(ts, targetFlowId, resolveId)
-        : null;
+      const resolveId = input.resolvePendingInputId?.trim() || input.sourceMessageId?.trim() || reqId, srcSid = input.sourceSessionId?.trim() || input.sessionId?.trim();
+      const res = resolveId ? db.query("UPDATE flow_pending_inputs SET status = 'resolved', classification = 'revision', resolved_at = ? WHERE flow_id = ? AND input_id = ? AND status = 'pending'").run(ts, targetFlowId, resolveId) : null;
       if ((scopeChanged || input.steer) && (!res || res.changes === 0)) {
-        db.query("UPDATE flow_pending_inputs SET status = 'resolved', classification = 'revision', resolved_at = ? WHERE flow_id = ? AND status = 'pending'")
-          .run(ts, targetFlowId);
+        const bySid = srcSid ? db.query("UPDATE flow_pending_inputs SET status = 'resolved', classification = 'revision', resolved_at = ? WHERE flow_id = ? AND session_id = ? AND status = 'pending'").run(ts, targetFlowId, srcSid) : null;
+        if (!bySid || bySid.changes === 0) db.query("UPDATE flow_pending_inputs SET status = 'resolved', classification = 'revision', resolved_at = ? WHERE flow_id = ? AND status = 'pending'").run(ts, targetFlowId);
       }
     }
   }
-  return {
-    mandate: existing, changed: changedFields.length > 0, changedFields, deduped: false,
-    appliedRev: existing.rev, currentRev: existing.rev, superseded: false,
-    ...(syncedFlowId ? { syncedFlowId } : {}), ...(steer ? { steer } : {}),
-  };
+  return { mandate: existing, changed: changedFields.length > 0, changedFields, deduped: false, appliedRev: existing.rev, currentRev: existing.rev, superseded: false, ...(syncedFlowId ? { syncedFlowId } : {}), ...(steer ? { steer } : {}) };
 }
 
-export function runSaveMandateStageDraftTx(
-  db: Database, input: SaveMandateStageDraftInput, ts: string,
-): { mandate: Mandate; draft: MandateStageDraft } {
+export function runSaveMandateStageDraftTx(db: Database, input: SaveMandateStageDraftInput, ts: string): { mandate: Mandate; draft: MandateStageDraft } {
   const row = hasTable(db, "mandates") ? (db.query("SELECT * FROM mandates WHERE id = ?").get(input.mandateId) as MandateRow | null) : null;
   if (!row) throw new MandateBindingError(`Unknown mandateId "${input.mandateId}".`);
   const existing = toMandate(row);
-  if (existing.rev !== input.baseRev) {
-    throw new MandateRevisionConflictError({
-      mandateId: existing.id, baseRev: input.baseRev, currentRev: existing.rev,
-      conflictingFields: ["goal", "acceptance", "constraints"], currentMandate: existing,
-    });
-  }
+  if (existing.rev !== input.baseRev) throw new MandateRevisionConflictError({ mandateId: existing.id, baseRev: input.baseRev, currentRev: existing.rev, conflictingFields: ["goal", "acceptance", "constraints"], currentMandate: existing });
   const prev = existing.stageDraft?.baseRev === existing.rev ? existing.stageDraft : null;
-  if (input.expectedDraftRev !== undefined && (prev?.draftRev ?? 0) !== input.expectedDraftRev) {
-    throw new MandateRevisionConflictError({
-      mandateId: existing.id, baseRev: input.baseRev, currentRev: existing.rev,
-      conflictingFields: ["stageDraft"], currentMandate: existing,
-    });
-  }
-  const entryKey = input.nodeId?.trim() || input.authorRole.trim() || "stage";
-  const entries: Record<string, StageDraftEntry> = { ...(prev?.entries ?? {}) };
+  if (input.expectedDraftRev !== undefined && (prev?.draftRev ?? 0) !== input.expectedDraftRev) throw new MandateRevisionConflictError({ mandateId: existing.id, baseRev: input.baseRev, currentRev: existing.rev, conflictingFields: ["stageDraft"], currentMandate: existing });
+  const entryKey = input.nodeId?.trim() || input.authorRole.trim() || "stage", entries: Record<string, StageDraftEntry> = { ...(prev?.entries ?? {}) };
   const prevEntry = entries[entryKey], reason = input.reason?.trim() || undefined;
   const nextAcc = input.acceptance !== undefined ? [...new Set(input.acceptance)] : [...(prevEntry?.acceptance ?? [])];
   const nextCon = input.constraints !== undefined ? [...new Set(input.constraints)] : [...(prevEntry?.constraints ?? [])];
   const droppedAcceptance = (prevEntry?.acceptance ?? []).filter((a) => !nextAcc.includes(a));
-  entries[entryKey] = {
-    acceptance: nextAcc, constraints: nextCon, authorRole: input.authorRole,
-    ...(input.nodeId?.trim() ? { nodeId: input.nodeId.trim() } : {}), ...(reason ? { reason } : {}), updatedAt: ts,
-  };
+  entries[entryKey] = { acceptance: nextAcc, constraints: nextCon, authorRole: input.authorRole, ...(input.nodeId?.trim() ? { nodeId: input.nodeId.trim() } : {}), ...(reason ? { reason } : {}), updatedAt: ts };
   const nextDraftRev = (prev?.draftRev ?? 0) + 1, allEntries = Object.values(entries);
-  const histItem: StageDraftHistoryEntry = {
-    draftRev: nextDraftRev, authorRole: input.authorRole, ...(input.nodeId?.trim() ? { nodeId: input.nodeId.trim() } : {}),
-    acceptance: nextAcc, constraints: nextCon, ...(reason ? { reason } : {}),
-    ...(droppedAcceptance.length > 0 ? { droppedAcceptance } : {}), updatedAt: ts,
-  };
+  const histItem: StageDraftHistoryEntry = { draftRev: nextDraftRev, authorRole: input.authorRole, ...(input.nodeId?.trim() ? { nodeId: input.nodeId.trim() } : {}), acceptance: nextAcc, constraints: nextCon, ...(reason ? { reason } : {}), ...(droppedAcceptance.length > 0 ? { droppedAcceptance } : {}), updatedAt: ts };
   const history = [...(prev?.history ?? []), histItem].slice(-20);
-  const draft: MandateStageDraft = {
-    acceptance: [...new Set(allEntries.flatMap((e) => e.acceptance))],
-    constraints: [...new Set(allEntries.flatMap((e) => e.constraints))],
-    authorRole: input.authorRole, baseRev: existing.rev, draftRev: nextDraftRev,
-    ...(reason ? { reason } : {}), updatedAt: ts, entries, history,
-  };
+  const draft: MandateStageDraft = { acceptance: [...new Set(allEntries.flatMap((e) => e.acceptance))], constraints: [...new Set(allEntries.flatMap((e) => e.constraints))], authorRole: input.authorRole, baseRev: existing.rev, draftRev: nextDraftRev, ...(reason ? { reason } : {}), updatedAt: ts, entries, history };
   db.query("UPDATE mandates SET stage_draft = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(draft), ts, existing.id);
-  const updated = toMandate(db.query("SELECT * FROM mandates WHERE id = ?").get(existing.id) as MandateRow);
-  return { mandate: updated, draft };
+  return { mandate: toMandate(db.query("SELECT * FROM mandates WHERE id = ?").get(existing.id) as MandateRow), draft };
 }
 
 export function listMandateRevisionsQuery(db: Database, mandateId: string): MandateRevisionRecord[] {
@@ -418,7 +320,7 @@ export function recordPendingFlowInputTx(db: Database, input: { inputId: string;
   const row = db.query("SELECT * FROM flow_pending_inputs WHERE input_id = ?").get(input.inputId) as Record<string, unknown> | null;
   return row ? toPendingFlowInput(row) : null;
 }
-export function resolvePendingFlowInputTx(db: Database, flowId: string, opts: { inputId?: string; classification?: PendingInputClassification; status?: PendingInputStatus }, ts: string): number {
+export function resolvePendingFlowInputTx(db: Database, flowId: string, opts: { inputId?: string; sessionId?: string; classification?: PendingInputClassification; status?: PendingInputStatus }, ts: string): number {
   if (!hasTable(db, "flow_pending_inputs")) return 0;
   const nextStatus = opts.status ?? "resolved", nextCls = opts.classification;
   if (opts.inputId) {
@@ -426,13 +328,20 @@ export function resolvePendingFlowInputTx(db: Database, flowId: string, opts: { 
       ? db.query("UPDATE flow_pending_inputs SET status = ?, classification = ?, resolved_at = ? WHERE flow_id = ? AND input_id = ? AND status = 'pending'").run(nextStatus, nextCls, ts, flowId, opts.inputId).changes
       : db.query("UPDATE flow_pending_inputs SET status = ?, resolved_at = ? WHERE flow_id = ? AND input_id = ? AND status = 'pending'").run(nextStatus, ts, flowId, opts.inputId).changes;
   }
+  if (opts.sessionId) {
+    return nextCls
+      ? db.query("UPDATE flow_pending_inputs SET status = ?, classification = ?, resolved_at = ? WHERE flow_id = ? AND session_id = ? AND status = 'pending'").run(nextStatus, nextCls, ts, flowId, opts.sessionId).changes
+      : db.query("UPDATE flow_pending_inputs SET status = ?, resolved_at = ? WHERE flow_id = ? AND session_id = ? AND status = 'pending'").run(nextStatus, ts, flowId, opts.sessionId).changes;
+  }
   return nextCls
     ? db.query("UPDATE flow_pending_inputs SET status = ?, classification = ?, resolved_at = ? WHERE flow_id = ? AND status = 'pending'").run(nextStatus, nextCls, ts, flowId).changes
     : db.query("UPDATE flow_pending_inputs SET status = ?, resolved_at = ? WHERE flow_id = ? AND status = 'pending'").run(nextStatus, ts, flowId).changes;
 }
-export function listOpenPendingFlowInputsQuery(db: Database, flowId: string, maxAgeMs = 15_000): PendingFlowUserInput[] {
+export function listOpenPendingFlowInputsQuery(db: Database, flowId: string, maxAgeMs?: number): PendingFlowUserInput[] {
   if (!hasTable(db, "flow_pending_inputs")) return [];
-  const rows = db.query("SELECT * FROM flow_pending_inputs WHERE flow_id = ? AND status = 'pending' AND created_at >= ? ORDER BY created_at ASC").all(flowId, new Date(Date.now() - maxAgeMs).toISOString()) as Array<Record<string, unknown>>;
+  const rows = typeof maxAgeMs === "number" && Number.isFinite(maxAgeMs)
+    ? (db.query("SELECT * FROM flow_pending_inputs WHERE flow_id = ? AND status = 'pending' AND created_at >= ? ORDER BY created_at ASC").all(flowId, new Date(Date.now() - maxAgeMs).toISOString()) as Array<Record<string, unknown>>)
+    : (db.query("SELECT * FROM flow_pending_inputs WHERE flow_id = ? AND status = 'pending' ORDER BY created_at ASC").all(flowId) as Array<Record<string, unknown>>);
   return rows.map(toPendingFlowInput);
 }
 const toPendingFlowInput = (r: Record<string, unknown>): PendingFlowUserInput => ({

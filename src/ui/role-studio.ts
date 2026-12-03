@@ -10,7 +10,7 @@ import { computeScrollWindow, padLeftCell as padCell, parseOverlayKey } from "./
 export { parseOverlayKey };
 
 export interface RoleStudioDeps {
-  cwd: string; globalRolesDir: string; builtinRolesDir?: string; pi: any; ctx: any;
+  cwd: string; globalRolesDir: string; builtinRolesDir?: string; pi: any; ctx: any; isProjectTrusted?: boolean;
   getRoles: () => Map<string, RoleSpec>; refreshRoles: () => Map<string, RoleSpec>; getSettings?: () => EnhanceSettings;
   getActiveRoleId: () => string | null; activateRole: (roleId: string | null) => Promise<void>; syncActiveRole?: () => Promise<void>;
 }
@@ -18,28 +18,26 @@ export interface RoleStudioDeps {
 const PINNED_MODELS = ["inherit", "@vision", "@advisor", "@default", "@smol", "@slow", "@plan", "@task"];
 const FALLBACK_TOOLS = ["read", "grep", "glob", "find", "ls", "lsp", "edit", "write", "apply_patch", "bash", "task", "wait"];
 const PRESET_CHOICES = ["writable (允许修改工作区文件)", "readonly (纯只读验证，受保护路径 **)"];
-const roleGroupBadge = (role: RoleSpec): string => (canRoleDispatch(role) ? "[总控入口]" : "[后台专员]");
+export const roleGroupBadge = (role: RoleSpec, builtinDir?: string): string =>
+  canRoleDispatch(role) ? "[总控入口]" : (role.pack ? `[特化:${role.pack}]` : (role.source === "builtin" || hasBuiltinRole(role.id, builtinDir) ? "[通用默认]" : "[自定义]"));
 const targetDirFor = (deps: RoleStudioDeps, scope: "global" | "project"): string => scope === "project" ? path.join(deps.cwd, ".omp", "roles") : deps.globalRolesDir;
+const hasGlobalRoleOverride = (roleId: string, globalRolesDir: string): boolean =>
+  existsSync(path.join(globalRolesDir, `${roleId}.yaml`)) || existsSync(path.join(globalRolesDir, `${roleId}.yml`));
+const isDefaultReadonlyToolList = (tools?: readonly string[]): boolean =>
+  Boolean(tools && tools.length === DEFAULT_READONLY_TOOLS.length && DEFAULT_READONLY_TOOLS.every((t) => tools.includes(t)));
+const warnUntrustedProjectSave = (deps: RoleStudioDeps, scope: "global" | "project", roleId: string): void => {
+  if (scope === "project" && deps.isProjectTrusted === false) {
+    deps.ctx?.ui?.notify?.(`已写入项目目录 .omp/roles/${roleId}.yaml，但当前目录尚未信任，暂不生效；请先执行 /coord trust ${deps.cwd}。`, "warning");
+  }
+};
 
-function stripRoleDraft(role: RoleSpec): Omit<RoleSpec, "source" | "filePath" | "contentSha256"> {
+export function stripRoleDraft(role: RoleSpec): Omit<RoleSpec, "source" | "filePath" | "contentSha256"> {
   const p = role.permissions, e = role.exit;
   return {
-    id: role.id, name: role.name, description: role.description,
-    ...(role.model !== undefined ? { model: role.model } : {}), ...(role.thinking !== undefined ? { thinking: role.thinking } : {}),
-    ...(role.internal !== undefined ? { internal: role.internal } : {}), stance: role.stance, method: [...role.method],
-    permissions: {
-      ...(p.capabilities ? { capabilities: [...p.capabilities] } : {}), ...(p.tools ? { tools: [...p.tools] } : {}),
-      ...(p.denyTools ? { denyTools: [...p.denyTools] } : {}), ...(p.writable ? { writable: [...p.writable] } : {}),
-      ...(p.protected ? { protected: [...p.protected] } : {}), ...(p.dispatch !== undefined ? { dispatch: p.dispatch } : {}),
-      ...(p.mcp !== undefined ? { mcp: p.mcp } : {}),
-    },
-    exit: {
-      requireToolEvidence: e.requireToolEvidence, ...(e.requiredTools ? { requiredTools: [...e.requiredTools] } : {}),
-      ...(e.requiredArtifacts ? { requiredArtifacts: [...e.requiredArtifacts] } : {}),
-      ...(e.requireTestExecution !== undefined ? { requireTestExecution: e.requireTestExecution } : {}),
-      ...(e.requireAlgoDeliverables !== undefined ? { requireAlgoDeliverables: e.requireAlgoDeliverables } : {}),
-      criteria: [...e.criteria],
-    },
+    id: role.id, name: role.name, description: role.description, ...(role.pack !== undefined ? { pack: role.pack } : {}), ...(role.tier !== undefined ? { tier: role.tier } : {}),
+    ...(role.model !== undefined ? { model: role.model } : {}), ...(role.thinking !== undefined ? { thinking: role.thinking } : {}), ...(role.internal !== undefined ? { internal: role.internal } : {}), stance: role.stance, method: [...role.method],
+    permissions: { ...(p.capabilities ? { capabilities: [...p.capabilities] } : {}), ...(p.tools ? { tools: [...p.tools] } : {}), ...(p.denyTools ? { denyTools: [...p.denyTools] } : {}), ...(p.writable ? { writable: [...p.writable] } : {}), ...(p.protected ? { protected: [...p.protected] } : {}), ...(p.dispatch !== undefined ? { dispatch: p.dispatch } : {}), ...(p.mcp !== undefined ? { mcp: p.mcp } : {}) },
+    exit: { requireToolEvidence: e.requireToolEvidence, ...(e.requiredTools ? { requiredTools: [...e.requiredTools] } : {}), ...(e.requiredArtifacts ? { requiredArtifacts: [...e.requiredArtifacts] } : {}), ...(e.requiredChecks ? { requiredChecks: [...e.requiredChecks] } : {}), ...(e.expectedCoverage ? { expectedCoverage: structuredClone(e.expectedCoverage) } : {}), ...(e.evidenceContracts ? { evidenceContracts: structuredClone(e.evidenceContracts) } : {}), ...(e.checkAssertions ? { checkAssertions: structuredClone(e.checkAssertions) } : {}), ...(e.requireTestExecution !== undefined ? { requireTestExecution: e.requireTestExecution } : {}), ...(e.requireCommandVerification !== undefined ? { requireCommandVerification: e.requireCommandVerification } : {}), ...(e.requireAlgoDeliverables !== undefined ? { requireAlgoDeliverables: e.requireAlgoDeliverables } : {}), criteria: [...e.criteria] },
     ...(role.workflow ? { workflow: structuredClone(role.workflow) } : {}),
   };
 }
@@ -153,6 +151,7 @@ export async function openCreateRoleWizard(deps: RoleStudioDeps, defaultScope: "
       globalRolesDir: deps.globalRolesDir, readOnly: modeChoice.startsWith("readonly"), model: pickedModel === "inherit" ? undefined : pickedModel,
     });
     deps.refreshRoles(); ui.notify?.(`已创建专员角色 "${created.role.id}" [${created.source}]`, "info");
+    warnUntrustedProjectSave(deps, scope, created.role.id);
     return created.role.id;
   } catch (err) { ui.notify?.(err instanceof Error ? err.message : String(err), "warning"); return null; }
 }
@@ -168,6 +167,7 @@ export async function openCloneRoleWizard(sourceRole: RoleSpec, deps: RoleStudio
   try {
     const cloned = cloneRoleSpec({ sourceRole, newId, description: String(rawDesc).trim(), targetDir: targetDirFor(deps, scope), globalRolesDir: deps.globalRolesDir });
     deps.refreshRoles(); ui.notify?.(`已拷贝 "${sourceRole.id}" → "${cloned.role.id}" [${cloned.source}]`, "info");
+    warnUntrustedProjectSave(deps, scope, cloned.role.id);
     return cloned.role.id;
   } catch (err) { ui.notify?.(err instanceof Error ? err.message : String(err), "warning"); return null; }
 }
@@ -194,102 +194,78 @@ async function confirmAndDeleteRole(roleId: string, deps: RoleStudioDeps): Promi
   return true;
 }
 
-async function openAdvancedRoleSettings(
-  roleId: string, deps: RoleStudioDeps, persist: (role: RoleSpec, fn: (draft: ReturnType<typeof stripRoleDraft>) => void) => void,
-): Promise<void> {
+async function openAdvancedRoleSettings(roleId: string, deps: RoleStudioDeps, persist: (role: RoleSpec, fn: (draft: ReturnType<typeof stripRoleDraft>) => void) => void): Promise<void> {
   const ui = deps.ctx?.ui;
   while (true) {
     const role = deps.refreshRoles().get(roleId);
     if (!role) return;
-    const toolSummary = role.permissions.tools ? `[${role.permissions.tools.join(", ") || "none"}]`
-      : (role.permissions.capabilities ? `能力组 [${role.permissions.capabilities.join(", ") || "none"}]` : "不限制");
-    const advItems = [
+    const toolSummary = role.permissions.tools ? `[${role.permissions.tools.join(", ") || "none"}]` : (role.permissions.capabilities ? `能力组 [${role.permissions.capabilities.join(", ") || "none"}]` : "不限制");
+    const choice: string | undefined = await ui.select(`高级路径与工具设置 · ${role.id}`, [
       `可用工具列表: ${toolSummary}`,
       `可写路径 Globs: ${role.permissions.writable ? `[${role.permissions.writable.join(", ") || "readonly"}]` : "*"}`,
       `受保护路径 Globs: ${role.permissions.protected?.length ? `[${role.permissions.protected.join(", ")}]` : "none"}`,
       `要求工具执行证据: ${role.exit.requireToolEvidence ? "开启" : "关闭"}`, "返回",
-    ];
-    const choice: string | undefined = await ui.select(`高级路径与工具设置 · ${role.id}`, advItems, { outline: true });
+    ], { outline: true });
     if (!choice || choice === "返回") return;
     if (choice.startsWith("可用工具列表:")) {
       const tools = await pickRoleTools(role, deps);
-      if (tools !== null) {
-        persist(role, (d) => { delete d.permissions.capabilities; if (tools === undefined) delete d.permissions.tools; else d.permissions.tools = tools; });
-        if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
-      }
+      if (tools !== null) { persist(role, (d) => { delete d.permissions.capabilities; if (tools === undefined) delete d.permissions.tools; else d.permissions.tools = tools; }); if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id); }
     } else if (choice.startsWith("可写路径 Globs:")) {
-      const cur = role.permissions.writable === undefined ? "*" : (role.permissions.writable.join(", ") || "none");
-      const raw = await ui.input("可写路径 Globs ('*' = 全部可写, 'none' = 纯只读, 或逗号分隔)", cur);
-      if (raw !== undefined) {
-        const parsed = parseWritableGlobInput(String(raw));
-        persist(role, (d) => { if (parsed === undefined) delete d.permissions.writable; else d.permissions.writable = parsed; });
-      }
+      const raw = await ui.input("可写路径 Globs ('*' = 全部可写, 'none' = 纯只读, 或逗号分隔)", role.permissions.writable === undefined ? "*" : (role.permissions.writable.join(", ") || "none"));
+      if (raw !== undefined) { const parsed = parseWritableGlobInput(String(raw)); persist(role, (d) => { if (parsed === undefined) delete d.permissions.writable; else d.permissions.writable = parsed; }); }
     } else if (choice.startsWith("受保护路径 Globs:")) {
       const raw = await ui.input("受保护路径 Globs ('*' = 全部保护, 'none' = 无保护, 或逗号分隔)", role.permissions.protected?.join(", ") || "none");
-      if (raw !== undefined) {
-        const parsed = parseProtectedGlobInput(String(raw));
-        persist(role, (d) => { if (!parsed?.length) delete d.permissions.protected; else d.permissions.protected = parsed; });
-      }
-    } else if (choice.startsWith("要求工具执行证据:")) {
-      persist(role, (d) => { d.exit.requireToolEvidence = !role.exit.requireToolEvidence; });
-    }
+      if (raw !== undefined) { const parsed = parseProtectedGlobInput(String(raw)); persist(role, (d) => { if (!parsed?.length) delete d.permissions.protected; else d.permissions.protected = parsed; }); }
+    } else if (choice.startsWith("要求工具执行证据:")) persist(role, (d) => { d.exit.requireToolEvidence = !role.exit.requireToolEvidence; });
   }
 }
 
 export async function openRoleEditor(roleId: string, deps: RoleStudioDeps, initialScope?: "global" | "project"): Promise<void> {
   const ui = deps.ctx?.ui;
-  let currentId = roleId;
-  let scope: "global" | "project" = initialScope ?? (deps.getRoles().get(currentId)?.source === "project" ? "project" : "global");
+  let currentId = roleId, scope: "global" | "project" = initialScope ?? (deps.getRoles().get(currentId)?.source === "project" ? "project" : "global");
   while (true) {
     const role = deps.refreshRoles().get(currentId);
     if (!role) return;
-    if (isInternalRole(role)) {
-      ui?.notify?.(`内部监控角色 "${role.id}" 不在 Role Studio 中编辑；请在 /settings → Plugins → omp-enhance 配置。`, "info");
-      return;
-    }
+    if (isInternalRole(role)) { ui?.notify?.(`内部监控角色 "${role.id}" 不在 Role Studio 中编辑；请在 /settings → Plugins → omp-enhance 配置。`, "info"); return; }
     const builtin = hasBuiltinRole(role.id, deps.builtinRolesDir), isCoord = canRoleDispatch(role);
+    const hasGlobalFallback = role.source === "project" && hasGlobalRoleOverride(role.id, deps.globalRolesDir);
+    const resetLabel = hasGlobalFallback ? "移除项目覆盖 (回退到全局)" : "恢复内置默认";
     const permLabel = isRoleReadOnly(role) ? "纯只读 (readonly)" : (role.permissions.writable ? `受限可写 [${role.permissions.writable.join(", ")}]` : "可读写 (writable)");
-    const items = [
+    const choice: string | undefined = await ui.select(`Role Studio · ${roleGroupBadge(role, deps.builtinRolesDir)} ${role.id} [${role.source}] — ${role.description || role.name}`, [
       ...(isCoord ? [deps.getActiveRoleId() === role.id ? `当前会话已启用 (${role.id}) — 点击退回标准 OMP` : `在当前会话启用 "${role.id}"`] : []),
       `模型绑定: ${role.model ?? "inherit"}`, `推理档位: ${role.thinking ?? "inherit"}`, `权限边界预设: ${permLabel}`,
       "高级路径与工具设置", "编辑完整 YAML...", "拷贝为新角色...",
       `保存位置: ${scope === "project" ? "项目 (.omp/roles)" : "全局 (~/.omp/enhance/roles)"}`,
-      ...(builtin && role.source !== "builtin" ? ["恢复内置默认"] : []),
-      ...(!builtin ? ["删除自定义角色"] : []), "返回",
-    ];
-    const choice: string | undefined = await ui.select(
-      `Role Studio · ${roleGroupBadge(role)} ${role.id} [${role.source}] — ${role.description || role.name}`, items, { outline: true },
-    );
+      ...(builtin && role.source !== "builtin" ? [resetLabel] : []), ...(!builtin ? ["删除自定义角色"] : []), "返回",
+    ], { outline: true });
     if (!choice || choice === "返回") return;
     const persist = (r: RoleSpec, fn: (draft: ReturnType<typeof stripRoleDraft>) => void): void => {
       const draft = stripRoleDraft(r); fn(draft);
-      saveRoleSpec(draft, targetDirFor(deps, scope), { globalRolesDir: deps.globalRolesDir });
-      deps.refreshRoles();
+      saveRoleSpec(draft, targetDirFor(deps, scope), { globalRolesDir: deps.globalRolesDir }); deps.refreshRoles();
       if (r.source === "project" && scope === "global") ui.notify?.(`已写入全局目录，但当前项目的 .omp/roles/${r.id}.yaml 优先级更高。`, "warning");
+      warnUntrustedProjectSave(deps, scope, r.id);
     };
     if (choice.startsWith("在当前会话启用 ")) { await deps.activateRole(role.id); ui.notify?.(`已启用总控角色 "${role.id}"`, "info"); }
     else if (choice.startsWith("当前会话已启用 ")) { await deps.activateRole(null); ui.notify?.("已退回标准原生 OMP", "info"); }
     else if (choice.startsWith("模型绑定:")) {
       const picked = await pickRoleModel(role.model, deps);
-      if (picked !== null) {
-        persist(role, (d) => { if (picked === "inherit") delete d.model; else d.model = picked; });
-        if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
-      }
+      if (picked !== null) { persist(role, (d) => { if (picked === "inherit") delete d.model; else d.model = picked; }); if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id); }
     } else if (choice.startsWith("推理档位:")) {
-      const curThink = role.thinking ?? "inherit";
-      const picked: string | undefined = await ui.select("选择推理档位", [...ROLE_THINKING_LEVELS], { outline: true, initialIndex: Math.max(0, ROLE_THINKING_LEVELS.indexOf(curThink)) });
-      if (picked) {
-        persist(role, (d) => { if (picked === "inherit") delete d.thinking; else d.thinking = picked as RoleThinkingLevel; });
-        if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
-      }
+      const picked: string | undefined = await ui.select("选择推理档位", [...ROLE_THINKING_LEVELS], { outline: true, initialIndex: Math.max(0, ROLE_THINKING_LEVELS.indexOf(role.thinking ?? "inherit")) });
+      if (picked) { persist(role, (d) => { if (picked === "inherit") delete d.thinking; else d.thinking = picked as RoleThinkingLevel; }); if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id); }
     } else if (choice.startsWith("权限边界预设:")) {
       const preset = await ui.select("权限边界预设", PRESET_CHOICES, { outline: true });
       if (preset) {
         const ro = preset.startsWith("readonly");
+        let clearedDefaultRo = false;
         persist(role, (d) => {
-          if (ro) { d.permissions.writable = []; d.permissions.protected = ["**"]; if (!d.permissions.tools) d.permissions.tools = [...DEFAULT_READONLY_TOOLS]; }
-          else { delete d.permissions.writable; delete d.permissions.protected; }
+          if (ro) { d.permissions.writable = []; d.permissions.protected = ["**"]; }
+          else {
+            delete d.permissions.writable; delete d.permissions.protected;
+            if (isDefaultReadonlyToolList(d.permissions.tools)) { delete d.permissions.tools; clearedDefaultRo = true; }
+          }
         });
+        ui.notify?.(ro ? `已切换 "${role.id}" 为纯只读预设（运行时仅允许只读工具，保留原工具白名单）` : `已切换 "${role.id}" 为可读写预设${clearedDefaultRo ? "（已恢复默认完整工具权限）" : ""}`, "info");
         if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
       }
     } else if (choice === "高级路径与工具设置") await openAdvancedRoleSettings(role.id, deps, persist);
@@ -305,8 +281,7 @@ export async function openRoleEditor(roleId: string, deps: RoleStudioDeps, initi
           if (isInternalRole(validated)) throw new Error("Role Studio cannot mark user-visible roles as internal: true.");
           mkdirSync(outDir, { recursive: true }); resetRoleOverride({ id: role.id, targetDir: outDir });
           writeFileSync(outPath, draftYaml.endsWith("\n") ? draftYaml : `${draftYaml}\n`, "utf8");
-          deps.refreshRoles();
-          if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
+          deps.refreshRoles(); warnUntrustedProjectSave(deps, scope, role.id); if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
           break;
         } catch (err) { ui.notify?.(err instanceof Error ? err.message : String(err), "warning"); }
       }
@@ -314,9 +289,12 @@ export async function openRoleEditor(roleId: string, deps: RoleStudioDeps, initi
       const clonedId = await openCloneRoleWizard(role, deps, scope);
       if (clonedId) { currentId = clonedId; scope = deps.getRoles().get(clonedId)?.source === "project" ? "project" : "global"; }
     } else if (choice.startsWith("保存位置:")) scope = scope === "global" ? "project" : "global";
-    else if (choice === "恢复内置默认") {
+    else if (choice === resetLabel && builtin && role.source !== "builtin") {
       const resetScope = role.source === "project" ? "project" : "global";
-      if ((await ui.confirm?.("恢复内置默认", `确定移除 "${role.id}" 的${resetScope === "project" ? "项目" : "全局"}覆盖并恢复内置默认吗？`)) === true) {
+      const confirmBody = hasGlobalFallback
+        ? `确定移除 "${role.id}" 的项目覆盖并回退到全局覆盖吗？`
+        : `确定移除 "${role.id}" 的${resetScope === "project" ? "项目" : "全局"}覆盖并恢复内置默认吗？`;
+      if ((await ui.confirm?.(resetLabel, confirmBody)) === true) {
         resetRoleOverride({ id: role.id, targetDir: targetDirFor(deps, resetScope) });
         const refreshed = deps.refreshRoles().get(role.id);
         if (!refreshed) return;
@@ -336,16 +314,17 @@ function buildStudioDetailRows(sel: RoleSpec | undefined, builtinDir?: string): 
   const builtin = hasBuiltinRole(sel.id, builtinDir), isCoord = canRoleDispatch(sel);
   const subRule = isCoord ? "跨项目异步调度专员链 (/coord 总秘书)"
     : (sel.permissions.writable !== undefined || (sel.permissions.protected?.length ?? 0) > 0 ? `只读子代理 (${READONLY_SUBAGENTS.join(", ")})` : "全部 OMP 子代理");
+  const layerNote = sel.pack ? `特化包:${sel.pack}` : (builtin ? "通用默认底座" : "自定义");
   return [
-    { text: `${roleGroupBadge(sel)} ${sel.id} — ${sel.name} [${sel.source}${builtin ? " · 内置保护" : " · 自定义"}]`, style: "head" },
+    { text: `${roleGroupBadge(sel, builtinDir)} ${sel.id} — ${sel.name} [${sel.source} · ${layerNote}${builtin ? " · 内置保护" : ""}]`, style: "head" },
     { text: sel.description || "(无描述)" },
-    { text: `模型绑定: ${sel.model ?? "inherit (跟随会话)"} · 推理档位: ${sel.thinking ?? "inherit"}` },
+    { text: `模型绑定: ${sel.model ?? "inherit (跟随会话)"} · 推理档位: ${sel.thinking ?? "inherit"}${sel.tier ? ` · 层级: ${sel.tier}` : ""}` },
     { text: `工具范围: ${sel.permissions.tools ? (sel.permissions.tools.join(", ") || "none") : (sel.permissions.capabilities ? `能力组(${sel.permissions.capabilities.join(", ") || "none"})` : "不限制")}${isCoord ? " · 总控调度: 开启" : ""}` },
     { text: `委派规则: ${subRule}` },
     { text: `可写路径: ${sel.permissions.writable ? (sel.permissions.writable.join(", ") || "只读 []") : "*"} · 受保护: ${sel.permissions.protected?.join(", ") || "无"}` },
     { text: `角色准则: ${sel.stance.trim().replace(/\s+/g, " ")}` },
     ...sel.method.slice(0, 2).map((m, idx) => ({ text: `${idx + 1}. ${m}` })),
-    { text: `操作: Enter ${isCoord ? "切换总控开关" : "配置模型与权限"} · e/→ 配置 · n 新建 · c 拷贝${builtin ? "" : " · d 删除"} · x 退回标准OMP`, style: "accent" },
+    { text: `操作: Enter/e 打开配置 · n 新建 · c 拷贝${builtin ? "" : " · d 删除"} · x 退回标准OMP`, style: "accent" },
   ];
 }
 
@@ -377,20 +356,20 @@ export async function openRoleStudioHome(deps: RoleStudioDeps): Promise<void> {
             if (key === "down" || key === "j") { cursor = (cursor + 1) % roles.length; tui?.requestRender?.(); return; }
             if (key === "n" || key === "N") return done({ act: "new" });
             if (key === "x" || key === "X" || key === "o" || key === "O") return done({ act: "off" });
-            if (key === "enter") return done(canRoleDispatch(cur) ? (activeId === cur.id ? { act: "off" } : { act: "activate", roleId: cur.id }) : { act: "edit", roleId: cur.id });
+            if (key === "enter") return done({ act: "edit", roleId: cur.id });
             if (key === "e" || key === "E" || key === "right" || key === "tab") return done({ act: "edit", roleId: cur.id });
             if (key === "c" || key === "C") return done({ act: "copy", roleId: cur.id });
             if (key === "d" || key === "D" || key === "backspace") return done({ act: "delete", roleId: cur.id });
           },
           render(width: number): string[] {
-            const inner = Math.max(48, width - 4), leftW = Math.min(32, Math.max(26, Math.floor(inner * 0.36))), rightW = Math.max(18, inner - leftW - 3);
+            const inner = Math.max(48, width - 4), leftW = Math.min(34, Math.max(28, Math.floor(inner * 0.38))), rightW = Math.max(18, inner - leftW - 3);
             const rightRows = buildStudioDetailRows(roles[cursor], deps.builtinRolesDir);
             const win = computeScrollWindow(roles.length, cursor, Math.max(10, (process.stdout?.rows ?? 30) - 8));
             const visibleRoles = roles.slice(win.start, win.end), rowCount = Math.max(visibleRoles.length, rightRows.length);
             const out = [fg("border", `╭─ ${padCell(`OMP Enhance · 专员工作台 (/role)  [当前会话: ${activeId ?? "标准 OMP"}]`, inner - 2)} ─╮`)];
             for (let r = 0; r < rowCount; r++) {
               const absIdx = win.start + r, role = r < visibleRoles.length ? visibleRoles[r] : undefined, rRow = rightRows[r];
-              const leftRaw = role ? `${absIdx === cursor ? "▸" : " "}${activeId === role.id ? "●" : " "} ${roleGroupBadge(role)} ${role.id}` : "";
+              const leftRaw = role ? `${absIdx === cursor ? "▸" : " "}${activeId === role.id ? "●" : " "} ${roleGroupBadge(role, deps.builtinRolesDir)} ${role.id}` : "";
               const leftCell = role && absIdx === cursor ? fg("accent", bold(padCell(leftRaw, leftW))) : (role && activeId === role.id ? fg("success", padCell(leftRaw, leftW)) : padCell(leftRaw, leftW));
               const rPadded = padCell(rRow?.text ?? "", rightW);
               const rightCell = rRow?.style === "head" ? fg("accent", bold(rPadded)) : (rRow?.style === "accent" ? fg("accent", rPadded) : rPadded);
@@ -398,7 +377,7 @@ export async function openRoleStudioHome(deps: RoleStudioDeps): Promise<void> {
             }
             out.push(
               fg("border", `├─${"─".repeat(inner)}─┤`),
-              `${fg("border", "│")} ${fg("dim", padCell("↑↓ 选择 · Enter 配置/切换 · n 新建 · c 拷贝 · x 退回标准OMP · Esc/q 关闭面板", inner))} ${fg("border", "│")}`,
+              `${fg("border", "│")} ${fg("dim", padCell("↑↓ 选择 · Enter 打开配置 · n 新建 · c 拷贝 · x 退回标准OMP · Esc/q 关闭面板", inner))} ${fg("border", "│")}`,
               fg("border", `╰─${"─".repeat(inner)}─╯`),
             );
             return out;
@@ -427,7 +406,7 @@ export async function openRoleStudioHome(deps: RoleStudioDeps): Promise<void> {
     const roles = listUserVisibleRoles(deps.refreshRoles());
     const activeId = deps.getActiveRoleId(), roleMap = new Map<string, string>(), options: string[] = [];
     for (const role of roles) {
-      const label = `${activeId === role.id ? "*" : " "} ${roleGroupBadge(role)} ${role.id} [${role.source}] (模型: ${role.model ?? "inherit"}) — ${role.description || role.name}`;
+      const label = `${activeId === role.id ? "*" : " "} ${roleGroupBadge(role, deps.builtinRolesDir)} ${role.id} [${role.source}] (模型: ${role.model ?? "inherit"}) — ${role.description || role.name}`;
       roleMap.set(label, role.id); options.push(label);
     }
     options.push(newLabel, ...(activeId ? [offLabel] : []));

@@ -1,5 +1,6 @@
 import type { FlowCommand, FlowGraphNodeView, FlowGraphSnapshot, FlowMachineState, FlowNodeRuntime, FlowNodeSpec, NodeStatus } from "../core/graph-types.ts";
 import { computeAncestorMap, computeDescendantMap } from "./graph.ts";
+import { hasUnsettledParkedWorkPackages, isNodeParked, resolveFlowDeliveryNodeId, syncWorkPackagesOnState } from "./work-packages.ts";
 
 export interface MachineTransitionOptions { isRoleReadOnly?: (roleId: string) => boolean }
 const HARD_FAILURE_NODE_STATUSES = new Set<NodeStatus>(["failed", "violation", "blocked", "cancelled"]);
@@ -14,11 +15,20 @@ export function makeNodeRuntime(node: FlowNodeSpec, waveIndex: number, effective
 
 export function cloneState(state: FlowMachineState): FlowMachineState {
   const nodes: Record<string, FlowNodeRuntime> = {};
-  for (const [id, rt] of Object.entries(state.nodes)) nodes[id] = { ...rt, triedModels: [...rt.triedModels], questionsForUser: [...rt.questionsForUser] };
+  for (const [id, rt] of Object.entries(state.nodes)) {
+    nodes[id] = {
+      ...rt, triedModels: [...rt.triedModels], questionsForUser: [...rt.questionsForUser],
+      ...(rt.parkedWorkPackageIds ? { parkedWorkPackageIds: [...rt.parkedWorkPackageIds] } : {}),
+    };
+  }
+  const workPackages = state.workPackages
+    ? Object.fromEntries(Object.entries(state.workPackages).map(([k, p]) => [k, { ...p, nodeIds: [...p.nodeIds], terminalNodeIds: [...p.terminalNodeIds], ...(p.acceptance ? { acceptance: [...p.acceptance] } : {}) }]))
+    : undefined;
   return {
     ...state,
     spec: { ...state.spec, nodes: state.spec.nodes.map((n) => ({ ...n, dependsOn: [...n.dependsOn] })), policies: { ...state.spec.policies } },
     nodes, nodeOrder: [...state.nodeOrder], waves: state.waves.map((w) => [...w]),
+    ...(workPackages ? { workPackages } : {}),
     ...(state.roleSnapshots ? { roleSnapshots: { ...state.roleSnapshots } } : {}),
     ...(state.reuseAttestations ? { reuseAttestations: state.reuseAttestations.map((a) => ({ ...a, artifactShas: { ...a.artifactShas } })) } : {}),
   };
@@ -81,18 +91,14 @@ export function inferNearestWritableAncestor(state: FlowMachineState, fromNodeId
   const ancestors = computeAncestorMap(state.spec.nodes).get(fromNodeId);
   if (!ancestors || ancestors.size === 0) return null;
   const specById = new Map(state.spec.nodes.map((n) => [n.id, n]));
-  const candidates = [...ancestors]
-    .map((id) => ({ id, spec: specById.get(id), wave: state.nodes[id]?.waveIndex ?? 0 }))
-    .filter((c) => c.spec?.kind === "role" && c.spec.role && !(isRoleReadOnly?.(c.spec.role) ?? false));
-  if (candidates.length === 0) return null;
-  candidates.sort((a, b) => (state.spec.preset === "linear" ? a.wave - b.wave : b.wave - a.wave));
-  return candidates[0]!.id;
+  const candidates = [...ancestors].map((id) => ({ id, spec: specById.get(id), wave: state.nodes[id]?.waveIndex ?? 0 }))
+    .filter((c) => c.spec?.kind === "role" && c.spec.role && !(isRoleReadOnly?.(c.spec.role) ?? false))
+    .sort((a, b) => (state.spec.preset === "linear" ? a.wave - b.wave : b.wave - a.wave));
+  return candidates[0]?.id ?? null;
 }
 
-function isPureReadOnlyGraph(state: FlowMachineState, isRoleReadOnly?: (roleId: string) => boolean): boolean {
-  if (!isRoleReadOnly) return false;
-  return state.spec.nodes.every((n) => (n.kind === "role" && n.role ? isRoleReadOnly(n.role) : n.kind === "human"));
-}
+const isPureReadOnlyGraph = (state: FlowMachineState, isRoleReadOnly?: (roleId: string) => boolean): boolean =>
+  Boolean(isRoleReadOnly && state.spec.nodes.every((n) => (n.kind === "role" && n.role ? isRoleReadOnly(n.role) : n.kind === "human")));
 
 export function emitTerminalCleanup(next: FlowMachineState, commands: FlowCommand[], kind: "settled" | "conflict" = "settled"): void {
   const disposedSlots = new Set<string>();
@@ -104,9 +110,7 @@ export function emitTerminalCleanup(next: FlowMachineState, commands: FlowComman
       if (!disposedSlots.has(slot)) { disposedSlots.add(slot); commands.push({ type: "DISPOSE_SESSION", nodeId: slot }); }
     }
   }
-  if (next.nodeOrder.some((id) => next.nodes[id]!.worktreePath !== null)) {
-    commands.push({ type: "CLEANUP_WORKTREES", flowId: next.flowId });
-  }
+  if (next.nodeOrder.some((id) => next.nodes[id]!.worktreePath !== null)) commands.push({ type: "CLEANUP_WORKTREES", flowId: next.flowId });
   commands.push({ type: "APPEND_BOARD", entry: { kind: "done", speaker: "flow", target: "all", text: `[${next.status}] ${next.reason ?? next.spec.goal}` } });
   commands.push({ type: "WAKE_COORDINATOR", kind, summary: next.reason ?? next.spec.goal });
 }
@@ -115,42 +119,29 @@ function findUpstreamCommitBase(state: FlowMachineState, nodeId: string): { comm
   const ancestors = computeAncestorMap(state.spec.nodes).get(nodeId);
   if (!ancestors || ancestors.size === 0) return null;
   const specById = new Map(state.spec.nodes.map((n) => [n.id, n]));
-  const allMerges = [...ancestors]
-    .map((id) => ({ id, spec: specById.get(id), rt: state.nodes[id] }))
+  const allMerges = [...ancestors].map((id) => ({ id, spec: specById.get(id), rt: state.nodes[id] }))
     .filter((c) => c.spec?.kind === "merge" && c.rt?.status === "succeeded" && Boolean(c.rt?.commitSha || c.rt?.commitRef))
     .sort((a, b) => b.rt!.waveIndex - a.rt!.waveIndex);
   if (allMerges.length === 0) return null;
-  const latestMerge = allMerges[0]!;
-  const latestMergeWave = latestMerge.rt!.waveIndex;
-  const isLatestPreview = latestMerge.spec!.merge?.landingMode === "branch_preview";
-  if (!isLatestPreview) {
+  const latestMerge = allMerges[0]!, latestMergeWave = latestMerge.rt!.waveIndex;
+  if (latestMerge.spec!.merge?.landingMode !== "branch_preview") {
     const sha = latestMerge.rt!.commitSha ?? undefined;
     return sha ? { commitRef: sha, commitSha: sha } : null;
   }
-  const previewCommits = [...ancestors]
-    .map((id) => ({ id, spec: specById.get(id), rt: state.nodes[id] }))
-    .filter((c) => {
-      if (!c.rt || c.rt.waveIndex < latestMergeWave) return false;
-      if (c.spec?.kind === "merge" && c.spec.merge?.landingMode === "branch_preview") return Boolean(c.rt.commitRef || c.rt.commitSha);
-      return c.spec?.kind === "role" && Boolean(c.rt.commitSha);
-    })
-    .sort((a, b) => b.rt!.waveIndex - a.rt!.waveIndex);
-  const hit = previewCommits[0]?.rt;
-  if (!hit) return null;
-  const ref = hit.commitRef ?? state.mergedRef ?? hit.commitSha!;
-  return { commitRef: ref, ...(hit.commitSha ? { commitSha: hit.commitSha } : {}) };
+  const hit = [...ancestors].map((id) => ({ id, spec: specById.get(id), rt: state.nodes[id] }))
+    .filter((c) => c.rt && c.rt.waveIndex >= latestMergeWave && ((c.spec?.kind === "merge" && c.spec.merge?.landingMode === "branch_preview" && Boolean(c.rt.commitRef || c.rt.commitSha)) || (c.spec?.kind === "role" && Boolean(c.rt.commitSha))))
+    .sort((a, b) => b.rt!.waveIndex - a.rt!.waveIndex)[0]?.rt;
+  return hit ? { commitRef: hit.commitRef ?? state.mergedRef ?? hit.commitSha!, ...(hit.commitSha ? { commitSha: hit.commitSha } : {}) } : null;
 }
 
 function findUpstreamPreviewMerge(state: FlowMachineState, nodeId: string): { commitRef: string; commitSha?: string } | null {
   const ancestors = computeAncestorMap(state.spec.nodes).get(nodeId);
   if (!ancestors || ancestors.size === 0) return null;
   const specById = new Map(state.spec.nodes.map((n) => [n.id, n]));
-  const allMerges = [...ancestors]
-    .map((id) => ({ id, spec: specById.get(id), rt: state.nodes[id] }))
+  const allMerges = [...ancestors].map((id) => ({ id, spec: specById.get(id), rt: state.nodes[id] }))
     .filter((c) => c.spec?.kind === "merge" && c.rt?.status === "succeeded" && Boolean(c.rt?.commitSha || c.rt?.commitRef))
     .sort((a, b) => b.rt!.waveIndex - a.rt!.waveIndex);
-  if (allMerges.length === 0 || allMerges[0]!.spec!.merge?.landingMode !== "branch_preview") return null;
-  return findUpstreamCommitBase(state, nodeId);
+  return allMerges.length > 0 && allMerges[0]!.spec!.merge?.landingMode === "branch_preview" ? findUpstreamCommitBase(state, nodeId) : null;
 }
 
 export function dispatchSingleNode(
@@ -162,19 +153,11 @@ export function dispatchSingleNode(
 ): void {
   const spec = getNodeSpec(next, nodeId)!, rt = next.nodes[nodeId]!;
   if (spec.kind === "role" && rt.effectiveWorkspace === "worktree" && !rt.worktreePath) {
-    const existingGroupWt = spec.worktreeGroup
-      ? next.nodeOrder.map((id) => (getNodeSpec(next, id)?.worktreeGroup === spec.worktreeGroup ? next.nodes[id]!.worktreePath : null)).find(Boolean)
-      : null;
-    if (existingGroupWt) {
-      rt.worktreePath = existingGroupWt;
-    } else {
-      rt.status = "running";
-      if (!rt.startedAt) rt.startedAt = nowIso;
+    const existingGroupWt = spec.worktreeGroup ? next.nodeOrder.map((id) => (getNodeSpec(next, id)?.worktreeGroup === spec.worktreeGroup ? next.nodes[id]!.worktreePath : null)).find(Boolean) : null;
+    if (existingGroupWt) { rt.worktreePath = existingGroupWt; } else {
+      rt.status = "running"; if (!rt.startedAt) rt.startedAt = nowIso;
       const base = findUpstreamCommitBase(next, nodeId);
-      commands.push({
-        type: "PREPARE_WORKTREE", nodeId, ...(spec.worktreeGroup ? { worktreeGroup: spec.worktreeGroup } : {}),
-        ...(base?.commitSha ? { baseCommitSha: base.commitSha } : {}), dependsOn: [...spec.dependsOn],
-      });
+      commands.push({ type: "PREPARE_WORKTREE", nodeId, ...(spec.worktreeGroup ? { worktreeGroup: spec.worktreeGroup } : {}), ...(base?.commitSha ? { baseCommitSha: base.commitSha } : {}), dependsOn: [...spec.dependsOn] });
       return;
     }
   }
@@ -196,14 +179,15 @@ export function dispatchSingleNode(
     const groupWarm = Boolean(spec.sessionGroup && next.nodeOrder.some((id) => getNodeSpec(next, id)?.sessionGroup === spec.sessionGroup && next.nodes[id]!.sessionResidency === "warm"));
     const reuseSession = Boolean(next.spec.policies.enableSessionReuse && spec.sessionMode !== "fresh" && (rt.sessionResidency === "warm" || groupWarm));
     const preview = !rt.worktreePath ? findUpstreamPreviewMerge(next, nodeId) : null;
+    const effModelOverride = extra?.modelOverride ?? rt.escalatedModel ?? undefined;
+    const effReply = extra?.replyText ?? rt.pendingReplyText ?? undefined;
+    rt.pendingReplyText = null;
     commands.push({
       type: "DISPATCH_ROLE_NODE", nodeId, stageId, attempt: rt.attempt, repairRound: rt.repairRound, reuseSession,
-      ...(spec.sessionGroup ? { sessionGroup: spec.sessionGroup } : {}),
-      ...(rt.worktreePath ? { worktreePath: rt.worktreePath } : {}),
+      ...(spec.sessionGroup ? { sessionGroup: spec.sessionGroup } : {}), ...(rt.worktreePath ? { worktreePath: rt.worktreePath } : {}),
       ...(preview ? { targetCommitRef: preview.commitRef, ...(preview.commitSha ? { targetCommitSha: preview.commitSha } : {}) } : {}),
-      ...(extra?.modelOverride ? { modelOverride: extra.modelOverride } : {}),
-      ...(rt.lastRepairFeedback ? { repairFeedback: rt.lastRepairFeedback } : {}),
-      ...(extra?.replyText ? { replyText: extra.replyText } : {}),
+      ...(effModelOverride ? { modelOverride: effModelOverride } : {}),
+      ...(rt.lastRepairFeedback ? { repairFeedback: rt.lastRepairFeedback } : {}), ...(effReply ? { replyText: effReply } : {}),
     });
   } else if (spec.kind === "gate") {
     const preview = findUpstreamPreviewMerge(next, nodeId);
@@ -217,15 +201,23 @@ export function dispatchSingleNode(
     const sourceRefs: Record<string, string> = {};
     for (const srcId of spec.merge!.sourceNodeIds) { const ref = next.nodes[srcId]?.commitRef; if (ref) sourceRefs[srcId] = ref; }
     const base = findUpstreamCommitBase(next, nodeId);
-    commands.push({
-      type: "RUN_MERGE_NODE", nodeId, stageId, attempt: rt.attempt, sourceNodeIds: [...spec.merge!.sourceNodeIds], sourceRefs,
-      ...(base?.commitSha ? { baseCommitSha: base.commitSha } : {}), config: spec.merge!,
-    });
+    commands.push({ type: "RUN_MERGE_NODE", nodeId, stageId, attempt: rt.attempt, sourceNodeIds: [...spec.merge!.sourceNodeIds], sourceRefs, ...(base?.commitSha ? { baseCommitSha: base.commitSha } : {}), config: spec.merge! });
   }
+}
+
+export function areNodeDependenciesSatisfied(state: FlowMachineState, spec: FlowNodeSpec): boolean {
+  if (spec.dependsOn.length === 0) return true;
+  if (getUnmetResumeDependencies(state, spec.id).length > 0) return false;
+  if ((spec.join ?? "all") !== "any" && spec.skipOnUpstreamFail && spec.dependsOn.every((d) => state.nodes[d]?.status === "skipped")) return false;
+  return true;
 }
 
 export function scheduleReadyNodes(next: FlowMachineState, commands: FlowCommand[], nowIso: string, replyByNode?: Map<string, string>): void {
   if (next.status !== "running") return;
+  for (const id of next.nodeOrder) {
+    const rt = next.nodes[id]!, spec = getNodeSpec(next, id);
+    if (rt.status === "ready" && spec && !areNodeDependenciesSatisfied(next, spec)) rt.status = "pending";
+  }
   let changed = true;
   while (changed) {
     changed = false;
@@ -246,33 +238,43 @@ export function scheduleReadyNodes(next: FlowMachineState, commands: FlowCommand
         if (depStatuses.every((s) => s === "skipped") && spec.skipOnUpstreamFail) { rt.status = "skipped"; rt.endedAt = nowIso; }
         else rt.status = "ready";
         changed = true;
-      } else if (anyHardFail && spec.skipOnUpstreamFail) {
-        rt.status = "skipped"; rt.endedAt = nowIso; changed = true;
-      }
+      } else if (anyHardFail && spec.skipOnUpstreamFail) { rt.status = "skipped"; rt.endedAt = nowIso; changed = true; }
     }
   }
-  let runningCount = next.nodeOrder.filter((id) => next.nodes[id]!.status === "running").length;
+  const usesSharedSlot = (spec?: FlowNodeSpec): string | null =>
+    spec && spec.kind === "role" && spec.sessionGroup && spec.sessionMode !== "fresh" && next.spec.policies.enableSessionReuse ? spec.sessionGroup : null;
+  let runningCount = 0;
+  const busySlots = new Set<string>();
+  for (const id of next.nodeOrder) {
+    const rt = next.nodes[id]!;
+    if (rt.status !== "running" || isNodeParked(rt)) continue;
+    runningCount += 1;
+    const slot = usesSharedSlot(getNodeSpec(next, id));
+    if (slot) busySlots.add(slot);
+  }
   const readyIds = next.nodeOrder
-    .filter((id) => next.nodes[id]!.status === "ready")
+    .filter((id) => next.nodes[id]!.status === "ready" && !hasUnsettledParkedWorkPackages(next, next.nodes[id]))
     .sort((a, b) => (next.nodes[a]!.waveIndex - next.nodes[b]!.waveIndex) || (next.nodeOrder.indexOf(a) - next.nodeOrder.indexOf(b)));
   for (const id of readyIds) {
     if (runningCount >= next.spec.policies.maxConcurrency) break;
+    const spec = getNodeSpec(next, id);
+    if (spec && !areNodeDependenciesSatisfied(next, spec)) { next.nodes[id]!.status = "pending"; continue; }
+    const slot = usesSharedSlot(spec);
+    if (slot && busySlots.has(slot)) continue;
     dispatchSingleNode(next, id, commands, nowIso, { ...(replyByNode?.has(id) ? { replyText: replyByNode.get(id) } : {}) });
-    if (next.nodes[id]!.status === "running") runningCount += 1;
+    if (next.nodes[id]!.status === "running") {
+      runningCount += 1;
+      if (slot) busySlots.add(slot);
+    }
   }
 }
 
 export function formatWaitingNodesReason(state: FlowMachineState, waitingNodes: readonly string[]): string {
   if (waitingNodes.length === 1) {
-    const id = waitingNodes[0]!, first = state.nodes[id]!;
-    const qs = first.questionsForUser.length ? ` (${first.questionsForUser.join("; ")})` : "";
+    const id = waitingNodes[0]!, first = state.nodes[id]!, qs = first.questionsForUser.length ? ` (${first.questionsForUser.join("; ")})` : "";
     return `[${id}] ${first.lastHandoff?.summary ?? first.questionsForUser[0] ?? "需要用户确认"}${qs}`;
   }
-  return waitingNodes.map((id) => {
-    const rt = state.nodes[id]!;
-    const q = rt.questionsForUser.length ? rt.questionsForUser.join("; ") : (rt.lastHandoff?.summary ?? "需要用户确认");
-    return `[${id}] ${q}`;
-  }).join(" | ");
+  return waitingNodes.map((id) => { const rt = state.nodes[id]!; return `[${id}] ${rt.questionsForUser.length ? rt.questionsForUser.join("; ") : (rt.lastHandoff?.summary ?? "需要用户确认")}`; }).join(" | ");
 }
 
 export function evaluateFlowSettlement(
@@ -280,7 +282,12 @@ export function evaluateFlowSettlement(
 ): void {
   if (next.status !== "running") return;
   const statuses = next.nodeOrder.map((id) => next.nodes[id]!.status);
-  const active = statuses.some((s) => s === "running" || s === "ready" || s === "retrying");
+  const active = next.nodeOrder.some((id) => {
+    const rt = next.nodes[id]!;
+    if (rt.status === "running") return !isNodeParked(rt);
+    if (rt.status === "ready") return !hasUnsettledParkedWorkPackages(next, rt);
+    return rt.status === "retrying";
+  });
   const waitingNodes = next.nodeOrder.filter((id) => next.nodes[id]!.status === "waiting_input");
   const shouldPauseForWaiting = waitingNodes.length > 0 && (!active || (next.spec.policies.pauseOnWaitingInput === "whole_flow" && !allowActiveOnTargetedResume));
   if (shouldPauseForWaiting) {
@@ -319,26 +326,27 @@ export function evaluateFlowSettlement(
       emitTerminalCleanup(next, commands);
       return;
     }
-    next.status = "completed"; next.endedAt = nowIso; emitTerminalCleanup(next, commands);
+    next.status = "completed"; next.endedAt = nowIso;
+    const deliveryId = resolveFlowDeliveryNodeId(next);
+    if (deliveryId) {
+      next.deliveryNodeId = deliveryId;
+      const dHoId = next.nodes[deliveryId]?.lastHandoffId ?? next.nodes[deliveryId]?.lastHandoff?.id;
+      if (dHoId) next.lastHandoffId = dHoId;
+    }
+    emitTerminalCleanup(next, commands);
   }
 }
 
-export function handleRejection(
-  next: FlowMachineState, fromNodeId: string, feedback: string, explicitTarget: string | undefined,
-  commands: FlowCommand[], nowIso: string, opts?: MachineTransitionOptions,
-): void {
-  const fromSpec = getNodeSpec(next, fromNodeId);
-  const descMap = computeDescendantMap(next.spec.nodes);
+export function handleRejection(next: FlowMachineState, fromNodeId: string, feedback: string, explicitTarget: string | undefined, commands: FlowCommand[], nowIso: string, opts?: MachineTransitionOptions): void {
+  const fromSpec = getNodeSpec(next, fromNodeId), descMap = computeDescendantMap(next.spec.nodes);
   if (!explicitTarget && isPureReadOnlyGraph(next, opts?.isRoleReadOnly) && (descMap.get(fromNodeId)?.size ?? 0) === 0) {
     next.nodes[fromNodeId]!.status = "succeeded"; next.nodes[fromNodeId]!.endedAt = nowIso; next.reason = feedback;
-    evaluateFlowSettlement(next, commands, nowIso);
-    return;
+    evaluateFlowSettlement(next, commands, nowIso); return;
   }
   const targetId = explicitTarget ?? fromSpec?.repairTargetNodeId ?? fromSpec?.gate?.repairTargetNodeId ?? inferNearestWritableAncestor(next, fromNodeId, opts?.isRoleReadOnly) ?? undefined;
   if (!targetId || !next.nodes[targetId]) {
     next.nodes[fromNodeId]!.status = "blocked"; next.nodes[fromNodeId]!.lastError = feedback; next.nodes[fromNodeId]!.endedAt = nowIso;
-    evaluateFlowSettlement(next, commands, nowIso);
-    return;
+    syncWorkPackagesOnState(next, nowIso); evaluateFlowSettlement(next, commands, nowIso); return;
   }
   const sig = `${targetId}:${feedback.trim().toLowerCase().replace(/\s+/g, " ")}`;
   if (next.lastRejectionSig !== null && next.lastRejectionSig === sig) {
@@ -349,18 +357,11 @@ export function handleRejection(
   let roundLabel: number;
   if (isLocalGate) {
     const curLocal = next.nodes[fromNodeId]!.repairRound;
-    if (curLocal >= fromSpec!.localRepairBudget!) {
-      next.status = "rejected_max_rounds"; next.endedAt = nowIso; next.reason = `Exceeded phase maxRepairRounds (${fromSpec!.localRepairBudget}).`;
-      emitTerminalCleanup(next, commands); return;
-    }
+    if (curLocal >= fromSpec!.localRepairBudget!) { next.status = "rejected_max_rounds"; next.endedAt = nowIso; next.reason = `Exceeded phase maxRepairRounds (${fromSpec!.localRepairBudget}).`; emitTerminalCleanup(next, commands); return; }
     roundLabel = curLocal + 1;
   } else {
-    if (next.repairRound >= next.maxRepairRounds) {
-      next.status = "rejected_max_rounds"; next.endedAt = nowIso; next.reason = `Exceeded maxRepairRounds (${next.maxRepairRounds}).`;
-      emitTerminalCleanup(next, commands); return;
-    }
-    next.repairRound += 1;
-    roundLabel = next.repairRound;
+    if (next.repairRound >= next.maxRepairRounds) { next.status = "rejected_max_rounds"; next.endedAt = nowIso; next.reason = `Exceeded maxRepairRounds (${next.maxRepairRounds}).`; emitTerminalCleanup(next, commands); return; }
+    next.repairRound += 1; roundLabel = next.repairRound;
   }
   next.lastRejectionSig = sig;
   const dirty = new Set<string>([targetId, ...(descMap.get(targetId) ?? []), fromNodeId]);
@@ -369,8 +370,12 @@ export function handleRejection(
     if (rt.status === "running" && id !== fromNodeId) commands.push({ type: "ABORT_NODE", nodeId: id, reason: `Invalidated by ${fromNodeId}` });
     rt.status = id === targetId ? "ready" : "pending";
     rt.repairRound = isLocalGate ? (id === fromNodeId || id === targetId ? roundLabel : rt.repairRound) : next.repairRound;
-    rt.activeStageId = null; rt.endedAt = null; rt.lastError = null;
-    rt.lastRepairFeedback = id === targetId ? feedback : null;
+    rt.activeStageId = null; rt.endedAt = null; rt.lastError = null; rt.lastRepairFeedback = id === targetId ? feedback : null;
+  }
+  const brainSpec = next.spec.policies.escalationBrainModel?.trim(), escThreshold = next.spec.policies.escalateAfterFailures ?? 2;
+  if (brainSpec && escThreshold > 0 && next.nodes[targetId]!.repairRound >= escThreshold && next.nodes[targetId]!.escalatedModel !== brainSpec) {
+    next.nodes[targetId]!.escalatedModel = brainSpec;
+    commands.push({ type: "APPEND_BOARD", entry: { nodeId: targetId, kind: "system", speaker: "orchestrator", target: targetId, text: `[Orchestrator Escalation] Node "${targetId}" reached repair round ${next.nodes[targetId]!.repairRound} (>= ${escThreshold}); escalating model to ${brainSpec}.` } });
   }
   commands.push({ type: "APPEND_BOARD", entry: { nodeId: fromNodeId, kind: "repair_feedback", speaker: fromNodeId, target: targetId, text: `[R${roundLabel}] ${feedback}` } });
   scheduleReadyNodes(next, commands, nowIso);
@@ -378,28 +383,19 @@ export function handleRejection(
 }
 
 export function handleMandateRevised(
-  next: FlowMachineState,
-  event: Extract<import("../core/graph-types.ts").FlowEvent, { type: "MANDATE_REVISED" }>,
-  commands: FlowCommand[],
-  nowIso: string,
+  next: FlowMachineState, event: Extract<import("../core/graph-types.ts").FlowEvent, { type: "MANDATE_REVISED" }>,
+  commands: FlowCommand[], nowIso: string,
 ): void {
-  next.spec = { ...next.spec, goal: event.goal };
-  next.reconciledMandateRev = event.mandateRev;
-  next.repairRound += 1;
-  next.lastRejectionSig = null;
+  next.spec = { ...next.spec, goal: event.goal }; next.reconciledMandateRev = event.mandateRev; next.repairRound += 1; next.lastRejectionSig = null;
   if (event.reuseAttestations?.length) {
-    next.reuseAttestations = [
-      ...(next.reuseAttestations ?? []).filter((a) => !event.reuseAttestations!.some((n) => n.nodeId === a.nodeId && n.toRev === a.toRev)),
-      ...event.reuseAttestations,
-    ];
+    next.reuseAttestations = [...(next.reuseAttestations ?? []).filter((a) => !event.reuseAttestations!.some((n) => n.nodeId === a.nodeId && n.toRev === a.toRev)), ...event.reuseAttestations];
   }
-  const descMap = computeDescendantMap(next.spec.nodes), dirty = new Set<string>();
+  const descMap = computeDescendantMap(next.spec.nodes), dirty = new Set<string>(), disposedSlots = new Set<string>();
   for (const tId of event.targetNodeIds) {
     if (!next.nodes[tId] || next.nodes[tId]!.status === "skipped") continue;
     dirty.add(tId);
     for (const d of descMap.get(tId) ?? []) if (next.nodes[d] && next.nodes[d]!.status !== "skipped") dirty.add(d);
   }
-  const disposedSlots = new Set<string>();
   for (const id of dirty) {
     const rt = next.nodes[id]!, spec = getNodeSpec(next, id);
     if (rt.status === "running" && id !== event.fromNodeId) commands.push({ type: "ABORT_NODE", nodeId: id, reason: `Invalidated by Mandate rev ${event.mandateRev}` });
@@ -410,9 +406,8 @@ export function handleMandateRevised(
     }
     const isRootTarget = event.targetNodeIds.includes(id);
     const keepSelfHo = isRootTarget && (spec?.dependsOn.length ?? 0) === 0 ? (id === event.fromNodeId && event.handoff ? event.handoff : rt.lastHandoff) : null;
-    rt.status = "pending"; rt.activeStageId = null; rt.endedAt = null; rt.lastError = null;
-    rt.repairRound = next.repairRound; rt.lastHandoff = keepSelfHo; rt.lastHandoffId = keepSelfHo?.id ?? null;
-    rt.questionsForUser = []; rt.worktreePath = null;
+    rt.status = "pending"; rt.activeStageId = null; rt.endedAt = null; rt.lastError = null; rt.repairRound = next.repairRound;
+    rt.lastHandoff = keepSelfHo; rt.lastHandoffId = keepSelfHo?.id ?? null; rt.questionsForUser = []; rt.worktreePath = null;
     rt.lastRepairFeedback = isRootTarget ? event.feedback : null;
   }
   commands.push({ type: "APPEND_BOARD", entry: { kind: "system", speaker: "coordinator", target: "all", text: `[Mandate rev ${event.mandateRev}] Reconciling [${event.targetNodeIds.join(", ")}]: ${event.goal}` } });
@@ -443,6 +438,7 @@ export function handleResilienceRecovery(
   }
   rt.status = "failed"; rt.endedAt = nowIso; rt.lastError = reason;
   if (rt.sessionResidency === "warm") { rt.sessionResidency = "disposed"; commands.push({ type: "DISPOSE_SESSION", nodeId }); }
+  syncWorkPackagesOnState(next, nowIso);
   scheduleReadyNodes(next, commands, nowIso);
   evaluateFlowSettlement(next, commands, nowIso);
 }

@@ -1,12 +1,49 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
+import { auditDecisionTrail, formatDecisionTrail, getDecisionTrailPath } from "../flow/decision-trail.ts";
 import { reconcileJobs } from "../jobs/runner.ts";
 import { cloneRoleSpec, deleteCustomRole, discoverRoles, hasBuiltinRole, listUserVisibleRoles, scaffoldRoleFile, serializeRoleYaml } from "../roles/loader.ts";
+import { describeFlowStatusAndAction } from "../ui/flow-graph-view.ts";
 import { openFlowRoomOverlay } from "../ui/flow-room.ts";
-import { openRoleEditor, openRoleStudioHome, type RoleStudioDeps } from "../ui/role-studio.ts";
+import { openRoleEditor, openRoleStudioHome, roleGroupBadge, type RoleStudioDeps } from "../ui/role-studio.ts";
 import { executeCancelFlow } from "./flow-tool.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import { defaultRoleId, type ManagedWorkspace } from "./workspace.ts";
+
+const BUNDLED_SKILLS_DIR = path.resolve(import.meta.dir, "..", "..", "skills");
+interface BundledSkillDoc { name: string; description: string; disableModelInvocation: boolean; body: string; filePath: string }
+
+export function listBundledSkills(skillsDir = BUNDLED_SKILLS_DIR): BundledSkillDoc[] {
+  if (!existsSync(skillsDir)) return [];
+  const out: BundledSkillDoc[] = [];
+  try {
+    for (const ent of readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const filePath = path.join(skillsDir, ent.name, "SKILL.md");
+      if (!existsSync(filePath)) continue;
+      const raw = readFileSync(filePath, "utf8");
+      const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+      const meta = fm?.[1] ?? "", body = (fm?.[2] ?? raw).trim();
+      const name = meta.match(/^name:\s*(.+)$/m)?.[1]?.trim().replace(/^['"]|['"]$/g, "") || ent.name;
+      const description = meta.match(/^description:\s*(.+)$/m)?.[1]?.trim().replace(/^['"]|['"]$/g, "") || "";
+      const disableModelInvocation = /^disable-model-invocation:\s*true\b/im.test(meta);
+      out.push({ name, description, disableModelInvocation, body, filePath });
+    }
+  } catch {}
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function sendInteractiveTurnMessage(pi: any, ws: ManagedWorkspace, ctx: any, customType: string, content: string): void {
+  if (typeof pi?.sendMessage === "function") {
+    pi.sendMessage(
+      { customType, content, display: true },
+      { triggerTurn: true, ...(ctx?.isIdle?.() === false ? { deliverAs: "followUp" } : {}) },
+    );
+    return;
+  }
+  ws.emitMessage(ctx, content);
+}
 
 const KNOWN_CREATE_FLAGS = new Set(["--project", "--readonly", "--overwrite"]), KNOWN_COPY_FLAGS = new Set(["--project", "--overwrite"]);
 const splitHeadAndRest = (raw: string): { head: string; rest: string } => {
@@ -24,13 +61,21 @@ function detectHostModel(pi: any, ctx: any): { known: boolean; label: string | n
   return { known: Boolean(ctx?.hasUI === true || (ctx && "model" in ctx) || typeof pi?.getModel === "function"), label: null };
 }
 
-function nextActionHint(s: { status: string; resumable: boolean; questionsForUser?: string[]; remoteOwnerPid?: number | null; deliveryState?: "verified" | "pending_verification"; pendingVerification?: string[] }): string {
-  if (s.status === "waiting_input") return `待你答复: ${s.questionsForUser?.[0] ?? "请在 /coord 中回复确认"}`;
-  if (s.status === "running") return s.remoteOwnerPid ? `在另一窗口运行 (pid=${s.remoteOwnerPid})` : "后台执行中 (/flow 查看详情)";
-  if (s.resumable) return "需介入: 可在 /coord 续跑或 /flow cancel 取消";
-  if (s.status === "completed" && s.deliveryState === "pending_verification") return s.pendingVerification?.[0] ? `已完成（待验证: ${s.pendingVerification[0]}）` : "已完成（待验证）";
-  return s.status === "completed" ? "已完成" : "待命";
+function routingSourceLabel(ws: ManagedWorkspace): { short: string; detail: string } {
+  const src = ws.settingSources?.flowRoutingMode;
+  if (src?.layer === "project") {
+    const rel = src.filePath ? (path.relative(ws.cwd, src.filePath) || src.filePath) : ".omp/plugin-overrides.json";
+    return { short: "[项目覆盖]", detail: `[项目覆盖: ${rel}]` };
+  }
+  if (src?.layer === "global") return { short: "[全局]", detail: "[全局]" };
+  return { short: "[默认]", detail: "[默认]" };
 }
+
+const nextActionHint = (s: { status: string; resumable: boolean; questionsForUser?: string[]; remoteOwnerPid?: number | null; deliveryState?: "verified" | "pending_verification"; pendingVerification?: string[] }): string =>
+  describeFlowStatusAndAction({
+    status: s.status, resumable: s.resumable, questionsForUser: s.questionsForUser, remoteOwnerPid: s.remoteOwnerPid,
+    pendingVerification: s.deliveryState === "pending_verification" ? (s.pendingVerification?.length ? s.pendingVerification : ["待验证"]) : [],
+  }).nextAction;
 
 function renderMultiProjectFlowStatus(hub: WorkspaceHub, primaryWs: ManagedWorkspace): string {
   hub.getMonitorTargets(primaryWs);
@@ -81,17 +126,22 @@ function renderCoordStatusCard(
 
   const modeDesc = activeId === "coordinator" ? "总秘书运行中 (coordinator)" : activeId ? `前台覆写角色 (${activeId})` : "标准原生 OMP (off)";
   const effectiveDefault = defaultRoleId(ws.roles, s, ctx) ?? "off", supUi = s.supervisorEnabled ? `${s.supervisorModel} (${s.supervisorThinking})` : "已关闭";
+  const brainLabel = s.brainModel?.trim() || "inherit", workerLabel = s.workerModel?.trim() || "inherit";
+  const escThreshold = s.escalateToBrainAfterFailures ?? 2;
+  const escUi = s.brainModel?.trim() && escThreshold > 0 ? `连续失败 ${escThreshold} 次自动升级大脑` : "未启用";
+  const rSrc = routingSourceLabel(ws), packsUi = s.enabledPacks?.length ? s.enabledPacks.join(",") : "无(纯通用默认)";
   const uiText = [
     "SuperAgent 总控状态", `• 当前模式: ${modeDesc}`,
     ...(modelInfo.known ? [`• 当前模型: ${modelInfo.label ?? "未配置（请先执行 /login 登录或 /model 选择模型）"}`] : []),
+    `• 双模型协作: 大脑=${brainLabel} · 执行=${workerLabel} · 卡壳升级=${escUi}`,
     `• 可用编制: ${visible.length} 个角色 (${visible.map((r) => r.id).join(", ")})`,
-    `• 运行设置: 默认模式=${effectiveDefault} · 督导=${supUi} · 最大返修=${s.flowMaxRepairRounds}轮 · 派单确认=${s.flowRoutingMode}`,
+    `• 运行设置: 默认模式=${effectiveDefault} · 督导=${supUi} · 最大返修=${s.flowMaxRepairRounds}轮 · 派单确认=${s.flowRoutingMode}${rSrc.detail} · 特化包=${packsUi}`,
     "• 受管项目:", ...uiProjects,
-    "提示: /coord 开启总秘书 · /coord off 退回标准 OMP · /coord trust <dir> 授权子项目配置 · /role 配置专员模型 · /flow 打开只读监控窗",
+    "提示: /coord 开启总秘书 · /coord skill 显式思考技能 · /coord btw 不打断顺便问 · /coord trust <dir> 授权项目 · /role 配置专员 · /flow 监控/trail 审计",
   ].join("\n");
   const cmdOutText = [
     uiText, `Active role: ${activeId ?? "off"}`, `Visible roles: ${visible.length} (${visible.map((r) => r.id).join(", ")})`,
-    `Settings: defaultRole=${effectiveDefault}, supervisorEnabled=${s.supervisorEnabled}, supervisorModel=${s.supervisorModel}, supervisorThinking=${s.supervisorThinking}, flowMaxRepairRounds=${s.flowMaxRepairRounds}, flowRoutingMode=${s.flowRoutingMode}`,
+    `Settings: defaultRole=${effectiveDefault}, supervisorEnabled=${s.supervisorEnabled}, supervisorModel=${s.supervisorModel}, supervisorThinking=${s.supervisorThinking}, flowMaxRepairRounds=${s.flowMaxRepairRounds}, flowRoutingMode=${s.flowRoutingMode} (${ws.settingSources?.flowRoutingMode?.layer ?? "default"}), brainModel=${brainLabel}, workerModel=${workerLabel}, escalateToBrainAfterFailures=${escThreshold}, enabledPacks=${s.enabledPacks?.length ? s.enabledPacks.join(",") : "none"}`,
     "Projects:", ...metaProjects,
   ].join("\n");
   return { uiText, cmdOutText };
@@ -108,7 +158,7 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
   };
 
   pi.registerCommand("coord", {
-    description: "开启或退出 SuperAgent 总秘书模式 (/coord, /coord off, /coord status, /coord trust <dir>).",
+    description: "开启或退出 SuperAgent 总秘书模式 (/coord, /coord off, /coord status, /coord skill, /coord btw, /coord trust <dir>).",
     getArgumentCompletions: (prefix: string) => {
       if (/^(?:trust|untrust)\s+/i.test(prefix)) {
         const head = prefix.match(/^(?:trust|untrust)\s+/i)![0];
@@ -117,8 +167,13 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           .filter((w) => !q || w.cwd.toLowerCase().includes(q))
           .map((w) => ({ value: `${head}${w.cwd}`, label: w.cwd, description: w.isTrusted ? "trusted" : "untrusted" }));
       }
+      if (/^skill\s+/i.test(prefix)) {
+        const head = prefix.match(/^skill\s+/i)![0], q = prefix.slice(head.length).trim().toLowerCase();
+        return [{ value: `${head}list`, label: "list", description: "列出全部显式思考技能" }, ...listBundledSkills().map((sk) => ({ value: `${head}${sk.name}`, label: sk.name, description: sk.description }))]
+          .filter((item) => !q || item.label.toLowerCase().startsWith(q));
+      }
       const q = prefix.trim().toLowerCase();
-      const base = q ? ["on", "off", "status", "toggle", "trust ", "untrust "] : ["on", "off", "status", "toggle"];
+      const base = q ? ["on", "off", "status", "toggle", "trust ", "untrust ", "skill ", "btw "] : ["on", "off", "status", "toggle"];
       return base
         .filter((v) => !q || v.startsWith(q))
         .map((v) => ({ value: v, label: v.trim() }));
@@ -134,19 +189,35 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           const { uiText, cmdOutText } = renderCoordStatusCard(pi, hub, ws, ctx);
           return ws.emitMessage(ctx, uiText, { cmdOutText });
         }
-        if (sub === "trust") {
-          const targetWs = hub.grantProjectTrust(rest || undefined, ws, ctx);
-          await ws.syncActiveRole(ctx);
-          hub.syncGlobalUi(ctx, ws);
-          const uiText = `✓ 已信任项目目录: ${targetWs.cwd}（已启用项目级 .omp/* 角色与设置覆盖）`;
-          return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nTrusted project: ${targetWs.cwd}` });
+        if (sub === "skill") {
+          const skills = listBundledSkills();
+          const { head: skillNameRaw, rest: topic } = splitHeadAndRest(rest), skillName = skillNameRaw.toLowerCase();
+          if (!skillName || skillName === "list") {
+            const lines = [`显式思考技能 (${skills.length}, 全部显式触发/零默认污染):`, ...skills.map((sk) => `- ${sk.name}${sk.disableModelInvocation ? " [opt-in]" : ""} — ${sk.description}`), "用法: /coord skill <name> [topic]"];
+            return ws.emitMessage(ctx, lines.join("\n"));
+          }
+          const matched = skills.find((sk) => sk.name.toLowerCase() === skillName);
+          if (!matched) return ws.emitMessage(ctx, `未找到内置技能 "${skillNameRaw}"。可用技能: ${skills.map((sk) => sk.name).join(", ") || "无"}`);
+          const prompt = [`[Explicit Opt-In Skill: ${matched.name}]`, matched.body, ...(topic ? ["", `Target / Topic: ${topic}`] : [])].join("\n");
+          sendInteractiveTurnMessage(pi, ws, ctx, "omp-enhance-skill", prompt);
+          return;
         }
-        if (sub === "untrust") {
-          const targetWs = hub.revokeProjectTrust(rest || undefined, ws, ctx);
-          await ws.syncActiveRole(ctx);
-          hub.syncGlobalUi(ctx, ws);
-          const uiText = `○ 已撤销项目目录信任: ${targetWs.cwd}（仅使用内置与全局角色及设置）`;
-          return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nUntrusted project: ${targetWs.cwd}` });
+        if (sub === "btw") {
+          if (!rest) return ws.emitMessage(ctx, "用法: /coord btw <顺便问一句> — 通过主会话 followUp 发起单轮工具级只读侧问（硬拦截所有写操作与改流动作；如需独立侧栏上下文请用原生 /btw）。");
+          const snap = hub.getEffectiveSnapshot(ws);
+          const activeNote = snap.flowId && snap.status === "running"
+            ? `Active Flow (READ-ONLY — do NOT pause, cancel, steer, revise, or re-dispatch): ${snap.flowId} [${snap.status}${snap.remoteOwnerPid ? ` · remote pid=${snap.remoteOwnerPid}` : ""}] · ${snap.goal}`
+            : "Read-only side query — do NOT edit files, run mutating commands, or start/modify any Flow.";
+          const prompt = ["[BTW · Non-Disruptive Side Query (tool-enforced read-only followUp)]", activeNote, `Question: ${rest}`, "Answer concisely and directly, then let any background work continue untouched."].join("\n");
+          hub.inputSync.markBtwTurn(ws.getSessionId(ctx));
+          sendInteractiveTurnMessage(pi, ws, ctx, "omp-enhance-btw", prompt);
+          return;
+        }
+        if (sub === "trust" || sub === "untrust") {
+          const isTrust = sub === "trust", targetWs = isTrust ? hub.grantProjectTrust(rest || undefined, ws, ctx) : hub.revokeProjectTrust(rest || undefined, ws, ctx);
+          await ws.syncActiveRole(ctx); hub.syncGlobalUi(ctx, ws);
+          const uiText = isTrust ? `✓ 已信任项目目录: ${targetWs.cwd}（已启用项目级 .omp/* 角色与设置覆盖）` : `○ 已撤销项目目录信任: ${targetWs.cwd}（仅使用内置与全局角色及设置）`;
+          return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\n${isTrust ? "Trusted" : "Untrusted"} project: ${targetWs.cwd}` });
         }
         const curRoleId = ws.getSessionRoleId(ctx);
         if (sub === "off" || (sub === "toggle" && curRoleId === "coordinator")) {
@@ -157,24 +228,18 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
         if (!sub || sub === "on" || sub === "toggle") {
           const coord = ws.roles.get("coordinator");
           if (!coord) return ws.emitMessage(ctx, '未找到内置角色 "coordinator"。');
-          const modelInfo = detectHostModel(pi, ctx);
-          const noModelWarn = modelInfo.known && !modelInfo.label
-            ? "（⚠ 当前尚未配置默认模型，请先在 OMP 中执行 /login 登录或 /model 选择模型后再发送需求）"
-            : "";
+          const modelInfo = detectHostModel(pi, ctx), noModelWarn = modelInfo.known && !modelInfo.label ? "（⚠ 当前尚未配置默认模型，请先在 OMP 中执行 /login 登录或 /model 选择模型后再发送需求）" : "";
           if (curRoleId === coord.id) {
             await ws.syncActiveRole(ctx);
-            const uiText = noModelWarn
-              ? `✓ 总秘书模式已在运行中${noModelWarn}（输入 /coord off 退回标准 OMP）。`
-              : "✓ 总秘书模式已在运行中 — 直接用自然语言吩咐任务即可（输入 /coord off 退回标准 OMP）。";
+            const uiText = noModelWarn ? `✓ 总秘书模式已在运行中${noModelWarn}（输入 /coord off 退回标准 OMP）。` : "✓ 总秘书模式已在运行中 — 直接用自然语言吩咐任务即可（输入 /coord off 退回标准 OMP）。";
             return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nActive role: ${coord.id} [${coord.source}]` });
           }
           await ws.applyActiveRole(coord.id, ctx, true);
-          const uiText = noModelWarn
-            ? `✓ 总秘书模式已开启${noModelWarn}（输入 /coord off 退回标准 OMP）。`
-            : "✓ 总秘书模式已开启 — 直接用自然语言描述需求，方案确认后自动派发后台专员（输入 /coord off 退回标准 OMP）。";
+          const manualNote = ws.settings.flowRoutingMode === "manual" ? `；注意：当前派单模式为 manual${routingSourceLabel(ws).detail}，不会自动派发后台专员` : "，方案确认后自动派发后台专员";
+          const uiText = noModelWarn ? `✓ 总秘书模式已开启${noModelWarn}（输入 /coord off 退回标准 OMP）。` : `✓ 总秘书模式已开启 — 直接用自然语言描述需求${manualNote}（输入 /coord off 退回标准 OMP）。`;
           return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nActive role: ${coord.id} [${coord.source}]` });
         }
-        return ws.emitMessage(ctx, "用法: /coord | /coord off | /coord status | /coord trust <dir> | /coord untrust <dir>");
+        return ws.emitMessage(ctx, "用法: /coord | /coord off | /coord status | /coord skill [list|<name> [topic]] | /coord btw <question> | /coord trust <dir>");
       } catch (err) {
         hub.getWorkspace(ctx).emitMessage(ctx, err instanceof Error ? err.message : String(err));
       }
@@ -203,7 +268,7 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
         const ws = hub.getWorkspace(ctx);
         ws.refresh(ctx);
         const studioDeps = (): RoleStudioDeps => ({
-          cwd: ws.cwd, globalRolesDir: ws.globalRolesDir, builtinRolesDir: ws.builtinRolesDir, pi, ctx,
+          cwd: ws.cwd, globalRolesDir: ws.globalRolesDir, builtinRolesDir: ws.builtinRolesDir, pi, ctx, isProjectTrusted: ws.isTrusted,
           getRoles: () => ws.roles, refreshRoles: () => ws.refresh(ctx), getSettings: () => ws.settings,
           getActiveRoleId: () => ws.getSessionRoleId(ctx), activateRole: (id) => ws.applyActiveRole(id, ctx, true),
           syncActiveRole: () => ws.syncActiveRole(ctx),
@@ -218,8 +283,9 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
         }
         if (!trimmed || head === "list") {
           const activeId = ws.getSessionRoleId(ctx), visible = listUserVisibleRoles(ws.roles);
-          const lines = [`专员与总控编制 (${visible.length}) · 当前前台: ${activeId ?? "off"}`];
-          for (const r of visible) lines.push(`${activeId === r.id ? "*" : " "} ${r.id} ${canRoleDispatch(r) ? "[总控入口]" : "[后台专员]"} [${r.source}]${r.model ? ` (${r.model})` : ""} — ${r.description || r.name}`.trimEnd());
+          const packsNote = ws.settings.enabledPacks?.length ? ` · 已启特化包: ${ws.settings.enabledPacks.join(", ")}` : " · 默认池: 纯通用底座";
+          const lines = [`专员与总控编制 (${visible.length}) · 当前前台: ${activeId ?? "off"}${packsNote}`];
+          for (const r of visible) lines.push(`${activeId === r.id ? "*" : " "} ${r.id} ${roleGroupBadge(r, ws.builtinRolesDir)} [${r.source}]${r.model ? ` (${r.model})` : ""} — ${r.description || r.name}`.trimEnd());
           return ws.emitMessage(ctx, lines.join("\n"));
         }
         if (head === "show") {
@@ -237,7 +303,9 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
             const targetDir = flags.has("--project") ? path.join(ws.cwd, ".omp", "roles") : ws.globalRolesDir;
             const created = scaffoldRoleFile({ id: roleId, description: desc.join(" "), targetDir, globalRolesDir: ws.globalRolesDir, readOnly: flags.has("--readonly"), overwrite: flags.has("--overwrite") });
             ws.refresh(ctx);
-            return ws.emitMessage(ctx, `Created role "${created.role.id}" [${created.source}] at ${created.filePath}`);
+            const untrustedWarn = flags.has("--project") && !ws.isTrusted
+              ? `\n⚠ 当前项目目录尚未信任，项目级角色暂未生效；请先执行 /coord trust ${ws.cwd}。` : "";
+            return ws.emitMessage(ctx, `Created role "${created.role.id}" [${created.source}] at ${created.filePath}${untrustedWarn}`);
           } catch (err) { return ws.emitMessage(ctx, err instanceof Error ? err.message : String(err)); }
         }
         if (head === "copy") {
@@ -250,7 +318,9 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
             const targetDir = flags.has("--project") ? path.join(ws.cwd, ".omp", "roles") : ws.globalRolesDir;
             const cloned = cloneRoleSpec({ sourceRole: srcRole, newId, description: desc.join(" "), targetDir, globalRolesDir: ws.globalRolesDir, overwrite: flags.has("--overwrite") });
             ws.refresh(ctx);
-            return ws.emitMessage(ctx, `Copied "${srcId}" to "${cloned.role.id}" [${cloned.source}] at ${cloned.filePath}`);
+            const untrustedWarn = flags.has("--project") && !ws.isTrusted
+              ? `\n⚠ 当前项目目录尚未信任，项目级角色暂未生效；请先执行 /coord trust ${ws.cwd}。` : "";
+            return ws.emitMessage(ctx, `Copied "${srcId}" to "${cloned.role.id}" [${cloned.source}] at ${cloned.filePath}${untrustedWarn}`);
           } catch (err) { return ws.emitMessage(ctx, err instanceof Error ? err.message : String(err)); }
         }
         if (head === "delete") {
@@ -282,7 +352,10 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
         }
         await ws.applyActiveRole(role.id, ctx, true);
         if (canRoleDispatch(role)) {
-          const uiText = "✓ 总秘书模式已开启 — 直接用自然语言描述需求，方案确认后自动派发后台专员（输入 /coord off 退回标准 OMP）。";
+          const manualNote = ws.settings.flowRoutingMode === "manual"
+            ? `；注意：当前派单模式为 manual${routingSourceLabel(ws).detail}，不会自动派发后台专员`
+            : "，方案确认后自动派发后台专员";
+          const uiText = `✓ 总秘书模式已开启 — 直接用自然语言描述需求${manualNote}（输入 /coord off 退回标准 OMP）。`;
           return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nActive role: ${role.id} [${role.source}]` });
         }
         ws.emitMessage(ctx, `Active role: ${role.id} [${role.source}]`);
@@ -291,16 +364,18 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
   });
 
   pi.registerCommand("flow", {
-    description: "打开跨项目只读监控窗 (/flow)、查看进度 (/flow status) 或紧急停止 (/flow cancel [flowId]).",
+    description: "打开跨项目只读监控窗 (/flow)、查看进度 (/flow status)、审计轨迹 (/flow trail [flowId]) 或紧急停止 (/flow cancel [flowId]).",
     getArgumentCompletions: (prefix: string) => {
-      if (/^cancel\s+/i.test(prefix)) {
-        const head = prefix.match(/^cancel\s+/i)![0], q = prefix.slice(head.length).trim().toLowerCase();
+      if (/^(?:cancel|trail)\s+/i.test(prefix)) {
+        const head = prefix.match(/^(?:cancel|trail)\s+/i)![0], q = prefix.slice(head.length).trim().toLowerCase();
+        const isCancel = /^cancel\s+/i.test(head);
         return hub.getAllFlowSummaries()
-          .filter((s) => (s.status === "running" || s.resumable) && s.flowId && (!q || s.flowId.toLowerCase().startsWith(q)))
+          .filter((s) => (!isCancel || s.status === "running" || s.resumable) && s.flowId && (!q || s.flowId.toLowerCase().startsWith(q)))
           .map((s) => ({ value: `${head}${s.flowId}`, label: s.flowId!, description: `${s.cwd} [${s.status}]` }));
       }
       const q = prefix.trim().toLowerCase();
-      return ["status", "cancel"].filter((v) => !q || v.startsWith(q)).map((v) => ({ value: v, label: v }));
+      const base = q ? ["status", "cancel", "trail"] : ["status", "cancel"];
+      return base.filter((v) => !q || v.startsWith(q)).map((v) => ({ value: v, label: v }));
     },
     handler: async (args: string, ctx: any) => {
       try {
@@ -310,11 +385,28 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           return ctx?.hasUI ? openFlowRoomOverlay({ ctx, getTargets: () => hub.getMonitorTargets(ws) }) : ws.emitMessage(ctx, renderMultiProjectFlowStatus(hub, ws));
         }
         if (first === "status") return ws.emitMessage(ctx, renderMultiProjectFlowStatus(hub, ws));
+        if (first === "trail") {
+          const reqId = restRaw.trim() || undefined;
+          const localId = ws.room.getSnapshot().flowId || (!ws.store.isClosed() ? ws.store.listFlowCheckpoints(1)[0]?.flowId : undefined);
+          let targetId = reqId || localId;
+          let targetWs = ws;
+          if (reqId) {
+            targetWs = hub.findWorkspaceByFlowId(reqId, ctx)
+              ?? hub.hydrateTrackedWorkspaces(ws, ctx).find((w) => existsSync(getDecisionTrailPath(w.cwd, reqId)))
+              ?? ws;
+          } else if (!targetId) {
+            const anySummary = hub.getAllFlowSummaries().find((s) => s.flowId);
+            if (anySummary?.flowId) { targetId = anySummary.flowId; targetWs = hub.getWorkspace(anySummary.cwd, ctx); }
+          }
+          if (!targetId) return ws.emitMessage(ctx, "当前受管项目暂无可审计的协作 Flow 轨迹。");
+          const audit = auditDecisionTrail(targetWs.cwd, targetId, targetWs.store);
+          return ws.emitMessage(ctx, `Project: ${targetWs.cwd} · Flow: ${targetId}\n${formatDecisionTrail(audit)}`);
+        }
         if (first === "cancel" || first === "stop") {
           const res = await executeCancelFlow(hub, ws, { flowId: restRaw || undefined }, ctx);
           return ws.emitMessage(ctx, res.cancelled ? `已中止项目 ${res.cwd} 的协作 Flow (${res.flowId ?? "flow"})。` : (res.reason ?? "当前没有正在运行的协作 Flow。"));
         }
-        return ws.emitMessage(ctx, "用法: /flow (打开跨项目只读监控窗) | /flow status | /flow cancel [flowId] — 派发或续跑任务请敲 /coord 用自然语言吩咐总秘书。");
+        return ws.emitMessage(ctx, "用法: /flow (打开跨项目只读监控窗) | /flow status | /flow trail [flowId] | /flow cancel [flowId] — 派发或续跑任务请敲 /coord 用自然语言吩咐总秘书。");
       } catch (err) { hub.getWorkspace(ctx).emitMessage(ctx, err instanceof Error ? err.message : String(err)); }
     },
   });

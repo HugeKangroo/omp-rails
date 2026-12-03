@@ -56,25 +56,46 @@ export function inferRoleSource(targetDir: string, globalRolesDir?: string): Rol
   return resolvedTarget.replaceAll(path.sep, "/").endsWith("/.omp/roles") ? "project" : "global";
 }
 
+function listPackDirs(baseDir: string): Array<{ pack: string; dir: string }> {
+  const packsRoot = path.join(baseDir, "packs");
+  if (!existsSync(packsRoot)) return [];
+  try {
+    return readdirSync(packsRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && ROLE_ID_PATTERN.test(e.name))
+      .map((e) => ({ pack: e.name.toLowerCase(), dir: path.join(packsRoot, e.name) }))
+      .sort((a, b) => a.pack.localeCompare(b.pack));
+  } catch { return []; }
+}
+
 export function discoverRolesWithDiagnostics(options: DiscoverRolesOptions): { roles: Map<string, RoleSpec>; diagnostics: RoleLoadDiagnostic[] } {
   const builtinDir = options.builtinRolesDir ?? DEFAULT_BUILTIN_ROLES_DIR;
   const globalDir = options.globalRolesDir ?? resolveDefaultGlobalRolesDir(options.profile);
   const projectDir = path.join(options.cwd, ".omp", "roles");
   const roles = new Map<string, RoleSpec>(), diagnostics: RoleLoadDiagnostic[] = [];
-  const tiers: Array<[string, RoleSource]> = [[builtinDir, "builtin"], [globalDir, "global"]];
+  const tiers: Array<[string, RoleSource, string | undefined]> = [
+    [builtinDir, "builtin", undefined],
+    ...listPackDirs(builtinDir).map(({ pack, dir }): [string, RoleSource, string] => [dir, "builtin", pack]),
+    [globalDir, "global", undefined],
+    ...listPackDirs(globalDir).map(({ pack, dir }): [string, RoleSource, string] => [dir, "global", pack]),
+  ];
   if (options.isProjectTrusted === false) {
-    const untrustedFiles = listYamlEntries(projectDir);
+    const untrustedFiles = [...listYamlEntries(projectDir), ...listPackDirs(projectDir).flatMap(({ dir }) => listYamlEntries(dir))];
     if (untrustedFiles.length > 0) diagnostics.push({ filePath: projectDir, source: "project", error: `Skipped ${untrustedFiles.length} project role file(s) in ${projectDir} because workspace is not trusted.` });
-  } else tiers.push([projectDir, "project"]);
+  } else {
+    tiers.push([projectDir, "project", undefined], ...listPackDirs(projectDir).map(({ pack, dir }): [string, RoleSource, string] => [dir, "project", pack]));
+  }
 
-  for (const [dir, source] of tiers) {
+  for (const [dir, source, inferredPack] of tiers) {
     const seenStems = new Set<string>();
     for (const file of sortRoleFilesYamlPreferred(listYamlEntries(dir))) {
       const filePath = path.join(dir, file), stem = file.replace(/\.ya?ml$/i, "");
       if (seenStems.has(stem)) diagnostics.push({ filePath, source, error: `Duplicate role definition for "${stem}" (.yaml and .yml both exist in ${dir}); ".yaml" takes precedence.` });
       seenStems.add(stem);
-      try { const role = parseRoleYaml(readFileSync(filePath, "utf8"), source, filePath); roles.set(role.id, role); }
-      catch (error) {
+      try {
+        const parsed = parseRoleYaml(readFileSync(filePath, "utf8"), source, filePath);
+        const role = inferredPack && !parsed.pack ? { ...parsed, pack: inferredPack } : parsed;
+        roles.set(role.id, role);
+      } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         if (options.strict || source === "builtin") throw new Error(`Failed to load role ${filePath}: ${detail}`);
         diagnostics.push({ filePath, source, error: detail });
@@ -85,10 +106,25 @@ export function discoverRolesWithDiagnostics(options: DiscoverRolesOptions): { r
 }
 export const discoverRoles = (options: DiscoverRolesOptions): Map<string, RoleSpec> => discoverRolesWithDiagnostics(options).roles;
 export function listUserVisibleRoles(roles: ReadonlyMap<string, RoleSpec>): RoleSpec[] {
+  const rank = (r: RoleSpec): number => (canRoleDispatch(r) ? 0 : !r.pack ? (r.source === "builtin" ? 1 : 2) : 3);
   return [...roles.values()].filter((role) => !isInternalRole(role)).sort((left, right) => {
-    const diff = (canRoleDispatch(left) ? 0 : 1) - (canRoleDispatch(right) ? 0 : 1);
-    return diff !== 0 ? diff : left.id.localeCompare(right.id);
+    const diff = rank(left) - rank(right);
+    if (diff !== 0) return diff;
+    if (left.pack !== right.pack) return (left.pack ?? "").localeCompare(right.pack ?? "");
+    return left.id.localeCompare(right.id);
   });
+}
+export function listDefaultActiveRoles(roles: ReadonlyMap<string, RoleSpec>, enabledPacks?: readonly string[]): RoleSpec[] {
+  const enabled = new Set((enabledPacks ?? []).map((p) => p.trim().toLowerCase()).filter(Boolean));
+  return listUserVisibleRoles(roles).filter((r) => !r.pack || enabled.has(r.pack.toLowerCase()));
+}
+export function listAvailableBuiltinPacks(roles: ReadonlyMap<string, RoleSpec>): Array<{ pack: string; roles: RoleSpec[] }> {
+  const byPack = new Map<string, RoleSpec[]>();
+  for (const r of listUserVisibleRoles(roles)) {
+    if (!r.pack) continue;
+    byPack.set(r.pack, [...(byPack.get(r.pack) ?? []), r]);
+  }
+  return [...byPack.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([pack, list]) => ({ pack, roles: list }));
 }
 export function saveRoleSpec(role: Omit<RoleSpec, "source" | "filePath" | "contentSha256">, targetDir: string, options?: { globalRolesDir?: string }): RoleSpec {
   const filePath = path.join(targetDir, `${role.id}.yaml`), source = inferRoleSource(targetDir, options?.globalRolesDir);
@@ -100,7 +136,11 @@ export function saveRoleSpec(role: Omit<RoleSpec, "source" | "filePath" | "conte
   writeAtomicUtf8(filePath, yamlText);
   return validated;
 }
-export const hasBuiltinRole = (id: string, builtinRolesDir?: string): boolean => findExactRoleFiles(builtinRolesDir ?? DEFAULT_BUILTIN_ROLES_DIR, id).length > 0;
+export function hasBuiltinRole(id: string, builtinRolesDir?: string): boolean {
+  const dir = builtinRolesDir ?? DEFAULT_BUILTIN_ROLES_DIR;
+  if (findExactRoleFiles(dir, id).length > 0) return true;
+  return listPackDirs(dir).some((p) => findExactRoleFiles(p.dir, id).length > 0);
+}
 export function resetRoleOverride(input: { id: string; targetDir: string }): boolean {
   let removed = false;
   for (const candidate of findExactRoleFiles(input.targetDir, input.id)) { rmSync(candidate, { force: true }); removed = true; }
@@ -118,6 +158,7 @@ export function cloneRoleSpec(input: {
   const saved = saveRoleSpec({
     id: input.newId, name: trimmedDesc || `${s.name} (copy)`, description: desc,
     ...(s.model !== undefined ? { model: s.model } : {}), ...(s.thinking !== undefined ? { thinking: s.thinking } : {}),
+    ...(s.tier !== undefined ? { tier: s.tier } : {}),
     stance: s.stance, method: [...s.method],
     permissions: {
       ...(s.permissions.capabilities ? { capabilities: [...s.permissions.capabilities] } : {}),
@@ -136,6 +177,7 @@ export function cloneRoleSpec(input: {
       ...(s.exit.expectedCoverage ? { expectedCoverage: structuredClone(s.exit.expectedCoverage) } : {}),
       ...(s.exit.evidenceContracts ? { evidenceContracts: structuredClone(s.exit.evidenceContracts) } : {}),
       ...(s.exit.requireTestExecution !== undefined ? { requireTestExecution: s.exit.requireTestExecution } : {}),
+      ...(s.exit.requireCommandVerification !== undefined ? { requireCommandVerification: s.exit.requireCommandVerification } : {}),
       ...(s.exit.requireAlgoDeliverables !== undefined ? { requireAlgoDeliverables: s.exit.requireAlgoDeliverables } : {}),
       criteria: [...s.exit.criteria],
     },

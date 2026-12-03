@@ -8,11 +8,12 @@ import type {
 } from "../core/graph-types.ts";
 import { evaluateHumanReply } from "./human-policy.ts";
 import {
-  areWaitingNodesSingleGroup, buildFlowGraphSnapshot, cloneState, computeHumanOptionsSig, dispatchSingleNode,
+  areNodeDependenciesSatisfied, areWaitingNodesSingleGroup, buildFlowGraphSnapshot, cloneState, computeHumanOptionsSig, dispatchSingleNode,
   emitTerminalCleanup, evaluateFlowSettlement, formatWaitingNodesReason, getNodeSpec, getUnmetResumeDependencies,
   handleMandateRevised, handleRejection, handleResilienceRecovery, makeNodeRuntime, normalizeWaitingQuestionKeyText,
   scheduleReadyNodes, type MachineTransitionOptions,
 } from "./machine-helpers.ts";
+import { syncWorkPackagesOnState } from "./work-packages.ts";
 import type { RoleSpec } from "../core/types.ts";
 
 export { areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, type MachineTransitionOptions };
@@ -166,11 +167,13 @@ export function transitionFlow(
           rt.questionsForUser = [];
           if (trimmedReply) {
             rt.lastReply = trimmedReply;
+            rt.pendingReplyText = trimmedReply;
             replyByNode.set(id, trimmedReply);
             commands.push({ type: "APPEND_BOARD", entry: { nodeId: id, kind: "user_steer", speaker: "user", target: id, text: trimmedReply } });
           }
         }
       }
+      syncWorkPackagesOnState(next, nowIso);
       scheduleReadyNodes(next, commands, nowIso, replyByNode);
       evaluateFlowSettlement(next, commands, nowIso, Boolean(event.targetNodeId));
       return finish();
@@ -222,7 +225,7 @@ export function transitionFlow(
       const rt = next.nodes[event.nodeId];
       if (!rt || isFlowTerminal(next.status)) return { state: next, commands };
       rt.status = "succeeded"; rt.endedAt = nowIso; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
-      rt.lastError = null; rt.lastRepairFeedback = null; rt.questionsForUser = [];
+      rt.lastError = null; rt.lastRepairFeedback = null; rt.questionsForUser = []; rt.escalatedModel = null;
       rt.sessionResidency = event.sessionWarm ? "warm" : "disposed";
       if (event.commitRef) rt.commitRef = event.commitRef;
       if (event.commitSha) {
@@ -234,6 +237,7 @@ export function transitionFlow(
       }
       next.lastHandoffId = event.handoff.id;
       commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "handoff", speaker: event.handoff.fromRole, target: event.handoff.toTarget, text: event.handoff.summary } });
+      syncWorkPackagesOnState(next, nowIso);
       scheduleReadyNodes(next, commands, nowIso);
       evaluateFlowSettlement(next, commands, nowIso);
       return finish();
@@ -245,6 +249,7 @@ export function transitionFlow(
       rt.questionsForUser = [...event.questions]; rt.sessionResidency = event.sessionWarm ? "warm" : "disposed";
       next.lastHandoffId = event.handoff.id;
       commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "handoff", speaker: event.handoff.fromRole, target: "user", text: `待确认: ${event.questions.join(" | ") || event.handoff.summary}` } });
+      syncWorkPackagesOnState(next, nowIso);
       evaluateFlowSettlement(next, commands, nowIso);
       return finish();
     }
@@ -260,6 +265,7 @@ export function transitionFlow(
       if (!rt || isFlowTerminal(next.status)) return { state: next, commands };
       rt.status = "blocked"; rt.endedAt = nowIso; rt.lastError = event.reason;
       if (event.handoff) { rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id; next.lastHandoffId = event.handoff.id; }
+      syncWorkPackagesOnState(next, nowIso);
       scheduleReadyNodes(next, commands, nowIso);
       evaluateFlowSettlement(next, commands, nowIso);
       return finish();
@@ -299,7 +305,7 @@ export function transitionFlow(
       commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "gate_result", speaker: event.nodeId, target: "all", text: `${event.passed ? "PASS" : "FAIL"} (${event.evidence.command}, exit=${event.evidence.exitCode})` } });
       if (event.passed) {
         rt.status = "succeeded"; rt.endedAt = nowIso; rt.lastError = null;
-        scheduleReadyNodes(next, commands, nowIso); evaluateFlowSettlement(next, commands, nowIso);
+        syncWorkPackagesOnState(next, nowIso); scheduleReadyNodes(next, commands, nowIso); evaluateFlowSettlement(next, commands, nowIso);
       } else {
         handleRejection(next, event.nodeId, event.feedback ?? `Gate "${event.evidence.command}" failed (exit ${event.evidence.exitCode}): ${event.evidence.outputSnippet}`, undefined, commands, nowIso, opts);
       }
@@ -369,6 +375,10 @@ export function transitionFlow(
       if (validated) {
         next.waves = validated.waves.map((w) => [...w]);
         for (const [id, w] of Object.entries(validated.waveByNode)) if (next.nodes[id]) next.nodes[id]!.waveIndex = w;
+      }
+      for (const id of next.nodeOrder) {
+        const rt = next.nodes[id]!, spec = getNodeSpec(next, id);
+        if (rt.status === "ready" && spec && !areNodeDependenciesSatisfied(next, spec)) rt.status = "pending";
       }
       commands.push({ type: "APPEND_BOARD", entry: { kind: "system", speaker: "coordinator", target: "all", text: `动态更新任务图 (+${addedCount} 节点, 跳过 ${patch.skipNodeIds?.length ?? 0} 节点)` } });
       scheduleReadyNodes(next, commands, nowIso);

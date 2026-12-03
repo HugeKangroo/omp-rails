@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { ROLE_CAPABILITIES, ROLE_THINKING_LEVELS, type RoleCapability, type RoleExitSpec, type RolePermissions, type RoleSource, type RoleSpec, type RoleThinkingLevel, type RoleWorkflowSpec } from "../core/types.ts";
+import { ROLE_CAPABILITIES, ROLE_THINKING_LEVELS, type RoleCapability, type RoleExitSpec, type RolePermissions, type RoleSource, type RoleSpec, type RoleThinkingLevel, type RoleTier, type RoleWorkflowSpec } from "../core/types.ts";
 import { parseExitEvidenceContractsYaml, parseExitExpectedCoverageYaml, parseRoleWorkflowYaml, serializeExitContractsYaml, serializeRoleWorkflowYaml } from "./workflow-yaml.ts";
 
 export { ROLE_THINKING_LEVELS };
 export const ROLE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
-const TOP_KEYS: Record<string, true> = { id: true, name: true, description: true, model: true, thinking: true, internal: true, stance: true, method: true, permissions: true, exit: true, workflow: true };
+const TOP_KEYS: Record<string, true> = { id: true, name: true, description: true, model: true, thinking: true, internal: true, pack: true, tier: true, stance: true, method: true, permissions: true, exit: true, workflow: true };
 const PERMISSION_KEYS: Record<string, true> = { capabilities: true, tools: true, deny_tools: true, writable: true, protected: true, dispatch: true, mcp: true };
-const EXIT_KEYS: Record<string, true> = { require_tool_evidence: true, required_tools: true, required_artifacts: true, required_checks: true, expected_coverage: true, evidence_contracts: true, require_test_execution: true, require_algo_deliverables: true, criteria: true };
+const EXIT_KEYS: Record<string, true> = { require_tool_evidence: true, required_tools: true, required_artifacts: true, required_checks: true, expected_coverage: true, evidence_contracts: true, require_test_execution: true, require_command_verification: true, require_algo_deliverables: true, criteria: true };
 
 function assertKeys(value: Record<string, unknown>, allowed: Record<string, true>, scope: string, filePath: string): void {
   for (const key of Object.keys(value)) if (!allowed[key]) throw new Error(`Unknown ${scope} field "${key}" in ${filePath}`);
@@ -39,130 +39,84 @@ export function formatYamlScalar(value: string): string {
 }
 
 export function computeRoleContentSha256(role: Omit<RoleSpec, "source" | "filePath" | "contentSha256">): string {
+  const p = role.permissions, e = role.exit;
   const canonical = {
-    id: role.id, name: role.name, description: role.description,
-    model: role.model ?? null, thinking: role.thinking ?? null, internal: role.internal ?? false,
-    stance: role.stance, method: role.method,
-    permissions: {
-      ...(role.permissions.capabilities ? { capabilities: role.permissions.capabilities } : {}),
-      tools: role.permissions.tools,
-      ...(role.permissions.denyTools ? { denyTools: role.permissions.denyTools } : {}),
-      writable: role.permissions.writable,
-      protected: role.permissions.protected,
-      dispatch: role.permissions.dispatch ?? false,
-      ...(role.permissions.mcp ? { mcp: true } : {}),
-    },
-    exit: {
-      requireToolEvidence: role.exit.requireToolEvidence,
-      requiredTools: role.exit.requiredTools ?? null,
-      requiredArtifacts: role.exit.requiredArtifacts ?? null,
-      ...(role.exit.requiredChecks ? { requiredChecks: role.exit.requiredChecks } : {}),
-      ...(role.exit.expectedCoverage ? { expectedCoverage: role.exit.expectedCoverage } : {}),
-      ...(role.exit.evidenceContracts ? { evidenceContracts: role.exit.evidenceContracts } : {}),
-      requireTestExecution: role.exit.requireTestExecution ?? false,
-      requireAlgoDeliverables: role.exit.requireAlgoDeliverables ?? false,
-      criteria: role.exit.criteria,
-    },
+    id: role.id, name: role.name, description: role.description, model: role.model ?? null, thinking: role.thinking ?? null, internal: role.internal ?? false,
+    ...(role.pack ? { pack: role.pack } : {}), ...(role.tier ? { tier: role.tier } : {}), stance: role.stance, method: role.method,
+    permissions: { ...(p.capabilities ? { capabilities: p.capabilities } : {}), tools: p.tools, ...(p.denyTools ? { denyTools: p.denyTools } : {}), writable: p.writable, protected: p.protected, dispatch: p.dispatch ?? false, ...(p.mcp ? { mcp: true } : {}) },
+    exit: { requireToolEvidence: e.requireToolEvidence, requiredTools: e.requiredTools ?? null, requiredArtifacts: e.requiredArtifacts ?? null, ...(e.requiredChecks ? { requiredChecks: e.requiredChecks } : {}), ...(e.expectedCoverage ? { expectedCoverage: e.expectedCoverage } : {}), ...(e.evidenceContracts ? { evidenceContracts: e.evidenceContracts } : {}), requireTestExecution: e.requireTestExecution ?? false, ...(e.requireCommandVerification ? { requireCommandVerification: true } : {}), requireAlgoDeliverables: e.requireAlgoDeliverables ?? false, criteria: e.criteria },
     ...(role.workflow ? { workflow: role.workflow } : {}),
   };
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
-export function parseRoleYaml(
-  yamlText: string,
-  source: RoleSource,
-  filePath: string,
-): RoleSpec {
+export function parseRoleYaml(yamlText: string, source: RoleSource, filePath: string): RoleSpec {
   let raw: unknown;
-  try { raw = Bun.YAML.parse(yamlText); } catch (error) {
-    throw new Error(`Failed to parse YAML role ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  try { raw = Bun.YAML.parse(yamlText); } catch (error) { throw new Error(`Failed to parse YAML role ${filePath}: ${error instanceof Error ? error.message : String(error)}`); }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error(`Role YAML in ${filePath} must be a plain object`);
   const roleYaml = raw as Record<string, unknown>;
   assertKeys(roleYaml, TOP_KEYS, "role", filePath);
-
   const id = stringValue(roleYaml.id, "id", filePath);
   if (!ROLE_ID_PATTERN.test(id)) throw new Error(`Invalid role id "${id}" in ${filePath}`);
   const stem = path.basename(filePath).replace(/\.ya?ml$/i, "");
   if (/\.ya?ml$/i.test(filePath) && stem !== id) throw new Error(`Role id "${id}" does not match filename "${stem}" in ${filePath}`);
-
   const name = roleYaml.name === undefined ? id : stringValue(roleYaml.name, "name", filePath);
   const description = roleYaml.description === undefined ? "" : stringValue(roleYaml.description, "description", filePath, true);
   const model = roleYaml.model === undefined ? undefined : stringValue(roleYaml.model, "model", filePath).trim();
-
   let thinking: RoleThinkingLevel | undefined;
   if (roleYaml.thinking !== undefined) {
     const rawThinking = stringValue(roleYaml.thinking, "thinking", filePath).trim();
     if (!ROLE_THINKING_LEVELS.includes(rawThinking as RoleThinkingLevel)) throw new Error(`thinking must be one of ${ROLE_THINKING_LEVELS.join(", ")} in ${filePath}`);
     thinking = rawThinking as RoleThinkingLevel;
   }
-
   let internal: boolean | undefined;
-  if (roleYaml.internal !== undefined) {
-    if (typeof roleYaml.internal !== "boolean") throw new Error(`internal must be a boolean in ${filePath}`);
-    internal = roleYaml.internal;
+  if (roleYaml.internal !== undefined) { if (typeof roleYaml.internal !== "boolean") throw new Error(`internal must be a boolean in ${filePath}`); internal = roleYaml.internal; }
+  const pack = roleYaml.pack === undefined ? undefined : stringValue(roleYaml.pack, "pack", filePath).trim().toLowerCase();
+  if (pack !== undefined && !ROLE_ID_PATTERN.test(pack)) throw new Error(`Invalid pack "${pack}" in ${filePath}`);
+  let tier: RoleTier | undefined;
+  if (roleYaml.tier !== undefined) {
+    const rawTier = stringValue(roleYaml.tier, "tier", filePath).trim().toLowerCase();
+    if (rawTier !== "brain" && rawTier !== "worker") throw new Error(`tier must be "brain" or "worker" in ${filePath}`);
+    tier = rawTier;
   }
-
-  const stance = stringValue(roleYaml.stance, "stance", filePath).replace(/\r\n/g, "\n");
-  const method = stringList(roleYaml.method, "method", filePath, false);
-
+  const stance = stringValue(roleYaml.stance, "stance", filePath).replace(/\r\n/g, "\n"), method = stringList(roleYaml.method, "method", filePath, false);
   let permissions: RolePermissions = {};
   if (roleYaml.permissions !== undefined) {
-    if (typeof roleYaml.permissions !== "object" || roleYaml.permissions === null || Array.isArray(roleYaml.permissions)) {
-      throw new Error(`permissions must be an object in ${filePath}`);
-    }
-    const permissionYaml = roleYaml.permissions as Record<string, unknown>;
-    assertKeys(permissionYaml, PERMISSION_KEYS, "permissions", filePath);
-    if (permissionYaml.dispatch !== undefined && typeof permissionYaml.dispatch !== "boolean") throw new Error(`permissions.dispatch must be a boolean in ${filePath}`);
-    if (permissionYaml.mcp !== undefined && typeof permissionYaml.mcp !== "boolean") throw new Error(`permissions.mcp must be a boolean in ${filePath}`);
+    if (typeof roleYaml.permissions !== "object" || roleYaml.permissions === null || Array.isArray(roleYaml.permissions)) throw new Error(`permissions must be an object in ${filePath}`);
+    const py = roleYaml.permissions as Record<string, unknown>;
+    assertKeys(py, PERMISSION_KEYS, "permissions", filePath);
+    if (py.dispatch !== undefined && typeof py.dispatch !== "boolean") throw new Error(`permissions.dispatch must be a boolean in ${filePath}`);
+    if (py.mcp !== undefined && typeof py.mcp !== "boolean") throw new Error(`permissions.mcp must be a boolean in ${filePath}`);
     permissions = {
-      ...(permissionYaml.capabilities === undefined ? {} : { capabilities: capabilityList(permissionYaml.capabilities, filePath) }),
-      ...(permissionYaml.tools === undefined ? {} : { tools: stringList(permissionYaml.tools, "permissions.tools", filePath) }),
-      ...(permissionYaml.deny_tools === undefined ? {} : { denyTools: stringList(permissionYaml.deny_tools, "permissions.deny_tools", filePath) }),
-      ...(permissionYaml.writable === undefined ? {} : { writable: stringList(permissionYaml.writable, "permissions.writable", filePath) }),
-      ...(permissionYaml.protected === undefined ? {} : { protected: stringList(permissionYaml.protected, "permissions.protected", filePath) }),
-      ...(permissionYaml.dispatch === undefined ? {} : { dispatch: permissionYaml.dispatch }),
-      ...(permissionYaml.mcp === undefined ? {} : { mcp: permissionYaml.mcp }),
+      ...(py.capabilities === undefined ? {} : { capabilities: capabilityList(py.capabilities, filePath) }), ...(py.tools === undefined ? {} : { tools: stringList(py.tools, "permissions.tools", filePath) }),
+      ...(py.deny_tools === undefined ? {} : { denyTools: stringList(py.deny_tools, "permissions.deny_tools", filePath) }), ...(py.writable === undefined ? {} : { writable: stringList(py.writable, "permissions.writable", filePath) }),
+      ...(py.protected === undefined ? {} : { protected: stringList(py.protected, "permissions.protected", filePath) }), ...(py.dispatch === undefined ? {} : { dispatch: py.dispatch }), ...(py.mcp === undefined ? {} : { mcp: py.mcp }),
     };
   }
-
   let exitSpec: RoleExitSpec = { requireToolEvidence: false, criteria: [] };
   if (roleYaml.exit !== undefined) {
-    if (typeof roleYaml.exit !== "object" || roleYaml.exit === null || Array.isArray(roleYaml.exit)) {
-      throw new Error(`exit must be an object in ${filePath}`);
-    }
-    const exitYaml = roleYaml.exit as Record<string, unknown>;
-    assertKeys(exitYaml, EXIT_KEYS, "exit", filePath);
-    const requireToolEvidence = exitYaml.require_tool_evidence === undefined ? false : exitYaml.require_tool_evidence;
+    if (typeof roleYaml.exit !== "object" || roleYaml.exit === null || Array.isArray(roleYaml.exit)) throw new Error(`exit must be an object in ${filePath}`);
+    const ey = roleYaml.exit as Record<string, unknown>;
+    assertKeys(ey, EXIT_KEYS, "exit", filePath);
+    const requireToolEvidence = ey.require_tool_evidence === undefined ? false : ey.require_tool_evidence;
     if (typeof requireToolEvidence !== "boolean") throw new Error(`exit.require_tool_evidence must be a boolean in ${filePath}`);
-    const requiredTools = exitYaml.required_tools === undefined ? undefined : stringList(exitYaml.required_tools, "exit.required_tools", filePath);
-    const requiredArtifacts = exitYaml.required_artifacts === undefined ? undefined : stringList(exitYaml.required_artifacts, "exit.required_artifacts", filePath);
-    const requiredChecks = exitYaml.required_checks === undefined ? undefined : stringList(exitYaml.required_checks, "exit.required_checks", filePath);
-    const expectedCoverage = exitYaml.expected_coverage === undefined ? undefined : parseExitExpectedCoverageYaml(exitYaml.expected_coverage, filePath);
-    const evidenceContracts = exitYaml.evidence_contracts === undefined ? undefined : parseExitEvidenceContractsYaml(exitYaml.evidence_contracts, filePath);
-    if (exitYaml.require_test_execution !== undefined && typeof exitYaml.require_test_execution !== "boolean") throw new Error(`exit.require_test_execution must be a boolean in ${filePath}`);
-    if (exitYaml.require_algo_deliverables !== undefined && typeof exitYaml.require_algo_deliverables !== "boolean") throw new Error(`exit.require_algo_deliverables must be a boolean in ${filePath}`);
-    const criteria = exitYaml.criteria === undefined ? [] : stringList(exitYaml.criteria, "exit.criteria", filePath);
+    const requiredTools = ey.required_tools === undefined ? undefined : stringList(ey.required_tools, "exit.required_tools", filePath);
+    const requiredArtifacts = ey.required_artifacts === undefined ? undefined : stringList(ey.required_artifacts, "exit.required_artifacts", filePath);
+    const requiredChecks = ey.required_checks === undefined ? undefined : stringList(ey.required_checks, "exit.required_checks", filePath);
+    const expectedCoverage = ey.expected_coverage === undefined ? undefined : parseExitExpectedCoverageYaml(ey.expected_coverage, filePath);
+    const evidenceContracts = ey.evidence_contracts === undefined ? undefined : parseExitEvidenceContractsYaml(ey.evidence_contracts, filePath);
+    if (ey.require_test_execution !== undefined && typeof ey.require_test_execution !== "boolean") throw new Error(`exit.require_test_execution must be a boolean in ${filePath}`);
+    if (ey.require_command_verification !== undefined && typeof ey.require_command_verification !== "boolean") throw new Error(`exit.require_command_verification must be a boolean in ${filePath}`);
+    if (ey.require_algo_deliverables !== undefined && typeof ey.require_algo_deliverables !== "boolean") throw new Error(`exit.require_algo_deliverables must be a boolean in ${filePath}`);
     exitSpec = {
-      requireToolEvidence,
-      ...(requiredTools !== undefined ? { requiredTools } : {}),
-      ...(requiredArtifacts !== undefined ? { requiredArtifacts } : {}),
-      ...(requiredChecks !== undefined ? { requiredChecks } : {}),
-      ...(expectedCoverage !== undefined ? { expectedCoverage } : {}),
-      ...(evidenceContracts !== undefined ? { evidenceContracts } : {}),
-      ...(exitYaml.require_test_execution !== undefined ? { requireTestExecution: exitYaml.require_test_execution } : {}),
-      ...(exitYaml.require_algo_deliverables !== undefined ? { requireAlgoDeliverables: exitYaml.require_algo_deliverables } : {}),
-      criteria,
+      requireToolEvidence, ...(requiredTools !== undefined ? { requiredTools } : {}), ...(requiredArtifacts !== undefined ? { requiredArtifacts } : {}),
+      ...(requiredChecks !== undefined ? { requiredChecks } : {}), ...(expectedCoverage !== undefined ? { expectedCoverage } : {}), ...(evidenceContracts !== undefined ? { evidenceContracts } : {}),
+      ...(ey.require_test_execution !== undefined ? { requireTestExecution: ey.require_test_execution } : {}), ...(ey.require_command_verification !== undefined ? { requireCommandVerification: ey.require_command_verification } : {}),
+      ...(ey.require_algo_deliverables !== undefined ? { requireAlgoDeliverables: ey.require_algo_deliverables } : {}), criteria: ey.criteria === undefined ? [] : stringList(ey.criteria, "exit.criteria", filePath),
     };
   }
-
-  const baseDraft = {
-    id, name, description,
-    ...(model !== undefined ? { model } : {}), ...(thinking !== undefined ? { thinking } : {}),
-    ...(internal !== undefined ? { internal } : {}), stance, method, permissions, exit: exitSpec,
-  };
-  const workflow: RoleWorkflowSpec | undefined = roleYaml.workflow !== undefined
-    ? parseRoleWorkflowYaml(roleYaml.workflow, { ...baseDraft, source, filePath, contentSha256: "" }, filePath) : undefined;
+  const baseDraft = { id, name, description, ...(model !== undefined ? { model } : {}), ...(thinking !== undefined ? { thinking } : {}), ...(internal !== undefined ? { internal } : {}), ...(pack !== undefined ? { pack } : {}), ...(tier !== undefined ? { tier } : {}), stance, method, permissions, exit: exitSpec };
+  const workflow: RoleWorkflowSpec | undefined = roleYaml.workflow !== undefined ? parseRoleWorkflowYaml(roleYaml.workflow, { ...baseDraft, source, filePath, contentSha256: "" }, filePath) : undefined;
   const draft = { ...baseDraft, ...(workflow ? { workflow } : {}) };
   return { ...draft, source, filePath, contentSha256: computeRoleContentSha256(draft) };
 }
@@ -176,6 +130,8 @@ export function serializeRoleYaml(role: Omit<RoleSpec, "source" | "filePath" | "
     ...(role.model !== undefined ? [`model: ${JSON.stringify(role.model)}`] : []),
     ...(role.thinking !== undefined ? [`thinking: ${formatYamlScalar(role.thinking)}`] : []),
     ...(role.internal !== undefined ? [`internal: ${role.internal}`] : []),
+    ...(role.pack !== undefined ? [`pack: ${formatYamlScalar(role.pack)}`] : []),
+    ...(role.tier !== undefined ? [`tier: ${formatYamlScalar(role.tier)}`] : []),
     stanceHeader, ...stanceLines, "method:", ...role.method.map((step) => `  - ${JSON.stringify(step)}`),
   ];
   const arr = (k: string, v: readonly string[]) => `  ${k}: [${v.map((i) => JSON.stringify(i)).join(", ")}]`;
@@ -190,14 +146,15 @@ export function serializeRoleYaml(role: Omit<RoleSpec, "source" | "filePath" | "
     if (dispatch !== undefined) lines.push(`  dispatch: ${dispatch}`);
     if (mcp !== undefined) lines.push(`  mcp: ${mcp}`);
   }
-  const { requireToolEvidence, requiredTools, requiredArtifacts, requiredChecks, expectedCoverage, evidenceContracts, requireTestExecution, requireAlgoDeliverables, criteria } = role.exit;
-  if (requireToolEvidence || requiredTools !== undefined || requiredArtifacts !== undefined || requiredChecks !== undefined || expectedCoverage !== undefined || evidenceContracts !== undefined || requireTestExecution !== undefined || requireAlgoDeliverables !== undefined || criteria.length > 0) {
+  const { requireToolEvidence, requiredTools, requiredArtifacts, requiredChecks, expectedCoverage, evidenceContracts, requireTestExecution, requireCommandVerification, requireAlgoDeliverables, criteria } = role.exit;
+  if (requireToolEvidence || requiredTools !== undefined || requiredArtifacts !== undefined || requiredChecks !== undefined || expectedCoverage !== undefined || evidenceContracts !== undefined || requireTestExecution !== undefined || requireCommandVerification !== undefined || requireAlgoDeliverables !== undefined || criteria.length > 0) {
     lines.push("exit:", `  require_tool_evidence: ${requireToolEvidence}`);
     if (requiredTools !== undefined) lines.push(arr("required_tools", requiredTools));
     if (requiredArtifacts !== undefined) lines.push(arr("required_artifacts", requiredArtifacts));
     if (requiredChecks !== undefined) lines.push(arr("required_checks", requiredChecks));
     lines.push(...serializeExitContractsYaml(expectedCoverage, evidenceContracts));
     if (requireTestExecution !== undefined) lines.push(`  require_test_execution: ${requireTestExecution}`);
+    if (requireCommandVerification !== undefined) lines.push(`  require_command_verification: ${requireCommandVerification}`);
     if (requireAlgoDeliverables !== undefined) lines.push(`  require_algo_deliverables: ${requireAlgoDeliverables}`);
     if (criteria.length > 0) lines.push("  criteria:", ...criteria.map((i) => `    - ${JSON.stringify(i)}`));
   }

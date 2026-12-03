@@ -95,6 +95,10 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
       supervisorInitialDelaySec: 5,
       flowMaxRepairRounds: 10,
       flowRoutingMode: "auto",
+      brainModel: "",
+      workerModel: "",
+      escalateToBrainAfterFailures: 2,
+      enabledPacks: [],
     });
 
     // Parent monorepo .omp/plugin-overrides.json applies to nested packages/sub cwd
@@ -119,6 +123,10 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
       supervisorInitialDelaySec: 600,
       flowMaxRepairRounds: 0,
       flowRoutingMode: "ask",
+      brainModel: "",
+      workerModel: "",
+      escalateToBrainAfterFailures: 2,
+      enabledPacks: [],
     });
 
     // Deprecated .omp/enhance.yaml is IGNORED (never applied!) and emits a single clear deprecation warning
@@ -140,6 +148,10 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
       supervisorInitialDelaySec: 600,
       flowMaxRepairRounds: 0,
       flowRoutingMode: "ask",
+      brainModel: "",
+      workerModel: "",
+      escalateToBrainAfterFailures: 2,
+      enabledPacks: [],
     });
     expect(depWarnings).toHaveLength(1);
     expect(depWarnings[0]).toContain("Deprecated config file");
@@ -389,7 +401,7 @@ describe("Role Studio strict UI, glob parsing, coordinator/specialist grouping, 
         async select(title: string, options: string[]) {
           // Internal supervisor must NEVER appear in Role Studio picker options
           expect(options.some((opt) => opt.includes("supervisor"))).toBe(false);
-          if (title.includes("[后台专员]")) specialistEditorMenus.push(options);
+          if (title.startsWith("Role Studio · ") && !title.includes("[总控入口]")) specialistEditorMenus.push(options);
           const next = selectQueue.shift();
           if (next !== undefined) {
             expect(options).toContain(next);
@@ -510,23 +522,26 @@ describe("Role Studio strict UI, glob parsing, coordinator/specialist grouping, 
     expect(parseOverlayKey("\x1b[32;1:1u")).toBe("space");
     expect(parseOverlayKey("\x1b[13;1:1u")).toBe("enter");
 
-    // Visible order: [coordinator (0), algo (1), dev (2), planner (3), qa (4), reviewer (5), vision (6)]
+    // Visible order: [coordinator (0), planner (1), reviewer (2), verifier (3), vision (4), worker (5), algo (6), optimizer (7), dev (8), qa (9)]
     expect(listUserVisibleRoles(h.getRoles()).map((r) => r.id)).toEqual([
-      "coordinator", "algo", "dev", "planner", "qa", "reviewer", "vision",
+      "coordinator", "planner", "reviewer", "verifier", "vision", "worker", "algo", "optimizer", "dev", "qa",
     ]);
 
     // Drive custom overlay:
-    // 1) Enter on coordinator (idx 0) activates coordinator; second open + Enter on coordinator toggles back to off (null)!
-    // 2) Move down 4 to qa (idx 4), press dead 'h' (ignored!), then Enter -> opens openRoleEditor("qa") directly WITHOUT foreground activation!
+    // 1) Unified Enter semantics: Enter on coordinator (idx 0) ALWAYS opens openRoleEditor("coordinator"), where user can enable/disable it; pressing x returns to standard OMP!
+    // 2) Move down 9 to qa (idx 9), press dead 'h' (ignored!), then Enter -> opens openRoleEditor("qa") directly WITHOUT foreground activation!
     const renderedFrames: string[][] = [];
     const customScripts: string[][] = [
-      ["\x1b[13;1:1u"], // Enter on coordinator (idx 0) -> activates coordinator
-      ["\x1b[13;1:1u"], // Enter on coordinator again -> toggles back to off (null)
-      ["\x1b[1;1:1B", "\x1b[1;1:1B", "\x1b[1;1:1B", "\x1b[1;1:1B", "h", "\x1b[13;1:1u"], // down 4 -> qa(4), 'h' is ignored, Enter opens editor!
+      ["\x1b[13;1:1u"], // Enter on coordinator (idx 0) -> opens openRoleEditor("coordinator")
+      ["\x1b[27u"],      // Esc closes studio after enabling coordinator inside editor
+      ["x"],             // x switches back to off (null)
+      [...Array(9).fill("\x1b[1;1:1B"), "h", "\x1b[13;1:1u"], // down 9 -> qa(9), 'h' is ignored, Enter opens editor!
       ["\x1b[32;1:1u", "\x1b[13;1:1u"],               // Space (uncheck `apply_patch`) + Enter in checkbox overlay
       ["\x1b[27::27;1:1u"],                           // Kitty Esc with colon sub-params exits studio cleanly!
     ];
     const selectScripts: Array<string | undefined> = [
+      '在当前会话启用 "coordinator"',
+      "返回",
       "高级路径与工具设置",
       `可用工具列表: [${qaBefore.permissions.tools!.join(", ")}]`,
       "返回",
@@ -562,8 +577,10 @@ describe("Role Studio strict UI, glob parsing, coordinator/specialist grouping, 
     expect(h.getActiveRoleId()).toBeNull();
     const homeLines = renderedFrames[0]!.join("\n");
     expect(homeLines).toContain("[总控入口] coordinator");
-    expect(homeLines).toContain("[后台专员] planner");
-    expect(homeLines).toContain("↑↓ 选择 · Enter 配置/切换 · n 新建 · c 拷贝 · x 退回标准OMP · Esc/q 关闭面板");
+    expect(homeLines).toContain("[通用默认] planner");
+    expect(homeLines).toContain("[通用默认] worker");
+    expect(homeLines).toContain("[特化:software] qa");
+    expect(homeLines).toContain("↑↓ 选择 · Enter 打开配置 · n 新建 · c 拷贝 · x 退回标准OMP · Esc/q 关闭面板");
     expect(homeLines).not.toContain("h 交接");
     expect(homeLines).not.toContain("x 关闭(Off)");
     expect(homeLines).not.toContain("supervisor");
@@ -639,8 +656,8 @@ describe("ompEnhance slash-command economy, Tab completions, and protection of a
 
     const cliCtx = { cwd, hasUI: false, ui: { notify() {}, setStatus() {} } };
 
-    // All 8 built-in roles MUST be protected from CLI deletion
-    for (const builtinId of ["algo", "coordinator", "dev", "planner", "qa", "reviewer", "supervisor", "vision"]) {
+    // All 11 built-in roles (universal defaults + built-in packs + internal supervisor) MUST be protected from CLI deletion
+    for (const builtinId of ["algo", "coordinator", "dev", "optimizer", "planner", "qa", "reviewer", "supervisor", "verifier", "vision", "worker"]) {
       await roleCmd.handler(`delete ${builtinId}`, cliCtx);
       expect(messages.at(-1)).toContain(`Built-in role "${builtinId}" cannot be deleted`);
     }

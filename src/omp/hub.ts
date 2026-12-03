@@ -3,7 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { diffSnapshots, snapshotWorkspace } from "../core/fs.ts";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
-import { resolveDefaultGlobalRolesDir } from "../core/settings.ts";
+import { resolveDefaultGlobalRolesDir, resolveEffectiveRoleModelSpec } from "../core/settings.ts";
 import { captureProcessStartToken, computeSettlementKey, type OutboxRecord, type WaitingGuardPatch } from "../core/store.ts";
 import type { BackgroundJob, HandoffEnvelope, Mandate } from "../core/types.ts";
 import { createAndVerifyHandoff } from "../flow/handoff.ts";
@@ -14,7 +14,7 @@ import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import type { FlowMonitorTarget } from "../ui/flow-room.ts";
 import { captureUserTranscriptCursor, collectAllWorkspaceFlowSummaries, deliverClaimedOutboxRecords, isHostSubagentSession, normalizeRecipientSessionId } from "./flow-delivery.ts";
 import { FlowInputSyncCoordinator } from "./flow-input-sync.ts";
-import { collectTrustedPeerProjectRoles, formatFlowEventReport, persistSecondaryProject, readHubProjectsMap, resolveHubProjectsFilePath, type HubFlowSummary } from "./hub-helpers.ts";
+import { collectTrustedPeerProjectRoles, collectWorkspaceFlowSnapshots, formatFlowEventReport, persistSecondaryProject, readHubProjectsMap, resolveHubProjectsFilePath, type HubFlowSummary } from "./hub-helpers.ts";
 import { evaluateWorkspaceTrust, grantProjectTrust, resolveTrustedProjectsFilePath, revokeProjectTrust } from "./trust.ts";
 import { createManagedWorkspace, type BackgroundFlowSettlement, type ManagedWorkspace } from "./workspace.ts";
 
@@ -388,7 +388,11 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     getMonitorTargets(primaryWs?: ManagedWorkspace): FlowMonitorTarget[] {
       if (primaryWs) hydrateTrackedProjectsFor(primaryWs.cwd, undefined);
       const ordered = primaryWs ? [primaryWs, ...[...workspaces.values()].filter((w) => w.cwd !== primaryWs.cwd)] : [...workspaces.values()];
-      return ordered.map((w) => ({ cwd: w.cwd, room: w.room, getSnapshot: () => getEffectiveSnapshotFor(w) }));
+      return ordered.map((w) => ({
+        cwd: w.cwd, room: w.room, getSnapshot: () => getEffectiveSnapshotFor(w),
+        listSnapshots: () => collectWorkspaceFlowSnapshots(w),
+        cancelFlowById: (fid, guard) => (!w.store.isClosed() ? w.store.cancelFlowCheckpoint(fid, undefined, guard) : { cancelled: false, reason: "Store closed." }),
+      }));
     },
     getAllFlowSummaries: () => collectAllWorkspaceFlowSummaries(workspaces.values()),
     getAllJobs(status?: BackgroundJob["status"]): BackgroundJob[] {
@@ -410,7 +414,9 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
           continue;
         }
         const qHint = s.questionsForUser?.length ? ` questions=${JSON.stringify(s.questionsForUser)}` : "";
-        lines.push(`[flow ${s.flowId}] cwd=${s.cwd} status=${s.status} chain=${s.roleChain.join("->")} stage=${s.currentIndex + 1}/${Math.max(1, s.roleChain.length)} goal=${JSON.stringify(s.goal)}${qHint}`);
+        const r = s.recoverySummary;
+        const recHint = r ? ` owner=${r.ownerPid ?? "none"} existing=${JSON.stringify(r.existingArtifacts.slice(0, 4))} missing=${JSON.stringify(r.missingExpectedArtifacts.slice(0, 4))}` : "";
+        lines.push(`[flow ${s.flowId}] cwd=${s.cwd} status=${s.status} chain=${s.roleChain.join("->")} stage=${s.currentIndex + 1}/${Math.max(1, s.roleChain.length)} goal=${JSON.stringify(s.goal)}${qHint}${recHint}`);
       }
       for (const j of hub.getAllRunningJobs()) lines.push(`[job ${j.jobId}] cwd=${j.cwd} status=${j.status} pid=${j.pid} cmd=${JSON.stringify(j.command)}`);
       return lines;
@@ -425,7 +431,8 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         return;
       }
       if (!fgWs.settings.showStatusBar) { try { ctx?.ui?.setStatus?.("omp-enhance", undefined); } catch {} return; }
-      const rolePart = role ? `enhance:${role.id}${role.model ? ` (${role.model})` : ""}` : "enhance:bg";
+      const effModel = role ? resolveEffectiveRoleModelSpec(role, fgWs.settings) : undefined;
+      const rolePart = role ? `enhance:${role.id}${effModel ? ` (${effModel})` : ""}` : "enhance:bg";
       const flowPart = runningFlows.length === 1 ? ` · flow:${runningFlows[0]!.roleChain.join("→")}` : runningFlows.length > 1 ? ` · flows:${runningFlows.length} running` : "";
       const waitPart = waitingFlows.length > 0 ? ` · waiting_input:${waitingFlows.length}` : "";
       const jobPart = runningJobs.length > 0 ? ` · jobs:${runningJobs.length}` : "";

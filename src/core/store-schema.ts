@@ -4,12 +4,12 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type {
-  ArtifactDigestKind, ArtifactRecord, BackgroundJob, ConsultationRecord, EpistemicItem, EpistemicKind, EpistemicStatus,
+  ArtifactDigestKind, ArtifactRecord, BackgroundJob, CheckAssertionSpec, ConsultationRecord, EpistemicItem, EpistemicKind, EpistemicStatus,
   EvidenceContractSpec, ExpectedCoverageSpec, ExternalSourceRecord, FlowLeaseMode, FlowMachineState, FlowStageTrace, FlowUserSteer,
   HandoffEnvelope, JobStatus, Mandate, MandateStageDraft, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 28;
+export const CURRENT_SCHEMA_VERSION = 30;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
 export const STEERABLE_FLOW_STATUSES: ReadonlySet<string> = new Set(["running", "waiting_input", "interrupted", "failed"]);
 const DIRECTED_STEER_RE = /^(?:\[@([a-zA-Z0-9][a-zA-Z0-9_-]*)\]|@([a-zA-Z0-9][a-zA-Z0-9_-]*))\s+([\s\S]+)$/;
@@ -87,7 +87,7 @@ export const SCHEMA_TABLES = [
   "CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, mandate_id TEXT REFERENCES mandates(id) ON DELETE SET NULL, mandate_rev INTEGER, hypothesis_id TEXT, idempotency_key TEXT, command TEXT NOT NULL, cwd TEXT NOT NULL, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, owner_pid INTEGER, process_start_token TEXT, log_path TEXT NOT NULL, exit_file_path TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, started_at TEXT NOT NULL, ended_at TEXT);",
   "CREATE TABLE IF NOT EXISTS flow_runs (flow_id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE, goal TEXT NOT NULL, cwd TEXT, role_chain TEXT NOT NULL, status TEXT NOT NULL, current_index INTEGER NOT NULL, repair_round INTEGER NOT NULL, last_handoff_id TEXT, max_repair_rounds INTEGER NOT NULL, snapshot_json TEXT NOT NULL, owner_pid INTEGER, owner_start_token TEXT, lease_token TEXT, state_version INTEGER NOT NULL DEFAULT 0, next_stage_seq INTEGER, last_rejection_sig TEXT, user_steers TEXT, updated_at TEXT NOT NULL);",
   "CREATE TABLE IF NOT EXISTS project_leases (lease_key TEXT PRIMARY KEY, flow_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_start_token TEXT, lease_token TEXT, acquired_at TEXT NOT NULL);",
-  "CREATE TABLE IF NOT EXISTS flow_steers (seq INTEGER PRIMARY KEY AUTOINCREMENT, steer_id TEXT UNIQUE NOT NULL, flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, text TEXT NOT NULL, target_role TEXT, created_at TEXT NOT NULL, consumed_at TEXT, consumed_by_stage TEXT);",
+  "CREATE TABLE IF NOT EXISTS flow_steers (seq INTEGER PRIMARY KEY AUTOINCREMENT, steer_id TEXT UNIQUE NOT NULL, flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, text TEXT NOT NULL, target_role TEXT, source TEXT, evidence_ref TEXT, created_at TEXT NOT NULL, consumed_at TEXT, consumed_by_stage TEXT);",
 ].join("\n");
 
 export const SCHEMA_INDEXES = [
@@ -105,7 +105,7 @@ export const SCHEMA_INDEXES = [
 
 export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: string]> = [
   ["mandates", "session_id", "TEXT"], ["mandates", "flow_id", "TEXT"], ["mandates", "user_prompt", "TEXT"],
-  ["mandates", "expected_coverage", "TEXT"], ["mandates", "evidence_contracts", "TEXT"], ["mandates", "stage_draft", "TEXT"],
+  ["mandates", "expected_coverage", "TEXT"], ["mandates", "evidence_contracts", "TEXT"], ["mandates", "check_assertions", "TEXT"], ["mandates", "stage_draft", "TEXT"],
   ["epistemic_items", "mandate_rev", "INTEGER"],
   ["artifacts", "digest_kind", "TEXT"],
   ["handoffs", "node_id", "TEXT"], ["handoffs", "deleted_files", "TEXT"], ["handoffs", "questions_for_user", "TEXT"],
@@ -117,11 +117,12 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
   ["flow_runs", "lease_token", "TEXT"], ["flow_runs", "state_version", "INTEGER DEFAULT 0"],
   ["flow_runs", "next_stage_seq", "INTEGER"], ["flow_runs", "last_rejection_sig", "TEXT"], ["flow_runs", "user_steers", "TEXT"],
   ["project_leases", "lease_token", "TEXT"],
+  ["flow_steers", "source", "TEXT"], ["flow_steers", "evidence_ref", "TEXT"],
 ];
 
 export interface MandateRow {
   id: string; rev: number; goal: string; user_prompt?: string | null; constraints: string; acceptance: string; stage_draft?: string | null;
-  expected_coverage?: string | null; evidence_contracts?: string | null;
+  expected_coverage?: string | null; evidence_contracts?: string | null; check_assertions?: string | null;
   status: MandateStatus; session_id: string | null; flow_id: string | null; created_at: string; updated_at: string;
 }
 export interface EpistemicRow {
@@ -146,18 +147,20 @@ export interface LeaseRow {
 }
 export interface SteerRow {
   seq: number; steer_id: string; flow_id: string; text: string; target_role: string | null;
+  source?: string | null; evidence_ref?: string | null;
   created_at: string; consumed_at: string | null; consumed_by_stage: string | null;
 }
 
 export const toMandate = (r: MandateRow): Mandate => {
   const expectedCoverage = r.expected_coverage != null ? safeParseArray<ExpectedCoverageSpec>(r.expected_coverage) : undefined;
   const evidenceContracts = r.evidence_contracts != null ? safeParseArray<EvidenceContractSpec>(r.evidence_contracts) : undefined;
+  const checkAssertions = r.check_assertions != null ? safeParseArray<CheckAssertionSpec>(r.check_assertions) : undefined;
   const stageDraft = r.stage_draft != null ? safeParseObject<MandateStageDraft>(r.stage_draft) : null;
   return {
     id: r.id, rev: r.rev, goal: r.goal, ...(r.user_prompt ? { userPrompt: r.user_prompt } : {}),
     constraints: safeParseArray(r.constraints), acceptance: safeParseArray(r.acceptance),
     ...(stageDraft ? { stageDraft } : {}), ...(expectedCoverage !== undefined ? { expectedCoverage } : {}),
-    ...(evidenceContracts !== undefined ? { evidenceContracts } : {}), status: r.status,
+    ...(evidenceContracts !== undefined ? { evidenceContracts } : {}), ...(checkAssertions !== undefined ? { checkAssertions } : {}), status: r.status,
     ...(r.session_id ? { sessionId: r.session_id } : {}), ...(r.flow_id ? { flowId: r.flow_id } : {}),
     createdAt: r.created_at, updatedAt: r.updated_at,
   };
@@ -202,6 +205,8 @@ export const toJob = (r: JobRow): BackgroundJob => ({
 });
 export const toFlowSteer = (r: SteerRow): FlowUserSteer => ({
   steerId: r.steer_id, seq: r.seq, text: r.text, ...(r.target_role ? { targetRole: r.target_role } : {}),
+  ...(r.source === "user" || r.source === "coordinator" ? { source: r.source } : {}),
+  ...(r.evidence_ref ? { evidenceRef: r.evidence_ref } : {}),
   createdAt: r.created_at, consumedAt: r.consumed_at, consumedByStage: r.consumed_by_stage,
 });
 export const toFlowCheckpoint = (row: Record<string, unknown>, tableSteers?: readonly FlowUserSteer[]): PersistedFlowCheckpoint => {
@@ -253,127 +258,86 @@ export const inferStoreCwd = (dbPath: string, flowCwd?: string | null): string =
 };
 
 export function normalizeCheckpointSteer(
-  steer: { steerId?: string; text: string; targetRole?: string | null; createdAt?: string }, fallbackTs: string,
+  steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }, fallbackTs: string,
 ): FlowUserSteer & { steerId: string } {
   const clean = steer.text.trim();
   if (!clean) throw new Error("Steer text must not be empty.");
   const steerId = steer.steerId?.trim() || `steer-${randomUUID()}`;
+  const meta = { ...(steer.source ? { source: steer.source } : {}), ...(steer.evidenceRef?.trim() ? { evidenceRef: steer.evidenceRef.trim() } : {}) };
   if (steer.targetRole !== undefined) {
     const t = steer.targetRole?.trim() || null;
-    return { steerId, text: clean, ...(t && t !== "supervisor" ? { targetRole: t } : {}), createdAt: steer.createdAt || fallbackTs };
+    return { steerId, text: clean, ...(t && t !== "supervisor" ? { targetRole: t } : {}), ...meta, createdAt: steer.createdAt || fallbackTs };
   }
   const m = DIRECTED_STEER_RE.exec(clean);
   const cand = m ? (m[1] ?? m[2] ?? "").trim() : "";
   const targetRole = cand && cand !== "supervisor" ? cand : null;
-  return { steerId, text: targetRole && m?.[3] ? m[3].trim() : clean, ...(targetRole ? { targetRole } : {}), createdAt: steer.createdAt || fallbackTs };
+  return { steerId, text: targetRole && m?.[3] ? m[3].trim() : clean, ...(targetRole ? { targetRole } : {}), ...meta, createdAt: steer.createdAt || fallbackTs };
 }
 
 export function mergeSteerLists(base: readonly FlowUserSteer[], appended: readonly FlowUserSteer[]): FlowUserSteer[] {
-  const out: FlowUserSteer[] = [];
-  const seenIds = new Set<string>();
-  const seenKeys = new Set<string>();
+  const out: FlowUserSteer[] = [], seenIds = new Set<string>(), seenKeys = new Set<string>();
   for (const s of [...appended, ...base]) {
     const key = `${s.createdAt}\0${s.targetRole ?? ""}\0${s.text}`;
     if ((s.steerId && seenIds.has(s.steerId)) || seenKeys.has(key)) continue;
     if (s.steerId) seenIds.add(s.steerId);
-    seenKeys.add(key);
-    out.push(s);
+    seenKeys.add(key); out.push(s);
   }
   return out.sort((a, b) => (a.seq !== undefined && b.seq !== undefined ? a.seq - b.seq : a.createdAt.localeCompare(b.createdAt)));
 }
-
 export function mergeSteersIntoSnapshotJson(snapshotJson: string, steers: readonly FlowUserSteer[]): string {
   const snap = safeParseObject<Record<string, unknown>>(snapshotJson) ?? {};
   const entries = Array.isArray(snap.entries) ? [...(snap.entries as RoomEntry[])] : [];
   const activeStageId = typeof snap.activeStageId === "string" ? snap.activeStageId : null;
   for (const s of steers) {
-    const expectedText = s.targetRole ? `[@${s.targetRole}] ${s.text}` : s.text;
-    const entryId = s.steerId ? `steer-${s.steerId}` : null;
-    const alreadyInEntries = entries.some((e) => (entryId && e.id === entryId) || (e.side === "right" && e.text === expectedText && e.timestamp === s.createdAt));
-    if (alreadyInEntries) continue;
-    const entry: RoomEntry = {
-      id: entryId ?? `user-db-${entries.length + 1}`, side: "right", speaker: "你",
-      ...(s.targetRole ? { target: s.targetRole } : {}), badge: s.targetRole ? `@${s.targetRole}` : "留言",
-      tone: "success", text: expectedText, timestamp: s.createdAt,
-    };
+    const expectedText = s.targetRole ? `[@${s.targetRole}] ${s.text}` : s.text, entryId = s.steerId ? `steer-${s.steerId}` : null;
+    const isCoord = s.source === "coordinator";
+    if (entries.some((e) => (entryId && e.id === entryId) || (e.text === expectedText && e.timestamp === s.createdAt))) continue;
+    const entry: RoomEntry = isCoord
+      ? { id: entryId ?? `coord-db-${entries.length + 1}`, side: "left", speaker: "coordinator", ...(s.targetRole ? { target: s.targetRole } : {}), badge: "协调员目检", tone: "info", text: expectedText, timestamp: s.createdAt }
+      : { id: entryId ?? `user-db-${entries.length + 1}`, side: "right", speaker: "你", ...(s.targetRole ? { target: s.targetRole } : {}), badge: s.targetRole ? `@${s.targetRole}` : "留言", tone: "success", text: expectedText, timestamp: s.createdAt };
     const idx = activeStageId ? entries.findIndex((e) => e.id === `stage-${activeStageId}`) : -1;
     if (idx >= 0) entries.splice(idx, 0, entry); else entries.push(entry);
   }
   return JSON.stringify({ ...snap, entries, userSteers: steers });
 }
-
 export function markMachineStateInterrupted(state: FlowMachineState, ts: string): FlowMachineState {
   const nodes: FlowMachineState["nodes"] = {};
   for (const [id, rt] of Object.entries(state.nodes)) {
-    nodes[id] = rt.status === "running" || rt.status === "retrying"
-      ? { ...rt, status: "ready", activeStageId: null, sessionResidency: "disposed", endedAt: ts }
-      : rt;
+    nodes[id] = rt.status === "running" || rt.status === "retrying" ? { ...rt, status: "ready", activeStageId: null, sessionResidency: "disposed", endedAt: ts } : rt;
   }
-  return state.status === "running"
-    ? { ...state, status: "interrupted", endedAt: ts, reason: "上次进程中断，可在总秘书 (/coord) 中断点续跑", nodes }
-    : { ...state, nodes };
+  return state.status === "running" ? { ...state, status: "interrupted", endedAt: ts, reason: "上次进程中断，可在总秘书 (/coord) 中断点续跑", nodes } : { ...state, nodes };
 }
-
 export function mutateMachineStateForInterrupt(machineStateJson: string | null | undefined, ts: string): string | null {
   const parsed = safeParseObject<FlowMachineState>(machineStateJson);
   return parsed?.nodes ? JSON.stringify(markMachineStateInterrupted(parsed, ts)) : (machineStateJson ?? null);
 }
-
 export function mutateSnapshotForInterrupt(snapshotJson: string, ts: string): string {
   const snap = safeParseObject<Record<string, unknown>>(snapshotJson) ?? {};
-  const stages = (Array.isArray(snap.stages) ? [...(snap.stages as FlowStageTrace[])] : []).map((st) =>
-    st.status === "running" ? { ...st, status: "aborted" as const, endedAt: ts, activeTool: null } : st,
-  );
-  const entries = (Array.isArray(snap.entries) ? [...(snap.entries as RoomEntry[])] : []).map((en) =>
-    en.badge?.startsWith("●") ? { ...en, badge: "⏸ 中断", tone: "warning" as const, text: "进程中断，可在总秘书 (/coord) 中从本阶段断点续跑" } : en,
-  );
+  const stages = (Array.isArray(snap.stages) ? [...(snap.stages as FlowStageTrace[])] : []).map((st) => st.status === "running" ? { ...st, status: "aborted" as const, endedAt: ts, activeTool: null } : st);
+  const entries = (Array.isArray(snap.entries) ? [...(snap.entries as RoomEntry[])] : []).map((en) => en.badge?.startsWith("●") ? { ...en, badge: "⏸ 中断", tone: "warning" as const, text: "进程中断，可在总秘书 (/coord) 中从本阶段断点续跑" } : en);
   const rawGraph = snap.graphSnapshot && typeof snap.graphSnapshot === "object" ? (snap.graphSnapshot as Record<string, unknown>) : null;
   const graphSnapshot = rawGraph && Array.isArray(rawGraph.nodes)
-    ? { ...rawGraph, nodes: rawGraph.nodes.map((n: any) => (n?.status === "running" || n?.status === "retrying" ? { ...n, status: "ready", activeStageId: null, sessionResidency: "disposed" } : n)) }
-    : rawGraph;
-  return JSON.stringify({
-    ...snap, status: "interrupted", activeStageId: null, endedAt: ts,
-    reason: "上次进程中断，可在总秘书 (/coord) 中断点续跑", stages, entries,
-    ...(graphSnapshot ? { graphSnapshot } : {}),
-  });
+    ? { ...rawGraph, nodes: rawGraph.nodes.map((n: any) => (n?.status === "running" || n?.status === "retrying" ? { ...n, status: "ready", activeStageId: null, sessionResidency: "disposed" } : n)) } : rawGraph;
+  return JSON.stringify({ ...snap, status: "interrupted", activeStageId: null, endedAt: ts, reason: "上次进程中断，可在总秘书 (/coord) 中断点续跑", stages, entries, ...(graphSnapshot ? { graphSnapshot } : {}) });
 }
-
 export function mutateSnapshotForCancel(snapshotJson: string, ts: string): string {
   const snap = safeParseObject<Record<string, unknown>>(snapshotJson) ?? {};
-  const stages = (Array.isArray(snap.stages) ? [...(snap.stages as FlowStageTrace[])] : []).map((st) =>
-    st.status === "running" ? { ...st, status: "aborted" as const, endedAt: ts, activeTool: null } : st,
-  );
+  const stages = (Array.isArray(snap.stages) ? [...(snap.stages as FlowStageTrace[])] : []).map((st) => st.status === "running" ? { ...st, status: "aborted" as const, endedAt: ts, activeTool: null } : st);
   const entries = Array.isArray(snap.entries) ? [...(snap.entries as RoomEntry[])] : [];
   entries.push({ id: `user-db-cancel-${entries.length + 1}`, side: "right", speaker: "你", badge: "中止", tone: "warning", text: "停止当前协作 Flow", timestamp: ts });
   return JSON.stringify({ ...snap, status: "cancelled", activeStageId: null, endedAt: ts, reason: "已由用户取消", stages, entries });
 }
-
 export function listFlowSteersQuery(db: Database, flowId: string, opts?: { afterSeq?: number; unconsumedOnly?: boolean }): FlowUserSteer[] {
   if (!hasTable(db, "flow_steers")) return [];
-  const rows = db.query(
-    "SELECT * FROM flow_steers WHERE flow_id = ? AND (? IS NULL OR seq > ?) AND (? = 0 OR consumed_at IS NULL) ORDER BY seq ASC",
-  ).all(flowId, opts?.afterSeq ?? null, opts?.afterSeq ?? null, opts?.unconsumedOnly ? 1 : 0) as SteererRowAlias[];
+  const rows = db.query("SELECT * FROM flow_steers WHERE flow_id = ? AND (? IS NULL OR seq > ?) AND (? = 0 OR consumed_at IS NULL) ORDER BY seq ASC").all(flowId, opts?.afterSeq ?? null, opts?.afterSeq ?? null, opts?.unconsumedOnly ? 1 : 0) as SteerRow[];
   return rows.map(toFlowSteer);
 }
-type SteererRowAlias = SteerRow;
-
-export function runAcquireProjectLeaseTx(
-  db: Database, dbPath: string, targetFlowId: string, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string,
-): { leaseToken: string; stateVersion: number } {
+export function runAcquireProjectLeaseTx(db: Database, dbPath: string, targetFlowId: string, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string): { leaseToken: string; stateVersion: number } {
   const existing = db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow'").get() as LeaseRow | null;
-  const sameOwnerReacquire = Boolean(
-    existing && existing.flow_id === targetFlowId && (
-      reqLeaseToken ? existing.lease_token === reqLeaseToken : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))
-    ),
-  );
+  const sameOwnerReacquire = Boolean(existing && existing.flow_id === targetFlowId && (reqLeaseToken ? existing.lease_token === reqLeaseToken : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))));
   if (existing && !sameOwnerReacquire) {
-    const flowRow = db.query("SELECT status, cwd, snapshot_json, machine_state_json FROM flow_runs WHERE flow_id = ?")
-      .get(existing.flow_id) as { status: string; cwd: string | null; snapshot_json: string; machine_state_json: string | null } | null;
-    const alreadySettled = Boolean(flowRow && flowRow.status !== "running");
-    const holderActive = !alreadySettled && (
-      existing.owner_pid === pid || isProcessAliveWithToken(existing.owner_pid, existing.owner_start_token)
-    );
-    if (holderActive) {
+    const flowRow = db.query("SELECT status, cwd, snapshot_json, machine_state_json FROM flow_runs WHERE flow_id = ?").get(existing.flow_id) as { status: string; cwd: string | null; snapshot_json: string; machine_state_json: string | null } | null;
+    if (!(flowRow && flowRow.status !== "running") && (existing.owner_pid === pid || isProcessAliveWithToken(existing.owner_pid, existing.owner_start_token))) {
       throw new ProjectBusyError({ cwd: inferStoreCwd(dbPath, flowRow?.cwd), activeFlowId: existing.flow_id, ownerPid: existing.owner_pid });
     }
     if (flowRow && flowRow.status === "running") {
@@ -381,59 +345,39 @@ export function runAcquireProjectLeaseTx(
         .run(mutateSnapshotForInterrupt(flowRow.snapshot_json, ts), mutateMachineStateForInterrupt(flowRow.machine_state_json, ts), ts, existing.flow_id);
     }
   }
-  const effectiveLeaseToken = sameOwnerReacquire
-    ? (reqLeaseToken?.trim() || existing!.lease_token || randomUUID())
-    : (reqLeaseToken?.trim() || randomUUID());
+  const effectiveLeaseToken = sameOwnerReacquire ? (reqLeaseToken?.trim() || existing!.lease_token || randomUUID()) : (reqLeaseToken?.trim() || randomUUID());
   const targetRow = db.query("SELECT state_version FROM flow_runs WHERE flow_id = ?").get(targetFlowId) as { state_version: number | null } | null;
   const nextVersion = Number(targetRow?.state_version ?? 0) + 1;
-  db.query("INSERT OR REPLACE INTO project_leases (lease_key, flow_id, owner_pid, owner_start_token, lease_token, acquired_at) VALUES ('active_flow', ?, ?, ?, ?, ?)")
-    .run(targetFlowId, pid, token ?? null, effectiveLeaseToken, ts);
-  if (targetRow) {
-    db.query("UPDATE flow_runs SET lease_token = ?, owner_pid = ?, owner_start_token = ?, state_version = ?, updated_at = ? WHERE flow_id = ?")
-      .run(effectiveLeaseToken, pid, token ?? null, nextVersion, ts, targetFlowId);
-  }
+  db.query("INSERT OR REPLACE INTO project_leases (lease_key, flow_id, owner_pid, owner_start_token, lease_token, acquired_at) VALUES ('active_flow', ?, ?, ?, ?, ?)").run(targetFlowId, pid, token ?? null, effectiveLeaseToken, ts);
+  if (targetRow) db.query("UPDATE flow_runs SET lease_token = ?, owner_pid = ?, owner_start_token = ?, state_version = ?, updated_at = ? WHERE flow_id = ?").run(effectiveLeaseToken, pid, token ?? null, nextVersion, ts, targetFlowId);
   return { leaseToken: effectiveLeaseToken, stateVersion: nextVersion };
 }
-
-export function runAppendFlowSteerTx(
-  db: Database, flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; createdAt?: string }, ts: string,
-  opts?: { allowCancelledResume?: boolean },
-): FlowUserSteer {
+export function runAppendFlowSteerTx(db: Database, flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }, ts: string, opts?: { allowCancelledResume?: boolean }): FlowUserSteer {
   const row = db.query("SELECT status FROM flow_runs WHERE flow_id = ?").get(flowId) as { status: string } | null;
   if (!row) throw new Error(`Unknown flowId "${flowId}".`);
-  const allowed = STEERABLE_FLOW_STATUSES.has(row.status) || (Boolean(opts?.allowCancelledResume) && row.status === "cancelled");
-  if (!allowed) throw new Error(`Flow "${flowId}" is in terminal status "${row.status}" and cannot accept steers.`);
-  const norm = normalizeCheckpointSteer(steer, ts);
-  const dup = db.query("SELECT * FROM flow_steers WHERE steer_id = ?").get(norm.steerId) as SteerRow | null;
+  if (!(STEERABLE_FLOW_STATUSES.has(row.status) || (Boolean(opts?.allowCancelledResume) && row.status === "cancelled"))) throw new Error(`Flow "${flowId}" is in terminal status "${row.status}" and cannot accept steers.`);
+  const norm = normalizeCheckpointSteer(steer, ts), dup = db.query("SELECT * FROM flow_steers WHERE steer_id = ?").get(norm.steerId) as SteerRow | null;
   if (dup) return toFlowSteer(dup);
-  db.query("INSERT INTO flow_steers (steer_id, flow_id, text, target_role, created_at, consumed_at, consumed_by_stage) VALUES (?, ?, ?, ?, ?, NULL, NULL)")
-    .run(norm.steerId, flowId, norm.text, norm.targetRole ?? null, norm.createdAt);
+  db.query("INSERT INTO flow_steers (steer_id, flow_id, text, target_role, source, evidence_ref, created_at, consumed_at, consumed_by_stage) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)").run(norm.steerId, flowId, norm.text, norm.targetRole ?? null, norm.source ?? null, norm.evidenceRef ?? null, norm.createdAt);
   return toFlowSteer(db.query("SELECT * FROM flow_steers WHERE steer_id = ?").get(norm.steerId) as SteerRow);
 }
-
-export function runCancelCheckpointTx(
-  db: Database, flowId: string, ts: string, expectedLeaseToken?: string | null,
-): { cancelled: boolean; checkpoint: PersistedFlowCheckpoint | null; reason?: string } {
+export interface CancelCheckpointGuard { expectedStatus?: string; expectedUpdatedAt?: string | null; expectedStateVersion?: number }
+export function runCancelCheckpointTx(db: Database, flowId: string, ts: string, expectedLeaseToken?: string | null, guard?: CancelCheckpointGuard): { cancelled: boolean; checkpoint: PersistedFlowCheckpoint | null; reason?: string } {
   const row = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown> | null;
   if (!row) return { cancelled: false, checkpoint: null, reason: `Unknown flowId "${flowId}".` };
   const cp = toFlowCheckpoint(row, listFlowSteersQuery(db, flowId));
+  if (guard?.expectedStatus && cp.status !== guard.expectedStatus) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" status changed (${guard.expectedStatus} -> ${cp.status}); cancel aborted.` };
+  if (guard?.expectedUpdatedAt && cp.updatedAt !== guard.expectedUpdatedAt) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" updated concurrently; cancel aborted.` };
+  if (guard?.expectedStateVersion !== undefined && cp.stateVersion !== guard.expectedStateVersion) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" version changed (${guard.expectedStateVersion} -> ${cp.stateVersion}); cancel aborted.` };
   const deadRunning = cp.status === "running" && (cp.ownerPid == null || !isProcessAliveWithToken(cp.ownerPid, cp.ownerStartToken));
-  if (cp.status !== "waiting_input" && cp.status !== "interrupted" && cp.status !== "failed" && !deadRunning) {
-    return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" cannot be checkpoint-cancelled while in status "${cp.status}".` };
-  }
+  if (cp.status !== "waiting_input" && cp.status !== "interrupted" && cp.status !== "failed" && !deadRunning) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" cannot be checkpoint-cancelled while in status "${cp.status}".` };
   const activeLease = db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow'").get() as LeaseRow | null;
   if (activeLease && activeLease.flow_id === flowId) {
     const live = activeLease.owner_pid === process.pid || isProcessAliveWithToken(activeLease.owner_pid, activeLease.owner_start_token);
-    if (live && expectedLeaseToken !== undefined && activeLease.lease_token !== expectedLeaseToken) {
-      return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" is actively owned by another runner.` };
-    }
-    if (!live || expectedLeaseToken === undefined || activeLease.lease_token === expectedLeaseToken) {
-      db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow' AND flow_id = ?").run(flowId);
-    }
+    if (live && expectedLeaseToken !== undefined && activeLease.lease_token !== expectedLeaseToken) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" is actively owned by another runner.` };
+    if (!live || expectedLeaseToken === undefined || activeLease.lease_token === expectedLeaseToken) db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow' AND flow_id = ?").run(flowId);
   }
   const nextVer = Number(row.state_version ?? 0) + 1;
-  db.query("UPDATE flow_runs SET status = 'cancelled', cancelled_from_status = ?, owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, state_version = ?, snapshot_json = ?, updated_at = ? WHERE flow_id = ?")
-    .run(cp.status, nextVer, mutateSnapshotForCancel(cp.snapshotJson, ts), ts, flowId);
-  const updated = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown>;
-  return { cancelled: true, checkpoint: toFlowCheckpoint(updated, listFlowSteersQuery(db, flowId)) };
+  db.query("UPDATE flow_runs SET status = 'cancelled', cancelled_from_status = ?, owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, state_version = ?, snapshot_json = ?, updated_at = ? WHERE flow_id = ?").run(cp.status, nextVer, mutateSnapshotForCancel(cp.snapshotJson, ts), ts, flowId);
+  return { cancelled: true, checkpoint: toFlowCheckpoint(db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown>, listFlowSteersQuery(db, flowId)) };
 }

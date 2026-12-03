@@ -11,172 +11,84 @@ export function normalizeScopeGlob(raw: string): string {
   if (!t || t === "." || t === "/") return "";
   return /\/+$/.test(t) ? `${t.replace(/\/+$/, "")}/**` : t;
 }
-
 export function staticPrefixOfGlob(raw: string): string {
   const norm = normalizeScopeGlob(raw);
   if (!norm) return "";
   const segs: string[] = [];
-  for (const seg of norm.split("/")) {
-    if (GLOB_META.test(seg)) break;
-    segs.push(seg);
-  }
+  for (const seg of norm.split("/")) { if (GLOB_META.test(seg)) break; segs.push(seg); }
   return segs.join("/");
 }
-
 function synthesizeProbePaths(rawGlob: string): string[] {
   const norm = normalizeScopeGlob(rawGlob);
   if (!norm) return ["__probe__"];
-  const segs = norm.split("/").filter(Boolean);
-  const concrete = segs
-    .map((seg) =>
-      seg === "**"
-        ? "__sub__"
-        : seg
-            .replace(/\{([^,}]+)(?:,[^}]*)?\}/g, "$1")
-            .replace(/\*\*/g, "__sub__")
-            .replace(/[*?]/g, "x")
-            .replace(/\[[^\]]*\]/g, "x"),
-    )
+  const concrete = norm.split("/").filter(Boolean)
+    .map((s) => s === "**" ? "__sub__" : s.replace(/\{([^,}]+)(?:,[^}]*)?\}/g, "$1").replace(/\*\*/g, "__sub__").replace(/[*?]/g, "x").replace(/\[[^\]]*\]/g, "x"))
     .join("/");
-  const prefix = staticPrefixOfGlob(norm);
-  const probes = new Set<string>([concrete]);
+  const prefix = staticPrefixOfGlob(norm), probes = new Set<string>([concrete]);
   if (norm.endsWith("/**") || norm.endsWith("/*")) {
     probes.add(prefix ? `${prefix}/__probe__.ts` : "__probe__.ts");
     probes.add(prefix ? `${prefix}/__sub__/__probe__.ts` : "__sub__/__probe__.ts");
-  } else if (!GLOB_META.test(norm)) {
-    probes.add(norm);
-  }
+  } else if (!GLOB_META.test(norm)) probes.add(norm);
   return [...probes];
 }
-
 function isDisjointRootExtension(a: string, b: string): boolean {
-  const ma = ROOT_EXT_GLOB_RE.exec(a);
-  const mb = ROOT_EXT_GLOB_RE.exec(b);
+  const ma = ROOT_EXT_GLOB_RE.exec(a), mb = ROOT_EXT_GLOB_RE.exec(b);
   return Boolean(ma && mb && ma[1]!.toLowerCase() !== mb[1]!.toLowerCase());
 }
-
 export function singleGlobsMayOverlap(rawA: string, rawB: string): boolean {
   const a = normalizeScopeGlob(rawA), b = normalizeScopeGlob(rawB);
-  if (!a || !b) return true;
-  if (a === b) return true;
-  if (!GLOB_META.test(a) && !GLOB_META.test(b)) {
-    return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-  }
+  if (!a || !b || a === b) return true;
+  if (!GLOB_META.test(a) && !GLOB_META.test(b)) return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
   if (!GLOB_META.test(a)) return matchesGlobList(a, [b]) || matchesGlobList(`${a}/__probe__`, [b]);
   if (!GLOB_META.test(b)) return matchesGlobList(b, [a]) || matchesGlobList(`${b}/__probe__`, [a]);
-
-  const preA = staticPrefixOfGlob(a);
-  const preB = staticPrefixOfGlob(b);
-  if (preA && preB) {
-    if (preA !== preB && !preA.startsWith(`${preB}/`) && !preB.startsWith(`${preA}/`)) return false;
-  }
-  if (!preA && !preB && isDisjointRootExtension(a, b)) return false;
-  return true;
+  const preA = staticPrefixOfGlob(a), preB = staticPrefixOfGlob(b);
+  if (preA && preB && preA !== preB && !preA.startsWith(`${preB}/`) && !preB.startsWith(`${preA}/`)) return false;
+  return !(!preA && !preB && isDisjointRootExtension(a, b));
 }
-
-/**
- * Conservative static overlap check between two writable glob sets.
- * `undefined` denotes unrestricted write access; `[]` denotes read-only.
- */
-export function globScopesMayOverlap(
-  globsA: readonly string[] | undefined,
-  globsB: readonly string[] | undefined,
-): boolean {
-  if (globsA !== undefined && globsA.length === 0) return false;
-  if (globsB !== undefined && globsB.length === 0) return false;
+export function globScopesMayOverlap(globsA: readonly string[] | undefined, globsB: readonly string[] | undefined): boolean {
+  if ((globsA !== undefined && globsA.length === 0) || (globsB !== undefined && globsB.length === 0)) return false;
   if (globsA === undefined || globsB === undefined) return true;
-  for (const a of globsA) {
-    for (const b of globsB) {
-      if (singleGlobsMayOverlap(a, b)) return true;
-    }
-  }
+  for (const a of globsA) for (const b of globsB) if (singleGlobsMayOverlap(a, b)) return true;
   return false;
 }
-
 export function isGlobContainedIn(narrowGlob: string, parentGlobs: readonly string[]): boolean {
   const norm = normalizeScopeGlob(narrowGlob);
   if (!norm) return false;
-  if (parentGlobs.some((p) => normalizeScopeGlob(p) === "**" || normalizeScopeGlob(p) === norm)) {
-    return true;
-  }
+  if (parentGlobs.some((p) => normalizeScopeGlob(p) === "**" || normalizeScopeGlob(p) === norm)) return true;
   const probes = synthesizeProbePaths(norm);
   if (!probes.every((p) => matchesGlobList(p, parentGlobs))) return false;
   const narrowPre = staticPrefixOfGlob(norm);
-  if (!narrowPre) {
-    return parentGlobs.some((p) => {
-      const pNorm = normalizeScopeGlob(p);
-      return pNorm === "**" || pNorm === norm || (!staticPrefixOfGlob(pNorm) && probes.every((pr) => matchesGlobList(pr, [pNorm])));
-    });
-  }
   return parentGlobs.some((p) => {
-    const pNorm = normalizeScopeGlob(p);
-    const pPre = staticPrefixOfGlob(pNorm);
-    const prefixCompatible = !pPre || narrowPre === pPre || narrowPre.startsWith(`${pPre}/`);
-    return prefixCompatible && probes.every((pr) => matchesGlobList(pr, [pNorm]));
+    const pNorm = normalizeScopeGlob(p), pPre = staticPrefixOfGlob(pNorm);
+    if (!narrowPre) return pNorm === "**" || pNorm === norm || (!pPre && probes.every((pr) => matchesGlobList(pr, [pNorm])));
+    return (!pPre || narrowPre === pPre || narrowPre.startsWith(`${pPre}/`)) && probes.every((pr) => matchesGlobList(pr, [pNorm]));
   });
 }
-
 export function validateScopePattern(raw: string): string | null {
   const trimmed = raw.trim().replaceAll("\\", "/");
   if (!trimmed) return "Writable scope pattern must be non-empty.";
-  if (trimmed.startsWith("/") || /^[a-zA-Z]:\//.test(trimmed)) {
-    return `Writable scope "${raw}" must be a workspace-relative path/glob.`;
-  }
-  const segs = normalizeRelPath(trimmed).split("/");
-  if (segs.includes("..")) {
-    return `Writable scope "${raw}" cannot escape workspace via "..".`;
-  }
+  if (trimmed.startsWith("/") || /^[a-zA-Z]:\//.test(trimmed)) return `Writable scope "${raw}" must be a workspace-relative path/glob.`;
+  if (normalizeRelPath(trimmed).split("/").includes("..")) return `Writable scope "${raw}" cannot escape workspace via "..".`;
   return null;
 }
-
-export function narrowRolePermissions(
-  role: RoleSpec,
-  writableScope?: readonly string[],
-): { ok: true; role: RoleSpec } | { ok: false; reason: string } {
-  if (!writableScope || writableScope.length === 0) return { ok: true, role };
-  if (isRoleReadOnly(role)) {
-    return {
-      ok: false,
-      reason: `Cannot attach writableScope [${writableScope.join(", ")}] to read-only role "${role.id}".`,
-    };
-  }
-  const normalized: string[] = [];
-  const protectedGlobs = role.permissions.protected ?? [];
-  const baseWritable = role.permissions.writable;
-
+export function narrowRolePermissions(role: RoleSpec, writableScope?: readonly string[]): { ok: true; role: RoleSpec } | { ok: false; reason: string } {
+  if (writableScope === undefined) return { ok: true, role };
+  if (writableScope.length === 0) return { ok: true, role: { ...role, permissions: { ...role.permissions, writable: [] } } };
+  if (isRoleReadOnly(role)) return { ok: false, reason: `Cannot attach writableScope [${writableScope.join(", ")}] to read-only role "${role.id}".` };
+  const normalized: string[] = [], protectedGlobs = role.permissions.protected ?? [], baseWritable = role.permissions.writable;
   for (const raw of writableScope) {
     const err = validateScopePattern(raw);
     if (err) return { ok: false, reason: err };
     const norm = normalizeScopeGlob(raw);
-    for (const pGlob of protectedGlobs) {
-      if (singleGlobsMayOverlap(norm, pGlob)) {
-        return {
-          ok: false,
-          reason: `Writable scope "${norm}" overlaps protected path "${pGlob}" on role "${role.id}".`,
-        };
-      }
-    }
-    if (baseWritable !== undefined && !isGlobContainedIn(norm, baseWritable)) {
-      return {
-        ok: false,
-        reason: `Writable scope "${norm}" exceeds base writable permissions [${baseWritable.join(", ")}] of role "${role.id}".`,
-      };
-    }
+    for (const pGlob of protectedGlobs) if (singleGlobsMayOverlap(norm, pGlob)) return { ok: false, reason: `Writable scope "${norm}" overlaps protected path "${pGlob}" on role "${role.id}".` };
+    if (baseWritable !== undefined && !isGlobContainedIn(norm, baseWritable)) return { ok: false, reason: `Writable scope "${norm}" exceeds base writable permissions [${baseWritable.join(", ")}] of role "${role.id}".` };
     normalized.push(norm);
   }
-
   return { ok: true, role: { ...role, permissions: { ...role.permissions, writable: normalized } } };
 }
-
-export function resolveEffectiveWritableScope(
-  role: RoleSpec,
-  writableScope?: readonly string[],
-): readonly string[] | undefined {
+export function resolveEffectiveWritableScope(role: RoleSpec, writableScope?: readonly string[]): readonly string[] | undefined {
   if (isRoleReadOnly(role)) return [];
-  if (writableScope && writableScope.length > 0) {
-    return writableScope.map((g) => normalizeScopeGlob(g));
-  }
-  return role.permissions.writable;
+  return writableScope !== undefined ? writableScope.map((g) => normalizeScopeGlob(g)) : role.permissions.writable;
 }
 
 export function applyPhasePermissions(
@@ -232,7 +144,9 @@ export function applyPhasePermissions(
       ...(mergedChecks.length > 0 ? { requiredChecks: mergedChecks } : {}),
       ...(isFinalPhase && baseRole.exit.expectedCoverage?.length ? { expectedCoverage: baseRole.exit.expectedCoverage.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] })) } : {}),
       ...(isFinalPhase && baseRole.exit.evidenceContracts?.length ? { evidenceContracts: baseRole.exit.evidenceContracts.map((c) => ({ ...c })) } : {}),
+      ...(isFinalPhase && baseRole.exit.checkAssertions?.length ? { checkAssertions: baseRole.exit.checkAssertions.map((a) => ({ ...a })) } : {}),
       ...(isFinalPhase && baseRole.exit.requireTestExecution ? { requireTestExecution: true } : {}),
+      ...(isFinalPhase && baseRole.exit.requireCommandVerification ? { requireCommandVerification: true } : {}),
       ...(isFinalPhase && baseRole.exit.requireAlgoDeliverables ? { requireAlgoDeliverables: true } : {}),
       criteria: phase.brief ? [phase.brief, ...baseRole.exit.criteria] : [...baseRole.exit.criteria],
     },
@@ -252,191 +166,89 @@ export function narrowRoleTools(
   return { ok: true, role: { ...baseRole, permissions: nextPerms } };
 }
 
-export function resolveNodeEffectiveRole(
-  baseRole: RoleSpec,
-  nodeSpec: FlowNodeSpec,
-): { ok: true; role: RoleSpec } | { ok: false; reason: string } {
+export function resolveNodeEffectiveRole(baseRole: RoleSpec, nodeSpec: FlowNodeSpec): { ok: true; role: RoleSpec } | { ok: false; reason: string } {
   const tooled = narrowRoleTools(baseRole, nodeSpec.tools);
   if (!tooled.ok) return tooled;
   const attachNodeChecks = (role: RoleSpec): RoleSpec => {
-    const hasChecks = Boolean(nodeSpec.requiredChecks?.length);
-    const hasCov = Boolean(nodeSpec.expectedCoverage?.length);
-    const hasContracts = Boolean(nodeSpec.evidenceContracts?.length);
-    if (!hasChecks && !hasCov && !hasContracts) return role;
-    const mergedChecks = hasChecks
-      ? [...new Set([...(role.exit.requiredChecks ?? []), ...nodeSpec.requiredChecks!])]
-      : role.exit.requiredChecks;
+    const hasChecks = Boolean(nodeSpec.requiredChecks?.length), hasCov = Boolean(nodeSpec.expectedCoverage?.length), hasContracts = Boolean(nodeSpec.evidenceContracts?.length), hasAsserts = Boolean(nodeSpec.checkAssertions?.length);
+    if (!hasChecks && !hasCov && !hasContracts && !hasAsserts) return role;
     const dedupeJson = <T>(items: readonly T[]): T[] => {
       const seen = new Set<string>(), out: T[] = [];
       for (const it of items) { const k = JSON.stringify(it); if (!seen.has(k)) { seen.add(k); out.push(it); } }
       return out;
     };
-    const mergedCov = hasCov
-      ? dedupeJson([...(role.exit.expectedCoverage ?? []), ...nodeSpec.expectedCoverage!.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] }))])
-      : role.exit.expectedCoverage;
-    const mergedContracts = hasContracts
-      ? dedupeJson([...(role.exit.evidenceContracts ?? []), ...nodeSpec.evidenceContracts!.map((c) => ({ ...c, ...(c.incompleteStatusValues ? { incompleteStatusValues: [...c.incompleteStatusValues] } : {}) }))])
-      : role.exit.evidenceContracts;
-    return {
-      ...role,
-      exit: {
-        ...role.exit,
-        ...(mergedChecks ? { requiredChecks: mergedChecks } : {}),
-        ...(mergedCov ? { expectedCoverage: mergedCov } : {}),
-        ...(mergedContracts ? { evidenceContracts: mergedContracts } : {}),
-      },
-    };
+    const mergedChecks = hasChecks ? [...new Set([...(role.exit.requiredChecks ?? []), ...nodeSpec.requiredChecks!])] : role.exit.requiredChecks;
+    const mergedCov = hasCov ? dedupeJson([...(role.exit.expectedCoverage ?? []), ...nodeSpec.expectedCoverage!.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] }))]) : role.exit.expectedCoverage;
+    const mergedContracts = hasContracts ? dedupeJson([...(role.exit.evidenceContracts ?? []), ...nodeSpec.evidenceContracts!.map((c) => ({ ...c, ...(c.incompleteStatusValues ? { incompleteStatusValues: [...c.incompleteStatusValues] } : {}) }))]) : role.exit.evidenceContracts;
+    const mergedAsserts = hasAsserts ? dedupeJson([...(role.exit.checkAssertions ?? []), ...nodeSpec.checkAssertions!.map((a) => ({ ...a }))]) : role.exit.checkAssertions;
+    return { ...role, exit: { ...role.exit, ...(mergedChecks ? { requiredChecks: mergedChecks } : {}), ...(mergedCov ? { expectedCoverage: mergedCov } : {}), ...(mergedContracts ? { evidenceContracts: mergedContracts } : {}), ...(mergedAsserts ? { checkAssertions: mergedAsserts } : {}) } };
   };
   if (!nodeSpec.isWorkflowPhase) {
     const narrowed = narrowRolePermissions(tooled.role, nodeSpec.writableScope);
     return narrowed.ok ? { ok: true, role: attachNodeChecks(narrowed.role) } : narrowed;
   }
-  const res = applyPhasePermissions(
-    tooled.role,
-    {
-      id: nodeSpec.id,
-      ...(nodeSpec.phaseTools ? { tools: nodeSpec.phaseTools } : {}),
-      ...(nodeSpec.writableScope ? { writable: nodeSpec.writableScope } : {}),
-      ...(nodeSpec.lockedProtected ? { lockProtected: nodeSpec.lockedProtected } : {}),
-      ...(nodeSpec.requiredArtifacts ? { exitArtifacts: nodeSpec.requiredArtifacts } : {}),
-      ...(nodeSpec.requiredChecks ? { requiredChecks: nodeSpec.requiredChecks } : {}),
-      ...(typeof nodeSpec.brief === "string" ? { brief: nodeSpec.brief } : {}),
-    },
-    [],
-    Boolean(nodeSpec.isFinalWorkflowPhase),
-  );
+  const res = applyPhasePermissions(tooled.role, {
+    id: nodeSpec.id, ...(nodeSpec.phaseTools ? { tools: nodeSpec.phaseTools } : {}),
+    ...(nodeSpec.writableScope ? { writable: nodeSpec.writableScope } : {}), ...(nodeSpec.lockedProtected ? { lockProtected: nodeSpec.lockedProtected } : {}),
+    ...(nodeSpec.requiredArtifacts ? { exitArtifacts: nodeSpec.requiredArtifacts } : {}), ...(nodeSpec.requiredChecks ? { requiredChecks: nodeSpec.requiredChecks } : {}),
+    ...(typeof nodeSpec.brief === "string" ? { brief: nodeSpec.brief } : {}),
+  }, [], Boolean(nodeSpec.isFinalWorkflowPhase));
   return res.ok ? { ok: true, role: nodeSpec.isFinalWorkflowPhase ? attachNodeChecks(res.role) : res.role } : res;
 }
-
 export interface ResolvedWorkflowTopology {
-  ordered: RoleWorkflowPhaseSpec[];
-  depsById: Map<string, string[]>;
-  referencedByInner: Set<string>;
-  terminalRolePhaseIds: Set<string>;
+  ordered: RoleWorkflowPhaseSpec[]; depsById: Map<string, string[]>; referencedByInner: Set<string>; terminalRolePhaseIds: Set<string>;
 }
-
-export function resolveTopologicalWorkflowPhases(
-  phases: readonly RoleWorkflowPhaseSpec[],
-): ResolvedWorkflowTopology {
+export function resolveTopologicalWorkflowPhases(phases: readonly RoleWorkflowPhaseSpec[]): ResolvedWorkflowTopology {
   const byId = new Map(phases.map((p, idx) => [p.id, { phase: p, idx }]));
-  const depsById = new Map<string, string[]>(), dependents = new Map<string, string[]>(), inDegree = new Map<string, number>();
-  const referencedByInner = new Set<string>();
+  const depsById = new Map<string, string[]>(), dependents = new Map<string, string[]>(), inDegree = new Map<string, number>(), referencedByInner = new Set<string>();
   for (let i = 0; i < phases.length; i++) {
-    const ph = phases[i]!;
-    const rawDeps = ph.dependsOn !== undefined ? [...ph.dependsOn] : (i === 0 ? [] : [phases[i - 1]!.id]);
+    const ph = phases[i]!, rawDeps = ph.dependsOn !== undefined ? [...ph.dependsOn] : (i === 0 ? [] : [phases[i - 1]!.id]);
     const validDeps = [...new Set(rawDeps.filter((d) => byId.has(d) && d !== ph.id))];
-    depsById.set(ph.id, validDeps);
-    inDegree.set(ph.id, validDeps.length);
-    for (const d of validDeps) {
-      referencedByInner.add(d);
-      const list = dependents.get(d);
-      if (list) list.push(ph.id); else dependents.set(d, [ph.id]);
-    }
+    depsById.set(ph.id, validDeps); inDegree.set(ph.id, validDeps.length);
+    for (const d of validDeps) { referencedByInner.add(d); const list = dependents.get(d); if (list) list.push(ph.id); else dependents.set(d, [ph.id]); }
   }
-  const ready = phases.filter((p) => (inDegree.get(p.id) ?? 0) === 0).map((p) => p.id);
-  const ordered: RoleWorkflowPhaseSpec[] = [];
+  const ready = phases.filter((p) => (inDegree.get(p.id) ?? 0) === 0).map((p) => p.id), ordered: RoleWorkflowPhaseSpec[] = [];
   while (ready.length > 0) {
     ready.sort((a, b) => byId.get(a)!.idx - byId.get(b)!.idx);
-    const id = ready.shift()!;
-    ordered.push(byId.get(id)!.phase);
-    for (const nextId of dependents.get(id) ?? []) {
-      const rem = (inDegree.get(nextId) ?? 1) - 1;
-      inDegree.set(nextId, rem);
-      if (rem === 0) ready.push(nextId);
-    }
+    const id = ready.shift()!; ordered.push(byId.get(id)!.phase);
+    for (const nextId of dependents.get(id) ?? []) { const rem = (inDegree.get(nextId) ?? 1) - 1; inDegree.set(nextId, rem); if (rem === 0) ready.push(nextId); }
   }
-  if (ordered.length < phases.length) {
-    const seen = new Set(ordered.map((p) => p.id));
-    for (const p of phases) if (!seen.has(p.id)) ordered.push(p);
-  }
+  if (ordered.length < phases.length) { const seen = new Set(ordered.map((p) => p.id)); for (const p of phases) if (!seen.has(p.id)) ordered.push(p); }
   const hasDownstreamRole = (startId: string): boolean => {
     const stack = [...(dependents.get(startId) ?? [])], visited = new Set<string>();
     while (stack.length > 0) {
-      const cur = stack.pop()!;
-      if (visited.has(cur)) continue;
-      visited.add(cur);
-      const ph = byId.get(cur)?.phase;
-      if (ph && (ph.kind ?? "role") === "role") return true;
+      const cur = stack.pop()!; if (visited.has(cur)) continue; visited.add(cur);
+      const ph = byId.get(cur)?.phase; if (ph && (ph.kind ?? "role") === "role") return true;
       for (const nxt of dependents.get(cur) ?? []) stack.push(nxt);
     }
     return false;
   };
   const terminalRolePhaseIds = new Set(ordered.filter((p) => (p.kind ?? "role") === "role" && !hasDownstreamRole(p.id)).map((p) => p.id));
-  if (terminalRolePhaseIds.size === 0) {
-    const lastRole = ordered.filter((p) => (p.kind ?? "role") === "role").at(-1);
-    if (lastRole) terminalRolePhaseIds.add(lastRole.id);
-  }
+  if (terminalRolePhaseIds.size === 0) { const lastRole = ordered.filter((p) => (p.kind ?? "role") === "role").at(-1); if (lastRole) terminalRolePhaseIds.add(lastRole.id); }
   return { ordered, depsById, referencedByInner, terminalRolePhaseIds };
 }
-
-export function hasHardExitContract(
-  roleExit: RoleSpec["exit"],
-  outerNode?: Pick<FlowNodeSpec, "requiredArtifacts" | "requiredChecks" | "expectedCoverage" | "evidenceContracts">,
-): boolean {
-  return Boolean(
-    roleExit.requiredArtifacts?.length || roleExit.requiredChecks?.length || roleExit.requiredTools?.length ||
-    roleExit.expectedCoverage?.length || roleExit.evidenceContracts?.length ||
-    roleExit.requireTestExecution || roleExit.requireAlgoDeliverables ||
-    outerNode?.requiredArtifacts?.length || outerNode?.requiredChecks?.length ||
-    outerNode?.expectedCoverage?.length || outerNode?.evidenceContracts?.length,
-  );
+export function hasHardExitContract(roleExit: RoleSpec["exit"], outerNode?: Pick<FlowNodeSpec, "requiredArtifacts" | "requiredChecks" | "expectedCoverage" | "evidenceContracts">): boolean {
+  return Boolean(roleExit.requiredArtifacts?.length || roleExit.requiredChecks?.length || roleExit.requiredTools?.length || roleExit.expectedCoverage?.length || roleExit.evidenceContracts?.length || roleExit.requireTestExecution || roleExit.requireAlgoDeliverables || outerNode?.requiredArtifacts?.length || outerNode?.requiredChecks?.length || outerNode?.expectedCoverage?.length || outerNode?.evidenceContracts?.length);
 }
-
-export function resolveWorkflowDeliveryPhaseIds(
-  wf: Pick<RoleWorkflowSpec, "phases" | "deliveryPhase">,
-  topo: ResolvedWorkflowTopology,
-  hasExitContract: boolean,
-): { ok: true; deliveryPhaseIds: Set<string> } | { ok: false; reason: string } {
+export function resolveWorkflowDeliveryPhaseIds(wf: Pick<RoleWorkflowSpec, "phases" | "deliveryPhase">, topo: ResolvedWorkflowTopology, hasExitContract: boolean): { ok: true; deliveryPhaseIds: Set<string> } | { ok: false; reason: string } {
   if (wf.deliveryPhase) {
     const target = wf.phases.find((p) => p.id === wf.deliveryPhase);
-    if (!target || (target.kind ?? "role") !== "role") {
-      return { ok: false, reason: `workflow.delivery_phase "${wf.deliveryPhase}" must reference a role phase in workflow.phases.` };
-    }
-    return { ok: true, deliveryPhaseIds: new Set([target.id]) };
+    return !target || (target.kind ?? "role") !== "role" ? { ok: false, reason: `workflow.delivery_phase "${wf.deliveryPhase}" must reference a role phase in workflow.phases.` } : { ok: true, deliveryPhaseIds: new Set([target.id]) };
   }
-  if (topo.terminalRolePhaseIds.size <= 1) {
-    return { ok: true, deliveryPhaseIds: new Set(topo.terminalRolePhaseIds) };
-  }
-  if (hasExitContract) {
-    const ids = [...topo.terminalRolePhaseIds].sort().join(", ");
-    return {
-      ok: false,
-      reason: `Workflow has multiple terminal role phases (${ids}) while role/flow exit contracts require a single delivery owner; add a terminal join phase or set workflow.delivery_phase.`,
-    };
-  }
+  if (topo.terminalRolePhaseIds.size <= 1) return { ok: true, deliveryPhaseIds: new Set(topo.terminalRolePhaseIds) };
+  if (hasExitContract) return { ok: false, reason: `Workflow has multiple terminal role phases (${[...topo.terminalRolePhaseIds].sort().join(", ")}) while role/flow exit contracts require a single delivery owner; add a terminal join phase or set workflow.delivery_phase.` };
   return { ok: true, deliveryPhaseIds: new Set<string>() };
 }
-
-export function resolveGateRepairTargetPhase(
-  phase: Pick<RoleWorkflowPhaseSpec, "id" | "repairTarget">,
-  topo: ResolvedWorkflowTopology,
-  phaseKindById: ReadonlyMap<string, string>,
-): { ok: true; targetPhaseId?: string } | { ok: false; reason: string } {
+export function resolveGateRepairTargetPhase(phase: Pick<RoleWorkflowPhaseSpec, "id" | "repairTarget">, topo: ResolvedWorkflowTopology, phaseKindById: ReadonlyMap<string, string>): { ok: true; targetPhaseId?: string } | { ok: false; reason: string } {
   const ancestorsOf = (startId: string): Set<string> => {
     const out = new Set<string>(), stack = [...(topo.depsById.get(startId) ?? [])];
-    while (stack.length > 0) {
-      const cur = stack.pop()!;
-      if (out.has(cur) || cur === startId) continue;
-      out.add(cur);
-      for (const d of topo.depsById.get(cur) ?? []) stack.push(d);
-    }
+    while (stack.length > 0) { const cur = stack.pop()!; if (out.has(cur) || cur === startId) continue; out.add(cur); for (const d of topo.depsById.get(cur) ?? []) stack.push(d); }
     return out;
   };
   const ancestorRoles = [...ancestorsOf(phase.id)].filter((id) => phaseKindById.get(id) === "role");
-  if (phase.repairTarget) {
-    if (!ancestorRoles.includes(phase.repairTarget)) {
-      return {
-        ok: false,
-        reason: `Gate phase "${phase.id}" repair_target "${phase.repairTarget}" must be an upstream role ancestor (found: ${ancestorRoles.sort().join(", ") || "none"}).`,
-      };
-    }
-    return { ok: true, targetPhaseId: phase.repairTarget };
-  }
+  if (phase.repairTarget) return ancestorRoles.includes(phase.repairTarget) ? { ok: true, targetPhaseId: phase.repairTarget } : { ok: false, reason: `Gate phase "${phase.id}" repair_target "${phase.repairTarget}" must be an upstream role ancestor (found: ${ancestorRoles.sort().join(", ") || "none"}).` };
   const frontier = ancestorRoles.filter((r) => !ancestorRoles.some((other) => other !== r && ancestorsOf(other).has(r)));
   if (frontier.length === 0) return { ok: true };
   if (frontier.length === 1) return { ok: true, targetPhaseId: frontier[0] };
-  return {
-    ok: false,
-    reason: `Gate phase "${phase.id}" has multiple independent upstream role branches (${frontier.sort().join(", ")}); specify repair_target explicitly or add a join phase.`,
-  };
+  return { ok: false, reason: `Gate phase "${phase.id}" has multiple independent upstream role branches (${frontier.sort().join(", ")}); specify repair_target explicitly or add a join phase.` };
 }

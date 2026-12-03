@@ -99,15 +99,17 @@ const PRESENTATION_STOPWORDS = new Set([
 ]);
 const CJK_PRESENTATION_RE = /全大写|全小写|大写|小写|格式|排版|样式|输出|写入|打印|展示|汇报|前缀|后缀|标题|表格|单位|请|把|将|中|的|为|成|以/g;
 
-function extractPurposeKernel(text: string): string[] {
+function extractOrderedSemanticTokens(text: string): string[] {
   const cleaned = text.toLowerCase().replace(CJK_PRESENTATION_RE, " ");
-  const ascii = [...cleaned.matchAll(/[a-z0-9_.-]+/g)].map((m) => m[0]!).filter((w) => !PRESENTATION_STOPWORDS.has(w));
-  const cjk = [...cleaned.matchAll(/[\u4e00-\u9fff]+/g)].flatMap((m) => {
-    const s = m[0]!;
-    return s.length <= 2 ? [s] : Array.from({ length: s.length - 1 }, (_, i) => s.slice(i, i + 2));
-  });
-  return [...new Set([...ascii, ...cjk])].sort();
+  const tokens: string[] = [];
+  for (const m of cleaned.matchAll(/[a-z0-9_.-]+|[\u4e00-\u9fff]+|[+\-*/=<>−]/g)) {
+    const t = m[0]!;
+    if (/^[a-z0-9_.-]+$/.test(t)) { if (!PRESENTATION_STOPWORDS.has(t)) tokens.push(t); }
+    else tokens.push(t);
+  }
+  return tokens;
 }
+const sameTokenSeq = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
 
 export function isNodeValidlyReused(state: FlowMachineState, nodeId: string, targetRev: number): boolean {
   const att = (state.reuseAttestations ?? []).find((a) => a.nodeId === nodeId && a.toRev === targetRev && a.reason.trim().length > 0);
@@ -119,181 +121,107 @@ export function isNodeValidlyReused(state: FlowMachineState, nodeId: string, tar
     if (hashFileExactSync(path.resolve(state.cwd, rel))?.sha256 !== expectedSha) return false;
   }
   if (att.fromGoal !== undefined && att.toGoal !== undefined) {
-    const fromK = extractPurposeKernel([att.fromGoal, ...(att.fromAcceptance ?? [])].join(" "));
-    const toK = extractPurposeKernel([att.toGoal, ...(att.toAcceptance ?? [])].join(" "));
-    const toSet = new Set(toK), fromSet = new Set(fromK);
-    if (fromK.some((t) => !toSet.has(t))) return false;
-    const added = toK.filter((t) => !fromSet.has(t));
-    if (added.length > 0) {
-      const factBlob = (ho?.verifiedFacts ?? []).map((f) => f.claim.toLowerCase()).join(" ");
-      if (!factBlob || added.some((t) => !factBlob.includes(t))) return false;
-    }
+    if (!sameTokenSeq(extractOrderedSemanticTokens(att.fromGoal), extractOrderedSemanticTokens(att.toGoal))) return false;
+    if (!sameTokenSeq(extractOrderedSemanticTokens((att.fromAcceptance ?? []).join("\n")), extractOrderedSemanticTokens((att.toAcceptance ?? []).join("\n")))) return false;
+    if (!sameTokenSeq(extractOrderedSemanticTokens((att.fromConstraints ?? []).join("\n")), extractOrderedSemanticTokens((att.toConstraints ?? []).join("\n")))) return false;
   }
   return true;
 }
 
-export function collectStaleMandateRootNodeIds(
-  state: FlowMachineState,
-  targetRev: number,
-  extraStaleNodeId?: string,
-): string[] {
-  const ancMap = computeAncestorMap(state.spec.nodes);
-  const stale = new Set<string>();
+export function collectStaleMandateRootNodeIds(state: FlowMachineState, targetRev: number, extraStaleNodeId?: string): string[] {
+  const ancMap = computeAncestorMap(state.spec.nodes), stale = new Set<string>();
   for (const id of state.nodeOrder) {
     const rt = state.nodes[id];
     if (!rt || rt.status === "skipped") continue;
-    if (id === extraStaleNodeId) { stale.add(id); continue; }
-    if (rt.lastHandoff && rt.lastHandoff.mandateRev < targetRev && !isNodeValidlyReused(state, id, targetRev)) stale.add(id);
+    if (id === extraStaleNodeId || (rt.lastHandoff && rt.lastHandoff.mandateRev < targetRev && !isNodeValidlyReused(state, id, targetRev))) stale.add(id);
   }
   return [...stale].filter((id) => ![...(ancMap.get(id) ?? [])].some((a) => stale.has(a)));
 }
 
-export function buildStaleMandateNodeEvent(input: {
-  state: FlowMachineState; nodeId: string; readOnly: boolean; store: EnhanceStore; mandateId: string; env: HandoffEnvelope;
-  onSynced?: (goal: string) => void;
-}): FlowEvent | null {
+export function buildStaleMandateNodeEvent(input: { state: FlowMachineState; nodeId: string; readOnly: boolean; store: EnhanceStore; mandateId: string; env: HandoffEnvelope; onSynced?: (goal: string) => void }): FlowEvent | null {
   const latest = !input.store.isClosed() ? input.store.getMandate(input.mandateId) : null;
   if (!latest) return null;
   const ancs = computeAncestorMap(input.state.spec.nodes).get(input.nodeId) ?? new Set<string>();
-  const staleAncRevs = [...ancs]
-    .filter((id) => Boolean(input.state.nodes[id]?.lastHandoff && input.state.nodes[id]!.lastHandoff!.mandateRev < latest.rev && !isNodeValidlyReused(input.state, id, latest.rev)))
-    .map((id) => input.state.nodes[id]!.lastHandoff!.mandateRev);
+  const staleAncRevs = [...ancs].filter((id) => Boolean(input.state.nodes[id]?.lastHandoff && input.state.nodes[id]!.lastHandoff!.mandateRev < latest.rev && !isNodeValidlyReused(input.state, id, latest.rev))).map((id) => input.state.nodes[id]!.lastHandoff!.mandateRev);
   if (input.env.mandateRev >= latest.rev && staleAncRevs.length === 0) return null;
-  const minStaleRev = Math.min(input.env.mandateRev, ...staleAncRevs);
-  const guard = evaluateMandateCompletionGuard(input.store, input.mandateId, { mandateRev: minStaleRev });
+  const guard = evaluateMandateCompletionGuard(input.store, input.mandateId, { mandateRev: Math.min(input.env.mandateRev, ...staleAncRevs) });
   if (guard.ok) return null;
   input.state.spec = { ...input.state.spec, goal: guard.latestMandate.goal };
   input.onSynced?.(guard.latestMandate.goal);
-  const roots = collectStaleMandateRootNodeIds(
-    input.state, guard.latestMandate.rev, input.env.mandateRev < guard.latestMandate.rev ? input.nodeId : undefined,
-  );
+  const roots = collectStaleMandateRootNodeIds(input.state, guard.latestMandate.rev, input.env.mandateRev < guard.latestMandate.rev ? input.nodeId : undefined);
   const targets = roots.length > 0 ? roots : [input.nodeId];
-  if (input.state.repairRound >= input.state.maxRepairRounds) {
-    return { type: "NODE_BLOCKED", nodeId: input.nodeId, handoff: input.env, reason: guard.feedback };
-  }
-  if ((input.state.reconciledMandateRev ?? 0) < guard.latestMandate.rev) {
-    return {
-      type: "MANDATE_REVISED", mandateRev: guard.latestMandate.rev, goal: guard.latestMandate.goal,
-      targetNodeIds: targets, feedback: guard.feedback, fromNodeId: input.nodeId, handoff: input.env,
-    };
-  }
+  if (input.state.repairRound >= input.state.maxRepairRounds) return { type: "NODE_BLOCKED", nodeId: input.nodeId, handoff: input.env, reason: guard.feedback };
+  if ((input.state.reconciledMandateRev ?? 0) < guard.latestMandate.rev) return { type: "MANDATE_REVISED", mandateRev: guard.latestMandate.rev, goal: guard.latestMandate.goal, targetNodeIds: targets, feedback: guard.feedback, fromNodeId: input.nodeId, handoff: input.env };
   return { type: "NODE_REJECTED", nodeId: input.nodeId, handoff: input.env, targetNodeId: targets[0]!, feedback: guard.feedback };
 }
 
-export function verifyFinalFlowContracts(input: {
-  cwd: string; mandate: Mandate | null; initialMandateRev?: number;
-  roles: readonly RoleSpec[]; extraCoverage?: readonly ExpectedCoverageSpec[]; extraContracts?: readonly EvidenceContractSpec[];
-  extraAcceptance?: readonly string[];
-  finalEnvelope: HandoffEnvelope | null; scopes?: readonly (VerificationScope | undefined)[];
-}): string | null {
+export function verifyFinalFlowContracts(input: { cwd: string; mandate: Mandate | null; initialMandateRev?: number; roles: readonly RoleSpec[]; extraCoverage?: readonly ExpectedCoverageSpec[]; extraContracts?: readonly EvidenceContractSpec[]; extraAcceptance?: readonly string[]; finalEnvelope: HandoffEnvelope | null; scopes?: readonly (VerificationScope | undefined)[] }): string | null {
   const m = input.mandate, revised = Boolean(m && m.rev > (input.initialMandateRev ?? 1));
-  const mergedScope: VerificationScope | undefined = (() => {
-    const valid = (input.scopes ?? [input.finalEnvelope?.verificationScope]).filter((s): s is VerificationScope => Boolean(s));
-    if (valid.length === 0) return undefined;
-    return {
-      checked: [...new Set(valid.flatMap((s) => s.checked))],
-      unchecked: [...new Set(valid.flatMap((s) => s.unchecked ?? []))],
-      environmentGaps: [...new Set(valid.flatMap((s) => s.environmentGaps ?? []))],
-      checks: valid.flatMap((s) => s.checks ?? []),
-    };
-  })();
-  const covs: ExpectedCoverageSpec[] = m?.expectedCoverage !== undefined && revised
-    ? [...m.expectedCoverage]
-    : [...(m?.expectedCoverage ?? []), ...(input.extraCoverage ?? []), ...input.roles.flatMap((r) => r.exit.expectedCoverage ?? [])];
-  const cons: EvidenceContractSpec[] = m?.evidenceContracts !== undefined && revised
-    ? [...m.evidenceContracts]
-    : [...(m?.evidenceContracts ?? []), ...(input.extraContracts ?? []), ...input.roles.flatMap((r) => r.exit.evidenceContracts ?? [])];
-  const nodeAcc = !revised ? (input.extraAcceptance ?? []) : [];
-  const hasDraftAcc = Boolean(m?.stageDraft?.baseRev === m?.rev && (m?.stageDraft?.acceptance.length ?? 0) > 0);
+  const valid = (input.scopes ?? [input.finalEnvelope?.verificationScope]).filter((s): s is VerificationScope => Boolean(s));
+  const mergedScope: VerificationScope | undefined = valid.length ? { checked: [...new Set(valid.flatMap((s) => s.checked))], unchecked: [...new Set(valid.flatMap((s) => s.unchecked ?? []))], environmentGaps: [...new Set(valid.flatMap((s) => s.environmentGaps ?? []))], checks: valid.flatMap((s) => s.checks ?? []) } : undefined;
+  const covs: ExpectedCoverageSpec[] = m?.expectedCoverage !== undefined && revised ? [...m.expectedCoverage] : [...(m?.expectedCoverage ?? []), ...(input.extraCoverage ?? []), ...input.roles.flatMap((r) => r.exit.expectedCoverage ?? [])];
+  const cons: EvidenceContractSpec[] = m?.evidenceContracts !== undefined && revised ? [...m.evidenceContracts] : [...(m?.evidenceContracts ?? []), ...(input.extraContracts ?? []), ...input.roles.flatMap((r) => r.exit.evidenceContracts ?? [])];
+  const nodeAcc = !revised ? (input.extraAcceptance ?? []) : [], hasDraftAcc = Boolean(m?.stageDraft?.baseRev === m?.rev && (m?.stageDraft?.acceptance.length ?? 0) > 0);
   try {
     if (covs.length > 0) verifyDeliverableCoverage(input.cwd, covs, mergedScope);
     if (cons.length > 0) verifyEvidenceGapConsistency(input.cwd, [], [], "", mergedScope, cons);
     if (m && (m.acceptance.length > 0 || hasDraftAcc || nodeAcc.length > 0)) {
-      const afterPaths = [...snapshotWorkspace(input.cwd).keys()];
-      verifyAcceptanceDeliverables({
-        cwd: input.cwd, mandate: m, afterPaths, artifacts: input.finalEnvelope?.artifacts ?? [],
-        observedCalls: [], verifiedFacts: input.finalEnvelope?.verifiedFacts ?? [], scope: mergedScope,
-        finalDiskCheck: true, nodeAcceptance: nodeAcc, includeUserGlobal: true,
-      });
+      verifyAcceptanceDeliverables({ cwd: input.cwd, mandate: m, afterPaths: [...snapshotWorkspace(input.cwd).keys()], artifacts: input.finalEnvelope?.artifacts ?? [], observedCalls: [], verifiedFacts: input.finalEnvelope?.verifiedFacts ?? [], scope: mergedScope, finalDiskCheck: true, nodeAcceptance: nodeAcc, includeUserGlobal: true });
     }
     return null;
-  } catch (err) {
-    return err instanceof Error ? err.message : String(err);
-  }
+  } catch (err) { return err instanceof Error ? err.message : String(err); }
 }
 
-export function finalizeMandateOrBlockState(
-  state: FlowMachineState, store: EnhanceStore, mandateId: string, finalEnvelope: HandoffEnvelope | null,
-  verificationCwd?: string,
-): FlowMachineState {
+export function finalizeMandateOrBlockState(state: FlowMachineState, store: EnhanceStore, mandateId: string, finalEnvelope: HandoffEnvelope | null, verificationCwd?: string): FlowMachineState {
   if (state.status !== "completed") return state;
   const guard = evaluateMandateCompletionGuard(store, mandateId, finalEnvelope);
   if (!guard.ok) return { ...state, status: "blocked", reason: guard.feedback };
   if (guard.latestMandate) {
     const staleAncs = collectStaleMandateRootNodeIds(state, guard.latestMandate.rev);
-    if (staleAncs.length > 0) {
-      return { ...state, status: "blocked", reason: `Upstream node(s) [${staleAncs.join(", ")}] hold unattested receipts older than Mandate rev ${guard.latestMandate.rev}.` };
-    }
+    if (staleAncs.length > 0) return { ...state, status: "blocked", reason: `Upstream node(s) [${staleAncs.join(", ")}] hold unattested receipts older than Mandate rev ${guard.latestMandate.rev}.` };
   }
-  const roles = Object.values(state.roleSnapshots ?? {});
-  const scopes = state.nodeOrder.map((id) => state.nodes[id]?.lastHandoff?.verificationScope).filter(Boolean);
-  const extraAcceptance = state.spec.nodes
-    .filter((n) => state.nodes[n.id]?.status !== "skipped")
-    .flatMap((n) => (n.brief && typeof n.brief === "object" ? n.brief.acceptance : []));
-  const diskErr = verifyFinalFlowContracts({
-    cwd: verificationCwd ?? state.cwd, mandate: guard.latestMandate, initialMandateRev: state.initialMandateRev,
-    roles, extraCoverage: state.spec.nodes.flatMap((n) => n.expectedCoverage ?? []),
-    extraContracts: state.spec.nodes.flatMap((n) => n.evidenceContracts ?? []), extraAcceptance,
-    finalEnvelope, scopes: scopes.length > 0 ? scopes : [finalEnvelope?.verificationScope],
-  });
+  const roles = Object.values(state.roleSnapshots ?? {}), scopes = state.nodeOrder.map((id) => state.nodes[id]?.lastHandoff?.verificationScope).filter(Boolean);
+  const extraAcceptance = state.spec.nodes.filter((n) => state.nodes[n.id]?.status !== "skipped").flatMap((n) => (n.brief && typeof n.brief === "object" ? n.brief.acceptance : []));
+  const diskErr = verifyFinalFlowContracts({ cwd: verificationCwd ?? state.cwd, mandate: guard.latestMandate, initialMandateRev: state.initialMandateRev, roles, extraCoverage: state.spec.nodes.flatMap((n) => n.expectedCoverage ?? []), extraContracts: state.spec.nodes.flatMap((n) => n.evidenceContracts ?? []), extraAcceptance, finalEnvelope, scopes: scopes.length > 0 ? scopes : [finalEnvelope?.verificationScope] });
   if (diskErr) return { ...state, status: "failed", reason: diskErr };
   const done = store.completeMandate(mandateId, finalEnvelope?.mandateRev);
   if (done || !finalEnvelope || store.getMandate(mandateId)?.rev === finalEnvelope.mandateRev) return state;
   return { ...state, status: "blocked", reason: `Mandate revised before completion (expected rev ${finalEnvelope?.mandateRev ?? "?"}).` };
 }
 
-export function appendBoardEntrySafe(
-  store: EnhanceStore,
-  flowId: string | null | undefined,
-  entry: Omit<FlowBoardEntry, "seq" | "eventId" | "flowId" | "createdAt">,
-): FlowBoardEntry | null {
+export function appendBoardEntrySafe(store: EnhanceStore, flowId: string | null | undefined, entry: Omit<FlowBoardEntry, "seq" | "eventId" | "flowId" | "createdAt">): FlowBoardEntry | null {
   if (!flowId || store.isClosed()) return null;
-  try {
-    return store.appendFlowBoardEvent(flowId, entry);
-  } catch {
-    return null;
-  }
+  try { return store.appendFlowBoardEvent(flowId, entry); } catch { return null; }
 }
 
-export function renderBoardContextForNode(input: {
-  store: EnhanceStore;
-  flowId: string | null | undefined;
-  nodeSpec: FlowNodeSpec;
-  maxChars?: number;
-}): string {
+export function renderBoardContextForNode(input: { store: EnhanceStore; flowId: string | null | undefined; nodeSpec: FlowNodeSpec; allNodes?: readonly FlowNodeSpec[]; maxChars?: number }): string {
   const { store, flowId, nodeSpec } = input;
   if (!flowId || store.isClosed()) return "";
-  const all = store.listFlowBoardEvents(flowId, { limit: 80 });
+  const all = store.listFlowBoardEvents(flowId, { limit: 200, latest: true });
   if (all.length === 0) return "";
-  const depSet = new Set(nodeSpec.dependsOn);
+  const ancestors = input.allNodes?.length ? (computeAncestorMap(input.allNodes).get(nodeSpec.id) ?? new Set(nodeSpec.dependsOn)) : new Set(nodeSpec.dependsOn);
+  const knownNodeIds = new Set((input.allNodes ?? []).map((n) => n.id));
   const relevant = all.filter((e) => {
     if (e.kind === "brief" || e.speaker === "reuse_attestation") return false;
-    if (e.target === nodeSpec.id || (nodeSpec.role && e.target === nodeSpec.role)) return true;
-    if (e.nodeId && depSet.has(e.nodeId)) return true;
-    return e.kind === "finding" || e.kind === "gate_result" || e.kind === "merge_result" || e.kind === "repair_feedback";
+    const target = e.target?.trim() || null;
+    if (target && target !== "all") {
+      if (target === nodeSpec.id || (e.nodeId && target === e.nodeId && ancestors.has(e.nodeId))) return true;
+      return Boolean(nodeSpec.role && target === nodeSpec.role && !knownNodeIds.has(target));
+    }
+    if (e.nodeId === nodeSpec.id || (e.nodeId && ancestors.has(e.nodeId))) return true;
+    if (e.nodeId && knownNodeIds.has(e.nodeId)) return false;
+    return e.kind === "gate_result" || e.kind === "merge_result" || e.kind === "repair_feedback" || e.speaker === "coordinator";
   });
   if (relevant.length === 0) return "";
-
-  const budget = input.maxChars ?? DEFAULT_MAX_BOARD_CHARS;
-  const lines: string[] = [];
+  const budget = input.maxChars ?? DEFAULT_MAX_BOARD_CHARS, lines: string[] = [];
   let used = 0;
-  for (const e of relevant.slice(-24)) {
-    const to = e.target && e.target !== "all" ? ` → @${e.target}` : "";
+  for (let i = relevant.length - 1; i >= Math.max(0, relevant.length - 24); i--) {
+    const e = relevant[i]!, to = e.target && e.target !== "all" ? ` → @${e.target}` : "";
     const row = `#${e.seq ?? "?"} [${e.kind}] ${e.speaker}${to}: ${e.text.replace(/\s+/g, " ").trim()}`;
     const clipped = row.length > 320 ? `${row.slice(0, 319)}…` : row;
-    if (used + clipped.length + 1 > budget) break;
-    lines.push(clipped);
-    used += clipped.length + 1;
+    if (used + clipped.length + 1 > budget && lines.length > 0) break;
+    lines.push(clipped); used += clipped.length + 1;
   }
+  lines.reverse();
   return lines.length > 0 ? ["Shared Flow Board (recent verified findings & signals):", ...lines].join("\n") : "";
 }

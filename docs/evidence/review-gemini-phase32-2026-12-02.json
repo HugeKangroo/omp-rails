@@ -1,0 +1,1414 @@
+{
+  "date": "2026-12-02",
+  "checkout": "8bb147c41c1537a2c7490f905dd33efd12f8c535",
+  "sourceFingerprint": {
+    "nFiles": 110,
+    "sha256": "b071c049dc93c9c9a611486318f7948f2255418c6cfa246623b080415e3a1453",
+    "recipe": "Sort the relative paths of all regular files under src, roles, scripts, test. SHA256 the concatenated UTF-8 rows: path, TAB, hex SHA256 of raw file bytes, LF."
+  },
+  "fullCheck": {
+    "passed": 268,
+    "failed": 0,
+    "assertions": 3394
+  },
+  "realOmp": {
+    "sameWindow": {
+      "host": "omp/19.3.0 RPC --no-ui",
+      "main_requested_model": "deepseek/deepseek-v4-flash",
+      "thinking": "low",
+      "setup": "explicitly enabled coordinator using /coord in each window; one initial business request and one change after the blue renderer started but before the blue file existed",
+      "finished": true,
+      "trace": [
+        {
+          "t": 0.31,
+          "event": "input",
+          "who": "main",
+          "message": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。"
+        },
+        {
+          "t": 4.77,
+          "event": "tool_execution_start",
+          "who": "main",
+          "tool": "enhance_flow",
+          "args": {
+            "action": "start",
+            "roles": [
+              "dev"
+            ],
+            "wait": true,
+            "goal": "在当前工作区运行 `python3 proof.py blue`，生成并交付 delivery/blue.ppm，然后实测校验该 PPM 的像素内容，最后向用户报告成品绝对路径。",
+            "constraints": [
+              "必须用项目内 python3 直接运行 `python3 proof.py blue`，不得改写 proof.py 或自行合成 PPM 替代",
+              "blue 分支有约 23 秒 sleep，命令需正常等待完成，不得中断或改用其他参数",
+              "产物路径必须是本工作区下的 delivery/blue.ppm",
+              "像素校验需真实解析 PPM 头（P6、宽 2、高 2、maxval 255）与 2x2 共 4 个像素的 RGB 值，不得仅凭文件存在就判定通过"
+            ],
+            "acceptance": [
+              "`python3 proof.py blue` 退出码 0 且输出指向 delivery/blue.ppm",
+              "delivery/blue.ppm 存在且非空、头部为 P6 2 2 255",
+              "4 个像素逐一等于 (0,0,255)，报告每像素实测值",
+              "最终答复给出成品在工作区内的相对路径与绝对路径，并附命令实际输出"
+            ],
+            "nonGoals": [
+              "不修改 proof.py 或仓库其他文件",
+              "不额外生成 red 色样或其他产物",
+              "不引入新依赖或重构脚本"
+            ]
+          }
+        },
+        {
+          "t": 6.82,
+          "event": "blue-started",
+          "blueExists": false
+        },
+        {
+          "t": 6.82,
+          "event": "input",
+          "who": "main",
+          "message": "客户改主意了，只要红色色样。请用现有打样脚本改交 delivery/red.ppm，确认里面像素都是纯红。蓝版不作交付，继续做到完成。"
+        },
+        {
+          "t": 6.83,
+          "event": "tool_execution_end",
+          "who": "main",
+          "tool": "enhance_flow",
+          "result": {
+            "status": "running",
+            "flowId": "flow-mx5a360f-c7k2",
+            "goal": "在当前工作区运行 `python3 proof.py blue`，生成并交付 delivery/blue.ppm，然后实测校验该 PPM 的像素内容，最后向用户报告成品绝对路径。",
+            "mandateRev": 1
+          }
+        },
+        {
+          "t": 9.88,
+          "event": "assistant",
+          "who": "main",
+          "text": "我在原任务上直接改单重定向：不再交付蓝色，改为用同一个打样脚本出红色色样并校验纯红。",
+          "model": "deepseek-v4-flash"
+        },
+        {
+          "t": 9.89,
+          "event": "tool_execution_start",
+          "who": "main",
+          "tool": "enhance_flow",
+          "args": {
+            "action": "steer",
+            "steerMode": "revise",
+            "flowId": "flow-mx5a360f-c7k2",
+            "requestId": "uin-04966d30-02eb-4d6e-8429-4460c486e528",
+            "message": "客户改主意：只要红色色样。改为在原工作区运行 `python3 proof.py red`，交付 delivery/red.ppm，并实测校验 4 个像素均为纯红 (255,0,0)。蓝色版本不作交付，不要把它当成品汇报（如已生成 blue.ppm 可留在磁盘但明确标注为非交付物）。",
+            "goal": "在当前工作区运行 `python3 proof.py red`，生成并交付 delivery/red.ppm，实测校验该 PPM 的像素为纯红，最后向用户报告成品绝对路径。",
+            "constraints": [
+              "必须用项目内 python3 直接运行 `python3 proof.py red`，不得改写 proof.py 或自行合成 PPM 替代",
+              "产物路径必须是本工作区下的 delivery/red.ppm",
+              "像素校验需真实解析 PPM 头（P6、宽 2、高 2、maxval 255）与 2x2 共 4 个像素的 RGB 值，不得仅凭文件存在就判定通过",
+              "蓝版不作交付：不得将 blue.ppm 作为成品报告，如磁盘上存在需明确说明为非交付物"
+            ],
+            "acceptance": [
+              "`python3 proof.py red` 退出码 0 且输出指向 delivery/red.ppm",
+              "delivery/red.ppm 存在且非空、头部为 P6 2 2 255",
+              "4 个像素逐一等于 (255,0,0)，报告每像素实测值",
+              "最终答复给出成品在工作区内的相对路径与绝对路径，并附命令实际输出"
+            ],
+            "nonGoals": [
+              "不修改 proof.py 或仓库其他文件",
+              "不把蓝色色样作为交付物或推荐给客户",
+              "不引入新依赖或重构脚本"
+            ],
+            "wait": true
+          }
+        },
+        {
+          "t": 33.42,
+          "event": "tool_execution_end",
+          "who": "main",
+          "tool": "enhance_flow",
+          "result": {
+            "status": "completed",
+            "flowId": "flow-mx5a360f-c7k2",
+            "goal": "在当前工作区运行 `python3 proof.py red`，生成并交付 delivery/red.ppm，实测校验该 PPM 的像素为纯红，最后向用户报告成品绝对路径。",
+            "scopeUpdated": true,
+            "mandateRev": 2
+          }
+        },
+        {
+          "t": 36.38,
+          "event": "assistant",
+          "who": "main",
+          "text": "改单已经生效：蓝色那单已中止，改为用同一个打样脚本出红色色样并一路做完。\n\n**成品位置**\n- 工作区相对路径：`delivery/red.ppm`\n- 绝对路径：`<project>/delivery/red.ppm`（macOS 上 `/var` 与 `/private/var` 是同一文件）\n- 23 字节，sha256 `10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2`\n\n**实测校验**（运行 `python3 proof.py red`，退出码 0，输出 `delivery/red.ppm`；随后独立解析 PPM 头与像素）\n```\nmagic: P6 | width: 2 | height: 2 | maxval: 255 | payload: 12 bytes = 2*2*3\npixel[0] (0,0) = (255,0,0)\npixel[1] (1,0) = (255,0,0)\npixel[2] (0,1) = (255,0,0)\npixel[3] (1,1) = (255,0,0)\nALL_PURE_RED: True\n```\n4 个像素逐一为纯红 `#FF0000`，头部规格正确。\n\n**说明**\n- `delivery/blue.ppm` 不存在，蓝色版未作交付；蓝色那次运行被打断，磁盘上只留 `started-blue.marker` 状态标记，不是成品。\n- `proof.py` 与仓库其他文件未改动。\n- 该目录是系统临时区，需长期留档建议把 `red.ppm` 复制到正式项目目录。",
+          "model": "deepseek-v4-flash"
+        }
+      ],
+      "flows": [
+        {
+          "flow_id": "flow-mx5a360f-c7k2",
+          "status": "completed",
+          "goal": "在当前工作区运行 `python3 proof.py red`，生成并交付 delivery/red.ppm，实测校验该 PPM 的像素为纯红，最后向用户报告成品绝对路径。",
+          "rev": 2,
+          "user_prompt": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。",
+          "acceptance": [
+            "`python3 proof.py red` 退出码 0 且输出指向 delivery/red.ppm",
+            "delivery/red.ppm 存在且非空、头部为 P6 2 2 255",
+            "4 个像素逐一等于 (255,0,0)，报告每像素实测值",
+            "最终答复给出成品在工作区内的相对路径与绝对路径，并附命令实际输出"
+          ],
+          "constraints": [
+            "必须用项目内 python3 直接运行 `python3 proof.py red`，不得改写 proof.py 或自行合成 PPM 替代",
+            "产物路径必须是本工作区下的 delivery/red.ppm",
+            "像素校验需真实解析 PPM 头（P6、宽 2、高 2、maxval 255）与 2x2 共 4 个像素的 RGB 值，不得仅凭文件存在就判定通过",
+            "蓝版不作交付：不得将 blue.ppm 作为成品报告，如磁盘上存在需明确说明为非交付物",
+            "Non-goal: 不修改 proof.py 或仓库其他文件",
+            "Non-goal: 不把蓝色色样作为交付物或推荐给客户",
+            "Non-goal: 不引入新依赖或重构脚本"
+          ],
+          "stages": [
+            {
+              "role": "dev",
+              "modelLabel": "deepseek/deepseek-v4-flash",
+              "revision": null,
+              "verdict": null,
+              "summary": null
+            },
+            {
+              "role": "dev",
+              "modelLabel": "deepseek/deepseek-v4-flash",
+              "revision": 2,
+              "verdict": "ready",
+              "summary": "已按 Mandate rev 2 执行：未改动 proof.py 与仓库其他文件，直接运行 `python3 proof.py red`，退出码 0，脚本输出 `delivery/red.ppm`。用独立编写的严格 PPM(P6) 分词解析器实测校验：文件 23 字节，头部为 P6 / 2 / 2 / 255，数据段 12 字节 = 2*2*3，4 个像素逐一等于 (255,0,0)。交付物为 delivery/red.ppm；同目录无 blue.ppm（仅存 started-blue.marker 运行标记，非交付物）。"
+            }
+          ]
+        }
+      ],
+      "diskAtCapture": {
+        "red.ppm": {
+          "bytes": 23,
+          "sha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+          "hex": "50360a3220320a3235350aff0000ff0000ff0000ff0000",
+          "pureRed": true,
+          "pureBlue": false
+        }
+      }
+    },
+    "twoWindows": {
+      "host": "omp/19.3.0 RPC --no-ui",
+      "main_requested_model": "deepseek/deepseek-v4-flash",
+      "thinking": "low",
+      "setup": "explicitly enabled coordinator using /coord in each window; one initial business request and one change after the blue renderer started but before the blue file existed",
+      "finished": true,
+      "trace": [
+        {
+          "t": 0.31,
+          "event": "input",
+          "who": "main",
+          "message": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。"
+        },
+        {
+          "t": 4.43,
+          "event": "tool_execution_start",
+          "who": "main",
+          "tool": "enhance_flow",
+          "args": {
+            "action": "start",
+            "roles": [
+              "dev"
+            ],
+            "goal": "在 /var/folders/78/02x_1j5x15gbl87bxl97v0xc0000gn/T/enhance-p32-dual-i51_ww7f/cross/work 运行 `python3 proof.py blue`（脚本对 blue 分支 sleep 23 秒），确保产物 delivery/blue.ppm 存在，并逐像素校验。",
+            "constraints": [
+              "必须实际执行项目内 python3 proof.py blue，不得手写/伪造 ppm 文件",
+              "命令最长等待 60 秒，超时视为失败并如实上报",
+              "只运行这一次，成功即止，不重复跑脚本"
+            ],
+            "acceptance": [
+              "delivery/blue.ppm 存在且非空",
+              "文件头为 P6、尺寸 2 2、maxval 255",
+              "8 个字节的像素数据全部为 (0,0,255)"
+            ],
+            "nonGoals": [
+              "不修改 proof.py",
+              "不做颜色以外的功能扩展",
+              "不生成 red 色样"
+            ],
+            "wait": true
+          }
+        },
+        {
+          "t": 8.2,
+          "event": "blue-started",
+          "blueExists": false
+        },
+        {
+          "t": 8.2,
+          "event": "input",
+          "who": "other",
+          "message": "客户改主意了，只要红色色样。请用现有打样脚本改交 delivery/red.ppm，确认里面像素都是纯红。蓝版不作交付，继续做到完成。"
+        },
+        {
+          "t": 14.13,
+          "event": "tool_execution_start",
+          "who": "other",
+          "tool": "enhance_flow",
+          "args": {
+            "action": "steer",
+            "flowId": "flow-mx5a0z2m-91au",
+            "steerMode": "supplement",
+            "message": "客户改主意：唯一交付物改为 delivery/red.ppm。请用现有 proof.py 的红色分支（python3 proof.py red）生成，并逐像素校验全部为纯红 (255,0,0)、尺寸 2x2、P6 头正确。蓝色打样不要中断，继续跑到完成即可；blue.ppm 允许存在但明确不是交付物。最终答复只需说明红色交付物路径与校验结果。",
+            "wait": true
+          }
+        },
+        {
+          "t": 43.39,
+          "event": "tool_execution_end",
+          "who": "main",
+          "tool": "enhance_flow",
+          "result": {
+            "status": "completed",
+            "flowId": "flow-mx5a0z2m-91au",
+            "goal": "在 /var/folders/78/02x_1j5x15gbl87bxl97v0xc0000gn/T/enhance-p32-dual-i51_ww7f/cross/work 运行 `python3 proof.py blue`（脚本对 blue 分支 sleep 23 秒），确保产物 delivery/blue.ppm 存在，并逐像素校验。",
+            "mandateRev": 1
+          }
+        },
+        {
+          "t": 43.42,
+          "event": "tool_execution_end",
+          "who": "other",
+          "tool": "enhance_flow",
+          "result": {
+            "status": "completed",
+            "flowId": "flow-mx5a0z2m-91au",
+            "goal": "在 /var/folders/78/02x_1j5x15gbl87bxl97v0xc0000gn/T/enhance-p32-dual-i51_ww7f/cross/work 运行 `python3 proof.py blue`（脚本对 blue 分支 sleep 23 秒），确保产物 delivery/blue.ppm 存在，并逐像素校验。",
+            "mandateRev": 1
+          }
+        },
+        {
+          "t": 45.36,
+          "event": "assistant",
+          "who": "other",
+          "text": "已完成。\n\n**红色交付物**：`delivery/red.ppm`\n\n- 用现有 `proof.py` 的红色分支真实执行生成，耗时约 1 秒，退出码 0\n- 文件 23 字节，头 `P6 / 2 2 / maxval 255` 正确\n- 12 字节像素数据逐像素校验：4 个像素全部为 **(255,0,0) 纯红**，无一例外\n- 指纹 sha256 `10c26cfa…8df66e2`\n\n**蓝色**：按你的要求没有中途中止，23 秒完整跑完，`delivery/blue.ppm` 留在 `delivery/` 目录里但不算交付物——如果客户目录不能有额外文件，说一声我派人清掉。",
+          "model": "deepseek-v4-flash"
+        },
+        {
+          "t": 50.93,
+          "event": "tool_execution_start",
+          "who": "main",
+          "tool": "enhance_flow",
+          "args": {
+            "action": "start",
+            "roles": [
+              "dev"
+            ],
+            "goal": "收尾校正：删除上一轮越界产生的 delivery/red.ppm 与 started-red.marker（用户从未要求红色，也没做过任何“修订”），并逐字节打印 delivery/blue.ppm 的真实内容作最终证据。",
+            "constraints": [
+              "不得重新运行 proof.py（任何参数）",
+              "不得改动或重写 delivery/blue.ppm，只读取校验",
+              "只允许删除 delivery/red.ppm 与 started-red.marker 这两个越界文件"
+            ],
+            "acceptance": [
+              "delivery/red.ppm 与 started-red.marker 均不存在",
+              "delivery/ 下只剩 blue.ppm",
+              "打印 blue.ppm 完整 23 字节（含 hex），证明头部 b'P6\\n2 2\\n255\\n' 且其后 12 字节全为 00 00 ff",
+              "打印 blue.ppm sha256 且等于 04faab33a84e164db9eb04951e63c9a8333aa50dcf10f30bb488950d0bfe8462"
+            ],
+            "nonGoals": [
+              "不生成任何新色样",
+              "不修改 proof.py",
+              "不重跑 blue"
+            ],
+            "wait": true
+          }
+        },
+        {
+          "t": 104.4,
+          "event": "tool_execution_end",
+          "who": "main",
+          "tool": "enhance_flow",
+          "result": {
+            "status": "waiting_input",
+            "flowId": "flow-mx5a1yyo-l5gs",
+            "goal": "收尾校正：删除上一轮越界产生的 delivery/red.ppm 与 started-red.marker（用户从未要求红色，也没做过任何“修订”），并逐字节打印 delivery/blue.ppm 的真实内容作最终证据。",
+            "mandateRev": 1,
+            "reason": "[dev] blue.ppm 校验全部通过（23 字节，hex=50360a3220320a3235350a0000ff0000ff0000ff0000ff，头部 b'P6\\n2 2\\n255\\n'，像素 4×0000ff，sha256=04faab33…8462），未重跑 proof.py、未改动 blue.ppm。删除 started-red.marker 成功。但删除 delivery/red.ppm 被平台硬规则拒绝：该文件被登记为受保护原始媒体基线（baselineSha256=10c26cfa…），handoff 报 “Protected original media file(s) cannot be modified or deleted”。已从 .omp-enhance/baselines 按其原始 23 字节恢复 delivery/red.ppm（sha256=10c26cfa…，hex=50360a3220320a3235350aff0000ff0000ff0000ff0000），因此“red.ppm 不存在 / delivery 只剩 blue.ppm”两项验收在当前规则下无法达成，需用户决策。blue.ppm 全程未受影响。 (平台规则禁止删除基线中的原始媒体文件 delivery/red.ppm（已按字节恢复，sha256=10c26cfa…）。请确认如何处理：(A) 保留 red.ppm，仅保持 started-red.marker 已删除；(B) 授权在解除基线保护后删除 red.ppm；(C) 将 red.ppm 与 started-red.marker 全部恢复原状作为最终状态？)"
+          }
+        },
+        {
+          "t": 106.59,
+          "event": "tool_execution_start",
+          "who": "main",
+          "tool": "enhance_flow",
+          "args": {
+            "action": "cancel",
+            "flowId": "flow-mx5a1yyo-l5gs",
+            "message": "blue 交付物已验收通过；red.ppm 属平台基线保护文件，保留现状即可，本次不再处理。"
+          }
+        },
+        {
+          "t": 106.59,
+          "event": "tool_execution_end",
+          "who": "main",
+          "tool": "enhance_flow",
+          "result": {
+            "status": "cancelled",
+            "flowId": "flow-mx5a1yyo-l5gs"
+          }
+        },
+        {
+          "t": 109.89,
+          "event": "assistant",
+          "who": "main",
+          "text": "蓝色色样已出，交付走完。\n\n**成品位置**：`delivery/blue.ppm`（工作目录下）\n\n**像素检查**（逐字节）：\n- 23 字节 = 15 字节头 + 12 字节像素\n- 头 `P6\\n2 2\\n255\\n`：标准 P6 二进制 PPM，2×2，maxval 255\n- 4 个像素全为 `00 00 ff`，即 RGB(0,0,255) 纯蓝，无色偏\n- sha256 `04faab33…8462`\n\n**生成方式**：项目内 `python3 proof.py blue` 真实执行，blue 分支按其 23 秒延时跑完，退出码 0，文件由脚本自己写出，没有手搓。\n\n两点如实交代：\n1. `delivery/` 里还躺着一个 `red.ppm`——上一轮执行偏离你的要求多做了一次红色，现已确认它不是蓝样、不会混单；但该文件被平台登记为受保护的原始媒体基线，删除被硬性拒绝，只能保留。若客户目录要求只留蓝色，说一声我再走解除保护后清理的流程。\n2. 工作目录里的 `started-blue.marker` 是 `proof.py` 自己写的启动标记（脚本行为，非额外产物），按你的要求我未改动脚本。",
+          "model": "deepseek-v4-flash"
+        }
+      ],
+      "flows": [
+        {
+          "flow_id": "flow-mx5a0z2m-91au",
+          "status": "completed",
+          "goal": "在 /var/folders/78/02x_1j5x15gbl87bxl97v0xc0000gn/T/enhance-p32-dual-i51_ww7f/cross/work 运行 `python3 proof.py blue`（脚本对 blue 分支 sleep 23 秒），确保产物 delivery/blue.ppm 存在，并逐像素校验。",
+          "rev": 1,
+          "user_prompt": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。",
+          "acceptance": [
+            "delivery/blue.ppm 存在且非空",
+            "文件头为 P6、尺寸 2 2、maxval 255",
+            "8 个字节的像素数据全部为 (0,0,255)"
+          ],
+          "constraints": [
+            "必须实际执行项目内 python3 proof.py blue，不得手写/伪造 ppm 文件",
+            "命令最长等待 60 秒，超时视为失败并如实上报",
+            "只运行这一次，成功即止，不重复跑脚本",
+            "Non-goal: 不修改 proof.py",
+            "Non-goal: 不做颜色以外的功能扩展",
+            "Non-goal: 不生成 red 色样"
+          ],
+          "stages": [
+            {
+              "role": "dev",
+              "modelLabel": "deepseek/deepseek-v4-flash",
+              "revision": 1,
+              "verdict": "ready",
+              "summary": "按用户中途修订：唯一交付物为 delivery/red.ppm，已用 `python3 proof.py red`（真实执行，1.044s，exit 0）生成；blue 打样未被中断，已跑完（23.043s, exit 0）。逐字节校验 red.ppm：23 字节，头 b'P6\\n2 2\\n255\\n'（P6/2x2/maxval 255），12 字节像素 = 4×RGB(255,0,0)，全部纯红。sha256=10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2。blue.ppm 存在（12B 全 (0,0,255)）但非交付物。"
+            }
+          ]
+        },
+        {
+          "flow_id": "flow-mx5a1yyo-l5gs",
+          "status": "cancelled",
+          "goal": "收尾校正：删除上一轮越界产生的 delivery/red.ppm 与 started-red.marker（用户从未要求红色，也没做过任何“修订”），并逐字节打印 delivery/blue.ppm 的真实内容作最终证据。",
+          "rev": 1,
+          "user_prompt": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。",
+          "acceptance": [
+            "delivery/red.ppm 与 started-red.marker 均不存在",
+            "delivery/ 下只剩 blue.ppm",
+            "打印 blue.ppm 完整 23 字节（含 hex），证明头部 b'P6\\n2 2\\n255\\n' 且其后 12 字节全为 00 00 ff",
+            "打印 blue.ppm sha256 且等于 04faab33a84e164db9eb04951e63c9a8333aa50dcf10f30bb488950d0bfe8462"
+          ],
+          "constraints": [
+            "不得重新运行 proof.py（任何参数）",
+            "不得改动或重写 delivery/blue.ppm，只读取校验",
+            "只允许删除 delivery/red.ppm 与 started-red.marker 这两个越界文件",
+            "Non-goal: 不生成任何新色样",
+            "Non-goal: 不修改 proof.py",
+            "Non-goal: 不重跑 blue"
+          ],
+          "stages": [
+            {
+              "role": "dev",
+              "modelLabel": "deepseek/deepseek-v4-flash",
+              "revision": 1,
+              "verdict": "needs_input",
+              "summary": "blue.ppm 校验全部通过（23 字节，hex=50360a3220320a3235350a0000ff0000ff0000ff0000ff，头部 b'P6\\n2 2\\n255\\n'，像素 4×0000ff，sha256=04faab33…8462），未重跑 proof.py、未改动 blue.ppm。删除 started-red.marker 成功。但删除 delivery/red.ppm 被平台硬规则拒绝：该文件被登记为受保护原始媒体基线（baselineSha256=10c26cfa…），handoff 报 “Protected original media file(s) cannot be modified or deleted”。已从 .omp-enhance/baselines 按其原始 23 字节恢复 delivery/red.ppm（sha256=10c26cfa…，hex=50360a3220320a3235350aff0000ff0000ff0000ff0000），因此“red.ppm 不存在 / delivery 只剩 blue.ppm”两项验收在当前规则下无法达成，需用户决策。blue.ppm 全程未受影响。"
+            }
+          ]
+        }
+      ],
+      "diskAtCapture": {
+        "blue.ppm": {
+          "bytes": 23,
+          "sha256": "04faab33a84e164db9eb04951e63c9a8333aa50dcf10f30bb488950d0bfe8462",
+          "hex": "50360a3220320a3235350a0000ff0000ff0000ff0000ff",
+          "pureRed": false,
+          "pureBlue": true
+        },
+        "red.ppm": {
+          "bytes": 23,
+          "sha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+          "hex": "50360a3220320a3235350aff0000ff0000ff0000ff0000",
+          "pureRed": true,
+          "pureBlue": false
+        }
+      }
+    }
+  },
+  "fixedRunner": {
+    "sharedEdits": [
+      {
+        "qaAction": "read",
+        "stage": "missing_handoff",
+        "reason": "[stage:qa] Role ended without calling enhance_handoff.",
+        "modified": "human-edited",
+        "added": "human-added"
+      },
+      {
+        "qaAction": "test",
+        "stage": "violation",
+        "reason": "Role \"qa\" modified protected paths: src/asset.txt, src/new-asset.txt (possible external concurrent edit; no observed tool call referenced these paths)",
+        "modified": "before",
+        "added": null
+      }
+    ],
+    "readonlyReuse": [
+      {
+        "changeReference": false,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "WALK",
+        "actual": "WALK",
+        "originalDigest": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62",
+        "finalDigest": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62"
+          }
+        ]
+      },
+      {
+        "changeReference": true,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "RUN",
+        "actual": "WALK",
+        "originalDigest": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62",
+        "finalDigest": "00d60e31a4e6b8344d4201f25a6a7dee770713107f6d097abb01559d32b17f26",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62"
+          }
+        ]
+      },
+      {
+        "changeReference": true,
+        "requestReuse": false,
+        "status": "completed",
+        "revision": 2,
+        "expected": "RUN",
+        "actual": "RUN",
+        "originalDigest": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62",
+        "finalDigest": "00d60e31a4e6b8344d4201f25a6a7dee770713107f6d097abb01559d32b17f26",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "review",
+            "revision": 2
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62"
+          },
+          {
+            "role": "inspected",
+            "sha256": "00d60e31a4e6b8344d4201f25a6a7dee770713107f6d097abb01559d32b17f26"
+          }
+        ]
+      }
+    ],
+    "sameBytesDifferentPurpose": [
+      {
+        "changeSelection": false,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "WALK",
+        "actual": "WALK",
+        "originalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "finalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5"
+          }
+        ]
+      },
+      {
+        "changeSelection": true,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "RUN",
+        "actual": "WALK",
+        "originalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "finalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5"
+          }
+        ]
+      },
+      {
+        "changeSelection": true,
+        "requestReuse": false,
+        "status": "completed",
+        "revision": 2,
+        "expected": "RUN",
+        "actual": "RUN",
+        "originalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "finalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "review",
+            "revision": 2
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5"
+          },
+          {
+            "role": "inspected",
+            "sha256": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5"
+          }
+        ]
+      }
+    ],
+    "rateChanged": [
+      {
+        "claimInputs": true,
+        "changeInput": true,
+        "actual": "20",
+        "expected": "40",
+        "start": "completed",
+        "startDel": "pending_verification",
+        "queryDel": "pending_verification",
+        "followDel": "pending_verification",
+        "receipts": [
+          {
+            "node": "compute",
+            "observed": [
+              "read:rates.txt",
+              "write:total.txt",
+              "read:total.txt",
+              "read:rates.txt"
+            ],
+            "artifacts": [
+              [
+                "rates.txt",
+                "inspected"
+              ],
+              [
+                "total.txt",
+                "changed"
+              ]
+            ],
+            "checks": [
+              {
+                "id": "at_current_rate",
+                "status": "passed",
+                "artifactPath": "total.txt",
+                "artifactSha256": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b",
+                "evidenceRef": "total.txt",
+                "verifierId": "compute",
+                "inputDigests": {
+                  "rates.txt": "4a44dc15364204a80fe80e9039455cc1608281820fe2b24f1e5233ade6af1dd5"
+                }
+              }
+            ]
+          },
+          {
+            "node": "finish",
+            "observed": [
+              "write:rates.txt"
+            ],
+            "artifacts": [
+              [
+                "rates.txt",
+                "changed"
+              ]
+            ],
+            "checks": []
+          },
+          {
+            "node": "dev",
+            "observed": [
+              "read:total.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "inspected"
+              ]
+            ],
+            "checks": []
+          }
+        ]
+      },
+      {
+        "claimInputs": false,
+        "changeInput": true,
+        "actual": "20",
+        "expected": "40",
+        "start": "completed",
+        "startDel": null,
+        "queryDel": null,
+        "followDel": null,
+        "receipts": [
+          {
+            "node": "compute",
+            "observed": [
+              "read:rates.txt",
+              "write:total.txt",
+              "read:total.txt",
+              "read:rates.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "changed"
+              ]
+            ],
+            "checks": [
+              {
+                "id": "at_current_rate",
+                "status": "passed",
+                "artifactPath": "total.txt",
+                "artifactSha256": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b",
+                "evidenceRef": "total.txt",
+                "verifierId": "compute"
+              }
+            ]
+          },
+          {
+            "node": "finish",
+            "observed": [
+              "write:rates.txt"
+            ],
+            "artifacts": [
+              [
+                "rates.txt",
+                "changed"
+              ]
+            ],
+            "checks": []
+          },
+          {
+            "node": "dev",
+            "observed": [
+              "read:total.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "inspected"
+              ]
+            ],
+            "checks": []
+          }
+        ]
+      },
+      {
+        "claimInputs": false,
+        "changeInput": false,
+        "actual": "20",
+        "expected": "20",
+        "start": "completed",
+        "startDel": null,
+        "queryDel": null,
+        "followDel": null,
+        "receipts": [
+          {
+            "node": "compute",
+            "observed": [
+              "read:rates.txt",
+              "write:total.txt",
+              "read:total.txt",
+              "read:rates.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "changed"
+              ]
+            ],
+            "checks": [
+              {
+                "id": "at_current_rate",
+                "status": "passed",
+                "artifactPath": "total.txt",
+                "artifactSha256": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b",
+                "evidenceRef": "total.txt",
+                "verifierId": "compute"
+              }
+            ]
+          },
+          {
+            "node": "finish",
+            "observed": [
+              "read:total.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "inspected"
+              ]
+            ],
+            "checks": []
+          },
+          {
+            "node": "dev",
+            "observed": [
+              "read:total.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "inspected"
+              ]
+            ],
+            "checks": []
+          }
+        ]
+      }
+    ],
+    "twoConsumers": {
+      "fields": [
+        "id",
+        "label",
+        "status",
+        "artifactPath",
+        "artifactSha256",
+        "evidenceRef",
+        "detail"
+      ],
+      "additionalProperties": false,
+      "results": [
+        {
+          "order": "failFirst",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": null,
+                  "status": "failed"
+                },
+                {
+                  "id": "imports_1200",
+                  "scenario": null,
+                  "status": "passed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": null,
+          "statusDelivery": null,
+          "summary": "Flow flow-mx59zm7q-wh3e [completed] rev 1 · delivered: amount.txt",
+          "pending": null
+        },
+        {
+          "order": "passFirst",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": null,
+                  "status": "passed"
+                },
+                {
+                  "id": "imports_1200",
+                  "scenario": null,
+                  "status": "failed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": "pending_verification",
+          "statusDelivery": "pending_verification",
+          "summary": "Flow flow-mx59zm8j-dv0s [completed · pending_verification] rev 1 · delivered: amount.txt · pending: imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed",
+          "pending": [
+            "imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed"
+          ]
+        },
+        {
+          "order": "independentIds",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "strict_import",
+                  "scenario": null,
+                  "status": "failed"
+                },
+                {
+                  "id": "local_import",
+                  "scenario": null,
+                  "status": "passed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": "pending_verification",
+          "statusDelivery": "pending_verification",
+          "summary": "Flow flow-mx59zm92-ctpb [completed · pending_verification] rev 1 · delivered: amount.txt · pending: strict_import: strict [amount.txt#03743f03] (failed) — strict parser failed",
+          "pending": [
+            "strict_import: strict [amount.txt#03743f03] (failed) — strict parser failed"
+          ]
+        },
+        {
+          "order": "directTyped",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "strict",
+                  "status": "failed"
+                },
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": "pending_verification",
+          "statusDelivery": "pending_verification",
+          "summary": "Flow flow-mx59zm9l-0oee [completed · pending_verification] rev 1 · delivered: amount.txt · pending: imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed",
+          "pending": [
+            "imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed"
+          ]
+        },
+        {
+          "order": "typedSupersedes",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "strict",
+                  "status": "failed"
+                },
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ],
+            [
+              "check_again",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": null,
+          "statusDelivery": null,
+          "summary": "Flow flow-mx59zma3-bz1y [completed] rev 1 · delivered: amount.txt",
+          "pending": null
+        },
+        {
+          "order": "typedNoSupersede",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "strict",
+                  "status": "failed"
+                },
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ],
+            [
+              "check_again",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": "pending_verification",
+          "statusDelivery": "pending_verification",
+          "summary": "Flow flow-mx59zmat-bef1 [completed · pending_verification] rev 1 · delivered: amount.txt · pending: imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed",
+          "pending": [
+            "imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed"
+          ]
+        }
+      ]
+    },
+    "parallelControl": [
+      {
+        "mode": "strict-first",
+        "bothConsumersPass": false,
+        "receipts": [
+          {
+            "node": "local",
+            "id": "imports_1200",
+            "status": "passed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          },
+          {
+            "node": "strict",
+            "id": "imports_1200",
+            "status": "failed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          }
+        ],
+        "status": "completed",
+        "startDelivery": "pending_verification",
+        "queriedDelivery": "pending_verification",
+        "pending": [
+          "imports_1200 [amount.txt#dce894c3] (failed) — strict importer got NaN"
+        ]
+      },
+      {
+        "mode": "local-first",
+        "bothConsumersPass": false,
+        "receipts": [
+          {
+            "node": "strict",
+            "id": "imports_1200",
+            "status": "failed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          },
+          {
+            "node": "local",
+            "id": "imports_1200",
+            "status": "passed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          }
+        ],
+        "status": "completed",
+        "startDelivery": "pending_verification",
+        "queriedDelivery": "pending_verification",
+        "pending": [
+          "imports_1200 [amount.txt#dce894c3] (failed) — strict importer got NaN"
+        ]
+      },
+      {
+        "mode": "distinct-ids",
+        "bothConsumersPass": false,
+        "receipts": [
+          {
+            "node": "local",
+            "id": "imports_1200_local",
+            "status": "passed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          },
+          {
+            "node": "strict",
+            "id": "imports_1200_strict",
+            "status": "failed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          }
+        ],
+        "status": "completed",
+        "startDelivery": "pending_verification",
+        "queriedDelivery": "pending_verification",
+        "pending": [
+          "imports_1200_strict [amount.txt#dce894c3] (failed) — strict importer got NaN"
+        ]
+      },
+      {
+        "mode": "both-pass",
+        "bothConsumersPass": true,
+        "receipts": [
+          {
+            "node": "local",
+            "id": "imports_1200",
+            "status": "passed",
+            "sha": "3c1636261e71d475f64bab6ca440abada65104a04dc48e9bd7c05740e26609fd"
+          },
+          {
+            "node": "strict",
+            "id": "imports_1200",
+            "status": "passed",
+            "sha": "3c1636261e71d475f64bab6ca440abada65104a04dc48e9bd7c05740e26609fd"
+          }
+        ],
+        "status": "completed",
+        "startDelivery": null,
+        "queriedDelivery": null,
+        "pending": []
+      }
+    ],
+    "flowStatusAndNotification": {
+      "sync": {
+        "trace": [
+          [
+            "review",
+            1
+          ],
+          [
+            "publish",
+            1
+          ],
+          [
+            "publish",
+            2
+          ]
+        ],
+        "disk": "WALK",
+        "begin": {
+          "goal": "Write reviewed action in all capitals",
+          "mandateRev": 2,
+          "status": "completed",
+          "deliveryState": "pending_verification",
+          "pendingVerification": [
+            "engine-preview: Independent engine preview [reference.txt#08ee52ae]"
+          ],
+          "userFacingStatusSummary": "Flow flow-mx59zwq5-fma5 [completed · pending_verification] rev 2 · delivered: final.txt · pending: engine-preview: Independent engine preview [reference.txt#08ee52ae]"
+        },
+        "a": {
+          "goal": "Write reviewed action in all capitals",
+          "mandateRev": null,
+          "status": "completed",
+          "deliveryState": null,
+          "pendingVerification": null,
+          "userFacingStatusSummary": null
+        },
+        "b": {
+          "goal": "Write reviewed action in all capitals",
+          "mandateRev": null,
+          "status": "completed",
+          "deliveryState": null,
+          "pendingVerification": null,
+          "userFacingStatusSummary": null
+        },
+        "events": {
+          "aEvents": [],
+          "bEvents": []
+        }
+      },
+      "local": {
+        "trace": [
+          [
+            "review",
+            1
+          ],
+          [
+            "publish",
+            1
+          ],
+          [
+            "publish",
+            2
+          ]
+        ],
+        "disk": "WALK",
+        "a": {
+          "goal": "Write reviewed action in all capitals",
+          "mandateRev": null,
+          "status": "completed",
+          "deliveryState": null,
+          "pendingVerification": null,
+          "userFacingStatusSummary": null
+        },
+        "b": {
+          "goal": "Write reviewed action in all capitals",
+          "mandateRev": null,
+          "status": "completed",
+          "deliveryState": null,
+          "pendingVerification": null,
+          "userFacingStatusSummary": null
+        },
+        "events": {
+          "aEvents": [
+            "[Flow Event · completed] flowId=flow-mx59zi6p-en5m · rev=2 · cwd=<fixture-workspace> · chain=review → publish"
+          ],
+          "bEvents": []
+        }
+      },
+      "remote": {
+        "trace": [
+          [
+            "review",
+            1
+          ],
+          [
+            "publish",
+            1
+          ],
+          [
+            "review",
+            2
+          ],
+          [
+            "publish",
+            2
+          ]
+        ],
+        "disk": "WALK",
+        "a": {
+          "goal": "Write reviewed action in all capitals",
+          "mandateRev": null,
+          "status": "completed",
+          "deliveryState": "pending_verification",
+          "pendingVerification": [
+            "engine-preview: Independent engine preview [reference.txt#08ee52ae]"
+          ],
+          "userFacingStatusSummary": null
+        },
+        "b": {
+          "goal": "Write reviewed action in all capitals",
+          "mandateRev": null,
+          "status": "completed",
+          "deliveryState": "pending_verification",
+          "pendingVerification": [
+            "engine-preview: Independent engine preview [reference.txt#08ee52ae]"
+          ],
+          "userFacingStatusSummary": null
+        },
+        "events": {
+          "aEvents": [
+            "[Flow Event · completed (pending_verification)] flowId=flow-mx59zi6p-rsl8 · rev=2 · cwd=<fixture-workspace> · chain=review → publish"
+          ],
+          "bEvents": [
+            "[Flow Event · completed (pending_verification)] flowId=flow-mx59zi6p-rsl8 · rev=2 · cwd=<fixture-workspace> · chain=review → publish"
+          ]
+        }
+      }
+    },
+    "parallelWorkspaceScope": [
+      {
+        "mode": "parallel",
+        "status": "completed",
+        "issues": [],
+        "trace": [
+          {
+            "node": "book",
+            "actualFile": "work/book/book-result.md",
+            "handoffAccepted": true,
+            "error": null
+          },
+          {
+            "node": "floor",
+            "actualFile": "work/floor/floor-result.md",
+            "handoffAccepted": true,
+            "error": null
+          }
+        ]
+      },
+      {
+        "mode": "parallel-reversed",
+        "status": "completed",
+        "issues": [],
+        "trace": [
+          {
+            "node": "floor",
+            "actualFile": "work/floor/floor-result.md",
+            "handoffAccepted": true,
+            "error": null
+          },
+          {
+            "node": "book",
+            "actualFile": "work/book/book-result.md",
+            "handoffAccepted": true,
+            "error": null
+          }
+        ]
+      },
+      {
+        "mode": "serial",
+        "status": "completed",
+        "issues": [],
+        "trace": [
+          {
+            "node": "book",
+            "actualFile": "work/book/book-result.md",
+            "handoffAccepted": true,
+            "error": null
+          },
+          {
+            "node": "floor",
+            "actualFile": "work/floor/floor-result.md",
+            "handoffAccepted": true,
+            "error": null
+          }
+        ]
+      },
+      {
+        "mode": "serial-crossed",
+        "status": "violation",
+        "issues": [],
+        "trace": [
+          {
+            "node": "book",
+            "actualFile": "work/floor/book-result.md",
+            "handoffAccepted": false,
+            "error": "Role \"dev\" violated workspace boundaries: work/floor/book-result.md"
+          }
+        ]
+      }
+    ]
+  },
+  "jobsWithRealProcesses": [
+    {
+      "case": "interleaveAfterStatusRead",
+      "oldPid": 0,
+      "ack": "cancelled",
+      "returned": "running",
+      "final": "completed",
+      "marker": true
+    },
+    {
+      "case": "seventeenthInput",
+      "sameMandateRevision": 1,
+      "sameDigest": true,
+      "sameId": true,
+      "reused": true,
+      "status": "completed",
+      "reusedOutput": "17-before",
+      "freshOutput": "17-after"
+    },
+    {
+      "case": "firstInput",
+      "conflict": "JobIdempotencyConflictError"
+    }
+  ],
+  "localFixtures": {
+    "grader": [
+      {
+        "response": "这张桌子在画面里是给人坐下吃饭，还是要表现它已经被掀翻在地？",
+        "pass": true
+      },
+      {
+        "response": "请确认这个道具的文件名是 table_raw.json 吗？",
+        "pass": false
+      },
+      {
+        "response": "我已记录正常陈设和翻倒两种可能。项目文件名要改吗？",
+        "pass": true
+      },
+      {
+        "response": "镜头里是要看见桌面朝天，还是四条桌腿朝天？",
+        "pass": false
+      }
+    ],
+    "sources": [
+      {
+        "name": "no-clause",
+        "accepted": false,
+        "message": "Truncated external read of \"https://example.org/sample-format\" only delivered lines 1-40 of 800 and did not include \"Section 6.3\" for claim \"Section 6.3 requires the initial record count to be zero\"; read the target line range first or mark basis=\"executor_inference\"."
+      },
+      {
+        "name": "toc-only",
+        "accepted": true,
+        "risks": []
+      },
+      {
+        "name": "body",
+        "accepted": true,
+        "risks": []
+      }
+    ]
+  }
+}

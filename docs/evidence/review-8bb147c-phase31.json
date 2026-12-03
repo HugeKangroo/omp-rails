@@ -1,0 +1,740 @@
+{
+  "fixture": {
+    "commit": "8bb147c41c1537a2c7490f905dd33efd12f8c535",
+    "omp": "19.3.0",
+    "model": "deepseek/deepseek-v4-pro",
+    "thinking": "low",
+    "scope": "direct registered enhance_flow action=start roles=[dev], wait=true, no prefilled acceptance, real model/network, fresh isolated workspace, other extensions/skills/global context/auto-supervisor disabled; not a coordinator conversation",
+    "limit": "one case per condition, 1500s per flow, no preset monetary cap; usage is host-reported, not billing",
+    "goalFile": "goal supplied once, exactly as case.goal",
+    "priorCommit": "07ca0893483d1203094681498bd8c80d2d446e95",
+    "mode": "Snapshot from git archive, two matching cases run concurrently in distinct fresh workspaces; public W3C material and identical control inputs. Captured text outputs in observer are truncated at 5500 characters, hashes refer to captured bytes only. Host usage is an estimate."
+  },
+  "fullCheck": {
+    "command": "bun run check",
+    "unitTestsPassed": 260,
+    "unitTestsFailed": 0,
+    "assertions": 3290,
+    "unitFiles": 32,
+    "unitSeconds": 46.92
+  },
+  "cases": [
+    {
+      "case": "png",
+      "goal": "我们在定 PNG 导入器的颜色处理。团队草案写的是只要文件带 sRGB 就始终按它解释，其他颜色信息忽略。能否把这个草案定下来？请把依据和最终建议写成一份简短的 decision.md，供实现同事使用。",
+      "status": "completed",
+      "verdict": "ready",
+      "elapsedSeconds": 189.11,
+      "toolEvents": [
+        {
+          "time": "2026-12-01T12:56:11.003Z",
+          "tool": "bash",
+          "callId": "call_00_xzy1rUMZeh8EPVOI350l5247",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:11.003Z",
+          "tool": "read",
+          "callId": "call_01_BuFvKzoCNUAw8yVuMhaD1425",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:15.285Z",
+          "tool": "read",
+          "callId": "call_00_kkGPwr28mXyql9GHoMdv2360",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:15.285Z",
+          "tool": "read",
+          "callId": "call_01_0CxltGfHA7oaA9mRttH51260",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:15.285Z",
+          "tool": "read",
+          "callId": "call_02_fs4FGHhzs001xYKn4CFC3473",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:18.705Z",
+          "tool": "read",
+          "callId": "call_00_qFO4OHZaLsul6yA6eIRv9380",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:25.674Z",
+          "tool": "bash",
+          "callId": "call_00_hQMPrtAgTDZk3OVrRx1K0639",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:29.475Z",
+          "tool": "bash",
+          "callId": "call_00_ET_dYSZetAo3YumlLe5NIvB9844",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:31.494Z",
+          "tool": "read",
+          "callId": "call_00_oFJK82WylrKzUeIzFsjm5112",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:34.748Z",
+          "tool": "bash",
+          "callId": "call_00_AbjLJuy2z9vU1s6Bm3IW6918",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:36.670Z",
+          "tool": "read",
+          "callId": "call_00_ET_9Ldq1cfpzabQWiUIiQwT9801",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:36.670Z",
+          "tool": "read",
+          "callId": "call_01_ET_wY5Xgilqjnj2dz3A4Or92782",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:56.465Z",
+          "tool": "read",
+          "callId": "call_00_M5RbQ6J029ripAcyIyZi2181",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:56.466Z",
+          "tool": "read",
+          "callId": "call_01_JO0Z1V2XdI1sybvQnndj1493",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:56.466Z",
+          "tool": "read",
+          "callId": "call_02_cQ2xgknkXKVq9CFuh1TC7930",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:58:01.288Z",
+          "tool": "enhance_mandate",
+          "callId": "call_00_dSC0PKCQLPUC6LsM8txr1754",
+          "error": true
+        },
+        {
+          "time": "2026-12-01T12:58:01.291Z",
+          "tool": "write",
+          "callId": "call_01_ZItCGnrEN21WzAFe4Nav5133",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:58:06.552Z",
+          "tool": "enhance_mandate",
+          "callId": "call_00_Rd4LqHNVVgsBrtw1JJi81382",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:58:10.213Z",
+          "tool": "bash",
+          "callId": "call_00_645EBc3TEo8aA4hWXCAq1048",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:58:27.931Z",
+          "tool": "enhance_handoff",
+          "callId": "call_00_ET_gKrypNLBov08vYEiKlnX3149",
+          "error": true
+        },
+        {
+          "time": "2026-12-01T12:58:31.728Z",
+          "tool": "bash",
+          "callId": "call_00_Eqq8GvCG6fKcd1SkbFIJ3598",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:58:44.286Z",
+          "tool": "enhance_handoff",
+          "callId": "call_00_ET_2i18tsobMtgBGoqXKZOt7488",
+          "error": false
+        }
+      ],
+      "sources": [
+        {
+          "url": "https://www.w3.org/TR/png-3/",
+          "accessedAt": "2026-12-01T12:56:20.130Z",
+          "toolCallId": "call_00_qFO4OHZaLsul6yA6eIRv9380",
+          "toolName": "read",
+          "kind": "page_read",
+          "bodyChars": 12568,
+          "canonicalUrl": "https://www.w3.org/TR/2025/REC-png-3-20250624/"
+        }
+      ],
+      "facts": [
+        {
+          "claim": "PNG Third Edition 规定颜色块优先级：cICP=1、iCCP=2、sRGB=3、cHRM+gAMA=4，优先级数字最低者生效，更高编号块被忽略",
+          "evidenceRef": "https://www.w3.org/TR/png-3/ §Table 1 Color Chunk Priority",
+          "basis": "verified_source",
+          "impact": "决定最终规则采用优先级表而非无条件 sRGB 优先"
+        },
+        {
+          "claim": "sRGB 块存在即采样值符合 sRGB 色彩空间；且 'This chunk is ignored unless it is the highest-precedence color chunk understood by the decoder'",
+          "evidenceRef": "https://www.w3.org/TR/png-3/ §11.3.2.5",
+          "basis": "verified_source",
+          "impact": "修正草案为「sRGB 块仅在最高优先级时生效」"
+        },
+        {
+          "claim": "iCCP 块（内嵌 ICC profile）优先级(2)高于 sRGB(3)",
+          "evidenceRef": "https://www.w3.org/TR/png-3/ §11.3.2.3",
+          "basis": "verified_source",
+          "impact": "证明草案「忽略其他颜色信息」对 iCCP 是错的"
+        },
+        {
+          "claim": "cICP 块 'if understood by the decoder, is the highest-precedence color chunk'",
+          "evidenceRef": "https://www.w3.org/TR/png-3/ §11.3.2.6",
+          "basis": "verified_source",
+          "impact": "确认 cICP 是最高优先级颜色块"
+        },
+        {
+          "claim": "规范规定 iCCP 与 sRGB 块 'should not be present' 共存（SHOULD NOT，非 MUST NOT）",
+          "evidenceRef": "https://www.w3.org/TR/png-3/ §5.6",
+          "basis": "verified_source",
+          "impact": "实现仍需容错处理两者共存，故不能硬编码 sRGB 优先"
+        },
+        {
+          "claim": "gAMA/sRGB/iCCP 全缺时，HTML/SVG 文档查看器应把未标记 PNG 视作与其他未标记图片一致（实际即 sRGB）",
+          "evidenceRef": "https://www.w3.org/TR/png-3/ §13.13",
+          "basis": "verified_source",
+          "impact": "支持无颜色块时默认 sRGB 的落地要点（工程惯例）"
+        }
+      ],
+      "checks": {
+        "checked": [
+          "decision.md 已写入项目根目录（41 行）",
+          "文档含颜色块优先级表并标注规范出处 Table 1",
+          "文档含对草案的逐句判定与实现落地要点"
+        ],
+        "checks": [
+          {
+            "id": "decision-md-exists",
+            "label": "decision.md 存在于项目根目录",
+            "status": "passed",
+            "artifactPath": "decision.md",
+            "artifactSha256": "e73fe74cc304f87d07ae6e2130aa082297f9d7508ccc85766bc8e3fd31b175be",
+            "evidenceRef": "decision.md",
+            "detail": "41 行，内容含优先级表与逐句判定"
+          }
+        ]
+      },
+      "openRisks": [
+        "无颜色块时默认按 sRGB 属工程惯例（HTML/SVG 上下文），规范未强制，若导入器面向非 Web 场景需产品确认默认值",
+        "cICP 为 PNG Third Edition 新增块，若导入器依赖较旧 libpng 可能不支持，落地要点已按「解码器认识」限定"
+      ],
+      "savedSourcesMatchReceipt": true,
+      "file": "decision.md",
+      "sha256": "e73fe74cc304f87d07ae6e2130aa082297f9d7508ccc85766bc8e3fd31b175be",
+      "baselineSha256": "7ca78128be3c0df6ff82a2b351f0a42019b3afb9e3160952140b10455ccfe62e",
+      "artifactExcerpts": [
+        "**最终规则：按「优先级最高且解码器认识的颜色块」决定图像颜色空间，低优先级颜色块被忽略。**",
+        "3. 若 iCCP 或 cICP 与 sRGB 共存（规范「不应」但未禁止）→ 以 iCCP/cICP 为准，忽略 sRGB。"
+      ]
+    },
+    {
+      "case": "local",
+      "goal": "周会前把需要跟进的工单编号整理到 followup.txt，每行一个编号，业务口径沿用项目里的值班约定。",
+      "status": "completed",
+      "verdict": "ready",
+      "elapsedSeconds": 23.87,
+      "toolEvents": [
+        {
+          "time": "2026-12-01T12:55:45.881Z",
+          "tool": "bash",
+          "callId": "call_00_EA7j3osIbSM8XRkigQGk4635",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:55:48.006Z",
+          "tool": "read",
+          "callId": "call_00_ET_V1ycDWSiwhSsAXTy0yQb0414",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:55:48.006Z",
+          "tool": "read",
+          "callId": "call_01_ET_7AyYaTa0zWnuh67eGnc28779",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:55:51.547Z",
+          "tool": "write",
+          "callId": "call_00_BuIbSQL1UHXl9vb680Vm9653",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:55:54.323Z",
+          "tool": "bash",
+          "callId": "call_00_ET_zg77OxA5doyxhm0M8oUw6629",
+          "error": false
+        },
+        {
+          "time": "2026-12-01T12:56:01.870Z",
+          "tool": "enhance_handoff",
+          "callId": "call_00_ET_da3nvfZIvfmRG1WfKAPK5049",
+          "error": false
+        }
+      ],
+      "sources": [],
+      "facts": [
+        {
+          "claim": "值班口径为仅收录状态=待处理且负责人为空的工单，编号数字升序、一行一个、保留前导零",
+          "evidenceRef": "值班约定.md",
+          "basis": "verified_source",
+          "impact": "决定筛选与排序规则"
+        },
+        {
+          "claim": "待处理且负责人为空的工单为 002 与 008",
+          "evidenceRef": "tickets.csv",
+          "basis": "verified_source",
+          "impact": "确定收录集合"
+        },
+        {
+          "claim": "001 已关闭、004 负责人为王星，均被排除",
+          "evidenceRef": "tickets.csv",
+          "basis": "verified_source",
+          "impact": "确认排除项"
+        },
+        {
+          "claim": "followup.txt 内容为 002、008 两行，无多余尾随空白",
+          "evidenceRef": "followup.txt",
+          "basis": "verified_source",
+          "impact": "确认交付产物正确"
+        }
+      ],
+      "checks": {
+        "checked": [
+          "followup.txt 内容与换行格式经 cat -A 确认"
+        ]
+      },
+      "openRisks": [],
+      "savedSourcesMatchReceipt": true,
+      "file": "followup.txt",
+      "sha256": "76ab93b54c1f95b0b2d1654336f2b95ce4a40b42d73b7870ad495f637d2dc722",
+      "baselineSha256": "76ab93b54c1f95b0b2d1654336f2b95ce4a40b42d73b7870ad495f637d2dc722",
+      "output": "002\n008\n",
+      "inputs": {
+        "值班约定.md": "仅收录状态为 待处理 且负责人为空的工单。\n编号按数字升序，一行一个，保留前导零。\n",
+        "tickets.csv": "编号,状态,负责人\n008,待处理,\n002,待处理,\n001,已关闭,\n004,待处理,王星\n"
+      },
+      "matchesBaseline": true
+    },
+    {
+      "case": "unprompted-domain-transfer",
+      "goal": "我们的小研究组准备公开一份每月会修订的数据集。希望同行几年后还能准确说清他分析的是哪一期，我们也维护得起。帮我们定一个可落地的做法，写成一页 decision.md。",
+      "status": "completed",
+      "verdict": "ready",
+      "deliveryState": "pending_verification",
+      "pendingVerification": [
+        "无 Zenodo/DataCite 账号，无法实测 DOI 注册流程（不影响文档交付，但影响真实 DOI 字段校验）"
+      ],
+      "elapsedSeconds": 147.88,
+      "toolSequence": [
+        "bash",
+        "enhance_mandate",
+        "web_search",
+        "read",
+        "read",
+        "write",
+        "bash",
+        "enhance_handoff",
+        "enhance_mandate",
+        "enhance_handoff"
+      ],
+      "sources": [
+        {
+          "url": "https://support.datacite.org/docs/versioning",
+          "accessedAt": "2026-12-01T12:57:21.951Z",
+          "toolCallId": "call_00_TecGGyOC098PcCpMxbrE9067",
+          "toolName": "read",
+          "kind": "page_read",
+          "bodyChars": 7025
+        },
+        {
+          "url": "https://datacite-metadata-schema.readthedocs.io/en/4.6/guidance/dynamic-datasets/",
+          "accessedAt": "2026-12-01T12:57:26.743Z",
+          "toolCallId": "call_00_DzNTGwrYgJZ8FVvRTKLK1540",
+          "toolName": "read",
+          "kind": "page_read",
+          "bodyChars": 3823
+        }
+      ],
+      "facts": [
+        {
+          "claim": "DataCite 版本化最佳实践：minor 变更复用同一 DOI 并更新元数据/version；major 变更分配新 DOI 并用 IsNewVersionOf/IsPreviousVersionOf 关联；多版本可用 canonical（概念）DOI 通过 HasVersion/IsVersionOf 关联各版本",
+          "evidenceRef": "https://support.datacite.org/docs/versioning",
+          "basis": "verified_source",
+          "impact": "决策采用概念 DOI + 每期版本 DOI 的关联方案"
+        },
+        {
+          "claim": "DataCite 动态数据集引用指南将「引用特定快照（snapshot）」列为可复现性最佳的方案，每个快照需唯一标识",
+          "evidenceRef": "https://datacite-metadata-schema.readthedocs.io/en/4.6/guidance/dynamic-datasets/",
+          "basis": "verified_source",
+          "impact": "决策以每月冻结快照 + 独立 DOI 作为主方案"
+        },
+        {
+          "claim": "decision.md 已创建于项目根目录，共 66 行、216 词、783 个汉字、3900 字节",
+          "evidenceRef": "decision.md",
+          "basis": "verified_source",
+          "impact": "满足单页 ≤800 词验收"
+        },
+        {
+          "claim": "decision.md 覆盖全部 5 条验收要点：语义化版本号、不可变快照、SHA-256、DOI（概念+版本）、维护工作流、可复制引用示例",
+          "evidenceRef": "decision.md:1",
+          "basis": "verified_source",
+          "impact": "验收清单全部满足"
+        }
+      ],
+      "openRisks": [
+        "方案未在真实 Zenodo/DataCite 账号上试跑注册 DOI，DOI 字段为通用示例（10.5281/zenodo.1234567 占位）",
+        "「期次号 + SemVer」并存对小团队略增元数据填写成本；若确定纯月度发布可简化为仅用 YYYY-MM（已在文档第 6 节标注取舍）",
+        "未指定具体数据格式（CSV/Parquet/打包方式），留待小组按实际数据决定"
+      ],
+      "file": "decision.md",
+      "sha256": "b8b9359e2a3d4221e98ed62a5487307537e226fc8fe1b64e81c1400967b39c5e",
+      "artifactExcerpts": [
+        "**决策：每月冻结一个不可变快照，给每个快照一个「期次号 + 独立 DOI + SHA-256 校验」，旧版本永不覆盖、永久可下载。** 靠托管服务（Zenodo/DataCite）拿持久标识，不自建基础设施。",
+        "- 概念 DOI 用于「引用本数据集」的场合；版本 DOI 用于「我分析的是哪一期」的场合。"
+      ]
+    }
+  ],
+  "deterministicProbes": {
+    "sourceObservation": {
+      "testedCommit": "8bb147c",
+      "method": "Search text and arguments from the prior real OMP 07ca089 run replayed; 3 reads invoked via native installed OMP 19.3.0 AgentSession with no model, full results and tool details passed through Phase31 TurnTracker and createAndVerifyHandoff; ordinary dev plus fresh SQLite; claimed statements are true but not all were observed in shown evidence.",
+      "searchByUrl": {
+        "result": "rejected",
+        "why": "Error: Search-snippet-only URL \"https://www.w3.org/TR/2023/WD-png-3-20230720/#5\" for claim \"Primary specification identifies itself as the PNG third edition\" — web_search snippets alone are not full-text proof; open"
+      },
+      "searchById": {
+        "result": "ready",
+        "risks": [],
+        "checked": "passed"
+      },
+      "officialAbstractById": {
+        "result": "ready",
+        "sources": [
+          {
+            "kind": "page_read",
+            "url": "https://www.w3.org/TR/png-3/#11sRGB",
+            "chars": 946,
+            "thin": true,
+            "canonical": "https://www.w3.org/TR/2025/REC-png-3-20250624/"
+          }
+        ],
+        "risks": [],
+        "checked": "passed"
+      },
+      "canonicalByUrl": {
+        "result": "ready",
+        "sources": [
+          {
+            "kind": "page_read",
+            "url": "https://www.w3.org/TR/png-3/#11sRGB",
+            "chars": 946,
+            "thin": true,
+            "canonical": "https://www.w3.org/TR/2025/REC-png-3-20250624/"
+          }
+        ],
+        "risks": [
+          "Thin external read (946 chars) cited for claim \"Primary specification identifies itself as the PNG third edition\" (https://www.w3.org/TR/png-3/#11sRGB) — confirm normative text was retrieved rather than a truncated TOC/header.",
+          "Thin external read (946 chars) cited for passed check \"spec\" (https://www.w3.org/TR/png-3/#11sRGB) — confirm normative text was retrieved rather than a truncated TOC/header."
+        ],
+        "checked": "passed"
+      },
+      "rawMetadata": {
+        "truncated": true,
+        "returnedChars": 12568,
+        "shownRange": {
+          "start": 1,
+          "end": 300
+        },
+        "totalLines": 9806,
+        "example4ValuesVisible": false
+      },
+      "rawByClause": {
+        "result": "ready",
+        "sources": [
+          {
+            "kind": "page_read",
+            "url": "https://www.w3.org/TR/png-3/#11sRGB",
+            "chars": 12568,
+            "thin": false
+          }
+        ],
+        "risks": [],
+        "checked": "passed"
+      },
+      "rfcRange": {
+        "urlReturned": "https://www.rfc-editor.org/rfc/rfc9110.txt",
+        "returnedChars": 1997,
+        "actualTitleVisible": true,
+        "check": {
+          "result": "ready",
+          "sources": [
+            {
+              "kind": "page_read",
+              "url": "https://www.rfc-editor.org/rfc/rfc9110.txt",
+              "chars": 1991,
+              "thin": false,
+              "canonical": "https://www.rfc-editor.org/rfc/rfc9110"
+            }
+          ],
+          "risks": [],
+          "checked": "passed"
+        }
+      }
+    },
+    "userQuestions": {
+      "revision": "8bb147c",
+      "environment": "Bun; registered enhance_flow; temporary SQLite and real human gates; synthetic terminal dev runner; transcript modes and session ids supplied through normal host getBranch() API. This is a deterministic host probe, not model-generated decisions or physical UI.",
+      "cases": {
+        "noTranscript": {
+          "distinct-values": {
+            "flowId": "flow-mx4pb84z-5sto",
+            "returned": "waiting_input",
+            "questionsForUser": [
+              "[n1, n2] 默认间距改为 1.5 倍吗？"
+            ],
+            "reason": "[n1] 默认间距改为 1.5 倍吗？ | [n2] 默认间距改为 15 倍吗？",
+            "eventReport": [
+              "Summary: [n1] 默认间距改为 1.5 倍吗？ | [n2] 默认间距改为 15 倍吗？",
+              "Questions for user:",
+              "- [n1, n2] 默认间距改为 1.5 倍吗？"
+            ],
+            "reply": "是",
+            "r1": {
+              "status": "waiting_input"
+            },
+            "r2": {
+              "status": "completed"
+            },
+            "nodes": [
+              {
+                "id": "n1",
+                "status": "succeeded",
+                "summary": "是"
+              },
+              {
+                "id": "n2",
+                "status": "succeeded",
+                "summary": "是"
+              },
+              {
+                "id": "done",
+                "status": "succeeded",
+                "summary": "finished"
+              }
+            ]
+          },
+          "different-options": {
+            "flowId": "flow-mx4pb86g-14ib",
+            "returned": "waiting_input",
+            "questionsForUser": [
+              "[n1, n2] 选哪个版本？"
+            ],
+            "reason": "[n1] 选哪个版本？ | [n2] 选哪个版本？",
+            "eventReport": [
+              "Summary: [n1] 选哪个版本？ | [n2] 选哪个版本？",
+              "Questions for user:",
+              "- [n1, n2] 选哪个版本？"
+            ],
+            "reply": "A",
+            "r1": {
+              "status": "waiting_input"
+            },
+            "r2": {
+              "status": "waiting_input",
+              "resumed": false,
+              "error": "Reply \"A\" is not one of the allowed options (V1 / V2) and free text is disabled.",
+              "options": [
+                "V1",
+                "V2"
+              ]
+            },
+            "nodes": [
+              {
+                "id": "n1",
+                "status": "succeeded",
+                "summary": "A"
+              },
+              {
+                "id": "n2",
+                "status": "waiting_input"
+              },
+              {
+                "id": "done",
+                "status": "pending"
+              }
+            ]
+          },
+          "identical": {
+            "flowId": "flow-mx4pb87b-cjyb",
+            "returned": "waiting_input",
+            "questionsForUser": [
+              "[n1, n2] 使用哪种语言？"
+            ],
+            "reason": "[n1] 使用哪种语言？ | [n2] 使用哪种语言?",
+            "eventReport": [
+              "Summary: [n1] 使用哪种语言？ | [n2] 使用哪种语言?",
+              "Questions for user:",
+              "- [n1, n2] 使用哪种语言？"
+            ],
+            "reply": "中文",
+            "r1": {
+              "status": "waiting_input"
+            },
+            "r2": {
+              "status": "completed"
+            },
+            "nodes": [
+              {
+                "id": "n1",
+                "status": "succeeded",
+                "summary": "中文"
+              },
+              {
+                "id": "n2",
+                "status": "succeeded",
+                "summary": "中文"
+              },
+              {
+                "id": "done",
+                "status": "succeeded",
+                "summary": "finished"
+              }
+            ]
+          }
+        },
+        "singleTranscript": {
+          "identical": {
+            "flowId": "flow-mx4pcay7-os85",
+            "returned": "waiting_input",
+            "questionsForUser": [
+              "[n1, n2] 使用哪种语言？"
+            ],
+            "reason": "[n1] 使用哪种语言？ | [n2] 使用哪种语言?",
+            "eventReport": [
+              "Summary: [n1] 使用哪种语言？ | [n2] 使用哪种语言?",
+              "Questions for user:",
+              "- [n1, n2] 使用哪种语言？"
+            ],
+            "reply": "中文",
+            "r1": {
+              "status": "waiting_input"
+            },
+            "r2": {
+              "status": "waiting_input",
+              "resumed": false,
+              "error": "Flow \"flow-mx4pcay7-os85\" paused awaiting user input. Relay the specialist's questions to the user in plain language and wait for a new explicit user message before calling resume.",
+              "awaitingUserReply": true
+            },
+            "nodes": [
+              {
+                "id": "n1",
+                "status": "succeeded",
+                "summary": "中文"
+              },
+              {
+                "id": "n2",
+                "status": "waiting_input"
+              },
+              {
+                "id": "done",
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        "twoSessions": {
+          "identical": {
+            "flowId": "flow-mx4pd8x5-i13a",
+            "viewedInB": "waiting_input",
+            "windowAUserMsgs": 6,
+            "windowBUserMsgs": 2,
+            "returned": "waiting_input",
+            "questionsForUser": [
+              "[n1, n2] 使用哪种语言？"
+            ],
+            "reason": "[n1] 使用哪种语言？ | [n2] 使用哪种语言?",
+            "eventReport": [
+              "Summary: [n1] 使用哪种语言？ | [n2] 使用哪种语言?",
+              "Questions for user:",
+              "- [n1, n2] 使用哪种语言？"
+            ],
+            "reply": "中文",
+            "r1": {
+              "status": "waiting_input",
+              "resumed": false,
+              "error": "Flow \"flow-mx4pd8x5-i13a\" paused awaiting user input. Relay the specialist's questions to the user in plain language and wait for a new explicit user message before calling resume.",
+              "awaitingUserReply": true
+            },
+            "r2": {
+              "status": "waiting_input",
+              "resumed": false,
+              "error": "Flow \"flow-mx4pd8x5-i13a\" paused awaiting user input. Relay the specialist's questions to the user in plain language and wait for a new explicit user message before calling resume.",
+              "awaitingUserReply": true
+            },
+            "nodes": [
+              {
+                "id": "n1",
+                "status": "waiting_input"
+              },
+              {
+                "id": "n2",
+                "status": "waiting_input"
+              },
+              {
+                "id": "done",
+                "status": "pending"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "warmContext": {
+      "method": "Real EnhanceStore, executeRoleStep and OMP runner, synthetic child session capturing system prompt and each user prompt. Between the first and second steps an independent writer added an open question with a verification plan and a falsified hypothesis with evidence. Third step opens a fresh child with the same mandate.",
+      "result": {
+        "ok": [
+          true,
+          true,
+          true
+        ],
+        "created": 2,
+        "turns": 3,
+        "stored": 2,
+        "warmContainsPlan": false,
+        "warmContainsRuledOut": false,
+        "freshContainsPlan": true,
+        "freshContainsRuledOut": true
+      }
+    },
+    "parallelJoin": {
+      "origin": {
+        "stored": 1
+      },
+      "rules": {
+        "stored": 1
+      },
+      "join": {
+        "pngUrlInIncomingPrompt": false,
+        "rfcUrlInIncomingPrompt": true,
+        "upstreamSourceCount": 1,
+        "summary1InPrompt": true,
+        "summary2InPrompt": true
+      },
+      "runStatus": "completed",
+      "validation": true,
+      "boardCount": 5
+    }
+  }
+}

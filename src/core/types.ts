@@ -1,5 +1,5 @@
 export * from "./graph-types.ts";
-import type { FlowLeaseMode, NodeKind, RoleWorkflowSpec } from "./graph-types.ts";
+import type { CheckAssertionSpec, FlowLeaseMode, NodeKind, RoleWorkflowSpec } from "./graph-types.ts";
 
 export type RoleSource = "project" | "global" | "builtin";
 export const ROLE_THINKING_LEVELS = ["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"] as const;
@@ -9,6 +9,7 @@ export type FlowRoutingMode = "ask" | "auto" | "manual";
 export interface EnhanceSettings {
   defaultRole: string | null; showStatusBar: boolean; supervisorEnabled: boolean; supervisorModel: string;
   supervisorThinking: RoleThinkingLevel; supervisorInitialDelaySec: number; flowMaxRepairRounds: number; flowRoutingMode: FlowRoutingMode;
+  brainModel?: string; workerModel?: string; escalateToBrainAfterFailures?: number; enabledPacks?: string[];
 }
 
 export const ROLE_CAPABILITIES = ["fs_read", "web_read", "ui_interact", "subagent_read", "fs_write", "exec", "state_mutate", "mcp"] as const;
@@ -31,11 +32,13 @@ export interface EvidenceContractSpec {
 }
 export interface RoleExitSpec {
   requireToolEvidence: boolean; requiredTools?: string[]; requiredArtifacts?: string[]; requiredChecks?: string[];
-  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[];
-  requireTestExecution?: boolean; requireAlgoDeliverables?: boolean; criteria: string[];
+  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; checkAssertions?: CheckAssertionSpec[];
+  requireTestExecution?: boolean; requireCommandVerification?: boolean; requireAlgoDeliverables?: boolean; criteria: string[];
 }
+export type RoleTier = "brain" | "worker";
 export interface RoleSpec {
-  id: string; name: string; description: string; model?: "inherit" | (string & {}); thinking?: RoleThinkingLevel; internal?: boolean;
+  id: string; name: string; description: string; model?: "inherit" | (string & {}); thinking?: RoleThinkingLevel;
+  internal?: boolean; pack?: string; tier?: RoleTier;
   stance: string; method: string[]; permissions: RolePermissions; exit: RoleExitSpec;
   workflow?: RoleWorkflowSpec; source: RoleSource; filePath: string; contentSha256: string;
 }
@@ -51,12 +54,13 @@ export interface MandateStageDraft {
 export interface Mandate {
   id: string; rev: number; goal: string; userPrompt?: string; constraints: string[]; acceptance: string[];
   stageDraft?: MandateStageDraft | null; expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[];
+  checkAssertions?: CheckAssertionSpec[];
   status: MandateStatus; sessionId?: string | null; flowId?: string | null; createdAt: string; updatedAt: string;
 }
 export interface MandateRevisionRecord {
   mandateId: string; rev: number; requestId?: string | null; baseRev?: number | null; sourceSessionId?: string | null; sourceMessageId?: string | null;
   changedFields: string[]; goal: string; constraints: string[]; acceptance: string[];
-  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; createdAt: string;
+  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; checkAssertions?: CheckAssertionSpec[]; createdAt: string;
 }
 export type PendingInputClassification = "pending" | "revision" | "supplement" | "pause" | "cancel" | "query" | "separate_order" | "ambiguous";
 export type PendingInputStatus = "pending" | "resolved" | "dismissed";
@@ -91,6 +95,7 @@ export interface VerificationCheckItem {
   id: string; label?: string; status: VerificationCheckStatus; artifactPath?: string; artifactSha256?: string;
   evidenceRef?: string; detail?: string; source?: "structured" | "legacy"; verifierId?: string; scenario?: string;
   inputDigests?: Record<string, string>; supersedesCheckId?: string;
+  judge?: "measured" | "reviewed" | "self_reported"; observedValue?: string | number | boolean; expectedRule?: string;
 }
 export interface VerificationScope { checked: string[]; unchecked?: string[]; environmentGaps?: string[]; checks?: VerificationCheckItem[] }
 export interface InspectedArtifactRef { path: string; sha256: string; storedPath?: string }
@@ -99,9 +104,9 @@ export interface ConsultationSampleProvenance {
 }
 export interface ConsultationLocalChecklist { acceptance: string[]; constraints: string[] }
 export interface ConsultationRecord {
-  targetRole: string; handoffId?: string; verdict: string; inspectedPaths: string[];
+  targetRole: string; handoffId?: string; workPackageId?: string; replacesPackageId?: string; receiptId?: string; verdict: string; inspectedPaths: string[];
   inspectedFiles?: InspectedArtifactRef[]; sourceArtifacts?: InspectedArtifactRef[]; sampleProvenance?: ConsultationSampleProvenance[];
-  localChecklist?: ConsultationLocalChecklist; observations?: string[]; uncoveredItems?: string[]; returnedAt: string;
+  localChecklist?: ConsultationLocalChecklist; observations?: string[]; uncoveredItems?: string[]; verificationChecks?: VerificationCheckItem[]; returnedAt: string;
 }
 export interface HandoffEnvelope {
   id: string; mandateId: string; mandateRev: number; parentHandoffId: string | null;
@@ -116,7 +121,7 @@ export interface ObservedToolCall {
   toolCallId: string; toolName: string; isError: boolean; touchedPaths: string[]; timestamp: string;
   summary?: string; command?: string; exitCode?: number | null; outputSnippet?: string;
   externalSources?: ExternalSourceRecord[]; isBackgroundLaunch?: boolean; stageId?: string; testedTreeFingerprint?: string;
-  subagentRole?: string; subagentSummary?: string; writtenDigests?: Record<string, string | null>;
+  subagentRole?: string; subagentSummary?: string; writtenDigests?: Record<string, string | null>; readDigests?: Record<string, string>;
   truncated?: boolean; shownLineStart?: number; shownLineEnd?: number; totalLines?: number;
 }
 
@@ -169,6 +174,7 @@ export interface BackgroundJob {
 
 export interface FlowUserSteer {
   steerId?: string; seq?: number; text: string; targetRole?: string | null;
+  source?: "user" | "coordinator"; evidenceRef?: string;
   createdAt: string; consumedAt?: string | null; consumedByStage?: string | null;
 }
 

@@ -1,9 +1,11 @@
 import { canRoleUseCompanionTool } from "../core/policy.ts";
 import { stricterRoutingMode } from "../core/settings.ts";
 import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
+import { parseCheckAssertionsInput } from "../flow/check-assertions.ts";
+import { collectIndependentRoleIds, resolveCrossFlowLineageContext } from "./cross-flow-lineage.ts";
 import { captureUserTranscriptCursor, enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
 import { parsePatchEvidenceContracts, parsePatchExpectedCoverage } from "./flow-scope-sync.ts";
-import { buildAndValidateStartGraph, formatGraphWavesSummary } from "./graph-dispatch.ts";
+import { buildAndValidateStartGraph, buildCompiledDispatchSummary, formatGraphWavesSummary } from "./graph-dispatch.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import { decorateFlowDeliveryPayload, resolveVerifyFollowupContext } from "./hub-helpers.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
@@ -52,14 +54,18 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   const targetWs = hub.resolveTargetWorkspace(originWs, reqCwd, ctx);
   targetWs.refresh(ctx);
   const sid = originWs.getSessionId(ctx), goal = asString(params.goal);
-  const verifyFromFlowId = asString(params.verifyFromFlowId);
+  const verifyFromFlowId = asString(params.verifyFromFlowId), supersedesFlowId = asString(params.supersedesFlowId);
   const followup = verifyFromFlowId ? resolveVerifyFollowupContext(targetWs, verifyFromFlowId) : null;
+  const crossLineage = !followup ? resolveCrossFlowLineageContext(targetWs, { originSessionId: sid, supersedesFlowId }) : null;
   const priorSessionMandate = targetWs.store.getActiveMandate({ sessionId: sid });
   const existingMandate = goal || followup ? null : priorSessionMandate;
   const effectiveGoal = goal ?? followup?.defaultGoal ?? existingMandate?.goal;
   if (!effectiveGoal) throw new Error("enhance_flow requires a goal or an active mandate.");
 
-  const built = buildAndValidateStartGraph({ params, goal: effectiveGoal, cwd: targetWs.cwd, rolesMap: targetWs.roles, defaultMaxRepairRounds: targetWs.settings.flowMaxRepairRounds });
+  const built = buildAndValidateStartGraph({
+    params, goal: effectiveGoal, cwd: targetWs.cwd, rolesMap: targetWs.roles, defaultMaxRepairRounds: targetWs.settings.flowMaxRepairRounds,
+    escalationBrainModel: targetWs.settings.brainModel, escalateAfterFailures: targetWs.settings.escalateToBrainAfterFailures,
+  });
   if (!built.validation.ok) return toolResult({ started: false, invalidGraph: true, issues: built.validation.issues, error: `Flow graph validation failed: ${built.validation.issues.map((i) => i.message).join(" | ")}` }, true);
   const { roles, spec, validation, isGraphMode } = built;
   const perm = canRoleUseCompanionTool(activeRole, "enhance_flow", "start", roles);
@@ -74,7 +80,14 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     return toolResult({ error: `项目 ${targetWs.cwd} 已有正在运行的协作 Flow (${activeId})；可通过 steer 留言、/flow 查看或 cancel 取消。`, started: false, busy: true, cwd: targetWs.cwd, activeFlowId: activeId, ownerPid: process.pid }, true);
   }
   const effectiveRoutingMode = stricterRoutingMode(originWs.settings.flowRoutingMode, targetWs.settings.flowRoutingMode);
-  if (effectiveRoutingMode === "manual") return toolResult({ started: false, blockedByRoutingMode: "manual", suggestion: "Automatic Flow dispatch is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance." });
+  if (effectiveRoutingMode === "manual") {
+    const culprit = targetWs.settings.flowRoutingMode === "manual" ? targetWs : originWs;
+    const src = culprit.settingSources?.flowRoutingMode ?? { layer: "default" as const };
+    const suggestion = src.layer === "project"
+      ? `Automatic Flow dispatch is disabled (flowRoutingMode=manual, overridden by project file ${src.filePath ?? ".omp/plugin-overrides.json"}). Update or remove that project override, or run /coord untrust ${culprit.cwd}.`
+      : `Automatic Flow dispatch is disabled (flowRoutingMode=manual, source=${src.layer}${src.filePath ? ` ${src.filePath}` : ""}). Enable auto or ask in /settings → Plugins → omp-enhance.`;
+    return toolResult({ started: false, blockedByRoutingMode: "manual", effectiveRoutingModeSource: src, blockedWorkspaceCwd: culprit.cwd, suggestion });
+  }
   if (effectiveRoutingMode === "ask") {
     const planSummary = isGraphMode ? formatGraphWavesSummary(spec, validation) : roles.map((r) => r.id).join(" → ");
     if (ctx?.hasUI) {
@@ -97,8 +110,10 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     const reqAcceptance = [...new Set([...(followup?.pendingVerification ?? []), ...(asStringArray(params.acceptance) ?? [])])];
     const reqCoverage = parsePatchExpectedCoverage(params.expectedCoverage);
     const reqContracts = parsePatchEvidenceContracts(params.evidenceContracts);
+    const reqAssertions = parseCheckAssertionsInput(params.checkAssertions);
+    const startCursor = captureUserTranscriptCursor(ctx);
     const rawUserPrompt = !followup
-      ? (asString(params.userPrompt) || captureUserTranscriptCursor(ctx)?.lastUserText?.trim() || hub.inputSync.getCurrentUserText(sid)?.trim() || undefined)
+      ? (asString(params.userPrompt) || startCursor?.lastUserText?.trim() || hub.inputSync.getCurrentUserText(sid)?.trim() || undefined)
       : undefined;
     const mandate = (goal || followup)
       ? targetWs.store.upsertMandate({
@@ -106,6 +121,7 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
           constraints: reqConstraints, acceptance: reqAcceptance, flowId,
           ...(reqCoverage !== undefined ? { expectedCoverage: reqCoverage } : {}),
           ...(reqContracts !== undefined ? { evidenceContracts: reqContracts } : {}),
+          ...(reqAssertions !== undefined ? { checkAssertions: reqAssertions } : {}),
         })
       : (existingMandate!.flowId ? existingMandate! : targetWs.store.upsertMandate({ id: existingMandate!.id, goal: existingMandate!.goal, flowId }));
     const initiatorText = rawUserPrompt || mandate.userPrompt || effectiveGoal;
@@ -121,18 +137,23 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     const background = params.wait === true ? false : Boolean(ctx?.hasUI);
     const initialMandateRev = mandate.rev, initialGoal = mandate.goal;
     const curTurnKey = hub.inputSync.getCurrentUserTurn(sid);
+    hub.inputSync.dispatchGuard.recordFlowStartCursor(flowId, startCursor);
     if (curTurnKey) {
       hub.inputSync.dispatchGuard.recordDispatch({
         sessionId: sid, userTurnKey: curTurnKey, cwd: targetWs.cwd, flowId,
         mandateId: mandate.id, initialMandateRev, initialGoal, createdAt: new Date().toISOString(),
+        ...(startCursor ? { startUserTurnKey: startCursor.lastUserTurnKey, startUserMsgCount: startCursor.count, startUserText: startCursor.lastUserText } : {}),
       });
     }
     const effValidation = { ...validation, leaseMode: effectiveLeaseMode };
+    const effInheritedChecks = followup?.inheritedChecks ?? crossLineage?.inheritedChecks;
+    const effSourceFlowId = followup?.sourceFlowId ?? (supersedesFlowId ? crossLineage?.sourceFlowIds[0] : undefined);
     const started = await targetWs.startManagedFlow({
       ctx, originWs, flowId, roles, mandate, initialHandoff, maxRepairRounds, background, initiatorText,
       ...(background ? {} : { signal, registerSyncWait: (h) => hub.inputSync.registerSyncWait({ sessionId: sid, ws: targetWs, ...h }) }),
       ...(isGraphMode ? { graphSpec: spec, graphValidation: effValidation } : {}),
-      ...(followup ? { verifiedSourceFlowId: followup.sourceFlowId, inheritedVerificationChecks: followup.inheritedChecks } : {}),
+      ...(effSourceFlowId ? { verifiedSourceFlowId: effSourceFlowId } : {}),
+      ...(effInheritedChecks?.length ? { inheritedVerificationChecks: effInheritedChecks } : {}),
     });
     hub.syncGlobalUi(ctx, originWs);
     if ((started as Record<string, unknown>)?.detachedOnUserInput === true) {
@@ -140,10 +161,10 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     }
     const meta = followup
       ? { verifiedSourceFlowId: followup.sourceFlowId, artifactIntegrity: followup.artifactChecks, hasArtifactDrift: followup.hasArtifactDrift }
-      : {};
+      : (supersedesFlowId && crossLineage ? { verifiedSourceFlowId: supersedesFlowId, hasArtifactDrift: crossLineage.hasArtifactDrift } : {});
     const decorated = decorateFlowDeliveryPayload(
-      { ...(started as object), ...meta, ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) },
-      followup ? { inheritedChecks: followup.inheritedChecks } : undefined,
+      { ...(started as object), compiledDispatch: buildCompiledDispatchSummary(spec, effValidation), ...meta, ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) },
+      { ...(effInheritedChecks?.length ? { inheritedChecks: effInheritedChecks } : {}), independentRoles: collectIndependentRoleIds(targetWs.roles) },
     );
     return toolResult(
       background

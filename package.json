@@ -71,12 +71,35 @@
         ],
         "default": "auto",
         "description": "How foreground sessions dispatch multi-role flows: auto (default), ask, or manual"
+      },
+      "brainModel": {
+        "type": "string",
+        "default": "",
+        "description": "Default planning/dispatch/review model (@slow, @plan, provider/model-id) for brain roles (coordinator, planner, reviewer) and logic-stuck escalation; empty inherits session model"
+      },
+      "workerModel": {
+        "type": "string",
+        "default": "",
+        "description": "Default fast execution model (@smol, @task, provider/model-id) for worker roles (dev, qa, algo, custom workers); empty inherits session model"
+      },
+      "escalateToBrainAfterFailures": {
+        "type": "number",
+        "default": 2,
+        "min": 0,
+        "max": 6,
+        "description": "Automatic consecutive failure/rejection threshold before escalating a stuck worker to brainModel (0 disables)"
+      },
+      "enabledPacks": {
+        "type": "string",
+        "default": "",
+        "description": "Comma-separated built-in specialized role packs added to the default coordinator roster (e.g. 'software,ml-algo,optimizer'); empty keeps universal defaults only"
       }
     }
   },
   "files": [
     "src",
     "roles",
+    "skills",
     "docs",
     "README.md"
   ],

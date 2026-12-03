@@ -54,135 +54,77 @@ export function parseRoleWorkflowYaml(raw: unknown, baseRole: RoleSpec, filePath
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`workflow must be an object in ${filePath}`);
   const wf = raw as Record<string, unknown>;
   assertAllowed(wf, WORKFLOW_KEYS, "workflow", filePath);
-  let session: "reuse" | "fresh" | undefined;
-  if (wf.session !== undefined) {
-    if (wf.session !== "reuse" && wf.session !== "fresh") throw new Error(`workflow.session must be "reuse" or "fresh" in ${filePath}`);
-    session = wf.session;
-  }
-  let maxRepairRounds: number | undefined;
+  let session: "reuse" | "fresh" | undefined, maxRepairRounds: number | undefined;
+  if (wf.session !== undefined) { if (wf.session !== "reuse" && wf.session !== "fresh") throw new Error(`workflow.session must be "reuse" or "fresh" in ${filePath}`); session = wf.session; }
   if (wf.max_repair_rounds !== undefined) {
-    if (typeof wf.max_repair_rounds !== "number" || !Number.isInteger(wf.max_repair_rounds) || wf.max_repair_rounds < 0) {
-      throw new Error(`workflow.max_repair_rounds must be a non-negative integer in ${filePath}`);
-    }
+    if (typeof wf.max_repair_rounds !== "number" || !Number.isInteger(wf.max_repair_rounds) || wf.max_repair_rounds < 0) throw new Error(`workflow.max_repair_rounds must be a non-negative integer in ${filePath}`);
     maxRepairRounds = wf.max_repair_rounds;
   }
   if (!Array.isArray(wf.phases) || wf.phases.length === 0) throw new Error(`workflow.phases must be a non-empty array in ${filePath}`);
-
   const seenIds = new Set<string>(), phases: RoleWorkflowPhaseSpec[] = [];
   for (let i = 0; i < wf.phases.length; i++) {
     const rawPhase = wf.phases[i];
     if (!rawPhase || typeof rawPhase !== "object" || Array.isArray(rawPhase)) throw new Error(`workflow.phases[${i}] must be an object in ${filePath}`);
-    const p = rawPhase as Record<string, unknown>;
-    assertAllowed(p, PHASE_KEYS, `workflow.phases[${i}]`, filePath);
-    const id = readStr(p.id, `workflow.phases[${i}].id`, filePath);
+    const p = rawPhase as Record<string, unknown>, pfx = `workflow.phases[${i}]`;
+    assertAllowed(p, PHASE_KEYS, pfx, filePath);
+    const id = readStr(p.id, `${pfx}.id`, filePath);
     if (!PHASE_ID_RE.test(id)) throw new Error(`Invalid phase id "${id}" in ${filePath}`);
     if (seenIds.has(id)) throw new Error(`Duplicate phase id "${id}" in ${filePath}`);
     seenIds.add(id);
     const kind = (p.kind ?? "role") as RoleWorkflowPhaseSpec["kind"];
-    if (kind !== "role" && kind !== "gate" && kind !== "human") throw new Error(`workflow.phases[${i}].kind must be "role", "gate", or "human" in ${filePath}`);
+    if (kind !== "role" && kind !== "gate" && kind !== "human") throw new Error(`${pfx}.kind must be "role", "gate", or "human" in ${filePath}`);
     if (kind === "human" && p.prompt === undefined && p.brief === undefined) throw new Error(`Human phase "${id}" requires prompt or brief in ${filePath}`);
     if (kind === "gate" && p.exit_gate === undefined) throw new Error(`Gate phase "${id}" requires exit_gate in ${filePath}`);
     let mode: HumanNodeMode | undefined;
-    if (p.mode !== undefined) {
-      if (p.mode !== "approval" && p.mode !== "input") {
-        throw new Error(`workflow.phases[${i}].mode must be "approval" or "input" in ${filePath}`);
-      }
-      mode = p.mode;
-    }
-    if (p.allow_free_text !== undefined && typeof p.allow_free_text !== "boolean") {
-      throw new Error(`workflow.phases[${i}].allow_free_text must be a boolean in ${filePath}`);
-    }
+    if (p.mode !== undefined) { if (p.mode !== "approval" && p.mode !== "input") throw new Error(`${pfx}.mode must be "approval" or "input" in ${filePath}`); mode = p.mode; }
+    if (p.allow_free_text !== undefined && typeof p.allow_free_text !== "boolean") throw new Error(`${pfx}.allow_free_text must be a boolean in ${filePath}`);
     phases.push({
-      id, kind,
-      ...(p.title !== undefined ? { title: readStr(p.title, `workflow.phases[${i}].title`, filePath) } : {}),
-      ...(p.depends_on !== undefined ? { dependsOn: readStrList(p.depends_on, `workflow.phases[${i}].depends_on`, filePath) } : {}),
-      ...(p.tools !== undefined ? { tools: readStrList(p.tools, `workflow.phases[${i}].tools`, filePath) } : {}),
-      ...(p.writable !== undefined ? { writable: readStrList(p.writable, `workflow.phases[${i}].writable`, filePath) } : {}),
-      ...(p.lock_protected !== undefined ? { lockProtected: readStrList(p.lock_protected, `workflow.phases[${i}].lock_protected`, filePath) } : {}),
-      ...(p.exit_artifacts !== undefined ? { exitArtifacts: readStrList(p.exit_artifacts, `workflow.phases[${i}].exit_artifacts`, filePath) } : {}),
-      ...(p.required_checks !== undefined ? { requiredChecks: readStrList(p.required_checks, `workflow.phases[${i}].required_checks`, filePath) } : {}),
-      ...(p.exit_gate !== undefined ? { exitGate: parseExitGate(p.exit_gate, `workflow.phases[${i}].exit_gate`, filePath) } : {}),
-      ...(p.repair_target !== undefined ? { repairTarget: readStr(p.repair_target, `workflow.phases[${i}].repair_target`, filePath) } : {}),
-      ...(p.prompt !== undefined ? { prompt: readStr(p.prompt, `workflow.phases[${i}].prompt`, filePath) } : {}),
-      ...(p.brief !== undefined ? { brief: readStr(p.brief, `workflow.phases[${i}].brief`, filePath) } : {}),
-      ...(p.options !== undefined ? { options: readStrList(p.options, `workflow.phases[${i}].options`, filePath) } : {}),
-      ...(p.allow_free_text !== undefined ? { allowFreeText: p.allow_free_text } : {}),
-      ...(mode !== undefined ? { mode } : {}),
-      ...(p.option_actions !== undefined ? { optionActions: parseOptionActions(p.option_actions, `workflow.phases[${i}].option_actions`, filePath) } : {}),
-      ...(typeof p.max_attempts === "number" ? { maxAttempts: p.max_attempts } : {}),
-      ...(p.fallback_models !== undefined ? { fallbackModels: readStrList(p.fallback_models, `workflow.phases[${i}].fallback_models`, filePath) } : {}),
+      id, kind, ...(p.title !== undefined ? { title: readStr(p.title, `${pfx}.title`, filePath) } : {}), ...(p.depends_on !== undefined ? { dependsOn: readStrList(p.depends_on, `${pfx}.depends_on`, filePath) } : {}),
+      ...(p.tools !== undefined ? { tools: readStrList(p.tools, `${pfx}.tools`, filePath) } : {}), ...(p.writable !== undefined ? { writable: readStrList(p.writable, `${pfx}.writable`, filePath) } : {}),
+      ...(p.lock_protected !== undefined ? { lockProtected: readStrList(p.lock_protected, `${pfx}.lock_protected`, filePath) } : {}), ...(p.exit_artifacts !== undefined ? { exitArtifacts: readStrList(p.exit_artifacts, `${pfx}.exit_artifacts`, filePath) } : {}),
+      ...(p.required_checks !== undefined ? { requiredChecks: readStrList(p.required_checks, `${pfx}.required_checks`, filePath) } : {}), ...(p.exit_gate !== undefined ? { exitGate: parseExitGate(p.exit_gate, `${pfx}.exit_gate`, filePath) } : {}),
+      ...(p.repair_target !== undefined ? { repairTarget: readStr(p.repair_target, `${pfx}.repair_target`, filePath) } : {}), ...(p.prompt !== undefined ? { prompt: readStr(p.prompt, `${pfx}.prompt`, filePath) } : {}),
+      ...(p.brief !== undefined ? { brief: readStr(p.brief, `${pfx}.brief`, filePath) } : {}), ...(p.options !== undefined ? { options: readStrList(p.options, `${pfx}.options`, filePath) } : {}),
+      ...(p.allow_free_text !== undefined ? { allowFreeText: p.allow_free_text } : {}), ...(mode !== undefined ? { mode } : {}), ...(p.option_actions !== undefined ? { optionActions: parseOptionActions(p.option_actions, `${pfx}.option_actions`, filePath) } : {}),
+      ...(typeof p.max_attempts === "number" ? { maxAttempts: p.max_attempts } : {}), ...(p.fallback_models !== undefined ? { fallbackModels: readStrList(p.fallback_models, `${pfx}.fallback_models`, filePath) } : {}),
     });
   }
-
-  let repairEntry: string | undefined;
-  if (wf.repair_entry !== undefined) {
-    repairEntry = readStr(wf.repair_entry, "workflow.repair_entry", filePath);
-    if (!seenIds.has(repairEntry)) throw new Error(`workflow.repair_entry "${repairEntry}" not found in phases in ${filePath}`);
-  }
-  let deliveryPhase: string | undefined;
-  if (wf.delivery_phase !== undefined) {
-    deliveryPhase = readStr(wf.delivery_phase, "workflow.delivery_phase", filePath);
-    if (!seenIds.has(deliveryPhase)) throw new Error(`workflow.delivery_phase "${deliveryPhase}" not found in phases in ${filePath}`);
-  }
-
+  const repairEntry = wf.repair_entry !== undefined ? readStr(wf.repair_entry, "workflow.repair_entry", filePath) : undefined;
+  if (repairEntry && !seenIds.has(repairEntry)) throw new Error(`workflow.repair_entry "${repairEntry}" not found in phases in ${filePath}`);
+  const deliveryPhase = wf.delivery_phase !== undefined ? readStr(wf.delivery_phase, "workflow.delivery_phase", filePath) : undefined;
+  if (deliveryPhase && !seenIds.has(deliveryPhase)) throw new Error(`workflow.delivery_phase "${deliveryPhase}" not found in phases in ${filePath}`);
   const depMap = new Map<string, string[]>();
   phases.forEach((ph, idx) => {
     const deps = ph.dependsOn ?? (idx === 0 ? [] : [phases[idx - 1]!.id]);
-    for (const d of deps) {
-      if (!seenIds.has(d)) throw new Error(`Phase "${ph.id}" depends_on unknown phase "${d}" in ${filePath}`);
-      if (d === ph.id) throw new Error(`Phase "${ph.id}" cannot depend on itself in ${filePath}`);
-    }
+    for (const d of deps) { if (!seenIds.has(d)) throw new Error(`Phase "${ph.id}" depends_on unknown phase "${d}" in ${filePath}`); if (d === ph.id) throw new Error(`Phase "${ph.id}" cannot depend on itself in ${filePath}`); }
     depMap.set(ph.id, deps);
   });
   const visiting = new Set<string>(), visited = new Set<string>();
   const dfs = (id: string): void => {
     if (visiting.has(id)) throw new Error(`Cycle detected in workflow.phases involving "${id}" in ${filePath}`);
     if (visited.has(id)) return;
-    visiting.add(id);
-    for (const d of depMap.get(id) ?? []) dfs(d);
-    visiting.delete(id); visited.add(id);
+    visiting.add(id); for (const d of depMap.get(id) ?? []) dfs(d); visiting.delete(id); visited.add(id);
   };
   for (const ph of phases) dfs(ph.id);
-
-  const topo = resolveTopologicalWorkflowPhases(phases);
-  const phaseKindById = new Map(phases.map((p) => [p.id, p.kind ?? "role"]));
-  const hasRoleExitContract = Boolean(
-    baseRole.exit.requiredArtifacts?.length || baseRole.exit.requiredChecks?.length ||
-    baseRole.exit.expectedCoverage?.length || baseRole.exit.evidenceContracts?.length ||
-    baseRole.exit.requireAlgoDeliverables,
-  );
+  const topo = resolveTopologicalWorkflowPhases(phases), phaseKindById = new Map(phases.map((p) => [p.id, p.kind ?? "role"]));
+  const hasRoleExitContract = Boolean(baseRole.exit.requiredArtifacts?.length || baseRole.exit.requiredChecks?.length || baseRole.exit.expectedCoverage?.length || baseRole.exit.evidenceContracts?.length || baseRole.exit.requireCommandVerification || baseRole.exit.requireAlgoDeliverables);
   const deliveryCheck = resolveWorkflowDeliveryPhaseIds({ phases, deliveryPhase }, topo, hasRoleExitContract);
   if (!deliveryCheck.ok) throw new Error(`Invalid workflow in ${filePath}: ${deliveryCheck.reason}`);
-  for (const ph of topo.ordered) {
-    if ((ph.kind ?? "role") === "gate") {
-      const targetCheck = resolveGateRepairTargetPhase(ph, topo, phaseKindById);
-      if (!targetCheck.ok) throw new Error(`Invalid workflow in ${filePath}: ${targetCheck.reason}`);
-    }
-  }
+  for (const ph of topo.ordered) if ((ph.kind ?? "role") === "gate") { const tc = resolveGateRepairTargetPhase(ph, topo, phaseKindById); if (!tc.ok) throw new Error(`Invalid workflow in ${filePath}: ${tc.reason}`); }
   const locksAfter = new Map<string, string[]>();
   for (const ph of topo.ordered) {
-    const deps = topo.depsById.get(ph.id) ?? [];
-    const inherited = [...new Set(deps.flatMap((d) => locksAfter.get(d) ?? []))];
+    const inherited = [...new Set((topo.depsById.get(ph.id) ?? []).flatMap((d) => locksAfter.get(d) ?? []))];
     if ((ph.kind ?? "role") === "role") {
       const checked = applyPhasePermissions(baseRole, ph, inherited, deliveryCheck.deliveryPhaseIds.has(ph.id));
       if (!checked.ok) throw new Error(`Invalid workflow in ${filePath}: ${checked.reason}`);
       locksAfter.set(ph.id, checked.nextCumulativeProtected);
-    } else {
-      locksAfter.set(ph.id, inherited);
-    }
+    } else locksAfter.set(ph.id, inherited);
   }
-  return {
-    ...(session ? { session } : {}),
-    ...(repairEntry ? { repairEntry } : {}),
-    ...(deliveryPhase ? { deliveryPhase } : {}),
-    ...(maxRepairRounds !== undefined ? { maxRepairRounds } : {}),
-    phases,
-  };
+  return { ...(session ? { session } : {}), ...(repairEntry ? { repairEntry } : {}), ...(deliveryPhase ? { deliveryPhase } : {}), ...(maxRepairRounds !== undefined ? { maxRepairRounds } : {}), phases };
 }
 
 export function serializeRoleWorkflowYaml(workflow: RoleWorkflowSpec): string[] {
-  const arr = (xs: readonly string[]) => `[${xs.map((s) => JSON.stringify(s)).join(", ")}]`;
-  const lines = ["workflow:"];
+  const arr = (xs: readonly string[]) => `[${xs.map((s) => JSON.stringify(s)).join(", ")}]`, lines = ["workflow:"];
   if (workflow.session !== undefined) lines.push(`  session: ${workflow.session}`);
   if (workflow.repairEntry !== undefined) lines.push(`  repair_entry: ${JSON.stringify(workflow.repairEntry)}`);
   if (workflow.deliveryPhase !== undefined) lines.push(`  delivery_phase: ${JSON.stringify(workflow.deliveryPhase)}`);
@@ -211,10 +153,7 @@ export function serializeRoleWorkflowYaml(workflow: RoleWorkflowSpec): string[] 
     if (ph.allowFreeText !== undefined) lines.push(`      allow_free_text: ${ph.allowFreeText}`);
     if (ph.mode !== undefined) lines.push(`      mode: ${ph.mode}`);
     if (ph.optionActions && Object.keys(ph.optionActions).length > 0) {
-      lines.push("      option_actions:");
-      for (const [k, v] of Object.entries(ph.optionActions)) {
-        lines.push(`        ${JSON.stringify(k)}: ${v}`);
-      }
+      lines.push("      option_actions:", ...Object.entries(ph.optionActions).map(([k, v]) => `        ${JSON.stringify(k)}: ${v}`));
     }
     if (ph.maxAttempts !== undefined) lines.push(`      max_attempts: ${ph.maxAttempts}`);
     if (ph.fallbackModels !== undefined) lines.push(`      fallback_models: ${arr(ph.fallbackModels)}`);
@@ -223,27 +162,17 @@ export function serializeRoleWorkflowYaml(workflow: RoleWorkflowSpec): string[] 
 }
 
 const COV_KEYS: Record<string, true> = { file_path: true, array_path: true, key_field: true, required_keys: true, label: true };
-const EC_KEYS: Record<string, true> = {
-  file_path: true, expected_count_field: true, actual_count_field: true, cursor_field: true,
-  has_more_field: true, check_status_field: true, incomplete_status_values: true, missing_array_field: true,
-};
+const EC_KEYS: Record<string, true> = { file_path: true, expected_count_field: true, actual_count_field: true, cursor_field: true, has_more_field: true, check_status_field: true, incomplete_status_values: true, missing_array_field: true };
 
 export function parseExitExpectedCoverageYaml(raw: unknown, filePath: string): ExpectedCoverageSpec[] {
   if (!Array.isArray(raw)) throw new Error(`exit.expected_coverage must be an array in ${filePath}`);
   return raw.map((item, idx) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`exit.expected_coverage[${idx}] must be an object in ${filePath}`);
-    const r = item as Record<string, unknown>;
-    assertAllowed(r, COV_KEYS, `exit.expected_coverage[${idx}]`, filePath);
-    const filePathStr = readStr(r.file_path, `exit.expected_coverage[${idx}].file_path`, filePath);
-    const keyField = readStr(r.key_field, `exit.expected_coverage[${idx}].key_field`, filePath);
-    if (!Array.isArray(r.required_keys) || r.required_keys.length === 0 || r.required_keys.some((k) => (typeof k !== "string" && typeof k !== "number") || (typeof k === "string" && !k.trim()) || (typeof k === "number" && !Number.isFinite(k)))) {
-      throw new Error(`exit.expected_coverage[${idx}].required_keys must be a non-empty array of strings/numbers in ${filePath}`);
-    }
-    return {
-      filePath: filePathStr, keyField, requiredKeys: [...(r.required_keys as Array<string | number>)],
-      ...(r.array_path !== undefined ? { arrayPath: readStr(r.array_path, `exit.expected_coverage[${idx}].array_path`, filePath) } : {}),
-      ...(r.label !== undefined ? { label: readStr(r.label, `exit.expected_coverage[${idx}].label`, filePath) } : {}),
-    };
+    const r = item as Record<string, unknown>, pfx = `exit.expected_coverage[${idx}]`;
+    assertAllowed(r, COV_KEYS, pfx, filePath);
+    const filePathStr = readStr(r.file_path, `${pfx}.file_path`, filePath), keyField = readStr(r.key_field, `${pfx}.key_field`, filePath);
+    if (!Array.isArray(r.required_keys) || r.required_keys.length === 0 || r.required_keys.some((k) => (typeof k !== "string" && typeof k !== "number") || (typeof k === "string" && !k.trim()) || (typeof k === "number" && !Number.isFinite(k)))) throw new Error(`${pfx}.required_keys must be a non-empty array of strings/numbers in ${filePath}`);
+    return { filePath: filePathStr, keyField, requiredKeys: [...(r.required_keys as Array<string | number>)], ...(r.array_path !== undefined ? { arrayPath: readStr(r.array_path, `${pfx}.array_path`, filePath) } : {}), ...(r.label !== undefined ? { label: readStr(r.label, `${pfx}.label`, filePath) } : {}) };
   });
 }
 
@@ -251,37 +180,29 @@ export function parseExitEvidenceContractsYaml(raw: unknown, filePath: string): 
   if (!Array.isArray(raw)) throw new Error(`exit.evidence_contracts must be an array in ${filePath}`);
   return raw.map((item, idx) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`exit.evidence_contracts[${idx}] must be an object in ${filePath}`);
-    const r = item as Record<string, unknown>;
-    assertAllowed(r, EC_KEYS, `exit.evidence_contracts[${idx}]`, filePath);
-    const opt = (k: string) => (r[k] !== undefined ? readStr(r[k], `exit.evidence_contracts[${idx}].${k}`, filePath) : undefined);
-    const vals = r.incomplete_status_values !== undefined ? readStrList(r.incomplete_status_values, `exit.evidence_contracts[${idx}].incomplete_status_values`, filePath) : undefined;
+    const r = item as Record<string, unknown>, pfx = `exit.evidence_contracts[${idx}]`;
+    assertAllowed(r, EC_KEYS, pfx, filePath);
+    const opt = (k: string) => (r[k] !== undefined ? readStr(r[k], `${pfx}.${k}`, filePath) : undefined);
+    const vals = r.incomplete_status_values !== undefined ? readStrList(r.incomplete_status_values, `${pfx}.incomplete_status_values`, filePath) : undefined;
     const spec: EvidenceContractSpec = {
-      ...(opt("file_path") ? { filePath: opt("file_path") } : {}),
-      ...(opt("expected_count_field") ? { expectedCountField: opt("expected_count_field") } : {}),
-      ...(opt("actual_count_field") ? { actualCountField: opt("actual_count_field") } : {}),
-      ...(opt("cursor_field") ? { cursorField: opt("cursor_field") } : {}),
-      ...(opt("has_more_field") ? { hasMoreField: opt("has_more_field") } : {}),
-      ...(opt("check_status_field") ? { checkStatusField: opt("check_status_field") } : {}),
-      ...(vals ? { incompleteStatusValues: vals } : {}),
-      ...(opt("missing_array_field") ? { missingArrayField: opt("missing_array_field") } : {}),
+      ...(opt("file_path") ? { filePath: opt("file_path") } : {}), ...(opt("expected_count_field") ? { expectedCountField: opt("expected_count_field") } : {}),
+      ...(opt("actual_count_field") ? { actualCountField: opt("actual_count_field") } : {}), ...(opt("cursor_field") ? { cursorField: opt("cursor_field") } : {}),
+      ...(opt("has_more_field") ? { hasMoreField: opt("has_more_field") } : {}), ...(opt("check_status_field") ? { checkStatusField: opt("check_status_field") } : {}),
+      ...(vals ? { incompleteStatusValues: vals } : {}), ...(opt("missing_array_field") ? { missingArrayField: opt("missing_array_field") } : {}),
     };
-    if (Object.keys(spec).length === 0) throw new Error(`exit.evidence_contracts[${idx}] must specify at least one field in ${filePath}`);
+    if (Object.keys(spec).length === 0) throw new Error(`${pfx} must specify at least one field in ${filePath}`);
     return spec;
   });
 }
 
-export function serializeExitContractsYaml(
-  expectedCoverage?: readonly ExpectedCoverageSpec[],
-  evidenceContracts?: readonly EvidenceContractSpec[],
-): string[] {
+export function serializeExitContractsYaml(expectedCoverage?: readonly ExpectedCoverageSpec[], evidenceContracts?: readonly EvidenceContractSpec[]): string[] {
   const lines: string[] = [];
   if (expectedCoverage?.length) {
     lines.push("  expected_coverage:");
     for (const c of expectedCoverage) {
       lines.push(`    - file_path: ${JSON.stringify(c.filePath)}`);
       if (c.arrayPath !== undefined) lines.push(`      array_path: ${JSON.stringify(c.arrayPath)}`);
-      lines.push(`      key_field: ${JSON.stringify(c.keyField)}`);
-      lines.push(`      required_keys: [${c.requiredKeys.map((k) => JSON.stringify(k)).join(", ")}]`);
+      lines.push(`      key_field: ${JSON.stringify(c.keyField)}`, `      required_keys: [${c.requiredKeys.map((k) => JSON.stringify(k)).join(", ")}]`);
       if (c.label !== undefined) lines.push(`      label: ${JSON.stringify(c.label)}`);
     }
   }
@@ -289,14 +210,10 @@ export function serializeExitContractsYaml(
     lines.push("  evidence_contracts:");
     for (const ec of evidenceContracts) {
       const pairs: Array<[string, string]> = [];
-      if (ec.filePath !== undefined) pairs.push(["file_path", JSON.stringify(ec.filePath)]);
-      if (ec.expectedCountField !== undefined) pairs.push(["expected_count_field", JSON.stringify(ec.expectedCountField)]);
-      if (ec.actualCountField !== undefined) pairs.push(["actual_count_field", JSON.stringify(ec.actualCountField)]);
-      if (ec.cursorField !== undefined) pairs.push(["cursor_field", JSON.stringify(ec.cursorField)]);
-      if (ec.hasMoreField !== undefined) pairs.push(["has_more_field", JSON.stringify(ec.hasMoreField)]);
-      if (ec.checkStatusField !== undefined) pairs.push(["check_status_field", JSON.stringify(ec.checkStatusField)]);
+      for (const [k, v] of [["file_path", ec.filePath], ["expected_count_field", ec.expectedCountField], ["actual_count_field", ec.actualCountField], ["cursor_field", ec.cursorField], ["has_more_field", ec.hasMoreField], ["check_status_field", ec.checkStatusField], ["missing_array_field", ec.missingArrayField]] as const) {
+        if (v !== undefined) pairs.push([k, JSON.stringify(v)]);
+      }
       if (ec.incompleteStatusValues !== undefined) pairs.push(["incomplete_status_values", `[${ec.incompleteStatusValues.map((v) => JSON.stringify(v)).join(", ")}]`]);
-      if (ec.missingArrayField !== undefined) pairs.push(["missing_array_field", JSON.stringify(ec.missingArrayField)]);
       pairs.forEach(([k, v], i) => lines.push(`${i === 0 ? "    - " : "      "}${k}: ${v}`));
     }
   }

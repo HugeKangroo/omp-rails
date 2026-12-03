@@ -8,27 +8,12 @@ import { hasCol, hasTable, isProcessAliveWithToken, type JobRow, toJob } from ".
 export const JOB_RESERVATION_GRACE_MS = 15_000;
 
 export class JobIdempotencyConflictError extends Error {
-  readonly idempotencyKey: string;
-  readonly existingJobId: string;
-  readonly existingCommand: string;
-  readonly existingCwd: string;
-  readonly requestedCommand: string;
-  readonly requestedCwd: string;
-
-  constructor(input: {
-    idempotencyKey: string; existingJobId: string; existingCommand: string; existingCwd: string;
-    requestedCommand: string; requestedCwd: string;
-  }) {
-    super(
-      `Background job idempotencyKey "${input.idempotencyKey}" already bound to job "${input.existingJobId}" with different command/cwd/inputs ("${input.existingCommand}" in ${input.existingCwd} vs requested "${input.requestedCommand}" in ${input.requestedCwd}). Use a new idempotencyKey for revised inputs.`,
-    );
-    this.name = "JobIdempotencyConflictError";
-    this.idempotencyKey = input.idempotencyKey;
-    this.existingJobId = input.existingJobId;
-    this.existingCommand = input.existingCommand;
-    this.existingCwd = input.existingCwd;
-    this.requestedCommand = input.requestedCommand;
-    this.requestedCwd = input.requestedCwd;
+  readonly idempotencyKey: string; readonly existingJobId: string; readonly existingCommand: string;
+  readonly existingCwd: string; readonly requestedCommand: string; readonly requestedCwd: string;
+  constructor(input: { idempotencyKey: string; existingJobId: string; existingCommand: string; existingCwd: string; requestedCommand: string; requestedCwd: string }) {
+    super(`Background job idempotencyKey "${input.idempotencyKey}" already bound to job "${input.existingJobId}" with different command/cwd/inputs ("${input.existingCommand}" in ${input.existingCwd} vs requested "${input.requestedCommand}" in ${input.requestedCwd}). Use a new idempotencyKey for revised inputs.`);
+    this.name = "JobIdempotencyConflictError"; this.idempotencyKey = input.idempotencyKey; this.existingJobId = input.existingJobId;
+    this.existingCommand = input.existingCommand; this.existingCwd = input.existingCwd; this.requestedCommand = input.requestedCommand; this.requestedCwd = input.requestedCwd;
   }
 }
 
@@ -46,12 +31,14 @@ function hashWorkspaceFile(absPath: string): string | null {
 }
 
 const DEST_LAST_VERBS = new Set(["cp", "mv", "install", "ln"]);
+const MANIFEST_EXT_RE = /\.(?:json|ya?ml|toml|txt|cfg|ini|list|env)$/i;
+const DYNAMIC_SCAN_RE = /\b(?:os\.listdir|os\.walk|glob\.glob|rglob|readdir(?:Sync)?|scandir)\b/i;
 const MAX_TRACKED_JOB_INPUTS = 512;
 
-function collectCommandInputFileDigests(command: string, cwd: string): { files: Array<{ path: string; digest: string }>; unbounded: boolean } {
+function collectCommandInputFileDigests(command: string, cwd: string, declaredInputPaths?: readonly string[]): { files: Array<{ path: string; digest: string }>; unbounded: boolean } {
   const root = path.resolve(cwd);
   const skipNext = new Set([">", ">>", "1>", "1>>", "2>", "2>>", "&>", "-o", "--output", "-t", "--target-directory"]);
-  const seen = new Map<string, string>(), scriptFiles: string[] = [];
+  const seen = new Map<string, string>(), scriptFiles: string[] = [], written = new Set<string>();
   let unbounded = false;
   const tryAddSingle = (clean: string, baseDir = root): string | null => {
     const abs = path.resolve(baseDir, clean);
@@ -72,15 +59,13 @@ function collectCommandInputFileDigests(command: string, cwd: string): { files: 
         const matches = [...new Bun.Glob(clean).scanSync({ cwd: baseDir, onlyFiles: true })].sort();
         if (matches.length === 0) { seen.set(`glob:${clean}`, "empty"); return null; }
         let last: string | null = null;
-        for (const m of matches) {
-          last = tryAddSingle(m, baseDir) ?? last;
-          if (unbounded) break;
-        }
+        for (const m of matches) { last = tryAddSingle(m, baseDir) ?? last; if (unbounded) break; }
         return last;
       } catch { return null; }
     }
     return tryAddSingle(clean, baseDir);
   };
+  for (const dep of declaredInputPaths ?? []) if (dep.trim()) tryAdd(dep.trim());
   for (const seg of command.split(/(?:\|\||&&|[;|])/)) {
     const segTokens = seg.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? [];
     const filtered: string[] = [];
@@ -109,14 +94,10 @@ function collectCommandInputFileDigests(command: string, cwd: string): { files: 
   for (const sf of scriptFiles.slice(0, 16)) {
     try {
       if (statSync(sf).size > 65_536) continue;
-      const lines = readFileSync(sf, "utf8").split("\n");
-      const written = new Set<string>();
-      for (const line of lines) {
-        if (WRITE_LINE_RE.test(line)) {
-          for (const m of line.matchAll(/["']([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})["']/g)) written.add(m[1]!.replace(/^\.\//, ""));
-        }
-      }
-      const scriptDir = path.dirname(sf);
+      const raw = readFileSync(sf, "utf8");
+      if (!declaredInputPaths?.length && DYNAMIC_SCAN_RE.test(raw)) unbounded = true;
+      const lines = raw.split("\n"), scriptDir = path.dirname(sf);
+      for (const line of lines) if (WRITE_LINE_RE.test(line)) for (const m of line.matchAll(/["']([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})["']/g)) written.add(m[1]!.replace(/^\.\//, ""));
       for (const line of lines) {
         if (WRITE_LINE_RE.test(line)) continue;
         for (const m of line.matchAll(/["']([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})["']/g)) {
@@ -126,11 +107,52 @@ function collectCommandInputFileDigests(command: string, cwd: string): { files: 
       }
     } catch {}
   }
+  // Transitive scan (up to depth 2) for workspace paths referenced inside manifest/config inputs (e.g. manifest.json -> subtitles.txt), ignoring output keys.
+  const MANIFEST_OUTPUT_KEY_RE = /^(?:output|out|out_?file|output_?path|dest(?:ination)?|target|report|artifact|log_?file|log|result)(?:_?(?:file|path|dir|video|audio|image|csv|json|txt))?$/i;
+  const PATH_IN_VAL_RE = /(?:^|[\s"'`=:(\[,])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,8})(?=$|[\s"'`,;\])])/g;
+  const scannedManifests = new Set<string>();
+  for (let depth = 0; depth < 2 && !unbounded; depth++) {
+    const frontier = [...seen.keys()].filter((rel) => !rel.startsWith("glob:") && MANIFEST_EXT_RE.test(rel) && !scannedManifests.has(rel)).slice(0, 64);
+    if (frontier.length === 0) break;
+    for (const rel of frontier) {
+      scannedManifests.add(rel);
+      const abs = path.join(root, rel);
+      try {
+        if (statSync(abs).size > 65_536) continue;
+        const body = readFileSync(abs, "utf8"), dir = path.dirname(abs);
+        const scanVal = (s: string, isOutput: boolean): void => {
+          for (const m of s.matchAll(PATH_IN_VAL_RE)) {
+            const cand = m[1]!.replace(/^\.\//, "");
+            if (isOutput) written.add(cand);
+            else if (!written.has(cand)) tryAdd(cand, dir) ?? tryAdd(cand, root);
+            if (unbounded) break;
+          }
+        };
+        let parsedJson: unknown;
+        if (rel.toLowerCase().endsWith(".json")) { try { parsedJson = JSON.parse(body); } catch {} }
+        if (parsedJson !== undefined) {
+          const walkJson = (node: unknown, outCtx: boolean, d = 0): void => {
+            if (d > 8 || unbounded || node == null) return;
+            if (typeof node === "string") { scanVal(node, outCtx); return; }
+            if (Array.isArray(node)) { for (const it of node) walkJson(it, outCtx, d + 1); return; }
+            if (typeof node === "object") for (const [k, v] of Object.entries(node as Record<string, unknown>)) walkJson(v, outCtx || MANIFEST_OUTPUT_KEY_RE.test(k.trim()), d + 1);
+          };
+          walkJson(parsedJson, false);
+        } else {
+          for (const ln of body.split(/\r?\n/)) {
+            const km = /^\s*["']?([A-Za-z0-9_.-]+)["']?\s*[:=]/.exec(ln);
+            scanVal(ln, Boolean(km && MANIFEST_OUTPUT_KEY_RE.test(km[1]!)));
+            if (unbounded) break;
+          }
+        }
+      } catch {}
+    }
+  }
   return { files: [...seen.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([p, digest]) => ({ path: p, digest })), unbounded };
 }
 
-export function computeJobInputDigest(command: string, cwd: string): string {
-  const { files: inputFiles, unbounded } = collectCommandInputFileDigests(command, cwd);
+export function computeJobInputDigest(command: string, cwd: string, declaredInputPaths?: readonly string[]): string {
+  const { files: inputFiles, unbounded } = collectCommandInputFileDigests(command, cwd, declaredInputPaths);
   if (unbounded) return `unbounded:${randomUUID()}`;
   return createHash("sha256")
     .update(JSON.stringify({ command: command.trim(), cwd: path.resolve(cwd), ...(inputFiles.length > 0 ? { inputFiles } : {}) }))
@@ -159,81 +181,37 @@ export function isLiveJobReservation(
 
 export function saveJobTx(db: Database, job: BackgroundJob): void {
   if (job.status === "running" && job.pid > 0) {
-    const committed = db.query(
-      "UPDATE jobs SET pid = ?, pgid = ?, process_start_token = ?, input_digest = COALESCE(?, input_digest), started_at = ? WHERE job_id = ? AND status = 'running' AND (pid = 0 OR pid = ?) AND (? IS NULL OR owner_pid IS NULL OR owner_pid = ?) AND (? IS NULL OR owner_start_token IS NULL OR owner_start_token = ?)",
-    ).run(
-      job.pid, job.pgid, job.processStartToken ?? null, job.inputDigest ?? null, job.startedAt,
-      job.jobId, job.pid, job.ownerPid ?? null, job.ownerPid ?? null, job.ownerStartToken ?? null, job.ownerStartToken ?? null,
-    );
-    if (committed.changes > 0) return;
-    if (db.query("SELECT 1 FROM jobs WHERE job_id = ?").get(job.jobId)) return;
+    const committed = db.query("UPDATE jobs SET pid = ?, pgid = ?, process_start_token = ?, input_digest = COALESCE(?, input_digest), started_at = ? WHERE job_id = ? AND status = 'running' AND (pid = 0 OR pid = ?) AND (? IS NULL OR owner_pid IS NULL OR owner_pid = ?) AND (? IS NULL OR owner_start_token IS NULL OR owner_start_token = ?)").run(job.pid, job.pgid, job.processStartToken ?? null, job.inputDigest ?? null, job.startedAt, job.jobId, job.pid, job.ownerPid ?? null, job.ownerPid ?? null, job.ownerStartToken ?? null, job.ownerStartToken ?? null);
+    if (committed.changes > 0 || db.query("SELECT 1 FROM jobs WHERE job_id = ?").get(job.jobId)) return;
   }
   const existing = db.query("SELECT mandate_rev FROM jobs WHERE job_id = ?").get(job.jobId) as Pick<JobRow, "mandate_rev"> | null;
-  const hasRev = hasCol(db, "jobs", "mandate_rev");
-  if (hasRev) {
-    db.query(
-      "INSERT OR REPLACE INTO jobs (job_id, mandate_id, mandate_rev, hypothesis_id, idempotency_key, command, cwd, pid, pgid, owner_pid, owner_start_token, process_start_token, input_digest, log_path, exit_file_path, status, exit_code, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    ).run(
-      job.jobId, job.mandateId, job.mandateRev ?? existing?.mandate_rev ?? null, job.hypothesisId, job.idempotencyKey ?? null, job.command, job.cwd,
-      job.pid, job.pgid, job.ownerPid ?? null, job.ownerStartToken ?? null, job.processStartToken ?? null,
-      job.inputDigest ?? null, job.logPath, job.exitFilePath, job.status, job.exitCode, job.startedAt, job.endedAt,
-    );
+  if (hasCol(db, "jobs", "mandate_rev")) {
+    db.query("INSERT OR REPLACE INTO jobs (job_id, mandate_id, mandate_rev, hypothesis_id, idempotency_key, command, cwd, pid, pgid, owner_pid, owner_start_token, process_start_token, input_digest, log_path, exit_file_path, status, exit_code, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(job.jobId, job.mandateId, job.mandateRev ?? existing?.mandate_rev ?? null, job.hypothesisId, job.idempotencyKey ?? null, job.command, job.cwd, job.pid, job.pgid, job.ownerPid ?? null, job.ownerStartToken ?? null, job.processStartToken ?? null, job.inputDigest ?? null, job.logPath, job.exitFilePath, job.status, job.exitCode, job.startedAt, job.endedAt);
     return;
   }
-  db.query(
-    "INSERT OR REPLACE INTO jobs (job_id, mandate_id, hypothesis_id, idempotency_key, command, cwd, pid, pgid, owner_pid, owner_start_token, process_start_token, input_digest, log_path, exit_file_path, status, exit_code, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-  ).run(
-    job.jobId, job.mandateId, job.hypothesisId, job.idempotencyKey ?? null, job.command, job.cwd,
-    job.pid, job.pgid, job.ownerPid ?? null, job.ownerStartToken ?? null, job.processStartToken ?? null,
-    job.inputDigest ?? null, job.logPath, job.exitFilePath, job.status, job.exitCode, job.startedAt, job.endedAt,
-  );
+  db.query("INSERT OR REPLACE INTO jobs (job_id, mandate_id, hypothesis_id, idempotency_key, command, cwd, pid, pgid, owner_pid, owner_start_token, process_start_token, input_digest, log_path, exit_file_path, status, exit_code, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(job.jobId, job.mandateId, job.hypothesisId, job.idempotencyKey ?? null, job.command, job.cwd, job.pid, job.pgid, job.ownerPid ?? null, job.ownerStartToken ?? null, job.processStartToken ?? null, job.inputDigest ?? null, job.logPath, job.exitFilePath, job.status, job.exitCode, job.startedAt, job.endedAt);
 }
 
-export function runTransitionJobStatusTx(
-  db: Database,
-  jobId: string,
-  expectedStatuses: readonly JobStatus[],
-  patch: { status: JobStatus; exitCode?: number | null; endedAt?: string | null },
-): BackgroundJob | null {
+export function runTransitionJobStatusTx(db: Database, jobId: string, expectedStatuses: readonly JobStatus[], patch: { status: JobStatus; exitCode?: number | null; endedAt?: string | null }): BackgroundJob | null {
   const row = db.query("SELECT * FROM jobs WHERE job_id = ?").get(jobId) as JobRow | null;
   if (!row) return null;
   if (!expectedStatuses.includes(row.status)) return toJob(row);
-  const nextExit = patch.exitCode === undefined ? row.exit_code : patch.exitCode;
-  const nextEnded = patch.endedAt === undefined ? row.ended_at : patch.endedAt;
+  const nextExit = patch.exitCode === undefined ? row.exit_code : patch.exitCode, nextEnded = patch.endedAt === undefined ? row.ended_at : patch.endedAt;
   db.query("UPDATE jobs SET status = ?, exit_code = ?, ended_at = ? WHERE job_id = ?").run(patch.status, nextExit, nextEnded, jobId);
   return toJob({ ...row, status: patch.status, exit_code: nextExit, ended_at: nextEnded });
 }
 
-export function findJobByIdempotencyKeyQuery(
-  db: Database,
-  hasFullSchema: boolean,
-  idempotencyKey: string,
-  mandateId?: string | null,
-): BackgroundJob | null {
+export function findJobByIdempotencyKeyQuery(db: Database, hasFullSchema: boolean, idempotencyKey: string, mandateId?: string | null): BackgroundJob | null {
   const key = idempotencyKey.trim();
   if (!key || !hasTable(db, "jobs") || !(hasFullSchema || hasCol(db, "jobs", "idempotency_key"))) return null;
-  const row = db.query(
-    "SELECT * FROM jobs WHERE idempotency_key = ? AND (? IS NULL OR mandate_id = ?) ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END, started_at DESC, rowid DESC LIMIT 1",
-  ).get(key, mandateId ?? null, mandateId ?? null) as JobRow | null;
+  const row = db.query("SELECT * FROM jobs WHERE idempotency_key = ? AND (? IS NULL OR mandate_id = ?) ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END, started_at DESC, rowid DESC LIMIT 1").get(key, mandateId ?? null, mandateId ?? null) as JobRow | null;
   return row ? toJob(row) : null;
 }
 
-export function reserveBackgroundJobTx(
-  db: Database,
-  input: {
-    job: BackgroundJob;
-    ownerStartToken: string | null;
-    inputDigest: string;
-    ts: string;
-    persistReserved?: (job: BackgroundJob) => void;
-  },
-): { action: "reserved" | "reused"; job: BackgroundJob } {
-  const key = input.job.idempotencyKey?.trim() || null;
-  const nowMs = Date.parse(input.ts) || Date.now();
+export function reserveBackgroundJobTx(db: Database, input: { job: BackgroundJob; ownerStartToken: string | null; inputDigest: string; ts: string; persistReserved?: (job: BackgroundJob) => void }): { action: "reserved" | "reused"; job: BackgroundJob } {
+  const key = input.job.idempotencyKey?.trim() || null, nowMs = Date.parse(input.ts) || Date.now();
   if (key) {
-    const rows = db.query(
-      "SELECT * FROM jobs WHERE idempotency_key = ? AND (? IS NULL OR mandate_id = ?) AND status IN ('running', 'completed') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, started_at DESC, rowid DESC",
-    ).all(key, input.job.mandateId ?? null, input.job.mandateId ?? null) as JobRow[];
+    const rows = db.query("SELECT * FROM jobs WHERE idempotency_key = ? AND (? IS NULL OR mandate_id = ?) AND status IN ('running', 'completed') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, started_at DESC, rowid DESC").all(key, input.job.mandateId ?? null, input.job.mandateId ?? null) as JobRow[];
     for (const rawRow of rows) {
       let existing = toJob(rawRow);
       if (existing.status === "running") {
@@ -243,10 +221,7 @@ export function reserveBackgroundJobTx(
           db.query("UPDATE jobs SET status = ?, exit_code = ?, ended_at = ? WHERE job_id = ?").run(nextStatus, exitCode, input.ts, existing.jobId);
           existing = { ...existing, status: nextStatus, exitCode, endedAt: input.ts };
         } else if (existing.pid === 0) {
-          if (!isLiveJobReservation(existing, nowMs)) {
-            db.query("UPDATE jobs SET status = 'failed', ended_at = ? WHERE job_id = ?").run(input.ts, existing.jobId);
-            existing = { ...existing, status: "failed", endedAt: input.ts };
-          }
+          if (!isLiveJobReservation(existing, nowMs)) { db.query("UPDATE jobs SET status = 'failed', ended_at = ? WHERE job_id = ?").run(input.ts, existing.jobId); existing = { ...existing, status: "failed", endedAt: input.ts }; }
         } else if (!isProcessAliveWithToken(existing.pid, existing.processStartToken ?? null)) {
           db.query("UPDATE jobs SET status = 'unknown', ended_at = ? WHERE job_id = ?").run(input.ts, existing.jobId);
           existing = { ...existing, status: "unknown", endedAt: input.ts };
@@ -256,30 +231,16 @@ export function reserveBackgroundJobTx(
         const existingDigest = existing.inputDigest || computeJobInputDigest(existing.command, existing.cwd);
         const unbounded = input.inputDigest.startsWith("unbounded:") || existingDigest.startsWith("unbounded:");
         const sameRev = input.job.mandateRev === undefined || existing.mandateRev === undefined || existing.mandateRev === input.job.mandateRev;
-        if (!unbounded && existingDigest === input.inputDigest && sameRev) {
-          return { action: "reused", job: { ...existing, reused: true } };
-        }
-        if (unbounded && existing.status === "completed" && sameRev && existing.command.trim() === input.job.command.trim() && path.resolve(existing.cwd) === path.resolve(input.job.cwd)) {
+        if (!unbounded && existingDigest === input.inputDigest && sameRev) return { action: "reused", job: { ...existing, reused: true } };
+        if (unbounded && sameRev && existing.command.trim() === input.job.command.trim() && path.resolve(existing.cwd) === path.resolve(input.job.cwd)) {
+          if (existing.status === "running") return { action: "reused", job: { ...existing, reused: true } };
           continue;
         }
-        throw new JobIdempotencyConflictError({
-          idempotencyKey: key,
-          existingJobId: existing.jobId,
-          existingCommand: existing.command,
-          existingCwd: existing.cwd,
-          requestedCommand: input.job.command,
-          requestedCwd: input.job.cwd,
-        });
+        throw new JobIdempotencyConflictError({ idempotencyKey: key, existingJobId: existing.jobId, existingCommand: existing.command, existingCwd: existing.cwd, requestedCommand: input.job.command, requestedCwd: input.job.cwd });
       }
     }
   }
-  const reserved: BackgroundJob = {
-    ...input.job,
-    idempotencyKey: key,
-    ownerStartToken: input.ownerStartToken,
-    inputDigest: input.inputDigest,
-  };
-  if (input.persistReserved) input.persistReserved(reserved);
-  else saveJobTx(db, reserved);
+  const reserved: BackgroundJob = { ...input.job, idempotencyKey: key, ownerStartToken: input.ownerStartToken, inputDigest: input.inputDigest };
+  if (input.persistReserved) input.persistReserved(reserved); else saveJobTx(db, reserved);
   return { action: "reserved", job: reserved };
 }

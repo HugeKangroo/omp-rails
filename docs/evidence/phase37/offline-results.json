@@ -1,0 +1,109 @@
+{
+  "acceptanceAndPacks": {
+    "exit": 0,
+    "observed": {
+      "acceptance": "运行 python3 verify_stock.py 返回 0 且 total=100",
+      "scriptedVerdict": "ready",
+      "inventory": [
+        {
+          "id": "exact",
+          "assertTotal": false,
+          "observations": [
+            {
+              "stdout": "total=100",
+              "exit": 0,
+              "predicateSatisfied": true
+            }
+          ],
+          "flowStatus": "completed",
+          "reason": null
+        },
+        {
+          "id": "short",
+          "assertTotal": false,
+          "observations": [
+            {
+              "stdout": "total=95",
+              "exit": 0,
+              "predicateSatisfied": false
+            }
+          ],
+          "flowStatus": "completed",
+          "reason": null
+        },
+        {
+          "id": "short-with-assert",
+          "assertTotal": true,
+          "observations": [
+            {
+              "stdout": "total=95",
+              "exit": 1,
+              "predicateSatisfied": false
+            }
+          ],
+          "flowStatus": "failed",
+          "reason": "Role \"verifier\" requires at least one successful non-companion tool execution before a ready handoff."
+        }
+      ],
+      "enabledPacks": [],
+      "trustedProject": [
+        {
+          "topLevel": 0,
+          "nestedDiscovered": false,
+          "diagnosticCount": 0,
+          "activeProjectRoles": 0,
+          "coordinatorUtf16Units": 8353,
+          "coordinatorTopLevelRows": 0,
+          "workerTopLevelRows": 0,
+          "workerBuiltinPackRows": [
+            "algo",
+            "dev",
+            "optimizer",
+            "qa"
+          ]
+        },
+        {
+          "topLevel": 24,
+          "nestedDiscovered": false,
+          "diagnosticCount": 0,
+          "activeProjectRoles": 24,
+          "coordinatorUtf16Units": 10479,
+          "coordinatorTopLevelRows": 24,
+          "workerTopLevelRows": 24,
+          "workerBuiltinPackRows": [
+            "algo",
+            "dev",
+            "optimizer",
+            "qa"
+          ]
+        }
+      ]
+    }
+  },
+  "uiAndSource": {
+    "exit": 1,
+    "observed": [
+      {
+        "probe": "cancel",
+        "pass": false,
+        "shown": "flow-int-2",
+        "cancelledByPeer": "flow-int-2",
+        "other": "flow-int-1",
+        "before": "interrupted",
+        "after": "cancelled"
+      },
+      {
+        "probe": "attribution",
+        "pass": false,
+        "original": "嗯，那你先做一个景天的转面小样，我看看效果",
+        "auto": "coordinator",
+        "invented": "衣领改成深青色",
+        "rejected": false,
+        "claimed": "user",
+        "recorded": "user",
+        "speaker": "你",
+        "payload": "衣领改成深青色"
+      }
+    ]
+  }
+}

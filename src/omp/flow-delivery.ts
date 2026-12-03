@@ -5,9 +5,11 @@ import { hashFileExactSync, normalizeRelPath } from "../core/fs.ts";
 import { computeSettlementKey, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
 import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
+import { getDecisionTrailPath } from "../flow/decision-trail.ts";
 import { aggregatePendingVerification, CREATIVE_MEDIA_EXT_RE } from "../flow/handoff.ts";
 import { extractAcceptanceFileRefs, filterActiveRevisionEnvelopes, getEffectiveMandateAcceptance, getEffectiveMandateConstraints } from "../flow/handoff-coverage.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
+import { annotateOutboxReportWithLiveDrift } from "./cross-flow-lineage.ts";
 import { collectWaitingNodes, formatFlowEventReport, toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
 import type { BackgroundFlowSettlement, ManagedWorkspace } from "./workspace.ts";
 
@@ -29,7 +31,8 @@ export function collectAllWorkspaceFlowSummaries(workspaces: Iterable<ManagedWor
     const parsed = mergedCps.map((raw) => {
       const cp = raw.status === "running" ? (ws.store.reclaimDeadCheckpoint(raw.flowId) ?? raw) : raw;
       const snap = snapshotFromCheckpoint(cp, ws.cwd);
-      return { cp, summary: toFlowSummary(ws.cwd, cp.status === "running" ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap, isCheckpointResumable(cp)) };
+      const acc = !ws.store.isClosed() && cp.mandateId ? ws.store.getMandate(cp.mandateId)?.acceptance : undefined;
+      return { cp, summary: toFlowSummary(ws.cwd, cp.status === "running" ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap, isCheckpointResumable(cp), acc) };
     });
     const sourceByFlow = new Map<string, string>(), closed = new Set<string>();
     for (const { summary } of parsed) if (summary.flowId && summary.verifiedSourceFlowId) sourceByFlow.set(summary.flowId, summary.verifiedSourceFlowId);
@@ -53,7 +56,7 @@ export function collectAllWorkspaceFlowSummaries(workspaces: Iterable<ManagedWor
 }
 
 export interface AuthoritativeRevisionSummary { rev: number; goal: string; changedFields: string[]; sourceSessionId?: string | null; createdAt: string; }
-export interface SessionDispatchRecord { sessionId: string; userTurnKey: string; cwd: string; flowId: string; mandateId: string; initialMandateRev: number; initialGoal: string; createdAt: string; }
+export interface SessionDispatchRecord { sessionId: string; userTurnKey: string; cwd: string; flowId: string; mandateId: string; initialMandateRev: number; initialGoal: string; createdAt: string; startUserTurnKey?: string | null; startUserMsgCount?: number; startUserText?: string }
 
 export function extractDeliveredArtifactPaths(
   envelopes: readonly (HandoffEnvelope | null | undefined)[], inheritedChecks?: readonly import("../core/types.ts").VerificationCheckItem[],
@@ -195,14 +198,14 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const driftPatch = inv.drifted.length > 0
     ? { driftedArtifacts: inv.drifted, ...(rec.status === "completed" ? { deliveryState: "artifact_drift" } : {}) }
     : (pendingItems.length > 0 && !rec.deliveryState ? { deliveryState: "pending_verification", pendingVerification: pendingItems } : {});
+  const decisionTrailPath = flowId ? getDecisionTrailPath(ws.cwd, flowId) : null;
   return {
     ...payload, ...driftPatch, userFacingStatusSummary, ...(flowId ? { flowId } : {}), ...(mandateId ? { mandateId } : {}),
+    ...(decisionTrailPath && existsSync(decisionTrailPath) ? { decisionTrailPath } : {}),
     ...(mandate ? { mandateRev: mandate.rev, goal: mandate.goal, constraints: getEffectiveMandateConstraints(mandate), acceptance: getEffectiveMandateAcceptance(mandate), ...(activeStageDraft ? { userAcceptance: mandate.acceptance, stageDraft: activeStageDraft } : {}) } : {}),
     ...(effectiveInitialRev !== undefined ? { initialMandateRev: effectiveInitialRev } : {}),
-    ...(deliveredArtifacts.length > 0 ? { deliveredArtifacts } : {}),
-    ...(historicalArtifacts.length > 0 ? { historicalArtifacts } : {}),
-    ...(consultations.length > 0 ? { consultations } : {}),
-    ...(candidateComparison ? { candidateComparison } : {}),
+    ...(deliveredArtifacts.length > 0 ? { deliveredArtifacts } : {}), ...(historicalArtifacts.length > 0 ? { historicalArtifacts } : {}),
+    ...(consultations.length > 0 ? { consultations } : {}), ...(candidateComparison ? { candidateComparison } : {}),
     ...(preservedFindings.length > 0 ? { preservedFindings } : {}),
     ...(revisedInFlight ? { revisedInFlight: true, ...(supersededGoal ? { supersededGoal } : {}), ...(revisions.length > 1 ? { revisions: compactRevisionHistory(revisions) } : {}), ...(revisionNotice ? { revisionNotice } : {}) } : {}),
   };
@@ -357,17 +360,12 @@ export function settleManagedFlowOutcome(input: {
 }
 
 export function deliverClaimedOutboxRecords(input: {
-  claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }>;
-  fgWs: ManagedWorkspace;
-  ctx: any;
-  curSid: string;
-  claimerId: string;
-  emit: (content: string, originWs: ManagedWorkspace, ctx: any) => boolean;
-  onDelivered: (rec: OutboxRecord, cursor: UserTranscriptCursor | null) => void;
+  claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }>; fgWs: ManagedWorkspace; ctx: any; curSid: string; claimerId: string;
+  emit: (content: string, originWs: ManagedWorkspace, ctx: any) => boolean; onDelivered: (rec: OutboxRecord, cursor: UserTranscriptCursor | null) => void;
 }): number {
   const flat = input.claimedGroups.flatMap((g) => g.records.map((r) => ({ ws: g.ws, rec: r })));
   if (flat.length === 0) return 0;
-  const sent = input.emit(flat.map((d) => d.rec.report).join("\n\n---\n\n"), input.fgWs, input.ctx);
+  const sent = input.emit(flat.map((d) => annotateOutboxReportWithLiveDrift(d.ws, d.rec)).join("\n\n---\n\n"), input.fgWs, input.ctx);
   if (!sent) {
     for (const g of input.claimedGroups) {
       if (!g.ws.store.isClosed()) { try { g.ws.store.releaseOutboxClaim(input.claimerId, g.records); } catch {} }
@@ -400,8 +398,14 @@ export function deliverClaimedOutboxRecords(input: {
 
 export class SessionDispatchGuard {
   private readonly lastBySessionCwd = new Map<string, SessionDispatchRecord>();
+  private readonly startCursorByFlow = new Map<string, { turnKey: string; count: number; text: string }>();
   private key(sessionId: string, cwd: string): string { return `${sessionId}::${cwd}`; }
-  recordDispatch(rec: SessionDispatchRecord): void { this.lastBySessionCwd.set(this.key(rec.sessionId, rec.cwd), rec); }
+  recordDispatch(rec: SessionDispatchRecord): void {
+    this.lastBySessionCwd.set(this.key(rec.sessionId, rec.cwd), rec);
+    if (rec.startUserTurnKey) this.startCursorByFlow.set(rec.flowId, { turnKey: rec.startUserTurnKey, count: rec.startUserMsgCount ?? 0, text: rec.startUserText ?? "" });
+  }
+  getFlowStartCursor(flowId: string): { turnKey: string; count: number; text: string } | undefined { return this.startCursorByFlow.get(flowId); }
+  recordFlowStartCursor(flowId: string, cur: { lastUserTurnKey: string; count: number; lastUserText: string } | null): void { if (cur) this.startCursorByFlow.set(flowId, { turnKey: cur.lastUserTurnKey, count: cur.count, text: cur.lastUserText }); }
   checkStartAllowed(input: { ws: ManagedWorkspace; sessionId: string; userTurnKey: string | null; basedOnFlowId?: string; basedOnRev?: number }): { allowed: true } | { allowed: false; payload: Record<string, unknown> } {
     const { ws, sessionId, userTurnKey, basedOnFlowId, basedOnRev } = input;
     if (ws.store.isClosed()) return { allowed: true };
@@ -409,20 +413,13 @@ export class SessionDispatchGuard {
       const cp = ws.store.getFlowCheckpoint(basedOnFlowId), mandate = cp ? ws.store.getMandate(cp.mandateId) : null;
       if (cp && mandate && mandate.rev > basedOnRev) {
         const snap = snapshotFromCheckpoint(cp, ws.cwd), finalEnvelope = cp.lastHandoffId ? ws.store.getHandoff(cp.lastHandoffId) : null;
-        return {
-          allowed: false,
-          payload: enrichAuthoritativeFlowPayload(ws, {
-            started: false, staleRevisionBlocked: true, staleRedispatchBlocked: true, cwd: ws.cwd, flowId: cp.flowId, status: cp.status, basedOnRev, finalEnvelope, stages: snap.stages,
-            error: `Refused stale dispatch based on Flow "${cp.flowId}" rev ${basedOnRev}: authoritative revision is now rev ${mandate.rev} ("${mandate.goal}"). Report the rev-${mandate.rev} result instead.`,
-          }, { flowId: cp.flowId, mandateId: cp.mandateId, initialMandateRev: basedOnRev }),
-        };
+        return { allowed: false, payload: enrichAuthoritativeFlowPayload(ws, { started: false, staleRevisionBlocked: true, staleRedispatchBlocked: true, cwd: ws.cwd, flowId: cp.flowId, status: cp.status, basedOnRev, finalEnvelope, stages: snap.stages, error: `Refused stale dispatch based on Flow "${cp.flowId}" rev ${basedOnRev}: authoritative revision is now rev ${mandate.rev} ("${mandate.goal}"). Report the rev-${mandate.rev} result instead.` }, { flowId: cp.flowId, mandateId: cp.mandateId, initialMandateRev: basedOnRev }) };
       }
     }
     if (userTurnKey) {
       const prior = this.lastBySessionCwd.get(this.key(sessionId, ws.cwd));
       if (prior && prior.userTurnKey === userTurnKey) {
-        const latestMandate = ws.store.getMandate(prior.mandateId);
-        const revs = latestMandate ? ws.store.listMandateRevisions(latestMandate.id) : [];
+        const latestMandate = ws.store.getMandate(prior.mandateId), revs = latestMandate ? ws.store.listMandateRevisions(latestMandate.id) : [];
         const hasUserRev = revs.length === 0 || revs.some((r) => r.rev > prior.initialMandateRev && !r.sourceSessionId?.startsWith("stage:"));
         const openPending = ws.store.listOpenPendingFlowInputs(prior.flowId, 120_000);
         if ((latestMandate && latestMandate.rev > prior.initialMandateRev && hasUserRev) || openPending.length > 0) {

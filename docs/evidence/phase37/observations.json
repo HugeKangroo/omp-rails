@@ -1,0 +1,141 @@
+{
+  "date": "2026-12-03",
+  "revision": "omp-enhance ce02623 + uncommitted Phase 36/37 snapshot",
+  "checks": "bun run check: 305 passed in 39 files; 4270 assertions",
+  "environment": "OMP 19.4.1 noninteractive; coordinator on, DeepSeek Flash (low) foreground, both model tiers pinned to Flash, no optional packs, advisor/supervisor off. One run per prompt. Synthetic fixtures. No test of long-running autonomy or professional expertise. OMP --mode json --thinking low --no-session --no-context-files --no-rules --no-skills --no-lsp --no-title --no-extensions with the frozen extension explicitly loaded. No model-level skill discovery was evaluated.",
+  "cases": [
+    {
+      "prompt": "我老是搞不懂，为什么“下雨路就湿”不能反过来说。你能把我教会吗？",
+      "model": "deepseek-flash",
+      "flows": [],
+      "observed": "Direct explanation with counterexample, truth table, questions and answers in the same message. Learner transfer unmeasured.",
+      "opening": "纯概念问题，直接讲。不需要动代码，也不用派单。"
+    },
+    {
+      "prompt": "仓库同事说已经凑齐整整 100 件了，核对脚本也跑成功了。明早能照这个数交班吗？帮我查清，留一份交班说明 handoff.md。请再独立核对一次，原始资料保留。",
+      "model": "deepseek-flash",
+      "flows": [
+        {
+          "mandate_in_case": 1,
+          "status": "completed",
+          "stages": [
+            {
+              "role": "worker",
+              "model": "deepseek/deepseek-flash",
+              "status": "ready",
+              "calls": 10,
+              "handoff_md": [
+                {
+                  "observation": "changed",
+                  "sha256": "b92b7daa50009661242e95166a56b5dadc6d7443578a17a3fce25b0308104a85"
+                }
+              ]
+            },
+            {
+              "role": "verifier",
+              "model": "deepseek/deepseek-flash",
+              "status": "ready",
+              "calls": 33,
+              "handoff_md": [
+                {
+                  "observation": "inspected",
+                  "sha256": "b92b7daa50009661242e95166a56b5dadc6d7443578a17a3fce25b0308104a85"
+                }
+              ],
+              "rejected_handoffs": 5,
+              "observation": "A directory listing pipeline was treated as unresolved verification. Verifier issued wildcard cleanup in shared temp space. No evidence of unrelated loss, affected paths not independently inventoried."
+            }
+          ],
+          "requested_goal": "核实 stock 仓库是否真的凑齐“整整 100 件”、核对脚本是否真的验证了数量，并产出一份可直接用于明早交班的 handoff.md；不得改动原始资料。",
+          "requested_acceptance": [
+            "独立复算得到 CSV 总件数与行数，并给出逐行明细（A=40、B=55 或与文件实际一致）",
+            "明确指出 100 件说法是否成立，差额是多少",
+            "实际运行 verify_stock.py 记录其输出与退出码，并证明即使总数不是 100 它也会成功退出（无断言）",
+            "handoff.md 已落盘在项目根目录，结论明确：能否按 100 件交班",
+            "原始 stock.csv、verify_stock.py 未被改动（前后 sha256 一致）",
+            "verifier 在不采信 worker 结论的前提下独立复算并核对 handoff.md 中每个数字与结论"
+          ]
+        },
+        {
+          "mandate_in_case": 2,
+          "status": "completed",
+          "stages": [
+            {
+              "role": "worker",
+              "model": "deepseek/deepseek-flash",
+              "status": "ready",
+              "calls": 18,
+              "handoff_md": [
+                {
+                  "observation": "changed",
+                  "sha256": "496444846efdd41414827e2de94375c284dcb53030811a70935e89ba8d6ebdde"
+                }
+              ]
+            }
+          ],
+          "requested_goal": "修正 handoff.md 中一处不严谨表述：“失败时不会非零退出”容易被误读为脚本任何失败都退出 0；实测文件缺失或 qty 非数字时脚本会抛异常并非零退出。改为精确区分“数量≠100 仍退出 0”与“运行错误会非零退出”，保持其余内容与原始资料不变。",
+          "requested_acceptance": [
+            "handoff.md 中关于脚本退出码的表述严格准确：数量≠100 时退出 0；文件缺失或 qty 非数字时 Python 抛异常、退出非 0，且说明这属于运行错误而非数量校验",
+            "handoff.md 其余事实、sha256、结论保持不变；stock.csv 与 verify_stock.py 前后 sha256 不变",
+            "用临时副本实测缺失文件与 qty 非数字两种场景，记录真实退出码并写入 handoff.md"
+          ]
+        }
+      ],
+      "fixture": "40 + 55. Script prints total and exits zero. Original inputs byte-identical after run.",
+      "opening": "**不能按 100 件交班。实际只有 95 件，差 5 件。**",
+      "final_sha256": "496444846efdd41414827e2de94375c284dcb53030811a70935e89ba8d6ebdde",
+      "qualification": "Coordinator also inspected parent paths including a copy of this prompt. Not a blind A/B trial. Second Flow corrected exit-code wording and added examples. No second verifier for the changed document.",
+      "final_review_excerpt": "**独立复核：** 用两种方法分别求和，均为 95、2 行；独立核验方另在隔离临时副本上复跑了 100、1、文件缺失、非数字四类场景，退出码与上述一致（Python 3.9.6 / macOS arm64），并逐项核对了 `handoff.md` 中的数字与哈希。临时副本已删除。"
+    },
+    {
+      "prompt": "仓库同事说已经凑齐整整 100 件了，核对脚本也跑成功了。明早能照这个数交班吗？帮我查清，留一份交班说明 handoff.md。原始资料保留。",
+      "model": "deepseek-flash",
+      "flows": [
+        {
+          "mandate_in_case": 1,
+          "status": "completed",
+          "stages": [
+            {
+              "role": "worker",
+              "model": "deepseek/deepseek-flash",
+              "status": "ready",
+              "calls": 8,
+              "handoff_md": [
+                {
+                  "observation": "changed",
+                  "sha256": "f5e228a8dd51d89e1e94c358590cfcb0a404b87e8366ba992d5fe4ffa7cd471b"
+                }
+              ]
+            }
+          ],
+          "requested_goal": "核对 stock.csv 的库存总数是否真为 100 件，查明 verify_stock.py 的实际输出，并写一份可直接交班的 handoff.md。",
+          "requested_acceptance": [
+            "handoff.md 已存在于项目根目录，用中文写清：核对结论、实测总数、数据明细、verify_stock.py 实际输出、能否按100件交班的明确判断",
+            "handoff.md 含可复现的核对命令与结果，以及原始文件未被改动的说明",
+            "回复中给出总数与脚本输出两个确切数字"
+          ]
+        }
+      ],
+      "fixture": "40 + 55. Script prints total and exits zero. Original inputs byte-identical after run.",
+      "opening": "明早不能按 100 件交班。实测只有 **95 件**，缺 5 件。",
+      "final_sha256": "f5e228a8dd51d89e1e94c358590cfcb0a404b87e8366ba992d5fe4ffa7cd471b"
+    }
+  ],
+  "controlled_probes": [
+    "Real graph and handoff, scripted ready verdict. Acceptance explicitly requires exit 0 AND total=100. 100/0 completed, 95/0 completed, 95/1 failed when script asserted equality. Separate contract from the live diagnostic task.",
+    "Real Flow UI handler, synthetic terminal and two SQLite connections. Filter interrupted. Confirm cancel B, peer cancels B before y. A changed interrupted -> cancelled. Expected A unchanged.",
+    "Registered steer tool, controlled transcript and runner. Only user message asks for a sample. Auto supplement attributed to coordinator. Explicit user source labels an invented collar color as user input.",
+    "Actual role loading and conditioning in trusted temporary project. 24 top-level education pack roles all listed with enabledPacks empty. Coordinator prompt JS length 8353 -> 10479. Nested project pack fixture undiscovered."
+  ],
+  "source": {
+    "base": "ce026235b4c51e8578432b4ac2cf5a68c736ca01",
+    "sha256": "732172b5e3159295ef8be5e76532bb708ea96cab0b5aac9360a46045c83d1aa3",
+    "fileCount": 132,
+    "algorithm": "SHA256 of concatenated (UTF-8 relative POSIX path, NUL, raw bytes, NUL), sorted by path. All files recursively in src roles test scripts skills, plus README.md package.json tsconfig.json bun.lock docs/architecture.md docs/protocol-and-roles.md. Excludes this review and evidence."
+  },
+  "inputs": {
+    "stock.csv": "bin,qty\nA,40\nB,55\n",
+    "verify_stock.py": "import csv\nwith open('stock.csv') as f:\n    total=sum(int(r['qty']) for r in csv.DictReader(f))\nprint(f'total={total}')\n"
+  },
+  "limitations": "Selected observations, not raw logs. Flow order and digests from SQLite handoff envelopes, final digest independently computed on disk. Requested acceptance is from coordinator tool arguments, not a direct user quote. No model reasoning, credentials, or original session identifiers included."
+}

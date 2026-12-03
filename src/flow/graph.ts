@@ -6,7 +6,7 @@ import { normalizePolicies } from "./graph-presets.ts";
 import { findAmbiguousApprovalOptions } from "./human-policy.ts";
 import { expandGraphRoleWorkflows } from "./workflow.ts";
 
-export { compileContractParallelVerify, compileExperimentLoop, compileFanOutJoin, compileLinearChain, normalizePolicies, type FanOutShardInput } from "./graph-presets.ts";
+export { compileContractParallelVerify, compileExperimentLoop, compileFanOutJoin, compileInterrogateGraph, compileLinearChain, normalizePolicies, type FanOutShardInput } from "./graph-presets.ts";
 
 const NODE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -85,6 +85,7 @@ export function validateFlowGraph(input: {
   roles: ReadonlyMap<string, RoleSpec>;
   isGitRepo?: boolean;
   skippedNodeIds?: ReadonlySet<string>;
+  parkedNodeIds?: ReadonlySet<string>;
 }): GraphValidationResult {
   const { roles } = input;
   const isGitRepo = input.isGitRepo ?? true;
@@ -112,6 +113,9 @@ export function validateFlowGraph(input: {
     effectiveWorkspaceByNode[node.id] = node.workspace ?? "inherit";
   }
 
+  if (spec.deliveryNodeId && !byId.has(spec.deliveryNodeId)) {
+    issues.push({ code: "invalid_node_config", nodeId: spec.deliveryNodeId, message: `Flow deliveryNodeId "${spec.deliveryNodeId}" does not match any node in the graph.` });
+  }
   const writableRoleByNode = new Map<string, RoleSpec>();
   validateNodeConfigs(spec.nodes, byId, roles, issues, writableRoleByNode);
 
@@ -161,6 +165,7 @@ export function validateFlowGraph(input: {
     for (let j = i + 1; j < writableIds.length; j++) {
       const aId = writableIds[i]!, bId = writableIds[j]!;
       if (ancestors.get(aId)?.has(bId) || ancestors.get(bId)?.has(aId)) continue;
+      if (input.parkedNodeIds?.has(aId) || input.parkedNodeIds?.has(bId)) continue;
       const nodeA = byId.get(aId)!, nodeB = byId.get(bId)!;
       const bothAfterPreview = afterPreview(aId) && afterPreview(bId);
       const overlaps = bothAfterPreview || globScopesMayOverlap(
@@ -238,12 +243,21 @@ export function validateGraphPatch(input: {
   patch: FlowGraphPatch;
   roles: ReadonlyMap<string, RoleSpec>;
   isGitRepo?: boolean;
+  parkedNodeIds?: ReadonlySet<string>;
 }): GraphValidationResult {
-  const { currentSpec, nodeStatuses, patch, roles, isGitRepo } = input;
+  const { currentSpec, nodeStatuses, patch, roles, isGitRepo, parkedNodeIds } = input;
   const nextNodes = currentSpec.nodes.map((n) => ({ ...n, dependsOn: [...n.dependsOn] }));
   const issues: GraphValidationIssue[] = [];
 
-  for (const skipId of patch.skipNodeIds ?? []) {
+  const skipSet = new Set(patch.skipNodeIds ?? []);
+  const skippedNodeIds = new Set<string>([
+    ...Object.entries(nodeStatuses).filter(([, s]) => s === "skipped").map(([k]) => k),
+    ...skipSet,
+  ]);
+  const rewiredIds = new Set<string>();
+  const addedGates = (patch.addNodes ?? []).filter((n) => n.kind === "gate");
+
+  for (const skipId of skipSet) {
     const st = nodeStatuses[skipId];
     if (!st) issues.push({ code: "missing_dep", nodeId: skipId, message: `Cannot skip unknown node "${skipId}".` });
     else if (st !== "pending" && st !== "ready") issues.push({ code: "invalid_node_config", nodeId: skipId, message: `Cannot skip node "${skipId}" in status "${st}".` });
@@ -252,14 +266,33 @@ export function validateGraphPatch(input: {
     const target = nextNodes.find((n) => n.id === rw.nodeId), st = nodeStatuses[rw.nodeId];
     if (!target) issues.push({ code: "missing_dep", nodeId: rw.nodeId, message: `Cannot rewire unknown node "${rw.nodeId}".` });
     else if (st && st !== "pending" && st !== "ready") issues.push({ code: "invalid_node_config", nodeId: rw.nodeId, message: `Cannot rewire node "${rw.nodeId}" in status "${st}".` });
-    else target.dependsOn = [...rw.dependsOn];
+    else { target.dependsOn = [...rw.dependsOn]; rewiredIds.add(rw.nodeId); }
   }
   for (const add of patch.addNodes ?? []) nextNodes.push({ ...add, dependsOn: [...add.dependsOn] });
 
-  const skippedNodeIds = new Set<string>([
-    ...Object.entries(nodeStatuses).filter(([, s]) => s === "skipped").map(([k]) => k),
-    ...(patch.skipNodeIds ?? []),
-  ]);
-  const base = validateFlowGraph({ spec: { ...currentSpec, nodes: nextNodes }, roles, isGitRepo, skippedNodeIds });
+  for (const skipId of skipSet) {
+    const orig = currentSpec.nodes.find((n) => n.id === skipId);
+    if (!orig) continue;
+    const activePreds = orig.dependsOn.filter((d) => !skippedNodeIds.has(d));
+    const activeDependents = nextNodes.filter((n) => !skippedNodeIds.has(n.id) && currentSpec.nodes.find((o) => o.id === n.id)?.dependsOn.includes(skipId));
+    if (orig.kind === "gate" && !orig.gate?.optional) {
+      const replGates = addedGates.filter((g) => activePreds.every((p) => g.dependsOn.includes(p)));
+      const allDepsRewired = activeDependents.every((d) => rewiredIds.has(d.id) && replGates.some((g) => d.dependsOn.includes(g.id)));
+      if (replGates.length === 0 || !allDepsRewired) {
+        issues.push({
+          code: "invalid_node_config", nodeId: skipId,
+          message: `Cannot skip required gate "${skipId}" without replacing it in the same patch and rewiring dependents (or mark gate.optional=true).`,
+        });
+      }
+      continue;
+    }
+    if (activePreds.length > 0) {
+      for (const depNode of activeDependents) {
+        if (!rewiredIds.has(depNode.id)) depNode.dependsOn = [...new Set(depNode.dependsOn.flatMap((d) => (d === skipId ? activePreds : [d])))];
+      }
+    }
+  }
+
+  const base = validateFlowGraph({ spec: { ...currentSpec, nodes: nextNodes }, roles, isGitRepo, skippedNodeIds, ...(parkedNodeIds ? { parkedNodeIds } : {}) });
   return issues.length > 0 ? { ...base, ok: false, issues: [...issues, ...base.issues] } : base;
 }

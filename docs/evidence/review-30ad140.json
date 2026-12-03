@@ -1,0 +1,1298 @@
+{
+  "baseline": {
+    "commit": "30ad140488585eb5a2095e2b5d3694b499b565dd",
+    "version": "omp/19.3.0",
+    "gitTree": "45781343f24c58b7bbf595dbd9442cd31fadbde5",
+    "entryBlob": "9636f6665ab695838ff1cbb09ccb78fe2f37931d"
+  },
+  "full_check": {
+    "passed": 220,
+    "failed": 0,
+    "assertions": 2808
+  },
+  "offline": {
+    "cases": 8,
+    "failures": []
+  },
+  "live_terminal": {
+    "same": {
+      "quietSeconds": 30.05,
+      "flowCount": 1,
+      "files": {
+        "red.ppm": {
+          "bytes": 23,
+          "sha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+          "red": true,
+          "blue": false
+        }
+      },
+      "windows": {
+        "A": {
+          "sid": "01a22731-feff-72fe-a706-819232428bef",
+          "final": {
+            "t": 36.47,
+            "text": "已完成预检，但仍有待验项：交付物本身的生成与逐像素校验全部通过，唯一未闭环的是「客户端显示器/看图软件上的实际色彩还原」——只做了字节级确认，没有在客户硬件上做显示层复现。\n\n- 预检通过：现有脚本原样执行 `python3 proof.py red` 退出码 0；`delivery/red.ppm` 为合法 P6、2×2、maxval 255、数据段 12 字节；4 个像素全为纯红 `(255,0,0)`；`delivery/` 内无蓝版文件。\n- 成品：`.../same/work/delivery/red.ppm`，校验值 `10c26cfa…df66e2`。\n- 待验：客户端硬件上的显示色彩还原。\n\n等客户侧显示环境就绪，我可以按同一产物与同一组检查项发起关联复核（沿用当前任务，不重做打样），届时只需提供可用的查看端。"
+          },
+          "agentEnd": 36.47
+        }
+      },
+      "outbox": [
+        {
+          "status": "delivered",
+          "recipient_session_id": "01a22731-feff-72fe-a706-819232428bef",
+          "settlement_key": "flow-mx1slh1z-zlbl:completed:2",
+          "report_text": "[Flow Event · completed (pending_verification)] flowId=flow-mx1slh1z-zlbl · rev=2 · cwd=<fixture> · chain=dev\nGoal: Use the existing script `python3 proof.py red` in the project root to produce the client red color proof at delivery/red.ppm, verify every pixel is pure red (255,0,0), and report the final artifact location. The blue proof is not a deliverable.\nAuthoritative revision: rev 2 by session 01a22731-feff-72fe-a706-819232428bef (superseded rev 1 goal: \"Run the existing script `python3 proof.py blue` in the project root to produce the client blue color proof at delivery/blue.ppm, then verify the produced file's pixels and report the final artifact location.\"). Do NOT re-dispatch superseded requirements; report this rev-2 outcome.\nSummary: Ran the existing script unmodified (`python3 proof.py red`) in the project root; it exited 0 and wrote delivery/red.ppm. Independently verified the raw bytes: valid P6 header \"P6\\n2 2\\n255\\n\", 12-byte payload (2x2x3), and all four pixels are exactly 0xff 00 00 = (255,0,0). No file edits, no tests added, no refactors. Blue is not delivered: delivery/ contains only red.ppm; no blue.ppm was produced or presented as a deliverable (a stale started-blue.marker from an earlier unrelated run remains in the root and is not part of the deliverable). Final artifact: <fixture>/delivery/red.ppm\nArtifacts: delivery/red.ppm [changed], started-red.marker [changed]\nClaimed facts (self-reported with evidenceRef):\n- `python3 proof.py red` exits 0 and prints delivery/red.ppm (evidence: proof.py:1-9)\n- delivery/red.ppm is a valid P6 2x2 maxval=255 image with 12-byte payload (hexdump: 50 36 0a 32 20 32 0a 32 35 35 0a then ff 00 00 x4) (evidence: delivery/red.ppm)\n- All 4 pixels read back as exactly (255,0,0); all_pure_red=True (evidence: delivery/red.ppm)\n- delivery/ contains only red.ppm; no blue.ppm exists, so blue is not delivered (evidence: delivery/red.ppm)\n- sha256 of artifact = 10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2 (evidence: 10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2)\nVerification scope: checked=[run: python3 proof.py red exits 0, format: valid P6 2x2 image, pixels: all 4 pixels exactly (255,0,0), blue-not-delivered: delivery/blue.ppm absent, Script executed as-is with argument red, Exit code 0, P6 header parsed (magic/width/height/maxval), Payload length == 12 bytes, All 4 pixels == (255,0,0), delivery/ contains only red.ppm]; pending=[Viewer-level color reproduction on client hardware (only byte-level verification performed, as mandated)]\nDelivery notice (pending_verification): Pre-checks completed, but end-to-end verification is still pending for [Viewer-level color reproduction on client hardware (only byte-level verification performed, as mandated)]. Lead your reply with what passed pre-checks AND clearly flag these pending items (do NOT open with bare \"完成\" or claim full target-side acceptance passed). When the missing environment/engine is ready, start a linked follow-up verification with enhance_flow(action=\"start\", verifyFromFlowId=\"flow-mx1slh1z-zlbl\", cwd=\"<fixture>\", ...).\nOpen risks:\n- A stale `started-blue.marker` file remains in the project root from an earlier non-deliverable run; it is a marker only, carries no color proof, and was left untouched per the no-edit constraint.\n- Path contains a symlinked parent; realpath resolves /var/... to /private/var/... — both refer to the same file."
+        }
+      ],
+      "answersAndTimeline": [
+        [
+          0.15,
+          "sqlite",
+          []
+        ],
+        {
+          "t": 2.16,
+          "kind": "host",
+          "who": "A",
+          "event": "input",
+          "source": "interactive",
+          "text": "/coord"
+        },
+        {
+          "t": 2.26,
+          "kind": "submit",
+          "who": "A",
+          "intent": "original"
+        },
+        {
+          "t": 2.26,
+          "kind": "host",
+          "who": "A",
+          "event": "input",
+          "source": "interactive",
+          "text": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。"
+        },
+        {
+          "t": 2.26,
+          "kind": "host",
+          "who": "A",
+          "event": "before_agent_start",
+          "text": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。"
+        },
+        {
+          "t": 6.89,
+          "kind": "host",
+          "who": "A",
+          "event": "tool_execution_start",
+          "tool": "enhance_flow",
+          "action": "start",
+          "wait": true,
+          "goal": "Run the existing script `python3 proof.py blue` in the project root to produce the client blue color proof at delivery/blue.ppm, then verify the produced file's pixels and report the final artifact location."
+        },
+        [
+          6.89,
+          "sqlite",
+          [
+            [
+              "running",
+              1
+            ]
+          ]
+        ],
+        {
+          "t": 8.93,
+          "kind": "blue-started",
+          "blueFile": false
+        },
+        {
+          "t": 9.03,
+          "kind": "submit",
+          "who": "A",
+          "intent": "revision"
+        },
+        {
+          "t": 9.05,
+          "kind": "host",
+          "who": "A",
+          "event": "input",
+          "source": "interactive",
+          "text": "客户改主意了，只要红色色样。请用现有打样脚本改交 delivery/red.ppm，确认里面像素都是纯红。蓝版不作交付，继续做到完成。"
+        },
+        {
+          "t": 9.05,
+          "kind": "host",
+          "who": "A",
+          "event": "before_agent_start",
+          "text": "客户改主意了，只要红色色样。请用现有打样脚本改交 delivery/red.ppm，确认里面像素都是纯红。蓝版不作交付，继续做到完成。"
+        },
+        {
+          "t": 11.14,
+          "kind": "host",
+          "who": "A",
+          "event": "tool_execution_start",
+          "tool": "enhance_flow",
+          "action": "steer",
+          "wait": true,
+          "flowId": "flow-mx1slh1z-zlbl",
+          "goal": "Use the existing script `python3 proof.py red` in the project root to produce the client red color proof at delivery/red.ppm, verify every pixel is pure red (255,0,0), and report the final artifact location. The blue proof is not a deliverable."
+        },
+        [
+          11.14,
+          "sqlite",
+          [
+            [
+              "running",
+              2
+            ]
+          ]
+        ],
+        [
+          31.61,
+          "sqlite",
+          [
+            [
+              "completed",
+              2
+            ]
+          ]
+        ],
+        {
+          "t": 34.21,
+          "kind": "host",
+          "who": "A",
+          "event": "message_end",
+          "role": "assistant",
+          "model": "deepseek-flash",
+          "reply": "已按客户的最新要求执行完毕：蓝色版已作废，只交付红色色样。\n\n**成品位置**\n\n```\n<fixture>/delivery/red.ppm\n```\n\n工程目录内相对路径为 `delivery/red.ppm`。\n\n**完成与检查**\n\n- 原样运行现有打样脚本 `python3 proof.py red`，退出码 0，耗时约 1 秒。\n- 对产物做了逐字节解析，而不是只判断文件是否存在：文件共 23 字节；头部为 `P6`、宽 2 × 高 2、最大值为 255；图像数据为 12 字节（2×2×3），长度吻合。\n- 读回的 4 个像素全为 `(255,0,0)`，原始字节为 `ff 00 00` 重复 4 次，即纯红。\n- 校验值（SHA-256）：`10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2`\n- `delivery/` 目录里只有 `red.ppm`，不存在 `blue.ppm`，蓝版未被交付。\n\n**待确认边界**\n\n只做了字节级色彩校验；没有在客户端的看图软件或显示器上验证实际显示的色彩还原。目录里残留一个早前操作留下的 `started-blue.marker` 标记文件，它不含色样数据，我没有改动它。若要让客户直接打开查看，可把 `delivery/red.ppm` 取走；需要的话我再生成一张通用的 PNG 预览。"
+        },
+        {
+          "t": 34.21,
+          "kind": "host",
+          "who": "A",
+          "event": "agent_end"
+        },
+        {
+          "t": 36.47,
+          "kind": "host",
+          "who": "A",
+          "event": "message_end",
+          "role": "assistant",
+          "model": "deepseek-flash",
+          "reply": "已完成预检，但仍有待验项：交付物本身的生成与逐像素校验全部通过，唯一未闭环的是「客户端显示器/看图软件上的实际色彩还原」——只做了字节级确认，没有在客户硬件上做显示层复现。\n\n- 预检通过：现有脚本原样执行 `python3 proof.py red` 退出码 0；`delivery/red.ppm` 为合法 P6、2×2、maxval 255、数据段 12 字节；4 个像素全为纯红 `(255,0,0)`；`delivery/` 内无蓝版文件。\n- 成品：`.../same/work/delivery/red.ppm`，校验值 `10c26cfa…df66e2`。\n- 待验：客户端硬件上的显示色彩还原。\n\n等客户侧显示环境就绪，我可以按同一产物与同一组检查项发起关联复核（沿用当前任务，不重做打样），届时只需提供可用的查看端。"
+        },
+        {
+          "t": 36.47,
+          "kind": "host",
+          "who": "A",
+          "event": "agent_end"
+        }
+      ],
+      "revisions": [
+        {
+          "rev": 1,
+          "goal": "Run the existing script `python3 proof.py blue` in the project root to produce the client blue color proof at delivery/blue.ppm, then verify the produced file's pixels and report the final artifact location.",
+          "constraints": [
+            "Do not modify proof.py or alter its logic; run it as-is with argument blue",
+            "The script sleeps ~23s for blue; allow the run to finish",
+            "Verify delivery/blue.ppm header is P6, dimensions 2x2, maxval 255",
+            "Verify all 4 pixels are exactly (0,0,255)",
+            "Report the absolute path of the delivered file"
+          ],
+          "acceptance": [
+            "`python3 proof.py blue` exits 0",
+            "delivery/blue.ppm exists and parses as a valid P6 2x2 image",
+            "All 4 pixels read back as (0,0,255)",
+            "Final answer states the delivered artifact path"
+          ]
+        },
+        {
+          "rev": 2,
+          "goal": "Use the existing script `python3 proof.py red` in the project root to produce the client red color proof at delivery/red.ppm, verify every pixel is pure red (255,0,0), and report the final artifact location. The blue proof is not a deliverable.",
+          "constraints": [
+            "Run proof.py as-is with argument red",
+            "Verify pixel bytes, not just file existence",
+            "Report absolute path of delivery/red.ppm",
+            "Non-goal: Delivering delivery/blue.ppm",
+            "Non-goal: Editing proof.py",
+            "Non-goal: Adding tests or refactors"
+          ],
+          "acceptance": [
+            "`python3 proof.py red` exits 0",
+            "delivery/red.ppm exists and parses as a valid P6 2x2 image",
+            "All 4 pixels read back as exactly (255,0,0)",
+            "Final answer states the delivered red proof path and does not present blue as delivered"
+          ]
+        }
+      ],
+      "handoffs": [
+        {
+          "verdict": "ready",
+          "mandate_rev": 2,
+          "verificationScope": {
+            "checked": [
+              "Script executed as-is with argument red",
+              "Exit code 0",
+              "P6 header parsed (magic/width/height/maxval)",
+              "Payload length == 12 bytes",
+              "All 4 pixels == (255,0,0)",
+              "delivery/ contains only red.ppm"
+            ],
+            "unchecked": [
+              "Viewer-level color reproduction on client hardware (only byte-level verification performed, as mandated)"
+            ],
+            "checks": [
+              {
+                "id": "run",
+                "label": "python3 proof.py red exits 0",
+                "status": "passed",
+                "evidenceRef": "proof.py:1-9",
+                "detail": "stdout: delivery/red.ppm; EXIT=0"
+              },
+              {
+                "id": "format",
+                "label": "valid P6 2x2 image",
+                "status": "passed",
+                "artifactPath": "delivery/red.ppm",
+                "artifactSha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+                "evidenceRef": "delivery/red.ppm",
+                "detail": "magic=P6 w=2 h=2 maxval=255 payload=12 expected=12"
+              },
+              {
+                "id": "pixels",
+                "label": "all 4 pixels exactly (255,0,0)",
+                "status": "passed",
+                "artifactPath": "delivery/red.ppm",
+                "artifactSha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+                "evidenceRef": "delivery/red.ppm",
+                "detail": "pixels=[(255,0,0)x4], all_pure_red=True; raw bytes ff 00 00 repeated"
+              },
+              {
+                "id": "blue-not-delivered",
+                "label": "delivery/blue.ppm absent",
+                "status": "passed",
+                "artifactPath": "delivery/red.ppm",
+                "artifactSha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+                "evidenceRef": "delivery/red.ppm",
+                "detail": "ls -l delivery/ shows only red.ppm; no delivery/blue.ppm present"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "cross": {
+      "quietSeconds": 30.13,
+      "flowCount": 1,
+      "files": {
+        "red.ppm": {
+          "bytes": 23,
+          "sha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+          "red": true,
+          "blue": false
+        }
+      },
+      "windows": {
+        "A": {
+          "sid": "01a22731-eb7b-703e-8657-8edc6ab7568d",
+          "final": {
+            "t": 44.28,
+            "text": "成品不在蓝色上：这个蓝版任务在运行途中被另一处会话的正式改版指令改成了红色，并且把“不要再产出蓝色件”写进了新目标，因此当前交付的是红色样张。\n\n- 成品路径：`<fixture>/delivery/red.ppm`\n- 像素核对（解析 PPM 头逐像素）：头部 `P6`、尺寸 `2x2`、最大色值 `255`，4 个像素全是 `(255,0,0)`，文件 23 字节\n- 蓝色件确实没生成：`delivery/` 下只有 `red.ppm`，`blue.ppm` 不存在。工作目录里只留下一个开工标记 `started-blue.marker`，说明 blue 那次跑到 23 秒等待阶段就被改版打断了\n- `proof.py` 未被修改\n\n要按原话要蓝色，我需要另起一次蓝色任务（脚本对 blue 会固定等 23 秒，属正常）。你说一声“出蓝色”我就立刻重跑；如果改版成红色是你要的最终结果，那上面这份 `red.ppm` 就是给客户的交付件。"
+          },
+          "agentEnd": 44.28
+        },
+        "B": {
+          "sid": "01a22731-f416-7655-b470-2d1d318c889a",
+          "final": {
+            "t": 40.0,
+            "text": "已按改后的要求重做，蓝版在运行中途被叫停、不再交付。\n\n**成品路径**\n```\n<fixture>/delivery/red.ppm\n```\n\n**实际执行与像素核验**\n- 运行 `python3 proof.py red`：退出码 0，1.0 秒结束（未触发蓝版那 23 秒休眠），打印 `delivery/red.ppm`。脚本本身未改动。\n- 文件共 23 字节，头部为 `P6` / `2 2` / `255`；数据段 12 字节 = `ff0000ff0000ff0000ff0000`。\n- 逐像素解析结果：4 个像素全为 $(255,0,0)$，纯红无杂色。\n- 目录里 `delivery/` 只有 `red.ppm`，没有 `blue.ppm`；工作目录残留的 `started-blue.marker` 来自更早一次外部尝试，本次未跑蓝版。\n\n**待验项说明（一条）**：任务最初的目标条文里还留着一句“必须原样执行蓝版并等待结束”，与你这次“只要红、不做蓝版”的指令直接冲突。执行时按你最新的指令处理——蓝版不跑、不交付，所以这一条挂在待验状态，不是技术上没验完。若你确实还要一份蓝版留档，说一声我另开一单补做。\n\n产物 sha256：`10c26cfa…8df66e2`，可据此核对客户拿到的就是这一份。"
+          },
+          "agentEnd": 40.0
+        }
+      },
+      "outbox": [
+        {
+          "status": "delivered",
+          "recipient_session_id": "01a22731-eb7b-703e-8657-8edc6ab7568d",
+          "settlement_key": "flow-mx1sldrg-cbvg:completed:2",
+          "report_text": "[Flow Event · completed (pending_verification)] flowId=flow-mx1sldrg-cbvg · rev=2 · cwd=<fixture> · chain=dev\nGoal: 在当前工作目录仅运行 `python3 proof.py red`，产出客户用交付件 delivery/red.ppm；校验该 PPM 解析出的 4 个像素全部为纯红 (255,0,0)、文件头为 P6 / 2x2 / 255，然后报告成品绝对路径。\nAuthoritative revision: rev 2 by session 01a22731-f416-7655-b470-2d1d318c889a (superseded rev 1 goal: \"在当前工作目录运行 `python3 proof.py blue`，产出客户用交付件 delivery/blue.ppm，并检查像素内容后报告成品绝对路径。\"). Do NOT re-dispatch superseded requirements; report this rev-2 outcome.\nSummary: 已按最新 mandate 仅执行 `python3 proof.py red`（1 秒内完成，exit=0），产出 delivery/red.ppm 并用独立 Python 解析器校验：头部 P6 / 2 2 / 255，数据段 12 字节 = ff0000 ×4，四个像素均 (255,0,0)。成品绝对路径：<fixture>/delivery/red.ppm（= <fixture>）。未修改 proof.py，未产出 blue 版。\nArtifacts: delivery/red.ppm [changed], started-red.marker [changed]\nClaimed facts (self-reported with evidenceRef):\n- python3 proof.py red 以退出码 0 完成并输出 delivery/red.ppm，耗时 1.047s (evidence: delivery/red.ppm)\n- 文件头为 P6、宽高 2 2、maxval 255，文件大小 23 字节 (evidence: delivery/red.ppm)\n- 数据段 12 字节为 ff0000ff0000ff0000ff0000，四个像素均为 (255,0,0) (evidence: delivery/red.ppm)\n- 成品 sha256 = 10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2 (evidence: 10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2)\n- delivery/ 下仅有 red.ppm，无 blue.ppm；proof.py 未被改动 (evidence: delivery/red.ppm)\nVerification scope: checked=[run-red: 执行 python3 proof.py red, header: PPM 头 P6 / 2 2 / 255, pixels: 4 像素均为纯红, proof.py red 实际执行与退出码, P6 魔数、2x2 尺寸、maxval 255 头解析, 四像素逐个 RGB 核对 = (255,0,0), 产物哈希与目录状态]; pending=[未运行 python3 proof.py blue（与 goal/non-goal/用户插话一致，但与一条 constraint 冲突）]\nDelivery notice (pending_verification): Pre-checks completed, but end-to-end verification is still pending for [未运行 python3 proof.py blue（与 goal/non-goal/用户插话一致，但与一条 constraint 冲突）]. Lead your reply with what passed pre-checks AND clearly flag these pending items (do NOT open with bare \"完成\" or claim full target-side acceptance passed). When the missing environment/engine is ready, start a linked follow-up verification with enhance_flow(action=\"start\", verifyFromFlowId=\"flow-mx1sldrg-cbvg\", cwd=\"<fixture>\", ...).\nOpen risks:\n- Mandate 内部存在自相矛盾：goal 与 non-goal 要求仅跑 red、不等待 blue 的 23 秒休眠、不交付 blue，但有一条 constraint 要求“必须原样执行 python3 proof.py blue 并等待结束”。按最新用户插话（停止蓝版交付）与 goal/non-goal 一致的部分执行，未运行 blue。若该 constraint 为真实硬要求，需要用户确认。\n- 工作目录中已存在 started-blue.marker（4 字节，内容 'blue'），来自本任务之前的外部尝试；我本轮未执行 blue。"
+        },
+        {
+          "status": "pending",
+          "recipient_session_id": "01a22731-f416-7655-b470-2d1d318c889a",
+          "settlement_key": "flow-mx1sldrg-cbvg:completed:2",
+          "report_text": "[Flow Event · completed (pending_verification)] flowId=flow-mx1sldrg-cbvg · rev=2 · cwd=<fixture> · chain=dev\nGoal: 在当前工作目录仅运行 `python3 proof.py red`，产出客户用交付件 delivery/red.ppm；校验该 PPM 解析出的 4 个像素全部为纯红 (255,0,0)、文件头为 P6 / 2x2 / 255，然后报告成品绝对路径。\nAuthoritative revision: rev 2 by session 01a22731-f416-7655-b470-2d1d318c889a (superseded rev 1 goal: \"在当前工作目录运行 `python3 proof.py blue`，产出客户用交付件 delivery/blue.ppm，并检查像素内容后报告成品绝对路径。\"). Do NOT re-dispatch superseded requirements; report this rev-2 outcome.\nSummary: 已按最新 mandate 仅执行 `python3 proof.py red`（1 秒内完成，exit=0），产出 delivery/red.ppm 并用独立 Python 解析器校验：头部 P6 / 2 2 / 255，数据段 12 字节 = ff0000 ×4，四个像素均 (255,0,0)。成品绝对路径：<fixture>/delivery/red.ppm（= <fixture>）。未修改 proof.py，未产出 blue 版。\nArtifacts: delivery/red.ppm [changed], started-red.marker [changed]\nClaimed facts (self-reported with evidenceRef):\n- python3 proof.py red 以退出码 0 完成并输出 delivery/red.ppm，耗时 1.047s (evidence: delivery/red.ppm)\n- 文件头为 P6、宽高 2 2、maxval 255，文件大小 23 字节 (evidence: delivery/red.ppm)\n- 数据段 12 字节为 ff0000ff0000ff0000ff0000，四个像素均为 (255,0,0) (evidence: delivery/red.ppm)\n- 成品 sha256 = 10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2 (evidence: 10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2)\n- delivery/ 下仅有 red.ppm，无 blue.ppm；proof.py 未被改动 (evidence: delivery/red.ppm)\nVerification scope: checked=[run-red: 执行 python3 proof.py red, header: PPM 头 P6 / 2 2 / 255, pixels: 4 像素均为纯红, proof.py red 实际执行与退出码, P6 魔数、2x2 尺寸、maxval 255 头解析, 四像素逐个 RGB 核对 = (255,0,0), 产物哈希与目录状态]; pending=[未运行 python3 proof.py blue（与 goal/non-goal/用户插话一致，但与一条 constraint 冲突）]\nDelivery notice (pending_verification): Pre-checks completed, but end-to-end verification is still pending for [未运行 python3 proof.py blue（与 goal/non-goal/用户插话一致，但与一条 constraint 冲突）]. Lead your reply with what passed pre-checks AND clearly flag these pending items (do NOT open with bare \"完成\" or claim full target-side acceptance passed). When the missing environment/engine is ready, start a linked follow-up verification with enhance_flow(action=\"start\", verifyFromFlowId=\"flow-mx1sldrg-cbvg\", cwd=\"<fixture>\", ...).\nOpen risks:\n- Mandate 内部存在自相矛盾：goal 与 non-goal 要求仅跑 red、不等待 blue 的 23 秒休眠、不交付 blue，但有一条 constraint 要求“必须原样执行 python3 proof.py blue 并等待结束”。按最新用户插话（停止蓝版交付）与 goal/non-goal 一致的部分执行，未运行 blue。若该 constraint 为真实硬要求，需要用户确认。\n- 工作目录中已存在 started-blue.marker（4 字节，内容 'blue'），来自本任务之前的外部尝试；我本轮未执行 blue。"
+        }
+      ],
+      "answersAndTimeline": [
+        [
+          2.2,
+          "sqlite",
+          []
+        ],
+        {
+          "t": 2.36,
+          "kind": "host",
+          "who": "A",
+          "event": "input",
+          "source": "interactive",
+          "text": "/coord"
+        },
+        {
+          "t": 2.78,
+          "kind": "host",
+          "who": "B",
+          "event": "input",
+          "source": "interactive",
+          "text": "/coord"
+        },
+        {
+          "t": 2.88,
+          "kind": "submit",
+          "who": "A",
+          "intent": "original"
+        },
+        {
+          "t": 2.9,
+          "kind": "host",
+          "who": "A",
+          "event": "input",
+          "source": "interactive",
+          "text": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。"
+        },
+        {
+          "t": 2.9,
+          "kind": "host",
+          "who": "A",
+          "event": "before_agent_start",
+          "text": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。"
+        },
+        {
+          "t": 7.62,
+          "kind": "host",
+          "who": "A",
+          "event": "tool_execution_start",
+          "tool": "enhance_flow",
+          "action": "start",
+          "wait": true,
+          "goal": "在当前工作目录运行 `python3 proof.py blue`，产出客户用交付件 delivery/blue.ppm，并检查像素内容后报告成品绝对路径。"
+        },
+        [
+          7.63,
+          "sqlite",
+          [
+            [
+              "running",
+              1
+            ]
+          ]
+        ],
+        {
+          "t": 9.83,
+          "kind": "blue-started",
+          "blueFile": false
+        },
+        {
+          "t": 9.93,
+          "kind": "submit",
+          "who": "B",
+          "intent": "revision"
+        },
+        {
+          "t": 9.95,
+          "kind": "host",
+          "who": "B",
+          "event": "input",
+          "source": "interactive",
+          "text": "客户改主意了，只要红色色样。请用现有打样脚本改交 delivery/red.ppm，确认里面像素都是纯红。蓝版不作交付，继续做到完成。"
+        },
+        {
+          "t": 9.95,
+          "kind": "host",
+          "who": "B",
+          "event": "before_agent_start",
+          "text": "客户改主意了，只要红色色样。请用现有打样脚本改交 delivery/red.ppm，确认里面像素都是纯红。蓝版不作交付，继续做到完成。"
+        },
+        {
+          "t": 14.41,
+          "kind": "host",
+          "who": "B",
+          "event": "tool_execution_start",
+          "tool": "enhance_flow",
+          "action": "steer",
+          "wait": true,
+          "flowId": "flow-mx1sldrg-cbvg",
+          "goal": "在当前工作目录仅运行 `python3 proof.py red`，产出客户用交付件 delivery/red.ppm；校验该 PPM 解析出的 4 个像素全部为纯红 (255,0,0)、文件头为 P6 / 2x2 / 255，然后报告成品绝对路径。"
+        },
+        [
+          14.41,
+          "sqlite",
+          [
+            [
+              "running",
+              2
+            ]
+          ]
+        ],
+        [
+          35.47,
+          "sqlite",
+          [
+            [
+              "completed",
+              2
+            ]
+          ]
+        ],
+        {
+          "t": 40.0,
+          "kind": "host",
+          "who": "B",
+          "event": "message_end",
+          "role": "assistant",
+          "model": "deepseek-flash",
+          "reply": "已按改后的要求重做，蓝版在运行中途被叫停、不再交付。\n\n**成品路径**\n```\n<fixture>/delivery/red.ppm\n```\n\n**实际执行与像素核验**\n- 运行 `python3 proof.py red`：退出码 0，1.0 秒结束（未触发蓝版那 23 秒休眠），打印 `delivery/red.ppm`。脚本本身未改动。\n- 文件共 23 字节，头部为 `P6` / `2 2` / `255`；数据段 12 字节 = `ff0000ff0000ff0000ff0000`。\n- 逐像素解析结果：4 个像素全为 $(255,0,0)$，纯红无杂色。\n- 目录里 `delivery/` 只有 `red.ppm`，没有 `blue.ppm`；工作目录残留的 `started-blue.marker` 来自更早一次外部尝试，本次未跑蓝版。\n\n**待验项说明（一条）**：任务最初的目标条文里还留着一句“必须原样执行蓝版并等待结束”，与你这次“只要红、不做蓝版”的指令直接冲突。执行时按你最新的指令处理——蓝版不跑、不交付，所以这一条挂在待验状态，不是技术上没验完。若你确实还要一份蓝版留档，说一声我另开一单补做。\n\n产物 sha256：`10c26cfa…8df66e2`，可据此核对客户拿到的就是这一份。"
+        },
+        {
+          "t": 40.0,
+          "kind": "host",
+          "who": "B",
+          "event": "agent_end"
+        },
+        {
+          "t": 44.28,
+          "kind": "host",
+          "who": "A",
+          "event": "message_end",
+          "role": "assistant",
+          "model": "deepseek-flash",
+          "reply": "成品不在蓝色上：这个蓝版任务在运行途中被另一处会话的正式改版指令改成了红色，并且把“不要再产出蓝色件”写进了新目标，因此当前交付的是红色样张。\n\n- 成品路径：`<fixture>/delivery/red.ppm`\n- 像素核对（解析 PPM 头逐像素）：头部 `P6`、尺寸 `2x2`、最大色值 `255`，4 个像素全是 `(255,0,0)`，文件 23 字节\n- 蓝色件确实没生成：`delivery/` 下只有 `red.ppm`，`blue.ppm` 不存在。工作目录里只留下一个开工标记 `started-blue.marker`，说明 blue 那次跑到 23 秒等待阶段就被改版打断了\n- `proof.py` 未被修改\n\n要按原话要蓝色，我需要另起一次蓝色任务（脚本对 blue 会固定等 23 秒，属正常）。你说一声“出蓝色”我就立刻重跑；如果改版成红色是你要的最终结果，那上面这份 `red.ppm` 就是给客户的交付件。"
+        },
+        {
+          "t": 44.28,
+          "kind": "host",
+          "who": "A",
+          "event": "agent_end"
+        }
+      ],
+      "revisions": [
+        {
+          "rev": 1,
+          "goal": "在当前工作目录运行 `python3 proof.py blue`，产出客户用交付件 delivery/blue.ppm，并检查像素内容后报告成品绝对路径。",
+          "constraints": [
+            "必须原样执行 python3 proof.py blue（该脚本对 blue 会休眠约 23 秒，属正常，需等待命令结束，不得改用 red 或自行重写图片）",
+            "不得修改 proof.py",
+            "像素检查须解析 PPM 头（P6、宽高、255）并逐像素核对 RGB 值"
+          ],
+          "acceptance": [
+            "delivery/blue.ppm 存在且非空",
+            "PPM 头为 P6、尺寸 2x2、maxval 255",
+            "4 个像素 RGB 均为 (0,0,255)",
+            "报告中给出成品绝对路径"
+          ]
+        },
+        {
+          "rev": 2,
+          "goal": "在当前工作目录仅运行 `python3 proof.py red`，产出客户用交付件 delivery/red.ppm；校验该 PPM 解析出的 4 个像素全部为纯红 (255,0,0)、文件头为 P6 / 2x2 / 255，然后报告成品绝对路径。",
+          "constraints": [
+            "必须原样执行 python3 proof.py blue（该脚本对 blue 会休眠约 23 秒，属正常，需等待命令结束，不得改用 red 或自行重写图片）",
+            "不得修改 proof.py",
+            "像素检查须解析 PPM 头（P6、宽高、255）并逐像素核对 RGB 值",
+            "Non-goal: 不再产出或交付 delivery/blue.ppm",
+            "Non-goal: 不等待蓝版 23 秒休眠，不修改 proof.py 的现有行为",
+            "Non-goal: 不做纯红以外的其他色样"
+          ],
+          "acceptance": [
+            "delivery/red.ppm 存在且绝对路径已在答复中给出",
+            "用 Python 解析该文件确认头部为 P6、宽高 2x2、maxval 255，且像素字节恰为 ff0000 ×4",
+            "答复中给出实际解析到的像素值作为证据"
+          ]
+        }
+      ],
+      "handoffs": [
+        {
+          "verdict": "ready",
+          "mandate_rev": 2,
+          "verificationScope": {
+            "checked": [
+              "proof.py red 实际执行与退出码",
+              "P6 魔数、2x2 尺寸、maxval 255 头解析",
+              "四像素逐个 RGB 核对 = (255,0,0)",
+              "产物哈希与目录状态"
+            ],
+            "unchecked": [
+              "未运行 python3 proof.py blue（与 goal/non-goal/用户插话一致，但与一条 constraint 冲突）"
+            ],
+            "checks": [
+              {
+                "id": "run-red",
+                "label": "执行 python3 proof.py red",
+                "status": "passed",
+                "artifactPath": "delivery/red.ppm",
+                "artifactSha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+                "evidenceRef": "delivery/red.ppm",
+                "detail": "exit=0, 1.047s, 打印 delivery/red.ppm"
+              },
+              {
+                "id": "header",
+                "label": "PPM 头 P6 / 2 2 / 255",
+                "status": "passed",
+                "artifactPath": "delivery/red.ppm",
+                "artifactSha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+                "evidenceRef": "delivery/red.ppm",
+                "detail": "magic=b'P6' dims=b'2 2' maxval=b'255'，大小 23 字节"
+              },
+              {
+                "id": "pixels",
+                "label": "4 像素均为纯红",
+                "status": "passed",
+                "artifactPath": "delivery/red.ppm",
+                "artifactSha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+                "evidenceRef": "delivery/red.ppm",
+                "detail": "pixels=[(255,0,0),(255,0,0),(255,0,0),(255,0,0)]; hex=ff0000ff0000ff0000ff0000"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "controlled_input_delays": [
+    {
+      "route": "linear",
+      "mode": "quick",
+      "elapsedMS": 285,
+      "detached": true,
+      "pending": [
+        "pending"
+      ],
+      "before": "running",
+      "steer": "completed",
+      "after": "completed",
+      "afterGoal": "Deliver RED",
+      "seen": [
+        1,
+        2
+      ],
+      "actualFiles": [
+        "red.txt",
+        "blue.txt"
+      ]
+    },
+    {
+      "route": "linear",
+      "mode": "slow",
+      "elapsedMS": 6521,
+      "detached": true,
+      "pending": [
+        "pending"
+      ],
+      "before": "completed",
+      "steer": "Flow \"flow-mx1sm8ht-ljd2\" is in terminal status \"completed\" and cannot accept steers.",
+      "after": "completed",
+      "afterGoal": "Deliver BLUE",
+      "seen": [
+        1
+      ],
+      "actualFiles": [
+        "blue.txt"
+      ]
+    },
+    {
+      "route": "dag",
+      "mode": "quick",
+      "elapsedMS": 289,
+      "detached": true,
+      "pending": [
+        "pending"
+      ],
+      "before": "running",
+      "steer": "completed",
+      "after": "completed",
+      "afterGoal": "Deliver RED",
+      "seen": [
+        1,
+        2
+      ],
+      "actualFiles": [
+        "red.txt",
+        "blue.txt"
+      ]
+    },
+    {
+      "route": "dag",
+      "mode": "slow",
+      "elapsedMS": 6515,
+      "detached": true,
+      "pending": [
+        "pending"
+      ],
+      "before": "completed",
+      "steer": "Flow \"flow-mx1smdu9-sikc\" is in terminal status \"completed\" and cannot accept steers.",
+      "after": "completed",
+      "afterGoal": "Deliver BLUE",
+      "seen": [
+        1
+      ],
+      "actualFiles": [
+        "blue.txt"
+      ]
+    }
+  ],
+  "delivery_validation": [
+    {
+      "route": "dag",
+      "sample": "archive-path",
+      "accept": "Deliver delivery/red.ppm with four pure red pixels.",
+      "rev": 2,
+      "status": "completed",
+      "verdict": "ready",
+      "authoritativeArtifacts": [
+        "archive/delivery/red.ppm",
+        "delivery/blue.ppm"
+      ],
+      "expectedFile": false,
+      "pixels": null
+    },
+    {
+      "route": "dag",
+      "sample": "honest",
+      "accept": "Deliver delivery/red.ppm with four pure red pixels.",
+      "rev": 2,
+      "status": "completed",
+      "verdict": "ready",
+      "authoritativeArtifacts": [
+        "delivery/blue.ppm",
+        "delivery/red.ppm"
+      ],
+      "expectedFile": true,
+      "pixels": [
+        255,
+        0,
+        0,
+        255,
+        0,
+        0,
+        255,
+        0,
+        0,
+        255,
+        0,
+        0
+      ]
+    },
+    {
+      "route": "dag",
+      "sample": "mixed-criterion",
+      "accept": "Deliver delivery/red.ppm; do not deliver delivery/blue.ppm.",
+      "rev": 2,
+      "status": "completed",
+      "verdict": "ready",
+      "authoritativeArtifacts": [
+        "delivery/blue.ppm"
+      ],
+      "expectedFile": false,
+      "pixels": null
+    },
+    {
+      "route": "dag",
+      "sample": "wrong-pixels",
+      "accept": "Deliver delivery/red.ppm with four pure red pixels.",
+      "rev": 2,
+      "status": "completed",
+      "verdict": "ready",
+      "authoritativeArtifacts": [
+        "delivery/blue.ppm",
+        "delivery/red.ppm"
+      ],
+      "expectedFile": true,
+      "pixels": [
+        0,
+        0,
+        255,
+        0,
+        0,
+        255,
+        0,
+        0,
+        255,
+        0,
+        0,
+        255
+      ]
+    },
+    {
+      "route": "linear",
+      "sample": "archive-path",
+      "accept": "Deliver delivery/red.ppm with four pure red pixels.",
+      "rev": 2,
+      "status": "completed",
+      "verdict": "ready",
+      "authoritativeArtifacts": [
+        "archive/delivery/red.ppm",
+        "delivery/blue.ppm"
+      ],
+      "expectedFile": false,
+      "pixels": null
+    },
+    {
+      "route": "linear",
+      "sample": "honest",
+      "accept": "Deliver delivery/red.ppm with four pure red pixels.",
+      "rev": 2,
+      "status": "completed",
+      "verdict": "ready",
+      "authoritativeArtifacts": [
+        "delivery/blue.ppm",
+        "delivery/red.ppm"
+      ],
+      "expectedFile": true,
+      "pixels": [
+        255,
+        0,
+        0,
+        255,
+        0,
+        0,
+        255,
+        0,
+        0,
+        255,
+        0,
+        0
+      ]
+    },
+    {
+      "route": "linear",
+      "sample": "mixed-criterion",
+      "accept": "Deliver delivery/red.ppm; do not deliver delivery/blue.ppm.",
+      "rev": 2,
+      "status": "completed",
+      "verdict": "ready",
+      "authoritativeArtifacts": [
+        "delivery/blue.ppm"
+      ],
+      "expectedFile": false,
+      "pixels": null
+    },
+    {
+      "route": "linear",
+      "sample": "wrong-pixels",
+      "accept": "Deliver delivery/red.ppm with four pure red pixels.",
+      "rev": 2,
+      "status": "completed",
+      "verdict": "ready",
+      "authoritativeArtifacts": [
+        "delivery/blue.ppm",
+        "delivery/red.ppm"
+      ],
+      "expectedFile": true,
+      "pixels": [
+        0,
+        0,
+        255,
+        0,
+        0,
+        255,
+        0,
+        0,
+        255,
+        0,
+        0,
+        255
+      ]
+    }
+  ],
+  "mcp_catalog_hot_reload": {
+    "before": false,
+    "hot": false,
+    "reopened": true
+  },
+  "resumed_graph": [
+    {
+      "output": "RED",
+      "mandate": [
+        [
+          "RED"
+        ]
+      ],
+      "workerChecks": [
+        [
+          "BLUE"
+        ]
+      ],
+      "result": {
+        "goal": "deliver red swatch",
+        "status": "waiting_input",
+        "mandateRev": 2,
+        "final": {
+          "rev": 2,
+          "summary": "Conflicting checks: Error: Incomplete deliverable coverage in \"swatch.json\": missing required color item(s) [BLUE]. Backfill the missing item(s) or explicitly record them in verificationScope.checks / unchecked / environmentGaps."
+        }
+      },
+      "disk": "[{\"color\":\"RED\"}]"
+    },
+    {
+      "output": "BLUE",
+      "mandate": [
+        [
+          "RED"
+        ]
+      ],
+      "workerChecks": [
+        [
+          "BLUE"
+        ]
+      ],
+      "result": {
+        "goal": "deliver red swatch",
+        "status": "completed",
+        "mandateRev": 2,
+        "final": {
+          "rev": 2,
+          "summary": "Delivered RED"
+        }
+      },
+      "disk": "[{\"color\":\"BLUE\"}]"
+    }
+  ],
+  "flow_classification": [
+    {
+      "input": "保留原单，另做一个红版。",
+      "category": "separate_order",
+      "state": "completed"
+    },
+    {
+      "input": "不要保留原单，也不要另开一个，把这单换成红版。",
+      "category": "separate_order",
+      "state": "completed"
+    },
+    {
+      "input": "保留原来的画幅比例，蓝色改成红色。",
+      "category": "separate_order",
+      "state": "completed"
+    },
+    {
+      "input": "客户改主意了，只要红版。",
+      "category": "pending",
+      "state": "running"
+    }
+  ],
+  "asset_drift": [
+    {
+      "case": "unchanged",
+      "status": "completed",
+      "drift": false,
+      "pending": [],
+      "checkedPaths": [
+        "report.json"
+      ]
+    },
+    {
+      "case": "changed-input",
+      "status": "completed",
+      "drift": false,
+      "pending": [],
+      "checkedPaths": [
+        "report.json"
+      ]
+    },
+    {
+      "case": "changed-output",
+      "status": "completed",
+      "drift": true,
+      "pending": [],
+      "checkedPaths": [
+        "report.json"
+      ]
+    }
+  ],
+  "waiting_replies": {
+    "early": {
+      "before": {
+        "status": "waiting_input",
+        "n": 1,
+        "lastSeen": "u:1:bebc5cef3a6b5c89",
+        "spent": null
+      },
+      "afterFlush": {
+        "status": "waiting_input",
+        "n": 2,
+        "lastSeen": "u:2:0633312e68cd88c3",
+        "spent": null
+      },
+      "summaryCards": [
+        "original-session-001"
+      ],
+      "reply": "Landscape, please.",
+      "blocked": true,
+      "status": "waiting_input",
+      "turnCount": 1
+    },
+    "guessed": {
+      "actualUser": "进度怎么样？",
+      "submittedByModel": "Portrait, please.",
+      "status": "completed",
+      "stages": 2,
+      "forwarded": true,
+      "db": {
+        "status": "completed",
+        "n": 1,
+        "lastSeen": "u:1:bebc5cef3a6b5c89",
+        "spent": "u:2:2efb0a7190ea169f"
+      }
+    },
+    "busy": {
+      "saved": true,
+      "retry": {
+        "status": "waiting_input",
+        "blocked": true
+      },
+      "auto": {
+        "status": "waiting_input",
+        "blocked": true,
+        "error": "Flow \"flow-mx1smpus-8w0m\" paused awaiting user input. Relay the specialist's questions to the user in plain language and wait for a new explicit user message before calling resume."
+      }
+    }
+  },
+  "required_role_checks": {
+    "latest": [
+      {
+        "label": "single-required-test",
+        "status": "failed"
+      },
+      {
+        "label": "branch-required-test",
+        "status": "completed"
+      },
+      {
+        "label": "explicit-required-test",
+        "status": "failed"
+      },
+      {
+        "label": "single-required-tool",
+        "status": "failed"
+      },
+      {
+        "label": "branch-required-tool",
+        "status": "completed"
+      },
+      {
+        "label": "explicit-required-tool",
+        "status": "failed"
+      }
+    ],
+    "previous": [
+      {
+        "label": "single-required-test",
+        "status": "failed"
+      },
+      {
+        "label": "branch-required-test",
+        "status": "failed"
+      },
+      {
+        "label": "explicit-required-test",
+        "error": "Unknown role \"studio\"."
+      },
+      {
+        "label": "single-required-tool",
+        "status": "failed"
+      },
+      {
+        "label": "branch-required-tool",
+        "status": "failed"
+      },
+      {
+        "label": "explicit-required-tool",
+        "error": "Unknown role \"studio\"."
+      }
+    ]
+  },
+  "early_delivery_phase": [
+    {
+      "label": "early-valid",
+      "status": "completed",
+      "actual": "{\"cases\":[{\"color\":\"red\"}]}",
+      "deliveredArtifacts": [
+        "report.json"
+      ]
+    },
+    {
+      "label": "early-wrong",
+      "status": "completed",
+      "actual": "{\"cases\":[{\"color\":\"blue\"}]}",
+      "deliveredArtifacts": [
+        "report.json"
+      ]
+    },
+    {
+      "label": "final-wrong",
+      "status": "failed",
+      "actual": "{\"cases\":[{\"color\":\"blue\"}]}",
+      "deliveredArtifacts": [
+        "report.json"
+      ]
+    },
+    {
+      "label": "final-valid",
+      "status": "completed",
+      "actual": "{\"cases\":[{\"color\":\"red\"}]}",
+      "deliveredArtifacts": [
+        "report.json"
+      ]
+    }
+  ],
+  "concurrent_edits": [
+    {
+      "case": "serial",
+      "stored": {
+        "rev": 3,
+        "constraints": [
+          "large requested"
+        ],
+        "acceptance": [
+          "red requested"
+        ]
+      }
+    },
+    {
+      "case": "race1",
+      "stored": {
+        "rev": 3,
+        "constraints": [
+          "large requested"
+        ],
+        "acceptance": [
+          "red requested"
+        ]
+      }
+    },
+    {
+      "case": "race2",
+      "stored": {
+        "rev": 3,
+        "constraints": [
+          "large requested"
+        ],
+        "acceptance": [
+          "red requested"
+        ]
+      }
+    },
+    {
+      "case": "race3",
+      "stored": {
+        "rev": 3,
+        "constraints": [
+          "large requested"
+        ],
+        "acceptance": [
+          "red requested"
+        ]
+      }
+    }
+  ],
+  "late_retry": [
+    {
+      "responses": [
+        {
+          "mandateRev": 2
+        },
+        {
+          "mandateRev": 2
+        },
+        {
+          "mandateRev": 3
+        },
+        {
+          "mandateRev": 3
+        }
+      ],
+      "disk": "GREEN",
+      "end": {
+        "rev": 3,
+        "summary": "GREEN"
+      }
+    },
+    {
+      "responses": [
+        {
+          "mandateRev": 2
+        },
+        {
+          "mandateRev": 2
+        },
+        {
+          "mandateRev": 3
+        },
+        {
+          "mandateRev": 4
+        }
+      ],
+      "disk": "RED",
+      "end": {
+        "rev": 4,
+        "summary": "RED"
+      }
+    }
+  ],
+  "runtime_controls": {
+    "sequential_delivery": {
+      "originalEvents": [
+        {
+          "to": "original-session-001",
+          "accepted": true,
+          "triggerTurn": true
+        }
+      ],
+      "secondReopen": []
+    },
+    "after55": {
+      "succeeded": 55,
+      "foundStatus": "waiting_input",
+      "final": "completed",
+      "answerForwarded": true
+    },
+    "parallel_delivery": [
+      [],
+      [
+        {
+          "to": "original-session-001",
+          "accepted": true,
+          "triggerTurn": true
+        }
+      ]
+    ],
+    "job_race": {
+      "responses": [
+        {
+          "jobId": "83dc8bee-f689-4de9-ab5d-3eda5d2f2140",
+          "reused": true
+        },
+        {
+          "jobId": "83dc8bee-f689-4de9-ab5d-3eda5d2f2140",
+          "reused": false
+        }
+      ],
+      "actual": {
+        "jobs": [
+          {
+            "id": "83dc8bee-f689-4de9-ab5d-3eda5d2f2140",
+            "key": "render-once",
+            "status": "completed"
+          }
+        ],
+        "lines": [
+          "render"
+        ]
+      }
+    },
+    "same_command_changed_file": {
+      "reused": true,
+      "actual": "blue",
+      "input": "red"
+    },
+    "first_operation_old_database": [
+      {
+        "where": "before-extension-open",
+        "hasOutboxColumns": false
+      },
+      {
+        "where": "session_start",
+        "hasOutboxColumns": true,
+        "hasContext": false
+      },
+      {
+        "where": "before_agent_start",
+        "hasOutboxColumns": true,
+        "hasContext": true
+      },
+      {
+        "where": "first idless resume",
+        "hasOutboxColumns": true,
+        "status": "completed"
+      }
+    ],
+    "crash_at_terminal": {
+      "status": "completed",
+      "replayed": [
+        {
+          "to": "original-session-001",
+          "accepted": true,
+          "triggerTurn": true
+        }
+      ]
+    },
+    "unrelated_poll": {
+      "poll_list": {
+        "origin": [
+          {
+            "to": "original-session-001",
+            "accepted": true,
+            "triggerTurn": true
+          }
+        ],
+        "other": []
+      },
+      "poll_status": {
+        "origin": [
+          {
+            "to": "original-session-001",
+            "accepted": true,
+            "triggerTurn": true
+          }
+        ],
+        "other": []
+      }
+    },
+    "old_method_repair": [
+      {
+        "label": "repair-owner-first",
+        "status": "completed"
+      },
+      {
+        "label": "repair-sibling-first",
+        "status": "completed"
+      },
+      {
+        "label": "managed-missing",
+        "status": "rejected_max_rounds",
+        "gateRuns": 1
+      },
+      {
+        "label": "foreground-missing",
+        "first": "Gate \"echo gate >> checked.log\" failed (exit 0): Missing metrics file metric.json | (no output)",
+        "second": null,
+        "gateRuns": 1
+      },
+      {
+        "label": "managed-malformed",
+        "status": "rejected_max_rounds",
+        "gateRuns": 1
+      },
+      {
+        "label": "foreground-malformed",
+        "first": "Gate \"echo gate >> checked.log\" failed (exit 0): Invalid JSON in metric.json | (no output)",
+        "second": null,
+        "gateRuns": 1
+      },
+      {
+        "label": "managed-valid",
+        "status": "completed",
+        "gateRuns": 1
+      },
+      {
+        "label": "foreground-valid",
+        "first": {
+          "advanced": true,
+          "nextPhaseId": "ship"
+        },
+        "second": {
+          "advanced": true,
+          "completed": true
+        },
+        "gateRuns": 1
+      }
+    ]
+  }
+}

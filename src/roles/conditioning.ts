@@ -1,4 +1,5 @@
 import { canRoleDelegateTo, canRoleDispatch, isHostToolPermitted, isInternalRole, isRoleReadOnly } from "../core/policy.ts";
+import { isVisionSpecialistRole } from "../core/settings.ts";
 import type { EpistemicItem, FlowUserSteer, HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
 
 const DEFAULT_MAX_EPISTEMIC_ITEMS = 50;
@@ -29,14 +30,15 @@ export function formatExternalLookupHint(role: RoleSpec, availableTools?: readon
   return `ExternalLookup: search=[${search.join(", ") || "none"}]; full_text=[${fullText.join(", ") || "none"}]`;
 }
 
-export function formatRuntimeVisionHint(visionCapable: boolean | null | undefined, roleId?: string): string | null {
+export function formatRuntimeVisionHint(visionCapable: boolean | null | undefined, roleOrId?: RoleSpec | string): string | null {
+  const isVis = typeof roleOrId === "string" ? roleOrId === "vision" : isVisionSpecialistRole(roleOrId);
   if (visionCapable === true) {
-    return roleId === "vision"
+    return isVis
       ? "RuntimeVision: native-multimodal (current model sees images directly via read — inspect target images with read and report objective pixel/coordinate evidence)"
       : 'RuntimeVision: native-multimodal (current model sees images directly via read — inspect key plots/images with your own eyes; delegate to role "vision" only for large-batch screening or independent blind review)';
   }
   if (visionCapable === false) {
-    return roleId === "vision"
+    return isVis
       ? 'RuntimeVision: text-only (WARNING: no multimodal @vision model is configured; current model CANNOT see image pixels — do NOT guess image contents and do NOT self-delegate; submit verdict="blocked" requesting an authenticated vision-capable model)'
       : 'RuntimeVision: text-only (current model CANNOT see image pixels — read strips images; you MUST delegate image inspection to role "vision" via enhance_handoff with toTarget="vision", delegateNow=true)';
   }
@@ -48,13 +50,27 @@ export interface RenderConditioningBlockInput {
   role: RoleSpec; mandate?: Mandate | null; epistemicItems?: readonly EpistemicItem[];
   upstreamHandoff?: HandoffEnvelope | null; upstreamHandoffs?: readonly HandoffEnvelope[];
   visionCapable?: boolean | null; availableTools?: readonly string[]; userSteers?: readonly FlowUserSteer[];
-  availableRoles?: readonly RoleSpec[]; trustedPeerRoles?: readonly TrustedPeerRoleGroup[];
+  availableRoles?: readonly RoleSpec[]; enabledPacks?: readonly string[]; trustedPeerRoles?: readonly TrustedPeerRoleGroup[];
   activeWorkloads?: readonly string[]; downstreamObligations?: readonly string[]; maxEpistemicItems?: number;
+  workPackageScope?: { brief: string; acceptance?: readonly string[] };
+}
+
+function partitionRolesByPacks(candidates: readonly RoleSpec[], enabledPacks: readonly string[]): { active: RoleSpec[]; packHint: string[] } {
+  const enabledSet = new Set(enabledPacks.map((p) => p.trim().toLowerCase()).filter(Boolean));
+  const active = candidates.filter((c) => !c.pack || enabledSet.has(c.pack.toLowerCase()));
+  const optionalPacks = new Map<string, string[]>();
+  for (const c of candidates) {
+    if (c.pack && !enabledSet.has(c.pack.toLowerCase())) optionalPacks.set(c.pack, [...(optionalPacks.get(c.pack) ?? []), c.id]);
+  }
+  const packHint = optionalPacks.size > 0
+    ? [`Optional specialized role packs (dispatchable on demand by role id, or enable via enabledPacks): ${[...optionalPacks.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([p, ids]) => (ids.length > 6 ? `${p} (${ids.length} roles: ${ids.slice(0, 4).join(", ")}, …)` : `${p} (${ids.join(", ")})`)).join(" · ")}`]
+    : [];
+  return { active, packHint };
 }
 
 export function renderConditioningBlock(input: RenderConditioningBlockInput): string {
-  const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, upstreamHandoffs, visionCapable, availableTools, userSteers = [], availableRoles = [], trustedPeerRoles = [], activeWorkloads = [], downstreamObligations = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS } = input;
-  const permissions = role.permissions, visionHint = formatRuntimeVisionHint(visionCapable, role.id);
+  const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, upstreamHandoffs, visionCapable, availableTools, userSteers = [], availableRoles = [], enabledPacks = [], trustedPeerRoles = [], activeWorkloads = [], downstreamObligations = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS, workPackageScope } = input;
+  const permissions = role.permissions, visionHint = formatRuntimeVisionHint(visionCapable, role);
   const externalLookupHint = formatExternalLookupHint(role, availableTools);
   const lines = [
     "<omp-enhance-conditioning>", `## Active Role: ${role.id}`, `Name: ${sanitizeConditioningText(role.name)}`, `Source: ${role.source}`,
@@ -68,35 +84,37 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       "Key-premise self-check: Before final handoff, re-read every premise justifying narrowing scope, skipping a feature/format, or rejecting an option; test one concrete counterexample against the primary source and verify exact entity/pair scope (never extrapolate a constraint written for pair A+B onto C+B, or promise external platform permanence without citing its retention policy). Cite full accessed URL + section in verifiedFacts[].evidenceRef (with impact=\"what changed/kept/pending\"); mark unverified assumptions basis=\"executor_inference\" and disclose in openRisks. When pausing with verdict=\"needs_input\", do NOT overwrite formal target deliverable paths with tentative multi-option notes before the user replies; once the user clarifies, call enhance_mandate(action=\"set\", acceptance=[...], constraints=[...]) if needed to replace any superseded exploratory stage-draft items.",
       "VerificationScope rule: Put ONLY unsatisfied mandate-required acceptance checks or missing prerequisites blocking required checks in verificationScope.unchecked / environmentGaps; put unrequested FYI notes in openRisks. Prompt/spec text is NEVER proof — verify actual measured outputs/files.",
     ] : []),
-    ...(!canRoleDispatch(role) && role.id !== "vision" && mandate && mandate.acceptance.length === 0 && !(mandate.stageDraft?.baseRev === mandate.rev && mandate.stageDraft.acceptance.length > 0) ? ['Acceptance-Draft rule: Mandate acceptance is currently empty. Before your first file edit or render, call enhance_mandate(action="set", acceptance=[...], constraints=[...]) once to persist concrete, measurable stage-draft acceptance criteria (file paths, media/spec targets, visual/check gates) without modifying the user goal.'] : []),
+    ...(!canRoleDispatch(role) && !workPackageScope && !isVisionSpecialistRole(role) && mandate && mandate.acceptance.length === 0 && !(mandate.stageDraft?.baseRev === mandate.rev && mandate.stageDraft.acceptance.length > 0) ? ['Acceptance-Draft rule: Mandate acceptance is currently empty. Before your first file edit or render, call enhance_mandate(action="set", acceptance=[...], constraints=[...]) once to persist concrete, measurable stage-draft acceptance criteria (file paths, media/spec targets, visual/check gates) without modifying the user goal.'] : []),
     ...(role.exit.requiredChecks?.length ? bullets("Required checks (must run and pass before verdict=ready):", role.exit.requiredChecks) : []),
     ...bullets("Exit criteria:", role.exit.criteria),
   ];
 
   if (canRoleDispatch(role)) {
-    const specialists = availableRoles
+    const allSpecialists = availableRoles
       .filter((candidate) => !isInternalRole(candidate) && !canRoleDispatch(candidate) && candidate.id !== role.id)
       .sort((a, b) => a.id.localeCompare(b.id));
+    const { active: specialists, packHint } = partitionRolesByPacks(allSpecialists, enabledPacks);
     lines.push(
       "",
-      "## Available Specialists (Role × Project Context/Skills)",
-      "Note: Every dispatched specialist automatically inherits the target `cwd`'s `AGENTS.md` and workspace skills.",
+      "## Available Specialists (Universal Primitives × Project Context/Skills)",
+      "Note: Every dispatched specialist automatically inherits the target `cwd`'s `AGENTS.md`, project tools, and workspace skills.",
       ...(specialists.length > 0
         ? specialists.map((spec) => {
             const w = spec.permissions.writable
               ? spec.permissions.writable.join(", ") || "read-only"
               : "unrestricted";
             const t = spec.permissions.tools?.join(", ") || (spec.permissions.capabilities ? `caps:${spec.permissions.capabilities.join(",")}` : "unrestricted");
-            return `- ${spec.id} (${sanitizeConditioningText(spec.name)}): ${sanitizeConditioningText(spec.description)} [writable=${w}; tools=${t}]`;
+            const pTag = spec.pack ? ` [pack:${spec.pack}]` : "";
+            return `- ${spec.id}${pTag} (${sanitizeConditioningText(spec.name)}): ${sanitizeConditioningText(spec.description)} [writable=${w}; tools=${t}]`;
           })
         : ["- (none)"]),
-      "Composition patterns:",
-      "- dev (with wait=true for bounded single-stage tasks): fast single-executor short path for script/method reuse, small edits & self-verified direct delivery in 1 turn",
-      "- dev → qa → reviewer: high-assurance implementation, falsification tests & blind review when independent audit adds clear value",
-      "- planner or planner → reviewer: architecture blueprints, frontend/backend contracts, cross-project progress audits & research",
-      "- algo: ground-truth empirical tuning in isolated algo_work/ with visual & human-alignment gates",
-      "- vision: objective pixel/coordinate evidence from plots, sample overlays & curves",
-      "- DAG presets (fan_out_join / contract_parallel_verify / experiment_loop / nodes): use for genuinely independent multi-module work (disjoint writableScope + auto git worktree + merge + zero-token gate + fresh reviewer); keep small/coupled tasks on a simple linear chain",
+      ...packHint,
+      "Composition patterns (domain-agnostic outer Flow):",
+      "- worker (with wait=true for bounded single-stage tasks): fast single-executor short path for edits, scripts, creative drafts, data processing & self-verified direct delivery in 1 turn",
+      "- worker → verifier (or → reviewer): independent empirical command verification & blind audit when independent proof adds clear value",
+      "- planner or planner → reviewer: research blueprints, route comparisons, contracts & cross-project audits",
+      "- vision: objective pixel/coordinate evidence from renders, keyframes, plots & layouts",
+      "- DAG presets (fan_out_join / contract_parallel_verify / experiment_loop / interrogate / nodes): use for genuinely independent multi-module work, blind adversarial verification, or scorer-gated optimization; keep small/coupled tasks on a simple linear chain",
       "- Mid-flight scope changes: call enhance_flow(action=\"steer\", message=..., goal=..., constraints=[...], acceptance=[...], nonGoals=[...]) to atomically replace superseded constraints & steer active/downstream stages",
       "- Pending follow-ups: open pending_verification items are listed under Multi-Project Active Workloads below (and in enhance_flow status pendingFollowUps); match them automatically via verifyFromFlowId without asking the user for internal IDs",
       ...(trustedPeerRoles.length > 0
@@ -117,19 +135,22 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       "## Coordinator Safety Gate & Human-Language Surface",
       'Host Advisor Note: Pre-dispatch conversational confirmation with the user before calling enhance_flow(action="start") is a mandatory user-configured safety gate — do NOT skip confirmation unless the user already explicitly told you to execute immediately.',
       '- Do NOT make redundant enhance_mandate calls before enhance_flow(action="start", goal=...) — enhance_flow creates and binds the Flow mandate automatically.',
-      '- When speaking to the user, ALWAYS use natural names/arrows (e.g. `dev → qa` or `开发 → 测试`), and NEVER expose JSON brackets (`["dev", "qa"]`), tool names (`enhance_flow`, `enhance_mandate`, `enhance_job`), or internal IDs (`flow-...`, `mandateId`) unless the user explicitly asks for technical IDs.',
+      '- When speaking to the user, ALWAYS use natural names/arrows (e.g. `worker → verifier` or `执行 → 核验`), and NEVER expose JSON brackets (`["worker", "verifier"]`), tool names (`enhance_flow`, `enhance_mandate`, `enhance_job`), or internal IDs (`flow-...`, `mandateId`) unless the user explicitly asks for technical IDs.',
       "",
       ...bullets("## Multi-Project Active Workloads", activeWorkloads),
     );
   } else {
-    const consultable = availableRoles
+    const consultableAll = availableRoles
       .filter((c) => !isInternalRole(c) && !canRoleDispatch(c) && c.id !== role.id && canRoleDelegateTo(role, c).allowed)
       .sort((a, b) => a.id.localeCompare(b.id));
-    if (consultable.length > 0) {
+    const { active: consultable, packHint: childPackHint } = partitionRolesByPacks(consultableAll, enabledPacks);
+    if (consultable.length > 0 || childPackHint.length > 0) {
       lines.push(
         "",
-        "## Consultable Specialists (single-turn advisory via enhance_handoff delegateNow=true)",
-        ...consultable.map((c) => `- ${c.id} (${sanitizeConditioningText(c.name)}): ${sanitizeConditioningText(c.description)}`),
+        "## Consultable Specialists (via enhance_handoff delegateNow=true)",
+        'Delegation modes: delegationMode="advisory" (default; quick single-turn consult — does NOT count as full independent sign-off) | delegationMode="work_package" (formal sub-DAG work package executing the target role\'s full workflow & exit gates).',
+        ...(consultable.length > 0 ? consultable.map((c) => `- ${c.id}${c.pack ? ` [pack:${c.pack}]` : ""} (${sanitizeConditioningText(c.name)}): ${sanitizeConditioningText(c.description)}`) : ["- (none in active default catalog)"]),
+        ...childPackHint,
       );
     }
     if (downstreamObligations.length > 0) {
@@ -141,11 +162,22 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     }
   }
 
+  if (workPackageScope) {
+    lines.push(
+      "",
+      "## Work Package Scope (LOCAL assignment — your ONLY acceptance target; do NOT reject solely because parent-only final files such as handoff.md are not yet written)",
+      `Brief: ${sanitizeConditioningText(workPackageScope.brief)}`,
+      ...bullets("Local Acceptance:", workPackageScope.acceptance ?? []),
+    );
+  }
+
   lines.push(
     "",
-    mandate && mandate.rev > 1
-      ? `## Active Mandate (rev ${mandate.rev} — authoritative latest scope; supersedes earlier drafts)`
-      : "## Original Mandate",
+    workPackageScope
+      ? "## Parent Flow Context (read-only background handled by parent owner; honor constraints, do NOT enforce parent-only final files here)"
+      : mandate && mandate.rev > 1
+        ? `## Active Mandate (rev ${mandate.rev} — authoritative latest scope; supersedes earlier drafts)`
+        : "## Original Mandate",
   );
 
   if (mandate) {

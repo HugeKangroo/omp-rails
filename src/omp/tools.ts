@@ -1,5 +1,5 @@
 import { canRoleDelegateTo, canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
-import { modelSupportsVision, normalizeUsageSummary } from "../core/settings.ts";
+import { isVisionSpecialistRole, modelSupportsVision, normalizeUsageSummary } from "../core/settings.ts";
 import { JobIdempotencyConflictError, MandateRevisionConflictError, type EnhanceStore } from "../core/store.ts";
 import type {
   ConsultationRecord, EnhanceSettings, EpistemicKind, EpistemicStatus, HandoffVerdict, Mandate, MandateStatus,
@@ -124,6 +124,7 @@ async function executeJobParams(input: {
       mandateId: asString(input.params.mandateId) ?? input.defaultMandateId ?? null,
       hypothesisId: asString(input.params.hypothesisId),
       idempotencyKey: asString(input.params.idempotencyKey),
+      ...(asStringArray(input.params.inputPaths) ? { inputPaths: asStringArray(input.params.inputPaths) } : {}),
     });
     if (!job.reused) input.onJobStarted?.(job.jobId);
     return { job, ...(job.reused ? { reused: true } : {}) };
@@ -195,7 +196,8 @@ export function buildStageCompanionTools(
           return toolResult({ entry: ctx.store.appendFlowBoardEvent(ctx.flowId, { nodeId: ctx.nodeId ?? ctx.role.id, kind: "finding", speaker: ctx.nodeId ?? ctx.role.id, target: asString(params.target) ?? "all", text }) });
         }
         if (action === "read_board") {
-          return toolResult({ entries: ctx.flowId ? ctx.store.listFlowBoardEvents(ctx.flowId, { afterSeq: typeof params.afterSeq === "number" ? params.afterSeq : undefined, limit: typeof params.limit === "number" ? params.limit : 30 }) : [] });
+          const afterSeq = typeof params.afterSeq === "number" ? params.afterSeq : undefined;
+          return toolResult({ entries: ctx.flowId ? ctx.store.listFlowBoardEvents(ctx.flowId, { afterSeq, limit: typeof params.limit === "number" ? params.limit : 30, ...(afterSeq === undefined ? { latest: true } : {}) }) : [] });
         }
         if (action === "get" && opts?.isConsultationStage) {
           return toolResult({ scope: "consultation_local", localChecklist: opts.getLocalChecklist?.() ?? { acceptance: [], constraints: [] }, ...executeMandateParams(ctx.store, params, { lockedMandate: ctx.mandate }) });
@@ -333,7 +335,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
     async execute(params, ctx, signal) {
       try {
         const ws = hub.getWorkspace(ctx); ws.refresh(ctx);
-        const active = ws.getActiveRole(ctx), role = active ?? ws.roles.get("dev");
+        const active = ws.getActiveRole(ctx), role = active ?? ws.roles.get("worker") ?? ws.roles.get("dev");
         if (!role) throw new Error("No active role and no builtin fallback role available.");
         const handoffPerm = canRoleUseCompanionTool(active, "enhance_handoff");
         if (!handoffPerm.allowed) throw new Error(handoffPerm.reason);
@@ -349,10 +351,10 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
           targetRole = ws.roles.get(toTarget);
           const delCheck = canRoleDelegateTo(active ?? role, targetRole);
           if (!delCheck.allowed) throw new Error(delCheck.reason ?? `Unknown delegation target role "${toTarget}".`);
-          if (ws.settings.flowRoutingMode === "manual" && targetRole!.id !== "vision") {
+          if (ws.settings.flowRoutingMode === "manual" && !isVisionSpecialistRole(targetRole)) {
             return toolResult({ started: false, blockedByRoutingMode: "manual", suggestion: "Automatic delegation is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance." });
           }
-          if (ws.settings.flowRoutingMode === "ask" && targetRole!.id !== "vision") {
+          if (ws.settings.flowRoutingMode === "ask" && !isVisionSpecialistRole(targetRole)) {
             if (ctx?.hasUI) {
               if (typeof ctx?.ui?.confirm !== "function") return toolResult({ started: false, declined: true, reason: "Interactive confirmation unavailable under flowRoutingMode=ask." });
               const ok = (await ctx.ui.confirm("委派专员执行单轮咨询？", `目录: ${ws.cwd}\n目标角色: ${targetRole!.id}\n摘要: ${summary}`)) === true;
@@ -367,7 +369,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
         const fgPhase = !targetRole ? fgWorkflow?.getActivePhaseContext(sid, ws.cwd, role, mandate?.goal) : null;
         const effectiveRole = fgPhase?.effectiveRole ?? role;
         const fgVisionCapable = ctx?.model ? modelSupportsVision(ctx.model) : null;
-        const fgHasVision = Boolean(ws.roles.has("vision") && effectiveRole.id !== "vision" && canRoleDelegateTo(effectiveRole, ws.roles.get("vision")).allowed);
+        const fgHasVision = Boolean(ws.roles.has("vision") && !isVisionSpecialistRole(effectiveRole) && canRoleDelegateTo(effectiveRole, ws.roles.get("vision")).allowed);
         const envelope = createAndVerifyHandoff({
           store: ws.store, role: effectiveRole, cwd: ws.cwd, mandate, sessionId: sid, toTarget,
           parentHandoffId: mandate ? ws.store.getLatestHandoff(mandate.id)?.id ?? null : null,
@@ -419,7 +421,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
     parameters: kit.obj({
       action: kit.en(["start", "watch", "list", "reconcile", "tail", "cancel"]),
       cwd: kit.str(), command: kit.str(), jobId: kit.str(), mandateId: kit.str(),
-      hypothesisId: kit.str(), idempotencyKey: kit.str(), initialDelaySec: kit.num(), goal: kit.str(),
+      hypothesisId: kit.str(), idempotencyKey: kit.str(), inputPaths: kit.arr(kit.str()), initialDelaySec: kit.num(), goal: kit.str(),
     }, ["action"]),
     async execute(params, ctx, signal) {
       try {

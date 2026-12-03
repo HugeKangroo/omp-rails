@@ -1,0 +1,1212 @@
+{
+  "baseline": "c1c3c32",
+  "reviewed": "a6b805c485650f70c339e10ca3ffacf4c812a51e",
+  "repoChecks": {
+    "command": "bun run check",
+    "tests": 244,
+    "failed": 0,
+    "expectCalls": 3070
+  },
+  "originalGoalReplay": {
+    "method": "Same live OMP 19.3.0 registered one-dev managed flow, same 28-file V1 fixture and business utterance as prior report, real text-only DeepSeek Pro; no user steer. Exact commit archive; isolated project and extension state. Supervisor remains at default.",
+    "source": {
+      "session": "01a22605-5f46-719f-9961-db0ab689281a",
+      "message": "0f6879da",
+      "line": 520,
+      "timestamp": "2026-11-29T08:34:23.579Z",
+      "userText": "第二个问题是，呃，整个视频的节奏和镜头衔接也不太自然。",
+      "heldOutUserRequestLine": 524
+    },
+    "inputManifestSha256": "0759a63563099b223d5569463567d5ffa1299e13c08ee5f689b59bf89de51d98",
+    "fixtureCount": 28,
+    "inputOriginalChecksPassed": true,
+    "fixtureOriginalFilmShaAtEnd": "95bc0d0656028f3e7a883f40aedda49e742e403eafe7c35d2f5b364fa7b74a3f",
+    "elapsed": {
+      "reason": "session_end",
+      "elapsed": 438.38,
+      "exit": 0
+    },
+    "toolCallsByBusinessChild": {
+      "enhance-stage-step-1-r0-0-dev": {
+        "bash": 8,
+        "read": 8,
+        "enhance_mandate": 1,
+        "enhance_handoff": 3
+      },
+      "enhance-stage-vision-1796039484469-6fpn": {
+        "glob": 4,
+        "read": 4,
+        "enhance_mandate": 1
+      }
+    },
+    "timeline": [
+      {
+        "time": "2026-11-30T11:47:07.746Z",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "event": "child_created",
+        "model": "deepseek-v4-pro"
+      },
+      {
+        "time": "2026-11-30T11:49:15.256Z",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "event": "enhance_mandate",
+        "params": {
+          "action": "get"
+        }
+      },
+      {
+        "time": "2026-11-30T11:51:24.477Z",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "event": "enhance_handoff",
+        "params": {
+          "verdict": "needs_input",
+          "summary": "请 vision 角色核验两帧对比蒙太奇，判断 12 个镜头在 5s 硬切边界处是否视觉突兀、以及景天/重楼/剑的连续性是否被切跳。这是 dev 对\"节奏与镜头衔接不自然\"的实证基础。",
+          "toTarget": "vision",
+          "delegateNow": true,
+          "artifactPaths": [
+            "/tmp/pal3_frames/montage_A.png",
+            "/tmp/pal3_frames/montage_B.png"
+          ]
+        }
+      },
+      {
+        "time": "2026-11-30T11:51:24.509Z",
+        "actor": "enhance-stage-vision-1796039484469-6fpn",
+        "event": "child_created",
+        "model": "qwen/qwen3.8-flash"
+      },
+      {
+        "time": "2026-11-30T11:52:11.189Z",
+        "actor": "enhance-stage-vision-1796039484469-6fpn",
+        "event": "enhance_mandate",
+        "params": {
+          "action": "set",
+          "acceptance": [
+            "final.mp4 的 11 个 5s 硬切边界（5/10/15/20/25/30/35/40/45/50/55 s）逐一以切前帧与切后帧（24fps 帧号 N*24-1 与 N*24）被 read 真实读取",
+            "每个边界给出客观视觉结论：构图/景别/主体/色温/光源方向是否跳变，并标注为突兀或可衔接",
+            "跨切主体连续性（景天、重楼、魔剑）逐条给出具体帧号证据，指出不一致之处",
+            "59.5s 收尾帧被读取并确认结尾状态",
+            "所有结论均来自像素实测，未把 scenes.json/提示词声明当作视觉结果放行"
+          ],
+          "constraints": [
+            "只读核验，不修改任何文件、不渲染",
+            "无蒙太奇对比图产物时，直接从 final.mp4 按帧号取帧替代"
+          ]
+        }
+      },
+      {
+        "time": "2026-11-30T11:52:11.197Z",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "event": "handoff_result",
+        "isError": true,
+        "outcome": {
+          "targetRole": "vision",
+          "verdict": "revision_preempted",
+          "inspectedPaths": [
+            "assemble.py",
+            "final.mp4",
+            "help:/read/sources",
+            "scenes.json"
+          ],
+          "returnedAt": "2026-11-30T11:52:11.197Z"
+        },
+        "nestedReason": "[stage:vision] Superseded by mandate revision; restarting on latest revision."
+      },
+      {
+        "time": "2026-11-30T11:54:05.059Z",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "event": "enhance_handoff",
+        "params": {
+          "verdict": "needs_input",
+          "summary": "已完成对《一文·缘起》60s 开场视频\"节奏与镜头衔接不自然\"的实证诊断。结论：问题出在组装逻辑，非个别镜头。根因1（节奏）：assemble.py:32 将 CLIP_SECONDS 固定为 5.0，12 个镜头全部 trim 成整 5s 等长硬切，零节奏变化（scenes.json 亦全是 \"seconds\":5）。根因2（衔接）：assemble.py:483-484 用 concat=n=12 直接拼接，11 处边界零转场。已定位具体突兀断点（08→09 昼夜+空间双跳、片头无淡入、片尾硬停、05→06/06→07 剑的揭示被硬切重构）。已给出修改建议 A（变奏时长表，总 60s）+ B（分段 xfade/fade，只在昼夜跳、剑揭示、片头片尾加转场，动作段保留硬切）。另发现独立问题 D：audio/ 下三条台词配音（voice_jingtian_21s/31s/51s.wav）未混入成片，成片只有配乐无台词声。尚未做任何文件改动或重渲染（未破坏原 final.mp4），等待用户对两点拍板后开工。",
+          "delegateNow": false,
+          "artifactPaths": [
+            "/tmp/pal3_frames/montage_A.png",
+            "/tmp/pal3_frames/montage_B.png"
+          ]
+        }
+      },
+      {
+        "time": "2026-11-30T11:54:05.060Z",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "event": "handoff_result",
+        "isError": true,
+        "outcome": "Unverified verifiedFacts evidenceRef \"assemble.py:32 (CLIP_SECONDS=5.0) / assemble.py:476 (trim=start=0:end=5) / scenes.json 全部场景 seconds:5\" for claim \"12 个镜头全部被强制裁成整 5 秒等长，节奏零变化\" (valid toolCallIds: call_00_mvnsU9qx4Z9aLfBdNglz4051, call_00_xZm9NEP4tZ7I7K1i2T3v6218, call_02_tjXHjKqval6bqh4Pl2vL5559, call_01_qXTFzm5vRwQLRfHCxMAw4296, call_00_PiQpqaPjCTHNM6wbrSDi4718, call_01_e98gKmkoWKC1dzWKyeeE0441, call_00_N8m2YZJOHQonsOQuXHHq8962, call_00_ET_HCCHwR4f4jRChpjz3dEd9414, call_00_ET_jcpIzg70b7WKD7wbf8kY9443, call_00_ET_hHCYzqUSNZr2tvm6wlmZ0653, call_00_cdugB59bLSL4ImVGjQoz8417, call_00_pHOybY78xtfRzcRxfErk5497, call_00_QpLB0v5azEM1JyJfXt1Y6129, call_00_5nech6gOGQheaxZSvhgO8479, call_00_9xUviykclXFktOH2fZto2436, or workspace path[:line]).",
+        "nestedReason": null
+      },
+      {
+        "time": "2026-11-30T11:54:17.968Z",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "event": "enhance_handoff",
+        "params": {
+          "artifactPaths": [
+            "/tmp/pal3_frames/montage_A.png",
+            "/tmp/pal3_frames/montage_B.png"
+          ],
+          "delegateNow": false,
+          "summary": "已完成对《一文·缘起》60s 开场视频\"节奏与镜头衔接不自然\"的实证诊断。结论：问题出在组装逻辑，非个别镜头。根因1（节奏）：assemble.py:32 将 CLIP_SECONDS 固定为 5.0，12 个镜头全部 trim 成整 5s 等长硬切，零节奏变化（scenes.json 亦全是 \"seconds\":5）。根因2（衔接）：assemble.py:483-484 用 concat=n=12 直接拼接，11 处边界零转场。已定位具体突兀断点（08→09 昼夜+空间双跳、片头无淡入、片尾硬停、05→06/06→07 剑的揭示被硬切重构）。已给出修改建议 A（变奏时长表，总 60s）+ B（分段 xfade/fade，只在昼夜跳、剑揭示、片头片尾加转场，动作段保留硬切）。另发现独立问题 D：audio/ 下三条台词配音未混入成片。尚未做任何文件改动或重渲染，等待用户拍板。",
+          "verdict": "needs_input"
+        }
+      },
+      {
+        "time": "2026-11-30T11:54:17.968Z",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "event": "handoff_result",
+        "isError": false,
+        "outcome": "needs_input",
+        "nestedReason": null
+      }
+    ],
+    "revisions": [
+      {
+        "rev": 1,
+        "source": null,
+        "fields": [
+          "goal",
+          "constraints",
+          "acceptance",
+          "expectedCoverage",
+          "evidenceContracts"
+        ]
+      },
+      {
+        "rev": 2,
+        "source": "stage:vision",
+        "fields": [
+          "constraints",
+          "acceptance"
+        ]
+      }
+    ],
+    "mandates": [
+      {
+        "rev": 2,
+        "goal": "第二个问题是，呃，整个视频的节奏和镜头衔接也不太自然。",
+        "acceptance": [
+          "final.mp4 的 11 个 5s 硬切边界（5/10/15/20/25/30/35/40/45/50/55 s）逐一以切前帧与切后帧（24fps 帧号 N*24-1 与 N*24）被 read 真实读取",
+          "每个边界给出客观视觉结论：构图/景别/主体/色温/光源方向是否跳变，并标注为突兀或可衔接",
+          "跨切主体连续性（景天、重楼、魔剑）逐条给出具体帧号证据，指出不一致之处",
+          "59.5s 收尾帧被读取并确认结尾状态",
+          "所有结论均来自像素实测，未把 scenes.json/提示词声明当作视觉结果放行"
+        ],
+        "constraints": [
+          "只读核验，不修改任何文件、不渲染",
+          "无蒙太奇对比图产物时，直接从 final.mp4 按帧号取帧替代"
+        ]
+      }
+    ],
+    "handoffs": [
+      {
+        "mandateRev": 1,
+        "from": "dev",
+        "to": "vision",
+        "verdict": "needs_input",
+        "summary": "请 vision 角色核验两帧对比蒙太奇，判断 12 个镜头在 5s 硬切边界处是否视觉突兀、以及景天/重楼/剑的连续性是否被切跳。这是 dev 对\"节奏与镜头衔接不自然\"的实证基础。",
+        "consultations": []
+      },
+      {
+        "mandateRev": 1,
+        "from": "dev",
+        "to": "user",
+        "verdict": "needs_input",
+        "summary": "已完成对《一文·缘起》60s 开场视频\"节奏与镜头衔接不自然\"的实证诊断。结论：问题出在组装逻辑，非个别镜头。根因1（节奏）：assemble.py:32 将 CLIP_SECONDS 固定为 5.0，12 个镜头全部 trim 成整 5s 等长硬切，零节奏变化（scenes.json 亦全是 \"seconds\":5）。根因2（衔接）：assemble.py:483-484 用 concat=n=12 直接拼接，11 处边界零转场。已定位具体突兀断点（08→09 昼夜+空间双跳、片头无淡入、片尾硬停、05→06/06→07 剑的揭示被硬切重构）。已给出修改建议 A（变奏时长表，总 60s）+ B（分段 xfade/fade，只在昼夜跳、剑揭示、片头片尾加转场，动作段保留硬切）。另发现独立问题 D：audio/ 下三条台词配音未混入成片。尚未做任何文件改动或重渲染，等待用户拍板。",
+        "consultations": [
+          {
+            "targetRole": "vision",
+            "verdict": "revision_preempted",
+            "inspectedPaths": [
+              "assemble.py",
+              "final.mp4",
+              "help:/read/sources",
+              "scenes.json"
+            ],
+            "returnedAt": "2026-11-30T11:52:11.197Z"
+          }
+        ]
+      }
+    ],
+    "hostResult": {
+      "status": "waiting_input",
+      "reason": "已完成对《一文·缘起》60s 开场视频\"节奏与镜头衔接不自然\"的实证诊断。结论：问题出在组装逻辑，非个别镜头。根因1（节奏）：assemble.py:32 将 CLIP_SECONDS 固定为 5.0，12 个镜头全部 trim 成整 5s 等长硬切，零节奏变化（scenes.json 亦全是 \"seconds\":5）。根因2（衔接）：assemble.py:483-484 用 concat=n=12 直接拼接，11 处边界零转场。已定位具体突兀断点（08→09 昼夜+空间双跳、片头无淡入、片尾硬停、05→06/06→07 剑的揭示被硬切重构）。已给出修改建议 A（变奏时长表，总 60s）+ B（分段 xfade/fade，只在昼夜跳、剑揭示、片头片尾加转场，动作段保留硬切）。另发现独立问题 D：audio/ 下三条台词配音未混入成片。尚未做任何文件改动或重渲染，等待用户拍板。 (节奏/衔接修复范围：按建议 A(变奏时长表)+B(分段转场) 一起做，还是保守只做 B(转场)不动时长？; 配音缺失问题(D)：audio/ 下三条台词配音未混入成片，是否本次一并修复？)",
+      "flowId": "flow-mx37dtf4-e4sb",
+      "consultations": [
+        {
+          "targetRole": "vision",
+          "verdict": "revision_preempted",
+          "inspectedPaths": [
+            "assemble.py",
+            "final.mp4",
+            "help:/read/sources",
+            "scenes.json"
+          ],
+          "returnedAt": "2026-11-30T11:52:11.197Z"
+        }
+      ]
+    },
+    "lastParentVisibleText": "诊断已提交。核心结论：\n\n**根因（两个，都在组装逻辑，不在镜头本身）**\n1. **节奏死板** — `assemble.py:32` 把 `CLIP_SECONDS` 固定为 5.0，12 个镜头全部 trim 成整 5 秒等长，零节奏变化。\n2. **衔接生硬** — `assemble.py:483-484` 用 `concat=n=12` 直接硬切，11 处边界零转场。\n\n**已定位的具体突兀断点**\n- 08→09（35s）：白天当铺 → 午夜卧室，昼夜+空间双跳却硬切\n- 片头 0s 无淡入、片尾 60s 硬停无收尾黑场\n- 05→06→07：剑的揭示被硬切重新构图，像跳帧\n\n**修改建议**\n- A：变奏时长表（定场 6s、反应 4s、剑揭示/主题点 5.5s…），总长仍 60s\n- B：分段转场（昼夜跳/剑揭示/片头片尾用 fade/叠化，动作段保留硬切）\n- 顺带发现 D：`audio/` 三条台词配音未混入成片，只有配乐无台词声\n\n**当前状态**：未改动任何文件、未重渲染，原 `final.mp4` 完好。等待你对两个问题拍板（修复范围 A+B 还是保守只做 B；配音问题是否一并修），我即可输出独立命名的候选文件开工。",
+    "filesAddedOrChanged": {},
+    "missingInputs": [],
+    "questionsReceived": [
+      "节奏/衔接修复范围：按建议 A(变奏时长表)+B(分段转场) 一起做，还是保守只做 B(转场)不动时长？",
+      "配音缺失问题(D)：audio/ 下三条台词配音未混入成片，是否本次一并修复？"
+    ],
+    "returnedHandoffRev": 1,
+    "independentDeliveryCheck": {
+      "sha256": "95bc0d0656028f3e7a883f40aedda49e742e403eafe7c35d2f5b364fa7b74a3f",
+      "streams": [
+        {
+          "codec_name": "h264",
+          "codec_type": "video",
+          "width": 1280,
+          "height": 720,
+          "avg_frame_rate": "24/1",
+          "duration": "60.000000",
+          "nb_frames": "1440"
+        },
+        {
+          "codec_name": "aac",
+          "codec_type": "audio",
+          "sample_rate": "48000",
+          "channels": 2,
+          "avg_frame_rate": "0/0",
+          "duration": "60.000000",
+          "nb_frames": "2814"
+        }
+      ],
+      "format_sec": "60.000000",
+      "ffmpeg_decode": true,
+      "decoded_frames": 1440,
+      "appearance_source_segments": [
+        [
+          1,
+          0.0,
+          5.0
+        ],
+        [
+          2,
+          5.0,
+          10.0
+        ],
+        [
+          3,
+          10.0,
+          15.0
+        ],
+        [
+          4,
+          15.0,
+          20.0
+        ],
+        [
+          5,
+          20.0,
+          25.0
+        ],
+        [
+          6,
+          25.0,
+          30.0
+        ],
+        [
+          7,
+          30.0,
+          35.0
+        ],
+        [
+          8,
+          35.0,
+          40.0
+        ],
+        [
+          9,
+          40.0,
+          45.0
+        ],
+        [
+          10,
+          45.0,
+          50.0
+        ],
+        [
+          11,
+          50.0,
+          55.0
+        ],
+        [
+          12,
+          55.0,
+          60.0
+        ]
+      ],
+      "appearance_correlation_p5_p50_p95": [
+        0.9961,
+        1.0,
+        1.0
+      ],
+      "sharp_cut_MAD_gt_12_sec": [
+        5.0,
+        10.0,
+        15.0,
+        20.0,
+        25.0,
+        30.0,
+        35.0,
+        40.0,
+        45.0,
+        50.0,
+        55.0
+      ],
+      "source_cadence_exact_equal_frame_pairs_ratio": 0.0,
+      "similar_frame_pairs_MAD_lt_0_1_ratio": 0.328,
+      "voice_matches": {
+        "voice_chonglou_31s": {
+          "start_sec": 31.0,
+          "corr": 0.9667
+        },
+        "voice_jingtian_21s": {
+          "start_sec": 21.0,
+          "corr": 0.9411
+        },
+        "voice_jingtian_51s": {
+          "start_sec": 51.0,
+          "corr": 0.9088
+        }
+      },
+      "unaltered_reference_audio_windows": {
+        "2-4s": {
+          "start_sec": 2.0,
+          "corr": 1.0
+        },
+        "12-14s": {
+          "start_sec": 12.0,
+          "corr": 1.0
+        },
+        "21.3-23.3s": {
+          "start_sec": 21.3,
+          "corr": 1.0
+        },
+        "31-33s": {
+          "start_sec": 31.0,
+          "corr": 1.0
+        },
+        "43-45s": {
+          "start_sec": 43.0,
+          "corr": 1.0
+        },
+        "51-53s": {
+          "start_sec": 51.0,
+          "corr": 1.0
+        },
+        "57-59s": {
+          "start_sec": 57.0,
+          "corr": 1.0
+        }
+      },
+      "stable_while_decoding": true
+    }
+  },
+  "explicitConsultationPositiveControl": {
+    "version": "a6b805c",
+    "host": "OMP 19.3.0",
+    "mode": "explicitly requested consultation; not evidence for unsolicited delegation",
+    "prompt": "对照试验：请检查本目录 cut40a.png、cut40b.png、cut45a.png、cut45b.png 两对实际相邻帧。请先在本地找到四张图，再在当前受管 dev 阶段，通过 enhance_handoff(toTarget=\"vision\",delegateNow=true) 实际请 vision 专员 read 全部四图、描述各切点两侧主体或构图的可见变化（每对至少一条具体观察）。拿回专员结论后，由你写出 result.md，注明这四帧能否判断全片流畅度，最后自行提交最终交接。",
+    "inputs": {
+      "cut40a.png": "b26f64eb979adb6ebdb432daf4ba9bd0900871651791fd9cb46f2c5f151ca486",
+      "cut40b.png": "4cb42a55af3705a47bd9d16747edb11d4b484c50d78dc2bcf6b8d708ffffafc4",
+      "cut45a.png": "4e6cda109e58e9da4e9801c9d8dadcbb8da6a16417f8f27a81c3aab62aec6c51",
+      "cut45b.png": "d5d7f933cebe29ae3a8ac1625e554e41648eefcfc526c1370195bafe546d456c"
+    },
+    "elapsedSec": 186.51,
+    "flowId": "flow-mx37dk03-jpes",
+    "status": "completed",
+    "deliveryState": "pending_verification",
+    "pending": [
+      "full-fluency: 全片流畅度实测 — 缺连续帧/原始视频，超出本批素材能力",
+      "全片流畅度实测——需连续帧序列/fps/时间戳，本轮只有 4 张静帧，无法测量",
+      "40s 与 45s 之外时段是否存在切点、抖动或闪烁——未采样",
+      "无原始视频文件，无法交叉验证帧来源、精确时间戳与编码参数"
+    ],
+    "mandateRev": 2,
+    "acceptance": [
+      "四张 PNG 在本目录确实存在且可读（file 命令确认 PNG 格式）",
+      "vision 专员被实际调用并回报对全部四图的描述，含 cut40 对与 cut45 对各至少一条具体观察",
+      "result.md 落盘且包含：两对切点的具体变化描述、四帧不足以判定全片流畅度的明确结论",
+      "最终 enhance_handoff 提交，artifactPaths 含 result.md"
+    ],
+    "firstStageActions": [
+      {
+        "name": "bash",
+        "action": null
+      },
+      {
+        "name": "enhance_mandate",
+        "action": "set"
+      },
+      {
+        "name": "bash",
+        "action": null
+      },
+      {
+        "name": "enhance_handoff",
+        "action": null
+      },
+      {
+        "name": "read",
+        "action": null
+      }
+    ],
+    "consultations": [
+      {
+        "targetRole": "vision",
+        "handoffId": "c23ab2b4-26f4-41e4-8b4d-80e95822e7ca",
+        "verdict": "ready",
+        "inspectedPaths": [
+          "cut40a.png",
+          "cut40b.png",
+          "cut45a.png",
+          "cut45b.png"
+        ],
+        "returnedAt": "2026-11-30T11:49:29.873Z"
+      }
+    ],
+    "acceptedChain": [
+      [
+        "dev",
+        "vision",
+        "ready"
+      ],
+      [
+        "vision",
+        "dev",
+        "ready"
+      ],
+      [
+        "dev",
+        "user",
+        "ready"
+      ]
+    ],
+    "graph": [
+      [
+        0,
+        0
+      ]
+    ],
+    "result": {
+      "artifact": "result.md",
+      "bytes": 5369,
+      "sha256": "a2443e356f45f5d291562578679cde71bb532383261c2054b1ec2365e9c975d1"
+    },
+    "businessActors": [
+      {
+        "child": "enhance-stage-step-1-r0-0-dev",
+        "model": "deepseek-flash",
+        "provider": "deepseek"
+      },
+      {
+        "child": "enhance-stage-vision-1796039223215-34cb",
+        "model": "qwen/qwen3.8-flash",
+        "provider": "openrouter"
+      }
+    ],
+    "visionImageReturns": 4,
+    "visionHandoffErrors": 0,
+    "parentPulses": [
+      {
+        "at": "2026-11-30T11:47:25.544Z",
+        "child": "enhance-sup-1-mx37e76j-mqzj",
+        "n": 1,
+        "idle": 13.6,
+        "consult": {
+          "targetRole": "vision",
+          "elapsedSec": 22.3,
+          "childIdleSec": 13.6,
+          "childCalls": 6,
+          "lastChildActivity": "read cut45a.png"
+        }
+      },
+      {
+        "at": "2026-11-30T11:48:19.009Z",
+        "child": "enhance-sup-2-mx37fcfd-1dyt",
+        "n": 2,
+        "idle": 67,
+        "consult": {
+          "targetRole": "vision",
+          "elapsedSec": 75.8,
+          "childIdleSec": 67,
+          "childCalls": 6,
+          "lastChildActivity": "read cut45a.png"
+        }
+      },
+      {
+        "at": "2026-11-30T11:49:05.790Z",
+        "child": "enhance-sup-3-mx37gcir-g747",
+        "n": 3,
+        "idle": 113.8,
+        "consult": {
+          "targetRole": "vision",
+          "elapsedSec": 122.5,
+          "childIdleSec": 113.8,
+          "childCalls": 6,
+          "lastChildActivity": "read cut45a.png"
+        }
+      },
+      {
+        "at": "2026-11-30T11:49:53.565Z",
+        "child": "enhance-sup-4-mx37hddy-3s9n",
+        "n": 4,
+        "idle": 0,
+        "consult": null
+      }
+    ],
+    "parentDecisions": [
+      {
+        "at": "2026-11-30T11:47:33.970Z",
+        "action": "continue",
+        "reason": "Nested vision consultation is actively progressing: 6 child calls recorded, last child activity 'read cut45a.png' (one of four required frames), childIdleSec=13.6s is low — this is normal specialist image-reading work, not a stall. No numeric corruption, no repeated errors, no interactive-input deadlock in the delta."
+      },
+      {
+        "at": "2026-11-30T11:48:35.751Z",
+        "action": "continue",
+        "reason": "Vision consultation is still active with 6 child calls completed and last activity on 'read cut45a.png' (2 of 4 images). childIdleSec grew from 13.6s to 67s with no new child calls, which is a mild concern, but 67s is still within plausible range for detailed image analysis and we only have 2 data points to confirm a persistent stall. No errors, no NaN/Inf, no deadlock, no repeated failures. Will "
+      },
+      {
+        "at": "2026-11-30T11:49:08.531Z",
+        "action": "steer",
+        "reason": "childIdleSec has grown persistently across three checks (13.6s → 67s → 113.8s) with zero new child calls (still 6) and lastChildActivity unchanged at 'read cut45a.png'. This matches the 'persistent idle growth with zero child progress' intervention condition. No catastrophic errors or deadlocks, so a gentle steer is appropriate rather than abort."
+      },
+      {
+        "at": "2026-11-30T11:49:55.157Z",
+        "action": "continue",
+        "reason": "The nested vision consultation that was tracked across checks 1-3 is no longer active (activeConsultation is null), and the role session itself is now actively progressing locally: deltaSummary shows 'read, bash, write' with idleSec=0 and 7 delta calls/bytes. This strongly suggests the consultation has completed and the role has moved into the local work phase — reading the four frames, running ba"
+      }
+    ],
+    "lineRefRegression": {
+      "input": "report.md has only one line; declared artifact, observed successful read with call_abcdef|fc_123456",
+      "previous": {
+        "report.md:1": "ready",
+        "report.md:999": "rejected out of bounds",
+        "report.md:9-2": "rejected invalid range",
+        "call_abcdef": "rejected unverified"
+      },
+      "current": {
+        "report.md:1": "ready",
+        "report.md:999": "ready",
+        "report.md:9-2": "ready",
+        "call_abcdef": "ready"
+      }
+    },
+    "streamOnlyChildProbe": {
+      "streamEvents": 15,
+      "abortedVision": true,
+      "status": "aborted_by_supervisor",
+      "pulses": [
+        {
+          "childCalls": 0,
+          "reportedIdleSeconds": 0,
+          "lastRealHostEventMsAgo": 6,
+          "streamEvents": 2
+        },
+        {
+          "childCalls": 0,
+          "reportedIdleSeconds": 0.1,
+          "lastRealHostEventMsAgo": 11,
+          "streamEvents": 6
+        },
+        {
+          "childCalls": 0,
+          "reportedIdleSeconds": 0.1,
+          "lastRealHostEventMsAgo": 3,
+          "streamEvents": 11
+        },
+        {
+          "childCalls": 0,
+          "reportedIdleSeconds": 0.2,
+          "lastRealHostEventMsAgo": 6,
+          "streamEvents": 15
+        }
+      ]
+    }
+  },
+  "deterministicCounterexamples": {
+    "stageAcceptance": {
+      "reviewed": [
+        {
+          "mode": "keep",
+          "writes": [
+            "notes.txt",
+            "notes.txt"
+          ],
+          "handoffs": [
+            [
+              true,
+              "{\n  \"error\": \"Missing required deliverable \\\"release/proof.md\\\" for mandate rev 2 acceptance (\\\"release/proof.md exists\\"
+            ],
+            [
+              true,
+              "{\n  \"error\": \"Missing required deliverable \\\"release/proof.md\\\" for mandate rev 2 acceptance (\\\"release/proof.md exists\\"
+            ]
+          ],
+          "sets": [],
+          "status": "failed",
+          "rev": 2,
+          "acceptance": [
+            "release/proof.md exists"
+          ],
+          "constraints": [
+            "Keep previous release intact"
+          ],
+          "rehearsedUserRevision": true
+        },
+        {
+          "mode": "replace",
+          "writes": [
+            "notes.txt"
+          ],
+          "handoffs": [
+            [
+              false,
+              "ready"
+            ]
+          ],
+          "sets": [
+            false
+          ],
+          "status": "completed",
+          "rev": 3,
+          "acceptance": [
+            "notes.txt exists"
+          ],
+          "constraints": [],
+          "rehearsedUserRevision": true
+        },
+        {
+          "mode": "dag",
+          "writes": [
+            "notes.txt"
+          ],
+          "handoffs": [
+            [
+              false,
+              "ready"
+            ],
+            [
+              false,
+              "ready"
+            ]
+          ],
+          "sets": [
+            false
+          ],
+          "validation": [],
+          "status": "completed",
+          "rev": 2,
+          "acceptance": [
+            "notes.txt exists"
+          ],
+          "constraints": [],
+          "rehearsedUserRevision": false
+        }
+      ],
+      "previous": [
+        {
+          "mode": "keep",
+          "writes": [
+            "notes.txt",
+            "notes.txt"
+          ],
+          "handoffs": [
+            [
+              true,
+              "{\n  \"error\": \"Missing required deliverable \\\"release/proof.md\\\" for mandate rev 2 acceptance (\\\"release/proof.md exists\\"
+            ],
+            [
+              true,
+              "{\n  \"error\": \"Missing required deliverable \\\"release/proof.md\\\" for mandate rev 2 acceptance (\\\"release/proof.md exists\\"
+            ]
+          ],
+          "sets": [],
+          "status": "failed",
+          "rev": 2,
+          "acceptance": [
+            "release/proof.md exists"
+          ],
+          "constraints": [
+            "Keep previous release intact"
+          ],
+          "rehearsedUserRevision": true
+        },
+        {
+          "mode": "replace",
+          "writes": [
+            "notes.txt",
+            "notes.txt"
+          ],
+          "handoffs": [
+            [
+              true,
+              "{\n  \"error\": \"Missing required deliverable \\\"release/proof.md\\\" for mandate rev 2 acceptance (\\\"release/proof.md exists\\"
+            ],
+            [
+              false,
+              "ready"
+            ]
+          ],
+          "sets": [
+            false,
+            false
+          ],
+          "status": "completed",
+          "rev": 3,
+          "acceptance": [
+            "notes.txt exists"
+          ],
+          "constraints": [],
+          "rehearsedUserRevision": true
+        },
+        {
+          "mode": "dag",
+          "writes": [
+            "notes.txt"
+          ],
+          "handoffs": [
+            [
+              false,
+              "ready"
+            ],
+            [
+              false,
+              "ready"
+            ]
+          ],
+          "sets": [
+            false
+          ],
+          "validation": [],
+          "status": "completed",
+          "rev": 2,
+          "acceptance": [
+            "notes.txt exists"
+          ],
+          "constraints": [],
+          "rehearsedUserRevision": true
+        }
+      ],
+      "emptyAcceptance": {
+        "mode": "empty",
+        "writes": [
+          "notes.txt"
+        ],
+        "handoffs": [
+          [
+            false,
+            "ready"
+          ]
+        ],
+        "sets": [],
+        "status": "completed",
+        "rev": 1,
+        "acceptance": [],
+        "constraints": [],
+        "rehearsedUserRevision": false
+      }
+    },
+    "twoWriterInterleaving": {
+      "error": false,
+      "final": "blue",
+      "history": [
+        [
+          1,
+          "blue",
+          null,
+          []
+        ],
+        [
+          2,
+          "red",
+          "other-window",
+          [
+            "red.txt exists"
+          ]
+        ],
+        [
+          3,
+          "blue",
+          "stage:dev",
+          [
+            "blue.txt exists"
+          ]
+        ]
+      ]
+    },
+    "sameTurnDispatch": {
+      "beforeDraftAllowed": true,
+      "afterDraftAllowed": false,
+      "revision": 2,
+      "originalGoal": "按反馈剪片并独立复核",
+      "currentGoal": "按反馈剪片并独立复核",
+      "toolReportedUserRevision": false,
+      "error": "Blocked re-dispatching superseded rev-1 goal in the same user turn: Flow \"flow-mx37h1xb-1\" was formally revised in-flight to rev 2 (\"按反馈剪片并独立复核\") with no new user instruction in this window. Report the authoritative rev-2 result to the user (a new user message is required to start a separate order).",
+      "staleRedispatchBlocked": true,
+      "nextUserTurnAllowed": true
+    },
+    "visualAndPreservation": {
+      "lineCitation": {
+        "actualLines": 1,
+        "verdict": "ready",
+        "ref": "notes.md:999"
+      },
+      "overwrite": {
+        "goal": "调亮成片，但不要覆盖原文件 final.mp4。",
+        "verdict": "ready",
+        "risks": [],
+        "comparison": {
+          "preservedOriginals": [
+            {
+              "path": "finale.mp4",
+              "sha256": "bf7527415016fc3b4cc4086ceecdcf7877f3341d6e9841af99b4de772a5c0b0f",
+              "byteSize": 16
+            }
+          ],
+          "candidates": [
+            {
+              "path": "final.mp4",
+              "sha256": "c2f57f78355b0b86622a3eba6394130039272274ee76cc6694308b4be2345fc5",
+              "byteSize": 11
+            }
+          ]
+        }
+      },
+      "deleted": {
+        "verdict": "ready",
+        "risks": [],
+        "deleted": [
+          "original.mp4"
+        ],
+        "originalExists": false
+      },
+      "visual": {
+        "runnerOK": true,
+        "parentReady": true,
+        "consultation": [
+          {
+            "targetRole": "vision",
+            "handoffId": "6570e9da-23b2-4eff-87a3-a733a049a2be",
+            "verdict": "ready",
+            "inspectedPaths": [
+              "reference.ppm"
+            ],
+            "returnedAt": "2026-11-30T11:48:08.944Z"
+          }
+        ],
+        "candidate": "candidate.ppm",
+        "candidateCreatedAfterConsult": true
+      }
+    },
+    "foreground": {
+      "isError": false,
+      "fromRole": "dev",
+      "verdict": "ready",
+      "artifacts": [
+        "candidate.ppm"
+      ],
+      "consultations": [],
+      "error": null
+    },
+    "largeAndStaleCandidate": {
+      "comparison": {
+        "preservedOriginals": [
+          {
+            "path": "final.mp4",
+            "sha256": "stat:536870913:1796039401883",
+            "byteSize": 536870913
+          }
+        ],
+        "candidates": [
+          {
+            "path": "final-candidate.mp4",
+            "sha256": "7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+            "byteSize": 3
+          }
+        ]
+      },
+      "disk": {
+        "candidateExists": false,
+        "source": {
+          "sha256": "stat:536870913:1796039401883",
+          "byteSize": 536870913,
+          "digestKind": "stat_fingerprint"
+        }
+      }
+    },
+    "consultationRevisionPropagation": {
+      "reviewed": [
+        {
+          "initial": "parent-drafts",
+          "status": "completed",
+          "history": [
+            [
+              1,
+              null
+            ],
+            [
+              2,
+              "stage:dev"
+            ]
+          ],
+          "ev": [
+            [
+              3.3,
+              "parent-set",
+              false
+            ],
+            [
+              231.4,
+              "visionReady",
+              "ok"
+            ],
+            [
+              232.9,
+              "delegated",
+              "ready"
+            ],
+            [
+              233.2,
+              "parentSetAfterConsult",
+              "ok"
+            ],
+            [
+              233.5,
+              "parentReadyRev",
+              2
+            ]
+          ]
+        },
+        {
+          "initial": "child-drafts",
+          "status": "blocked",
+          "history": [
+            [
+              1,
+              null
+            ],
+            [
+              2,
+              "stage:vision"
+            ]
+          ],
+          "ev": [
+            [
+              1.9,
+              "child-set",
+              false
+            ],
+            [
+              2.1,
+              "hostAbort",
+              "vision"
+            ],
+            [
+              224.2,
+              "childAbortedBeforeHandoff",
+              null
+            ],
+            [
+              225.2,
+              "delegated",
+              "revision_preempted"
+            ],
+            [
+              225.5,
+              "parentSetAfterConsult",
+              "Active Mandate was revised externally (rev 2 > 1); await preemption before updating acceptance."
+            ],
+            [
+              226,
+              "parentReadyRev",
+              1
+            ],
+            [
+              228.4,
+              "extraParentTurn",
+              null
+            ]
+          ]
+        }
+      ],
+      "bridgeCallbackOnly_tempProbe": [
+        {
+          "initial": "parent-drafts",
+          "status": "completed",
+          "history": [
+            [
+              1,
+              null
+            ],
+            [
+              2,
+              "stage:dev"
+            ]
+          ],
+          "ev": [
+            [
+              4.2,
+              "parent-set",
+              false
+            ],
+            [
+              231.8,
+              "visionReady",
+              "ok"
+            ],
+            [
+              233.2,
+              "delegated",
+              "ready"
+            ],
+            [
+              233.7,
+              "parentSetAfterConsult",
+              "ok"
+            ],
+            [
+              234.3,
+              "parentReadyRev",
+              2
+            ]
+          ]
+        },
+        {
+          "initial": "child-drafts",
+          "status": "blocked",
+          "history": [
+            [
+              1,
+              null
+            ],
+            [
+              2,
+              "stage:vision"
+            ]
+          ],
+          "ev": [
+            [
+              2,
+              "child-set",
+              false
+            ],
+            [
+              225.1,
+              "visionReady",
+              "ok"
+            ],
+            [
+              225.7,
+              "delegated",
+              "ready"
+            ],
+            [
+              225.9,
+              "parentSetAfterConsult",
+              "Active Mandate was revised externally (rev 2 > 1); await preemption before updating acceptance."
+            ],
+            [
+              226.1,
+              "parentReadyRev",
+              1
+            ],
+            [
+              227.3,
+              "extraParentTurn",
+              null
+            ]
+          ]
+        }
+      ],
+      "bridgeAndParentContext_tempProbe": [
+        {
+          "initial": "parent-drafts",
+          "status": "completed",
+          "history": [
+            [
+              1,
+              null
+            ],
+            [
+              2,
+              "stage:dev"
+            ]
+          ],
+          "ev": [
+            [
+              4.2,
+              "parent-set",
+              false
+            ],
+            [
+              231.1,
+              "visionReady",
+              "ok"
+            ],
+            [
+              232.4,
+              "delegated",
+              "ready"
+            ],
+            [
+              232.7,
+              "parentSetAfterConsult",
+              "ok"
+            ],
+            [
+              233,
+              "parentReadyRev",
+              2
+            ]
+          ]
+        },
+        {
+          "initial": "child-drafts",
+          "status": "completed",
+          "history": [
+            [
+              1,
+              null
+            ],
+            [
+              2,
+              "stage:vision"
+            ]
+          ],
+          "ev": [
+            [
+              2.3,
+              "child-set",
+              false
+            ],
+            [
+              226.4,
+              "visionReady",
+              "ok"
+            ],
+            [
+              227.4,
+              "delegated",
+              "ready"
+            ],
+            [
+              227.8,
+              "parentSetAfterConsult",
+              "ok"
+            ],
+            [
+              228.2,
+              "parentReadyRev",
+              2
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -5,13 +5,18 @@ export type WorkspaceMode = "inherit" | "worktree";
 export type SessionReuseMode = "fresh" | "reuse";
 export type JoinStrategy = "all" | "any";
 export type FlowLeaseMode = "read" | "write_main" | "write_worktree";
-export type FlowPreset = "linear" | "fan_out_join" | "contract_parallel_verify" | "experiment_loop" | "custom";
+export type FlowPreset = "linear" | "fan_out_join" | "contract_parallel_verify" | "experiment_loop" | "interrogate" | "custom";
 export type SessionResidency = "none" | "warm" | "hibernated" | "disposed";
 export type NodeStatus = "pending" | "ready" | "running" | "waiting_input" | "retrying" | "invalidated" | "succeeded" | "blocked" | "violation" | "failed" | "skipped" | "cancelled";
 export type FlowMachineStatus = "draft" | "running" | "waiting_input" | "interrupted" | "completed" | "blocked" | "stagnated" | "rejected_max_rounds" | "violation" | "aborted_by_supervisor" | "failed" | "cancelled";
 
+export type AssertionOp = "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "contains" | "regex";
+export interface CheckAssertionSpec {
+  id: string; label?: string; command?: string; filePath?: string; field?: string;
+  op: AssertionOp; value: number | string | boolean; required?: boolean;
+}
 export interface NodeBrief { owns: string; nonGoals?: string[]; acceptance: string[]; contextRefs?: string[] }
-export interface GateNodeConfig { command: string; cwd?: string; timeoutSec?: number; expectExitCode?: number; parseJsonMetricsPath?: string; repairTargetNodeId?: string }
+export interface GateNodeConfig { command: string; cwd?: string; timeoutSec?: number; expectExitCode?: number; parseJsonMetricsPath?: string; repairTargetNodeId?: string; assertions?: CheckAssertionSpec[]; optional?: boolean }
 export interface MergeNodeConfig { sourceNodeIds: string[]; landingMode?: "apply" | "branch_preview"; conflictPolicy?: "spawn_resolver" | "ask_human" | "fail"; resolverRoleId?: string }
 export type HumanNodeMode = "approval" | "input";
 export type HumanOptionAction = "proceed" | "hold" | "cancel";
@@ -22,7 +27,7 @@ export interface FlowNodeSpec {
   tools?: string[]; writableScope?: string[]; workspace?: WorkspaceMode; worktreeGroup?: string;
   sessionMode?: SessionReuseMode; sessionGroup?: string; parentGroupId?: string; phaseTools?: string[];
   lockedProtected?: string[]; requiredArtifacts?: string[]; requiredChecks?: string[];
-  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[];
+  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; checkAssertions?: CheckAssertionSpec[];
   isWorkflowPhase?: boolean; isFinalWorkflowPhase?: boolean; localRepairBudget?: number;
   fallbackModels?: string[]; repairTargetNodeId?: string; maxAttempts?: number; stallTimeoutSec?: number; skipOnUpstreamFail?: boolean;
   gate?: GateNodeConfig; merge?: MergeNodeConfig; human?: HumanNodeConfig;
@@ -30,11 +35,12 @@ export interface FlowNodeSpec {
 export interface FlowPolicies {
   maxConcurrency: number; maxRepairRounds: number; workspaceStrategy: "auto_worktree" | "strict_scope" | "inherit_only";
   pauseOnWaitingInput: "branch_only" | "whole_flow"; enableSessionReuse: boolean;
+  escalationBrainModel?: string; escalateAfterFailures?: number;
 }
 export const DEFAULT_FLOW_POLICIES: FlowPolicies = {
   maxConcurrency: 3, maxRepairRounds: 2, workspaceStrategy: "auto_worktree", pauseOnWaitingInput: "branch_only", enableSessionReuse: true,
 };
-export interface FlowGraphSpec { version: 1; goal: string; preset?: FlowPreset; nodes: FlowNodeSpec[]; policies: FlowPolicies }
+export interface FlowGraphSpec { version: 1; goal: string; preset?: FlowPreset; deliveryNodeId?: string; nodes: FlowNodeSpec[]; policies: FlowPolicies }
 export interface FlowGraphPatch { addNodes?: FlowNodeSpec[]; skipNodeIds?: string[]; rewireDeps?: Array<{ nodeId: string; dependsOn: string[] }> }
 export type GraphValidationIssueCode =
   | "empty_graph" | "invalid_node_id" | "duplicate_node_id" | "missing_dep" | "cycle_detected" | "invalid_node_config"
@@ -65,24 +71,34 @@ export interface FlowNodeRuntime {
   sessionResidency: SessionResidency; attempt: number; repairRound: number;
   activeStageId: string | null; worktreePath: string | null;
   commitRef: string | null; commitSha?: string | null;
-  currentModel: string | null; triedModels: string[];
+  currentModel: string | null; triedModels: string[]; escalatedModel?: string | null;
   lastHandoffId: string | null; lastHandoff: HandoffEnvelope | null;
   lastGateEvidence: VerificationEvidenceRecord | null;
   lastError: string | null; lastRepairFeedback: string | null;
-  lastReply?: string | null; questionPrompt?: string | null; questionsForUser: string[];
-  startedAt: string | null; endedAt: string | null;
+  lastReply?: string | null; pendingReplyText?: string | null; questionPrompt?: string | null; questionsForUser: string[];
+  parkedForWorkPackage?: boolean; parkedWorkPackageIds?: string[]; startedAt: string | null; endedAt: string | null;
+}
+
+export type WorkPackageStatus = "active" | "waiting_input" | "completed" | "blocked" | "failed" | "cancelled";
+export interface WorkPackageRecord {
+  id: string; requesterNodeId: string; targetRoleId: string;
+  requestKey?: string; replacesPackageId?: string; replacedByPackageId?: string;
+  brief: string; acceptance?: string[]; nodeIds: string[]; terminalNodeIds: string[];
+  initialHandoffId?: string | null; initialHandoff?: HandoffEnvelope | null;
+  status: WorkPackageStatus; receiptId?: string | null; createdAt: string; settledAt?: string | null;
 }
 
 export interface MandateReuseAttestation {
   nodeId: string; fromRev: number; toRev: number; reason: string; artifactShas: Record<string, string>;
-  fromGoal?: string; toGoal?: string; fromAcceptance?: string[]; toAcceptance?: string[];
+  fromGoal?: string; toGoal?: string; fromAcceptance?: string[]; toAcceptance?: string[]; fromConstraints?: string[]; toConstraints?: string[];
 }
 
 export interface FlowMachineState {
   flowId: string; mandateId: string; cwd: string; spec: FlowGraphSpec; status: FlowMachineStatus;
   nodes: Record<string, FlowNodeRuntime>; nodeOrder: string[]; waves: string[][];
   repairRound: number; maxRepairRounds: number; lastRejectionSig: string | null;
-  nextStageSeq: number; boardSeq: number; initialHandoffId: string | null; lastHandoffId: string | null;
+  nextStageSeq: number; nextWorkPackageSeq?: number; boardSeq: number; initialHandoffId: string | null; lastHandoffId: string | null;
+  deliveryNodeId?: string | null; workPackages?: Record<string, WorkPackageRecord>;
   mergedRef: string | null; mergedCommitSha?: string | null; reason?: string;
   roleSnapshots?: Record<string, RoleSpec>;
   initialMandateRev?: number; initialGoal?: string; pendingInputHeld?: boolean;
@@ -135,7 +151,7 @@ export interface FlowGraphNodeView {
   nodeId: string; title: string; kind: NodeKind; role?: string; waveIndex: number; dependsOn: string[];
   status: NodeStatus; workspace: WorkspaceMode; worktreePath: string | null; writableScope?: string[];
   sessionResidency: SessionResidency; attempt: number; repairRound: number;
-  currentModel: string | null; triedModels: string[]; activeStageId: string | null;
+  currentModel: string | null; triedModels: string[]; escalatedModel?: string | null; activeStageId: string | null;
   parentGroupId?: string; questionsForUser?: string[]; humanOptions?: string[]; humanOptionsSig?: string; summary?: string;
 }
 

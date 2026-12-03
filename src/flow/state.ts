@@ -3,7 +3,7 @@ import type { FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus
 import { buildFlowGraphSnapshot } from "./machine.ts";
 import {
   acquireFlowRoomLease, applyStageEndToRoom, buildPersistedFlowCheckpoint, cloneFlowRoomSnapshot, computeMaxIdSeq, drainPendingFlowSteers,
-  extractReusedHandoffIdsFromMachineJson, isCheckpointResumable, mapFlowRunStatusToRoomStatus, markInterruptedStagesAndEntries, parseDirectedSteer, recoverInterruptedMachineJson,
+  extractReusedHandoffIdsFromMachineJson, formatWorkerSteerPayload, isCheckpointResumable, mapFlowRunStatusToRoomStatus, markInterruptedStagesAndEntries, parseDirectedSteer, recoverInterruptedMachineJson,
   snapshotFromCheckpoint, syncSteerRecord, updateJsonGoalField, type ActiveStageControls, type FlowObserver, type FlowRoomSnapshot, type StageTurnSummaryLike,
 } from "./state-helpers.ts";
 
@@ -267,13 +267,14 @@ export class FlowRoomManager {
     };
   }
 
-  async postUserSteer(message: string, ctx?: any): Promise<{
+  async postUserSteer(message: string, ctx?: any, opts?: { source?: "user" | "coordinator"; evidenceRef?: string }): Promise<{
     steerId?: string; deliveryState: "delivered_to_stage" | "saved_pending_delivery";
     savedToCheckpoint: boolean; delivered: boolean; queuedForRole?: string; activeStageId: string | null;
   }> {
     const clean = message.trim();
     if (!clean) return { deliveryState: "saved_pending_delivery", savedToCheckpoint: false, delivered: false, activeStageId: this.activeStageId };
     const { text: steerText, targetRole } = parseDirectedSteer(clean), now = new Date().toISOString();
+    const source = opts?.source, evidenceRef = opts?.evidenceRef?.trim() || undefined;
     const topControl = this.controlStack.at(-1) ?? null, currentStageId = topControl?.stageId ?? this.activeStageId;
     const activeStage = currentStageId ? this.stages.find((s) => s.stageId === currentStageId) : undefined;
     const ownsLive = this.hasActiveLeaseOwnership();
@@ -281,12 +282,12 @@ export class FlowRoomManager {
 
     let steerId: string | undefined, savedToCheckpoint = false;
     if (this.store && !this.store.isClosed() && this.flowId) {
-      const appended = this.store.appendFlowSteer(this.flowId, { text: steerText, targetRole: targetRole ?? null, createdAt: now });
+      const appended = this.store.appendFlowSteer(this.flowId, { text: steerText, targetRole: targetRole ?? null, ...(source ? { source } : {}), ...(evidenceRef ? { evidenceRef } : {}), createdAt: now });
       steerId = appended.steerId; savedToCheckpoint = true;
       this.syncSteerIntoMemory(appended, canDeliverNow, currentStageId);
     } else {
       this.seq += 1;
-      const localSteer: FlowUserSteer = { steerId: `local-${this.seq}`, text: steerText, ...(targetRole ? { targetRole } : {}), createdAt: now };
+      const localSteer: FlowUserSteer = { steerId: `local-${this.seq}`, text: steerText, ...(targetRole ? { targetRole } : {}), ...(source ? { source } : {}), ...(evidenceRef ? { evidenceRef } : {}), createdAt: now };
       steerId = localSteer.steerId;
       this.syncSteerIntoMemory(localSteer, canDeliverNow, currentStageId);
     }
@@ -296,8 +297,8 @@ export class FlowRoomManager {
       const claimed = savedToCheckpoint && this.store && this.flowId && steerId
         ? this.store.markFlowSteersConsumed(this.flowId, [steerId], currentStageId) > 0 : true;
       if (claimed) {
-        await topControl.controls.steer(steerText);
-        if (activeStage) activeStage.notes.push(`你插话: ${steerText}`);
+        await topControl.controls.steer(formatWorkerSteerPayload(steerText, source, evidenceRef));
+        if (activeStage) activeStage.notes.push(`${source === "coordinator" ? "协调员目检" : "你插话"}: ${steerText}`);
         const hit = steerId ? this.userSteers.find((u) => u.steerId === steerId) : undefined;
         if (hit) { hit.consumedAt = now; hit.consumedByStage = currentStageId; }
         delivered = true;
@@ -414,6 +415,10 @@ export class FlowRoomManager {
       if (rec) { this.machineStateJson = rec.machineStateJson; this.graphSnapshot = rec.graphSnapshot; }
       return this.settleRoom(pausedReason, ctx, undefined);
     }
+    if (this.cancelled && result.status !== "completed") {
+      this.reason = result.reason || "Cancelled by user"; this.status = "cancelled";
+      return this.settleRoom(this.reason, ctx, buildSettlement);
+    }
     this.reason = result.reason; this.status = mapFlowRunStatusToRoomStatus(result.status);
     if (result.status === "rejected_max_rounds" || result.status === "stagnated") {
       this.seq += 1;
@@ -423,8 +428,11 @@ export class FlowRoomManager {
   }
   failFlow(error: unknown, ctx?: any, buildSettlement?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot {
     if (this.disposed) return this.getSnapshot();
-    this.stopSteerPoll(); this.pauseRequestedReason = null; const msg = error instanceof Error ? error.message : String(error);
-    this.endedAt = new Date().toISOString(); this.status = "failed"; this.reason = msg; this.seq += 1;
+    this.stopSteerPoll(); const wasPause = Boolean(this.pauseRequestedReason); this.pauseRequestedReason = null;
+    const msg = error instanceof Error ? error.message : String(error);
+    this.endedAt = new Date().toISOString();
+    if (this.cancelled && !wasPause) { this.status = "cancelled"; this.reason = "Cancelled by user"; return this.settleRoom(this.reason, ctx, buildSettlement); }
+    this.status = "failed"; this.reason = msg; this.seq += 1;
     this.entries.push({ id: `err-${this.seq}`, side: "left", speaker: "flow", target: "user", badge: "✕ 错误", tone: "error", text: msg, timestamp: this.endedAt });
     return this.settleRoom(msg, ctx, buildSettlement);
   }

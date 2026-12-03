@@ -2,25 +2,25 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import {
-  diffSnapshots, findBoundaryViolations, matchesGlobList, normalizeRelPath, snapshotWorkspace,
+  computeSnapshotFingerprint, diffSnapshots, findBoundaryViolations, matchesGlobList, normalizeRelPath, snapshotWorkspace,
   type SnapshotEntry,
 } from "../core/fs.ts";
 import { collectObservedExternalSources, verifyExternalEvidenceRef } from "../core/external-sources.ts";
 import { hasWriteBoundary, isCompanionTool, isPhysicallyReadOnlyTurn, isRoleReadOnly, isValidExecutionEvidence } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type {
-  ArtifactRecord, ConsultationRecord, EvidenceContractSpec, ExpectedCoverageSpec, ExternalSourceRecord, HandoffEnvelope, HandoffVerdict,
+  ArtifactRecord, CheckAssertionSpec, ConsultationRecord, EvidenceContractSpec, ExpectedCoverageSpec, ExternalSourceRecord, HandoffEnvelope, HandoffVerdict,
   Mandate, ObservedToolCall, ReworkCategory, RoleSpec, UsageSummary, VerificationCheckItem,
   VerificationEvidenceRecord, VerificationScope, VerifiedFact,
 } from "../core/types.ts";
+import { runHandoffCheckAssertions } from "./check-assertions.ts";
 import {
-  countFileLines, extractEvidenceLineRange, isRecognizedTestCommand, MAX_LINE_CHECK_BYTES,
-  stripEvidenceSelectorAndNotes, verifyAlgoDeliverables, verifyQaTestExecution,
+  countFileLines, extractEvidenceLineRange, findUnresolvedTaskToolGaps, isRecognizedTestCommand, MAX_LINE_CHECK_BYTES,
+  stripEvidenceSelectorAndNotes, verifyAlgoDeliverables, verifyCommandExecutionEvidence, verifyQaTestExecution,
 } from "./evidence.ts";
 import {
-  aggregatePendingVerification, buildInheritedCheckSeeds, getEffectiveMandateAcceptance,
-  getEffectiveMandateConstraints, verifyAcceptanceDeliverables, verifyDeliverableCoverage,
-  verifyEvidenceGapConsistency,
+  aggregatePendingVerification, buildInheritedCheckSeeds, extractAcceptanceFileRefs, getEffectiveMandateAcceptance,
+  getEffectiveMandateConstraints, verifyAcceptanceDeliverables, verifyDeliverableCoverage, verifyEvidenceGapConsistency,
 } from "./handoff-coverage.ts";
 import {
   CREATIVE_MEDIA_EXT_RE, evaluateCreativeMediaIntegrity, IMAGE_ARTIFACT_EXT_RE,
@@ -127,7 +127,7 @@ export interface CreateHandoffInput {
   afterSnapshot?: ReadonlyMap<string, SnapshotEntry> | null; enforceConfigIntegrity?: boolean;
   observedCalls?: readonly ObservedToolCall[]; verifiedFacts?: readonly VerifiedFact[];
   verificationScope?: VerificationScope | null; expectedCoverage?: readonly ExpectedCoverageSpec[];
-  evidenceContracts?: readonly EvidenceContractSpec[]; reworkCategory?: ReworkCategory | null;
+  evidenceContracts?: readonly EvidenceContractSpec[]; checkAssertions?: readonly CheckAssertionSpec[]; reworkCategory?: ReworkCategory | null;
   openRisks?: readonly string[]; questionsForUser?: readonly string[]; feedbackForUpstream?: string | null;
   observedUsage?: UsageSummary | null; isConsultation?: boolean;
   visionCapable?: boolean | null; hasVisionConsultant?: boolean; consultations?: readonly ConsultationRecord[];
@@ -180,23 +180,29 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   }
 
   const afterPaths = [...after.keys()];
-  const candidates = new Set<string>(), deletedSet = new Set<string>(), turnChangedSet = new Set<string>();
-  if (input.baselineSnapshot) {
-    const diff = diffSnapshots(input.baselineSnapshot, after);
-    for (const relPath of [...diff.added, ...diff.modified]) {
-      if (externalConcurrentSet.has(relPath)) continue;
-      candidates.add(relPath);
-      turnChangedSet.add(relPath);
-    }
-    for (const relPath of diff.deleted) if (!externalConcurrentSet.has(relPath)) deletedSet.add(relPath);
-  }
-  const explicitRelPaths = new Set<string>();
+  const candidates = new Set<string>(), deletedSet = new Set<string>(), turnChangedSet = new Set<string>(), explicitRelPaths = new Set<string>();
+  const mutatingCallPaths = new Set(observedCalls.filter((c) => c.toolName === "write" || c.toolName === "edit" || c.toolName === "apply_patch" || c.toolName === "bash").flatMap((c) => c.touchedPaths ?? []).map((p) => normalizeRelPath(p)));
+  const writtenDigestPaths = new Set(observedCalls.flatMap((c) => Object.keys(c.writtenDigests ?? {})).map((p) => normalizeRelPath(p)));
+  const readOnlyCallPaths = new Set(observedCalls.filter((c) => c.toolName === "read" || c.toolName === "grep" || c.toolName === "glob").flatMap((c) => c.touchedPaths ?? []).map((p) => normalizeRelPath(p)));
+  const readDigestByPath = new Map<string, string>();
+  for (const c of observedCalls) if (!c.isError && c.readDigests) for (const [p, dig] of Object.entries(c.readDigests)) readDigestByPath.set(normalizeRelPath(p), dig);
   for (const artifactPath of input.artifactPaths ?? []) {
     const rel = normalizeRelPath(path.relative(input.cwd, path.resolve(input.cwd, artifactPath)));
     if (!rel || rel === ".." || rel.startsWith("../")) continue;
     explicitRelPaths.add(rel);
     if (after.has(rel)) candidates.add(rel);
     else if (input.baselineSnapshot?.has(rel)) deletedSet.add(rel);
+  }
+  if (input.baselineSnapshot) {
+    const diff = diffSnapshots(input.baselineSnapshot, after);
+    for (const relPath of [...diff.added, ...diff.modified]) {
+      if (externalConcurrentSet.has(relPath)) continue;
+      if (!explicitRelPaths.has(relPath) && !mutatingCallPaths.has(relPath) && !writtenDigestPaths.has(relPath) && readDigestByPath.has(relPath) && readDigestByPath.get(relPath) !== after.get(relPath)?.sha256) {
+        externalConcurrentSet.add(relPath); continue;
+      }
+      candidates.add(relPath); turnChangedSet.add(relPath);
+    }
+    for (const relPath of diff.deleted) if (!externalConcurrentSet.has(relPath)) deletedSet.add(relPath);
   }
 
   if (input.verdict === "ready" && !input.isConsultation && (input.role.exit.requiredArtifacts?.length ?? 0) > 0) {
@@ -211,8 +217,10 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
 
   let verificationEvidence: VerificationEvidenceRecord[] | undefined;
   const hasRequiredChecks = (input.role.exit.requiredChecks?.length ?? 0) > 0;
-  if (input.verdict === "ready" && !input.isConsultation && (input.role.exit.requireTestExecution || hasRequiredChecks)) {
-    verificationEvidence = verifyQaTestExecution(input.role.id, observedCalls, after, input.store, input.stageId, input.role.exit.requiredChecks);
+  if (input.verdict === "ready" && !input.isConsultation && (input.role.exit.requireTestExecution || input.role.exit.requireCommandVerification || hasRequiredChecks)) {
+    verificationEvidence = !input.role.exit.requireTestExecution && input.role.exit.requireCommandVerification
+      ? verifyCommandExecutionEvidence(input.role.id, observedCalls, after, input.store, input.stageId, input.role.exit.requiredChecks)
+      : verifyQaTestExecution(input.role.id, observedCalls, after, input.store, input.stageId, input.role.exit.requiredChecks);
   }
 
   const existingMandate = input.mandate ?? input.store.getActiveMandate({ ...(input.flowId ? { flowId: input.flowId } : {}), ...(input.sessionId ? { sessionId: input.sessionId } : {}) });
@@ -224,8 +232,6 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     verifyAlgoDeliverables({ roleId: input.role.id, resolvedCwd, after, afterPaths, hasBaselineSnapshot: Boolean(input.baselineSnapshot), turnChangedSet, mandateMetricsSet, explicitRelPaths });
   }
 
-  const mutatingCallPaths = new Set(observedCalls.filter((c) => c.toolName === "write" || c.toolName === "edit" || c.toolName === "apply_patch" || c.toolName === "bash").flatMap((c) => c.touchedPaths ?? []).map((p) => normalizeRelPath(p)));
-  const readOnlyCallPaths = new Set(observedCalls.filter((c) => c.toolName === "read" || c.toolName === "grep" || c.toolName === "glob").flatMap((c) => c.touchedPaths ?? []).map((p) => normalizeRelPath(p)));
   if (isRoleReadOnly(input.role) && candidates.size === 0) {
     for (const rp of readOnlyCallPaths) if (after.has(rp)) candidates.add(rp);
   }
@@ -329,77 +335,76 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   });
 
   const inspectedDigestMap: Record<string, string> = {};
-  for (const a of artifacts) if (a.role === "inspected") inspectedDigestMap[a.path] = a.sha256;
-  for (const rp of readOnlyCallPaths) {
-    if (!turnChangedSet.has(rp) && !(rp in inspectedDigestMap)) {
-      const ent = after.get(rp);
-      if (ent?.sha256) inspectedDigestMap[rp] = ent.sha256;
-    }
-  }
+  for (const a of artifacts) if (a.role === "inspected") inspectedDigestMap[a.path] = readDigestByPath.get(a.path) ?? a.sha256;
+  for (const [rp, dig] of readDigestByPath) if (!mutatingCallPaths.has(rp)) inspectedDigestMap[rp] = dig;
+  for (const rp of readOnlyCallPaths) if (!mutatingCallPaths.has(rp) && !(rp in inspectedDigestMap)) { const dig = input.baselineSnapshot?.get(rp)?.sha256 ?? after.get(rp)?.sha256; if (dig) inspectedDigestMap[rp] = dig; }
   const defaultVerifierId = input.nodeId?.trim() || input.role.id;
+  const negatedAccPaths = new Set(extractAcceptanceFileRefs(getEffectiveMandateAcceptance(mandate, { nodeAcceptance: input.nodeAcceptance })).negated.map((p) => p.toLowerCase()));
 
   const normalizeCheckItem = (raw: VerificationCheckItem): VerificationCheckItem | null => {
     const id = raw.id?.trim();
     if (!id) return null;
-    const rawArtPath = raw.artifactPath?.trim();
-    const relArtPath = rawArtPath ? normalizeRelPath(path.relative(resolvedCwd, path.resolve(resolvedCwd, rawArtPath))) : undefined;
-    const liveArt = relArtPath ? after.get(relArtPath) : undefined;
-    const evidenceRef = raw.evidenceRef?.trim();
+    const rawArtPath = raw.artifactPath?.trim(), relArtPath = rawArtPath ? normalizeRelPath(path.relative(resolvedCwd, path.resolve(resolvedCwd, rawArtPath))) : undefined;
+    const liveArt = relArtPath ? after.get(relArtPath) : undefined, evidenceRef = raw.evidenceRef?.trim();
     if (raw.status === "passed") {
-      if (relArtPath && !liveArt) throw new Error(`Cannot mark verification check "${id}" as passed: artifact "${relArtPath}" does not exist on disk.`);
+      if (relArtPath && !liveArt && !negatedAccPaths.has(relArtPath.toLowerCase())) throw new Error(`Cannot mark verification check "${id}" as passed: artifact "${relArtPath}" does not exist on disk.`);
       if (evidenceRef) verifySingleEvidenceRef(evidenceRef, `passed check "${id}"`, "verificationScope.checks");
       else if (input.role.exit.requireToolEvidence && !hasValidTool) throw new Error(`Passed verification check "${id}" requires observed tool evidence or explicit evidenceRef.`);
-      if (raw.artifactSha256?.trim() && liveArt && raw.artifactSha256.trim() !== liveArt.sha256) {
-        throw new Error(`Stale artifactSha256 on passed check "${id}" for "${relArtPath}": receipt=${raw.artifactSha256.trim().slice(0, 12)}, current=${liveArt.sha256.slice(0, 12)}.`);
-      }
+      if (raw.artifactSha256?.trim() && liveArt && raw.artifactSha256.trim() !== liveArt.sha256) throw new Error(`Stale artifactSha256 on passed check "${id}" for "${relArtPath}": receipt=${raw.artifactSha256.trim().slice(0, 12)}, current=${liveArt.sha256.slice(0, 12)}.`);
     }
-    const sha = raw.artifactSha256?.trim() || liveArt?.sha256;
-    const inputDigests: Record<string, string> = { ...(raw.inputDigests ?? {}) };
+    const sha = raw.artifactSha256?.trim() || liveArt?.sha256, inputDigests: Record<string, string> = { ...(raw.inputDigests ?? {}) };
     for (const [p, dig] of Object.entries(inspectedDigestMap)) if (p !== relArtPath && !(p in inputDigests)) inputDigests[p] = dig;
     return {
-      id, ...(raw.label?.trim() ? { label: raw.label.trim() } : {}), status: raw.status,
-      ...(relArtPath ? { artifactPath: relArtPath } : {}), ...(sha ? { artifactSha256: sha } : {}),
-      ...(evidenceRef ? { evidenceRef } : {}), ...(raw.detail?.trim() ? { detail: raw.detail.trim() } : {}),
-      verifierId: raw.verifierId?.trim() || defaultVerifierId,
-      ...(raw.scenario?.trim() ? { scenario: raw.scenario.trim() } : {}),
-      ...(Object.keys(inputDigests).length > 0 ? { inputDigests } : {}),
+      id, ...(raw.label?.trim() ? { label: raw.label.trim() } : {}), status: raw.status, ...(relArtPath ? { artifactPath: relArtPath } : {}), ...(sha ? { artifactSha256: sha } : {}),
+      ...(evidenceRef ? { evidenceRef } : {}), ...(raw.detail?.trim() ? { detail: raw.detail.trim() } : {}), verifierId: raw.verifierId?.trim() || defaultVerifierId,
+      ...(raw.scenario?.trim() ? { scenario: raw.scenario.trim() } : {}), ...(Object.keys(inputDigests).length > 0 ? { inputDigests } : {}),
       ...(raw.supersedesCheckId?.trim() ? { supersedesCheckId: raw.supersedesCheckId.trim() } : {}),
+      ...(raw.judge ? { judge: raw.judge } : {}), ...(raw.observedValue !== undefined ? { observedValue: raw.observedValue } : {}), ...(raw.expectedRule?.trim() ? { expectedRule: raw.expectedRule.trim() } : {}),
     };
   };
-
-  const normalizedChecks = input.verificationScope?.checks
-    ?.map(normalizeCheckItem)
-    .filter((c): c is VerificationCheckItem => c !== null);
-  const normalizedScope = input.verificationScope
+  const normalizedChecks = input.verificationScope?.checks?.map(normalizeCheckItem).filter((c): c is VerificationCheckItem => c !== null);
+  let normalizedScope = input.verificationScope
     ? {
         checked: input.verificationScope.checked.map((s) => s.trim()).filter(Boolean),
-        ...(input.verificationScope.unchecked?.length
-          ? { unchecked: input.verificationScope.unchecked.map((s) => s.trim()).filter(Boolean) }
-          : {}),
-        ...(input.verificationScope.environmentGaps?.length
-          ? { environmentGaps: input.verificationScope.environmentGaps.map((s) => s.trim()).filter(Boolean) }
-          : {}),
+        ...(input.verificationScope.unchecked?.length ? { unchecked: input.verificationScope.unchecked.map((s) => s.trim()).filter(Boolean) } : {}),
+        ...(input.verificationScope.environmentGaps?.length ? { environmentGaps: input.verificationScope.environmentGaps.map((s) => s.trim()).filter(Boolean) } : {}),
         ...(normalizedChecks && normalizedChecks.length > 0 ? { checks: normalizedChecks } : {}),
       }
     : undefined;
-  const mandateScopeText = [mandate.goal, ...getEffectiveMandateConstraints(mandate), ...getEffectiveMandateAcceptance(mandate, { nodeAcceptance: input.nodeAcceptance })].join("\n");
+  const effAcceptance = getEffectiveMandateAcceptance(mandate, { nodeAcceptance: input.nodeAcceptance });
+  const includeUserGlobal = input.isFinalContractStage ?? (input.toTarget === undefined || input.toTarget === "user");
+  normalizedScope = runHandoffCheckAssertions({
+    cwd: resolvedCwd, roleId: input.role.id, verdict: input.verdict, isConsultation: input.isConsultation,
+    readOnly: isRoleReadOnly(input.role), includeUserGlobal, roleAssertions: input.role.exit.checkAssertions,
+    nodeAssertions: input.checkAssertions, mandateAssertions: mandate.checkAssertions, effectiveAcceptance: effAcceptance,
+    observedCalls, stageId: input.stageId, currentTreeFp: computeSnapshotFingerprint(after), scope: normalizedScope,
+  });
+  const mandateScopeText = [mandate.goal, ...getEffectiveMandateConstraints(mandate), ...effAcceptance].join("\n");
   if (input.verdict === "ready" && !input.isConsultation) {
     const coverageSpecs = [...(input.role.exit.expectedCoverage ?? []), ...(input.expectedCoverage ?? [])];
     if (coverageSpecs.length > 0) verifyDeliverableCoverage(resolvedCwd, coverageSpecs, normalizedScope);
-    const contracts = [...(input.role.exit.evidenceContracts ?? []), ...(input.evidenceContracts ?? [])];
-    verifyEvidenceGapConsistency(resolvedCwd, observedCalls, verifiedFacts, summary, normalizedScope, contracts);
-    const includeGlobal = input.isFinalContractStage ?? (input.toTarget === undefined || input.toTarget === "user");
+    verifyEvidenceGapConsistency(resolvedCwd, observedCalls, verifiedFacts, summary, normalizedScope, [...(input.role.exit.evidenceContracts ?? []), ...(input.evidenceContracts ?? [])]);
     verifyAcceptanceDeliverables({
-      cwd: resolvedCwd, mandate, afterPaths, artifacts, observedCalls, verifiedFacts, scope: normalizedScope,
-      nodeId: input.nodeId, roleId: input.role.id, nodeAcceptance: input.nodeAcceptance,
-      readOnly: isRoleReadOnly(input.role), includeUserGlobal: includeGlobal,
+      cwd: resolvedCwd, mandate, afterPaths, artifacts, observedCalls, verifiedFacts, scope: normalizedScope, nodeId: input.nodeId, roleId: input.role.id,
+      nodeAcceptance: input.nodeAcceptance, readOnly: isRoleReadOnly(input.role), includeUserGlobal: input.isFinalContractStage ?? (input.toTarget === undefined || input.toTarget === "user"),
     });
+    const taskToolGaps = findUnresolvedTaskToolGaps(observedCalls);
+    if (taskToolGaps.length > 0) {
+      const gapDesc = taskToolGaps.map((g) => `${g.missingTool}${g.subagentRole ? ` in @${g.subagentRole}` : ""}`).join(", ");
+      throw new Error(`Role "${input.role.id}" cannot submit verdict="ready": nested task subagent failed due to missing tool(s) (${gapDesc}) without recovery. Execute directly with available tools, delegate to a capable role, or submit verdict="blocked" reporting this capability_gap.`);
+    }
+    const consults = input.consultations ?? [];
+    for (let ci = 0; ci < consults.length; ci++) {
+      const c = consults[ci]!, srcSig = (c.sourceArtifacts ?? []).map((s) => `${normalizeRelPath(s.path)}:${s.sha256}`).sort().join("|");
+      if (consults.slice(ci + 1).some((l) => l.verdict === "ready" && !l.uncoveredItems?.length && !l.verificationChecks?.some((x) => x.status !== "passed") && (c.workPackageId ? l.replacesPackageId === c.workPackageId : (l.targetRole === c.targetRole && Boolean(srcSig) && (l.sourceArtifacts ?? []).map((s) => `${normalizeRelPath(s.path)}:${s.sha256}`).sort().join("|") === srcSig)))) continue;
+      const failedChecks = (c.verificationChecks ?? []).filter((x) => x.status === "failed");
+      if (c.verdict === "rejected" || failedChecks.length > 0) {
+        const desc = failedChecks.length > 0 ? failedChecks.map((f) => `${f.id}${f.detail ? ` (${f.detail})` : ""}`).join(", ") : `verdict="${c.verdict}"`;
+        throw new Error(`Role "${input.role.id}" cannot submit verdict="ready" while delegated consultation @${c.targetRole} reported unresolved failure(s): ${desc}. Fix and re-verify or submit verdict="blocked" / "rejected".`);
+      }
+    }
     if (input.visionCapable === false && input.hasVisionConsultant === true) {
-      verifyTextOnlyVisualConsultations({
-        cwd: resolvedCwd, roleId: input.role.id, artifacts, consultations: input.consultations,
-        baselineSnapshot: input.baselineSnapshot, explicitRelPaths, afterPaths,
-        mandateScopeText, summary, verifiedFacts, scope: normalizedScope,
-      });
+      verifyTextOnlyVisualConsultations({ cwd: resolvedCwd, roleId: input.role.id, artifacts, consultations: input.consultations, baselineSnapshot: input.baselineSnapshot, explicitRelPaths, afterPaths, mandateScopeText, summary, verifiedFacts, scope: normalizedScope });
     }
   }
   const extraRisks: string[] = evaluateCreativeMediaIntegrity({

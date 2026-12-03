@@ -666,13 +666,13 @@ async function main(): Promise<void> {
   // Phase 1: Single-window baseline SuperAgent E2E
   const initialStatus = runPrintCommand("/coord status", "status-initial");
   assert(isCoordOffText(initialStatus), `Expected default standard OMP off mode, got:\n${initialStatus}`);
-  assert(hasVisibleRoleCount(initialStatus, 7), `Expected 7 visible builtin roles, got:\n${initialStatus}`);
+  assert(hasVisibleRoleCount(initialStatus, 10), `Expected 10 visible builtin roles (universal defaults + built-in packs), got:\n${initialStatus}`);
   assert(!/(?:Visible roles|可见角色|可用角色).*?\bsupervisor\b/.test(initialStatus), `Internal supervisor leaked into visible roles:\n${initialStatus}`);
   assert(initialStatus.includes("defaultRole=off"), `Expected defaultRole=off, got:\n${initialStatus}`);
   assert(initialStatus.includes("supervisorModel=@advisor"), `Expected supervisorModel=@advisor, got:\n${initialStatus}`);
   assert(initialStatus.includes("flowRoutingMode=auto"), `Expected flowRoutingMode=auto, got:\n${initialStatus}`);
   assert(!existsSync(dbPath), "Read-only /coord status should not eagerly create .omp-enhance/state.sqlite");
-  console.log("ok: default session starts in off mode (7 visible roles, internal supervisor hidden, lazy SQLite)");
+  console.log("ok: default session starts in off mode (10 visible roles, internal supervisor hidden, lazy SQLite)");
 
   const createOutput = runPrintCommand("/role create custom-auditor --project --readonly Custom auditor", "role-create");
   const rolePath = path.join(workspace, ".omp", "roles", "custom-auditor.yaml");
@@ -680,7 +680,7 @@ async function main(): Promise<void> {
   const roleYaml = readFileSync(rolePath, "utf8");
   assert(roleYaml.includes("id: custom-auditor") && roleYaml.includes("writable: []"), "Custom role YAML invalid.");
   const afterCreateStatus = runPrintCommand("/coord status", "status-after-create");
-  assert(hasVisibleRoleCount(afterCreateStatus, 8) && afterCreateStatus.includes("custom-auditor"), "Expected 8 visible roles after create.");
+  assert(hasVisibleRoleCount(afterCreateStatus, 11) && afterCreateStatus.includes("custom-auditor"), "Expected 11 visible roles after create.");
   console.log("ok: /role create wrote .omp/roles/custom-auditor.yaml (--readonly)");
 
   const overridePath = path.join(workspace, ".omp", "plugin-overrides.json");

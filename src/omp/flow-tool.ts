@@ -1,4 +1,4 @@
-import { canRoleUseCompanionTool } from "../core/policy.ts";
+import { canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import { computeSettlementKey, ProjectBusyError } from "../core/store.ts";
 import type { FlowMachineState } from "../core/types.ts";
 import { appendBoardEntrySafe, PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
@@ -7,7 +7,7 @@ import { getUnmetResumeDependencies } from "../flow/machine-helpers.ts";
 import { isCheckpointResumable, parseDirectedSteer, snapshotFromCheckpoint } from "../flow/state.ts";
 import { migrateLegacySubStateMachine, resolveLegacyTargetNodeId } from "../flow/workflow.ts";
 import { captureUserTranscriptCursor, enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
-import { classifyBusyUserInput, waitForFlowSettlement } from "./flow-input-sync.ts";
+import { classifyBusyUserInput, isReadOnlySlashCommand, waitForFlowSettlement } from "./flow-input-sync.ts";
 import { applySteerScopeRevision } from "./flow-scope-sync.ts";
 import { buildFlowToolParameters, type SchemaKitLike } from "./flow-schema.ts";
 import { executePauseFlow, executeStartFlowTool } from "./flow-tool-start.ts";
@@ -28,6 +28,7 @@ export async function executeCancelFlow(
   if (reqFlowId) {
     if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === reqFlowId) {
       const cancelled = await targetWs.room.cancelActiveFlow(ctx);
+      for (let i = 0; i < 40 && targetWs.room.getSnapshot().status === "running"; i += 1) await Bun.sleep(25);
       hub.syncGlobalUi(ctx, originWs);
       return { cancelled, cwd: targetWs.cwd, flowId: reqFlowId, status: targetWs.room.getSnapshot().status };
     }
@@ -39,6 +40,7 @@ export async function executeCancelFlow(
   }
   if (targetWs.room.hasActiveLeaseOwnership()) {
     const cancelled = await targetWs.room.cancelActiveFlow(ctx);
+    for (let i = 0; i < 40 && targetWs.room.getSnapshot().status === "running"; i += 1) await Bun.sleep(25);
     hub.syncGlobalUi(ctx, originWs);
     const snap = targetWs.room.getSnapshot();
     return { cancelled, cwd: targetWs.cwd, flowId: snap.flowId, status: snap.status };
@@ -155,10 +157,18 @@ export function registerFlowTool(
           const steerIdParam = asString(params.steerId) ?? asString(params.requestId) ?? asString(params.idempotencyKey);
           const prevCp = !targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(resolvedFlowId) : null;
           const prevMandate = prevCp && !targetWs.store.isClosed() ? targetWs.store.getMandate(prevCp.mandateId) : null;
+          const rawSteerSource = asString(params.steerSource), evidenceRef = asString(params.evidenceRef);
+          const openPendingNow = !targetWs.store.isClosed() ? targetWs.store.listOpenPendingFlowInputs(resolvedFlowId) : [];
+          const userCur = captureUserTranscriptCursor(ctx), startCur = hub.inputSync.dispatchGuard.getFlowStartCursor(resolvedFlowId);
+          const hasVerifiedNewUser = openPendingNow.length > 0 || Boolean(userCur && userCur.count > 0 && !isReadOnlySlashCommand(userCur.lastUserText) && classifyBusyUserInput(userCur.lastUserText) !== "query" && (startCur ? userCur.lastUserTurnKey !== startCur.turnKey : userCur.lastUserText.trim() !== (prevMandate?.userPrompt ?? "").trim()));
+          const forceCoord = rawSteerSource === "coordinator" || (canRoleDispatch(activeRole) && !hasVerifiedNewUser && (userCur !== null || asString(params.steerMode) === "supplement"));
+          const steerSource: "user" | "coordinator" = forceCoord ? "coordinator" : "user";
+          const attributionDowngraded = rawSteerSource === "user" && steerSource === "coordinator";
+          const verifiedUserMessage = steerSource === "user" ? (openPendingNow.at(-1)?.text ?? userCur?.lastUserText?.trim() ?? undefined) : undefined;
           const scopeRev = applySteerScopeRevision(targetWs, resolvedFlowId, params, {
-            sourceSessionId: sid, sourceMessageId: asString(params.sourceMessageId), toolCallId,
-            resolvePendingInputId: asString(params.requestId) ?? asString(params.sourceMessageId),
-            ...(!ownsLive ? { steer: { ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null } } : {}),
+            sourceSessionId: sid, sourceMessageId: asString(params.sourceMessageId), toolCallId, steerSource,
+            resolvePendingInputId: steerSource === "coordinator" ? null : (asString(params.requestId) ?? asString(params.sourceMessageId) ?? hub.inputSync.getLastInputId(sid)),
+            ...(!ownsLive ? { steer: { ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null, source: steerSource, ...(evidenceRef ? { evidenceRef } : {}) } } : {}),
           });
           if (scopeRev.conflict) return toolResult({ ok: false, conflict: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...scopeRev.conflict }, true);
           const reuseIds = Array.isArray(params.reuseNodeIds) ? params.reuseNodeIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim()) : [];
@@ -173,14 +183,15 @@ export function registerFlowTool(
               for (const ch of ho.verificationScope?.checks ?? []) for (const [ip, sha] of Object.entries(ch.inputDigests ?? {})) if (!(ip in artifactShas)) artifactShas[ip] = sha;
               return [{
                 nodeId: nid, fromRev: ho.mandateRev, toRev: scopeRev.mandate!.rev, reason, artifactShas,
-                ...(prevMandate ? { fromGoal: prevMandate.goal, fromAcceptance: prevMandate.acceptance } : {}),
-                toGoal: scopeRev.mandate!.goal, toAcceptance: scopeRev.mandate!.acceptance,
+                ...(prevMandate ? { fromGoal: prevMandate.goal, fromAcceptance: prevMandate.acceptance, fromConstraints: prevMandate.constraints } : {}),
+                toGoal: scopeRev.mandate!.goal, toAcceptance: scopeRev.mandate!.acceptance, toConstraints: scopeRev.mandate!.constraints,
               }];
             });
             if (atts.length > 0) { targetWs.room.recordReuseAttestations(atts); appendBoardEntrySafe(targetWs.store, resolvedFlowId, { kind: "gate_result", speaker: "reuse_attestation", text: JSON.stringify(atts) }); }
           }
           const scopeMeta = {
-            ...(scopeRev.steerMode ? { steerMode: scopeRev.steerMode } : {}),
+            ...(scopeRev.steerMode ? { steerMode: scopeRev.steerMode } : {}), steerSource,
+            ...(attributionDowngraded ? { attributionDowngraded: true } : {}), ...(verifiedUserMessage ? { verifiedUserMessage } : {}),
             ...(scopeRev.mandate ? {
               ...(scopeRev.scopeUpdated ? { scopeUpdated: true } : {}), mandateRev: scopeRev.mandate.rev, goal: scopeRev.mandate.goal,
               ...(scopeRev.result?.deduped ? { deduped: true, appliedRev: scopeRev.result.appliedRev, superseded: scopeRev.result.superseded } : {}),
@@ -193,7 +204,7 @@ export function registerFlowTool(
             const liveMsg = extraC.length > 0 ? `${msg}\nAdditional constraints: ${extraC.join("; ")}` : msg;
             const res = scopeRev.result?.deduped
               ? { deliveryState: "deduped", delivered: true, deduped: true, activeStageId: targetWs.room.getSnapshot().activeStageId }
-              : await targetWs.room.postUserSteer(liveMsg, ctx);
+              : await targetWs.room.postUserSteer(liveMsg, ctx, { source: steerSource, ...(evidenceRef ? { evidenceRef } : {}) });
             if (scopeRev.preemptRecommended && scopeRev.result?.changed) await targetWs.room.preemptActiveStageForRevision();
             if (params.wait === true) {
               const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, signal });
@@ -205,7 +216,7 @@ export function registerFlowTool(
           const liveCp = !targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(resolvedFlowId) : null;
           if (!liveCp) throw new Error(`Unknown flowId "${resolvedFlowId}".`);
           const appended = scopeRev.result?.steer ?? targetWs.store.appendFlowSteer(resolvedFlowId, {
-            ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null,
+            ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null, source: steerSource, ...(evidenceRef ? { evidenceRef } : {}),
           });
           if (!targetWs.room.isRunning() && targetWs.room.getSnapshot().flowId === resolvedFlowId && liveCp.status !== "running") {
             const updatedCp = targetWs.store.getFlowCheckpoint(resolvedFlowId);
@@ -252,7 +263,7 @@ export function registerFlowTool(
               const choices = candidates.map((c) => `${c.flowId} (${c.cwd}) [${c.status}: ${c.goal}]`).join("; ");
               return toolResult({
                 started: false, resumed: false, ok: false, ambiguous: true, requiresFlowId: true, ...(reqCwd ? { cwd: scopeWorkspaces[0]!.cwd } : {}),
-                candidates: candidates.map(({ cwd, flowId, status, goal, waitingNodes }) => ({ cwd, flowId, status, goal, ...(waitingNodes ? { waitingNodes } : {}) })),
+                candidates: candidates.map(({ cwd, flowId, status, goal, waitingNodes, recoverySummary }) => ({ cwd, flowId, status, goal, ...(waitingNodes ? { waitingNodes } : {}), ...(recoverySummary ? { recoverySummary } : {}) })),
                 error: `Multiple waiting/resumable Flows exist; specify flowId or cwd (${choices}).`,
               }, true);
             }

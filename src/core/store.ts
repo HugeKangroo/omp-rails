@@ -153,12 +153,12 @@ export class EnhanceStore {
     return db ? db.transaction(() => recordPendingFlowInputTx(db, input, nowIso())).immediate() : null;
   }
 
-  resolvePendingFlowInput(flowId: string, opts: { inputId?: string; classification?: PendingInputClassification; status?: PendingInputStatus } = {}): number {
+  resolvePendingFlowInput(flowId: string, opts: { inputId?: string; sessionId?: string; classification?: PendingInputClassification; status?: PendingInputStatus } = {}): number {
     const db = !this.closed ? this.writeConn(false) : null;
     return db ? db.transaction(() => resolvePendingFlowInputTx(db, flowId, opts, nowIso())).immediate() : 0;
   }
 
-  listOpenPendingFlowInputs(flowId: string, maxAgeMs = 15_000): PendingFlowUserInput[] {
+  listOpenPendingFlowInputs(flowId: string, maxAgeMs?: number): PendingFlowUserInput[] {
     const db = this.readConn();
     return db ? listOpenPendingFlowInputsQuery(db, flowId, maxAgeMs) : [];
   }
@@ -322,7 +322,7 @@ export class EnhanceStore {
     if (!db || !hasTable(db, "flow_runs")) throw new Error(`Unknown flowId "${flowId}".`);
     return db.transaction(() => runAppendBoardEventTx(db, flowId, entry, nowIso())).immediate();
   }
-  listFlowBoardEvents(flowId: string, opts?: { afterSeq?: number; seqs?: readonly number[]; limit?: number; target?: string }): FlowBoardEntry[] {
+  listFlowBoardEvents(flowId: string, opts?: { afterSeq?: number; seqs?: readonly number[]; limit?: number; target?: string; latest?: boolean }): FlowBoardEntry[] {
     const db = this.readConn(); return db ? listBoardEventsQuery(db, flowId, opts) : [];
   }
 
@@ -332,7 +332,7 @@ export class EnhanceStore {
     return db.transaction(() => runSaveFlowCheckpointTx(db, cp, options)).immediate();
   }
 
-  appendFlowSteer(flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; createdAt?: string }): FlowUserSteer {
+  appendFlowSteer(flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }): FlowUserSteer {
     const db = this.writeConn(false);
     if (!db || !hasTable(db, "flow_runs")) throw new Error(`Unknown flowId "${flowId}".`);
     return db.transaction(() => runAppendFlowSteerTx(db, flowId, steer, nowIso())).immediate();
@@ -363,12 +363,12 @@ export class EnhanceStore {
   }
 
   cancelFlowCheckpoint(
-    flowId: string, expectedLeaseToken?: string | null,
+    flowId: string, expectedLeaseToken?: string | null, guard?: { expectedStatus?: string; expectedUpdatedAt?: string | null; expectedStateVersion?: number },
   ): { cancelled: boolean; checkpoint: PersistedFlowCheckpoint | null; reason?: string } {
     const ro = this.readConn();
     if (!ro || !hasTable(ro, "flow_runs")) return { cancelled: false, checkpoint: null, reason: `Unknown flowId "${flowId}".` };
     const db = this.writeConn(false)!;
-    return db.transaction(() => runCancelCheckpointTx(db, flowId, nowIso(), expectedLeaseToken)).immediate();
+    return db.transaction(() => runCancelCheckpointTx(db, flowId, nowIso(), expectedLeaseToken, guard)).immediate();
   }
 
   releaseFlowOwnership(flowId?: string | null, ownerPid?: number, expectedLeaseToken?: string | null): void {

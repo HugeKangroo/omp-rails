@@ -1261,7 +1261,7 @@ describe("entry extension (SuperAgent /coord, zero-intrusion default off, and co
     const coordPrompt = await harness.runHook("before_agent_start", { systemPrompt: ["BASE"], prompt: "plan it" });
     const systemPrompt = (coordPrompt as { systemPrompt: string[] }).systemPrompt;
     expect(systemPrompt[1]).toContain("Active Role: coordinator");
-    expect(systemPrompt[1]).toContain("## Available Specialists (Role × Project Context/Skills)");
+    expect(systemPrompt[1]).toContain("## Available Specialists (Universal Primitives × Project Context/Skills)");
     expect(systemPrompt[1]).toContain("planner");
     expect(systemPrompt[1]).toContain("## Multi-Project Active Workloads");
     expect(systemPrompt[1]).toContain("MANDATE_X");
@@ -1366,7 +1366,7 @@ describe("entry extension (SuperAgent /coord, zero-intrusion default off, and co
     await harness.runCommand("coord", "status");
     expect(harness.rawMessages.at(-1)?.excludeFromContext).toBe(true);
     expect(harness.messages.at(-1)).toContain("前台覆写角色 (dev)");
-    expect(harness.messages.at(-1)).toContain("8 个角色");
+    expect(harness.messages.at(-1)).toContain("11 个角色");
 
     await harness.runHook("session_shutdown", {});
   });

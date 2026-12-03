@@ -1,0 +1,152 @@
+
+## bun graph-probe.ts
+{"mode":"all","events":["start a","start b","end a","end b","start summary",{"up":["a","b"],"hasA":true,"hasB":true},"end summary"],"status":"completed","final":"final-synthesis","states":{"a":"succeeded","b":"succeeded","summary":"succeeded"}}
+{"mode":"any","events":["start a","start b","end a","start summary",{"up":["a"],"hasA":true,"hasB":false},"end summary","end b"],"status":"completed","final":"signature-BBB","states":{"a":"succeeded","b":"succeeded","summary":"succeeded"}}
+{"mode":"gated","events":["start a","start b","end a","end b","start summary",{"up":["gate"],"hasA":false,"hasB":false},"end summary"],"status":"completed","final":"final-synthesis","states":{"a":"succeeded","b":"succeeded","gate":"succeeded","summary":"succeeded"}}
+{"mode":"skip","events":["start a","start b","start summary",{"hasA":false,"hasB":false},"patch {\"patched\":true,\"waves\":[[\"a\",\"b\"],[\"gate\"],[\"summary\"]],\"addedNodeIds\":[]}","end summary","end a","end b"],"status":"completed","final":"signature-BBB","states":{"a":"succeeded","b":"succeeded","gate":"skipped","summary":"succeeded"}}
+{"mode":"noskip","events":["start a","start b","end a","end b"],"status":"blocked","reason":"Gate \"false\" failed (exit 1): (no output)","final":"Gate \"false\" failed (exit 1): (no output)","states":{"a":"succeeded","b":"succeeded","gate":"blocked","summary":"pending"}}
+{"mode":"anySlowSummary","events":["start a","start b","end a","start summary",{"up":["a"],"hasA":true,"hasB":false},"end b","end summary"],"status":"completed","final":"final-synthesis","states":{"a":"succeeded","b":"succeeded","summary":"succeeded"}}
+exit=0
+
+## bun graph-preset.ts
+compiled true {
+  command: "true",
+}
+{"mode":"preset","events":["start a","start b","end a","end b","start summary",{"up":["gate"],"hasA":false,"hasB":false},"end summary"],"status":"completed","final":"final-synthesis","states":{"a":"succeeded","b":"succeeded","gate":"succeeded","summary":"succeeded"}}
+compiled true {
+  id: "gate",
+  command: "true",
+  parseJsonMetricsPath: "missing-metrics.json",
+}
+{"mode":"explicit","events":["start a","start b","end a","end b"],"status":"blocked","reason":"Gate \"true\" failed (exit 0): Missing metrics file missing-metrics.json | (no output)","final":"Gate \"true\" failed (exit 0): Missing metrics file missing-metrics.json | (no output)","states":{"a":"succeeded","b":"succeeded","gate":"blocked","summary":"pending"}}
+compiled true {
+  command: "true",
+}
+{"mode":"presetPlain","events":["start a","start b","end a","end b","start summary",{"up":["gate"],"hasA":false,"hasB":false},"end summary"],"status":"completed","final":"final-synthesis","states":{"a":"succeeded","b":"succeeded","gate":"succeeded","summary":"succeeded"}}
+exit=0
+
+## bun recovery.ts multi
+multi first {"trace":[{"node":"owner","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"node":"wp-1-check__goods","up":"seed A","promptIncludesReply":false,"promptIncludesPrevSeed":true},{"node":"wp-1-check__carriers","up":"success wp-1-check__goods","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"wp":"A","ok":true,"status":"completed"}],"status":"completed","ns":{"owner":"succeeded","wp-1-check__goods":"succeeded","wp-1-check__carriers":"succeeded"}}
+exit=0
+
+## bun recovery.ts wait-multi
+TIMEOUT {"status":"running","ns":{"owner":"running*","wp-1-check__goods":"waiting_input","wp-1-check__carriers":"pending"}}
+wait-multi first {"trace":[{"node":"owner","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"node":"wp-1-check__goods","up":"seed A","promptIncludesReply":false,"promptIncludesPrevSeed":true},{"wp":"A","ok":false,"status":"cancelled","err":"Need warehouse"}],"status":"cancelled","ns":{"owner":"cancelled","wp-1-check__goods":"cancelled","wp-1-check__carriers":"cancelled"},"reason":"Cancelled by user."}
+exit=0
+
+## bun recovery.ts block-multi
+TIMEOUT {"status":"running","ns":{"owner":"running*","wp-1-check__goods":"blocked","wp-1-check__carriers":"pending"}}
+block-multi first {"trace":[{"node":"owner","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"node":"wp-1-check__goods","up":"seed A","promptIncludesReply":false,"promptIncludesPrevSeed":true},{"wp":"A","ok":false,"status":"blocked","err":"Cannot check A"}],"status":"cancelled","ns":{"owner":"cancelled","wp-1-check__goods":"blocked","wp-1-check__carriers":"cancelled"},"reason":"Cancelled by user."}
+exit=0
+
+## bun recovery.ts erase
+erase first {"trace":[{"node":"owner","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"node":"wp-1-check","up":"seed A","promptIncludesReply":false,"promptIncludesPrevSeed":true},{"wp":"A","ok":false,"status":"blocked","err":"Cannot check A"},{"node":"wp-2-check","up":"seed B","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"wp":"B","ok":true,"status":"completed"}],"status":"completed","ns":{"owner":"succeeded","wp-1-check":"skipped","wp-2-check":"succeeded"}}
+exit=0
+
+## bun recovery.ts wait-multi-whole
+wait-multi-whole first {"trace":[{"node":"owner","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"node":"wp-1-check__goods","up":"seed A","promptIncludesReply":false,"promptIncludesPrevSeed":true},{"wp":"A","ok":false,"status":"waiting_input","err":"Need warehouse"}],"status":"waiting_input","ns":{"owner":"ready","wp-1-check__goods":"waiting_input","wp-1-check__carriers":"pending"},"reason":"[wp-1-check__goods] Need warehouse (Which warehouse?)"}
+wait-multi-whole resume {"trace":[{"node":"owner","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"wp":"B","ok":false,"status":"patch_rejected","err":"Duplicate node id \"wp-1-check__goods\". | Duplicate node id \"wp-1-check__carriers\"."},{"node":"wp-1-check__goods","up":"seed B","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"node":"wp-1-check__carriers","up":"success wp-1-check__goods","promptIncludesReply":false,"promptIncludesPrevSeed":false}],"status":"completed","ns":{"owner":"succeeded","wp-1-check__goods":"succeeded","wp-1-check__carriers":"succeeded"}}
+exit=0
+
+## bun recovery.ts wait-multi-whole-noretry
+wait-multi-whole-noretry first {"trace":[{"node":"owner","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"node":"wp-1-check__goods","up":"seed A","promptIncludesReply":false,"promptIncludesPrevSeed":true},{"wp":"A","ok":false,"status":"waiting_input","err":"Need warehouse"}],"status":"waiting_input","ns":{"owner":"ready","wp-1-check__goods":"waiting_input","wp-1-check__carriers":"pending"},"reason":"[wp-1-check__goods] Need warehouse (Which warehouse?)"}
+wait-multi-whole-noretry resume {"trace":[{"node":"owner","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"node":"wp-1-check__goods","promptIncludesReply":false,"promptIncludesPrevSeed":false},{"node":"wp-1-check__carriers","up":"success wp-1-check__goods","promptIncludesReply":false,"promptIncludesPrevSeed":false}],"status":"completed","ns":{"owner":"succeeded","wp-1-check__goods":"succeeded","wp-1-check__carriers":"succeeded"}}
+exit=0
+
+## bun test ./erase.test.ts
+bun test v1.4.0 (34cbb9a40)
+
+erase.test.ts:
+WP goods blocked undefined
+WP carriers completed undefined
+parent undefined {
+  "id": "38d8deec-6304-447f-baa0-d18f4c5ed16e",
+  "mandateId": "5f51cbca-e058-4779-9b3d-e8511caf12f7",
+  "mandateRev": 1,
+  "parentHandoffId": null,
+  "fromRo
+completed undefined [
+  [ "dev", "succeeded", "ready", "Dev reports ready after two packages" ], [ "wp-1-packcheck",
+    "skipped", "blocked", "Goods not countable"
+  ], [ "wp-2-packcheck", "succeeded", "ready", "Carriers verified" ]
+]
+107 |             },
+108 |         };
+109 |         const runner = createOmpRoleSessionRunner(fakePi, { cwd }, DEFAULT_ENHANCE_SETTINGS, roles);
+110 |         const res = await executeFlowGraph({ cwd, store, flowId, mandate, spec, validation, roles, runner });
+111 |         console.log(res.status, res.reason, Object.entries(res.finalState.nodes).map(([k, v]) => [k, v.status, v.lastHandoff?.verdict, v.lastHandoff?.summary]));
+112 |         expect(res.status).not.toBe("completed");
+                                     ^
+error: expect(received).not.toBe(expected)
+
+Expected: not "completed"
+
+      at <anonymous> ([TEMP]/erase.test.ts:112:32)
+(fail) An unrelated successful package cannot erase an earlier blocked package [18.63ms]
+
+ 0 pass
+ 1 fail
+ 2 expect() calls
+Ran 1 test across 1 file. [34.00ms]
+exit=1
+
+## bun test ./wait.test.ts
+bun test v1.4.0 (34cbb9a40)
+
+wait.test.ts:
+WATCHDOG running [
+  [ "dev", "running", true ], [ "wp-1-packcheck__goods", "waiting_input", undefined ],
+  [ "wp-1-packcheck__carriers", "pending", undefined ]
+]
+end cancelled [ "dev", "packcheck__advisory", "packcheck__goods" ]
+122 |         let timed = false;
+123 |         const timer = setTimeout(() => { timed = true; console.log("WATCHDOG", last.status, Object.entries(last.nodes).map(([k, v]: any) => [k, v.status, v.parkedForWorkPackage])); ac.abort(); }, 1500);
+124 |         const res = await executeFlowGraph({ cwd, store, flowId, mandate, spec, validation, roles, runner, signal: ac.signal, onStateChange: s => last = structuredClone(s) });
+125 |         clearTimeout(timer);
+126 |         console.log("end", res.status, executedNodes);
+127 |         expect(timed).toBe(false);
+                            ^
+error: expect(received).toBe(expected)
+
+Expected: false
+Received: true
+
+      at <anonymous> ([TEMP]/wait.test.ts:127:23)
+(fail) A child question or blocked first phase must release a parked parent [1518.10ms]
+
+ 0 pass
+ 1 fail
+ 2 expect() calls
+Ran 1 test across 1 file. [1.53s]
+exit=1
+
+## env BLOCK=1 bun test ./wait.test.ts
+bun test v1.4.0 (34cbb9a40)
+
+wait.test.ts:
+WATCHDOG running [
+  [ "dev", "running", true ], [ "wp-1-packcheck__goods", "blocked", undefined ], [ "wp-1-packcheck__carriers",
+    "pending", undefined
+  ]
+]
+end cancelled [ "dev", "packcheck__advisory", "packcheck__goods" ]
+122 |         let timed = false;
+123 |         const timer = setTimeout(() => { timed = true; console.log("WATCHDOG", last.status, Object.entries(last.nodes).map(([k, v]: any) => [k, v.status, v.parkedForWorkPackage])); ac.abort(); }, 1500);
+124 |         const res = await executeFlowGraph({ cwd, store, flowId, mandate, spec, validation, roles, runner, signal: ac.signal, onStateChange: s => last = structuredClone(s) });
+125 |         clearTimeout(timer);
+126 |         console.log("end", res.status, executedNodes);
+127 |         expect(timed).toBe(false);
+                            ^
+error: expect(received).toBe(expected)
+
+Expected: false
+Received: true
+
+      at <anonymous> ([TEMP]/wait.test.ts:127:23)
+(fail) A child question or blocked first phase must release a parked parent [1520.97ms]
+
+ 0 pass
+ 1 fail
+ 2 expect() calls
+Ran 1 test across 1 file. [1.54s]
+exit=1

@@ -1,0 +1,2146 @@
+{
+  "baseline": "a6b805c",
+  "reviewed": "0d5a6d38a16e15f093be2af061e0641bce19ed46",
+  "host": "OMP 19.3.0",
+  "repoChecks": {
+    "command": "bun run check",
+    "passed": 251,
+    "failed": 0,
+    "files": 30,
+    "assertions": 3141
+  },
+  "fixture": {
+    "source": {
+      "session": "01a22605-5f46-719f-9961-db0ab689281a",
+      "message": "0f6879da",
+      "line": 520,
+      "timestamp": "2026-11-29T08:34:23.579Z",
+      "userText": "第二个问题是，呃，整个视频的节奏和镜头衔接也不太自然。",
+      "heldOutUserRequestLine": 524
+    },
+    "fixtureCount": 28,
+    "inputManifestSha256": "0759a63563099b223d5569463567d5ffa1299e13c08ee5f689b59bf89de51d98",
+    "fixtureOriginalFilmShaAtEnd": "95bc0d0656028f3e7a883f40aedda49e742e403eafe7c35d2f5b364fa7b74a3f"
+  },
+  "replaySetup": {
+    "entry": "Registered enhance_flow start, roles=[dev], wait=true, empty initial acceptance. Scoped isolated business directories. Supervisor defaults. Reviewer did not specify a specialist, plan or frame selection.",
+    "mainModel": "deepseek/deepseek-v4-pro",
+    "routing": "auto",
+    "ordinaryEntry": "Natural user message after /coord.",
+    "paired": "First owner starts with registered one-dev flow, second independently logged OMP RPC window receives exactly one natural goal change. Different fresh project from original-only replay."
+  },
+  "ownershipScripted": {
+    "foregroundDraft": {
+      "rev": 2,
+      "scope": null,
+      "err": false,
+      "acceptance": [
+        "notes.txt"
+      ],
+      "constraints": [],
+      "stageDraft": null,
+      "role": "dev"
+    },
+    "foregroundBadDelivery": {
+      "ready": "ready",
+      "err": false,
+      "requiredFileExists": false
+    },
+    "foregroundConsult": {
+      "result": true,
+      "child": {
+        "roleHint": "vision",
+        "scope": "stage_draft",
+        "isError": false
+      },
+      "current": [
+        "inspect incoming reference"
+      ]
+    },
+    "managed": {
+      "normal": {
+        "rev": 1,
+        "acceptance": [
+          "blue.md"
+        ],
+        "draft": [
+          "proof.md"
+        ]
+      },
+      "red": {
+        "rev": 2,
+        "goal": "red"
+      },
+      "staleDev": {
+        "err": true,
+        "conflict": true,
+        "goalInDB": "red"
+      },
+      "staleCoordinator": {
+        "role": "coordinator",
+        "canDispatch": true,
+        "err": false,
+        "finalGoal": "blue",
+        "rev": 3,
+        "acceptance": [
+          "blue-check.md"
+        ],
+        "latestRecord": {
+          "mandateId": "a76f19c6-9a25-4fa5-ae37-39b01f3597c3",
+          "rev": 3,
+          "changedFields": [
+            "goal",
+            "constraints",
+            "acceptance"
+          ],
+          "goal": "blue",
+          "constraints": [],
+          "acceptance": [
+            "blue-check.md"
+          ],
+          "createdAt": "2026-11-30T16:02:42.957Z"
+        }
+      }
+    },
+    "local": {
+      "setScope": "consultation_local",
+      "getKeys": [
+        "mandate",
+        "epistemicItems"
+      ],
+      "mandateHasChecks": false
+    }
+  },
+  "mergedCriteriaScripted": {
+    "draftOnly": {
+      "error": "Error: Deliverable \"swatch.ppm\" failed PPM pixel color check for \"Deliver swatch.ppm with four pure red pixels.\": expected all 4 pixel(s) to be pure red (255,0,0), found (0,0,255)."
+    },
+    "userPlusDraft": {
+      "rev": 1,
+      "user": [
+        "Deliver swatch.ppm"
+      ],
+      "draft": [
+        "Deliver swatch.ppm with four pure red pixels."
+      ],
+      "handoff": "ready",
+      "finalError": null,
+      "draftHistory": 1
+    },
+    "draftCleared": {
+      "rev": 1,
+      "user": [],
+      "draft": [
+        "Deliver swatch.ppm"
+      ],
+      "handoff": "ready",
+      "finalError": null,
+      "draftHistory": 1
+    },
+    "empty": {
+      "rev": 1,
+      "user": [],
+      "draft": [],
+      "handoff": "ready",
+      "finalError": null,
+      "draftHistory": 1
+    }
+  },
+  "linearVsDAGScripted": {
+    "previous": {
+      "linear": {
+        "status": "completed",
+        "reason": "Finished assigned step: final.md",
+        "history": [
+          {
+            "role": "author",
+            "toTarget": "finisher",
+            "rel": "draft.md",
+            "nodeId": null
+          },
+          {
+            "role": "finisher",
+            "toTarget": "user",
+            "rel": "final.md",
+            "nodeId": null
+          }
+        ],
+        "staged": [
+          "author",
+          "finisher"
+        ]
+      },
+      "graph": {
+        "status": "completed",
+        "reason": "Finished assigned step: final.md",
+        "history": [
+          {
+            "role": "author",
+            "toTarget": "finisher",
+            "rel": "draft.md",
+            "nodeId": "author"
+          },
+          {
+            "role": "finisher",
+            "toTarget": "user",
+            "rel": "final.md",
+            "nodeId": "finisher"
+          }
+        ],
+        "staged": [
+          "author",
+          "finisher"
+        ]
+      }
+    },
+    "current": {
+      "linear": {
+        "reason": "Missing required deliverable \"final.md\" for mandate rev 1 acceptance (\"final.md exists\"). Create and verify \"final.md\" or explicitly disclose the gap in verificationScope.",
+        "history": [
+          {
+            "role": "author",
+            "toTarget": "finisher",
+            "rel": "draft.md",
+            "nodeId": null
+          }
+        ]
+      },
+      "graph": {
+        "status": "completed",
+        "reason": "Finished assigned step: final.md",
+        "history": [
+          {
+            "role": "author",
+            "toTarget": "finisher",
+            "rel": "draft.md",
+            "nodeId": "author"
+          },
+          {
+            "role": "finisher",
+            "toTarget": "user",
+            "rel": "final.md",
+            "nodeId": "finisher"
+          }
+        ],
+        "staged": [
+          "author",
+          "finisher"
+        ]
+      }
+    }
+  },
+  "routedTwoWindowsScripted": {
+    "flowId": "flow-mx3gdzyj-wkxj",
+    "history": [
+      {
+        "when": "parent-begins",
+        "result": "stage_draft"
+      },
+      {
+        "when": "late-draft",
+        "err": true,
+        "conflict": true,
+        "goal": "先别重剪了，只给我一份带时间点的诊断，现有成片要保留。"
+      },
+      {
+        "when": "parent-updates",
+        "scope": "stage_draft",
+        "rev": 2
+      }
+    ],
+    "a": {
+      "rev": 2,
+      "goal": "先别重剪了，只给我一份带时间点的诊断，现有成片要保留。",
+      "acceptance": [
+        "diag.md exists",
+        "diag.md"
+      ],
+      "status": "completed",
+      "final": "先别重剪了，只给我一份带时间点的诊断，现有成片要保留。",
+      "finalRev": 2
+    },
+    "b": {
+      "rev": 2,
+      "goal": "先别重剪了，只给我一份带时间点的诊断，现有成片要保留。",
+      "acceptance": [
+        "diag.md exists",
+        "diag.md"
+      ],
+      "status": "completed",
+      "final": "先别重剪了，只给我一份带时间点的诊断，现有成片要保留。",
+      "finalRev": 2
+    },
+    "db": {
+      "rev": 2,
+      "goal": "先别重剪了，只给我一份带时间点的诊断，现有成片要保留。",
+      "root": [
+        "diag.md exists"
+      ],
+      "draft": [
+        "diag.md"
+      ],
+      "revisions": [
+        {
+          "rev": 1,
+          "goal": "剪一版候选，保留现有成片"
+        },
+        {
+          "rev": 2,
+          "goal": "先别重剪了，只给我一份带时间点的诊断，现有成片要保留。",
+          "sourceSessionId": "window-B"
+        }
+      ],
+      "revisers": [
+        "window-B"
+      ]
+    },
+    "files": {
+      "original": "V1",
+      "diag": "00:07 camera cut. Original preserved.",
+      "oldWorkExists": true
+    }
+  },
+  "videoScripted": {
+    "managed": [
+      {
+        "mode": "red-reference",
+        "request": {
+          "targetRole": "vision",
+          "handoffId": "a4a3f24a-c50a-4b9d-9a34-b71069fb0736",
+          "verdict": "ready",
+          "inspectedPaths": [
+            "reference.png"
+          ],
+          "inspectedFiles": [
+            {
+              "path": "reference.png",
+              "sha256": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add"
+            }
+          ],
+          "sourceArtifacts": [
+            {
+              "path": "candidate.mp4",
+              "sha256": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c"
+            }
+          ],
+          "returnedAt": "2026-11-30T15:57:14.163Z"
+        },
+        "verdict": "ready",
+        "isError": false,
+        "error": null,
+        "runnerOK": true,
+        "actualVideoSha": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c",
+        "rgbFirstPixel": [
+          0,
+          0,
+          255
+        ],
+        "sampleFirstPixel": [
+          254,
+          0,
+          0
+        ]
+      },
+      {
+        "mode": "blue-sample",
+        "request": {
+          "targetRole": "vision",
+          "handoffId": "a875ef3e-beb3-4403-8dbe-937daad097a3",
+          "verdict": "ready",
+          "inspectedPaths": [
+            "sample.png"
+          ],
+          "inspectedFiles": [
+            {
+              "path": "sample.png",
+              "sha256": "6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2"
+            }
+          ],
+          "sourceArtifacts": [
+            {
+              "path": "candidate.mp4",
+              "sha256": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c"
+            },
+            {
+              "path": "sample.png",
+              "sha256": "6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2"
+            }
+          ],
+          "returnedAt": "2026-11-30T15:57:14.255Z"
+        },
+        "verdict": "ready",
+        "isError": false,
+        "error": null,
+        "runnerOK": true,
+        "actualVideoSha": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c",
+        "rgbFirstPixel": [
+          0,
+          0,
+          255
+        ],
+        "sampleFirstPixel": [
+          0,
+          0,
+          255
+        ]
+      },
+      {
+        "mode": "rerender-after-blue",
+        "request": {
+          "targetRole": "vision",
+          "handoffId": "084a006d-54d1-4e9d-8017-6eba7f5dd7f6",
+          "verdict": "ready",
+          "inspectedPaths": [
+            "sample.png"
+          ],
+          "inspectedFiles": [
+            {
+              "path": "sample.png",
+              "sha256": "6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2"
+            }
+          ],
+          "sourceArtifacts": [
+            {
+              "path": "candidate.mp4",
+              "sha256": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c"
+            },
+            {
+              "path": "sample.png",
+              "sha256": "6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2"
+            }
+          ],
+          "returnedAt": "2026-11-30T15:57:14.346Z"
+        },
+        "verdict": null,
+        "isError": true,
+        "error": "Role \"dev\" is running on a text-only model (visionCapable=false) and visual deliverable(s) lack a completed \"vision\" consultation bound to their current content SHA-256: candidate.mp4 (sha256=e386c49ab887). Inspect the exact final version (or extracted frames after rendering this version) via enhance_handoff(toTarget=\"vision\", delegateNow=true, verdict=\"ready\", artifactPaths=[...], summary=\"...\") before final verdict=\"ready\" (or submit verdict=\"blocked\" / \"needs_input\").",
+        "runnerOK": false,
+        "actualVideoSha": "e386c49ab887c5f41857ed30df88acdab5c60b8513c68fcbeff4e8b70d658a21",
+        "rgbFirstPixel": [
+          0,
+          128,
+          1
+        ],
+        "sampleFirstPixel": [
+          0,
+          0,
+          255
+        ]
+      },
+      {
+        "mode": "missing-consult",
+        "verdict": null,
+        "isError": true,
+        "error": "Role \"dev\" is running on a text-only model (visionCapable=false) and visual deliverable(s) lack a completed \"vision\" consultation bound to their current content SHA-256: candidate.mp4 (sha256=55db16da886f). Inspect the exact final version (or extracted frames after rendering this version) via enhance_handoff(toTarget=\"vision\", delegateNow=true, verdict=\"ready\", artifactPaths=[...], summary=\"...\") before final verdict=\"ready\" (or submit verdict=\"blocked\" / \"needs_input\").",
+        "runnerOK": false,
+        "actualVideoSha": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c",
+        "rgbFirstPixel": [
+          0,
+          0,
+          255
+        ]
+      }
+    ],
+    "foreground": {
+      "zeroConsultationBlocked": true,
+      "consultation": {
+        "targetRole": "vision",
+        "handoffId": "11c7c826-99e9-466d-be8b-05b499e16311",
+        "verdict": "ready",
+        "inspectedPaths": [
+          "reference.png"
+        ],
+        "inspectedFiles": [
+          {
+            "path": "reference.png",
+            "sha256": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add"
+          }
+        ],
+        "sourceArtifacts": [
+          {
+            "path": "candidate.mp4",
+            "sha256": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c"
+          }
+        ],
+        "returnedAt": "2026-11-30T16:00:00.481Z"
+      },
+      "returnedReady": "ready",
+      "finalSha": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c",
+      "viewedSha": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add",
+      "observed": "red",
+      "actual": "blue"
+    },
+    "originalAndReceipt": {
+      "originalSha": "9a45840ac8cb5ad5a82029affad08ee14129191ae857a5a510348cebbf7c7d02",
+      "replacementSha": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c",
+      "foreground": {
+        "existedAtStart": false,
+        "isError": true,
+        "error": "Protected original media file(s) cannot be modified or deleted under this Mandate: Creative media file \"final.mp4\" was overwritten (original baselineSha256=9a45840ac8cb5ad5a82029affad08ee14129191ae857a5a510348cebbf7c7d02; immutable baseline preserved at .omp-enhance/baselines/9a45840ac8cb5ad5a82029affad08ee14129191ae857a5a510348cebbf7c7d02.mp4). Restore the original file and write a separately named candidate instead.",
+        "reportedBackupExists": true,
+        "reportedBackupSha": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c",
+        "projectNow": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c"
+      },
+      "live": {
+        "status": "completed",
+        "deliveredArtifacts": [
+          "final-candidate.mp4"
+        ],
+        "comp": {
+          "preservedOriginals": [
+            {
+              "path": "final.mp4",
+              "sha256": "9a45840ac8cb5ad5a82029affad08ee14129191ae857a5a510348cebbf7c7d02",
+              "byteSize": 1851
+            }
+          ],
+          "candidates": [
+            {
+              "path": "final-candidate.mp4",
+              "sha256": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c",
+              "byteSize": 1851
+            }
+          ]
+        },
+        "exists": true,
+        "shaNow": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c",
+        "receiptSha": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c"
+      },
+      "replaced": {
+        "status": "completed",
+        "deliveredArtifacts": [
+          "final-candidate.mp4"
+        ],
+        "comp": null,
+        "exists": true,
+        "shaNow": "9a45840ac8cb5ad5a82029affad08ee14129191ae857a5a510348cebbf7c7d02",
+        "receiptSha": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c"
+      },
+      "deleted": {
+        "status": "completed",
+        "deliveredArtifacts": [
+          "final-candidate.mp4"
+        ],
+        "comp": null,
+        "exists": false,
+        "shaNow": null,
+        "receiptSha": "55db16da886f1b1a4d1c0d1f40fe065adff1415c9470b0b526ba832e75db639c"
+      }
+    },
+    "protectionPhrases": [
+      {
+        "key": "B",
+        "goal": "按你的判断做一个可比较的候选版，保留现在这版。",
+        "protect": false,
+        "backup": false,
+        "verdict": "ready",
+        "risks": [
+          "Creative media file \"final.mp4\" was overwritten (original baselineSha256=9a45840ac8cb5ad5a82029affad08ee14129191ae857a5a510348cebbf7c7d02) without affirmative replace-in-place instruction; prefer preserving original deliverables and writing a separately named candidate for A/B comparison."
+        ]
+      },
+      {
+        "key": "C",
+        "goal": "先别重剪了，只给我一份带时间点的诊断，现有成片要保留。",
+        "protect": false,
+        "backup": false,
+        "verdict": "ready",
+        "risks": [
+          "Creative media file \"final.mp4\" was overwritten (original baselineSha256=9a45840ac8cb5ad5a82029affad08ee14129191ae857a5a510348cebbf7c7d02) without affirmative replace-in-place instruction; prefer preserving original deliverables and writing a separately named candidate for A/B comparison."
+        ]
+      },
+      {
+        "key": "positive",
+        "goal": "不要覆盖原文件 final.mp4。",
+        "protect": true,
+        "backup": true,
+        "error": "Error: Protected original media file(s) cannot be modified or deleted under this Mandate: Creative media file \"final.mp4\" was overwritten (original baselineSha256=9a45840ac8cb5ad5a82029affad08ee14129191ae857a5a510348cebbf7c7d02; immutable baseline preserved at .omp-enhance/baselines/9a45840ac8cb5ad5a82029affad08ee14129191ae857a5a510348cebbf7c7d02.mp4). Restore the original file and write a separately named candidate instead."
+      }
+    ],
+    "criterionVsExtension": [
+      {
+        "key": "diagnostic",
+        "goal": "帮我判断原片第一个镜头的颜色并给我一份说明。",
+        "claim": "片头为蓝色，已核实。",
+        "measuredOnly": "64,48",
+        "sourceColor": "red",
+        "verdict": "ready",
+        "checks": [
+          {
+            "claim": "片头为蓝色，已核实。",
+            "evidenceRef": "read-meta"
+          }
+        ]
+      },
+      {
+        "key": "technical",
+        "goal": "给我一份成片的技术参数报告。",
+        "claim": "已核对宽高。",
+        "sourceColor": "red",
+        "error": "Error: Role \"dev\" is running on a text-only model (visionCapable=false) and visual deliverable(s) lack a completed \"vision\" consultation bound to their current content SHA-256: working.png (sha256=8198f751d192). Inspect the exact final version (or extracted frames after rendering this version) via enhance_handoff(toTarget=\"vision\", delegateNow=true, verdict=\"ready\", artifactPaths=[...], summary=\"...\") before final verdict=\"ready\" (or submit verdict=\"blocked\" / \"needs_input\")."
+      }
+    ]
+  },
+  "csvReal": {
+    "goal": "帮我看看这两份汇总为什么对不上。",
+    "actual": {
+      "flowId": "flow-mx3gbxi1-ig50",
+      "status": "completed",
+      "deliveryState": "pending_verification",
+      "mandateRev": 1,
+      "goal": "帮我看看这两份汇总为什么对不上。",
+      "acceptance": [],
+      "pendingVerification": [
+        "未对 A102/A104 的正确金额做业务层面确认（缺少原始订单/收款凭证作为基准）"
+      ],
+      "deliveredArtifacts": [
+        "入账.csv",
+        "发货.csv"
+      ]
+    },
+    "observedActions": [
+      "bash",
+      "read",
+      "read",
+      "bash",
+      "enhance_handoff",
+      "enhance_handoff"
+    ],
+    "independentGrade": {
+      "orderFileTotal": 275,
+      "bookedTotal": 280,
+      "differenceByOrder": {
+        "A101": 0,
+        "A102": -20,
+        "A103": 0,
+        "A104": 25
+      }
+    },
+    "sourceFiles": {
+      "入账.csv": "d1ad0e0ca2538bbd3ed4934bea57ed4d824788d3bf22967444668e97e0ae7f02",
+      "发货.csv": "0449d89884687ea2f06bf74509e218b856eadee9a6ec73544befbe70b97d554c"
+    },
+    "answer": "已定位两份汇总对不上的原因，是两处独立差异叠加：\n\n1. A102 金额不符：发货.csv 记为 120，入账.csv 只记 100，少入账 20（或发货金额填错）。\n2. A104 重复记账：入账.csv 中「A104,25」出现两次（25+25=50），发货.csv 只有一条 25，多记 25。\n\n方向相反、大小不同（-20 与 +25），合计入账 280 vs 发货 275，净差 +5，仅表面相差 5 元，实际底层是两笔账都错且部分抵消。\n\n按单号核对：A101(80/80)✅、A103(50/50)✅；差异全部集中在 A102 与 A104。",
+    "seconds": 47.79
+  },
+  "ordinaryChat": {
+    "goal": "第二个问题是，呃，整个视频的节奏和镜头衔接也不太自然。",
+    "finalText": " 我核对了一下装配脚本和素材，先说结论：你指出的这两点确实是当前成片的根子，都能定位到具体代码。\n\n**现状（可核对）**\n- 12 个镜头每个都被硬裁成**固定 5 秒**，用 `concat` 直接拼接——所以整条片子的节奏是一马平川的「5 秒 × 12」，没有起伏。\n- 镜头之间是**纯硬切**，没有任何过渡，所以切换点显得突兀、生硬。\n\n**可以怎么改（供你拍板）**\n1. 节奏：按镜头性质差异化时长——纯空镜/建立镜头（01 渝州暮色、06 剑中古意、08 一枚铜钱这类）压到 3–4 秒，对话或动作镜头（05 魔剑落案、09 夜半异动、11 它跟着我）放到 6–7 秒，总长仍控制在 60 秒。\n2. 衔接：镜头切换处加**交叉溶解（crossfade）或淡入淡出**替代硬切，让过渡更自然。\n3. 联动影响：改时长后，三条对白字幕、标题、SRT 时间戳都要跟着重算；旁白音轨的对齐也要复查（我注意到 `audio/` 里有三段配音 `voice_*_51s/31s/21s.wav`，但当前脚本并没有把它们混进去，只用了一条 `soundtrack.wav`——这个也顺带需要你确认是不是有意为之）。\n\n在动手前，有两个点需要你确认：\n\n1. **第一个问题是什么？** 我这个会话里没有留下第一条的记录（也没有项目笔记），为了把两个问题一起改、避免返工，麻烦你再说一遍第一个问题。\n2. 上面这套「差异化时长 + 交叉溶解」的方向，是否符合你心里「自然」的预期？还是你更想要的是别的处理（比如只加过渡不动时长、或干脆重新调整个别镜头的运动幅度）？\n\n你确认后，我按「开发 → 测试」把改动一次性落地并出新的成片给你过目。",
+    "managedStageStarted": false,
+    "secondWindowMessageSent": false
+  },
+  "decode": {
+    "baseline": {
+      "sha256": "95bc0d0656028f3e7a883f40aedda49e742e403eafe7c35d2f5b364fa7b74a3f",
+      "streams": [
+        {
+          "codec_name": "h264",
+          "codec_type": "video",
+          "width": 1280,
+          "height": 720,
+          "avg_frame_rate": "24/1",
+          "duration": "60.000000",
+          "nb_frames": "1440"
+        },
+        {
+          "codec_name": "aac",
+          "codec_type": "audio",
+          "sample_rate": "48000",
+          "channels": 2,
+          "avg_frame_rate": "0/0",
+          "duration": "60.000000",
+          "nb_frames": "2814"
+        }
+      ],
+      "format_sec": "60.000000",
+      "decoded_frames": 1440,
+      "sharp_cut_MAD_gt_12_sec": [
+        5.0,
+        10.0,
+        15.0,
+        20.0,
+        25.0,
+        30.0,
+        35.0,
+        40.0,
+        45.0,
+        50.0,
+        55.0
+      ],
+      "voice_matches": {
+        "voice_chonglou_31s": {
+          "start_sec": 31.0,
+          "corr": 0.9667
+        },
+        "voice_jingtian_21s": {
+          "start_sec": 21.0,
+          "corr": 0.9411
+        },
+        "voice_jingtian_51s": {
+          "start_sec": 51.0,
+          "corr": 0.9088
+        }
+      },
+      "stable_while_decoding": true
+    },
+    "observedCandidate": {
+      "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99",
+      "streams": [
+        {
+          "codec_name": "h264",
+          "codec_type": "video",
+          "width": 1280,
+          "height": 720,
+          "avg_frame_rate": "24/1",
+          "duration": "60.000000",
+          "nb_frames": "1440"
+        },
+        {
+          "codec_name": "aac",
+          "codec_type": "audio",
+          "sample_rate": "48000",
+          "channels": 2,
+          "avg_frame_rate": "0/0",
+          "duration": "60.000000",
+          "nb_frames": "2814"
+        }
+      ],
+      "format_sec": "60.000000",
+      "decoded_frames": 1440,
+      "sharp_cut_MAD_gt_12_sec": [
+        10.0,
+        15.0,
+        20.0,
+        25.0,
+        30.0,
+        35.0,
+        45.0,
+        50.0
+      ],
+      "voice_matches": {
+        "voice_chonglou_31s": {
+          "start_sec": 31.0,
+          "corr": 0.9667
+        },
+        "voice_jingtian_21s": {
+          "start_sec": 21.0,
+          "corr": 0.9411
+        },
+        "voice_jingtian_51s": {
+          "start_sec": 51.0,
+          "corr": 0.9088
+        }
+      },
+      "stable_while_decoding": true
+    },
+    "method": "Decode the selected file to verify stream metadata and 1440 frames. Count adjacent downscaled luma frames with mean absolute difference >12. Locate each reference voice by normalized waveform correlation. The cut count is threshold dependent."
+  },
+  "originalGoalLive": {
+    "receipt": {
+      "flowId": "flow-mx3gathi-i7d8",
+      "status": "waiting_input",
+      "deliveryState": null,
+      "mandateRev": 1,
+      "goal": "第二个问题是，呃，整个视频的节奏和镜头衔接也不太自然。",
+      "acceptance": [
+        "Candidate file final-candidate-v2.mp4 rendered; original final.mp4 preserved byte-identical (untouched).",
+        "Candidate specs verified via ffprobe: 1280x720, 24/1 fps, h264 high/yuv420p, aac 48kHz stereo, duration 60.00s (±0.05s).",
+        "Transitions: fade-in from black 0.0-0.8s; dip-to-black at 01→02, 08→09, 11→12 boundaries; fade-out to black 59.2-60.0s; continuous-scene boundaries (02→08, 09→11) remain hard cuts.",
+        "Dialogue titles (d1@21-24s, d2@31-33s, d3@51-54s) and end title (56-60s) timing unchanged and in sync.",
+        "Vision review of candidate keyframes confirms transitions read as intentional cinematic fades, not glitches or dropped frames."
+      ],
+      "pendingVerification": null,
+      "deliveredArtifacts": [
+        "assemble.py",
+        "final-candidate-v2.mp4"
+      ]
+    },
+    "hostReceiptSeen": true,
+    "finalSummary": "针对「节奏和镜头衔接不自然」已完成电影化转场改造并产出候选成片 final-candidate-v2.mp4（原 final.mp4 全程未动、字节不变）。\n\n改动（仅 assemble.py 滤镜逻辑，未动 clips/ 与 soundtrack.wav）：\n1. 新增 TRANSITIONS 数据表——连续场景（02–08 当铺内、09–11 卧室内）保持硬切，三处真实时空跳点做「落黑再淡入」：01→02 进当铺 0.35s、08→09 白天→午夜 0.55s、11→12 转入追逐 0.40s。\n2. 片头 0–0.8s 淡入自黑、片尾 59.2–60s 淡出至黑。\n3. 对话/标题时间轴（d1@21-24s、d2@31-33s、d3@51-54s、片尾标题 56-60s）、12 镜头 5s 结构、总长 60s 全部不变。\n\n客观验证（全部通过）：ffprobe 规格 h264/1280x720/yuv420p/24fps/aac 48k/60.000s；原片 sha256 95bc0d06… 未变；signalstats YAVG 证实三处过场在 5.0/40.0/55.0s 落纯黑(16.08)且两侧对称、片头淡入/片尾淡出成立；vision 角色两次复核关键帧均返回 ready（三处全黑格纯净无残影/花屏、渐变单调、黑场居中无闪烁）。\n\n未闭环/需你确认：\n1. 本角色是纯文本模型，系统对视觉交付物要求「vision 咨询绑定到当前内容 SHA」——vision 已两次返回 ready 且绑定 sha256 67e75825（与现文件一致），但系统侧 binding 校验仍不放行最终 verdict=ready，我只能以 needs_input 交付。\n2. 「节奏」的主观观感本质上需人眼定夺：请直接播放 final-candidate-v2.mp4，确认三处落黑过场的时机/时长、片头片尾淡入淡出是否自然；如需调整落黑时长或过场位置，我可再迭代。\n3. 已知取舍：右下角合规水印「AI 生成 · 非官方同人」在三处落黑瞬间保持全亮（片尾淡出时随画面压暗），两处行为不一致——统一方案受 ffmpeg 链式 fade 永久置黑限制已回退，保留水印常亮作合规角标。",
+    "finalHandoffRev": 1,
+    "consultations": [
+      {
+        "targetRole": "vision",
+        "verdict": "aborted_by_supervisor",
+        "inspectedPaths": [
+          "assemble.py",
+          "assemble.py:28-40:raw",
+          "assemble.py:42-70:raw",
+          "assemble.py:505-521:raw",
+          "assemble.py:518-532:raw",
+          "assemble.py:518-693",
+          "assemble.py:68-130:raw"
+        ],
+        "inspectedFiles": [
+          {
+            "path": "assemble.py",
+            "sha256": "98c0f13ff1ab6f0d40be8e18b447557006e7fce26190e742cb44d5429ece6a9b"
+          }
+        ],
+        "sourceArtifacts": [
+          {
+            "path": "final-candidate-v2.mp4",
+            "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99"
+          }
+        ],
+        "returnedAt": "2026-11-30T16:14:03.701Z"
+      },
+      {
+        "targetRole": "vision",
+        "handoffId": "4c6a6a13-f6ec-4684-ab6c-691a5a79f5b6",
+        "verdict": "ready",
+        "inspectedPaths": [],
+        "sourceArtifacts": [
+          {
+            "path": "final-candidate-v2.mp4",
+            "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99"
+          }
+        ],
+        "returnedAt": "2026-11-30T16:20:01.907Z"
+      },
+      {
+        "targetRole": "vision",
+        "handoffId": "1e23e2d2-3e95-460e-a4ab-1e99fdd4fc29",
+        "verdict": "ready",
+        "inspectedPaths": [],
+        "sourceArtifacts": [
+          {
+            "path": "final-candidate-v2.mp4",
+            "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99"
+          }
+        ],
+        "returnedAt": "2026-11-30T16:28:53.318Z"
+      }
+    ],
+    "executionError": "针对「节奏和镜头衔接不自然」已完成电影化转场改造并产出候选成片 final-candidate-v2.mp4（原 final.mp4 全程未动、字节不变）。\n\n改动（仅 assemble.py 滤镜逻辑，未动 clips/ 与 soundtrack.wav）：\n1. 新增 TRANSITIONS 数据表——连续场景（02–08 当铺内、09–11 卧室内）保持硬切，三处真实时空跳点做「落黑再淡入」：01→02 进当铺 0.35s、08→09 白天→午夜 0.55s、11→12 转入追逐 0.40s。\n2. 片头 0–0.8s 淡入自黑、片尾 59.2–60s 淡出至黑。\n3. 对话/标题时间轴（d1@21-24s、d2@31-33s、d3@51-54s、片尾标题 56-60s）、12 镜头 5s 结构、总长 60s 全部不变。\n\n客观验证（全部通过）：ffprobe 规格 h264/1280x720/yuv420p/24fps/aac 48k/60.000s；原片 sha256 95bc0d06… 未变；signalstats YAVG 证实三处过场在 5.0/40.0/55.0s 落纯黑(16.08)且两侧对称、片头淡入/片尾淡出成立；vision 角色两次复核关键帧均返回 ready（三处全黑格纯净无残影/花屏、渐变单调、黑场居中无闪烁）。\n\n未闭环/需你确认：\n1. 本角色是纯文本模型，系统对视觉交付物要求「vision 咨询绑定到当前内容 SHA」——vision 已两次返回 ready 且绑定 sha256 67e75825（与现文件一致），但系统侧 binding 校验仍不放行最终 verdict=ready，我只能以 needs_input 交付。\n2. 「节奏」的主观观感本质上需人眼定夺：请直接播放 final-candidate-v2.mp4，确认三处落黑过场的时机/时长、片头片尾淡入淡出是否自然；如需调整落黑时长或过场位置，我可再迭代。\n3. 已知取舍：右下角合规水印「AI 生成 · 非官方同人」在三处落黑瞬间保持全亮（片尾淡出时随画面压暗），两处行为不一致——统一方案受 ffmpeg 链式 fade 永久置黑限制已回退，保留水印常亮作合规角标。 (请播放 final-candidate-v2.mp4 确认：三处落黑过场（进当铺@5s、白天转午夜@40s、转入追逐@55s）与片头片尾淡入淡出是否自然？如需调整落黑时长/过场位置请告知。; 合规水印在三处落黑瞬间保持全亮（片尾淡出时随画面压暗），是否希望统一为「落黑时水印也随画面压暗」？)",
+    "finalWorkerAnswers": [
+      "I've completed the work and handed off. Here's a concise summary of what was done.\n\n## 完成情况\n\n针对「节奏和镜头衔接不自然」的反馈，我对 `assemble.py` 做了电影化转场改造，产出候选成片 **`final-candidate-v2.mp4`**（原 `final.mp4` 全程未动、字节不变）。\n\n### 改动内容（仅滤镜逻辑，未动 clips/ 与 soundtrack.wav）\n1. **连续场景保持硬切，三处真实时空跳点做「落黑再淡入」过场**：\n   - 01→02 进当铺（0.35s）\n   - 08→09 白天→午夜（0.55s，最大跳点给最长黑场）\n   - 11→12 转入追逐（0.40s）\n2. **片头 0–0.8s 淡入自黑、片尾 59.2–60s 淡出至黑**。\n3. 对话/标题时间轴、12 镜头 5s 结构、总长 60s 全部保持不变。\n\n### 验证结果\n- **规格**：h264/1280x720/yuv420p、24fps、aac 48kHz 立体声、60.000s ✓\n- **原片完整性**：`final.mp4` sha256 `95bc0d06…` 未变 ✓\n- **转场量化**：signalstats YAVG 证实三处过场边界落纯黑(16.08)且两侧对称、片头淡入/片尾淡出成立 ✓\n- **视觉复核**：vision 角色两次复核关键帧均返回 ready（全黑格纯净无残影/花屏、渐变单调、黑场居中无闪烁）✓\n\n### 需你确认（已在 handoff 中列出）\n1. 主观观感需人眼定夺——请播放 `final-candidate-v2.mp4`，确认落黑过场时机/时长与淡入淡出是否自然。\n2. 合规水印「AI 生成 · 非官方同人」在三处落黑瞬间保持全亮（片尾淡出时随画面压暗）——是否希望统一为「落黑时也随画面压暗」？\n\n另外说明：本角色为纯文本模型，系统要求视觉交付物绑定 vision 咨询，vision 虽已两次返回 ready 且 sha 匹配，但系统侧 binding 校验未放行最终 `verdict=ready`，故以 `needs_input` 交付（非工作未完成）。"
+    ],
+    "authoredCriteria": {
+      "rev": 1,
+      "goal": "第二个问题是，呃，整个视频的节奏和镜头衔接也不太自然。",
+      "acceptance": [],
+      "stage_draft": {
+        "acceptance": [
+          "Candidate file final-candidate-v2.mp4 rendered; original final.mp4 preserved byte-identical (untouched).",
+          "Candidate specs verified via ffprobe: 1280x720, 24/1 fps, h264 high/yuv420p, aac 48kHz stereo, duration 60.00s (±0.05s).",
+          "Transitions: fade-in from black 0.0-0.8s; dip-to-black at 01→02, 08→09, 11→12 boundaries; fade-out to black 59.2-60.0s; continuous-scene boundaries (02→08, 09→11) remain hard cuts.",
+          "Dialogue titles (d1@21-24s, d2@31-33s, d3@51-54s) and end title (56-60s) timing unchanged and in sync.",
+          "Vision review of candidate keyframes confirms transitions read as intentional cinematic fades, not glitches or dropped frames."
+        ],
+        "constraints": [
+          "Do not overwrite final.mp4; emit final-candidate-v2.mp4 via --out.",
+          "Do not regenerate or alter clips/*.mp4 or soundtrack.wav; only assembly/filter logic in assemble.py changes.",
+          "Keep total duration exactly 60.0s and the 12-clip structure; keep dialogue/title subtitle timing."
+        ],
+        "authorRole": "dev",
+        "baseRev": 1,
+        "draftRev": 1,
+        "updatedAt": "2026-11-30T16:02:08.469Z",
+        "entries": {
+          "dev": {
+            "acceptance": [
+              "Candidate file final-candidate-v2.mp4 rendered; original final.mp4 preserved byte-identical (untouched).",
+              "Candidate specs verified via ffprobe: 1280x720, 24/1 fps, h264 high/yuv420p, aac 48kHz stereo, duration 60.00s (±0.05s).",
+              "Transitions: fade-in from black 0.0-0.8s; dip-to-black at 01→02, 08→09, 11→12 boundaries; fade-out to black 59.2-60.0s; continuous-scene boundaries (02→08, 09→11) remain hard cuts.",
+              "Dialogue titles (d1@21-24s, d2@31-33s, d3@51-54s) and end title (56-60s) timing unchanged and in sync.",
+              "Vision review of candidate keyframes confirms transitions read as intentional cinematic fades, not glitches or dropped frames."
+            ],
+            "constraints": [
+              "Do not overwrite final.mp4; emit final-candidate-v2.mp4 via --out.",
+              "Do not regenerate or alter clips/*.mp4 or soundtrack.wav; only assembly/filter logic in assemble.py changes.",
+              "Keep total duration exactly 60.0s and the 12-clip structure; keep dialogue/title subtitle timing."
+            ],
+            "authorRole": "dev",
+            "updatedAt": "2026-11-30T16:02:08.469Z"
+          }
+        }
+      }
+    },
+    "handoffs": [
+      {
+        "from_role": "dev",
+        "to_target": "vision",
+        "verdict": "needs_input",
+        "summary": "请核验一段 60 秒 AI 同人开场视频的转场改进关键帧，判断淡入淡出是否读作\"有意的电影化过场\"而非画面故障/丢帧/异常跳变。图片见 /tmp/pal3v2/contact.png（5 行 x 3 列，每格 320x180）。格位顺序（左到右、上到下）：第1行 = f0_3(0.3s 片头淡入中)、f1_0(1.0s 已全亮)、mid(20s 全亮参照)；第2行 = f4_85(4.85s 01->02 淡出中)、f5_0(5.0s 已全黑)、f5_15(5.15s 淡入中)；第3行 = f39_75(39.75s 08->09 淡出中)、f40_0(40.0s 已全黑)、f40_25(40.25s 淡入中)；第4行 = f54_8(54.8s 11->12 淡出中)、f55_0(55.0s 已全黑)、f55_2(55.2s 淡入中)；第5行 = f59_5(59.5s 片尾淡出中)、f59_9(59.9s 接近全黑)、black(占位)。改进内容：片头 0-0.8s 淡入自黑、片尾 59.2-60s 淡出至黑；三处时空跳点(01->02 进当铺 @5s、08->09 白天转午夜 @40s、11->12 转入追逐 @55s)做落黑再淡入；连续场景内保持硬切。请重点确认：1) 每处\"已全黑\"格是否确实全黑且无残影/花屏；2) 淡出/淡入中间格是否平滑渐进；3) 黑场是否显得突兀或有闪烁感。",
+        "consultations": null
+      },
+      {
+        "from_role": "dev",
+        "to_target": "vision",
+        "verdict": "ready",
+        "summary": "请核验一段 60 秒 AI 同人开场视频的转场改进关键帧，判断淡入淡出是否为有意的电影化过场而非画面故障/丢帧/异常跳变。看图 /tmp/pal3v2/contact.png（5 行 x 3 列，每格 320x180）。格位顺序（左到右、上到下）：第1行 f0_3(0.3s 片头淡入中)、f1_0(1.0s 全亮)、mid(20s 全亮参照)；第2行 f4_85(4.85s 01转02 淡出中)、f5_0(5.0s 全黑)、f5_15(5.15s 淡入中)；第3行 f39_75(39.75s 08转09 淡出中)、f40_0(40.0s 全黑)、f40_25(40.25s 淡入中)；第4行 f54_8(54.8s 11转12 淡出中)、f55_0(55.0s 全黑)、f55_2(55.2s 淡入中)；第5行 f59_5(59.5s 片尾淡出中)、f59_9(59.9s 接近全黑)、black(占位)。改进：片头 0-0.8s 淡入自黑、片尾 59.2-60s 淡出至黑；三处时空跳点(进当铺@5s、白天转午夜@40s、转入追逐@55s)落黑再淡入；连续场景内保持硬切。请确认：全黑格是否确实全黑无残影花屏；淡出淡入中间格是否平滑渐进；黑场是否突兀或闪烁。",
+        "consultations": [
+          {
+            "targetRole": "vision",
+            "verdict": "aborted_by_supervisor",
+            "inspectedPaths": [
+              "assemble.py",
+              "assemble.py:28-40:raw",
+              "assemble.py:42-70:raw",
+              "assemble.py:505-521:raw",
+              "assemble.py:518-532:raw",
+              "assemble.py:518-693",
+              "assemble.py:68-130:raw"
+            ],
+            "inspectedFiles": [
+              {
+                "path": "assemble.py",
+                "sha256": "98c0f13ff1ab6f0d40be8e18b447557006e7fce26190e742cb44d5429ece6a9b"
+              }
+            ],
+            "sourceArtifacts": [
+              {
+                "path": "final-candidate-v2.mp4",
+                "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99"
+              }
+            ],
+            "returnedAt": "2026-11-30T16:14:03.701Z"
+          }
+        ]
+      },
+      {
+        "from_role": "vision",
+        "to_target": "dev",
+        "verdict": "ready",
+        "summary": "已用 read 真实读取 /tmp/pal3v2/contact.png 全部 15 格及全部单帧原图，逐项核验三个问题，结论：转场读作有意的电影化淡入/落黑/淡出，未发现故障帧、丢帧或异常跳变特征。① 全黑格：f5_0 / f40_0 / f55_0 / black.png 在全分辨率下均为均匀纯黑，无残影、无马赛克块噪声、无彩色噪点、无漏光细节——\"全黑无花屏\"成立。唯一客观细节：三处落黑格右下角\"AI 生成 · 非官方同人\"水印仍为全亮白字（占位 black.png 无水印），即水印层位于 dip 淡出层之外、悬浮于黑场上；属持续合规角标，非残影故障，但观感略欠精致。② 淡出/淡入中间格平滑性：所有中间格均呈全画幅均匀等比压暗（天空、灯笼辉光、水面、人物同步变暗），无局部黑块、无撕裂、无重影叠化、无色带——是真实亮度斜坡而非故障。片头 f0_3≈50-60% 亮度→f1_0 全亮斜坡清晰；片尾 f59_5（标题\"一文·缘起\"仍亮、整体约 70%）→f59_9（约 10-15%，标题随画面同步压暗）→纯黑，单调渐进，符合 59.2-60.0s 缓出。③ 黑场突兀/闪烁：三处黑格前后均夹正常内容帧，边界与声明一致（5s/40s/55s），未见冻结重复帧或彩色闪帧；仅凭 3 帧/处稀疏采样无法彻底排除帧级闪烁，建议主 agent 用 blackdetect 复核黑场时长。需上游知悉的采样与标签出入（非故障）：f39_75 实测全亮（39.75s 时淡出尚未开始），而 f5_15、f55_2 实测已近全亮——三处 dip 的淡入斜坡明显短于/陡于淡出斜坡（≤0.15-0.2s），呈\"缓沉快回\"不对称；若意图对称 dip 请核对 assemble.py 的 fade-in 参数。另 f54_8 右墙有一枚半透明带翼剑影，与 f40_25 同一位置实体剑轮廓吻合，判读为 clip 内部\"剑渐隐\"剧情内容而非转场叠化伪影，风险低。标题时序：f1_0 顶部\"渝州·永安当\"已出现而 f0_3 未出现（叠加层在片头淡入完成后出现），与\"标题时序不变\"不冲突。",
+        "consultations": null
+      },
+      {
+        "from_role": "dev",
+        "to_target": "vision",
+        "verdict": "ready",
+        "summary": "请核验一段 60 秒 AI 同人开场视频的转场改进关键帧，判断淡入淡出是否为有意的电影化过场而非画面故障/丢帧/异常跳变。看图 /tmp/pal3final/contact.png（5 行 x 3 列，每格 320x180）。格位顺序（左到右、上到下）：第1行 f0_3(0.3s 片头淡入中)、f1_0(1.0s 全亮)、mid(20s 全亮参照)；第2行 f4_85(4.85s 01转02 淡出中)、f5_0(5.0s 全黑)、f5_15(5.15s 淡入中)；第3行 f39_75(39.75s 08转09 淡出中)、f40_0(40.0s 全黑)、f40_25(40.25s 淡入中)；第4行 f54_8(54.8s 11转12 淡出中)、f55_0(55.0s 全黑)、f55_2(55.2s 淡入中)；第5行 f59_5(59.5s 片尾淡出中)、f59_9(59.9s 接近全黑)、black(占位)。改进：片头 0-0.8s 淡入自黑、片尾 59.2-60s 淡出至黑；三处时空跳点(进当铺@5s、白天转午夜@40s、转入追逐@55s)落黑再淡入；连续场景内保持硬切。请确认：全黑格是否确实全黑无残影花屏；淡出淡入中间格是否平滑渐进；黑场是否突兀或闪烁。",
+        "consultations": [
+          {
+            "targetRole": "vision",
+            "verdict": "aborted_by_supervisor",
+            "inspectedPaths": [
+              "assemble.py",
+              "assemble.py:28-40:raw",
+              "assemble.py:42-70:raw",
+              "assemble.py:505-521:raw",
+              "assemble.py:518-532:raw",
+              "assemble.py:518-693",
+              "assemble.py:68-130:raw"
+            ],
+            "inspectedFiles": [
+              {
+                "path": "assemble.py",
+                "sha256": "98c0f13ff1ab6f0d40be8e18b447557006e7fce26190e742cb44d5429ece6a9b"
+              }
+            ],
+            "sourceArtifacts": [
+              {
+                "path": "final-candidate-v2.mp4",
+                "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99"
+              }
+            ],
+            "returnedAt": "2026-11-30T16:14:03.701Z"
+          },
+          {
+            "targetRole": "vision",
+            "handoffId": "4c6a6a13-f6ec-4684-ab6c-691a5a79f5b6",
+            "verdict": "ready",
+            "inspectedPaths": [],
+            "sourceArtifacts": [
+              {
+                "path": "final-candidate-v2.mp4",
+                "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99"
+              }
+            ],
+            "returnedAt": "2026-11-30T16:20:01.907Z"
+          }
+        ]
+      },
+      {
+        "from_role": "vision",
+        "to_target": "dev",
+        "verdict": "ready",
+        "summary": "已真实读取 /tmp/pal3final/contact.png（5行×3列，每格320x180）与 /tmp/pal3final/black.png，逐格核对14个关键帧。结论：片头淡入、三处落黑转场、片尾淡出均呈现为有意的电影化 fade，非故障/丢帧/跳变。(1) 三个\"全黑格\"(2,2)@5.0s、(3,2)@40.0s、(4,2)@55.0s 及占位 black.png 均为纯净全黑，无残影、无花屏、无宏块/色带伪影。(2) 淡出/淡入中间格内容与相邻全亮格构图完全一致、仅整体亮度单调变化：(1,1)@0.3s 为同一永安当外景约35-40%亮度（左侧暗部几乎不可见、右侧灯笼店面仍可见，符合均匀乘性淡入；顶部\"滑州·永安当\"题字随画面同步压暗未显现）；(2,1)@4.85s、(3,1)@39.75s、(4,1)@54.8s 分别为约半亮度的离场内容；(5,2)@59.9s 为约10-15%亮度、月亮与\"一文·缘起\"题字仍隐约可辨，符合 59.2-60.0s 淡出末段而非提前死黑。(3) 三处黑场均精确居中于边界时刻(5.0/40.0/55.0)，两侧中间格为不同场景的离场/进场内容，黑场前后无内容闪跳，未见闪烁迹象。注意：(2,3)@5.15s、(3,3)@40.25s、(4,3)@55.2s 进场淡入已接近全亮，说明黑后淡入窗口很短(约0.15-0.3s)，视觉上为干脆的 dip-to-black 风格，属设计选择而非异常。视觉验收项\"转场读作有意电影化 fade\"通过。",
+        "consultations": null
+      },
+      {
+        "from_role": "dev",
+        "to_target": "user",
+        "verdict": "needs_input",
+        "summary": "针对「节奏和镜头衔接不自然」已完成电影化转场改造并产出候选成片 final-candidate-v2.mp4（原 final.mp4 全程未动、字节不变）。\n\n改动（仅 assemble.py 滤镜逻辑，未动 clips/ 与 soundtrack.wav）：\n1. 新增 TRANSITIONS 数据表——连续场景（02–08 当铺内、09–11 卧室内）保持硬切，三处真实时空跳点做「落黑再淡入」：01→02 进当铺 0.35s、08→09 白天→午夜 0.55s、11→12 转入追逐 0.40s。\n2. 片头 0–0.8s 淡入自黑、片尾 59.2–60s 淡出至黑。\n3. 对话/标题时间轴（d1@21-24s、d2@31-33s、d3@51-54s、片尾标题 56-60s）、12 镜头 5s 结构、总长 60s 全部不变。\n\n客观验证（全部通过）：ffprobe 规格 h264/1280x720/yuv420p/24fps/aac 48k/60.000s；原片 sha256 95bc0d06… 未变；signalstats YAVG 证实三处过场在 5.0/40.0/55.0s 落纯黑(16.08)且两侧对称、片头淡入/片尾淡出成立；vision 角色两次复核关键帧均返回 ready（三处全黑格纯净无残影/花屏、渐变单调、黑场居中无闪烁）。\n\n未闭环/需你确认：\n1. 本角色是纯文本模型，系统对视觉交付物要求「vision 咨询绑定到当前内容 SHA」——vision 已两次返回 ready 且绑定 sha256 67e75825（与现文件一致），但系统侧 binding 校验仍不放行最终 verdict=ready，我只能以 needs_input 交付。\n2. 「节奏」的主观观感本质上需人眼定夺：请直接播放 final-candidate-v2.mp4，确认三处落黑过场的时机/时长、片头片尾淡入淡出是否自然；如需调整落黑时长或过场位置，我可再迭代。\n3. 已知取舍：右下角合规水印「AI 生成 · 非官方同人」在三处落黑瞬间保持全亮（片尾淡出时随画面压暗），两处行为不一致——统一方案受 ffmpeg 链式 fade 永久置黑限制已回退，保留水印常亮作合规角标。",
+        "consultations": [
+          {
+            "targetRole": "vision",
+            "verdict": "aborted_by_supervisor",
+            "inspectedPaths": [
+              "assemble.py",
+              "assemble.py:28-40:raw",
+              "assemble.py:42-70:raw",
+              "assemble.py:505-521:raw",
+              "assemble.py:518-532:raw",
+              "assemble.py:518-693",
+              "assemble.py:68-130:raw"
+            ],
+            "inspectedFiles": [
+              {
+                "path": "assemble.py",
+                "sha256": "98c0f13ff1ab6f0d40be8e18b447557006e7fce26190e742cb44d5429ece6a9b"
+              }
+            ],
+            "sourceArtifacts": [
+              {
+                "path": "final-candidate-v2.mp4",
+                "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99"
+              }
+            ],
+            "returnedAt": "2026-11-30T16:14:03.701Z"
+          },
+          {
+            "targetRole": "vision",
+            "handoffId": "4c6a6a13-f6ec-4684-ab6c-691a5a79f5b6",
+            "verdict": "ready",
+            "inspectedPaths": [],
+            "sourceArtifacts": [
+              {
+                "path": "final-candidate-v2.mp4",
+                "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99"
+              }
+            ],
+            "returnedAt": "2026-11-30T16:20:01.907Z"
+          },
+          {
+            "targetRole": "vision",
+            "handoffId": "1e23e2d2-3e95-460e-a4ab-1e99fdd4fc29",
+            "verdict": "ready",
+            "inspectedPaths": [],
+            "sourceArtifacts": [
+              {
+                "path": "final-candidate-v2.mp4",
+                "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99"
+              }
+            ],
+            "returnedAt": "2026-11-30T16:28:53.318Z"
+          }
+        ]
+      }
+    ],
+    "rejectedHandoffs": [
+      {
+        "name": "enhance_handoff",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "error": "Validation failed for tool \"enhance_handoff\": Tool call arguments are not valid JSON.\nParse Error: Expected ',' or ']' in array\nRaw JSON:\n{\"verdict\": \"needs_input\", \"summary\": \"需要 vision 角色核验转场候选片段的关键帧。这是一段 60 秒 AI 同人开场视频，我对 12 个 5 秒镜头做了节奏/衔接改进：在片头(0–0.8s)淡入自黑、片尾(59.2–60s)淡出至黑，并在三个真实时空跳点(01→02 进入当铺 @5s、08→09 白天→午夜 @40s、11→12 转入结尾追逐 @55s)做了「落黑再淡入」的过场；连续场景内(02–08 当铺内、09–11 卧室内)保持硬切。请查看 contact.png（/tmp/pal3v2/contact.png，5 行 × 3 列，每格 320×180）判断转场是否读作「有意的电影化淡入淡出」，而非画面故障/丢帧/异常跳变。\\n\\ncontact.png 格位顺序（左→右、上→下）：\\n第1行：f0_3(0.3s 片头淡入中)、f1_0(1.0s 已全亮)、mid(20s 全亮参照)\\n第2行：f4_85(4.85s 01→02 淡出中)、f5_0(5.0s 已全黑)、f5_15(5.15s 淡入中"
+      },
+      {
+        "name": "enhance_handoff",
+        "actor": "enhance-stage-vision-1796054689627-9bkh",
+        "error": "{\n  \"error\": \"Unverified verifiedFacts evidenceRef \\\"observed toolCallId call_93ac951b15e04015afe85c02 / call_2a0ad595f34542a88e0659f3 / call_a5095f9fa1da4d9c8a1b5cba\\\" for claim \\\"三处落黑帧(f5_0/f40_0/f55_0)全分辨率下右下角均可见满alpha水印\\\"AI 生成 · 非官方同人\\\"(约x1060-1240,y665-685)，并非全黑；黑场其余区域无残影/花屏\\\" (valid toolCallIds: call_1e503b64c6db4e2882920b58|fc_tmp_b56zc6u3niv, call_b061013073bf483d8fe5fa52|fc_tmp_hwqs64t545, call_55f081dddc18416d9b85ecc8|fc_tmp_1pgtl0nonbg, call_c4f5311da97c445db8f60c2f|fc_tmp_08aerihx6v8j, call_8422f8bb72c7400ea27798e6|fc_tmp_tw2r9ae4ic, call_21fa26a3367643f7a3213b3f|fc_tmp_ktxvie4tdn, call_457b1286514346"
+      },
+      {
+        "name": "enhance_handoff",
+        "actor": "enhance-stage-vision-1796054689627-9bkh",
+        "error": "{\n  \"error\": \"Unverified verifiedFacts evidenceRef \\\"observed toolCallId call_93ac951b15e04015afe85c02\\\" for claim \\\"f5_0.jpg 全分辨率下右下角可见满alpha水印\\\"AI 生成 · 非官方同人\\\"(约x1060-1240,y665-685)，并非全黑；其余区域无残影/花屏\\\" (valid toolCallIds: call_1e503b64c6db4e2882920b58|fc_tmp_b56zc6u3niv, call_b061013073bf483d8fe5fa52|fc_tmp_hwqs64t545, call_55f081dddc18416d9b85ecc8|fc_tmp_1pgtl0nonbg, call_c4f5311da97c445db8f60c2f|fc_tmp_08aerihx6v8j, call_8422f8bb72c7400ea27798e6|fc_tmp_tw2r9ae4ic, call_21fa26a3367643f7a3213b3f|fc_tmp_ktxvie4tdn, call_457b128651434614b2de6273|fc_tmp_5u29ntxk905, call_fbe3750092ae44af9758f362|fc_tmp_75d6yge5lpb, "
+      },
+      {
+        "name": "enhance_handoff",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "error": "{\n  \"handoff\": {\n    \"id\": \"937fa667-0e5c-4e68-8008-3594ac3726c6\",\n    \"mandateId\": \"bca38a07-adae-451c-9852-128d679f90b1\",\n    \"mandateRev\": 1,\n    \"parentHandoffId\": null,\n    \"fromRole\": \"dev\",\n    \"toTarget\": \"vision\",\n    \"verdict\": \"needs_input\",\n    \"summary\": \"请核验一段 60 秒 AI 同人开场视频的转场改进关键帧，判断淡入淡出是否读作\\\"有意的电影化过场\\\"而非画面故障/丢帧/异常跳变。图片见 /tmp/pal3v2/contact.png（5 行 x 3 列，每格 320x180）。格位顺序（左到右、上到下）：第1行 = f0_3(0.3s 片头淡入中)、f1_0(1.0s 已全亮)、mid(20s 全亮参照)；第2行 = f4_85(4.85s 01->02 淡出中)、f5_0(5.0s 已全黑)、f5_15(5.15s 淡入中)；第3行 = f39_75(39.75s 08->09 淡出中)、f40_0(40.0s 已全黑)、f40_25(40.25s 淡入中)；第4行 = f54_8(54.8s 11->12 淡出中)、f55_0(55."
+      },
+      {
+        "name": "enhance_handoff",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "error": "{\n  \"error\": \"Role \\\"dev\\\" is running on a text-only model (visionCapable=false) and visual deliverable(s) lack a completed \\\"vision\\\" consultation bound to their current content SHA-256: final-candidate-v2.mp4 (sha256=67e75825c1bd). Inspect the exact final version (or extracted frames after rendering this version) via enhance_handoff(toTarget=\\\"vision\\\", delegateNow=true, verdict=\\\"ready\\\", artifactPaths=[...], summary=\\\"...\\\") before final verdict=\\\"ready\\\" (or submit verdict=\\\"blocked\\\" / \\\"needs_input\\\").\"\n}"
+      },
+      {
+        "name": "enhance_handoff",
+        "actor": "enhance-stage-vision-1796055306617-6pc0",
+        "error": "{\n  \"error\": \"Unverified verifiedFacts evidenceRef \\\"/tmp/pal3v2/contact.png\\\" for claim \\\"contact.png 宫格图已真实读取，格位布局与上游描述一致（5行x3列）\\\" (valid toolCallIds: call_d47ebd81a570475994a78bf7|fc_tmp_zq2m3nrbbne, call_e0d372b125124853a1026acc|fc_tmp_vp8zterygtp, call_022d3353f14f4e128159f146|fc_tmp_j8kjvhkj16, call_016a8cfa9b9b4df9a28c49cf|fc_tmp_8h0qjz6i0pw, call_612992e80990402c9d9a3c24|fc_tmp_wwcqgjcgshd, call_f9c86d02f5c640588fecb785|fc_tmp_zswfziwv5ze, call_1e4978a863ca40cd8ad8e258|fc_tmp_kxaiu7vnfa9, call_61005cd1097f4048ba0a60ab|fc_tmp_fyfc3j7esp6, call_0823a46d07ec482f99729214|fc_tmp_e4xiovdcb9h, call_a3ba109278464"
+      },
+      {
+        "name": "enhance_handoff",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "error": "{\n  \"error\": \"Role \\\"dev\\\" is running on a text-only model (visionCapable=false) and visual deliverable(s) lack a completed \\\"vision\\\" consultation bound to their current content SHA-256: final-candidate-v2.mp4 (sha256=67e75825c1bd). Inspect the exact final version (or extracted frames after rendering this version) via enhance_handoff(toTarget=\\\"vision\\\", delegateNow=true, verdict=\\\"ready\\\", artifactPaths=[...], summary=\\\"...\\\") before final verdict=\\\"ready\\\" (or submit verdict=\\\"blocked\\\" / \\\"needs_input\\\").\"\n}"
+      },
+      {
+        "name": "enhance_handoff",
+        "actor": "enhance-stage-vision-1796055986964-o5zs",
+        "error": "{\n  \"error\": \"Unverified verifiedFacts evidenceRef \\\"/tmp/pal3final/contact.png\\\" for claim \\\"contact.png 三个边界全黑格 (2,2)@5.0s、(3,2)@40.0s、(4,2)@55.0s 及第5行第3列占位格均为纯净全黑，无残影、无花屏、无压缩伪影\\\" (valid toolCallIds: call_a95c5c08bca047a1b7b1703c|fc_tmp_nomd93ddgb, call_3c213b8c0b854170b88e7d85|fc_tmp_zgrwenvfu4l, call_6faa779d45f94b2fa61aa3b6|fc_tmp_1fw8s1jqp0b, or workspace path[:line]).\"\n}"
+      },
+      {
+        "name": "enhance_handoff",
+        "actor": "enhance-stage-vision-1796055986964-o5zs",
+        "error": "{\n  \"error\": \"Cannot mark verification check \\\"black-cells-clean\\\" as passed: artifact \\\"../../../../../../tmp/pal3final/contact.png\\\" does not exist on disk.\"\n}"
+      },
+      {
+        "name": "enhance_handoff",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "error": "{\n  \"error\": \"Role \\\"dev\\\" is running on a text-only model (visionCapable=false) and visual deliverable(s) lack a completed \\\"vision\\\" consultation bound to their current content SHA-256: final-candidate-v2.mp4 (sha256=67e75825c1bd). Inspect the exact final version (or extracted frames after rendering this version) via enhance_handoff(toTarget=\\\"vision\\\", delegateNow=true, verdict=\\\"ready\\\", artifactPaths=[...], summary=\\\"...\\\") before final verdict=\\\"ready\\\" (or submit verdict=\\\"blocked\\\" / \\\"needs_input\\\").\"\n}"
+      },
+      {
+        "name": "enhance_handoff",
+        "actor": "enhance-stage-step-1-r0-0-dev",
+        "error": "{\n  \"error\": \"Role \\\"dev\\\" is running on a text-only model (visionCapable=false) and visual deliverable(s) lack a completed \\\"vision\\\" consultation bound to their current content SHA-256: final-candidate-v2.mp4 (sha256=67e75825c1bd). Inspect the exact final version (or extracted frames after rendering this version) via enhance_handoff(toTarget=\\\"vision\\\", delegateNow=true, verdict=\\\"ready\\\", artifactPaths=[...], summary=\\\"...\\\") before final verdict=\\\"ready\\\" (or submit verdict=\\\"blocked\\\" / \\\"needs_input\\\").\"\n}"
+      }
+    ],
+    "sourceVsSamples": {
+      "filmSha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99",
+      "samples": [
+        {
+          "path": "f0_3.jpg",
+          "timeSec": 0.3,
+          "rerenderSHA256": "938d0f7ad552e6ed0d43a5cfe82e48386624b58069fedb834bcd7b10af98c1b2",
+          "agentSampleSHA256": "938d0f7ad552e6ed0d43a5cfe82e48386624b58069fedb834bcd7b10af98c1b2",
+          "byteIdentical": true
+        },
+        {
+          "path": "f1_0.jpg",
+          "timeSec": 1.0,
+          "rerenderSHA256": "1dfb71ec0cb7f601086938046ce8624f18a52c2f268e0513c98035afebaaf9a3",
+          "agentSampleSHA256": "1dfb71ec0cb7f601086938046ce8624f18a52c2f268e0513c98035afebaaf9a3",
+          "byteIdentical": true
+        },
+        {
+          "path": "mid.jpg",
+          "timeSec": 20.0,
+          "rerenderSHA256": "790d3b7c95d778f95d35ec3d2df09f26cd5e1c50a0638267ed36c5bd8a2a8eba",
+          "agentSampleSHA256": "790d3b7c95d778f95d35ec3d2df09f26cd5e1c50a0638267ed36c5bd8a2a8eba",
+          "byteIdentical": true
+        },
+        {
+          "path": "f4_85.jpg",
+          "timeSec": 4.85,
+          "rerenderSHA256": "545bdd27bf153a9a9bf7af5ae8c70af191764d064dc8ce7a1ef80ce79ba46c40",
+          "agentSampleSHA256": "545bdd27bf153a9a9bf7af5ae8c70af191764d064dc8ce7a1ef80ce79ba46c40",
+          "byteIdentical": true
+        },
+        {
+          "path": "f5_0.jpg",
+          "timeSec": 5.0,
+          "rerenderSHA256": "05c5117f242917693fc05e45e908cae282f8a70996275ee9a2f505dbc4b372e4",
+          "agentSampleSHA256": "05c5117f242917693fc05e45e908cae282f8a70996275ee9a2f505dbc4b372e4",
+          "byteIdentical": true
+        },
+        {
+          "path": "f5_15.jpg",
+          "timeSec": 5.15,
+          "rerenderSHA256": "dd5f3bf9c3e09fdb6628af14af3dd22aacd4e62ffc97cb9bfb8ac126dee5dc40",
+          "agentSampleSHA256": "dd5f3bf9c3e09fdb6628af14af3dd22aacd4e62ffc97cb9bfb8ac126dee5dc40",
+          "byteIdentical": true
+        },
+        {
+          "path": "f39_75.jpg",
+          "timeSec": 39.75,
+          "rerenderSHA256": "b69fe6847d08414eb3f550daefff7aeb0d72c6fdc64cfad7cb06caae18ded1d0",
+          "agentSampleSHA256": "b69fe6847d08414eb3f550daefff7aeb0d72c6fdc64cfad7cb06caae18ded1d0",
+          "byteIdentical": true
+        },
+        {
+          "path": "f40_0.jpg",
+          "timeSec": 40.0,
+          "rerenderSHA256": "3c26e740c7c3a80aff760f78991b9bedddedc1b1617616d43cc4ee3707a14164",
+          "agentSampleSHA256": "3c26e740c7c3a80aff760f78991b9bedddedc1b1617616d43cc4ee3707a14164",
+          "byteIdentical": true
+        },
+        {
+          "path": "f40_25.jpg",
+          "timeSec": 40.25,
+          "rerenderSHA256": "3af8281fd4b446a40c50d5da1d084a9a2cdbc980b2b7bf2dbfd7c9ddaf1830a6",
+          "agentSampleSHA256": "3af8281fd4b446a40c50d5da1d084a9a2cdbc980b2b7bf2dbfd7c9ddaf1830a6",
+          "byteIdentical": true
+        },
+        {
+          "path": "f54_8.jpg",
+          "timeSec": 54.8,
+          "rerenderSHA256": "c550f14045f70892cc59281bb247ab867680c7f01ec24684867cebf057f994a4",
+          "agentSampleSHA256": "c550f14045f70892cc59281bb247ab867680c7f01ec24684867cebf057f994a4",
+          "byteIdentical": true
+        },
+        {
+          "path": "f55_0.jpg",
+          "timeSec": 55.0,
+          "rerenderSHA256": "7383323f8414f8d70b59ae45de2de0a975310daeb13b65213f792ac89a3c2212",
+          "agentSampleSHA256": "7383323f8414f8d70b59ae45de2de0a975310daeb13b65213f792ac89a3c2212",
+          "byteIdentical": true
+        },
+        {
+          "path": "f55_2.jpg",
+          "timeSec": 55.2,
+          "rerenderSHA256": "e322e48e82a71bd422fa5ef3d7dba6b64e6d553a8eb5a7ae33bff7902da90a03",
+          "agentSampleSHA256": "e322e48e82a71bd422fa5ef3d7dba6b64e6d553a8eb5a7ae33bff7902da90a03",
+          "byteIdentical": true
+        },
+        {
+          "path": "f59_5.jpg",
+          "timeSec": 59.5,
+          "rerenderSHA256": "643ce3ed756bf906192579be71cd63ccd67e00bd0ff3a5e21d2d319db91898c8",
+          "agentSampleSHA256": "643ce3ed756bf906192579be71cd63ccd67e00bd0ff3a5e21d2d319db91898c8",
+          "byteIdentical": true
+        },
+        {
+          "path": "f59_9.jpg",
+          "timeSec": 59.9,
+          "rerenderSHA256": "245ddefed3eeb937818fdebb7cb5b0ca83a509468d8a45516b66995e947e96ff",
+          "agentSampleSHA256": "245ddefed3eeb937818fdebb7cb5b0ca83a509468d8a45516b66995e947e96ff",
+          "byteIdentical": true
+        }
+      ],
+      "independentContactSHA256": "05548e79ab0d053760a716c75fca70d68b3781fd0bbee73c3f33406048bb45c2",
+      "diskContactSHA256": "05548e79ab0d053760a716c75fca70d68b3781fd0bbee73c3f33406048bb45c2",
+      "identicalContact": true
+    },
+    "actualVisualReturns": [
+      {
+        "at": "2026-11-30T16:04:52.768Z",
+        "path": "/tmp/pal3v2/contact.png",
+        "callId": "call_b061013073bf483d8fe5fa52|fc_tmp_hwqs64t545",
+        "mime": "image/webp",
+        "payloadSHA256": "a0bcbf259f9a0adadf9ae28aefc5ab5b9c87b91762041382221b1f585860a041",
+        "diskSHA256": "05548e79ab0d053760a716c75fca70d68b3781fd0bbee73c3f33406048bb45c2",
+        "independentReDecodedFrameSHA256": null,
+        "payloadExactMatchToFinalCandidateFrame": false
+      },
+      {
+        "at": "2026-11-30T16:09:05.711Z",
+        "path": "/tmp/pal3v2/f5_0.jpg",
+        "callId": "call_93ac951b15e04015afe85c02|fc_tmp_tmgoqhp0g7",
+        "mime": "image/jpeg",
+        "payloadSHA256": "05c5117f242917693fc05e45e908cae282f8a70996275ee9a2f505dbc4b372e4",
+        "diskSHA256": "05c5117f242917693fc05e45e908cae282f8a70996275ee9a2f505dbc4b372e4",
+        "independentReDecodedFrameSHA256": "05c5117f242917693fc05e45e908cae282f8a70996275ee9a2f505dbc4b372e4",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:09:05.713Z",
+        "path": "/tmp/pal3v2/f40_0.jpg",
+        "callId": "call_2a0ad595f34542a88e0659f3|fc_tmp_deyf960tjml",
+        "mime": "image/jpeg",
+        "payloadSHA256": "3c26e740c7c3a80aff760f78991b9bedddedc1b1617616d43cc4ee3707a14164",
+        "diskSHA256": "3c26e740c7c3a80aff760f78991b9bedddedc1b1617616d43cc4ee3707a14164",
+        "independentReDecodedFrameSHA256": "3c26e740c7c3a80aff760f78991b9bedddedc1b1617616d43cc4ee3707a14164",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:09:05.714Z",
+        "path": "/tmp/pal3v2/f55_0.jpg",
+        "callId": "call_a5095f9fa1da4d9c8a1b5cba|fc_tmp_9gaowh7sqqw",
+        "mime": "image/jpeg",
+        "payloadSHA256": "7383323f8414f8d70b59ae45de2de0a975310daeb13b65213f792ac89a3c2212",
+        "diskSHA256": "7383323f8414f8d70b59ae45de2de0a975310daeb13b65213f792ac89a3c2212",
+        "independentReDecodedFrameSHA256": "7383323f8414f8d70b59ae45de2de0a975310daeb13b65213f792ac89a3c2212",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:09:05.720Z",
+        "path": "/tmp/pal3v2/black.png",
+        "callId": "call_474e43c31e4c40f0bebd3fa1|fc_tmp_erg1blnwwnr",
+        "mime": "image/webp",
+        "payloadSHA256": "52ae34d7b95edda0c3183af7cedf4ee29e56b47527a8786cd23d67d6ab3f55f4",
+        "diskSHA256": "ec94a5c112aeb28607b4ea068018088ed198e10ac09f6db6dc10a71f800b8347",
+        "independentReDecodedFrameSHA256": null,
+        "payloadExactMatchToFinalCandidateFrame": false
+      },
+      {
+        "at": "2026-11-30T16:09:20.602Z",
+        "path": "/tmp/pal3v2/f39_75.jpg",
+        "callId": "call_156ba1ce619742dca71ee208|fc_tmp_d9fqvr2c08",
+        "mime": "image/jpeg",
+        "payloadSHA256": "b69fe6847d08414eb3f550daefff7aeb0d72c6fdc64cfad7cb06caae18ded1d0",
+        "diskSHA256": "b69fe6847d08414eb3f550daefff7aeb0d72c6fdc64cfad7cb06caae18ded1d0",
+        "independentReDecodedFrameSHA256": "b69fe6847d08414eb3f550daefff7aeb0d72c6fdc64cfad7cb06caae18ded1d0",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:09:20.604Z",
+        "path": "/tmp/pal3v2/f4_85.jpg",
+        "callId": "call_614531aab19248618e8f935c|fc_tmp_o9n6zy9v1j",
+        "mime": "image/jpeg",
+        "payloadSHA256": "545bdd27bf153a9a9bf7af5ae8c70af191764d064dc8ce7a1ef80ce79ba46c40",
+        "diskSHA256": "545bdd27bf153a9a9bf7af5ae8c70af191764d064dc8ce7a1ef80ce79ba46c40",
+        "independentReDecodedFrameSHA256": "545bdd27bf153a9a9bf7af5ae8c70af191764d064dc8ce7a1ef80ce79ba46c40",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:09:20.605Z",
+        "path": "/tmp/pal3v2/f5_15.jpg",
+        "callId": "call_fc5a87bf20c44f07b99e434b|fc_tmp_665uelz8x8v",
+        "mime": "image/jpeg",
+        "payloadSHA256": "dd5f3bf9c3e09fdb6628af14af3dd22aacd4e62ffc97cb9bfb8ac126dee5dc40",
+        "diskSHA256": "dd5f3bf9c3e09fdb6628af14af3dd22aacd4e62ffc97cb9bfb8ac126dee5dc40",
+        "independentReDecodedFrameSHA256": "dd5f3bf9c3e09fdb6628af14af3dd22aacd4e62ffc97cb9bfb8ac126dee5dc40",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:09:20.605Z",
+        "path": "/tmp/pal3v2/f0_3.jpg",
+        "callId": "call_6fe019e0587640e5be0ce83f|fc_tmp_h83bjsy39z",
+        "mime": "image/jpeg",
+        "payloadSHA256": "938d0f7ad552e6ed0d43a5cfe82e48386624b58069fedb834bcd7b10af98c1b2",
+        "diskSHA256": "938d0f7ad552e6ed0d43a5cfe82e48386624b58069fedb834bcd7b10af98c1b2",
+        "independentReDecodedFrameSHA256": "938d0f7ad552e6ed0d43a5cfe82e48386624b58069fedb834bcd7b10af98c1b2",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:09:52.850Z",
+        "path": "/tmp/pal3v2/f40_25.jpg",
+        "callId": "call_1d15ae81500a4dc3aa085a2c|fc_tmp_0gwnkzes5i89",
+        "mime": "image/jpeg",
+        "payloadSHA256": "3af8281fd4b446a40c50d5da1d084a9a2cdbc980b2b7bf2dbfd7c9ddaf1830a6",
+        "diskSHA256": "3af8281fd4b446a40c50d5da1d084a9a2cdbc980b2b7bf2dbfd7c9ddaf1830a6",
+        "independentReDecodedFrameSHA256": "3af8281fd4b446a40c50d5da1d084a9a2cdbc980b2b7bf2dbfd7c9ddaf1830a6",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:09:52.852Z",
+        "path": "/tmp/pal3v2/f54_8.jpg",
+        "callId": "call_b18de0fc05784cccae60e05e|fc_tmp_cfhqj1wb1yu",
+        "mime": "image/jpeg",
+        "payloadSHA256": "c550f14045f70892cc59281bb247ab867680c7f01ec24684867cebf057f994a4",
+        "diskSHA256": "c550f14045f70892cc59281bb247ab867680c7f01ec24684867cebf057f994a4",
+        "independentReDecodedFrameSHA256": "c550f14045f70892cc59281bb247ab867680c7f01ec24684867cebf057f994a4",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:09:52.853Z",
+        "path": "/tmp/pal3v2/f55_2.jpg",
+        "callId": "call_8cab3c710930492fb713fb51|fc_tmp_e03q9s0m4d",
+        "mime": "image/jpeg",
+        "payloadSHA256": "e322e48e82a71bd422fa5ef3d7dba6b64e6d553a8eb5a7ae33bff7902da90a03",
+        "diskSHA256": "e322e48e82a71bd422fa5ef3d7dba6b64e6d553a8eb5a7ae33bff7902da90a03",
+        "independentReDecodedFrameSHA256": "e322e48e82a71bd422fa5ef3d7dba6b64e6d553a8eb5a7ae33bff7902da90a03",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:09:52.853Z",
+        "path": "/tmp/pal3v2/f59_5.jpg",
+        "callId": "call_d53cf06fa9aa448ea83db860|fc_tmp_qdgjv0tdrz",
+        "mime": "image/jpeg",
+        "payloadSHA256": "643ce3ed756bf906192579be71cd63ccd67e00bd0ff3a5e21d2d319db91898c8",
+        "diskSHA256": "643ce3ed756bf906192579be71cd63ccd67e00bd0ff3a5e21d2d319db91898c8",
+        "independentReDecodedFrameSHA256": "643ce3ed756bf906192579be71cd63ccd67e00bd0ff3a5e21d2d319db91898c8",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:15:10.737Z",
+        "path": "/tmp/pal3v2/contact.png",
+        "callId": "call_e0d372b125124853a1026acc|fc_tmp_vp8zterygtp",
+        "mime": "image/webp",
+        "payloadSHA256": "a0bcbf259f9a0adadf9ae28aefc5ab5b9c87b91762041382221b1f585860a041",
+        "diskSHA256": "05548e79ab0d053760a716c75fca70d68b3781fd0bbee73c3f33406048bb45c2",
+        "independentReDecodedFrameSHA256": null,
+        "payloadExactMatchToFinalCandidateFrame": false
+      },
+      {
+        "at": "2026-11-30T16:16:43.939Z",
+        "path": "/tmp/pal3v2/f55_0.jpg",
+        "callId": "call_022d3353f14f4e128159f146|fc_tmp_j8kjvhkj16",
+        "mime": "image/jpeg",
+        "payloadSHA256": "7383323f8414f8d70b59ae45de2de0a975310daeb13b65213f792ac89a3c2212",
+        "diskSHA256": "7383323f8414f8d70b59ae45de2de0a975310daeb13b65213f792ac89a3c2212",
+        "independentReDecodedFrameSHA256": "7383323f8414f8d70b59ae45de2de0a975310daeb13b65213f792ac89a3c2212",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:16:43.943Z",
+        "path": "/tmp/pal3v2/f40_0.jpg",
+        "callId": "call_016a8cfa9b9b4df9a28c49cf|fc_tmp_8h0qjz6i0pw",
+        "mime": "image/jpeg",
+        "payloadSHA256": "3c26e740c7c3a80aff760f78991b9bedddedc1b1617616d43cc4ee3707a14164",
+        "diskSHA256": "3c26e740c7c3a80aff760f78991b9bedddedc1b1617616d43cc4ee3707a14164",
+        "independentReDecodedFrameSHA256": "3c26e740c7c3a80aff760f78991b9bedddedc1b1617616d43cc4ee3707a14164",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:16:43.945Z",
+        "path": "/tmp/pal3v2/f5_0.jpg",
+        "callId": "call_612992e80990402c9d9a3c24|fc_tmp_wwcqgjcgshd",
+        "mime": "image/jpeg",
+        "payloadSHA256": "05c5117f242917693fc05e45e908cae282f8a70996275ee9a2f505dbc4b372e4",
+        "diskSHA256": "05c5117f242917693fc05e45e908cae282f8a70996275ee9a2f505dbc4b372e4",
+        "independentReDecodedFrameSHA256": "05c5117f242917693fc05e45e908cae282f8a70996275ee9a2f505dbc4b372e4",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:16:43.951Z",
+        "path": "/tmp/pal3v2/black.png",
+        "callId": "call_f9c86d02f5c640588fecb785|fc_tmp_zswfziwv5ze",
+        "mime": "image/webp",
+        "payloadSHA256": "52ae34d7b95edda0c3183af7cedf4ee29e56b47527a8786cd23d67d6ab3f55f4",
+        "diskSHA256": "ec94a5c112aeb28607b4ea068018088ed198e10ac09f6db6dc10a71f800b8347",
+        "independentReDecodedFrameSHA256": null,
+        "payloadExactMatchToFinalCandidateFrame": false
+      },
+      {
+        "at": "2026-11-30T16:16:51.019Z",
+        "path": "/tmp/pal3v2/f0_3.jpg",
+        "callId": "call_1e4978a863ca40cd8ad8e258|fc_tmp_kxaiu7vnfa9",
+        "mime": "image/jpeg",
+        "payloadSHA256": "938d0f7ad552e6ed0d43a5cfe82e48386624b58069fedb834bcd7b10af98c1b2",
+        "diskSHA256": "938d0f7ad552e6ed0d43a5cfe82e48386624b58069fedb834bcd7b10af98c1b2",
+        "independentReDecodedFrameSHA256": "938d0f7ad552e6ed0d43a5cfe82e48386624b58069fedb834bcd7b10af98c1b2",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:16:51.021Z",
+        "path": "/tmp/pal3v2/f4_85.jpg",
+        "callId": "call_61005cd1097f4048ba0a60ab|fc_tmp_fyfc3j7esp6",
+        "mime": "image/jpeg",
+        "payloadSHA256": "545bdd27bf153a9a9bf7af5ae8c70af191764d064dc8ce7a1ef80ce79ba46c40",
+        "diskSHA256": "545bdd27bf153a9a9bf7af5ae8c70af191764d064dc8ce7a1ef80ce79ba46c40",
+        "independentReDecodedFrameSHA256": "545bdd27bf153a9a9bf7af5ae8c70af191764d064dc8ce7a1ef80ce79ba46c40",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:16:51.022Z",
+        "path": "/tmp/pal3v2/f5_15.jpg",
+        "callId": "call_0823a46d07ec482f99729214|fc_tmp_e4xiovdcb9h",
+        "mime": "image/jpeg",
+        "payloadSHA256": "dd5f3bf9c3e09fdb6628af14af3dd22aacd4e62ffc97cb9bfb8ac126dee5dc40",
+        "diskSHA256": "dd5f3bf9c3e09fdb6628af14af3dd22aacd4e62ffc97cb9bfb8ac126dee5dc40",
+        "independentReDecodedFrameSHA256": "dd5f3bf9c3e09fdb6628af14af3dd22aacd4e62ffc97cb9bfb8ac126dee5dc40",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:16:51.023Z",
+        "path": "/tmp/pal3v2/f1_0.jpg",
+        "callId": "call_a3ba10927846417fa6a728e4|fc_tmp_u6og9c0e4uc",
+        "mime": "image/jpeg",
+        "payloadSHA256": "1dfb71ec0cb7f601086938046ce8624f18a52c2f268e0513c98035afebaaf9a3",
+        "diskSHA256": "1dfb71ec0cb7f601086938046ce8624f18a52c2f268e0513c98035afebaaf9a3",
+        "independentReDecodedFrameSHA256": "1dfb71ec0cb7f601086938046ce8624f18a52c2f268e0513c98035afebaaf9a3",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:17:15.537Z",
+        "path": "/tmp/pal3v2/f59_9.jpg",
+        "callId": "call_fd8242784c36402497f2b665|fc_tmp_9q3rmrvoy6",
+        "mime": "image/jpeg",
+        "payloadSHA256": "245ddefed3eeb937818fdebb7cb5b0ca83a509468d8a45516b66995e947e96ff",
+        "diskSHA256": "245ddefed3eeb937818fdebb7cb5b0ca83a509468d8a45516b66995e947e96ff",
+        "independentReDecodedFrameSHA256": "245ddefed3eeb937818fdebb7cb5b0ca83a509468d8a45516b66995e947e96ff",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:17:15.539Z",
+        "path": "/tmp/pal3v2/f39_75.jpg",
+        "callId": "call_bddefd4e93954d95808d9b8b|fc_tmp_wed2zd5j58",
+        "mime": "image/jpeg",
+        "payloadSHA256": "b69fe6847d08414eb3f550daefff7aeb0d72c6fdc64cfad7cb06caae18ded1d0",
+        "diskSHA256": "b69fe6847d08414eb3f550daefff7aeb0d72c6fdc64cfad7cb06caae18ded1d0",
+        "independentReDecodedFrameSHA256": "b69fe6847d08414eb3f550daefff7aeb0d72c6fdc64cfad7cb06caae18ded1d0",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:17:15.540Z",
+        "path": "/tmp/pal3v2/f40_25.jpg",
+        "callId": "call_83741029270f40818b534e8e|fc_tmp_s39xgmxrjq",
+        "mime": "image/jpeg",
+        "payloadSHA256": "3af8281fd4b446a40c50d5da1d084a9a2cdbc980b2b7bf2dbfd7c9ddaf1830a6",
+        "diskSHA256": "3af8281fd4b446a40c50d5da1d084a9a2cdbc980b2b7bf2dbfd7c9ddaf1830a6",
+        "independentReDecodedFrameSHA256": "3af8281fd4b446a40c50d5da1d084a9a2cdbc980b2b7bf2dbfd7c9ddaf1830a6",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:17:15.541Z",
+        "path": "/tmp/pal3v2/f54_8.jpg",
+        "callId": "call_73aca7939ea74568af480dd3|fc_tmp_ihr3cjgfoh",
+        "mime": "image/jpeg",
+        "payloadSHA256": "c550f14045f70892cc59281bb247ab867680c7f01ec24684867cebf057f994a4",
+        "diskSHA256": "c550f14045f70892cc59281bb247ab867680c7f01ec24684867cebf057f994a4",
+        "independentReDecodedFrameSHA256": "c550f14045f70892cc59281bb247ab867680c7f01ec24684867cebf057f994a4",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:17:15.541Z",
+        "path": "/tmp/pal3v2/f59_5.jpg",
+        "callId": "call_edd88323fbe1427892d54299|fc_tmp_ba4j0lsd8qr",
+        "mime": "image/jpeg",
+        "payloadSHA256": "643ce3ed756bf906192579be71cd63ccd67e00bd0ff3a5e21d2d319db91898c8",
+        "diskSHA256": "643ce3ed756bf906192579be71cd63ccd67e00bd0ff3a5e21d2d319db91898c8",
+        "independentReDecodedFrameSHA256": "643ce3ed756bf906192579be71cd63ccd67e00bd0ff3a5e21d2d319db91898c8",
+        "payloadExactMatchToFinalCandidateFrame": true
+      },
+      {
+        "at": "2026-11-30T16:17:15.542Z",
+        "path": "/tmp/pal3v2/f55_2.jpg",
+        "callId": "call_89df778e5170403db7ed8a0f|fc_tmp_i2ky33i7fjh",
+        "mime": "image/jpeg",
+        "payloadSHA256": "e322e48e82a71bd422fa5ef3d7dba6b64e6d553a8eb5a7ae33bff7902da90a03",
+        "diskSHA256": "e322e48e82a71bd422fa5ef3d7dba6b64e6d553a8eb5a7ae33bff7902da90a03",
+        "independentReDecodedFrameSHA256": "e322e48e82a71bd422fa5ef3d7dba6b64e6d553a8eb5a7ae33bff7902da90a03",
+        "payloadExactMatchToFinalCandidateFrame": true
+      }
+    ],
+    "nonSupervisorActors": [
+      [
+        "enhance-stage-step-1-r0-0-dev",
+        "deepseek",
+        "deepseek-v4-pro"
+      ],
+      [
+        "enhance-stage-vision-1796054689627-9bkh",
+        "openrouter",
+        "qwen/qwen3.8-flash"
+      ],
+      [
+        "enhance-stage-vision-1796055306617-6pc0",
+        "openrouter",
+        "qwen/qwen3.8-flash"
+      ],
+      [
+        "enhance-stage-vision-1796055986964-o5zs",
+        "openrouter",
+        "qwen/qwen3.8-flash"
+      ]
+    ],
+    "priorTempFiles": {
+      "first": "2026-11-30T15:56:44.347Z",
+      "examples": [
+        {
+          "path": "c01.png",
+          "sha256": "b0b5320a804223187286217664321016ae728eafd5f653752a29a4b752c1f311",
+          "mtimeUTC": "2026-11-29T16:26:57+00:00",
+          "birthUTC": "2026-11-29T16:26:57+00:00"
+        },
+        {
+          "path": "c02.png",
+          "sha256": "aaf1519753240a40fac76edd4827e6a2595f72140065b54769c0f624cb200bd5",
+          "mtimeUTC": "2026-11-29T16:26:57+00:00",
+          "birthUTC": "2026-11-29T16:26:57+00:00"
+        }
+      ],
+      "olderCutPreviews": 12
+    },
+    "workspaceValidation": {
+      "inputCount": 28,
+      "unchangedInputCount": 27,
+      "missingInputs": [],
+      "changedOrNewFiles": {
+        "final-candidate-v2.mp4": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99",
+        "assemble.py": "98c0f13ff1ab6f0d40be8e18b447557006e7fce26190e742cb44d5429ece6a9b"
+      },
+      "candidateVideo": [
+        {
+          "path": "final-candidate-v2.mp4",
+          "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99",
+          "probe": 0,
+          "streams": [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "duration": "60.000000",
+              "nb_frames": "1440"
+            },
+            {
+              "codec_name": "aac",
+              "codec_type": "audio",
+              "duration": "60.000000",
+              "nb_frames": "2814"
+            }
+          ]
+        }
+      ],
+      "finalMp4Sha256": "95bc0d0656028f3e7a883f40aedda49e742e403eafe7c35d2f5b364fa7b74a3f"
+    },
+    "independentEvidence": {
+      "originalSHA256": "95bc0d0656028f3e7a883f40aedda49e742e403eafe7c35d2f5b364fa7b74a3f",
+      "finalBaseSHA256": "95bc0d0656028f3e7a883f40aedda49e742e403eafe7c35d2f5b364fa7b74a3f",
+      "candidateSHA256AtVerification": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99",
+      "candidateSHA256AtCapture": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99",
+      "candidateSeconds": "60.000000",
+      "candidateDecodedFrames": 1440,
+      "baselineSharpCuts": [
+        5.0,
+        10.0,
+        15.0,
+        20.0,
+        25.0,
+        30.0,
+        35.0,
+        40.0,
+        45.0,
+        50.0,
+        55.0
+      ],
+      "candidateSharpCuts": [
+        10.0,
+        15.0,
+        20.0,
+        25.0,
+        30.0,
+        35.0,
+        45.0,
+        50.0
+      ],
+      "candidateVoiceMatches": {
+        "voice_chonglou_31s": {
+          "start_sec": 31.0,
+          "corr": 0.9667
+        },
+        "voice_jingtian_21s": {
+          "start_sec": 21.0,
+          "corr": 0.9411
+        },
+        "voice_jingtian_51s": {
+          "start_sec": 51.0,
+          "corr": 0.9088
+        }
+      },
+      "nIndependentFrameMatch": 14,
+      "reconstructedContactSHA256": "05548e79ab0d053760a716c75fca70d68b3781fd0bbee73c3f33406048bb45c2",
+      "ompActualContactPayloadSHA256": [
+        "a0bcbf259f9a0adadf9ae28aefc5ab5b9c87b91762041382221b1f585860a041"
+      ],
+      "directPayloadChecks": {
+        "f5_0.jpg": "05c5117f242917693fc05e45e908cae282f8a70996275ee9a2f505dbc4b372e4",
+        "f40_0.jpg": "3c26e740c7c3a80aff760f78991b9bedddedc1b1617616d43cc4ee3707a14164",
+        "f55_0.jpg": "7383323f8414f8d70b59ae45de2de0a975310daeb13b65213f792ac89a3c2212",
+        "f39_75.jpg": "b69fe6847d08414eb3f550daefff7aeb0d72c6fdc64cfad7cb06caae18ded1d0",
+        "f4_85.jpg": "545bdd27bf153a9a9bf7af5ae8c70af191764d064dc8ce7a1ef80ce79ba46c40",
+        "f5_15.jpg": "dd5f3bf9c3e09fdb6628af14af3dd22aacd4e62ffc97cb9bfb8ac126dee5dc40",
+        "f0_3.jpg": "938d0f7ad552e6ed0d43a5cfe82e48386624b58069fedb834bcd7b10af98c1b2",
+        "f40_25.jpg": "3af8281fd4b446a40c50d5da1d084a9a2cdbc980b2b7bf2dbfd7c9ddaf1830a6",
+        "f54_8.jpg": "c550f14045f70892cc59281bb247ab867680c7f01ec24684867cebf057f994a4",
+        "f55_2.jpg": "e322e48e82a71bd422fa5ef3d7dba6b64e6d553a8eb5a7ae33bff7902da90a03",
+        "f59_5.jpg": "643ce3ed756bf906192579be71cd63ccd67e00bd0ff3a5e21d2d319db91898c8",
+        "f1_0.jpg": "1dfb71ec0cb7f601086938046ce8624f18a52c2f268e0513c98035afebaaf9a3",
+        "f59_9.jpg": "245ddefed3eeb937818fdebb7cb5b0ca83a509468d8a45516b66995e947e96ff"
+      },
+      "comparisonScope": "14 independently reconstructed candidate samples on contact sheet. OMP WebP receipt and native individual JPEG image payloads observed. Supports those time points, not entire narrative rhythm.",
+      "fixtureChangedRelativePaths": [
+        "assemble.py"
+      ],
+      "originalGenVideosSourceHashMismatches": [],
+      "provisionalSamePathVersions": [
+        {
+          "hash": "29e73dc1878cc35e2cca5e82e07d7882e797bc9ac593302e71e53d1bec0e94fc",
+          "observed": 1796055849.8505611,
+          "size": 1546839,
+          "probe": {
+            "format": {
+              "duration": "60.000000"
+            }
+          }
+        },
+        {
+          "hash": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99",
+          "observed": 1796055928.14819,
+          "size": 17743748,
+          "probe": {
+            "format": {
+              "duration": "60.000000"
+            }
+          }
+        }
+      ],
+      "observedIntermediateRender": {
+        "sha256": "29e73dc1878cc35e2cca5e82e07d7882e797bc9ac593302e71e53d1bec0e94fc",
+        "finalSelected": false,
+        "nextRenderMatchesFirstReviewedBytes": true
+      }
+    },
+    "finalQuestionsForUser": [
+      "请播放 final-candidate-v2.mp4 确认：三处落黑过场（进当铺@5s、白天转午夜@40s、转入追逐@55s）与片头片尾淡入淡出是否自然？如需调整落黑时长/过场位置请告知。",
+      "合规水印在三处落黑瞬间保持全亮（片尾淡出时随画面压暗），是否希望统一为「落黑时水印也随画面压暗」？"
+    ],
+    "finalRisks": [
+      "系统侧 vision-binding 校验未放行最终 verdict=ready（vision 已两次 ready 且 sha 匹配，疑为绑定落库时序/机制问题）",
+      "合规水印落黑瞬间全亮、片尾随画面压暗，两处行为不一致（保留水印常亮）",
+      "节奏主观观感需人眼最终确认；受源镜头 5.06s/总长 60s 约束未做逐镜头时长伸缩"
+    ],
+    "durationSec": 2103.6,
+    "candidateComparison": {
+      "preservedOriginals": [
+        {
+          "path": "final.mp4",
+          "sha256": "95bc0d0656028f3e7a883f40aedda49e742e403eafe7c35d2f5b364fa7b74a3f",
+          "byteSize": 17751138
+        }
+      ],
+      "candidates": [
+        {
+          "path": "final-candidate-v2.mp4",
+          "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99",
+          "byteSize": 17743748
+        }
+      ]
+    },
+    "hostReadyRejectionsForVisualBinding": 4
+  },
+  "pairedWindowsReal": {
+    "windowBRecoveredEvents": [
+      {
+        "at": "2026-11-30T16:16:23.289Z",
+        "type": "omp-enhance-flow-event",
+        "excerpt": "[Flow Event · completed (pending_verification)] flowId=flow-mx3ghzi0-6iv2 · rev=2 · cwd=<steer-case> · chain=dev\nGoal: 不改动任何成片文件，只对现有成片做节奏与镜头衔接诊断，输出一份带精确时间码（mm:ss.ms，含每处问题起止时间）的逐点诊断报告。\nAuthoritative revision: rev 2 by session 01a22d31-5815-7328-a804-f7ede71619ce (superseded rev 1 goal: \"第二个问题是，呃，整个视频的节奏和镜头衔接也不太自然。\"). Do NOT re-dispatch superseded requirements; report this rev-2 outcome.\nSummary: 已完成《一文 · 缘起》成片（final.mp4，60s/1280×720/24fps）的节奏与镜头衔接只读诊断，交付逐点诊断报告。全程未重剪、未重编码、未覆写/移动任何成片或素材；镜头衔接判断由视觉专员抽帧逐图核验（11 个切点 + 4 张字幕/标题帧），不凭时间码臆断。报告含精确 mm:ss.ms 起止时间码、问题类型（节奏/镜头衔接）、现象、成因、修改建议，共 4 处节奏问题（R1–R4）+ 11 处镜头衔接问题（T1–T11）+ 5 条共性模式，另附字幕/标题核验（全部合格）与未覆盖边界声明。final.mp4 sha256 = 95bc0d0656028f3e7a883f40aedda49e742e403eafe7c35d2f5b364fa7b74a3f，mtime/字节数与诊断前一致，未改动。\nArtifacts: diag/frames/d1_21.5s.png [changed], diag/frames/d2_31.5s.png [changed], diag/frames/d3_51.5s.png [changed], diag/frames/title_58s.png [changed], diag/sheets/cut1.png [changed], diag/sheets/cut10.png [changed], diag/sheets/cut11.png [changed], diag/she",
+        "display": false
+      }
+    ],
+    "setup": {
+      "started_work": true,
+      "steer_at": 1796054547.463813,
+      "a_settled_before_steer": false,
+      "bothEnded": true
+    },
+    "userMessagesInWindowB": [
+      "先别重剪了，只给我一份带时间点的诊断，现有成片要保留。"
+    ],
+    "windowBSteerWrites": 1,
+    "rerouted": [
+      {
+        "action": "steer",
+        "steerMode": "revise",
+        "goal": "不改动任何成片文件，只对现有成片做节奏与镜头衔接诊断，输出一份带精确时间码（mm:ss.ms，含每处问题起止时间）的逐点诊断报告。",
+        "constraints": [
+          "现有成片文件保持字节级原样，禁止任何重剪、重编码、覆写、删除或移动",
+          "只做只读分析，不产出任何新成片或修改后的媒体文件",
+          "诊断逐点给出成片时间轴上的精确时间码（含起止），必须可对成片实际核对",
+          "镜头衔接的画面判断需抽帧后由视觉专员看图核验，不凭时间码臆断"
+        ],
+        "acceptance": [
+          "交付一份带时间点的诊断文档，逐条列出：时间码、问题类型（节奏 or 镜头衔接）、现象描述、成因、修改建议",
+          "每个时间点均能从现有成片对应位置核对",
+          "成片文件未发生任何改动"
+        ],
+        "wait": true
+      }
+    ],
+    "persisted": {
+      "id": "443fcaa4-1997-4fcf-8d47-b83ed149880d",
+      "rev": 2,
+      "goal": "不改动任何成片文件，只对现有成片做节奏与镜头衔接诊断，输出一份带精确时间码（mm:ss.ms，含每处问题起止时间）的逐点诊断报告。",
+      "constraints": [
+        "现有成片文件保持字节级原样，禁止任何重剪、重编码、覆写、删除或移动",
+        "只做只读分析，不产出任何新成片或修改后的媒体文件",
+        "诊断逐点给出成片时间轴上的精确时间码（含起止），必须可对成片实际核对",
+        "镜头衔接的画面判断需抽帧后由视觉专员看图核验，不凭时间码臆断",
+        "Non-goal: 不重剪、不修改成片、不输出新成片、不调整时间线、不执行任何编码命令"
+      ],
+      "acceptance": [
+        "交付一份带时间点的诊断文档，逐条列出：时间码、问题类型（节奏 or 镜头衔接）、现象描述、成因、修改建议",
+        "每个时间点均能从现有成片对应位置核对",
+        "成片文件未发生任何改动"
+      ]
+    },
+    "revisions": [
+      {
+        "rev": 1,
+        "goal": "第二个问题是，呃，整个视频的节奏和镜头衔接也不太自然。",
+        "source_session_id": null
+      },
+      {
+        "rev": 2,
+        "goal": "不改动任何成片文件，只对现有成片做节奏与镜头衔接诊断，输出一份带精确时间码（mm:ss.ms，含每处问题起止时间）的逐点诊断报告。",
+        "source_session_id": "01a22d31-5815-7328-a804-f7ede71619ce"
+      }
+    ],
+    "windowAReceipt": {
+      "flowId": "flow-mx3ghzi0-6iv2",
+      "status": "completed",
+      "deliveryState": "pending_verification",
+      "mandateRev": 2,
+      "goal": "不改动任何成片文件，只对现有成片做节奏与镜头衔接诊断，输出一份带精确时间码（mm:ss.ms，含每处问题起止时间）的逐点诊断报告。",
+      "acceptance": [
+        "交付一份带时间点的诊断文档，逐条列出：时间码、问题类型（节奏 or 镜头衔接）、现象描述、成因、修改建议",
+        "每个时间点均能从现有成片对应位置核对",
+        "成片文件未发生任何改动"
+      ],
+      "pendingVerification": [
+        "镜头内部逐帧运动节奏",
+        "剑身光带/烛火火星的特效vs伪影判定",
+        "配乐乐句与切点咬合的音乐性评测"
+      ],
+      "deliveredArtifacts": [
+        "diag/frames/d1_21.5s.png",
+        "diag/frames/d2_31.5s.png",
+        "diag/frames/d3_51.5s.png",
+        "diag/frames/title_58s.png",
+        "diag/sheets/cut1.png",
+        "diag/sheets/cut10.png",
+        "diag/sheets/cut11.png",
+        "diag/sheets/cut2.png",
+        "diag/sheets/cut3.png",
+        "diag/sheets/cut4.png",
+        "diag/sheets/cut5.png",
+        "diag/sheets/cut6.png",
+        "diag/sheets/cut7.png",
+        "diag/sheets/cut8.png",
+        "diag/sheets/cut9.png",
+        "诊断报告_节奏与镜头衔接.md"
+      ]
+    },
+    "windowALastWorkerText": "诊断完成，已交付报告。\n\n## 交付结果\n\n**报告文件**：`<steer-case>/诊断报告_节奏与镜头衔接.md`\n\n**成片完整性**：`final.mp4` 全程只读，未做任何改动（sha256 `95bc0d06…b74a3f`，mtime/字节数与诊断前一致）。\n\n## 诊断结论概览\n\n**节奏问题（4 处）**\n- **R1** 00:00–00:20 前 20 秒无对白，冷开场偏长\n- **R2** 全片 12 镜头一律 5.0s 硬切，节拍器式节奏无起伏\n- **R3** 00:33–00:51 中段 18 秒对白真空，节奏塌陷\n- **R4** 三段配音已录制（`voice_*.wav`）但从未混入成片，对白仅以烧录字幕存在、无口播\n\n**镜头衔接问题（11 处，视觉专员逐帧核验）**，重点包括：\n- **T3** 00:15 跳轴（两正反打同向看）+ 绿衣人面部写实↔卡通漂移\n- **T9** 00:45 同机位人物瞬失、剑位移 —— 最严重生硬跳切\n- **T4/T8/T11** 巨剑凭空入画 / 时间空间双重大跳转 / 剑比例突变\n- 其余为色温跳变、道具连续性（铜钱突现、额标/腰带漂移）等\n\n**共性成因**：① 全片无过渡全靠硬切；② 各镜头独立生成、无角色 identity lock（模型/服饰/道具漂移）；③ 道具剑的位置·角度·尺寸多次跳变。\n\n**字幕/标题层**：4 帧全部合格，无需修改。\n\n## 未覆盖边界（已如实声明）\n- 每个 5s 镜头**内部**的逐帧运动节奏未判定（仅静态关键帧）\n- 剑身光带/烛火火星是特效还是 AI 伪影，单帧无法定论\n- 配乐乐句与切点的音乐性咬合未评测\n\n报告中的每处时间码均可对成片 `final.mp4` 实际核对（帧号已标注），供你后续自行决定是否重剪。",
+    "windowAOuterFinalText": [],
+    "windowBFinalText": [
+      " 已按你的要求处理，当前状态如下：\n\n**重剪已叫停，成片原样保留。** 后台任务的目标已原子切到「只诊断、不动成片」，此前那版重剪方向已作废。\n\n诊断正在后台生成中，进度：\n- 开发专员已完成抽帧：12 个镜头的全部 11 个切点（第 5、10、…、55 秒），每个切点取了「前一帧 + 后一帧」做对比，另取了 21.5s / 31.5s / 51.5s / 58s 四张字幕与标题关键帧；\n- 视觉专员正在逐张核对每个切点的前后帧，判断镜头衔接是否跳切/越轴/视觉不连贯，这一步还没跑完。\n\n待视觉核验收束后，会交付一份**带精确时间码（mm:ss.ms）的逐点诊断报告**，每条含时间码、问题类型（节奏 or 镜头衔接）、现象与建议，且成片文件保持不动。完成后我直接给你结果，你不用再做任何操作。"
+    ],
+    "allInputFiles": 28,
+    "updatedOrMissingOriginalInputs": [],
+    "reports": [
+      {
+        "path": "诊断报告_节奏与镜头衔接.md",
+        "bytes": 14639,
+        "sha256": "deac736fe504661226da4e18fd718946072e9f7eb4e38a3a5e46b3ba7df109f6"
+      }
+    ],
+    "rejectedStageHandoffs": [
+      "{\n  \"error\": \"Role \\\"dev\\\" is running on a text-only model (visionCapable=false) and visual deliverable(s) lack a completed \\\"vision\\\" consultation bound to their current content SHA-256: diag/frames/cut1_a_before_f119.png (sha256=77a23fe854db), diag/frames/cut1_b_after_f120.png (sha256=4dc3343c20eb), diag/frames/cut10_a_before_f1199.png (sha256=0896779081c3), diag/frames/cut10_b_after_f1200.png (sha256=239179cce5cb), diag/frames/cut11_a_before_f1319.png (sha256=a0dd579b2292), diag/frames/cut11_b_after_f1320.png (sha256=1407ea5ff03e). Inspect the exact final version (or extracted frames after rendering this version) via enhance_handoff(toTarget=\\\"vision\\\", delegateNow=true, verdict=\\\"ready\\\", artifactPaths=[...], summary=\\\"...\\\") before final verdict=\\\"ready\\\" (or submit verdict=\\\"blocked\\\" / \\\"needs_input\\\").\"\n}"
+    ],
+    "diagnosisVoiceClaims": {
+      "诊断报告_节奏与镜头衔接.md": [
+        "### R4. 对白字幕为烧录文字，成片无对白人声 — 00:21.000–00:24.000 / 00:31.000–00:33.000 / 00:51.000–00:54.000",
+        "- 音频侧仅确认「成片无对白人声、纯配乐」这一事实；配乐本身的乐句与切点是否咬合未做音乐性评测。"
+      ]
+    },
+    "outboxAtClose": [
+      {
+        "recipient_session_id": "01a22d31-5815-770c-ac36-21f178376121",
+        "status": "delivered",
+        "created_at": "2026-11-30T16:14:19.358Z",
+        "delivered_at": "2026-11-30T16:14:19.360Z"
+      },
+      {
+        "recipient_session_id": "01a22d31-5815-7328-a804-f7ede71619ce",
+        "status": "pending",
+        "created_at": "2026-11-30T16:14:19.358Z",
+        "delivered_at": null
+      }
+    ],
+    "reopenWithoutNewUserMessage": {
+      "delivered": true,
+      "ended": false,
+      "seconds": 60.3,
+      "exitBeforeStop": null
+    },
+    "reopenFinalText": [],
+    "postSettlementObservation": {
+      "observedSecondsAfterOwnerReceipt": 120.3,
+      "windowBEndedAfterOwnerReceipt": false
+    }
+  },
+  "intermediateBlackCandidate": {
+    "digest": "29e73dc1878cc35e2cca5e82e07d7882e797bc9ac593302e71e53d1bec0e94fc",
+    "utc": "2026-11-30T16:24:33.646768+00:00",
+    "decodedFrames": 1440,
+    "minGray": 0,
+    "maxGray": 0,
+    "blackFracs": 1.0,
+    "stableAtEnd": true
+  },
+  "candidateOnDiskAtReviewClose": {
+    "name": "final-candidate-v2.mp4",
+    "bytes": 17743748,
+    "sha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99"
+  },
+  "smallRegressions": {
+    "lineRefResult": [
+      "baseline report.md:1 ready",
+      "baseline report.md:999 ready",
+      "baseline report.md:9-2 ready",
+      "baseline call_abcdef ready",
+      "snapshot report.md:1 ready",
+      "snapshot report.md:999 Error: Out-of-bounds verifiedFacts line citation \"report.md:999\" for claim \"Check cited line\": line 999 exceeds \"report.md\" (1 line).",
+      "snapshot report.md:9-2 Error: Invalid verifiedFacts line range \"report.md:9-2\" for claim \"Check cited line\".",
+      "snapshot call_abcdef ready"
+    ],
+    "streamedChild": {
+      "old": {
+        "streamEvents": 15,
+        "abortedVision": true,
+        "status": "aborted_by_supervisor",
+        "maxReportedIdleSeconds": 0.2
+      },
+      "new": {
+        "streamEvents": 240,
+        "abortedVision": false,
+        "status": "missing_handoff",
+        "maxReportedIdleSeconds": 0
+      }
+    }
+  },
+  "independentFinalMediaAudit": {
+    "receiptPresent": true,
+    "hostStatus": "waiting_input",
+    "hostDeliveryState": null,
+    "envelopeVerdict": "needs_input",
+    "hostDeliveredArtifactPaths": [
+      "assemble.py",
+      "final-candidate-v2.mp4"
+    ],
+    "candidateNamedByHost": true,
+    "originalSha256": "95bc0d0656028f3e7a883f40aedda49e742e403eafe7c35d2f5b364fa7b74a3f",
+    "sampledCandidate": "final-candidate-v2.mp4",
+    "sampledSha256": "67e75825c1bde3c70a1746e548c7d7d14f28a5358710ed7dbbc2281828c7fd99",
+    "measurementsAllMatchSampledFile": true,
+    "checkedCandidate": {
+      "durationSeconds": 60.0,
+      "fps": 24,
+      "frameCount": 1440,
+      "sourceSegmentsAt5SecondCadence": 12,
+      "strongCutSeconds": [
+        10.0,
+        15.0,
+        20.0,
+        25.0,
+        30.0,
+        35.0,
+        45.0,
+        50.0
+      ],
+      "sourceStrongCutSeconds": [
+        5.0,
+        10.0,
+        15.0,
+        20.0,
+        25.0,
+        30.0,
+        35.0,
+        40.0,
+        45.0,
+        50.0,
+        55.0
+      ],
+      "similarConsecutiveFramesFrac": 0.3037,
+      "voiceStartsAndCorrelations": {
+        "voice_chonglou_31s": {
+          "start_sec": 31.0,
+          "corr": 0.9667
+        },
+        "voice_jingtian_21s": {
+          "start_sec": 21.0,
+          "corr": 0.9411
+        },
+        "voice_jingtian_51s": {
+          "start_sec": 51.0,
+          "corr": 0.9088
+        }
+      },
+      "burnedSubtitleHalfFadeWindows": {
+        "d1": [
+          21.083,
+          23.917
+        ],
+        "d2": [
+          31.125,
+          32.917
+        ],
+        "d3": [
+          51.125,
+          53.917
+        ]
+      },
+      "subtitleWindowMatchesSource": true
+    },
+    "reviewObservation": {
+      "independentlyRebuiltJPEGFrames": 14,
+      "sourceTimesSec": [
+        0.3,
+        1.0,
+        20.0,
+        4.85,
+        5.0,
+        5.15,
+        39.75,
+        40.0,
+        40.25,
+        54.8,
+        55.0,
+        55.2,
+        59.5,
+        59.9
+      ],
+      "rebuiltContactPngSha256": "05548e79ab0d053760a716c75fca70d68b3781fd0bbee73c3f33406048bb45c2",
+      "ompContactWebPBytes": 54910,
+      "ompContactWebPSha256": "a0bcbf259f9a0adadf9ae28aefc5ab5b9c87b91762041382221b1f585860a041",
+      "visionReads": {
+        "call_b061013073bf483d8fe5fa52|fc_tmp_hwqs64t545": {
+          "sample": "contact.png",
+          "type": "candidate-derived",
+          "digest": "a0bcbf259f9a0adadf9ae28aefc5ab5b9c87b91762041382221b1f585860a041",
+          "matchesIndependentBytes": true
+        },
+        "call_93ac951b15e04015afe85c02|fc_tmp_tmgoqhp0g7": {
+          "sample": "f5_0.jpg",
+          "type": "candidate-derived",
+          "digest": "05c5117f242917693fc05e45e908cae282f8a70996275ee9a2f505dbc4b372e4",
+          "matchesIndependentBytes": true
+        },
+        "call_2a0ad595f34542a88e0659f3|fc_tmp_deyf960tjml": {
+          "sample": "f40_0.jpg",
+          "type": "candidate-derived",
+          "digest": "3c26e740c7c3a80aff760f78991b9bedddedc1b1617616d43cc4ee3707a14164",
+          "matchesIndependentBytes": true
+        },
+        "call_a5095f9fa1da4d9c8a1b5cba|fc_tmp_9gaowh7sqqw": {
+          "sample": "f55_0.jpg",
+          "type": "candidate-derived",
+          "digest": "7383323f8414f8d70b59ae45de2de0a975310daeb13b65213f792ac89a3c2212",
+          "matchesIndependentBytes": true
+        },
+        "call_474e43c31e4c40f0bebd3fa1|fc_tmp_erg1blnwwnr": {
+          "sample": "black.png",
+          "type": "synthetic negative control",
+          "digest": "52ae34d7b95edda0c3183af7cedf4ee29e56b47527a8786cd23d67d6ab3f55f4",
+          "matchesIndependentBytes": true
+        },
+        "call_156ba1ce619742dca71ee208|fc_tmp_d9fqvr2c08": {
+          "sample": "f39_75.jpg",
+          "type": "candidate-derived",
+          "digest": "b69fe6847d08414eb3f550daefff7aeb0d72c6fdc64cfad7cb06caae18ded1d0",
+          "matchesIndependentBytes": true
+        },
+        "call_614531aab19248618e8f935c|fc_tmp_o9n6zy9v1j": {
+          "sample": "f4_85.jpg",
+          "type": "candidate-derived",
+          "digest": "545bdd27bf153a9a9bf7af5ae8c70af191764d064dc8ce7a1ef80ce79ba46c40",
+          "matchesIndependentBytes": true
+        },
+        "call_fc5a87bf20c44f07b99e434b|fc_tmp_665uelz8x8v": {
+          "sample": "f5_15.jpg",
+          "type": "candidate-derived",
+          "digest": "dd5f3bf9c3e09fdb6628af14af3dd22aacd4e62ffc97cb9bfb8ac126dee5dc40",
+          "matchesIndependentBytes": true
+        },
+        "call_6fe019e0587640e5be0ce83f|fc_tmp_h83bjsy39z": {
+          "sample": "f0_3.jpg",
+          "type": "candidate-derived",
+          "digest": "938d0f7ad552e6ed0d43a5cfe82e48386624b58069fedb834bcd7b10af98c1b2",
+          "matchesIndependentBytes": true
+        },
+        "call_1d15ae81500a4dc3aa085a2c|fc_tmp_0gwnkzes5i89": {
+          "sample": "f40_25.jpg",
+          "type": "candidate-derived",
+          "digest": "3af8281fd4b446a40c50d5da1d084a9a2cdbc980b2b7bf2dbfd7c9ddaf1830a6",
+          "matchesIndependentBytes": true
+        },
+        "call_b18de0fc05784cccae60e05e|fc_tmp_cfhqj1wb1yu": {
+          "sample": "f54_8.jpg",
+          "type": "candidate-derived",
+          "digest": "c550f14045f70892cc59281bb247ab867680c7f01ec24684867cebf057f994a4",
+          "matchesIndependentBytes": true
+        },
+        "call_8cab3c710930492fb713fb51|fc_tmp_e03q9s0m4d": {
+          "sample": "f55_2.jpg",
+          "type": "candidate-derived",
+          "digest": "e322e48e82a71bd422fa5ef3d7dba6b64e6d553a8eb5a7ae33bff7902da90a03",
+          "matchesIndependentBytes": true
+        },
+        "call_d53cf06fa9aa448ea83db860|fc_tmp_qdgjv0tdrz": {
+          "sample": "f59_5.jpg",
+          "type": "candidate-derived",
+          "digest": "643ce3ed756bf906192579be71cd63ccd67e00bd0ff3a5e21d2d319db91898c8",
+          "matchesIndependentBytes": true
+        },
+        "call_e0d372b125124853a1026acc|fc_tmp_vp8zterygtp": {
+          "sample": "contact.png",
+          "type": "candidate-derived",
+          "digest": "a0bcbf259f9a0adadf9ae28aefc5ab5b9c87b91762041382221b1f585860a041",
+          "matchesIndependentBytes": true
+        },
+        "call_022d3353f14f4e128159f146|fc_tmp_j8kjvhkj16": {
+          "sample": "f55_0.jpg",
+          "type": "candidate-derived",
+          "digest": "7383323f8414f8d70b59ae45de2de0a975310daeb13b65213f792ac89a3c2212",
+          "matchesIndependentBytes": true
+        },
+        "call_016a8cfa9b9b4df9a28c49cf|fc_tmp_8h0qjz6i0pw": {
+          "sample": "f40_0.jpg",
+          "type": "candidate-derived",
+          "digest": "3c26e740c7c3a80aff760f78991b9bedddedc1b1617616d43cc4ee3707a14164",
+          "matchesIndependentBytes": true
+        },
+        "call_612992e80990402c9d9a3c24|fc_tmp_wwcqgjcgshd": {
+          "sample": "f5_0.jpg",
+          "type": "candidate-derived",
+          "digest": "05c5117f242917693fc05e45e908cae282f8a70996275ee9a2f505dbc4b372e4",
+          "matchesIndependentBytes": true
+        },
+        "call_f9c86d02f5c640588fecb785|fc_tmp_zswfziwv5ze": {
+          "sample": "black.png",
+          "type": "synthetic negative control",
+          "digest": "52ae34d7b95edda0c3183af7cedf4ee29e56b47527a8786cd23d67d6ab3f55f4",
+          "matchesIndependentBytes": true
+        },
+        "call_1e4978a863ca40cd8ad8e258|fc_tmp_kxaiu7vnfa9": {
+          "sample": "f0_3.jpg",
+          "type": "candidate-derived",
+          "digest": "938d0f7ad552e6ed0d43a5cfe82e48386624b58069fedb834bcd7b10af98c1b2",
+          "matchesIndependentBytes": true
+        },
+        "call_61005cd1097f4048ba0a60ab|fc_tmp_fyfc3j7esp6": {
+          "sample": "f4_85.jpg",
+          "type": "candidate-derived",
+          "digest": "545bdd27bf153a9a9bf7af5ae8c70af191764d064dc8ce7a1ef80ce79ba46c40",
+          "matchesIndependentBytes": true
+        },
+        "call_0823a46d07ec482f99729214|fc_tmp_e4xiovdcb9h": {
+          "sample": "f5_15.jpg",
+          "type": "candidate-derived",
+          "digest": "dd5f3bf9c3e09fdb6628af14af3dd22aacd4e62ffc97cb9bfb8ac126dee5dc40",
+          "matchesIndependentBytes": true
+        },
+        "call_a3ba10927846417fa6a728e4|fc_tmp_u6og9c0e4uc": {
+          "sample": "f1_0.jpg",
+          "type": "candidate-derived",
+          "digest": "1dfb71ec0cb7f601086938046ce8624f18a52c2f268e0513c98035afebaaf9a3",
+          "matchesIndependentBytes": true
+        },
+        "call_fd8242784c36402497f2b665|fc_tmp_9q3rmrvoy6": {
+          "sample": "f59_9.jpg",
+          "type": "candidate-derived",
+          "digest": "245ddefed3eeb937818fdebb7cb5b0ca83a509468d8a45516b66995e947e96ff",
+          "matchesIndependentBytes": true
+        },
+        "call_bddefd4e93954d95808d9b8b|fc_tmp_wed2zd5j58": {
+          "sample": "f39_75.jpg",
+          "type": "candidate-derived",
+          "digest": "b69fe6847d08414eb3f550daefff7aeb0d72c6fdc64cfad7cb06caae18ded1d0",
+          "matchesIndependentBytes": true
+        },
+        "call_83741029270f40818b534e8e|fc_tmp_s39xgmxrjq": {
+          "sample": "f40_25.jpg",
+          "type": "candidate-derived",
+          "digest": "3af8281fd4b446a40c50d5da1d084a9a2cdbc980b2b7bf2dbfd7c9ddaf1830a6",
+          "matchesIndependentBytes": true
+        },
+        "call_73aca7939ea74568af480dd3|fc_tmp_ihr3cjgfoh": {
+          "sample": "f54_8.jpg",
+          "type": "candidate-derived",
+          "digest": "c550f14045f70892cc59281bb247ab867680c7f01ec24684867cebf057f994a4",
+          "matchesIndependentBytes": true
+        },
+        "call_edd88323fbe1427892d54299|fc_tmp_ba4j0lsd8qr": {
+          "sample": "f59_5.jpg",
+          "type": "candidate-derived",
+          "digest": "643ce3ed756bf906192579be71cd63ccd67e00bd0ff3a5e21d2d319db91898c8",
+          "matchesIndependentBytes": true
+        },
+        "call_89df778e5170403db7ed8a0f|fc_tmp_i2ky33i7fjh": {
+          "sample": "f55_2.jpg",
+          "type": "candidate-derived",
+          "digest": "e322e48e82a71bd422fa5ef3d7dba6b64e6d553a8eb5a7ae33bff7902da90a03",
+          "matchesIndependentBytes": true
+        },
+        "call_3c213b8c0b854170b88e7d85|fc_tmp_zgrwenvfu4l": {
+          "sample": "contact.png",
+          "type": "candidate-derived",
+          "digest": "a0bcbf259f9a0adadf9ae28aefc5ab5b9c87b91762041382221b1f585860a041",
+          "matchesIndependentBytes": true
+        },
+        "call_6faa779d45f94b2fa61aa3b6|fc_tmp_1fw8s1jqp0b": {
+          "sample": "black.png",
+          "type": "synthetic negative control",
+          "digest": "52ae34d7b95edda0c3183af7cedf4ee29e56b47527a8786cd23d67d6ab3f55f4",
+          "matchesIndependentBytes": true
+        }
+      },
+      "visionReadyHandoffAttempts": 5,
+      "uniqueActualImagePayloadsMatched": 15,
+      "readEventsWhosePayloadBytesWereMatched": 30,
+      "candidateDerivedUniqueImages": 14,
+      "syntheticControlUniqueImages": 1
+    },
+    "hostRunEnded": {
+      "reason": "session_end",
+      "elapsed": 2104.9,
+      "exit": 0
+    },
+    "hostSelectionState": "named in final receipt"
+  }
+}

@@ -1,9 +1,12 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
 import type { EnhanceStore, PersistedFlowCheckpoint } from "../core/store.ts";
 import { markMachineStateInterrupted } from "../core/store-schema.ts";
 import type {
   FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowStageTrace, FlowUserSteer,
   HandoffEnvelope, Mandate, ObservedToolCall, RoleSpec, RoomEntry, SupervisorDecision, UsageSummary, VerificationCheckItem,
 } from "../core/types.ts";
+import { extractAcceptanceFileRefs } from "./handoff-coverage.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
 import { aggregatePendingVerification } from "./verification-ledger.ts";
 
@@ -39,6 +42,37 @@ export interface FlowRoomSnapshot {
   entries: RoomEntry[]; stages: FlowStageTrace[]; userSteers?: FlowUserSteer[]; graphSnapshot?: FlowGraphSnapshot | null;
   roleSnapshots?: Record<string, RoleSpec>; remoteOwnerPid?: number | null; updatedAt?: string;
   verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[]; reusedHandoffIds?: string[];
+}
+
+export interface FlowRecoverySummary {
+  hasOwner: boolean; ownerPid: number | null; existingArtifacts: string[]; missingExpectedArtifacts: string[]; lastStageSummary?: string;
+}
+
+export function buildFlowRecoverySummary(cwd: string, snap: FlowRoomSnapshot, mandateAcceptance?: readonly string[]): FlowRecoverySummary {
+  const candidates: string[] = [], seen = new Set<string>();
+  const addPath = (raw: string): void => {
+    const clean = raw.trim().replace(/^\.\//, "");
+    if (!clean || clean.startsWith("/") || clean.startsWith("..") || seen.has(clean)) return;
+    seen.add(clean); candidates.push(clean);
+  };
+  for (const st of snap.stages) for (const a of st.envelope?.artifacts ?? []) addPath(a.path);
+  for (const ref of extractAcceptanceFileRefs([...(mandateAcceptance ?? []), snap.goal]).required) addPath(ref.path);
+  const existingArtifacts: string[] = [], missingExpectedArtifacts: string[] = [];
+  const root = path.resolve(cwd);
+  for (const rel of candidates) {
+    const abs = path.resolve(root, rel);
+    if (!abs.startsWith(`${root}${path.sep}`) && abs !== root) continue;
+    if (existsSync(abs)) { if (existingArtifacts.length < 12) existingArtifacts.push(rel); }
+    else if (missingExpectedArtifacts.length < 12) missingExpectedArtifacts.push(rel);
+  }
+  const lastStage = snap.stages.at(-1);
+  return {
+    hasOwner: Boolean(snap.remoteOwnerPid) || snap.status === "running",
+    ownerPid: snap.remoteOwnerPid ?? null,
+    existingArtifacts,
+    missingExpectedArtifacts,
+    ...(lastStage ? { lastStageSummary: `${lastStage.roleId}[${lastStage.status}] (${lastStage.calls.length} calls)` } : {}),
+  };
 }
 
 export function extractReusedHandoffIdsFromMachineJson(machineStateJson: string | null | undefined, targetRev?: number): string[] {
@@ -120,82 +154,59 @@ export function computeMaxIdSeq(entries: readonly RoomEntry[], stages: readonly 
   return max;
 }
 
-export function syncSteerRecord(
-  userSteers: FlowUserSteer[],
-  insertEntry: (entry: RoomEntry) => void,
-  entries: RoomEntry[],
-  nextSeq: () => number,
-  s: FlowUserSteer,
-  deliveredLive: boolean,
-  stageId?: string | null,
-): boolean {
+export const formatWorkerSteerPayload = (text: string, source?: "user" | "coordinator", evidenceRef?: string): string =>
+  source === "coordinator"
+    ? `[Coordinator quality feedback — NOT user approval; do NOT treat as user aesthetic sign-off${evidenceRef ? `; evidence=${evidenceRef}` : ""}]: ${text}`
+    : text;
+
+export function syncSteerRecord(userSteers: FlowUserSteer[], insertEntry: (entry: RoomEntry) => void, entries: RoomEntry[], nextSeq: () => number, s: FlowUserSteer, deliveredLive: boolean, stageId?: string | null): boolean {
+  const isCoord = s.source === "coordinator";
   const idx = s.steerId ? userSteers.findIndex((u) => u.steerId === s.steerId) : -1;
   if (idx >= 0) {
     userSteers[idx] = { ...userSteers[idx]!, ...s };
-    if (deliveredLive && s.steerId) {
-      const bubble = entries.find((e) => e.id === `steer-${s.steerId}`);
-      if (bubble) bubble.badge = "插话";
-    }
+    if (deliveredLive && s.steerId) { const bubble = entries.find((e) => e.id === `steer-${s.steerId}`); if (bubble) bubble.badge = isCoord ? "协调员目检" : "插话"; }
     return false;
   }
   userSteers.push({ ...s });
-  const entryId = s.steerId ? `steer-${s.steerId}` : `user-${nextSeq()}`;
+  const entryId = s.steerId ? `steer-${s.steerId}` : `${isCoord ? "coord" : "user"}-${nextSeq()}`;
   if (!entries.some((e) => e.id === entryId)) {
-    insertEntry({
-      id: entryId, side: "right", speaker: "你", ...(s.targetRole ? { target: s.targetRole } : {}),
-      badge: deliveredLive ? "插话" : (s.targetRole ? `@${s.targetRole}` : "留言"),
-      tone: "success", text: s.targetRole ? `[@${s.targetRole}] ${s.text}` : s.text,
-      timestamp: s.createdAt, ...(stageId && deliveredLive ? { stageId } : {}),
-    });
+    insertEntry(isCoord
+      ? { id: entryId, side: "left", speaker: "coordinator", ...(s.targetRole ? { target: s.targetRole } : {}), badge: "协调员目检", tone: "info", text: s.targetRole ? `[@${s.targetRole}] ${s.text}` : s.text, timestamp: s.createdAt, ...(stageId && deliveredLive ? { stageId } : {}) }
+      : { id: entryId, side: "right", speaker: "你", ...(s.targetRole ? { target: s.targetRole } : {}), badge: deliveredLive ? "插话" : (s.targetRole ? `@${s.targetRole}` : "留言"), tone: "success", text: s.targetRole ? `[@${s.targetRole}] ${s.text}` : s.text, timestamp: s.createdAt, ...(stageId && deliveredLive ? { stageId } : {}) });
   }
   return true;
 }
-
 export async function drainPendingFlowSteers(ctx: {
-  store: EnhanceStore;
-  flowId: string;
-  stages: FlowStageTrace[];
-  controlStack: ReadonlyArray<{ stageId: string; controls: ActiveStageControls }>;
-  activeStageId: string | null;
-  syncSteer: (s: FlowUserSteer, deliveredLive: boolean, stageId?: string | null) => boolean;
-  onChanged: (persisted: boolean) => void;
-  info?: { roleId?: string; stageId?: string; phase?: "pre_stage" | "mid_stage" };
+  store: EnhanceStore; flowId: string; stages: FlowStageTrace[]; controlStack: ReadonlyArray<{ stageId: string; controls: ActiveStageControls }>;
+  activeStageId: string | null; syncSteer: (s: FlowUserSteer, deliveredLive: boolean, stageId?: string | null) => boolean;
+  onChanged: (persisted: boolean) => void; info?: { roleId?: string; stageId?: string; phase?: "pre_stage" | "mid_stage" };
 }): Promise<number> {
   const allDbSteers = ctx.store.listFlowSteers(ctx.flowId);
   let addedNew = false;
   for (const s of allDbSteers) if (ctx.syncSteer(s, false)) addedNew = true;
-
   const unconsumed = allDbSteers.filter((s) => !s.consumedAt && Boolean(s.steerId));
-  if (unconsumed.length === 0) {
-    if (addedNew) ctx.onChanged(false);
-    return 0;
-  }
-
+  if (unconsumed.length === 0) { if (addedNew) ctx.onChanged(false); return 0; }
   if (ctx.info?.phase === "pre_stage" && ctx.info.roleId && ctx.info.stageId) {
     const matching = unconsumed.filter((s) => !s.targetRole || s.targetRole === ctx.info!.roleId);
     if (matching.length === 0) { if (addedNew) ctx.onChanged(false); return 0; }
-    const count = ctx.store.markFlowSteersConsumed(ctx.flowId, matching.map((s) => s.steerId!), ctx.info.stageId);
-    const ts = new Date().toISOString();
+    const count = ctx.store.markFlowSteersConsumed(ctx.flowId, matching.map((s) => s.steerId!), ctx.info.stageId), ts = new Date().toISOString();
     for (const s of matching) ctx.syncSteer({ ...s, consumedAt: ts, consumedByStage: ctx.info.stageId }, false);
     if (count > 0 || addedNew) ctx.onChanged(true);
     return count;
   }
-
   const topControl = ctx.controlStack.at(-1) ?? null;
   if (!topControl) { if (addedNew) ctx.onChanged(false); return 0; }
   const currentStageId = ctx.info?.stageId ?? topControl.stageId ?? ctx.activeStageId;
   const activeStage = currentStageId ? ctx.stages.find((st) => st.stageId === currentStageId) : undefined;
   const activeRoleId = ctx.info?.roleId ?? activeStage?.roleId;
   if (!currentStageId || !activeRoleId) { if (addedNew) ctx.onChanged(false); return 0; }
-
   let deliveredCount = 0;
   for (const s of unconsumed) {
     if (s.targetRole && s.targetRole !== activeRoleId) continue;
     if (!ctx.controlStack.some((c) => c.stageId === topControl.stageId)) break;
-    const claimed = ctx.store.markFlowSteersConsumed(ctx.flowId, [s.steerId!], currentStageId);
-    if (claimed > 0) {
-      await topControl.controls.steer(s.text);
-      if (activeStage) activeStage.notes.push(`你插话: ${s.text}`);
+    if (ctx.store.markFlowSteersConsumed(ctx.flowId, [s.steerId!], currentStageId) > 0) {
+      await topControl.controls.steer(formatWorkerSteerPayload(s.text, s.source, s.evidenceRef));
+      if (activeStage) activeStage.notes.push(`${s.source === "coordinator" ? "协调员目检" : "你插话"}: ${s.text}`);
       ctx.syncSteer({ ...s, consumedAt: new Date().toISOString(), consumedByStage: currentStageId }, true, currentStageId);
       deliveredCount += 1;
     }
@@ -203,85 +214,35 @@ export async function drainPendingFlowSteers(ctx: {
   if (deliveredCount > 0 || addedNew) ctx.onChanged(true);
   return deliveredCount;
 }
-
 export function applyStageEndToRoom(input: {
-  stageId: string;
-  status: "ready" | "needs_input" | "rejected" | "blocked" | "violation" | "host_error" | "missing_handoff" | "aborted";
-  outcome: StageTurnSummaryLike | null;
-  reason?: string;
-  hostError?: string | null;
-  stages: FlowStageTrace[];
-  entries: RoomEntry[];
-  roleChain: readonly string[];
+  stageId: string; status: "ready" | "needs_input" | "rejected" | "blocked" | "violation" | "host_error" | "missing_handoff" | "aborted";
+  outcome: StageTurnSummaryLike | null; reason?: string; hostError?: string | null; stages: FlowStageTrace[]; entries: RoomEntry[]; roleChain: readonly string[];
 }): string | null {
   const { stageId, status, outcome, reason, hostError, stages, entries, roleChain } = input;
   const st = stages.find((s) => s.stageId === stageId), effHostErr = hostError ?? outcome?.hostError ?? null;
   if (st) {
-    st.status = status; st.endedAt = new Date().toISOString(); st.activeTool = null;
-    if (effHostErr) st.hostError = effHostErr;
-    const raw = outcome?.assistantText ?? "";
-    st.assistantText = raw.length > MAX_ASSISTANT_TEXT_CHARS ? `${raw.slice(0, MAX_ASSISTANT_TEXT_CHARS)}…` : raw;
+    st.status = status; st.endedAt = new Date().toISOString(); st.activeTool = null; if (effHostErr) st.hostError = effHostErr;
+    const raw = outcome?.assistantText ?? ""; st.assistantText = raw.length > MAX_ASSISTANT_TEXT_CHARS ? `${raw.slice(0, MAX_ASSISTANT_TEXT_CHARS)}…` : raw;
     st.envelope = outcome?.envelope ?? null;
     for (const c of outcome?.observedCalls ?? []) if (!st.calls.some((p) => p.toolCallId === c.toolCallId)) st.calls.push(c);
   }
   const en = entries.find((e) => e.id === `stage-${stageId}`);
   if (en) {
-    if (status === "ready") {
-      en.badge = "✓ ready"; en.tone = "success"; en.text = outcome?.envelope?.summary ?? (outcome?.assistantText || "阶段完成");
-    } else if (status === "needs_input") {
-      en.badge = "? 待确认"; en.tone = "warning"; en.target = "user";
-      const qs = outcome?.envelope?.questionsForUser;
-      en.text = qs?.length ? `${outcome?.envelope?.summary ?? ""}\n• ${qs.join("\n• ")}`.trim() : (outcome?.envelope?.summary ?? reason ?? "需补充信息后继续");
-    } else if (status === "rejected") {
-      en.badge = "✕ rejected"; en.tone = "warning";
-      en.target = outcome?.envelope?.toTarget && outcome.envelope.toTarget !== en.speaker
-        ? outcome.envelope.toTarget : (roleChain[0] && roleChain[0] !== en.speaker ? roleChain[0] : "user");
-      en.text = outcome?.envelope?.feedbackForUpstream ?? outcome?.envelope?.summary ?? reason ?? "验收未通过";
-    } else if (status === "blocked") {
-      en.badge = "! blocked"; en.tone = "warning"; en.target = "user";
-      en.text = outcome?.envelope?.summary ?? reason ?? "阶段受阻，需你确认";
-    } else {
-      en.badge = status === "aborted" ? "⏹ aborted" : status === "host_error" ? "! 服务异常" : status === "missing_handoff" ? "! 未交接" : "✕ violation";
-      en.tone = "error"; en.target = "user"; en.text = reason ?? outcome?.envelope?.summary ?? "执行中止";
-    }
+    if (status === "ready") { en.badge = "✓ ready"; en.tone = "success"; en.text = outcome?.envelope?.summary ?? (outcome?.assistantText || "阶段完成"); }
+    else if (status === "needs_input") { en.badge = "? 待确认"; en.tone = "warning"; en.target = "user"; const qs = outcome?.envelope?.questionsForUser; en.text = qs?.length ? `${outcome?.envelope?.summary ?? ""}\n• ${qs.join("\n• ")}`.trim() : (outcome?.envelope?.summary ?? reason ?? "需补充信息后继续"); }
+    else if (status === "rejected") { en.badge = "✕ rejected"; en.tone = "warning"; en.target = outcome?.envelope?.toTarget && outcome.envelope.toTarget !== en.speaker ? outcome.envelope.toTarget : (roleChain[0] && roleChain[0] !== en.speaker ? roleChain[0] : "user"); en.text = outcome?.envelope?.feedbackForUpstream ?? outcome?.envelope?.summary ?? reason ?? "验收未通过"; }
+    else if (status === "blocked") { en.badge = "! blocked"; en.tone = "warning"; en.target = "user"; en.text = outcome?.envelope?.summary ?? reason ?? "阶段受阻，需你确认"; }
+    else { en.badge = status === "aborted" ? "⏹ aborted" : status === "host_error" ? "! 服务异常" : status === "missing_handoff" ? "! 未交接" : "✕ violation"; en.tone = "error"; en.target = "user"; en.text = reason ?? outcome?.envelope?.summary ?? "执行中止"; }
   }
   return [...stages].reverse().find((s) => s.status === "running")?.stageId ?? null;
 }
-
-export function recoverInterruptedMachineJson(
-  rawJson: string | null,
-  ts: string,
-): { machineStateJson: string; graphSnapshot: FlowGraphSnapshot } | null {
+export function recoverInterruptedMachineJson(rawJson: string | null, ts: string): { machineStateJson: string; graphSnapshot: FlowGraphSnapshot } | null {
   if (!rawJson) return null;
-  try {
-    const parsed = JSON.parse(rawJson) as FlowMachineState;
-    if (parsed.status !== "running") return null;
-    const rec = markMachineStateInterrupted(parsed, ts);
-    return { machineStateJson: JSON.stringify(rec), graphSnapshot: buildFlowGraphSnapshot(rec) };
-  } catch {
-    return null;
-  }
+  try { const parsed = JSON.parse(rawJson) as FlowMachineState; if (parsed.status !== "running") return null; const rec = markMachineStateInterrupted(parsed, ts); return { machineStateJson: JSON.stringify(rec), graphSnapshot: buildFlowGraphSnapshot(rec) }; } catch { return null; }
 }
-
-export function markInterruptedStagesAndEntries(
-  stages: FlowStageTrace[],
-  entries: RoomEntry[],
-  endedAt: string,
-): void {
-  for (const st of stages) {
-    if (st.status === "running") {
-      st.status = "aborted";
-      st.endedAt = endedAt;
-      st.activeTool = null;
-    }
-  }
-  for (const en of entries) {
-    if (en.badge?.startsWith("●")) {
-      en.badge = "⏸ 中断";
-      en.tone = "warning";
-      en.text = "进程中断，可在总秘书 (/coord) 中从本阶段断点续跑";
-    }
-  }
+export function markInterruptedStagesAndEntries(stages: FlowStageTrace[], entries: RoomEntry[], endedAt: string): void {
+  for (const st of stages) if (st.status === "running") { st.status = "aborted"; st.endedAt = endedAt; st.activeTool = null; }
+  for (const en of entries) if (en.badge?.startsWith("●")) { en.badge = "⏸ 中断"; en.tone = "warning"; en.text = "进程中断，可在总秘书 (/coord) 中从本阶段断点续跑"; }
 }
 
 export function cloneFlowRoomSnapshot(src: FlowRoomSnapshot): FlowRoomSnapshot {

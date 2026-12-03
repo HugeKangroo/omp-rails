@@ -15,9 +15,16 @@ const NEGATED_SEPARATE_RE = /(?:不要|别|不用|不必|无需|不是|并非|�
 const IN_PLACE_REPLACE_RE = /(?:把这(?:一)?单|把原单|原单直接|就地|(?:改|换)(?:成|为)|replace\s+(?:this|the\s+current)\s+(?:order|task|flow))/i;
 const SEPARATE_ORDER_RE = /(?:保留(?:原单|(?:原来的|原本的|之前的|第一(?:个|单))(?:任务|订单|单子?|流程|版本|蓝版|红版)?(?=[，,。；;\s]|$))|原单(?:不变|继续|留着)|(?:另|再)(?:做|开|建|起)一(?:个|单|份)|单独(?:再)?(?:做|开|建)|keep\s+(?:the\s+)?(?:original|first|existing)\s+(?:order|task|flow|one)|separate\s+(?:order|task|flow)|in\s+addition,?\s+(?:make|create|start))/i;
 
+const READONLY_SLASH_CMD_RE = /^\/(?:flow(?:\s+(?:status|hub|room|monitor|trail(?:\s+\S*)?))?|coord\s+(?:status|btw(?:\s+[\s\S]*)?|skill(?:\s+list)?)|role(?:\s+(?:list|studio|show(?:\s+\S*)?))?|hub|jobs|todo|btw(?:\s+[\s\S]*)?|skills|help|status)\s*$/i;
+
+export function isReadOnlySlashCommand(rawText: string): boolean {
+  return READONLY_SLASH_CMD_RE.test(rawText.trim());
+}
+
 export function classifyBusyUserInput(rawText: string): PendingInputClassification {
   const clean = rawText.trim();
   if (!clean) return "query";
+  if (isReadOnlySlashCommand(clean)) return "query";
   if (PURE_PROGRESS_QUERY_RE.test(clean)) return "query";
   if (PAUSE_INTENT_RE.test(clean)) return "pause";
   if (CANCEL_INTENT_RE.test(clean)) return "cancel";
@@ -48,6 +55,11 @@ export class FlowInputSyncCoordinator {
   private readonly lastInputIdBySession = new Map<string, string>();
   private readonly openInputFlowBySession = new Map<string, { ws: ManagedWorkspace; flowId: string; inputId: string; awaitingNextTurn: boolean }>();
   private readonly remoteWatches = new Map<string, RemoteWatchEntry>();
+  private readonly btwReadOnlySessions = new Set<string>();
+
+  markBtwTurn(sessionId: string): void { this.btwReadOnlySessions.add(sessionId); }
+  isBtwTurn(sessionId: string): boolean { return this.btwReadOnlySessions.has(sessionId); }
+  clearBtwTurn(sessionId: string): void { this.btwReadOnlySessions.delete(sessionId); }
 
   setCurrentUserTurn(sessionId: string, turnKey: string, userText?: string): void {
     this.userTurnKeyBySession.set(sessionId, turnKey);
@@ -69,7 +81,7 @@ export class FlowInputSyncCoordinator {
     resolveWorkspaces: (ctx: any) => { originWs: ManagedWorkspace; allWorkspaces: ManagedWorkspace[] },
   ): void {
     const incoming = extractIncomingHostInput(event);
-    if (!incoming) return;
+    if (!incoming || isReadOnlySlashCommand(incoming.text)) return;
     const { originWs, allWorkspaces } = resolveWorkspaces(ctx);
     const sid = originWs.getSessionId(ctx);
     this.lastInputIdBySession.set(sid, incoming.inputId);
@@ -147,6 +159,7 @@ export class FlowInputSyncCoordinator {
   }
 
   onForegroundTurnEnd(sessionId: string, ctx?: any): void {
+    this.btwReadOnlySessions.delete(sessionId);
     const open = this.openInputFlowBySession.get(sessionId);
     if (!open || open.awaitingNextTurn) return;
     this.openInputFlowBySession.delete(sessionId);

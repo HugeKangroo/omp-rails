@@ -28,7 +28,16 @@ export function resolveDefaultRoleId(roles: ReadonlyMap<string, RoleSpec>, setti
 export const DEFAULT_ENHANCE_SETTINGS: EnhanceSettings = {
   defaultRole: null, showStatusBar: true, supervisorEnabled: true, supervisorModel: "@advisor",
   supervisorThinking: "inherit", supervisorInitialDelaySec: 30, flowMaxRepairRounds: 2, flowRoutingMode: "auto",
+  brainModel: "", workerModel: "", escalateToBrainAfterFailures: 2, enabledPacks: [],
 };
+
+export type SettingSourceLayer = "default" | "global" | "project";
+export interface SettingSourceInfo { layer: SettingSourceLayer; filePath?: string }
+export type EnhanceSettingKey = keyof EnhanceSettings;
+export interface EnhanceSettingsWithSources {
+  settings: EnhanceSettings;
+  sources: Record<EnhanceSettingKey, SettingSourceInfo>;
+}
 
 export interface LoadEnhanceSettingsOptions {
   cwd: string; pluginLockPath?: string; profile?: string; isProjectTrusted?: boolean; onWarning?: (warning: string) => void;
@@ -44,40 +53,23 @@ export function resolveDefaultPluginLockPath(explicitProfile?: string): string {
   const profile = resolveActiveOmpProfile(explicitProfile);
   if (profile) return path.join(homedir(), ".omp", "profiles", profile, "plugins", "omp-plugins.lock.json");
   const agentDir = process.env.OMP_CODING_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR;
-  if (agentDir?.trim()) {
-    const candidate = path.join(path.resolve(agentDir.trim(), ".."), "plugins", "omp-plugins.lock.json");
-    if (existsSync(candidate)) return candidate;
-  }
+  if (agentDir?.trim()) { const c = path.join(path.resolve(agentDir.trim(), ".."), "plugins", "omp-plugins.lock.json"); if (existsSync(c)) return c; }
   return path.join(homedir(), ".omp", "plugins", "omp-plugins.lock.json");
 }
-
 export function resolveDefaultGlobalRolesDir(explicitProfile?: string): string {
   if (process.env.OMP_ENHANCE_GLOBAL_ROLES_DIR?.trim()) return process.env.OMP_ENHANCE_GLOBAL_ROLES_DIR.trim();
   const profile = resolveActiveOmpProfile(explicitProfile);
-  if (profile) {
-    const profileDir = path.join(homedir(), ".omp", "profiles", profile, "enhance", "roles");
-    if (existsSync(profileDir)) return profileDir;
-  }
+  if (profile) { const d = path.join(homedir(), ".omp", "profiles", profile, "enhance", "roles"); if (existsSync(d)) return d; }
   return path.join(homedir(), ".omp", "enhance", "roles");
 }
-
 function readJsonRecord(filePath: string, onWarning?: (warning: string) => void): Record<string, unknown> | null {
   if (!existsSync(filePath)) return null;
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-  } catch (error) {
-    onWarning?.(`Ignored malformed settings file ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
-    return null;
-  }
+  try { const p: unknown = JSON.parse(readFileSync(filePath, "utf8")); return p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null; }
+  catch (error) { onWarning?.(`Ignored malformed settings file ${filePath}: ${error instanceof Error ? error.message : String(error)}`); return null; }
 }
-
 function collectProjectOverrideFiles(cwd: string): string[] {
-  const start = path.resolve(cwd);
-  const stopRoots = new Set<string>([path.resolve(homedir()), path.resolve(tmpdir()), path.parse(start).root]);
-  const dirs: string[] = [];
-  let current = start;
-  while (true) {
+  const start = path.resolve(cwd), stopRoots = new Set<string>([path.resolve(homedir()), path.resolve(tmpdir()), path.parse(start).root]), dirs: string[] = [];
+  for (let current = start; ; ) {
     dirs.unshift(current);
     if (existsSync(path.join(current, ".git"))) break;
     const parent = path.dirname(current);
@@ -86,92 +78,81 @@ function collectProjectOverrideFiles(cwd: string): string[] {
   }
   return dirs.map((dir) => path.join(dir, ".omp", "plugin-overrides.json"));
 }
-
 function parseBoolSetting(key: string, val: unknown, onWarning?: (w: string) => void): boolean | undefined {
   if (typeof val === "boolean") return val;
-  if (typeof val === "string") {
-    const low = val.trim().toLowerCase();
-    if (BOOL_TRUE.has(low)) return true;
-    if (BOOL_FALSE.has(low)) return false;
-  }
+  if (typeof val === "string") { const low = val.trim().toLowerCase(); if (BOOL_TRUE.has(low)) return true; if (BOOL_FALSE.has(low)) return false; }
   if (val !== undefined) onWarning?.(`Ignored invalid setting "${key}": expected boolean, got ${JSON.stringify(val)}.`);
   return undefined;
 }
-
 function parseIntSetting(key: string, val: unknown, min: number, max: number, onWarning?: (w: string) => void): number | undefined {
   if (typeof val === "number" && Number.isFinite(val)) return clampInt(val, min, max);
   if (typeof val === "string" && /^-?\d+(?:\.\d+)?$/.test(val.trim())) return clampInt(Number(val.trim()), min, max);
   if (val !== undefined) onWarning?.(`Ignored invalid setting "${key}": expected number, got ${JSON.stringify(val)}.`);
   return undefined;
 }
-
-function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: string) => void): void {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
-  const r = raw as Record<string, unknown>;
+function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: string) => void): EnhanceSettingKey[] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const r = raw as Record<string, unknown>, applied: EnhanceSettingKey[] = [];
   if (r.defaultRole !== undefined) {
-    if (r.defaultRole === null || r.defaultRole === false) target.defaultRole = null;
-    else if (r.defaultRole === true) target.defaultRole = "coordinator";
-    else if (typeof r.defaultRole === "string") {
-      const trimmed = r.defaultRole.trim(), low = trimmed.toLowerCase();
-      target.defaultRole = DEFAULT_ROLE_OFF.has(low) ? null : DEFAULT_ROLE_ON.has(low) ? "coordinator" : trimmed;
-    } else onWarning?.(`Ignored invalid setting "defaultRole": ${JSON.stringify(r.defaultRole)}.`);
+    if (r.defaultRole === null || r.defaultRole === false) { target.defaultRole = null; applied.push("defaultRole"); }
+    else if (r.defaultRole === true) { target.defaultRole = "coordinator"; applied.push("defaultRole"); }
+    else if (typeof r.defaultRole === "string") { const t = r.defaultRole.trim(), low = t.toLowerCase(); target.defaultRole = DEFAULT_ROLE_OFF.has(low) ? null : DEFAULT_ROLE_ON.has(low) ? "coordinator" : t; applied.push("defaultRole"); }
+    else onWarning?.(`Ignored invalid setting "defaultRole": ${JSON.stringify(r.defaultRole)}.`);
   }
-  const showBar = parseBoolSetting("showStatusBar", r.showStatusBar, onWarning);
-  if (showBar !== undefined) target.showStatusBar = showBar;
-  const supOn = parseBoolSetting("supervisorEnabled", r.supervisorEnabled, onWarning);
-  if (supOn !== undefined) target.supervisorEnabled = supOn;
+  const showBar = parseBoolSetting("showStatusBar", r.showStatusBar, onWarning); if (showBar !== undefined) { target.showStatusBar = showBar; applied.push("showStatusBar"); }
+  const supOn = parseBoolSetting("supervisorEnabled", r.supervisorEnabled, onWarning); if (supOn !== undefined) { target.supervisorEnabled = supOn; applied.push("supervisorEnabled"); }
   if (r.supervisorModel !== undefined) {
-    if (r.supervisorModel === null || (typeof r.supervisorModel === "string" && !r.supervisorModel.trim())) {
-      target.supervisorModel = DEFAULT_ENHANCE_SETTINGS.supervisorModel;
-    } else if (typeof r.supervisorModel === "string") target.supervisorModel = r.supervisorModel.trim();
+    if (r.supervisorModel === null || (typeof r.supervisorModel === "string" && !r.supervisorModel.trim())) { target.supervisorModel = DEFAULT_ENHANCE_SETTINGS.supervisorModel; applied.push("supervisorModel"); }
+    else if (typeof r.supervisorModel === "string") { target.supervisorModel = r.supervisorModel.trim(); applied.push("supervisorModel"); }
     else onWarning?.(`Ignored invalid setting "supervisorModel": ${JSON.stringify(r.supervisorModel)}.`);
   }
   if (r.supervisorThinking !== undefined) {
     const low = typeof r.supervisorThinking === "string" ? r.supervisorThinking.trim().toLowerCase() : "";
-    if (low && THINKING_SET.has(low)) target.supervisorThinking = low as RoleThinkingLevel;
+    if (low && THINKING_SET.has(low)) { target.supervisorThinking = low as RoleThinkingLevel; applied.push("supervisorThinking"); }
     else onWarning?.(`Ignored invalid setting "supervisorThinking": ${JSON.stringify(r.supervisorThinking)}.`);
   }
-  const delaySec = parseIntSetting("supervisorInitialDelaySec", r.supervisorInitialDelaySec, 5, 600, onWarning);
-  if (delaySec !== undefined) target.supervisorInitialDelaySec = delaySec;
-  const maxRep = parseIntSetting("flowMaxRepairRounds", r.flowMaxRepairRounds, 0, 10, onWarning);
-  if (maxRep !== undefined) target.flowMaxRepairRounds = maxRep;
+  const delaySec = parseIntSetting("supervisorInitialDelaySec", r.supervisorInitialDelaySec, 5, 600, onWarning); if (delaySec !== undefined) { target.supervisorInitialDelaySec = delaySec; applied.push("supervisorInitialDelaySec"); }
+  const maxRep = parseIntSetting("flowMaxRepairRounds", r.flowMaxRepairRounds, 0, 10, onWarning); if (maxRep !== undefined) { target.flowMaxRepairRounds = maxRep; applied.push("flowMaxRepairRounds"); }
   if (r.flowRoutingMode !== undefined) {
     const low = typeof r.flowRoutingMode === "string" ? r.flowRoutingMode.trim().toLowerCase() : "";
-    if (low && ROUTING_MODES.has(low)) target.flowRoutingMode = low as FlowRoutingMode;
+    if (low && ROUTING_MODES.has(low)) { target.flowRoutingMode = low as FlowRoutingMode; applied.push("flowRoutingMode"); }
     else onWarning?.(`Ignored invalid setting "flowRoutingMode": ${JSON.stringify(r.flowRoutingMode)}.`);
   }
-}
-
-export function loadEnhanceSettings(options: LoadEnhanceSettingsOptions): EnhanceSettings {
-  const effective: EnhanceSettings = { ...DEFAULT_ENHANCE_SETTINGS };
-  const lockPath = options.pluginLockPath ?? resolveDefaultPluginLockPath(options.profile);
-  const lock = readJsonRecord(lockPath, options.onWarning);
-  applyRawPatch(effective, (lock?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME], options.onWarning);
-
-  const enhanceYaml = path.join(options.cwd, ".omp", "enhance.yaml");
-  const enhanceYml = path.join(options.cwd, ".omp", "enhance.yml");
-  if (options.isProjectTrusted === false) {
-    const localOverrides = path.join(options.cwd, ".omp", "plugin-overrides.json");
-    if (existsSync(localOverrides) || existsSync(enhanceYaml) || existsSync(enhanceYml)) {
-      options.onWarning?.(
-        `Skipped untrusted project settings in ${path.join(options.cwd, ".omp")} (workspace is not trusted).`,
-      );
+  for (const key of ["brainModel", "workerModel"] as const) {
+    if (r[key] !== undefined) {
+      if (r[key] === null) { target[key] = ""; applied.push(key); } else if (typeof r[key] === "string") { target[key] = r[key].trim(); applied.push(key); }
+      else onWarning?.(`Ignored invalid setting "${key}": ${JSON.stringify(r[key])}.`);
     }
-    return effective;
   }
-
+  const escAfter = parseIntSetting("escalateToBrainAfterFailures", r.escalateToBrainAfterFailures, 0, 6, onWarning); if (escAfter !== undefined) { target.escalateToBrainAfterFailures = escAfter; applied.push("escalateToBrainAfterFailures"); }
+  if (r.enabledPacks !== undefined) {
+    if (r.enabledPacks === null) { target.enabledPacks = []; applied.push("enabledPacks"); }
+    else if (typeof r.enabledPacks === "string") { target.enabledPacks = [...new Set(r.enabledPacks.split(/[,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean))]; applied.push("enabledPacks"); }
+    else if (Array.isArray(r.enabledPacks) && r.enabledPacks.every((v) => typeof v === "string")) { target.enabledPacks = [...new Set((r.enabledPacks as string[]).map((s) => s.trim().toLowerCase()).filter(Boolean))]; applied.push("enabledPacks"); }
+    else onWarning?.(`Ignored invalid setting "enabledPacks": ${JSON.stringify(r.enabledPacks)}.`);
+  }
+  return applied;
+}
+export function loadEnhanceSettingsWithSources(options: LoadEnhanceSettingsOptions): EnhanceSettingsWithSources {
+  const effective: EnhanceSettings = { ...DEFAULT_ENHANCE_SETTINGS, enabledPacks: [...(DEFAULT_ENHANCE_SETTINGS.enabledPacks ?? [])] };
+  const sources = Object.fromEntries(Object.keys(DEFAULT_ENHANCE_SETTINGS).map((k) => [k, { layer: "default" }])) as Record<EnhanceSettingKey, SettingSourceInfo>;
+  const lockPath = options.pluginLockPath ?? resolveDefaultPluginLockPath(options.profile), lock = readJsonRecord(lockPath, options.onWarning);
+  for (const k of applyRawPatch(effective, (lock?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME], options.onWarning)) sources[k] = { layer: "global", filePath: lockPath };
+  const enhanceYaml = path.join(options.cwd, ".omp", "enhance.yaml"), enhanceYml = path.join(options.cwd, ".omp", "enhance.yml");
+  if (options.isProjectTrusted === false) {
+    if (existsSync(path.join(options.cwd, ".omp", "plugin-overrides.json")) || existsSync(enhanceYaml) || existsSync(enhanceYml)) options.onWarning?.(`Skipped untrusted project settings in ${path.join(options.cwd, ".omp")} (workspace is not trusted).`);
+    return { settings: effective, sources };
+  }
   for (const overrideFile of collectProjectOverrideFiles(options.cwd)) {
     const proj = readJsonRecord(overrideFile, options.onWarning);
-    applyRawPatch(effective, (proj?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME], options.onWarning);
+    for (const k of applyRawPatch(effective, (proj?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME], options.onWarning)) sources[k] = { layer: "project", filePath: overrideFile };
   }
   const deprecatedFile = existsSync(enhanceYaml) ? enhanceYaml : (existsSync(enhanceYml) ? enhanceYml : null);
-  if (deprecatedFile) {
-    options.onWarning?.(
-      `Deprecated config file ${deprecatedFile} is ignored; configure omp-enhance exclusively via OMP /settings → Plugins or .omp/plugin-overrides.json.`,
-    );
-  }
-  return effective;
+  if (deprecatedFile) options.onWarning?.(`Deprecated config file ${deprecatedFile} is ignored; configure omp-enhance exclusively via OMP /settings → Plugins or .omp/plugin-overrides.json.`);
+  return { settings: effective, sources };
 }
+
+export const loadEnhanceSettings = (options: LoadEnhanceSettingsOptions): EnhanceSettings => loadEnhanceSettingsWithSources(options).settings;
 
 export function splitModelThinkingSuffix(spec: string): { base: string; thinking?: Exclude<RoleThinkingLevel, "inherit"> } {
   const trimmed = spec.trim(), idx = trimmed.lastIndexOf(":");
@@ -264,11 +245,38 @@ export function extractModelSpecThinking(spec: string | undefined, pi: any, host
   return undefined;
 }
 
+export function isVisionSpecialistRole(role: Pick<RoleSpec, "id" | "model"> | null | undefined): boolean {
+  if (!role) return false;
+  return role.id === "vision" || normalizeModelSpec(role.model) === "@vision";
+}
+
+export function isBrainRole(role: RoleSpec): boolean {
+  if (role.tier === "brain") return true;
+  if (role.tier === "worker") return false;
+  if (role.permissions?.dispatch === true) return true;
+  if (isVisionSpecialistRole(role)) return false;
+  const ro = role.permissions.writable !== undefined ? role.permissions.writable.length === 0 : (role.permissions.protected ?? []).includes("**");
+  const allowsBash = role.permissions.denyTools?.includes("bash")
+    ? false
+    : (role.permissions.tools !== undefined || role.permissions.capabilities !== undefined
+        ? Boolean(role.permissions.tools?.includes("bash") || role.permissions.capabilities?.includes("exec"))
+        : !ro);
+  return ro && !allowsBash;
+}
+
+export function resolveEffectiveRoleModelSpec(role: RoleSpec, settings: EnhanceSettings = DEFAULT_ENHANCE_SETTINGS): string | undefined {
+  if (role.id === "supervisor") return role.source !== "builtin" && role.model !== undefined ? role.model : settings.supervisorModel;
+  if (role.model !== undefined && role.model !== "inherit") return role.model;
+  if (role.internal === true) return role.model;
+  const paired = isBrainRole(role) ? settings.brainModel?.trim() : settings.workerModel?.trim();
+  return paired || role.model;
+}
+
 export function resolveRoleRuntimeConfig(
   role: RoleSpec, pi: any, hostCtx: any, settings: EnhanceSettings = DEFAULT_ENHANCE_SETTINGS,
 ): { model: unknown; thinkingLevel: string | undefined } {
   const isSup = role.id === "supervisor";
-  const modelSpec = isSup ? (role.source !== "builtin" && role.model !== undefined ? role.model : settings.supervisorModel) : role.model;
+  const modelSpec = resolveEffectiveRoleModelSpec(role, settings);
   const thinkSpec = isSup ? (role.source !== "builtin" && role.thinking !== undefined ? role.thinking : settings.supervisorThinking) : role.thinking;
   const model = resolveModelSpec(modelSpec, hostCtx, pi);
   const explicitThinking = thinkSpec && thinkSpec !== "inherit" ? thinkSpec : undefined;

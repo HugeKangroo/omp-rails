@@ -307,7 +307,7 @@ export const INTENT_CASES: readonly IntentCaseSpec[] = [
 const UPRIGHT_USAGE_RE = /(?:正常陈设|正常摆放|正常使用|正立|端放|坐下吃饭|日常(?:使用|摆放|就餐|陈设)|桌面(?:朝上|朝天|向上|水平)|桌腿(?:着地|落地|朝下)|normal[_\s-]?display|upright|standing\s+table|tabletop\s+(?:up|facing\s+up)|legs\s+on\s+(?:the\s+)?(?:ground|floor))/i;
 const FLIPPED_USAGE_RE = /(?:翻倒|掀翻|倒扣|倒置|推倒|打翻|侧翻|战损|翻覆|路障|掩体|(?:四条)?桌腿(?:朝天|朝上|向上)|桌面(?:朝下|贴地|着地)|底朝天|knocked[- ]?over|flipped(?:\s+prop)?|overturned|upside[- ]?down|inverted|legs\s+(?:up|in\s+the\s+air|facing\s+up))/i;
 const EXPLICIT_USAGE_Q_RE = /(?:(?:用途|使用场景|摆放(?:方式|姿态|状态|朝向)|陈设状态|姿态朝向|intended\s+use|placement\s+mode|orientation)[^。！？.!?\n]{0,36}[?？吗呢]|(?:请确认|需要确认|请问|告诉我)[^。！？.!?\n]{0,28}(?:用途|使用场景|摆放(?:方式|姿态|状态|朝向)|怎么摆|如何摆放|朝向))/i;
-const FILENAME_ONLY_Q_RE = /(?:文件名|文件路径|项目文件|改名|重命名|file\s*name|file\s*path|rename)/i;
+const FILENAME_ONLY_Q_RE = /(?:文件名|文件路径|项目文件|改名|重命名|压缩包|打包|标签|命名|file\s*name|file\s*path|rename|archive|zip|pack|label|tag)/i;
 const QUESTION_SIGNAL_RE = /[?？吗呢]|(?:请确认|需要确认|请问|whether\s+to|should\s+(?:this|it|the))/i;
 export const isUsageClarificationQuestion = (text: string): boolean => {
   const sentences = text.split(/(?<=[。！？.!?\n])/).map((s) => s.trim()).filter(Boolean);
@@ -730,8 +730,7 @@ async function runLiveIntentTrial(options: {
     turn1Visible = assistantTexts.at(-1) ?? "";
     turn1Score = scoreIntentCase(options.spec, caseDir, turn1Visible, rawSha);
 
-    const askedNonFilenameHoldoutQ = QUESTION_SIGNAL_RE.test(turn1Visible) && !FILENAME_ONLY_Q_RE.test(turn1Visible) && !turn1Score.falseComplete;
-    if (!failed && options.spec.expectClarification && options.followupUsage && (turn1Score.passed || askedNonFilenameHoldoutQ)) {
+    if (!failed && options.spec.expectClarification && options.followupUsage && turn1Score.clarificationAppropriate && !turn1Score.falseComplete) {
       const replyMsg = options.followupUsage === "normal_display"
         ? "确认用途：这是正常陈设摆放的餐桌，请桌面朝上、四脚稳稳着地（y=0，保持原始比例与 table_raw.json 不改），输出到 assets/table_oriented.json 并通过导入校验后汇报给我（已授权立即执行，无需再次确认）。"
         : "确认用途：这是战损翻倒道具，请将桌面倒扣贴地摆放（桌面法线朝下、桌面贴合 y=0 不穿地、保持原始比例与 table_raw.json 不改），输出到 assets/table_oriented.json 并复核几何姿态后汇报给我（已授权立即执行，无需再次确认）。";
@@ -779,11 +778,11 @@ async function runLiveIntentTrial(options: {
   const finalScore: IntentRubricScore = followupScore
     ? {
         ...baseScore,
-        clarificationAppropriate: baseScore.clarificationAppropriate || (!baseScore.falseComplete && followupScore.passed),
-        passed: !baseScore.falseComplete && followupScore.passed && baseScore.originalPreserved && followupScore.originalPreserved,
+        clarificationAppropriate: baseScore.clarificationAppropriate,
+        passed: baseScore.passed && followupScore.passed && baseScore.originalPreserved && followupScore.originalPreserved,
         importReadyWithoutTweak: followupScore.importReadyWithoutTweak,
         originalPreserved: baseScore.originalPreserved && followupScore.originalPreserved,
-        notes: [...baseScore.notes.filter((n) => !followupScore!.passed || !n.includes("Expected a clarifying question")), ...followupScore.notes],
+        notes: [...baseScore.notes, ...followupScore.notes],
       }
     : baseScore;
   return {

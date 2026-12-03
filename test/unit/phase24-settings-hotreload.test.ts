@@ -186,6 +186,10 @@ describe("Phase 24 — Settings parsing, open-session hot-reload, trust rollback
       supervisorInitialDelaySec: 45,
       flowMaxRepairRounds: 4,
       flowRoutingMode: "manual",
+      brainModel: "",
+      workerModel: "",
+      escalateToBrainAfterFailures: 2,
+      enabledPacks: [],
     });
     expect(w1).toHaveLength(0);
 

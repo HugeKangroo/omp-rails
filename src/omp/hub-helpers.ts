@@ -8,8 +8,10 @@ import { appendBoardEntrySafe } from "../flow/board.ts";
 import { aggregatePendingVerification, buildInheritedCheckSeeds, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
 import { areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, transitionFlow } from "../flow/machine.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
+import { buildFlowRecoverySummary, type FlowRecoverySummary } from "../flow/state-helpers.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import { discoverRolesWithDiagnostics } from "../roles/loader.ts";
+import { collectIndependentRoleIds } from "./cross-flow-lineage.ts";
 import { buildRevisionContextLine } from "./flow-delivery.ts";
 import { readTrustStore, sameProjectPath, type TrustEvaluation } from "./trust.ts";
 import type { BackgroundFlowSettlement, EmitMessageOptions, ManagedWorkspace } from "./workspace.ts";
@@ -24,9 +26,9 @@ export interface HubFlowSummary {
   mergedRef?: string | null; mergedCommitSha?: string | null; graphProgress?: { done: number; total: number };
   remoteOwnerPid?: number | null; updatedAt?: string; deliveryState?: "verified" | "pending_verification";
   verificationIncomplete?: boolean; pendingVerification?: string[]; failedVerificationChecks?: string[];
-  verifiedSourceFlowId?: string; pendingFollowUp?: boolean;
+  verifiedSourceFlowId?: string; pendingFollowUp?: boolean; recoverySummary?: FlowRecoverySummary;
 }
-export interface ResumableFlowCandidate { ws: ManagedWorkspace; cwd: string; flowId: string; status: string; goal: string; waitingNodes?: Array<{ nodeId: string; questions: string[] }>; }
+export interface ResumableFlowCandidate { ws: ManagedWorkspace; cwd: string; flowId: string; status: string; goal: string; waitingNodes?: Array<{ nodeId: string; questions: string[] }>; recoverySummary?: FlowRecoverySummary; }
 export interface NonTerminalFlowCandidate { ws: ManagedWorkspace; cwd: string; flowId: string; status: string; goal: string; roleChain: string[]; }
 
 export function emitWorkspaceMessage(pi: any, ctx: any, text: string, options?: EmitMessageOptions): void {
@@ -138,22 +140,18 @@ export function collectPendingVerification(
 
 export function decorateFlowDeliveryPayload<T extends object>(
   payload: T,
-  opts?: { extraEnvelopes?: readonly (HandoffEnvelope | null | undefined)[]; inheritedChecks?: readonly VerificationCheckItem[]; reusedHandoffIds?: ReadonlySet<string>; targetRev?: number },
+  opts?: { extraEnvelopes?: readonly (HandoffEnvelope | null | undefined)[]; inheritedChecks?: readonly VerificationCheckItem[]; reusedHandoffIds?: ReadonlySet<string>; targetRev?: number; independentRoles?: ReadonlySet<string> },
 ): T {
   const rec = payload as Record<string, unknown>;
   if (rec.status !== "completed") return payload;
-  const fromSteps = Array.isArray(rec.steps)
-    ? (rec.steps as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope)
-    : [];
-  const fromStages = Array.isArray(rec.stages)
-    ? (rec.stages as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope)
-    : [];
+  const fromSteps = Array.isArray(rec.steps) ? (rec.steps as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope) : [];
+  const fromStages = Array.isArray(rec.stages) ? (rec.stages as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope) : [];
   const finalEnv = rec.finalEnvelope as HandoffEnvelope | null | undefined;
-  const inherited = opts?.inheritedChecks
-    ?? (Array.isArray(rec.inheritedVerificationChecks) ? (rec.inheritedVerificationChecks as VerificationCheckItem[]) : undefined);
+  const inherited = opts?.inheritedChecks ?? (Array.isArray(rec.inheritedVerificationChecks) ? (rec.inheritedVerificationChecks as VerificationCheckItem[]) : undefined);
   const reusedSet = opts?.reusedHandoffIds ?? (Array.isArray(rec.reusedHandoffIds) ? new Set(rec.reusedHandoffIds as string[]) : undefined);
   const envelopes = filterActiveRevisionEnvelopes(dedupeEnvelopes([...(opts?.extraEnvelopes ?? []), ...fromSteps, ...fromStages, finalEnv]), opts?.targetRev, reusedSet);
-  const agg = aggregatePendingVerification(envelopes, { inheritedChecks: inherited, ...(typeof rec.cwd === "string" ? { cwd: rec.cwd } : {}) });
+  const indepRoles = opts?.independentRoles ?? (rec.roleSnapshots && typeof rec.roleSnapshots === "object" ? collectIndependentRoleIds(undefined, rec.roleSnapshots as Record<string, import("../core/types.ts").RoleSpec>) : undefined);
+  const agg = aggregatePendingVerification(envelopes, { inheritedChecks: inherited, ...(typeof rec.cwd === "string" ? { cwd: rec.cwd } : {}), ...(indepRoles ? { independentRoles: indepRoles } : {}) });
   if (agg.pending.length === 0) return payload;
   return {
     ...payload,
@@ -213,7 +211,7 @@ export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyF
   };
 }
 
-export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: boolean): HubFlowSummary {
+export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: boolean, mandateAcceptance?: readonly string[]): HubFlowSummary {
   const waitingNodes = snap.status === "waiting_input" ? collectWaitingNodes(snap) : [];
   const dedupedQ = dedupeWaitingQuestions(waitingNodes);
   const allQuestions = dedupedQ.map((g) => (waitingNodes.length > 1 ? `[${g.nodeIds.join(", ")}] ${g.question}` : g.question));
@@ -221,10 +219,12 @@ export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: bo
   const graphProgress = gNodes?.length ? { done: gNodes.filter((n) => n.status === "succeeded" || n.status === "skipped").length, total: gNodes.length } : undefined;
   const reusedSet = snap.reusedHandoffIds?.length ? new Set(snap.reusedHandoffIds) : undefined;
   const agg = snap.status === "completed"
-    ? aggregatePendingVerification(filterActiveRevisionEnvelopes(dedupeEnvelopes(snap.stages.map((s) => s.envelope)), undefined, reusedSet), { inheritedChecks: snap.inheritedVerificationChecks, cwd })
+    ? aggregatePendingVerification(filterActiveRevisionEnvelopes(dedupeEnvelopes(snap.stages.map((s) => s.envelope)), undefined, reusedSet), { inheritedChecks: snap.inheritedVerificationChecks, cwd, independentRoles: collectIndependentRoleIds(undefined, snap.roleSnapshots) })
     : null;
   const pendingVerification = agg?.pending ?? [];
   const failedChecks = agg?.failedChecks.map((c) => c.id) ?? [];
+  const recoverySummary = (snap.status === "interrupted" || snap.status === "waiting_input" || snap.status === "failed" || snap.status === "blocked")
+    ? buildFlowRecoverySummary(cwd, snap, mandateAcceptance) : undefined;
   return {
     cwd, flowId: snap.flowId, status: snap.status, resumable, roleChain: snap.roleChain,
     currentIndex: snap.currentIndex ?? 0, repairRound: snap.repairRound ?? 0, goal: snap.goal,
@@ -236,6 +236,7 @@ export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: bo
     ...(snap.verifiedSourceFlowId ? { verifiedSourceFlowId: snap.verifiedSourceFlowId } : {}),
     ...(pendingVerification.length > 0 ? { deliveryState: "pending_verification" as const, verificationIncomplete: true, pendingVerification } : {}),
     ...(failedChecks.length > 0 ? { failedVerificationChecks: failedChecks } : {}),
+    ...(recoverySummary ? { recoverySummary } : {}),
   };
 }
 
@@ -251,7 +252,7 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
     if (att.toRev === mandate.rev) { const hid = liveMs?.nodes?.[att.nodeId]?.lastHandoff?.id; if (hid) reusedSet.add(hid); }
   }
   const allEnvs = filterActiveRevisionEnvelopes(dedupeEnvelopes([...(result?.steps?.map((s) => s.envelope) ?? []), ...snap.stages.map((s) => s.envelope), env]), mandate.rev, reusedSet);
-  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks, cwd: targetWs.cwd });
+  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks, cwd: targetWs.cwd, independentRoles: collectIndependentRoleIds(targetWs.roles, snap.roleSnapshots) });
   const pendingVerification = status === "completed" && !isRejectedAudit ? aggScope.pending : [];
   const statusTag = isRejectedAudit ? " (audit_rejected)" : pendingVerification.length > 0 ? " (pending_verification)" : "";
   const revLine = buildRevisionContextLine(targetWs, mandate);
@@ -309,7 +310,9 @@ export function collectResumableFlowCandidates(workspaces: readonly ManagedWorks
     if (seen.has(key)) return;
     seen.add(key);
     const waitingNodes = collectWaitingNodes(snap);
-    out.push({ ws, cwd: ws.cwd, flowId, status, goal, ...(waitingNodes.length > 0 ? { waitingNodes } : {}) });
+    const acc = snap.mandateId && !ws.store.isClosed() ? ws.store.getMandate(snap.mandateId)?.acceptance : undefined;
+    const recoverySummary = buildFlowRecoverySummary(ws.cwd, snap, acc);
+    out.push({ ws, cwd: ws.cwd, flowId, status, goal, ...(waitingNodes.length > 0 ? { waitingNodes } : {}), recoverySummary });
   };
   for (const ws of workspaces) {
     const persistedIds = new Set<string>();
@@ -398,6 +401,26 @@ export function collectTrustedPeerProjectRoles(input: {
 }
 
 export { areWaitingNodesSingleGroup, computeHumanOptionsSig };
+
+export function collectWorkspaceFlowSnapshots(ws: ManagedWorkspace): FlowRoomSnapshot[] {
+  const out: FlowRoomSnapshot[] = [], seen = new Set<string>();
+  const live = ws.room.getSnapshot();
+  if (ws.room.hasActiveLeaseOwnership() && live.flowId) { out.push(live); seen.add(live.flowId); }
+  if (!ws.store.isClosed()) {
+    const merged = [...ws.store.listFlowCheckpoints(20)];
+    const cpSeen = new Set(merged.map((c) => c.flowId));
+    for (const o of ws.store.listOpenActionableCheckpoints()) if (!cpSeen.has(o.flowId)) { cpSeen.add(o.flowId); merged.push(o); }
+    for (const raw of merged) {
+      if (seen.has(raw.flowId)) continue;
+      const cp = raw.status === "running" ? (ws.store.reclaimDeadCheckpoint(raw.flowId) ?? raw) : raw;
+      const snap = snapshotFromCheckpoint(cp, ws.cwd);
+      out.push(cp.status === "running" ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap);
+      seen.add(cp.flowId);
+    }
+  }
+  if (out.length === 0 && (live.flowId || live.entries.length > 0 || live.stages.length > 0)) out.push(live);
+  return out;
+}
 
 export function persistHeldHumanDecision(input: {
   targetWs: ManagedWorkspace; cp: PersistedFlowCheckpoint | null; persistedMachine: FlowMachineState; flowId: string; nodeId: string; replyText: string; ctx?: any;

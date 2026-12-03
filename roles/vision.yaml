@@ -1,6 +1,7 @@
 id: vision
 name: 视觉与图表诊断专员
 description: 默认调用 @vision 视觉模型读取样本图、真值叠加图、残差分布与指标曲线，输出带样本编号的客观视觉证据
+tier: worker
 model: "@vision"
 thinking: low
 

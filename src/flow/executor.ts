@@ -16,6 +16,8 @@ import {
   resolveUpstreamHandoffs, runDeterministicGate, snapshotReferencedRoles,
   type LivePatchHandler, type LivePatchResult, type WorktreeManagerLike,
 } from "./executor-gate.ts";
+import { buildWorkPackageFreshnessNotice, createWorkPackageCoordinator, findWorkPackageForNode, resolveFlowDeliveryEnvelope } from "./work-packages.ts";
+import { recordFlowEventToDecisionTrail, recordFlowSettledToDecisionTrail } from "./decision-trail.ts";
 import { createInitialFlowState, isFlowTerminal, transitionFlow } from "./machine.ts";
 import { inferNearestWritableAncestor } from "./machine-helpers.ts";
 import { executeRoleStep, type RoleSessionPoolLike, type RoleSessionRunner, type RoleSupervisorConfig } from "./orchestrator.ts";
@@ -35,7 +37,7 @@ export interface ExecuteFlowGraphInput {
   onStateChange?: (state: FlowMachineState, opts?: { strictPersist?: boolean }) => number | void;
   getReuseAttestations?: () => readonly MandateReuseAttestation[] | undefined;
   registerLivePatchHandler?: (handler: LivePatchHandler | null) => void;
-  propagateRunnerException?: boolean;
+  propagateRunnerException?: boolean; enabledPacks?: readonly string[];
 }
 
 const nowIso = (): string => new Date().toISOString();
@@ -107,41 +109,33 @@ export async function executeFlowGraph(
     inFlight.set(nodeId, p);
   };
 
-  const executeRoleDispatch = async (
-    cmd: Extract<FlowCommand, { type: "DISPATCH_ROLE_NODE" }>,
-    nodeSignal: AbortSignal,
-    isInternalAbort: () => boolean,
-    preemptDepth = 0,
-  ): Promise<void> => {
+  const executeRoleDispatch = async (cmd: Extract<FlowCommand, { type: "DISPATCH_ROLE_NODE" }>, nodeSignal: AbortSignal, isInternalAbort: () => boolean, preemptDepth = 0): Promise<void> => {
     const spec = state.spec.nodes.find((n) => n.id === cmd.nodeId);
-    if (!spec || !spec.role) {
-      pushEvent({ type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, error: `Missing role spec for node "${cmd.nodeId}".`, retryable: false });
-      return;
-    }
+    if (!spec || !spec.role) { pushEvent({ type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, error: `Missing role spec for node "${cmd.nodeId}".`, retryable: false }); return; }
     const baseRole = roleOf(spec.role);
-    if (!baseRole) {
-      pushEvent({ type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, error: `Role "${spec.role}" could not be resolved from frozen snapshots.`, retryable: false });
-      return;
-    }
+    if (!baseRole) { pushEvent({ type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, error: `Role "${spec.role}" could not be resolved from frozen snapshots.`, retryable: false }); return; }
     const effCwd = cmd.worktreePath ?? input.cwd;
-    const upstreamHandoff = resolveUpstreamHandoff(state, spec, input.initialHandoff ?? null);
-    const upstreamHandoffs = resolveUpstreamHandoffs(state, spec, input.initialHandoff ?? null);
+    const isWpNode = spec.id.startsWith("wp-");
+    const baseInitialHo = wpCoord.getInitialHandoff(spec.id, spec.parentGroupId) ?? input.initialHandoff ?? null;
+    const upstreamHandoff = resolveUpstreamHandoff(state, spec, baseInitialHo);
+    const upstreamHandoffs = resolveUpstreamHandoffs(state, spec, baseInitialHo);
     const concurrentPeerWritableGlobs = !cmd.worktreePath ? computeConcurrentPeerWritableGlobs(state, spec, roleOf) : [];
     const downstreamObligations = computeDownstreamObligations(state, spec.id);
     const narrowed = resolveNodeEffectiveRole(baseRole, spec);
-    if (!narrowed.ok) {
-      pushEvent({ type: "NODE_VIOLATION", nodeId: cmd.nodeId, violations: spec.writableScope ?? [], reason: narrowed.reason });
-      return;
-    }
+    if (!narrowed.ok) { pushEvent({ type: "NODE_VIOLATION", nodeId: cmd.nodeId, violations: spec.writableScope ?? [], reason: narrowed.reason }); return; }
     const currentMandate = resolveLiveMandate();
     const contractTargetId = resolveGraphContractTargetNodeId(state.spec.nodes, roleOf);
-    const writableSinks = state.spec.nodes.filter((n) => n.kind === "role" && n.role && !isRo(n.role) && !state.spec.nodes.some((d) => d.dependsOn.includes(n.id) && state.nodes[d.id]?.status !== "skipped"));
-    const isFinalContractStage = writableSinks.length > 1 ? spec.id === contractTargetId : (spec.id === contractTargetId || !state.spec.nodes.some((n) => n.dependsOn.includes(spec.id)));
-    const checkedRole = applyMandateMachineChecksToRole(narrowed.role, currentMandate, { isContractTarget: spec.id === contractTargetId, initialMandateRev });
+    const writableSinks = state.spec.nodes.filter((n) => !n.id.startsWith("wp-") && n.kind === "role" && n.role && !isRo(n.role) && !state.spec.nodes.some((d) => !d.id.startsWith("wp-") && d.dependsOn.includes(n.id) && state.nodes[d.id]?.status !== "skipped"));
+    const isFinalContractStage = isWpNode ? false : (writableSinks.length > 1 ? spec.id === contractTargetId : (spec.id === contractTargetId || !state.spec.nodes.some((n) => !n.id.startsWith("wp-") && n.dependsOn.includes(spec.id))));
+    const checkedRole = applyMandateMachineChecksToRole(narrowed.role, currentMandate, { isContractTarget: !isWpNode && spec.id === contractTargetId, initialMandateRev });
     const effRole = spec.isWorkflowPhase ? { ...checkedRole, id: `${baseRole.id}__${spec.id.split("__").slice(1).join("__") || spec.id}` } : checkedRole;
-    const boardContext = renderBoardContextForNode({ store: input.store, flowId: input.flowId, nodeSpec: spec });
+    const boardContext = renderBoardContextForNode({ store: input.store, flowId: input.flowId, nodeSpec: spec, allNodes: state.spec.nodes });
     const nodeBrief = resolveLiveNodeBrief(spec.brief, currentMandate, initialMandateRev, initialGoal);
-    const nodeAcceptance = spec.brief && typeof spec.brief === "object" && currentMandate.rev <= initialMandateRev ? spec.brief.acceptance : undefined;
+    const nodeAcceptance = spec.brief && typeof spec.brief === "object" && (isWpNode || currentMandate.rev <= initialMandateRev) ? spec.brief.acceptance : undefined;
+    const wpPkg = isWpNode ? findWorkPackageForNode(state, spec.id, spec.parentGroupId) : undefined;
+    const workPackageScope = isWpNode ? { brief: nodeBrief ?? wpPkg?.brief ?? spec.id, ...(nodeAcceptance?.length ? { acceptance: nodeAcceptance } : wpPkg?.acceptance?.length ? { acceptance: wpPkg.acceptance } : {}) } : undefined;
+    const freshnessNotice = isWpNode ? buildWorkPackageFreshnessNotice(effCwd, state, spec.id, spec.parentGroupId) : null;
+    const effRepairFeedback = [freshnessNotice, cmd.repairFeedback].filter(Boolean).join("\n") || undefined;
     const toTarget = state.spec.nodes.find((n) => n.dependsOn.includes(spec.id))?.id ?? "user";
     const effRepairTarget = spec.repairTargetNodeId ?? inferNearestWritableAncestor(state, spec.id, isRo) ?? "user";
     const keepWarm = Boolean(state.spec.policies.enableSessionReuse && spec.sessionMode !== "fresh");
@@ -151,14 +145,13 @@ export async function executeFlowGraph(
     const runStepInCwd = async (stepCwd: string) => executeRoleStep({
       cwd: stepCwd, store: input.store, role: effRole, mandate: currentMandate, upstreamHandoff, upstreamHandoffs,
       userSteers: input.userSteers, toTarget, repairTargetRoleId: effRepairTarget, flowId: input.flowId, nodeId: cmd.nodeId, sessionSlotId,
-      isFinalContractStage, availableRoles: [...input.roles.values()],
-      ...(concurrentPeerWritableGlobs.length ? { concurrentPeerWritableGlobs } : {}),
-      ...(downstreamObligations.length ? { downstreamObligations } : {}),
+      isFinalContractStage, availableRoles: [...input.roles.values()], ...(input.enabledPacks ? { enabledPacks: input.enabledPacks } : {}), delegateWorkPackage: wpCoord.delegate,
+      ...(concurrentPeerWritableGlobs.length ? { concurrentPeerWritableGlobs } : {}), ...(downstreamObligations.length ? { downstreamObligations } : {}),
       runner: input.runner, stageId: cmd.stageId, round: cmd.repairRound, observer: input.observer, supervisor: input.supervisor,
       signal: nodeSignal, reuseSession: reuseSharedWarm, keepSessionWarm: keepWarm,
-      ...(cmd.modelOverride ? { modelOverride: cmd.modelOverride } : {}), ...(cmd.repairFeedback ? { repairFeedback: cmd.repairFeedback } : {}),
+      ...(cmd.modelOverride ? { modelOverride: cmd.modelOverride } : {}), ...(effRepairFeedback ? { repairFeedback: effRepairFeedback } : {}),
       ...(cmd.replyText ? { replyText: cmd.replyText } : {}), ...(nodeBrief ? { nodeBrief } : {}),
-      ...(nodeAcceptance?.length ? { nodeAcceptance } : {}), ...(boardContext ? { boardContext } : {}),
+      ...(nodeAcceptance?.length ? { nodeAcceptance } : {}), ...(workPackageScope ? { workPackageScope } : {}), ...(boardContext ? { boardContext } : {}),
       ...(spec.stallTimeoutSec ? { stallTimeoutMs: spec.stallTimeoutSec * 1000 } : {}), ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),
     });
 
@@ -352,8 +345,16 @@ export async function executeFlowGraph(
     }
   };
 
-  const pendingPatches: Array<{ patch: FlowGraphPatch; patchRoles?: ReadonlyMap<string, RoleSpec>; resolve: (result: LivePatchResult) => void }> = [];
+  const pendingPatches: Array<{
+    patch: FlowGraphPatch; patchRoles?: ReadonlyMap<string, RoleSpec>; parkedNodeIds?: ReadonlySet<string>;
+    onValidatedDraft?: (draft: FlowMachineState, addedNodeIds: string[], nextSpec: FlowGraphSpec) => void;
+    resolve: (result: LivePatchResult) => void;
+  }> = [];
   let loopEnded = false;
+  const wpCoord = createWorkPackageCoordinator({
+    flowId: input.flowId, store: input.store, getState: () => state, isLoopEnded: () => loopEnded,
+    enqueuePatch: (req) => new Promise<LivePatchResult>((resolve) => { pendingPatches.push({ ...req, resolve }); if (wakeResolve) { const r = wakeResolve; wakeResolve = null; r(); } }),
+  });
 
   const processPendingPatches = async (): Promise<void> => {
     while (pendingPatches.length > 0) {
@@ -361,6 +362,7 @@ export async function executeFlowGraph(
       const applied = applyLivePatchOnState({
         state, flowId: input.flowId, cwd: input.cwd, patch: req.patch, baseRoles: input.roles, patchRoles: req.patchRoles,
         isGitRepo: input.worktreeManager ? input.worktreeManager.isGitRepo(input.cwd) : false, isRoleReadOnly: isRo, nowIso: nowIso(),
+        ...(req.parkedNodeIds ? { parkedNodeIds: req.parkedNodeIds } : {}), ...(req.onValidatedDraft ? { onValidatedDraft: req.onValidatedDraft } : {}),
       });
       if (applied.nextState && applied.commands) {
         let stateVersion: number | undefined;
@@ -373,6 +375,7 @@ export async function executeFlowGraph(
         await executeCommands(remaining);
         if (remaining.length > 0) { try { input.onStateChange?.(state); } catch {} }
         req.resolve({ ...applied.result, ...(stateVersion !== undefined ? { stateVersion } : {}) });
+        wpCoord.settle();
         continue;
       }
       req.resolve(applied.result);
@@ -401,9 +404,11 @@ export async function executeFlowGraph(
     while (true) {
       while (queue.length > 0 || pendingPatches.length > 0) {
         while (queue.length > 0) {
-          const out = transitionFlow(state, queue.shift()!, nowIso(), { isRoleReadOnly: isRo });
+          const ev = queue.shift()!, out = transitionFlow(state, ev, nowIso(), { isRoleReadOnly: isRo });
           state = out.state;
+          recordFlowEventToDecisionTrail(input.cwd, input.flowId, ev, state, out.commands);
           await executeCommands(out.commands);
+          wpCoord.settle();
         }
         if (pendingPatches.length > 0) await processPendingPatches();
       }
@@ -412,6 +417,7 @@ export async function executeFlowGraph(
     }
   } finally {
     loopEnded = true;
+    wpCoord.settle(true);
     input.registerLivePatchHandler?.(null);
     while (pendingPatches.length > 0) pendingPatches.shift()!.resolve({ patched: false, error: `Flow "${input.flowId}" ended (${state.status}) before patch could be applied.` });
     input.signal?.removeEventListener("abort", onExternalAbort);
@@ -421,8 +427,7 @@ export async function executeFlowGraph(
   }
   if (uncaughtRunnerError !== undefined) throw uncaughtRunnerError;
 
-  const finalEnvelope = (state.lastHandoffId ? input.store.getHandoff(state.lastHandoffId) : null)
-    ?? [...state.nodeOrder].reverse().map((id) => state.nodes[id]?.lastHandoff).find(Boolean) ?? input.initialHandoff ?? null;
+  const finalEnvelope = resolveFlowDeliveryEnvelope(state, input.store, input.initialHandoff);
   const previewCommit = state.status === "completed" && state.mergedRef?.includes("/preview") ? (state.mergedCommitSha ?? state.mergedRef) : null;
   const finalized = previewCommit && input.worktreeManager?.withCommitWorktree
     ? await input.worktreeManager.withCommitWorktree({ cwd: input.cwd, flowId: input.flowId, nodeId: "final-check", commitRef: previewCommit }, async ({ worktreePath }) => finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope, worktreePath))
@@ -432,9 +437,6 @@ export async function executeFlowGraph(
     state.status === "completed" || state.status === "waiting_input" || state.status === "interrupted" || state.status === "rejected_max_rounds" ||
     state.status === "stagnated" || state.status === "blocked" || state.status === "violation" || state.status === "aborted_by_supervisor" || state.status === "cancelled"
       ? state.status : "failed";
-  return {
-    status: resultStatus, cwd: input.cwd, steps, finalEnvelope,
-    ...(state.mergedRef ? { mergedRef: state.mergedRef } : {}), ...(state.mergedCommitSha ? { mergedCommitSha: state.mergedCommitSha } : {}),
-    ...(state.reason ? { reason: state.reason } : {}), finalState: state,
-  };
+  recordFlowSettledToDecisionTrail(input.cwd, input.flowId, resultStatus, state, finalEnvelope);
+  return { status: resultStatus, cwd: input.cwd, steps, finalEnvelope, ...(state.mergedRef ? { mergedRef: state.mergedRef } : {}), ...(state.mergedCommitSha ? { mergedCommitSha: state.mergedCommitSha } : {}), ...(state.reason ? { reason: state.reason } : {}), finalState: state };
 }

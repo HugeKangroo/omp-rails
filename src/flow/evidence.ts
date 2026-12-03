@@ -9,6 +9,7 @@ export const MAX_LINE_CHECK_BYTES = 32 * 1024 * 1024;
 const SEGMENT_ENV_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)\s+)*/;
 const SEGMENT_WRAPPER_PREFIX_RE = /^(?:(?:time|nohup)\s+|timeout\s+(?:-\S+\s+)*\S+\s+|env\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)*/;
 const NON_TEST_TRIVIAL_CMD_RE = /^(?:echo|printf|cat|ls|pwd|true|false|sleep|cd|export|unset|whoami|date|uname)\b/i;
+const EXPLORATORY_INSPECT_CMD_RE = /^(?:ls|find|stat|cat|head|tail|wc|sort|uniq|cut|tr|grep|egrep|fgrep|rg|sed|awk|file|du|df|pwd|echo|printf|which|type|dirname|basename|realpath|readlink|shasum|sha256sum|md5|md5sum|cksum|tree|xargs|tee|nl|column|true|false|sleep|cd|export|unset|whoami|date|uname)\b/i;
 const SEGMENT_TEST_RUNNER_RE = new RegExp([
   "^bun\\s+(?:test\\b|x\\s+(?:tsc|vitest|jest|playwright|mocha)\\b|run\\s+(?:test|check|typecheck|verify)[\\w:-]*\\b)",
   "^(?:npm|pnpm|yarn)\\s+(?:test\\b|run\\s+(?:test|check|typecheck|verify)[\\w:-]*\\b)",
@@ -27,9 +28,17 @@ const LEADING_ENV_TOKEN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|'([^']*)'|(
 const WRAPPER_ONLY_RE = /^(?:(?:time|nohup)\s+|timeout\s+(?:-\S+\s+)*\S+\s+)/;
 const CD_STMT_RE = /^cd\s+(.+)$/, EXPORT_STMT_RE = /^export\s+(.+)$/;
 
+const stripSegmentPrefixes = (rawSeg: string): string =>
+  rawSeg.trim().replace(/^[()]+|[()]+$/g, "").trim().replace(SEGMENT_ENV_PREFIX_RE, "").replace(SEGMENT_WRAPPER_PREFIX_RE, "").trim();
+
 function isTestRunnerSegment(rawSeg: string): boolean {
-  const seg = rawSeg.trim().replace(/^[()]+|[()]+$/g, "").trim().replace(SEGMENT_ENV_PREFIX_RE, "").replace(SEGMENT_WRAPPER_PREFIX_RE, "").trim();
+  const seg = stripSegmentPrefixes(rawSeg);
   return Boolean(seg && !NON_TEST_TRIVIAL_CMD_RE.test(seg) && SEGMENT_TEST_RUNNER_RE.test(seg));
+}
+
+function isSubstantiveCommandSegment(rawSeg: string): boolean {
+  const seg = stripSegmentPrefixes(rawSeg);
+  return Boolean(seg && !NON_TEST_TRIVIAL_CMD_RE.test(seg) && !EXPLORATORY_INSPECT_CMD_RE.test(seg));
 }
 
 function splitShellStatements(rawCommand: string): Array<{ prevOp: string | null; stmt: string; nextOp: string | null }> {
@@ -86,8 +95,11 @@ function formatCanonicalEnvPrefix(envs: Record<string, string>): string {
   return keys.length === 0 ? "" : keys.map((k) => (/\s/.test(envs[k]!) ? `${k}="${envs[k]!}"` : `${k}=${envs[k]!}`)).join(" ");
 }
 
+const HARMLESS_STREAM_REDIR_RE = /(?:^|\s)(?:2>&1|1>&2|>&2|&>\s*\/dev\/null|[12]?>\s*\/dev\/null)(?=\s|$)/g;
+const stripHarmlessRedirs = (cmd: string): string => cmd.replace(HARMLESS_STREAM_REDIR_RE, " ").trim();
+
 function buildCanonicalStageKey(rawStage: string, activeCd: string | null, exportedEnv: Readonly<Record<string, string>>): string {
-  const { envs, rest } = parseEnvAssignments(rawStage.trim().replace(/^[()]+|[()]+$/g, "").trim());
+  const { envs, rest } = parseEnvAssignments(stripHarmlessRedirs(rawStage.trim().replace(/^[()]+|[()]+$/g, "").trim()));
   const envPrefix = formatCanonicalEnvPrefix({ ...exportedEnv, ...envs });
   const cmdPart = normalizeTestCmdKey(envPrefix ? `${envPrefix} ${rest}` : rest);
   return activeCd ? `cd ${normalizeTestCmdKey(activeCd)} && ${cmdPart}` : cmdPart;
@@ -139,32 +151,35 @@ function resolveCallShellInfo(call: ObservedToolCall, store: EnhanceStore): { cm
   return cmd ? { cmd, statusOk, exitCode: ec } : null;
 }
 
-function classifyTestCall(call: ObservedToolCall, store: EnhanceStore, requiredCheckKeys?: ReadonlySet<string>): {
+function classifyTestCall(call: ObservedToolCall, store: EnhanceStore, requiredCheckKeys?: ReadonlySet<string>, anyCommand = false): {
   kind: "passed" | "failed" | "unverifiable" | "none"; command?: string; keys?: string[]; exitCode?: number; outputShowedFailure?: boolean;
 } {
   const info = resolveCallShellInfo(call, store);
   if (!info) return { kind: "none" };
-  const { cmd, statusOk, exitCode } = info, recognized = isRecognizedTestCommand(cmd), stages = parseCommandStages(cmd);
-  const runnerStages = stages.filter((s) => s.isRunner), mentionsRunner = recognized || runnerStages.length > 0;
+  const { cmd, statusOk, exitCode } = info, recognizedTest = isRecognizedTestCommand(cmd), stages = parseCommandStages(cmd);
+  const runnerStages = stages.filter((s) => s.isRunner), mentionsRunner = recognizedTest || runnerStages.length > 0;
+  const substantive = anyCommand && stages.some((s) => isSubstantiveCommandSegment(s.rawStage));
+  const verifiableAny = anyCommand && isVerifiableShellStage(cmd, isSubstantiveCommandSegment);
   const matchedReqStages = requiredCheckKeys?.size ? stages.filter((s) => requiredCheckKeys.has(s.canonicalKey)) : [];
   const fullCanonical = extractUnderlyingTestCmd(cmd), fullMatchesReq = Boolean(requiredCheckKeys?.has(fullCanonical));
-  if (!mentionsRunner && matchedReqStages.length === 0 && !fullMatchesReq) return { kind: "none" };
-  const outputShowedFailure = hasTestFailureOutput(call.outputSnippet);
-  const keys = [...new Set([...runnerStages.map((s) => s.canonicalKey), ...matchedReqStages.map((s) => s.canonicalKey), ...(fullMatchesReq ? [fullCanonical] : [])])];
+  if (!mentionsRunner && !substantive && matchedReqStages.length === 0 && !fullMatchesReq) return { kind: "none" };
+  const outputShowedFailure = mentionsRunner ? hasTestFailureOutput(call.outputSnippet) : false;
+  const keys = [...new Set([...runnerStages.map((s) => s.canonicalKey), ...matchedReqStages.map((s) => s.canonicalKey), ...(fullMatchesReq || substantive ? [fullCanonical] : [])])];
   if (keys.length === 0) keys.push(fullCanonical);
   const reqVerifiable = matchedReqStages.length > 0
     ? matchedReqStages.every((ms) => isVerifiableShellStage(cmd, (rawSt) => rawSt.trim() === ms.rawStage))
     : fullMatchesReq ? isVerifiableShellStage(cmd, (rawSt) => rawSt.trim() === (stages[0]?.rawStage ?? cmd.trim())) : false;
-  if (!(mentionsRunner ? recognized : reqVerifiable)) return { kind: "unverifiable", command: cmd, keys, exitCode: outputShowedFailure ? 1 : exitCode, outputShowedFailure };
+  const verifiable = mentionsRunner ? recognizedTest : (substantive ? verifiableAny : reqVerifiable);
+  if (!verifiable) return { kind: "unverifiable", command: cmd, keys, exitCode: outputShowedFailure ? 1 : exitCode, outputShowedFailure };
   if (!statusOk || outputShowedFailure) return { kind: "failed", command: cmd, keys, exitCode: exitCode !== 0 ? exitCode : 1, outputShowedFailure };
   return { kind: "passed", command: cmd, keys, exitCode: 0 };
 }
 
 const READ_ONLY_OBSERVED_TOOLS = new Set(["read", "grep", "glob", "find", "ls"]);
 
-export function verifyQaTestExecution(
+function verifyShellExecutionGate(
   roleId: string, observedCalls: readonly ObservedToolCall[], after: ReadonlyMap<string, SnapshotEntry>,
-  store: EnhanceStore, stageId?: string, requiredChecks?: readonly string[],
+  store: EnhanceStore, stageId: string | undefined, requiredChecks: readonly string[] | undefined, anyCommand: boolean,
 ): VerificationEvidenceRecord[] {
   const currentTreeFp = computeSnapshotFingerprint(after);
   let lastMutationIdx = -1;
@@ -172,7 +187,7 @@ export function verifyQaTestExecution(
   const reqEntries = (requiredChecks ?? []).map((raw) => raw.trim()).filter(Boolean).map((raw) => ({ raw, key: extractUnderlyingTestCmd(raw) }));
   const requiredCheckKeys = new Set(reqEntries.map((r) => r.key));
   let sawPreMutationTest = false, sawStaleTest = false, sawUnverifiableTest = false, passedOnCurrentTree = 0;
-  const latestByCmd = new Map<string, { status: "passed" | "failed" | "unverifiable"; command: string; exitCode: number; outputShowedFailure?: boolean }>();
+  const latestByCmd = new Map<string, { status: "passed" | "failed" | "unverifiable"; command: string; canonicalKey: string; exitCode: number; outputShowedFailure?: boolean }>();
   const evidenceRecords: VerificationEvidenceRecord[] = [];
   const toRecord = (c: ObservedToolCall, command: string, exitCode: number): VerificationEvidenceRecord => ({
     command, exitCode, outputSnippet: c.outputSnippet ?? c.summary ?? "",
@@ -181,7 +196,7 @@ export function verifyQaTestExecution(
   });
 
   observedCalls.forEach((c, i) => {
-    const cls = classifyTestCall(c, store, requiredCheckKeys);
+    const cls = classifyTestCall(c, store, requiredCheckKeys, anyCommand);
     if (cls.kind === "none") return;
     const sameStage = !stageId || !c.stageId || c.stageId === stageId, cmd = cls.command!;
     const keys = cls.keys?.length ? cls.keys : [normalizeTestCmdKey(cmd)];
@@ -189,41 +204,58 @@ export function verifyQaTestExecution(
       sawUnverifiableTest = true;
       if (sameStage) {
         evidenceRecords.push(toRecord(c, cmd, cls.exitCode ?? 1));
-        for (const key of keys) latestByCmd.set(key, { status: "unverifiable", command: cmd, exitCode: cls.exitCode ?? 1, outputShowedFailure: cls.outputShowedFailure });
+        for (const key of keys) latestByCmd.set(key, { status: "unverifiable", command: cmd, canonicalKey: key, exitCode: cls.exitCode ?? 1, outputShowedFailure: cls.outputShowedFailure });
       }
       return;
     }
     if (cls.kind === "failed") {
       if (sameStage) {
         evidenceRecords.push(toRecord(c, cmd, cls.exitCode ?? 1));
-        for (const key of keys) latestByCmd.set(key, { status: "failed", command: cmd, exitCode: cls.exitCode ?? 1 });
+        for (const key of keys) latestByCmd.set(key, { status: "failed", command: cmd, canonicalKey: key, exitCode: cls.exitCode ?? 1 });
       }
       return;
     }
     if (i <= lastMutationIdx) { sawPreMutationTest = true; return; }
     if (!sameStage || (c.testedTreeFingerprint && c.testedTreeFingerprint !== currentTreeFp)) { sawStaleTest = true; return; }
     evidenceRecords.push(toRecord(c, cmd, 0));
-    for (const key of keys) latestByCmd.set(key, { status: "passed", command: cmd, exitCode: 0 });
+    for (const key of keys) latestByCmd.set(key, { status: "passed", command: cmd, canonicalKey: key, exitCode: 0 });
     passedOnCurrentTree += 1;
   });
 
+  const label = anyCommand ? "verification command" : "test";
+  const passedCmds = [...latestByCmd.values()].filter((v) => v.status === "passed").map((v) => v.canonicalKey);
   const stillBlocking = [...latestByCmd.values()].filter((v) => v.status !== "passed");
   if (stillBlocking.length > 0) {
-    const details = stillBlocking.map((f) => f.status === "unverifiable" ? `"${f.command}" (${f.outputShowedFailure ? "masked failure / unverifiable pipe" : "masked or unverifiable exit status"})` : `"${f.command}" (exit=${f.exitCode})`).join(", ");
-    throw new Error(`Role "${roleId}" cannot submit verdict="ready": failing or unverifiable test command(s) were not re-run cleanly to pass: ${details}.`);
+    const details = stillBlocking.map((f) => f.status === "unverifiable"
+      ? `"${f.command}" (${f.outputShowedFailure ? "masked failure / unverifiable pipe" : "masked or unverifiable exit status"}; re-run cleanly without pipe/masking as: "${f.canonicalKey}")`
+      : `"${f.command}" (exit=${f.exitCode}; fix failure and re-run "${f.canonicalKey}" cleanly)`).join(", ");
+    const passHint = passedCmds.length > 0 ? ` (already passed cleanly: ${passedCmds.join(", ")})` : "";
+    throw new Error(`Role "${roleId}" cannot submit verdict="ready": failing or unverifiable ${label}(s) were not re-run cleanly to pass: ${details}${passHint}.`);
   }
   if (reqEntries.length > 0) {
     const unmet = reqEntries.filter((req) => latestByCmd.get(req.key)?.status !== "passed");
     if (unmet.length > 0) throw new Error(`Role "${roleId}" cannot submit verdict="ready": required check(s) were not verified on the current workspace state: ${unmet.map((u) => `"${u.raw}"`).join(", ")}.`);
   }
   if (passedOnCurrentTree === 0) {
-    if (sawUnverifiableTest) throw new Error(`Role "${roleId}" cannot submit verdict="ready": test command exit status was masked or unverifiable (avoid piping tests into tee/tail without "set -o pipefail", avoid "|| true" or trailing commands, and ensure zero failing tests).`);
-    if (sawPreMutationTest) throw new Error(`Role "${roleId}" modified files after the last test execution; re-run tests against the final workspace state before submitting verdict="ready".`);
-    if (sawStaleTest) throw new Error(`Role "${roleId}" workspace changed after the last verified test execution (or only prior-stage tests were observed); re-run tests against the current workspace state before submitting verdict="ready".`);
-    throw new Error(`Role "${roleId}" cannot submit verdict="ready" without a completed zero-exit test command in this turn (e.g. bun test, pytest, npm test, vitest, go test, cargo test; background launches and non-test shell commands like pwd/ls do not qualify).`);
+    if (sawUnverifiableTest) throw new Error(`Role "${roleId}" cannot submit verdict="ready": ${label} exit status was masked or unverifiable (avoid piping into tee/tail without "set -o pipefail", avoid "|| true" or trailing commands, and ensure zero failures).`);
+    if (sawPreMutationTest) throw new Error(`Role "${roleId}" modified files after the last ${label} execution; re-run verification against the final workspace state before submitting verdict="ready".`);
+    if (sawStaleTest) throw new Error(`Role "${roleId}" workspace changed after the last verified ${label} execution (or only prior-stage runs were observed); re-run against the current workspace state before submitting verdict="ready".`);
+    throw new Error(anyCommand
+      ? `Role "${roleId}" cannot submit verdict="ready" without a completed zero-exit verification command in this turn (e.g. a Python/Node check script, ffprobe, data validator, or test runner; trivial commands like pwd/ls/echo and background launches do not qualify).`
+      : `Role "${roleId}" cannot submit verdict="ready" without a completed zero-exit test command in this turn (e.g. bun test, pytest, npm test, vitest, go test, cargo test; background launches and non-test shell commands like pwd/ls do not qualify).`);
   }
   return evidenceRecords;
 }
+
+export const verifyQaTestExecution = (
+  roleId: string, observedCalls: readonly ObservedToolCall[], after: ReadonlyMap<string, SnapshotEntry>,
+  store: EnhanceStore, stageId?: string, requiredChecks?: readonly string[],
+): VerificationEvidenceRecord[] => verifyShellExecutionGate(roleId, observedCalls, after, store, stageId, requiredChecks, false);
+
+export const verifyCommandExecutionEvidence = (
+  roleId: string, observedCalls: readonly ObservedToolCall[], after: ReadonlyMap<string, SnapshotEntry>,
+  store: EnhanceStore, stageId?: string, requiredChecks?: readonly string[],
+): VerificationEvidenceRecord[] => verifyShellExecutionGate(roleId, observedCalls, after, store, stageId, requiredChecks, true);
 
 const stripTrailingEvidenceNotes = (rawRef: string): string =>
   rawRef.trim().replace(/\s+\([^)]*\)\s*$/, "").replace(/\s+(?:—|--)\s+[\s\S]*$/, "").replace(/\s*(?:;\s+|；)[\s\S]*$/, "").replace(/\s+§[\s\S]*$/, "").replace(/\s+\([^)]*\)\s*$/, "").trim();
@@ -246,4 +278,27 @@ export function countFileLines(filePath: string): number {
   const raw = readFileSync(filePath, "utf8");
   if (raw.length === 0) return 0;
   return (raw.endsWith("\n") ? raw.slice(0, -1) : raw).replace(/\r/g, "").split("\n").length;
+}
+
+const TASK_MISSING_TOOL_RE = /\bTool\s+["'`]?([a-zA-Z0-9_.:-]+)["'`]?\s+(?:not\s+found|is\s+not\s+available|unavailable)\b|\bUnknown\s+tool\s*[:=]\s*["'`]?([a-zA-Z0-9_.:-]+)["'`]?/i;
+export interface TaskToolGapFinding { toolCallId: string; missingTool: string; subagentRole?: string; detail: string }
+
+export function findUnresolvedTaskToolGaps(observedCalls: readonly ObservedToolCall[]): TaskToolGapFinding[] {
+  const findings: TaskToolGapFinding[] = [];
+  for (let i = 0; i < observedCalls.length; i++) {
+    const c = observedCalls[i]!;
+    if (c.toolName !== "task") continue;
+    const text = [c.outputSnippet ?? "", c.subagentSummary ?? "", c.summary ?? ""].join("\n");
+    const m = TASK_MISSING_TOOL_RE.exec(text);
+    const missingTool = (m?.[1] ?? m?.[2] ?? "").trim();
+    if (!m || !missingTool) continue;
+    const later = observedCalls.slice(i + 1);
+    const recovered = later.some((lc) =>
+      (!lc.isError && lc.toolName === missingTool)
+      || (!lc.isError && lc.toolName !== "task" && (Boolean(WRITE_TOOLS[lc.toolName]) || lc.toolName === "bash" || lc.toolName === "enhance_job" || lc.touchedPaths.length > 0))
+      || (lc.toolName === "task" && !lc.isError && !TASK_MISSING_TOOL_RE.test([lc.outputSnippet ?? "", lc.subagentSummary ?? "", lc.summary ?? ""].join("\n"))),
+    );
+    if (!recovered) findings.push({ toolCallId: c.toolCallId, missingTool, ...(c.subagentRole ? { subagentRole: c.subagentRole } : {}), detail: m[0] });
+  }
+  return findings;
 }

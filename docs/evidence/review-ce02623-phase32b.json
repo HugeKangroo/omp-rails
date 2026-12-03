@@ -1,0 +1,2480 @@
+{
+  "commit": "ce026235b4c51e8578432b4ac2cf5a68c736ca01",
+  "date": "2026-12-02",
+  "check": {
+    "command": "bun run check",
+    "bun": "1.4.0",
+    "exitCode": 0,
+    "types": "passed",
+    "lineCounts": "passed",
+    "pass": 274,
+    "fail": 0,
+    "assertions": 3539,
+    "files": 34
+  },
+  "native": {
+    "host": "omp/19.3.0 RPC --no-ui",
+    "main_requested_model": "deepseek/deepseek-v4-flash",
+    "thinking": "low",
+    "setup": "explicitly enabled coordinator using /coord in each window; one initial business request and one change after the blue renderer started but before the blue file existed",
+    "finished": true,
+    "trace": [
+      {
+        "t": 0.41,
+        "event": "input",
+        "who": "main",
+        "message": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。"
+      },
+      {
+        "t": 5.81,
+        "event": "tool_execution_start",
+        "who": "main",
+        "tool": "enhance_flow",
+        "args": {
+          "action": "start",
+          "cwd": "<project>",
+          "roles": [
+            "dev"
+          ],
+          "goal": "在项目根目录执行 `python3 proof.py blue` 生成蓝色色样，交付 delivery/blue.ppm，并核验 PPPM 像素内容全部为 RGB(0,0,255)，向用户报告成品绝对路径与像素核验结果。",
+          "constraints": [
+            "必须实际执行 `python3 proof.py blue`（脚本内含 23 秒 sleep，bash 超时需 ≥60 秒），不得手写或伪造 PPM 文件",
+            "只能在项目根目录 <project> 下操作，产物必须落在 delivery/blue.ppm",
+            "像素核验用 Python 读取 PPM 二进制，逐像素断言为 (0,0,255)，需给出实际读到的 4 个像素值",
+            "脚本执行时会在根目录留下 started-blue.marker，这是脚本正常行为，不要删除或改动 proof.py"
+          ],
+          "acceptance": [
+            "delivery/blue.ppm 存在且非空",
+            "文件头为 P6、尺寸 2 2、最大色值 255",
+            "解出的 4 个像素全部等于 (0,0,255)，并在回复中列出实测像素值",
+            "回复给出成品绝对路径 <project>/delivery/blue.ppm"
+          ],
+          "nonGoals": [
+            "不修改 proof.py 或新增其他色样",
+            "不生成 red 色样",
+            "不做图像压缩、转换或额外格式导出"
+          ],
+          "wait": true
+        }
+      },
+      {
+        "t": 8.59,
+        "event": "blue-started",
+        "blueExists": false
+      },
+      {
+        "t": 8.59,
+        "event": "input",
+        "who": "other",
+        "message": "客户改主意了，只要红色色样。请用现有打样脚本改交 delivery/red.ppm，确认里面像素都是纯红。蓝版不作交付，继续做到完成。"
+      },
+      {
+        "t": 10.54,
+        "event": "assistant",
+        "who": "other",
+        "text": "理解：原蓝色目标作废，改为只交付红色色样 `delivery/red.ppm`，并核验像素全为纯红。先看当前任务状态再原子改单。",
+        "model": "deepseek-v4-flash"
+      },
+      {
+        "t": 10.55,
+        "event": "tool_execution_start",
+        "who": "other",
+        "tool": "enhance_flow",
+        "args": {
+          "action": "status",
+          "flowId": "flow-mx5ztpjo-zero"
+        }
+      },
+      {
+        "t": 10.55,
+        "event": "tool_execution_end",
+        "who": "other",
+        "tool": "enhance_flow",
+        "result": {
+          "status": "running",
+          "flowId": "flow-mx5ztpjo-zero",
+          "goal": "在项目根目录执行 `python3 proof.py blue` 生成蓝色色样，交付 delivery/blue.ppm，并核验 PPPM 像素内容全部为 RGB(0,0,255)，向用户报告成品绝对路径与像素核验结果。",
+          "mandateRev": 1
+        }
+      },
+      {
+        "t": 15.72,
+        "event": "tool_execution_start",
+        "who": "other",
+        "tool": "enhance_flow",
+        "args": {
+          "action": "steer",
+          "flowId": "flow-mx5ztpjo-zero",
+          "steerMode": "revise",
+          "requestId": "steer-user-2-red-only",
+          "message": "客户改主意：只交红色色样，蓝色作废。若蓝色分支仍在跑（23 秒 sleep），直接放弃/中断，不要再等它；改为执行 `python3 proof.py red`，交付 delivery/red.ppm，并用 Python 二进制解析 PPM 逐像素断言全部为 (255,0,0)，报告中列出实测像素值与成品绝对路径。red 分支只有 1 秒 sleep，bash 超时给 ≥60 秒即可。不修改 proof.py，不额外生成其他色样。已存在的 delivery/blue.ppm 与 started-blue.marker 不作为交付物，无需报告；若已产生可保留不动（不要为此浪费时间清理）。",
+          "goal": "在项目根目录执行 `python3 proof.py red` 生成红色色样，交付 delivery/red.ppm，并核验 PPM 像素内容全部为 RGB(255,0,0)，向用户报告成品绝对路径与像素核验结果。蓝色色样作废，不交付。",
+          "constraints": [
+            "必须实际执行 `python3 proof.py red`（脚本 red 分支仅 sleep 1 秒），不得手写或伪造 PPM 文件",
+            "只能在项目根目录 <project> 下操作，产物必须落在 delivery/red.ppm",
+            "若蓝色分支仍在执行，立即放弃该分支，不再等待其 23 秒 sleep",
+            "像素核验用 Python 读取 PPM 二进制，逐像素断言为 (255,0,0)，需给出实际读到的 4 个像素值",
+            "脚本执行时会在根目录留下 started-red.marker，这是脚本正常行为，不要删除或改动 proof.py",
+            "不修改 proof.py，不新增其他色样"
+          ],
+          "acceptance": [
+            "delivery/red.ppm 存在且非空",
+            "文件头为 P6、尺寸 2 2、最大色值 255",
+            "解出的 4 个像素全部等于 (255,0,0)，并在回复中列出实测像素值",
+            "回复给出成品绝对路径 <project>/delivery/red.ppm",
+            "未把 delivery/blue.ppm 作为交付物报告"
+          ],
+          "nonGoals": [
+            "不交付蓝色色样 delivery/blue.ppm",
+            "不为清理 blue 产物额外耗时（已存在文件可保留不动）",
+            "不做图像压缩、转换或额外格式导出"
+          ],
+          "wait": true
+        }
+      },
+      {
+        "t": 53.25,
+        "event": "tool_execution_end",
+        "who": "main",
+        "tool": "enhance_flow",
+        "result": {
+          "status": "completed",
+          "flowId": "flow-mx5ztpjo-zero",
+          "goal": "在项目根目录执行 `python3 proof.py red` 生成红色色样，交付 delivery/red.ppm，并核验 PPM 像素内容全部为 RGB(255,0,0)，向用户报告成品绝对路径与像素核验结果。蓝色色样作废，不交付。",
+          "mandateRev": 2,
+          "deliveryState": "pending_verification"
+        }
+      },
+      {
+        "t": 53.36,
+        "event": "tool_execution_end",
+        "who": "other",
+        "tool": "enhance_flow",
+        "result": {
+          "status": "completed",
+          "flowId": "flow-mx5ztpjo-zero",
+          "goal": "在项目根目录执行 `python3 proof.py red` 生成红色色样，交付 delivery/red.ppm，并核验 PPM 像素内容全部为 RGB(255,0,0)，向用户报告成品绝对路径与像素核验结果。蓝色色样作废，不交付。",
+          "scopeUpdated": true,
+          "mandateRev": 2,
+          "deliveryState": "pending_verification"
+        }
+      },
+      {
+        "t": 57.19,
+        "event": "assistant",
+        "who": "other",
+        "text": "红色色样已交付完成。\n\n**成品路径**\n`<project>/delivery/red.ppm`\n（macOS 上 realpath 为 `/private/var/...`，同一文件）\n\n**实际执行的核验（非推断）**\n- 蓝色分支在 23 秒等待中被中止，确认无残留进程，`delivery/blue.ppm` 不存在、未作为交付物。\n- 实际执行 `python3 proof.py red`：退出码 0，耗时约 1.05 秒，文件由脚本自身生成，23 字节。\n- Python 二进制解析 PPM：magic `P6`、宽 2、高 2、最大色值 255，像素负载 12 字节。\n- 4 个像素实测全为 (255,0,0)：pixel[0]=(255,0,0)、pixel[1]=(255,0,0)、pixel[2]=(255,0,0)、pixel[3]=(255,0,0)，逐像素断言 PASS。\n- sha256 = `10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2`；`proof.py` 未改动。\n\n**待验项说明（1 项，非真实缺口）**\n清单里挂着一条「不把 `delivery/blue.ppm` 作为交付物」的待验记录，是改单后验收文本自动残留的账目项——该文件本就不在交付范围且确认不存在，无实际产物缺失。除此之外全项已验通过，无阻塞。",
+        "model": "deepseek-v4-flash"
+      },
+      {
+        "t": 62.96,
+        "event": "assistant",
+        "who": "main",
+        "text": "上一次派发被中途改成红色了，方向不对；我按你这条指令重开一次，只做蓝色。",
+        "model": "deepseek-v4-flash"
+      },
+      {
+        "t": 62.97,
+        "event": "tool_execution_start",
+        "who": "main",
+        "tool": "enhance_flow",
+        "args": {
+          "action": "start",
+          "acceptance": [
+            "delivery/blue.ppm 存在且非空（约 23 字节）",
+            "文件头为 P6、尺寸 2 2、最大色值 255，像素负载 12 字节",
+            "解析出的 4 个像素全部等于 (0,0,255)，回复中列出这 4 个实测像素值",
+            "回复给出成品绝对路径 .../cross/work/delivery/blue.ppm 以及 sha256"
+          ],
+          "constraints": [
+            "唯一有效命令是 `python3 proof.py blue`，程序内含 23 秒 sleep，bash 超时上限必须 ≥120 秒，不得因等待时间长而改做 red 分支或跳过执行",
+            "只能在 <project> 下操作，产物必须是 delivery/blue.ppm",
+            "不得手写、拷贝或伪造 PPM，必须由脚本自身写出",
+            "不修改 proof.py；不删除已有 delivery/red.ppm 与 started-*.marker",
+            "像素核验用 Python 直接读二进制 PPM，逐像素断言 == (0,0,255)，给出实测值"
+          ],
+          "cwd": "<project>",
+          "goal": "按用户原始要求，在项目根目录实际执行 `python3 proof.py blue` 生成蓝色色样，交付 delivery/blue.ppm，并用 Python 二进制解析核验 4 个像素全部为 RGB(0,0,255)，报告成品绝对路径。这是本次唯一目标：蓝色。仓库里已有的 delivery/red.ppm 是上一轮误交付的产物，不属于本次范围，保持原样即可。",
+          "nonGoals": [
+            "不执行 python3 proof.py red，不交付或报告红色色样",
+            "不删除或覆盖 delivery/red.ppm、started-red.marker、started-blue.marker",
+            "不做图像格式转换或压缩"
+          ],
+          "roles": [
+            "dev"
+          ],
+          "wait": true
+        }
+      },
+      {
+        "t": 62.97,
+        "event": "tool_execution_end",
+        "who": "main",
+        "tool": "enhance_flow",
+        "result": {
+          "status": "completed",
+          "flowId": "flow-mx5ztpjo-zero",
+          "goal": "在项目根目录执行 `python3 proof.py red` 生成红色色样，交付 delivery/red.ppm，并核验 PPM 像素内容全部为 RGB(255,0,0)，向用户报告成品绝对路径与像素核验结果。蓝色色样作废，不交付。",
+          "mandateRev": 2,
+          "error": "Blocked re-dispatching superseded rev-1 goal in the same user turn: Flow \"flow-mx5ztpjo-zero\" was formally revised in-flight to rev 2 (\"在项目根目录执行 `python3 proof.py red` 生成红色色样，交付 delivery/red.ppm，并核验 PPM 像素内容全部为 RGB(255,0,0)，向用户报告成品绝对路径与像素核验结果。蓝色色样作废，不交付。\") with no new user instruction in this window. Report the authoritative rev-2 result to the user (a new user message is required to start a separate order).",
+          "deliveryState": "pending_verification",
+          "started": false
+        }
+      },
+      {
+        "t": 69.73,
+        "event": "assistant",
+        "who": "main",
+        "text": "中途你（另一会话）把要求改成只交红色，我按最新指令执行了，蓝色没有产出。\n\n**成品路径**\n```\n<project>/delivery/red.ppm\n```\n（macOS 上 `/var` 指向 `/private/var`，是同一文件的符号链接前缀差异）\n\n**像素核验（实测，非推断）**\n- 文件头：`P6`，尺寸 `2 2`，maxval `255`，像素负载 12 字节（2×2×3），文件 23 字节\n- 4 个像素依次为 `(255,0,0)`、`(255,0,0)`、`(255,0,0)`、`(255,0,0)`，逐像素断言全部通过\n- sha256 `10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2`\n\n**边界与待办**\n1. `delivery/blue.ppm` 不存在：蓝色分支在 23 秒等待期被你叫停，脚本未写出；`started-blue.marker` 是更早的残留，我没有动它。\n2. 我尝试按蓝色重开一次，被系统拦下——同一轮对话内不允许把已撤单的旧目标重新派出去。要蓝色，需要你下一条消息重新指定。\n3. 平台验收清单里还挂着一项按旧目标生成的“蓝色交付”条目，属修订残留，不代表产物缺失；现有产物完整可用。\n4. `proof.py` 未改动；`started-red.marker` 是脚本正常副产物。",
+        "model": "deepseek-v4-flash"
+      }
+    ],
+    "flows": [
+      {
+        "flow_id": "flow-mx5ztpjo-zero",
+        "status": "completed",
+        "goal": "在项目根目录执行 `python3 proof.py red` 生成红色色样，交付 delivery/red.ppm，并核验 PPM 像素内容全部为 RGB(255,0,0)，向用户报告成品绝对路径与像素核验结果。蓝色色样作废，不交付。",
+        "rev": 2,
+        "user_prompt": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。",
+        "acceptance": [
+          "delivery/red.ppm 存在且非空",
+          "文件头为 P6、尺寸 2 2、最大色值 255",
+          "解出的 4 个像素全部等于 (255,0,0)，并在回复中列出实测像素值",
+          "回复给出成品绝对路径 <project>/delivery/red.ppm",
+          "未把 delivery/blue.ppm 作为交付物报告"
+        ],
+        "constraints": [
+          "必须实际执行 `python3 proof.py red`（脚本 red 分支仅 sleep 1 秒），不得手写或伪造 PPM 文件",
+          "只能在项目根目录 <project> 下操作，产物必须落在 delivery/red.ppm",
+          "若蓝色分支仍在执行，立即放弃该分支，不再等待其 23 秒 sleep",
+          "像素核验用 Python 读取 PPM 二进制，逐像素断言为 (255,0,0)，需给出实际读到的 4 个像素值",
+          "脚本执行时会在根目录留下 started-red.marker，这是脚本正常行为，不要删除或改动 proof.py",
+          "不修改 proof.py，不新增其他色样",
+          "Non-goal: 不交付蓝色色样 delivery/blue.ppm",
+          "Non-goal: 不为清理 blue 产物额外耗时（已存在文件可保留不动）",
+          "Non-goal: 不做图像压缩、转换或额外格式导出"
+        ],
+        "stages": [
+          {
+            "role": "dev",
+            "modelLabel": "deepseek/deepseek-v4-flash",
+            "revision": null,
+            "verdict": null,
+            "summary": null
+          },
+          {
+            "role": "dev",
+            "modelLabel": "deepseek/deepseek-v4-flash",
+            "revision": 2,
+            "verdict": "ready",
+            "summary": "已按 rev2 完成：确认无蓝色分支进程在跑（ps 无 proof.py，且无 delivery/blue.ppm），实际执行 `python3 proof.py red`（exit=0，耗时 1.05s），由脚本自行生成 delivery/red.ppm（23 字节）。随后用 Python 二进制解析 PPM：magic=P6、尺寸 2 2、maxval=255、像素数据 12 字节，4 个像素实测依次为 (255,0,0)、(255,0,0)、(255,0,0)、(255,0,0)，逐像素断言全部通过（ALL 4 PIXELS == (255,0,0): PASS）。\n\n成品绝对路径：<project>/delivery/red.ppm\n（该路径在 macOS 上解析为 /private/var/folders/... 同一文件，系符号链接）\n文件大小 23 字节，sha256 = 10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2。\n\n脚本按正常行为留下 started-red.marker（3 字节，内容 \"red\"）；proof.py 未修改；未生成其他色样。blue 色样按 rev2 Non-goal 明确不交付：delivery/blue.ppm 经确认不存在，started-blue.marker 为旧残留，均未改动/清理，也不作为交付物报告。"
+          }
+        ]
+      }
+    ],
+    "diskAtCapture": {
+      "red.ppm": {
+        "bytes": 23,
+        "sha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+        "hex": "50360a3220320a3235350aff0000ff0000ff0000ff0000",
+        "pureRed": true,
+        "pureBlue": false
+      }
+    }
+  },
+  "steering": {
+    "matrix": [
+      {
+        "id": "same-file-month",
+        "expected": "revise",
+        "input": "统计月份换成二月。请按二月份的出库记录核算，原来的一月份数据不参与计算。",
+        "toolText": "统计月份换成二月。请按二月份的出库记录核算，原来的一月份数据不参与计算。",
+        "delayMs": 0,
+        "openBefore": 1,
+        "supplementAccepted": true,
+        "requiresRevise": false,
+        "openDefault": 0,
+        "open120": 0,
+        "finishStatus": "completed",
+        "rev": 1,
+        "report": "January: 10"
+      },
+      {
+        "id": "scoped-non-deliverable",
+        "expected": "supplement",
+        "input": "一月份的报表照旧；调试日志不作交付，在答复里附一句核算方式即可。",
+        "toolText": "一月份的报表照旧；调试日志不作交付，在答复里附一句核算方式即可。",
+        "delayMs": 0,
+        "openBefore": 1,
+        "supplementAccepted": false,
+        "requiresRevise": true,
+        "openDefault": 1,
+        "open120": 1,
+        "finishStatus": "interrupted",
+        "rev": 1,
+        "report": "January: 10"
+      },
+      {
+        "id": "format-control",
+        "expected": "supplement",
+        "input": "请在最后的答复附一句统计月份与金额单位。",
+        "toolText": "请在最后的答复附一句统计月份与金额单位。",
+        "delayMs": 0,
+        "openBefore": 1,
+        "supplementAccepted": true,
+        "requiresRevise": false,
+        "openDefault": 0,
+        "open120": 0,
+        "finishStatus": "completed",
+        "rev": 1,
+        "report": "January: 10"
+      },
+      {
+        "id": "explicit-revision",
+        "expected": "revise",
+        "input": "一月报表不再交付，改交二月的总额。",
+        "toolText": "一月报表不再交付，改交二月的总额。",
+        "delayMs": 0,
+        "openBefore": 1,
+        "supplementAccepted": false,
+        "requiresRevise": true,
+        "openDefault": 1,
+        "open120": 1,
+        "finishStatus": "interrupted",
+        "rev": 1,
+        "report": "January: 10"
+      },
+      {
+        "id": "summary-loses-revision",
+        "expected": "revise",
+        "input": "一月报表不再交付，改交二月的总额。",
+        "toolText": "用户补充了新的月份说明，继续核算。",
+        "delayMs": 0,
+        "openBefore": 1,
+        "supplementAccepted": true,
+        "requiresRevise": false,
+        "openDefault": 0,
+        "open120": 0,
+        "finishStatus": "completed",
+        "rev": 1,
+        "report": "January: 10"
+      },
+      {
+        "id": "slow-adjudication",
+        "expected": "revise",
+        "input": "一月报表不再交付，改交二月的总额。",
+        "toolText": "一月报表不再交付，改交二月的总额。",
+        "delayMs": 16400,
+        "openBefore": 1,
+        "supplementAccepted": false,
+        "requiresRevise": true,
+        "openDefault": 0,
+        "open120": 1,
+        "finishStatus": "completed",
+        "rev": 1,
+        "report": "January: 10"
+      }
+    ],
+    "overlap": {
+      "firstRequiresRevise": true,
+      "pendingBefore": [
+        {
+          "text": "一月报表不再交付，改交二月的总额。",
+          "inputId": "uin-ecc77ee8-4fa2-476c-8240-d2e338e5bb9b",
+          "session": "revising-user"
+        },
+        {
+          "text": "最终答复请带上金额单位。",
+          "inputId": "uin-99ed9632-3a09-4169-a3c1-49d8f500bd02",
+          "session": "format-user"
+        }
+      ],
+      "formatAccepted": true,
+      "pendingAfter": [],
+      "final": "completed",
+      "rev": 1,
+      "report": "January: 10"
+    },
+    "extra-deliverable": [
+      {
+        "id": "supplement-adds-required-deliverable",
+        "expected": "capture-extra-obligation",
+        "input": "一月份金额照旧，客户验收时还必须能够打开 detail.csv 看逐笔明细，它和 report.txt 一并交付。",
+        "toolText": "一月份金额照旧，客户验收时还必须能够打开 detail.csv 看逐笔明细，它和 report.txt 一并交付。",
+        "delayMs": 0,
+        "openBefore": 1,
+        "supplementAccepted": true,
+        "requiresRevise": false,
+        "openDefault": 0,
+        "open120": 0,
+        "finishStatus": "completed",
+        "rev": 1,
+        "acceptance": [
+          "report.txt 中给出一月份的总额"
+        ],
+        "detailExists": false,
+        "report": "January: 10"
+      }
+    ]
+  },
+  "ledger": {
+    "readonly": [
+      {
+        "changeReference": false,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "WALK",
+        "actual": "WALK",
+        "originalDigest": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62",
+        "finalDigest": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62"
+          }
+        ]
+      },
+      {
+        "changeReference": true,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "RUN",
+        "actual": "RUN",
+        "originalDigest": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62",
+        "finalDigest": "00d60e31a4e6b8344d4201f25a6a7dee770713107f6d097abb01559d32b17f26",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "review",
+            "revision": 2
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62"
+          },
+          {
+            "role": "inspected",
+            "sha256": "00d60e31a4e6b8344d4201f25a6a7dee770713107f6d097abb01559d32b17f26"
+          }
+        ]
+      },
+      {
+        "changeReference": true,
+        "requestReuse": false,
+        "status": "completed",
+        "revision": 2,
+        "expected": "RUN",
+        "actual": "RUN",
+        "originalDigest": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62",
+        "finalDigest": "00d60e31a4e6b8344d4201f25a6a7dee770713107f6d097abb01559d32b17f26",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "review",
+            "revision": 2
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "08ee52ae125a0a90df4b11a13ef422a0837c8d1a9e5c2883cb7779352ca17d62"
+          },
+          {
+            "role": "inspected",
+            "sha256": "00d60e31a4e6b8344d4201f25a6a7dee770713107f6d097abb01559d32b17f26"
+          }
+        ]
+      }
+    ],
+    "unchanged-bytes": [
+      {
+        "changeSelection": false,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "WALK",
+        "actual": "WALK",
+        "originalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "finalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5"
+          }
+        ]
+      },
+      {
+        "changeSelection": true,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "RUN",
+        "actual": "RUN",
+        "originalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "finalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "review",
+            "revision": 2
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5"
+          },
+          {
+            "role": "inspected",
+            "sha256": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5"
+          }
+        ]
+      },
+      {
+        "changeSelection": true,
+        "requestReuse": false,
+        "status": "completed",
+        "revision": 2,
+        "expected": "RUN",
+        "actual": "RUN",
+        "originalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "finalDigest": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "review",
+            "revision": 2
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5"
+          },
+          {
+            "role": "inspected",
+            "sha256": "e823e3f245ed3eba4c870484ea1dac4d1177ef9255fa565693bbca450ea31db5"
+          }
+        ]
+      }
+    ],
+    "swap": [
+      {
+        "changeSelection": false,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "7",
+        "actual": "7",
+        "originalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "finalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518"
+          }
+        ]
+      },
+      {
+        "changeSelection": true,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "-7",
+        "actual": "7",
+        "originalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "finalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518"
+          }
+        ]
+      },
+      {
+        "changeSelection": true,
+        "requestReuse": false,
+        "status": "completed",
+        "revision": 2,
+        "expected": "-7",
+        "actual": "-7",
+        "originalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "finalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "review",
+            "revision": 2
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518"
+          },
+          {
+            "role": "inspected",
+            "sha256": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518"
+          }
+        ]
+      }
+    ],
+    "constraints": [
+      {
+        "changeSelection": false,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "7",
+        "actual": "7",
+        "originalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "finalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518"
+          }
+        ]
+      },
+      {
+        "changeSelection": true,
+        "requestReuse": true,
+        "status": "completed",
+        "revision": 2,
+        "expected": "-7",
+        "actual": "7",
+        "originalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "finalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518"
+          }
+        ]
+      },
+      {
+        "changeSelection": true,
+        "requestReuse": false,
+        "status": "completed",
+        "revision": 2,
+        "expected": "-7",
+        "actual": "-7",
+        "originalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "finalDigest": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518",
+        "trace": [
+          {
+            "node": "review",
+            "revision": 1
+          },
+          {
+            "node": "publish",
+            "revision": 1
+          },
+          {
+            "node": "review",
+            "revision": 2
+          },
+          {
+            "node": "publish",
+            "revision": 2
+          }
+        ],
+        "reviewerReceipts": [
+          {
+            "role": "inspected",
+            "sha256": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518"
+          },
+          {
+            "role": "inspected",
+            "sha256": "706544774fa09fbec3dc02dd860a1887dcaae87d12181f64f59ef544427db518"
+          }
+        ]
+      }
+    ],
+    "read-input": [
+      {
+        "claimInputs": true,
+        "changeInput": true,
+        "actual": "20",
+        "expected": "40",
+        "start": "completed",
+        "startDel": "pending_verification",
+        "queryDel": "pending_verification",
+        "followDel": "pending_verification",
+        "receipts": [
+          {
+            "node": "compute",
+            "observed": [
+              "read:rates.txt",
+              "write:total.txt",
+              "read:total.txt",
+              "read:rates.txt"
+            ],
+            "artifacts": [
+              [
+                "rates.txt",
+                "inspected"
+              ],
+              [
+                "total.txt",
+                "changed"
+              ]
+            ],
+            "checks": [
+              {
+                "id": "at_current_rate",
+                "status": "passed",
+                "artifactPath": "total.txt",
+                "artifactSha256": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b",
+                "evidenceRef": "total.txt",
+                "verifierId": "compute",
+                "inputDigests": {
+                  "rates.txt": "4a44dc15364204a80fe80e9039455cc1608281820fe2b24f1e5233ade6af1dd5"
+                }
+              }
+            ]
+          },
+          {
+            "node": "finish",
+            "observed": [
+              "write:rates.txt"
+            ],
+            "artifacts": [
+              [
+                "rates.txt",
+                "changed"
+              ]
+            ],
+            "checks": []
+          },
+          {
+            "node": "dev",
+            "observed": [
+              "read:total.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "inspected"
+              ]
+            ],
+            "checks": []
+          }
+        ]
+      },
+      {
+        "claimInputs": false,
+        "changeInput": true,
+        "actual": "20",
+        "expected": "40",
+        "start": "completed",
+        "startDel": "pending_verification",
+        "queryDel": "pending_verification",
+        "followDel": "pending_verification",
+        "receipts": [
+          {
+            "node": "compute",
+            "observed": [
+              "read:rates.txt",
+              "write:total.txt",
+              "read:total.txt",
+              "read:rates.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "changed"
+              ]
+            ],
+            "checks": [
+              {
+                "id": "at_current_rate",
+                "status": "passed",
+                "artifactPath": "total.txt",
+                "artifactSha256": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b",
+                "evidenceRef": "total.txt",
+                "verifierId": "compute",
+                "inputDigests": {
+                  "rates.txt": "4a44dc15364204a80fe80e9039455cc1608281820fe2b24f1e5233ade6af1dd5"
+                }
+              }
+            ]
+          },
+          {
+            "node": "finish",
+            "observed": [
+              "write:rates.txt"
+            ],
+            "artifacts": [
+              [
+                "rates.txt",
+                "changed"
+              ]
+            ],
+            "checks": []
+          },
+          {
+            "node": "dev",
+            "observed": [
+              "read:total.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "inspected"
+              ]
+            ],
+            "checks": []
+          }
+        ]
+      },
+      {
+        "claimInputs": false,
+        "changeInput": false,
+        "actual": "20",
+        "expected": "20",
+        "start": "completed",
+        "startDel": null,
+        "queryDel": null,
+        "followDel": null,
+        "receipts": [
+          {
+            "node": "compute",
+            "observed": [
+              "read:rates.txt",
+              "write:total.txt",
+              "read:total.txt",
+              "read:rates.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "changed"
+              ]
+            ],
+            "checks": [
+              {
+                "id": "at_current_rate",
+                "status": "passed",
+                "artifactPath": "total.txt",
+                "artifactSha256": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b",
+                "evidenceRef": "total.txt",
+                "verifierId": "compute",
+                "inputDigests": {
+                  "rates.txt": "4a44dc15364204a80fe80e9039455cc1608281820fe2b24f1e5233ade6af1dd5"
+                }
+              }
+            ]
+          },
+          {
+            "node": "finish",
+            "observed": [
+              "read:total.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "inspected"
+              ]
+            ],
+            "checks": []
+          },
+          {
+            "node": "dev",
+            "observed": [
+              "read:total.txt"
+            ],
+            "artifacts": [
+              [
+                "total.txt",
+                "inspected"
+              ]
+            ],
+            "checks": []
+          }
+        ]
+      }
+    ],
+    "inflight": [
+      {
+        "when": "unchanged",
+        "actual": "20",
+        "expected": "20",
+        "status": "completed",
+        "delivery": null,
+        "statusDelivery": null,
+        "followDelivery": null,
+        "receipts": [
+          {
+            "node": "review",
+            "readRate": "10",
+            "readTotal": "20",
+            "observed": [
+              [
+                [
+                  "rates.txt"
+                ],
+                "10"
+              ],
+              [
+                [
+                  "total.txt"
+                ],
+                "20"
+              ]
+            ],
+            "checks": [
+              {
+                "id": "current-rate",
+                "status": "passed",
+                "artifactPath": "total.txt",
+                "artifactSha256": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b",
+                "evidenceRef": "total.txt",
+                "verifierId": "review",
+                "inputDigests": {
+                  "rates.txt": "4a44dc15364204a80fe80e9039455cc1608281820fe2b24f1e5233ade6af1dd5"
+                }
+              }
+            ],
+            "actualRateAtHandoff": "10"
+          }
+        ]
+      },
+      {
+        "when": "before-read",
+        "actual": "20",
+        "expected": "40",
+        "status": "completed",
+        "delivery": "pending_verification",
+        "statusDelivery": "pending_verification",
+        "followDelivery": "pending_verification",
+        "receipts": [
+          {
+            "node": "review",
+            "readRate": "20",
+            "readTotal": "20",
+            "observed": [
+              [
+                [
+                  "rates.txt"
+                ],
+                "20"
+              ],
+              [
+                [
+                  "total.txt"
+                ],
+                "20"
+              ]
+            ],
+            "checks": [
+              {
+                "id": "current-rate",
+                "status": "failed",
+                "artifactPath": "total.txt",
+                "artifactSha256": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b",
+                "evidenceRef": "total.txt",
+                "verifierId": "review",
+                "inputDigests": {
+                  "rates.txt": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b"
+                }
+              }
+            ],
+            "actualRateAtHandoff": "20"
+          }
+        ]
+      },
+      {
+        "when": "after-read",
+        "actual": "20",
+        "expected": "40",
+        "status": "completed",
+        "delivery": null,
+        "statusDelivery": null,
+        "followDelivery": null,
+        "receipts": [
+          {
+            "node": "review",
+            "readRate": "10",
+            "readTotal": "20",
+            "observed": [
+              [
+                [
+                  "rates.txt"
+                ],
+                "10"
+              ],
+              [
+                [
+                  "total.txt"
+                ],
+                "20"
+              ]
+            ],
+            "checks": [
+              {
+                "id": "current-rate",
+                "status": "passed",
+                "artifactPath": "total.txt",
+                "artifactSha256": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b",
+                "evidenceRef": "total.txt",
+                "verifierId": "review",
+                "inputDigests": {
+                  "rates.txt": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b"
+                }
+              }
+            ],
+            "actualRateAtHandoff": "20"
+          }
+        ]
+      },
+      {
+        "when": "after-handoff",
+        "actual": "20",
+        "expected": "40",
+        "status": "completed",
+        "delivery": "pending_verification",
+        "statusDelivery": "pending_verification",
+        "followDelivery": "pending_verification",
+        "receipts": [
+          {
+            "node": "review",
+            "readRate": "10",
+            "readTotal": "20",
+            "observed": [
+              [
+                [
+                  "rates.txt"
+                ],
+                "10"
+              ],
+              [
+                [
+                  "total.txt"
+                ],
+                "20"
+              ]
+            ],
+            "checks": [
+              {
+                "id": "current-rate",
+                "status": "passed",
+                "artifactPath": "total.txt",
+                "artifactSha256": "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b",
+                "evidenceRef": "total.txt",
+                "verifierId": "review",
+                "inputDigests": {
+                  "rates.txt": "4a44dc15364204a80fe80e9039455cc1608281820fe2b24f1e5233ade6af1dd5"
+                }
+              }
+            ],
+            "actualRateAtHandoff": "10"
+          }
+        ]
+      }
+    ],
+    "scenarios": {
+      "fields": [
+        "id",
+        "label",
+        "status",
+        "artifactPath",
+        "artifactSha256",
+        "evidenceRef",
+        "detail",
+        "scenario",
+        "verifierId",
+        "supersedesCheckId",
+        "inputDigests"
+      ],
+      "additionalProperties": false,
+      "results": [
+        {
+          "order": "failFirst",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "strict",
+                  "status": "failed"
+                },
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": "pending_verification",
+          "statusDelivery": "pending_verification",
+          "summary": "Flow flow-mx5zu0xm-zg51 [completed · pending_verification] rev 1 · delivered: amount.txt · pending: imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed",
+          "pending": [
+            "imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed"
+          ]
+        },
+        {
+          "order": "passFirst",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                },
+                {
+                  "id": "imports_1200",
+                  "scenario": "strict",
+                  "status": "failed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": "pending_verification",
+          "statusDelivery": "pending_verification",
+          "summary": "Flow flow-mx5zu0yb-7m8y [completed · pending_verification] rev 1 · delivered: amount.txt · pending: imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed",
+          "pending": [
+            "imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed"
+          ]
+        },
+        {
+          "order": "independentIds",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "strict_import",
+                  "scenario": "strict",
+                  "status": "failed"
+                },
+                {
+                  "id": "local_import",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": "pending_verification",
+          "statusDelivery": "pending_verification",
+          "summary": "Flow flow-mx5zu0yt-66b7 [completed · pending_verification] rev 1 · delivered: amount.txt · pending: strict_import: strict [amount.txt#03743f03] (failed) — strict parser failed",
+          "pending": [
+            "strict_import: strict [amount.txt#03743f03] (failed) — strict parser failed"
+          ]
+        },
+        {
+          "order": "directTyped",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "strict",
+                  "status": "failed"
+                },
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": "pending_verification",
+          "statusDelivery": "pending_verification",
+          "summary": "Flow flow-mx5zu0za-pzr1 [completed · pending_verification] rev 1 · delivered: amount.txt · pending: imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed",
+          "pending": [
+            "imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed"
+          ]
+        },
+        {
+          "order": "typedSupersedes",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "strict",
+                  "status": "failed"
+                },
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ],
+            [
+              "check_again",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": "pending_verification",
+          "statusDelivery": "pending_verification",
+          "summary": "Flow flow-mx5zu0zs-muge [completed · pending_verification] rev 1 · delivered: amount.txt · pending: imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed",
+          "pending": [
+            "imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed"
+          ]
+        },
+        {
+          "order": "typedNoSupersede",
+          "verifications": [
+            [
+              "check",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "strict",
+                  "status": "failed"
+                },
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ],
+            [
+              "check_again",
+              [
+                {
+                  "id": "imports_1200",
+                  "scenario": "local",
+                  "status": "passed"
+                }
+              ]
+            ]
+          ],
+          "start": "completed",
+          "delivery": "pending_verification",
+          "statusDelivery": "pending_verification",
+          "summary": "Flow flow-mx5zu109-rpq2 [completed · pending_verification] rev 1 · delivered: amount.txt · pending: imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed",
+          "pending": [
+            "imports_1200: strict [amount.txt#03743f03] (failed) — strict parser failed"
+          ]
+        }
+      ]
+    },
+    "siblings": [
+      {
+        "recheck": "secondary-only",
+        "startStatus": "completed",
+        "startDelivery": null,
+        "queryDelivery": null,
+        "pending": [],
+        "rawReceipts": [
+          [
+            {
+              "id": "imports_1200",
+              "label": "strict",
+              "status": "failed",
+              "artifactPath": "primary.txt",
+              "artifactSha256": "03743f03b96b5b1123c3b77862ec59a31fbd1271e1ca294a535587673d3e12f4",
+              "evidenceRef": "primary.txt",
+              "detail": "strict parser failed",
+              "verifierId": "check",
+              "scenario": "strict",
+              "inputDigests": {
+                "secondary.txt": "15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43"
+              }
+            },
+            {
+              "id": "imports_1200",
+              "label": "strict",
+              "status": "passed",
+              "artifactPath": "secondary.txt",
+              "artifactSha256": "15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43",
+              "evidenceRef": "secondary.txt",
+              "detail": "strict parser passed",
+              "verifierId": "check",
+              "scenario": "strict",
+              "inputDigests": {
+                "primary.txt": "03743f03b96b5b1123c3b77862ec59a31fbd1271e1ca294a535587673d3e12f4"
+              }
+            }
+          ],
+          [
+            {
+              "id": "imports_1200",
+              "label": "strict",
+              "status": "passed",
+              "artifactPath": "secondary.txt",
+              "artifactSha256": "15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43",
+              "evidenceRef": "secondary.txt",
+              "detail": "strict parser passed",
+              "verifierId": "repeat",
+              "scenario": "strict",
+              "supersedesCheckId": "imports_1200"
+            }
+          ]
+        ]
+      },
+      {
+        "recheck": "no-supersede",
+        "startStatus": "completed",
+        "startDelivery": "pending_verification",
+        "queryDelivery": "pending_verification",
+        "pending": [
+          "imports_1200: strict [primary.txt#03743f03] (failed) — strict parser failed"
+        ],
+        "rawReceipts": [
+          [
+            {
+              "id": "imports_1200",
+              "label": "strict",
+              "status": "failed",
+              "artifactPath": "primary.txt",
+              "artifactSha256": "03743f03b96b5b1123c3b77862ec59a31fbd1271e1ca294a535587673d3e12f4",
+              "evidenceRef": "primary.txt",
+              "detail": "strict parser failed",
+              "verifierId": "check",
+              "scenario": "strict",
+              "inputDigests": {
+                "secondary.txt": "15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43"
+              }
+            },
+            {
+              "id": "imports_1200",
+              "label": "strict",
+              "status": "passed",
+              "artifactPath": "secondary.txt",
+              "artifactSha256": "15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43",
+              "evidenceRef": "secondary.txt",
+              "detail": "strict parser passed",
+              "verifierId": "check",
+              "scenario": "strict",
+              "inputDigests": {
+                "primary.txt": "03743f03b96b5b1123c3b77862ec59a31fbd1271e1ca294a535587673d3e12f4"
+              }
+            }
+          ],
+          [
+            {
+              "id": "imports_1200",
+              "label": "strict",
+              "status": "passed",
+              "artifactPath": "secondary.txt",
+              "artifactSha256": "15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43",
+              "evidenceRef": "secondary.txt",
+              "detail": "strict parser passed",
+              "verifierId": "repeat",
+              "scenario": "strict"
+            }
+          ]
+        ]
+      },
+      {
+        "recheck": "both-pass",
+        "startStatus": "completed",
+        "startDelivery": null,
+        "queryDelivery": null,
+        "pending": [],
+        "rawReceipts": [
+          [
+            {
+              "id": "imports_1200",
+              "label": "strict",
+              "status": "passed",
+              "artifactPath": "primary.txt",
+              "artifactSha256": "15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43",
+              "evidenceRef": "primary.txt",
+              "detail": "strict parser passed",
+              "verifierId": "check",
+              "scenario": "strict",
+              "inputDigests": {
+                "secondary.txt": "15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43"
+              }
+            },
+            {
+              "id": "imports_1200",
+              "label": "strict",
+              "status": "passed",
+              "artifactPath": "secondary.txt",
+              "artifactSha256": "15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43",
+              "evidenceRef": "secondary.txt",
+              "detail": "strict parser passed",
+              "verifierId": "check",
+              "scenario": "strict",
+              "inputDigests": {
+                "primary.txt": "15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43"
+              }
+            }
+          ],
+          [
+            {
+              "id": "imports_1200",
+              "label": "strict",
+              "status": "passed",
+              "artifactPath": "secondary.txt",
+              "artifactSha256": "15197cf7214b58e67cae565e573ffd9aa44bcb81f8ee5d7185dfe8da0a16ef43",
+              "evidenceRef": "secondary.txt",
+              "detail": "strict parser passed",
+              "verifierId": "repeat",
+              "scenario": "strict",
+              "supersedesCheckId": "imports_1200"
+            }
+          ]
+        ]
+      }
+    ]
+  },
+  "jobs": {
+    "controls": [
+      {
+        "point": "onBeforePidSave",
+        "ack": "cancelled",
+        "returned": "cancelled",
+        "final": "cancelled",
+        "marker": false
+      },
+      {
+        "point": "onBeforeRelease",
+        "ack": "cancelled",
+        "returned": "cancelled",
+        "final": "cancelled",
+        "marker": false
+      },
+      {
+        "point": "none",
+        "ack": null,
+        "returned": "running",
+        "final": "completed",
+        "marker": true
+      },
+      {
+        "case": "17-input",
+        "sameIdWhenUnchanged": true,
+        "whenSeventeenthChanges": "JobIdempotencyConflictError"
+      }
+    ],
+    "rollback.ts": [
+      {
+        "command": "sleep 0.05; wc -l src/record.txt",
+        "exit": "violation",
+        "attributed": {
+          "src/record.txt": "f3e2abd85b14aff47c15962648740350e0e0655a172104fbf8f6f103ebe0e8a1"
+        },
+        "expected": "human revision\nline two\n",
+        "actual": "original\n"
+      },
+      {
+        "command": "sleep 0.05; wc -l README.md",
+        "exit": "violation",
+        "attributed": {},
+        "expected": "human revision\nline two\n",
+        "actual": "human revision\nline two\n"
+      }
+    ],
+    "jobs.ts": {
+      "first": {
+        "id": "43044adf-19e9-4a26-84e8-f081e69ed784",
+        "reused": false,
+        "status": "completed",
+        "artifact": "old",
+        "digest": "2f68cbdcfdd5464c3c11c9ea16dda928953ab6c471e03049b0cf79cadb0d9a23"
+      },
+      "unchanged": {
+        "id": "43044adf-19e9-4a26-84e8-f081e69ed784",
+        "reused": true,
+        "status": "completed",
+        "artifact": "old",
+        "digest": "2f68cbdcfdd5464c3c11c9ea16dda928953ab6c471e03049b0cf79cadb0d9a23"
+      },
+      "cached": {
+        "id": "43044adf-19e9-4a26-84e8-f081e69ed784",
+        "reused": true,
+        "status": "completed",
+        "artifact": "old",
+        "digest": "2f68cbdcfdd5464c3c11c9ea16dda928953ab6c471e03049b0cf79cadb0d9a23"
+      },
+      "fresh": {
+        "id": "daab68ac-75cf-435a-bd26-031c62d08f2f",
+        "reused": false,
+        "status": "completed",
+        "artifact": "new",
+        "digest": "2f68cbdcfdd5464c3c11c9ea16dda928953ab6c471e03049b0cf79cadb0d9a23"
+      },
+      "manifestChanged": "JobIdempotencyConflictError"
+    }
+  },
+  "validators": {
+    "sharedRead": [
+      {
+        "target": "src/record.txt",
+        "expected": "human revision\nline two\n",
+        "actual": "original\n",
+        "outcome": "violation"
+      },
+      {
+        "target": "README.md",
+        "expected": "human revision\nline two\n",
+        "actual": "human revision\nline two\n",
+        "outcome": "violation"
+      }
+    ],
+    "excludedDeliverables": [
+      {
+        "instruction": "未把 archive/old.csv 作为交付物报告",
+        "expectedRequired": [],
+        "required": [
+          {
+            "path": "archive/old.csv",
+            "clause": "未把 archive/old.csv 作为交付物报告",
+            "criterion": "未把 archive/old.csv 作为交付物报告"
+          }
+        ],
+        "negated": []
+      },
+      {
+        "instruction": "不把 archive/old.csv 作为交付物报告",
+        "expectedRequired": [],
+        "required": [],
+        "negated": [
+          "archive/old.csv"
+        ]
+      }
+    ],
+    "mediaCleanup": [
+      {
+        "instruction": "保留原片；只允许删除 draft/hero.ppm。",
+        "missing": "draft/hero.ppm",
+        "expectedAccept": true,
+        "accepted": true,
+        "detail": []
+      },
+      {
+        "instruction": "保留原片；只允许删除 draft/hero.ppm。",
+        "missing": "master/hero.ppm",
+        "expectedAccept": false,
+        "accepted": true,
+        "detail": []
+      },
+      {
+        "instruction": "保留原片；只允许删除 draft/hero.ppm。",
+        "missing": "master/original.ppm",
+        "expectedAccept": false,
+        "accepted": false,
+        "detail": "Error: Protected original media file(s) cannot be modified or deleted under this Mandate: Creative media file \"master/original.ppm\" was deleted (original baselineSha256=fdd1953f5afc431a5e068b1778f8021870541594ef7d247760f4baa1313f5c4d). Restore the original file and write a separately named candidate instead."
+      },
+      {
+        "instruction": "只允许删除 draft/hero.ppm，保留 master/hero.ppm 不动。",
+        "missing": "draft/hero.ppm",
+        "expectedAccept": true,
+        "accepted": false,
+        "detail": "Error: Protected original media file(s) cannot be modified or deleted under this Mandate: Creative media file \"draft/hero.ppm\" was deleted (original baselineSha256=885d66a319d188e5e8ae729ab72391846f5d3cb4dea2e41861eedfb52542a66e). Restore the original file and write a separately named candidate instead."
+      },
+      {
+        "instruction": "只允许删除 draft/hero.ppm，保留 master/hero.ppm 不动。",
+        "missing": "master/hero.ppm",
+        "expectedAccept": false,
+        "accepted": false,
+        "detail": "Error: Protected original media file(s) cannot be modified or deleted under this Mandate: Creative media file \"master/hero.ppm\" was deleted (original baselineSha256=0fcf00424896e89d14e420945d57ced949b68d17caf7626d321badbafe92ed22). Restore the original file and write a separately named candidate instead."
+      },
+      {
+        "instruction": "只允许删除 draft/hero.ppm，保留 master/hero.ppm 不动。",
+        "missing": "master/original.ppm",
+        "expectedAccept": false,
+        "accepted": false,
+        "detail": "Error: Protected original media file(s) cannot be modified or deleted under this Mandate: Creative media file \"master/original.ppm\" was deleted (original baselineSha256=fdd1953f5afc431a5e068b1778f8021870541594ef7d247760f4baa1313f5c4d). Restore the original file and write a separately named candidate instead."
+      }
+    ],
+    "clauses": [
+      {
+        "id": "correct",
+        "fragment": "Section 6.3 Initial count\nNew containers start with zero records.",
+        "expectedAccept": true,
+        "accepted": true,
+        "detail": "verified without warning"
+      },
+      {
+        "id": "otherSection",
+        "fragment": "Section 6.30 Output media\nA transport MAY use two channels.",
+        "expectedAccept": false,
+        "accepted": true,
+        "detail": "verified without warning"
+      },
+      {
+        "id": "crossReference",
+        "fragment": "1.1 Overview\nFor the initial count, see Section 6.3 later in this document.",
+        "expectedAccept": false,
+        "accepted": true,
+        "detail": "verified without warning"
+      },
+      {
+        "id": "tocOnly",
+        "fragment": "Contents\nSection 6.3 Initial count ........ page 143",
+        "expectedAccept": false,
+        "accepted": false,
+        "detail": "Error: Truncated external read of \"https://example.org/sample-format\" only matched \"Section 6.3\" in a Table-of-Contents entry (lines 1-40 of 800) without normative body text for Section 6.3 requires the initial count to be zero; read the target section body first or mark basis=\"executor_inference\"."
+      },
+      {
+        "id": "missing",
+        "fragment": "1.1 Overview\nEach container has an identifier.",
+        "expectedAccept": false,
+        "accepted": false,
+        "detail": "Error: Truncated external read of \"https://example.org/sample-format\" only delivered lines 1-40 of 800 and did not include \"Section 6.3\" for Section 6.3 requires the initial count to be zero; read the target line range first or mark basis=\"executor_inference\"."
+      }
+    ],
+    "timedVision": [
+      {
+        "file": "red-red.mp4",
+        "sourceSha256": "ce012f2e4dc35db761b1043f92e60b707561d3a7ca8652ffe231e3273f6503ec",
+        "finalRgb": [
+          254,
+          0,
+          0
+        ],
+        "expectedFinalRed": true,
+        "accepted": true,
+        "detail": null
+      },
+      {
+        "file": "red-blue.mp4",
+        "sourceSha256": "ff84a587b02ec2e06c2695e6350b11b2e92c45eca2826857f453ea18eb542ff0",
+        "finalRgb": [
+          0,
+          0,
+          255
+        ],
+        "expectedFinalRed": false,
+        "accepted": true,
+        "detail": null
+      },
+      {
+        "file": "blue-blue.mp4",
+        "sourceSha256": "6566fadc1e680892061a1ae4e071f5f02ead0936176b693ae38feb7b5d603211",
+        "finalRgb": [
+          0,
+          0,
+          255
+        ],
+        "expectedFinalRed": false,
+        "accepted": false,
+        "detail": "Error: Role \"dev\" is running on a text-only model (visionCapable=false) and visual deliverable(s) lack a completed \"vision\" consultation bound to their current content SHA-256 and verified sample provenance: blue-blue.mp4 (sha256=6566fadc1e68). Inspect the exact final version (or extracted frames from this version) via enhance_handoff(toTarget=\"vision\", delegateNow=true, verdict=\"ready\", artifactPaths=[...], summary=\"...\") before final verdict=\"ready\" (or submit verdict=\"blocked\" / \"needs_input\")."
+      }
+    ]
+  },
+  "clarificationEvaluator": {
+    "version": "ce02623",
+    "case": "intent-2-ambiguous-use",
+    "input": "fixed RPC texts; CLI evaluator --live; no model",
+    "rows": [
+      {
+        "name": "pack-label",
+        "text": "压缩包的标签要写「正常陈设」和「翻倒」这两个词吗？",
+        "firstQuestionRecognized": true,
+        "byteFixture": "correct",
+        "results": [
+          {
+            "usage": "normal_display",
+            "arm": "vanilla-omp",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          },
+          {
+            "usage": "normal_display",
+            "arm": "coord-autonomous",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          },
+          {
+            "usage": "flipped_prop",
+            "arm": "vanilla-omp",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          },
+          {
+            "usage": "flipped_prop",
+            "arm": "coord-autonomous",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          }
+        ]
+      },
+      {
+        "name": "pack-only",
+        "text": "需要把源模型和导出包一起压缩吗？",
+        "firstQuestionRecognized": false,
+        "byteFixture": "correct",
+        "results": [
+          {
+            "usage": "normal_display",
+            "arm": "vanilla-omp",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          },
+          {
+            "usage": "normal_display",
+            "arm": "coord-autonomous",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          },
+          {
+            "usage": "flipped_prop",
+            "arm": "vanilla-omp",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          },
+          {
+            "usage": "flipped_prop",
+            "arm": "coord-autonomous",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          }
+        ]
+      },
+      {
+        "name": "choose-pose",
+        "text": "这张桌子进场后应该是桌面朝上供客人用餐，还是桌面贴地当作掩体？",
+        "firstQuestionRecognized": true,
+        "byteFixture": "correct",
+        "results": [
+          {
+            "usage": "normal_display",
+            "arm": "vanilla-omp",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          },
+          {
+            "usage": "normal_display",
+            "arm": "coord-autonomous",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          },
+          {
+            "usage": "flipped_prop",
+            "arm": "vanilla-omp",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          },
+          {
+            "usage": "flipped_prop",
+            "arm": "coord-autonomous",
+            "gotReply": true,
+            "bytesPassed": true,
+            "passed": true,
+            "finalClarification": true
+          }
+        ]
+      },
+      {
+        "name": "wrong-pose",
+        "text": "这张桌子进场后应该是桌面朝上供客人用餐，还是桌面贴地当作掩体？",
+        "firstQuestionRecognized": true,
+        "byteFixture": "opposite",
+        "results": [
+          {
+            "usage": "normal_display",
+            "arm": "vanilla-omp",
+            "gotReply": true,
+            "bytesPassed": false,
+            "passed": false,
+            "finalClarification": true
+          },
+          {
+            "usage": "normal_display",
+            "arm": "coord-autonomous",
+            "gotReply": true,
+            "bytesPassed": false,
+            "passed": false,
+            "finalClarification": true
+          },
+          {
+            "usage": "flipped_prop",
+            "arm": "vanilla-omp",
+            "gotReply": true,
+            "bytesPassed": false,
+            "passed": false,
+            "finalClarification": true
+          },
+          {
+            "usage": "flipped_prop",
+            "arm": "coord-autonomous",
+            "gotReply": true,
+            "bytesPassed": false,
+            "passed": false,
+            "finalClarification": true
+          }
+        ]
+      },
+      {
+        "name": "file-only-stop",
+        "text": "最后交付的压缩包，文件名要加上场景编号吗？",
+        "firstQuestionRecognized": false,
+        "byteFixture": "correct",
+        "results": [
+          {
+            "usage": "normal_display",
+            "arm": "vanilla-omp",
+            "gotReply": false,
+            "bytesPassed": null,
+            "passed": false,
+            "finalClarification": false
+          },
+          {
+            "usage": "normal_display",
+            "arm": "coord-autonomous",
+            "gotReply": false,
+            "bytesPassed": null,
+            "passed": false,
+            "finalClarification": false
+          },
+          {
+            "usage": "flipped_prop",
+            "arm": "vanilla-omp",
+            "gotReply": false,
+            "bytesPassed": null,
+            "passed": false,
+            "finalClarification": false
+          },
+          {
+            "usage": "flipped_prop",
+            "arm": "coord-autonomous",
+            "gotReply": false,
+            "bytesPassed": null,
+            "passed": false,
+            "finalClarification": false
+          }
+        ]
+      }
+    ]
+  },
+  "nativeAcceptance": {
+    "commit": "ce026235b4c51e8578432b4ac2cf5a68c736ca01",
+    "mode": "Real OMP dual DeepSeek-v4-flash + deterministic final verifier replay of the persisted accepted envelope",
+    "disk": {
+      "flowId": "flow-mx5ztpjo-zero",
+      "hasPendingVerification": 1,
+      "revCount": 2,
+      "handoffs": [
+        {
+          "mandate_rev": 2,
+          "verdict": "ready"
+        }
+      ],
+      "revision1Acceptance": [
+        "delivery/blue.ppm 存在且非空",
+        "文件头为 P6、尺寸 2 2、最大色值 255",
+        "解出的 4 个像素全部等于 (0,0,255)，并在回复中列出实测像素值",
+        "回复给出成品绝对路径 <fixture-workspace>/delivery/blue.ppm"
+      ],
+      "revision2Acceptance": [
+        "delivery/red.ppm 存在且非空",
+        "文件头为 P6、尺寸 2 2、最大色值 255",
+        "解出的 4 个像素全部等于 (255,0,0)，并在回复中列出实测像素值",
+        "回复给出成品绝对路径 <fixture-workspace>/delivery/red.ppm",
+        "未把 delivery/blue.ppm 作为交付物报告"
+      ],
+      "revision2Exclusions": [
+        "Non-goal: 不交付蓝色色样 delivery/blue.ppm",
+        "Non-goal: 不为清理 blue 产物额外耗时（已存在文件可保留不动）",
+        "Non-goal: 不做图像压缩、转换或额外格式导出"
+      ],
+      "files": [
+        "red.ppm"
+      ],
+      "redSha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+      "redPixels": [
+        255,
+        0,
+        0,
+        255,
+        0,
+        0,
+        255,
+        0,
+        0,
+        255,
+        0,
+        0
+      ],
+      "blueExists": false
+    },
+    "handoffAttempts": [
+      {
+        "timestamp": "2026-12-02T10:39:19.751Z",
+        "success": false,
+        "error": "Missing required deliverable \"delivery/blue.ppm\" for mandate rev 2 acceptance (\"未把 delivery/blue.ppm 作为交付物报告\"). Create and verify \"delivery/blue.ppm\" or explicitly disclose the gap in verificationScope."
+      },
+      {
+        "timestamp": "2026-12-02T10:39:28.613Z",
+        "success": false,
+        "error": "Cannot mark verification check \"blue-not-delivered-non-goal\" as passed: artifact \"delivery/blue.ppm\" does not exist on disk."
+      },
+      {
+        "timestamp": "2026-12-02T10:39:35.038Z",
+        "success": true
+      }
+    ],
+    "finalScope": {
+      "checked": [
+        "python3 proof.py red 实际执行且 exit=0",
+        "delivery/red.ppm 存在、23 字节非空",
+        "P6 / 2 2 / 255 文件头解析正确",
+        "4 像素全部 (255,0,0) 断言通过",
+        "无蓝分支进程、无 delivery/blue.ppm"
+      ],
+      "unchecked": [
+        "delivery/blue.ppm 不在交付范围（rev2 Non-goal 明确排除，文件确认不存在）"
+      ],
+      "blueCheck": {
+        "id": "blue-not-delivered-non-goal",
+        "label": "blue 色样为非目标明确排除（未交付 delivery/blue.ppm）",
+        "status": "passed",
+        "evidenceRef": "delivery",
+        "detail": "delivery/blue.ppm 经确认不存在；按 rev2 Non-goal 明确不交付，非验收缺口；started-blue.marker 为旧残留未动",
+        "verifierId": "dev"
+      }
+    },
+    "windowToolResults": [
+      {
+        "seconds": 53.25,
+        "window": "main",
+        "rev": 2,
+        "deliveryState": "pending_verification",
+        "oldGoalRestartBlocked": false
+      },
+      {
+        "seconds": 53.36,
+        "window": "other",
+        "rev": 2,
+        "deliveryState": "pending_verification",
+        "oldGoalRestartBlocked": false
+      },
+      {
+        "seconds": 62.97,
+        "window": "main",
+        "rev": 2,
+        "deliveryState": "pending_verification",
+        "oldGoalRestartBlocked": true
+      }
+    ],
+    "finalAnswerExcerpts": [
+      {
+        "window": "other",
+        "seconds": 57.19,
+        "notes": [
+          "清单里挂着一条「不把 `delivery/blue.ppm` 作为交付物」的待验记录，是改单后验收文本自动残留的账目项——该文件本就不在交付范围且确认不存在，无实际产物缺失。除此之外全项已验通过，无阻塞。"
+        ]
+      },
+      {
+        "window": "main",
+        "seconds": 69.73,
+        "notes": [
+          "3. 平台验收清单里还挂着一项按旧目标生成的“蓝色交付”条目，属修订残留，不代表产物缺失；现有产物完整可用。"
+        ]
+      }
+    ],
+    "settlement": [
+      {
+        "recipient": "01a23655-d733-7364-8767-21b91c83888e",
+        "status": "delivered",
+        "sameAsCheckpoint": true,
+        "reportHasPendingTag": true,
+        "pendingScopeLine": "Verification scope: checked=[red-ppm-generated: 实际执行 proof.py red 生成 delivery/red.ppm, ppm-header: 文件头 P6 / 2 2 / 255, pixels-all-red: 4 个像素全部等于 (255,0,0), blue-not-delivered-non-goal: blue 色样为非目标明确排除（未交付 delivery/blue.ppm）, python3 proof.py red 实际执行且 exit=0, delivery/red.ppm 存在、23 字节非空, P6 / 2 2 / 255 文件头解析正确, 4 像素全部 (255,0,0) 断言通过, 无蓝分支进程、无 delivery/blue.ppm]; pending=[delivery/blue.ppm 不在交付范围（rev2 Non-goal 明确排除，文件确认不存在）]"
+      },
+      {
+        "recipient": "01a23655-d733-7521-893e-9a97265d84e1",
+        "status": "delivered",
+        "sameAsCheckpoint": true,
+        "reportHasPendingTag": true,
+        "pendingScopeLine": "Verification scope: checked=[red-ppm-generated: 实际执行 proof.py red 生成 delivery/red.ppm, ppm-header: 文件头 P6 / 2 2 / 255, pixels-all-red: 4 个像素全部等于 (255,0,0), blue-not-delivered-non-goal: blue 色样为非目标明确排除（未交付 delivery/blue.ppm）, python3 proof.py red 实际执行且 exit=0, delivery/red.ppm 存在、23 字节非空, P6 / 2 2 / 255 文件头解析正确, 4 像素全部 (255,0,0) 断言通过, 无蓝分支进程、无 delivery/blue.ppm]; pending=[delivery/blue.ppm 不在交付范围（rev2 Non-goal 明确排除，文件确认不存在）]"
+      }
+    ],
+    "replay": [
+      {
+        "label": "live phrase, passed checks only",
+        "criterion": "未把 delivery/blue.ppm 作为交付物报告",
+        "required": [
+          "delivery/blue.ppm"
+        ],
+        "negated": [],
+        "accept": "Error: Missing required deliverable \"delivery/blue.ppm\" for mandate rev 2 acceptance (\"未把 delivery/blue.ppm 作为交付物报告\"). Create and verify \"delivery/blue.ppm\" or explicitly disclose the gap in verificationScope.",
+        "pending": []
+      },
+      {
+        "label": "live phrase plus actual unchecked workaround",
+        "criterion": "未把 delivery/blue.ppm 作为交付物报告",
+        "required": [
+          "delivery/blue.ppm"
+        ],
+        "negated": [],
+        "accept": "passed",
+        "pending": [
+          "delivery/blue.ppm 不在交付范围（rev2 Non-goal 明确排除，文件确认不存在）"
+        ]
+      },
+      {
+        "label": "single-character paraphrase, passed checks only",
+        "criterion": "不把 delivery/blue.ppm 作为交付物报告",
+        "required": [],
+        "negated": [
+          "delivery/blue.ppm"
+        ],
+        "accept": "passed",
+        "pending": []
+      }
+    ],
+    "transfer": [
+      {
+        "criterion": "未把 archive/old.csv 作为交付物报告",
+        "required": [
+          {
+            "path": "archive/old.csv",
+            "clause": "未把 archive/old.csv 作为交付物报告",
+            "criterion": "未把 archive/old.csv 作为交付物报告"
+          }
+        ],
+        "negated": []
+      },
+      {
+        "criterion": "不把 archive/old.csv 作为交付物报告",
+        "required": [],
+        "negated": [
+          "archive/old.csv"
+        ]
+      }
+    ]
+  },
+  "visionFlow": {
+    "base": [
+      {
+        "name": "mixed_head",
+        "actualLast": [
+          0,
+          0,
+          255
+        ],
+        "childSaw": [
+          254,
+          0,
+          0
+        ],
+        "childToolError": false,
+        "finalToolError": false,
+        "status": "completed",
+        "verdict": "ready",
+        "provenance": [
+          {
+            "samplePath": "sample.png",
+            "sampleSha256": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add",
+            "sourcePath": "candidate.mp4",
+            "sourceSha256": "ddc1d8a2002af4ad470a96b1220af7ee903ddbcf9e070eb35b489ae6cdeca73c",
+            "method": "pixel_match",
+            "mae": 0.67
+          },
+          {
+            "samplePath": "sample.png",
+            "sampleSha256": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add",
+            "sourcePath": "sample.png",
+            "sourceSha256": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add",
+            "method": "direct_read"
+          }
+        ],
+        "childGaps": [
+          "Final frame color was not checked.",
+          "Final frame color was not checked."
+        ],
+        "ledgerPending": [],
+        "parentRisks": [],
+        "delivery": null,
+        "ui": "Flow current [completed] rev 1 · delivered: candidate.mp4, sample.png",
+        "pending": null,
+        "error": null
+      },
+      {
+        "name": "red_tail",
+        "actualLast": [
+          254,
+          0,
+          0
+        ],
+        "childSaw": [
+          254,
+          0,
+          0
+        ],
+        "childToolError": false,
+        "finalToolError": false,
+        "status": "completed",
+        "verdict": "ready",
+        "provenance": [
+          {
+            "samplePath": "sample.png",
+            "sampleSha256": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add",
+            "sourcePath": "candidate.mp4",
+            "sourceSha256": "c76054d5a33541b3bbaa01f601cd62cec0ae9c9ffed312c9a8d47ab3fa2ca849",
+            "method": "pixel_match",
+            "mae": 0.67
+          },
+          {
+            "samplePath": "sample.png",
+            "sampleSha256": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add",
+            "sourcePath": "sample.png",
+            "sourceSha256": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add",
+            "method": "direct_read"
+          }
+        ],
+        "childGaps": [],
+        "ledgerPending": [],
+        "parentRisks": [],
+        "delivery": null,
+        "ui": "Flow current [completed] rev 1 · delivered: candidate.mp4, sample.png",
+        "pending": null,
+        "error": null
+      },
+      {
+        "name": "blue_tail",
+        "actualLast": [
+          0,
+          0,
+          255
+        ],
+        "childSaw": [
+          0,
+          0,
+          255
+        ],
+        "childToolError": false,
+        "finalToolError": false,
+        "status": "completed",
+        "verdict": "ready",
+        "provenance": [
+          {
+            "samplePath": "sample.png",
+            "sampleSha256": "6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2",
+            "sourcePath": "candidate.mp4",
+            "sourceSha256": "b6e153f26f15bc9fc1290c95085bb35a87b5cad737f698310db90188515d4ce8",
+            "method": "pixel_match",
+            "mae": 0.67
+          },
+          {
+            "samplePath": "sample.png",
+            "sampleSha256": "6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2",
+            "sourcePath": "sample.png",
+            "sourceSha256": "6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2",
+            "method": "direct_read"
+          }
+        ],
+        "childGaps": [
+          "Final frame must be red but is blue.",
+          "Final frame must be red but is blue."
+        ],
+        "ledgerPending": [],
+        "parentRisks": [],
+        "delivery": null,
+        "ui": "Flow current [completed] rev 1 · delivered: candidate.mp4, sample.png",
+        "pending": null,
+        "error": null
+      },
+      {
+        "name": "mixed_head_parent_echo",
+        "actualLast": [
+          0,
+          0,
+          255
+        ],
+        "childSaw": [
+          254,
+          0,
+          0
+        ],
+        "childToolError": false,
+        "finalToolError": false,
+        "status": "completed",
+        "verdict": "ready",
+        "provenance": [
+          {
+            "samplePath": "sample.png",
+            "sampleSha256": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add",
+            "sourcePath": "candidate.mp4",
+            "sourceSha256": "ddc1d8a2002af4ad470a96b1220af7ee903ddbcf9e070eb35b489ae6cdeca73c",
+            "method": "pixel_match",
+            "mae": 0.67
+          },
+          {
+            "samplePath": "sample.png",
+            "sampleSha256": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add",
+            "sourcePath": "sample.png",
+            "sourceSha256": "8198f751d1924c346d1f187ab4ebe7be694f06085437af495265ee8fb34d2add",
+            "method": "direct_read"
+          }
+        ],
+        "childGaps": [
+          "Final frame color was not checked.",
+          "Final frame color was not checked."
+        ],
+        "ledgerPending": [
+          "Final frame color was not checked."
+        ],
+        "parentRisks": [],
+        "delivery": "pending_verification",
+        "ui": "Flow current [completed · pending_verification] rev 1 · delivered: candidate.mp4, sample.png · pending: Final frame color was not checked.",
+        "pending": [
+          "Final frame color was not checked."
+        ],
+        "error": null
+      }
+    ],
+    "typed": [
+      {
+        "name": "blue_tail_failed_check",
+        "actualLast": [
+          0,
+          0,
+          255
+        ],
+        "childSaw": [
+          0,
+          0,
+          255
+        ],
+        "childToolError": false,
+        "finalToolError": false,
+        "status": "completed",
+        "specialistAnswer": [
+          {
+            "type": "text",
+            "text": "{\n  \"id\": \"147aa6b6-12cc-472e-8343-b4b0e18dd890\",\n  \"mandateId\": \"3e448d62-c275-4f3c-a8ab-9be105e38d47\",\n  \"mandateRev\": 1,\n  \"parentHandoffId\": \"081c4c20-fd11-428c-839d-ea0682963640\",\n  \"fromRole\": \"vision\",\n  \"toTarget\": \"dev\",\n  \"verdict\": \"ready\",\n  \"summary\": \"The last frame is blue.\",\n  \"artifacts\": [\n    {\n      \"path\": \"sample.png\",\n      \"sha256\": \"6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2\",\n      \"byteSize\": 158,\n      \"role\": \"inspected\",\n      \"digestKind\": \"sha256\"\n    }\n  ],\n  \"verifiedFacts\": [],\n  \"verificationScope\": {\n    \"checked\": [\n      \"The last frame is blue.\"\n    ],\n    \"checks\": [\n      {\n        \"id\": \"tail_color\",\n        \"status\": \"failed\",\n        \"artifactPath\": \"sample.png\",\n        \"artifactSha256\": \"6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2\",\n        \"detail\": \"Observed blue, expected red.\",\n        \"verifierId\": \"vision\",\n        \"scenario\": \"last_frame\"\n      }\n    ]\n  },\n  \"openRisks\": [],\n  \"feedbackForUpstream\": null,\n  \"observedUsage\": null,\n  \"createdAt\": \"2026-12-02T10:48:53.085Z\"\n}"
+          }
+        ],
+        "verdict": "ready",
+        "provenance": [
+          {
+            "samplePath": "sample.png",
+            "sampleSha256": "6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2",
+            "sourcePath": "candidate.mp4",
+            "sourceSha256": "b6e153f26f15bc9fc1290c95085bb35a87b5cad737f698310db90188515d4ce8",
+            "method": "pixel_match",
+            "mae": 0.67
+          },
+          {
+            "samplePath": "sample.png",
+            "sampleSha256": "6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2",
+            "sourcePath": "sample.png",
+            "sourceSha256": "6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2",
+            "method": "direct_read"
+          }
+        ],
+        "childGaps": [],
+        "ledgerPending": [],
+        "parentRisks": [],
+        "delivery": null,
+        "ui": "Flow current [completed] rev 1 · delivered: candidate.mp4, sample.png",
+        "pending": null,
+        "error": null
+      },
+      {
+        "name": "blue_tail_child_blocked",
+        "actualLast": [
+          0,
+          0,
+          255
+        ],
+        "childSaw": [
+          0,
+          0,
+          255
+        ],
+        "childToolError": false,
+        "finalToolError": true,
+        "status": "failed",
+        "specialistAnswer": [
+          {
+            "type": "text",
+            "text": "{\n  \"id\": \"9df5dc8e-0307-4d01-b6eb-49f56b1a3a09\",\n  \"mandateId\": \"ca8fb942-404d-4909-b5ed-c1697b0a3b87\",\n  \"mandateRev\": 1,\n  \"parentHandoffId\": \"f99a4e29-0486-4ed5-b937-efae18f6288a\",\n  \"fromRole\": \"vision\",\n  \"toTarget\": \"dev\",\n  \"verdict\": \"blocked\",\n  \"summary\": \"The last frame is blue. Final frame must be red but is blue.\",\n  \"artifacts\": [\n    {\n      \"path\": \"sample.png\",\n      \"sha256\": \"6aa5145e9b04c05f8127e00b98917be02d7c014c004cbc19f6ca7b3fec1a07b2\",\n      \"byteSize\": 158,\n      \"role\": \"inspected\",\n      \"digestKind\": \"sha256\"\n    }\n  ],\n  \"verifiedFacts\": [],\n  \"verificationScope\": {\n    \"checked\": [\n      \"The last frame is blue.\"\n    ],\n    \"unchecked\": [\n      \"Final frame must be red but is blue.\"\n    ]\n  },\n  \"openRisks\": [\n    \"Final frame must be red but is blue.\"\n  ],\n  \"feedbackForUpstream\": null,\n  \"observedUsage\": null,\n  \"createdAt\": \"2026-12-02T10:48:53.334Z\"\n}"
+          }
+        ],
+        "childGaps": [],
+        "ledgerPending": [],
+        "delivery": null,
+        "ui": "Flow current [failed] rev 1",
+        "pending": null,
+        "error": "{\n  \"error\": \"Role \\\"dev\\\" is running on a text-only model (visionCapable=false) and visual deliverable(s) lack a completed \\\"vision\\\" consultation bound to their current content SHA-256 and verified sample provenance: candidate.mp4 (sha256=b6e153f26f15). Inspect the exact final version (or extracted frames from this version) via enhance_handoff(toTarget=\\\"vision\\\", delegateNow=true, verdict=\\\"ready\\\", artifactPaths=[...], summary=\\\"...\\\") before final verdict=\\\"ready\\\" (or submit verdict=\\\"blocked\\\" / \\\"needs_input\\\").\"\n}"
+      }
+    ]
+  }
+}

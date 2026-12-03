@@ -2,9 +2,9 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import type { ConsultationRecord, HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
 import { extractExternalSourcesFromTool, extractSubagentReceiptMeta } from "./external-sources.ts";
-import { computeSnapshotFingerprint, matchesGlobList, resolveSafeTargetRealpath, snapshotConfigIntegrity, snapshotWorkspace, type SnapshotEntry } from "./fs.ts";
-import { classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability } from "./capabilities.ts";
-export { classifyHostTool, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability };
+import { captureReadToolDigests, computeSnapshotFingerprint, hashFileExactSync, isExplicitBashWriteTarget, matchesGlobList, resolveSafeTargetRealpath, snapshotConfigIntegrity, snapshotWorkspace, type SnapshotEntry } from "./fs.ts";
+import { checkStageHygieneGuard, classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext } from "./capabilities.ts";
+export { checkStageHygieneGuard, classifyHostTool, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext };
 export const COMPANION_TOOL_NAMES = ["enhance_mandate", "enhance_handoff", "enhance_flow", "enhance_job"] as const;
 export const READONLY_SUBAGENTS = ["scout", "reviewer", "security-reviewer"] as const;
 export const WRITE_TOOLS: Readonly<Record<string, true>> = { write: true, edit: true, apply_patch: true, ast_edit: true };
@@ -51,7 +51,7 @@ export function canRoleUseCompanionTool(
     if (toolName === "enhance_flow") return { allowed: true };
     if (toolName === "enhance_job") {
       if (norm === "list" || norm === "reconcile" || norm === "tail" || norm === "watch" || norm === "cancel") return { allowed: true };
-      return { allowed: false, reason: `Role "${role.id}" never spawns shell commands directly — dispatch specialist ["algo"] or ["dev"] via enhance_flow to run background jobs.` };
+      return { allowed: false, reason: `Role "${role.id}" never spawns shell commands directly — dispatch a specialist (e.g. ["worker"] or ["algo"]) via enhance_flow to run background jobs.` };
     }
     return { allowed: false, reason: `Unknown companion tool "${toolName}".` };
   }
@@ -242,7 +242,7 @@ function extractObservedTouchedPaths(cwd: string, toolName: string, input: unkno
 
 export function checkToolCallAllowed(
   cwd: string, role: RoleSpec | null, event: { toolName: string; input?: unknown; toolMeta?: HostToolMeta },
-  rolesMap?: ReadonlyMap<string, RoleSpec>, mode: "foreground" | "stage" = "foreground",
+  rolesMap?: ReadonlyMap<string, RoleSpec>, mode: "foreground" | "stage" = "foreground", stageGuard?: StageGuardContext,
 ): { block: boolean; reason?: string } {
   if (!role) return { block: false };
   const record = typeof event.input === "object" && event.input !== null && !Array.isArray(event.input) ? (event.input as Record<string, unknown>) : {};
@@ -273,43 +273,28 @@ export function checkToolCallAllowed(
   }
 
   const readOnly = isRoleReadOnly(role), dispatch = canRoleDispatch(role);
-  if (dispatch && COORDINATOR_BLOCKED_DIRECT_TOOLS.has(event.toolName)) {
-    return { block: true, reason: `Role "${role.id}" is a pure coordinator and never mutates files or runs shell commands directly — dispatch a background specialist (e.g. ["dev"] or ["dev","qa"]) via enhance_flow instead.` };
-  }
+  if (dispatch && COORDINATOR_BLOCKED_DIRECT_TOOLS.has(event.toolName)) return { block: true, reason: `Role "${role.id}" is a pure coordinator and never mutates files or runs shell commands directly — dispatch a background specialist (e.g. ["worker"] or ["worker","verifier"]) via enhance_flow instead.` };
   if (!isHostToolPermitted(role, event.toolMeta ?? event.toolName, mode, readOnly, dispatch)) {
     const isMut = Boolean(WRITE_TOOLS[event.toolName] || COORDINATOR_BLOCKED_DIRECT_TOOLS.has(event.toolName));
-    if (readOnly && STRICT_READONLY_BLOCKED_TOOLS.has(event.toolName)) {
-      return { block: true, reason: addFgHint(`Role "${role.id}" is read-only; tool "${event.toolName}" is not permitted.`) };
-    }
-    if (readOnly && event.toolName === "bash" && !role.permissions.tools && !role.permissions.capabilities) {
-      return { block: true, reason: addFgHint(`Role "${role.id}" is read-only; bash is not permitted.`) };
-    }
+    if (readOnly && STRICT_READONLY_BLOCKED_TOOLS.has(event.toolName)) return { block: true, reason: addFgHint(`Role "${role.id}" is read-only; tool "${event.toolName}" is not permitted.`) };
+    if (readOnly && event.toolName === "bash" && !role.permissions.tools && !role.permissions.capabilities) return { block: true, reason: addFgHint(`Role "${role.id}" is read-only; bash is not permitted.`) };
     const base = `Role "${role.id}" does not permit tool "${event.toolName}".`;
     return { block: true, reason: !dispatch && isMut ? addFgHint(base) : base };
   }
-
+  if (mode === "stage") { const hyg = checkStageHygieneGuard(cwd, event.toolName, record, stageGuard); if (hyg.block) return hyg; }
   const boundary = hasWriteBoundary(role);
   if (event.toolName === "task") {
     if (boundary) {
       const forbidden = extractTaskSubagents(event.input).find((agent) => !READONLY_SUBAGENT_SET.has(agent));
-      if (forbidden) {
-        return { block: true, reason: `Role "${role.id}" restricts write paths and may only spawn read-only subagents (${READONLY_SUBAGENTS.join(", ")}); blocked "${forbidden}".` };
-      }
+      if (forbidden) return { block: true, reason: `Role "${role.id}" restricts write paths and may only spawn read-only subagents (${READONLY_SUBAGENTS.join(", ")}); blocked "${forbidden}".` };
     }
     return { block: false };
   }
-
   if (!WRITE_TOOLS[event.toolName] || !boundary) return { block: false };
   if (role.permissions.writable?.length === 0) return { block: true, reason: addFgHint(`Role "${role.id}" is read-only; write operations are not permitted.`) };
-
   const { targets: rawTargets, invalid } = extractRawWriteTargets(event.toolName, event.input);
-  if (invalid || rawTargets.length === 0) {
-    return { block: true, reason: addFgHint(`Role "${role.id}" restricts write paths and could not verify target path for "${event.toolName}".`) };
-  }
-  for (const rawTarget of rawTargets) {
-    const res = validateWriteTarget(cwd, rawTarget, role);
-    if (res.block) return { block: true, reason: res.reason ? addFgHint(res.reason) : undefined };
-  }
+  if (invalid || rawTargets.length === 0) return { block: true, reason: addFgHint(`Role "${role.id}" restricts write paths and could not verify target path for "${event.toolName}".`) };
+  for (const rawTarget of rawTargets) { const res = validateWriteTarget(cwd, rawTarget, role); if (res.block) return { block: true, reason: res.reason ? addFgHint(res.reason) : undefined }; }
   return { block: false };
 }
 
@@ -380,6 +365,7 @@ export class TurnTracker {
   private consultations: ConsultationRecord[] = [];
   private observedMandateRevs = new Map<string, number>();
   private pendingInputs = new Map<string, unknown>();
+  private preToolShas = new Map<string, Map<string, string>>();
   private lastStartInput: { toolName: string; input: unknown } | null = null;
   private inFlightTool: { name: string; startedMs: number; summary?: string } | null = null;
   private turnOpen = false;
@@ -388,13 +374,13 @@ export class TurnTracker {
   resetTurn(cwd?: string): void {
     if (cwd) this.lastCwd = cwd;
     this.baseline = null; this.prevSnap = null; this.configBaseline = null; this.calls = []; this.consultations = [];
-    this.observedMandateRevs.clear(); this.pendingInputs.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
+    this.observedMandateRevs.clear(); this.pendingInputs.clear(); this.preToolShas.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
   }
   beginTurn(cwd: string, preserveIfIncomplete = true): void {
     this.lastCwd = cwd;
     if (preserveIfIncomplete && this.turnOpen && this.baseline !== null) return;
     this.baseline = snapshotWorkspace(cwd); this.prevSnap = new Map(this.baseline); this.configBaseline = snapshotConfigIntegrity(cwd);
-    this.calls = []; this.consultations = []; this.pendingInputs.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = true; this.turnFailed = false;
+    this.calls = []; this.consultations = []; this.pendingInputs.clear(); this.preToolShas.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = true; this.turnFailed = false;
   }
   recordObservedMandateRev(mandateId: string, rev: number, overwrite = false): void { if (overwrite || !this.observedMandateRevs.has(mandateId)) this.observedMandateRevs.set(mandateId, rev); }
   getObservedMandateRev(mandateId: string): number | undefined { return this.observedMandateRevs.get(mandateId); }
@@ -402,22 +388,31 @@ export class TurnTracker {
   getConsultations(): ConsultationRecord[] { return [...this.consultations]; }
   markTurnFailed(): void { this.turnFailed = true; this.inFlightTool = null; }
   completeTurn(): void { this.turnOpen = false; this.turnFailed = false; this.inFlightTool = null; this.observedMandateRevs.clear(); }
-  checkToolCallAllowed(cwd: string, role: RoleSpec | null, event: { toolName: string; input?: unknown; toolMeta?: HostToolMeta }, rolesMap?: ReadonlyMap<string, RoleSpec>, mode: "foreground" | "stage" = "foreground"): { block: boolean; reason?: string } {
-    return checkToolCallAllowed(cwd, role, event, rolesMap, mode);
+  checkToolCallAllowed(cwd: string, role: RoleSpec | null, event: { toolName: string; input?: unknown; toolMeta?: HostToolMeta }, rolesMap?: ReadonlyMap<string, RoleSpec>, mode: "foreground" | "stage" = "foreground", stageGuard?: StageGuardContext): { block: boolean; reason?: string } {
+    return checkToolCallAllowed(cwd, role, event, rolesMap, mode, stageGuard);
   }
   recordToolExecutionStart(toolName: string, input?: unknown, toolCallId?: string): void {
     this.inFlightTool = { name: toolName, startedMs: Date.now(), summary: summarizeToolCall(toolName, input) };
-    this.lastStartInput = { toolName, input }; if (toolCallId) this.pendingInputs.set(toolCallId, input);
+    this.lastStartInput = { toolName, input };
+    if (!toolCallId) return;
+    this.pendingInputs.set(toolCallId, input);
+    if (this.lastCwd && (toolName === "read" || toolName === "grep" || toolName === "glob" || toolName === "find")) {
+      const shas = new Map<string, string>();
+      for (const rel of extractObservedTouchedPaths(this.lastCwd, toolName, input)) { const h = hashFileExactSync(path.resolve(this.lastCwd, rel))?.sha256; if (h) shas.set(rel, h); }
+      if (shas.size > 0) this.preToolShas.set(toolCallId, shas);
+    }
   }
   recordToolExecutionEnd(cwd: string, event: { toolCallId: string; toolName: string; args?: unknown; input?: unknown; result?: unknown; output?: unknown; details?: unknown; exitCode?: number | null; isError?: boolean; stageId?: string }): ObservedToolCall {
     this.inFlightTool = null;
     const effArgs = event.args ?? event.input ?? this.pendingInputs.get(event.toolCallId) ?? (this.lastStartInput?.toolName === event.toolName ? this.lastStartInput.input : undefined);
-    this.pendingInputs.delete(event.toolCallId); this.lastStartInput = null;
+    const preShas = this.preToolShas.get(event.toolCallId);
+    this.pendingInputs.delete(event.toolCallId); this.preToolShas.delete(event.toolCallId); this.lastStartInput = null;
     const accessedAt = new Date().toISOString(), meta = extractToolOutcomeMeta(event.toolName, effArgs, event, accessedAt);
     const touchedPaths = extractObservedTouchedPaths(cwd, event.toolName, effArgs);
     const captureTree = (event.toolName === "bash" || event.toolName === "enhance_job") && !(event.isError ?? false) && !meta.isBackgroundLaunch && (meta.exitCode === undefined || meta.exitCode === 0);
     const curSnap = captureTree ? snapshotWorkspace(cwd) : null;
     const writtenDigests: Record<string, string | null> = {};
+    const readDigests = !(event.isError ?? false) ? captureReadToolDigests(cwd, event.toolName, touchedPaths, extractToolResultText(event.result, event.output), preShas, this.baseline) : {};
     if (!(event.isError ?? false) && (event.toolName === "write" || event.toolName === "edit" || event.toolName === "apply_patch")) {
       const snapNow = snapshotWorkspace(cwd);
       for (const rel of touchedPaths) writtenDigests[rel] = snapNow.get(rel)?.sha256 ?? null;
@@ -425,8 +420,8 @@ export class TurnTracker {
     } else if (curSnap) {
       const base = this.prevSnap ?? this.baseline;
       if (base && meta.command) {
-        for (const [rel, ent] of curSnap) if (base.get(rel)?.sha256 !== ent.sha256 && (meta.command.includes(rel) || meta.command.includes(path.basename(rel)))) writtenDigests[rel] = ent.sha256;
-        for (const rel of base.keys()) if (!curSnap.has(rel) && (meta.command.includes(rel) || meta.command.includes(path.basename(rel)))) writtenDigests[rel] = null;
+        for (const [rel, ent] of curSnap) if (base.get(rel)?.sha256 !== ent.sha256 && isExplicitBashWriteTarget(meta.command, rel)) writtenDigests[rel] = ent.sha256;
+        for (const rel of base.keys()) if (!curSnap.has(rel) && isExplicitBashWriteTarget(meta.command, rel)) writtenDigests[rel] = null;
       }
       this.prevSnap = curSnap;
     }
@@ -434,7 +429,7 @@ export class TurnTracker {
       toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError ?? false, touchedPaths, timestamp: accessedAt,
       summary: summarizeToolCall(event.toolName, effArgs), ...meta, ...(event.stageId ? { stageId: event.stageId } : {}),
       ...(curSnap ? { testedTreeFingerprint: computeSnapshotFingerprint(curSnap) } : {}),
-      ...(Object.keys(writtenDigests).length > 0 ? { writtenDigests } : {}),
+      ...(Object.keys(writtenDigests).length > 0 ? { writtenDigests } : {}), ...(Object.keys(readDigests).length > 0 ? { readDigests } : {}),
     };
     this.calls.push(call); return call;
   }

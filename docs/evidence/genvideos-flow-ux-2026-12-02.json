@@ -1,0 +1,205 @@
+{
+  "observedAt": "2026-12-02T21:00:56+08:00",
+  "source": "Local OMP 19.4.1 and omp-enhance working tree based on ce026235. Asia/Shanghai for display, Z values are UTC.",
+  "flows": [
+    {
+      "database": ".omp-enhance/state.sqlite",
+      "flowId": "flow-mx1nhgb7-njr0",
+      "status": "violation",
+      "updatedAt": "2026-11-29T10:02:58.634Z",
+      "hasOwner": false,
+      "stages": [
+        {
+          "role": "dev",
+          "model": "deepseek/deepseek-flash",
+          "state": "ready"
+        },
+        {
+          "role": "qa",
+          "model": "deepseek/deepseek-flash",
+          "state": "violation"
+        }
+      ]
+    },
+    {
+      "database": ".omp-enhance/state.sqlite",
+      "flowId": "flow-mx62res0-jxci",
+      "status": "interrupted",
+      "updatedAt": "2026-12-02T12:51:04.322Z",
+      "hasOwner": false,
+      "stages": [
+        {
+          "role": "dev",
+          "model": "openai-codex/gpt-6.2-astra",
+          "state": "aborted"
+        }
+      ]
+    },
+    {
+      "database": "productions/pal3-opening-v2/.omp-enhance/state.sqlite",
+      "flowId": "flow-mx1np8gk-b2sv",
+      "status": "completed",
+      "updatedAt": "2026-11-29T10:03:41.870Z",
+      "hasOwner": false,
+      "stages": [
+        {
+          "role": "dev",
+          "model": "deepseek/deepseek-flash",
+          "state": "ready"
+        }
+      ]
+    },
+    {
+      "database": "productions/pal3-opening-v2/jingtian-turn/.omp-enhance/state.sqlite",
+      "flowId": "flow-mx64bzk0-s85y",
+      "status": "interrupted",
+      "updatedAt": "2026-12-02T12:51:04.337Z",
+      "hasOwner": false,
+      "stages": [
+        {
+          "role": "dev",
+          "model": "openai-codex/gpt-6.2-astra",
+          "state": "aborted"
+        }
+      ]
+    }
+  ],
+  "projectOverrides": [],
+  "globalSettings": {
+    "defaultRole": "on"
+  },
+  "sample": {
+    "referenceSha256": "58eb2b9b259267767089b8cad246761a52946c1939703347edac09c4c0f6b54f",
+    "mp4Sha256": "9c8c0eadbc057e4f504a3cd620130353cf5864805055f4002540f55de7f41ebb",
+    "boardSha256": "a81824100d91be96280cbd339c80aef9e03d96946d8cb3c960b0a67ff023f050",
+    "frameIndices": [
+      0,
+      48,
+      95
+    ],
+    "ffprobe": {
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+        {
+          "index": 0,
+          "codec_name": "h264",
+          "width": 720,
+          "height": 864,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "24/1",
+          "nb_frames": "96"
+        }
+      ],
+      "format": {
+        "duration": "4.000000"
+      }
+    },
+    "comparisonExists": false
+  },
+  "coldStart": {
+    "hostVersion": "19.4.1",
+    "linkedPlugin": "omp-enhance@0.1.0",
+    "globalSettingsAfterUI": {
+      "flowRoutingMode": "ask"
+    },
+    "projectRoleFile": true,
+    "sumAttempt": "No model selected; isolated account without provider"
+  },
+  "controlled": {
+    "commandClassificationsAndFocus": {
+      "classifications": {
+        "/flow": "pending",
+        "/flow status": "pending",
+        "进度怎么样": "query",
+        "先暂停": "pause",
+        "保留原单，另做一项": "separate_order"
+      },
+      "selectedInitially": "│  [1/2 ○ current] ▸[2/2 ● elsewhere]  /example/elsewhere                                                              │",
+      "selectedForCancel": [
+        "elsewhere"
+      ],
+      "confirmations": [],
+      "showsGoalInNoEventsPanel": false
+    },
+    "windows": {
+      "56": [
+        "╭─ ⇄ Flow 跨项目只读监控窗 · 待命 [○ 空闲]            ─╮",
+        "│   (暂无后台专员记录；敲 /… │ 目录: /private/tmp/enh… │",
+        "╰─ Tab/[ ]/←→ 切项目 · ↑↓ 选阶段 · PgUp/PgDn 滚详情 … ─╯"
+      ],
+      "64": [
+        "╭─ ⇄ Flow 跨项目只读监控窗 · 待命 [○ 空闲]                    ─╮",
+        "│   (暂无后台专员记录；敲 /coor… │ 目录: /private/tmp/enhance… │",
+        "╰─ Tab/[ ]/←→ 切项目 · ↑↓ 选阶段 · PgUp/PgDn 滚详情 · Ctrl+X… ─╯"
+      ],
+      "80": [
+        "╭─ ⇄ Flow 跨项目只读监控窗 · 待命 [○ 空闲]                                    ─╮",
+        "│   (暂无后台专员记录；敲 /coord 用自然… │ 目录: /private/tmp/enhance-setting… │",
+        "╰─ Tab/[ ]/←→ 切项目 · ↑↓ 选阶段 · PgUp/PgDn 滚详情 · Ctrl+X 中止 · Esc/q 关… ─╯"
+      ],
+      "96": [
+        "╭─ ⇄ Flow 跨项目只读监控窗 · 待命 [○ 空闲]                                                    ─╮",
+        "│   (暂无后台专员记录；敲 /coord 用自然语言派单) │ 目录: [temp]… │",
+        "╰─ Tab/[ ]/←→ 切项目 · ↑↓ 选阶段 · PgUp/PgDn 滚详情 · Ctrl+X 中止 · Esc/q 关闭                ─╯"
+      ]
+    },
+    "monitorClosesOnTypedCommand": false,
+    "monitorClosesOnQ": true,
+    "observingWindowAfterCancel": "running",
+    "ownerSettled": "completed",
+    "toolsAroundPermissionPreset": {
+      "before": {
+        "readOnly": false,
+        "tools": [
+          "read",
+          "grep",
+          "glob",
+          "edit",
+          "write",
+          "bash",
+          "task",
+          "wait",
+          "enhance_handoff",
+          "enhance_mandate",
+          "enhance_job"
+        ]
+      },
+      "readonly": {
+        "label": "权限边界预设: 纯只读 (readonly)",
+        "readOnly": true,
+        "tools": [
+          "read",
+          "grep",
+          "glob",
+          "task",
+          "wait",
+          "enhance_handoff",
+          "enhance_mandate"
+        ]
+      },
+      "writable": {
+        "label": "权限边界预设: 可读写 (writable)",
+        "readOnly": false,
+        "tools": [
+          "read",
+          "grep",
+          "glob",
+          "task",
+          "wait",
+          "enhance_handoff",
+          "enhance_mandate"
+        ]
+      }
+    }
+  },
+  "targetedTests": {
+    "paths": [
+      "test/unit/phase7-resilience.test.ts",
+      "test/unit/phase24-settings-hotreload.test.ts"
+    ],
+    "pass": 17,
+    "fail": 0,
+    "assertions": 207
+  }
+}

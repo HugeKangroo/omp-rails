@@ -1,0 +1,129 @@
+{
+  "plans": [
+    {
+      "role": "worker",
+      "declaredPhases": 0,
+      "nodes": [
+        {
+          "id": "worker",
+          "kind": "role",
+          "dependsOn": [],
+          "parentGroup": null,
+          "sessionGroup": null,
+          "sessionMode": "reuse"
+        }
+      ]
+    },
+    {
+      "role": "optimizer",
+      "declaredPhases": 4,
+      "nodes": [
+        {
+          "id": "optimizer__baseline",
+          "kind": "role",
+          "dependsOn": [],
+          "parentGroup": "optimizer",
+          "sessionGroup": "optimizer",
+          "sessionMode": "reuse"
+        },
+        {
+          "id": "optimizer__lock_scorer",
+          "kind": "role",
+          "dependsOn": [
+            "optimizer__baseline"
+          ],
+          "parentGroup": "optimizer",
+          "sessionGroup": "optimizer",
+          "sessionMode": "reuse"
+        },
+        {
+          "id": "optimizer__iterate",
+          "kind": "role",
+          "dependsOn": [
+            "optimizer__lock_scorer"
+          ],
+          "parentGroup": "optimizer",
+          "sessionGroup": "optimizer",
+          "sessionMode": "reuse"
+        },
+        {
+          "id": "optimizer__verify",
+          "kind": "role",
+          "dependsOn": [
+            "optimizer__iterate"
+          ],
+          "parentGroup": "optimizer",
+          "sessionGroup": "optimizer",
+          "sessionMode": "reuse"
+        }
+      ]
+    },
+    {
+      "role": "algo",
+      "declaredPhases": 5,
+      "nodes": [
+        {
+          "id": "algo__audit",
+          "kind": "role",
+          "dependsOn": [],
+          "parentGroup": "algo",
+          "sessionGroup": "algo",
+          "sessionMode": "reuse"
+        },
+        {
+          "id": "algo__align_metric",
+          "kind": "human",
+          "dependsOn": [
+            "algo__audit"
+          ],
+          "parentGroup": "algo",
+          "sessionGroup": null,
+          "sessionMode": null
+        },
+        {
+          "id": "algo__baseline",
+          "kind": "role",
+          "dependsOn": [
+            "algo__align_metric"
+          ],
+          "parentGroup": "algo",
+          "sessionGroup": "algo",
+          "sessionMode": "reuse"
+        },
+        {
+          "id": "algo__iterate",
+          "kind": "role",
+          "dependsOn": [
+            "algo__baseline"
+          ],
+          "parentGroup": "algo",
+          "sessionGroup": "algo",
+          "sessionMode": "reuse"
+        },
+        {
+          "id": "algo__deliver",
+          "kind": "role",
+          "dependsOn": [
+            "algo__iterate"
+          ],
+          "parentGroup": "algo",
+          "sessionGroup": "algo",
+          "sessionMode": "reuse"
+        }
+      ]
+    }
+  ],
+  "delegationPolicyFromWorker": {
+    "worker": {
+      "allowed": false,
+      "reason": "Role \"worker\" cannot delegate to itself."
+    },
+    "verifier": {
+      "allowed": true
+    }
+  },
+  "twoReadOnlyWorkerNodes": {
+    "valid": true,
+    "issues": []
+  }
+}

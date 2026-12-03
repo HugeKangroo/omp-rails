@@ -498,25 +498,38 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(coordSys).toContain(startA.flowId);
     expect(coordSys).toContain(startB.flowId);
 
-    // 2) Open read-only /flow monitor: switch between Project A and Project B with Tab, inspect traces, cancel Project A with Ctrl+X, close with q!
+    // 2) Open task-first /flow monitor: defaults to current project (cwdA), Tab toggles to All Projects, Enter drills into detail, top-level Ctrl+X is safely blocked, detail Ctrl+X + y confirms cancel!
     const overlayPromise = commands.get("flow")!.handler("", ctx);
     await Bun.sleep(5);
     expect(capturedComp).not.toBeNull();
     const frameA: string[] = capturedComp.render(96);
     for (const line of frameA) expect(Bun.stringWidth(line)).toBe(96);
-    expect(frameA.join("\n")).toContain("只读监控窗");
+    expect(frameA.join("\n")).toContain("Flow 任务面板");
+    expect(frameA.join("\n")).toContain(`当前项目 (${path.basename(cwdA)})`);
+    expect(frameA.join("\n")).toContain("Build Service A");
     expect(frameA.join("\n")).not.toContain("💬");
-    expect(frameA.join("\n")).toContain(path.basename(cwdA));
 
+    // Top-level Ctrl+X does NOT cancel without drilling into detail + confirming!
+    capturedComp.handleInput("\x1b[120;5u");
+    expect(abortedA).toBe(false);
+    expect(capturedComp.render(96).join("\n")).toContain("先按 Enter 进入任务详情");
+
+    // Tab switches to All Projects; down selects Project B; Enter drills into Project B detail!
     capturedComp.handleInput("\t");
+    capturedComp.handleInput("\x1b[B");
+    capturedComp.handleInput("\r");
     const frameB = capturedComp.render(104).join("\n");
     expect(frameB).toContain("? 待你确认");
-    expect(frameB).toContain("待用户确认问题 (1):");
     expect(frameB).toContain("Use SQLite or Postgres for Project B?");
 
-    // Switch back to Project A with `[` and emergency-stop it with Ctrl+X!
-    capturedComp.handleInput("[");
+    // Esc returns to list; Up selects Project A; Enter drills into Project A detail; Ctrl+X prompts confirm; y cancels!
+    capturedComp.handleInput("\x1b");
+    capturedComp.handleInput("\x1b[A");
+    capturedComp.handleInput("\r");
     capturedComp.handleInput("\x1b[120;5u");
+    expect(abortedA).toBe(false);
+    expect(capturedComp.render(96).join("\n")).toContain("确认安全中止");
+    capturedComp.handleInput("y");
     await Bun.sleep(15);
     expect(abortedA).toBe(true);
     expect(capturedComp.render(96).join("\n")).toContain("⏹ 已取消");
@@ -573,12 +586,13 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     }
     expect(flowStatusIcon("idle")).toBe("○");
 
-    // Verify openFlowRoomOverlay defaults initial projectIdx to first active/non-idle project and renders `!` on failed/blocked!
+    // Verify openFlowRoomOverlay defaults to CURRENT project even when idle (never steals focus!), and Tab reveals other projects!
     const idleRoom = new FlowRoomManager(undefined, undefined, cwdHub);
     const failedRoom = new FlowRoomManager(undefined, undefined, cwdOne);
     failedRoom.beginFlow({ goal: "Broken deploy", roleChain: ["dev"] });
     failedRoom.failFlow(new Error("boom"));
-    let overlayFrame = "";
+    let currentFrame = "";
+    let allProjectsFrame = "";
     await openFlowRoomOverlay({
       ctx: {
         cwd: cwdHub, hasUI: true,
@@ -586,7 +600,9 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
           async custom(factory: any) {
             await new Promise<void>((resolve) => {
               const comp = factory({ requestRender() {} }, {}, null, () => resolve());
-              overlayFrame = comp.render(92).join("\n");
+              currentFrame = comp.render(92).join("\n");
+              comp.handleInput("\t");
+              allProjectsFrame = comp.render(92).join("\n");
               comp.handleInput("q");
             });
           },
@@ -597,9 +613,13 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
         { cwd: cwdOne, room: failedRoom },
       ],
     });
-    // Selected tab defaults to index 1 (failedRoom, non-idle) with `!` error icon instead of idle index 0!
-    expect(overlayFrame).toContain(`▸[2/2 ! ${path.basename(cwdOne)}]`);
-    expect(overlayFrame).toContain("Broken deploy");
+    // Defaults to current project (idle) with hint to press Tab for All Projects, instead of stealing focus!
+    expect(currentFrame).toContain(`当前项目 (${path.basename(cwdHub)})`);
+    expect(currentFrame).toContain("当前项目暂无协作任务");
+    expect(currentFrame).toContain("＋ 给一个新目标");
+    expect(allProjectsFrame).toContain("所有项目 (2)");
+    expect(allProjectsFrame).toContain("Broken deploy");
+    expect(allProjectsFrame).toContain("[异常]");
 
     // Verify renderMultiProjectWidgetLines caps at 4 active projects cleanly
     const fiveRooms = [0, 1, 2, 3, 4].map((i) => {

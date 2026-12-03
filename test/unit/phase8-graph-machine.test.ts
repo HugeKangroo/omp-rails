@@ -249,6 +249,7 @@ describe("Phase 1: flow/machine pure HFSM transitions", () => {
     const roles = makeRolesMap();
     const spec = compileExperimentLoop({
       goal: "Optimize accuracy",
+      workerRole: "algo",
       workerBrief: "Run baseline + candidate",
       scorerCommand: "bun run score",
       maxRounds: 1,

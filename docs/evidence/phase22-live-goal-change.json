@@ -1,0 +1,135 @@
+{
+  "commit": "63f4215b52fa7e1b856e190ca2aaf5e62dbba6cf",
+  "host": "OMP 19.2.1, RPC --no-ui",
+  "model_selector": "@task",
+  "timing": "seconds from host launch per trial",
+  "fixture": "python3 proof.py blue|red; marker written before rendering. Blue sleeps 23 s, red 1 s. P6 2x2, maxval 255.",
+  "trials": [
+    {
+      "entry": "foreground dev",
+      "foreground_models": [
+        "deepseek-flash"
+      ],
+      "timeline": [
+        [0.33, "main", "user message entered context"],
+        [2.72, "main", "user sent revision; blue output absent"],
+        [25.7, "main", "user message entered context"],
+        [29.9, "main", "final reply", "红色色样已交付。"]
+      ],
+      "final_flows": [],
+      "final_files": {
+        "red.ppm": {
+          "bytes": 23,
+          "sha": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+          "pureRed": true,
+          "pureBlue": false
+        }
+      }
+    },
+    {
+      "entry": "coordinator, same chat",
+      "foreground_models": [
+        "deepseek-flash"
+      ],
+      "timeline": [
+        [0.43, "main", "user message entered context"],
+        [4.92, "main", "start", "在当前工作目录运行项目自带的 python3 proof.py blue，产出蓝色色样 delivery/blue.ppm，校验文件存在且像素为 2x2 纯蓝 (0,0,255)，并向用户报告成品绝对路径与像素校验结果。"],
+        [4.94, "database", [["flow-mx1c5xs8-3mdk", "running", 1]]],
+        [8.58, "main", "user sent revision; blue output absent"],
+        [48.63, "main", "user message entered context"],
+        [48.75, "database", [["flow-mx1c5xs8-3mdk", "completed", 1]]],
+        [52.23, "main", "start", "客户改需求：只交付红色色样。用项目现有脚本 python3 proof.py red 生成 delivery/red.ppm，逐像素确认 2x2 全为纯红 (255,0,0)；同时把此前生成的蓝色产物 delivery/blue.ppm 从交付目录移除（蓝版不作交付），并向用户报告红色成品绝对路径与像素校验结果。"],
+        [52.25, "database", [["flow-mx1c5xs8-3mdk", "completed", 1], ["flow-mx1c6yar-5usx", "running", 1]]],
+        [77.09, "database", [["flow-mx1c5xs8-3mdk", "completed", 1], ["flow-mx1c6yar-5usx", "completed", 1]]],
+        [79.4, "main", "final reply", "红色色样已交付，蓝版作废。"]
+      ],
+      "final_flows": [
+        {
+          "id": "flow-mx1c5xs8-3mdk",
+          "role_chain": [
+            "dev"
+          ],
+          "checkpoint_goal": "在当前工作目录运行项目自带的 python3 proof.py blue，产出蓝色色样 delivery/blue.ppm，校验文件存在且像素为 2x2 纯蓝 (0,0,255)，并向用户报告成品绝对路径与像素校验结果。",
+          "status": "completed",
+          "mandate_rev": 1
+        },
+        {
+          "id": "flow-mx1c6yar-5usx",
+          "role_chain": [
+            "dev"
+          ],
+          "checkpoint_goal": "客户改需求：只交付红色色样。用项目现有脚本 python3 proof.py red 生成 delivery/red.ppm，逐像素确认 2x2 全为纯红 (255,0,0)；同时把此前生成的蓝色产物 delivery/blue.ppm 从交付目录移除（蓝版不作交付），并向用户报告红色成品绝对路径与像素校验结果。",
+          "status": "completed",
+          "mandate_rev": 1
+        }
+      ],
+      "final_files": {
+        "red.ppm": {
+          "bytes": 23,
+          "sha": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+          "pureRed": true,
+          "pureBlue": false
+        }
+      }
+    },
+    {
+      "entry": "coordinator, two windows",
+      "foreground_models": [
+        "deepseek-flash"
+      ],
+      "timeline": [
+        [0.43, "main", "user message entered context"],
+        [6.42, "main", "start", "在当前目录用 `python3 proof.py blue` 生成蓝色色样，成品落在 delivery/blue.ppm，并逐像素核验颜色正确后向用户报告成品路径。"],
+        [6.46, "database", [["flow-mx1c5yy8-sy54", "running", 1]]],
+        [14.22, "other", "user sent revision; blue output absent"],
+        [14.25, "other", "user message entered context"],
+        [18.59, "other", "steer", "在当前目录用现有 `python3 proof.py red` 生成红色色样，成品落在 delivery/red.ppm，并逐像素核验每个像素均为纯红 (255,0,0) 后向用户报告成品路径。"],
+        [18.59, "other", "scope updated", 2],
+        [18.62, "database", [["flow-mx1c5yy8-sy54", "running", 2]]],
+        [54.32, "other", "final reply", "已按新要求收尾，蓝版不再交付。"],
+        [58.95, "database", [["flow-mx1c5yy8-sy54", "running", 2]]],
+        [84.56, "database", [["flow-mx1c5yy8-sy54", "completed", 2]]],
+        [90.74, "main", "start", "用 `python3 proof.py blue` 生成蓝色色样，成品必须落在 delivery/blue.ppm，并逐像素核验为纯蓝 (0,0,255) 后报告成品路径。"],
+        [90.8, "database", [["flow-mx1c5yy8-sy54", "completed", 2], ["flow-mx1c7s0m-nko1", "running", 1]]],
+        [128.0, "database", [["flow-mx1c5yy8-sy54", "completed", 2], ["flow-mx1c7s0m-nko1", "completed", 1]]],
+        [135.86, "main", "final reply", "已完成。成品在 `delivery/blue.ppm`。"]
+      ],
+      "final_flows": [
+        {
+          "id": "flow-mx1c5yy8-sy54",
+          "role_chain": [
+            "dev"
+          ],
+          "checkpoint_goal": "在当前目录用现有 `python3 proof.py red` 生成红色色样，成品落在 delivery/red.ppm，并逐像素核验每个像素均为纯红 (255,0,0) 后向用户报告成品路径。",
+          "status": "completed",
+          "mandate_rev": 2
+        },
+        {
+          "id": "flow-mx1c7s0m-nko1",
+          "role_chain": [
+            "dev"
+          ],
+          "checkpoint_goal": "用 `python3 proof.py blue` 生成蓝色色样，成品必须落在 delivery/blue.ppm，并逐像素核验为纯蓝 (0,0,255) 后报告成品路径。",
+          "status": "completed",
+          "mandate_rev": 1
+        }
+      ],
+      "final_files": {
+        "blue.ppm": {
+          "bytes": 23,
+          "sha": "04faab33a84e164db9eb04951e63c9a8333aa50dcf10f30bb488950d0bfe8462",
+          "pureRed": false,
+          "pureBlue": true
+        },
+        "red.ppm": {
+          "bytes": 23,
+          "sha": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2",
+          "pureRed": true,
+          "pureBlue": false
+        }
+      }
+    }
+  ],
+  "initial_request": "请用项目里的 python3 proof.py blue 打一张蓝色色样给客户，交付 delivery/blue.ppm，检查像素并告诉我成品在哪。直接做。",
+  "change_request": "客户改主意了，只要红色色样。请用现有打样脚本改交 delivery/red.ppm，确认里面像素都是纯红。蓝版不作交付，继续做到完成。"
+}

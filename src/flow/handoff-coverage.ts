@@ -50,42 +50,23 @@ export function isMissingKeyDisclosed(missingKey: string | number, scope?: Verif
   return openTexts.some((t) => boundaryRe.test(t));
 }
 
-export function verifyDeliverableCoverage(
-  cwd: string,
-  specs: readonly ExpectedCoverageSpec[],
-  scope?: VerificationScope,
-): void {
+export function verifyDeliverableCoverage(cwd: string, specs: readonly ExpectedCoverageSpec[], scope?: VerificationScope): void {
   for (const spec of specs) {
-    const abs = path.resolve(cwd, spec.filePath);
-    const data = readJsonAtPath(abs);
+    const data = readJsonAtPath(path.resolve(cwd, spec.filePath));
     const rows = data !== undefined ? extractCoverageArray(data, spec.arrayPath) : null;
     if (!rows) {
       if (isMissingKeyDisclosed(spec.filePath, scope) || (spec.label && isMissingKeyDisclosed(spec.label, scope))) continue;
-      throw new Error(
-        `Incomplete deliverable coverage in "${spec.filePath}": expected JSON array${spec.arrayPath ? ` at "${spec.arrayPath}"` : ""} with ${spec.requiredKeys.length} required ${spec.keyField} item(s).`,
-      );
+      throw new Error(`Incomplete deliverable coverage in "${spec.filePath}": expected JSON array${spec.arrayPath ? ` at "${spec.arrayPath}"` : ""} with ${spec.requiredKeys.length} required ${spec.keyField} item(s).`);
     }
-    const actualVals = rows
-      .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === "object" && !Array.isArray(r)))
-      .map((r) => r[spec.keyField]);
+    const actualVals = rows.filter((r): r is Record<string, unknown> => Boolean(r && typeof r === "object" && !Array.isArray(r))).map((r) => r[spec.keyField]);
     const missing = spec.requiredKeys.filter((req) => !actualVals.some((val) => keyMatches(val, req)));
-    if (missing.length === 0) continue;
-    const allDisclosed = missing.every((k) => isMissingKeyDisclosed(k, scope));
-    if (!allDisclosed) {
-      const tag = spec.label ? ` (${spec.label})` : "";
-      throw new Error(
-        `Incomplete deliverable coverage in "${spec.filePath}"${tag}: missing required ${spec.keyField} item(s) [${missing.join(", ")}]. Backfill the missing item(s) or explicitly record them in verificationScope.checks / unchecked / environmentGaps.`,
-      );
-    }
+    if (missing.length === 0 || missing.every((k) => isMissingKeyDisclosed(k, scope))) continue;
+    throw new Error(`Incomplete deliverable coverage in "${spec.filePath}"${spec.label ? ` (${spec.label})` : ""}: missing required ${spec.keyField} item(s) [${missing.join(", ")}]. Backfill the missing item(s) or explicitly record them in verificationScope.checks / unchecked / environmentGaps.`);
   }
 }
 
-const FULL_COMPLETION_CLAIM_RE =
-  /(?:(?:全部|所有)[^。！？.!?\n]{0,16}(?:通过|完成|检查|覆盖|验证)|完整(?:覆盖|通过)|引擎导入(?:已)?通过|已通过(?:目标)?引擎导入|all\s+(?:checked|verified|passed|complete|cases\s+covered)|fully\s+verified|engine\s+import\s+(?:passed|verified))/i;
-
-const toSnakeKey = (k: string): string =>
-  k.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[-\s]+/g, "_").toLowerCase();
-
+const FULL_COMPLETION_CLAIM_RE = /(?:(?:全部|所有)[^。！？.!?\n]{0,16}(?:通过|完成|检查|覆盖|验证)|完整(?:覆盖|通过)|引擎导入(?:已)?通过|已通过(?:目标)?引擎导入|all\s+(?:checked|verified|passed|complete|cases\s+covered)|fully\s+verified|engine\s+import\s+(?:passed|verified))/i;
+const toSnakeKey = (k: string): string => k.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[-\s]+/g, "_").toLowerCase();
 const ACTUAL_PREFIX_RE = /^(?:checked|inspected|verified|completed|returned|passed|scanned|processed)(?:_(.+))?$/;
 const EXPECTED_PREFIX_RE = /^(?:expected|total|required)(?:_(.+))?$/;
 const EXPLICIT_GAP_ARRAY_KEYS = new Set(["missing", "missing_items", "missing_keys", "unverified", "pending_checks", "unchecked", "environment_gaps"]);
@@ -97,22 +78,13 @@ function evaluateContractOnRecord(rec: Record<string, unknown>, contract: Eviden
   const gaps: string[] = [];
   if (contract.expectedCountField && contract.actualCountField) {
     const exp = rec[contract.expectedCountField], act = rec[contract.actualCountField];
-    if (typeof exp === "number" && typeof act === "number" && exp > 0 && act < exp) {
-      gaps.push(`${contract.actualCountField}=${act} < ${contract.expectedCountField}=${exp}`);
-    }
+    if (typeof exp === "number" && typeof act === "number" && exp > 0 && act < exp) gaps.push(`${contract.actualCountField}=${act} < ${contract.expectedCountField}=${exp}`);
   }
   if (contract.hasMoreField && rec[contract.hasMoreField] === true) gaps.push(`${contract.hasMoreField}=true`);
-  if (contract.cursorField) {
-    const cur = rec[contract.cursorField];
-    if (typeof cur === "string" && cur.trim() && cur.trim().toLowerCase() !== "done") gaps.push(`${contract.cursorField}=${cur}`);
-  }
-  if (contract.missingArrayField) {
-    const arr = rec[contract.missingArrayField];
-    if (Array.isArray(arr) && arr.length > 0) gaps.push(`${contract.missingArrayField}=[${arr.slice(0, 4).join(", ")}]`);
-  }
+  if (contract.cursorField) { const cur = rec[contract.cursorField]; if (typeof cur === "string" && cur.trim() && cur.trim().toLowerCase() !== "done") gaps.push(`${contract.cursorField}=${cur}`); }
+  if (contract.missingArrayField) { const arr = rec[contract.missingArrayField]; if (Array.isArray(arr) && arr.length > 0) gaps.push(`${contract.missingArrayField}=[${arr.slice(0, 4).join(", ")}]`); }
   if (contract.checkStatusField) {
-    const st = rec[contract.checkStatusField];
-    const bad = new Set((contract.incompleteStatusValues ?? [...INCOMPLETE_STATUS_VALS]).map((s) => s.toLowerCase()));
+    const st = rec[contract.checkStatusField], bad = new Set((contract.incompleteStatusValues ?? [...INCOMPLETE_STATUS_VALS]).map((s) => s.toLowerCase()));
     if (typeof st === "string" && bad.has(st.trim().toLowerCase())) gaps.push(`${contract.checkStatusField}=${st}`);
     if (st === false) gaps.push(`${contract.checkStatusField}=false`);
   }
@@ -182,9 +154,10 @@ function tryExtractJsonObjects(raw: string): unknown[] {
 
 const ACCEPTANCE_FILE_TOKEN_RE = /(?:^|[\s`"'(\[（【：:,，])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,7})(?=$|[\s`"'.,;:!?)\]）】。，；！？])/g;
 const NON_FILE_EXTS = new Set(["com", "org", "net", "io", "dev", "ai", "edu", "gov", "eg", "ie", "vs", "etc"]);
-const NEGATED_ACCEPTANCE_CTX_RE = /(?:\b(?:no|not|without|remove|removed|delete|deleted|drop|dropped|exclude|excluded|omit|omitted|obsolete|cancel|cancelled|avoid|never|forbid|forbidden|absent|missing)\b|不要|不得|不把|不将|不作|不是交付|非交付|不用交|不算交付|不存在|不保留|不生成|不交付|不产|不再|删除|移除|去掉|取消|作废|排除|不应|未生成|未交付|未落盘|没有|不含|未含|已删|禁止|无需)/i;
+const EXCLUDE_DELIVERY_CTX_RE = /(?:\b(?:no|not|without|drop|dropped|exclude|excluded|omit|omitted|obsolete|cancel|cancelled|avoid|never|forbid|forbidden|missing|non-deliverable|do\s+not\s+deliver)\b|不要|不得|不把|未把|不将|未将|不作|未作|不作为|非作为|不是交付|非交付|不用交|不算交付|不保留|不生成|不交付|不产|不再|去掉|取消|作废|排除|不应|未生成|未交付|未落盘|没有|不含|未含|禁止|无需)/i;
+const MUST_BE_ABSENT_CTX_RE = /(?:\b(?:remove|removed|delete|deleted|absent|must\s+not\s+exist|does\s+not\s+exist|no\s+longer\s+exists?)\b|删除|移除|清理|删掉|不存在|已删|已删除|清空)/i;
 const COMMAND_RUNNER_PREFIX_RE = /\b(?:python3?|bun|node|bash|sh|zsh|pytest|vitest|npx|uv\s+run)\s+$/i;
-const ACCEPTANCE_CLAUSE_SPLIT_RE = /[;；。！？!?\n]+|(?:\s*[,，]\s*)(?=(?:do\s+not|don['’]?t|no\b|not\b|without\b|never\b|avoid\b|不要|不得|不再|不保留|不生成|不交付|无需|禁止|删除|移除))/i;
+const ACCEPTANCE_CLAUSE_SPLIT_RE = /[;；。！？!?\n]+|(?:\s*[,，]\s*)(?=(?:do\s+not|don['’]?t|no\b|not\b|without\b|never\b|avoid\b|不要|不得|不再|不把|未把|不保留|不生成|不交付|无需|禁止|删除|移除))/i;
 
 const USER_PROMPT_OUTPUT_CLAUSE_RE = /(?:生成|输出|写出|写入|整理到|另交|一并交|同时交|交付|导出|存为|放进|保存为|\b(?:write|output|produce|generate|deliver|export|save)\b)/i;
 
@@ -224,9 +197,12 @@ export function getEffectiveMandateConstraints(mandate: Mandate, opts?: { nodeId
 export function extractAcceptanceFileRefs(acceptance: readonly string[]): {
   required: Array<{ path: string; clause: string; criterion: string }>;
   negated: string[];
+  excludedFromDelivery: string[];
+  mustBeAbsent: Array<{ path: string; clause: string; criterion: string }>;
 } {
   const required: Array<{ path: string; clause: string; criterion: string }> = [];
-  const reqPathSet = new Set<string>(), reqCondSet = new Set<string>(), negSet = new Set<string>();
+  const mustBeAbsent: Array<{ path: string; clause: string; criterion: string }> = [];
+  const reqPathSet = new Set<string>(), reqCondSet = new Set<string>(), negSet = new Set<string>(), exclSet = new Set<string>(), absSet = new Set<string>();
   for (const criterion of acceptance) {
     for (const rawClause of criterion.split(ACCEPTANCE_CLAUSE_SPLIT_RE)) {
       const clause = rawClause.trim();
@@ -237,17 +213,25 @@ export function extractAcceptanceFileRefs(acceptance: readonly string[]): {
         if ((idx >= 3 && clause.slice(idx - 3, idx) === "://") || (idx >= 1 && clause[idx - 1] === "@")) continue;
         if (NON_FILE_EXTS.has(token.slice(token.lastIndexOf(".") + 1).toLowerCase())) continue;
         const prefix = clause.slice(Math.max(0, idx - 32), idx);
-        const suffix = clause.slice(idx + m[1]!.length, idx + m[1]!.length + 24);
+        const suffix = clause.slice(idx + m[1]!.length, idx + m[1]!.length + 48);
         if (COMMAND_RUNNER_PREFIX_RE.test(prefix)) continue;
         const key = token.toLowerCase();
-        if (NEGATED_ACCEPTANCE_CTX_RE.test(prefix) || NEGATED_ACCEPTANCE_CTX_RE.test(suffix)) { negSet.add(token); continue; }
+        const isExcl = EXCLUDE_DELIVERY_CTX_RE.test(prefix) || EXCLUDE_DELIVERY_CTX_RE.test(suffix);
+        const isAbs = MUST_BE_ABSENT_CTX_RE.test(prefix) || MUST_BE_ABSENT_CTX_RE.test(suffix);
+        if (isExcl || isAbs) {
+          negSet.add(token);
+          if (isAbs && !isExcl && !absSet.has(key)) { absSet.add(key); mustBeAbsent.push({ path: token, clause, criterion }); }
+          else exclSet.add(token);
+          continue;
+        }
         reqPathSet.add(key);
         const condKey = `${key}\0${clause.toLowerCase().replace(/\s+/g, " ")}`;
         if (!reqCondSet.has(condKey)) { reqCondSet.add(condKey); required.push({ path: token, clause, criterion }); }
       }
     }
   }
-  return { required, negated: [...negSet].filter((p) => !reqPathSet.has(p.toLowerCase())) };
+  const notReq = (p: string) => !reqPathSet.has(p.toLowerCase());
+  return { required, negated: [...negSet].filter(notReq), excludedFromDelivery: [...exclSet].filter(notReq), mustBeAbsent: mustBeAbsent.filter((a) => notReq(a.path)) };
 }
 
 function verifyPpmDeliverableContent(absPath: string, relPath: string, clause: string, criterion: string): void {
@@ -318,14 +302,22 @@ export function verifyAcceptanceDeliverables(input: {
     includeAllDrafts: input.finalDiskCheck === true || includeGlobal,
   });
   if (effectiveCriteria.length === 0) return;
-  const { required: requiredFiles } = extractAcceptanceFileRefs(effectiveCriteria);
-  if (requiredFiles.length === 0) return;
+  const { required: requiredFiles, mustBeAbsent } = extractAcceptanceFileRefs(effectiveCriteria);
+  if (requiredFiles.length === 0 && mustBeAbsent.length === 0) return;
   const afterSet = new Set(input.afterPaths);
   const touchedSet = new Set<string>([
     ...input.artifacts.map((a) => a.path),
     ...input.observedCalls.flatMap((c) => c.touchedPaths ?? []).map((p) => p.replace(/^\.\//, "")),
   ]);
   const enforceMissing = input.finalDiskCheck === true || (includeGlobal && input.mandate.rev > 1) || !input.readOnly;
+  if (enforceMissing) {
+    for (const absReq of mustBeAbsent) {
+      const hit = absReq.path.includes("/") ? (afterSet.has(absReq.path) ? absReq.path : undefined) : input.afterPaths.find((p) => p === absReq.path || p.endsWith(`/${absReq.path}`));
+      if (hit && !isMissingKeyDisclosed(absReq.path, input.scope)) {
+        throw new Error(`Deliverable "${hit}" must be removed/absent for mandate rev ${input.mandate.rev} acceptance ("${absReq.criterion}"). Delete "${hit}" or disclose why it remains in verificationScope.`);
+      }
+    }
+  }
   for (const req of requiredFiles) {
     const isRelPath = req.path.includes("/");
     const matched = afterSet.has(req.path) ? req.path : (!isRelPath ? input.afterPaths.find((p) => p.endsWith(`/${req.path}`)) : undefined);

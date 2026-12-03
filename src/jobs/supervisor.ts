@@ -128,28 +128,16 @@ function formatJobDeltaSummary(deltaBytes: number, rawTail: string): string {
 
 export async function watchBackgroundJob(input: WatchBackgroundJobInput): Promise<WatchBackgroundJobResult> {
   throwIfAborted(input.signal, "Supervisor watch aborted.");
-  const initialDelayMs = input.initialDelayMs ?? 30_000, minIntervalMs = input.minIntervalMs ?? MIN_MS;
-  const maxIntervalMs = input.maxIntervalMs ?? MAX_MS, pollSliceMs = Math.max(5, input.pollSliceMs ?? 200);
-  const shouldInspect = input.supervisorEnabled !== false && Boolean(input.inspector && input.supervisorRole);
-
+  const initialDelayMs = input.initialDelayMs ?? 30_000, minIntervalMs = input.minIntervalMs ?? MIN_MS, maxIntervalMs = input.maxIntervalMs ?? MAX_MS;
+  const pollSliceMs = Math.max(5, input.pollSliceMs ?? 200), shouldInspect = input.supervisorEnabled !== false && Boolean(input.inspector && input.supervisorRole);
   const initialJob = requireJob(input.store, input.jobId);
-  if (initialJob.status !== "running") {
-    return { status: initialJob.status, job: initialJob, checks: 0, decisions: [], logTail: readJobLogTail(initialJob) };
-  }
-
-  const parsedStart = Date.parse(initialJob.startedAt), startedMs = Number.isFinite(parsedStart) ? parsedStart : Date.now();
-  const initialStat = readLogStat(initialJob.logPath);
+  if (initialJob.status !== "running") return { status: initialJob.status, job: initialJob, checks: 0, decisions: [], logTail: readJobLogTail(initialJob) };
+  const parsedStart = Date.parse(initialJob.startedAt), startedMs = Number.isFinite(parsedStart) ? parsedStart : Date.now(), initialStat = readLogStat(initialJob.logPath);
   let lastSize = initialStat?.size ?? 0, observedSize = lastSize;
-  let lastOutputMs = initialStat && initialStat.size > 0 && Number.isFinite(initialStat.mtimeMs)
-    ? Math.max(startedMs, initialStat.mtimeMs) : startedMs;
-
-  const goal = input.goal ?? initialJob.command;
-  const decisions: SupervisorDecision[] = [], priorDecisions: SupervisorPriorDecision[] = [];
+  let lastOutputMs = initialStat && initialStat.size > 0 && Number.isFinite(initialStat.mtimeMs) ? Math.max(startedMs, initialStat.mtimeMs) : startedMs;
+  const goal = input.goal ?? initialJob.command, decisions: SupervisorDecision[] = [], priorDecisions: SupervisorPriorDecision[] = [];
   let checks = 0, consecutiveErrors = 0, nextWaitMs = Math.max(0, initialDelayMs);
-  const finishJob = (job: BackgroundJob, status: Exclude<JobStatus, "running">): WatchBackgroundJobResult => ({
-    status, job, checks, decisions, logTail: readJobLogTail(job),
-  });
-
+  const finishJob = (job: BackgroundJob, status: Exclude<JobStatus, "running">): WatchBackgroundJobResult => ({ status, job, checks, decisions, logTail: readJobLogTail(job) });
   while (true) {
     if (!shouldInspect) {
       await sleepWithAbort(pollSliceMs, input.signal);
@@ -157,7 +145,6 @@ export async function watchBackgroundJob(input: WatchBackgroundJobInput): Promis
       if (job.status !== "running") return finishJob(job, job.status);
       continue;
     }
-
     const deadline = Date.now() + nextWaitMs;
     while (Date.now() < deadline) {
       await sleepWithAbort(Math.min(pollSliceMs, Math.max(1, deadline - Date.now())), input.signal);
@@ -167,56 +154,36 @@ export async function watchBackgroundJob(input: WatchBackgroundJobInput): Promis
       if (size > observedSize) lastOutputMs = Date.now();
       observedSize = size;
     }
-
     throwIfAborted(input.signal, "Supervisor watch aborted.");
     const jobBefore = requireJob(input.store, input.jobId);
     if (jobBefore.status !== "running") return finishJob(jobBefore, jobBefore.status);
-
     const currentSize = readLogStat(jobBefore.logPath)?.size ?? 0;
     if (currentSize > observedSize) lastOutputMs = Date.now();
     const delta = Math.max(0, currentSize - lastSize), now = Date.now(), tail = readJobLogTail(jobBefore, 2500);
     lastSize = currentSize; observedSize = currentSize; checks += 1;
-
     const pulse: SupervisorPulse = {
       targetKind: "job", goal, checkNumber: checks, deltaBytesOrCalls: delta,
       elapsedSec: Math.round((now - startedMs) / 100) / 10, idleSec: Math.round((now - lastOutputMs) / 100) / 10,
       deltaSummary: formatJobDeltaSummary(delta, tail), priorDecisions: priorDecisions.slice(-5),
     };
-
     let pollStopped = false;
     const pollDuringEval = (async (): Promise<BackgroundJob> => {
-      while (!pollStopped) {
-        await sleepWithAbort(pollSliceMs, input.signal);
-        const polled = requireJob(input.store, input.jobId);
-        if (polled.status !== "running") return polled;
-      }
+      while (!pollStopped) { await sleepWithAbort(pollSliceMs, input.signal); const polled = requireJob(input.store, input.jobId); if (polled.status !== "running") return polled; }
       return jobBefore;
     })();
-
     let raced: { kind: "finished"; job: BackgroundJob } | { kind: "decision"; decision: SupervisorDecision | null };
     try {
       raced = await Promise.race([
         pollDuringEval.then((job) => ({ kind: "finished" as const, job })),
-        input.inspector!.evaluatePulse(pulse, input.supervisorRole!)
-          .then((decision) => ({ kind: "decision" as const, decision }))
-          .catch(() => ({ kind: "decision" as const, decision: null })),
+        input.inspector!.evaluatePulse(pulse, input.supervisorRole!).then((decision) => ({ kind: "decision" as const, decision })).catch(() => ({ kind: "decision" as const, decision: null })),
       ]);
     } finally { pollStopped = true; pollDuringEval.catch(() => {}); }
-
     throwIfAborted(input.signal, "Supervisor watch aborted.");
     if (raced.kind === "finished" && raced.job.status !== "running") return finishJob(raced.job, raced.job.status);
-
     const jobAfter = requireJob(input.store, input.jobId);
     if (jobAfter.status !== "running") return finishJob(jobAfter, jobAfter.status);
-    if (raced.kind !== "decision" || !raced.decision) {
-      nextWaitMs = computeErrorBackoffMs(++consecutiveErrors, minIntervalMs, maxIntervalMs);
-      continue;
-    }
-
-    consecutiveErrors = 0;
-    decisions.push(raced.decision);
-    priorDecisions.push({ checkNumber: checks, action: raced.decision.action, reason: raced.decision.reason });
-
+    if (raced.kind !== "decision" || !raced.decision) { nextWaitMs = computeErrorBackoffMs(++consecutiveErrors, minIntervalMs, maxIntervalMs); continue; }
+    consecutiveErrors = 0; decisions.push(raced.decision); priorDecisions.push({ checkNumber: checks, action: raced.decision.action, reason: raced.decision.reason });
     if (raced.decision.action === "abort") {
       const cancelled = cancelJob(input.store, input.jobId);
       if (cancelled.status !== "cancelled" && cancelled.status !== "running") return finishJob(cancelled, cancelled.status);

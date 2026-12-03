@@ -1,0 +1,328 @@
+{
+  "commit": "8bb147c41c1537a2c7490f905dd33efd12f8c535",
+  "bun": "1.4.0",
+  "date": "2026-12-01",
+  "testSuite": {
+    "pass": 260,
+    "fail": 0,
+    "assertions": 3290,
+    "files": 32
+  },
+  "completeReplaysWithIdenticalOutput": 2,
+  "parallelReviewFrequency10Runs": {
+    "strict-first": {
+      "pending_verification / pending_verification": 10
+    },
+    "local-first": {
+      "None / None": 10
+    },
+    "distinct-ids": {
+      "pending_verification / pending_verification": 10
+    },
+    "both-pass": {
+      "None / None": 10
+    }
+  },
+  "observed": {
+    "goalRevision": [
+      {
+        "mode": "jan",
+        "expected": 10,
+        "actual": 10,
+        "status": "completed",
+        "finalRevision": 1,
+        "verdict": "ready",
+        "trace": [
+          {
+            "node": "extract",
+            "rev": 1,
+            "upstreamRev": null,
+            "upstreamSummary": null,
+            "facts": []
+          },
+          {
+            "node": "publish",
+            "rev": 1,
+            "upstreamRev": 1,
+            "upstreamSummary": "Measured total 10 from January.txt",
+            "facts": []
+          }
+        ]
+      },
+      {
+        "mode": "feb",
+        "expected": 20,
+        "actual": 20,
+        "status": "completed",
+        "finalRevision": 1,
+        "verdict": "ready",
+        "trace": [
+          {
+            "node": "extract",
+            "rev": 1,
+            "upstreamRev": null,
+            "upstreamSummary": null,
+            "facts": []
+          },
+          {
+            "node": "publish",
+            "rev": 1,
+            "upstreamRev": 1,
+            "upstreamSummary": "Measured total 20 from February.txt",
+            "facts": []
+          }
+        ]
+      },
+      {
+        "mode": "switch",
+        "expected": 20,
+        "actual": 10,
+        "status": "completed",
+        "finalRevision": 2,
+        "verdict": "ready",
+        "trace": [
+          {
+            "node": "extract",
+            "rev": 1,
+            "upstreamRev": null,
+            "upstreamSummary": null,
+            "facts": []
+          },
+          {
+            "node": "publish",
+            "rev": 1,
+            "upstreamRev": 1,
+            "upstreamSummary": "Measured total 10 from January.txt",
+            "facts": []
+          },
+          {
+            "oldStageRevision": 1,
+            "lateDraftConflict": true,
+            "lateFactStatus": "verified",
+            "lateFactOriginRevision": null
+          },
+          {
+            "node": "publish",
+            "rev": 2,
+            "upstreamRev": 1,
+            "upstreamSummary": "Measured total 10 from January.txt",
+            "facts": [
+              "The requested ledger total is 10"
+            ]
+          }
+        ]
+      }
+    ],
+    "inputVersion": [
+      {
+        "mode": "unchanged",
+        "expected": 20,
+        "actual": 20,
+        "check": "passed",
+        "dependencies": {
+          "two_units_at_current_rate::total.txt": [
+            "rates.txt"
+          ]
+        },
+        "startStatus": "completed",
+        "startDelivery": null,
+        "queriedDelivery": null,
+        "followupDrift": false,
+        "followupDelivery": null
+      },
+      {
+        "mode": "output-changed",
+        "expected": 20,
+        "actual": 30,
+        "check": "pending",
+        "dependencies": {
+          "two_units_at_current_rate::total.txt": [
+            "rates.txt"
+          ]
+        },
+        "startStatus": "completed",
+        "startDelivery": "pending_verification",
+        "queriedDelivery": "pending_verification",
+        "followupDrift": false,
+        "followupDelivery": "pending_verification"
+      },
+      {
+        "mode": "input-changed",
+        "expected": 40,
+        "actual": 20,
+        "check": "passed",
+        "dependencies": {
+          "two_units_at_current_rate::total.txt": [
+            "rates.txt"
+          ]
+        },
+        "startStatus": "completed",
+        "startDelivery": null,
+        "queriedDelivery": null,
+        "followupDrift": false,
+        "followupDelivery": null
+      },
+      {
+        "mode": "input-rechecked",
+        "expected": 40,
+        "actual": 40,
+        "check": "passed",
+        "dependencies": {
+          "two_units_at_current_rate::total.txt": [
+            "rates.txt"
+          ]
+        },
+        "startStatus": "completed",
+        "startDelivery": null,
+        "queriedDelivery": null,
+        "followupDrift": false,
+        "followupDelivery": null
+      }
+    ],
+    "parallelChecks": [
+      {
+        "mode": "strict-first",
+        "bothConsumersPass": false,
+        "receipts": [
+          {
+            "node": "local",
+            "id": "imports_1200",
+            "status": "passed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          },
+          {
+            "node": "strict",
+            "id": "imports_1200",
+            "status": "failed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          }
+        ],
+        "status": "completed",
+        "startDelivery": "pending_verification",
+        "queriedDelivery": "pending_verification",
+        "pending": [
+          "imports_1200 [amount.txt#dce894c3] (failed) — strict importer got NaN"
+        ]
+      },
+      {
+        "mode": "local-first",
+        "bothConsumersPass": false,
+        "receipts": [
+          {
+            "node": "strict",
+            "id": "imports_1200",
+            "status": "failed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          },
+          {
+            "node": "local",
+            "id": "imports_1200",
+            "status": "passed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          }
+        ],
+        "status": "completed",
+        "startDelivery": null,
+        "queriedDelivery": null,
+        "pending": []
+      },
+      {
+        "mode": "distinct-ids",
+        "bothConsumersPass": false,
+        "receipts": [
+          {
+            "node": "local",
+            "id": "imports_1200_local",
+            "status": "passed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          },
+          {
+            "node": "strict",
+            "id": "imports_1200_strict",
+            "status": "failed",
+            "sha": "dce894c3c251b67fa59e6cbda2e2cbdc60f1a5d428d1e88357f4362f346a63fb"
+          }
+        ],
+        "status": "completed",
+        "startDelivery": "pending_verification",
+        "queriedDelivery": "pending_verification",
+        "pending": [
+          "imports_1200_strict [amount.txt#dce894c3] (failed) — strict importer got NaN"
+        ]
+      },
+      {
+        "mode": "both-pass",
+        "bothConsumersPass": true,
+        "receipts": [
+          {
+            "node": "local",
+            "id": "imports_1200",
+            "status": "passed",
+            "sha": "3c1636261e71d475f64bab6ca440abada65104a04dc48e9bd7c05740e26609fd"
+          },
+          {
+            "node": "strict",
+            "id": "imports_1200",
+            "status": "passed",
+            "sha": "3c1636261e71d475f64bab6ca440abada65104a04dc48e9bd7c05740e26609fd"
+          }
+        ],
+        "status": "completed",
+        "startDelivery": null,
+        "queriedDelivery": null,
+        "pending": []
+      }
+    ],
+    "planEntry": [
+      {
+        "mode": "roles",
+        "during": "running",
+        "patched": false,
+        "error": "Flow \"<flow>\" is not currently running and cannot be patched.",
+        "ran": [
+          "dev"
+        ],
+        "finalStatus": "completed",
+        "persistedNodes": null
+      },
+      {
+        "mode": "nodes",
+        "during": "running",
+        "patched": true,
+        "error": null,
+        "ran": [
+          "dev",
+          "reviewer"
+        ],
+        "finalStatus": "completed",
+        "persistedNodes": [
+          "dev",
+          "review"
+        ]
+      }
+    ],
+    "jobs": {
+      "unchangedReused": true,
+      "revisedTo": 2,
+      "oldJobReused": true,
+      "oldJobStatus": "completed",
+      "newInput": "red",
+      "outputBeforeNewKey": "blue",
+      "outputAfterNewKey": "red",
+      "positionalReplay": "JobIdempotencyConflictError",
+      "race": {
+        "reservedPid": 0,
+        "ack": "cancelled",
+        "start": "running",
+        "end": "completed",
+        "marker": true
+      },
+      "ordinary": {
+        "ack": "cancelled",
+        "end": "cancelled",
+        "marker": false
+      },
+      "runningAtEnd": 0
+    }
+  }
+}

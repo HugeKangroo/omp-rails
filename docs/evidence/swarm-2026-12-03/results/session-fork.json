@@ -1,0 +1,92 @@
+{
+  "boundary": "Synthetic prep success, warm only in reuse mode. Reports dispatch commands in a single transition. A shared slot is a scheduling risk. Actual host concurrency, cross-talk and result corruption are untested.",
+  "cases": [
+    {
+      "session": "reuse",
+      "maxConcurrency": 3,
+      "accepted": true,
+      "waves": [
+        [
+          "one__prep"
+        ],
+        [
+          "one__a",
+          "one__b"
+        ],
+        [
+          "one__finish"
+        ]
+      ],
+      "dispatches": [
+        {
+          "node": "one__a",
+          "slot": "one",
+          "reuseSession": true
+        },
+        {
+          "node": "one__b",
+          "slot": "one",
+          "reuseSession": true
+        }
+      ],
+      "sharedSlotsInBatch": [
+        "one"
+      ]
+    },
+    {
+      "session": "fresh",
+      "maxConcurrency": 3,
+      "accepted": true,
+      "waves": [
+        [
+          "one__prep"
+        ],
+        [
+          "one__a",
+          "one__b"
+        ],
+        [
+          "one__finish"
+        ]
+      ],
+      "dispatches": [
+        {
+          "node": "one__a",
+          "slot": "one__a",
+          "reuseSession": false
+        },
+        {
+          "node": "one__b",
+          "slot": "one__b",
+          "reuseSession": false
+        }
+      ],
+      "sharedSlotsInBatch": []
+    },
+    {
+      "session": "reuse",
+      "maxConcurrency": 1,
+      "accepted": true,
+      "waves": [
+        [
+          "one__prep"
+        ],
+        [
+          "one__a",
+          "one__b"
+        ],
+        [
+          "one__finish"
+        ]
+      ],
+      "dispatches": [
+        {
+          "node": "one__a",
+          "slot": "one",
+          "reuseSession": true
+        }
+      ],
+      "sharedSlotsInBatch": []
+    }
+  ]
+}

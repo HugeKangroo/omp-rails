@@ -19,7 +19,8 @@ export interface ActiveTurnBindings {
   baselineConfigSnap: ReadonlyMap<string, SnapshotEntry> | null; stageId: string; turnStartMessageIndex: number;
   stageStartedJobIds: Set<string>; submittedEnvelope: HandoffEnvelope | null; boundaryViolations: string[];
   touchActivity: () => void; activeConsultation: ActiveConsultationState | null; consultations: ConsultationRecord[];
-  visionCapable: boolean | null; localChecklist?: { acceptance: string[]; constraints: string[] } | null;
+  visionCapable: boolean | null; modelLabel?: string; localChecklist?: { acceptance: string[]; constraints: string[] } | null;
+  consecutiveHandoffErrors?: number; escalatedToBrain?: boolean; stageTempDir?: string; allowedExternalPaths?: string[];
 }
 export interface WarmSessionSyncState {
   mandateRev: number; goal: string; constraintsKey: string; acceptanceKey: string;
@@ -28,7 +29,7 @@ export interface WarmSessionSyncState {
 export interface WarmSessionHandle {
   key: string; flowId: string; nodeId: string; roleId: string; cwd: string; session: any;
   modelLabel: string; visionCapable: boolean | null; turnRef: { current: ActiveTurnBindings }; disposed: boolean;
-  syncedState?: WarmSessionSyncState;
+  syncedState?: WarmSessionSyncState; escalatedToBrain?: boolean;
 }
 
 export function isSupervisorSteerSubscribeEvent(ev: any): boolean {
@@ -49,26 +50,16 @@ export function captureConsultationSourceArtifacts(cwd: string, artifacts: reado
   return [...byKey.values()].sort((a, b) => a.path.localeCompare(b.path));
 }
 
-export function formatActiveConsultationPulse(
-  c: ActiveConsultationState | null, now = Date.now(),
-): SupervisorActiveConsultation | null {
+export function formatActiveConsultationPulse(c: ActiveConsultationState | null, now = Date.now()): SupervisorActiveConsultation | null {
   if (!c) return null;
   return {
-    targetRole: c.targetRole,
-    elapsedSec: Math.max(0, Math.round((now - c.startedMs) / 100) / 10),
-    childIdleSec: Math.max(0, Math.round((now - c.lastProgressMs) / 100) / 10),
-    childCalls: c.childCalls,
-    ...(c.childEvents > 0 ? { childEvents: c.childEvents } : {}),
-    ...(c.lastChildActivity ? { lastChildActivity: c.lastChildActivity } : {}),
+    targetRole: c.targetRole, elapsedSec: Math.max(0, Math.round((now - c.startedMs) / 100) / 10),
+    childIdleSec: Math.max(0, Math.round((now - c.lastProgressMs) / 100) / 10), childCalls: c.childCalls,
+    ...(c.childEvents > 0 ? { childEvents: c.childEvents } : {}), ...(c.lastChildActivity ? { lastChildActivity: c.lastChildActivity } : {}),
   };
 }
-
-const READ_SELECTOR_TAIL_RE = /(?::\d+(?:\.\d+)?s?(?:-\d+(?:\.\d+)?s?)?(?::raw)?|:raw)$/i;
-const MAX_SAMPLE_COPY_BYTES = 24 * 1024 * 1024;
-
-function captureConsultationReadCall(
-  cwd: string, call: ObservedToolCall, inspected: Set<string>, files: Map<string, InspectedArtifactRef>,
-): void {
+const READ_SELECTOR_TAIL_RE = /(?::\d+(?:\.\d+)?s?(?:-\d+(?:\.\d+)?s?)?(?::raw)?|:raw)$/i, MAX_SAMPLE_COPY_BYTES = 24 * 1024 * 1024;
+function captureConsultationReadCall(cwd: string, call: ObservedToolCall, inspected: Set<string>, files: Map<string, InspectedArtifactRef>): void {
   if (call.isError || call.toolName !== "read") return;
   const resolvedRoot = path.resolve(cwd);
   for (const raw of call.touchedPaths ?? []) {
@@ -76,34 +67,27 @@ function captureConsultationReadCall(
     inspected.add(raw);
     const clean = raw.replace(READ_SELECTOR_TAIL_RE, "");
     if (!clean) continue;
-    const abs = path.isAbsolute(clean) ? clean : path.resolve(resolvedRoot, clean);
-    const h = hashFileExactSync(abs);
+    const abs = path.isAbsolute(clean) ? clean : path.resolve(resolvedRoot, clean), h = hashFileExactSync(abs);
     if (!h) continue;
     let storedPath: string | undefined;
     const relFromRoot = path.relative(resolvedRoot, abs);
-    const outside = relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot);
-    if (outside && VISUAL_ARTIFACT_EXT_RE.test(abs) && h.byteSize <= MAX_SAMPLE_COPY_BYTES) {
+    if ((relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) && VISUAL_ARTIFACT_EXT_RE.test(abs) && h.byteSize <= MAX_SAMPLE_COPY_BYTES) {
       try {
-        const dir = path.join(resolvedRoot, ".omp-enhance", "consult-samples");
+        const dir = path.join(resolvedRoot, ".omp-enhance", "consult-samples"), ext = path.extname(abs).toLowerCase() || ".bin", destAbs = path.join(dir, `${h.sha256}${ext}`);
         mkdirSync(dir, { recursive: true });
-        const ext = path.extname(abs).toLowerCase() || ".bin";
-        const destAbs = path.join(dir, `${h.sha256}${ext}`);
         if (!existsSync(destAbs)) copyFileSync(abs, destAbs);
         storedPath = `.omp-enhance/consult-samples/${h.sha256}${ext}`;
       } catch {}
     }
-    const key = `${clean}\0${h.sha256}`;
-    files.set(key, { path: clean, sha256: h.sha256, ...(storedPath ? { storedPath } : {}) });
+    files.set(`${clean}\0${h.sha256}`, { path: clean, sha256: h.sha256, ...(storedPath ? { storedPath } : {}) });
   }
 }
 
 export function buildConsultationRecord(input: {
   cwd: string; targetRole: string; delegated: ExecuteRoleStepResult;
-  inspectedPaths: readonly string[]; inspectedFiles: readonly InspectedArtifactRef[];
-  sourceArtifacts: readonly InspectedArtifactRef[];
+  inspectedPaths: readonly string[]; inspectedFiles: readonly InspectedArtifactRef[]; sourceArtifacts: readonly InspectedArtifactRef[];
 }): ConsultationRecord {
-  const { cwd, targetRole, delegated, sourceArtifacts } = input;
-  const inspectedFiles = [...input.inspectedFiles];
+  const { cwd, targetRole, delegated, sourceArtifacts } = input, inspectedFiles = [...input.inspectedFiles];
   const inspectedPaths = [...new Set([...input.inspectedPaths, ...(delegated.ok ? delegated.envelope.artifacts.map((a) => a.path) : [])])].sort();
   const sampleProvenance: ConsultationSampleProvenance[] = [];
   for (const src of sourceArtifacts) {
@@ -111,59 +95,41 @@ export function buildConsultationRecord(input: {
       sampleProvenance.push({ samplePath: src.path, sampleSha256: src.sha256, sourcePath: src.path, sourceSha256: src.sha256, method: "direct_read" });
       continue;
     }
-    if (!VIDEO_ARTIFACT_EXT_RE.test(src.path)) continue;
     const vidAbs = path.resolve(cwd, src.path);
-    if (!existsSync(vidAbs)) continue;
+    if (!VIDEO_ARTIFACT_EXT_RE.test(src.path) || !existsSync(vidAbs)) continue;
     for (const f of inspectedFiles) {
       if (!IMAGE_ARTIFACT_EXT_RE.test(f.path)) continue;
       const sampleAbs = f.storedPath ? path.resolve(cwd, f.storedPath) : (path.isAbsolute(f.path) ? f.path : path.resolve(cwd, f.path));
       if (!existsSync(sampleAbs)) continue;
       const px = verifySampleMatchesVideo(vidAbs, src.sha256, sampleAbs);
-      if (px.decodable && px.matched) {
-        sampleProvenance.push({ samplePath: f.path, sampleSha256: f.sha256, sourcePath: src.path, sourceSha256: src.sha256, method: "pixel_match", ...(px.mae !== undefined ? { mae: px.mae } : {}) });
-      }
+      if (px.decodable && px.matched) sampleProvenance.push({ samplePath: f.path, sampleSha256: f.sha256, sourcePath: src.path, sourceSha256: src.sha256, method: "pixel_match", ...(px.mae !== undefined ? { mae: px.mae } : {}) });
     }
   }
-  const observations = delegated.ok
-    ? [delegated.envelope.summary, ...delegated.envelope.verifiedFacts.map((v) => `${v.claim} [${v.evidenceRef}]`)].map((s) => s.trim()).filter(Boolean).slice(0, 12)
-    : [];
-  const uncoveredItems = delegated.ok
-    ? [...delegated.envelope.openRisks, ...(delegated.envelope.verificationScope?.unchecked ?? []), ...(delegated.envelope.verificationScope?.environmentGaps ?? [])].map((s) => s.trim()).filter(Boolean)
-    : [];
-  const localChecklist: ConsultationLocalChecklist | undefined = delegated.ok && delegated.localChecklist && (delegated.localChecklist.acceptance.length > 0 || delegated.localChecklist.constraints.length > 0)
-    ? delegated.localChecklist : undefined;
+  const observations = delegated.ok ? [delegated.envelope.summary, ...delegated.envelope.verifiedFacts.map((v) => `${v.claim} [${v.evidenceRef}]`)].map((s) => s.trim()).filter(Boolean).slice(0, 12) : [];
+  const uncoveredItems = delegated.ok ? [...new Set([...delegated.envelope.openRisks, ...(delegated.envelope.verificationScope?.unchecked ?? []), ...(delegated.envelope.verificationScope?.environmentGaps ?? [])].map((s) => s.trim()).filter(Boolean))] : [];
+  const verificationChecks = delegated.ok ? delegated.envelope.verificationScope?.checks : undefined;
+  const localChecklist: ConsultationLocalChecklist | undefined = delegated.ok && delegated.localChecklist && (delegated.localChecklist.acceptance.length > 0 || delegated.localChecklist.constraints.length > 0) ? delegated.localChecklist : undefined;
   return {
-    targetRole, ...(delegated.ok ? { handoffId: delegated.envelope.id } : {}),
-    verdict: delegated.ok ? delegated.envelope.verdict : delegated.status, inspectedPaths,
-    ...(inspectedFiles.length > 0 ? { inspectedFiles } : {}),
-    ...(sourceArtifacts.length > 0 ? { sourceArtifacts: [...sourceArtifacts] } : {}),
-    ...(sampleProvenance.length > 0 ? { sampleProvenance } : {}),
-    ...(localChecklist ? { localChecklist } : {}),
-    ...(observations.length > 0 ? { observations } : {}),
-    ...(uncoveredItems.length > 0 ? { uncoveredItems } : {}),
-    returnedAt: new Date().toISOString(),
+    targetRole, ...(delegated.ok ? { handoffId: delegated.envelope.id } : {}), verdict: delegated.ok ? delegated.envelope.verdict : delegated.status, inspectedPaths,
+    ...(inspectedFiles.length > 0 ? { inspectedFiles } : {}), ...(sourceArtifacts.length > 0 ? { sourceArtifacts: [...sourceArtifacts] } : {}),
+    ...(sampleProvenance.length > 0 ? { sampleProvenance } : {}), ...(localChecklist ? { localChecklist } : {}),
+    ...(observations.length > 0 ? { observations } : {}), ...(uncoveredItems.length > 0 ? { uncoveredItems } : {}),
+    ...(verificationChecks?.length ? { verificationChecks } : {}), returnedAt: new Date().toISOString(),
   };
 }
 
 export function formatConsultationResultPayload(input: {
   envelope: HandoffEnvelope; delegated: ExecuteRoleStepResult; consultation: ConsultationRecord; targetRole: RoleSpec;
 }): Record<string, unknown> {
-  const { envelope, delegated, consultation, targetRole } = input;
-  const ex = targetRole.exit;
+  const { envelope, delegated, consultation, targetRole } = input, ex = targetRole.exit;
   const exitGatesBypassed = Boolean(ex.requiredArtifacts?.length || ex.requiredChecks?.length || ex.expectedCoverage?.length || ex.evidenceContracts?.length);
   const workflowGatesBypassed = Boolean(targetRole.workflow) || exitGatesBypassed;
   const advisoryNotice = workflowGatesBypassed
-    ? `Advisory consultation only: single-turn delegateNow to "${targetRole.id}" bypassed its multi-phase workflow and deterministic gates. Do NOT treat this as formal workflow delivery; run enhance_flow(action="start", roles=["${targetRole.id}"]) for gated delivery.`
+    ? `Advisory consultation only: single-turn delegateNow to "${targetRole.id}" bypassed its multi-phase workflow and deterministic gates. Do NOT treat this as formal workflow delivery; re-call enhance_handoff(toTarget="${targetRole.id}", delegateNow=true, delegationMode="work_package", ...) or enhance_flow(action="start", roles=["${targetRole.id}"]) for gated delivery.`
     : "Advisory single-turn consultation only.";
   return {
-    handoff: envelope,
-    delegated: { ...delegated, consultationOnly: true, workflowGatesBypassed, ...(exitGatesBypassed ? { exitGatesBypassed: true } : {}) },
-    consultation,
-    consultationOnly: true,
-    deliveryScope: "advisory_consultation",
-    workflowGatesBypassed,
-    ...(exitGatesBypassed ? { exitGatesBypassed: true } : {}),
-    advisoryNotice,
+    handoff: envelope, delegated: { ...delegated, consultationOnly: true, workflowGatesBypassed, ...(exitGatesBypassed ? { exitGatesBypassed: true } : {}) },
+    consultation, consultationOnly: true, deliveryScope: "advisory_consultation", workflowGatesBypassed, ...(exitGatesBypassed ? { exitGatesBypassed: true } : {}), advisoryNotice,
   };
 }
 
@@ -303,18 +269,29 @@ export function formatResolvedModelLabel(model: unknown, fallback = "default"): 
 
 export class FlowSessionPool implements RoleSessionPoolLike {
   private readonly handles = new Map<string, WarmSessionHandle>();
+  private readonly checkedOut = new Set<string>();
   constructor(private readonly pi?: any, private readonly hostCtx?: any) {}
 
   hasWarm(flowId: string, nodeId: string): boolean {
-    const h = this.handles.get(poolKey(flowId, nodeId));
-    return Boolean(h && !h.disposed);
+    const k = poolKey(flowId, nodeId), h = this.handles.get(k);
+    return Boolean(h && !h.disposed && !this.checkedOut.has(k));
   }
   getWarm(flowId: string, nodeId: string, expectedCwd?: string): WarmSessionHandle | null {
     const h = this.handles.get(poolKey(flowId, nodeId));
     if (!h || h.disposed || (expectedCwd && path.resolve(h.cwd) !== path.resolve(expectedCwd))) return null;
     return h;
   }
+  checkoutWarm(flowId: string, nodeId: string, expectedCwd?: string): WarmSessionHandle | null {
+    const k = poolKey(flowId, nodeId);
+    if (this.checkedOut.has(k)) return null;
+    const h = this.getWarm(flowId, nodeId, expectedCwd);
+    if (!h) return null;
+    this.checkedOut.add(k);
+    return h;
+  }
+  releaseWarm(flowId: string, nodeId: string): void { this.checkedOut.delete(poolKey(flowId, nodeId)); }
   putWarm(handle: WarmSessionHandle): void {
+    this.checkedOut.delete(handle.key);
     const existing = this.handles.get(handle.key);
     if (existing && existing !== handle && !existing.disposed) {
       existing.disposed = true;
@@ -338,6 +315,7 @@ export class FlowSessionPool implements RoleSessionPoolLike {
   }
   async disposeNode(flowId: string, nodeId: string): Promise<void> {
     const key = poolKey(flowId, nodeId), h = this.handles.get(key);
+    this.checkedOut.delete(key);
     if (!h) return;
     this.handles.delete(key);
     if (h.disposed) return;
@@ -346,6 +324,7 @@ export class FlowSessionPool implements RoleSessionPoolLike {
   }
   async disposeFlow(flowId: string): Promise<void> {
     const prefix = `${flowId}::`, toDispose: WarmSessionHandle[] = [];
+    for (const k of [...this.checkedOut]) if (k.startsWith(prefix)) this.checkedOut.delete(k);
     for (const [k, h] of this.handles) if (k.startsWith(prefix)) { this.handles.delete(k); toDispose.push(h); }
     await Promise.allSettled(toDispose.map(async (h) => { if (!h.disposed) { h.disposed = true; try { await h.session?.dispose?.(); } catch {} } }));
   }

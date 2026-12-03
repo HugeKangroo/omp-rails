@@ -583,14 +583,14 @@ describe("EnhanceStore", () => {
 });
 
 describe("roles loader, serializer, and conditioning", () => {
-  test("loads First-Principles built-in role roster (coordinator, planner, dev, algo, qa, reviewer, vision + internal supervisor)", () => {
+  test("loads First-Principles built-in role roster (universal defaults + built-in packs + internal supervisor)", () => {
     const isolated = tempDir();
     const roles = discoverRoles({ cwd: isolated, globalRolesDir: path.join(isolated, "missing-global") });
     expect([...roles.keys()].sort()).toEqual([
-      "algo", "coordinator", "dev", "planner", "qa", "reviewer", "supervisor", "vision",
+      "algo", "coordinator", "dev", "optimizer", "planner", "qa", "reviewer", "supervisor", "verifier", "vision", "worker",
     ]);
     expect(listUserVisibleRoles(roles).map((r) => r.id)).toEqual([
-      "coordinator", "algo", "dev", "planner", "qa", "reviewer", "vision",
+      "coordinator", "planner", "reviewer", "verifier", "vision", "worker", "algo", "optimizer", "dev", "qa",
     ]);
     for (const role of roles.values()) {
       expect(role.source).toBe("builtin");
@@ -855,23 +855,25 @@ describe("roles loader, serializer, and conditioning", () => {
     expect(block).not.toContain("DEFERRED_CLAIM");
     expect(block).not.toContain("Dev-only note");
 
-    // Coordinator renders Available Specialists (excluding internal supervisor & self) + Multi-Project Active Workloads
+    // Coordinator renders Available Specialists (default universal primitives only + optional packs note) + Multi-Project Active Workloads
     const coordBlock = renderConditioningBlock({
       role: roles.get("coordinator")!,
       availableRoles: [...roles.values()],
       activeWorkloads: ["flow-api [waiting_input] cwd=/tmp/proj-a (algo)"],
     });
-    expect(coordBlock).toContain("## Available Specialists (Role × Project Context/Skills)");
-    for (const specId of ["- algo (", "- dev (", "- planner (", "- qa (", "- reviewer (", "- vision ("]) {
+    expect(coordBlock).toContain("## Available Specialists (Universal Primitives × Project Context/Skills)");
+    for (const specId of ["- planner (", "- reviewer (", "- verifier (", "- vision (", "- worker ("]) {
       expect(coordBlock).toContain(specId);
     }
+    expect(coordBlock).toContain("Optional specialized role packs");
+    expect(coordBlock).toContain("software (dev, qa)");
     expect(coordBlock).not.toContain("- supervisor (");
     expect(coordBlock).not.toContain("- coordinator (");
     expect(coordBlock).toContain("Host Advisor Note:");
-    expect(coordBlock).toContain("- dev → qa → reviewer:");
+    expect(coordBlock).toContain("- worker → verifier (or → reviewer):");
     expect(coordBlock).toContain("NEVER expose JSON brackets");
     expect(roles.get("coordinator")!.stance).toContain("Host Advisor Note:");
-    expect(roles.get("coordinator")!.stance).toContain("dev → qa");
+    expect(roles.get("coordinator")!.stance).toContain("worker → verifier");
     expect(coordBlock).toContain("## Multi-Project Active Workloads");
     expect(coordBlock).toContain("flow-api [waiting_input] cwd=/tmp/proj-a (algo)");
 
@@ -921,7 +923,7 @@ describe("policy & TurnTracker", () => {
       .toMatchObject({ block: true, reason: expect.stringContaining("never submits stage handoffs") });
     expect(tracker.checkToolCallAllowed(cwd, coordinator, { toolName: "enhance_job", input: { action: "start", command: "bun test" } }, roles)).toEqual({
       block: true,
-      reason: 'Role "coordinator" never spawns shell commands directly — dispatch specialist ["algo"] or ["dev"] via enhance_flow to run background jobs.',
+      reason: 'Role "coordinator" never spawns shell commands directly — dispatch a specialist (e.g. ["worker"] or ["algo"]) via enhance_flow to run background jobs.',
     });
     expect(tracker.checkToolCallAllowed(cwd, coordinator, { toolName: "enhance_job", input: { action: "watch", command: "bun test" } }, roles))
       .toMatchObject({ block: true });

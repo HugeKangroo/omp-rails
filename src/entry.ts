@@ -96,6 +96,7 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
         ...(Array.isArray(hostTools) ? { availableTools: resolveRoleActiveTools(effectiveRole, hostTools, "foreground") } : {}),
         ...(canRoleDispatch(effectiveRole)
           ? {
+              enabledPacks: ws.settings.enabledPacks,
               trustedPeerRoles: hub.collectTrustedPeerRoles(ws, ctx),
               activeWorkloads: hub.collectActiveWorkloads(),
             }
@@ -130,13 +131,23 @@ export default function ompEnhance(pi: any, options: EnhanceOptions = {}): void 
   pi.on("tool_call", (event: any, ctx: any) => {
     try {
       const ws = hub.getWorkspace(ctx);
+      const sid = sessionKey(ctx);
+      const toolName = event?.toolName ?? event?.name ?? "", input = event?.input ?? event?.args;
+      if (hub.inputSync.isBtwTurn(sid)) {
+        const act = typeof input?.action === "string" ? input.action.trim().toLowerCase() : "";
+        const readOnlyComp =
+          (toolName === "enhance_flow" && (act === "status" || act === "list"))
+          || (toolName === "enhance_mandate" && (act === "get" || act === "list" || act === "status"))
+          || (toolName === "enhance_job" && (act === "list" || act === "tail" || act === "reconcile"));
+        if ((MUTATING_HOST_TOOLS as readonly string[]).includes(toolName) || toolName.startsWith("mcp_") || (toolName.startsWith("enhance_") && !readOnlyComp)) {
+          return { block: true, reason: `Read-only /coord btw turn blocked mutating tool "${toolName}"${act ? ` (action="${act}")` : ""}. Answer concisely without modifying files or Flows.` };
+        }
+      }
       const role = ws.getActiveRole(ctx);
       if (!role) return undefined;
-      const sid = sessionKey(ctx);
       const fgPhase = fgWorkflow.getActivePhaseContext(sid, ws.cwd, role);
       const effectiveRole = fgPhase?.effectiveRole ?? role;
       const tracker = ws.trackers.get(sid);
-      const toolName = event?.toolName ?? event?.name ?? "", input = event?.input ?? event?.args;
       const toolMeta = pi.getAllTools?.().find((t: any) => t?.name === toolName);
       const decision = tracker.checkToolCallAllowed(ws.cwd, effectiveRole, { toolName, input, ...(toolMeta ? { toolMeta } : {}) }, ws.roles);
       if (!decision.block && (MUTATING_HOST_TOOLS as readonly string[]).includes(toolName)) {

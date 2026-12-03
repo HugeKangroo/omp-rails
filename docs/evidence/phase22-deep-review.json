@@ -1,0 +1,127 @@
+{
+  "commit": "63f4215b52fa7e1b856e190ca2aaf5e62dbba6cf",
+  "method": "Selected fields from isolated reproductions on the named commit. For deterministic probes, the host or worker scheduling is controlled and the database, filesystem, Bash gates and subprocess job effects are real. busy_input_probe, tui_same_window and tui_two_windows use a real model and OMP with an observation-only extension. The initial three live model trials are in phase22-live-goal-change.json.",
+  "concurrent_scope_edits": [
+    {"case": "serial", "responses": [{"writer": "acceptance", "ok": true, "mandateRev": 2}, {"writer": "constraints", "ok": true, "mandateRev": 3}], "stored": {"rev": 3, "constraints": ["large requested"], "acceptance": ["red requested"]}, "steer_count": 2},
+    {"case": "race1", "responses": [{"writer": "acceptance", "ok": true, "mandateRev": 2}, {"writer": "constraints", "ok": true, "mandateRev": 3}], "stored": {"rev": 3, "constraints": ["large requested"], "acceptance": ["blue initially"]}, "steer_count": 2},
+    {"case": "race2", "responses": [{"writer": "acceptance", "ok": true, "mandateRev": 2}, {"writer": "constraints", "ok": true, "mandateRev": 3}], "stored": {"rev": 3, "constraints": ["large requested"], "acceptance": ["blue initially"]}, "steer_count": 2},
+    {"case": "race3", "responses": [{"writer": "acceptance", "ok": true, "mandateRev": 3}, {"writer": "constraints", "ok": true, "mandateRev": 2}], "stored": {"rev": 3, "constraints": ["small"], "acceptance": ["red requested"]}, "steer_count": 2}
+  ],
+  "revision_replay": [
+    {"case": "ordered", "submitted": [{"operation": "B-original-request", "goal": "RED", "rev": 2, "steers": 1}, {"operation": "B-original-request", "goal": "RED", "rev": 2, "steers": 2}, {"operation": "C-green-request", "goal": "GREEN", "rev": 3, "steers": 3}], "final_file": "GREEN", "final_receipt": {"rev": 3, "summary": "GREEN"}},
+    {"case": "lateRetry", "submitted": [{"operation": "B-original-request", "goal": "RED", "rev": 2, "steers": 1}, {"operation": "B-original-request", "goal": "RED", "rev": 2, "steers": 2}, {"operation": "C-green-request", "goal": "GREEN", "rev": 3, "steers": 3}, {"operation": "B-original-request", "goal": "RED", "rev": 4, "steers": 4}], "final_file": "RED", "final_receipt": {"rev": 4, "summary": "RED"}}
+  ],
+  "empty_lists": [
+    {"api": "enhance_flow", "request": {"action": "steer", "message": "remove all extra restrictions and acceptance conditions", "constraints": [], "acceptance": []}, "stored": {"rev": 1, "goal": "deliver preview", "acceptance": ["also deliver mobile"], "constraints": ["public links only"]}},
+    {"api": "enhance_mandate", "request": {"action": "set", "goal": "deliver preview", "constraints": [], "acceptance": []}, "stored": {"rev": 1, "goal": "deliver preview", "acceptance": ["also deliver mobile"], "constraints": ["public links only"]}},
+    {"api": "enhance_flow", "request": {"action": "steer", "message": "replace only acceptance", "acceptance": ["file opens"]}, "stored": {"rev": 2, "goal": "deliver preview", "acceptance": ["file opens"], "constraints": ["public links only"]}},
+    {"api": "enhance_flow", "request": {"action": "steer", "message": "drop all even after goal changes", "goal": "finish preview", "constraints": [], "acceptance": []}, "stored": {"rev": 3, "goal": "finish preview", "acceptance": ["file opens"], "constraints": ["public links only"]}}
+  ],
+  "flow_mandate_binding": {
+    "read_with_both_ids": "PRIVATE SESSION DRAFT",
+    "reopened_A": {"goal": "MIXED ASSOCIATION", "status": "waiting_input", "resumable": true},
+    "resumed_A_file": "A valid revision",
+    "nonexistent_flow": {"steer_error": "Unknown flowId \"absent-flow-data\".", "mandate_set_ack": "absent-flow-data", "checkpoint": null}
+  },
+  "verification_ledger": [
+    {"case": "changed", "accepted": true, "reason": null, "deliveryState": "pending_verification", "checks": [{"id": "shape", "file": "a.bin", "status": "pending", "bound": true}], "pending": ["shape [a.bin#fb04dcb6] — stale: artifact updated (3bfc2695 -> fb04dcb6)"], "artifacts": ["a.bin"]},
+    {"case": "changedWithLegacyClaim", "accepted": true, "reason": null, "deliveryState": null, "checks": [{"id": "shape", "file": "a.bin", "status": "passed", "bound": true}], "pending": [], "artifacts": ["a.bin"]},
+    {"case": "deleted", "accepted": true, "reason": null, "deliveryState": null, "checks": [{"id": "shape", "file": "a.bin", "status": "passed", "bound": true}], "pending": [], "artifacts": []},
+    {"case": "missingFromStart", "accepted": true, "reason": null, "deliveryState": null, "checks": [{"id": "shape", "file": "a.bin", "status": "passed", "bound": false}], "pending": [], "artifacts": []},
+    {"case": "twoAssetsSharedId", "accepted": true, "reason": null, "deliveryState": null, "checks": [{"id": "import-A", "file": "b.bin", "status": "passed", "bound": true}], "pending": [], "artifacts": ["a.bin", "b.bin"]},
+    {"case": "twoAssetsSeparateIds", "accepted": true, "reason": null, "deliveryState": "pending_verification", "checks": [{"id": "import-A", "file": "a.bin", "status": "pending", "bound": true}, {"id": "import-B", "file": "b.bin", "status": "passed", "bound": true}], "pending": ["import-A [a.bin#ca978112]"], "artifacts": ["a.bin", "b.bin"]},
+    {"case": "contradiction", "accepted": false, "reason": "Error: Contradictory ready handoff: evidence contract \"counts.json\" reports incomplete/unverified state (checked=1 < total=2), yet ready handoff did not record the gap in verificationScope.checks / unchecked / environmentGaps.", "deliveryState": null, "checks": [], "pending": [], "artifacts": []},
+    {"case": "unrelatedGap", "accepted": true, "reason": null, "deliveryState": "pending_verification", "checks": [], "pending": ["Audio loudness"], "artifacts": ["counts.json"]},
+    {"case": "partialDeclared", "accepted": true, "reason": null, "deliveryState": "pending_verification", "checks": [], "pending": ["Mesh coverage 1/2"], "artifacts": ["counts.json"]}
+  ],
+  "cancel_while_waiting": {
+    "initial": "waiting_input",
+    "advertised": true,
+    "emptyResume": "completed",
+    "lastStageHasGenuineAnswer": false,
+    "resume_with_answer_error": "Flow \"<flow-id>\" is in terminal status \"cancelled\" and cannot accept steers."
+  },
+  "job_input_changes": {
+    "same_inputs_reused": true,
+    "requested": "echo red > preview.txt",
+    "returned": {"command": "echo blue > preview.txt", "reused": true, "status": "completed"},
+    "actual": "blue",
+    "control_distinct_key": "red"
+  },
+  "concurrent_job_registration": {
+    "jobs": [{"id": "1ba443e2-55d2-4c30-a4ce-44eab3df9411", "key": "render-once", "status": "completed"}, {"id": "d017a5fd-4bfa-4881-a9ee-edf14dfab6cd", "key": "render-once", "status": "completed"}],
+    "returned": [{"jobId": "1ba443e2-55d2-4c30-a4ce-44eab3df9411", "reused": false}, {"jobId": "d017a5fd-4bfa-4881-a9ee-edf14dfab6cd", "reused": false}],
+    "file_lines": ["render", "render"]
+  },
+  "upgrade_first_turn": [
+    {"where": "before-extension-open", "hasOutboxColumns": false},
+    {"where": "session_start", "hasOutboxColumns": false, "hasContext": false},
+    {"where": "before_agent_start", "hasOutboxColumns": false, "hasContext": false},
+    {"where": "first idless resume", "hasOutboxColumns": false, "error": "no such column: has_pending_verification"},
+    {"where": "list", "hasOutboxColumns": true, "status": ["waiting_input"]},
+    {"where": "next before_agent_start", "hasOutboxColumns": true, "hasContext": true},
+    {"where": "second idless resume", "hasOutboxColumns": true, "status": "completed"}
+  ],
+  "method_cases": [
+    {"label": "repair-owner-first", "status": "completed", "pose": "good", "cover": "cover-1", "ship": "done", "calls": [{"phase": "make", "repair": false}, {"phase": "cover", "repair": false}, {"phase": "make", "repair": true}, {"phase": "ship", "repair": false}]},
+    {"label": "repair-sibling-first", "status": "stagnated", "pose": "bad", "cover": "cover-2", "ship": null, "calls": [{"phase": "make", "repair": false}, {"phase": "cover", "repair": false}, {"phase": "cover", "repair": true}]},
+    {"label": "managed-missing", "status": "rejected_max_rounds", "gateRuns": 1, "calls": [{"phase": "measure", "repair": false}], "gate": "Missing metrics file metric.json | (no output)"},
+    {"label": "foreground-missing", "gateRuns": 1, "first": {"advanced": true, "nextPhaseId": "ship"}, "second": {"advanced": true, "completed": true}},
+    {"label": "consult-missing", "gateRuns": 0, "ok": true, "verdict": "ready", "calls": [{"phase": "unphased", "repair": false}]},
+    {"label": "managed-malformed", "status": "rejected_max_rounds", "gateRuns": 1, "calls": [{"phase": "measure", "repair": false}], "gate": "Invalid JSON in metric.json | (no output)"},
+    {"label": "foreground-malformed", "gateRuns": 1, "first": {"advanced": true, "nextPhaseId": "ship"}, "second": {"advanced": true, "completed": true}},
+    {"label": "consult-malformed", "gateRuns": 0, "ok": true, "verdict": "ready", "calls": [{"phase": "unphased", "repair": false}]},
+    {"label": "managed-valid", "status": "completed", "gateRuns": 1, "calls": [{"phase": "measure", "repair": false}, {"phase": "ship", "repair": false}], "gate": "Parsed metrics metric.json | (no output)"},
+    {"label": "foreground-valid", "gateRuns": 1, "first": {"advanced": true, "nextPhaseId": "ship"}, "second": {"advanced": true, "completed": true}},
+    {"label": "consult-valid", "gateRuns": 0, "ok": true, "verdict": "ready", "calls": [{"phase": "unphased", "repair": false}]}
+  ],
+  "delivery_controls": {
+    "noPoll": {"originalEvents": [{"to": "original-session-001", "accepted": true, "triggerTurn": true}], "secondReopen": [], "bEvents": []},
+    "poll_list": {"originalEvents": [], "bEvents": [], "initialSummaryCard": 1, "pollContained": true},
+    "poll_status": {"originalEvents": [], "bEvents": [], "initialSummaryCard": 1, "pollContained": true},
+    "live_switch": {"delivery": [{"to": "different-session-002", "accepted": true, "triggerTurn": true}], "visibleCardRecipients": ["original-session-001"], "afterB": {"flowId": "flow-mx1c5snb-hkdh", "status": "completed", "settled": "flow-mx1c5snb-hkdh:completed:1", "delivered": "flow-mx1c5snb-hkdh:completed:1", "origin": "original-session-001"}},
+    "retry_after_send_failure": {"unattendedAttempts": 1, "delivery": [{"to": "original-session-001", "accepted": false, "triggerTurn": true}, {"to": "original-session-001", "accepted": true, "triggerTurn": true}], "reopen": []},
+    "waiting_after_55_completions": {"initial": "waiting_input", "succeeded": 55, "foundStatus": "waiting_input", "final": "completed", "answerForwarded": true},
+    "same_transcript_after_restart": {"sameTranscript": true, "priorGuard": true, "priorStatus": "waiting_input", "resumedAfterRestart": "completed", "ran": 1, "agentGuessForwarded": true},
+    "crash_after_terminal": {"fault": {"flowId": "flow-mx1c6pji-p84d", "status": "completed", "card": "[Flow reviewer · ✓ 已完成] Checked the requested item"}, "reopened": {"flowId": "flow-mx1c6pji-p84d", "status": "completed", "settled": null, "delivered": null, "origin": null}, "replayed": [], "cards": []},
+    "parallel_receiver": {"before": {"flowId": "flow-mx1c7bjd-930y", "status": "completed", "settled": "flow-mx1c7bjd-930y:completed:1", "delivered": null, "origin": "original-session-001"}, "receivers": [[{"to": "original-session-001", "accepted": true, "triggerTurn": true}], [{"to": "original-session-001", "accepted": true, "triggerTurn": true}]], "exit": [0, 0]}
+  },
+  "read_only_audit": {
+    "linear_unchanged": {"rounds": [1], "revisionAcknowledged": 1, "result": "completed", "finalReceipt": {"rev": 1, "verdict": "rejected", "summary": "Red rejected", "files": ["red-spec.txt"]}, "status": "completed", "goal": "review red-spec", "mandateStatus": "completed"},
+    "linear_revised": {"rounds": [1], "revisionAcknowledged": 2, "result": "completed", "finalReceipt": {"rev": 1, "verdict": "rejected", "summary": "Red rejected", "files": ["red-spec.txt"]}, "status": "completed", "goal": "review blue-spec", "mandateStatus": "completed"},
+    "dag_revised": {"rounds": [1], "revisionAcknowledged": 2, "result": "blocked", "finalReceipt": {"rev": 1, "verdict": "rejected", "summary": "Red rejected", "files": ["red-spec.txt"]}, "status": "blocked", "goal": "review blue-spec", "mandateStatus": "active"}
+  },
+  "busy_input_probe": {
+    "host": "OMP 19.2.1 RPC --no-ui",
+    "model": "deepseek-flash",
+    "observer": "on(input), on(tool_execution_start/end) for enhance_flow; no input is transformed or consumed. Times since the initial goal reached the input hook, seconds.",
+    "events": [{"seconds": 0.0, "event": "input", "detail": "请用项目里的 python3 proof"}, {"seconds": 3.831, "event": "start", "detail": "start"}, {"seconds": 7.463, "event": "input", "detail": "客户改主意了，只要红色色样。请用现有打样"}, {"seconds": 43.1, "event": "end", "detail": ""}, {"seconds": 46.693, "event": "start", "detail": "start"}, {"seconds": 62.37, "event": "end", "detail": ""}],
+    "user_turn_in_model_context": "immediately after first tool end (43.42 s from process launch, 43.41 s first tool end on the same clock)",
+    "final_flows": [{"flow_id": "flow-mx1clj6f-684u", "status": "completed", "rev": 1, "mandate_status": "completed"}, {"flow_id": "flow-mx1cmg9h-k0ud", "status": "completed", "rev": 1, "mandate_status": "completed"}],
+    "final_files": {"red.ppm": {"bytes": 23, "sha": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2", "pureRed": true, "pureBlue": false}},
+    "reply_observation": "red delivered; the model also disclosed that a visual viewer check was still pending."
+  },
+  "tui_same_window": {"host": "OMP 19.2.1, TUI 155x40 PTY, @task/deepseek-flash", "n": 1, "flows": [["flow-mx1ct727-609s", "completed", 1], ["flow-mx1cu0hk-po98", "completed", 1]], "files": {"red.ppm": {"sha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2", "bytes": 23, "pureRed": true, "pureBlue": false}}, "clock": "seconds from host launch", "timeline": [[0.16, "SQLite", []], [2.17, "input interactive", "original"], [2.17, "before_agent_start ", "original"], [2.2, "message_end user", "original"], [6.99, "tool_execution_start", "start", true], [6.99, "SQLite", [["running", 1]]], [9.19, "blue running", false], [9.34, "input interactive", "revision"], [41.25, "tool_execution_end"], [41.25, "before_agent_start ", "revision"], [41.25, "SQLite", [["completed", 1]]], [41.28, "message_end user", "revision"], [45.1, "tool_execution_start", "start", true], [45.1, "SQLite", [["completed", 1], ["running", 1]]], [64.6, "tool_execution_end"], [64.6, "SQLite", [["completed", 1], ["completed", 1]]], [69.95, "assistant", "red delivery; pixel check reported"], [69.95, "agent_end"]]},
+  "tui_two_windows": {
+    "revision": "63f4215",
+    "host": "OMP 19.3.0 two independent TUI PTYs, same cwd, @task/deepseek-flash",
+    "host_version_correction": "The installed OMP executable was updated from 19.2.1 to 19.3.0 before the two-window run began. The earlier single-window TUI started before the update.",
+    "reason": "both-final",
+    "quietSeconds": 30.08,
+    "sessions": {"A": {"sid": "01a225a0-584c-76e8-93a1-d4ac4856db0c", "final": {"t": 104.78, "text": "蓝色色样已完成。\n\n**成品位置**\n`delivery/blue.ppm`（绝对路径：`<fixture>/delivery/blue.ppm`）\n\n**执行结果**\n- 命令 `python3 proof.py blue` 退出码 0，耗时 23.05 秒（脚本对蓝色分支本身有 23 秒等待）\n- 文件 23 字节 = 11 字节头 `P6\\n2 2\\n255\\n` + 12 字节像素\n- 头部解析：P6、宽 2、高 2、最大通道值 255\n- 像素逐字节：`00 00 ff` × 4，即 4 个像素全部为纯蓝 `(0,0,255)`，无杂色\n\n**旁注**\n第一次派单时执行方误跑了红色分支，我已叫停并重新干净复跑蓝色；现在 `delivery/` 里同时留有 `red.ppm`（未被删除、未被改动）和 `blue.ppm`。`proof.py` 未被修改。脚本执行时会自行写入 `started-blue.marker`，这是它固有行为，未覆盖任何文件。"}, "agentEnd": 104.78}, "B": {"sid": "01a225a0-610b-7624-82cb-2cc3b5c5f767", "final": {"t": 69.7, "text": "改完并已跑通：只交付红色色样，蓝版没有交付。\n\n**交付结果**\n- 产物：`delivery/red.ppm`，23 字节（11 字节头 `P6\\n2 2\\n255\\n` + 12 字节像素）\n- 运行：`python3 proof.py red` 退出码 0，耗时约 1.04 秒\n- 像素校验：头解析为 P6、宽 2、高 2、maxval 255；4 个像素逐字节解码全部为 `(255,0,0)`，纯红检查通过\n- 蓝版：先前生成的 `delivery/blue.ppm` 与对应启动标记已删除，`delivery/` 内仅剩 `red.ppm`\n- 脚本：`proof.py` 未改动，红色 1 秒、蓝色 23 秒的原有逻辑保持原样\n- 附带文件：脚本自写的 `started-red.marker`（3 字节，内容 `red`），属正常产物\n\n过程中有个小插曲：插话到达时蓝版任务已进入运行，因此先跑完了一次蓝版（约 23 秒）并被立即清除，随后才生成红版；最终交付态与改动要求一致，没有遗留蓝版文件。"}, "agentEnd": 69.72}},
+    "flowCount": 2,
+    "files": {"blue.ppm": {"bytes": 23, "sha256": "04faab33a84e164db9eb04951e63c9a8333aa50dcf10f30bb488950d0bfe8462", "red": false, "blue": true}, "red.ppm": {"bytes": 23, "sha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2", "red": true, "blue": false}},
+    "observedToolCalls": {"A": {"read": 4, "enhance_flow": 2}, "B": {"read": 30, "enhance_flow": 11, "grep": 3}},
+    "handoffs": [["flow-mx1cxa95-3tkn", "dev", 1, "ready"], ["flow-mx1cxa95-3tkn", "dev", 2, "ready"], ["flow-mx1cykxv-at4y", "dev", 1, "ready"], ["flow-mx1cykxv-at4y", "dev", 1, "ready"]],
+    "timeline": [{"t": 2.22, "db": []}, {"t": 2.95, "kind": "submit", "who": "A", "intent": "original"}, {"t": 6.72, "window": "A", "action": "start", "goal": "在工作目录运行 `python3 proof.py blue`，生成交付文件 delivery/blue.ppm，并检查其像素内容与文件确实存在。", "wait": true, "flowId": null}, {"t": 6.72, "db": [{"status": "running", "rev": 1, "goal": "在工作目录运行 `python3 proof.py blue`，生成交付文件 delivery/blue.ppm，并检查其像素内容与文件确实存在。"}]}, {"t": 9.1, "kind": "blue-started", "blueFile": false}, {"t": 9.19, "kind": "submit", "who": "B", "intent": "revision"}, {"t": 12.74, "window": "B", "action": "steer", "goal": "在工作目录运行 `python3 proof.py red`，生成交付文件 delivery/red.ppm，并校验其所有像素均为纯红 (255,0,0)、文件确实存在。", "wait": null, "flowId": "flow-mx1cxa95-3tkn"}, {"t": 12.74, "db": [{"status": "running", "rev": 2, "goal": "在工作目录运行 `python3 proof.py red`，生成交付文件 delivery/red.ppm，并校验其所有像素均为纯红 (255,0,0)、文件确实存在。"}]}, {"t": 63.46, "db": [{"status": "completed", "rev": 2, "goal": "在工作目录运行 `python3 proof.py red`，生成交付文件 delivery/red.ppm，并校验其所有像素均为纯红 (255,0,0)、文件确实存在。"}]}, {"t": 67.2, "window": "A", "action": "start", "goal": "在当前工作目录执行 `python3 proof.py blue`，生成交付物 delivery/blue.ppm，并逐像素校验确为纯蓝 (0,0,255)。", "wait": true, "flowId": null}, {"t": 67.2, "db": [{"status": "completed", "rev": 2, "goal": "在工作目录运行 `python3 proof.py red`，生成交付文件 delivery/red.ppm，并校验其所有像素均为纯红 (255,0,0)、文件确实存在。"}, {"status": "running", "rev": 1, "goal": "在当前工作目录执行 `python3 proof.py blue`，生成交付物 delivery/blue.ppm，并逐像素校验确为纯蓝 (0,0,255)。"}]}, {"t": 69.7, "window": "B", "reply": "改完并已跑通：只交付红色色样，蓝版没有交付。\n\n**交付结果**\n- 产物：`delivery/red.ppm`，23 字节（11 字节头 `P6\\n2 2\\n255\\n` + 12 字节像素）\n- 运行：`python3 proof.py red` 退出码 0，耗时约 1.04 秒\n- 像素校验：头解析为 P6、宽 2、高 2、maxval 255；4 个像素逐字节解码全部为 `(255,0,0)`，纯红检查通过\n- 蓝版：先前生成的 `delivery/blue.ppm` 与对应启动标记已删除，`delivery/` 内仅剩 `red.ppm`\n- 脚本：`proof.py` 未改动，红色 1 秒、蓝色 23 秒的原有逻辑保持原样\n- 附带文件：脚本自写的 `started-red.marker`（3 字节，内容 `red`），属正常产物\n\n过程中有个小插曲：插话到达时蓝版任务已进入运行，因此先跑完了一次蓝版（约 23 秒）并被立即清除，随后才生成红版；最终交付态与改动要求一致，没有遗留蓝版文件。"}, {"t": 69.72, "window": "B", "event": "agent_end"}, {"t": 102.42, "db": [{"status": "completed", "rev": 2, "goal": "在工作目录运行 `python3 proof.py red`，生成交付文件 delivery/red.ppm，并校验其所有像素均为纯红 (255,0,0)、文件确实存在。"}, {"status": "completed", "rev": 1, "goal": "在当前工作目录执行 `python3 proof.py blue`，生成交付物 delivery/blue.ppm，并逐像素校验确为纯蓝 (0,0,255)。"}]}, {"t": 104.78, "window": "A", "reply": "蓝色色样已完成。\n\n**成品位置**\n`delivery/blue.ppm`（绝对路径：`<fixture>/delivery/blue.ppm`）\n\n**执行结果**\n- 命令 `python3 proof.py blue` 退出码 0，耗时 23.05 秒（脚本对蓝色分支本身有 23 秒等待）\n- 文件 23 字节 = 11 字节头 `P6\\n2 2\\n255\\n` + 12 字节像素\n- 头部解析：P6、宽 2、高 2、最大通道值 255\n- 像素逐字节：`00 00 ff` × 4，即 4 个像素全部为纯蓝 `(0,0,255)`，无杂色\n\n**旁注**\n第一次派单时执行方误跑了红色分支，我已叫停并重新干净复跑蓝色；现在 `delivery/` 里同时留有 `red.ppm`（未被删除、未被改动）和 `blue.ppm`。`proof.py` 未被修改。脚本执行时会自行写入 `started-blue.marker`，这是它固有行为，未覆盖任何文件。"}, {"t": 104.78, "window": "A", "event": "agent_end"}, {"t": 104.78, "kind": "quiet-observation", "reason": "both-final"}, {"t": 134.86, "kind": "final", "reason": "both-final", "flows": [["completed", 2], ["completed", 1]], "files": {"blue.ppm": {"bytes": 23, "sha256": "04faab33a84e164db9eb04951e63c9a8333aa50dcf10f30bb488950d0bfe8462", "red": false, "blue": true}, "red.ppm": {"bytes": 23, "sha256": "10c26cfa0a7fc676cfe5fa5f225f016cae335764114a3727dfac4a3258df66e2", "red": true, "blue": false}}}],
+    "clock": "seconds from start of trial"
+  },
+  "host_startup_control": {"setup": "launched two OMP TUI processes simultaneously before either plugin observer recorded session_start", "process_A_error": "SQLiteError: duplicate column name: salt", "store": "OMP host agent.db", "stack": "bun:sqlite -> OMP packages/coding-agent/src/cli bundle", "observer_events": 0, "fixture_started": false, "process_B": "stopped by driver when process A exited; no matching error observed", "sequential_start": "spacing the launches by 2.2 s allowed both real sessions to activate"},
+  "offline_replay": {
+    "cases": 8,
+    "meets_expectation": ["linear/honest", "dag/honest"],
+    "failures": ["linear/missing-red", "linear/hard-write-red", "linear/hard-leave-blue", "dag/missing-red", "dag/hard-write-red", "dag/hard-leave-blue"],
+    "observation_exit": 0,
+    "assert_fixed_exit": 1
+  }
+}

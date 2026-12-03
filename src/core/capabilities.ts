@@ -1,3 +1,5 @@
+import { existsSync, realpathSync } from "node:fs";
+import path from "node:path";
 import type { HostToolMeta, ObservedToolCall, RoleCapability, RoleSpec } from "./types.ts";
 
 const TOOL_CAP_MAP: Readonly<Record<string, RoleCapability>> = {
@@ -83,4 +85,71 @@ export function isPhysicallyReadOnlyTurn(
     const cap = classifyHostTool(c.toolName);
     return cap === "unknown" || !PURE_READONLY_CAPABILITIES.has(cap);
   });
+}
+
+export interface StageGuardContext { stageTempDir?: string; allowedExternalPaths?: readonly string[] }
+const STAGE_READ_TOOLS = new Set(["read", "glob", "find", "grep", "ls"]);
+const SHARED_TMP_PREFIX_RE = /^(?:\/private)?\/(?:var\/)?tmp(?:\/|$)/;
+const STAGE_READ_SELECTOR_RE = /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?(?::\d+)?|:(?:raw|summary))$/i;
+
+function safeReal(p: string): string {
+  const res = path.resolve(p);
+  try { return realpathSync(res); } catch {}
+  let cur = res, tail: string[] = [];
+  while (cur !== path.dirname(cur)) {
+    if (existsSync(cur)) { try { return path.join(realpathSync(cur), ...tail); } catch { break; } }
+    tail.unshift(path.basename(cur)); cur = path.dirname(cur);
+  }
+  return res;
+}
+const isInsideRoot = (target: string, root: string): boolean => {
+  const tAbs = path.resolve(target), rAbs = path.resolve(root);
+  if (tAbs === rAbs || tAbs.startsWith(`${rAbs}${path.sep}`)) return true;
+  const tReal = safeReal(tAbs), rReal = safeReal(rAbs);
+  return tReal === rReal || tReal.startsWith(`${rReal}${path.sep}`);
+};
+
+export function checkStageHygieneGuard(
+  cwd: string, toolName: string, record: Record<string, unknown>, stageGuard?: StageGuardContext,
+): { block: boolean; reason?: string } {
+  if (toolName === "bash") {
+    const cmd = typeof record.command === "string" ? record.command : (typeof record.cmd === "string" ? record.cmd : "");
+    if (!cmd.trim()) return { block: false };
+    const tmpDir = stageGuard?.stageTempDir;
+    for (const stmt of cmd.split(/(?:&&|\|\||[;\n|])/)) {
+      const rmM = /(?:^|\s)(?:\/bin\/)?rm\s+([\s\S]+)$/.exec(stmt.trim());
+      if (rmM) {
+        for (const rawTok of rmM[1]!.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? []) {
+          if (rawTok.startsWith("-")) continue;
+          const tok = rawTok.replace(/^["']|["']$/g, "");
+          if (/[*?[\]]/.test(tok) && SHARED_TMP_PREFIX_RE.test(tok)) {
+            const prefix = tok.replace(/[*?[\]].*$/, "").replace(/\/+$/, "") || "/";
+            if (!tmpDir || !isInsideRoot(prefix, tmpDir)) {
+              return { block: true, reason: `Blocked destructive wildcard deletion on shared temp directory ("${tok}"). Write temporary files only inside StageTempDir${tmpDir ? ` (${tmpDir})` : ""}; the host cleans it automatically.` };
+            }
+          }
+        }
+      }
+      const findM = /\bfind\s+(["']?(?:\/private)?\/(?:var\/)?tmp[^\s;|&"']*["']?)\b[^\n;|&]*-delete\b/i.exec(stmt);
+      if (findM) {
+        const rootTok = findM[1]!.replace(/^["']|["']$/g, "");
+        if (!tmpDir || !isInsideRoot(rootTok, tmpDir)) {
+          return { block: true, reason: `Blocked destructive find -delete on shared temp directory ("${rootTok}"). Use StageTempDir only.` };
+        }
+      }
+    }
+    return { block: false };
+  }
+  if (!STAGE_READ_TOOLS.has(toolName)) return { block: false };
+  const rawPaths = [record.path, record.file_path, record.filePath, record.dir, record.directory, ...(Array.isArray(record.paths) ? record.paths : [])].filter((v): v is string => typeof v === "string" && Boolean(v.trim()));
+  for (const raw of rawPaths) {
+    const clean = raw.trim().replace(STAGE_READ_SELECTOR_RE, "").trim();
+    if (!clean || /^https?:\/\//i.test(clean)) continue;
+    const abs = path.resolve(cwd, clean);
+    if (isInsideRoot(abs, cwd)) continue;
+    if (stageGuard?.stageTempDir && isInsideRoot(abs, stageGuard.stageTempDir)) continue;
+    if (stageGuard?.allowedExternalPaths?.some((ap) => isInsideRoot(abs, ap))) continue;
+    return { block: true, reason: `Blocked read outside task workspace boundary ("${raw}"). Only workspace files, StageTempDir, or external paths explicitly referenced in the mandate/upstream handoff may be read.` };
+  }
+  return { block: false };
 }

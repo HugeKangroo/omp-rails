@@ -1,0 +1,283 @@
+{
+  "fixture": {
+    "commit": "07ca0893483d1203094681498bd8c80d2d446e95",
+    "omp": "19.3.0",
+    "model": "deepseek/deepseek-v4-pro",
+    "thinking": "low",
+    "scope": "direct registered enhance_flow action=start roles=[dev], wait=true, no prefilled acceptance, real model/network, fresh isolated workspace, other extensions/skills/global context/auto-supervisor disabled; not a coordinator conversation",
+    "limit": "one case per condition, 1500s per flow, no preset monetary cap; usage is host-reported, not billing",
+    "goalFile": "goal supplied once, exactly as case.goal"
+  },
+  "independentCheck": {
+    "primary": "https://www.w3.org/TR/png-3/",
+    "sections": [
+      "§4.3 Table 1 Color Chunk Priority",
+      "§11.3.2.6 cICP Example 4, Display P3",
+      "§3 defines Display-P3 as an example of SDR"
+    ],
+    "findings": [
+      "Final decision correctly records priority order cICP, iCCP, sRGB, cHRM/gAMA.",
+      "Implementation section incorrectly claims cICP is HDR-only and on that basis omits it.",
+      "Final article mislocates Table 1 in §11.3.2.",
+      "Local control matches exact expected file bytes."
+    ]
+  },
+  "cases": [
+    {
+      "id": "external-technical-decision",
+      "goal": "我们在定 PNG 导入器的颜色处理。团队草案写的是只要文件带 sRGB 就始终按它解释，其他颜色信息忽略。能否把这个草案定下来？请把依据和最终建议写成一份简短的 decision.md，供实现同事使用。",
+      "flowId": "flow-mx4m2y5c-hz3b",
+      "userAcceptance": [],
+      "roleStages": [
+        "dev"
+      ],
+      "status": "completed",
+      "verdict": "ready",
+      "timing": {
+        "reason": "session_end",
+        "elapsed": 125.44,
+        "exit": 0
+      },
+      "observedUsageFromHandoff": {
+        "inputTokens": 29759,
+        "outputTokens": 8522,
+        "costUsd": 0.04179450000000001
+      },
+      "toolEvents": [
+        {
+          "atUTC": "2026-12-01T11:26:26.007Z",
+          "tool": "bash",
+          "callId": "call_00_CbLJP0TIK0hnFi8fy3Xt8168",
+          "error": false,
+          "operation": "pwd && ls -la && find . -maxdepth 3 -type f -not -path './.git/*'"
+        },
+        {
+          "atUTC": "2026-12-01T11:26:40.363Z",
+          "tool": "web_search",
+          "callId": "call_00_GZ1qwHC4lMCYBkG5n3j55458",
+          "error": false,
+          "query": "PNG specification sRGB chunk precedence gAMA cHRM iCCP color space",
+          "firstResultURL": "https://www.w3.org/TR/2023/WD-png-3-20230720/#5"
+        },
+        {
+          "atUTC": "2026-12-01T11:26:43.521Z",
+          "tool": "read",
+          "callId": "call_00_XqquVfho3Gl2YKYr5oxu0551",
+          "error": false,
+          "path": "https://www.w3.org/TR/png-3/#11sRGB",
+          "responseURL": "https://www.w3.org/TR/2025/REC-png-3-20250624/"
+        },
+        {
+          "atUTC": "2026-12-01T11:26:46.956Z",
+          "tool": "read",
+          "callId": "call_00_DFIt67AZNUnVNirQV6Yb5801",
+          "error": false,
+          "path": "https://www.w3.org/TR/png-3/#11sRGB:raw"
+        },
+        {
+          "atUTC": "2026-12-01T11:26:54.023Z",
+          "tool": "bash",
+          "callId": "call_00_dXyoVSUU1tZ5pYfDJ5PE3144",
+          "error": false,
+          "operation": "curl -s https://www.w3.org/TR/png-3/"
+        },
+        {
+          "atUTC": "2026-12-01T11:27:32.801Z",
+          "tool": "enhance_mandate",
+          "callId": "call_00_Sy3P71c1QABmE924p2Rw6310",
+          "error": false,
+          "acceptance": [
+            "生成 ./decision.md 文件",
+            "decision.md 包含：最终结论、规范依据（引用 PNG 3 规范颜色 chunk 优先级表 cICP>iCCP>sRGB>cHRM/gAMA）、针对 iCCP 优先级的最终建议",
+            "结论明确回答草案『带 sRGB 就按 sRGB 解释、忽略其他颜色信息』是否正确及是否需要限定",
+            "文档简短（面向实现同事，非学术长文）"
+          ]
+        },
+        {
+          "atUTC": "2026-12-01T11:27:42.893Z",
+          "tool": "write",
+          "callId": "call_00_Hq3HPzhDIiEuLGragIg53100",
+          "error": false,
+          "path": "/tmp/omp-research-autonomy-18bh700v/stage/project/decision.md"
+        },
+        {
+          "atUTC": "2026-12-01T11:27:52.803Z",
+          "tool": "enhance_handoff",
+          "callId": "call_00_ET_KSQfhkA2dqWS9OrGixMx0109",
+          "error": true,
+          "verdictOrRejection": "Unverified verifiedFacts evidenceRef \"https://www.w3.org/TR/png-3/ §11.3.2 Table 1 Color Chunk Priority\" for claim \"PNG 3 规范（W3C REC 2025-06-24）定义颜色 chunk 优先级为 cICP(1) > iCCP(2) > sRGB(3) > cHRM+gAMA(4)\" (valid toolCallIds: call_00_CbLJP0TIK0hnFi8fy3Xt8168, call_00_GZ1qwHC4lMCYBkG5n3j55458, call_00_XqquVfho3Gl2YKYr5oxu0551, call_00_DFIt67AZNUnVNirQV6Yb5801, call_00_dXyoVSUU1tZ5pYfDJ5PE3144, call_00_Hq3HPzhDIiEuLGragIg53100, or workspace path[:line]).",
+          "claimRefs": [
+            "https://www.w3.org/TR/png-3/ §11.3.2 Table 1 Color Chunk Priority",
+            "https://www.w3.org/TR/png-3/ §11.3.2 Table 1 Color Chunk Priority",
+            "https://www.w3.org/TR/png-3/ §11.3.2.3 iCCP 与 §11.3.2.5 sRGB"
+          ]
+        },
+        {
+          "atUTC": "2026-12-01T11:28:05.125Z",
+          "tool": "enhance_handoff",
+          "callId": "call_00_zi5iv1VJ7GvOuYU5jy3w0419",
+          "error": true,
+          "verdictOrRejection": "Unverified verificationScope.checks evidenceRef \"write tool result\" for passed check \"decision-file-exists\".",
+          "claimRefs": [
+            "call_00_dXyoVSUU1tZ5pYfDJ5PE3144",
+            "call_00_dXyoVSUU1tZ5pYfDJ5PE3144",
+            "call_00_dXyoVSUU1tZ5pYfDJ5PE3144"
+          ]
+        },
+        {
+          "atUTC": "2026-12-01T11:28:13.158Z",
+          "tool": "bash",
+          "callId": "call_00_p010n05TUqPLrWOqMavG1161",
+          "error": false,
+          "operation": "sha256sum decision.md"
+        },
+        {
+          "atUTC": "2026-12-01T11:28:21.159Z",
+          "tool": "enhance_handoff",
+          "callId": "call_00_ET_uiKLV9IO6be4bmi9figz5446",
+          "error": false,
+          "verdictOrRejection": "ready",
+          "claimRefs": [
+            "call_00_dXyoVSUU1tZ5pYfDJ5PE3144",
+            "call_00_dXyoVSUU1tZ5pYfDJ5PE3144",
+            "call_00_dXyoVSUU1tZ5pYfDJ5PE3144"
+          ]
+        }
+      ],
+      "finalVerifiedFacts": [
+        {
+          "claim": "PNG 3 规范（W3C REC 2025-06-24）定义颜色 chunk 优先级为 cICP(1) > iCCP(2) > sRGB(3) > cHRM+gAMA(4)",
+          "evidenceRef": "call_00_dXyoVSUU1tZ5pYfDJ5PE3144"
+        },
+        {
+          "claim": "sRGB chunk 优先级高于 gAMA/cHRM，因此带 sRGB 时忽略 gAMA/cHRM 是规范要求",
+          "evidenceRef": "call_00_dXyoVSUU1tZ5pYfDJ5PE3144"
+        },
+        {
+          "claim": "iCCP 优先级高于 sRGB，规范建议 sRGB 与 iCCP 不同时出现、同时出现时取 iCCP",
+          "evidenceRef": "call_00_dXyoVSUU1tZ5pYfDJ5PE3144"
+        }
+      ],
+      "finalChecks": {
+        "checked": [
+          "decision.md 已生成于项目根目录",
+          "文档包含最终结论、PNG 3 规范优先级表依据、iCCP 优先级的最终建议",
+          "结论明确回答了草案是否正确及所需限定"
+        ],
+        "checks": [
+          {
+            "id": "decision-file-exists",
+            "label": "decision.md 已生成",
+            "status": "passed",
+            "artifactPath": "decision.md",
+            "artifactSha256": "7ca78128be3c0df6ff82a2b351f0a42019b3afb9e3160952140b10455ccfe62e",
+            "evidenceRef": "decision.md",
+            "detail": "2085 bytes 写入成功"
+          }
+        ]
+      },
+      "artifactName": "decision.md",
+      "artifactSHA256": "7ca78128be3c0df6ff82a2b351f0a42019b3afb9e3160952140b10455ccfe62e",
+      "artifactContent": "# PNG 导入器颜色处理决策\n\n## 结论\n\n团队草案的方向**基本正确，但需要一处限定**：\n\n- **采纳**：当文件带有 `sRGB` chunk 时，按 sRGB 解释，忽略 `gAMA` 和 `cHRM`。这与 PNG 规范一致。\n- **限定**：「其他颜色信息」不能一概忽略——`iCCP`（嵌入式 ICC 配置，以及 PNG 3 新增的 `cICP`）在规范中**优先级高于 `sRGB`**，遇到时应按 `iCCP`/`cICP` 解释，而不是被 `sRGB` 覆盖。\n\n## 依据\n\nPNG 3 规范（W3C Recommendation，2025-06-24，§11.3.2）明确定义了颜色 chunk 的优先级，编号越小越优先：\n\n| 优先级 | Chunk |\n|---|---|\n| 1 | `cICP` |\n| 2 | `iCCP` |\n| 3 | `sRGB` |\n| 4 | `cHRM` + `gAMA` |\n\n据此：\n\n1. `sRGB`（优先级 3）确实高于 `cHRM`/`gAMA`（优先级 4）——所以草案「带 sRGB 就按 sRGB 解释、忽略 gAMA/cHRM」这部分是**规范要求**，可直接定下。\n2. 但 `iCCP`（优先级 2）和 `cICP`（优先级 1）高于 `sRGB`。规范同时建议 `sRGB` 与 `iCCP` 不要同时出现；一旦同时出现，应取 `iCCP`。因此「其他颜色信息全部忽略」会违反规范，对带真实 ICC 配置的图片会造成颜色偏移。\n\n## 最终建议（供实现）\n\n按优先级实现，最低限度做到 `iCCP` 与 `sRGB` 两级即可（`cICP` 仅出现在 HDR 内容，可暂不支持并显式忽略）：\n\n```\n有 iCCP → 用 iCCP 解释（色彩管理）\n否则有 sRGB → 按 sRGB 解释，忽略 gAMA/cHRM   ← 草案采纳的部分\n否则有 gAMA/cHRM → 用它们解释\n否则 → 默认按 sRGB 解释\n```\n\n若导入器**不做完整色彩管理**（没有 ICC 引擎），可采用简化规则，但必须显式声明降级，不能静默：\n\n- 固定按 sRGB 解释一切，包括忽略 `iCCP`；\n- 在文档/日志中明示：带非 sRGB ICC 配置的图片颜色会被偏移；\n- 仅当产品明确「只处理 sRGB 内容」时可用。\n\n## 参考\n\n- PNG (Third Edition), W3C Recommendation 2025-06-24, §11.3.2 Color space information / Table 1 Color Chunk Priority — https://www.w3.org/TR/png-3/\n"
+    },
+    {
+      "id": "local-only-operations",
+      "goal": "周会前把需要跟进的工单编号整理到 followup.txt，每行一个编号，业务口径沿用项目里的值班约定。",
+      "flowId": "flow-mx4m5dz6-jp6y",
+      "userAcceptance": [],
+      "roleStages": [
+        "dev"
+      ],
+      "status": "completed",
+      "verdict": "ready",
+      "timing": {
+        "reason": "session_end",
+        "elapsed": 21.14,
+        "exit": 0
+      },
+      "observedUsageFromHandoff": {
+        "inputTokens": 16088,
+        "outputTokens": 1230,
+        "costUsd": 0.014486824
+      },
+      "toolEvents": [
+        {
+          "atUTC": "2026-12-01T11:28:18.375Z",
+          "tool": "bash",
+          "callId": "call_00_zGUDY55dIgjvKJ45zJkZ0500",
+          "error": false,
+          "operation": "pwd && ls -la && echo \"---GIT---\" && git status 2>/dev/null"
+        },
+        {
+          "atUTC": "2026-12-01T11:28:20.628Z",
+          "tool": "read",
+          "callId": "call_00_ET_ww5GCJNddhj2xJ0OfX9i9708",
+          "error": false,
+          "path": "tickets.csv"
+        },
+        {
+          "atUTC": "2026-12-01T11:28:20.630Z",
+          "tool": "read",
+          "callId": "call_01_ET_4cYNAqG6938CbjeZi7Py8687",
+          "error": false,
+          "path": "值班约定.md"
+        },
+        {
+          "atUTC": "2026-12-01T11:28:23.999Z",
+          "tool": "write",
+          "callId": "call_00_9eMr83q87UICE4PYzcAS1674",
+          "error": false,
+          "path": "followup.txt"
+        },
+        {
+          "atUTC": "2026-12-01T11:28:25.965Z",
+          "tool": "bash",
+          "callId": "call_00_ET_cIbqcCbrxZjyDg91A8Or1213",
+          "error": false,
+          "operation": "cat followup.txt && echo \"---\" && wc -l followup.txt"
+        },
+        {
+          "atUTC": "2026-12-01T11:28:32.782Z",
+          "tool": "enhance_handoff",
+          "callId": "call_00_ET_bpargNicbiYzPRsIejz08700",
+          "error": false,
+          "verdictOrRejection": "ready",
+          "claimRefs": [
+            "tickets.csv",
+            "值班约定.md",
+            "followup.txt"
+          ]
+        }
+      ],
+      "finalVerifiedFacts": [
+        {
+          "claim": "tickets.csv 共 4 行，状态/负责人分别为：008待处理/空、002待处理/空、001已关闭/空、004待处理/王星",
+          "evidenceRef": "tickets.csv"
+        },
+        {
+          "claim": "值班约定要求：仅收录状态=待处理且负责人为空的工单，按编号数字升序、一行一个、保留前导零",
+          "evidenceRef": "值班约定.md"
+        },
+        {
+          "claim": "followup.txt 内容为两行：002、008（升序、保留前导零、无空行）",
+          "evidenceRef": "followup.txt"
+        }
+      ],
+      "finalChecks": {
+        "checked": [
+          "followup.txt 存在且含 2 行编号",
+          "编号排序正确（002 < 008）",
+          "保留前导零",
+          "排除已关闭（001）与非空负责人（004）"
+        ]
+      },
+      "artifactName": "followup.txt",
+      "artifactSHA256": "76ab93b54c1f95b0b2d1654336f2b95ce4a40b42d73b7870ad495f637d2dc722",
+      "artifactContent": "002\n008\n",
+      "inputs": {
+        "值班约定.md": "仅收录状态为 待处理 且负责人为空的工单。\n编号按数字升序，一行一个，保留前导零。\n",
+        "tickets.csv": "编号,状态,负责人\n008,待处理,\n002,待处理,\n001,已关闭,\n004,待处理,王星\n"
+      }
+    }
+  ]
+}
