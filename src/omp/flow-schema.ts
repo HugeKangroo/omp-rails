@@ -9,6 +9,14 @@ export interface SchemaKitLike {
   obj: (props: Record<string, unknown>, req: string[]) => unknown;
 }
 
+function buildBriefSchema(kit: SchemaKitLike): unknown {
+  const briefObj = kit.obj(
+    { owns: kit.str(), nonGoals: kit.arr(kit.str()), acceptance: kit.arr(kit.str()), contextRefs: kit.arr(kit.str()) },
+    ["owns", "acceptance"],
+  );
+  return kit.anyOf ? kit.anyOf([kit.str(), briefObj]) : kit.str();
+}
+
 function buildSharedCheckSchemas(kit: SchemaKitLike) {
   const checkAssertionSchema = kit.obj(
     {
@@ -49,12 +57,9 @@ function buildSharedCheckSchemas(kit: SchemaKitLike) {
   return { checkAssertionSchema, coverageSchema, evidenceContractSchema };
 }
 
-function buildNodeSchema(kit: SchemaKitLike, checks: ReturnType<typeof buildSharedCheckSchemas>) {
-  const briefObj = kit.obj(
-    { owns: kit.str(), nonGoals: kit.arr(kit.str()), acceptance: kit.arr(kit.str()), contextRefs: kit.arr(kit.str()) },
-    ["owns", "acceptance"],
-  );
-  const brief = kit.anyOf ? kit.anyOf([kit.str(), briefObj]) : kit.str();
+export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
+  const brief = buildBriefSchema(kit);
+  const checks = buildSharedCheckSchemas(kit);
   const landingEnum = kit.en(["apply", "branch_preview"]);
   const wsEnum = kit.en(["inherit", "worktree"]);
   const gateCfg = kit.obj(
@@ -99,9 +104,6 @@ function buildNodeSchema(kit: SchemaKitLike, checks: ReturnType<typeof buildShar
       tools: kit.arr(kit.str()),
       writableScope: kit.arr(kit.str()),
       requiredChecks: kit.arr(kit.str()),
-      expectedCoverage: kit.arr(checks.coverageSchema),
-      evidenceContracts: kit.arr(checks.evidenceContractSchema),
-      checkAssertions: kit.arr(checks.checkAssertionSchema),
       workspace: wsEnum,
       sessionMode: kit.en(["fresh", "reuse"]),
       sessionGroup: kit.str(),
@@ -125,16 +127,9 @@ function buildNodeSchema(kit: SchemaKitLike, checks: ReturnType<typeof buildShar
       tools: kit.arr(kit.str()),
       writableScope: kit.arr(kit.str()),
       workspace: wsEnum,
-      fallbackModels: kit.arr(kit.str()),
     },
     ["role", "brief"],
   );
-  return { brief, landingEnum, gateCfg, presetMergeCfg: kit.obj(mergeProps, []), nodeSchema, shardSchema };
-}
-
-export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
-  const checks = buildSharedCheckSchemas(kit);
-  const { brief, landingEnum, gateCfg, presetMergeCfg, nodeSchema, shardSchema } = buildNodeSchema(kit, checks);
   const policiesSchema = kit.obj(
     {
       maxConcurrency: kit.num(),
@@ -158,16 +153,16 @@ export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
       workers: kit.arr(shardSchema),
       adversaries: kit.arr(shardSchema),
       verifierRole: kit.str(),
-      contract: kit.obj({ id: kit.str(), role: kit.str(), brief, writableScope: kit.arr(kit.str()) }, ["brief"]),
-      merge: presetMergeCfg,
+      contract: kit.obj({ id: kit.str(), role: kit.str(), brief: kit.str(), writableScope: kit.arr(kit.str()) }, ["brief"]),
+      merge: kit.obj(mergeProps, []),
       gate: gateCfg,
-      joinRole: kit.obj({ id: kit.str(), role: kit.str(), title: kit.str(), brief }, ["role"]),
+      joinRole: kit.obj({ id: kit.str(), role: kit.str(), title: kit.str(), brief: kit.str() }, ["role"]),
       landingMode: landingEnum,
       gateCommand: kit.str(),
       reviewerRole: kit.str(),
       scorerCommand: kit.str(),
       workerRole: kit.str(),
-      workerBrief: brief,
+      workerBrief: kit.str(),
       metricsPath: kit.str(),
       deliveryNodeId: kit.str(),
       constraints: kit.arr(kit.str()),
@@ -191,14 +186,7 @@ export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
 }
 
 export function buildFlowStatusParameters(kit: SchemaKitLike): unknown {
-  return kit.obj(
-    {
-      flowId: kit.str(),
-      cwd: kit.str(),
-      list: kit.bool(),
-    },
-    [],
-  );
+  return kit.obj({ flowId: kit.str(), cwd: kit.str(), list: kit.bool() }, []);
 }
 
 export function buildFlowSteerParameters(kit: SchemaKitLike): unknown {
@@ -232,11 +220,27 @@ export function buildFlowSteerParameters(kit: SchemaKitLike): unknown {
 }
 
 export function buildFlowControlParameters(kit: SchemaKitLike): unknown {
-  const checks = buildSharedCheckSchemas(kit);
-  const { nodeSchema } = buildNodeSchema(kit, checks);
+  const patchNodeSchema = kit.obj(
+    {
+      id: kit.str(),
+      title: kit.str(),
+      kind: kit.en(["role", "gate", "merge", "human"]),
+      role: kit.str(),
+      dependsOn: kit.arr(kit.str()),
+      join: kit.en(["all", "any"]),
+      brief: buildBriefSchema(kit),
+      tools: kit.arr(kit.str()),
+      writableScope: kit.arr(kit.str()),
+      requiredChecks: kit.arr(kit.str()),
+      workspace: kit.en(["inherit", "worktree"]),
+      gate: kit.obj({ command: kit.str(), timeoutSec: kit.num(), repairTargetNodeId: kit.str() }, ["command"]),
+      human: kit.obj({ prompt: kit.str(), options: kit.arr(kit.str()), mode: kit.en(["approval", "input"]) }, ["prompt"]),
+    },
+    ["id"],
+  );
   const patchSchema = kit.obj(
     {
-      addNodes: kit.arr(nodeSchema),
+      addNodes: kit.arr(patchNodeSchema),
       skipNodeIds: kit.arr(kit.str()),
       rewireDeps: kit.arr(kit.obj({ nodeId: kit.str(), dependsOn: kit.arr(kit.str()) }, ["nodeId", "dependsOn"])),
     },
