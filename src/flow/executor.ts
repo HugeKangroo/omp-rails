@@ -247,6 +247,7 @@ export async function executeFlowGraph(
       if (res.status === "stalled") {
         pushEvent({
           type: "NODE_STALLED", nodeId: cmd.nodeId, stageId: cmd.stageId, idleSec: res.idleSec, currentModel: res.modelLabel,
+          ...("noProgress" in res && res.noProgress ? { noProgress: true } : {}),
           ...(res.observedUsage ? { observedUsage: res.observedUsage } : {}),
         });
         return;
@@ -255,6 +256,7 @@ export async function executeFlowGraph(
         type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, stageId: cmd.stageId, error: res.reason,
         retryable: res.status === "host_error" ? Boolean(res.retryable) : false,
         ...(res.status === "host_error" && res.modelLabel ? { currentModel: res.modelLabel } : {}),
+        ...("noProgress" in res && res.noProgress ? { noProgress: true } : {}),
         ...(res.observedUsage ? { observedUsage: res.observedUsage } : {}),
       });
       return;

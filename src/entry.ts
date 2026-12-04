@@ -9,9 +9,10 @@ import { backupProtectedMediaBaselines } from "./flow/media-check.ts";
 import type { RoleSessionRunner } from "./flow/orchestrator.ts";
 import { reconcileJobs } from "./jobs/runner.ts";
 import { registerEnhanceCommands } from "./omp/commands.ts";
+import { isAdvisorAgentCtx } from "./omp/flow-input-sync.ts";
 import { adaptOmpHost } from "./omp/host-adapter.ts";
 import { createWorkspaceHub } from "./omp/hub.ts";
-import { turnFailedOrAborted } from "./omp/session.ts";
+import { inspectForegroundTurnEnd } from "./omp/session.ts";
 import { registerEnhanceTools } from "./omp/tools.ts";
 import { ForegroundWorkflowController } from "./omp/workflow-fg.ts";
 import { isHostSubagentSession, sessionKey } from "./omp/workspace.ts";
@@ -77,6 +78,9 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const isPureDispatch = canRoleDispatch(role);
       tracker.beginTurn(ws.cwd, true, { skipWorkspaceSnapshot: isPureDispatch });
       const userTurn = extractLatestUserTurn(event, ctx);
+      if (!isSub) {
+        hub.inputSync.markForegroundTurnStart(sid, { event, ctx, userTurnKey: userTurn?.turnKey ?? null });
+      }
       if (userTurn) {
         fgWorkflow.observeUserTurn(sid, userTurn);
         hub.inputSync.setCurrentUserTurn(sid, userTurn.turnKey, userTurn.userText);
@@ -132,8 +136,16 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       hub.inputSync.onForegroundTurnEnd(sid, ctx);
       if (ws.getActiveRole(ctx)) {
         const tracker = ws.trackers.get(sid);
-        if (turnFailedOrAborted(event)) tracker.markTurnFailed();
-        else tracker.completeTurn();
+        const inspected = inspectForegroundTurnEnd(event);
+        if (inspected.failedOrAborted || inspected.emptyThinkingOnly || inspected.truncatedLength) {
+          tracker.markTurnFailed();
+          if (inspected.notice) {
+            recordDiagnostic("entry:empty_or_truncated_turn", inspected.notice, { cwd: ws.cwd });
+            try { ctx?.ui?.notify?.(`[omp-enhance] ${inspected.notice}`, "warning"); } catch {}
+          }
+        } else {
+          tracker.completeTurn();
+        }
       }
       hub.flushPendingWakeups(ctx);
     } catch (err) {
@@ -146,12 +158,18 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const ws = hub.getWorkspace(ctx);
       const sid = sessionKey(ctx);
       const toolName = event?.toolName ?? event?.name ?? "", input = event?.input ?? event?.args;
+      const act = typeof input?.action === "string" ? input.action.trim().toLowerCase() : "";
+      const readOnlyComp =
+        toolName === "enhance_flow_status"
+        || (toolName === "enhance_mandate" && (act === "get" || act === "list" || act === "status"))
+        || (toolName === "enhance_job" && (act === "list" || act === "tail" || act === "reconcile"));
+      if (isAdvisorAgentCtx(ctx) && toolName.startsWith("enhance_") && !readOnlyComp) {
+        return {
+          block: true,
+          reason: `Native Advisor agent is restricted from calling mutating Enhance tool "${toolName}"${act ? ` (action="${act}")` : ""}. Provide advisory feedback to the user/coordinator instead.`,
+        };
+      }
       if (hub.inputSync.isBtwTurn(sid)) {
-        const act = typeof input?.action === "string" ? input.action.trim().toLowerCase() : "";
-        const readOnlyComp =
-          toolName === "enhance_flow_status"
-          || (toolName === "enhance_mandate" && (act === "get" || act === "list" || act === "status"))
-          || (toolName === "enhance_job" && (act === "list" || act === "tail" || act === "reconcile"));
         if ((MUTATING_HOST_TOOLS as readonly string[]).includes(toolName) || toolName.startsWith("mcp_") || (toolName.startsWith("enhance_") && !readOnlyComp)) {
           return { block: true, reason: `Read-only /coord btw turn blocked mutating tool "${toolName}"${act ? ` (action="${act}")` : ""}. Answer concisely without modifying files or Flows.` };
         }

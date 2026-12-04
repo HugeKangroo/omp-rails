@@ -415,6 +415,20 @@ export function mutateSnapshotForCancel(snapshotJson: string, ts: string): strin
   entries.push({ id: `user-db-cancel-${entries.length + 1}`, side: "right", speaker: "你", badge: "中止", tone: "warning", text: "停止当前协作 Flow", timestamp: ts });
   return JSON.stringify({ ...snap, status: "cancelled", activeStageId: null, endedAt: ts, reason: "已由用户取消", stages, entries });
 }
+export function projectDeadCheckpointAsInterrupted(cp: PersistedFlowCheckpoint): PersistedFlowCheckpoint {
+  if (cp.status !== "running") return cp;
+  if (cp.ownerPid != null && isProcessAliveWithToken(cp.ownerPid, cp.ownerStartToken)) return cp;
+  const ts = cp.updatedAt || new Date().toISOString();
+  return {
+    ...cp,
+    status: "interrupted",
+    ownerPid: undefined,
+    ownerStartToken: undefined,
+    leaseToken: undefined,
+    snapshotJson: mutateSnapshotForInterrupt(cp.snapshotJson, ts),
+    ...(cp.machineStateJson ? { machineStateJson: mutateMachineStateForInterrupt(cp.machineStateJson, ts) ?? cp.machineStateJson } : {}),
+  };
+}
 export function listFlowSteersQuery(db: Database, flowId: string, opts?: { afterSeq?: number; unconsumedOnly?: boolean }): FlowUserSteer[] {
   if (!hasTable(db, "flow_steers")) return [];
   const rows = db.query("SELECT * FROM flow_steers WHERE flow_id = ? AND (? IS NULL OR seq > ?) AND (? = 0 OR consumed_at IS NULL) ORDER BY seq ASC").all(flowId, opts?.afterSeq ?? null, opts?.afterSeq ?? null, opts?.unconsumedOnly ? 1 : 0) as SteerRow[];

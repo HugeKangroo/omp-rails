@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { RolePermissions } from "./types.ts";
@@ -14,7 +15,7 @@ export const DEFAULT_SKIP_DIRS: ReadonlySet<string> = new Set([
 ]);
 export const MAX_STREAM_HASH_BYTES = 512 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024, sharedChunkBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
-const RACILY_CLEAN_WINDOW_MS = 2_000, MAX_HASH_CACHE_SIZE = 50_000, MAX_GLOB_CACHE_SIZE = 2_048;
+const RACILY_CLEAN_WINDOW_MS = 2_000, MAX_HASH_CACHE_SIZE = 100_000, MAX_GLOB_CACHE_SIZE = 2_048;
 
 interface CachedFileHash { dev: number; ino: number; mtimeMs: number; ctimeMs: number; size: number; sha256: string }
 interface ParsedGitignore { mtimeMs: number; size: number; ignoreGlobs: string[]; dirOnlyGlobs: string[]; negateGlobs: string[] }
@@ -75,7 +76,12 @@ export function hashFileSync(fullPath: string, maxStreamHashBytes = MAX_STREAM_H
   if (!st.isFile()) return null;
   if (st.size > maxStreamHashBytes) return { sha256: `stat:${st.size}:${Math.trunc(st.mtimeMs)}`, byteSize: st.size, digestKind: "stat_fingerprint" };
   const cached = fileHashCache.get(fullPath), safe = nowMs - st.mtimeMs >= RACILY_CLEAN_WINDOW_MS && nowMs - st.ctimeMs >= RACILY_CLEAN_WINDOW_MS;
-  if (safe && cached && cached.dev === st.dev && cached.ino === st.ino && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size) return { sha256: cached.sha256, byteSize: st.size, digestKind: "sha256" };
+  if (safe && cached && cached.dev === st.dev && cached.ino === st.ino && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size) {
+    // True LRU recency refresh so sequential walks over >N files do not trigger FIFO thrashing.
+    fileHashCache.delete(fullPath);
+    fileHashCache.set(fullPath, cached);
+    return { sha256: cached.sha256, byteSize: st.size, digestKind: "sha256" };
+  }
   let fd: number | null = null;
   try {
     fd = openSync(fullPath, "r"); const hasher = new Bun.CryptoHasher("sha256"); let totalRead = 0;
@@ -130,6 +136,41 @@ export function computeSnapshotFingerprint(snapshot: ReadonlyMap<string, Snapsho
 }
 export const computeWorkspaceFingerprint = (cwd: string, options?: SnapshotWorkspaceOptions): string => computeSnapshotFingerprint(snapshotWorkspace(cwd, options));
 export const hashFileExactSync = (fullPath: string): SnapshotEntry | null => hashFileSync(fullPath, Number.POSITIVE_INFINITY);
+
+/**
+ * Fast O(delta) dirty-path discovery in Git workspaces via `git status --porcelain=v1 -z -uall`.
+ * Returns `null` when `cwd` is not a Git repository or `git` is unavailable.
+ */
+export function listGitDirtyPathsSync(cwd: string): string[] | null {
+  if (!existsSync(path.join(cwd, ".git"))) return null;
+  try {
+    const res = spawnSync("git", ["status", "--porcelain=v1", "-z", "-uall"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 3_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    if (res.status !== 0 || typeof res.stdout !== "string") return null;
+    const raw = res.stdout;
+    if (!raw) return [];
+    const tokens = raw.split("\0");
+    const dirty = new Set<string>();
+    for (let i = 0; i < tokens.length; i += 1) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      const rel = normalizeRelPath(entry.slice(3));
+      if (rel) dirty.add(rel);
+      if ((xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") && i + 1 < tokens.length) {
+        const orig = normalizeRelPath(tokens[++i] ?? "");
+        if (orig) dirty.add(orig);
+      }
+    }
+    return [...dirty];
+  } catch {
+    return null;
+  }
+}
 
 export function snapshotConfigIntegrity(cwd: string): Map<string, SnapshotEntry> {
   const integrity = new Map<string, SnapshotEntry>(), nowMs = Date.now();

@@ -128,8 +128,8 @@ omp
 | 命令 | 用途 |
 | --- | --- |
 | `/coord` | 开启/关闭总秘书：`/coord` 开启；`/coord off` 退回原版 OMP；`/coord status` 查跨项目概览；`/coord trust <目录>`（或 `untrust`）管理项目级配置信任 |
-| `/role` | 专员配置工作台：`/role` 打开面板绑定模型与推理档位，或新建/拷贝/编辑/删除角色；`/role list`、`/role show <id>` 文本查看 |
-| `/flow` | 跨项目只读监控窗：`Tab` / `←` `→` 切换项目，`↑` `↓` 查专员轨迹与待验项；`/flow status` 文本进度；`/flow cancel [flowId]` 精准中止 |
+| `/role` | 专员配置工作台：`/role` 打开面板（`↑↓/jk` 选择、`Enter` 编辑模型/工具草稿、`d` 删除、`?` 帮助、`Esc` 逐级安全退出）；`/role list`、`/role show <id>` 文本查看 |
+| `/flow` | 跨项目只读监控窗（任务→专员树）：`↑↓/jk` 浏览、`Enter` 查完整详情、`d`/`3` 查技术与轨迹、`Tab` 切当前/所有项目、`/` 搜索、`Ctrl+X`（二次确认默认放弃，`y` 确认）安全中止、`?` 帮助、`Esc/q` 关闭且不中断后台任务；`/flow status` 文本进度；`/flow cancel [flowId]` 精准中止 |
 
 ---
 

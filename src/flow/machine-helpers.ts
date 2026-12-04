@@ -356,7 +356,15 @@ export function evaluateFlowSettlement(
   const viol = pick("violation"), blocked = pick("blocked"), failed = pick("failed"), cancelled = pick("cancelled");
   if (viol) { next.status = "violation"; next.endedAt = nowIso; next.reason = next.nodes[viol]!.lastError ?? `Node "${viol}" violated boundaries.`; emitTerminalCleanup(next, commands); return; }
   if (blocked) { next.status = "blocked"; next.endedAt = nowIso; next.reason = next.nodes[blocked]!.lastError ?? next.nodes[blocked]!.lastHandoff?.summary ?? `Node "${blocked}" blocked.`; emitTerminalCleanup(next, commands); return; }
-  if (failed) { next.status = "failed"; next.endedAt = nowIso; next.reason = next.nodes[failed]!.lastError ?? `Node "${failed}" failed.`; emitTerminalCleanup(next, commands); return; }
+  if (failed) {
+    const err = next.nodes[failed]!.lastError ?? `Node "${failed}" failed.`;
+    const isSup = err.startsWith("[supervisor] ");
+    next.status = isSup ? "aborted_by_supervisor" : "failed";
+    next.endedAt = nowIso;
+    next.reason = isSup ? err.slice("[supervisor] ".length) : err;
+    emitTerminalCleanup(next, commands);
+    return;
+  }
   if (cancelled) { next.status = "cancelled"; next.endedAt = nowIso; next.reason = next.nodes[cancelled]!.lastError ?? `Node "${cancelled}" cancelled by user.`; emitTerminalCleanup(next, commands); return; }
   if (statuses.every((s) => s === "succeeded" || s === "skipped")) {
     const succeededMerges = next.spec.nodes.filter((n) => n.kind === "merge" && next.nodes[n.id]!.status === "succeeded");
@@ -468,11 +476,27 @@ export function handleMandateRevised(
   evaluateFlowSettlement(next, commands, nowIso);
 }
 
+const MAX_CONSECUTIVE_NO_PROGRESS_TURNS = 3;
+
 export function handleResilienceRecovery(
   next: FlowMachineState, nodeId: string, reason: string, retryable: boolean,
-  currentModel: string | undefined, commands: FlowCommand[], nowIso: string,
+  currentModel: string | undefined, commands: FlowCommand[], nowIso: string, noProgress = false,
 ): void {
   const spec = getNodeSpec(next, nodeId)!, rt = next.nodes[nodeId]!;
+  if (noProgress) {
+    rt.consecutiveNoProgressTurns = (rt.consecutiveNoProgressTurns ?? 0) + 1;
+    if (rt.consecutiveNoProgressTurns >= MAX_CONSECUTIVE_NO_PROGRESS_TURNS) {
+      const capReason = `连续 ${rt.consecutiveNoProgressTurns} 轮无有效工具调用与交接进展，已中止空转（最后原因: ${reason}）`;
+      rt.status = "failed"; rt.endedAt = nowIso; rt.lastError = capReason;
+      if (rt.sessionResidency === "warm") { rt.sessionResidency = "disposed"; commands.push({ type: "DISPOSE_SESSION", nodeId }); }
+      syncWorkPackagesOnState(next, nowIso);
+      scheduleReadyNodes(next, commands, nowIso);
+      evaluateFlowSettlement(next, commands, nowIso);
+      return;
+    }
+  } else {
+    rt.consecutiveNoProgressTurns = 0;
+  }
   const activeModel = currentModel ?? rt.currentModel;
   if (activeModel && !rt.triedModels.includes(activeModel)) rt.triedModels.push(activeModel);
   const nextFallback = (spec.fallbackModels ?? []).find((m) => m && !rt.triedModels.includes(m));

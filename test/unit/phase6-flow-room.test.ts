@@ -510,17 +510,20 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(abortedA).toBe(false);
     expect(capturedComp.render(96).join("\n")).toContain("先按 Enter 进入任务详情");
 
-    // Tab switches to All Projects; down selects Project B; Enter drills into Project B detail!
+    // Tab switches to All Projects; priority ordering places waiting_input (Project B) ABOVE running (Project A),
+    // while keeping focus on Project A; moving Up reaches Project B (past Project B's specialist child row)!
     capturedComp.handleInput("\t");
-    capturedComp.handleInput("\x1b[B");
+    capturedComp.handleInput("\x1b[A"); // Project B's specialist (planner)
+    capturedComp.handleInput("\x1b[A"); // Project B task row
     capturedComp.handleInput("\r");
     const frameB = capturedComp.render(104).join("\n");
     expect(frameB).toContain("? 待你确认");
     expect(frameB).toContain("Use SQLite or Postgres for Project B?");
 
-    // Esc returns to list; Up selects Project A; Enter drills into Project A detail; Ctrl+X prompts confirm; y cancels!
+    // Esc returns to list; Down × 2 reaches Project A task row; Enter drills into Project A detail; Ctrl+X prompts confirm; y cancels!
     capturedComp.handleInput("\x1b");
-    capturedComp.handleInput("\x1b[A");
+    capturedComp.handleInput("\x1b[B");
+    capturedComp.handleInput("\x1b[B");
     capturedComp.handleInput("\r");
     capturedComp.handleInput("\x1b[120;5u");
     expect(abortedA).toBe(false);
@@ -609,10 +612,11 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
         { cwd: cwdOne, room: failedRoom },
       ],
     });
-    // Defaults to current project (idle) with hint to press Tab for All Projects, instead of stealing focus!
+    // Defaults to current project (idle) with plain-language return hint (no fake "＋ 给一个新目标" button), and Tab reveals other projects!
     expect(currentFrame).toContain(`当前项目 (${path.basename(cwdHub)})`);
     expect(currentFrame).toContain("当前项目暂无协作任务");
-    expect(currentFrame).toContain("＋ 给一个新目标");
+    expect(currentFrame).toContain("按 Esc 回主聊天框输入目标即可开始");
+    expect(currentFrame).not.toContain("＋ 给一个新目标");
     expect(allProjectsFrame).toContain("所有项目 (2)");
     expect(allProjectsFrame).toContain("Broken deploy");
     expect(allProjectsFrame).toContain("[异常]");

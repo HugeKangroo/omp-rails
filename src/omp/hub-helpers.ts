@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSy
 import { homedir } from "node:os";
 import path from "node:path";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
+import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import type { FlowMachineState, FlowRoomStatus, HandoffEnvelope, PersistedFlowCheckpoint, VerificationCheckItem } from "../core/types.ts";
 import { appendBoardEntrySafe } from "../flow/board.ts";
 import { aggregatePendingVerification, buildInheritedCheckSeeds, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
@@ -324,7 +325,7 @@ export function collectResumableFlowCandidates(workspaces: readonly ManagedWorks
       for (const raw of merged) {
         persistedIds.add(raw.flowId);
         const cp = raw.status === "running" && (!ws.room.hasActiveLeaseOwnership() || initialSnap.flowId !== raw.flowId)
-          ? (ws.store.reclaimDeadCheckpoint(raw.flowId) ?? raw) : raw;
+          ? projectDeadCheckpointAsInterrupted(raw) : raw;
         if (initialSnap.flowId === cp.flowId && cp.status !== "running" && initialSnap.status !== cp.status) {
           ws.room.syncFromCheckpoint(cp);
         }
@@ -402,23 +403,36 @@ export function collectTrustedPeerProjectRoles(input: {
 
 export { areWaitingNodesSingleGroup, computeHumanOptionsSig };
 
+const workspaceSnapshotCache = new WeakMap<ManagedWorkspace, { rev: string; checkedAt: number; hasRemoteRunning: boolean; snaps: FlowRoomSnapshot[] }>();
+
+function liveSnapshotSig(ws: ManagedWorkspace, live: FlowRoomSnapshot): string {
+  const stageSig = live.stages.map((s) => `${s.stageId}:${s.status}:${s.activeTool ?? ""}:${s.calls.length}`).join(",");
+  return `${live.flowId ?? ""}|${live.status}|${live.updatedAt ?? ""}|${live.entries.length}|${live.activeStageId ?? ""}|${ws.room.hasActiveLeaseOwnership() ? 1 : 0}|${stageSig}`;
+}
+
 export function collectWorkspaceFlowSnapshots(ws: ManagedWorkspace): FlowRoomSnapshot[] {
-  const out: FlowRoomSnapshot[] = [], seen = new Set<string>();
   const live = ws.room.getSnapshot();
+  const storeRev = !ws.store.isClosed() ? ws.store.getFlowRunsRevision() : "closed";
+  const rev = `${storeRev}::${liveSnapshotSig(ws, live)}`;
+  const cached = workspaceSnapshotCache.get(ws);
+  const now = Date.now();
+  if (cached && cached.rev === rev && (!cached.hasRemoteRunning || now - cached.checkedAt < 1_000)) {
+    return cached.snaps;
+  }
+  const out: FlowRoomSnapshot[] = [], seen = new Set<string>();
   if (ws.room.hasActiveLeaseOwnership() && live.flowId) { out.push(live); seen.add(live.flowId); }
   if (!ws.store.isClosed()) {
-    const merged = [...ws.store.listFlowCheckpoints(20)];
-    const cpSeen = new Set(merged.map((c) => c.flowId));
-    for (const o of ws.store.listOpenActionableCheckpoints()) if (!cpSeen.has(o.flowId)) { cpSeen.add(o.flowId); merged.push(o); }
-    for (const raw of merged) {
+    for (const raw of ws.store.listFlowSummaryCheckpoints(20)) {
       if (seen.has(raw.flowId)) continue;
-      const cp = raw.status === "running" ? (ws.store.reclaimDeadCheckpoint(raw.flowId) ?? raw) : raw;
+      const cp = raw.status === "running" ? projectDeadCheckpointAsInterrupted(raw) : raw;
       const snap = snapshotFromCheckpoint(cp, ws.cwd);
       out.push(cp.status === "running" ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap);
       seen.add(cp.flowId);
     }
   }
   if (out.length === 0 && (live.flowId || live.entries.length > 0 || live.stages.length > 0)) out.push(live);
+  const hasRemoteRunning = out.some((s) => s.status === "running" && Boolean(s.remoteOwnerPid));
+  workspaceSnapshotCache.set(ws, { rev, checkedAt: now, hasRemoteRunning, snaps: out });
   return out;
 }
 

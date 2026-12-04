@@ -30,7 +30,7 @@ import {
   type ArtifactRow, captureProcessStartToken, computeLeaseExpiresIso, CURRENT_SCHEMA_VERSION, DEFAULT_LEASE_HEARTBEAT_MS,
   DEFAULT_LEASE_TTL_MS, type EpistemicRow, type HandoffRow, hasCol, hasTable, isLeaseHolderAlive, isProcessAliveWithToken,
   type JobRow, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery, type MandateRow,
-  type MandateScope, MIGRATIONS, ProjectBusyError, type ProjectFlowLease, runAcquireProjectLeaseTx,
+  type MandateScope, MIGRATIONS, ProjectBusyError, projectDeadCheckpointAsInterrupted, type ProjectFlowLease, runAcquireProjectLeaseTx,
   runAppendFlowSteerTx, runCancelCheckpointTx, type SaveFlowCheckpointOptions, SCHEMA_INDEXES, SCHEMA_TABLES,
   SchemaVersionTooNewError, type SettlementOutboxSeed, toArtifact, toEpistemicItem, toFlowCheckpoint, toHandoff, toJob, toLease, toMandate,
 } from "./store-schema.ts";
@@ -44,7 +44,7 @@ export {
   captureProcessStartToken, computeJobInputDigest, computeSettlementKey, DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS,
   isLeaseHolderAlive, isLiveJobReservation, isProcessAliveWithToken,
   JobIdempotencyConflictError, LeaseLostError, MandateBindingError, MandateRevisionConflictError, type MandateScope,
-  type OutboxRecord, ProjectBusyError, type ProjectFlowLease, type ResolvedMandateBinding, type ReviseMandateInput,
+  type OutboxRecord, ProjectBusyError, projectDeadCheckpointAsInterrupted, type ProjectFlowLease, type ResolvedMandateBinding, type ReviseMandateInput,
   type ReviseMandateResult, type SaveFlowCheckpointOptions, type SaveMandateStageDraftInput, SchemaVersionTooNewError,
   type SettlementOutboxSeed, type UndeliveredSettlementRecord,
   type UpsertMandateInput, type WaitingGuardPatch,
@@ -431,7 +431,20 @@ export class EnhanceStore {
     if (db) db.transaction(() => confirmOutboxDeliveredTx(db, { items: [{ flowId, settlementKey, recipientSessionId }], ts: nowIso(), ...(waitingGuard ? { waitingGuard } : {}) })).immediate();
   }
   claimUndeliveredOutbox(sessionId: string | null | undefined, claimerId: string, startToken?: string | null): OutboxRecord[] {
-    const db = !this.closed ? this.writeConn(false) : null;
+    if (this.closed) return [];
+    const ro = this.readConn();
+    if (!ro) return [];
+    if (hasTable(ro, "flow_settlement_outbox")) {
+      if (listUndeliveredOutboxQuery(ro, sessionId).length === 0) return [];
+    } else if (hasTable(ro, "flow_runs") && hasCol(ro, "flow_runs", "settled_event_key")) {
+      const legacy = ro.query(
+        "SELECT 1 FROM flow_runs WHERE settled_event_key IS NOT NULL AND settled_report_text IS NOT NULL AND (delivered_event_key IS NULL OR delivered_event_key != settled_event_key) LIMIT 1",
+      ).get();
+      if (!legacy) return [];
+    } else {
+      return [];
+    }
+    const db = this.writeConn(false);
     if (!db) return [];
     const tok = startToken !== undefined ? startToken : captureProcessStartToken(process.pid);
     return db.transaction(() => claimUndeliveredOutboxTx(db, { sessionId, claimerId, pid: process.pid, startToken: tok, ts: nowIso() })).immediate();
@@ -476,6 +489,41 @@ export class EnhanceStore {
     if (!db || !hasTable(db, "flow_runs")) return [];
     const rows = db.query("SELECT * FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?")
       .all(limit > 0 ? limit : -1) as Array<Record<string, unknown>>;
+    const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
+    return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
+  }
+  getFlowRunsRevision(): string {
+    const db = this.readConn();
+    if (!db || !hasTable(db, "flow_runs")) return "0::0";
+    const verExpr = this.db !== null || hasCol(db, "flow_runs", "state_version")
+      ? "COALESCE(SUM(COALESCE(state_version, 0)), 0)"
+      : "0";
+    const r = db.query(
+      `SELECT COUNT(*) AS c, COALESCE(MAX(updated_at), '') AS u, ${verExpr} AS v FROM flow_runs`,
+    ).get() as { c: number; u: string; v: number } | null;
+    return r ? `${r.c}:${r.u}:${r.v}` : "0::0";
+  }
+  listFlowSummaryCheckpoints(limit = 20): PersistedFlowCheckpoint[] {
+    const db = this.readConn();
+    if (!db || !hasTable(db, "flow_runs")) return [];
+    const lim = limit > 0 ? limit : 20;
+    const hasFullCols = this.db !== null || hasCol(db, "flow_runs", "cancelled_from_status");
+    const selectClause = hasFullCols
+      ? [
+        "flow_id", "mandate_id", "goal", "cwd", "role_chain", "status", "current_index",
+        "repair_round", "last_handoff_id", "max_repair_rounds", "snapshot_json", "updated_at",
+        "owner_pid", "owner_start_token", "lease_token", "state_version", "next_stage_seq",
+        "last_rejection_sig", "user_steers", "NULL AS graph_spec_json", "NULL AS machine_state_json",
+        "lease_mode", "has_pending_verification", "verified_source_flow_id", "origin_session_id",
+        "reviser_session_ids", "waiting_question_key", "waiting_user_msg_count",
+        "waiting_last_user_turn_key", "waiting_consumed_turn_key", "cancelled_from_status",
+      ].join(", ")
+      : "*";
+    const rows = db.query(
+      `SELECT ${selectClause} FROM flow_runs WHERE status IN ('running', 'waiting_input', 'interrupted', 'failed') `
+      + `OR flow_id IN (SELECT flow_id FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?) `
+      + "ORDER BY updated_at DESC, rowid DESC",
+    ).all(lim) as Array<Record<string, unknown>>;
     const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
     return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
   }

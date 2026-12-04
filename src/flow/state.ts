@@ -181,7 +181,6 @@ export class FlowRoomManager {
     markInterruptedStagesAndEntries(this.stages, this.entries, this.endedAt);
     const rec = recoverInterruptedMachineJson(this.machineStateJson, this.endedAt);
     if (rec) { this.machineStateJson = rec.machineStateJson; this.graphSnapshot = rec.graphSnapshot; }
-    this.persist({ allowUnfencedRecovery: true });
   }
 
   private buildRawSnapshot(): FlowRoomSnapshot {
@@ -338,19 +337,25 @@ export class FlowRoomManager {
     };
   }
 
-  async cancelActiveFlow(ctx?: any): Promise<boolean> {
+  async cancelActiveFlow(ctx?: any, opts?: { actor?: "user" | "coordinator" | "supervisor" | "budget" | "timeout"; reason?: string }): Promise<boolean> {
     if (this.status !== "running") return false;
+    const actor = opts?.actor ?? "user";
+    const speaker = actor === "user" ? "你" : actor === "coordinator" ? "协调员" : actor === "supervisor" ? "督导" : actor === "budget" ? "预算护栏" : "超时护栏";
+    const text = opts?.reason?.trim() || (actor === "user" ? "停止当前协作 Flow" : `由 ${speaker} 中止当前协作 Flow`);
     this.pauseRequestedReason = null; this.cancelled = true; this.stopSteerPoll(); this.flowAbortController?.abort(); this.seq += 1;
-    this.insertBeforeRunning({ id: `user-${this.seq}-cancel`, side: "right", speaker: "你", badge: "中止", tone: "warning", text: "停止当前协作 Flow", timestamp: new Date().toISOString() });
+    this.insertBeforeRunning({ id: `${actor}-${this.seq}-cancel`, side: actor === "user" ? "right" : "left", speaker, badge: "中止", tone: "warning", text, timestamp: new Date().toISOString() });
     for (const item of [...this.controlStack].reverse()) { try { await item.controls.abort(); } catch {} }
     this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); return true;
   }
-  async pauseActiveFlow(reason?: string, ctx?: any): Promise<boolean> {
+  async pauseActiveFlow(reason?: string, ctx?: any, opts?: { actor?: "user" | "coordinator" | "supervisor" | "budget" | "timeout" }): Promise<boolean> {
     if (this.status !== "running") return false;
-    const label = reason?.trim() || "Paused by user";
-    this.pauseRequestedReason = label.startsWith("Paused by user") ? label : `Paused by user: ${label}`;
+    const actor = opts?.actor ?? "user";
+    const speaker = actor === "user" ? "你" : actor === "coordinator" ? "协调员" : actor === "supervisor" ? "督导" : actor === "budget" ? "预算护栏" : "超时护栏";
+    const prefix = actor === "user" ? "Paused by user" : `Paused by ${actor}`;
+    const label = reason?.trim() || prefix;
+    this.pauseRequestedReason = label.startsWith(prefix) ? label : `${prefix}: ${label}`;
     this.cancelled = true; this.stopSteerPoll(); this.flowAbortController?.abort(); this.seq += 1;
-    this.insertBeforeRunning({ id: `user-${this.seq}-pause`, side: "right", speaker: "你", badge: "⏸ 暂停", tone: "warning", text: `暂停当前协作 Flow（保留现场）：${label}`, timestamp: new Date().toISOString() });
+    this.insertBeforeRunning({ id: `${actor}-${this.seq}-pause`, side: actor === "user" ? "right" : "left", speaker, badge: "⏸ 暂停", tone: "warning", text: `暂停当前协作 Flow（保留现场）：${this.pauseRequestedReason}`, timestamp: new Date().toISOString() });
     for (const item of [...this.controlStack].reverse()) { try { await item.controls.abort(); } catch {} }
     this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); return true;
   }

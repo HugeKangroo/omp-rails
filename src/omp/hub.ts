@@ -5,7 +5,7 @@ import { recordDiagnostic } from "../core/diagnostics.ts";
 import { diffSnapshots, snapshotWorkspace } from "../core/fs.ts";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
 import { resolveDefaultGlobalRolesDir, resolveEffectiveRoleModelSpec } from "../core/settings.ts";
-import { captureProcessStartToken, computeSettlementKey, type OutboxRecord, type WaitingGuardPatch } from "../core/store.ts";
+import { captureProcessStartToken, computeSettlementKey, projectDeadCheckpointAsInterrupted, type OutboxRecord, type WaitingGuardPatch } from "../core/store.ts";
 import type { BackgroundJob, HandoffEnvelope, Mandate } from "../core/types.ts";
 import { createAndVerifyHandoff } from "../flow/handoff.ts";
 import type { RoleSessionRunner } from "../flow/orchestrator.ts";
@@ -94,7 +94,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
   const getEffectiveSnapshotFor = (ws: ManagedWorkspace): FlowRoomSnapshot => {
     if (ws.room.hasActiveLeaseOwnership()) return ws.room.getSnapshot();
     if (!ws.store.isClosed()) {
-      const cps = ws.store.listFlowCheckpoints(12).map((raw) => (raw.status === "running" ? (ws.store.reclaimDeadCheckpoint(raw.flowId) ?? raw) : raw));
+      const cps = ws.store.listFlowCheckpoints(12).map((raw) => (raw.status === "running" ? projectDeadCheckpointAsInterrupted(raw) : raw));
       const picked = cps.find((c) => c.status === "running") ?? cps.find((c) => c.status === "waiting_input") ?? cps[0];
       if (picked) {
         const snap = snapshotFromCheckpoint(picked, ws.cwd);
@@ -335,10 +335,18 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     replayUndeliveredSettlements(ctx, originWs): number {
       const fgWs = originWs ?? hub.getWorkspace(ctx), curSid = normalizeRecipientSessionId(fgWs.getSessionId(ctx));
       const claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }> = [];
+      let hitBusyLock = false;
       for (const ws of hub.hydrateTrackedWorkspaces(fgWs, ctx)) {
         if (ws.store.isClosed()) continue;
-        try { const recs = ws.store.claimUndeliveredOutbox(curSid, claimerId, selfStartToken); if (recs.length > 0) claimedGroups.push({ ws, records: recs }); } catch {}
+        try {
+          const recs = ws.store.claimUndeliveredOutbox(curSid, claimerId, selfStartToken);
+          if (recs.length > 0) claimedGroups.push({ ws, records: recs });
+        } catch (err) {
+          hitBusyLock = true;
+          recordDiagnostic("hub:replay_outbox", "Deferred undelivered settlement claim due to SQLite error", { cwd: ws.cwd, error: err });
+        }
       }
+      if (hitBusyLock && !wakeupTimer) scheduleFallbackFlush(500);
       return deliverClaimedRecords(claimedGroups, fgWs, ctx, curSid);
     },
     watchRemoteFlowSettlement(targetWs, flowId, sessionId, minRev, originWs, ctx): void {

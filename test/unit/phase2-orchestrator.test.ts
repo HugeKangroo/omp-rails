@@ -418,7 +418,7 @@ describe("child role & supervisor session isolation (F-A1, F-A2, F-A4, F-A6, F-C
                 async prompt() {
                   const res = await jobTool.execute("jb-1", { action: "start", command: "sleep 30" });
                   startedJobId = JSON.parse(res.content[0].text).job.jobId;
-                  await Bun.sleep(40);
+                  await Bun.sleep(90);
                 },
                 getLastAssistantText: () => "",
                 getLastAssistantMessage: () => null,
@@ -435,10 +435,11 @@ describe("child role & supervisor session isolation (F-A1, F-A2, F-A4, F-A6, F-C
         supervisor: {
           role: roles.get("supervisor")!,
           initialDelayMs: 10,
+          minIntervalMs: 5,
           inspector: {
             async evaluatePulse(pulse) {
               seenPulses.push(pulse);
-              return { action: "abort", reason: "stage stuck", nextCheckSec: 30 };
+              return { action: "abort", reason: "stage stuck", evidence: "confirmed deadlock in test job", nextCheckSec: 0.01 };
             },
           },
         },

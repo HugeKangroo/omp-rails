@@ -47,6 +47,37 @@ export function extractIncomingHostInput(event: any): { text: string; inputId: s
 export interface SyncWaitHandle { sessionId: string; flowId: string; ws: ManagedWorkspace; detach: (payload: Record<string, unknown>) => void; }
 export interface RemoteWatchEntry { flowId: string; sessionId: string; ws: ManagedWorkspace; minRev: number; timer: ReturnType<typeof setInterval>; }
 
+export function isAdvisorAgentCtx(ctx: any): boolean {
+  if (!ctx || typeof ctx !== "object") return false;
+  if (ctx.isAdvisor === true) return true;
+  const agent = ctx.agent;
+  if (typeof agent === "string") return /\b(?:advisor|watchdog)\b/i.test(agent);
+  if (agent && typeof agent === "object") {
+    const raw = [agent.id, agent.name, agent.kind, agent.role, agent.type].filter((v): v is string => typeof v === "string").join(" ");
+    return /\b(?:advisor|watchdog)\b/i.test(raw);
+  }
+  return false;
+}
+
+export function detectNonHumanTurnOrigin(event: any, ctx: any): "advisor" | "extension" | null {
+  const explicit = String(event?.triggerReason ?? ctx?.turnOrigin ?? "").toLowerCase();
+  if (explicit === "advisor" || explicit === "watchdog") return "advisor";
+  if (explicit === "extension") return "extension";
+  const msgs: any[] = Array.isArray(event?.messages)
+    ? event.messages
+    : (Array.isArray(ctx?.sessionManager?.getBranch?.()) ? ctx.sessionManager.getBranch() : []);
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const raw = msgs[i];
+    const m = raw?.type === "message" && raw.message ? raw.message : raw;
+    if (!m || typeof m !== "object") continue;
+    const customType = String(m.customType ?? raw?.customType ?? "").toLowerCase();
+    if (customType === "advisor" || customType.startsWith("advisor-") || m.role === "advisor") return "advisor";
+    if (customType === "omp-enhance-flow-event") return "extension";
+    if (m.role === "user") return null;
+  }
+  return null;
+}
+
 export class FlowInputSyncCoordinator {
   readonly dispatchGuard = new SessionDispatchGuard();
   private readonly syncWaitsBySession = new Map<string, SyncWaitHandle>();
@@ -56,10 +87,34 @@ export class FlowInputSyncCoordinator {
   private readonly openInputFlowBySession = new Map<string, { ws: ManagedWorkspace; flowId: string; inputId: string; awaitingNextTurn: boolean }>();
   private readonly remoteWatches = new Map<string, RemoteWatchEntry>();
   private readonly btwReadOnlySessions = new Set<string>();
+  private readonly humanInputSeqBySession = new Map<string, number>();
+  private readonly lastTurnHumanSeqBySession = new Map<string, number>();
+  private readonly lastCompletedUserKeyBySession = new Map<string, string>();
+  private readonly nonHumanTurnOriginBySession = new Map<string, "advisor" | "extension">();
 
   markBtwTurn(sessionId: string): void { this.btwReadOnlySessions.add(sessionId); }
   isBtwTurn(sessionId: string): boolean { return this.btwReadOnlySessions.has(sessionId); }
   clearBtwTurn(sessionId: string): void { this.btwReadOnlySessions.delete(sessionId); }
+
+  markForegroundTurnStart(sessionId: string, opts: { event?: any; ctx?: any; userTurnKey?: string | null }): void {
+    const curSeq = this.humanInputSeqBySession.get(sessionId) ?? 0;
+    const prevSeq = this.lastTurnHumanSeqBySession.get(sessionId) ?? 0;
+    const hasNewInputHook = curSeq > prevSeq;
+    const prevCompletedKey = this.lastCompletedUserKeyBySession.get(sessionId);
+    const hasNewUserTurnKey = Boolean(opts.userTurnKey && opts.userTurnKey !== prevCompletedKey);
+    const explicitNonHuman = detectNonHumanTurnOrigin(opts.event, opts.ctx);
+    if (hasNewInputHook || (hasNewUserTurnKey && !explicitNonHuman)) {
+      this.lastTurnHumanSeqBySession.set(sessionId, curSeq);
+      this.nonHumanTurnOriginBySession.delete(sessionId);
+    } else if (explicitNonHuman) {
+      this.nonHumanTurnOriginBySession.set(sessionId, explicitNonHuman);
+    } else if (prevCompletedKey && (!opts.userTurnKey || opts.userTurnKey === prevCompletedKey)) {
+      this.nonHumanTurnOriginBySession.set(sessionId, "advisor");
+    }
+  }
+  getNonHumanTurnOrigin(sessionId: string): "advisor" | "extension" | null {
+    return this.nonHumanTurnOriginBySession.get(sessionId) ?? null;
+  }
 
   setCurrentUserTurn(sessionId: string, turnKey: string, userText?: string): void {
     this.userTurnKeyBySession.set(sessionId, turnKey);
@@ -84,6 +139,8 @@ export class FlowInputSyncCoordinator {
     if (!incoming || isReadOnlySlashCommand(incoming.text)) return;
     const { originWs, allWorkspaces } = resolveWorkspaces(ctx);
     const sid = originWs.getSessionId(ctx);
+    this.humanInputSeqBySession.set(sid, (this.humanInputSeqBySession.get(sid) ?? 0) + 1);
+    this.nonHumanTurnOriginBySession.delete(sid);
     this.lastInputIdBySession.set(sid, incoming.inputId);
     this.userTextBySession.set(sid, incoming.text);
 
@@ -160,6 +217,9 @@ export class FlowInputSyncCoordinator {
 
   onForegroundTurnEnd(sessionId: string, ctx?: any): void {
     this.btwReadOnlySessions.delete(sessionId);
+    const curKey = this.userTurnKeyBySession.get(sessionId);
+    if (curKey) this.lastCompletedUserKeyBySession.set(sessionId, curKey);
+    this.nonHumanTurnOriginBySession.delete(sessionId);
     const open = this.openInputFlowBySession.get(sessionId);
     if (!open || open.awaitingNextTurn) return;
     this.openInputFlowBySession.delete(sessionId);

@@ -543,17 +543,17 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
               comp.handleInput("\x1b[120;5u"); // Ctrl+X
               expect(comp.render(100).join("\n")).toContain("pid=98765");
 
-              // Esc back to list -> down to "＋ 给一个新目标" -> Enter exits cleanly & notifies!
+              // Esc back to list -> Esc closes cleanly (no fake "＋ 给一个新目标" row; background tasks keep running!)
               comp.handleInput("\x1b");
-              comp.handleInput("\x1b[B");
-              comp.handleInput("\r");
+              expect(comp.render(100).join("\n")).not.toContain("＋ 给一个新目标");
+              comp.handleInput("\x1b");
             });
           },
         },
       },
       targets: [{ cwd: cwdA, room: roomA }, remoteBTarget],
     });
-    expect(notifications.some((n) => n.includes("已返回聊天框"))).toBe(true);
+    expect(notifications).toEqual([]);
 
     // /coord btw enforces tool-level read-only lock for one turn even when /coord is off!
     const { pi, ctx, handlers, commands, sentMessages } = createMockPi(cwdA);

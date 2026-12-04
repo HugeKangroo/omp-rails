@@ -2,7 +2,11 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import type { ConsultationRecord, HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
 import { extractExternalSourcesFromTool, extractSubagentReceiptMeta } from "./external-sources.ts";
-import { captureReadToolDigests, computeSnapshotFingerprint, hashFileExactSync, isExplicitBashWriteTarget, matchesGlobList, resolveSafeTargetRealpath, snapshotConfigIntegrity, snapshotWorkspace, type SnapshotEntry } from "./fs.ts";
+import {
+  captureReadToolDigests, computeSnapshotFingerprint, hashFileExactSync, isExplicitBashWriteTarget,
+  listGitDirtyPathsSync, matchesGlobList, resolveSafeTargetRealpath, snapshotConfigIntegrity, snapshotWorkspace,
+  type SnapshotEntry,
+} from "./fs.ts";
 import { checkStageHygieneGuard, classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext } from "./capabilities.ts";
 export { checkStageHygieneGuard, classifyHostTool, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext };
 export const FLOW_TOOL_NAMES = ["enhance_flow_start", "enhance_flow_status", "enhance_flow_steer", "enhance_flow_control"] as const;
@@ -330,7 +334,7 @@ function extractToolOutcomeMeta(
   toolName: string, args: unknown,
   event: { toolCallId?: string; isError?: boolean; result?: unknown; output?: unknown; details?: unknown; exitCode?: number | null },
   accessedAt: string,
-): Pick<ObservedToolCall, "command" | "exitCode" | "outputSnippet" | "isBackgroundLaunch" | "externalSources" | "subagentRole" | "subagentSummary"> {
+): Pick<ObservedToolCall, "command" | "exitCode" | "outputSnippet" | "isBackgroundLaunch" | "externalSources" | "subagentRole" | "subagentSummary" | "executionOutcome"> {
   const rec = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
   const isExec = toolName === "bash" || toolName === "enhance_job";
   const rawCmd = isExec ? ([rec.command, rec.cmd].find((v): v is string => typeof v === "string" && Boolean(v.trim()))?.trim()) : undefined;
@@ -338,9 +342,10 @@ function extractToolOutcomeMeta(
   const outputSnippet = rawText ? (rawText.length > 240 ? `${rawText.slice(0, 239)}…` : rawText) : undefined;
   const resObj = event.result && typeof event.result === "object" && !Array.isArray(event.result) ? (event.result as Record<string, unknown>) : null;
   const details = (event.details && typeof event.details === "object" ? event.details : resObj?.details) as Record<string, unknown> | undefined;
+  const isSyntheticNotExecuted = Boolean(details?.__synthetic === true || details?.executed === false);
   const action = typeof rec.action === "string" ? rec.action.trim().toLowerCase() : "";
-  const isBackgroundLaunch = (toolName === "enhance_job" && (action === "start" || (!action && Boolean(rawCmd)))) ||
-    (toolName === "bash" && (rec.background === true || rec.run_in_background === true || rec.async === true || details?.background === true || BG_LAUNCH_OUTPUT_RE.test(rawText)));
+  const isBackgroundLaunch = !isSyntheticNotExecuted && ((toolName === "enhance_job" && (action === "start" || (!action && Boolean(rawCmd)))) ||
+    (toolName === "bash" && (rec.background === true || rec.run_in_background === true || rec.async === true || details?.background === true || BG_LAUNCH_OUTPUT_RE.test(rawText))));
 
   let exitCode: number | null | undefined = event.exitCode;
   if (exitCode === undefined && details) exitCode = typeof details.exitCode === "number" ? details.exitCode : (typeof details.code === "number" ? details.code : undefined);
@@ -352,11 +357,17 @@ function extractToolOutcomeMeta(
     } catch {}
   }
   if (exitCode === undefined && rawText) { const m = /(?:Exit code:|exited with code)\s*(-?\d+)/i.exec(rawText); if (m) exitCode = Number.parseInt(m[1]!, 10); }
-  if (exitCode === undefined && (isExec || event.result !== undefined || event.output !== undefined)) exitCode = isBackgroundLaunch ? null : (event.isError ? 1 : 0);
-  const okOutcome = !(event.isError ?? false) && (exitCode === undefined || exitCode === 0 || exitCode === null);
+  if (exitCode === undefined && (isExec || event.result !== undefined || event.output !== undefined)) exitCode = isBackgroundLaunch ? null : (event.isError || isSyntheticNotExecuted ? 1 : 0);
+  const executionOutcome: ObservedToolCall["executionOutcome"] = isSyntheticNotExecuted
+    ? "not_executed"
+    : (event.isError || (typeof exitCode === "number" && exitCode !== 0))
+      ? "error"
+      : "ok";
+  const okOutcome = executionOutcome === "ok";
   const externalSources = okOutcome ? extractExternalSourcesFromTool({ toolName, args, rawText, details, toolCallId: event.toolCallId ?? "call", accessedAt }) : [];
   const subMeta = okOutcome ? extractSubagentReceiptMeta(toolName, args, rawText, details) : {};
   return {
+    executionOutcome,
     ...(rawCmd !== undefined ? { command: rawCmd } : {}), ...(exitCode !== undefined ? { exitCode } : {}),
     ...(outputSnippet !== undefined ? { outputSnippet } : {}), ...(isBackgroundLaunch ? { isBackgroundLaunch: true } : {}),
     ...(externalSources.length > 0 ? { externalSources } : {}), ...subMeta,
@@ -424,11 +435,29 @@ export class TurnTracker {
     this.pendingInputs.delete(event.toolCallId); this.preToolShas.delete(event.toolCallId); this.lastStartInput = null;
     const accessedAt = new Date().toISOString(), meta = extractToolOutcomeMeta(event.toolName, effArgs, event, accessedAt);
     const touchedPaths = extractObservedTouchedPaths(cwd, event.toolName, effArgs);
-    const captureTree = (event.toolName === "bash" || event.toolName === "enhance_job") && !(event.isError ?? false) && !meta.isBackgroundLaunch && (meta.exitCode === undefined || meta.exitCode === 0);
-    const curSnap = captureTree ? snapshotWorkspace(cwd) : null;
+    const okExec = meta.executionOutcome === "ok";
+    const captureTree = (event.toolName === "bash" || event.toolName === "enhance_job") && okExec && !meta.isBackgroundLaunch && (meta.exitCode === undefined || meta.exitCode === 0);
+    let curSnap: Map<string, SnapshotEntry> | null = null;
+    if (captureTree) {
+      const baseForDelta = this.prevSnap ?? this.baseline;
+      const gitDirty = baseForDelta ? listGitDirtyPathsSync(cwd) : null;
+      if (baseForDelta && gitDirty !== null) {
+        curSnap = new Map(baseForDelta);
+        const candidates = new Set<string>(gitDirty);
+        if (this.baseline) {
+          for (const [rel, ent] of baseForDelta) if (this.baseline.get(rel)?.sha256 !== ent.sha256) candidates.add(rel);
+        }
+        for (const rel of candidates) {
+          const entry = hashFileExactSync(path.resolve(cwd, rel));
+          if (entry) curSnap.set(rel, entry); else curSnap.delete(rel);
+        }
+      } else {
+        curSnap = snapshotWorkspace(cwd);
+      }
+    }
     const writtenDigests: Record<string, string | null> = {};
-    const readDigests = !(event.isError ?? false) ? captureReadToolDigests(cwd, event.toolName, touchedPaths, extractToolResultText(event.result, event.output), preShas, this.baseline) : {};
-    if (!(event.isError ?? false) && (event.toolName === "write" || event.toolName === "edit" || event.toolName === "apply_patch")) {
+    const readDigests = okExec ? captureReadToolDigests(cwd, event.toolName, touchedPaths, extractToolResultText(event.result, event.output), preShas, this.baseline) : {};
+    if (okExec && (event.toolName === "write" || event.toolName === "edit" || event.toolName === "apply_patch")) {
       const nextMap = this.prevSnap ? new Map(this.prevSnap) : (this.baseline ? new Map(this.baseline) : snapshotWorkspace(cwd));
       for (const rel of touchedPaths) {
         const entry = hashFileExactSync(path.resolve(cwd, rel));

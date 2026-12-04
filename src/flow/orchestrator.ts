@@ -48,7 +48,7 @@ export interface RoleTurnOutcome {
   envelope: HandoffEnvelope | null; observedCalls: ObservedToolCall[]; assistantText: string; usage: UsageSummary | null;
   abortedBySupervisor?: SupervisorDecision | null; cancelledByUser?: boolean; preemptedForRevision?: boolean;
   boundaryViolations?: string[]; hostError?: string | null; retryableHostError?: boolean;
-  stalled?: { idleSec: number; currentModel?: string } | null; sessionWarm?: boolean; modelLabel?: string;
+  stalled?: { idleSec: number; currentModel?: string } | null; sessionWarm?: boolean; modelLabel?: string; noProgressTurn?: boolean;
   localChecklist?: { acceptance: string[]; constraints: string[] } | null; transcriptPath?: string | null;
 }
 export interface RoleSessionRunner { runRoleTurn(ctx: RoleStepContext): Promise<RoleTurnOutcome>; }
@@ -68,9 +68,9 @@ export interface ExecuteRoleStepInput {
 export type ExecuteRoleStepResult =
   | { ok: true; envelope: HandoffEnvelope; sessionWarm?: boolean; modelLabel?: string; localChecklist?: { acceptance: string[]; constraints: string[] } | null }
   | { ok: false; status: "violation"; violations: string[]; reason: string; observedUsage?: UsageSummary | null }
-  | { ok: false; status: "host_error"; reason: string; hostError: string; retryable?: boolean; modelLabel?: string; observedUsage?: UsageSummary | null }
-  | { ok: false; status: "stalled"; reason: string; idleSec: number; modelLabel?: string; observedUsage?: UsageSummary | null }
-  | { ok: false; status: "missing_handoff"; reason: string; observedUsage?: UsageSummary | null }
+  | { ok: false; status: "host_error"; reason: string; hostError: string; retryable?: boolean; modelLabel?: string; noProgress?: boolean; observedUsage?: UsageSummary | null }
+  | { ok: false; status: "stalled"; reason: string; idleSec: number; modelLabel?: string; noProgress?: boolean; observedUsage?: UsageSummary | null }
+  | { ok: false; status: "missing_handoff"; reason: string; noProgress?: boolean; observedUsage?: UsageSummary | null }
   | { ok: false; status: "aborted_by_supervisor"; reason: string; decision: SupervisorDecision; observedUsage?: UsageSummary | null }
   | { ok: false; status: "revision_preempted"; reason: string; observedUsage?: UsageSummary | null }
   | { ok: false; status: "cancelled"; reason: string; observedUsage?: UsageSummary | null };
@@ -175,10 +175,12 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     input.observer?.onStageEnd?.(stageId, { status: "aborted", outcome, reason: "Cancelled by user." });
     return { ok: false, status: "cancelled", reason: "Cancelled by user.", ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
   }
+  const hasEffectiveTool = outcome.observedCalls.some((c) => c.executionOutcome !== "not_executed" && !c.isError);
+  const noProgress = Boolean(outcome.noProgressTurn || (!outcome.envelope && !hasEffectiveTool));
   if (outcome.stalled && !outcome.envelope) {
     const reason = `[stage:${input.role.id}] Stream stalled for ${outcome.stalled.idleSec}s.`;
     input.observer?.onStageEnd?.(stageId, { status: "host_error", outcome, reason, hostError: reason });
-    return { ok: false, status: "stalled", reason, idleSec: outcome.stalled.idleSec, modelLabel: outcome.stalled.currentModel ?? outcome.modelLabel, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
+    return { ok: false, status: "stalled", reason, idleSec: outcome.stalled.idleSec, modelLabel: outcome.stalled.currentModel ?? outcome.modelLabel, noProgress, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
   }
   if (outcome.abortedBySupervisor && !outcome.envelope) {
     input.observer?.onStageEnd?.(stageId, { status: "aborted", outcome, reason: outcome.abortedBySupervisor.reason });
@@ -205,11 +207,11 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     if (outcome.hostError) {
       const reason = `[stage:${input.role.id}] Host/model error: ${outcome.hostError}`;
       input.observer?.onStageEnd?.(stageId, { status: "host_error", outcome, reason, hostError: outcome.hostError });
-      return { ok: false, status: "host_error", reason, hostError: outcome.hostError, retryable: outcome.retryableHostError, modelLabel: outcome.modelLabel, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
+      return { ok: false, status: "host_error", reason, hostError: outcome.hostError, retryable: outcome.retryableHostError, modelLabel: outcome.modelLabel, noProgress, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
     }
     const reason = `[stage:${input.role.id}] Role ended without calling enhance_handoff.`;
     input.observer?.onStageEnd?.(stageId, { status: "missing_handoff", outcome, reason });
-    return { ok: false, status: "missing_handoff", reason, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
+    return { ok: false, status: "missing_handoff", reason, noProgress, ...(outcome.usage ? { observedUsage: outcome.usage } : {}) };
   }
   if (outcome.usage && !outcome.envelope.observedUsage) {
     outcome.envelope = { ...outcome.envelope, observedUsage: outcome.usage };

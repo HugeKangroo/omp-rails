@@ -91,66 +91,63 @@ export function computeScrollWindow(total: number, selectedIndex: number, maxRow
   return { start, end, hasAbove: start > 0, hasBelow: end < total };
 }
 
-export interface DecodedKittyKey {
-  codepoint: number; shiftedCodepoint?: number; baseCodepoint?: number; modifiers: number; eventType: number; textCodepoints?: number[];
-}
+import {
+  decodeKittyCsiU,
+  decodeTerminalInput,
+  deleteLastGrapheme,
+  extractSearchTextChunk,
+  formatHostKeyHint,
+  isHostActionUnbound,
+  matchesHostKeybinding,
+  type DecodedKeyEvent,
+  type DecodedKittyKey,
+  type DecodedTerminalInput,
+  type OverlayActionSpec,
+} from "./keymap.ts";
 
-const KITTY_CSI_U_RE = /^\x1b\[(\d+)(?::(\d*))?(?::(\d*))?(?:;(\d*)(?::(\d*))?)?(?:;([\d:]*))?u$/;
-
-export function decodeKittyCsiU(data: string): DecodedKittyKey | null {
-  const match = KITTY_CSI_U_RE.exec(data);
-  if (!match) return null;
-  const eventType = match[5] ? Number(match[5]) : 1;
-  if (eventType === 3) return null;
-  const codepoint = Number(match[1]), shiftedCodepoint = match[2] ? Number(match[2]) : undefined, baseCodepoint = match[3] ? Number(match[3]) : undefined;
-  const modifiers = match[4] ? Math.max(0, Number(match[4]) - 1) : 0;
-  const textCodepoints = match[6] ? match[6].split(":").filter(Boolean).map(Number).filter((n) => Number.isInteger(n) && n >= 32) : undefined;
-  return {
-    codepoint, ...(shiftedCodepoint !== undefined ? { shiftedCodepoint } : {}), ...(baseCodepoint !== undefined ? { baseCodepoint } : {}),
-    modifiers, eventType, ...(textCodepoints && textCodepoints.length > 0 ? { textCodepoints } : {}),
-  };
-}
+export {
+  decodeKittyCsiU,
+  decodeTerminalInput,
+  deleteLastGrapheme,
+  extractSearchTextChunk,
+  formatHostKeyHint,
+  isHostActionUnbound,
+  matchesHostKeybinding,
+  type DecodedKeyEvent,
+  type DecodedKittyKey,
+  type DecodedTerminalInput,
+  type OverlayActionSpec,
+};
 
 export function parseOverlayKey(data: string, kb?: any): string | null {
-  if (!data || data.startsWith("\x1b[<") || /^\x1b\[[0-9;:]*:3[u~A-Z]$/.test(data)) return null;
-  if (kb?.matches?.(data, "tui.select.cancel") || kb?.matches?.(data, "app.interrupt")) return "escape";
-  if (kb?.matches?.(data, "tui.select.up") || kb?.matches?.(data, "tui.editor.cursorUp")) return "up";
-  if (kb?.matches?.(data, "tui.select.down") || kb?.matches?.(data, "tui.editor.cursorDown")) return "down";
-  if (kb?.matches?.(data, "tui.editor.cursorRight")) return "right";
-  if (kb?.matches?.(data, "tui.editor.cursorLeft")) return "left";
-  if (kb?.matches?.(data, "tui.select.confirm") || kb?.matches?.(data, "tui.input.submit")) return "enter";
-  if (kb?.matches?.(data, "tui.input.tab")) return "tab";
+  const decoded = decodeTerminalInput(data);
+  if (!decoded || decoded.kind !== "key") return null;
 
-  const kitty = decodeKittyCsiU(data);
-  if (kitty) {
-    const cp = kitty.codepoint;
-    const keyIdentity = cp >= 33 && cp <= 126 ? cp : (kitty.baseCodepoint ?? cp);
-    const mod = kitty.modifiers;
-    if (cp === 27 || ((mod & 4) !== 0 && (keyIdentity === 99 || keyIdentity === 67))) {
-      return "escape";
-    }
-    if (cp === 13 || cp === 10) return "enter";
-    if (cp === 9) return "tab";
-    if (cp === 127 || cp === 8) return "backspace";
-    if (cp === 32 && (mod & ~1) === 0) return "space";
-    if ((mod & ~1) === 0 && cp >= 33 && cp <= 126) {
-      if ((mod & 1) !== 0 && kitty.shiftedCodepoint && kitty.shiftedCodepoint >= 33 && kitty.shiftedCodepoint <= 126) {
-        return String.fromCodePoint(kitty.shiftedCodepoint);
-      }
-      const ch = String.fromCodePoint(cp);
-      return (mod & 1) !== 0 ? ch.toUpperCase() : ch;
-    }
-    return null;
+  const matchHost = (actions: readonly string[]): boolean => actions.some((a) => matchesHostKeybinding(kb, decoded, a));
+  const allUnbound = (actions: readonly string[]): boolean =>
+    Boolean(kb && typeof kb.keysFor === "function") && actions.every((a) => isHostActionUnbound(kb, a));
+
+  if (matchHost(["tui.select.cancel", "app.interrupt"])) return "escape";
+  if (matchHost(["tui.select.up", "tui.editor.cursorUp"])) return "up";
+  if (matchHost(["tui.select.down", "tui.editor.cursorDown"])) return "down";
+  if (matchHost(["tui.editor.cursorRight"])) return "right";
+  if (matchHost(["tui.editor.cursorLeft"])) return "left";
+  if (matchHost(["tui.select.confirm", "tui.input.submit"])) return "enter";
+  if (matchHost(["tui.input.tab"])) return "tab";
+
+  // Respect explicit host unbinds for standard navigation/confirm keys when no host match fired.
+  if (decoded.key === "escape" && decoded.modifiers === 0) return allUnbound(["tui.select.cancel", "app.interrupt"]) ? null : "escape";
+  if (decoded.ctrl && !decoded.shift && !decoded.alt && !decoded.super && decoded.key === "c") return "escape";
+  if (decoded.key === "enter") return decoded.modifiers === 0 ? (allUnbound(["tui.select.confirm", "tui.input.submit"]) ? null : "enter") : decoded.canonicalId;
+  if (decoded.key === "tab") return decoded.modifiers === 0 ? (allUnbound(["tui.input.tab"]) ? null : "tab") : decoded.canonicalId;
+  if (decoded.key === "space" && (decoded.modifiers & ~1) === 0) return "space";
+  if (decoded.key === "backspace" && decoded.modifiers === 0) return "backspace";
+  if (decoded.key === "delete" && decoded.modifiers === 0) return "delete";
+  if ((decoded.key === "up" || decoded.key === "down" || decoded.key === "left" || decoded.key === "right") && decoded.modifiers === 0) {
+    return decoded.key;
   }
-
-  if (data === "\x1b" || data === "\x1b\x1b" || data === "\x03") return "escape";
-  if (data === "\r" || data === "\n") return "enter";
-  if (data === "\t") return "tab";
-  if (data === " ") return "space";
-  if (data === "\x7f" || data === "\b" || data === "\x1b[3~") return "backspace";
-  if (/^\x1b\[(?:1;\d+(?::[12])?)?A$/.test(data) || data === "\x1bOA") return "up";
-  if (/^\x1b\[(?:1;\d+(?::[12])?)?B$/.test(data) || data === "\x1bOB") return "down";
-  if (/^\x1b\[(?:1;\d+(?::[12])?)?C$/.test(data) || data === "\x1bOC") return "right";
-  if (/^\x1b\[(?:1;\d+(?::[12])?)?D$/.test(data) || data === "\x1bOD") return "left";
-  return data.length === 1 && data >= "!" && data <= "~" ? data : null;
+  if (decoded.modifiers === 0 || (decoded.modifiers === 1 && decoded.key.length === 1)) {
+    return decoded.key;
+  }
+  return decoded.canonicalId;
 }

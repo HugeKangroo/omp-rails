@@ -1,9 +1,12 @@
 import { existsSync, statSync } from "node:fs";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { BackgroundJob, JobStatus, RoleSpec, SupervisorActiveConsultation, SupervisorActiveTool, SupervisorDecision, SupervisorPriorDecision, SupervisorPulse } from "../core/types.ts";
 import { cancelJob, readJobLogTail, reconcileSingleJob } from "./runner.ts";
 
-export interface SupervisorInspector { evaluatePulse(pulse: SupervisorPulse, supervisorRole: RoleSpec): Promise<SupervisorDecision> }
+export interface SupervisorInspector {
+  evaluatePulse(pulse: SupervisorPulse, supervisorRole: RoleSpec, signal?: AbortSignal): Promise<SupervisorDecision>;
+}
 export interface SessionSupervisorControl { readonly aborted: boolean; readonly decisions: readonly SupervisorDecision[] }
 export interface SupervisedSessionResult<T> { result: T | null; decisions: SupervisorDecision[]; aborted: SupervisorDecision | null }
 export interface WatchBackgroundJobResult {
@@ -167,6 +170,9 @@ export async function watchBackgroundJob(input: WatchBackgroundJobInput): Promis
       deltaSummary: formatJobDeltaSummary(delta, tail), priorDecisions: priorDecisions.slice(-5),
     };
     let pollStopped = false;
+    const pulseAc = new AbortController();
+    const onExtJobAbort = () => pulseAc.abort();
+    input.signal?.addEventListener("abort", onExtJobAbort, { once: true });
     const pollDuringEval = (async (): Promise<BackgroundJob> => {
       while (!pollStopped) { await sleepWithAbort(pollSliceMs, input.signal); const polled = requireJob(input.store, input.jobId); if (polled.status !== "running") return polled; }
       return jobBefore;
@@ -175,16 +181,29 @@ export async function watchBackgroundJob(input: WatchBackgroundJobInput): Promis
     try {
       raced = await Promise.race([
         pollDuringEval.then((job) => ({ kind: "finished" as const, job })),
-        input.inspector!.evaluatePulse(pulse, input.supervisorRole!).then((decision) => ({ kind: "decision" as const, decision })).catch(() => ({ kind: "decision" as const, decision: null })),
+        input.inspector!.evaluatePulse(pulse, input.supervisorRole!, pulseAc.signal).then((decision) => ({ kind: "decision" as const, decision })).catch(() => ({ kind: "decision" as const, decision: null })),
       ]);
-    } finally { pollStopped = true; pollDuringEval.catch(() => {}); }
+    } finally {
+      pollStopped = true; pulseAc.abort(); input.signal?.removeEventListener("abort", onExtJobAbort);
+      pollDuringEval.catch(() => {});
+    }
     throwIfAborted(input.signal, "Supervisor watch aborted.");
     if (raced.kind === "finished" && raced.job.status !== "running") return finishJob(raced.job, raced.job.status);
     const jobAfter = requireJob(input.store, input.jobId);
     if (jobAfter.status !== "running") return finishJob(jobAfter, jobAfter.status);
     if (raced.kind !== "decision" || !raced.decision) { nextWaitMs = computeErrorBackoffMs(++consecutiveErrors, minIntervalMs, maxIntervalMs); continue; }
-    consecutiveErrors = 0; decisions.push(raced.decision); priorDecisions.push({ checkNumber: checks, action: raced.decision.action, reason: raced.decision.reason });
-    if (raced.decision.action === "abort") {
+    consecutiveErrors = 0;
+    const jobDec = raced.decision;
+    const jobHealthyActive = delta > 0 && pulse.idleSec === 0 && !/(?:error|fail|exception|panic|nan\b|oom|segfault|traceback)/i.test(tail);
+    if (jobDec.action === "abort" && jobHealthyActive && !jobDec.evidence?.trim()) {
+      recordDiagnostic("supervisor:job_abort_downgraded", `Downgraded zero-evidence abort on active job ${input.jobId}: ${jobDec.reason}`);
+      const downgraded: SupervisorDecision = { ...jobDec, action: "continue", reason: `[downgraded unverified abort] ${jobDec.reason}` };
+      decisions.push(downgraded); priorDecisions.push({ checkNumber: checks, action: "continue", reason: downgraded.reason });
+      nextWaitMs = clamp(jobDec.nextCheckSec * 1000, minIntervalMs, maxIntervalMs);
+      continue;
+    }
+    decisions.push(jobDec); priorDecisions.push({ checkNumber: checks, action: jobDec.action, reason: jobDec.reason });
+    if (jobDec.action === "abort") {
       const cancelled = cancelJob(input.store, input.jobId);
       if (cancelled.status !== "cancelled" && cancelled.status !== "running") return finishJob(cancelled, cancelled.status);
       return { status: "aborted_by_supervisor", job: cancelled, checks, decisions, logTail: tail };
@@ -226,7 +245,9 @@ export async function runWithSessionSupervisor<T>(
   const maxIntervalMs = input.maxIntervalMs ?? MAX_MS, startedMs = Date.now();
   const decisions: SupervisorDecision[] = [], priorDecisions: SupervisorPriorDecision[] = [];
   let aborted: SupervisorDecision | null = null, isSettled = false;
-  let checks = 0, consecutiveErrors = 0, lastCalls = 0, lastStreamEvents = 0, lastConsultProgress = 0, lastConsultRole: string | null = null, lastActivityMs = startedMs, nextWaitMs = Math.max(0, initialDelayMs);
+  let checks = 0, consecutiveErrors = 0, consecutiveHealthyAborts = 0;
+  let lastCalls = 0, lastStreamEvents = 0, lastConsultProgress = 0, lastConsultRole: string | null = null;
+  let lastActivityMs = startedMs, nextWaitMs = Math.max(0, initialDelayMs);
 
   const control: SessionSupervisorControl = { get aborted() { return aborted !== null; }, get decisions() { return decisions; } };
   const settled: Promise<Settled<T>> = Promise.resolve().then(() => input.run(control)).then(
@@ -290,14 +311,26 @@ export async function runWithSessionSupervisor<T>(
       activeTool, priorDecisions: priorDecisions.slice(-5),
     };
 
-    const evalRaced = await raceWithSignal<
-      { kind: "settled"; result: Settled<T> } | { kind: "decision"; decision: SupervisorDecision | null }
-    >(input.signal, [
-      settled.then((result) => ({ kind: "settled" as const, result })),
-      input.inspector.evaluatePulse(pulse, input.supervisorRole)
-        .then((decision) => ({ kind: "decision" as const, decision }))
-        .catch(() => ({ kind: "decision" as const, decision: null })),
-    ]);
+    const pulseAc = new AbortController();
+    const onExtSessAbort = () => pulseAc.abort();
+    input.signal?.addEventListener("abort", onExtSessAbort, { once: true });
+    let evalRaced:
+      | { kind: "settled"; result: Settled<T> }
+      | { kind: "decision"; decision: SupervisorDecision | null }
+      | { kind: "signal_abort" };
+    try {
+      evalRaced = await raceWithSignal<
+        { kind: "settled"; result: Settled<T> } | { kind: "decision"; decision: SupervisorDecision | null }
+      >(input.signal, [
+        settled.then((result) => ({ kind: "settled" as const, result })),
+        input.inspector.evaluatePulse(pulse, input.supervisorRole, pulseAc.signal)
+          .then((decision) => ({ kind: "decision" as const, decision }))
+          .catch(() => ({ kind: "decision" as const, decision: null })),
+      ]);
+    } finally {
+      pulseAc.abort();
+      input.signal?.removeEventListener("abort", onExtSessAbort);
+    }
 
     if (evalRaced.kind === "settled") return unwrapSettled(evalRaced.result);
     if (evalRaced.kind === "signal_abort") return await abortExternally();
@@ -308,19 +341,33 @@ export async function runWithSessionSupervisor<T>(
     }
 
     consecutiveErrors = 0;
-    decisions.push(evalRaced.decision);
-    priorDecisions.push({ checkNumber: checks, action: evalRaced.decision.action, reason: evalRaced.decision.reason });
+    let dec = evalRaced.decision;
+    const hasEvidence = Boolean(dec.evidence?.trim());
+    const healthyActive = pulse.idleSec === 0 && (pulse.deltaBytesOrCalls > 0 || Boolean(pulse.activeTool) || (pulse.activeAsyncJobs ?? 0) > 0);
+    const hasErrorSignal = /:error\b|fail|exception|panic|timeout|deadlock|oom|nan\b/i.test(pulse.deltaSummary);
+    if (dec.action === "abort" && healthyActive && !hasErrorSignal) {
+      if (!hasEvidence || ++consecutiveHealthyAborts < 2) {
+        const nextAct = dec.steerMessage || hasEvidence ? "steer" : "continue";
+        recordDiagnostic("supervisor:abort_downgraded", `Downgraded supervisor abort (${hasEvidence ? "first-strike active" : "missing evidence"}) to ${nextAct}: ${dec.reason}`);
+        dec = { ...dec, action: nextAct, reason: `[downgraded abort] ${dec.reason}` };
+      }
+    } else if (dec.action !== "abort") {
+      consecutiveHealthyAborts = 0;
+    }
 
-    if (evalRaced.decision.action === "abort") {
+    decisions.push(dec);
+    priorDecisions.push({ checkNumber: checks, action: dec.action, reason: dec.reason });
+
+    if (dec.action === "abort") {
       if (isSettled) return unwrapSettled(await settled);
-      aborted = evalRaced.decision;
+      aborted = dec;
       try { await input.onAbort?.(); } catch {}
       const result = await settled;
       return { result: result.ok ? result.value : null, decisions, aborted };
     }
-    if (evalRaced.decision.action === "steer" && !isSettled) {
-      try { await input.onSteer?.(evalRaced.decision.steerMessage || evalRaced.decision.reason); } catch {}
+    if (dec.action === "steer" && !isSettled) {
+      try { await input.onSteer?.(dec.steerMessage || dec.reason); } catch {}
     }
-    nextWaitMs = clamp(evalRaced.decision.nextCheckSec * 1000, minIntervalMs, maxIntervalMs);
+    nextWaitMs = clamp(dec.nextCheckSec * 1000, minIntervalMs, maxIntervalMs);
   }
 }

@@ -77,7 +77,7 @@ export interface FlowNodeRuntime {
   currentModel: string | null; triedModels: string[]; escalatedModel?: string | null;
   lastHandoffId: string | null; lastHandoff: HandoffEnvelope | null;
   lastGateEvidence: VerificationEvidenceRecord | null;
-  lastError: string | null; lastRepairFeedback: string | null;
+  lastError: string | null; lastRepairFeedback: string | null; consecutiveNoProgressTurns?: number;
   lastReply?: string | null; pendingReplyText?: string | null; questionPrompt?: string | null; questionsForUser: string[];
   parkedForWorkPackage?: boolean; parkedWorkPackageIds?: string[]; startedAt: string | null; endedAt: string | null;
 }
@@ -126,8 +126,8 @@ export type FlowEvent =
   | { type: "NODE_BLOCKED"; nodeId: string; stageId?: string; handoff?: HandoffEnvelope; reason: string; syncedGoal?: string }
   | { type: "NODE_VIOLATION"; nodeId: string; stageId?: string; violations: string[]; reason: string; observedUsage?: UsageSummary | null }
   | { type: "NODE_ABORTED_BY_SUPERVISOR"; nodeId: string; stageId?: string; reason: string; observedUsage?: UsageSummary | null }
-  | { type: "NODE_HOST_ERROR"; nodeId: string; stageId?: string; error: string; retryable: boolean; currentModel?: string; observedUsage?: UsageSummary | null }
-  | { type: "NODE_STALLED"; nodeId: string; stageId?: string; idleSec: number; currentModel?: string; observedUsage?: UsageSummary | null }
+  | { type: "NODE_HOST_ERROR"; nodeId: string; stageId?: string; error: string; retryable: boolean; currentModel?: string; noProgress?: boolean; observedUsage?: UsageSummary | null }
+  | { type: "NODE_STALLED"; nodeId: string; stageId?: string; idleSec: number; currentModel?: string; noProgress?: boolean; observedUsage?: UsageSummary | null }
   | { type: "GATE_COMPLETED"; nodeId: string; stageId?: string; passed: boolean; evidence: VerificationEvidenceRecord; handoff?: HandoffEnvelope; feedback?: string }
   | {
       type: "MERGE_COMPLETED";

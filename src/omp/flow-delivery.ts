@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { hashFileExactSync, normalizeRelPath } from "../core/fs.ts";
-import { computeSettlementKey, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
+import { computeSettlementKey, projectDeadCheckpointAsInterrupted, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
 import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { getDecisionTrailPath } from "../flow/decision-trail.ts";
@@ -29,7 +29,7 @@ export function collectAllWorkspaceFlowSummaries(workspaces: Iterable<ManagedWor
     const mergedCps = [...recentCps], cpSeen = new Set(recentCps.map((c) => c.flowId));
     for (const ocp of openCps) if (!cpSeen.has(ocp.flowId)) { cpSeen.add(ocp.flowId); mergedCps.push(ocp); }
     const parsed = mergedCps.map((raw) => {
-      const cp = raw.status === "running" ? (ws.store.reclaimDeadCheckpoint(raw.flowId) ?? raw) : raw;
+      const cp = raw.status === "running" ? projectDeadCheckpointAsInterrupted(raw) : raw;
       const snap = snapshotFromCheckpoint(cp, ws.cwd);
       const acc = !ws.store.isClosed() && cp.mandateId ? ws.store.getMandate(cp.mandateId)?.acceptance : undefined;
       return { cp, summary: toFlowSummary(ws.cwd, cp.status === "running" ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap, isCheckpointResumable(cp), acc) };

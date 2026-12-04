@@ -1,4 +1,5 @@
 import path from "node:path";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { isCompanionTool, isInternalRole, resolveRoleActiveTools } from "../core/policy.ts";
 import { extractModelSpecThinking, loadEnhanceSettingsWithSources, resolveDefaultGlobalRolesDir, resolveDefaultRoleId, resolveEffectiveRoleModelSpec, resolveModelSpec, type EnhanceSettingsWithSources } from "../core/settings.ts";
 import { EnhanceStore } from "../core/store.ts";
@@ -367,9 +368,16 @@ export function createManagedWorkspace(
         }
         try { pi.appendEntry?.("omp-enhance-role", { roleId: effectiveId }); } catch {}
       }
-      ws.lastSessionId = sid; ws.lastBranchOverrideSig = branchOverrideSignature(c); ws.lastAppliedRoleSig = roleOverrideSig(role, ws.settings);
-      await baselines.applyToolOverrides(role, pi);
-      await baselines.applyRoleOverrides(sid, role, pi, c, ws.settings);
+      ws.lastSessionId = sid; ws.lastBranchOverrideSig = branchOverrideSignature(c);
+      try {
+        await baselines.applyToolOverrides(role, pi);
+        await baselines.applyRoleOverrides(sid, role, pi, c, ws.settings);
+        ws.lastAppliedRoleSig = roleOverrideSig(role, ws.settings);
+      } catch (err) {
+        ws.lastAppliedRoleSig = undefined;
+        recordDiagnostic("workspace:apply_role", `Failed to apply tool/model overrides for role "${effectiveId ?? "off"}"`, { cwd, error: err });
+        throw err;
+      }
       ws.syncStatusBar(c);
     },
     syncActiveRole: async (c) => {

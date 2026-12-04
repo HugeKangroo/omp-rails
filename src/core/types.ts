@@ -123,6 +123,7 @@ export const isGateEnvelope = (env: Pick<HandoffEnvelope, "id" | "isGateHandoff"
 
 export interface ObservedToolCall {
   toolCallId: string; toolName: string; isError: boolean; touchedPaths: string[]; timestamp: string;
+  executionOutcome?: "ok" | "error" | "not_executed" | "unknown";
   summary?: string; command?: string; exitCode?: number | null; outputSnippet?: string;
   externalSources?: ExternalSourceRecord[]; isBackgroundLaunch?: boolean; stageId?: string; testedTreeFingerprint?: string;
   subagentRole?: string; subagentSummary?: string; writtenDigests?: Record<string, string | null>; readDigests?: Record<string, string>;

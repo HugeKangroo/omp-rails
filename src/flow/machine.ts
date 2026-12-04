@@ -369,22 +369,27 @@ export function transitionFlow(
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
       addObservedUsage(next, event.observedUsage);
       const rt = next.nodes[event.nodeId]!;
-      rt.status = "failed"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = event.reason;
-      for (const id of next.nodeOrder) if (next.nodes[id]!.status === "running") commands.push({ type: "ABORT_NODE", nodeId: id, reason: event.reason });
-      next.status = "aborted_by_supervisor"; next.endedAt = nowIso; next.reason = event.reason;
-      emitTerminalCleanup(next, commands);
+      rt.status = "failed"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = `[supervisor] ${event.reason}`;
+      const runningSiblings = next.nodeOrder.filter((id) => id !== event.nodeId && next.nodes[id]!.status === "running");
+      if (runningSiblings.length === 0) {
+        next.status = "aborted_by_supervisor"; next.endedAt = nowIso; next.reason = event.reason;
+        emitTerminalCleanup(next, commands);
+      } else {
+        syncWorkPackagesOnState(next, nowIso);
+        evaluateFlowSettlement(next, commands, nowIso);
+      }
       return finish();
     }
     case "NODE_HOST_ERROR": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
       addObservedUsage(next, event.observedUsage);
-      handleResilienceRecovery(next, event.nodeId, event.error, event.retryable, event.currentModel, commands, nowIso);
+      handleResilienceRecovery(next, event.nodeId, event.error, event.retryable, event.currentModel, commands, nowIso, Boolean(event.noProgress));
       return finish();
     }
     case "NODE_STALLED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
       addObservedUsage(next, event.observedUsage);
-      handleResilienceRecovery(next, event.nodeId, `Stream stalled for ${event.idleSec}s`, true, event.currentModel, commands, nowIso);
+      handleResilienceRecovery(next, event.nodeId, `Stream stalled for ${event.idleSec}s`, true, event.currentModel, commands, nowIso, Boolean(event.noProgress));
       return finish();
     }
     case "GATE_COMPLETED": {

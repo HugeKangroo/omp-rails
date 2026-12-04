@@ -1,5 +1,5 @@
 import { canRoleDelegateTo, isRoleReadOnly, resolveRoleActiveTools, roleAllowsMcp, summarizeToolCall, TurnTracker } from "../core/policy.ts";
-import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, normalizeUsageSummary, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
+import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
 import { execReadOnlySandboxedBash, getReadOnlyIsolationMode } from "../core/sandbox.ts";
 import { persistStageTranscript } from "../core/transcript.ts";
 import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, ObservedToolCall, RoleSpec, SupervisorDecision, UsageSummary } from "../core/types.ts";
@@ -9,108 +9,26 @@ import { cancelJobsByIds } from "../jobs/runner.ts";
 import { parseSupervisorDecision, renderSupervisorPrompt, runWithSessionSupervisor, type SessionSupervisorControl, type SupervisorInspector } from "../jobs/supervisor.ts";
 import { formatExternalLookupHint, formatRuntimeVisionHint } from "../roles/conditioning.ts";
 import {
-  type ActiveTurnBindings, buildConsultationRecord, captureConsultationSourceArtifacts, createConsultationBridge, FlowSessionPool,
-  formatActiveConsultationPulse, formatConsultationResultPayload, formatResolvedModelLabel, isRetryableHostError,
-  isSupervisorSteerSubscribeEvent, recordWarmConditioningBaseline, startStallWatchdog, syncWarmConditioningDelta, type WarmSessionHandle,
+  type ActiveTurnBindings, buildConsultationRecord, captureConsultationSourceArtifacts, countActiveAsyncJobs,
+  createChildSettingsProxy, createConsultationBridge, extractSessionHostError, extractSessionUsage, FlowSessionPool,
+  formatActiveConsultationPulse, formatConsultationResultPayload, formatResolvedModelLabel, inspectForegroundTurnEnd, isolateModelRegistry,
+  isRetryableHostError, isSupervisorSteerSubscribeEvent, lastAssistantErroredOrAborted, recordWarmConditioningBaseline,
+  sanitizeHostError, startStallWatchdog, syncWarmConditioningDelta, turnFailedOrAborted, type WarmSessionHandle,
 } from "./session-pool.ts";
 import { cleanupStageTempDir, createStageTempDir, executeDelegatedWorkPackage, extractAllowedExternalReadPaths, inspectChildRuntimeTools, maybeEscalateSessionToBrain, resolveForwardedHostTools } from "./session-delegation.ts";
 import { asVerifiedFacts, buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
 
-const MAX_CONSULTATION_DEPTH = 3;
-export function sanitizeHostError(raw: string): string {
-  const redacted = raw.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]")
-    .replace(/\b(api[_-]?key|token|secret|password|authorization)\s*([=:])\s*([^\s"',;}\]]+)/gi, "$1$2[REDACTED]")
-    .replace(/(https?:\/\/)([^/@\s:]+):([^/@\s]+)@/gi, "$1[REDACTED]:[REDACTED]@").replace(/\s+/g, " ").trim();
-  return redacted.length > 600 ? `${redacted.slice(0, 599)}…` : redacted;
-}
-export function extractSessionHostError(session: any): string | null {
-  const inspectMsg = (m: any): string | null => {
-    if (!m || m.stopReason === "aborted") return null;
-    const rawErr = (typeof m.errorMessage === "string" && m.errorMessage.trim()) ? m.errorMessage
-      : (typeof m.error === "string" && m.error.trim()) ? m.error
-      : (typeof m.error?.message === "string" && m.error.message.trim()) ? m.error.message
-      : m.stopReason === "error" ? "Model turn terminated with stopReason=error" : null;
-    return rawErr ? sanitizeHostError(rawErr) : null;
-  };
-  const fromLast = inspectMsg(session?.getLastAssistantMessage?.());
-  if (fromLast) return fromLast;
-  const msgs: any[] = Array.isArray(session?.messages) ? session.messages : [];
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    if (m?.role === "assistant" || m?.stopReason || m?.errorMessage || m?.error) { const hit = inspectMsg(m); if (hit) return hit; }
-  }
-  return null;
-}
-
-export function turnFailedOrAborted(event: any): boolean {
-  if (event?.stopReason === "error" || event?.stopReason === "aborted" || Boolean(event?.error)) return true;
-  const msgs = Array.isArray(event?.messages) ? event.messages : [];
-  for (let i = msgs.length - 1; i >= 0; i--) { const m = msgs[i]; if (m?.role === "assistant" || m?.stopReason) return m.stopReason === "error" || m.stopReason === "aborted" || Boolean(m.errorMessage); }
-  return false;
-}
-export function isolateModelRegistry<T>(registry: T): T {
-  if (!registry || typeof registry !== "object") return registry;
-  return new Proxy(registry as object, {
-    get(target, prop) {
-      if (prop === "syncExtensionSources" || prop === "clearSourceRegistrations") return () => {};
-      const value = Reflect.get(target, prop, target); return typeof value === "function" ? value.bind(target) : value;
-    },
-  }) as T;
-}
-const childSettingOverride = (key: string): unknown =>
-  key === "advisor.enabled" || key === "autolearn.enabled" ? false : key === "memory.backend" ? "off" : undefined;
-export function createChildSettingsProxy(rawSettings: any): any {
-  if (!rawSettings || typeof rawSettings !== "object") return { advisor: { enabled: false }, memory: { backend: "off", enabled: false }, autolearn: { enabled: false }, get: childSettingOverride };
-  if (typeof rawSettings.overlay === "function") {
-    try { return rawSettings.overlay({ "advisor.enabled": false, "memory.backend": "off", "autolearn.enabled": false }); }
-    catch { try { return rawSettings.overlay({ "advisor.enabled": false, "memory.backend": "off" }); } catch {} }
-  }
-  const obj = (v: unknown) => (v && typeof v === "object" ? v : {});
-  return new Proxy(rawSettings as object, {
-    get(target: any, prop) {
-      if (prop === "advisor") return { ...obj(target?.advisor), enabled: false };
-      if (prop === "memory") return { ...obj(target?.memory), backend: "off", enabled: false };
-      if (prop === "autolearn") return { ...obj(target?.autolearn), enabled: false };
-      if (prop === "get") return (k: string) => childSettingOverride(k) ?? (typeof target?.get === "function" ? target.get(k) : undefined);
-      const value = Reflect.get(target, prop, target); return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
-}
-export function countActiveAsyncJobs(session: any, hostCtx?: any): number {
-  for (const source of [session, hostCtx]) {
-    if (!source) continue;
-    const snap = source?.getAsyncJobSnapshot?.();
-    if (Array.isArray(snap?.running)) return snap.running.length;
-    if (typeof snap?.running === "number" && Number.isFinite(snap.running)) return Math.max(0, snap.running);
-    if (typeof snap?.active === "number" && Number.isFinite(snap.active)) return Math.max(0, snap.active);
-    const running = source?.asyncJobManager?.getRunningJobs?.();
-    if (Array.isArray(running)) return running.length;
-  }
-  return 0;
-}
-export function extractSessionUsage(session: any, startIndex = 0): UsageSummary | null {
-  if (Array.isArray(session?.messages)) {
-    const messages: any[] = session.messages;
-    let inputTokens = 0, outputTokens = 0, costUsd = 0, found = false;
-    for (let i = Math.max(0, startIndex); i < messages.length; i++) {
-      const msg = messages[i];
-      if (msg?.role !== "assistant") continue;
-      const u = normalizeUsageSummary(msg.usage);
-      if (u) { found = true; inputTokens += u.inputTokens; outputTokens += u.outputTokens; costUsd += u.costUsd; }
-    }
-    if (found) return { inputTokens, outputTokens, costUsd };
-    if (startIndex > 0 || messages.length > 0) return null;
-  }
-  return normalizeUsageSummary(session?.getLastAssistantMessage?.()?.usage);
-}
-const lastAssistantErroredOrAborted = (session: any): boolean => {
-  const last = session?.getLastAssistantMessage?.();
-  return Boolean(last && (last.stopReason === "error" || last.stopReason === "aborted" || last.errorMessage)) || turnFailedOrAborted({ messages: session?.messages });
+export {
+  countActiveAsyncJobs, createChildSettingsProxy, extractSessionHostError, extractSessionUsage,
+  inspectForegroundTurnEnd, isolateModelRegistry, sanitizeHostError, turnFailedOrAborted,
 };
+
+const MAX_CONSULTATION_DEPTH = 3;
 
 export function createOmpSupervisorInspector(pi: any, hostCtx: any, settings?: EnhanceSettings): SupervisorInspector {
   return {
-    async evaluatePulse(pulse, supervisorRole) {
+    async evaluatePulse(pulse, supervisorRole, signal) {
+      if (signal?.aborted) throw new DOMException("Supervisor pulse aborted.", "AbortError");
       const { model, thinkingLevel } = resolveRoleRuntimeConfig(supervisorRole, pi, hostCtx, settings);
       const inMemorySession = pi?.pi?.SessionManager?.inMemory?.(hostCtx?.cwd);
       const supId = `enhance-sup-${pulse.checkNumber}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -125,14 +43,23 @@ export function createOmpSupervisorInspector(pi: any, hostCtx: any, settings?: E
         skills: [], rules: [], promptTemplates: [], slashCommands: [],
         customSystemPrompt: renderSupervisorPrompt(supervisorRole, pulse.targetKind),
       });
+      const onPulseAbort = () => { void created.session.abort?.(); };
       try {
-        const schema = pulse.targetKind === "job" ? '{"action":"continue"|"abort","reason":"...","nextCheckSec":60,"evidence":"..."}' : '{"action":"continue"|"steer"|"abort","reason":"...","nextCheckSec":60,"evidence":"...","steerMessage":"..."}';
+        if (signal?.aborted) throw new DOMException("Supervisor pulse aborted.", "AbortError");
+        signal?.addEventListener("abort", onPulseAbort, { once: true });
+        const schema = pulse.targetKind === "job"
+          ? '{"action":"continue"|"abort","reason":"...","nextCheckSec":60,"evidence":"..."}'
+          : '{"action":"continue"|"steer"|"abort","reason":"...","nextCheckSec":60,"evidence":"...","steerMessage":"..."}';
         await created.session.prompt(["Runtime pulse:", JSON.stringify(pulse), `Reply ONLY with JSON: ${schema}.`].join("\n"));
+        if (signal?.aborted) throw new DOMException("Supervisor pulse aborted.", "AbortError");
         const text = created.session.getLastAssistantText?.() ?? "", decision = parseSupervisorDecision(text);
         if (!decision) throw new Error(`Supervisor returned an invalid decision: ${text.slice(0, 500)}`);
         const supUsage = extractSessionUsage(created.session);
         return supUsage ? { ...decision, usage: supUsage } : decision;
-      } finally { await created.session.dispose(); }
+      } finally {
+        signal?.removeEventListener("abort", onPulseAbort);
+        await created.session.dispose();
+      }
     },
   };
 }
@@ -149,8 +76,10 @@ export function createOmpRoleSessionRunner(
   }, ["verdict", "summary"]);
   return {
     async runRoleTurn(stepCtx: RoleStepContext): Promise<RoleTurnOutcome> {
-      let cancelledByUser = false, supervisorAborted = false, preemptedForRevision = false, abortSent = false, thrownHostError: string | null = null;
-      const isCancelledNow = (): boolean => cancelledByUser || Boolean(stepCtx.signal?.aborted) || Boolean(stepCtx.observer?.isCancelled?.());
+      let cancelledByUser = false, cancelRequested = false, supervisorAborted = false, preemptedForRevision = false;
+      let sessionAbortSent = false, thrownHostError: string | null = null;
+      const isCancelledNow = (): boolean =>
+        cancelledByUser || cancelRequested || Boolean(stepCtx.signal?.aborted) || Boolean(stepCtx.observer?.isCancelled?.());
       if (isCancelledNow()) return { envelope: null, observedCalls: [], assistantText: "", usage: null, cancelledByUser: true };
 
       const childTracker = new TurnTracker();
@@ -173,12 +102,14 @@ export function createOmpRoleSessionRunner(
       const turnRef = warmHandle ? warmHandle.turnRef : { current: bindings };
       if (warmHandle) warmHandle.turnRef.current = bindings;
       const triggerSessionAbort = async (isStall = false): Promise<void> => {
-        if (!isStall) cancelledByUser = true;
-        if (abortSent) return;
-        abortSent = true;
+        if (!isStall) { cancelledByUser = true; cancelRequested = true; }
         turnRef.current.activeConsultation?.abortController.abort();
-        await childSession?.abort?.();
+        if (!childSession || sessionAbortSent) return;
+        sessionAbortSent = true;
+        await childSession.abort?.();
       };
+      const onExternalAbort = () => { void triggerSessionAbort(false); };
+      stepCtx.signal?.addEventListener("abort", onExternalAbort, { once: true });
       const watchdog = startStallWatchdog({
         timeoutMs: stepCtx.stallTimeoutMs,
         onStall: (idleSec) => {
@@ -422,8 +353,20 @@ export function createOmpRoleSessionRunner(
           customSystemPrompt: sysPrompt, customTools: [childHandoffTool, ...extraStageTools, ...readOnlyBashTool, ...forwardedHost.tools],
           preloadedPreparedExtensions: [{ path: "<enhance-guard>", resolvedPath: "<enhance-guard>", factory: childGuardExt, error: null }],
           restrictToolNames: true, toolNames: allowedTools, allowRestrictedCustomTools: true,
-        }).catch((err: unknown) => { cleanupStageTempDir(stageTempDir); throw err; });
+        }).catch((err: unknown) => {
+          watchdog.stop(); stepCtx.signal?.removeEventListener("abort", onExternalAbort);
+          cleanupStageTempDir(stageTempDir); throw err;
+        });
         childSession = created.session;
+        const earlyStall = stalledInfo ?? watchdog.wasStalled();
+        if (isCancelledNow() || earlyStall) {
+          watchdog.stop(); stepCtx.signal?.removeEventListener("abort", onExternalAbort);
+          try { await childSession?.dispose?.(); } catch {}
+          childSession = null; cleanupStageTempDir(stageTempDir);
+          return isCancelledNow()
+            ? { envelope: null, observedCalls: [], assistantText: "", usage: null, cancelledByUser: true }
+            : { envelope: null, observedCalls: [], assistantText: "", usage: null, modelLabel, stalled: { idleSec: earlyStall!.idleSec, currentModel: modelLabel } };
+        }
         const runtimeTools = inspectChildRuntimeTools(childSession);
         if (runtimeTools && !isConsultStage && (stepCtx.role.exit.requiredTools?.length ?? 0) > 0) {
           const missingReq = stepCtx.role.exit.requiredTools!.filter((t) => !runtimeTools.includes(t) && !(t === "bash" && runtimeTools.includes("enhance_job")));
@@ -446,15 +389,20 @@ export function createOmpRoleSessionRunner(
         sessionStreamEvents += 1; watchdog.touch();
         turnRef.current.stepCtx.observer?.onSessionActivity?.(turnRef.current.stageId, typeof ev?.type === "string" ? ev.type : "streaming");
       }) : null;
-      const onExternalAbort = () => { void triggerSessionAbort(false); };
       let shouldKeepWarm = false;
       try {
         if (isCancelledNow()) { cancelledByUser = true; return { envelope: null, observedCalls: [], assistantText: "", usage: null, cancelledByUser: true }; }
-        stepCtx.signal?.addEventListener("abort", onExternalAbort, { once: true });
+        const preRunStall = stalledInfo ?? watchdog.wasStalled();
+        if (preRunStall) return { envelope: null, observedCalls: [], assistantText: "", usage: null, modelLabel, stalled: { idleSec: preRunStall.idleSec, currentModel: modelLabel } };
         stepCtx.observer?.bindControls?.({
           steer: async (msg: string) => { watchdog.touch(); await childSession.steer?.(msg.startsWith("[Coordinator ") || msg.startsWith("[User ") ? msg : `[User interjection in Flow room]: ${msg}`); },
           abort: async () => { await triggerSessionAbort(false); },
-          preemptForRevision: async () => { if (!turnRef.current.submittedEnvelope) { preemptedForRevision = true; abortSent = true; turnRef.current.activeConsultation?.abortController.abort(); await childSession?.abort?.(); } },
+          preemptForRevision: async () => {
+            if (!turnRef.current.submittedEnvelope) {
+              preemptedForRevision = true; sessionAbortSent = true;
+              turnRef.current.activeConsultation?.abortController.abort(); await childSession?.abort?.();
+            }
+          },
         }, stageId);
         await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, ...(stepCtx.nodeId ? { nodeId: stepCtx.nodeId } : {}), stageId, phase: "mid_stage" });
         const finish = (abortedBySupervisor: SupervisorDecision | null = null, supervisorDecisions: readonly SupervisorDecision[] = []): RoleTurnOutcome => {
@@ -501,8 +449,11 @@ export function createOmpRoleSessionRunner(
               stepCtx.store.saveHandoff(cur.submittedEnvelope);
             }
           }
+          const hasEffectiveTool = observedCalls.some((c) => c.executionOutcome !== "not_executed" && !c.isError);
+          const noProgressTurn = !cur.submittedEnvelope && !hasEffectiveTool;
           return {
             envelope: cur.submittedEnvelope, observedCalls, assistantText, usage, modelLabel: effectiveModelLabel,
+            ...(noProgressTurn ? { noProgressTurn: true } : {}),
             ...(transcriptPath ? { transcriptPath } : {}),
             ...(shouldKeepWarm ? { sessionWarm: true } : {}), ...(stalled && !cur.submittedEnvelope ? { stalled: { idleSec: stalled.idleSec, currentModel: effectiveModelLabel } } : {}),
             ...(abortedBySupervisor && !cur.submittedEnvelope ? { abortedBySupervisor } : {}), ...(preempted ? { preemptedForRevision: true } : {}),
@@ -512,6 +463,7 @@ export function createOmpRoleSessionRunner(
         };
         const runTurn = async (control: SessionSupervisorControl): Promise<RoleTurnOutcome> => {
           try {
+            if (isCancelledNow() || stalledInfo || watchdog.wasStalled() || control.aborted) return finish();
             const warmDelta = warmHandle ? syncWarmConditioningDelta(warmHandle, stepCtx) : null;
             const promptText = warmHandle
               ? [`StageTempDir: ${stageTempDir}`, warmDelta ?? "", stepCtx.replyText ? `User reply: ${stepCtx.replyText}` : "", stepCtx.repairFeedback ? `Repair / continuation feedback: ${stepCtx.repairFeedback}` : "", stepCtx.taskPrompt].filter(Boolean).join("\n\n")
@@ -522,7 +474,7 @@ export function createOmpRoleSessionRunner(
                 roleId: stepCtx.role.id, ...(stepCtx.nodeId ? { nodeId: stepCtx.nodeId } : {}), stageId, phase: "mid_stage",
               });
             }
-            if (!control.aborted && !isCancelledNow() && !preemptedForRevision && !stalledInfo && !turnRef.current.submittedEnvelope && !lastAssistantErroredOrAborted(childSession)) {
+            if (!control.aborted && !isCancelledNow() && !preemptedForRevision && !stalledInfo && !watchdog.wasStalled() && !turnRef.current.submittedEnvelope && !lastAssistantErroredOrAborted(childSession)) {
               await childSession.prompt("Submit your final role conclusion now using the enhance_handoff tool.");
             }
           } catch (err) {
@@ -546,7 +498,7 @@ export function createOmpRoleSessionRunner(
             };
           },
           onSteer: async (message) => { stepCtx.observer?.onSupervisorNote?.(stageId, `↺ steer: ${message}`); suppressSteerUntilMs = Date.now() + 30; await childSession.steer?.(message.startsWith("[Supervisor]:") ? message : `[Supervisor]: ${message}`); },
-          onAbort: async () => { supervisorAborted = true; abortSent = true; turnRef.current.activeConsultation?.abortController.abort(); stepCtx.observer?.onSupervisorNote?.(stageId, "✕ aborted by supervisor"); await childSession.abort?.(); },
+          onAbort: async () => { supervisorAborted = true; sessionAbortSent = true; turnRef.current.activeConsultation?.abortController.abort(); stepCtx.observer?.onSupervisorNote?.(stageId, "✕ aborted by supervisor"); await childSession.abort?.(); },
           run: runTurn,
         });
         if (supervised.aborted && !turnRef.current.submittedEnvelope) {

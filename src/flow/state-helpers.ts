@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import type { EnhanceStore, PersistedFlowCheckpoint } from "../core/store.ts";
-import { markMachineStateInterrupted } from "../core/store-schema.ts";
+import { markMachineStateInterrupted, projectDeadCheckpointAsInterrupted } from "../core/store-schema.ts";
 import type {
   FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowStageTrace, FlowUserSteer,
   HandoffEnvelope, Mandate, ObservedToolCall, RoleSpec, RoomEntry, SupervisorDecision, UsageSummary, VerificationCheckItem,
@@ -103,10 +103,11 @@ export function parseDirectedSteer(rawMessage: string): { text: string; targetRo
 }
 
 export function isCheckpointResumable(cp: PersistedFlowCheckpoint | null | undefined): boolean {
+  const eff = cp?.status === "running" ? projectDeadCheckpointAsInterrupted(cp) : cp;
   return Boolean(
-    cp?.flowId && cp.mandateId && cp.roleChain.length > 0 &&
-    (Boolean(cp.machineStateJson) || cp.currentIndex < cp.roleChain.length) &&
-    (cp.status === "waiting_input" || cp.status === "interrupted" || cp.status === "failed" || cp.status === "cancelled"),
+    eff?.flowId && eff.mandateId && eff.roleChain.length > 0 &&
+    (Boolean(eff.machineStateJson) || eff.currentIndex < eff.roleChain.length) &&
+    (eff.status === "waiting_input" || eff.status === "interrupted" || eff.status === "failed" || eff.status === "cancelled"),
   );
 }
 

@@ -1,0 +1,269 @@
+export type KeyEventType = "press" | "repeat" | "release";
+
+export interface DecodedKeyEvent {
+  kind: "key";
+  raw: string;
+  key: string;
+  canonicalId: string;
+  ctrl: boolean;
+  shift: boolean;
+  alt: boolean;
+  super: boolean;
+  modifiers: number;
+  eventType: KeyEventType;
+  isRepeat: boolean;
+  text?: string;
+}
+
+export interface DecodedPasteEvent {
+  kind: "paste";
+  raw: string;
+  text: string;
+}
+
+export interface DecodedTextEvent {
+  kind: "text";
+  raw: string;
+  text: string;
+}
+
+export type DecodedTerminalInput = DecodedKeyEvent | DecodedPasteEvent | DecodedTextEvent;
+
+export interface OverlayActionSpec {
+  id: string;
+  focus: string;
+  keys: string;
+  hostAction?: string;
+  label: string;
+  sideEffect: "none" | "draft" | "mutate" | "destructive";
+  acceptRepeat?: boolean;
+}
+
+export interface DecodedKittyKey {
+  codepoint: number;
+  shiftedCodepoint?: number;
+  baseCodepoint?: number;
+  modifiers: number;
+  eventType: number;
+  textCodepoints?: number[];
+}
+
+const KITTY_CSI_U_RE = /^\x1b\[(\d+)(?::(\d*))?(?::(\d*))?(?:;(\d*)(?::(\d*))?)?(?:;([\d:]*))?u$/;
+const CSI_ARROW_RE = /^\x1b\[(?:1;(\d+)(?::(\d+))?)?([ABCD])$/;
+const CSI_TILDE_RE = /^\x1b\[(\d+)(?:;(\d+)(?::(\d+))?)?~$/;
+const BRACKETED_PASTE_RE = /^\x1b\[200~([\s\S]*?)\x1b\[201~$/;
+
+export function decodeKittyCsiU(data: string): DecodedKittyKey | null {
+  const match = KITTY_CSI_U_RE.exec(data);
+  if (!match) return null;
+  const eventType = match[5] ? Number(match[5]) : 1;
+  if (eventType === 3) return null;
+  const codepoint = Number(match[1]);
+  const shiftedCodepoint = match[2] ? Number(match[2]) : undefined;
+  const baseCodepoint = match[3] ? Number(match[3]) : undefined;
+  const modifiers = match[4] ? Math.max(0, Number(match[4]) - 1) : 0;
+  const textCodepoints = match[6]
+    ? match[6].split(":").filter(Boolean).map(Number).filter((n) => Number.isInteger(n) && n >= 32)
+    : undefined;
+  return {
+    codepoint,
+    ...(shiftedCodepoint !== undefined ? { shiftedCodepoint } : {}),
+    ...(baseCodepoint !== undefined ? { baseCodepoint } : {}),
+    modifiers,
+    eventType,
+    ...(textCodepoints && textCodepoints.length > 0 ? { textCodepoints } : {}),
+  };
+}
+
+function buildCanonicalId(key: string, mod: number): string {
+  const parts: string[] = [];
+  if ((mod & 4) !== 0) parts.push("ctrl");
+  if ((mod & 2) !== 0) parts.push("alt");
+  if ((mod & 8) !== 0) parts.push("super");
+  const isUpperSingle = key.length === 1 && key >= "A" && key <= "Z";
+  if ((mod & 1) !== 0 && !isUpperSingle) parts.push("shift");
+  parts.push(isUpperSingle ? `shift+${key.toLowerCase()}` : key);
+  return parts.join("+");
+}
+
+function makeKeyEvent(raw: string, key: string, mod: number, eventTypeNum = 1, text?: string): DecodedKeyEvent {
+  const eventType: KeyEventType = eventTypeNum === 2 ? "repeat" : eventTypeNum === 3 ? "release" : "press";
+  return {
+    kind: "key",
+    raw,
+    key,
+    canonicalId: buildCanonicalId(key, mod),
+    ctrl: (mod & 4) !== 0,
+    shift: (mod & 1) !== 0,
+    alt: (mod & 2) !== 0,
+    super: (mod & 8) !== 0,
+    modifiers: mod,
+    eventType,
+    isRepeat: eventType === "repeat",
+    ...(text ? { text } : {}),
+  };
+}
+
+export function decodeTerminalInput(data: string): DecodedTerminalInput | null {
+  if (!data) return null;
+  if (data.startsWith("\x1b[<") || /^\x1b\[[0-9;:]*:3[u~A-Z]$/.test(data)) return null;
+
+  const paste = BRACKETED_PASTE_RE.exec(data);
+  if (paste) return { kind: "paste", raw: data, text: paste[1] ?? "" };
+
+  const kitty = decodeKittyCsiU(data);
+  if (kitty) {
+    const cp = kitty.codepoint;
+    const base = kitty.baseCodepoint ?? cp;
+    const mod = kitty.modifiers;
+    const text = kitty.textCodepoints?.length ? String.fromCodePoint(...kitty.textCodepoints) : undefined;
+    if (cp === 27) return makeKeyEvent(data, "escape", mod, kitty.eventType);
+    if (cp === 13 || cp === 10) return makeKeyEvent(data, "enter", mod, kitty.eventType);
+    if (cp === 9) return makeKeyEvent(data, "tab", mod, kitty.eventType);
+    if (cp === 127 || cp === 8) return makeKeyEvent(data, "backspace", mod, kitty.eventType);
+    if (cp === 32) return makeKeyEvent(data, "space", mod, kitty.eventType, mod === 0 ? " " : undefined);
+    if (cp === 57365) return makeKeyEvent(data, "pageUp", mod, kitty.eventType);
+    if (cp === 57366) return makeKeyEvent(data, "pageDown", mod, kitty.eventType);
+    if (cp === 57350) return makeKeyEvent(data, "left", mod, kitty.eventType);
+    if (cp === 57351) return makeKeyEvent(data, "right", mod, kitty.eventType);
+    if (cp === 57352) return makeKeyEvent(data, "up", mod, kitty.eventType);
+    if (cp === 57353) return makeKeyEvent(data, "down", mod, kitty.eventType);
+    if (cp === 57349) return makeKeyEvent(data, "delete", mod, kitty.eventType);
+    const idCp = cp >= 33 && cp <= 126 ? cp : base;
+    if (idCp >= 33 && idCp <= 126) {
+      if ((mod & ~1) === 0 && (mod & 1) !== 0 && kitty.shiftedCodepoint && kitty.shiftedCodepoint >= 33 && kitty.shiftedCodepoint <= 126) {
+        const ch = String.fromCodePoint(kitty.shiftedCodepoint);
+        return makeKeyEvent(data, ch, mod, kitty.eventType, text ?? ch);
+      }
+      const ch = String.fromCodePoint(idCp);
+      const outKey = (mod & ~1) === 0 && (mod & 1) !== 0 ? ch.toUpperCase() : ch.toLowerCase();
+      return makeKeyEvent(data, outKey, mod, kitty.eventType, (mod & ~1) === 0 ? (text ?? outKey) : undefined);
+    }
+    if (text) return { kind: "text", raw: data, text };
+    return null;
+  }
+
+  if (data === "\x1b" || data === "\x1b\x1b") return makeKeyEvent(data, "escape", 0);
+  if (data === "\x03") return makeKeyEvent(data, "c", 4);
+  if (data === "\x18") return makeKeyEvent(data, "x", 4);
+  if (data === "\r" || data === "\n") return makeKeyEvent(data, "enter", 0);
+  if (data === "\t") return makeKeyEvent(data, "tab", 0);
+  if (data === "\x1b[Z") return makeKeyEvent(data, "tab", 1);
+  if (data === " ") return makeKeyEvent(data, "space", 0, 1, " ");
+  if (data === "\x7f" || data === "\b") return makeKeyEvent(data, "backspace", 0);
+  if (data === "\x1bOA") return makeKeyEvent(data, "up", 0);
+  if (data === "\x1bOB") return makeKeyEvent(data, "down", 0);
+  if (data === "\x1bOC") return makeKeyEvent(data, "right", 0);
+  if (data === "\x1bOD") return makeKeyEvent(data, "left", 0);
+
+  const arrow = CSI_ARROW_RE.exec(data);
+  if (arrow) {
+    const mod = arrow[1] ? Math.max(0, Number(arrow[1]) - 1) : 0;
+    const evType = arrow[2] ? Number(arrow[2]) : 1;
+    if (evType === 3) return null;
+    const map: Record<string, string> = { A: "up", B: "down", C: "right", D: "left" };
+    return makeKeyEvent(data, map[arrow[3]!]!, mod, evType);
+  }
+
+  const tilde = CSI_TILDE_RE.exec(data);
+  if (tilde) {
+    const code = Number(tilde[1]);
+    const mod = tilde[2] ? Math.max(0, Number(tilde[2]) - 1) : 0;
+    const evType = tilde[3] ? Number(tilde[3]) : 1;
+    if (evType === 3) return null;
+    if (code === 3) return makeKeyEvent(data, "delete", mod, evType);
+    if (code === 5) return makeKeyEvent(data, "pageUp", mod, evType);
+    if (code === 6) return makeKeyEvent(data, "pageDown", mod, evType);
+    return null;
+  }
+
+  if (data.length === 1 && data >= "!" && data <= "~") {
+    const isUpper = data >= "A" && data <= "Z";
+    return makeKeyEvent(data, data, isUpper ? 1 : 0, 1, data);
+  }
+  // Multi-char or non-ASCII text (CJK / IME / direct paste)
+  if (!data.startsWith("\x1b") && !/[\x00-\x1f\x7f]/.test(data)) {
+    return { kind: "text", raw: data, text: data };
+  }
+  return null;
+}
+
+export function isHostActionUnbound(kb: any, actionId: string): boolean {
+  if (!kb || typeof kb.keysFor !== "function") return false;
+  try {
+    const keys = kb.keysFor(actionId);
+    return Array.isArray(keys) && keys.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+export function matchesHostKeybinding(kb: any, ev: DecodedKeyEvent, actionId: string): boolean {
+  if (!kb) return false;
+  if (isHostActionUnbound(kb, actionId)) return false;
+  if (typeof kb.matchesId === "function") {
+    try {
+      if (kb.matchesId(ev.canonicalId, actionId)) return true;
+      const lower = ev.canonicalId.toLowerCase();
+      if (lower !== ev.canonicalId && kb.matchesId(lower, actionId)) return true;
+    } catch {}
+  }
+  if (typeof kb.matches === "function") {
+    const keyEventPayload = {
+      key: ev.key,
+      id: ev.canonicalId,
+      canonicalId: ev.canonicalId,
+      raw: ev.raw,
+      ctrl: ev.ctrl,
+      shift: ev.shift,
+      alt: ev.alt,
+      super: ev.super,
+      repeat: ev.isRepeat,
+    };
+    try {
+      if (kb.matches(keyEventPayload, actionId)) return true;
+    } catch {}
+    // Only fall back to legacy string mocks when kb does not implement OMP 19.4+ KeybindingsManager APIs.
+    if (typeof kb.matchesId !== "function" && typeof kb.keysFor !== "function") {
+      try {
+        if (kb.matches(ev.raw, actionId)) return true;
+      } catch {}
+    }
+  }
+  return false;
+}
+
+export function formatHostKeyHint(kb: any, actionId: string, fallback: string): string {
+  if (!kb || typeof kb.keysFor !== "function") return fallback;
+  try {
+    const keys = kb.keysFor(actionId);
+    if (!Array.isArray(keys)) return fallback;
+    if (keys.length === 0) return "";
+    return keys.slice(0, 2).join("/");
+  } catch {
+    return fallback;
+  }
+}
+
+const graphemeSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : null;
+
+export function deleteLastGrapheme(text: string): string {
+  if (!text) return "";
+  if (!graphemeSegmenter) return [...text].slice(0, -1).join("");
+  const segs = [...graphemeSegmenter.segment(text)].map((s) => s.segment);
+  segs.pop();
+  return segs.join("");
+}
+
+export function extractSearchTextChunk(data: string): string | null {
+  const decoded = decodeTerminalInput(data);
+  if (!decoded) return null;
+  if (decoded.kind === "paste") return decoded.text.replace(/[\r\n\t]+/g, " ");
+  if (decoded.kind === "text") return decoded.text;
+  if (decoded.kind === "key" && !decoded.ctrl && !decoded.alt && !decoded.super && decoded.text) {
+    return decoded.text;
+  }
+  return null;
+}
