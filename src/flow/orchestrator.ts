@@ -32,6 +32,41 @@ export interface WorkPackageResult {
 }
 export type WorkPackageDelegateFn = (req: WorkPackageRequest) => Promise<WorkPackageResult>;
 
+export interface SubagentBatchTaskSpec {
+  role: RoleSpec;
+  brief: string;
+  acceptance?: readonly string[];
+  writableScope?: readonly string[];
+  isolatedWorktree?: boolean;
+}
+export interface SubagentBatchRequest {
+  requesterNodeId: string;
+  tasks: readonly SubagentBatchTaskSpec[];
+  join: "all" | "any" | "judge";
+  judgeRole?: RoleSpec;
+  upstreamHandoff: HandoffEnvelope;
+  signal?: AbortSignal;
+}
+export interface SubagentBatchItemOutcome {
+  nodeId: string;
+  roleId: string;
+  status: string;
+  envelope: HandoffEnvelope | null;
+}
+export interface SubagentBatchResult {
+  ok: boolean;
+  status: string;
+  batchId?: string;
+  receiptId?: string;
+  joinPolicy: "all" | "any" | "judge";
+  workPackageNodeIds: string[];
+  results: SubagentBatchItemOutcome[];
+  judgeEnvelope?: HandoffEnvelope | null;
+  phaseEnvelopes: HandoffEnvelope[];
+  error?: string;
+}
+export type SubagentBatchDelegateFn = (req: SubagentBatchRequest) => Promise<SubagentBatchResult>;
+
 export interface RoleStepContext {
   cwd: string; projectCwd?: string; store: EnhanceStore; role: RoleSpec; mandate: Mandate;
   epistemicItems: readonly EpistemicItem[]; upstreamHandoff: HandoffEnvelope | null; upstreamHandoffs?: readonly HandoffEnvelope[];
@@ -42,7 +77,8 @@ export interface RoleStepContext {
   reuseSession?: boolean; keepSessionWarm?: boolean; modelOverride?: string; repairFeedback?: string; replyText?: string;
   nodeBrief?: string; nodeAcceptance?: readonly string[]; boardContext?: string; stallTimeoutMs?: number;
   sessionPool?: RoleSessionPoolLike; isConsultation?: boolean; isFinalContractStage?: boolean;
-  concurrentPeerWritableGlobs?: readonly string[]; downstreamObligations?: readonly string[]; delegateWorkPackage?: WorkPackageDelegateFn;
+  concurrentPeerWritableGlobs?: readonly string[]; downstreamObligations?: readonly string[];
+  delegateWorkPackage?: WorkPackageDelegateFn; delegateSubagentBatch?: SubagentBatchDelegateFn;
 }
 export interface RoleTurnOutcome {
   envelope: HandoffEnvelope | null; observedCalls: ObservedToolCall[]; assistantText: string; usage: UsageSummary | null;
@@ -62,7 +98,8 @@ export interface ExecuteRoleStepInput {
   nodeBrief?: string; nodeAcceptance?: readonly string[]; boardContext?: string; stallTimeoutMs?: number;
   sessionPool?: RoleSessionPoolLike; isConsultation?: boolean; isFinalContractStage?: boolean;
   concurrentPeerWritableGlobs?: readonly string[]; downstreamObligations?: readonly string[];
-  availableRoles?: readonly RoleSpec[]; enabledPacks?: readonly string[]; delegateWorkPackage?: WorkPackageDelegateFn;
+  availableRoles?: readonly RoleSpec[]; enabledPacks?: readonly string[];
+  delegateWorkPackage?: WorkPackageDelegateFn; delegateSubagentBatch?: SubagentBatchDelegateFn;
   workPackageScope?: { brief: string; acceptance?: readonly string[] };
 }
 export type ExecuteRoleStepResult =
@@ -137,6 +174,19 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
         return wpRes;
       }
     : undefined;
+  const wrappedDelegateSubagentBatch: SubagentBatchDelegateFn | undefined = input.delegateSubagentBatch
+    ? async (req) => {
+        const batchRes = await input.delegateSubagentBatch!(req);
+        if (batchRes.phaseEnvelopes.length > 0) {
+          const afterBatch = snapshotWorkspace(input.cwd);
+          for (const env of batchRes.phaseEnvelopes) {
+            for (const a of env.artifacts) { if (a.role === "inspected") continue; const live = afterBatch.get(a.path); if (live) before.set(a.path, live); }
+            for (const d of env.deletedFiles ?? []) before.delete(d);
+          }
+        }
+        return batchRes;
+      }
+    : undefined;
 
   const outcome = await input.runner.runRoleTurn({
     cwd: input.cwd,
@@ -164,6 +214,7 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     ...(input.concurrentPeerWritableGlobs?.length ? { concurrentPeerWritableGlobs: input.concurrentPeerWritableGlobs } : {}),
     ...(input.downstreamObligations?.length ? { downstreamObligations: input.downstreamObligations } : {}),
     ...(wrappedDelegateWorkPackage ? { delegateWorkPackage: wrappedDelegateWorkPackage } : {}),
+    ...(wrappedDelegateSubagentBatch ? { delegateSubagentBatch: wrappedDelegateSubagentBatch } : {}),
   });
 
   if (outcome.preemptedForRevision && !outcome.envelope && !input.signal?.aborted && !input.observer?.isCancelled?.()) {

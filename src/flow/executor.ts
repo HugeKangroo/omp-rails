@@ -12,11 +12,12 @@ import {
   resolveLiveNodeBrief, waitForPendingInputAdjudication,
 } from "./board.ts";
 import {
-  applyLivePatchOnState, computeConcurrentPeerWritableGlobs, computeDownstreamObligations, resolveUpstreamHandoff,
-  resolveUpstreamHandoffs, runDeterministicGate, snapshotReferencedRoles,
+  applyLivePatchOnState, computeConcurrentPeerWritableGlobs, computeDownstreamObligations, finalizeSandboxLanding,
+  resolveUpstreamHandoff, resolveUpstreamHandoffs, runDeterministicGate, snapshotReferencedRoles,
   type LivePatchHandler, type LivePatchResult, type WorktreeManagerLike,
 } from "./executor-gate.ts";
 import { buildWorkPackageFreshnessNotice, createWorkPackageCoordinator, findWorkPackageForNode, resolveFlowDeliveryEnvelope } from "./work-packages.ts";
+import { maybeRunSoloBlindCritique } from "./blind-critique.ts";
 import { recordFlowEventToDecisionTrail, recordFlowSettledToDecisionTrail } from "./decision-trail.ts";
 import { createInitialFlowState, isFlowTerminal, transitionFlow } from "./machine.ts";
 import { inferNearestWritableAncestor } from "./machine-helpers.ts";
@@ -182,7 +183,8 @@ export async function executeFlowGraph(
     const runStepInCwd = async (stepCwd: string) => executeRoleStep({
       cwd: stepCwd, projectCwd: input.cwd, store: input.store, role: effRole, mandate: currentMandate, upstreamHandoff, upstreamHandoffs,
       userSteers: input.userSteers, toTarget, repairTargetRoleId: effRepairTarget, flowId: input.flowId, nodeId: cmd.nodeId, sessionSlotId,
-      isFinalContractStage, availableRoles: [...input.roles.values()], ...(input.enabledPacks ? { enabledPacks: input.enabledPacks } : {}), delegateWorkPackage: wpCoord.delegate,
+      isFinalContractStage, availableRoles: [...input.roles.values()], ...(input.enabledPacks ? { enabledPacks: input.enabledPacks } : {}),
+      delegateWorkPackage: wpCoord.delegate, delegateSubagentBatch: wpCoord.delegateBatch,
       ...(concurrentPeerWritableGlobs.length ? { concurrentPeerWritableGlobs } : {}), ...(downstreamObligations.length ? { downstreamObligations } : {}),
       runner: input.runner, stageId: cmd.stageId, round: cmd.repairRound, observer: input.observer, supervisor: input.supervisor,
       signal: nodeSignal, reuseSession: reuseSharedWarm, keepSessionWarm: keepWarm,
@@ -269,7 +271,12 @@ export async function executeFlowGraph(
     }
     steps.push({ stepIndex: state.nodeOrder.indexOf(cmd.nodeId), roleId: effRole.id, round: cmd.repairRound, envelope: env });
     if (env.verdict === "needs_input") {
-      pushEvent({ type: "NODE_NEEDS_INPUT", nodeId: cmd.nodeId, stageId: cmd.stageId, handoff: env, questions: env.questionsForUser ?? [env.summary], sessionWarm: res.sessionWarm });
+      pushEvent({
+        type: "NODE_NEEDS_INPUT", nodeId: cmd.nodeId, stageId: cmd.stageId, handoff: env,
+        questions: env.questionsForUser ?? [env.summary],
+        ...(env.escalationTarget ? { escalationTarget: env.escalationTarget } : {}),
+        sessionWarm: res.sessionWarm,
+      });
       return;
     }
     if (env.verdict === "blocked") { pushEvent({ type: "NODE_BLOCKED", nodeId: cmd.nodeId, stageId: cmd.stageId, handoff: env, reason: env.summary }); return; }
@@ -311,6 +318,20 @@ export async function executeFlowGraph(
     });
     if (staleEv) { pushEvent(staleEv); return; }
     if (!wOk.settled) { holdForPending(wOk.openInputs); return; }
+    const critique = await maybeRunSoloBlindCritique({
+      cwd: effCwd, projectCwd: input.cwd, store: input.store, state, nodeSpec: spec, stageId: cmd.stageId,
+      attempt: cmd.attempt, repairRound: cmd.repairRound, authorRole: effRole, mandate: currentMandate,
+      envelope: env, roles: input.roles, roleOf, runner: input.runner, observer: input.observer,
+      supervisor: input.supervisor, signal: nodeSignal, enabledPacks: input.enabledPacks,
+    });
+    if (isInternalAbort()) return;
+    if (critique.action === "reject" && critique.criticEnvelope) {
+      pushEvent({
+        type: "NODE_REJECTED", nodeId: cmd.nodeId, stageId: cmd.stageId, handoff: critique.criticEnvelope,
+        targetNodeId: cmd.nodeId, feedback: critique.feedback ?? critique.criticEnvelope.summary, preserveWarmSession: Boolean(res.sessionWarm),
+      });
+      return;
+    }
     let commitRef: string | null = (previewUpdated as { commitRef: string; commitSha: string } | null)?.commitRef ?? null;
     const commitSha: string | null = (previewUpdated as { commitRef: string; commitSha: string } | null)?.commitSha ?? null;
     if (cmd.worktreePath && input.worktreeManager) {
@@ -456,6 +477,9 @@ export async function executeFlowGraph(
   }
   const wpCoord = createWorkPackageCoordinator({
     flowId: input.flowId, store: input.store, getState: () => state, isLoopEnded: () => loopEnded,
+    isGitRepo: () => Boolean(input.worktreeManager?.isGitRepo(input.cwd)),
+    hasFlowSandbox: () => Boolean(flowSandbox),
+    abortNode: (nodeId) => { nodeAborts.get(nodeId)?.abort(); },
     enqueuePatch: (req) => new Promise<LivePatchResult>((resolve) => { pendingPatches.push({ ...req, resolve }); if (wakeResolve) { const r = wakeResolve; wakeResolve = null; r(); } }),
   });
 
@@ -551,34 +575,12 @@ export async function executeFlowGraph(
     ? await input.worktreeManager.withCommitWorktree({ cwd: input.cwd, flowId: input.flowId, nodeId: "final-check", commitRef: previewCommit }, async ({ worktreePath }) => finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope, worktreePath))
     : finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope, defaultExecCwd);
   if (finalized !== state) { state = finalized; input.onStateChange?.(state); }
-  if (flowSandbox && input.worktreeManager?.landFlowSandbox) {
-    if (state.status === "completed") {
-      const landRes = await input.worktreeManager.landFlowSandbox({
-        cwd: input.cwd,
-        sandboxCwd: flowSandbox.sandboxCwd,
-        flowId: input.flowId,
-        summary: finalEnvelope?.summary ?? state.spec.goal,
-      });
-      if (landRes.ok) {
-        if (landRes.mergedCommitSha) {
-          state = { ...state, mergedCommitSha: landRes.mergedCommitSha };
-          input.onStateChange?.(state);
-        }
-      } else {
-        state = {
-          ...state,
-          status: "waiting_input",
-          mergedRef: landRes.mergedRef ?? state.mergedRef,
-          ...(landRes.mergedCommitSha ? { mergedCommitSha: landRes.mergedCommitSha } : {}),
-          reason: landRes.summary,
-          endedAt: null,
-        };
-        input.onStateChange?.(state);
-      }
-    }
-    if (state.status !== "waiting_input" && state.status !== "interrupted") {
-      await input.worktreeManager.cleanupFlowWorktrees(input.cwd, input.flowId);
-    }
+  if (flowSandbox && input.worktreeManager) {
+    state = await finalizeSandboxLanding({
+      cwd: input.cwd, flowId: input.flowId, sandboxCwd: flowSandbox.sandboxCwd,
+      summary: finalEnvelope?.summary ?? state.spec.goal, state,
+      worktreeManager: input.worktreeManager, onStateChange: input.onStateChange,
+    });
   }
   const resultStatus: FlowRunResult["status"] =
     state.status === "completed" || state.status === "waiting_input" || state.status === "interrupted" || state.status === "rejected_max_rounds" ||

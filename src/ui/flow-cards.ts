@@ -147,7 +147,11 @@ export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, e
   return lines;
 }
 
-export function createFlowRoomUiAdapter(pi: any, getActiveTargets?: () => readonly FlowMonitorTarget[]): FlowRoomUiAdapter {
+export function createFlowRoomUiAdapter(
+  pi: any,
+  getActiveTargets?: () => readonly FlowMonitorTarget[],
+  opts?: { shouldSendSummaryCard?: (ctx?: any) => boolean },
+): FlowRoomUiAdapter {
   let widgetTui: any = null;
   const syncWidget = (fallbackRoom: FlowRoomManager | null, ctx?: any) => {
     if (!ctx?.hasUI || typeof ctx?.ui?.setWidget !== "function") return;
@@ -171,6 +175,7 @@ export function createFlowRoomUiAdapter(pi: any, getActiveTargets?: () => readon
     mountWidget(room, ctx) { syncWidget(room, ctx); }, clearWidget(ctx) { syncWidget(null, ctx); },
     sendSummaryCard(snap, summary, ctx) {
       if (!ctx?.hasUI || typeof pi?.sendMessage !== "function") return;
+      if (opts?.shouldSendSummaryCard && !opts.shouldSendSummaryCard(ctx)) return;
       try {
         pi.sendMessage(
           {

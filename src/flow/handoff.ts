@@ -9,9 +9,9 @@ import { collectObservedExternalSources, verifyExternalEvidenceRef } from "../co
 import { hasWriteBoundary, isCompanionTool, isPhysicallyReadOnlyTurn, isRoleReadOnly, isValidExecutionEvidence } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type {
-  ArtifactRecord, CheckAssertionSpec, ConsultationRecord, EvidenceContractSpec, ExpectedCoverageSpec, ExternalSourceRecord, HandoffEnvelope, HandoffVerdict,
-  Mandate, ObservedToolCall, ReworkCategory, RoleSpec, UsageSummary, VerificationCheckItem,
-  VerificationEvidenceRecord, VerificationScope, VerifiedFact,
+  ArtifactRecord, CheckAssertionSpec, ConsultationRecord, EscalationTarget, EvidenceContractSpec, ExpectedCoverageSpec,
+  ExternalSourceRecord, HandoffEnvelope, HandoffVerdict, Mandate, ObservedToolCall, ReworkCategory, RoleSpec,
+  UsageSummary, VerificationCheckItem, VerificationEvidenceRecord, VerificationScope, VerifiedFact,
 } from "../core/types.ts";
 import { runHandoffCheckAssertions } from "./check-assertions.ts";
 import {
@@ -128,7 +128,8 @@ export interface CreateHandoffInput {
   observedCalls?: readonly ObservedToolCall[]; verifiedFacts?: readonly VerifiedFact[];
   verificationScope?: VerificationScope | null; expectedCoverage?: readonly ExpectedCoverageSpec[];
   evidenceContracts?: readonly EvidenceContractSpec[]; checkAssertions?: readonly CheckAssertionSpec[]; reworkCategory?: ReworkCategory | null;
-  openRisks?: readonly string[]; questionsForUser?: readonly string[]; feedbackForUpstream?: string | null;
+  openRisks?: readonly string[]; questionsForUser?: readonly string[]; escalationTarget?: EscalationTarget;
+  feedbackForUpstream?: string | null;
   observedUsage?: UsageSummary | null; isConsultation?: boolean;
   visionCapable?: boolean | null; hasVisionConsultant?: boolean; consultations?: readonly ConsultationRecord[];
   nodeId?: string; nodeAcceptance?: readonly string[]; isFinalContractStage?: boolean;
@@ -443,6 +444,9 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     ...(consultations ? { consultations } : {}),
     openRisks: [...(input.openRisks ?? []), ...extraRisks],
     ...(questionsForUser.length > 0 ? { questionsForUser } : {}),
+    ...(input.verdict === "needs_input"
+      ? { escalationTarget: input.escalationTarget === "coordinator" ? "coordinator" : "user" }
+      : {}),
     feedbackForUpstream, observedUsage: input.observedUsage ?? null, createdAt: new Date().toISOString(),
   };
   input.store.recordArtifacts(mandate.id, artifacts);

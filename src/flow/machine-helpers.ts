@@ -85,7 +85,10 @@ export function buildFlowGraphSnapshot(state: FlowMachineState): FlowGraphSnapsh
       waveIndex: rt.waveIndex, dependsOn: [...spec.dependsOn], status: rt.status, workspace: rt.effectiveWorkspace, worktreePath: rt.worktreePath,
       ...(spec.writableScope ? { writableScope: [...spec.writableScope] } : {}), sessionResidency: rt.sessionResidency, attempt: rt.attempt,
       repairRound: rt.repairRound, currentModel: rt.currentModel, triedModels: [...rt.triedModels], activeStageId: rt.activeStageId,
-      ...(spec.parentGroupId ? { parentGroupId: spec.parentGroupId } : {}), ...(rt.questionsForUser.length > 0 ? { questionsForUser: [...rt.questionsForUser] } : {}),
+      ...(spec.parentGroupId ? { parentGroupId: spec.parentGroupId } : {}),
+      ...(spec.spawnedByNodeId ? { spawnedByNodeId: spec.spawnedByNodeId } : {}),
+      ...(rt.questionsForUser.length > 0 ? { questionsForUser: [...rt.questionsForUser] } : {}),
+      ...(rt.escalationTarget ? { escalationTarget: rt.escalationTarget } : {}),
       ...(humanOptions ? { humanOptions } : {}), ...(humanOptionsSig ? { humanOptionsSig } : {}),
       ...(rt.lastHandoff?.summary ? { summary: rt.lastHandoff.summary } : rt.lastReply ? { summary: rt.lastReply } : rt.lastError ? { summary: rt.lastError } : {}),
     };

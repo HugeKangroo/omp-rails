@@ -8,6 +8,7 @@ import {
 import { backupProtectedMediaBaselines } from "./flow/media-check.ts";
 import type { RoleSessionRunner } from "./flow/orchestrator.ts";
 import { reconcileJobs } from "./jobs/runner.ts";
+import { isRecursiveExtensionReentry } from "./omp/agent-inheritance.ts";
 import { registerEnhanceCommands } from "./omp/commands.ts";
 import { isAdvisorAgentCtx } from "./omp/flow-input-sync.ts";
 import { adaptOmpHost } from "./omp/host-adapter.ts";
@@ -27,6 +28,7 @@ export interface EnhanceOptions {
 }
 
 export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): void {
+  if (isRecursiveExtensionReentry(rawPi)) return;
   const { raw: pi } = adaptOmpHost(rawPi);
   const hub = createWorkspaceHub(pi, options);
   const fgWorkflow = new ForegroundWorkflowController();

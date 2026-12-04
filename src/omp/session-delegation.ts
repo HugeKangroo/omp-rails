@@ -2,14 +2,17 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { canRoleDelegateTo, isRoleReadOnly } from "../core/policy.ts";
 import { modelSupportsVision, resolveModelSpec } from "../core/settings.ts";
 import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, InspectedArtifactRef, RoleSpec } from "../core/types.ts";
+import { selectBlindCriticRole } from "../flow/blind-critique.ts";
 import { appendDecisionTrailRow } from "../flow/decision-trail.ts";
 import { executeFlowGraph } from "../flow/executor.ts";
 import { compileLinearChain, validateFlowGraph } from "../flow/graph.ts";
-import type { RoleSessionRunner, WorkPackageResult } from "../flow/orchestrator.ts";
-import { mintWorkPackageReceiptId } from "../flow/work-packages.ts";
+import type { RoleSessionRunner, SubagentBatchTaskSpec, WorkPackageResult } from "../flow/orchestrator.ts";
+import { MAX_LOCAL_SWARM_DEPTH, MAX_LOCAL_SWARM_FANOUT, mintWorkPackageReceiptId } from "../flow/work-packages.ts";
 import { type ActiveTurnBindings, captureConsultationSourceArtifacts, formatResolvedModelLabel, type WarmSessionHandle } from "./session-pool.ts";
+import { schemaKit } from "./tools.ts";
 
 export async function resolveForwardedHostTools(input: {
   pi: any; hostCtx?: any; allowedTools: readonly string[]; providedNames: ReadonlySet<string>;
@@ -134,6 +137,211 @@ export async function executeDelegatedWorkPackage(input: {
       consultation: rec, ...(workPackageId ? { workPackageId } : {}), ...(receiptId ? { receiptId } : {}),
       workPackageNodeIds: wpRes.workPackageNodeIds, terminalNodeId: wpRes.terminalNodeId,
       consultationOnly: false, deliveryScope: "work_package", workflowGatesBypassed: false,
+    },
+  };
+}
+
+export async function executeSpawnSubagentsBatch(input: {
+  cur: ActiveTurnBindings;
+  roles?: ReadonlyMap<string, RoleSpec>;
+  consultationDepth: number;
+  params: {
+    tasks?: Array<{
+      role?: unknown;
+      brief?: unknown;
+      acceptance?: unknown;
+      writableScope?: unknown;
+      isolatedWorktree?: unknown;
+    }>;
+    join?: unknown;
+    judgeRole?: unknown;
+  };
+}): Promise<{ payload: Record<string, unknown>; isError: boolean }> {
+  const { cur, roles, consultationDepth, params } = input;
+  const errOut = (error: string) => ({ isError: true, payload: { ok: false, error } });
+  if (consultationDepth >= MAX_LOCAL_SWARM_DEPTH || cur.stepCtx.nodeId?.startsWith("wp-")) {
+    return errOut(`Local swarm depth limit (${MAX_LOCAL_SWARM_DEPTH}) reached: spawned subagents cannot spawn further subagents.`);
+  }
+  if (!cur.stepCtx.delegateSubagentBatch || !cur.stepCtx.nodeId) {
+    return errOut("Local swarm batch spawning is only available inside an active Flow stage.");
+  }
+  const rawTasks = Array.isArray(params.tasks) ? params.tasks : [];
+  if (rawTasks.length < 1 || rawTasks.length > MAX_LOCAL_SWARM_FANOUT) {
+    return errOut(`tasks must contain 1..${MAX_LOCAL_SWARM_FANOUT} subagent items (got ${rawTasks.length}).`);
+  }
+  const rawJoin = typeof params.join === "string" ? params.join.trim().toLowerCase() : "all";
+  const join: "all" | "any" | "judge" = rawJoin === "any" || rawJoin === "judge" ? rawJoin : "all";
+
+  const tasks: SubagentBatchTaskSpec[] = [];
+  for (let i = 0; i < rawTasks.length; i++) {
+    const item = rawTasks[i];
+    const roleId = typeof item?.role === "string" ? item.role.trim() : "";
+    const brief = typeof item?.brief === "string" ? item.brief.trim() : "";
+    if (!roleId) return errOut(`tasks[${i}].role is required.`);
+    if (!brief) return errOut(`tasks[${i}].brief must be a non-empty task description.`);
+    const targetRole = roles?.get(roleId) ?? (roleId === cur.stepCtx.role.id ? cur.stepCtx.role : undefined);
+    const check = canRoleDelegateTo(cur.stepCtx.role, targetRole, { allowSameRoleFork: true });
+    if (!check.allowed || !targetRole) {
+      return errOut(`tasks[${i}] role "${roleId}" rejected: ${check.reason ?? "unknown role"}`);
+    }
+    const acceptance = Array.isArray(item?.acceptance)
+      ? item.acceptance.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : undefined;
+    const writableScope = Array.isArray(item?.writableScope)
+      ? item.writableScope.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : undefined;
+    tasks.push({
+      role: targetRole,
+      brief,
+      ...(acceptance?.length ? { acceptance } : {}),
+      ...(writableScope?.length ? { writableScope } : {}),
+      ...(typeof item?.isolatedWorktree === "boolean" ? { isolatedWorktree: item.isolatedWorktree } : {}),
+    });
+  }
+
+  let judgeRole: RoleSpec | undefined;
+  if (join === "judge") {
+    const requestedJudge = typeof params.judgeRole === "string" ? params.judgeRole.trim() : "";
+    if (requestedJudge) {
+      const candidate = roles?.get(requestedJudge);
+      if (!candidate || !isRoleReadOnly(candidate)) {
+        return errOut(`judgeRole "${requestedJudge}" must be an existing read-only role.`);
+      }
+      judgeRole = candidate;
+    } else {
+      judgeRole = selectBlindCriticRole(roles ?? new Map(), cur.stepCtx.role.id) ?? undefined;
+      if (!judgeRole) return errOut('join="judge" could not resolve a read-only judge role.');
+    }
+  }
+
+  const upstreamHandoff: HandoffEnvelope = {
+    id: `ho-swarm-${randomUUID()}`,
+    mandateId: cur.stepCtx.mandate.id,
+    mandateRev: cur.stepCtx.mandate.rev,
+    parentHandoffId: cur.stepCtx.upstreamHandoff?.id ?? null,
+    fromRole: cur.stepCtx.role.id,
+    toTarget: tasks.map((t) => t.role.id).join(","),
+    verdict: "ready",
+    summary: `Local swarm batch (${join}, ${tasks.length} subagents): ${tasks.map((t) => `[${t.role.id}] ${t.brief}`).join("; ")}`,
+    artifacts: [],
+    verifiedFacts: [],
+    openRisks: [],
+    feedbackForUpstream: null,
+    observedUsage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+    createdAt: new Date().toISOString(),
+  };
+
+  const batchRes = await cur.stepCtx.delegateSubagentBatch({
+    requesterNodeId: cur.stepCtx.nodeId,
+    tasks,
+    join,
+    ...(judgeRole ? { judgeRole } : {}),
+    upstreamHandoff,
+    signal: cur.stepCtx.signal,
+  });
+
+  const inspectedMap = new Map<string, InspectedArtifactRef>();
+  for (const env of batchRes.phaseEnvelopes) {
+    for (const a of env.artifacts) inspectedMap.set(a.path, { path: a.path, sha256: a.sha256 });
+  }
+  const obs = batchRes.phaseEnvelopes.flatMap((e) =>
+    [e.summary, ...e.verifiedFacts.map((f) => `${f.claim} [${f.evidenceRef}]`)].filter(Boolean),
+  );
+  const rec: ConsultationRecord = {
+    targetRole: tasks.map((t) => t.role.id).join(","),
+    ...(batchRes.batchId ? { workPackageId: batchRes.batchId } : {}),
+    ...(batchRes.receiptId ? { receiptId: batchRes.receiptId } : {}),
+    ...(batchRes.judgeEnvelope?.id ? { handoffId: batchRes.judgeEnvelope.id } : {}),
+    verdict: batchRes.ok ? (batchRes.judgeEnvelope?.verdict ?? "ready") : "blocked",
+    inspectedPaths: [...inspectedMap.keys()].sort(),
+    ...(inspectedMap.size > 0
+      ? { inspectedFiles: [...inspectedMap.values()].sort((a, b) => a.path.localeCompare(b.path)) }
+      : {}),
+    ...(obs.length > 0 ? { observations: obs.slice(0, 12) } : {}),
+    returnedAt: new Date().toISOString(),
+  };
+  cur.consultations.push(rec);
+
+  if (cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
+    try {
+      const rolesStr = tasks.map((t) => t.role.id).join(",");
+      cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, {
+        nodeId: cur.stepCtx.nodeId,
+        kind: "finding",
+        speaker: "host",
+        target: cur.stepCtx.role.id,
+        text: `[Host LocalSwarm Receipt ${batchRes.receiptId ?? "unverified"}] batch=${batchRes.batchId ?? "batch"} join=${join} roles=[${rolesStr}] status=${batchRes.status}`,
+        metadata: {
+          ...(batchRes.batchId ? { workPackageId: batchRes.batchId } : {}),
+          ...(batchRes.receiptId ? { receiptId: batchRes.receiptId } : {}),
+          join,
+          status: batchRes.status,
+          childNodeIds: batchRes.workPackageNodeIds,
+        },
+      });
+    } catch {}
+  }
+
+  return {
+    isError: !batchRes.ok,
+    payload: {
+      ok: batchRes.ok,
+      status: batchRes.status,
+      join: batchRes.joinPolicy,
+      ...(batchRes.batchId ? { batchId: batchRes.batchId } : {}),
+      ...(batchRes.receiptId ? { receiptId: batchRes.receiptId } : {}),
+      workPackageNodeIds: batchRes.workPackageNodeIds,
+      results: batchRes.results.map((r) => ({
+        nodeId: r.nodeId,
+        roleId: r.roleId,
+        status: r.status,
+        verdict: r.envelope?.verdict ?? null,
+        summary: r.envelope?.summary ?? null,
+        artifacts: r.envelope?.artifacts?.map((a) => a.path) ?? [],
+        verifiedFacts: r.envelope?.verifiedFacts ?? [],
+        openRisks: r.envelope?.openRisks ?? [],
+      })),
+      ...(batchRes.judgeEnvelope !== undefined ? { judgeEnvelope: batchRes.judgeEnvelope } : {}),
+      ...(batchRes.error ? { error: batchRes.error } : {}),
+    },
+  };
+}
+
+export function buildSpawnSubagentsTool(input: {
+  pi: any;
+  roles?: ReadonlyMap<string, RoleSpec>;
+  consultationDepth: number;
+  getCur: () => ActiveTurnBindings;
+}) {
+  const kit = schemaKit(input.pi);
+  const taskItemSchema = kit.obj({
+    role: kit.str(),
+    brief: kit.str(),
+    acceptance: kit.arr(kit.str()),
+    writableScope: kit.arr(kit.str()),
+    isolatedWorktree: kit.bool(),
+  }, ["role", "brief"]);
+  return {
+    name: "enhance_spawn_subagents",
+    label: "Spawn Local Subagents",
+    loadMode: "essential",
+    description:
+      'Spawn 1..3 bounded fresh-context subagents (same-role forks allowed, max nesting depth 1) inside the active Flow DAG and wait for join="all" | "any" | "judge".',
+    parameters: kit.obj({
+      tasks: kit.arr(taskItemSchema),
+      join: kit.en(["all", "any", "judge"]),
+      judgeRole: kit.str(),
+    }, ["tasks"]),
+    async execute(_toolCallId: string, params: any) {
+      const cur = input.getCur();
+      cur.touchActivity();
+      const { payload, isError } = await executeSpawnSubagentsBatch({
+        cur,
+        roles: input.roles,
+        consultationDepth: input.consultationDepth,
+        params: params ?? {},
+      });
+      return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], ...(isError ? { isError: true } : {}) };
     },
   };
 }

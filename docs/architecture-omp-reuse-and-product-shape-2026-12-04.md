@@ -7,6 +7,7 @@
 > 2. **热会话增量计费与失败阶段记账**（Phase 6）：`extractSessionUsage(session, turnStartMessageIndex)` 按当轮增量切片避免复用子会话重复计费，并将未提交 Handoff 的失败/督导中止/越界阶段开销统一累加至 `FlowMachineState.totalUsage` 与成本熔断。
 > 3. **作用域租约跨窗可见性与超时接管告警**（Phase 6）：跨窗 `pause`/`cancel` 支持探测活跃 `read` / `write_worktree` 作用域租约；当原持有 PID 仍存活但心跳 TTL 超时被接管时，记录 `store:lease_ttl_takeover` 诊断并在中断说明中显式提示核查外部副作用。
 > 4. **只读沙箱降级显式化与 Transcript 治理**（Phase 6）：`/coord status` 与阶段 Transcript 元数据显式标示 `kernel_sandbox_exec` / `post_turn_snapshot` 隔离级别，自动守护 `.omp-enhance/.gitignore`、脱敏凭证字段并按最多 50 组历史 Flow 目录轮转清理。
+> 5. **统一单兵/军队模型无关内核与防递归继承装配**（Phase 8）：落地单兵边界 Harness 与风险自适应干净上下文盲审（`src/flow/blind-critique.ts`，支持 `soloBlindCritiqueMode` 与外层军队去重）；提供 `enhance_spawn_subagents` 局部 Swarm 同型分身（扇出 `<=3`、深度 `<=1`、`all/any/judge` 汇聚与 `/flow` 二级子兵树）；收口严格向上汇报链（`escalationTarget: "coordinator" | "user"` 与 `/coord` 下抑制旁路 `omp-enhance-room` 卡片）；统一 `src/omp/agent-inheritance.ts` 同源继承装配并在 `src/entry.ts` 增加子会话防递归扩展守卫。
 
 ## 先读这一页
 

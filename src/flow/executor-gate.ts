@@ -367,3 +367,43 @@ export async function runDeterministicGate(input: {
   if (!input.store.isClosed()) input.store.saveHandoff(handoff);
   return { passed, evidence, handoff, ...(feedback ? { feedback } : {}) };
 }
+
+export async function finalizeSandboxLanding(input: {
+  cwd: string;
+  flowId: string;
+  sandboxCwd: string;
+  summary: string;
+  state: FlowMachineState;
+  worktreeManager: WorktreeManagerLike;
+  onStateChange?: (state: FlowMachineState) => void;
+}): Promise<FlowMachineState> {
+  let state = input.state;
+  if (state.status === "completed" && input.worktreeManager.landFlowSandbox) {
+    const landRes = await input.worktreeManager.landFlowSandbox({
+      cwd: input.cwd,
+      sandboxCwd: input.sandboxCwd,
+      flowId: input.flowId,
+      summary: input.summary,
+    });
+    if (landRes.ok) {
+      if (landRes.mergedCommitSha) {
+        state = { ...state, mergedCommitSha: landRes.mergedCommitSha };
+        input.onStateChange?.(state);
+      }
+    } else {
+      state = {
+        ...state,
+        status: "waiting_input",
+        mergedRef: landRes.mergedRef ?? state.mergedRef,
+        ...(landRes.mergedCommitSha ? { mergedCommitSha: landRes.mergedCommitSha } : {}),
+        reason: landRes.summary,
+        endedAt: null,
+      };
+      input.onStateChange?.(state);
+    }
+  }
+  if (state.status !== "waiting_input" && state.status !== "interrupted") {
+    await input.worktreeManager.cleanupFlowWorktrees(input.cwd, input.flowId);
+  }
+  return state;
+}

@@ -194,6 +194,8 @@ describe("Phase 24 — Settings parsing, open-session hot-reload, trust rollback
       flowMaxCostUsd: 0,
       flowMaxWallClockSec: 0,
       maxConcurrentFlows: 4,
+      soloBlindCritiqueMode: "auto",
+      inheritSafeExtensions: false,
     });
     expect(w1).toHaveLength(0);
 

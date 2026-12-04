@@ -102,6 +102,8 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
       flowMaxCostUsd: 0,
       flowMaxWallClockSec: 0,
       maxConcurrentFlows: 4,
+      soloBlindCritiqueMode: "auto",
+      inheritSafeExtensions: false,
     });
 
     // Parent monorepo .omp/plugin-overrides.json applies to nested packages/sub cwd
@@ -133,6 +135,8 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
       flowMaxCostUsd: 0,
       flowMaxWallClockSec: 0,
       maxConcurrentFlows: 4,
+      soloBlindCritiqueMode: "auto",
+      inheritSafeExtensions: false,
     });
 
     // Deprecated .omp/enhance.yaml is IGNORED (never applied!) and emits a single clear deprecation warning
@@ -161,6 +165,8 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
       flowMaxCostUsd: 0,
       flowMaxWallClockSec: 0,
       maxConcurrentFlows: 4,
+      soloBlindCritiqueMode: "auto",
+      inheritSafeExtensions: false,
     });
     expect(depWarnings).toHaveLength(1);
     expect(depWarnings[0]).toContain("Deprecated config file");

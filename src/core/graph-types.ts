@@ -1,4 +1,7 @@
-import type { EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, RoleSpec, UsageSummary, VerificationEvidenceRecord } from "./types.ts";
+import type {
+  EscalationTarget, EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, RoleSpec, UsageSummary,
+  VerificationEvidenceRecord,
+} from "./types.ts";
 
 export type NodeKind = "role" | "gate" | "merge" | "human";
 export type WorkspaceMode = "inherit" | "worktree";
@@ -25,7 +28,7 @@ export interface HumanNodeConfig { prompt: string; options?: string[]; allowFree
 export interface FlowNodeSpec {
   id: string; title?: string; kind: NodeKind; role?: string; dependsOn: string[]; join?: JoinStrategy; brief?: NodeBrief | string;
   tools?: string[]; writableScope?: string[]; workspace?: WorkspaceMode; worktreeGroup?: string;
-  sessionMode?: SessionReuseMode; sessionGroup?: string; parentGroupId?: string; workPackageId?: string; phaseTools?: string[];
+  sessionMode?: SessionReuseMode; sessionGroup?: string; parentGroupId?: string; spawnedByNodeId?: string; workPackageId?: string; phaseTools?: string[];
   lockedProtected?: string[]; requiredArtifacts?: string[]; requiredChecks?: string[];
   expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; checkAssertions?: CheckAssertionSpec[];
   isWorkflowPhase?: boolean; isFinalWorkflowPhase?: boolean; localRepairBudget?: number;
@@ -39,6 +42,7 @@ export interface FlowPolicies {
   pauseOnWaitingInput: "branch_only" | "whole_flow"; enableSessionReuse: boolean;
   escalationBrainModel?: string; escalateAfterFailures?: number;
   maxCostUsd?: number; maxWallClockSec?: number;
+  soloBlindCritiqueMode?: "auto" | "always" | "off";
 }
 export const DEFAULT_FLOW_POLICIES: FlowPolicies = {
   maxConcurrency: 3, maxRepairRounds: 2, workspaceStrategy: "auto_worktree", pauseOnWaitingInput: "branch_only", enableSessionReuse: true,
@@ -78,13 +82,14 @@ export interface FlowNodeRuntime {
   lastHandoffId: string | null; lastHandoff: HandoffEnvelope | null;
   lastGateEvidence: VerificationEvidenceRecord | null;
   lastError: string | null; lastRepairFeedback: string | null; consecutiveNoProgressTurns?: number;
-  lastReply?: string | null; pendingReplyText?: string | null; questionPrompt?: string | null; questionsForUser: string[];
+  lastReply?: string | null; pendingReplyText?: string | null; questionPrompt?: string | null;
+  questionsForUser: string[]; escalationTarget?: EscalationTarget;
   parkedForWorkPackage?: boolean; parkedWorkPackageIds?: string[]; startedAt: string | null; endedAt: string | null;
 }
 
 export type WorkPackageStatus = "active" | "waiting_input" | "completed" | "blocked" | "failed" | "cancelled";
 export interface WorkPackageRecord {
-  id: string; requesterNodeId: string; targetRoleId: string;
+  id: string; requesterNodeId: string; targetRoleId: string; joinPolicy?: "all" | "any" | "judge";
   requestKey?: string; replacesPackageId?: string; replacedByPackageId?: string;
   brief: string; acceptance?: string[]; nodeIds: string[]; terminalNodeIds: string[];
   initialHandoffId?: string | null; initialHandoff?: HandoffEnvelope | null;
@@ -121,8 +126,14 @@ export type FlowEvent =
   | { type: "NODE_WORKTREE_READY"; nodeId: string; worktreeGroup?: string; worktreePath: string }
   | { type: "NODE_DISPATCHED"; nodeId: string; attempt: number; stageId: string; modelLabel?: string }
   | { type: "NODE_SUCCEEDED"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; sessionWarm?: boolean; commitRef?: string | null; commitSha?: string | null }
-  | { type: "NODE_NEEDS_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; questions: string[]; sessionWarm?: boolean }
-  | { type: "NODE_REJECTED"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; targetNodeId?: string; feedback: string; syncedGoal?: string }
+  | {
+      type: "NODE_NEEDS_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope;
+      questions: string[]; escalationTarget?: EscalationTarget; sessionWarm?: boolean;
+    }
+  | {
+      type: "NODE_REJECTED"; nodeId: string; stageId?: string; handoff: HandoffEnvelope;
+      targetNodeId?: string; feedback: string; syncedGoal?: string; preserveWarmSession?: boolean;
+    }
   | { type: "NODE_BLOCKED"; nodeId: string; stageId?: string; handoff?: HandoffEnvelope; reason: string; syncedGoal?: string }
   | { type: "NODE_VIOLATION"; nodeId: string; stageId?: string; violations: string[]; reason: string; observedUsage?: UsageSummary | null }
   | { type: "NODE_ABORTED_BY_SUPERVISOR"; nodeId: string; stageId?: string; reason: string; observedUsage?: UsageSummary | null }
@@ -165,7 +176,8 @@ export interface FlowGraphNodeView {
   status: NodeStatus; workspace: WorkspaceMode; worktreePath: string | null; writableScope?: string[];
   sessionResidency: SessionResidency; attempt: number; repairRound: number;
   currentModel: string | null; triedModels: string[]; escalatedModel?: string | null; activeStageId: string | null;
-  parentGroupId?: string; questionsForUser?: string[]; humanOptions?: string[]; humanOptionsSig?: string; summary?: string;
+  parentGroupId?: string; spawnedByNodeId?: string; questionsForUser?: string[];
+  escalationTarget?: EscalationTarget; humanOptions?: string[]; humanOptionsSig?: string; summary?: string;
 }
 
 export interface FlowGraphSnapshot {

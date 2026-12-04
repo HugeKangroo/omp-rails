@@ -89,18 +89,23 @@ export function persistSecondaryProject(filePath: string, primaryCwd: string, ta
   } catch {}
 }
 
-export function collectWaitingNodes(snap: FlowRoomSnapshot): Array<{ nodeId: string; questions: string[]; options?: string[]; optionsSig?: string }> {
+export function collectWaitingNodes(
+  snap: FlowRoomSnapshot,
+): Array<{ nodeId: string; questions: string[]; escalationTarget?: "coordinator" | "user"; options?: string[]; optionsSig?: string }> {
   const fromGraph = (snap.graphSnapshot?.nodes ?? [])
     .filter((n) => n.status === "waiting_input")
     .map((n) => ({
       nodeId: n.nodeId,
       questions: n.questionsForUser?.length ? [...n.questionsForUser] : [n.summary ?? "需要用户确认"],
+      ...(n.escalationTarget ? { escalationTarget: n.escalationTarget } : {}),
       ...(n.humanOptions?.length ? { options: [...n.humanOptions] } : {}),
       ...(n.humanOptionsSig ? { optionsSig: n.humanOptionsSig } : {}),
     }));
   if (fromGraph.length > 0) return fromGraph;
   const env = [...snap.stages].reverse().find((s) => s.envelope?.questionsForUser?.length)?.envelope;
-  return env?.questionsForUser?.length ? [{ nodeId: env.fromRole, questions: [...env.questionsForUser] }] : [];
+  return env?.questionsForUser?.length
+    ? [{ nodeId: env.fromRole, questions: [...env.questionsForUser], ...(env.escalationTarget ? { escalationTarget: env.escalationTarget } : {}) }]
+    : [];
 }
 
 export function dedupeWaitingQuestions(
@@ -291,15 +296,24 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
   if (waitingNodes.length > 0) {
     const cands = env?.artifacts.length ? env.artifacts : (!targetWs.store.isClosed() ? targetWs.store.listArtifacts(mandate.id) : []);
     if (cands.length > 0) lines.push(`Candidate artifacts: ${cands.slice(-6).map((a) => `${a.path}@${a.sha256.slice(0, 8)}`).join(", ")}`);
+    const allCoordOnly = waitingNodes.every((w) => w.escalationTarget === "coordinator" && !w.options?.length);
     const deduped = dedupeWaitingQuestions(waitingNodes);
     const resumeHint = deduped.length === 1
-      ? `enhance_flow_control(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", message="<user's exact answer>")`
-      : `enhance_flow_control(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", nodeId="<nodeId>", message="<user's exact answer>")`;
-    lines.push(
-      "Questions for user:",
-      ...deduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}${g.options?.length ? ` (options: ${g.options.join(" / ")})` : ""}`),
-      `Action required: Ask each distinct question ONCE in plain language (merge overlapping questions so the user never answers the same question twice) and STOP to wait for their reply — do NOT guess or answer on the user's behalf. Once the user replies, resume with ${resumeHint}.`,
-    );
+      ? `enhance_flow_control(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", message="<answer>")`
+      : `enhance_flow_control(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", nodeId="<nodeId>", message="<answer>")`;
+    if (allCoordOnly) {
+      lines.push(
+        'Questions for coordinator (escalationTarget="coordinator"):',
+        ...deduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}`),
+        `Action required: These questions target the coordinator (non-sovereign clarification). If you have the authoritative context, answer directly via ${resumeHint}; otherwise ask the user in plain language and wait.`,
+      );
+    } else {
+      lines.push(
+        "Questions for user:",
+        ...deduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}${g.options?.length ? ` (options: ${g.options.join(" / ")})` : ""}`),
+        `Action required: Ask each distinct question ONCE in plain language (merge overlapping questions so the user never answers the same question twice) and STOP to wait for their reply — do NOT guess or answer on the user's behalf. Once the user replies, resume with ${resumeHint}.`,
+      );
+    }
   }
   return lines.join("\n");
 }

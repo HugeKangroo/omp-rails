@@ -1,4 +1,4 @@
-import { canRoleDelegateTo, isRoleReadOnly, resolveRoleActiveTools, roleAllowsMcp, summarizeToolCall, TurnTracker } from "../core/policy.ts";
+import { canRoleDelegateTo, canRoleUseCompanionTool, isRoleReadOnly, resolveRoleActiveTools, summarizeToolCall, TurnTracker } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
 import { execReadOnlySandboxedBash, getReadOnlyIsolationMode } from "../core/sandbox.ts";
 import { persistStageTranscript } from "../core/transcript.ts";
@@ -15,7 +15,8 @@ import {
   isRetryableHostError, isSupervisorSteerSubscribeEvent, lastAssistantErroredOrAborted, recordWarmConditioningBaseline,
   sanitizeHostError, startStallWatchdog, syncWarmConditioningDelta, turnFailedOrAborted, type WarmSessionHandle,
 } from "./session-pool.ts";
-import { cleanupStageTempDir, createStageTempDir, executeDelegatedWorkPackage, extractAllowedExternalReadPaths, inspectChildRuntimeTools, maybeEscalateSessionToBrain, resolveForwardedHostTools } from "./session-delegation.ts";
+import { resolveAgentInheritanceProfile, withChildSessionReentryGuard } from "./agent-inheritance.ts";
+import { buildSpawnSubagentsTool, cleanupStageTempDir, createStageTempDir, executeDelegatedWorkPackage, extractAllowedExternalReadPaths, inspectChildRuntimeTools, maybeEscalateSessionToBrain, resolveForwardedHostTools } from "./session-delegation.ts";
 import { asVerifiedFacts, buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
 
 export {
@@ -32,17 +33,25 @@ export function createOmpSupervisorInspector(pi: any, hostCtx: any, settings?: E
       const { model, thinkingLevel } = resolveRoleRuntimeConfig(supervisorRole, pi, hostCtx, settings);
       const inMemorySession = pi?.pi?.SessionManager?.inMemory?.(hostCtx?.cwd);
       const supId = `enhance-sup-${pulse.checkNumber}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-      const created = await pi.pi.createAgentSession({
+      const supProfile = resolveAgentInheritanceProfile({
+        role: supervisorRole, settings, allowedTools: [], isProjectTrusted: false, mode: "supervisor",
+      });
+      const createSup = () => pi.pi.createAgentSession({
         cwd: hostCtx.cwd, agentId: supId, parentTaskPrefix: supId, taskDepth: 1,
         modelRegistry: isolateModelRegistry(hostCtx.modelRegistry),
         ...(inMemorySession ? { sessionManager: inMemorySession } : {}),
         ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
         settings: createChildSettingsProxy(pi.pi.settings),
-        hasUI: false, autoApprove: true, enableMemory: false, bindProcessState: false, disableExtensionDiscovery: true,
-        noContextFiles: true, enableMCP: false, enableLsp: false, restrictToolNames: true, toolNames: [],
+        hasUI: supProfile.hasUI, autoApprove: supProfile.autoApprove, enableMemory: supProfile.enableMemory,
+        bindProcessState: supProfile.bindProcessState, disableExtensionDiscovery: supProfile.disableExtensionDiscovery,
+        noContextFiles: supProfile.noContextFiles, enableMCP: supProfile.enableMCP, enableLsp: supProfile.enableLsp,
+        restrictToolNames: true, toolNames: [],
         skills: [], rules: [], promptTemplates: [], slashCommands: [],
         customSystemPrompt: renderSupervisorPrompt(supervisorRole, pulse.targetKind),
       });
+      const created = supProfile.disableExtensionDiscovery
+        ? await createSup()
+        : await withChildSessionReentryGuard<any>(createSup, signal);
       const onPulseAbort = () => { void created.session.abort?.(); };
       try {
         if (signal?.aborted) throw new DOMException("Supervisor pulse aborted.", "AbortError");
@@ -71,7 +80,8 @@ export function createOmpRoleSessionRunner(
     verdict: kit.en(["ready", "needs_input", "rejected", "blocked"]), summary: kit.str(), toTarget: kit.str(), delegateNow: kit.bool(),
     delegationMode: kit.en(["advisory", "work_package"]), workPackageAcceptance: kit.arr(kit.str()), requestKey: kit.str(), replacesPackageId: kit.str(),
     artifactPaths: kit.arr(kit.str()), verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str(), basis: kit.en(["verified_source", "executor_inference"]), impact: kit.str() }, ["claim", "evidenceRef"])),
-    openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()), feedbackForUpstream: kit.str(),
+    openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()),
+    escalationTarget: kit.en(["coordinator", "user"]), feedbackForUpstream: kit.str(),
     verificationScope: buildVerificationScopeSchema(kit, false), reworkCategory: kit.en(["goal_revision", "artifact_fix", "rubric_revision"]),
   }, ["verdict", "summary"]);
   return {
@@ -149,7 +159,9 @@ export function createOmpRoleSessionRunner(
             let consultRole: RoleSpec | undefined;
             if (wantDelegate) {
               if (consultationDepth >= MAX_CONSULTATION_DEPTH) throw new Error(`Maximum specialist consultation depth (${MAX_CONSULTATION_DEPTH}) reached.`);
-              const check = canRoleDelegateTo(cur.stepCtx.role, roles?.get(consultId));
+              const check = canRoleDelegateTo(cur.stepCtx.role, roles?.get(consultId), {
+                allowSameRoleFork: params.delegationMode === "work_package",
+              });
               if (!check.allowed) throw new Error(check.reason ?? `Unknown delegation target role "${consultId}".`);
               consultRole = roles?.get(consultId);
             }
@@ -164,7 +176,11 @@ export function createOmpRoleSessionRunner(
               artifactPaths: params.artifactPaths, baselineSnapshot: cur.baselineSnap,
               baselineConfigSnapshot: cur.baselineConfigSnap, enforceConfigIntegrity: true,
               observedCalls: collectObservedCalls(), verifiedFacts: asVerifiedFacts(params.verifiedFacts),
-              openRisks: params.openRisks, questionsForUser, feedbackForUpstream: params.feedbackForUpstream,
+              openRisks: params.openRisks, questionsForUser,
+              ...(params.escalationTarget === "coordinator" || params.escalationTarget === "user"
+                ? { escalationTarget: params.escalationTarget }
+                : {}),
+              feedbackForUpstream: params.feedbackForUpstream,
               verificationScope: parseVerificationScopeParam(params.verificationScope),
               reworkCategory: parseReworkCategoryParam(params.reworkCategory),
               observedUsage: extractSessionUsage(childSession, cur.turnStartMessageIndex), isConsultation: Boolean(consultRole),
@@ -249,7 +265,17 @@ export function createOmpRoleSessionRunner(
       };
 
       const available = pi.getAllTools?.() ?? ["read", "write", "edit", "grep", "bash"];
-      const allowedTools = resolveRoleActiveTools(stepCtx.role, available, "stage");
+      const canSpawnLocalSwarm = Boolean(
+        stepCtx.delegateSubagentBatch
+        && stepCtx.nodeId
+        && consultationDepth < 1
+        && !stepCtx.nodeId.startsWith("wp-")
+        && canRoleUseCompanionTool(stepCtx.role, "enhance_spawn_subagents").allowed,
+      );
+      const baseAllowedTools = resolveRoleActiveTools(stepCtx.role, available, "stage");
+      const allowedTools = canSpawnLocalSwarm && !baseAllowedTools.includes("enhance_spawn_subagents")
+        ? [...baseAllowedTools, "enhance_spawn_subagents"]
+        : baseAllowedTools;
       const { model: defaultModel, thinkingLevel } = resolveRoleRuntimeConfig(stepCtx.role, pi, hostCtx, settings);
       const overrideModel = stepCtx.modelOverride ? resolveModelSpec(stepCtx.modelOverride, hostCtx, pi) : undefined;
       const model = overrideModel ?? defaultModel;
@@ -278,7 +304,10 @@ export function createOmpRoleSessionRunner(
         const extHint = formatExternalLookupHint(stepCtx.role, allowedTools);
         const withExt = /^ExternalLookup:[^\n]*$/m.test(baseCond) ? baseCond.replace(/^ExternalLookup:[^\n]*$/m, extHint) : baseCond.replace("\nStance:\n", `\n${extHint}\nStance:\n`);
         const vHint = !withExt.includes("\nRuntimeVision: ") ? formatRuntimeVisionHint(bindings.visionCapable, stepCtx.role.id) : null;
-        const readOnlyBashTool = isRoleReadOnly(stepCtx.role) && allowedTools.includes("bash")
+        const inheritance = resolveAgentInheritanceProfile({
+          role: stepCtx.role, settings, allowedTools, isProjectTrusted, mode: "stage",
+        });
+        const readOnlyBashTool = inheritance.readOnlyBashSandbox
           ? [{
               name: "bash",
               label: "Read-Only Sandboxed Shell",
@@ -329,8 +358,12 @@ export function createOmpRoleSessionRunner(
               },
             }]
           : [];
+        const localSwarmTools = canSpawnLocalSwarm
+          ? [buildSpawnSubagentsTool({ pi, roles, consultationDepth, getCur: () => turnRef.current })]
+          : [];
         const providedNames = new Set<string>([
           childHandoffTool.name,
+          ...localSwarmTools.map((t) => t.name),
           ...readOnlyBashTool.map((t) => t.name),
           ...extraStageTools.map((t: any) => String(t?.name ?? "")),
         ]);
@@ -342,18 +375,24 @@ export function createOmpRoleSessionRunner(
         stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
         const inMemorySession = pi?.pi?.SessionManager?.inMemory?.(stepCtx.cwd);
         const stageAgentId = `enhance-stage-${stageId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
-        const created = await pi.pi.createAgentSession({
+        const createStage = () => pi.pi.createAgentSession({
           cwd: stepCtx.cwd, agentId: stageAgentId, parentTaskPrefix: stageAgentId, taskDepth: 1,
           modelRegistry: isolateModelRegistry(hostCtx.modelRegistry), ...(inMemorySession ? { sessionManager: inMemorySession } : {}),
           ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
           settings: createChildSettingsProxy(pi.pi.settings),
-          hasUI: false, autoApprove: true, enableMemory: false, bindProcessState: false, disableExtensionDiscovery: true,
-          noContextFiles: false, enableMCP: Boolean(isProjectTrusted && roleAllowsMcp(stepCtx.role)), enableLsp: allowedTools.includes("lsp"),
+          hasUI: inheritance.hasUI, autoApprove: inheritance.autoApprove, enableMemory: inheritance.enableMemory,
+          bindProcessState: inheritance.bindProcessState, disableExtensionDiscovery: inheritance.disableExtensionDiscovery,
+          noContextFiles: inheritance.noContextFiles, enableMCP: inheritance.enableMCP, enableLsp: inheritance.enableLsp,
           preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [],
-          customSystemPrompt: sysPrompt, customTools: [childHandoffTool, ...extraStageTools, ...readOnlyBashTool, ...forwardedHost.tools],
+          customSystemPrompt: sysPrompt, customTools: [childHandoffTool, ...extraStageTools, ...localSwarmTools, ...readOnlyBashTool, ...forwardedHost.tools],
           preloadedPreparedExtensions: [{ path: "<enhance-guard>", resolvedPath: "<enhance-guard>", factory: childGuardExt, error: null }],
           restrictToolNames: true, toolNames: allowedTools, allowRestrictedCustomTools: true,
-        }).catch((err: unknown) => {
+        });
+        const created = await (
+          inheritance.disableExtensionDiscovery
+            ? createStage()
+            : withChildSessionReentryGuard<any>(createStage, stepCtx.signal)
+        ).catch((err: unknown) => {
           watchdog.stop(); stepCtx.signal?.removeEventListener("abort", onExternalAbort);
           cleanupStageTempDir(stageTempDir); throw err;
         });

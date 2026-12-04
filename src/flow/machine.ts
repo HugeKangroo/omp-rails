@@ -197,6 +197,7 @@ export function transitionFlow(
           rt.lastError = null;
           rt.endedAt = null;
           rt.questionsForUser = [];
+          rt.escalationTarget = undefined;
           if (trimmedReply) {
             rt.lastReply = trimmedReply;
             rt.pendingReplyText = trimmedReply;
@@ -327,9 +328,12 @@ export function transitionFlow(
       addEnvelopeUsage(next, event.handoff);
       const rt = next.nodes[event.nodeId]!;
       rt.status = "waiting_input"; rt.activeStageId = null; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
-      rt.questionsForUser = [...event.questions]; rt.sessionResidency = event.sessionWarm ? "warm" : "disposed";
+      rt.questionsForUser = [...event.questions];
+      rt.escalationTarget = event.escalationTarget ?? event.handoff.escalationTarget ?? "user";
+      rt.sessionResidency = event.sessionWarm ? "warm" : "disposed";
       next.lastHandoffId = event.handoff.id;
-      commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "handoff", speaker: event.handoff.fromRole, target: "user", text: `待确认: ${event.questions.join(" | ") || event.handoff.summary}` } });
+      const escLabel = rt.escalationTarget === "coordinator" ? "待主控确认" : "待确认";
+      commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "handoff", speaker: event.handoff.fromRole, target: rt.escalationTarget, text: `${escLabel}: ${event.questions.join(" | ") || event.handoff.summary}` } });
       syncWorkPackagesOnState(next, nowIso);
       evaluateFlowSettlement(next, commands, nowIso);
       return finish();
@@ -339,7 +343,10 @@ export function transitionFlow(
       addEnvelopeUsage(next, event.handoff);
       if (event.syncedGoal) next.spec = { ...next.spec, goal: event.syncedGoal };
       const rt = next.nodes[event.nodeId]!;
-      rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id; rt.sessionResidency = "disposed"; next.lastHandoffId = event.handoff.id;
+      rt.lastHandoff = event.handoff;
+      rt.lastHandoffId = event.handoff.id;
+      rt.sessionResidency = event.preserveWarmSession ? "warm" : "disposed";
+      next.lastHandoffId = event.handoff.id;
       handleRejection(next, event.nodeId, event.feedback, event.targetNodeId, commands, nowIso, opts);
       return finish();
     }

@@ -114,6 +114,21 @@
         "min": 1,
         "max": 16,
         "description": "Maximum simultaneously running background Flows across all managed workspaces"
+      },
+      "soloBlindCritiqueMode": {
+        "type": "enum",
+        "values": [
+          "auto",
+          "always",
+          "off"
+        ],
+        "default": "auto",
+        "description": "Risk-gated clean-context blind critique on solo writable deliveries: auto (default: >=2 files, >=40 diff lines, prior retry, or unchecked items), always, or off"
+      },
+      "inheritSafeExtensions": {
+        "type": "boolean",
+        "default": false,
+        "description": "Allow trusted-project child specialist sessions to inherit non-conflicting host OMP extensions (guarded against omp-enhance recursive reentry)"
       }
     }
   },

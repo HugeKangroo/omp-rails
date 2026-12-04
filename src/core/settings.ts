@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { ROLE_THINKING_LEVELS, type EnhanceSettings, type FlowRoutingMode, type RoleSpec, type RoleThinkingLevel, type UsageSummary } from "./types.ts";
+import { ROLE_THINKING_LEVELS, type EnhanceSettings, type FlowRoutingMode, type RoleSpec, type RoleThinkingLevel, type SoloBlindCritiqueMode, type UsageSummary } from "./types.ts";
 
 export const PLUGIN_NAME = "omp-enhance";
 export const OMP_MODEL_ROLE_IDS = ["default", "smol", "slow", "vision", "plan", "commit", "tiny", "memory", "task", "advisor", "widget", "image", "web", "speech", "dictation", "judge"] as const;
@@ -10,6 +10,7 @@ const MODEL_ROLE_SET = new Set<string>(OMP_MODEL_ROLE_IDS);
 const THINKING_SET = new Set<string>(ROLE_THINKING_LEVELS);
 const EXPLICIT_THINKING_SET = new Set<string>(ROLE_THINKING_LEVELS.filter((level) => level !== "inherit"));
 const ROUTING_MODES = new Set<string>(["ask", "auto", "manual"]);
+const CRITIQUE_MODES = new Set<string>(["auto", "always", "off"]);
 const ROUTING_STRICTNESS: Record<FlowRoutingMode, number> = { auto: 0, ask: 1, manual: 2 };
 const BOOL_TRUE = new Set(["true", "1", "yes", "on"]), BOOL_FALSE = new Set(["false", "0", "no", "off"]);
 const DEFAULT_ROLE_OFF = new Set(["", "off", "false", "none", "null", "0", "no", "disabled"]), DEFAULT_ROLE_ON = new Set(["on", "true", "1", "yes", "enabled"]);
@@ -30,6 +31,7 @@ export const DEFAULT_ENHANCE_SETTINGS: EnhanceSettings = {
   supervisorThinking: "inherit", supervisorInitialDelaySec: 30, flowMaxRepairRounds: 2, flowRoutingMode: "auto",
   brainModel: "", workerModel: "", escalateToBrainAfterFailures: 2, enabledPacks: [],
   flowMaxCostUsd: 0, flowMaxWallClockSec: 0, maxConcurrentFlows: 4,
+  soloBlindCritiqueMode: "auto", inheritSafeExtensions: false,
 };
 
 export type SettingSourceLayer = "default" | "global" | "project";
@@ -144,6 +146,13 @@ function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: st
   if (maxWall !== undefined) { target.flowMaxWallClockSec = maxWall; applied.push("flowMaxWallClockSec"); }
   const maxConc = parseIntSetting("maxConcurrentFlows", r.maxConcurrentFlows, 1, 16, onWarning);
   if (maxConc !== undefined) { target.maxConcurrentFlows = maxConc; applied.push("maxConcurrentFlows"); }
+  if (r.soloBlindCritiqueMode !== undefined) {
+    const low = typeof r.soloBlindCritiqueMode === "string" ? r.soloBlindCritiqueMode.trim().toLowerCase() : "";
+    if (low && CRITIQUE_MODES.has(low)) { target.soloBlindCritiqueMode = low as SoloBlindCritiqueMode; applied.push("soloBlindCritiqueMode"); }
+    else onWarning?.(`Ignored invalid setting "soloBlindCritiqueMode": ${JSON.stringify(r.soloBlindCritiqueMode)}.`);
+  }
+  const inhExt = parseBoolSetting("inheritSafeExtensions", r.inheritSafeExtensions, onWarning);
+  if (inhExt !== undefined) { target.inheritSafeExtensions = inhExt; applied.push("inheritSafeExtensions"); }
   return applied;
 }
 export function loadEnhanceSettingsWithSources(options: LoadEnhanceSettingsOptions): EnhanceSettingsWithSources {

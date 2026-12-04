@@ -130,7 +130,7 @@ export const SCHEMA_TABLES = [
     "to_target TEXT NOT NULL, verdict TEXT NOT NULL, summary TEXT NOT NULL, artifacts TEXT NOT NULL,",
     "deleted_files TEXT, verified_facts TEXT NOT NULL, external_sources TEXT, verification_evidence TEXT,",
     "verification_scope TEXT, rework_category TEXT, consultations TEXT, open_risks TEXT NOT NULL,",
-    "questions_for_user TEXT, feedback_for_upstream TEXT, observed_usage TEXT, transcript_path TEXT,",
+    "questions_for_user TEXT, escalation_target TEXT, feedback_for_upstream TEXT, observed_usage TEXT, transcript_path TEXT,",
     "created_at TEXT NOT NULL);",
   ].join(" "),
   "CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, mandate_id TEXT REFERENCES mandates(id) ON DELETE SET NULL, mandate_rev INTEGER, hypothesis_id TEXT, idempotency_key TEXT, command TEXT NOT NULL, cwd TEXT NOT NULL, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, owner_pid INTEGER, process_start_token TEXT, log_path TEXT NOT NULL, exit_file_path TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, started_at TEXT NOT NULL, ended_at TEXT);",
@@ -158,6 +158,7 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
   ["epistemic_items", "mandate_rev", "INTEGER"],
   ["artifacts", "digest_kind", "TEXT"],
   ["handoffs", "node_id", "TEXT"], ["handoffs", "deleted_files", "TEXT"], ["handoffs", "questions_for_user", "TEXT"],
+  ["handoffs", "escalation_target", "TEXT"],
   ["handoffs", "external_sources", "TEXT"], ["handoffs", "verification_evidence", "TEXT"],
   ["handoffs", "verification_scope", "TEXT"], ["handoffs", "rework_category", "TEXT"], ["handoffs", "consultations", "TEXT"],
   ["handoffs", "transcript_path", "TEXT"],
@@ -185,7 +186,8 @@ export interface HandoffRow {
   from_role: string; node_id?: string | null; to_target: string; verdict: HandoffEnvelope["verdict"]; summary: string;
   artifacts: string; deleted_files: string | null; verified_facts: string; external_sources?: string | null; verification_evidence: string | null;
   verification_scope?: string | null; rework_category?: HandoffEnvelope["reworkCategory"] | null; consultations?: string | null;
-  open_risks: string; questions_for_user: string | null; feedback_for_upstream: string | null;
+  open_risks: string; questions_for_user: string | null; escalation_target?: HandoffEnvelope["escalationTarget"] | null;
+  feedback_for_upstream: string | null;
   observed_usage: string | null; transcript_path?: string | null; created_at: string;
 }
 export interface JobRow {
@@ -241,6 +243,7 @@ export const toHandoff = (r: HandoffRow): HandoffEnvelope => {
     ...(verificationScope ? { verificationScope } : {}), ...(r.rework_category ? { reworkCategory: r.rework_category } : {}),
     ...(consultations && consultations.length > 0 ? { consultations } : {}),
     openRisks: safeParseArray(r.open_risks), ...(questionsForUser !== undefined ? { questionsForUser } : {}),
+    ...(r.escalation_target ? { escalationTarget: r.escalation_target } : {}),
     feedbackForUpstream: r.feedback_for_upstream,
     observedUsage: safeParseObject<NonNullable<HandoffEnvelope["observedUsage"]>>(r.observed_usage),
     ...(r.transcript_path ? { transcriptPath: r.transcript_path } : {}),

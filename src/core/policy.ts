@@ -11,6 +11,7 @@ import { checkStageHygieneGuard, classifyHostTool, hostToolName, isHostToolPermi
 export { checkStageHygieneGuard, classifyHostTool, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext };
 export const FLOW_TOOL_NAMES = ["enhance_flow_start", "enhance_flow_status", "enhance_flow_steer", "enhance_flow_control"] as const;
 export const COMPANION_TOOL_NAMES = ["enhance_mandate", "enhance_handoff", ...FLOW_TOOL_NAMES, "enhance_job"] as const;
+export const STAGE_ONLY_COMPANION_TOOL_NAMES = ["enhance_spawn_subagents"] as const;
 export const READONLY_SUBAGENTS = ["scout", "reviewer", "security-reviewer"] as const;
 export const WRITE_TOOLS: Readonly<Record<string, true>> = { write: true, edit: true, apply_patch: true, ast_edit: true };
 export const MUTATING_HOST_TOOLS = ["write", "edit", "apply_patch", "ast_edit", "bash", "eval", "python", "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context"] as const;
@@ -22,7 +23,9 @@ const FG_COORD_HINT = "(/coord off 退回标准 OMP，或 /coord 切回总秘书
 const BG_LAUNCH_OUTPUT_RE = /^\s*(?:Started background job|Background job started|Launched background|bg_[a-zA-Z0-9_-]+\s+started)\b/i;
 
 export const isFlowCompanionTool = (toolName: string): boolean => (FLOW_TOOL_NAMES as readonly string[]).includes(toolName);
-export const isCompanionTool = (toolName: string): boolean => (COMPANION_TOOL_NAMES as readonly string[]).includes(toolName);
+export const isCompanionTool = (toolName: string): boolean =>
+  (COMPANION_TOOL_NAMES as readonly string[]).includes(toolName)
+  || (STAGE_ONLY_COMPANION_TOOL_NAMES as readonly string[]).includes(toolName);
 export const isInternalRole = (role: RoleSpec | null | undefined): boolean => Boolean(role?.internal || role?.id === "supervisor");
 export const canRoleDispatch = (role: RoleSpec | null | undefined): boolean => Boolean(role?.permissions.dispatch);
 export function isRoleReadOnly(role: RoleSpec | null | undefined): boolean {
@@ -37,10 +40,18 @@ export function roleAllowsBash(role: RoleSpec | null | undefined): boolean {
   return !isRoleReadOnly(role);
 }
 
-export function canRoleDelegateTo(fromRole: RoleSpec | null | undefined, targetRole: RoleSpec | null | undefined): { allowed: boolean; reason?: string } {
+export function canRoleDelegateTo(
+  fromRole: RoleSpec | null | undefined,
+  targetRole: RoleSpec | null | undefined,
+  opts?: { allowSameRoleFork?: boolean },
+): { allowed: boolean; reason?: string } {
   if (!targetRole) return { allowed: false, reason: "Unknown delegation target role." };
   if (isInternalRole(targetRole)) return { allowed: false, reason: `Role "${targetRole.id}" is an internal monitor and cannot be delegated to.` };
-  if (fromRole && fromRole.id === targetRole.id) return { allowed: false, reason: `Role "${fromRole.id}" cannot delegate to itself.` };
+  if (canRoleDispatch(targetRole)) return { allowed: false, reason: `Coordinator role "${targetRole.id}" cannot be a subagent delegation target.` };
+  if (fromRole && fromRole.id === targetRole.id) {
+    const canFork = Boolean(opts?.allowSameRoleFork && fromRole.id !== "vision" && !canRoleDispatch(fromRole));
+    if (!canFork) return { allowed: false, reason: `Role "${fromRole.id}" cannot delegate to itself.` };
+  }
   if (fromRole && isRoleReadOnly(fromRole) && !canRoleDispatch(fromRole) && !isRoleReadOnly(targetRole)) {
     return { allowed: false, reason: `Read-only role "${fromRole.id}" cannot escalate write privileges by delegating to "${targetRole.id}".` };
   }
@@ -61,7 +72,7 @@ export function canRoleUseCompanionTool(
     }
     return { allowed: false, reason: `Unknown companion tool "${toolName}".` };
   }
-  if (toolName === "enhance_handoff") return { allowed: true };
+  if (toolName === "enhance_handoff" || toolName === "enhance_spawn_subagents") return { allowed: true };
   if (toolName === "enhance_job") {
     if (norm === "list" || norm === "tail" || norm === "reconcile") return { allowed: true };
     if (isRoleReadOnly(role) || !roleAllowsBash(role)) {
@@ -263,12 +274,14 @@ export function checkToolCallAllowed(
     const action = typeof record.action === "string" ? record.action : undefined;
     if (event.toolName === "enhance_handoff" && record.delegateNow === true) {
       const targetId = typeof record.toTarget === "string" ? record.toTarget.trim() : "";
+      const allowFork = record.delegationMode === "work_package";
       if (targetId && targetId !== "user") {
-        if (targetId === role.id) return { block: true, reason: `Role "${role.id}" cannot delegate to itself.` };
         if (targetId === "supervisor") return { block: true, reason: 'Role "supervisor" cannot be a delegation target.' };
         if (rolesMap) {
-          const check = canRoleDelegateTo(role, rolesMap.get(targetId));
+          const check = canRoleDelegateTo(role, rolesMap.get(targetId), { allowSameRoleFork: allowFork });
           if (!check.allowed) return { block: true, reason: check.reason };
+        } else if (targetId === role.id && !allowFork) {
+          return { block: true, reason: `Role "${role.id}" cannot delegate to itself.` };
         }
       }
     }
@@ -295,9 +308,15 @@ export function checkToolCallAllowed(
   if (mode === "stage") { const hyg = checkStageHygieneGuard(cwd, event.toolName, record, stageGuard); if (hyg.block) return hyg; }
   const boundary = hasWriteBoundary(role);
   if (event.toolName === "task") {
-    if (boundary) {
+    if (boundary || mode === "stage") {
       const forbidden = extractTaskSubagents(event.input).find((agent) => !READONLY_SUBAGENT_SET.has(agent));
-      if (forbidden) return { block: true, reason: `Role "${role.id}" restricts write paths and may only spawn read-only subagents (${READONLY_SUBAGENTS.join(", ")}); blocked "${forbidden}".` };
+      if (forbidden) {
+        const msg = mode === "stage" && !boundary
+          ? `Managed stage "${role.id}" restricts native task to read-only exploration (${READONLY_SUBAGENTS.join(", ")}); `
+            + `use enhance_spawn_subagents for managed subagent work (blocked "${forbidden}").`
+          : `Role "${role.id}" restricts write paths and may only spawn read-only subagents (${READONLY_SUBAGENTS.join(", ")}); blocked "${forbidden}".`;
+        return { block: true, reason: msg };
+      }
     }
     return { block: false };
   }

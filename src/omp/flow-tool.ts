@@ -360,7 +360,7 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         const reqFlowId = asString(params.flowId), reqCwd = asString(params.cwd);
         const sid = originWs.getSessionId(ctx);
         const nonHumanOrigin = hub.inputSync.getNonHumanTurnOrigin(sid);
-        if (nonHumanOrigin && (action === "cancel" || action === "pause" || action === "resume")) {
+        if (nonHumanOrigin && (action === "cancel" || action === "pause" || (action === "resume" && nonHumanOrigin === "advisor"))) {
           return toolResult({
             ok: false,
             blockedByAuthorityGuard: true,
@@ -412,24 +412,45 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
               error: `Flow "${targetFlowId}" is waiting on a different question (${cp.waitingQuestionKey}); stale answer for ${reqQuestionKey} rejected.`,
             }, true);
           }
-          if (waitingNow && hub.isSelfResumeBlockedDuringWakeup(targetFlowId, ctx)) {
+          const msg = asString(params.message), rawNodeId = asString(params.nodeId);
+          const reqNodeId = persistedMachine ? resolveLegacyTargetNodeId(persistedMachine, rawNodeId) : rawNodeId;
+          const waitingIds = persistedMachine?.status === "waiting_input"
+            ? persistedMachine.nodeOrder.filter((id) => persistedMachine!.nodes[id]?.status === "waiting_input")
+            : [];
+          const hasHumanWaiting = waitingIds.some((id) => persistedMachine?.spec.nodes.find((n) => n.id === id)?.kind === "human");
+          const targetWaitIds = reqNodeId ? [reqNodeId] : waitingIds;
+          const isCoordinatorEscalationOnly = Boolean(
+            waitingNow
+            && persistedMachine
+            && targetWaitIds.length > 0
+            && !hasHumanWaiting
+            && targetWaitIds.every((id) => {
+              const nSpec = persistedMachine!.spec.nodes.find((n) => n.id === id);
+              const nRt = persistedMachine!.nodes[id];
+              const esc = nRt?.escalationTarget ?? nRt?.lastHandoff?.escalationTarget ?? "user";
+              return nSpec?.kind !== "human" && esc === "coordinator";
+            }),
+          );
+          if (nonHumanOrigin === "extension" && !isCoordinatorEscalationOnly) {
+            return toolResult({
+              ok: false, blockedByAuthorityGuard: true, turnOrigin: nonHumanOrigin,
+              error: `User-sovereign Flow action "resume" is blocked on a non-human-triggered (${nonHumanOrigin}) turn. Present any suggestion to the user and wait for a direct user message.`,
+            }, true);
+          }
+          if (waitingNow && !isCoordinatorEscalationOnly && hub.isSelfResumeBlockedDuringWakeup(targetFlowId, ctx)) {
             return toolResult({
               started: false, resumed: false, awaitingUserReply: true, cwd: targetWs.cwd, flowId: targetFlowId, status: cp?.status ?? "waiting_input",
               error: `Flow "${targetFlowId}" paused awaiting user input. Relay the specialist's questions to the user in plain language and wait for a new explicit user message before calling resume.`,
             }, true);
           }
-          const resumeCursor = waitingNow ? captureUserTranscriptCursor(ctx) : null;
-          if (waitingNow && resumeCursor && resumeCursor.count > 0 && classifyBusyUserInput(resumeCursor.lastUserText) === "query") {
+          const resumeCursor = waitingNow && !isCoordinatorEscalationOnly ? captureUserTranscriptCursor(ctx) : null;
+          if (waitingNow && !isCoordinatorEscalationOnly && resumeCursor && resumeCursor.count > 0 && classifyBusyUserInput(resumeCursor.lastUserText) === "query") {
             return toolResult({
               started: false, resumed: false, awaitingUserReply: true, queryNotAnswer: true, cwd: targetWs.cwd, flowId: targetFlowId,
               status: cp?.status ?? "waiting_input", actualUserMessage: resumeCursor.lastUserText,
               error: `Latest user message (${JSON.stringify(resumeCursor.lastUserText)}) is a progress query, not an answer to the pending question. Report status and wait for the user's explicit answer.`,
             }, true);
           }
-          const msg = asString(params.message), rawNodeId = asString(params.nodeId);
-          const reqNodeId = persistedMachine ? resolveLegacyTargetNodeId(persistedMachine, rawNodeId) : rawNodeId;
-          const waitingIds = persistedMachine?.status === "waiting_input" ? persistedMachine.nodeOrder.filter((id) => persistedMachine!.nodes[id]?.status === "waiting_input") : [];
-          const hasHumanWaiting = waitingIds.some((id) => persistedMachine?.spec.nodes.find((n) => n.id === id)?.kind === "human");
           const rawQueuedSteers = !msg && waitingNow && cp?.status !== "cancelled" && !targetWs.store.isClosed() ? targetWs.store.listFlowSteers(targetFlowId, { unconsumedOnly: true }) : [];
           const queuedSteers = hasHumanWaiting ? rawQueuedSteers.filter((s) => Boolean(s.steerId?.startsWith("reply-"))) : rawQueuedSteers;
           const effectiveReplyText = msg ?? (queuedSteers.length > 0 ? queuedSteers.map((s) => s.text).join("\n") : undefined);

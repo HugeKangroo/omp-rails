@@ -1,10 +1,20 @@
 import path from "node:path";
 import { hashFileExactSync } from "../core/fs.ts";
-import { isWorkPackageNodeSpec, type FlowGraphPatch, type FlowMachineState, type FlowNodeRuntime, type WorkPackageRecord, type WorkPackageStatus } from "../core/graph-types.ts";
+import {
+  isWorkPackageNodeSpec, type FlowGraphPatch, type FlowMachineState, type FlowNodeRuntime, type FlowNodeSpec,
+  type WorkPackageRecord, type WorkPackageStatus,
+} from "../core/graph-types.ts";
+import { isRoleReadOnly } from "../core/policy.ts";
+import { globScopesMayOverlap, resolveEffectiveWritableScope } from "../core/scope.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
 import type { LivePatchResult } from "./executor-gate.ts";
-import type { WorkPackageDelegateFn, WorkPackageResult } from "./orchestrator.ts";
+import type {
+  SubagentBatchDelegateFn, SubagentBatchItemOutcome, SubagentBatchResult, WorkPackageDelegateFn, WorkPackageResult,
+} from "./orchestrator.ts";
+
+export const MAX_LOCAL_SWARM_FANOUT = 3;
+export const MAX_LOCAL_SWARM_DEPTH = 1;
 
 const TERMINAL_FLOW = new Set(["completed", "blocked", "stagnated", "rejected_max_rounds", "violation", "aborted_by_supervisor", "failed", "cancelled"]);
 const DEAD_END_NODE = new Set(["waiting_input", "blocked", "failed", "violation", "cancelled"]);
@@ -42,7 +52,13 @@ export const mintWorkPackageReceiptId = (pkgId: string, handoffId?: string | nul
 export function evaluateWorkPackageStatus(state: FlowMachineState, pkg: WorkPackageRecord): {
   status: WorkPackageStatus; allTermOk: boolean; anyRunnable: boolean; badNodeId?: string; waitingNodeId?: string;
 } {
-  if (pkg.terminalNodeIds.length > 0 && pkg.terminalNodeIds.every((id) => state.nodes[id]?.status === "succeeded")) {
+  const joinPolicy = pkg.joinPolicy ?? "all";
+  const termDone = pkg.terminalNodeIds.length > 0 && (
+    joinPolicy === "any"
+      ? pkg.terminalNodeIds.some((id) => state.nodes[id]?.status === "succeeded")
+      : pkg.terminalNodeIds.every((id) => state.nodes[id]?.status === "succeeded")
+  );
+  if (termDone) {
     return { status: "completed", allTermOk: true, anyRunnable: false };
   }
   const memo = new Map<string, boolean>();
@@ -79,12 +95,21 @@ function replacementCoversAcceptance(oldPkg: WorkPackageRecord, newPkg: WorkPack
   return true;
 }
 
-export function syncWorkPackagesOnState(state: FlowMachineState, nowIso: string): void {
+export function syncWorkPackagesOnState(
+  state: FlowMachineState,
+  nowIso: string,
+  onAbortNode?: (nodeId: string) => void,
+): void {
   const pkgs = state.workPackages;
   if (!pkgs) return;
   for (const pkg of Object.values(pkgs)) {
     const reqRt = state.nodes[pkg.requesterNodeId];
     if (SETTLED_WP.has(pkg.status)) {
+      if (pkg.joinPolicy === "any" && pkg.status === "completed" && onAbortNode) {
+        for (const nid of pkg.nodeIds) {
+          if (state.nodes[nid]?.status === "skipped") onAbortNode(nid);
+        }
+      }
       if (reqRt?.parkedWorkPackageIds?.includes(pkg.id)) reqRt.parkedWorkPackageIds = reqRt.parkedWorkPackageIds.filter((id) => id !== pkg.id);
       continue;
     }
@@ -93,8 +118,25 @@ export function syncWorkPackagesOnState(state: FlowMachineState, nowIso: string)
     if (!SETTLED_WP.has(ev.status)) continue;
     pkg.settledAt = pkg.settledAt ?? nowIso;
     if (ev.status === "completed") {
-      const termEnvs = pkg.terminalNodeIds.map((id) => state.nodes[id]?.lastHandoff).filter((e): e is HandoffEnvelope => Boolean(e));
-      const termId = pkg.terminalNodeIds.at(-1) ?? pkg.nodeIds.at(-1) ?? "";
+      if (pkg.joinPolicy === "any") {
+        const winnerId = pkg.terminalNodeIds.find((id) => state.nodes[id]?.status === "succeeded");
+        for (const nid of pkg.nodeIds) {
+          if (nid === winnerId) continue;
+          const rt = state.nodes[nid];
+          if (rt && (rt.status === "pending" || rt.status === "ready" || rt.status === "running")) {
+            rt.status = "skipped";
+            rt.endedAt = rt.endedAt ?? nowIso;
+            onAbortNode?.(nid);
+          }
+        }
+      }
+      const termEnvs = pkg.terminalNodeIds
+        .map((id) => state.nodes[id]?.lastHandoff)
+        .filter((e): e is HandoffEnvelope => Boolean(e));
+      const winTermId = pkg.joinPolicy === "any"
+        ? (pkg.terminalNodeIds.find((id) => state.nodes[id]?.status === "succeeded") ?? pkg.terminalNodeIds.at(-1))
+        : pkg.terminalNodeIds.at(-1);
+      const termId = winTermId ?? pkg.nodeIds.at(-1) ?? "";
       if (!pkg.receiptId) pkg.receiptId = mintWorkPackageReceiptId(pkg.id, state.nodes[termId]?.lastHandoffId ?? termEnvs.at(-1)?.id);
       const oldPkg = pkg.replacesPackageId ? pkgs[pkg.replacesPackageId] : undefined;
       if (oldPkg && oldPkg.id !== pkg.id && (oldPkg.status === "blocked" || oldPkg.status === "failed") && !oldPkg.replacedByPackageId && replacementCoversAcceptance(oldPkg, pkg, termEnvs)) {
@@ -168,19 +210,43 @@ function nextWpSequence(state: FlowMachineState): number {
 
 function buildSettledResult(state: FlowMachineState, pkg: WorkPackageRecord): WorkPackageResult {
   const phaseEnvelopes = pkg.nodeIds.map((id) => state.nodes[id]?.lastHandoff).filter((e): e is HandoffEnvelope => Boolean(e));
-  const termId = pkg.terminalNodeIds.at(-1) ?? pkg.nodeIds.at(-1) ?? "";
+  const winId = pkg.joinPolicy === "any"
+    ? pkg.terminalNodeIds.find((id) => state.nodes[id]?.status === "succeeded")
+    : undefined;
+  const termId = winId ?? pkg.terminalNodeIds.at(-1) ?? pkg.nodeIds.at(-1) ?? "";
   if (pkg.status === "completed") {
     const env = state.nodes[termId]?.lastHandoff ?? phaseEnvelopes.at(-1) ?? null;
-    return { ok: true, status: "completed", workPackageId: pkg.id, receiptId: pkg.receiptId ?? mintWorkPackageReceiptId(pkg.id, env?.id), workPackageNodeIds: [...pkg.nodeIds], terminalNodeId: termId, envelope: env, phaseEnvelopes };
+    return {
+      ok: true, status: "completed", workPackageId: pkg.id,
+      receiptId: pkg.receiptId ?? mintWorkPackageReceiptId(pkg.id, env?.id),
+      workPackageNodeIds: [...pkg.nodeIds], terminalNodeId: termId, envelope: env, phaseEnvelopes,
+    };
   }
   const ev = evaluateWorkPackageStatus(state, pkg), badId = ev.waitingNodeId ?? ev.badNodeId;
   const st = badId ? (state.nodes[badId]?.status ?? pkg.status) : (pkg.status === "active" ? state.status : pkg.status);
-  const err = (badId ? (state.nodes[badId]?.lastError ?? state.nodes[badId]?.lastHandoff?.summary) : state.reason) ?? `Work package "${pkg.id}" ended with status "${st}".`;
-  return { ok: false, status: st, workPackageId: pkg.id, workPackageNodeIds: [...pkg.nodeIds], terminalNodeId: termId, envelope: (badId ? state.nodes[badId]?.lastHandoff : null) ?? phaseEnvelopes.at(-1) ?? null, phaseEnvelopes, error: err };
+  const err = (badId ? (state.nodes[badId]?.lastError ?? state.nodes[badId]?.lastHandoff?.summary) : state.reason)
+    ?? `Work package "${pkg.id}" ended with status "${st}".`;
+  return {
+    ok: false, status: st, workPackageId: pkg.id, workPackageNodeIds: [...pkg.nodeIds], terminalNodeId: termId,
+    envelope: (badId ? state.nodes[badId]?.lastHandoff : null) ?? phaseEnvelopes.at(-1) ?? null, phaseEnvelopes, error: err,
+  };
+}
+
+function writableTasksMayOverlap(tasks: readonly { role: RoleSpec; writableScope?: readonly string[] }[]): boolean {
+  const writable = tasks.filter((t) => !isRoleReadOnly(t.role));
+  for (let i = 0; i < writable.length; i++) {
+    for (let j = i + 1; j < writable.length; j++) {
+      const a = resolveEffectiveWritableScope(writable[i]!.role, writable[i]!.writableScope);
+      const b = resolveEffectiveWritableScope(writable[j]!.role, writable[j]!.writableScope);
+      if (globScopesMayOverlap(a, b)) return true;
+    }
+  }
+  return false;
 }
 
 export function createWorkPackageCoordinator(input: {
   flowId: string; store: EnhanceStore; getState: () => FlowMachineState; isLoopEnded: () => boolean;
+  isGitRepo?: () => boolean; hasFlowSandbox?: () => boolean; abortNode?: (nodeId: string) => void;
   enqueuePatch: (req: {
     patch: FlowGraphPatch; patchRoles?: ReadonlyMap<string, RoleSpec>; parkedNodeIds?: ReadonlySet<string>;
     onValidatedDraft?: (draft: FlowMachineState, addedNodeIds: string[], nextSpec: FlowMachineState["spec"]) => void;
@@ -189,11 +255,21 @@ export function createWorkPackageCoordinator(input: {
   const waiters = new Map<string, Array<(res: WorkPackageResult) => void>>();
   const settle = (flowEnded = false): void => {
     const state = input.getState();
-    syncWorkPackagesOnState(state, new Date().toISOString());
+    syncWorkPackagesOnState(state, new Date().toISOString(), input.abortNode);
     for (const [pkgId, cbs] of [...waiters.entries()]) {
       const pkg = state.workPackages?.[pkgId];
-      if (!pkg) { waiters.delete(pkgId); for (const cb of cbs) cb({ ok: false, status: state.status, workPackageId: pkgId, workPackageNodeIds: [], terminalNodeId: "", envelope: null, phaseEnvelopes: [], error: `Work package "${pkgId}" missing from state.` }); continue; }
-      const flowStopped = flowEnded || TERMINAL_FLOW.has(state.status) || state.status === "interrupted" || state.status === "waiting_input";
+      if (!pkg) {
+        waiters.delete(pkgId);
+        for (const cb of cbs) {
+          cb({
+            ok: false, status: state.status, workPackageId: pkgId, workPackageNodeIds: [], terminalNodeId: "",
+            envelope: null, phaseEnvelopes: [], error: `Work package "${pkgId}" missing from state.`,
+          });
+        }
+        continue;
+      }
+      const flowStopped = flowEnded || TERMINAL_FLOW.has(state.status)
+        || state.status === "interrupted" || state.status === "waiting_input";
       if (!SETTLED_WP.has(pkg.status) && !flowStopped) continue;
       waiters.delete(pkgId);
       const res = buildSettledResult(state, pkg);
@@ -202,47 +278,257 @@ export function createWorkPackageCoordinator(input: {
   };
   const delegate: WorkPackageDelegateFn = async (req) => {
     const state = input.getState();
-    if (input.isLoopEnded() || TERMINAL_FLOW.has(state.status)) return { ok: false, status: state.status, workPackageNodeIds: [], terminalNodeId: "", envelope: null, phaseEnvelopes: [], error: `Flow "${input.flowId}" is no longer active.` };
+    if (input.isLoopEnded() || TERMINAL_FLOW.has(state.status)) {
+      return {
+        ok: false, status: state.status, workPackageNodeIds: [], terminalNodeId: "",
+        envelope: null, phaseEnvelopes: [], error: `Flow "${input.flowId}" is no longer active.`,
+      };
+    }
     const reqKey = req.requestKey?.trim() || undefined;
     if (reqKey) {
-      const dup = Object.values(state.workPackages ?? {}).find((p) => p.requesterNodeId === req.requesterNodeId && p.requestKey === reqKey);
-      if (dup) return SETTLED_WP.has(dup.status) ? buildSettledResult(state, dup) : await new Promise<WorkPackageResult>((resolve) => { waiters.set(dup.id, [...(waiters.get(dup.id) ?? []), resolve]); settle(); });
+      const dup = Object.values(state.workPackages ?? {}).find(
+        (p) => p.requesterNodeId === req.requesterNodeId && p.requestKey === reqKey,
+      );
+      if (dup) {
+        return SETTLED_WP.has(dup.status)
+          ? buildSettledResult(state, dup)
+          : await new Promise<WorkPackageResult>((resolve) => {
+              waiters.set(dup.id, [...(waiters.get(dup.id) ?? []), resolve]);
+              settle();
+            });
+      }
     }
     const replacesId = req.replacesPackageId?.trim() || undefined;
     if (replacesId) {
       const oldPkg = state.workPackages?.[replacesId];
       if (!oldPkg || (oldPkg.status !== "blocked" && oldPkg.status !== "failed") || oldPkg.replacedByPackageId) {
-        return { ok: false, status: "invalid_replacement", workPackageNodeIds: [], terminalNodeId: "", envelope: null, phaseEnvelopes: [], error: `replacesPackageId "${replacesId}" does not reference an unresolved blocked/failed work package.` };
+        return {
+          ok: false, status: "invalid_replacement", workPackageNodeIds: [], terminalNodeId: "",
+          envelope: null, phaseEnvelopes: [],
+          error: `replacesPackageId "${replacesId}" does not reference an unresolved blocked/failed work package.`,
+        };
       }
     }
-    const seq = nextWpSequence(state), rootId = `wp-${seq}-${req.targetRole.id.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 24) || "role"}`;
+    const seq = nextWpSequence(state);
+    const slug = req.targetRole.id.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 24) || "role";
+    const rootId = `wp-${seq}-${slug}`;
     const patchRes = await input.enqueuePatch({
-      patch: { addNodes: [{ id: rootId, kind: "role", role: req.targetRole.id, dependsOn: [], workPackageId: rootId, brief: { owns: req.brief, acceptance: [...(req.acceptance ?? [])] } }] },
-      patchRoles: new Map([[req.targetRole.id, req.targetRole]]), parkedNodeIds: new Set([req.requesterNodeId]),
+      patch: {
+        addNodes: [{
+          id: rootId, kind: "role", role: req.targetRole.id, dependsOn: [],
+          workPackageId: rootId, spawnedByNodeId: req.requesterNodeId,
+          brief: { owns: req.brief, acceptance: [...(req.acceptance ?? [])] },
+        }],
+      },
+      patchRoles: new Map([[req.targetRole.id, req.targetRole]]),
+      parkedNodeIds: new Set([req.requesterNodeId]),
       onValidatedDraft: (draft, addedIds, nextSpec) => {
         const nodeIds = addedIds.length > 0 ? addedIds : [rootId];
-        for (const n of nextSpec.nodes) if (nodeIds.includes(n.id)) n.workPackageId = rootId;
-        for (const n of draft.spec.nodes) if (nodeIds.includes(n.id)) n.workPackageId = rootId;
-        const termIds = nodeIds.filter((id) => !nodeIds.some((other) => nextSpec.nodes.find((n) => n.id === other)?.dependsOn.includes(id)));
+        for (const n of nextSpec.nodes) {
+          if (nodeIds.includes(n.id)) { n.workPackageId = rootId; n.spawnedByNodeId = req.requesterNodeId; }
+        }
+        for (const n of draft.spec.nodes) {
+          if (nodeIds.includes(n.id)) { n.workPackageId = rootId; n.spawnedByNodeId = req.requesterNodeId; }
+        }
+        const termIds = nodeIds.filter(
+          (id) => !nodeIds.some((other) => nextSpec.nodes.find((n) => n.id === other)?.dependsOn.includes(id)),
+        );
         draft.nextWorkPackageSeq = Math.max(draft.nextWorkPackageSeq ?? 0, seq);
         draft.workPackages = {
           ...(draft.workPackages ?? {}),
           [rootId]: {
-            id: rootId, requesterNodeId: req.requesterNodeId, targetRoleId: req.targetRole.id, ...(reqKey ? { requestKey: reqKey } : {}), ...(replacesId ? { replacesPackageId: replacesId } : {}),
-            brief: req.brief, ...(req.acceptance?.length ? { acceptance: [...req.acceptance] } : {}), nodeIds, terminalNodeIds: termIds.length > 0 ? termIds : nodeIds.slice(-1),
-            initialHandoffId: req.upstreamHandoff.id, initialHandoff: req.upstreamHandoff, status: "active", createdAt: new Date().toISOString(),
+            id: rootId, requesterNodeId: req.requesterNodeId, targetRoleId: req.targetRole.id,
+            ...(reqKey ? { requestKey: reqKey } : {}), ...(replacesId ? { replacesPackageId: replacesId } : {}),
+            brief: req.brief, ...(req.acceptance?.length ? { acceptance: [...req.acceptance] } : {}),
+            nodeIds, terminalNodeIds: termIds.length > 0 ? termIds : nodeIds.slice(-1),
+            initialHandoffId: req.upstreamHandoff.id, initialHandoff: req.upstreamHandoff,
+            status: "active", createdAt: new Date().toISOString(),
           },
         };
         const reqRt = draft.nodes[req.requesterNodeId];
-        if (reqRt) { reqRt.parkedWorkPackageIds = [...new Set([...(reqRt.parkedWorkPackageIds ?? []), rootId])]; reqRt.parkedForWorkPackage = true; }
+        if (reqRt) {
+          reqRt.parkedWorkPackageIds = [...new Set([...(reqRt.parkedWorkPackageIds ?? []), rootId])];
+          reqRt.parkedForWorkPackage = true;
+        }
       },
     });
-    if (!patchRes.patched) return { ok: false, status: "patch_rejected", workPackageNodeIds: [], terminalNodeId: "", envelope: null, phaseEnvelopes: [], error: patchRes.error };
-    return await new Promise<WorkPackageResult>((resolve) => { waiters.set(rootId, [...(waiters.get(rootId) ?? []), resolve]); settle(); });
+    if (!patchRes.patched) {
+      return {
+        ok: false, status: "patch_rejected", workPackageNodeIds: [], terminalNodeId: "",
+        envelope: null, phaseEnvelopes: [], error: patchRes.error,
+      };
+    }
+    return await new Promise<WorkPackageResult>((resolve) => {
+      waiters.set(rootId, [...(waiters.get(rootId) ?? []), resolve]);
+      settle();
+    });
   };
+
+  const delegateBatch: SubagentBatchDelegateFn = async (req): Promise<SubagentBatchResult> => {
+    const state = input.getState();
+    const fail = (status: string, error: string): SubagentBatchResult => ({
+      ok: false, status, joinPolicy: req.join, workPackageNodeIds: [], results: [], phaseEnvelopes: [], error,
+    });
+    if (input.isLoopEnded() || TERMINAL_FLOW.has(state.status)) {
+      return fail(state.status, `Flow "${input.flowId}" is no longer active.`);
+    }
+    if (req.tasks.length < 1 || req.tasks.length > MAX_LOCAL_SWARM_FANOUT) {
+      return fail("fanout_exceeded", `Local swarm fanout must be 1..${MAX_LOCAL_SWARM_FANOUT} tasks (got ${req.tasks.length}).`);
+    }
+    const reqSpec = state.spec.nodes.find((n) => n.id === req.requesterNodeId);
+    if (reqSpec && (isWorkPackageNodeSpec(reqSpec) || Boolean(reqSpec.spawnedByNodeId))) {
+      return fail(
+        "depth_exceeded",
+        `Local swarm nesting depth limit (${MAX_LOCAL_SWARM_DEPTH}) reached: spawned subagents cannot recursively spawn subagents.`,
+      );
+    }
+    if (req.join === "judge" && (!req.judgeRole || !isRoleReadOnly(req.judgeRole))) {
+      return fail("invalid_judge", 'join="judge" requires a read-only judgeRole.');
+    }
+    const seq = nextWpSequence(state);
+    const batchId = `wp-${seq}-batch`;
+    const overlap = writableTasksMayOverlap(req.tasks);
+    if (req.join === "any" && overlap) {
+      return fail(
+        "write_collision",
+        'join="any" does not permit overlapping writable subagents; narrow writableScope, use read-only roles, or use join="all"/"judge".',
+      );
+    }
+    const gitOk = Boolean(input.isGitRepo?.())
+      && !Boolean(input.hasFlowSandbox?.())
+      && state.spec.policies.workspaceStrategy === "auto_worktree";
+    const useParallelWorktree = overlap
+      && gitOk
+      && req.join !== "any"
+      && req.tasks.every((t) => isRoleReadOnly(t.role) || t.isolatedWorktree !== false);
+
+    const addNodes: FlowNodeSpec[] = [];
+    const patchRoles = new Map<string, RoleSpec>();
+    const taskChildIds: string[] = [];
+    const writableChildIds: string[] = [];
+    let prevSerialWritableId: string | null = null;
+
+    req.tasks.forEach((task, idx) => {
+      const slug = task.role.id.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 18) || "role";
+      const childId = `wp-${seq}-${idx + 1}-${slug}`;
+      const isWritable = !isRoleReadOnly(task.role);
+      const dependsOn: string[] = [];
+      let workspace: "inherit" | "worktree" = "inherit";
+      if (isWritable && overlap) {
+        if (useParallelWorktree) {
+          workspace = "worktree";
+        } else {
+          if (prevSerialWritableId) dependsOn.push(prevSerialWritableId);
+          prevSerialWritableId = childId;
+        }
+      }
+      if (isWritable) writableChildIds.push(childId);
+      taskChildIds.push(childId);
+      patchRoles.set(task.role.id, task.role);
+      addNodes.push({
+        id: childId, kind: "role", role: task.role.id, dependsOn, workspace, sessionMode: "fresh",
+        workPackageId: batchId, spawnedByNodeId: req.requesterNodeId,
+        ...(task.writableScope?.length ? { writableScope: [...task.writableScope] } : {}),
+        brief: { owns: task.brief, acceptance: [...(task.acceptance ?? [])] },
+      });
+    });
+
+    let mergeNodeId: string | undefined;
+    if (useParallelWorktree && writableChildIds.length > 1) {
+      mergeNodeId = `${batchId}-merge`;
+      addNodes.push({
+        id: mergeNodeId, kind: "merge", dependsOn: [...writableChildIds],
+        workPackageId: batchId, spawnedByNodeId: req.requesterNodeId,
+        merge: { sourceNodeIds: [...writableChildIds], landingMode: req.join === "judge" ? "branch_preview" : "apply" },
+      });
+    }
+
+    let judgeNodeId: string | undefined;
+    if (req.join === "judge" && req.judgeRole) {
+      judgeNodeId = `${batchId}-judge`;
+      patchRoles.set(req.judgeRole.id, req.judgeRole);
+      const judgeDeps = mergeNodeId
+        ? [mergeNodeId, ...taskChildIds.filter((id) => !writableChildIds.includes(id))]
+        : [...taskChildIds];
+      addNodes.push({
+        id: judgeNodeId, kind: "role", role: req.judgeRole.id, dependsOn: judgeDeps,
+        workspace: "inherit", sessionMode: "fresh", workPackageId: batchId, spawnedByNodeId: req.requesterNodeId,
+        brief: {
+          owns: "Compare all upstream subagent branch outputs with evidence and synthesize or select the best verified result.",
+          acceptance: ["Compare all upstream subagent results and declare the recommended verified outcome."],
+        },
+      });
+    }
+
+    const patchRes = await input.enqueuePatch({
+      patch: { addNodes },
+      patchRoles,
+      parkedNodeIds: new Set([req.requesterNodeId]),
+      onValidatedDraft: (draft, addedIds, nextSpec) => {
+        const nodeIds = addedIds.length > 0 ? addedIds : addNodes.map((n) => n.id);
+        for (const n of nextSpec.nodes) {
+          if (nodeIds.includes(n.id)) { n.workPackageId = batchId; n.spawnedByNodeId = req.requesterNodeId; }
+        }
+        for (const n of draft.spec.nodes) {
+          if (nodeIds.includes(n.id)) { n.workPackageId = batchId; n.spawnedByNodeId = req.requesterNodeId; }
+        }
+        const termIds = judgeNodeId
+          ? [judgeNodeId]
+          : nodeIds.filter(
+              (id) => !nodeIds.some((other) => nextSpec.nodes.find((n) => n.id === other)?.dependsOn.includes(id)),
+            );
+        const neededConcurrency = Math.min(8, Math.max(nextSpec.policies.maxConcurrency, req.tasks.length));
+        nextSpec.policies = { ...nextSpec.policies, maxConcurrency: neededConcurrency };
+        draft.spec.policies = { ...draft.spec.policies, maxConcurrency: neededConcurrency };
+        draft.nextWorkPackageSeq = Math.max(draft.nextWorkPackageSeq ?? 0, seq);
+        draft.workPackages = {
+          ...(draft.workPackages ?? {}),
+          [batchId]: {
+            id: batchId, requesterNodeId: req.requesterNodeId,
+            targetRoleId: req.tasks.map((t) => t.role.id).join(","),
+            joinPolicy: req.join, brief: req.tasks.map((t) => t.brief).join(" | "),
+            nodeIds, terminalNodeIds: termIds.length > 0 ? termIds : nodeIds.slice(-1),
+            initialHandoffId: req.upstreamHandoff.id, initialHandoff: req.upstreamHandoff,
+            status: "active", createdAt: new Date().toISOString(),
+          },
+        };
+        const reqRt = draft.nodes[req.requesterNodeId];
+        if (reqRt) {
+          reqRt.parkedWorkPackageIds = [...new Set([...(reqRt.parkedWorkPackageIds ?? []), batchId])];
+          reqRt.parkedForWorkPackage = true;
+        }
+      },
+    });
+    if (!patchRes.patched) return fail("patch_rejected", patchRes.error ?? "Failed to patch local swarm batch.");
+    const wpRes = await new Promise<WorkPackageResult>((resolve) => {
+      waiters.set(batchId, [...(waiters.get(batchId) ?? []), resolve]);
+      settle();
+    });
+    const finalState = input.getState();
+    const results: SubagentBatchItemOutcome[] = taskChildIds.map((childId, idx) => {
+      const grouped = finalState.spec.nodes.filter((n) => n.parentGroupId === childId);
+      const effectiveId = grouped.length > 0 ? grouped.at(-1)!.id : childId;
+      const rt = finalState.nodes[effectiveId];
+      return {
+        nodeId: effectiveId, roleId: req.tasks[idx]!.role.id,
+        status: rt?.status ?? "unknown", envelope: rt?.lastHandoff ?? null,
+      };
+    });
+    const judgeEnvelope = judgeNodeId ? (finalState.nodes[judgeNodeId]?.lastHandoff ?? null) : undefined;
+    return {
+      ok: wpRes.ok, status: wpRes.status, batchId, ...(wpRes.receiptId ? { receiptId: wpRes.receiptId } : {}),
+      joinPolicy: req.join, workPackageNodeIds: wpRes.workPackageNodeIds, results,
+      ...(judgeNodeId ? { judgeEnvelope } : {}), phaseEnvelopes: wpRes.phaseEnvelopes,
+      ...(wpRes.error ? { error: wpRes.error } : {}),
+    };
+  };
+
   const getInitialHandoff = (nodeId: string, parentGroupId?: string): HandoffEnvelope | undefined => {
     const pkg = findWorkPackageForNode(input.getState(), nodeId, parentGroupId);
-    return !pkg ? undefined : (pkg.initialHandoff ?? (pkg.initialHandoffId && !input.store.isClosed() ? (input.store.getHandoff(pkg.initialHandoffId) ?? undefined) : undefined));
+    return !pkg
+      ? undefined
+      : (pkg.initialHandoff
+        ?? (pkg.initialHandoffId && !input.store.isClosed() ? (input.store.getHandoff(pkg.initialHandoffId) ?? undefined) : undefined));
   };
-  return { delegate, settle, getInitialHandoff };
+  return { delegate, delegateBatch, settle, getInitialHandoff };
 }

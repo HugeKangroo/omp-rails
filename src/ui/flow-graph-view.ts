@@ -147,6 +147,8 @@ export interface FlowTaskEntry {
   node?: FlowGraphNodeView;
   specialistLabel?: string;
   isLastChild?: boolean;
+  depth?: number;
+  parentHasMoreSiblings?: boolean;
   parentTaskKey?: string;
 }
 export type FlowDetailTab = "overview" | "timeline" | "trail";
@@ -245,48 +247,112 @@ export function taskPriorityRank(snap: FlowRoomSnapshot, pendingCount: number): 
 export function extractSpecialistEntries(parent: FlowTaskEntry): FlowTaskEntry[] {
   const snap = parent.snap;
   if (!snap) return [];
-  const children: FlowTaskEntry[] = [];
+  const graphNodes = snap.graphSnapshot?.nodes ?? [];
+  const nodeById = new Map(graphNodes.map((n) => [n.nodeId, n]));
+  const nodeByStageId = new Map<string, FlowGraphNodeView>();
+  for (const n of graphNodes) if (n.activeStageId) nodeByStageId.set(n.activeStageId, n);
+
+  const matchNodeForStage = (st: FlowStageState): FlowGraphNodeView | undefined => {
+    const byActive = st.stageId ? nodeByStageId.get(st.stageId) : undefined;
+    if (byActive) return byActive;
+    const byEnv = st.envelope?.nodeId ? nodeById.get(st.envelope.nodeId) : undefined;
+    if (byEnv) return byEnv;
+    if (st.stageId && nodeById.has(st.stageId)) return nodeById.get(st.stageId);
+    if (st.stageId) {
+      const byPrefix = graphNodes.find((n) => st.stageId.startsWith(`${n.nodeId}-`));
+      if (byPrefix) return byPrefix;
+    }
+    return undefined;
+  };
+
+  type RawEntry = { entry: FlowTaskEntry; nodeId?: string; spawnedByNodeId?: string };
+  const rawEntries: RawEntry[] = [];
   const roleTotals = new Map<string, number>();
   for (const st of snap.stages) roleTotals.set(st.roleId, (roleTotals.get(st.roleId) ?? 0) + 1);
   const coveredNodes = new Set<string>();
-  const seenStageRole = new Set<string>();
+  const seenTopRole = new Set<string>();
 
   for (const st of snap.stages) {
-    seenStageRole.add(st.roleId);
+    const matched = matchNodeForStage(st);
+    const spawnedBy = matched?.spawnedByNodeId;
+    if (!spawnedBy) seenTopRole.add(st.roleId);
     if (st.stageId) coveredNodes.add(st.stageId);
+    if (matched) coveredNodes.add(matched.nodeId);
     const base = friendlyRoleLabel(st.roleId, st.roleName);
-    const label = (roleTotals.get(st.roleId) ?? 0) > 1 ? `${base}（第${st.round}轮）` : base;
-    children.push({
-      key: `${parent.key}::stage::${st.stageId}`,
-      kind: "specialist",
-      cwd: parent.cwd,
-      projectLabel: parent.projectLabel,
-      isCurrentProject: parent.isCurrentProject,
-      snap,
-      targetIdx: parent.targetIdx,
-      stage: st,
-      specialistLabel: label,
-      parentTaskKey: parent.key,
+    const label = !spawnedBy && (roleTotals.get(st.roleId) ?? 0) > 1 ? `${base}（第${st.round}轮）` : base;
+    rawEntries.push({
+      nodeId: matched?.nodeId ?? st.envelope?.nodeId ?? st.stageId,
+      spawnedByNodeId: spawnedBy,
+      entry: {
+        key: `${parent.key}::stage::${st.stageId}`,
+        kind: "specialist",
+        cwd: parent.cwd,
+        projectLabel: parent.projectLabel,
+        isCurrentProject: parent.isCurrentProject,
+        snap,
+        targetIdx: parent.targetIdx,
+        stage: st,
+        ...(matched ? { node: matched } : {}),
+        specialistLabel: label,
+        parentTaskKey: parent.key,
+      },
     });
   }
-  for (const node of snap.graphSnapshot?.nodes ?? []) {
-    if (coveredNodes.has(node.nodeId) || (node.role && seenStageRole.has(node.role) && node.status !== "pending")) continue;
+  for (const node of graphNodes) {
+    const spawnedBy = node.spawnedByNodeId;
+    if (coveredNodes.has(node.nodeId)) continue;
+    if (!spawnedBy && node.role && seenTopRole.has(node.role) && node.status !== "pending") continue;
     if (node.kind !== "role" && node.status === "pending") continue;
     const roleId = node.role ?? node.nodeId;
-    children.push({
-      key: `${parent.key}::node::${node.nodeId}`,
-      kind: "specialist",
-      cwd: parent.cwd,
-      projectLabel: parent.projectLabel,
-      isCurrentProject: parent.isCurrentProject,
-      snap,
-      targetIdx: parent.targetIdx,
-      node,
-      specialistLabel: friendlyRoleLabel(roleId),
-      parentTaskKey: parent.key,
+    rawEntries.push({
+      nodeId: node.nodeId,
+      spawnedByNodeId: spawnedBy,
+      entry: {
+        key: `${parent.key}::node::${node.nodeId}`,
+        kind: "specialist",
+        cwd: parent.cwd,
+        projectLabel: parent.projectLabel,
+        isCurrentProject: parent.isCurrentProject,
+        snap,
+        targetIdx: parent.targetIdx,
+        node,
+        specialistLabel: friendlyRoleLabel(roleId),
+        parentTaskKey: parent.key,
+      },
     });
   }
-  children.forEach((c, i) => { c.isLastChild = i === children.length - 1; });
+
+  const topItems = rawEntries.filter((r) => !r.spawnedByNodeId);
+  const subByParent = new Map<string, RawEntry[]>();
+  for (const r of rawEntries) {
+    if (!r.spawnedByNodeId) continue;
+    subByParent.set(r.spawnedByNodeId, [...(subByParent.get(r.spawnedByNodeId) ?? []), r]);
+  }
+  const attachedParents = new Set<string>();
+  const children: FlowTaskEntry[] = [];
+  topItems.forEach((top, i) => {
+    const hasMoreTop = i < topItems.length - 1;
+    top.entry.depth = 0;
+    top.entry.isLastChild = !hasMoreTop;
+    children.push(top.entry);
+    const subs = top.nodeId ? (subByParent.get(top.nodeId) ?? []) : [];
+    if (top.nodeId && subs.length > 0) attachedParents.add(top.nodeId);
+    subs.forEach((sub, j) => {
+      sub.entry.depth = 1;
+      sub.entry.isLastChild = j === subs.length - 1;
+      sub.entry.parentHasMoreSiblings = hasMoreTop;
+      children.push(sub.entry);
+    });
+  });
+  for (const [parentId, subs] of subByParent.entries()) {
+    if (attachedParents.has(parentId)) continue;
+    subs.forEach((sub, j) => {
+      sub.entry.depth = 1;
+      sub.entry.isLastChild = j === subs.length - 1;
+      sub.entry.parentHasMoreSiblings = false;
+      children.push(sub.entry);
+    });
+  }
   return children;
 }
 
@@ -348,13 +414,16 @@ export function renderTaskRowLine(
   const mark = selected ? "❯ " : "  ";
   if (item.kind === "specialist") {
     const branch = item.isLastChild ? "└─" : "├─";
-    const status = item.stage?.status ?? item.node?.status ?? "pending";
+    const indent = (item.depth ?? 0) > 0 ? (item.parentHasMoreSiblings ? " │  " : "    ") : " ";
+    const status = item.stage
+      ? (item.stage.status === "ready" ? "succeeded" : item.stage.status)
+      : (item.node?.status ?? "pending");
     const st = friendlySpecialistStatus(status);
     const rightTag = st.label;
     const tagW = Bun.stringWidth(rightTag);
     const leftBudget = Math.max(8, width - tagW - 1);
     const label = item.specialistLabel ?? friendlyRoleLabel(item.stage?.roleId ?? item.node?.role ?? "专员");
-    const rawLeft = `${mark} ${branch} ${st.glyph} ${label}`;
+    const rawLeft = `${mark}${indent}${branch} ${st.glyph} ${label}`;
     const left = padLeftCell(truncateDisplay(rawLeft, leftBudget), leftBudget);
     const row = `${left} ${rightTag}`;
     return selected ? fg("accent", padLeftCell(row, width)) : `${left} ${fg(st.color, rightTag)}`;
@@ -376,7 +445,9 @@ function buildSpecialistPreviewLines(
 ): string[] {
   const snap = item.snap!, st = item.stage, node = item.node;
   const label = item.specialistLabel ?? friendlyRoleLabel(st?.roleId ?? node?.role ?? "专员", st?.roleName);
-  const rawStatus = st?.status ?? node?.status ?? "pending";
+  const rawStatus = st
+    ? (st.status === "ready" ? "succeeded" : st.status)
+    : (node?.status ?? "pending");
   const badge = friendlySpecialistStatus(rawStatus);
   const dur = st ? formatDurationChinese(st.startedAt, st.endedAt) : "";
   const qs = st?.envelope?.questionsForUser?.length
@@ -384,6 +455,7 @@ function buildSpecialistPreviewLines(
     : (node?.questionsForUser ?? []);
   const out: string[] = [
     ...wrapPlainText(`专员: ${label}`, width, 2),
+    ...(node?.spawnedByNodeId ? wrapPlainText(`隶属单兵: ${node.spawnedByNodeId}`, width, 2) : []),
     ...wrapPlainText(`所属任务: ${snap.goal || "(未命名任务)"}`, width, 2),
     `状态: ${badge.glyph} ${badge.label}${dur ? ` · ${rawStatus === "running" ? "已耗时" : "耗时"} ${dur}` : ""}`,
   ];

@@ -3,7 +3,7 @@ import path from "node:path";
 
 const MAX_FILE_LINES = 600;
 const WARN_LINE_LENGTH = 200;
-const MAX_LONG_LINES_RATCHET = 607; // Ratcheted after Phase 7; may only decrease, never increase
+const MAX_LONG_LINES_RATCHET = 602; // Ratcheted after Phase 8; may only decrease, never increase
 const PRIVATE_OMP_IMPORT =
   /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']@oh-my-pi\/[^"']+\/[^"']+["']/;
 const RELATIVE_SPECIFIER =

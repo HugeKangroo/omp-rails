@@ -77,6 +77,7 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     defaultMaxRepairRounds: targetWs.settings.flowMaxRepairRounds,
     defaultMaxCostUsd: targetWs.settings.flowMaxCostUsd,
     defaultMaxWallClockSec: targetWs.settings.flowMaxWallClockSec,
+    defaultSoloBlindCritiqueMode: targetWs.settings.soloBlindCritiqueMode,
     escalationBrainModel: targetWs.settings.brainModel,
     escalateAfterFailures: targetWs.settings.escalateToBrainAfterFailures,
   });

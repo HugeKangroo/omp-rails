@@ -5,12 +5,36 @@ export type RoleSource = "project" | "global" | "builtin";
 export const ROLE_THINKING_LEVELS = ["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"] as const;
 export type RoleThinkingLevel = (typeof ROLE_THINKING_LEVELS)[number];
 export type FlowRoutingMode = "ask" | "auto" | "manual";
+export type SoloBlindCritiqueMode = "auto" | "always" | "off";
+export type SoloExtensionInheritMode = "off" | "safe_inherit";
+
+export interface SoloHarnessSpec {
+  executionMode: "autonomous" | "explicit_phases";
+  inheritance: {
+    contextFiles: boolean;
+    mcp: "trusted_only" | "off";
+    extensions: SoloExtensionInheritMode;
+    memory: "isolated" | "inherit";
+  };
+  localSwarm: {
+    enabled: boolean;
+    allowSameRoleFork: boolean;
+    maxFanout: number;
+    maxNestingDepth: number;
+    joinPolicies: ReadonlyArray<"all" | "any" | "judge">;
+  };
+  blindCritique: {
+    mode: "auto_by_risk" | "always" | "off" | "delegated_to_outer_army";
+    maxRounds: number;
+  };
+}
 
 export interface EnhanceSettings {
   defaultRole: string | null; showStatusBar: boolean; supervisorEnabled: boolean; supervisorModel: string;
   supervisorThinking: RoleThinkingLevel; supervisorInitialDelaySec: number; flowMaxRepairRounds: number; flowRoutingMode: FlowRoutingMode;
   brainModel?: string; workerModel?: string; escalateToBrainAfterFailures?: number; enabledPacks?: string[];
   flowMaxCostUsd?: number; flowMaxWallClockSec?: number; maxConcurrentFlows?: number;
+  soloBlindCritiqueMode?: SoloBlindCritiqueMode; inheritSafeExtensions?: boolean;
 }
 
 export const ROLE_CAPABILITIES = ["fs_read", "web_read", "ui_interact", "subagent_read", "fs_write", "exec", "state_mutate", "mcp"] as const;
@@ -89,6 +113,7 @@ export interface UsageSummary { inputTokens: number; outputTokens: number; costU
 export interface VerificationEvidenceRecord {
   command: string; exitCode: number; outputSnippet: string; testedTreeFingerprint: string; toolCallId: string; stageId?: string; testedCommitSha?: string;
 }
+export type EscalationTarget = "coordinator" | "user";
 export type HandoffVerdict = "ready" | "needs_input" | "rejected" | "blocked";
 export type ReworkCategory = "goal_revision" | "artifact_fix" | "rubric_revision";
 export type VerificationCheckStatus = "pending" | "passed" | "failed";
@@ -115,7 +140,7 @@ export interface HandoffEnvelope {
   toTarget: "user" | string; verdict: HandoffVerdict; summary: string;
   artifacts: ArtifactRecord[]; deletedFiles?: string[]; verifiedFacts: VerifiedFact[]; externalSources?: ExternalSourceRecord[];
   verificationEvidence?: VerificationEvidenceRecord[]; verificationScope?: VerificationScope; reworkCategory?: ReworkCategory;
-  consultations?: ConsultationRecord[]; openRisks: string[]; questionsForUser?: string[]; feedbackForUpstream: string | null;
+  consultations?: ConsultationRecord[]; openRisks: string[]; questionsForUser?: string[]; escalationTarget?: EscalationTarget; feedbackForUpstream: string | null;
   observedUsage: UsageSummary | null; transcriptPath?: string; createdAt: string;
 }
 export const isGateEnvelope = (env: Pick<HandoffEnvelope, "id" | "isGateHandoff">): boolean =>

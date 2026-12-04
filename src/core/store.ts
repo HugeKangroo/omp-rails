@@ -270,9 +270,9 @@ export class EnhanceStore {
         "INSERT OR REPLACE INTO handoffs (",
         "id, mandate_id, mandate_rev, parent_handoff_id, from_role, node_id, to_target, verdict, summary,",
         "artifacts, deleted_files, verified_facts, external_sources, verification_evidence, verification_scope,",
-        "rework_category, consultations, open_risks, questions_for_user, feedback_for_upstream,",
+        "rework_category, consultations, open_risks, questions_for_user, escalation_target, feedback_for_upstream,",
         "observed_usage, transcript_path, created_at",
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       ].join(" "),
     ).run(
       envelope.id, envelope.mandateId, envelope.mandateRev, envelope.parentHandoffId, envelope.fromRole, envelope.nodeId ?? null,
@@ -283,6 +283,7 @@ export class EnhanceStore {
       envelope.verificationScope !== undefined ? JSON.stringify(envelope.verificationScope) : null, envelope.reworkCategory ?? null,
       envelope.consultations?.length ? JSON.stringify(envelope.consultations) : null,
       JSON.stringify(envelope.openRisks), envelope.questionsForUser !== undefined ? JSON.stringify(envelope.questionsForUser) : null,
+      envelope.escalationTarget ?? null,
       envelope.feedbackForUpstream, envelope.observedUsage ? JSON.stringify(envelope.observedUsage) : null,
       envelope.transcriptPath ?? null, envelope.createdAt,
     );

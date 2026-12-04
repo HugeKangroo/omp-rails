@@ -1,6 +1,6 @@
 import path from "node:path";
 import { recordDiagnostic } from "../core/diagnostics.ts";
-import { isCompanionTool, isInternalRole, resolveRoleActiveTools } from "../core/policy.ts";
+import { canRoleDispatch, isCompanionTool, isInternalRole, resolveRoleActiveTools } from "../core/policy.ts";
 import { extractModelSpecThinking, loadEnhanceSettingsWithSources, resolveDefaultGlobalRolesDir, resolveDefaultRoleId, resolveEffectiveRoleModelSpec, resolveModelSpec, type EnhanceSettingsWithSources } from "../core/settings.ts";
 import { EnhanceStore } from "../core/store.ts";
 import { markMachineStateInterrupted } from "../core/store-schema.ts";
@@ -214,7 +214,13 @@ export function createManagedWorkspace(
   const settings = loadedSettings.settings;
   const store = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
   const trackers = new SessionTrackerRegistry(), baselines = new SessionBaselineManager();
-  const room = new FlowRoomManager(createFlowRoomUiAdapter(pi, hooks?.getActiveTargets), store, cwd);
+  const room = new FlowRoomManager(
+    createFlowRoomUiAdapter(pi, hooks?.getActiveTargets, {
+      shouldSendSummaryCard: (c) => !canRoleDispatch(ws.getActiveRole(c)),
+    }),
+    store,
+    cwd,
+  );
   const rolesBySession = new Map<string, string | null>();
 
   const sessionPool = new FlowSessionPool(pi, { cwd });
