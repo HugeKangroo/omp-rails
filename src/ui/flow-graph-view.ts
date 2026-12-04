@@ -1,8 +1,15 @@
-import path from "node:path";
 import type { FlowGraphNodeView, FlowGraphSnapshot, NodeStatus } from "../core/graph-types.ts";
-import type { ObservedToolCall } from "../core/types.ts";
 import type { FlowRoomSnapshot } from "../flow/state.ts";
+import {
+  describeToolCallPlain, formatDurationChinese, formatSilenceHint, formatToolCallCountLabel,
+  friendlyRoleLabel, friendlySpecialistStatus, isHistoricalNeedsInputStage, resolveSpecialistBadge,
+} from "./flow-formatters.ts";
 import { padLeftCell, truncateDisplay, wrapPlainText } from "./kit.ts";
+
+export {
+  describeToolCallPlain, formatDurationChinese, formatToolCallCountLabel,
+  friendlyRoleLabel, friendlySpecialistStatus, isHistoricalNeedsInputStage, resolveSpecialistBadge,
+};
 
 type FlowStageState = FlowRoomSnapshot["stages"][number];
 
@@ -155,80 +162,6 @@ export type FlowDetailTab = "overview" | "timeline" | "trail";
 
 export interface FlowStatusDescriptor { text: string; short: string; color: string; nextAction: string }
 
-const FRIENDLY_ROLE_NAMES: Record<string, string> = {
-  dev: "开发专员",
-  qa: "测试专员",
-  reviewer: "审查专员",
-  planner: "规划专员",
-  algo: "算法专员",
-  vision: "视觉诊断",
-  worker: "执行专员",
-  verifier: "核验专员",
-  coordinator: "总秘书",
-};
-
-export function friendlyRoleLabel(roleId: string, roleName?: string): string {
-  const cleanName = roleName?.trim();
-  if (cleanName && cleanName.toLowerCase() !== roleId.toLowerCase()) return cleanName;
-  return FRIENDLY_ROLE_NAMES[roleId.toLowerCase()] ?? roleId;
-}
-
-export function friendlySpecialistStatus(status: string): { glyph: string; label: string; color: string } {
-  if (status === "running") return { glyph: "●", label: "处理中", color: "accent" };
-  if (status === "waiting_input" || status === "needs_input") return { glyph: "?", label: "等你拍板", color: "warning" };
-  if (status === "completed" || status === "succeeded") return { glyph: "✓", label: "已交付", color: "success" };
-  if (status === "failed" || status === "violation") return { glyph: "✕", label: "出错", color: "error" };
-  if (status === "blocked") return { glyph: "!", label: "卡住", color: "warning" };
-  if (status === "cancelled") return { glyph: "⏹", label: "已中止", color: "muted" };
-  if (status === "skipped") return { glyph: "↷", label: "已跳过", color: "muted" };
-  return { glyph: "○", label: "排队中", color: "muted" };
-}
-
-export function describeToolCallPlain(call: ObservedToolCall): string {
-  const mark = call.isError ? "✕" : "✓";
-  const raw = (call.summary ?? "").trim();
-  if (raw) {
-    const clean = raw
-      .replace(/^read\s+/i, "查看 ")
-      .replace(/^write\s+/i, "写入 ")
-      .replace(/^edit\s+/i, "修改 ")
-      .replace(/^bash\s+/i, "执行命令 ")
-      .replace(/^(?:grep|rg|find)\s+/i, "检索 ");
-    return `${mark} ${clean}`;
-  }
-  const name = call.toolName.toLowerCase();
-  const target = call.touchedPaths[0] ? ` ${path.basename(call.touchedPaths[0])}` : "";
-  if (name === "read") return `${mark} 查看文件${target}`;
-  if (name === "write") return `${mark} 写入文件${target}`;
-  if (name === "edit") return `${mark} 修改文件${target}`;
-  if (name === "bash") return `${mark} 执行终端命令`;
-  if (name === "grep" || name === "find") return `${mark} 检索项目文件`;
-  return `${mark} 调用 ${call.toolName}${target}`;
-}
-
-export function formatDurationChinese(startedAt?: string | null, endedAt?: string | null): string {
-  if (!startedAt) return "";
-  const startMs = Date.parse(startedAt);
-  if (!Number.isFinite(startMs)) return "";
-  const endMs = endedAt ? Date.parse(endedAt) : Date.now();
-  const sec = Math.max(0, Math.round(((Number.isFinite(endMs) ? endMs : Date.now()) - startMs) / 1000));
-  if (sec < 60) return `${sec}秒`;
-  const min = Math.floor(sec / 60), rem = sec % 60;
-  if (min < 60) return rem > 0 ? `${min}分${rem}秒` : `${min}分`;
-  const hr = Math.floor(min / 60), remMin = min % 60;
-  return remMin > 0 ? `${hr}小时${remMin}分` : `${hr}小时`;
-}
-
-function formatSilenceHint(updatedAt?: string | null, status?: string): string {
-  if (status !== "running" || !updatedAt) return "";
-  const ts = Date.parse(updatedAt);
-  if (!Number.isFinite(ts)) return "";
-  const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
-  if (sec < 15) return "";
-  if (sec < 60) return ` · 最近动态 ${sec}秒前`;
-  return ` · 已静默 ${Math.floor(sec / 60)}分${sec % 60}秒`;
-}
-
 export function isCoordinatorOnlyWaiting(snap: Pick<FlowRoomSnapshot, "status" | "stages" | "graphSnapshot">): boolean {
   if (snap.status !== "waiting_input") return false;
   const waitingNodes = (snap.graphSnapshot?.nodes ?? []).filter((n) => n.status === "waiting_input");
@@ -278,7 +211,14 @@ export function extractSpecialistEntries(parent: FlowTaskEntry): FlowTaskEntry[]
   type RawEntry = { entry: FlowTaskEntry; nodeId?: string; spawnedByNodeId?: string };
   const rawEntries: RawEntry[] = [];
   const roleTotals = new Map<string, number>();
-  for (const st of snap.stages) roleTotals.set(st.roleId, (roleTotals.get(st.roleId) ?? 0) + 1);
+  const roleRounds = new Map<string, Set<number>>();
+  for (const st of snap.stages) {
+    roleTotals.set(st.roleId, (roleTotals.get(st.roleId) ?? 0) + 1);
+    const set = roleRounds.get(st.roleId) ?? new Set<number>();
+    set.add(st.round);
+    roleRounds.set(st.roleId, set);
+  }
+  const roleSeen = new Map<string, number>();
   const coveredNodes = new Set<string>();
   const unmatchedStageRoles = new Set<string>();
 
@@ -289,7 +229,13 @@ export function extractSpecialistEntries(parent: FlowTaskEntry): FlowTaskEntry[]
     if (st.stageId) coveredNodes.add(st.stageId);
     if (matched) coveredNodes.add(matched.nodeId);
     const base = friendlyRoleLabel(st.roleId, st.roleName);
-    const label = !spawnedBy && (roleTotals.get(st.roleId) ?? 0) > 1 ? `${base}（第${st.round}轮）` : base;
+    const totalForRole = roleTotals.get(st.roleId) ?? 0;
+    const seenIdx = (roleSeen.get(st.roleId) ?? 0) + 1;
+    roleSeen.set(st.roleId, seenIdx);
+    const hasDistinctRounds = (roleRounds.get(st.roleId)?.size ?? 0) === totalForRole;
+    const label = !spawnedBy && totalForRole > 1
+      ? (hasDistinctRounds ? `${base}（第${st.round + 1}轮）` : `${base}（第${seenIdx}次）`)
+      : base;
     rawEntries.push({
       nodeId: matched?.nodeId ?? st.envelope?.nodeId ?? st.stageId, spawnedByNodeId: spawnedBy,
       entry: {
@@ -410,13 +356,7 @@ export function renderTaskRowLine(
   if (item.kind === "specialist") {
     const branch = item.isLastChild ? "└─" : "├─";
     const indent = (item.depth ?? 0) > 0 ? (item.parentHasMoreSiblings ? " │  " : "    ") : " ";
-    const status = item.stage
-      ? (item.stage.status === "ready" ? "succeeded" : item.stage.status)
-      : (item.node?.status ?? "pending");
-    const isCoordNode = (item.node?.escalationTarget ?? item.stage?.envelope?.escalationTarget) === "coordinator" && !item.node?.humanOptions?.length;
-    const st = (status === "waiting_input" || status === "needs_input") && isCoordNode
-      ? { glyph: "?", label: "主控确认", color: "accent" }
-      : friendlySpecialistStatus(status);
+    const st = resolveSpecialistBadge(item.snap!, item.stage, item.node);
     const rightTag = st.label;
     const tagW = Bun.stringWidth(rightTag);
     const leftBudget = Math.max(8, width - tagW - 1);
@@ -431,7 +371,8 @@ export function renderTaskRowLine(
   const tag = `[${st.short}]`;
   const tagW = Bun.stringWidth(tag);
   const leftBudget = Math.max(8, width - tagW - 1);
-  const projSuffix = showProject && leftBudget >= 24 ? ` · ${truncateDisplay(item.projectLabel, 10)}` : "";
+  const projMaxW = Math.min(20, Math.max(10, Math.floor(leftBudget * 0.42)));
+  const projSuffix = showProject && leftBudget >= 24 ? ` · ${truncateDisplay(item.projectLabel, projMaxW)}` : "";
   const goalBudget = Math.max(6, leftBudget - Bun.stringWidth(mark) - Bun.stringWidth(projSuffix));
   const title = `${mark}${truncateDisplay(snap.goal || "(未命名任务)", goalBudget)}${projSuffix}`;
   const left = padLeftCell(truncateDisplay(title, leftBudget), leftBudget);
@@ -439,17 +380,12 @@ export function renderTaskRowLine(
 }
 
 function buildSpecialistPreviewLines(
-  item: FlowTaskEntry, width: number, opts?: { inDetail?: boolean; multiProject?: boolean },
+  item: FlowTaskEntry, width: number, opts?: { inDetail?: boolean; multiProject?: boolean; confirmKey?: string; cancelKey?: string },
 ): string[] {
   const snap = item.snap!, st = item.stage, node = item.node;
   const label = item.specialistLabel ?? friendlyRoleLabel(st?.roleId ?? node?.role ?? "专员", st?.roleName);
-  const rawStatus = st
-    ? (st.status === "ready" ? "succeeded" : st.status)
-    : (node?.status ?? "pending");
-  const isCoordNode = (node?.escalationTarget ?? st?.envelope?.escalationTarget) === "coordinator" && !node?.humanOptions?.length;
-  const badge = (rawStatus === "waiting_input" || rawStatus === "needs_input") && isCoordNode
-    ? { glyph: "?", label: "主控确认", color: "accent" }
-    : friendlySpecialistStatus(rawStatus);
+  const badge = resolveSpecialistBadge(snap, st, node);
+  const { rawStatus, isCoordNode, isHistorical } = badge;
   const dur = st ? formatDurationChinese(st.startedAt, st.endedAt) : "";
   const qs = st?.envelope?.questionsForUser?.length
     ? st.envelope.questionsForUser
@@ -463,15 +399,19 @@ function buildSpecialistPreviewLines(
   if (st?.activeTool) out.push(...wrapPlainText(`当前正在: ${st.activeTool}`, width, 2));
   if (st?.hostError) out.push(...wrapPlainText(`异常说明: ${st.hostError}`, width, 3));
   out.push("─".repeat(Math.min(28, width)));
-  if (qs.length > 0 && isCoordNode) {
+  if (qs.length > 0 && isHistorical) {
+    out.push(isCoordNode ? "历史向总秘书确认的问题（已答复）:" : "历史确认问题（已答复）:");
+    for (const q of qs.slice(0, 4)) out.push(...wrapPlainText(`  • ${q}`, width, 3));
+    out.push("是否需要你: 无需操作（该问题已答复）");
+  } else if (qs.length > 0 && isCoordNode) {
     out.push("待总秘书确认（无需你操作）:");
     for (const q of qs.slice(0, 4)) out.push(...wrapPlainText(`  ? ${q}`, width, 3));
   } else if (qs.length > 0) {
     out.push("需要你拍板:");
     for (const q of qs.slice(0, 4)) out.push(...wrapPlainText(`  ? ${q}`, width, 3));
     const replyHint = opts?.multiProject
-      ? `按 Esc 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
-      : "按 Esc 关闭窗口回到主聊天框直接回答即可";
+      ? `按 ${opts?.cancelKey || "Esc"} 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
+      : `按 ${opts?.cancelKey || "Esc"} 关闭窗口回到主聊天框直接回答即可`;
     out.push(...wrapPlainText(`  如何回复: ${replyHint}`, width, 2));
   } else if (rawStatus === "running" || snap.status === "running") {
     out.push(...wrapPlainText("是否需要你: 无需操作 — 后台运行中，随时可按 Esc 关闭窗口，不会中断任务", width, 2));
@@ -479,7 +419,7 @@ function buildSpecialistPreviewLines(
     out.push(`是否需要你: 无需操作（本阶段已${badge.label}）`);
   }
   const calls = st?.calls ?? [];
-  out.push("", `刚才做了什么 (${calls.length} 步):`);
+  out.push("", `刚才做了什么 (${formatToolCallCountLabel(calls)}):`);
   if (calls.length === 0) {
     out.push(rawStatus === "pending" ? "  排队等待上游专员交付" : "  (尚无工具操作记录)");
   } else {
@@ -490,12 +430,14 @@ function buildSpecialistPreviewLines(
   if (st?.envelope?.deletedFiles?.length) out.push(...wrapPlainText(`删除文件: ${st.envelope.deletedFiles.join(", ")}`, width, 2));
   const summary = st?.envelope?.summary ?? st?.envelope?.feedbackForUpstream ?? node?.summary ?? st?.assistantText;
   if (summary) out.push("", "阶段小结:", ...wrapPlainText(summary, width, 4));
+  const openHint = opts?.confirmKey === "" ? "1" : (opts?.confirmKey ?? "Enter");
+  const backHint = opts?.cancelKey === "" ? "q" : (opts?.cancelKey ?? "Esc");
   out.push(
     "",
     ...wrapPlainText(
       opts?.inDetail
-        ? "可用操作: 2 看完整对话 · 3 看技术与轨迹 · Ctrl+X 安全中止 · Esc 返回 · ? 帮助"
-        : "可用操作: Enter 看完整详情 · d 看技术与轨迹 · Esc 关闭(不中断任务) · ? 帮助",
+        ? `可用操作: 2 看完整对话 · 3 看技术与轨迹 · Ctrl+X 安全中止 · ${backHint} 返回 · ? 帮助`
+        : `可用操作: ${openHint} 看完整详情 · d 看技术与轨迹 · ${backHint} 关闭(不中断任务) · ? 帮助`,
       width,
       2,
     ),
@@ -505,7 +447,7 @@ function buildSpecialistPreviewLines(
 
 export function buildTaskPreviewLines(
   item: FlowTaskEntry | undefined, rightW: number, pendingItems: string[],
-  opts?: { inDetail?: boolean; multiProject?: boolean },
+  opts?: { inDetail?: boolean; multiProject?: boolean; confirmKey?: string; cancelKey?: string },
 ): string[] {
   const w = Math.max(16, rightW);
   if (!item || !item.snap) {
@@ -566,7 +508,7 @@ export function buildTaskPreviewLines(
   }
 
   const stageSummary = snap.stages.length > 0
-    ? snap.stages.map((s) => `${friendlyRoleLabel(s.roleId, s.roleName)}(${friendlySpecialistStatus(s.status === "ready" ? "succeeded" : s.status).label})`).join(" → ")
+    ? snap.stages.map((s) => `${friendlyRoleLabel(s.roleId, s.roleName)}(${resolveSpecialistBadge(snap, s).label})`).join(" → ")
     : snap.roleChain.map((r) => friendlyRoleLabel(r)).join(" → ");
   if (stageSummary) out.push("", ...wrapPlainText(`专员进展: ${stageSummary}`, w, 2));
 
@@ -584,12 +526,14 @@ export function buildTaskPreviewLines(
   const artifacts = [...new Set(snap.stages.flatMap((s) => s.envelope?.artifacts?.map((a) => a.path) ?? []))];
   if (artifacts.length > 0) out.push(...wrapPlainText(`已产出文件: ${artifacts.slice(-4).join(", ")}`, w, 2));
 
+  const openHint = opts?.confirmKey === "" ? "1" : (opts?.confirmKey ?? "Enter");
+  const backHint = opts?.cancelKey === "" ? "q" : (opts?.cancelKey ?? "Esc");
   out.push("", ...wrapPlainText(`下一步: ${desc.nextAction}`, w, 2));
   out.push(
     ...wrapPlainText(
       opts?.inDetail
-        ? "可用操作: 2 看对话记录 · 3 看技术与轨迹 · Ctrl+X 安全中止 · Esc 返回 · ? 帮助"
-        : "可用操作: Enter 看完整详情 · d 看技术与轨迹 · Esc 关闭(不中断任务) · ? 帮助",
+        ? `可用操作: 2 看对话记录 · 3 看技术与轨迹 · Ctrl+X 安全中止 · ${backHint} 返回 · ? 帮助`
+        : `可用操作: ${openHint} 看完整详情 · d 看技术与轨迹 · ${backHint} 关闭(不中断任务) · ? 帮助`,
       w,
       2,
     ),

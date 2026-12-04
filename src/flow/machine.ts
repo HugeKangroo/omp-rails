@@ -213,7 +213,15 @@ export function transitionFlow(
           rt.endedAt = null;
           rt.questionsForUser = [];
           rt.escalationTarget = undefined;
+          rt.pendingCritiqueBudgetPause = false;
           if (trimmedReply) {
+            if (rt.critiquePendingQuestions?.length) {
+              rt.critiqueClarifications = [
+                ...(rt.critiqueClarifications ?? []),
+                { questions: [...rt.critiquePendingQuestions], answer: trimmedReply },
+              ];
+              rt.critiquePendingQuestions = [];
+            }
             rt.lastReply = trimmedReply;
             rt.pendingReplyText = trimmedReply;
             replyByNode.set(id, trimmedReply);
@@ -241,19 +249,30 @@ export function transitionFlow(
     }
     case "FLOW_BUDGET_PAUSE": {
       if (next.status !== "running") return { state: next, commands };
-      let targetPauseId: string | undefined;
+      addEnvelopeUsage(next, event.handoff);
+      addEnvelopeUsage(next, event.extraHandoff);
+      addKeyedObservedUsage(next, event.additionalUsageKey, event.additionalUsage);
+      let targetPauseId: string | undefined = event.nodeId && next.nodes[event.nodeId] ? event.nodeId : undefined;
       for (const id of next.nodeOrder) {
         const rt = next.nodes[id]!;
         if (rt.status === "running") {
-          commands.push({ type: "ABORT_NODE", nodeId: id, reason: event.reason });
+          if (id !== targetPauseId) commands.push({ type: "ABORT_NODE", nodeId: id, reason: event.reason });
           rt.status = "ready";
           rt.activeStageId = null;
         }
         if (!targetPauseId && (rt.status === "ready" || rt.status === "pending")) targetPauseId = id;
       }
       if (targetPauseId) {
-        next.nodes[targetPauseId]!.status = "waiting_input";
-        next.nodes[targetPauseId]!.questionsForUser = [event.reason];
+        const pRt = next.nodes[targetPauseId]!;
+        if (event.handoff) {
+          pRt.lastHandoff = event.handoff;
+          pRt.lastHandoffId = event.handoff.id;
+          next.lastHandoffId = event.handoff.id;
+        }
+        if (event.handoffWorkspaceFingerprint) pRt.handoffWorkspaceFingerprint = event.handoffWorkspaceFingerprint;
+        if (event.pendingCritiqueBudgetPause) pRt.pendingCritiqueBudgetPause = true;
+        pRt.status = "waiting_input";
+        pRt.questionsForUser = [event.reason];
       }
       next.status = "waiting_input";
       next.reason = event.reason;
@@ -269,7 +288,15 @@ export function transitionFlow(
       const rt = next.nodes[event.nodeId]!;
       rt.lastHandoff = event.handoff;
       rt.lastHandoffId = event.handoff.id;
-      if (event.critiquedHandoffId) rt.critiquedHandoffId = event.critiquedHandoffId;
+      rt.handoffWorkspaceFingerprint = event.handoffWorkspaceFingerprint ?? null;
+      if (event.critiquedHandoffId) {
+        rt.critiquedHandoffId = event.critiquedHandoffId;
+        rt.critiquedWorkspaceFingerprint = event.critiquedWorkspaceFingerprint ?? null;
+      } else {
+        rt.critiquedHandoffId = null;
+        rt.critiquedWorkspaceFingerprint = null;
+      }
+      if (event.pendingRepairFeedback) rt.lastRepairFeedback = event.pendingRepairFeedback;
       rt.status = "ready";
       rt.activeStageId = null;
       for (const id of next.nodeOrder) {
@@ -328,6 +355,8 @@ export function transitionFlow(
       const rt = next.nodes[event.nodeId]!;
       rt.status = "succeeded"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.lastError = null; rt.lastRepairFeedback = null; rt.questionsForUser = []; rt.escalatedModel = null;
+      rt.critiquedHandoffId = null; rt.critiquedWorkspaceFingerprint = null; rt.handoffWorkspaceFingerprint = null;
+      rt.pendingCritiqueBudgetPause = false; rt.critiquePendingQuestions = [];
       rt.sessionResidency = event.sessionWarm ? "warm" : "disposed";
       if (event.commitRef) rt.commitRef = event.commitRef;
       if (event.commitSha) {
@@ -352,6 +381,7 @@ export function transitionFlow(
       const rt = next.nodes[event.nodeId]!;
       rt.status = "waiting_input"; rt.activeStageId = null; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.questionsForUser = [...event.questions];
+      if (event.fromBlindCritique) rt.critiquePendingQuestions = [...event.questions];
       rt.escalationTarget = event.escalationTarget ?? event.handoff.escalationTarget ?? "user";
       rt.sessionResidency = event.sessionWarm ? "warm" : "disposed";
       next.lastHandoffId = event.handoff.id;
@@ -478,6 +508,9 @@ export function transitionFlow(
     }
     case "MANDATE_REVISED": {
       if (isFlowTerminal(next.status)) return { state: next, commands };
+      addEnvelopeUsage(next, event.handoff);
+      addEnvelopeUsage(next, event.extraHandoff);
+      addKeyedObservedUsage(next, event.additionalUsageKey, event.additionalUsage);
       handleMandateRevised(next, event, commands, nowIso);
       return finish();
     }

@@ -5,9 +5,12 @@ import { auditDecisionTrail } from "../flow/decision-trail.ts";
 import { aggregatePendingVerification, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
 import type { FlowRoomManager, FlowRoomSnapshot, FlowRoomUiAdapter } from "../flow/state.ts";
 import {
-  compactTaskStatus, describeToolCallPlain, friendlyRoleLabel, friendlySpecialistStatus,
-  renderConcurrentWidgetSummary, renderGraphNodeInspectorSection, renderWaveOverviewBar,
-  type FlowTaskEntry,
+  countExecutedToolCalls, describeToolCallPlain, formatToolCallCountLabel,
+  friendlyRoleLabel, resolveSpecialistBadge,
+} from "./flow-formatters.ts";
+import {
+  compactTaskStatus, renderConcurrentWidgetSummary, renderGraphNodeInspectorSection,
+  renderWaveOverviewBar, type FlowTaskEntry,
 } from "./flow-graph-view.ts";
 import { formatHostKeyHint } from "./keymap.ts";
 import { padLeftCell, padRightCell, wrapPlainText } from "./kit.ts";
@@ -66,7 +69,8 @@ export function renderChatBubbleLines(
       ...body.map((l) => (sel ? fg("accent", `${padRightCell(l, w - 2)} │`) : `${padRightCell(l, w - 2)} ${fg("border", "│")}`)),
     ];
   }
-  const target = entry.target ? ` → @${entry.target === "user" ? "你" : entry.target}` : "";
+  const targetLabel = entry.target === "user" ? "你" : entry.target === "coordinator" ? "总秘书" : entry.target;
+  const target = entry.target ? ` → @${targetLabel}` : "";
   const head = `${sel ? "▸ " : "  "}▶ [${entry.speaker}${target}]${entry.badge ? ` ${entry.badge}` : ""}`;
   const body = wrapPlainText(entry.text, Math.max(10, Math.floor(w * 0.84) - 4), maxBody);
   return [
@@ -97,7 +101,7 @@ export function renderMultiProjectWidgetLines(targets: readonly FlowMonitorTarge
 
 export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, expanded: boolean, theme?: any): string[] {
   const inner = Math.max(28, width - 4), fg = (c: string, s: string): string => (typeof theme?.fg === "function" ? theme.fg(c, s) : s);
-  const totalCalls = snapshot.stages.reduce((acc, s) => acc + s.calls.length, 0), proj = snapshot.cwd ? `[${shortProjectLabel(snapshot.cwd)}] ` : "";
+  const totalCalls = snapshot.stages.reduce((acc, s) => acc + countExecutedToolCalls(s.calls).executed, 0), proj = snapshot.cwd ? `[${shortProjectLabel(snapshot.cwd)}] ` : "";
   const totalCost = snapshot.stages.reduce((acc, s) => acc + (s.envelope?.observedUsage?.costUsd ?? 0), 0);
   const costTag = totalCost > 0 ? ` · $${totalCost.toFixed(4)}` : "";
   const title = `⇄ 协作纪要 · ${proj}${snapshot.roleChain.join(" → ")} [${snapshotStatusBadge(snapshot).text}] · 工具 ${totalCalls} 次${costTag}`;
@@ -126,9 +130,10 @@ export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, e
   if (expanded && snapshot.stages.length > 0) {
     lines.push(fg("border", `├─ ${padLeftCell("🔎 专员动作轨迹 (Ctrl+O 收起)", inner - 2)} ─┤`));
     for (const st of snapshot.stages) {
-      lines.push(`${fg("border", "│")} ${fg("accent", padLeftCell(`• ${st.roleId} (${st.modelLabel}) [${st.status}] · 工具 ${st.calls.length} 次`, inner))} ${fg("border", "│")}`);
+      lines.push(`${fg("border", "│")} ${fg("accent", padLeftCell(`• ${st.roleId} (${st.modelLabel}) [${st.status}] · 工具 ${formatToolCallCountLabel(st.calls)}`, inner))} ${fg("border", "│")}`);
       st.calls.forEach((c: ObservedToolCall, i: number) => {
-        lines.push(`${fg("border", "│")} ${padLeftCell(`  ${i + 1}. ${c.isError ? "✕" : "✓"} ${c.summary ?? c.toolName}`, inner)} ${fg("border", "│")}`);
+        const mark = c.executionOutcome === "not_executed" ? "⊘ 未执行(截断)" : c.isError ? "✕" : "✓";
+        lines.push(`${fg("border", "│")} ${padLeftCell(`  ${i + 1}. ${mark} ${c.summary ?? c.toolName}`, inner)} ${fg("border", "│")}`);
       });
       if (st.envelope && st.envelope.artifacts.length > 0) {
         const arts = st.envelope.artifacts.map((a) => `${a.path}#${a.sha256.slice(0, 8)} [${a.role}]`).join(", ");
@@ -211,22 +216,26 @@ export function buildEntryStageDetailLines(snap: FlowRoomSnapshot, selected: Roo
       ...(selected?.text ? wrapPlainText(selected.text, w, 8) : wrapPlainText("选中左侧记录可查看对应专员的操作明细。", w, 3)),
     ];
   }
-  const isCoordQ = stage.envelope?.escalationTarget === "coordinator";
-  const st = (stage.status === "needs_input" || (stage.status as string) === "waiting_input") && isCoordQ
-    ? { glyph: "?", label: "主控确认", color: "accent" }
-    : friendlySpecialistStatus(stage.status === "ready" ? "succeeded" : stage.status);
+  const matchedNode = snap.graphSnapshot?.nodes.find((n) =>
+    n.activeStageId === stage.stageId || (stage.nodeId && n.nodeId === stage.nodeId) || (stage.envelope?.nodeId && n.nodeId === stage.envelope.nodeId),
+  );
+  const badge = resolveSpecialistBadge(snap, stage, matchedNode);
   const out: string[] = [
-    `专员: ${friendlyRoleLabel(stage.roleId, stage.roleName)} · ${st.glyph} ${st.label}`,
+    `专员: ${friendlyRoleLabel(stage.roleId, stage.roleName)} · ${badge.glyph} ${badge.label}`,
     ...(stage.activeTool ? wrapPlainText(`当前正在: ${stage.activeTool}`, w, 2) : []),
     ...(stage.hostError ? wrapPlainText(`异常说明: ${stage.hostError}`, w, 3) : []),
     "─".repeat(Math.min(24, w)),
   ];
   if (stage.envelope?.questionsForUser?.length) {
-    out.push(isCoordQ ? "待总秘书确认的问题:" : "待你确认的问题:");
-    for (const q of stage.envelope.questionsForUser) out.push(...wrapPlainText(`  ? ${q}`, w, 2));
+    out.push(
+      badge.isHistorical
+        ? (badge.isCoordNode ? "历史向总秘书确认的问题（已答复）:" : "历史确认问题（已答复）:")
+        : (badge.isCoordNode ? "待总秘书确认的问题:" : "待你确认的问题:"),
+    );
+    for (const q of stage.envelope.questionsForUser) out.push(...wrapPlainText(`  ${badge.isHistorical ? "•" : "?"} ${q}`, w, 2));
     out.push("");
   }
-  out.push(`操作记录 (${stage.calls.length} 步):`);
+  out.push(`操作记录 (${formatToolCallCountLabel(stage.calls)}):`);
   if (stage.calls.length === 0) out.push("  (尚无工具操作)");
   for (const c of stage.calls.slice(-8)) out.push(...wrapPlainText(`  ${describeToolCallPlain(c)}`, w, 2));
   if (stage.envelope?.artifacts.length) {

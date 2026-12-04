@@ -59,21 +59,93 @@ export function isAdvisorAgentCtx(ctx: any): boolean {
   return false;
 }
 
+export type NonHumanTurnOrigin = "advisor" | "extension" | "unknown";
+
+function extractBranchMessages(event: any, ctx: any): any[] {
+  const rawList: any[] = Array.isArray(event?.messages)
+    ? event.messages
+    : (Array.isArray(ctx?.sessionManager?.getBranch?.()) ? ctx.sessionManager.getBranch() : []);
+  const out: any[] = [];
+  for (const raw of rawList) {
+    const m = raw?.type === "message" && raw.message ? raw.message : raw;
+    if (!m || typeof m !== "object") continue;
+    const customType = String(m.customType ?? raw?.customType ?? "").toLowerCase();
+    const isSpecialCustom = customType === "advisor" || customType.startsWith("advisor-") || customType === "omp-enhance-flow-event";
+    if (!m.role && !isSpecialCustom) continue;
+    out.push({ ...m, ...(customType ? { customType } : {}) });
+  }
+  return out;
+}
+
+function isRetryableAssistantMessage(m: any): boolean {
+  if (!m || m.role !== "assistant") return false;
+  const sr = String(m.stopReason ?? "").toLowerCase();
+  if (sr === "length" || sr === "error" || sr === "aborted") return true;
+  const content = m.content;
+  if (typeof content === "string") return content.trim().length === 0;
+  if (!Array.isArray(content) || content.length === 0) return true;
+  const hasVisibleText = content.some((p: any) =>
+    (typeof p === "string" ? p : p?.type === "text" ? p.text ?? "" : "").trim().length > 0,
+  );
+  const hasToolCall = content.some((p: any) =>
+    p?.type === "toolCall" || p?.type === "toolUse" || p?.type === "tool_use",
+  );
+  return !hasVisibleText && !hasToolCall;
+}
+
+export function isHostAutoRetryTail(event: any, ctx: any): boolean {
+  const msgs = extractBranchMessages(event, ctx);
+  let lastUserIdx = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.role === "user") { lastUserIdx = i; break; }
+  }
+  if (lastUserIdx < 0) return false;
+  const tail = msgs.slice(lastUserIdx + 1);
+  if (tail.length === 0) return false;
+  let sawDeveloperRetry = false;
+  for (let i = 0; i < tail.length; i++) {
+    const m = tail[i];
+    const ct = String(m?.customType ?? "").toLowerCase();
+    if (ct === "advisor" || ct.startsWith("advisor-") || ct === "omp-enhance-flow-event" || m?.role === "advisor" || m?.role === "custom") {
+      return false;
+    }
+    if (m?.role === "developer") {
+      if (i === 0 || !isRetryableAssistantMessage(tail[i - 1])) return false;
+      sawDeveloperRetry = true;
+    }
+  }
+  return sawDeveloperRetry;
+}
+
+function isHostAutoRetryAgentEnd(event: any, ctx: any): boolean {
+  if (detectNonHumanTurnOrigin(event, ctx) !== null) return false;
+  if (isHostAutoRetryTail(event, ctx)) return true;
+  if (event?.willContinue !== true) return false;
+  const msgs = extractBranchMessages(event, ctx);
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m?.role === "user") return false;
+    if (m?.role === "developer") {
+      return i > 0 && isRetryableAssistantMessage(msgs[i - 1]);
+    }
+    if (m?.role === "assistant") {
+      return isRetryableAssistantMessage(m);
+    }
+  }
+  return false;
+}
+
 export function detectNonHumanTurnOrigin(event: any, ctx: any): "advisor" | "extension" | null {
   const explicit = String(event?.triggerReason ?? ctx?.turnOrigin ?? "").toLowerCase();
   if (explicit === "advisor" || explicit === "watchdog") return "advisor";
   if (explicit === "extension") return "extension";
-  const msgs: any[] = Array.isArray(event?.messages)
-    ? event.messages
-    : (Array.isArray(ctx?.sessionManager?.getBranch?.()) ? ctx.sessionManager.getBranch() : []);
+  const msgs = extractBranchMessages(event, ctx);
   for (let i = msgs.length - 1; i >= 0; i--) {
-    const raw = msgs[i];
-    const m = raw?.type === "message" && raw.message ? raw.message : raw;
-    if (!m || typeof m !== "object") continue;
-    const customType = String(m.customType ?? raw?.customType ?? "").toLowerCase();
-    if (customType === "advisor" || customType.startsWith("advisor-") || m.role === "advisor") return "advisor";
+    const m = msgs[i];
+    const customType = String(m?.customType ?? "").toLowerCase();
+    if (customType === "advisor" || customType.startsWith("advisor-") || m?.role === "advisor") return "advisor";
     if (customType === "omp-enhance-flow-event") return "extension";
-    if (m.role === "user") return null;
+    if (m?.role === "user") return null;
   }
   return null;
 }
@@ -90,8 +162,9 @@ export class FlowInputSyncCoordinator {
   private readonly humanInputSeqBySession = new Map<string, number>();
   private readonly lastTurnHumanSeqBySession = new Map<string, number>();
   private readonly lastCompletedUserKeyBySession = new Map<string, string>();
-  private readonly nonHumanTurnOriginBySession = new Map<string, "advisor" | "extension">();
+  private readonly nonHumanTurnOriginBySession = new Map<string, NonHumanTurnOrigin>();
   private readonly turnActiveBySession = new Set<string>();
+  private readonly pendingHostAutoRetryBySession = new Set<string>();
 
   markBtwTurn(sessionId: string): void { this.btwReadOnlySessions.add(sessionId); }
   isBtwTurn(sessionId: string): boolean { return this.btwReadOnlySessions.has(sessionId); }
@@ -99,6 +172,7 @@ export class FlowInputSyncCoordinator {
 
   markForegroundTurnStart(sessionId: string, opts: { event?: any; ctx?: any; userTurnKey?: string | null }): void {
     this.turnActiveBySession.add(sessionId);
+    const hadPendingRetry = this.pendingHostAutoRetryBySession.delete(sessionId);
     const curSeq = this.humanInputSeqBySession.get(sessionId) ?? 0;
     const prevSeq = this.lastTurnHumanSeqBySession.get(sessionId) ?? 0;
     const hasNewInputHook = curSeq > prevSeq;
@@ -110,8 +184,12 @@ export class FlowInputSyncCoordinator {
       this.nonHumanTurnOriginBySession.delete(sessionId);
     } else if (explicitNonHuman) {
       this.nonHumanTurnOriginBySession.set(sessionId, explicitNonHuman);
+    } else if (hadPendingRetry || isHostAutoRetryTail(opts.event, opts.ctx)) {
+      if (this.nonHumanTurnOriginBySession.get(sessionId) === "unknown") {
+        this.nonHumanTurnOriginBySession.delete(sessionId);
+      }
     } else if (prevCompletedKey && (!opts.userTurnKey || opts.userTurnKey === prevCompletedKey)) {
-      this.nonHumanTurnOriginBySession.set(sessionId, "advisor");
+      this.nonHumanTurnOriginBySession.set(sessionId, "unknown");
     }
   }
   observeHostTurnEvent(sessionId: string, eventName: "agent_start" | "turn_start" | "message_end", event: any, ctx?: any): void {
@@ -119,15 +197,22 @@ export class FlowInputSyncCoordinator {
       const m = event?.message ?? event;
       const ct = String(m?.customType ?? event?.customType ?? "").toLowerCase();
       if (ct === "advisor" || ct.startsWith("advisor-") || m?.role === "advisor") {
+        this.pendingHostAutoRetryBySession.delete(sessionId);
         this.nonHumanTurnOriginBySession.set(sessionId, "advisor");
       } else if (ct === "omp-enhance-flow-event" && this.nonHumanTurnOriginBySession.get(sessionId) !== "advisor") {
+        this.pendingHostAutoRetryBySession.delete(sessionId);
         this.nonHumanTurnOriginBySession.set(sessionId, "extension");
+      } else if (m?.role === "developer" && this.nonHumanTurnOriginBySession.get(sessionId) === "unknown") {
+        if (isHostAutoRetryTail(undefined, ctx)) {
+          this.nonHumanTurnOriginBySession.delete(sessionId);
+        }
       }
       return;
     }
     const curSeq = this.humanInputSeqBySession.get(sessionId) ?? 0;
     const prevSeq = this.lastTurnHumanSeqBySession.get(sessionId) ?? 0;
     if (curSeq > prevSeq) {
+      this.pendingHostAutoRetryBySession.delete(sessionId);
       this.turnActiveBySession.add(sessionId);
       this.lastTurnHumanSeqBySession.set(sessionId, curSeq);
       this.nonHumanTurnOriginBySession.delete(sessionId);
@@ -135,23 +220,38 @@ export class FlowInputSyncCoordinator {
     }
     const explicit = detectNonHumanTurnOrigin(event, ctx);
     if (explicit) {
+      this.pendingHostAutoRetryBySession.delete(sessionId);
       this.turnActiveBySession.add(sessionId);
       this.nonHumanTurnOriginBySession.set(sessionId, explicit);
+      return;
+    }
+    if (this.pendingHostAutoRetryBySession.has(sessionId) || isHostAutoRetryTail(event, ctx)) {
+      if (eventName === "agent_start") this.pendingHostAutoRetryBySession.delete(sessionId);
+      this.turnActiveBySession.add(sessionId);
+      if (this.nonHumanTurnOriginBySession.get(sessionId) === "unknown") {
+        this.nonHumanTurnOriginBySession.delete(sessionId);
+      }
       return;
     }
     if (!this.turnActiveBySession.has(sessionId) && this.lastCompletedUserKeyBySession.has(sessionId)) {
       this.turnActiveBySession.add(sessionId);
       if (!this.nonHumanTurnOriginBySession.has(sessionId)) {
-        this.nonHumanTurnOriginBySession.set(sessionId, "advisor");
+        this.nonHumanTurnOriginBySession.set(sessionId, "unknown");
       }
     }
   }
-  getNonHumanTurnOrigin(sessionId: string, ctx?: any): "advisor" | "extension" | null {
+  getNonHumanTurnOrigin(sessionId: string, ctx?: any): NonHumanTurnOrigin | null {
+    const live = ctx ? detectNonHumanTurnOrigin(undefined, ctx) : null;
+    if (live === "advisor") return "advisor";
     const tracked = this.nonHumanTurnOriginBySession.get(sessionId);
-    if (tracked) return tracked;
-    if (ctx) {
-      const live = detectNonHumanTurnOrigin(undefined, ctx);
-      if (live) return live;
+    if (tracked === "advisor") return "advisor";
+    if (tracked === "extension" || live === "extension") return "extension";
+    if (tracked === "unknown") {
+      if (ctx && isHostAutoRetryTail(undefined, ctx)) {
+        this.nonHumanTurnOriginBySession.delete(sessionId);
+        return null;
+      }
+      return "unknown";
     }
     return null;
   }
@@ -180,6 +280,7 @@ export class FlowInputSyncCoordinator {
     const { originWs, allWorkspaces } = resolveWorkspaces(ctx);
     const sid = originWs.getSessionId(ctx);
     this.humanInputSeqBySession.set(sid, (this.humanInputSeqBySession.get(sid) ?? 0) + 1);
+    this.pendingHostAutoRetryBySession.delete(sid);
     this.nonHumanTurnOriginBySession.delete(sid);
     this.lastInputIdBySession.set(sid, incoming.inputId);
     this.userTextBySession.set(sid, incoming.text);
@@ -255,12 +356,19 @@ export class FlowInputSyncCoordinator {
     }
   }
 
-  onForegroundTurnEnd(sessionId: string, ctx?: any): void {
+  onForegroundTurnEnd(sessionId: string, ctx?: any, event?: any): void {
+    const wasHumanTurn = !this.nonHumanTurnOriginBySession.has(sessionId);
+    const continuingRetry = wasHumanTurn && isHostAutoRetryAgentEnd(event, ctx);
     this.btwReadOnlySessions.delete(sessionId);
     this.turnActiveBySession.delete(sessionId);
     const curKey = this.userTurnKeyBySession.get(sessionId);
     if (curKey) this.lastCompletedUserKeyBySession.set(sessionId, curKey);
     this.nonHumanTurnOriginBySession.delete(sessionId);
+    if (continuingRetry) {
+      this.pendingHostAutoRetryBySession.add(sessionId);
+      return;
+    }
+    this.pendingHostAutoRetryBySession.delete(sessionId);
     const open = this.openInputFlowBySession.get(sessionId);
     if (!open || open.awaitingNextTurn) return;
     this.openInputFlowBySession.delete(sessionId);

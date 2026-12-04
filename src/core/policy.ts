@@ -4,8 +4,8 @@ import type { ConsultationRecord, HostToolMeta, ObservedToolCall, RoleSpec, Supe
 import { extractExternalSourcesFromTool, extractSubagentReceiptMeta } from "./external-sources.ts";
 import {
   captureReadToolDigests, computeSnapshotFingerprint, getGitHeadShaSync, hashFileExactSync, isExplicitBashWriteTarget,
-  listGitDirtyPathsSync, matchesGlobList, resolveSafeTargetRealpath, snapshotConfigIntegrity, snapshotWorkspace,
-  type SnapshotEntry,
+  listGitDirtyPathsSync, matchesGlobList, resolveSafeTargetRealpath, shouldIncludeInWorkspaceSnapshot,
+  snapshotConfigIntegrity, snapshotSinglePathSync, snapshotWorkspace, type SnapshotEntry,
 } from "./fs.ts";
 import { checkStageHygieneGuard, classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext } from "./capabilities.ts";
 export { checkStageHygieneGuard, classifyHostTool, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext };
@@ -467,16 +467,20 @@ export class TurnTracker {
     if (captureTree) {
       const baseForDelta = this.prevSnap ?? this.baseline;
       const curHead = baseForDelta ? getGitHeadShaSync(cwd) : null;
-      const headChanged = this.baselineGitHead !== null && curHead !== this.baselineGitHead;
+      const headChanged = curHead !== this.baselineGitHead;
       const gitDirty = baseForDelta && !headChanged ? listGitDirtyPathsSync(cwd) : null;
-      if (baseForDelta && gitDirty !== null) {
+      const gitignoreTouched = Boolean(
+        gitDirty?.includes(".gitignore") || this.knownDirtyPaths.has(".gitignore") || touchedPaths.includes(".gitignore"),
+      );
+      if (baseForDelta && gitDirty !== null && !gitignoreTouched) {
         curSnap = new Map(baseForDelta);
         const candidates = new Set<string>([...gitDirty, ...this.knownDirtyPaths, ...touchedPaths]);
         if (this.baseline) {
           for (const [rel, ent] of baseForDelta) if (this.baseline.get(rel)?.sha256 !== ent.sha256) candidates.add(rel);
         }
         for (const rel of candidates) {
-          const entry = hashFileExactSync(path.resolve(cwd, rel));
+          if (!shouldIncludeInWorkspaceSnapshot(cwd, rel)) { curSnap.delete(rel); continue; }
+          const entry = snapshotSinglePathSync(path.resolve(cwd, rel));
           if (entry) curSnap.set(rel, entry); else curSnap.delete(rel);
         }
         this.knownDirtyPaths = new Set(gitDirty);
@@ -489,14 +493,20 @@ export class TurnTracker {
     const writtenDigests: Record<string, string | null> = {};
     const readDigests = okExec ? captureReadToolDigests(cwd, event.toolName, touchedPaths, extractToolResultText(event.result, event.output), preShas, this.baseline) : {};
     if (okExec && (event.toolName === "write" || event.toolName === "edit" || event.toolName === "apply_patch")) {
-      const nextMap = this.prevSnap ? new Map(this.prevSnap) : (this.baseline ? new Map(this.baseline) : snapshotWorkspace(cwd));
+      const gitignoreEdited = touchedPaths.includes(".gitignore");
+      const nextMap = gitignoreEdited
+        ? snapshotWorkspace(cwd)
+        : (this.prevSnap ? new Map(this.prevSnap) : (this.baseline ? new Map(this.baseline) : snapshotWorkspace(cwd)));
       for (const rel of touchedPaths) {
-        const entry = hashFileExactSync(path.resolve(cwd, rel));
+        const entry = snapshotSinglePathSync(path.resolve(cwd, rel));
         if (entry) {
-          nextMap.set(rel, entry);
+          if (!gitignoreEdited) {
+            if (shouldIncludeInWorkspaceSnapshot(cwd, rel)) nextMap.set(rel, entry);
+            else nextMap.delete(rel);
+          }
           writtenDigests[rel] = entry.sha256;
         } else {
-          nextMap.delete(rel);
+          if (!gitignoreEdited) nextMap.delete(rel);
           writtenDigests[rel] = null;
         }
       }

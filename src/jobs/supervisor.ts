@@ -349,12 +349,13 @@ export async function runWithSessionSupervisor<T>(
     const freshSummary = freshSnap.summary ?? "";
     const trailingSummaryItem = freshSummary.split(",").map((s) => s.trim()).filter(Boolean).at(-1) ?? "";
     const hasActiveError = /:error\b|fail|exception|panic|timeout|deadlock|oom|nan\b/i.test(trailingSummaryItem);
+    const newErrorDuringEval = hasActiveError && (freshSnap.calls > preEvalCalls || freshSummary !== (snapshot.summary ?? ""));
     const advancedDuringEval = freshSnap.calls > preEvalCalls || (freshSnap.streamEvents ?? 0) > preEvalStream;
     const healthyActive = (pulse.idleSec === 0 && (pulse.deltaBytesOrCalls > 0 || Boolean(pulse.activeTool) || (pulse.activeAsyncJobs ?? 0) > 0))
       || advancedDuringEval
       || Boolean(freshSnap.activeTool)
       || (freshSnap.activeAsyncJobs ?? 0) > 0;
-    if (dec.action === "abort" && advancedDuringEval && !hasActiveError) {
+    if (dec.action === "abort" && advancedDuringEval && !newErrorDuringEval) {
       recordDiagnostic("supervisor:stale_abort_downgraded", `Downgraded stale supervisor abort (session advanced during eval): ${dec.reason}`);
       lastCalls = Math.max(lastCalls, freshSnap.calls);
       lastStreamEvents = Math.max(lastStreamEvents, freshSnap.streamEvents ?? 0);

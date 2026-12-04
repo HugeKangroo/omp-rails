@@ -10,14 +10,20 @@ import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveEffectiveWritableScope } from "../core/scope.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, Mandate, RoleSpec, VerificationCheckItem, VerificationEvidenceRecord } from "../core/types.ts";
-import { maybeRunSoloBlindCritique } from "./blind-critique.ts";
-import { buildStaleMandateNodeEvent, formatPendingHoldReason, waitForPendingInputAdjudication } from "./board.ts";
 import { evaluateCheckAssertions } from "./check-assertions.ts";
 import { appendDecisionTrailRow } from "./decision-trail.ts";
 import { computeAncestorMap, computeDescendantMap, validateGraphPatch } from "./graph.ts";
 import { isFlowTerminal, transitionFlow } from "./machine.ts";
 import { cloneState } from "./machine-helpers.ts";
-import type { FlowObserver, RoleSessionRunner, RoleSupervisorConfig } from "./orchestrator.ts";
+export {
+  applyLatePendingInputHold,
+  computeWorkspaceFingerprint,
+  finalizeSandboxLanding,
+  isHeldWorkspaceIntact,
+  prepareHeldFlowResume,
+  settleReadyRoleHandoff,
+  verifyDeliveredArtifactsMatchDisk,
+} from "./settle-handoff.ts";
 
 export interface WorktreeManagerLike {
   isGitRepo(cwd: string): boolean;
@@ -369,223 +375,4 @@ export async function runDeterministicGate(input: {
   };
   if (!input.store.isClosed()) input.store.saveHandoff(handoff);
   return { passed, evidence, handoff, ...(feedback ? { feedback } : {}) };
-}
-
-export async function finalizeSandboxLanding(input: {
-  cwd: string;
-  flowId: string;
-  sandboxCwd: string;
-  summary: string;
-  state: FlowMachineState;
-  worktreeManager: WorktreeManagerLike;
-  onStateChange?: (state: FlowMachineState) => void;
-}): Promise<FlowMachineState> {
-  let state = input.state;
-  if (state.status === "completed" && input.worktreeManager.landFlowSandbox) {
-    const landRes = await input.worktreeManager.landFlowSandbox({
-      cwd: input.cwd,
-      sandboxCwd: input.sandboxCwd,
-      flowId: input.flowId,
-      summary: input.summary,
-    });
-    if (landRes.ok) {
-      if (landRes.mergedCommitSha) {
-        state = { ...state, mergedCommitSha: landRes.mergedCommitSha };
-        input.onStateChange?.(state);
-      }
-    } else {
-      state = {
-        ...state,
-        status: "waiting_input",
-        mergedRef: landRes.mergedRef ?? state.mergedRef,
-        ...(landRes.mergedCommitSha ? { mergedCommitSha: landRes.mergedCommitSha } : {}),
-        reason: landRes.summary,
-        endedAt: null,
-      };
-      input.onStateChange?.(state);
-    }
-  }
-  if (state.status !== "waiting_input" && state.status !== "interrupted") {
-    await input.worktreeManager.cleanupFlowWorktrees(input.cwd, input.flowId);
-  }
-  return state;
-}
-
-export async function settleReadyRoleHandoff(input: {
-  cwd: string;
-  projectCwd: string;
-  store: EnhanceStore;
-  flowId: string;
-  mandateId: string;
-  state: FlowMachineState;
-  nodeSpec: FlowNodeSpec;
-  stageId: string;
-  attempt: number;
-  repairRound: number;
-  authorRole: RoleSpec;
-  mandate: Mandate;
-  envelope: HandoffEnvelope;
-  sessionWarm?: boolean;
-  worktreePath?: string;
-  previewUpdated?: { commitRef: string; commitSha: string } | null;
-  skipBlindCritiqueIfAlreadyPassed?: boolean;
-  roles: ReadonlyMap<string, RoleSpec>;
-  roleOf: (roleId: string) => RoleSpec | undefined;
-  runner: RoleSessionRunner;
-  observer?: FlowObserver;
-  supervisor?: RoleSupervisorConfig;
-  worktreeManager?: WorktreeManagerLike;
-  enabledPacks?: readonly string[];
-  nodeSignal: AbortSignal;
-  isInternalAbort: () => boolean;
-  isCancelled: () => boolean;
-  syncLiveReuseAttestations: () => void;
-  onMandateSynced?: (goal: string) => void;
-  pushEvent: (ev: FlowEvent) => void;
-}): Promise<void> {
-  let env = input.envelope;
-  const hasDownstream = input.state.spec.nodes.some(
-    (n) => n.dependsOn.includes(input.nodeSpec.id) && input.state.nodes[n.id]?.status !== "skipped",
-  );
-  const holdForPending = (
-    openInputs: readonly { text: string }[],
-    extra?: { extraHandoff?: HandoffEnvelope; additionalUsage?: import("../core/types.ts").UsageSummary | null; additionalUsageKey?: string; critiquedHandoffId?: string },
-  ): void => {
-    input.pushEvent({
-      type: "FLOW_HOLD_PENDING_INPUT",
-      nodeId: input.nodeSpec.id,
-      stageId: input.stageId,
-      handoff: env,
-      reason: formatPendingHoldReason(openInputs),
-      ...(extra?.extraHandoff ? { extraHandoff: extra.extraHandoff } : {}),
-      ...(extra?.additionalUsage ? { additionalUsage: extra.additionalUsage, ...(extra.additionalUsageKey ? { additionalUsageKey: extra.additionalUsageKey } : {}) } : {}),
-      ...(extra?.critiquedHandoffId ? { critiquedHandoffId: extra.critiquedHandoffId } : {}),
-    });
-  };
-
-  const wPre = !hasDownstream
-    ? await waitForPendingInputAdjudication(input.store, input.flowId, input.mandateId, env.mandateRev, input.nodeSignal)
-    : { settled: true, openInputs: [] };
-  if (input.isInternalAbort()) return;
-  if (input.isCancelled()) { input.pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." }); return; }
-  input.syncLiveReuseAttestations();
-  const stalePre = buildStaleMandateNodeEvent({
-    state: input.state, nodeId: input.nodeSpec.id, stageId: input.stageId, readOnly: isRoleReadOnly(input.authorRole),
-    store: input.store, mandateId: input.mandateId, env, onSynced: input.onMandateSynced,
-  });
-  if (stalePre) { input.pushEvent(stalePre); return; }
-  if (!wPre.settled) { holdForPending(wPre.openInputs); return; }
-
-  const alreadyCritiqued = Boolean(
-    input.skipBlindCritiqueIfAlreadyPassed && input.state.nodes[input.nodeSpec.id]?.critiquedHandoffId === env.id,
-  );
-  const critique = alreadyCritiqued
-    ? null
-    : await maybeRunSoloBlindCritique({
-        cwd: input.cwd, projectCwd: input.projectCwd, store: input.store, state: input.state,
-        nodeSpec: input.nodeSpec, stageId: input.stageId, attempt: input.attempt, repairRound: input.repairRound,
-        authorRole: input.authorRole, mandate: input.mandate, envelope: env, roles: input.roles, roleOf: input.roleOf,
-        runner: input.runner, observer: input.observer, supervisor: input.supervisor, signal: input.nodeSignal,
-        enabledPacks: input.enabledPacks,
-      });
-  if (input.isInternalAbort()) return;
-  if (input.isCancelled()) { input.pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." }); return; }
-
-  const extraHandoff = critique?.criticEnvelope;
-  const addUsage = !extraHandoff && critique?.usage
-    ? { additionalUsage: critique.usage, ...(critique.usageKey ? { additionalUsageKey: critique.usageKey } : {}) }
-    : {};
-
-  if (critique?.action === "reject" && critique.criticEnvelope) {
-    input.pushEvent({
-      type: "NODE_REJECTED",
-      nodeId: input.nodeSpec.id,
-      stageId: input.stageId,
-      handoff: critique.criticEnvelope,
-      extraHandoff: env,
-      targetNodeId: input.nodeSpec.id,
-      feedback: critique.feedback ?? critique.criticEnvelope.summary,
-      preserveWarmSession: Boolean(input.sessionWarm),
-    });
-    return;
-  }
-  if (critique?.action === "block") {
-    input.pushEvent({
-      type: "NODE_BLOCKED",
-      nodeId: input.nodeSpec.id,
-      stageId: input.stageId,
-      handoff: env,
-      ...(extraHandoff ? { extraHandoff } : {}),
-      ...addUsage,
-      reason: critique.blockReason ?? "独立盲审未通过，已拦截自动落地。",
-    });
-    return;
-  }
-  if (critique?.action === "needs_input") {
-    input.pushEvent({
-      type: "NODE_NEEDS_INPUT",
-      nodeId: input.nodeSpec.id,
-      stageId: input.stageId,
-      handoff: env,
-      ...(extraHandoff ? { extraHandoff } : {}),
-      ...addUsage,
-      questions: critique.questionsForUser ?? [critique.criticEnvelope?.summary ?? "独立盲审需要你确认"],
-      escalationTarget: critique.escalationTarget ?? "user",
-      sessionWarm: input.sessionWarm,
-    });
-    return;
-  }
-
-  if (critique?.skippedNote && !env.openRisks.includes(critique.skippedNote)) {
-    env = { ...env, openRisks: [...env.openRisks, critique.skippedNote] };
-    if (!input.store.isClosed() && input.store.getHandoff(env.id)) input.store.saveHandoff(env);
-  }
-
-  // Post-critique gate: re-verify live mandate rev, cancellation, and newly arrived pending inputs before landing!
-  if (!hasDownstream) {
-    input.syncLiveReuseAttestations();
-    const stalePost = buildStaleMandateNodeEvent({
-      state: input.state, nodeId: input.nodeSpec.id, stageId: input.stageId, readOnly: isRoleReadOnly(input.authorRole),
-      store: input.store, mandateId: input.mandateId, env, onSynced: input.onMandateSynced,
-    });
-    if (stalePost) {
-      if (stalePost.type === "NODE_REJECTED" && extraHandoff) {
-        input.pushEvent({ ...stalePost, extraHandoff });
-      } else {
-        input.pushEvent(stalePost);
-      }
-      return;
-    }
-    const wPost = await waitForPendingInputAdjudication(input.store, input.flowId, input.mandateId, env.mandateRev, input.nodeSignal);
-    if (input.isInternalAbort()) return;
-    if (input.isCancelled()) { input.pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." }); return; }
-    if (!wPost.settled) {
-      holdForPending(wPost.openInputs, {
-        ...(extraHandoff ? { extraHandoff } : {}),
-        ...addUsage,
-        ...(critique?.trigger.shouldCritique ? { critiquedHandoffId: env.id } : {}),
-      });
-      return;
-    }
-  }
-
-  let commitRef: string | null = input.previewUpdated?.commitRef ?? null;
-  const commitSha: string | null = input.previewUpdated?.commitSha ?? null;
-  if (input.worktreePath && input.worktreeManager) {
-    commitRef = await input.worktreeManager.commitNodeWorktree({
-      worktreePath: input.worktreePath, flowId: input.flowId, nodeId: input.nodeSpec.id, summary: env.summary,
-    });
-    if (input.isInternalAbort()) return;
-  }
-  input.pushEvent({
-    type: "NODE_SUCCEEDED",
-    nodeId: input.nodeSpec.id,
-    stageId: input.stageId,
-    handoff: env,
-    ...(extraHandoff ? { extraHandoff } : {}),
-    ...addUsage,
-    sessionWarm: input.sessionWarm,
-    commitRef,
-    commitSha,
-  });
 }

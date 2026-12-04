@@ -478,7 +478,7 @@ export function inspectForegroundTurnEnd(event: any): ForegroundTurnInspection {
   const turnMsgs = lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : msgs;
   const lastEntry = turnMsgs.at(-1);
   const lastEntryMsg = lastEntry?.type === "message" && lastEntry.message ? lastEntry.message : lastEntry;
-  const hostAutoContinuing = lastEntryMsg?.role === "developer";
+  const hostAutoContinuing = lastEntryMsg?.role === "developer" || event?.willContinue === true;
 
   let lastAsst: any = null;
   let lastSyntheticCutIdx = -1;
@@ -494,7 +494,7 @@ export function inspectForegroundTurnEnd(event: any): ForegroundTurnInspection {
   }
   const stopReason = String(lastAsst?.stopReason ?? event?.stopReason ?? "");
   const sawUnrecoveredSyntheticCut = lastSyntheticCutIdx >= 0 && lastSyntheticCutIdx > lastRealToolExecIdx;
-  const truncatedLength = stopReason === "length" || sawUnrecoveredSyntheticCut;
+  const truncatedLength = !hostAutoContinuing && (stopReason === "length" || sawUnrecoveredSyntheticCut);
   let emptyThinkingOnly = false;
   if (!failedOrAborted && !truncatedLength && !hostAutoContinuing && lastAsst && stopReason === "stop") {
     const content = lastAsst.content;

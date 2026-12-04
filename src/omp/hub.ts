@@ -295,8 +295,15 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     setForegroundTurnActive(active): void { foregroundTurnActive = active; },
     flushPendingWakeups(ctx): void {
       clearWakeupTimer();
-      if (pendingWakeups.size === 0) return;
       const explicitWs = ctx ? hub.getWorkspace(ctx) : null;
+      if (pendingWakeups.size === 0) {
+        if (pendingReplayTarget && !foregroundTurnActive) {
+          const target = pendingReplayTarget;
+          pendingReplayTarget = null;
+          try { hub.replayUndeliveredSettlements(ctx ?? target.ctx, explicitWs ?? target.originWs); } catch {}
+        }
+        return;
+      }
       const explicitSid = explicitWs ? normalizeRecipientSessionId(explicitWs.getSessionId(ctx)) : null;
       const matching: PendingWakeup[] = [];
       for (const [k, it] of [...pendingWakeups.entries()]) {
@@ -306,29 +313,40 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         if (lastReportedKeys.get(`${liveSid}::${it.flowId}`) === it.settlementKey) { pendingWakeups.delete(k); continue; }
         matching.push(it);
       }
-      if (matching.length === 0) return;
+      if (matching.length === 0) {
+        if (pendingReplayTarget && !foregroundTurnActive) {
+          const target = pendingReplayTarget;
+          pendingReplayTarget = null;
+          try { hub.replayUndeliveredSettlements(ctx ?? target.ctx, explicitWs ?? target.originWs); } catch {}
+        }
+        return;
+      }
       const flushCtx = ctx ?? matching[0]!.ctx;
       const flushOriginWs = explicitWs ?? matching[0]!.originWs;
       const curSid = explicitSid ?? normalizeRecipientSessionId(flushOriginWs.getSessionId(flushCtx));
       const claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }> = [];
       const fallbackMem: PendingWakeup[] = [];
       const seenWs = new Set<ManagedWorkspace>();
+      let hitBusyLock = false;
       for (const it of matching) {
         if (!it.targetWs.store.isClosed()) {
           if (seenWs.has(it.targetWs)) continue;
           seenWs.add(it.targetWs);
           try {
-            const recs = it.targetWs.store.claimUndeliveredOutbox(curSid, claimerId, selfStartToken);
+            const recs = it.targetWs.store.claimUndeliveredOutbox(curSid, claimerId, selfStartToken, { nonBlocking: true });
             if (recs.length > 0) claimedGroups.push({ ws: it.targetWs, records: recs });
-          } catch {}
+          } catch (err) {
+            hitBusyLock = true;
+            recordDiagnostic("hub:flush_wakeups", "Deferred wakeup outbox claim due to SQLite lock", { cwd: it.targetWs.cwd, error: err });
+          }
         } else {
           fallbackMem.push(it);
         }
       }
       if (claimedGroups.length > 0) {
         const delivered = deliverClaimedRecords(claimedGroups, flushOriginWs, flushCtx, curSid);
-        if (delivered > 0) for (const it of matching) pendingWakeups.delete(`${it.recipientSessionId}::${it.flowId}`);
-      } else if (fallbackMem.length === 0) {
+        if (delivered > 0 && !hitBusyLock) for (const it of matching) pendingWakeups.delete(`${it.recipientSessionId}::${it.flowId}`);
+      } else if (fallbackMem.length === 0 && !hitBusyLock) {
         for (const it of matching) pendingWakeups.delete(`${it.recipientSessionId}::${it.flowId}`);
       }
       if (fallbackMem.length > 0 && emitEventMessage(fallbackMem.map((it) => it.report).join("\n\n---\n\n"), flushOriginWs, flushCtx)) {
@@ -336,6 +354,14 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
           lastReportedKeys.set(`${curSid}::${it.flowId}`, it.settlementKey);
           pendingWakeups.delete(`${it.recipientSessionId}::${it.flowId}`);
         }
+      }
+      if (hitBusyLock) {
+        pendingReplayTarget = { ctx: flushCtx, originWs: flushOriginWs };
+        if (!wakeupTimer) scheduleFallbackFlush(250);
+      } else if (pendingReplayTarget && !foregroundTurnActive) {
+        const target = pendingReplayTarget;
+        pendingReplayTarget = null;
+        try { hub.replayUndeliveredSettlements(ctx ?? target.ctx, explicitWs ?? target.originWs); } catch {}
       }
     },
     replayUndeliveredSettlements(ctx, originWs): number {

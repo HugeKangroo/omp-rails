@@ -252,7 +252,14 @@ export function applyStageEndToRoom(input: {
   const en = entries.find((e) => e.id === `stage-${stageId}`);
   if (en) {
     if (status === "ready") { en.badge = "✓ ready"; en.tone = "success"; en.text = outcome?.envelope?.summary ?? (outcome?.assistantText || "阶段完成"); }
-    else if (status === "needs_input") { en.badge = "? 待确认"; en.tone = "warning"; en.target = "user"; const qs = outcome?.envelope?.questionsForUser; en.text = qs?.length ? `${outcome?.envelope?.summary ?? ""}\n• ${qs.join("\n• ")}`.trim() : (outcome?.envelope?.summary ?? reason ?? "需补充信息后继续"); }
+    else if (status === "needs_input") {
+      const isCoord = outcome?.envelope?.escalationTarget === "coordinator";
+      en.badge = isCoord ? "? 待总秘书确认" : "? 待你确认";
+      en.tone = isCoord ? "info" : "warning";
+      en.target = isCoord ? "coordinator" : "user";
+      const qs = outcome?.envelope?.questionsForUser;
+      en.text = qs?.length ? `${outcome?.envelope?.summary ?? ""}\n• ${qs.join("\n• ")}`.trim() : (outcome?.envelope?.summary ?? reason ?? "需补充信息后继续");
+    }
     else if (status === "rejected") { en.badge = "✕ rejected"; en.tone = "warning"; en.target = outcome?.envelope?.toTarget && outcome.envelope.toTarget !== en.speaker ? outcome.envelope.toTarget : (roleChain[0] && roleChain[0] !== en.speaker ? roleChain[0] : "user"); en.text = outcome?.envelope?.feedbackForUpstream ?? outcome?.envelope?.summary ?? reason ?? "验收未通过"; }
     else if (status === "blocked") { en.badge = "! blocked"; en.tone = "warning"; en.target = "user"; en.text = outcome?.envelope?.summary ?? reason ?? "阶段受阻，需你确认"; }
     else { en.badge = status === "aborted" ? "⏹ aborted" : status === "host_error" ? "! 服务异常" : status === "missing_handoff" ? "! 未交接" : "✕ violation"; en.tone = "error"; en.target = "user"; en.text = reason ?? outcome?.envelope?.summary ?? "执行中止"; }

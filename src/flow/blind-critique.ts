@@ -222,17 +222,28 @@ function captureDiffExcerpt(cwd: string, changedPaths: readonly string[]): strin
   return `Changed files: ${changedPaths.join(", ")}`;
 }
 
-function buildBlindCritiqueBrief(mandate: Mandate, envelope: HandoffEnvelope, diffExcerpt: string, riskSignals: readonly string[]): string {
+function buildBlindCritiqueBrief(
+  mandate: Mandate,
+  envelope: HandoffEnvelope,
+  diffExcerpt: string,
+  riskSignals: readonly string[],
+  critiqueClarifications?: ReadonlyArray<{ questions: string[]; answer: string }>,
+): string {
   const evLines = (envelope.verificationEvidence ?? []).slice(0, 8)
     .map((e) => `- \`${e.command}\` => exit ${e.exitCode}: ${(e.outputSnippet || "").slice(0, 200)}`);
   const artLines = envelope.artifacts.filter((a) => a.role !== "inspected").slice(0, 16)
     .map((a) => `- ${a.path} [${a.role}] sha256=${a.sha256.slice(0, 12)}`);
+  const qaLines = (critiqueClarifications ?? []).slice(-6).flatMap((qa) => [
+    `- Prior Critic Question(s): ${qa.questions.join(" | ")}`,
+    `  Direct User Answer: ${qa.answer}`,
+  ]);
   return [
     "Independent Blind Critique (clean context; author reasoning intentionally withheld):",
     `Risk trigger(s): ${riskSignals.join(", ")}`,
     `Original Goal: ${mandate.goal}`,
     ...(mandate.constraints.length ? [`Constraints: ${mandate.constraints.join(" | ")}`] : []),
     ...(mandate.acceptance.length ? [`Acceptance Criteria: ${mandate.acceptance.join(" | ")}`] : []),
+    ...(qaLines.length ? ["Resolved User Clarifications to Prior Critique Questions:", ...qaLines] : []),
     "Delivered Artifacts:",
     ...(artLines.length ? artLines : ["- (none)"]),
     ...(envelope.deletedFiles?.length ? [`Deleted Files: ${envelope.deletedFiles.join(", ")}`] : []),
@@ -315,6 +326,7 @@ export async function maybeRunSoloBlindCritique(input: {
   supervisor?: RoleSupervisorConfig;
   signal?: AbortSignal;
   enabledPacks?: readonly string[];
+  critiqueClarifications?: ReadonlyArray<{ questions: string[]; answer: string }>;
 }): Promise<BlindCritiqueOutcome> {
   const mode = input.state.spec.policies.soloBlindCritiqueMode ?? "off";
   const trigger = evaluateBlindCritiqueTrigger({
@@ -357,7 +369,7 @@ export async function maybeRunSoloBlindCritique(input: {
   }
 
   const diffExcerpt = captureDiffExcerpt(input.cwd, trigger.changedPaths);
-  const brief = buildBlindCritiqueBrief(input.mandate, input.envelope, diffExcerpt, trigger.riskSignals);
+  const brief = buildBlindCritiqueBrief(input.mandate, input.envelope, diffExcerpt, trigger.riskSignals, input.critiqueClarifications);
   const criticStageId = `${input.stageId}__blind_critic`;
   let criticRes: Awaited<ReturnType<typeof executeRoleStep>>;
   try {

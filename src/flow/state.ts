@@ -1,7 +1,7 @@
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import {
   captureProcessStartToken, DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, isProcessAliveWithToken,
-  LeaseLostError, type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed,
+  LeaseLostError, projectDeadCheckpointAsInterrupted, type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed,
 } from "../core/store.ts";
 import type { FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult, FlowStageTrace, FlowUserSteer, RoleSpec, RoomEntry, VerificationCheckItem } from "../core/types.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
@@ -198,6 +198,28 @@ export class FlowRoomManager {
   }
 
   getSnapshot(): FlowRoomSnapshot { return cloneFlowRoomSnapshot(this.buildRawSnapshot()); }
+  getPersistedSnapshotById(flowId: string): FlowRoomSnapshot | null {
+    if (!this.store || this.store.isClosed()) return null;
+    try {
+      const raw = this.store.getFlowCheckpoint(flowId);
+      if (!raw) return null;
+      const isLiveSelf = this.hasActiveLeaseOwnership() && this.flowId === raw.flowId;
+      const cp = raw.status === "running" && !isLiveSelf ? projectDeadCheckpointAsInterrupted(raw) : raw;
+      const snap = snapshotFromCheckpoint(cp, this.cwd);
+      return cp.status === "running" && !isLiveSelf ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap;
+    } catch { return null; }
+  }
+  listPersistedSnapshots(limit = 200): FlowRoomSnapshot[] {
+    if (!this.store || this.store.isClosed()) return [];
+    try {
+      return this.store.listFlowSummaryCheckpoints(limit).map((raw) => {
+        const isLiveSelf = this.hasActiveLeaseOwnership() && this.flowId === raw.flowId;
+        const cp = raw.status === "running" && !isLiveSelf ? projectDeadCheckpointAsInterrupted(raw) : raw;
+        const snap = snapshotFromCheckpoint(cp, this.cwd);
+        return cp.status === "running" && !isLiveSelf ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap;
+      });
+    } catch { return []; }
+  }
   private insertBeforeRunning(entry: RoomEntry): void {
     const idx = this.activeStageId ? this.entries.findIndex((e) => e.id === `stage-${this.activeStageId}`) : -1;
     if (idx >= 0) this.entries.splice(idx, 0, entry); else this.entries.push(entry);
@@ -406,7 +428,12 @@ export class FlowRoomManager {
           st.activeTool = null;
           if (!st.calls.some((c) => c.toolCallId === call.toolCallId)) st.calls.push(call);
           const en = this.entries.find((e) => e.id === `stage-${stageId}`);
-          if (en) en.text = `${call.isError ? "✕" : "✓"} 已执行 ${st.calls.length} 步 · ${call.summary ?? call.toolName}`;
+          if (en) {
+            const execCount = st.calls.filter((c) => c.executionOutcome !== "not_executed").length;
+            en.text = call.executionOutcome === "not_executed"
+              ? `⊘ 未执行（输出截断） · 已执行 ${execCount} 步 · ${call.summary ?? call.toolName}`
+              : `${call.isError ? "✕" : "✓"} 已执行 ${execCount} 步 · ${call.summary ?? call.toolName}`;
+          }
         }
         this.persist(); this.notify();
       },

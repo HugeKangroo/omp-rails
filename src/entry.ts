@@ -153,7 +153,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       hub.setForegroundTurnActive(false);
       const ws = hub.getWorkspace(ctx);
       const sid = sessionKey(ctx);
-      hub.inputSync.onForegroundTurnEnd(sid, ctx);
+      hub.inputSync.onForegroundTurnEnd(sid, ctx, event);
       if (ws.getActiveRole(ctx)) {
         const tracker = ws.trackers.get(sid);
         const inspected = inspectForegroundTurnEnd(event);

@@ -360,7 +360,7 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         const reqFlowId = asString(params.flowId), reqCwd = asString(params.cwd);
         const sid = originWs.getSessionId(ctx);
         const nonHumanOrigin = hub.inputSync.getNonHumanTurnOrigin(sid, ctx);
-        if (nonHumanOrigin && (action === "cancel" || action === "pause" || (action === "resume" && nonHumanOrigin === "advisor"))) {
+        if (nonHumanOrigin && (action === "cancel" || action === "pause" || (action === "resume" && nonHumanOrigin !== "extension"))) {
           return toolResult({
             ok: false,
             blockedByAuthorityGuard: true,

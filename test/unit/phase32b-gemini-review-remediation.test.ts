@@ -651,7 +651,10 @@ describe("Phase 32B Gemini Review Remediation (All 9 Findings + Controls)", () =
             if (cur.status === "completed") break;
             await Bun.sleep(25);
           }
-          await Bun.sleep(50);
+          for (let i = 0; i < 60; i++) {
+            if (winA.events.some((e) => e.includes("[Flow Event · completed (pending_verification)]"))) break;
+            await Bun.sleep(25);
+          }
           expect(winA.events.some((e) => e.includes("[Flow Event · completed (pending_verification)]"))).toBe(true);
         }
         // Even in cross-window remote steer, review was reused from rev 1!

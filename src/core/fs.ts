@@ -17,10 +17,32 @@ export const MAX_STREAM_HASH_BYTES = 512 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024, sharedChunkBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
 const RACILY_CLEAN_WINDOW_MS = 2_000, MAX_HASH_CACHE_SIZE = 100_000, MAX_GLOB_CACHE_SIZE = 2_048;
 
-interface CachedFileHash { dev: number; ino: number; mtimeMs: number; ctimeMs: number; size: number; sha256: string }
+interface CachedFileHash { dev: number; ino: number; mtimeMs: number; ctimeMs: number; size: number; sha256: string; slot: number; tick: number }
 interface ParsedGitignore { mtimeMs: number; size: number; ignoreGlobs: string[]; dirOnlyGlobs: string[]; negateGlobs: string[] }
 
 const fileHashCache = new Map<string, CachedFileHash>(), compiledGlobCache = new Map<string, Bun.Glob | null>(), gitignoreCache = new Map<string, ParsedGitignore>();
+const hashCacheKeys: string[] = [];
+let hashCacheTick = 0;
+
+function evictOneHashCacheEntry(): void {
+  const len = hashCacheKeys.length;
+  if (len === 0) return;
+  const i1 = Math.floor(Math.random() * len);
+  const i2 = Math.floor(Math.random() * len);
+  const e1 = fileHashCache.get(hashCacheKeys[i1]!);
+  const e2 = fileHashCache.get(hashCacheKeys[i2]!);
+  const cold1 = e1 ? hashCacheTick - e1.tick > MAX_HASH_CACHE_SIZE : true;
+  const cold2 = e2 ? hashCacheTick - e2.tick > MAX_HASH_CACHE_SIZE : true;
+  const victimIdx = cold2 && !cold1 ? i2 : i1;
+  const victimKey = hashCacheKeys[victimIdx]!;
+  const lastKey = hashCacheKeys.pop()!;
+  if (victimIdx < hashCacheKeys.length) {
+    hashCacheKeys[victimIdx] = lastKey;
+    const moved = fileHashCache.get(lastKey);
+    if (moved) moved.slot = victimIdx;
+  }
+  fileHashCache.delete(victimKey);
+}
 
 export const normalizeRelPath = (value: string): string => value.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
 
@@ -77,9 +99,7 @@ export function hashFileSync(fullPath: string, maxStreamHashBytes = MAX_STREAM_H
   if (st.size > maxStreamHashBytes) return { sha256: `stat:${st.size}:${Math.trunc(st.mtimeMs)}`, byteSize: st.size, digestKind: "stat_fingerprint" };
   const cached = fileHashCache.get(fullPath), safe = nowMs - st.mtimeMs >= RACILY_CLEAN_WINDOW_MS && nowMs - st.ctimeMs >= RACILY_CLEAN_WINDOW_MS;
   if (safe && cached && cached.dev === st.dev && cached.ino === st.ino && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size) {
-    // True LRU recency refresh so sequential walks over >N files do not trigger FIFO thrashing.
-    fileHashCache.delete(fullPath);
-    fileHashCache.set(fullPath, cached);
+    cached.tick = ++hashCacheTick;
     return { sha256: cached.sha256, byteSize: st.size, digestKind: "sha256" };
   }
   let fd: number | null = null;
@@ -91,8 +111,15 @@ export function hashFileSync(fullPath: string, maxStreamHashBytes = MAX_STREAM_H
       if (totalRead > maxStreamHashBytes) return { sha256: `stat:${totalRead}:${Math.trunc(st.mtimeMs)}`, byteSize: totalRead, digestKind: "stat_fingerprint" };
     }
     const sha256 = hasher.digest("hex");
-    if (fileHashCache.size >= MAX_HASH_CACHE_SIZE) { const old = fileHashCache.keys().next().value; if (old !== undefined) fileHashCache.delete(old); }
-    fileHashCache.set(fullPath, { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: totalRead, sha256 });
+    if (cached) {
+      cached.dev = st.dev; cached.ino = st.ino; cached.mtimeMs = st.mtimeMs; cached.ctimeMs = st.ctimeMs;
+      cached.size = totalRead; cached.sha256 = sha256; cached.tick = ++hashCacheTick;
+    } else {
+      if (fileHashCache.size >= MAX_HASH_CACHE_SIZE) evictOneHashCacheEntry();
+      const slot = hashCacheKeys.length;
+      hashCacheKeys.push(fullPath);
+      fileHashCache.set(fullPath, { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: totalRead, sha256, slot, tick: ++hashCacheTick });
+    }
     return { sha256, byteSize: totalRead, digestKind: "sha256" };
   } catch { return existsSync(fullPath) ? { sha256: `stat:${st.size}:${Math.trunc(st.mtimeMs)}`, byteSize: st.size, digestKind: "stat_fingerprint" } : null; }
   finally { if (fd !== null) { try { closeSync(fd); } catch {} } }
@@ -127,6 +154,41 @@ export function snapshotWorkspace(cwd: string, includeOrOptions?: readonly strin
   const projectSkillsDir = path.join(cwd, ".omp", "skills");
   if (!extraSkips?.has(".omp") && existsSync(projectSkillsDir)) walk(projectSkillsDir);
   return snapshot;
+}
+
+export function shouldIncludeInWorkspaceSnapshot(cwd: string, relPath: string, options?: SnapshotWorkspaceOptions): boolean {
+  const norm = normalizeRelPath(relPath);
+  if (!norm || norm === ".") return false;
+  const extraSkips = options?.extraSkipDirs?.length ? new Set(options.extraSkipDirs) : null;
+  const parts = norm.split("/");
+  const isProjectSkill = !extraSkips?.has(".omp") && (norm === ".omp/skills" || norm.startsWith(".omp/skills/"));
+  if (!isProjectSkill) {
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i]!;
+      if (DEFAULT_SKIP_DIRS.has(seg) || extraSkips?.has(seg)) return false;
+    }
+  }
+  const gi = options?.respectGitignore !== false ? loadRootGitignore(cwd) : null;
+  if (gi) {
+    if (isIgnoredByGitignore(norm, false, gi)) return false;
+    if (gi.negateGlobs.length === 0) {
+      let prefix = "";
+      for (let i = 0; i < parts.length - 1; i++) {
+        prefix = prefix ? `${prefix}/${parts[i]!}` : parts[i]!;
+        if (isIgnoredByGitignore(prefix, true, gi)) return false;
+      }
+    }
+  }
+  if (options?.includeGlobs && !matchesGlobList(norm, options.includeGlobs)) return false;
+  return true;
+}
+
+export function snapshotSinglePathSync(fullPath: string): SnapshotEntry | null {
+  try {
+    const t = readlinkSync(fullPath);
+    return { sha256: `symlink:${t}`, byteSize: Buffer.byteLength(t), digestKind: "symlink" };
+  } catch {}
+  return hashFileExactSync(fullPath);
 }
 
 export function computeSnapshotFingerprint(snapshot: ReadonlyMap<string, SnapshotEntry>): string {

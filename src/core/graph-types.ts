@@ -83,7 +83,13 @@ export interface FlowNodeRuntime {
   lastGateEvidence: VerificationEvidenceRecord | null;
   lastError: string | null; lastRepairFeedback: string | null; consecutiveNoProgressTurns?: number;
   lastReply?: string | null; pendingReplyText?: string | null; questionPrompt?: string | null;
-  questionsForUser: string[]; escalationTarget?: EscalationTarget; critiquedHandoffId?: string | null;
+  questionsForUser: string[]; escalationTarget?: EscalationTarget;
+  critiquedHandoffId?: string | null;
+  handoffWorkspaceFingerprint?: string | null;
+  critiquedWorkspaceFingerprint?: string | null;
+  pendingCritiqueBudgetPause?: boolean;
+  critiquePendingQuestions?: string[];
+  critiqueClarifications?: Array<{ questions: string[]; answer: string }>;
   parkedForWorkPackage?: boolean; parkedWorkPackageIds?: string[]; startedAt: string | null; endedAt: string | null;
 }
 
@@ -120,12 +126,23 @@ export type FlowEvent =
   | { type: "FLOW_START" }
   | { type: "FLOW_RESUME"; replyText?: string; targetNodeId?: string }
   | { type: "FLOW_CANCEL"; reason?: string }
-  | { type: "FLOW_BUDGET_PAUSE"; reason: string }
+  | {
+      type: "FLOW_BUDGET_PAUSE"; reason: string; nodeId?: string; stageId?: string;
+      handoff?: HandoffEnvelope; extraHandoff?: HandoffEnvelope;
+      additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
+      handoffWorkspaceFingerprint?: string; pendingCritiqueBudgetPause?: boolean;
+    }
   | {
       type: "FLOW_HOLD_PENDING_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; reason: string;
-      extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string; critiquedHandoffId?: string;
+      extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
+      critiquedHandoffId?: string; handoffWorkspaceFingerprint?: string; critiquedWorkspaceFingerprint?: string;
+      pendingRepairFeedback?: string;
     }
-  | { type: "MANDATE_REVISED"; mandateRev: number; goal: string; feedback: string; targetNodeIds: string[]; reuseAttestations?: MandateReuseAttestation[]; fromNodeId?: string; handoff?: HandoffEnvelope }
+  | {
+      type: "MANDATE_REVISED"; mandateRev: number; goal: string; feedback: string; targetNodeIds: string[];
+      reuseAttestations?: MandateReuseAttestation[]; fromNodeId?: string; handoff?: HandoffEnvelope;
+      extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
+    }
   | { type: "NODE_WORKTREE_READY"; nodeId: string; worktreeGroup?: string; worktreePath: string }
   | { type: "NODE_DISPATCHED"; nodeId: string; attempt: number; stageId: string; modelLabel?: string }
   | {
@@ -135,7 +152,7 @@ export type FlowEvent =
     }
   | {
       type: "NODE_NEEDS_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope;
-      questions: string[]; escalationTarget?: EscalationTarget; sessionWarm?: boolean;
+      questions: string[]; escalationTarget?: EscalationTarget; sessionWarm?: boolean; fromBlindCritique?: boolean;
       extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
     }
   | {

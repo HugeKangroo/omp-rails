@@ -4,91 +4,24 @@ import {
   flowStatusIcon, registerRoomMessageRenderer, renderChatBubbleLines, renderMultiProjectWidgetLines,
   renderRoomCardLines, shortProjectLabel, snapshotPendingItems, targetSnap, type FlowMonitorTarget,
 } from "./flow-cards.ts";
+import { computeProjectLabels, formatFlowFooterHint, parseFlowOverlayInput, type MonitorInputEvent } from "./flow-formatters.ts";
 import {
   buildTaskPreviewLines, compactTaskStatus, extractSpecialistEntries, friendlyRoleLabel, isCoordinatorOnlyWaiting,
   renderTaskRowLine, taskPriorityRank, type FlowDetailTab, type FlowTaskEntry,
 } from "./flow-graph-view.ts";
 import {
-  decodeTerminalInput, deleteLastGrapheme, extractSearchTextChunk, isHostActionUnbound, matchesHostKeybinding,
+  decodeTerminalInput, deleteLastGrapheme, extractSearchTextChunk, formatHostKeyHint, matchesHostKeybinding,
 } from "./keymap.ts";
 import { computeScrollWindow, padLeftCell, padRightCell, truncateDisplay, wrapPlainText } from "./kit.ts";
 
 export {
-  createFlowRoomUiAdapter, FlowRoomManager, flowStatusIcon, padLeftCell, padRightCell,
+  createFlowRoomUiAdapter, FlowRoomManager, flowStatusIcon, padLeftCell, padRightCell, parseFlowOverlayInput,
   registerRoomMessageRenderer, renderChatBubbleLines, renderMultiProjectWidgetLines, renderRoomCardLines,
   truncateDisplay, wrapPlainText,
-  type FlowMonitorTarget, type FlowRoomSnapshot, type FlowRoomStatus, type FlowRoomUiAdapter,
-};
-export type MonitorInputEvent = {
-  kind: "escape" | "next_project" | "prev_project" | "up" | "down" | "scroll_up" | "scroll_down"
-    | "cancel_flow" | "enter" | "search" | "tab_1" | "tab_2" | "tab_3" | "confirm_yes" | "confirm_no" | "help";
+  type FlowMonitorTarget, type FlowRoomSnapshot, type FlowRoomStatus, type FlowRoomUiAdapter, type MonitorInputEvent,
 };
 export interface FlowRoomOverlayDeps {
   ctx: any; room?: FlowRoomManager; targets?: readonly FlowMonitorTarget[]; getTargets?: () => readonly FlowMonitorTarget[];
-}
-
-export function parseFlowOverlayInput(data: string, kb?: any): MonitorInputEvent | null {
-  if (!data || data.startsWith("\x1b[<") || /^\x1b\[[0-9;:]*:3[u~A-Z]$/.test(data)) return null;
-  if (data === "\x1b[") return { kind: "scroll_up" };
-  if (data === "\x1b]") return { kind: "scroll_down" };
-
-  const decoded = decodeTerminalInput(data);
-  if (!decoded || decoded.kind !== "key") return null;
-  const ev = decoded;
-
-  if (matchesHostKeybinding(kb, ev, "tui.select.pageUp")) return { kind: "scroll_up" };
-  if (matchesHostKeybinding(kb, ev, "tui.select.pageDown")) return { kind: "scroll_down" };
-  if (matchesHostKeybinding(kb, ev, "tui.select.cancel")) return ev.isRepeat ? null : { kind: "escape" };
-  if (matchesHostKeybinding(kb, ev, "tui.select.confirm")) return ev.isRepeat ? null : { kind: "enter" };
-  if (matchesHostKeybinding(kb, ev, "tui.select.up")) return { kind: "up" };
-  if (matchesHostKeybinding(kb, ev, "tui.select.down")) return { kind: "down" };
-  if (matchesHostKeybinding(kb, ev, "tui.input.tab")) return ev.isRepeat ? null : { kind: "next_project" };
-
-  if (ev.ctrl && !ev.shift && !ev.alt && !ev.super && ev.key.toLowerCase() === "x") {
-    return ev.isRepeat ? null : { kind: "cancel_flow" };
-  }
-  if (ev.alt && !ev.ctrl && !ev.shift && !ev.super) {
-    if (ev.key === "[") return { kind: "scroll_up" };
-    if (ev.key === "]") return { kind: "scroll_down" };
-    return null;
-  }
-  if (ev.alt || ev.ctrl || ev.super) return null;
-
-  if (ev.key === "tab") {
-    if (ev.isRepeat) return null;
-    if (ev.shift) return { kind: "prev_project" };
-    if (isHostActionUnbound(kb, "tui.input.tab")) return null;
-    return { kind: "next_project" };
-  }
-  if (ev.key === "escape" && ev.modifiers === 0) {
-    if (ev.isRepeat || isHostActionUnbound(kb, "tui.select.cancel")) return null;
-    return { kind: "escape" };
-  }
-  if (ev.key === "enter" && ev.modifiers === 0) {
-    if (ev.isRepeat || isHostActionUnbound(kb, "tui.select.confirm")) return null;
-    return { kind: "enter" };
-  }
-  if (ev.key === "pageUp" && ev.modifiers === 0) return isHostActionUnbound(kb, "tui.select.pageUp") ? null : { kind: "scroll_up" };
-  if (ev.key === "pageDown" && ev.modifiers === 0) return isHostActionUnbound(kb, "tui.select.pageDown") ? null : { kind: "scroll_down" };
-  if (ev.key === "up" && ev.modifiers === 0) return isHostActionUnbound(kb, "tui.select.up") ? null : { kind: "up" };
-  if (ev.key === "down" && ev.modifiers === 0) return isHostActionUnbound(kb, "tui.select.down") ? null : { kind: "down" };
-  if (ev.key === "right" && ev.modifiers === 0) return ev.isRepeat ? null : { kind: "next_project" };
-  if (ev.key === "left" && ev.modifiers === 0) return ev.isRepeat ? null : { kind: "prev_project" };
-
-  const k = ev.key, kl = k.toLowerCase();
-  if (k === "?") return ev.isRepeat ? null : { kind: "help" };
-  if (k === "/" && !ev.shift) return ev.isRepeat ? null : { kind: "search" };
-  if (k === "]") return ev.isRepeat ? null : { kind: "next_project" };
-  if (k === "[") return ev.isRepeat ? null : { kind: "prev_project" };
-  if (kl === "k" && !ev.shift) return { kind: "up" };
-  if (kl === "j" && !ev.shift) return { kind: "down" };
-  if (kl === "q") return ev.isRepeat ? null : { kind: "escape" };
-  if (k === "1" || kl === "g") return ev.isRepeat ? null : { kind: "tab_1" };
-  if (k === "2" || kl === "t") return ev.isRepeat ? null : { kind: "tab_2" };
-  if (k === "3" || kl === "d") return ev.isRepeat ? null : { kind: "tab_3" };
-  if (kl === "y" && ev.modifiers === 0) return ev.isRepeat ? null : { kind: "confirm_yes" };
-  if (kl === "n" && ev.modifiers === 0) return ev.isRepeat ? null : { kind: "confirm_no" };
-  return null;
 }
 
 interface CachedTargetSnapshots {
@@ -109,7 +42,10 @@ function buildTaskTreeFromCache(
     const tasks: Array<{ entry: FlowTaskEntry; rank: number; ts: number }> = [];
     const seen = new Set<string>();
     for (const bucket of list) {
-      for (const s of bucket.snaps) {
+      const snaps = q && typeof bucket.target.room.listPersistedSnapshots === "function"
+        ? [...bucket.snaps, ...bucket.target.room.listPersistedSnapshots(200)]
+        : bucket.snaps;
+      for (const s of snaps) {
         if (!s.flowId && s.status === "idle" && s.entries.length === 0 && s.stages.length === 0) continue;
         const key = `${bucket.target.cwd}::${s.flowId ?? `live-${bucket.targetIdx}`}`;
         if (seen.has(key)) continue;
@@ -199,7 +135,11 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
     const fg = (c: string, s: string): string => (typeof theme?.fg === "function" ? theme.fg(c, s) : s);
     let focused = true, scope: "current" | "all" = "current", mode: "list" | "detail" = "list", detailTab: FlowDetailTab = "overview";
     let searchMode = false, searchQuery = "", showHelp = false, helpScroll = 0;
-    let selectedKey: string | null = null, detailScroll = 0, entryCursor = 0, statusNote = "";
+    let selectedKey: string | null = null, detailScroll = 0, entryCursor = 0, selectedEntryId: string | null = null, statusNote = "";
+    let pinnedDetail: {
+      key: string; parentTaskKey: string; cwd: string; flowId: string | null;
+      nodeId: string | null; stageId: string | null; entry: FlowTaskEntry;
+    } | null = null;
     let pendingCancel: { key: string; cwd: string; flowId: string; goal: string; status: string; updatedAt: string | null; remoteOwnerPid: number | null } | null = null;
 
     let cachedTargets: readonly FlowMonitorTarget[] = [];
@@ -231,8 +171,9 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       cachedTargets = resolveTargets();
       syncSubs(cachedTargets);
       pendingCache.clear();
+      const labels = computeProjectLabels(cachedTargets.map((t) => t.cwd));
       cachedBuckets = cachedTargets.map((t, targetIdx) => ({
-        target: t, targetIdx, projectLabel: shortProjectLabel(t.cwd),
+        target: t, targetIdx, projectLabel: labels[targetIdx] ?? shortProjectLabel(t.cwd),
         snaps: t.listSnapshots ? t.listSnapshots() : [targetSnap(t)],
       }));
       lastSig = computeBucketsSig(cachedBuckets);
@@ -249,13 +190,83 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
     }, 400);
     const cleanup = () => { disposed = true; clearInterval(timer); for (const u of unsubs.values()) u(); unsubs.clear(); };
 
+    const syncEntryCursor = (entries: readonly { id: string }[]): number => {
+      if (entries.length === 0) { entryCursor = 0; selectedEntryId = null; return 0; }
+      if (selectedEntryId) {
+        const found = entries.findIndex((e) => e.id === selectedEntryId);
+        if (found >= 0) { entryCursor = found; return found; }
+      }
+      entryCursor = Math.max(0, Math.min(entryCursor, entries.length - 1));
+      selectedEntryId = entries[entryCursor]?.id ?? null;
+      return entryCursor;
+    };
+
+    const resolvePinnedEvictedEntry = (): FlowTaskEntry | undefined => {
+      if (!pinnedDetail) return undefined;
+      const bucket = cachedBuckets.find((b) => b.target.cwd === pinnedDetail!.cwd);
+      const freshSnap = pinnedDetail.flowId ? bucket?.target.room.getPersistedSnapshotById?.(pinnedDetail.flowId) : null;
+      const snap = freshSnap ?? pinnedDetail.entry.snap;
+      if (!snap) return pinnedDetail.entry;
+      const baseParent: FlowTaskEntry = {
+        key: pinnedDetail.parentTaskKey, kind: "task", cwd: pinnedDetail.cwd,
+        projectLabel: bucket?.projectLabel ?? pinnedDetail.entry.projectLabel,
+        isCurrentProject: bucket ? bucket.targetIdx === 0 : pinnedDetail.entry.isCurrentProject,
+        snap, ...(bucket ? { targetIdx: bucket.targetIdx } : {}),
+      };
+      if (pinnedDetail.entry.kind === "specialist") {
+        const kids = extractSpecialistEntries(baseParent);
+        const match = (pinnedDetail.stageId ? kids.find((k) => k.stage?.stageId === pinnedDetail!.stageId) : undefined)
+          ?? (pinnedDetail.nodeId ? [...kids].reverse().find((k) => k.node?.nodeId === pinnedDetail!.nodeId || k.stage?.nodeId === pinnedDetail!.nodeId) : undefined);
+        pinnedDetail.entry = match ?? { ...pinnedDetail.entry, snap, projectLabel: baseParent.projectLabel };
+      } else {
+        pinnedDetail.entry = baseParent;
+      }
+      return pinnedDetail.entry;
+    };
+
     const resolveSelection = () => {
       ensureCache(false);
       const tree = buildTaskTreeFromCache(cachedBuckets, pendingCache, scope, searchQuery);
       let idx = selectedKey ? tree.items.findIndex((it) => it.key === selectedKey) : 0;
+      if (idx < 0 && selectedKey?.includes("::node::")) {
+        const [parentKey, nodeId] = selectedKey.split("::node::");
+        for (let i = tree.items.length - 1; i >= 0; i--) {
+          const it = tree.items[i]!;
+          if (it.kind === "specialist" && it.parentTaskKey === parentKey && (it.node?.nodeId === nodeId || it.stage?.nodeId === nodeId || it.stage?.envelope?.nodeId === nodeId)) {
+            idx = i;
+            break;
+          }
+        }
+      }
+      if (idx < 0 && selectedKey?.includes("::stage::") && pinnedDetail?.nodeId) {
+        const parentKey = selectedKey.split("::stage::")[0]!;
+        for (let i = tree.items.length - 1; i >= 0; i--) {
+          const it = tree.items[i]!;
+          if (it.kind === "specialist" && it.parentTaskKey === parentKey && (it.node?.nodeId === pinnedDetail.nodeId || it.stage?.nodeId === pinnedDetail.nodeId)) {
+            idx = i;
+            break;
+          }
+        }
+      }
       if (idx < 0 && selectedKey?.includes("::")) {
         const parentKey = selectedKey.split("::stage::")[0]!.split("::node::")[0]!;
         idx = tree.items.findIndex((it) => it.key === parentKey);
+      }
+      if (mode === "detail" && pinnedDetail) {
+        const cand = idx >= 0 ? tree.items[idx] : undefined;
+        const candParent = cand ? (cand.parentTaskKey ?? cand.key) : null;
+        if (!cand || candParent !== pinnedDetail.parentTaskKey) {
+          const evicted = resolvePinnedEvictedEntry();
+          if (evicted) return { ...tree, idx: -1, selected: evicted };
+        } else {
+          selectedKey = cand.key;
+          pinnedDetail = {
+            key: cand.key, parentTaskKey: candParent, cwd: cand.cwd, flowId: cand.snap?.flowId ?? pinnedDetail.flowId,
+            nodeId: cand.node?.nodeId ?? cand.stage?.nodeId ?? pinnedDetail.nodeId,
+            stageId: cand.stage?.stageId ?? pinnedDetail.stageId, entry: cand,
+          };
+          return { ...tree, idx, selected: cand };
+        }
       }
       if (idx < 0) idx = 0;
       selectedKey = tree.items[idx]?.key ?? null;
@@ -352,7 +363,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             }
             return rr();
           }
-          if (ev.kind === "enter" || ev.kind === "tab_2" || ev.kind === "tab_3") {
+          if (ev.kind === "enter" || ev.kind === "tab_1" || ev.kind === "tab_2" || ev.kind === "tab_3") {
             if (!selected || !selected.snap) {
               if (ev.kind === "enter") {
                 cleanup();
@@ -364,7 +375,13 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             mode = "detail";
             detailTab = ev.kind === "tab_3" ? "trail" : ev.kind === "tab_2" ? "timeline" : "overview";
             detailScroll = 0; pendingCancel = null; statusNote = "";
+            pinnedDetail = {
+              key: selected.key, parentTaskKey: selected.parentTaskKey ?? selected.key, cwd: selected.cwd,
+              flowId: selected.snap.flowId ?? null, nodeId: selected.node?.nodeId ?? selected.stage?.nodeId ?? null,
+              stageId: selected.stage?.stageId ?? null, entry: selected,
+            };
             entryCursor = resolveInitialEntryCursor(selected);
+            selectedEntryId = selected.snap.entries[entryCursor]?.id ?? null;
             return rr();
           }
           if (ev.kind === "cancel_flow") { statusNote = "安全保护: 请先按 Enter 进入任务详情后再中止"; rr(); }
@@ -373,7 +390,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
 
         if (ev.kind === "escape") {
           if (isDirectQuitKey(data)) { cleanup(); return done(undefined); }
-          mode = "list"; detailScroll = 0; pendingCancel = null; statusNote = ""; return rr();
+          mode = "list"; detailScroll = 0; pendingCancel = null; pinnedDetail = null; selectedEntryId = null; statusNote = ""; return rr();
         }
         const tabOrder: FlowDetailTab[] = ["overview", "timeline", "trail"];
         if (ev.kind === "tab_1" || ev.kind === "tab_2" || ev.kind === "tab_3") {
@@ -387,7 +404,9 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         const snap = selected?.snap;
         if (ev.kind === "up" || ev.kind === "down") {
           if (detailTab === "timeline" && snap) {
-            entryCursor = ev.kind === "up" ? Math.max(0, entryCursor - 1) : Math.min(Math.max(0, snap.entries.length - 1), entryCursor + 1);
+            const cur = syncEntryCursor(snap.entries);
+            entryCursor = ev.kind === "up" ? Math.max(0, cur - 1) : Math.min(Math.max(0, snap.entries.length - 1), cur + 1);
+            selectedEntryId = snap.entries[entryCursor]?.id ?? null;
             detailScroll = 0;
           } else {
             detailScroll = Math.max(0, detailScroll + (ev.kind === "up" ? -1 : 1));
@@ -426,8 +445,10 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         }
 
         const multiProject = cachedTargets.length > 1;
+        const confirmKey = formatHostKeyHint(kb, "tui.select.confirm", "Enter");
+        const cancelKey = formatHostKeyHint(kb, "tui.select.cancel", "Esc");
         if (mode === "list") {
-          const curName = shortProjectLabel(cachedTargets[0]?.cwd ?? deps.ctx?.cwd);
+          const curName = cachedBuckets[0]?.projectLabel ?? shortProjectLabel(cachedTargets[0]?.cwd ?? deps.ctx?.cwd);
           const scopeLabel = scope === "current" ? `当前项目 (${curName}) ▾` : `所有项目 (${cachedTargets.length}) ▾`;
           const badges = [waitingCount > 0 ? `等你拍板 ${waitingCount}` : "", runningCount > 0 ? `运行中 ${runningCount}` : ""].filter(Boolean).join(" · ");
           const headTitle = `⇄ Flow 任务面板 · ${scopeLabel}${badges ? ` · ${badges}` : ""}`;
@@ -452,15 +473,13 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             }
           }
           const selPending = selected ? (pendingCache.get(selected.parentTaskKey ?? selected.key) ?? []) : [];
-          const rightLines = wide ? buildTaskPreviewLines(selected, rightW, selPending, { inDetail: false, multiProject }) : [];
+          const rightLines = wide ? buildTaskPreviewLines(selected, rightW, selPending, { inDetail: false, multiProject, confirmKey, cancelKey }) : [];
           for (let r = 0; r < bodyRows; r++) {
             out.push(wide
               ? `${fg("border", "│")} ${leftLines[r] ?? " ".repeat(leftW)} ${fg("border", "│")} ${padLeftCell(rightLines[r] ?? "", rightW)} ${fg("border", "│")}`
               : boxRow(leftLines[r] ?? " ".repeat(leftW)));
           }
-          const defaultFoot = inner >= 72
-            ? "↑↓/jk 选择 · Enter 详情 · d 技术 · Tab 范围 · / 搜 · ? 帮助 · Esc 关闭(不中断任务)"
-            : "↑↓选 Enter详 Tab范围 /搜 ?助 Esc关";
+          const defaultFoot = formatFlowFooterHint("list", inner, kb);
           const foot = `${statusNote ? `${statusNote} · ` : ""}${defaultFoot}`;
           return [...out, fg("border", `╰─ ${padLeftCell(foot, inner - 2)} ─╯`)];
         }
@@ -492,7 +511,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         out.push(fg("border", `├─${"─".repeat(inner)}─┤`));
 
         if (detailTab === "timeline") {
-          if (entryCursor >= snap.entries.length) entryCursor = Math.max(0, snap.entries.length - 1);
+          syncEntryCursor(snap.entries);
           const leftW = wide ? Math.max(24, Math.floor(inner * 0.48)) : inner, rightW = wide ? inner - leftW - 3 : 0;
           const flatLeft: string[] = [];
           let selEnd = 0;
@@ -521,14 +540,12 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         } else {
           const allLines = detailTab === "trail"
             ? buildTechnicalDetailsLines(item, inner, theme)
-            : buildTaskPreviewLines(item, inner, pending, { inDetail: true, multiProject });
+            : buildTaskPreviewLines(item, inner, pending, { inDetail: true, multiProject, confirmKey, cancelKey });
           detailScroll = Math.min(detailScroll, Math.max(0, allLines.length - bodyRows));
           for (let r = 0; r < bodyRows; r++) out.push(boxRow(padLeftCell(allLines[detailScroll + r] ?? "", inner)));
         }
 
-        const defaultFoot = inner >= 72
-          ? "1/2/3 切标签 · ↑↓/PgUpDn 滚动 · Ctrl+X 安全中止 · ? 帮助 · Esc 返回 · q 关闭"
-          : "1/2/3签 Ctrl+X止 ?助 Esc返 q关";
+        const defaultFoot = formatFlowFooterHint("detail", inner, kb);
         const foot = `${statusNote ? `${statusNote} · ` : ""}${defaultFoot}`;
         return [...out, fg("border", `╰─ ${padLeftCell(foot, inner - 2)} ─╯`)];
       },

@@ -53,6 +53,21 @@ export type { PersistedFlowCheckpoint } from "./types.ts";
 
 const nowIso = (): string => new Date().toISOString();
 
+function isSqliteBusyError(err: unknown): boolean {
+  const code = String((err as { code?: unknown } | null)?.code ?? "").toUpperCase();
+  const msg = String(err instanceof Error ? err.message : err ?? "").toUpperCase();
+  return code.includes("SQLITE_BUSY") || code.includes("SQLITE_LOCKED") || msg.includes("SQLITE_BUSY") || msg.includes("DATABASE IS LOCKED");
+}
+
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, ms));
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+  }
+}
+
 export class EnhanceStore {
   private db: Database | null = null;
   private roDb: Database | null = null;
@@ -80,32 +95,44 @@ export class EnhanceStore {
     if (path.basename(dir) === ".omp-enhance") {
       try { const gi = path.join(dir, ".gitignore"); if (!existsSync(gi)) writeFileSync(gi, "*\n", "utf8"); } catch {}
     }
-    const db = new Database(this.dbPath);
-    try {
-      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;`);
-      const jm = String((db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null)?.journal_mode ?? "").toLowerCase();
-      if (jm !== "wal") db.exec("PRAGMA journal_mode = WAL;");
-      const verRow = db.query("PRAGMA user_version").get() as { user_version?: number } | null;
-      const existingVer = Number(verRow?.user_version ?? 0);
-      if (existingVer > CURRENT_SCHEMA_VERSION) {
-        throw new SchemaVersionTooNewError(this.dbPath, existingVer, CURRENT_SCHEMA_VERSION);
+    const maxInitAttempts = busyTimeoutMs > 50 ? 12 : 1;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxInitAttempts; attempt++) {
+      const db = new Database(this.dbPath);
+      try {
+        db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;`);
+        const jm = String((db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null)?.journal_mode ?? "").toLowerCase();
+        if (jm !== "wal") db.exec("PRAGMA journal_mode = WAL;");
+        const verRow = db.query("PRAGMA user_version").get() as { user_version?: number } | null;
+        const existingVer = Number(verRow?.user_version ?? 0);
+        if (existingVer > CURRENT_SCHEMA_VERSION) {
+          throw new SchemaVersionTooNewError(this.dbPath, existingVer, CURRENT_SCHEMA_VERSION);
+        }
+        if (existingVer < CURRENT_SCHEMA_VERSION || needsSchemaMigration(db)) {
+          db.transaction(() => {
+            const curVer = Number((db.query("PRAGMA user_version").get() as { user_version?: number } | null)?.user_version ?? 0);
+            if (curVer >= CURRENT_SCHEMA_VERSION && !needsSchemaMigration(db)) return;
+            db.exec(`${SCHEMA_TABLES}\n${BOARD_SCHEMA_TABLE}\n${MANDATE_REVISION_SCHEMA_TABLES}\n${OUTBOX_SCHEMA_TABLE}`);
+            migrateColumnsTx(db, [...MIGRATIONS, ...GRAPH_COLUMN_MIGRATIONS]);
+            db.exec(`${SCHEMA_INDEXES}\n${BOARD_SCHEMA_INDEX}\n${MANDATE_REVISION_SCHEMA_INDEXES}\n${OUTBOX_SCHEMA_INDEXES}`);
+            if (curVer < 30) backfillLegacyOutboxTx(db, nowIso());
+            db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+          }).immediate();
+        }
+        if (busyTimeoutMs !== 5000) db.exec("PRAGMA busy_timeout = 5000;");
+        this.db = db;
+        return db;
+      } catch (err) {
+        try { db.close(); } catch {}
+        lastErr = err;
+        if (attempt < maxInitAttempts && isSqliteBusyError(err)) {
+          sleepSyncMs(15 + Math.floor(Math.random() * 45));
+          continue;
+        }
+        throw err;
       }
-      if (existingVer < CURRENT_SCHEMA_VERSION || needsSchemaMigration(db)) {
-        db.transaction(() => {
-          db.exec(`${SCHEMA_TABLES}\n${BOARD_SCHEMA_TABLE}\n${MANDATE_REVISION_SCHEMA_TABLES}\n${OUTBOX_SCHEMA_TABLE}`);
-          migrateColumnsTx(db, [...MIGRATIONS, ...GRAPH_COLUMN_MIGRATIONS]);
-          db.exec(`${SCHEMA_INDEXES}\n${BOARD_SCHEMA_INDEX}\n${MANDATE_REVISION_SCHEMA_INDEXES}\n${OUTBOX_SCHEMA_INDEXES}`);
-          if (existingVer < 30) backfillLegacyOutboxTx(db, nowIso());
-          db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
-        }).immediate();
-      }
-      if (busyTimeoutMs !== 5000) db.exec("PRAGMA busy_timeout = 5000;");
-      this.db = db;
-      return db;
-    } catch (err) {
-      try { db.close(); } catch {}
-      throw err;
     }
+    throw lastErr;
   }
 
   private readConn(): Database | null {
