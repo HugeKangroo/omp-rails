@@ -49,8 +49,23 @@ function addObservedUsage(state: FlowMachineState, usage?: import("../core/types
   };
 }
 
+function addKeyedObservedUsage(
+  state: FlowMachineState,
+  key: string | undefined,
+  usage?: import("../core/types.ts").UsageSummary | null,
+): void {
+  if (!usage) return;
+  if (key) {
+    const seen = state.countedUsageKeys ?? [];
+    if (seen.includes(key)) return;
+    state.countedUsageKeys = [...seen, key];
+  }
+  addObservedUsage(state, usage);
+}
+
 function addEnvelopeUsage(state: FlowMachineState, handoff?: HandoffEnvelope | null): void {
-  addObservedUsage(state, handoff?.observedUsage);
+  if (!handoff?.observedUsage) return;
+  addKeyedObservedUsage(state, `env:${handoff.id}`, handoff.observedUsage);
 }
 
 export function createInitialFlowState(input: {
@@ -248,9 +263,13 @@ export function transitionFlow(
     }
     case "FLOW_HOLD_PENDING_INPUT": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
+      addEnvelopeUsage(next, event.handoff);
+      addEnvelopeUsage(next, event.extraHandoff);
+      addKeyedObservedUsage(next, event.additionalUsageKey, event.additionalUsage);
       const rt = next.nodes[event.nodeId]!;
       rt.lastHandoff = event.handoff;
       rt.lastHandoffId = event.handoff.id;
+      if (event.critiquedHandoffId) rt.critiquedHandoffId = event.critiquedHandoffId;
       rt.status = "ready";
       rt.activeStageId = null;
       for (const id of next.nodeOrder) {
@@ -304,6 +323,8 @@ export function transitionFlow(
     case "NODE_SUCCEEDED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
       addEnvelopeUsage(next, event.handoff);
+      addEnvelopeUsage(next, event.extraHandoff);
+      addKeyedObservedUsage(next, event.additionalUsageKey, event.additionalUsage);
       const rt = next.nodes[event.nodeId]!;
       rt.status = "succeeded"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.lastError = null; rt.lastRepairFeedback = null; rt.questionsForUser = []; rt.escalatedModel = null;
@@ -326,6 +347,8 @@ export function transitionFlow(
     case "NODE_NEEDS_INPUT": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
       addEnvelopeUsage(next, event.handoff);
+      addEnvelopeUsage(next, event.extraHandoff);
+      addKeyedObservedUsage(next, event.additionalUsageKey, event.additionalUsage);
       const rt = next.nodes[event.nodeId]!;
       rt.status = "waiting_input"; rt.activeStageId = null; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.questionsForUser = [...event.questions];
@@ -341,6 +364,8 @@ export function transitionFlow(
     case "NODE_REJECTED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
       addEnvelopeUsage(next, event.handoff);
+      addEnvelopeUsage(next, event.extraHandoff);
+      addKeyedObservedUsage(next, event.additionalUsageKey, event.additionalUsage);
       if (event.syncedGoal) next.spec = { ...next.spec, goal: event.syncedGoal };
       const rt = next.nodes[event.nodeId]!;
       rt.lastHandoff = event.handoff;
@@ -353,6 +378,8 @@ export function transitionFlow(
     case "NODE_BLOCKED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return { state: next, commands };
       addEnvelopeUsage(next, event.handoff);
+      addEnvelopeUsage(next, event.extraHandoff);
+      addKeyedObservedUsage(next, event.additionalUsageKey, event.additionalUsage);
       if (event.syncedGoal) next.spec = { ...next.spec, goal: event.syncedGoal };
       const rt = next.nodes[event.nodeId]!;
       rt.status = "blocked"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = event.reason;

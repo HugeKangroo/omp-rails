@@ -13,11 +13,10 @@ import {
 } from "./board.ts";
 import {
   applyLivePatchOnState, computeConcurrentPeerWritableGlobs, computeDownstreamObligations, finalizeSandboxLanding,
-  resolveUpstreamHandoff, resolveUpstreamHandoffs, runDeterministicGate, snapshotReferencedRoles,
+  resolveUpstreamHandoff, resolveUpstreamHandoffs, runDeterministicGate, settleReadyRoleHandoff, snapshotReferencedRoles,
   type LivePatchHandler, type LivePatchResult, type WorktreeManagerLike,
 } from "./executor-gate.ts";
-import { buildWorkPackageFreshnessNotice, createWorkPackageCoordinator, findWorkPackageForNode, resolveFlowDeliveryEnvelope } from "./work-packages.ts";
-import { maybeRunSoloBlindCritique } from "./blind-critique.ts";
+import { buildWorkPackageFreshnessNotice, createWorkPackageCoordinator, findWorkPackageForNode, resolveFlowDeliveryEnvelope, resolveFlowDeliveryNodeId } from "./work-packages.ts";
 import { recordFlowEventToDecisionTrail, recordFlowSettledToDecisionTrail } from "./decision-trail.ts";
 import { createInitialFlowState, isFlowTerminal, transitionFlow } from "./machine.ts";
 import { inferNearestWritableAncestor } from "./machine-helpers.ts";
@@ -138,18 +137,25 @@ export async function executeFlowGraph(
     inFlight.set(nodeId, p);
   };
 
+  const settleNodeHandoff = (opts: {
+    cwd: string; nodeSpec: FlowMachineState["spec"]["nodes"][number]; stageId: string; attempt: number;
+    repairRound: number; authorRole: RoleSpec; mandate: Mandate; envelope: HandoffEnvelope; sessionWarm?: boolean;
+    worktreePath?: string; previewUpdated?: { commitRef: string; commitSha: string } | null;
+    skipBlindCritiqueIfAlreadyPassed?: boolean; nodeSignal: AbortSignal; isInternalAbort: () => boolean;
+  }) => settleReadyRoleHandoff({
+    ...opts, projectCwd: input.cwd, store: input.store, flowId: input.flowId, mandateId: input.mandate.id,
+    state, roles: input.roles, roleOf, runner: input.runner, observer: input.observer, supervisor: input.supervisor,
+    worktreeManager: input.worktreeManager, enabledPacks: input.enabledPacks,
+    isCancelled: () => Boolean(input.signal?.aborted || input.observer?.isCancelled?.()),
+    syncLiveReuseAttestations, onMandateSynced: (g) => input.observer?.onMandateSynced?.(g), pushEvent,
+  });
+
   const executeRoleDispatch = async (cmd: Extract<FlowCommand, { type: "DISPATCH_ROLE_NODE" }>, nodeSignal: AbortSignal, isInternalAbort: () => boolean, preemptDepth = 0): Promise<void> => {
     const spec = state.spec.nodes.find((n) => n.id === cmd.nodeId);
     if (!spec || !spec.role) { pushEvent({ type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, stageId: cmd.stageId, error: `Missing role spec for node "${cmd.nodeId}".`, retryable: false }); return; }
     const baseRole = roleOf(spec.role);
     if (!baseRole) {
-      pushEvent({
-        type: "NODE_HOST_ERROR",
-        nodeId: cmd.nodeId,
-        stageId: cmd.stageId,
-        error: `Role "${spec.role}" could not be resolved from frozen snapshots.`,
-        retryable: false,
-      });
+      pushEvent({ type: "NODE_HOST_ERROR", nodeId: cmd.nodeId, stageId: cmd.stageId, error: `Role "${spec.role}" could not be resolved from frozen snapshots.`, retryable: false });
       return;
     }
     const effCwd = cmd.worktreePath ?? defaultExecCwd;
@@ -308,39 +314,12 @@ export async function executeFlowGraph(
       });
       return;
     }
-    const wOk = !hasDownstream ? await waitForPendingInputAdjudication(input.store, input.flowId, input.mandate.id, env.mandateRev, nodeSignal) : { settled: true, openInputs: [] };
-    if (isInternalAbort()) return;
-    if (input.signal?.aborted || input.observer?.isCancelled?.()) { pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." }); return; }
-    syncLiveReuseAttestations();
-    const staleEv = buildStaleMandateNodeEvent({
-      state, nodeId: cmd.nodeId, stageId: cmd.stageId, readOnly: isRoleReadOnly(effRole),
-      store: input.store, mandateId: input.mandate.id, env, onSynced: (g) => input.observer?.onMandateSynced?.(g),
+    await settleNodeHandoff({
+      cwd: effCwd, nodeSpec: spec, stageId: cmd.stageId, attempt: cmd.attempt, repairRound: cmd.repairRound,
+      authorRole: effRole, mandate: currentMandate, envelope: env, sessionWarm: res.sessionWarm,
+      worktreePath: cmd.worktreePath, previewUpdated: previewUpdated as { commitRef: string; commitSha: string } | null,
+      nodeSignal, isInternalAbort,
     });
-    if (staleEv) { pushEvent(staleEv); return; }
-    if (!wOk.settled) { holdForPending(wOk.openInputs); return; }
-    const critique = await maybeRunSoloBlindCritique({
-      cwd: effCwd, projectCwd: input.cwd, store: input.store, state, nodeSpec: spec, stageId: cmd.stageId,
-      attempt: cmd.attempt, repairRound: cmd.repairRound, authorRole: effRole, mandate: currentMandate,
-      envelope: env, roles: input.roles, roleOf, runner: input.runner, observer: input.observer,
-      supervisor: input.supervisor, signal: nodeSignal, enabledPacks: input.enabledPacks,
-    });
-    if (isInternalAbort()) return;
-    if (critique.action === "reject" && critique.criticEnvelope) {
-      pushEvent({
-        type: "NODE_REJECTED", nodeId: cmd.nodeId, stageId: cmd.stageId, handoff: critique.criticEnvelope,
-        targetNodeId: cmd.nodeId, feedback: critique.feedback ?? critique.criticEnvelope.summary, preserveWarmSession: Boolean(res.sessionWarm),
-      });
-      return;
-    }
-    let commitRef: string | null = (previewUpdated as { commitRef: string; commitSha: string } | null)?.commitRef ?? null;
-    const commitSha: string | null = (previewUpdated as { commitRef: string; commitSha: string } | null)?.commitSha ?? null;
-    if (cmd.worktreePath && input.worktreeManager) {
-      commitRef = await input.worktreeManager.commitNodeWorktree({
-        worktreePath: cmd.worktreePath, flowId: input.flowId, nodeId: cmd.nodeId, summary: env.summary,
-      });
-      if (isInternalAbort()) return;
-    }
-    pushEvent({ type: "NODE_SUCCEEDED", nodeId: cmd.nodeId, stageId: cmd.stageId, handoff: env, sessionWarm: res.sessionWarm, commitRef, commitSha });
   };
 
   const runRoleDispatch = (cmd: Extract<FlowCommand, { type: "DISPATCH_ROLE_NODE" }>): void => {
@@ -514,19 +493,37 @@ export async function executeFlowGraph(
       if (loopEnded || isFlowTerminal(state.status)) return Promise.resolve({ patched: false, error: `Flow "${input.flowId}" is no longer active and could not be patched.` });
       return new Promise<LivePatchResult>((resolve) => { pendingPatches.push({ patch, patchRoles, resolve }); if (wakeResolve) { const r = wakeResolve; wakeResolve = null; r(); } });
     });
+    let resumeHeldSameRevId: string | null = null;
     if (state.pendingInputHeld) {
       const liveM = resolveLiveMandate(), openP = !input.store.isClosed() ? input.store.listOpenPendingFlowInputs(input.flowId) : [];
-      const heldNode = state.nodeOrder.map((id) => state.nodes[id]!).find((n) => n.status === "ready" && n.lastHandoff);
+      const heldId = state.nodeOrder.find((id) => state.nodes[id]?.status === "ready" && state.nodes[id]?.lastHandoff);
+      const heldNode = heldId ? state.nodes[heldId] : undefined;
       state.pendingInputHeld = false; state.reason = undefined;
-      if (openP.length === 0 && heldNode?.lastHandoff && heldNode.lastHandoff.mandateRev >= liveM.rev) {
-        heldNode.status = "succeeded"; state.status = "completed"; state.endedAt = nowIso();
-        state = finalizeMandateOrBlockState(state, input.store, input.mandate.id, heldNode.lastHandoff);
-        input.onStateChange?.(state);
-        return { status: state.status === "completed" ? "completed" : "blocked", cwd: input.cwd, steps, finalEnvelope: heldNode.lastHandoff, ...(state.reason ? { reason: state.reason } : {}), finalState: state };
+      if (openP.length === 0 && heldId && heldNode?.lastHandoff && heldNode.lastHandoff.mandateRev >= liveM.rev) {
+        resumeHeldSameRevId = heldId;
+      } else if (heldNode) {
+        heldNode.lastRepairFeedback = "Mandate revised while held; supersede prior draft and execute strictly against latest revision.";
       }
-      if (heldNode) heldNode.lastRepairFeedback = "Mandate revised while held; supersede prior draft and execute strictly against latest revision.";
     }
-    pushEvent(state.status === "draft" ? { type: "FLOW_START" } : { type: "FLOW_RESUME", ...(input.resumeReplyText ? { replyText: input.resumeReplyText } : {}), ...(input.resumeTargetNodeId ? { targetNodeId: input.resumeTargetNodeId } : {}) });
+    if (resumeHeldSameRevId) {
+      const heldRt = state.nodes[resumeHeldSameRevId]!, heldSpec = state.spec.nodes.find((n) => n.id === resumeHeldSameRevId)!;
+      const heldBaseRole = heldSpec.role ? roleOf(heldSpec.role) : undefined, heldEnv = heldRt.lastHandoff!;
+      const heldStageId = `s${++state.nextStageSeq}-${resumeHeldSameRevId}`;
+      state.status = "running"; state.endedAt = null; heldRt.status = "running"; heldRt.activeStageId = heldStageId;
+      input.onStateChange?.(state);
+      if (heldBaseRole) {
+        const narrowedHeld = resolveNodeEffectiveRole(heldBaseRole, heldSpec);
+        launchAsync(resumeHeldSameRevId, (nodeSignal, isInternalAbort) => settleNodeHandoff({
+          cwd: heldRt.worktreePath ?? defaultExecCwd, nodeSpec: heldSpec, stageId: heldStageId,
+          attempt: Math.max(1, heldRt.attempt), repairRound: heldRt.repairRound,
+          authorRole: narrowedHeld.ok ? narrowedHeld.role : heldBaseRole, mandate: resolveLiveMandate(),
+          envelope: heldEnv, sessionWarm: heldRt.sessionResidency === "warm",
+          worktreePath: heldRt.worktreePath ?? undefined, skipBlindCritiqueIfAlreadyPassed: true, nodeSignal, isInternalAbort,
+        }), heldStageId);
+      } else { pushEvent({ type: "NODE_SUCCEEDED", nodeId: resumeHeldSameRevId, stageId: heldStageId, handoff: heldEnv }); }
+    } else {
+      pushEvent(state.status === "draft" ? { type: "FLOW_START" } : { type: "FLOW_RESUME", ...(input.resumeReplyText ? { replyText: input.resumeReplyText } : {}), ...(input.resumeTargetNodeId ? { targetNodeId: input.resumeTargetNodeId } : {}) });
+    }
 
     while (true) {
       while (queue.length > 0 || pendingPatches.length > 0) {
@@ -575,6 +572,15 @@ export async function executeFlowGraph(
     ? await input.worktreeManager.withCommitWorktree({ cwd: input.cwd, flowId: input.flowId, nodeId: "final-check", commitRef: previewCommit }, async ({ worktreePath }) => finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope, worktreePath))
     : finalizeMandateOrBlockState(state, input.store, input.mandate.id, finalEnvelope, defaultExecCwd);
   if (finalized !== state) { state = finalized; input.onStateChange?.(state); }
+  if (state.status === "completed" && !input.store.isClosed()) {
+    const lateOpen = input.store.listOpenPendingFlowInputs(input.flowId);
+    if (lateOpen.length > 0) {
+      const dId = state.deliveryNodeId ?? resolveFlowDeliveryNodeId(state), dRt = dId ? state.nodes[dId] : undefined;
+      if (dRt) { dRt.status = "ready"; if (finalEnvelope) dRt.critiquedHandoffId = finalEnvelope.id; }
+      state = { ...state, status: "interrupted", pendingInputHeld: true, reason: formatPendingHoldReason(lateOpen), endedAt: nowIso() };
+      input.onStateChange?.(state);
+    }
+  }
   if (flowSandbox && input.worktreeManager) {
     state = await finalizeSandboxLanding({
       cwd: input.cwd, flowId: input.flowId, sandboxCwd: flowSandbox.sandboxCwd,

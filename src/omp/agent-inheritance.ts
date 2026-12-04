@@ -4,6 +4,7 @@ import type { EnhanceSettings, RoleSpec, SoloExtensionInheritMode } from "../cor
 export const CHILD_SESSION_REENTRY_ENV = "OMP_ENHANCE_IN_CHILD_SESSION";
 
 let activeChildCreateCount = 0;
+let savedOuterReentryEnv: string | undefined;
 
 export interface AgentInheritanceProfile {
   mode: "foreground" | "stage" | "supervisor";
@@ -32,7 +33,7 @@ export function isRecursiveExtensionReentry(rawPi: any): boolean {
 }
 
 export async function withChildSessionReentryGuard<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  const prev = process.env[CHILD_SESSION_REENTRY_ENV];
+  if (activeChildCreateCount === 0) savedOuterReentryEnv = process.env[CHILD_SESSION_REENTRY_ENV];
   activeChildCreateCount += 1;
   process.env[CHILD_SESSION_REENTRY_ENV] = "1";
   let released = false;
@@ -41,8 +42,9 @@ export async function withChildSessionReentryGuard<T>(fn: () => Promise<T>, sign
     released = true;
     activeChildCreateCount = Math.max(0, activeChildCreateCount - 1);
     if (activeChildCreateCount === 0) {
-      if (prev === undefined) delete process.env[CHILD_SESSION_REENTRY_ENV];
-      else process.env[CHILD_SESSION_REENTRY_ENV] = prev;
+      if (savedOuterReentryEnv === undefined) delete process.env[CHILD_SESSION_REENTRY_ENV];
+      else process.env[CHILD_SESSION_REENTRY_ENV] = savedOuterReentryEnv;
+      savedOuterReentryEnv = undefined;
     }
   };
   signal?.addEventListener("abort", release, { once: true });

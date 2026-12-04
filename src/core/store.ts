@@ -69,7 +69,7 @@ export class EnhanceStore {
     this.roDb = null; this.db = null;
   }
 
-  private writeConn(create: boolean): Database | null {
+  private writeConn(create: boolean, busyTimeoutMs = 5000): Database | null {
     if (this.closed) { if (!create) return null; throw new Error("EnhanceStore is closed."); }
     if (this.db) return this.db;
     if (!create && !existsSync(this.dbPath)) return null;
@@ -82,21 +82,24 @@ export class EnhanceStore {
     }
     const db = new Database(this.dbPath);
     try {
-      db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
+      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;`);
+      const jm = String((db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null)?.journal_mode ?? "").toLowerCase();
+      if (jm !== "wal") db.exec("PRAGMA journal_mode = WAL;");
       const verRow = db.query("PRAGMA user_version").get() as { user_version?: number } | null;
       const existingVer = Number(verRow?.user_version ?? 0);
       if (existingVer > CURRENT_SCHEMA_VERSION) {
         throw new SchemaVersionTooNewError(this.dbPath, existingVer, CURRENT_SCHEMA_VERSION);
       }
-      db.transaction(() => {
-        if (existingVer < CURRENT_SCHEMA_VERSION || needsSchemaMigration(db)) {
+      if (existingVer < CURRENT_SCHEMA_VERSION || needsSchemaMigration(db)) {
+        db.transaction(() => {
           db.exec(`${SCHEMA_TABLES}\n${BOARD_SCHEMA_TABLE}\n${MANDATE_REVISION_SCHEMA_TABLES}\n${OUTBOX_SCHEMA_TABLE}`);
           migrateColumnsTx(db, [...MIGRATIONS, ...GRAPH_COLUMN_MIGRATIONS]);
           db.exec(`${SCHEMA_INDEXES}\n${BOARD_SCHEMA_INDEX}\n${MANDATE_REVISION_SCHEMA_INDEXES}\n${OUTBOX_SCHEMA_INDEXES}`);
           if (existingVer < 30) backfillLegacyOutboxTx(db, nowIso());
           db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
-        }
-      }).immediate();
+        }).immediate();
+      }
+      if (busyTimeoutMs !== 5000) db.exec("PRAGMA busy_timeout = 5000;");
       this.db = db;
       return db;
     } catch (err) {
@@ -431,7 +434,12 @@ export class EnhanceStore {
     const db = !this.closed ? this.writeConn(false) : null;
     if (db) db.transaction(() => confirmOutboxDeliveredTx(db, { items: [{ flowId, settlementKey, recipientSessionId }], ts: nowIso(), ...(waitingGuard ? { waitingGuard } : {}) })).immediate();
   }
-  claimUndeliveredOutbox(sessionId: string | null | undefined, claimerId: string, startToken?: string | null): OutboxRecord[] {
+  claimUndeliveredOutbox(
+    sessionId: string | null | undefined,
+    claimerId: string,
+    startToken?: string | null,
+    opts?: { nonBlocking?: boolean },
+  ): OutboxRecord[] {
     if (this.closed) return [];
     const ro = this.readConn();
     if (!ro) return [];
@@ -445,9 +453,17 @@ export class EnhanceStore {
     } else {
       return [];
     }
-    const db = this.writeConn(false);
+    const db = this.writeConn(false, opts?.nonBlocking ? 25 : 5000);
     if (!db) return [];
     const tok = startToken !== undefined ? startToken : captureProcessStartToken(process.pid);
+    if (opts?.nonBlocking) {
+      db.exec("PRAGMA busy_timeout = 25");
+      try {
+        return db.transaction(() => claimUndeliveredOutboxTx(db, { sessionId, claimerId, pid: process.pid, startToken: tok, ts: nowIso() })).immediate();
+      } finally {
+        try { db.exec("PRAGMA busy_timeout = 5000"); } catch {}
+      }
+    }
     return db.transaction(() => claimUndeliveredOutboxTx(db, { sessionId, claimerId, pid: process.pid, startToken: tok, ts: nowIso() })).immediate();
   }
   confirmOutboxDelivered(claimerId: string, items: ReadonlyArray<{ flowId: string; settlementKey: string; recipientSessionId?: string | null }>, waitingGuard?: WaitingGuardPatch): number {

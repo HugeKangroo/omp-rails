@@ -144,13 +144,15 @@ export function decodeTerminalInput(data: string): DecodedTerminalInput | null {
   }
 
   if (data === "\x1b" || data === "\x1b\x1b") return makeKeyEvent(data, "escape", 0);
-  if (data === "\x03") return makeKeyEvent(data, "c", 4);
-  if (data === "\x18") return makeKeyEvent(data, "x", 4);
   if (data === "\r" || data === "\n") return makeKeyEvent(data, "enter", 0);
   if (data === "\t") return makeKeyEvent(data, "tab", 0);
   if (data === "\x1b[Z") return makeKeyEvent(data, "tab", 1);
   if (data === " ") return makeKeyEvent(data, "space", 0, 1, " ");
   if (data === "\x7f" || data === "\b") return makeKeyEvent(data, "backspace", 0);
+  if (data.length === 1) {
+    const cc = data.charCodeAt(0);
+    if (cc >= 1 && cc <= 26) return makeKeyEvent(data, String.fromCharCode(cc + 96), 4);
+  }
   if (data === "\x1bOA") return makeKeyEvent(data, "up", 0);
   if (data === "\x1bOB") return makeKeyEvent(data, "down", 0);
   if (data === "\x1bOC") return makeKeyEvent(data, "right", 0);

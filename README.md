@@ -99,7 +99,7 @@ omp
 ## 三句话看懂工作方式
 
 1. **默认 100% 标准 OMP（零侵入）**：装好插件直接打开 `omp`，界面、状态栏、工具与原版完全一致——默认不挂角色、不塞提示词、不改动原生命令，也不干扰 `@file` 补全。
-2. **模型无关的单兵边界 Harness × 按需局部 Swarm × 军队统一引擎**：把 LLM 视为可替换内核（Flash ↔ `@slow`），不强加刚性瀑布步骤——所有**单兵**同源继承基础 OMP Agent，默认受「入口沙箱/Worktree + 按需 `enhance_spawn_subagents` 局部 Swarm（同型分身、最大扇出 3、深度 1）+ 出口机械证据门与风险自适应干净上下文盲审（`soloBlindCritiqueMode: auto`）+ 静默熔断」四件套守护；**军队**则是多单兵在同一 Swarm/Flow 图引擎上的编排（外层已有独立验收时自动去重单兵盲审）。
+2. **模型无关的单兵边界 Harness × 按需局部 Swarm × 军队统一引擎**：把 LLM 视为可替换内核（Flash ↔ `@slow`），不强加刚性瀑布步骤——所有**单兵（受控 Flow 阶段中的专员，区别于未开启 `/coord` 的原生前景聊天）**同源继承基础 OMP Agent，默认受「入口沙箱/Worktree + 按需 `enhance_spawn_subagents` 局部 Swarm（同型分身、最大扇出 3、深度 1）+ 出口机械证据门与风险自适应干净上下文盲审（`soloBlindCritiqueMode: auto`）+ 静默熔断」四件套守护；**军队**则是多单兵在同一 Swarm/Flow 图引擎上的编排（外层已有独立验收时自动去重单兵盲审）。
 3. **严格单入口向上汇报与双级请示门禁**：`子兵 → 单兵 → 主 Agent → 你`；`/coord` 开启时由主 Agent 统一汇报并抑制聊天流旁路卡片；`needs_input` 区分 `escalationTarget: "user"`（默认 L3 人类主权拍板）与 `"coordinator"`（主 Agent 可在 `flow-event` 唤醒时直答，原生 Advisor 仍硬拦截）。
 
 ---
@@ -129,7 +129,7 @@ omp
 | --- | --- |
 | `/coord` | 开启/关闭总秘书：`/coord` 开启；`/coord off` 退回原版 OMP；`/coord status` 查跨项目概览；`/coord trust <目录>`（或 `untrust`）管理项目级配置信任 |
 | `/role` | 专员配置工作台：`/role` 打开面板（`↑↓/jk` 选择、`Enter` 编辑模型/工具草稿、`d` 删除、`?` 帮助、`Esc` 逐级安全退出）；`/role list`、`/role show <id>` 文本查看 |
-| `/flow` | 跨项目只读监控窗（任务→专员树）：`↑↓/jk` 浏览、`Enter` 查完整详情、`d`/`3` 查技术与轨迹、`Tab` 切当前/所有项目、`/` 搜索、`Ctrl+X`（二次确认默认放弃，`y` 确认）安全中止、`?` 帮助、`Esc/q` 关闭且不中断后台任务；`/flow status` 文本进度；`/flow cancel [flowId]` 精准中止 |
+| `/flow` | 跨项目监控窗（浏览默认只读，仅显式 `Ctrl+X` + `y` 可中止本窗任务；任务→专员树）：`↑↓/jk` 浏览、`Enter` 查完整详情、`d`/`3` 查技术与轨迹、`Tab` 切当前/所有项目、`/` 搜索、`Ctrl+X`（二次确认默认放弃，`y` 确认）安全中止、`?` 帮助、`Esc/q` 关闭且不中断后台任务；`/flow status` 文本进度；`/flow cancel [flowId]` 精准中止 |
 
 ---
 

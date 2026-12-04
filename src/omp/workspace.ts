@@ -109,7 +109,8 @@ const bindCtxToCwd = (ctx: any, cwd: string): any =>
 export class SessionBaselineManager {
   private baseModel: unknown = undefined; private baseThinking: string | undefined = undefined; private baseActiveTools: string[] | undefined = undefined;
   private modelOverridden = false; private overriddenModel: unknown = undefined;
-  private thinkingOverridden = false; private overriddenThinking: string | undefined = undefined; private toolsOverridden = false;
+  private thinkingOverridden = false; private overriddenThinking: string | undefined = undefined;
+  private toolsOverridden = false; private activeToolsReliable = false;
 
   reconcileManualChanges(pi: any, ctx: any): void {
     const curModel = ctx?.model;
@@ -146,7 +147,18 @@ export class SessionBaselineManager {
       this.toolsOverridden = true;
     }
     const allTools = pi?.getAllTools?.() ?? [];
-    await pi.setActiveTools?.(resolveRoleActiveTools(role, allTools, "foreground"));
+    const desired = resolveRoleActiveTools(role, allTools, "foreground");
+    await pi.setActiveTools?.(desired);
+    if (typeof pi?.getActiveTools === "function") {
+      const after = pi.getActiveTools();
+      this.activeToolsReliable = Array.isArray(after) && after.length > 0 && desired.every((t) => after.includes(t));
+    }
+  }
+
+  getLiveActiveToolsIfReliable(pi: any): string[] | null {
+    if (!this.activeToolsReliable || typeof pi?.getActiveTools !== "function") return null;
+    const live = pi.getActiveTools();
+    return Array.isArray(live) ? live.filter((t: unknown): t is string => typeof t === "string") : null;
   }
 
   async applyRoleOverrides(_sessionId: string, role: RoleSpec | null, pi: any, ctx: any, settings?: EnhanceSettings): Promise<void> {
@@ -180,7 +192,7 @@ export class SessionBaselineManager {
   clear(): void {
     this.baseModel = undefined; this.baseThinking = undefined; this.baseActiveTools = undefined;
     this.modelOverridden = false; this.overriddenModel = undefined;
-    this.thinkingOverridden = false; this.overriddenThinking = undefined; this.toolsOverridden = false;
+    this.thinkingOverridden = false; this.overriddenThinking = undefined; this.toolsOverridden = false; this.activeToolsReliable = false;
   }
 }
 

@@ -141,6 +141,20 @@ export const hashFileExactSync = (fullPath: string): SnapshotEntry | null => has
  * Fast O(delta) dirty-path discovery in Git workspaces via `git status --porcelain=v1 -z -uall`.
  * Returns `null` when `cwd` is not a Git repository or `git` is unavailable.
  */
+export function getGitHeadShaSync(cwd: string): string | null {
+  if (!existsSync(path.join(cwd, ".git"))) return null;
+  try {
+    const res = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 2_000,
+    });
+    return res.status === 0 && typeof res.stdout === "string" ? res.stdout.trim() || null : null;
+  } catch {
+    return null;
+  }
+}
+
 export function listGitDirtyPathsSync(cwd: string): string[] | null {
   if (!existsSync(path.join(cwd, ".git"))) return null;
   try {

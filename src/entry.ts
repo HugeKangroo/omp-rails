@@ -63,6 +63,19 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
     }
   });
 
+  for (const hostEv of ["agent_start", "turn_start", "message_end"] as const) {
+    pi.on(hostEv, (event: any, ctx: any) => {
+      try {
+        if (isHostSubagentSession(ctx)) return;
+        const sid = sessionKey(ctx);
+        if (hostEv === "agent_start") hub.setForegroundTurnActive(true);
+        hub.inputSync.observeHostTurnEvent(sid, hostEv, event, ctx);
+      } catch (err) {
+        recordDiagnostic(`entry:${hostEv}`, `Host ${hostEv} origin tracking failed`, { cwd: ctx?.cwd, error: err });
+      }
+    });
+  }
+
   pi.on("before_agent_start", async (event: any, ctx: any) => {
     try {
       const isSub = isHostSubagentSession(ctx);
@@ -102,6 +115,11 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const effectiveModel =
         effectiveRole.model && effectiveRole.model !== "inherit" ? resolveModelSpec(effectiveRole.model, ctx, pi) : ctx?.model;
       const hostTools = pi.getAllTools?.();
+      const liveActiveTools = ws.baselines.getLiveActiveToolsIfReliable(pi);
+      const roleTools = Array.isArray(hostTools) ? resolveRoleActiveTools(effectiveRole, hostTools, "foreground") : undefined;
+      const effectiveAvailTools = roleTools && liveActiveTools
+        ? roleTools.filter((t) => liveActiveTools.includes(t))
+        : roleTools;
       const baseBlock = renderConditioningBlock({
         role: effectiveRole,
         mandate,
@@ -109,7 +127,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
         upstreamHandoff: mandate ? ws.store.getLatestHandoff(mandate.id) : null,
         visionCapable: modelSupportsVision(effectiveModel),
         availableRoles: [...ws.roles.values()],
-        ...(Array.isArray(hostTools) ? { availableTools: resolveRoleActiveTools(effectiveRole, hostTools, "foreground") } : {}),
+        ...(effectiveAvailTools ? { availableTools: effectiveAvailTools } : {}),
         ...(canRoleDispatch(effectiveRole)
           ? {
               enabledPacks: ws.settings.enabledPacks,

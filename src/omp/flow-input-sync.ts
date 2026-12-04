@@ -91,12 +91,14 @@ export class FlowInputSyncCoordinator {
   private readonly lastTurnHumanSeqBySession = new Map<string, number>();
   private readonly lastCompletedUserKeyBySession = new Map<string, string>();
   private readonly nonHumanTurnOriginBySession = new Map<string, "advisor" | "extension">();
+  private readonly turnActiveBySession = new Set<string>();
 
   markBtwTurn(sessionId: string): void { this.btwReadOnlySessions.add(sessionId); }
   isBtwTurn(sessionId: string): boolean { return this.btwReadOnlySessions.has(sessionId); }
   clearBtwTurn(sessionId: string): void { this.btwReadOnlySessions.delete(sessionId); }
 
   markForegroundTurnStart(sessionId: string, opts: { event?: any; ctx?: any; userTurnKey?: string | null }): void {
+    this.turnActiveBySession.add(sessionId);
     const curSeq = this.humanInputSeqBySession.get(sessionId) ?? 0;
     const prevSeq = this.lastTurnHumanSeqBySession.get(sessionId) ?? 0;
     const hasNewInputHook = curSeq > prevSeq;
@@ -112,8 +114,46 @@ export class FlowInputSyncCoordinator {
       this.nonHumanTurnOriginBySession.set(sessionId, "advisor");
     }
   }
-  getNonHumanTurnOrigin(sessionId: string): "advisor" | "extension" | null {
-    return this.nonHumanTurnOriginBySession.get(sessionId) ?? null;
+  observeHostTurnEvent(sessionId: string, eventName: "agent_start" | "turn_start" | "message_end", event: any, ctx?: any): void {
+    if (eventName === "message_end") {
+      const m = event?.message ?? event;
+      const ct = String(m?.customType ?? event?.customType ?? "").toLowerCase();
+      if (ct === "advisor" || ct.startsWith("advisor-") || m?.role === "advisor") {
+        this.nonHumanTurnOriginBySession.set(sessionId, "advisor");
+      } else if (ct === "omp-enhance-flow-event" && this.nonHumanTurnOriginBySession.get(sessionId) !== "advisor") {
+        this.nonHumanTurnOriginBySession.set(sessionId, "extension");
+      }
+      return;
+    }
+    const curSeq = this.humanInputSeqBySession.get(sessionId) ?? 0;
+    const prevSeq = this.lastTurnHumanSeqBySession.get(sessionId) ?? 0;
+    if (curSeq > prevSeq) {
+      this.turnActiveBySession.add(sessionId);
+      this.lastTurnHumanSeqBySession.set(sessionId, curSeq);
+      this.nonHumanTurnOriginBySession.delete(sessionId);
+      return;
+    }
+    const explicit = detectNonHumanTurnOrigin(event, ctx);
+    if (explicit) {
+      this.turnActiveBySession.add(sessionId);
+      this.nonHumanTurnOriginBySession.set(sessionId, explicit);
+      return;
+    }
+    if (!this.turnActiveBySession.has(sessionId) && this.lastCompletedUserKeyBySession.has(sessionId)) {
+      this.turnActiveBySession.add(sessionId);
+      if (!this.nonHumanTurnOriginBySession.has(sessionId)) {
+        this.nonHumanTurnOriginBySession.set(sessionId, "advisor");
+      }
+    }
+  }
+  getNonHumanTurnOrigin(sessionId: string, ctx?: any): "advisor" | "extension" | null {
+    const tracked = this.nonHumanTurnOriginBySession.get(sessionId);
+    if (tracked) return tracked;
+    if (ctx) {
+      const live = detectNonHumanTurnOrigin(undefined, ctx);
+      if (live) return live;
+    }
+    return null;
   }
 
   setCurrentUserTurn(sessionId: string, turnKey: string, userText?: string): void {
@@ -217,6 +257,7 @@ export class FlowInputSyncCoordinator {
 
   onForegroundTurnEnd(sessionId: string, ctx?: any): void {
     this.btwReadOnlySessions.delete(sessionId);
+    this.turnActiveBySession.delete(sessionId);
     const curKey = this.userTurnKeyBySession.get(sessionId);
     if (curKey) this.lastCompletedUserKeyBySession.set(sessionId, curKey);
     this.nonHumanTurnOriginBySession.delete(sessionId);

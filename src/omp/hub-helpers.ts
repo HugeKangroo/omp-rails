@@ -219,8 +219,9 @@ export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyF
 
 export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: boolean, mandateAcceptance?: readonly string[]): HubFlowSummary {
   const waitingNodes = snap.status === "waiting_input" ? collectWaitingNodes(snap) : [];
-  const dedupedQ = dedupeWaitingQuestions(waitingNodes);
-  const allQuestions = dedupedQ.map((g) => (waitingNodes.length > 1 ? `[${g.nodeIds.join(", ")}] ${g.question}` : g.question));
+  const userWaitingNodes = waitingNodes.filter((w) => !(w.escalationTarget === "coordinator" && !w.options?.length));
+  const dedupedQ = dedupeWaitingQuestions(userWaitingNodes);
+  const allQuestions = dedupedQ.map((g) => (userWaitingNodes.length > 1 ? `[${g.nodeIds.join(", ")}] ${g.question}` : g.question));
   const gNodes = snap.graphSnapshot?.nodes;
   const graphProgress = gNodes?.length ? { done: gNodes.filter((n) => n.status === "succeeded" || n.status === "skipped").length, total: gNodes.length } : undefined;
   const reusedSet = snap.reusedHandoffIds?.length ? new Set(snap.reusedHandoffIds) : undefined;
@@ -296,21 +297,36 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
   if (waitingNodes.length > 0) {
     const cands = env?.artifacts.length ? env.artifacts : (!targetWs.store.isClosed() ? targetWs.store.listArtifacts(mandate.id) : []);
     if (cands.length > 0) lines.push(`Candidate artifacts: ${cands.slice(-6).map((a) => `${a.path}@${a.sha256.slice(0, 8)}`).join(", ")}`);
-    const allCoordOnly = waitingNodes.every((w) => w.escalationTarget === "coordinator" && !w.options?.length);
-    const deduped = dedupeWaitingQuestions(waitingNodes);
-    const resumeHint = deduped.length === 1
+    const coordNodes = waitingNodes.filter((w) => w.escalationTarget === "coordinator" && !w.options?.length);
+    const userNodes = waitingNodes.filter((w) => !(w.escalationTarget === "coordinator" && !w.options?.length));
+    const coordDeduped = dedupeWaitingQuestions(coordNodes);
+    const userDeduped = dedupeWaitingQuestions(userNodes);
+    const singleTarget = waitingNodes.length === 1;
+    const resumeHint = singleTarget
       ? `enhance_flow_control(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", message="<answer>")`
       : `enhance_flow_control(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", nodeId="<nodeId>", message="<answer>")`;
-    if (allCoordOnly) {
+    if (coordDeduped.length > 0) {
       lines.push(
         'Questions for coordinator (escalationTarget="coordinator"):',
-        ...deduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}`),
+        ...coordDeduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}`),
+      );
+    }
+    if (userDeduped.length > 0) {
+      lines.push(
+        "Questions for user:",
+        ...userDeduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}${g.options?.length ? ` (options: ${g.options.join(" / ")})` : ""}`),
+      );
+    }
+    if (coordDeduped.length > 0 && userDeduped.length === 0) {
+      lines.push(
         `Action required: These questions target the coordinator (non-sovereign clarification). If you have the authoritative context, answer directly via ${resumeHint}; otherwise ask the user in plain language and wait.`,
+      );
+    } else if (coordDeduped.length > 0 && userDeduped.length > 0) {
+      lines.push(
+        `Action required: Handle coordinator-targeted items via ${resumeHint} (by nodeId) if known; for user-targeted items, ask each distinct question ONCE in plain language and STOP to wait for the user's reply — do NOT guess on the user's behalf.`,
       );
     } else {
       lines.push(
-        "Questions for user:",
-        ...deduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}${g.options?.length ? ` (options: ${g.options.join(" / ")})` : ""}`),
         `Action required: Ask each distinct question ONCE in plain language (merge overlapping questions so the user never answers the same question twice) and STOP to wait for their reply — do NOT guess or answer on the user's behalf. Once the user replies, resume with ${resumeHint}.`,
       );
     }

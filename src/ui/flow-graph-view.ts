@@ -175,7 +175,7 @@ export function friendlyRoleLabel(roleId: string, roleName?: string): string {
 
 export function friendlySpecialistStatus(status: string): { glyph: string; label: string; color: string } {
   if (status === "running") return { glyph: "●", label: "处理中", color: "accent" };
-  if (status === "waiting_input") return { glyph: "?", label: "等你拍板", color: "warning" };
+  if (status === "waiting_input" || status === "needs_input") return { glyph: "?", label: "等你拍板", color: "warning" };
   if (status === "completed" || status === "succeeded") return { glyph: "✓", label: "已交付", color: "success" };
   if (status === "failed" || status === "violation") return { glyph: "✕", label: "出错", color: "error" };
   if (status === "blocked") return { glyph: "!", label: "卡住", color: "warning" };
@@ -229,8 +229,18 @@ function formatSilenceHint(updatedAt?: string | null, status?: string): string {
   return ` · 已静默 ${Math.floor(sec / 60)}分${sec % 60}秒`;
 }
 
+export function isCoordinatorOnlyWaiting(snap: Pick<FlowRoomSnapshot, "status" | "stages" | "graphSnapshot">): boolean {
+  if (snap.status !== "waiting_input") return false;
+  const waitingNodes = (snap.graphSnapshot?.nodes ?? []).filter((n) => n.status === "waiting_input");
+  if (waitingNodes.length > 0) {
+    return waitingNodes.every((n) => n.escalationTarget === "coordinator" && !n.humanOptions?.length);
+  }
+  const waitingStages = snap.stages.filter((s) => (s.status as string) === "waiting_input" || s.status === "needs_input" || s.envelope?.verdict === "needs_input");
+  return waitingStages.length > 0 && waitingStages.every((s) => s.envelope?.escalationTarget === "coordinator");
+}
+
 export function taskPriorityRank(snap: FlowRoomSnapshot, pendingCount: number): number {
-  if (snap.status === "waiting_input") return 0;
+  if (snap.status === "waiting_input") return isCoordinatorOnlyWaiting(snap) ? 2 : 0;
   const rejectedAudit = snap.status === "completed" && snap.stages.at(-1)?.envelope?.verdict === "rejected";
   if (
     rejectedAudit
@@ -270,54 +280,37 @@ export function extractSpecialistEntries(parent: FlowTaskEntry): FlowTaskEntry[]
   const roleTotals = new Map<string, number>();
   for (const st of snap.stages) roleTotals.set(st.roleId, (roleTotals.get(st.roleId) ?? 0) + 1);
   const coveredNodes = new Set<string>();
-  const seenTopRole = new Set<string>();
+  const unmatchedStageRoles = new Set<string>();
 
   for (const st of snap.stages) {
     const matched = matchNodeForStage(st);
     const spawnedBy = matched?.spawnedByNodeId;
-    if (!spawnedBy) seenTopRole.add(st.roleId);
+    if (!matched && !spawnedBy) unmatchedStageRoles.add(st.roleId);
     if (st.stageId) coveredNodes.add(st.stageId);
     if (matched) coveredNodes.add(matched.nodeId);
     const base = friendlyRoleLabel(st.roleId, st.roleName);
     const label = !spawnedBy && (roleTotals.get(st.roleId) ?? 0) > 1 ? `${base}（第${st.round}轮）` : base;
     rawEntries.push({
-      nodeId: matched?.nodeId ?? st.envelope?.nodeId ?? st.stageId,
-      spawnedByNodeId: spawnedBy,
+      nodeId: matched?.nodeId ?? st.envelope?.nodeId ?? st.stageId, spawnedByNodeId: spawnedBy,
       entry: {
-        key: `${parent.key}::stage::${st.stageId}`,
-        kind: "specialist",
-        cwd: parent.cwd,
-        projectLabel: parent.projectLabel,
-        isCurrentProject: parent.isCurrentProject,
-        snap,
-        targetIdx: parent.targetIdx,
-        stage: st,
-        ...(matched ? { node: matched } : {}),
-        specialistLabel: label,
-        parentTaskKey: parent.key,
+        key: `${parent.key}::stage::${st.stageId}`, kind: "specialist", cwd: parent.cwd, projectLabel: parent.projectLabel,
+        isCurrentProject: parent.isCurrentProject, snap, targetIdx: parent.targetIdx, stage: st,
+        ...(matched ? { node: matched } : {}), specialistLabel: label, parentTaskKey: parent.key,
       },
     });
   }
   for (const node of graphNodes) {
     const spawnedBy = node.spawnedByNodeId;
     if (coveredNodes.has(node.nodeId)) continue;
-    if (!spawnedBy && node.role && seenTopRole.has(node.role) && node.status !== "pending") continue;
+    if (!spawnedBy && node.role && unmatchedStageRoles.has(node.role) && node.status !== "pending") continue;
     if (node.kind !== "role" && node.status === "pending") continue;
     const roleId = node.role ?? node.nodeId;
     rawEntries.push({
-      nodeId: node.nodeId,
-      spawnedByNodeId: spawnedBy,
+      nodeId: node.nodeId, spawnedByNodeId: spawnedBy,
       entry: {
-        key: `${parent.key}::node::${node.nodeId}`,
-        kind: "specialist",
-        cwd: parent.cwd,
-        projectLabel: parent.projectLabel,
-        isCurrentProject: parent.isCurrentProject,
-        snap,
-        targetIdx: parent.targetIdx,
-        node,
-        specialistLabel: friendlyRoleLabel(roleId),
-        parentTaskKey: parent.key,
+        key: `${parent.key}::node::${node.nodeId}`, kind: "specialist", cwd: parent.cwd, projectLabel: parent.projectLabel,
+        isCurrentProject: parent.isCurrentProject, snap, targetIdx: parent.targetIdx, node,
+        specialistLabel: friendlyRoleLabel(roleId), parentTaskKey: parent.key,
       },
     });
   }
@@ -328,28 +321,26 @@ export function extractSpecialistEntries(parent: FlowTaskEntry): FlowTaskEntry[]
     if (!r.spawnedByNodeId) continue;
     subByParent.set(r.spawnedByNodeId, [...(subByParent.get(r.spawnedByNodeId) ?? []), r]);
   }
+  const lastTopIdxByNodeId = new Map<string, number>();
+  topItems.forEach((top, i) => { if (top.nodeId) lastTopIdxByNodeId.set(top.nodeId, i); });
   const attachedParents = new Set<string>();
   const children: FlowTaskEntry[] = [];
   topItems.forEach((top, i) => {
     const hasMoreTop = i < topItems.length - 1;
-    top.entry.depth = 0;
-    top.entry.isLastChild = !hasMoreTop;
+    top.entry.depth = 0; top.entry.isLastChild = !hasMoreTop;
     children.push(top.entry);
-    const subs = top.nodeId ? (subByParent.get(top.nodeId) ?? []) : [];
-    if (top.nodeId && subs.length > 0) attachedParents.add(top.nodeId);
+    const shouldAttachSubs = Boolean(top.nodeId && lastTopIdxByNodeId.get(top.nodeId) === i);
+    const subs = shouldAttachSubs ? (subByParent.get(top.nodeId!) ?? []) : [];
+    if (shouldAttachSubs && subs.length > 0) attachedParents.add(top.nodeId!);
     subs.forEach((sub, j) => {
-      sub.entry.depth = 1;
-      sub.entry.isLastChild = j === subs.length - 1;
-      sub.entry.parentHasMoreSiblings = hasMoreTop;
+      sub.entry.depth = 1; sub.entry.isLastChild = j === subs.length - 1; sub.entry.parentHasMoreSiblings = hasMoreTop;
       children.push(sub.entry);
     });
   });
   for (const [parentId, subs] of subByParent.entries()) {
     if (attachedParents.has(parentId)) continue;
     subs.forEach((sub, j) => {
-      sub.entry.depth = 1;
-      sub.entry.isLastChild = j === subs.length - 1;
-      sub.entry.parentHasMoreSiblings = false;
+      sub.entry.depth = 1; sub.entry.isLastChild = j === subs.length - 1; sub.entry.parentHasMoreSiblings = false;
       children.push(sub.entry);
     });
   }
@@ -357,7 +348,7 @@ export function extractSpecialistEntries(parent: FlowTaskEntry): FlowTaskEntry[]
 }
 
 export function describeFlowStatusAndAction(input: {
-  status: string; resumable?: boolean; rejectedAudit?: boolean;
+  status: string; resumable?: boolean; rejectedAudit?: boolean; coordinatorOnlyWaiting?: boolean;
   pendingVerification?: readonly string[]; questionsForUser?: readonly string[]; remoteOwnerPid?: number | null;
 }): FlowStatusDescriptor {
   const s = input.status, pending = input.pendingVerification ?? [], qs = input.questionsForUser ?? [];
@@ -376,6 +367,9 @@ export function describeFlowStatusAndAction(input: {
     };
   }
   if (s === "waiting_input") {
+    if (input.coordinatorOnlyWaiting) {
+      return { text: "? 待主控确认", short: "主控确认", color: "accent", nextAction: `等待总秘书确认: ${qs[0] ?? "无需你操作，总秘书处理中"}` };
+    }
     return { text: "? 待你确认", short: "待确认", color: "warning", nextAction: `待你答复: ${qs[0] ?? "请在 /coord 中回复确认"}` };
   }
   if (s === "interrupted") {
@@ -396,11 +390,12 @@ export function describeFlowStatusAndAction(input: {
 }
 
 export const compactTaskStatus = (
-  snap: Pick<FlowRoomSnapshot, "status" | "stages" | "remoteOwnerPid">,
+  snap: Pick<FlowRoomSnapshot, "status" | "stages" | "remoteOwnerPid" | "graphSnapshot">,
   pendingCount: number,
 ): { text: string; short: string; color: string } => {
   const d = describeFlowStatusAndAction({
     status: snap.status,
+    coordinatorOnlyWaiting: isCoordinatorOnlyWaiting(snap),
     rejectedAudit: snap.status === "completed" && snap.stages.at(-1)?.envelope?.verdict === "rejected",
     pendingVerification: pendingCount > 0 ? ["pending"] : [],
     remoteOwnerPid: snap.remoteOwnerPid,
@@ -418,7 +413,10 @@ export function renderTaskRowLine(
     const status = item.stage
       ? (item.stage.status === "ready" ? "succeeded" : item.stage.status)
       : (item.node?.status ?? "pending");
-    const st = friendlySpecialistStatus(status);
+    const isCoordNode = (item.node?.escalationTarget ?? item.stage?.envelope?.escalationTarget) === "coordinator" && !item.node?.humanOptions?.length;
+    const st = (status === "waiting_input" || status === "needs_input") && isCoordNode
+      ? { glyph: "?", label: "主控确认", color: "accent" }
+      : friendlySpecialistStatus(status);
     const rightTag = st.label;
     const tagW = Bun.stringWidth(rightTag);
     const leftBudget = Math.max(8, width - tagW - 1);
@@ -448,7 +446,10 @@ function buildSpecialistPreviewLines(
   const rawStatus = st
     ? (st.status === "ready" ? "succeeded" : st.status)
     : (node?.status ?? "pending");
-  const badge = friendlySpecialistStatus(rawStatus);
+  const isCoordNode = (node?.escalationTarget ?? st?.envelope?.escalationTarget) === "coordinator" && !node?.humanOptions?.length;
+  const badge = (rawStatus === "waiting_input" || rawStatus === "needs_input") && isCoordNode
+    ? { glyph: "?", label: "主控确认", color: "accent" }
+    : friendlySpecialistStatus(rawStatus);
   const dur = st ? formatDurationChinese(st.startedAt, st.endedAt) : "";
   const qs = st?.envelope?.questionsForUser?.length
     ? st.envelope.questionsForUser
@@ -462,7 +463,10 @@ function buildSpecialistPreviewLines(
   if (st?.activeTool) out.push(...wrapPlainText(`当前正在: ${st.activeTool}`, width, 2));
   if (st?.hostError) out.push(...wrapPlainText(`异常说明: ${st.hostError}`, width, 3));
   out.push("─".repeat(Math.min(28, width)));
-  if (qs.length > 0) {
+  if (qs.length > 0 && isCoordNode) {
+    out.push("待总秘书确认（无需你操作）:");
+    for (const q of qs.slice(0, 4)) out.push(...wrapPlainText(`  ? ${q}`, width, 3));
+  } else if (qs.length > 0) {
     out.push("需要你拍板:");
     for (const q of qs.slice(0, 4)) out.push(...wrapPlainText(`  ? ${q}`, width, 3));
     const replyHint = opts?.multiProject
@@ -515,15 +519,19 @@ export function buildTaskPreviewLines(
     ];
   }
   if (item.kind === "specialist") return buildSpecialistPreviewLines(item, w, opts);
-  const snap = item.snap;
-  const qs = snap.graphSnapshot?.nodes.flatMap((n) => (n.status === "waiting_input" ? (n.questionsForUser ?? []) : []))
-    ?? snap.stages.at(-1)?.envelope?.questionsForUser ?? [];
+  const snap = item.snap, coordOnlyWait = isCoordinatorOnlyWaiting(snap);
+  const waitingNodes = (snap.graphSnapshot?.nodes ?? []).filter((n) => n.status === "waiting_input");
+  const userQs = waitingNodes.length > 0
+    ? waitingNodes.filter((n) => !(n.escalationTarget === "coordinator" && !n.humanOptions?.length)).flatMap((n) => n.questionsForUser ?? [])
+    : (!coordOnlyWait ? (snap.stages.at(-1)?.envelope?.questionsForUser ?? []) : []);
+  const coordQs = waitingNodes.length > 0
+    ? waitingNodes.filter((n) => n.escalationTarget === "coordinator" && !n.humanOptions?.length).flatMap((n) => n.questionsForUser ?? [])
+    : (coordOnlyWait ? (snap.stages.at(-1)?.envelope?.questionsForUser ?? []) : []);
   const desc = describeFlowStatusAndAction({
-    status: snap.status,
+    status: snap.status, coordinatorOnlyWaiting: coordOnlyWait,
     resumable: ["waiting_input", "interrupted", "failed"].includes(snap.status),
     rejectedAudit: snap.status === "completed" && snap.stages.at(-1)?.envelope?.verdict === "rejected",
-    pendingVerification: pendingItems,
-    questionsForUser: qs,
+    pendingVerification: pendingItems, questionsForUser: userQs.length > 0 ? userQs : coordQs,
     remoteOwnerPid: snap.remoteOwnerPid,
   });
   const dur = formatDurationChinese(snap.startedAt, snap.endedAt);
@@ -534,19 +542,20 @@ export function buildTaskPreviewLines(
     `项目: ${item.projectLabel}`,
     `状态: ${desc.text}${durTag}${silenceTag}`,
   ];
-  if (snap.remoteOwnerPid) {
-    out.push(...wrapPlainText(`运行位置: 在另一终端窗口运行 (pid=${snap.remoteOwnerPid})，此处仅可查看`, w, 2));
-  }
+  if (snap.remoteOwnerPid) out.push(...wrapPlainText(`运行位置: 在另一终端窗口运行 (pid=${snap.remoteOwnerPid})，此处仅可查看`, w, 2));
   if (snap.reason) out.push(...wrapPlainText(`说明: ${snap.reason}`, w, 3));
   out.push("─".repeat(Math.min(28, w)));
 
-  if (qs.length > 0) {
+  if (userQs.length > 0) {
     out.push("需要你拍板:");
-    for (const q of qs.slice(0, 3)) out.push(...wrapPlainText(`  ? ${q}`, w, 3));
+    for (const q of userQs.slice(0, 3)) out.push(...wrapPlainText(`  ? ${q}`, w, 3));
     const replyHint = opts?.multiProject
       ? `按 Esc 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
       : "按 Esc 关闭窗口回到主聊天框直接回复即可";
     out.push(...wrapPlainText(`  如何回复: ${replyHint}`, w, 2));
+  } else if (coordQs.length > 0) {
+    out.push("待总秘书确认（无需你操作）:");
+    for (const q of coordQs.slice(0, 3)) out.push(...wrapPlainText(`  ? ${q}`, w, 3));
   } else if (pendingItems.length > 0) {
     out.push(`待验证项 (${pendingItems.length}):`);
     for (const p of pendingItems.slice(0, 3)) out.push(...wrapPlainText(`  - ${p}`, w, 2));
@@ -557,7 +566,7 @@ export function buildTaskPreviewLines(
   }
 
   const stageSummary = snap.stages.length > 0
-    ? snap.stages.map((s) => `${friendlyRoleLabel(s.roleId, s.roleName)}(${friendlySpecialistStatus(s.status).label})`).join(" → ")
+    ? snap.stages.map((s) => `${friendlyRoleLabel(s.roleId, s.roleName)}(${friendlySpecialistStatus(s.status === "ready" ? "succeeded" : s.status).label})`).join(" → ")
     : snap.roleChain.map((r) => friendlyRoleLabel(r)).join(" → ");
   if (stageSummary) out.push("", ...wrapPlainText(`专员进展: ${stageSummary}`, w, 2));
 

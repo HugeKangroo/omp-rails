@@ -470,19 +470,33 @@ export interface ForegroundTurnInspection {
 export function inspectForegroundTurnEnd(event: any): ForegroundTurnInspection {
   const failedOrAborted = turnFailedOrAborted(event);
   const msgs: any[] = Array.isArray(event?.messages) ? event.messages : [];
-  let lastAsst: any = null;
-  let sawSyntheticCut = false;
+  let lastUserIdx = -1;
   for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    if (!sawSyntheticCut && m?.role === "toolResult" && (m.details?.__synthetic === true || m.details?.executed === false)) {
-      sawSyntheticCut = true;
+    const raw = msgs[i], m = raw?.type === "message" && raw.message ? raw.message : raw;
+    if (m?.role === "user") { lastUserIdx = i; break; }
+  }
+  const turnMsgs = lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : msgs;
+  const lastEntry = turnMsgs.at(-1);
+  const lastEntryMsg = lastEntry?.type === "message" && lastEntry.message ? lastEntry.message : lastEntry;
+  const hostAutoContinuing = lastEntryMsg?.role === "developer";
+
+  let lastAsst: any = null;
+  let lastSyntheticCutIdx = -1;
+  let lastRealToolExecIdx = -1;
+  for (let i = 0; i < turnMsgs.length; i++) {
+    const raw = turnMsgs[i], m = raw?.type === "message" && raw.message ? raw.message : raw;
+    if (!m || typeof m !== "object") continue;
+    if (m.role === "toolResult") {
+      if (m.details?.__synthetic === true || m.details?.executed === false) lastSyntheticCutIdx = i;
+      else lastRealToolExecIdx = i;
     }
-    if (!lastAsst && (m?.role === "assistant" || m?.stopReason)) lastAsst = m;
+    if (m.role === "assistant" || m.stopReason) lastAsst = m;
   }
   const stopReason = String(lastAsst?.stopReason ?? event?.stopReason ?? "");
-  const truncatedLength = stopReason === "length" || sawSyntheticCut;
+  const sawUnrecoveredSyntheticCut = lastSyntheticCutIdx >= 0 && lastSyntheticCutIdx > lastRealToolExecIdx;
+  const truncatedLength = stopReason === "length" || sawUnrecoveredSyntheticCut;
   let emptyThinkingOnly = false;
-  if (!failedOrAborted && !truncatedLength && lastAsst && stopReason === "stop") {
+  if (!failedOrAborted && !truncatedLength && !hostAutoContinuing && lastAsst && stopReason === "stop") {
     const content = lastAsst.content;
     if (typeof content === "string") {
       emptyThinkingOnly = content.trim().length === 0;
@@ -495,9 +509,9 @@ export function inspectForegroundTurnEnd(event: any): ForegroundTurnInspection {
     }
   }
   const notice = truncatedLength
-    ? "本轮输出因长度上限被截断（未执行被截断的工具调用），任务尚未推进；可继续指令或按 F5 重试。"
+    ? "本轮输出因长度上限被截断（未执行被截断的工具调用），任务尚未推进；请直接继续发消息要求续跑或重试。"
     : emptyThinkingOnly
-      ? "本轮模型未产生可见正文或有效工具调用（仅思考后结束），原任务尚未推进；可继续指令或按 F5 重试。"
+      ? "本轮模型未产生可见正文或有效工具调用（仅思考后结束），原任务尚未推进；请直接发消息继续推进任务。"
       : undefined;
   return { failedOrAborted, emptyThinkingOnly, truncatedLength, ...(notice ? { notice } : {}) };
 }

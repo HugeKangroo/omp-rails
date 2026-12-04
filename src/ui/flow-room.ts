@@ -5,8 +5,8 @@ import {
   renderRoomCardLines, shortProjectLabel, snapshotPendingItems, targetSnap, type FlowMonitorTarget,
 } from "./flow-cards.ts";
 import {
-  buildTaskPreviewLines, compactTaskStatus, extractSpecialistEntries, renderTaskRowLine, taskPriorityRank,
-  type FlowDetailTab, type FlowTaskEntry,
+  buildTaskPreviewLines, compactTaskStatus, extractSpecialistEntries, friendlyRoleLabel, isCoordinatorOnlyWaiting,
+  renderTaskRowLine, taskPriorityRank, type FlowDetailTab, type FlowTaskEntry,
 } from "./flow-graph-view.ts";
 import {
   decodeTerminalInput, deleteLastGrapheme, extractSearchTextChunk, isHostActionUnbound, matchesHostKeybinding,
@@ -52,7 +52,7 @@ export function parseFlowOverlayInput(data: string, kb?: any): MonitorInputEvent
     if (ev.key === "]") return { kind: "scroll_down" };
     return null;
   }
-  if (ev.ctrl || ev.super) return null;
+  if (ev.alt || ev.ctrl || ev.super) return null;
 
   if (ev.key === "tab") {
     if (ev.isRepeat) return null;
@@ -86,8 +86,8 @@ export function parseFlowOverlayInput(data: string, kb?: any): MonitorInputEvent
   if (k === "1" || kl === "g") return ev.isRepeat ? null : { kind: "tab_1" };
   if (k === "2" || kl === "t") return ev.isRepeat ? null : { kind: "tab_2" };
   if (k === "3" || kl === "d") return ev.isRepeat ? null : { kind: "tab_3" };
-  if (kl === "y") return ev.isRepeat ? null : { kind: "confirm_yes" };
-  if (kl === "n") return ev.isRepeat ? null : { kind: "confirm_no" };
+  if (kl === "y" && ev.modifiers === 0) return ev.isRepeat ? null : { kind: "confirm_yes" };
+  if (kl === "n" && ev.modifiers === 0) return ev.isRepeat ? null : { kind: "confirm_no" };
   return null;
 }
 
@@ -148,12 +148,44 @@ function buildTaskTreeFromCache(
   const active = scope === "current" ? cached.slice(0, 1) : cached;
   const items = buildFor(active);
   const taskOnly = items.filter((it) => it.kind === "task");
-  const waitingCount = taskOnly.filter((it) => it.snap?.status === "waiting_input").length;
+  const waitingCount = taskOnly.filter((it) => it.snap?.status === "waiting_input" && !isCoordinatorOnlyWaiting(it.snap)).length;
   const runningCount = taskOnly.filter((it) => it.snap?.status === "running").length;
   const otherCount = scope === "current" && cached.length > 1
     ? buildFor(cached.slice(1)).filter((it) => it.kind === "task").length
     : 0;
   return { items, otherCount, waitingCount, runningCount };
+}
+
+function resolveInitialEntryCursor(selected: FlowTaskEntry): number {
+  const entries = selected.snap?.entries ?? [];
+  if (entries.length === 0) return 0;
+  if (selected.kind === "specialist") {
+    const wantStageId = selected.stage?.stageId ?? selected.node?.activeStageId;
+    if (wantStageId) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i]!.stageId === wantStageId) return i;
+      }
+    }
+    const roleId = selected.stage?.roleId ?? selected.node?.role;
+    const roleName = selected.stage?.roleName;
+    const friendly = roleId ? friendlyRoleLabel(roleId, roleName) : undefined;
+    const candidates = new Set(
+      [roleId, roleName, friendly, selected.specialistLabel].filter((x): x is string => Boolean(x)).map((x) => x.toLowerCase()),
+    );
+    if (candidates.size > 0) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (candidates.has(entries[i]!.speaker.toLowerCase())) return i;
+      }
+      if (roleId) {
+        const rid = roleId.toLowerCase();
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const sp = entries[i]!.speaker.toLowerCase();
+          if (sp.startsWith(`${rid} `) || sp.includes(`(${rid})`)) return i;
+        }
+      }
+    }
+  }
+  return entries.length - 1;
 }
 
 export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<void> {
@@ -174,8 +206,18 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
     let cachedBuckets: CachedTargetSnapshots[] = [];
     const pendingCache = new Map<string, string[]>();
     let cacheDirty = true;
+    let lastSig = "";
+    let disposed = false;
     const unsubs = new Map<FlowRoomManager, () => void>();
     const rr = () => tui?.requestRender?.();
+
+    const computeBucketsSig = (buckets: readonly CachedTargetSnapshots[]): string =>
+      buckets.map((b) => `${b.target.cwd}:${b.snaps.map((s) => [
+        s.flowId ?? "", s.status, s.updatedAt ?? "", s.goal, s.reason ?? "", s.entries.length,
+        s.stages.map((st) => `${st.stageId}:${st.status}:${st.envelope?.questionsForUser?.length ?? 0}`).join(","),
+        s.graphSnapshot?.nodes.map((n) => `${n.nodeId}:${n.status}:${n.escalationTarget ?? ""}`).join(",") ?? "",
+        s.remoteOwnerPid ?? "",
+      ].join("|")).join(";")}`).join("##");
 
     const syncSubs = (targets: readonly FlowMonitorTarget[]) => {
       for (const t of targets) {
@@ -193,15 +235,19 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         target: t, targetIdx, projectLabel: shortProjectLabel(t.cwd),
         snaps: t.listSnapshots ? t.listSnapshots() : [targetSnap(t)],
       }));
+      lastSig = computeBucketsSig(cachedBuckets);
       cacheDirty = false;
     };
     ensureCache(true);
 
     const timer = setInterval(() => {
-      const hasLive = cachedBuckets.some((b) => b.snaps.some((s) => s.status === "running" || Boolean(s.remoteOwnerPid)));
-      if (hasLive) { cacheDirty = true; rr(); }
+      if (disposed) return;
+      const prevSig = lastSig;
+      const hadLive = cachedBuckets.some((b) => b.snaps.some((s) => s.status === "running" || Boolean(s.remoteOwnerPid)));
+      try { ensureCache(true); } catch { return; }
+      if (hadLive || lastSig !== prevSig) rr();
     }, 400);
-    const cleanup = () => { clearInterval(timer); for (const u of unsubs.values()) u(); unsubs.clear(); };
+    const cleanup = () => { disposed = true; clearInterval(timer); for (const u of unsubs.values()) u(); unsubs.clear(); };
 
     const resolveSelection = () => {
       ensureCache(false);
@@ -296,7 +342,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
           }
           if (ev.kind === "search") { searchMode = true; statusNote = ""; return rr(); }
           if (ev.kind === "next_project" || ev.kind === "prev_project") {
-            scope = scope === "current" ? "all" : "current"; statusNote = ""; return rr();
+            scope = scope === "current" ? "all" : "current"; cacheDirty = true; statusNote = ""; return rr();
           }
           if (ev.kind === "up" || ev.kind === "down") {
             if (items.length > 0) {
@@ -318,7 +364,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             mode = "detail";
             detailTab = ev.kind === "tab_3" ? "trail" : ev.kind === "tab_2" ? "timeline" : "overview";
             detailScroll = 0; pendingCancel = null; statusNote = "";
-            entryCursor = Math.max(0, (selected.snap.entries.length || 1) - 1);
+            entryCursor = resolveInitialEntryCursor(selected);
             return rr();
           }
           if (ev.kind === "cancel_flow") { statusNote = "安全保护: 请先按 Enter 进入任务详情后再中止"; rr(); }
@@ -467,9 +513,10 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             const start = Math.max(0, Math.min(Math.max(0, flatLeft.length - topRows), selEnd - topRows + 2));
             const visL = flatLeft.length ? flatLeft.slice(start, start + topRows) : [fg("muted", padLeftCell("  (暂无对话记录)", inner))];
             const ins = buildEntryStageDetailLines(snap, snap.entries[entryCursor], inner);
+            detailScroll = Math.min(detailScroll, Math.max(0, ins.length - botRows));
             for (let r = 0; r < topRows; r++) out.push(boxRow(visL[r] ?? " ".repeat(inner)));
             out.push(fg("border", `├─${"─".repeat(inner)}─┤`));
-            for (let r = 0; r < botRows; r++) out.push(boxRow(padLeftCell(ins[r] ?? "", inner)));
+            for (let r = 0; r < botRows; r++) out.push(boxRow(padLeftCell(ins[detailScroll + r] ?? "", inner)));
           }
         } else {
           const allLines = detailTab === "trail"

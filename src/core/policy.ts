@@ -3,7 +3,7 @@ import path from "node:path";
 import type { ConsultationRecord, HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
 import { extractExternalSourcesFromTool, extractSubagentReceiptMeta } from "./external-sources.ts";
 import {
-  captureReadToolDigests, computeSnapshotFingerprint, hashFileExactSync, isExplicitBashWriteTarget,
+  captureReadToolDigests, computeSnapshotFingerprint, getGitHeadShaSync, hashFileExactSync, isExplicitBashWriteTarget,
   listGitDirtyPathsSync, matchesGlobList, resolveSafeTargetRealpath, snapshotConfigIntegrity, snapshotWorkspace,
   type SnapshotEntry,
 } from "./fs.ts";
@@ -405,17 +405,22 @@ export class TurnTracker {
   private preToolShas = new Map<string, Map<string, string>>();
   private lastStartInput: { toolName: string; input: unknown } | null = null;
   private inFlightTool: { name: string; startedMs: number; summary?: string } | null = null;
+  private knownDirtyPaths = new Set<string>();
+  private baselineGitHead: string | null = null;
   private turnOpen = false;
   private turnFailed = false;
 
   resetTurn(cwd?: string): void {
     if (cwd) this.lastCwd = cwd;
     this.baseline = null; this.prevSnap = null; this.configBaseline = null; this.calls = []; this.consultations = [];
-    this.observedMandateRevs.clear(); this.pendingInputs.clear(); this.preToolShas.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
+    this.observedMandateRevs.clear(); this.pendingInputs.clear(); this.preToolShas.clear(); this.knownDirtyPaths.clear();
+    this.baselineGitHead = null; this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
   }
   beginTurn(cwd: string, preserveIfIncomplete = true, opts?: { skipWorkspaceSnapshot?: boolean }): void {
     this.lastCwd = cwd;
     if (preserveIfIncomplete && this.turnOpen && (this.baseline !== null || opts?.skipWorkspaceSnapshot)) return;
+    this.knownDirtyPaths.clear();
+    this.baselineGitHead = null;
     if (opts?.skipWorkspaceSnapshot) {
       this.baseline = null;
       this.prevSnap = null;
@@ -424,6 +429,8 @@ export class TurnTracker {
       this.baseline = snapshotWorkspace(cwd);
       this.prevSnap = new Map(this.baseline);
       this.configBaseline = snapshotConfigIntegrity(cwd);
+      this.baselineGitHead = getGitHeadShaSync(cwd);
+      for (const rel of listGitDirtyPathsSync(cwd) ?? []) this.knownDirtyPaths.add(rel);
     }
     this.calls = []; this.consultations = []; this.pendingInputs.clear(); this.preToolShas.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = true; this.turnFailed = false;
   }
@@ -459,10 +466,12 @@ export class TurnTracker {
     let curSnap: Map<string, SnapshotEntry> | null = null;
     if (captureTree) {
       const baseForDelta = this.prevSnap ?? this.baseline;
-      const gitDirty = baseForDelta ? listGitDirtyPathsSync(cwd) : null;
+      const curHead = baseForDelta ? getGitHeadShaSync(cwd) : null;
+      const headChanged = this.baselineGitHead !== null && curHead !== this.baselineGitHead;
+      const gitDirty = baseForDelta && !headChanged ? listGitDirtyPathsSync(cwd) : null;
       if (baseForDelta && gitDirty !== null) {
         curSnap = new Map(baseForDelta);
-        const candidates = new Set<string>(gitDirty);
+        const candidates = new Set<string>([...gitDirty, ...this.knownDirtyPaths, ...touchedPaths]);
         if (this.baseline) {
           for (const [rel, ent] of baseForDelta) if (this.baseline.get(rel)?.sha256 !== ent.sha256) candidates.add(rel);
         }
@@ -470,8 +479,11 @@ export class TurnTracker {
           const entry = hashFileExactSync(path.resolve(cwd, rel));
           if (entry) curSnap.set(rel, entry); else curSnap.delete(rel);
         }
+        this.knownDirtyPaths = new Set(gitDirty);
       } else {
         curSnap = snapshotWorkspace(cwd);
+        this.baselineGitHead = curHead;
+        this.knownDirtyPaths = new Set(listGitDirtyPathsSync(cwd) ?? []);
       }
     }
     const writtenDigests: Record<string, string | null> = {};
@@ -509,6 +521,15 @@ export class TurnTracker {
     return this.inFlightTool ? { name: this.inFlightTool.name, elapsedSec: Math.max(0, Math.round((Date.now() - this.inFlightTool.startedMs) / 100) / 10), ...(this.inFlightTool.summary ? { summary: this.inFlightTool.summary } : {}) } : null;
   }
   getObservedCalls(): ObservedToolCall[] { return [...this.calls]; }
-  getBaselineSnapshot(cwd?: string): ReadonlyMap<string, SnapshotEntry> | null { const target = cwd ?? this.lastCwd; if (this.baseline === null && target) { this.baseline = snapshotWorkspace(target); this.prevSnap = new Map(this.baseline); } return this.baseline; }
+  getBaselineSnapshot(cwd?: string): ReadonlyMap<string, SnapshotEntry> | null {
+    const target = cwd ?? this.lastCwd;
+    if (this.baseline === null && target) {
+      this.baseline = snapshotWorkspace(target);
+      this.prevSnap = new Map(this.baseline);
+      this.baselineGitHead = getGitHeadShaSync(target);
+      this.knownDirtyPaths = new Set(listGitDirtyPathsSync(target) ?? []);
+    }
+    return this.baseline;
+  }
   getBaselineConfigSnapshot(cwd?: string): ReadonlyMap<string, SnapshotEntry> | null { const target = cwd ?? this.lastCwd; if (this.configBaseline === null && target) this.configBaseline = snapshotConfigIntegrity(target); return this.configBaseline; }
 }

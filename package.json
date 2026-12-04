@@ -123,7 +123,7 @@
           "off"
         ],
         "default": "auto",
-        "description": "Risk-gated clean-context blind critique on solo writable deliveries: auto (default: >=2 files, >=40 diff lines, prior retry, or unchecked items), always, or off"
+        "description": "Risk-gated clean-context blind critique on solo writable deliveries: auto (default: >=2 files, >=40 diff lines, high-risk paths, or prior failure retry; degrades with explicit openRisk note), always (fail-closed with clear Chinese blocker if critique cannot pass), or off"
       },
       "inheritSafeExtensions": {
         "type": "boolean",

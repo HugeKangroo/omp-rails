@@ -211,20 +211,24 @@ export function buildEntryStageDetailLines(snap: FlowRoomSnapshot, selected: Roo
       ...(selected?.text ? wrapPlainText(selected.text, w, 8) : wrapPlainText("选中左侧记录可查看对应专员的操作明细。", w, 3)),
     ];
   }
-  const st = friendlySpecialistStatus(stage.status);
+  const isCoordQ = stage.envelope?.escalationTarget === "coordinator";
+  const st = (stage.status === "needs_input" || (stage.status as string) === "waiting_input") && isCoordQ
+    ? { glyph: "?", label: "主控确认", color: "accent" }
+    : friendlySpecialistStatus(stage.status === "ready" ? "succeeded" : stage.status);
   const out: string[] = [
     `专员: ${friendlyRoleLabel(stage.roleId, stage.roleName)} · ${st.glyph} ${st.label}`,
     ...(stage.activeTool ? wrapPlainText(`当前正在: ${stage.activeTool}`, w, 2) : []),
     ...(stage.hostError ? wrapPlainText(`异常说明: ${stage.hostError}`, w, 3) : []),
     "─".repeat(Math.min(24, w)),
-    `操作记录 (${stage.calls.length} 步):`,
   ];
+  if (stage.envelope?.questionsForUser?.length) {
+    out.push(isCoordQ ? "待总秘书确认的问题:" : "待你确认的问题:");
+    for (const q of stage.envelope.questionsForUser) out.push(...wrapPlainText(`  ? ${q}`, w, 2));
+    out.push("");
+  }
+  out.push(`操作记录 (${stage.calls.length} 步):`);
   if (stage.calls.length === 0) out.push("  (尚无工具操作)");
   for (const c of stage.calls.slice(-8)) out.push(...wrapPlainText(`  ${describeToolCallPlain(c)}`, w, 2));
-  if (stage.envelope?.questionsForUser?.length) {
-    out.push("", "待你确认的问题:");
-    for (const q of stage.envelope.questionsForUser) out.push(...wrapPlainText(`  ? ${q}`, w, 2));
-  }
   if (stage.envelope?.artifacts.length) {
     out.push(...wrapPlainText(`产出文件: ${stage.envelope.artifacts.map((a) => a.path).join(", ")}`, w, 2));
   }
@@ -281,32 +285,35 @@ export function buildTechnicalDetailsLines(item: FlowTaskEntry, width: number, t
 
 export function buildFlowHelpLines(mode: "list" | "detail", width: number, kb?: any): string[] {
   const w = Math.max(20, width);
-  const upK = formatHostKeyHint(kb, "tui.select.up", "↑") || "↑";
-  const downK = formatHostKeyHint(kb, "tui.select.down", "↓") || "↓";
-  const enterK = formatHostKeyHint(kb, "tui.select.confirm", "Enter") || "Enter";
-  const escK = formatHostKeyHint(kb, "tui.select.cancel", "Esc") || "Esc";
-  const pgUp = formatHostKeyHint(kb, "tui.select.pageUp", "PgUp") || "PgUp";
-  const pgDn = formatHostKeyHint(kb, "tui.select.pageDown", "PgDn") || "PgDn";
+  const upK = formatHostKeyHint(kb, "tui.select.up", "↑");
+  const downK = formatHostKeyHint(kb, "tui.select.down", "↓");
+  const enterK = formatHostKeyHint(kb, "tui.select.confirm", "Enter");
+  const escK = formatHostKeyHint(kb, "tui.select.cancel", "Esc");
+  const pgUp = formatHostKeyHint(kb, "tui.select.pageUp", "PgUp");
+  const pgDn = formatHostKeyHint(kb, "tui.select.pageDown", "PgDn");
+  const navKey = upK || downK ? `${upK || "-"} / ${downK || "-"} 或 j / k` : "j / k";
+  const pageKey = pgUp || pgDn ? `${pgUp || "-"} / ${pgDn || "-"}` : "";
+  const confirmCancelHint = enterK ? `默认放弃中止（按 y 确认，${enterK}/n/${escK || "Esc"} 放弃）` : `默认放弃中止（按 y 确认，n/${escK || "Esc"} 放弃）`;
   return [
     `快捷键帮助（当前页面：${mode === "list" ? "任务与专员列表" : "任务详情"}）`,
     "─".repeat(Math.min(36, w)),
     "【纯查看 · 无任何副作用】",
-    `  ${upK} / ${downK} 或 j / k    切换选中项 / 滚动内容`,
-    `  ${enterK}              ${mode === "list" ? "进入选中任务或专员的完整详情" : "当前已在详情页"}`,
-    `  Tab / Shift+Tab   ${mode === "list" ? "在「当前项目 / 所有项目」之间切换" : "切换 1 摘要 / 2 对话记录 / 3 技术轨迹"}`,
-    "  /                 按关键词过滤任务（支持中文与粘贴）",
-    "  1 / 2 / 3 (或 d)  直达摘要 / 对话记录 / 技术与决策轨迹",
-    `  ${pgUp} / ${pgDn}       上下翻页滚动长内容`,
-    `  ${escK}                ${mode === "list" ? "清除搜索或关闭窗口（绝不中断后台任务）" : "返回任务列表（绝不中断后台任务）"}`,
-    "  q                 直接关闭监控窗口（绝不中断后台任务）",
-    "  ?                 打开或关闭本帮助面板",
+    `  ${navKey.padEnd(18)} 切换选中项 / 滚动内容`,
+    ...(enterK ? [`  ${enterK.padEnd(18)} ${mode === "list" ? "进入选中任务或专员的完整详情" : "当前已在详情页"}`] : []),
+    `  Tab / Shift+Tab    ${mode === "list" ? "在「当前项目 / 所有项目」之间切换" : "切换 1 摘要 / 2 对话记录 / 3 技术轨迹"}`,
+    "  /                  按关键词过滤任务（支持中文与粘贴）",
+    "  1 / 2 / 3 (或 d)   直达摘要 / 对话记录 / 技术与决策轨迹",
+    ...(pageKey ? [`  ${pageKey.padEnd(18)} 上下翻页滚动长内容`] : []),
+    ...(escK ? [`  ${escK.padEnd(18)} ${mode === "list" ? "清除搜索或关闭窗口（绝不中断后台任务）" : "返回任务列表（绝不中断后台任务）"}`] : []),
+    "  q                  直接关闭监控窗口（绝不中断后台任务）",
+    "  ?                  打开或关闭本帮助面板",
     "",
     "【安全控制 · 有副作用，需显式二次确认】",
-    "  Ctrl+X            在详情页请求安全中止当前本地任务",
-    "                    二次确认默认放弃（按 y 确认，Enter/n/Esc 放弃）",
-    "                    效果：停止后台专员，不会删除主工作区已有文件",
+    "  Ctrl+X             在详情页请求安全中止当前本地任务",
+    `                     ${confirmCancelHint}`,
+    "                     效果：停止后台专员，不会删除主工作区已有文件",
     "",
     "【如何给专员回复或补充要求？】",
-    ...wrapPlainText("  本面板为只读监控窗；请按 Esc 关闭后，直接在主聊天框用自然语言回复即可。", w, 2),
+    ...wrapPlainText("  本面板为只读监控窗；关闭后直接在主聊天框用自然语言回复即可。", w, 2),
   ];
 }

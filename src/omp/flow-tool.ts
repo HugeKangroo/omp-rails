@@ -218,7 +218,7 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         }
         if (!resolvedFlowId) throw new Error(`No active or resumable Flow found in ${targetWs.cwd}.`);
         const sid = originWs.getSessionId(ctx);
-        const nonHumanOrigin = hub.inputSync.getNonHumanTurnOrigin(sid);
+        const nonHumanOrigin = hub.inputSync.getNonHumanTurnOrigin(sid, ctx);
         const isL3Revise = asString(params.steerMode) === "revise"
           || Boolean(asString(params.goal))
           || (Array.isArray(params.acceptance) && params.acceptance.length > 0)
@@ -359,7 +359,7 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         const activeRole = originWs.getActiveRole(ctx);
         const reqFlowId = asString(params.flowId), reqCwd = asString(params.cwd);
         const sid = originWs.getSessionId(ctx);
-        const nonHumanOrigin = hub.inputSync.getNonHumanTurnOrigin(sid);
+        const nonHumanOrigin = hub.inputSync.getNonHumanTurnOrigin(sid, ctx);
         if (nonHumanOrigin && (action === "cancel" || action === "pause" || (action === "resume" && nonHumanOrigin === "advisor"))) {
           return toolResult({
             ok: false,

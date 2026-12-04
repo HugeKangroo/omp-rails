@@ -355,7 +355,15 @@ export function evaluateFlowSettlement(
     return;
   }
   if (active) return;
-  const pick = (st: NodeStatus) => next.nodeOrder.find((id) => next.nodes[id]!.status === st);
+  const ignoredAnyLosers = new Set<string>();
+  for (const pkg of Object.values(next.workPackages ?? {})) {
+    if (pkg.joinPolicy === "any" && pkg.status === "completed") {
+      for (const nid of pkg.nodeIds) {
+        if (next.nodes[nid]?.status !== "succeeded") ignoredAnyLosers.add(nid);
+      }
+    }
+  }
+  const pick = (st: NodeStatus) => next.nodeOrder.find((id) => !ignoredAnyLosers.has(id) && next.nodes[id]!.status === st);
   const viol = pick("violation"), blocked = pick("blocked"), failed = pick("failed"), cancelled = pick("cancelled");
   if (viol) { next.status = "violation"; next.endedAt = nowIso; next.reason = next.nodes[viol]!.lastError ?? `Node "${viol}" violated boundaries.`; emitTerminalCleanup(next, commands); return; }
   if (blocked) { next.status = "blocked"; next.endedAt = nowIso; next.reason = next.nodes[blocked]!.lastError ?? next.nodes[blocked]!.lastHandoff?.summary ?? `Node "${blocked}" blocked.`; emitTerminalCleanup(next, commands); return; }
@@ -369,7 +377,7 @@ export function evaluateFlowSettlement(
     return;
   }
   if (cancelled) { next.status = "cancelled"; next.endedAt = nowIso; next.reason = next.nodes[cancelled]!.lastError ?? `Node "${cancelled}" cancelled by user.`; emitTerminalCleanup(next, commands); return; }
-  if (statuses.every((s) => s === "succeeded" || s === "skipped")) {
+  if (next.nodeOrder.every((id) => ignoredAnyLosers.has(id) || next.nodes[id]!.status === "succeeded" || next.nodes[id]!.status === "skipped")) {
     const succeededMerges = next.spec.nodes.filter((n) => n.kind === "merge" && next.nodes[n.id]!.status === "succeeded");
     const deliveredSources = new Set(succeededMerges.flatMap((n) => n.merge?.sourceNodeIds ?? []));
     const undelivered = next.nodeOrder.filter((id) => {

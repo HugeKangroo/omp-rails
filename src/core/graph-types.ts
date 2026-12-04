@@ -83,7 +83,7 @@ export interface FlowNodeRuntime {
   lastGateEvidence: VerificationEvidenceRecord | null;
   lastError: string | null; lastRepairFeedback: string | null; consecutiveNoProgressTurns?: number;
   lastReply?: string | null; pendingReplyText?: string | null; questionPrompt?: string | null;
-  questionsForUser: string[]; escalationTarget?: EscalationTarget;
+  questionsForUser: string[]; escalationTarget?: EscalationTarget; critiquedHandoffId?: string | null;
   parkedForWorkPackage?: boolean; parkedWorkPackageIds?: string[]; startedAt: string | null; endedAt: string | null;
 }
 
@@ -111,7 +111,7 @@ export interface FlowMachineState {
   mergedRef: string | null; mergedCommitSha?: string | null; reason?: string;
   roleSnapshots?: Record<string, RoleSpec>;
   initialMandateRev?: number; initialGoal?: string; pendingInputHeld?: boolean;
-  totalUsage?: UsageSummary; budgetBaselineCostUsd?: number; segmentStartedAt?: string | null;
+  totalUsage?: UsageSummary; countedUsageKeys?: string[]; budgetBaselineCostUsd?: number; segmentStartedAt?: string | null;
   reconciledMandateRev?: number; reuseAttestations?: MandateReuseAttestation[];
   startedAt: string | null; endedAt: string | null;
 }
@@ -121,20 +121,32 @@ export type FlowEvent =
   | { type: "FLOW_RESUME"; replyText?: string; targetNodeId?: string }
   | { type: "FLOW_CANCEL"; reason?: string }
   | { type: "FLOW_BUDGET_PAUSE"; reason: string }
-  | { type: "FLOW_HOLD_PENDING_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; reason: string }
+  | {
+      type: "FLOW_HOLD_PENDING_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; reason: string;
+      extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string; critiquedHandoffId?: string;
+    }
   | { type: "MANDATE_REVISED"; mandateRev: number; goal: string; feedback: string; targetNodeIds: string[]; reuseAttestations?: MandateReuseAttestation[]; fromNodeId?: string; handoff?: HandoffEnvelope }
   | { type: "NODE_WORKTREE_READY"; nodeId: string; worktreeGroup?: string; worktreePath: string }
   | { type: "NODE_DISPATCHED"; nodeId: string; attempt: number; stageId: string; modelLabel?: string }
-  | { type: "NODE_SUCCEEDED"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; sessionWarm?: boolean; commitRef?: string | null; commitSha?: string | null }
+  | {
+      type: "NODE_SUCCEEDED"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; sessionWarm?: boolean;
+      commitRef?: string | null; commitSha?: string | null; extraHandoff?: HandoffEnvelope;
+      additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
+    }
   | {
       type: "NODE_NEEDS_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope;
       questions: string[]; escalationTarget?: EscalationTarget; sessionWarm?: boolean;
+      extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
     }
   | {
       type: "NODE_REJECTED"; nodeId: string; stageId?: string; handoff: HandoffEnvelope;
       targetNodeId?: string; feedback: string; syncedGoal?: string; preserveWarmSession?: boolean;
+      extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
     }
-  | { type: "NODE_BLOCKED"; nodeId: string; stageId?: string; handoff?: HandoffEnvelope; reason: string; syncedGoal?: string }
+  | {
+      type: "NODE_BLOCKED"; nodeId: string; stageId?: string; handoff?: HandoffEnvelope; reason: string; syncedGoal?: string;
+      extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
+    }
   | { type: "NODE_VIOLATION"; nodeId: string; stageId?: string; violations: string[]; reason: string; observedUsage?: UsageSummary | null }
   | { type: "NODE_ABORTED_BY_SUPERVISOR"; nodeId: string; stageId?: string; reason: string; observedUsage?: UsageSummary | null }
   | { type: "NODE_HOST_ERROR"; nodeId: string; stageId?: string; error: string; retryable: boolean; currentModel?: string; noProgress?: boolean; observedUsage?: UsageSummary | null }

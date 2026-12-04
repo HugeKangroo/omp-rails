@@ -72,9 +72,20 @@ export function hasDownstreamIndependentCritic(
       if (state.nodes[n.id]?.status === "skipped") continue;
       visited.add(n.id);
       queue.push(n.id);
+      if (n.kind === "gate") return true;
       if (n.kind === "role" && n.role) {
         const r = roleOf(n.role);
-        if (r && (isRoleReadOnly(r) || r.independentVerification === true || r.id === "verifier" || r.id === "reviewer" || r.id === "qa")) {
+        if (
+          r
+          && (
+            r.independentVerification === true
+            || r.id === "verifier"
+            || r.id === "reviewer"
+            || r.id === "qa"
+            || r.exit.requireTestExecution === true
+            || r.exit.requireCommandVerification === true
+          )
+        ) {
           return true;
         }
       }
@@ -235,11 +246,54 @@ function buildBlindCritiqueBrief(mandate: Mandate, envelope: HandoffEnvelope, di
 }
 
 export interface BlindCritiqueOutcome {
-  action: "pass" | "reject";
+  action: "pass" | "reject" | "block" | "needs_input";
   trigger: BlindCritiqueTriggerResult;
   criticEnvelope?: HandoffEnvelope;
   feedback?: string;
+  blockReason?: string;
+  questionsForUser?: string[];
+  escalationTarget?: "coordinator" | "user";
+  skippedNote?: string;
   usage?: UsageSummary | null;
+  usageKey?: string;
+}
+
+function formatTouchedFiles(changedPaths: readonly string[]): string {
+  if (changedPaths.length === 0) return "（无文件变更）";
+  const head = changedPaths.slice(0, 6).join(", ");
+  return changedPaths.length > 6 ? `${head} 等 ${changedPaths.length} 个文件` : head;
+}
+
+function formatAlwaysBlockReason(input: {
+  kind: "missing_critic_role" | "critic_runtime_error" | "critic_blocked";
+  criticRoleId?: string;
+  detail: string;
+  changedPaths: readonly string[];
+}): string {
+  const files = formatTouchedFiles(input.changedPaths);
+  const cleanDetail = input.detail.replace(/\s+/g, " ").trim().slice(0, 240) || "无详细说明";
+  if (input.kind === "missing_critic_role") {
+    return [
+      "【独立盲审未完成 · 已按 always 策略拦截自动落地】",
+      `原因：当前环境未找到可用的只读评审角色（如 reviewer / verifier），无法执行强制独立盲审（${cleanDetail}）。`,
+      `受影响文件：${files}（尚未自动写回主目录）。`,
+      "请你处理：1) 通过 /role 恢复或创建只读评审角色后重试；2) 或在 /settings 将 soloBlindCritiqueMode 改为 auto / off 后继续交付。",
+    ].join(" ");
+  }
+  if (input.kind === "critic_blocked") {
+    return [
+      "【独立盲审受阻 · 已按 always 策略拦截自动落地】",
+      `评审员：${input.criticRoleId ?? "reviewer"} 返回 blocked；说明：${cleanDetail}。`,
+      `受影响文件：${files}（尚未自动写回主目录）。`,
+      "请你处理：1) 按上述受阻说明补齐依赖或环境后在 /coord 回复重试；2) 或人工复核改动后，将 soloBlindCritiqueMode 调整为 auto / off 放行。",
+    ].join(" ");
+  }
+  return [
+    "【独立盲审执行异常 · 已按 always 策略拦截自动落地】",
+    `评审员：${input.criticRoleId ?? "reviewer"}；报错摘要：${cleanDetail}。`,
+    `受影响文件：${files}（尚未自动写回主目录）。`,
+    "请你处理：1) 检查模型额度/网络或切换更稳定的评审模型后在 /coord 回复重试；2) 如确认无需盲审，可在 /settings 将 soloBlindCritiqueMode 改为 auto / off。",
+  ].join(" ");
 }
 
 export async function maybeRunSoloBlindCritique(input: {
@@ -262,8 +316,9 @@ export async function maybeRunSoloBlindCritique(input: {
   signal?: AbortSignal;
   enabledPacks?: readonly string[];
 }): Promise<BlindCritiqueOutcome> {
+  const mode = input.state.spec.policies.soloBlindCritiqueMode ?? "off";
   const trigger = evaluateBlindCritiqueTrigger({
-    mode: input.state.spec.policies.soloBlindCritiqueMode,
+    mode,
     cwd: input.cwd, state: input.state, nodeSpec: input.nodeSpec, authorRole: input.authorRole,
     envelope: input.envelope, attempt: input.attempt, repairRound: input.repairRound, roleOf: input.roleOf,
   });
@@ -277,8 +332,29 @@ export async function maybeRunSoloBlindCritique(input: {
     }
     return { action: "pass", trigger };
   }
+  const strictAlways = mode === "always";
   const criticRole = selectBlindCriticRole(input.roles, input.authorRole.id);
-  if (!criticRole) return { action: "pass", trigger: { ...trigger, shouldCritique: false, reason: "no_critic_role_available" } };
+  if (!criticRole) {
+    const tr = { ...trigger, shouldCritique: false, reason: "no_critic_role_available" };
+    appendDecisionTrailRow(input.projectCwd, input.state.flowId, {
+      phase: "blind_critique", decision: "critic:missing", why: trigger.reason,
+      evidence: input.envelope.id, result: strictAlways ? "blocked:always" : "skipped:auto",
+    });
+    if (strictAlways) {
+      return {
+        action: "block",
+        trigger: tr,
+        blockReason: formatAlwaysBlockReason({
+          kind: "missing_critic_role", detail: "no read-only critic role found", changedPaths: trigger.changedPaths,
+        }),
+      };
+    }
+    return {
+      action: "pass",
+      trigger: tr,
+      skippedNote: "blind_critique_skipped:no_critic_role_available（未找到可用只读评审角色，已按 auto 降级放行）",
+    };
+  }
 
   const diffExcerpt = captureDiffExcerpt(input.cwd, trigger.changedPaths);
   const brief = buildBlindCritiqueBrief(input.mandate, input.envelope, diffExcerpt, trigger.riskSignals);
@@ -298,27 +374,56 @@ export async function maybeRunSoloBlindCritique(input: {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     recordDiagnostic("flow:blind_critique", `Blind critique threw: ${msg}`, { cwd: input.projectCwd, error: err });
-    return { action: "pass", trigger };
+    appendDecisionTrailRow(input.projectCwd, input.state.flowId, {
+      phase: "blind_critique", decision: `critic:${criticRole.id}`, why: trigger.reason,
+      evidence: msg.slice(0, 120), result: strictAlways ? "blocked:exception" : "inconclusive:exception",
+    });
+    if (strictAlways) {
+      return {
+        action: "block",
+        trigger,
+        blockReason: formatAlwaysBlockReason({
+          kind: "critic_runtime_error", criticRoleId: criticRole.id, detail: msg, changedPaths: trigger.changedPaths,
+        }),
+      };
+    }
+    return {
+      action: "pass",
+      trigger,
+      skippedNote: `blind_critique_skipped:exception（${criticRole.id} 异常：${msg.slice(0, 120)}，已按 auto 降级放行）`,
+    };
   }
 
   if (!criticRes.ok) {
     recordDiagnostic("flow:blind_critique", `Blind critique inconclusive (${criticRes.status}): ${criticRes.reason}`, { cwd: input.projectCwd });
     appendDecisionTrailRow(input.projectCwd, input.state.flowId, {
       phase: "blind_critique", decision: `critic:${criticRole.id}`, why: trigger.reason,
-      evidence: criticRes.reason.slice(0, 120), result: `inconclusive:${criticRes.status}`,
+      evidence: criticRes.reason.slice(0, 120), result: strictAlways ? `blocked:${criticRes.status}` : `inconclusive:${criticRes.status}`,
     });
-    return { action: "pass", trigger, usage: criticRes.observedUsage ?? null };
+    if (strictAlways) {
+      return {
+        action: "block",
+        trigger,
+        blockReason: formatAlwaysBlockReason({
+          kind: "critic_runtime_error",
+          criticRoleId: criticRole.id,
+          detail: `${criticRes.status}: ${criticRes.reason}`,
+          changedPaths: trigger.changedPaths,
+        }),
+        usage: criticRes.observedUsage ?? null,
+        usageKey: criticStageId,
+      };
+    }
+    return {
+      action: "pass",
+      trigger,
+      skippedNote: `blind_critique_skipped:${criticRes.status}（${criticRole.id} 未完成：${criticRes.reason.slice(0, 120)}，已按 auto 降级放行）`,
+      usage: criticRes.observedUsage ?? null,
+      usageKey: criticStageId,
+    };
   }
 
   const cEnv = criticRes.envelope;
-  if (cEnv.observedUsage) {
-    const prev = input.state.totalUsage ?? { inputTokens: 0, outputTokens: 0, costUsd: 0 };
-    input.state.totalUsage = {
-      inputTokens: prev.inputTokens + cEnv.observedUsage.inputTokens,
-      outputTokens: prev.outputTokens + cEnv.observedUsage.outputTokens,
-      costUsd: prev.costUsd + cEnv.observedUsage.costUsd,
-    };
-  }
   appendDecisionTrailRow(input.projectCwd, input.state.flowId, {
     phase: "blind_critique", decision: `critic:${criticRole.id}`, why: trigger.reason,
     evidence: cEnv.id, result: cEnv.verdict,
@@ -326,6 +431,50 @@ export async function maybeRunSoloBlindCritique(input: {
   if (cEnv.verdict === "rejected") {
     const feedback = `[Blind Critique (${criticRole.id})] ${cEnv.feedbackForUpstream ?? cEnv.summary}`;
     return { action: "reject", trigger, criticEnvelope: cEnv, feedback, usage: cEnv.observedUsage ?? null };
+  }
+  if (cEnv.verdict === "blocked") {
+    if (strictAlways) {
+      return {
+        action: "block",
+        trigger,
+        criticEnvelope: cEnv,
+        blockReason: formatAlwaysBlockReason({
+          kind: "critic_blocked", criticRoleId: criticRole.id, detail: cEnv.summary, changedPaths: trigger.changedPaths,
+        }),
+        usage: cEnv.observedUsage ?? null,
+      };
+    }
+    return {
+      action: "pass",
+      trigger,
+      criticEnvelope: cEnv,
+      skippedNote: `blind_critique_skipped:critic_blocked（${criticRole.id} 受阻：${cEnv.summary.slice(0, 120)}，已按 auto 降级放行）`,
+      usage: cEnv.observedUsage ?? null,
+    };
+  }
+  if (cEnv.verdict === "needs_input") {
+    const rawQs = cEnv.questionsForUser?.length ? cEnv.questionsForUser : [cEnv.summary];
+    if (strictAlways) {
+      const files = formatTouchedFiles(trigger.changedPaths);
+      const formattedQs = rawQs.map(
+        (q) => `【独立盲审需要确认 · 已按 always 策略暂停自动落地】评审员 ${criticRole.id} 复核 ${files} 时存在未决问题：${q}（请直接答复决定或说明是否放行）`,
+      );
+      return {
+        action: "needs_input",
+        trigger,
+        criticEnvelope: cEnv,
+        questionsForUser: formattedQs,
+        escalationTarget: cEnv.escalationTarget ?? "user",
+        usage: cEnv.observedUsage ?? null,
+      };
+    }
+    return {
+      action: "pass",
+      trigger,
+      criticEnvelope: cEnv,
+      skippedNote: `blind_critique_skipped:critic_needs_input（${criticRole.id} 有未决疑问：${rawQs[0]!.slice(0, 120)}，已按 auto 降级放行）`,
+      usage: cEnv.observedUsage ?? null,
+    };
   }
   return { action: "pass", trigger, criticEnvelope: cEnv, usage: cEnv.observedUsage ?? null };
 }

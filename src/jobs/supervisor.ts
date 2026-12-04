@@ -311,6 +311,8 @@ export async function runWithSessionSupervisor<T>(
       activeTool, priorDecisions: priorDecisions.slice(-5),
     };
 
+    const preEvalCalls = snapshot.calls;
+    const preEvalStream = snapshot.streamEvents ?? 0;
     const pulseAc = new AbortController();
     const onExtSessAbort = () => pulseAc.abort();
     input.signal?.addEventListener("abort", onExtSessAbort, { once: true });
@@ -343,9 +345,23 @@ export async function runWithSessionSupervisor<T>(
     consecutiveErrors = 0;
     let dec = evalRaced.decision;
     const hasEvidence = Boolean(dec.evidence?.trim());
-    const healthyActive = pulse.idleSec === 0 && (pulse.deltaBytesOrCalls > 0 || Boolean(pulse.activeTool) || (pulse.activeAsyncJobs ?? 0) > 0);
-    const hasErrorSignal = /:error\b|fail|exception|panic|timeout|deadlock|oom|nan\b/i.test(pulse.deltaSummary);
-    if (dec.action === "abort" && healthyActive && !hasErrorSignal) {
+    const freshSnap = dec.action === "abort" ? input.getPulse() : snapshot;
+    const freshSummary = freshSnap.summary ?? "";
+    const trailingSummaryItem = freshSummary.split(",").map((s) => s.trim()).filter(Boolean).at(-1) ?? "";
+    const hasActiveError = /:error\b|fail|exception|panic|timeout|deadlock|oom|nan\b/i.test(trailingSummaryItem);
+    const advancedDuringEval = freshSnap.calls > preEvalCalls || (freshSnap.streamEvents ?? 0) > preEvalStream;
+    const healthyActive = (pulse.idleSec === 0 && (pulse.deltaBytesOrCalls > 0 || Boolean(pulse.activeTool) || (pulse.activeAsyncJobs ?? 0) > 0))
+      || advancedDuringEval
+      || Boolean(freshSnap.activeTool)
+      || (freshSnap.activeAsyncJobs ?? 0) > 0;
+    if (dec.action === "abort" && advancedDuringEval && !hasActiveError) {
+      recordDiagnostic("supervisor:stale_abort_downgraded", `Downgraded stale supervisor abort (session advanced during eval): ${dec.reason}`);
+      lastCalls = Math.max(lastCalls, freshSnap.calls);
+      lastStreamEvents = Math.max(lastStreamEvents, freshSnap.streamEvents ?? 0);
+      lastActivityMs = Date.now();
+      consecutiveHealthyAborts = 0;
+      dec = { ...dec, action: "continue", reason: `[stale abort downgraded] ${dec.reason}` };
+    } else if (dec.action === "abort" && healthyActive && !hasActiveError) {
       if (!hasEvidence || ++consecutiveHealthyAborts < 2) {
         const nextAct = dec.steerMessage || hasEvidence ? "steer" : "continue";
         recordDiagnostic("supervisor:abort_downgraded", `Downgraded supervisor abort (${hasEvidence ? "first-strike active" : "missing evidence"}) to ${nextAct}: ${dec.reason}`);

@@ -48,7 +48,7 @@ permissions:
   writable: ["test/**", "tests/**", "**/*.test.*", "**/*.spec.*"]
   # 可选：运行期间严禁发生任何字节变更的相对路径 glob（落库前自动校验 protected + writable + .omp 完整性）
   protected: ["src/**"]
-  # 可选：纯总控派单权（默认 false；coordinator 设为 true 时事前拦截一切直接文件写/Shell 命令、禁用 enhance_handoff 与 enhance_job(action="start")，仅开放跨项目 enhance_flow 派单、enhance_job 状态巡检/取消与 enhance_mandate）
+  # 可选：纯总控派单权（默认 false；coordinator 设为 true 时事前拦截一切直接文件写/Shell 命令、禁用 enhance_handoff 与 enhance_job(action="start")，仅开放跨项目 enhance_flow_start / enhance_flow_status / enhance_flow_steer / enhance_flow_control 派单管控、enhance_job 状态巡检/取消与 enhance_mandate）
   dispatch: false
 
 # 可选：准出硬判据（仅在 verdict === "ready" 时强制校验；verdict === "needs_input" 或 "blocked" 可在材料未齐时合法挂起/阻断）

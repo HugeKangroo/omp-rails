@@ -2,7 +2,7 @@ import path from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { EnhanceSettings, RoleSpec, RoleThinkingLevel } from "../core/types.ts";
 import { splitBraceSafeGlobs } from "../core/fs.ts";
-import { canRoleDispatch, COMPANION_TOOL_NAMES, DEFAULT_READONLY_TOOLS, isInternalRole, isRoleReadOnly, READONLY_SUBAGENTS } from "../core/policy.ts";
+import { canRoleDispatch, COMPANION_TOOL_NAMES, DEFAULT_READONLY_TOOLS, isInternalRole, isRoleReadOnly, READONLY_SUBAGENTS, resolveRoleActiveTools } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, resolveDefaultRoleId } from "../core/settings.ts";
 import { cloneRoleSpec, deleteCustomRole, hasBuiltinRole, listUserVisibleRoles, parseRoleYaml, resetRoleOverride, ROLE_THINKING_LEVELS, saveRoleSpec, scaffoldRoleFile, serializeRoleYaml } from "../roles/loader.ts";
 import { computeScrollWindow, decodeTerminalInput, padLeftCell as padCell, parseOverlayKey } from "./kit.ts";
@@ -75,13 +75,19 @@ async function pickRoleModel(current: string | undefined, deps: RoleStudioDeps):
 
 async function pickRoleTools(role: RoleSpec, deps: RoleStudioDeps): Promise<string[] | undefined | null> {
   const ui = deps.ctx?.ui, companion = new Set<string>(COMPANION_TOOL_NAMES);
-  const discovered = (deps.pi?.getAllTools?.() ?? []).map((t: any) => String(t?.name ?? "")).filter((n: string) => Boolean(n) && !companion.has(n));
+  const discoveredRaw = (deps.pi?.getAllTools?.() ?? []).filter((t: any) => { const n = String(t?.name ?? ""); return Boolean(n) && !companion.has(n); });
+  const discovered = discoveredRaw.map((t: any) => String(t?.name ?? ""));
   const existing = (role.permissions.tools ?? []).filter((n) => Boolean(n) && !companion.has(n));
   const hostTools = [...new Set<string>([...(discovered.length > 0 ? discovered : FALLBACK_TOOLS), ...existing])].sort();
   const initialMode: "explicit" | "unrestricted" | "capabilities" = role.permissions.tools !== undefined
     ? "explicit"
     : (role.permissions.capabilities ? "capabilities" : "unrestricted");
-  const initialSelected = new Set<string>(role.permissions.tools ?? hostTools);
+  const capabilityEffectiveTools = initialMode === "capabilities"
+    ? resolveRoleActiveTools(role, discoveredRaw.length > 0 ? discoveredRaw : hostTools, "foreground").filter((n) => hostTools.includes(n))
+    : hostTools;
+  const initialSelected = new Set<string>(
+    initialMode === "explicit" ? (role.permissions.tools ?? []) : capabilityEffectiveTools,
+  );
   const selected = new Set<string>(initialSelected);
   let draftUnrestricted = initialMode === "unrestricted";
   let dirty = false;
@@ -91,7 +97,7 @@ async function pickRoleTools(role: RoleSpec, deps: RoleStudioDeps): Promise<stri
   const isSameAsInitial = (): boolean => {
     if (!dirty) return true;
     if (initialMode === "unrestricted" && draftUnrestricted) return true;
-    if (initialMode === "explicit" && !draftUnrestricted) {
+    if ((initialMode === "explicit" || initialMode === "capabilities") && !draftUnrestricted) {
       return selected.size === initialSelected.size && [...selected].every((n) => initialSelected.has(n));
     }
     return false;
@@ -149,7 +155,7 @@ async function pickRoleTools(role: RoleSpec, deps: RoleStudioDeps): Promise<stri
         render(width: number): string[] {
           const inner = Math.max(24, width - 4), win = computeScrollWindow(hostTools.length, cursor, Math.max(6, (process.stdout?.rows ?? 28) - 8));
           const dirtyTag = isSameAsInitial() ? "只读预览" : "草稿未保存";
-          const modeHint = draftUnrestricted ? "不限制全部宿主工具" : (initialMode === "capabilities" && !dirty ? `能力组(${role.permissions.capabilities?.join(",")})` : `已勾选 ${selected.size}/${hostTools.length}`);
+          const modeHint = draftUnrestricted ? "不限制全部宿主工具" : (initialMode === "capabilities" && isSameAsInitial() ? `能力组(${role.permissions.capabilities?.join(",")})` : `已勾选 ${selected.size}/${hostTools.length}`);
           const lines = [fg("border", `╭─ ${padCell(`工具权限 · ${role.id} [${dirtyTag} · ${modeHint}]`, inner - 2)} ─╮`)];
           if (showHelp) {
             const help = [
