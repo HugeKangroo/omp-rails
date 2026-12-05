@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import type { FlowUserSteer } from "./types.ts";
-import { hasCol, hasTable, isProcessAliveWithToken, runAppendFlowSteerTx, safeParseArray, safeParseObject } from "./store-schema.ts";
+import { assertStoredFlowVersion, hasCol, hasTable, isProcessAliveWithToken, runAppendFlowSteerTx, safeParseArray, safeParseObject } from "./store-schema.ts";
 
 export const OUTBOX_SCHEMA_TABLE =
   "CREATE TABLE IF NOT EXISTS flow_settlement_outbox (flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, settlement_key TEXT NOT NULL, recipient_session_id TEXT NOT NULL, report_text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', claimed_by TEXT, claimed_pid INTEGER, claimed_start_token TEXT, claimed_at TEXT, delivered_at TEXT, created_at TEXT NOT NULL, PRIMARY KEY (flow_id, settlement_key, recipient_session_id));";
@@ -209,11 +209,11 @@ export function listUndeliveredOutboxQuery(db: Database, sessionId?: string | nu
 }
 
 export function commitWaitingResumeReplyTx(db: Database, input: {
+  expectedVersion?: number;
   flowId: string; steer?: { steerId?: string; text: string; targetRole?: string | null; createdAt?: string };
   consumedTurnKey?: string | null; ts: string;
 }): { steer?: FlowUserSteer } {
-  const row = db.query("SELECT status FROM flow_runs WHERE flow_id = ?").get(input.flowId) as { status: string } | null;
-  if (!row) throw new Error(`Unknown flowId "${input.flowId}".`);
+  assertStoredFlowVersion(db, input.flowId, input.expectedVersion);
   const savedSteer = input.steer ? runAppendFlowSteerTx(db, input.flowId, input.steer, input.ts, { allowCancelledResume: true }) : undefined;
   if (input.consumedTurnKey !== undefined && hasCol(db, "flow_runs", "waiting_consumed_turn_key")) {
     db.query("UPDATE flow_runs SET waiting_consumed_turn_key = COALESCE(?, waiting_consumed_turn_key), cancelled_from_status = NULL, updated_at = ? WHERE flow_id = ?")

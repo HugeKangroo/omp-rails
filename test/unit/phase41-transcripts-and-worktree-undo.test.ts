@@ -110,9 +110,14 @@ describe("Phase 2a: Specialist Transcript Persistence & Default Git Worktree San
       await commands.get("flow")!.handler(`diff ${res.flowId}`, ctx);
       expect(messages.at(-1)).toContain("+v2-from-sandbox");
 
-      // /flow undo reverts main workspace back to v1 in one command!
+      // Without an affirmative UI decision the registered command must leave both the file and receipt intact.
+      for (const prompt of [undefined, async () => false, async () => undefined]) {
+        await commands.get("flow")!.handler(`undo ${res.flowId}`, { ...ctx, ui: { confirm: prompt } });
+        expect(messages.at(-1)).toContain("放弃");
+        expect(readFileSync(path.join(cwd, "app.txt"), "utf8")).toContain("v2-from-sandbox");
+      }
       messages.length = 0;
-      await commands.get("flow")!.handler(`undo ${res.flowId}`, ctx);
+      await commands.get("flow")!.handler(`undo ${res.flowId}`, { ...ctx, hasUI: true, ui: { confirm: async () => true } });
       expect(messages.at(-1)).toContain("已撤回");
       expect(readFileSync(path.join(cwd, "app.txt"), "utf8")).toBe("v1\n");
     } finally {

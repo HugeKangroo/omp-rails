@@ -4,11 +4,12 @@ import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
 import { getReadOnlyIsolationMode } from "../core/sandbox.ts";
 import { formatStageTranscriptPreview, listFlowTranscriptFiles } from "../core/transcript.ts";
 import { auditDecisionTrail, formatDecisionTrail, getDecisionTrailPath } from "../flow/decision-trail.ts";
-import { inspectFlowDiff, undoFlowChanges } from "../flow/worktree.ts";
+import { flowDrawerReader, runChangeCommand } from "./flow-actions.ts";
 import { reconcileJobs } from "../jobs/runner.ts";
 import { cloneRoleSpec, deleteCustomRole, discoverRoles, hasBuiltinRole, listUserVisibleRoles, scaffoldRoleFile, serializeRoleYaml } from "../roles/loader.ts";
 import { describeFlowStatusAndAction } from "../ui/flow-graph-view.ts";
 import { openFlowRoomOverlay } from "../ui/flow-room.ts";
+import { studioRoleWrites, studioPackSettings } from "./studio-settings.ts";
 import { openRoleEditor, openRoleStudioHome, roleGroupBadge, type RoleStudioDeps } from "../ui/role-studio.ts";
 import { executeCancelFlow } from "./flow-tool.ts";
 import type { WorkspaceHub } from "./hub.ts";
@@ -163,7 +164,7 @@ function renderCoordStatusCard(
   return { uiText, cmdOutText };
 }
 
-export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { globalRolesDir: string; builtinRolesDir?: string }): void {
+export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { globalRolesDir: string; builtinRolesDir?: string; pluginLockPath?: string }): void {
   const completeRoleIds = (prefix: string, extras: readonly string[] = []) => {
     try {
       const baseCwd = path.resolve(pi?.cwd ?? process.cwd()), curWs = hub.listWorkspaces().find((w) => w.cwd === baseCwd);
@@ -283,6 +284,7 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
         const ws = hub.getWorkspace(ctx);
         ws.refresh(ctx);
         const studioDeps = (): RoleStudioDeps => ({
+          writes: studioRoleWrites, packs: studioPackSettings(ws, ctx, options.pluginLockPath),
           cwd: ws.cwd, globalRolesDir: ws.globalRolesDir, builtinRolesDir: ws.builtinRolesDir, pi, ctx, isProjectTrusted: ws.isTrusted,
           getRoles: () => ws.roles, refreshRoles: () => ws.refresh(ctx), getSettings: () => ws.settings,
           getActiveRoleId: () => ws.getSessionRoleId(ctx), activateRole: (id) => ws.applyActiveRole(id, ctx, true),
@@ -379,17 +381,17 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
   });
 
   pi.registerCommand("flow", {
-    description: "打开跨项目只读监控窗 (/flow)、查看进度 (/flow status)、变更对比 (/flow diff)、一键撤回 (/flow undo)、专员日志 (/flow logs)、审计轨迹 (/flow trail) 或紧急停止 (/flow cancel).",
+    description: "打开跨项目任务窗（默认只读） (/flow)、查看进度 (/flow status)、变更对比 (/flow diff)、确认应用或撤回 (/flow apply、/flow undo)、专员日志 (/flow logs)、审计轨迹 (/flow trail) 或紧急停止 (/flow cancel).",
     getArgumentCompletions: (prefix: string) => {
-      if (/^(?:cancel|trail|diff|undo|logs)\s+/i.test(prefix)) {
-        const head = prefix.match(/^(?:cancel|trail|diff|undo|logs)\s+/i)![0], q = prefix.slice(head.length).trim().toLowerCase();
+      if (/^(?:cancel|trail|diff|apply|undo|logs)\s+/i.test(prefix)) {
+        const head = prefix.match(/^(?:cancel|trail|diff|apply|undo|logs)\s+/i)![0], q = prefix.slice(head.length).trim().toLowerCase();
         const isCancel = /^cancel\s+/i.test(head);
         return hub.getAllFlowSummaries()
           .filter((s) => (!isCancel || s.status === "running" || s.resumable) && s.flowId && (!q || s.flowId.toLowerCase().startsWith(q)))
           .map((s) => ({ value: `${head}${s.flowId}`, label: s.flowId!, description: `${s.cwd} [${s.status}]` }));
       }
       const q = prefix.trim().toLowerCase();
-      const base = q ? ["status", "cancel", "diff", "undo", "logs", "trail"] : ["status", "cancel"];
+      const base = q ? ["status", "cancel", "diff", "apply", "undo", "logs", "trail"] : ["status", "cancel"];
       return base.filter((v) => !q || v.startsWith(q)).map((v) => ({ value: v, label: v }));
     },
     handler: async (args: string, ctx: any) => {
@@ -397,22 +399,11 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
         const ws = hub.getWorkspace(ctx); ws.refresh(ctx);
         const { head: first, rest: restRaw } = splitHeadAndRest(args);
         if (!first || first === "hub" || first === "room" || first === "monitor") {
-          return ctx?.hasUI ? openFlowRoomOverlay({ ctx, getTargets: () => hub.getMonitorTargets(ws) }) : ws.emitMessage(ctx, renderMultiProjectFlowStatus(hub, ws));
+          return ctx?.hasUI ? openFlowRoomOverlay({ ctx, getTargets: () => hub.getMonitorTargets(ws), getActions: flowDrawerReader(hub, ws, ctx) }) : ws.emitMessage(ctx, renderMultiProjectFlowStatus(hub, ws));
         }
         if (first === "status") return ws.emitMessage(ctx, renderMultiProjectFlowStatus(hub, ws));
-        if (first === "diff") {
-          const reqId = restRaw.trim() || undefined;
-          const targetWs = reqId ? (hub.findWorkspaceByFlowId(reqId, ctx) ?? ws) : ws;
-          const res = inspectFlowDiff(targetWs.cwd, reqId);
-          if (!res.ok) return ws.emitMessage(ctx, res.error ?? "未找到可查看的变更快照。");
-          return ws.emitMessage(ctx, [`Project: ${targetWs.cwd} · Flow: ${res.flowId}`, res.stat || "(无文件统计)", "", res.diff || "(无差异内容)"].join("\n"));
-        }
-        if (first === "undo") {
-          const reqId = restRaw.trim() || undefined;
-          const targetWs = reqId ? (hub.findWorkspaceByFlowId(reqId, ctx) ?? ws) : ws;
-          const res = undoFlowChanges(targetWs.cwd, reqId);
-          if (!res.ok) return ws.emitMessage(ctx, res.error ?? "无法撤回变更。");
-          return ws.emitMessage(ctx, `✓ 已撤回项目 ${targetWs.cwd} 中 Flow "${res.flowId}" 的已落地变更 (${res.restoredFiles?.join(", ") || "无文件"})。`);
+        if (first === "diff" || first === "apply" || first === "undo") {
+          return ws.emitMessage(ctx, await runChangeCommand(hub, ws, ctx, first, restRaw.trim() || undefined));
         }
         if (first === "logs" || first === "transcript") {
           const parts = restRaw.split(/\s+/).filter(Boolean);
@@ -447,7 +438,7 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           const res = await executeCancelFlow(hub, ws, { flowId: restRaw || undefined }, ctx);
           return ws.emitMessage(ctx, res.cancelled ? `已中止项目 ${res.cwd} 的协作 Flow (${res.flowId ?? "flow"})。` : (res.reason ?? "当前没有正在运行的协作 Flow。"));
         }
-        return ws.emitMessage(ctx, "用法: /flow | /flow status | /flow diff [flowId] | /flow undo [flowId] | /flow logs [flowId] | /flow trail [flowId] | /flow cancel [flowId]");
+        return ws.emitMessage(ctx, "用法: /flow | /flow status | /flow diff [flowId] | /flow apply [flowId] | /flow undo [flowId] | /flow logs [flowId] | /flow trail [flowId] | /flow cancel [flowId]");
       } catch (err) { hub.getWorkspace(ctx).emitMessage(ctx, err instanceof Error ? err.message : String(err)); }
     },
   });

@@ -27,8 +27,7 @@ export function cancelHint(a: Actions): [string, string] {
   return [yes ? `按 ${yes} 确认中止` : "确认键冲突，无法中止", `按 ${no} 放弃`];
 }
 
-export function flowHelp(mode: "list" | "detail", width: number, kb?: unknown) {
-  const a = resolveActions(mode, kb);
+export function flowHelp(mode: "list" | "detail", width: number, kb?: unknown, a = resolveActions(mode, kb)) {
   return [
     `快捷键帮助（当前页面为${mode === "list" ? "任务与专员列表" : "任务详情"}）`,
     "查看无任何副作用，关闭窗口绝不中断后台任务。",
@@ -54,13 +53,13 @@ export function flowFooter(a: Actions, width: number, filtered = false) {
     return width < 72 ? join(main, " ") : join([...main, close, nav(a) + " 选择", a.caption("next_project", "范围")]);
   }
   const tabs = join(["tab_1", "tab_2", "tab_3"].map(id => h(id)), "/");
-  return join([a.caption("escape"), close, help, a.caption("cancel_flow"), tabs && tabs + " 切标签", nav(a) + " 滚动"]);
+  return join([a.caption("drawer"), a.caption("escape"), close, help, a.caption("cancel_flow"), tabs && tabs + " 切标签", nav(a) + " 滚动"]);
 }
 
 export function previewActions(a: Actions) {
   if (a.focus === "search") return flowFooter(a, 0);
   const links = a.focus === "detail"
-    ? [a.caption("tab_2", "看对话记录"), a.caption("tab_3", "看技术与轨迹"), a.caption("cancel_flow")]
+    ? [a.caption("drawer"), a.caption("tab_2", "看对话记录"), a.caption("tab_3", "看技术与轨迹"), a.caption("cancel_flow")]
     : [a.caption("enter", "看完整详情"), a.caption("tab_3", "看技术与轨迹")];
   return join([...links, a.caption("quit", "关闭(不中断任务)"), a.caption("help")]);
 }
@@ -74,8 +73,8 @@ export function studioFooter(a: Actions, width: number, dirty = false) {
   ]);
   const open = a.caption("edit");
   const close = back + " 关闭面板";
-  const full = join([nav(a) + " 选择", open, a.caption("new"), a.caption("copy"), a.caption("off"), close, help]);
-  return Bun.stringWidth(full) <= width ? full : join([open, close, help, nav(a) + " 选择"]);
+  const full = join([nav(a) + " 选择", open, a.caption("new"), a.caption("copy"), a.caption("off"), close, a.caption("packs"), help]);
+  return Bun.stringWidth(full) <= width ? full : join([open, close, help, a.caption("packs"), nav(a) + " 选择"]);
 }
 
 export function studioHelp(focus: "role_list" | "role_tools", width: number, kb: unknown) {

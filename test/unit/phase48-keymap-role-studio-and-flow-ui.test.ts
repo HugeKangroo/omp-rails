@@ -1,7 +1,9 @@
+import { studioRoleWrites } from "../../src/omp/studio-settings.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { auditDecisionTrail } from "../../src/flow/decision-trail.ts";
 import { EnhanceStore } from "../../src/core/store.ts";
 import { FlowRoomManager } from "../../src/flow/state.ts";
 import { collectWorkspaceFlowSnapshots } from "../../src/omp/hub-helpers.ts";
@@ -80,6 +82,7 @@ describe("Phase 48: Keymap Protocol, Safe Role Studio, and Plain-Language /flow 
       selectHandler: (title: string, opts: string[]) => string | undefined,
       confirmResult = true,
     ) => ({
+      writes: studioRoleWrites,
       cwd,
       globalRolesDir: globalDir,
       builtinRolesDir: BUILTIN_ROLES_DIR,
@@ -125,7 +128,7 @@ describe("Phase 48: Keymap Protocol, Safe Role Studio, and Plain-Language /flow 
     expect(existsSync(path.join(cwd, ".omp", "roles", "reviewer.yaml"))).toBe(false);
 
     // 2b. Pressing 'a' then 'z' updates draft only (shows 草稿未保存), Esc discards with 0 disk writes;
-    //     pressing 'a' + Enter triggers confirmation showing target role, scope, and capability-to-list diff!
+    //     pressing 'a' + Enter triggers confirmation showing target role, scope and removal of the allowlist!
     let draftFrame = "";
     selectStep = 0;
     await openRoleEditor(
@@ -162,7 +165,8 @@ describe("Phase 48: Keymap Protocol, Safe Role Studio, and Plain-Language /flow 
     expect(confirmCalls).toHaveLength(1);
     expect(confirmCalls[0]).toContain("目标角色: reviewer");
     expect(confirmCalls[0]).toContain("保存范围: 全局");
-    expect(confirmCalls[0]).toContain("将从能力组转为显式工具列表");
+    expect(confirmCalls[0]).toContain("将移除能力组和显式工具白名单");
+    expect(confirmCalls[0]).not.toContain("转为显式工具列表");
     expect(existsSync(path.join(globalDir, "reviewer.yaml"))).toBe(false);
 
     // 2c. Role Studio home: Backspace/Delete never deletes; bare 'o' never exits; '?' opens help; narrow 72-col exact width!
@@ -227,6 +231,7 @@ describe("Phase 48: Keymap Protocol, Safe Role Studio, and Plain-Language /flow 
     const room = new FlowRoomManager(undefined, undefined, cwd);
     room.beginFlow({ flowId: "flw_cancel_1", goal: "预告片剪辑任务", roleChain: ["dev"] });
     const target: FlowMonitorTarget = {
+      cancelActive: ctx => room.cancelActiveFlow(ctx),
       cwd,
       room,
       getSnapshot: () => room.getSnapshot(),
@@ -337,6 +342,7 @@ describe("Phase 48: Keymap Protocol, Safe Role Studio, and Plain-Language /flow 
 
     const roomA = new FlowRoomManager(undefined, undefined, cwdA);
     const roomB = new FlowRoomManager(undefined, undefined, cwdB);
+    const auditStore = new EnhanceStore(path.join(cwdB, ".omp-enhance", "state.sqlite"));
     let wideAllFrame = "";
     let narrowSpecFrame = "";
     let techTabFrame = "";
@@ -382,9 +388,12 @@ describe("Phase 48: Keymap Protocol, Safe Role Studio, and Plain-Language /flow 
       },
       targets: [
         { cwd: cwdA, room: roomA, getSnapshot: () => runningSnap, listSnapshots: () => [runningSnap] },
-        { cwd: cwdB, room: roomB, getSnapshot: () => waitingSnap, listSnapshots: () => [waitingSnap] },
+        {
+          cwd: cwdB, room: roomB, getSnapshot: () => waitingSnap, listSnapshots: () => [waitingSnap],
+          audit: id => auditDecisionTrail(cwdB, id, auditStore),
+        },
       ],
-    });
+    }).finally(() => auditStore.close());
 
     // Priority order & plain Chinese without developer jargon in primary view
     expect(wideAllFrame.indexOf("最终封面风格定稿")).toBeLessThan(wideAllFrame.indexOf("整理剪辑素材"));

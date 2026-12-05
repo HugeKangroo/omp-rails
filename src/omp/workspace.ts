@@ -13,7 +13,7 @@ import { compileLinearChain, validateFlowGraph } from "../flow/graph.ts";
 import { createInitialFlowState } from "../flow/machine.ts";
 import { backupProtectedMediaBaselines } from "../flow/media-check.ts";
 import type { RoleSessionRunner, RoleSupervisorConfig } from "../flow/orchestrator.ts";
-import { FlowRoomManager, isCheckpointResumable, snapshotFromCheckpoint } from "../flow/state.ts";
+import { type ConfirmedResume, FlowRoomManager, isCheckpointResumable, snapshotFromCheckpoint } from "../flow/state.ts";
 import { SessionTrackerRegistry } from "../flow/tracker.ts";
 import { migrateLegacySubStateMachine } from "../flow/workflow.ts";
 import { createGitWorktreeManager, isGitRepo } from "../flow/worktree.ts";
@@ -44,7 +44,10 @@ export interface WorkspaceRuntime {
   }): Promise<{ started: true; flowId: string; cwd: string; background: true; status: "running"; roleChain: string[]; goal: string } | FlowRunResult | Record<string, unknown>>;
   resumeManagedFlow(
     ctx: any, background: boolean, signal?: AbortSignal, originWs?: ManagedWorkspace, targetFlowId?: string,
-    opts?: { pendingReply?: { sessionId: string; inputId: string }; targetNodeId?: string; replyText?: string; waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[]; preExistingWaitingIds?: string[] },
+    opts?: {
+      confirmed?: ConfirmedResume; pendingReply?: { sessionId: string; inputId: string }; targetNodeId?: string; replyText?: string;
+      waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[]; preExistingWaitingIds?: string[];
+    },
   ): Promise<{ resumed: true; flowId: string; cwd: string; startIndex: number; background: true; status: "running"; roleChain: string[] } | FlowRunResult>;
 }
 export interface BackgroundFlowSettlement {
@@ -490,7 +493,7 @@ export function createManagedWorkspace(
     resumeManagedFlow: async (c, background, signal, originWs, targetFlowId, opts) => {
       const effectiveFlowId = targetFlowId ?? room.getSnapshot().flowId;
       let cp = effectiveFlowId && !store.isClosed() ? store.getFlowCheckpoint(effectiveFlowId) : null;
-      if (cp?.status === "running" && (!room.hasActiveLeaseOwnership() || room.getSnapshot().flowId !== cp.flowId)) {
+      if (!opts?.confirmed && cp?.status === "running" && (!room.hasActiveLeaseOwnership() || room.getSnapshot().flowId !== cp.flowId)) {
         cp = store.reclaimDeadCheckpoint(cp.flowId) ?? cp;
       }
       if (targetFlowId && !cp && room.getSnapshot().flowId !== targetFlowId) {
@@ -514,7 +517,7 @@ export function createManagedWorkspace(
       });
       const wasPendingInputHeld = Boolean(cp?.status === "interrupted" && snapshotFromCheckpoint(cp, cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX));
       requireCapacity(originWs);
-      const plan = room.resumeFlow(c, targetFlowId);
+      const plan = room.resumeFlow(c, targetFlowId, opts?.confirmed);
       if (opts?.waitingConsumedTurnKey && !store.isClosed()) { try { store.commitWaitingResumeReply(plan.flowId, { consumedTurnKey: opts.waitingConsumedTurnKey }); } catch {} }
       if (opts?.consumedReplySteerIds?.length && !store.isClosed()) { try { store.markFlowSteersConsumed(plan.flowId, opts.consumedReplySteerIds, "human-resume"); } catch {} }
       let mandate: Mandate, initialHandoff: HandoffEnvelope | null;

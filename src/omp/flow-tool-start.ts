@@ -19,6 +19,7 @@ const asStringArray = (v: unknown): string[] | undefined => {
 };
 
 export interface StartFlowToolInput {
+  confirmedPlan?: { cwd: string; role: string; sourceFlowId: string };
   hub: WorkspaceHub; originWs: ManagedWorkspace; activeRole: RoleSpec | null; params: Record<string, unknown>;
   reqCwd?: string; ctx: any; signal?: AbortSignal; toolResult: (payload: unknown, isError?: boolean) => unknown;
 }
@@ -86,7 +87,10 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
       : `Automatic Flow dispatch is disabled (flowRoutingMode=manual, source=${src.layer}${src.filePath ? ` ${src.filePath}` : ""}). Enable auto or ask in /settings → Plugins → omp-enhance.`;
     return toolResult({ started: false, blockedByRoutingMode: "manual", effectiveRoutingModeSource: src, blockedWorkspaceCwd: culprit.cwd, suggestion });
   }
-  if (effectiveRoutingMode === "ask") {
+  const plan = input.confirmedPlan;
+  const confirmedHere = plan && plan.cwd === targetWs.cwd && plan.sourceFlowId === verifyFromFlowId
+    && roles.length === 1 && roles[0]?.id === plan.role;
+  if (effectiveRoutingMode === "ask" && !confirmedHere) {
     const planSummary = isGraphMode ? formatGraphWavesSummary(spec, validation) : roles.map((r) => r.id).join(" → ");
     if (ctx?.hasUI) {
       if (typeof ctx?.ui?.confirm !== "function") return toolResult({ started: false, declined: true, reason: "Interactive confirmation unavailable under flowRoutingMode=ask." });

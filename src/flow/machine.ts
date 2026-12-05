@@ -27,12 +27,14 @@ const SETTLED_FLOW_STATUSES = new Set([
 ]);
 
 const RESUMABLE_FLOW_STATUSES = new Set([
-  "waiting_input", "interrupted", "failed", "cancelled",
+  "waiting_input", "interrupted", "failed", "cancelled", "blocked",
 ]);
 
 /** True when the current execution loop has reached a settled outcome (note: failed/cancelled remain explicitly resumable via FLOW_RESUME). */
 export const isFlowTerminal = (status: FlowMachineState["status"]): boolean => SETTLED_FLOW_STATUSES.has(status);
-export const isFlowResumable = (status: FlowMachineState["status"]): boolean => RESUMABLE_FLOW_STATUSES.has(status);
+export const isFlowResumable = (status: string): boolean => RESUMABLE_FLOW_STATUSES.has(status);
+
+export const retryableNode = (status: string) => ["ready", "running", "failed", "cancelled", "blocked"].includes(status);
 
 function isStaleNodeEvent(state: FlowMachineState, nodeId: string, eventStageId?: string): boolean {
   const rt = state.nodes[nodeId];
@@ -136,7 +138,7 @@ export function transitionFlow(
         if (!tRt) return { state: next, commands };
         const unmet = getUnmetResumeDependencies(next, event.targetNodeId);
         const eligible = tRt.status === "waiting_input" || (
-          (tRt.status === "ready" || tRt.status === "running" || tRt.status === "failed" || tRt.status === "cancelled") &&
+          retryableNode(tRt.status) &&
           unmet.length === 0
         );
         if (!eligible) {
@@ -152,7 +154,7 @@ export function transitionFlow(
           ? waitingNodes
           : next.nodeOrder.filter((id) => {
               const st = next.nodes[id]!.status;
-              return st === "ready" || st === "running" || st === "failed" || st === "cancelled";
+              return retryableNode(st);
             });
 
       const appendHumanReply = (id: string, prompt: string | null | undefined, decision: string) => {

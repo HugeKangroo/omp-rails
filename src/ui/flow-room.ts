@@ -1,3 +1,4 @@
+import { FlowActionDrawer, type FlowDrawerModel } from "./flow-action-drawer.ts";
 import { resolveActions } from "./overlay-actions.ts";
 import { cancelHint, flowFooter } from "./overlay-hints.ts";
 import { normalizeFlowSearch } from "../core/flow-search.ts";
@@ -26,6 +27,7 @@ export {
   type FlowMonitorTarget, type FlowRoomSnapshot, type FlowRoomStatus, type FlowRoomUiAdapter, type MonitorInputEvent,
 };
 export interface FlowRoomOverlayDeps {
+  getActions?: (item: FlowTaskEntry) => Promise<FlowDrawerModel>;
   ctx: any; room?: FlowRoomManager; targets?: readonly FlowMonitorTarget[]; getTargets?: () => readonly FlowMonitorTarget[];
 }
 
@@ -90,10 +92,10 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       if (disposed) return;
       const prevSig = lastSig;
       const hadLive = cachedBuckets.some((b) => b.snaps.some((s) => s.status === "running" || Boolean(s.remoteOwnerPid)));
-      try { ensureCache(true); } catch { return; }
+      try { ensureCache(true); drawer?.tick(); } catch { return; }
       if (hadLive || lastSig !== prevSig) rr();
     }, 400);
-    const cleanup = () => { disposed = true; clearInterval(timer); for (const u of unsubs.values()) u(); unsubs.clear(); };
+    const cleanup = () => { disposed = true; drawer?.close(); clearInterval(timer); for (const u of unsubs.values()) u(); unsubs.clear(); };
 
     const syncEntryCursor = (entries: readonly { id: string }[]): number => {
       if (entries.length === 0) { entryCursor = 0; selectedEntryId = null; return 0; }
@@ -186,12 +188,39 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       return { ...tree, idx, selected: tree.items[idx] };
     };
 
-    const actionsNow = () => resolveActions(showHelp ? "help" : searchMode ? "search" : pendingCancel ? "cancel_confirm" : mode, kb);
+    const quit = () => { cleanup(); done(undefined); };
+    const drawer = deps.getActions && new FlowActionDrawer({
+      kb, getActions: deps.getActions, quit,
+      redraw: () => { if (!disposed) rr(); },
+      invalidate: () => { cacheDirty = true; if (!disposed) rr(); },
+      current(fresh) {
+        ensureCache(fresh);
+        const selected = resolveSelection().selected;
+        if (!selected?.snap?.flowId) return;
+        const bucket = cachedBuckets.find(b => b.target.cwd === selected.cwd);
+        if (!bucket) return;
+        if (fresh && !bucket.snaps.some(s => s.flowId === selected.snap?.flowId)
+            && !bucket.target.room.getPersistedSnapshotById?.(selected.snap.flowId)) return;
+        return selected;
+      },
+    });
+    const browseActions = () => {
+      if (mode === "list") return resolveActions(mode, kb);
+      const snap = resolveSelection().selected?.snap, disabled: string[] = [];
+      if (!drawer || !snap?.flowId) disabled.push("drawer");
+      if (!snap?.flowId || snap.remoteOwnerPid || !["running", "waiting_input", "interrupted"].includes(snap.status)) disabled.push("cancel_flow");
+      return resolveActions(mode, kb, disabled);
+    };
+    const actionsNow = () => {
+      if (showHelp || searchMode || pendingCancel) return resolveActions(showHelp ? "help" : searchMode ? "search" : "cancel_confirm", kb);
+      return browseActions();
+    };
 
     return {
       get focused() { return focused; }, set focused(v: boolean) { focused = v; },
       capturesInput() { return true; }, invalidate() {}, dispose() { cleanup(); },
       handleInput(data: string) {
+        if (drawer?.active) return drawer.handle(data);
         const actions = actionsNow(), { action: key, text } = actions.read(data);
         if (searchMode) {
           if (key === "escape") { searchMode = false; searchQuery = ""; return rr(); }
@@ -201,7 +230,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
           return;
         }
         if (!key) return;
-        if (key === "quit") { cleanup(); return done(undefined); }
+        if (key === "quit") return quit();
 
         if (showHelp) {
           if (key === "escape") {
@@ -229,7 +258,9 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
               statusNote = `⚠ 任务状态已变化（当前: ${liveSnap.status}），已取消中止操作`; return rr();
             }
             if (tgt.room.hasActiveLeaseOwnership() && tgt.room.getSnapshot().flowId === bound.flowId) {
-              void tgt.room.cancelActiveFlow(deps.ctx).then(
+              const cancel = tgt.cancelActive;
+              if (!cancel) { statusNote = "当前视图没有中止权限。"; return rr(); }
+              void cancel(deps.ctx).then(
                 (ok) => { cacheDirty = true; statusNote = ok ? "⏹ 已发送安全中止指令" : "当前任务未在运行"; rr(); },
                 (e) => { cacheDirty = true; statusNote = `✕ ${e instanceof Error ? e.message : String(e)}`; rr(); },
               );
@@ -296,6 +327,11 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         if (key === "escape") {
           mode = "list"; detailScroll = 0; pendingCancel = null; pinnedDetail = null; selectedEntryId = null; timelineCursorPinnedByUser = false; statusNote = ""; return rr();
         }
+        if (key === "drawer" && selected && drawer) {
+          statusNote = "";
+          drawer.open(selected);
+          return;
+        }
         const tabOrder: FlowDetailTab[] = ["overview", "timeline", "trail"];
         if (key === "tab_1" || key === "tab_2" || key === "tab_3") {
           detailTab = tabOrder[key === "tab_1" ? 0 : key === "tab_2" ? 1 : 2]!;
@@ -345,7 +381,8 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         }
       },
       render(width: number): string[] {
-        const inner = Math.max(24, width - 4), bodyRows = 14, wide = width >= 88;
+        if (drawer?.active) return drawer.render(width, fg);
+        const inner = Math.max(8, width - 4), bodyRows = 14, wide = width >= 88;
         const boxRow = (txt: string) => `${fg("border", "│")} ${txt} ${fg("border", "│")}`;
         const { items, idx, selected, otherCount, waitingCount, runningCount } = resolveSelection();
         if (mode === "detail" && !pendingCancel && (!selected || !selected.snap)) mode = "list";
@@ -361,7 +398,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         const closeHint = searchQuery ? actions.hint("quit") : cancelKey;
         const backBadge = `← 返回(${cancelKey}) · 关闭(${actions.hint("quit")})`;
         if (showHelp) {
-          const helpLines = buildFlowHelpLines(mode, inner, kb);
+          const helpLines = buildFlowHelpLines(mode, inner, kb, browseActions());
           helpScroll = Math.min(helpScroll, Math.max(0, helpLines.length - bodyRows));
           const out = [fg("border", `╭─ ${padLeftCell("/flow 监控窗快捷键与边界说明", inner - 2)} ─╮`)];
           for (let r = 0; r < bodyRows; r++) out.push(boxRow(padLeftCell(helpLines[helpScroll + r] ?? "", inner)));
@@ -476,7 +513,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
           }
         } else {
           const allLines = detailTab === "trail"
-            ? buildTechnicalDetailsLines(item, inner, theme)
+            ? buildTechnicalDetailsLines(item, inner, theme, cachedTargets.find(t => t.cwd === item.cwd)?.audit)
             : buildTaskPreviewLines(item, inner, { inDetail: true, multiProject, actions });
           detailScroll = Math.min(detailScroll, Math.max(0, allLines.length - bodyRows));
           for (let r = 0; r < bodyRows; r++) out.push(boxRow(padLeftCell(allLines[detailScroll + r] ?? "", inner)));

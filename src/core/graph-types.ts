@@ -136,6 +136,7 @@ export interface PendingLanding {
 }
 
 export interface FlowMachineState {
+  previewBase?: { base: string; index: string };
   pendingLanding?: PendingLanding;
   mainWorkspaceModified?: boolean;
   pendingBudgetPause?: BudgetPause;

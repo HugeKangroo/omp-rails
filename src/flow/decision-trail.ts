@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { FlowCommand, FlowEvent, FlowMachineState } from "../core/graph-types.ts";
 import type { EnhanceStore } from "../core/store.ts";
-import type { HandoffEnvelope } from "../core/types.ts";
+import type { FlowStageTrace, HandoffEnvelope } from "../core/types.ts";
 
 export const DECISION_TRAIL_HEADER = "ts\tphase\tdecision\twhy\tevidence\tresult";
 const FORMULA_PREFIX_RE = /^[=+\-@]/;
@@ -54,13 +54,36 @@ export function auditDecisionTrail(cwd: string, flowId: string, store?: EnhanceS
   const rows = readDecisionTrail(cwd, flowId);
   const issues: DecisionTrailAuditIssue[] = [];
   const storeReady = Boolean(store && !store.isClosed());
+  const checkpoint = storeReady ? store!.getFlowCheckpoint(flowId) : null;
+  let stages: FlowStageTrace[] = [];
+  if (checkpoint) {
+    try { stages = JSON.parse(checkpoint.snapshotJson).stages ?? []; } catch { /* no matching stage below */ }
+  }
+  const byId = new Map(stages.map(stage => [stage.stageId, stage]));
   rows.forEach((row, idx) => {
     const line = idx + 2;
     if (!row.phase || !row.decision || !row.result) issues.push({ line, reason: "Missing required phase/decision/result cell.", row });
     if (!row.evidence) issues.push({ line, reason: "Missing evidence pointer.", row });
     else if (storeReady && row.evidence.startsWith("handoff:")) {
       const hid = row.evidence.slice("handoff:".length).trim();
-      if (!hid || !store!.getHandoff(hid)) issues.push({ line, reason: `Unverifiable handoff evidence "${row.evidence}" not found in store.`, row });
+      const env = hid && store!.getHandoff(hid);
+      const issue = (reason: string) => issues.push({ line, reason, row });
+      if (!env) { issue(`Unverifiable handoff evidence "${row.evidence}" not found in store.`); return; }
+      if (checkpoint && env.mandateId !== checkpoint.mandateId) issue(`交接 ${hid} 属于另一项委托`);
+      if (env.nodeId && row.decision.startsWith("node:") && row.decision.slice(5) !== env.nodeId) issue(`交接节点不匹配 ${env.nodeId}`);
+      const stage = env.stageId ? byId.get(env.stageId) : undefined;
+      // Synthetic gates and legacy receipts can lack a recorded role turn.
+      if (checkpoint && env.stageId && !env.isGateHandoff && !stage) issue(`未找到交接阶段 stage_id=${env.stageId}`);
+      if (stage?.nodeId && env.nodeId && stage.nodeId !== env.nodeId) issue(`交接阶段与节点不匹配 ${stage.stageId}`);
+      for (const proof of env.verificationEvidence ?? []) {
+        if (proof.stageId && env.stageId && proof.stageId !== env.stageId) issue(`工具证据阶段不匹配 ${proof.stageId}`);
+        if (!stage || env.isGateHandoff) continue;
+        const call = stage.calls.find(c => c.toolCallId === proof.toolCallId);
+        if (!call || (call.stageId && call.stageId !== stage.stageId)
+          || (call.command && call.command !== proof.command) || (call.exitCode != null && call.exitCode !== proof.exitCode)) {
+          issue(`无法核对阶段 ${stage.stageId} 的工具证据 ${proof.toolCallId}`);
+        }
+      }
     }
   });
   return { ok: issues.length === 0, path: filePath, exists: true, rows, issues };

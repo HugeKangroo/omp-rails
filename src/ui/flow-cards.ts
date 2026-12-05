@@ -1,7 +1,6 @@
 import path from "node:path";
-import { formatStageTranscriptPreview } from "../core/transcript.ts";
 import type { ObservedToolCall, RoomEntry } from "../core/types.ts";
-import { auditDecisionTrail } from "../flow/decision-trail.ts";
+import type { auditDecisionTrail } from "../flow/decision-trail.ts";
 import { snapshotPendingItems } from "../flow/state-helpers.ts";
 export { snapshotPendingItems };
 import type { FlowRoomManager, FlowRoomSnapshot, FlowRoomUiAdapter } from "../flow/state.ts";
@@ -21,6 +20,8 @@ export interface FlowMonitorTarget {
   room: FlowRoomManager;
   getSnapshot?: () => FlowRoomSnapshot;
   listSnapshots?: () => FlowRoomSnapshot[];
+  audit?: (flowId: string) => ReturnType<typeof auditDecisionTrail>;
+  cancelActive?: (ctx: unknown) => Promise<boolean>;
   cancelFlowById?: (
     flowId: string,
     guard?: { expectedStatus?: string; expectedUpdatedAt?: string | null },
@@ -240,10 +241,13 @@ export function buildEntryStageDetailLines(snap: FlowRoomSnapshot, selected: Roo
   return out;
 }
 
-export function buildDecisionTrailViewLines(cwd: string, flowId: string | null, width: number): string[] {
+export function buildDecisionTrailViewLines(cwd: string, flowId: string | null, width: number, read?: FlowMonitorTarget["audit"]): string[] {
   const w = Math.max(20, width);
   if (!flowId) return ["当前任务暂无 Flow ID，无法加载决策轨迹。"];
-  const audit = auditDecisionTrail(cwd, flowId);
+  if (!read) return [`当前项目未接入决策审计 · ${cwd}`];
+  let audit: ReturnType<typeof auditDecisionTrail>;
+  try { audit = read(flowId); }
+  catch (error) { return wrapPlainText(`决策审计不可用 · ${String(error)}`, w, 3); }
   if (!audit.exists) return ["尚未生成决策审计轨迹 (decisions.tsv)", ...wrapPlainText(`预期路径: ${audit.path}`, w, 2)];
   const badge = audit.ok ? `✓ 审计通过 (${audit.rows.length} 条)` : `⚠ ${audit.issues.length} 项异常 (${audit.rows.length} 条)`;
   const out = [`决策轨迹 · ${badge}`, ...wrapPlainText(`路径: ${audit.path}`, w, 2), "─".repeat(Math.min(36, w))];
@@ -254,10 +258,10 @@ export function buildDecisionTrailViewLines(cwd: string, flowId: string | null, 
   return out;
 }
 
-export function buildTechnicalDetailsLines(item: FlowTaskEntry, width: number, theme?: any): string[] {
+export function buildTechnicalDetailsLines(item: FlowTaskEntry, width: number, theme?: any, audit?: FlowMonitorTarget["audit"]): string[] {
   const w = Math.max(20, width), snap = item.snap!;
   const out: string[] = [
-    ...buildDecisionTrailViewLines(item.cwd, snap.flowId, w),
+    ...buildDecisionTrailViewLines(item.cwd, snap.flowId, w, audit),
     "",
     "─".repeat(Math.min(36, w)),
     `技术诊断 · Flow: ${snap.flowId ?? "(无)"}`,
@@ -278,9 +282,6 @@ export function buildTechnicalDetailsLines(item: FlowTaskEntry, width: number, t
     const transcriptPath = targetStage.transcriptPath ?? targetStage.envelope?.transcriptPath;
     if (transcriptPath) {
       out.push(`对话日志: ${transcriptPath}`);
-      for (const line of formatStageTranscriptPreview(item.cwd, transcriptPath, 6).slice(1, 6)) {
-        out.push(...wrapPlainText(`  ${line}`, w, 2));
-      }
     }
   }
   return out;

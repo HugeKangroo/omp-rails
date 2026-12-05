@@ -53,6 +53,21 @@ function studio(focus: "role_list" | "role_tools"): OverlayActionSpec[] {
   ];
 }
 
+function confirmation(focus: "cancel_confirm" | "drawer_confirm", label: string): OverlayActionSpec[] {
+  return [
+    { focus, id: "confirm_no", label: "放弃", host: [cancel, confirm], keys: ["n"], fallback: ["Ctrl+B", "Ctrl+U"] },
+    { focus, id: "confirm_yes", label, fallback: ["y", "Ctrl+Y", "Ctrl+G", "Ctrl+K"], sideEffect: "destructive" },
+  ];
+}
+
+function drawerBrowse(focus: "drawer" | "drawer_output"): OverlayActionSpec[] {
+  return [
+    ...navigation(focus), ...pages(focus),
+    { focus, id: "escape", label: "返回", host: [cancel], fallback: ["b", "Ctrl+B"] },
+    { focus, id: "quit", label: "关闭", keys: quit, fallback: ["Ctrl+Q", "Ctrl+W"] },
+  ];
+}
+
 export const overlayActions: readonly OverlayActionSpec[] = [
   ...browse("list"),
   { focus: "list", id: "enter", label: "打开任务或专员详情", compact: "详情", host: [confirm], fallback: ["o", "Ctrl+O"] },
@@ -61,12 +76,20 @@ export const overlayActions: readonly OverlayActionSpec[] = [
   { focus: "search", id: "escape", label: "清除并返回", host: [cancel], fallback: ["Ctrl+U", "Ctrl+B"] },
   { focus: "search", id: "enter", label: "保留筛选", host: [confirm], fallback: ["Ctrl+G", "Ctrl+O"] },
   { focus: "search", id: "erase", label: "删除末字", keys: ["Backspace"], acceptRepeat: true },
-  { focus: "cancel_confirm", id: "confirm_no", label: "放弃", host: [cancel, confirm], keys: ["n"] },
-  { focus: "cancel_confirm", id: "confirm_yes", label: "确认中止", fallback: ["y", "Ctrl+Y", "Ctrl+G", "Ctrl+K"], sideEffect: "destructive" },
+  { focus: "detail", id: "drawer", label: "打开任务操作与日志", compact: "操作", fallback: ["a", "Ctrl+A", "Ctrl+O"] },
+  ...drawerBrowse("drawer"), ...drawerBrowse("drawer_output"),
+  { focus: "drawer", id: "enter", label: "选择", host: [confirm], fallback: ["o", "Ctrl+O"] },
+  { focus: "drawer_input", id: "escape", label: "返回", host: [cancel], fallback: ["Ctrl+U", "Ctrl+B"] },
+  { focus: "drawer_input", id: "enter", label: "核对回复", host: [confirm], fallback: ["Ctrl+G", "Ctrl+O"] },
+  { focus: "drawer_input", id: "erase", label: "删字", keys: ["Backspace"], acceptRepeat: true },
+  ...confirmation("cancel_confirm", "确认中止"),
+  ...confirmation("drawer_confirm", "确认执行"), ...navigation("drawer_confirm"), ...pages("drawer_confirm"),
+  { focus: "drawer_confirm", id: "quit", label: "关闭", keys: quit, fallback: ["Ctrl+Q", "Ctrl+W"] },
   ...navigation("help"), ...pages("help"),
   { focus: "help", id: "escape", label: "返回", host: [cancel], keys: ["?"], fallback: ["Ctrl+B"] },
   { focus: "help", id: "quit", label: "关闭", keys: quit },
   ...studio("role_list"),
+  { focus: "role_list", id: "packs", label: "特化包开关", keys: ["p", "P"] },
   { focus: "role_list", id: "edit", label: "打开配置", host: [confirm, ["tui.input.submit"], tab, ["tui.editor.cursorRight", "→"]], keys: ["e", "E"] },
   { focus: "role_list", id: "new", label: "新建", keys: ["n", "N"] },
   { focus: "role_list", id: "copy", label: "拷贝", keys: ["c", "C"] },
@@ -74,9 +97,9 @@ export const overlayActions: readonly OverlayActionSpec[] = [
   { focus: "role_list", id: "off", label: "退回标准OMP", keys: ["x", "X"], sideEffect: "mutate" },
   ...studio("role_tools"),
   { focus: "role_tools", id: "save", label: "保存改动，无改动直接返回", host: [confirm, ["tui.input.submit"]], fallback: ["Ctrl+G", "Ctrl+S"], sideEffect: "mutate" },
-  { focus: "role_tools", id: "toggle", label: "勾选或取消单个工具", compact: "改草稿", keys: ["Space"], sideEffect: "draft" },
+  { focus: "role_tools", id: "toggle", label: "勾选或取消当前项", compact: "改草稿", keys: ["Space"], sideEffect: "draft" },
   { focus: "role_tools", id: "all", label: "草稿设为不限制", compact: "不限制", keys: ["a", "A"], sideEffect: "draft" },
-  { focus: "role_tools", id: "none", label: "草稿禁用全部工具", compact: "全禁", keys: ["z", "Z"], sideEffect: "draft" },
+  { focus: "role_tools", id: "none", label: "清空当前组的勾选", compact: "清空", keys: ["z", "Z"], sideEffect: "draft" },
 ];
 
 const aliases: Record<string, string> = { esc: "escape", "↑": "up", "↓": "down", "←": "left", "→": "right", pgup: "pageup", pgdn: "pagedown", "shift+?": "?" };
@@ -88,8 +111,8 @@ function canonical(key: string) {
 // Resolve once per frame/input, so live host changes are reflected on both sides.
 // Reserve host bindings first, then local aliases, then the first free fallback.
 // A collision in the confirmation dialog always belongs to the safe action.
-export function resolveActions(focus: OverlayFocus, kb?: unknown) {
-  const specs = overlayActions.filter(a => a.focus === focus);
+export function resolveActions(focus: OverlayFocus, kb?: unknown, disabled: readonly string[] = []) {
+  const specs = overlayActions.filter(a => a.focus === focus && !disabled.includes(a.id));
   const owner = new Map<string, OverlayActionSpec>();
   const keys = new Map<string, string[]>();
   const opaque: { spec: OverlayActionSpec; host: string }[] = [];
@@ -137,10 +160,9 @@ export function resolveActions(focus: OverlayFocus, kb?: unknown) {
       : ev?.kind === "text" && [...ev.text].length === 1 ? owner.get(canonical(ev.text)) : undefined;
     // A suppressed repeat of a bound letter must not leak into search text.
     const suppressed = ev?.kind === "key" && ev.isRepeat && (!spec?.acceptRepeat || spec.sideEffect);
-    return {
-      action: spec && !suppressed ? spec.id : null,
-      text: focus === "search" && !spec ? searchText(ev) : null,
-    };
+    const editable = !spec && (focus === "search" || focus === "drawer_input");
+    const text = editable && focus === "drawer_input" && ev?.kind === "paste" ? ev.text : editable ? searchText(ev) : null;
+    return { action: spec && !suppressed ? spec.id : null, text };
   }
   function hint(id: string, count = 1) {
     return formatHostKeyHint((keys.get(id) ?? []).slice(0, count));

@@ -1,3 +1,4 @@
+import { studioRoleWrites } from "../../src/omp/studio-settings.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +8,7 @@ import { DEFAULT_READONLY_TOOLS, resolveRoleActiveTools } from "../../src/core/p
 import { loadEnhanceSettingsWithSources } from "../../src/core/settings.ts";
 import { EnhanceStore } from "../../src/core/store.ts";
 import type { ObservedToolCall, RoleSpec } from "../../src/core/types.ts";
-import { appendDecisionTrailRow } from "../../src/flow/decision-trail.ts";
+import { appendDecisionTrailRow, auditDecisionTrail } from "../../src/flow/decision-trail.ts";
 import { findUnresolvedTaskToolGaps } from "../../src/flow/evidence.ts";
 import { createAndVerifyHandoff } from "../../src/flow/handoff.ts";
 import type { RoleSessionRunner } from "../../src/flow/orchestrator.ts";
@@ -315,6 +316,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     ];
     let roToolsSnapshot: string[] = [];
     const deps: RoleStudioDeps = {
+      writes: studioRoleWrites,
       cwd, globalRolesDir: globalDir, builtinRolesDir: BUILTIN_ROLES_DIR, pi, isProjectTrusted: true,
       ctx: {
         cwd, hasUI: true,
@@ -491,6 +493,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     const roomA = new FlowRoomManager(undefined, undefined, cwdA);
     roomA.beginFlow({ flowId: "flow-tui-a", goal: "景天转面小样制作", roleChain: ["dev"] });
     const roomB = new FlowRoomManager(undefined, undefined, cwdB);
+    const auditStore = new EnhanceStore(path.join(cwdA, ".omp-enhance", "state.sqlite"));
     const remoteBTarget: FlowMonitorTarget = {
       cwd: cwdB, room: roomB,
       getSnapshot: () => ({
@@ -552,8 +555,8 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
           },
         },
       },
-      targets: [{ cwd: cwdA, room: roomA }, remoteBTarget],
-    });
+      targets: [{ cwd: cwdA, room: roomA, audit: id => auditDecisionTrail(cwdA, id, auditStore) }, remoteBTarget],
+    }).finally(() => auditStore.close());
     expect(notifications).toEqual([]);
 
     // /coord btw enforces tool-level read-only lock for one turn even when /coord is off!

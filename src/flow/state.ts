@@ -8,12 +8,12 @@ import { buildFlowGraphSnapshot } from "./machine.ts";
 import { abandonSettlement, appendDuringSettlement, prepareRoomSettlement, type RoomOutcome } from "./state-settlement.ts";
 import {
   acquireFlowRoomLease, applyStageEndToRoom, buildPersistedFlowCheckpoint, cloneFlowRoomSnapshot, computeMaxIdSeq, drainPendingFlowSteers,
-  extractReusedHandoffIdsFromMachineJson, findMatchingActiveControl, formatWorkerSteerPayload, isCheckpointResumable, markInterruptedStagesAndEntries, parseDirectedSteer, recoverInterruptedMachineJson,
-  snapshotFromCheckpoint, syncSteerRecord, updateJsonGoalField, type ActiveStageControls, type FlowObserver, type FlowRoomSnapshot, type StageTurnSummaryLike,
+  extractReusedHandoffIdsFromMachineJson, findMatchingActiveControl, formatWorkerSteerPayload, isCheckpointResumable, resumableStatus, markInterruptedStagesAndEntries, parseDirectedSteer, recoverInterruptedMachineJson,
+  snapshotFromCheckpoint, syncSteerRecord, updateJsonGoalField, type ActiveStageControls, type ConfirmedResume, type FlowObserver, type FlowRoomSnapshot, type StageTurnSummaryLike,
 } from "./state-helpers.ts";
 
 export { isCheckpointResumable, parseDirectedSteer, snapshotFromCheckpoint };
-export type { ActiveStageControls, FlowObserver, FlowRoomSnapshot, StageTurnSummaryLike, FlowRoomStatus };
+export type { ActiveStageControls, ConfirmedResume, FlowObserver, FlowRoomSnapshot, StageTurnSummaryLike, FlowRoomStatus };
 export interface FlowRoomUiAdapter {
   mountWidget?: (room: FlowRoomManager, ctx?: any) => void; clearWidget?: (ctx?: any) => void;
   sendSummaryCard?: (snapshot: FlowRoomSnapshot, summary: string, ctx?: any) => void; requestRender?: () => void;
@@ -81,7 +81,7 @@ export class FlowRoomManager {
   }
   isResumable(): boolean {
     return Boolean(this.flowId && this.mandateId && this.roleChain.length > 0 && (this.graphSnapshot !== null || this.currentIndex < this.roleChain.length) &&
-      (this.status === "waiting_input" || this.status === "interrupted" || this.status === "failed" || this.status === "cancelled"));
+      resumableStatus(this.status, this.machineStateJson));
   }
 
   subscribe(fn: () => void): () => void { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; }
@@ -301,7 +301,7 @@ export class FlowRoomManager {
     return this.flowId;
   }
 
-  resumeFlow(ctx?: any, targetFlowId?: string): {
+  resumeFlow(ctx?: any, targetFlowId?: string, confirmed?: ConfirmedResume): {
     flowId: string; mandateId: string; roleChain: string[]; startIndex: number; repairRound: number;
     lastHandoffId: string | null; maxRepairRounds: number; initialStageSeq: number; lastRejectionSig: string | null;
   } {
@@ -309,14 +309,14 @@ export class FlowRoomManager {
     const effectiveId = targetFlowId ?? this.flowId;
     let cp: PersistedFlowCheckpoint | null = null;
     if (this.store && !this.store.isClosed() && effectiveId) {
-      cp = this.store.reclaimDeadCheckpoint(effectiveId);
+      cp = confirmed ? this.store.getFlowCheckpoint(effectiveId) : this.store.reclaimDeadCheckpoint(effectiveId);
       if (cp && !isCheckpointResumable(cp)) throw new Error(`Flow "${effectiveId}" 当前状态为 ${cp.status}，无法断点续跑。`);
       if (!cp && targetFlowId && targetFlowId !== this.flowId) throw new Error(`Unknown flowId "${targetFlowId}".`);
     }
     if (!cp && !this.isResumable()) throw new Error("当前没有可断点续跑的中断/失败 Flow。");
     const leaseFlowId = cp?.flowId ?? effectiveId!;
     const resumeLeaseMode = cp?.leaseMode ?? this.leaseMode;
-    const acq = acquireFlowRoomLease(this.store, leaseFlowId, resumeLeaseMode, this.selfStartToken);
+    const acq = acquireFlowRoomLease(this.store, leaseFlowId, resumeLeaseMode, this.selfStartToken, confirmed);
     if (this.store && !this.store.isClosed()) { cp = this.store.getFlowCheckpoint(leaseFlowId) ?? cp; if (cp) this.applyCheckpointState(cp); }
     this.leaseToken = acq.leaseToken; this.stateVersion = acq.stateVersion;
 

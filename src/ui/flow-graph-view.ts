@@ -467,7 +467,9 @@ export function buildTaskPreviewLines(
     const replyHint = opts?.multiProject
       ? `${close} 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
       : `${close} 关闭窗口回到主聊天框直接回复即可`;
-    out.push(...wrapPlainText(`  如何回复: ${replyHint}`, w, 2));
+    const drawer = actions.hint("drawer");
+    const reply = drawer ? `按 ${drawer} 查看回复选项，或${replyHint}` : replyHint;
+    out.push(...wrapPlainText(`  如何回复: ${reply}`, w, 2));
   } else if (coordQs.length > 0) {
     out.push("待总秘书确认（无需你操作）:");
     for (const q of coordQs.slice(0, 3)) out.push(...wrapPlainText(`  ? ${q}`, w, 3));

@@ -1,3 +1,4 @@
+import { studioRoleWrites } from "../../src/omp/studio-settings.ts";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -27,6 +28,7 @@ export function studioTests() {
     };
 
     const makeDeps = (ctx: any): RoleStudioDeps => ({
+      writes: studioRoleWrites,
       cwd,
       globalRolesDir: globalDir,
       builtinRolesDir,

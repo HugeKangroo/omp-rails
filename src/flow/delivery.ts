@@ -88,11 +88,11 @@ function land(
   const mainWorkspaceModified = Boolean(state.mainWorkspaceModified || applied?.mainWorkspaceModified);
   let preview: ReturnType<WorktreeManagerLike["publishPreview"]> | undefined;
   if (!applied?.ok) {
-    try { preview = manager.publishPreview({ cwd, flowId, commitSha }); }
+    try { preview = manager.publishPreview({ cwd, flowId, commitSha, baseRef }); }
     catch (err) { preview = { ok: false, error: String(err) }; }
   }
   const mergedRef = preview?.ok ? preview.branch : null;
-  const result = { ...state, mergedCommitSha: commitSha, mergedRef, mainWorkspaceModified };
+  const result = { ...state, mergedCommitSha: commitSha, mergedRef, mainWorkspaceModified, previewBase: preview?.ok ? preview.previewBase : undefined };
   if ((applied && !applied.ok) || (preview && !preview.ok)) {
     const reason = [
       applied?.error, preview && !preview.ok ? preview.error : undefined,

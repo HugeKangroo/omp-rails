@@ -76,12 +76,12 @@ export interface CommitChange {
 
 export interface CommitRange { cwd: string; baseRef: string; commitSha: string }
 
-export function inspectCommitDiff({ cwd, baseRef, commitSha }: CommitRange): CommitChange[] {
+function changedEntries({ cwd, baseRef, commitSha }: CommitRange) {
   const { gitRoot, relSubdir } = resolveGitLayout(cwd);
   // --raw carries both blob IDs and modes as well as the full, NUL-delimited path and status.
   const raw = git(gitRoot, ["diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "-z", baseRef, commitSha, "--"]);
   const parts = raw.split("\0");
-  const changes: CommitChange[] = [];
+  const changes = [];
   for (let i = 0; i < parts.length - 1; i += 2) {
     const [oldMode, mode, oldOid, oid, status] = parts[i]!.slice(1).split(" ");
     const name = parts[i + 1];
@@ -92,12 +92,21 @@ export function inspectCommitDiff({ cwd, baseRef, commitSha }: CommitRange): Com
     if (rel === ".." || rel.startsWith("../") || name.split("/").includes(".omp-enhance")) {
       throw new Error(`Undeliverable path outside project scope: ${name}`);
     }
-    changes.push({
-      path: rel, kind: status === "A" ? "added" : status === "D" ? "deleted" : "modified",
-      before: readBlob(gitRoot, oldMode, oldOid), after: readBlob(gitRoot, mode, oid),
-    });
+    const kind: CommitChange["kind"] = status === "A" ? "added" : status === "D" ? "deleted" : "modified";
+    changes.push({ path: rel, kind, oldMode, oldOid, mode, oid });
   }
-  return changes;
+  return { gitRoot, changes };
+}
+
+export function describeCommitDiff(input: CommitRange): Pick<CommitChange, "path" | "kind">[] {
+  return changedEntries(input).changes.map(({ path, kind }) => ({ path, kind }));
+}
+
+export function inspectCommitDiff(input: CommitRange): CommitChange[] {
+  const { gitRoot, changes } = changedEntries(input);
+  return changes.map(({ path, kind, oldMode, oldOid, mode, oid }) => ({
+    path, kind, before: readBlob(gitRoot, oldMode, oldOid), after: readBlob(gitRoot, mode, oid),
+  }));
 }
 
 export function verifyCommitPath(cwd: string, commitSha: string, rel: string, expected: Pick<SnapshotEntry, "sha256" | "digestKind"> | null) {
@@ -117,6 +126,12 @@ export function verifyCommitPath(cwd: string, commitSha: string, rel: string, ex
 
 export function mismatchedPaths(cwd: string, changes: readonly CommitChange[], side: "before" | "after"): string[] {
   return changes.filter((change) => {
+    // Do not follow an intervening directory link to read or patch another workspace.
+    let parent = cwd;
+    for (const part of change.path.split("/").slice(0, -1)) {
+      parent = path.join(parent, part);
+      if (lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink()) return true;
+    }
     const file = path.join(cwd, change.path), expected = change[side];
     const st = lstatSync(file, { throwIfNoEntry: false });
     if (!expected || !st) return Boolean(expected) !== Boolean(st);

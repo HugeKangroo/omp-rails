@@ -8,7 +8,7 @@ import { flowFooter } from "./overlay-hints.ts";
 
 export type MonitorInputEvent = {
   kind: "escape" | "next_project" | "prev_project" | "up" | "down" | "scroll_up" | "scroll_down"
-    | "cancel_flow" | "enter" | "search" | "tab_1" | "tab_2" | "tab_3" | "confirm_yes" | "confirm_no" | "help";
+    | "drawer" | "cancel_flow" | "enter" | "search" | "tab_1" | "tab_2" | "tab_3" | "confirm_yes" | "confirm_no" | "help";
 };
 
 // Compatibility decoder for callers without overlay state. The live overlay

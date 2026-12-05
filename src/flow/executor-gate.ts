@@ -45,10 +45,12 @@ export interface WorktreeManagerLike {
   prepareMergeCandidate(input: MergeInput): Promise<PreparedMerge>;
   inspectCommitDiff(input: CommitRange): CommitChange[];
   applyVerifiedCommitToMain(input: {
-    cwd: string; flowId: string; landingBaseRef: string; commitSha: string;
+    cwd: string; flowId: string; landingBaseRef: string; commitSha: string; baseIndexSha?: string;
     checkUnchanged?: (changed: ReadonlySet<string>) => void;
   }): ApplyResult;
-  publishPreview(input: { cwd: string; flowId: string; commitSha: string }): { ok: true; branch: string } | { ok: false; error: string };
+  publishPreview(input: { cwd: string; flowId: string; commitSha: string; baseRef?: string }):
+    | { ok: true; branch: string; previewBase?: FlowMachineState["previewBase"] }
+    | { ok: false; error: string };
   prepareNodeWorktree(input: { cwd: string; flowId: string; nodeId: string; baseCommitSha?: string; resumePath?: string }): Promise<{ worktreePath: string; baseRef: string }>;
   commitNodeWorktree(input: CandidateInput): Promise<string | null>;
   withCommitWorktree?<T>(

@@ -1,3 +1,4 @@
+import { studioRoleWrites } from "../../src/omp/studio-settings.ts";
 import "./phase58-outbox.ts";
 import "./phase58-supervisor.ts";
 import "./phase58-view.ts";
@@ -37,7 +38,7 @@ async function withFlow(kb: unknown, inspect: (c: Panel, room: FlowRoomManager, 
       try { inspect(c, room, () => closed); } finally { c.dispose?.(); }
     },
   };
-  try { await openFlowRoomOverlay({ ctx: { cwd, ui }, room }); } finally { room.dispose(); }
+  try { await openFlowRoomOverlay({ ctx: { cwd, ui }, targets: [{ cwd, room, cancelActive: ctx => room.cancelActiveFlow(ctx) }] }); } finally { room.dispose(); }
 }
 
 for (const action of ["tui.select.cancel", "tui.select.confirm"]) {
@@ -164,6 +165,7 @@ test("Role Studio home, draft and both help screens use the actual host keys, in
     },
   };
   const deps: RoleStudioDeps = {
+    writes: studioRoleWrites,
     cwd, globalRolesDir, builtinRolesDir, ctx: { cwd, hasUI: true, ui }, pi: {},
     getRoles: roles, refreshRoles: roles, getActiveRoleId: () => null, async activateRole() {},
   };

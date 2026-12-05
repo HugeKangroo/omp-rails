@@ -29,7 +29,7 @@ import {
   OUTBOX_SCHEMA_TABLE, type OutboxRecord, releaseOutboxClaimTx, type WaitingGuardPatch,
 } from "./store-outbox.ts";
 import {
-  type ArtifactRow, captureProcessStartToken, computeLeaseExpiresIso, CURRENT_SCHEMA_VERSION, DEFAULT_LEASE_HEARTBEAT_MS,
+  type ArtifactRow, assertStoredFlowVersion, captureProcessStartToken, computeLeaseExpiresIso, CURRENT_SCHEMA_VERSION, DEFAULT_LEASE_HEARTBEAT_MS,
   DEFAULT_LEASE_TTL_MS, type EpistemicRow, type HandoffRow, hasCol, hasTable, isLeaseHolderAlive, isProcessAliveWithToken,
   type JobRow, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery, type MandateRow,
   type MandateScope, MIGRATIONS, ProjectBusyError, projectDeadCheckpointAsInterrupted, type ProjectFlowLease, runAcquireProjectLeaseTx,
@@ -492,7 +492,7 @@ export class EnhanceStore {
     const db = this.readConn();
     return db ? listUndeliveredOutboxQuery(db, sessionId).map((r) => ({ flowId: r.flowId, settlementKey: r.settlementKey, report: r.report, originSessionId: r.recipientSessionId, updatedAt: r.createdAt })) : [];
   }
-  commitWaitingResumeReply(flowId: string, opts: { steer?: { steerId?: string; text: string; targetRole?: string | null; createdAt?: string }; consumedTurnKey?: string | null }): { steer?: FlowUserSteer } {
+  commitWaitingResumeReply(flowId: string, opts: { expectedVersion?: number; steer?: { steerId?: string; text: string; targetRole?: string | null; createdAt?: string }; consumedTurnKey?: string | null }): { steer?: FlowUserSteer } {
     const db = this.writeConn(false);
     if (!db || !hasTable(db, "flow_runs")) throw new Error(`Unknown flowId "${flowId}".`);
     return db.transaction(() => commitWaitingResumeReplyTx(db, { flowId, ...opts, ts: nowIso() })).immediate();
@@ -502,7 +502,25 @@ export class EnhanceStore {
     const db = this.readConn(), row = db && hasTable(db, "flow_runs") ? (db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown> | null) : null;
     return row && db ? toFlowCheckpoint(row, listFlowSteersQuery(db, flowId)) : null;
   }
-  reclaimDeadCheckpoint(flowId: string): PersistedFlowCheckpoint | null {
+  // Nested synchronous writes on this store use SQLite savepoints. Check before
+  // the first change, allowing only this transaction to advance the version.
+  commitAtFlowVersion<T extends { stateVersion?: number } | null>(flowId: string, expected: number, write: () => T): T {
+    const db = this.writeConn(false);
+    if (!db) throw new Error("任务存储不可用，请重新打开。");
+    return db.transaction(() => {
+      assertStoredFlowVersion(db, flowId, expected);
+      return write();
+    }).immediate();
+  }
+
+  reclaimDeadCheckpoint(flowId: string, expectedVersion?: number): PersistedFlowCheckpoint | null {
+    if (expectedVersion !== undefined) {
+      return this.commitAtFlowVersion(flowId, expectedVersion, () => this.readOrReclaim(flowId));
+    }
+    return this.readOrReclaim(flowId);
+  }
+
+  private readOrReclaim(flowId: string): PersistedFlowCheckpoint | null {
     const ro = this.readConn();
     if (!ro || !hasTable(ro, "flow_runs")) return null;
     const peek = ro.query("SELECT status, owner_pid, owner_start_token FROM flow_runs WHERE flow_id = ?").get(flowId) as { status: string; owner_pid: number | null; owner_start_token: string | null } | null;

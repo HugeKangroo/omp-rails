@@ -84,13 +84,12 @@ export function verifyWorkspaceDelivery(cwd: string, expected: Expectations, exc
   }
 }
 
-export function verifyCandidateCommitAgainstExpectations(
-  input: Pick<PendingLanding, "baseRef" | "candidateCommitSha"> & Expectations & {
-    cwd: string;
-    verificationCwd: string;
-    worktreeManager: WorktreeManagerLike;
-  },
-): void {
+type Candidate = Pick<PendingLanding, "baseRef" | "candidateCommitSha"> & Expectations & {
+  cwd: string;
+  worktreeManager: WorktreeManagerLike;
+};
+
+export function verifyCandidateObjects(input: Candidate) {
   const { cwd, baseRef, candidateCommitSha: commitSha, expectedArtifacts, expectedDeleted } = input;
   const changes = input.worktreeManager.inspectCommitDiff({ cwd, baseRef, commitSha });
   if (input.enforceExactScope) {
@@ -107,6 +106,11 @@ export function verifyCandidateCommitAgainstExpectations(
     const reason = verifyCommitPath(cwd, commitSha, rel, null);
     if (reason) throw new Error(`deleted artifact "${rel}" ${reason} in candidate`);
   }
+  return changes;
+}
+
+export function verifyCandidateCommitAgainstExpectations(input: Candidate & { verificationCwd: string }): void {
+  const changes = verifyCandidateObjects(input);
   verifyWorkspaceDelivery(input.verificationCwd, input);
   const drift = mismatchedPaths(input.verificationCwd, changes, "after");
   if (drift.length) throw new Error(`verification checkout drifted from candidate: ${drift.join(", ")}`);

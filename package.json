@@ -136,7 +136,10 @@
     "src",
     "roles",
     "skills",
-    "docs",
+    "docs/architecture.md",
+    "docs/protocol-and-roles.md",
+    "docs/algo-workflow-and-report.md",
+    "docs/development.md",
     "README.md"
   ],
   "scripts": {

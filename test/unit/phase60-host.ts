@@ -1,0 +1,306 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { FlowGraphSpec, FlowStageTrace, HandoffEnvelope } from "../../src/core/types.ts";
+import { appendDecisionTrailRow } from "../../src/flow/decision-trail.ts";
+import { compileLinearChain, validateFlowGraph } from "../../src/flow/graph.ts";
+import { buildFlowGraphSnapshot, createInitialFlowState } from "../../src/flow/machine.ts";
+import { snapshotFromCheckpoint, type FlowRoomSnapshot } from "../../src/flow/state.ts";
+import { flowDrawerReader } from "../../src/omp/flow-actions.ts";
+import { createWorkspaceHub } from "../../src/omp/hub.ts";
+import { buildTechnicalDetailsLines } from "../../src/ui/flow-cards.ts";
+import type { FlowTaskEntry } from "../../src/ui/flow-graph-view.ts";
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
+const now = () => new Date().toISOString();
+const flowId = "drawer-flow";
+
+function fixture(status: "waiting_input" | "blocked" | "interrupted" | "failed" | "completed", extra: Partial<FlowRoomSnapshot> = {}) {
+  const cwd = mkdtempSync(path.join(tmpdir(), "phase60-"));
+  const pluginLockPath = path.join(cwd, "plugins.json");
+  writeFileSync(pluginLockPath, JSON.stringify({ settings: { "omp-enhance": { flowRoutingMode: "ask", supervisorEnabled: false } } }));
+  const turns: string[] = [];
+  const ctx = {
+    cwd, hasUI: true, isProjectTrusted: () => true, ui: {},
+    sessionManager: { getSessionId: () => "my-window", getBranch: () => [{ role: "user", content: "进展如何？" }] },
+  };
+  const hub = createWorkspaceHub({ cwd, sendMessage() {} }, {
+    pluginLockPath, globalRolesDir: path.join(cwd, "roles"), builtinRolesDir: path.resolve(import.meta.dir, "../../roles"),
+    runnerFactory: () => ({
+      async runRoleTurn(step) {
+        turns.push(step.role.id);
+        const envelope: HandoffEnvelope = {
+          id: "receipt-" + step.stageId, stageId: step.stageId, nodeId: step.nodeId, mandateId: step.mandate.id, mandateRev: step.mandate.rev,
+          parentHandoffId: null, fromRole: step.role.id, toTarget: step.toTarget, verdict: "ready", summary: "checked",
+          artifacts: [], verifiedFacts: [], openRisks: [], feedbackForUpstream: null, observedUsage: null, createdAt: now(),
+        };
+        step.store.saveHandoff(envelope);
+        return { envelope, observedCalls: [], assistantText: "checked", usage: null };
+      },
+    }),
+  });
+  cleanups.push(async () => { await hub.disposeAll(); rmSync(cwd, { recursive: true, force: true }); });
+  const ws = hub.getWorkspace(ctx), { store } = ws;
+  const goal = "核对项目", mandate = store.upsertMandate({ goal, flowId });
+  const spec: FlowGraphSpec = compileLinearChain([ws.roles.get("reviewer")!], goal, { maxRepairRounds: 1 });
+  if (status === "waiting_input") spec.nodes = [{
+    id: "approval", kind: "human", title: "发布审批", dependsOn: [],
+    human: { prompt: "是否继续？", options: ["继续", "稍后"], optionActions: { "继续": "proceed", "稍后": "hold" }, allowFreeText: false },
+  }];
+  const validation = validateFlowGraph({ spec, roles: ws.roles, isGitRepo: false });
+  expect(validation.ok).toBe(true);
+  const state = createInitialFlowState({ cwd, flowId, mandateId: mandate.id, spec, validation, nowIso: now() });
+  state.status = status;
+  const rt = state.nodes[state.nodeOrder[0]!]!;
+  rt.status = status === "completed" ? "succeeded" : status === "interrupted" ? "ready" : status;
+  if (status === "waiting_input") rt.questionsForUser = ["是否继续？"];
+  const save = (changes: Partial<FlowRoomSnapshot> = {}) => store.saveFlowCheckpoint({
+    flowId, mandateId: mandate.id, goal, roleChain: state.nodeOrder, status, currentIndex: 0, repairRound: 0, maxRepairRounds: 1,
+    lastHandoffId: null, updatedAt: now(), graphSpecJson: JSON.stringify(spec), machineStateJson: JSON.stringify(state),
+    snapshotJson: JSON.stringify({ graphSnapshot: buildFlowGraphSnapshot(state), ...extra, ...changes }),
+  });
+  save();
+  const item = (): FlowTaskEntry => ({
+    key: flowId, kind: "task", cwd, projectLabel: "项目", isCurrentProject: true, pendingItems: [],
+    snap: snapshotFromCheckpoint(store.getFlowCheckpoint(flowId)!, cwd),
+  });
+  const open = () => flowDrawerReader(hub, ws, ctx)(item());
+  return { cwd, hub, ws, store, mandate, state, item, open, save, turns };
+}
+
+async function settled(f: ReturnType<typeof fixture>, id = flowId) {
+  for (let i = 0; i < 300; i++) {
+    const cp = f.store.getFlowCheckpoint(id);
+    if (cp && cp.status !== "running" && !f.ws.room.hasActiveLeaseOwnership()) return cp;
+    await Bun.sleep(10);
+  }
+  throw new Error("Flow did not settle");
+}
+
+test("drawer answers the selected human node, independent of an older chat query; invalid and hold replies do not advance", async () => {
+  const f = fixture("waiting_input");
+  const menu = await f.open();
+  expect(menu.lines.join(" ")).toContain("是否继续");
+  const reply = menu.actions.find(a => a.input)!;
+  expect(reply.detail).toContain("发布审批");
+  await expect(reply.run("无效")).rejects.toThrow();
+  expect(await menu.actions.find(a => a.label.includes("稍后"))!.run()).toContain("仍在等待");
+  expect(f.store.getFlowCheckpoint(flowId)?.status).toBe("waiting_input");
+  await expect(reply.run("继续")).rejects.toThrow("变化");
+  expect(await (await f.open()).actions.find(a => a.label.includes("继续"))!.run()).toContain("续跑");
+  expect((await settled(f)).status).toBe("completed");
+  expect(f.store.listFlowSteers(flowId).some(s => s.text === "无效")).toBe(false);
+});
+
+for (const status of ["interrupted", "failed", "blocked"] as const) {
+  test(`confirmed ${status} retries the interrupted node through the managed runner`, async () => {
+    const f = fixture(status, { reason: "依赖未就绪" });
+    const menu = await f.open();
+    expect(menu.lines).toContain("依赖未就绪");
+    expect(menu.actions.some(a => a.id === "diff")).toBe(true);
+    expect(f.turns).toHaveLength(0);
+    await menu.actions.find(a => a.id === "resume")!.run();
+    expect((await settled(f)).status).toBe("completed");
+    expect(f.turns).toEqual(["reviewer"]);
+  });
+}
+
+test("a mapped blocked badge cannot reset exhausted repair budgets", async () => {
+  const f = fixture("blocked");
+  f.state.status = "rejected_max_rounds"; f.save();
+  expect((await f.open()).actions.some(a => a.id === "resume")).toBe(false);
+});
+
+test("pending checks launch one linked verification under ask routing with the selected source", async () => {
+  const f = fixture("completed", { inheritedVerificationChecks: [
+    { id: "smoke", label: "未运行冒烟测试", status: "pending" }, { id: "risk", label: "未核对边界", status: "pending" },
+  ] });
+  const menu = await f.open();
+  expect(menu.lines.join(" ")).toContain("冒烟测试");
+  expect(menu.lines.join(" ")).toContain("未核对边界");
+  expect(f.turns).toHaveLength(0);
+  await menu.actions.find(a => a.id === "verify")!.run();
+  const child = f.store.listFlowCheckpoints(10).find(c => c.flowId !== flowId)!;
+  const cp = await settled(f, child.flowId);
+  expect(snapshotFromCheckpoint(cp).verifiedSourceFlowId).toBe(flowId);
+  expect(f.turns).toEqual(["verifier"]);
+  expect(f.store.getFlowCheckpoint(flowId)?.status).toBe("completed");
+});
+
+function trace(): FlowStageTrace {
+  return { stageId: "stage-A", nodeId: "n", roleId: "reviewer", roleName: "核验", round: 0, status: "running", modelLabel: "test",
+    startedAt: now(), endedAt: null, activeTool: "读取工具", calls: [], assistantText: "正在核查", envelope: null, notes: [] };
+}
+
+test("monitor audit follows the selected store and flags forged stage and tool references", () => {
+  const f = fixture("completed", { stages: [trace()] });
+  const audit = f.hub.getMonitorTargets(f.ws)[0]!.audit!;
+  const proof = { command: "check", exitCode: 0, outputSnippet: "ok", testedTreeFingerprint: "fp", stageId: "stage-A", toolCallId: "fake-tool" };
+  for (const stageId of ["ghost", "stage-A"]) {
+    const id = "receipt-" + stageId;
+    f.store.saveHandoff({ id, stageId, mandateId: f.mandate.id, mandateRev: 1, parentHandoffId: null, fromRole: "reviewer", toTarget: "user",
+      verdict: "ready", summary: "claimed", artifacts: [], verifiedFacts: [], openRisks: [], feedbackForUpstream: null, observedUsage: null,
+      createdAt: now(), verificationEvidence: [proof] });
+    appendDecisionTrailRow(f.cwd, flowId, { phase: "node_done", decision: "node:n", why: "claimed", evidence: "handoff:" + id, result: "succeeded" });
+  }
+  const lines = buildTechnicalDetailsLines(f.item(), 100, undefined, audit).join("\n");
+  expect(lines).toContain("stage_id=ghost");
+  expect(lines).toContain("fake-tool");
+});
+
+test("log actions read on demand, follow appends and stage activity, bound, redact and reject redirected files", async () => {
+  const f = fixture("interrupted", { stages: [trace()] });
+  const dir = path.join(f.cwd, ".omp-enhance/jobs"), log = path.join(dir, "job.log");
+  mkdirSync(dir, { recursive: true });
+  for (const id of ["job", "foreign"]) f.store.saveJob({
+    jobId: id, mandateId: id === "job" ? f.mandate.id : null, hypothesisId: null, command: "work", cwd: f.cwd, pid: 0, pgid: 0,
+    logPath: log, exitFilePath: log + ".exit", status: "running", exitCode: null, startedAt: now(), endedAt: null,
+  });
+  const menu = await f.open();
+  expect(menu.actions.filter(a => a.kind === "log")).toHaveLength(2);
+  const stage = menu.actions.find(a => a.id.startsWith("stage:"))!;
+  expect(await stage.run()).toContain("正在核查");
+  f.save({ stages: [{ ...trace(), assistantText: "已读取新记录" }] });
+  expect(await stage.run()).toContain("已读取新记录");
+  const action = menu.actions.find(a => a.id === "job:job")!;
+  writeFileSync(log, "old\n".repeat(5000) + "token=secretvalue\n末尾");
+  const first = await action.run();
+  expect(first.split("\n").length).toBeLessThanOrEqual(40);
+  expect(first).not.toContain("secretvalue");
+  expect(first).toContain("末尾");
+  writeFileSync(log, "下一条");
+  expect(await action.run()).toBe("下一条");
+  unlinkSync(log); symlinkSync(path.join(f.cwd, "plugins.json"), log);
+  await expect(action.run()).rejects.toThrow("符号链接");
+});
+
+test("drawer reclaims a dead SQLite owner on the first confirmed resume without accepting another writer's increment", async () => {
+  const f = fixture("interrupted");
+  const cp = f.store.getFlowCheckpoint(flowId)!;
+  f.state.status = "running";
+  f.store.saveFlowCheckpoint({ ...cp, status: "running", ownerPid: null, machineStateJson: JSON.stringify(f.state) });
+  const displayed = f.hub.getMonitorTargets(f.ws)[0]!.listSnapshots!().find(s => s.flowId === flowId)!;
+  expect(displayed.status).toBe("interrupted");
+  const menu = await flowDrawerReader(f.hub, f.ws, { cwd: f.cwd, hasUI: true, ui: {} })({ ...f.item(), snap: displayed });
+  expect(f.store.getFlowCheckpoint(flowId)?.status).toBe("running");
+  expect(await menu.actions.find(a => a.id === "resume")!.run()).toContain("续跑");
+  expect((await settled(f)).status).toBe("completed");
+  expect(f.turns).toEqual(["reviewer"]);
+});
+
+for (const leaseMode of ["write_main", "read"] as const) {
+  test(`drawer rejects a newer SQLite version immediately before ${leaseMode} acquisition without leaving a reply`, async () => {
+    const f = fixture("waiting_input");
+    f.store.saveFlowCheckpoint({ ...f.store.getFlowCheckpoint(flowId)!, leaseMode });
+    const reply = (await f.open()).actions.find(a => a.input)!;
+    const { EnhanceStore } = await import("../../src/core/store.ts");
+    const peer = new EnhanceStore(f.store.dbPath);
+    const resume = f.ws.resumeManagedFlow;
+    f.ws.resumeManagedFlow = async (...args) => {
+      peer.saveFlowCheckpoint({ ...peer.getFlowCheckpoint(flowId)!, goal: "changed after confirmation" });
+      return resume(...args);
+    };
+    try {
+      await expect(reply.run("继续")).rejects.toThrow(/变化|更新/);
+      expect(peer.getFlowCheckpoint(flowId)?.status).toBe("waiting_input");
+      expect(peer.getFlowCheckpoint(flowId)?.goal).toBe("changed after confirmation");
+      expect(peer.getProjectFlowLease(flowId)).toBeNull();
+      expect(peer.listFlowSteers(flowId)).toHaveLength(0);
+      expect(f.turns).toHaveLength(0);
+    } finally { peer.close(); }
+  });
+}
+
+test("registered /flow reads the actual waiting checkpoint and only the second confirmation advances it", async () => {
+  const { registerEnhanceCommands } = await import("../../src/omp/commands.ts");
+  const f = fixture("waiting_input");
+  type Panel = { render(w: number): string[]; handleInput(s: string): void; dispose(): void };
+  let panel!: Panel, command!: { handler: (args: string, ctx: unknown) => Promise<void> };
+  registerEnhanceCommands({
+    cwd: f.cwd, registerCommand(name: string, spec: typeof command) { if (name === "flow") command = spec; },
+  }, f.hub, { globalRolesDir: f.ws.globalRolesDir });
+  const before = f.store.getFlowCheckpoint(flowId)!;
+  await command.handler("", {
+    cwd: f.cwd, hasUI: true, isProjectTrusted: () => true, sessionManager: { getSessionId: () => "my-window" },
+    ui: { custom(factory: (...args: unknown[]) => Panel) { panel = factory({ requestRender() {} }, {}, undefined, () => {}); } },
+  });
+  try {
+    panel.render(44);
+    panel.handleInput("\r"); panel.handleInput("a"); await Bun.sleep(1);
+    expect(panel.render(44).join("\n")).toContain("发布审批");
+    panel.handleInput("\r");
+    expect(panel.render(44).join("\n")).toContain("默认放弃");
+    panel.handleInput("\r"); await Bun.sleep(1);
+    expect(f.store.getFlowCheckpoint(flowId)?.stateVersion).toBe(before.stateVersion);
+    expect(f.store.listFlowSteers(flowId)).toHaveLength(0);
+    panel.handleInput("\r"); panel.handleInput("y"); await Bun.sleep(20);
+    expect((await settled(f)).status).toBe("completed");
+  } finally { panel.dispose(); }
+});
+
+test("budget replies describe the actual decision before writing", async () => {
+  const f = fixture("waiting_input");
+  f.state.pendingBudgetPause = { kind: "flow_cost", nodeId: "approval" };
+  f.save();
+  const reply = (await f.open()).actions.find(a => a.input)!;
+  expect(reply.confirmDetail!("取消")).toContain("取消整个任务");
+  expect(reply.confirmDetail!("继续")).toContain("预算");
+  expect(reply.confirmDetail!("再说")).toContain("保持暂停");
+  expect(f.store.listFlowSteers(flowId)).toHaveLength(0);
+});
+
+test("a confirmed dead-owner reclaim cannot adopt a competing version or change that row", () => {
+  const f = fixture("interrupted");
+  const before = f.store.getFlowCheckpoint(flowId)!;
+  const newer = f.store.saveFlowCheckpoint({ ...before, status: "running", ownerPid: null })!;
+  expect(() => f.store.reclaimDeadCheckpoint(flowId, before.stateVersion)).toThrow("更新");
+  expect(f.store.getFlowCheckpoint(flowId)?.stateVersion).toBe(newer.stateVersion);
+  expect(f.store.getFlowCheckpoint(flowId)?.status).toBe("running");
+});
+
+for (const answer of ["稍后", "继续"]) {
+  test(`SQLite failure rolls back the drawer reply, board and lease together · ${answer}`, async () => {
+    const f = fixture("waiting_input");
+    const version = f.store.getFlowCheckpoint(flowId)!.stateVersion;
+    const reply = (await f.open()).actions.find(a => a.input)!;
+    const { Database } = await import("bun:sqlite");
+    const db = new Database(f.store.dbPath);
+    try {
+      db.exec("CREATE TRIGGER refuse_version BEFORE UPDATE OF state_version ON flow_runs BEGIN SELECT RAISE(ABORT, 'forced checkpoint failure'); END");
+      await expect(reply.run(answer)).rejects.toThrow("forced checkpoint failure");
+      expect(f.store.getFlowCheckpoint(flowId)?.stateVersion).toBe(version);
+      expect(f.store.listFlowBoardEvents(flowId)).toHaveLength(0);
+      expect(f.store.listFlowSteers(flowId)).toHaveLength(0);
+      expect(f.store.getProjectFlowLease(flowId)).toBeNull();
+    } finally { db.close(); }
+  });
+}
+
+test("a live job in a monorepo checkout exposes only this Flow's matching project tail", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { cancelJobAsync, startBackgroundJob } = await import("../../src/jobs/runner.ts");
+  const { logActions } = await import("../../src/omp/flow-log-tail.ts");
+  const f = fixture("interrupted"), root = f.cwd;
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+  git("init", "-q"); git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "base");
+  const project = path.join(root, "pkg"), checkout = path.join(root, ".omp-enhance/worktrees", flowId, "node");
+  mkdirSync(project);
+  git("worktree", "add", "--detach", checkout, "HEAD");
+  const cwd = path.join(checkout, "pkg");
+  mkdirSync(cwd);
+  const job = startBackgroundJob({ store: f.store, cwd, mandateId: f.mandate.id, command: "echo live-output; sleep 30" });
+  try {
+    const ws = { ...f.ws, cwd: project }, snap = f.item().snap!;
+    const read = logActions(ws, () => snap)[0]!;
+    let output = "";
+    for (let i = 0; i < 100 && !output.includes("live-output"); i++) {
+      await Bun.sleep(20);
+      output = await read.run();
+    }
+    expect(output).toContain("live-output");
+    const other = logActions(ws, () => ({ ...snap, flowId: "different-flow" }))[0]!;
+    await expect(other.run()).rejects.toThrow("工作树");
+  } finally { await cancelJobAsync(f.store, job.jobId); }
+}, 10_000);

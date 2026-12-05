@@ -501,6 +501,14 @@ export function runAcquireProjectLeaseTx(db: Database, dbPath: string, targetFlo
   if (targetRow) db.query("UPDATE flow_runs SET lease_token = ?, owner_pid = ?, owner_start_token = ?, state_version = ?, updated_at = ? WHERE flow_id = ?").run(effectiveLeaseToken, pid, token ?? null, nextVersion, ts, targetFlowId);
   return { leaseToken: effectiveLeaseToken, stateVersion: nextVersion };
 }
+export function assertStoredFlowVersion(db: Database, flowId: string, expected?: number): void {
+  const row = db.query("SELECT state_version FROM flow_runs WHERE flow_id = ?").get(flowId) as { state_version: number | null } | null;
+  if (!row) throw new Error(`Unknown flowId "${flowId}".`);
+  if (expected !== undefined && (row.state_version ?? 0) !== expected) {
+    throw new Error("任务已更新，请重新打开操作菜单并确认。");
+  }
+}
+
 export function runAppendFlowSteerTx(db: Database, flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }, ts: string, opts?: { allowCancelledResume?: boolean }): FlowUserSteer {
   const row = db.query("SELECT status FROM flow_runs WHERE flow_id = ?").get(flowId) as { status: string } | null;
   if (!row) throw new Error(`Unknown flowId "${flowId}".`);

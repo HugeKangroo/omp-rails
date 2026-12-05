@@ -234,6 +234,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
 
   registerEnhanceTools(pi, hub, fgWorkflow);
   registerEnhanceCommands(pi, hub, {
+    pluginLockPath: options.pluginLockPath,
     globalRolesDir: options.globalRolesDir ?? resolveDefaultGlobalRolesDir(),
     builtinRolesDir: options.builtinRolesDir,
   });

@@ -1,3 +1,4 @@
+import { studioRoleWrites } from "../../src/omp/studio-settings.ts";
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -469,6 +470,7 @@ describe("Phase 53: Host Advisor Continuation, Outbox Non-Blocking, Supervisor R
     let toolPreview = "";
     let step = 0;
     await openRoleEditor("reviewer", {
+      writes: studioRoleWrites,
       cwd,
       globalRolesDir: globalDir,
       builtinRolesDir: BUILTIN_ROLES_DIR,

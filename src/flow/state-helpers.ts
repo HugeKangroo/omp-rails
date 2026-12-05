@@ -7,7 +7,7 @@ import type {
   HandoffEnvelope, Mandate, ObservedToolCall, RoleSpec, RoomEntry, SupervisorDecision, UsageSummary, VerificationCheckItem,
 } from "../core/types.ts";
 import { extractAcceptanceFileRefs } from "./handoff-coverage.ts";
-import { buildFlowGraphSnapshot } from "./machine.ts";
+import { buildFlowGraphSnapshot, isFlowResumable } from "./machine.ts";
 import { aggregatePendingVerification, filterActiveRevisionEnvelopes } from "./verification-ledger.ts";
 
 export interface ActiveStageControls {
@@ -131,12 +131,20 @@ export function parseDirectedSteer(rawMessage: string): { text: string; targetRo
   return { text: targetRole && m?.[3] ? m[3].trim() : clean, ...(targetRole ? { targetRole } : {}) };
 }
 
+export function resumableStatus(status: string, machineJson?: string | null): boolean {
+  // The room also displays exhausted repair budgets and stagnation as blocked.
+  // Never reinterpret those terminal outcomes as retryable node failures.
+  if (status !== "blocked") return isFlowResumable(status);
+  try { return JSON.parse(machineJson ?? "null")?.status === "blocked"; }
+  catch { return false; }
+}
+
 export function isCheckpointResumable(cp: PersistedFlowCheckpoint | null | undefined): boolean {
   const eff = cp?.status === "running" ? projectDeadCheckpointAsInterrupted(cp) : cp;
   return Boolean(
     eff?.flowId && eff.mandateId && eff.roleChain.length > 0 &&
     (Boolean(eff.machineStateJson) || eff.currentIndex < eff.roleChain.length) &&
-    (eff.status === "waiting_input" || eff.status === "interrupted" || eff.status === "failed" || eff.status === "cancelled"),
+    resumableStatus(eff.status, eff.machineStateJson),
   );
 }
 
@@ -345,10 +353,27 @@ export function updateJsonGoalField(rawJson: string | null, nextGoal: string, ne
   } catch { return rawJson; }
 }
 
-export function acquireFlowRoomLease(store: EnhanceStore | undefined, flowId: string, leaseMode: FlowLeaseMode, selfStartToken: string | null): { leaseToken: string | null; stateVersion: number } {
-  if (!store || store.isClosed()) return { leaseToken: null, stateVersion: 0 };
-  const acq = leaseMode === "write_main" ? store.acquireProjectFlowLease(flowId, process.pid, selfStartToken) : store.acquireScopedFlowLease(flowId, leaseMode, process.pid, selfStartToken);
-  return { leaseToken: acq.leaseToken, stateVersion: acq.stateVersion };
+export interface ConfirmedResume {
+  expectedVersion: number;
+  steer?: { steerId: string; text: string; targetRole: string | null };
+}
+
+export function acquireFlowRoomLease(
+  store: EnhanceStore | undefined, flowId: string, leaseMode: FlowLeaseMode, selfStartToken: string | null, confirmed?: ConfirmedResume,
+): { leaseToken: string | null; stateVersion: number } {
+  if (!store || store.isClosed()) {
+    if (confirmed) throw new Error("任务存储不可用，未提交回复。");
+    return { leaseToken: null, stateVersion: 0 };
+  }
+  const acquire = () => leaseMode === "write_main"
+    ? store.acquireProjectFlowLease(flowId, process.pid, selfStartToken)
+    : store.acquireScopedFlowLease(flowId, leaseMode, process.pid, selfStartToken);
+  if (!confirmed) return acquire();
+  // A rejected lease must not leave an answer for a later question to consume.
+  return store.commitAtFlowVersion(flowId, confirmed.expectedVersion, () => {
+    if (confirmed.steer) store.commitWaitingResumeReply(flowId, { steer: confirmed.steer });
+    return acquire();
+  });
 }
 
 export function buildPersistedFlowCheckpoint(

@@ -7,6 +7,7 @@ import { isInternalRole } from "../core/policy.ts";
 import { resolveDefaultGlobalRolesDir, resolveEffectiveRoleModelSpec } from "../core/settings.ts";
 import { computeSettlementKey, projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import type { BackgroundJob, HandoffEnvelope, Mandate } from "../core/types.ts";
+import { auditDecisionTrail } from "../flow/decision-trail.ts";
 import { createAndVerifyHandoff } from "../flow/handoff.ts";
 import type { RoleSessionRunner } from "../flow/orchestrator.ts";
 import { snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
@@ -233,6 +234,11 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       return ordered.map((w) => ({
         cwd: w.cwd, room: w.room, getSnapshot: () => getEffectiveSnapshotFor(w),
         listSnapshots: () => collectWorkspaceFlowSnapshots(w),
+        audit: fid => {
+          if (w.store.isClosed()) throw new Error("项目存储已关闭");
+          return auditDecisionTrail(w.cwd, fid, w.store);
+        },
+        cancelActive: ctx => w.room.cancelActiveFlow(ctx),
         cancelFlowById: (fid, guard) => (!w.store.isClosed() ? w.store.cancelFlowCheckpoint(fid, undefined, guard) : { cancelled: false, reason: "Store closed." }),
       }));
     },

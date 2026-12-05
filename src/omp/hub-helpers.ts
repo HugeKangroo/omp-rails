@@ -178,6 +178,7 @@ export function decorateFlowDeliveryPayload<T extends object>(
 
 export interface VerifyFollowupArtifactCheck { path: string; expectedSha256: string; currentSha256: string | null; integrity: "unchanged" | "modified" | "missing"; }
 export interface VerifyFollowupContext {
+  reportedRisks: string[];
   sourcePreview?: { mergedRef: string; mergedCommitSha: string | null; issues: string[] };
   sourceFlowId: string; priorGoal: string; defaultGoal: string; mergedConstraints: string[];
   pendingVerification: string[]; checkedVerification: string[]; inheritedChecks: VerificationCheckItem[];
@@ -235,6 +236,7 @@ export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyF
   const workspaceChecks = hasArtifactDrift ? aggregatePendingVerification([], { inheritedChecks }) : agg;
   const effectivePending = [...workspaceChecks.pending, ...previewIssues];
   return {
+    reportedRisks: [...new Set(allEnvs.flatMap(env => env.openRisks ?? []))],
     sourceFlowId: verifyFromFlowId, priorGoal, defaultGoal: `Re-verify delivered artifacts from ${verifyFromFlowId}: ${priorGoal}`,
     mergedConstraints, pendingVerification: effectivePending, checkedVerification: workspaceChecks.checked, inheritedChecks,
     ...(sourcePreview ? { sourcePreview } : {}),
@@ -486,15 +488,28 @@ export function collectWorkspaceFlowSnapshots(ws: ManagedWorkspace): FlowRoomSna
 }
 
 export function persistHeldHumanDecision(input: {
-  targetWs: ManagedWorkspace; cp: PersistedFlowCheckpoint | null; persistedMachine: FlowMachineState; flowId: string; nodeId: string; replyText: string; ctx?: any;
+  expectedVersion?: number; targetWs: ManagedWorkspace; cp: PersistedFlowCheckpoint | null; persistedMachine: FlowMachineState; flowId: string; nodeId: string; replyText: string; ctx?: any;
 }): { state: FlowMachineState; reason?: string } {
   const now = new Date().toISOString();
   const out = transitionFlow(input.persistedMachine, { type: "FLOW_RESUME", targetNodeId: input.nodeId, replyText: input.replyText }, now);
-  for (const cmd of out.commands) if (cmd.type === "APPEND_BOARD") { const saved = appendBoardEntrySafe(input.targetWs.store, input.flowId, cmd.entry); if (saved?.seq) out.state.boardSeq = Math.max(out.state.boardSeq, saved.seq); }
-  if (!input.targetWs.store.isClosed() && input.cp) {
-    const updatedSnap = { ...snapshotFromCheckpoint(input.cp, input.targetWs.cwd), status: "waiting_input" as const, ...(out.state.reason ? { reason: out.state.reason } : {}), graphSnapshot: buildFlowGraphSnapshot(out.state) };
-    const savedCp = input.targetWs.store.saveFlowCheckpoint({ ...input.cp, status: "waiting_input", ownerPid: null, ownerStartToken: null, leaseToken: null, snapshotJson: JSON.stringify(updatedSnap), machineStateJson: JSON.stringify(out.state), updatedAt: now });
-    if (savedCp && input.targetWs.room.getSnapshot().flowId === input.flowId) input.targetWs.room.syncFromCheckpoint(savedCp, input.ctx);
-  }
+  const { store, room, cwd } = input.targetWs;
+  const { cp, flowId, expectedVersion } = input;
+  const save = () => {
+    for (const cmd of out.commands) if (cmd.type === "APPEND_BOARD") {
+      const saved = expectedVersion === undefined ? appendBoardEntrySafe(store, flowId, cmd.entry) : store.appendFlowBoardEvent(flowId, cmd.entry);
+      if (saved?.seq) out.state.boardSeq = Math.max(out.state.boardSeq, saved.seq);
+    }
+    if (!cp || store.isClosed()) return null;
+    const updatedSnap = {
+      ...snapshotFromCheckpoint(cp, cwd), status: "waiting_input" as const,
+      ...(out.state.reason ? { reason: out.state.reason } : {}), graphSnapshot: buildFlowGraphSnapshot(out.state),
+    };
+    return store.saveFlowCheckpoint({
+      ...cp, status: "waiting_input", ownerPid: null, ownerStartToken: null, leaseToken: null,
+      snapshotJson: JSON.stringify(updatedSnap), machineStateJson: JSON.stringify(out.state), updatedAt: now,
+    }, expectedVersion === undefined ? undefined : { expectedStateVersion: expectedVersion, expectedLeaseToken: null });
+  };
+  const savedCp = expectedVersion === undefined ? save() : store.commitAtFlowVersion(flowId, expectedVersion, save);
+  if (savedCp && room.getSnapshot().flowId === flowId) room.syncFromCheckpoint(savedCp, input.ctx);
   return { state: out.state, ...(out.state.reason ? { reason: out.state.reason } : {}) };
 }

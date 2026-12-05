@@ -1,17 +1,16 @@
 import { captureConflict, verifyResolution } from "./merge-checkout.ts";
 import { randomUUID } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import {
+  consumeUndo, directRef, flowRefPrefix, pinPreview, previewBranches, readUndo, recordFlowUndoSnapshot, safeToken, sameUndo, type UndoPair,
+} from "./change-refs.ts";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { WorktreeManagerLike } from "./executor.ts";
-import { applyCheckedPatch, git, inspectCommitDiff, mismatchedPaths, resolveGitLayout, runGit, withBinaryPatch } from "./git-delivery.ts";
+import { applyCheckedPatch, describeCommitDiff, git, inspectCommitDiff, resolveGitLayout, runGit } from "./git-delivery.ts";
 
 export function isGitRepo(cwd: string): boolean { const res = runGit(cwd, ["rev-parse", "--is-inside-work-tree"]); return res.ok && res.stdout === "true"; }
 export function hasGitHead(cwd: string): boolean { return isGitRepo(cwd) && runGit(cwd, ["rev-parse", "--verify", "HEAD"]).ok; }
-const safeToken = (s: string): string => s.replace(/[^a-zA-Z0-9._-]/g, "_");
 const worktreeRoot = (gitRoot: string, flowId: string): string => path.join(gitRoot, ".omp-enhance", "worktrees", safeToken(flowId));
-const flowRefPrefix = (flowId: string): string => `refs/omp-enhance/${safeToken(flowId)}`;
-const undoRefPrefix = (flowId: string): string => `refs/omp-enhance-undo/${safeToken(flowId)}`;
 
 function isolatedParent(cwd: string, flowId: string, checkout: string): string {
   const project = resolveGitLayout(cwd).gitRoot;
@@ -25,77 +24,39 @@ function isolatedParent(cwd: string, flowId: string, checkout: string): string {
   return parent;
 }
 
-function recordFlowUndoSnapshot(gitRoot: string, flowId: string, beforeSha: string, afterSha: string): void {
-  const prefix = undoRefPrefix(flowId);
-  const recorded = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"], {
-    cwd: gitRoot, encoding: "utf8", timeout: 30_000,
-    input: `update ${prefix}/before ${beforeSha}\nupdate ${prefix}/after ${afterSha}\n`,
-  });
-  if (recorded.status !== 0) throw recorded.error ?? new Error(recorded.stderr);
-  const allRefs = runGit(gitRoot, ["for-each-ref", "--sort=-creatordate", "--format=%(refname)", "refs/omp-enhance-undo/"]);
-  if (!allRefs.ok || !allRefs.stdout) return;
-  const seenFlows = new Set<string>();
-  for (const ref of allRefs.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
-    const parts = ref.split("/");
-    const fTok = parts[2];
-    if (!fTok) continue;
-    seenFlows.add(fTok);
-    if (seenFlows.size > 20) runGit(gitRoot, ["update-ref", "-d", ref]);
-  }
-}
-
-function resolveUndoFlowToken(gitRoot: string, requestedFlowId?: string): string | null {
-  if (requestedFlowId?.trim()) {
-    const tok = safeToken(requestedFlowId.trim());
-    return runGit(gitRoot, ["rev-parse", "--verify", `refs/omp-enhance-undo/${tok}/after`]).ok ? tok : null;
-  }
-  const latest = runGit(gitRoot, ["for-each-ref", "--sort=-creatordate", "--format=%(refname)", "refs/omp-enhance-undo/"]);
-  if (!latest.ok || !latest.stdout) return null;
-  for (const ref of latest.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
-    const parts = ref.split("/");
-    if (parts[2] && parts[3] === "after") return parts[2];
-  }
-  return null;
-}
-
 export function inspectFlowDiff(cwd: string, flowId?: string): { ok: boolean; flowId?: string; stat?: string; diff?: string; error?: string } {
-  if (!isGitRepo(cwd)) return { ok: false, error: `目录 ${cwd} 不是 Git 仓库，无法查看 Git Diff。` };
-  const { gitRoot } = resolveGitLayout(cwd);
-  const tok = resolveUndoFlowToken(gitRoot, flowId);
-  if (!tok) return { ok: false, error: flowId ? `未找到 Flow "${flowId}" 的已落地变更快照。` : "当前项目暂无可查看的最近 Flow 变更快照。" };
-  const before = runGit(gitRoot, ["rev-parse", "--verify", `refs/omp-enhance-undo/${tok}/before`]).stdout;
-  const after = runGit(gitRoot, ["rev-parse", "--verify", `refs/omp-enhance-undo/${tok}/after`]).stdout;
-  if (!before || !after) return { ok: false, error: `Flow "${tok}" 的快照引用不完整。` };
-  const stat = runGit(gitRoot, ["diff", "--no-renames", "--stat", before, after]).stdout;
-  const diff = runGit(gitRoot, ["diff", "--no-renames", before, after]).stdout;
-  return { ok: true, flowId: tok, stat, diff: diff.length > 12_000 ? `${diff.slice(0, 12_000)}\n... (已截断)` : diff };
+  try {
+    const pair = readUndo(cwd, flowId);
+    if (!pair) throw new Error("未找到已落地变更快照。");
+    const { before, after } = pair;
+    const args = ["diff", "--no-renames", "--no-ext-diff", "--no-textconv"];
+    const stat = git(cwd, [...args, "--stat", before, after, "--", "."]).trim();
+    const diff = git(cwd, [...args, before, after, "--", "."]).trim();
+    return { ok: true, flowId: pair.flowId, stat, diff: diff.length > 12_000 ? `${diff.slice(0, 12_000)}\n... (已截断)` : diff };
+  } catch (error) { return { ok: false, error: String(error) }; }
 }
 
-export function undoFlowChanges(cwd: string, flowId?: string): { ok: boolean; flowId?: string; restoredFiles?: string[]; error?: string } {
-  if (!isGitRepo(cwd)) return { ok: false, error: `目录 ${cwd} 不是 Git 仓库，不支持 /flow undo。` };
-  const { gitRoot } = resolveGitLayout(cwd);
-  const tok = resolveUndoFlowToken(gitRoot, flowId);
-  if (!tok) return { ok: false, error: flowId ? `未找到 Flow "${flowId}" 的可撤回快照（或已撤回）。` : "当前项目暂无可撤回的 Flow 落地记录。" };
-  const beforeRef = `refs/omp-enhance-undo/${tok}/before`, afterRef = `refs/omp-enhance-undo/${tok}/after`;
-  const before = runGit(gitRoot, ["rev-parse", "--verify", beforeRef]).stdout;
-  const after = runGit(gitRoot, ["rev-parse", "--verify", afterRef]).stdout;
-  if (!before || !after) return { ok: false, error: `Flow "${tok}" 的撤回快照不完整。` };
-  const touched = git(gitRoot, ["diff", "--no-renames", "--name-only", "-z", before, after]).split("\0").filter(Boolean);
+export function undoFlowChanges(cwd: string, flowId?: string, confirmed?: UndoPair): {
+  ok: boolean; flowId?: string; restoredFiles?: string[]; error?: string;
+} {
   try {
-    const changes = inspectCommitDiff({ cwd: gitRoot, baseRef: before, commitSha: after });
-    if (mismatchedPaths(gitRoot, changes, "after").length) throw new Error("工作区已偏离原交付版本");
-    withBinaryPatch(gitRoot, after, before, (file) => {
-      if (!file) return;
-      git(gitRoot, ["apply", "--check", "--whitespace=nowarn", file]);
-      git(gitRoot, ["apply", "--whitespace=nowarn", file]);
-      if (mismatchedPaths(gitRoot, changes, "before").length) throw new Error("已执行反向补丁，但结果与原始版本不符，请保留快照核查");
+    const pair = readUndo(cwd, flowId);
+    if (!pair) throw new Error("未找到可撤回快照（或已撤回）。");
+    if (confirmed && !sameUndo(pair, confirmed)) throw new Error("撤回快照已变化，请重新确认");
+    const { before, after } = pair;
+    const { gitRoot } = resolveGitLayout(cwd);
+    const restoredFiles = describeCommitDiff({ cwd, baseRef: before, commitSha: after }).map(change => change.path);
+    const result = applyCheckedPatch({
+      cwd, baseRef: after, commitSha: before,
+      // Legacy snapshots have no separate staging tree. Only allow undo if the
+      // affected index entries still match the original pre-delivery contents.
+      baseIndexRef: pair.index ?? before, onApplied: () => consumeUndo(gitRoot, pair),
     });
+    if (!result.ok) throw new Error(`${result.mainWorkspaceModified ? "工作区可能已修改，请核对。" : ""}${result.error}`);
+    return { ok: true, flowId: pair.flowId, restoredFiles };
   } catch (error) {
-    return { ok: false, flowId: tok, error: `主工作区文件在 Flow "${tok}" 落地后已被进一步修改或撤回失败: ${String(error)}` };
+    return { ok: false, flowId, error: `主工作区文件在落地后已被进一步修改或撤回失败: ${String(error)}` };
   }
-  runGit(gitRoot, ["update-ref", "-d", beforeRef]);
-  runGit(gitRoot, ["update-ref", "-d", afterRef]);
-  return { ok: true, flowId: tok, restoredFiles: touched };
 }
 const isEnhanceInternalPath = (rel: string): boolean => rel === ".omp-enhance" || rel.startsWith(".omp-enhance/") || rel.includes("/.omp-enhance/");
 
@@ -104,8 +65,7 @@ function stageAllExcludingEnhance(gitRoot: string, extraEnv?: Record<string, str
 }
 
 function publishPreview(gitRoot: string, flowId: string, commitSha: string): { ok: true; branch: string } | { ok: false; error: string } {
-  const slug = flowId.replace(/[^a-zA-Z0-9._-]/g, "-");
-  const candidates = [`omp-enhance/${slug}`, `omp-enhance-${slug}`];
+  const candidates = previewBranches(flowId);
   let lastErr = "";
   for (const branch of [...new Set(candidates)]) {
     // Never force-move a user's branch. Reuse an identical tip or create a fresh branch.
@@ -244,15 +204,20 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       return candidate.candidateCommitSha === base ? null : candidate.commitRef;
     },
     inspectCommitDiff,
-    publishPreview({ cwd, flowId, commitSha }) {
-      return publishPreview(resolveGitLayout(cwd).gitRoot, flowId, commitSha);
+    publishPreview({ cwd, flowId, commitSha, baseRef }) {
+      const { gitRoot } = resolveGitLayout(cwd);
+      const previewBase = baseRef ? pinPreview(gitRoot, flowId, baseRef) : undefined;
+      const result = publishPreview(gitRoot, flowId, commitSha);
+      return result.ok && previewBase ? { ...result, previewBase } : result;
     },
-    applyVerifiedCommitToMain({ cwd, flowId, landingBaseRef, commitSha, checkUnchanged }) {
+    applyVerifiedCommitToMain({ cwd, flowId, landingBaseRef, commitSha, baseIndexSha, checkUnchanged }) {
       try {
         const { gitRoot } = resolveGitLayout(cwd);
+        const index = baseIndexSha ?? directRef(gitRoot, `${flowRefPrefix(flowId)}/base-index`, "tree");
+        if (!index) throw new Error("缺少原始暂存区基线");
         return applyCheckedPatch({
-          cwd, baseRef: landingBaseRef, commitSha, checkUnchanged, baseIndexRef: `${flowRefPrefix(flowId)}/base-index`,
-          onApplied: () => recordFlowUndoSnapshot(gitRoot, flowId, landingBaseRef, commitSha),
+          cwd, baseRef: landingBaseRef, commitSha, checkUnchanged, baseIndexRef: index,
+          onApplied: () => recordFlowUndoSnapshot(gitRoot, flowId, landingBaseRef, commitSha, index),
         });
       } catch (error) {
         return { ok: false, mainWorkspaceModified: false, error: String(error) };
