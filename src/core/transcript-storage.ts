@@ -44,7 +44,8 @@ export function transcriptDirectory(cwd: string, flowId: string): string {
 
 export function validateTranscriptRead(cwd: string, file: string): string {
   const root = path.join(realpathSync(cwd), ".omp-enhance", "transcripts");
-  const relative = path.relative(path.resolve(cwd, ".omp-enhance", "transcripts"), path.resolve(cwd, file));
+  const lexical = path.resolve(cwd, ".omp-enhance", "transcripts"), absolute = path.resolve(cwd, file);
+  const relative = path.relative(absolute.startsWith(lexical + path.sep) ? lexical : root, absolute);
   const [flow, name, ...extra] = relative.split(path.sep);
   if (!flow || flow === ".." || !name?.endsWith(".jsonl") || extra.length) throw new Error("Invalid transcript path");
   directory(path.dirname(root));

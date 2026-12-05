@@ -5,7 +5,6 @@ import { isInternalRole } from "../core/policy.ts";
 import type { RoleSpec } from "../core/types.ts";
 import { parseRoleYaml, serializeRoleYaml } from "../roles/loader.ts";
 import { roleDefinitions } from "../roles/role-files.ts";
-import type { RoleGuard } from "../roles/role-write.ts";
 import { permissionChanges } from "./role-permissions.ts";
 import type { RoleStudioDeps } from "./role-studio.ts";
 
@@ -50,20 +49,36 @@ export function roleDraft(deps: RoleStudioDeps, role: RoleSpec, scope: Scope) {
   const guard = deps.writes.bindRoleWrite(deps, scope, role);
   const dir = targetDirFor(deps, scope);
   const file = role.source === scope ? role.filePath : roleDefinitions(dir, role.id).at(-1) ?? path.join(dir, role.id + ".yaml");
-  return {
-    guard, file,
-    persist(edit: (draft: ReturnType<typeof stripRoleDraft>) => void) {
-      const draft = stripRoleDraft(role);
-      edit(draft);
-      const saved = deps.writes.saveRoleSpec(draft, dir, { globalRolesDir: deps.globalRolesDir, guard });
-      return verifySaved(deps, saved);
+  type Draft = ReturnType<typeof stripRoleDraft>;
+  let pending: { spec: Draft; yaml?: string } | undefined;
+  const session = {
+    guard, file, scope,
+    get dirty() { return pending !== undefined; },
+    get yaml() { return pending?.yaml; },
+    get role(): RoleSpec { return pending ? { ...role, ...pending.spec } : role; },
+    stageYaml(parsed: RoleSpec, yaml: string) { pending = { spec: stripRoleDraft(parsed), yaml }; },
+    async persist(edit?: (draft: Draft) => void) {
+      const spec = pending?.spec ?? stripRoleDraft(role);
+      if (edit) { edit(spec); pending = { spec }; }
+      try {
+        const saved = pending?.yaml !== undefined
+          ? deps.writes.saveYaml(role.id, dir, scope, pending.yaml, guard)
+          : deps.writes.saveRoleSpec(spec, dir, { globalRolesDir: deps.globalRolesDir, guard });
+        pending = undefined;
+        return await verifySaved(deps, saved);
+      } catch (error) {
+        deps.ctx.ui.notify?.(String(error), "warning");
+        return false;
+      }
     },
   };
+  return session;
 }
 
-export async function editYaml(deps: RoleStudioDeps, role: RoleSpec, scope: Scope, file: string, guard: RoleGuard) {
-  const ui = deps.ctx.ui;
-  let yaml = role.source === scope ? readFileSync(role.filePath, "utf8") : serializeRoleYaml(stripRoleDraft(role));
+export async function editYaml(deps: RoleStudioDeps, session: ReturnType<typeof roleDraft>) {
+  const { role, scope, file } = session, ui = deps.ctx.ui;
+  let yaml = session.yaml ?? (role.source === scope && !session.dirty
+    ? readFileSync(role.filePath, "utf8") : serializeRoleYaml(stripRoleDraft(role)));
   while (true) {
     const edited = await ui.editor(`YAML · ${file} (${scope})`, yaml);
     if (edited === undefined) return;
@@ -84,8 +99,8 @@ export async function editYaml(deps: RoleStudioDeps, role: RoleSpec, scope: Scop
       const message = permissionChanges(role, deps, parsed.permissions, file);
       if (await ui.confirm?.("确认修改 MCP 授权？", message) !== true) return;
     }
-    const saved = deps.writes.saveYaml(role.id, targetDirFor(deps, scope), scope, yaml, guard);
-    await verifySaved(deps, saved);
+    session.stageYaml(parsed, yaml);
+    await session.persist();
     return;
   }
 }

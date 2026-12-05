@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { bindConfigDir, configFileIdentity, replaceConfig, withConfigLocks } from "../core/config-write.ts";
+import { bindConfigDir, configFileIdentity, globalConfigRoot, replaceConfig, withConfigLocks } from "../core/config-write.ts";
 import { bindRoleWrite, writeRole } from "../roles/role-write.ts";
 import { loadEnhanceSettings, PLUGIN_NAME, resolveDefaultPluginLockPath } from "../core/settings.ts";
 import { cloneRoleSpec, deleteCustomRole, resetRoleOverride, saveRoleSpec, scaffoldRoleFile } from "../roles/loader.ts";
@@ -42,7 +42,8 @@ export function studioPackSettings(ws: ManagedWorkspace, ctx: unknown, pluginLoc
         return project ? active.enabled : loadEnhanceSettings({ cwd: ws.cwd, pluginLockPath, isProjectTrusted: false }).enabledPacks ?? [];
       };
       const selected = selection();
-      const dir = path.dirname(file), checkDir = bindConfigDir(dir);
+      const dir = path.dirname(file), rootDir = project ? ws.cwd : globalConfigRoot(dir);
+      const checkDir = bindConfigDir(dir, rootDir);
       const original = readSettings(file);
       const root = record(original === undefined ? (project ? {} : { plugins: {} }) : JSON.parse(original), file);
       const settings = record(root.settings, "settings");
@@ -65,7 +66,7 @@ export function studioPackSettings(ws: ManagedWorkspace, ctx: unknown, pluginLoc
           withConfigLocks([dir], locked => replaceConfig(file, JSON.stringify(root, null, 2) + "\n", () => {
             check();
             locked();
-          }));
+          }), () => rootDir);
           return status();
         },
       };

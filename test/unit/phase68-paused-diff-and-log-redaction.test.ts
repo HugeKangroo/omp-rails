@@ -96,7 +96,12 @@ test("R11 stage transcript redacts structured argument values, header tuples and
 test("R11 active job log tail sanitizes structured records and keeps their diagnostic neighbours", async () => {
   const { cwd, flowId, input } = fixture(() => []);
   const text = JSON.stringify(payload);
-  writeFileSync(path.join(cwd, "messages"), "start\n" + text + "\n[trace] " + JSON.stringify(payload, null, 2) + "\nend\n");
+  const uri = ["postgres", "redis", "mysql", "mongodb+srv", "amqp"].map(scheme => scheme + "://user:uri-value@host/db");
+  const diagnostic = 'AssertionError: expected "a" to equal "b"';
+  writeFileSync(path.join(cwd, "messages"), [
+    "plain progress ".repeat(2400), "start", "[100%] done", diagnostic, ...uri,
+    "[worker's run] {unfinished " + text, "[trace] " + JSON.stringify(payload, null, 2), "end", "",
+  ].join("\n"));
   const hub = createWorkspaceHub({ cwd, sendMessage() {} }, {
     pluginLockPath: path.join(cwd, ".omp-enhance", "plugins.json"), globalRolesDir: path.join(cwd, "roles"),
     builtinRolesDir: path.resolve(import.meta.dir, "../../roles"),
@@ -113,6 +118,11 @@ test("R11 active job log tail sanitizes structured records and keeps their diagn
         output = await action.run();
       }
       expect(output).toContain("end");
+      expect(output).toContain(diagnostic);
+      expect(output).toContain("[100%] done");
+      expect(output).toContain("[worker's run]");
+      expect(output).not.toContain("uri-value");
+      for (const address of uri) expect(output).toContain(address.replace("user:uri-value", "[REDACTED]"));
       expect(output).toContain("[trace]");
       checkLog(output);
     } finally { await cancelJobAsync(ws.store, job.jobId); }

@@ -376,7 +376,7 @@ test("stage and job tails scrub nested fields, split Authorization and incomplet
     '诊断\n{"token":"unterminated LEAK\nLEAK',
     'Authorization: Bearer ' + 'LEAK'.repeat(5000) + '\nold\n诊断',
     'LEAK'.repeat(5000) + '\nAuthorization:\nLEAK\n诊断',
-    '{"token":"' + 'LEAK'.repeat(5000) + '\nLEAK\nLEAK\nLEAK"}\n诊断',
+    '{"token":"' + 'LEAK'.repeat(5000) + '\nprogress: entry\n[phase]\nLEAK\nLEAK"}\n诊断',
   ]) {
     f.save({ stages: [{ ...trace(), assistantText: content }] });
     writeFileSync(log, content);

@@ -1,20 +1,87 @@
-import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, rmdirSync } from "node:fs";
 import { recordDiagnostic } from "./diagnostics.ts";
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { captureProcessStartToken, hasTable, isLeaseHolderAlive, type LeaseRow } from "./store-schema.ts";
+import { captureProcessStartToken, hasTable, isLeaseHolderAlive, isSqliteBusyError, type LeaseRow } from "./store-schema.ts";
 
 const prefix = "publication/";
 const leaseKey = "publication";
 const localRunners = new WeakMap<Database, Map<string, string>>();
-const finished = new Set<string>();
+
+const finishedOperations = new Set<string>();
+const releaseOperationSql = "DELETE FROM project_leases WHERE lease_key=? AND lease_token=? AND owner_pid=?";
+
+const releaseDelays = [50, 100, 200, 400];
+const markerPath = (file: string, token: string) => file + ".released-" + token;
+
+function release(file: string, key: string, token: string, pid: number, attempt = 0) {
+  const marker = markerPath(file, token);
+  let conn: Database | undefined;
+  try {
+    conn = new Database(file, { readwrite: true, create: false });
+    conn.exec("PRAGMA busy_timeout=0");
+    conn.query(releaseOperationSql).run(key, token, pid);
+  } catch (error) {
+    if (!existsSync(file)) { finishedOperations.delete(token); return; }
+    const delay = releaseDelays[attempt];
+    if (isSqliteBusyError(error) && delay !== undefined) {
+      setTimeout(() => release(file, key, token, pid, attempt + 1), delay).unref();
+      return;
+    }
+    recordDiagnostic("store:lease_release", "Deferred completed lease release until next admission", { error });
+    try {
+      if (!lstatSync(marker, { throwIfNoEntry: false })?.isDirectory()) mkdirSync(marker, { mode: 0o700 });
+      finishedOperations.delete(token);
+    } catch (err) { recordDiagnostic("store:lease_release", "Could not record finished release", { error: err }); }
+    return;
+  } finally { conn?.close(); }
+  finishedOperations.delete(token);
+  try { rmdirSync(marker); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") recordDiagnostic("store:lease_release", "Could not retire release marker", { error });
+  }
+}
+
+function reconcileFinishedLease(db: Database, row: LeaseRow) {
+  const token = row.lease_token;
+  if (!token || (row.lease_key !== leaseKey && !row.lease_key.startsWith("cleanup:"))) return false;
+  if (row.owner_pid !== process.pid || !finishedOperations.has(token)) {
+    if (!/^[a-f0-9-]{36}$/.test(token) || !lstatSync(markerPath(db.filename, token), { throwIfNoEntry: false })?.isDirectory()) return false;
+    // Preserve the marker through rollback. Retire it only after an independent
+    // autocommit compare-and-delete succeeds, including for another process.
+    setImmediate(() => release(db.filename, row.lease_key, token, row.owner_pid));
+  }
+  db.query(releaseOperationSql).run(row.lease_key, token, row.owner_pid);
+  return true;
+}
+
+// The running callback keeps its PID/start claim. Only its finally block can
+// enqueue the exact release, even when a Git operation takes longer than usual.
+export function finishLease(file: string, key: string, token: string) {
+  finishedOperations.add(token);
+  release(file, key, token, process.pid);
+}
+
+// Cleanup is itself an owner. Keep the claim until synchronous Git removal
+// finishes or this process dies. Neither lease acquisition may race a restart.
+export function assertNoCleanup(db: Database, flowId: string) {
+  const key = "cleanup:" + flowId;
+  const owner = db.query("SELECT * FROM project_leases WHERE lease_key = ?").get(key) as LeaseRow | null;
+  if (!owner || reconcileFinishedLease(db, owner)) return;
+  if (isLeaseHolderAlive(owner)) throw new Error("Flow cleanup in progress. Retry after it finishes.");
+  db.query("DELETE FROM project_leases WHERE lease_key = ?").run(key);
+}
 
 export function ownedRunnerToken(db: Database | null, id: string) {
   return db ? localRunners.get(db)?.get(id) ?? null : null;
 }
 
 export function acquireRunner<T extends { leaseToken: string }>(db: Database, id: string, acquire: () => T): T {
-  const result = db.transaction(() => { assertPublicationIdle(db); return acquire(); }).immediate();
+  const result = db.transaction(() => {
+    assertPublicationIdle(db);
+    assertNoCleanup(db, id);
+    return acquire();
+  }).immediate();
   const runners = localRunners.get(db) ?? new Map<string, string>();
   // Retain capabilities only for rows still owned on this connection.
   const rows = db.query("SELECT lease_token FROM project_leases WHERE owner_pid=?").all(process.pid) as Array<{ lease_token: string }>;
@@ -25,40 +92,12 @@ export function acquireRunner<T extends { leaseToken: string }>(db: Database, id
   return result;
 }
 
-function removeFinished(db: Database, token: string) {
-  db.query("DELETE FROM project_leases WHERE lease_key=? AND lease_token=? AND owner_pid=?").run(leaseKey, token, process.pid);
-}
-
-// Only the synchronous callback's finally block produces a release request.
-// Other connections can reconcile that exact token, even after the issuing store closes.
-function release(file: string, token: string) {
-  if (!finished.has(token)) return;
-  let connection: Database | undefined;
-  try {
-    connection = new Database(file, { readwrite: true, create: false });
-    connection.exec("PRAGMA busy_timeout=0");
-    removeFinished(connection, token);
-    finished.delete(token);
-  } catch (error) {
-    if (!existsSync(file)) { finished.delete(token); return; }
-    const code = (error as { code?: string }).code;
-    if (code !== "SQLITE_BUSY" && code !== "SQLITE_LOCKED") {
-      recordDiagnostic("store:publication_release", "Could not release the finished publication", { error });
-      return; // Admission still reconciles this exact token on a healthy connection.
-    }
-    setTimeout(() => release(file, token), 100).unref();
-  } finally { connection?.close(); }
-}
-
 export function assertPublicationIdle(db: Database, target?: { flowId?: string | null; mandateId?: string | null }) {
   if (!hasTable(db, "project_leases")) return;
   const rows = db.query("SELECT * FROM project_leases WHERE lease_key IN ('publication','active_flow')").all() as LeaseRow[];
   for (const row of rows) {
     if (!row.flow_id.startsWith(prefix)) continue;
-    if (row.lease_key === leaseKey && row.lease_token && finished.has(row.lease_token)) {
-      removeFinished(db, row.lease_token);
-      continue;
-    }
+    if (reconcileFinishedLease(db, row)) continue;
     if (!isLeaseHolderAlive(row)) continue;
     const id = row.flow_id.slice(prefix.length);
     if (target && target.flowId !== id) {
@@ -89,7 +128,7 @@ export function withPublicationLease<T>(db: Database, id: string, run: (verify: 
     assertPublicationIdle(db);
     verifyRunner();
     const rows = db.query("SELECT * FROM project_leases").all() as LeaseRow[];
-    const active = rows.find(row => !(runnerToken && row.flow_id === id && row.lease_token === runnerToken) && isLeaseHolderAlive(row));
+    const active = rows.find(row => !reconcileFinishedLease(db, row) && !(runnerToken && row.flow_id === id && row.lease_token === runnerToken) && isLeaseHolderAlive(row));
     if (active) throw new Error("项目仍由 " + active.flow_id + " 占用，未执行写入。");
     const prior = rows.find(row => row.lease_key === "active_flow" && row.lease_token !== runnerToken);
     if (prior && db.query("SELECT 1 FROM flow_runs WHERE flow_id=? AND status='running'").get(prior.flow_id)) {
@@ -101,7 +140,6 @@ export function withPublicationLease<T>(db: Database, id: string, run: (verify: 
   }).immediate();
   try { return run(verify); }
   finally {
-    finished.add(token);
-    release(db.filename, token);
+    finishLease(db.filename, leaseKey, token);
   }
 }

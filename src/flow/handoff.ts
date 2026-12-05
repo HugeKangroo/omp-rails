@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync } from "node:fs";
+import { deletedFileIsAbsent } from "../core/fs.ts";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   computeSnapshotFingerprint, diffSnapshots, findBoundaryViolations, matchesGlobList, normalizeRelPath, snapshotWorkspace,
@@ -199,7 +200,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   // A human can delete a conflict before this turn's baseline. Only host-provided
   // conflict paths may attest such a deletion. Never infer it from a snapshot gap.
   const conflicts = new Set(input.resolutionConflicts);
-  const absent = (rel: string) => !lstatSync(path.resolve(input.cwd, rel), { throwIfNoEntry: false });
+  const absent = (rel: string) => deletedFileIsAbsent(input.cwd, rel, after.keys());
   for (const file of input.deletedFiles ?? []) {
     const rel = normalizeRelPath(path.relative(input.cwd, path.resolve(input.cwd, file)));
     if (!conflicts.has(rel) && !input.baselineSnapshot?.has(rel)) throw new Error(`Unrecognized deletion outside the baseline and conflicts: ${rel}`);

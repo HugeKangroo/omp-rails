@@ -36,7 +36,7 @@ function jsonText(text: string, depth: number): string | undefined {
 // Scan across lines. Never resume display inside an unterminated secret.
 function endOfValue(text: string, start: number): number {
   const first = text[start];
-  if (first === '"' || first === "'" || first === "{" || first === "[") {
+  if (first === '"' || first === "{" || first === "[") {
     const stack: string[] = [];
     let quote = "";
     for (let i = start; i < text.length; i++) {
@@ -44,7 +44,7 @@ function endOfValue(text: string, start: number): number {
       if (quote) {
         if (c === "\\") i++;
         else if (c === quote) quote = "";
-      } else if (c === '"' || c === "'") quote = c;
+      } else if (c === '"') quote = c;
       else if (c === "{" || c === "[") stack.push(c === "{" ? "}" : "]");
       else if ((c === "}" || c === "]") && stack.pop() !== c) return text.length;
       if (!quote && !stack.length) return i + 1;
@@ -58,6 +58,40 @@ function endOfValue(text: string, start: number): number {
   return end < 0 ? text.length : end;
 }
 
+// Index complete containers from the inside out. Failed log prefixes do not
+// swallow their children, and an unmatched opening never rescans the suffix.
+function jsonSpans(text: string) {
+  const ends = new Map<number, number>();
+  const scalar = /"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  const spaces = /[ \t\r\n]*/y;
+  const skip = (pos: number) => { spaces.lastIndex = pos; spaces.test(text); return spaces.lastIndex; };
+  const token = (pos: number) => {
+    scalar.lastIndex = pos;
+    return scalar.test(text) ? scalar.lastIndex : -1;
+  };
+  for (let i = text.length - 1; i >= 0; i--) {
+    if (text[i] !== "[" && text[i] !== "{") continue;
+    const object = text[i] === "{", close = object ? "}" : "]";
+    let pos = skip(i + 1);
+    if (text[pos] === close) { ends.set(i, pos + 1); continue; }
+    while (pos < text.length) {
+      if (object) {
+        if (text[pos] !== '"' || (pos = token(pos)) < 0) break;
+        pos = skip(pos);
+        if (text[pos] !== ":") break;
+        pos = skip(pos + 1);
+      }
+      pos = ends.get(pos) ?? token(pos);
+      if (pos < 0) break;
+      pos = skip(pos);
+      if (text[pos] === close) { ends.set(i, pos + 1); break; }
+      if (text[pos] !== ",") break;
+      pos = skip(pos + 1);
+    }
+  }
+  return ends;
+}
+
 function redactText(raw: string, depth: number): string {
   const text = stripVTControlCharacters(raw).replace(/\r\n?/g, "\n");
   const json = jsonText(text, depth);
@@ -68,23 +102,17 @@ function redactText(raw: string, depth: number): string {
   const records: string[] = [];
   const placeholder = (record: string) => "\0" + (records.push(record) - 1) + "\0";
   const mixed = text.replace(/\0/g, "");
-  // Some loggers prefix or suffix a structured record with plain text. Use
-  // the same balanced-value scanner as the fallback and advance once per span.
-  const opening = /[\[{]/g;
+  const spans = jsonSpans(mixed), opening = /[\[{]/g;
   let lines = "", offset = 0, open: RegExpExecArray | null;
   while ((open = opening.exec(mixed))) {
-    const end = endOfValue(mixed, open.index);
+    const end = spans.get(open.index);
+    if (end === undefined) continue;
     const record = jsonText(mixed.slice(open.index, end), depth);
-    if (record !== undefined) {
-      lines += mixed.slice(offset, open.index) + placeholder(record);
-      offset = end;
-    }
-    opening.lastIndex = end;
+    if (record === undefined) continue;
+    lines += mixed.slice(offset, open.index) + placeholder(record);
+    offset = opening.lastIndex = end;
   }
-  lines = (lines + mixed.slice(offset)).split("\n").map(line => {
-    const record = jsonText(line, depth);
-    return record === undefined ? line : placeholder(record);
-  }).join("\n");
+  lines += mixed.slice(offset);
   // Also recognize escaped keys inside prefixed or incomplete JSON records.
   const fields = /(?<![\w.-])((?:[\w.-]|\\u[\da-f]{4})+)\\*["']?\s*[:=]\s*|(--[\w.-]+)\s+|\b(Bearer|Basic)\s+/gi;
   let result = "", start = 0, match: RegExpExecArray | null;
@@ -97,7 +125,7 @@ function redactText(raw: string, depth: number): string {
   }
   return (result + lines.slice(start))
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]")
-    .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1[REDACTED]@")
+    .replace(/((?:https?|postgres(?:ql)?|rediss?|mysql|mongodb(?:\+srv)?|amqps?):\/\/)[^/@\s]+@/gi, "$1[REDACTED]@")
     .replace(/\0(\d+)\0/g, (_, index) => records[Number(index)]!);
 }
 
@@ -105,25 +133,17 @@ export function redactTranscriptSecrets(raw: string): string {
   return redactText(raw, 0);
 }
 
-// A byte window may start in a header, a quoted value or a pretty JSON
-// object. Drop the partial record. If later lines close an orphaned object,
-// everything through that closing line is ambiguous too.
+// Compact complete JSON records and redact folded headers before locating the
+// first record boundary. A closing-only line can belong to the inherited
+// fragment. Quotes in diagnostics and balanced progress markers cannot.
 export function redactTruncatedTail(text: string) {
-  const lines = text.split("\n");
+  const lines = redactTranscriptSecrets(text).split("\n");
   let start = 1;
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (!/["}\]]/.test(line)) continue;
-    try { JSON.parse(line); }
-    catch { start = i + 1; }
+    if (!/^(?:[^"{}\[\]]*"\s*)?[}\]]+[\s,}\]]*$/.test(lines[i]!.trim())) continue;
+    start = i + 1;
+    while (start < lines.length && /^[\s,}\]]+$/.test(lines[start]!)) start++;
+    break;
   }
-  const boundary = lines[start - 1] ?? "";
-  const closed = /[}\]]\s*$/.test(boundary);
-  if (!closed && boundary.includes('"')) return "…截断处的结构化记录不完整，已隐藏";
-  // Scrub before dropping a possible folded continuation, so a header and
-  // its following credential can never be separated by the cut.
-  const safe = redactTranscriptSecrets(lines.slice(start).join("\n")).split("\n");
-  if (!closed) safe.shift();
-  while (safe.length && /^\s/.test(safe[0]!)) safe.shift();
-  return "…首段已截断并隐藏\n" + safe.join("\n");
+  return "…首段已截断并隐藏\n" + lines.slice(start).join("\n");
 }

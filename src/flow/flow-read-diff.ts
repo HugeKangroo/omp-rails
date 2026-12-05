@@ -40,7 +40,8 @@ export function pausedDiff(cwd: string, state: FlowMachineState) {
     if (!ownsGitCheckout(gitRoot, cwd, actual, safeToken(state.flowId))
         || runGit(actual, ["symbolic-ref", "-q", "HEAD"]).status !== 1) continue;
     const patch = rawCheckoutDiff(actual, base);
-    const untracked = git(actual, ["ls-files", "--others", "--exclude-standard", "--", "."]);
+    const untracked = git(actual, ["ls-files", "-z", "--others", "--exclude-standard", "--", "."]).split("\0")
+      .filter(Boolean).map(name => JSON.stringify(name)).join("\n");
     sections.push(`未交付现场 ${relative}\n${patch || "无已跟踪差异"}${untracked ? "\n未跟踪文件（仅列名）\n" + untracked : ""}`);
     if (sections.join("\n").length > 12_000) break;
   }
@@ -124,8 +125,19 @@ function readWorkFile(file: string, stat: Stats) {
   } finally { closeSync(fd); }
 }
 
+// Even a raw diff-files can compare a racily-clean entry using a clean driver.
+// Suppress every configured filter for this invocation, including process drivers.
+function dirtyPaths(dir: string) {
+  const config = runGit(dir, ["config", "--name-only", "-z", "--get-regexp", "^filter[.].*[.](process|clean|required)$"]);
+  if (!config.ok && config.status !== 1) throw new Error(config.stderr);
+  const filters = config.raw.split("\0").filter(Boolean).flatMap(key => ["-c", key + (key.endsWith(".required") ? "=false" : "=")]);
+  const names = git(dir, [...filters, "--no-optional-locks", "diff-files", "--relative", "--no-ext-diff", "--no-textconv",
+    "--no-renames", "--ignore-submodules=dirty", "--name-only", "-z", "--", "."]);
+  return new Set(names.split("\0").filter(Boolean));
+}
+
 function rawCheckoutDiff(dir: string, base: string) {
-  const old = baseline(dir, base), indexed = indexStages(dir);
+  const old = baseline(dir, base), indexed = indexStages(dir), dirty = dirtyPaths(dir);
   const out: string[] = [];
   let remaining = 32 * 1024 * 1024;
 
@@ -149,14 +161,23 @@ function rawCheckoutDiff(dir: string, base: string) {
       for (const [stage, entry] of stages) out.push("stage " + stage + " " + entry.mode + " " + entry.oid);
     } else if (prior?.oid !== staged?.oid || prior?.mode !== staged?.mode) {
       out.push(label + " 基线 → 索引 " + (prior?.mode ?? "新增") + " → " + (staged?.mode ?? "已从索引移除"));
-      const before = blobText(prior), after = blobText(staged);
-      out.push(before === undefined || after === undefined ? "索引内容超出预览范围，未核对" : textDelta(before, after));
+      if (prior?.mode === "160000" || staged?.mode === "160000") out.push(`子模块 ${prior?.oid ?? "新增"} → ${staged?.oid ?? "移除"}`);
+      else {
+        const before = blobText(prior), after = blobText(staged);
+        out.push(before === undefined || after === undefined ? "索引内容超出预览范围，未核对" : textDelta(before, after));
+      }
     }
-    if (!stages) continue; // Any surviving working file appears in the untracked listing.
+    if (!stages || (!conflicted && !dirty.has(name))) continue; // Any surviving working file appears in the untracked listing.
     const diskLabel = label + (conflicted ? " 基线 → 冲突工作文件" : " 索引 → 工作文件");
     if (!hasWorkspaceParents(dir, name, new Map())) { out.push(diskLabel + " 父目录缺失或已重定向，未读取"); continue; }
     const file = path.join(dir, name), stat = lstatSync(file, { throwIfNoEntry: false });
     if (!stat) { out.push(diskLabel + " 已删除"); continue; }
+    if (staged?.mode === "160000" && stat.isDirectory()) {
+      const own = runGit(file, ["rev-parse", "--show-toplevel"]);
+      const head = own.ok && realpathSync(own.stdout) === realpathSync(file) ? runGit(file, ["rev-parse", "--verify", "HEAD"]) : undefined;
+      if (head?.stdout !== staged.oid) out.push(diskLabel + " 子模块 " + staged.oid + " → " + (head?.stdout || "无法核对"));
+      continue;
+    }
     if (!stat.isSymbolicLink() && (!stat.isFile() || stat.nlink !== 1)) { out.push(diskLabel + " 非独立普通文件，未读取"); continue; }
     if (stat.size > Math.min(remaining, fileLimit)) { out.push(diskLabel + " 超出读取上限，未核对"); continue; }
     const bytes = readWorkFile(file, stat);

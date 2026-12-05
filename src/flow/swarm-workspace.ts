@@ -2,6 +2,13 @@ import type { FlowCommand, FlowMachineState } from "../core/graph-types.ts";
 import type { ExecuteFlowGraphInput, WorktreeManagerLike } from "./executor.ts";
 import { computeAncestorMap } from "./graph.ts";
 
+export function defaultWorkspaceMode(input: ExecuteFlowGraphInput, state: FlowMachineState) {
+  const manager = input.worktreeManager;
+  if (!manager || state.spec.policies.workspaceStrategy !== "auto_worktree" || !input.validation.hasWritableNodes
+      || !(manager.hasGitHead?.(input.cwd) ?? manager.isGitRepo(input.cwd))) return null;
+  return !input.validation.usesWorktree && !state.spec.nodes.some(n => n.kind === "merge") && manager.prepareFlowSandbox ? "flow" : "shared";
+}
+
 // An inherited writer can park in a tool and later continue in the *same* cwd.
 // Reserve that checkout before dispatch. Moving a live session after a batch joins
 // would leave its tools, evidence tracker and open files pointing at the main tree.
@@ -10,14 +17,11 @@ export async function prepareDefaultWorkspace(
   state: FlowMachineState,
   isReadOnly: (role: string) => boolean,
 ) {
-  const manager = input.worktreeManager;
-  if (!manager || state.spec.policies.workspaceStrategy !== "auto_worktree" || !input.validation.hasWritableNodes
-      || !(manager.hasGitHead?.(input.cwd) ?? manager.isGitRepo(input.cwd))) return null;
+  const manager = input.worktreeManager, mode = defaultWorkspaceMode(input, state);
+  if (!manager || !mode) return null;
   const args = { cwd: input.cwd, flowId: input.flowId };
   const merges = state.spec.nodes.filter(n => n.kind === "merge");
-  if (!input.validation.usesWorktree && !merges.length && manager.prepareFlowSandbox) {
-    return { kind: "flow" as const, ...await manager.prepareFlowSandbox(args) };
-  }
+  if (mode === "flow") return { kind: "flow" as const, ...await manager.prepareFlowSandbox!(args) };
   const ancestors = computeAncestorMap(state.spec.nodes);
   const inheritedWriters = state.spec.nodes.filter(n =>
     !state.nodes[n.id]?.resolution && n.role && !isReadOnly(n.role) && state.nodes[n.id]?.effectiveWorkspace === "inherit"

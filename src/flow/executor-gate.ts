@@ -40,7 +40,7 @@ export interface WorktreeManagerLike {
   hasGitHead?(cwd: string): boolean;
   prepareFlowSandbox?(input: { cwd: string; flowId: string }): Promise<{ sandboxCwd: string; baseRef: string }>;
   listSandboxChanges?(input: { cwd: string; sandboxCwd: string; baseRef: string }): string[];
-  missingRecoveryInputs?(state: FlowMachineState): string[];
+  missingRecoveryInputs?(state: FlowMachineState, soloWriters?: readonly string[]): string[];
   stageResolution?(conflict: MergeConflict, handoff: HandoffEnvelope, reviewedTree?: string): string;
   publishResolution?(flowId: string, nodeId: string, conflict: MergeConflict, receipt: ResolutionPublication): { candidateCommitSha: string; commitRef: string };
   verifyConflictCheckout?(cwd: string, flowId: string, conflict: MergeConflict): void;
@@ -170,7 +170,7 @@ export function snapshotReferencedRoles(
 ): Record<string, RoleSpec> {
   const out: Record<string, RoleSpec> = existing ? { ...existing } : {};
   for (const n of spec.nodes) {
-    const id = n.kind === "merge" ? mergeResolverId(n.merge, key => !!out[key] || roles.has(key)) : n.role;
+    const id = n.kind === "merge" ? mergeResolverId(n.merge, key => !resolverRoleIssue(n.id, key, out[key] ?? roles.get(key))) : n.role;
     if (id && !out[id]) {
       const r = roles.get(id);
       if (r) out[id] = structuredClone(r);

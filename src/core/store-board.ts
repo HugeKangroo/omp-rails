@@ -1,3 +1,4 @@
+import { assertNoCleanup } from "./store-publication.ts";
 import { needsRecoverySql } from "./flow-recovery.ts";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -6,7 +7,7 @@ import type { FlowBoardEntry, FlowBoardKind, FlowLeaseMode } from "./graph-types
 import type { Mandate, PersistedFlowCheckpoint } from "./types.ts";
 import { computeSettlementKey, enqueueSettlementOutboxTx, OUTBOX_SETTLEABLE_STATUSES } from "./store-outbox.ts";
 import {
-  assertNoCleanup, buildLiveTtlTakeoverReason, computeLeaseExpiresIso, DEFAULT_LEASE_TTL_MS, hasTable, inferStoreCwd, isLeaseHolderAlive,
+  buildLiveTtlTakeoverReason, computeLeaseExpiresIso, DEFAULT_LEASE_TTL_MS, hasTable, inferStoreCwd, isLeaseHolderAlive,
   isLiveOwnerTtlTakeover, isProcessAliveWithToken, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery,
   type MandateRow, MAX_ARCHIVED_FLOW_RUNS, mergeSteerLists, mergeSteersIntoSnapshotJson, mutateMachineStateForInterrupt,
   mutateSnapshotForInterrupt, ProjectBusyError, type ProjectFlowLease, safeParseObject, type SaveFlowCheckpointOptions,
@@ -74,7 +75,6 @@ export function listBoardEventsQuery(
 export function runAcquireScopedLeaseTx(
   db: Database, dbPath: string, targetFlowId: string, mode: FlowLeaseMode, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS,
 ): { leaseToken: string; stateVersion: number; leaseKey: string } {
-  assertNoCleanup(db, targetFlowId);
   const leaseKey = leaseKeyForMode(targetFlowId, mode);
   const existing = db.query("SELECT * FROM project_leases WHERE lease_key = ?").get(leaseKey) as LeaseRow | null;
   const sameOwner = Boolean(existing && existing.flow_id === targetFlowId && (reqLeaseToken ? existing.lease_token === reqLeaseToken : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))));

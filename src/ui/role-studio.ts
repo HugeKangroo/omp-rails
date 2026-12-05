@@ -139,15 +139,14 @@ async function confirmAndDeleteRole(roleId: string, deps: RoleStudioDeps, bound?
 }
 
 async function openAdvancedRoleSettings(
-  roleId: string,
-  scope: "global" | "project",
+  editor: () => ReturnType<typeof roleDraft> | undefined,
   deps: RoleStudioDeps,
 ): Promise<void> {
   const ui = deps.ctx?.ui;
   while (true) {
-    const role = deps.refreshRoles().get(roleId);
-    if (!role) return;
-    const { persist, file } = roleDraft(deps, role, scope);
+    const session = editor();
+    if (!session) return;
+    const { persist, file, role, scope } = session;
     const toolSummary = permissionSummary(role.permissions);
     const groups = Boolean(role.permissions.capabilities) || !role.permissions.tools;
     const choice: string | undefined = await ui.select(`高级路径与工具设置 · ${role.id}`, [
@@ -181,12 +180,18 @@ async function openAdvancedRoleSettings(
 export async function openRoleEditor(roleId: string, deps: RoleStudioDeps, initialScope?: "global" | "project"): Promise<void> {
   const ui = deps.ctx?.ui;
   let currentId = roleId, scope: "global" | "project" = initialScope ?? (deps.getRoles().get(currentId)?.source === "project" ? "project" : "global");
-  while (true) {
+  let pending: ReturnType<typeof roleDraft> | undefined;
+  const editor = () => {
+    if (pending?.dirty && pending.scope === scope && pending.role.id === currentId) return pending;
     const role = deps.refreshRoles().get(currentId);
-    if (!role) return;
+    return pending = role && roleDraft(deps, role, scope);
+  };
+  while (true) {
+    const session = editor();
+    if (!session) return;
+    const { role, persist, guard, file } = session;
     if (isInternalRole(role)) { ui?.notify?.(`内部监控角色 "${role.id}" 不在 Role Studio 中编辑；请在 /settings → Plugins → omp-enhance 配置。`, "info"); return; }
     const builtin = hasBuiltinRole(role.id, deps.builtinRolesDir), isCoord = canRoleDispatch(role);
-    const { persist, guard, file } = roleDraft(deps, role, scope);
     const sourceGuard = role.source === scope || role.source === "builtin" ? guard : deps.writes.bindRoleWrite(deps, role.source, role);
     const fallback = fallbackFile(role, deps);
     const globalFallback = fallback?.global && role.source === "project";
@@ -195,56 +200,59 @@ export async function openRoleEditor(roleId: string, deps: RoleStudioDeps, initi
     const choice: string | undefined = await ui.select(`Role Studio · ${roleGroupBadge(role, deps.builtinRolesDir)} ${role.id} [${role.source}] — ${role.description || role.name}`, [
       ...(isCoord ? [deps.getActiveRoleId() === role.id ? `当前会话已启用 (${role.id}) — 点击退回标准 OMP` : `在当前会话启用 "${role.id}"`] : []),
       `模型绑定: ${role.model ?? "inherit"}`, `推理档位: ${role.thinking ?? "inherit"}`, `权限边界预设: ${permLabel}`,
-      "高级路径与工具设置", ...Object.keys(roleFields), ...(deps.packs ? [packsLabel] : []), "编辑完整 YAML...", "拷贝为新角色...",
+      ...(session.dirty ? ["重试保存草稿"] : []), "高级路径与工具设置", ...Object.keys(roleFields), ...(deps.packs ? [packsLabel] : []), "编辑完整 YAML...", "拷贝为新角色...",
       `保存位置: ${file} · 受信项目优先于全局，全局优先于内置，同层包优先`,
       ...(builtin && role.source !== "builtin" ? [resetLabel] : []), ...(!builtin ? ["删除自定义角色"] : []), "返回",
     ], { outline: true });
     if (!choice || choice === "返回") return;
-    if (choice.startsWith("在当前会话启用 ")) { await deps.activateRole(role.id); ui.notify?.(`已启用总控角色 "${role.id}"`, "info"); }
-    else if (choice.startsWith("当前会话已启用 ")) { await deps.activateRole(null); ui.notify?.("已退回标准原生 OMP", "info"); }
-    else if (choice.startsWith("模型绑定:")) {
-      const picked = await pickRoleModel(role.model, deps);
-      if (picked !== null) { await persist((d) => { if (picked === "inherit") delete d.model; else d.model = picked; }); }
-    } else if (choice.startsWith("推理档位:")) {
-      const picked: string | undefined = await ui.select("选择推理档位", [...ROLE_THINKING_LEVELS], { outline: true, initialIndex: Math.max(0, ROLE_THINKING_LEVELS.indexOf(role.thinking ?? "inherit")) });
-      if (picked) { await persist((d) => { if (picked === "inherit") delete d.thinking; else d.thinking = picked as RoleThinkingLevel; }); }
-    } else if (choice.startsWith("权限边界预设:")) {
-      const preset = await ui.select("权限边界预设", PRESET_CHOICES, { outline: true });
-      if (preset) {
-        const ro = preset.startsWith("readonly");
-        let clearedDefaultRo = false;
-        const active = await persist((d) => {
-          if (ro) { d.permissions.writable = []; d.permissions.protected = ["**"]; }
-          else {
-            delete d.permissions.writable; delete d.permissions.protected;
-            if (isDefaultReadonlyToolList(d.permissions.tools)) { delete d.permissions.tools; clearedDefaultRo = true; }
-          }
-        });
-        if (!active) continue;
-        ui.notify?.(ro ? `已切换 "${role.id}" 为工作区只读预设。已授权的 MCP 工具仍可能产生外部写入。` : `已切换 "${role.id}" 为可读写预设${clearedDefaultRo ? "（已恢复默认完整工具权限）" : ""}`, "info");
-      }
-    } else if (choice === "高级路径与工具设置") await openAdvancedRoleSettings(role.id, scope, deps);
-    else if (choice === packsLabel) await editRolePacks(deps);
-    else if (Object.hasOwn(roleFields, choice)) {
-      const edit = await editRoleField(ui, role, choice as keyof typeof roleFields);
-      if (edit) await persist(edit);
-    } else if (choice === "编辑完整 YAML...") {
-      await editYaml(deps, role, scope, file, guard);
-    } else if (choice === "拷贝为新角色...") {
-      const clonedId = await openCloneRoleWizard(role, deps, scope);
-      if (clonedId) { currentId = clonedId; scope = deps.getRoles().get(clonedId)?.source === "project" ? "project" : "global"; }
-    } else if (choice.startsWith("保存位置:")) scope = scope === "global" ? "project" : "global";
-    else if (choice === resetLabel && builtin && role.source !== "builtin") {
-      const resetScope = role.source === "project" ? "project" : "global";
-      const confirmBody = `确定移除 ${role.filePath} 并回退到 ${fallback?.file ?? "内置默认"} 吗？`;
-      if ((await ui.confirm?.(resetLabel, confirmBody)) === true) {
-        deps.writes.resetRoleOverride({ id: role.id, targetDir: targetDirFor(deps, resetScope), guard: sourceGuard });
-        const refreshed = deps.refreshRoles().get(role.id);
-        if (!refreshed) return;
-        scope = refreshed.source === "project" ? "project" : "global";
-        if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
-      }
-    } else if (choice === "删除自定义角色" && (await confirmAndDeleteRole(role.id, deps, sourceGuard))) return;
+    try {
+      if (choice === "重试保存草稿") await persist();
+      else if (choice.startsWith("在当前会话启用 ")) { await deps.activateRole(role.id); ui.notify?.(`已启用总控角色 "${role.id}"`, "info"); }
+      else if (choice.startsWith("当前会话已启用 ")) { await deps.activateRole(null); ui.notify?.("已退回标准原生 OMP", "info"); }
+      else if (choice.startsWith("模型绑定:")) {
+        const picked = await pickRoleModel(role.model, deps);
+        if (picked !== null) { await persist((d) => { if (picked === "inherit") delete d.model; else d.model = picked; }); }
+      } else if (choice.startsWith("推理档位:")) {
+        const picked: string | undefined = await ui.select("选择推理档位", [...ROLE_THINKING_LEVELS], { outline: true, initialIndex: Math.max(0, ROLE_THINKING_LEVELS.indexOf(role.thinking ?? "inherit")) });
+        if (picked) { await persist((d) => { if (picked === "inherit") delete d.thinking; else d.thinking = picked as RoleThinkingLevel; }); }
+      } else if (choice.startsWith("权限边界预设:")) {
+        const preset = await ui.select("权限边界预设", PRESET_CHOICES, { outline: true });
+        if (preset) {
+          const ro = preset.startsWith("readonly");
+          let clearedDefaultRo = false;
+          const active = await persist((d) => {
+            if (ro) { d.permissions.writable = []; d.permissions.protected = ["**"]; }
+            else {
+              delete d.permissions.writable; delete d.permissions.protected;
+              if (isDefaultReadonlyToolList(d.permissions.tools)) { delete d.permissions.tools; clearedDefaultRo = true; }
+            }
+          });
+          if (!active) continue;
+          ui.notify?.(ro ? `已切换 "${role.id}" 为工作区只读预设。已授权的 MCP 工具仍可能产生外部写入。` : `已切换 "${role.id}" 为可读写预设${clearedDefaultRo ? "（已恢复默认完整工具权限）" : ""}`, "info");
+        }
+      } else if (choice === "高级路径与工具设置") await openAdvancedRoleSettings(editor, deps);
+      else if (choice === packsLabel) await editRolePacks(deps);
+      else if (Object.hasOwn(roleFields, choice)) {
+        const edit = await editRoleField(ui, role, choice as keyof typeof roleFields);
+        if (edit) await persist(edit);
+      } else if (choice === "编辑完整 YAML...") {
+        await editYaml(deps, session);
+      } else if (choice === "拷贝为新角色...") {
+        const clonedId = await openCloneRoleWizard(role, deps, scope);
+        if (clonedId) { currentId = clonedId; scope = deps.getRoles().get(clonedId)?.source === "project" ? "project" : "global"; }
+      } else if (choice.startsWith("保存位置:")) scope = scope === "global" ? "project" : "global";
+      else if (choice === resetLabel && builtin && role.source !== "builtin") {
+        const resetScope = role.source === "project" ? "project" : "global";
+        const confirmBody = `确定移除 ${role.filePath} 并回退到 ${fallback?.file ?? "内置默认"} 吗？`;
+        if ((await ui.confirm?.(resetLabel, confirmBody)) === true) {
+          deps.writes.resetRoleOverride({ id: role.id, targetDir: targetDirFor(deps, resetScope), guard: sourceGuard });
+          const refreshed = deps.refreshRoles().get(role.id);
+          if (!refreshed) return;
+          scope = refreshed.source === "project" ? "project" : "global";
+          if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
+        }
+      } else if (choice === "删除自定义角色" && (await confirmAndDeleteRole(role.id, deps, sourceGuard))) return;
+    } catch (error) { ui.notify?.(String(error), "warning"); }
   }
 }
 
@@ -350,7 +358,10 @@ export async function openRoleStudioHome(deps: RoleStudioDeps): Promise<void> {
         const src = deps.getRoles().get(action.roleId);
         const clonedId = src ? await openCloneRoleWizard(src, deps) : null;
         if (clonedId) { await openRoleEditor(clonedId, deps); cursor = Math.max(0, listUserVisibleRoles(deps.getRoles()).findIndex((r) => r.id === clonedId)); }
-      } else if (action.act === "delete") await confirmAndDeleteRole(action.roleId, deps);
+      } else if (action.act === "delete") {
+        try { await confirmAndDeleteRole(action.roleId, deps); }
+        catch (error) { ui.notify?.(String(error), "warning"); }
+      }
       else if (action.act === "new") {
         const createdId = await openCreateRoleWizard(deps);
         if (createdId) { await openRoleEditor(createdId, deps); cursor = Math.max(0, listUserVisibleRoles(deps.getRoles()).findIndex((r) => r.id === createdId)); }

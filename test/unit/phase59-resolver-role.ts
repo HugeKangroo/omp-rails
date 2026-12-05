@@ -36,6 +36,7 @@ test("resolver defaults are pinned per merge and explicit choices survive normal
     validateFlowGraph({ spec: graph, roles }).normalizedSpec!.nodes.find(n => n.kind === "merge")!.merge!.resolverRoleId;
   expect(pick(roster(dev, worker))).toBe("dev");
   expect(pick(roster(worker))).toBe("worker");
+  expect(pick(roster({ ...dev, permissions: { writable: [] } }, worker))).toBe("worker");
   expect(pick(roster(worker, dev), competing(writer.id))).toBe(writer.id);
   expect(pick(roster())).toBeUndefined();
   expect(spec.nodes.find(n => n.kind === "merge")!.merge!.resolverRoleId).toBeUndefined();

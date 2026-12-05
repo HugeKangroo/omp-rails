@@ -1,8 +1,7 @@
-import { spawnSync } from "node:child_process";
-import { closeSync, lstatSync, mkdtempSync, openSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { hasNestedFile, lstatIfPresent, snapshotSinglePathSync, verifyArtifactDigest, type SnapshotEntry } from "../core/fs.ts";
+import { closeSync, readdirSync, mkdtempSync, openSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { snapshotSinglePathSync, verifyArtifactDigest, type SnapshotEntry } from "../core/fs.ts";
 
 import { git, resolveGitLayout, runGit } from "../core/git-layout.ts";
 export { git, resolveGitLayout, runGit };
@@ -16,8 +15,8 @@ function withScratch<T>(fn: (file: string) => T): T {
 function gitToFile(root: string, args: string[], file: string): void {
   const fd = openSync(file, "wx", 0o600);
   try {
-    const r = spawnSync("git", ["--no-replace-objects", ...args], { cwd: root, stdio: ["ignore", fd, "pipe"], timeout: 180_000 });
-    if (r.error || r.status !== 0) throw r.error ?? new Error(`git ${args[0]}: ${r.stderr}`);
+    const r = runGit(root, args, undefined, { stdoutFd: fd, timeout: 180_000 });
+    if (!r.ok) throw new Error(`git ${args[0]}: ${r.stderr}`);
   } finally { closeSync(fd); }
 }
 
@@ -90,13 +89,13 @@ export function inspectCommitDiff(input: CommitRange): CommitChange[] {
   }));
 }
 
-export function verifyCommitPath(cwd: string, commitSha: string, rel: string, expected: Pick<SnapshotEntry, "sha256" | "digestKind"> | null) {
+export function verifyCommitPath(cwd: string, commitSha: string, rel: string, expected: Pick<SnapshotEntry, "sha256" | "digestKind"> | null, allowDirectory = false) {
   const { gitRoot, relSubdir } = resolveGitLayout(cwd);
   if (!rel || path.isAbsolute(rel) || rel.split("/").includes("..")) throw new Error("Invalid project-relative Git path");
   const name = path.posix.join(relSubdir, rel);
   const entry = git(gitRoot, ["--literal-pathspecs", "ls-tree", "--full-tree", "-z", commitSha, "--", name]);
   if (!entry) return expected ? "missing" : undefined;
-  if (!expected) return "reappeared";
+  if (!expected) return allowDirectory && entry.startsWith("040000 tree ") ? undefined : "reappeared";
   const [mode, type, oid] = entry.slice(0, entry.indexOf("\t")).split(" ");
   if (!mode || type !== "blob" || !oid || entry.slice(entry.indexOf("\t") + 1) !== name + "\0") return "not a blob";
   return withBlob(gitRoot, mode, oid, (file) => {
@@ -111,10 +110,20 @@ export function mismatchedPaths(cwd: string, changes: readonly CommitChange[], s
     let parent = cwd;
     for (const part of change.path.split("/").slice(0, -1)) {
       parent = path.join(parent, part);
-      if (lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink()) return true;
+      if (lstatIfPresent(parent)?.isSymbolicLink()) return true;
     }
     const file = path.join(cwd, change.path), expected = change[side];
-    const st = lstatSync(file, { throwIfNoEntry: false });
+    const st = lstatIfPresent(file);
+    if (!expected && st?.isDirectory()) {
+      const children = new Set(changes.filter(c => c[side]).map(c => c.path));
+      // A patch replacing a directory must not remove a third party's extras.
+      const ownedDirectory = (dir: string): boolean => hasNestedFile(dir, children)
+        && readdirSync(path.join(cwd, dir), { withFileTypes: true }).every(e => {
+          const rel = dir + "/" + e.name;
+          return e.isDirectory() ? ownedDirectory(rel) : children.has(rel);
+        });
+      return !ownedDirectory(change.path);
+    }
     if (!expected || !st) return Boolean(expected) !== Boolean(st);
     if (expected.mode !== "120000" && Boolean(st.mode & 0o100) !== (expected.mode === "100755")) return true;
     return !verifyArtifactDigest(file, expected, { requireStrongHash: true }).ok;

@@ -475,18 +475,13 @@ export function listFlowSteersBatchQuery(db: Database, flowIds: readonly string[
   }
   return out;
 }
-// Cleanup is itself an owner. Keep the claim until synchronous Git removal
-// finishes or this process dies. Neither lease acquisition may race a restart.
-export function assertNoCleanup(db: Database, flowId: string) {
-  const key = "cleanup:" + flowId;
-  const owner = db.query("SELECT * FROM project_leases WHERE lease_key = ?").get(key) as LeaseRow | null;
-  if (!owner) return;
-  if (isLeaseHolderAlive(owner)) throw new Error("Flow cleanup in progress. Retry after it finishes.");
-  db.query("DELETE FROM project_leases WHERE lease_key = ?").run(key);
+export function isSqliteBusyError(err: unknown): boolean {
+  const code = String((err as { code?: unknown } | null)?.code ?? "").toUpperCase();
+  const msg = String(err instanceof Error ? err.message : err ?? "").toUpperCase();
+  return [code, msg].some(value => value.includes("SQLITE_BUSY") || value.includes("SQLITE_LOCKED")) || msg.includes("DATABASE IS LOCKED");
 }
 
 export function runAcquireProjectLeaseTx(db: Database, dbPath: string, targetFlowId: string, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS): { leaseToken: string; stateVersion: number } {
-  assertNoCleanup(db, targetFlowId);
   const existing = db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow'").get() as LeaseRow | null;
   const sameOwnerReacquire = Boolean(existing && existing.flow_id === targetFlowId && (reqLeaseToken ? existing.lease_token === reqLeaseToken : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))));
   if (existing && !sameOwnerReacquire) {

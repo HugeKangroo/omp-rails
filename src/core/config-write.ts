@@ -3,22 +3,30 @@ import {
   closeSync, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { homedir } from "node:os";
 
 const identity = (s: { dev: bigint; ino: bigint }) => s.dev + "/" + s.ino;
 const stat = (file: string) => lstatSync(file, { bigint: true, throwIfNoEntry: false });
 
-// Darwin exposes its system temporary directories via root aliases. Only
-// accept these exact system mappings, never a project- or user-owned alias.
-export function configPath(file: string): string {
+// Resolve existing aliases leading to the configured root. Below that root
+// the writer checks each directory with lstat, including newly created ones.
+export function configPath(file: string, root = path.dirname(path.resolve(file))): string {
   const absolute = path.resolve(file);
-  if (process.platform !== "darwin") return absolute;
-  const first = "/" + absolute.split("/")[1];
-  if (["/tmp", "/var", "/etc"].includes(first) && realpathSync(first) === "/private" + first) return "/private" + absolute;
-  return absolute;
+  let base = path.resolve(root);
+  const relative = path.relative(base, absolute);
+  if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) throw new Error("配置路径越界 · " + file);
+  const missing: string[] = [];
+  while (!stat(base)) { missing.unshift(path.basename(base)); base = path.dirname(base); }
+  return path.join(realpathSync(base), ...missing, relative);
 }
 
-function directories(dir: string, create = false) {
-  const absolute = configPath(dir);
+export function globalConfigRoot(dir: string) {
+  const root = path.join(homedir(), ".omp");
+  return path.resolve(dir).startsWith(root + path.sep) ? root : path.dirname(path.resolve(dir));
+}
+
+function directories(dir: string, create = false, root?: string) {
+  const absolute = configPath(dir, root);
   let current = path.parse(absolute).root;
   const ids: string[] = [];
   for (const part of absolute.slice(current.length).split(path.sep).filter(Boolean)) {
@@ -36,10 +44,10 @@ function directories(dir: string, create = false) {
   return ids;
 }
 
-export function bindConfigDir(dir: string) {
-  const before = directories(dir);
+export function bindConfigDir(dir: string, root?: string) {
+  const before = directories(dir, false, root);
   return () => {
-    const after = directories(dir);
+    const after = directories(dir, false, root);
     if (before.some((id, i) => id !== after[i])) throw new Error("配置目录已变更，请重新打开 · " + dir);
   };
 }
@@ -81,14 +89,14 @@ function exclusive<T>(file: string, text: string, mode: number, run: (check: () 
 // Synchronous critical section shared across cooperating OMP windows. Check
 // ancestry again at publication. Portable node:fs cannot prevent a hostile
 // external rename between the final check and rename/unlink.
-export function withConfigLocks<T>(dirs: string[], run: (check: () => void) => T): T {
-  const roots = [...new Set(dirs.map(configPath))].sort();
+export function withConfigLocks<T>(dirs: string[], run: (check: () => void) => T, boundary = (dir: string) => path.dirname(dir)): T {
+  const roots = [...new Set(dirs)].sort((a, b) => configPath(a, boundary(a)).localeCompare(configPath(b, boundary(b))));
   if (!roots.length) throw new Error("缺少配置写入范围。");
   function acquire(i: number, check: () => void): T {
     if (i === roots.length) return run(check);
-    const dir = roots[i]!;
-    directories(dir, true);
-    const file = path.join(dir, ".omp-enhance-write.lock");
+    const dir = roots[i]!, root = boundary(dir);
+    directories(dir, true, root);
+    const file = path.join(configPath(dir, root), ".omp-enhance-write.lock");
     return exclusive(file, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), 0o600,
       verify => acquire(i + 1, () => { check(); verify(); }));
   }

@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
 import { resolutionDelivery } from "./merge-handoff.ts";
 import { excludedBatchNodes } from "./swarm-selection.ts";
-import { lstatSync } from "node:fs";
+import { deletedFileIsAbsent, hasNestedFile, normalizeRelPath, verifyArtifactDigest } from "../core/fs.ts";
 import path from "node:path";
-import { normalizeRelPath, verifyArtifactDigest } from "../core/fs.ts";
 import type { FlowMachineState, PendingLanding } from "../core/graph-types.ts";
 import type { ArtifactRecord, HandoffEnvelope } from "../core/types.ts";
 import type { WorktreeManagerLike } from "./executor-gate.ts";
@@ -86,7 +85,7 @@ export function verifyWorkspaceDelivery(cwd: string, expected: Expectations, exc
   }
   for (const rel of expected.expectedDeleted) {
     if (exclude?.has(rel)) continue;
-    if (lstatSync(path.join(cwd, rel), { throwIfNoEntry: false })) throw new Error(`deleted artifact "${rel}" reappeared`);
+    if (!deletedFileIsAbsent(cwd, rel, expected.expectedArtifacts.keys())) throw new Error(`deleted artifact "${rel}" reappeared`);
   }
 }
 
@@ -109,7 +108,7 @@ export function verifyCandidateObjects(input: Candidate) {
     if (reason) throw new Error(`reviewed artifact "${rel}" in candidate: ${reason}`);
   }
   for (const rel of expectedDeleted) {
-    const reason = verifyCommitPath(cwd, commitSha, rel, null);
+    const reason = verifyCommitPath(cwd, commitSha, rel, null, hasNestedFile(rel, expectedArtifacts.keys()));
     if (reason) throw new Error(`deleted artifact "${rel}" ${reason} in candidate`);
   }
   return changes;

@@ -1,7 +1,7 @@
-import { chmodSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { snapshotSinglePathSync } from "../core/fs.ts";
+import { lstatIfPresent, snapshotSinglePathSync } from "../core/fs.ts";
 import { advanceReceipt, beginApply, consumeUndo, readUndo, sameUndo, type UndoPair } from "./change-refs.ts";
 import {
   type ApplyResult, type CommitChange, type CommitRange, git, inspectCommitDiff, mismatchedPaths,
@@ -52,13 +52,16 @@ function rehearse(root: string, sub: string, changes: CommitChange[], file: stri
       }
     }
     for (const dir of parents) {
-      mkdirSync(path.join(tree, dir), { recursive: true });
       const rel = path.join(dir, ".gitattributes"), src = path.join(root, rel);
-      if (lstatSync(src, { throwIfNoEntry: false })?.isFile()) copyFileSync(src, path.join(tree, rel));
+      if (lstatIfPresent(src)?.isFile()) {
+        mkdirSync(path.join(tree, dir), { recursive: true });
+        copyFileSync(src, path.join(tree, rel));
+      }
     }
     for (const c of changes) {
       if (c.before) withBlob(root, c.before.mode, c.before.oid, src => {
         const dest = path.join(tree, sub, c.path);
+        mkdirSync(path.dirname(dest), { recursive: true });
         cpSync(src, dest, { verbatimSymlinks: true, force: true });
         if (c.before!.mode === "100755") chmodSync(dest, 0o755);
       });
@@ -77,7 +80,7 @@ function observations(cwd: string, changes: CommitChange[]) {
     let parent = cwd;
     for (const part of c.path.split("/").slice(0, -1)) {
       parent = path.join(parent, part);
-      if (lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink()) return [c.path, "unsafe parent"];
+      if (lstatIfPresent(parent)?.isSymbolicLink()) return [c.path, "unsafe parent"];
     }
     return [c.path, snapshotSinglePathSync(path.join(cwd, c.path), Infinity)?.sha256 ?? "missing"];
   }));

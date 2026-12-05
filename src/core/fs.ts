@@ -1,7 +1,7 @@
 export { DEFAULT_SKIP_DIRS } from "./git-files.ts";
 import { DEFAULT_SKIP_DIRS, type GitFiles, hasWorkspaceParents, listGitFilesSync, shouldTrackInWorkspaceSnapshot } from "./git-files.ts";
 export { getGitHeadShaSync, listGitDirtyPathsSync, resolveGitRootSync } from "./git-files.ts";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import path from "node:path";
 import { verifyReadRange, type ReadRangeMeta } from "./read-coverage.ts";
 import type { ArtifactDigestKind, ReadDigest, RolePermissions } from "./types.ts";
@@ -271,10 +271,8 @@ export function verifyArtifactDigest(
   const kind = metadata ? "stat_fingerprint" : expected.digestKind ?? (expected.sha256.startsWith("symlink:") ? "symlink" : "sha256");
   const live = snapshotSinglePathSync(fullPath, metadata ? -1 : Infinity);
   if (!live) {
-    try { lstatSync(fullPath); }
-    catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ok: false, reason: "missing" };
-    }
+    try { if (!lstatIfPresent(fullPath)) return { ok: false, reason: "missing" }; }
+    catch { /* Preserve other read errors. */ }
     return { ok: false, reason: "unreadable" };
   }
   const actual = { actualDigest: live.sha256, actualKind: live.digestKind, byteSize: live.byteSize };
@@ -392,4 +390,24 @@ export function captureReadToolDigests(
     out[rel] = range ? { snapshot: dig, coverage: range } : { snapshot: dig };
   }
   return out;
+}
+
+// When an ancestor becomes a file, all its former children cease to exist.
+export function lstatIfPresent(file: string): Stats | undefined {
+  try { return lstatSync(file); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return;
+    throw error;
+  }
+}
+
+export function hasNestedFile(rel: string, files: Iterable<string>) {
+  for (const file of files) if (file.startsWith(rel + "/")) return true;
+  return false;
+}
+
+export function deletedFileIsAbsent(cwd: string, rel: string, liveFiles: Iterable<string>) {
+  const entry = lstatIfPresent(path.join(cwd, rel));
+  return !entry || (entry.isDirectory() && hasNestedFile(rel, liveFiles));
 }

@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { listFlowTranscriptFiles, persistStageTranscript, pruneArchivedTranscriptDirs } from "../../src/core/transcript.ts";
+import { formatStageTranscriptPreview, listFlowTranscriptFiles, persistStageTranscript, pruneArchivedTranscriptDirs } from "../../src/core/transcript.ts";
 
 const roots: string[] = [];
 function project() {
@@ -75,4 +75,13 @@ test("dot and punctuation IDs stay inside the registry with distinct names", () 
   const paths = ["..", "a/b", "a_b"].map(id => save(cwd, id, ".", 3));
   expect(new Set(paths).size).toBe(3);
   for (const p of paths) expect(p?.split("/").slice(0, 2)).toEqual([".omp-enhance", "transcripts"]);
+});
+
+test("absolute transcript paths from either spelling of the project root identify the same stage", () => {
+  const real = project(), alias = path.join(project(), "checkout");
+  symlinkSync(real, alias);
+  const rel = save(alias, "aliased")!;
+  const content = formatStageTranscriptPreview(alias, path.join(alias, rel));
+  expect(content.join(" ")).toContain("阶段 s");
+  expect(formatStageTranscriptPreview(alias, path.join(realpathSync(real), rel))).toEqual(content);
 });

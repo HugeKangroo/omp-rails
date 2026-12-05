@@ -1,6 +1,5 @@
 import { realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { spawnSync } from "node:child_process";
 import type { FlowMachineState } from "../core/graph-types.ts";
 import { describeCommitDiff, git, resolveGitLayout, runGit } from "./git-delivery.ts";
 
@@ -41,10 +40,8 @@ export function directRef(cwd: string, ref: string, type: "commit" | "tree" | "b
 }
 
 function transaction(root: string, commands: string[]) {
-  const result = spawnSync("git", ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "--stdin"], {
-    cwd: root, encoding: "utf8", timeout: 30_000, input: commands.join("\n") + "\n",
-  });
-  if (result.status !== 0) throw result.error ?? new Error(result.stderr);
+  const result = runGit(root, ["update-ref", "--no-deref", "--stdin"], undefined, { input: commands.join("\n") + "\n", timeout: 30_000 });
+  if (!result.ok) throw new Error(result.stderr);
 }
 
 type PreviewBase = NonNullable<FlowMachineState["previewBase"]>;
@@ -105,11 +102,9 @@ function identity(cwd: string, create = false) {
 }
 
 function writeRecord(root: string, value: unknown) {
-  const r = spawnSync("git", ["hash-object", "-w", "--stdin"], {
-    cwd: root, encoding: "utf8", timeout: 30_000, input: JSON.stringify(value),
-  });
-  if (r.status !== 0) throw r.error ?? new Error(r.stderr);
-  return r.stdout.trim();
+  const r = runGit(root, ["hash-object", "-w", "--stdin"], undefined, { input: JSON.stringify(value), timeout: 30_000 });
+  if (!r.ok) throw new Error(r.stderr);
+  return r.stdout;
 }
 
 type Phase = "applying" | "applied" | "undoing";

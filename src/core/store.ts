@@ -1,3 +1,5 @@
+import { isSqliteBusyError } from "./store-schema.ts";
+export { isSqliteBusyError } from "./store-schema.ts";
 import { appendSettlement, readSettlement, type FlowSettlement } from "./store-settlements.ts";
 import { acquireRunner, ownedRunnerToken, withPublicationLease } from "./store-publication.ts";
 import { cancelWithCleanup } from "./store-cancel.ts";
@@ -57,12 +59,6 @@ export {
 export type { PersistedFlowCheckpoint } from "./types.ts";
 
 const nowIso = (): string => new Date().toISOString();
-
-export function isSqliteBusyError(err: unknown): boolean {
-  const code = String((err as { code?: unknown } | null)?.code ?? "").toUpperCase();
-  const msg = String(err instanceof Error ? err.message : err ?? "").toUpperCase();
-  return code.includes("SQLITE_BUSY") || code.includes("SQLITE_LOCKED") || msg.includes("SQLITE_BUSY") || msg.includes("DATABASE IS LOCKED");
-}
 
 function sleepSyncMs(ms: number): void {
   try {

@@ -160,7 +160,7 @@ export function buildAndValidateStartGraph(input: {
         policies: { ...rawPolicies, maxRepairRounds },
       });
     } else if (preset === "contract_parallel_verify" && Array.isArray(params.workers)) {
-      assertNoIgnoredDispatchFields(params, 'preset "contract_parallel_verify"', ["roles", "shards", "scorerCommand", "workerBrief"], 'Pass worker definitions in "workers" only.');
+      assertNoIgnoredDispatchFields(params, 'preset "contract_parallel_verify"', ["roles", "shards", "merge", "scorerCommand", "workerBrief"], 'Pass worker definitions in "workers" only.');
       spec = compileContractParallelVerify({
         goal,
         contract: (params.contract && typeof params.contract === "object" ? params.contract : { brief: goal }) as any,

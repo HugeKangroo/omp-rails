@@ -1,6 +1,6 @@
-import type { Database } from "bun:sqlite";
-import { assertPublicationIdle } from "./store-publication.ts";
 import { randomUUID } from "node:crypto";
+import type { Database } from "bun:sqlite";
+import { assertPublicationIdle, finishLease } from "./store-publication.ts";
 import { recordDiagnostic } from "./diagnostics.ts";
 import { captureProcessStartToken, type runCancelCheckpointTx } from "./store-schema.ts";
 import type { PersistedFlowCheckpoint } from "./types.ts";
@@ -26,7 +26,7 @@ export function cancelWithCleanup(
       result.reason = "已取消，保留或未完全清理恢复资源。" + String(err);
       recordDiagnostic("flow:cleanup", result.reason);
     } finally {
-      db.query("DELETE FROM project_leases WHERE lease_key = ? AND lease_token = ?").run("cleanup:" + flowId, token);
+      finishLease(db.filename, "cleanup:" + flowId, token);
     }
   }
   return result;

@@ -3,7 +3,7 @@ import { isFlowResumable } from "../core/flow-recovery.ts";
 import { executeCandidateCommand } from "./executor-candidates.ts";
 import { bindLiveAssertions } from "./check-assertions.ts";
 import { judgeBrief } from "./swarm-selection.ts";
-import { forkParkedParent, lostSharedCheckout, prepareDefaultWorkspace } from "./swarm-workspace.ts";
+import { defaultWorkspaceMode, forkParkedParent, lostSharedCheckout, prepareDefaultWorkspace } from "./swarm-workspace.ts";
 import { costBudgetPause } from "./budget-pause.ts";
 import { finishFlowDelivery, pendingLandingRevision, settleDelivery } from "./delivery.ts";
 import { addStageUsage, failedStageEvent, type StageUsage } from "./usage-ledger.ts";
@@ -109,7 +109,10 @@ export async function executeFlowGraph(
     return { status: "cancelled", cwd: input.cwd, steps: [], finalEnvelope: input.initialHandoff ?? null, reason: state.reason, finalState: state };
   }
 
-  const missing = input.initialState && isFlowResumable(state.status) ? input.worktreeManager?.missingRecoveryInputs?.(state) : undefined;
+  const recovering = input.initialState && isFlowResumable(state.status);
+  const soloWriters = recovering && defaultWorkspaceMode(input, state) === "flow"
+    ? state.spec.nodes.filter(n => n.role && !isRo(n.role)).map(n => n.id) : [];
+  const missing = recovering ? input.worktreeManager?.missingRecoveryInputs?.(state, soloWriters) : undefined;
   if (missing?.length) {
     const out = transitionFlow(state, { type: "RECOVERY_INPUTS_LOST", nodeIds: missing }, nowIso(), { isRoleReadOnly: isRo });
     state = out.state;

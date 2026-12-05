@@ -124,6 +124,10 @@ describe("Phase 34: Execution Fidelity, Isolation, Work-Package Delegation & Pha
         goal: "Explicit graph", cwd, rolesMap: roles, defaultMaxRepairRounds: 2,
       })).toThrow(/ignores \[roles\]/i);
       expect(() => buildAndValidateStartGraph({
+        params: { preset: "contract_parallel_verify", workers: [{ id: "a", role: "dev", brief: "A" }], merge: { conflictPolicy: "fail" } },
+        goal: "Parallel", cwd, rolesMap: roles, defaultMaxRepairRounds: 2,
+      })).toThrow(/ignores \[merge\]/i);
+      expect(() => buildAndValidateStartGraph({
         params: { preset: "contract_parallel_verify", workers: [{ id: "a", role: "dev", brief: "A" }], roles: ["dev"] },
         goal: "Parallel", cwd, rolesMap: roles, defaultMaxRepairRounds: 2,
       })).toThrow(/ignores \[roles\]/i);

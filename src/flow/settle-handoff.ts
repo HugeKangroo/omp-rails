@@ -1,6 +1,5 @@
-import { lstatSync } from "node:fs";
+import { deletedFileIsAbsent, computeWorkspaceFingerprint, verifyArtifactDigest } from "../core/fs.ts";
 import path from "node:path";
-import { computeWorkspaceFingerprint, verifyArtifactDigest } from "../core/fs.ts";
 import type { FlowEvent, FlowMachineState, FlowNodeRuntime, FlowNodeSpec } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
@@ -31,7 +30,7 @@ export function verifyDeliveredArtifactsMatchDisk(
     }
   }
   for (const delPath of env.deletedFiles ?? []) {
-    if (lstatSync(path.resolve(cwd, delPath), { throwIfNoEntry: false })) {
+    if (!deletedFileIsAbsent(cwd, delPath, env.artifacts.map(a => a.path))) {
       return { ok: false, reason: `Deleted file "${delPath}" reappeared on disk.` };
     }
   }

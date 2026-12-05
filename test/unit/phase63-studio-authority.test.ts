@@ -23,9 +23,17 @@ const restricted = yaml('capabilities: [fs_read], writable: [], protected: ["**"
 const tools = ["read", "mcp_safe", "mcp_other"];
 const mcp = (role: ReturnType<typeof parseRoleYaml>) => resolveRoleActiveTools(role, [...tools, "mcp_future"], "stage").filter(t => t.startsWith("mcp_"));
 
-function fixture() {
+function fixture(aliases = false) {
   const base = mkdtempSync(path.resolve(tmpdir(), "studio-authority-")), cwd = path.join(base, "proj");
-  const globalRolesDir = path.join(base, "roles"), local = path.join(cwd, ".omp/roles");
+  const homeLink = path.join(base, "config", ".omp");
+  if (aliases) {
+    mkdirSync(path.dirname(homeLink));
+    mkdirSync(path.join(base, "dotfiles"));
+    mkdirSync(path.join(base, "actual-project"));
+    symlinkSync(path.join(base, "dotfiles"), homeLink);
+    symlinkSync(path.join(base, "actual-project"), cwd);
+  }
+  const globalRolesDir = aliases ? path.join(homeLink, "enhance", "roles") : path.join(base, "roles"), local = path.join(cwd, ".omp/roles");
   const global = path.join(globalRolesDir, "demo.yaml"), project = path.join(local, "demo.yaml");
   mkdirSync(path.dirname(local), { recursive: true });
   const options = { globalRolesDir, pluginLockPath: path.join(base, "lock.json"), builtinRolesDir: path.resolve(import.meta.dir, "../../roles") };
@@ -36,12 +44,13 @@ function fixture() {
     registerCommand(id: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) { commands.set(id, def.handler); },
     sendMessage(msg: { content: string }) { messages.push(msg.content); },
   };
-  const control = { trusted: true, edit: (): string | undefined => "changed", input: () => "copy", confirm: () => true };
+  const control = { trusted: true, edit: (_initial?: string): string | undefined => "changed", input: () => "copy", select: (_title: string) => {}, confirm: () => true };
   const ui = {
     notify: (m: string) => { messages.push(m); },
     confirm(_title: string, text: string) { confirmations.push(text); return control.confirm(); },
-    editor: () => control.edit(), input: () => control.input(),
+    editor: (_title: string, initial: string) => control.edit(initial), input: () => control.input(),
     select(_title: string, rows: string[]) {
+      control.select(_title);
       const choice = choices.shift();
       if (choice === undefined) return;
       const value = rows.find(r => r.startsWith(choice));
@@ -294,4 +303,66 @@ test("a second Bun writer cannot bypass the configuration lock or remove the fir
   });
   expect(child().exitCode).toBe(0);
   expect(existsSync(f.global)).toBe(false);
+});
+
+test("Studio saves through a configured outer alias without locking the project for a global role", async () => {
+  const f = fixture(true);
+  write(f.global, writable);
+  write(path.join(f.local, ".omp-enhance-write.lock"), "another editor");
+  await f.edit("角色立场");
+  expect(f.effective().stance).toBe("changed");
+  expect(read(path.join(f.local, ".omp-enhance-write.lock"))).toBe("another editor");
+  rmSync(path.join(f.local, ".omp-enhance-write.lock"));
+  write(f.project, writable);
+  f.control.edit = () => "project alias";
+  await f.edit("角色立场");
+  expect(f.effective().stance).toBe("project alias");
+});
+
+for (const mode of ["field", "yaml", "delete", "reset"]) test("Studio stays in the editor after a write conflict · " + mode, async () => {
+  const f = fixture(), id = mode === "reset" ? "reviewer" : "demo";
+  const file = path.join(f.globalRolesDir, id + ".yaml"), lock = path.join(f.globalRolesDir, ".omp-enhance-write.lock");
+  write(file, yaml("tools: [read]", id));
+  write(lock, "other process");
+  let failed = false, edits = 0;
+  f.control.select = () => {
+    if (!failed && f.messages.some(message => message.includes("配置写入冲突"))) {
+      failed = true;
+      expect(read(file)).toBe(yaml("tools: [read]", id));
+      rmSync(lock);
+    }
+  };
+  f.control.edit = initial => {
+    edits++;
+    if (mode === "yaml" && edits === 2) expect(initial).toContain("unsaved yaml");
+    return mode === "yaml" ? yaml("tools: [read]").replace("stance: old", "stance: unsaved yaml") : "unsaved stance";
+  };
+  const keys = mode === "field" ? ["角色立场", "重试保存草稿"] : Array(2).fill(
+    mode === "reset" ? "恢复内置默认" : mode === "yaml" ? "编辑完整 YAML" : "删除自定义角色",
+  );
+  await f.invoke("edit " + id, ...keys);
+  expect(failed).toBe(true);
+  if (mode === "field") expect(f.effective().stance).toBe("unsaved stance");
+  else if (mode === "yaml") expect(f.effective().stance).toBe("unsaved yaml");
+  else expect(existsSync(file)).toBe(false);
+});
+
+for (const first of ["yaml", "field"]) test("one retained draft survives changing editor after a write conflict · " + first, async () => {
+  const f = fixture(), lock = path.join(f.globalRolesDir, ".omp-enhance-write.lock");
+  write(f.global, writable);
+  write(lock, "other process");
+  let edits = 0;
+  f.control.select = () => {
+    if (f.messages.some(m => m.includes("配置写入冲突")) && existsSync(lock)) rmSync(lock);
+  };
+  f.control.edit = initial => {
+    edits++;
+    if (first === "yaml") return edits === 1 ? writable.replace("stance: old", "stance: retained") : "new step";
+    if (edits === 1) return "retained";
+    expect(initial).toContain("retained");
+    return initial!.replace("retained", "retained and revised");
+  };
+  await f.edit(...(first === "yaml" ? ["编辑完整 YAML", "工作方法"] : ["角色立场", "编辑完整 YAML"]));
+  expect(f.effective().stance).toBe(first === "yaml" ? "retained" : "retained and revised");
+  if (first === "yaml") expect(f.effective().method).toEqual(["new step"]);
 });

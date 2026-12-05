@@ -234,8 +234,8 @@ export function validateFlowGraph(input: {
 export function bindMergeResolver(node: FlowNodeSpec, role: (id: string) => RoleSpec | undefined, final: boolean): FlowNodeSpec {
   const merge = node.merge;
   if (node.kind !== "merge" || !merge || merge.resolverRoleId !== undefined) return node;
-  const id = mergeResolverId(merge, key => !!role(key));
-  if (id && !resolverRoleIssue(node.id, id, role(id))) return { ...node, merge: { ...merge, resolverRoleId: id } };
+  const id = mergeResolverId(merge, key => !resolverRoleIssue(node.id, key, role(key)));
+  if (id) return { ...node, merge: { ...merge, resolverRoleId: id } };
   if (!final || (merge.conflictPolicy && merge.conflictPolicy !== "spawn_resolver")) return node;
   return { ...node, merge: { ...merge, conflictPolicy: "ask_human" } };
 }

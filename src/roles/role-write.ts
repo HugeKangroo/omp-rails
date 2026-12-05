@@ -4,7 +4,7 @@ import path from "node:path";
 import { bindConfigDir, configFileIdentity, configPath, replaceConfig, withConfigLocks } from "../core/config-write.ts";
 import { isInternalRole } from "../core/policy.ts";
 import type { RoleSpec } from "../core/types.ts";
-import { inferRoleSource, roleDefinitions } from "./role-files.ts";
+import { inferRoleSource, roleConfigRoot, roleDefinitions } from "./role-files.ts";
 import { parseRoleYaml, ROLE_ID_PATTERN } from "./serializer.ts";
 
 type Scope = "project" | "global";
@@ -29,7 +29,7 @@ function version(file: string) {
 }
 
 function snapshot(dir: string, id?: string) {
-  const checkDir = bindConfigDir(dir);
+  const checkDir = bindConfigDir(dir, roleConfigRoot(dir));
   const current = () => id ? JSON.stringify(roleDefinitions(dir, id, true).map(version)) : "";
   const original = current();
   return () => {
@@ -58,19 +58,20 @@ export function bindRoleWrite(host: Origin, scope: Scope, role?: RoleSpec): Role
     checkScopes(project, global);
     const trusted = host.isProjectTrusted, original = key(role), source = role && version(role.filePath);
     const other = scope === "global" ? project : global;
-    // A second scope can change which role wins. Lock it when present,
-    // and invalidate the draft if its root appears while saving.
+    // Observe changes to the other scope, even when it is read-only to us.
     const relevant = other === global || trusted !== false;
-    if (relevant && existsSync(other)) roots.push(other);
-    const checks = roots.map(dir => snapshot(dir, role?.id));
+    const otherPresent = relevant && existsSync(other);
+    if (otherPresent && scope === "project") roots.push(other);
+    const checks = [snapshot(target, role?.id)];
+    if (otherPresent) checks.push(snapshot(other, role?.id));
     return {
       scope, roots, origin: role,
       check(dir, id, file) {
         if (configPath(dir) !== configPath(target)) throw new Error("角色保存范围已变更。");
         checkScopes(project, global);
-        bindConfigDir(dir);
+        bindConfigDir(dir, roleConfigRoot(dir));
         const roles = host.refreshRoles();
-        if (host.globalRolesDir !== global || (relevant && existsSync(other) !== roots.includes(other))) {
+        if (host.globalRolesDir !== global || (relevant && existsSync(other) !== otherPresent)) {
           throw new Error("角色目录已变更，请重新打开核对作用域。");
         }
         if (host.isProjectTrusted !== trusted) throw new Error("项目信任已变更，请重新打开角色。");
@@ -107,12 +108,12 @@ function mutate<T>(dir: string, id: string, guard: RoleGuard | undefined, run: (
     };
     check();
     return run(file, check);
-  });
+  }, roleConfigRoot);
 }
 
 export function removeRole(id: string, dir: string, guard?: RoleGuard): string | undefined {
   validateId(id);
-  bindConfigDir(dir);
+  bindConfigDir(dir, roleConfigRoot(dir));
   if (!existsSync(dir)) {
     guard?.check(dir, id, path.join(dir, id + ".yaml"));
     return;

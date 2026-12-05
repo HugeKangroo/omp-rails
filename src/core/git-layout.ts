@@ -2,9 +2,12 @@ import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 
-export function runGit(cwd: string, args: readonly string[], extraEnv?: Record<string, string>) {
+export function runGit(cwd: string, args: readonly string[], extraEnv?: Record<string, string>,
+  io?: { input?: string; stdoutFd?: number; timeout?: number }) {
   const res = spawnSync("git", ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
-    cwd, encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_NO_LAZY_FETCH: "1", ...extraEnv },
+    cwd, encoding: "utf8", input: io?.input, timeout: io?.timeout ?? 60_000,
+    stdio: io?.stdoutFd === undefined ? "pipe" : ["ignore", io.stdoutFd, "pipe"],
+    maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_NO_LAZY_FETCH: "1", ...extraEnv },
   });
   return {
     ok: !res.error && res.status === 0, stdout: (res.stdout ?? "").trim(), raw: res.stdout ?? "",

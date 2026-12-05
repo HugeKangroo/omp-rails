@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
-import { bindConfigDir, configFileIdentity } from "../core/config-write.ts";
+import { bindConfigDir, configFileIdentity, globalConfigRoot } from "../core/config-write.ts";
 import type { RoleSource } from "../core/types.ts";
 import { ROLE_ID_PATTERN } from "./serializer.ts";
 
@@ -34,6 +34,11 @@ export function inferRoleSource(targetDir: string, globalRolesDir?: string): Rol
   return resolvedTarget.replaceAll(path.sep, "/").endsWith("/.omp/roles") ? "project" : "global";
 }
 
+export function roleConfigRoot(dir: string) {
+  const parent = path.dirname(path.resolve(dir));
+  return path.basename(parent) === ".omp" && path.basename(dir) === "roles" ? path.dirname(parent) : globalConfigRoot(dir);
+}
+
 function listPackDirs(baseDir: string, strict: boolean): Array<{ pack: string; dir: string }> {
   const packsRoot = path.join(baseDir, "packs");
   if (!existsSync(packsRoot)) return [];
@@ -47,7 +52,7 @@ function listPackDirs(baseDir: string, strict: boolean): Array<{ pack: string; d
 
 // All readers and writers traverse these directories in increasing precedence.
 export function roleDirectories(base: string, strict = false): Array<{ dir: string; pack?: string }> {
-  if (strict) bindConfigDir(path.join(base, "packs"));
+  if (strict) bindConfigDir(path.join(base, "packs"), roleConfigRoot(base));
   return [{ dir: base }, ...listPackDirs(base, strict)];
 }
 
@@ -56,7 +61,7 @@ export function roleDirectories(base: string, strict = false): Array<{ dir: stri
 export function roleDefinitions(base: string, id: string, strict = false): string[] {
   return roleDirectories(base, strict).flatMap(({ dir }) => {
     if (!strict) return sortRoleFilesYamlPreferred(findExactRoleFiles(dir, id));
-    bindConfigDir(dir);
+    bindConfigDir(dir, roleConfigRoot(base));
     if (!existsSync(dir)) return [];
     const names = [id + ".yaml", id + ".yml"];
     const matching = readdirSync(dir).filter(name => names.some(n => name.toLowerCase() === n.toLowerCase()));
