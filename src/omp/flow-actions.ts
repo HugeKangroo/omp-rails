@@ -121,10 +121,10 @@ export function flowDrawerReader(hub: WorkspaceHub, originWs: ManagedWorkspace, 
     if (["completed", "interrupted", "failed", "blocked", "waiting_input", "cancelled"].includes(snap.status)) {
       try {
         const plan = planFlowChanges(ws.cwd, id, cp, ws.store);
-        const recovering = plan.undo && plan.undo.phase !== "applied";
+        const recovering = plan.undo && (plan.undo.phase !== "applied" || snap.status !== "completed");
         if (recovering) {
           actions.length = 0;
-          lines.push("上次工作区写入尚未完成，请先检查变更并恢复。");
+          lines.push("任务保留了工作区写入记录，请先检查变更并恢复。");
         }
         if (plan.undo || !["waiting_input", "cancelled"].includes(snap.status)) {
           actions.push({ id: "diff", kind: "view", label: "查看变更 diff", detail: scope, run: async () => plan.diff() });

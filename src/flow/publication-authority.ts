@@ -3,10 +3,23 @@ import { EnhanceStore, type PersistedFlowCheckpoint } from "../core/store.ts";
 import type { FlowMachineState } from "../core/graph-types.ts";
 import { deliveryEvidence } from "./delivery-verify.ts";
 
-export function withManualPublication<T>(cwd: string, id: string, action: (store: EnhanceStore, verify: () => void) => T): T {
-  const store = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
-  try { return store.withPublication(id, verify => action(store, verify)); }
-  finally { store.close(); }
+export interface PublicationAuthority {
+  store?: EnhanceStore;
+  runnerLeaseToken?: string | null;
+  authorize?: (store: EnhanceStore) => void;
+}
+
+export function withPublicationAuthority<T>(
+  cwd: string, id: string, authority: PublicationAuthority, write: (verify: () => void) => T,
+): T {
+  const store = authority.store ?? new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
+  try {
+    return store.withPublication(id, verifyLease => {
+      const verify = () => { verifyLease(); authority.authorize?.(store); };
+      verify();
+      return write(verify);
+    }, authority.runnerLeaseToken);
+  } finally { if (!authority.store) store.close(); }
 }
 
 export function verifyPreviewAuthority(

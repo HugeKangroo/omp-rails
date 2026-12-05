@@ -1,5 +1,5 @@
 import { blockedOriginSql } from "./flow-recovery.ts";
-import { withPublicationLease } from "./store-publication.ts";
+import { acquireRunner, ownedRunnerToken, withPublicationLease } from "./store-publication.ts";
 import { cancelWithCleanup } from "./store-cancel.ts";
 import { searchFlowRows } from "./store-flow-search.ts";
 import { saveHandoffRow } from "./store-handoff.ts";
@@ -328,8 +328,9 @@ export class EnhanceStore {
       .all(status ?? null, status ?? null, limit > 0 ? limit : -1).map((row) => toJob(row as JobRow)) : [];
   }
 
-  withPublication<T>(flowId: string, run: (verify: () => void) => T): T {
-    return withPublicationLease(this.writeConn(true)!, flowId, run);
+  runnerLeaseToken(id: string) { return ownedRunnerToken(this.db, id); }
+  withPublication<T>(flowId: string, run: (verify: () => void) => T, runnerToken?: string | null): T {
+    return withPublicationLease(this.writeConn(true)!, flowId, run, runnerToken);
   }
 
   acquireProjectFlowLease(
@@ -339,7 +340,7 @@ export class EnhanceStore {
     if (!targetFlowId) throw new Error("acquireProjectFlowLease requires a non-empty flowId.");
     const pid = ownerPid ?? process.pid, token = ownerStartToken !== undefined ? ownerStartToken : captureProcessStartToken(pid);
     const db = this.writeConn(true)!;
-    return db.transaction(() => runAcquireProjectLeaseTx(db, this.dbPath, targetFlowId, pid, token, leaseToken, nowIso())).immediate();
+    return acquireRunner(db, targetFlowId, () => runAcquireProjectLeaseTx(db, this.dbPath, targetFlowId, pid, token, leaseToken, nowIso()));
   }
 
   acquireScopedFlowLease(
@@ -348,7 +349,8 @@ export class EnhanceStore {
     const targetFlowId = flowId.trim();
     if (!targetFlowId) throw new Error("acquireScopedFlowLease requires a non-empty flowId.");
     const pid = ownerPid ?? process.pid, token = ownerStartToken !== undefined ? ownerStartToken : captureProcessStartToken(pid);
-    return this.writeConn(true)!.transaction(() => runAcquireScopedLeaseTx(this.db!, this.dbPath, targetFlowId, mode, pid, token, leaseToken, nowIso())).immediate();
+    const db = this.writeConn(true)!;
+    return acquireRunner(db, targetFlowId, () => runAcquireScopedLeaseTx(db, this.dbPath, targetFlowId, mode, pid, token, leaseToken, nowIso()));
   }
   releaseProjectFlowLease(flowId?: string, expectedLeaseToken?: string | null): boolean {
     if (this.closed) return false;

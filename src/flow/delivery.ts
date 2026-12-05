@@ -1,3 +1,4 @@
+import { readUndo } from "./change-refs.ts";
 import { retainsRecoveryInputs } from "../core/flow-recovery.ts";
 import { randomUUID } from "node:crypto";
 import type { FlowCommand, FlowEvent, FlowMachineState, PendingLanding } from "../core/graph-types.ts";
@@ -77,16 +78,25 @@ function land(
   state: FlowMachineState,
   candidate: PendingLanding,
   manager: WorktreeManagerLike,
+  input: ExecuteFlowGraphInput,
   authority: { mandateId: string; rev: number; verify: () => void },
 ): FlowMachineState {
   const { cwd, flowId } = state, { candidateCommitSha: commitSha, baseRef } = candidate;
   const expected = collectDeliveryExpectations(state);
-  const applied = candidate.mode === "apply"
-    ? manager.applyVerifiedCommitToMain({
-        cwd, flowId, landingBaseRef: baseRef, commitSha, authorize: authority.verify,
-        checkUnchanged: (changed) => verifyWorkspaceDelivery(cwd, expected, changed),
-      })
-    : undefined;
+  let applied: ReturnType<WorktreeManagerLike["applyVerifiedCommitToMain"]> | undefined;
+  if (candidate.mode === "apply") {
+    try {
+      applied = manager.applyVerifiedCommitToMain({
+        cwd, flowId, landingBaseRef: baseRef, commitSha, store: input.store, runnerLeaseToken: input.runnerLeaseToken,
+        authorize: authority.verify, checkUnchanged: changed => verifyWorkspaceDelivery(cwd, expected, changed),
+      });
+    } catch (error) {
+      // A wrapper or the store can fail after Git recorded an actual write.
+      let written = false;
+      try { written = readUndo(cwd, flowId)?.after === commitSha; } catch { /* No verifiable receipt. */ }
+      applied = { ok: false, error: String(error), mainWorkspaceModified: written };
+    }
+  }
   const mainWorkspaceModified = Boolean(state.mainWorkspaceModified || applied?.mainWorkspaceModified);
   let preview: ReturnType<WorktreeManagerLike["publishPreview"]> | undefined;
   if (!applied?.ok) {
@@ -187,7 +197,7 @@ export async function finishFlowDelivery(
       state = hold() ?? state;
       if (state.status === "completed" && candidate && manager) {
         if (!rev) throw new Error("Missing verified Mandate revision");
-        state = land(state, candidate, manager, { mandateId, rev, verify });
+        state = land(state, candidate, manager, input, { mandateId, rev, verify });
       }
       if (state.status === "completed") state = completeDeliveredMandate(state, store, input.mandate.id, finalEnvelope);
     }

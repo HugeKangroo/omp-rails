@@ -1,5 +1,4 @@
 import { needsRecoverySql } from "./flow-recovery.ts";
-import { assertPublicationIdle } from "./store-publication.ts";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { recordDiagnostic } from "./diagnostics.ts";
@@ -75,7 +74,6 @@ export function listBoardEventsQuery(
 export function runAcquireScopedLeaseTx(
   db: Database, dbPath: string, targetFlowId: string, mode: FlowLeaseMode, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS,
 ): { leaseToken: string; stateVersion: number; leaseKey: string } {
-  assertPublicationIdle(db);
   assertNoCleanup(db, targetFlowId);
   const leaseKey = leaseKeyForMode(targetFlowId, mode);
   const existing = db.query("SELECT * FROM project_leases WHERE lease_key = ?").get(leaseKey) as LeaseRow | null;
@@ -119,8 +117,11 @@ export function findFlowLeaseRow(db: Database, flowId: string): LeaseRow | null 
 }
 export function releaseScopedLeaseQuery(db: Database, flowId?: string, expectedLeaseToken?: string | null): boolean {
   if (!hasTable(db, "project_leases")) return false;
-  if (expectedLeaseToken !== undefined) return db.query("DELETE FROM project_leases WHERE (? IS NULL OR flow_id = ?) AND lease_token IS ?").run(flowId ?? null, flowId ?? null, expectedLeaseToken).changes > 0;
-  const ordinary = "lease_key NOT LIKE 'cleanup:%' AND flow_id NOT LIKE 'publication/%'";
+  const ordinary = "lease_key NOT LIKE 'cleanup:%' AND lease_key != 'publication' AND flow_id NOT LIKE 'publication/%'";
+  if (expectedLeaseToken !== undefined) {
+    return db.query("DELETE FROM project_leases WHERE (? IS NULL OR flow_id = ?) AND lease_token IS ? AND " + ordinary)
+      .run(flowId ?? null, flowId ?? null, expectedLeaseToken).changes > 0;
+  }
   return flowId
     ? db.query("DELETE FROM project_leases WHERE flow_id = ? AND " + ordinary).run(flowId).changes > 0
     : db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow' AND " + ordinary).run().changes > 0;
@@ -149,14 +150,14 @@ export function runReleaseFlowOwnershipTx(db: Database, flowId?: string | null, 
   if (flowId) {
     if (expectedLeaseToken !== undefined) {
       db.query("UPDATE flow_runs SET owner_pid = NULL, owner_start_token = NULL, lease_token = NULL WHERE flow_id = ? AND status = 'running' AND lease_token IS ?").run(flowId, expectedLeaseToken);
-      if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE flow_id = ? AND lease_token IS ?").run(flowId, expectedLeaseToken);
+      if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE flow_id = ? AND lease_token IS ? AND flow_id NOT LIKE 'publication/%'").run(flowId, expectedLeaseToken);
     } else {
       db.query("UPDATE flow_runs SET owner_pid = NULL, owner_start_token = NULL, lease_token = NULL WHERE flow_id = ? AND status = 'running'").run(flowId);
-      if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE flow_id = ? AND lease_key NOT LIKE 'cleanup:%'").run(flowId);
+      if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE flow_id = ? AND lease_key NOT LIKE 'cleanup:%' AND flow_id NOT LIKE 'publication/%'").run(flowId);
     }
   } else if (ownerPid !== undefined) {
     db.query("UPDATE flow_runs SET owner_pid = NULL, owner_start_token = NULL, lease_token = NULL WHERE owner_pid = ? AND status = 'running'").run(ownerPid);
-    if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE owner_pid = ? AND lease_key NOT LIKE 'cleanup:%'").run(ownerPid);
+    if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE owner_pid = ? AND lease_key NOT LIKE 'cleanup:%' AND flow_id NOT LIKE 'publication/%'").run(ownerPid);
   }
 }
 

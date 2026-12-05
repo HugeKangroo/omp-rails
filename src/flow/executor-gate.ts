@@ -1,3 +1,4 @@
+import type { PublicationAuthority } from "./publication-authority.ts";
 import type { ApplyResult, CommitChange, CommitRange } from "./git-delivery.ts";
 import { isDeepStrictEqual } from "node:util";
 import { spawn, spawnSync } from "node:child_process";
@@ -48,8 +49,8 @@ export interface WorktreeManagerLike {
   advanceParkedParent?(input: { cwd: string; flowId: string; worktreePath: string; commitSha: string }): void;
   prepareMergeCandidate(input: MergeInput): Promise<PreparedMerge>;
   inspectCommitDiff(input: CommitRange): CommitChange[];
-  applyVerifiedCommitToMain(input: {
-    cwd: string; flowId: string; landingBaseRef: string; commitSha: string; baseIndexSha?: string; authorize?: () => void;
+  applyVerifiedCommitToMain(input: PublicationAuthority & {
+    cwd: string; flowId: string; landingBaseRef: string; commitSha: string; baseIndexSha?: string;
     checkUnchanged?: (changed: ReadonlySet<string>) => void;
   }): ApplyResult;
   publishPreview(input: { cwd: string; flowId: string; commitSha: string; baseRef?: string;

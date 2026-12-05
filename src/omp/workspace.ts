@@ -330,6 +330,7 @@ export function createManagedWorkspace(
         }
         result = await executeFlowGraph({
           cwd, store, flowId, mandate: execInput.mandate, spec: effSpec, validation: val,
+          runnerLeaseToken: room.publicationRunnerToken,
           initialState: persistedState, roles: effRoles, enabledPacks: ws.settings.enabledPacks, runner: ws.runnerFor(fCtx),
           ...(execInput.resumeTargetNodeId ? { resumeTargetNodeId: execInput.resumeTargetNodeId } : {}),
           ...(execInput.resumeReplyText ? { resumeReplyText: execInput.resumeReplyText } : {}),

@@ -4,17 +4,18 @@ import path from "node:path";
 import type { ManagedWorkspace } from "../../src/omp/workspace.ts";
 import { EnhanceStore } from "../../src/core/store.ts";
 import { advanceReceipt, beginApply, readUndo } from "../../src/flow/change-refs.ts";
+import { executeFlowGraph } from "../../src/flow/executor.ts";
 import { planFlowChanges } from "../../src/flow/flow-changes.ts";
 import { publishChanges } from "../../src/flow/publication.ts";
 import { snapshotFromCheckpoint } from "../../src/flow/state.ts";
 import { flowDrawerReader, runChangeCommand } from "../../src/omp/flow-actions.ts";
 import { applyMandateToolSet } from "../../src/omp/flow-scope-sync.ts";
 import { createWorkspaceHub } from "../../src/omp/hub.ts";
-import { clearDeliveryFixtures, git } from "./delivery-graph-fixture.ts";
+import { clearDeliveryFixtures, fixture, git } from "./delivery-graph-fixture.ts";
 import { preview } from "./preview-fixture.ts";
 
 afterEach(clearDeliveryFixtures);
-type Fixture = Awaited<ReturnType<typeof preview>>;
+type Fixture = Pick<Awaited<ReturnType<typeof preview>>, "cwd" | "flowId">;
 async function withHost(f: Fixture, fn: (input: {
   ws: ManagedWorkspace;
   command: (kind: "apply" | "undo", confirm: () => boolean) => Promise<string>;
@@ -170,3 +171,32 @@ test("recreating a linked checkout at the same path cannot inherit its former un
   expect(() => readUndo(dir, "recycled")).toThrow("另一工作树");
   expect(git(dir, "for-each-ref", "--format=%(objectname)", "refs/omp-enhance-undo/recycled/receipt")).toBe(receipt.oid);
 }, 20_000);
+
+test("a blocked checkpoint after a confirmed Git write retains command and drawer recovery", async () => {
+  const f = fixture(dir => { writeFileSync(path.join(dir, "answer.txt"), "reviewed"); return ["answer.txt"]; });
+  const peer = new EnhanceStore(f.store.dbPath), complete = f.store.completeMandate.bind(f.store);
+  try {
+    f.store.completeMandate = (id, rev) => {
+      expect(readUndo(f.cwd, f.flowId)?.phase).toBe("applied");
+      peer.reviseMandate({ mandateId: id, goal: "changed after landing" });
+      return complete(id, rev);
+    };
+    const result = await executeFlowGraph(f.input);
+    expect(result.status).toBe("blocked");
+    expect(result.finalState.mainWorkspaceModified).toBe(true);
+    f.store.saveFlowCheckpoint({
+      ...f.store.getFlowCheckpoint(f.flowId)!, status: result.status, machineStateJson: JSON.stringify(result.finalState),
+    });
+    await withHost(f, async ({ command, drawer }) => {
+      const ids = (await drawer()).actions.map(a => a.id);
+      expect(ids).toContain("undo");
+      expect(ids).not.toContain("apply");
+      expect(ids).not.toContain("resume");
+      expect(await command("undo", () => false)).toContain("已放弃");
+      expect(readFileSync(path.join(f.cwd, "answer.txt"), "utf8")).toBe("reviewed");
+      expect(await command("undo", () => true)).toContain("已撤回");
+      expect(existsSync(path.join(f.cwd, "answer.txt"))).toBe(false);
+      expect(readUndo(f.cwd, f.flowId)).toBeUndefined();
+    });
+  } finally { peer.close(); }
+}, 30_000);

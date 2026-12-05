@@ -47,6 +47,7 @@ export interface ExecuteFlowGraphInput {
   sessionPool?: RoleSessionPoolLike; worktreeManager?: WorktreeManagerLike;
   onStateChange?: (state: FlowMachineState, opts?: { strictPersist?: boolean }) => number | void;
   getReuseAttestations?: () => readonly MandateReuseAttestation[] | undefined;
+  runnerLeaseToken?: string | null;
   getLiveRoles?: () => ReadonlyMap<string, RoleSpec>;
   registerLivePatchHandler?: (handler: LivePatchHandler | null) => void;
   propagateRunnerException?: boolean; enabledPacks?: readonly string[];
@@ -57,6 +58,7 @@ const nowIso = (): string => new Date().toISOString();
 export async function executeFlowGraph(
   input: ExecuteFlowGraphInput,
 ): Promise<FlowRunResult & { finalState: FlowMachineState }> {
+  if (input.runnerLeaseToken === undefined) input = { ...input, runnerLeaseToken: input.store.runnerLeaseToken(input.flowId) };
   const effectiveSpec = input.validation.normalizedSpec ?? input.spec;
   let state: FlowMachineState = input.initialState
     ? migrateLegacySubStateMachine({ ...input.initialState }, input.roles)

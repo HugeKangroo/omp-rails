@@ -8,10 +8,11 @@ import {
   resolveGitLayout, runGit, withBinaryPatch, withBlob,
 } from "./git-delivery.ts";
 
-type Publication = CommitRange & {
+import { type PublicationAuthority, withPublicationAuthority } from "./publication-authority.ts";
+
+type Publication = CommitRange & PublicationAuthority & {
   flowId: string; baseIndexRef: string; undo?: UndoPair;
   checkUnchanged?: (changed: ReadonlySet<string>) => void;
-  authorize?: () => void;
 };
 
 function assertIndex(root: string, baseline: string, paths: string[]) {
@@ -85,6 +86,10 @@ function observations(cwd: string, changes: CommitChange[]) {
 // The pinned trees are the recovery log. On interrupted apply/undo, a path
 // already restored is left alone. A third version always belongs to the user.
 export function publishChanges(input: Publication): ApplyResult {
+  return withPublicationAuthority(input.cwd, input.flowId, input, verify => writeChanges(input, verify));
+}
+
+function writeChanges(input: Publication, verify: () => void): ApplyResult {
   const { cwd, baseRef, commitSha, undo, flowId } = input;
   const { gitRoot, relSubdir } = resolveGitLayout(cwd);
   const changes = inspectCommitDiff(input);
@@ -111,11 +116,11 @@ export function publishChanges(input: Publication): ApplyResult {
     }
     const fresh = check();
     if (fresh.some((c, i) => c !== remaining[i]) || fresh.length !== remaining.length) throw new Error("恢复现场已变化");
-    input.authorize?.();
+    verify();
     const record = undo ? advanceReceipt(cwd, undo, "undoing") : beginApply(cwd, flowId, baseRef, commitSha, input.baseIndexRef);
     try {
       if (!sameUndo(readUndo(cwd, flowId), record)) throw new Error("写入记录已变化");
-      input.authorize?.();
+      verify();
       if (file) apply(gitRoot, file);
       const drift = mismatchedPaths(cwd, changes, "after");
       if (drift.length) throw new Error("Post-apply mismatch: " + drift.join(", "));

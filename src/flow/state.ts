@@ -31,6 +31,7 @@ export class FlowRoomManager {
   private reason: string | undefined; private startedAt: string | null = null; private endedAt: string | null = null;
   private activeStageId: string | null = null; private entries: RoomEntry[] = []; private stages: FlowStageTrace[] = [];
   private controlStack: Array<{ stageId: string; controls: ActiveStageControls }> = []; private flowAbortController: AbortController | null = null;
+  get publicationRunnerToken() { return this.leaseToken; }
   private leaseToken: string | null = null; private stateVersion = 0; private originSessionId: string | null = null; private activeStageMandateRev = 0;
   private steerPollTimer: ReturnType<typeof setInterval> | null = null;
   private leaseHeartbeatTimer: ReturnType<typeof setInterval> | null = null;

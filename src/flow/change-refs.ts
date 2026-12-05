@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import type { FlowMachineState } from "../core/graph-types.ts";
-import { git, runGit } from "./git-delivery.ts";
+import { describeCommitDiff, git, resolveGitLayout, runGit } from "./git-delivery.ts";
 
 export const safeToken = (s: string): string => s.replace(/[^a-zA-Z0-9._-]/g, "_");
 export const flowRefPrefix = (id: string) => `refs/omp-enhance/${safeToken(id)}`;
@@ -116,12 +116,12 @@ type Phase = "applying" | "applied" | "undoing";
 interface Receipt {
   owner: ReturnType<typeof identity>;
   flowId: string; before: string; after: string; index: string;
-  operation: string; created: number; phase: Phase;
+  operation: string; created: number; phase: Phase; generation?: number;
   failure?: { reason: string; observed: Record<string, string> };
 }
 export interface UndoPair extends Receipt { oid: string }
 
-function owned(root: string, id: string, skipForeign: boolean): UndoPair | undefined {
+function owned(root: string, id: string, skipForeign: boolean, checkout = false): UndoPair | undefined {
   if (safeToken(id) !== id) throw new Error("无效的撤回标识");
   const p = undoPrefix(id);
   const refs = readRefs(root, { [p + "/before"]: "commit", [p + "/after"]: "commit", [p + "/index"]: "tree", [p + "/receipt"]: "blob" });
@@ -129,7 +129,8 @@ function owned(root: string, id: string, skipForeign: boolean): UndoPair | undef
   const oid = refs.get(p + "/receipt");
   if (!oid) throw new Error("旧撤回快照没有可核对的工作树身份，请人工恢复。");
   const r = JSON.parse(git(root, ["cat-file", "blob", oid])) as Receipt;
-  if (!r.owner?.instance || JSON.stringify(r.owner) !== JSON.stringify(identity(root))) {
+  const owner = identity(root);
+  if (!r.owner?.instance || r.owner.instance !== owner.instance || r.owner.gitDir !== owner.gitDir || (!checkout && r.owner.project !== owner.project)) {
     if (skipForeign) return;
     throw new Error("撤回快照属于另一工作树或项目。");
   }
@@ -140,14 +141,14 @@ function owned(root: string, id: string, skipForeign: boolean): UndoPair | undef
   return { ...r, oid };
 }
 
-function receipts(root: string) {
+function receipts(root: string, checkout = false) {
   const refs = git(root, ["for-each-ref", "--format=%(refname)", "refs/omp-enhance-undo/"]);
   const pairs: UndoPair[] = [];
   for (const ref of refs.split("\n").filter(r => r.endsWith("/receipt"))) {
-    const pair = owned(root, ref.split("/")[2]!, true);
+    const pair = owned(root, ref.split("/")[2]!, true, checkout);
     if (pair) pairs.push(pair);
   }
-  return pairs.sort((a, b) => b.created - a.created);
+  return pairs.sort((a, b) => (b.generation ?? 0) - (a.generation ?? 0) || b.created - a.created);
 }
 
 export function readUndo(root: string, requested?: string) {
@@ -163,8 +164,41 @@ function pins(r: Receipt) {
   return [`${p}/before ${r.before}`, `${p}/after ${r.after}`, `${p}/index ${r.index}`];
 }
 
+// A missing generation denotes a receipt created before ordering was enforced.
+// Between two such receipts the order cannot safely be inferred from wall time.
+function overlaps(root: string, before: string, after: string, others: UndoPair[]) {
+  if (!others.length) return;
+  const { gitRoot } = resolveGitLayout(root);
+  const paths = (baseRef: string, commitSha: string) =>
+    describeCommitDiff({ cwd: gitRoot, baseRef, commitSha }).map(change => change.path);
+  const wanted = paths(before, after);
+  return others.find(other => paths(other.before, other.after).some(b =>
+    wanted.some(a => a === b || a.startsWith(b + "/") || b.startsWith(a + "/"))));
+}
+
+function assertUndoOwnership(root: string, pair: UndoPair) {
+  const candidates = receipts(root, true).filter(other => other.flowId !== pair.flowId
+    && (!pair.generation || (other.generation ?? 0) >= pair.generation));
+  const later = overlaps(root, pair.before, pair.after, candidates);
+  if (later) throw new Error("另一次写入持有相交路径，请先核对 " + later.flowId);
+}
+
+// Linked projects can have separate SQLite stores and still share one checkout.
+// Compare-and-swap this private Git ref together with each new path reservation.
+const epochRef = "refs/worktree/omp-enhance-publication-epoch";
+function reserveEpoch(root: string) {
+  const prior = directRef(root, epochRef, "blob");
+  return (oid: string) => prior ? `update ${epochRef} ${oid} ${prior}` : `create ${epochRef} ${oid}`;
+}
+
 export function beginApply(root: string, flowId: string, before: string, after: string, index: string): UndoPair {
+  const reserve = reserveEpoch(root);
+  const prior = receipts(root, true);
+  const conflict = overlaps(root, before, after, prior.filter(pair => pair.phase !== "applied"));
+  if (conflict) throw new Error("存在尚未恢复的相交写入，请先核对 " + conflict.flowId);
+  const generation = (prior[0]?.generation ?? 0) + 1;
   const r: Receipt = {
+    generation,
     owner: identity(root, true), operation: randomUUID(), created: Date.now(), flowId, phase: "applying",
     before: requireObject(root, before), after: requireObject(root, after), index: requireObject(root, index, "tree"),
   };
@@ -173,7 +207,7 @@ export function beginApply(root: string, flowId: string, before: string, after: 
   for (const name of ["before", "after", "index", "receipt"]) {
     if (runGit(root, ["symbolic-ref", "-q", p + "/" + name]).status !== 1) throw new Error("撤回快照位置已被占用");
   }
-  transaction(root, [...pins(r).map(pin => "create " + pin), `create ${p}/receipt ${oid}`]);
+  transaction(root, [reserve(oid), ...pins(r).map(pin => "create " + pin), `create ${p}/receipt ${oid}`]);
   return { ...r, oid };
 }
 
@@ -182,12 +216,20 @@ export function advanceReceipt(root: string, current: UndoPair, phase: Phase, fa
   if (phase !== current.phase && !(current.phase === "applying" && phase === "applied") && phase !== "undoing") {
     throw new Error("无效的写入状态转换");
   }
+  const reserve = phase === "undoing" ? reserveEpoch(root) : undefined;
+  if (reserve) assertUndoOwnership(root, current);
   const { oid: old, ...data } = current;
   const next = { ...data, phase, failure }, oid = writeRecord(root, next);
-  transaction(root, [...pins(current).map(pin => "verify " + pin), `update ${undoPrefix(current.flowId)}/receipt ${oid} ${old}`]);
+  const updates = [...pins(current).map(pin => "verify " + pin), `update ${undoPrefix(current.flowId)}/receipt ${oid} ${old}`];
+  if (reserve) updates.push(reserve(oid));
+  transaction(root, updates);
   if (phase === "applied") {
     try {
-      for (const stale of receipts(root).filter(p => p.phase === "applied" && p.flowId !== current.flowId).slice(19)) {
+      const history = receipts(root, true);
+      // Preserve older unresolved intent and its ownership evidence.
+      const prunable = history.every(p => p.phase === "applied" && p.generation) ? history.slice(20) : [];
+      for (const stale of prunable.reverse()) {
+        if (stale.owner.project !== current.owner.project) break;
         consumeUndo(root, stale);
       }
     } catch { /* Never prune unverified, foreign or unfinished publications. */ }

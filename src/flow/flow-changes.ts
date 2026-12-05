@@ -6,7 +6,7 @@ import { checkPreview, readUndo, safeToken, sameUndo } from "./change-refs.ts";
 import { collectDeliveryExpectations, verifyCandidateObjects, verifyWorkspaceDelivery } from "./delivery-verify.ts";
 import { pausedDiff, rangeDiff } from "./flow-read-diff.ts";
 import { describeCommitDiff, resolveGitLayout, runGit } from "./git-delivery.ts";
-import { verifyPreviewAuthority, withManualPublication } from "./publication-authority.ts";
+import { verifyPreviewAuthority } from "./publication-authority.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import { createGitWorktreeManager, undoFlowChanges } from "./worktree.ts";
 
@@ -36,18 +36,19 @@ export function planFlowChanges(cwd: string, flowId?: string, cp?: PersistedFlow
     }
     const undo = readUndo(project, id);
     const recovery = undo && undo.phase !== "applied";
-    if (!recovery && cp && cp.status !== "completed") {
+    if (!undo && cp && cp.status !== "completed") {
       return state ? { flowId: id, diff: () => pausedDiff(project, state) } : unavailable(id, "没有可核对的现场记录。");
     }
-    if (!recovery && state && state.status !== "completed") return unavailable(id, "检查点状态不一致，请刷新。");
+    if (!undo && state && state.status !== "completed") return unavailable(id, "检查点状态不一致，请刷新。");
 
     if (undo) {
       id = undo.flowId;
+      const completed = cp?.status === "completed" && state?.status === "completed";
       const guard = () => {
         if (realpathSync(cwd) !== project || !sameUndo(readUndo(project, id), undo)
-            || (!recovery && state && state.mergedCommitSha !== undo.after)
-            || (!recovery && state?.mergedRef && !state.previewBase)
-            || (!recovery && state?.previewBase && (state.previewBase.base !== undo.before || state.previewBase.index !== undo.index))) {
+            || (!recovery && completed && state?.mergedCommitSha !== undo.after)
+            || (!recovery && completed && state?.mergedRef && !state.previewBase)
+            || (!recovery && completed && state?.previewBase && (state.previewBase.base !== undo.before || state.previewBase.index !== undo.index))) {
           throw new Error("撤回对象已变化或不匹配，请重新核对");
         }
       };
@@ -89,16 +90,14 @@ export function planFlowChanges(cwd: string, flowId?: string, cp?: PersistedFlow
     }
     if (detail) plan.apply = {
       detail: `将 ${id} 的预览 ${branch} 写入 ${project}，保留预览分支并记录撤回快照。\n${detail}`,
-      run: () => withManualPublication(project, id, (db, verify) => {
+      run: () => {
         guard();
         const manager = createGitWorktreeManager(), expected = collectDeliveryExpectations(state);
         verifyCandidateObjects({ cwd: project, baseRef: frozen.base, candidateCommitSha: tip, worktreeManager: manager, ...expected });
-        const authorize = () => {
-          verify();
+        const authorize = (db: EnhanceStore) => {
           checkPreview(project, id, branch, tip, frozen);
           verifyPreviewAuthority(db, cp, state);
         };
-        authorize();
         const result = manager.applyVerifiedCommitToMain({
           cwd: project, flowId: id, landingBaseRef: frozen.base, commitSha: tip, baseIndexSha: frozen.index, authorize,
           checkUnchanged: changed => {
@@ -108,7 +107,7 @@ export function planFlowChanges(cwd: string, flowId?: string, cp?: PersistedFlow
         });
         if (!result.ok) throw new Error(`${result.mainWorkspaceModified ? "工作区可能已修改，请核对。" : ""}${result.error}`);
         return `已应用 ${id} 的预览 ${branch}，可通过 /flow undo ${id} 撤回。`;
-      }),
+      },
     };
     return plan;
   } catch (error) { return unavailable(id, `无法核对变更，已停用写操作。\n${String(error)}`); }

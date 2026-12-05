@@ -10,7 +10,6 @@ import { existsSync, mkdirSync, lstatSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { WorktreeManagerLike } from "./executor.ts";
 import { publishChanges } from "./publication.ts";
-import { withManualPublication } from "./publication-authority.ts";
 import { describeCommitDiff, git, inspectCommitDiff, resolveGitLayout, runGit } from "./git-delivery.ts";
 
 export function isGitRepo(cwd: string): boolean { const res = runGit(cwd, ["rev-parse", "--is-inside-work-tree"]); return res.ok && res.stdout === "true"; }
@@ -50,10 +49,10 @@ export function undoFlowChanges(cwd: string, flowId?: string, confirmed?: UndoPa
     if (confirmed && !sameUndo(pair, confirmed)) throw new Error("撤回快照已变化，请重新确认");
     const { before, after } = pair;
     const restoredFiles = describeCommitDiff({ cwd, baseRef: before, commitSha: after }).map(change => change.path);
-    const result = withManualPublication(cwd, pair.flowId, (_store, verify) => publishChanges({
+    const result = publishChanges({
       cwd, flowId: pair.flowId, baseRef: after, commitSha: before, undo: pair,
-      baseIndexRef: pair.index, authorize: verify,
-    }));
+      baseIndexRef: pair.index,
+    });
     if (!result.ok) throw new Error(`${result.mainWorkspaceModified ? "工作区可能已修改，请核对。" : ""}${result.error}`);
     return { ok: true, flowId: pair.flowId, restoredFiles };
   } catch (error) {
@@ -220,13 +219,13 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       const result = publishPreview(gitRoot, flowId, commitSha);
       return result.ok && previewBase ? { ...result, previewBase } : result;
     },
-    applyVerifiedCommitToMain({ cwd, flowId, landingBaseRef, commitSha, baseIndexSha, checkUnchanged, authorize }) {
+    applyVerifiedCommitToMain({ cwd, flowId, landingBaseRef, commitSha, baseIndexSha, ...authority }) {
       try {
         const { gitRoot } = resolveGitLayout(cwd);
         const index = baseIndexSha ?? directRef(gitRoot, `${flowRefPrefix(flowId)}/base-index`, "tree");
         if (!index) throw new Error("缺少原始暂存区基线");
         return publishChanges({
-          cwd, flowId, baseRef: landingBaseRef, commitSha, checkUnchanged, baseIndexRef: index, authorize,
+          cwd, flowId, baseRef: landingBaseRef, commitSha, baseIndexRef: index, ...authority,
         });
       } catch (error) {
         return { ok: false, mainWorkspaceModified: false, error: String(error) };

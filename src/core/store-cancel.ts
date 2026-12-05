@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { assertPublicationIdle } from "./store-publication.ts";
 import { randomUUID } from "node:crypto";
 import { recordDiagnostic } from "./diagnostics.ts";
 import { captureProcessStartToken, type runCancelCheckpointTx } from "./store-schema.ts";
@@ -10,6 +11,7 @@ export function cancelWithCleanup(
 ) {
   const token = randomUUID();
   const result = db.transaction(() => {
+    assertPublicationIdle(db, { flowId });
     const tx = cancel();
     if (tx.cancelled && cleanup) {
       const now = new Date().toISOString();
