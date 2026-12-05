@@ -1,0 +1,301 @@
+import { randomUUID } from "node:crypto";
+import { recordDiagnostic } from "../core/diagnostics.ts";
+import { canRoleDispatch } from "../core/policy.ts";
+import {
+  captureProcessStartToken, computeSettlementKey, isSqliteBusyError, type OutboxRecord, type WaitingGuardPatch,
+} from "../core/store.ts";
+import { snapshotFromCheckpoint } from "../flow/state.ts";
+import {
+  branchWaitingCursor, captureUserTranscriptCursor, deliverClaimedOutboxRecords, isHostSubagentSession,
+  normalizeRecipientSessionId, writeClaim, type ClaimWrite, type WaitingCursor, type WaitingCursors,
+} from "./flow-delivery.ts";
+import type { PendingWakeup, WorkspaceHub } from "./hub.ts";
+import { formatFlowEventReport } from "./hub-helpers.ts";
+import type { BackgroundFlowSettlement, ManagedWorkspace } from "./workspace.ts";
+
+type OutboxOp = ClaimWrite | {
+  kind: "enqueue"; ws: ManagedWorkspace; item: PendingWakeup; waitingGuard?: WaitingGuardPatch; expectedStateVersion?: number;
+};
+interface Scan {
+  ws: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; sid: string; waitForIdle?: boolean;
+}
+
+const session = (ws: ManagedWorkspace, ctx: any) => normalizeRecipientSessionId(ws.getSessionId(ctx));
+const scanKey = (s: Scan) => JSON.stringify([s.ws.cwd, s.sid]);
+const wakeKey = (w: PendingWakeup) => JSON.stringify([w.targetWs.cwd, w.recipientSessionId, w.flowId, w.settlementKey]);
+const accepts = (sid: string, recipient: string) => sid === recipient || recipient === "__default__";
+
+export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
+  const claimerId = `hub-${randomUUID()}`, selfStartToken = captureProcessStartToken(process.pid);
+  const pendingWakeups = new Map<string, PendingWakeup>();
+  const pendingOutboxOps = new Map<ManagedWorkspace, OutboxOp[]>();
+  const pendingScans = new Map<string, Scan>();
+  const waitingCursors = new Map<string, { key: string; cursor: WaitingCursor }>();
+  let foregroundTurnActive = false;
+  let timer: ReturnType<typeof setTimeout> | undefined, deadline = 0;
+  let activeCtx: any;
+
+  function scheduleFallbackFlush(delay = 150): void {
+    const due = Date.now() + delay;
+    if (timer && deadline <= due) return;
+    clearTimeout(timer);
+    deadline = due;
+    timer = setTimeout(() => {
+      timer = undefined;
+      try { flushPendingWakeups(); }
+      catch (error) {
+        recordDiagnostic("hub:flush_wakeups", "Deferred outbox flush", { error });
+        scheduleFallbackFlush();
+      }
+    }, delay);
+    timer.unref?.();
+  }
+
+  // Each workspace has one writer. A failed release must commit before another
+  // claim, and a delayed confirm must finish before its claim can go stale.
+  function drain(ws: ManagedWorkspace): void {
+    const ops = pendingOutboxOps.get(ws);
+    if (!ops || ws.store.isClosed()) return;
+    while (ops.length) {
+      const op = ops[0]!;
+      try {
+        if (op.kind === "enqueue") {
+          const { flowId, settlementKey, report, recipientSessionId } = op.item;
+          ws.store.recordFlowSettlementOutbox(flowId, settlementKey, report, recipientSessionId, op.waitingGuard, {
+            nonBlocking: true, expectedStateVersion: op.expectedStateVersion,
+          });
+        } else writeClaim(claimerId, op);
+      } catch (error) {
+        if (isSqliteBusyError(error)) { scheduleFallbackFlush(); return; }
+        recordDiagnostic("hub:outbox_write", `Outbox ${op.kind} failed`, { cwd: ws.cwd, error });
+        scheduleFallbackFlush(5000);
+        return;
+      }
+      ops.shift();
+    }
+    pendingOutboxOps.delete(ws);
+  }
+
+  function write(op: OutboxOp): void {
+    const queued = pendingOutboxOps.get(op.ws);
+    if (queued) { queued.push(op); return; }
+    pendingOutboxOps.set(op.ws, [op]);
+    drain(op.ws);
+  }
+
+  const emitEventMessage = (content: string, originWs: ManagedWorkspace, ctx: any, eventIds?: string[], waitingCursors: WaitingCursors = {}): boolean => {
+    if (typeof pi?.sendMessage !== "function") return false;
+    try {
+      const shouldWake = Boolean(!isHostSubagentSession(ctx) && canRoleDispatch(originWs.getActiveRole(ctx)));
+      const res = pi.sendMessage(
+        {
+          customType: "omp-enhance-flow-event", content, display: false, excludeFromContext: false,
+          ...(eventIds?.length ? { details: { eventIds, ...(Object.keys(waitingCursors).length ? { waitingCursors } : {}) } } : {}),
+        },
+        { triggerTurn: shouldWake, deliverAs: "followUp" },
+      );
+      if (res !== false && !shouldWake && ctx?.hasUI) {
+        const firstLine = content.split("\n").map((s) => s.trim()).find(Boolean) ?? "后台任务状态已更新";
+        try { ctx.ui?.notify?.(`[omp-enhance] ${firstLine.slice(0, 120)} (输入 /flow 查看详情或 /coord 处理)`, "info"); } catch {}
+      }
+      return res !== false;
+    } catch { return false; }
+  };
+
+  function onBackgroundFlowSettled(settlement: BackgroundFlowSettlement): void {
+    if (typeof pi?.sendMessage !== "function") return;
+    const { targetWs: ws, originWs, ctx, flowId, seed } = settlement;
+    const snap = ws.room.getSnapshot();
+    const status = settlement.error ? "failed" : (settlement.result?.status ?? snap.status);
+    const key = seed?.settlementKey ?? computeSettlementKey(snap) ?? `${flowId}:${status}:${snap.stages.length}`;
+    const liveSid = session(originWs, ctx), sid = normalizeRecipientSessionId(seed?.recipientSessionIds?.[0] ?? liveSid);
+    const cp = !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
+    if (cp && settlement.committedVersion !== undefined && cp.stateVersion !== settlement.committedVersion) return;
+    const item = {
+      targetWs: ws, originWs, ctx, flowId, status, settlementKey: key, recipientSessionId: sid,
+      report: seed?.reportText ?? formatFlowEventReport(settlement),
+    };
+    pendingWakeups.set(wakeKey(item), item);
+    const origin = !cp?.originSessionId || sid === normalizeRecipientSessionId(cp.originSessionId);
+    const missingGuard = status === "waiting_input" && origin && (cp?.settledEventKey !== key || cp.waitingUserMsgCount == null);
+    const cursor = !missingGuard ? null : seed?.waitingUserMsgCount != null
+      ? { count: seed.waitingUserMsgCount, lastUserTurnKey: seed.waitingLastUserTurnKey ?? "" }
+      : liveSid === sid ? captureUserTranscriptCursor(ctx) : null;
+    if (cursor) waitingCursors.set(`${sid}::${flowId}`, { key, cursor: { count: cursor.count, lastUserTurnKey: cursor.lastUserTurnKey } });
+    if (!ws.store.isClosed() && (settlement.alreadyPersistedOutboxKey !== key || cursor)) {
+      const waitingGuard = status === "waiting_input" ? {
+        waitingQuestionKey: seed?.waitingQuestionKey, preserveExistingWaitingGuard: seed?.preserveExistingWaitingGuard,
+        waitingUserMsgCount: cursor?.count, waitingLastUserTurnKey: cursor?.lastUserTurnKey,
+      } : undefined;
+      write({ kind: "enqueue", ws, item, expectedStateVersion: settlement.committedVersion, waitingGuard });
+    }
+    scheduleFallbackFlush(60);
+  }
+
+  // Only forget a wakeup after all its writes succeeded and SQLite agrees it
+  // no longer needs delivery. This also covers a peer holding a live claim.
+  function reconcile(scan: Scan): void {
+    const { ws, sid } = scan;
+    if (pendingOutboxOps.has(ws) || ws.store.isClosed()) return;
+    const open = ws.store.listUndeliveredSettlements(sid);
+    if (!open.length) pendingScans.delete(scanKey(scan));
+    for (const [k, item] of pendingWakeups) {
+      if (item.targetWs !== ws || !accepts(sid, item.recipientSessionId)) continue;
+      if (!open.some(r => r.flowId === item.flowId && r.settlementKey === item.settlementKey
+        && r.originSessionId === item.recipientSessionId)) pendingWakeups.delete(k);
+    }
+  }
+
+  function deliver(scans: Scan[], remote = false): number {
+    const first = scans[0];
+    if (!first) return 0;
+    const { originWs, ctx, sid } = first;
+    const groups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }> = [];
+    const checked: Scan[] = [];
+    for (const scan of scans) {
+      const { ws } = scan;
+      if (ws.store.isClosed()) { pendingScans.delete(scanKey(scan)); continue; }
+      pendingScans.set(scanKey(scan), scan);
+      if (pendingOutboxOps.has(ws)) continue;
+      let records: OutboxRecord[];
+      try {
+        records = ws.store.claimUndeliveredOutbox(sid, claimerId, selfStartToken, { nonBlocking: true });
+      } catch (error) {
+        if (isSqliteBusyError(error)) scheduleFallbackFlush();
+        else {
+          recordDiagnostic("hub:replay_outbox", "Outbox claim failed", { cwd: ws.cwd, error });
+          scheduleFallbackFlush(5000);
+        }
+        continue;
+      }
+      checked.push(scan);
+      for (const r of records) {
+        const item = {
+          targetWs: ws, originWs, ctx, flowId: r.flowId, settlementKey: r.settlementKey,
+          recipientSessionId: r.recipientSessionId, status: r.flowStatus ?? "completed", report: r.report,
+        };
+        pendingWakeups.set(wakeKey(item), item);
+      }
+      if (records.length) groups.push({ ws, records });
+    }
+    let handled = 0;
+    if (remote && (foregroundTurnActive || ctx?.isIdle?.() === false)) {
+      for (const group of groups) { write({ kind: "release", ...group }); handled += group.records.length; }
+    } else if (groups.length) {
+      handled = deliverClaimedOutboxRecords({
+        claimedGroups: groups, fgWs: originWs, ctx, curSid: sid, claimerId, emit: emitEventMessage, write,
+        onDelivered: (rec, cursor) => {
+          const id = `${sid}::${rec.flowId}`;
+          if (cursor) waitingCursors.set(id, { key: rec.settlementKey, cursor });
+          else waitingCursors.delete(id);
+        },
+      });
+    }
+    for (const scan of checked) {
+      reconcile(scan);
+      if (pendingScans.has(scanKey(scan)) && !pendingOutboxOps.has(scan.ws)) scheduleFallbackFlush();
+    }
+    return handled;
+  }
+
+  function flushPendingWakeups(ctx?: any): void {
+    if (ctx) activeCtx = ctx;
+    for (const ws of pendingOutboxOps.keys()) drain(ws);
+    if (foregroundTurnActive && !ctx) {
+      if (pendingScans.size || pendingWakeups.size) scheduleFallbackFlush();
+      return;
+    }
+    const fallback = pendingWakeups.values().next().value ?? pendingScans.values().next().value;
+    const liveCtx = activeCtx ?? fallback?.ctx;
+    if (!liveCtx) return;
+    const originWs = activeCtx ? hub().getWorkspace(liveCtx) : fallback!.originWs;
+    const sid = session(originWs, liveCtx);
+    // A session switch only suspends delivery. Its outstanding writes still
+    // drain above, and switching back can resume the original recipient.
+    const targets = new Set<ManagedWorkspace>();
+    for (const scan of pendingScans.values()) if (scan.sid === sid) targets.add(scan.ws);
+    for (const item of pendingWakeups.values()) {
+      if (!accepts(sid, item.recipientSessionId)) continue;
+      const ws = item.targetWs;
+      if (!ws.store.isClosed()) { targets.add(ws); continue; }
+      if (pendingOutboxOps.has(ws)) continue;
+      const saved = waitingCursors.get(`${sid}::${item.flowId}`);
+      const cursors = saved?.key === item.settlementKey ? { [item.flowId]: saved.cursor } : {};
+      const ids = [`${item.flowId}::${item.settlementKey}`];
+      if (emitEventMessage(item.report, originWs, liveCtx, ids, cursors)) pendingWakeups.delete(wakeKey(item));
+      else scheduleFallbackFlush();
+    }
+    const scans: Scan[] = [];
+    for (const ws of targets) {
+      const scan = { ws, originWs, ctx: liveCtx, sid };
+      if (!ctx && pendingScans.get(scanKey(scan))?.waitForIdle && liveCtx?.isIdle?.() === false) {
+        scheduleFallbackFlush();
+      } else scans.push(scan);
+    }
+    deliver(scans);
+  }
+
+  function replayUndeliveredSettlements(ctx: any, origin?: ManagedWorkspace): number {
+    activeCtx = ctx;
+    for (const ws of pendingOutboxOps.keys()) drain(ws);
+    if (pendingWakeups.size) scheduleFallbackFlush(0);
+    const originWs = origin ?? hub().getWorkspace(ctx), sid = session(originWs, ctx);
+    return deliver(hub().hydrateTrackedWorkspaces(originWs, ctx).map(ws => ({ ws, originWs, ctx, sid })));
+  }
+
+  const watchRemoteFlowSettlement: WorkspaceHub["watchRemoteFlowSettlement"] =
+    (targetWs, flowId, sessionId, minRev, originWs, ctx) => {
+      const normSid = normalizeRecipientSessionId(sessionId);
+      hub().inputSync.watchRemoteFlowSettlement({
+        ws: targetWs, flowId, sessionId: normSid, minRev,
+        buildReport: (ws, fid) => {
+          const cp = ws.store.getFlowCheckpoint(fid);
+          if (!cp || cp.status === "running") return null;
+          const m = ws.store.getMandate(cp.mandateId);
+          const snap = snapshotFromCheckpoint(cp, ws.cwd);
+          const key = computeSettlementKey(snap) ?? `${fid}:${cp.status}:${snap.stages.length}`;
+          return { settlementKey: key, report: "", mandateRev: m?.rev ?? minRev };
+        },
+        onSettled: () => {
+          if (session(originWs, activeCtx ?? ctx) !== normSid) return true;
+          return deliver([{ ws: targetWs, originWs, ctx, sid: normSid, waitForIdle: true }], true) > 0;
+        },
+      });
+    };
+
+  function isSelfResumeBlockedDuringWakeup(flowId: string, ctx?: any): boolean {
+    const current = captureUserTranscriptCursor(ctx);
+    if (!current) return false;
+    const ws = hub().findWorkspaceByFlowId(flowId, ctx) ?? (ctx ? hub().getWorkspace(ctx) : undefined);
+    const sid = ws ? session(ws, ctx) : "__default__";
+    const cp = ws && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
+    const origin = !cp?.originSessionId || sid === normalizeRecipientSessionId(cp.originSessionId);
+    if (cp?.waitingConsumedTurnKey === current.lastUserTurnKey) return true;
+    if (!origin && current.count === 0) return true;
+    const saved = waitingCursors.get(`${sid}::${flowId}`);
+    const emitted = saved && (!cp?.settledEventKey || saved.key === cp.settledEventKey) ? saved.cursor : null;
+    const stored = origin && cp?.waitingUserMsgCount != null
+      ? { count: cp.waitingUserMsgCount, lastUserTurnKey: cp.waitingLastUserTurnKey } : null;
+    // A pending confirm can be repairing a replay-inflated DB count. The
+    // matching receipt is already available in memory while the writer waits.
+    const cursor = emitted && (!stored || emitted.count < stored.count) ? emitted
+      : stored ?? (cp?.settledEventKey ? branchWaitingCursor(ctx, flowId, cp.settledEventKey) : null);
+    if (!cursor) return Boolean(origin && cp?.waitingLastUserTurnKey === current.lastUserTurnKey);
+    return current.count <= cursor.count || current.lastUserTurnKey === cursor.lastUserTurnKey;
+  }
+
+  return {
+    pendingWakeups, onBackgroundFlowSettled, flushPendingWakeups, replayUndeliveredSettlements,
+    watchRemoteFlowSettlement, isSelfResumeBlockedDuringWakeup,
+    setForegroundTurnActive(active: boolean) {
+      foregroundTurnActive = active;
+      if (!active && (pendingWakeups.size || pendingScans.size)) scheduleFallbackFlush(0);
+    },
+    dispose() {
+      for (const ws of pendingOutboxOps.keys()) drain(ws);
+      clearTimeout(timer); timer = undefined;
+      pendingOutboxOps.clear(); pendingWakeups.clear(); pendingScans.clear(); waitingCursors.clear();
+      foregroundTurnActive = false; activeCtx = undefined;
+    },
+  };
+}

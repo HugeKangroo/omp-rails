@@ -1,97 +1,27 @@
+export { expandSearchRoleTokens, friendlyRoleLabel } from "../core/flow-search.ts";
 import path from "node:path";
 import type { FlowGraphNodeView } from "../core/graph-types.ts";
 import type { ObservedToolCall } from "../core/types.ts";
 import type { FlowRoomSnapshot } from "../flow/state.ts";
-import { decodeTerminalInput, formatHostKeyHint, isHostActionUnbound, matchesHostKeybinding } from "./keymap.ts";
+import { resolveActions } from "./overlay-actions.ts";
+import { flowFooter } from "./overlay-hints.ts";
 
 export type MonitorInputEvent = {
   kind: "escape" | "next_project" | "prev_project" | "up" | "down" | "scroll_up" | "scroll_down"
     | "cancel_flow" | "enter" | "search" | "tab_1" | "tab_2" | "tab_3" | "confirm_yes" | "confirm_no" | "help";
 };
 
-export function parseFlowOverlayInput(data: string, kb?: any): MonitorInputEvent | null {
-  if (!data || data.startsWith("\x1b[<") || /^\x1b\[[0-9;:]*:3[u~A-Z]$/.test(data)) return null;
-  if (data === "\x1b[") return { kind: "scroll_up" };
-  if (data === "\x1b]") return { kind: "scroll_down" };
-
-  const decoded = decodeTerminalInput(data);
-  if (!decoded || decoded.kind !== "key") return null;
-  const ev = decoded;
-
-  if (matchesHostKeybinding(kb, ev, "tui.select.pageUp")) return { kind: "scroll_up" };
-  if (matchesHostKeybinding(kb, ev, "tui.select.pageDown")) return { kind: "scroll_down" };
-  if (matchesHostKeybinding(kb, ev, "tui.select.cancel")) return ev.isRepeat ? null : { kind: "escape" };
-  if (matchesHostKeybinding(kb, ev, "tui.select.confirm")) return ev.isRepeat ? null : { kind: "enter" };
-  if (matchesHostKeybinding(kb, ev, "tui.select.up")) return { kind: "up" };
-  if (matchesHostKeybinding(kb, ev, "tui.select.down")) return { kind: "down" };
-  if (matchesHostKeybinding(kb, ev, "tui.input.tab")) return ev.isRepeat ? null : { kind: "next_project" };
-
-  if (ev.ctrl && !ev.shift && !ev.alt && !ev.super && ev.key.toLowerCase() === "x") {
-    return ev.isRepeat ? null : { kind: "cancel_flow" };
+// Compatibility decoder for callers without overlay state. The live overlay
+// always dispatches against its actual focus, including the confirmation dialog.
+export function parseFlowOverlayInput(data: string, kb?: unknown): MonitorInputEvent | null {
+  for (const focus of ["list", "detail", "cancel_confirm"] as const) {
+    const id = resolveActions(focus, kb).match(data);
+    if (id) return { kind: (id === "quit" ? "escape" : id) as MonitorInputEvent["kind"] };
   }
-  if (ev.alt && !ev.ctrl && !ev.shift && !ev.super) {
-    if (ev.key === "[") return { kind: "scroll_up" };
-    if (ev.key === "]") return { kind: "scroll_down" };
-    return null;
-  }
-  if (ev.alt || ev.ctrl || ev.super) return null;
-
-  if (ev.key === "tab") {
-    if (ev.isRepeat) return null;
-    if (ev.shift) return { kind: "prev_project" };
-    if (isHostActionUnbound(kb, "tui.input.tab")) return null;
-    return { kind: "next_project" };
-  }
-  if (ev.key === "escape" && ev.modifiers === 0) {
-    if (ev.isRepeat || isHostActionUnbound(kb, "tui.select.cancel")) return null;
-    return { kind: "escape" };
-  }
-  if (ev.key === "enter" && ev.modifiers === 0) {
-    if (ev.isRepeat || isHostActionUnbound(kb, "tui.select.confirm")) return null;
-    return { kind: "enter" };
-  }
-  if (ev.key === "pageUp" && ev.modifiers === 0) return isHostActionUnbound(kb, "tui.select.pageUp") ? null : { kind: "scroll_up" };
-  if (ev.key === "pageDown" && ev.modifiers === 0) return isHostActionUnbound(kb, "tui.select.pageDown") ? null : { kind: "scroll_down" };
-  if (ev.key === "up" && ev.modifiers === 0) return isHostActionUnbound(kb, "tui.select.up") ? null : { kind: "up" };
-  if (ev.key === "down" && ev.modifiers === 0) return isHostActionUnbound(kb, "tui.select.down") ? null : { kind: "down" };
-  if (ev.key === "right" && ev.modifiers === 0) return ev.isRepeat ? null : { kind: "next_project" };
-  if (ev.key === "left" && ev.modifiers === 0) return ev.isRepeat ? null : { kind: "prev_project" };
-
-  const k = ev.key, kl = k.toLowerCase();
-  if (k === "?") return ev.isRepeat ? null : { kind: "help" };
-  if (k === "/" && !ev.shift) return ev.isRepeat ? null : { kind: "search" };
-  if (k === "]") return ev.isRepeat ? null : { kind: "next_project" };
-  if (k === "[") return ev.isRepeat ? null : { kind: "prev_project" };
-  if (kl === "k" && !ev.shift) return { kind: "up" };
-  if (kl === "j" && !ev.shift) return { kind: "down" };
-  if (kl === "q") return ev.isRepeat ? null : { kind: "escape" };
-  if (k === "1" || kl === "g") return ev.isRepeat ? null : { kind: "tab_1" };
-  if (k === "2" || kl === "t") return ev.isRepeat ? null : { kind: "tab_2" };
-  if (k === "3" || kl === "d") return ev.isRepeat ? null : { kind: "tab_3" };
-  if (kl === "y" && ev.modifiers === 0) return ev.isRepeat ? null : { kind: "confirm_yes" };
-  if (kl === "n" && ev.modifiers === 0) return ev.isRepeat ? null : { kind: "confirm_no" };
   return null;
 }
 
 type FlowStageState = FlowRoomSnapshot["stages"][number];
-
-const FRIENDLY_ROLE_NAMES: Record<string, string> = {
-  dev: "开发专员",
-  qa: "测试专员",
-  reviewer: "审查专员",
-  planner: "规划专员",
-  algo: "算法专员",
-  vision: "视觉诊断",
-  worker: "执行专员",
-  verifier: "核验专员",
-  coordinator: "总秘书",
-};
-
-export function friendlyRoleLabel(roleId: string, roleName?: string): string {
-  const cleanName = roleName?.trim();
-  if (cleanName && cleanName.toLowerCase() !== roleId.toLowerCase()) return cleanName;
-  return FRIENDLY_ROLE_NAMES[roleId.toLowerCase()] ?? roleId;
-}
 
 export function friendlySpecialistStatus(status: string): { glyph: string; label: string; color: string } {
   if (status === "running") return { glyph: "●", label: "处理中", color: "accent" };
@@ -258,28 +188,8 @@ export function computeProjectLabels(cwds: readonly string[]): string[] {
   return cwds.map((_, i) => labelAt(i));
 }
 
-export function formatFlowFooterHint(mode: "list" | "detail", inner: number, kb?: any): string {
-  const upK = formatHostKeyHint(kb, "tui.select.up", "↑");
-  const downK = formatHostKeyHint(kb, "tui.select.down", "↓");
-  const enterK = formatHostKeyHint(kb, "tui.select.confirm", "Enter");
-  const escK = formatHostKeyHint(kb, "tui.select.cancel", "Esc");
-  const tabK = formatHostKeyHint(kb, "tui.input.tab", "Tab");
-  const pgUp = formatHostKeyHint(kb, "tui.select.pageUp", "PgUp");
-  const pgDn = formatHostKeyHint(kb, "tui.select.pageDown", "PgDn");
-  const navK = upK || downK ? `${upK}${downK}/jk` : "jk";
-  const openK = enterK || "1";
-  const scopeK = tabK || "[/]";
-  const closeK = escK || "q";
-  if (mode === "list") {
-    return inner >= 72
-      ? `${navK} 选择 · ${openK} 详情 · d 技术 · ${scopeK} 范围 · / 搜 · ? 帮助 · ${closeK} 关闭(不中断任务)`
-      : `${navK}选 ${openK}详 ${scopeK}范围 /搜 ?助 ${closeK}关`;
-  }
-  const scrollK = [upK || downK ? `${upK}${downK}` : "jk", pgUp || pgDn ? `${pgUp}${pgDn}` : ""].filter(Boolean).join("/");
-  const backPart = escK ? `${escK} 返回 · q 关闭` : "q 关闭";
-  return inner >= 72
-    ? `1/2/3 切标签 · ${scrollK} 滚动 · Ctrl+X 安全中止 · ? 帮助 · ${backPart}`
-    : `1/2/3签 Ctrl+X止 ?助 ${escK ? `${escK}返 ` : ""}q关`;
+export function formatFlowFooterHint(mode: "list" | "detail", inner: number, kb?: unknown): string {
+  return flowFooter(resolveActions(mode, kb), inner);
 }
 
 export function resolveInitialEntryCursor(selected: {
@@ -290,32 +200,11 @@ export function resolveInitialEntryCursor(selected: {
   specialistLabel?: string;
 }): number {
   const entries = selected.snap?.entries ?? [];
-  if (entries.length === 0) return 0;
   if (selected.kind === "specialist") {
-    const wantStageId = selected.stage?.stageId ?? selected.node?.activeStageId;
-    if (wantStageId) {
-      for (let i = entries.length - 1; i >= 0; i--) {
-        if (entries[i]!.stageId === wantStageId) return i;
-      }
-    }
-    const roleId = selected.stage?.roleId ?? selected.node?.role;
-    const roleName = selected.stage?.roleName;
-    const friendly = roleId ? friendlyRoleLabel(roleId, roleName) : undefined;
-    const candidates = new Set(
-      [roleId, roleName, friendly, selected.specialistLabel].filter((x): x is string => Boolean(x)).map((x) => x.toLowerCase()),
-    );
-    if (candidates.size > 0) {
-      for (let i = entries.length - 1; i >= 0; i--) {
-        if (candidates.has(entries[i]!.speaker.toLowerCase())) return i;
-      }
-      if (roleId) {
-        const rid = roleId.toLowerCase();
-        for (let i = entries.length - 1; i >= 0; i--) {
-          const sp = entries[i]!.speaker.toLowerCase();
-          if (sp.startsWith(`${rid} `) || sp.includes(`(${rid})`)) return i;
-        }
-      }
-    }
+    const stageId = selected.stage?.stageId ?? selected.node?.activeStageId;
+    // Role names are not unique. A queued instance cannot own a namesake's entry.
+    if (stageId) for (let i = entries.length - 1; i >= 0; i--) if (entries[i]!.stageId === stageId) return i;
+    return -1;
   }
   return entries.length - 1;
 }

@@ -1,3 +1,4 @@
+import { resolveActions } from "./overlay-actions.ts";
 const ANSI_TOKEN_RE = /\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_CLOSING_SGR_RE = /^\x1b\[(?:0|22|23|24|27|28|29|39|49|59)?m$/;
 type AnsiSegment = { kind: "ansi"; raw: string } | { kind: "char"; raw: string; width: number };
@@ -119,35 +120,14 @@ export {
   type OverlayActionSpec,
 };
 
-export function parseOverlayKey(data: string, kb?: any): string | null {
-  const decoded = decodeTerminalInput(data);
-  if (!decoded || decoded.kind !== "key") return null;
-
-  const matchHost = (actions: readonly string[]): boolean => actions.some((a) => matchesHostKeybinding(kb, decoded, a));
-  const allUnbound = (actions: readonly string[]): boolean =>
-    Boolean(kb && typeof kb.keysFor === "function") && actions.every((a) => isHostActionUnbound(kb, a));
-
-  if (matchHost(["tui.select.cancel", "app.interrupt"])) return "escape";
-  if (matchHost(["tui.select.up", "tui.editor.cursorUp"])) return "up";
-  if (matchHost(["tui.select.down", "tui.editor.cursorDown"])) return "down";
-  if (matchHost(["tui.editor.cursorRight"])) return "right";
-  if (matchHost(["tui.editor.cursorLeft"])) return "left";
-  if (matchHost(["tui.select.confirm", "tui.input.submit"])) return "enter";
-  if (matchHost(["tui.input.tab"])) return "tab";
-
-  // Respect explicit host unbinds for standard navigation/confirm keys when no host match fired.
-  if (decoded.key === "escape" && decoded.modifiers === 0) return allUnbound(["tui.select.cancel", "app.interrupt"]) ? null : "escape";
-  if (decoded.ctrl && !decoded.shift && !decoded.alt && !decoded.super && decoded.key === "c") return "escape";
-  if (decoded.key === "enter") return decoded.modifiers === 0 ? (allUnbound(["tui.select.confirm", "tui.input.submit"]) ? null : "enter") : decoded.canonicalId;
-  if (decoded.key === "tab") return decoded.modifiers === 0 ? (allUnbound(["tui.input.tab"]) ? null : "tab") : decoded.canonicalId;
-  if (decoded.key === "space" && (decoded.modifiers & ~1) === 0) return "space";
-  if (decoded.key === "backspace" && decoded.modifiers === 0) return "backspace";
-  if (decoded.key === "delete" && decoded.modifiers === 0) return "delete";
-  if ((decoded.key === "up" || decoded.key === "down" || decoded.key === "left" || decoded.key === "right") && decoded.modifiers === 0) {
-    return decoded.key;
-  }
-  if (decoded.modifiers === 0 || (decoded.modifiers === 1 && decoded.key.length === 1)) {
-    return decoded.key;
-  }
-  return decoded.canonicalId;
+// Compatibility for callers requesting terminal names. Role Studio itself
+// consumes action IDs, so this adapter must not own a second binding policy.
+export function parseOverlayKey(data: string, kb?: unknown): string | null {
+  const ev = decodeTerminalInput(data);
+  if (ev?.kind !== "key") return null;
+  const action = resolveActions("role_list", kb).match(data);
+  if (action === "escape" || action === "up" || action === "down") return action;
+  if (action === "edit" && !["e", "E", "right", "tab"].includes(ev.key)) return "enter";
+  if (!action && ["escape", "enter", "tab", "up", "down"].includes(ev.key) && !ev.modifiers) return null;
+  return !ev.modifiers || (ev.modifiers === 1 && ev.key.length === 1) ? ev.key : ev.canonicalId;
 }

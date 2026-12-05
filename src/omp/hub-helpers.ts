@@ -11,7 +11,7 @@ import { appendBoardEntrySafe } from "../flow/board.ts";
 import { aggregatePendingVerification, buildInheritedCheckSeeds, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
 import { areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, transitionFlow } from "../flow/machine.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
-import { buildFlowRecoverySummary, type FlowRecoverySummary } from "../flow/state-helpers.ts";
+import { buildFlowRecoverySummary, flowSnapshotSignature, type FlowRecoverySummary } from "../flow/state-helpers.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import { discoverRolesWithDiagnostics } from "../roles/loader.ts";
 import { collectIndependentRoleIds } from "./cross-flow-lineage.ts";
@@ -271,9 +271,8 @@ export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: bo
   };
 }
 
-export function formatFlowEventReport(settlement: BackgroundFlowSettlement): string {
+export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap = settlement.targetWs.room.getSnapshot()): string {
   const { targetWs, flowId, mandate, roleChain, result, error } = settlement;
-  const snap = targetWs.room.getSnapshot();
   const status = error ? "failed" : (result?.status ?? "failed"), env = result?.finalEnvelope ?? null;
   const summary = error ? (error instanceof Error ? error.message : String(error)) : (env?.summary ?? result?.reason ?? status);
   const isRejectedAudit = status === "completed" && env?.verdict === "rejected";
@@ -459,15 +458,10 @@ export { areWaitingNodesSingleGroup, computeHumanOptionsSig };
 
 const workspaceSnapshotCache = new WeakMap<ManagedWorkspace, { rev: string; checkedAt: number; hasRemoteRunning: boolean; snaps: FlowRoomSnapshot[] }>();
 
-function liveSnapshotSig(ws: ManagedWorkspace, live: FlowRoomSnapshot): string {
-  const stageSig = live.stages.map((s) => `${s.stageId}:${s.status}:${s.activeTool ?? ""}:${s.calls.length}`).join(",");
-  return `${live.flowId ?? ""}|${live.status}|${live.updatedAt ?? ""}|${live.entries.length}|${live.activeStageId ?? ""}|${ws.room.hasActiveLeaseOwnership() ? 1 : 0}|${stageSig}`;
-}
-
 export function collectWorkspaceFlowSnapshots(ws: ManagedWorkspace): FlowRoomSnapshot[] {
   const live = ws.room.getSnapshot();
   const storeRev = !ws.store.isClosed() ? ws.store.getFlowRunsRevision() : "closed";
-  const rev = `${storeRev}::${liveSnapshotSig(ws, live)}`;
+  const rev = `${storeRev}::${ws.room.hasActiveLeaseOwnership()}::${flowSnapshotSignature(live)}`;
   const cached = workspaceSnapshotCache.get(ws);
   const now = Date.now();
   if (cached && cached.rev === rev && (!cached.hasRemoteRunning || now - cached.checkedAt < 1_000)) {

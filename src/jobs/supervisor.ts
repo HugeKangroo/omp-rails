@@ -17,6 +17,7 @@ export interface RunWithSessionSupervisorInput<T> {
   supervisorRole: RoleSpec; inspector: SupervisorInspector; goal: string; run: (control: SessionSupervisorControl) => Promise<T>;
   getPulse: () => {
     calls: number; summary: string; activeTool?: SupervisorActiveTool | null; activeConsultation?: SupervisorActiveConsultation | null;
+    lastCompletedError?: SupervisorPulse["lastCompletedError"]; toolRevision?: number;
     streamEvents?: number; roleId?: string; readOnly?: boolean; allowedTools?: string[]; activeAsyncJobs?: number;
   };
   onSteer?: (message: string) => void | Promise<void>; onAbort?: () => void | Promise<void>;
@@ -101,6 +102,7 @@ export function renderSupervisorPrompt(role: RoleSpec, targetKind: "job" | "role
     : [
         'When action is "steer", provide a concise steerMessage and avoid repeating identical steers while activeTool is running.',
         'When pulse.readOnly is true or pulse.allowedTools does not include "bash", NEVER steer the role to execute shell/CLI/test commands (bash, npm test, node, pytest, etc.) — static read/grep/find/lsp inspection is its intended verification mode.',
+        "Compare lastCompletedError.endedMs with activeTool.startedMs. A prior failure is historical once another tool starts. Check lastActivitySecAgo before intervening.",
         "When pulse.activeAsyncJobs > 0, native background jobs are actively running; waiting on them is active progress, not an idle stall.",
         "When pulse.activeConsultation is non-null, this role is waiting on a delegated specialist consultation (e.g. vision). If childCalls are growing or childIdleSec is low, treat it as active progress (continue); only intervene if childIdleSec grows persistently with zero child progress.",
       ].join("\n");
@@ -237,6 +239,25 @@ function formatSessionDeltaSummary(
   return delta > 0 ? (summary || `${delta} new tool calls`) : (previousCalls === 0 && summary ? summary : "no new tool calls");
 }
 
+type SessionSample = ReturnType<RunWithSessionSupervisorInput<unknown>["getPulse"]>;
+
+function activeFailure(sample: SessionSample) {
+  const { activeTool, lastCompletedError } = sample;
+  return lastCompletedError && (!activeTool || lastCompletedError.endedMs > activeTool.startedMs) ? lastCompletedError : undefined;
+}
+
+// Confirmation belongs to the same work. Count SDK activity as well as
+// completions so two events in the same millisecond still invalidate a verdict.
+function progressed(before: SessionSample, after: SessionSample): boolean {
+  return after.calls > before.calls || (after.streamEvents ?? 0) > (before.streamEvents ?? 0)
+    || before.toolRevision !== after.toolRevision
+    || before.activeTool?.toolCallId !== after.activeTool?.toolCallId
+    || before.activeTool?.startedMs !== after.activeTool?.startedMs
+    || before.activeConsultation?.childCalls !== after.activeConsultation?.childCalls
+    || before.activeConsultation?.childEvents !== after.activeConsultation?.childEvents
+    || before.activeAsyncJobs !== after.activeAsyncJobs;
+}
+
 export async function runWithSessionSupervisor<T>(
   input: RunWithSessionSupervisorInput<T>,
 ): Promise<SupervisedSessionResult<T>> {
@@ -245,7 +266,8 @@ export async function runWithSessionSupervisor<T>(
   const maxIntervalMs = input.maxIntervalMs ?? MAX_MS, startedMs = Date.now();
   const decisions: SupervisorDecision[] = [], priorDecisions: SupervisorPriorDecision[] = [];
   let aborted: SupervisorDecision | null = null, isSettled = false;
-  let checks = 0, consecutiveErrors = 0, consecutiveHealthyAborts = 0;
+  let checks = 0, consecutiveErrors = 0;
+  let pendingConfirmation: SessionSample | undefined;
   let lastCalls = 0, lastStreamEvents = 0, lastConsultProgress = 0, lastConsultRole: string | null = null;
   let lastActivityMs = startedMs, nextWaitMs = Math.max(0, initialDelayMs);
 
@@ -308,11 +330,10 @@ export async function runWithSessionSupervisor<T>(
       ...(snapshot.allowedTools !== undefined ? { allowedTools: [...snapshot.allowedTools] } : {}),
       ...(activeAsyncJobs !== undefined ? { activeAsyncJobs } : {}),
       ...(activeConsultation ? { activeConsultation } : {}),
-      activeTool, priorDecisions: priorDecisions.slice(-5),
+      activeTool, ...(snapshot.lastCompletedError ? { lastCompletedError: { ...snapshot.lastCompletedError } } : {}),
+      priorDecisions: priorDecisions.slice(-5),
     };
 
-    const preEvalCalls = snapshot.calls;
-    const preEvalStream = snapshot.streamEvents ?? 0;
     const pulseAc = new AbortController();
     const onExtSessAbort = () => pulseAc.abort();
     input.signal?.addEventListener("abort", onExtSessAbort, { once: true });
@@ -338,6 +359,7 @@ export async function runWithSessionSupervisor<T>(
     if (evalRaced.kind === "signal_abort") return await abortExternally();
     if (isSettled) return unwrapSettled(await settled);
     if (!evalRaced.decision) {
+      pendingConfirmation = undefined;
       nextWaitMs = computeErrorBackoffMs(++consecutiveErrors, minIntervalMs, maxIntervalMs);
       continue;
     }
@@ -346,13 +368,11 @@ export async function runWithSessionSupervisor<T>(
     let dec = evalRaced.decision;
     const hasEvidence = Boolean(dec.evidence?.trim());
     const freshSnap = dec.action === "abort" ? input.getPulse() : snapshot;
-    const freshSummary = freshSnap.summary ?? "";
-    const trailingSummaryItem = freshSummary.split(",").map((s) => s.trim()).filter(Boolean).at(-1) ?? "";
-    const hasTrailingError = /:error\b|fail|exception|panic|timeout|deadlock|oom|nan\b/i.test(trailingSummaryItem);
-    const newErrorDuringEval = hasTrailingError && (freshSnap.calls > preEvalCalls || freshSummary !== (snapshot.summary ?? ""));
-    const supersededByActiveTool = Boolean(freshSnap.activeTool && freshSnap.activeTool.elapsedSec < 60 && !newErrorDuringEval);
-    const hasActiveError = hasTrailingError && !supersededByActiveTool;
-    const advancedDuringEval = freshSnap.calls > preEvalCalls || (freshSnap.streamEvents ?? 0) > preEvalStream;
+    const failure = activeFailure(freshSnap), previousFailure = activeFailure(snapshot);
+    const newErrorDuringEval = failure && (failure.toolCallId !== previousFailure?.toolCallId || failure.endedMs !== previousFailure.endedMs);
+    const advancedDuringEval = progressed(snapshot, freshSnap);
+    const confirmed = pendingConfirmation && !progressed(pendingConfirmation, freshSnap);
+    pendingConfirmation = undefined;
     const healthyActive = (pulse.idleSec === 0 && (pulse.deltaBytesOrCalls > 0 || Boolean(pulse.activeTool) || (pulse.activeAsyncJobs ?? 0) > 0))
       || advancedDuringEval
       || Boolean(freshSnap.activeTool)
@@ -362,16 +382,14 @@ export async function runWithSessionSupervisor<T>(
       lastCalls = Math.max(lastCalls, freshSnap.calls);
       lastStreamEvents = Math.max(lastStreamEvents, freshSnap.streamEvents ?? 0);
       lastActivityMs = Date.now();
-      consecutiveHealthyAborts = 0;
       dec = { ...dec, action: "continue", reason: `[stale abort downgraded] ${dec.reason}` };
-    } else if (dec.action === "abort" && healthyActive && !hasActiveError) {
-      if (!hasEvidence || ++consecutiveHealthyAborts < 2) {
+    } else if (dec.action === "abort" && healthyActive && !failure) {
+      if (!hasEvidence || !confirmed) {
+        if (hasEvidence) pendingConfirmation = freshSnap;
         const nextAct = dec.steerMessage || hasEvidence ? "steer" : "continue";
         recordDiagnostic("supervisor:abort_downgraded", `Downgraded supervisor abort (${hasEvidence ? "first-strike active" : "missing evidence"}) to ${nextAct}: ${dec.reason}`);
         dec = { ...dec, action: nextAct, reason: `[downgraded abort] ${dec.reason}` };
       }
-    } else if (dec.action !== "abort") {
-      consecutiveHealthyAborts = 0;
     }
 
     decisions.push(dec);

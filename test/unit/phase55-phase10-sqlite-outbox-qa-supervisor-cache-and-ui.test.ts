@@ -162,7 +162,7 @@ describe("Phase 55 (Phase 10 Batch 2 & 3): SQLite WAL Init, Outbox Retry, QA Sna
     let aborts = 0;
     const calls = 1;
     let streamEvents = 10;
-    let activeTool: { name: string; elapsedSec: number; summary?: string } | null = { name: "bash", elapsedSec: 5, summary: "npm test" };
+    let activeTool = { toolCallId: "test", name: "bash", startedMs: 20, elapsedSec: 5, lastActivitySecAgo: 1, summary: "npm test" };
     let resolveTurn!: () => void;
     const turnDone = new Promise<void>((r) => { resolveTurn = r; });
 
@@ -178,6 +178,7 @@ describe("Phase 55 (Phase 10 Batch 2 & 3): SQLite WAL Init, Outbox Retry, QA Sna
       getPulse: () => ({
         calls,
         summary: "1. [ERROR] bash: transient old error",
+        lastCompletedError: { toolCallId: "failed", name: "bash", endedMs: 10, summary: "transient old error" },
         activeTool,
         streamEvents,
         roleId: "worker",
@@ -186,7 +187,7 @@ describe("Phase 55 (Phase 10 Batch 2 & 3): SQLite WAL Init, Outbox Retry, QA Sna
         async evaluatePulse() {
           // Stream & tool progress advance while supervisor evaluation is in flight; trailing error did NOT recur
           streamEvents += 8;
-          activeTool = { name: "read", elapsedSec: 0, summary: "read result.log" };
+          activeTool = { toolCallId: "read", name: "read", startedMs: 5030, elapsedSec: 0, lastActivitySecAgo: 0, summary: "read result.log" };
           setTimeout(() => resolveTurn(), 25);
           return { action: "abort", reason: "looks stuck", nextCheckSec: 10 };
         },

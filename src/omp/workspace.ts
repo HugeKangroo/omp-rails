@@ -2,7 +2,7 @@ import path from "node:path";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { canRoleDispatch, isCompanionTool, isInternalRole, resolveRoleActiveTools } from "../core/policy.ts";
 import { extractModelSpecThinking, loadEnhanceSettingsWithSources, resolveDefaultGlobalRolesDir, resolveDefaultRoleId, resolveEffectiveRoleModelSpec, resolveModelSpec, type EnhanceSettingsWithSources } from "../core/settings.ts";
-import { EnhanceStore } from "../core/store.ts";
+import { EnhanceStore, type SettlementOutboxSeed } from "../core/store.ts";
 import { markMachineStateInterrupted } from "../core/store-schema.ts";
 import type { EnhanceSettings, FlowGraphPatch, FlowGraphSpec, FlowRunResult, GraphValidationResult, HandoffEnvelope, Mandate, RoleSpec, VerificationCheckItem } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
@@ -46,6 +46,7 @@ export interface WorkspaceRuntime {
   ): Promise<{ resumed: true; flowId: string; cwd: string; startIndex: number; background: true; status: "running"; roleChain: string[] } | FlowRunResult>;
 }
 export interface BackgroundFlowSettlement {
+  alreadyPersistedOutboxKey?: string; seed?: SettlementOutboxSeed; committedVersion?: number;
   targetWs: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; flowId: string; mandate: Mandate; roleChain: string[]; result?: FlowRunResult; error?: unknown;
 }
 export interface WorkspaceHubHooks {
@@ -247,17 +248,22 @@ export function createManagedWorkspace(
     preExistingWaitingIds?: string[];
   }): Promise<FlowRunResult> => {
     const roleChain = execInput.graphSpec ? execInput.graphSpec.nodes.map((n) => n.id) : execInput.roles.map((r) => r.id);
+    const recipientSessionId = originWs.getSessionId(fCtx);
     ws.syncStatusBar(fCtx);
     const taskPromise = (async () => {
       const settle = (res?: FlowRunResult, err?: unknown) => {
-        if (store.isClosed()) return;
-        settleManagedFlowOutcome({
-          ws, originWs, ctx: fCtx, flowId, mandate: execInput.mandate, roleChain,
+        if (store.isClosed()) throw new Error("Cannot settle a Flow after its workspace closed.");
+        return settleManagedFlowOutcome({
+          ws, originWs, ctx: fCtx, flowId, mandate: execInput.mandate, roleChain, recipientSessionId,
           isBackground: isBg(), onBackgroundFlowSettled: hooks?.onBackgroundFlowSettled,
           ...(execInput.preExistingWaitingIds ? { preExistingWaitingIds: execInput.preExistingWaitingIds } : {}),
           ...(res ? { result: res } : {}), ...(err !== undefined ? { error: err } : {}),
+        }).catch(error => {
+          recordDiagnostic("workspace:settle", `Flow ${flowId} settlement failed`, { cwd, error });
+          throw error;
         });
       };
+      let result: FlowRunResult;
       try {
         const effRoles = new Map(ws.roles);
         for (const r of execInput.roles) effRoles.set(r.id, r);
@@ -301,7 +307,7 @@ export function createManagedWorkspace(
           });
           persistedState = synth;
         }
-        const res = await executeFlowGraph({
+        result = await executeFlowGraph({
           cwd, store, flowId, mandate: execInput.mandate, spec: effSpec, validation: val,
           initialState: persistedState, roles: effRoles, enabledPacks: ws.settings.enabledPacks, runner: ws.runnerFor(fCtx),
           ...(execInput.resumeTargetNodeId ? { resumeTargetNodeId: execInput.resumeTargetNodeId } : {}),
@@ -311,15 +317,13 @@ export function createManagedWorkspace(
           getReuseAttestations: () => room.getPersistedMachineState()?.reuseAttestations,
           registerLivePatchHandler: (h) => { activePatchTarget = h ? { flowId, handler: h } : null; },
         });
-        settle(res);
-        return res;
       } catch (err) {
-        settle(undefined, err);
+        await settle(undefined, err);
         throw err;
-      } finally {
-        ws.syncStatusBar(fCtx);
       }
-    })();
+      await settle(result);
+      return result;
+    })().finally(() => ws.syncStatusBar(fCtx));
     inFlightTasks.add(taskPromise);
     void taskPromise.finally(() => { inFlightTasks.delete(taskPromise); }).catch(() => {});
     return taskPromise;

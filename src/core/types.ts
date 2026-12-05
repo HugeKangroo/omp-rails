@@ -180,7 +180,10 @@ export interface SupervisorDecision {
   action: SupervisorAction; reason: string; nextCheckSec: number; evidence?: string; steerMessage?: string;
   usage?: UsageSummary | null;
 }
-export interface SupervisorActiveTool { name: string; elapsedSec: number; summary?: string; }
+export interface SupervisorActiveTool {
+  toolCallId: string; name: string; startedMs: number; elapsedSec: number; lastActivitySecAgo: number; summary: string;
+}
+export interface SupervisorCompletedError { toolCallId: string; name: string; endedMs: number; summary: string; }
 export interface SupervisorActiveConsultation {
   targetRole: string; elapsedSec: number; childIdleSec: number; childCalls: number;
   childEvents?: number; lastChildActivity?: string;
@@ -192,6 +195,7 @@ export interface SupervisorPulse {
   idleSec: number; deltaBytesOrCalls: number; deltaSummary: string;
   roleId?: string; readOnly?: boolean; allowedTools?: string[]; activeAsyncJobs?: number;
   activeTool?: SupervisorActiveTool | null; activeConsultation?: SupervisorActiveConsultation | null;
+  lastCompletedError?: SupervisorCompletedError;
   priorDecisions?: SupervisorPriorDecision[];
 }
 
@@ -222,7 +226,7 @@ export interface PersistedFlowCheckpoint {
   userSteers?: FlowUserSteer[]; graphSpecJson?: string | null; machineStateJson?: string | null;
   leaseMode?: FlowLeaseMode; hasPendingVerification?: boolean; verifiedSourceFlowId?: string | null;
   originSessionId?: string | null; reviserSessionIds?: string[];
-  waitingQuestionKey?: string | null; waitingUserMsgCount?: number | null;
+  settledEventKey?: string | null; waitingQuestionKey?: string | null; waitingUserMsgCount?: number | null;
   waitingLastUserTurnKey?: string | null; waitingConsumedTurnKey?: string | null;
   cancelledFromStatus?: string | null;
 }

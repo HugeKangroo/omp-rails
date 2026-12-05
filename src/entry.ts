@@ -12,7 +12,7 @@ import { reconcileJobs } from "./jobs/runner.ts";
 import { isRecursiveExtensionReentry } from "./omp/agent-inheritance.ts";
 import { registerEnhanceCommands } from "./omp/commands.ts";
 import { isAdvisorAgentCtx } from "./omp/flow-input-sync.ts";
-import { adaptOmpHost } from "./omp/host-adapter.ts";
+import { adaptOmpHost, toolExecutionEvents, trackHostToolEvent } from "./omp/host-adapter.ts";
 import { createWorkspaceHub } from "./omp/hub.ts";
 import { registerEnhanceTools } from "./omp/tools.ts";
 import { ForegroundWorkflowController } from "./omp/workflow-fg.ts";
@@ -212,44 +212,22 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
     }
   });
 
-  pi.on("tool_execution_start", (event: any, ctx: any) => {
-    try {
-      const ws = hub.getWorkspace(ctx);
-      if (!ws.getActiveRole(ctx)) return;
-      ws.trackers.get(sessionKey(ctx)).recordToolExecutionStart(
-        event?.toolName ?? event?.name ?? "",
-        event?.args ?? event?.input,
-        event?.toolCallId ?? event?.id,
-      );
-    } catch (err) {
-      recordDiagnostic("entry:tool_execution_start", "Tool execution start tracking failed", { cwd: ctx?.cwd, error: err });
-    }
-  });
-
-  pi.on("tool_execution_end", (event: any, ctx: any) => {
-    try {
-      const ws = hub.getWorkspace(ctx);
-      if (!ws.getActiveRole(ctx)) return;
-      ws.trackers.get(sessionKey(ctx)).recordToolExecutionEnd(ws.cwd, {
-        toolCallId: event?.toolCallId ?? event?.id ?? "call", toolName: event?.toolName ?? event?.name ?? "unknown",
-        args: event?.args, input: event?.input, result: event?.result, output: event?.output, details: event?.details,
-        exitCode: typeof event?.exitCode === "number" ? event.exitCode : undefined,
-        isError: Boolean(evHasError(event)),
-      });
-    } catch (err) {
-      recordDiagnostic("entry:tool_execution_end", "Tool execution end tracking failed", { cwd: ctx?.cwd, error: err });
-    }
-  });
+  for (const type of toolExecutionEvents) {
+    pi.on(type, (event: unknown, ctx: any) => {
+      try {
+        const ws = hub.getWorkspace(ctx);
+        if (ws.getActiveRole(ctx)) trackHostToolEvent(ws.trackers.get(sessionKey(ctx)), ws.cwd, type, event);
+      } catch (err) {
+        recordDiagnostic(`entry:${type}`, "Tool execution tracking failed", { cwd: ctx?.cwd, error: err });
+      }
+    });
+  }
 
   registerEnhanceTools(pi, hub, fgWorkflow);
   registerEnhanceCommands(pi, hub, {
     globalRolesDir: options.globalRolesDir ?? resolveDefaultGlobalRolesDir(),
     builtinRolesDir: options.builtinRolesDir,
   });
-}
-
-function evHasError(event: any): boolean {
-  return Boolean(event?.isError ?? event?.result?.isError);
 }
 
 function extractMsgText(msg: any): string {

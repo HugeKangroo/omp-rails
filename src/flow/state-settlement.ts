@@ -1,0 +1,60 @@
+import { recordDiagnostic } from "../core/diagnostics.ts";
+import { isSqliteBusyError, type EnhanceStore } from "../core/store.ts";
+import type { FlowRunResult } from "../core/types.ts";
+import { mapFlowRunStatusToRoomStatus, recoverInterruptedMachineJson, type FlowRoomSnapshot } from "./state-helpers.ts";
+
+export type RoomOutcome = { result: FlowRunResult } | { error: unknown };
+
+// Compute a candidate without publishing it. A busy terminal transaction must
+// leave the room running until checkpoint, lease and outbox commit together.
+export function prepareRoomSettlement(
+  current: FlowRoomSnapshot, machineStateJson: string | null, seq: number, outcome: RoomOutcome,
+  cancelled: boolean, pauseReason: string | null,
+) {
+  const endedAt = new Date().toISOString();
+  const snap: FlowRoomSnapshot = { ...current, entries: [...current.entries], activeStageId: null, endedAt };
+  const result = "result" in outcome ? outcome.result : undefined;
+  const paused = pauseReason && (!result || result.status === "cancelled");
+  if (paused) {
+    snap.status = "interrupted";
+    snap.reason = pauseReason;
+    const rec = recoverInterruptedMachineJson(machineStateJson, endedAt);
+    if (rec) { machineStateJson = rec.machineStateJson; snap.graphSnapshot = rec.graphSnapshot; }
+  } else if (cancelled && result?.status !== "completed") {
+    snap.status = "cancelled";
+    snap.reason = result?.reason || "Cancelled by user";
+  } else if (result) {
+    snap.reason = result.reason;
+    snap.status = mapFlowRunStatusToRoomStatus(result.status);
+    if (result.status === "rejected_max_rounds" || result.status === "stagnated") {
+      snap.entries.push({
+        id: `sys-${++seq}`, side: "left", speaker: "flow", target: "user",
+        badge: result.status === "stagnated" ? "! 停滞升级" : "! 超轮次升级",
+        tone: "warning", text: result.reason ?? "多轮修复未收敛，请介入决策。", timestamp: endedAt,
+      });
+    }
+  } else {
+    const error = "error" in outcome ? outcome.error : undefined;
+    snap.status = "failed";
+    snap.reason = error instanceof Error ? error.message : String(error);
+    snap.entries.push({
+      id: `err-${++seq}`, side: "left", speaker: "flow", target: "user", badge: "✕ 错误",
+      tone: "error", text: snap.reason, timestamp: endedAt,
+    });
+  }
+  const summary = (!paused && snap.status !== "cancelled" ? result?.finalEnvelope?.summary : undefined) ?? snap.reason ?? snap.status;
+  return { snap, machineStateJson, seq, summary, paused };
+}
+
+// A timeout can outlive the writer lock and the lease TTL. Clear only this
+// token so the last running checkpoint can be recovered even while our PID
+// stays alive. A peer may have taken over by the time the lock is released.
+export function abandonSettlement(store: EnhanceStore, flowId: string, token: string): void {
+  if (store.isClosed()) return;
+  try { store.releaseFlowOwnership(flowId, process.pid, token, { nonBlocking: true }); }
+  catch (error) {
+    if (isSqliteBusyError(error)) {
+      setTimeout(() => abandonSettlement(store, flowId, token), 150).unref?.();
+    } else recordDiagnostic("room:settle", `Could not release failed settlement ownership for ${flowId}`, { error });
+  }
+}

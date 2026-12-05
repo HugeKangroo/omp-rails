@@ -416,7 +416,8 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
       supervisorRole: supRole, goal: "Search files", initialDelayMs: 10, minIntervalMs: 10, maxIntervalMs: 50,
       getPulse: () => ({
         calls: 2, summary: "read:ok; bash:error",
-        activeTool: { name: "grep", elapsedSec: 1, summary: "grep foo" },
+        lastCompletedError: { toolCallId: "failed", name: "bash", endedMs: 10, summary: "failed command" },
+        activeTool: { toolCallId: "search", name: "grep", startedMs: 11, elapsedSec: 1, lastActivitySecAgo: 1, summary: "grep foo" },
       }),
       inspector: { evaluatePulse: async () => ({ action: "abort", reason: "saw prior error", nextCheckSec: 5 }) },
       onSteer: async () => {},
@@ -433,6 +434,7 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
       supervisorRole: supRole, goal: "Stuck after error", initialDelayMs: 10, minIntervalMs: 10, maxIntervalMs: 50,
       getPulse: () => ({
         calls: 2, summary: "read:ok; bash:error",
+        lastCompletedError: { toolCallId: "failed", name: "bash", endedMs: 10, summary: "failed command" },
         activeTool: null,
       }),
       inspector: { evaluatePulse: async () => ({ action: "abort", reason: "stuck after error", nextCheckSec: 5 }) },
@@ -557,6 +559,9 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
             try {
               c.render(112);
               for (const ch of "/ARCH-000\r") c.handleInput(ch);
+              // The host explicitly unbound Enter. Keep editing until the advertised fallback.
+              expect(c.render(112).at(-1)).toContain("Ctrl+G 保留筛选");
+              c.handleInput("\x07");
               foundOldest = c.render(112).slice(0, 4).join("\n");
               const readsAfterFirst = searchReads;
               // 6 navigation cycles on unchanged filter must hit cache (0 additional SQLite searches)

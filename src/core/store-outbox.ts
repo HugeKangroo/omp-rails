@@ -133,9 +133,9 @@ export function claimUndeliveredOutboxTx(db: Database, input: {
   const claimStmt = db.query("UPDATE flow_settlement_outbox SET status = 'claimed', claimed_by = ?, claimed_pid = ?, claimed_start_token = ?, claimed_at = ? WHERE flow_id = ? AND settlement_key = ? AND recipient_session_id = ?");
   for (const r of rows) {
     if (String(r.status) === "claimed") {
-      if (String(r.claimed_by ?? "") === input.claimerId) continue;
       const cPid = r.claimed_pid != null ? Number(r.claimed_pid) : null, cTok = r.claimed_start_token != null ? String(r.claimed_start_token) : null, cAt = r.claimed_at ? Date.parse(String(r.claimed_at)) : 0;
-      if (cPid != null && isProcessAliveWithToken(cPid, cTok) && Number.isFinite(cAt) && nowMs - cAt < staleMs) continue;
+      if (Number.isFinite(cAt) && nowMs - cAt < staleMs
+          && (r.claimed_by === input.claimerId || (cPid != null && isProcessAliveWithToken(cPid, cTok)))) continue;
     }
     const flowId = String(r.flow_id), settlementKey = String(r.settlement_key), recipientSessionId = String(r.recipient_session_id);
     claimStmt.run(input.claimerId, input.pid, input.startToken ?? null, input.ts, flowId, settlementKey, recipientSessionId);
@@ -153,6 +153,7 @@ export function confirmOutboxDeliveredTx(db: Database, input: {
   const touchedFlows = new Set<string>();
   for (const it of input.items) {
     const recSid = it.recipientSessionId ? normalizeSessionId(it.recipientSessionId) : null;
+    const before = updated;
     if (input.claimerId && recSid) {
       updated += db.query("UPDATE flow_settlement_outbox SET status = 'delivered', delivered_at = ? WHERE flow_id = ? AND settlement_key = ? AND recipient_session_id = ? AND claimed_by = ?").run(input.ts, it.flowId, it.settlementKey, recSid, input.claimerId).changes;
     } else if (recSid) {
@@ -160,8 +161,20 @@ export function confirmOutboxDeliveredTx(db: Database, input: {
     } else {
       updated += db.query("UPDATE flow_settlement_outbox SET status = 'delivered', delivered_at = ? WHERE flow_id = ? AND settlement_key = ?").run(input.ts, it.flowId, it.settlementKey).changes;
     }
+    if (updated === before) continue;
     touchedFlows.add(`${it.flowId}\0${it.settlementKey}`);
-    if (input.waitingGuard) applyWaitingGuardTx(db, it.flowId, input.waitingGuard);
+    // A delayed acknowledgement for a superseded question cannot guard a later one.
+    if (input.waitingGuard && db.query("SELECT 1 FROM flow_runs WHERE flow_id = ? AND settled_event_key = ? AND status = 'waiting_input'").get(it.flowId, it.settlementKey)) {
+      // A frozen receipt can repair a legacy replay that already counted a
+      // later answer. Never advance an existing baseline on acknowledgement.
+      const guard = input.waitingGuard;
+      if (guard.waitingUserMsgCount != null && guard.waitingLastUserTurnKey != null) {
+        db.query(`UPDATE flow_runs SET waiting_user_msg_count = ?, waiting_last_user_turn_key = ?
+          WHERE flow_id = ? AND status = 'waiting_input' AND waiting_user_msg_count > ?`)
+          .run(guard.waitingUserMsgCount, guard.waitingLastUserTurnKey, it.flowId, guard.waitingUserMsgCount);
+      }
+      applyWaitingGuardTx(db, it.flowId, guard);
+    }
   }
   for (const pair of touchedFlows) {
     const [flowId, settlementKey] = pair.split("\0") as [string, string];

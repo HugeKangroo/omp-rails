@@ -2,7 +2,8 @@ import path from "node:path";
 import { formatStageTranscriptPreview } from "../core/transcript.ts";
 import type { ObservedToolCall, RoomEntry } from "../core/types.ts";
 import { auditDecisionTrail } from "../flow/decision-trail.ts";
-import { aggregatePendingVerification, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
+import { snapshotPendingItems } from "../flow/state-helpers.ts";
+export { snapshotPendingItems };
 import type { FlowRoomManager, FlowRoomSnapshot, FlowRoomUiAdapter } from "../flow/state.ts";
 import {
   countExecutedToolCalls, describeToolCallPlain, formatToolCallCountLabel,
@@ -12,7 +13,7 @@ import {
   compactTaskStatus, renderConcurrentWidgetSummary, renderGraphNodeInspectorSection,
   renderWaveOverviewBar, type FlowTaskEntry,
 } from "./flow-graph-view.ts";
-import { formatHostKeyHint } from "./keymap.ts";
+export { flowHelp as buildFlowHelpLines } from "./overlay-hints.ts";
 import { padLeftCell, padRightCell, wrapPlainText } from "./kit.ts";
 
 export interface FlowMonitorTarget {
@@ -38,17 +39,6 @@ export const flowStatusIcon = (status: string): string =>
   status === "running" ? "●" : status === "waiting_input" ? "?" : status === "completed" ? "✓"
     : (status === "interrupted" || status === "cancelled") ? "⏸"
     : ["blocked", "rejected_max_rounds", "stagnated", "violation", "aborted_by_supervisor", "failed"].includes(status) ? "!" : "○";
-
-export function snapshotPendingItems(
-  snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks" | "reusedHandoffIds" | "graphSnapshot" | "cwd">,
-): string[] {
-  if (snap.status !== "completed" || snap.stages.at(-1)?.envelope?.verdict === "rejected") return [];
-  const envs = snap.stages.map((st) => st.envelope).filter((e): e is NonNullable<typeof e> => Boolean(e));
-  return aggregatePendingVerification(
-    filterActiveRevisionEnvelopes(envs, undefined, snap.reusedHandoffIds?.length ? new Set(snap.reusedHandoffIds) : undefined),
-    { target: snap.graphSnapshot, inheritedChecks: snap.inheritedVerificationChecks, ...(snap.cwd ? { cwd: snap.cwd } : {}) },
-  ).pending;
-}
 
 export const snapshotStatusBadge = (
   snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks" | "reusedHandoffIds" | "graphSnapshot" | "cwd" | "remoteOwnerPid">,
@@ -104,7 +94,8 @@ export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, e
   const totalCalls = snapshot.stages.reduce((acc, s) => acc + countExecutedToolCalls(s.calls).executed, 0), proj = snapshot.cwd ? `[${shortProjectLabel(snapshot.cwd)}] ` : "";
   const totalCost = snapshot.stages.reduce((acc, s) => acc + (s.envelope?.observedUsage?.costUsd ?? 0), 0);
   const costTag = totalCost > 0 ? ` · $${totalCost.toFixed(4)}` : "";
-  const title = `⇄ 协作纪要 · ${proj}${snapshot.roleChain.join(" → ")} [${snapshotStatusBadge(snapshot).text}] · 工具 ${totalCalls} 次${costTag}`;
+  const pendingItems = snapshotPendingItems(snapshot);
+  const title = `⇄ 协作纪要 · ${proj}${snapshot.roleChain.join(" → ")} [${compactTaskStatus(snapshot, pendingItems.length).text}] · 工具 ${totalCalls} 次${costTag}`;
   const lines = [fg("border", `╭─ ${padLeftCell(title, inner - 2)} ─╮`)];
   if (snapshot.graphSnapshot && snapshot.graphSnapshot.waves.length > 0) {
     lines.push(`${fg("border", "│")} ${padLeftCell(renderWaveOverviewBar(snapshot.graphSnapshot, inner, theme), inner)} ${fg("border", "│")}`);
@@ -113,7 +104,6 @@ export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, e
     const sha = snapshot.graphSnapshot.mergedCommitSha ? ` (${snapshot.graphSnapshot.mergedCommitSha.slice(0, 12)})` : "";
     lines.push(`${fg("border", "│")} ${fg("success", padLeftCell(`📦 交付引用: ${snapshot.graphSnapshot.mergedRef}${sha}`, inner))} ${fg("border", "│")}`);
   }
-  const pendingItems = snapshotPendingItems(snapshot);
   if (pendingItems.length > 0) {
     lines.push(`${fg("border", "│")} ${fg("warning", padLeftCell(`⏳ 待验证项 (${pendingItems.length}):`, inner))} ${fg("border", "│")}`);
     for (const item of pendingItems) {
@@ -294,42 +284,4 @@ export function buildTechnicalDetailsLines(item: FlowTaskEntry, width: number, t
     }
   }
   return out;
-}
-
-export function buildFlowHelpLines(mode: "list" | "detail", width: number, kb?: any): string[] {
-  const w = Math.max(20, width);
-  const upK = formatHostKeyHint(kb, "tui.select.up", "↑");
-  const downK = formatHostKeyHint(kb, "tui.select.down", "↓");
-  const enterK = formatHostKeyHint(kb, "tui.select.confirm", "Enter");
-  const escK = formatHostKeyHint(kb, "tui.select.cancel", "Esc");
-  const tabK = formatHostKeyHint(kb, "tui.input.tab", "Tab");
-  const pgUp = formatHostKeyHint(kb, "tui.select.pageUp", "PgUp");
-  const pgDn = formatHostKeyHint(kb, "tui.select.pageDown", "PgDn");
-  const navKey = upK || downK ? `${upK || "-"} / ${downK || "-"} 或 j / k` : "j / k";
-  const pageKey = pgUp || pgDn ? `${pgUp || "-"} / ${pgDn || "-"}` : "";
-  const abortKeys = [enterK, "n", escK].filter(Boolean).join("/");
-  const confirmCancelHint = `默认放弃中止（按 y 确认，${abortKeys} 放弃）`;
-  const scopeKeyLabel = tabK ? `${tabK} / Shift+Tab` : "[ / ]";
-  return [
-    `快捷键帮助（当前页面：${mode === "list" ? "任务与专员列表" : "任务详情"}）`,
-    "─".repeat(Math.min(36, w)),
-    "【纯查看 · 无任何副作用】",
-    `  ${navKey.padEnd(18)} 切换选中项 / 滚动内容`,
-    ...(enterK ? [`  ${enterK.padEnd(18)} ${mode === "list" ? "进入选中任务或专员的完整详情" : "当前已在详情页"}`] : []),
-    `  ${scopeKeyLabel.padEnd(18)} ${mode === "list" ? "在「当前项目 / 所有项目」之间切换" : "切换 1 摘要 / 2 对话记录 / 3 技术轨迹"}`,
-    "  /                  按关键词过滤任务（支持中文与粘贴）",
-    "  1 / 2 / 3 (或 d)   直达摘要 / 对话记录 / 技术与决策轨迹",
-    ...(pageKey ? [`  ${pageKey.padEnd(18)} 上下翻页滚动长内容`] : []),
-    ...(escK ? [`  ${escK.padEnd(18)} ${mode === "list" ? "清除搜索或关闭窗口（绝不中断后台任务）" : "返回任务列表（绝不中断后台任务）"}`] : []),
-    "  q                  直接关闭监控窗口（绝不中断后台任务）",
-    "  ?                  打开或关闭本帮助面板",
-    "",
-    "【安全控制 · 有副作用，需显式二次确认】",
-    "  Ctrl+X             在详情页请求安全中止当前本地任务",
-    `                     ${confirmCancelHint}`,
-    "                     效果：停止后台专员，不会删除主工作区已有文件",
-    "",
-    "【如何给专员回复或补充要求？】",
-    ...wrapPlainText("  本面板为只读监控窗；关闭后直接在主聊天框用自然语言回复即可。", w, 2),
-  ];
 }

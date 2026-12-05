@@ -24,6 +24,7 @@ export interface SettlementOutboxSeed {
   preserveExistingWaitingGuard?: boolean;
 }
 export interface SaveFlowCheckpointOptions {
+  nonBlocking?: boolean;
   expectedLeaseToken?: string | null; expectedStateVersion?: number; settlementOutbox?: SettlementOutboxSeed;
 }
 export interface ProjectFlowLease {
@@ -298,6 +299,7 @@ export const toFlowCheckpoint = (row: Record<string, unknown>, tableSteers?: rea
     ...(row.verified_source_flow_id != null ? { verifiedSourceFlowId: String(row.verified_source_flow_id) } : {}),
     ...(row.origin_session_id != null ? { originSessionId: String(row.origin_session_id) } : {}),
     ...(row.reviser_session_ids != null ? { reviserSessionIds: safeParseArray<string>(String(row.reviser_session_ids)) } : {}),
+    ...(row.settled_event_key != null ? { settledEventKey: String(row.settled_event_key) } : {}),
     ...(row.waiting_question_key != null ? { waitingQuestionKey: String(row.waiting_question_key) } : {}),
     ...(row.waiting_user_msg_count != null ? { waitingUserMsgCount: Number(row.waiting_user_msg_count) } : {}),
     ...(row.waiting_last_user_turn_key != null ? { waitingLastUserTurnKey: String(row.waiting_last_user_turn_key) } : {}),
@@ -447,12 +449,16 @@ export function listFlowSteersBatchQuery(db: Database, flowIds: readonly string[
   if (flowIds.length === 0 || !hasTable(db, "flow_steers")) return out;
   const uniqueIds = [...new Set(flowIds.filter(Boolean))];
   if (uniqueIds.length === 0) return out;
-  const placeholders = uniqueIds.map(() => "?").join(", ");
-  const rows = db.query(`SELECT * FROM flow_steers WHERE flow_id IN (${placeholders}) ORDER BY seq ASC`).all(...uniqueIds) as SteerRow[];
-  for (const r of rows) {
-    const list = out.get(r.flow_id);
-    if (list) list.push(toFlowSteer(r));
-    else out.set(r.flow_id, [toFlowSteer(r)]);
+  // Broad archive searches can exceed SQLite's bound-variable limit.
+  for (let offset = 0; offset < uniqueIds.length; offset += 500) {
+    const ids = uniqueIds.slice(offset, offset + 500);
+    const placeholders = ids.map(() => "?").join(", ");
+    const rows = db.query(`SELECT * FROM flow_steers WHERE flow_id IN (${placeholders}) ORDER BY seq ASC`).all(...ids) as SteerRow[];
+    for (const r of rows) {
+      const list = out.get(r.flow_id);
+      if (list) list.push(toFlowSteer(r));
+      else out.set(r.flow_id, [toFlowSteer(r)]);
+    }
   }
   return out;
 }

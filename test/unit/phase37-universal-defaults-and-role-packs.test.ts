@@ -605,7 +605,7 @@ describe("Phase 37: Universal Default Primitives × Opt-In Role Packs × Outer-F
       expect(compact.short).toBe(desc.short);
       expect(compact.text).toBe(desc.text);
 
-      const preview = buildTaskPreviewLines({ kind: "task", key: "k", cwd: "/tmp/proj", projectLabel: "proj", isCurrentProject: true, snap: fakeSnap }, 64, c.pendingVerification ?? []).join("\n");
+      const preview = buildTaskPreviewLines({ kind: "task", key: "k", cwd: "/tmp/proj", projectLabel: "proj", isCurrentProject: true, snap: fakeSnap, pendingItems: c.pendingVerification ?? [] }, 64).join("\n");
       expect(preview).toContain(`状态: ${desc.text}`);
       expect(preview).toContain(desc.nextAction.slice(0, 12));
     }

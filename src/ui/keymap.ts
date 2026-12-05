@@ -29,14 +29,18 @@ export interface DecodedTextEvent {
 
 export type DecodedTerminalInput = DecodedKeyEvent | DecodedPasteEvent | DecodedTextEvent;
 
+export type OverlayFocus = "list" | "search" | "detail" | "cancel_confirm" | "help" | "role_list" | "role_tools";
 export interface OverlayActionSpec {
+  focus: OverlayFocus;
   id: string;
-  focus: string;
-  keys: string;
-  hostAction?: string;
   label: string;
-  sideEffect: "none" | "draft" | "mutate" | "destructive";
+  compact?: string;
+  keys?: string[];
+  aliases?: string[];
+  host?: [action: string, defaultKey?: string][];
+  fallback?: string[];
   acceptRepeat?: boolean;
+  sideEffect?: "draft" | "mutate" | "destructive";
 }
 
 export interface DecodedKittyKey {
@@ -153,6 +157,10 @@ export function decodeTerminalInput(data: string): DecodedTerminalInput | null {
     const cc = data.charCodeAt(0);
     if (cc >= 1 && cc <= 26) return makeKeyEvent(data, String.fromCharCode(cc + 96), 4);
   }
+  // Legacy terminals encode Alt + a printable key as an Escape prefix.
+  if (data.length === 2 && data[0] === "\x1b" && data[1]! >= "!" && data[1]! <= "~") {
+    return makeKeyEvent(data, data[1]!, 2);
+  }
   if (data === "\x1bOA") return makeKeyEvent(data, "up", 0);
   if (data === "\x1bOB") return makeKeyEvent(data, "down", 0);
   if (data === "\x1bOC") return makeKeyEvent(data, "right", 0);
@@ -190,14 +198,16 @@ export function decodeTerminalInput(data: string): DecodedTerminalInput | null {
   return null;
 }
 
-export function isHostActionUnbound(kb: any, actionId: string): boolean {
-  if (!kb || typeof kb.keysFor !== "function") return false;
+// Missing metadata allows terminal defaults. An explicit empty array disables them.
+export function hostKeys(kb: any, actionId: string): string[] | undefined {
   try {
-    const keys = kb.keysFor(actionId);
-    return Array.isArray(keys) && keys.length === 0;
-  } catch {
-    return false;
-  }
+    const keys = kb?.keysFor?.(actionId);
+    return Array.isArray(keys) ? keys.filter((k): k is string => typeof k === "string" && !!k) : undefined;
+  } catch { return undefined; }
+}
+
+export function isHostActionUnbound(kb: unknown, actionId: string): boolean {
+  return hostKeys(kb, actionId)?.length === 0;
 }
 
 export function matchesHostKeybinding(kb: any, ev: DecodedKeyEvent, actionId: string): boolean {
@@ -235,16 +245,13 @@ export function matchesHostKeybinding(kb: any, ev: DecodedKeyEvent, actionId: st
   return false;
 }
 
-export function formatHostKeyHint(kb: any, actionId: string, fallback: string): string {
-  if (!kb || typeof kb.keysFor !== "function") return fallback;
-  try {
-    const keys = kb.keysFor(actionId);
-    if (!Array.isArray(keys)) return fallback;
-    if (keys.length === 0) return "";
-    return keys.slice(0, 2).join("/");
-  } catch {
-    return fallback;
-  }
+// The overlay passes keys after collision resolution. Callers formatting a
+// single host action can still request the host's two primary shortcuts.
+export function formatHostKeyHint(keys: readonly string[]): string;
+export function formatHostKeyHint(kb: unknown, actionId: string, fallback: string): string;
+export function formatHostKeyHint(kb: unknown, actionId?: string, fallback = ""): string {
+  if (actionId === undefined) return Array.isArray(kb) ? kb.join("/") : "";
+  return hostKeys(kb, actionId)?.slice(0, 2).join("/") ?? fallback;
 }
 
 const graphemeSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
@@ -260,7 +267,10 @@ export function deleteLastGrapheme(text: string): string {
 }
 
 export function extractSearchTextChunk(data: string): string | null {
-  const decoded = decodeTerminalInput(data);
+  return searchText(decodeTerminalInput(data));
+}
+
+export function searchText(decoded: DecodedTerminalInput | null): string | null {
   if (!decoded) return null;
   if (decoded.kind === "paste") return decoded.text.replace(/[\r\n\t]+/g, " ");
   if (decoded.kind === "text") return decoded.text;

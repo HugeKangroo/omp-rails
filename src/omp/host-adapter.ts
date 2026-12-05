@@ -1,4 +1,42 @@
+import { summarizeToolCall, type TurnTracker } from "../core/policy.ts";
 import type { HostToolMeta } from "../core/types.ts";
+
+export const toolExecutionEvents = ["tool_execution_start", "tool_execution_update", "tool_execution_end"] as const;
+export type ToolExecutionEvent = typeof toolExecutionEvents[number];
+
+export function hostToolCallId(event: unknown): string | undefined {
+  if (!event || typeof event !== "object") return;
+  const { toolCallId, id } = event as Record<string, unknown>;
+  const value = toolCallId ?? id;
+  return typeof value === "string" && value ? value : undefined;
+}
+
+// Extension callbacks and session subscribers can report the same invocation.
+// Only a new start or completion should notify the stage observer.
+export function trackHostToolEvent(
+  tracker: TurnTracker, cwd: string, type: ToolExecutionEvent, event: unknown, stageId?: string,
+) {
+  if (!event || typeof event !== "object") return;
+  const ev = event as Record<string, unknown>, id = hostToolCallId(ev);
+  if (type === "tool_execution_update") {
+    if (id && tracker.recordToolExecutionUpdate(id)) return { type };
+    return;
+  }
+  const name = ev.toolName ?? ev.name, toolName = typeof name === "string" ? name : "unknown";
+  const input = ev.args ?? ev.input;
+  if (type === "tool_execution_start") {
+    if (tracker.recordToolExecutionStart(toolName, input, id)) return { type, summary: summarizeToolCall(toolName, input) };
+    return;
+  }
+  if (id && tracker.hasObservedCall(id)) return;
+  const result = ev.result && typeof ev.result === "object" ? ev.result as Record<string, unknown> : undefined;
+  const call = tracker.recordToolExecutionEnd(cwd, {
+    toolCallId: id, toolName, input, result: ev.result, output: ev.output, details: ev.details,
+    exitCode: typeof ev.exitCode === "number" ? ev.exitCode : undefined,
+    isError: Boolean(ev.isError ?? result?.isError), stageId,
+  });
+  return { type, call };
+}
 
 export interface OmpUiLike {
   notify?: (message: string, level?: "info" | "warning" | "error" | "success") => void;

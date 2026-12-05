@@ -1053,13 +1053,15 @@ describe("policy & TurnTracker", () => {
 
     const tracker = new TurnTracker();
     tracker.resetTurn(cwd);
-    tracker.recordToolExecutionStart("bash", { command: "bun test" });
+    tracker.recordToolExecutionStart("bash", { command: "bun test" }, "running-bash");
     expect(tracker.getActiveTool()?.name).toBe("bash");
 
     const call = tracker.recordToolExecutionEnd(cwd, {
       toolCallId: "call-1", toolName: "apply_patch",
       args: { patch: "*** Update File: test/app.test.ts\n@@\n" },
     });
+    expect(tracker.getActiveTool()?.toolCallId).toBe("running-bash");
+    tracker.recordToolExecutionEnd(cwd, { toolCallId: "running-bash", toolName: "bash" });
     expect(tracker.getActiveTool()).toBeNull();
     expect(call.touchedPaths).toEqual(["test/app.test.ts"]);
 

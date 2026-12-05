@@ -1,3 +1,6 @@
+import { describeSpecialistStages } from "../core/flow-search.ts";
+import { resolveActions, type Actions } from "./overlay-actions.ts";
+import { previewActions } from "./overlay-hints.ts";
 import type { FlowGraphNodeView, FlowGraphSnapshot, NodeStatus } from "../core/graph-types.ts";
 import type { FlowRoomSnapshot } from "../flow/state.ts";
 import {
@@ -143,6 +146,7 @@ export function renderGraphNodeInspectorSection(graph: FlowGraphSnapshot, rightW
 }
 
 export interface FlowTaskEntry {
+  readonly pendingItems: readonly string[];
   key: string;
   kind: "task" | "specialist" | "new_goal";
   cwd: string;
@@ -191,56 +195,21 @@ export function extractSpecialistEntries(parent: FlowTaskEntry): FlowTaskEntry[]
   const snap = parent.snap;
   if (!snap) return [];
   const graphNodes = snap.graphSnapshot?.nodes ?? [];
-  const nodeById = new Map(graphNodes.map((n) => [n.nodeId, n]));
-  const nodeByStageId = new Map<string, FlowGraphNodeView>();
-  for (const n of graphNodes) if (n.activeStageId) nodeByStageId.set(n.activeStageId, n);
-
-  const matchNodeForStage = (st: FlowStageState): FlowGraphNodeView | undefined => {
-    const byActive = st.stageId ? nodeByStageId.get(st.stageId) : undefined;
-    if (byActive) return byActive;
-    const byEnv = st.envelope?.nodeId ? nodeById.get(st.envelope.nodeId) : undefined;
-    if (byEnv) return byEnv;
-    if (st.stageId && nodeById.has(st.stageId)) return nodeById.get(st.stageId);
-    if (st.stageId) {
-      const byPrefix = graphNodes.find((n) => st.stageId.startsWith(`${n.nodeId}-`));
-      if (byPrefix) return byPrefix;
-    }
-    return undefined;
-  };
-
   type RawEntry = { entry: FlowTaskEntry; nodeId?: string; spawnedByNodeId?: string };
   const rawEntries: RawEntry[] = [];
-  const roleTotals = new Map<string, number>();
-  const roleRounds = new Map<string, Set<number>>();
-  for (const st of snap.stages) {
-    roleTotals.set(st.roleId, (roleTotals.get(st.roleId) ?? 0) + 1);
-    const set = roleRounds.get(st.roleId) ?? new Set<number>();
-    set.add(st.round);
-    roleRounds.set(st.roleId, set);
-  }
-  const roleSeen = new Map<string, number>();
   const coveredNodes = new Set<string>();
   const unmatchedStageRoles = new Set<string>();
 
-  for (const st of snap.stages) {
-    const matched = matchNodeForStage(st);
+  for (const { stage: st, matched, label } of describeSpecialistStages(snap.stages, graphNodes)) {
     const spawnedBy = matched?.spawnedByNodeId;
     if (!matched && !spawnedBy) unmatchedStageRoles.add(st.roleId);
     if (st.stageId) coveredNodes.add(st.stageId);
     if (matched) coveredNodes.add(matched.nodeId);
-    const base = friendlyRoleLabel(st.roleId, st.roleName);
-    const totalForRole = roleTotals.get(st.roleId) ?? 0;
-    const seenIdx = (roleSeen.get(st.roleId) ?? 0) + 1;
-    roleSeen.set(st.roleId, seenIdx);
-    const hasDistinctRounds = (roleRounds.get(st.roleId)?.size ?? 0) === totalForRole;
-    const label = !spawnedBy && totalForRole > 1
-      ? (hasDistinctRounds ? `${base}（第${st.round + 1}轮）` : `${base}（第${seenIdx}次）`)
-      : base;
     rawEntries.push({
       nodeId: matched?.nodeId ?? st.envelope?.nodeId ?? st.stageId, spawnedByNodeId: spawnedBy,
       entry: {
         key: `${parent.key}::stage::${st.stageId}`, kind: "specialist", cwd: parent.cwd, projectLabel: parent.projectLabel,
-        isCurrentProject: parent.isCurrentProject, snap, targetIdx: parent.targetIdx, stage: st,
+        isCurrentProject: parent.isCurrentProject, pendingItems: parent.pendingItems, snap, targetIdx: parent.targetIdx, stage: st,
         ...(matched ? { node: matched } : {}), specialistLabel: label, parentTaskKey: parent.key,
       },
     });
@@ -255,7 +224,7 @@ export function extractSpecialistEntries(parent: FlowTaskEntry): FlowTaskEntry[]
       nodeId: node.nodeId, spawnedByNodeId: spawnedBy,
       entry: {
         key: `${parent.key}::node::${node.nodeId}`, kind: "specialist", cwd: parent.cwd, projectLabel: parent.projectLabel,
-        isCurrentProject: parent.isCurrentProject, snap, targetIdx: parent.targetIdx, node,
+        isCurrentProject: parent.isCurrentProject, pendingItems: parent.pendingItems, snap, targetIdx: parent.targetIdx, node,
         specialistLabel: friendlyRoleLabel(roleId), parentTaskKey: parent.key,
       },
     });
@@ -350,7 +319,7 @@ export const compactTaskStatus = (
 };
 
 export function renderTaskRowLine(
-  item: FlowTaskEntry, selected: boolean, showProject: boolean, width: number, pendingCount: number, fg: (c: string, s: string) => string,
+  item: FlowTaskEntry, selected: boolean, showProject: boolean, width: number, fg: (c: string, s: string) => string,
 ): string {
   const mark = selected ? "❯ " : "  ";
   if (item.kind === "specialist") {
@@ -367,7 +336,7 @@ export function renderTaskRowLine(
     return selected ? fg("accent", padLeftCell(row, width)) : `${left} ${fg(st.color, rightTag)}`;
   }
   const snap = item.snap!;
-  const st = compactTaskStatus(snap, pendingCount);
+  const st = compactTaskStatus(snap, item.pendingItems.length);
   const tag = `[${st.short}]`;
   const tagW = Bun.stringWidth(tag);
   const leftBudget = Math.max(8, width - tagW - 1);
@@ -380,14 +349,14 @@ export function renderTaskRowLine(
 }
 
 function buildSpecialistPreviewLines(
-  item: FlowTaskEntry, width: number, opts?: { inDetail?: boolean; multiProject?: boolean; confirmKey?: string; cancelKey?: string; tabKey?: string },
+  item: FlowTaskEntry, width: number, opts?: { inDetail?: boolean; multiProject?: boolean; actions?: Actions },
 ): string[] {
   const snap = item.snap!, st = item.stage, node = item.node;
   const label = item.specialistLabel ?? friendlyRoleLabel(st?.roleId ?? node?.role ?? "专员", st?.roleName);
   const badge = resolveSpecialistBadge(snap, st, node);
   const { rawStatus, isCoordNode, isHistorical, isCancelledUnanswered } = badge;
-  const openHint = opts?.confirmKey === "" ? "1" : (opts?.confirmKey ?? "Enter");
-  const backHint = opts?.cancelKey === "" ? "q" : (opts?.cancelKey ?? "Esc");
+  const actions = opts?.actions ?? resolveActions(opts?.inDetail ? "detail" : "list");
+  const close = actions.focus === "search" ? "结束搜索后" : `按 ${actions.hint("quit")}`;
   const dur = st ? formatDurationChinese(st.startedAt, st.endedAt) : "";
   const qs = st?.envelope?.questionsForUser?.length
     ? st.envelope.questionsForUser
@@ -395,7 +364,7 @@ function buildSpecialistPreviewLines(
   const out: string[] = [
     ...wrapPlainText(`专员: ${label}`, width, 2),
     ...(node?.spawnedByNodeId ? wrapPlainText(`隶属单兵: ${node.spawnedByNodeId}`, width, 2) : []),
-    ...wrapPlainText(`所属任务: ${snap.goal || "(未命名任务)"}`, width, 2),
+    ...wrapPlainText(`所属任务: ${item.pendingItems.length ? "[待验证] " : ""}${snap.goal || "(未命名任务)"}`, width, 2),
     `状态: ${badge.glyph} ${badge.label}${dur ? ` · ${rawStatus === "running" ? "已耗时" : "耗时"} ${dur}` : ""}`,
   ];
   if (st?.activeTool) out.push(...wrapPlainText(`当前正在: ${st.activeTool}`, width, 2));
@@ -416,11 +385,11 @@ function buildSpecialistPreviewLines(
     out.push("需要你拍板:");
     for (const q of qs.slice(0, 4)) out.push(...wrapPlainText(`  ? ${q}`, width, 3));
     const replyHint = opts?.multiProject
-      ? `按 ${backHint} 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
-      : `按 ${backHint} 关闭窗口回到主聊天框直接回答即可`;
+      ? `${close} 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
+      : `${close} 关闭窗口回到主聊天框直接回答即可`;
     out.push(...wrapPlainText(`  如何回复: ${replyHint}`, width, 2));
   } else if (rawStatus === "running" || snap.status === "running") {
-    out.push(...wrapPlainText(`是否需要你: 无需操作 — 后台运行中，随时可按 ${backHint} 关闭窗口，不会中断任务`, width, 2));
+    out.push(...wrapPlainText(`是否需要你: 无需操作 — 后台运行中，随时可${close} 关闭窗口，不会中断任务`, width, 2));
   } else {
     out.push(`是否需要你: 无需操作（本阶段已${badge.label}）`);
   }
@@ -438,32 +407,28 @@ function buildSpecialistPreviewLines(
   if (summary) out.push("", "阶段小结:", ...wrapPlainText(summary, width, 4));
   out.push(
     "",
-    ...wrapPlainText(
-      opts?.inDetail
-        ? `可用操作: 2 看完整对话 · 3 看技术与轨迹 · Ctrl+X 安全中止 · ${backHint} 返回 · ? 帮助`
-        : `可用操作: ${openHint} 看完整详情 · d 看技术与轨迹 · ${backHint} 关闭(不中断任务) · ? 帮助`,
-      width,
-      2,
-    ),
+    ...wrapPlainText(previewActions(actions), width, 2),
   );
   return out;
 }
 
 export function buildTaskPreviewLines(
-  item: FlowTaskEntry | undefined, rightW: number, pendingItems: string[],
-  opts?: { inDetail?: boolean; multiProject?: boolean; confirmKey?: string; cancelKey?: string; tabKey?: string },
+  item: FlowTaskEntry | undefined, rightW: number,
+  opts?: { inDetail?: boolean; multiProject?: boolean; actions?: Actions },
 ): string[] {
+  const pendingItems = item?.pendingItems ?? [];
   const w = Math.max(16, rightW);
-  const openHint = opts?.confirmKey === "" ? "1" : (opts?.confirmKey ?? "Enter");
-  const backHint = opts?.cancelKey === "" ? "q" : (opts?.cancelKey ?? "Esc");
-  const tabHint = opts?.tabKey === "" ? "[/]" : (opts?.tabKey ?? "Tab");
+  const actions = opts?.actions ?? resolveActions(opts?.inDetail ? "detail" : "list");
+  const close = actions.focus === "search" ? "结束搜索后" : `按 ${actions.hint("quit")}`;
+  const tabHint = actions.hint("next_project");
   if (!item || !item.snap) {
+    if (actions.focus === "search") return wrapPlainText("输入关键词筛选任务", w);
     return [
       "当前项目暂无协作任务",
       "─".repeat(Math.min(28, w)),
       ...wrapPlainText("本窗口只用于查看后台进度，所有对话和派单都在主聊天框进行。", w, 3),
       "",
-      ...wrapPlainText(`如何开始: 按 ${backHint} 关闭窗口回到主聊天框，直接描述你的目标即可。`, w, 3),
+      ...wrapPlainText(`如何开始: ${close} 关闭窗口回到主聊天框，直接描述你的目标即可。`, w, 3),
       ...wrapPlainText(`查看其他项目: 按 ${tabHint} 切换到「所有项目」列表。`, w, 2),
     ];
   }
@@ -500,8 +465,8 @@ export function buildTaskPreviewLines(
     out.push("需要你拍板:");
     for (const q of userQs.slice(0, 3)) out.push(...wrapPlainText(`  ? ${q}`, w, 3));
     const replyHint = opts?.multiProject
-      ? `按 ${backHint} 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
-      : `按 ${backHint} 关闭窗口回到主聊天框直接回复即可`;
+      ? `${close} 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
+      : `${close} 关闭窗口回到主聊天框直接回复即可`;
     out.push(...wrapPlainText(`  如何回复: ${replyHint}`, w, 2));
   } else if (coordQs.length > 0) {
     out.push("待总秘书确认（无需你操作）:");
@@ -510,7 +475,7 @@ export function buildTaskPreviewLines(
     out.push(`待验证项 (${pendingItems.length}):`);
     for (const p of pendingItems.slice(0, 3)) out.push(...wrapPlainText(`  - ${p}`, w, 2));
   } else if (snap.status === "running") {
-    out.push(...wrapPlainText(`是否需要你: 无需操作 — 后台运行中，随时可按 ${backHint} 关闭窗口，不会中断任务`, w, 2));
+    out.push(...wrapPlainText(`是否需要你: 无需操作 — 后台运行中，随时可${close} 关闭窗口，不会中断任务`, w, 2));
   } else {
     out.push(...wrapPlainText(`是否需要你: ${desc.nextAction}`, w, 2));
   }
@@ -535,15 +500,7 @@ export function buildTaskPreviewLines(
   if (artifacts.length > 0) out.push(...wrapPlainText(`已产出文件: ${artifacts.slice(-4).join(", ")}`, w, 2));
 
   out.push("", ...wrapPlainText(`下一步: ${desc.nextAction}`, w, 2));
-  out.push(
-    ...wrapPlainText(
-      opts?.inDetail
-        ? `可用操作: 2 看对话记录 · 3 看技术与轨迹 · Ctrl+X 安全中止 · ${backHint} 返回 · ? 帮助`
-        : `可用操作: ${openHint} 看完整详情 · d 看技术与轨迹 · ${backHint} 关闭(不中断任务) · ? 帮助`,
-      w,
-      2,
-    ),
-  );
+  out.push(...wrapPlainText(previewActions(actions), w, 2));
   return out;
 }
 

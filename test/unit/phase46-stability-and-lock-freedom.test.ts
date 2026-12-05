@@ -130,7 +130,7 @@ describe("Phase 46 — Batch 1 Stability, Supervisor Evidence Guardrail, SQLite 
         },
         getPulse: () => {
           streamCount += 20;
-          return { calls: 1, streamEvents: streamCount, summary: "read", activeTool: { name: "bash", elapsedSec: 2 } };
+          return { calls: 1, streamEvents: streamCount, summary: "read", activeTool: { toolCallId: "run", name: "bash", startedMs: 10, elapsedSec: 2, lastActivitySecAgo: 1, summary: "bash" } };
         },
         onAbort: () => { onAbortCalled = true; },
         run: async () => {

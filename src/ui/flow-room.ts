@@ -1,20 +1,22 @@
+import { resolveActions } from "./overlay-actions.ts";
+import { cancelHint, flowFooter } from "./overlay-hints.ts";
+import { normalizeFlowSearch } from "../core/flow-search.ts";
+import { buildTaskTreeFromCache, computeBucketsSig, taskEntry, type CachedTargetSnapshots } from "./flow-room-search.ts";
 import { FlowRoomManager, type FlowRoomSnapshot, type FlowRoomStatus, type FlowRoomUiAdapter } from "../flow/state.ts";
 import {
   buildEntryStageDetailLines, buildFlowHelpLines, buildTechnicalDetailsLines, createFlowRoomUiAdapter,
   flowStatusIcon, registerRoomMessageRenderer, renderChatBubbleLines, renderMultiProjectWidgetLines,
-  renderRoomCardLines, shortProjectLabel, snapshotPendingItems, targetSnap, type FlowMonitorTarget,
+  renderRoomCardLines, shortProjectLabel, targetSnap, type FlowMonitorTarget,
 } from "./flow-cards.ts";
 import {
-  computeProjectLabels, formatFlowFooterHint, parseFlowOverlayInput, resolveInitialEntryCursor,
+  computeProjectLabels, parseFlowOverlayInput, resolveInitialEntryCursor,
   type MonitorInputEvent,
 } from "./flow-formatters.ts";
 import {
-  buildTaskPreviewLines, compactTaskStatus, extractSpecialistEntries, isCoordinatorOnlyWaiting,
-  renderTaskRowLine, taskPriorityRank, type FlowDetailTab, type FlowTaskEntry,
+  buildTaskPreviewLines, compactTaskStatus, extractSpecialistEntries,
+  renderTaskRowLine, type FlowDetailTab, type FlowTaskEntry,
 } from "./flow-graph-view.ts";
-import {
-  decodeTerminalInput, deleteLastGrapheme, extractSearchTextChunk, formatHostKeyHint, matchesHostKeybinding,
-} from "./keymap.ts";
+import { deleteLastGrapheme } from "./keymap.ts";
 import { computeScrollWindow, padLeftCell, padRightCell, truncateDisplay, wrapPlainText } from "./kit.ts";
 
 export {
@@ -25,81 +27,6 @@ export {
 };
 export interface FlowRoomOverlayDeps {
   ctx: any; room?: FlowRoomManager; targets?: readonly FlowMonitorTarget[]; getTargets?: () => readonly FlowMonitorTarget[];
-}
-
-interface CachedTargetSnapshots {
-  target: FlowMonitorTarget;
-  targetIdx: number;
-  projectLabel: string;
-  snaps: FlowRoomSnapshot[];
-}
-
-function buildTaskTreeFromCache(
-  cached: readonly CachedTargetSnapshots[],
-  pendingCache: Map<string, string[]>,
-  scope: "current" | "all",
-  query: string,
-): { items: FlowTaskEntry[]; otherCount: number; waitingCount: number; runningCount: number } {
-  const q = query.trim().toLowerCase();
-  const buildFor = (list: readonly CachedTargetSnapshots[]): FlowTaskEntry[] => {
-    const tasks: Array<{ entry: FlowTaskEntry; rank: number; ts: number }> = [];
-    const seen = new Set<string>();
-    for (const bucket of list) {
-      let extraSnaps: FlowRoomSnapshot[] = [];
-      if (q) {
-        const matchesProject = bucket.projectLabel.toLowerCase().includes(q) || bucket.target.cwd.toLowerCase().includes(q);
-        if (!matchesProject && typeof bucket.target.room.searchPersistedSnapshots === "function") {
-          extraSnaps = bucket.target.room.searchPersistedSnapshots(q, 200);
-        } else if (typeof bucket.target.room.listPersistedSnapshots === "function") {
-          extraSnaps = bucket.target.room.listPersistedSnapshots(200);
-        }
-      }
-      const snaps = extraSnaps.length > 0 ? [...bucket.snaps, ...extraSnaps] : bucket.snaps;
-      for (const s of snaps) {
-        if (!s.flowId && s.status === "idle" && s.entries.length === 0 && s.stages.length === 0) continue;
-        const key = `${bucket.target.cwd}::${s.flowId ?? `live-${bucket.targetIdx}`}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        if (!pendingCache.has(key)) pendingCache.set(key, snapshotPendingItems(s));
-        const pending = pendingCache.get(key)!;
-        const entry: FlowTaskEntry = {
-          key, kind: "task", cwd: bucket.target.cwd, projectLabel: bucket.projectLabel,
-          isCurrentProject: bucket.targetIdx === 0, snap: s, targetIdx: bucket.targetIdx,
-        };
-        const children = extractSpecialistEntries(entry);
-        if (q) {
-          const hay = [
-            s.goal, s.flowId ?? "", bucket.projectLabel, bucket.target.cwd, s.status, s.roleChain.join(" "),
-            ...children.map((c) => c.specialistLabel ?? ""),
-          ].join(" ").toLowerCase();
-          if (!hay.includes(q)) continue;
-        }
-        const tsRaw = Date.parse(s.updatedAt ?? s.startedAt ?? "");
-        tasks.push({ entry, rank: taskPriorityRank(s, pending.length), ts: Number.isFinite(tsRaw) ? tsRaw : 0 });
-      }
-    }
-    tasks.sort((a, b) =>
-      a.rank - b.rank
-      || (a.entry.isCurrentProject === b.entry.isCurrentProject ? 0 : (a.entry.isCurrentProject ? -1 : 1))
-      || b.ts - a.ts
-      || a.entry.key.localeCompare(b.entry.key));
-    const flat: FlowTaskEntry[] = [];
-    for (const t of tasks) {
-      flat.push(t.entry);
-      for (const ch of extractSpecialistEntries(t.entry)) flat.push(ch);
-    }
-    return flat;
-  };
-
-  const active = scope === "current" ? cached.slice(0, 1) : cached;
-  const items = buildFor(active);
-  const taskOnly = items.filter((it) => it.kind === "task");
-  const waitingCount = taskOnly.filter((it) => it.snap?.status === "waiting_input" && !isCoordinatorOnlyWaiting(it.snap)).length;
-  const runningCount = taskOnly.filter((it) => it.snap?.status === "running").length;
-  const otherCount = scope === "current" && cached.length > 1
-    ? buildFor(cached.slice(1)).filter((it) => it.kind === "task").length
-    : 0;
-  return { items, otherCount, waitingCount, runningCount };
 }
 
 export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<void> {
@@ -123,7 +50,6 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
 
     let cachedTargets: readonly FlowMonitorTarget[] = [];
     let cachedBuckets: CachedTargetSnapshots[] = [];
-    const pendingCache = new Map<string, string[]>();
     let cacheDirty = true;
     let cacheVersion = 0;
     let cachedTreeKey = "";
@@ -132,14 +58,6 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
     let disposed = false;
     const unsubs = new Map<FlowRoomManager, () => void>();
     const rr = () => tui?.requestRender?.();
-
-    const computeBucketsSig = (buckets: readonly CachedTargetSnapshots[]): string =>
-      buckets.map((b) => `${b.target.cwd}:${b.snaps.map((s) => [
-        s.flowId ?? "", s.status, s.updatedAt ?? "", s.goal, s.reason ?? "", s.entries.length,
-        s.stages.map((st) => `${st.stageId}:${st.status}:${st.envelope?.questionsForUser?.length ?? 0}`).join(","),
-        s.graphSnapshot?.nodes.map((n) => `${n.nodeId}:${n.status}:${n.escalationTarget ?? ""}`).join(",") ?? "",
-        s.remoteOwnerPid ?? "",
-      ].join("|")).join(";")}`).join("##");
 
     const syncSubs = (targets: readonly FlowMonitorTarget[]) => {
       for (const t of targets) {
@@ -152,7 +70,6 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       if (!force && !cacheDirty) return;
       cachedTargets = resolveTargets();
       syncSubs(cachedTargets);
-      pendingCache.clear();
       const labels = computeProjectLabels(cachedTargets.map((t) => t.cwd));
       cachedBuckets = cachedTargets.map((t, targetIdx) => ({
         target: t, targetIdx, projectLabel: labels[targetIdx] ?? shortProjectLabel(t.cwd),
@@ -189,23 +106,26 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       return entryCursor;
     };
 
+    let evictedRead: { buckets: CachedTargetSnapshots[]; key: string } | undefined;
     const resolvePinnedEvictedEntry = (): FlowTaskEntry | undefined => {
       if (!pinnedDetail) return undefined;
+      if (evictedRead?.buckets === cachedBuckets && evictedRead.key === pinnedDetail.key) return pinnedDetail.entry;
+      evictedRead = { buckets: cachedBuckets, key: pinnedDetail.key };
       const bucket = cachedBuckets.find((b) => b.target.cwd === pinnedDetail!.cwd);
       const freshSnap = pinnedDetail.flowId ? bucket?.target.room.getPersistedSnapshotById?.(pinnedDetail.flowId) : null;
       const snap = freshSnap ?? pinnedDetail.entry.snap;
       if (!snap) return pinnedDetail.entry;
-      const baseParent: FlowTaskEntry = {
-        key: pinnedDetail.parentTaskKey, kind: "task", cwd: pinnedDetail.cwd,
+      const baseParent = taskEntry({
+        key: pinnedDetail.parentTaskKey, cwd: pinnedDetail.cwd,
         projectLabel: bucket?.projectLabel ?? pinnedDetail.entry.projectLabel,
         isCurrentProject: bucket ? bucket.targetIdx === 0 : pinnedDetail.entry.isCurrentProject,
-        snap, ...(bucket ? { targetIdx: bucket.targetIdx } : {}),
-      };
+        ...(bucket ? { targetIdx: bucket.targetIdx } : {}),
+      }, snap);
       if (pinnedDetail.entry.kind === "specialist") {
         const kids = extractSpecialistEntries(baseParent);
         const match = (pinnedDetail.stageId ? kids.find((k) => k.stage?.stageId === pinnedDetail!.stageId) : undefined)
           ?? (pinnedDetail.nodeId ? [...kids].reverse().find((k) => k.node?.nodeId === pinnedDetail!.nodeId || k.stage?.nodeId === pinnedDetail!.nodeId) : undefined);
-        pinnedDetail.entry = match ?? { ...pinnedDetail.entry, snap, projectLabel: baseParent.projectLabel };
+        pinnedDetail.entry = match ?? { ...pinnedDetail.entry, snap, pendingItems: baseParent.pendingItems, projectLabel: baseParent.projectLabel };
       } else {
         pinnedDetail.entry = baseParent;
       }
@@ -214,9 +134,9 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
 
     const resolveSelection = () => {
       ensureCache(false);
-      const treeKey = `${cacheVersion}\0${scope}\0${searchQuery.trim().toLowerCase()}`;
+      const treeKey = `${cacheVersion}\0${scope}\0${normalizeFlowSearch(searchQuery)}`;
       if (!cachedTree || cachedTreeKey !== treeKey) {
-        cachedTree = buildTaskTreeFromCache(cachedBuckets, pendingCache, scope, searchQuery);
+        cachedTree = buildTaskTreeFromCache(cachedBuckets, scope, searchQuery);
         cachedTreeKey = treeKey;
       }
       const tree = cachedTree;
@@ -266,50 +186,37 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       return { ...tree, idx, selected: tree.items[idx] };
     };
 
-    const isDirectQuitKey = (data: string): boolean => {
-      const d = decodeTerminalInput(data);
-      return Boolean(d && d.kind === "key" && !d.ctrl && !d.alt && !d.super && d.key.toLowerCase() === "q");
-    };
+    const actionsNow = () => resolveActions(showHelp ? "help" : searchMode ? "search" : pendingCancel ? "cancel_confirm" : mode, kb);
 
     return {
       get focused() { return focused; }, set focused(v: boolean) { focused = v; },
       capturesInput() { return true; }, invalidate() {}, dispose() { cleanup(); },
       handleInput(data: string) {
+        const actions = actionsNow(), { action: key, text } = actions.read(data);
         if (searchMode) {
-          const decoded = decodeTerminalInput(data);
-          if (decoded?.kind === "key") {
-            if ((decoded.key === "escape" && decoded.modifiers === 0) || matchesHostKeybinding(kb, decoded, "tui.select.cancel")) {
-              searchMode = false; searchQuery = ""; return rr();
-            }
-            if ((decoded.key === "enter" && decoded.modifiers === 0) || matchesHostKeybinding(kb, decoded, "tui.select.confirm")) {
-              searchMode = false; return rr();
-            }
-            if (decoded.key === "backspace") { searchQuery = deleteLastGrapheme(searchQuery); return rr(); }
-            if (decoded.key === "delete") return;
-          }
-          const chunk = extractSearchTextChunk(data);
-          if (chunk) { searchQuery += chunk; rr(); }
+          if (key === "escape") { searchMode = false; searchQuery = ""; return rr(); }
+          if (key === "enter") { searchMode = false; return rr(); }
+          if (key === "erase") { searchQuery = deleteLastGrapheme(searchQuery); return rr(); }
+          if (text) { searchQuery += text; rr(); }
           return;
         }
-
-        const ev = parseFlowOverlayInput(data, kb);
-        if (!ev) return;
+        if (!key) return;
+        if (key === "quit") { cleanup(); return done(undefined); }
 
         if (showHelp) {
-          if (ev.kind === "help" || ev.kind === "escape") {
-            if (isDirectQuitKey(data)) { cleanup(); return done(undefined); }
+          if (key === "escape") {
             showHelp = false; helpScroll = 0; return rr();
           }
-          if (ev.kind === "up" || ev.kind === "down") { helpScroll = Math.max(0, helpScroll + (ev.kind === "up" ? -1 : 1)); return rr(); }
-          if (ev.kind === "scroll_up" || ev.kind === "scroll_down") { helpScroll = Math.max(0, helpScroll + (ev.kind === "scroll_up" ? -4 : 4)); return rr(); }
+          if (key === "up" || key === "down") { helpScroll = Math.max(0, helpScroll + (key === "up" ? -1 : 1)); return rr(); }
+          if (key === "scroll_up" || key === "scroll_down") { helpScroll = Math.max(0, helpScroll + (key === "scroll_up" ? -4 : 4)); return rr(); }
           return;
         }
 
         if (mode === "detail" && pendingCancel) {
-          if (ev.kind === "confirm_no" || ev.kind === "escape" || ev.kind === "enter") {
+          if (key === "confirm_no") {
             pendingCancel = null; statusNote = "已取消中止操作"; return rr();
           }
-          if (ev.kind === "confirm_yes") {
+          if (key === "confirm_yes") {
             const bound = pendingCancel; pendingCancel = null;
             ensureCache(true);
             const tgt = cachedTargets.find((t) => t.cwd === bound.cwd);
@@ -336,29 +243,29 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
           return;
         }
 
-        if (ev.kind === "help") { showHelp = true; helpScroll = 0; return rr(); }
+        if (key === "help") { showHelp = true; helpScroll = 0; return rr(); }
 
         const { items, idx, selected } = resolveSelection();
         if (mode === "list") {
-          if (ev.kind === "escape") {
-            if (searchQuery && !isDirectQuitKey(data)) { searchQuery = ""; return rr(); }
+          if (key === "escape") {
+            if (searchQuery) { searchQuery = ""; return rr(); }
             cleanup(); return done(undefined);
           }
-          if (ev.kind === "search") { searchMode = true; statusNote = ""; return rr(); }
-          if (ev.kind === "next_project" || ev.kind === "prev_project") {
+          if (key === "search") { searchMode = true; statusNote = ""; return rr(); }
+          if (key === "next_project" || key === "prev_project") {
             scope = scope === "current" ? "all" : "current"; cacheDirty = true; statusNote = ""; return rr();
           }
-          if (ev.kind === "up" || ev.kind === "down") {
+          if (key === "up" || key === "down") {
             if (items.length > 0) {
-              const nextIdx = ev.kind === "up" ? Math.max(0, idx - 1) : Math.min(items.length - 1, idx + 1);
+              const nextIdx = key === "up" ? Math.max(0, idx - 1) : Math.min(items.length - 1, idx + 1);
               selectedKey = items[nextIdx]?.key ?? selectedKey;
               statusNote = "";
             }
             return rr();
           }
-          if (ev.kind === "enter" || ev.kind === "tab_1" || ev.kind === "tab_2" || ev.kind === "tab_3") {
+          if (key === "enter" || key === "tab_1" || key === "tab_2" || key === "tab_3") {
             if (!selected || !selected.snap) {
-              if (ev.kind === "enter") {
+              if (key === "enter") {
                 cleanup();
                 deps.ctx?.ui?.notify?.("已返回聊天框 — 直接输入你的目标即可（未开启总秘书可先发送 /coord）", "info");
                 return done(undefined);
@@ -366,7 +273,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
               return;
             }
             mode = "detail";
-            detailTab = ev.kind === "tab_3" ? "trail" : ev.kind === "tab_2" ? "timeline" : "overview";
+            detailTab = key === "tab_3" ? "trail" : key === "tab_2" ? "timeline" : "overview";
             detailScroll = 0; pendingCancel = null; statusNote = "";
             timelineCursorPinnedByUser = false;
             pinnedDetail = {
@@ -378,29 +285,28 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             selectedEntryId = selected.snap.entries[entryCursor]?.id ?? null;
             return rr();
           }
-          if (ev.kind === "cancel_flow") {
-            const enterHint = formatHostKeyHint(kb, "tui.select.confirm", "Enter") || "1";
+          if (key === "cancel_flow") {
+            const enterHint = actions.hint("enter");
             statusNote = `安全保护: 请先按 ${enterHint} 进入任务详情后再中止`;
             rr();
           }
           return;
         }
 
-        if (ev.kind === "escape") {
-          if (isDirectQuitKey(data)) { cleanup(); return done(undefined); }
+        if (key === "escape") {
           mode = "list"; detailScroll = 0; pendingCancel = null; pinnedDetail = null; selectedEntryId = null; timelineCursorPinnedByUser = false; statusNote = ""; return rr();
         }
         const tabOrder: FlowDetailTab[] = ["overview", "timeline", "trail"];
-        if (ev.kind === "tab_1" || ev.kind === "tab_2" || ev.kind === "tab_3") {
-          detailTab = tabOrder[ev.kind === "tab_1" ? 0 : ev.kind === "tab_2" ? 1 : 2]!;
+        if (key === "tab_1" || key === "tab_2" || key === "tab_3") {
+          detailTab = tabOrder[key === "tab_1" ? 0 : key === "tab_2" ? 1 : 2]!;
           if (detailTab === "timeline" && !timelineCursorPinnedByUser && selected) {
             entryCursor = resolveInitialEntryCursor(selected);
             selectedEntryId = selected.snap?.entries[entryCursor]?.id ?? null;
           }
           detailScroll = 0; return rr();
         }
-        if (ev.kind === "next_project" || ev.kind === "prev_project") {
-          detailTab = tabOrder[(tabOrder.indexOf(detailTab) + (ev.kind === "next_project" ? 1 : 2)) % 3]!;
+        if (key === "next_project" || key === "prev_project") {
+          detailTab = tabOrder[(tabOrder.indexOf(detailTab) + (key === "next_project" ? 1 : 2)) % 3]!;
           if (detailTab === "timeline" && !timelineCursorPinnedByUser && selected) {
             entryCursor = resolveInitialEntryCursor(selected);
             selectedEntryId = selected.snap?.entries[entryCursor]?.id ?? null;
@@ -408,22 +314,23 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
           detailScroll = 0; return rr();
         }
         const snap = selected?.snap;
-        if (ev.kind === "up" || ev.kind === "down") {
+        if (key === "up" || key === "down") {
           if (detailTab === "timeline" && snap) {
+            if (selected?.kind === "specialist" && resolveInitialEntryCursor(selected) < 0) return rr();
             const cur = syncEntryCursor(snap.entries);
-            entryCursor = ev.kind === "up" ? Math.max(0, cur - 1) : Math.min(Math.max(0, snap.entries.length - 1), cur + 1);
+            entryCursor = key === "up" ? Math.max(0, cur - 1) : Math.min(Math.max(0, snap.entries.length - 1), cur + 1);
             selectedEntryId = snap.entries[entryCursor]?.id ?? null;
             timelineCursorPinnedByUser = true;
             detailScroll = 0;
           } else {
-            detailScroll = Math.max(0, detailScroll + (ev.kind === "up" ? -1 : 1));
+            detailScroll = Math.max(0, detailScroll + (key === "up" ? -1 : 1));
           }
           return rr();
         }
-        if (ev.kind === "scroll_up" || ev.kind === "scroll_down") {
-          detailScroll = Math.max(0, detailScroll + (ev.kind === "scroll_up" ? -4 : 4)); return rr();
+        if (key === "scroll_up" || key === "scroll_down") {
+          detailScroll = Math.max(0, detailScroll + (key === "scroll_up" ? -4 : 4)); return rr();
         }
-        if (ev.kind === "cancel_flow" && snap && selected) {
+        if (key === "cancel_flow" && snap && selected) {
           if (snap.remoteOwnerPid) statusNote = `⚠ 由另一窗口 (pid=${snap.remoteOwnerPid}) 持有，无法从本窗口直接取消`;
           else if (!snap.flowId || !["running", "waiting_input", "interrupted"].includes(snap.status)) {
             statusNote = `任务已处于 ${snap.status}，无需中止`;
@@ -444,18 +351,21 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         if (mode === "detail" && !pendingCancel && (!selected || !selected.snap)) mode = "list";
 
         const multiProject = cachedTargets.length > 1;
-        const confirmKey = formatHostKeyHint(kb, "tui.select.confirm", "Enter");
-        const cancelKey = formatHostKeyHint(kb, "tui.select.cancel", "Esc");
-        const tabKey = formatHostKeyHint(kb, "tui.input.tab", "Tab");
-        const closeHint = cancelKey || "q";
-        const backBadge = cancelKey ? `← 返回(${cancelKey})` : "← 关闭(q)";
+        const actions = actionsNow();
+        const footer = (text: string) => fg("border", `╰─ ${padLeftCell(text, inner - 2)} ─╯`);
+        const finish = (out: string[]) => {
+          if (statusNote) out.push(boxRow(fg("accent", padLeftCell(statusNote, inner))));
+          return [...out, footer(flowFooter(actions, inner, !!searchQuery))];
+        };
+        const cancelKey = actions.hint("escape"), tabKey = actions.hint("next_project");
+        const closeHint = searchQuery ? actions.hint("quit") : cancelKey;
+        const backBadge = `← 返回(${cancelKey}) · 关闭(${actions.hint("quit")})`;
         if (showHelp) {
           const helpLines = buildFlowHelpLines(mode, inner, kb);
           helpScroll = Math.min(helpScroll, Math.max(0, helpLines.length - bodyRows));
-          const out = [fg("border", `╭─ ${padLeftCell("? /flow 监控窗快捷键与边界说明", inner - 2)} ─╮`)];
+          const out = [fg("border", `╭─ ${padLeftCell("/flow 监控窗快捷键与边界说明", inner - 2)} ─╮`)];
           for (let r = 0; r < bodyRows; r++) out.push(boxRow(padLeftCell(helpLines[helpScroll + r] ?? "", inner)));
-          const helpBack = cancelKey ? `? / ${cancelKey} 返回` : "? 返回";
-          return [...out, fg("border", `╰─ ${padLeftCell(`↑↓ 滚动 · ${helpBack} · q 关闭监控窗（不会中断后台任务）`, inner - 2)} ─╯`)];
+          return [...out, footer(flowFooter(actions, inner))];
         }
 
         if (mode === "list") {
@@ -471,55 +381,57 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
           const leftLines: string[] = [];
           if (items.length === 0) {
             const emptyMsg = searchQuery
-              ? (cancelKey ? `  无匹配任务（按 ${cancelKey} 清除搜索）` : "  无匹配任务（按 / 重新搜索）")
+              ? `  无匹配任务（按 ${cancelKey} 清除搜索）`
               : "  当前项目暂无协作任务";
             leftLines.push(fg("muted", padLeftCell(emptyMsg, leftW)));
-            if (!searchQuery) {
+            if (!searchQuery && !searchMode) {
               leftLines.push(fg("muted", padLeftCell(`  按 ${closeHint} 回主聊天框输入目标即可开始`, leftW)));
-              if (otherCount > 0) leftLines.push(fg("accent", padLeftCell(`  按 ${tabKey || "[/]"} 查看所有项目 (${otherCount} 个任务)`, leftW)));
+              if (otherCount > 0) leftLines.push(fg("accent", padLeftCell(`  按 ${tabKey} 查看所有项目 (${otherCount} 个任务)`, leftW)));
             }
           } else {
             const win = computeScrollWindow(items.length, idx, bodyRows);
             for (let i = win.start; i < win.end && leftLines.length < bodyRows; i++) {
               const it = items[i]!;
-              const pendCnt = it.kind === "task" ? (pendingCache.get(it.key)?.length ?? 0) : 0;
-              leftLines.push(renderTaskRowLine(it, i === idx, scope === "all", leftW, pendCnt, fg));
+              leftLines.push(renderTaskRowLine(it, i === idx, scope === "all", leftW, fg));
             }
           }
-          const selPending = selected ? (pendingCache.get(selected.parentTaskKey ?? selected.key) ?? []) : [];
-          const rightLines = wide ? buildTaskPreviewLines(selected, rightW, selPending, { inDetail: false, multiProject, confirmKey, cancelKey, tabKey }) : [];
+          const rightLines = wide ? buildTaskPreviewLines(selected, rightW, { inDetail: false, multiProject, actions }) : [];
           for (let r = 0; r < bodyRows; r++) {
             out.push(wide
               ? `${fg("border", "│")} ${leftLines[r] ?? " ".repeat(leftW)} ${fg("border", "│")} ${padLeftCell(rightLines[r] ?? "", rightW)} ${fg("border", "│")}`
               : boxRow(leftLines[r] ?? " ".repeat(leftW)));
           }
-          const defaultFoot = formatFlowFooterHint("list", inner, kb);
-          const foot = `${statusNote ? `${statusNote} · ` : ""}${defaultFoot}`;
-          return [...out, fg("border", `╰─ ${padLeftCell(foot, inner - 2)} ─╯`)];
+          return finish(out);
         }
 
         if (pendingCancel) {
-          const title = `${backBadge} · [${shortProjectLabel(pendingCancel.cwd)}] ${pendingCancel.goal || pendingCancel.flowId}`;
-          const abortCancelKeys = [confirmKey, "n", cancelKey].filter(Boolean).join(" / ");
+          const title = `[${shortProjectLabel(pendingCancel.cwd)}] ${pendingCancel.goal || pendingCancel.flowId}`;
           const out = [fg("border", `╭─ ${padLeftCell(title, inner - 2)} ─╮`), fg("border", `├─${"─".repeat(inner)}─┤`)];
+          const [yes, no] = cancelHint(actions);
+          const together = yes + " · " + no;
+          const split = Bun.stringWidth(together) > inner - 2;
           const cf = [
             fg("warning", padLeftCell("⚠ 确认安全中止以下后台任务？", inner)),
             padLeftCell(`  项目: ${shortProjectLabel(pendingCancel.cwd)} (${pendingCancel.cwd})`, inner),
             ...wrapPlainText(`  目标: ${pendingCancel.goal || "(未命名任务)"}`, inner, 3).map((l) => padLeftCell(l, inner)),
             ...wrapPlainText("  效果: 立即停止后台专员，不会删除主工作区已有文件", inner, 2).map((l) => padLeftCell(l, inner)),
-            "",
-            fg("accent", padLeftCell(`  默认放弃中止：按 y 确认中止 · 按 ${abortCancelKeys} 放弃`, inner)),
+            " ".repeat(inner),
+            fg("accent", padLeftCell("  默认放弃中止", inner)),
+            ...(split ? [padLeftCell(yes, inner)] : []),
           ];
           for (let r = 0; r < bodyRows; r++) out.push(boxRow(cf[r] ?? " ".repeat(inner)));
-          return [...out, fg("border", `╰─ ${padLeftCell(`按 y 确认中止 · 按 ${abortCancelKeys} 放弃（默认不中止）`, inner - 2)} ─╯`)];
+          return [...out, footer(split ? no : together)];
         }
 
         const item = selected!, snap = item.snap!;
-        const pending = pendingCache.get(item.parentTaskKey ?? item.key) ?? snapshotPendingItems(snap);
-        const st = compactTaskStatus(snap, pending.length);
+        const st = compactTaskStatus(snap, item.pendingItems.length);
         const headName = item.kind === "specialist" ? `${item.specialistLabel ?? "专员"} · ${snap.goal || "任务详情"}` : (snap.goal || "任务详情");
         const out = [fg("border", `╭─ ${padLeftCell(`${backBadge} · [${item.projectLabel}] ${headName}`, inner - 2)} ─╮`)];
-        const tabs = ([["overview", "1 摘要"], ["timeline", `2 对话记录(${snap.entries.length})`], ["trail", "3 技术/轨迹"]] as const)
+        const tabs = ([
+          ["overview", `${actions.hint("tab_1")} 摘要`],
+          ["timeline", `${actions.hint("tab_2")} 对话记录(${snap.entries.length})`],
+          ["trail", `${actions.hint("tab_3")} 技术/轨迹`],
+        ] as const)
           .map(([k, lbl]) => (detailTab === k ? fg("accent", `[${lbl}]`) : fg("muted", ` ${lbl} `)))
           .join(" ");
         out.push(boxRow(padLeftCell(`${tabs}  ${fg(st.color, st.text)}`, inner)));
@@ -533,16 +445,21 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             syncEntryCursor(snap.entries);
           }
           const leftW = wide ? Math.max(24, Math.floor(inner * 0.48)) : inner, rightW = wide ? inner - leftW - 3 : 0;
+          const empty = item.kind === "specialist" && entryCursor < 0;
+          const queued = item.node?.status === "pending" || item.node?.status === "ready";
+          const emptyLabel = `${item.specialistLabel ?? "专员"} ${queued ? "尚在排队，" : ""}暂无本人操作记录`;
+          const inspect = (width: number) => empty ? wrapPlainText(emptyLabel, width, 3)
+            : buildEntryStageDetailLines(snap, snap.entries[entryCursor], width);
           const flatLeft: string[] = [];
           let selEnd = 0;
-          snap.entries.forEach((e, i) => {
+          if (!empty) snap.entries.forEach((e, i) => {
             for (const l of renderChatBubbleLines(e, leftW, { selected: i === entryCursor, maxBodyLines: 3, theme })) flatLeft.push(l);
             if (i === entryCursor) selEnd = flatLeft.length;
           });
           if (wide) {
             const start = Math.max(0, Math.min(Math.max(0, flatLeft.length - bodyRows), selEnd - bodyRows + 2));
             const visL = flatLeft.length ? flatLeft.slice(start, start + bodyRows) : [fg("muted", padLeftCell("  (暂无对话记录)", leftW))];
-            const ins = buildEntryStageDetailLines(snap, snap.entries[entryCursor], rightW);
+            const ins = inspect(rightW);
             detailScroll = Math.min(detailScroll, Math.max(0, ins.length - bodyRows));
             for (let r = 0; r < bodyRows; r++) {
               out.push(`${fg("border", "│")} ${visL[r] ?? " ".repeat(leftW)} ${fg("border", "│")} ${padLeftCell(ins[detailScroll + r] ?? "", rightW)} ${fg("border", "│")}`);
@@ -551,7 +468,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             const topRows = 8, botRows = bodyRows - topRows - 1;
             const start = Math.max(0, Math.min(Math.max(0, flatLeft.length - topRows), selEnd - topRows + 2));
             const visL = flatLeft.length ? flatLeft.slice(start, start + topRows) : [fg("muted", padLeftCell("  (暂无对话记录)", inner))];
-            const ins = buildEntryStageDetailLines(snap, snap.entries[entryCursor], inner);
+            const ins = inspect(inner);
             detailScroll = Math.min(detailScroll, Math.max(0, ins.length - botRows));
             for (let r = 0; r < topRows; r++) out.push(boxRow(visL[r] ?? " ".repeat(inner)));
             out.push(fg("border", `├─${"─".repeat(inner)}─┤`));
@@ -560,14 +477,12 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         } else {
           const allLines = detailTab === "trail"
             ? buildTechnicalDetailsLines(item, inner, theme)
-            : buildTaskPreviewLines(item, inner, pending, { inDetail: true, multiProject, confirmKey, cancelKey, tabKey });
+            : buildTaskPreviewLines(item, inner, { inDetail: true, multiProject, actions });
           detailScroll = Math.min(detailScroll, Math.max(0, allLines.length - bodyRows));
           for (let r = 0; r < bodyRows; r++) out.push(boxRow(padLeftCell(allLines[detailScroll + r] ?? "", inner)));
         }
 
-        const defaultFoot = formatFlowFooterHint("detail", inner, kb);
-        const foot = `${statusNote ? `${statusNote} · ` : ""}${defaultFoot}`;
-        return [...out, fg("border", `╰─ ${padLeftCell(foot, inner - 2)} ─╯`)];
+        return finish(out);
       },
     };
   }, { overlay: true });

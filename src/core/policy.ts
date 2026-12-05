@@ -1,3 +1,4 @@
+import { ToolActivity } from "./tool-activity.ts";
 import { WorkspaceSnapshotCursor } from "./snapshot-cursor.ts";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
@@ -376,7 +377,8 @@ function extractToolOutcomeMeta(
       if (jc !== undefined) exitCode = jc; else if (p.status === "running" || p.job?.status === "running") exitCode = null;
     } catch {}
   }
-  if (exitCode === undefined && rawText) { const m = /(?:Exit code:|exited with code)\s*(-?\d+)/i.exec(rawText); if (m) exitCode = Number.parseInt(m[1]!, 10); }
+  // A read/search result may quote another command's exit message.
+  if (isExec && exitCode === undefined && rawText) { const m = /(?:Exit code:|exited with code)\s*(-?\d+)/i.exec(rawText); if (m) exitCode = Number.parseInt(m[1]!, 10); }
   if (exitCode === undefined && (isExec || event.result !== undefined || event.output !== undefined)) exitCode = isBackgroundLaunch ? null : (event.isError || isSyntheticNotExecuted ? 1 : 0);
   const executionOutcome: ObservedToolCall["executionOutcome"] = isSyntheticNotExecuted
     ? "not_executed"
@@ -400,21 +402,20 @@ export class TurnTracker {
   onSnapshotRulesChanged?: (after: ReadonlyMap<string, SnapshotEntry>) => void;
   private configBaseline: ReadonlyMap<string, SnapshotEntry> | null = null;
   private lastCwd: string | null = null;
-  private calls: ObservedToolCall[] = [];
+  private readonly calls = new Map<string, ObservedToolCall>();
+  private readonly activity: ToolActivity;
+
   private consultations: ConsultationRecord[] = [];
   private observedMandateRevs = new Map<string, number>();
-  private pendingInputs = new Map<string, unknown>();
-  private preToolShas = new Map<string, Map<string, string>>();
-  private lastStartInput: { toolName: string; input: unknown } | null = null;
-  private inFlightTool: { name: string; startedMs: number; summary?: string } | null = null;
   private turnOpen = false;
   private turnFailed = false;
 
+  constructor(now: () => number = () => Date.now()) { this.activity = new ToolActivity(now); }
+
   resetTurn(cwd?: string): void {
     if (cwd) this.lastCwd = cwd;
-    this.baseline = null; this.cursor = null; this.configBaseline = null; this.calls = []; this.consultations = [];
-    this.observedMandateRevs.clear(); this.pendingInputs.clear(); this.preToolShas.clear();
-    this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
+    this.baseline = null; this.cursor = null; this.configBaseline = null; this.calls.clear(); this.consultations = [];
+    this.observedMandateRevs.clear(); this.activity.reset(); this.turnOpen = false; this.turnFailed = false;
   }
   beginTurn(cwd: string, preserveIfIncomplete = true, opts?: {
     skipWorkspaceSnapshot?: boolean;
@@ -433,34 +434,42 @@ export class TurnTracker {
       this.cursor = new WorkspaceSnapshotCursor(cwd, this.baseline);
       this.configBaseline = opts?.beforeConfigSnapshot ?? snapshotConfigIntegrity(cwd);
     }
-    this.calls = []; this.consultations = []; this.pendingInputs.clear(); this.preToolShas.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = true; this.turnFailed = false;
+    this.calls.clear(); this.consultations = []; this.activity.reset(); this.turnOpen = true; this.turnFailed = false;
   }
   recordObservedMandateRev(mandateId: string, rev: number, overwrite = false): void { if (overwrite || !this.observedMandateRevs.has(mandateId)) this.observedMandateRevs.set(mandateId, rev); }
   getObservedMandateRev(mandateId: string): number | undefined { return this.observedMandateRevs.get(mandateId); }
   recordConsultation(rec: ConsultationRecord): void { this.consultations.push(rec); }
   getConsultations(): ConsultationRecord[] { return [...this.consultations]; }
-  markTurnFailed(): void { this.turnFailed = true; this.inFlightTool = null; }
-  completeTurn(): void { this.turnOpen = false; this.turnFailed = false; this.inFlightTool = null; this.observedMandateRevs.clear(); }
+  markTurnFailed(): void { this.turnFailed = true; this.activity.reset(); }
+  completeTurn(): void { this.turnOpen = false; this.turnFailed = false; this.activity.reset(); this.observedMandateRevs.clear(); }
   checkToolCallAllowed(cwd: string, role: RoleSpec | null, event: { toolName: string; input?: unknown; toolMeta?: HostToolMeta }, rolesMap?: ReadonlyMap<string, RoleSpec>, mode: "foreground" | "stage" = "foreground", stageGuard?: StageGuardContext): { block: boolean; reason?: string } {
     return checkToolCallAllowed(cwd, role, event, rolesMap, mode, stageGuard);
   }
-  recordToolExecutionStart(toolName: string, input?: unknown, toolCallId?: string): void {
-    this.inFlightTool = { name: toolName, startedMs: Date.now(), summary: summarizeToolCall(toolName, input) };
-    this.lastStartInput = { toolName, input };
-    if (!toolCallId) return;
-    this.pendingInputs.set(toolCallId, input);
+  recordToolExecutionStart(toolName: string, input?: unknown, toolCallId?: string): boolean {
+    if (toolCallId && this.calls.has(toolCallId)) return false;
+    const active = this.activity.start(toolCallId, toolName, summarizeToolCall(toolName, input), input);
+    if (!active) return false;
     if (this.lastCwd && (toolName === "read" || toolName === "grep" || toolName === "glob" || toolName === "find")) {
       const shas = new Map<string, string>();
       for (const rel of extractObservedTouchedPaths(this.lastCwd, toolName, input)) { const h = snapshotSinglePathSync(path.resolve(this.lastCwd, rel))?.sha256; if (h) shas.set(rel, h); }
-      if (shas.size > 0) this.preToolShas.set(toolCallId, shas);
+      if (shas.size > 0) active.preShas = shas;
     }
+    return true;
   }
-  recordToolExecutionEnd(cwd: string, event: { toolCallId: string; toolName: string; args?: unknown; input?: unknown; result?: unknown; output?: unknown; details?: unknown; exitCode?: number | null; isError?: boolean; stageId?: string }): ObservedToolCall {
-    this.inFlightTool = null;
-    const effArgs = event.args ?? event.input ?? this.pendingInputs.get(event.toolCallId) ?? (this.lastStartInput?.toolName === event.toolName ? this.lastStartInput.input : undefined);
-    const preShas = this.preToolShas.get(event.toolCallId);
-    this.pendingInputs.delete(event.toolCallId); this.preToolShas.delete(event.toolCallId); this.lastStartInput = null;
-    const accessedAt = new Date().toISOString(), meta = extractToolOutcomeMeta(event.toolName, effArgs, event, accessedAt);
+  recordToolExecutionUpdate(toolCallId: string): boolean { return this.activity.update(toolCallId); }
+  hasObservedCall(toolCallId: string): boolean { return this.calls.has(toolCallId); }
+  recordToolExecutionEnd(cwd: string, event: {
+    toolCallId?: string; toolName: string; args?: unknown; input?: unknown; result?: unknown; output?: unknown;
+    details?: unknown; exitCode?: number | null; isError?: boolean; stageId?: string;
+  }, historical?: { endedMs?: number }): ObservedToolCall {
+    const prior = event.toolCallId && this.calls.get(event.toolCallId);
+    if (prior) return prior;
+    const active = this.activity.take(event.toolCallId, event.toolName);
+    const toolCallId = event.toolCallId || active?.toolCallId || crypto.randomUUID();
+    const effArgs = event.args ?? event.input ?? active?.input;
+    const preShas = active?.preShas;
+    const endedMs = historical?.endedMs ?? this.activity.now();
+    const accessedAt = new Date(endedMs).toISOString(), meta = extractToolOutcomeMeta(event.toolName, effArgs, { ...event, toolCallId }, accessedAt);
     const touchedPaths = extractObservedTouchedPaths(cwd, event.toolName, effArgs);
     const okExec = meta.executionOutcome === "ok";
     const captureTree = (event.toolName === "bash" || event.toolName === "enhance_job") && okExec && !meta.isBackgroundLaunch && (meta.exitCode === undefined || meta.exitCode === 0);
@@ -486,19 +495,20 @@ export class TurnTracker {
       for (const rel of base.keys()) if (!curSnap.has(rel) && isExplicitBashWriteTarget(meta.command, rel)) writtenDigests[rel] = null;
     }
     const call: ObservedToolCall = {
-      toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError ?? false, touchedPaths, timestamp: accessedAt,
+      toolCallId, toolName: event.toolName, isError: event.isError ?? false, touchedPaths, timestamp: accessedAt,
       summary: summarizeToolCall(event.toolName, effArgs), ...meta, ...(event.stageId ? { stageId: event.stageId } : {}),
       ...(curSnap ? { testedTreeFingerprint: computeSnapshotFingerprint(curSnap) } : {}),
       ...(Object.keys(writtenDigests).length > 0 ? { writtenDigests } : {}), ...(Object.keys(readDigests).length > 0 ? { readDigests } : {}),
     };
-    this.calls.push(call);
+    this.calls.set(call.toolCallId, call);
+    this.activity.complete(call, historical ? historical.endedMs : endedMs, Boolean(historical));
     if (auditSnapshot) this.onSnapshotRulesChanged?.(auditSnapshot);
     return call;
   }
-  getActiveTool(): SupervisorActiveTool | null {
-    return this.inFlightTool ? { name: this.inFlightTool.name, elapsedSec: Math.max(0, Math.round((Date.now() - this.inFlightTool.startedMs) / 100) / 10), ...(this.inFlightTool.summary ? { summary: this.inFlightTool.summary } : {}) } : null;
-  }
-  getObservedCalls(): ObservedToolCall[] { return [...this.calls]; }
+  getActiveTool(): SupervisorActiveTool | null { return this.activity.current(); }
+  getToolRevision(): number { return this.activity.revision; }
+  getLastCompletedError() { return this.activity.lastCompletedError; }
+  getObservedCalls(): ObservedToolCall[] { return [...this.calls.values()]; }
   getBaselineSnapshot(cwd?: string): ReadonlyMap<string, SnapshotEntry> | null {
     const target = cwd ?? this.lastCwd;
     if (this.baseline === null && target) {

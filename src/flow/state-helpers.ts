@@ -8,7 +8,7 @@ import type {
 } from "../core/types.ts";
 import { extractAcceptanceFileRefs } from "./handoff-coverage.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
-import { aggregatePendingVerification } from "./verification-ledger.ts";
+import { aggregatePendingVerification, filterActiveRevisionEnvelopes } from "./verification-ledger.ts";
 
 export interface ActiveStageControls {
   steer: (message: string) => Promise<void>;
@@ -38,11 +38,40 @@ export interface FlowObserver {
   onStageEnd?: (stageId: string, info: { status: "ready" | "needs_input" | "rejected" | "blocked" | "violation" | "host_error" | "missing_handoff" | "aborted"; outcome: StageTurnSummaryLike | null; reason?: string; hostError?: string | null }) => void;
 }
 export interface FlowRoomSnapshot {
+  viewRevision?: number;
   flowId: string | null; mandateId?: string; goal: string; cwd?: string; roleChain: string[]; status: FlowRoomStatus; reason?: string;
   currentIndex?: number; repairRound?: number; startedAt: string | null; endedAt: string | null; activeStageId: string | null;
   entries: RoomEntry[]; stages: FlowStageTrace[]; userSteers?: FlowUserSteer[]; graphSnapshot?: FlowGraphSnapshot | null;
   roleSnapshots?: Record<string, RoleSpec>; remoteOwnerPid?: number | null; updatedAt?: string;
   verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[]; reusedHandoffIds?: string[];
+}
+
+export function snapshotPendingItems(
+  snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks" | "reusedHandoffIds" | "graphSnapshot" | "cwd">,
+): string[] {
+  if (snap.status !== "completed" || snap.stages.at(-1)?.envelope?.verdict === "rejected") return [];
+  const envs = snap.stages.map((st) => st.envelope).filter((e): e is NonNullable<typeof e> => Boolean(e));
+  return aggregatePendingVerification(
+    filterActiveRevisionEnvelopes(envs, undefined, snap.reusedHandoffIds?.length ? new Set(snap.reusedHandoffIds) : undefined),
+    { target: snap.graphSnapshot, inheritedChecks: snap.inheritedVerificationChecks, ...(snap.cwd ? { cwd: snap.cwd } : {}) },
+  ).pending;
+}
+
+// Used by both cache layers. Live notifications advance viewRevision even
+// within a millisecond. Imported snapshots may only have the observable fields.
+export function flowSnapshotSignature(s: FlowRoomSnapshot): string {
+  const last = s.entries.at(-1);
+  return JSON.stringify([
+    s.flowId, s.status, s.updatedAt, s.viewRevision, s.goal, s.reason, s.roleChain, s.remoteOwnerPid, s.activeStageId,
+    s.entries.length, last?.id, last?.text.length, last?.text, s.inheritedVerificationChecks, s.reusedHandoffIds,
+    s.stages.map(st => [
+      st.stageId, st.nodeId, st.roleId, st.roleName, st.status, st.modelLabel, st.activeTool,
+      st.calls.length, st.calls.at(-1)?.isError, st.calls.at(-1)?.summary, st.assistantText?.length ?? 0,
+      st.envelope?.id, st.envelope?.mandateRev, st.envelope?.verdict, st.envelope?.questionsForUser, st.envelope?.verificationScope,
+    ]),
+    s.graphSnapshot?.mergedRef, s.graphSnapshot?.mergedCommitSha,
+    s.graphSnapshot?.nodes.map(n => [n.nodeId, n.role, n.status, n.activeStageId, n.escalationTarget]),
+  ]);
 }
 
 export interface FlowRecoverySummary {
@@ -145,7 +174,7 @@ export function snapshotFromCheckpoint(cp: PersistedFlowCheckpoint, fallbackCwd?
       return rIds.length > 0 ? { reusedHandoffIds: rIds } : (Array.isArray(snap.reusedHandoffIds) && snap.reusedHandoffIds.length > 0 ? { reusedHandoffIds: [...snap.reusedHandoffIds] } : {});
     })(),
     ...(cp.status === "running" && cp.ownerPid && cp.ownerPid !== process.pid ? { remoteOwnerPid: cp.ownerPid } : {}),
-    ...(cp.updatedAt ? { updatedAt: cp.updatedAt } : {}),
+    viewRevision: cp.stateVersion, ...(cp.updatedAt ? { updatedAt: cp.updatedAt } : {}),
   };
 }
 
@@ -330,8 +359,7 @@ export function buildPersistedFlowCheckpoint(
     graphSpecJson: string | null; machineStateJson: string | null; leaseMode: FlowLeaseMode; originSessionId?: string | null; updatedAt: string;
   },
 ): PersistedFlowCheckpoint {
-  const hasPendingVerification = snap.status === "completed"
-    && aggregatePendingVerification(snap.stages.map((s) => s.envelope), { inheritedChecks: snap.inheritedVerificationChecks }).pending.length > 0;
+  const hasPendingVerification = snapshotPendingItems(snap).length > 0;
   return {
     flowId: snap.flowId!, mandateId: snap.mandateId!, goal: snap.goal, ...(snap.cwd ? { cwd: snap.cwd } : {}),
     roleChain: snap.roleChain, status: snap.status, currentIndex: snap.currentIndex ?? 0, repairRound: snap.repairRound ?? 0,

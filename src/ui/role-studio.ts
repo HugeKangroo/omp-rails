@@ -1,3 +1,5 @@
+import { resolveActions } from "./overlay-actions.ts";
+import { studioFooter, studioHelp } from "./overlay-hints.ts";
 import path from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { EnhanceSettings, RoleSpec, RoleThinkingLevel } from "../core/types.ts";
@@ -5,7 +7,7 @@ import { splitBraceSafeGlobs } from "../core/fs.ts";
 import { canRoleDispatch, COMPANION_TOOL_NAMES, DEFAULT_READONLY_TOOLS, isInternalRole, isRoleReadOnly, READONLY_SUBAGENTS, resolveRoleActiveTools } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, resolveDefaultRoleId } from "../core/settings.ts";
 import { cloneRoleSpec, deleteCustomRole, hasBuiltinRole, listUserVisibleRoles, parseRoleYaml, resetRoleOverride, ROLE_THINKING_LEVELS, saveRoleSpec, scaffoldRoleFile, serializeRoleYaml } from "../roles/loader.ts";
-import { computeScrollWindow, decodeTerminalInput, padLeftCell as padCell, parseOverlayKey } from "./kit.ts";
+import { computeScrollWindow, padLeftCell as padCell, parseOverlayKey } from "./kit.ts";
 
 export { parseOverlayKey };
 
@@ -111,40 +113,35 @@ async function pickRoleTools(role: RoleSpec, deps: RoleStudioDeps): Promise<stri
         get focused() { return focused; }, set focused(v: boolean) { focused = v; },
         capturesInput() { return true; }, invalidate() {},
         handleInput(data: string) {
-          const decoded = decodeTerminalInput(data);
-          if (!decoded || decoded.kind !== "key") return;
-          const key = parseOverlayKey(data, kb);
+          const key = resolveActions(showHelp ? "help" : "role_tools", kb).match(data);
           if (!key) return;
           if (showHelp) {
-            if (key === "escape" || key === "?" || key === "q" || key === "Q") { showHelp = false; tui?.requestRender?.(); }
+            if (key === "escape" || key === "quit") { showHelp = false; tui?.requestRender?.(); }
             return;
           }
-          if (key === "?") { showHelp = true; tui?.requestRender?.(); return; }
-          if (key === "escape" || key === "q" || key === "Q") return done(null);
-          if (key === "enter") {
-            if (decoded.isRepeat || decoded.modifiers !== 0) return;
+          if (key === "help") { showHelp = true; tui?.requestRender?.(); return; }
+          if (key === "escape" || key === "quit") return done(null);
+          if (key === "save") {
             if (isSameAsInitial()) return done(null);
             return done(draftUnrestricted ? undefined : hostTools.filter((n) => selected.has(n)));
           }
-          if (key === "a" || key === "A") {
-            if (decoded.isRepeat) return;
+          if (key === "all") {
             for (const n of hostTools) selected.add(n);
             draftUnrestricted = true;
             dirty = true;
             tui?.requestRender?.();
             return;
           }
-          if (key === "z" || key === "Z") {
-            if (decoded.isRepeat) return;
+          if (key === "none") {
             selected.clear();
             draftUnrestricted = false;
             dirty = true;
             tui?.requestRender?.();
             return;
           }
-          if (key === "up" || key === "k") { cursor = (cursor - 1 + hostTools.length) % hostTools.length; tui?.requestRender?.(); }
-          else if (key === "down" || key === "j") { cursor = (cursor + 1) % hostTools.length; tui?.requestRender?.(); }
-          else if (key === "space") {
+          if (key === "up") { cursor = (cursor - 1 + hostTools.length) % hostTools.length; tui?.requestRender?.(); }
+          else if (key === "down") { cursor = (cursor + 1) % hostTools.length; tui?.requestRender?.(); }
+          else if (key === "toggle") {
             const name = hostTools[cursor]!;
             if (selected.has(name)) selected.delete(name); else selected.add(name);
             draftUnrestricted = false;
@@ -158,17 +155,9 @@ async function pickRoleTools(role: RoleSpec, deps: RoleStudioDeps): Promise<stri
           const modeHint = draftUnrestricted ? "不限制全部宿主工具" : (initialMode === "capabilities" && isSameAsInitial() ? `能力组(${role.permissions.capabilities?.join(",")})` : `已勾选 ${selected.size}/${hostTools.length}`);
           const lines = [fg("border", `╭─ ${padCell(`工具权限 · ${role.id} [${dirtyTag} · ${modeHint}]`, inner - 2)} ─╮`)];
           if (showHelp) {
-            const help = [
-              "按键说明（均仅操作草稿，无改动按 Enter 不会写盘）：",
-              "  ↑↓ / j k   移动光标",
-              "  Space      勾选 / 取消单个宿主工具（草稿）",
-              "  a          草稿设为不限制（允许全部宿主工具）",
-              "  z          草稿设为全禁（空宿主工具列表）",
-              "  Enter      仅当有改动时保存；未改动直接安全返回",
-              "  Esc / q    放弃全部草稿返回",
-            ];
+            const help = studioHelp("role_tools", inner, kb);
             for (const h of help) lines.push(`${fg("border", "│")} ${padCell(h, inner)} ${fg("border", "│")}`);
-            lines.push(fg("border", `├─${"─".repeat(inner)}─┤`), `${fg("border", "│")} ${fg("dim", padCell("按 ? / Esc 返回勾选列表", inner))} ${fg("border", "│")}`, fg("border", `╰─${"─".repeat(inner)}─╯`));
+            lines.push(fg("border", `╰─${"─".repeat(inner)}─╯`));
             return lines;
           }
           if (win.hasAbove) lines.push(`${fg("border", "│")} ${fg("dim", padCell(`↑ 上方还有 ${win.start} 项`, inner))} ${fg("border", "│")}`);
@@ -178,9 +167,7 @@ async function pickRoleTools(role: RoleSpec, deps: RoleStudioDeps): Promise<stri
             lines.push(`${fg("border", "│")} ${cur ? fg("accent", padCell(row, inner)) : on ? fg("success", padCell(row, inner)) : padCell(row, inner)} ${fg("border", "│")}`);
           }
           if (win.hasBelow) lines.push(`${fg("border", "│")} ${fg("dim", padCell(`↓ 下方还有 ${hostTools.length - win.end} 项`, inner))} ${fg("border", "│")}`);
-          const foot = isSameAsInitial()
-            ? "Space 改草稿 · a 草稿全选 · z 草稿全禁 · Enter/Esc 无改动返回 · ? 帮助"
-            : "Space 改草稿 · a 草稿不限制 · z 草稿全禁 · Enter 保存改动 · Esc 放弃";
+          const foot = studioFooter(resolveActions("role_tools", kb), inner, !isSameAsInitial());
           lines.push(fg("border", `├─${"─".repeat(inner)}─┤`), `${fg("border", "│")} ${fg("dim", padCell(foot, inner))} ${fg("border", "│")}`, fg("border", `╰─${"─".repeat(inner)}─╯`));
           return lines;
         },
@@ -410,7 +397,6 @@ function buildStudioDetailRows(sel: RoleSpec | undefined, builtinDir?: string): 
     { text: `可写路径: ${sel.permissions.writable ? (sel.permissions.writable.join(", ") || "只读 []") : "*"} · 受保护: ${sel.permissions.protected?.join(", ") || "无"}` },
     { text: `角色准则: ${sel.stance.trim().replace(/\s+/g, " ")}` },
     ...sel.method.slice(0, 2).map((m, idx) => ({ text: `${idx + 1}. ${m}` })),
-    { text: `操作: Enter/e 打开配置 · n 新建 · c 拷贝${builtin ? "" : " · d 删除"} · x 退回标准OMP`, style: "accent" },
   ];
 }
 
@@ -435,42 +421,27 @@ export async function openRoleStudioHome(deps: RoleStudioDeps): Promise<void> {
           get focused() { return focused; }, set focused(v: boolean) { focused = v; },
           capturesInput() { return true; }, invalidate() {},
           handleInput(data: string) {
-            const decoded = decodeTerminalInput(data);
-            if (!decoded || decoded.kind !== "key") return;
-            const key = parseOverlayKey(data, kb);
+            const key = resolveActions(showHelp ? "help" : "role_list", kb).match(data);
             if (!key) return;
             if (showHelp) {
-              if (key === "escape" || key === "?" || key === "q" || key === "Q") { showHelp = false; tui?.requestRender?.(); }
+              if (key === "escape" || key === "quit") { showHelp = false; tui?.requestRender?.(); }
               return;
             }
-            if (key === "?") { showHelp = true; tui?.requestRender?.(); return; }
+            if (key === "help") { showHelp = true; tui?.requestRender?.(); return; }
             const cur = roles[cursor]!;
-            if (key === "escape" || key === "q" || key === "Q") return done(undefined);
-            if (key === "up" || key === "k") { cursor = (cursor - 1 + roles.length) % roles.length; tui?.requestRender?.(); return; }
-            if (key === "down" || key === "j") { cursor = (cursor + 1) % roles.length; tui?.requestRender?.(); return; }
-            if (decoded.isRepeat) return;
-            if (key === "n" || key === "N") return done({ act: "new" });
-            if (key === "x" || key === "X") return done({ act: "off" });
-            if (key === "enter") return done({ act: "edit", roleId: cur.id });
-            if (key === "e" || key === "E" || key === "right" || key === "tab") return done({ act: "edit", roleId: cur.id });
-            if (key === "c" || key === "C") return done({ act: "copy", roleId: cur.id });
-            if (key === "d" || key === "D") return done({ act: "delete", roleId: cur.id });
+            if (key === "escape" || key === "quit") return done(undefined);
+            if (key === "up") { cursor = (cursor - 1 + roles.length) % roles.length; tui?.requestRender?.(); return; }
+            if (key === "down") { cursor = (cursor + 1) % roles.length; tui?.requestRender?.(); return; }
+            if (key === "new" || key === "off") return done({ act: key });
+            if (key === "edit" || key === "copy" || key === "delete") return done({ act: key, roleId: cur.id });
           },
           render(width: number): string[] {
             const inner = Math.max(28, width - 4), wide = width >= 84;
             const out = [fg("border", `╭─ ${padCell(`OMP Enhance · 专员工作台 (/role)  [当前会话: ${activeId ?? "标准 OMP"}]`, inner - 2)} ─╮`)];
             if (showHelp) {
-              const help = [
-                "按键说明（Esc / q 仅关闭面板，不会改变当前角色）：",
-                "  ↑↓ / j k       上下选择专员",
-                "  Enter / e / →  打开当前专员配置菜单",
-                "  n / c          新建或拷贝专员",
-                "  d              删除自定义专员（需二次确认；Backspace 不再触发删除）",
-                "  x              退出当前增强角色，回到标准原生 OMP",
-                "  Esc / q / ?    关闭帮助或面板",
-              ];
+              const help = studioHelp("role_list", inner, kb);
               for (const h of help) out.push(`${fg("border", "│")} ${padCell(h, inner)} ${fg("border", "│")}`);
-              out.push(fg("border", `├─${"─".repeat(inner)}─┤`), `${fg("border", "│")} ${fg("dim", padCell("按 ? / Esc 返回专员列表", inner))} ${fg("border", "│")}`, fg("border", `╰─${"─".repeat(inner)}─╯`));
+              out.push(fg("border", `╰─${"─".repeat(inner)}─╯`));
               return out;
             }
             const leftW = wide ? Math.min(34, Math.max(28, Math.floor(inner * 0.38))) : inner, rightW = wide ? Math.max(18, inner - leftW - 3) : 0;
@@ -491,7 +462,7 @@ export async function openRoleStudioHome(deps: RoleStudioDeps): Promise<void> {
             }
             out.push(
               fg("border", `├─${"─".repeat(inner)}─┤`),
-              `${fg("border", "│")} ${fg("dim", padCell("↑↓ 选择 · Enter 打开配置 · n 新建 · c 拷贝 · x 退回标准OMP · Esc/q 关闭面板 · ? 帮助", inner))} ${fg("border", "│")}`,
+              `${fg("border", "│")} ${fg("dim", padCell(studioFooter(resolveActions("role_list", kb), inner), inner))} ${fg("border", "│")}`,
               fg("border", `╰─${"─".repeat(inner)}─╯`),
             );
             return out;

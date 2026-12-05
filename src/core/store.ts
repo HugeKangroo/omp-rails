@@ -1,3 +1,4 @@
+import { searchFlowRows } from "./store-flow-search.ts";
 import { saveHandoffRow } from "./store-handoff.ts";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -54,7 +55,7 @@ export type { PersistedFlowCheckpoint } from "./types.ts";
 
 const nowIso = (): string => new Date().toISOString();
 
-function isSqliteBusyError(err: unknown): boolean {
+export function isSqliteBusyError(err: unknown): boolean {
   const code = String((err as { code?: unknown } | null)?.code ?? "").toUpperCase();
   const msg = String(err instanceof Error ? err.message : err ?? "").toUpperCase();
   return code.includes("SQLITE_BUSY") || code.includes("SQLITE_LOCKED") || msg.includes("SQLITE_BUSY") || msg.includes("DATABASE IS LOCKED");
@@ -136,13 +137,13 @@ export class EnhanceStore {
     throw lastErr;
   }
 
-  private readConn(): Database | null {
+  private readConn(busyTimeoutMs = 5000): Database | null {
     if (this.closed) return null;
     if (this.db || this.roDb) return this.db ?? this.roDb;
     if (!existsSync(this.dbPath)) return null;
     const walPath = `${this.dbPath}-wal`;
     try {
-      if (existsSync(walPath) && statSync(walPath).size > 0 && !existsSync(`${this.dbPath}-shm`)) return this.writeConn(false);
+      if (existsSync(walPath) && statSync(walPath).size > 0 && !existsSync(`${this.dbPath}-shm`)) return this.writeConn(false, busyTimeoutMs);
       const ro = new Database(this.dbPath, { readonly: true });
       ro.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
       const roVer = Number((ro.query("PRAGMA user_version").get() as { user_version?: number } | null)?.user_version ?? 0);
@@ -152,7 +153,7 @@ export class EnhanceStore {
       }
       if (needsSchemaMigration(ro)) {
         try { ro.close(); } catch {}
-        try { return this.writeConn(false); } catch {
+        try { return this.writeConn(false, busyTimeoutMs); } catch {
           const fallback = new Database(this.dbPath, { readonly: true });
           this.roDb = fallback;
           return fallback;
@@ -162,7 +163,7 @@ export class EnhanceStore {
       return ro;
     } catch (err) {
       if (err instanceof SchemaVersionTooNewError) throw err;
-      return this.writeConn(false);
+      return this.writeConn(false, busyTimeoutMs);
     }
   }
 
@@ -373,9 +374,7 @@ export class EnhanceStore {
   }
 
   saveFlowCheckpoint(cp: PersistedFlowCheckpoint, options?: SaveFlowCheckpointOptions): PersistedFlowCheckpoint | null {
-    if (this.closed) return null;
-    const db = this.writeConn(true)!;
-    return db.transaction(() => runSaveFlowCheckpointTx(db, cp, options)).immediate();
+    return this.runImmediateWrite(options?.nonBlocking, null, db => runSaveFlowCheckpointTx(db, cp, options), true);
   }
 
   appendFlowSteer(flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }): FlowUserSteer {
@@ -417,10 +416,8 @@ export class EnhanceStore {
     return db.transaction(() => runCancelCheckpointTx(db, flowId, nowIso(), expectedLeaseToken, guard)).immediate();
   }
 
-  releaseFlowOwnership(flowId?: string | null, ownerPid?: number, expectedLeaseToken?: string | null): void {
-    if (this.closed) return;
-    const db = this.writeConn(false);
-    if (db) db.transaction(() => runReleaseFlowOwnershipTx(db, flowId, ownerPid, expectedLeaseToken)).immediate();
+  releaseFlowOwnership(flowId?: string | null, ownerPid?: number, expectedLeaseToken?: string | null, opts?: { nonBlocking?: boolean }): void {
+    this.runImmediateWrite(opts?.nonBlocking, undefined, db => runReleaseFlowOwnershipTx(db, flowId, ownerPid, expectedLeaseToken));
   }
   findFlowCheckpointByMandate(mandateId: string): PersistedFlowCheckpoint | null {
     const db = this.readConn();
@@ -432,10 +429,20 @@ export class EnhanceStore {
     return db ? db.transaction(() => runUpdateFlowGoalTx(db, flowId, nextGoal, nowIso())).immediate() : null;
   }
   listOpenActionableCheckpoints(): PersistedFlowCheckpoint[] { const db = this.readConn(); return db ? listOpenActionableCheckpointsQuery(db) : []; }
-  recordFlowSettlementOutbox(flowId: string, settlementKey: string, report: string, originSessionId?: string | null, waitingGuard?: WaitingGuardPatch): void {
-    const db = !this.closed ? this.writeConn(false) : null;
-    if (!db) return;
-    db.transaction(() => enqueueSettlementOutboxTx(db, { flowId, status: "completed", settlementKey, reportText: report, ...(originSessionId ? { recipientSessionIds: [originSessionId] } : {}), ...(waitingGuard ? { waitingGuard } : {}), ts: nowIso() })).immediate();
+  recordFlowSettlementOutbox(
+    flowId: string, settlementKey: string, report: string, originSessionId?: string | null, waitingGuard?: WaitingGuardPatch,
+    opts?: { nonBlocking?: boolean; expectedStateVersion?: number },
+  ): void {
+    this.runImmediateWrite(opts?.nonBlocking, undefined, db => {
+      if (opts?.expectedStateVersion !== undefined) {
+        const row = db.query("SELECT state_version FROM flow_runs WHERE flow_id = ?").get(flowId) as { state_version: number } | null;
+        if (row?.state_version !== opts.expectedStateVersion) return;
+      }
+      enqueueSettlementOutboxTx(db, {
+        flowId, status: "completed", settlementKey, reportText: report, ts: nowIso(),
+        ...(originSessionId ? { recipientSessionIds: [originSessionId] } : {}), ...(waitingGuard ? { waitingGuard } : {}),
+      });
+    });
   }
   markFlowSettlementDelivered(flowId: string, settlementKey: string, recipientSessionId?: string | null, waitingGuard?: WaitingGuardPatch): void {
     const db = !this.closed ? this.writeConn(false) : null;
@@ -448,7 +455,7 @@ export class EnhanceStore {
     opts?: { nonBlocking?: boolean },
   ): OutboxRecord[] {
     if (this.closed) return [];
-    const ro = this.readConn();
+    const ro = this.readConn(opts?.nonBlocking ? 0 : 5000);
     if (!ro) return [];
     if (hasTable(ro, "flow_settlement_outbox")) {
       if (listUndeliveredOutboxQuery(ro, sessionId).length === 0) return [];
@@ -460,32 +467,23 @@ export class EnhanceStore {
     } else {
       return [];
     }
-    const db = this.writeConn(false, opts?.nonBlocking ? 25 : 5000);
-    if (!db) return [];
     const tok = startToken !== undefined ? startToken : captureProcessStartToken(process.pid);
-    if (opts?.nonBlocking) {
-      db.exec("PRAGMA busy_timeout = 25");
-      try {
-        return db.transaction(() => claimUndeliveredOutboxTx(db, { sessionId, claimerId, pid: process.pid, startToken: tok, ts: nowIso() })).immediate();
-      } finally {
-        try { db.exec("PRAGMA busy_timeout = 5000"); } catch {}
-      }
-    }
-    return db.transaction(() => claimUndeliveredOutboxTx(db, { sessionId, claimerId, pid: process.pid, startToken: tok, ts: nowIso() })).immediate();
+    return this.runImmediateWrite(opts?.nonBlocking, [], db =>
+      claimUndeliveredOutboxTx(db, { sessionId, claimerId, pid: process.pid, startToken: tok, ts: nowIso() }));
   }
-  private runOutboxWrite<T>(nonBlocking: boolean | undefined, fallback: T, fn: (db: Database) => T): T {
+  private runImmediateWrite<T>(nonBlocking: boolean | undefined, fallback: T, fn: (db: Database) => T, create = false): T {
     if (this.closed) return fallback;
-    const db = this.writeConn(false, nonBlocking ? 25 : 5000);
+    const db = this.writeConn(create, nonBlocking ? 0 : 5000);
     if (!db) return fallback;
     if (!nonBlocking) return db.transaction(() => fn(db)).immediate();
-    db.exec("PRAGMA busy_timeout = 25");
+    db.exec("PRAGMA busy_timeout = 0");
     try { return db.transaction(() => fn(db)).immediate(); } finally { try { db.exec("PRAGMA busy_timeout = 5000"); } catch {} }
   }
   confirmOutboxDelivered(claimerId: string, items: ReadonlyArray<{ flowId: string; settlementKey: string; recipientSessionId?: string | null }>, waitingGuard?: WaitingGuardPatch, opts?: { nonBlocking?: boolean }): number {
-    return this.runOutboxWrite(opts?.nonBlocking, 0, (db) => confirmOutboxDeliveredTx(db, { claimerId, items, ts: nowIso(), ...(waitingGuard ? { waitingGuard } : {}) }));
+    return this.runImmediateWrite(opts?.nonBlocking, 0, (db) => confirmOutboxDeliveredTx(db, { claimerId, items, ts: nowIso(), ...(waitingGuard ? { waitingGuard } : {}) }));
   }
   releaseOutboxClaim(claimerId: string, items?: ReadonlyArray<{ flowId: string; settlementKey: string; recipientSessionId: string }>, opts?: { nonBlocking?: boolean }): number {
-    return this.runOutboxWrite(opts?.nonBlocking, 0, (db) => releaseOutboxClaimTx(db, { claimerId, items }));
+    return this.runImmediateWrite(opts?.nonBlocking, 0, (db) => releaseOutboxClaimTx(db, { claimerId, items }));
   }
   listUndeliveredSettlements(sessionId?: string | null): UndeliveredSettlementRecord[] {
     const db = this.readConn();
@@ -557,16 +555,11 @@ export class EnhanceStore {
     return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
   }
   searchFlowCheckpoints(query: string, limit = 200): PersistedFlowCheckpoint[] {
-    const q = query.trim().toLowerCase();
+    const q = query.trim();
     if (!q) return this.listFlowSummaryCheckpoints(limit);
     const db = this.readConn();
     if (!db || !hasTable(db, "flow_runs")) return [];
-    const pat = `%${q.replace(/[\\%_]/g, "\\$&")}%`;
-    const rows = db.query(
-      `SELECT ${this.summarySelectClause(db)} FROM flow_runs `
-      + `WHERE LOWER(flow_id) LIKE ? ESCAPE '\\' OR LOWER(goal) LIKE ? ESCAPE '\\' OR LOWER(status) LIKE ? ESCAPE '\\' OR LOWER(role_chain) LIKE ? ESCAPE '\\' `
-      + "ORDER BY updated_at DESC, rowid DESC LIMIT ?",
-    ).all(pat, pat, pat, pat, limit > 0 ? limit : 200) as Array<Record<string, unknown>>;
+    const rows = searchFlowRows(db, this.summarySelectClause(db), q, limit > 0 ? limit : 200);
     const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
     return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
   }

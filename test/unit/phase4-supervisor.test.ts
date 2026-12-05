@@ -553,7 +553,7 @@ describe("role session supervision", () => {
             ? {
                 calls: 1,
                 summary: "bash:error",
-                activeTool: { name: "bash", elapsedSec: 38, summary: "bash bun test" },
+                activeTool: { toolCallId: "test", name: "bash", startedMs: 20, elapsedSec: 38, lastActivitySecAgo: 3, summary: "bash bun test" },
               }
             : { calls: 1, summary: "bash:error", activeTool: null },
       initialDelayMs: 5,
@@ -566,7 +566,7 @@ describe("role session supervision", () => {
     expect(pulses[0]!.deltaSummary).toBe("bash:error");
     // Pulse 2 had delta=0 while activeTool was running -> idleSec=0, reports activeTool, NOT stale bash:error!
     expect(pulses[1]!.idleSec).toBe(0);
-    expect(pulses[1]!.activeTool).toEqual({ name: "bash", elapsedSec: 38, summary: "bash bun test" });
+    expect(pulses[1]!.activeTool).toEqual({ toolCallId: "test", name: "bash", startedMs: 20, elapsedSec: 38, lastActivitySecAgo: 3, summary: "bash bun test" });
     expect(pulses[1]!.deltaSummary).toContain("active tool running: bash bun test");
     expect(pulses[1]!.deltaSummary).not.toContain("bash:error");
     // Pulse 3 had delta=0 and no activeTool -> "no new tool calls" (not stale bash:error)

@@ -1,7 +1,8 @@
-import { collectStageCalls, watchBoundaryChanges } from "./session-evidence.ts";
+import { hostToolCallId, toolExecutionEvents } from "./host-adapter.ts";
+import { collectStageCalls, trackStageToolEvent, watchBoundaryChanges } from "./session-evidence.ts";
 import { resolveDelegatedRole } from "../core/scope.ts";
 import { stageUsage } from "./session-usage.ts";
-import { canRoleDelegateTo, canRoleUseCompanionTool, isRoleReadOnly, resolveRoleActiveTools, summarizeToolCall, TurnTracker } from "../core/policy.ts";
+import { canRoleDelegateTo, canRoleUseCompanionTool, isRoleReadOnly, resolveRoleActiveTools, TurnTracker } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
 import { execReadOnlySandboxedBash, getReadOnlyIsolationMode } from "../core/sandbox.ts";
 import { persistStageTranscript } from "../core/transcript.ts";
@@ -243,23 +244,9 @@ export function createOmpRoleSessionRunner(
           const decision = cur.childTracker.checkToolCallAllowed(cur.stepCtx.cwd, cur.stepCtx.role, { toolName, input: ev.input ?? ev.args, ...(toolMeta ? { toolMeta } : {}) }, roles, "stage", { stageTempDir: cur.stageTempDir, allowedExternalPaths: cur.allowedExternalPaths });
           return decision.block ? decision : undefined;
         });
-        childPi.on("tool_execution_start", (ev: any) => {
-          const cur = turnRef.current; cur.touchActivity();
-          const toolName = ev.toolName ?? ev.name ?? "", input = ev.args ?? ev.input;
-          cur.childTracker.recordToolExecutionStart(toolName, input, ev.toolCallId ?? ev.id);
-          cur.stepCtx.observer?.onToolStart?.(cur.stageId, summarizeToolCall(toolName, input));
-          void cur.stepCtx.observer?.drainPendingSteers?.({ roleId: cur.stepCtx.role.id, ...(cur.stepCtx.nodeId ? { nodeId: cur.stepCtx.nodeId } : {}), stageId: cur.stageId, phase: "mid_stage" });
-        });
-        childPi.on("tool_execution_end", (ev: any) => {
-          const cur = turnRef.current; cur.touchActivity();
-          const call = cur.childTracker.recordToolExecutionEnd(cur.stepCtx.cwd, {
-            toolCallId: ev.toolCallId ?? ev.id ?? "call", toolName: ev.toolName ?? ev.name ?? "unknown",
-            args: ev.args, input: ev.input, result: ev.result, output: ev.output, details: ev.details,
-            exitCode: typeof ev.exitCode === "number" ? ev.exitCode : undefined, isError: Boolean(ev.isError ?? ev.result?.isError), stageId: cur.stageId,
-          });
-          cur.stepCtx.observer?.onToolEnd?.(cur.stageId, call);
-          void cur.stepCtx.observer?.drainPendingSteers?.({ roleId: cur.stepCtx.role.id, ...(cur.stepCtx.nodeId ? { nodeId: cur.stepCtx.nodeId } : {}), stageId: cur.stageId, phase: "mid_stage" });
-        });
+        for (const type of toolExecutionEvents) {
+          childPi.on(type, (ev: unknown) => { trackStageToolEvent(turnRef.current, type, ev); });
+        }
       };
 
       const available = pi.getAllTools?.() ?? ["read", "write", "edit", "grep", "bash"];
@@ -317,11 +304,7 @@ export function createOmpRoleSessionRunner(
                 cur.touchActivity();
                 const cmd = typeof params?.command === "string" ? params.command : "";
                 if (!cmd.trim()) return { content: [{ type: "text", text: "Empty command." }], isError: true };
-                const alreadyRecordedBefore = cur.childTracker.getObservedCalls().some((c) => c.toolCallId === toolCallId);
-                if (!alreadyRecordedBefore) {
-                  cur.childTracker.recordToolExecutionStart("bash", params, toolCallId);
-                  cur.stepCtx.observer?.onToolStart?.(cur.stageId, summarizeToolCall("bash", params));
-                }
+                trackStageToolEvent(cur, "tool_execution_start", { toolCallId, toolName: "bash", args: params });
                 const timeoutMs = typeof params?.timeoutSec === "number" && Number.isFinite(params.timeoutSec)
                   ? Math.max(1_000, Math.min(600_000, Math.round(params.timeoutSec * 1000)))
                   : 120_000;
@@ -338,20 +321,9 @@ export function createOmpRoleSessionRunner(
                   details: { exitCode: execRes.exitCode, sandboxed: execRes.sandboxed },
                   ...(execRes.exitCode !== 0 ? { isError: true } : {}),
                 };
-                if (!cur.childTracker.getObservedCalls().some((c) => c.toolCallId === toolCallId)) {
-                  const call = cur.childTracker.recordToolExecutionEnd(cur.stepCtx.cwd, {
-                    toolCallId,
-                    toolName: "bash",
-                    args: params,
-                    result: resPayload,
-                    output: execRes.output,
-                    details: resPayload.details,
-                    exitCode: execRes.exitCode,
-                    isError: execRes.exitCode !== 0,
-                    stageId: cur.stageId,
-                  });
-                  cur.stepCtx.observer?.onToolEnd?.(cur.stageId, call);
-                }
+                trackStageToolEvent(cur, "tool_execution_end", {
+                  toolCallId, toolName: "bash", args: params, result: resPayload, output: execRes.output, exitCode: execRes.exitCode,
+                });
                 return resPayload;
               },
             }]
@@ -422,6 +394,10 @@ export function createOmpRoleSessionRunner(
 
       let suppressSteerUntilMs = 0, sessionStreamEvents = 0;
       const unsubActivity = typeof childSession?.subscribe === "function" ? childSession.subscribe((ev?: any) => {
+        // Public SDKs can also stream tool events directly. Without an ID,
+        // leave correlation to the extension rather than recording twice.
+        if (toolExecutionEvents.includes(ev?.type) && hostToolCallId(ev)
+          && !trackStageToolEvent(turnRef.current, ev.type, ev)) return;
         if (Date.now() < suppressSteerUntilMs || isSupervisorSteerSubscribeEvent(ev)) return;
         sessionStreamEvents += 1; watchdog.touch();
         turnRef.current.stepCtx.observer?.onSessionActivity?.(turnRef.current.stageId, typeof ev?.type === "string" ? ev.type : "streaming");
@@ -523,11 +499,19 @@ export function createOmpRoleSessionRunner(
           initialDelayMs: supervisor.initialDelayMs, minIntervalMs: supervisor.minIntervalMs, maxIntervalMs: supervisor.maxIntervalMs, signal: stepCtx.signal,
           getPulse: () => {
             void stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, ...(stepCtx.nodeId ? { nodeId: stepCtx.nodeId } : {}), stageId, phase: "mid_stage" });
-            const calls = collectObservedCalls(), handoffErrs = calls.filter((c) => c.toolName === "enhance_handoff" && c.isError).length;
+            const calls = collectObservedCalls();
+            const retryHandoff = calls.filter(c => c.toolName === "enhance_handoff" && c.executionOutcome === "error").length < 3;
+            const tracker = turnRef.current.childTracker, failure = tracker.getLastCompletedError();
             return {
-              calls: calls.length, streamEvents: sessionStreamEvents, activeTool: turnRef.current.childTracker.getActiveTool(),
+              calls: calls.length, streamEvents: sessionStreamEvents, toolRevision: tracker.getToolRevision(), activeTool: tracker.getActiveTool(),
+              // Preserve the existing two handoff validation retries before escalating.
+              lastCompletedError: failure?.name === "enhance_handoff" && retryHandoff ? undefined : failure,
               activeConsultation: formatActiveConsultationPulse(turnRef.current.activeConsultation),
-              summary: calls.slice(-3).map((c) => `${c.toolName}${c.isError ? (c.toolName === "enhance_handoff" && handoffErrs < 3 ? ":validation_retry" : ":error") : ""}`).join(", "),
+              summary: calls.slice(-3).map(c => {
+                if (c.executionOutcome === "not_executed") return c.toolName + ":not_executed";
+                if (c.executionOutcome !== "error") return c.toolName;
+                return c.toolName + (c.toolName === "enhance_handoff" && retryHandoff ? ":validation_retry" : ":error");
+              }).join(", "),
               roleId: stepCtx.role.id, readOnly: isRoleReadOnly(stepCtx.role), allowedTools, activeAsyncJobs: countActiveAsyncJobs(childSession, hostCtx),
             };
           },

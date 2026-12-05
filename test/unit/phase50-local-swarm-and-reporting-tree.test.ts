@@ -260,7 +260,7 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
       graphSnapshot: { preset: "linear", waves: [["worker", "wp-1-1-worker", "wp-1-2-worker"], ["reviewer"]], nodes, mergedRef: null },
     };
     const parent: FlowTaskEntry = {
-      key: "proj::flow-tree", kind: "task", cwd: "/tmp/proj", projectLabel: "proj", isCurrentProject: true, snap,
+      key: "proj::flow-tree", kind: "task", cwd: "/tmp/proj", projectLabel: "proj", isCurrentProject: true, snap, pendingItems: [],
     };
     const entries = extractSpecialistEntries(parent);
     expect(entries.map((e) => `${e.depth}:${e.node?.nodeId}`)).toEqual([
@@ -270,7 +270,7 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
       "0:reviewer",
     ]);
     const width = 44;
-    const lines = entries.map((e) => renderTaskRowLine(e, false, false, width, 0, (_c, s) => s));
+    const lines = entries.map((e) => renderTaskRowLine(e, false, false, width, (_c, s) => s));
     for (const line of lines) expect(Bun.stringWidth(line)).toBe(width);
     expect(lines[0]).toContain("├─ ● 执行专员");
     expect(lines[1]).toContain("│  ├─ ✓ 执行专员");
