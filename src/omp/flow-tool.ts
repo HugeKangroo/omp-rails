@@ -1,4 +1,4 @@
-import { authorizeBudgetTool, checkpointBudgetPause } from "./budget-authority.ts";
+import { authorizeBudgetTool, checkpointBudgetPause, readCheckpointMachine } from "./budget-authority.ts";
 import { getBudgetPause } from "../flow/budget-pause.ts";
 import { canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import { computeSettlementKey, ProjectBusyError, projectDeadCheckpointAsInterrupted } from "../core/store.ts";
@@ -205,12 +205,15 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         const verifiedUserMessage = steerSource === "user" ? (boundInput?.text ?? userCur?.lastUserText?.trim() ?? undefined) : undefined;
         const scopeRev = applySteerScopeRevision(targetWs, resolvedFlowId, params, {
           sourceSessionId: sid, sourceMessageId: asString(params.sourceMessageId), toolCallId, steerSource,
-          checkRevision: () => {
+          checkRevision: (pause) => {
             if (nonHumanOrigin) return {
               blockedByAuthorityGuard: true, turnOrigin: nonHumanOrigin,
-              error: `User-sovereign Mandate revision is blocked on a non-human-triggered (${nonHumanOrigin}) turn. Wait for direct user confirmation.`,
+              error: `Flow steering is blocked on a non-human-triggered (${nonHumanOrigin}) turn. Wait for direct user confirmation.`,
             };
-            if (checkpointBudgetPause(prevCp) && !authorizeBudgetTool(hub, resolvedFlowId, ctx, { action: "revise" })) {
+            if (pause && boundInput && boundInput.text.trim() !== msg.trim()) {
+              return { held: true, blockedByAuthorityGuard: true, error: "预算暂停中。当前修订与待判输入不一致。" };
+            }
+            if (pause && !authorizeBudgetTool(hub, resolvedFlowId, ctx, { action: "revise", reply: msg })) {
               return { held: true, blockedByAuthorityGuard: true, error: "预算暂停中。需要用户明确修订要求。" };
             }
           },
@@ -374,9 +377,8 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
             : null;
           if (reqFlowId && !cp && targetWs.room.getSnapshot().flowId !== reqFlowId) throw new Error(`Unknown flowId "${reqFlowId}".`);
           if (cp && !isCheckpointResumable(cp)) throw new Error(`Flow "${cp.flowId}" 当前状态为 ${cp.status}，无法断点续跑。`);
-          let persistedMachine: FlowMachineState | null = null;
-          if (cp?.machineStateJson) { try { persistedMachine = JSON.parse(cp.machineStateJson) as FlowMachineState; } catch {} }
-          else if (targetWs.room.getSnapshot().flowId === targetFlowId) persistedMachine = targetWs.room.getPersistedMachineState();
+          let persistedMachine = readCheckpointMachine(cp);
+          if (!persistedMachine && targetWs.room.getSnapshot().flowId === targetFlowId) persistedMachine = targetWs.room.getPersistedMachineState();
           if (persistedMachine) persistedMachine = migrateLegacySubStateMachine(persistedMachine, targetWs.roles);
           const waitingNow = (cp?.status ?? targetWs.room.getSnapshot().status) === "waiting_input" || cp?.cancelledFromStatus === "waiting_input" || persistedMachine?.status === "waiting_input";
           const reqQuestionKey = asString(params.questionKey);

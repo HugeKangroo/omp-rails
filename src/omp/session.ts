@@ -96,9 +96,11 @@ export function createOmpRoleSessionRunner(
       if (isCancelledNow()) return { envelope: null, observedCalls: [], assistantText: "", usage: null, cancelledByUser: true };
 
       const childTracker = new TurnTracker();
-      childTracker.beginTurn(stepCtx.cwd, false);
-      const baselineSnap = stepCtx.beforeSnapshot ?? childTracker.getBaselineSnapshot(stepCtx.cwd);
-      const baselineConfigSnap = stepCtx.beforeConfigSnapshot ?? childTracker.getBaselineConfigSnapshot(stepCtx.cwd);
+      childTracker.beginTurn(stepCtx.cwd, false, {
+        beforeSnapshot: stepCtx.beforeSnapshot, beforeConfigSnapshot: stepCtx.beforeConfigSnapshot,
+      });
+      const baselineSnap = childTracker.getBaselineSnapshot(stepCtx.cwd);
+      const baselineConfigSnap = childTracker.getBaselineConfigSnapshot(stepCtx.cwd);
       const stageId = stepCtx.stageId ?? `${stepCtx.role.id}-${Date.now()}`, pool = stepCtx.sessionPool instanceof FlowSessionPool ? stepCtx.sessionPool : null;
       const nodeKeyId = stepCtx.sessionSlotId ?? stepCtx.nodeId ?? stepCtx.role.id;
       const warmHandle = stepCtx.reuseSession && pool && stepCtx.flowId ? pool.checkoutWarm(stepCtx.flowId, nodeKeyId, stepCtx.cwd) : null;

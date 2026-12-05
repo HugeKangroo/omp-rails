@@ -244,6 +244,13 @@ function writableTasksMayOverlap(tasks: readonly { role: RoleSpec; writableScope
   return false;
 }
 
+function delegationDepthError(state: FlowMachineState, requester: string): string | undefined {
+  const node = state.spec.nodes.find(n => n.id === requester);
+  if (node && (isWorkPackageNodeSpec(node) || node.spawnedByNodeId)) {
+    return `Local swarm nesting depth limit (${MAX_LOCAL_SWARM_DEPTH}) reached: spawned subagents cannot recursively spawn subagents.`;
+  }
+}
+
 function requesterRole(state: FlowMachineState, id: string) {
   const node = state.spec.nodes.find(n => n.id === id);
   const role = node?.role && state.roleSnapshots?.[node.role];
@@ -291,6 +298,11 @@ export function createWorkPackageCoordinator(input: {
         envelope: null, phaseEnvelopes: [], error: `Flow "${input.flowId}" is no longer active.`,
       };
     }
+    const depthError = delegationDepthError(state, req.requesterNodeId);
+    if (depthError) return {
+      ok: false, status: "depth_exceeded", workPackageNodeIds: [], terminalNodeId: "",
+      envelope: null, phaseEnvelopes: [], error: depthError,
+    };
     const reqKey = req.requestKey?.trim() || undefined;
     if (reqKey) {
       const dup = Object.values(state.workPackages ?? {}).find(
@@ -392,13 +404,8 @@ export function createWorkPackageCoordinator(input: {
     if (req.tasks.length < 1 || req.tasks.length > MAX_LOCAL_SWARM_FANOUT) {
       return fail("fanout_exceeded", `Local swarm fanout must be 1..${MAX_LOCAL_SWARM_FANOUT} tasks (got ${req.tasks.length}).`);
     }
-    const reqSpec = state.spec.nodes.find((n) => n.id === req.requesterNodeId);
-    if (reqSpec && (isWorkPackageNodeSpec(reqSpec) || Boolean(reqSpec.spawnedByNodeId))) {
-      return fail(
-        "depth_exceeded",
-        `Local swarm nesting depth limit (${MAX_LOCAL_SWARM_DEPTH}) reached: spawned subagents cannot recursively spawn subagents.`,
-      );
-    }
+    const depthError = delegationDepthError(state, req.requesterNodeId);
+    if (depthError) return fail("depth_exceeded", depthError);
     if (req.join === "judge" && (!req.judgeRole || !isRoleReadOnly(req.judgeRole))) {
       return fail("invalid_judge", 'join="judge" requires a read-only judgeRole.');
     }

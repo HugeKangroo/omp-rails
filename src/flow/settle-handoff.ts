@@ -60,6 +60,9 @@ export function prepareHeldFlowResume(input: {
   const { state, store, flowId, liveMandate, defaultExecCwd } = input;
   const openP = !store.isClosed() ? store.listOpenPendingFlowInputs(flowId) : [];
 
+  // Retained drafts can resume inline without FLOW_RESUME. Older paused
+  // checkpoints may still name waiters for an aborted preparation.
+  if (state.status !== "running") delete state.preparingWorktreeGroups;
   migrateBudgetPause(state);
   const pause = state.pendingBudgetPause;
   if (pause) {
@@ -409,13 +412,9 @@ export async function settleReadyRoleHandoff(input: {
     const candidate = {
       worktreePath: input.worktreePath, flowId: input.flowId, nodeId: input.nodeSpec.id, summary: env.summary,
     };
-    if (input.state.pendingLanding && input.state.nodes[input.nodeSpec.id]?.effectiveWorkspace === "inherit") {
-      const prepared = await input.worktreeManager.prepareCandidateCommit(candidate);
-      commitRef = prepared.commitRef;
-      commitSha = prepared.candidateCommitSha;
-    } else {
-      commitRef = await input.worktreeManager.commitNodeWorktree(candidate);
-    }
+    const prepared = await input.worktreeManager.prepareCandidateCommit(candidate);
+    commitRef = prepared.commitRef;
+    if (input.state.nodes[input.nodeSpec.id]?.effectiveWorkspace === "inherit") commitSha = prepared.candidateCommitSha;
     if (input.isInternalAbort()) return;
   }
   input.pushEvent({

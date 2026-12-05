@@ -50,7 +50,7 @@ function fixture() {
     cwd, registerTool: (t: Tool) => tools.set(t.name, t), getAllTools: () => [], getActiveTools: () => [],
     setActiveTools: async () => {}, sendMessage: () => {},
   };
-  const hub = createWorkspaceHub(pi, { globalRolesDir: path.join(cwd, "none"), builtinRolesDir: path.resolve(import.meta.dir, "../../roles") });
+  const hub = createWorkspaceHub(pi, { pluginLockPath: path.join(cwd, "isolated-plugin-lock.json"), globalRolesDir: path.join(cwd, "none"), builtinRolesDir: path.resolve(import.meta.dir, "../../roles") });
   cleanups.push(() => hub.disposeAll());
   registerEnhanceTools(pi, hub);
   const ctx = { cwd, hasUI: false, sessionManager: { getSessionId: () => "wave1", getBranch: () => [] } };

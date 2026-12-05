@@ -4,6 +4,7 @@ import { type EnhanceStore, MandateRevisionConflictError, type ReviseMandateResu
 import type { EpistemicKind, EpistemicStatus, EvidenceContractSpec, ExpectedCoverageSpec, Mandate, MandateStatus } from "../core/types.ts";
 import { parseCheckAssertionsInput } from "../flow/check-assertions.ts";
 import { extractAcceptanceFileRefs } from "../flow/handoff-coverage.ts";
+import { checkpointBudgetPause } from "./budget-authority.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
 const EPISTEMIC_KINDS: readonly EpistemicKind[] = ["fact", "hypothesis", "inquiry", "decision"];
@@ -107,7 +108,7 @@ export function applySteerScopeRevision(
     sourceSessionId?: string | null; sourceMessageId?: string | null; toolCallId?: string; steerSource?: "user" | "coordinator";
     steer?: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string } | null;
     resolvePendingInputId?: string | null;
-    checkRevision?: () => RevisionDenial | undefined;
+    checkRevision?: (pause: ReturnType<typeof checkpointBudgetPause>) => RevisionDenial | undefined;
   },
 ): ScopeRevisionOutcome {
   const rawMode = asString(params.steerMode);
@@ -120,10 +121,17 @@ export function applySteerScopeRevision(
   const requestId = asString(params.requestId) ?? asString(params.idempotencyKey) ?? asString(params.steerId) ?? deriveImplicitRequestId(opts?.toolCallId, { flowId, effectiveMode, nextGoal, nextConstraints, nextAcceptance, nextNonGoals, nextCoverage, nextContracts, nextAssertions, text: opts?.steer?.text });
   const baseRev = typeof params.baseRev === "number" && Number.isInteger(params.baseRev) ? params.baseRev : undefined;
   const hasScopePatch = hasBreakingPatch || nextConstraints !== undefined;
+  // Every path may enqueue a steer, notify a live worker or acknowledge
+  // pending input, even when the Mandate itself needs no new revision.
+  const cp = ws.store.isClosed() ? null : ws.store.getFlowCheckpoint(flowId);
+  const pause = checkpointBudgetPause(cp);
+  const denied: RevisionDenial | undefined = opts?.checkRevision ? opts.checkRevision(pause)
+    : pause ? { blockedByAuthorityGuard: true, held: true, error: "Budget pause requires explicit user authorization." } : undefined;
+  if (denied) return { scopeUpdated: false, denied };
   if (ws.store.isClosed()) return { scopeUpdated: false, steerMode: effectiveMode, preemptRecommended: false };
 
   if (effectiveMode === "supplement") {
-    const cp = ws.store.getFlowCheckpoint(flowId), curMandate = cp ? ws.store.getMandate(cp.mandateId) : null;
+    const curMandate = cp ? ws.store.getMandate(cp.mandateId) : null;
     const suppText = [opts?.steer?.text ?? asString(params.message) ?? "", ...(nextConstraints?.length ? [`Additional constraints: ${nextConstraints.join("; ")}`] : [])].filter(Boolean).join("\n");
     const effectiveResolveId = opts?.steerSource === "coordinator" ? null : opts?.resolvePendingInputId?.trim() ?? null;
     const boundPending = effectiveResolveId ? ws.store.listOpenPendingFlowInputs(flowId)
@@ -144,8 +152,6 @@ export function applySteerScopeRevision(
       if (addedReqs.length > 0) {
         const inheritedClauses = rev1Prompt.length > 0 ? [...new Set(extractAcceptanceFileRefs(rev1Prompt).required.map((r) => r.clause.trim()).filter(Boolean))] : [];
         const addedClauses = [...new Set(addedReqs.map((r) => r.clause.trim()).filter(Boolean))];
-        const denied = opts?.checkRevision?.();
-        if (denied) return { scopeUpdated: false, denied };
         const res = ws.store.reviseMandate({
           flowId, acceptance: [...new Set([...curMandate.acceptance, ...inheritedClauses, ...addedClauses])],
           ...(nextConstraints?.length ? { constraints: [...curMandate.constraints, ...nextConstraints] } : {}),
@@ -159,10 +165,6 @@ export function applySteerScopeRevision(
     return { scopeUpdated: false, steerMode: "supplement", preemptRecommended: false, ...(curMandate ? { mandate: curMandate } : {}), ...(appended && curMandate ? { result: { mandate: curMandate, changed: false, changedFields: [], deduped: false, appliedRev: curMandate.rev, currentRev: curMandate.rev, superseded: false, steer: appended } } : {}) };
   }
 
-  if (rawMode === "revise" || hasScopePatch) {
-    const denied = opts?.checkRevision?.();
-    if (denied) return { scopeUpdated: false, denied };
-  }
   if (!hasScopePatch && !opts?.steer) return { scopeUpdated: false, steerMode: "revise", preemptRecommended: false };
   try {
     const res = ws.store.reviseMandate({

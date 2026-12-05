@@ -29,7 +29,7 @@ export {
 
 type CandidateInput = { worktreePath: string; flowId: string; nodeId: string; summary: string; baseRef?: string };
 type MergeInput = { cwd: string; flowId: string; nodeId: string; sourceRefs: Record<string, string>; baseCommitSha?: string };
-type PreparedMerge =
+export type PreparedMerge =
   | { ok: true; baseRef: string; candidateCommitSha: string; commitRef: string; summary: string }
   | { ok: false; conflicts?: string[]; summary: string };
 
@@ -39,6 +39,8 @@ export interface WorktreeManagerLike {
   prepareFlowSandbox?(input: { cwd: string; flowId: string }): Promise<{ sandboxCwd: string; baseRef: string }>;
   listSandboxChanges?(input: { cwd: string; sandboxCwd: string; baseRef: string }): string[];
   prepareCandidateCommit(input: CandidateInput): Promise<{ candidateCommitSha: string; commitRef: string }>;
+  snapshotParkedParent?(input: { cwd: string; flowId: string; worktreePath: string }): Promise<string>;
+  advanceParkedParent?(input: { cwd: string; flowId: string; worktreePath: string; commitSha: string }): void;
   prepareMergeCandidate(input: MergeInput): Promise<PreparedMerge>;
   inspectCommitDiff(input: CommitRange): CommitChange[];
   applyVerifiedCommitToMain(input: {
@@ -46,7 +48,7 @@ export interface WorktreeManagerLike {
     checkUnchanged?: (changed: ReadonlySet<string>) => void;
   }): ApplyResult;
   publishPreview(input: { cwd: string; flowId: string; commitSha: string }): { ok: true; branch: string } | { ok: false; error: string };
-  prepareNodeWorktree(input: { cwd: string; flowId: string; nodeId: string; baseCommitSha?: string }): Promise<{ worktreePath: string; baseRef: string }>;
+  prepareNodeWorktree(input: { cwd: string; flowId: string; nodeId: string; baseCommitSha?: string; resumePath?: string }): Promise<{ worktreePath: string; baseRef: string }>;
   commitNodeWorktree(input: CandidateInput): Promise<string | null>;
   withCommitWorktree?<T>(
     input: { cwd: string; flowId: string; nodeId: string; commitRef: string },

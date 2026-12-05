@@ -395,10 +395,10 @@ function extractToolOutcomeMeta(
 }
 
 export class TurnTracker {
-  private baseline: Map<string, SnapshotEntry> | null = null;
+  private baseline: ReadonlyMap<string, SnapshotEntry> | null = null;
   private cursor: WorkspaceSnapshotCursor | null = null;
   onSnapshotRulesChanged?: (after: ReadonlyMap<string, SnapshotEntry>) => void;
-  private configBaseline: Map<string, SnapshotEntry> | null = null;
+  private configBaseline: ReadonlyMap<string, SnapshotEntry> | null = null;
   private lastCwd: string | null = null;
   private calls: ObservedToolCall[] = [];
   private consultations: ConsultationRecord[] = [];
@@ -416,7 +416,11 @@ export class TurnTracker {
     this.observedMandateRevs.clear(); this.pendingInputs.clear(); this.preToolShas.clear();
     this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
   }
-  beginTurn(cwd: string, preserveIfIncomplete = true, opts?: { skipWorkspaceSnapshot?: boolean }): void {
+  beginTurn(cwd: string, preserveIfIncomplete = true, opts?: {
+    skipWorkspaceSnapshot?: boolean;
+    beforeSnapshot?: ReadonlyMap<string, SnapshotEntry>;
+    beforeConfigSnapshot?: ReadonlyMap<string, SnapshotEntry>;
+  }): void {
     this.lastCwd = cwd;
     if (preserveIfIncomplete && this.turnOpen && (this.baseline !== null || opts?.skipWorkspaceSnapshot)) return;
 
@@ -425,9 +429,9 @@ export class TurnTracker {
       this.cursor = null;
       this.configBaseline = null;
     } else {
-      this.baseline = snapshotWorkspace(cwd);
+      this.baseline = opts?.beforeSnapshot ?? snapshotWorkspace(cwd);
       this.cursor = new WorkspaceSnapshotCursor(cwd, this.baseline);
-      this.configBaseline = snapshotConfigIntegrity(cwd);
+      this.configBaseline = opts?.beforeConfigSnapshot ?? snapshotConfigIntegrity(cwd);
     }
     this.calls = []; this.consultations = []; this.pendingInputs.clear(); this.preToolShas.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = true; this.turnFailed = false;
   }
@@ -463,7 +467,7 @@ export class TurnTracker {
     const base = this.cursor?.snapshot ?? this.baseline;
     const edit = Object.hasOwn(WRITE_TOOLS, event.toolName);
     const mutating = edit || event.toolName === "bash" || event.toolName === "enhance_job";
-    let current: Map<string, SnapshotEntry> | undefined;
+    let current: ReadonlyMap<string, SnapshotEntry> | undefined;
     let auditSnapshot: ReadonlyMap<string, SnapshotEntry> | undefined;
     if (mutating && (this.cursor || captureTree || edit)) {
       if (this.cursor) current = this.cursor.refresh(cwd, after => { auditSnapshot = after; });

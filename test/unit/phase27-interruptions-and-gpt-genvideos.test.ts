@@ -142,6 +142,7 @@ describe("Phase 27 — Interruption Clarity (steerMode/pause) & GPT genVideos Re
     expect(badSupp.error).toContain('steerMode="supplement"');
 
     // Valid supplement steer injects message + additive constraints live WITHOUT preempting or bumping rev
+    await h.emit("message_end", { message: { role: "user", content: "避开原游戏旧3D素材" } }, ctx);
     const suppOut = JSON.parse((await h.tools.get("enhance_flow_steer")!.execute("s-ok", {
       flowId, steerMode: "supplement", message: "避开原游戏旧3D素材", constraints: ["Use hand-drawn 2D portraits only"],
     }, null, null, ctx)).content[0].text);

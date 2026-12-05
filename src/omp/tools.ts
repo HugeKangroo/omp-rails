@@ -1,4 +1,5 @@
-import { authorizeBudgetTool, checkpointBudgetPause } from "./budget-authority.ts";
+import { resolveDelegatedRole } from "../core/scope.ts";
+import { authorizeBudgetTool, checkpointBudgetPause, mandateCheckpoint } from "./budget-authority.ts";
 import { canRoleDelegateTo, canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import { isVisionSpecialistRole, modelSupportsVision, normalizeUsageSummary } from "../core/settings.ts";
 import { JobIdempotencyConflictError, MandateRevisionConflictError, type EnhanceStore } from "../core/store.ts";
@@ -313,9 +314,10 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
             ok: false, blockedByAuthorityGuard: true, turnOrigin,
             error: "Mandate changes require a direct user turn.",
           }, true);
-          const boundFlow = explicitFlowId ?? (explicitMandateId ? ws.store.getMandate(explicitMandateId)?.flowId : undefined);
-          if (boundFlow && checkpointBudgetPause(ws.store.getFlowCheckpoint(boundFlow))
-            && !authorizeBudgetTool(hub, boundFlow, ctx, { action: "revise" })) {
+          const bound = mandateCheckpoint(ws.store, {
+            flowId: explicitFlowId, mandateId: explicitMandateId, sessionId: sid, goal: asString(params.goal),
+          });
+          if (bound && checkpointBudgetPause(bound) && !authorizeBudgetTool(hub, bound.flowId, ctx, { action: "revise" })) {
             return toolResult({ ok: false, held: true, blockedByAuthorityGuard: true, error: "预算暂停中。需要用户明确修订要求。" }, true);
           }
           const out = applyMandateToolSet(ws, params, { sessionId: sid, toolCallId }, MANDATE_STATUSES);
@@ -355,12 +357,18 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
         }
         if (!summary) throw new Error("enhance_handoff requires a summary.");
         const toTarget = asString(params.toTarget) ?? "user", wantDelegate = params.delegateNow === true && toTarget !== "user";
+        const sid = ws.getSessionId(ctx), tracker = ws.trackers.get(sid), mandate = ws.store.getActiveMandate({ sessionId: sid });
+        const fgPhase = fgWorkflow?.getActivePhaseContext(sid, ws.cwd, role, mandate?.goal);
+        const effectiveRole = fgPhase?.effectiveRole ?? role;
         let targetRole: RoleSpec | undefined;
 
         if (wantDelegate) {
           targetRole = ws.roles.get(toTarget);
-          const delCheck = canRoleDelegateTo(active ?? role, targetRole);
-          if (!delCheck.allowed) throw new Error(delCheck.reason ?? `Unknown delegation target role "${toTarget}".`);
+          const delCheck = canRoleDelegateTo(effectiveRole, targetRole);
+          if (!delCheck.allowed || !targetRole) throw new Error(delCheck.reason ?? `Unknown delegation target role "${toTarget}".`);
+          const delegatedRole = resolveDelegatedRole(effectiveRole, targetRole);
+          if (!delegatedRole.ok) throw new Error(delegatedRole.reason);
+          targetRole = delegatedRole.role;
           if (ws.settings.flowRoutingMode === "manual" && !isVisionSpecialistRole(targetRole)) {
             return toolResult({ started: false, blockedByRoutingMode: "manual", suggestion: "Automatic delegation is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance." });
           }
@@ -375,9 +383,6 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
           }
         }
 
-        const sid = ws.getSessionId(ctx), tracker = ws.trackers.get(sid), mandate = ws.store.getActiveMandate({ sessionId: sid });
-        const fgPhase = !targetRole ? fgWorkflow?.getActivePhaseContext(sid, ws.cwd, role, mandate?.goal) : null;
-        const effectiveRole = fgPhase?.effectiveRole ?? role;
         const fgVisionCapable = ctx?.model ? modelSupportsVision(ctx.model) : null;
         const fgHasVision = Boolean(ws.roles.has("vision") && !isVisionSpecialistRole(effectiveRole) && canRoleDelegateTo(effectiveRole, ws.roles.get("vision")).allowed);
         const envelope = createAndVerifyHandoff({

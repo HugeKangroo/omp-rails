@@ -1,3 +1,4 @@
+import { invalidateNodeDeliveries, retainedGroupBase } from "./delivery-invalidation.ts";
 import { isWorkPackageNodeSpec, type FlowCommand, type FlowGraphNodeView, type FlowGraphSnapshot, type FlowMachineState, type FlowNodeRuntime, type FlowNodeSpec, type NodeStatus } from "../core/graph-types.ts";
 import { computeAncestorMap, computeDescendantMap } from "./graph.ts";
 import { hasUnsettledParkedWorkPackages, isNodeParked, resolveFlowDeliveryNodeId, syncWorkPackagesOnState } from "./work-packages.ts";
@@ -188,12 +189,13 @@ export function dispatchSingleNode(
       }
       rt.status = "running";
       if (!rt.startedAt) rt.startedAt = nowIso;
-      const base = findUpstreamCommitBase(next, nodeId);
+      const base = retainedGroupBase(next, spec) ?? findUpstreamCommitBase(next, nodeId)?.commitSha;
+      rt.activeStageId = `prepare-${++next.nextStageSeq}-${nodeId}`;
       commands.push({
         type: "PREPARE_WORKTREE",
-        nodeId,
+        nodeId, stageId: rt.activeStageId,
         ...(groupKey ? { worktreeGroup: groupKey } : {}),
-        ...(base?.commitSha ? { baseCommitSha: base.commitSha } : {}),
+        ...(base ? { baseCommitSha: base } : {}),
         dependsOn: [...spec.dependsOn],
       });
       return;
@@ -314,6 +316,22 @@ export function formatWaitingNodesReason(state: FlowMachineState, waitingNodes: 
   return waitingNodes.map((id) => { const rt = state.nodes[id]!; return `[${id}] ${rt.questionsForUser.length ? rt.questionsForUser.join("; ") : (rt.lastHandoff?.summary ?? "需要用户确认")}`; }).join(" | ");
 }
 
+// Whole-Flow suspension aborts every active preparation. Paths that are
+// already available survive, but no in-flight waiter can survive a checkpoint.
+export function suspendRunningNodes(
+  next: FlowMachineState, commands: FlowCommand[], reason: string, reportingNodeId?: string,
+): void {
+  delete next.preparingWorktreeGroups;
+  for (const id of next.nodeOrder) {
+    const rt = next.nodes[id]!;
+    if (rt.status !== "running") continue;
+    if (id !== reportingNodeId) commands.push({ type: "ABORT_NODE", nodeId: id, reason });
+    rt.status = "ready";
+    rt.activeStageId = null;
+    if (rt.sessionResidency === "none") rt.sessionResidency = "disposed";
+  }
+}
+
 export function evaluateFlowSettlement(
   next: FlowMachineState, commands: FlowCommand[], nowIso: string, allowActiveOnTargetedResume = false,
 ): void {
@@ -328,14 +346,7 @@ export function evaluateFlowSettlement(
   const waitingNodes = next.nodeOrder.filter((id) => next.nodes[id]!.status === "waiting_input");
   const shouldPauseForWaiting = waitingNodes.length > 0 && (!active || (next.spec.policies.pauseOnWaitingInput === "whole_flow" && !allowActiveOnTargetedResume));
   if (shouldPauseForWaiting) {
-    for (const id of next.nodeOrder) {
-      const rt = next.nodes[id]!;
-      if (rt.status === "running") {
-        commands.push({ type: "ABORT_NODE", nodeId: id, reason: "Paused while flow awaits user input." });
-        rt.status = "ready"; rt.activeStageId = null;
-        if (rt.sessionResidency === "none") rt.sessionResidency = "disposed";
-      }
-    }
+    suspendRunningNodes(next, commands, "Paused while flow awaits user input.");
     next.status = "waiting_input";
     next.reason = formatWaitingNodesReason(next, waitingNodes);
     commands.push({ type: "WAKE_COORDINATOR", kind: "needs_input", summary: next.reason, ...(waitingNodes.length === 1 ? { nodeId: waitingNodes[0] } : {}) });
@@ -420,6 +431,7 @@ export function handleRejection(next: FlowMachineState, fromNodeId: string, feed
   next.lastRejectionSig = sig;
   next.recentRejectionSigs = [...historySigs.slice(-3), sig];
   const dirty = new Set<string>([targetId, ...(descMap.get(targetId) ?? []), fromNodeId]);
+  invalidateNodeDeliveries(next, dirty, commands);
   for (const id of dirty) {
     const rt = next.nodes[id]!;
     if (rt.status === "running" && id !== fromNodeId) commands.push({ type: "ABORT_NODE", nodeId: id, reason: `Invalidated by ${fromNodeId}` });
@@ -455,6 +467,7 @@ export function handleMandateRevised(
     dirty.add(tId);
     for (const d of descMap.get(tId) ?? []) if (next.nodes[d] && next.nodes[d]!.status !== "skipped") dirty.add(d);
   }
+  invalidateNodeDeliveries(next, dirty, commands);
   for (const id of dirty) {
     const rt = next.nodes[id]!, spec = getNodeSpec(next, id);
     if (rt.status === "running" && id !== event.fromNodeId) commands.push({ type: "ABORT_NODE", nodeId: id, reason: `Invalidated by Mandate rev ${event.mandateRev}` });
@@ -466,7 +479,7 @@ export function handleMandateRevised(
     const isRootTarget = event.targetNodeIds.includes(id);
     const keepSelfHo = isRootTarget && (spec?.dependsOn.length ?? 0) === 0 ? (id === event.fromNodeId && event.handoff ? event.handoff : rt.lastHandoff) : null;
     rt.status = "pending"; rt.activeStageId = null; rt.endedAt = null; rt.lastError = null; rt.repairRound = next.repairRound;
-    rt.lastHandoff = keepSelfHo; rt.lastHandoffId = keepSelfHo?.id ?? null; rt.questionsForUser = []; rt.worktreePath = null;
+    rt.lastHandoff = keepSelfHo; rt.lastHandoffId = keepSelfHo?.id ?? null; rt.questionsForUser = [];
     rt.lastRepairFeedback = isRootTarget ? event.feedback : null;
   }
   commands.push({ type: "APPEND_BOARD", entry: { kind: "system", speaker: "coordinator", target: "all", text: `[Mandate rev ${event.mandateRev}] Reconciling [${event.targetNodeIds.join(", ")}]: ${event.goal}` } });

@@ -191,6 +191,7 @@ describe("Phase 32B Gemini Review Remediation (All 9 Findings + Controls)", () =
       await devEntered.promise;
 
       // Positive control A: pure reporting format clarification passes supplement without bumping rev.
+      winB.ctx.sessionManager.getBranch().push({ type: "message", message: { role: "user", content: "最终报告附上相对路径与 SHA-256。" } });
       const fmtSupp = await winB.callFlow("steer", {
         steerMode: "supplement",
         message: "只补文件命名说明：最终报告附上相对路径与 SHA-256。",

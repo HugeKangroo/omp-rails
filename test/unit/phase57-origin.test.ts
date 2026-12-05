@@ -27,6 +27,7 @@ function fixture() {
     ui: { notify: (text: string) => warnings.push(text) },
   };
   const hub = createWorkspaceHub({ cwd, getAllTools: () => [], getActiveTools: () => [] }, {
+    pluginLockPath: path.join(cwd, "isolated-plugin-lock.json"),
     globalRolesDir: path.join(cwd, "none"), builtinRolesDir: path.resolve(import.meta.dir, "../../roles"),
   });
   cleanups.push(() => { hub.disposeAll(); rmSync(cwd, { recursive: true, force: true }); });

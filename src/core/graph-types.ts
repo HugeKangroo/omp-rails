@@ -161,7 +161,7 @@ export type FlowEvent =
       reuseAttestations?: MandateReuseAttestation[]; fromNodeId?: string; handoff?: HandoffEnvelope;
       extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
     }
-  | { type: "NODE_WORKTREE_READY"; nodeId: string; worktreeGroup?: string; worktreePath: string }
+  | { type: "NODE_WORKTREE_READY"; nodeId: string; stageId?: string; worktreeGroup?: string; worktreePath: string }
   | { type: "NODE_DISPATCHED"; nodeId: string; attempt: number; stageId: string; modelLabel?: string }
   | {
       type: "NODE_SUCCEEDED"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; sessionWarm?: boolean;
@@ -202,7 +202,7 @@ export type FlowEvent =
   | { type: "GRAPH_PATCH"; patch: FlowGraphPatch; validated?: GraphValidationResult };
 
 export type FlowCommand =
-  | { type: "PREPARE_WORKTREE"; nodeId: string; worktreeGroup?: string; baseCommitSha?: string; dependsOn: string[] }
+  | { type: "PREPARE_WORKTREE"; nodeId: string; stageId: string; worktreeGroup?: string; baseCommitSha?: string; dependsOn: string[] }
   | {
       type: "DISPATCH_ROLE_NODE"; nodeId: string; stageId: string; attempt: number; repairRound: number;
       reuseSession: boolean; sessionGroup?: string; worktreePath?: string;

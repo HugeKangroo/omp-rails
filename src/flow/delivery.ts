@@ -1,16 +1,41 @@
-import type { FlowMachineState, PendingLanding } from "../core/graph-types.ts";
-import type { HandoffEnvelope } from "../core/types.ts";
+import { randomUUID } from "node:crypto";
+import type { FlowCommand, FlowEvent, FlowMachineState, PendingLanding } from "../core/graph-types.ts";
+import type { HandoffEnvelope, Mandate } from "../core/types.ts";
 import { appendBoardEntrySafe, buildStaleMandateNodeEvent, completeDeliveredMandate, finalizeMandateOrBlockState } from "./board.ts";
 import { collectDeliveryExpectations, verifyCandidateCommitAgainstExpectations, verifyWorkspaceDelivery } from "./delivery-verify.ts";
 import type { ExecuteFlowGraphInput } from "./executor.ts";
-import type { WorktreeManagerLike } from "./executor-gate.ts";
+import type { PreparedMerge, WorktreeManagerLike } from "./executor-gate.ts";
 import { computeAncestorMap } from "./graph.ts";
 import { applyLatePendingInputHold } from "./settle-handoff.ts";
 import { resolveFlowDeliveryNodeId } from "./work-packages.ts";
 
+// Keep the handoff and pending publication tied to the same merge result and
+// the Mandate revision that was current when the merge started.
+export function mergeCompletion(
+  cmd: Extract<FlowCommand, { type: "RUN_MERGE_NODE" }>, mandate: Mandate,
+  result: PreparedMerge, createdAt: string,
+): Extract<FlowEvent, { type: "MERGE_COMPLETED" }> & { handoff: HandoffEnvelope } {
+  const { nodeId, stageId } = cmd;
+  const conflicts = result.ok ? [] : result.conflicts ?? [];
+  const handoff: HandoffEnvelope = {
+    id: `ho-merge-${randomUUID()}`, mandateId: mandate.id, mandateRev: mandate.rev,
+    parentHandoffId: null, fromRole: nodeId, toTarget: "user", verdict: result.ok ? "ready" : "needs_input",
+    summary: result.summary, artifacts: [], verifiedFacts: [], openRisks: conflicts,
+    ...(conflicts.length ? { questionsForUser: [`Resolve merge conflicts in: ${conflicts.join(", ")}`] } : {}),
+    feedbackForUpstream: null, observedUsage: { inputTokens: 0, outputTokens: 0, costUsd: 0 }, createdAt,
+  };
+  return {
+    type: "MERGE_COMPLETED", nodeId, stageId, ok: result.ok, summary: result.summary, conflicts, handoff,
+    ...(result.ok ? {
+      mergedRef: result.commitRef, mergedCommitSha: result.candidateCommitSha,
+      pendingLanding: { mode: cmd.config.landingMode ?? "apply", baseRef: result.baseRef, candidateCommitSha: result.candidateCommitSha },
+    } : {}),
+  };
+}
+
 // A late hold can outlive its mandate. Use normal revision reconciliation and
-// repair limits. Keep the existing candidate until a writer actually starts.
-export function pendingSoloRevision(state: FlowMachineState, input: ExecuteFlowGraphInput) {
+// repair limits for either a single sandbox or a merged candidate.
+export function pendingLandingRevision(state: FlowMachineState, input: ExecuteFlowGraphInput) {
   if (!state.pendingLanding || state.pendingBudgetPause) return;
   const nodeId = state.deliveryNodeId ?? resolveFlowDeliveryNodeId(state);
   const env = nodeId ? state.nodes[nodeId]?.lastHandoff : undefined;
@@ -24,14 +49,20 @@ export function pendingSoloRevision(state: FlowMachineState, input: ExecuteFlowG
 // Independent terminal merges used to apply separately, losing atomicity. Combine their
 // immutable tips once, then check the whole tree. A held combined SHA remains pinned on resume.
 async function combineIndependentTips(state: FlowMachineState, manager: WorktreeManagerLike): Promise<PendingLanding> {
-  const pending = state.pendingLanding!;
+  let pending = state.pendingLanding!;
   const ancestors = computeAncestorMap(state.spec.nodes);
   const committed = state.spec.nodes.filter((n) => state.nodes[n.id]?.status === "succeeded" && state.nodes[n.id]?.commitSha);
   const tips = committed.filter((n) => !committed.some((other) => ancestors.get(other.id)?.has(n.id)));
-  if (tips.length <= 1) return pending;
   const merges = committed.filter((n) => n.kind === "merge");
-  const modes = merges.filter((n) => !merges.some((other) => ancestors.get(other.id)?.has(n.id))).map((n) => n.merge?.landingMode ?? "apply");
+  const outer = merges.filter(n => !n.workPackageId);
+  const modes = outer.filter(n => !outer.some(other => ancestors.get(other.id)?.has(n.id))).map(n => n.merge?.landingMode ?? "apply");
   if (new Set(modes).size > 1) throw new Error("Independent terminal merges have conflicting landing modes");
+  // A local join belongs to its requester, not an independent publication.
+  // Never let an internal apply widen a preview, or publish a judge preview to main.
+  if (modes.includes("branch_preview") || merges.some(n => n.workPackageId && n.merge?.landingMode === "branch_preview")) {
+    pending = { ...pending, mode: "branch_preview" };
+  }
+  if (tips.length <= 1) return pending;
   const sourceRefs = Object.fromEntries(tips.map((n) => [n.id, state.nodes[n.id]!.commitSha!]));
   if (!Object.values(sourceRefs).includes(pending.candidateCommitSha)) return pending;
   const combined = await manager.prepareMergeCandidate({ cwd: state.cwd, flowId: state.flowId, nodeId: "_delivery", sourceRefs });
@@ -133,9 +164,10 @@ export async function finishFlowDelivery(
       if (state.status === "completed") state = hold() ?? state;
       if (state.status === "completed") verifyWorkspaceDelivery(cwd, collectDeliveryExpectations(state));
     }
-    if (state.status === "completed") {
-      // Re-read authorisation after asynchronous checkout and before the synchronous publication.
-      if (input.signal?.aborted || input.observer?.isCancelled?.()) return { ...state, status: "cancelled", reason: "Cancelled before landing." };
+    // Re-read authorisation after asynchronous checkout and before the synchronous publication.
+    if (input.signal?.aborted || input.observer?.isCancelled?.()) {
+      state = { ...state, status: "cancelled", reason: "Cancelled before landing." };
+    } else if (state.status === "completed") {
       if (finalEnvelope && store.getMandate(input.mandate.id)?.rev !== finalEnvelope.mandateRev) throw new Error("Mandate revised before landing");
       state = hold() ?? state;
       if (state.status === "completed" && candidate && manager) state = land(state, candidate, manager);
@@ -147,12 +179,27 @@ export async function finishFlowDelivery(
       endedAt: new Date().toISOString(),
     };
   }
-  input.onStateChange?.(state);
-  if (state.status === "completed" && manager && (sandbox || state.mergedCommitSha)) {
-    await manager.cleanupFlowWorktrees(cwd, flowId);
-    for (const rt of Object.values(state.nodes)) rt.worktreePath = null;
-    state.preparingWorktreeGroups = undefined;
-    input.onStateChange?.(state);
+  return settleDelivery(input, state);
+}
+
+export async function settleDelivery(input: ExecuteFlowGraphInput, state: FlowMachineState): Promise<FlowMachineState> {
+  const { cwd, flowId, store, worktreeManager: manager } = input;
+  const cancelled = state.status === "cancelled";
+  if (cancelled) {
+    state = { ...state, endedAt: new Date().toISOString(), pendingLanding: undefined, pendingInputHeld: false };
+  }
+  // Persist cancellation before removing recovery data. A lost lease must not
+  // allow the old owner to clean another executor's worktrees.
+  input.onStateChange?.(state, { strictPersist: cancelled });
+  if (manager && (cancelled || (state.status === "completed" && state.mergedCommitSha))) {
+    try {
+      await manager.cleanupFlowWorktrees(cwd, flowId);
+      for (const rt of Object.values(state.nodes)) rt.worktreePath = null;
+      state.preparingWorktreeGroups = undefined;
+    } catch (err) {
+      state = { ...state, reason: `${state.reason ?? state.status}. Worktree cleanup failed: ${String(err)}` };
+    }
+    input.onStateChange?.(state, { strictPersist: cancelled });
   }
   appendBoardEntrySafe(store, flowId, { kind: "done", speaker: "flow", target: "all", text: `[${state.status}] ${state.reason ?? state.spec.goal}` });
   return state;

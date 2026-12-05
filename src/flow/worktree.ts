@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -10,6 +11,18 @@ const safeToken = (s: string): string => s.replace(/[^a-zA-Z0-9._-]/g, "_");
 const worktreeRoot = (gitRoot: string, flowId: string): string => path.join(gitRoot, ".omp-enhance", "worktrees", safeToken(flowId));
 const flowRefPrefix = (flowId: string): string => `refs/omp-enhance/${safeToken(flowId)}`;
 const undoRefPrefix = (flowId: string): string => `refs/omp-enhance-undo/${safeToken(flowId)}`;
+
+function isolatedParent(cwd: string, flowId: string, checkout: string): string {
+  const project = resolveGitLayout(cwd).gitRoot;
+  const parent = resolveGitLayout(checkout).gitRoot;
+  const root = worktreeRoot(project, flowId);
+  const detached = runGit(parent, ["symbolic-ref", "-q", "HEAD"]);
+  const common = (dir: string) => git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+  if (parent === project || path.dirname(parent) !== root || detached.status !== 1 || common(parent) !== common(project)) {
+    throw new Error("Swarm continuation requires a detached checkout owned by this Flow.");
+  }
+  return parent;
+}
 
 function recordFlowUndoSnapshot(gitRoot: string, flowId: string, beforeSha: string, afterSha: string): void {
   const prefix = undoRefPrefix(flowId);
@@ -169,25 +182,25 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       for (const name of git(gitRoot, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0")) addPath(name);
       return [...changed].sort();
     },
-    async prepareNodeWorktree({ cwd, flowId, nodeId, baseCommitSha }) {
+    async prepareNodeWorktree({ cwd, flowId, nodeId, baseCommitSha, resumePath }) {
       const { gitRoot, relSubdir } = resolveGitLayout(cwd);
       const lockKey = `${gitRoot}::${safeToken(flowId)}::${safeToken(nodeId)}`;
       return await withKeyLock(prepareLocks, lockKey, async () => {
+        if (resumePath) {
+          isolatedParent(cwd, flowId, resumePath);
+          const baseRef = git(gitRoot, ["rev-parse", "--verify", `${flowRefPrefix(flowId)}/base`]).trim();
+          return { worktreePath: resumePath, baseRef };
+        }
         // Read-only migration support for a pre-Wave-1 checkpoint that already landed a wave.
         const legacy = runGit(gitRoot, ["rev-parse", "--verify", `${flowRefPrefix(flowId)}/landed`]);
         const baseRef = baseCommitSha ?? (legacy.ok ? legacy.stdout : captureOrGetBaseRef(gitRoot, flowId));
         const root = worktreeRoot(gitRoot, flowId); mkdirSync(root, { recursive: true });
-        const wtPath = path.join(root, safeToken(nodeId));
-        git(gitRoot, ["update-ref", `refs/omp-enhance-bases/${safeToken(flowId)}/${safeToken(nodeId)}`, baseRef]);
-        if (existsSync(wtPath)) {
-          const curHead = runGit(wtPath, ["rev-parse", "--verify", "HEAD"]);
-          if (curHead.ok && curHead.stdout === baseRef) {
-            const scopedPath = relSubdir ? path.join(wtPath, relSubdir) : wtPath;
-            if (relSubdir && !existsSync(scopedPath)) mkdirSync(scopedPath, { recursive: true });
-            return { worktreePath: scopedPath, baseRef };
-          }
-          removeWorktreeSafe(gitRoot, wtPath);
-        }
+        // Resume uses the path persisted on the node. A new allocation must
+        // never adopt an invalidated checkout, even when HEAD still matches.
+        const name = safeToken(nodeId);
+        const token = existsSync(path.join(root, name)) ? `${name}-${randomUUID()}` : name;
+        const wtPath = path.join(root, token);
+        git(gitRoot, ["update-ref", `refs/omp-enhance-bases/${safeToken(flowId)}/${token}`, baseRef]);
         runGit(gitRoot, ["worktree", "prune"]);
         const added = runGit(gitRoot, ["worktree", "add", "--detach", wtPath, baseRef]);
         if (!added.ok) throw new Error(`git worktree add failed for "${nodeId}": ${added.stderr}`);
@@ -208,7 +221,7 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
         ]);
       } else if (!diff.ok) throw new Error(diff.stderr || "Could not inspect staged candidate");
       const candidateCommitSha = git(gitRoot, ["rev-parse", "--verify", "HEAD"]).trim();
-      const commitRef = `${flowRefPrefix(flowId)}/${safeToken(nodeId)}`;
+      const commitRef = `${flowRefPrefix(flowId)}/nodes/${safeToken(nodeId)}-${candidateCommitSha}`;
       git(gitRoot, ["update-ref", commitRef, candidateCommitSha]);
       return { candidateCommitSha, commitRef };
     },
@@ -233,6 +246,16 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       } catch (error) {
         return { ok: false, mainWorkspaceModified: false, error: String(error) };
       }
+    },
+    async snapshotParkedParent({ cwd, flowId, worktreePath }) {
+      isolatedParent(cwd, flowId, worktreePath);
+      const parent = await this.prepareCandidateCommit({ worktreePath, flowId, nodeId: "_parked", summary: "Swarm fork base" });
+      return parent.candidateCommitSha;
+    },
+    advanceParkedParent({ cwd, flowId, worktreePath, commitSha }) {
+      const parent = isolatedParent(cwd, flowId, worktreePath);
+      git(parent, ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", commitSha]);
+      if (git(parent, ["rev-parse", "HEAD"]).trim() !== commitSha) throw new Error("Swarm parent advanced concurrently");
     },
     async prepareMergeCandidate({ cwd, flowId, nodeId, sourceRefs, baseCommitSha }) {
       const entries = Object.entries(sourceRefs).filter(([, ref]) => Boolean(ref));

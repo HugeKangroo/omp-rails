@@ -1,7 +1,7 @@
+import { forkParkedParent, lostSharedCheckout, prepareNodeMerge, prepareDefaultWorkspace } from "./swarm-workspace.ts";
 import { costBudgetPause } from "./budget-pause.ts";
-import { finishFlowDelivery, pendingSoloRevision } from "./delivery.ts";
+import { finishFlowDelivery, mergeCompletion, pendingLandingRevision, settleDelivery } from "./delivery.ts";
 import { addStageUsage, failedStageEvent, type StageUsage } from "./usage-ledger.ts";
-import { randomUUID } from "node:crypto";
 import {
   isWorkPackageNodeSpec, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec, type FlowMachineState, type GraphValidationResult, type MandateReuseAttestation,
 } from "../core/graph-types.ts";
@@ -94,21 +94,13 @@ export async function executeFlowGraph(
   if (input.initialState && state.startedAt) reconcileStoreHandoffUsage(state, input.store, input.mandate.id);
   if (input.signal?.aborted || input.observer?.isCancelled?.()) {
     state = { ...state, status: "cancelled", reason: "Cancelled by user.", endedAt: nowIso() };
-    return { status: "cancelled", cwd: input.cwd, steps: [], finalEnvelope: input.initialHandoff ?? null, reason: "Cancelled by user.", finalState: state };
+    if (state.pendingLanding) state = await settleDelivery(input, state);
+    return { status: "cancelled", cwd: input.cwd, steps: [], finalEnvelope: input.initialHandoff ?? null, reason: state.reason, finalState: state };
   }
 
-  const canUseFlowSandbox = Boolean(
-    input.worktreeManager?.hasGitHead?.(input.cwd)
-    && input.worktreeManager.prepareFlowSandbox
-    && state.spec.policies.workspaceStrategy === "auto_worktree"
-    && input.validation.hasWritableNodes
-    && !input.validation.usesWorktree
-    && !state.spec.nodes.some((n) => n.kind === "merge"),
-  );
-  const flowSandbox = canUseFlowSandbox
-    ? await input.worktreeManager!.prepareFlowSandbox!({ cwd: input.cwd, flowId: input.flowId })
-    : null;
-  const defaultExecCwd = flowSandbox?.sandboxCwd ?? input.cwd;
+  let workspace = await prepareDefaultWorkspace(input, state, isRo);
+  const flowSandbox = workspace?.kind === "flow" ? workspace : null;
+  let defaultExecCwd = workspace?.sandboxCwd ?? input.cwd;
 
   const queue: FlowEvent[] = [];
   const inFlight = new Map<string, Promise<void>>();
@@ -186,10 +178,14 @@ export async function executeFlowGraph(
       const wt = await manager.prepareNodeWorktree({
         cwd: input.cwd, flowId: input.flowId, nodeId: cmd.nodeId, baseCommitSha: pinned,
       });
+      if (isInternalAbort()) return;
       state.nodes[cmd.nodeId]!.worktreePath = wt.worktreePath;
       return runPinned(wt.worktreePath);
     }
     const effCwd = cmd.worktreePath ?? defaultExecCwd;
+    if (!cmd.worktreePath && workspace?.kind === "shared" && !isRoleReadOnly(baseRole)) {
+      state.nodes[cmd.nodeId]!.worktreePath = effCwd;
+    }
     const isWpNode = isWorkPackageNodeSpec(spec);
     const baseInitialHo = wpCoord.getInitialHandoff(spec.id, spec.parentGroupId) ?? input.initialHandoff ?? null;
     const upstreamHandoff = resolveUpstreamHandoff(state, spec, baseInitialHo);
@@ -310,7 +306,7 @@ export async function executeFlowGraph(
     await settleNodeHandoff({
       cwd: effCwd, nodeSpec: spec, stageId: cmd.stageId, attempt: cmd.attempt, repairRound: cmd.repairRound,
       authorRole: effRole, mandate: currentMandate, envelope: env, sessionWarm: res.sessionWarm,
-      worktreePath: cmd.worktreePath,
+      worktreePath: state.nodes[cmd.nodeId]!.worktreePath ?? cmd.worktreePath,
       nodeSignal, isInternalAbort,
     });
   };
@@ -338,18 +334,19 @@ export async function executeFlowGraph(
         case "PREPARE_WORKTREE":
           launchAsync(cmd.nodeId, async (_sig, isInternalAbort) => {
             if (!input.worktreeManager) throw new Error(`Worktree manager unavailable for node "${cmd.nodeId}".`);
+            const baseCommitSha = await forkParkedParent(input.worktreeManager, state, cmd.nodeId, defaultExecCwd) ?? cmd.baseCommitSha;
             const wt = await input.worktreeManager.prepareNodeWorktree({
               cwd: input.cwd, flowId: input.flowId, nodeId: cmd.worktreeGroup ?? cmd.nodeId,
-              ...(cmd.baseCommitSha ? { baseCommitSha: cmd.baseCommitSha } : {}),
+              ...(baseCommitSha ? { baseCommitSha } : {}),
             });
             if (isInternalAbort()) return;
             pushEvent({
               type: "NODE_WORKTREE_READY",
-              nodeId: cmd.nodeId,
+              nodeId: cmd.nodeId, stageId: cmd.stageId,
               ...(cmd.worktreeGroup ? { worktreeGroup: cmd.worktreeGroup } : {}),
               worktreePath: wt.worktreePath,
             });
-          });
+          }, cmd.stageId);
           break;
         case "DISPATCH_ROLE_NODE":
           runRoleDispatch(cmd);
@@ -395,30 +392,14 @@ export async function executeFlowGraph(
           }, cmd.stageId);
           break;
         case "RUN_MERGE_NODE":
-          launchAsync(cmd.nodeId, async (_nodeSignal, isInternalAbort) => {
+          launchAsync(cmd.nodeId, async (nodeSignal, isInternalAbort) => {
             if (!input.worktreeManager) throw new Error(`Worktree manager unavailable for merge node "${cmd.nodeId}".`);
-            const m = await input.worktreeManager.prepareMergeCandidate({
-              cwd: input.cwd, flowId: input.flowId, nodeId: cmd.nodeId,
-              sourceRefs: cmd.sourceRefs, baseCommitSha: cmd.baseCommitSha,
-            });
-            const conflicts = m.ok ? [] : m.conflicts ?? [];
+            const mandate = resolveLiveMandate();
+            const m = await prepareNodeMerge(input.worktreeManager, () => state, defaultExecCwd, cmd, nodeSignal);
             if (isInternalAbort()) return;
-            const handoff: HandoffEnvelope = {
-              id: `ho-merge-${randomUUID()}`, mandateId: input.mandate.id, mandateRev: input.mandate.rev,
-              parentHandoffId: null, fromRole: cmd.nodeId, toTarget: "user", verdict: m.ok ? "ready" : "needs_input",
-              summary: m.summary, artifacts: [], verifiedFacts: [], openRisks: conflicts,
-              ...(conflicts.length ? { questionsForUser: [`Resolve merge conflicts in: ${conflicts.join(", ")}`] } : {}),
-              feedbackForUpstream: null, observedUsage: { inputTokens: 0, outputTokens: 0, costUsd: 0 }, createdAt: nowIso(),
-            };
-            if (!input.store.isClosed()) input.store.saveHandoff(handoff);
-            pushEvent({
-              type: "MERGE_COMPLETED", nodeId: cmd.nodeId, stageId: cmd.stageId, ok: m.ok,
-              summary: m.summary, conflicts, handoff,
-              ...(m.ok ? {
-                mergedRef: m.commitRef, mergedCommitSha: m.candidateCommitSha,
-                pendingLanding: { mode: cmd.config.landingMode ?? "apply", baseRef: m.baseRef, candidateCommitSha: m.candidateCommitSha },
-              } : {}),
-            });
+            const event = mergeCompletion(cmd, mandate, m, nowIso());
+            if (!input.store.isClosed()) input.store.saveHandoff(event.handoff);
+            pushEvent(event);
           }, cmd.stageId);
           break;
         case "ABORT_NODE":
@@ -524,10 +505,10 @@ export async function executeFlowGraph(
         }), heldStageId);
       } else { pushEvent({ type: "NODE_SUCCEEDED", nodeId: resumeHeldSameRevId, stageId: heldStageId, handoff: heldEnv }); }
     } else {
-      if (flowSandbox && state.pendingLanding) syncLiveReuseAttestations();
+      if (state.pendingLanding) syncLiveReuseAttestations();
       pushEvent(state.status === "draft" ? { type: "FLOW_START" } : {
         type: "FLOW_RESUME", replyText: input.resumeReplyText, targetNodeId: input.resumeTargetNodeId,
-        revision: flowSandbox ? pendingSoloRevision(state, input) : undefined,
+        revision: pendingLandingRevision(state, input),
       });
     }
 
@@ -535,6 +516,10 @@ export async function executeFlowGraph(
       while (queue.length > 0 || pendingPatches.length > 0) {
         while (queue.length > 0) {
           const ev = queue.shift()!, out = transitionFlow(state, ev, nowIso(), { isRoleReadOnly: isRo });
+          if (workspace?.kind === "shared" && lostSharedCheckout(state, out.state, defaultExecCwd)) {
+            workspace = await prepareDefaultWorkspace(input, out.state, isRo);
+            defaultExecCwd = workspace?.sandboxCwd ?? input.cwd;
+          }
           state = out.state;
           recordFlowEventToDecisionTrail(input.cwd, input.flowId, ev, state, out.commands);
           const pause = costBudgetPause(state);
@@ -571,7 +556,7 @@ export async function executeFlowGraph(
 
   if (reconcileStoreHandoffUsage(state, input.store, input.mandate.id) && state.status !== "completed") input.onStateChange?.(state);
   const finalEnvelope = resolveFlowDeliveryEnvelope(state, input.store, input.initialHandoff);
-  state = await finishFlowDelivery(input, state, finalEnvelope, flowSandbox);
+  state = await finishFlowDelivery(input, state, finalEnvelope, state.spec.nodes.some(n => n.kind === "merge" && state.nodes[n.id]?.status !== "skipped") ? null : workspace);
   const resultStatus: FlowRunResult["status"] =
     state.status === "completed" || state.status === "waiting_input" || state.status === "interrupted" || state.status === "rejected_max_rounds" ||
     state.status === "stagnated" || state.status === "blocked" || state.status === "violation" || state.status === "aborted_by_supervisor" || state.status === "cancelled"

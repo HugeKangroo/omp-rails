@@ -1,4 +1,5 @@
-import { type GitFiles, hasWorkspaceParents, listGitFilesSync, shouldTrackInWorkspaceSnapshot } from "./git-files.ts";
+export { DEFAULT_SKIP_DIRS } from "./git-files.ts";
+import { DEFAULT_SKIP_DIRS, type GitFiles, hasWorkspaceParents, listGitFilesSync, shouldTrackInWorkspaceSnapshot } from "./git-files.ts";
 export { getGitHeadShaSync, listGitDirtyPathsSync, resolveGitRootSync } from "./git-files.ts";
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -10,10 +11,6 @@ export interface SnapshotWorkspaceOptions {
   includeGlobs?: readonly string[]; respectGitignore?: boolean; extraSkipDirs?: readonly string[];
   maxStreamHashBytes?: number; maxFullHashBytes?: number;
 }
-export const DEFAULT_SKIP_DIRS: ReadonlySet<string> = new Set([
-  ".git", "node_modules", ".omp-enhance", ".omp", ".venv", "venv",
-  "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "target", "dist", "build", ".next", ".turbo",
-]);
 export const MAX_STREAM_HASH_BYTES = 512 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024, sharedChunkBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
 const RACILY_CLEAN_WINDOW_MS = 2_000, MAX_HASH_CACHE_SIZE = 100_000, MAX_GLOB_CACHE_SIZE = 2_048;
@@ -174,7 +171,7 @@ export function snapshotGitFilesSync(
   for (const group of [files.tracked, files.others]) {
     for (const rel of group) {
       if (includeGlobs && !matchesGlobList(rel, includeGlobs)) continue;
-      if (group === files.others && extraSkips && rel.split("/").slice(0, -1).some(d => extraSkips.has(d))) continue;
+      if (!shouldTrackInWorkspaceSnapshot(rel, files, extraSkips)) continue;
       if (hasWorkspaceParents(cwd, rel, checked)) recordFile(snapshot, cwd, rel, limit, now);
     }
   }
@@ -231,9 +228,8 @@ export function shouldIncludeInWorkspaceSnapshot(cwd: string, relPath: string, o
   if (parts.includes("..") || path.isAbsolute(norm) || (options?.includeGlobs && !matchesGlobList(norm, options.includeGlobs))) return false;
   const files = listGitFilesSync(cwd, options?.respectGitignore !== false);
   if (files && !hasWorkspaceParents(cwd, norm, new Map())) return false;
-  if (files?.tracked.has(norm)) return true;
+  if (files) return shouldTrackInWorkspaceSnapshot(norm, files, extraSkips);
   if (parts.slice(0, -1).some(d => extraSkips?.has(d))) return false;
-  if (files) return shouldTrackInWorkspaceSnapshot(norm, files);
   const layers = options?.respectGitignore === false ? [] : loadRootGitignoreLayers(cwd);
   const exclude = options?.respectGitignore === false ? null : parseGitignoreFile(path.join(cwd, ".git/info/exclude"));
   for (let i = 0; i < parts.length; i++) {

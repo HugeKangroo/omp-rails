@@ -91,6 +91,7 @@ function createEntryHarness(cwd: string, root: string) {
     pi: { settings: {} },
   };
   ompEnhance(pi, {
+    pluginLockPath: path.join(root, "isolated-plugin-lock.json"),
     globalRolesDir: path.join(root, "global-roles"),
     builtinRolesDir: path.resolve(import.meta.dir, "../../roles"),
   });

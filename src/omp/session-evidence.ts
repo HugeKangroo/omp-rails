@@ -1,3 +1,4 @@
+import { isToolBlock } from "./turn-origin.ts";
 import { TurnTracker } from "../core/policy.ts";
 import type { ObservedToolCall } from "../core/types.ts";
 import { evaluateRoleBoundaryViolations } from "../flow/handoff.ts";
@@ -26,7 +27,7 @@ export function collectStageCalls(cur: ActiveTurnBindings, history: unknown): Ob
   for (const m of messages) {
     if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
     for (const part of m.content) {
-      if (record(part) && part.type === "toolCall" && typeof part.id === "string") argsByCallId.set(part.id, part.arguments ?? part.input ?? part.args);
+      if (record(part) && isToolBlock(part) && typeof part.id === "string") argsByCallId.set(part.id, part.arguments ?? part.input ?? part.args);
     }
   }
   const fallbackTracker = new TurnTracker();

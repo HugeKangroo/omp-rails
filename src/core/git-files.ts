@@ -28,6 +28,11 @@ export function resolveGitRootSync(cwd: string): string | null {
   }
 }
 
+export const DEFAULT_SKIP_DIRS: ReadonlySet<string> = new Set([
+  ".git", "node_modules", ".omp-enhance", ".omp", ".venv", "venv",
+  "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "target", "dist", "build", ".next", ".turbo",
+]);
+
 export interface GitFiles {
   root: string;
   tracked: Set<string>;
@@ -72,8 +77,11 @@ export function hasWorkspaceParents(cwd: string, rel: string, checked: Map<strin
   return valid;
 }
 
-export function shouldTrackInWorkspaceSnapshot(rel: string, files: GitFiles): boolean {
-  return files.tracked.has(rel) || files.others.has(rel);
+export function shouldTrackInWorkspaceSnapshot(rel: string, files: GitFiles, extraSkips?: ReadonlySet<string> | null): boolean {
+  if (files.tracked.has(rel)) return true;
+  if (!files.others.has(rel)) return false;
+  return !rel.split("/").slice(0, -1).some((dir, i) =>
+    extraSkips?.has(dir) || (DEFAULT_SKIP_DIRS.has(dir) && !(i === 0 && rel.startsWith(".omp/skills/"))));
 }
 
 export function getGitHeadShaSync(cwd: string): string | null {
@@ -121,7 +129,9 @@ export function gitRulePaths(cwd: string, files: GitFiles): string[] {
   addDir(base);
   const checked = new Map<string, boolean>();
   for (const group of [files.tracked, files.others]) {
-    for (const rel of group) if (hasWorkspaceParents(base, rel, checked)) addDir(path.dirname(path.join(base, rel)));
+    for (const rel of group) {
+      if (shouldTrackInWorkspaceSnapshot(rel, files) && hasWorkspaceParents(base, rel, checked)) addDir(path.dirname(path.join(base, rel)));
+    }
   }
   return [...paths].sort();
 }

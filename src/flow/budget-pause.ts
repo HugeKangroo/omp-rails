@@ -8,12 +8,13 @@ export type BudgetReply = "approve" | "cancel" | "revise" | "unclear";
 // question, condition or competing instruction is not authorization.
 const uncertain = [
   /\?|等一等|等等|稍等|暂缓|暂时|先等|先别|再说|考虑|犹豫|可能|也许|如果|要是|是否|还是|或者|吗|么|能否|可否|可以不|如何|为何|为什么|再确认|再考虑|暂且|待定|先问|先看看/,
-  /多少|多久|何时|哪[个里种些]|尚未|再决定|再确定|要不要|需不需要/,
+  /多少|多久|何时|哪[个里种些]|啥|尚未|再决定|再确定|要不要|需不需要/,
   /\b(?:wait|hold|later|maybe|perhaps|if|unless|whether|either|or|could|would|should|can|why|how|what|when|which)\b/,
 ];
 const denial = [
-  /不|别|勿|无需|拒绝|禁止|未同意|没批准|停支|停止花钱|停止支付|暂停|先停|省钱|免付|免费|零成本|零花费|禁止付费/,
-  /\b(?:no|not|never|without|avoid|refuse|deny|pause|stop spending|stop paying|only|free|pending|unsure)\b|n['’]t\b/,
+  /不|别|勿|无需|无须|免谈|作罢|算了|拒绝|禁止|未同意|没批准|停支|停止花钱|停止支付|暂停|先停|省钱|免付|免费|零成本|零花费|禁止付费/,
+  /(?:^|[^0-9])0+(?![0-9])|零/,
+  /\b(?:no|not|nothing|none|zero|never|without|avoid|refuse|deny|pause|stop spending|stop paying|only|free|pending|unsure)\b|n['’]t\b/,
 ];
 const cancel = /^(?:(?:算了|请|请帮我|直接)\s*,?\s*)?(?:取消|停止|停掉|中止|终止|放弃)(?:当前)?(?:任务|流程|执行)?(?:吧|了)?$/;
 const cancelEnglish = /^(?:no, *)?(?:please )?(?:cancel|abort|stop)(?: (?:the )?(?:task|flow))?$/;
@@ -28,7 +29,7 @@ const approve = [
 const revision = /^(?:改成|换成|改为|换为|改用|换用|加上|补充|增加|删除|修改|重写|重做|调整|(?:change|modify|add|remove|rewrite|redo|revise) )\s*\S/;
 // Free-form revision objects can contain a second spending instruction.
 // A financial qualifier needs a separate decision even without punctuation.
-const spending = /预算|花钱|花费|开支|支出|付费|付钱|付款|费用|报价|扣费|\b(?:budget|spend(?:ing)?|pay(?:ing)?|charge|costs?|price)\b/;
+const spending = /\p{Sc}|元|预算|花钱|花费|开支|支出|付费|付钱|付款|费用|报价|扣费|代币|令牌|tokens?|\b(?:budget|spend(?:ing)?|pay(?:ing)?|charge|costs?|price)\b/u;
 const competing = /取消|停止|停掉|中止|终止|放弃|但是|不过|除非|只要|先问|再决定|批准|同意|追加预算|\b(?:cancel|abort|stop|but|instead|however|except|approve)\b/;
 const prefix = /^(?:(?:好(?:的)?|行|可以|嗯|没问题|ok(?:ay)?|yes|yeah|yep|sure|alright|got it|sounds good|fine)(?: *, *| +)|please +|请)/;
 const suffix = /(?: *, *| +)(?:谢谢|感谢|thanks|thank you|please)$/;

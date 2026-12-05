@@ -16,7 +16,7 @@ function inventory(cwd: string) {
  * Git status can hide changed bytes via clean filters, index flags or ignored skills. */
 export class WorkspaceSnapshotCursor {
   private rules: string | undefined;
-  constructor(cwd: string, public snapshot: Map<string, SnapshotEntry>) {
+  constructor(cwd: string, public snapshot: ReadonlyMap<string, SnapshotEntry>) {
     this.rules = inventory(cwd)?.rules;
   }
 

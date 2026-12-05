@@ -32,7 +32,7 @@ function makeRole(id: string): RoleSpec {
 }
 
 describe("Phase 47 — Batch 2 L1/L2/L3 Authority Boundaries, Synthetic/Empty Turn Detection, No-Progress Cap & Git Incremental Snapshots", () => {
-  test("1. Direct Advisor agent is blocked on mutating Enhance tools; Indirect Advisor turn allows L1/L2 (coordinator-attributed) and hard-blocks L3 (resume/revise/pause/cancel)", async () => {
+  test("1. Advisor turns may read status but cannot steer, revise, resume, pause or cancel", async () => {
     const cwd = mkdtempSync(path.join(os.tmpdir(), "omp-p47-auth-"));
     try {
       const handlers = new Map<string, Array<(ev: any, ctx: any) => Promise<any> | any>>();
@@ -108,12 +108,11 @@ describe("Phase 47 — Batch 2 L1/L2/L3 Authority Boundaries, Synthetic/Empty Tu
       const stOut = JSON.parse((await tools.get("enhance_flow_status").execute("t1", { flowId: "flw-trailer", cwd }, undefined, undefined, ctx)).content[0].text);
       expect(stOut.status).toBe("waiting_input");
 
-      // L2: pure supplement is ALLOWED and transparently attributed as coordinator
+      // A supplement can write the steer queue, so it needs the same authority.
       const supOut = JSON.parse((await tools.get("enhance_flow_steer").execute("t2", {
         flowId: "flw-trailer", cwd, steerMode: "supplement", message: "Advisor noted close-up framing option",
       }, undefined, undefined, ctx)).content[0].text);
-      expect(supOut.ok).toBe(true);
-      expect(supOut.steerSource).toBe("coordinator");
+      expect(supOut).toMatchObject({ ok: false, blockedByAuthorityGuard: true, turnOrigin: "advisor" });
 
       // L3: revise, resume, pause, cancel are ALL HARD-BLOCKED on Advisor-triggered turn!
       for (const l3Call of [

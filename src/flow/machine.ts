@@ -13,7 +13,7 @@ import {
   areNodeDependenciesSatisfied, areWaitingNodesSingleGroup, buildFlowGraphSnapshot, cloneState, computeHumanOptionsSig, dispatchSingleNode,
   emitTerminalCleanup, evaluateFlowSettlement, formatWaitingNodesReason, getNodeSpec, getUnmetResumeDependencies,
   handleMandateRevised, handleRejection, handleResilienceRecovery, makeNodeRuntime, normalizeWaitingQuestionKeyText,
-  scheduleReadyNodes, type MachineTransitionOptions,
+  scheduleReadyNodes, suspendRunningNodes, type MachineTransitionOptions,
 } from "./machine-helpers.ts";
 import { syncWorkPackagesOnState } from "./work-packages.ts";
 import type { RoleSpec } from "../core/types.ts";
@@ -176,6 +176,8 @@ export function transitionFlow(
       next.status = "running";
       next.endedAt = null;
       next.reason = undefined;
+      // Older suspended checkpoints could retain waiters for aborted work.
+      delete next.preparingWorktreeGroups;
       if (pause) beginApprovedSegment(next, nowIso);
       if (event.revision) {
         handleMandateRevised(next, event.revision, commands, nowIso);
@@ -238,16 +240,9 @@ export function transitionFlow(
     }
     case "FLOW_BUDGET_PAUSE": {
       if (next.status !== "running") return unchanged();
-      let targetPauseId: string | undefined = event.nodeId && next.nodes[event.nodeId] ? event.nodeId : undefined;
-      for (const id of next.nodeOrder) {
-        const rt = next.nodes[id]!;
-        if (rt.status === "running") {
-          if (id !== event.nodeId) commands.push({ type: "ABORT_NODE", nodeId: id, reason: event.reason });
-          rt.status = "ready";
-          rt.activeStageId = null;
-        }
-        if (!targetPauseId && rt.status === "ready" && getNodeSpec(next, id)?.kind !== "human") targetPauseId = id;
-      }
+      suspendRunningNodes(next, commands, event.reason, event.nodeId);
+      const targetPauseId = event.nodeId && next.nodes[event.nodeId] ? event.nodeId
+        : next.nodeOrder.find(id => next.nodes[id]!.status === "ready" && getNodeSpec(next, id)?.kind !== "human");
       if (targetPauseId) {
         const pRt = next.nodes[targetPauseId]!;
         if (event.handoff) {
@@ -281,17 +276,7 @@ export function transitionFlow(
         rt.critiquedWorkspaceFingerprint = null;
       }
       if (event.pendingRepairFeedback) rt.lastRepairFeedback = event.pendingRepairFeedback;
-      rt.status = "ready";
-      rt.activeStageId = null;
-      for (const id of next.nodeOrder) {
-        if (id === event.nodeId) continue;
-        const sibling = next.nodes[id]!;
-        if (sibling.status === "running") {
-          commands.push({ type: "ABORT_NODE", nodeId: id, reason: "Paused while flow awaits user input adjudication." });
-          sibling.status = "ready";
-          sibling.activeStageId = null;
-        }
-      }
+      suspendRunningNodes(next, commands, "Paused while flow awaits user input adjudication.", event.nodeId);
       next.lastHandoffId = event.handoff.id;
       next.status = "interrupted";
       next.pendingInputHeld = true;
@@ -301,7 +286,7 @@ export function transitionFlow(
     }
     case "NODE_WORKTREE_READY": {
       const rt = next.nodes[event.nodeId];
-      if (!rt || next.status !== "running") return { state: next, commands };
+      if (!rt || next.status !== "running" || (event.stageId && rt.activeStageId !== event.stageId)) return unchanged();
       const groupKey = event.worktreeGroup ?? getNodeSpec(next, event.nodeId)?.worktreeGroup;
       const waiters = groupKey && next.preparingWorktreeGroups?.[groupKey]
         ? [...next.preparingWorktreeGroups[groupKey]!]
@@ -461,16 +446,7 @@ export function transitionFlow(
         } else {
           rt.status = "waiting_input"; rt.activeStageId = null; rt.lastError = msg;
           rt.questionsForUser = [`合并冲突文件 (${conflictList || "见摘要"})，请确认保留策略或手动解决后继续。`];
-          for (const id of next.nodeOrder) {
-            if (id === event.nodeId) continue;
-            const sibling = next.nodes[id]!;
-            if (sibling.status === "running") {
-              commands.push({ type: "ABORT_NODE", nodeId: id, reason: "Paused while flow resolves merge conflict." });
-              sibling.status = "ready";
-              sibling.activeStageId = null;
-              if (sibling.sessionResidency === "none") sibling.sessionResidency = "disposed";
-            }
-          }
+          suspendRunningNodes(next, commands, "Paused while flow resolves merge conflict.");
           next.status = "waiting_input"; next.reason = msg;
           commands.push({ type: "WAKE_COORDINATOR", kind: "conflict", summary: msg, nodeId: event.nodeId });
         }

@@ -168,7 +168,7 @@ describe("Phase 1: flow/graph compiler & static linter", () => {
 });
 
 describe("Phase 1: flow/machine pure HFSM transitions", () => {
-  test("parallel fan-out, targeted invalidation preserves healthy sibling, and warm session reuse", () => {
+  test("parallel fan-out, targeted invalidation replaces the dirty checkout and preserves the healthy warm sibling", () => {
     const roles = makeRolesMap();
     const isRo = (id: string) => id === "planner" || id === "reviewer";
     const spec = compileContractParallelVerify({
@@ -221,7 +221,7 @@ describe("Phase 1: flow/machine pure HFSM transitions", () => {
     st = out.state;
     expect(out.commands.some((c) => c.type === "DISPATCH_ROLE_NODE" && c.nodeId === "reviewer")).toBe(true);
 
-    // Reviewer rejects ONLY core-fix -> core-fix re-dispatched with reuseSession=true, ui-fix stays succeeded!
+    // The old core session is bound to its obsolete cwd. Keep only the healthy sibling warm.
     out = transitionFlow(st, {
       type: "NODE_REJECTED",
       nodeId: "reviewer",
@@ -236,8 +236,21 @@ describe("Phase 1: flow/machine pure HFSM transitions", () => {
     expect(st.nodes["merge"]!.status).toBe("pending");
     expect(st.nodes["gate"]!.status).toBe("pending");
     expect(st.nodes["reviewer"]!.status).toBe("pending");
+    expect(st.nodes["ui-fix"]!.sessionResidency).toBe("warm");
+    expect(st.nodes["core-fix"]!.worktreePath).toBeNull();
+    expect(st.nodes["core-fix"]!.commitRef).toBeNull();
+    expect(out.commands.some(c => c.type === "DISPOSE_SESSION" && c.nodeId === "core-fix")).toBe(true);
+    const replacement = out.commands.find(c => c.type === "PREPARE_WORKTREE" && c.nodeId === "core-fix")!;
+    expect(replacement.type).toBe("PREPARE_WORKTREE");
+    const stale = transitionFlow(st, {
+      type: "NODE_WORKTREE_READY", nodeId: "core-fix", stageId: "obsolete", worktreePath: "/wt/core",
+    }, NOW);
+    expect(stale.commands).toEqual([]);
+    out = transitionFlow(st, {
+      type: "NODE_WORKTREE_READY", nodeId: "core-fix", stageId: st.nodes["core-fix"]!.activeStageId!, worktreePath: "/wt/repaired",
+    }, NOW, { isRoleReadOnly: isRo });
     const redispatch = out.commands.find((c) => c.type === "DISPATCH_ROLE_NODE" && c.nodeId === "core-fix");
-    expect(redispatch && redispatch.type === "DISPATCH_ROLE_NODE" && redispatch.reuseSession).toBe(true);
+    expect(redispatch).toMatchObject({ reuseSession: false, worktreePath: "/wt/repaired" });
     expect(redispatch && redispatch.type === "DISPATCH_ROLE_NODE" && redispatch.repairFeedback).toContain("null check");
 
     const snap = buildFlowGraphSnapshot(st);

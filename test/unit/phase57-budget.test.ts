@@ -236,7 +236,7 @@ describe("Wave 1 budget intent and accounting", () => {
       cwd: f.cwd, getAllTools: () => [], getActiveTools: () => [],
       registerTool(tool: Registered) { tools.set(tool.name, tool); },
     };
-    const hub = createWorkspaceHub(pi, { builtinRolesDir: path.resolve(import.meta.dir, "../../roles"), globalRolesDir: path.join(f.cwd, "none") });
+    const hub = createWorkspaceHub(pi, { pluginLockPath: path.join(f.cwd, "isolated-plugin-lock.json"), builtinRolesDir: path.resolve(import.meta.dir, "../../roles"), globalRolesDir: path.join(f.cwd, "none") });
     cleanups.push(() => hub.disposeAll());
     registerEnhanceTools(pi, hub);
     const branch = [{ role: "user", content: "不取消，也不要修改，别再花钱" }];
