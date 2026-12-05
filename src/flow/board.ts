@@ -1,3 +1,4 @@
+import { excludedBatchNodes } from "./swarm-selection.ts";
 import path from "node:path";
 import type { FlowBoardEntry, FlowEvent, FlowMachineState, FlowNodeSpec, NodeBrief } from "../core/graph-types.ts";
 import { verifyArtifactDigest, snapshotWorkspace } from "../core/fs.ts";
@@ -201,9 +202,13 @@ export function finalizeMandateOrBlockState(state: FlowMachineState, store: Enha
     const staleAncs = collectStaleMandateRootNodeIds(state, guard.latestMandate.rev);
     if (staleAncs.length > 0) return { ...state, status: "blocked", reason: `Upstream node(s) [${staleAncs.join(", ")}] hold unattested receipts older than Mandate rev ${guard.latestMandate.rev}.` };
   }
-  const roles = Object.values(state.roleSnapshots ?? {}), scopes = state.nodeOrder.map((id) => state.nodes[id]?.lastHandoff?.verificationScope).filter(Boolean);
-  const extraAcceptance = state.spec.nodes.filter((n) => state.nodes[n.id]?.status !== "skipped").flatMap((n) => (n.brief && typeof n.brief === "object" ? n.brief.acceptance : []));
-  const diskErr = verifyFinalFlowContracts({ cwd: verificationCwd ?? state.cwd, mandate: guard.latestMandate, initialMandateRev: state.initialMandateRev, roles, extraCoverage: state.spec.nodes.flatMap((n) => n.expectedCoverage ?? []), extraContracts: state.spec.nodes.flatMap((n) => n.evidenceContracts ?? []), extraAcceptance, finalEnvelope, scopes: scopes.length > 0 ? scopes : [finalEnvelope?.verificationScope] });
+  const excluded = excludedBatchNodes(state);
+  const active = state.spec.nodes.filter(n => !excluded.has(n.id) && !(n.workPackageId && state.nodes[n.id]?.status === "skipped"));
+  const roles = Object.values(state.roleSnapshots ?? {}).filter(role =>
+    active.some(n => n.role === role.id) || !state.spec.nodes.some(n => n.role === role.id));
+  const scopes = active.map(n => state.nodes[n.id]?.lastHandoff?.verificationScope).filter(Boolean);
+  const extraAcceptance = active.filter(n => state.nodes[n.id]?.status !== "skipped").flatMap((n) => (n.brief && typeof n.brief === "object" ? n.brief.acceptance : []));
+  const diskErr = verifyFinalFlowContracts({ cwd: verificationCwd ?? state.cwd, mandate: guard.latestMandate, initialMandateRev: state.initialMandateRev, roles, extraCoverage: active.flatMap((n) => n.expectedCoverage ?? []), extraContracts: active.flatMap((n) => n.evidenceContracts ?? []), extraAcceptance, finalEnvelope, scopes: scopes.length > 0 ? scopes : [finalEnvelope?.verificationScope] });
   if (diskErr) return { ...state, status: "failed", reason: diskErr };
   return state;
 }

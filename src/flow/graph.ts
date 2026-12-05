@@ -125,28 +125,7 @@ export function validateFlowGraph(input: {
   const writableRoleByNode = new Map<string, RoleSpec>();
   validateNodeConfigs(spec.nodes, byId, roles, issues, writableRoleByNode);
 
-  // Kahn's topological sort + wave assignment
-  const inDeg = new Map<string, number>();
-  const children = new Map<string, string[]>();
-  for (const n of spec.nodes) { inDeg.set(n.id, 0); children.set(n.id, []); }
-  for (const n of spec.nodes) {
-    for (const dep of n.dependsOn) {
-      if (byId.has(dep) && dep !== n.id) { inDeg.set(n.id, (inDeg.get(n.id) ?? 0) + 1); children.get(dep)!.push(n.id); }
-    }
-  }
-  const queue = spec.nodes.filter((n) => (inDeg.get(n.id) ?? 0) === 0).map((n) => { waveByNode[n.id] = 0; return n.id; });
-  const topo: string[] = [];
-  while (queue.length > 0) {
-    const id = queue.shift()!;
-    topo.push(id);
-    const curWave = waveByNode[id] ?? 0;
-    for (const childId of children.get(id) ?? []) {
-      waveByNode[childId] = Math.max(waveByNode[childId] ?? 0, curWave + 1);
-      const nextDeg = (inDeg.get(childId) ?? 1) - 1;
-      inDeg.set(childId, nextDeg);
-      if (nextDeg === 0) queue.push(childId);
-    }
-  }
+  const { topo, waves } = graphWaves(spec.nodes, waveByNode);
   if (topo.length < byId.size) {
     issues.push({ code: "cycle_detected", message: `Cycle detected in Flow dependsOn edges involving: ${spec.nodes.filter((n) => !topo.includes(n.id)).map((n) => n.id).join(", ")}.` });
   }
@@ -223,12 +202,6 @@ export function validateFlowGraph(input: {
     }
   }
 
-  const waves: string[][] = [];
-  for (const id of topo) {
-    const w = waveByNode[id] ?? 0;
-    while (waves.length <= w) waves.push([]);
-    waves[w]!.push(id);
-  }
   const hasWritableNodes = writableRoleByNode.size > 0;
   const usesWorktree = Object.values(effectiveWorkspaceByNode).some((w) => w === "worktree");
   const leaseMode: FlowLeaseMode = !hasWritableNodes ? "read" : usesWorktree ? "write_worktree" : "write_main";
@@ -299,6 +272,44 @@ export function validateGraphPatch(input: {
     }
   }
 
-  const base = validateFlowGraph({ spec: { ...currentSpec, nodes: nextNodes }, roles, isGitRepo, skippedNodeIds, ...(parkedNodeIds ? { parkedNodeIds } : {}) });
+  // Settled children cannot run alongside the next batch. They still own
+  // their receipts and must pass normal scope and delivery validation.
+  const inactive = new Set(parkedNodeIds);
+  for (const n of currentSpec.nodes) {
+    if (n.workPackageId && (nodeStatuses[n.id] === "succeeded" || skippedNodeIds.has(n.id))) inactive.add(n.id);
+  }
+  const base = validateFlowGraph({ spec: { ...currentSpec, nodes: nextNodes }, roles, isGitRepo, skippedNodeIds, parkedNodeIds: inactive });
   return issues.length > 0 ? { ...base, ok: false, issues: [...issues, ...base.issues] } : base;
+}
+
+export function graphWaves(nodes: readonly FlowNodeSpec[], waveByNode: Record<string, number> = {}) {
+  // Kahn's topological sort + wave assignment
+  const inDeg = new Map<string, number>();
+  const children = new Map<string, string[]>();
+  for (const n of nodes) { inDeg.set(n.id, 0); children.set(n.id, []); }
+  for (const n of nodes) {
+    for (const dep of n.dependsOn) {
+      if (inDeg.has(dep) && dep !== n.id) { inDeg.set(n.id, (inDeg.get(n.id) ?? 0) + 1); children.get(dep)!.push(n.id); }
+    }
+  }
+  const queue = nodes.filter((n) => (inDeg.get(n.id) ?? 0) === 0).map((n) => { waveByNode[n.id] = 0; return n.id; });
+  const topo: string[] = [];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    topo.push(id);
+    const curWave = waveByNode[id] ?? 0;
+    for (const childId of children.get(id) ?? []) {
+      waveByNode[childId] = Math.max(waveByNode[childId] ?? 0, curWave + 1);
+      const nextDeg = (inDeg.get(childId) ?? 1) - 1;
+      inDeg.set(childId, nextDeg);
+      if (nextDeg === 0) queue.push(childId);
+    }
+  }
+  const waves: string[][] = [];
+  for (const id of topo) {
+    const w = waveByNode[id] ?? 0;
+    while (waves.length <= w) waves.push([]);
+    waves[w]!.push(id);
+  }
+  return { topo, waves, waveByNode };
 }

@@ -98,7 +98,7 @@ export function discoverRolesWithDiagnostics(options: DiscoverRolesOptions): { r
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         if (options.strict || source === "builtin") throw new Error(`Failed to load role ${filePath}: ${detail}`);
-        diagnostics.push({ filePath, source, error: detail });
+        diagnostics.push({ roleId: stem, filePath, source, error: detail });
       }
     }
   }
@@ -177,6 +177,7 @@ export function cloneRoleSpec(input: {
       ...(s.exit.requiredChecks ? { requiredChecks: [...s.exit.requiredChecks] } : {}),
       ...(s.exit.expectedCoverage ? { expectedCoverage: structuredClone(s.exit.expectedCoverage) } : {}),
       ...(s.exit.evidenceContracts ? { evidenceContracts: structuredClone(s.exit.evidenceContracts) } : {}),
+      ...(s.exit.checkAssertions ? { checkAssertions: structuredClone(s.exit.checkAssertions) } : {}),
       ...(s.exit.requireTestExecution !== undefined ? { requireTestExecution: s.exit.requireTestExecution } : {}),
       ...(s.exit.requireCommandVerification !== undefined ? { requireCommandVerification: s.exit.requireCommandVerification } : {}),
       ...(s.exit.requireAlgoDeliverables !== undefined ? { requireAlgoDeliverables: s.exit.requireAlgoDeliverables } : {}),
@@ -217,7 +218,9 @@ export function scaffoldRoleFile(input: {
     "  不把“已编写”等同于“已验证”，不擅自放宽原始验收标准。",
     "method:", "  - 对齐目标、硬约束与验收标准", "  - 阅读真实代码与数据，实施最小且可验证的变更", "  - 运行对应验证命令并如实汇总产物与未测边界",
     ...(input.readOnly ? ["permissions:", `  tools: [${DEFAULT_READONLY_TOOLS.map((t) => JSON.stringify(t)).join(", ")}]`, "  writable: []", '  protected: ["**"]'] : []),
-    "# exit:", "#   require_tool_evidence: true", "#   criteria:", "#     - 核心验收条件均有真实执行记录支撑",
+    "# exit:", "#   require_tool_evidence: true",
+    "#   check_assertions:", "#     - { id: score, file_path: metrics.json, field: eval.score, op: gte, value: 0.9 }",
+    "#   criteria:", "#     - 核心验收条件均有真实执行记录支撑",
   ];
   const yamlText = `${lines.join("\n")}\n`, source = inferRoleSource(input.targetDir, input.globalRolesDir);
   const validated = parseRoleYaml(yamlText, source, filePath);

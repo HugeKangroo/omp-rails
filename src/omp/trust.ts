@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { hostTrust } from "./host-adapter.ts";
 
 export interface TrustStoreData {
   version: 1;
@@ -110,22 +111,8 @@ export function evaluateWorkspaceTrust(input: {
   const explicitlyTrusted = store.trustedProjects.some((p) => sameProjectPath(p, resolvedTarget));
   const explicitlyUntrusted = store.untrustedProjects.some((p) => sameProjectPath(p, resolvedTarget));
 
-  let trusted: boolean;
-  if (explicitlyUntrusted) {
-    trusted = false;
-  } else if (explicitlyTrusted) {
-    trusted = true;
-  } else if (isOrigin) {
-    trusted = typeof input.ctx?.isProjectTrusted === "function"
-      ? (input.ctx.isProjectTrusted.length >= 1
-          ? Boolean(input.ctx.isProjectTrusted(resolvedTarget))
-          : Boolean(input.ctx.isProjectTrusted()))
-      : true;
-  } else if (typeof input.ctx?.isProjectTrusted === "function" && input.ctx.isProjectTrusted.length >= 1) {
-    trusted = Boolean(input.ctx.isProjectTrusted(resolvedTarget));
-  } else {
-    trusted = false;
-  }
+  const sameContext = isOrigin && (!input.ctx?.cwd || sameProjectPath(input.ctx.cwd, resolvedTarget));
+  const trusted = !explicitlyUntrusted && (explicitlyTrusted || hostTrust(input.ctx, resolvedTarget, sameContext));
 
   const skippedCustomizations = trusted ? [] : detectProjectCustomizations(resolvedTarget);
   const trustNotice = !trusted && (!isOrigin || skippedCustomizations.length > 0)

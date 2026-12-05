@@ -307,7 +307,7 @@ export class EnhanceStore {
     const db = this.writeConn(true)!, inputDigest = job.inputDigest ?? computeJobInputDigest(job.command, job.cwd);
     return db.transaction(() => reserveBackgroundJobTx(db, { job, ownerStartToken, inputDigest, ts: nowIso(), persistReserved: (j) => this.saveJob(j) })).immediate();
   }
-  transitionJobStatus(jobId: string, expectedStatuses: readonly JobStatus[], patch: { status: JobStatus; exitCode?: number | null; endedAt?: string | null }): BackgroundJob | null {
+  transitionJobStatus(jobId: string, expectedStatuses: readonly JobStatus[], patch: Parameters<typeof runTransitionJobStatusTx>[3]): BackgroundJob | null {
     const db = this.writeConn(false);
     return db ? db.transaction(() => runTransitionJobStatusTx(db, jobId, expectedStatuses, patch)).immediate() : null;
   }

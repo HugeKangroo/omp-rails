@@ -1,11 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { DEFAULT_FLOW_POLICIES, type FlowGraphSpec } from "../../src/core/graph-types.ts";
-import { EnhanceStore } from "../../src/core/store.ts";
-import type { HandoffEnvelope, RoleSpec } from "../../src/core/types.ts";
+import { cleanupSwarmFixtures, fixture, git, judge, read, writer } from "./swarm-fixtures.ts";
 import { executeFlowGraph, type ExecuteFlowGraphInput } from "../../src/flow/executor.ts";
 import { validateFlowGraph } from "../../src/flow/graph.ts";
 import { createInitialFlowState } from "../../src/flow/machine.ts";
@@ -13,49 +9,7 @@ import { createWorkPackageCoordinator } from "../../src/flow/work-packages.ts";
 import { createGitWorktreeManager } from "../../src/flow/worktree.ts";
 import { changedFiles } from "./delivery-fixtures.ts";
 
-const writer: RoleSpec = {
-  id: "writer", name: "Writer", description: "Write", source: "builtin", filePath: "writer.yaml", contentSha256: "fixture",
-  model: "inherit", method: [], stance: "write",
-  permissions: { tools: ["read", "write"], writable: ["**"], protected: [".git/**"] },
-  exit: { requireToolEvidence: false, criteria: [] },
-};
-const judge: RoleSpec = {
-  ...writer, id: "reviewer", stance: "read", permissions: { tools: ["read"], writable: [], protected: [".git/**"] },
-};
-const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trimEnd();
-const read = (cwd: string, name: string) => readFileSync(path.join(cwd, name), "utf8");
-const clean: Array<() => void> = [];
-afterEach(() => { while (clean.length) clean.pop()!(); });
-
-function fixture(mixed: boolean) {
-  const cwd = mkdtempSync(path.join(tmpdir(), "wave1-swarm-"));
-  clean.push(() => rmSync(cwd, { recursive: true, force: true }));
-  git(cwd, "init", "-q");
-  git(cwd, "config", "user.name", "Fixture");
-  git(cwd, "config", "user.email", "test@local");
-  git(cwd, "commit", "--allow-empty", "-qm", "base");
-  const store = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
-  clean.push(() => store.close());
-  const flowId = "swarm", mandate = store.upsertMandate({ flowId, goal: "Deliver files" });
-  const roles = new Map([[writer.id, writer], [judge.id, judge]]);
-  const spec: FlowGraphSpec = {
-    version: 1, preset: "custom", goal: mandate.goal, deliveryNodeId: "lead",
-    nodes: [{ id: "lead", kind: "role", role: writer.id, dependsOn: [], workspace: "inherit", writableScope: ["docs/**"] }],
-    policies: { ...DEFAULT_FLOW_POLICIES, maxConcurrency: 4, soloBlindCritiqueMode: "off" },
-  };
-  if (mixed) spec.nodes.push(
-    { id: "other", kind: "role", role: writer.id, dependsOn: [], workspace: "worktree", writableScope: ["other.txt"] },
-    { id: "merge", kind: "merge", dependsOn: ["other"], merge: { sourceNodeIds: ["other"], landingMode: "apply" } },
-  );
-  const validation = validateFlowGraph({ spec, roles, isGitRepo: true });
-  expect(validation.issues).toEqual([]);
-  const receipt = (id: string): HandoffEnvelope => ({
-    id, mandateId: mandate.id, mandateRev: mandate.rev, parentHandoffId: null, fromRole: writer.id,
-    toTarget: "user", verdict: "ready", summary: "Reviewed", artifacts: [], verifiedFacts: [], openRisks: [],
-    feedbackForUpstream: null, observedUsage: null, createdAt: new Date().toISOString(),
-  });
-  return { cwd, flowId, mandate, store, roles, spec, validation, receipt };
-}
+afterEach(cleanupSwarmFixtures);
 
 test("single and batch admission reject grandchildren before patching, including non-prefixed derived IDs", async () => {
   const f = fixture(false);
@@ -106,12 +60,18 @@ for (const scenario of ["mixed graph", "node-only manager", "judge preview", "un
           expect(childDirs.has(ctx.cwd)).toBe(false);
           expect(existsSync(path.join(f.cwd, "docs"))).toBe(false);
           expect(existsSync(path.join(f.cwd, "other.txt"))).toBe(false);
-          write("docs/result.txt", read(ctx.cwd, "docs/a.txt") + read(ctx.cwd, "docs/b.txt"));
+          if (scenario === "judge preview") {
+            expect(existsSync(path.join(ctx.cwd, "docs/b.txt"))).toBe(false);
+            write("docs/result.txt", read(ctx.cwd, "docs/a.txt"));
+          } else write("docs/result.txt", read(ctx.cwd, "docs/a.txt") + read(ctx.cwd, "docs/b.txt"));
           if (scenario === "unreviewed parent edit") writeFileSync(path.join(ctx.cwd, "docs/extra.txt"), "undeclared");
           continued = true;
         } else if (ctx.role.id === judge.id) {
-          expect(read(ctx.cwd, "docs/a.txt")).toBe("a");
-          expect(read(ctx.cwd, "docs/b.txt")).toBe("b");
+          expect(ctx.upstreamHandoffs?.map(h => h.nodeId)).toEqual(["wp-1-1-writer", "wp-1-2-writer"]);
+          expect(ctx.taskPrompt).toContain("docs/a.txt");
+          expect(ctx.taskPrompt).toContain("docs/b.txt");
+          expect(existsSync(path.join(ctx.cwd, "docs/a.txt"))).toBe(false);
+          expect(existsSync(path.join(ctx.cwd, "docs/b.txt"))).toBe(false);
           expect(existsSync(path.join(f.cwd, "docs"))).toBe(false);
         } else {
           childDirs.add(ctx.cwd);
@@ -124,6 +84,7 @@ for (const scenario of ["mixed graph", "node-only manager", "judge preview", "un
           write(`docs/${name}.txt`, name);
         }
         const envelope = { ...f.receipt(id), fromRole: ctx.role.id, toTarget: ctx.toTarget, artifacts: changedFiles(ctx.cwd, ...files) };
+        if (ctx.role.id === judge.id) envelope.winnerNodeId = "wp-1-1-writer";
         f.store.saveHandoff(envelope);
         return { envelope, observedCalls: [], assistantText: "Reviewed", usage: null };
       } },
@@ -138,7 +99,8 @@ for (const scenario of ["mixed graph", "node-only manager", "judge preview", "un
     } else if (scenario === "judge preview") {
       expect(result.reason ?? result.status).toBe("completed");
       expect(result.mergedRef).toBeTruthy();
-      expect(git(f.cwd, "show", `${result.mergedRef}:docs/result.txt`)).toBe("ab");
+      expect(git(f.cwd, "show", `${result.mergedRef}:docs/result.txt`)).toBe("a");
+      expect(git(f.cwd, "ls-tree", "-r", "--name-only", result.mergedRef!)).not.toContain("docs/b.txt");
       expect(git(f.cwd, "show", `${result.mergedRef}:other.txt`)).toBe("outer");
       expect(existsSync(path.join(f.cwd, "docs"))).toBe(false);
       expect(existsSync(path.join(f.cwd, "other.txt"))).toBe(false);

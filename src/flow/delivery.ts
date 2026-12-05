@@ -26,6 +26,7 @@ export function mergeCompletion(
   };
   return {
     type: "MERGE_COMPLETED", nodeId, stageId, ok: result.ok, summary: result.summary, conflicts, handoff,
+    ...(!result.ok && result.checkout ? { checkout: result.checkout } : {}),
     ...(result.ok ? {
       mergedRef: result.commitRef, mergedCommitSha: result.candidateCommitSha,
       pendingLanding: { mode: cmd.config.landingMode ?? "apply", baseRef: result.baseRef, candidateCommitSha: result.candidateCommitSha },
@@ -191,7 +192,8 @@ export async function settleDelivery(input: ExecuteFlowGraphInput, state: FlowMa
   // Persist cancellation before removing recovery data. A lost lease must not
   // allow the old owner to clean another executor's worktrees.
   input.onStateChange?.(state, { strictPersist: cancelled });
-  if (manager && (cancelled || (state.status === "completed" && state.mergedCommitSha))) {
+  const allocated = Object.values(state.nodes).some(rt => rt.worktreePath);
+  if (manager && (cancelled || (state.status === "completed" && (state.mergedCommitSha || allocated)))) {
     try {
       await manager.cleanupFlowWorktrees(cwd, flowId);
       for (const rt of Object.values(state.nodes)) rt.worktreePath = null;

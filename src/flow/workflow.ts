@@ -1,6 +1,6 @@
 import type { FlowGraphSpec, FlowMachineState, FlowNodeRuntime, FlowNodeSpec, GraphValidationResult, RoleWorkflowSpec } from "../core/graph-types.ts";
 import {
-  applyPhasePermissions, hasHardExitContract, narrowRolePermissions, narrowRoleTools,
+  applyPhasePermissions, hasHardExitContract, mergeExitContracts, narrowRolePermissions, narrowRoleTools,
   resolveGateRepairTargetPhase, resolveTopologicalWorkflowPhases, resolveWorkflowDeliveryPhaseIds,
 } from "../core/scope.ts";
 import type { RoleSpec } from "../core/types.ts";
@@ -67,20 +67,30 @@ function expandSingleRoleNode(
       const targetCheck = resolveGateRepairTargetPhase(ph, topo, phaseKindById);
       if (!targetCheck.ok) throw new Error(`Node "${outerNode.id}": ${targetCheck.reason}`);
       const gateRepairTarget = targetCheck.targetPhaseId ? flatId(targetCheck.targetPhaseId) : undefined;
-      nodes.push({ id, title: ph.title ?? `Gate: ${ph.exitGate!.command}`, kind: "gate", dependsOn: deps, parentGroupId: outerNode.id, ...(gateRepairTarget ? { repairTargetNodeId: gateRepairTarget } : {}), localRepairBudget: wf.maxRepairRounds ?? 3, gate: { command: ph.exitGate!.command, ...(ph.exitGate!.timeoutSec ? { timeoutSec: ph.exitGate!.timeoutSec } : {}), ...(ph.exitGate!.expectExitCode !== undefined ? { expectExitCode: ph.exitGate!.expectExitCode } : {}), ...(ph.exitGate!.parseJsonMetricsPath ? { parseJsonMetricsPath: ph.exitGate!.parseJsonMetricsPath } : {}), ...(gateRepairTarget ? { repairTargetNodeId: gateRepairTarget } : {}) } });
+      const assertions = [...(ph.exitGate!.assertions ?? []), ...(ph.checkAssertions ?? [])];
+      nodes.push({
+        id, title: ph.title ?? `Gate: ${ph.exitGate!.command}`, kind: "gate", dependsOn: deps, parentGroupId: outerNode.id,
+        ...(gateRepairTarget ? { repairTargetNodeId: gateRepairTarget } : {}), localRepairBudget: wf.maxRepairRounds ?? 3,
+        ...(ph.maxAttempts ? { maxAttempts: ph.maxAttempts } : {}),
+        gate: {
+          ...ph.exitGate!, ...(assertions.length ? { assertions } : {}), ...(gateRepairTarget ? { repairTargetNodeId: gateRepairTarget } : {}),
+        },
+      });
       locksAfter.set(ph.id, inheritedLocks); continue;
     }
     const isFinal = deliveryCheck.deliveryPhaseIds.has(ph.id);
     const mergedChecks = [...new Set([...(isFinal ? (baseRole.exit.requiredChecks ?? []) : []), ...(ph.requiredChecks ?? []), ...(isFinal ? (outerNode.requiredChecks ?? []) : [])])];
-    const outerCov = isFinal && outerNode.expectedCoverage?.length ? outerNode.expectedCoverage.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] })) : undefined;
-    const outerContracts = isFinal && outerNode.evidenceContracts?.length ? outerNode.evidenceContracts.map((c) => ({ ...c, ...(c.incompleteStatusValues ? { incompleteStatusValues: [...c.incompleteStatusValues] } : {}) })) : undefined;
+    const phaseContracts = mergeExitContracts(ph, isFinal ? outerNode : {});
     const applied = applyPhasePermissions(scopedBase, ph, inheritedLocks, isFinal);
     if (!applied.ok) throw new Error(`Node "${outerNode.id}": ${applied.reason}`);
     const phaseLocks = applied.nextCumulativeProtected;
     locksAfter.set(ph.id, phaseLocks); lockedById[id] = [...phaseLocks];
-    const effPhaseRole: RoleSpec = mergedChecks.length > 0 || outerCov?.length || outerContracts?.length
-      ? { ...applied.role, exit: { ...applied.role.exit, ...(mergedChecks.length > 0 ? { requiredChecks: mergedChecks } : {}), ...(outerCov?.length ? { expectedCoverage: [...(applied.role.exit.expectedCoverage ?? []), ...outerCov] } : {}), ...(outerContracts?.length ? { evidenceContracts: [...(applied.role.exit.evidenceContracts ?? []), ...outerContracts] } : {}) } }
-      : applied.role;
+    const effPhaseRole: RoleSpec = {
+      ...applied.role, exit: {
+        ...applied.role.exit, ...mergeExitContracts(applied.role.exit, phaseContracts),
+        ...(mergedChecks.length ? { requiredChecks: mergedChecks } : {}),
+      },
+    };
     phaseRoles.set(id, { ...effPhaseRole, id: `${baseRole.id}__${ph.id}`, name: ph.title ?? `${baseRole.name} · ${ph.id}` });
     const lockHint = phaseLocks.length > 0 ? `Locked read-only paths (DO NOT modify): ${phaseLocks.join(", ")}` : undefined;
     const phaseBrief = [...(outerBriefText ? [`[Task Assignment]\n${outerBriefText}`] : []), `[Phase ${i + 1}/${topo.ordered.length}: ${ph.id}${ph.title ? ` — ${ph.title}` : ""}]`, ph.brief ?? `Complete phase "${ph.id}" toward goal: ${outerGoal}`, ...(lockHint ? [lockHint] : [])].join("\n");
@@ -89,17 +99,24 @@ function expandSingleRoleNode(
     const effTools = ph.tools ? [...ph.tools] : outerNode.tools ? [...outerNode.tools] : undefined;
     nodes.push({
       id, title: ph.title ?? `${outerNode.title ?? baseRole.name} · ${ph.id}`, kind: "role", role: baseRole.id, dependsOn: deps, parentGroupId: outerNode.id, brief: phaseBrief,
+      ...(outerNode.delegatedPermissions ? { delegatedPermissions: outerNode.delegatedPermissions } : {}),
       ...(outerNode.workspace ? { workspace: outerNode.workspace } : {}), ...(outerNode.workspace === "worktree" ? { worktreeGroup: outerNode.id } : {}),
       sessionMode, ...(sessionMode === "reuse" ? { sessionGroup: outerNode.id } : {}), ...(outerNode.tools ? { tools: [...outerNode.tools] } : {}),
       ...(effTools ? { phaseTools: effTools } : {}), ...(effWritable ? { writableScope: effWritable } : {}), ...(phaseLocks.length > 0 ? { lockedProtected: [...phaseLocks] } : {}),
       ...(ph.exitArtifacts?.length ? { requiredArtifacts: [...ph.exitArtifacts] } : {}), ...(mergedChecks.length > 0 ? { requiredChecks: mergedChecks } : {}),
-      ...(outerCov?.length ? { expectedCoverage: outerCov } : {}), ...(outerContracts?.length ? { evidenceContracts: outerContracts } : {}),
+      ...phaseContracts,
+      ...(isFinal && outerNode.mandateAssertionIds ? {
+        mandateAssertionIds: outerNode.mandateAssertionIds.filter(id => !ph.checkAssertions?.some(a => a.id === id)),
+      } : {}),
       isWorkflowPhase: true, ...(isFinal ? { isFinalWorkflowPhase: true } : {}),
       ...(ph.maxAttempts !== undefined ? { maxAttempts: ph.maxAttempts } : outerNode.maxAttempts !== undefined ? { maxAttempts: outerNode.maxAttempts } : {}),
       ...(ph.fallbackModels ? { fallbackModels: [...ph.fallbackModels] } : outerNode.fallbackModels ? { fallbackModels: [...outerNode.fallbackModels] } : {}),
     });
     if (ph.exitGate) {
-      nodes.push({ id: `${id}__gate`, title: `Gate (${ph.id}): ${ph.exitGate.command}`, kind: "gate", dependsOn: [id], parentGroupId: outerNode.id, repairTargetNodeId: id, localRepairBudget: wf.maxRepairRounds ?? 3, gate: { command: ph.exitGate.command, ...(ph.exitGate.timeoutSec ? { timeoutSec: ph.exitGate.timeoutSec } : {}), ...(ph.exitGate.expectExitCode !== undefined ? { expectExitCode: ph.exitGate.expectExitCode } : {}), ...(ph.exitGate.parseJsonMetricsPath ? { parseJsonMetricsPath: ph.exitGate.parseJsonMetricsPath } : {}), repairTargetNodeId: id } });
+      nodes.push({
+        id: `${id}__gate`, title: `Gate (${ph.id}): ${ph.exitGate.command}`, kind: "gate", dependsOn: [id], parentGroupId: outerNode.id,
+        repairTargetNodeId: id, localRepairBudget: wf.maxRepairRounds ?? 3, gate: { ...ph.exitGate, repairTargetNodeId: id },
+      });
     }
   }
 

@@ -65,7 +65,7 @@ export function needsSchemaMigration(db: Database): boolean {
     if (!hasTable(db, "flow_board_events") || !hasTable(db, "mandate_revisions") || !hasTable(db, "flow_pending_inputs") || !hasTable(db, "flow_settlement_outbox")) return true;
     if (!hasCol(db, "flow_runs", "has_pending_verification") || !hasCol(db, "flow_runs", "settled_event_key") || !hasCol(db, "flow_runs", "reviser_session_ids") || !hasCol(db, "flow_runs", "cancelled_from_status")) return true;
     if (hasTable(db, "mandates") && (!hasCol(db, "mandates", "expected_coverage") || !hasCol(db, "mandates", "evidence_contracts") || !hasCol(db, "mandates", "check_assertions") || !hasCol(db, "mandates", "stage_draft") || !hasCol(db, "mandates", "user_prompt"))) return true;
-    if (hasTable(db, "handoffs") && (!hasCol(db, "handoffs", "stage_id") || !hasCol(db, "handoffs", "is_consultation_request"))) return true;
+    if (hasTable(db, "handoffs") && (!hasCol(db, "handoffs", "stage_id") || !hasCol(db, "handoffs", "is_consultation_request") || !hasCol(db, "handoffs", "winner_node_id"))) return true;
     if ((hasTable(db, "epistemic_items") && !hasCol(db, "epistemic_items", "mandate_rev")) || (hasTable(db, "jobs") && !hasCol(db, "jobs", "mandate_rev")) || (hasTable(db, "handoffs") && (!hasCol(db, "handoffs", "node_id") || !hasCol(db, "handoffs", "transcript_path"))) || (hasTable(db, "flow_steers") && !hasCol(db, "flow_steers", "source")) || (hasTable(db, "project_leases") && !hasCol(db, "project_leases", "expires_at"))) return true;
     return false;
   } catch { return true; }

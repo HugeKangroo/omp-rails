@@ -1,3 +1,4 @@
+import { captureConflict, verifyResolution } from "./merge-checkout.ts";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
@@ -209,12 +210,22 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
         return { worktreePath: scopedPath, baseRef };
       });
     },
-    async prepareCandidateCommit({ worktreePath, flowId, nodeId, summary }) {
-      const { gitRoot } = resolveGitLayout(worktreePath);
+    verifyConflictCheckout(cwd, flowId, conflict) {
+      const root = isolatedParent(cwd, flowId, conflict.worktreePath);
+      const { relSubdir } = resolveGitLayout(cwd);
+      if (path.resolve(root, relSubdir) !== path.resolve(conflict.worktreePath)
+          || git(root, ["rev-parse", "HEAD"]).trim() !== conflict.head
+          || git(root, ["rev-parse", "MERGE_HEAD"]).trim() !== conflict.other) {
+        throw new Error("Conflict checkout changed before dispatch.");
+      }
+    },
+    async prepareCandidateCommit({ worktreePath, flowId, nodeId, summary, resolution }) {
+      const { gitRoot, relSubdir } = resolveGitLayout(worktreePath);
       const staged = stageAllExcludingEnhance(gitRoot);
       if (!staged.ok) throw new Error(`git stage failed in worktree "${nodeId}": ${staged.stderr}`);
+      if (resolution) verifyResolution(gitRoot, relSubdir, resolution);
       const diff = runGit(gitRoot, ["diff", "--no-renames", "--cached", "--quiet"]);
-      if (diff.status === 1 && !diff.stderr) {
+      if ((diff.status === 1 && !diff.stderr) || (resolution && diff.ok)) {
         git(gitRoot, [
           "-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local",
           "commit", "--no-verify", "--no-gpg-sign", "-m", `[${nodeId}] ${summary.slice(0, 120)}`,
@@ -257,14 +268,14 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       git(parent, ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", commitSha]);
       if (git(parent, ["rev-parse", "HEAD"]).trim() !== commitSha) throw new Error("Swarm parent advanced concurrently");
     },
-    async prepareMergeCandidate({ cwd, flowId, nodeId, sourceRefs, baseCommitSha }) {
+    async prepareMergeCandidate({ cwd, flowId, nodeId, sourceRefs, baseCommitSha, retainConflict }) {
       const entries = Object.entries(sourceRefs).filter(([, ref]) => Boolean(ref));
-      const { gitRoot } = resolveGitLayout(cwd);
+      const { gitRoot, relSubdir } = resolveGitLayout(cwd);
       return await withRepoMergeLock(gitRoot, async () => {
         const baseRef = captureOrGetBaseRef(gitRoot, flowId), mergeCheckoutRef = baseCommitSha ?? baseRef;
         const root = worktreeRoot(gitRoot, flowId); mkdirSync(root, { recursive: true });
-        const mergeWt = path.join(root, `_merge-${safeToken(nodeId)}`);
-        if (existsSync(mergeWt)) removeWorktreeSafe(gitRoot, mergeWt);
+        let retained = false;
+        const mergeWt = path.join(root, `_merge-${safeToken(nodeId)}-${randomUUID()}`);
         runGit(gitRoot, ["worktree", "prune"]);
         const addWt = runGit(gitRoot, ["worktree", "add", "--detach", mergeWt, mergeCheckoutRef]);
         if (!addWt.ok) return { ok: false, summary: `Failed to create merge worktree: ${addWt.stderr}` };
@@ -272,16 +283,19 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
           for (const [srcNode, ref] of entries) {
             const m = runGit(mergeWt, ["-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local", "merge", "--no-verify", "--no-gpg-sign", "--no-ff", "--no-edit", ref]);
             if (!m.ok) {
-              const conf = runGit(mergeWt, ["diff", "--no-renames", "--name-only", "--diff-filter=U"]), conflicts = conf.stdout ? conf.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : [];
-              runGit(mergeWt, ["merge", "--abort"]);
-              return { ok: false, conflicts, summary: `Merge conflict while integrating "${srcNode}" (${conflicts.join(", ") || m.stderr || "conflict"}).` };
+              const { conflicts, checkout } = captureConflict(mergeWt, relSubdir);
+              retained = Boolean(retainConflict && checkout);
+              return {
+                ok: false, conflicts, ...(retained ? { checkout } : {}),
+                summary: `Merge conflict while integrating "${srcNode}" (${conflicts.join(", ") || m.stderr || "conflict"}).`,
+              };
             }
           }
           const candidateCommitSha = git(mergeWt, ["rev-parse", "--verify", "HEAD"]).trim();
           const commitRef = `${flowRefPrefix(flowId)}/candidates/${safeToken(nodeId)}`;
           git(gitRoot, ["update-ref", commitRef, candidateCommitSha]);
           return { ok: true, baseRef, commitRef, candidateCommitSha, summary: `Prepared candidate ${candidateCommitSha} (not landed).` };
-        } finally { removeWorktreeSafe(gitRoot, mergeWt); }
+        } finally { if (!retained) removeWorktreeSafe(gitRoot, mergeWt); }
       });
     },
     async withCommitWorktree<T>({ cwd, flowId, nodeId, commitRef }: { cwd: string; flowId: string; nodeId: string; commitRef: string }, fn: (ctx: { worktreePath: string; commitSha: string }) => Promise<T>): Promise<T> {

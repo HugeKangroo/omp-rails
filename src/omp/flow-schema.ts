@@ -1,3 +1,5 @@
+import { ASSERTION_OPS } from "../core/assertions.ts";
+
 export interface SchemaKitLike {
   str: () => unknown;
   num: () => unknown;
@@ -17,7 +19,7 @@ function buildBriefSchema(kit: SchemaKitLike): unknown {
   return kit.anyOf ? kit.anyOf([kit.str(), briefObj]) : kit.str();
 }
 
-function buildSharedCheckSchemas(kit: SchemaKitLike) {
+export function buildSharedCheckSchemas(kit: SchemaKitLike) {
   const checkAssertionSchema = kit.obj(
     {
       id: kit.str(),
@@ -25,7 +27,7 @@ function buildSharedCheckSchemas(kit: SchemaKitLike) {
       command: kit.str(),
       filePath: kit.str(),
       field: kit.str(),
-      op: kit.en(["eq", "ne", "gt", "gte", "lt", "lte", "contains", "regex"]),
+      op: kit.en(ASSERTION_OPS),
       value: kit.anyOf ? kit.anyOf([kit.num(), kit.str(), kit.bool()]) : kit.str(),
       required: kit.bool(),
     },
@@ -57,7 +59,7 @@ function buildSharedCheckSchemas(kit: SchemaKitLike) {
   return { checkAssertionSchema, coverageSchema, evidenceContractSchema };
 }
 
-export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
+function buildGraphSchemas(kit: SchemaKitLike) {
   const brief = buildBriefSchema(kit);
   const checks = buildSharedCheckSchemas(kit);
   const landingEnum = kit.en(["apply", "branch_preview"]);
@@ -80,7 +82,8 @@ export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
     id: kit.str(),
     sourceNodeIds: kit.arr(kit.str()),
     landingMode: landingEnum,
-    conflictPolicy: kit.en(["ask_human", "fail"]),
+    conflictPolicy: kit.en(["ask_human", "fail", "spawn_resolver"]),
+    resolverRoleId: kit.str(),
   };
   const humanCfg = kit.obj(
     {
@@ -104,6 +107,9 @@ export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
       tools: kit.arr(kit.str()),
       writableScope: kit.arr(kit.str()),
       requiredChecks: kit.arr(kit.str()),
+      expectedCoverage: kit.arr(checks.coverageSchema),
+      evidenceContracts: kit.arr(checks.evidenceContractSchema),
+      checkAssertions: kit.arr(checks.checkAssertionSchema),
       workspace: wsEnum,
       sessionMode: kit.en(["fresh", "reuse"]),
       sessionGroup: kit.str(),
@@ -118,6 +124,11 @@ export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
     },
     ["id"],
   );
+  return { brief, checks, landingEnum, wsEnum, gateCfg, mergeProps, nodeSchema };
+}
+
+export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
+  const { brief, checks, landingEnum, wsEnum, gateCfg, mergeProps, nodeSchema } = buildGraphSchemas(kit);
   const shardSchema = kit.obj(
     {
       id: kit.str(),
@@ -220,24 +231,7 @@ export function buildFlowSteerParameters(kit: SchemaKitLike): unknown {
 }
 
 export function buildFlowControlParameters(kit: SchemaKitLike): unknown {
-  const patchNodeSchema = kit.obj(
-    {
-      id: kit.str(),
-      title: kit.str(),
-      kind: kit.en(["role", "gate", "merge", "human"]),
-      role: kit.str(),
-      dependsOn: kit.arr(kit.str()),
-      join: kit.en(["all", "any"]),
-      brief: buildBriefSchema(kit),
-      tools: kit.arr(kit.str()),
-      writableScope: kit.arr(kit.str()),
-      requiredChecks: kit.arr(kit.str()),
-      workspace: kit.en(["inherit", "worktree"]),
-      gate: kit.obj({ command: kit.str(), timeoutSec: kit.num(), repairTargetNodeId: kit.str() }, ["command"]),
-      human: kit.obj({ prompt: kit.str(), options: kit.arr(kit.str()), mode: kit.en(["approval", "input"]) }, ["prompt"]),
-    },
-    ["id"],
-  );
+  const { nodeSchema: patchNodeSchema } = buildGraphSchemas(kit);
   const patchSchema = kit.obj(
     {
       addNodes: kit.arr(patchNodeSchema),

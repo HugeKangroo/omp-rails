@@ -1,3 +1,4 @@
+import { jobSignalTarget } from "./job-process.ts";
 import { hashFileSync } from "./fs.ts";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -188,29 +189,35 @@ export function saveJobTx(db: Database, job: BackgroundJob): void {
   db.query("INSERT OR REPLACE INTO jobs (job_id, mandate_id, hypothesis_id, idempotency_key, command, cwd, pid, pgid, owner_pid, owner_start_token, process_start_token, input_digest, log_path, exit_file_path, status, exit_code, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(job.jobId, job.mandateId, job.hypothesisId, job.idempotencyKey ?? null, job.command, job.cwd, job.pid, job.pgid, job.ownerPid ?? null, job.ownerStartToken ?? null, job.processStartToken ?? null, job.inputDigest ?? null, job.logPath, job.exitFilePath, job.status, job.exitCode, job.startedAt, job.endedAt);
 }
 
-export function runTransitionJobStatusTx(db: Database, jobId: string, expectedStatuses: readonly JobStatus[], patch: { status: JobStatus; exitCode?: number | null; endedAt?: string | null }): BackgroundJob | null {
+export function runTransitionJobStatusTx(
+  db: Database, jobId: string, expectedStatuses: readonly JobStatus[],
+  patch: { status: JobStatus; exitCode?: number | null; endedAt?: string | null; cancelRequestedAt?: string },
+): BackgroundJob | null {
   const row = db.query("SELECT * FROM jobs WHERE job_id = ?").get(jobId) as JobRow | null;
   if (!row) return null;
   if (!expectedStatuses.includes(row.status)) return toJob(row);
   const nextExit = patch.exitCode === undefined ? row.exit_code : patch.exitCode, nextEnded = patch.endedAt === undefined ? row.ended_at : patch.endedAt;
-  db.query("UPDATE jobs SET status = ?, exit_code = ?, ended_at = ? WHERE job_id = ?").run(patch.status, nextExit, nextEnded, jobId);
+  row.cancel_requested_at = patch.cancelRequestedAt ?? row.cancel_requested_at ?? null;
+  db.query("UPDATE jobs SET status = ?, exit_code = ?, ended_at = ?, cancel_requested_at = ? WHERE job_id = ?")
+    .run(patch.status, nextExit, nextEnded, row.cancel_requested_at, jobId);
   return toJob({ ...row, status: patch.status, exit_code: nextExit, ended_at: nextEnded });
 }
 
 export function findJobByIdempotencyKeyQuery(db: Database, hasFullSchema: boolean, idempotencyKey: string, mandateId?: string | null): BackgroundJob | null {
   const key = idempotencyKey.trim();
   if (!key || !hasTable(db, "jobs") || !(hasFullSchema || hasCol(db, "jobs", "idempotency_key"))) return null;
-  const row = db.query("SELECT * FROM jobs WHERE idempotency_key = ? AND (? IS NULL OR mandate_id = ?) ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END, started_at DESC, rowid DESC LIMIT 1").get(key, mandateId ?? null, mandateId ?? null) as JobRow | null;
+  const row = db.query("SELECT * FROM jobs WHERE idempotency_key = ? AND (? IS NULL OR mandate_id = ?) ORDER BY CASE status WHEN 'cancelling' THEN 0 WHEN 'running' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END, started_at DESC, rowid DESC LIMIT 1").get(key, mandateId ?? null, mandateId ?? null) as JobRow | null;
   return row ? toJob(row) : null;
 }
 
 export function reserveBackgroundJobTx(db: Database, input: { job: BackgroundJob; ownerStartToken: string | null; inputDigest: string; ts: string; persistReserved?: (job: BackgroundJob) => void }): { action: "reserved" | "reused"; job: BackgroundJob } {
   const key = input.job.idempotencyKey?.trim() || null, nowMs = Date.parse(input.ts) || Date.now();
   if (key) {
-    const rows = db.query("SELECT * FROM jobs WHERE idempotency_key = ? AND (? IS NULL OR mandate_id = ?) AND status IN ('running', 'completed') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, started_at DESC, rowid DESC").all(key, input.job.mandateId ?? null, input.job.mandateId ?? null) as JobRow[];
+    const rows = db.query("SELECT * FROM jobs WHERE idempotency_key = ? AND (? IS NULL OR mandate_id = ?) AND status IN ('running', 'cancelling', 'completed') ORDER BY CASE status WHEN 'cancelling' THEN 0 WHEN 'running' THEN 0 ELSE 1 END, started_at DESC, rowid DESC").all(key, input.job.mandateId ?? null, input.job.mandateId ?? null) as JobRow[];
     for (const rawRow of rows) {
       let existing = toJob(rawRow);
-      if (existing.status === "running") {
+      if (existing.status === "cancelling") throw new Error(`Job ${existing.jobId} is still cancelling. Reconcile before starting it again.`);
+      if (existing.status === "running" && !jobSignalTarget(existing)) {
         const exitCode = readExitFileCodeSync(existing.exitFilePath);
         if (exitCode !== null) {
           const nextStatus = exitCode === 0 ? "completed" : "failed";

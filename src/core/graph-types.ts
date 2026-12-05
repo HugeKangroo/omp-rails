@@ -21,6 +21,9 @@ export interface CheckAssertionSpec {
 export interface NodeBrief { owns: string; nonGoals?: string[]; acceptance: string[]; contextRefs?: string[] }
 export interface GateNodeConfig { command: string; cwd?: string; timeoutSec?: number; expectExitCode?: number; parseJsonMetricsPath?: string; repairTargetNodeId?: string; assertions?: CheckAssertionSpec[]; optional?: boolean }
 export interface MergeNodeConfig { sourceNodeIds: string[]; landingMode?: "apply" | "branch_preview"; conflictPolicy?: "spawn_resolver" | "ask_human" | "fail"; resolverRoleId?: string }
+export function mergeResolverId(merge: MergeNodeConfig | undefined): string | undefined {
+  return merge && (merge.conflictPolicy ?? "spawn_resolver") === "spawn_resolver" ? merge.resolverRoleId ?? "dev" : undefined;
+}
 export type HumanNodeMode = "approval" | "input";
 export type HumanOptionAction = "proceed" | "hold" | "cancel";
 export interface HumanNodeConfig { prompt: string; options?: string[]; allowFreeText?: boolean; mode?: HumanNodeMode; optionActions?: Record<string, HumanOptionAction> }
@@ -29,8 +32,11 @@ export interface FlowNodeSpec {
   id: string; title?: string; kind: NodeKind; role?: string; dependsOn: string[]; join?: JoinStrategy; brief?: NodeBrief | string;
   tools?: string[]; writableScope?: string[]; workspace?: WorkspaceMode; worktreeGroup?: string;
   sessionMode?: SessionReuseMode; sessionGroup?: string; parentGroupId?: string; spawnedByNodeId?: string; workPackageId?: string; phaseTools?: string[];
+  delegatedPermissions?: RoleSpec["permissions"];
   lockedProtected?: string[]; requiredArtifacts?: string[]; requiredChecks?: string[];
   expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; checkAssertions?: CheckAssertionSpec[];
+  /** IDs projected from the launch Mandate, excluding rules independently declared by this node. */
+  mandateAssertionIds?: string[];
   isWorkflowPhase?: boolean; isFinalWorkflowPhase?: boolean; localRepairBudget?: number;
   fallbackModels?: string[]; repairTargetNodeId?: string; maxAttempts?: number; stallTimeoutSec?: number; skipOnUpstreamFail?: boolean;
   gate?: GateNodeConfig; merge?: MergeNodeConfig; human?: HumanNodeConfig;
@@ -64,16 +70,22 @@ export interface FlowBoardEntry {
   seq?: number; eventId: string; flowId: string; nodeId?: string | null; kind: FlowBoardKind; speaker: string; target?: string | null;
   text: string; metadata?: Record<string, unknown>; createdAt: string; consumedAt?: string | null; consumedByNode?: string | null;
 }
-export interface RoleWorkflowExitGateSpec { command: string; timeoutSec?: number; expectExitCode?: number; parseJsonMetricsPath?: string }
+export type RoleWorkflowExitGateSpec = Pick<GateNodeConfig, "command" | "timeoutSec" | "expectExitCode" | "parseJsonMetricsPath" | "assertions">;
 export interface RoleWorkflowPhaseSpec {
   id: string; title?: string; kind?: "role" | "gate" | "human"; dependsOn?: string[]; tools?: string[]; writable?: string[];
+  expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; checkAssertions?: CheckAssertionSpec[];
   lockProtected?: string[]; exitArtifacts?: string[]; requiredChecks?: string[]; exitGate?: RoleWorkflowExitGateSpec;
   repairTarget?: string; prompt?: string; brief?: string; options?: string[]; allowFreeText?: boolean; mode?: HumanNodeMode;
   optionActions?: Record<string, HumanOptionAction>; maxAttempts?: number; fallbackModels?: string[];
 }
 export interface RoleWorkflowSpec { session?: "reuse" | "fresh"; repairEntry?: string; deliveryPhase?: string; maxRepairRounds?: number; phases: RoleWorkflowPhaseSpec[] }
 
+export interface MergeConflict {
+  worktreePath: string; conflicts: string[]; head: string; other: string; indexDigest: string;
+}
 export interface FlowNodeRuntime {
+  pendingConflict?: MergeConflict;
+  resolution?: MergeConflict & { mergeId: string };
   nodeId: string; status: NodeStatus; waveIndex: number; effectiveWorkspace: WorkspaceMode;
   sessionResidency: SessionResidency; attempt: number; repairRound: number;
   activeStageId: string | null; worktreePath: string | null;
@@ -95,6 +107,7 @@ export interface FlowNodeRuntime {
 export type WorkPackageStatus = "active" | "waiting_input" | "completed" | "blocked" | "failed" | "cancelled";
 export interface WorkPackageRecord {
   id: string; requesterNodeId: string; targetRoleId: string; joinPolicy?: "all" | "any" | "judge";
+  batch?: { taskIds: string[]; judgeId?: string; fingerprint: string; requesterRound: number };
   requestKey?: string; replacesPackageId?: string; replacedByPackageId?: string;
   brief: string; acceptance?: string[]; nodeIds: string[]; terminalNodeIds: string[];
   initialHandoffId?: string | null; initialHandoff?: HandoffEnvelope | null;
@@ -197,6 +210,7 @@ export type FlowEvent =
       mergedCommitSha?: string | null;
       summary: string;
       conflicts?: string[];
+      checkout?: MergeConflict;
       handoff?: HandoffEnvelope;
     }
   | { type: "GRAPH_PATCH"; patch: FlowGraphPatch; validated?: GraphValidationResult };
@@ -210,7 +224,7 @@ export type FlowCommand =
       repairFeedback?: string; replyText?: string;
     }
   | { type: "RUN_GATE_NODE"; nodeId: string; stageId: string; attempt: number; worktreePath?: string; targetCommitRef?: string; targetCommitSha?: string; config: GateNodeConfig }
-  | { type: "RUN_MERGE_NODE"; nodeId: string; stageId: string; attempt: number; sourceNodeIds: string[]; sourceRefs: Record<string, string>; baseCommitSha?: string; config: MergeNodeConfig }
+  | { type: "RUN_MERGE_NODE"; nodeId: string; stageId: string; attempt: number; sourceNodeIds: string[]; sourceRefs: Record<string, string>; baseCommitSha?: string; resolvedBase?: string; config: MergeNodeConfig }
   | { type: "SWITCH_MODEL_AND_RESUME"; nodeId: string; stageId: string; nextModel: string; reason: string; attempt: number }
   | { type: "ABORT_NODE"; nodeId: string; reason: string }
   | { type: "DISPOSE_SESSION"; nodeId: string }

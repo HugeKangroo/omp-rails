@@ -1,3 +1,4 @@
+import { awaitResolution, resolutionFailure, spawnResolver } from "./merge-resolution.ts";
 import { beginApprovedSegment, budgetDecision, migrateBudgetPause } from "./budget-pause.ts";
 import { recordEventUsage } from "./usage-ledger.ts";
 import type {
@@ -90,6 +91,15 @@ export function transitionFlow(
   // can still have incurred a bill (abort, cancellation, revision preemption).
   const usageChanged = recordEventUsage(next, event);
   const unchanged = () => usageChanged ? finish() : { state: next, commands };
+
+  if ("nodeId" in event && event.nodeId && next.nodes[event.nodeId]?.resolution) {
+    const reason = resolutionFailure(event);
+    if (reason !== undefined) {
+      if (isStaleNodeEvent(next, event.nodeId, "stageId" in event ? event.stageId : undefined)) return unchanged();
+      awaitResolution(next, commands, event.nodeId, reason);
+      return finish();
+    }
+  }
 
   switch (event.type) {
     case "FLOW_START": {
@@ -327,7 +337,7 @@ export function transitionFlow(
       if (event.commitRef) rt.commitRef = event.commitRef;
       if (event.commitSha) {
         rt.commitSha = event.commitSha;
-        if (next.pendingLanding) {
+        if (next.pendingLanding && !rt.resolution && rt.effectiveWorkspace === "inherit") {
           next.pendingLanding = { ...next.pendingLanding, candidateCommitSha: event.commitSha };
         }
       }
@@ -413,7 +423,16 @@ export function transitionFlow(
       const rt = next.nodes[event.nodeId]!;
       rt.lastGateEvidence = event.evidence;
       if (event.handoff) { rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id; next.lastHandoffId = event.handoff.id; }
-      commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "gate_result", speaker: event.nodeId, target: "all", text: `${event.passed ? "PASS" : "FAIL"} (${event.evidence.command}, exit=${event.evidence.exitCode})` } });
+      const { command, exitCode, metrics } = event.evidence;
+      const summary = `${event.passed ? "PASS" : "FAIL"} (${command}, exit=${exitCode})`;
+      commands.push({
+        type: "APPEND_BOARD",
+        entry: {
+          nodeId: event.nodeId, kind: "gate_result", speaker: event.nodeId, target: "all",
+          text: metrics ? `${summary} metrics=${JSON.stringify(metrics)}` : summary,
+          ...(metrics ? { metadata: { metrics } } : {}),
+        },
+      });
       if (event.passed) {
         rt.status = "succeeded"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = null;
         syncWorkPackagesOnState(next, nowIso); scheduleReadyNodes(next, commands, nowIso); evaluateFlowSettlement(next, commands, nowIso);
@@ -435,6 +454,7 @@ export function transitionFlow(
           next.mergedRef = event.mergedRef ?? null;
           next.mergedCommitSha = event.mergedCommitSha ?? null;
         }
+        syncWorkPackagesOnState(next, nowIso);
         scheduleReadyNodes(next, commands, nowIso); evaluateFlowSettlement(next, commands, nowIso);
       } else {
         if (event.mergedRef) { rt.commitRef = event.mergedRef; next.mergedRef = event.mergedRef; }
@@ -444,11 +464,11 @@ export function transitionFlow(
         if ((spec.merge?.conflictPolicy ?? "spawn_resolver") === "fail") {
           rt.status = "blocked"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = msg; evaluateFlowSettlement(next, commands, nowIso);
         } else {
-          rt.status = "waiting_input"; rt.activeStageId = null; rt.lastError = msg;
-          rt.questionsForUser = [`合并冲突文件 (${conflictList || "见摘要"})，请确认保留策略或手动解决后继续。`];
-          suspendRunningNodes(next, commands, "Paused while flow resolves merge conflict.");
-          next.status = "waiting_input"; next.reason = msg;
-          commands.push({ type: "WAKE_COORDINATOR", kind: "conflict", summary: msg, nodeId: event.nodeId });
+          if (!spawnResolver(next, spec, event, commands, nowIso)) {
+            rt.pendingConflict = event.checkout;
+            const limit = next.repairRound >= next.maxRepairRounds ? " (repair limit reached)" : "";
+            awaitResolution(next, commands, event.nodeId, msg + limit + (event.checkout ? ` in ${event.checkout.worktreePath}` : ""));
+          }
         }
       }
       return finish();

@@ -20,6 +20,14 @@ export function invalidateNodeDeliveries(state: FlowMachineState, redispatch: Se
     dirty.add(id);
     redispatch.delete(id);
   }
+  // A resolver is bound to one specific pair of parents. Recreate it from
+  // a new merge conflict if an upstream receipt is superseded.
+  for (const [id, rt] of Object.entries(state.nodes)) {
+    if (!rt.resolution || !dirty.has(rt.resolution.mergeId)) continue;
+    if (rt.status === "running") commands.push({ type: "ABORT_NODE", nodeId: id, reason: "Merge invalidated" });
+    rt.status = "skipped"; rt.activeStageId = null;
+    dirty.add(id); redispatch.delete(id);
+  }
   const invalidPaths = new Set([...dirty].map(id => state.nodes[id]?.worktreePath).filter(Boolean));
   const disposed = new Set<string>();
   const merges = state.spec.nodes.filter(n => n.kind === "merge");
@@ -38,6 +46,7 @@ export function invalidateNodeDeliveries(state: FlowMachineState, redispatch: Se
     }
     rt.worktreePath = null;
     if (!dirty.has(node.id)) continue;
+    delete rt.pendingConflict;
     rt.commitRef = null;
     rt.commitSha = null;
     rt.lastGateEvidence = null;
@@ -62,7 +71,7 @@ export function invalidateNodeDeliveries(state: FlowMachineState, redispatch: Se
   // Final delivery combines all remaining independent tips before publication.
   const hasMerge = merges.some(n => !dirty.has(n.id) && state.nodes[n.id]?.status === "succeeded");
   const surviving = !hasMerge ? undefined : state.nodeOrder.map(id => state.nodes[id]!)
-    .filter(rt => rt.status === "succeeded" && rt.commitSha)
+    .filter(rt => rt.status === "succeeded" && rt.commitSha && rt.effectiveWorkspace !== "worktree")
     .sort((a, b) => b.waveIndex - a.waveIndex)[0];
   const { mode, baseRef } = state.pendingLanding;
   state.pendingLanding = surviving?.commitSha ? { mode, baseRef, candidateCommitSha: surviving.commitSha } : undefined;
@@ -75,7 +84,7 @@ export function invalidateNodeDeliveries(state: FlowMachineState, redispatch: Se
 function retireParkedBatches(state: FlowMachineState, dirty: ReadonlySet<string>, commands: FlowCommand[]): string[] {
   const retired: string[] = [];
   for (const pkg of Object.values(state.workPackages ?? {})) {
-    if (!dirty.has(pkg.requesterNodeId) || !state.spec.nodes.some(n => n.workPackageId === pkg.id && n.kind === "merge")) continue;
+    if (!dirty.has(pkg.requesterNodeId) || !pkg.joinPolicy) continue;
     pkg.status = "cancelled";
     const parent = state.nodes[pkg.requesterNodeId]!;
     parent.parkedWorkPackageIds = parent.parkedWorkPackageIds?.filter(id => id !== pkg.id);

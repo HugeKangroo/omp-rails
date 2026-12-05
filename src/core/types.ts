@@ -20,6 +20,7 @@ export interface SoloHarnessSpec {
     enabled: boolean;
     allowSameRoleFork: boolean;
     maxFanout: number;
+    maxBatches: number;
     maxNestingDepth: number;
     joinPolicies: ReadonlyArray<"all" | "any" | "judge">;
   };
@@ -67,7 +68,7 @@ export interface RoleSpec {
   stance: string; method: string[]; permissions: RolePermissions; exit: RoleExitSpec;
   workflow?: RoleWorkflowSpec; source: RoleSource; filePath: string; contentSha256: string;
 }
-export interface RoleLoadDiagnostic { filePath: string; source: RoleSource; error: string }
+export interface RoleLoadDiagnostic { roleId?: string; filePath: string; source: RoleSource; error: string }
 export type MandateStatus = "active" | "completed" | "archived";
 
 export interface StageDraftEntry { acceptance: string[]; constraints: string[]; authorRole: string; nodeId?: string; reason?: string; updatedAt: string }
@@ -104,6 +105,7 @@ export type ArtifactDigestKind = "sha256" | "stat_fingerprint" | "symlink";
 export interface ArtifactRecord { path: string; sha256: string; byteSize: number; role: ArtifactRole; digestKind?: ArtifactDigestKind }
 export type ExternalSourceKind = "search" | "page_read" | "http_fetch";
 export interface ExternalSourceRecord {
+  section?: string;
   url: string; canonicalUrl?: string; accessedAt: string; toolCallId: string; toolName: string; kind: ExternalSourceKind;
   bodyChars?: number; thinContent?: boolean; query?: string; truncated?: boolean; shownLineStart?: number; shownLineEnd?: number; totalLines?: number;
 }
@@ -111,6 +113,7 @@ export type VerifiedFactBasis = "verified_source" | "executor_inference";
 export interface VerifiedFact { claim: string; evidenceRef: string; basis?: VerifiedFactBasis; impact?: string }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number }
 export interface VerificationEvidenceRecord {
+  metrics?: Record<string, number>;
   command: string; exitCode: number; outputSnippet: string; testedTreeFingerprint: string; toolCallId: string; stageId?: string; testedCommitSha?: string;
 }
 export type EscalationTarget = "coordinator" | "user";
@@ -135,6 +138,7 @@ export interface ConsultationRecord {
   localChecklist?: ConsultationLocalChecklist; observations?: string[]; uncoveredItems?: string[]; verificationChecks?: VerificationCheckItem[]; returnedAt: string;
 }
 export interface HandoffEnvelope {
+  winnerNodeId?: string;
   stageId?: string; isConsultationRequest?: boolean;
   id: string; mandateId: string; mandateRev: number; parentHandoffId: string | null;
   fromRole: string; nodeId?: string; isGateHandoff?: boolean; isIndependentVerifier?: boolean;
@@ -148,6 +152,7 @@ export const isGateEnvelope = (env: Pick<HandoffEnvelope, "id" | "isGateHandoff"
   Boolean(env.isGateHandoff) || env.id.startsWith("ho-gate-");
 
 export interface ObservedToolCall {
+  metrics?: Record<string, number>;
   toolCallId: string; toolName: string; isError: boolean; touchedPaths: string[]; timestamp: string;
   executionOutcome?: "ok" | "error" | "not_executed" | "unknown";
   summary?: string; command?: string; exitCode?: number | null; outputSnippet?: string;
@@ -173,7 +178,7 @@ export interface FlowStageTrace {
   calls: ObservedToolCall[]; assistantText: string; envelope: HandoffEnvelope | null; notes: string[];
 }
 
-export type JobStatus = "running" | "completed" | "failed" | "cancelled" | "unknown";
+export type JobStatus = "cancelling" | "running" | "completed" | "failed" | "cancelled" | "unknown";
 export type SupervisorAction = "continue" | "steer" | "abort";
 
 export interface SupervisorDecision {
@@ -204,7 +209,7 @@ export interface BackgroundJob {
   idempotencyKey?: string | null; reused?: boolean; command: string; cwd: string;
   pid: number; pgid: number; ownerPid?: number | null; ownerStartToken?: string | null;
   processStartToken?: string | null; inputDigest?: string | null;
-  logPath: string; exitFilePath: string; status: JobStatus; exitCode: number | null;
+  cancelRequestedAt?: string; logPath: string; exitFilePath: string; status: JobStatus; exitCode: number | null;
   startedAt: string; endedAt: string | null;
 }
 

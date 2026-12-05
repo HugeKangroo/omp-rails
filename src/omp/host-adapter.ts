@@ -1,4 +1,5 @@
 import { summarizeToolCall, type TurnTracker } from "../core/policy.ts";
+import type { ModelSettingsReader } from "../core/settings.ts";
 import type { HostToolMeta } from "../core/types.ts";
 
 export const toolExecutionEvents = ["tool_execution_start", "tool_execution_update", "tool_execution_end"] as const;
@@ -58,9 +59,10 @@ export interface OmpSessionManagerLike {
 export interface OmpHostContext {
   cwd?: string;
   hasUI?: boolean;
-  isProjectTrusted?: boolean;
+  isProjectTrusted?: boolean | ((cwd: string) => boolean);
   isSubagent?: boolean;
   parentSessionId?: string;
+  settings?: ModelRoleSettings;
   model?: unknown;
   ui?: OmpUiLike;
   sessionManager?: OmpSessionManagerLike;
@@ -98,7 +100,9 @@ export interface OmpHostExtensionApi {
   sendMessage?(msg: unknown, opts?: unknown): void;
   appendEntry?(type: string, data: unknown): void;
   typebox?: { Type?: Record<string, (...args: any[]) => unknown> };
+  settings?: ModelRoleSettings;
   pi?: {
+    settings?: ModelRoleSettings;
     BUILTIN_TOOLS?: Record<string, unknown>;
     createAgentSession?: (cfg: Record<string, unknown>) => Promise<{ session: any }>;
   };
@@ -129,4 +133,36 @@ export function adaptOmpHost(rawPi: unknown): AdaptedOmpHost {
       hasToolManagement: typeof pi.getAllTools === "function" && typeof pi.setActiveTools === "function",
     },
   };
+}
+
+interface ModelRoleSettings {
+  getModelRole?(tag: string): unknown;
+  getModelRoles?(): Record<string, unknown> | undefined;
+  modelRoles?: Record<string, unknown>;
+}
+
+export function modelSettingsReader(
+  pi: Pick<OmpHostExtensionApi, "pi" | "settings" | "getThinkingLevel"> | undefined,
+  ctx: Pick<OmpHostContext, "settings"> | undefined,
+): ModelSettingsReader {
+  return {
+    getThinkingLevel: () => pi?.getThinkingLevel?.(),
+    readModelRole(tag) {
+      for (const settings of [ctx?.settings, pi?.pi?.settings, pi?.settings]) {
+        const raw = settings?.getModelRole?.(tag) ?? settings?.getModelRoles?.()?.[tag] ?? settings?.modelRoles?.[tag];
+        if (typeof raw === "string" && raw.trim()) return raw.trim();
+      }
+      return undefined;
+    },
+  };
+}
+
+// A boolean or zero-argument callback describes only the origin project.
+export function hostTrust(ctx: OmpHostContext | undefined, target: string, isOrigin: boolean): boolean {
+  const trust = ctx?.isProjectTrusted;
+  if (typeof trust === "function") {
+    if (trust.length >= 1) return trust.call(ctx, target) === true;
+    return isOrigin && Reflect.apply(trust, ctx, []) === true;
+  }
+  return isOrigin && (trust ?? true);
 }

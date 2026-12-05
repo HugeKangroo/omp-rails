@@ -199,18 +199,12 @@ export const modelSupportsVision = (model: unknown): boolean | null =>
     ? ((model as { input: unknown[] }).input).includes("image")
     : null;
 
-function readConfiguredModelRole(roleTag: string, pi?: any, hostCtx?: any): string | undefined {
-  for (const s of [hostCtx?.settings, pi?.pi?.settings, pi?.settings]) {
-    if (!s) continue;
-    const raw = typeof s.getModelRole === "function" ? s.getModelRole(roleTag)
-      : typeof s.getModelRoles === "function" ? s.getModelRoles()?.[roleTag]
-      : (typeof s.modelRoles === "object" && s.modelRoles !== null ? (s.modelRoles as Record<string, unknown>)[roleTag] : undefined);
-    if (typeof raw === "string" && raw.trim()) return raw.trim();
-  }
-  return undefined;
+export interface ModelSettingsReader {
+  readModelRole?: (roleTag: string) => string | undefined;
+  getThinkingLevel?: () => string | undefined;
 }
 
-function resolveModelSpecInner(spec: string | undefined, hostCtx: any, pi: any, visitedRoles: Set<string>): unknown {
+function resolveModelSpecInner(spec: string | undefined, hostCtx: any, settingsReader: ModelSettingsReader | undefined, visitedRoles: Set<string>): unknown {
   const normalized = normalizeModelSpec(spec);
   if (!normalized) return hostCtx?.model;
   const list: any[] = Array.isArray(hostCtx?.models?.list?.()) ? hostCtx.models.list() : [];
@@ -223,8 +217,8 @@ function resolveModelSpecInner(spec: string | undefined, hostCtx: any, pi: any, 
     const roleTag = base.slice(1);
     let resolved = hostCtx?.models?.resolve?.(base);
     if ((resolved === undefined || resolved === null) && !visitedRoles.has(roleTag)) {
-      const configured = readConfiguredModelRole(roleTag, pi, hostCtx)?.split(",")[0]?.trim();
-      if (configured) { const nextVisited = new Set(visitedRoles); nextVisited.add(roleTag); resolved = resolveModelSpecInner(configured, hostCtx, pi, nextVisited); }
+      const configured = settingsReader?.readModelRole?.(roleTag)?.split(",")[0]?.trim();
+      if (configured) { const nextVisited = new Set(visitedRoles); nextVisited.add(roleTag); resolved = resolveModelSpecInner(configured, hostCtx, settingsReader, nextVisited); }
     }
     if (base === "@vision") {
       if (resolved !== undefined && resolved !== null && modelSupportsVision(resolved) !== false) return resolved;
@@ -238,9 +232,9 @@ function resolveModelSpecInner(spec: string | undefined, hostCtx: any, pi: any, 
   return list.find((m) => m && (`${m.provider}/${m.id}` === base || m.id === base)) ?? hostCtx?.model;
 }
 
-export const resolveModelSpec = (spec: string | undefined, hostCtx: any, pi?: any): unknown => resolveModelSpecInner(spec, hostCtx, pi, new Set<string>());
+export const resolveModelSpec = (spec: string | undefined, hostCtx: any, settingsReader?: ModelSettingsReader): unknown => resolveModelSpecInner(spec, hostCtx, settingsReader, new Set<string>());
 
-export function extractModelSpecThinking(spec: string | undefined, pi: any, hostCtx: any, resolvedModel?: unknown): Exclude<RoleThinkingLevel, "inherit"> | undefined {
+export function extractModelSpecThinking(spec: string | undefined, settingsReader: ModelSettingsReader | undefined, hostCtx: any, resolvedModel?: unknown): Exclude<RoleThinkingLevel, "inherit"> | undefined {
   const normalized = normalizeModelSpec(spec);
   if (!normalized) return undefined;
   const list: any[] = Array.isArray(hostCtx?.models?.list?.()) ? hostCtx.models.list() : [];
@@ -256,7 +250,7 @@ export function extractModelSpecThinking(spec: string | undefined, pi: any, host
   let roleTag = base.slice(1);
   while (roleTag && !visited.has(roleTag) && visited.size < 8) {
     visited.add(roleTag);
-    const nextNorm = normalizeModelSpec(readConfiguredModelRole(roleTag, pi, hostCtx)?.split(",")[0]?.trim());
+    const nextNorm = normalizeModelSpec(settingsReader?.readModelRole?.(roleTag)?.split(",")[0]?.trim());
     if (!nextNorm) return undefined;
     if (!nextNorm.startsWith("@") && list.some((m) => m && (`${m.provider}/${m.id}` === nextNorm || m.id === nextNorm))) return undefined;
     const parsed = splitModelThinkingSuffix(nextNorm);
@@ -295,15 +289,15 @@ export function resolveEffectiveRoleModelSpec(role: RoleSpec, settings: EnhanceS
 }
 
 export function resolveRoleRuntimeConfig(
-  role: RoleSpec, pi: any, hostCtx: any, settings: EnhanceSettings = DEFAULT_ENHANCE_SETTINGS,
+  role: RoleSpec, settingsReader: ModelSettingsReader | undefined, hostCtx: any, settings: EnhanceSettings = DEFAULT_ENHANCE_SETTINGS,
 ): { model: unknown; thinkingLevel: string | undefined } {
   const isSup = role.id === "supervisor";
   const modelSpec = resolveEffectiveRoleModelSpec(role, settings);
   const thinkSpec = isSup ? (role.source !== "builtin" && role.thinking !== undefined ? role.thinking : settings.supervisorThinking) : role.thinking;
-  const model = resolveModelSpec(modelSpec, hostCtx, pi);
+  const model = resolveModelSpec(modelSpec, hostCtx, settingsReader);
   const explicitThinking = thinkSpec && thinkSpec !== "inherit" ? thinkSpec : undefined;
-  const roleSuffixThinking = explicitThinking ? undefined : extractModelSpecThinking(modelSpec, pi, hostCtx, model);
-  return { model, thinkingLevel: explicitThinking ?? roleSuffixThinking ?? pi?.getThinkingLevel?.() };
+  const roleSuffixThinking = explicitThinking ? undefined : extractModelSpecThinking(modelSpec, settingsReader, hostCtx, model);
+  return { model, thinkingLevel: explicitThinking ?? roleSuffixThinking ?? settingsReader?.getThinkingLevel?.() };
 }
 
 export function normalizeUsageSummary(raw: unknown): UsageSummary | null {

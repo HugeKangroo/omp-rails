@@ -1,3 +1,4 @@
+import { formatExternalSource } from "../core/external-sources.ts";
 import { verifyArtifactDigest } from "../core/fs.ts";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -302,7 +303,7 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap
   if (env?.artifacts.length) lines.push(`Artifacts: ${env.artifacts.map((a) => `${a.path} [${a.role}]`).join(", ")}`);
   if (env?.deletedFiles?.length) lines.push(`Deleted files: ${env.deletedFiles.join(", ")}`);
   if (env?.verifiedFacts.length) lines.push("Claimed facts (self-reported with evidenceRef):", ...env.verifiedFacts.map((f) => `- ${f.basis === "executor_inference" ? "[executor_inference] " : ""}${f.claim} (evidence: ${f.evidenceRef}${f.impact ? `; impact: ${f.impact}` : ""})`));
-  if (env?.externalSources?.length) lines.push("External sources (host-observed):", ...env.externalSources.map((s) => `- ${s.url}${s.canonicalUrl ? ` -> ${s.canonicalUrl}` : ""} [${s.kind}${s.bodyChars !== undefined ? `, ${s.bodyChars} chars` : ""}${s.thinContent ? ", THIN_CONTENT" : ""}]`));
+  if (env?.externalSources?.length) lines.push("External sources (host-observed):", ...env.externalSources.map(s => `- ${formatExternalSource(s)}`));
   if (aggScope.checked.length > 0 || aggScope.pending.length > 0) {
     const parts: string[] = [];
     if (aggScope.checked.length) parts.push(`checked=[${aggScope.checked.join(", ")}]`);

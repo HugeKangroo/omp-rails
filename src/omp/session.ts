@@ -1,5 +1,6 @@
-import { hostToolCallId, toolExecutionEvents } from "./host-adapter.ts";
+import { hostToolCallId, modelSettingsReader, toolExecutionEvents } from "./host-adapter.ts";
 import { collectStageCalls, trackStageToolEvent, watchBoundaryChanges } from "./session-evidence.ts";
+import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
 import { resolveDelegatedRole } from "../core/scope.ts";
 import { stageUsage } from "./session-usage.ts";
 import { canRoleDelegateTo, canRoleUseCompanionTool, isRoleReadOnly, resolveRoleActiveTools, TurnTracker } from "../core/policy.ts";
@@ -9,7 +10,7 @@ import { persistStageTranscript } from "../core/transcript.ts";
 import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, RoleSpec, SupervisorDecision } from "../core/types.ts";
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
 import { executeRoleStep, type RoleSessionRunner, type RoleStepContext, type RoleTurnOutcome } from "../flow/orchestrator.ts";
-import { cancelJobsByIds } from "../jobs/runner.ts";
+import { cancelJobAsync } from "../jobs/runner.ts";
 import { parseSupervisorDecision, renderSupervisorPrompt, runWithSessionSupervisor, type SessionSupervisorControl, type SupervisorInspector } from "../jobs/supervisor.ts";
 import { formatExternalLookupHint, formatRuntimeVisionHint } from "../roles/conditioning.ts";
 import {
@@ -34,7 +35,7 @@ export function createOmpSupervisorInspector(pi: any, hostCtx: any, settings?: E
   return {
     async evaluatePulse(pulse, supervisorRole, signal) {
       if (signal?.aborted) throw new DOMException("Supervisor pulse aborted.", "AbortError");
-      const { model, thinkingLevel } = resolveRoleRuntimeConfig(supervisorRole, pi, hostCtx, settings);
+      const { model, thinkingLevel } = resolveRoleRuntimeConfig(supervisorRole, modelSettingsReader(pi, hostCtx), hostCtx, settings);
       const inMemorySession = pi?.pi?.SessionManager?.inMemory?.(hostCtx?.cwd);
       const supId = `enhance-sup-${pulse.checkNumber}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       const supProfile = resolveAgentInheritanceProfile({
@@ -85,7 +86,7 @@ export function createOmpRoleSessionRunner(
     delegationMode: kit.en(["advisory", "work_package"]), workPackageAcceptance: kit.arr(kit.str()), requestKey: kit.str(), replacesPackageId: kit.str(),
     artifactPaths: kit.arr(kit.str()), verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str(), basis: kit.en(["verified_source", "executor_inference"]), impact: kit.str() }, ["claim", "evidenceRef"])),
     openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()),
-    escalationTarget: kit.en(["coordinator", "user"]), feedbackForUpstream: kit.str(),
+    escalationTarget: kit.en(["coordinator", "user"]), feedbackForUpstream: kit.str(), winnerNodeId: kit.str(),
     verificationScope: buildVerificationScopeSchema(kit, false), reworkCategory: kit.en(["goal_revision", "artifact_fix", "rubric_revision"]),
   }, ["verdict", "summary"]);
   return {
@@ -179,6 +180,7 @@ export function createOmpRoleSessionRunner(
               ...(params.escalationTarget === "coordinator" || params.escalationTarget === "user"
                 ? { escalationTarget: params.escalationTarget }
                 : {}),
+              winnerNodeId: typeof params.winnerNodeId === "string" ? params.winnerNodeId : undefined,
               feedbackForUpstream: params.feedbackForUpstream,
               verificationScope: parseVerificationScopeParam(params.verificationScope),
               reworkCategory: parseReworkCategoryParam(params.reworkCategory),
@@ -250,10 +252,11 @@ export function createOmpRoleSessionRunner(
       };
 
       const available = pi.getAllTools?.() ?? ["read", "write", "edit", "grep", "bash"];
+      const { localSwarm } = resolveSoloHarnessSpec(stepCtx.role, settings);
       const canSpawnLocalSwarm = Boolean(
         stepCtx.delegateSubagentBatch
         && stepCtx.nodeId
-        && consultationDepth < 1
+        && localSwarm.enabled && consultationDepth < localSwarm.maxNestingDepth
         && !stepCtx.nodeId.startsWith("wp-")
         && canRoleUseCompanionTool(stepCtx.role, "enhance_spawn_subagents").allowed,
       );
@@ -261,8 +264,9 @@ export function createOmpRoleSessionRunner(
       const allowedTools = canSpawnLocalSwarm && !baseAllowedTools.includes("enhance_spawn_subagents")
         ? [...baseAllowedTools, "enhance_spawn_subagents"]
         : baseAllowedTools;
-      const { model: defaultModel, thinkingLevel } = resolveRoleRuntimeConfig(stepCtx.role, pi, hostCtx, settings);
-      const overrideModel = stepCtx.modelOverride ? resolveModelSpec(stepCtx.modelOverride, hostCtx, pi) : undefined;
+      const reader = modelSettingsReader(pi, hostCtx);
+      const { model: defaultModel, thinkingLevel } = resolveRoleRuntimeConfig(stepCtx.role, reader, hostCtx, settings);
+      const overrideModel = stepCtx.modelOverride ? resolveModelSpec(stepCtx.modelOverride, hostCtx, reader) : undefined;
       const model = overrideModel ?? defaultModel;
       let modelLabel = formatResolvedModelLabel(model, stepCtx.modelOverride ?? stepCtx.role.model ?? "default");
       let activeHandle: WarmSessionHandle | null = warmHandle;
@@ -528,7 +532,9 @@ export function createOmpRoleSessionRunner(
       } finally {
         watchdog.stop(); if (typeof unsubActivity === "function") { try { unsubActivity(); } catch {} }
         stepCtx.signal?.removeEventListener("abort", onExternalAbort); stepCtx.observer?.bindControls?.(null, stageId);
-        if (((supervisorAborted && !turnRef.current.submittedEnvelope) || isCancelledNow()) && turnRef.current.stageStartedJobIds.size > 0) cancelJobsByIds(stepCtx.store, turnRef.current.stageStartedJobIds);
+        if ((supervisorAborted && !turnRef.current.submittedEnvelope) || isCancelledNow()) {
+          await Promise.allSettled([...turnRef.current.stageStartedJobIds].map(id => cancelJobAsync(stepCtx.store, id)));
+        }
         if (shouldKeepWarm && pool && activeHandle) pool.putWarm(activeHandle); else { if (pool && stepCtx.flowId) pool.releaseWarm(stepCtx.flowId, nodeKeyId); if (activeHandle) activeHandle.disposed = true; await childSession?.dispose?.(); }
         cleanupStageTempDir(stageTempDir);
       }

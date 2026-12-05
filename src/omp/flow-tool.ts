@@ -1,3 +1,4 @@
+import { checkFlowCapacity, FlowCapacityError } from "./flow-runtime-policy.ts";
 import { authorizeBudgetTool, checkpointBudgetPause, readCheckpointMachine } from "./budget-authority.ts";
 import { getBudgetPause } from "../flow/budget-pause.ts";
 import { canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
@@ -37,7 +38,7 @@ const toolResult = (payload: unknown, isError = false) => ({
   ...(isError ? { isError: true } : {}),
 });
 const toolError = (error: unknown) =>
-  error instanceof ProjectBusyError
+  error instanceof FlowCapacityError ? toolResult(error.payload(), true) : error instanceof ProjectBusyError
     ? toolResult(
         {
           error: error.message,
@@ -288,6 +289,8 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         }
         const heldPending = liveCp.status === "interrupted" && (Boolean(scopeRev.result?.changed) || Boolean(snapshotFromCheckpoint(liveCp, targetWs.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX)));
         if (heldPending) {
+          const denied = checkFlowCapacity(originWs.settings, targetWs.settings, hub.getAllFlowSummaries());
+          if (denied) return toolResult({ ...denied.payload(), ...scopeMeta, flowId: resolvedFlowId, steerId: appended.steerId, savedReply: true }, true);
           const background = params.wait === true ? false : Boolean(ctx?.hasUI);
           const resumed = await targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, resolvedFlowId);
           hub.syncGlobalUi(ctx, originWs);
@@ -480,6 +483,8 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
               return toolResult({ started: false, resumed: false, cwd: targetWs.cwd, flowId: targetFlowId, nodeId: reqNodeId, nodeStatus: tRt.status, unmetDependencies: unmet, error: `Node "${reqNodeId}" cannot be resumed yet (status=${tRt.status}${unmet.length ? `; unmet dependencies: ${unmet.map((u) => `${u.nodeId} (${u.status})`).join(", ")}` : ""}).` }, true);
             }
           }
+          const denied = checkFlowCapacity(originWs.settings, targetWs.settings, hub.getAllFlowSummaries());
+          if (denied) return toolResult({ ...denied.payload(), cwd: targetWs.cwd, flowId: targetFlowId, savedReply: false }, true);
           let savedReply = false;
           const consumedKey = resumeCursor && resumeCursor.count > 0 ? resumeCursor.lastUserTurnKey : null;
           const replySteerIds: string[] = queuedSteers.map((s) => s.steerId).filter((s): s is string => Boolean(s));

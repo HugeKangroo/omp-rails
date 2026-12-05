@@ -1,12 +1,15 @@
+import { reviewPolicyDefaults } from "./flow-runtime-policy.ts";
 import type {
   FlowGraphPatch, FlowGraphSpec, FlowNodeSpec, FlowPolicies, GateNodeConfig, GraphValidationResult,
 } from "../core/graph-types.ts";
-import { isInternalRole, isRoleReadOnly } from "../core/policy.ts";
+import { isInternalRole } from "../core/policy.ts";
+import { mergeExitContracts } from "../core/scope.ts";
 import type { RoleSpec } from "../core/types.ts";
 import {
   compileContractParallelVerify, compileExperimentLoop, compileFanOutJoin, compileInterrogateGraph, compileLinearChain,
   normalizePolicies, validateFlowGraph, type FanOutShardInput,
 } from "../flow/graph.ts";
+import { resolveGraphContractTargetNodeId } from "../flow/board.ts";
 import { parseCheckAssertionsInput } from "../flow/check-assertions.ts";
 import { isGitRepo } from "../flow/worktree.ts";
 import { parsePatchEvidenceContracts, parsePatchExpectedCoverage } from "./flow-scope-sync.ts";
@@ -124,13 +127,12 @@ export function buildAndValidateStartGraph(input: {
   } = input;
   const userPolicies = (params.policies && typeof params.policies === "object" && !Array.isArray(params.policies)
     ? params.policies : {}) as Partial<FlowPolicies>;
-  const brainDefault = escalationBrainModel?.trim();
-  const escAfterDefault = escalateAfterFailures ?? 2;
   const rawPolicies: Partial<FlowPolicies> = {
-    ...(brainDefault && escAfterDefault > 0 ? { escalationBrainModel: brainDefault, escalateAfterFailures: escAfterDefault } : {}),
+    ...reviewPolicyDefaults({
+      brainModel: escalationBrainModel, escalateToBrainAfterFailures: escalateAfterFailures, soloBlindCritiqueMode: defaultSoloBlindCritiqueMode,
+    }),
     ...(defaultMaxCostUsd && defaultMaxCostUsd > 0 ? { maxCostUsd: defaultMaxCostUsd } : {}),
     ...(defaultMaxWallClockSec && defaultMaxWallClockSec > 0 ? { maxWallClockSec: defaultMaxWallClockSec } : {}),
-    ...(defaultSoloBlindCritiqueMode ? { soloBlindCritiqueMode: defaultSoloBlindCritiqueMode } : {}),
     ...userPolicies,
   };
   const maxRepairRounds = typeof params.maxRepairRounds === "number" ? params.maxRepairRounds : (rawPolicies.maxRepairRounds ?? defaultMaxRepairRounds);
@@ -216,32 +218,23 @@ export function buildAndValidateStartGraph(input: {
   if (deliveryNodeId && !spec.deliveryNodeId) spec = { ...spec, deliveryNodeId };
   const topCoverage = parseExpectedCoverage(params.expectedCoverage);
   const topContracts = parseEvidenceContracts(params.evidenceContracts);
-  if (topCoverage || topContracts) {
-    const rev = [...spec.nodes].reverse();
-    const targetRoleNode =
-      rev.find((n) => n.kind === "role" && n.role && !isRoleReadOnly(rolesMap.get(n.role)))
-      ?? rev.find((n) => n.kind === "role");
-    if (targetRoleNode) {
-      if (topCoverage) targetRoleNode.expectedCoverage = [...(targetRoleNode.expectedCoverage ?? []), ...topCoverage];
-      if (topContracts) targetRoleNode.evidenceContracts = [...(targetRoleNode.evidenceContracts ?? []), ...topContracts];
+  const topAssertions = parseCheckAssertionsInput(params.checkAssertions);
+  if (topCoverage || topContracts || topAssertions?.length) {
+    const owner = resolveGraphContractTargetNodeId(spec.nodes, id => rolesMap.get(id));
+    const target = spec.nodes.find(n => n.id === owner) ?? [...spec.nodes].reverse().find(n => n.kind === "gate");
+    if (!target || (target.kind === "gate" && (topCoverage || topContracts))) throw new Error("No delivery node can enforce the requested contracts.");
+    if (topAssertions?.length) {
+      const localIds = new Set(target.checkAssertions?.map(a => a.id));
+      target.mandateAssertionIds = topAssertions.map(a => a.id).filter(id => !localIds.has(id));
     }
+    Object.assign(target, mergeExitContracts(target, { expectedCoverage: topCoverage, evidenceContracts: topContracts, checkAssertions: topAssertions }));
   }
   const validation = validateFlowGraph({ spec, roles: rolesMap, isGitRepo: git });
   const roles = spec.nodes
     .filter((n) => n.kind === "role" && n.role && rolesMap.has(n.role))
     .map((n) => {
       const base = rolesMap.get(n.role!)!;
-      return n.expectedCoverage?.length || n.evidenceContracts?.length || n.checkAssertions?.length
-        ? {
-            ...base,
-            exit: {
-              ...base.exit,
-              ...(n.expectedCoverage?.length ? { expectedCoverage: [...(base.exit.expectedCoverage ?? []), ...n.expectedCoverage] } : {}),
-              ...(n.evidenceContracts?.length ? { evidenceContracts: [...(base.exit.evidenceContracts ?? []), ...n.evidenceContracts] } : {}),
-              ...(n.checkAssertions?.length ? { checkAssertions: [...(base.exit.checkAssertions ?? []), ...n.checkAssertions] } : {}),
-            },
-          }
-        : base;
+      return { ...base, exit: { ...base.exit, ...mergeExitContracts(base.exit, n) } };
     });
   return { spec: validation.normalizedSpec ?? spec, validation, roles, isGraphMode };
 }

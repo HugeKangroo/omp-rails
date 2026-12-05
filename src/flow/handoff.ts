@@ -129,6 +129,7 @@ export interface CreateHandoffInput {
   verificationScope?: VerificationScope | null; expectedCoverage?: readonly ExpectedCoverageSpec[];
   evidenceContracts?: readonly EvidenceContractSpec[]; checkAssertions?: readonly CheckAssertionSpec[]; reworkCategory?: ReworkCategory | null;
   openRisks?: readonly string[]; questionsForUser?: readonly string[]; escalationTarget?: EscalationTarget;
+  winnerNodeId?: string;
   feedbackForUpstream?: string | null;
   observedUsage?: UsageSummary | null; isConsultation?: boolean;
   visionCapable?: boolean | null; hasVisionConsultant?: boolean; consultations?: readonly ConsultationRecord[];
@@ -449,6 +450,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
       : {}),
     ...(input.stageId ? { stageId: input.stageId } : {}),
     ...(input.isConsultation ? { isConsultationRequest: true } : {}),
+    ...(input.winnerNodeId?.trim() ? { winnerNodeId: input.winnerNodeId.trim() } : {}),
     feedbackForUpstream, observedUsage: input.isConsultation ? null : input.observedUsage ?? null, createdAt: new Date().toISOString(),
   };
   input.store.recordArtifacts(mandate.id, artifacts);

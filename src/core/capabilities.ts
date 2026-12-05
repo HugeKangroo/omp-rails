@@ -62,6 +62,29 @@ export function isHostToolPermitted(
   return true;
 }
 
+// Materialize the intersection using the host classifier's own inventory, so
+// e.g. a parent's explicit "edit" cannot become the child's whole fs_write cap.
+// Unknown extension names survive only when both policies permit that name.
+export function intersectStageTools(parent: RoleSpec, child: RoleSpec, parentReadOnly: boolean, childReadOnly: boolean): RoleSpec {
+  const a = parent.permissions, b = child.permissions;
+  const denyTools = [...new Set([...(a.denyTools ?? []), ...(b.denyTools ?? [])])];
+  const unrestricted = (p: typeof a, ro: boolean) => !ro && !p.dispatch && !p.tools && !p.capabilities;
+  const mcp = roleAllowsMcp(parent) && roleAllowsMcp(child);
+  if (unrestricted(a, parentReadOnly) && unrestricted(b, childReadOnly)) {
+    return { ...child, permissions: { ...b, denyTools, mcp } };
+  }
+  const names = new Set([...Object.keys(TOOL_CAP_MAP), ...(a.tools ?? []), ...(b.tools ?? [])]);
+  const tools = [...names].filter(name =>
+    (!name.startsWith("mcp_") || mcp)
+    && isHostToolPermitted(parent, name, "stage", parentReadOnly, Boolean(a.dispatch))
+    && isHostToolPermitted(child, name, "stage", childReadOnly, Boolean(b.dispatch)));
+  const wildcard = (p: typeof a) => p.capabilities?.includes("mcp") || !p.tools?.some(t => t.startsWith("mcp_"));
+  const allowMcp = mcp && ((wildcard(a) && wildcard(b)) || tools.some(t => t.startsWith("mcp_")));
+  const permissions = { ...b, tools, denyTools, mcp: allowMcp };
+  delete permissions.capabilities;
+  return { ...child, permissions };
+}
+
 export function roleHasLocalMutationCapability(role: RoleSpec, readOnly: boolean): boolean {
   if (!readOnly || roleAllowsMcp(role)) return true;
   const { tools, capabilities, denyTools } = role.permissions;

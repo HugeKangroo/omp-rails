@@ -1,5 +1,6 @@
-import type { HumanNodeMode, HumanOptionAction, RoleWorkflowExitGateSpec, RoleWorkflowPhaseSpec, RoleWorkflowSpec } from "../core/graph-types.ts";
-import { applyPhasePermissions, resolveGateRepairTargetPhase, resolveTopologicalWorkflowPhases, resolveWorkflowDeliveryPhaseIds } from "../core/scope.ts";
+import { parseCheckAssertionsInput } from "../core/assertions.ts";
+import type { CheckAssertionSpec, HumanNodeMode, HumanOptionAction, RoleWorkflowExitGateSpec, RoleWorkflowPhaseSpec, RoleWorkflowSpec } from "../core/graph-types.ts";
+import { applyPhasePermissions, hasHardExitContract, resolveGateRepairTargetPhase, resolveTopologicalWorkflowPhases, resolveWorkflowDeliveryPhaseIds } from "../core/scope.ts";
 import type { EvidenceContractSpec, ExpectedCoverageSpec, RoleSpec } from "../core/types.ts";
 
 const PHASE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -7,9 +8,10 @@ const WORKFLOW_KEYS: Record<string, true> = { session: true, repair_entry: true,
 const PHASE_KEYS: Record<string, true> = {
   id: true, title: true, kind: true, depends_on: true, tools: true, writable: true, lock_protected: true, exit_artifacts: true,
   required_checks: true, exit_gate: true, repair_target: true, prompt: true, brief: true, options: true, allow_free_text: true,
+  check_assertions: true, expected_coverage: true, evidence_contracts: true,
   mode: true, option_actions: true, max_attempts: true, fallback_models: true,
 };
-const GATE_KEYS: Record<string, true> = { command: true, timeout_sec: true, expect_exit_code: true, parse_json_metrics_path: true };
+const GATE_KEYS: Record<string, true> = { command: true, timeout_sec: true, expect_exit_code: true, parse_json_metrics_path: true, check_assertions: true };
 const HUMAN_ACTIONS = new Set<HumanOptionAction>(["proceed", "hold", "cancel"]);
 
 function parseOptionActions(raw: unknown, field: string, filePath: string): Record<string, HumanOptionAction> {
@@ -46,6 +48,8 @@ function parseExitGate(raw: unknown, field: string, filePath: string): RoleWorkf
     command,
     ...(typeof g.timeout_sec === "number" ? { timeoutSec: g.timeout_sec } : {}),
     ...(typeof g.expect_exit_code === "number" ? { expectExitCode: g.expect_exit_code } : {}),
+    ...(g.check_assertions !== undefined
+      ? { assertions: parseCheckAssertionsInput(g.check_assertions, `${filePath} ${field}.check_assertions`, true) } : {}),
     ...(g.parse_json_metrics_path !== undefined ? { parseJsonMetricsPath: readStr(g.parse_json_metrics_path, `${field}.parse_json_metrics_path`, filePath) } : {}),
   };
 }
@@ -78,7 +82,14 @@ export function parseRoleWorkflowYaml(raw: unknown, baseRole: RoleSpec, filePath
     let mode: HumanNodeMode | undefined;
     if (p.mode !== undefined) { if (p.mode !== "approval" && p.mode !== "input") throw new Error(`${pfx}.mode must be "approval" or "input" in ${filePath}`); mode = p.mode; }
     if (p.allow_free_text !== undefined && typeof p.allow_free_text !== "boolean") throw new Error(`${pfx}.allow_free_text must be a boolean in ${filePath}`);
+    if (p.max_attempts !== undefined && (typeof p.max_attempts !== "number" || !Number.isSafeInteger(p.max_attempts) || p.max_attempts < 1)) {
+      throw new Error(`${pfx}.max_attempts must be a positive integer in ${filePath}`);
+    }
+    if (kind !== "role" && (p.expected_coverage !== undefined || p.evidence_contracts !== undefined || (kind === "human" && p.check_assertions !== undefined))) {
+      throw new Error(`${pfx} includes a verification contract unsupported by a ${kind} phase in ${filePath}`);
+    }
     phases.push({
+      ...parseExitContractsYaml(p, pfx, filePath),
       id, kind, ...(p.title !== undefined ? { title: readStr(p.title, `${pfx}.title`, filePath) } : {}), ...(p.depends_on !== undefined ? { dependsOn: readStrList(p.depends_on, `${pfx}.depends_on`, filePath) } : {}),
       ...(p.tools !== undefined ? { tools: readStrList(p.tools, `${pfx}.tools`, filePath) } : {}), ...(p.writable !== undefined ? { writable: readStrList(p.writable, `${pfx}.writable`, filePath) } : {}),
       ...(p.lock_protected !== undefined ? { lockProtected: readStrList(p.lock_protected, `${pfx}.lock_protected`, filePath) } : {}), ...(p.exit_artifacts !== undefined ? { exitArtifacts: readStrList(p.exit_artifacts, `${pfx}.exit_artifacts`, filePath) } : {}),
@@ -107,7 +118,7 @@ export function parseRoleWorkflowYaml(raw: unknown, baseRole: RoleSpec, filePath
   };
   for (const ph of phases) dfs(ph.id);
   const topo = resolveTopologicalWorkflowPhases(phases), phaseKindById = new Map(phases.map((p) => [p.id, p.kind ?? "role"]));
-  const hasRoleExitContract = Boolean(baseRole.exit.requiredArtifacts?.length || baseRole.exit.requiredChecks?.length || baseRole.exit.expectedCoverage?.length || baseRole.exit.evidenceContracts?.length || baseRole.exit.requireCommandVerification || baseRole.exit.requireAlgoDeliverables);
+  const hasRoleExitContract = hasHardExitContract(baseRole.exit);
   const deliveryCheck = resolveWorkflowDeliveryPhaseIds({ phases, deliveryPhase }, topo, hasRoleExitContract);
   if (!deliveryCheck.ok) throw new Error(`Invalid workflow in ${filePath}: ${deliveryCheck.reason}`);
   for (const ph of topo.ordered) if ((ph.kind ?? "role") === "gate") { const tc = resolveGateRepairTargetPhase(ph, topo, phaseKindById); if (!tc.ok) throw new Error(`Invalid workflow in ${filePath}: ${tc.reason}`); }
@@ -140,8 +151,10 @@ export function serializeRoleWorkflowYaml(workflow: RoleWorkflowSpec): string[] 
     if (ph.lockProtected !== undefined) lines.push(`      lock_protected: ${arr(ph.lockProtected)}`);
     if (ph.exitArtifacts !== undefined) lines.push(`      exit_artifacts: ${arr(ph.exitArtifacts)}`);
     if (ph.requiredChecks !== undefined) lines.push(`      required_checks: ${arr(ph.requiredChecks)}`);
+    lines.push(...serializeExitContractsYaml(ph).map(line => "    " + line));
     if (ph.exitGate) {
       lines.push("      exit_gate:", `        command: ${JSON.stringify(ph.exitGate.command)}`);
+      lines.push(...serializeExitContractsYaml({ checkAssertions: ph.exitGate.assertions }).map(line => "      " + line));
       if (ph.exitGate.timeoutSec !== undefined) lines.push(`        timeout_sec: ${ph.exitGate.timeoutSec}`);
       if (ph.exitGate.expectExitCode !== undefined) lines.push(`        expect_exit_code: ${ph.exitGate.expectExitCode}`);
       if (ph.exitGate.parseJsonMetricsPath !== undefined) lines.push(`        parse_json_metrics_path: ${JSON.stringify(ph.exitGate.parseJsonMetricsPath)}`);
@@ -164,11 +177,11 @@ export function serializeRoleWorkflowYaml(workflow: RoleWorkflowSpec): string[] 
 const COV_KEYS: Record<string, true> = { file_path: true, array_path: true, key_field: true, required_keys: true, label: true };
 const EC_KEYS: Record<string, true> = { file_path: true, expected_count_field: true, actual_count_field: true, cursor_field: true, has_more_field: true, check_status_field: true, incomplete_status_values: true, missing_array_field: true };
 
-export function parseExitExpectedCoverageYaml(raw: unknown, filePath: string): ExpectedCoverageSpec[] {
-  if (!Array.isArray(raw)) throw new Error(`exit.expected_coverage must be an array in ${filePath}`);
+function parseExitExpectedCoverageYaml(raw: unknown, filePath: string, scope: string): ExpectedCoverageSpec[] {
+  if (!Array.isArray(raw)) throw new Error(`${scope}.expected_coverage must be an array in ${filePath}`);
   return raw.map((item, idx) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`exit.expected_coverage[${idx}] must be an object in ${filePath}`);
-    const r = item as Record<string, unknown>, pfx = `exit.expected_coverage[${idx}]`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`${scope}.expected_coverage[${idx}] must be an object in ${filePath}`);
+    const r = item as Record<string, unknown>, pfx = `${scope}.expected_coverage[${idx}]`;
     assertAllowed(r, COV_KEYS, pfx, filePath);
     const filePathStr = readStr(r.file_path, `${pfx}.file_path`, filePath), keyField = readStr(r.key_field, `${pfx}.key_field`, filePath);
     if (!Array.isArray(r.required_keys) || r.required_keys.length === 0 || r.required_keys.some((k) => (typeof k !== "string" && typeof k !== "number") || (typeof k === "string" && !k.trim()) || (typeof k === "number" && !Number.isFinite(k)))) throw new Error(`${pfx}.required_keys must be a non-empty array of strings/numbers in ${filePath}`);
@@ -176,11 +189,11 @@ export function parseExitExpectedCoverageYaml(raw: unknown, filePath: string): E
   });
 }
 
-export function parseExitEvidenceContractsYaml(raw: unknown, filePath: string): EvidenceContractSpec[] {
-  if (!Array.isArray(raw)) throw new Error(`exit.evidence_contracts must be an array in ${filePath}`);
+function parseExitEvidenceContractsYaml(raw: unknown, filePath: string, scope: string): EvidenceContractSpec[] {
+  if (!Array.isArray(raw)) throw new Error(`${scope}.evidence_contracts must be an array in ${filePath}`);
   return raw.map((item, idx) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`exit.evidence_contracts[${idx}] must be an object in ${filePath}`);
-    const r = item as Record<string, unknown>, pfx = `exit.evidence_contracts[${idx}]`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`${scope}.evidence_contracts[${idx}] must be an object in ${filePath}`);
+    const r = item as Record<string, unknown>, pfx = `${scope}.evidence_contracts[${idx}]`;
     assertAllowed(r, EC_KEYS, pfx, filePath);
     const opt = (k: string) => (r[k] !== undefined ? readStr(r[k], `${pfx}.${k}`, filePath) : undefined);
     const vals = r.incomplete_status_values !== undefined ? readStrList(r.incomplete_status_values, `${pfx}.incomplete_status_values`, filePath) : undefined;
@@ -195,8 +208,29 @@ export function parseExitEvidenceContractsYaml(raw: unknown, filePath: string): 
   });
 }
 
-export function serializeExitContractsYaml(expectedCoverage?: readonly ExpectedCoverageSpec[], evidenceContracts?: readonly EvidenceContractSpec[]): string[] {
+type Contracts = Pick<RoleWorkflowPhaseSpec, "expectedCoverage" | "evidenceContracts" | "checkAssertions">;
+
+export function parseExitContractsYaml(r: Record<string, unknown>, scope: string, filePath: string): Contracts {
+  return {
+    ...(r.expected_coverage !== undefined ? { expectedCoverage: parseExitExpectedCoverageYaml(r.expected_coverage, filePath, scope) } : {}),
+    ...(r.evidence_contracts !== undefined ? { evidenceContracts: parseExitEvidenceContractsYaml(r.evidence_contracts, filePath, scope) } : {}),
+    ...(r.check_assertions !== undefined ? { checkAssertions: parseCheckAssertionsInput(r.check_assertions, `${filePath} ${scope}.check_assertions`, true) } : {}),
+  };
+}
+
+export function serializeExitContractsYaml({ expectedCoverage, evidenceContracts, checkAssertions }: Contracts): string[] {
   const lines: string[] = [];
+  if (checkAssertions) {
+    lines.push(checkAssertions.length ? "  check_assertions:" : "  check_assertions: []");
+    for (const a of checkAssertions) {
+      lines.push(`    - id: ${JSON.stringify(a.id)}`);
+      for (const key of ["label", "command", "filePath", "field", "op", "value", "required"] as const satisfies readonly (keyof CheckAssertionSpec)[]) {
+        if (a[key] !== undefined) lines.push(`      ${key === "filePath" ? "file_path" : key}: ${JSON.stringify(a[key])}`);
+      }
+    }
+  }
+  if (expectedCoverage?.length === 0) lines.push("  expected_coverage: []");
+  if (evidenceContracts?.length === 0) lines.push("  evidence_contracts: []");
   if (expectedCoverage?.length) {
     lines.push("  expected_coverage:");
     for (const c of expectedCoverage) {

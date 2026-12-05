@@ -10,7 +10,7 @@ import type {
   HandoffEnvelope, JobStatus, Mandate, MandateStageDraft, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 32;
+export const CURRENT_SCHEMA_VERSION = 33;
 export const DEFAULT_LEASE_TTL_MS = 20_000;
 export const DEFAULT_LEASE_HEARTBEAT_MS = 5_000;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
@@ -131,7 +131,7 @@ export const SCHEMA_TABLES = [
     "to_target TEXT NOT NULL, verdict TEXT NOT NULL, summary TEXT NOT NULL, artifacts TEXT NOT NULL,",
     "deleted_files TEXT, verified_facts TEXT NOT NULL, external_sources TEXT, verification_evidence TEXT,",
     "verification_scope TEXT, rework_category TEXT, consultations TEXT, open_risks TEXT NOT NULL,",
-    "stage_id TEXT, is_consultation_request INTEGER,",
+    "stage_id TEXT, is_consultation_request INTEGER, winner_node_id TEXT,",
     "questions_for_user TEXT, escalation_target TEXT, feedback_for_upstream TEXT, observed_usage TEXT, transcript_path TEXT,",
     "created_at TEXT NOT NULL);",
   ].join(" "),
@@ -164,7 +164,9 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
   ["handoffs", "external_sources", "TEXT"], ["handoffs", "verification_evidence", "TEXT"],
   ["handoffs", "verification_scope", "TEXT"], ["handoffs", "rework_category", "TEXT"], ["handoffs", "consultations", "TEXT"],
   ["handoffs", "transcript_path", "TEXT"],
+  ["handoffs", "winner_node_id", "TEXT"],
   ["handoffs", "stage_id", "TEXT"], ["handoffs", "is_consultation_request", "INTEGER"],
+  ["jobs", "cancel_requested_at", "TEXT"],
   ["jobs", "mandate_rev", "INTEGER"], ["jobs", "owner_pid", "INTEGER"], ["jobs", "owner_start_token", "TEXT"],
   ["jobs", "process_start_token", "TEXT"], ["jobs", "idempotency_key", "TEXT"], ["jobs", "input_digest", "TEXT"],
   ["flow_runs", "cwd", "TEXT"], ["flow_runs", "owner_pid", "INTEGER"], ["flow_runs", "owner_start_token", "TEXT"],
@@ -185,6 +187,7 @@ export interface EpistemicRow {
 }
 export interface ArtifactRow { path: string; sha256: string; byte_size: number; role: ArtifactRecord["role"]; digest_kind: ArtifactDigestKind | null }
 export interface HandoffRow {
+  winner_node_id?: string | null;
   stage_id?: string | null; is_consultation_request?: number | null;
   id: string; mandate_id: string; mandate_rev: number; parent_handoff_id: string | null;
   from_role: string; node_id?: string | null; to_target: string; verdict: HandoffEnvelope["verdict"]; summary: string;
@@ -197,7 +200,7 @@ export interface HandoffRow {
 export interface JobRow {
   job_id: string; mandate_id: string | null; mandate_rev?: number | null; hypothesis_id: string | null; idempotency_key: string | null; command: string; cwd: string;
   pid: number; pgid: number; owner_pid: number | null; owner_start_token?: string | null; process_start_token: string | null;
-  input_digest?: string | null; log_path: string; exit_file_path: string; status: JobStatus; exit_code: number | null; started_at: string; ended_at: string | null;
+  input_digest?: string | null; cancel_requested_at?: string | null; log_path: string; exit_file_path: string; status: JobStatus; exit_code: number | null; started_at: string; ended_at: string | null;
 }
 export interface LeaseRow {
   lease_key: string; flow_id: string; owner_pid: number; owner_start_token: string | null; lease_token: string | null;
@@ -248,6 +251,7 @@ export const toHandoff = (r: HandoffRow): HandoffEnvelope => {
     ...(consultations && consultations.length > 0 ? { consultations } : {}),
     openRisks: safeParseArray(r.open_risks), ...(questionsForUser !== undefined ? { questionsForUser } : {}),
     ...(r.escalation_target ? { escalationTarget: r.escalation_target } : {}),
+    ...(r.winner_node_id ? { winnerNodeId: r.winner_node_id } : {}),
     feedbackForUpstream: r.feedback_for_upstream,
     ...(r.stage_id ? { stageId: r.stage_id } : {}),
     ...(r.is_consultation_request === 1 ? { isConsultationRequest: true } : {}),
@@ -257,6 +261,7 @@ export const toHandoff = (r: HandoffRow): HandoffEnvelope => {
   };
 };
 export const toJob = (r: JobRow): BackgroundJob => ({
+  ...(r.cancel_requested_at ? { cancelRequestedAt: r.cancel_requested_at } : {}),
   jobId: r.job_id, mandateId: r.mandate_id, ...(r.mandate_rev != null ? { mandateRev: Number(r.mandate_rev) } : {}),
   hypothesisId: r.hypothesis_id, ...(r.idempotency_key != null ? { idempotencyKey: r.idempotency_key } : {}),
   command: r.command, cwd: r.cwd, pid: r.pid, pgid: r.pgid,

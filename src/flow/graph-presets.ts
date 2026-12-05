@@ -1,5 +1,5 @@
 import {
-  DEFAULT_FLOW_POLICIES, type FlowGraphSpec, type FlowNodeSpec, type FlowPolicies, type GateNodeConfig, type NodeBrief, type WorkspaceMode,
+  DEFAULT_FLOW_POLICIES, type FlowGraphSpec, type FlowNodeSpec, type FlowPolicies, type GateNodeConfig, type MergeNodeConfig, type NodeBrief, type WorkspaceMode,
 } from "../core/graph-types.ts";
 import { isRoleReadOnly, roleAllowsBash } from "../core/policy.ts";
 import type { RoleSpec } from "../core/types.ts";
@@ -55,12 +55,25 @@ export interface FanOutShardInput {
   tools?: string[]; writableScope?: string[]; workspace?: WorkspaceMode; fallbackModels?: string[];
 }
 
-export function compileFanOutJoin(input: { goal: string; baseName?: string; shards: readonly FanOutShardInput[]; merge?: { id?: string; landingMode?: "apply" | "branch_preview"; conflictPolicy?: "spawn_resolver" | "ask_human" | "fail" }; gate?: GateNodeConfig & { id?: string }; joinRole?: { id?: string; role: string; title?: string; brief?: NodeBrief | string }; deliveryNodeId?: string; policies?: Partial<FlowPolicies> }): FlowGraphSpec {
+export function compileFanOutJoin(input: {
+  goal: string; baseName?: string; shards: readonly FanOutShardInput[];
+  merge?: Omit<MergeNodeConfig, "sourceNodeIds"> & { id?: string };
+  gate?: GateNodeConfig & { id?: string };
+  joinRole?: { id?: string; role: string; title?: string; brief?: NodeBrief | string };
+  deliveryNodeId?: string; policies?: Partial<FlowPolicies>;
+}): FlowGraphSpec {
   const base = (input.baseName ?? "shard").replace(/[^a-z0-9_-]/gi, "-").toLowerCase() || "shard";
   const shardNodes: FlowNodeSpec[] = input.shards.map((s, idx) => ({ id: s.id ?? `${base}-${idx + 1}`, ...(s.title ? { title: s.title } : {}), kind: "role", role: s.role, dependsOn: [], brief: s.brief, ...(s.tools ? { tools: [...s.tools] } : {}), ...(s.writableScope ? { writableScope: [...s.writableScope] } : {}), ...(s.workspace ? { workspace: s.workspace } : {}), ...(s.fallbackModels ? { fallbackModels: [...s.fallbackModels] } : {}) }));
   const nodes: FlowNodeSpec[] = [...shardNodes];
   let tailDeps = shardNodes.map((n) => n.id);
-  if (input.merge) { const mergeId = input.merge.id ?? "merge"; nodes.push({ id: mergeId, title: "Merge parallel branches", kind: "merge", dependsOn: [...tailDeps], merge: { sourceNodeIds: [...tailDeps], landingMode: input.merge.landingMode ?? "apply", conflictPolicy: input.merge.conflictPolicy ?? "spawn_resolver" } }); tailDeps = [mergeId]; }
+  if (input.merge) {
+    const { id = "merge", landingMode = "apply", conflictPolicy = "spawn_resolver", resolverRoleId } = input.merge;
+    nodes.push({
+      id, title: "Merge parallel branches", kind: "merge", dependsOn: [...tailDeps],
+      merge: { sourceNodeIds: [...tailDeps], landingMode, conflictPolicy, ...(resolverRoleId ? { resolverRoleId } : {}) },
+    });
+    tailDeps = [id];
+  }
   if (input.gate) {
     const { id: rawGateId, ...gateRest } = input.gate;
     const gateId = rawGateId ?? "verify-gate";

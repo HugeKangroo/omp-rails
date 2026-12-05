@@ -1,9 +1,13 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { AssertionOp, CheckAssertionSpec, ObservedToolCall, VerificationCheckItem, VerificationScope } from "../core/types.ts";
+import type { FlowNodeSpec } from "../core/graph-types.ts";
+import { resolveSafeTargetRealpath } from "../core/fs.ts";
+import { mergeExitContracts } from "../core/scope.ts";
+import type { GateMetrics } from "./gate-metrics.ts";
 import { extractUnderlyingTestCmd } from "./evidence.ts";
 
-const VALID_OPS = new Set<AssertionOp>(["eq", "ne", "gt", "gte", "lt", "lte", "contains", "regex"]);
+export { parseCheckAssertionsInput } from "../core/assertions.ts";
 const INTERROGATIVE_DIAG_RE = /(?:是否|能否|能不能|是不是|查明|确认是否|检查是否|判断能否|核查是否|核实是否|\bwhether\b|\bif\s+it\s+is\b|\bdetermine\s+(?:if|whether)\b)/i;
 const COMMAND_CTX_RE = /(?:运行|执行|跑|返回\s*0|退出(?:码)?\s*(?:为|=)?\s*0|\bexit(?:\s*code)?\s*(?:=|==|:)?\s*0\b|\b(?:python3?|bun|node|pytest|npm|cargo|go\s+test|sh|bash)\b)/i;
 const MACHINE_PRED_RE = /(?<![A-Za-z0-9_./-])([A-Za-z_][A-Za-z0-9_.-]{1,32})\s*(==|!=|>=|<=|=|>|<)\s*(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_.-])/g;
@@ -14,27 +18,14 @@ const STRICT_NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
 const OP_MAP: Readonly<Record<string, AssertionOp>> = { "=": "eq", "==": "eq", "!=": "ne", ">": "gt", ">=": "gte", "<": "lt", "<=": "lte" };
 const escRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-export function parseCheckAssertionsInput(raw: unknown): CheckAssertionSpec[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const out: CheckAssertionSpec[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const r = item as Record<string, unknown>;
-    const id = typeof r.id === "string" && r.id.trim() ? r.id.trim() : "";
-    const op = typeof r.op === "string" ? (r.op.trim() as AssertionOp) : ("" as AssertionOp);
-    const val = r.value;
-    const validVal = typeof val === "string" || typeof val === "boolean" || (typeof val === "number" && Number.isFinite(val));
-    if (!id || !VALID_OPS.has(op) || !validVal) continue;
-    out.push({
-      id, op, value: val,
-      ...(typeof r.label === "string" && r.label.trim() ? { label: r.label.trim() } : {}),
-      ...(typeof r.command === "string" && r.command.trim() ? { command: r.command.trim() } : {}),
-      ...(typeof r.filePath === "string" && r.filePath.trim() ? { filePath: r.filePath.trim() } : {}),
-      ...(typeof r.field === "string" && r.field.trim() ? { field: r.field.trim() } : {}),
-      ...(typeof r.required === "boolean" ? { required: r.required } : {}),
-    });
-  }
-  return out;
+// A checkpoint retains the launch graph for inspection. At dispatch only its
+// projected assertions follow a revision. A node's own rules remain binding.
+export function bindLiveAssertions(node: FlowNodeSpec, current?: CheckAssertionSpec[]): FlowNodeSpec {
+  if (!node.mandateAssertionIds || !current) return node;
+  const projected = new Set(node.mandateAssertionIds);
+  const local = node.checkAssertions?.filter(a => !projected.has(a.id));
+  const checks = mergeExitContracts({ checkAssertions: local }, { checkAssertions: current });
+  return { ...node, checkAssertions: checks.checkAssertions };
 }
 
 export function extractExplicitMachineCommandAssertions(acceptance: readonly string[]): CheckAssertionSpec[] {
@@ -60,7 +51,7 @@ export function extractExplicitMachineCommandAssertions(acceptance: readonly str
 function getDotPath(obj: unknown, dotPath: string): unknown {
   let cur: unknown = obj;
   for (const seg of dotPath.split(".").filter(Boolean)) {
-    if (!cur || typeof cur !== "object" || Array.isArray(cur)) return undefined;
+    if (!cur || typeof cur !== "object" || !Object.hasOwn(cur, seg)) return undefined;
     cur = (cur as Record<string, unknown>)[seg];
   }
   return cur;
@@ -106,9 +97,9 @@ export function compareAssertionValue(observed: number | string | boolean, op: A
     if (op === "eq") return Math.abs(nObs - nExp) <= 1e-6;
     if (op === "ne") return Math.abs(nObs - nExp) > 1e-6;
     if (op === "gt") return nObs > nExp;
-    if (op === "gte") return nObs >= nExp - 1e-9;
+    if (op === "gte") return nObs >= nExp;
     if (op === "lt") return nObs < nExp;
-    if (op === "lte") return nObs <= nExp + 1e-9;
+    if (op === "lte") return nObs <= nExp;
   }
   if (op === "eq") return String(observed).trim() === String(expected).trim();
   if (op === "ne") return String(observed).trim() !== String(expected).trim();
@@ -124,34 +115,67 @@ function isAssertionDisclosed(a: CheckAssertionSpec, scope?: VerificationScope):
 
 export function evaluateCheckAssertions(input: {
   cwd: string; assertions: readonly CheckAssertionSpec[]; observedCalls: readonly ObservedToolCall[];
-  gateStdout?: string; gateCommand?: string; stageId?: string; currentTreeFp?: string; scope?: VerificationScope;
+  workspaceRoot?: string; gateMetrics?: GateMetrics; gateStdout?: string; gateCommand?: string; stageId?: string; currentTreeFp?: string; scope?: VerificationScope;
 }): { checks: VerificationCheckItem[]; failures: string[]; pending: string[] } {
   const checks: VerificationCheckItem[] = [], failures: string[] = [], pending: string[] = [];
   const validCalls = input.observedCalls.filter((c) => !c.isError && !c.isBackgroundLaunch && (c.toolName === "bash" || c.toolName === "enhance_job") && (c.exitCode === undefined || c.exitCode === 0) && (!input.stageId || !c.stageId || c.stageId === input.stageId) && (!input.currentTreeFp || !c.testedTreeFingerprint || c.testedTreeFingerprint === input.currentTreeFp));
 
   for (const a of input.assertions) {
     const expectedRule = `${a.field ?? "output"} ${a.op} ${String(a.value)}`, req = a.required !== false;
-    const sources: Array<{ text: string; ref: string; label: string }> = [];
+    type Measured = { ref: string; label: string; obs: { value: string | number | boolean } };
+    const foundObs: Measured[] = [];
+    const add = (text: string, ref: string, label: string, metrics?: Record<string, number>) => {
+      if (a.field && metrics && Object.hasOwn(metrics, a.field)) {
+        foundObs.push({ ref, label, obs: { value: metrics[a.field]! } });
+      } else {
+        const obs = extractObservedFieldFromText(text, a.field);
+        if (obs.found) foundObs.push({ ref, label, obs });
+      }
+    };
+    const measured = input.gateMetrics;
+    const addGateObservation = () => {
+      const file = a.field ? measured?.source : undefined;
+      const ref = file ?? `gate:${input.stageId ?? "gate"}`, label = file ?? input.gateCommand ?? "gate";
+      if (a.field && measured?.document !== undefined) {
+        const value = measured.metrics && Object.hasOwn(measured.metrics, a.field)
+          ? measured.metrics[a.field] : getDotPath(measured.document, a.field);
+        if (typeof value === "number" && Number.isFinite(value)) foundObs.push({ ref, label, obs: { value } });
+        else if ((typeof value === "string" || typeof value === "boolean") && typeof a.value !== "number") {
+          foundObs.push({ ref, label, obs: { value } });
+        }
+        return;
+      }
+      add(input.gateStdout ?? "", ref, label);
+    };
     if (a.filePath) {
       const abs = path.resolve(input.cwd, a.filePath);
-      if (existsSync(abs)) { try { sources.push({ text: readFileSync(abs, "utf8"), ref: a.filePath, label: a.filePath }); } catch {} }
+      const source = measured?.source;
+      if (source && a.field && path.resolve(input.cwd, source) === abs) {
+        addGateObservation();
+      } else {
+        const file = resolveSafeTargetRealpath(input.workspaceRoot ?? input.cwd, abs);
+        if (!file.escapesWorkspace) {
+          try {
+            if (statSync(file.resolvedPath).isFile()) add(readFileSync(file.resolvedPath, "utf8"), a.filePath, a.filePath);
+          } catch { /* Missing or unreadable input stays pending. */ }
+        }
+      }
     } else {
       const normCmd = (s: string) => s.toLowerCase().replace(/(^|\s)\.\//g, "$1").trim();
       const wantCmd = a.command ? normCmd(extractUnderlyingTestCmd(a.command)) : null;
       if (input.gateStdout !== undefined) {
         const gKey = input.gateCommand ? normCmd(extractUnderlyingTestCmd(input.gateCommand)) : "";
         if (!wantCmd || gKey.includes(wantCmd) || normCmd(input.gateCommand ?? "").includes(normCmd(a.command!))) {
-          sources.push({ text: input.gateStdout, ref: `gate:${input.stageId ?? "gate"}`, label: input.gateCommand ?? "gate" });
+          addGateObservation();
         }
       }
       for (const c of validCalls) {
         const rawCmd = c.command ?? "", cKey = rawCmd ? normCmd(extractUnderlyingTestCmd(rawCmd)) : "";
         if (wantCmd && !cKey.includes(wantCmd) && !normCmd(rawCmd).includes(normCmd(a.command!))) continue;
-        if (c.outputSnippet) sources.push({ text: c.outputSnippet, ref: c.toolCallId, label: rawCmd || c.toolName });
+        add(c.outputSnippet ?? "", c.toolCallId, rawCmd || c.toolName, c.metrics);
       }
     }
 
-    const foundObs = sources.map((s) => ({ ...s, obs: extractObservedFieldFromText(s.text, a.field) })).filter((x): x is { text: string; ref: string; label: string; obs: { found: true; value: number | string | boolean } } => x.obs.found);
     if (foundObs.length === 0) {
       const detail = `missing measured observation for ${expectedRule}${a.command ? ` from "${a.command}"` : a.filePath ? ` in "${a.filePath}"` : ""}`;
       checks.push({ id: a.id, ...(a.label ? { label: a.label } : {}), ...(a.filePath ? { artifactPath: a.filePath } : {}), status: "pending", source: "structured", judge: "measured", expectedRule, detail });
@@ -183,18 +207,18 @@ export function runHandoffCheckAssertions(input: {
   mandateAssertions?: readonly CheckAssertionSpec[]; effectiveAcceptance: readonly string[];
   observedCalls: readonly ObservedToolCall[]; stageId?: string; currentTreeFp?: string; scope?: VerificationScope;
 }): VerificationScope | undefined {
-  const dedupe = (specs: readonly CheckAssertionSpec[], seenIds: Set<string>, seenSigs: Set<string>) => {
-    const out: CheckAssertionSpec[] = [];
-    for (const s of specs) {
-      const sig = `${(s.field ?? "").toLowerCase()}|${s.op}|${String(s.value)}|${(s.filePath ?? "").toLowerCase()}`;
-      if (seenIds.has(s.id) || (s.field && seenSigs.has(sig))) continue;
-      seenIds.add(s.id); if (s.field) seenSigs.add(sig); out.push(s);
-    }
-    return out;
-  };
-  const seenIds = new Set<string>(), seenSigs = new Set<string>();
-  const stageSpecs = dedupe([...(input.roleAssertions ?? []), ...(input.nodeAssertions ?? [])], seenIds, seenSigs);
-  const globalSpecs = dedupe([...(input.mandateAssertions ?? []), ...extractExplicitMachineCommandAssertions(input.effectiveAcceptance)], seenIds, seenSigs);
+  // Only identical assertions are redundant. Reusing an id must never suppress
+  // a stricter node threshold, a different source, or a required mandate check.
+  const seen = new Map<string, string>();
+  const dedupe = (specs: readonly CheckAssertionSpec[]) => specs.filter(a => {
+    const key = JSON.stringify([a.field, a.filePath, a.command, a.op, a.value, a.required !== false]);
+    const previous = seen.get(a.id);
+    if (previous && previous !== key) throw new Error(`Conflicting check assertion definitions for "${a.id}".`);
+    seen.set(a.id, key);
+    return previous === undefined;
+  });
+  const stageSpecs = dedupe([...(input.roleAssertions ?? []), ...(input.nodeAssertions ?? [])]);
+  const globalSpecs = dedupe([...(input.mandateAssertions ?? []), ...extractExplicitMachineCommandAssertions(input.effectiveAcceptance)]);
   if (stageSpecs.length === 0 && globalSpecs.length === 0) return input.scope;
   const evalStage = stageSpecs.length > 0 ? evaluateCheckAssertions({ cwd: input.cwd, assertions: stageSpecs, observedCalls: input.observedCalls, stageId: input.stageId, currentTreeFp: input.currentTreeFp, scope: input.scope }) : { checks: [], failures: [], pending: [] };
   const evalGlobal = globalSpecs.length > 0 ? evaluateCheckAssertions({ cwd: input.cwd, assertions: globalSpecs, observedCalls: input.observedCalls, stageId: input.stageId, currentTreeFp: input.currentTreeFp, scope: input.scope }) : { checks: [], failures: [], pending: [] };

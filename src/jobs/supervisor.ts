@@ -2,7 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { BackgroundJob, JobStatus, RoleSpec, SupervisorActiveConsultation, SupervisorActiveTool, SupervisorDecision, SupervisorPriorDecision, SupervisorPulse } from "../core/types.ts";
-import { cancelJob, readJobLogTail, reconcileSingleJob } from "./runner.ts";
+import { cancelJobAsync, readJobLogTail, reconcileSingleJob } from "./runner.ts";
 
 export interface SupervisorInspector {
   evaluatePulse(pulse: SupervisorPulse, supervisorRole: RoleSpec, signal?: AbortSignal): Promise<SupervisorDecision>;
@@ -10,7 +10,7 @@ export interface SupervisorInspector {
 export interface SessionSupervisorControl { readonly aborted: boolean; readonly decisions: readonly SupervisorDecision[] }
 export interface SupervisedSessionResult<T> { result: T | null; decisions: SupervisorDecision[]; aborted: SupervisorDecision | null }
 export interface WatchBackgroundJobResult {
-  status: "completed" | "failed" | "cancelled" | "unknown" | "aborted_by_supervisor";
+  status: Exclude<JobStatus, "running"> | "aborted_by_supervisor";
   job: BackgroundJob; checks: number; decisions: SupervisorDecision[]; logTail: string;
 }
 export interface RunWithSessionSupervisorInput<T> {
@@ -206,7 +206,7 @@ export async function watchBackgroundJob(input: WatchBackgroundJobInput): Promis
     }
     decisions.push(jobDec); priorDecisions.push({ checkNumber: checks, action: jobDec.action, reason: jobDec.reason });
     if (jobDec.action === "abort") {
-      const cancelled = cancelJob(input.store, input.jobId);
+      const cancelled = await cancelJobAsync(input.store, input.jobId);
       if (cancelled.status !== "cancelled" && cancelled.status !== "running") return finishJob(cancelled, cancelled.status);
       return { status: "aborted_by_supervisor", job: cancelled, checks, decisions, logTail: tail };
     }

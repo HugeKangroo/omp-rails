@@ -190,6 +190,7 @@ function verifyShellExecutionGate(
   const latestByCmd = new Map<string, { status: "passed" | "failed" | "unverifiable"; command: string; canonicalKey: string; exitCode: number; outputShowedFailure?: boolean }>();
   const evidenceRecords: VerificationEvidenceRecord[] = [];
   const toRecord = (c: ObservedToolCall, command: string, exitCode: number): VerificationEvidenceRecord => ({
+    ...(c.metrics ? { metrics: c.metrics } : {}),
     command, exitCode, outputSnippet: c.outputSnippet ?? c.summary ?? "",
     testedTreeFingerprint: c.testedTreeFingerprint ?? currentTreeFp, toolCallId: c.toolCallId,
     ...(c.stageId ?? stageId ? { stageId: c.stageId ?? stageId } : {}),

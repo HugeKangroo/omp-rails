@@ -4,7 +4,7 @@ import {
   ROLE_CAPABILITIES, ROLE_THINKING_LEVELS, type RoleCapability, type RoleExitSpec, type RolePermissions,
   type RoleSource, type RoleSpec, type RoleThinkingLevel, type RoleTier, type RoleWorkflowSpec,
 } from "../core/types.ts";
-import { parseExitEvidenceContractsYaml, parseExitExpectedCoverageYaml, parseRoleWorkflowYaml, serializeExitContractsYaml, serializeRoleWorkflowYaml } from "./workflow-yaml.ts";
+import { parseExitContractsYaml, parseRoleWorkflowYaml, serializeExitContractsYaml, serializeRoleWorkflowYaml } from "./workflow-yaml.ts";
 
 export { ROLE_THINKING_LEVELS };
 export const ROLE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
@@ -15,7 +15,7 @@ const TOP_KEYS: Record<string, true> = {
 const PERMISSION_KEYS: Record<string, true> = { capabilities: true, tools: true, deny_tools: true, writable: true, protected: true, dispatch: true, mcp: true };
 const EXIT_KEYS: Record<string, true> = {
   require_tool_evidence: true, required_tools: true, required_artifacts: true, required_checks: true,
-  expected_coverage: true, evidence_contracts: true, require_test_execution: true, require_command_verification: true,
+  expected_coverage: true, evidence_contracts: true, check_assertions: true, require_test_execution: true, require_command_verification: true,
   require_algo_deliverables: true, criteria: true,
 };
 
@@ -62,6 +62,7 @@ export function computeRoleContentSha256(role: Omit<RoleSpec, "source" | "filePa
     exit: {
       requireToolEvidence: e.requireToolEvidence, requiredTools: e.requiredTools ?? null, requiredArtifacts: e.requiredArtifacts ?? null,
       ...(e.requiredChecks ? { requiredChecks: e.requiredChecks } : {}), ...(e.expectedCoverage ? { expectedCoverage: e.expectedCoverage } : {}),
+      ...(e.checkAssertions ? { checkAssertions: e.checkAssertions } : {}),
       ...(e.evidenceContracts ? { evidenceContracts: e.evidenceContracts } : {}), requireTestExecution: e.requireTestExecution ?? false,
       ...(e.requireCommandVerification ? { requireCommandVerification: true } : {}),
       requireAlgoDeliverables: e.requireAlgoDeliverables ?? false, criteria: e.criteria,
@@ -129,14 +130,12 @@ export function parseRoleYaml(yamlText: string, source: RoleSource, filePath: st
     const requiredTools = ey.required_tools === undefined ? undefined : stringList(ey.required_tools, "exit.required_tools", filePath);
     const requiredArtifacts = ey.required_artifacts === undefined ? undefined : stringList(ey.required_artifacts, "exit.required_artifacts", filePath);
     const requiredChecks = ey.required_checks === undefined ? undefined : stringList(ey.required_checks, "exit.required_checks", filePath);
-    const expectedCoverage = ey.expected_coverage === undefined ? undefined : parseExitExpectedCoverageYaml(ey.expected_coverage, filePath);
-    const evidenceContracts = ey.evidence_contracts === undefined ? undefined : parseExitEvidenceContractsYaml(ey.evidence_contracts, filePath);
     if (ey.require_test_execution !== undefined && typeof ey.require_test_execution !== "boolean") throw new Error(`exit.require_test_execution must be a boolean in ${filePath}`);
     if (ey.require_command_verification !== undefined && typeof ey.require_command_verification !== "boolean") throw new Error(`exit.require_command_verification must be a boolean in ${filePath}`);
     if (ey.require_algo_deliverables !== undefined && typeof ey.require_algo_deliverables !== "boolean") throw new Error(`exit.require_algo_deliverables must be a boolean in ${filePath}`);
     exitSpec = {
       requireToolEvidence, ...(requiredTools !== undefined ? { requiredTools } : {}), ...(requiredArtifacts !== undefined ? { requiredArtifacts } : {}),
-      ...(requiredChecks !== undefined ? { requiredChecks } : {}), ...(expectedCoverage !== undefined ? { expectedCoverage } : {}), ...(evidenceContracts !== undefined ? { evidenceContracts } : {}),
+      ...(requiredChecks !== undefined ? { requiredChecks } : {}), ...parseExitContractsYaml(ey, "exit", filePath),
       ...(ey.require_test_execution !== undefined ? { requireTestExecution: ey.require_test_execution } : {}), ...(ey.require_command_verification !== undefined ? { requireCommandVerification: ey.require_command_verification } : {}),
       ...(ey.require_algo_deliverables !== undefined ? { requireAlgoDeliverables: ey.require_algo_deliverables } : {}), criteria: ey.criteria === undefined ? [] : stringList(ey.criteria, "exit.criteria", filePath),
     };
@@ -173,13 +172,15 @@ export function serializeRoleYaml(role: Omit<RoleSpec, "source" | "filePath" | "
     if (dispatch !== undefined) lines.push(`  dispatch: ${dispatch}`);
     if (mcp !== undefined) lines.push(`  mcp: ${mcp}`);
   }
-  const { requireToolEvidence, requiredTools, requiredArtifacts, requiredChecks, expectedCoverage, evidenceContracts, requireTestExecution, requireCommandVerification, requireAlgoDeliverables, criteria } = role.exit;
-  if (requireToolEvidence || requiredTools !== undefined || requiredArtifacts !== undefined || requiredChecks !== undefined || expectedCoverage !== undefined || evidenceContracts !== undefined || requireTestExecution !== undefined || requireCommandVerification !== undefined || requireAlgoDeliverables !== undefined || criteria.length > 0) {
+  const { requireToolEvidence, requiredTools, requiredArtifacts, requiredChecks, requireTestExecution, requireCommandVerification, requireAlgoDeliverables, criteria } = role.exit;
+  if (requireToolEvidence || requiredTools !== undefined || requiredArtifacts !== undefined || requiredChecks !== undefined
+    || role.exit.expectedCoverage || role.exit.evidenceContracts || role.exit.checkAssertions || requireTestExecution !== undefined
+    || requireCommandVerification !== undefined || requireAlgoDeliverables !== undefined || criteria.length > 0) {
     lines.push("exit:", `  require_tool_evidence: ${requireToolEvidence}`);
     if (requiredTools !== undefined) lines.push(arr("required_tools", requiredTools));
     if (requiredArtifacts !== undefined) lines.push(arr("required_artifacts", requiredArtifacts));
     if (requiredChecks !== undefined) lines.push(arr("required_checks", requiredChecks));
-    lines.push(...serializeExitContractsYaml(expectedCoverage, evidenceContracts));
+    lines.push(...serializeExitContractsYaml(role.exit));
     if (requireTestExecution !== undefined) lines.push(`  require_test_execution: ${requireTestExecution}`);
     if (requireCommandVerification !== undefined) lines.push(`  require_command_verification: ${requireCommandVerification}`);
     if (requireAlgoDeliverables !== undefined) lines.push(`  require_algo_deliverables: ${requireAlgoDeliverables}`);

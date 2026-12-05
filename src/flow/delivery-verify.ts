@@ -1,3 +1,4 @@
+import { excludedBatchNodes } from "./swarm-selection.ts";
 import { lstatSync } from "node:fs";
 import path from "node:path";
 import { normalizeRelPath, verifyArtifactDigest } from "../core/fs.ts";
@@ -22,7 +23,8 @@ function projectPath(raw: string) {
 
 function successfulReceipts(state: FlowMachineState) {
   // nodeOrder is the stable tie-breaker for receipts recorded in the same millisecond.
-  const nodes = state.nodeOrder.map((id) => state.nodes[id]!)
+  const excluded = excludedBatchNodes(state);
+  const nodes = state.nodeOrder.filter(id => !excluded.has(id)).map((id) => state.nodes[id]!)
     .filter((rt) => rt.status === "succeeded" && rt.lastHandoff)
     .sort((a, b) => (a.endedAt ?? "").localeCompare(b.endedAt ?? "") || a.waveIndex - b.waveIndex);
   return nodes.map((rt) => rt.lastHandoff!);
@@ -42,6 +44,10 @@ export function publishedEnvelopes(machineStateJson: string | null | undefined, 
   const receipts = successfulReceipts(state);
   if (!receipts.length) return fallback;
   const seen = new Set(receipts.map(e => e.id));
+  for (const id of excludedBatchNodes(state)) {
+    const handoff = state.nodes[id]?.lastHandoff;
+    if (handoff) seen.add(handoff.id);
+  }
   return [...receipts, ...fallback.filter(e => !seen.has(e.id) && e.verdict === "ready"
     && !e.deletedFiles?.length && e.artifacts.every(a => a.role === "inspected"))];
 }

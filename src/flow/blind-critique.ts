@@ -1,3 +1,5 @@
+import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
+export { resolveSoloHarnessSpec };
 import type { StageUsage } from "./usage-ledger.ts";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -7,7 +9,7 @@ import { isWorkPackageNodeSpec, type FlowMachineState, type FlowNodeSpec } from 
 import { isInternalRole, isRoleReadOnly } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type {
-  EnhanceSettings, HandoffEnvelope, Mandate, RoleSpec, SoloBlindCritiqueMode, SoloHarnessSpec, UsageSummary,
+  HandoffEnvelope, Mandate, RoleSpec, SoloBlindCritiqueMode, UsageSummary,
 } from "../core/types.ts";
 import { appendDecisionTrailRow } from "./decision-trail.ts";
 import { executeRoleStep, type FlowObserver, type RoleSessionRunner, type RoleSupervisorConfig } from "./orchestrator.ts";
@@ -17,46 +19,6 @@ const MAX_LINE_SCAN_BYTES = 512 * 1024;
 const MAX_DIFF_EXCERPT_CHARS = 6_000;
 const RISK_MIN_FILES = 2;
 const RISK_MIN_DIFF_LINES = 40;
-
-export function resolveSoloHarnessSpec(
-  role: RoleSpec,
-  settings?: Partial<EnhanceSettings>,
-  opts?: { foreground?: boolean; delegatedToOuterArmy?: boolean },
-): SoloHarnessSpec {
-  const ro = isRoleReadOnly(role);
-  const cfgMode = settings?.soloBlindCritiqueMode ?? "auto";
-  const critiqueMode: SoloHarnessSpec["blindCritique"]["mode"] = opts?.delegatedToOuterArmy
-    ? "delegated_to_outer_army"
-    : ro
-      ? "off"
-      : cfgMode === "always"
-        ? "always"
-        : cfgMode === "off"
-          ? "off"
-          : "auto_by_risk";
-  return {
-    executionMode: role.workflow && role.workflow.phases.length > 0 ? "explicit_phases" : "autonomous",
-    inheritance: {
-      contextFiles: true,
-      mcp: "trusted_only",
-      extensions: settings?.inheritSafeExtensions ? "safe_inherit" : "off",
-      memory: opts?.foreground ? "inherit" : "isolated",
-    },
-    localSwarm: {
-      enabled: !ro || Boolean(role.permissions.dispatch),
-      allowSameRoleFork: !ro,
-      maxFanout: 3,
-      maxNestingDepth: 1,
-      joinPolicies: ["all", "any", "judge"],
-    },
-    blindCritique: {
-      mode: critiqueMode,
-      maxRounds: critiqueMode === "off" || critiqueMode === "delegated_to_outer_army"
-        ? 0
-        : Math.min(2, settings?.flowMaxRepairRounds ?? 2),
-    },
-  };
-}
 
 export function hasDownstreamIndependentCritic(
   state: FlowMachineState,
@@ -156,16 +118,18 @@ export function evaluateBlindCritiqueTrigger(input: {
   repairRound: number;
   roleOf: (roleId: string) => RoleSpec | undefined;
 }): BlindCritiqueTriggerResult {
-  const mode = input.mode ?? "off";
+  const policy = resolveSoloHarnessSpec(input.authorRole, {
+    soloBlindCritiqueMode: input.mode ?? "off", flowMaxRepairRounds: input.state.spec.policies.maxRepairRounds,
+  }, { delegatedToOuterArmy: hasDownstreamIndependentCritic(input.state, input.nodeSpec.id, input.roleOf) });
+  const mode = policy.blindCritique.mode;
   const changedPaths = collectChangedPaths(input.envelope);
   const skip = (reason: string, delegated = false): BlindCritiqueTriggerResult => ({
     shouldCritique: false, delegatedToOuterArmy: delegated, reason, riskSignals: [], changedPaths, changedLines: 0,
   });
-  if (mode === "off") return skip("disabled_by_policy");
-  if (isRoleReadOnly(input.authorRole)) return skip("author_is_readonly");
+  if (mode === "off") return skip(isRoleReadOnly(input.authorRole) ? "author_is_readonly" : "disabled_by_policy");
   if (isWorkPackageNodeSpec(input.nodeSpec)) return skip("work_package_child");
   if (input.nodeSpec.isWorkflowPhase && mode !== "always") return skip("explicit_workflow_phase");
-  if (hasDownstreamIndependentCritic(input.state, input.nodeSpec.id, input.roleOf)) {
+  if (mode === "delegated_to_outer_army") {
     return skip("delegated_to_outer_army", true);
   }
   const changedLines = estimateChangedLines(input.cwd, changedPaths);
@@ -192,16 +156,16 @@ export function evaluateBlindCritiqueTrigger(input: {
   };
 }
 
-export function selectBlindCriticRole(roles: ReadonlyMap<string, RoleSpec>, authorRoleId: string): RoleSpec | null {
+export function selectBlindCriticRole(roles: ReadonlyMap<string, RoleSpec>, authorRoleId: string, excluded: ReadonlySet<string> = new Set()): RoleSpec | null {
   const baseAuthor = authorRoleId.split("__")[0] ?? authorRoleId;
   const preferred = ["reviewer", "verifier"];
   let picked: RoleSpec | undefined;
   for (const id of preferred) {
     const r = roles.get(id);
-    if (r && r.id !== baseAuthor && !isInternalRole(r) && isRoleReadOnly(r)) { picked = r; break; }
+    if (r && r.id !== baseAuthor && !excluded.has(r.id) && !isInternalRole(r) && isRoleReadOnly(r)) { picked = r; break; }
   }
   if (!picked) {
-    picked = [...roles.values()].find((r) => r.id !== baseAuthor && !isInternalRole(r) && !r.permissions.dispatch && isRoleReadOnly(r));
+    picked = [...roles.values()].find((r) => r.id !== baseAuthor && !excluded.has(r.id) && !isInternalRole(r) && !r.permissions.dispatch && isRoleReadOnly(r));
   }
   if (!picked) return null;
   return {
@@ -346,7 +310,7 @@ export async function maybeRunSoloBlindCritique(input: {
     }
     return { action: "pass", trigger };
   }
-  const strictAlways = mode === "always";
+  const strictAlways = resolveSoloHarnessSpec(input.authorRole, { soloBlindCritiqueMode: mode }).blindCritique.mode === "always";
   const criticRole = selectBlindCriticRole(input.roles, input.authorRole.id);
   if (!criticRole) {
     const tr = { ...trigger, shouldCritique: false, reason: "no_critic_role_available" };

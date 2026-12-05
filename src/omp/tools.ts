@@ -1,3 +1,4 @@
+import { buildSharedCheckSchemas } from "./flow-schema.ts";
 import { resolveDelegatedRole } from "../core/scope.ts";
 import { authorizeBudgetTool, checkpointBudgetPause, mandateCheckpoint } from "./budget-authority.ts";
 import { canRoleDelegateTo, canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
@@ -11,7 +12,7 @@ import type {
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
 import { backupProtectedMediaBaselines } from "../flow/media-check.ts";
 import { executeRoleStep, type RoleStepContext, type RoleSupervisorConfig } from "../flow/orchestrator.ts";
-import { cancelJob, readJobLogTail, reconcileJobs, startBackgroundJob } from "../jobs/runner.ts";
+import { cancelJobAsync, readJobLogTail, reconcileJobs, startBackgroundJob } from "../jobs/runner.ts";
 import { watchBackgroundJob, type SupervisorInspector } from "../jobs/supervisor.ts";
 import { applyMandateToolSet, executeMandateParams, parsePatchStringArray } from "./flow-scope-sync.ts";
 import { registerFlowTool } from "./flow-tool.ts";
@@ -148,7 +149,7 @@ async function executeJobParams(input: {
   if (action === "cancel") {
     const jobId = asString(input.params.jobId);
     if (!jobId) throw new Error("enhance_job cancel requires a jobId.");
-    return { job: cancelJob(input.store, jobId) };
+    return { job: await cancelJobAsync(input.store, jobId) };
   }
   if (action === "watch") {
     const jobId = asString(input.params.jobId), command = asString(input.params.command);
@@ -268,14 +269,16 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
     });
   };
 
+  const checks = buildSharedCheckSchemas(kit);
   registerTool({
     name: "enhance_mandate", label: "Enhance Mandate",
     description: "Set or read the active Mandate, and add/update epistemic-board items (optionally scoped to cwd).",
     parameters: kit.obj({
       action: kit.en(["set", "get", "add_item", "update_item"]), cwd: kit.str(), goal: kit.str(),
       constraints: kit.arr(kit.str()), nonGoals: kit.arr(kit.str()), acceptance: kit.arr(kit.str()),
-      expectedCoverage: kit.arr(kit.obj({ filePath: kit.str(), arrayPath: kit.str(), keyField: kit.str(), requiredKeys: kit.arr(kit.anyOf([kit.str(), kit.num()])), label: kit.str() }, ["filePath", "keyField", "requiredKeys"])),
-      evidenceContracts: kit.arr(kit.obj({ filePath: kit.str(), expectedCountField: kit.str(), actualCountField: kit.str(), cursorField: kit.str(), hasMoreField: kit.str(), checkStatusField: kit.str(), incompleteStatusValues: kit.arr(kit.str()), missingArrayField: kit.str() }, [])),
+      expectedCoverage: kit.arr(checks.coverageSchema),
+      evidenceContracts: kit.arr(checks.evidenceContractSchema),
+      checkAssertions: kit.arr(checks.checkAssertionSchema),
       requestId: kit.str(), idempotencyKey: kit.str(), baseRev: kit.num(), sourceMessageId: kit.str(), reason: kit.str(),
       mandateId: kit.str(), status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES]), kind: kit.en(EPISTEMIC_KINDS),
       flowId: kit.str(), statement: kit.str(), evidenceRef: kit.str(), verificationPlan: kit.str(), itemId: kit.str(),

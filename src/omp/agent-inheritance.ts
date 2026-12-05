@@ -1,3 +1,4 @@
+import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
 import { isRoleReadOnly, roleAllowsMcp } from "../core/policy.ts";
 import type { EnhanceSettings, RoleSpec, SoloExtensionInheritMode } from "../core/types.ts";
 
@@ -33,26 +34,21 @@ export function isRecursiveExtensionReentry(rawPi: any): boolean {
 }
 
 export async function withChildSessionReentryGuard<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
   if (activeChildCreateCount === 0) savedOuterReentryEnv = process.env[CHILD_SESSION_REENTRY_ENV];
   activeChildCreateCount += 1;
   process.env[CHILD_SESSION_REENTRY_ENV] = "1";
-  let released = false;
-  const release = (): void => {
-    if (released) return;
-    released = true;
-    activeChildCreateCount = Math.max(0, activeChildCreateCount - 1);
+  // Abort requests do not stop SDK discovery. Keep both guards until the
+  // creation promise actually settles, including overlapping child creates.
+  try {
+    return await fn();
+  } finally {
+    activeChildCreateCount -= 1;
     if (activeChildCreateCount === 0) {
       if (savedOuterReentryEnv === undefined) delete process.env[CHILD_SESSION_REENTRY_ENV];
       else process.env[CHILD_SESSION_REENTRY_ENV] = savedOuterReentryEnv;
       savedOuterReentryEnv = undefined;
     }
-  };
-  signal?.addEventListener("abort", release, { once: true });
-  try {
-    return await fn();
-  } finally {
-    signal?.removeEventListener("abort", release);
-    release();
   }
 }
 
@@ -81,9 +77,10 @@ export function resolveAgentInheritanceProfile(input: {
       hasUI: false,
     };
   }
+  const { inheritance } = resolveSoloHarnessSpec(input.role, input.settings, { foreground: input.mode === "foreground" });
   const safeInherit = Boolean(
     input.mode === "stage"
-    && input.settings?.inheritSafeExtensions === true
+    && inheritance.extensions === "safe_inherit"
     && input.isProjectTrusted,
   );
   const extensionMode: SoloExtensionInheritMode = safeInherit ? "safe_inherit" : "off";
@@ -91,10 +88,10 @@ export function resolveAgentInheritanceProfile(input: {
     mode: input.mode,
     roleId: input.role.id,
     readOnly,
-    noContextFiles: false,
-    enableMCP: Boolean(input.isProjectTrusted && roleAllowsMcp(input.role)),
+    noContextFiles: !inheritance.contextFiles,
+    enableMCP: Boolean(inheritance.mcp !== "off" && input.isProjectTrusted && roleAllowsMcp(input.role)),
     enableLsp: input.allowedTools.includes("lsp"),
-    enableMemory: false,
+    enableMemory: inheritance.memory === "inherit",
     extensionMode,
     disableExtensionDiscovery: extensionMode !== "safe_inherit",
     readOnlyBashSandbox: Boolean(readOnly && input.allowedTools.includes("bash")),

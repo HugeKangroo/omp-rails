@@ -1,12 +1,12 @@
 import type { ApplyResult, CommitChange, CommitRange } from "./git-delivery.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { readGateMetrics } from "./gate-metrics.ts";
 import path from "node:path";
 import { computeWorkspaceFingerprint } from "../core/fs.ts";
 import {
-  isWorkPackageNodeSpec, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec,
-  type FlowMachineState, type FlowNodeSpec, type GateNodeConfig, type GraphValidationIssue,
+  isWorkPackageNodeSpec, mergeResolverId, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec,
+  type MergeConflict, type FlowMachineState, type FlowNodeSpec, type GateNodeConfig, type GraphValidationIssue,
 } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveEffectiveWritableScope } from "../core/scope.ts";
@@ -27,17 +27,18 @@ export {
   verifyDeliveredArtifactsMatchDisk,
 } from "./settle-handoff.ts";
 
-type CandidateInput = { worktreePath: string; flowId: string; nodeId: string; summary: string; baseRef?: string };
-type MergeInput = { cwd: string; flowId: string; nodeId: string; sourceRefs: Record<string, string>; baseCommitSha?: string };
+type CandidateInput = { resolution?: MergeConflict; worktreePath: string; flowId: string; nodeId: string; summary: string; baseRef?: string };
+type MergeInput = { retainConflict?: boolean; cwd: string; flowId: string; nodeId: string; sourceRefs: Record<string, string>; baseCommitSha?: string };
 export type PreparedMerge =
   | { ok: true; baseRef: string; candidateCommitSha: string; commitRef: string; summary: string }
-  | { ok: false; conflicts?: string[]; summary: string };
+  | { ok: false; checkout?: MergeConflict; conflicts?: string[]; summary: string };
 
 export interface WorktreeManagerLike {
   isGitRepo(cwd: string): boolean;
   hasGitHead?(cwd: string): boolean;
   prepareFlowSandbox?(input: { cwd: string; flowId: string }): Promise<{ sandboxCwd: string; baseRef: string }>;
   listSandboxChanges?(input: { cwd: string; sandboxCwd: string; baseRef: string }): string[];
+  verifyConflictCheckout?(cwd: string, flowId: string, conflict: MergeConflict): void;
   prepareCandidateCommit(input: CandidateInput): Promise<{ candidateCommitSha: string; commitRef: string }>;
   snapshotParkedParent?(input: { cwd: string; flowId: string; worktreePath: string }): Promise<string>;
   advanceParkedParent?(input: { cwd: string; flowId: string; worktreePath: string; commitSha: string }): void;
@@ -160,9 +161,10 @@ export function snapshotReferencedRoles(
 ): Record<string, RoleSpec> {
   const out: Record<string, RoleSpec> = existing ? { ...existing } : {};
   for (const n of spec.nodes) {
-    if (n.kind === "role" && n.role && !out[n.role]) {
-      const r = roles.get(n.role);
-      if (r) out[n.role] = structuredClone(r);
+    const id = n.kind === "merge" ? mergeResolverId(n.merge) : n.role;
+    if (id && !out[id]) {
+      const r = roles.get(id);
+      if (r) out[id] = structuredClone(r);
     }
   }
   return out;
@@ -185,6 +187,15 @@ export function applyLivePatchOnState(input: {
     return { result: { patched: false, invalidGraph: true, issues: [{ code: "unknown_role", nodeId: revokedAdd.id, message: msg }], error: msg } };
   }
   const mergedRoles = new Map<string, RoleSpec>(liveRoles);
+  // Internal batch patches supply only assigned workers. Freeze the optional
+  // resolver from the parent catalog too. External patches use the live roster.
+  if (input.parkedNodeIds?.size) {
+    for (const node of input.patch.addNodes ?? []) {
+      const id = mergeResolverId(node.merge);
+      const role = id && input.baseRoles.get(id);
+      if (id && role && !mergedRoles.has(id)) mergedRoles.set(id, role);
+    }
+  }
   for (const [id, r] of Object.entries(input.state.roleSnapshots ?? {})) mergedRoles.set(id, r);
   const nodeStatuses = Object.fromEntries(Object.entries(input.state.nodes).map(([k, v]) => [k, v.status]));
   const prevIds = new Set(input.state.nodeOrder);
@@ -240,32 +251,21 @@ export function evaluateGateExecutionResult(input: {
   const combined = [input.stdout.trim(), input.stderr.trim()].filter(Boolean).join("\n").trim();
   const snippet = combined.length > 600 ? `…${combined.slice(-599)}` : (combined || "(no output)");
   const fp = treeFingerprint(effCwd);
-  let metricsNote = "";
-  let metricsOk = true;
-  if (input.config.parseJsonMetricsPath) {
-    const mp = path.resolve(effCwd, input.config.parseJsonMetricsPath);
-    if (!existsSync(mp)) {
-      metricsOk = false;
-      metricsNote = `Missing metrics file ${input.config.parseJsonMetricsPath}`;
-    } else {
-      try {
-        JSON.parse(readFileSync(mp, "utf8"));
-        metricsNote = `Parsed metrics ${input.config.parseJsonMetricsPath}`;
-      } catch {
-        metricsOk = false;
-        metricsNote = `Invalid JSON in ${input.config.parseJsonMetricsPath}`;
-      }
-    }
-  }
-  const basePassed = !input.timedOut && input.exitCode === expectExit && metricsOk;
+  const measured = readGateMetrics(input.cwd, effCwd, input.config.parseJsonMetricsPath, input.stdout);
+  const metricsNote = measured.error ?? (measured.source ? `Parsed metrics ${measured.source}` : "");
+  const basePassed = !input.timedOut && input.exitCode === expectExit && !measured.error;
   const assertRes = basePassed && input.config.assertions?.length
-    ? evaluateCheckAssertions({ cwd: effCwd, assertions: input.config.assertions, observedCalls: [], gateStdout: combined, gateCommand: input.config.command, stageId: input.stageId, currentTreeFp: fp })
+    ? evaluateCheckAssertions({
+        cwd: effCwd, workspaceRoot: input.cwd, assertions: input.config.assertions, observedCalls: [], gateStdout: input.stdout, gateCommand: input.config.command,
+        gateMetrics: measured, stageId: input.stageId, currentTreeFp: fp,
+      })
     : null;
   const assertBlocked = assertRes ? [...assertRes.failures, ...assertRes.pending] : [];
   const passed = basePassed && assertBlocked.length === 0;
   const evidence: VerificationEvidenceRecord = {
     command: input.config.command,
     exitCode: input.timedOut ? -1 : input.exitCode,
+    ...(measured.metrics ? { metrics: measured.metrics } : {}),
     outputSnippet: metricsNote ? `${metricsNote} | ${snippet}` : snippet,
     testedTreeFingerprint: fp,
     toolCallId: `gate-${input.stageId}`,

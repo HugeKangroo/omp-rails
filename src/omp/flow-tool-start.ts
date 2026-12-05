@@ -1,3 +1,4 @@
+import { checkFlowCapacity } from "./flow-runtime-policy.ts";
 import { canRoleUseCompanionTool } from "../core/policy.ts";
 import { stricterRoutingMode } from "../core/settings.ts";
 import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
@@ -37,6 +38,17 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   const effectiveGoal = goal ?? followup?.defaultGoal ?? existingMandate?.goal;
   if (!effectiveGoal) throw new Error("enhance_flow_start requires a goal or an active mandate.");
 
+  // Preserve parse failures for explicitly requested roles rejected before graph compilation.
+  const requested = new Set(asStringArray(params.roles));
+  if (Array.isArray(params.nodes)) {
+    for (const node of params.nodes) if (typeof node?.role === "string") requested.add(node.role);
+  }
+  const issues = (targetWs.roleDiagnostics ?? []).flatMap(({ roleId, error }) =>
+    roleId && requested.has(roleId) && !targetWs.roles.has(roleId) ? [{ roleId, message: error }] : []);
+  if (issues.length) return toolResult({
+    started: false, invalidGraph: true, issues, error: issues.map(i => i.message).join(" | "),
+  }, true);
+
   const built = buildAndValidateStartGraph({
     params, goal: effectiveGoal, cwd: targetWs.cwd, rolesMap: targetWs.roles,
     defaultMaxRepairRounds: targetWs.settings.flowMaxRepairRounds,
@@ -48,6 +60,9 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   });
   if (!built.validation.ok) return toolResult({ started: false, invalidGraph: true, issues: built.validation.issues, error: `Flow graph validation failed: ${built.validation.issues.map((i) => i.message).join(" | ")}` }, true);
   const { roles, spec, validation, isGraphMode } = built;
+  // Dispatch previews include node-specific contracts. Freeze the underlying role
+  // definitions so a later instance cannot overwrite another instance's rules.
+  const baseRoles = roles.map(role => targetWs.roles.get(role.id)!);
   const perm = canRoleUseCompanionTool(activeRole, "enhance_flow_start", "start", roles);
   if (!perm.allowed) throw new Error(perm.reason);
   const dispatchCheck = hub.inputSync.dispatchGuard.checkStartAllowed({
@@ -59,17 +74,9 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     const activeId = targetWs.room.getSnapshot().flowId ?? "unknown";
     return toolResult({ error: `项目 ${targetWs.cwd} 已有正在运行的协作 Flow (${activeId})；可通过 steer 留言、/flow 查看或 cancel 取消。`, started: false, busy: true, cwd: targetWs.cwd, activeFlowId: activeId, ownerPid: process.pid }, true);
   }
-  const maxConc = originWs.settings.maxConcurrentFlows ?? 4;
-  const runningGlobal = hub.getAllFlowSummaries().filter((s) => s.status === "running");
-  if (runningGlobal.length >= maxConc) {
-    return toolResult({
-      started: false,
-      busy: true,
-      maxConcurrentFlows: maxConc,
-      runningFlowIds: runningGlobal.map((s) => s.flowId),
-      error: `已达跨项目后台并发上限 (${runningGlobal.length}/${maxConc})；请等待在跑任务完成或在 /settings 中调高 maxConcurrentFlows。`,
-    }, true);
-  }
+  const capacity = () => checkFlowCapacity(originWs.settings, targetWs.settings, hub.getAllFlowSummaries());
+  const denied = capacity();
+  if (denied) return toolResult(denied.payload(), true);
   const effectiveRoutingMode = stricterRoutingMode(originWs.settings.flowRoutingMode, targetWs.settings.flowRoutingMode);
   if (effectiveRoutingMode === "manual") {
     const culprit = targetWs.settings.flowRoutingMode === "manual" ? targetWs : originWs;
@@ -84,6 +91,9 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     if (ctx?.hasUI) {
       if (typeof ctx?.ui?.confirm !== "function") return toolResult({ started: false, declined: true, reason: "Interactive confirmation unavailable under flowRoutingMode=ask." });
       if ((await ctx.ui.confirm("启动后台专员协作 Flow？", `目录: ${targetWs.cwd}\n编排计划: ${planSummary}\n目标: ${effectiveGoal}`)) !== true) return toolResult({ started: false, declined: true, reason: "User declined multi-role Flow dispatch." });
+      // Other workspaces may have started while the prompt was open.
+      const nowBusy = capacity();
+      if (nowBusy) return toolResult(nowBusy.payload(), true);
     } else if (params.confirmed !== true) {
       return toolResult({ started: false, requiresConfirmation: true, cwd: targetWs.cwd, goal: effectiveGoal, planSummary, roles: roles.map((r) => r.id), reason: 'flowRoutingMode is "ask" without interactive UI; confirm the plan and re-call with confirmed=true to start.' });
     }
@@ -140,7 +150,7 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     const effInheritedChecks = followup?.inheritedChecks ?? crossLineage?.inheritedChecks;
     const effSourceFlowId = followup?.sourceFlowId ?? (supersedesFlowId ? crossLineage?.sourceFlowIds[0] : undefined);
     const started = await targetWs.startManagedFlow({
-      ctx, originWs, flowId, roles, mandate, initialHandoff, maxRepairRounds, background, initiatorText,
+      ctx, originWs, flowId, roles: baseRoles, mandate, initialHandoff, maxRepairRounds, background, initiatorText,
       ...(background ? {} : { signal, registerSyncWait: (h) => hub.inputSync.registerSyncWait({ sessionId: sid, ws: targetWs, ...h }) }),
       ...(isGraphMode ? { graphSpec: spec, graphValidation: effValidation } : {}),
       ...(effSourceFlowId ? { verifiedSourceFlowId: effSourceFlowId } : {}),

@@ -412,9 +412,18 @@ export async function settleReadyRoleHandoff(input: {
     const candidate = {
       worktreePath: input.worktreePath, flowId: input.flowId, nodeId: input.nodeSpec.id, summary: env.summary,
     };
-    const prepared = await input.worktreeManager.prepareCandidateCommit(candidate);
+    const resolution = input.state.nodes[input.nodeSpec.id]?.resolution;
+    if (resolution) {
+      const declared = new Set([...env.artifacts.filter(a => a.role !== "inspected").map(a => a.path), ...(env.deletedFiles ?? [])]);
+      if (resolution.conflicts.some(file => !declared.has(file)) || [...declared].some(file => !resolution.conflicts.includes(file))) {
+        throw new Error("Resolver must report exactly the resolved files, including deletions.");
+      }
+    }
+    const prepared = await input.worktreeManager.prepareCandidateCommit({ ...candidate, resolution });
     commitRef = prepared.commitRef;
-    if (input.state.nodes[input.nodeSpec.id]?.effectiveWorkspace === "inherit") commitSha = prepared.candidateCommitSha;
+    if (input.state.nodes[input.nodeSpec.id]?.effectiveWorkspace === "inherit" || input.nodeSpec.workPackageId) {
+      commitSha = prepared.candidateCommitSha;
+    }
     if (input.isInternalAbort()) return;
   }
   input.pushEvent({

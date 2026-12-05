@@ -12,7 +12,7 @@ import { reconcileJobs } from "./jobs/runner.ts";
 import { isRecursiveExtensionReentry } from "./omp/agent-inheritance.ts";
 import { registerEnhanceCommands } from "./omp/commands.ts";
 import { isAdvisorAgentCtx } from "./omp/flow-input-sync.ts";
-import { adaptOmpHost, toolExecutionEvents, trackHostToolEvent } from "./omp/host-adapter.ts";
+import { adaptOmpHost, modelSettingsReader, toolExecutionEvents, trackHostToolEvent } from "./omp/host-adapter.ts";
 import { createWorkspaceHub } from "./omp/hub.ts";
 import { registerEnhanceTools } from "./omp/tools.ts";
 import { ForegroundWorkflowController } from "./omp/workflow-fg.ts";
@@ -29,10 +29,16 @@ export interface EnhanceOptions {
 
 export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): void {
   if (isRecursiveExtensionReentry(rawPi)) return;
-  const { raw: pi } = adaptOmpHost(rawPi);
+  const { raw: pi, capabilities } = adaptOmpHost(rawPi);
   const hub = createWorkspaceHub(pi, options);
   const fgWorkflow = new ForegroundWorkflowController();
-  registerRoomMessageRenderer(pi);
+  if (capabilities.hasMessageRenderer) registerRoomMessageRenderer(pi);
+  if (!capabilities.hasSessionFactory && !options.runnerFactory) {
+    recordDiagnostic("entry:capabilities", "Host lacks createAgentSession. Managed specialist execution is unavailable.");
+  }
+  if (!capabilities.hasToolManagement) {
+    recordDiagnostic("entry:capabilities", "Host lacks tool management. Foreground restrictions rely on the tool_call guard.");
+  }
 
   const onSessionLifecycle = async (_ev: any, ctx: any): Promise<void> => {
     try {
@@ -113,10 +119,11 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const fgPhase = fgWorkflow.getActivePhaseContext(sid, ws.cwd, role, mandate?.goal);
       const effectiveRole = fgPhase?.effectiveRole ?? role;
       const effectiveModel =
-        effectiveRole.model && effectiveRole.model !== "inherit" ? resolveModelSpec(effectiveRole.model, ctx, pi) : ctx?.model;
+        effectiveRole.model && effectiveRole.model !== "inherit" ? resolveModelSpec(effectiveRole.model, ctx, modelSettingsReader(pi, ctx)) : ctx?.model;
       const hostTools = pi.getAllTools?.();
       const liveActiveTools = ws.baselines.getLiveActiveToolsIfReliable(pi);
-      const roleTools = Array.isArray(hostTools) ? resolveRoleActiveTools(effectiveRole, hostTools, "foreground") : undefined;
+      const catalog = hostTools ?? liveActiveTools;
+      const roleTools = catalog ? resolveRoleActiveTools(effectiveRole, catalog, "foreground") : undefined;
       const effectiveAvailTools = roleTools && liveActiveTools
         ? roleTools.filter((t) => liveActiveTools.includes(t))
         : roleTools;
@@ -156,11 +163,13 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const inspected = hub.inputSync.onForegroundTurnEnd(sid, ctx, event);
       if (ws.getActiveRole(ctx)) {
         const tracker = ws.trackers.get(sid);
-        if (inspected.failedOrAborted || inspected.emptyThinkingOnly || inspected.truncatedLength) {
+        if (inspected.failedOrAborted || inspected.emptyThinkingOnly || inspected.truncatedLength || inspected.unfulfilledAction) {
           tracker.markTurnFailed();
           if (inspected.notice) {
-            recordDiagnostic("entry:empty_or_truncated_turn", inspected.notice, { cwd: ws.cwd });
-            try { ctx?.ui?.notify?.(`[omp-enhance] ${inspected.notice}`, "warning"); } catch {}
+            const scope = inspected.unfulfilledAction ? "entry:unfulfilled_action" : "entry:empty_or_truncated_turn";
+            recordDiagnostic(scope, inspected.notice, { cwd: ws.cwd });
+            if (inspected.unfulfilledAction) ws.emitMessage(ctx, inspected.notice);
+            else try { ctx?.ui?.notify?.(`[omp-enhance] ${inspected.notice}`, "warning"); } catch {}
           }
         } else {
           tracker.completeTurn();

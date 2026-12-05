@@ -85,7 +85,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     lastReconcileAtMs = now;
     for (const ws of workspaces.values()) {
       if (!ws.store.isClosed()) {
-        try { reconcileJobs(ws.store); } catch (err) { recordDiagnostic("hub:reconcile", "Failed to reconcile jobs", { cwd: ws.cwd, error: err }); }
+        try { reconcileJobs(ws.store, !force); } catch (err) { recordDiagnostic("hub:reconcile", "Failed to reconcile jobs", { cwd: ws.cwd, error: err }); }
       }
     }
   };
@@ -112,6 +112,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       return existing;
     }
     const created = createManagedWorkspace(pi, cwd, trustEval, options, {
+      flowSummaries: () => hub.getAllFlowSummaries(),
       syncGlobalUi: (c, ws) => hub.syncGlobalUi(c, ws), getActiveTargets, onBackgroundFlowSettled, evaluateTrust: evaluateTrustFor,
     });
     workspaces.set(cwd, created); return created;
@@ -260,7 +261,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         lines.push(`[flow ${s.flowId}] cwd=${s.cwd} status=${s.status} chain=${s.roleChain.join("->")} stage=${s.currentIndex + 1}/${Math.max(1, s.roleChain.length)} goal=${JSON.stringify(s.goal)}${qHint}${recHint}`);
       }
       const runningJobs: BackgroundJob[] = [];
-      for (const ws of workspaces.values()) if (!ws.store.isClosed()) runningJobs.push(...ws.store.listJobs("running"));
+      for (const ws of workspaces.values()) if (!ws.store.isClosed()) runningJobs.push(...ws.store.listJobs("running"), ...ws.store.listJobs("cancelling"));
       for (const j of runningJobs) lines.push(`[job ${j.jobId}] cwd=${j.cwd} status=${j.status} pid=${j.pid} cmd=${JSON.stringify(j.command)}`);
       return lines;
     },
@@ -269,7 +270,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       const fgWs = originWs ?? hub.getWorkspace(ctx), role = fgWs.getActiveRole(ctx), summaries = hub.getAllFlowSummaries();
       const runningFlows = summaries.filter((s) => s.status === "running"), waitingFlows = summaries.filter((s) => s.status === "waiting_input");
       const runningJobs: BackgroundJob[] = [];
-      for (const ws of workspaces.values()) if (!ws.store.isClosed()) runningJobs.push(...ws.store.listJobs("running"));
+      for (const ws of workspaces.values()) if (!ws.store.isClosed()) runningJobs.push(...ws.store.listJobs("running"), ...ws.store.listJobs("cancelling"));
       if (!role && runningFlows.length === 0 && waitingFlows.length === 0 && runningJobs.length === 0) {
         try { ctx?.ui?.setStatus?.("omp-enhance", undefined); ctx?.ui?.setWidget?.("omp-enhance-flow", undefined); } catch {}
         return;

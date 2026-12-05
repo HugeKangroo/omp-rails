@@ -6,7 +6,7 @@ import { snapshotFromCheckpoint } from "../flow/state.ts";
 import { enrichAuthoritativeFlowPayload, SessionDispatchGuard } from "./flow-delivery.ts";
 import { collectNonTerminalFlowCandidates, decorateFlowDeliveryPayload } from "./hub-helpers.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
-import { inspectForegroundTurnEnd } from "./session-pool.ts";
+import { inspectForegroundTurnEnd } from "./turn-inspection.ts";
 import { ForegroundTurns, hostMessages, visibleText } from "./turn-origin.ts";
 export {
   detectNonHumanTurnOrigin, isAdvisorAgentCtx, isHostAutoRetryTail, sliceMessagesAfterLastUser,
@@ -55,6 +55,7 @@ export interface SyncWaitHandle { sessionId: string; flowId: string; ws: Managed
 export interface RemoteWatchEntry { flowId: string; sessionId: string; ws: ManagedWorkspace; minRev: number; timer: ReturnType<typeof setInterval>; }
 
 interface OpenPendingInput {
+  originWs: ManagedWorkspace;
   ws: ManagedWorkspace;
   flowId: string;
   inputId: string;
@@ -179,7 +180,7 @@ export class FlowInputSyncCoordinator {
         if (saved?.status === "pending") {
           const queue = this.openInputsBySession.get(sid) ?? [];
           if (!queue.some((p) => p.inputId === saved.inputId)) {
-            queue.push({ ...target, inputId: saved.inputId, text: saved.text, phase: "queued" });
+            queue.push({ ...target, originWs, inputId: saved.inputId, text: saved.text, phase: "queued" });
           }
           this.openInputsBySession.set(sid, queue);
         } else if (!saved) throw new Error("No matching Flow checkpoint for incoming input");
@@ -252,20 +253,28 @@ export class FlowInputSyncCoordinator {
       try {
         const pending = ws.store.listOpenPendingFlowInputs(flowId).find((p) => p.inputId === inputId && p.sessionId === sessionId);
         if (!pending) continue;
-        const canAnswer = origin === "human" && answer?.hasVisibleText && !answer.failedOrAborted && !answer.truncatedLength && !answer.hasFlowMutation;
+        const canAnswer = origin === "human" && answer?.hasVisibleText && !answer.failedOrAborted && !answer.truncatedLength && !answer.hasFlowMutation && !answer.unfulfilledAction;
         if (!canAnswer || !ws.store.resolvePendingFlowInput(flowId, { inputId, sessionId, classification: "query" })) {
           const action = pending.classification === "pause" || pending.classification === "cancel"
             ? `尚未确认 ${pending.classification} 已执行` : "未收到可确认的答复或执行结果";
-          const message = `Flow ${flowId} 的插话仍待处理（${action}）。已保留交付，需继续处理或重试。`;
+          const prefix = answer?.stoppedWithoutTools ? "本轮未执行工具调用。" : "";
+          const message = `${prefix}Flow ${flowId} 的插话仍待处理（${action}）。已保留交付，需继续处理或重试。`;
           recordDiagnostic("input:held", message, { cwd: ws.cwd });
-          ctx?.ui?.notify?.(message, "warning");
+          item.originWs.emitMessage(ctx, message);
+          // This answer already has a more specific, durable notice.
+          if (answer === inspected && answer.unfulfilledAction) inspected.notice = undefined;
           continue;
         }
         if (ws.store.listOpenPendingFlowInputs(flowId).length) continue;
         const cp = ws.store.getFlowCheckpoint(flowId);
         if (cp?.status === "interrupted" && snapshotFromCheckpoint(cp, ws.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX)) {
-          void ws.resumeManagedFlow(ctx ?? { cwd: ws.cwd, hasUI: false }, Boolean(ctx?.hasUI), undefined, ws, flowId)
-            .catch((error) => recordDiagnostic("input:resume", "待判输入已处理，但恢复交付失败。", { cwd: ws.cwd, error }));
+          void ws.resumeManagedFlow(ctx ?? { cwd: ws.cwd, hasUI: false }, Boolean(ctx?.hasUI), undefined, item.originWs, flowId)
+            .catch((error) => {
+              const message = `待判输入已处理，恢复交付失败。请稍后继续。
+${String(error)}`;
+              recordDiagnostic("input:resume", message, { cwd: ws.cwd, error });
+              item.originWs.emitMessage(ctx, message);
+            });
         }
       } catch (error) {
         recordDiagnostic("input:settle", "未能确认待判输入处理结果。", { cwd: ws.cwd, error });

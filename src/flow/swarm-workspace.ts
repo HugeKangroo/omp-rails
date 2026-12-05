@@ -1,3 +1,4 @@
+import { mergeResolverId } from "../core/graph-types.ts";
 import type { FlowCommand, FlowMachineState } from "../core/graph-types.ts";
 import type { ExecuteFlowGraphInput, WorktreeManagerLike } from "./executor.ts";
 import { computeAncestorMap } from "./graph.ts";
@@ -20,7 +21,7 @@ export async function prepareDefaultWorkspace(
   }
   const ancestors = computeAncestorMap(state.spec.nodes);
   const inheritedWriters = state.spec.nodes.filter(n =>
-    n.role && !isReadOnly(n.role) && state.nodes[n.id]?.effectiveWorkspace === "inherit"
+    !state.nodes[n.id]?.resolution && n.role && !isReadOnly(n.role) && state.nodes[n.id]?.effectiveWorkspace === "inherit"
     && !merges.some(m => ancestors.get(n.id)?.has(m.id)));
   if (!inheritedWriters.length) return null;
   // Only a still-attached checkpoint path may be reopened. Allocation after
@@ -46,6 +47,11 @@ export async function forkParkedParent(
 ) {
   const parent = parkedParentWorkspace(state, nodeId, defaultCwd);
   if (!parent) return;
+  // Read-only parents can run directly in main. Their isolated readers
+  // start from the ordinary captured base, without staging the main index.
+  if (parent === state.cwd) return;
+  const requester = state.spec.nodes.find(n => n.id === nodeId)!.spawnedByNodeId!;
+  state.nodes[requester]!.worktreePath = parent;
   if (!manager.snapshotParkedParent) throw new Error("Cannot fork an isolated Swarm parent checkout.");
   return manager.snapshotParkedParent({ cwd: state.cwd, flowId: state.flowId, worktreePath: parent });
 }
@@ -57,9 +63,14 @@ export async function prepareNodeMerge(
   cmd: Extract<FlowCommand, { type: "RUN_MERGE_NODE" }>, signal: AbortSignal,
 ) {
   const state = getState(), { cwd, flowId } = state;
+  // An exhausted repair must not erase a human's inspection checkout on
+  // repeated resume. Upstream invalidation retires this specific conflict.
+  const checkout = state.nodes[cmd.nodeId]?.pendingConflict;
+  if (checkout) return { ok: false as const, checkout, conflicts: checkout.conflicts, summary: "Merge still needs a resolution." };
   const parent = parkedParentWorkspace(state, cmd.nodeId, defaultCwd);
-  const baseCommitSha = parent ? await forkParkedParent(manager, state, cmd.nodeId, defaultCwd) : cmd.baseCommitSha;
-  const merged = await manager.prepareMergeCandidate({ cwd, flowId, nodeId: cmd.nodeId, sourceRefs: cmd.sourceRefs, baseCommitSha });
+  const baseCommitSha = cmd.resolvedBase ?? (parent ? await forkParkedParent(manager, state, cmd.nodeId, defaultCwd) : cmd.baseCommitSha);
+  const retainConflict = Boolean(mergeResolverId(cmd.config));
+  const merged = await manager.prepareMergeCandidate({ cwd, flowId, nodeId: cmd.nodeId, sourceRefs: cmd.sourceRefs, baseCommitSha, retainConflict });
   if (parent && merged.ok && !signal.aborted && getState().nodes[cmd.nodeId]?.activeStageId === cmd.stageId) {
     if (!manager.advanceParkedParent) throw new Error("Cannot continue the parked Swarm parent on its candidate.");
     manager.advanceParkedParent({ cwd, flowId, worktreePath: parent, commitSha: merged.candidateCommitSha });

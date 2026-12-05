@@ -1,3 +1,4 @@
+import { intersectStageTools } from "./capabilities.ts";
 import { matchesGlobList, normalizeRelPath } from "./fs.ts";
 import type { FlowNodeSpec, RoleWorkflowPhaseSpec, RoleWorkflowSpec } from "./graph-types.ts";
 import { canRoleDispatch, isHostToolPermitted, isRoleReadOnly } from "./policy.ts";
@@ -65,8 +66,12 @@ export function isGlobScopeSubsetOf(child: readonly string[], parent: readonly s
 // Resolve the same contract at tool admission and again against the graph's
 // pinned requester before scheduling. An explicit [] is a read-only request.
 export function resolveDelegatedScope(parent: RoleSpec, target: RoleSpec, requested?: readonly string[]):
-  | { ok: true; writableScope?: string[]; lockedProtected: string[] }
+  | { ok: true; writableScope?: string[]; lockedProtected: string[]; delegatedPermissions: RoleSpec["permissions"] }
   | { ok: false; reason: string } {
+  if (target.workflow?.phases.some(p => p.exitGate) &&
+      (isRoleReadOnly(parent) || !isHostToolPermitted(parent, "bash", "stage", false, canRoleDispatch(parent)))) {
+    return { ok: false, reason: "Delegated workflow commands require parent shell permissions." };
+  }
   const ceiling = resolveEffectiveWritableScope(parent);
   const own = resolveEffectiveWritableScope(target);
   let scope = requested;
@@ -79,6 +84,7 @@ export function resolveDelegatedScope(parent: RoleSpec, target: RoleSpec, reques
   return {
     ok: true, ...(scope ? { writableScope: scope.map(normalizeScopeGlob) } : {}),
     lockedProtected: [...new Set(parent.permissions.protected ?? [])],
+    delegatedPermissions: structuredClone(parent.permissions),
   };
 }
 
@@ -87,7 +93,7 @@ export function resolveDelegatedRole(parent: RoleSpec, target: RoleSpec) {
   if (!scope.ok) return scope;
   return resolveNodeEffectiveRole(target, {
     id: target.id, role: target.id, kind: "role", dependsOn: [],
-    writableScope: scope.writableScope, lockedProtected: scope.lockedProtected,
+    writableScope: scope.writableScope, lockedProtected: scope.lockedProtected, delegatedPermissions: scope.delegatedPermissions,
   });
 }
 
@@ -116,6 +122,24 @@ export function narrowRolePermissions(role: RoleSpec, writableScope?: readonly s
 export function resolveEffectiveWritableScope(role: RoleSpec, writableScope?: readonly string[]): readonly string[] | undefined {
   if (isRoleReadOnly(role)) return [];
   return writableScope !== undefined ? writableScope.map((g) => normalizeScopeGlob(g)) : role.permissions.writable;
+}
+
+type ExitContracts = Pick<FlowNodeSpec, "expectedCoverage" | "evidenceContracts" | "checkAssertions">;
+
+export function mergeExitContracts(...parts: ExitContracts[]): ExitContracts {
+  const combine = <T>(lists: Array<T[] | undefined>): T[] => {
+    const byValue = new Map<string, T>();
+    for (const list of lists) for (const item of list ?? []) byValue.set(JSON.stringify(item), item);
+    return structuredClone([...byValue.values()]);
+  };
+  const coverage = combine(parts.map(p => p.expectedCoverage));
+  const contracts = combine(parts.map(p => p.evidenceContracts));
+  const assertions = combine(parts.map(p => p.checkAssertions));
+  return {
+    ...(coverage.length ? { expectedCoverage: coverage } : {}),
+    ...(contracts.length ? { evidenceContracts: contracts } : {}),
+    ...(assertions.length ? { checkAssertions: assertions } : {}),
+  };
 }
 
 export function applyPhasePermissions(
@@ -160,6 +184,8 @@ export function applyPhasePermissions(
     ...(nextWritable !== undefined ? { writable: nextWritable } : {}),
     ...(mergedProtected.length > 0 ? { protected: mergedProtected } : {}),
   };
+  if (phase.tools !== undefined) perms.mcp = Boolean(baseRole.permissions.mcp || baseRole.permissions.capabilities?.includes("mcp"))
+    && phase.tools.some(t => t.startsWith("mcp_"));
   if (nextCaps === undefined) delete perms.capabilities;
   else perms.capabilities = nextCaps;
   const phaseRole: RoleSpec = {
@@ -169,9 +195,7 @@ export function applyPhasePermissions(
       ...(isFinalPhase && baseRole.exit.requiredTools ? { requiredTools: [...baseRole.exit.requiredTools] } : {}),
       ...(mergedArtifacts.length > 0 ? { requiredArtifacts: mergedArtifacts } : {}),
       ...(mergedChecks.length > 0 ? { requiredChecks: mergedChecks } : {}),
-      ...(isFinalPhase && baseRole.exit.expectedCoverage?.length ? { expectedCoverage: baseRole.exit.expectedCoverage.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] })) } : {}),
-      ...(isFinalPhase && baseRole.exit.evidenceContracts?.length ? { evidenceContracts: baseRole.exit.evidenceContracts.map((c) => ({ ...c })) } : {}),
-      ...(isFinalPhase && baseRole.exit.checkAssertions?.length ? { checkAssertions: baseRole.exit.checkAssertions.map((a) => ({ ...a })) } : {}),
+      ...mergeExitContracts(isFinalPhase ? baseRole.exit : {}, phase),
       ...(isFinalPhase && baseRole.exit.requireTestExecution ? { requireTestExecution: true } : {}),
       ...(isFinalPhase && baseRole.exit.requireCommandVerification ? { requireCommandVerification: true } : {}),
       ...(isFinalPhase && baseRole.exit.requireAlgoDeliverables ? { requireAlgoDeliverables: true } : {}),
@@ -189,26 +213,26 @@ export function narrowRoleTools(
   const illegal = tools.find((t) => !isHostToolPermitted(baseRole, t, "stage", ro, disp));
   if (illegal) return { ok: false, reason: `Tool "${illegal}" exceeds base permissions of role "${baseRole.id}".` };
   const nextPerms: RoleSpec["permissions"] = { ...baseRole.permissions, tools: [...tools] };
+  nextPerms.mcp = Boolean(baseRole.permissions.mcp || baseRole.permissions.capabilities?.includes("mcp"))
+    && tools.some(t => t.startsWith("mcp_"));
   delete nextPerms.capabilities;
   return { ok: true, role: { ...baseRole, permissions: nextPerms } };
 }
 
 export function resolveNodeEffectiveRole(baseRole: RoleSpec, nodeSpec: FlowNodeSpec): { ok: true; role: RoleSpec } | { ok: false; reason: string } {
+  const resolved = resolveOwnRole(baseRole, nodeSpec);
+  if (!resolved.ok || !nodeSpec.delegatedPermissions) return resolved;
+  const parent = { ...baseRole, permissions: nodeSpec.delegatedPermissions };
+  return { ok: true, role: intersectStageTools(parent, resolved.role, isRoleReadOnly(parent), isRoleReadOnly(resolved.role)) };
+}
+
+function resolveOwnRole(baseRole: RoleSpec, nodeSpec: FlowNodeSpec): { ok: true; role: RoleSpec } | { ok: false; reason: string } {
   const tooled = narrowRoleTools(baseRole, nodeSpec.tools);
   if (!tooled.ok) return tooled;
   const attachNodeChecks = (role: RoleSpec): RoleSpec => {
-    const hasChecks = Boolean(nodeSpec.requiredChecks?.length), hasCov = Boolean(nodeSpec.expectedCoverage?.length), hasContracts = Boolean(nodeSpec.evidenceContracts?.length), hasAsserts = Boolean(nodeSpec.checkAssertions?.length);
-    if (!hasChecks && !hasCov && !hasContracts && !hasAsserts) return role;
-    const dedupeJson = <T>(items: readonly T[]): T[] => {
-      const seen = new Set<string>(), out: T[] = [];
-      for (const it of items) { const k = JSON.stringify(it); if (!seen.has(k)) { seen.add(k); out.push(it); } }
-      return out;
-    };
-    const mergedChecks = hasChecks ? [...new Set([...(role.exit.requiredChecks ?? []), ...nodeSpec.requiredChecks!])] : role.exit.requiredChecks;
-    const mergedCov = hasCov ? dedupeJson([...(role.exit.expectedCoverage ?? []), ...nodeSpec.expectedCoverage!.map((c) => ({ ...c, requiredKeys: [...c.requiredKeys] }))]) : role.exit.expectedCoverage;
-    const mergedContracts = hasContracts ? dedupeJson([...(role.exit.evidenceContracts ?? []), ...nodeSpec.evidenceContracts!.map((c) => ({ ...c, ...(c.incompleteStatusValues ? { incompleteStatusValues: [...c.incompleteStatusValues] } : {}) }))]) : role.exit.evidenceContracts;
-    const mergedAsserts = hasAsserts ? dedupeJson([...(role.exit.checkAssertions ?? []), ...nodeSpec.checkAssertions!.map((a) => ({ ...a }))]) : role.exit.checkAssertions;
-    return { ...role, exit: { ...role.exit, ...(mergedChecks ? { requiredChecks: mergedChecks } : {}), ...(mergedCov ? { expectedCoverage: mergedCov } : {}), ...(mergedContracts ? { evidenceContracts: mergedContracts } : {}), ...(mergedAsserts ? { checkAssertions: mergedAsserts } : {}) } };
+    const contracts = mergeExitContracts(role.exit, nodeSpec);
+    const checks = [...new Set([...(role.exit.requiredChecks ?? []), ...(nodeSpec.requiredChecks ?? [])])];
+    return { ...role, exit: { ...role.exit, ...contracts, ...(checks.length ? { requiredChecks: checks } : {}) } };
   };
   if (!nodeSpec.isWorkflowPhase) {
     const narrowed = narrowRolePermissions(tooled.role, nodeSpec.writableScope);
@@ -222,9 +246,10 @@ export function resolveNodeEffectiveRole(baseRole: RoleSpec, nodeSpec: FlowNodeS
     id: nodeSpec.id, ...(nodeSpec.phaseTools ? { tools: nodeSpec.phaseTools } : {}),
     ...(nodeSpec.writableScope ? { writable: nodeSpec.writableScope } : {}),
     ...(nodeSpec.requiredArtifacts ? { exitArtifacts: nodeSpec.requiredArtifacts } : {}), ...(nodeSpec.requiredChecks ? { requiredChecks: nodeSpec.requiredChecks } : {}),
+    ...mergeExitContracts(nodeSpec),
     ...(typeof nodeSpec.brief === "string" ? { brief: nodeSpec.brief } : {}),
   }, nodeSpec.lockedProtected, Boolean(nodeSpec.isFinalWorkflowPhase));
-  return res.ok ? { ok: true, role: nodeSpec.isFinalWorkflowPhase ? attachNodeChecks(res.role) : res.role } : res;
+  return res.ok ? { ok: true, role: res.role } : res;
 }
 export interface ResolvedWorkflowTopology {
   ordered: RoleWorkflowPhaseSpec[]; depsById: Map<string, string[]>; referencedByInner: Set<string>; terminalRolePhaseIds: Set<string>;
@@ -258,8 +283,14 @@ export function resolveTopologicalWorkflowPhases(phases: readonly RoleWorkflowPh
   if (terminalRolePhaseIds.size === 0) { const lastRole = ordered.filter((p) => (p.kind ?? "role") === "role").at(-1); if (lastRole) terminalRolePhaseIds.add(lastRole.id); }
   return { ordered, depsById, referencedByInner, terminalRolePhaseIds };
 }
-export function hasHardExitContract(roleExit: RoleSpec["exit"], outerNode?: Pick<FlowNodeSpec, "requiredArtifacts" | "requiredChecks" | "expectedCoverage" | "evidenceContracts">): boolean {
-  return Boolean(roleExit.requiredArtifacts?.length || roleExit.requiredChecks?.length || roleExit.requiredTools?.length || roleExit.expectedCoverage?.length || roleExit.evidenceContracts?.length || roleExit.requireTestExecution || roleExit.requireAlgoDeliverables || outerNode?.requiredArtifacts?.length || outerNode?.requiredChecks?.length || outerNode?.expectedCoverage?.length || outerNode?.evidenceContracts?.length);
+export function hasHardExitContract(
+  roleExit: RoleSpec["exit"], outerNode?: ExitContracts & Pick<FlowNodeSpec, "requiredArtifacts" | "requiredChecks">,
+): boolean {
+  return Boolean(
+    roleExit.requiredTools?.length || roleExit.requireTestExecution || roleExit.requireCommandVerification || roleExit.requireAlgoDeliverables
+    || [roleExit, outerNode].some(e => e?.requiredArtifacts?.length || e?.requiredChecks?.length
+      || e?.expectedCoverage?.length || e?.evidenceContracts?.length || e?.checkAssertions?.length),
+  );
 }
 export function resolveWorkflowDeliveryPhaseIds(wf: Pick<RoleWorkflowSpec, "phases" | "deliveryPhase">, topo: ResolvedWorkflowTopology, hasExitContract: boolean): { ok: true; deliveryPhaseIds: Set<string> } | { ok: false; reason: string } {
   if (wf.deliveryPhase) {

@@ -1,9 +1,11 @@
+import { jobSignalTarget } from "../core/job-process.ts";
+import { pruneJobFiles, reconcileCancellation, stopJob } from "./job-lifecycle.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
-  captureProcessStartToken, computeJobInputDigest, isLiveJobReservation, isProcessAliveWithToken,
+  captureProcessStartToken, computeJobInputDigest, isLiveJobReservation,
   JobIdempotencyConflictError, type EnhanceStore,
 } from "../core/store.ts";
 import type { BackgroundJob } from "../core/types.ts";
@@ -34,10 +36,6 @@ function parseExitCode(exitFilePath: string): number | null {
     const code = Number.parseInt(raw, 10);
     return Number.isSafeInteger(code) ? code : null;
   } catch { return null; }
-}
-function isProcessGroupAlive(pgid: number): boolean {
-  if (!Number.isInteger(pgid) || pgid <= 0) return false;
-  try { process.kill(-pgid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === "EPERM"; }
 }
 function bestEffortTerminatePid(pid: number): void {
   if (!Number.isInteger(pid) || pid <= 0) return;
@@ -112,43 +110,55 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
   return input.store.getJob(jobId) ?? runningJob;
 }
 
-function reconcileRunningJobRecord(store: EnhanceStore, job: BackgroundJob): BackgroundJob {
-  if (job.status !== "running") return job;
-  const finishWithCode = (code: number): BackgroundJob =>
-    store.transitionJobStatus(job.jobId, ["running"], { status: code === 0 ? "completed" : "failed", exitCode: code, endedAt: new Date().toISOString() }) ?? job;
-  const first = parseExitCode(job.exitFilePath);
-  if (first !== null) return finishWithCode(first);
-  if (job.pid === 0 && isLiveJobReservation(job)) return job;
-  if (isProcessAliveWithToken(job.pid, job.processStartToken)) return job;
-  const second = parseExitCode(job.exitFilePath);
-  if (second !== null) return finishWithCode(second);
-  return store.transitionJobStatus(job.jobId, ["running"], { status: "unknown", endedAt: new Date().toISOString() }) ?? job;
+function reconcileRecord(store: EnhanceStore, job: BackgroundJob): BackgroundJob {
+  if (job.status === "cancelling") return reconcileCancellation(store, job);
+  if (job.status !== "running" || isLiveJobReservation(job) || jobSignalTarget(job)) return job;
+  const code = parseExitCode(job.exitFilePath);
+  return store.transitionJobStatus(job.jobId, ["running"], {
+    status: code === null ? "unknown" : code === 0 ? "completed" : "failed", exitCode: code, endedAt: new Date().toISOString(),
+  }) ?? job;
 }
 export function reconcileSingleJob(store: EnhanceStore, jobId: string): BackgroundJob | null {
   const job = store.getJob(jobId);
-  return job ? (job.status === "running" ? reconcileRunningJobRecord(store, job) : job) : null;
+  if (!job) return null;
+  const result = reconcileRecord(store, job);
+  if (result.endedAt && !job.endedAt) pruneJobFiles(store);
+  return result;
 }
-export function reconcileJobs(store: EnhanceStore): BackgroundJob[] {
-  for (const job of store.listJobs("running", 0)) reconcileRunningJobRecord(store, job);
+const lastSweep = new WeakMap<EnhanceStore, number>();
+export function reconcileJobs(store: EnhanceStore, periodic = false): BackgroundJob[] {
+  let changed = false;
+  for (const status of ["running", "cancelling"] as const) {
+    for (const job of store.listJobs(status, 0)) {
+      if (reconcileRecord(store, job).status !== status) changed = true;
+    }
+  }
+  // UI polling must not rescan all historical logs every second.
+  if (!periodic || changed || Date.now() - (lastSweep.get(store) ?? 0) >= 60_000) {
+    pruneJobFiles(store);
+    lastSweep.set(store, Date.now());
+  }
   return store.listJobs();
 }
 
-export function cancelJob(store: EnhanceStore, jobId: string, options?: CancelJobOptions): BackgroundJob {
+function cancellation(store: EnhanceStore, jobId: string, options?: CancelJobOptions) {
   const current = reconcileSingleJob(store, jobId);
   if (!current) throw new Error(`Job "${jobId}" not found.`);
-  if (current.status !== "running") return current;
-  if (isProcessAliveWithToken(current.pid, current.processStartToken)) {
-    let sentGroup = false;
-    if (current.pgid > 0) { try { process.kill(-current.pgid, "SIGTERM"); sentGroup = true; } catch {} }
-    if (!sentGroup) { try { process.kill(current.pid, "SIGTERM"); } catch {} }
-    const timer = setTimeout(() => {
-      if (current.pgid > 0 && isProcessGroupAlive(current.pgid)) { try { process.kill(-current.pgid, "SIGKILL"); } catch {} }
-      if (isProcessAliveWithToken(current.pid, current.processStartToken)) { try { process.kill(current.pid, "SIGKILL"); } catch {} }
-    }, Math.max(10, options?.graceMs ?? 200));
-    (timer as { unref?: () => void }).unref?.();
-  }
-  const endedAt = new Date().toISOString();
-  return store.transitionJobStatus(jobId, ["running"], { status: "cancelled", endedAt }) ?? store.getJob(jobId) ?? { ...current, status: "cancelled", endedAt };
+  return stopJob(store, current, options?.graceMs);
+}
+
+export function cancelJob(store: EnhanceStore, jobId: string, options?: CancelJobOptions): BackgroundJob {
+  const steps = cancellation(store, jobId, options);
+  let step = steps.next();
+  while (!step.done) { Bun.sleepSync(step.value); step = steps.next(); }
+  return step.value;
+}
+
+export async function cancelJobAsync(store: EnhanceStore, jobId: string, options?: CancelJobOptions): Promise<BackgroundJob> {
+  const steps = cancellation(store, jobId, options);
+  let step = steps.next();
+  while (!step.done) { await Bun.sleep(step.value); step = steps.next(); }
+  return step.value;
 }
 
 export function cancelJobsByIds(store: EnhanceStore, jobIds: Iterable<string>, options?: CancelJobOptions): BackgroundJob[] {

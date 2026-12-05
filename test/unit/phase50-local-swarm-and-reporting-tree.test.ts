@@ -89,51 +89,55 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
                   const ho = tools.get("enhance_handoff");
                   const spawn = tools.get("enhance_spawn_subagents");
                   if (spawn) {
-                    // Verify fanout > 3 rejected
-                    const badFanout = await spawn.execute("sp-bad", {
-                      tasks: [
-                        { role: "worker", brief: "t1" },
-                        { role: "worker", brief: "t2" },
-                        { role: "worker", brief: "t3" },
-                        { role: "worker", brief: "t4" },
-                      ],
-                      join: "all",
-                    });
-                    expect(badFanout.isError).toBe(true);
-                    fanoutErrPayload = JSON.parse(badFanout.content[0].text);
+                    if (agentId.includes("worker")) {
+                      // Verify fanout > 3 rejected
+                      const badFanout = await spawn.execute("sp-bad", {
+                        tasks: [
+                          { role: "worker", brief: "t1" },
+                          { role: "worker", brief: "t2" },
+                          { role: "worker", brief: "t3" },
+                          { role: "worker", brief: "t4" },
+                        ],
+                        join: "all",
+                      });
+                      expect(badFanout.isError).toBe(true);
+                      fanoutErrPayload = JSON.parse(badFanout.content[0].text);
 
-                    // Spawn 2 parallel same-role worker forks with disjoint writableScope (join="all")
-                    const allRes = await spawn.execute("sp-all", {
-                      tasks: [
-                        { role: "worker", brief: "Update src/a.ts", writableScope: ["src/a.ts"] },
-                        { role: "worker", brief: "Update src/b.ts", writableScope: ["src/b.ts"] },
-                      ],
-                      join: "all",
-                    });
-                    expect(allRes.isError).toBeUndefined();
-                    batchAllPayload = JSON.parse(allRes.content[0].text);
+                      // Spawn 2 parallel same-role worker forks with disjoint writableScope (join="all")
+                      const allRes = await spawn.execute("sp-all", {
+                        tasks: [
+                          { role: "worker", brief: "Update src/a.ts", writableScope: ["src/a.ts"] },
+                          { role: "worker", brief: "Update src/b.ts", writableScope: ["src/b.ts"] },
+                        ],
+                        join: "all",
+                      });
+                      expect(allRes.isError, allRes.content[0].text).toBeUndefined();
+                      batchAllPayload = JSON.parse(allRes.content[0].text);
 
-                    // Spawn 2 read-only reviewers with join="judge"
-                    const jRes = await spawn.execute("sp-judge", {
-                      tasks: [
-                        { role: "reviewer", brief: "Audit branch 1" },
-                        { role: "reviewer", brief: "Audit branch 2" },
-                      ],
-                      join: "judge",
-                    });
-                    expect(jRes.isError).toBeUndefined();
-                    judgePayload = JSON.parse(jRes.content[0].text);
+                    } else if (agentId.includes("planner")) {
+                      // A second stage asks two planners. The judge must be independent.
+                      const jRes = await spawn.execute("sp-judge", {
+                        tasks: [
+                          { role: "planner", brief: "Audit branch 1" },
+                          { role: "planner", brief: "Audit branch 2" },
+                        ],
+                        join: "judge",
+                      });
+                      expect(jRes.isError, jRes.content[0].text).toBeUndefined();
+                      judgePayload = JSON.parse(jRes.content[0].text);
 
-                    // Spawn 2 read-only reviewers with join="any" (fast wins, slow aborted & skipped)
-                    const aRes = await spawn.execute("sp-any", {
-                      tasks: [
-                        { role: "reviewer", brief: "FAST_RACE" },
-                        { role: "reviewer", brief: "SLOW_RACE" },
-                      ],
-                      join: "any",
-                    });
-                    expect(aRes.isError).toBeUndefined();
-                    anyPayload = JSON.parse(aRes.content[0].text);
+                    } else {
+                      // Spawn 2 read-only reviewers with join="any" (fast wins, slow aborted & skipped)
+                      const aRes = await spawn.execute("sp-any", {
+                        tasks: [
+                          { role: "reviewer", brief: "FAST_RACE" },
+                          { role: "reviewer", brief: "SLOW_RACE" },
+                        ],
+                        join: "any",
+                      });
+                      expect(aRes.isError, aRes.content[0].text).toBeUndefined();
+                      anyPayload = JSON.parse(aRes.content[0].text);
+                    }
 
                     messages.push({ role: "toolResult", toolCallId: "r-root", toolName: "read", input: { path: "src/a.ts" }, isError: false });
                     await ho.execute("ho-root", {
@@ -177,7 +181,7 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
       };
 
       const runner = createOmpRoleSessionRunner(fakePi, { cwd }, undefined, roles, 0, true);
-      const spec = compileLinearChain([worker], mandate.goal, { maxRepairRounds: 1, soloBlindCritiqueMode: "off" });
+      const spec = compileLinearChain([worker, roles.get("planner")!, reviewer], mandate.goal, { maxRepairRounds: 1, soloBlindCritiqueMode: "off" });
       const validation = validateFlowGraph({ spec, roles, isGitRepo: false });
       expect(validation.ok).toBe(true);
 
@@ -185,7 +189,7 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
         cwd, store, flowId: "flow-local-swarm", mandate, spec, validation, roles, runner,
       });
 
-      expect(res.status).toBe("completed");
+      expect(res.status, res.reason).toBe("completed");
       expect(fanoutErrPayload?.ok).toBe(false);
       expect(fanoutErrPayload?.error).toContain("1..3");
 
@@ -197,6 +201,7 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
 
       // join="judge" produced judgeEnvelope
       expect(judgePayload?.ok).toBe(true);
+      expect(judgePayload?.judgeEnvelope?.fromRole).toBe("reviewer");
       expect(judgePayload?.judgeEnvelope?.summary).toContain("Judge selected best branch");
 
       // join="any" completed on fast winner and aborted/skipped slow sibling
@@ -212,8 +217,9 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
         expect(toolNames).not.toContain("enhance_spawn_subagents");
       }
 
-      // Flattened into parent Flow graph with spawnedByNodeId === "worker"
-      const spawnedNodes = res.finalState.spec.nodes.filter((n) => n.spawnedByNodeId === "worker");
+      // Each requester keeps its own fanout budget in the same graph.
+      const spawnedNodes = res.finalState.spec.nodes.filter(n => n.spawnedByNodeId);
+      expect(new Set(spawnedNodes.map(n => n.spawnedByNodeId))).toEqual(new Set(["worker", "planner", "reviewer"]));
       expect(spawnedNodes.length).toBeGreaterThanOrEqual(5);
 
       // Direct depth-1 guard check on reviewer role metadata

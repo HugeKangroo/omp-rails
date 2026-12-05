@@ -1,20 +1,21 @@
 import path from "node:path";
 import { verifyArtifactDigest } from "../core/fs.ts";
 import {
-  isWorkPackageNodeSpec, type FlowGraphPatch, type FlowMachineState, type FlowNodeRuntime, type FlowNodeSpec,
+  isWorkPackageNodeSpec, type FlowGraphPatch, type FlowMachineState, type FlowNodeRuntime,
   type WorkPackageRecord, type WorkPackageStatus,
 } from "../core/graph-types.ts";
-import { isRoleReadOnly } from "../core/policy.ts";
-import { globScopesMayOverlap, resolveEffectiveWritableScope, resolveDelegatedScope, resolveNodeEffectiveRole } from "../core/scope.ts";
+import { MAX_LOCAL_SWARM_DEPTH, resolveSoloHarnessSpec } from "../core/solo-harness.ts";
+import { batchFingerprint, batchResult, countBatchTasks, planBatch } from "./swarm-batch.ts";
+import { batchWinner, taskNodes } from "./swarm-selection.ts";
+import { resolveDelegatedScope, resolveNodeEffectiveRole } from "../core/scope.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
 import type { LivePatchResult } from "./executor-gate.ts";
 import type {
-  SubagentBatchDelegateFn, SubagentBatchItemOutcome, SubagentBatchResult, WorkPackageDelegateFn, WorkPackageResult,
+  SubagentBatchDelegateFn, SubagentBatchResult, WorkPackageDelegateFn, WorkPackageResult,
 } from "./orchestrator.ts";
 
-export const MAX_LOCAL_SWARM_FANOUT = 3;
-export const MAX_LOCAL_SWARM_DEPTH = 1;
+export { MAX_LOCAL_SWARM_FANOUT, MAX_LOCAL_SWARM_DEPTH } from "../core/solo-harness.ts";
 
 const TERMINAL_FLOW = new Set(["completed", "blocked", "stagnated", "rejected_max_rounds", "violation", "aborted_by_supervisor", "failed", "cancelled"]);
 const DEAD_END_NODE = new Set(["waiting_input", "blocked", "failed", "violation", "cancelled"]);
@@ -112,6 +113,22 @@ export function syncWorkPackagesOnState(
       }
       if (reqRt?.parkedWorkPackageIds?.includes(pkg.id)) reqRt.parkedWorkPackageIds = reqRt.parkedWorkPackageIds.filter((id) => id !== pkg.id);
       continue;
+    }
+    // An isolated race has one final merge. Retire competing branches as
+    // soon as the first complete candidate exists, then run that merge alone.
+    if (pkg.joinPolicy === "any" && pkg.batch && pkg.terminalNodeIds.some(id => state.spec.nodes.some(n => n.id === id && n.kind === "merge"))) {
+      const winner = batchWinner(state, pkg);
+      if (winner) for (const id of pkg.batch.taskIds) {
+        if (id === winner) continue;
+        for (const n of taskNodes(state, id)) {
+          const rt = state.nodes[n.id]!;
+          if (rt.status === "succeeded" || rt.status === "violation") continue;
+          rt.status = "skipped";
+          rt.activeStageId = null;
+          rt.endedAt ??= nowIso;
+          onAbortNode?.(n.id);
+        }
+      }
     }
     const ev = evaluateWorkPackageStatus(state, pkg);
     pkg.status = ev.status;
@@ -232,18 +249,6 @@ function buildSettledResult(state: FlowMachineState, pkg: WorkPackageRecord): Wo
   };
 }
 
-function writableTasksMayOverlap(tasks: readonly { role: RoleSpec; writableScope?: readonly string[] }[]): boolean {
-  const writable = tasks.filter((t) => !isRoleReadOnly(t.role));
-  for (let i = 0; i < writable.length; i++) {
-    for (let j = i + 1; j < writable.length; j++) {
-      const a = resolveEffectiveWritableScope(writable[i]!.role, writable[i]!.writableScope);
-      const b = resolveEffectiveWritableScope(writable[j]!.role, writable[j]!.writableScope);
-      if (globScopesMayOverlap(a, b)) return true;
-    }
-  }
-  return false;
-}
-
 function delegationDepthError(state: FlowMachineState, requester: string): string | undefined {
   const node = state.spec.nodes.find(n => n.id === requester);
   if (node && (isWorkPackageNodeSpec(node) || node.spawnedByNodeId)) {
@@ -260,7 +265,7 @@ function requesterRole(state: FlowMachineState, id: string) {
 
 export function createWorkPackageCoordinator(input: {
   flowId: string; store: EnhanceStore; getState: () => FlowMachineState; isLoopEnded: () => boolean;
-  isGitRepo?: () => boolean; hasFlowSandbox?: () => boolean; abortNode?: (nodeId: string) => void;
+  isGitRepo?: () => boolean; abortNode?: (nodeId: string) => void;
   enqueuePatch: (req: {
     patch: FlowGraphPatch; patchRoles?: ReadonlyMap<string, RoleSpec>; parkedNodeIds?: ReadonlySet<string>;
     onValidatedDraft?: (draft: FlowMachineState, addedNodeIds: string[], nextSpec: FlowMachineState["spec"]) => void;
@@ -306,7 +311,7 @@ export function createWorkPackageCoordinator(input: {
     const reqKey = req.requestKey?.trim() || undefined;
     if (reqKey) {
       const dup = Object.values(state.workPackages ?? {}).find(
-        (p) => p.requesterNodeId === req.requesterNodeId && p.requestKey === reqKey,
+        (p) => !p.joinPolicy && p.requesterNodeId === req.requesterNodeId && p.requestKey === reqKey,
       );
       if (dup) {
         return SETTLED_WP.has(dup.status)
@@ -345,7 +350,7 @@ export function createWorkPackageCoordinator(input: {
         addNodes: [{
           id: rootId, kind: "role", role: req.targetRole.id, dependsOn: [],
           workPackageId: rootId, spawnedByNodeId: req.requesterNodeId,
-          writableScope: scope.writableScope, lockedProtected: scope.lockedProtected,
+          writableScope: scope.writableScope, lockedProtected: scope.lockedProtected, delegatedPermissions: scope.delegatedPermissions,
           brief: { owns: req.brief, acceptance: [...(req.acceptance ?? [])] },
         }],
       },
@@ -393,169 +398,81 @@ export function createWorkPackageCoordinator(input: {
     });
   };
 
-  const delegateBatch: SubagentBatchDelegateFn = async (req): Promise<SubagentBatchResult> => {
-    const state = input.getState();
+  const pending = new Map<string, {
+    revision: number; round: number; key?: string; fingerprint: string; result: Promise<SubagentBatchResult>;
+  }>();
+  const delegateBatch: SubagentBatchDelegateFn = async req => {
+    const state = input.getState(), requester = req.requesterNodeId;
     const fail = (status: string, error: string): SubagentBatchResult => ({
       ok: false, status, joinPolicy: req.join, workPackageNodeIds: [], results: [], phaseEnvelopes: [], error,
     });
-    if (input.isLoopEnded() || TERMINAL_FLOW.has(state.status)) {
-      return fail(state.status, `Flow "${input.flowId}" is no longer active.`);
-    }
-    if (req.tasks.length < 1 || req.tasks.length > MAX_LOCAL_SWARM_FANOUT) {
-      return fail("fanout_exceeded", `Local swarm fanout must be 1..${MAX_LOCAL_SWARM_FANOUT} tasks (got ${req.tasks.length}).`);
-    }
-    const depthError = delegationDepthError(state, req.requesterNodeId);
+    if (input.isLoopEnded() || TERMINAL_FLOW.has(state.status)) return fail(state.status, "Flow is no longer active.");
+    const depthError = delegationDepthError(state, requester);
     if (depthError) return fail("depth_exceeded", depthError);
-    if (req.join === "judge" && (!req.judgeRole || !isRoleReadOnly(req.judgeRole))) {
-      return fail("invalid_judge", 'join="judge" requires a read-only judgeRole.');
+    const parent = requesterRole(state, requester);
+    if (!parent.ok) return fail("invalid_requester", parent.reason);
+    const limits = resolveSoloHarnessSpec(parent.role).localSwarm;
+    const key = req.requestKey?.trim(), fingerprint = batchFingerprint(req);
+    if (req.requestKey !== undefined && !key) return fail("invalid_key", "requestKey must be non-empty.");
+    const conflict = () => fail("request_conflict", "requestKey already identifies a different batch.");
+    const revision = state.reconciledMandateRev ?? state.initialMandateRev ?? req.upstreamHandoff.mandateRev;
+    const round = state.nodes[requester]!.repairRound;
+    if (req.upstreamHandoff.mandateRev !== revision) return fail("stale_request", "Batch mandate revision does not match this stage.");
+    const sameStage = (rev = revision, repair = round) => rev === revision && repair === round;
+    const active = pending.get(requester);
+    if (active) {
+      if (sameStage(active.revision, active.round) && key && key === active.key) {
+        return fingerprint === active.fingerprint ? active.result : conflict();
+      }
+      return fail("batch_active", "Wait for the current batch before forking this parent checkout again.");
+    }
+    const previous = Object.values(state.workPackages ?? {}).filter(p =>
+      p.requesterNodeId === requester && p.joinPolicy && sameStage(p.initialHandoff?.mandateRev, p.batch?.requesterRound));
+    const wait = async (id: string) => {
+      const res = await new Promise<WorkPackageResult>(resolve => {
+        waiters.set(id, [...(waiters.get(id) ?? []), resolve]);
+        settle();
+      });
+      const final = input.getState();
+      const pkg = final.workPackages?.[id];
+      return pkg?.batch ? batchResult(final, pkg, res) : fail("missing_batch", res.error ?? "Batch disappeared.");
+    };
+    const dup = key && previous.find(p => p.requestKey === key);
+    if (dup) return dup.batch?.fingerprint === fingerprint ? wait(dup.id) : conflict();
+    if (previous.some(p => !SETTLED_WP.has(p.status))) return fail("batch_active", "Resume the pending batch first.");
+    if (previous.length >= limits.maxBatches) return fail("batch_limit", "Local batch limit reached for this stage.");
+    const used = previous.reduce((total, pkg) => total + countBatchTasks(state, pkg), 0);
+    if (!req.tasks.length || used + req.tasks.length > limits.maxFanout) {
+      return fail("fanout_exceeded", `Local swarm fanout must be 1..${limits.maxFanout} total tasks per stage (${used} already allocated).`);
     }
     const seq = nextWpSequence(state);
-    const batchId = `wp-${seq}-batch`;
-    const parent = requesterRole(state, req.requesterNodeId);
-    if (!parent.ok) return fail("invalid_requester", parent.reason);
-    const scopedTasks = [];
-    for (const task of req.tasks) {
-      const role = state.roleSnapshots?.[task.role.id] ?? task.role;
-      const scope = resolveDelegatedScope(parent.role, role, task.writableScope);
-      if (!scope.ok) return fail("scope_rejected", scope.reason);
-      scopedTasks.push({ ...task, role, writableScope: scope.writableScope, lockedProtected: scope.lockedProtected });
-    }
-    const overlap = writableTasksMayOverlap(scopedTasks);
-    if (req.join === "any" && overlap) {
-      return fail(
-        "write_collision",
-        'join="any" does not permit overlapping writable subagents; narrow writableScope, use read-only roles, or use join="all"/"judge".',
-      );
-    }
-    const gitOk = Boolean(input.isGitRepo?.())
-      && !Boolean(input.hasFlowSandbox?.())
-      && state.spec.policies.workspaceStrategy === "auto_worktree";
-    const useParallelWorktree = overlap
-      && gitOk
-      && req.join !== "any"
-      && scopedTasks.every((t) => isRoleReadOnly(t.role) || t.isolatedWorktree !== false);
-
-    const addNodes: FlowNodeSpec[] = [];
-    const patchRoles = new Map<string, RoleSpec>();
-    const taskChildIds: string[] = [];
-    const writableChildIds: string[] = [];
-    let prevSerialWritableId: string | null = null;
-
-    scopedTasks.forEach((task, idx) => {
-      const slug = task.role.id.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 18) || "role";
-      const childId = `wp-${seq}-${idx + 1}-${slug}`;
-      const isWritable = resolveEffectiveWritableScope(task.role, task.writableScope)?.length !== 0;
-      const dependsOn: string[] = [];
-      let workspace: "inherit" | "worktree" = "inherit";
-      if (isWritable && overlap) {
-        if (useParallelWorktree) {
-          workspace = "worktree";
-        } else {
-          if (prevSerialWritableId) dependsOn.push(prevSerialWritableId);
-          prevSerialWritableId = childId;
-        }
-      }
-      if (isWritable) writableChildIds.push(childId);
-      taskChildIds.push(childId);
-      patchRoles.set(task.role.id, task.role);
-      addNodes.push({
-        id: childId, kind: "role", role: task.role.id, dependsOn, workspace, sessionMode: "fresh",
-        workPackageId: batchId, spawnedByNodeId: req.requesterNodeId,
-        ...(task.writableScope ? { writableScope: [...task.writableScope] } : {}),
-        ...(task.lockedProtected.length ? { lockedProtected: task.lockedProtected } : {}),
-        brief: { owns: task.brief, acceptance: [...(task.acceptance ?? [])] },
-      });
-    });
-
-    let mergeNodeId: string | undefined;
-    if (useParallelWorktree && writableChildIds.length > 1) {
-      mergeNodeId = `${batchId}-merge`;
-      addNodes.push({
-        id: mergeNodeId, kind: "merge", dependsOn: [...writableChildIds],
-        workPackageId: batchId, spawnedByNodeId: req.requesterNodeId,
-        merge: { sourceNodeIds: [...writableChildIds], landingMode: req.join === "judge" ? "branch_preview" : "apply" },
-      });
-    }
-
-    let judgeNodeId: string | undefined;
-    if (req.join === "judge" && req.judgeRole) {
-      judgeNodeId = `${batchId}-judge`;
-      patchRoles.set(req.judgeRole.id, req.judgeRole);
-      const judgeDeps = mergeNodeId
-        ? [mergeNodeId, ...taskChildIds.filter((id) => !writableChildIds.includes(id))]
-        : [...taskChildIds];
-      addNodes.push({
-        id: judgeNodeId, kind: "role", role: req.judgeRole.id, dependsOn: judgeDeps,
-        writableScope: [], lockedProtected: [...(parent.role.permissions.protected ?? [])],
-        workspace: "inherit", sessionMode: "fresh", workPackageId: batchId, spawnedByNodeId: req.requesterNodeId,
-        brief: {
-          owns: "Compare all upstream subagent branch outputs with evidence and synthesize or select the best verified result.",
-          acceptance: ["Compare all upstream subagent results and declare the recommended verified outcome."],
-        },
-      });
-    }
-
-    const patchRes = await input.enqueuePatch({
-      patch: { addNodes },
-      patchRoles,
-      parkedNodeIds: new Set([req.requesterNodeId]),
+    const plan = planBatch(state, req, parent.role, seq, Boolean(input.isGitRepo?.()));
+    if (!plan.ok) return fail(plan.status, plan.error);
+    const { batchId, addNodes, patchRoles, batch } = plan;
+    const result = input.enqueuePatch({
+      patch: { addNodes }, patchRoles, parkedNodeIds: new Set([requester]),
       onValidatedDraft: (draft, addedIds, nextSpec) => {
-        const nodeIds = addedIds.length > 0 ? addedIds : addNodes.map((n) => n.id);
-        for (const n of nextSpec.nodes) {
-          if (nodeIds.includes(n.id)) { n.workPackageId = batchId; n.spawnedByNodeId = req.requesterNodeId; }
-        }
-        for (const n of draft.spec.nodes) {
-          if (nodeIds.includes(n.id)) { n.workPackageId = batchId; n.spawnedByNodeId = req.requesterNodeId; }
-        }
-        const termIds = judgeNodeId
-          ? [judgeNodeId]
-          : nodeIds.filter(
-              (id) => !nodeIds.some((other) => nextSpec.nodes.find((n) => n.id === other)?.dependsOn.includes(id)),
-            );
-        const neededConcurrency = Math.min(8, Math.max(nextSpec.policies.maxConcurrency, req.tasks.length));
-        nextSpec.policies = { ...nextSpec.policies, maxConcurrency: neededConcurrency };
-        draft.spec.policies = { ...draft.spec.policies, maxConcurrency: neededConcurrency };
+        const nodeIds = addedIds.length ? addedIds : addNodes.map(n => n.id);
+        const nodes = nextSpec.nodes.filter(n => nodeIds.includes(n.id));
+        for (const n of nodes) { n.workPackageId = batchId; n.spawnedByNodeId = requester; }
+        const terminalNodeIds = nodeIds.filter(id => !nodes.some(n => n.dependsOn.includes(id)));
         draft.nextWorkPackageSeq = Math.max(draft.nextWorkPackageSeq ?? 0, seq);
         draft.workPackages = {
           ...(draft.workPackages ?? {}),
           [batchId]: {
-            id: batchId, requesterNodeId: req.requesterNodeId,
-            targetRoleId: req.tasks.map((t) => t.role.id).join(","),
-            joinPolicy: req.join, brief: req.tasks.map((t) => t.brief).join(" | "),
-            nodeIds, terminalNodeIds: termIds.length > 0 ? termIds : nodeIds.slice(-1),
-            initialHandoffId: req.upstreamHandoff.id, initialHandoff: req.upstreamHandoff,
+            id: batchId, requesterNodeId: requester, batch, requestKey: key,
+            targetRoleId: req.tasks.map(t => t.role.id).join(","), joinPolicy: req.join, brief: req.tasks.map(t => t.brief).join(" | "),
+            nodeIds, terminalNodeIds, initialHandoffId: req.upstreamHandoff.id, initialHandoff: req.upstreamHandoff,
             status: "active", createdAt: new Date().toISOString(),
           },
         };
-        const reqRt = draft.nodes[req.requesterNodeId];
-        if (reqRt) {
-          reqRt.parkedWorkPackageIds = [...new Set([...(reqRt.parkedWorkPackageIds ?? []), batchId])];
-          reqRt.parkedForWorkPackage = true;
-        }
+        const rt = draft.nodes[requester]!;
+        rt.parkedWorkPackageIds = [...new Set([...(rt.parkedWorkPackageIds ?? []), batchId])];
+        rt.parkedForWorkPackage = true;
       },
-    });
-    if (!patchRes.patched) return fail("patch_rejected", patchRes.error ?? "Failed to patch local swarm batch.");
-    const wpRes = await new Promise<WorkPackageResult>((resolve) => {
-      waiters.set(batchId, [...(waiters.get(batchId) ?? []), resolve]);
-      settle();
-    });
-    const finalState = input.getState();
-    const results: SubagentBatchItemOutcome[] = taskChildIds.map((childId, idx) => {
-      const grouped = finalState.spec.nodes.filter((n) => n.parentGroupId === childId);
-      const effectiveId = grouped.length > 0 ? grouped.at(-1)!.id : childId;
-      const rt = finalState.nodes[effectiveId];
-      return {
-        nodeId: effectiveId, roleId: req.tasks[idx]!.role.id,
-        status: rt?.status ?? "unknown", envelope: rt?.lastHandoff ?? null,
-      };
-    });
-    const judgeEnvelope = judgeNodeId ? (finalState.nodes[judgeNodeId]?.lastHandoff ?? null) : undefined;
-    return {
-      ok: wpRes.ok, status: wpRes.status, batchId, ...(wpRes.receiptId ? { receiptId: wpRes.receiptId } : {}),
-      joinPolicy: req.join, workPackageNodeIds: wpRes.workPackageNodeIds, results,
-      ...(judgeNodeId ? { judgeEnvelope } : {}), phaseEnvelopes: wpRes.phaseEnvelopes,
-      ...(wpRes.error ? { error: wpRes.error } : {}),
-    };
+    }).then(res => res.patched ? wait(batchId) : fail("patch_rejected", res.error ?? "Failed to patch local batch."));
+    pending.set(requester, { revision, round, key, fingerprint, result });
+    try { return await result; } finally { pending.delete(requester); }
   };
 
   const getInitialHandoff = (nodeId: string, parentGroupId?: string): HandoffEnvelope | undefined => {

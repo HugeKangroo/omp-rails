@@ -1,3 +1,4 @@
+import { commandJson, numericMetrics } from "./json-metrics.ts";
 import { ToolActivity } from "./tool-activity.ts";
 import { WorkspaceSnapshotCursor } from "./snapshot-cursor.ts";
 import { existsSync, readdirSync, statSync } from "node:fs";
@@ -63,6 +64,7 @@ export function canRoleDelegateTo(
 export function canRoleUseCompanionTool(
   role: RoleSpec | null | undefined, toolName: string, action?: string, targetRoles?: readonly RoleSpec[],
 ): { allowed: boolean; reason?: string } {
+  if (role?.permissions.denyTools?.includes(toolName)) return { allowed: false, reason: `Role "${role.id}" explicitly denies "${toolName}".` };
   if (!role || toolName === "enhance_mandate") return { allowed: true };
   const norm = action?.trim().toLowerCase();
   if (canRoleDispatch(role)) {
@@ -109,7 +111,7 @@ export function resolveRoleActiveTools(role: RoleSpec, allAvailableTools: readon
     ? ["enhance_mandate", ...FLOW_TOOL_NAMES, "enhance_job"]
     : (mode === "stage" ? ["enhance_handoff", "enhance_mandate"] : ["enhance_mandate", "enhance_handoff", ...FLOW_TOOL_NAMES]);
   if (!dispatch && canRoleUseCompanionTool(role, "enhance_job", "start").allowed) baseCompanions.push("enhance_job");
-  return [...new Set([...hostFiltered, ...baseCompanions])];
+  return [...new Set([...hostFiltered, ...baseCompanions.filter(name => !role.permissions.denyTools?.includes(name))])];
 }
 
 export function extractTaskSubagents(input: unknown): string[] {
@@ -355,7 +357,7 @@ function extractToolOutcomeMeta(
   toolName: string, args: unknown,
   event: { toolCallId?: string; isError?: boolean; result?: unknown; output?: unknown; details?: unknown; exitCode?: number | null },
   accessedAt: string,
-): Pick<ObservedToolCall, "command" | "exitCode" | "outputSnippet" | "isBackgroundLaunch" | "externalSources" | "subagentRole" | "subagentSummary" | "executionOutcome"> {
+): Pick<ObservedToolCall, "command" | "exitCode" | "metrics" | "outputSnippet" | "isBackgroundLaunch" | "externalSources" | "subagentRole" | "subagentSummary" | "executionOutcome"> {
   const rec = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
   const isExec = toolName === "bash" || toolName === "enhance_job";
   const rawCmd = isExec ? ([rec.command, rec.cmd].find((v): v is string => typeof v === "string" && Boolean(v.trim()))?.trim()) : undefined;
@@ -387,10 +389,12 @@ function extractToolOutcomeMeta(
       : "ok";
   const okOutcome = executionOutcome === "ok";
   const externalSources = okOutcome ? extractExternalSourcesFromTool({ toolName, args, rawText, details, toolCallId: event.toolCallId ?? "call", accessedAt }) : [];
+  const metrics = isExec && okOutcome && !isBackgroundLaunch ? numericMetrics(commandJson(rawText)) : {};
   const subMeta = okOutcome ? extractSubagentReceiptMeta(toolName, args, rawText, details) : {};
   return {
     executionOutcome,
     ...(rawCmd !== undefined ? { command: rawCmd } : {}), ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(Object.keys(metrics).length ? { metrics } : {}),
     ...(outputSnippet !== undefined ? { outputSnippet } : {}), ...(isBackgroundLaunch ? { isBackgroundLaunch: true } : {}),
     ...(externalSources.length > 0 ? { externalSources } : {}), ...subMeta,
   };

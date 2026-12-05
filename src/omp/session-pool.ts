@@ -1,8 +1,13 @@
-import { isToolBlock, sliceMessagesAfterLastUser, visibleText } from "./turn-origin.ts";
+import { formatExternalSource } from "../core/external-sources.ts";
+import { hasHardExitContract } from "../core/scope.ts";
+import { sanitizeConditioningText } from "../roles/conditioning.ts";
+import { turnFailedOrAborted } from "./turn-inspection.ts";
+export { inspectForegroundTurnEnd, turnFailedOrAborted, type ForegroundTurnInspection } from "./turn-inspection.ts";
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { hashFileExactSync, type SnapshotEntry } from "../core/fs.ts";
 import type { TurnTracker } from "../core/policy.ts";
+import { modelSettingsReader } from "./host-adapter.ts";
 import { modelSupportsVision, resolveModelSpec } from "../core/settings.ts";
 import type {
   ArtifactRecord, ConsultationLocalChecklist, ConsultationRecord, ConsultationSampleProvenance,
@@ -25,7 +30,7 @@ export interface ActiveTurnBindings {
 }
 export interface WarmSessionSyncState {
   mandateRev: number; goal: string; constraintsKey: string; acceptanceKey: string;
-  stageDraftKey: string; protectedKey: string; epistemicSigs: Map<string, string>; externalSourceKeys: Set<string>;
+  contractsKey?: string; stageDraftKey: string; protectedKey: string; epistemicSigs: Map<string, string>; externalSourceKeys: Set<string>;
 }
 export interface WarmSessionHandle {
   key: string; flowId: string; nodeId: string; roleId: string; cwd: string; session: any;
@@ -123,7 +128,7 @@ export function formatConsultationResultPayload(input: {
   envelope: HandoffEnvelope; delegated: ExecuteRoleStepResult; consultation: ConsultationRecord; targetRole: RoleSpec;
 }): Record<string, unknown> {
   const { envelope, delegated, consultation, targetRole } = input, ex = targetRole.exit;
-  const exitGatesBypassed = Boolean(ex.requiredArtifacts?.length || ex.requiredChecks?.length || ex.expectedCoverage?.length || ex.evidenceContracts?.length);
+  const exitGatesBypassed = hasHardExitContract(ex);
   const workflowGatesBypassed = Boolean(targetRole.workflow) || exitGatesBypassed;
   const advisoryNotice = workflowGatesBypassed
     ? `Advisory consultation only: single-turn delegateNow to "${targetRole.id}" bypassed its multi-phase workflow and deterministic gates. Do NOT treat this as formal workflow delivery; re-call enhance_handoff(toTarget="${targetRole.id}", delegateNow=true, delegationMode="work_package", ...) or enhance_flow_start(roles=["${targetRole.id}"]) for gated delivery.`
@@ -143,9 +148,12 @@ function buildWarmStateSnapshot(stepCtx: RoleStepContext): WarmSessionSyncState 
   }
   const externalSourceKeys = new Set<string>();
   const upstreams = stepCtx.upstreamHandoffs?.length ? stepCtx.upstreamHandoffs : (stepCtx.upstreamHandoff ? [stepCtx.upstreamHandoff] : []);
-  for (const h of upstreams) for (const s of h.externalSources ?? []) externalSourceKeys.add(`${s.url}|${s.toolCallId ?? ""}`);
+  for (const h of upstreams) for (const s of h.externalSources ?? []) externalSourceKeys.add(formatExternalSource(s));
   return {
     mandateRev: m.rev, goal: m.goal, constraintsKey: JSON.stringify(m.constraints), acceptanceKey: JSON.stringify(m.acceptance),
+    contractsKey: JSON.stringify({
+      checkAssertions: stepCtx.role.exit.checkAssertions, expectedCoverage: stepCtx.role.exit.expectedCoverage, evidenceContracts: stepCtx.role.exit.evidenceContracts,
+    }),
     stageDraftKey: draft, protectedKey: JSON.stringify(stepCtx.role.permissions.protected ?? []), epistemicSigs, externalSourceKeys,
   };
 }
@@ -169,6 +177,7 @@ export function syncWarmConditioningDelta(handle: WarmSessionHandle, stepCtx: Ro
     if (m.stageDraft.acceptance.length) lines.push(`Stage Acceptance Draft: ${m.stageDraft.acceptance.join("; ")}`);
     if (m.stageDraft.constraints?.length) lines.push(`Stage Constraints Draft: ${m.stageDraft.constraints.join("; ")}`);
   }
+  if (prev.contractsKey !== next.contractsKey) lines.push(`Current stage verification contracts: ${sanitizeConditioningText(next.contractsKey ?? "{}")}`);
   if (prev.protectedKey !== next.protectedKey && stepCtx.role.permissions.protected?.length) {
     lines.push(`Protected paths: ${stepCtx.role.permissions.protected.join(", ")}`);
   }
@@ -180,9 +189,9 @@ export function syncWarmConditioningDelta(handle: WarmSessionHandle, stepCtx: Ro
     }
   }
   const upstreams = stepCtx.upstreamHandoffs?.length ? stepCtx.upstreamHandoffs : (stepCtx.upstreamHandoff ? [stepCtx.upstreamHandoff] : []);
-  const newSources = upstreams.flatMap((h) => h.externalSources ?? []).filter((s) => !prev.externalSourceKeys.has(`${s.url}|${s.toolCallId ?? ""}`));
+  const newSources = upstreams.flatMap((h) => h.externalSources ?? []).filter((s) => !prev.externalSourceKeys.has(formatExternalSource(s)));
   if (newSources.length > 0) {
-    lines.push("New upstream external sources:", ...newSources.map((s) => `- [${s.kind}] ${s.url}${s.toolCallId ? ` (call=${s.toolCallId})` : ""}`));
+    lines.push("New upstream external sources:", ...newSources.map(s => `- ${sanitizeConditioningText(formatExternalSource(s))}`));
   }
   return lines.length > 0 ? ["[Conditioning Sync · Authoritative Delta]", ...lines].join("\n") : null;
 }
@@ -303,7 +312,7 @@ export class FlowSessionPool implements RoleSessionPoolLike {
   async switchModelInPlace(flowId: string, nodeId: string, nextModelSpec: string): Promise<{ switched: boolean; modelLabel?: string; reason?: string }> {
     const handle = this.getWarm(flowId, nodeId);
     if (!handle) return { switched: false, reason: `No warm session found for node "${nodeId}".` };
-    const resolved = Boolean(this.hostCtx?.modelRegistry || this.pi?.modelRegistry) ? resolveModelSpec(nextModelSpec, this.hostCtx, this.pi) : nextModelSpec;
+    const resolved = Boolean(this.hostCtx?.modelRegistry || this.pi?.modelRegistry) ? resolveModelSpec(nextModelSpec, this.hostCtx, modelSettingsReader(this.pi, this.hostCtx)) : nextModelSpec;
     if (!resolved) return { switched: false, reason: `Could not resolve fallback model "${nextModelSpec}".` };
     try { await handle.session.abort?.(); } catch {}
     if (typeof handle.session?.setModel !== "function") return { switched: false, reason: "Child session does not support in-place setModel()." };
@@ -385,18 +394,6 @@ export function extractSessionHostError(session: any): string | null {
   return null;
 }
 
-export function turnFailedOrAborted(event: any): boolean {
-  if (event?.stopReason === "error" || event?.stopReason === "aborted" || Boolean(event?.error)) return true;
-  const msgs = Array.isArray(event?.messages) ? event.messages : [];
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    if (m?.role === "assistant" || m?.stopReason) {
-      return m.stopReason === "error" || m.stopReason === "aborted" || Boolean(m.errorMessage);
-    }
-  }
-  return false;
-}
-
 export function isolateModelRegistry<T>(registry: T): T {
   if (!registry || typeof registry !== "object") return registry;
   return new Proxy(registry as object, {
@@ -446,53 +443,6 @@ export function countActiveAsyncJobs(session: any, hostCtx?: any): number {
 }
 
 export { extractSessionUsage } from "./session-usage.ts";
-
-export interface ForegroundTurnInspection {
-  failedOrAborted: boolean;
-  emptyThinkingOnly: boolean;
-  truncatedLength: boolean;
-  hasVisibleText: boolean;
-  hasFlowMutation: boolean;
-  notice?: string;
-}
-
-export function inspectForegroundTurnEnd(event: any): ForegroundTurnInspection {
-  const turnMsgs = sliceMessagesAfterLastUser(event?.messages ?? []);
-  const failedOrAborted = turnFailedOrAborted({ ...event, messages: turnMsgs });
-  const lastEntryMsg = turnMsgs.at(-1);
-  const mutatesFlow = (name: unknown) => name === "enhance_flow_control" || name === "enhance_flow_steer";
-  let hasFlowMutation = false;
-  const hostAutoContinuing = lastEntryMsg?.role === "developer" || event?.willContinue === true;
-
-  let lastAsst: any = null;
-  let lastSyntheticCutIdx = -1;
-  let lastRealToolExecIdx = -1;
-  for (let i = 0; i < turnMsgs.length; i++) {
-    const m = turnMsgs[i];
-    if (m.role === "toolResult" && mutatesFlow(m.toolName ?? m.name)) hasFlowMutation = true;
-    if (m.role === "assistant" && Array.isArray(m.content) && m.content.some((p: any) => isToolBlock(p) && mutatesFlow(p.name ?? p.toolName))) {
-      hasFlowMutation = true;
-    }
-    if (m.role === "toolResult") {
-      if (m.details?.__synthetic === true || m.details?.executed === false) lastSyntheticCutIdx = i;
-      else lastRealToolExecIdx = i;
-    }
-    if (m.role === "assistant" || m.stopReason) lastAsst = m;
-  }
-  const stopReason = String(lastAsst?.stopReason ?? event?.stopReason ?? "");
-  const sawUnrecoveredSyntheticCut = lastSyntheticCutIdx >= 0 && lastSyntheticCutIdx > lastRealToolExecIdx;
-  const truncatedLength = !hostAutoContinuing && (stopReason === "length" || event?.stopReason === "length" || sawUnrecoveredSyntheticCut);
-  const hasVisibleText = Boolean(visibleText(lastAsst));
-  const hasToolCall = Array.isArray(lastAsst?.content) && lastAsst.content.some(isToolBlock);
-  const emptyThinkingOnly = Boolean(!failedOrAborted && !truncatedLength && !hostAutoContinuing && lastAsst
-    && stopReason === "stop" && !hasVisibleText && !hasToolCall);
-  const notice = truncatedLength
-    ? "本轮输出因长度上限被截断（未执行被截断的工具调用），任务尚未推进；请直接继续发消息要求续跑或重试。"
-    : emptyThinkingOnly
-      ? "本轮模型未产生可见正文或有效工具调用（仅思考后结束），原任务尚未推进；请直接发消息继续推进任务。"
-      : undefined;
-  return { failedOrAborted, emptyThinkingOnly, truncatedLength, hasVisibleText, hasFlowMutation, ...(notice ? { notice } : {}) };
-}
 
 export const lastAssistantErroredOrAborted = (session: any): boolean => {
   const last = session?.getLastAssistantMessage?.();

@@ -1,3 +1,5 @@
+import { localConcurrency } from "./swarm-batch.ts";
+import { selectedSources } from "./swarm-selection.ts";
 import { invalidateNodeDeliveries, retainedGroupBase } from "./delivery-invalidation.ts";
 import { isWorkPackageNodeSpec, type FlowCommand, type FlowGraphNodeView, type FlowGraphSnapshot, type FlowMachineState, type FlowNodeRuntime, type FlowNodeSpec, type NodeStatus } from "../core/graph-types.ts";
 import { computeAncestorMap, computeDescendantMap } from "./graph.ts";
@@ -237,10 +239,21 @@ export function dispatchSingleNode(
       ...(depWt ? { worktreePath: depWt } : {}), config: spec.gate!,
     });
   } else if (spec.kind === "merge") {
-    const sourceRefs: Record<string, string> = {};
-    for (const srcId of spec.merge!.sourceNodeIds) { const ref = next.nodes[srcId]?.commitRef; if (ref) sourceRefs[srcId] = ref; }
+    let sourceRefs: Record<string, string>;
+    try { sourceRefs = selectedSources(next, spec); }
+    catch (err) {
+      rt.status = "blocked"; rt.lastError = String(err); rt.activeStageId = null; rt.endedAt = nowIso;
+      syncWorkPackagesOnState(next, nowIso);
+      return;
+    }
+    const sourceNodeIds = spec.workPackageId ? Object.keys(sourceRefs) : [...spec.merge!.sourceNodeIds];
     const base = findUpstreamCommitBase(next, nodeId);
-    commands.push({ type: "RUN_MERGE_NODE", nodeId, stageId, attempt: rt.attempt, sourceNodeIds: [...spec.merge!.sourceNodeIds], sourceRefs, ...(base?.commitSha ? { baseCommitSha: base.commitSha } : {}), config: spec.merge! });
+    const resolvedBase = spec.dependsOn.map(id => next.nodes[id]).reverse()
+      .find(dep => dep?.resolution?.mergeId === nodeId && dep.status === "succeeded")?.commitSha;
+    commands.push({
+      type: "RUN_MERGE_NODE", nodeId, stageId, attempt: rt.attempt, sourceNodeIds, sourceRefs,
+      ...(resolvedBase ? { resolvedBase } : {}), ...(base?.commitSha ? { baseCommitSha: base.commitSha } : {}), config: { ...spec.merge!, sourceNodeIds },
+    });
   }
 }
 
@@ -282,27 +295,28 @@ export function scheduleReadyNodes(next: FlowMachineState, commands: FlowCommand
   }
   const usesSharedSlot = (spec?: FlowNodeSpec): string | null =>
     spec && spec.kind === "role" && spec.sessionGroup && spec.sessionMode !== "fresh" && next.spec.policies.enableSessionReuse ? spec.sessionGroup : null;
-  let runningCount = 0;
+  const concurrency = localConcurrency(next);
   const busySlots = new Set<string>();
   for (const id of next.nodeOrder) {
     const rt = next.nodes[id]!;
     if (rt.status !== "running" || isNodeParked(rt)) continue;
-    runningCount += 1;
+    concurrency.add(getNodeSpec(next, id)!);
     const slot = usesSharedSlot(getNodeSpec(next, id));
     if (slot) busySlots.add(slot);
   }
   const readyIds = next.nodeOrder
     .filter((id) => next.nodes[id]!.status === "ready" && !hasUnsettledParkedWorkPackages(next, next.nodes[id]))
-    .sort((a, b) => (next.nodes[a]!.waveIndex - next.nodes[b]!.waveIndex) || (next.nodeOrder.indexOf(a) - next.nodeOrder.indexOf(b)));
+    .sort((a, b) => Number(Boolean(getNodeSpec(next, b)?.workPackageId)) - Number(Boolean(getNodeSpec(next, a)?.workPackageId))
+      || next.nodes[a]!.waveIndex - next.nodes[b]!.waveIndex);
   for (const id of readyIds) {
-    if (runningCount >= next.spec.policies.maxConcurrency) break;
     const spec = getNodeSpec(next, id);
-    if (spec && !areNodeDependenciesSatisfied(next, spec)) { next.nodes[id]!.status = "pending"; continue; }
+    if (!spec || !concurrency.admits(spec)) continue;
+    if (!areNodeDependenciesSatisfied(next, spec)) { next.nodes[id]!.status = "pending"; continue; }
     const slot = usesSharedSlot(spec);
     if (slot && busySlots.has(slot)) continue;
     dispatchSingleNode(next, id, commands, nowIso, { ...(replyByNode?.has(id) ? { replyText: replyByNode.get(id) } : {}) });
     if (next.nodes[id]!.status === "running") {
-      runningCount += 1;
+      concurrency.add(spec);
       if (slot) busySlots.add(slot);
     }
   }

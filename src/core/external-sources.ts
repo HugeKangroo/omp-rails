@@ -86,6 +86,26 @@ function collectUrlsFromValue(val: unknown, out: Set<string>, depth = 0): void {
   if (typeof val === "object") for (const v of Object.values(val as Record<string, unknown>)) collectUrlsFromValue(v, out, depth + 1);
 }
 
+// Preserve only locators the host actually saw. A heading helps a later reader
+// find the passage but does not upgrade a partial read to full-text evidence.
+function sectionLocator(url: string, text: string, details?: Record<string, unknown>): { section?: string } {
+  const fragment = new URL(url).hash;
+  if (fragment) return { section: fragment };
+  const reported = [details?.section, details?.sectionId, details?.heading].find((s): s is string => typeof s === "string" && !!s.trim());
+  const heading = reported?.trim() ?? /^#{1,6}[ \t]+([^\r\n]+)/m.exec(text)?.[1]?.trim();
+  return heading ? { section: heading } : {};
+}
+
+export function formatExternalSource(s: ExternalSourceRecord): string {
+  const hints = [s.kind, `accessed=${s.accessedAt}`];
+  if (s.section && !s.url.endsWith(s.section)) hints.push(`section=${s.section}`);
+  if (s.bodyChars !== undefined) hints.push(`${s.bodyChars} chars`);
+  if (s.shownLineStart !== undefined) hints.push(`lines=${s.shownLineStart}-${s.shownLineEnd ?? "?"}${s.totalLines ? `/${s.totalLines}` : ""}`);
+  if (s.truncated) hints.push("TRUNCATED");
+  if (s.thinContent) hints.push("THIN_CONTENT");
+  return `${s.url}${s.canonicalUrl ? ` -> ${s.canonicalUrl}` : ""} [${hints.join(", ")}] (call=${s.toolCallId})`;
+}
+
 export function extractExternalSourcesFromTool(input: {
   toolName: string; args: unknown; rawText: string; details?: Record<string, unknown>; toolCallId: string; accessedAt: string;
 }): ExternalSourceRecord[] {
@@ -108,7 +128,14 @@ export function extractExternalSourcesFromTool(input: {
     }
     const writesFile = SHELL_WRITES_FILE_RE.test(cmd), bodyChars = rawText.length;
     if (!writesFile && rawText) rememberDeliveredText(toolCallId, rawText);
-    return [...urls].map((url) => { const canonicalUrl = detectCanonicalUrl(url, rawText, details); return { url, ...(canonicalUrl ? { canonicalUrl } : {}), accessedAt, toolCallId, toolName, kind: "http_fetch" as const, ...(!writesFile ? { bodyChars, ...(bodyChars < THIN_HTTP_FETCH_CHARS ? { thinContent: true } : {}) } : {}) }; });
+    return [...urls].map(url => {
+      const canonicalUrl = detectCanonicalUrl(url, rawText, details);
+      return {
+        url, ...(canonicalUrl ? { canonicalUrl } : {}), accessedAt, toolCallId, toolName, kind: "http_fetch" as const,
+        ...sectionLocator(url, urls.size === 1 && !writesFile ? rawText : "", details),
+        ...(!writesFile ? { bodyChars, ...extractTruncationMeta(rawText, details), ...(bodyChars < THIN_HTTP_FETCH_CHARS ? { thinContent: true } : {}) } : {}),
+      };
+    });
   }
   const directUrls = new Set<string>();
   for (const k of READ_URL_KEYS) if (typeof rec[k] === "string") { const n = normalizeExternalUrl(rec[k]!); if (n) directUrls.add(n.full); }
@@ -120,6 +147,7 @@ export function extractExternalSourcesFromTool(input: {
     const canonicalUrl = detectCanonicalUrl(url, rawText, details);
     return {
       url, ...(canonicalUrl ? { canonicalUrl } : {}), accessedAt, toolCallId, toolName, kind: "page_read" as const,
+      ...sectionLocator(url, directUrls.size === 1 ? rawText : "", details),
       bodyChars, ...(bodyChars < THIN_PAGE_READ_CHARS ? { thinContent: true } : {}),
       ...(trunc.truncated ? { truncated: true } : {}), ...(trunc.shownLineStart !== undefined ? { shownLineStart: trunc.shownLineStart } : {}),
       ...(trunc.shownLineEnd !== undefined ? { shownLineEnd: trunc.shownLineEnd } : {}), ...(trunc.totalLines !== undefined ? { totalLines: trunc.totalLines } : {}),
@@ -134,10 +162,9 @@ export function collectObservedExternalSources(calls: readonly ObservedToolCall[
     for (const src of c.externalSources) {
       if (src.url.startsWith("https://search.invalid/")) continue;
       const norm = normalizeExternalUrl(src.url); if (!norm) continue;
-      const key = `${norm.base}\0${src.kind === "search" ? "search" : "fetched"}`, prev = byKey.get(key);
-      if (!prev || (prev.thinContent && !src.thinContent) || (prev.truncated && !src.truncated) || (!src.truncated && (src.bodyChars ?? 0) > (prev.bodyChars ?? 0)) || (!prev.canonicalUrl && src.canonicalUrl)) {
-        byKey.set(key, { ...src, url: norm.full, ...(!src.canonicalUrl && prev?.canonicalUrl ? { canonicalUrl: prev.canonicalUrl } : {}) });
-      }
+      // Two visits to one page can have different fragments, ranges, times or redirects.
+      const key = JSON.stringify([norm.full, src.kind, src.toolCallId, src.section, src.shownLineStart, src.shownLineEnd]);
+      byKey.set(key, { ...src, url: norm.full });
     }
   }
   const fetchedBases = new Set([...byKey.values()].filter((s) => s.kind !== "search").flatMap((s) => [normalizeExternalUrl(s.url)?.base, s.canonicalUrl ? normalizeExternalUrl(s.canonicalUrl)?.base : undefined].filter((v): v is string => Boolean(v))));
@@ -216,7 +243,8 @@ export function verifyExternalEvidenceRef(input: {
     const u = normalizeExternalUrl(s.url), c = s.canonicalUrl ? normalizeExternalUrl(s.canonicalUrl) : null;
     return Boolean((u && (u.full === parsed.url || u.base === parsed.base)) || (c && (c.full === parsed.url || c.base === parsed.base)));
   };
-  const fetched = input.sources.find((s) => s.kind !== "search" && !s.thinContent && !s.truncated && matchesSource(s))
+  const fetched = input.sources.find(s => s.kind !== "search" && (s.url === parsed.url || s.canonicalUrl === parsed.url) && !s.truncated && !s.thinContent)
+    ?? input.sources.find((s) => s.kind !== "search" && !s.thinContent && !s.truncated && matchesSource(s))
     ?? input.sources.find((s) => s.kind !== "search" && !s.thinContent && matchesSource(s))
     ?? input.sources.find((s) => s.kind !== "search" && matchesSource(s));
   if (fetched) return evaluateFetched(fetched);

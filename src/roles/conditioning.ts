@@ -1,4 +1,5 @@
-import { canRoleDelegateTo, canRoleDispatch, isHostToolPermitted, isInternalRole, isRoleReadOnly } from "../core/policy.ts";
+import { formatExternalSource } from "../core/external-sources.ts";
+import { canRoleDelegateTo, canRoleDispatch, isCompanionTool, isHostToolPermitted, isInternalRole, isRoleReadOnly } from "../core/policy.ts";
 import { isVisionSpecialistRole } from "../core/settings.ts";
 import type { EpistemicItem, FlowUserSteer, HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
 
@@ -70,14 +71,34 @@ function partitionRolesByPacks(candidates: readonly RoleSpec[], enabledPacks: re
 
 export function renderConditioningBlock(input: RenderConditioningBlockInput): string {
   const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, upstreamHandoffs, visionCapable, availableTools, userSteers = [], availableRoles = [], enabledPacks = [], trustedPeerRoles = [], activeWorkloads = [], downstreamObligations = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS, workPackageScope } = input;
-  const permissions = role.permissions, visionHint = formatRuntimeVisionHint(visionCapable, role);
+  const permissions = role.permissions;
+  const canUse = (name: string) => !availableTools || availableTools.includes(name);
+  // Preserve role-authored constraints, but never present an unavailable
+  // companion in an example as a callable instruction. Do not rewrite evidence.
+  const roleText = (text: string) => sanitizeConditioningText(text).replace(/[a-zA-Z_][a-zA-Z_0-9]*/g,
+    name => isCompanionTool(name) && !canUse(name) ? "[operation unavailable this turn]" : name);
+  const visionHint = visionCapable === false && !isVisionSpecialistRole(role) && !canUse("enhance_handoff")
+    ? "RuntimeVision: text-only. Report missing visual evidence rather than inferring image contents."
+    : visionCapable === true && !canUse("read")
+      ? "RuntimeVision: native-multimodal. Only describe images actually supplied to the model."
+      : formatRuntimeVisionHint(visionCapable, role);
+  const permissionHint = [
+    ...(!availableTools && permissions.capabilities ? ["capabilities=" + permissions.capabilities.join(", ")] : []),
+    "tools=" + (availableTools?.join(", ") || (availableTools ? "(none)"
+      : permissions.tools?.join(", ") || (permissions.tools ? "(none)" : permissions.capabilities ? "(by-capability)" : "(unrestricted)"))),
+    ...(permissions.denyTools?.length ? ["deny=" + permissions.denyTools.join(", ")] : []),
+    "writable=" + (permissions.writable?.join(", ") || (permissions.writable ? "(none)" : "(unrestricted)")),
+    "protected=" + (permissions.protected?.join(", ") || "(none)"),
+    ...(permissions.dispatch && canUse("enhance_flow_start") ? ["dispatch=true"] : []),
+    ...(permissions.mcp && (!availableTools || availableTools.some(t => t.startsWith("mcp_"))) ? ["mcp=true"] : []),
+  ].join("; ");
   const externalLookupHint = formatExternalLookupHint(role, availableTools);
   const lines = [
     "<omp-enhance-conditioning>", `## Active Role: ${role.id}`, `Name: ${sanitizeConditioningText(role.name)}`, `Source: ${role.source}`,
     ...(role.model || role.thinking ? [`ModelPref: model=${role.model ?? "inherit"}; thinking=${role.thinking ?? "inherit"}`] : []),
-    ...(visionHint ? [visionHint] : []), externalLookupHint, "Stance:", sanitizeConditioningText(role.stance.trim()),
-    "Method:", ...role.method.map((step, index) => `${index + 1}. ${sanitizeConditioningText(step)}`),
-    `Permissions: ${permissions.capabilities ? `capabilities=${permissions.capabilities.join(", ") || "(none)"}; ` : ""}tools=${permissions.tools?.join(", ") || (permissions.tools ? "(none)" : (permissions.capabilities ? "(by-capability)" : "(unrestricted)"))}${permissions.denyTools?.length ? `; deny=${permissions.denyTools.join(", ")}` : ""}; writable=${permissions.writable?.join(", ") || (permissions.writable ? "(none)" : "(unrestricted)")}; protected=${permissions.protected?.join(", ") || "(none)"}${permissions.dispatch ? "; dispatch=true" : ""}${permissions.mcp ? "; mcp=true" : ""}`,
+    ...(visionHint ? [visionHint] : []), externalLookupHint, "Stance:", roleText(role.stance.trim()),
+    "Method:", ...role.method.map((step, index) => `${index + 1}. ${roleText(step)}`),
+    `Permissions: ${permissionHint}`,
     `Exit: require_tool_evidence=${role.exit.requireToolEvidence}`,
     "Research rule: Verify locally when workspace primary sources suffice. When external specs/APIs affect a decision and local evidence is missing or conflicting, read authoritative primary sources directly (search snippets, HTTP 200, or <1KB/TOC pages are NOT full-text proof).",
     ...(!canRoleDispatch(role) ? [
@@ -89,9 +110,12 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       ].join(" "),
       "VerificationScope rule: Put ONLY unsatisfied required checks or missing prerequisites in verificationScope.unchecked / environmentGaps; put FYI notes in openRisks. Prompt/spec text is NEVER proof.",
     ] : []),
-    ...(!canRoleDispatch(role) && !workPackageScope && !isVisionSpecialistRole(role) && mandate && mandate.acceptance.length === 0 && !(mandate.stageDraft?.baseRev === mandate.rev && mandate.stageDraft.acceptance.length > 0) ? ['Acceptance-Draft rule: Mandate acceptance is empty; before editing, call enhance_mandate(action="set", acceptance=[...], constraints=[...]) once to persist measurable stage-draft criteria without changing goal.'] : []),
+    ...(canUse("enhance_mandate") && !canRoleDispatch(role) && !workPackageScope && !isVisionSpecialistRole(role) && mandate && mandate.acceptance.length === 0 && !(mandate.stageDraft?.baseRev === mandate.rev && mandate.stageDraft.acceptance.length > 0) ? ['Acceptance-Draft rule: Mandate acceptance is empty; before editing, call enhance_mandate(action="set", acceptance=[...], constraints=[...]) once to persist measurable stage-draft criteria without changing goal.'] : []),
     ...(role.exit.requiredChecks?.length ? bullets("Required checks (must run and pass before verdict=ready):", role.exit.requiredChecks) : []),
-    ...bullets("Exit criteria:", role.exit.criteria),
+    ...(role.exit.checkAssertions?.length ? bullets("Host-measured assertions:", role.exit.checkAssertions.map(a => JSON.stringify(a))) : []),
+    ...(role.exit.expectedCoverage?.length ? bullets("Required coverage:", role.exit.expectedCoverage.map(c => JSON.stringify(c))) : []),
+    ...(role.exit.evidenceContracts?.length ? bullets("Evidence contracts:", role.exit.evidenceContracts.map(c => JSON.stringify(c))) : []),
+    ...bullets("Exit criteria:", role.exit.criteria.map(roleText)),
   ];
 
   if (canRoleDispatch(role)) {
@@ -120,8 +144,13 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       "- planner or planner → reviewer: research blueprints, route comparisons & cross-project audits",
       "- vision: objective pixel/coordinate evidence from renders, keyframes, plots & layouts",
       "- DAG presets (fan_out_join / contract_parallel_verify / experiment_loop / interrogate / nodes): use for independent multi-module work or adversarial/scorer loops",
-      "- Tools: enhance_flow_start (dispatch), enhance_flow_status (inspect/list), enhance_flow_steer (supplement/revise in-flight), enhance_flow_control (pause/resume/cancel/patch)",
-      "- Pending follow-ups: match open pending_verification items via enhance_flow_start(verifyFromFlowId=...) without asking for internal IDs",
+      ...Object.entries({
+        enhance_flow_start: "dispatch", enhance_flow_status: "inspect/list",
+        enhance_flow_steer: "supplement/revise in-flight", enhance_flow_control: "pause/resume/cancel/patch",
+      }).filter(([name]) => canUse(name)).map(([name, purpose]) => `- ${name} (${purpose})`),
+      ...(canUse("enhance_flow_start") ? [
+        "- Pending follow-ups: match open pending_verification items via enhance_flow_start(verifyFromFlowId=...) without asking for internal IDs",
+      ] : []),
       ...(trustedPeerRoles.length > 0
         ? [
             "",
@@ -138,9 +167,11 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
         : []),
       "",
       "## Coordinator Safety Gate & Human-Language Surface",
-      "Host Advisor Note: Confirm ambiguous plans with the user before enhance_flow_start; execute unambiguous direct requests immediately when flowRoutingMode allows.",
-      "- Skip redundant enhance_mandate calls before enhance_flow_start(goal=...) — it binds the mandate automatically.",
-      '- Speak in natural names/arrows (e.g. `worker → verifier`), and NEVER expose JSON brackets (`["worker", "verifier"]`), tool names (`enhance_flow_*`, `enhance_mandate`, `enhance_job`), or internal IDs (`flow-...`, `mandateId`) unless asked.',
+      ...(canUse("enhance_flow_start") ? [
+        "Host Advisor Note: Confirm ambiguous plans with the user before enhance_flow_start; execute unambiguous direct requests immediately when flowRoutingMode allows.",
+        "- The dispatch request binds its goal automatically. Skip redundant mandate updates.",
+      ] : ["Dispatch is unavailable this turn. Explain the limitation before proposing further work."]),
+      '- Speak in natural names/arrows (e.g. `worker → verifier`), and NEVER expose JSON brackets (`["worker", "verifier"]`), tool names, or internal IDs (`flow-...`, `mandateId`) unless asked.',
       "",
       ...bullets("## Multi-Project Active Workloads", activeWorkloads),
     );
@@ -149,7 +180,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       .filter((c) => !isInternalRole(c) && !canRoleDispatch(c) && c.id !== role.id && canRoleDelegateTo(role, c).allowed)
       .sort((a, b) => a.id.localeCompare(b.id));
     const { active: consultable, packHint: childPackHint } = partitionRolesByPacks(consultableAll, enabledPacks);
-    if (consultable.length > 0 || childPackHint.length > 0) {
+    if (canUse("enhance_handoff") && (consultable.length > 0 || childPackHint.length > 0)) {
       lines.push(
         "",
         "## Consultable Specialists (via enhance_handoff delegateNow=true)",
@@ -202,8 +233,12 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
   }
 
   lines.push("", "## Epistemic Board");
-  const activeItems = epistemicItems.filter((item) => item.status !== "falsified" && item.status !== "deferred");
-  const falsifiedItems = epistemicItems.filter((item) => item.status === "falsified");
+  const current = epistemicItems.filter(item => !mandate || (
+    item.mandateId === mandate.id && (item.mandateRev === undefined || item.mandateRev === mandate.rev)
+  ));
+  // Under the display cap keep unresolved plans ahead of already verified facts.
+  const activeItems = [...current.filter(item => item.status === "verified"), ...current.filter(item => item.status === "open")];
+  const falsifiedItems = current.filter(item => item.status === "falsified");
   if (activeItems.length === 0 && falsifiedItems.length === 0) {
     lines.push("- (none)");
   } else {
@@ -237,7 +272,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       ...bullets(`${prefix}artifacts:`, ho.artifacts.map((a) => `${a.path} [${a.role}] sha256=${a.sha256}`)),
       ...(ho.deletedFiles?.length ? bullets(`${prefix}deletedFiles:`, ho.deletedFiles) : []),
       ...bullets(`${prefix}upstreamClaimedFacts (evidenceRef existence checked; claim content is self-reported — inspect source before trusting completeness):`, ho.verifiedFacts.map((f) => `${f.basis === "executor_inference" ? "[executor_inference] " : ""}${f.claim} (evidence: ${f.evidenceRef}${f.impact ? `; impact: ${f.impact}` : ""})`)),
-      ...(ho.externalSources?.length ? bullets(`${prefix}externalSources (host-observed; re-open URL to audit primary text):`, ho.externalSources.map((s) => `${s.url}${s.canonicalUrl ? ` -> ${s.canonicalUrl}` : ""} [${s.kind}, accessed=${s.accessedAt}${s.bodyChars !== undefined ? `, ${s.bodyChars} chars` : ""}${s.shownLineStart !== undefined && s.shownLineEnd !== undefined ? `, lines=${s.shownLineStart}-${s.shownLineEnd}${s.totalLines ? `/${s.totalLines}` : ""}` : ""}${s.truncated ? ", TRUNCATED" : ""}${s.thinContent ? ", THIN_CONTENT" : ""}] (call=${s.toolCallId})`)) : []),
+      ...(ho.externalSources?.length ? bullets(`${prefix}externalSources (host-observed; re-open URL to audit primary text):`, ho.externalSources.map(formatExternalSource)) : []),
       ...bullets(`${prefix}openRisks:`, ho.openRisks),
       ...(ho.verificationScope ? [
         ...bullets(`${prefix}verificationScope.checked:`, ho.verificationScope.checked),
@@ -254,6 +289,10 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
   const relevantSteers = userSteers.filter((s) => !s.targetRole || s.targetRole === role.id);
   if (relevantSteers.length > 0) {
     lines.push("", "## User Interjections", ...relevantSteers.map((s) => `- ${s.targetRole ? `[@${s.targetRole}] ` : ""}${sanitizeConditioningText(s.text)}`));
+  }
+  if (availableTools) {
+    lines.push("", "## Live tool availability", `Only these tools are enabled this turn: ${availableTools.join(", ") || "(none)"}.`,
+      "Role instructions and examples are conditional on this list. Report missing tools instead of promising or claiming their use.");
   }
   lines.push("</omp-enhance-conditioning>");
   return lines.join("\n");

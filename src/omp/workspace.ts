@@ -1,4 +1,6 @@
 import path from "node:path";
+import { checkFlowCapacity, reviewPolicyDefaults } from "./flow-runtime-policy.ts";
+import { hostTrust, modelSettingsReader } from "./host-adapter.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { canRoleDispatch, isCompanionTool, isInternalRole, resolveRoleActiveTools } from "../core/policy.ts";
 import { extractModelSpecThinking, loadEnhanceSettingsWithSources, resolveDefaultGlobalRolesDir, resolveDefaultRoleId, resolveEffectiveRoleModelSpec, resolveModelSpec, type EnhanceSettingsWithSources } from "../core/settings.ts";
@@ -50,20 +52,14 @@ export interface BackgroundFlowSettlement {
   targetWs: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; flowId: string; mandate: Mandate; roleChain: string[]; result?: FlowRunResult; error?: unknown;
 }
 export interface WorkspaceHubHooks {
+  flowSummaries?: () => readonly { status: string; flowId?: string | null }[];
   syncGlobalUi?: (ctx: any, ws: ManagedWorkspace) => void; getActiveTargets?: () => readonly FlowMonitorTarget[];
   onBackgroundFlowSettled?: (settlement: BackgroundFlowSettlement) => void; evaluateTrust?: (targetCwd: string, ctx?: any) => TrustEvaluation;
 }
 
 export const sessionKey = (ctx: any): string => ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionManager?.getSessionFile?.() ?? "__default__";
-export const isProjectTrusted = (ctx: any, targetCwd?: string): boolean => {
-  if (typeof ctx?.isProjectTrusted === "function") {
-    return targetCwd && ctx.isProjectTrusted.length >= 1
-      ? Boolean(ctx.isProjectTrusted(path.resolve(targetCwd)))
-      : Boolean(ctx.isProjectTrusted());
-  }
-  if (targetCwd && ctx?.cwd && !sameProjectPath(targetCwd, ctx.cwd)) return false;
-  return Boolean(ctx?.cwd || targetCwd === undefined);
-};
+export const isProjectTrusted = (ctx: any, targetCwd?: string): boolean =>
+  hostTrust(ctx, path.resolve(targetCwd ?? ctx?.cwd ?? "."), !targetCwd || Boolean(ctx?.cwd && sameProjectPath(targetCwd, ctx.cwd)));
 const combineAbortSignals = (a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined => a && b ? AbortSignal.any([a, b]) : (a ?? b);
 export { isHostSubagentSession };
 export const defaultRoleId = (roles: Map<string, RoleSpec>, settings: EnhanceSettings, ctx?: any, onWarning?: (w: string) => void): string | null =>
@@ -111,9 +107,12 @@ export class SessionBaselineManager {
   private baseModel: unknown = undefined; private baseThinking: string | undefined = undefined; private baseActiveTools: string[] | undefined = undefined;
   private modelOverridden = false; private overriddenModel: unknown = undefined;
   private thinkingOverridden = false; private overriddenThinking: string | undefined = undefined;
-  private toolsOverridden = false; private activeToolsReliable = false;
+  private toolsOverridden = false;
+  private appliedTools: string[] = [];
+  private manuallyDisabled = new Set<string>();
 
   reconcileManualChanges(pi: any, ctx: any): void {
+    this.reconcileTools(pi);
     const curModel = ctx?.model;
     if (curModel !== undefined) {
       if (!this.modelOverridden || !sameModel(curModel, this.overriddenModel)) {
@@ -128,47 +127,57 @@ export class SessionBaselineManager {
     }
   }
 
+  private reconcileTools(pi: any): void {
+    if (!this.toolsOverridden) return;
+    const live = this.getLiveActiveToolsIfReliable(pi);
+    if (!live) return;
+    const removed = this.appliedTools.filter(t => !live.includes(t));
+    const added = live.filter(t => !this.appliedTools.includes(t));
+    for (const t of removed) this.manuallyDisabled.add(t);
+    for (const t of added) this.manuallyDisabled.delete(t);
+    if (this.baseActiveTools) {
+      this.baseActiveTools = [...new Set([...this.baseActiveTools, ...added])]
+        .filter(t => !isCompanionTool(t) && !removed.includes(t));
+    }
+    this.appliedTools = live;
+  }
+
   async applyToolOverrides(role: RoleSpec | null, pi: any): Promise<void> {
+    if (typeof pi?.setActiveTools !== "function") return;
+    this.reconcileTools(pi);
+    const current = this.getLiveActiveToolsIfReliable(pi);
     if (!role) {
-      if (this.toolsOverridden) {
-        if (this.baseActiveTools !== undefined) await pi.setActiveTools?.([...this.baseActiveTools]);
-        this.toolsOverridden = false;
-        return;
-      }
-      const curActive = typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : null;
-      if (Array.isArray(curActive) && curActive.some((n) => isCompanionTool(n))) {
-        await pi.setActiveTools?.(curActive.filter((n) => !isCompanionTool(n)));
-      }
+      if (this.toolsOverridden && this.baseActiveTools) await pi.setActiveTools([...this.baseActiveTools]);
+      else if (current?.some(isCompanionTool)) await pi.setActiveTools(current.filter(n => !isCompanionTool(n)));
+      this.toolsOverridden = false;
+      this.appliedTools = [];
+      this.manuallyDisabled.clear();
       return;
     }
-    if (!this.toolsOverridden) {
-      const initialActive: string[] | undefined = typeof pi?.getActiveTools === "function"
-        ? pi.getActiveTools() : pi?.getAllTools?.().map((t: any) => t.name);
-      this.baseActiveTools = Array.isArray(initialActive) ? initialActive.filter((n) => !isCompanionTool(n)) : undefined;
-      this.toolsOverridden = true;
-    }
-    const allTools = pi?.getAllTools?.() ?? [];
-    const desired = resolveRoleActiveTools(role, allTools, "foreground");
-    await pi.setActiveTools?.(desired);
-    if (typeof pi?.getActiveTools === "function") {
-      const after = pi.getActiveTools();
-      this.activeToolsReliable = Array.isArray(after) && after.length > 0 && desired.every((t) => after.includes(t));
-    }
+    const allTools = pi.getAllTools?.() ?? current;
+    if (!allTools) return;
+    const base = current ?? allTools.map((t: { name: string }) => t.name);
+    const desired = resolveRoleActiveTools(role, allTools, "foreground").filter(t => !this.manuallyDisabled.has(t));
+    await pi.setActiveTools(desired);
+    if (!this.toolsOverridden) this.baseActiveTools = base.filter((n: string) => !isCompanionTool(n));
+    this.toolsOverridden = true;
+    this.appliedTools = this.getLiveActiveToolsIfReliable(pi) ?? desired;
   }
 
   getLiveActiveToolsIfReliable(pi: any): string[] | null {
-    if (!this.activeToolsReliable || typeof pi?.getActiveTools !== "function") return null;
-    const live = pi.getActiveTools();
+    // A strict subset (even []) is authoritative when the user disables tools.
+    const live = pi?.getActiveTools?.();
     return Array.isArray(live) ? live.filter((t: unknown): t is string => typeof t === "string") : null;
   }
 
   async applyRoleOverrides(_sessionId: string, role: RoleSpec | null, pi: any, ctx: any, settings?: EnhanceSettings): Promise<void> {
     this.reconcileManualChanges(pi, ctx);
+    const reader = modelSettingsReader(pi, ctx);
     const effModelSpec = role ? resolveEffectiveRoleModelSpec(role, settings) : undefined;
     let resolvedModel: unknown = undefined;
     if (effModelSpec && effModelSpec !== "inherit") {
       if (!this.modelOverridden) this.baseModel = ctx?.model ?? this.baseModel;
-      resolvedModel = resolveModelSpec(effModelSpec, ctx, pi);
+      resolvedModel = resolveModelSpec(effModelSpec, ctx, reader);
       if (resolvedModel && typeof pi?.setModel === "function") {
         await pi.setModel(resolvedModel); this.modelOverridden = true; this.overriddenModel = resolvedModel;
       }
@@ -178,7 +187,7 @@ export class SessionBaselineManager {
     }
     const effectiveThinking = role?.thinking && role.thinking !== "inherit"
       ? role.thinking
-      : (effModelSpec && effModelSpec !== "inherit" ? extractModelSpecThinking(effModelSpec, pi, ctx, resolvedModel) : undefined);
+      : (effModelSpec && effModelSpec !== "inherit" ? extractModelSpecThinking(effModelSpec, reader, ctx, resolvedModel) : undefined);
     if (effectiveThinking) {
       if (!this.thinkingOverridden) this.baseThinking = pi?.getThinkingLevel?.() ?? this.baseThinking;
       if (typeof pi?.setThinkingLevel === "function") {
@@ -193,13 +202,15 @@ export class SessionBaselineManager {
   clear(): void {
     this.baseModel = undefined; this.baseThinking = undefined; this.baseActiveTools = undefined;
     this.modelOverridden = false; this.overriddenModel = undefined;
-    this.thinkingOverridden = false; this.overriddenThinking = undefined; this.toolsOverridden = false; this.activeToolsReliable = false;
+    this.thinkingOverridden = false; this.overriddenThinking = undefined; this.toolsOverridden = false;
+    this.appliedTools = []; this.manuallyDisabled.clear();
   }
 }
 
 export { emitWorkspaceMessage as emitMessage };
 
 export interface ManagedWorkspace extends WorkspaceRuntime {
+  roleDiagnostics?: ReturnType<typeof discoverRolesWithDiagnostics>["diagnostics"];
   rolesBySession: Map<string, string | null>; baselines: SessionBaselineManager;
   lastSessionId?: string; lastBranchOverrideSig?: string; lastAppliedRoleSig?: string;
   syncSessionLifecycle(ctx: any): Promise<void>;
@@ -222,7 +233,7 @@ export function createManagedWorkspace(
     seenWarnings.add(warning);
     try { ctxForWarn?.ui?.notify?.(warning, "warning"); } catch {}
   };
-  const { roles } = discoverRolesWithDiagnostics({ cwd, globalRolesDir: resolveGlobalDir(), builtinRolesDir: options.builtinRolesDir, isProjectTrusted: initTrusted });
+  const { roles, diagnostics: roleDiagnostics } = discoverRolesWithDiagnostics({ cwd, globalRolesDir: resolveGlobalDir(), builtinRolesDir: options.builtinRolesDir, isProjectTrusted: initTrusted });
   const loadedSettings = loadEnhanceSettingsWithSources({ cwd, pluginLockPath: options.pluginLockPath, isProjectTrusted: initTrusted, onWarning: warnOnce() });
   const settings = loadedSettings.settings;
   const store = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
@@ -267,8 +278,9 @@ export function createManagedWorkspace(
       try {
         const effRoles = new Map(ws.roles);
         for (const r of execInput.roles) effRoles.set(r.id, r);
+        const defaults = reviewPolicyDefaults(ws.settings);
         const compiledFallback = execInput.graphSpec ?? compileLinearChain(execInput.roles, execInput.mandate.goal, {
-          maxRepairRounds: execInput.maxRepairRounds,
+          maxRepairRounds: execInput.maxRepairRounds, ...defaults,
           ...(ws.settings.flowMaxCostUsd ? { maxCostUsd: ws.settings.flowMaxCostUsd } : {}),
           ...(ws.settings.flowMaxWallClockSec ? { maxWallClockSec: ws.settings.flowMaxWallClockSec } : {}),
         });
@@ -279,7 +291,13 @@ export function createManagedWorkspace(
         let persistedState = migratedPersisted?.status === "running"
           ? markMachineStateInterrupted(migratedPersisted, new Date().toISOString())
           : migratedPersisted;
-        const effSpec = persistedState?.spec ?? compiledFallback;
+        let effSpec = persistedState?.spec ?? compiledFallback;
+        // Both the restored machine and graph-only legacy checkpoints must see
+        // the same defaults. Frozen values (including off / 0) take precedence.
+        if (isResume) {
+          effSpec = { ...effSpec, policies: { ...defaults, ...effSpec.policies } };
+          if (persistedState) persistedState = { ...persistedState, spec: effSpec };
+        }
         const val = execInput.graphValidation ?? validateFlowGraph({ spec: effSpec, roles: effRoles, isGitRepo: isGitRepo(cwd) });
         if (!persistedState && execInput.startIndex !== undefined) {
           const nowIso = new Date().toISOString();
@@ -329,10 +347,16 @@ export function createManagedWorkspace(
     return taskPromise;
   };
 
+  const requireCapacity = (origin?: ManagedWorkspace) => {
+    if (!hooks?.flowSummaries) return;
+    const denied = checkFlowCapacity((origin ?? ws).settings, ws.settings, hooks.flowSummaries());
+    if (denied) throw denied;
+  };
+
   const ws: ManagedWorkspace = {
     cwd, globalRolesDir: resolveGlobalDir(), builtinRolesDir: options.builtinRolesDir,
     isTrusted: initTrusted, ...(initNotice ? { trustNotice: initNotice } : {}),
-    store, trackers, room, roles, settings, settingSources: loadedSettings.sources, rolesBySession, baselines,
+    store, trackers, room, roles, roleDiagnostics, settings, settingSources: loadedSettings.sources, rolesBySession, baselines,
     getSessionId: (c) => sessionKey(c),
     getSessionRoleId: (c) => {
       if (isHostSubagentSession(c)) return null;
@@ -361,7 +385,11 @@ export function createManagedWorkspace(
         ws.isTrusted = isProjectTrusted(c, cwd); ws.trustNotice = undefined;
       }
       ws.globalRolesDir = resolveGlobalDir();
-      ws.roles = discoverRolesWithDiagnostics({ cwd, globalRolesDir: ws.globalRolesDir, builtinRolesDir: options.builtinRolesDir, isProjectTrusted: ws.isTrusted }).roles;
+      const discovered = discoverRolesWithDiagnostics({
+        cwd, globalRolesDir: ws.globalRolesDir, builtinRolesDir: options.builtinRolesDir, isProjectTrusted: ws.isTrusted,
+      });
+      ws.roles = discovered.roles;
+      ws.roleDiagnostics = discovered.diagnostics;
       ws.reloadSettings(c);
       return ws.roles;
     },
@@ -438,6 +466,7 @@ export function createManagedWorkspace(
       return await activePatchTarget.handler(patch, patchRoles ?? ws.roles);
     },
     startManagedFlow: async ({ ctx: c, originWs, flowId: explicitId, roles: rList, mandate, initialHandoff, maxRepairRounds, background, initiatorText, signal, graphSpec, graphValidation, verifiedSourceFlowId, inheritedVerificationChecks, registerSyncWait }) => {
+      requireCapacity(originWs);
       const roleChain = graphSpec ? graphSpec.nodes.map((n) => n.id) : rList.map((r) => r.id);
       const roleSnapshots: Record<string, RoleSpec> = {};
       for (const r of rList) roleSnapshots[r.id] = structuredClone(r);
@@ -484,6 +513,7 @@ export function createManagedWorkspace(
         return frozenRoles[id] ?? live;
       });
       const wasPendingInputHeld = Boolean(cp?.status === "interrupted" && snapshotFromCheckpoint(cp, cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX));
+      requireCapacity(originWs);
       const plan = room.resumeFlow(c, targetFlowId);
       if (opts?.waitingConsumedTurnKey && !store.isClosed()) { try { store.commitWaitingResumeReply(plan.flowId, { consumedTurnKey: opts.waitingConsumedTurnKey }); } catch {} }
       if (opts?.consumedReplySteerIds?.length && !store.isClosed()) { try { store.markFlowSteersConsumed(plan.flowId, opts.consumedReplySteerIds, "human-resume"); } catch {} }

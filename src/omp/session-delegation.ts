@@ -1,9 +1,11 @@
+import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
 import { resolveDelegatedScope } from "../core/scope.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { canRoleDelegateTo, isRoleReadOnly } from "../core/policy.ts";
+import { modelSettingsReader } from "./host-adapter.ts";
 import { modelSupportsVision, resolveModelSpec } from "../core/settings.ts";
 import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, InspectedArtifactRef, RoleSpec } from "../core/types.ts";
 import { selectBlindCriticRole } from "../flow/blind-critique.ts";
@@ -11,7 +13,7 @@ import { appendDecisionTrailRow } from "../flow/decision-trail.ts";
 import { executeFlowGraph } from "../flow/executor.ts";
 import { compileLinearChain, validateFlowGraph } from "../flow/graph.ts";
 import type { RoleSessionRunner, SubagentBatchTaskSpec, WorkPackageResult } from "../flow/orchestrator.ts";
-import { MAX_LOCAL_SWARM_DEPTH, MAX_LOCAL_SWARM_FANOUT, mintWorkPackageReceiptId } from "../flow/work-packages.ts";
+import { mintWorkPackageReceiptId } from "../flow/work-packages.ts";
 import { type ActiveTurnBindings, captureConsultationSourceArtifacts, formatResolvedModelLabel, type WarmSessionHandle } from "./session-pool.ts";
 import { schemaKit } from "./tools.ts";
 
@@ -156,22 +158,29 @@ export async function executeSpawnSubagentsBatch(input: {
     }>;
     join?: unknown;
     judgeRole?: unknown;
+    requestKey?: unknown;
   };
 }): Promise<{ payload: Record<string, unknown>; isError: boolean }> {
   const { cur, roles, consultationDepth, params } = input;
   const errOut = (error: string) => ({ isError: true, payload: { ok: false, error } });
-  if (consultationDepth >= MAX_LOCAL_SWARM_DEPTH || cur.stepCtx.nodeId?.startsWith("wp-")) {
-    return errOut(`Local swarm depth limit (${MAX_LOCAL_SWARM_DEPTH}) reached: spawned subagents cannot spawn further subagents.`);
+  const { localSwarm } = resolveSoloHarnessSpec(cur.stepCtx.role);
+  if (!localSwarm.enabled) return errOut("This specialist cannot spawn a local swarm.");
+  if (params.requestKey !== undefined && (typeof params.requestKey !== "string" || !params.requestKey.trim())) {
+    return errOut("requestKey must be a non-empty string.");
+  }
+  if (consultationDepth >= localSwarm.maxNestingDepth || cur.stepCtx.nodeId?.startsWith("wp-")) {
+    return errOut(`Local swarm depth limit (${localSwarm.maxNestingDepth}) reached: spawned subagents cannot spawn further subagents.`);
   }
   if (!cur.stepCtx.delegateSubagentBatch || !cur.stepCtx.nodeId) {
     return errOut("Local swarm batch spawning is only available inside an active Flow stage.");
   }
   const rawTasks = Array.isArray(params.tasks) ? params.tasks : [];
-  if (rawTasks.length < 1 || rawTasks.length > MAX_LOCAL_SWARM_FANOUT) {
-    return errOut(`tasks must contain 1..${MAX_LOCAL_SWARM_FANOUT} subagent items (got ${rawTasks.length}).`);
+  if (rawTasks.length < 1 || rawTasks.length > localSwarm.maxFanout) {
+    return errOut(`tasks must contain 1..${localSwarm.maxFanout} subagent items (got ${rawTasks.length}).`);
   }
   const rawJoin = typeof params.join === "string" ? params.join.trim().toLowerCase() : "all";
-  const join: "all" | "any" | "judge" = rawJoin === "any" || rawJoin === "judge" ? rawJoin : "all";
+  const join = localSwarm.joinPolicies.find(policy => policy === rawJoin);
+  if (!join) return errOut("Unsupported local join policy.");
 
   const tasks: SubagentBatchTaskSpec[] = [];
   for (let i = 0; i < rawTasks.length; i++) {
@@ -181,7 +190,7 @@ export async function executeSpawnSubagentsBatch(input: {
     if (!roleId) return errOut(`tasks[${i}].role is required.`);
     if (!brief) return errOut(`tasks[${i}].brief must be a non-empty task description.`);
     const targetRole = roles?.get(roleId) ?? (roleId === cur.stepCtx.role.id ? cur.stepCtx.role : undefined);
-    const check = canRoleDelegateTo(cur.stepCtx.role, targetRole, { allowSameRoleFork: true });
+    const check = canRoleDelegateTo(cur.stepCtx.role, targetRole, { allowSameRoleFork: localSwarm.allowSameRoleFork });
     if (!check.allowed || !targetRole) {
       return errOut(`tasks[${i}] role "${roleId}" rejected: ${check.reason ?? "unknown role"}`);
     }
@@ -206,15 +215,17 @@ export async function executeSpawnSubagentsBatch(input: {
 
   let judgeRole: RoleSpec | undefined;
   if (join === "judge") {
+    const excluded = new Set(tasks.map(t => t.role.id));
     const requestedJudge = typeof params.judgeRole === "string" ? params.judgeRole.trim() : "";
     if (requestedJudge) {
       const candidate = roles?.get(requestedJudge);
+      if (excluded.has(requestedJudge)) return errOut("The judge cannot also be a candidate.");
       if (!candidate || !isRoleReadOnly(candidate)) {
         return errOut(`judgeRole "${requestedJudge}" must be an existing read-only role.`);
       }
       judgeRole = candidate;
     } else {
-      judgeRole = selectBlindCriticRole(roles ?? new Map(), cur.stepCtx.role.id) ?? undefined;
+      judgeRole = selectBlindCriticRole(roles ?? new Map(), cur.stepCtx.role.id, excluded) ?? undefined;
       if (!judgeRole) return errOut('join="judge" could not resolve a read-only judge role.');
     }
   }
@@ -237,6 +248,7 @@ export async function executeSpawnSubagentsBatch(input: {
   };
 
   const batchRes = await cur.stepCtx.delegateSubagentBatch({
+    requestKey: typeof params.requestKey === "string" ? params.requestKey.trim() : undefined,
     requesterNodeId: cur.stepCtx.nodeId,
     tasks,
     join,
@@ -265,9 +277,10 @@ export async function executeSpawnSubagentsBatch(input: {
     ...(obs.length > 0 ? { observations: obs.slice(0, 12) } : {}),
     returnedAt: new Date().toISOString(),
   };
-  cur.consultations.push(rec);
+  const replay = batchRes.receiptId && cur.consultations.some(c => c.receiptId === batchRes.receiptId);
+  if (!replay) cur.consultations.push(rec);
 
-  if (cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
+  if (!replay && cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
     try {
       const rolesStr = tasks.map((t) => t.role.id).join(",");
       cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, {
@@ -331,11 +344,11 @@ export function buildSpawnSubagentsTool(input: {
     label: "Spawn Local Subagents",
     loadMode: "essential",
     description:
-      'Spawn 1..3 bounded fresh-context subagents (same-role forks allowed, max nesting depth 1) inside the active Flow DAG and wait for join="all" | "any" | "judge".',
+      'Spawn up to 3 subagents total per stage. Reuse requestKey for retries. Join all, any, or judge. A writable judge contest previews only the selected branch.',
     parameters: kit.obj({
       tasks: kit.arr(taskItemSchema),
       join: kit.en(["all", "any", "judge"]),
-      judgeRole: kit.str(),
+      judgeRole: kit.str(), requestKey: kit.str(),
     }, ["tasks"]),
     async execute(_toolCallId: string, params: any) {
       const cur = input.getCur();
@@ -359,7 +372,7 @@ export async function maybeEscalateSessionToBrain(input: {
   const brainSpec = settings?.brainModel?.trim(), threshold = settings?.escalateToBrainAfterFailures ?? 2;
   if (!brainSpec || threshold <= 0 || cur.escalatedToBrain || (cur.consecutiveHandoffErrors ?? 0) < threshold) return { escalated: false };
   if (typeof childSession?.setModel !== "function") return { escalated: false };
-  const brainModel = resolveModelSpec(brainSpec, hostCtx, pi);
+  const brainModel = resolveModelSpec(brainSpec, hostCtx, modelSettingsReader(pi, hostCtx));
   if (!brainModel) return { escalated: false };
   const nextLabel = formatResolvedModelLabel(brainModel, brainSpec);
   if (nextLabel === currentModelLabel) return { escalated: false };

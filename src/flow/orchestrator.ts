@@ -41,6 +41,7 @@ export interface SubagentBatchTaskSpec {
   isolatedWorktree?: boolean;
 }
 export interface SubagentBatchRequest {
+  requestKey?: string;
   requesterNodeId: string;
   tasks: readonly SubagentBatchTaskSpec[];
   join: "all" | "any" | "judge";
