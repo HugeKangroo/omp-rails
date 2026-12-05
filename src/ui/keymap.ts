@@ -83,6 +83,7 @@ export function decodeKittyCsiU(data: string): DecodedKittyKey | null {
 // OMP's canonical modifier order, with the corresponding terminal protocol bits.
 const modifierBits = new Map<string, number>([["ctrl", 4], ["alt", 2], ["shift", 1], ["super", 8]]);
 const keyAliases = new Map([
+  ["return", "enter"],
   ["esc", "escape"], ["↑", "up"], ["↓", "down"], ["←", "left"], ["→", "right"], ["pgup", "pageup"], ["pgdn", "pagedown"],
 ]);
 
@@ -221,8 +222,22 @@ export function decodeTerminalInput(data: string): DecodedTerminalInput | null {
 export function hostKeys(kb: any, actionId: string): string[] | undefined {
   try {
     const keys = kb?.keysFor?.(actionId);
-    return Array.isArray(keys) ? keys.filter((k): k is string => typeof k === "string" && !!k) : undefined;
+    return Array.isArray(keys) ? uniqueKeyHints(keys) : undefined;
   } catch { return undefined; }
+}
+
+function uniqueKeyHints(keys: readonly unknown[]): string[] {
+  const hints = new Map<string, string>();
+  for (const key of keys) {
+    if (typeof key !== "string" || !key) continue;
+    const id = canonicalBinding(key);
+    if (hints.has(id)) continue;
+    const baseAt = key.lastIndexOf("+") + 1;
+    const alias = keyAliases.get(key.slice(baseAt).toLowerCase());
+    // Use Enter for the host synonym while retaining its modifier spelling and other keycaps.
+    hints.set(id, alias === "enter" ? key.slice(0, baseAt) + alias : key);
+  }
+  return [...hints.values()];
 }
 
 export function isHostActionUnbound(kb: unknown, actionId: string): boolean {
@@ -274,7 +289,7 @@ export function matchesHostKeybinding(kb: any, ev: DecodedKeyEvent, actionId: st
 export function formatHostKeyHint(keys: readonly string[]): string;
 export function formatHostKeyHint(kb: unknown, actionId: string, fallback: string): string;
 export function formatHostKeyHint(kb: unknown, actionId?: string, fallback = ""): string {
-  if (actionId === undefined) return Array.isArray(kb) ? kb.join("/") : "";
+  if (actionId === undefined) return Array.isArray(kb) ? uniqueKeyHints(kb).join("/") : "";
   return hostKeys(kb, actionId)?.slice(0, 2).join("/") ?? fallback;
 }
 

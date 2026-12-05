@@ -9,6 +9,7 @@ import path from "node:path";
 import { discoverRoles } from "../../src/roles/loader.ts";
 import { FlowRoomManager, openFlowRoomOverlay } from "../../src/ui/flow-room.ts";
 import { buildFlowHelpLines } from "../../src/ui/flow-cards.ts";
+import { canonicalBinding, formatHostKeyHint } from "../../src/ui/keymap.ts";
 import { resolveActions } from "../../src/ui/overlay-actions.ts";
 import { openRoleEditor, openRoleStudioHome, type RoleStudioDeps } from "../../src/ui/role-studio.ts";
 
@@ -78,6 +79,28 @@ test("both safe actions may overlap and reserve a second candidate, including a 
     expect(a.match("\x19")).toBe("confirm_no");
     expect(a.match("\x07")).toBe("confirm_yes");
   }
+});
+
+test("Return and Enter share the confirmation binding, hint and collision owner", () => {
+  expect(canonicalBinding("return")).toBe("enter");
+  expect(canonicalBinding("shift+Return")).toBe(canonicalBinding("shift+enter"));
+  const confirm = bindings({ "tui.select.confirm": ["return", "enter"] });
+  const list = resolveActions("list", confirm);
+  expect(list.keys.get("enter")).toEqual(["Enter"]);
+  expect(list.match("\r")).toBe("enter");
+  expect(resolveActions("cancel_confirm", confirm).match("\r")).toBe("confirm_no");
+
+  const conflict = resolveActions("list", bindings({ "tui.select.up": ["enter"], "tui.select.confirm": ["return"] }));
+  expect(conflict.match("\x1b[13u")).toBe("up");
+  expect(conflict.hint("enter")).toBe("o");
+  expect(conflict.match("o")).toBe("enter");
+
+  const remap = bindings({ "tui.select.up": ["return", "enter", "Ctrl+Shift+Return"] });
+  const remapped = resolveActions("list", remap);
+  expect(remapped.hint("up", 2)).toBe("enter/Ctrl+Shift+enter");
+  expect(remapped.match("\x1b[13;6u")).toBe("up");
+  expect(formatHostKeyHint(remap, "tui.select.up", "↑")).toBe("enter/Ctrl+Shift+enter");
+  expect(formatHostKeyHint(["shift+return", "shift+enter", "↑"])).toBe("shift+enter/↑");
 });
 
 test("modifier order shares one shortcut across matching, hints and collisions", () => {

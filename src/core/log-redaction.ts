@@ -138,19 +138,26 @@ export function redactTranscriptSecrets(raw: string): string {
 // fragment. Quotes in diagnostics and balanced progress markers cannot.
 export function redactTruncatedTail(text: string) {
   const lines = redactTranscriptSecrets(text).split("\n");
+  // Masks and backslash escape pairs are data. Keep them out of delimiter
+  // checks without changing the redacted lines that will actually be shown.
+  const syntax = lines.map(line => line.replaceAll(MASK, "*").replace(/\\./g, "*"));
   let start = 1;
   while (start < lines.length && /^\s/.test(lines[start]!)) start++;
   for (let i = 0; i < lines.length; i++) {
-    const close = /^(?:[^"{}\[\]]*(")\s*)?[}\]][\s,}\]]*$/.exec(lines[i]!.trim());
+    // Only an unescaped quote can terminate an inherited string. A locally
+    // quoted diagnostic contains its own opening quote and cannot match.
+    const close = /^(?:([^"]*)"\s*)?[}\]][\s,}\]]*$/.exec(syntax[i]!.trim());
     if (!close) continue;
-    const prefix = lines.slice(0, i).join("\n");
-    // A bare closer is ambiguous beyond the leading fragment. A dangling
-    // quote can end a clipped string containing ordinary text like [phase].
-    const structure = close[1] ? prefix.replace(/\[[^\n\[\]{}"]*\]/g, "") : prefix;
+    const stringTail = close[1];
+    const prefix = syntax.slice(0, i).join("\n");
+    // Bracketed tags may occur anywhere in the clipped string, including on
+    // its final line. A locally opened container instead owns its closer.
+    const structure = stringTail === undefined ? prefix
+      : (prefix + "\n" + stringTail).replace(/\[[^\n\[\]{}"]*\]/g, "");
     if (/[\[{]/.test(structure)) break;
-    if (!close[1]) {
+    if (stringTail === undefined) {
       const continuation = /^(?:$|\s|["\d,}\]-]|true\b|false\b|null\b)/;
-      if (lines.slice(start, i).some(line => !continuation.test(line))) break;
+      if (syntax.slice(start, i).some(line => !continuation.test(line))) break;
     }
     start = Math.max(start, i + 1);
     while (start < lines.length && /^[\s,}\]]+$/.test(lines[start]!)) start++;

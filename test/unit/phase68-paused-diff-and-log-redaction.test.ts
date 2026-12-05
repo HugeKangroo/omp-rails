@@ -100,6 +100,37 @@ test("a 16 KiB cut inside Authorization hides every leading folded value", () =>
   expect(redactTruncatedTail(tail)).toBe("…首段已截断并隐藏\n" + nextRecord);
 });
 
+test.each([
+  ['"token": "secret1",\n"unkeyed-secret-2"\n}', "AFTER"],
+  ['"secret_key=abc",\n"second-secret-no-key",\n"third-secret-no-key"\n]', "AFTER"],
+  ['  "token": "abc"\n}', "AFTER_OBJ"],
+])("a redacted field leaves no inherited values or bare closer in the tail %#", (fragment, next) => {
+  expect(redactTruncatedTail(fragment + "\n" + next)).toBe("…首段已截断并隐藏\n" + next);
+});
+
+test.each([
+  '[phase] SECRET_TAIL"}',
+  'still-secret-with-\\"escaped\\"-quote"}',
+  '[phase \\"quoted\\"] SECRET_TAIL"}',
+])("a clipped string can contain tags or escaped quotes before its closing quote %#", ending => {
+  expect(redactTruncatedTail("cut-line0\n" + ending + "\nAFTER")).toBe("…首段已截断并隐藏\nAFTER");
+});
+
+test("a truncated tail preserves complete diagnostics and masks their sensitive fields", () => {
+  const diff = 'AssertionError: expected\n  {\n    token: "sk-1234567890abcdef"\n  }\nto equal {}';
+  const diagnostic = 'AssertionError: received { actual: "[phase]", expected: "ready" }';
+  const quoted = 'stderr: expected "}"';
+  const record = '[trace] {"message":"[phase] done","token":"abc"}';
+  for (const [line, expected] of [
+    [diff, 'AssertionError: expected\n  {\n    token: "[REDACTED]"\n  }\nto equal {}'],
+    [diagnostic, diagnostic],
+    [quoted, quoted],
+    [record, '[trace] {"message":"[phase] done","token":"[REDACTED]"}'],
+  ]) {
+    expect(redactTruncatedTail("cut-line0\n" + line + "\nAFTER")).toBe("…首段已截断并隐藏\n" + expected + "\nAFTER");
+  }
+});
+
 test("R11 stage transcript redacts structured argument values, header tuples and named environment entries", () => {
   const { cwd, flowId } = fixture(() => []);
   const now = new Date().toISOString();
