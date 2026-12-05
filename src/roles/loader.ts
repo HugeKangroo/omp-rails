@@ -1,4 +1,7 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { roleDefinitions, roleDirectories, listYamlEntries, sortRoleFilesYamlPreferred } from "./role-files.ts";
+import { removeRole, writeRole, type RoleGuard } from "./role-write.ts";
+export { inferRoleSource } from "./role-files.ts";
 import path from "node:path";
 import { canRoleDispatch, DEFAULT_READONLY_TOOLS, isInternalRole } from "../core/policy.ts";
 import { resolveDefaultGlobalRolesDir } from "../core/settings.ts";
@@ -14,78 +17,21 @@ export interface DiscoverRolesOptions {
   profile?: string; isProjectTrusted?: boolean; strict?: boolean;
 }
 
-function safeStatIsFile(filePath: string): boolean {
-  try { return statSync(filePath).isFile(); } catch { return false; }
-}
-
-function listYamlEntries(dir: string): string[] {
-  if (!existsSync(dir)) return [];
-  try {
-    return readdirSync(dir, { withFileTypes: true })
-      .filter((entry) => /\.ya?ml$/i.test(entry.name) && (entry.isFile() || (entry.isSymbolicLink() && safeStatIsFile(path.join(dir, entry.name)))))
-      .map((entry) => entry.name);
-  } catch { return []; }
-}
-
-function findExactRoleFiles(dir: string, id: string): string[] {
-  return listYamlEntries(dir).filter((name) => name === `${id}.yaml` || name === `${id}.yml`).map((name) => path.join(dir, name));
-}
-
-function findCaseCollidingFiles(dir: string, id: string): string[] {
-  const lowerYaml = `${id.toLowerCase()}.yaml`, lowerYml = `${id.toLowerCase()}.yml`;
-  return listYamlEntries(dir)
-    .filter((name) => { const low = name.toLowerCase(); return (low === lowerYaml || low === lowerYml) && name !== `${id}.yaml` && name !== `${id}.yml`; })
-    .map((name) => path.join(dir, name));
-}
-
-function sortRoleFilesYamlPreferred(files: readonly string[]): string[] {
-  return [...files].sort((left, right) => {
-    const ls = left.replace(/\.ya?ml$/i, ""), rs = right.replace(/\.ya?ml$/i, "");
-    return ls !== rs ? ls.localeCompare(rs) : (/\.yaml$/i.test(left) ? 1 : 0) - (/\.yaml$/i.test(right) ? 1 : 0);
-  });
-}
-
-function writeAtomicUtf8(filePath: string, content: string): void {
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now().toString(36)}`;
-  writeFileSync(tmpPath, content, "utf8"); renameSync(tmpPath, filePath);
-}
-
-export function inferRoleSource(targetDir: string, globalRolesDir?: string): RoleSource {
-  const resolvedTarget = path.resolve(targetDir);
-  if (globalRolesDir && resolvedTarget === path.resolve(globalRolesDir)) return "global";
-  return resolvedTarget.replaceAll(path.sep, "/").endsWith("/.omp/roles") ? "project" : "global";
-}
-
-function listPackDirs(baseDir: string): Array<{ pack: string; dir: string }> {
-  const packsRoot = path.join(baseDir, "packs");
-  if (!existsSync(packsRoot)) return [];
-  try {
-    return readdirSync(packsRoot, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && ROLE_ID_PATTERN.test(e.name))
-      .map((e) => ({ pack: e.name.toLowerCase(), dir: path.join(packsRoot, e.name) }))
-      .sort((a, b) => a.pack.localeCompare(b.pack));
-  } catch { return []; }
-}
-
 export function discoverRolesWithDiagnostics(options: DiscoverRolesOptions): { roles: Map<string, RoleSpec>; diagnostics: RoleLoadDiagnostic[] } {
   const builtinDir = options.builtinRolesDir ?? DEFAULT_BUILTIN_ROLES_DIR;
   const globalDir = options.globalRolesDir ?? resolveDefaultGlobalRolesDir(options.profile);
   const projectDir = path.join(options.cwd, ".omp", "roles");
   const roles = new Map<string, RoleSpec>(), diagnostics: RoleLoadDiagnostic[] = [];
-  const tiers: Array<[string, RoleSource, string | undefined]> = [
-    [builtinDir, "builtin", undefined],
-    ...listPackDirs(builtinDir).map(({ pack, dir }): [string, RoleSource, string] => [dir, "builtin", pack]),
-    [globalDir, "global", undefined],
-    ...listPackDirs(globalDir).map(({ pack, dir }): [string, RoleSource, string] => [dir, "global", pack]),
-  ];
+  const tier = (base: string, source: RoleSource) => roleDirectories(base).map(({ dir, pack }) => ({ dir, source, pack }));
+  const tiers = [...tier(builtinDir, "builtin"), ...tier(globalDir, "global")];
   if (options.isProjectTrusted === false) {
-    const untrustedFiles = [...listYamlEntries(projectDir), ...listPackDirs(projectDir).flatMap(({ dir }) => listYamlEntries(dir))];
+    const untrustedFiles = roleDirectories(projectDir).flatMap(({ dir }) => listYamlEntries(dir));
     if (untrustedFiles.length > 0) diagnostics.push({ filePath: projectDir, source: "project", error: `Skipped ${untrustedFiles.length} project role file(s) in ${projectDir} because workspace is not trusted.` });
   } else {
-    tiers.push([projectDir, "project", undefined], ...listPackDirs(projectDir).map(({ pack, dir }): [string, RoleSource, string] => [dir, "project", pack]));
+    tiers.push(...tier(projectDir, "project"));
   }
 
-  for (const [dir, source, inferredPack] of tiers) {
+  for (const { dir, source, pack: inferredPack } of tiers) {
     const seenStems = new Set<string>();
     for (const file of sortRoleFilesYamlPreferred(listYamlEntries(dir))) {
       const filePath = path.join(dir, file), stem = file.replace(/\.ya?ml$/i, "");
@@ -126,34 +72,21 @@ export function listAvailableBuiltinPacks(roles: ReadonlyMap<string, RoleSpec>):
   }
   return [...byPack.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([pack, list]) => ({ pack, roles: list }));
 }
-export function saveRoleSpec(role: Omit<RoleSpec, "source" | "filePath" | "contentSha256">, targetDir: string, options?: { globalRolesDir?: string }): RoleSpec {
-  const filePath = path.join(targetDir, `${role.id}.yaml`), source = inferRoleSource(targetDir, options?.globalRolesDir);
-  const yamlText = serializeRoleYaml(role), validated = parseRoleYaml(yamlText, source, filePath);
-  mkdirSync(targetDir, { recursive: true });
-  for (const colliding of findCaseCollidingFiles(targetDir, role.id)) rmSync(colliding, { force: true });
-  const siblingYml = path.join(targetDir, `${role.id}.yml`);
-  for (const exact of findExactRoleFiles(targetDir, role.id)) if (exact === siblingYml) rmSync(exact, { force: true });
-  writeAtomicUtf8(filePath, yamlText);
-  return validated;
+export function saveRoleSpec(
+  role: Omit<RoleSpec, "source" | "filePath" | "contentSha256">, targetDir: string,
+  options?: { globalRolesDir?: string; guard?: RoleGuard; overwrite?: boolean },
+): RoleSpec {
+  return writeRole(role.id, targetDir, serializeRoleYaml(role), options);
 }
 export function hasBuiltinRole(id: string, builtinRolesDir?: string): boolean {
-  const dir = builtinRolesDir ?? DEFAULT_BUILTIN_ROLES_DIR;
-  if (findExactRoleFiles(dir, id).length > 0) return true;
-  return listPackDirs(dir).some((p) => findExactRoleFiles(p.dir, id).length > 0);
+  return roleDefinitions(builtinRolesDir ?? DEFAULT_BUILTIN_ROLES_DIR, id).length > 0;
 }
-export function resetRoleOverride(input: { id: string; targetDir: string }): boolean {
-  let removed = false;
-  for (const candidate of findExactRoleFiles(input.targetDir, input.id)) { rmSync(candidate, { force: true }); removed = true; }
-  return removed;
+export function resetRoleOverride(input: { id: string; targetDir: string; guard?: RoleGuard }): boolean {
+  return Boolean(removeRole(input.id, input.targetDir, input.guard));
 }
 export function cloneRoleSpec(input: {
-  sourceRole: RoleSpec; newId: string; description?: string; targetDir: string; globalRolesDir?: string; overwrite?: boolean;
+  sourceRole: RoleSpec; newId: string; description?: string; targetDir: string; globalRolesDir?: string; overwrite?: boolean; guard?: RoleGuard;
 }): { filePath: string; role: RoleSpec; source: RoleSource } {
-  if (!ROLE_ID_PATTERN.test(input.newId)) throw new Error(`Invalid role id "${input.newId}"`);
-  const existingExact = findExactRoleFiles(input.targetDir, input.newId), existingCase = findCaseCollidingFiles(input.targetDir, input.newId);
-  if ((existingExact.length > 0 || existingCase.length > 0) && !input.overwrite) {
-    throw new Error(`Role file already exists: ${existingExact[0] ?? existingCase[0] ?? path.join(input.targetDir, `${input.newId}.yaml`)}`);
-  }
   const s = input.sourceRole, trimmedDesc = input.description?.trim() ?? "", desc = trimmedDesc || s.description;
   const saved = saveRoleSpec({
     id: input.newId, name: trimmedDesc || `${s.name} (copy)`, description: desc,
@@ -184,30 +117,25 @@ export function cloneRoleSpec(input: {
       criteria: [...s.exit.criteria],
     },
     ...(s.workflow ? { workflow: structuredClone(s.workflow) } : {}),
-  }, input.targetDir, { globalRolesDir: input.globalRolesDir });
+  }, input.targetDir, { ...input, overwrite: input.overwrite ?? false });
   return { filePath: saved.filePath, role: saved, source: saved.source };
 }
-export function deleteCustomRole(input: { id: string; cwd: string; globalRolesDir?: string; builtinRolesDir?: string; profile?: string; scope?: "project" | "global" }): string[] {
+export function deleteCustomRole(input: { id: string; cwd: string; globalRolesDir?: string; builtinRolesDir?: string; profile?: string; scope?: "project" | "global"; guard?: RoleGuard }): string[] {
   if (hasBuiltinRole(input.id, input.builtinRolesDir)) throw new Error(`Built-in role "${input.id}" cannot be deleted.`);
   const globalDir = input.globalRolesDir ?? resolveDefaultGlobalRolesDir(input.profile), projectDir = path.join(input.cwd, ".omp", "roles");
   const dirs = input.scope === "project" ? [projectDir] : input.scope === "global" ? [globalDir] : [projectDir, globalDir];
   const deleted: string[] = [];
   for (const dir of dirs) {
-    for (const candidate of findExactRoleFiles(dir, input.id)) { rmSync(candidate, { force: true }); deleted.push(candidate); }
+    const removed = removeRole(input.id, dir, input.guard);
+    if (removed) deleted.push(removed);
     if (!input.scope && deleted.length > 0) break;
   }
   if (deleted.length === 0) throw new Error(`Custom role "${input.id}" not found${input.scope ? ` in ${input.scope} scope` : ""}.`);
   return deleted;
 }
 export function scaffoldRoleFile(input: {
-  id: string; description: string; targetDir: string; globalRolesDir?: string; readOnly?: boolean; overwrite?: boolean; model?: string;
+  id: string; description: string; targetDir: string; globalRolesDir?: string; readOnly?: boolean; overwrite?: boolean; model?: string; guard?: RoleGuard;
 }): { filePath: string; role: RoleSpec; source: RoleSource } {
-  if (!ROLE_ID_PATTERN.test(input.id)) throw new Error(`Invalid role id "${input.id}"`);
-  const filePath = path.join(input.targetDir, `${input.id}.yaml`);
-  const existingExact = findExactRoleFiles(input.targetDir, input.id), existingCase = findCaseCollidingFiles(input.targetDir, input.id);
-  if ((existingExact.length > 0 || existingCase.length > 0) && !input.overwrite) {
-    throw new Error(`Role file already exists: ${existingExact[0] ?? existingCase[0] ?? filePath} (pass overwrite: true to replace it)`);
-  }
   const purpose = input.description.trim().replace(/\s+/g, " ") || input.id, trimmedModel = input.model?.trim();
   const lines = [
     "# Generated by omp-enhance. Refine stance, method, permissions and exit criteria.",
@@ -222,11 +150,6 @@ export function scaffoldRoleFile(input: {
     "#   check_assertions:", "#     - { id: score, file_path: metrics.json, field: eval.score, op: gte, value: 0.9 }",
     "#   criteria:", "#     - 核心验收条件均有真实执行记录支撑",
   ];
-  const yamlText = `${lines.join("\n")}\n`, source = inferRoleSource(input.targetDir, input.globalRolesDir);
-  const validated = parseRoleYaml(yamlText, source, filePath);
-  mkdirSync(input.targetDir, { recursive: true });
-  for (const colliding of existingCase) rmSync(colliding, { force: true });
-  for (const exact of existingExact) if (exact !== filePath) rmSync(exact, { force: true });
-  writeAtomicUtf8(filePath, yamlText);
-  return { filePath, role: validated, source };
+  const role = writeRole(input.id, input.targetDir, lines.join("\n") + "\n", { ...input, overwrite: input.overwrite ?? false });
+  return { filePath: role.filePath, role, source: role.source };
 }

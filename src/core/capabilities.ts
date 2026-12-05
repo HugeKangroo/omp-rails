@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
-import type { HostToolMeta, ObservedToolCall, RoleCapability, RoleSpec } from "./types.ts";
+import type { HostToolMeta, ObservedToolCall, RoleCapability, RolePermissions, RoleSpec } from "./types.ts";
 
 const TOOL_CAP_MAP: Readonly<Record<string, RoleCapability>> = {
   read: "fs_read", grep: "fs_read", glob: "fs_read", find: "fs_read", ls: "fs_read", lsp: "fs_read", todo: "fs_read",
@@ -16,7 +16,7 @@ const TOOL_CAP_MAP: Readonly<Record<string, RoleCapability>> = {
 const WEB_TOOL_NAME_RE = /^(?:web|http|fetch|search|browse)/i;
 export const PURE_READONLY_CAPABILITIES: ReadonlySet<RoleCapability> = new Set(["fs_read", "web_read", "ui_interact"]);
 const READONLY_CAPABILITIES: ReadonlySet<RoleCapability> = new Set(["fs_read", "web_read", "ui_interact", "subagent_read"]);
-const LOCAL_MUTATION_CAPS: ReadonlySet<RoleCapability> = new Set(["fs_write", "exec", "state_mutate", "mcp"]);
+const LOCAL_MUTATION_CAPS: ReadonlySet<RoleCapability> = new Set(["fs_write", "exec", "state_mutate"]);
 const STRICT_RO_BLOCKED_CAPS: ReadonlySet<RoleCapability> = new Set(["fs_write", "state_mutate"]);
 const COORD_BLOCKED_CAPS: ReadonlySet<RoleCapability> = new Set(["fs_write", "exec", "state_mutate"]);
 
@@ -35,8 +35,30 @@ export function classifyHostTool(tool: string | HostToolMeta): RoleCapability | 
   return "unknown";
 }
 
+// The persisted vocabulary remains mcp, capabilities and tools. Interpret it
+// once for discovery, call enforcement, delegation, and the Studio preview.
+// Legacy mcp:true alongside ordinary local tools explicitly enables all MCP.
+export function resolveMcpGrant(p: RolePermissions): "off" | "all" | readonly string[] {
+  const group = p.capabilities?.includes("mcp");
+  if (p.mcp === false || p.tools?.length === 0 || (!p.mcp && !group)) return "off";
+  const names = p.tools?.filter(t => t.startsWith("mcp_"));
+  if (names?.length) {
+    const allowed = names.filter(name => !p.denyTools?.includes(name));
+    return allowed.length ? allowed : "off";
+  }
+  return "all";
+}
+
 export const roleAllowsMcp = (role: RoleSpec | null | undefined): boolean =>
-  Boolean(role?.permissions.mcp === true || role?.permissions.capabilities?.includes("mcp"));
+  !!role && resolveMcpGrant(role.permissions) !== "off";
+
+export function restrictToNamedTools(base: RolePermissions, tools: readonly string[]): RolePermissions {
+  const grant = resolveMcpGrant(base);
+  const allowed = tools.filter(t => !t.startsWith("mcp_") || grant === "all" || (grant !== "off" && grant.includes(t)));
+  const next = { ...base, tools: allowed, mcp: allowed.some(t => t.startsWith("mcp_")) };
+  delete next.capabilities;
+  return next;
+}
 
 export function isHostToolPermitted(
   role: RoleSpec, tool: string | HostToolMeta, mode: "foreground" | "stage", readOnly: boolean, dispatch: boolean,
@@ -48,10 +70,12 @@ export function isHostToolPermitted(
   if (readOnly && ((cap !== "unknown" && STRICT_RO_BLOCKED_CAPS.has(cap)) || name === "eval" || name === "python")) return false;
   if (cap === "ui_interact" && mode === "stage") return false;
 
+  if (cap === "mcp") {
+    const grant = resolveMcpGrant(role.permissions);
+    return grant === "all" || (grant !== "off" && grant.includes(name));
+  }
   const explicitTools = role.permissions.tools ? new Set<string>(role.permissions.tools) : null;
   const caps = role.permissions.capabilities ? new Set<RoleCapability>(role.permissions.capabilities) : null;
-  const allowMcpWildcard = roleAllowsMcp(role) && !(role.permissions.tools?.some((t) => t.startsWith("mcp_")) ?? false);
-  if (allowMcpWildcard && name.startsWith("mcp_")) return true;
 
   if (explicitTools || caps) {
     if (explicitTools?.has(name)) return true;
@@ -78,10 +102,13 @@ export function intersectStageTools(parent: RoleSpec, child: RoleSpec, parentRea
     (!name.startsWith("mcp_") || mcp)
     && isHostToolPermitted(parent, name, "stage", parentReadOnly, Boolean(a.dispatch))
     && isHostToolPermitted(child, name, "stage", childReadOnly, Boolean(b.dispatch)));
-  const wildcard = (p: typeof a) => p.capabilities?.includes("mcp") || !p.tools?.some(t => t.startsWith("mcp_"));
-  const allowMcp = mcp && ((wildcard(a) && wildcard(b)) || tools.some(t => t.startsWith("mcp_")));
-  const permissions = { ...b, tools, denyTools, mcp: allowMcp };
-  delete permissions.capabilities;
+  const all = resolveMcpGrant(a) === "all" && resolveMcpGrant(b) === "all";
+  const permissions = restrictToNamedTools({ ...b, denyTools }, tools);
+  if (all) {
+    permissions.mcp = true;
+    permissions.capabilities = ["mcp"];
+    if (!permissions.tools?.length) delete permissions.tools;
+  }
   return { ...child, permissions };
 }
 

@@ -3,20 +3,24 @@ import { roleFields, editRoleField } from "./role-fields.ts";
 import { editRolePacks, type PackSettings } from "./role-packs.ts";
 import { resolveActions } from "./overlay-actions.ts";
 import { studioFooter, studioHelp } from "./overlay-hints.ts";
-import path from "node:path";
-import { existsSync, readFileSync } from "node:fs";
+import type { bindRoleWrite, RoleGuard } from "../roles/role-write.ts";
+import { editYaml, fallbackFile, roleDraft, targetDirFor, verifySaved } from "./role-draft.ts";
 import type { EnhanceSettings, RoleSpec, RoleThinkingLevel } from "../core/types.ts";
 import { splitBraceSafeGlobs } from "../core/fs.ts";
 import { canRoleDispatch, DEFAULT_READONLY_TOOLS, isInternalRole, isRoleReadOnly, READONLY_SUBAGENTS } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, resolveDefaultRoleId } from "../core/settings.ts";
-import { hasBuiltinRole, listUserVisibleRoles, ROLE_THINKING_LEVELS, serializeRoleYaml } from "../roles/loader.ts";
+import { hasBuiltinRole, listUserVisibleRoles, ROLE_THINKING_LEVELS } from "../roles/loader.ts";
 import { computeScrollWindow, padLeftCell as padCell, parseOverlayKey } from "./kit.ts";
 
 export { parseOverlayKey };
+export { stripRoleDraft } from "./role-draft.ts";
 
 type RoleWrites = Pick<typeof import("../roles/loader.ts"), "scaffoldRoleFile" | "cloneRoleSpec" | "deleteCustomRole" | "resetRoleOverride" | "saveRoleSpec">;
 export interface RoleStudioDeps {
-  writes: RoleWrites & { saveYaml: (id: string, dir: string, scope: "global" | "project", yaml: string) => void };
+  writes: RoleWrites & {
+    bindRoleWrite: typeof bindRoleWrite;
+    saveYaml: (id: string, dir: string, scope: "global" | "project", yaml: string, guard: RoleGuard) => RoleSpec;
+  };
   packs?: PackSettings;
   cwd: string; globalRolesDir: string; builtinRolesDir?: string; pi: any; ctx: any; isProjectTrusted?: boolean;
   getRoles: () => Map<string, RoleSpec>; refreshRoles: () => Map<string, RoleSpec>; getSettings?: () => EnhanceSettings;
@@ -28,22 +32,8 @@ const PINNED_MODELS = ["inherit", "@vision", "@advisor", "@default", "@smol", "@
 const PRESET_CHOICES = ["writable (允许修改工作区文件)", "readonly (纯只读验证，受保护路径 **)"];
 export const roleGroupBadge = (role: RoleSpec, builtinDir?: string): string =>
   canRoleDispatch(role) ? "[总控入口]" : (role.pack ? `[特化:${role.pack}]` : (role.source === "builtin" || hasBuiltinRole(role.id, builtinDir) ? "[通用默认]" : "[自定义]"));
-const targetDirFor = (deps: RoleStudioDeps, scope: "global" | "project"): string => scope === "project" ? path.join(deps.cwd, ".omp", "roles") : deps.globalRolesDir;
-const hasGlobalRoleOverride = (roleId: string, globalRolesDir: string): boolean =>
-  existsSync(path.join(globalRolesDir, `${roleId}.yaml`)) || existsSync(path.join(globalRolesDir, `${roleId}.yml`));
 const isDefaultReadonlyToolList = (tools?: readonly string[]): boolean =>
   Boolean(tools && tools.length === DEFAULT_READONLY_TOOLS.length && DEFAULT_READONLY_TOOLS.every((t) => tools.includes(t)));
-const warnUntrustedProjectSave = (deps: RoleStudioDeps, scope: "global" | "project", roleId: string): void => {
-  if (scope === "project" && deps.isProjectTrusted === false) {
-    deps.ctx?.ui?.notify?.(`已写入项目目录 .omp/roles/${roleId}.yaml，但当前目录尚未信任，暂不生效；请先执行 /coord trust ${deps.cwd}。`, "warning");
-  }
-};
-
-export function stripRoleDraft(role: RoleSpec): Omit<RoleSpec, "source" | "filePath" | "contentSha256"> {
-  const { source, filePath, contentSha256, ...draft } = role;
-  return structuredClone(draft);
-}
-
 export function parseWritableGlobInput(raw: string): string[] | undefined {
   const t = raw.trim(), low = t.toLowerCase();
   if (t === "*" || t === "**" || low === "all" || low === "unrestricted") return undefined;
@@ -76,6 +66,7 @@ async function pickRoleModel(current: string | undefined, deps: RoleStudioDeps):
 }
 
 export async function openCreateRoleWizard(deps: RoleStudioDeps, defaultScope: "global" | "project" = "global"): Promise<string | null> {
+  const guards = { global: deps.writes.bindRoleWrite(deps, "global"), project: deps.writes.bindRoleWrite(deps, "project") };
   const ui = deps.ctx?.ui, id = String((await ui.input("新建专员 ID (字母、数字、_ 或 -)", "")) ?? "").trim();
   if (!id) return null;
   if (id === "supervisor") { ui.notify?.('内置监控角色 "supervisor" 受系统保留，不可覆盖创建', "warning"); return null; }
@@ -89,16 +80,20 @@ export async function openCreateRoleWizard(deps: RoleStudioDeps, defaultScope: "
   if (pickedModel === null) return null;
   try {
     const created = deps.writes.scaffoldRoleFile({
-      id, description: String(rawDesc).trim() || id, targetDir: targetDirFor(deps, scope),
+      guard: guards[scope], id, description: String(rawDesc).trim() || id, targetDir: targetDirFor(deps, scope),
       globalRolesDir: deps.globalRolesDir, readOnly: modeChoice.startsWith("readonly"), model: pickedModel === "inherit" ? undefined : pickedModel,
     });
-    deps.refreshRoles(); ui.notify?.(`已创建专员角色 "${created.role.id}" [${created.source}]`, "info");
-    warnUntrustedProjectSave(deps, scope, created.role.id);
+    if (!await verifySaved(deps, created.role)) return null;
+    ui.notify?.(`已创建专员角色 "${created.role.id}" [${created.source}]`, "info");
     return created.role.id;
   } catch (err) { ui.notify?.(err instanceof Error ? err.message : String(err), "warning"); return null; }
 }
 
 export async function openCloneRoleWizard(sourceRole: RoleSpec, deps: RoleStudioDeps, defaultScope: "global" | "project" = "global"): Promise<string | null> {
+  const guards = {
+    global: deps.writes.bindRoleWrite(deps, "global", sourceRole),
+    project: deps.writes.bindRoleWrite(deps, "project", sourceRole),
+  };
   const ui = deps.ctx?.ui, newId = String((await ui.input(`基于 "${sourceRole.id}" 拷贝的新角色 ID`, `${sourceRole.id}-copy`)) ?? "").trim();
   if (!newId) return null;
   if (newId === "supervisor") { ui.notify?.('内置监控角色 "supervisor" 受系统保留', "warning"); return null; }
@@ -107,26 +102,33 @@ export async function openCloneRoleWizard(sourceRole: RoleSpec, deps: RoleStudio
   const scope = await pickScope(ui, defaultScope);
   if (!scope) return null;
   try {
-    const cloned = deps.writes.cloneRoleSpec({ sourceRole, newId, description: String(rawDesc).trim(), targetDir: targetDirFor(deps, scope), globalRolesDir: deps.globalRolesDir });
-    deps.refreshRoles(); ui.notify?.(`已拷贝 "${sourceRole.id}" → "${cloned.role.id}" [${cloned.source}]`, "info");
-    warnUntrustedProjectSave(deps, scope, cloned.role.id);
+    const cloned = deps.writes.cloneRoleSpec({
+      sourceRole, newId, description: String(rawDesc).trim(), targetDir: targetDirFor(deps, scope),
+      globalRolesDir: deps.globalRolesDir, guard: guards[scope],
+    });
+    if (!await verifySaved(deps, cloned.role)) return null;
+    ui.notify?.(`已拷贝 "${sourceRole.id}" → "${cloned.role.id}" [${cloned.source}]`, "info");
     return cloned.role.id;
   } catch (err) { ui.notify?.(err instanceof Error ? err.message : String(err), "warning"); return null; }
 }
 
-async function confirmAndDeleteRole(roleId: string, deps: RoleStudioDeps): Promise<boolean> {
+async function confirmAndDeleteRole(roleId: string, deps: RoleStudioDeps, bound?: RoleGuard): Promise<boolean> {
   const ui = deps.ctx?.ui;
   if (hasBuiltinRole(roleId, deps.builtinRolesDir)) {
     ui.notify?.(`内置默认角色 "${roleId}" 不可删除（若修改过可在配置页选择「恢复内置默认」）`, "warning");
     return false;
   }
   const role = deps.getRoles().get(roleId);
-  const delScope: "project" | "global" = role?.source === "project" ? "project" : "global";
-  const hasGlobalFallback = delScope === "project" && (existsSync(path.join(deps.globalRolesDir, `${roleId}.yaml`)) || existsSync(path.join(deps.globalRolesDir, `${roleId}.yml`)));
-  const fallbackNote = hasGlobalFallback ? `删除后将回退到全局定义 (${path.join(deps.globalRolesDir, `${roleId}.yaml`)})。` : "删除后该自定义角色将被永久移除。";
-  const msg = `范围: [${delScope}]\n路径: ${role?.filePath ?? path.join(targetDirFor(deps, delScope), `${roleId}.yaml`)}\n${fallbackNote}`;
+  if (!role || role.source === "builtin") return false;
+  const delScope = role.source;
+  const guard = bound ?? deps.writes.bindRoleWrite(deps, delScope, role);
+  const fallback = fallbackFile(role, deps);
+  const fallbackNote = fallback ? `删除后将回退到${fallback.global ? "全局" : "项目"}定义 ${fallback.file}。` : "删除后该自定义角色将被永久移除。";
+  const msg = `范围: [${delScope}]\n路径: ${role.filePath}\n${fallbackNote}`;
   if ((await ui.confirm?.(`删除 [${delScope}] 自定义角色 "${roleId}"`, msg)) !== true) return false;
-  deps.writes.deleteCustomRole({ id: roleId, cwd: deps.cwd, globalRolesDir: deps.globalRolesDir, builtinRolesDir: deps.builtinRolesDir, scope: delScope });
+  deps.writes.deleteCustomRole({
+    id: roleId, cwd: deps.cwd, globalRolesDir: deps.globalRolesDir, builtinRolesDir: deps.builtinRolesDir, scope: delScope, guard,
+  });
   const roles = deps.refreshRoles();
   if (deps.syncActiveRole) await deps.syncActiveRole();
   else if (deps.getActiveRoleId() === roleId && !roles.has(roleId)) {
@@ -140,13 +142,12 @@ async function openAdvancedRoleSettings(
   roleId: string,
   scope: "global" | "project",
   deps: RoleStudioDeps,
-  persist: (role: RoleSpec, fn: (draft: ReturnType<typeof stripRoleDraft>) => void) => void,
 ): Promise<void> {
   const ui = deps.ctx?.ui;
-  const scopeLabel = scope === "project" ? "项目 (.omp/roles)" : "全局 (~/.omp/enhance/roles)";
   while (true) {
     const role = deps.refreshRoles().get(roleId);
     if (!role) return;
+    const { persist, file } = roleDraft(deps, role, scope);
     const toolSummary = permissionSummary(role.permissions);
     const groups = Boolean(role.permissions.capabilities) || !role.permissions.tools;
     const choice: string | undefined = await ui.select(`高级路径与工具设置 · ${role.id}`, [
@@ -159,18 +160,21 @@ async function openAdvancedRoleSettings(
     if (!choice || choice === "返回") return;
     if (choice.startsWith("可用工具列表:") || choice.startsWith("切换为自定义") || choice.startsWith("添加能力组")) {
       const capabilities = choice.startsWith("可用工具列表:") ? groups : !groups;
-      const permissions = await editPermissions(role, deps, scopeLabel, capabilities ? "capabilities" : "tools");
-      if (permissions) {
-        persist(role, d => { d.permissions = permissions; });
-        if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
-      }
+      const permissions = await editPermissions(role, deps, (scope === "project" ? "项目 " : "全局 ") + file, capabilities ? "capabilities" : "tools");
+      if (permissions) await persist(d => { d.permissions = permissions; });
     } else if (choice.startsWith("可写路径 Globs:")) {
       const raw = await ui.input("可写路径 Globs ('*' = 全部可写, 'none' = 纯只读, 或逗号分隔)", role.permissions.writable === undefined ? "*" : (role.permissions.writable.join(", ") || "none"));
-      if (raw !== undefined) { const parsed = parseWritableGlobInput(String(raw)); persist(role, (d) => { if (parsed === undefined) delete d.permissions.writable; else d.permissions.writable = parsed; }); }
+      if (raw !== undefined) {
+        const parsed = parseWritableGlobInput(String(raw));
+        await persist(d => { if (parsed === undefined) delete d.permissions.writable; else d.permissions.writable = parsed; });
+      }
     } else if (choice.startsWith("受保护路径 Globs:")) {
       const raw = await ui.input("受保护路径 Globs ('*' = 全部保护, 'none' = 无保护, 或逗号分隔)", role.permissions.protected?.join(", ") || "none");
-      if (raw !== undefined) { const parsed = parseProtectedGlobInput(String(raw)); persist(role, (d) => { if (!parsed?.length) delete d.permissions.protected; else d.permissions.protected = parsed; }); }
-    } else if (choice.startsWith("要求工具执行证据:")) persist(role, (d) => { d.exit.requireToolEvidence = !role.exit.requireToolEvidence; });
+      if (raw !== undefined) {
+        const parsed = parseProtectedGlobInput(String(raw));
+        await persist(d => { if (!parsed?.length) delete d.permissions.protected; else d.permissions.protected = parsed; });
+      }
+    } else if (choice.startsWith("要求工具执行证据:")) await persist((d) => { d.exit.requireToolEvidence = !role.exit.requireToolEvidence; });
   }
 }
 
@@ -182,83 +186,65 @@ export async function openRoleEditor(roleId: string, deps: RoleStudioDeps, initi
     if (!role) return;
     if (isInternalRole(role)) { ui?.notify?.(`内部监控角色 "${role.id}" 不在 Role Studio 中编辑；请在 /settings → Plugins → omp-enhance 配置。`, "info"); return; }
     const builtin = hasBuiltinRole(role.id, deps.builtinRolesDir), isCoord = canRoleDispatch(role);
-    const hasGlobalFallback = role.source === "project" && hasGlobalRoleOverride(role.id, deps.globalRolesDir);
-    const resetLabel = hasGlobalFallback ? "移除项目覆盖 (回退到全局)" : "恢复内置默认";
+    const { persist, guard, file } = roleDraft(deps, role, scope);
+    const sourceGuard = role.source === scope || role.source === "builtin" ? guard : deps.writes.bindRoleWrite(deps, role.source, role);
+    const fallback = fallbackFile(role, deps);
+    const globalFallback = fallback?.global && role.source === "project";
+    const resetLabel = globalFallback ? "移除项目覆盖 (回退到全局)" : fallback ? "移除当前覆盖 (回退到上一份定义)" : "恢复内置默认";
     const permLabel = isRoleReadOnly(role) ? "纯只读 (readonly)" : (role.permissions.writable ? `受限可写 [${role.permissions.writable.join(", ")}]` : "可读写 (writable)");
     const choice: string | undefined = await ui.select(`Role Studio · ${roleGroupBadge(role, deps.builtinRolesDir)} ${role.id} [${role.source}] — ${role.description || role.name}`, [
       ...(isCoord ? [deps.getActiveRoleId() === role.id ? `当前会话已启用 (${role.id}) — 点击退回标准 OMP` : `在当前会话启用 "${role.id}"`] : []),
       `模型绑定: ${role.model ?? "inherit"}`, `推理档位: ${role.thinking ?? "inherit"}`, `权限边界预设: ${permLabel}`,
       "高级路径与工具设置", ...Object.keys(roleFields), ...(deps.packs ? [packsLabel] : []), "编辑完整 YAML...", "拷贝为新角色...",
-      `保存位置: ${scope === "project" ? "项目 (.omp/roles)" : "全局 (~/.omp/enhance/roles)"}`,
+      `保存位置: ${file} · 受信项目优先于全局，全局优先于内置，同层包优先`,
       ...(builtin && role.source !== "builtin" ? [resetLabel] : []), ...(!builtin ? ["删除自定义角色"] : []), "返回",
     ], { outline: true });
     if (!choice || choice === "返回") return;
-    const persist = (r: RoleSpec, fn: (draft: ReturnType<typeof stripRoleDraft>) => void): void => {
-      const draft = stripRoleDraft(r); fn(draft);
-      deps.writes.saveRoleSpec(draft, targetDirFor(deps, scope), { globalRolesDir: deps.globalRolesDir }); deps.refreshRoles();
-      if (r.source === "project" && scope === "global") ui.notify?.(`已写入全局目录，但当前项目的 .omp/roles/${r.id}.yaml 优先级更高。`, "warning");
-      warnUntrustedProjectSave(deps, scope, r.id);
-    };
     if (choice.startsWith("在当前会话启用 ")) { await deps.activateRole(role.id); ui.notify?.(`已启用总控角色 "${role.id}"`, "info"); }
     else if (choice.startsWith("当前会话已启用 ")) { await deps.activateRole(null); ui.notify?.("已退回标准原生 OMP", "info"); }
     else if (choice.startsWith("模型绑定:")) {
       const picked = await pickRoleModel(role.model, deps);
-      if (picked !== null) { persist(role, (d) => { if (picked === "inherit") delete d.model; else d.model = picked; }); if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id); }
+      if (picked !== null) { await persist((d) => { if (picked === "inherit") delete d.model; else d.model = picked; }); }
     } else if (choice.startsWith("推理档位:")) {
       const picked: string | undefined = await ui.select("选择推理档位", [...ROLE_THINKING_LEVELS], { outline: true, initialIndex: Math.max(0, ROLE_THINKING_LEVELS.indexOf(role.thinking ?? "inherit")) });
-      if (picked) { persist(role, (d) => { if (picked === "inherit") delete d.thinking; else d.thinking = picked as RoleThinkingLevel; }); if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id); }
+      if (picked) { await persist((d) => { if (picked === "inherit") delete d.thinking; else d.thinking = picked as RoleThinkingLevel; }); }
     } else if (choice.startsWith("权限边界预设:")) {
       const preset = await ui.select("权限边界预设", PRESET_CHOICES, { outline: true });
       if (preset) {
         const ro = preset.startsWith("readonly");
         let clearedDefaultRo = false;
-        persist(role, (d) => {
+        const active = await persist((d) => {
           if (ro) { d.permissions.writable = []; d.permissions.protected = ["**"]; }
           else {
             delete d.permissions.writable; delete d.permissions.protected;
             if (isDefaultReadonlyToolList(d.permissions.tools)) { delete d.permissions.tools; clearedDefaultRo = true; }
           }
         });
+        if (!active) continue;
         ui.notify?.(ro ? `已切换 "${role.id}" 为纯只读预设（运行时仅允许只读工具，保留原工具白名单）` : `已切换 "${role.id}" 为可读写预设${clearedDefaultRo ? "（已恢复默认完整工具权限）" : ""}`, "info");
-        if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
       }
-    } else if (choice === "高级路径与工具设置") await openAdvancedRoleSettings(role.id, scope, deps, persist);
+    } else if (choice === "高级路径与工具设置") await openAdvancedRoleSettings(role.id, scope, deps);
     else if (choice === packsLabel) await editRolePacks(deps);
     else if (Object.hasOwn(roleFields, choice)) {
       const edit = await editRoleField(ui, role, choice as keyof typeof roleFields);
-      if (edit) {
-        persist(role, edit);
-        if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
-      }
+      if (edit) await persist(edit);
     } else if (choice === "编辑完整 YAML...") {
-      let draftYaml = role.source === scope && existsSync(role.filePath) ? readFileSync(role.filePath, "utf8") : serializeRoleYaml(stripRoleDraft(role));
-      while (true) {
-        const edited = await ui.editor(`YAML · ${role.id}.yaml (${scope})`, draftYaml);
-        if (edited === undefined) break;
-        draftYaml = String(edited);
-        try {
-          deps.writes.saveYaml(role.id, targetDirFor(deps, scope), scope, draftYaml);
-          deps.refreshRoles(); warnUntrustedProjectSave(deps, scope, role.id); if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
-          break;
-        } catch (err) { ui.notify?.(err instanceof Error ? err.message : String(err), "warning"); }
-      }
+      await editYaml(deps, role, scope, file, guard);
     } else if (choice === "拷贝为新角色...") {
       const clonedId = await openCloneRoleWizard(role, deps, scope);
       if (clonedId) { currentId = clonedId; scope = deps.getRoles().get(clonedId)?.source === "project" ? "project" : "global"; }
     } else if (choice.startsWith("保存位置:")) scope = scope === "global" ? "project" : "global";
     else if (choice === resetLabel && builtin && role.source !== "builtin") {
       const resetScope = role.source === "project" ? "project" : "global";
-      const confirmBody = hasGlobalFallback
-        ? `确定移除 "${role.id}" 的项目覆盖并回退到全局覆盖吗？`
-        : `确定移除 "${role.id}" 的${resetScope === "project" ? "项目" : "全局"}覆盖并恢复内置默认吗？`;
+      const confirmBody = `确定移除 ${role.filePath} 并回退到 ${fallback?.file ?? "内置默认"} 吗？`;
       if ((await ui.confirm?.(resetLabel, confirmBody)) === true) {
-        deps.writes.resetRoleOverride({ id: role.id, targetDir: targetDirFor(deps, resetScope) });
+        deps.writes.resetRoleOverride({ id: role.id, targetDir: targetDirFor(deps, resetScope), guard: sourceGuard });
         const refreshed = deps.refreshRoles().get(role.id);
         if (!refreshed) return;
         scope = refreshed.source === "project" ? "project" : "global";
         if (deps.getActiveRoleId() === role.id) await deps.activateRole(role.id);
       }
-    } else if (choice === "删除自定义角色" && (await confirmAndDeleteRole(role.id, deps))) return;
+    } else if (choice === "删除自定义角色" && (await confirmAndDeleteRole(role.id, deps, sourceGuard))) return;
   }
 }
 

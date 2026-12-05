@@ -9,6 +9,7 @@ import { reconcileJobs } from "../jobs/runner.ts";
 import { cloneRoleSpec, deleteCustomRole, discoverRoles, hasBuiltinRole, listUserVisibleRoles, scaffoldRoleFile, serializeRoleYaml } from "../roles/loader.ts";
 import { describeFlowStatusAndAction } from "../ui/flow-graph-view.ts";
 import { openFlowRoomOverlay } from "../ui/flow-room.ts";
+import { roleDefinitions } from "../roles/role-files.ts";
 import { studioRoleWrites, studioPackSettings } from "./studio-settings.ts";
 import { openRoleEditor, openRoleStudioHome, roleGroupBadge, type RoleStudioDeps } from "../ui/role-studio.ts";
 import { executeCancelFlow } from "./flow-tool.ts";
@@ -285,18 +286,19 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
         ws.refresh(ctx);
         const studioDeps = (): RoleStudioDeps => ({
           writes: studioRoleWrites, packs: studioPackSettings(ws, ctx, options.pluginLockPath),
-          cwd: ws.cwd, globalRolesDir: ws.globalRolesDir, builtinRolesDir: ws.builtinRolesDir, pi, ctx, isProjectTrusted: ws.isTrusted,
+          cwd: ws.cwd, get globalRolesDir() { return ws.globalRolesDir; }, builtinRolesDir: ws.builtinRolesDir, pi, ctx,
+          get isProjectTrusted() { return ws.isTrusted; },
           getRoles: () => ws.roles, refreshRoles: () => ws.refresh(ctx), getSettings: () => ws.settings,
           getActiveRoleId: () => ws.getSessionRoleId(ctx), activateRole: (id) => ws.applyActiveRole(id, ctx, true),
           syncActiveRole: () => ws.syncActiveRole(ctx),
         });
         const { head, rest } = splitHeadAndRest(args), trimmed = args.trim();
-        if (ctx?.hasUI && (!trimmed || head === "studio")) return openRoleStudioHome(studioDeps());
+        if (ctx?.hasUI && (!trimmed || head === "studio")) return await openRoleStudioHome(studioDeps());
         if (head === "edit") {
           if (!ctx?.hasUI) return ws.emitMessage(ctx, "Interactive UI required for /role edit.");
           const candidate = rest ? ws.roles.get(rest) : undefined;
           if (rest && (rest === "supervisor" || isInternalRole(candidate))) return ws.emitMessage(ctx, '角色 "supervisor" 为内部督导组件，请在 /settings → Plugins → omp-enhance 中配置。');
-          return candidate ? openRoleEditor(rest, studioDeps()) : openRoleStudioHome(studioDeps());
+          return await (candidate ? openRoleEditor(rest, studioDeps()) : openRoleStudioHome(studioDeps()));
         }
         if (!trimmed || head === "list") {
           const activeId = ws.getSessionRoleId(ctx), visible = listUserVisibleRoles(ws.roles);
@@ -318,7 +320,11 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           if (roleId === "supervisor") return ws.emitMessage(ctx, 'Role id "supervisor" is reserved for the internal supervisor.');
           try {
             const targetDir = flags.has("--project") ? path.join(ws.cwd, ".omp", "roles") : ws.globalRolesDir;
-            const created = scaffoldRoleFile({ id: roleId, description: desc.join(" "), targetDir, globalRolesDir: ws.globalRolesDir, readOnly: flags.has("--readonly"), overwrite: flags.has("--overwrite") });
+            const guard = studioRoleWrites.bindRoleWrite(studioDeps(), flags.has("--project") ? "project" : "global");
+            const created = scaffoldRoleFile({
+              id: roleId, description: desc.join(" "), targetDir, globalRolesDir: ws.globalRolesDir,
+              readOnly: flags.has("--readonly"), overwrite: flags.has("--overwrite"), guard,
+            });
             ws.refresh(ctx);
             const untrustedWarn = flags.has("--project") && !ws.isTrusted
               ? `\n⚠ 当前项目目录尚未信任，项目级角色暂未生效；请先执行 /coord trust ${ws.cwd}。` : "";
@@ -333,7 +339,11 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           if (!srcRole || isInternalRole(srcRole)) return ws.emitMessage(ctx, `Unknown source role "${srcId}".`);
           try {
             const targetDir = flags.has("--project") ? path.join(ws.cwd, ".omp", "roles") : ws.globalRolesDir;
-            const cloned = cloneRoleSpec({ sourceRole: srcRole, newId, description: desc.join(" "), targetDir, globalRolesDir: ws.globalRolesDir, overwrite: flags.has("--overwrite") });
+            const guard = studioRoleWrites.bindRoleWrite(studioDeps(), flags.has("--project") ? "project" : "global", srcRole);
+            const cloned = cloneRoleSpec({
+              sourceRole: srcRole, newId, description: desc.join(" "), targetDir, globalRolesDir: ws.globalRolesDir,
+              overwrite: flags.has("--overwrite"), guard,
+            });
             ws.refresh(ctx);
             const untrustedWarn = flags.has("--project") && !ws.isTrusted
               ? `\n⚠ 当前项目目录尚未信任，项目级角色暂未生效；请先执行 /coord trust ${ws.cwd}。` : "";
@@ -346,7 +356,13 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           const delId = toks.find((t) => !t.startsWith("--")) ?? "";
           if (!delId) return ws.emitMessage(ctx, "Usage: /role delete [--project|--global] <customRoleId>");
           try {
-            const removed = deleteCustomRole({ id: delId, cwd: ws.cwd, globalRolesDir: ws.globalRolesDir, builtinRolesDir: ws.builtinRolesDir, ...(delScope ? { scope: delScope } : {}) });
+            const role = ws.roles.get(delId);
+            const local = path.join(ws.cwd, ".omp", "roles");
+            const scope = delScope ?? (roleDefinitions(local, delId).length ? "project" : "global");
+            const guard = studioRoleWrites.bindRoleWrite(studioDeps(), scope, role);
+            const removed = deleteCustomRole({
+              id: delId, cwd: ws.cwd, globalRolesDir: ws.globalRolesDir, builtinRolesDir: ws.builtinRolesDir, scope, guard,
+            });
             ws.refresh(ctx); await ws.syncActiveRole(ctx);
             const fb = ws.roles.get(delId);
             return ws.emitMessage(ctx, `Deleted custom role "${delId}" (${removed.join(", ")})${fb ? `; now using [${fb.source}]` : ""}.`);
@@ -364,7 +380,7 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
         if (!role) return ws.emitMessage(ctx, `Unknown role "${roleIdToken}". Use /role list.`);
 
         if (!canRoleDispatch(role) && !forceForeground) {
-          if (ctx?.hasUI && typeof ctx?.ui?.select === "function") return openRoleEditor(role.id, studioDeps());
+          if (ctx?.hasUI && typeof ctx?.ui?.select === "function") return await openRoleEditor(role.id, studioDeps());
           return ws.emitMessage(ctx, [`# Role: ${role.id} [${role.source}] — ${role.description || role.name}`, `模型=${role.model ?? "inherit"} · 推理=${role.thinking ?? "inherit"}`, "提示: 后台专员由 /coord 总秘书自动调度，不会接管当前前台会话；如需定制模型请在 /role 面板配置。"].join("\n"));
         }
         await ws.applyActiveRole(role.id, ctx, true);

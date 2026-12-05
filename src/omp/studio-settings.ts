@@ -1,30 +1,17 @@
-import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
-import { isInternalRole } from "../core/policy.ts";
+import { bindConfigDir, configFileIdentity, replaceConfig, withConfigLocks } from "../core/config-write.ts";
+import { bindRoleWrite, writeRole } from "../roles/role-write.ts";
 import { loadEnhanceSettings, PLUGIN_NAME, resolveDefaultPluginLockPath } from "../core/settings.ts";
-import { cloneRoleSpec, deleteCustomRole, parseRoleYaml, resetRoleOverride, saveRoleSpec, scaffoldRoleFile } from "../roles/loader.ts";
+import { cloneRoleSpec, deleteCustomRole, resetRoleOverride, saveRoleSpec, scaffoldRoleFile } from "../roles/loader.ts";
 import type { PackSettings } from "../ui/role-packs.ts";
 import type { RoleStudioDeps } from "../ui/role-studio.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
-function replaceFile(file: string, text: string) {
-  mkdirSync(path.dirname(file), { recursive: true });
-  const temp = `${file}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temp, text, { flag: "wx", mode: lstatSync(file, { throwIfNoEntry: false })?.mode ?? 0o600 });
-    renameSync(temp, file);
-  } finally { rmSync(temp, { force: true }); }
-}
-
 export const studioRoleWrites: RoleStudioDeps["writes"] = {
-  scaffoldRoleFile, cloneRoleSpec, deleteCustomRole, resetRoleOverride, saveRoleSpec,
-  saveYaml(id, dir, scope, yaml) {
-    const file = path.join(dir, id + ".yaml");
-    const role = parseRoleYaml(yaml, scope, file);
-    if (isInternalRole(role)) throw new Error("Role Studio cannot mark user-visible roles as internal: true.");
-    replaceFile(file, yaml.endsWith("\n") ? yaml : yaml + "\n");
-    rmSync(path.join(dir, id + ".yml"), { force: true });
+  bindRoleWrite, scaffoldRoleFile, cloneRoleSpec, deleteCustomRole, resetRoleOverride, saveRoleSpec,
+  saveYaml(id, dir, scope, yaml, guard) {
+    return writeRole(id, dir, yaml.endsWith("\n") ? yaml : yaml + "\n", { scope, guard, visibleOnly: true });
   },
 };
 
@@ -34,14 +21,8 @@ function record(value: unknown, field: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function readSettings(file: string, project: boolean): string | undefined {
-  if (project && lstatSync(path.dirname(file), { throwIfNoEntry: false })?.isSymbolicLink()) {
-    throw new Error("项目 .omp 是符号链接，无法安全写入。");
-  }
-  const stat = lstatSync(file, { throwIfNoEntry: false });
-  if (!stat) return;
-  if (!stat.isFile()) throw new Error(`仅能编辑普通配置文件 · ${file}`);
-  return readFileSync(file, "utf8");
+function readSettings(file: string): string | undefined {
+  return configFileIdentity(file) ? readFileSync(file, "utf8") : undefined;
 }
 
 export function studioPackSettings(ws: ManagedWorkspace, ctx: unknown, pluginLockPath = resolveDefaultPluginLockPath()): PackSettings {
@@ -61,7 +42,8 @@ export function studioPackSettings(ws: ManagedWorkspace, ctx: unknown, pluginLoc
         return project ? active.enabled : loadEnhanceSettings({ cwd: ws.cwd, pluginLockPath, isProjectTrusted: false }).enabledPacks ?? [];
       };
       const selected = selection();
-      const original = readSettings(file, project);
+      const dir = path.dirname(file), checkDir = bindConfigDir(dir);
+      const original = readSettings(file);
       const root = record(original === undefined ? (project ? {} : { plugins: {} }) : JSON.parse(original), file);
       const settings = record(root.settings, "settings");
       const plugin = record(settings[PLUGIN_NAME], PLUGIN_NAME);
@@ -69,14 +51,21 @@ export function studioPackSettings(ws: ManagedWorkspace, ctx: unknown, pluginLoc
         path: file, selected, overridden: Object.hasOwn(plugin, "enabledPacks"),
         save(value) {
           // Confirmation may outlive a trust decision, an inherited value or an edit in another window.
-          if (JSON.stringify(selection()) !== JSON.stringify(selected) || readSettings(file, project) !== original) {
-            throw new Error("设置已变更，请重新打开后确认。");
-          }
+          const check = () => {
+            checkDir();
+            if (JSON.stringify(selection()) !== JSON.stringify(selected) || readSettings(file) !== original) {
+              throw new Error("设置已变更，请重新打开后确认。");
+            }
+          };
+          check();
           if (value === null) delete plugin.enabledPacks;
           else plugin.enabledPacks = value.join(",");
           settings[PLUGIN_NAME] = plugin;
           root.settings = settings;
-          replaceFile(file, JSON.stringify(root, null, 2) + "\n");
+          withConfigLocks([dir], locked => replaceConfig(file, JSON.stringify(root, null, 2) + "\n", () => {
+            check();
+            locked();
+          }));
           return status();
         },
       };

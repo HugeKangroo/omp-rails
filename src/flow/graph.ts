@@ -223,16 +223,21 @@ export function validateFlowGraph(input: {
     nodes: spec.nodes.map((n) => {
       const ws = effectiveWorkspaceByNode[n.id] ?? n.workspace ?? "inherit";
       const normalized = { ...n, workspace: ws, ...(ws === "worktree" && n.parentGroupId ? { worktreeGroup: n.parentGroupId } : {}) };
-      // Pin the chosen default so later patches and resumed flows cannot switch
-      // an existing merge to a newly installed dev. Missing defaults allow manual resolution.
-      if (n.kind === "merge" && n.merge && n.merge.resolverRoleId === undefined) {
-        const id = mergeResolverId(n.merge, key => roles.has(key));
-        if (id && !resolverRoleIssue(n.id, id, roles.get(id))) normalized.merge = { ...n.merge, resolverRoleId: id };
-      }
-      return normalized;
+      return bindMergeResolver(normalized, key => roles.get(key), false);
     }),
   };
   return { ok: issues.length === 0, issues, waveByNode, waves, effectiveWorkspaceByNode, hasWritableNodes, usesWorktree, leaseMode, ...(issues.length === 0 ? { normalizedSpec } : {}) };
+}
+
+// Bind new assignments before mixing in historical snapshots. Validation
+// may precede roster assembly. Admission is final, including manual fallback.
+export function bindMergeResolver(node: FlowNodeSpec, role: (id: string) => RoleSpec | undefined, final: boolean): FlowNodeSpec {
+  const merge = node.merge;
+  if (node.kind !== "merge" || !merge || merge.resolverRoleId !== undefined) return node;
+  const id = mergeResolverId(merge, key => !!role(key));
+  if (id && !resolverRoleIssue(node.id, id, role(id))) return { ...node, merge: { ...merge, resolverRoleId: id } };
+  if (!final || (merge.conflictPolicy && merge.conflictPolicy !== "spawn_resolver")) return node;
+  return { ...node, merge: { ...merge, conflictPolicy: "ask_human" } };
 }
 
 export function validateGraphPatch(input: {

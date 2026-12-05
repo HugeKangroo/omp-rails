@@ -336,6 +336,7 @@ export function createManagedWorkspace(
           initialHandoff: execInput.initialHandoff, observer: room.createObserver(fCtx), supervisor: ws.supervisorFor(fCtx),
           signal: execInput.signal, sessionPool, worktreeManager, onStateChange: (st, opts) => room.setGraphState(st, opts),
           getReuseAttestations: () => room.getPersistedMachineState()?.reuseAttestations,
+          getLiveRoles: () => ws.roles,
           registerLivePatchHandler: (h) => { activePatchTarget = h ? { flowId, handler: h } : null; },
         });
       } catch (err) {

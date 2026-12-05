@@ -1,4 +1,5 @@
 import type { ApplyResult, CommitChange, CommitRange } from "./git-delivery.ts";
+import { isDeepStrictEqual } from "node:util";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readGateMetrics } from "./gate-metrics.ts";
@@ -14,7 +15,7 @@ import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, Mandate, RoleSpec, VerificationCheckItem, VerificationEvidenceRecord } from "../core/types.ts";
 import { evaluateCheckAssertions } from "./check-assertions.ts";
 import { appendDecisionTrailRow } from "./decision-trail.ts";
-import { computeAncestorMap, computeDescendantMap, resolverRoleIssue, validateGraphPatch } from "./graph.ts";
+import { bindMergeResolver, computeAncestorMap, computeDescendantMap, resolverRoleIssue, validateGraphPatch } from "./graph.ts";
 import { isFlowTerminal, transitionFlow } from "./machine.ts";
 import { cloneState } from "./machine-helpers.ts";
 export {
@@ -177,8 +178,17 @@ export function snapshotReferencedRoles(
   return out;
 }
 
+// A role already used by the Flow retains its original prompt. Compare all
+// other fields, including provenance, permissions, workflow and exit contract.
+// A new merge resolver must match the entire authorized definition.
+function assignmentDefinition(role: RoleSpec, resolver: boolean) {
+  const { name, description, stance, method, contentSha256, ...contract } = role;
+  return JSON.parse(JSON.stringify(resolver ? role : contract));
+}
+
 export function applyLivePatchOnState(input: {
   state: FlowMachineState; flowId: string; cwd: string; patch: FlowGraphPatch;
+  authorizedRoles?: ReadonlyMap<string, RoleSpec>;
   baseRoles: ReadonlyMap<string, RoleSpec>; patchRoles?: ReadonlyMap<string, RoleSpec>;
   isGitRepo: boolean; isRoleReadOnly: (roleId: string) => boolean; nowIso: string;
   parkedNodeIds?: ReadonlySet<string>;
@@ -187,34 +197,38 @@ export function applyLivePatchOnState(input: {
   if (isFlowTerminal(input.state.status)) {
     return { result: { patched: false, error: `Flow "${input.flowId}" is already ${input.state.status} and cannot be patched.` } };
   }
-  const liveRoles = input.patchRoles ?? input.baseRoles;
+  const liveRoles = input.authorizedRoles ?? input.patchRoles ?? input.baseRoles;
   const revokedAdd = (input.patch.addNodes ?? []).find((n) => (n.kind ?? "role") === "role" && n.role && !liveRoles.has(n.role));
   if (revokedAdd) {
     const msg = `Node "${revokedAdd.id}" references unavailable or removed role "${revokedAdd.role}".`;
     return { result: { patched: false, invalidGraph: true, issues: [{ code: "unknown_role", nodeId: revokedAdd.id, message: msg }], error: msg } };
   }
   const mergedRoles = new Map<string, RoleSpec>(liveRoles);
-  // Internal batch patches supply only assigned workers. Freeze the optional
-  // resolver from the parent catalog too. External patches use the live roster.
-  for (const node of input.patch.addNodes ?? []) {
-    if (node.kind !== "merge") continue;
-    const explicit = node.merge?.resolverRoleId;
-    if (input.parkedNodeIds?.size) {
-      const id = explicit ?? mergeResolverId(node.merge, key => mergedRoles.has(key) || input.baseRoles.has(key));
-      const role = id && input.baseRoles.get(id);
-      if (id && role && !mergedRoles.has(id)) mergedRoles.set(id, role);
-    }
-    // A historical snapshot can serve an existing node, never authorize a new explicit assignment.
-    if (explicit !== undefined) {
-      const issue = resolverRoleIssue(node.id, explicit, mergedRoles.get(explicit));
+  // Internal batches receive a worker subset. Only they can consult the
+  // parent roster for a resolver. Historical snapshots never grant a new assignment.
+  const authorized = (id: string) => liveRoles.get(id) ?? (!input.authorizedRoles && input.parkedNodeIds?.size ? input.baseRoles.get(id) : undefined);
+  const patch = { ...input.patch, addNodes: input.patch.addNodes?.map(n => bindMergeResolver(n, authorized, true)) };
+  for (const node of patch.addNodes ?? []) {
+    const id = node.kind === "merge" ? node.merge?.resolverRoleId : node.role;
+    if (id === undefined) continue;
+    const role = authorized(id);
+    if (node.kind === "merge") {
+      const issue = resolverRoleIssue(node.id, id, role);
       if (issue) return { result: { patched: false, invalidGraph: true, issues: [issue], error: issue.message } };
     }
+    const resolver = node.kind === "merge";
+    const sameDefinition = (other?: RoleSpec) => !other || (role && isDeepStrictEqual(assignmentDefinition(other, resolver), assignmentDefinition(role, resolver)));
+    if (!sameDefinition(input.state.roleSnapshots?.[id]) || !sameDefinition(input.patchRoles?.get(id))) {
+      const message = 'Role "' + id + '" differs from its authorized definition. Use a distinct role ID for the new assignment.';
+      return { result: { patched: false, invalidGraph: true, issues: [{ code: "unknown_role", nodeId: node.id, message }], error: message } };
+    }
+    if (role) mergedRoles.set(id, role);
   }
   for (const [id, r] of Object.entries(input.state.roleSnapshots ?? {})) mergedRoles.set(id, r);
   const nodeStatuses = Object.fromEntries(Object.entries(input.state.nodes).map(([k, v]) => [k, v.status]));
   const prevIds = new Set(input.state.nodeOrder);
   const validated = validateGraphPatch({
-    currentSpec: input.state.spec, nodeStatuses, patch: input.patch, roles: mergedRoles, isGitRepo: input.isGitRepo,
+    currentSpec: input.state.spec, nodeStatuses, patch, roles: mergedRoles, isGitRepo: input.isGitRepo,
     ...(input.parkedNodeIds ? { parkedNodeIds: input.parkedNodeIds } : {}),
   });
   if (!validated.ok) {
@@ -226,7 +240,7 @@ export function applyLivePatchOnState(input: {
   const nextSpec = validated.normalizedSpec ?? patchedInput.spec;
   const preAddedIds = nextSpec.nodes.map((n) => n.id).filter((id) => !prevIds.has(id));
   input.onValidatedDraft?.(patchedInput, preAddedIds, nextSpec);
-  const out = transitionFlow(patchedInput, { type: "GRAPH_PATCH", patch: input.patch, validated }, input.nowIso, { isRoleReadOnly: input.isRoleReadOnly });
+  const out = transitionFlow(patchedInput, { type: "GRAPH_PATCH", patch, validated }, input.nowIso, { isRoleReadOnly: input.isRoleReadOnly });
   const addedNodeIds = out.state.nodeOrder.filter((id) => !prevIds.has(id));
   const isWp = addedNodeIds.some((id) => { const n = out.state.spec.nodes.find((x) => x.id === id); return n ? isWorkPackageNodeSpec(n) : id.startsWith("wp-"); });
   appendDecisionTrailRow(input.cwd, input.flowId, {

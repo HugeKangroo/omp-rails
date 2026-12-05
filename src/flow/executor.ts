@@ -47,6 +47,7 @@ export interface ExecuteFlowGraphInput {
   sessionPool?: RoleSessionPoolLike; worktreeManager?: WorktreeManagerLike;
   onStateChange?: (state: FlowMachineState, opts?: { strictPersist?: boolean }) => number | void;
   getReuseAttestations?: () => readonly MandateReuseAttestation[] | undefined;
+  getLiveRoles?: () => ReadonlyMap<string, RoleSpec>;
   registerLivePatchHandler?: (handler: LivePatchHandler | null) => void;
   propagateRunnerException?: boolean; enabledPacks?: readonly string[];
 }
@@ -459,6 +460,7 @@ export async function executeFlowGraph(
       const req = pendingPatches.shift()!;
       const applied = applyLivePatchOnState({
         state, flowId: input.flowId, cwd: input.cwd, patch: req.patch, baseRoles: input.roles, patchRoles: req.patchRoles,
+        authorizedRoles: input.getLiveRoles?.(),
         isGitRepo: input.worktreeManager ? input.worktreeManager.isGitRepo(input.cwd) : false, isRoleReadOnly: isRo, nowIso: nowIso(),
         ...(req.parkedNodeIds ? { parkedNodeIds: req.parkedNodeIds } : {}), ...(req.onValidatedDraft ? { onValidatedDraft: req.onValidatedDraft } : {}),
       });

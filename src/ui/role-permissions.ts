@@ -1,3 +1,4 @@
+import { resolveMcpGrant } from "../core/capabilities.ts";
 import { COMPANION_TOOL_NAMES, resolveRoleActiveTools } from "../core/policy.ts";
 import { ROLE_CAPABILITIES, type HostToolMeta, type RoleCapability, type RolePermissions, type RoleSpec } from "../core/types.ts";
 import { computeScrollWindow, padLeftCell as padCell, wrapPlainText } from "./kit.ts";
@@ -34,9 +35,12 @@ export async function editPermissions(role: RoleSpec, deps: RoleStudioDeps, scop
   const groups = mode === "capabilities";
   const converting = !groups && (p.capabilities !== undefined || p.tools === undefined);
   const items = groups ? [...ROLE_CAPABILITIES] : names;
-  const allowed = effective(p);
+  const allowed = effective(p), grant = resolveMcpGrant(p);
   const initial = new Set<string>(groups ? p.capabilities : converting
     ? [...names.filter(n => allowed.has(n)), ...(p.tools ?? [])] : p.tools);
+  if (!groups && grant === "all") for (const name of allowed) if (name.startsWith("mcp_")) initial.add(name);
+  if (groups && grant === "all") initial.add("mcp");
+  if (groups && grant === "off") initial.delete("mcp");
   const selected = new Set(initial);
   let unrestricted = false, clear = false, cursor = 0, showHelp = false;
   const dirty = () => converting || unrestricted || (clear && p[mode] === undefined)
@@ -45,11 +49,25 @@ export async function editPermissions(role: RoleSpec, deps: RoleStudioDeps, scop
   const permissions = (choice: Exclude<Choice, null>): RolePermissions => {
     const values = choice === unrestrictedChoice ? undefined : choice;
     const next = { ...p };
-    if (groups && values) next.capabilities = ROLE_CAPABILITIES.filter(c => values.includes(c));
-    else {
+    if (groups && values) {
+      next.capabilities = ROLE_CAPABILITIES.filter(c => values.includes(c));
+      if (initial.has("mcp") !== values.includes("mcp")) {
+        next.mcp = values.includes("mcp");
+        if (next.mcp && next.tools?.length === 0) delete next.tools;
+      }
+    } else {
       delete next.capabilities;
-      if (values) next.tools = values;
-      else delete next.tools;
+      if (values) {
+        next.tools = values;
+        // A closed or named grant must never become a wildcard by omission.
+        const selectedMcp = values.filter(t => t.startsWith("mcp_"));
+        if (selectedMcp.length || grant !== "off" || p.mcp !== undefined) {
+          next.mcp = selectedMcp.some(n => grant !== "off" || !initial.has(n));
+        }
+      } else {
+        delete next.tools;
+        next.mcp = grant === "all";
+      }
     }
     return next;
   };
@@ -128,15 +146,32 @@ export async function editPermissions(role: RoleSpec, deps: RoleStudioDeps, scop
   const next = permissions(chosen);
   const warning = chosen === unrestrictedChoice ? "\n将移除能力组和显式工具白名单，恢复角色默认工具规则。"
     : converting && p.capabilities ? "\n将从能力组转为显式工具列表，新增工具需单独勾选。" : "";
-  const message = [
-    `目标角色: ${role.id}`, `保存范围: ${scope}`, `原配置 · ${permissionSummary(p)}`,
-    `新配置 · ${permissionSummary(next)}${warning}`, "路径、禁用项及独立 MCP 设置仍生效。",
-  ].join("\n");
+  const after = resolveMcpGrant(next);
+  const message = permissionChanges(role, deps, next, scope, warning);
   if (ui.confirm) {
     if (await ui.confirm(`确认保存 "${role.id}" 的工具权限变更？`, message) !== true) return null;
-  } else if (groups || converting || chosen === unrestrictedChoice) {
+  } else if (groups || converting || chosen === unrestrictedChoice || JSON.stringify(grant) !== JSON.stringify(after)) {
     ui.notify?.("当前宿主无法确认权限模式切换，已放弃。", "warning");
     return null;
   }
   return next;
+}
+
+export function permissionChanges(role: RoleSpec, deps: RoleStudioDeps, next: RolePermissions, scope: string, warning = "") {
+  const p = role.permissions, grant = resolveMcpGrant(p), { available } = catalog(role, deps);
+  const after = resolveMcpGrant(next);
+  const describe = (g: ReturnType<typeof resolveMcpGrant>, p: RolePermissions) => g === "off" ? "MCP 关闭"
+    : g === "all" ? "MCP 全部（含未来新增），禁用 " + list(p.denyTools?.filter(t => t.startsWith("mcp_")) ?? [])
+    : "MCP 仅 " + list(g) + "（未来新增不自动加入）";
+  const changes = (mode: "foreground" | "stage") => {
+    const tools = (permissions: RolePermissions) => new Set(resolveRoleActiveTools({ ...role, permissions }, available, mode));
+    const before = tools(p), current = tools(next);
+    const added = [...current].filter(n => !before.has(n)), removed = [...before].filter(n => !current.has(n));
+    return (mode === "stage" ? "专员" : "前台") + "新增 " + list(added) + "，移除 " + list(removed);
+  };
+  return [
+    `目标角色: ${role.id}`, `保存范围: ${scope}`, `原配置 · ${permissionSummary(p)}`,
+    `新配置 · ${permissionSummary(next)}${warning}`, describe(grant, p) + " → " + describe(after, next),
+    changes("foreground"), changes("stage"), "按当前工具目录预览，仍受项目、路径和宿主限制。",
+  ].join("\n");
 }

@@ -1,5 +1,6 @@
 import { isFlowResumable } from "../core/flow-recovery.ts";
 import { requireRecovery } from "./recovery.ts";
+import { bindMergeResolver } from "./graph.ts";
 import { awaitResolution, resolutionFailure, spawnResolver } from "./merge-resolution.ts";
 import { beginApprovedSegment, budgetDecision, migrateBudgetPause } from "./budget-pause.ts";
 import { recordEventUsage } from "./usage-ledger.ts";
@@ -55,7 +56,8 @@ export function createInitialFlowState(input: {
   initialGoal?: string;
   nowIso: string;
 }): FlowMachineState {
-  const effectiveSpec = input.validation.normalizedSpec ?? input.spec;
+  const draft = input.validation.normalizedSpec ?? input.spec;
+  const effectiveSpec = { ...draft, nodes: draft.nodes.map(node => bindMergeResolver(node, id => input.roleSnapshots?.[id], true)) };
   const nodes: Record<string, FlowNodeRuntime> = {};
   for (const node of effectiveSpec.nodes) {
     nodes[node.id] = makeNodeRuntime(

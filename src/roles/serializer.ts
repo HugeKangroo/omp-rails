@@ -57,7 +57,7 @@ export function computeRoleContentSha256(role: Omit<RoleSpec, "source" | "filePa
     permissions: {
       ...(p.capabilities ? { capabilities: p.capabilities } : {}), tools: p.tools,
       ...(p.denyTools ? { denyTools: p.denyTools } : {}), writable: p.writable,
-      protected: p.protected, dispatch: p.dispatch ?? false, ...(p.mcp ? { mcp: true } : {}),
+      protected: p.protected, dispatch: p.dispatch ?? false, ...(p.mcp !== undefined ? { mcp: p.mcp } : {}),
     },
     exit: {
       requireToolEvidence: e.requireToolEvidence, requiredTools: e.requiredTools ?? null, requiredArtifacts: e.requiredArtifacts ?? null,

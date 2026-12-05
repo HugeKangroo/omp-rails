@@ -1,5 +1,5 @@
 import { formatExternalSource } from "../core/external-sources.ts";
-import { canRoleDelegateTo, canRoleDispatch, isCompanionTool, isHostToolPermitted, isInternalRole, isRoleReadOnly } from "../core/policy.ts";
+import { canRoleDelegateTo, canRoleDispatch, isCompanionTool, isHostToolPermitted, isInternalRole, isRoleReadOnly, roleAllowsMcp } from "../core/policy.ts";
 import { isVisionSpecialistRole } from "../core/settings.ts";
 import type { EpistemicItem, FlowUserSteer, HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
 
@@ -90,7 +90,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     "writable=" + (permissions.writable?.join(", ") || (permissions.writable ? "(none)" : "(unrestricted)")),
     "protected=" + (permissions.protected?.join(", ") || "(none)"),
     ...(permissions.dispatch && canUse("enhance_flow_start") ? ["dispatch=true"] : []),
-    ...(permissions.mcp && (!availableTools || availableTools.some(t => t.startsWith("mcp_"))) ? ["mcp=true"] : []),
+    ...(roleAllowsMcp(role) && (!availableTools || availableTools.some(t => t.startsWith("mcp_"))) ? ["mcp=true"] : []),
   ].join("; ");
   const externalLookupHint = formatExternalLookupHint(role, availableTools);
   const lines = [

@@ -1,4 +1,4 @@
-import { mergeResolverId } from "../core/graph-types.ts";
+import { usesMergeResolver } from "../core/graph-types.ts";
 import type { FlowCommand, FlowEvent, FlowMachineState, FlowNodeSpec } from "../core/graph-types.ts";
 import { resolveDelegatedRole, resolveNodeEffectiveRole } from "../core/scope.ts";
 import type { RoleSpec } from "../core/types.ts";
@@ -25,7 +25,7 @@ export function spawnResolver(
   state: FlowMachineState, merge: FlowNodeSpec, event: Extract<FlowEvent, { type: "MERGE_COMPLETED" }>,
   commands: FlowCommand[], now: string,
 ): boolean {
-  const checkout = event.checkout, role = mergeResolverId(merge.merge, id => !!state.roleSnapshots?.[id]);
+  const checkout = event.checkout, role = usesMergeResolver(merge.merge) && merge.merge?.resolverRoleId;
   if (!checkout || !role || state.repairRound >= state.maxRepairRounds) return false;
   const frozen = state.roleSnapshots?.[role];
   const effective = frozen && resolverRole(state, merge.id, frozen);
