@@ -1,16 +1,25 @@
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import path from "node:path";
+import { managedCheckout } from "../core/git-layout.ts";
 import { safeToken } from "../flow/change-refs.ts";
-import { redactTranscriptSecrets, resolveStageTranscriptRelPath } from "../core/transcript.ts";
+import { redactTranscriptSecrets, redactTruncatedTail } from "../core/log-redaction.ts";
+import { resolveStageTranscriptRelPath } from "../core/transcript.ts";
 import type { BackgroundJob } from "../core/types.ts";
 import type { FlowRoomSnapshot } from "../flow/state.ts";
 import type { FlowDrawerAction } from "../ui/flow-action-drawer.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
 const BYTES = 16 * 1024, LINES = 40;
-const clean = (text: string) => redactTranscriptSecrets(text.slice(-BYTES))
-  .replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, " ").split("\n").slice(-LINES).join("\n");
+function clean(text: string, truncated = false) {
+  if (text.length > BYTES) { text = text.slice(-BYTES); truncated = true; }
+  const safe = (truncated ? redactTruncatedTail(text) : redactTranscriptSecrets(text))
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, " ").split("\n").slice(-LINES).join("\n");
+  const bytes = Buffer.from(safe);
+  let start = Math.max(0, bytes.length - BYTES);
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++;
+  return bytes.toString("utf8", start);
+}
 
 // A copied checkpoint must not turn a log preview into an arbitrary file reader.
 async function logRoot(project: string, base: string, flowId: string) {
@@ -22,9 +31,7 @@ async function logRoot(project: string, base: string, flowId: string) {
     if (path.dirname(root) === root) throw new Error("日志不属于当前项目。");
     root = path.dirname(root);
   }
-  const parent = path.join(root, ".omp-enhance", "worktrees", safeToken(flowId));
-  const [node, ...subdir] = path.relative(parent, base).split(path.sep);
-  if (!node || node === ".." || subdir.join(path.sep) !== path.relative(root, project)) throw new Error("日志不属于当前任务的工作树。");
+  if (!managedCheckout(root, project, base, safeToken(flowId))) throw new Error("日志不属于当前任务的工作树。");
   return root;
 }
 
@@ -42,7 +49,7 @@ async function readTail(project: string, cwd: string, flowId: string, relative: 
     if (!stat.isFile() || stat.nlink !== 1) throw new Error("仅可预览普通日志文件。");
     const buffer = Buffer.alloc(Math.min(BYTES, stat.size));
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, stat.size - buffer.length);
-    return clean(buffer.toString("utf8", 0, bytesRead));
+    return clean(buffer.toString("utf8", 0, bytesRead), stat.size > buffer.length);
   } finally { await handle.close(); }
 }
 
@@ -60,8 +67,8 @@ export function logActions(ws: ManagedWorkspace, snapshot: () => FlowRoomSnapsho
       async run() {
         const latest = snapshot().stages.find(s => s.stageId === id);
         if (!latest || !snap.flowId) throw new Error("该阶段已不可用。");
-        const live = [latest.activeTool, ...latest.calls.slice(-12).map(c => [c.toolName, c.summary, c.outputSnippet?.slice(-2048)].filter(Boolean).join(" ")),
-          ...latest.notes.slice(-4), latest.assistantText?.slice(-2048)].filter(Boolean).join("\n");
+        const live = [latest.activeTool, ...latest.calls.slice(-12).map(c => [c.toolName, c.summary, c.outputSnippet].filter(Boolean).join(" ")),
+          ...latest.notes.slice(-4), latest.assistantText].filter(Boolean).join("\n");
         const relative = resolveStageTranscriptRelPath(snap.flowId, id);
         let text = "";
         try { text = await readTail(ws.cwd, ws.cwd, snap.flowId, relative); }

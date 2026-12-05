@@ -2,14 +2,18 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { FlowCommand, FlowEvent, FlowMachineState } from "../core/graph-types.ts";
 import type { EnhanceStore } from "../core/store.ts";
-import type { FlowStageTrace, HandoffEnvelope } from "../core/types.ts";
+import { createTrailVerifier } from "./trail-evidence.ts";
+import type { HandoffEnvelope } from "../core/types.ts";
 
 export const DECISION_TRAIL_HEADER = "ts\tphase\tdecision\twhy\tevidence\tresult";
 const FORMULA_PREFIX_RE = /^[=+\-@]/;
 
 export interface DecisionTrailRow { ts: string; phase: string; decision: string; why: string; evidence: string; result: string }
 export interface DecisionTrailAuditIssue { line: number; reason: string; row: DecisionTrailRow }
-export interface DecisionTrailAuditResult { ok: boolean; path: string; exists: boolean; rows: DecisionTrailRow[]; issues: DecisionTrailAuditIssue[] }
+export interface DecisionTrailAuditResult {
+  ok: boolean; path: string; exists: boolean; rows: DecisionTrailRow[]; issues: DecisionTrailAuditIssue[];
+  recordedExecutions?: number; recordedFailures?: number;
+}
 
 export function getDecisionTrailPath(cwd: string, flowId: string): string {
   const safeId = flowId.trim().replace(/[^a-zA-Z0-9._-]/g, "_") || "flow";
@@ -53,47 +57,34 @@ export function auditDecisionTrail(cwd: string, flowId: string, store?: EnhanceS
   if (!existsSync(filePath)) return { ok: false, path: filePath, exists: false, rows: [], issues: [] };
   const rows = readDecisionTrail(cwd, flowId);
   const issues: DecisionTrailAuditIssue[] = [];
-  const storeReady = Boolean(store && !store.isClosed());
-  const checkpoint = storeReady ? store!.getFlowCheckpoint(flowId) : null;
-  let stages: FlowStageTrace[] = [];
-  if (checkpoint) {
-    try { stages = JSON.parse(checkpoint.snapshotJson).stages ?? []; } catch { /* no matching stage below */ }
-  }
-  const byId = new Map(stages.map(stage => [stage.stageId, stage]));
+  const verifier = store && !store.isClosed() ? createTrailVerifier(store, flowId, sanitizeTsvCell) : null;
   rows.forEach((row, idx) => {
     const line = idx + 2;
     if (!row.phase || !row.decision || !row.result) issues.push({ line, reason: "Missing required phase/decision/result cell.", row });
     if (!row.evidence) issues.push({ line, reason: "Missing evidence pointer.", row });
-    else if (storeReady && row.evidence.startsWith("handoff:")) {
-      const hid = row.evidence.slice("handoff:".length).trim();
-      const env = hid && store!.getHandoff(hid);
+    else if (row.evidence.startsWith("handoff:")) {
       const issue = (reason: string) => issues.push({ line, reason, row });
-      if (!env) { issue(`Unverifiable handoff evidence "${row.evidence}" not found in store.`); return; }
-      if (checkpoint && env.mandateId !== checkpoint.mandateId) issue(`交接 ${hid} 属于另一项委托`);
-      if (env.nodeId && row.decision.startsWith("node:") && row.decision.slice(5) !== env.nodeId) issue(`交接节点不匹配 ${env.nodeId}`);
-      const stage = env.stageId ? byId.get(env.stageId) : undefined;
-      // Synthetic gates and legacy receipts can lack a recorded role turn.
-      if (checkpoint && env.stageId && !env.isGateHandoff && !stage) issue(`未找到交接阶段 stage_id=${env.stageId}`);
-      if (stage?.nodeId && env.nodeId && stage.nodeId !== env.nodeId) issue(`交接阶段与节点不匹配 ${stage.stageId}`);
-      for (const proof of env.verificationEvidence ?? []) {
-        if (proof.stageId && env.stageId && proof.stageId !== env.stageId) issue(`工具证据阶段不匹配 ${proof.stageId}`);
-        if (!stage || env.isGateHandoff) continue;
-        const call = stage.calls.find(c => c.toolCallId === proof.toolCallId);
-        if (!call || (call.stageId && call.stageId !== stage.stageId)
-          || (call.command && call.command !== proof.command) || (call.exitCode != null && call.exitCode !== proof.exitCode)) {
-          issue(`无法核对阶段 ${stage.stageId} 的工具证据 ${proof.toolCallId}`);
-        }
+      if (!verifier) issue("缺少任务存储，无法核对交接");
+      else {
+        try { verifier.verify(row.evidence.slice("handoff:".length).trim(), row, issue); }
+        catch { issue("交接记录不完整或格式错误，无法核验"); }
       }
+    } else if (["gate", "node_done", "node_rejected"].includes(row.phase)) {
+      issues.push({ line, reason: "缺少交接或门禁执行收据", row });
     }
   });
-  return { ok: issues.length === 0, path: filePath, exists: true, rows, issues };
+  return {
+    ok: rows.length > 0 && issues.length === 0, path: filePath, exists: true, rows, issues,
+    recordedExecutions: verifier?.executions.size, recordedFailures: verifier?.failures.size,
+  };
 }
 
 export function formatDecisionTrail(audit: DecisionTrailAuditResult, maxRows = 25): string {
   if (!audit.exists) return `未找到决策审计轨迹: ${audit.path}`;
-  const badge = audit.ok ? `✓ audited (${audit.rows.length} rows)` : `⚠ ${audit.issues.length} audit issue(s) across ${audit.rows.length} rows`;
+  const badge = !audit.rows.length ? "无可核验记录" : audit.ok ? `✓ audited (${audit.rows.length} rows)` : `⚠ ${audit.issues.length} audit issue(s) across ${audit.rows.length} rows`;
+  const counts = " · execution records matched: " + (audit.recordedExecutions ?? 0) + " · failed executions: " + (audit.recordedFailures ?? 0);
   const shown = audit.rows.slice(-maxRows);
-  const lines = [`Decision Trail · ${badge}`, `Path: ${audit.path}`];
+  const lines = [`Decision Trail · ${badge}` + counts, `Path: ${audit.path}`];
   for (const r of shown) lines.push(`- [${r.phase}] ${r.decision} → ${r.result} | why=${r.why} | ev=${r.evidence}`);
   for (const iss of audit.issues.slice(0, 5)) lines.push(`! line ${iss.line}: ${iss.reason}`);
   return lines.join("\n");

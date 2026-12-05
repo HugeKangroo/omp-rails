@@ -151,3 +151,22 @@ test("legacy unowned refs stay intact, with no automatic undo", async () => {
   expect(f.reopen().diff()).toContain("人工恢复");
   expect(git(f.cwd, "rev-parse", prefix + "/after")).toBe(f.state.mergedCommitSha!);
 }, 20_000);
+
+test("recreating a linked checkout at the same path cannot inherit its former undo authority", async () => {
+  const f = await preview(), dir = path.join(f.cwd, "recycled");
+  const add = () => git(f.cwd, "worktree", "add", "--detach", dir, "HEAD");
+  add();
+  const privateDir = git(dir, "rev-parse", "--absolute-git-dir");
+  const base = git(dir, "rev-parse", "HEAD"), index = git(dir, "write-tree");
+  const receipt = beginApply(dir, "recycled", base, f.state.mergedCommitSha!, index);
+  expect(planFlowChanges(dir, "recycled").undo).toBeDefined();
+  expect(readUndo(dir, "recycled")?.oid).toBe(receipt.oid);
+  git(f.cwd, "worktree", "remove", dir);
+  add();
+  expect(git(dir, "rev-parse", "--absolute-git-dir")).toBe(privateDir);
+  for (const name of ["old.txt", "new.txt"]) writeFileSync(path.join(dir, name), "reviewed\n");
+  expect(planFlowChanges(dir, "recycled").undo).toBeUndefined();
+  expect(readUndo(dir)).toBeUndefined();
+  expect(() => readUndo(dir, "recycled")).toThrow("另一工作树");
+  expect(git(dir, "for-each-ref", "--format=%(objectname)", "refs/omp-enhance-undo/recycled/receipt")).toBe(receipt.oid);
+}, 20_000);

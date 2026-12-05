@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { recordDiagnostic } from "../core/diagnostics.ts";
+import { resolveGitRootSync } from "../core/git-files.ts";
+import { managedCheckout, ownsGitCheckout } from "../core/git-layout.ts";
 import { jobSignalTarget } from "../core/job-process.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { BackgroundJob } from "../core/types.ts";
@@ -77,13 +79,11 @@ export function pruneJobFiles(store: EnhanceStore, keep = 50) {
   const parent = path.dirname(path.resolve(store.dbPath));
   const workspace = canonical(path.basename(parent) === ".omp-enhance" ? path.dirname(parent) : parent);
   if (!workspace) return;
-  const worktrees = path.join(workspace, ".omp-enhance", "worktrees");
-  const localTrees = canonical(worktrees) === worktrees;
   const byRoot = new Map<string, BackgroundJob[]>();
   for (const job of store.listJobs(undefined, 0)) {
     if (!job.endedAt || !["completed", "failed", "cancelled"].includes(job.status)) continue;
     const root = canonical(job.cwd);
-    if (!root || (root !== workspace && !(localTrees && root.startsWith(worktrees + path.sep)))) continue;
+    if (!root) continue;
     const list = byRoot.get(root) ?? [];
     list.push(job);
     byRoot.set(root, list);
@@ -92,8 +92,14 @@ export function pruneJobFiles(store: EnhanceStore, keep = 50) {
     if (jobs.length <= keep) continue;
     const base = path.join(cwd, ".omp-enhance"), dir = path.join(base, "jobs");
     try {
-      let current = workspace;
-      const owned = path.relative(workspace, dir).split(path.sep).every(segment => {
+      const repo = cwd === workspace ? null : resolveGitRootSync(workspace);
+      const root = repo ?? workspace;
+      if (cwd !== workspace) {
+        if (repo ? !ownsGitCheckout(repo, workspace, cwd) : !managedCheckout(root, workspace, cwd) || resolveGitRootSync(cwd)) continue;
+      }
+      let current = root;
+      const owned = path.relative(root, dir).split(path.sep).every(segment => {
+        if (!segment || segment === "..") return false;
         current = path.join(current, segment);
         return lstatSync(current, { throwIfNoEntry: false })?.isDirectory() === true;
       });

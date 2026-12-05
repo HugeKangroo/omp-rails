@@ -4,27 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { snapshotSinglePathSync, verifyArtifactDigest, type SnapshotEntry } from "../core/fs.ts";
 
-export function runGit(cwd: string, args: readonly string[], extraEnv?: Record<string, string>) {
-  const res = spawnSync("git", ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", ...args], {
-    cwd, encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...extraEnv },
-  });
-  return {
-    ok: !res.error && res.status === 0, stdout: (res.stdout ?? "").trim(), raw: res.stdout ?? "",
-    stderr: res.error?.message ?? (res.stderr ?? "").trim(), status: res.status ?? 1,
-  };
-}
-
-export function git(cwd: string, args: readonly string[]): string {
-  const result = runGit(cwd, args);
-  if (!result.ok) throw new Error(`git ${args[0]} failed: ${result.stderr}`);
-  return result.raw;
-}
-
-export function resolveGitLayout(cwd: string) {
-  const gitRoot = git(cwd, ["rev-parse", "--show-toplevel"]).replace(/\n$/, "");
-  const relSubdir = git(cwd, ["rev-parse", "--show-prefix"]).replace(/\/?\n$/, "");
-  return { gitRoot, relSubdir };
-}
+import { git, resolveGitLayout, runGit } from "../core/git-layout.ts";
+export { git, resolveGitLayout, runGit };
 
 function withScratch<T>(fn: (file: string) => T): T {
   const dir = mkdtempSync(path.join(tmpdir(), "omp-git-"));

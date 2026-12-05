@@ -1,6 +1,7 @@
 import { isFlowResumable } from "../core/flow-recovery.ts";
 import { requireRecovery } from "./recovery.ts";
 import { bindMergeResolver } from "./graph.ts";
+import { gateReceipt } from "./gate-receipt.ts";
 import { awaitResolution, resolutionFailure, spawnResolver } from "./merge-resolution.ts";
 import { beginApprovedSegment, budgetDecision, migrateBudgetPause } from "./budget-pause.ts";
 import { recordEventUsage } from "./usage-ledger.ts";
@@ -451,7 +452,10 @@ export function transitionFlow(
         entry: {
           nodeId: event.nodeId, kind: "gate_result", speaker: event.nodeId, target: "all",
           text: metrics ? `${summary} metrics=${JSON.stringify(metrics)}` : summary,
-          ...(metrics ? { metadata: { metrics } } : {}),
+          metadata: {
+            ...(metrics ? { metrics } : {}),
+            ...(event.handoff ? { receipt: gateReceipt(event.handoff, event.evidence, event.passed) } : {}),
+          },
         },
       });
       if (event.passed) {

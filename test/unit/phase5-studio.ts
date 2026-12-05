@@ -78,7 +78,7 @@ export function studioTests() {
     const selectQueue: Array<string | undefined> = [
       "+ 新建自定义专员...",
       "project (.omp/roles)",
-      "readonly (纯只读验证，受保护路径 **)",
+      "readonly (工作区只读，保留已授权 MCP，外部操作仍可能写入)",
       "@slow",
       "高级路径与工具设置",
       `可用工具列表: [${[...DEFAULT_READONLY_TOOLS].join(", ")}]`,

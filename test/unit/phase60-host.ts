@@ -355,3 +355,33 @@ test("active cancellation rechecks ownership before aborting the local runner", 
   await expect(cancel({}, id, cp.stateVersion!)).rejects.toThrow("执行权");
   expect(room.getAbortSignal()?.aborted).toBe(false);
 });
+
+test("stage and job tails scrub nested fields, split Authorization and incomplete credentials before display", async () => {
+  const f = fixture("interrupted", { stages: [trace()] });
+  const log = path.join(f.cwd, ".omp-enhance/jobs/job.log");
+  mkdirSync(path.dirname(log), { recursive: true });
+  f.store.saveJob({
+    jobId: "job", mandateId: f.mandate.id, hypothesisId: null, command: "work", cwd: f.cwd, pid: 0, pgid: 0,
+    logPath: log, exitFilePath: log + ".exit", status: "running", exitCode: null, startedAt: now(), endedAt: null,
+  });
+  const actions = (await f.open()).actions.filter(a => a.kind === "log");
+  expect(actions.length).toBe(2);
+  for (const content of [
+    'token=LEAK\n{"nested":[{"api_key":"LEAK","token":{"v":"LEAK"},"msg":"诊断"}]}\nAuthorization: Basic\nLEAK\n',
+    JSON.stringify({ message: JSON.stringify({ apiKey: "LEAK", detail: "诊断" }) }),
+    'prefix {"to\\u006ben":"LEAK\\\" LEAK","detail":"诊断"}',
+    '诊断\n{\n"password":\n"LEAK\\\" LEAK",\n"authorization":"Bearer LEAK"\n}\n',
+    '诊断\n{"token":"unterminated LEAK\nLEAK',
+    'Authorization: Bearer ' + 'LEAK'.repeat(5000) + '\nold\n诊断',
+    'LEAK'.repeat(5000) + '\nAuthorization:\nLEAK\n诊断',
+    '{"token":"' + 'LEAK'.repeat(5000) + '\nLEAK\nLEAK\nLEAK"}\n诊断',
+  ]) {
+    f.save({ stages: [{ ...trace(), assistantText: content }] });
+    writeFileSync(log, content);
+    for (const action of actions) {
+      const preview = await action.run();
+      expect(preview).not.toContain("LEAK");
+      expect(preview).toContain("诊断");
+    }
+  }
+});

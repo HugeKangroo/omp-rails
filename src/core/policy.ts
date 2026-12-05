@@ -1,3 +1,4 @@
+import { isCommandObservation, jobResult } from "./command-observation.ts";
 import { commandJson, numericMetrics } from "./json-metrics.ts";
 import { ToolActivity } from "./tool-activity.ts";
 import { WorkspaceSnapshotCursor } from "./snapshot-cursor.ts";
@@ -357,7 +358,7 @@ function extractToolOutcomeMeta(
   toolName: string, args: unknown,
   event: { toolCallId?: string; isError?: boolean; result?: unknown; output?: unknown; details?: unknown; exitCode?: number | null },
   accessedAt: string,
-): Pick<ObservedToolCall, "command" | "exitCode" | "metrics" | "outputSnippet" | "isBackgroundLaunch" | "externalSources" | "subagentRole" | "subagentSummary" | "executionOutcome"> {
+): Pick<ObservedToolCall, "command" | "jobId" | "exitCode" | "metrics" | "outputSnippet" | "isBackgroundLaunch" | "externalSources" | "subagentRole" | "subagentSummary" | "executionOutcome"> {
   const rec = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
   const isExec = toolName === "bash" || toolName === "enhance_job";
   const rawCmd = isExec ? ([rec.command, rec.cmd].find((v): v is string => typeof v === "string" && Boolean(v.trim()))?.trim()) : undefined;
@@ -372,19 +373,16 @@ function extractToolOutcomeMeta(
 
   let exitCode: number | null | undefined = event.exitCode;
   if (exitCode === undefined && details) exitCode = typeof details.exitCode === "number" ? details.exitCode : (typeof details.code === "number" ? details.code : undefined);
-  if (exitCode === undefined && toolName === "enhance_job" && rawText.startsWith("{")) {
-    try {
-      const p = JSON.parse(rawText) as { exitCode?: unknown; status?: unknown; job?: { exitCode?: unknown; status?: unknown } };
-      const jc = typeof p.exitCode === "number" ? p.exitCode : (typeof p.job?.exitCode === "number" ? p.job.exitCode : undefined);
-      if (jc !== undefined) exitCode = jc; else if (p.status === "running" || p.job?.status === "running") exitCode = null;
-    } catch {}
-  }
+  const job = toolName === "enhance_job" ? jobResult(rawText) : undefined;
+  const terminalJob = job?.status === "completed" || job?.status === "failed";
+  if (job?.status && !terminalJob) exitCode = null;
+  else if (exitCode === undefined && job?.exitCode !== undefined) exitCode = job.exitCode;
   // A read/search result may quote another command's exit message.
   if (isExec && exitCode === undefined && rawText) { const m = /(?:Exit code:|exited with code)\s*(-?\d+)/i.exec(rawText); if (m) exitCode = Number.parseInt(m[1]!, 10); }
   if (exitCode === undefined && (isExec || event.result !== undefined || event.output !== undefined)) exitCode = isBackgroundLaunch ? null : (event.isError || isSyntheticNotExecuted ? 1 : 0);
   const executionOutcome: ObservedToolCall["executionOutcome"] = isSyntheticNotExecuted
     ? "not_executed"
-    : (event.isError || (typeof exitCode === "number" && exitCode !== 0))
+    : (event.isError || job?.status === "failed" || (typeof exitCode === "number" && exitCode !== 0))
       ? "error"
       : "ok";
   const okOutcome = executionOutcome === "ok";
@@ -394,6 +392,7 @@ function extractToolOutcomeMeta(
   return {
     executionOutcome,
     ...(toolName === "read" ? extractTruncationMeta(rawText, details, rec) : {}),
+    ...(terminalJob && job.jobId && typeof exitCode === "number" && job.exitCode === exitCode ? { jobId: job.jobId } : {}),
     ...(rawCmd !== undefined ? { command: rawCmd } : {}), ...(exitCode !== undefined ? { exitCode } : {}),
     ...(Object.keys(metrics).length ? { metrics } : {}),
     ...(outputSnippet !== undefined ? { outputSnippet } : {}), ...(isBackgroundLaunch ? { isBackgroundLaunch: true } : {}),
@@ -477,7 +476,7 @@ export class TurnTracker {
     const accessedAt = new Date(endedMs).toISOString(), meta = extractToolOutcomeMeta(event.toolName, effArgs, { ...event, toolCallId }, accessedAt);
     const touchedPaths = extractObservedTouchedPaths(cwd, event.toolName, effArgs);
     const okExec = meta.executionOutcome === "ok";
-    const captureTree = (event.toolName === "bash" || event.toolName === "enhance_job") && okExec && !meta.isBackgroundLaunch && (meta.exitCode === undefined || meta.exitCode === 0);
+    const captureTree = isCommandObservation({ toolName: event.toolName, ...meta });
     const base = this.cursor?.snapshot ?? this.baseline;
     const edit = Object.hasOwn(WRITE_TOOLS, event.toolName);
     const mutating = edit || event.toolName === "bash" || event.toolName === "enhance_job";
@@ -495,7 +494,7 @@ export class TurnTracker {
     const readDigests = okExec ? captureReadToolDigests(cwd, event.toolName, touchedPaths, extractToolResultText(event.result, event.output), preShas, this.baseline) : {};
     if (okExec && edit) {
       for (const rel of touchedPaths) writtenDigests[rel] = snapshotSinglePathSync(path.resolve(cwd, rel))?.sha256 ?? null;
-    } else if (curSnap && base && meta.command) {
+    } else if (okExec && curSnap && base && meta.command) {
       for (const [rel, ent] of curSnap) if (base.get(rel)?.sha256 !== ent.sha256 && isExplicitBashWriteTarget(meta.command, rel)) writtenDigests[rel] = ent.sha256;
       for (const rel of base.keys()) if (!curSnap.has(rel) && isExplicitBashWriteTarget(meta.command, rel)) writtenDigests[rel] = null;
     }

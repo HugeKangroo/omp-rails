@@ -63,7 +63,7 @@ export function pinPreview(root: string, id: string, base: string, tip: string, 
   });
   if (authorization) {
     const ref = saved + "/authorization";
-    const blob = writeRecord(root, { owner: identity(root), id, ...pair, tip, authorization });
+    const blob = writeRecord(root, { owner: identity(root, true), id, ...pair, tip, authorization });
     const old = directRef(root, ref, "blob");
     // Re-publication is allowed only for exactly the same reviewed candidate.
     commands.push(old ? `verify ${ref} ${blob}` : `create ${ref} ${blob}`);
@@ -82,7 +82,7 @@ export function checkPreview(root: string, id: string, branch: string, tip: stri
   }
   const proof = directRef(root, saved + "/authorization", "blob");
   const expected = { owner: identity(root), id, base: frozen.base, index: frozen.index, tip, authorization: frozen.authorization };
-  if (!proof || !frozen.authorization || git(root, ["cat-file", "blob", proof]) !== JSON.stringify(expected)) {
+  if (!proof || !expected.owner.instance || !frozen.authorization || git(root, ["cat-file", "blob", proof]) !== JSON.stringify(expected)) {
     throw new Error("预览缺少匹配的终验授权或工作树身份，不能安全应用。");
   }
   if (!frozen.base || !frozen.index || refs.get(base) !== frozen.base || refs.get(index) !== frozen.index) throw new Error("预览基线已变化或缺失");
@@ -90,8 +90,18 @@ export function checkPreview(root: string, id: string, branch: string, tip: stri
 
 // Ordinary refs are shared by linked worktrees. Bind their contents to the
 // private git directory as well as the exact project, including its subpath.
-function identity(cwd: string) {
-  return { project: realpathSync(cwd), gitDir: realpathSync(git(cwd, ["rev-parse", "--absolute-git-dir"]).replace(/\n$/, "")) };
+function identity(cwd: string, create = false) {
+  // Both paths can be reused after "git worktree remove". Git keeps this
+  // namespace private to the lifetime of one checkout. Reads never mint it.
+  const ref = "refs/worktree/omp-enhance-instance";
+  let instance = directRef(cwd, ref, "blob") ?? null;
+  if (create && !instance) {
+    instance = writeRecord(cwd, randomUUID());
+    transaction(cwd, ["create " + ref + " " + instance]);
+  }
+  return {
+    project: realpathSync(cwd), gitDir: realpathSync(git(cwd, ["rev-parse", "--absolute-git-dir"]).replace(/\n$/, "")), instance,
+  };
 }
 
 function writeRecord(root: string, value: unknown) {
@@ -119,7 +129,7 @@ function owned(root: string, id: string, skipForeign: boolean): UndoPair | undef
   const oid = refs.get(p + "/receipt");
   if (!oid) throw new Error("旧撤回快照没有可核对的工作树身份，请人工恢复。");
   const r = JSON.parse(git(root, ["cat-file", "blob", oid])) as Receipt;
-  if (JSON.stringify(r.owner) !== JSON.stringify(identity(root))) {
+  if (!r.owner?.instance || JSON.stringify(r.owner) !== JSON.stringify(identity(root))) {
     if (skipForeign) return;
     throw new Error("撤回快照属于另一工作树或项目。");
   }
@@ -155,7 +165,7 @@ function pins(r: Receipt) {
 
 export function beginApply(root: string, flowId: string, before: string, after: string, index: string): UndoPair {
   const r: Receipt = {
-    owner: identity(root), operation: randomUUID(), created: Date.now(), flowId, phase: "applying",
+    owner: identity(root, true), operation: randomUUID(), created: Date.now(), flowId, phase: "applying",
     before: requireObject(root, before), after: requireObject(root, after), index: requireObject(root, index, "tree"),
   };
   const oid = writeRecord(root, r), p = undoPrefix(flowId);

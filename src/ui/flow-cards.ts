@@ -249,8 +249,9 @@ export function buildDecisionTrailViewLines(cwd: string, flowId: string | null, 
   try { audit = read(flowId); }
   catch (error) { return wrapPlainText(`决策审计不可用 · ${String(error)}`, w, 3); }
   if (!audit.exists) return ["尚未生成决策审计轨迹 (decisions.tsv)", ...wrapPlainText(`预期路径: ${audit.path}`, w, 2)];
-  const badge = audit.ok ? `✓ 审计通过 (${audit.rows.length} 条)` : `⚠ ${audit.issues.length} 项异常 (${audit.rows.length} 条)`;
-  const out = [`决策轨迹 · ${badge}`, ...wrapPlainText(`路径: ${audit.path}`, w, 2), "─".repeat(Math.min(36, w))];
+  const counts = "执行记录匹配 " + (audit.recordedExecutions ?? 0) + " 项，含失败 " + (audit.recordedFailures ?? 0) + " 项";
+  const badge = !audit.rows.length ? "无可核验记录" : audit.ok ? `✓ 审计通过 (${audit.rows.length} 条)` : `⚠ ${audit.issues.length} 项异常 (${audit.rows.length} 条)`;
+  const out = [`决策轨迹 · ${badge}`, ...wrapPlainText(counts, w, 2), ...wrapPlainText(`路径: ${audit.path}`, w, 2), "─".repeat(Math.min(36, w))];
   for (const r of audit.rows.slice(-25)) {
     out.push(...wrapPlainText(`[${r.phase}] ${r.decision} → ${r.result} | why=${r.why} | ev=${r.evidence}`, w, 3));
   }

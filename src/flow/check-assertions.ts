@@ -5,6 +5,7 @@ import type { FlowNodeSpec } from "../core/graph-types.ts";
 import { resolveSafeTargetRealpath } from "../core/fs.ts";
 import { mergeExitContracts } from "../core/scope.ts";
 import type { GateMetrics } from "./gate-metrics.ts";
+import { commandSucceeded } from "../core/command-observation.ts";
 import { extractUnderlyingTestCmd } from "./evidence.ts";
 
 export { parseCheckAssertionsInput } from "../core/assertions.ts";
@@ -118,7 +119,9 @@ export function evaluateCheckAssertions(input: {
   workspaceRoot?: string; gateMetrics?: GateMetrics; gateStdout?: string; gateCommand?: string; stageId?: string; currentTreeFp?: string; scope?: VerificationScope;
 }): { checks: VerificationCheckItem[]; failures: string[]; pending: string[] } {
   const checks: VerificationCheckItem[] = [], failures: string[] = [], pending: string[] = [];
-  const validCalls = input.observedCalls.filter((c) => !c.isError && !c.isBackgroundLaunch && (c.toolName === "bash" || c.toolName === "enhance_job") && (c.exitCode === undefined || c.exitCode === 0) && (!input.stageId || !c.stageId || c.stageId === input.stageId) && (!input.currentTreeFp || !c.testedTreeFingerprint || c.testedTreeFingerprint === input.currentTreeFp));
+  const validCalls = input.observedCalls.filter(c => commandSucceeded(c)
+    && (!input.stageId || !c.stageId || c.stageId === input.stageId)
+    && (!input.currentTreeFp || !c.testedTreeFingerprint || c.testedTreeFingerprint === input.currentTreeFp));
 
   for (const a of input.assertions) {
     const expectedRule = `${a.field ?? "output"} ${a.op} ${String(a.value)}`, req = a.required !== false;

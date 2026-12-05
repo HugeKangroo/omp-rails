@@ -1,3 +1,5 @@
+import { redactStructuredValue } from "./log-redaction.ts";
+export { redactTranscriptSecrets } from "./log-redaction.ts";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { recordDiagnostic } from "./diagnostics.ts";
@@ -23,27 +25,6 @@ export interface StageTranscriptInput {
   error?: string | null;
   readOnlyIsolationMode?: ReadOnlyIsolationMode;
   maxRetainedFlows?: number;
-}
-
-export function redactTranscriptSecrets(raw: string): string {
-  return raw
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]")
-    .replace(/\b([A-Za-z0-9_]*?(?:api[_-]?key|token|secret|password|authorization))\s*([=:])\s*(["']?)([^\s"'\\,;}\]&]+)\3/gi, "$1$2$3[REDACTED]$3")
-    .replace(/(https?:\/\/)([^/@\s:]+):([^/@\s]+)@/gi, "$1[REDACTED]:[REDACTED]@");
-}
-
-function redactStructuredValue<T>(val: T): T {
-  if (typeof val === "string") return redactTranscriptSecrets(val) as unknown as T;
-  if (Array.isArray(val)) return val.map((item) => redactStructuredValue(item)) as unknown as T;
-  if (val && typeof val === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      out[k] = redactStructuredValue(v);
-    }
-    return out as T;
-  }
-  return val;
 }
 
 function ensureEnhanceGitignore(projectCwd: string): void {
@@ -216,7 +197,7 @@ export function formatStageTranscriptPreview(projectCwd: string, relOrAbsPath: s
     const out: string[] = [];
     for (const raw of rawLines) {
       let row: any;
-      try { row = JSON.parse(raw); } catch { continue; }
+      try { row = redactStructuredValue(JSON.parse(raw)); } catch { continue; }
       if (row.kind === "stage_meta") {
         out.push(`=== 阶段 ${row.stageId} · 专员=${row.roleId} (${row.modelLabel}) ===`);
       } else if (row.kind === "message") {

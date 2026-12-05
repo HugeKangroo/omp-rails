@@ -1,10 +1,11 @@
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import type { FlowMachineState } from "../core/graph-types.ts";
 import type { PersistedFlowCheckpoint } from "../core/types.ts";
-import { checkPreview, directRef, flowRefPrefix, readUndo, requireObject, safeToken, sameUndo } from "./change-refs.ts";
+import { checkPreview, readUndo, safeToken, sameUndo } from "./change-refs.ts";
 import { collectDeliveryExpectations, verifyCandidateObjects, verifyWorkspaceDelivery } from "./delivery-verify.ts";
-import { describeCommitDiff, git, resolveGitLayout, runGit } from "./git-delivery.ts";
+import { pausedDiff, rangeDiff } from "./flow-read-diff.ts";
+import { describeCommitDiff, resolveGitLayout, runGit } from "./git-delivery.ts";
 import { verifyPreviewAuthority, withManualPublication } from "./publication-authority.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import { createGitWorktreeManager, undoFlowChanges } from "./worktree.ts";
@@ -13,59 +14,6 @@ interface WritePlan { detail: string; run: () => string; phase?: import("./chang
 export interface FlowChangePlan { flowId: string; diff: () => string; apply?: WritePlan; undo?: WritePlan }
 
 const unavailable = (flowId: string, reason: string): FlowChangePlan => ({ flowId, diff: () => reason });
-const diffArgs = ["--no-optional-locks", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv"];
-const display = (text: string) => text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "�");
-function clipped(text: string) {
-  return display(text.length > 12_000 ? text.slice(0, 12_000) + "\n…（已截断）" : text);
-}
-
-function rangeDiff(cwd: string, base: string, tip: string) {
-  const patch = git(cwd, [...diffArgs, base, tip, "--", "."]);
-  return clipped(`${base} → ${tip}\n${patch || "无文件差异"}`);
-}
-
-// Only inspect a detached checkout owned by this project and Flow. A saved
-// path is a hint, never authority to read an arbitrary working directory.
-function pausedDiff(cwd: string, state: FlowMachineState) {
-  const { gitRoot, relSubdir } = resolveGitLayout(cwd);
-  const base = directRef(cwd, flowRefPrefix(state.flowId) + "/base");
-  if (!base) return "缺少可核对的任务基线，无法展示差异。";
-  if (state.pendingLanding) {
-    if (state.pendingLanding.baseRef !== base) throw new Error("待交付基线不匹配");
-    return rangeDiff(cwd, base, requireObject(cwd, state.pendingLanding.candidateCommitSha));
-  }
-  const root = path.join(gitRoot, ".omp-enhance", "worktrees", safeToken(state.flowId));
-  const paths = new Set([path.join(root, "_flow", relSubdir)]);
-  for (const node of Object.values(state.nodes)) {
-    const dir = node.pendingConflict?.worktreePath ?? node.worktreePath;
-    if (dir) paths.add(dir);
-  }
-  const common = (dir: string) => git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
-  const sections: string[] = [];
-  for (const dir of paths) {
-    if (!existsSync(dir)) continue;
-    const actual = realpathSync(dir), relative = path.relative(root, actual);
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) continue;
-    const layout = resolveGitLayout(actual);
-    if (path.dirname(layout.gitRoot) !== root || layout.relSubdir !== relSubdir || common(actual) !== common(cwd)
-        || runGit(actual, ["symbolic-ref", "-q", "HEAD"]).status !== 1) continue;
-    const patch = git(actual, [...diffArgs, base, "--", "."]);
-    const untracked = git(actual, ["ls-files", "--others", "--exclude-standard", "--", "."]);
-    sections.push(`未交付现场 ${relative}\n${patch || "无已跟踪差异"}${untracked ? "\n未跟踪文件（仅列名）\n" + untracked : ""}`);
-    if (sections.join("\n").length > 12_000) break;
-  }
-  if (!sections.length) {
-    const prefix = flowRefPrefix(state.flowId) + "/nodes/";
-    for (const [id, node] of Object.entries(state.nodes)) {
-      const ref = node.commitRef, tip = node.commitSha;
-      if (!ref || !tip || !ref.startsWith(prefix) || directRef(cwd, ref) !== tip) continue;
-      sections.push(`节点 ${id} 的未交付候选\n${rangeDiff(cwd, base, tip)}`);
-      if (sections.join("\n").length > 12_000) break;
-    }
-  }
-  return sections.length ? clipped(sections.join("\n")) : "未找到可核对的候选或任务工作树，无法展示差异。";
-}
-
 function impact(cwd: string, from: string, to: string) {
   const labels = { added: "新增", modified: "修改", deleted: "删除" };
   const { gitRoot, relSubdir } = resolveGitLayout(cwd);

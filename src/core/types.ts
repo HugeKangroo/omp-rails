@@ -158,7 +158,7 @@ export interface ObservedToolCall {
   metrics?: Record<string, number>;
   toolCallId: string; toolName: string; isError: boolean; touchedPaths: string[]; timestamp: string;
   executionOutcome?: "ok" | "error" | "not_executed" | "unknown";
-  summary?: string; command?: string; exitCode?: number | null; outputSnippet?: string;
+  summary?: string; command?: string; jobId?: string; exitCode?: number | null; outputSnippet?: string;
   externalSources?: ExternalSourceRecord[]; isBackgroundLaunch?: boolean; stageId?: string; testedTreeFingerprint?: string;
   subagentRole?: string; subagentSummary?: string; writtenDigests?: Record<string, string | null>; readDigests?: Record<string, ReadDigest>;
   truncated?: boolean; shownLineStart?: number; shownLineEnd?: number; totalLines?: number;

@@ -310,8 +310,8 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     let rolesMap = discoverRoles({ cwd, globalRolesDir: globalDir, builtinRolesDir: BUILTIN_ROLES_DIR, isProjectTrusted: true });
     const notifications: string[] = [];
     const selectQueue: Array<string | undefined> = [
-      "权限边界预设: 可读写 (writable)", "readonly (纯只读验证，受保护路径 **)",
-      "权限边界预设: 纯只读 (readonly)", "writable (允许修改工作区文件)",
+      "权限边界预设: 可读写 (writable)", "readonly (工作区只读，保留已授权 MCP，外部操作仍可能写入)",
+      "权限边界预设: 工作区只读 (readonly)", "writable (允许修改工作区文件)",
       "返回",
     ];
     let roToolsSnapshot: string[] = [];
@@ -323,7 +323,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
         ui: {
           async select(_title: string, opts: string[]) {
             const next = selectQueue.shift();
-            if (next === "权限边界预设: 纯只读 (readonly)") {
+            if (next === "权限边界预设: 工作区只读 (readonly)") {
               const roDev = rolesMap.get("dev")!;
               roToolsSnapshot = resolveRoleActiveTools(roDev, allTools, "stage");
             }
@@ -340,6 +340,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
       activateRole: async () => {},
     };
     await openRoleEditor("dev", deps, "global");
+    expect(notifications.some(msg => msg.includes("MCP 工具仍可能产生外部写入"))).toBe(true);
     expect(roToolsSnapshot).not.toContain("edit");
     expect(roToolsSnapshot).not.toContain("write");
     expect(roToolsSnapshot).not.toContain("bash");
@@ -355,7 +356,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     scaffoldRoleFile({ id: "ro-legacy", description: "Legacy RO", targetDir: globalDir, globalRolesDir: globalDir, readOnly: true });
     deps.refreshRoles();
     expect(rolesMap.get("ro-legacy")!.permissions.tools).toEqual([...DEFAULT_READONLY_TOOLS]);
-    selectQueue.push("权限边界预设: 纯只读 (readonly)", "writable (允许修改工作区文件)", "返回");
+    selectQueue.push("权限边界预设: 工作区只读 (readonly)", "writable (允许修改工作区文件)", "返回");
     await openRoleEditor("ro-legacy", deps, "global");
     expect(rolesMap.get("ro-legacy")!.permissions.tools).toBeUndefined();
     expect(resolveRoleActiveTools(rolesMap.get("ro-legacy")!, allTools, "stage")).toContain("edit");

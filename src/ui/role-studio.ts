@@ -29,7 +29,7 @@ export interface RoleStudioDeps {
 
 const packsLabel = "特化包开关 (enabledPacks)";
 const PINNED_MODELS = ["inherit", "@vision", "@advisor", "@default", "@smol", "@slow", "@plan", "@task"];
-const PRESET_CHOICES = ["writable (允许修改工作区文件)", "readonly (纯只读验证，受保护路径 **)"];
+const PRESET_CHOICES = ["writable (允许修改工作区文件)", "readonly (工作区只读，保留已授权 MCP，外部操作仍可能写入)"];
 export const roleGroupBadge = (role: RoleSpec, builtinDir?: string): string =>
   canRoleDispatch(role) ? "[总控入口]" : (role.pack ? `[特化:${role.pack}]` : (role.source === "builtin" || hasBuiltinRole(role.id, builtinDir) ? "[通用默认]" : "[自定义]"));
 const isDefaultReadonlyToolList = (tools?: readonly string[]): boolean =>
@@ -163,7 +163,7 @@ async function openAdvancedRoleSettings(
       const permissions = await editPermissions(role, deps, (scope === "project" ? "项目 " : "全局 ") + file, capabilities ? "capabilities" : "tools");
       if (permissions) await persist(d => { d.permissions = permissions; });
     } else if (choice.startsWith("可写路径 Globs:")) {
-      const raw = await ui.input("可写路径 Globs ('*' = 全部可写, 'none' = 纯只读, 或逗号分隔)", role.permissions.writable === undefined ? "*" : (role.permissions.writable.join(", ") || "none"));
+      const raw = await ui.input("可写路径 Globs ('*' = 全部可写, 'none' = 工作区只读, 或逗号分隔)", role.permissions.writable === undefined ? "*" : (role.permissions.writable.join(", ") || "none"));
       if (raw !== undefined) {
         const parsed = parseWritableGlobInput(String(raw));
         await persist(d => { if (parsed === undefined) delete d.permissions.writable; else d.permissions.writable = parsed; });
@@ -191,7 +191,7 @@ export async function openRoleEditor(roleId: string, deps: RoleStudioDeps, initi
     const fallback = fallbackFile(role, deps);
     const globalFallback = fallback?.global && role.source === "project";
     const resetLabel = globalFallback ? "移除项目覆盖 (回退到全局)" : fallback ? "移除当前覆盖 (回退到上一份定义)" : "恢复内置默认";
-    const permLabel = isRoleReadOnly(role) ? "纯只读 (readonly)" : (role.permissions.writable ? `受限可写 [${role.permissions.writable.join(", ")}]` : "可读写 (writable)");
+    const permLabel = isRoleReadOnly(role) ? "工作区只读 (readonly)" : (role.permissions.writable ? `受限可写 [${role.permissions.writable.join(", ")}]` : "可读写 (writable)");
     const choice: string | undefined = await ui.select(`Role Studio · ${roleGroupBadge(role, deps.builtinRolesDir)} ${role.id} [${role.source}] — ${role.description || role.name}`, [
       ...(isCoord ? [deps.getActiveRoleId() === role.id ? `当前会话已启用 (${role.id}) — 点击退回标准 OMP` : `在当前会话启用 "${role.id}"`] : []),
       `模型绑定: ${role.model ?? "inherit"}`, `推理档位: ${role.thinking ?? "inherit"}`, `权限边界预设: ${permLabel}`,
@@ -221,7 +221,7 @@ export async function openRoleEditor(roleId: string, deps: RoleStudioDeps, initi
           }
         });
         if (!active) continue;
-        ui.notify?.(ro ? `已切换 "${role.id}" 为纯只读预设（运行时仅允许只读工具，保留原工具白名单）` : `已切换 "${role.id}" 为可读写预设${clearedDefaultRo ? "（已恢复默认完整工具权限）" : ""}`, "info");
+        ui.notify?.(ro ? `已切换 "${role.id}" 为工作区只读预设。已授权的 MCP 工具仍可能产生外部写入。` : `已切换 "${role.id}" 为可读写预设${clearedDefaultRo ? "（已恢复默认完整工具权限）" : ""}`, "info");
       }
     } else if (choice === "高级路径与工具设置") await openAdvancedRoleSettings(role.id, scope, deps);
     else if (choice === packsLabel) await editRolePacks(deps);
