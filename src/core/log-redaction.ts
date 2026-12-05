@@ -139,9 +139,20 @@ export function redactTranscriptSecrets(raw: string): string {
 export function redactTruncatedTail(text: string) {
   const lines = redactTranscriptSecrets(text).split("\n");
   let start = 1;
+  while (start < lines.length && /^\s/.test(lines[start]!)) start++;
   for (let i = 0; i < lines.length; i++) {
-    if (!/^(?:[^"{}\[\]]*"\s*)?[}\]]+[\s,}\]]*$/.test(lines[i]!.trim())) continue;
-    start = i + 1;
+    const close = /^(?:[^"{}\[\]]*(")\s*)?[}\]][\s,}\]]*$/.exec(lines[i]!.trim());
+    if (!close) continue;
+    const prefix = lines.slice(0, i).join("\n");
+    // A bare closer is ambiguous beyond the leading fragment. A dangling
+    // quote can end a clipped string containing ordinary text like [phase].
+    const structure = close[1] ? prefix.replace(/\[[^\n\[\]{}"]*\]/g, "") : prefix;
+    if (/[\[{]/.test(structure)) break;
+    if (!close[1]) {
+      const continuation = /^(?:$|\s|["\d,}\]-]|true\b|false\b|null\b)/;
+      if (lines.slice(start, i).some(line => !continuation.test(line))) break;
+    }
+    start = Math.max(start, i + 1);
     while (start < lines.length && /^[\s,}\]]+$/.test(lines[start]!)) start++;
     break;
   }

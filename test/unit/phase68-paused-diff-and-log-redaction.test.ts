@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { redactTruncatedTail } from "../../src/core/log-redaction.ts";
 import { persistStageTranscript } from "../../src/core/transcript.ts";
 import { planFlowChanges } from "../../src/flow/flow-changes.ts";
 import { snapshotFromCheckpoint } from "../../src/flow/state.ts";
@@ -77,6 +78,27 @@ function checkLog(output: string) {
   for (const secret of ["sample-argv", "sample-inline", "sample-header", "sample-env", "sample-field"]) expect(output).not.toContain(secret);
   for (const retained of ["read-only", "trace-42", "green", "[REDACTED]"]) expect(output).toContain(retained);
 }
+
+test("a truncated tail preserves the assertion and its locally opened diff", () => {
+  for (const diff of ["  {\n    ok: true\n  }", "  [\n    expected value\n  ]"]) {
+    const diagnostic = "AssertionError: expected:\n" + diff + "\nend";
+    const log = Buffer.from("x".repeat(16 * 1024) + "\n" + diagnostic);
+    const tail = log.subarray(-16 * 1024).toString();
+    expect(redactTruncatedTail(tail)).toBe("…首段已截断并隐藏\n" + diagnostic);
+  }
+  for (const orphan of ['th",\n"sample-inherited-value"\n]', 'partial\n[phase]\nsample-inherited-value"]']) {
+    expect(redactTruncatedTail(orphan + "\nend")).toBe("…首段已截断并隐藏\nend");
+  }
+});
+
+test("a 16 KiB cut inside Authorization hides every leading folded value", () => {
+  const nextRecord = "test failed\n  at suite.ts:10";
+  const folded = "\n sample-first-fold\n\tsample-second-fold\n" + nextRecord;
+  const fragment = "orization: ".padEnd(16 * 1024 - Buffer.byteLength(folded), "x") + folded;
+  const tail = Buffer.from("Auth" + fragment).subarray(-16 * 1024).toString();
+  expect(tail.startsWith("orization:")).toBe(true);
+  expect(redactTruncatedTail(tail)).toBe("…首段已截断并隐藏\n" + nextRecord);
+});
 
 test("R11 stage transcript redacts structured argument values, header tuples and named environment entries", () => {
   const { cwd, flowId } = fixture(() => []);
