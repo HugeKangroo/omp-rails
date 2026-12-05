@@ -43,7 +43,7 @@ export interface ReviseMandateInput {
   status?: MandateStatus; requestId?: string | null; baseRev?: number | null;
   sourceSessionId?: string | null; sourceMessageId?: string | null;
   steer?: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string } | null;
-  resolvePendingInputId?: string | null; allowCreate?: boolean;
+  resolvePendingInputId?: string | null; resolutionKind?: "supplement" | "revision"; allowCreate?: boolean;
 }
 export interface SaveMandateStageDraftInput {
   mandateId: string; baseRev: number; authorRole: string; nodeId?: string;
@@ -65,6 +65,7 @@ export function needsSchemaMigration(db: Database): boolean {
     if (!hasTable(db, "flow_board_events") || !hasTable(db, "mandate_revisions") || !hasTable(db, "flow_pending_inputs") || !hasTable(db, "flow_settlement_outbox")) return true;
     if (!hasCol(db, "flow_runs", "has_pending_verification") || !hasCol(db, "flow_runs", "settled_event_key") || !hasCol(db, "flow_runs", "reviser_session_ids") || !hasCol(db, "flow_runs", "cancelled_from_status")) return true;
     if (hasTable(db, "mandates") && (!hasCol(db, "mandates", "expected_coverage") || !hasCol(db, "mandates", "evidence_contracts") || !hasCol(db, "mandates", "check_assertions") || !hasCol(db, "mandates", "stage_draft") || !hasCol(db, "mandates", "user_prompt"))) return true;
+    if (hasTable(db, "handoffs") && (!hasCol(db, "handoffs", "stage_id") || !hasCol(db, "handoffs", "is_consultation_request"))) return true;
     if ((hasTable(db, "epistemic_items") && !hasCol(db, "epistemic_items", "mandate_rev")) || (hasTable(db, "jobs") && !hasCol(db, "jobs", "mandate_rev")) || (hasTable(db, "handoffs") && (!hasCol(db, "handoffs", "node_id") || !hasCol(db, "handoffs", "transcript_path"))) || (hasTable(db, "flow_steers") && !hasCol(db, "flow_steers", "source")) || (hasTable(db, "project_leases") && !hasCol(db, "project_leases", "expires_at"))) return true;
     return false;
   } catch { return true; }
@@ -264,13 +265,15 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
   if (targetFlowId) {
     if (syncFlowRunInTx(db, targetFlowId, existing.goal, input.sourceSessionId ?? input.sessionId ?? null, ts)) syncedFlowId = targetFlowId;
     if (input.steer) steer = runAppendFlowSteerTx(db, targetFlowId, { ...input.steer, ...(reqId && !input.steer.steerId ? { steerId: `steer-req-${reqId}` } : {}) }, ts);
-    if (hasTable(db, "flow_pending_inputs")) {
-      const resolveId = input.resolvePendingInputId?.trim() || input.sourceMessageId?.trim() || reqId, srcSid = input.sourceSessionId?.trim() || input.sessionId?.trim();
-      const res = resolveId ? db.query("UPDATE flow_pending_inputs SET status = 'resolved', classification = 'revision', resolved_at = ? WHERE flow_id = ? AND input_id = ? AND status = 'pending'").run(ts, targetFlowId, resolveId) : null;
-      if ((scopeChanged || input.steer) && (!res || res.changes === 0)) {
-        const bySid = srcSid ? db.query("UPDATE flow_pending_inputs SET status = 'resolved', classification = 'revision', resolved_at = ? WHERE flow_id = ? AND session_id = ? AND status = 'pending'").run(ts, targetFlowId, srcSid) : null;
-        if (!bySid || bySid.changes === 0) db.query("UPDATE flow_pending_inputs SET status = 'resolved', classification = 'revision', resolved_at = ? WHERE flow_id = ? AND status = 'pending'").run(ts, targetFlowId);
-      }
+    if ((scopeChanged || steer) && input.resolvePendingInputId !== null && input.steer?.source !== "coordinator") {
+      const sessionId = input.sourceSessionId?.trim() || input.sessionId?.trim() || undefined;
+      const requested = input.resolvePendingInputId?.trim() || input.sourceMessageId?.trim();
+      const candidates = listOpenPendingFlowInputsQuery(db, targetFlowId).filter((p) =>
+        (!sessionId || p.sessionId === sessionId) && (!requested || p.inputId === requested));
+      const bound = candidates.find((p) => p.inputId === reqId) ?? (candidates.length === 1 && (sessionId || requested) ? candidates[0] : undefined);
+      if (bound) resolvePendingFlowInputTx(db, targetFlowId, {
+        inputId: bound.inputId, sessionId: bound.sessionId, classification: input.resolutionKind ?? "revision",
+      }, ts);
     }
   }
   return { mandate: existing, changed: changedFields.length > 0, changedFields, deduped: false, appliedRev: existing.rev, currentRev: existing.rev, superseded: false, ...(syncedFlowId ? { syncedFlowId } : {}), ...(steer ? { steer } : {}) };
@@ -315,33 +318,33 @@ export function listMandateRevisionsQuery(db: Database, mandateId: string): Mand
 }
 export function recordPendingFlowInputTx(db: Database, input: { inputId: string; flowId: string; sessionId: string; text: string; classification?: PendingInputClassification }, ts: string): PendingFlowUserInput | null {
   if (!hasTable(db, "flow_pending_inputs") || !hasTable(db, "flow_runs") || !db.query("SELECT 1 FROM flow_runs WHERE flow_id = ? LIMIT 1").get(input.flowId)) return null;
-  const cls: PendingInputClassification = input.classification ?? "pending", status: PendingInputStatus = cls === "pending" ? "pending" : "resolved";
-  db.query("INSERT OR IGNORE INTO flow_pending_inputs (input_id, flow_id, session_id, text, classification, status, created_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(input.inputId, input.flowId, input.sessionId, input.text, cls, status, ts, status === "resolved" ? ts : null);
-  const row = db.query("SELECT * FROM flow_pending_inputs WHERE input_id = ?").get(input.inputId) as Record<string, unknown> | null;
+  db.query(`INSERT OR IGNORE INTO flow_pending_inputs (input_id, flow_id, session_id, text, classification, status, created_at, resolved_at)
+    VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL)`).run(input.inputId, input.flowId, input.sessionId, input.text, input.classification ?? "pending", ts);
+  const row = db.query("SELECT * FROM flow_pending_inputs WHERE input_id = ? AND flow_id = ? AND session_id = ?")
+    .get(input.inputId, input.flowId, input.sessionId) as Record<string, unknown> | null;
   return row ? toPendingFlowInput(row) : null;
 }
-export function resolvePendingFlowInputTx(db: Database, flowId: string, opts: { inputId?: string; sessionId?: string; classification?: PendingInputClassification; status?: PendingInputStatus }, ts: string): number {
+export function resolvePendingFlowInputTx(
+  db: Database, flowId: string, opts: { inputId?: string; sessionId?: string; classification?: PendingInputClassification; status?: PendingInputStatus }, ts: string,
+): number {
   if (!hasTable(db, "flow_pending_inputs")) return 0;
-  const nextStatus = opts.status ?? "resolved", nextCls = opts.classification;
-  if (opts.inputId) {
-    return nextCls
-      ? db.query("UPDATE flow_pending_inputs SET status = ?, classification = ?, resolved_at = ? WHERE flow_id = ? AND input_id = ? AND status = 'pending'").run(nextStatus, nextCls, ts, flowId, opts.inputId).changes
-      : db.query("UPDATE flow_pending_inputs SET status = ?, resolved_at = ? WHERE flow_id = ? AND input_id = ? AND status = 'pending'").run(nextStatus, ts, flowId, opts.inputId).changes;
-  }
-  if (opts.sessionId) {
-    return nextCls
-      ? db.query("UPDATE flow_pending_inputs SET status = ?, classification = ?, resolved_at = ? WHERE flow_id = ? AND session_id = ? AND status = 'pending'").run(nextStatus, nextCls, ts, flowId, opts.sessionId).changes
-      : db.query("UPDATE flow_pending_inputs SET status = ?, resolved_at = ? WHERE flow_id = ? AND session_id = ? AND status = 'pending'").run(nextStatus, ts, flowId, opts.sessionId).changes;
-  }
-  return nextCls
-    ? db.query("UPDATE flow_pending_inputs SET status = ?, classification = ?, resolved_at = ? WHERE flow_id = ? AND status = 'pending'").run(nextStatus, nextCls, ts, flowId).changes
-    : db.query("UPDATE flow_pending_inputs SET status = ?, resolved_at = ? WHERE flow_id = ? AND status = 'pending'").run(nextStatus, ts, flowId).changes;
+  const status = opts.status ?? "resolved";
+  const kind = opts.classification ?? null;
+  // A query/revision/supplement cannot consume a classified control request, even if another
+  // window reclassifies it between the caller's read and this transactional acknowledgement.
+  return db.query(`UPDATE flow_pending_inputs SET status = ?, classification = COALESCE(?, classification), resolved_at = ?
+    WHERE flow_id = ? AND status = 'pending'
+      AND (? IS NULL OR input_id = ?) AND (? IS NULL OR session_id = ?)
+      AND (? = 'dismissed' OR classification NOT IN ('pause', 'cancel') OR classification = ?)
+      AND (? IS NOT 'query' OR classification IN ('pending', 'query'))`)
+    .run(status, kind, status === "pending" ? null : ts, flowId,
+      opts.inputId ?? null, opts.inputId ?? null, opts.sessionId ?? null, opts.sessionId ?? null, status, kind, kind).changes;
 }
 export function listOpenPendingFlowInputsQuery(db: Database, flowId: string, maxAgeMs?: number): PendingFlowUserInput[] {
   if (!hasTable(db, "flow_pending_inputs")) return [];
   const rows = typeof maxAgeMs === "number" && Number.isFinite(maxAgeMs)
-    ? (db.query("SELECT * FROM flow_pending_inputs WHERE flow_id = ? AND status = 'pending' AND created_at >= ? ORDER BY created_at ASC").all(flowId, new Date(Date.now() - maxAgeMs).toISOString()) as Array<Record<string, unknown>>)
-    : (db.query("SELECT * FROM flow_pending_inputs WHERE flow_id = ? AND status = 'pending' ORDER BY created_at ASC").all(flowId) as Array<Record<string, unknown>>);
+    ? (db.query("SELECT * FROM flow_pending_inputs WHERE flow_id = ? AND status = 'pending' AND created_at >= ? ORDER BY created_at ASC, rowid ASC").all(flowId, new Date(Date.now() - maxAgeMs).toISOString()) as Array<Record<string, unknown>>)
+    : (db.query("SELECT * FROM flow_pending_inputs WHERE flow_id = ? AND status = 'pending' ORDER BY created_at ASC, rowid ASC").all(flowId) as Array<Record<string, unknown>>);
   return rows.map(toPendingFlowInput);
 }
 const toPendingFlowInput = (r: Record<string, unknown>): PendingFlowUserInput => ({

@@ -1,3 +1,4 @@
+import { resolveDelegatedScope } from "../core/scope.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -187,14 +188,18 @@ export async function executeSpawnSubagentsBatch(input: {
     const acceptance = Array.isArray(item?.acceptance)
       ? item.acceptance.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : undefined;
-    const writableScope = Array.isArray(item?.writableScope)
-      ? item.writableScope.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-      : undefined;
+    const rawScope = item?.writableScope;
+    if (rawScope !== undefined && (!Array.isArray(rawScope) || !rawScope.every(v => typeof v === "string" && v.trim()))) {
+      return errOut(`tasks[${i}].writableScope must be an array of non-empty globs.`);
+    }
+    const scoped = resolveDelegatedScope(cur.stepCtx.role, targetRole, rawScope);
+    if (!scoped.ok) return errOut(`tasks[${i}]: ${scoped.reason}`);
+    const writableScope = scoped.writableScope;
     tasks.push({
       role: targetRole,
       brief,
       ...(acceptance?.length ? { acceptance } : {}),
-      ...(writableScope?.length ? { writableScope } : {}),
+      ...(writableScope ? { writableScope } : {}),
       ...(typeof item?.isolatedWorktree === "boolean" ? { isolatedWorktree: item.isolatedWorktree } : {}),
     });
   }

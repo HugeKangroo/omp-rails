@@ -1,3 +1,4 @@
+import { changedFiles } from "./delivery-fixtures.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -158,6 +159,7 @@ describe("Phase 15: Review 2026-11-27b Regression Suite (6d59c16 Follow-up)", ()
     expect(startBeta.status).toBe("waiting_input");
 
     // Omitting flowId and cwd MUST report cross-project ambiguity without advancing Alpha OR Beta!
+    await h.emit("message_end", { message: { role: "user", content: "仅同意 Beta 项目" } }, ctx);
     const ambig1 = await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", message: "仅同意 Beta 项目", wait: true,
     }, null, null, ctx);
@@ -169,6 +171,7 @@ describe("Phase 15: Review 2026-11-27b Regression Suite (6d59c16 Follow-up)", ()
     expect(dispatched).toEqual([]);
 
     // Even passing nodeId="decide" without flowId/cwd MUST stay ambiguous!
+    await h.emit("message_end", { message: { role: "user", content: "仅同意 Beta 项目" } }, ctx);
     const ambig2 = await h.tools.get("enhance_flow_control")!.execute("r2", {
       action: "resume", nodeId: "decide", message: "仅同意 Beta 项目", wait: true,
     }, null, null, ctx);
@@ -184,6 +187,7 @@ describe("Phase 15: Review 2026-11-27b Regression Suite (6d59c16 Follow-up)", ()
     expect(JSON.parse(ambigSteer.content[0].text).ambiguous).toBe(true);
 
     // Explicitly targeting Beta advances ONLY Beta; Alpha remains waiting_input!
+    await h.emit("message_end", { message: { role: "user", content: "同意 Beta 迁移" } }, ctx);
     const okBeta = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("rb", {
       action: "resume", cwd: betaDir, nodeId: "decide", message: "同意 Beta 迁移", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -250,6 +254,7 @@ workflow:
     const flowId1 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-s1", {}, null, null, ctx)).content[0].text).flowId;
 
     // Out-of-list clarification MUST be rejected as invalid; deploy does NOT run!
+    await h.emit("message_end", { message: { role: "user", content: "先解释一下回滚策略" } }, ctx);
     const badClarify = await h.tools.get("enhance_flow_control")!.execute("res-bad", {
       action: "resume", flowId: flowId1, nodeId: "approve", message: "先解释一下回滚策略", wait: true,
     }, null, null, ctx);
@@ -258,6 +263,7 @@ workflow:
     expect(dispatched).toEqual([]);
 
     // Hold option ("暂缓") MUST keep node waiting_input and NOT run deploy!
+    await h.emit("message_end", { message: { role: "user", content: "暂缓" } }, ctx);
     const holdRes = await h.tools.get("enhance_flow_control")!.execute("res-hold", {
       action: "resume", flowId: flowId1, nodeId: "approve", message: "暂缓", wait: true,
     }, null, null, ctx);
@@ -266,6 +272,7 @@ workflow:
     expect(dispatched).toEqual([]);
 
     // Explicit proceed option ("同意") advances and runs deploy ONCE!
+    await h.emit("message_end", { message: { role: "user", content: "同意" } }, ctx);
     const okProceed = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res-ok", {
       action: "resume", flowId: flowId1, nodeId: "approve", message: "同意", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -285,6 +292,7 @@ workflow:
     }, null, null, ctx)).content[0].text);
     expect(s2.status).toBe("waiting_input");
     const flowId2 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-s2", {}, null, null, ctx)).content[0].text).flowId;
+    await h.emit("message_end", { message: { role: "user", content: "取消" } }, ctx);
     const cancelRes = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res-cancel", {
       action: "resume", flowId: flowId2, nodeId: "approve", message: "取消", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -359,7 +367,8 @@ workflow:
           if (ctx.nodeId === "rev") {
             reviewerObservedFiles = ["product.txt", "docs.txt", "tests.txt"].filter((f) => existsSync(path.join(ctx.cwd, f)));
           }
-          return makeHandoff(ctx, `Completed ${ctx.nodeId}`);
+          const name = ctx.nodeId === "w1" ? "product.txt" : ctx.nodeId === "w_docs" ? "docs.txt" : ctx.nodeId === "w_tests" ? "tests.txt" : null;
+          return makeHandoff(ctx, `Completed ${ctx.nodeId}`, { artifacts: name ? changedFiles(ctx.cwd, name) : [] });
         },
       };
       const h = makeHarness({ cwd: repoDir, globalDir, lockPath, runner });
@@ -382,7 +391,7 @@ workflow:
 
     // Case A: apply — all 3 files MUST exist on disk, reviewer saw all 3, and no deleted refs/omp-enhance/* leaked!
     const applied = await runScenario("apply");
-    expect(applied.res.status).toBe("completed");
+    expect(applied.res.status, applied.res.reason).toBe("completed");
     expect(applied.res.mergedRef).toBeUndefined();
     expect(applied.st.graphSnapshot.mergedRef).toBeNull();
     expect(readFileSync(path.join(applied.repoDir, "product.txt"), "utf8")).toBe("PRODUCT_V1\n");

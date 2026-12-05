@@ -1,3 +1,4 @@
+import type { StageUsage } from "./usage-ledger.ts";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -322,6 +323,7 @@ export async function maybeRunSoloBlindCritique(input: {
   roles: ReadonlyMap<string, RoleSpec>;
   roleOf: (roleId: string) => RoleSpec | undefined;
   runner: RoleSessionRunner;
+  onStageUsage?: (charge: StageUsage) => void;
   observer?: FlowObserver;
   supervisor?: RoleSupervisorConfig;
   signal?: AbortSignal;
@@ -379,7 +381,7 @@ export async function maybeRunSoloBlindCritique(input: {
       repairTargetRoleId: input.nodeSpec.id, flowId: input.state.flowId, nodeId: `${input.nodeSpec.id}__critic`,
       sessionSlotId: criticStageId, isFinalContractStage: false, availableRoles: [...input.roles.values()],
       ...(input.enabledPacks ? { enabledPacks: input.enabledPacks } : {}),
-      runner: input.runner, stageId: criticStageId, round: input.repairRound,
+      runner: input.runner, onStageUsage: input.onStageUsage, stageId: criticStageId, round: input.repairRound,
       observer: input.observer, supervisor: input.supervisor, signal: input.signal,
       reuseSession: false, keepSessionWarm: false, nodeBrief: brief,
     });

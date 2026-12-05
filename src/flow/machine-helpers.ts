@@ -135,7 +135,8 @@ export function emitTerminalCleanup(next: FlowMachineState, commands: FlowComman
     }
   }
   const hadWorktree = next.nodeOrder.some((id) => next.nodes[id]!.worktreePath !== null) || Boolean(next.preparingWorktreeGroups);
-  if (hadWorktree) {
+  if (next.status === "completed") return; // Executor publishes completion only after final delivery.
+  if (hadWorktree && (!next.pendingLanding || next.status === "cancelled")) {
     for (const id of next.nodeOrder) next.nodes[id]!.worktreePath = null;
     next.preparingWorktreeGroups = undefined;
     commands.push({ type: "CLEANUP_WORKTREES", flowId: next.flowId });
@@ -144,7 +145,7 @@ export function emitTerminalCleanup(next: FlowMachineState, commands: FlowComman
   commands.push({ type: "WAKE_COORDINATOR", kind, summary: next.reason ?? next.spec.goal });
 }
 
-function findUpstreamCommitBase(state: FlowMachineState, nodeId: string): { commitRef: string; commitSha?: string } | null {
+export function findUpstreamCommitBase(state: FlowMachineState, nodeId: string): { commitRef: string; commitSha?: string } | null {
   const ancestors = computeAncestorMap(state.spec.nodes).get(nodeId);
   if (!ancestors || ancestors.size === 0) return null;
   const specById = new Map(state.spec.nodes.map((n) => [n.id, n]));
@@ -152,25 +153,11 @@ function findUpstreamCommitBase(state: FlowMachineState, nodeId: string): { comm
     .filter((c) => c.spec?.kind === "merge" && c.rt?.status === "succeeded" && Boolean(c.rt?.commitSha || c.rt?.commitRef))
     .sort((a, b) => b.rt!.waveIndex - a.rt!.waveIndex);
   if (allMerges.length === 0) return null;
-  const latestMerge = allMerges[0]!, latestMergeWave = latestMerge.rt!.waveIndex;
-  if (latestMerge.spec!.merge?.landingMode !== "branch_preview") {
-    const sha = latestMerge.rt!.commitSha ?? undefined;
-    return sha ? { commitRef: sha, commitSha: sha } : null;
-  }
-  const hit = [...ancestors].map((id) => ({ id, spec: specById.get(id), rt: state.nodes[id] }))
-    .filter((c) => c.rt && c.rt.waveIndex >= latestMergeWave && ((c.spec?.kind === "merge" && c.spec.merge?.landingMode === "branch_preview" && Boolean(c.rt.commitRef || c.rt.commitSha)) || (c.spec?.kind === "role" && Boolean(c.rt.commitSha))))
-    .sort((a, b) => b.rt!.waveIndex - a.rt!.waveIndex)[0]?.rt;
-  return hit ? { commitRef: hit.commitRef ?? state.mergedRef ?? hit.commitSha!, ...(hit.commitSha ? { commitSha: hit.commitSha } : {}) } : null;
-}
-
-function findUpstreamPreviewMerge(state: FlowMachineState, nodeId: string): { commitRef: string; commitSha?: string } | null {
-  const ancestors = computeAncestorMap(state.spec.nodes).get(nodeId);
-  if (!ancestors || ancestors.size === 0) return null;
-  const specById = new Map(state.spec.nodes.map((n) => [n.id, n]));
-  const allMerges = [...ancestors].map((id) => ({ id, spec: specById.get(id), rt: state.nodes[id] }))
-    .filter((c) => c.spec?.kind === "merge" && c.rt?.status === "succeeded" && Boolean(c.rt?.commitSha || c.rt?.commitRef))
-    .sort((a, b) => b.rt!.waveIndex - a.rt!.waveIndex);
-  return allMerges.length > 0 && allMerges[0]!.spec!.merge?.landingMode === "branch_preview" ? findUpstreamCommitBase(state, nodeId) : null;
+  const latestMergeWave = allMerges[0]!.rt!.waveIndex;
+  const hit = [...ancestors].map((id) => state.nodes[id])
+    .filter((rt): rt is FlowNodeRuntime => !!rt && rt.status === "succeeded" && rt.waveIndex >= latestMergeWave && !!(rt.commitSha || (specById.get(rt.nodeId)?.kind === "merge" && rt.commitRef)))
+    .sort((a, b) => b.waveIndex - a.waveIndex)[0];
+  return hit ? { commitRef: hit.commitRef ?? hit.commitSha!, ...(hit.commitSha ? { commitSha: hit.commitSha } : {}) } : null;
 }
 
 export function dispatchSingleNode(
@@ -228,7 +215,7 @@ export function dispatchSingleNode(
   if (spec.kind === "role") {
     const groupWarm = Boolean(spec.sessionGroup && next.nodeOrder.some((id) => getNodeSpec(next, id)?.sessionGroup === spec.sessionGroup && next.nodes[id]!.sessionResidency === "warm"));
     const reuseSession = Boolean(next.spec.policies.enableSessionReuse && spec.sessionMode !== "fresh" && (rt.sessionResidency === "warm" || groupWarm));
-    const preview = !rt.worktreePath ? findUpstreamPreviewMerge(next, nodeId) : null;
+    const preview = !rt.worktreePath ? findUpstreamCommitBase(next, nodeId) : null;
     const effModelOverride = extra?.modelOverride ?? rt.escalatedModel ?? undefined;
     const effReply = extra?.replyText ?? rt.pendingReplyText ?? undefined;
     rt.pendingReplyText = null;
@@ -240,7 +227,7 @@ export function dispatchSingleNode(
       ...(rt.lastRepairFeedback ? { repairFeedback: rt.lastRepairFeedback } : {}), ...(effReply ? { replyText: effReply } : {}),
     });
   } else if (spec.kind === "gate") {
-    const preview = findUpstreamPreviewMerge(next, nodeId);
+    const preview = findUpstreamCommitBase(next, nodeId);
     const depWt = preview ? undefined : (spec.dependsOn.map((d) => next.nodes[d]?.worktreePath).find(Boolean) ?? undefined);
     commands.push({
       type: "RUN_GATE_NODE", nodeId, stageId, attempt: rt.attempt,
@@ -512,6 +499,8 @@ export function handleResilienceRecovery(
   if (activeModel && !rt.triedModels.includes(activeModel)) rt.triedModels.push(activeModel);
   const nextFallback = (spec.fallbackModels ?? []).find((m) => m && !rt.triedModels.includes(m));
   if (nextFallback && spec.kind === "role" && rt.activeStageId) {
+    // A hot model switch reuses the session, but starts a separately billed turn.
+    rt.activeStageId = `step-${++next.nextStageSeq}-r${rt.repairRound}-${nodeId}`;
     rt.currentModel = nextFallback;
     rt.triedModels.push(nextFallback);
     rt.status = "running";

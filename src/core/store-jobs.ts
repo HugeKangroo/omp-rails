@@ -1,3 +1,4 @@
+import { hashFileSync } from "./fs.ts";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -22,12 +23,7 @@ const SCRIPT_EXT_RE = /\.(?:py|sh|bash|zsh|js|mjs|cjs|ts|rb)$/i;
 const WRITE_LINE_RE = /(?:\.write_(?:text|bytes)|writeFile|>>?|\bopen\([^)]*['"][wa])/i;
 
 function hashWorkspaceFile(absPath: string): string | null {
-  try {
-    const st = statSync(absPath);
-    if (!st.isFile()) return null;
-    if (st.size <= MAX_INPUT_HASH_BYTES) return createHash("sha256").update(readFileSync(absPath)).digest("hex");
-    return `stat:${st.size}:${Math.trunc(st.mtimeMs)}`;
-  } catch { return null; }
+  return hashFileSync(absPath, MAX_INPUT_HASH_BYTES)?.sha256 ?? null;
 }
 
 const DEST_LAST_VERBS = new Set(["cp", "mv", "install", "ln"]);

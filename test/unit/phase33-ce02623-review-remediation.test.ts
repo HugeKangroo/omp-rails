@@ -442,6 +442,7 @@ describe("Phase 33 Remediation (review-ce02623-phase32b.md — All 14 Findings +
               : mode === "goal-swap"
                 ? { goal: "Compute sell minus buy", constraints: ["Use buy minus sell"], message: "Swap operands" }
                 : { goal: "Compute net delta", constraints: ["Use sell minus buy"], message: "Swap constraint" };
+          host.ctx.sessionManager.getBranch().push({ type: "message", message: { role: "user", content: steerArgs.message } });
           const rev = await host.callFlow("steer", {
             flowId: ctx.flowId,
             steerMode: "revise",

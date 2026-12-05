@@ -1,5 +1,7 @@
+import { publishedEnvelopes } from "../flow/delivery-verify.ts";
+import { publishedDeliveryIssues } from "../flow/delivery-target.ts";
 import path from "node:path";
-import { hashFileExactSync, normalizeRelPath } from "../core/fs.ts";
+import { snapshotSinglePathSync, verifyArtifactDigest, normalizeRelPath } from "../core/fs.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import type { OutboxRecord } from "../core/store.ts";
 const normalizeSid = (raw?: string | null): string => { const s = raw?.trim(); return !s || s === "default" ? "__default__" : s; };
@@ -38,7 +40,8 @@ function loadCheckpointActiveEnvelopes(targetWs: ManagedWorkspace, cp: Persisted
   }
   const seen = new Set<string>(), deduped: HandoffEnvelope[] = [];
   for (const e of [...persisted, ...snap.stages.map((s) => s.envelope)]) if (e && !seen.has(e.id)) { seen.add(e.id); deduped.push(e); }
-  return { envelopes: filterActiveRevisionEnvelopes(deduped, mandate?.rev, reusedIds), snap };
+  const active = filterActiveRevisionEnvelopes(deduped, mandate?.rev, reusedIds);
+  return { envelopes: publishedEnvelopes(cp.machineStateJson, active), snap };
 }
 
 function extractIndependentBaselineChecks(cwd: string, cp: PersistedFlowCheckpoint, envelopes: readonly HandoffEnvelope[], independentRoles: ReadonlySet<string>, inheritedChecks?: readonly VerificationCheckItem[]): VerificationCheckItem[] {
@@ -46,6 +49,11 @@ function extractIndependentBaselineChecks(cwd: string, cp: PersistedFlowCheckpoi
   const verifiedByPath = new Map<string, { sha256: string; verifierId: string }>(), deliveredPaths = new Map<string, string>();
   for (const env of envelopes) {
     for (const a of env.artifacts ?? []) if (a.role !== "inspected") deliveredPaths.set(normalizeRelPath(a.path), a.sha256);
+    for (const deleted of env.deletedFiles ?? []) {
+      const rel = normalizeRelPath(deleted);
+      deliveredPaths.delete(rel);
+      verifiedByPath.delete(rel);
+    }
     if (env.verdict !== "ready") continue;
     const isIndep = isGateEnvelope(env) || Boolean(env.isIndependentVerifier) || independentRoles.has(env.fromRole) || Boolean(env.verificationEvidence?.length && env.artifacts.every((a) => a.role === "inspected"));
     if (isIndep) {
@@ -71,7 +79,7 @@ function extractIndependentBaselineChecks(cwd: string, cp: PersistedFlowCheckpoi
     if (cPath && (!c.verifierId || independentRoles.has(c.verifierId))) hasExplicitCheckForPath.add(cPath);
   }
   for (const [p, info] of verifiedByPath) {
-    if (hasExplicitCheckForPath.has(p) || !hashFileExactSync(path.resolve(cwd, p))) continue;
+    if (hasExplicitCheckForPath.has(p) || !snapshotSinglePathSync(path.resolve(cwd, p))) continue;
     seeds.push({ id: "independent_verify", label: `独立复核 (${info.verifierId})`, status: "passed", artifactPath: p, artifactSha256: info.sha256, verifierId: info.verifierId, source: "structured", judge: "reviewed", detail: `independently verified in ${cp.flowId} by ${info.verifierId}` });
   }
   return seeds;
@@ -111,14 +119,14 @@ export function resolveCrossFlowLineageContext(
       const slot = `${seed.id.toLowerCase()}::${p}`;
       if (bySlot.has(slot)) continue;
       if (p && seed.artifactSha256) {
-        const live = hashFileExactSync(path.resolve(targetWs.cwd, p));
-        const unchanged = Boolean(live && live.sha256 === seed.artifactSha256);
-        if (!unchanged) {
+        const check = verifyArtifactDigest(path.resolve(targetWs.cwd, p), { sha256: seed.artifactSha256 });
+        if (!check.ok) {
+          const actual = check.actualDigest;
           if (!explicitId) continue;
           hasArtifactDrift = true;
           bySlot.set(slot, {
-            ...seed, status: "pending", ...(live ? { artifactSha256: live.sha256 } : {}),
-            detail: !live ? `stale: artifact "${p}" missing on disk since ${cp.flowId}` : `stale: artifact "${p}" changed since ${cp.flowId} (${seed.artifactSha256.slice(0, 8)} -> ${live.sha256.slice(0, 8)})`,
+            ...seed, status: "pending", ...(actual ? { artifactSha256: actual } : {}),
+            detail: check.reason === "missing" ? `stale: artifact "${p}" missing on disk since ${cp.flowId}` : `stale: artifact "${p}" changed since ${cp.flowId} (${seed.artifactSha256.slice(0, 8)} -> ${actual?.slice(0, 8) ?? check.reason})`,
           });
           contributed = true;
           continue;
@@ -137,15 +145,11 @@ export function annotateOutboxReportWithLiveDrift(ws: ManagedWorkspace, rec: Out
   if (rec.flowStatus !== "completed" || rec.report.includes("pending_verification") || ws.store.isClosed()) return rec.report;
   const cp = ws.store.getFlowCheckpoint(rec.flowId);
   if (!cp) return rec.report;
-  const { envelopes } = loadCheckpointActiveEnvelopes(ws, cp);
-  const delivered = new Map<string, string>();
-  for (const env of envelopes) for (const a of env.artifacts ?? []) if (a.role !== "inspected") delivered.set(normalizeRelPath(a.path), a.sha256);
-  const drifted: string[] = [];
-  for (const [p, expectedSha] of delivered) {
-    const live = hashFileExactSync(path.resolve(ws.cwd, p));
-    if (!live) drifted.push(`${p} (missing)`);
-    else if (live.sha256 !== expectedSha) drifted.push(`${p} (${expectedSha.slice(0, 8)} -> ${live.sha256.slice(0, 8)})`);
-  }
+  const { envelopes, snap } = loadCheckpointActiveEnvelopes(ws, cp);
+  const drifted = publishedDeliveryIssues(ws.cwd, envelopes, snap.graphSnapshot);
   if (drifted.length === 0) return rec.report;
+  if (snap.graphSnapshot?.mergedRef) {
+    return `[⚠ pending_verification · artifact_drift] Preview ${snap.graphSnapshot.mergedRef} no longer verifies: ${drifted.join(", ")}.\n${rec.report}`;
+  }
   return `[⚠ pending_verification · artifact_drift] Delivered artifact(s) changed on disk after Flow "${rec.flowId}" verified them: ${drifted.join(", ")}. Do NOT claim the current file on disk is still verified; re-verify before final sign-off.\n${rec.report}`;
 }

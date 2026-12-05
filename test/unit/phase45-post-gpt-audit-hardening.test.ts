@@ -148,7 +148,10 @@ describe("Phase 45 — Post-GPT Audit Hardening (Warm Usage Delta, Scoped Lease 
         getAllTools: () => [{ name: "read" }],
       };
       ompEnhance(pi);
-      const ctx = { cwd, hasUI: false, sessionManager: { getSessionId: () => "win-B" } };
+      const ctx = { cwd, hasUI: false, sessionManager: {
+        getSessionId: () => "win-B",
+        getBranch: () => [{ role: "user", content: "Pause the running flow, or cancel if pause is unavailable." }],
+      } };
 
       const pauseRes = JSON.parse(
         (await tools.get("enhance_flow_control").execute("tc1", { action: "pause", cwd }, undefined, undefined, ctx)).content[0].text,

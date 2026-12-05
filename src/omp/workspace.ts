@@ -42,7 +42,7 @@ export interface WorkspaceRuntime {
   }): Promise<{ started: true; flowId: string; cwd: string; background: true; status: "running"; roleChain: string[]; goal: string } | FlowRunResult | Record<string, unknown>>;
   resumeManagedFlow(
     ctx: any, background: boolean, signal?: AbortSignal, originWs?: ManagedWorkspace, targetFlowId?: string,
-    opts?: { targetNodeId?: string; replyText?: string; waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[]; preExistingWaitingIds?: string[] },
+    opts?: { pendingReply?: { sessionId: string; inputId: string }; targetNodeId?: string; replyText?: string; waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[]; preExistingWaitingIds?: string[] },
   ): Promise<{ resumed: true; flowId: string; cwd: string; startIndex: number; background: true; status: "running"; roleChain: string[] } | FlowRunResult>;
 }
 export interface BackgroundFlowSettlement {
@@ -487,6 +487,9 @@ export function createManagedWorkspace(
       try {
         mandate = store.getMandate(plan.mandateId) ?? store.upsertMandate({ goal: room.getSnapshot().goal || "Resumed Flow", flowId: plan.flowId });
         initialHandoff = plan.lastHandoffId ? store.getHandoff(plan.lastHandoffId) : null;
+        if (opts?.pendingReply && store.getFlowCheckpoint(plan.flowId)?.status === "running") {
+          store.resolvePendingFlowInput(plan.flowId, { ...opts.pendingReply, classification: "supplement" });
+        }
       } catch (setupErr) { room.failFlow(setupErr, c); throw setupErr; }
       const effSignal = combineAbortSignals(signal, room.getAbortSignal());
       const p = runFlowTask(c, originWs ?? ws, () => background, plan.flowId, {

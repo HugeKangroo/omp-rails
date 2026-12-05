@@ -195,6 +195,7 @@ describe("Phase 30 (review-0d5a6d3) — Unified Mandate Ownership, Online Window
     await stageStartedP;
 
     // Window B steers with wait=true and hits the 80ms sync timeout while Window A is still executing rev 2!
+    winB.hub.inputSync.observeHostTurnEvent("sess-win-B", "message_end", { message: { role: "user", content: "Switch to diag only" } }, ctxB);
     const steerOut = JSON.parse((await winB.tools.get("enhance_flow_steer")!.execute("steer-b", {
       steerMode: "revise", message: "Switch to diag only", goal: "Red diagnosis", acceptance: ["diag.md exists"], wait: true,
     }, undefined, undefined, ctxB)).content[0].text);

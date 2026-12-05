@@ -1,10 +1,11 @@
+import { WorkspaceSnapshotCursor } from "./snapshot-cursor.ts";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import type { ConsultationRecord, HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
 import { extractExternalSourcesFromTool, extractSubagentReceiptMeta } from "./external-sources.ts";
 import {
-  captureReadToolDigests, computeSnapshotFingerprint, getGitHeadShaSync, hashFileExactSync, isExplicitBashWriteTarget,
-  listGitDirtyPathsSync, matchesGlobList, resolveSafeTargetRealpath, shouldIncludeInWorkspaceSnapshot,
+  captureReadToolDigests, computeSnapshotFingerprint, isExplicitBashWriteTarget,
+  matchesGlobList, resolveSafeTargetRealpath,
   snapshotConfigIntegrity, snapshotSinglePathSync, snapshotWorkspace, type SnapshotEntry,
 } from "./fs.ts";
 import { checkStageHygieneGuard, classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext } from "./capabilities.ts";
@@ -395,7 +396,8 @@ function extractToolOutcomeMeta(
 
 export class TurnTracker {
   private baseline: Map<string, SnapshotEntry> | null = null;
-  private prevSnap: Map<string, SnapshotEntry> | null = null;
+  private cursor: WorkspaceSnapshotCursor | null = null;
+  onSnapshotRulesChanged?: (after: ReadonlyMap<string, SnapshotEntry>) => void;
   private configBaseline: Map<string, SnapshotEntry> | null = null;
   private lastCwd: string | null = null;
   private calls: ObservedToolCall[] = [];
@@ -405,32 +407,27 @@ export class TurnTracker {
   private preToolShas = new Map<string, Map<string, string>>();
   private lastStartInput: { toolName: string; input: unknown } | null = null;
   private inFlightTool: { name: string; startedMs: number; summary?: string } | null = null;
-  private knownDirtyPaths = new Set<string>();
-  private baselineGitHead: string | null = null;
   private turnOpen = false;
   private turnFailed = false;
 
   resetTurn(cwd?: string): void {
     if (cwd) this.lastCwd = cwd;
-    this.baseline = null; this.prevSnap = null; this.configBaseline = null; this.calls = []; this.consultations = [];
-    this.observedMandateRevs.clear(); this.pendingInputs.clear(); this.preToolShas.clear(); this.knownDirtyPaths.clear();
-    this.baselineGitHead = null; this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
+    this.baseline = null; this.cursor = null; this.configBaseline = null; this.calls = []; this.consultations = [];
+    this.observedMandateRevs.clear(); this.pendingInputs.clear(); this.preToolShas.clear();
+    this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = false; this.turnFailed = false;
   }
   beginTurn(cwd: string, preserveIfIncomplete = true, opts?: { skipWorkspaceSnapshot?: boolean }): void {
     this.lastCwd = cwd;
     if (preserveIfIncomplete && this.turnOpen && (this.baseline !== null || opts?.skipWorkspaceSnapshot)) return;
-    this.knownDirtyPaths.clear();
-    this.baselineGitHead = null;
+
     if (opts?.skipWorkspaceSnapshot) {
       this.baseline = null;
-      this.prevSnap = null;
+      this.cursor = null;
       this.configBaseline = null;
     } else {
       this.baseline = snapshotWorkspace(cwd);
-      this.prevSnap = new Map(this.baseline);
+      this.cursor = new WorkspaceSnapshotCursor(cwd, this.baseline);
       this.configBaseline = snapshotConfigIntegrity(cwd);
-      this.baselineGitHead = getGitHeadShaSync(cwd);
-      for (const rel of listGitDirtyPathsSync(cwd) ?? []) this.knownDirtyPaths.add(rel);
     }
     this.calls = []; this.consultations = []; this.pendingInputs.clear(); this.preToolShas.clear(); this.lastStartInput = null; this.inFlightTool = null; this.turnOpen = true; this.turnFailed = false;
   }
@@ -450,7 +447,7 @@ export class TurnTracker {
     this.pendingInputs.set(toolCallId, input);
     if (this.lastCwd && (toolName === "read" || toolName === "grep" || toolName === "glob" || toolName === "find")) {
       const shas = new Map<string, string>();
-      for (const rel of extractObservedTouchedPaths(this.lastCwd, toolName, input)) { const h = hashFileExactSync(path.resolve(this.lastCwd, rel))?.sha256; if (h) shas.set(rel, h); }
+      for (const rel of extractObservedTouchedPaths(this.lastCwd, toolName, input)) { const h = snapshotSinglePathSync(path.resolve(this.lastCwd, rel))?.sha256; if (h) shas.set(rel, h); }
       if (shas.size > 0) this.preToolShas.set(toolCallId, shas);
     }
   }
@@ -463,62 +460,26 @@ export class TurnTracker {
     const touchedPaths = extractObservedTouchedPaths(cwd, event.toolName, effArgs);
     const okExec = meta.executionOutcome === "ok";
     const captureTree = (event.toolName === "bash" || event.toolName === "enhance_job") && okExec && !meta.isBackgroundLaunch && (meta.exitCode === undefined || meta.exitCode === 0);
-    let curSnap: Map<string, SnapshotEntry> | null = null;
-    if (captureTree) {
-      const baseForDelta = this.prevSnap ?? this.baseline;
-      const curHead = baseForDelta ? getGitHeadShaSync(cwd) : null;
-      const headChanged = curHead !== this.baselineGitHead;
-      const gitDirty = baseForDelta && !headChanged ? listGitDirtyPathsSync(cwd) : null;
-      const isIgnoreFile = (p: string) => p === ".gitignore" || p.endsWith("/.gitignore");
-      const gitignoreTouched = Boolean(
-        gitDirty?.some(isIgnoreFile) || [...this.knownDirtyPaths].some(isIgnoreFile) || touchedPaths.some(isIgnoreFile),
-      );
-      if (baseForDelta && gitDirty !== null && !gitignoreTouched) {
-        curSnap = new Map(baseForDelta);
-        const candidates = new Set<string>([...gitDirty, ...this.knownDirtyPaths, ...touchedPaths]);
-        if (this.baseline) {
-          for (const [rel, ent] of baseForDelta) if (this.baseline.get(rel)?.sha256 !== ent.sha256) candidates.add(rel);
-        }
-        for (const rel of candidates) {
-          if (!shouldIncludeInWorkspaceSnapshot(cwd, rel)) { curSnap.delete(rel); continue; }
-          const entry = snapshotSinglePathSync(path.resolve(cwd, rel));
-          if (entry) curSnap.set(rel, entry); else curSnap.delete(rel);
-        }
-        this.knownDirtyPaths = new Set(gitDirty);
-      } else {
-        curSnap = snapshotWorkspace(cwd);
-        this.baselineGitHead = curHead;
-        this.knownDirtyPaths = new Set(listGitDirtyPathsSync(cwd) ?? []);
+    const base = this.cursor?.snapshot ?? this.baseline;
+    const edit = Object.hasOwn(WRITE_TOOLS, event.toolName);
+    const mutating = edit || event.toolName === "bash" || event.toolName === "enhance_job";
+    let current: Map<string, SnapshotEntry> | undefined;
+    let auditSnapshot: ReadonlyMap<string, SnapshotEntry> | undefined;
+    if (mutating && (this.cursor || captureTree || edit)) {
+      if (this.cursor) current = this.cursor.refresh(cwd, after => { auditSnapshot = after; });
+      else {
+        current = snapshotWorkspace(cwd);
+        this.cursor = new WorkspaceSnapshotCursor(cwd, current);
       }
     }
+    const curSnap = captureTree ? current : undefined;
     const writtenDigests: Record<string, string | null> = {};
     const readDigests = okExec ? captureReadToolDigests(cwd, event.toolName, touchedPaths, extractToolResultText(event.result, event.output), preShas, this.baseline) : {};
-    if (okExec && (event.toolName === "write" || event.toolName === "edit" || event.toolName === "apply_patch")) {
-      const gitignoreEdited = touchedPaths.some((p) => p === ".gitignore" || p.endsWith("/.gitignore"));
-      const nextMap = gitignoreEdited
-        ? snapshotWorkspace(cwd)
-        : (this.prevSnap ? new Map(this.prevSnap) : (this.baseline ? new Map(this.baseline) : snapshotWorkspace(cwd)));
-      for (const rel of touchedPaths) {
-        const entry = snapshotSinglePathSync(path.resolve(cwd, rel));
-        if (entry) {
-          if (!gitignoreEdited) {
-            if (shouldIncludeInWorkspaceSnapshot(cwd, rel)) nextMap.set(rel, entry);
-            else nextMap.delete(rel);
-          }
-          writtenDigests[rel] = entry.sha256;
-        } else {
-          if (!gitignoreEdited) nextMap.delete(rel);
-          writtenDigests[rel] = null;
-        }
-      }
-      this.prevSnap = nextMap;
-    } else if (curSnap) {
-      const base = this.prevSnap ?? this.baseline;
-      if (base && meta.command) {
-        for (const [rel, ent] of curSnap) if (base.get(rel)?.sha256 !== ent.sha256 && isExplicitBashWriteTarget(meta.command, rel)) writtenDigests[rel] = ent.sha256;
-        for (const rel of base.keys()) if (!curSnap.has(rel) && isExplicitBashWriteTarget(meta.command, rel)) writtenDigests[rel] = null;
-      }
-      this.prevSnap = curSnap;
+    if (okExec && edit) {
+      for (const rel of touchedPaths) writtenDigests[rel] = snapshotSinglePathSync(path.resolve(cwd, rel))?.sha256 ?? null;
+    } else if (curSnap && base && meta.command) {
+      for (const [rel, ent] of curSnap) if (base.get(rel)?.sha256 !== ent.sha256 && isExplicitBashWriteTarget(meta.command, rel)) writtenDigests[rel] = ent.sha256;
+      for (const rel of base.keys()) if (!curSnap.has(rel) && isExplicitBashWriteTarget(meta.command, rel)) writtenDigests[rel] = null;
     }
     const call: ObservedToolCall = {
       toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError ?? false, touchedPaths, timestamp: accessedAt,
@@ -526,7 +487,9 @@ export class TurnTracker {
       ...(curSnap ? { testedTreeFingerprint: computeSnapshotFingerprint(curSnap) } : {}),
       ...(Object.keys(writtenDigests).length > 0 ? { writtenDigests } : {}), ...(Object.keys(readDigests).length > 0 ? { readDigests } : {}),
     };
-    this.calls.push(call); return call;
+    this.calls.push(call);
+    if (auditSnapshot) this.onSnapshotRulesChanged?.(auditSnapshot);
+    return call;
   }
   getActiveTool(): SupervisorActiveTool | null {
     return this.inFlightTool ? { name: this.inFlightTool.name, elapsedSec: Math.max(0, Math.round((Date.now() - this.inFlightTool.startedMs) / 100) / 10), ...(this.inFlightTool.summary ? { summary: this.inFlightTool.summary } : {}) } : null;
@@ -536,9 +499,7 @@ export class TurnTracker {
     const target = cwd ?? this.lastCwd;
     if (this.baseline === null && target) {
       this.baseline = snapshotWorkspace(target);
-      this.prevSnap = new Map(this.baseline);
-      this.baselineGitHead = getGitHeadShaSync(target);
-      this.knownDirtyPaths = new Set(listGitDirtyPathsSync(target) ?? []);
+      this.cursor = new WorkspaceSnapshotCursor(target, this.baseline);
     }
     return this.baseline;
   }

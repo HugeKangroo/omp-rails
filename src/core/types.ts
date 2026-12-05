@@ -100,7 +100,7 @@ export interface EpistemicItem {
   evidenceRef: string | null; verificationPlan: string | null; status: EpistemicStatus; createdAt: string;
 }
 export type ArtifactRole = "input" | "inspected" | "changed" | "test" | "report" | "metrics";
-export type ArtifactDigestKind = "sha256" | "stat_fingerprint";
+export type ArtifactDigestKind = "sha256" | "stat_fingerprint" | "symlink";
 export interface ArtifactRecord { path: string; sha256: string; byteSize: number; role: ArtifactRole; digestKind?: ArtifactDigestKind }
 export type ExternalSourceKind = "search" | "page_read" | "http_fetch";
 export interface ExternalSourceRecord {
@@ -135,6 +135,7 @@ export interface ConsultationRecord {
   localChecklist?: ConsultationLocalChecklist; observations?: string[]; uncoveredItems?: string[]; verificationChecks?: VerificationCheckItem[]; returnedAt: string;
 }
 export interface HandoffEnvelope {
+  stageId?: string; isConsultationRequest?: boolean;
   id: string; mandateId: string; mandateRev: number; parentHandoffId: string | null;
   fromRole: string; nodeId?: string; isGateHandoff?: boolean; isIndependentVerifier?: boolean;
   toTarget: "user" | string; verdict: HandoffVerdict; summary: string;
@@ -229,6 +230,7 @@ export interface PersistedFlowCheckpoint {
 export interface FlowStepResult { stepIndex: number; roleId: string; round: number; envelope: HandoffEnvelope; }
 
 export interface FlowRunResult {
+  mainWorkspaceModified?: boolean;
   status: "completed" | "waiting_input" | "interrupted" | "rejected_max_rounds" | "stagnated" | "blocked" | "failed" | "violation" | "aborted_by_supervisor" | "cancelled";
   cwd?: string; steps: FlowStepResult[]; finalEnvelope: HandoffEnvelope | null;
   mergedRef?: string | null; mergedCommitSha?: string | null; reason?: string;

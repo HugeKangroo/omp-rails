@@ -307,7 +307,7 @@ describe("Phase 32 — Complete Remediation Across All 3 GPT Reviews & Self-Audi
       ],
     });
     expect(startedDistinct.status).toBe("waiting_input");
-    const blindIdless = await callDistinct("resume", { flowId: startedDistinct.flowId, message: "是", wait: true });
+    const blindIdless = await callDistinct("resume", { flowId: startedDistinct.flowId, message: "是", wait: true }, makeTranscriptCtx(cwdDistinct, "spacing", ["是"]));
     expect(blindIdless.resumed).toBe(false);
     expect(blindIdless.requiresNodeId).toBe(true);
 
@@ -324,10 +324,11 @@ describe("Phase 32 — Complete Remediation Across All 3 GPT Reviews & Self-Audi
       ],
     });
     expect(startedOpts.status).toBe("waiting_input");
-    expect(await callOpts("resume", { flowId: startedOpts.flowId, message: "A", wait: true })).toMatchObject({ resumed: false, requiresNodeId: true });
-    const rOpts1 = await callOpts("resume", { flowId: startedOpts.flowId, nodeId: "n1", message: "A", wait: true });
+    const firstOption = makeTranscriptCtx(cwdOpts, "options", ["A"]);
+    expect(await callOpts("resume", { flowId: startedOpts.flowId, message: "A", wait: true }, firstOption)).toMatchObject({ resumed: false, requiresNodeId: true });
+    const rOpts1 = await callOpts("resume", { flowId: startedOpts.flowId, nodeId: "n1", message: "A", wait: true }, firstOption);
     expect(rOpts1.status).toBe("waiting_input");
-    const rOpts2 = await callOpts("resume", { flowId: startedOpts.flowId, nodeId: "n2", message: "A", wait: true });
+    const rOpts2 = await callOpts("resume", { flowId: startedOpts.flowId, nodeId: "n2", message: "A", wait: true }, makeTranscriptCtx(cwdOpts, "options", ["A", "A"]));
     expect(rOpts2.resumed).toBe(false);
     expect(rOpts2.invalidReply).toBe(true);
 
@@ -501,7 +502,7 @@ describe("Phase 32 — Complete Remediation Across All 3 GPT Reviews & Self-Audi
           goal: "Use the February ledger to report the total in final.txt",
           message: "Switch report to February",
           acceptance: ["final.txt"],
-        });
+        }, makeTranscriptCtx(cwd, "ledger", ["Switch report to February"]));
         const mandateTool = buildStageCompanionTools({}, ctx, DEFAULT_ENHANCE_SETTINGS).find((tl) => tl.name === "enhance_mandate")!;
         const lateFactRaw = await mandateTool.execute("late-fact", {
           action: "add_item",
@@ -558,7 +559,7 @@ describe("Phase 32 — Complete Remediation Across All 3 GPT Reviews & Self-Audi
           acceptance: ["final.txt"],
           reuseNodeIds: ["extract"],
           reuseReason: "Same January ledger; formatting change only",
-        });
+        }, makeTranscriptCtx(cwdReuse, "format", ["Format as USD"]));
       }
       const sub = t.read("subtotal.txt").trim();
       t.write("final.txt", ctx.mandate.goal.includes("USD") ? `USD ${sub}\n` : `${sub}\n`);

@@ -153,6 +153,7 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
 
     await firstTurnEnteredP;
     const activeId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("lin-st", {}, null, null, ctx)).content[0].text).flowId as string;
+    for (const fn of h.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "改交红版 red.txt" } }, ctx);
     await h.tools.get("enhance_flow_steer")!.execute("lin-steer", {
       flowId: activeId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"], nonGoals: ["不再以 blue.txt 结项"],
     }, null, null, ctx);
@@ -193,6 +194,7 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
     }, null, null, blkCtx);
     await blkEnteredP;
     const blkId = JSON.parse((await hBlk.tools.get("enhance_flow_status")!.execute("blk-st", {}, null, null, blkCtx)).content[0].text).flowId as string;
+    for (const fn of hBlk.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "改交红版 red.txt" } }, blkCtx);
     await hBlk.tools.get("enhance_flow_steer")!.execute("blk-steer", {
       flowId: blkId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"],
     }, null, null, blkCtx);
@@ -257,6 +259,7 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
 
     await enteredP;
     const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("dag-st", {}, null, null, ctx)).content[0].text).flowId as string;
+    for (const fn of h.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "改交红版 red.txt" } }, ctx);
     await h.tools.get("enhance_flow_steer")!.execute("dag-steer", {
       flowId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"],
     }, null, null, ctx);
@@ -294,6 +297,7 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
     }, null, null, bCtx);
     await bEntP;
     const bId = JSON.parse((await hBlk.tools.get("enhance_flow_status")!.execute("dag-b-st", {}, null, null, bCtx)).content[0].text).flowId as string;
+    for (const fn of hBlk.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "改交红版 red.txt" } }, bCtx);
     await hBlk.tools.get("enhance_flow_steer")!.execute("dag-b-steer", {
       flowId: bId, message: "改交红版 red.txt", goal: "交付红版 red.txt", acceptance: ["生成 red.txt"],
     }, null, null, bCtx);
@@ -430,6 +434,13 @@ describe("Phase 22 (review-2026-11-29 Phase 21 follow-up): Pre-Completion Mandat
     }
     expect(sysPrompt.join("\n")).toContain(waitFlowId);
     expect(sysPrompt.join("\n")).toContain("status=waiting_input");
+
+    // An empty host start has no authority to answer the waiting question.
+    const unknown = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("unknown", {
+      action: "resume", message: "选深色主题", wait: true,
+    }, null, null, ctx)).content[0].text);
+    expect(unknown).toMatchObject({ blockedByAuthorityGuard: true, turnOrigin: "unknown" });
+    for (const fn of h2.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "选深色主题" } }, ctx);
 
     // ID-less resume (NO flowId passed!) MUST locate waitFlowId and finish!
     const resumed = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("res-idless", {

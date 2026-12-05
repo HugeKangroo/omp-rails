@@ -10,7 +10,7 @@ import type {
   HandoffEnvelope, JobStatus, Mandate, MandateStageDraft, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 31;
+export const CURRENT_SCHEMA_VERSION = 32;
 export const DEFAULT_LEASE_TTL_MS = 20_000;
 export const DEFAULT_LEASE_HEARTBEAT_MS = 5_000;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
@@ -130,6 +130,7 @@ export const SCHEMA_TABLES = [
     "to_target TEXT NOT NULL, verdict TEXT NOT NULL, summary TEXT NOT NULL, artifacts TEXT NOT NULL,",
     "deleted_files TEXT, verified_facts TEXT NOT NULL, external_sources TEXT, verification_evidence TEXT,",
     "verification_scope TEXT, rework_category TEXT, consultations TEXT, open_risks TEXT NOT NULL,",
+    "stage_id TEXT, is_consultation_request INTEGER,",
     "questions_for_user TEXT, escalation_target TEXT, feedback_for_upstream TEXT, observed_usage TEXT, transcript_path TEXT,",
     "created_at TEXT NOT NULL);",
   ].join(" "),
@@ -162,6 +163,7 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
   ["handoffs", "external_sources", "TEXT"], ["handoffs", "verification_evidence", "TEXT"],
   ["handoffs", "verification_scope", "TEXT"], ["handoffs", "rework_category", "TEXT"], ["handoffs", "consultations", "TEXT"],
   ["handoffs", "transcript_path", "TEXT"],
+  ["handoffs", "stage_id", "TEXT"], ["handoffs", "is_consultation_request", "INTEGER"],
   ["jobs", "mandate_rev", "INTEGER"], ["jobs", "owner_pid", "INTEGER"], ["jobs", "owner_start_token", "TEXT"],
   ["jobs", "process_start_token", "TEXT"], ["jobs", "idempotency_key", "TEXT"], ["jobs", "input_digest", "TEXT"],
   ["flow_runs", "cwd", "TEXT"], ["flow_runs", "owner_pid", "INTEGER"], ["flow_runs", "owner_start_token", "TEXT"],
@@ -182,6 +184,7 @@ export interface EpistemicRow {
 }
 export interface ArtifactRow { path: string; sha256: string; byte_size: number; role: ArtifactRecord["role"]; digest_kind: ArtifactDigestKind | null }
 export interface HandoffRow {
+  stage_id?: string | null; is_consultation_request?: number | null;
   id: string; mandate_id: string; mandate_rev: number; parent_handoff_id: string | null;
   from_role: string; node_id?: string | null; to_target: string; verdict: HandoffEnvelope["verdict"]; summary: string;
   artifacts: string; deleted_files: string | null; verified_facts: string; external_sources?: string | null; verification_evidence: string | null;
@@ -245,6 +248,8 @@ export const toHandoff = (r: HandoffRow): HandoffEnvelope => {
     openRisks: safeParseArray(r.open_risks), ...(questionsForUser !== undefined ? { questionsForUser } : {}),
     ...(r.escalation_target ? { escalationTarget: r.escalation_target } : {}),
     feedbackForUpstream: r.feedback_for_upstream,
+    ...(r.stage_id ? { stageId: r.stage_id } : {}),
+    ...(r.is_consultation_request === 1 ? { isConsultationRequest: true } : {}),
     observedUsage: safeParseObject<NonNullable<HandoffEnvelope["observedUsage"]>>(r.observed_usage),
     ...(r.transcript_path ? { transcriptPath: r.transcript_path } : {}),
     createdAt: r.created_at,

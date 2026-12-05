@@ -244,7 +244,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
       const unchanged = beforeSha !== undefined
         ? beforeSha === entry.sha256
         : (isRoleReadOnly(input.role) || (readOnlyCallPaths.has(relPath) && !mutatingCallPaths.has(relPath)));
-      const digestKind = entry.digestKind === "sha256" || entry.digestKind === "stat_fingerprint" ? entry.digestKind : undefined;
+      const digestKind = entry.digestKind;
       const role = unchanged
         ? "inspected"
         : relPath === "algo_work/REPORT.md"
@@ -447,7 +447,9 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     ...(input.verdict === "needs_input"
       ? { escalationTarget: input.escalationTarget === "coordinator" ? "coordinator" : "user" }
       : {}),
-    feedbackForUpstream, observedUsage: input.observedUsage ?? null, createdAt: new Date().toISOString(),
+    ...(input.stageId ? { stageId: input.stageId } : {}),
+    ...(input.isConsultation ? { isConsultationRequest: true } : {}),
+    feedbackForUpstream, observedUsage: input.isConsultation ? null : input.observedUsage ?? null, createdAt: new Date().toISOString(),
   };
   input.store.recordArtifacts(mandate.id, artifacts);
   input.store.saveHandoff(envelope);

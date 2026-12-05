@@ -1,8 +1,11 @@
+import { collectStageCalls, watchBoundaryChanges } from "./session-evidence.ts";
+import { resolveDelegatedRole } from "../core/scope.ts";
+import { stageUsage } from "./session-usage.ts";
 import { canRoleDelegateTo, canRoleUseCompanionTool, isRoleReadOnly, resolveRoleActiveTools, summarizeToolCall, TurnTracker } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
 import { execReadOnlySandboxedBash, getReadOnlyIsolationMode } from "../core/sandbox.ts";
 import { persistStageTranscript } from "../core/transcript.ts";
-import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, ObservedToolCall, RoleSpec, SupervisorDecision, UsageSummary } from "../core/types.ts";
+import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, RoleSpec, SupervisorDecision } from "../core/types.ts";
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
 import { executeRoleStep, type RoleSessionRunner, type RoleStepContext, type RoleTurnOutcome } from "../flow/orchestrator.ts";
 import { cancelJobsByIds } from "../jobs/runner.ts";
@@ -109,6 +112,7 @@ export function createOmpRoleSessionRunner(
         touchActivity: () => watchdogRef?.touch(),
         activeConsultation: null, consultations: [], visionCapable: warmHandle ? warmHandle.visionCapable : null, stageTempDir, allowedExternalPaths,
       };
+      watchBoundaryChanges(bindings);
       const turnRef = warmHandle ? warmHandle.turnRef : { current: bindings };
       if (warmHandle) warmHandle.turnRef.current = bindings;
       const triggerSessionAbort = async (isStall = false): Promise<void> => {
@@ -128,24 +132,7 @@ export function createOmpRoleSessionRunner(
         },
       });
       watchdogRef = watchdog;
-      const collectObservedCalls = (): ObservedToolCall[] => {
-        const cur = turnRef.current, calls = new Map<string, ObservedToolCall>();
-        for (const call of cur.childTracker.getObservedCalls()) calls.set(call.toolCallId, call);
-        const messages: any[] = (Array.isArray(childSession?.messages) ? childSession.messages : []).slice(cur.turnStartMessageIndex);
-        const argsByCallId = new Map<string, unknown>();
-        for (const m of messages) if (m?.role === "assistant" && Array.isArray(m.content)) for (const part of m.content) if (part?.type === "toolCall" && typeof part.id === "string") argsByCallId.set(part.id, part.arguments ?? part.input ?? part.args);
-        const fallbackTracker = new TurnTracker();
-        for (const m of messages) {
-          if (m?.role !== "toolResult" || typeof m.toolCallId !== "string" || calls.has(m.toolCallId)) continue;
-          const parsed = fallbackTracker.recordToolExecutionEnd(cur.stepCtx.cwd, {
-            toolCallId: m.toolCallId, toolName: typeof m.toolName === "string" ? m.toolName : "unknown",
-            args: m.args ?? m.input ?? argsByCallId.get(m.toolCallId), result: m, output: m.output, details: m.details,
-            exitCode: typeof m.exitCode === "number" ? m.exitCode : undefined, isError: m.isError === true, stageId: cur.stageId,
-          });
-          calls.set(m.toolCallId, { ...parsed, timestamp: typeof m.timestamp === "string" ? m.timestamp : parsed.timestamp });
-        }
-        return [...calls.values()];
-      };
+      const collectObservedCalls = () => collectStageCalls(turnRef.current, childSession?.messages);
 
       const childHandoffTool = {
         name: "enhance_handoff", label: "Submit Role Handoff", loadMode: "essential",
@@ -163,7 +150,16 @@ export function createOmpRoleSessionRunner(
                 allowSameRoleFork: params.delegationMode === "work_package",
               });
               if (!check.allowed) throw new Error(check.reason ?? `Unknown delegation target role "${consultId}".`);
-              consultRole = roles?.get(consultId);
+              const target = roles?.get(consultId);
+              if (!target) throw new Error(`Unknown delegation target role "${consultId}".`);
+              // The graph pins work-package permissions per node. Inline consultations
+              // and the standalone fallback need the equivalent effective role here.
+              if (params.delegationMode === "work_package" && cur.stepCtx.delegateWorkPackage && cur.stepCtx.nodeId) consultRole = target;
+              else {
+                const resolved = resolveDelegatedRole(cur.stepCtx.role, target);
+                if (!resolved.ok) throw new Error(resolved.reason);
+                consultRole = resolved.role;
+              }
             }
             const effectiveTarget = consultRole ? consultRole.id : (params.verdict === "rejected" ? (cur.stepCtx.repairTargetRoleId ?? "user") : cur.stepCtx.toTarget);
             const questionsForUser = Array.isArray(params.questionsForUser)
@@ -183,7 +179,7 @@ export function createOmpRoleSessionRunner(
               feedbackForUpstream: params.feedbackForUpstream,
               verificationScope: parseVerificationScopeParam(params.verificationScope),
               reworkCategory: parseReworkCategoryParam(params.reworkCategory),
-              observedUsage: extractSessionUsage(childSession, cur.turnStartMessageIndex), isConsultation: Boolean(consultRole),
+              observedUsage: consultRole ? null : extractSessionUsage(childSession, cur.turnStartMessageIndex), isConsultation: Boolean(consultRole),
               visionCapable: cur.visionCapable, hasVisionConsultant, consultations: cur.consultations,
               nodeId: cur.stepCtx.nodeId, nodeAcceptance: cur.stepCtx.nodeAcceptance,
               isFinalContractStage: cur.stepCtx.isFinalContractStage, concurrentPeerWritableGlobs: cur.stepCtx.concurrentPeerWritableGlobs,
@@ -204,7 +200,7 @@ export function createOmpRoleSessionRunner(
                   cwd: cur.stepCtx.cwd, store: cur.stepCtx.store, role: consultRole, mandate: cur.stepCtx.mandate,
                   upstreamHandoff: envelope, userSteers: cur.stepCtx.userSteers, toTarget: cur.stepCtx.role.id,
                   flowId: cur.stepCtx.flowId, observer: bridge.observer, supervisor: cur.stepCtx.supervisor, signal: bridge.signal,
-                  isConsultation: true, availableRoles: roles ? [...roles.values()] : undefined, enabledPacks: settings?.enabledPacks,
+                  onStageUsage: cur.stepCtx.onStageUsage, isConsultation: true, availableRoles: roles ? [...roles.values()] : undefined, enabledPacks: settings?.enabledPacks,
                   runner: createOmpRoleSessionRunner(pi, hostCtx, settings, roles, consultationDepth + 1, isProjectTrusted),
                 });
                 const rec = buildConsultationRecord({
@@ -446,14 +442,7 @@ export function createOmpRoleSessionRunner(
         await stepCtx.observer?.drainPendingSteers?.({ roleId: stepCtx.role.id, ...(stepCtx.nodeId ? { nodeId: stepCtx.nodeId } : {}), stageId, phase: "mid_stage" });
         const finish = (abortedBySupervisor: SupervisorDecision | null = null, supervisorDecisions: readonly SupervisorDecision[] = []): RoleTurnOutcome => {
           const cur = turnRef.current, baseUsage = extractSessionUsage(childSession, cur.turnStartMessageIndex);
-          let usage: UsageSummary | null = baseUsage ? { ...baseUsage } : null;
-          for (const d of supervisorDecisions) {
-            if (!d.usage) continue;
-            if (!usage) usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
-            usage.inputTokens += d.usage.inputTokens;
-            usage.outputTokens += d.usage.outputTokens;
-            usage.costUsd += d.usage.costUsd;
-          }
+          const usage = stageUsage(baseUsage, supervisorDecisions);
           const observedCalls = collectObservedCalls();
           const assistantText = childSession?.getLastAssistantText?.() ?? "";
           const cancelled = isCancelledNow(), preempted = preemptedForRevision && !cancelled && !cur.submittedEnvelope, stalled = stalledInfo ?? watchdog.wasStalled();
@@ -500,9 +489,11 @@ export function createOmpRoleSessionRunner(
             ...(hostError ? { hostError, retryableHostError: isRetryableHostError(hostError) } : {}), ...(cur.localChecklist ? { localChecklist: cur.localChecklist } : {}),
           };
         };
-        const runTurn = async (control: SessionSupervisorControl): Promise<RoleTurnOutcome> => {
+        let decisions: readonly SupervisorDecision[] = [];
+        const runTurn = async (control: SessionSupervisorControl): Promise<void> => {
+          decisions = control.decisions;
           try {
-            if (isCancelledNow() || stalledInfo || watchdog.wasStalled() || control.aborted) return finish();
+            if (isCancelledNow() || stalledInfo || watchdog.wasStalled() || control.aborted) return;
             const warmDelta = warmHandle ? syncWarmConditioningDelta(warmHandle, stepCtx) : null;
             const promptText = warmHandle
               ? [`StageTempDir: ${stageTempDir}`, warmDelta ?? "", stepCtx.replyText ? `User reply: ${stepCtx.replyText}` : "", stepCtx.repairFeedback ? `Repair / continuation feedback: ${stepCtx.repairFeedback}` : "", stepCtx.taskPrompt].filter(Boolean).join("\n\n")
@@ -519,10 +510,12 @@ export function createOmpRoleSessionRunner(
           } catch (err) {
             if (!isCancelledNow() && !preemptedForRevision && !supervisorAborted && !control.aborted && !stalledInfo) thrownHostError = sanitizeHostError(err instanceof Error ? err.message : String(err));
           }
-          return finish();
         };
         const supervisor = stepCtx.supervisor;
-        if (!supervisor) return await runTurn({ aborted: false, decisions: [] });
+        if (!supervisor) {
+          await runTurn({ aborted: false, decisions: [] });
+          return finish();
+        }
         const supervised = await runWithSessionSupervisor({
           supervisorRole: supervisor.role, inspector: supervisor.inspector as SupervisorInspector, goal: stepCtx.mandate.goal,
           initialDelayMs: supervisor.initialDelayMs, minIntervalMs: supervisor.minIntervalMs, maxIntervalMs: supervisor.maxIntervalMs, signal: stepCtx.signal,
@@ -539,32 +532,13 @@ export function createOmpRoleSessionRunner(
           onSteer: async (message) => { stepCtx.observer?.onSupervisorNote?.(stageId, `↺ steer: ${message}`); suppressSteerUntilMs = Date.now() + 30; await childSession.steer?.(message.startsWith("[Supervisor]:") ? message : `[Supervisor]: ${message}`); },
           onAbort: async () => { supervisorAborted = true; sessionAbortSent = true; turnRef.current.activeConsultation?.abortController.abort(); stepCtx.observer?.onSupervisorNote?.(stageId, "✕ aborted by supervisor"); await childSession.abort?.(); },
           run: runTurn,
+        }).catch((error: unknown) => {
+          // External cancellation rejects supervision even when prior requests
+          // incurred usage. Snapshot the completed observations before disposal.
+          if (!stepCtx.signal?.aborted) throw error;
+          return { aborted: null, decisions };
         });
-        if (supervised.aborted && !turnRef.current.submittedEnvelope) {
-          supervisorAborted = true;
-          return finish(supervised.aborted, supervised.decisions);
-        }
-        if (supervised.result && supervised.decisions.some((d) => Boolean(d.usage))) {
-          const mergedUsage: UsageSummary = {
-            inputTokens: supervised.result.usage?.inputTokens ?? 0,
-            outputTokens: supervised.result.usage?.outputTokens ?? 0,
-            costUsd: supervised.result.usage?.costUsd ?? 0,
-          };
-          for (const d of supervised.decisions) {
-            if (!d.usage) continue;
-            mergedUsage.inputTokens += d.usage.inputTokens;
-            mergedUsage.outputTokens += d.usage.outputTokens;
-            mergedUsage.costUsd += d.usage.costUsd;
-          }
-          supervised.result.usage = mergedUsage;
-          if (supervised.result.envelope) {
-            supervised.result.envelope = { ...supervised.result.envelope, observedUsage: mergedUsage };
-            if (!stepCtx.store.isClosed() && stepCtx.store.getHandoff(supervised.result.envelope.id)) {
-              stepCtx.store.saveHandoff(supervised.result.envelope);
-            }
-          }
-        }
-        return supervised.result ?? finish(null, supervised.decisions);
+        return finish(supervised.aborted, supervised.decisions);
       } finally {
         watchdog.stop(); if (typeof unsubActivity === "function") { try { unsubActivity(); } catch {} }
         stepCtx.signal?.removeEventListener("abort", onExternalAbort); stepCtx.observer?.bindControls?.(null, stageId);

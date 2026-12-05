@@ -261,6 +261,7 @@ describe("Phase 32B Gemini Review Remediation (All 9 Findings + Controls)", () =
           },
           true,
         );
+        addHost.ctx.sessionManager.getBranch().push({ type: "message", message: { role: "user", content: "蓝版照做，另做一份红版。" } });
         const addSupp = await addHost.callFlow("steer", {
           flowId: startedBg.flowId,
           steerMode: "supplement",
@@ -554,6 +555,7 @@ describe("Phase 32B Gemini Review Remediation (All 9 Findings + Controls)", () =
           const nextGoal = changeSelection
             ? "Write the second action from reference.txt in ALL CAPITALS in final.txt"
             : "Write the first action from reference.txt in ALL CAPITALS in final.txt";
+          host.ctx.sessionManager.getBranch().push({ type: "message", message: { role: "user", content: nextGoal } });
           const revRes = await host.callFlow("steer", {
             flowId: ctx.flowId,
             steerMode: "revise",
@@ -614,6 +616,7 @@ describe("Phase 32B Gemini Review Remediation (All 9 Findings + Controls)", () =
         if (!revised) {
           revised = true;
           const steerCaller = mode === "remote" ? winB : winA;
+          steerCaller.ctx.sessionManager.getBranch().push({ type: "message", message: { role: "user", content: "Write reviewed action in all capitals" } });
           const revRes = await steerCaller.callFlow("steer", {
             flowId: ctx.flowId,
             steerMode: "revise",

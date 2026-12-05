@@ -1,11 +1,12 @@
+import type { ApplyResult, CommitChange, CommitRange } from "./git-delivery.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { normalizeRelPath, snapshotWorkspace } from "../core/fs.ts";
+import { computeWorkspaceFingerprint } from "../core/fs.ts";
 import {
   isWorkPackageNodeSpec, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec,
-  type FlowMachineState, type FlowNodeRuntime, type FlowNodeSpec, type GateNodeConfig, type GraphValidationIssue,
+  type FlowMachineState, type FlowNodeSpec, type GateNodeConfig, type GraphValidationIssue,
 } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveEffectiveWritableScope } from "../core/scope.ts";
@@ -20,40 +21,33 @@ export {
   applyLatePendingInputHold,
   classifyBudgetPauseReply,
   computeWorkspaceFingerprint,
-  finalizeSandboxLanding,
   isHeldWorkspaceIntact,
   prepareHeldFlowResume,
   settleReadyRoleHandoff,
   verifyDeliveredArtifactsMatchDisk,
 } from "./settle-handoff.ts";
 
+type CandidateInput = { worktreePath: string; flowId: string; nodeId: string; summary: string; baseRef?: string };
+type MergeInput = { cwd: string; flowId: string; nodeId: string; sourceRefs: Record<string, string>; baseCommitSha?: string };
+type PreparedMerge =
+  | { ok: true; baseRef: string; candidateCommitSha: string; commitRef: string; summary: string }
+  | { ok: false; conflicts?: string[]; summary: string };
+
 export interface WorktreeManagerLike {
   isGitRepo(cwd: string): boolean;
   hasGitHead?(cwd: string): boolean;
   prepareFlowSandbox?(input: { cwd: string; flowId: string }): Promise<{ sandboxCwd: string; baseRef: string }>;
   listSandboxChanges?(input: { cwd: string; sandboxCwd: string; baseRef: string }): string[];
-  landFlowSandbox?(input: {
-    cwd: string;
-    sandboxCwd: string;
-    flowId: string;
-    summary: string;
-  }): Promise<{
-    ok: boolean;
-    noChanges?: boolean;
-    diffStat?: string;
-    mergedRef?: string | null;
-    mergedCommitSha?: string | null;
-    conflicts?: string[];
-    summary: string;
-  }>;
+  prepareCandidateCommit(input: CandidateInput): Promise<{ candidateCommitSha: string; commitRef: string }>;
+  prepareMergeCandidate(input: MergeInput): Promise<PreparedMerge>;
+  inspectCommitDiff(input: CommitRange): CommitChange[];
+  applyVerifiedCommitToMain(input: {
+    cwd: string; flowId: string; landingBaseRef: string; commitSha: string;
+    checkUnchanged?: (changed: ReadonlySet<string>) => void;
+  }): ApplyResult;
+  publishPreview(input: { cwd: string; flowId: string; commitSha: string }): { ok: true; branch: string } | { ok: false; error: string };
   prepareNodeWorktree(input: { cwd: string; flowId: string; nodeId: string; baseCommitSha?: string }): Promise<{ worktreePath: string; baseRef: string }>;
-  commitNodeWorktree(input: { worktreePath: string; flowId: string; nodeId: string; summary: string }): Promise<string | null>;
-  commitAndUpdatePreviewRef?(input: {
-    cwd: string; worktreePath: string; flowId: string; nodeId: string; targetRef: string; expectedParentSha?: string; summary: string;
-  }): Promise<{ commitRef: string; commitSha: string } | null>;
-  mergeWorktrees(input: {
-    cwd: string; flowId: string; nodeId: string; sourceRefs: Record<string, string>; landingMode: "apply" | "branch_preview"; baseCommitSha?: string;
-  }): Promise<{ ok: boolean; mergedRef?: string | null; mergedCommitSha?: string | null; summary: string; conflicts?: string[] }>;
+  commitNodeWorktree(input: CandidateInput): Promise<string | null>;
   withCommitWorktree?<T>(
     input: { cwd: string; flowId: string; nodeId: string; commitRef: string },
     fn: (ctx: { worktreePath: string; commitSha: string }) => Promise<T>,
@@ -218,12 +212,7 @@ export function applyLivePatchOnState(input: {
 }
 
 function treeFingerprint(cwd: string): string {
-  const snap = snapshotWorkspace(cwd);
-  const h = createHash("sha256");
-  for (const [rel, entry] of [...snap.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    h.update(`${rel}\0${entry.sha256}\n`);
-  }
-  return h.digest("hex").slice(0, 16);
+  return computeWorkspaceFingerprint(cwd).slice(0, 16);
 }
 
 export interface GateEvaluationOutcome {
@@ -380,107 +369,4 @@ export async function runDeterministicGate(input: {
   return { passed, evidence, handoff, ...(feedback ? { feedback } : {}) };
 }
 
-export function reconcileStoreHandoffUsage(state: FlowMachineState, store: EnhanceStore, mandateId: string): boolean {
-  if (store.isClosed()) return false;
-  const handoffs = store.listHandoffs(mandateId);
-  if (handoffs.length === 0) return false;
-  const seen = new Set(state.countedUsageKeys ?? []);
-  let changed = false;
-  for (const h of handoffs) {
-    if (!h.observedUsage) continue;
-    if (state.startedAt && h.createdAt < state.startedAt) continue;
-    const key = `env:${h.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const cur = state.totalUsage ?? { inputTokens: 0, outputTokens: 0, costUsd: 0 };
-    state.totalUsage = {
-      inputTokens: cur.inputTokens + h.observedUsage.inputTokens,
-      outputTokens: cur.outputTokens + h.observedUsage.outputTokens,
-      costUsd: cur.costUsd + h.observedUsage.costUsd,
-    };
-    changed = true;
-  }
-  if (changed) state.countedUsageKeys = [...seen];
-  return changed;
-}
-
-export function verifyFinalFlowDeliveryBeforeLanding(input: {
-  state: FlowMachineState;
-  cwd: string;
-  targetCwd: string;
-  flowSandbox: { sandboxCwd: string; baseRef: string } | null;
-  worktreeManager?: WorktreeManagerLike;
-  nowIso: string;
-}): { state: FlowMachineState; blockedByDrift: boolean } {
-  if (input.state.status !== "completed") return { state: input.state, blockedByDrift: false };
-  const succeeded = input.state.nodeOrder
-    .map((id, orderIdx) => ({ id, orderIdx, rt: input.state.nodes[id] }))
-    .filter((x): x is { id: string; orderIdx: number; rt: FlowNodeRuntime } =>
-      Boolean(x.rt?.status === "succeeded" && x.rt.lastHandoff))
-    .sort((a, b) => (a.rt.endedAt ?? "").localeCompare(b.rt.endedAt ?? "") || a.orderIdx - b.orderIdx);
-
-  const expectedArtifacts = new Map<string, { sha256: string; nodeId: string }>();
-  const expectedDeleted = new Set<string>();
-  for (const { id, rt } of succeeded) {
-    const env = rt.lastHandoff!;
-    for (const art of env.artifacts) {
-      if (art.role === "inspected") continue;
-      const rel = normalizeRelPath(art.path);
-      if (!rel) continue;
-      expectedArtifacts.set(rel, { sha256: art.sha256, nodeId: id });
-      expectedDeleted.delete(rel);
-    }
-    for (const del of env.deletedFiles ?? []) {
-      const rel = normalizeRelPath(del);
-      if (!rel) continue;
-      expectedDeleted.add(rel);
-      expectedArtifacts.delete(rel);
-    }
-  }
-
-  const blockWith = (reason: string): { state: FlowMachineState; blockedByDrift: boolean } => ({
-    state: { ...input.state, status: "blocked", reason, endedAt: input.nowIso },
-    blockedByDrift: true,
-  });
-
-  for (const [rel, exp] of expectedArtifacts) {
-    const abs = path.resolve(input.targetCwd, rel);
-    if (!existsSync(abs)) {
-      return blockWith(`Final delivery blocked: reviewed artifact "${rel}" (from ${exp.nodeId}) is missing before landing.`);
-    }
-    try {
-      const actual = createHash("sha256").update(readFileSync(abs)).digest("hex");
-      if (actual !== exp.sha256) {
-        return blockWith(
-          `Final delivery blocked: reviewed artifact "${rel}" drifted before landing (${exp.sha256.slice(0, 8)} -> ${actual.slice(0, 8)}).`,
-        );
-      }
-    } catch {
-      return blockWith(`Final delivery blocked: reviewed artifact "${rel}" could not be read before landing.`);
-    }
-  }
-  for (const rel of expectedDeleted) {
-    if (existsSync(path.resolve(input.targetCwd, rel))) {
-      return blockWith(`Final delivery blocked: deleted artifact "${rel}" reappeared before landing.`);
-    }
-  }
-
-  if (input.flowSandbox && input.worktreeManager?.listSandboxChanges) {
-    const enforceExactScope = expectedArtifacts.size > 0 || expectedDeleted.size > 0
-      || (input.state.spec.policies.soloBlindCritiqueMode ?? "off") !== "off";
-    if (enforceExactScope) {
-      const changed = input.worktreeManager.listSandboxChanges({
-        cwd: input.cwd,
-        sandboxCwd: input.flowSandbox.sandboxCwd,
-        baseRef: input.flowSandbox.baseRef,
-      });
-      const undeclared = changed.filter((p) => !expectedArtifacts.has(p) && !expectedDeleted.has(p));
-      if (undeclared.length > 0) {
-        return blockWith(
-          `Final delivery blocked: unverified/undeclared sandbox file(s) would be landed (${undeclared.slice(0, 5).join(", ")}). Sandbox preserved for inspection.`,
-        );
-      }
-    }
-  }
-  return { state: input.state, blockedByDrift: false };
-}
+export { reconcileStoreHandoffUsage } from "./usage-ledger.ts";

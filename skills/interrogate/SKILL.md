@@ -11,7 +11,7 @@ Explicit opt-in adversarial audit. **Zero code edits** — prove defects empiric
 ## Protocol
 
 1. **Lock Stated Intent & Scope**: Identify the target diff, module, or workflow and its intended contract.
-2. **Dispatch Empirical Preset**: Invoke `enhance_flow(action="start", preset="interrogate", goal="<target & stated intent>", wait=true)` (optionally passing custom `adversaries` or `verifierRole`).
+2. **Dispatch Empirical Preset**: Invoke `enhance_flow_start(preset="interrogate", goal="<target & stated intent>", wait=true)` (optionally passing custom `adversaries` or `verifierRole`).
    - Parallel adversaries (`dependsOn: []`) are blind-isolated on the flow board and restricted to read-only workspace scope with command execution (`bash`).
    - The downstream `verifier` re-runs every claimed repro command independently, merges shared root causes, and drops any finding without observed execution proof.
 3. **Strict Delivery Format**:

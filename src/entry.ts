@@ -1,4 +1,5 @@
 import { recordDiagnostic } from "./core/diagnostics.ts";
+import { classifyHostTool, PURE_READONLY_CAPABILITIES } from "./core/capabilities.ts";
 import { canRoleDispatch, MUTATING_HOST_TOOLS, resolveRoleActiveTools } from "./core/policy.ts";
 import {
   modelSupportsVision,
@@ -13,7 +14,6 @@ import { registerEnhanceCommands } from "./omp/commands.ts";
 import { isAdvisorAgentCtx } from "./omp/flow-input-sync.ts";
 import { adaptOmpHost } from "./omp/host-adapter.ts";
 import { createWorkspaceHub } from "./omp/hub.ts";
-import { inspectForegroundTurnEnd } from "./omp/session.ts";
 import { registerEnhanceTools } from "./omp/tools.ts";
 import { ForegroundWorkflowController } from "./omp/workflow-fg.ts";
 import { isHostSubagentSession, sessionKey } from "./omp/workspace.ts";
@@ -86,12 +86,6 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const sid = sessionKey(ctx);
       await ws.syncActiveRole(ctx);
       if (!isSub) hub.syncGlobalUi(ctx, ws);
-      const role = ws.getActiveRole(ctx);
-      if (!role) return undefined;
-
-      const tracker = ws.trackers.get(sid);
-      const isPureDispatch = canRoleDispatch(role);
-      tracker.beginTurn(ws.cwd, true, { skipWorkspaceSnapshot: isPureDispatch });
       const userTurn = extractLatestUserTurn(event, ctx);
       if (!isSub) {
         hub.inputSync.markForegroundTurnStart(sid, { event, ctx, userTurnKey: userTurn?.turnKey ?? null });
@@ -103,6 +97,12 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
         const fallbackInputId = hub.inputSync.getLastInputId(sid);
         if (fallbackInputId) hub.inputSync.setCurrentUserTurn(sid, fallbackInputId);
       }
+      const role = ws.getActiveRole(ctx);
+      if (!role) return undefined;
+
+      const tracker = ws.trackers.get(sid);
+      const isPureDispatch = canRoleDispatch(role);
+      tracker.beginTurn(ws.cwd, true, { skipWorkspaceSnapshot: isPureDispatch });
       const mandate = ws.store.getActiveMandate({ sessionId: sid });
       if (mandate) {
         tracker.recordObservedMandateRev(mandate.id, mandate.rev);
@@ -153,10 +153,9 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       hub.setForegroundTurnActive(false);
       const ws = hub.getWorkspace(ctx);
       const sid = sessionKey(ctx);
-      hub.inputSync.onForegroundTurnEnd(sid, ctx, event);
+      const inspected = hub.inputSync.onForegroundTurnEnd(sid, ctx, event);
       if (ws.getActiveRole(ctx)) {
         const tracker = ws.trackers.get(sid);
-        const inspected = inspectForegroundTurnEnd(event);
         if (inspected.failedOrAborted || inspected.emptyThinkingOnly || inspected.truncatedLength) {
           tracker.markTurnFailed();
           if (inspected.notice) {
@@ -175,14 +174,13 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
 
   pi.on("tool_call", (event: any, ctx: any) => {
     try {
-      const ws = hub.getWorkspace(ctx);
       const sid = sessionKey(ctx);
       const toolName = event?.toolName ?? event?.name ?? "", input = event?.input ?? event?.args;
       const act = typeof input?.action === "string" ? input.action.trim().toLowerCase() : "";
       const readOnlyComp =
         toolName === "enhance_flow_status"
         || (toolName === "enhance_mandate" && (act === "get" || act === "list" || act === "status"))
-        || (toolName === "enhance_job" && (act === "list" || act === "tail" || act === "reconcile"));
+        || (toolName === "enhance_job" && (act === "list" || act === "tail"));
       if (isAdvisorAgentCtx(ctx) && toolName.startsWith("enhance_") && !readOnlyComp) {
         return {
           block: true,
@@ -190,10 +188,12 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
         };
       }
       if (hub.inputSync.isBtwTurn(sid)) {
-        if ((MUTATING_HOST_TOOLS as readonly string[]).includes(toolName) || toolName.startsWith("mcp_") || (toolName.startsWith("enhance_") && !readOnlyComp)) {
+        const capability = classifyHostTool(toolName);
+        if (!readOnlyComp && (capability === "unknown" || !PURE_READONLY_CAPABILITIES.has(capability))) {
           return { block: true, reason: `Read-only /coord btw turn blocked mutating tool "${toolName}"${act ? ` (action="${act}")` : ""}. Answer concisely without modifying files or Flows.` };
         }
       }
+      const ws = hub.getWorkspace(ctx);
       const role = ws.getActiveRole(ctx);
       if (!role) return undefined;
       const fgPhase = fgWorkflow.getActivePhaseContext(sid, ws.cwd, role);

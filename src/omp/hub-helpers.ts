@@ -1,10 +1,12 @@
-import { createHash } from "node:crypto";
+import { verifyArtifactDigest } from "../core/fs.ts";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
 import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import type { FlowMachineState, FlowRoomStatus, HandoffEnvelope, PersistedFlowCheckpoint, VerificationCheckItem } from "../core/types.ts";
+import { publishedEnvelopes } from "../flow/delivery-verify.ts";
+import { publishedDeliveryIssues } from "../flow/delivery-target.ts";
 import { appendBoardEntrySafe } from "../flow/board.ts";
 import { aggregatePendingVerification, buildInheritedCheckSeeds, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
 import { areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, transitionFlow } from "../flow/machine.ts";
@@ -157,7 +159,10 @@ export function decorateFlowDeliveryPayload<T extends object>(
   const reusedSet = opts?.reusedHandoffIds ?? (Array.isArray(rec.reusedHandoffIds) ? new Set(rec.reusedHandoffIds as string[]) : undefined);
   const envelopes = filterActiveRevisionEnvelopes(dedupeEnvelopes([...(opts?.extraEnvelopes ?? []), ...fromSteps, ...fromStages, finalEnv]), opts?.targetRev, reusedSet);
   const indepRoles = opts?.independentRoles ?? (rec.roleSnapshots && typeof rec.roleSnapshots === "object" ? collectIndependentRoleIds(undefined, rec.roleSnapshots as Record<string, import("../core/types.ts").RoleSpec>) : undefined);
-  const agg = aggregatePendingVerification(envelopes, { inheritedChecks: inherited, ...(typeof rec.cwd === "string" ? { cwd: rec.cwd } : {}), ...(indepRoles ? { independentRoles: indepRoles } : {}) });
+  const target = typeof rec.mergedRef === "string"
+    ? { mergedRef: rec.mergedRef, mergedCommitSha: typeof rec.mergedCommitSha === "string" ? rec.mergedCommitSha : null }
+    : undefined;
+  const agg = aggregatePendingVerification(envelopes, { target, inheritedChecks: inherited, ...(typeof rec.cwd === "string" ? { cwd: rec.cwd } : {}), ...(indepRoles ? { independentRoles: indepRoles } : {}) });
   if (agg.pending.length === 0) return payload;
   return {
     ...payload,
@@ -172,6 +177,7 @@ export function decorateFlowDeliveryPayload<T extends object>(
 
 export interface VerifyFollowupArtifactCheck { path: string; expectedSha256: string; currentSha256: string | null; integrity: "unchanged" | "modified" | "missing"; }
 export interface VerifyFollowupContext {
+  sourcePreview?: { mergedRef: string; mergedCommitSha: string | null; issues: string[] };
   sourceFlowId: string; priorGoal: string; defaultGoal: string; mergedConstraints: string[];
   pendingVerification: string[]; checkedVerification: string[]; inheritedChecks: VerificationCheckItem[];
   artifactChecks: VerifyFollowupArtifactCheck[]; hasArtifactDrift: boolean; initialHandoff: HandoffEnvelope | null;
@@ -194,25 +200,43 @@ export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyF
       }
     } catch {}
   }
-  const allEnvs = filterActiveRevisionEnvelopes(dedupeEnvelopes([...persistedHandoffs, ...snap.stages.map((s) => s.envelope)]), mandate?.rev, reusedIds);
-  const agg = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks, cwd: targetWs.cwd });
+  const active = filterActiveRevisionEnvelopes(dedupeEnvelopes([...persistedHandoffs, ...snap.stages.map((s) => s.envelope)]), mandate?.rev, reusedIds);
+  const allEnvs = publishedEnvelopes(cp?.machineStateJson, active);
+  const target = snap.graphSnapshot;
+  const agg = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks, cwd: targetWs.cwd, target });
+  const sourcePreview = target?.mergedRef ? {
+    mergedRef: target.mergedRef, mergedCommitSha: target.mergedCommitSha ?? null,
+    issues: publishedDeliveryIssues(targetWs.cwd, allEnvs, target, agg.trackedArtifacts),
+  } : undefined;
+  // A follow-up runs in the workspace. Only reuse passes for bytes also present there.
   const artifactChecks: VerifyFollowupArtifactCheck[] = agg.trackedArtifacts.map((art) => {
     const abs = path.resolve(targetWs.cwd, art.path);
-    if (!existsSync(abs)) return { path: art.path, expectedSha256: art.sha256, currentSha256: null, integrity: "missing" };
-    const currentSha256 = createHash("sha256").update(readFileSync(abs)).digest("hex");
-    return { path: art.path, expectedSha256: art.sha256, currentSha256, integrity: currentSha256 === art.sha256 ? "unchanged" : "modified" };
+    const check = verifyArtifactDigest(abs, art);
+    return {
+      path: art.path, expectedSha256: art.sha256, currentSha256: check.actualDigest ?? null,
+      integrity: check.ok ? "unchanged" : check.reason === "missing" ? "missing" : "modified",
+    };
   });
   const priorGoal = mandate?.goal ?? snap.goal;
-  const mergedConstraints = [...(mandate?.constraints ?? []), ...artifactChecks.map((a) =>
-    a.integrity === "unchanged" ? `Target artifact ${a.path} sha256=${a.expectedSha256} (unchanged since ${verifyFromFlowId})`
+  const previewIssues = sourcePreview?.issues.map((issue) => `Source preview verification failed: ${issue}`) ?? [];
+  const previewNotes = sourcePreview ? [
+    `Source preview ${sourcePreview.mergedRef} at ${sourcePreview.mergedCommitSha ?? "unknown SHA"}. `
+      + "This follow-up checks the main workspace. A workspace mismatch alone does not imply preview drift.",
+    ...previewIssues,
+  ] : [];
+  const mergedConstraints = [...(mandate?.constraints ?? []), ...previewNotes, ...artifactChecks.map((a) =>
+    sourcePreview ? `Main workspace: ${a.path} is ${a.integrity} relative to the preview receipt (expected=${a.expectedSha256}, current=${a.currentSha256 ?? "unavailable"})`
+      : a.integrity === "unchanged" ? `Target artifact ${a.path} digest=${a.expectedSha256} (unchanged since ${verifyFromFlowId})`
       : `artifact_drift: ${a.path} is ${a.integrity} since ${verifyFromFlowId} (expected=${a.expectedSha256}, current=${a.currentSha256 ?? "missing"})`,
   )];
   const hasArtifactDrift = artifactChecks.some((c) => c.integrity !== "unchanged");
   const inheritedChecks = buildInheritedCheckSeeds(agg, artifactChecks);
-  const effectivePending = hasArtifactDrift ? aggregatePendingVerification([], { inheritedChecks }).pending : agg.pending;
+  const workspaceChecks = hasArtifactDrift ? aggregatePendingVerification([], { inheritedChecks }) : agg;
+  const effectivePending = [...workspaceChecks.pending, ...previewIssues];
   return {
     sourceFlowId: verifyFromFlowId, priorGoal, defaultGoal: `Re-verify delivered artifacts from ${verifyFromFlowId}: ${priorGoal}`,
-    mergedConstraints, pendingVerification: effectivePending, checkedVerification: agg.checked, inheritedChecks,
+    mergedConstraints, pendingVerification: effectivePending, checkedVerification: workspaceChecks.checked, inheritedChecks,
+    ...(sourcePreview ? { sourcePreview } : {}),
     artifactChecks, hasArtifactDrift, initialHandoff: allEnvs.at(-1) ?? null,
   };
 }
@@ -226,7 +250,7 @@ export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: bo
   const graphProgress = gNodes?.length ? { done: gNodes.filter((n) => n.status === "succeeded" || n.status === "skipped").length, total: gNodes.length } : undefined;
   const reusedSet = snap.reusedHandoffIds?.length ? new Set(snap.reusedHandoffIds) : undefined;
   const agg = snap.status === "completed"
-    ? aggregatePendingVerification(filterActiveRevisionEnvelopes(dedupeEnvelopes(snap.stages.map((s) => s.envelope)), undefined, reusedSet), { inheritedChecks: snap.inheritedVerificationChecks, cwd, independentRoles: collectIndependentRoleIds(undefined, snap.roleSnapshots) })
+    ? aggregatePendingVerification(filterActiveRevisionEnvelopes(dedupeEnvelopes(snap.stages.map((s) => s.envelope)), undefined, reusedSet), { inheritedChecks: snap.inheritedVerificationChecks, cwd, target: snap.graphSnapshot, independentRoles: collectIndependentRoleIds(undefined, snap.roleSnapshots) })
     : null;
   const pendingVerification = agg?.pending ?? [];
   const failedChecks = agg?.failedChecks.map((c) => c.id) ?? [];
@@ -259,7 +283,7 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement): str
     if (att.toRev === mandate.rev) { const hid = liveMs?.nodes?.[att.nodeId]?.lastHandoff?.id; if (hid) reusedSet.add(hid); }
   }
   const allEnvs = filterActiveRevisionEnvelopes(dedupeEnvelopes([...(result?.steps?.map((s) => s.envelope) ?? []), ...snap.stages.map((s) => s.envelope), env]), mandate.rev, reusedSet);
-  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks, cwd: targetWs.cwd, independentRoles: collectIndependentRoleIds(targetWs.roles, snap.roleSnapshots) });
+  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks, cwd: targetWs.cwd, target: result?.mergedRef ? result : snap.graphSnapshot, independentRoles: collectIndependentRoleIds(targetWs.roles, snap.roleSnapshots) });
   const pendingVerification = status === "completed" && !isRejectedAudit ? aggScope.pending : [];
   const statusTag = isRejectedAudit ? " (audit_rejected)" : pendingVerification.length > 0 ? " (pending_verification)" : "";
   const revLine = buildRevisionContextLine(targetWs, mandate);

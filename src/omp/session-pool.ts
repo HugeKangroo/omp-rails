@@ -1,11 +1,12 @@
+import { isToolBlock, sliceMessagesAfterLastUser, visibleText } from "./turn-origin.ts";
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { hashFileExactSync, type SnapshotEntry } from "../core/fs.ts";
 import type { TurnTracker } from "../core/policy.ts";
-import { modelSupportsVision, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
+import { modelSupportsVision, resolveModelSpec } from "../core/settings.ts";
 import type {
   ArtifactRecord, ConsultationLocalChecklist, ConsultationRecord, ConsultationSampleProvenance,
-  HandoffEnvelope, InspectedArtifactRef, ObservedToolCall, RoleSpec, SupervisorActiveConsultation, UsageSummary,
+  HandoffEnvelope, InspectedArtifactRef, ObservedToolCall, RoleSpec, SupervisorActiveConsultation,
 } from "../core/types.ts";
 import { IMAGE_ARTIFACT_EXT_RE, verifySampleMatchesVideo, VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE } from "../flow/media-check.ts";
 import type { ExecuteRoleStepResult, FlowObserver, RoleSessionPoolLike, RoleStepContext } from "../flow/orchestrator.ts";
@@ -444,48 +445,34 @@ export function countActiveAsyncJobs(session: any, hostCtx?: any): number {
   return 0;
 }
 
-export function extractSessionUsage(session: any, startIndex = 0): UsageSummary | null {
-  if (Array.isArray(session?.messages)) {
-    const messages: any[] = session.messages;
-    let inputTokens = 0, outputTokens = 0, costUsd = 0, found = false;
-    for (let i = Math.max(0, startIndex); i < messages.length; i++) {
-      const msg = messages[i];
-      if (msg?.role !== "assistant") continue;
-      const u = normalizeUsageSummary(msg.usage);
-      if (u) { found = true; inputTokens += u.inputTokens; outputTokens += u.outputTokens; costUsd += u.costUsd; }
-    }
-    if (found) return { inputTokens, outputTokens, costUsd };
-    if (startIndex > 0 || messages.length > 0) return null;
-  }
-  return normalizeUsageSummary(session?.getLastAssistantMessage?.()?.usage);
-}
+export { extractSessionUsage } from "./session-usage.ts";
 
 export interface ForegroundTurnInspection {
   failedOrAborted: boolean;
   emptyThinkingOnly: boolean;
   truncatedLength: boolean;
+  hasVisibleText: boolean;
+  hasFlowMutation: boolean;
   notice?: string;
 }
 
 export function inspectForegroundTurnEnd(event: any): ForegroundTurnInspection {
-  const failedOrAborted = turnFailedOrAborted(event);
-  const msgs: any[] = Array.isArray(event?.messages) ? event.messages : [];
-  let lastUserIdx = -1;
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const raw = msgs[i], m = raw?.type === "message" && raw.message ? raw.message : raw;
-    if (m?.role === "user") { lastUserIdx = i; break; }
-  }
-  const turnMsgs = lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : msgs;
-  const lastEntry = turnMsgs.at(-1);
-  const lastEntryMsg = lastEntry?.type === "message" && lastEntry.message ? lastEntry.message : lastEntry;
+  const turnMsgs = sliceMessagesAfterLastUser(event?.messages ?? []);
+  const failedOrAborted = turnFailedOrAborted({ ...event, messages: turnMsgs });
+  const lastEntryMsg = turnMsgs.at(-1);
+  const mutatesFlow = (name: unknown) => name === "enhance_flow_control" || name === "enhance_flow_steer";
+  let hasFlowMutation = false;
   const hostAutoContinuing = lastEntryMsg?.role === "developer" || event?.willContinue === true;
 
   let lastAsst: any = null;
   let lastSyntheticCutIdx = -1;
   let lastRealToolExecIdx = -1;
   for (let i = 0; i < turnMsgs.length; i++) {
-    const raw = turnMsgs[i], m = raw?.type === "message" && raw.message ? raw.message : raw;
-    if (!m || typeof m !== "object") continue;
+    const m = turnMsgs[i];
+    if (m.role === "toolResult" && mutatesFlow(m.toolName ?? m.name)) hasFlowMutation = true;
+    if (m.role === "assistant" && Array.isArray(m.content) && m.content.some((p: any) => isToolBlock(p) && mutatesFlow(p.name ?? p.toolName))) {
+      hasFlowMutation = true;
+    }
     if (m.role === "toolResult") {
       if (m.details?.__synthetic === true || m.details?.executed === false) lastSyntheticCutIdx = i;
       else lastRealToolExecIdx = i;
@@ -494,26 +481,17 @@ export function inspectForegroundTurnEnd(event: any): ForegroundTurnInspection {
   }
   const stopReason = String(lastAsst?.stopReason ?? event?.stopReason ?? "");
   const sawUnrecoveredSyntheticCut = lastSyntheticCutIdx >= 0 && lastSyntheticCutIdx > lastRealToolExecIdx;
-  const truncatedLength = !hostAutoContinuing && (stopReason === "length" || sawUnrecoveredSyntheticCut);
-  let emptyThinkingOnly = false;
-  if (!failedOrAborted && !truncatedLength && !hostAutoContinuing && lastAsst && stopReason === "stop") {
-    const content = lastAsst.content;
-    if (typeof content === "string") {
-      emptyThinkingOnly = content.trim().length === 0;
-    } else if (Array.isArray(content)) {
-      const hasVisibleText = content.some((p: any) =>
-        (typeof p === "string" && p.trim().length > 0) || (p?.type === "text" && typeof p.text === "string" && p.text.trim().length > 0),
-      );
-      const hasToolCall = content.some((p: any) => p?.type === "toolCall" || p?.type === "tool_use");
-      emptyThinkingOnly = !hasVisibleText && !hasToolCall;
-    }
-  }
+  const truncatedLength = !hostAutoContinuing && (stopReason === "length" || event?.stopReason === "length" || sawUnrecoveredSyntheticCut);
+  const hasVisibleText = Boolean(visibleText(lastAsst));
+  const hasToolCall = Array.isArray(lastAsst?.content) && lastAsst.content.some(isToolBlock);
+  const emptyThinkingOnly = Boolean(!failedOrAborted && !truncatedLength && !hostAutoContinuing && lastAsst
+    && stopReason === "stop" && !hasVisibleText && !hasToolCall);
   const notice = truncatedLength
     ? "本轮输出因长度上限被截断（未执行被截断的工具调用），任务尚未推进；请直接继续发消息要求续跑或重试。"
     : emptyThinkingOnly
       ? "本轮模型未产生可见正文或有效工具调用（仅思考后结束），原任务尚未推进；请直接发消息继续推进任务。"
       : undefined;
-  return { failedOrAborted, emptyThinkingOnly, truncatedLength, ...(notice ? { notice } : {}) };
+  return { failedOrAborted, emptyThinkingOnly, truncatedLength, hasVisibleText, hasFlowMutation, ...(notice ? { notice } : {}) };
 }
 
 export const lastAssistantErroredOrAborted = (session: any): boolean => {

@@ -56,7 +56,7 @@ function expandSingleRoleNode(
     const ph = topo.ordered[i]!;
     const rawDeps = topo.depsById.get(ph.id) ?? [];
     const deps = rawDeps.length > 0 ? rawDeps.map((d) => exitAlias.get(d) ?? flatId(d)) : [...outerNode.dependsOn];
-    const inheritedLocks = [...new Set(rawDeps.flatMap((d) => locksAfter.get(d) ?? []))];
+    const inheritedLocks = [...new Set([...(outerNode.lockedProtected ?? []), ...rawDeps.flatMap(d => locksAfter.get(d) ?? [])])];
     const id = flatId(ph.id), kind = ph.kind ?? "role";
 
     if (kind === "human") {

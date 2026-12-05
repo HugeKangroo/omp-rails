@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import { hashFileExactSync, type SnapshotEntry } from "../core/fs.ts";
+import { hashFileExactSync, verifyArtifactDigest, type SnapshotEntry } from "../core/fs.ts";
 import type {
   ArtifactRecord, ConsultationRecord, HandoffVerdict, VerificationScope, VerifiedFact,
 } from "../core/types.ts";
@@ -31,9 +31,9 @@ export function backupProtectedMediaBaselines(cwd: string, scopeText: string, ba
     if (!CREATIVE_MEDIA_EXT_RE.test(relPath) || entry.byteSize > MAX_PROTECTED_BACKUP_BYTES) continue;
     const src = path.resolve(cwd, relPath); if (!existsSync(src)) continue;
     try {
-      const live = hashFileExactSync(src); if (!live || (entry.digestKind === "sha256" && live.sha256 !== entry.sha256)) continue;
+      if (entry.digestKind === "symlink" || !verifyArtifactDigest(src, entry, { requireStrongHash: true }).ok) continue;
       mkdirSync(dir, { recursive: true });
-      const dest = path.join(dir, `${live.sha256}${path.extname(relPath).toLowerCase()}`);
+      const dest = path.join(dir, `${entry.sha256}${path.extname(relPath).toLowerCase()}`);
       if (!existsSync(dest)) copyFileSync(src, dest);
     } catch {}
   }
@@ -167,7 +167,7 @@ export function evaluateCreativeMediaIntegrity(input: { cwd: string; verdict: Ha
   if (!overwritten.length && !deleted.length) return [];
   const describe = (relPath: string, verb: "overwritten" | "deleted"): string => {
     const prev = input.baselineSnapshot!.get(relPath)!, bak = path.join(input.cwd, ".omp-enhance", "baselines", `${prev.sha256}${path.extname(relPath).toLowerCase()}`);
-    const bakValid = existsSync(bak) && statSync(bak).isFile() && (prev.digestKind !== "sha256" || hashFileExactSync(bak)?.sha256 === prev.sha256);
+    const bakValid = existsSync(bak) && statSync(bak).isFile() && verifyArtifactDigest(bak, prev, { requireStrongHash: true }).ok;
     return `Creative media file "${relPath}" was ${verb} (original baselineSha256=${prev.sha256}${bakValid ? `; immutable baseline preserved at .omp-enhance/baselines/${path.basename(bak)}` : ""})`;
   };
   const issues = [...overwritten.map((p) => describe(p, "overwritten")), ...deleted.map((p) => describe(p, "deleted"))];

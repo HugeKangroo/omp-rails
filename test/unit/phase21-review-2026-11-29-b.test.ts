@@ -288,6 +288,7 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
     const flowId = activeStatus.flowId as string;
 
     // Mid-flight user cancels mobile version -> update mandate + steer while dev is still running
+    for (const fn of h.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "中途取消手机版，只要展台横屏无音轨版" } }, ctx);
     const setRes = JSON.parse((await mandateTool.execute("m-set", {
       action: "set",
       flowId,
@@ -358,6 +359,7 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
     const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st-dag", {}, null, null, ctx)).content[0].text).flowId as string;
 
     // One atomic steer call narrows scope, replaces acceptance, and adds nonGoals!
+    for (const fn of h.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "取消手机竖屏版，只做展台横屏" } }, ctx);
     const steerRes = JSON.parse((await h.tools.get("enhance_flow_steer")!.execute("dag-steer", {
       flowId,
       message: "取消手机竖屏版，只做展台横屏",

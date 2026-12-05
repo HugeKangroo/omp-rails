@@ -203,6 +203,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
     expect(hydrated.entries.some((e: any) => e.speaker === "dev" && e.badge === "✓ ready")).toBe(true);
     expect(hydrated.entries.some((e: any) => e.speaker === "qa" && e.badge === "⏸ 中断")).toBe(true);
 
+    await h2.emit("message_end", { message: { role: "user", content: "resume" } }, ctx2);
     const resumeOut = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("res-1", {
       action: "resume", wait: true,
     }, null, null, ctx2)).content[0].text);
@@ -288,6 +289,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
 
     const h2 = createHarness({ cwd, globalDir, lockPath, runner: h2Runner });
     const ctx2 = { cwd, hasUI: false };
+    await h2.emit("message_end", { message: { role: "user", content: "resume" } }, ctx2);
     const out = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("res-r1", {
       action: "resume", wait: true,
     }, null, null, ctx2)).content[0].text);
@@ -581,7 +583,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       const persistedMap = JSON.parse(readFileSync(hubProjectsFile, "utf8")) as Record<string, string[]>;
       expect(persistedMap[primaryCwd]).toEqual([subCwd]);
 
-      // Reopen omp in primaryCwd -> /flow status & enhance_flow(list) automatically remember subCwd!
+      // Reopen omp in primaryCwd -> /flow status & enhance_flow_status(list=true) automatically remember subCwd!
       const h2 = createHarness({ cwd: primaryCwd, globalDir, lockPath });
       const ctx2 = { cwd: primaryCwd, hasUI: false };
       await h2.emit("session_start", {}, ctx2);
@@ -844,6 +846,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
 
     // Remove the custom role YAML and attempt resume -> diagnostic error, checkpoint stays waiting_input, lease stays null!
     rmSync(customYamlPath, { force: true });
+    await h.emit("message_end", { message: { role: "user", content: "Yes, use schema v2" } }, ctx);
     const failedResume = await h.tools.get("enhance_flow_control")!.execute("res-missing", {
       action: "resume", message: "Yes, use schema v2", wait: true,
     }, null, null, ctx);
@@ -863,6 +866,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
 
     // Restore the custom role YAML -> resume immediately succeeds from the preserved checkpoint!
     writeText(customYamlPath, savedYaml);
+    await h.emit("message_end", { message: { role: "user", content: "Yes, use schema v2" } }, ctx);
     const okResume = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res-restored", {
       action: "resume", message: "Yes, use schema v2", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -979,6 +983,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       };
 
       ompEnhance(pi, { builtinRolesDir, globalRolesDir: globalDir, pluginLockPath: lockPath, runnerFactory: () => runner });
+      for (const fn of handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "Use WAL" } }, { cwd, hasUI: false });
       const res = JSON.parse((await tools.get("enhance_flow_control")!.execute("res-b", {
         action: "resume", flowId: flowXId, message: "Use WAL", wait: true,
       }, null, null, { cwd, hasUI: false })).content[0].text);
@@ -994,6 +999,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       expect(bInfo.pid).not.toBe(process.pid);
 
       // 3. Repro (a): Window A steers WITHOUT flowId while Window B is executing Flow X!
+      await winA.emit("message_end", { message: { role: "user", content: "A_OMITTED_ID_REPLY_WAL" } }, ctxA);
       const steerNoId = JSON.parse((await winA.tools.get("enhance_flow_steer")!.execute("st-noid", {
         message: "A_OMITTED_ID_REPLY_WAL",
       }, null, null, ctxA)).content[0].text);

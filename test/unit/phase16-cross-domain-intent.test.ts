@@ -109,7 +109,7 @@ afterEach(() => {
 });
 
 describe("Phase 16 — Cross-Domain Extension & Ambiguous-Intent-to-Verifiable-Task", () => {
-  test("1. enhance_flow(start) binds constraints & acceptance directly to Mandate and specialist conditioning", async () => {
+  test("1. enhance_flow_start binds constraints & acceptance directly to Mandate and specialist conditioning", async () => {
     const cwd = makeTmpDir("mandate-start");
     const globalDir = makeTmpDir("global");
     const lockPath = path.join(makeTmpDir("lock"), "lock.json");

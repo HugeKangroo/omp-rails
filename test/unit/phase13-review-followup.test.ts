@@ -154,6 +154,7 @@ workflow:
     expect(s1.status).toBe("waiting_input");
     const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st1", {}, null, null, ctx)).content[0].text).flowId as string;
 
+    await h.emit("message_end", { message: { role: "user", content: "resume" } }, ctx);
     const emptyRes = await h.tools.get("enhance_flow_control")!.execute("r-empty", {
       action: "resume", flowId, nodeId: "two-gates__gate1", wait: true,
     }, null, null, ctx);
@@ -167,6 +168,7 @@ workflow:
     expect(workerRuns).toBe(0);
 
     // Explicit approval advances gate1 ONLY -> pauses at gate2, recording verbatim reply
+    await h.emit("message_end", { message: { role: "user", content: "同意方案一" } }, ctx);
     const okG1 = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r-g1", {
       action: "resume", flowId, nodeId: "two-gates__gate1", message: "同意方案一", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -281,11 +283,13 @@ workflow:
     expect(flow.waitingNodes.map((w: any) => w.nodeId)).toEqual(["dual-ask__ask_a", "dual-ask__ask_b"]);
 
     // Ambiguous resume without nodeId fails
+    await h.emit("message_end", { message: { role: "user", content: "答复" } }, ctx);
     const ambig = await h.tools.get("enhance_flow_control")!.execute("r0", { action: "resume", flowId: flow.flowId, message: "答复", wait: true }, null, null, ctx);
     expect(ambig.isError).toBe(true);
     expect(JSON.parse(ambig.content[0].text).requiresNodeId).toBe(true);
 
     // Answer A first -> still waiting_input for B only
+    await h.emit("message_end", { message: { role: "user", content: "采用特征集 V2" } }, ctx);
     const ansA = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId: flow.flowId, nodeId: "dual-ask__ask_a", message: "采用特征集 V2", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -294,6 +298,7 @@ workflow:
     expect(listMid.flows[0].waitingNodes.map((w: any) => w.nodeId)).toEqual(["dual-ask__ask_b"]);
 
     // Answer B -> runs work and completes with both verbatim replies on the board
+    await h.emit("message_end", { message: { role: "user", content: "最多 20 分钟" } }, ctx);
     const ansB = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r2", {
       action: "resume", flowId: flow.flowId, nodeId: "dual-ask__ask_b", message: "最多 20 分钟", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -332,6 +337,7 @@ workflow:
     expect(key1a).toBe(key1b);
 
     // Resume h1 -> hits h2 -> MUST emit a 2nd notification despite 0 role stages!
+    await h.emit("message_end", { message: { role: "user", content: "第一步同意" } }, ctx);
     await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId, nodeId: "h1", message: "第一步同意",
     }, null, null, ctx);
@@ -342,6 +348,7 @@ workflow:
     expect(computeSettlementKey(snap2)).not.toBe(key1a);
 
     // Resume h2 -> completes -> emits 3rd notification
+    await h.emit("message_end", { message: { role: "user", content: "第二步同意" } }, ctx);
     await h.tools.get("enhance_flow_control")!.execute("r2", {
       action: "resume", flowId, nodeId: "h2", message: "第二步同意",
     }, null, null, ctx);
@@ -433,6 +440,7 @@ workflow:
     expect(stOld.status).toBe("interrupted");
     expect(stOld.resumable).toBe(true);
 
+    await h.emit("message_end", { message: { role: "user", content: "resume" } }, ctx);
     const resOld = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res", { action: "resume", flowId: "flow-old", wait: true }, null, null, ctx)).content[0].text);
     expect(resOld.status).toBe("completed");
     expect(dispatched).toEqual(["s2"]); // ONLY s2 re-dispatched, s1 preserved!
@@ -633,20 +641,23 @@ workflow:
     const runner: RoleSessionRunner = {
       async runRoleTurn(ctx) {
         writeText(path.join(ctx.cwd, "check.txt"), "FAIL\n");
-        const ho = createAndVerifyHandoff({ store: ctx.store, role: ctx.role, cwd: ctx.cwd, mandate: ctx.mandate, verdict: "ready", summary: "wrote FAIL" });
+        const ho = createAndVerifyHandoff({ store: ctx.store, role: ctx.role, cwd: ctx.cwd, mandate: ctx.mandate, verdict: "ready", summary: "wrote FAIL", artifactPaths: ["check.txt"] });
         return { envelope: ho, observedCalls: [], assistantText: "ok", usage: null };
       },
     };
     const wt = createGitWorktreeManager();
     const paused = await executeFlowGraph({ cwd, store, flowId, mandate, spec, validation, roles, runner, worktreeManager: wt });
     expect(paused.status).toBe("waiting_input");
-    const origMergedSha = paused.mergedCommitSha!;
+    const origMergedSha = paused.finalState.pendingLanding!.candidateCommitSha;
+    const previewBranch = `omp-enhance/${flowId}`;
+    expect(paused.mergedRef).toBeUndefined();
+    expect(git(cwd, ["branch", "--list", previewBranch])).toBe("");
     expect(origMergedSha).toBeTruthy();
     expect(origMergedSha).not.toBe(passSha);
 
-    // Tamper: move preview branch to PASS commit while Flow is paused!
-    git(cwd, ["branch", "-f", paused.mergedRef!, passSha]);
-    expect(git(cwd, ["rev-parse", paused.mergedRef!])).toBe(passSha);
+    // Tamper: create the unpublished preview name at PASS while Flow is paused!
+    git(cwd, ["branch", "-f", previewBranch, passSha]);
+    expect(git(cwd, ["rev-parse", previewBranch])).toBe(passSha);
 
     const resumed = await executeFlowGraph({
       cwd, store, flowId, mandate, spec, validation, roles, runner, worktreeManager: wt,
@@ -721,7 +732,7 @@ workflow:
         if (ctx.nodeId === "w1") writeText(path.join(ctx.cwd, "a.txt"), "A_OK\n");
         if (ctx.nodeId === "w2") writeText(path.join(ctx.cwd, "b.txt"), "B_OK\n");
         if (ctx.nodeId === "join") writeText(path.join(ctx.cwd, "report.md"), "JOIN_REPORT\n");
-        const ho = createAndVerifyHandoff({ store: ctx.store, role: ctx.role, cwd: ctx.cwd, mandate: ctx.mandate, verdict: "ready", summary: `${ctx.nodeId} done` });
+        const ho = createAndVerifyHandoff({ store: ctx.store, role: ctx.role, cwd: ctx.cwd, mandate: ctx.mandate, verdict: "ready", summary: `${ctx.nodeId} done`, artifactPaths: [ctx.nodeId === "w1" ? "a.txt" : ctx.nodeId === "w2" ? "b.txt" : "report.md"] });
         return { envelope: ho, observedCalls: [], assistantText: "ok", usage: null };
       },
     };
@@ -749,7 +760,12 @@ workflow:
     const ref = await wt.commitNodeWorktree({ worktreePath: prep.worktreePath, flowId: "flow-c1", nodeId: "w1", summary: "edit pkg/label" });
     expect(ref).toBeTruthy();
 
-    const merged = await wt.mergeWorktrees({ cwd: pkgCwd, flowId: "flow-c1", nodeId: "merge", sourceRefs: { w1: ref! }, landingMode: "apply" });
+    const candidate = await wt.prepareMergeCandidate({ cwd: pkgCwd, flowId: "flow-c1", nodeId: "merge", sourceRefs: { w1: ref! } });
+    if (!candidate.ok) throw new Error(candidate.summary);
+    expect(readFileSync(path.join(pkgCwd, "label"), "utf8")).toBe("PKG_LABEL\n");
+    const merged = wt.applyVerifiedCommitToMain({
+      cwd: pkgCwd, flowId: "flow-c1", landingBaseRef: candidate.baseRef, commitSha: candidate.candidateCommitSha,
+    });
     expect(merged.ok).toBe(true);
     await wt.cleanupFlowWorktrees(pkgCwd, "flow-c1");
 
@@ -785,7 +801,12 @@ workflow:
     expect(readFileSync(path.join(prepA.worktreePath, "scratch.txt"), "utf8")).toBe("UNTRACKED_BEFORE\n");
     writeText(path.join(prepA.worktreePath, "scratch.txt"), "UNTRACKED_AFTER\n");
     const refA = await wt.commitNodeWorktree({ worktreePath: prepA.worktreePath, flowId: "flow-c3a", nodeId: "w1", summary: "edit scratch" });
-    const resA = await wt.mergeWorktrees({ cwd, flowId: "flow-c3a", nodeId: "merge", sourceRefs: { w1: refA! }, landingMode: "apply" });
+    const preparedA = await wt.prepareMergeCandidate({ cwd: cwd, flowId: "flow-c3a", nodeId: "merge", sourceRefs: { w1: refA! } });
+    if (!preparedA.ok) throw new Error(preparedA.summary);
+    expect(readFileSync(path.join(cwd, "scratch.txt"), "utf8")).toBe("UNTRACKED_BEFORE\n");
+    const resA = wt.applyVerifiedCommitToMain({
+      cwd: cwd, flowId: "flow-c3a", landingBaseRef: preparedA.baseRef, commitSha: preparedA.candidateCommitSha,
+    });
     expect(resA.ok).toBe(true);
     expect(readFileSync(path.join(cwd, "scratch.txt"), "utf8")).toBe("UNTRACKED_AFTER\n");
     expect(git(cwd, ["status", "--porcelain"])).toContain("?? scratch.txt");
@@ -797,9 +818,15 @@ workflow:
     writeText(path.join(prepB.worktreePath, "race.txt"), "WORKER_RACE\n");
     const refB = await wt.commitNodeWorktree({ worktreePath: prepB.worktreePath, flowId: "flow-c3b", nodeId: "w1", summary: "create race.txt" });
     writeText(path.join(cwd, "race.txt"), "USER_RACE_KEEP\n");
-    const resB = await wt.mergeWorktrees({ cwd, flowId: "flow-c3b", nodeId: "merge", sourceRefs: { w1: refB! }, landingMode: "apply" });
+    const preparedB = await wt.prepareMergeCandidate({ cwd: cwd, flowId: "flow-c3b", nodeId: "merge", sourceRefs: { w1: refB! } });
+    if (!preparedB.ok) throw new Error(preparedB.summary);
+    expect(readFileSync(path.join(cwd, "race.txt"), "utf8")).toBe("USER_RACE_KEEP\n");
+    const resB = wt.applyVerifiedCommitToMain({
+      cwd: cwd, flowId: "flow-c3b", landingBaseRef: preparedB.baseRef, commitSha: preparedB.candidateCommitSha,
+    });
     expect(resB.ok).toBe(false);
-    expect(resB.conflicts).toContain("working-tree-drift");
+    expect(resB.error).toContain("working-tree-drift");
+    expect(resB.mainWorkspaceModified).toBe(false);
     expect(readFileSync(path.join(cwd, "race.txt"), "utf8")).toBe("USER_RACE_KEEP\n");
     await wt.cleanupFlowWorktrees(cwd, "flow-c3b");
     store.close();
@@ -814,7 +841,12 @@ workflow:
     const prep = await wt.prepareNodeWorktree({ cwd, flowId: "flow-c4", nodeId: "w1" });
     writeText(path.join(prep.worktreePath, "a.txt"), "PREVIEW_DATA\n");
     const ref = await wt.commitNodeWorktree({ worktreePath: prep.worktreePath, flowId: "flow-c4", nodeId: "w1", summary: "edit a.txt" });
-    const merged = await wt.mergeWorktrees({ cwd, flowId: "flow-c4", nodeId: "merge", sourceRefs: { w1: ref! }, landingMode: "branch_preview" });
+    const candidate = await wt.prepareMergeCandidate({ cwd: cwd, flowId: "flow-c4", nodeId: "merge", sourceRefs: { w1: ref! } });
+    if (!candidate.ok) throw new Error(candidate.summary);
+    expect(readFileSync(path.join(cwd, "a.txt"), "utf8")).toBe("BASE\n");
+    const preview = wt.publishPreview({ cwd, flowId: "flow-c4", commitSha: candidate.candidateCommitSha });
+    if (!preview.ok) throw new Error(preview.error);
+    const merged = { ...preview, mergedRef: preview.branch, mergedCommitSha: candidate.candidateCommitSha };
     expect(merged.ok).toBe(true);
     expect(merged.mergedRef).toBe("omp-enhance-flow-c4");
     expect(merged.mergedCommitSha).toBeTruthy();
@@ -837,7 +869,7 @@ workflow:
     const runnerFactory = (): RoleSessionRunner => ({
       async runRoleTurn(ctx) {
         if (ctx.nodeId === "w1") writeText(path.join(ctx.cwd, "app.txt"), "NEW_PKG_VAL\n");
-        const ho = createAndVerifyHandoff({ store: ctx.store, role: ctx.role, cwd: ctx.cwd, mandate: ctx.mandate, verdict: "ready", summary: "updated pkg/app.txt" });
+        const ho = createAndVerifyHandoff({ store: ctx.store, role: ctx.role, cwd: ctx.cwd, mandate: ctx.mandate, verdict: "ready", summary: "updated pkg/app.txt", artifactPaths: ["app.txt"] });
         return { envelope: ho, observedCalls: [], assistantText: "ok", usage: null };
       },
     });
@@ -871,10 +903,11 @@ workflow:
     // Instance 2 (fresh restart!): resume with verbatim reply -> gate verifies pinned SHA -> cleans up -> files retrievable!
     const h2 = makeHarness({ cwd: pkgCwd, globalDir, lockPath, runnerFactory });
     const ctx2 = { cwd: pkgCwd, hasUI: false };
+    await h2.emit("message_end", { message: { role: "user", content: "确认交付预览分支" } }, ctx2);
     const resumed = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("e2e-r", {
       action: "resume", flowId, nodeId: "confirm", message: "确认交付预览分支", wait: true,
     }, null, null, ctx2)).content[0].text);
-    expect(resumed.status).toBe("completed");
+    expect(resumed.status, resumed.reason).toBe("completed");
     expect(resumed.mergedRef).toBeTruthy();
     expect(resumed.mergedCommitSha).toBeTruthy();
 

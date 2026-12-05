@@ -1,3 +1,4 @@
+import { authorizeBudgetTool, checkpointBudgetPause } from "./budget-authority.ts";
 import { canRoleDelegateTo, canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import { isVisionSpecialistRole, modelSupportsVision, normalizeUsageSummary } from "../core/settings.ts";
 import { JobIdempotencyConflictError, MandateRevisionConflictError, type EnhanceStore } from "../core/store.ts";
@@ -116,17 +117,24 @@ async function executeJobParams(input: {
   const perm = canRoleUseCompanionTool(input.role, "enhance_job", action ?? "start");
   if (!perm.allowed) throw new Error(perm.reason);
 
-  if (action === "start") {
-    const command = asString(input.params.command);
-    if (!command) throw new Error("enhance_job start requires a command.");
+  // Both entry points pass through the same authorization and job reservation.
+  const launch = (command: string) => {
+    const permission = canRoleUseCompanionTool(input.role, "enhance_job", "start");
+    if (!permission.allowed) throw new Error(permission.reason);
     const job = startBackgroundJob({
       store: input.store, cwd: input.cwd, command,
       mandateId: asString(input.params.mandateId) ?? input.defaultMandateId ?? null,
       hypothesisId: asString(input.params.hypothesisId),
       idempotencyKey: asString(input.params.idempotencyKey),
-      ...(asStringArray(input.params.inputPaths) ? { inputPaths: asStringArray(input.params.inputPaths) } : {}),
+      inputPaths: asStringArray(input.params.inputPaths),
     });
     if (!job.reused) input.onJobStarted?.(job.jobId);
+    return job;
+  };
+  if (action === "start") {
+    const command = asString(input.params.command);
+    if (!command) throw new Error("enhance_job start requires a command.");
+    const job = launch(command);
     return { job, ...(job.reused ? { reused: true } : {}) };
   }
   if (action === "list" || action === "reconcile") { reconcileJobs(input.store); return { jobs: input.store.listJobs() }; }
@@ -143,16 +151,8 @@ async function executeJobParams(input: {
   }
   if (action === "watch") {
     const jobId = asString(input.params.jobId), command = asString(input.params.command);
-    const job = jobId ? input.store.getJob(jobId) : command
-      ? startBackgroundJob({
-          store: input.store, cwd: input.cwd, command,
-          mandateId: asString(input.params.mandateId) ?? input.defaultMandateId ?? null,
-          hypothesisId: asString(input.params.hypothesisId),
-          idempotencyKey: asString(input.params.idempotencyKey),
-        })
-      : null;
+    const job = jobId ? input.store.getJob(jobId) : command ? launch(command) : null;
     if (!job) throw new Error(jobId ? `Unknown jobId "${jobId}".` : "enhance_job watch requires a jobId or command.");
-    if (!jobId && !job.reused) input.onJobStarted?.(job.jobId);
     const supEnabled = input.settings.supervisorEnabled !== false && Boolean(input.supervisor);
     const delaySec = typeof input.params.initialDelaySec === "number" && Number.isFinite(input.params.initialDelaySec)
       ? Math.max(0, input.params.initialDelaySec) : input.settings.supervisorInitialDelaySec;
@@ -237,7 +237,7 @@ export function buildStageCompanionTools(
       parameters: kit.obj({
         action: kit.en(["start", "watch", "list", "reconcile", "tail", "cancel"]),
         command: kit.str(), jobId: kit.str(), mandateId: kit.str(), hypothesisId: kit.str(),
-        idempotencyKey: kit.str(), initialDelaySec: kit.num(), goal: kit.str(),
+        idempotencyKey: kit.str(), inputPaths: kit.arr(kit.str()), initialDelaySec: kit.num(), goal: kit.str(),
       }, ["action"]),
       async execute(_id: string, params: Record<string, unknown>, toolSignal?: unknown) {
         try {
@@ -307,6 +307,16 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
                 throw err;
               }
             }
+          }
+          const turnOrigin = hub.inputSync.getNonHumanTurnOrigin(sid, ctx);
+          if (turnOrigin) return toolResult({
+            ok: false, blockedByAuthorityGuard: true, turnOrigin,
+            error: "Mandate changes require a direct user turn.",
+          }, true);
+          const boundFlow = explicitFlowId ?? (explicitMandateId ? ws.store.getMandate(explicitMandateId)?.flowId : undefined);
+          if (boundFlow && checkpointBudgetPause(ws.store.getFlowCheckpoint(boundFlow))
+            && !authorizeBudgetTool(hub, boundFlow, ctx, { action: "revise" })) {
+            return toolResult({ ok: false, held: true, blockedByAuthorityGuard: true, error: "预算暂停中。需要用户明确修订要求。" }, true);
           }
           const out = applyMandateToolSet(ws, params, { sessionId: sid, toolCallId }, MANDATE_STATUSES);
           if (out.conflict) return toolResult({ ok: false, conflict: true, cwd: ws.cwd, ...out.conflict }, true);
@@ -379,7 +389,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
           verificationScope: parseVerificationScopeParam(params.verificationScope),
           reworkCategory: parseReworkCategoryParam(params.reworkCategory),
           openRisks: asStringArray(params.openRisks), questionsForUser: asStringArray(params.questionsForUser),
-          feedbackForUpstream: asString(params.feedbackForUpstream), observedUsage: extractForegroundUsage(ctx),
+          feedbackForUpstream: asString(params.feedbackForUpstream), observedUsage: targetRole ? null : extractForegroundUsage(ctx),
           isConsultation: Boolean(targetRole), visionCapable: fgVisionCapable, hasVisionConsultant: fgHasVision,
           consultations: tracker.getConsultations(),
         });

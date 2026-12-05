@@ -269,7 +269,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
       },
     };
 
-    const { cwd, tools, renderers, sentMessages } = setupHarness({ flowRoutingMode: "auto" }, gatedRunner);
+    const { cwd, tools, renderers, sentMessages, handlers } = setupHarness({ flowRoutingMode: "auto" }, gatedRunner);
     let activeWidgetFactory = null as any;
     const statusBadges: Array<string | undefined> = [];
 
@@ -300,6 +300,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(widgetLines.join("\n")).toContain("edit src/auth.ts");
 
     // 1) General steer goes immediately to dev AND propagates downstream to qa!
+    await handlers.get("message_end")![0]!({ message: { role: "user", content: "别动旧 RefreshToken 表" } }, ctx);
     const steerRes = JSON.parse((await tools.get("enhance_flow_steer")!.execute("sr1", {
       message: "别动旧 RefreshToken 表",
     }, null, null, ctx)).content[0].text);
@@ -309,6 +310,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(steeredMessages).toEqual(["dev:别动旧 RefreshToken 表"]);
 
     // 2) Directed `[@qa]` steer while dev runs queues for qa WITHOUT distracting dev!
+    await handlers.get("message_end")![0]!({ message: { role: "user", content: "[@qa] 重点压测过期边界" } }, ctx);
     const directedRes = JSON.parse((await tools.get("enhance_flow_steer")!.execute("sr2", {
       message: "[@qa] 重点压测过期边界",
     }, null, null, ctx)).content[0].text);
@@ -480,7 +482,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(multiWidgetText).toContain(`● [${path.basename(cwdA)}]`);
     expect(multiWidgetText).toContain(`? [${path.basename(cwdB)}]`);
 
-    // Verify enhance_flow(action="list") reports both cwdA (running) and cwdB (waiting_input, resumable: true)
+    // Verify enhance_flow_status(list=true) reports both cwdA (running) and cwdB (waiting_input, resumable: true)
     const listed = JSON.parse((await tools.get("enhance_flow_status")!.execute("fl", { list: true }, null, null, ctx)).content[0].text);
     expect(listed.flows).toHaveLength(2);
     expect(listed.flows.find((f: any) => f.cwd === cwdA)?.status).toBe("running");
@@ -537,6 +539,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
 
     // 3) Resume Flow B by flowId with user's answer in `message` -> wakes coordinator silently (display: false) on completion!
     sentCalls.length = 0;
+    await handlers.get("message_end")![0]!({ message: { role: "user", content: "Use SQLite with WAL mode" } }, ctx);
     const resumedB = JSON.parse((await tools.get("enhance_flow_control")!.execute("fb-res", {
       action: "resume", flowId: startB.flowId, message: "Use SQLite with WAL mode",
     }, null, null, ctx)).content[0].text);
@@ -565,7 +568,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     await handlers.get("session_shutdown")?.[0]?.({}, ctx);
   });
 
-  test("deduplicates mid-turn pendingWakeups when enhance_flow(status) already observed settlement, merges remaining wakeups on agent_end, and selects active /flow tab + error icons", async () => {
+  test("deduplicates mid-turn pendingWakeups when enhance_flow_status already observed settlement, merges remaining wakeups on agent_end, and selects active /flow tab + error icons", async () => {
     const cwdHub = makeTempDir("dedup-hub");
     const cwdOne = makeTempDir("dedup-one");
     const cwdTwo = makeTempDir("dedup-two");
@@ -675,7 +678,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     await Bun.sleep(40);
     expect(sentEvents).toHaveLength(0);
 
-    // Coordinator calls enhance_flow(status, flowId=s1.flowId) mid-turn -> read-only status has ZERO delivery side effects!
+    // Coordinator calls enhance_flow_status(flowId=s1.flowId) mid-turn -> read-only status has ZERO delivery side effects!
     const status1 = JSON.parse((await tools.get("enhance_flow_status")!.execute("st-1", { flowId: s1.flowId }, null, null, ctx)).content[0].text);
     expect(status1.status).toBe("completed");
 
@@ -918,7 +921,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     const statusBeforeResume = JSON.parse((await tools.get("enhance_flow_status")!.execute("st1", {}, null, null, ctx)).content[0].text);
     const res = JSON.parse((await tools.get("enhance_flow_control")!.execute("f1-res", {
       action: "resume", flowId: statusBeforeResume.flowId, message: "更关注 P95 误差，无显存红线", wait: true,
-    }, null, null, ctx)).content[0].text);
+    }, null, null, { ...ctx, sessionManager: { getBranch: () => [{ role: "user", content: "更关注 P95 误差，无显存红线" }] } })).content[0].text);
 
     expect(res.status).toBe("completed");
     expect(res.finalEnvelope.observedUsage).toEqual({ inputTokens: 30, outputTokens: 15, costUsd: 0.0005 });
@@ -1054,7 +1057,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
       },
     };
 
-    const { cwd, tools, commands } = setupHarness({ flowRoutingMode: "auto" }, p1Runner);
+    const { cwd, tools, commands, handlers } = setupHarness({ flowRoutingMode: "auto" }, p1Runner);
     const ctx = { cwd, hasUI: true, ui: { setWidget() {}, setStatus() {}, notify() {} } };
 
     // 1. Create paused Flow A (to be resumed later), paused A2 (to test /flow cancel), and paused A3 (to test enhance_flow cancel)
@@ -1090,6 +1093,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(ambigRaw.isError).toBe(true);
     expect(JSON.parse(ambigRaw.content[0].text)).toMatchObject({ ok: false, ambiguous: true, requiresFlowId: true });
 
+    await handlers.get("message_end")![0]!({ message: { role: "user", content: "A_STEER_ONE" } }, ctx);
     const steerA = JSON.parse((await tools.get("enhance_flow_steer")!.execute("st-a", {
       flowId: flowAId, message: "A_STEER_ONE",
     }, null, null, ctx)).content[0].text);
@@ -1097,6 +1101,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
       ok: true, flowId: flowAId, deliveryState: "saved_pending_delivery", delivered: false, savedToCheckpoint: true, status: "waiting_input",
     });
 
+    await handlers.get("message_end")![0]!({ message: { role: "user", content: "A_STEER_TWO" } }, ctx);
     const busyResumeA = JSON.parse((await tools.get("enhance_flow_control")!.execute("res-a-busy", {
       action: "resume", flowId: flowAId, message: "A_STEER_TWO",
     }, null, null, ctx)).content[0].text);
@@ -1104,8 +1109,9 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
       started: false, resumed: false, busy: true, flowId: flowAId, activeFlowId: flowBId, savedReply: true, status: "waiting_input",
     });
 
-    // 5. Cancel A2 via `/flow cancel <flowA2Id>` AND cancel A3 via `enhance_flow(action="cancel", flowId=flowA3Id)` -> B stays running!
+    // 5. Cancel A2 via `/flow cancel <flowA2Id>` AND cancel A3 via `enhance_flow_control(action="cancel", flowId=flowA3Id)` -> B stays running!
     await commands.get("flow")!.handler(`cancel ${flowA2Id}`, ctx);
+    await handlers.get("message_end")![0]!({ message: { role: "user", content: "cancel A3" } }, ctx);
     const cancelA3 = JSON.parse((await tools.get("enhance_flow_control")!.execute("can-a3", { action: "cancel", flowId: flowA3Id }, null, null, ctx)).content[0].text);
     expect(cancelA3).toMatchObject({ cancelled: true, flowId: flowA3Id, status: "cancelled" });
 
@@ -1128,6 +1134,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(finalB.status).toBe("completed");
     expect(finalB.userSteers).toEqual([]);
 
+    await handlers.get("message_end")![0]!({ message: { role: "user", content: "resume" } }, ctx);
     const resumedA = JSON.parse((await tools.get("enhance_flow_control")!.execute("res-a-ok", {
       action: "resume", flowId: flowAId, wait: true,
     }, null, null, ctx)).content[0].text);

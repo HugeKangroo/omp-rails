@@ -87,7 +87,6 @@ export interface FlowNodeRuntime {
   critiquedHandoffId?: string | null;
   handoffWorkspaceFingerprint?: string | null;
   critiquedWorkspaceFingerprint?: string | null;
-  pendingCritiqueBudgetPause?: boolean;
   critiquePendingQuestions?: string[];
   critiqueClarifications?: Array<{ questions: string[]; answer: string }>;
   parkedForWorkPackage?: boolean; parkedWorkPackageIds?: string[]; startedAt: string | null; endedAt: string | null;
@@ -107,7 +106,22 @@ export interface MandateReuseAttestation {
   fromGoal?: string; toGoal?: string; fromAcceptance?: string[]; toAcceptance?: string[]; fromConstraints?: string[]; toConstraints?: string[];
 }
 
+export interface BudgetPause {
+  kind: "critique" | "flow_cost" | "flow_wall_clock";
+  nodeId?: string;
+}
+
+export interface PendingLanding {
+  mode: "apply" | "branch_preview";
+  candidateCommitSha: string;
+  baseRef: string;
+  previewBranch?: string;
+}
+
 export interface FlowMachineState {
+  pendingLanding?: PendingLanding;
+  mainWorkspaceModified?: boolean;
+  pendingBudgetPause?: BudgetPause;
   flowId: string; mandateId: string; cwd: string; spec: FlowGraphSpec; status: FlowMachineStatus;
   nodes: Record<string, FlowNodeRuntime>; nodeOrder: string[]; waves: string[][];
   repairRound: number; maxRepairRounds: number; lastRejectionSig: string | null; recentRejectionSigs?: string[];
@@ -124,7 +138,7 @@ export interface FlowMachineState {
 
 export type FlowEvent =
   | { type: "FLOW_START" }
-  | { type: "FLOW_RESUME"; replyText?: string; targetNodeId?: string }
+  | { type: "FLOW_RESUME"; replyText?: string; targetNodeId?: string; revision?: Extract<FlowEvent, { type: "MANDATE_REVISED" }> }
   | {
       type: "FLOW_CANCEL"; reason?: string;
       handoff?: HandoffEnvelope; extraHandoff?: HandoffEnvelope;
@@ -134,7 +148,7 @@ export type FlowEvent =
       type: "FLOW_BUDGET_PAUSE"; reason: string; nodeId?: string; stageId?: string;
       handoff?: HandoffEnvelope; extraHandoff?: HandoffEnvelope;
       additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
-      handoffWorkspaceFingerprint?: string; pendingCritiqueBudgetPause?: boolean;
+      handoffWorkspaceFingerprint?: string; kind?: BudgetPause["kind"];
     }
   | {
       type: "FLOW_HOLD_PENDING_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope; reason: string;
@@ -168,13 +182,14 @@ export type FlowEvent =
       type: "NODE_BLOCKED"; nodeId: string; stageId?: string; handoff?: HandoffEnvelope; reason: string; syncedGoal?: string;
       extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
     }
-  | { type: "NODE_VIOLATION"; nodeId: string; stageId?: string; violations: string[]; reason: string; observedUsage?: UsageSummary | null }
-  | { type: "NODE_ABORTED_BY_SUPERVISOR"; nodeId: string; stageId?: string; reason: string; observedUsage?: UsageSummary | null }
-  | { type: "NODE_HOST_ERROR"; nodeId: string; stageId?: string; error: string; retryable: boolean; currentModel?: string; noProgress?: boolean; observedUsage?: UsageSummary | null }
-  | { type: "NODE_STALLED"; nodeId: string; stageId?: string; idleSec: number; currentModel?: string; noProgress?: boolean; observedUsage?: UsageSummary | null }
+  | { type: "NODE_VIOLATION"; nodeId: string; stageId?: string; violations: string[]; reason: string; envelopeId?: string; observedUsage?: UsageSummary | null }
+  | { type: "NODE_ABORTED_BY_SUPERVISOR"; nodeId: string; stageId?: string; reason: string; envelopeId?: string; observedUsage?: UsageSummary | null }
+  | { type: "NODE_HOST_ERROR"; nodeId: string; stageId?: string; error: string; retryable: boolean; currentModel?: string; noProgress?: boolean; envelopeId?: string; observedUsage?: UsageSummary | null }
+  | { type: "NODE_STALLED"; nodeId: string; stageId?: string; idleSec: number; currentModel?: string; noProgress?: boolean; envelopeId?: string; observedUsage?: UsageSummary | null }
   | { type: "GATE_COMPLETED"; nodeId: string; stageId?: string; passed: boolean; evidence: VerificationEvidenceRecord; handoff?: HandoffEnvelope; feedback?: string }
   | {
       type: "MERGE_COMPLETED";
+      pendingLanding?: PendingLanding;
       nodeId: string;
       stageId?: string;
       ok: boolean;

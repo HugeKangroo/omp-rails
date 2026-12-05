@@ -1,9 +1,10 @@
-import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { type GitFiles, hasWorkspaceParents, listGitFilesSync, shouldTrackInWorkspaceSnapshot } from "./git-files.ts";
+export { getGitHeadShaSync, listGitDirtyPathsSync, resolveGitRootSync } from "./git-files.ts";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { RolePermissions } from "./types.ts";
+import type { ArtifactDigestKind, RolePermissions } from "./types.ts";
 
-export type SnapshotDigestKind = "sha256" | "stat_fingerprint" | "symlink";
+export type SnapshotDigestKind = ArtifactDigestKind;
 export interface SnapshotEntry { sha256: string; byteSize: number; digestKind?: SnapshotDigestKind }
 export interface SnapshotWorkspaceOptions {
   includeGlobs?: readonly string[]; respectGitignore?: boolean; extraSkipDirs?: readonly string[];
@@ -19,7 +20,7 @@ const RACILY_CLEAN_WINDOW_MS = 2_000, MAX_HASH_CACHE_SIZE = 100_000, MAX_GLOB_CA
 
 interface CachedFileHash { dev: number; ino: number; mtimeMs: number; ctimeMs: number; size: number; sha256: string; slot: number; tick: number }
 interface ParsedGitignoreRule { isNeg: boolean; globs: string[]; dirGlobs: string[] }
-interface ParsedGitignore { mtimeMs: number; size: number; rules: ParsedGitignoreRule[]; hasNegate: boolean }
+interface ParsedGitignore { mtimeMs: number; size: number; rules: ParsedGitignoreRule[] }
 interface GitignoreLayer { baseRel: string; parsed: ParsedGitignore }
 
 const fileHashCache = new Map<string, CachedFileHash>(), compiledGlobCache = new Map<string, Bun.Glob | null>(), gitignoreCache = new Map<string, ParsedGitignore>();
@@ -84,46 +85,22 @@ function parseGitignoreFile(filePath: string): ParsedGitignore | null {
     const cached = gitignoreCache.get(filePath);
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
     const rules: ParsedGitignoreRule[] = [];
-    let hasNegate = false;
     for (const rawLine of readFileSync(filePath, "utf8").replace(/\r\n/g, "\n").split("\n")) {
       const trimmed = rawLine.trim(); if (!trimmed || trimmed.startsWith("#")) continue;
       const isNeg = trimmed.startsWith("!"), body = isNeg ? trimmed.slice(1).trim() : trimmed; if (!body) continue;
       const exp = expandGitignoreRule(body);
       if (exp.globs.length === 0 && exp.dirGlobs.length === 0) continue;
-      if (isNeg) hasNegate = true;
       rules.push({ isNeg, globs: exp.globs, dirGlobs: exp.dirGlobs });
     }
-    const parsed: ParsedGitignore = { mtimeMs: st.mtimeMs, size: st.size, rules, hasNegate };
+    const parsed: ParsedGitignore = { mtimeMs: st.mtimeMs, size: st.size, rules };
     gitignoreCache.set(filePath, parsed);
     return parsed;
   } catch { return null; }
 }
-function resolveGitInfoExcludePath(cwd: string): string | null {
-  const dotGit = path.join(cwd, ".git");
-  if (!existsSync(dotGit)) return null;
-  try {
-    const st = statSync(dotGit);
-    if (st.isDirectory()) return path.join(dotGit, "info", "exclude");
-    if (st.isFile()) {
-      const m = readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+)$/im);
-      if (!m) return null;
-      const gitDir = path.resolve(cwd, m[1]!.trim());
-      const commonFile = path.join(gitDir, "commondir");
-      const commonDir = existsSync(commonFile)
-        ? path.resolve(gitDir, readFileSync(commonFile, "utf8").trim())
-        : gitDir;
-      return path.join(commonDir, "info", "exclude");
-    }
-  } catch {}
-  return null;
-}
 function loadRootGitignoreLayers(cwd: string): GitignoreLayer[] {
   const layers: GitignoreLayer[] = [];
-  const excludePath = resolveGitInfoExcludePath(cwd);
-  const excl = excludePath ? parseGitignoreFile(excludePath) : null;
-  if (excl) layers.push({ baseRel: "", parsed: excl });
-  const rootGi = parseGitignoreFile(path.join(cwd, ".gitignore"));
-  if (rootGi) layers.push({ baseRel: "", parsed: rootGi });
+  const root = parseGitignoreFile(path.join(cwd, ".gitignore"));
+  if (root) layers.push({ baseRel: "", parsed: root });
   return layers;
 }
 function isIgnoredByGitignoreLayers(relPath: string, isDir: boolean, layers: readonly GitignoreLayer[]): boolean {
@@ -159,7 +136,11 @@ export function hashFileSync(fullPath: string, maxStreamHashBytes = MAX_STREAM_H
     while (true) {
       const n = readSync(fd, sharedChunkBuf, 0, STREAM_CHUNK_BYTES, totalRead); if (n <= 0) break;
       hasher.update(sharedChunkBuf.subarray(0, n)); totalRead += n;
-      if (totalRead > maxStreamHashBytes) return { sha256: `stat:${totalRead}:${Math.trunc(st.mtimeMs)}`, byteSize: totalRead, digestKind: "stat_fingerprint" };
+      if (totalRead > maxStreamHashBytes) return null; // Changed while reading, no comparable digest.
+    }
+    const end = statSync(fullPath);
+    if (end.dev !== st.dev || end.ino !== st.ino || end.ctimeMs !== st.ctimeMs || end.mtimeMs !== st.mtimeMs || totalRead !== end.size) {
+      throw new Error("File changed while hashing");
     }
     const sha256 = hasher.digest("hex");
     if (cached) {
@@ -172,8 +153,32 @@ export function hashFileSync(fullPath: string, maxStreamHashBytes = MAX_STREAM_H
       fileHashCache.set(fullPath, { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: totalRead, sha256, slot, tick: ++hashCacheTick });
     }
     return { sha256, byteSize: totalRead, digestKind: "sha256" };
-  } catch { return existsSync(fullPath) ? { sha256: `stat:${st.size}:${Math.trunc(st.mtimeMs)}`, byteSize: st.size, digestKind: "stat_fingerprint" } : null; }
+  } catch { return null; }
   finally { if (fd !== null) { try { closeSync(fd); } catch {} } }
+}
+
+function recordFile(snapshot: Map<string, SnapshotEntry>, cwd: string, rel: string, limit: number, now: number) {
+  const file = path.join(cwd, rel);
+  const entry = snapshotSinglePathSync(file, limit, now);
+  if (entry) snapshot.set(rel, entry);
+  else {
+    const st = lstatSync(file, { throwIfNoEntry: false });
+    if (st?.isFile() || st?.isSymbolicLink()) throw new Error(`Cannot snapshot ${rel}`);
+  }
+}
+
+export function snapshotGitFilesSync(
+  cwd: string, files: GitFiles, includeGlobs?: readonly string[], extraSkips?: ReadonlySet<string> | null, limit = MAX_STREAM_HASH_BYTES,
+) {
+  const checked = new Map<string, boolean>(), snapshot = new Map<string, SnapshotEntry>(), now = Date.now();
+  for (const group of [files.tracked, files.others]) {
+    for (const rel of group) {
+      if (includeGlobs && !matchesGlobList(rel, includeGlobs)) continue;
+      if (group === files.others && extraSkips && rel.split("/").slice(0, -1).some(d => extraSkips.has(d))) continue;
+      if (hasWorkspaceParents(cwd, rel, checked)) recordFile(snapshot, cwd, rel, limit, now);
+    }
+  }
+  return snapshot;
 }
 
 export function snapshotWorkspace(cwd: string, includeOrOptions?: readonly string[] | SnapshotWorkspaceOptions): Map<string, SnapshotEntry> {
@@ -181,8 +186,11 @@ export function snapshotWorkspace(cwd: string, includeOrOptions?: readonly strin
   const includeGlobs = opts.includeGlobs, maxBytes = opts.maxStreamHashBytes ?? opts.maxFullHashBytes ?? MAX_STREAM_HASH_BYTES;
   const extraSkips = opts.extraSkipDirs?.length ? new Set(opts.extraSkipDirs) : null;
   const respectGi = opts.respectGitignore !== false;
-  const rootLayers = respectGi ? loadRootGitignoreLayers(cwd) : [];
+  const gitFiles = listGitFilesSync(cwd, respectGi);
+  const rootLayers = !gitFiles && respectGi ? loadRootGitignoreLayers(cwd) : [];
+  const exclude = !gitFiles && respectGi ? parseGitignoreFile(path.join(cwd, ".git/info/exclude")) : null;
   const nowMs = Date.now(), snapshot = new Map<string, SnapshotEntry>();
+  if (gitFiles) return snapshotGitFilesSync(cwd, gitFiles, includeGlobs, extraSkips, maxBytes);
   const walk = (dir: string, relDir: string, layers: readonly GitignoreLayer[]): void => {
     let entries; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     let curLayers = layers;
@@ -190,22 +198,22 @@ export function snapshotWorkspace(cwd: string, includeOrOptions?: readonly strin
       const nested = parseGitignoreFile(path.join(dir, ".gitignore"));
       if (nested) curLayers = [...layers, { baseRel: relDir, parsed: nested }];
     }
-    const hasNeg = curLayers.some((l) => l.parsed.hasNegate);
+    const rules = exclude ? [...curLayers, { baseRel: "", parsed: exclude }] : curLayers;
     for (const e of entries) {
       const full = path.join(dir, e.name);
       if (e.isSymbolicLink()) {
         const rel = normalizeRelPath(path.relative(cwd, full));
-        if (isIgnoredByGitignoreLayers(rel, false, curLayers) || (includeGlobs && !matchesGlobList(rel, includeGlobs))) continue;
-        try { const t = readlinkSync(full); snapshot.set(rel, { sha256: `symlink:${t}`, byteSize: Buffer.byteLength(t), digestKind: "symlink" }); } catch {}
+        if (isIgnoredByGitignoreLayers(rel, false, rules) || (includeGlobs && !matchesGlobList(rel, includeGlobs))) continue;
+        recordFile(snapshot, cwd, rel, maxBytes, nowMs);
       } else if (e.isDirectory()) {
         if (DEFAULT_SKIP_DIRS.has(e.name) || extraSkips?.has(e.name)) continue;
         const rel = normalizeRelPath(path.relative(cwd, full));
-        if (curLayers.length > 0 && !hasNeg && isIgnoredByGitignoreLayers(rel, true, curLayers)) continue;
+        if (isIgnoredByGitignoreLayers(rel, true, rules)) continue;
         walk(full, rel, curLayers);
       } else if (e.isFile()) {
         const rel = normalizeRelPath(path.relative(cwd, full));
-        if (isIgnoredByGitignoreLayers(rel, false, curLayers) || (includeGlobs && !matchesGlobList(rel, includeGlobs))) continue;
-        const h = hashFileSync(full, maxBytes, nowMs); if (h) snapshot.set(rel, h);
+        if (isIgnoredByGitignoreLayers(rel, false, rules) || (includeGlobs && !matchesGlobList(rel, includeGlobs))) continue;
+        recordFile(snapshot, cwd, rel, maxBytes, nowMs);
       }
     }
   };
@@ -220,42 +228,65 @@ export function shouldIncludeInWorkspaceSnapshot(cwd: string, relPath: string, o
   if (!norm || norm === ".") return false;
   const extraSkips = options?.extraSkipDirs?.length ? new Set(options.extraSkipDirs) : null;
   const parts = norm.split("/");
-  const isProjectSkill = !extraSkips?.has(".omp") && (norm === ".omp/skills" || norm.startsWith(".omp/skills/"));
-  if (!isProjectSkill) {
-    for (let i = 0; i < parts.length - 1; i++) {
-      const seg = parts[i]!;
-      if (DEFAULT_SKIP_DIRS.has(seg) || extraSkips?.has(seg)) return false;
-    }
-  }
-  if (options?.respectGitignore !== false) {
-    const layers = loadRootGitignoreLayers(cwd);
-    let prefix = "";
-    for (let i = 0; i < parts.length - 1; i++) {
-      prefix = prefix ? `${prefix}/${parts[i]!}` : parts[i]!;
+  if (parts.includes("..") || path.isAbsolute(norm) || (options?.includeGlobs && !matchesGlobList(norm, options.includeGlobs))) return false;
+  const files = listGitFilesSync(cwd, options?.respectGitignore !== false);
+  if (files && !hasWorkspaceParents(cwd, norm, new Map())) return false;
+  if (files?.tracked.has(norm)) return true;
+  if (parts.slice(0, -1).some(d => extraSkips?.has(d))) return false;
+  if (files) return shouldTrackInWorkspaceSnapshot(norm, files);
+  const layers = options?.respectGitignore === false ? [] : loadRootGitignoreLayers(cwd);
+  const exclude = options?.respectGitignore === false ? null : parseGitignoreFile(path.join(cwd, ".git/info/exclude"));
+  for (let i = 0; i < parts.length; i++) {
+    const dir = i < parts.length - 1, prefix = parts.slice(0, i + 1).join("/");
+    if (dir && DEFAULT_SKIP_DIRS.has(parts[i]!) && !(i === 0 && norm.startsWith(".omp/skills/"))) return false;
+    if (isIgnoredByGitignoreLayers(prefix, dir, exclude ? [...layers, { baseRel: "", parsed: exclude }] : layers)) return false;
+    if (dir && options?.respectGitignore !== false) {
       const nested = parseGitignoreFile(path.join(cwd, prefix, ".gitignore"));
       if (nested) layers.push({ baseRel: prefix, parsed: nested });
     }
-    if (layers.length > 0) {
-      if (isIgnoredByGitignoreLayers(norm, false, layers)) return false;
-      if (!layers.some((l) => l.parsed.hasNegate)) {
-        let dirPrefix = "";
-        for (let i = 0; i < parts.length - 1; i++) {
-          dirPrefix = dirPrefix ? `${dirPrefix}/${parts[i]!}` : parts[i]!;
-          if (isIgnoredByGitignoreLayers(dirPrefix, true, layers)) return false;
-        }
-      }
-    }
   }
-  if (options?.includeGlobs && !matchesGlobList(norm, options.includeGlobs)) return false;
   return true;
 }
 
-export function snapshotSinglePathSync(fullPath: string): SnapshotEntry | null {
+export function snapshotSinglePathSync(fullPath: string, limit = MAX_STREAM_HASH_BYTES, now = Date.now()): SnapshotEntry | null {
   try {
-    const t = readlinkSync(fullPath);
-    return { sha256: `symlink:${t}`, byteSize: Buffer.byteLength(t), digestKind: "symlink" };
-  } catch {}
-  return hashFileExactSync(fullPath);
+    const st = lstatSync(fullPath);
+    if (st.isSymbolicLink()) {
+      const t = readlinkSync(fullPath);
+      return { sha256: `symlink:${t}`, byteSize: Buffer.byteLength(t), digestKind: "symlink" };
+    }
+    return st.isFile() ? hashFileSync(fullPath, limit, now) : null;
+  } catch { return null; }
+}
+
+export interface DigestVerifyResult {
+  ok: boolean;
+  actualDigest?: string;
+  actualKind?: SnapshotDigestKind;
+  byteSize?: number;
+  reason?: "missing" | "unreadable" | "content_drifted" | "metadata_changed" | "strong_hash_required";
+}
+
+export function verifyArtifactDigest(
+  fullPath: string, expected: Pick<SnapshotEntry, "sha256" | "digestKind">, options: { requireStrongHash?: boolean } = {},
+): DigestVerifyResult {
+  const metadata = expected.digestKind === "stat_fingerprint" || expected.sha256.startsWith("stat:");
+  const kind = metadata ? "stat_fingerprint" : expected.digestKind ?? (expected.sha256.startsWith("symlink:") ? "symlink" : "sha256");
+  const live = snapshotSinglePathSync(fullPath, metadata ? -1 : Infinity);
+  if (!live) {
+    try { lstatSync(fullPath); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ok: false, reason: "missing" };
+    }
+    return { ok: false, reason: "unreadable" };
+  }
+  const actual = { actualDigest: live.sha256, actualKind: live.digestKind, byteSize: live.byteSize };
+  if (metadata && options.requireStrongHash) return { ...actual, ok: false, reason: "strong_hash_required" };
+  if (live.digestKind === "stat_fingerprint" && !metadata) return { ...actual, ok: false, reason: "unreadable" };
+  if (kind !== live.digestKind || expected.sha256 !== live.sha256) {
+    return { ...actual, ok: false, reason: metadata ? "metadata_changed" : "content_drifted" };
+  }
+  return { ...actual, ok: true };
 }
 
 export function computeSnapshotFingerprint(snapshot: ReadonlyMap<string, SnapshotEntry>): string {
@@ -265,55 +296,6 @@ export function computeSnapshotFingerprint(snapshot: ReadonlyMap<string, Snapsho
 }
 export const computeWorkspaceFingerprint = (cwd: string, options?: SnapshotWorkspaceOptions): string => computeSnapshotFingerprint(snapshotWorkspace(cwd, options));
 export const hashFileExactSync = (fullPath: string): SnapshotEntry | null => hashFileSync(fullPath, Number.POSITIVE_INFINITY);
-
-/**
- * Fast O(delta) dirty-path discovery in Git workspaces via `git status --porcelain=v1 -z -uall`.
- * Returns `null` when `cwd` is not a Git repository or `git` is unavailable.
- */
-export function getGitHeadShaSync(cwd: string): string | null {
-  if (!existsSync(path.join(cwd, ".git"))) return null;
-  try {
-    const res = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
-      cwd,
-      encoding: "utf8",
-      timeout: 2_000,
-    });
-    return res.status === 0 && typeof res.stdout === "string" ? res.stdout.trim() || null : null;
-  } catch {
-    return null;
-  }
-}
-
-export function listGitDirtyPathsSync(cwd: string): string[] | null {
-  if (!existsSync(path.join(cwd, ".git"))) return null;
-  try {
-    const res = spawnSync("git", ["status", "--porcelain=v1", "-z", "-uall"], {
-      cwd,
-      encoding: "utf8",
-      timeout: 3_000,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    if (res.status !== 0 || typeof res.stdout !== "string") return null;
-    const raw = res.stdout;
-    if (!raw) return [];
-    const tokens = raw.split("\0");
-    const dirty = new Set<string>();
-    for (let i = 0; i < tokens.length; i += 1) {
-      const entry = tokens[i];
-      if (!entry || entry.length < 4) continue;
-      const xy = entry.slice(0, 2);
-      const rel = normalizeRelPath(entry.slice(3));
-      if (rel) dirty.add(rel);
-      if ((xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") && i + 1 < tokens.length) {
-        const orig = normalizeRelPath(tokens[++i] ?? "");
-        if (orig) dirty.add(orig);
-      }
-    }
-    return [...dirty];
-  } catch {
-    return null;
-  }
-}
 
 export function snapshotConfigIntegrity(cwd: string): Map<string, SnapshotEntry> {
   const integrity = new Map<string, SnapshotEntry>(), nowMs = Date.now();
@@ -397,7 +379,7 @@ export function captureReadToolDigests(cwd: string, toolName: string, touchedPat
   const out: Record<string, string> = {};
   if (toolName !== "read" && toolName !== "grep" && toolName !== "glob" && toolName !== "find") return out;
   for (const rel of touchedPaths) {
-    const live = hashFileExactSync(path.resolve(cwd, rel))?.sha256, pre = preShas?.get(rel);
+    const live = snapshotSinglePathSync(path.resolve(cwd, rel))?.sha256, pre = preShas?.get(rel);
     if (toolName === "read" && touchedPaths.length === 1 && rawText.length > 0) {
       const rawSha = new Bun.CryptoHasher("sha256").update(rawText).digest("hex");
       if (rawSha === live || rawSha === pre || rawSha === baseline?.get(rel)?.sha256) { out[rel] = rawSha; continue; }

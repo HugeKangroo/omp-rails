@@ -1,3 +1,4 @@
+import { saveHandoffRow } from "./store-handoff.ts";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
@@ -295,28 +296,7 @@ export class EnhanceStore {
   }
 
   saveHandoff(envelope: HandoffEnvelope): void {
-    this.writeConn(true)!.query(
-      [
-        "INSERT OR REPLACE INTO handoffs (",
-        "id, mandate_id, mandate_rev, parent_handoff_id, from_role, node_id, to_target, verdict, summary,",
-        "artifacts, deleted_files, verified_facts, external_sources, verification_evidence, verification_scope,",
-        "rework_category, consultations, open_risks, questions_for_user, escalation_target, feedback_for_upstream,",
-        "observed_usage, transcript_path, created_at",
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      ].join(" "),
-    ).run(
-      envelope.id, envelope.mandateId, envelope.mandateRev, envelope.parentHandoffId, envelope.fromRole, envelope.nodeId ?? null,
-      envelope.toTarget, envelope.verdict, envelope.summary, JSON.stringify(envelope.artifacts),
-      envelope.deletedFiles !== undefined ? JSON.stringify(envelope.deletedFiles) : null, JSON.stringify(envelope.verifiedFacts),
-      envelope.externalSources?.length ? JSON.stringify(envelope.externalSources) : null,
-      envelope.verificationEvidence !== undefined ? JSON.stringify(envelope.verificationEvidence) : null,
-      envelope.verificationScope !== undefined ? JSON.stringify(envelope.verificationScope) : null, envelope.reworkCategory ?? null,
-      envelope.consultations?.length ? JSON.stringify(envelope.consultations) : null,
-      JSON.stringify(envelope.openRisks), envelope.questionsForUser !== undefined ? JSON.stringify(envelope.questionsForUser) : null,
-      envelope.escalationTarget ?? null,
-      envelope.feedbackForUpstream, envelope.observedUsage ? JSON.stringify(envelope.observedUsage) : null,
-      envelope.transcriptPath ?? null, envelope.createdAt,
-    );
+    saveHandoffRow(this.writeConn(true)!, envelope);
   }
   getHandoff(id: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE id = ?").get(id) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }
   getLatestHandoff(mandateId?: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE (? IS NULL OR mandate_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT 1").get(mandateId ?? null, mandateId ?? null) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }

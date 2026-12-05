@@ -516,7 +516,7 @@ describe("Phase 20 (review-2026-11-29): Artifact-Bound Verification Ledger, Doma
     runKind = "normal_new";
     await h.tools.get("enhance_flow_start")!.execute("new", { roles: ["planner"], goal: "Next day normal task", wait: true }, null, null, ctx);
 
-    // enhance_flow(list) and /flow status MUST still surface the unclosed pending_verification Flow!
+    // enhance_flow_status(list=true) and /flow status MUST still surface the unclosed pending_verification Flow!
     const listAfterNormal = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("ls1", { list: true }, null, null, ctx)).content[0].text);
     const foundOld = listAfterNormal.flows.find((f: any) => f.flowId === oldFlowId);
     expect(foundOld).toBeDefined();

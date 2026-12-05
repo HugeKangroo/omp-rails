@@ -18,19 +18,6 @@ export function staticPrefixOfGlob(raw: string): string {
   for (const seg of norm.split("/")) { if (GLOB_META.test(seg)) break; segs.push(seg); }
   return segs.join("/");
 }
-function synthesizeProbePaths(rawGlob: string): string[] {
-  const norm = normalizeScopeGlob(rawGlob);
-  if (!norm) return ["__probe__"];
-  const concrete = norm.split("/").filter(Boolean)
-    .map((s) => s === "**" ? "__sub__" : s.replace(/\{([^,}]+)(?:,[^}]*)?\}/g, "$1").replace(/\*\*/g, "__sub__").replace(/[*?]/g, "x").replace(/\[[^\]]*\]/g, "x"))
-    .join("/");
-  const prefix = staticPrefixOfGlob(norm), probes = new Set<string>([concrete]);
-  if (norm.endsWith("/**") || norm.endsWith("/*")) {
-    probes.add(prefix ? `${prefix}/__probe__.ts` : "__probe__.ts");
-    probes.add(prefix ? `${prefix}/__sub__/__probe__.ts` : "__sub__/__probe__.ts");
-  } else if (!GLOB_META.test(norm)) probes.add(norm);
-  return [...probes];
-}
 function isDisjointRootExtension(a: string, b: string): boolean {
   const ma = ROOT_EXT_GLOB_RE.exec(a), mb = ROOT_EXT_GLOB_RE.exec(b);
   return Boolean(ma && mb && ma[1]!.toLowerCase() !== mb[1]!.toLowerCase());
@@ -51,19 +38,59 @@ export function globScopesMayOverlap(globsA: readonly string[] | undefined, glob
   for (const a of globsA) for (const b of globsB) if (singleGlobsMayOverlap(a, b)) return true;
   return false;
 }
+// Prove inclusion for equality, concrete paths and literal recursive subtrees.
+// Sample matches cannot establish that every alternative of a glob is safe.
 export function isGlobContainedIn(narrowGlob: string, parentGlobs: readonly string[]): boolean {
-  const norm = normalizeScopeGlob(narrowGlob);
-  if (!norm) return false;
-  if (parentGlobs.some((p) => normalizeScopeGlob(p) === "**" || normalizeScopeGlob(p) === norm)) return true;
-  const probes = synthesizeProbePaths(norm);
-  if (!probes.every((p) => matchesGlobList(p, parentGlobs))) return false;
-  const narrowPre = staticPrefixOfGlob(norm);
-  return parentGlobs.some((p) => {
-    const pNorm = normalizeScopeGlob(p), pPre = staticPrefixOfGlob(pNorm);
-    if (!narrowPre) return pNorm === "**" || pNorm === norm || (!pPre && probes.every((pr) => matchesGlobList(pr, [pNorm])));
-    return (!pPre || narrowPre === pPre || narrowPre.startsWith(`${pPre}/`)) && probes.every((pr) => matchesGlobList(pr, [pNorm]));
+  const child = normalizeScopeGlob(narrowGlob);
+  // The runtime passes raw role patterns to Bun.Glob (including escapes).
+  // Only a trailing directory slash has the same expansion at enforcement.
+  const runtime = narrowGlob.endsWith("/") ? narrowGlob.replace(/\/+$/, "") + "/**" : narrowGlob;
+  if (runtime !== child || !child || validateScopePattern(child) || child.startsWith("!")) return false;
+  return parentGlobs.some(raw => {
+    const parent = raw.endsWith("/") ? raw.replace(/\/+$/, "") + "/**" : raw;
+    if (parent.startsWith("!") || parent.includes("\\")) return false;
+    if (parent === "**" || parent === child) return true;
+    if (!GLOB_META.test(child)) return matchesGlobList(child, [raw]);
+    if (!parent.endsWith("/**")) return false;
+    const prefix = parent.slice(0, -3);
+    return !GLOB_META.test(prefix) && child.startsWith(prefix + "/");
   });
 }
+
+export function isGlobScopeSubsetOf(child: readonly string[], parent: readonly string[]): boolean {
+  return child.every(pattern => isGlobContainedIn(pattern, parent));
+}
+
+// Persist inherited denies on the node, never on the shared role definition.
+// Resolve the same contract at tool admission and again against the graph's
+// pinned requester before scheduling. An explicit [] is a read-only request.
+export function resolveDelegatedScope(parent: RoleSpec, target: RoleSpec, requested?: readonly string[]):
+  | { ok: true; writableScope?: string[]; lockedProtected: string[] }
+  | { ok: false; reason: string } {
+  const ceiling = resolveEffectiveWritableScope(parent);
+  const own = resolveEffectiveWritableScope(target);
+  let scope = requested;
+  if (!scope && ceiling && (!own || !isGlobScopeSubsetOf(own, ceiling))) scope = ceiling;
+  if (scope && ceiling && !isGlobScopeSubsetOf(scope, ceiling)) {
+    return { ok: false, reason: `Child writableScope exceeds effective parent permissions [${ceiling.join(", ")}].` };
+  }
+  const narrowed = narrowRolePermissions(target, scope);
+  if (!narrowed.ok) return narrowed;
+  return {
+    ok: true, ...(scope ? { writableScope: scope.map(normalizeScopeGlob) } : {}),
+    lockedProtected: [...new Set(parent.permissions.protected ?? [])],
+  };
+}
+
+export function resolveDelegatedRole(parent: RoleSpec, target: RoleSpec) {
+  const scope = resolveDelegatedScope(parent, target);
+  if (!scope.ok) return scope;
+  return resolveNodeEffectiveRole(target, {
+    id: target.id, role: target.id, kind: "role", dependsOn: [],
+    writableScope: scope.writableScope, lockedProtected: scope.lockedProtected,
+  });
+}
+
 export function validateScopePattern(raw: string): string | null {
   const trimmed = raw.trim().replaceAll("\\", "/");
   if (!trimmed) return "Writable scope pattern must be non-empty.";
@@ -185,14 +212,18 @@ export function resolveNodeEffectiveRole(baseRole: RoleSpec, nodeSpec: FlowNodeS
   };
   if (!nodeSpec.isWorkflowPhase) {
     const narrowed = narrowRolePermissions(tooled.role, nodeSpec.writableScope);
-    return narrowed.ok ? { ok: true, role: attachNodeChecks(narrowed.role) } : narrowed;
+    if (!narrowed.ok) return narrowed;
+    const role = attachNodeChecks(narrowed.role);
+    if (!nodeSpec.lockedProtected?.length) return { ok: true, role };
+    const denied = [...new Set([...(role.permissions.protected ?? []), ...nodeSpec.lockedProtected])];
+    return { ok: true, role: { ...role, permissions: { ...role.permissions, protected: denied } } };
   }
   const res = applyPhasePermissions(tooled.role, {
     id: nodeSpec.id, ...(nodeSpec.phaseTools ? { tools: nodeSpec.phaseTools } : {}),
-    ...(nodeSpec.writableScope ? { writable: nodeSpec.writableScope } : {}), ...(nodeSpec.lockedProtected ? { lockProtected: nodeSpec.lockedProtected } : {}),
+    ...(nodeSpec.writableScope ? { writable: nodeSpec.writableScope } : {}),
     ...(nodeSpec.requiredArtifacts ? { exitArtifacts: nodeSpec.requiredArtifacts } : {}), ...(nodeSpec.requiredChecks ? { requiredChecks: nodeSpec.requiredChecks } : {}),
     ...(typeof nodeSpec.brief === "string" ? { brief: nodeSpec.brief } : {}),
-  }, [], Boolean(nodeSpec.isFinalWorkflowPhase));
+  }, nodeSpec.lockedProtected, Boolean(nodeSpec.isFinalWorkflowPhase));
   return res.ok ? { ok: true, role: nodeSpec.isFinalWorkflowPhase ? attachNodeChecks(res.role) : res.role } : res;
 }
 export interface ResolvedWorkflowTopology {

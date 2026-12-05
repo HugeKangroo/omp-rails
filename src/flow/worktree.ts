@@ -1,25 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { WorktreeManagerLike } from "./executor.ts";
+import { applyCheckedPatch, git, inspectCommitDiff, mismatchedPaths, resolveGitLayout, runGit, withBinaryPatch } from "./git-delivery.ts";
 
-function runGit(cwd: string, args: readonly string[], extraEnv?: Record<string, string>): { ok: boolean; stdout: string; stderr: string; status: number } {
-  const res = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 30_000, env: extraEnv ? { ...process.env, ...extraEnv } : process.env });
-  return { ok: res.status === 0, stdout: (res.stdout ?? "").trim(), stderr: (res.stderr ?? "").trim(), status: res.status ?? 1 };
-}
-function runGitBuf(cwd: string, args: readonly string[]): { ok: boolean; stdout: Buffer; stderr: string; status: number } {
-  const res = spawnSync("git", args, { cwd, maxBuffer: 64 * 1024 * 1024, timeout: 30_000 });
-  return { ok: res.status === 0, stdout: res.stdout ?? Buffer.alloc(0), stderr: String(res.stderr ?? "").trim(), status: res.status ?? 1 };
-}
 export function isGitRepo(cwd: string): boolean { const res = runGit(cwd, ["rev-parse", "--is-inside-work-tree"]); return res.ok && res.stdout === "true"; }
 export function hasGitHead(cwd: string): boolean { return isGitRepo(cwd) && runGit(cwd, ["rev-parse", "--verify", "HEAD"]).ok; }
-function resolveGitLayout(cwd: string): { gitRoot: string; relSubdir: string } {
-  const top = runGit(cwd, ["rev-parse", "--show-toplevel"]);
-  if (!top.ok || !top.stdout) throw new Error(`Target directory is not a Git repository: ${cwd}`);
-  const gitRoot = realpathSync(top.stdout), relSubdir = path.relative(gitRoot, realpathSync(cwd));
-  return { gitRoot, relSubdir: relSubdir && relSubdir !== "." && !relSubdir.startsWith("..") ? relSubdir : "" };
-}
 const safeToken = (s: string): string => s.replace(/[^a-zA-Z0-9._-]/g, "_");
 const worktreeRoot = (gitRoot: string, flowId: string): string => path.join(gitRoot, ".omp-enhance", "worktrees", safeToken(flowId));
 const flowRefPrefix = (flowId: string): string => `refs/omp-enhance/${safeToken(flowId)}`;
@@ -27,8 +13,11 @@ const undoRefPrefix = (flowId: string): string => `refs/omp-enhance-undo/${safeT
 
 function recordFlowUndoSnapshot(gitRoot: string, flowId: string, beforeSha: string, afterSha: string): void {
   const prefix = undoRefPrefix(flowId);
-  runGit(gitRoot, ["update-ref", `${prefix}/before`, beforeSha]);
-  runGit(gitRoot, ["update-ref", `${prefix}/after`, afterSha]);
+  const recorded = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"], {
+    cwd: gitRoot, encoding: "utf8", timeout: 30_000,
+    input: `update ${prefix}/before ${beforeSha}\nupdate ${prefix}/after ${afterSha}\n`,
+  });
+  if (recorded.status !== 0) throw recorded.error ?? new Error(recorded.stderr);
   const allRefs = runGit(gitRoot, ["for-each-ref", "--sort=-creatordate", "--format=%(refname)", "refs/omp-enhance-undo/"]);
   if (!allRefs.ok || !allRefs.stdout) return;
   const seenFlows = new Set<string>();
@@ -63,8 +52,8 @@ export function inspectFlowDiff(cwd: string, flowId?: string): { ok: boolean; fl
   const before = runGit(gitRoot, ["rev-parse", "--verify", `refs/omp-enhance-undo/${tok}/before`]).stdout;
   const after = runGit(gitRoot, ["rev-parse", "--verify", `refs/omp-enhance-undo/${tok}/after`]).stdout;
   if (!before || !after) return { ok: false, error: `Flow "${tok}" 的快照引用不完整。` };
-  const stat = runGit(gitRoot, ["diff", "--stat", before, after]).stdout;
-  const diff = runGit(gitRoot, ["diff", before, after]).stdout;
+  const stat = runGit(gitRoot, ["diff", "--no-renames", "--stat", before, after]).stdout;
+  const diff = runGit(gitRoot, ["diff", "--no-renames", before, after]).stdout;
   return { ok: true, flowId: tok, stat, diff: diff.length > 12_000 ? `${diff.slice(0, 12_000)}\n... (已截断)` : diff };
 }
 
@@ -77,23 +66,18 @@ export function undoFlowChanges(cwd: string, flowId?: string): { ok: boolean; fl
   const before = runGit(gitRoot, ["rev-parse", "--verify", beforeRef]).stdout;
   const after = runGit(gitRoot, ["rev-parse", "--verify", afterRef]).stdout;
   if (!before || !after) return { ok: false, error: `Flow "${tok}" 的撤回快照不完整。` };
-  const filesRes = runGit(gitRoot, ["diff", "--name-only", before, after]);
-  const touched = filesRes.ok && filesRes.stdout ? filesRes.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : [];
-  const revPatch = runGitBuf(gitRoot, ["diff", "--binary", after, before]);
-  if (!revPatch.ok) return { ok: false, flowId: tok, error: `无法计算反向补丁: ${revPatch.stderr}` };
-  if (revPatch.stdout.length > 0) {
-    const check = spawnSync("git", ["apply", "--check", "--whitespace=nowarn"], { cwd: gitRoot, input: revPatch.stdout });
-    if (check.status !== 0) {
-      return {
-        ok: false,
-        flowId: tok,
-        error: `主工作区文件在 Flow "${tok}" 落地后已被进一步修改，拒绝强行覆盖撤回: ${String(check.stderr ?? "").trim()}`,
-      };
-    }
-    const applied = spawnSync("git", ["apply", "--whitespace=nowarn"], { cwd: gitRoot, input: revPatch.stdout });
-    if (applied.status !== 0) {
-      return { ok: false, flowId: tok, error: `执行撤回补丁失败: ${String(applied.stderr ?? "").trim()}` };
-    }
+  const touched = git(gitRoot, ["diff", "--no-renames", "--name-only", "-z", before, after]).split("\0").filter(Boolean);
+  try {
+    const changes = inspectCommitDiff({ cwd: gitRoot, baseRef: before, commitSha: after });
+    if (mismatchedPaths(gitRoot, changes, "after").length) throw new Error("工作区已偏离原交付版本");
+    withBinaryPatch(gitRoot, after, before, (file) => {
+      if (!file) return;
+      git(gitRoot, ["apply", "--check", "--whitespace=nowarn", file]);
+      git(gitRoot, ["apply", "--whitespace=nowarn", file]);
+      if (mismatchedPaths(gitRoot, changes, "before").length) throw new Error("已执行反向补丁，但结果与原始版本不符，请保留快照核查");
+    });
+  } catch (error) {
+    return { ok: false, flowId: tok, error: `主工作区文件在 Flow "${tok}" 落地后已被进一步修改或撤回失败: ${String(error)}` };
   }
   runGit(gitRoot, ["update-ref", "-d", beforeRef]);
   runGit(gitRoot, ["update-ref", "-d", afterRef]);
@@ -102,24 +86,19 @@ export function undoFlowChanges(cwd: string, flowId?: string): { ok: boolean; fl
 const isEnhanceInternalPath = (rel: string): boolean => rel === ".omp-enhance" || rel.startsWith(".omp-enhance/") || rel.includes("/.omp-enhance/");
 
 function stageAllExcludingEnhance(gitRoot: string, extraEnv?: Record<string, string>): { ok: boolean; stderr: string } {
-  const upd = runGit(gitRoot, ["add", "-u"], extraEnv);
-  if (!upd.ok) return { ok: false, stderr: upd.stderr };
-  const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
-  const others = spawnSync("git", ["ls-files", "--others", "--exclude-standard", "-z"], { cwd: gitRoot, encoding: "utf8", timeout: 30_000, env });
-  if (others.status !== 0) return { ok: false, stderr: (others.stderr ?? "").trim() };
-  const files = (others.stdout ?? "").split("\0").filter((p) => p.length > 0 && !isEnhanceInternalPath(p));
-  if (files.length === 0) return { ok: true, stderr: "" };
-  const idx = spawnSync("git", ["update-index", "--add", "-z", "--stdin"], { cwd: gitRoot, input: `${files.join("\0")}\0`, encoding: "utf8", timeout: 30_000, env });
-  return { ok: idx.status === 0, stderr: (idx.stderr ?? "").trim() };
+  return runGit(gitRoot, ["add", "-A", "--", ".", ":(exclude,glob)**/.omp-enhance/**"], extraEnv);
 }
-function createOrUpdatePreviewBranch(gitRoot: string, flowId: string, commitSha: string, preferredBranch?: string): { ok: true; branch: string } | { ok: false; error: string } {
+
+function publishPreview(gitRoot: string, flowId: string, commitSha: string): { ok: true; branch: string } | { ok: false; error: string } {
   const slug = flowId.replace(/[^a-zA-Z0-9._-]/g, "-");
-  const candidates = preferredBranch ? [preferredBranch, `omp-enhance/${slug}`, `omp-enhance-${slug}`] : [`omp-enhance/${slug}`, `omp-enhance-${slug}`];
+  const candidates = [`omp-enhance/${slug}`, `omp-enhance-${slug}`];
   let lastErr = "";
   for (const branch of [...new Set(candidates)]) {
-    const res = runGit(gitRoot, ["branch", "-f", branch, commitSha]);
-    if (res.ok) { const verified = runGit(gitRoot, ["rev-parse", "--verify", `refs/heads/${branch}`]); if (verified.ok && verified.stdout === commitSha) return { ok: true, branch }; }
-    lastErr = res.stderr || `git branch -f "${branch}" failed`;
+    // Never force-move a user's branch. Reuse an identical tip or create a fresh branch.
+    const res = runGit(gitRoot, ["branch", branch, commitSha]);
+    const verified = runGit(gitRoot, ["rev-parse", "--verify", `refs/heads/${branch}`]);
+    if (verified.ok && verified.stdout === commitSha) return { ok: true, branch };
+    lastErr = res.stderr || `git branch "${branch}" verification failed`;
   }
   return { ok: false, error: `Failed to create preview branch for ${flowId}: ${lastErr}` };
 }
@@ -130,9 +109,11 @@ function captureOrGetBaseRef(gitRoot: string, flowId: string): string {
   const head = runGit(gitRoot, ["rev-parse", "HEAD"]);
   if (!head.ok || !head.stdout) throw new Error(`Git repository at ${gitRoot} has no HEAD commit (make an initial commit before using worktrees).`);
   const headSha = head.stdout, idxTree = runGit(gitRoot, ["write-tree"]);
-  if (idxTree.ok && idxTree.stdout) runGit(gitRoot, ["update-ref", baseIndexRef, idxTree.stdout]);
+  if (!idxTree.ok) throw new Error(idxTree.stderr);
+  git(gitRoot, ["update-ref", baseIndexRef, idxTree.stdout]);
   const status = runGit(gitRoot, ["status", "--porcelain"]);
-  if (!status.ok || !status.stdout) { runGit(gitRoot, ["update-ref", baseRef, headSha]); return headSha; }
+  if (!status.ok) throw new Error(status.stderr);
+  if (!status.stdout) { git(gitRoot, ["update-ref", baseRef, headSha]); return headSha; }
   const root = worktreeRoot(gitRoot, flowId); mkdirSync(root, { recursive: true });
   const tmpIndex = path.join(root, `.tmp-index-${process.pid}-${Date.now().toString(36)}`), env = { GIT_INDEX_FILE: tmpIndex };
   try {
@@ -141,25 +122,9 @@ function captureOrGetBaseRef(gitRoot: string, flowId: string): string {
     const wt = runGit(gitRoot, ["write-tree"], env); if (!wt.ok || !wt.stdout) throw new Error(`git write-tree failed: ${wt.stderr}`);
     const ct = runGit(gitRoot, ["commit-tree", wt.stdout, "-p", headSha, "-m", `omp-enhance base snapshot (${flowId})`], { GIT_AUTHOR_NAME: "omp-enhance", GIT_AUTHOR_EMAIL: "omp-enhance@local", GIT_COMMITTER_NAME: "omp-enhance", GIT_COMMITTER_EMAIL: "omp-enhance@local" });
     if (!ct.ok || !ct.stdout) throw new Error(`git commit-tree failed: ${ct.stderr}`);
-    runGit(gitRoot, ["update-ref", baseRef, ct.stdout]);
+    git(gitRoot, ["update-ref", baseRef, ct.stdout]);
     return ct.stdout;
   } finally { try { rmSync(tmpIndex, { force: true }); } catch {} }
-}
-const sha256Buf = (buf: Buffer): string => createHash("sha256").update(buf).digest("hex");
-function checkTouchedFilesDrift(gitRoot: string, flowId: string, baseRef: string, touchedFiles: readonly string[]): string[] {
-  const reasons: string[] = [];
-  for (const rel of touchedFiles) {
-    const absPath = path.join(gitRoot, rel), inBase = runGit(gitRoot, ["cat-file", "-e", `${baseRef}:${rel}`]).ok, onDisk = existsSync(absPath);
-    if (inBase) {
-      if (!onDisk) { reasons.push(`file "${rel}" removed locally`); continue; }
-      const baseBlob = runGitBuf(gitRoot, ["show", `${baseRef}:${rel}`]);
-      if (!baseBlob.ok || sha256Buf(baseBlob.stdout) !== sha256Buf(readFileSync(absPath))) reasons.push(`working tree modified "${rel}"`);
-    } else if (onDisk) reasons.push(`untracked file "${rel}" added locally`);
-  }
-  const curIdxTree = runGit(gitRoot, ["write-tree"]), baseIdxRef = runGit(gitRoot, ["rev-parse", "--verify", `${flowRefPrefix(flowId)}/base-index`]);
-  if (!curIdxTree.ok) reasons.push("staging index has unmerged entries");
-  else if (baseIdxRef.ok && baseIdxRef.stdout && touchedFiles.length > 0 && !runGit(gitRoot, ["diff-tree", "--quiet", baseIdxRef.stdout, curIdxTree.stdout, "--", ...touchedFiles]).ok) reasons.push("staging index modified");
-  return reasons;
 }
 function removeWorktreeSafe(gitRoot: string, wtPath: string): void {
   if (!existsSync(wtPath)) return;
@@ -196,42 +161,24 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
     listSandboxChanges({ sandboxCwd, baseRef }) {
       const { gitRoot, relSubdir } = resolveGitLayout(sandboxCwd);
       const changed = new Set<string>();
-      const addPath = (raw: string) => {
-        const clean = raw.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
-        if (!clean || isEnhanceInternalPath(clean)) return;
-        if (relSubdir) {
-          const prefix = `${relSubdir.replaceAll("\\", "/")}/`;
-          changed.add(clean.startsWith(prefix) ? clean.slice(prefix.length) : clean);
-        } else {
-          changed.add(clean);
-        }
+      const addPath = (name: string) => {
+        if (name && !isEnhanceInternalPath(name)) changed.add(path.relative(relSubdir || ".", name));
       };
-      const diffRes = spawnSync("git", ["diff", "--name-only", "-z", baseRef], { cwd: gitRoot, encoding: "utf8", timeout: 30_000 });
-      if (diffRes.status === 0 && diffRes.stdout) {
-        for (const p of diffRes.stdout.split("\0")) if (p) addPath(p);
-      }
-      const others = spawnSync("git", ["ls-files", "--others", "--exclude-standard", "-z"], { cwd: gitRoot, encoding: "utf8", timeout: 30_000 });
-      if (others.status === 0 && others.stdout) {
-        for (const p of others.stdout.split("\0")) if (p) addPath(p);
-      }
+      const diff = git(gitRoot, ["diff", "--no-renames", "--name-status", "-z", baseRef, "--"]).split("\0");
+      for (let i = 1; i < diff.length; i += 2) addPath(diff[i]!);
+      for (const name of git(gitRoot, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0")) addPath(name);
       return [...changed].sort();
-    },
-    async landFlowSandbox({ cwd, sandboxCwd, flowId, summary }) {
-      const refName = await this.commitNodeWorktree({ worktreePath: sandboxCwd, flowId, nodeId: "_flow", summary });
-      if (!refName) {
-        return { ok: true, noChanges: true, mergedRef: null, mergedCommitSha: null, summary: "No file modifications in Flow sandbox." };
-      }
-      const m = await this.mergeWorktrees({ cwd, flowId, nodeId: "_flow_land", sourceRefs: { _flow: refName }, landingMode: "apply" });
-      return m;
     },
     async prepareNodeWorktree({ cwd, flowId, nodeId, baseCommitSha }) {
       const { gitRoot, relSubdir } = resolveGitLayout(cwd);
       const lockKey = `${gitRoot}::${safeToken(flowId)}::${safeToken(nodeId)}`;
       return await withKeyLock(prepareLocks, lockKey, async () => {
-        const landed = !baseCommitSha ? runGit(gitRoot, ["rev-parse", "--verify", `${flowRefPrefix(flowId)}/landed`]) : null;
-        const baseRef = baseCommitSha ?? (landed?.ok && landed.stdout ? landed.stdout : undefined) ?? captureOrGetBaseRef(gitRoot, flowId);
+        // Read-only migration support for a pre-Wave-1 checkpoint that already landed a wave.
+        const legacy = runGit(gitRoot, ["rev-parse", "--verify", `${flowRefPrefix(flowId)}/landed`]);
+        const baseRef = baseCommitSha ?? (legacy.ok ? legacy.stdout : captureOrGetBaseRef(gitRoot, flowId));
         const root = worktreeRoot(gitRoot, flowId); mkdirSync(root, { recursive: true });
         const wtPath = path.join(root, safeToken(nodeId));
+        git(gitRoot, ["update-ref", `refs/omp-enhance-bases/${safeToken(flowId)}/${safeToken(nodeId)}`, baseRef]);
         if (existsSync(wtPath)) {
           const curHead = runGit(wtPath, ["rev-parse", "--verify", "HEAD"]);
           if (curHead.ok && curHead.stdout === baseRef) {
@@ -249,44 +196,49 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
         return { worktreePath: scopedPath, baseRef };
       });
     },
-    async commitNodeWorktree({ worktreePath, flowId, nodeId, summary }) {
-      const { gitRoot } = resolveGitLayout(worktreePath), staged = stageAllExcludingEnhance(gitRoot);
+    async prepareCandidateCommit({ worktreePath, flowId, nodeId, summary }) {
+      const { gitRoot } = resolveGitLayout(worktreePath);
+      const staged = stageAllExcludingEnhance(gitRoot);
       if (!staged.ok) throw new Error(`git stage failed in worktree "${nodeId}": ${staged.stderr}`);
-      if (runGit(gitRoot, ["diff", "--cached", "--quiet"]).ok) return null;
-      const commit = runGit(gitRoot, ["-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local", "commit", "-m", `[${nodeId}] ${summary.slice(0, 120)}`]);
-      if (!commit.ok) throw new Error(`git commit failed in worktree "${nodeId}": ${commit.stderr}`);
-      const sha = runGit(gitRoot, ["rev-parse", "HEAD"]);
-      if (!sha.ok || !sha.stdout) throw new Error(`git rev-parse HEAD failed in worktree "${nodeId}"`);
-      const refName = `${flowRefPrefix(flowId)}/${safeToken(nodeId)}`;
-      runGit(gitRoot, ["update-ref", refName, sha.stdout]);
-      return refName;
+      const diff = runGit(gitRoot, ["diff", "--no-renames", "--cached", "--quiet"]);
+      if (diff.status === 1 && !diff.stderr) {
+        git(gitRoot, [
+          "-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local",
+          "commit", "--no-verify", "--no-gpg-sign", "-m", `[${nodeId}] ${summary.slice(0, 120)}`,
+        ]);
+      } else if (!diff.ok) throw new Error(diff.stderr || "Could not inspect staged candidate");
+      const candidateCommitSha = git(gitRoot, ["rev-parse", "--verify", "HEAD"]).trim();
+      const commitRef = `${flowRefPrefix(flowId)}/${safeToken(nodeId)}`;
+      git(gitRoot, ["update-ref", commitRef, candidateCommitSha]);
+      return { candidateCommitSha, commitRef };
     },
-    async commitAndUpdatePreviewRef({ cwd, worktreePath, flowId, nodeId, targetRef, expectedParentSha, summary }) {
-      const { gitRoot: mainRoot } = resolveGitLayout(cwd), { gitRoot: wtRoot } = resolveGitLayout(worktreePath);
-      const staged = stageAllExcludingEnhance(wtRoot);
-      if (!staged.ok) throw new Error(`git stage failed in preview worktree "${nodeId}": ${staged.stderr}`);
-      if (runGit(wtRoot, ["diff", "--cached", "--quiet"]).ok) return null;
-      const commit = runGit(wtRoot, ["-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local", "commit", "-m", `[${nodeId}] ${summary.slice(0, 120)}`]);
-      if (!commit.ok) throw new Error(`git commit failed in preview worktree "${nodeId}": ${commit.stderr}`);
-      const sha = runGit(wtRoot, ["rev-parse", "HEAD"]);
-      if (!sha.ok || !sha.stdout) throw new Error(`git rev-parse HEAD failed in preview worktree "${nodeId}"`);
-      const preferred = targetRef.startsWith("omp-enhance") ? targetRef : undefined;
-      if (preferred && expectedParentSha) {
-        const curTip = runGit(mainRoot, ["rev-parse", "--verify", `refs/heads/${preferred}`]);
-        if (curTip.ok && curTip.stdout && curTip.stdout !== expectedParentSha) throw new Error(`Concurrent update detected on preview branch "${preferred}" (expected ${expectedParentSha.slice(0, 12)}, found ${curTip.stdout.slice(0, 12)}); refusing to overwrite.`);
+    async commitNodeWorktree(input) {
+      const { gitRoot } = resolveGitLayout(input.worktreePath);
+      const baseName = `refs/omp-enhance-bases/${safeToken(input.flowId)}/${path.basename(gitRoot)}`;
+      const base = input.baseRef ?? git(gitRoot, ["rev-parse", "--verify", baseName]).trim();
+      const candidate = await this.prepareCandidateCommit(input);
+      return candidate.candidateCommitSha === base ? null : candidate.commitRef;
+    },
+    inspectCommitDiff,
+    publishPreview({ cwd, flowId, commitSha }) {
+      return publishPreview(resolveGitLayout(cwd).gitRoot, flowId, commitSha);
+    },
+    applyVerifiedCommitToMain({ cwd, flowId, landingBaseRef, commitSha, checkUnchanged }) {
+      try {
+        const { gitRoot } = resolveGitLayout(cwd);
+        return applyCheckedPatch({
+          cwd, baseRef: landingBaseRef, commitSha, checkUnchanged, baseIndexRef: `${flowRefPrefix(flowId)}/base-index`,
+          onApplied: () => recordFlowUndoSnapshot(gitRoot, flowId, landingBaseRef, commitSha),
+        });
+      } catch (error) {
+        return { ok: false, mainWorkspaceModified: false, error: String(error) };
       }
-      const br = createOrUpdatePreviewBranch(mainRoot, flowId, sha.stdout, preferred);
-      if (!br.ok) throw new Error(br.error);
-      return { commitRef: br.branch, commitSha: sha.stdout };
     },
-    async mergeWorktrees({ cwd, flowId, nodeId, sourceRefs, landingMode, baseCommitSha }) {
+    async prepareMergeCandidate({ cwd, flowId, nodeId, sourceRefs, baseCommitSha }) {
       const entries = Object.entries(sourceRefs).filter(([, ref]) => Boolean(ref));
-      if (entries.length === 0 && !baseCommitSha) return { ok: true, mergedRef: null, mergedCommitSha: null, summary: "No changes to merge across parallel worktrees." };
       const { gitRoot } = resolveGitLayout(cwd);
       return await withRepoMergeLock(gitRoot, async () => {
-        const workspaceBaseRef = captureOrGetBaseRef(gitRoot, flowId), mergeCheckoutRef = baseCommitSha ?? workspaceBaseRef;
-        const landedRefName = `${flowRefPrefix(flowId)}/landed`, landedExisting = runGit(gitRoot, ["rev-parse", "--verify", landedRefName]);
-        const landedSha = landedExisting.ok && landedExisting.stdout ? landedExisting.stdout : null, landingBaseRef = landedSha ?? workspaceBaseRef;
+        const baseRef = captureOrGetBaseRef(gitRoot, flowId), mergeCheckoutRef = baseCommitSha ?? baseRef;
         const root = worktreeRoot(gitRoot, flowId); mkdirSync(root, { recursive: true });
         const mergeWt = path.join(root, `_merge-${safeToken(nodeId)}`);
         if (existsSync(mergeWt)) removeWorktreeSafe(gitRoot, mergeWt);
@@ -295,48 +247,17 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
         if (!addWt.ok) return { ok: false, summary: `Failed to create merge worktree: ${addWt.stderr}` };
         try {
           for (const [srcNode, ref] of entries) {
-            const m = runGit(mergeWt, ["-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local", "merge", "--no-ff", "--no-edit", ref]);
+            const m = runGit(mergeWt, ["-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local", "merge", "--no-verify", "--no-gpg-sign", "--no-ff", "--no-edit", ref]);
             if (!m.ok) {
-              const conf = runGit(mergeWt, ["diff", "--name-only", "--diff-filter=U"]), conflicts = conf.stdout ? conf.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : [];
+              const conf = runGit(mergeWt, ["diff", "--no-renames", "--name-only", "--diff-filter=U"]), conflicts = conf.stdout ? conf.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : [];
               runGit(mergeWt, ["merge", "--abort"]);
               return { ok: false, conflicts, summary: `Merge conflict while integrating "${srcNode}" (${conflicts.join(", ") || m.stderr || "conflict"}).` };
             }
           }
-          if (landingMode === "apply" && landedSha && !runGit(mergeWt, ["merge-base", "--is-ancestor", landedSha, "HEAD"]).ok) {
-            const m = runGit(mergeWt, ["-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local", "merge", "--no-ff", "--no-edit", landedSha]);
-            if (!m.ok) {
-              const conf = runGit(mergeWt, ["diff", "--name-only", "--diff-filter=U"]), conflicts = conf.stdout ? conf.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : [];
-              runGit(mergeWt, ["merge", "--abort"]);
-              return { ok: false, conflicts, summary: `Merge conflict while integrating already-landed Flow changes (${conflicts.join(", ") || m.stderr || "conflict"}).` };
-            }
-          }
-          const mergedSha = runGit(mergeWt, ["rev-parse", "HEAD"]).stdout, stat = runGit(gitRoot, ["diff", "--stat", landingBaseRef, mergedSha]).stdout;
-          if (landingMode === "branch_preview") {
-            const br = createOrUpdatePreviewBranch(gitRoot, flowId, mergedSha);
-            if (!br.ok) return { ok: false, mergedCommitSha: mergedSha, summary: br.error };
-            return { ok: true, mergedRef: br.branch, mergedCommitSha: mergedSha, summary: entries.length > 0 ? `Merged ${entries.length} branch(es) into preview branch "${br.branch}" (${mergedSha.slice(0, 12)}).${stat ? `\n${stat}` : ""}` : `Preserved verified candidate on preview branch "${br.branch}" (${mergedSha.slice(0, 12)}).` };
-          }
-          const touchedRes = runGit(gitRoot, ["diff", "--name-only", landingBaseRef, mergedSha]);
-          const touchedFiles = touchedRes.ok && touchedRes.stdout ? touchedRes.stdout.split("\n").map((s) => s.trim()).filter(Boolean) : [];
-          const patchRes = runGitBuf(gitRoot, ["diff", "--binary", landingBaseRef, mergedSha]);
-          if (!patchRes.ok) return { ok: false, summary: `Failed to compute merged diff: ${patchRes.stderr}` };
-          const patchBuf = patchRes.stdout;
-          if (patchBuf.length > 0) {
-            const driftReasons = checkTouchedFilesDrift(gitRoot, flowId, landingBaseRef, touchedFiles);
-            const dryRun = driftReasons.length === 0 ? spawnSync("git", ["apply", "--check", "--whitespace=nowarn"], { cwd: gitRoot, input: patchBuf }) : { status: 1, stderr: "" };
-            if (driftReasons.length > 0 || dryRun.status !== 0) {
-              const br = createOrUpdatePreviewBranch(gitRoot, flowId, mergedSha), detail = driftReasons.length > 0 ? driftReasons.join("; ") : String(dryRun.stderr ?? "").trim();
-              return { ok: false, ...(br.ok ? { mergedRef: br.branch } : {}), mergedCommitSha: mergedSha, conflicts: ["working-tree-drift"], summary: br.ok ? `Merged ref "${br.branch}" (${mergedSha.slice(0, 12)}) created, but main workspace/index drifted (${detail}); left your working tree and staging index untouched.` : `Main workspace/index drifted (${detail}) and preview branch failed (${br.error}); left your files untouched.` };
-            }
-            const apply = spawnSync("git", ["apply", "--whitespace=nowarn"], { cwd: gitRoot, input: patchBuf });
-            if (apply.status !== 0) {
-              const br = createOrUpdatePreviewBranch(gitRoot, flowId, mergedSha);
-              return { ok: false, ...(br.ok ? { mergedRef: br.branch } : {}), mergedCommitSha: mergedSha, conflicts: ["working-tree-drift"], summary: `Applying merged patch to main workspace failed: ${String(apply.stderr ?? "").trim()}${br.ok ? ` (preview branch "${br.branch}" preserved)` : ""}` };
-            }
-          }
-          runGit(gitRoot, ["update-ref", landedRefName, mergedSha]);
-          if (patchBuf.length > 0) recordFlowUndoSnapshot(gitRoot, flowId, landingBaseRef, mergedSha);
-          return { ok: true, mergedRef: null, mergedCommitSha: mergedSha, summary: entries.length > 0 ? `Merged and applied ${entries.length} parallel worktree(s) cleanly to main workspace.${stat ? ` (${stat.split("\n").at(-1)?.trim() ?? ""})` : ""}` : `Applied verified candidate (${mergedSha.slice(0, 12)}) cleanly to main workspace.${stat ? ` (${stat.split("\n").at(-1)?.trim() ?? ""})` : ""}` };
+          const candidateCommitSha = git(mergeWt, ["rev-parse", "--verify", "HEAD"]).trim();
+          const commitRef = `${flowRefPrefix(flowId)}/candidates/${safeToken(nodeId)}`;
+          git(gitRoot, ["update-ref", commitRef, candidateCommitSha]);
+          return { ok: true, baseRef, commitRef, candidateCommitSha, summary: `Prepared candidate ${candidateCommitSha} (not landed).` };
         } finally { removeWorktreeSafe(gitRoot, mergeWt); }
       });
     },
@@ -364,7 +285,7 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       }
       try { rmSync(root, { recursive: true, force: true }); } catch {}
       runGit(gitRoot, ["worktree", "prune"]);
-      const refs = runGit(gitRoot, ["for-each-ref", "--format=%(refname)", flowRefPrefix(flowId)]);
+      const refs = runGit(gitRoot, ["for-each-ref", "--format=%(refname)", flowRefPrefix(flowId), `refs/omp-enhance-bases/${safeToken(flowId)}`]);
       if (refs.ok && refs.stdout) for (const r of refs.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) runGit(gitRoot, ["update-ref", "-d", r]);
     },
   };

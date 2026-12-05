@@ -220,7 +220,6 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
             ? `Active Flow (READ-ONLY — do NOT pause, cancel, steer, revise, or re-dispatch): ${snap.flowId} [${snap.status}${snap.remoteOwnerPid ? ` · remote pid=${snap.remoteOwnerPid}` : ""}] · ${snap.goal}`
             : "Read-only side query — do NOT edit files, run mutating commands, or start/modify any Flow.";
           const prompt = ["[BTW · Non-Disruptive Side Query (tool-enforced read-only followUp)]", activeNote, `Question: ${rest}`, "Answer concisely and directly, then let any background work continue untouched."].join("\n");
-          hub.inputSync.markBtwTurn(ws.getSessionId(ctx));
           sendInteractiveTurnMessage(pi, ws, ctx, "omp-enhance-btw", prompt);
           return;
         }

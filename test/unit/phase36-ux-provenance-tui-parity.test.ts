@@ -281,7 +281,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     expect(loaded.settings.flowRoutingMode).toBe("manual");
     expect(loaded.sources.flowRoutingMode).toEqual({ layer: "project", filePath: projOverridePath });
 
-    // 2) enhance_flow(start) & /coord status & /coord activation expose project manual override accurately
+    // 2) enhance_flow_start & /coord status & /coord activation expose project manual override accurately
     const { pi, ctx, commands, tools, sentMessages } = createMockPi(cwd);
     ctx.isProjectTrusted = () => true;
     ompEnhance(pi, { globalRolesDir: globalDir, builtinRolesDir: BUILTIN_ROLES_DIR, pluginLockPath: lockPath });
@@ -433,6 +433,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     expect(f2.recoverySummary.hasOwner).toBe(false);
 
     // Ambiguous resume surfaces recoverySummary on both candidates!
+    ctx.sessionManager.getBranch = () => [{ role: "user", content: "Resume the interrupted flow." }];
     const ambRes = JSON.parse((await tools.get("enhance_flow_control")!.execute("r1", { action: "resume" }, null, null, ctx)).content[0].text);
     expect(ambRes.ambiguous).toBe(true);
     expect(ambRes.candidates.find((c: any) => c.flowId === "flow-int-1").recoverySummary.existingArtifacts).toContain("out/sample.png");
@@ -561,6 +562,10 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     await commands.get("coord")!.handler("btw 现在有几个文件？", ctx);
     expect(sentMessages.at(-1)!.msg.customType).toBe("omp-enhance-btw");
     const toolCallHook = handlers.get("tool_call")![0]!;
+    // Queuing a follow-up must leave the in-flight turn alone, even across its agent_end.
+    expect(toolCallHook({ toolName: "write", input: { path: "a.txt" } }, ctx)).toBeUndefined();
+    handlers.get("agent_end")![0]!({ messages: [] }, ctx);
+    handlers.get("message_end")![0]!({ message: { role: "custom", ...sentMessages.at(-1)!.msg } }, ctx);
     expect(toolCallHook({ toolName: "write", input: { path: "a.txt" } }, ctx)).toMatchObject({ block: true });
     expect(toolCallHook({ toolName: "bash", input: { command: "rm -rf ." } }, ctx)).toMatchObject({ block: true });
     expect(toolCallHook({ toolName: "enhance_flow_control", input: { action: "cancel" } }, ctx)).toMatchObject({ block: true });

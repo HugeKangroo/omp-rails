@@ -117,6 +117,7 @@ describe("Phase 14: Review 2026-11-27 Regression Suite (All 13 Items + Node Tool
     const flowB = allFlows.find((f) => f.flowId !== flowA)!.flowId as string;
 
     // Omitting flowId MUST return ambiguous candidates; neither A nor B advances!
+    await h.emit("message_end", { message: { role: "user", content: "发票按月汇总" } }, ctx);
     const ambig = await h.tools.get("enhance_flow_control")!.execute("r-ambig", {
       action: "resume", nodeId: "decide", message: "发票按月汇总", wait: true,
     }, null, null, ctx);
@@ -129,6 +130,7 @@ describe("Phase 14: Review 2026-11-27 Regression Suite (All 13 Items + Node Tool
     expect(JSON.parse((await h.tools.get("enhance_flow_status")!.execute("qb1", { flowId: flowB }, null, null, ctx)).content[0].text).status).toBe("waiting_input");
 
     // Explicit flowId=A advances ONLY A; B stays waiting_input!
+    await h.emit("message_end", { message: { role: "user", content: "发票按月汇总" } }, ctx);
     const okA = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("ra", {
       action: "resume", flowId: flowA, nodeId: "decide", message: "发票按月汇总", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -508,6 +510,7 @@ workflow:
     const ctx = { cwd, hasUI: false };
 
     // Answering "PDF 格式" MUST stop at budget gate with 0 worker calls!
+    await h.emit("message_end", { message: { role: "user", content: "PDF 格式" } }, ctx);
     const afterFormat = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId, nodeId: "legacy-wf", message: "PDF 格式", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -516,6 +519,7 @@ workflow:
     expect(workerCalls).toBe(0);
 
     // Answering budget gate runs worker once and completes!
+    await h.emit("message_end", { message: { role: "user", content: "预算 200" } }, ctx);
     const afterBudget = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r2", {
       action: "resume", flowId, nodeId: "legacy-wf__budget", message: "预算 200", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -603,6 +607,7 @@ workflow:
     expect(st1.reason).toContain("补丁第一关？");
     expect(ranNodes).toEqual(["step1"]);
 
+    await h.emit("message_end", { message: { role: "user", content: "通过第一关" } }, ctx);
     const r1 = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId, nodeId: "pw__g1", message: "通过第一关", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -610,6 +615,7 @@ workflow:
     expect(r1.reason).toContain("补丁第二关？");
     expect(ranNodes).toEqual(["step1"]);
 
+    await h.emit("message_end", { message: { role: "user", content: "通过第二关" } }, ctx);
     const r2 = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r2", {
       action: "resume", flowId, nodeId: "pw__g2", message: "通过第二关", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -656,6 +662,7 @@ workflow:
     const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st", {}, null, null, ctx)).content[0].text).flowId as string;
 
     // Targeted resume on pending downstream `impl` MUST fail without calling `impl`!
+    await h.emit("message_end", { message: { role: "user", content: "resume" } }, ctx);
     const badResume = await h.tools.get("enhance_flow_control")!.execute("r-bad", {
       action: "resume", flowId, nodeId: "impl", wait: true,
     }, null, null, ctx);
@@ -665,6 +672,7 @@ workflow:
     expect(called).toEqual(["check"]);
 
     // Normal resume retries `check` and stops cleanly at `approve`!
+    await h.emit("message_end", { message: { role: "user", content: "resume" } }, ctx);
     const okRetry = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r-ok", {
       action: "resume", flowId, wait: true,
     }, null, null, ctx)).content[0].text);
@@ -823,7 +831,7 @@ workflow:
           if (ctx.nodeId === "w1") writeText(path.join(ctx.cwd, "base.txt"), "BASE_FROM_W1\n");
           if (ctx.nodeId === "w_docs") writeText(path.join(ctx.cwd, "docs.txt"), "DOCS_OK\n");
           if (ctx.nodeId === "w_tests") writeText(path.join(ctx.cwd, "tests.txt"), "TESTS_OK\n");
-          const ho = createAndVerifyHandoff({ store: ctx.store, role: ctx.role, cwd: ctx.cwd, mandate: ctx.mandate, verdict: "ready", summary: `${ctx.nodeId} ok` });
+          const ho = createAndVerifyHandoff({ store: ctx.store, role: ctx.role, cwd: ctx.cwd, mandate: ctx.mandate, verdict: "ready", summary: `${ctx.nodeId} ok`, artifactPaths: [ctx.nodeId === "w1" ? "base.txt" : ctx.nodeId === "w_docs" ? "docs.txt" : "tests.txt"] });
           return { envelope: ho, observedCalls: [], assistantText: "ok", usage: null };
         },
       };
@@ -904,6 +912,7 @@ exit:
     expect(seenByGoal["New Flow"]).toEqual({ method: ["METHOD_V2"], tools: ["read", "write"] });
 
     // 4. Resume Old Flow -> STILL uses frozen V1 method + narrowed tools!
+    await h.emit("message_end", { message: { role: "user", content: "Use formal tone" } }, ctx);
     const oldDone = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId: oldFlowId, message: "Use formal tone", wait: true,
     }, null, null, ctx)).content[0].text);

@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import path from "node:path";
-import { listGitDirtyPathsSync, normalizeRelPath, snapshotSinglePathSync, snapshotWorkspace } from "../core/fs.ts";
+import { computeWorkspaceFingerprint, verifyArtifactDigest } from "../core/fs.ts";
 import type { FlowEvent, FlowMachineState, FlowNodeRuntime, FlowNodeSpec } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
@@ -11,47 +10,11 @@ import { buildStaleMandateNodeEvent, formatPendingHoldReason, waitForPendingInpu
 import type { WorktreeManagerLike } from "./executor-gate.ts";
 import type { FlowObserver, RoleSessionRunner, RoleSupervisorConfig } from "./orchestrator.ts";
 
-const BUDGET_CANCEL_RE = new RegExp(
-  "^(?:(?:算了|不|不用了?|别)[，,、\\s]*)?"
-  + "(?:取消|停止|停掉|中止|终止|算了|不要继续了?|别继续了?|放弃"
-  + "|cancel|abort|stop|no(?:\\s*,?\\s*(?:stop|cancel|thanks|thank\\s+you))?)[。!！.\\s]*$",
-  "i",
-);
-const BUDGET_REVISE_RE = new RegExp(
-  "(?:改成|换成|改为|换为|改用|换用|加上|补充|增加|删除|修改|重写|重做|调整|注意|要求|确保|但是|不过|除了"
-  + "|instead|change|modify|add\\s+|remove|rewrite|redo|also\\s+|but\\s+|however|except|make\\s+sure"
-  + "|with\\s+(?:the\\s+)?following)",
-  "i",
-);
-const BUDGET_APPROVE_CORE_RE = /^(?:(?:好(?:的)?|行|可以|嗯|没问题|ok(?:ay)?|yes|yeah|yep|sure|alright|got\s+it|sounds\s+good|fine|please|请)[，,、\s]*)*(?:继续(?:执行|盲评|评审|审核|审查|跑|吧)?|同意(?:继续(?:执行|盲评|评审|审核|审查)?)?|批准(?:继续(?:执行|盲评|评审|审核)?)?|放行|确认(?:继续)?|往下(?:走|跑|继续)|开始(?:盲评|评审|审核)|continue(?:\s+(?:with\s+)?(?:the\s+)?(?:blind\s+)?(?:critique|review|flow|task))?|proceed(?:\s+(?:with\s+)?(?:the\s+)?(?:blind\s+)?(?:critique|review|flow|task))?|approve(?:d)?(?:\s+(?:continuing|proceeding|the\s+budget))?|go\s+ahead(?:\s+and\s+(?:continue|proceed|review|critique))?|resume(?:\s+(?:the\s+)?(?:flow|task|critique|review))?|ok(?:ay)?|yes|y|好(?:的)?|行|可以|确认)(?:[，,、\s]*(?:吧|呀|啊|谢谢|感谢|thanks|thank\s+you|please))*[。!！.\s]*$/i;
+import { beginApprovedSegment, budgetDecision, costBudgetPause, migrateBudgetPause } from "./budget-pause.ts";
+import type { StageUsage } from "./usage-ledger.ts";
+export { classifyBudgetPauseReply } from "./budget-pause.ts";
 
-export function classifyBudgetPauseReply(replyText: string): "approve" | "cancel" | "revise" | "unclear" {
-  const clean = replyText.trim();
-  if (!clean) return "unclear";
-  if (BUDGET_CANCEL_RE.test(clean)) return "cancel";
-  if (/[？?]\s*$/.test(clean)) return "unclear";
-  if (BUDGET_REVISE_RE.test(clean)) return "revise";
-  if (BUDGET_APPROVE_CORE_RE.test(clean)) return "approve";
-  return "unclear";
-}
-
-export function computeWorkspaceFingerprint(cwd: string): string {
-  const snap = snapshotWorkspace(cwd);
-  const gitDirty = listGitDirtyPathsSync(cwd);
-  if (gitDirty) {
-    for (const raw of gitDirty) {
-      const rel = normalizeRelPath(raw);
-      if (!rel || rel === ".omp-enhance" || rel.startsWith(".omp-enhance/") || rel.includes("/.omp-enhance/") || snap.has(rel)) continue;
-      const ent = snapshotSinglePathSync(path.resolve(cwd, rel));
-      if (ent) snap.set(rel, ent);
-    }
-  }
-  const h = createHash("sha256");
-  for (const [rel, entry] of [...snap.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    h.update(`${rel}\0${entry.sha256}\n`);
-  }
-  return h.digest("hex");
-}
+export { computeWorkspaceFingerprint };
 
 export function verifyDeliveredArtifactsMatchDisk(
   cwd: string,
@@ -60,23 +23,14 @@ export function verifyDeliveredArtifactsMatchDisk(
   for (const art of env.artifacts) {
     if (art.role === "inspected") continue;
     const abs = path.resolve(cwd, art.path);
-    if (!existsSync(abs)) {
-      return { ok: false, reason: `Delivered artifact "${art.path}" is missing on disk.` };
-    }
-    try {
-      const actual = createHash("sha256").update(readFileSync(abs)).digest("hex");
-      if (actual !== art.sha256) {
-        return {
-          ok: false,
-          reason: `Delivered artifact "${art.path}" drifted (${art.sha256.slice(0, 8)} -> ${actual.slice(0, 8)}).`,
-        };
-      }
-    } catch {
-      return { ok: false, reason: `Delivered artifact "${art.path}" could not be read on disk.` };
+    const check = verifyArtifactDigest(abs, art);
+    if (!check.ok) {
+      const detail = check.reason === "missing" ? "is missing on disk" : `drifted or could not be verified (${check.reason})`;
+      return { ok: false, reason: `Delivered artifact "${art.path}" ${detail}.` };
     }
   }
   for (const delPath of env.deletedFiles ?? []) {
-    if (existsSync(path.resolve(cwd, delPath))) {
+    if (lstatSync(path.resolve(cwd, delPath), { throwIfNoEntry: false })) {
       return { ok: false, reason: `Deleted file "${delPath}" reappeared on disk.` };
     }
   }
@@ -100,12 +54,37 @@ export function prepareHeldFlowResume(input: {
   liveMandate: Mandate;
   defaultExecCwd: string;
   resumeReplyText?: string;
+  resumeTargetNodeId?: string;
   nowIso: string;
 }): { resumeHeldNodeId?: string; stayHeldReason?: string; stayWaitingReason?: string; cancelReason?: string } {
   const { state, store, flowId, liveMandate, defaultExecCwd } = input;
   const openP = !store.isClosed() ? store.listOpenPendingFlowInputs(flowId) : [];
 
+  migrateBudgetPause(state);
+  const pause = state.pendingBudgetPause;
+  if (pause) {
+    const wait = { stayWaitingReason: state.reason ?? "Awaiting an explicit budget decision." };
+    const decision = budgetDecision(state, input.resumeReplyText, input.resumeTargetNodeId);
+    if (decision === "cancel") return { cancelReason: "Cancelled by user at budget pause." };
+    if (decision === "unclear" || openP.length) return wait;
+    if (pause.kind !== "critique" || decision === "revise") return {};
+    const rt = pause.nodeId ? state.nodes[pause.nodeId] : undefined;
+    if (!rt?.lastHandoff || rt.lastHandoff.mandateRev !== liveMandate.rev
+      || !isHeldWorkspaceIntact(rt.worktreePath ?? defaultExecCwd, rt.lastHandoff, rt)) {
+      return { stayWaitingReason: "The paused draft or mandate changed. Please explicitly revise or cancel before any new work." };
+    }
+    beginApprovedSegment(state, input.nowIso);
+    state.reason = undefined;
+    rt.questionsForUser = [];
+    return { resumeHeldNodeId: pause.nodeId };
+  }
+
   if (state.pendingInputHeld) {
+    // A late hold already has an immutable, fully assembled candidate. Resume final
+    // verification directly when adjudicated, without re-running an arbitrary delivery role.
+    if (state.pendingLanding && openP.length && state.nodeOrder.every((id) => state.nodes[id]?.status !== "ready")) {
+      return { stayHeldReason: formatPendingHoldReason(openP) };
+    }
     const heldId = state.nodeOrder.find((id) => state.nodes[id]?.status === "ready" && state.nodes[id]?.lastHandoff);
     const heldNode = heldId ? state.nodes[heldId] : undefined;
     if (openP.length > 0 && heldNode?.lastHandoff && heldNode.lastHandoff.mandateRev >= liveMandate.rev) {
@@ -133,34 +112,6 @@ export function prepareHeldFlowResume(input: {
     return {};
   }
 
-  if (state.status === "waiting_input" && openP.length === 0) {
-    const budgetNodeId = state.nodeOrder.find(
-      (id) => state.nodes[id]?.status === "waiting_input" && state.nodes[id]?.pendingCritiqueBudgetPause && state.nodes[id]?.lastHandoff,
-    );
-    const bRt = budgetNodeId ? state.nodes[budgetNodeId] : undefined;
-    if (budgetNodeId && bRt?.lastHandoff && input.resumeReplyText) {
-      const replyCls = classifyBudgetPauseReply(input.resumeReplyText);
-      if (replyCls === "cancel") {
-        return { cancelReason: `Cancelled by user at budget pause (${input.resumeReplyText.trim()}).` };
-      }
-      if (replyCls === "unclear") {
-        return {
-          stayWaitingReason: state.reason ?? "Budget pause awaiting explicit approval to continue blind critique, revision instructions, or cancel.",
-        };
-      }
-      if (replyCls === "approve") {
-        bRt.pendingCritiqueBudgetPause = false;
-        const bCwd = bRt.worktreePath ?? defaultExecCwd;
-        if (bRt.lastHandoff.mandateRev >= liveMandate.rev && isHeldWorkspaceIntact(bCwd, bRt.lastHandoff, bRt)) {
-          state.budgetBaselineCostUsd = state.totalUsage?.costUsd ?? 0;
-          state.segmentStartedAt = input.nowIso;
-          state.reason = undefined;
-          bRt.questionsForUser = [];
-          return { resumeHeldNodeId: budgetNodeId };
-        }
-      }
-    }
-  }
   return {};
 }
 
@@ -177,7 +128,7 @@ export function applyLatePendingInputHold(input: {
   const lateOpen = input.store.listOpenPendingFlowInputs(input.flowId);
   if (lateOpen.length === 0) return null;
   const dRt = input.deliveryNodeId ? input.state.nodes[input.deliveryNodeId] : undefined;
-  if (dRt) {
+  if (dRt && !input.state.pendingLanding) {
     const fp = computeWorkspaceFingerprint(dRt.worktreePath ?? input.defaultExecCwd);
     dRt.status = "ready";
     dRt.handoffWorkspaceFingerprint = fp;
@@ -193,47 +144,6 @@ export function applyLatePendingInputHold(input: {
     reason: formatPendingHoldReason(lateOpen),
     endedAt: input.nowIso,
   };
-}
-
-export async function finalizeSandboxLanding(input: {
-  cwd: string;
-  flowId: string;
-  sandboxCwd: string;
-  summary: string;
-  state: FlowMachineState;
-  worktreeManager: WorktreeManagerLike;
-  preserveSandbox?: boolean;
-  onStateChange?: (state: FlowMachineState) => void;
-}): Promise<FlowMachineState> {
-  let state = input.state;
-  if (state.status === "completed" && input.worktreeManager.landFlowSandbox) {
-    const landRes = await input.worktreeManager.landFlowSandbox({
-      cwd: input.cwd,
-      sandboxCwd: input.sandboxCwd,
-      flowId: input.flowId,
-      summary: input.summary,
-    });
-    if (landRes.ok) {
-      if (landRes.mergedCommitSha) {
-        state = { ...state, mergedCommitSha: landRes.mergedCommitSha };
-        input.onStateChange?.(state);
-      }
-    } else {
-      state = {
-        ...state,
-        status: "waiting_input",
-        mergedRef: landRes.mergedRef ?? state.mergedRef,
-        ...(landRes.mergedCommitSha ? { mergedCommitSha: landRes.mergedCommitSha } : {}),
-        reason: landRes.summary,
-        endedAt: null,
-      };
-      input.onStateChange?.(state);
-    }
-  }
-  if (!input.preserveSandbox && state.status !== "waiting_input" && state.status !== "interrupted") {
-    await input.worktreeManager.cleanupFlowWorktrees(input.cwd, input.flowId);
-  }
-  return state;
 }
 
 function attachUsageToStaleEvent(
@@ -263,11 +173,11 @@ export async function settleReadyRoleHandoff(input: {
   envelope: HandoffEnvelope;
   sessionWarm?: boolean;
   worktreePath?: string;
-  previewUpdated?: { commitRef: string; commitSha: string } | null;
   skipBlindCritiqueIfAlreadyPassed?: boolean;
   roles: ReadonlyMap<string, RoleSpec>;
   roleOf: (roleId: string) => RoleSpec | undefined;
   runner: RoleSessionRunner;
+  onStageUsage?: (charge: StageUsage) => void;
   observer?: FlowObserver;
   supervisor?: RoleSupervisorConfig;
   worktreeManager?: WorktreeManagerLike;
@@ -344,22 +254,12 @@ export async function settleReadyRoleHandoff(input: {
       mode, cwd: input.cwd, state: input.state, nodeSpec: input.nodeSpec, authorRole: input.authorRole,
       envelope: env, attempt: input.attempt, repairRound: input.repairRound, roleOf: input.roleOf,
     });
-    const maxCost = input.state.spec.policies.maxCostUsd;
-    if (previewTrigger.shouldCritique && maxCost && maxCost > 0) {
-      const seenKeys = input.state.countedUsageKeys ?? [];
-      const authorUncounted = env.observedUsage && !seenKeys.includes(`env:${env.id}`) ? env.observedUsage.costUsd : 0;
-      const projectedTotal = (input.state.totalUsage?.costUsd ?? 0) + authorUncounted;
-      const projectedSegment = projectedTotal - (input.state.budgetBaselineCostUsd ?? 0);
-      if (projectedSegment >= maxCost) {
-        input.pushEvent({
-          type: "FLOW_BUDGET_PAUSE",
-          nodeId: input.nodeSpec.id,
-          stageId: input.stageId,
-          handoff: env,
-          handoffWorkspaceFingerprint: preCritiqueFp,
-          pendingCritiqueBudgetPause: true,
-          reason: `Flow reached cost budget ($${projectedTotal.toFixed(4)} / segment limit $${maxCost.toFixed(4)}) before independent blind critique. Reply to approve continuing or cancel.`,
-        });
+    if (previewTrigger.shouldCritique) {
+      const pause = costBudgetPause(input.state, {
+        nodeId: input.nodeSpec.id, stageId: input.stageId, handoff: env, handoffWorkspaceFingerprint: preCritiqueFp,
+      });
+      if (pause) {
+        input.pushEvent(pause);
         return;
       }
     }
@@ -371,7 +271,7 @@ export async function settleReadyRoleHandoff(input: {
         cwd: input.cwd, projectCwd: input.projectCwd, store: input.store, state: input.state,
         nodeSpec: input.nodeSpec, stageId: input.stageId, attempt: input.attempt, repairRound: input.repairRound,
         authorRole: input.authorRole, mandate: input.mandate, envelope: env, roles: input.roles, roleOf: input.roleOf,
-        runner: input.runner, observer: input.observer, supervisor: input.supervisor, signal: input.nodeSignal,
+        runner: input.runner, onStageUsage: input.onStageUsage, observer: input.observer, supervisor: input.supervisor, signal: input.nodeSignal,
         enabledPacks: input.enabledPacks,
         ...(rt?.critiqueClarifications?.length ? { critiqueClarifications: rt.critiqueClarifications } : {}),
       });
@@ -503,12 +403,19 @@ export async function settleReadyRoleHandoff(input: {
     return;
   }
 
-  let commitRef: string | null = input.previewUpdated?.commitRef ?? null;
-  const commitSha: string | null = input.previewUpdated?.commitSha ?? null;
-  if (input.worktreePath && input.worktreeManager) {
-    commitRef = await input.worktreeManager.commitNodeWorktree({
+  let commitRef: string | null = null;
+  let commitSha: string | null = null;
+  if (input.worktreePath && input.worktreeManager && !isRoleReadOnly(input.authorRole)) {
+    const candidate = {
       worktreePath: input.worktreePath, flowId: input.flowId, nodeId: input.nodeSpec.id, summary: env.summary,
-    });
+    };
+    if (input.state.pendingLanding && input.state.nodes[input.nodeSpec.id]?.effectiveWorkspace === "inherit") {
+      const prepared = await input.worktreeManager.prepareCandidateCommit(candidate);
+      commitRef = prepared.commitRef;
+      commitSha = prepared.candidateCommitSha;
+    } else {
+      commitRef = await input.worktreeManager.commitNodeWorktree(candidate);
+    }
     if (input.isInternalAbort()) return;
   }
   input.pushEvent({

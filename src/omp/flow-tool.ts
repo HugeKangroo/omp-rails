@@ -1,3 +1,5 @@
+import { authorizeBudgetTool, checkpointBudgetPause } from "./budget-authority.ts";
+import { getBudgetPause } from "../flow/budget-pause.ts";
 import { canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import { computeSettlementKey, ProjectBusyError, projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import type { FlowMachineState } from "../core/types.ts";
@@ -16,7 +18,8 @@ import {
   buildFlowSteerParameters,
   type SchemaKitLike,
 } from "./flow-schema.ts";
-import { executePauseFlow, executeStartFlowTool } from "./flow-tool-start.ts";
+import { executeCancelFlow, executePauseFlow } from "./flow-control.ts";
+import { executeStartFlowTool } from "./flow-tool-start.ts";
 import { parsePatchObject } from "./graph-dispatch.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import {
@@ -48,49 +51,7 @@ const toolError = (error: unknown) =>
       )
     : toolResult({ error: error instanceof Error ? error.message : String(error) }, true);
 
-export async function executeCancelFlow(
-  hub: WorkspaceHub,
-  originWs: ManagedWorkspace,
-  params: { flowId?: string; cwd?: string },
-  ctx: any,
-): Promise<{ cancelled: boolean; cwd: string; flowId: string | null; status: string; reason?: string }> {
-  const reqFlowId = params.flowId?.trim() || undefined, reqCwd = params.cwd?.trim() || undefined;
-  const targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx, (w) => w.room.hasActiveLeaseOwnership());
-  if (reqFlowId) {
-    if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === reqFlowId) {
-      const cancelled = await targetWs.room.cancelActiveFlow(ctx);
-      for (let i = 0; i < 40 && targetWs.room.getSnapshot().status === "running"; i += 1) await Bun.sleep(25);
-      hub.syncGlobalUi(ctx, originWs);
-      return { cancelled, cwd: targetWs.cwd, flowId: reqFlowId, status: targetWs.room.getSnapshot().status };
-    }
-    const tx = targetWs.store.cancelFlowCheckpoint(reqFlowId);
-    if (!tx.checkpoint) throw new Error(tx.reason ?? `Unknown flowId "${reqFlowId}".`);
-    if (!targetWs.room.isRunning() && targetWs.room.getSnapshot().flowId === reqFlowId) targetWs.room.syncFromCheckpoint(tx.checkpoint, ctx);
-    hub.syncGlobalUi(ctx, originWs);
-    return { cancelled: tx.cancelled, cwd: targetWs.cwd, flowId: reqFlowId, status: tx.checkpoint.status, ...(tx.reason ? { reason: tx.reason } : {}) };
-  }
-  if (targetWs.room.hasActiveLeaseOwnership()) {
-    const cancelled = await targetWs.room.cancelActiveFlow(ctx);
-    for (let i = 0; i < 40 && targetWs.room.getSnapshot().status === "running"; i += 1) await Bun.sleep(25);
-    hub.syncGlobalUi(ctx, originWs);
-    const snap = targetWs.room.getSnapshot();
-    return { cancelled, cwd: targetWs.cwd, flowId: snap.flowId, status: snap.status };
-  }
-  const activeLease = !targetWs.store.isClosed()
-    ? (targetWs.store.getProjectFlowLease() ?? targetWs.store.listActiveFlowLeases()[0] ?? null)
-    : null;
-  if (activeLease) {
-    return {
-      cancelled: false,
-      cwd: targetWs.cwd,
-      flowId: activeLease.flowId,
-      status: "running",
-      reason: `Flow "${activeLease.flowId}" is actively running in another OMP window (pid=${activeLease.ownerPid}).`,
-    };
-  }
-  const snap = targetWs.room.getSnapshot();
-  return { cancelled: false, cwd: targetWs.cwd, flowId: snap.flowId, status: snap.status, reason: "No running Flow in target workspace." };
-}
+export { executeCancelFlow } from "./flow-control.ts";
 
 const markSettledOutboxDelivered = (ws: ManagedWorkspace, flowId: string, sid: string, settled: Record<string, unknown>): void => {
   if (settled.waitTimedOut || ws.store.isClosed()) return;
@@ -219,28 +180,20 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         if (!resolvedFlowId) throw new Error(`No active or resumable Flow found in ${targetWs.cwd}.`);
         const sid = originWs.getSessionId(ctx);
         const nonHumanOrigin = hub.inputSync.getNonHumanTurnOrigin(sid, ctx);
-        const isL3Revise = asString(params.steerMode) === "revise"
-          || Boolean(asString(params.goal))
-          || (Array.isArray(params.acceptance) && params.acceptance.length > 0)
-          || (Array.isArray(params.nonGoals) && params.nonGoals.length > 0)
-          || (Array.isArray(params.expectedCoverage) && params.expectedCoverage.length > 0)
-          || (Array.isArray(params.evidenceContracts) && params.evidenceContracts.length > 0)
-          || (Array.isArray(params.checkAssertions) && params.checkAssertions.length > 0);
-        if (nonHumanOrigin && isL3Revise) {
-          return toolResult({
-            ok: false,
-            blockedByAuthorityGuard: true,
-            turnOrigin: nonHumanOrigin,
-            error: `User-sovereign Mandate revision is blocked on a non-human-triggered (${nonHumanOrigin}) turn. Present proposed scope changes to the user and wait for direct user confirmation.`,
-          }, true);
-        }
         const { text: steerText, targetRole } = parseDirectedSteer(msg);
         const ownsLive = targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === resolvedFlowId;
         const steerIdParam = asString(params.steerId) ?? asString(params.requestId) ?? asString(params.idempotencyKey);
         const prevCp = !targetWs.store.isClosed() ? targetWs.store.getFlowCheckpoint(resolvedFlowId) : null;
         const prevMandate = prevCp && !targetWs.store.isClosed() ? targetWs.store.getMandate(prevCp.mandateId) : null;
         const rawSteerSource = asString(params.steerSource), evidenceRef = asString(params.evidenceRef);
-        const openPendingNow = !targetWs.store.isClosed() ? targetWs.store.listOpenPendingFlowInputs(resolvedFlowId) : [];
+        const openPendingNow = targetWs.store.isClosed() ? [] : targetWs.store.listOpenPendingFlowInputs(resolvedFlowId).filter((p) => p.sessionId === sid);
+        const requestedInputId = asString(params.sourceMessageId) ?? asString(params.requestId);
+        const inputId = requestedInputId ?? (openPendingNow.length ? hub.inputSync.getBoundInputId(sid) : undefined);
+        // On restart a single held request can be addressed by an explicit in-place
+        // revision in its original session. Never infer a target from a queued input.
+        const recovery = !inputId && prevCp?.status === "interrupted" && openPendingNow.length === 1
+          && !hub.inputSync.getLastInputId(sid) && (asString(params.goal) || params.steerMode === "revise");
+        const boundInput = recovery ? openPendingNow[0] : openPendingNow.find((p) => p.inputId === inputId);
         const userCur = captureUserTranscriptCursor(ctx), startCur = hub.inputSync.dispatchGuard.getFlowStartCursor(resolvedFlowId);
         const hasVerifiedNewUser = openPendingNow.length > 0 || Boolean(
           userCur && userCur.count > 0 && !isReadOnlySlashCommand(userCur.lastUserText) && classifyBusyUserInput(userCur.lastUserText) !== "query"
@@ -249,12 +202,22 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         const forceCoord = Boolean(nonHumanOrigin) || rawSteerSource === "coordinator" || (canRoleDispatch(activeRole) && !hasVerifiedNewUser && (userCur !== null || asString(params.steerMode) === "supplement"));
         const steerSource: "user" | "coordinator" = forceCoord ? "coordinator" : "user";
         const attributionDowngraded = rawSteerSource === "user" && steerSource === "coordinator";
-        const verifiedUserMessage = steerSource === "user" ? (openPendingNow.at(-1)?.text ?? userCur?.lastUserText?.trim() ?? undefined) : undefined;
+        const verifiedUserMessage = steerSource === "user" ? (boundInput?.text ?? userCur?.lastUserText?.trim() ?? undefined) : undefined;
         const scopeRev = applySteerScopeRevision(targetWs, resolvedFlowId, params, {
           sourceSessionId: sid, sourceMessageId: asString(params.sourceMessageId), toolCallId, steerSource,
-          resolvePendingInputId: steerSource === "coordinator" ? null : (asString(params.requestId) ?? asString(params.sourceMessageId) ?? hub.inputSync.getLastInputId(sid)),
+          checkRevision: () => {
+            if (nonHumanOrigin) return {
+              blockedByAuthorityGuard: true, turnOrigin: nonHumanOrigin,
+              error: `User-sovereign Mandate revision is blocked on a non-human-triggered (${nonHumanOrigin}) turn. Wait for direct user confirmation.`,
+            };
+            if (checkpointBudgetPause(prevCp) && !authorizeBudgetTool(hub, resolvedFlowId, ctx, { action: "revise" })) {
+              return { held: true, blockedByAuthorityGuard: true, error: "预算暂停中。需要用户明确修订要求。" };
+            }
+          },
+          resolvePendingInputId: steerSource === "user" ? boundInput?.inputId ?? null : null,
           ...(!ownsLive ? { steer: { ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null, source: steerSource, ...(evidenceRef ? { evidenceRef } : {}) } } : {}),
         });
+        if (scopeRev.denied) return toolResult({ ok: false, ...scopeRev.denied }, true);
         if (scopeRev.conflict) return toolResult({ ok: false, conflict: true, cwd: targetWs.cwd, flowId: resolvedFlowId, ...scopeRev.conflict }, true);
         const reuseIds = Array.isArray(params.reuseNodeIds) ? params.reuseNodeIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim()) : [];
         if (scopeRev.mandate && reuseIds.length > 0) {
@@ -287,6 +250,12 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
             ...(scopeRev.result?.deduped ? { deduped: true, appliedRev: scopeRev.result.appliedRev, superseded: scopeRev.result.superseded } : {}),
           } : {}),
         };
+        const acknowledgeSteer = () => {
+          if (steerSource !== "user" || !boundInput || scopeRev.result?.superseded) return;
+          targetWs.store.resolvePendingFlowInput(boundInput.flowId, {
+            sessionId: sid, inputId: boundInput.inputId, classification: scopeRev.steerMode === "supplement" ? "supplement" : "revision",
+          });
+        };
         if (ownsLive) {
           const extraC = scopeRev.steerMode === "supplement" && Array.isArray(params.constraints)
             ? params.constraints.filter((c): c is string => typeof c === "string" && c.trim().length > 0).map((c) => c.trim())
@@ -295,6 +264,7 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
           const res = scopeRev.result?.deduped
             ? { deliveryState: "deduped", delivered: true, deduped: true, activeStageId: targetWs.room.getSnapshot().activeStageId }
             : await targetWs.room.postUserSteer(liveMsg, ctx, { source: steerSource, ...(evidenceRef ? { evidenceRef } : {}) });
+          if ("savedToCheckpoint" in res && res.savedToCheckpoint) acknowledgeSteer();
           if (scopeRev.preemptRecommended && scopeRev.result?.changed) await targetWs.room.preemptActiveStageForRevision();
           if (params.wait === true) {
             const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, signal });
@@ -308,6 +278,7 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         const appended = scopeRev.result?.steer ?? targetWs.store.appendFlowSteer(resolvedFlowId, {
           ...(steerIdParam ? { steerId: steerIdParam } : {}), text: steerText, targetRole: targetRole ?? null, source: steerSource, ...(evidenceRef ? { evidenceRef } : {}),
         });
+        acknowledgeSteer();
         if (!targetWs.room.isRunning() && targetWs.room.getSnapshot().flowId === resolvedFlowId && liveCp.status !== "running") {
           const updatedCp = targetWs.store.getFlowCheckpoint(resolvedFlowId);
           if (updatedCp) targetWs.room.syncFromCheckpoint(updatedCp, ctx);
@@ -365,11 +336,15 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
             ok: false,
             blockedByAuthorityGuard: true,
             turnOrigin: nonHumanOrigin,
+            ...(action === "resume" ? { started: false, resumed: false, awaitingUserReply: true } : {}),
             error: `User-sovereign Flow action "${action}" is blocked on a non-human-triggered (${nonHumanOrigin}) turn. Present any suggestion to the user and wait for a direct user message.`,
           }, true);
         }
 
-        if (action === "cancel") return toolResult(await executeCancelFlow(hub, originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx));
+        if (action === "cancel") return toolResult(await executeCancelFlow(
+          hub, originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx,
+          cp => !checkpointBudgetPause(cp) || authorizeBudgetTool(hub, cp.flowId, ctx, { action: "cancel" }),
+        ));
         if (action === "pause") return toolResult(await executePauseFlow(hub, originWs, { flowId: reqFlowId, cwd: reqCwd, message: asString(params.message) }, ctx));
 
         if (action === "resume") {
@@ -419,7 +394,8 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
             : [];
           const hasHumanWaiting = waitingIds.some((id) => persistedMachine?.spec.nodes.find((n) => n.id === id)?.kind === "human");
           const targetWaitIds = reqNodeId ? [reqNodeId] : waitingIds;
-          const isCoordinatorEscalationOnly = Boolean(
+          const budgetPause = persistedMachine && getBudgetPause(persistedMachine);
+          const isCoordinatorEscalationOnly = !budgetPause && Boolean(
             waitingNow
             && persistedMachine
             && targetWaitIds.length > 0
@@ -454,6 +430,13 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
           const rawQueuedSteers = !msg && waitingNow && cp?.status !== "cancelled" && !targetWs.store.isClosed() ? targetWs.store.listFlowSteers(targetFlowId, { unconsumedOnly: true }) : [];
           const queuedSteers = hasHumanWaiting ? rawQueuedSteers.filter((s) => Boolean(s.steerId?.startsWith("reply-"))) : rawQueuedSteers;
           const effectiveReplyText = msg ?? (queuedSteers.length > 0 ? queuedSteers.map((s) => s.text).join("\n") : undefined);
+          if (budgetPause && !authorizeBudgetTool(hub, targetFlowId, ctx, { action: "resume", reply: effectiveReplyText })) {
+            return toolResult({
+              started: false, resumed: false, held: true, awaitingUserReply: true,
+              flowId: targetFlowId, status: "waiting_input",
+              reason: "预算暂停中。请明确回复继续、取消或具体修订要求。未启动新阶段。",
+            });
+          }
           if (waitingNow && !effectiveReplyText) {
             return toolResult({
               started: false, resumed: false, requiresReply: true, cwd: targetWs.cwd, flowId: targetFlowId, status: cp?.status ?? "waiting_input",
@@ -525,7 +508,11 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
           const background = params.wait === true ? false : Boolean(ctx?.hasUI);
           const otherWaitingIds = reqNodeId ? waitingIds.filter((id) => id !== reqNodeId) : [];
           const isPartialBatch = otherWaitingIds.length > 0;
+          const pendingReplies = !nonHumanOrigin && !targetWs.store.isClosed()
+            ? targetWs.store.listOpenPendingFlowInputs(targetFlowId).filter((p) => p.sessionId === sid) : [];
+          const pendingId = pendingReplies.length ? hub.inputSync.getBoundInputId(sid) : undefined;
           const res = await targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, targetFlowId, {
+            ...(pendingId ? { pendingReply: { sessionId: sid, inputId: pendingId } } : {}),
             ...(reqNodeId ? { targetNodeId: reqNodeId } : {}), ...(effectiveReplyText ? { replyText: effectiveReplyText } : {}),
             ...(!isPartialBatch && waitingNow && consumedKey ? { waitingConsumedTurnKey: consumedKey } : {}),
             ...(isPartialBatch ? { preExistingWaitingIds: otherWaitingIds } : {}),

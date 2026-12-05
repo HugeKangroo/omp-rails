@@ -60,7 +60,10 @@ export function syncMandateScopeToWorkspaceFlow(ws: ManagedWorkspace, mandate: M
   return { syncedFlowId: targetFlowId };
 }
 
+interface RevisionDenial { blockedByAuthorityGuard: true; error: string; turnOrigin?: string; held?: boolean }
+
 export interface ScopeRevisionOutcome {
+  denied?: RevisionDenial;
   scopeUpdated: boolean; steerMode?: "supplement" | "revise"; preemptRecommended?: boolean; mandate?: Mandate; result?: ReviseMandateResult;
   conflict?: { mandateId: string; baseRev: number; currentRev: number; conflictingFields: string[]; currentMandate: Mandate; error: string; requiresRevise?: boolean; conflictingObligations?: string[] };
 }
@@ -100,7 +103,12 @@ const deriveImplicitRequestId = (toolCallId: string | undefined, payload: unknow
 
 export function applySteerScopeRevision(
   ws: ManagedWorkspace, flowId: string, params: Record<string, unknown>,
-  opts?: { sourceSessionId?: string | null; sourceMessageId?: string | null; toolCallId?: string; steerSource?: "user" | "coordinator"; steer?: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string } | null; resolvePendingInputId?: string | null },
+  opts?: {
+    sourceSessionId?: string | null; sourceMessageId?: string | null; toolCallId?: string; steerSource?: "user" | "coordinator";
+    steer?: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string } | null;
+    resolvePendingInputId?: string | null;
+    checkRevision?: () => RevisionDenial | undefined;
+  },
 ): ScopeRevisionOutcome {
   const rawMode = asString(params.steerMode);
   if (rawMode && rawMode !== "supplement" && rawMode !== "revise") throw new Error(`Invalid steerMode "${rawMode}" (expected "supplement" or "revise").`);
@@ -117,9 +125,10 @@ export function applySteerScopeRevision(
   if (effectiveMode === "supplement") {
     const cp = ws.store.getFlowCheckpoint(flowId), curMandate = cp ? ws.store.getMandate(cp.mandateId) : null;
     const suppText = [opts?.steer?.text ?? asString(params.message) ?? "", ...(nextConstraints?.length ? [`Additional constraints: ${nextConstraints.join("; ")}`] : [])].filter(Boolean).join("\n");
-    const openPending = ws.store.listOpenPendingFlowInputs(flowId), reqResolveId = opts?.resolvePendingInputId?.trim();
-    const boundPending = (reqResolveId ? openPending.find((p) => p.inputId === reqResolveId) : undefined) ?? (opts?.sourceSessionId ? [...openPending].reverse().find((p) => p.sessionId === opts.sourceSessionId) : undefined);
-    const effectiveResolveId = boundPending?.inputId ?? reqResolveId, evalTexts = [suppText, ...(boundPending?.text ? [boundPending.text] : [])].filter(Boolean);
+    const effectiveResolveId = opts?.steerSource === "coordinator" ? null : opts?.resolvePendingInputId?.trim() ?? null;
+    const boundPending = effectiveResolveId ? ws.store.listOpenPendingFlowInputs(flowId)
+      .find((p) => p.inputId === effectiveResolveId && p.sessionId === opts?.sourceSessionId) : undefined;
+    const evalTexts = [suppText, ...(boundPending?.text ? [boundPending.text] : [])].filter(Boolean);
     if (curMandate && evalTexts.length > 0) {
       const suppConflicts = [...new Set(evalTexts.flatMap((t) => detectSupplementMandateConflict(curMandate, t)))];
       if (suppConflicts.length > 0) {
@@ -135,17 +144,25 @@ export function applySteerScopeRevision(
       if (addedReqs.length > 0) {
         const inheritedClauses = rev1Prompt.length > 0 ? [...new Set(extractAcceptanceFileRefs(rev1Prompt).required.map((r) => r.clause.trim()).filter(Boolean))] : [];
         const addedClauses = [...new Set(addedReqs.map((r) => r.clause.trim()).filter(Boolean))];
-        const res = ws.store.reviseMandate({ flowId, acceptance: [...new Set([...curMandate.acceptance, ...inheritedClauses, ...addedClauses])], ...(nextConstraints?.length ? { constraints: [...curMandate.constraints, ...nextConstraints] } : {}), ...(requestId ? { requestId } : {}), ...(opts?.sourceSessionId ? { sourceSessionId: opts.sourceSessionId } : {}), ...(effectiveResolveId ? { resolvePendingInputId: effectiveResolveId } : {}), ...(opts?.steer ? { steer: opts.steer } : {}) });
+        const denied = opts?.checkRevision?.();
+        if (denied) return { scopeUpdated: false, denied };
+        const res = ws.store.reviseMandate({
+          flowId, acceptance: [...new Set([...curMandate.acceptance, ...inheritedClauses, ...addedClauses])],
+          ...(nextConstraints?.length ? { constraints: [...curMandate.constraints, ...nextConstraints] } : {}),
+          requestId, sourceSessionId: opts?.sourceSessionId, resolvePendingInputId: effectiveResolveId,
+          resolutionKind: "supplement", steer: opts?.steer,
+        });
         return { scopeUpdated: res.changed || res.deduped, steerMode: "supplement", preemptRecommended: false, mandate: res.mandate, result: res };
       }
-    }
-    if (opts?.steerSource !== "coordinator" && (effectiveResolveId || opts?.sourceSessionId)) {
-      try { ws.store.resolvePendingFlowInput(flowId, { ...(effectiveResolveId ? { inputId: effectiveResolveId } : { sessionId: opts!.sourceSessionId! }), classification: "supplement", status: "resolved" }); } catch {}
     }
     const appended = opts?.steer && suppText ? ws.store.appendFlowSteer(flowId, { ...opts.steer, text: suppText }) : undefined;
     return { scopeUpdated: false, steerMode: "supplement", preemptRecommended: false, ...(curMandate ? { mandate: curMandate } : {}), ...(appended && curMandate ? { result: { mandate: curMandate, changed: false, changedFields: [], deduped: false, appliedRev: curMandate.rev, currentRev: curMandate.rev, superseded: false, steer: appended } } : {}) };
   }
 
+  if (rawMode === "revise" || hasScopePatch) {
+    const denied = opts?.checkRevision?.();
+    if (denied) return { scopeUpdated: false, denied };
+  }
   if (!hasScopePatch && !opts?.steer) return { scopeUpdated: false, steerMode: "revise", preemptRecommended: false };
   try {
     const res = ws.store.reviseMandate({
@@ -155,7 +172,7 @@ export function applySteerScopeRevision(
       ...(nextCoverage !== undefined ? { expectedCoverage: nextCoverage } : {}), ...(nextContracts !== undefined ? { evidenceContracts: nextContracts } : {}), ...(nextAssertions !== undefined ? { checkAssertions: nextAssertions } : {}),
       ...(requestId ? { requestId } : {}), ...(baseRev !== undefined ? { baseRev } : {}),
       ...(opts?.sourceSessionId ? { sourceSessionId: opts.sourceSessionId } : {}), ...(opts?.sourceMessageId ? { sourceMessageId: opts.sourceMessageId } : {}),
-      ...(opts?.steer ? { steer: opts.steer } : {}), ...(opts?.resolvePendingInputId ? { resolvePendingInputId: opts.resolvePendingInputId } : {}),
+      ...(opts?.steer ? { steer: opts.steer } : {}), resolvePendingInputId: opts?.resolvePendingInputId,
     });
     if (res.syncedFlowId && ws.room.getSnapshot().flowId === res.syncedFlowId) ws.room.syncGoal(res.mandate.goal);
     return { scopeUpdated: res.changed || res.deduped, steerMode: "revise", preemptRecommended: res.changed, mandate: res.mandate, result: res };

@@ -40,18 +40,18 @@ export const flowStatusIcon = (status: string): string =>
     : ["blocked", "rejected_max_rounds", "stagnated", "violation", "aborted_by_supervisor", "failed"].includes(status) ? "!" : "○";
 
 export function snapshotPendingItems(
-  snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks" | "reusedHandoffIds" | "cwd">,
+  snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks" | "reusedHandoffIds" | "graphSnapshot" | "cwd">,
 ): string[] {
   if (snap.status !== "completed" || snap.stages.at(-1)?.envelope?.verdict === "rejected") return [];
   const envs = snap.stages.map((st) => st.envelope).filter((e): e is NonNullable<typeof e> => Boolean(e));
   return aggregatePendingVerification(
     filterActiveRevisionEnvelopes(envs, undefined, snap.reusedHandoffIds?.length ? new Set(snap.reusedHandoffIds) : undefined),
-    { inheritedChecks: snap.inheritedVerificationChecks, ...(snap.cwd ? { cwd: snap.cwd } : {}) },
+    { target: snap.graphSnapshot, inheritedChecks: snap.inheritedVerificationChecks, ...(snap.cwd ? { cwd: snap.cwd } : {}) },
   ).pending;
 }
 
 export const snapshotStatusBadge = (
-  snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks" | "reusedHandoffIds" | "cwd" | "remoteOwnerPid">,
+  snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks" | "reusedHandoffIds" | "graphSnapshot" | "cwd" | "remoteOwnerPid">,
 ): { text: string; color: string } => compactTaskStatus(snap, snapshotPendingItems(snap).length);
 
 export const shortProjectLabel = (cwd?: string): string => (cwd ? path.basename(cwd) || cwd : "workspace");

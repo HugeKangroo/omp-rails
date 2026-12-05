@@ -1,5 +1,4 @@
-import path from "node:path";
-import { hashFileExactSync } from "../core/fs.ts";
+import { verifyPublishedArtifact, type PublishedTarget } from "./delivery-target.ts";
 import { isGateEnvelope, type ArtifactRecord, type HandoffEnvelope, type VerificationCheckItem } from "../core/types.ts";
 
 const normScopeItem = (s: string): string => s.trim().toLowerCase().replace(/[\s:：,，;；]+/g, " ");
@@ -51,7 +50,7 @@ const isIndependentEnv = (env: HandoffEnvelope, indep?: ReadonlySet<string>): bo
 
 export function aggregatePendingVerification(
   envelopes: readonly (HandoffEnvelope | null | undefined)[],
-  options?: { inheritedChecks?: readonly VerificationCheckItem[]; cwd?: string; independentRoles?: ReadonlySet<string> },
+  options?: { inheritedChecks?: readonly VerificationCheckItem[]; cwd?: string; target?: PublishedTarget | null; independentRoles?: ReadonlySet<string> },
 ): AggregatedVerificationLedger {
   const checksByKey = new Map<string, VerificationCheckItem>(), inheritedKeys = new Set<string>();
   const legacyCheckedMap = new Map<string, string>(), legacyPendingMap = new Map<string, string>();
@@ -263,8 +262,13 @@ export function aggregatePendingVerification(
       for (const [rawP, expSha] of Object.entries(item.inputDigests)) {
         const p = normArtPath(rawP);
         if (!p || !expSha) continue;
-        const live = hashFileExactSync(path.resolve(options.cwd, p));
-        if (!live || live.sha256 !== expSha) { checksByKey.set(k, { ...item, status: "pending", detail: !live ? `stale: input "${p}" missing on disk` : `stale: input "${p}" changed on disk (${expSha.slice(0, 8)} -> ${live.sha256.slice(0, 8)})` }); break; }
+        const live = verifyPublishedArtifact(options.cwd, p, { sha256: expSha }, options.target);
+        if (!live.ok) {
+          const location = options.target?.mergedRef ? "in preview" : "on disk";
+          const detail = live.reason === "missing" ? `missing ${location}` : `changed ${location} (${live.reason})`;
+          checksByKey.set(k, { ...item, status: "pending", detail: `stale: input "${p}" ${detail}` });
+          break;
+        }
       }
     }
   }
@@ -295,7 +299,7 @@ export function buildInheritedCheckSeeds(ledger: AggregatedVerificationLedger, l
       if ((ownDrifted && live) || driftedDep) {
         const refLive = ownDrifted && live ? live : driftedDep!, expInSha = !ownDrifted ? c.inputDigests?.[normArtPath(refLive.path)] : undefined;
         const prevShort = ((ownDrifted ? c.artifactSha256 : expInSha) ?? refLive.expectedSha256).slice(0, 8);
-        const detail = refLive.integrity === "missing" ? `stale: ${ownDrifted ? "artifact" : `input "${refLive.path}"`} missing on disk` : `stale: ${ownDrifted ? "artifact" : `input "${refLive.path}"`} changed between sessions (${prevShort} -> ${refLive.currentSha256!.slice(0, 8)})`;
+        const detail = refLive.integrity === "missing" ? `stale: ${ownDrifted ? "artifact" : `input "${refLive.path}"`} missing on disk` : `stale: ${ownDrifted ? "artifact" : `input "${refLive.path}"`} changed between sessions (${prevShort} -> ${refLive.currentSha256?.slice(0, 8) ?? "unavailable"})`;
         byKey.set(key, { id: c.id, ...(c.label ? { label: c.label } : {}), status: "pending", ...(artPath ? { artifactPath: artPath } : {}), ...(live?.currentSha256 ? { artifactSha256: live.currentSha256 } : {}), ...(c.verifierId ? { verifierId: c.verifierId } : {}), ...(c.scenario ? { scenario: c.scenario } : {}), ...(c.inputDigests ? { inputDigests: c.inputDigests } : {}), detail });
       } else byKey.set(key, { ...c, ...(artPath ? { artifactPath: artPath } : {}) });
       continue;

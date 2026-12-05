@@ -1,3 +1,4 @@
+import { changedFiles } from "./delivery-fixtures.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -86,7 +87,9 @@ describe("Phase 3: Git Worktree Isolation, Merge, Dirty Base, and Scope Enforcem
         const ho = {
           id: `ho-${ctx.nodeId}`, mandateId: mandate.id, mandateRev: 1, parentHandoffId: null,
           fromRole: ctx.role.id, toTarget: ctx.toTarget, verdict: "ready" as const,
-          summary: `Done ${ctx.nodeId}`, artifacts: [], verifiedFacts: [], openRisks: [],
+          summary: `Done ${ctx.nodeId}`,
+          artifacts: ctx.nodeId === "fix-a" ? changedFiles(ctx.cwd, "src/a.ts") : ctx.nodeId === "fix-b" ? changedFiles(ctx.cwd, "src/b.ts") : [],
+          verifiedFacts: [], openRisks: [],
           feedbackForUpstream: null, observedUsage: null, createdAt: new Date().toISOString(),
         };
         store.saveHandoff(ho);

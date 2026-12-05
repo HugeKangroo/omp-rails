@@ -161,6 +161,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       const h2 = createHarness({ cwd, globalDir, lockPath, runner: makeColorRunner(seenRevs) });
       const ctx2 = h2.makeCtx({ hasUI: false });
       await h2.emit("session_start", {}, ctx2);
+      await h2.emit("message_end", { message: { role: "user", content: "客户改主意了，只要红版。" } }, ctx2);
       const steerRes = JSON.parse((await h2.tools.get("enhance_flow_steer")!.execute("st-1", {
         flowId, message: "改做红版", goal: "Deliver RED", wait: true,
       }, null, null, ctx2)).content[0].text);
@@ -195,7 +196,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
 
     // Coordinator processes user turn and finishes WITHOUT revising mandate -> agent_end resolves as query and completes original rev1!
     await hq.emit("before_agent_start", { systemPrompt: ["Base"], userMessage: "顺便问一下蓝版目前写到第几步了？" }, ctxQ);
-    await hq.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, ctxQ);
+    await hq.emit("agent_end", { messages: [{ role: "assistant", content: "蓝版已写好，正在等待交付。", stopReason: "stop" }] }, ctxQ);
     await new Promise((r) => setTimeout(r, 150));
 
     const stQ = JSON.parse((await hq.tools.get("enhance_flow_status")!.execute("sq-st", { flowId: flowQ }, null, null, ctxQ)).content[0].text);
@@ -256,6 +257,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       const flowId = s1.flowId as string;
 
       // Revise mandate to RED while paused at human gate
+      await h.emit("message_end", { message: { role: "user", content: "Switch to RED and approve the revised swatch." } }, ctx);
       const rev = JSON.parse((await h.tools.get("enhance_mandate")!.execute("m-2", {
         action: "set", flowId, goal: "deliver red swatch", acceptance: ["swatch.json contains RED"],
         expectedCoverage: [{ filePath: "swatch.json", keyField: "color", requiredKeys: ["RED"] }],

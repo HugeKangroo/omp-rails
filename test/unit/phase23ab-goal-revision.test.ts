@@ -156,6 +156,7 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     const mandateTool = h.tools.get("enhance_mandate")!;
 
     // Create private session draft
+    for (const fn of h.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "Create my private draft and update the task requirements." } }, ctx);
     await mandateTool.execute("m-draft", { action: "set", goal: "PRIVATE SESSION DRAFT", constraints: ["draft-only"] }, null, null, ctx);
 
     // Pause Flow A and Flow B
@@ -317,6 +318,7 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
           async runRoleTurn(stepCtx) {
             seenRevs.push(stepCtx.mandate.rev);
             if (stepCtx.mandate.rev === 1) {
+              for (const fn of hRev.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "Switch review to blue-spec" } }, { cwd: cwdRev, hasUI: false });
               await flowToolRef.execute("ro-steer", {
                 flowId: stepCtx.flowId, message: "Switch review to blue-spec", goal: "review blue-spec", acceptance: ["review blue-spec.txt"],
               }, null, null, { cwd: cwdRev, hasUI: false });
@@ -343,6 +345,7 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
         cwd: cwdBlk, globalDir: makeTmpDir("p23-ro-g3"), lockPath: path.join(makeTmpDir("p23-ro-l3"), "lock.json"), maxRepairRounds: 0,
         runner: {
           async runRoleTurn(stepCtx) {
+            for (const fn of hBlk.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "Switch to blue" } }, { cwd: cwdBlk, hasUI: false });
             await flowToolBlk.execute("ro-steer-blk", {
               flowId: stepCtx.flowId, message: "Switch to blue", goal: "review blue-spec",
             }, null, null, { cwd: cwdBlk, hasUI: false });
@@ -505,7 +508,7 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
             await hDual.tools.get("enhance_flow_steer")!.execute("winB-steer", {
               flowId: stepCtx.flowId, message: "改交红版 red.txt",
               goal: "Deliver RED", acceptance: ["red.txt must contain RED"],
-            }, null, null, { cwd: cwdDual, hasUI: false, sessionManager: { getSessionId: () => "win-B" } });
+            }, null, null, { cwd: cwdDual, hasUI: false, sessionManager: { getSessionId: () => "win-B", getBranch: () => [{ role: "user", content: "改交红版 red.txt" }] } });
             writeText(path.join(stepCtx.cwd, "blue.txt"), "BLUE");
             return makeStepHandoff(stepCtx, "Delivered BLUE", { artifactPaths: ["blue.txt"] });
           }
@@ -637,6 +640,7 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     const activeId = JSON.parse((await hWinA.tools.get("enhance_flow_status")!.execute("wa-st", {}, null, null, ctxWinA)).content[0].text).flowId as string;
 
     // Window B (separate harness instance sharing the same SQLite DB!) steers without wait=true
+    for (const fn of hWinB.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "改红 red.txt" } }, ctxWinB);
     const bSteer = JSON.parse((await hWinB.tools.get("enhance_flow_steer")!.execute("wb-steer", {
       flowId: activeId, message: "改红 red.txt", goal: "Deliver RED", acceptance: ["red.txt"],
     }, null, null, ctxWinB)).content[0].text);

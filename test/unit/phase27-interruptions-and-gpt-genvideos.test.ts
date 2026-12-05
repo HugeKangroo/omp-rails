@@ -152,6 +152,7 @@ describe("Phase 27 — Interruption Clarity (steerMode/pause) & GPT genVideos Re
     expect(receivedSteers.some((s) => s.includes("避开原游戏旧3D素材") && s.includes("Use hand-drawn 2D portraits only"))).toBe(true);
 
     // Soft pause halts cleanly as resumable interrupted checkpoint, NOT cancelled
+    await h.emit("message_end", { message: { role: "user", content: "暂停，我先看一下定妆图。" } }, ctx);
     const pauseOut = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("p1", {
       action: "pause", flowId, message: "我先看一下定妆图",
     }, null, null, ctx)).content[0].text);
@@ -161,6 +162,7 @@ describe("Phase 27 — Interruption Clarity (steerMode/pause) & GPT genVideos Re
     expect(pauseOut.reason).toContain("Paused by user");
 
     // Resuming from soft pause completes cleanly
+    await h.emit("message_end", { message: { role: "user", content: "可以继续。" } }, ctx);
     const resOut = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId, wait: true,
     }, null, null, ctx)).content[0].text);

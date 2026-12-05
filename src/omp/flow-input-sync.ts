@@ -1,10 +1,17 @@
 import { randomUUID } from "node:crypto";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import type { PendingInputClassification } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { snapshotFromCheckpoint } from "../flow/state.ts";
 import { enrichAuthoritativeFlowPayload, SessionDispatchGuard } from "./flow-delivery.ts";
 import { collectNonTerminalFlowCandidates, decorateFlowDeliveryPayload } from "./hub-helpers.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
+import { inspectForegroundTurnEnd } from "./session-pool.ts";
+import { ForegroundTurns, hostMessages, visibleText } from "./turn-origin.ts";
+export {
+  detectNonHumanTurnOrigin, isAdvisorAgentCtx, isHostAutoRetryTail, sliceMessagesAfterLastUser,
+  type ForegroundTurnKind, type NonHumanTurnOrigin,
+} from "./turn-origin.ts";
 
 const PURE_PROGRESS_QUERY_RE = /^(?:(?:现在|目前|目前为止|当前|任务|那个|这个)?(?:做到哪(?:儿|里)?了|进度(?:怎么样|如何)?|状态(?:怎么样|如何)?|跑(?:得|的)?怎么样了|好了吗|完了吗|完成(?:了)?吗|还在跑吗|怎么样了)[？?。!！\s]*|(?:status|progress|any\s+update|how(?:'s|\s+is)\s+it\s+going|where\s+are\s+we|done\s+yet)[?.\s!]*)$/i;
 const EXPLANATORY_QUERY_RE = /(?:^(?:(?:你|你们|当前|现在|这里|刚才|这个|为什么|为啥|为何|怎么|什么|哪个|哪几个|用了|用的是|是用|是不是|有没有|能否说明).{0,60}[？?]|(?:why|what|which|how)\s+(?:model|tool|approach|did\s+you|are\s+you|isn't|aren't|not)\b[^.!]{0,80}\??)$)/i;
@@ -15,7 +22,7 @@ const NEGATED_SEPARATE_RE = /(?:不要|别|不用|不必|无需|不是|并非|�
 const IN_PLACE_REPLACE_RE = /(?:把这(?:一)?单|把原单|原单直接|就地|(?:改|换)(?:成|为)|replace\s+(?:this|the\s+current)\s+(?:order|task|flow))/i;
 const SEPARATE_ORDER_RE = /(?:保留(?:原单|(?:原来的|原本的|之前的|第一(?:个|单))(?:任务|订单|单子?|流程|版本)?(?=[，,。；;\s]|$))|原单(?:不变|继续|留着)|(?:另|再)(?:做|开|建|起)一(?:个|单|份)|单独(?:再)?(?:做|开|建)|keep\s+(?:the\s+)?(?:original|first|existing)\s+(?:order|task|flow|one)|separate\s+(?:order|task|flow)|in\s+addition,?\s+(?:make|create|start))/i;
 
-const READONLY_SLASH_CMD_RE = /^\/(?:flow(?:\s+(?:status|hub|room|monitor|trail(?:\s+\S*)?))?|coord\s+(?:status|btw(?:\s+[\s\S]*)?|skill(?:\s+list)?)|role(?:\s+(?:list|studio|show(?:\s+\S*)?))?|hub|jobs|todo|btw(?:\s+[\s\S]*)?|skills|help|status)\s*$/i;
+const READONLY_SLASH_CMD_RE = /^\/(?:flow(?:\s+(?:status|hub|room|monitor|(?:trail|diff)(?:\s+\S+)?|(?:logs|transcript)(?:\s+\S+){0,2}))?|coord\s+(?:status|btw(?:\s+[\s\S]*)?|skill(?:\s+list)?)|role(?:\s+(?:list|studio|show(?:\s+\S*)?))?|hub|jobs|todo|btw(?:\s+[\s\S]*)?|skills|help|status)\s*$/i;
 
 export function isReadOnlySlashCommand(rawText: string): boolean {
   return READONLY_SLASH_CMD_RE.test(rawText.trim());
@@ -47,147 +54,12 @@ export function extractIncomingHostInput(event: any): { text: string; inputId: s
 export interface SyncWaitHandle { sessionId: string; flowId: string; ws: ManagedWorkspace; detach: (payload: Record<string, unknown>) => void; }
 export interface RemoteWatchEntry { flowId: string; sessionId: string; ws: ManagedWorkspace; minRev: number; timer: ReturnType<typeof setInterval>; }
 
-export function isAdvisorAgentCtx(ctx: any): boolean {
-  if (!ctx || typeof ctx !== "object") return false;
-  if (ctx.isAdvisor === true) return true;
-  const agent = ctx.agent;
-  if (typeof agent === "string") return /\b(?:advisor|watchdog)\b/i.test(agent);
-  if (agent && typeof agent === "object") {
-    const raw = [agent.id, agent.name, agent.kind, agent.role, agent.type].filter((v): v is string => typeof v === "string").join(" ");
-    return /\b(?:advisor|watchdog)\b/i.test(raw);
-  }
-  return false;
-}
-
-export type NonHumanTurnOrigin = "advisor" | "extension" | "unknown";
-
-function extractBranchMessages(event: any, ctx: any): any[] {
-  const rawList: any[] = Array.isArray(event?.messages)
-    ? event.messages
-    : (Array.isArray(ctx?.sessionManager?.getBranch?.()) ? ctx.sessionManager.getBranch() : []);
-  const out: any[] = [];
-  for (const raw of rawList) {
-    const m = raw?.type === "message" && raw.message ? raw.message : raw;
-    if (!m || typeof m !== "object") continue;
-    const customType = String(m.customType ?? raw?.customType ?? "").toLowerCase();
-    const isSpecialCustom = customType === "advisor" || customType.startsWith("advisor-") || customType === "omp-enhance-flow-event";
-    if (!m.role && !isSpecialCustom) continue;
-    out.push({ ...m, ...(customType ? { customType } : {}) });
-  }
-  return out;
-}
-
-function isRetryableAssistantMessage(m: any): boolean {
-  if (!m || m.role !== "assistant") return false;
-  const sr = String(m.stopReason ?? "").toLowerCase();
-  if (sr === "length" || sr === "error" || sr === "aborted") return true;
-  const content = m.content;
-  if (typeof content === "string") return content.trim().length === 0;
-  if (!Array.isArray(content) || content.length === 0) return true;
-  const hasVisibleText = content.some((p: any) =>
-    (typeof p === "string" ? p : p?.type === "text" ? p.text ?? "" : "").trim().length > 0,
-  );
-  const hasToolCall = content.some((p: any) =>
-    p?.type === "toolCall" || p?.type === "toolUse" || p?.type === "tool_use",
-  );
-  return !hasVisibleText && !hasToolCall;
-}
-
-function countBranchUserMessages(event: any, ctx: any): number {
-  let count = 0;
-  for (const m of extractBranchMessages(event, ctx)) {
-    if (m?.role === "user") count += 1;
-  }
-  return count;
-}
-
-function isHostContinuationAssistant(m: any): boolean {
-  if (!m || m.role !== "assistant") return false;
-  if (isRetryableAssistantMessage(m)) return true;
-  // Also allow OMP smart unexpected-stop continuations where an assistant stopped with visible text and no tool calls.
-  const content = m.content;
-  if (Array.isArray(content)) {
-    const hasToolCall = content.some((p: any) =>
-      p?.type === "toolCall" || p?.type === "toolUse" || p?.type === "tool_use",
-    );
-    if (hasToolCall) return false;
-  }
-  return true;
-}
-
-export function isHostAutoRetryTail(event: any, ctx: any): boolean {
-  const msgs = extractBranchMessages(event, ctx);
-  let lastUserIdx = -1;
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i]?.role === "user") { lastUserIdx = i; break; }
-  }
-  if (lastUserIdx < 0) return false;
-  const tail = msgs.slice(lastUserIdx + 1);
-  if (tail.length === 0) return false;
-  let sawDeveloperRetry = false;
-  for (let i = 0; i < tail.length; i++) {
-    const m = tail[i];
-    const ct = String(m?.customType ?? "").toLowerCase();
-    if (ct === "advisor" || ct.startsWith("advisor-") || ct === "omp-enhance-flow-event" || m?.role === "advisor" || m?.role === "custom") {
-      return false;
-    }
-    if (m?.role === "developer") {
-      if (i === 0 || !isHostContinuationAssistant(tail[i - 1])) return false;
-      sawDeveloperRetry = true;
-    }
-  }
-  return sawDeveloperRetry;
-}
-
-function hasDisallowedOriginMessage(msgs: readonly any[]): boolean {
-  for (const m of msgs) {
-    const ct = String(m?.customType ?? "").toLowerCase();
-    if (ct === "advisor" || ct.startsWith("advisor-") || ct === "omp-enhance-flow-event" || m?.role === "advisor" || m?.role === "custom") {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isHostAutoRetryAgentEnd(event: any, ctx: any): boolean {
-  if (detectNonHumanTurnOrigin(event, ctx) !== null || detectNonHumanTurnOrigin(undefined, ctx) !== null) return false;
-  const branchMsgs = extractBranchMessages(undefined, ctx);
-  const evMsgs = extractBranchMessages(event, undefined);
-  const fullMsgs = branchMsgs.length > 0 ? branchMsgs : evMsgs;
-  let lastUserIdx = -1;
-  for (let i = fullMsgs.length - 1; i >= 0; i--) {
-    if (fullMsgs[i]?.role === "user") { lastUserIdx = i; break; }
-  }
-  const tail = lastUserIdx >= 0 ? fullMsgs.slice(lastUserIdx + 1) : [];
-  if (hasDisallowedOriginMessage(tail) || hasDisallowedOriginMessage(evMsgs)) return false;
-  const lastEv = evMsgs[evMsgs.length - 1];
-  const lastBranch = tail[tail.length - 1];
-  if (event?.willContinue === true) {
-    const last = lastEv ?? lastBranch;
-    if (last?.role === "developer") {
-      const prev = lastEv ? evMsgs[evMsgs.length - 2] : tail[tail.length - 2];
-      return !prev || isHostContinuationAssistant(prev);
-    }
-    if (last?.role === "assistant") return isHostContinuationAssistant(last);
-    return isHostAutoRetryTail(event, ctx) || isHostAutoRetryTail(undefined, ctx);
-  }
-  // Without willContinue=true, only treat as mid-retry if an unanswered developer continuation prompt is at the very end.
-  return lastBranch?.role === "developer" && isHostAutoRetryTail(undefined, ctx);
-}
-
-export function detectNonHumanTurnOrigin(event: any, ctx: any): "advisor" | "extension" | null {
-  const explicit = String(event?.triggerReason ?? ctx?.turnOrigin ?? "").toLowerCase();
-  if (explicit === "advisor" || explicit === "watchdog") return "advisor";
-  if (explicit === "extension") return "extension";
-  const msgs = extractBranchMessages(event, ctx);
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    const customType = String(m?.customType ?? "").toLowerCase();
-    if (customType === "advisor" || customType.startsWith("advisor-") || m?.role === "advisor") return "advisor";
-    if (customType === "omp-enhance-flow-event") return "extension";
-    if (m?.role === "user") return null;
-  }
-  return null;
+interface OpenPendingInput {
+  ws: ManagedWorkspace;
+  flowId: string;
+  inputId: string;
+  text: string;
+  phase: "queued" | "starting" | "bound";
 }
 
 export class FlowInputSyncCoordinator {
@@ -195,153 +67,50 @@ export class FlowInputSyncCoordinator {
   private readonly syncWaitsBySession = new Map<string, SyncWaitHandle>();
   private readonly userTurnKeyBySession = new Map<string, string>();
   private readonly userTextBySession = new Map<string, string>();
-  private readonly lastInputIdBySession = new Map<string, string>();
-  private readonly openInputFlowBySession = new Map<string, { ws: ManagedWorkspace; flowId: string; inputId: string; awaitingNextTurn: boolean }>();
+  private readonly lastInputBySession = new Map<string, { inputId: string; text: string }>();
+  private readonly openInputsBySession = new Map<string, OpenPendingInput[]>();
   private readonly remoteWatches = new Map<string, RemoteWatchEntry>();
-  private readonly btwReadOnlySessions = new Set<string>();
-  private readonly humanInputSeqBySession = new Map<string, number>();
-  private readonly lastTurnHumanSeqBySession = new Map<string, number>();
-  private readonly lastCompletedUserKeyBySession = new Map<string, string>();
-  private readonly nonHumanTurnOriginBySession = new Map<string, NonHumanTurnOrigin>();
-  private readonly nonHumanSetAtUserCountBySession = new Map<string, number>();
-  private readonly awaitingHumanUserMsgBySession = new Set<string>();
-  private readonly turnActiveBySession = new Set<string>();
-  private readonly pendingHostAutoRetryBySession = new Set<string>();
+  private readonly turns = new ForegroundTurns();
 
-  private setNonHumanOrigin(sessionId: string, origin: NonHumanTurnOrigin, ctx?: any, event?: any): void {
-    this.nonHumanTurnOriginBySession.set(sessionId, origin);
-    this.nonHumanSetAtUserCountBySession.set(sessionId, countBranchUserMessages(event, ctx));
-  }
-  private clearNonHumanOrigin(sessionId: string): void {
-    this.nonHumanTurnOriginBySession.delete(sessionId);
-    this.nonHumanSetAtUserCountBySession.delete(sessionId);
+  isBtwTurn(sessionId: string): boolean { return this.turns.isBtwTurn(sessionId); }
+  getNonHumanTurnOrigin(sessionId: string, ctx?: any) { return this.turns.origin(sessionId, ctx); }
+
+  private bindInput(sessionId: string, text: string, phase: "starting" | "bound"): string | undefined {
+    const item = this.openInputsBySession.get(sessionId)?.find((p) => p.phase !== "bound" && p.text === text);
+    if (item) item.phase = phase;
+    return item?.inputId;
   }
 
-  markBtwTurn(sessionId: string): void { this.btwReadOnlySessions.add(sessionId); }
-  isBtwTurn(sessionId: string): boolean { return this.btwReadOnlySessions.has(sessionId); }
-  clearBtwTurn(sessionId: string): void { this.btwReadOnlySessions.delete(sessionId); }
+  getBoundInputId(sessionId: string): string | undefined {
+    const id = this.turns.currentInputId(sessionId);
+    return this.openInputsBySession.get(sessionId)?.find((p) => p.inputId === id && p.phase !== "queued")?.inputId;
+  }
 
   markForegroundTurnStart(sessionId: string, opts: { event?: any; ctx?: any; userTurnKey?: string | null }): void {
-    this.turnActiveBySession.add(sessionId);
-    const hadPendingRetry = this.pendingHostAutoRetryBySession.delete(sessionId);
-    const curSeq = this.humanInputSeqBySession.get(sessionId) ?? 0;
-    const prevSeq = this.lastTurnHumanSeqBySession.get(sessionId) ?? 0;
-    const hasNewInputHook = curSeq > prevSeq;
-    const prevCompletedKey = this.lastCompletedUserKeyBySession.get(sessionId);
-    const hasNewUserTurnKey = Boolean(opts.userTurnKey && opts.userTurnKey !== prevCompletedKey);
-    const explicitNonHuman = detectNonHumanTurnOrigin(opts.event, opts.ctx);
-    if (hasNewInputHook || (hasNewUserTurnKey && !explicitNonHuman)) {
-      this.lastTurnHumanSeqBySession.set(sessionId, curSeq);
-      this.clearNonHumanOrigin(sessionId);
-      if (hasNewInputHook && explicitNonHuman) {
-        // Branch still ends at prior advisor/extension until message_end(user) commits the new prompt.
-        this.awaitingHumanUserMsgBySession.add(sessionId);
-      }
-    } else if (explicitNonHuman) {
-      this.awaitingHumanUserMsgBySession.delete(sessionId);
-      this.setNonHumanOrigin(sessionId, explicitNonHuman, opts.ctx, opts.event);
-    } else if (hadPendingRetry || isHostAutoRetryTail(opts.event, opts.ctx)) {
-      if (this.nonHumanTurnOriginBySession.get(sessionId) === "unknown") {
-        this.clearNonHumanOrigin(sessionId);
-      }
-    } else if (prevCompletedKey && (!opts.userTurnKey || opts.userTurnKey === prevCompletedKey)) {
-      this.setNonHumanOrigin(sessionId, "unknown", opts.ctx, opts.event);
-    }
+    const incoming = this.lastInputBySession.get(sessionId);
+    const last = hostMessages(opts.event?.messages).at(-1);
+    const direct = opts.event?.userMessage ?? opts.event?.prompt ?? (last?.role === "user" ? last : undefined);
+    const text = typeof direct === "string" ? direct.trim() : visibleText(direct);
+    this.turns.start(sessionId, opts.event, opts.ctx, {
+      prompt: text, inputId: this.bindInput(sessionId, text, "starting") ?? (incoming?.text === text ? incoming.inputId : undefined),
+    });
   }
   observeHostTurnEvent(sessionId: string, eventName: "agent_start" | "turn_start" | "message_end", event: any, ctx?: any): void {
-    if (eventName === "message_end") {
-      const m = event?.message ?? event;
-      const ct = String(m?.customType ?? event?.customType ?? "").toLowerCase();
-      if (m?.role === "user") {
-        this.awaitingHumanUserMsgBySession.delete(sessionId);
-        this.pendingHostAutoRetryBySession.delete(sessionId);
-        this.turnActiveBySession.add(sessionId);
-        this.clearNonHumanOrigin(sessionId);
-        const curSeq = this.humanInputSeqBySession.get(sessionId) ?? 0;
-        this.lastTurnHumanSeqBySession.set(sessionId, curSeq);
-      } else if (ct === "advisor" || ct.startsWith("advisor-") || m?.role === "advisor") {
-        this.awaitingHumanUserMsgBySession.delete(sessionId);
-        this.pendingHostAutoRetryBySession.delete(sessionId);
-        this.setNonHumanOrigin(sessionId, "advisor", ctx, event);
-      } else if (ct === "omp-enhance-flow-event" && this.nonHumanTurnOriginBySession.get(sessionId) !== "advisor") {
-        this.awaitingHumanUserMsgBySession.delete(sessionId);
-        this.pendingHostAutoRetryBySession.delete(sessionId);
-        this.setNonHumanOrigin(sessionId, "extension", ctx, event);
-      } else if (m?.role === "developer" && this.nonHumanTurnOriginBySession.get(sessionId) === "unknown") {
-        if (isHostAutoRetryTail(undefined, ctx)) {
-          this.clearNonHumanOrigin(sessionId);
-        }
-      }
-      return;
-    }
-    const curSeq = this.humanInputSeqBySession.get(sessionId) ?? 0;
-    const prevSeq = this.lastTurnHumanSeqBySession.get(sessionId) ?? 0;
-    if (curSeq > prevSeq) {
-      this.pendingHostAutoRetryBySession.delete(sessionId);
-      this.turnActiveBySession.add(sessionId);
-      this.lastTurnHumanSeqBySession.set(sessionId, curSeq);
-      this.clearNonHumanOrigin(sessionId);
-      if (detectNonHumanTurnOrigin(event, ctx)) this.awaitingHumanUserMsgBySession.add(sessionId);
-      return;
-    }
-    if (this.awaitingHumanUserMsgBySession.has(sessionId)) {
-      this.turnActiveBySession.add(sessionId);
-      return;
-    }
-    const explicit = detectNonHumanTurnOrigin(event, ctx);
-    if (explicit) {
-      this.pendingHostAutoRetryBySession.delete(sessionId);
-      this.turnActiveBySession.add(sessionId);
-      this.setNonHumanOrigin(sessionId, explicit, ctx, event);
-      return;
-    }
-    if (this.pendingHostAutoRetryBySession.has(sessionId) || isHostAutoRetryTail(event, ctx)) {
-      if (eventName === "agent_start") this.pendingHostAutoRetryBySession.delete(sessionId);
-      this.turnActiveBySession.add(sessionId);
-      if (this.nonHumanTurnOriginBySession.get(sessionId) === "unknown") {
-        this.clearNonHumanOrigin(sessionId);
-      }
-      return;
-    }
-    if (!this.turnActiveBySession.has(sessionId) && this.lastCompletedUserKeyBySession.has(sessionId)) {
-      this.turnActiveBySession.add(sessionId);
-      if (!this.nonHumanTurnOriginBySession.has(sessionId)) {
-        this.setNonHumanOrigin(sessionId, "unknown", ctx, event);
-      }
-    }
-  }
-  getNonHumanTurnOrigin(sessionId: string, ctx?: any): NonHumanTurnOrigin | null {
-    const live = ctx ? detectNonHumanTurnOrigin(undefined, ctx) : null;
-    if (live === "advisor") return "advisor";
-    const tracked = this.nonHumanTurnOriginBySession.get(sessionId);
-    if (tracked && ctx) {
-      const setCount = this.nonHumanSetAtUserCountBySession.get(sessionId);
-      if (setCount !== undefined && countBranchUserMessages(undefined, ctx) > setCount && live === null) {
-        this.clearNonHumanOrigin(sessionId);
-        return null;
-      }
-    }
-    if (tracked === "advisor") return "advisor";
-    if (tracked === "extension" || live === "extension") return "extension";
-    if (tracked === "unknown") {
-      if (ctx && isHostAutoRetryTail(undefined, ctx)) {
-        this.clearNonHumanOrigin(sessionId);
-        return null;
-      }
-      return "unknown";
-    }
-    return null;
+    if (eventName !== "message_end") return this.turns.start(sessionId, event, ctx);
+    const message = hostMessages([event])[0];
+    const text = message?.role === "user" ? visibleText(message) : undefined;
+    const incoming = this.lastInputBySession.get(sessionId);
+    const bound = text ? this.bindInput(sessionId, text, "bound") : undefined;
+    this.turns.message(sessionId, event, ctx, bound ?? (incoming && incoming.text === text ? incoming.inputId : undefined));
   }
 
   setCurrentUserTurn(sessionId: string, turnKey: string, userText?: string): void {
     this.userTurnKeyBySession.set(sessionId, turnKey);
     if (userText?.trim()) this.userTextBySession.set(sessionId, userText.trim());
-    const open = this.openInputFlowBySession.get(sessionId);
-    if (open?.awaitingNextTurn) open.awaitingNextTurn = false;
   }
   getCurrentUserTurn(sessionId: string): string | null { return this.userTurnKeyBySession.get(sessionId) ?? null; }
   getCurrentUserText(sessionId: string): string | null { return this.userTextBySession.get(sessionId) ?? null; }
-  getLastInputId(sessionId: string): string | null { return this.lastInputIdBySession.get(sessionId) ?? null; }
+  getLastInputId(sessionId: string): string | null { return this.lastInputBySession.get(sessionId)?.inputId ?? null; }
   registerSyncWait(handle: SyncWaitHandle): () => void {
     this.syncWaitsBySession.set(handle.sessionId, handle);
     return () => { if (this.syncWaitsBySession.get(handle.sessionId) === handle) this.syncWaitsBySession.delete(handle.sessionId); };
@@ -356,11 +125,7 @@ export class FlowInputSyncCoordinator {
     if (!incoming || isReadOnlySlashCommand(incoming.text)) return;
     const { originWs, allWorkspaces } = resolveWorkspaces(ctx);
     const sid = originWs.getSessionId(ctx);
-    this.humanInputSeqBySession.set(sid, (this.humanInputSeqBySession.get(sid) ?? 0) + 1);
-    this.awaitingHumanUserMsgBySession.add(sid);
-    this.pendingHostAutoRetryBySession.delete(sid);
-    this.clearNonHumanOrigin(sid);
-    this.lastInputIdBySession.set(sid, incoming.inputId);
+    this.lastInputBySession.set(sid, incoming);
     this.userTextBySession.set(sid, incoming.text);
 
     const activeWait = this.syncWaitsBySession.get(sid);
@@ -408,11 +173,20 @@ export class FlowInputSyncCoordinator {
     // Potential mid-flight interruption (supplement / revise / pause / cancel / ambiguous): hold premature completion until adjudicated.
     if (!target.ws.store.isClosed()) {
       try {
-        target.ws.store.recordPendingFlowInput({
+        const saved = target.ws.store.recordPendingFlowInput({
           inputId: incoming.inputId, flowId: target.flowId, sessionId: sid, text: incoming.text, classification: cls,
         });
-        this.openInputFlowBySession.set(sid, { ws: target.ws, flowId: target.flowId, inputId: incoming.inputId, awaitingNextTurn: Boolean(activeWait) });
-      } catch {}
+        if (saved?.status === "pending") {
+          const queue = this.openInputsBySession.get(sid) ?? [];
+          if (!queue.some((p) => p.inputId === saved.inputId)) {
+            queue.push({ ...target, inputId: saved.inputId, text: saved.text, phase: "queued" });
+          }
+          this.openInputsBySession.set(sid, queue);
+        } else if (!saved) throw new Error("No matching Flow checkpoint for incoming input");
+      } catch (error) {
+        recordDiagnostic("input:record", "未能持久化插话，无法保证交付已暂停。", { cwd: target.ws.cwd, error });
+        ctx?.ui?.notify?.("插话保存失败，无法保证交付已暂停。请检查任务状态并重试。", "warning");
+      }
     }
 
     if (activeWait) {
@@ -434,34 +208,70 @@ export class FlowInputSyncCoordinator {
     }
   }
 
-  onForegroundTurnEnd(sessionId: string, ctx?: any, event?: any): void {
-    const wasHumanTurn = !this.nonHumanTurnOriginBySession.has(sessionId);
-    const continuingRetry = wasHumanTurn && isHostAutoRetryAgentEnd(event, ctx);
-    this.btwReadOnlySessions.delete(sessionId);
-    this.turnActiveBySession.delete(sessionId);
-    this.awaitingHumanUserMsgBySession.delete(sessionId);
-    const curKey = this.userTurnKeyBySession.get(sessionId);
-    if (curKey) this.lastCompletedUserKeyBySession.set(sessionId, curKey);
-    this.clearNonHumanOrigin(sessionId);
-    if (continuingRetry) {
-      this.pendingHostAutoRetryBySession.add(sessionId);
-      return;
-    }
-    this.pendingHostAutoRetryBySession.delete(sessionId);
-    const open = this.openInputFlowBySession.get(sessionId);
-    if (!open || open.awaitingNextTurn) return;
-    this.openInputFlowBySession.delete(sessionId);
-    if (!open.ws.store.isClosed()) {
-      try {
-        open.ws.store.resolvePendingFlowInput(open.flowId, { inputId: open.inputId, classification: "query", status: "resolved" });
-        if (open.ws.store.listOpenPendingFlowInputs(open.flowId).length === 0) {
-          const cp = open.ws.store.getFlowCheckpoint(open.flowId);
-          if (cp?.status === "interrupted" && snapshotFromCheckpoint(cp, open.ws.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX)) {
-            void open.ws.resumeManagedFlow(ctx ?? { cwd: open.ws.cwd, hasUI: false }, Boolean(ctx?.hasUI), undefined, open.ws, open.flowId).catch(() => {});
-          }
+  onForegroundTurnEnd(sessionId: string, ctx?: any, event?: any) {
+    const inspected = inspectForegroundTurnEnd(event);
+    const currentId = this.getBoundInputId(sessionId);
+    const origin = this.turns.end(sessionId, event, ctx);
+    const queue = this.openInputsBySession.get(sessionId);
+    if (!queue || origin === "retry") return inspected;
+
+    // OMP may consume several queued user messages in one agent run. Associate each
+    // bound input with its own answer, never a later answer following an empty attempt.
+    const answers = new Map<string, typeof inspected>();
+    const bound = queue.filter((p) => p.phase !== "queued").reverse();
+    const collectAnswers = (messages: any[], fromEvent: boolean) => {
+      const unmatched = [...bound];
+      let end = messages.length;
+      for (let i = messages.length - 1; i >= 0 && unmatched.length; i--) {
+        if (messages[i].role !== "user") continue;
+        const text = visibleText(messages[i]);
+        const index = unmatched.findIndex((p) => p.text === text);
+        if (index >= 0) {
+          const item = unmatched.splice(index, 1)[0]!;
+          if (!answers.has(item.inputId)) answers.set(item.inputId, fromEvent && end === messages.length
+            ? inspected : inspectForegroundTurnEnd({ messages: messages.slice(i, end) }));
         }
-      } catch {}
+        end = i;
+      }
+    };
+    const delta = hostMessages(event?.messages);
+    collectAnswers(delta, true);
+    // A user-less delta belongs only to the current user, who may have no hold. Older items
+    // need their own branch evidence, even if the final reply was visible.
+    if (!delta.some((m) => m.role === "user") && currentId) answers.set(currentId, inspected);
+    if (answers.size < bound.length) collectAnswers(hostMessages(ctx?.sessionManager?.getBranch?.()), false);
+    // The database owns unresolved holds. Once an attempt ends, a later unrelated
+    // foreground answer must not acknowledge a failed attempt.
+    const queued = queue.filter((p) => p.phase === "queued");
+    if (queued.length) this.openInputsBySession.set(sessionId, queued);
+    else this.openInputsBySession.delete(sessionId);
+    for (const item of queue) {
+      if (item.phase === "queued" || item.ws.store.isClosed()) continue;
+      const answer = answers.get(item.inputId);
+      const { ws, flowId, inputId } = item;
+      try {
+        const pending = ws.store.listOpenPendingFlowInputs(flowId).find((p) => p.inputId === inputId && p.sessionId === sessionId);
+        if (!pending) continue;
+        const canAnswer = origin === "human" && answer?.hasVisibleText && !answer.failedOrAborted && !answer.truncatedLength && !answer.hasFlowMutation;
+        if (!canAnswer || !ws.store.resolvePendingFlowInput(flowId, { inputId, sessionId, classification: "query" })) {
+          const action = pending.classification === "pause" || pending.classification === "cancel"
+            ? `尚未确认 ${pending.classification} 已执行` : "未收到可确认的答复或执行结果";
+          const message = `Flow ${flowId} 的插话仍待处理（${action}）。已保留交付，需继续处理或重试。`;
+          recordDiagnostic("input:held", message, { cwd: ws.cwd });
+          ctx?.ui?.notify?.(message, "warning");
+          continue;
+        }
+        if (ws.store.listOpenPendingFlowInputs(flowId).length) continue;
+        const cp = ws.store.getFlowCheckpoint(flowId);
+        if (cp?.status === "interrupted" && snapshotFromCheckpoint(cp, ws.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX)) {
+          void ws.resumeManagedFlow(ctx ?? { cwd: ws.cwd, hasUI: false }, Boolean(ctx?.hasUI), undefined, ws, flowId)
+            .catch((error) => recordDiagnostic("input:resume", "待判输入已处理，但恢复交付失败。", { cwd: ws.cwd, error }));
+        }
+      } catch (error) {
+        recordDiagnostic("input:settle", "未能确认待判输入处理结果。", { cwd: ws.cwd, error });
+      }
     }
+    return inspected;
   }
 
   watchRemoteFlowSettlement(input: {
@@ -497,6 +307,11 @@ export class FlowInputSyncCoordinator {
     for (const w of this.remoteWatches.values()) clearInterval(w.timer);
     this.remoteWatches.clear();
     this.syncWaitsBySession.clear();
+    this.openInputsBySession.clear();
+    this.turns.clear();
+    this.lastInputBySession.clear();
+    this.userTurnKeyBySession.clear();
+    this.userTextBySession.clear();
   }
 }
 

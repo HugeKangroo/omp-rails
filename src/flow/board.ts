@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { FlowBoardEntry, FlowEvent, FlowMachineState, FlowNodeSpec, NodeBrief } from "../core/graph-types.ts";
-import { hashFileExactSync, snapshotWorkspace } from "../core/fs.ts";
+import { verifyArtifactDigest, snapshotWorkspace } from "../core/fs.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, Mandate, RoleSpec, VerificationScope } from "../core/types.ts";
@@ -118,7 +118,7 @@ export function isNodeValidlyReused(state: FlowMachineState, nodeId: string, tar
   const shaEntries = Object.entries(att.artifactShas);
   if (shaEntries.length === 0 && (ho?.externalSources?.length ?? 0) === 0) return false;
   for (const [rel, expectedSha] of shaEntries) {
-    if (hashFileExactSync(path.resolve(state.cwd, rel))?.sha256 !== expectedSha) return false;
+    if (!verifyArtifactDigest(path.resolve(state.cwd, rel), { sha256: expectedSha }).ok) return false;
   }
   if (att.fromGoal !== undefined && att.toGoal !== undefined) {
     if (!sameTokenSeq(extractOrderedSemanticTokens(att.fromGoal), extractOrderedSemanticTokens(att.toGoal))) return false;
@@ -205,6 +205,11 @@ export function finalizeMandateOrBlockState(state: FlowMachineState, store: Enha
   const extraAcceptance = state.spec.nodes.filter((n) => state.nodes[n.id]?.status !== "skipped").flatMap((n) => (n.brief && typeof n.brief === "object" ? n.brief.acceptance : []));
   const diskErr = verifyFinalFlowContracts({ cwd: verificationCwd ?? state.cwd, mandate: guard.latestMandate, initialMandateRev: state.initialMandateRev, roles, extraCoverage: state.spec.nodes.flatMap((n) => n.expectedCoverage ?? []), extraContracts: state.spec.nodes.flatMap((n) => n.evidenceContracts ?? []), extraAcceptance, finalEnvelope, scopes: scopes.length > 0 ? scopes : [finalEnvelope?.verificationScope] });
   if (diskErr) return { ...state, status: "failed", reason: diskErr };
+  return state;
+}
+
+// The mandate remains open throughout late-input adjudication, verification and landing.
+export function completeDeliveredMandate(state: FlowMachineState, store: EnhanceStore, mandateId: string, finalEnvelope: HandoffEnvelope | null): FlowMachineState {
   const done = store.completeMandate(mandateId, finalEnvelope?.mandateRev);
   if (done || !finalEnvelope || store.getMandate(mandateId)?.rev === finalEnvelope.mandateRev) return state;
   return { ...state, status: "blocked", reason: `Mandate revised before completion (expected rev ${finalEnvelope?.mandateRev ?? "?"}).` };

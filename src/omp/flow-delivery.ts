@@ -1,7 +1,9 @@
+import { collectEnvelopeExpectations, publishedEnvelopes } from "../flow/delivery-verify.ts";
+import { verifyPublishedArtifact, type PublishedTarget } from "../flow/delivery-target.ts";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
-import { hashFileExactSync, normalizeRelPath } from "../core/fs.ts";
+import { snapshotSinglePathSync, verifyArtifactDigest, normalizeRelPath } from "../core/fs.ts";
 import { computeSettlementKey, projectDeadCheckpointAsInterrupted, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
 import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
@@ -81,23 +83,23 @@ interface LiveMediaArtifact { path: string; sha256: string; byteSize: number; }
 interface DriftedArtifactRecord { path: string; expectedSha256: string; status: "missing" | "modified"; actualSha256?: string; }
 
 function resolveLiveDeliveredInventory(
-  cwd: string, activeEnvs: readonly HandoffEnvelope[], inheritedChecks: readonly import("../core/types.ts").VerificationCheckItem[] | undefined, negatedSet: ReadonlySet<string>,
+  cwd: string, activeEnvs: readonly HandoffEnvelope[], inheritedChecks: readonly import("../core/types.ts").VerificationCheckItem[] | undefined, negatedSet: ReadonlySet<string>, target?: PublishedTarget,
 ): { liveAll: LiveMediaArtifact[]; liveMedia: LiveMediaArtifact[]; drifted: DriftedArtifactRecord[] } {
   const agg = aggregatePendingVerification(activeEnvs, { inheritedChecks });
-  const metaByPath = new Map<string, { sha256: string; digestKind?: string; role?: string }>();
-  for (const e of activeEnvs) for (const a of e.artifacts) if (a.role !== "inspected") metaByPath.set(a.path, { sha256: a.sha256, digestKind: a.digestKind, role: a.role });
   const liveAll: LiveMediaArtifact[] = [], liveMedia: LiveMediaArtifact[] = [], drifted: DriftedArtifactRecord[] = [];
+  const { expectedDeleted } = collectEnvelopeExpectations(activeEnvs);
+  for (const rel of expectedDeleted) {
+    const live = verifyPublishedArtifact(cwd, rel, null, target);
+    if (!live.ok) drifted.push({ path: rel, expectedSha256: "(deleted)", status: "modified" });
+  }
   for (const s of agg.sourceArtifacts) {
     if (negatedSet.has(s.path.toLowerCase())) continue;
-    const meta = metaByPath.get(s.path);
-    const expSha = meta?.sha256 ?? s.sha256;
-    const live = hashFileExactSync(path.resolve(cwd, s.path));
-    if (!live) { drifted.push({ path: s.path, expectedSha256: expSha, status: "missing" }); continue; }
-    if (meta?.digestKind !== "stat_fingerprint" && expSha && live.sha256 !== expSha) {
-      drifted.push({ path: s.path, expectedSha256: expSha, actualSha256: live.sha256, status: "modified" });
+    const live = verifyPublishedArtifact(cwd, s.path, s, target);
+    if (!live.ok || live.byteSize === undefined) {
+      drifted.push({ path: s.path, expectedSha256: s.sha256, actualSha256: live.actualDigest, status: live.reason === "missing" ? "missing" : "modified" });
       continue;
     }
-    const item: LiveMediaArtifact = { path: s.path, sha256: live.sha256, byteSize: live.byteSize };
+    const item: LiveMediaArtifact = { path: s.path, sha256: s.sha256, byteSize: live.byteSize };
     liveAll.push(item);
     if (CREATIVE_MEDIA_EXT_RE.test(s.path)) liveMedia.push(item);
   }
@@ -113,9 +115,9 @@ function buildCandidateComparison(
   for (const e of uniqEnvs) {
     for (const a of e.artifacts) {
       if (changedMap.has(a.path) || preservedMap.has(a.path) || !CREATIVE_MEDIA_EXT_RE.test(a.path)) continue;
-      const h = hashFileExactSync(path.resolve(cwd, a.path));
-      if (h && (a.digestKind === "stat_fingerprint" || h.sha256 === a.sha256)) {
-        preservedMap.set(a.path, { path: a.path, sha256: h.sha256, byteSize: h.byteSize });
+      const h = verifyArtifactDigest(path.resolve(cwd, a.path), a);
+      if (h.ok && h.byteSize !== undefined) {
+        preservedMap.set(a.path, { path: a.path, sha256: a.sha256, byteSize: h.byteSize });
       }
     }
   }
@@ -127,7 +129,7 @@ function buildCandidateComparison(
       const sibRel = normalizeRelPath(dirRel === "." ? name : path.posix.join(dirRel.replaceAll("\\", "/"), name));
       if (changedMap.has(sibRel) || preservedMap.has(sibRel) || path.extname(name).toLowerCase() !== candExt) continue;
       if (!isVariantSiblingStem(sibRel, cand.path)) continue;
-      const h = hashFileExactSync(path.join(dirAbs, name));
+      const h = snapshotSinglePathSync(path.join(dirAbs, name));
       if (h) preservedMap.set(sibRel, { path: sibRel, sha256: h.sha256, byteSize: h.byteSize });
     }
   }
@@ -170,9 +172,13 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
       }
     } catch {}
   }
-  const activeEnvs = mandate && mandate.rev > 1 ? filterActiveRevisionEnvelopes(uniqEnvs, mandate.rev, reusedIds) : uniqEnvs;
+  const active = mandate && mandate.rev > 1 ? filterActiveRevisionEnvelopes(uniqEnvs, mandate.rev, reusedIds) : uniqEnvs;
+  const activeEnvs = publishedEnvelopes(rawMsJson, active);
   const negatedSet = new Set(mandate ? extractAcceptanceFileRefs(mandate.acceptance).negated.map((p) => p.toLowerCase()) : []);
-  const inv = resolveLiveDeliveredInventory(ws.cwd, activeEnvs, cpSnap?.inheritedVerificationChecks, negatedSet);
+  const target = cpSnap?.graphSnapshot ?? (typeof rec.mergedRef === "string"
+    ? { mergedRef: rec.mergedRef, mergedCommitSha: typeof rec.mergedCommitSha === "string" ? rec.mergedCommitSha : null }
+    : undefined);
+  const inv = resolveLiveDeliveredInventory(ws.cwd, activeEnvs, cpSnap?.inheritedVerificationChecks, negatedSet, target);
   const deliveredArtifacts = inv.liveAll.map((a) => a.path);
   const driftedSet = new Set(inv.drifted.map((d) => d.path));
   const historicalArtifacts = extractDeliveredArtifactPaths(uniqEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !deliveredArtifacts.includes(p) && !driftedSet.has(p));
@@ -181,7 +187,7 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
     const k = c.handoffId ?? `${c.targetRole}:${c.returnedAt}`;
     if (!seenConsult.has(k)) { seenConsult.add(k); consultations.push(c); }
   }
-  const candidateComparison = buildCandidateComparison(ws.cwd, inv.liveMedia, uniqEnvs);
+  const candidateComparison = target?.mergedRef ? undefined : buildCandidateComparison(ws.cwd, inv.liveMedia, uniqEnvs);
   const supersededGoal = revisedInFlight ? (opts?.initialGoal ?? rev1?.goal) : undefined, lastRevRec = userRevisions.at(-1) ?? revisions.at(-1);
   const revisionNotice = revisedInFlight && mandate
     ? `AUTHORITATIVE USER REVISION: The user formally revised Flow "${flowId ?? "current"}" in-flight from rev ${effectiveInitialRev} to rev ${mandate.rev}${lastRevRec?.sourceSessionId ? ` (via session ${lastRevRec.sourceSessionId})` : ""}. Authoritative goal is now "${mandate.goal}"${supersededGoal ? ` (superseding "${supersededGoal}")` : ""}. Treat this rev-${mandate.rev} result as the user's latest approved delivery and report it directly — do NOT treat it as an error and do NOT re-dispatch rev ${effectiveInitialRev}.`
@@ -190,7 +196,7 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
     ? ws.store.listFlowBoardEvents(flowId).filter((e) => e.kind === "finding").map((e) => e.text.trim()).filter(Boolean) : [];
   const activeStageDraft = mandate && mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
   const effStatus = String(rec.status ?? cp?.status ?? "unknown");
-  const pendingItems = effStatus === "completed" ? aggregatePendingVerification(activeEnvs, { inheritedChecks: cpSnap?.inheritedVerificationChecks, cwd: ws.cwd }).pending : [];
+  const pendingItems = effStatus === "completed" ? aggregatePendingVerification(activeEnvs, { inheritedChecks: cpSnap?.inheritedVerificationChecks, cwd: ws.cwd, target }).pending : [];
   const effDeliveryState = inv.drifted.length > 0 && rec.status === "completed"
     ? "artifact_drift"
     : (typeof rec.deliveryState === "string" ? rec.deliveryState : (pendingItems.length > 0 ? "pending_verification" : undefined));
@@ -294,7 +300,7 @@ export function collectWaitingCandidateDigests(ws: ManagedWorkspace, mandateId: 
   const arts = env?.artifacts.length ? env.artifacts : ws.store.listArtifacts(mandateId);
   const byPath = new Map<string, string>();
   for (const a of arts) {
-    const live = hashFileExactSync(path.resolve(ws.cwd, a.path));
+    const live = snapshotSinglePathSync(path.resolve(ws.cwd, a.path));
     byPath.set(a.path, live?.sha256 ?? a.sha256);
   }
   return [...byPath.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([p, sha256]) => ({ path: p, sha256 }));

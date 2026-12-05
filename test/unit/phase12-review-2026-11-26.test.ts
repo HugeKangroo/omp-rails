@@ -1,3 +1,4 @@
+import { changedFiles } from "./delivery-fixtures.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -126,7 +127,7 @@ describe("Review 2026-11-26 Regression Suite (All 9 Findings)", () => {
         const ho: HandoffEnvelope = {
           id: "ho-w1", mandateId: mandate.id, mandateRev: 1, parentHandoffId: null,
           fromRole: "dev", toTarget: "merge", verdict: "ready", summary: "Edited shared.txt",
-          artifacts: [], verifiedFacts: [], openRisks: [], feedbackForUpstream: null, observedUsage: null, createdAt: new Date().toISOString(),
+          artifacts: changedFiles(ctx.cwd, "shared.txt"), verifiedFacts: [], openRisks: [], feedbackForUpstream: null, observedUsage: null, createdAt: new Date().toISOString(),
         };
         store.saveHandoff(ho);
         return { envelope: ho, observedCalls: [], assistantText: ho.summary, usage: null };
@@ -196,7 +197,7 @@ describe("Review 2026-11-26 Regression Suite (All 9 Findings)", () => {
         const ho: HandoffEnvelope = {
           id: `ho-${ctx.nodeId}`, mandateId: mandate.id, mandateRev: 1, parentHandoffId: null,
           fromRole: "dev", toTarget: "merge", verdict: "ready", summary: `wrote ${ctx.nodeId}`,
-          artifacts: [], verifiedFacts: [], openRisks: [], feedbackForUpstream: null, observedUsage: null, createdAt: new Date().toISOString(),
+          artifacts: changedFiles(ctx.cwd, ctx.nodeId === "w1" ? "a.txt" : "b.txt"), verifiedFacts: [], openRisks: [], feedbackForUpstream: null, observedUsage: null, createdAt: new Date().toISOString(),
         };
         store.saveHandoff(ho);
         return { envelope: ho, observedCalls: [], assistantText: ho.summary, usage: null };
@@ -238,14 +239,16 @@ describe("Review 2026-11-26 Regression Suite (All 9 Findings)", () => {
           const ho: HandoffEnvelope = {
             id: `ho-${flowId}`, mandateId: mandate.id, mandateRev: 1, parentHandoffId: null,
             fromRole: "dev", toTarget: "merge", verdict: "ready", summary: `set ${candidateContent}`,
-            artifacts: [], verifiedFacts: [], openRisks: [], feedbackForUpstream: null, observedUsage: null, createdAt: new Date().toISOString(),
+            artifacts: changedFiles(ctx.cwd, "check.txt"), verifiedFacts: [], openRisks: [], feedbackForUpstream: null, observedUsage: null, createdAt: new Date().toISOString(),
           };
           store.saveHandoff(ho);
           return { envelope: ho, observedCalls: [], assistantText: ho.summary, usage: null };
         },
       };
       const res = await executeFlowGraph({ cwd, store, flowId, mandate, spec, validation, roles, runner, worktreeManager: createGitWorktreeManager() });
-      const previewSha = git(cwd, ["rev-parse", `omp-enhance/${flowId}`]).trim();
+      const previewSha = res.finalState.pendingLanding?.candidateCommitSha ?? git(cwd, ["rev-parse", `omp-enhance/${flowId}`]).trim();
+      expect(git(cwd, ["show", `${previewSha}:check.txt`]).trim()).toBe(candidateContent);
+      if (res.status !== "completed") expect(git(cwd, ["branch", "--list", `omp-enhance/${flowId}`])).toBe("");
       const mainAfter = readFileSync(path.join(cwd, "check.txt"), "utf8").trim();
       store.close();
       return { res, previewSha, mainAfter };
@@ -575,6 +578,7 @@ export default function(pi: any) {
     const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st0", {}, null, null, ctx)).content[0].text).flowId;
 
     // Resuming WITHOUT nodeId when 2 nodes are waiting MUST fail cleanly without approving either!
+    await h.emit("message_end", { message: { role: "user", content: "只同意 backend，billing 另等决定" } }, ctx);
     const ambiguous = await h.tools.get("enhance_flow_control")!.execute("res-ambig", {
       action: "resume", flowId, message: "只同意 backend，billing 另等决定", wait: true,
     }, null, null, ctx);
@@ -586,6 +590,7 @@ export default function(pi: any) {
 
     // Resume ONLY approve_backend with exact user wording -> backend runs, billing stays waiting_input!
     const userReplyBackend = "只同意 backend，billing 另等决定";
+    await h.emit("message_end", { message: { role: "user", content: userReplyBackend } }, ctx);
     const resBackend = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res-be", {
       action: "resume", flowId, nodeId: "approve_backend", message: userReplyBackend, wait: true,
     }, null, null, ctx)).content[0].text);
@@ -601,6 +606,7 @@ export default function(pi: any) {
     expect(nodeMap.deploy_billing.status).toBe("pending");
 
     // Now approve billing separately -> billing runs and flow completes
+    await h.emit("message_end", { message: { role: "user", content: "billing 现在批准" } }, ctx);
     const resBilling = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res-bill", {
       action: "resume", flowId, nodeId: "approve_billing", message: "billing 现在批准", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -689,6 +695,7 @@ workflow:
       const paused = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("s1", startParams, null, null, ctx)).content[0].text);
       const callsBeforeResume = [...workerCalls];
       const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st1", {}, null, null, ctx)).content[0].text).flowId;
+      await h.emit("message_end", { message: { role: "user", content: "批准写入" } }, ctx);
       const done = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", { action: "resume", flowId, message: "批准写入", wait: true }, null, null, ctx)).content[0].text);
       await h.emit("session_shutdown", {}, ctx);
       return { paused, callsBeforeResume, done, workerCalls };

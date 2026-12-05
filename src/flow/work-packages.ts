@@ -1,11 +1,11 @@
 import path from "node:path";
-import { hashFileExactSync } from "../core/fs.ts";
+import { verifyArtifactDigest } from "../core/fs.ts";
 import {
   isWorkPackageNodeSpec, type FlowGraphPatch, type FlowMachineState, type FlowNodeRuntime, type FlowNodeSpec,
   type WorkPackageRecord, type WorkPackageStatus,
 } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
-import { globScopesMayOverlap, resolveEffectiveWritableScope } from "../core/scope.ts";
+import { globScopesMayOverlap, resolveEffectiveWritableScope, resolveDelegatedScope, resolveNodeEffectiveRole } from "../core/scope.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
 import type { LivePatchResult } from "./executor-gate.ts";
@@ -195,9 +195,9 @@ export function buildWorkPackageFreshnessNotice(cwd: string, state: FlowMachineS
   const drifted: string[] = [];
   for (const a of initHo.artifacts) {
     if (!a.sha256) continue;
-    const live = hashFileExactSync(path.resolve(cwd, a.path));
-    if (!live) drifted.push(`${a.path} (deleted since package queued)`);
-    else if (live.sha256 !== a.sha256) drifted.push(`${a.path} (sha drifted: queued=${a.sha256.slice(0, 12)} -> disk=${live.sha256.slice(0, 12)})`);
+    const live = verifyArtifactDigest(path.resolve(cwd, a.path), a);
+    if (live.reason === "missing") drifted.push(`${a.path} (deleted since package queued)`);
+    else if (!live.ok) drifted.push(`${a.path} (sha drifted: queued=${a.sha256.slice(0, 12)} -> disk=${live.actualDigest?.slice(0, 12) ?? live.reason})`);
   }
   return drifted.length ? `Work-package freshness notice: upstream artifact(s) changed on disk since "${pkg.id}" was queued (${drifted.join("; ")}). Re-read current files on disk before trusting queued brief claims.` : null;
 }
@@ -242,6 +242,13 @@ function writableTasksMayOverlap(tasks: readonly { role: RoleSpec; writableScope
     }
   }
   return false;
+}
+
+function requesterRole(state: FlowMachineState, id: string) {
+  const node = state.spec.nodes.find(n => n.id === id);
+  const role = node?.role && state.roleSnapshots?.[node.role];
+  if (!role || !node) return { ok: false as const, reason: "Cannot establish the parent role from the Flow checkpoint." };
+  return resolveNodeEffectiveRole(role, node);
 }
 
 export function createWorkPackageCoordinator(input: {
@@ -309,6 +316,15 @@ export function createWorkPackageCoordinator(input: {
         };
       }
     }
+    const parent = requesterRole(state, req.requesterNodeId);
+    const target = state.roleSnapshots?.[req.targetRole.id] ?? req.targetRole;
+    const scope = parent.ok ? resolveDelegatedScope(parent.role, target) : parent;
+    if (!scope.ok) {
+      return {
+        ok: false, status: "scope_rejected", workPackageNodeIds: [], terminalNodeId: "",
+        envelope: null, phaseEnvelopes: [], error: scope.reason,
+      };
+    }
     const seq = nextWpSequence(state);
     const slug = req.targetRole.id.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 24) || "role";
     const rootId = `wp-${seq}-${slug}`;
@@ -317,6 +333,7 @@ export function createWorkPackageCoordinator(input: {
         addNodes: [{
           id: rootId, kind: "role", role: req.targetRole.id, dependsOn: [],
           workPackageId: rootId, spawnedByNodeId: req.requesterNodeId,
+          writableScope: scope.writableScope, lockedProtected: scope.lockedProtected,
           brief: { owns: req.brief, acceptance: [...(req.acceptance ?? [])] },
         }],
       },
@@ -387,7 +404,16 @@ export function createWorkPackageCoordinator(input: {
     }
     const seq = nextWpSequence(state);
     const batchId = `wp-${seq}-batch`;
-    const overlap = writableTasksMayOverlap(req.tasks);
+    const parent = requesterRole(state, req.requesterNodeId);
+    if (!parent.ok) return fail("invalid_requester", parent.reason);
+    const scopedTasks = [];
+    for (const task of req.tasks) {
+      const role = state.roleSnapshots?.[task.role.id] ?? task.role;
+      const scope = resolveDelegatedScope(parent.role, role, task.writableScope);
+      if (!scope.ok) return fail("scope_rejected", scope.reason);
+      scopedTasks.push({ ...task, role, writableScope: scope.writableScope, lockedProtected: scope.lockedProtected });
+    }
+    const overlap = writableTasksMayOverlap(scopedTasks);
     if (req.join === "any" && overlap) {
       return fail(
         "write_collision",
@@ -400,7 +426,7 @@ export function createWorkPackageCoordinator(input: {
     const useParallelWorktree = overlap
       && gitOk
       && req.join !== "any"
-      && req.tasks.every((t) => isRoleReadOnly(t.role) || t.isolatedWorktree !== false);
+      && scopedTasks.every((t) => isRoleReadOnly(t.role) || t.isolatedWorktree !== false);
 
     const addNodes: FlowNodeSpec[] = [];
     const patchRoles = new Map<string, RoleSpec>();
@@ -408,10 +434,10 @@ export function createWorkPackageCoordinator(input: {
     const writableChildIds: string[] = [];
     let prevSerialWritableId: string | null = null;
 
-    req.tasks.forEach((task, idx) => {
+    scopedTasks.forEach((task, idx) => {
       const slug = task.role.id.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 18) || "role";
       const childId = `wp-${seq}-${idx + 1}-${slug}`;
-      const isWritable = !isRoleReadOnly(task.role);
+      const isWritable = resolveEffectiveWritableScope(task.role, task.writableScope)?.length !== 0;
       const dependsOn: string[] = [];
       let workspace: "inherit" | "worktree" = "inherit";
       if (isWritable && overlap) {
@@ -428,7 +454,8 @@ export function createWorkPackageCoordinator(input: {
       addNodes.push({
         id: childId, kind: "role", role: task.role.id, dependsOn, workspace, sessionMode: "fresh",
         workPackageId: batchId, spawnedByNodeId: req.requesterNodeId,
-        ...(task.writableScope?.length ? { writableScope: [...task.writableScope] } : {}),
+        ...(task.writableScope ? { writableScope: [...task.writableScope] } : {}),
+        ...(task.lockedProtected.length ? { lockedProtected: task.lockedProtected } : {}),
         brief: { owns: task.brief, acceptance: [...(task.acceptance ?? [])] },
       });
     });
@@ -452,6 +479,7 @@ export function createWorkPackageCoordinator(input: {
         : [...taskChildIds];
       addNodes.push({
         id: judgeNodeId, kind: "role", role: req.judgeRole.id, dependsOn: judgeDeps,
+        writableScope: [], lockedProtected: [...(parent.role.permissions.protected ?? [])],
         workspace: "inherit", sessionMode: "fresh", workPackageId: batchId, spawnedByNodeId: req.requesterNodeId,
         brief: {
           owns: "Compare all upstream subagent branch outputs with evidence and synthesize or select the best verified result.",

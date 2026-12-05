@@ -282,6 +282,7 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
         const pStart = h.tools.get("enhance_flow_start")!.execute("st-0", startParams, null, null, ctx);
         await new Promise((r) => setTimeout(r, 50));
         await h.emit("input", { id: "uin-1", text: "改做红版" }, ctx);
+        await h.emit("message_end", { message: { role: "user", content: "改做红版" } }, ctx);
         releaseBlue();
         const det = JSON.parse((await pStart).content[0].text);
         const res = JSON.parse((await h.tools.get("enhance_flow_steer")!.execute("st-rev", {
@@ -417,6 +418,7 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
     const flowId = stA.flows[0].flowId as string;
 
     // 1) Window B sends RED revision WITHOUT explicit requestId (only toolCallId="tc-red-1") + nonGoals forbidding proof.py blue
+    await hB.emit("message_end", { message: { role: "user", content: "Switch to RED" } }, ctxB);
     const rRed = JSON.parse((await hB.tools.get("enhance_flow_steer")!.execute("tc-red-1", {
       flowId, message: "Switch to RED", goal: "Deliver RED",
       nonGoals: ["Do not run proof.py blue or produce delivery/blue.ppm"],
@@ -430,6 +432,7 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
     expect(m2.constraints.some((c) => c.includes("Do not edit proof.py"))).toBe(true);
 
     // 2) Window B sends GREEN revision (rev 3)
+    await hB.emit("message_end", { message: { role: "user", content: "Switch to GREEN" } }, ctxB);
     const rGreen = JSON.parse((await hB.tools.get("enhance_flow_steer")!.execute("tc-green-1", {
       flowId, message: "Switch to GREEN", goal: "Deliver GREEN",
     }, null, null, ctxB)).content[0].text);

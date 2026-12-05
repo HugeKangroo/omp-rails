@@ -1,3 +1,4 @@
+import { changedFiles } from "./delivery-fixtures.ts";
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -179,6 +180,7 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
     expect(s1.status).toBe("waiting_input");
     const flow1 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st1", {}, null, null, ctx)).content[0].text).flowId;
 
+    await h.emit("message_end", { message: { role: "user", content: "否" } }, ctx);
     const noRes = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId: flow1, nodeId: "approve", message: "否", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -196,6 +198,7 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
     expect(s2.status).toBe("waiting_input");
     const flow2 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st2", {}, null, null, ctx)).content[0].text).flowId;
 
+    await h.emit("message_end", { message: { role: "user", content: "不能执行，预算没批。" } }, ctx);
     const denied = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r2-deny", {
       action: "resume", flowId: flow2, nodeId: "approve", message: "不能执行，预算没批。", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -203,6 +206,7 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
     expect(existsSync(path.join(cwd, "side-effect.txt"))).toBe(false);
 
     // Ambiguous neutral remark also stays paused (fail-closed)
+    await h.emit("message_end", { message: { role: "user", content: "我先同步下财务同事" } }, ctx);
     const neutral = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r2-neutral", {
       action: "resume", flowId: flow2, nodeId: "approve", message: "我先同步下财务同事", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -210,6 +214,7 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
     expect(existsSync(path.join(cwd, "side-effect.txt"))).toBe(false);
 
     // Explicit approval executes downstream once
+    await h.emit("message_end", { message: { role: "user", content: "预算已批，批准执行" } }, ctx);
     const approved = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r2-ok", {
       action: "resume", flowId: flow2, nodeId: "approve", message: "预算已批，批准执行", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -236,6 +241,7 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
     }, null, null, ctx)).content[0].text);
     expect(s4.status).toBe("waiting_input");
     const flow4 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st4", {}, null, null, ctx)).content[0].text).flowId;
+    await h.emit("message_end", { message: { role: "user", content: "不要优化均值，以 P99 延迟为准" } }, ctx);
     const inputRes = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r4-ok", {
       action: "resume", flowId: flow4, nodeId: "metric", message: "不要优化均值，以 P99 延迟为准", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -253,12 +259,12 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
           if (stepCtx.nodeId === "left") {
             if (order === "right-first") await Bun.sleep(120);
             writeText(path.join(stepCtx.cwd, "left.txt"), `left-${order}\n`);
-            return makeHandoff(stepCtx, "Wrote left.txt");
+            return makeHandoff(stepCtx, "Wrote left.txt", { artifacts: changedFiles(stepCtx.cwd, "left.txt") });
           }
           if (stepCtx.nodeId === "right") {
             if (order === "left-first") await Bun.sleep(120);
             writeText(path.join(stepCtx.cwd, "right.txt"), `right-${order}\n`);
-            return makeHandoff(stepCtx, "Wrote right.txt");
+            return makeHandoff(stepCtx, "Wrote right.txt", { artifacts: changedFiles(stepCtx.cwd, "right.txt") });
           }
           return makeHandoff(stepCtx, "ok");
         },
@@ -275,7 +281,7 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
         ],
       }, null, null, { cwd, hasUI: false })).content[0].text);
 
-      expect(res.status).toBe("completed");
+      expect(res.status, res.reason).toBe("completed");
       expect(existsSync(path.join(cwd, "left.txt"))).toBe(true);
       expect(existsSync(path.join(cwd, "right.txt"))).toBe(true);
       expect(readFileSync(path.join(cwd, "left.txt"), "utf8")).toBe(`left-${order}\n`);
@@ -293,7 +299,7 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
         async runRoleTurn(stepCtx) {
           if (stepCtx.nodeId === "build") {
             writeText(path.join(stepCtx.cwd, "product.txt"), `artifact-${mode}\n`);
-            return makeHandoff(stepCtx, "Built product.txt");
+            return makeHandoff(stepCtx, "Built product.txt", { artifacts: changedFiles(stepCtx.cwd, "product.txt") });
           }
           // Specialist verifies preview file without making new edits
           expect(readFileSync(path.join(stepCtx.cwd, "product.txt"), "utf8")).toBe(`artifact-${mode}\n`);
@@ -316,7 +322,7 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
         ],
       }, null, null, { cwd, hasUI: false })).content[0].text);
 
-      expect(res.status).toBe("completed");
+      expect(res.status, res.reason).toBe("completed");
       expect(existsSync(path.join(cwd, "product.txt"))).toBe(true);
       expect(readFileSync(path.join(cwd, "product.txt"), "utf8")).toBe(`artifact-${mode}\n`);
       const previewSha = res.finalState.nodes.preview.commitSha;
@@ -496,6 +502,7 @@ workflow:
     expect(patched.patched).toBe(true);
 
     // Cancel Flow before A finishes
+    await h1.emit("message_end", { message: { role: "user", content: "cancel" } }, ctx);
     await h1.tools.get("enhance_flow_control")!.execute("c", { action: "cancel", flowId }, null, null, ctx);
     const cancelledRes = JSON.parse((await flowPromise).content[0].text);
     expect(cancelledRes.status).toBe("cancelled");
@@ -525,6 +532,7 @@ workflow:
       },
     };
     const h2 = makeHarness({ cwd, globalDir, lockPath, runner: runner2 });
+    await h2.emit("message_end", { message: { role: "user", content: "resume" } }, ctx);
     const resumed = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("res", {
       action: "resume", flowId, wait: true,
     }, null, null, ctx)).content[0].text);
@@ -635,6 +643,7 @@ workflow:
 
     // Window 2 completes Flow A directly!
     const h2 = makeHarness({ cwd: projA, globalDir, lockPath, runner });
+    await h2.emit("message_end", { message: { role: "user", content: "同意" } }, ctx1);
     const doneA = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("w2-res", {
       action: "resume", cwd: projA, flowId: flowIdA, nodeId: "ask", message: "同意", wait: true,
     }, null, null, { cwd: projA, hasUI: false })).content[0].text);
@@ -642,6 +651,7 @@ workflow:
 
     // Back in Window 1 (whose in-memory snapshot for projA was stale waiting_input):
     // Omitting flowId/cwd MUST NOT show completed A as waiting — it cleanly resumes ONLY B!
+    await h1.emit("message_end", { message: { role: "user", content: "同意" } }, ctx1);
     const resB = JSON.parse((await h1.tools.get("enhance_flow_control")!.execute("w1-res-b", {
       action: "resume", message: "同意", wait: true,
     }, null, null, ctx1)).content[0].text);
@@ -808,6 +818,7 @@ exit:
         },
       },
     });
+    await h2.emit("message_end", { message: { role: "user", content: "同意" } }, ctx);
     const blockedResume = await h2.tools.get("enhance_flow_control")!.execute("res-blocked", {
       action: "resume", flowId, nodeId: "ask", message: "同意", wait: true,
     }, null, null, ctx);
@@ -816,6 +827,7 @@ exit:
 
     // Restore temp-used on disk (even edited to v2!) -> resume succeeds using its frozen v1 snapshot!
     writeText(usedPath, mkRoleYaml("temp-used", "v2-edited-stance"));
+    await h2.emit("message_end", { message: { role: "user", content: "同意" } }, ctx);
     const resumed = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("res-ok", {
       action: "resume", flowId, nodeId: "ask", message: "同意", wait: true,
     }, null, null, ctx)).content[0].text);
@@ -912,6 +924,7 @@ exit:
       "Looks good, but not this week",
     ];
     for (const [idx, msg] of heldReplies.entries()) {
+      await h.emit("message_end", { message: { role: "user", content: msg } }, ctx);
       const res = JSON.parse((await h.tools.get("enhance_flow_control")!.execute(`hold-${idx}`, {
         action: "resume", flowId, nodeId: "approve", message: msg, wait: true,
       }, null, null, ctx)).content[0].text);
@@ -920,6 +933,7 @@ exit:
     }
 
     // Unconditional explicit approval proceeds and writes marker
+    await h.emit("message_end", { message: { role: "user", content: "同意" } }, ctx);
     const ok = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("ok-go", {
       action: "resume", flowId, nodeId: "approve", message: "同意", wait: true,
     }, null, null, ctx)).content[0].text);
