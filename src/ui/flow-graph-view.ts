@@ -380,12 +380,14 @@ export function renderTaskRowLine(
 }
 
 function buildSpecialistPreviewLines(
-  item: FlowTaskEntry, width: number, opts?: { inDetail?: boolean; multiProject?: boolean; confirmKey?: string; cancelKey?: string },
+  item: FlowTaskEntry, width: number, opts?: { inDetail?: boolean; multiProject?: boolean; confirmKey?: string; cancelKey?: string; tabKey?: string },
 ): string[] {
   const snap = item.snap!, st = item.stage, node = item.node;
   const label = item.specialistLabel ?? friendlyRoleLabel(st?.roleId ?? node?.role ?? "专员", st?.roleName);
   const badge = resolveSpecialistBadge(snap, st, node);
-  const { rawStatus, isCoordNode, isHistorical } = badge;
+  const { rawStatus, isCoordNode, isHistorical, isCancelledUnanswered } = badge;
+  const openHint = opts?.confirmKey === "" ? "1" : (opts?.confirmKey ?? "Enter");
+  const backHint = opts?.cancelKey === "" ? "q" : (opts?.cancelKey ?? "Esc");
   const dur = st ? formatDurationChinese(st.startedAt, st.endedAt) : "";
   const qs = st?.envelope?.questionsForUser?.length
     ? st.envelope.questionsForUser
@@ -399,7 +401,11 @@ function buildSpecialistPreviewLines(
   if (st?.activeTool) out.push(...wrapPlainText(`当前正在: ${st.activeTool}`, width, 2));
   if (st?.hostError) out.push(...wrapPlainText(`异常说明: ${st.hostError}`, width, 3));
   out.push("─".repeat(Math.min(28, width)));
-  if (qs.length > 0 && isHistorical) {
+  if (qs.length > 0 && isCancelledUnanswered) {
+    out.push("中止前未答复的问题:");
+    for (const q of qs.slice(0, 4)) out.push(...wrapPlainText(`  • ${q}`, width, 3));
+    out.push("是否需要你: 无需操作（任务已取消）");
+  } else if (qs.length > 0 && isHistorical) {
     out.push(isCoordNode ? "历史向总秘书确认的问题（已答复）:" : "历史确认问题（已答复）:");
     for (const q of qs.slice(0, 4)) out.push(...wrapPlainText(`  • ${q}`, width, 3));
     out.push("是否需要你: 无需操作（该问题已答复）");
@@ -410,11 +416,11 @@ function buildSpecialistPreviewLines(
     out.push("需要你拍板:");
     for (const q of qs.slice(0, 4)) out.push(...wrapPlainText(`  ? ${q}`, width, 3));
     const replyHint = opts?.multiProject
-      ? `按 ${opts?.cancelKey || "Esc"} 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
-      : `按 ${opts?.cancelKey || "Esc"} 关闭窗口回到主聊天框直接回答即可`;
+      ? `按 ${backHint} 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
+      : `按 ${backHint} 关闭窗口回到主聊天框直接回答即可`;
     out.push(...wrapPlainText(`  如何回复: ${replyHint}`, width, 2));
   } else if (rawStatus === "running" || snap.status === "running") {
-    out.push(...wrapPlainText("是否需要你: 无需操作 — 后台运行中，随时可按 Esc 关闭窗口，不会中断任务", width, 2));
+    out.push(...wrapPlainText(`是否需要你: 无需操作 — 后台运行中，随时可按 ${backHint} 关闭窗口，不会中断任务`, width, 2));
   } else {
     out.push(`是否需要你: 无需操作（本阶段已${badge.label}）`);
   }
@@ -430,8 +436,6 @@ function buildSpecialistPreviewLines(
   if (st?.envelope?.deletedFiles?.length) out.push(...wrapPlainText(`删除文件: ${st.envelope.deletedFiles.join(", ")}`, width, 2));
   const summary = st?.envelope?.summary ?? st?.envelope?.feedbackForUpstream ?? node?.summary ?? st?.assistantText;
   if (summary) out.push("", "阶段小结:", ...wrapPlainText(summary, width, 4));
-  const openHint = opts?.confirmKey === "" ? "1" : (opts?.confirmKey ?? "Enter");
-  const backHint = opts?.cancelKey === "" ? "q" : (opts?.cancelKey ?? "Esc");
   out.push(
     "",
     ...wrapPlainText(
@@ -447,26 +451,30 @@ function buildSpecialistPreviewLines(
 
 export function buildTaskPreviewLines(
   item: FlowTaskEntry | undefined, rightW: number, pendingItems: string[],
-  opts?: { inDetail?: boolean; multiProject?: boolean; confirmKey?: string; cancelKey?: string },
+  opts?: { inDetail?: boolean; multiProject?: boolean; confirmKey?: string; cancelKey?: string; tabKey?: string },
 ): string[] {
   const w = Math.max(16, rightW);
+  const openHint = opts?.confirmKey === "" ? "1" : (opts?.confirmKey ?? "Enter");
+  const backHint = opts?.cancelKey === "" ? "q" : (opts?.cancelKey ?? "Esc");
+  const tabHint = opts?.tabKey === "" ? "[/]" : (opts?.tabKey ?? "Tab");
   if (!item || !item.snap) {
     return [
       "当前项目暂无协作任务",
       "─".repeat(Math.min(28, w)),
       ...wrapPlainText("本窗口只用于查看后台进度，所有对话和派单都在主聊天框进行。", w, 3),
       "",
-      ...wrapPlainText("如何开始: 按 Esc 关闭窗口回到主聊天框，直接描述你的目标即可。", w, 3),
-      ...wrapPlainText("查看其他项目: 按 Tab 切换到「所有项目」列表。", w, 2),
+      ...wrapPlainText(`如何开始: 按 ${backHint} 关闭窗口回到主聊天框，直接描述你的目标即可。`, w, 3),
+      ...wrapPlainText(`查看其他项目: 按 ${tabHint} 切换到「所有项目」列表。`, w, 2),
     ];
   }
   if (item.kind === "specialist") return buildSpecialistPreviewLines(item, w, opts);
   const snap = item.snap, coordOnlyWait = isCoordinatorOnlyWaiting(snap);
-  const waitingNodes = (snap.graphSnapshot?.nodes ?? []).filter((n) => n.status === "waiting_input");
-  const userQs = waitingNodes.length > 0
+  const isWaiting = snap.status === "waiting_input";
+  const waitingNodes = isWaiting ? (snap.graphSnapshot?.nodes ?? []).filter((n) => n.status === "waiting_input") : [];
+  const userQs = !isWaiting ? [] : waitingNodes.length > 0
     ? waitingNodes.filter((n) => !(n.escalationTarget === "coordinator" && !n.humanOptions?.length)).flatMap((n) => n.questionsForUser ?? [])
     : (!coordOnlyWait ? (snap.stages.at(-1)?.envelope?.questionsForUser ?? []) : []);
-  const coordQs = waitingNodes.length > 0
+  const coordQs = !isWaiting ? [] : waitingNodes.length > 0
     ? waitingNodes.filter((n) => n.escalationTarget === "coordinator" && !n.humanOptions?.length).flatMap((n) => n.questionsForUser ?? [])
     : (coordOnlyWait ? (snap.stages.at(-1)?.envelope?.questionsForUser ?? []) : []);
   const desc = describeFlowStatusAndAction({
@@ -492,8 +500,8 @@ export function buildTaskPreviewLines(
     out.push("需要你拍板:");
     for (const q of userQs.slice(0, 3)) out.push(...wrapPlainText(`  ? ${q}`, w, 3));
     const replyHint = opts?.multiProject
-      ? `按 Esc 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
-      : "按 Esc 关闭窗口回到主聊天框直接回复即可";
+      ? `按 ${backHint} 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
+      : `按 ${backHint} 关闭窗口回到主聊天框直接回复即可`;
     out.push(...wrapPlainText(`  如何回复: ${replyHint}`, w, 2));
   } else if (coordQs.length > 0) {
     out.push("待总秘书确认（无需你操作）:");
@@ -502,7 +510,7 @@ export function buildTaskPreviewLines(
     out.push(`待验证项 (${pendingItems.length}):`);
     for (const p of pendingItems.slice(0, 3)) out.push(...wrapPlainText(`  - ${p}`, w, 2));
   } else if (snap.status === "running") {
-    out.push(...wrapPlainText("是否需要你: 无需操作 — 后台运行中，随时可按 Esc 关闭窗口，不会中断任务", w, 2));
+    out.push(...wrapPlainText(`是否需要你: 无需操作 — 后台运行中，随时可按 ${backHint} 关闭窗口，不会中断任务`, w, 2));
   } else {
     out.push(...wrapPlainText(`是否需要你: ${desc.nextAction}`, w, 2));
   }
@@ -526,8 +534,6 @@ export function buildTaskPreviewLines(
   const artifacts = [...new Set(snap.stages.flatMap((s) => s.envelope?.artifacts?.map((a) => a.path) ?? []))];
   if (artifacts.length > 0) out.push(...wrapPlainText(`已产出文件: ${artifacts.slice(-4).join(", ")}`, w, 2));
 
-  const openHint = opts?.confirmKey === "" ? "1" : (opts?.confirmKey ?? "Enter");
-  const backHint = opts?.cancelKey === "" ? "q" : (opts?.cancelKey ?? "Esc");
   out.push("", ...wrapPlainText(`下一步: ${desc.nextAction}`, w, 2));
   out.push(
     ...wrapPlainText(

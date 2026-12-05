@@ -112,8 +112,6 @@ export function isHistoricalNeedsInputStage(
 ): boolean {
   if (!stage) return false;
   if (stage.status !== "needs_input" && (stage.status as string) !== "waiting_input") return false;
-  if (snap.status !== "waiting_input") return true;
-  if (matchedNode && matchedNode.status !== "waiting_input") return true;
   const idx = snap.stages.findIndex((s) => s.stageId === stage.stageId);
   if (idx >= 0) {
     const stageNodeId = matchedNode?.nodeId ?? stage.nodeId ?? stage.envelope?.nodeId;
@@ -127,6 +125,13 @@ export function isHistoricalNeedsInputStage(
       }
     }
   }
+  if (matchedNode) {
+    if (matchedNode.status === "cancelled") return false;
+    if (matchedNode.status === "running" || matchedNode.status === "succeeded") return true;
+    if (matchedNode.status === "waiting_input") return false;
+  }
+  if (snap.status === "cancelled") return false;
+  if (snap.status === "completed" || snap.status === "running") return true;
   return false;
 }
 
@@ -134,20 +139,31 @@ export function resolveSpecialistBadge(
   snap: Pick<FlowRoomSnapshot, "status" | "stages" | "graphSnapshot">,
   stage: FlowStageState | undefined,
   node?: FlowGraphNodeView,
-): { glyph: string; label: string; color: string; isHistorical: boolean; isCoordNode: boolean; rawStatus: string } {
+): { glyph: string; label: string; color: string; isHistorical: boolean; isCancelledUnanswered: boolean; isCoordNode: boolean; rawStatus: string } {
   const rawStatus = stage
     ? (stage.status === "ready" ? "succeeded" : stage.status)
     : (node?.status ?? "pending");
-  const isCoordNode = (node?.escalationTarget ?? stage?.envelope?.escalationTarget) === "coordinator"
-    && !node?.humanOptions?.length;
   const isHistorical = isHistoricalNeedsInputStage(snap, stage, node);
+  const stageTarget = stage?.envelope?.escalationTarget;
+  const effectiveTarget = stage
+    ? (stageTarget ?? (isHistorical ? undefined : node?.escalationTarget))
+    : node?.escalationTarget;
+  const effectiveHumanOptions = stage
+    ? (!isHistorical && Boolean(node?.humanOptions?.length))
+    : Boolean(node?.humanOptions?.length);
+  const isCoordNode = effectiveTarget === "coordinator" && !effectiveHumanOptions;
   if (isHistorical) {
-    return { ...friendlySpecialistStatus("answered"), isHistorical: true, isCoordNode, rawStatus };
+    return { ...friendlySpecialistStatus("answered"), isHistorical: true, isCancelledUnanswered: false, isCoordNode, rawStatus };
+  }
+  const isCancelledUnanswered = (rawStatus === "waiting_input" || rawStatus === "needs_input")
+    && (snap.status === "cancelled" || node?.status === "cancelled");
+  if (isCancelledUnanswered) {
+    return { ...friendlySpecialistStatus("cancelled"), isHistorical: false, isCancelledUnanswered: true, isCoordNode, rawStatus: "cancelled" };
   }
   if ((rawStatus === "waiting_input" || rawStatus === "needs_input") && isCoordNode) {
-    return { glyph: "?", label: "主控确认", color: "accent", isHistorical: false, isCoordNode: true, rawStatus };
+    return { glyph: "?", label: "主控确认", color: "accent", isHistorical: false, isCancelledUnanswered: false, isCoordNode: true, rawStatus };
   }
-  return { ...friendlySpecialistStatus(rawStatus), isHistorical: false, isCoordNode, rawStatus };
+  return { ...friendlySpecialistStatus(rawStatus), isHistorical: false, isCancelledUnanswered: false, isCoordNode, rawStatus };
 }
 
 export function countExecutedToolCalls(calls: readonly ObservedToolCall[]): { executed: number; notExecuted: number } {
@@ -264,4 +280,42 @@ export function formatFlowFooterHint(mode: "list" | "detail", inner: number, kb?
   return inner >= 72
     ? `1/2/3 切标签 · ${scrollK} 滚动 · Ctrl+X 安全中止 · ? 帮助 · ${backPart}`
     : `1/2/3签 Ctrl+X止 ?助 ${escK ? `${escK}返 ` : ""}q关`;
+}
+
+export function resolveInitialEntryCursor(selected: {
+  kind: string;
+  snap?: FlowRoomSnapshot;
+  stage?: FlowStageState;
+  node?: FlowGraphNodeView;
+  specialistLabel?: string;
+}): number {
+  const entries = selected.snap?.entries ?? [];
+  if (entries.length === 0) return 0;
+  if (selected.kind === "specialist") {
+    const wantStageId = selected.stage?.stageId ?? selected.node?.activeStageId;
+    if (wantStageId) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i]!.stageId === wantStageId) return i;
+      }
+    }
+    const roleId = selected.stage?.roleId ?? selected.node?.role;
+    const roleName = selected.stage?.roleName;
+    const friendly = roleId ? friendlyRoleLabel(roleId, roleName) : undefined;
+    const candidates = new Set(
+      [roleId, roleName, friendly, selected.specialistLabel].filter((x): x is string => Boolean(x)).map((x) => x.toLowerCase()),
+    );
+    if (candidates.size > 0) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (candidates.has(entries[i]!.speaker.toLowerCase())) return i;
+      }
+      if (roleId) {
+        const rid = roleId.toLowerCase();
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const sp = entries[i]!.speaker.toLowerCase();
+          if (sp.startsWith(`${rid} `) || sp.includes(`(${rid})`)) return i;
+        }
+      }
+    }
+  }
+  return entries.length - 1;
 }

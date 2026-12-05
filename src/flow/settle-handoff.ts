@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { snapshotWorkspace } from "../core/fs.ts";
+import { listGitDirtyPathsSync, normalizeRelPath, snapshotSinglePathSync, snapshotWorkspace } from "../core/fs.ts";
 import type { FlowEvent, FlowMachineState, FlowNodeRuntime, FlowNodeSpec } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
@@ -11,10 +11,41 @@ import { buildStaleMandateNodeEvent, formatPendingHoldReason, waitForPendingInpu
 import type { WorktreeManagerLike } from "./executor-gate.ts";
 import type { FlowObserver, RoleSessionRunner, RoleSupervisorConfig } from "./orchestrator.ts";
 
-const SIMPLE_CONTINUE_REPLY_RE = /^(?:continue|ok|okay|yes|y|go|proceed|approve|approved|resume|继续|同意|批准|放行|好|好的|可以|行|确认)[。!！.\s]*$/i;
+const BUDGET_CANCEL_RE = new RegExp(
+  "^(?:(?:算了|不|不用了?|别)[，,、\\s]*)?"
+  + "(?:取消|停止|停掉|中止|终止|算了|不要继续了?|别继续了?|放弃"
+  + "|cancel|abort|stop|no(?:\\s*,?\\s*(?:stop|cancel|thanks|thank\\s+you))?)[。!！.\\s]*$",
+  "i",
+);
+const BUDGET_REVISE_RE = new RegExp(
+  "(?:改成|换成|改为|换为|改用|换用|加上|补充|增加|删除|修改|重写|重做|调整|注意|要求|确保|但是|不过|除了"
+  + "|instead|change|modify|add\\s+|remove|rewrite|redo|also\\s+|but\\s+|however|except|make\\s+sure"
+  + "|with\\s+(?:the\\s+)?following)",
+  "i",
+);
+const BUDGET_APPROVE_CORE_RE = /^(?:(?:好(?:的)?|行|可以|嗯|没问题|ok(?:ay)?|yes|yeah|yep|sure|alright|got\s+it|sounds\s+good|fine|please|请)[，,、\s]*)*(?:继续(?:执行|盲评|评审|审核|审查|跑|吧)?|同意(?:继续(?:执行|盲评|评审|审核|审查)?)?|批准(?:继续(?:执行|盲评|评审|审核)?)?|放行|确认(?:继续)?|往下(?:走|跑|继续)|开始(?:盲评|评审|审核)|continue(?:\s+(?:with\s+)?(?:the\s+)?(?:blind\s+)?(?:critique|review|flow|task))?|proceed(?:\s+(?:with\s+)?(?:the\s+)?(?:blind\s+)?(?:critique|review|flow|task))?|approve(?:d)?(?:\s+(?:continuing|proceeding|the\s+budget))?|go\s+ahead(?:\s+and\s+(?:continue|proceed|review|critique))?|resume(?:\s+(?:the\s+)?(?:flow|task|critique|review))?|ok(?:ay)?|yes|y|好(?:的)?|行|可以|确认)(?:[，,、\s]*(?:吧|呀|啊|谢谢|感谢|thanks|thank\s+you|please))*[。!！.\s]*$/i;
+
+export function classifyBudgetPauseReply(replyText: string): "approve" | "cancel" | "revise" | "unclear" {
+  const clean = replyText.trim();
+  if (!clean) return "unclear";
+  if (BUDGET_CANCEL_RE.test(clean)) return "cancel";
+  if (/[？?]\s*$/.test(clean)) return "unclear";
+  if (BUDGET_REVISE_RE.test(clean)) return "revise";
+  if (BUDGET_APPROVE_CORE_RE.test(clean)) return "approve";
+  return "unclear";
+}
 
 export function computeWorkspaceFingerprint(cwd: string): string {
   const snap = snapshotWorkspace(cwd);
+  const gitDirty = listGitDirtyPathsSync(cwd);
+  if (gitDirty) {
+    for (const raw of gitDirty) {
+      const rel = normalizeRelPath(raw);
+      if (!rel || rel === ".omp-enhance" || rel.startsWith(".omp-enhance/") || rel.includes("/.omp-enhance/") || snap.has(rel)) continue;
+      const ent = snapshotSinglePathSync(path.resolve(cwd, rel));
+      if (ent) snap.set(rel, ent);
+    }
+  }
   const h = createHash("sha256");
   for (const [rel, entry] of [...snap.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     h.update(`${rel}\0${entry.sha256}\n`);
@@ -70,7 +101,7 @@ export function prepareHeldFlowResume(input: {
   defaultExecCwd: string;
   resumeReplyText?: string;
   nowIso: string;
-}): { resumeHeldNodeId?: string; stayHeldReason?: string } {
+}): { resumeHeldNodeId?: string; stayHeldReason?: string; stayWaitingReason?: string; cancelReason?: string } {
   const { state, store, flowId, liveMandate, defaultExecCwd } = input;
   const openP = !store.isClosed() ? store.listOpenPendingFlowInputs(flowId) : [];
 
@@ -102,20 +133,31 @@ export function prepareHeldFlowResume(input: {
     return {};
   }
 
-  if (state.status === "waiting_input" && openP.length === 0 && input.resumeReplyText && SIMPLE_CONTINUE_REPLY_RE.test(input.resumeReplyText.trim())) {
+  if (state.status === "waiting_input" && openP.length === 0) {
     const budgetNodeId = state.nodeOrder.find(
       (id) => state.nodes[id]?.status === "waiting_input" && state.nodes[id]?.pendingCritiqueBudgetPause && state.nodes[id]?.lastHandoff,
     );
     const bRt = budgetNodeId ? state.nodes[budgetNodeId] : undefined;
-    if (budgetNodeId && bRt?.lastHandoff) {
-      bRt.pendingCritiqueBudgetPause = false;
-      const bCwd = bRt.worktreePath ?? defaultExecCwd;
-      if (bRt.lastHandoff.mandateRev >= liveMandate.rev && isHeldWorkspaceIntact(bCwd, bRt.lastHandoff, bRt)) {
-        state.budgetBaselineCostUsd = state.totalUsage?.costUsd ?? 0;
-        state.segmentStartedAt = input.nowIso;
-        state.reason = undefined;
-        bRt.questionsForUser = [];
-        return { resumeHeldNodeId: budgetNodeId };
+    if (budgetNodeId && bRt?.lastHandoff && input.resumeReplyText) {
+      const replyCls = classifyBudgetPauseReply(input.resumeReplyText);
+      if (replyCls === "cancel") {
+        return { cancelReason: `Cancelled by user at budget pause (${input.resumeReplyText.trim()}).` };
+      }
+      if (replyCls === "unclear") {
+        return {
+          stayWaitingReason: state.reason ?? "Budget pause awaiting explicit approval to continue blind critique, revision instructions, or cancel.",
+        };
+      }
+      if (replyCls === "approve") {
+        bRt.pendingCritiqueBudgetPause = false;
+        const bCwd = bRt.worktreePath ?? defaultExecCwd;
+        if (bRt.lastHandoff.mandateRev >= liveMandate.rev && isHeldWorkspaceIntact(bCwd, bRt.lastHandoff, bRt)) {
+          state.budgetBaselineCostUsd = state.totalUsage?.costUsd ?? 0;
+          state.segmentStartedAt = input.nowIso;
+          state.reason = undefined;
+          bRt.questionsForUser = [];
+          return { resumeHeldNodeId: budgetNodeId };
+        }
       }
     }
   }
@@ -160,6 +202,7 @@ export async function finalizeSandboxLanding(input: {
   summary: string;
   state: FlowMachineState;
   worktreeManager: WorktreeManagerLike;
+  preserveSandbox?: boolean;
   onStateChange?: (state: FlowMachineState) => void;
 }): Promise<FlowMachineState> {
   let state = input.state;
@@ -187,7 +230,7 @@ export async function finalizeSandboxLanding(input: {
       input.onStateChange?.(state);
     }
   }
-  if (state.status !== "waiting_input" && state.status !== "interrupted") {
+  if (!input.preserveSandbox && state.status !== "waiting_input" && state.status !== "interrupted") {
     await input.worktreeManager.cleanupFlowWorktrees(input.cwd, input.flowId);
   }
   return state;
@@ -271,7 +314,7 @@ export async function settleReadyRoleHandoff(input: {
     ? await waitForPendingInputAdjudication(input.store, input.flowId, input.mandateId, env.mandateRev, input.nodeSignal)
     : { settled: true, openInputs: [] };
   if (input.isInternalAbort()) return;
-  if (input.isCancelled()) { input.pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." }); return; }
+  if (input.isCancelled()) { input.pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user.", handoff: env }); return; }
   input.syncLiveReuseAttestations();
   const stalePre = buildStaleMandateNodeEvent({
     state: input.state, nodeId: input.nodeSpec.id, stageId: input.stageId, readOnly: isRoleReadOnly(input.authorRole),
@@ -333,7 +376,14 @@ export async function settleReadyRoleHandoff(input: {
         ...(rt?.critiqueClarifications?.length ? { critiqueClarifications: rt.critiqueClarifications } : {}),
       });
   if (input.isInternalAbort()) return;
-  if (input.isCancelled()) { input.pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." }); return; }
+  if (input.isCancelled()) {
+    input.pushEvent({
+      type: "FLOW_CANCEL", reason: "Cancelled by user.", handoff: env,
+      ...(critique?.criticEnvelope ? { extraHandoff: critique.criticEnvelope } : {}),
+      ...(!critique?.criticEnvelope && critique?.usage ? { additionalUsage: critique.usage, ...(critique.usageKey ? { additionalUsageKey: critique.usageKey } : {}) } : {}),
+    });
+    return;
+  }
 
   const extraHandoff = critique?.criticEnvelope;
   const addUsage = !extraHandoff && critique?.usage
@@ -344,7 +394,7 @@ export async function settleReadyRoleHandoff(input: {
     if (!hasDownstream) {
       const wReject = await waitForPendingInputAdjudication(input.store, input.flowId, input.mandateId, env.mandateRev, input.nodeSignal);
       if (input.isInternalAbort()) return;
-      if (input.isCancelled()) { input.pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." }); return; }
+      if (input.isCancelled()) { input.pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user.", handoff: env, extraHandoff: critique.criticEnvelope }); return; }
       if (!wReject.settled) {
         holdForPending(wReject.openInputs, {
           extraHandoff: critique.criticEnvelope,
@@ -413,7 +463,7 @@ export async function settleReadyRoleHandoff(input: {
     }
     const wPost = await waitForPendingInputAdjudication(input.store, input.flowId, input.mandateId, env.mandateRev, input.nodeSignal);
     if (input.isInternalAbort()) return;
-    if (input.isCancelled()) { input.pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." }); return; }
+    if (input.isCancelled()) { input.pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user.", handoff: env, ...(extraHandoff ? { extraHandoff } : {}), ...addUsage }); return; }
     // Re-check mandate revision in case revision arrived during pending-input wait!
     input.syncLiveReuseAttestations();
     const staleAfterWait = buildStaleMandateNodeEvent({

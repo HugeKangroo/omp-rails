@@ -359,25 +359,55 @@ export function settleManagedFlowOutcome(input: {
   else if (atomicSeedKey && !ws.store.isClosed()) { try { ws.store.markFlowSettlementDelivered(flowId, atomicSeedKey, originWs.getSessionId(ctx)); } catch {} }
 }
 
+function collectBranchDeliveredEventIds(ctx: any): Set<string> {
+  const out = new Set<string>();
+  const fn = ctx?.sessionManager?.getBranch ?? ctx?.sessionManager?.getEntries;
+  if (typeof fn !== "function") return out;
+  try {
+    for (const raw of fn.call(ctx.sessionManager) ?? []) {
+      const m = raw?.type === "message" && raw.message ? raw.message : raw;
+      if (String(m?.customType ?? raw?.customType ?? "").toLowerCase() !== "omp-enhance-flow-event") continue;
+      const ids = m?.details?.eventIds ?? raw?.details?.eventIds;
+      if (Array.isArray(ids)) for (const id of ids) if (typeof id === "string") out.add(id);
+    }
+  } catch {}
+  return out;
+}
+
 export function deliverClaimedOutboxRecords(input: {
   claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }>; fgWs: ManagedWorkspace; ctx: any; curSid: string; claimerId: string;
-  emit: (content: string, originWs: ManagedWorkspace, ctx: any) => boolean; onDelivered: (rec: OutboxRecord, cursor: UserTranscriptCursor | null) => void;
+  emit: (content: string, originWs: ManagedWorkspace, ctx: any, eventIds?: string[]) => boolean;
+  onDelivered: (rec: OutboxRecord, cursor: UserTranscriptCursor | null) => void;
+  onConfirmFailed?: (pending: { ws: ManagedWorkspace; records: OutboxRecord[]; waitingGuard?: WaitingGuardPatch }) => void;
 }): number {
   const flat = input.claimedGroups.flatMap((g) => g.records.map((r) => ({ ws: g.ws, rec: r })));
   if (flat.length === 0) return 0;
-  const sent = input.emit(flat.map((d) => annotateOutboxReportWithLiveDrift(d.ws, d.rec)).join("\n\n---\n\n"), input.fgWs, input.ctx);
-  if (!sent) {
-    for (const g of input.claimedGroups) {
-      if (!g.ws.store.isClosed()) { try { g.ws.store.releaseOutboxClaim(input.claimerId, g.records); } catch {} }
+  const alreadyInBranch = collectBranchDeliveredEventIds(input.ctx);
+  const toEmit = flat.filter((d) => !alreadyInBranch.has(`${d.rec.flowId}::${d.rec.settlementKey}`));
+  if (toEmit.length > 0) {
+    const eventIds = toEmit.map((d) => `${d.rec.flowId}::${d.rec.settlementKey}`);
+    const sent = input.emit(toEmit.map((d) => annotateOutboxReportWithLiveDrift(d.ws, d.rec)).join("\n\n---\n\n"), input.fgWs, input.ctx, eventIds);
+    if (!sent) {
+      for (const g of input.claimedGroups) {
+        if (!g.ws.store.isClosed()) { try { g.ws.store.releaseOutboxClaim(input.claimerId, g.records, { nonBlocking: true }); } catch {} }
+      }
+      return 0;
     }
-    return 0;
   }
   const cursor = captureUserTranscriptCursor(input.ctx);
+  const confirmSafe = (ws: ManagedWorkspace, records: OutboxRecord[], wg?: WaitingGuardPatch): void => {
+    if (records.length === 0 || ws.store.isClosed()) return;
+    try {
+      ws.store.confirmOutboxDelivered(input.claimerId, records, wg, { nonBlocking: true });
+    } catch {
+      input.onConfirmFailed?.({ ws, records, ...(wg ? { waitingGuard: wg } : {}) });
+    }
+  };
   for (const g of input.claimedGroups) {
     const waitingRecs = g.records.filter((r) => r.flowStatus === "waiting_input");
     const regularRecs = g.records.filter((r) => r.flowStatus !== "waiting_input");
     if (!g.ws.store.isClosed()) {
-      if (regularRecs.length > 0) { try { g.ws.store.confirmOutboxDelivered(input.claimerId, regularRecs); } catch {} }
+      confirmSafe(g.ws, regularRecs);
       if (waitingRecs.length > 0) {
         const sameOriginRecs = waitingRecs.filter((r) => {
           const cp = g.ws.store.getFlowCheckpoint(r.flowId);
@@ -387,8 +417,8 @@ export function deliverClaimedOutboxRecords(input: {
         const wg: WaitingGuardPatch | undefined = cursor
           ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey }
           : undefined;
-        if (sameOriginRecs.length > 0) { try { g.ws.store.confirmOutboxDelivered(input.claimerId, sameOriginRecs, wg); } catch {} }
-        if (crossOriginRecs.length > 0) { try { g.ws.store.confirmOutboxDelivered(input.claimerId, crossOriginRecs); } catch {} }
+        confirmSafe(g.ws, sameOriginRecs, wg);
+        confirmSafe(g.ws, crossOriginRecs);
       }
     }
     for (const r of g.records) input.onDelivered(r, cursor);

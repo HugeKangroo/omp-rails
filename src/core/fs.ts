@@ -18,7 +18,9 @@ const STREAM_CHUNK_BYTES = 64 * 1024, sharedChunkBuf = Buffer.allocUnsafe(STREAM
 const RACILY_CLEAN_WINDOW_MS = 2_000, MAX_HASH_CACHE_SIZE = 100_000, MAX_GLOB_CACHE_SIZE = 2_048;
 
 interface CachedFileHash { dev: number; ino: number; mtimeMs: number; ctimeMs: number; size: number; sha256: string; slot: number; tick: number }
-interface ParsedGitignore { mtimeMs: number; size: number; ignoreGlobs: string[]; dirOnlyGlobs: string[]; negateGlobs: string[] }
+interface ParsedGitignoreRule { isNeg: boolean; globs: string[]; dirGlobs: string[] }
+interface ParsedGitignore { mtimeMs: number; size: number; rules: ParsedGitignoreRule[]; hasNegate: boolean }
+interface GitignoreLayer { baseRel: string; parsed: ParsedGitignore }
 
 const fileHashCache = new Map<string, CachedFileHash>(), compiledGlobCache = new Map<string, Bun.Glob | null>(), gitignoreCache = new Map<string, ParsedGitignore>();
 const hashCacheKeys: string[] = [];
@@ -74,24 +76,73 @@ function expandGitignoreRule(rawRule: string): { globs: string[]; dirGlobs: stri
   for (const base of bases) { if (dirOnly) { dirGlobs.push(base); globs.push(`${base}/**`); } else globs.push(base, `${base}/**`); }
   return { globs, dirGlobs };
 }
-function loadRootGitignore(cwd: string): ParsedGitignore | null {
-  const gitignorePath = path.join(cwd, ".gitignore"); if (!existsSync(gitignorePath)) return null;
+function parseGitignoreFile(filePath: string): ParsedGitignore | null {
+  if (!existsSync(filePath)) return null;
   try {
-    const st = statSync(gitignorePath), cached = gitignoreCache.get(gitignorePath);
+    const st = statSync(filePath);
+    if (!st.isFile()) return null;
+    const cached = gitignoreCache.get(filePath);
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
-    const ignoreGlobs: string[] = [], dirOnlyGlobs: string[] = [], negateGlobs: string[] = [];
-    for (const rawLine of readFileSync(gitignorePath, "utf8").replace(/\r\n/g, "\n").split("\n")) {
+    const rules: ParsedGitignoreRule[] = [];
+    let hasNegate = false;
+    for (const rawLine of readFileSync(filePath, "utf8").replace(/\r\n/g, "\n").split("\n")) {
       const trimmed = rawLine.trim(); if (!trimmed || trimmed.startsWith("#")) continue;
       const isNeg = trimmed.startsWith("!"), body = isNeg ? trimmed.slice(1).trim() : trimmed; if (!body) continue;
       const exp = expandGitignoreRule(body);
-      if (isNeg) negateGlobs.push(...exp.globs, ...exp.dirGlobs); else { ignoreGlobs.push(...exp.globs); dirOnlyGlobs.push(...exp.dirGlobs); }
+      if (exp.globs.length === 0 && exp.dirGlobs.length === 0) continue;
+      if (isNeg) hasNegate = true;
+      rules.push({ isNeg, globs: exp.globs, dirGlobs: exp.dirGlobs });
     }
-    const parsed: ParsedGitignore = { mtimeMs: st.mtimeMs, size: st.size, ignoreGlobs, dirOnlyGlobs, negateGlobs };
-    gitignoreCache.set(gitignorePath, parsed); return parsed;
+    const parsed: ParsedGitignore = { mtimeMs: st.mtimeMs, size: st.size, rules, hasNegate };
+    gitignoreCache.set(filePath, parsed);
+    return parsed;
   } catch { return null; }
 }
-const isIgnoredByGitignore = (relPath: string, isDir: boolean, gi: ParsedGitignore | null): boolean =>
-  Boolean(gi && (matchesGlobList(relPath, gi.ignoreGlobs) || (isDir && matchesGlobList(relPath, gi.dirOnlyGlobs))) && !(gi.negateGlobs.length > 0 && matchesGlobList(relPath, gi.negateGlobs)));
+function resolveGitInfoExcludePath(cwd: string): string | null {
+  const dotGit = path.join(cwd, ".git");
+  if (!existsSync(dotGit)) return null;
+  try {
+    const st = statSync(dotGit);
+    if (st.isDirectory()) return path.join(dotGit, "info", "exclude");
+    if (st.isFile()) {
+      const m = readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+)$/im);
+      if (!m) return null;
+      const gitDir = path.resolve(cwd, m[1]!.trim());
+      const commonFile = path.join(gitDir, "commondir");
+      const commonDir = existsSync(commonFile)
+        ? path.resolve(gitDir, readFileSync(commonFile, "utf8").trim())
+        : gitDir;
+      return path.join(commonDir, "info", "exclude");
+    }
+  } catch {}
+  return null;
+}
+function loadRootGitignoreLayers(cwd: string): GitignoreLayer[] {
+  const layers: GitignoreLayer[] = [];
+  const excludePath = resolveGitInfoExcludePath(cwd);
+  const excl = excludePath ? parseGitignoreFile(excludePath) : null;
+  if (excl) layers.push({ baseRel: "", parsed: excl });
+  const rootGi = parseGitignoreFile(path.join(cwd, ".gitignore"));
+  if (rootGi) layers.push({ baseRel: "", parsed: rootGi });
+  return layers;
+}
+function isIgnoredByGitignoreLayers(relPath: string, isDir: boolean, layers: readonly GitignoreLayer[]): boolean {
+  if (layers.length === 0) return false;
+  let ignored = false;
+  for (const layer of layers) {
+    let localRel = relPath;
+    if (layer.baseRel) {
+      if (!relPath.startsWith(`${layer.baseRel}/`)) continue;
+      localRel = relPath.slice(layer.baseRel.length + 1);
+    }
+    for (const rule of layer.parsed.rules) {
+      if (matchesGlobList(localRel, rule.globs) || (isDir && matchesGlobList(localRel, rule.dirGlobs))) {
+        ignored = !rule.isNeg;
+      }
+    }
+  }
+  return ignored;
+}
 
 export function hashFileSync(fullPath: string, maxStreamHashBytes = MAX_STREAM_HASH_BYTES, nowMs = Date.now()): SnapshotEntry | null {
   let st; try { st = statSync(fullPath); } catch { return null; }
@@ -128,31 +179,39 @@ export function hashFileSync(fullPath: string, maxStreamHashBytes = MAX_STREAM_H
 export function snapshotWorkspace(cwd: string, includeOrOptions?: readonly string[] | SnapshotWorkspaceOptions): Map<string, SnapshotEntry> {
   const opts: SnapshotWorkspaceOptions = Array.isArray(includeOrOptions) ? { includeGlobs: includeOrOptions } : ((includeOrOptions as SnapshotWorkspaceOptions | undefined) ?? {});
   const includeGlobs = opts.includeGlobs, maxBytes = opts.maxStreamHashBytes ?? opts.maxFullHashBytes ?? MAX_STREAM_HASH_BYTES;
-  const extraSkips = opts.extraSkipDirs?.length ? new Set(opts.extraSkipDirs) : null, gi = opts.respectGitignore !== false ? loadRootGitignore(cwd) : null;
+  const extraSkips = opts.extraSkipDirs?.length ? new Set(opts.extraSkipDirs) : null;
+  const respectGi = opts.respectGitignore !== false;
+  const rootLayers = respectGi ? loadRootGitignoreLayers(cwd) : [];
   const nowMs = Date.now(), snapshot = new Map<string, SnapshotEntry>();
-  const walk = (dir: string): void => {
+  const walk = (dir: string, relDir: string, layers: readonly GitignoreLayer[]): void => {
     let entries; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    let curLayers = layers;
+    if (respectGi && relDir && entries.some((e) => e.name === ".gitignore" && e.isFile())) {
+      const nested = parseGitignoreFile(path.join(dir, ".gitignore"));
+      if (nested) curLayers = [...layers, { baseRel: relDir, parsed: nested }];
+    }
+    const hasNeg = curLayers.some((l) => l.parsed.hasNegate);
     for (const e of entries) {
       const full = path.join(dir, e.name);
       if (e.isSymbolicLink()) {
         const rel = normalizeRelPath(path.relative(cwd, full));
-        if (isIgnoredByGitignore(rel, false, gi) || (includeGlobs && !matchesGlobList(rel, includeGlobs))) continue;
+        if (isIgnoredByGitignoreLayers(rel, false, curLayers) || (includeGlobs && !matchesGlobList(rel, includeGlobs))) continue;
         try { const t = readlinkSync(full); snapshot.set(rel, { sha256: `symlink:${t}`, byteSize: Buffer.byteLength(t), digestKind: "symlink" }); } catch {}
       } else if (e.isDirectory()) {
         if (DEFAULT_SKIP_DIRS.has(e.name) || extraSkips?.has(e.name)) continue;
         const rel = normalizeRelPath(path.relative(cwd, full));
-        if (gi && gi.negateGlobs.length === 0 && isIgnoredByGitignore(rel, true, gi)) continue;
-        walk(full);
+        if (curLayers.length > 0 && !hasNeg && isIgnoredByGitignoreLayers(rel, true, curLayers)) continue;
+        walk(full, rel, curLayers);
       } else if (e.isFile()) {
         const rel = normalizeRelPath(path.relative(cwd, full));
-        if (isIgnoredByGitignore(rel, false, gi) || (includeGlobs && !matchesGlobList(rel, includeGlobs))) continue;
+        if (isIgnoredByGitignoreLayers(rel, false, curLayers) || (includeGlobs && !matchesGlobList(rel, includeGlobs))) continue;
         const h = hashFileSync(full, maxBytes, nowMs); if (h) snapshot.set(rel, h);
       }
     }
   };
-  walk(cwd);
+  walk(cwd, "", rootLayers);
   const projectSkillsDir = path.join(cwd, ".omp", "skills");
-  if (!extraSkips?.has(".omp") && existsSync(projectSkillsDir)) walk(projectSkillsDir);
+  if (!extraSkips?.has(".omp") && existsSync(projectSkillsDir)) walk(projectSkillsDir, ".omp/skills", rootLayers);
   return snapshot;
 }
 
@@ -168,14 +227,22 @@ export function shouldIncludeInWorkspaceSnapshot(cwd: string, relPath: string, o
       if (DEFAULT_SKIP_DIRS.has(seg) || extraSkips?.has(seg)) return false;
     }
   }
-  const gi = options?.respectGitignore !== false ? loadRootGitignore(cwd) : null;
-  if (gi) {
-    if (isIgnoredByGitignore(norm, false, gi)) return false;
-    if (gi.negateGlobs.length === 0) {
-      let prefix = "";
-      for (let i = 0; i < parts.length - 1; i++) {
-        prefix = prefix ? `${prefix}/${parts[i]!}` : parts[i]!;
-        if (isIgnoredByGitignore(prefix, true, gi)) return false;
+  if (options?.respectGitignore !== false) {
+    const layers = loadRootGitignoreLayers(cwd);
+    let prefix = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      prefix = prefix ? `${prefix}/${parts[i]!}` : parts[i]!;
+      const nested = parseGitignoreFile(path.join(cwd, prefix, ".gitignore"));
+      if (nested) layers.push({ baseRel: prefix, parsed: nested });
+    }
+    if (layers.length > 0) {
+      if (isIgnoredByGitignoreLayers(norm, false, layers)) return false;
+      if (!layers.some((l) => l.parsed.hasNegate)) {
+        let dirPrefix = "";
+        for (let i = 0; i < parts.length - 1; i++) {
+          dirPrefix = dirPrefix ? `${dirPrefix}/${parts[i]!}` : parts[i]!;
+          if (isIgnoredByGitignoreLayers(dirPrefix, true, layers)) return false;
+        }
       }
     }
   }

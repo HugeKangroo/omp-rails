@@ -2,9 +2,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { snapshotWorkspace } from "../core/fs.ts";
+import { normalizeRelPath, snapshotWorkspace } from "../core/fs.ts";
 import {
-  isWorkPackageNodeSpec, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec, type FlowMachineState, type FlowNodeSpec, type GateNodeConfig, type GraphValidationIssue,
+  isWorkPackageNodeSpec, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec,
+  type FlowMachineState, type FlowNodeRuntime, type FlowNodeSpec, type GateNodeConfig, type GraphValidationIssue,
 } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveEffectiveWritableScope } from "../core/scope.ts";
@@ -17,6 +18,7 @@ import { isFlowTerminal, transitionFlow } from "./machine.ts";
 import { cloneState } from "./machine-helpers.ts";
 export {
   applyLatePendingInputHold,
+  classifyBudgetPauseReply,
   computeWorkspaceFingerprint,
   finalizeSandboxLanding,
   isHeldWorkspaceIntact,
@@ -29,6 +31,7 @@ export interface WorktreeManagerLike {
   isGitRepo(cwd: string): boolean;
   hasGitHead?(cwd: string): boolean;
   prepareFlowSandbox?(input: { cwd: string; flowId: string }): Promise<{ sandboxCwd: string; baseRef: string }>;
+  listSandboxChanges?(input: { cwd: string; sandboxCwd: string; baseRef: string }): string[];
   landFlowSandbox?(input: {
     cwd: string;
     sandboxCwd: string;
@@ -375,4 +378,109 @@ export async function runDeterministicGate(input: {
   };
   if (!input.store.isClosed()) input.store.saveHandoff(handoff);
   return { passed, evidence, handoff, ...(feedback ? { feedback } : {}) };
+}
+
+export function reconcileStoreHandoffUsage(state: FlowMachineState, store: EnhanceStore, mandateId: string): boolean {
+  if (store.isClosed()) return false;
+  const handoffs = store.listHandoffs(mandateId);
+  if (handoffs.length === 0) return false;
+  const seen = new Set(state.countedUsageKeys ?? []);
+  let changed = false;
+  for (const h of handoffs) {
+    if (!h.observedUsage) continue;
+    if (state.startedAt && h.createdAt < state.startedAt) continue;
+    const key = `env:${h.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const cur = state.totalUsage ?? { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+    state.totalUsage = {
+      inputTokens: cur.inputTokens + h.observedUsage.inputTokens,
+      outputTokens: cur.outputTokens + h.observedUsage.outputTokens,
+      costUsd: cur.costUsd + h.observedUsage.costUsd,
+    };
+    changed = true;
+  }
+  if (changed) state.countedUsageKeys = [...seen];
+  return changed;
+}
+
+export function verifyFinalFlowDeliveryBeforeLanding(input: {
+  state: FlowMachineState;
+  cwd: string;
+  targetCwd: string;
+  flowSandbox: { sandboxCwd: string; baseRef: string } | null;
+  worktreeManager?: WorktreeManagerLike;
+  nowIso: string;
+}): { state: FlowMachineState; blockedByDrift: boolean } {
+  if (input.state.status !== "completed") return { state: input.state, blockedByDrift: false };
+  const succeeded = input.state.nodeOrder
+    .map((id, orderIdx) => ({ id, orderIdx, rt: input.state.nodes[id] }))
+    .filter((x): x is { id: string; orderIdx: number; rt: FlowNodeRuntime } =>
+      Boolean(x.rt?.status === "succeeded" && x.rt.lastHandoff))
+    .sort((a, b) => (a.rt.endedAt ?? "").localeCompare(b.rt.endedAt ?? "") || a.orderIdx - b.orderIdx);
+
+  const expectedArtifacts = new Map<string, { sha256: string; nodeId: string }>();
+  const expectedDeleted = new Set<string>();
+  for (const { id, rt } of succeeded) {
+    const env = rt.lastHandoff!;
+    for (const art of env.artifacts) {
+      if (art.role === "inspected") continue;
+      const rel = normalizeRelPath(art.path);
+      if (!rel) continue;
+      expectedArtifacts.set(rel, { sha256: art.sha256, nodeId: id });
+      expectedDeleted.delete(rel);
+    }
+    for (const del of env.deletedFiles ?? []) {
+      const rel = normalizeRelPath(del);
+      if (!rel) continue;
+      expectedDeleted.add(rel);
+      expectedArtifacts.delete(rel);
+    }
+  }
+
+  const blockWith = (reason: string): { state: FlowMachineState; blockedByDrift: boolean } => ({
+    state: { ...input.state, status: "blocked", reason, endedAt: input.nowIso },
+    blockedByDrift: true,
+  });
+
+  for (const [rel, exp] of expectedArtifacts) {
+    const abs = path.resolve(input.targetCwd, rel);
+    if (!existsSync(abs)) {
+      return blockWith(`Final delivery blocked: reviewed artifact "${rel}" (from ${exp.nodeId}) is missing before landing.`);
+    }
+    try {
+      const actual = createHash("sha256").update(readFileSync(abs)).digest("hex");
+      if (actual !== exp.sha256) {
+        return blockWith(
+          `Final delivery blocked: reviewed artifact "${rel}" drifted before landing (${exp.sha256.slice(0, 8)} -> ${actual.slice(0, 8)}).`,
+        );
+      }
+    } catch {
+      return blockWith(`Final delivery blocked: reviewed artifact "${rel}" could not be read before landing.`);
+    }
+  }
+  for (const rel of expectedDeleted) {
+    if (existsSync(path.resolve(input.targetCwd, rel))) {
+      return blockWith(`Final delivery blocked: deleted artifact "${rel}" reappeared before landing.`);
+    }
+  }
+
+  if (input.flowSandbox && input.worktreeManager?.listSandboxChanges) {
+    const enforceExactScope = expectedArtifacts.size > 0 || expectedDeleted.size > 0
+      || (input.state.spec.policies.soloBlindCritiqueMode ?? "off") !== "off";
+    if (enforceExactScope) {
+      const changed = input.worktreeManager.listSandboxChanges({
+        cwd: input.cwd,
+        sandboxCwd: input.flowSandbox.sandboxCwd,
+        baseRef: input.flowSandbox.baseRef,
+      });
+      const undeclared = changed.filter((p) => !expectedArtifacts.has(p) && !expectedDeleted.has(p));
+      if (undeclared.length > 0) {
+        return blockWith(
+          `Final delivery blocked: unverified/undeclared sandbox file(s) would be landed (${undeclared.slice(0, 5).join(", ")}). Sandbox preserved for inspection.`,
+        );
+      }
+    }
+  }
+  return { state: input.state, blockedByDrift: false };
 }

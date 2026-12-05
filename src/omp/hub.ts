@@ -107,11 +107,25 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
   const getActiveTargets = (): readonly FlowMonitorTarget[] =>
     [...workspaces.values()].map((w) => ({ cwd: w.cwd, room: w.room, getSnapshot: () => getEffectiveSnapshotFor(w) }));
 
+  const pendingConfirmations: Array<{ ws: ManagedWorkspace; records: OutboxRecord[]; waitingGuard?: WaitingGuardPatch }> = [];
+  const flushPendingConfirmations = (): void => {
+    for (let i = pendingConfirmations.length - 1; i >= 0; i--) {
+      const item = pendingConfirmations[i]!;
+      if (item.ws.store.isClosed()) { pendingConfirmations.splice(i, 1); continue; }
+      try {
+        item.ws.store.confirmOutboxDelivered(claimerId, item.records, item.waitingGuard, { nonBlocking: true });
+        pendingConfirmations.splice(i, 1);
+      } catch {}
+    }
+    if (pendingConfirmations.length > 0 && !wakeupTimer) scheduleFallbackFlush(150);
+  };
+
   const scheduleFallbackFlush = (delayMs?: number): void => {
     clearWakeupTimer();
     const ms = delayMs ?? (foregroundTurnActive ? 30_000 : 30);
     wakeupTimer = setTimeout(() => {
       wakeupTimer = null;
+      flushPendingConfirmations();
       if (foregroundTurnActive && delayMs !== undefined && delayMs < 1_000) {
         scheduleFallbackFlush(30_000);
         return;
@@ -126,11 +140,17 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     wakeupTimer.unref?.();
   };
 
-  const emitEventMessage = (content: string, originWs: ManagedWorkspace, ctx: any): boolean => {
+  const emitEventMessage = (content: string, originWs: ManagedWorkspace, ctx: any, eventIds?: string[]): boolean => {
     if (typeof pi?.sendMessage !== "function") return false;
     const shouldWake = Boolean(!isHostSubagentSession(ctx) && canRoleDispatch(originWs.getActiveRole(ctx)));
     try {
-      const res = pi.sendMessage({ customType: "omp-enhance-flow-event", content, display: false, excludeFromContext: false }, { triggerTurn: shouldWake, deliverAs: "followUp" });
+      const res = pi.sendMessage(
+        {
+          customType: "omp-enhance-flow-event", content, display: false, excludeFromContext: false,
+          ...(eventIds?.length ? { details: { eventIds } } : {}),
+        },
+        { triggerTurn: shouldWake, deliverAs: "followUp" },
+      );
       if (!shouldWake && ctx?.hasUI) {
         const firstLine = content.split("\n").map((s) => s.trim()).find(Boolean) ?? "后台任务状态已更新";
         try { ctx.ui?.notify?.(`[omp-enhance] ${firstLine.slice(0, 120)} (输入 /flow 查看详情或 /coord 处理)`, "info"); } catch {}
@@ -146,6 +166,10 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     curSid: string,
   ): number => deliverClaimedOutboxRecords({
     claimedGroups, fgWs, ctx, curSid, claimerId, emit: emitEventMessage,
+    onConfirmFailed: (pending) => {
+      pendingConfirmations.push(pending);
+      if (!wakeupTimer) scheduleFallbackFlush(150);
+    },
     onDelivered: (r, cursor) => {
       const dedupKey = `${curSid}::${r.flowId}`;
       lastReportedKeys.set(dedupKey, r.settlementKey);
@@ -295,6 +319,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     setForegroundTurnActive(active): void { foregroundTurnActive = active; },
     flushPendingWakeups(ctx): void {
       clearWakeupTimer();
+      flushPendingConfirmations();
       const explicitWs = ctx ? hub.getWorkspace(ctx) : null;
       if (pendingWakeups.size === 0) {
         if (pendingReplayTarget && !foregroundTurnActive) {
@@ -365,6 +390,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       }
     },
     replayUndeliveredSettlements(ctx, originWs): number {
+      flushPendingConfirmations();
       const fgWs = originWs ?? hub.getWorkspace(ctx), curSid = normalizeRecipientSessionId(fgWs.getSessionId(ctx));
       const claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }> = [];
       let hitBusyLock = false;
@@ -399,10 +425,20 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
           return { settlementKey: key, report: "", mandateRev: m?.rev ?? minRev };
         },
         onSettled: () => {
-          const recs = !targetWs.store.isClosed() ? targetWs.store.claimUndeliveredOutbox(normSid, claimerId, selfStartToken) : [];
+          let recs: OutboxRecord[] = [];
+          if (!targetWs.store.isClosed()) {
+            try {
+              recs = targetWs.store.claimUndeliveredOutbox(normSid, claimerId, selfStartToken, { nonBlocking: true });
+            } catch (err) {
+              recordDiagnostic("hub:watch_outbox", "Deferred remote settlement claim due to SQLite lock", { cwd: targetWs.cwd, error: err });
+              pendingReplayTarget = { ctx, originWs };
+              if (!wakeupTimer) scheduleFallbackFlush(150);
+              return false;
+            }
+          }
           if (recs.length === 0) return false;
           if (foregroundTurnActive || ctx?.isIdle?.() === false) {
-            try { targetWs.store.releaseOutboxClaim(claimerId, recs); } catch {}
+            try { targetWs.store.releaseOutboxClaim(claimerId, recs, { nonBlocking: true }); } catch {}
             for (const r of recs) pendingWakeups.set(`${normSid}::${r.flowId}`, { flowId: r.flowId, settlementKey: r.settlementKey, recipientSessionId: normSid, status: r.flowStatus ?? "completed", targetWs, originWs, ctx, report: r.report });
             scheduleFallbackFlush();
             return true;
@@ -501,7 +537,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       try { ctx?.ui?.setStatus?.("omp-enhance", `${rolePart}${flowPart}${waitPart}${jobPart}`); } catch {}
     },
     disposeAll(): void {
-      clearWakeupTimer(); pendingWakeups.clear(); pendingReplayTarget = null; foregroundTurnActive = false; inputSync.disposeAll();
+      clearWakeupTimer(); flushPendingConfirmations(); pendingConfirmations.length = 0; pendingWakeups.clear(); pendingReplayTarget = null; foregroundTurnActive = false; inputSync.disposeAll();
       for (const ws of workspaces.values()) {
         try { ws.room.dispose(); } catch (err) { recordDiagnostic("hub:dispose", "Room dispose error", { cwd: ws.cwd, error: err }); }
         try { ws.store.close(); } catch (err) { recordDiagnostic("hub:dispose", "Store close error", { cwd: ws.cwd, error: err }); }
@@ -510,7 +546,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       workspaces.clear(); hydratedRoots.clear();
     },
     async shutdownAll(): Promise<void> {
-      clearWakeupTimer(); pendingWakeups.clear(); pendingReplayTarget = null; foregroundTurnActive = false; inputSync.disposeAll();
+      clearWakeupTimer(); flushPendingConfirmations(); pendingConfirmations.length = 0; pendingWakeups.clear(); pendingReplayTarget = null; foregroundTurnActive = false; inputSync.disposeAll();
       const list = [...workspaces.values()];
       workspaces.clear(); hydratedRoots.clear();
       await Promise.allSettled(list.map((ws) => ws.shutdown()));

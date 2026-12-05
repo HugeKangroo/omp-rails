@@ -198,26 +198,32 @@ export class FlowRoomManager {
   }
 
   getSnapshot(): FlowRoomSnapshot { return cloneFlowRoomSnapshot(this.buildRawSnapshot()); }
+  private mapPersistedCheckpoint(raw: PersistedFlowCheckpoint): FlowRoomSnapshot {
+    const isLiveSelf = this.hasActiveLeaseOwnership() && this.flowId === raw.flowId;
+    const cp = raw.status === "running" && !isLiveSelf ? projectDeadCheckpointAsInterrupted(raw) : raw;
+    const snap = snapshotFromCheckpoint(cp, this.cwd);
+    return cp.status === "running" && !isLiveSelf ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap;
+  }
   getPersistedSnapshotById(flowId: string): FlowRoomSnapshot | null {
     if (!this.store || this.store.isClosed()) return null;
     try {
       const raw = this.store.getFlowCheckpoint(flowId);
-      if (!raw) return null;
-      const isLiveSelf = this.hasActiveLeaseOwnership() && this.flowId === raw.flowId;
-      const cp = raw.status === "running" && !isLiveSelf ? projectDeadCheckpointAsInterrupted(raw) : raw;
-      const snap = snapshotFromCheckpoint(cp, this.cwd);
-      return cp.status === "running" && !isLiveSelf ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap;
+      return raw ? this.mapPersistedCheckpoint(raw) : null;
     } catch { return null; }
   }
   listPersistedSnapshots(limit = 200): FlowRoomSnapshot[] {
     if (!this.store || this.store.isClosed()) return [];
+    try { return this.store.listFlowSummaryCheckpoints(limit).map((raw) => this.mapPersistedCheckpoint(raw)); } catch { return []; }
+  }
+  searchPersistedSnapshots(query: string, limit = 200): FlowRoomSnapshot[] {
+    if (!this.store || this.store.isClosed()) return [];
+    const q = query.trim();
+    if (!q) return this.listPersistedSnapshots(limit);
     try {
-      return this.store.listFlowSummaryCheckpoints(limit).map((raw) => {
-        const isLiveSelf = this.hasActiveLeaseOwnership() && this.flowId === raw.flowId;
-        const cp = raw.status === "running" && !isLiveSelf ? projectDeadCheckpointAsInterrupted(raw) : raw;
-        const snap = snapshotFromCheckpoint(cp, this.cwd);
-        return cp.status === "running" && !isLiveSelf ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap;
-      });
+      const rows = this.store.searchFlowCheckpoints(q, limit);
+      const exact = this.store.getFlowCheckpoint(q);
+      const merged = exact && !rows.some((r) => r.flowId === exact.flowId) ? [exact, ...rows] : rows;
+      return merged.map((raw) => this.mapPersistedCheckpoint(raw));
     } catch { return []; }
   }
   private insertBeforeRunning(entry: RoomEntry): void {

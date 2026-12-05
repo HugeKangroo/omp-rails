@@ -235,7 +235,15 @@ export function transitionFlow(
       return finish();
     }
     case "FLOW_CANCEL": {
-      if (isFlowTerminal(next.status)) return { state: next, commands };
+      const prevCost = next.totalUsage?.costUsd ?? 0;
+      const prevKeys = next.countedUsageKeys?.length ?? 0;
+      addEnvelopeUsage(next, event.handoff);
+      addEnvelopeUsage(next, event.extraHandoff);
+      addKeyedObservedUsage(next, event.additionalUsageKey, event.additionalUsage);
+      if (isFlowTerminal(next.status)) {
+        const usageUpdated = (next.totalUsage?.costUsd ?? 0) !== prevCost || (next.countedUsageKeys?.length ?? 0) !== prevKeys;
+        return usageUpdated ? finish() : { state: next, commands };
+      }
       next.status = "cancelled"; next.endedAt = nowIso; next.reason = event.reason ?? "Cancelled by user.";
       for (const id of next.nodeOrder) {
         const rt = next.nodes[id]!;

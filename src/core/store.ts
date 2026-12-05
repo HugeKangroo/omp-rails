@@ -493,13 +493,19 @@ export class EnhanceStore {
     }
     return db.transaction(() => claimUndeliveredOutboxTx(db, { sessionId, claimerId, pid: process.pid, startToken: tok, ts: nowIso() })).immediate();
   }
-  confirmOutboxDelivered(claimerId: string, items: ReadonlyArray<{ flowId: string; settlementKey: string; recipientSessionId?: string | null }>, waitingGuard?: WaitingGuardPatch): number {
-    const db = !this.closed ? this.writeConn(false) : null;
-    return db ? db.transaction(() => confirmOutboxDeliveredTx(db, { claimerId, items, ts: nowIso(), ...(waitingGuard ? { waitingGuard } : {}) })).immediate() : 0;
+  private runOutboxWrite<T>(nonBlocking: boolean | undefined, fallback: T, fn: (db: Database) => T): T {
+    if (this.closed) return fallback;
+    const db = this.writeConn(false, nonBlocking ? 25 : 5000);
+    if (!db) return fallback;
+    if (!nonBlocking) return db.transaction(() => fn(db)).immediate();
+    db.exec("PRAGMA busy_timeout = 25");
+    try { return db.transaction(() => fn(db)).immediate(); } finally { try { db.exec("PRAGMA busy_timeout = 5000"); } catch {} }
   }
-  releaseOutboxClaim(claimerId: string, items?: ReadonlyArray<{ flowId: string; settlementKey: string; recipientSessionId: string }>): number {
-    const db = !this.closed ? this.writeConn(false) : null;
-    return db ? db.transaction(() => releaseOutboxClaimTx(db, { claimerId, items })).immediate() : 0;
+  confirmOutboxDelivered(claimerId: string, items: ReadonlyArray<{ flowId: string; settlementKey: string; recipientSessionId?: string | null }>, waitingGuard?: WaitingGuardPatch, opts?: { nonBlocking?: boolean }): number {
+    return this.runOutboxWrite(opts?.nonBlocking, 0, (db) => confirmOutboxDeliveredTx(db, { claimerId, items, ts: nowIso(), ...(waitingGuard ? { waitingGuard } : {}) }));
+  }
+  releaseOutboxClaim(claimerId: string, items?: ReadonlyArray<{ flowId: string; settlementKey: string; recipientSessionId: string }>, opts?: { nonBlocking?: boolean }): number {
+    return this.runOutboxWrite(opts?.nonBlocking, 0, (db) => releaseOutboxClaimTx(db, { claimerId, items }));
   }
   listUndeliveredSettlements(sessionId?: string | null): UndeliveredSettlementRecord[] {
     const db = this.readConn();
@@ -547,27 +553,40 @@ export class EnhanceStore {
     ).get() as { c: number; u: string; v: number } | null;
     return r ? `${r.c}:${r.u}:${r.v}` : "0::0";
   }
+  private summarySelectClause(db: Database): string {
+    const hasFullCols = this.db !== null || hasCol(db, "flow_runs", "cancelled_from_status");
+    if (!hasFullCols) return "*";
+    return [
+      "flow_id, mandate_id, goal, cwd, role_chain, status, current_index, repair_round, last_handoff_id,",
+      "max_repair_rounds, snapshot_json, updated_at, owner_pid, owner_start_token, lease_token, state_version,",
+      "next_stage_seq, last_rejection_sig, user_steers, NULL AS graph_spec_json, NULL AS machine_state_json,",
+      "lease_mode, has_pending_verification, verified_source_flow_id, origin_session_id, reviser_session_ids,",
+      "waiting_question_key, waiting_user_msg_count, waiting_last_user_turn_key, waiting_consumed_turn_key, cancelled_from_status",
+    ].join(" ");
+  }
   listFlowSummaryCheckpoints(limit = 20): PersistedFlowCheckpoint[] {
     const db = this.readConn();
     if (!db || !hasTable(db, "flow_runs")) return [];
     const lim = limit > 0 ? limit : 20;
-    const hasFullCols = this.db !== null || hasCol(db, "flow_runs", "cancelled_from_status");
-    const selectClause = hasFullCols
-      ? [
-        "flow_id", "mandate_id", "goal", "cwd", "role_chain", "status", "current_index",
-        "repair_round", "last_handoff_id", "max_repair_rounds", "snapshot_json", "updated_at",
-        "owner_pid", "owner_start_token", "lease_token", "state_version", "next_stage_seq",
-        "last_rejection_sig", "user_steers", "NULL AS graph_spec_json", "NULL AS machine_state_json",
-        "lease_mode", "has_pending_verification", "verified_source_flow_id", "origin_session_id",
-        "reviser_session_ids", "waiting_question_key", "waiting_user_msg_count",
-        "waiting_last_user_turn_key", "waiting_consumed_turn_key", "cancelled_from_status",
-      ].join(", ")
-      : "*";
     const rows = db.query(
-      `SELECT ${selectClause} FROM flow_runs WHERE status IN ('running', 'waiting_input', 'interrupted', 'failed') `
+      `SELECT ${this.summarySelectClause(db)} FROM flow_runs WHERE status IN ('running', 'waiting_input', 'interrupted', 'failed') `
       + `OR flow_id IN (SELECT flow_id FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?) `
       + "ORDER BY updated_at DESC, rowid DESC",
     ).all(lim) as Array<Record<string, unknown>>;
+    const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
+    return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
+  }
+  searchFlowCheckpoints(query: string, limit = 200): PersistedFlowCheckpoint[] {
+    const q = query.trim().toLowerCase();
+    if (!q) return this.listFlowSummaryCheckpoints(limit);
+    const db = this.readConn();
+    if (!db || !hasTable(db, "flow_runs")) return [];
+    const pat = `%${q.replace(/[\\%_]/g, "\\$&")}%`;
+    const rows = db.query(
+      `SELECT ${this.summarySelectClause(db)} FROM flow_runs `
+      + `WHERE LOWER(flow_id) LIKE ? ESCAPE '\\' OR LOWER(goal) LIKE ? ESCAPE '\\' OR LOWER(status) LIKE ? ESCAPE '\\' OR LOWER(role_chain) LIKE ? ESCAPE '\\' `
+      + "ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+    ).all(pat, pat, pat, pat, limit > 0 ? limit : 200) as Array<Record<string, unknown>>;
     const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
     return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
   }

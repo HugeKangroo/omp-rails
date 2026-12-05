@@ -193,6 +193,29 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       const { worktreePath, baseRef } = await this.prepareNodeWorktree({ cwd, flowId, nodeId: "_flow" });
       return { sandboxCwd: worktreePath, baseRef };
     },
+    listSandboxChanges({ sandboxCwd, baseRef }) {
+      const { gitRoot, relSubdir } = resolveGitLayout(sandboxCwd);
+      const changed = new Set<string>();
+      const addPath = (raw: string) => {
+        const clean = raw.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+        if (!clean || isEnhanceInternalPath(clean)) return;
+        if (relSubdir) {
+          const prefix = `${relSubdir.replaceAll("\\", "/")}/`;
+          changed.add(clean.startsWith(prefix) ? clean.slice(prefix.length) : clean);
+        } else {
+          changed.add(clean);
+        }
+      };
+      const diffRes = spawnSync("git", ["diff", "--name-only", "-z", baseRef], { cwd: gitRoot, encoding: "utf8", timeout: 30_000 });
+      if (diffRes.status === 0 && diffRes.stdout) {
+        for (const p of diffRes.stdout.split("\0")) if (p) addPath(p);
+      }
+      const others = spawnSync("git", ["ls-files", "--others", "--exclude-standard", "-z"], { cwd: gitRoot, encoding: "utf8", timeout: 30_000 });
+      if (others.status === 0 && others.stdout) {
+        for (const p of others.stdout.split("\0")) if (p) addPath(p);
+      }
+      return [...changed].sort();
+    },
     async landFlowSandbox({ cwd, sandboxCwd, flowId, summary }) {
       const refName = await this.commitNodeWorktree({ worktreePath: sandboxCwd, flowId, nodeId: "_flow", summary });
       if (!refName) {

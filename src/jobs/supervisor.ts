@@ -348,8 +348,10 @@ export async function runWithSessionSupervisor<T>(
     const freshSnap = dec.action === "abort" ? input.getPulse() : snapshot;
     const freshSummary = freshSnap.summary ?? "";
     const trailingSummaryItem = freshSummary.split(",").map((s) => s.trim()).filter(Boolean).at(-1) ?? "";
-    const hasActiveError = /:error\b|fail|exception|panic|timeout|deadlock|oom|nan\b/i.test(trailingSummaryItem);
-    const newErrorDuringEval = hasActiveError && (freshSnap.calls > preEvalCalls || freshSummary !== (snapshot.summary ?? ""));
+    const hasTrailingError = /:error\b|fail|exception|panic|timeout|deadlock|oom|nan\b/i.test(trailingSummaryItem);
+    const newErrorDuringEval = hasTrailingError && (freshSnap.calls > preEvalCalls || freshSummary !== (snapshot.summary ?? ""));
+    const supersededByActiveTool = Boolean(freshSnap.activeTool && freshSnap.activeTool.elapsedSec < 60 && !newErrorDuringEval);
+    const hasActiveError = hasTrailingError && !supersededByActiveTool;
     const advancedDuringEval = freshSnap.calls > preEvalCalls || (freshSnap.streamEvents ?? 0) > preEvalStream;
     const healthyActive = (pulse.idleSec === 0 && (pulse.deltaBytesOrCalls > 0 || Boolean(pulse.activeTool) || (pulse.activeAsyncJobs ?? 0) > 0))
       || advancedDuringEval

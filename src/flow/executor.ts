@@ -13,8 +13,9 @@ import {
 } from "./board.ts";
 import {
   applyLatePendingInputHold, applyLivePatchOnState, computeConcurrentPeerWritableGlobs, computeDownstreamObligations,
-  finalizeSandboxLanding, prepareHeldFlowResume, resolveUpstreamHandoff, resolveUpstreamHandoffs, runDeterministicGate,
-  settleReadyRoleHandoff, snapshotReferencedRoles, type LivePatchHandler, type LivePatchResult, type WorktreeManagerLike,
+  finalizeSandboxLanding, prepareHeldFlowResume, reconcileStoreHandoffUsage, resolveUpstreamHandoff, resolveUpstreamHandoffs,
+  runDeterministicGate, settleReadyRoleHandoff, snapshotReferencedRoles, verifyFinalFlowDeliveryBeforeLanding,
+  type LivePatchHandler, type LivePatchResult, type WorktreeManagerLike,
 } from "./executor-gate.ts";
 import { buildWorkPackageFreshnessNotice, createWorkPackageCoordinator, findWorkPackageForNode, resolveFlowDeliveryEnvelope, resolveFlowDeliveryNodeId } from "./work-packages.ts";
 import { recordFlowEventToDecisionTrail, recordFlowSettledToDecisionTrail } from "./decision-trail.ts";
@@ -501,6 +502,11 @@ export async function executeFlowGraph(
     if (heldResume.stayHeldReason) {
       state = { ...state, status: "interrupted", pendingInputHeld: true, reason: heldResume.stayHeldReason, endedAt: nowIso() };
       input.onStateChange?.(state);
+    } else if (heldResume.stayWaitingReason) {
+      state = { ...state, status: "waiting_input", reason: heldResume.stayWaitingReason, endedAt: null };
+      input.onStateChange?.(state);
+    } else if (heldResume.cancelReason) {
+      pushEvent({ type: "FLOW_CANCEL", reason: heldResume.cancelReason });
     } else if (resumeHeldSameRevId) {
       const heldRt = state.nodes[resumeHeldSameRevId]!, heldSpec = state.spec.nodes.find((n) => n.id === resumeHeldSameRevId)!;
       const heldBaseRole = heldSpec.role ? roleOf(heldSpec.role) : undefined, heldEnv = heldRt.lastHandoff!;
@@ -562,6 +568,7 @@ export async function executeFlowGraph(
   }
   if (uncaughtRunnerError !== undefined) throw uncaughtRunnerError;
 
+  if (reconcileStoreHandoffUsage(state, input.store, input.mandate.id)) input.onStateChange?.(state);
   const finalEnvelope = resolveFlowDeliveryEnvelope(state, input.store, input.initialHandoff);
   const previewCommit = state.status === "completed" && state.mergedRef?.includes("/preview") ? (state.mergedCommitSha ?? state.mergedRef) : null;
   const finalized = previewCommit && input.worktreeManager?.withCommitWorktree
@@ -573,10 +580,12 @@ export async function executeFlowGraph(
     deliveryNodeId: state.deliveryNodeId ?? resolveFlowDeliveryNodeId(state), nowIso: nowIso(),
   });
   if (lateHeld) { state = lateHeld; input.onStateChange?.(state); }
+  const preLandCheck = verifyFinalFlowDeliveryBeforeLanding({ state, cwd: input.cwd, targetCwd: defaultExecCwd, flowSandbox, worktreeManager: input.worktreeManager, nowIso: nowIso() });
+  if (preLandCheck.state !== state) { state = preLandCheck.state; input.onStateChange?.(state); }
   if (flowSandbox && input.worktreeManager) {
     state = await finalizeSandboxLanding({
       cwd: input.cwd, flowId: input.flowId, sandboxCwd: flowSandbox.sandboxCwd,
-      summary: finalEnvelope?.summary ?? state.spec.goal, state,
+      summary: finalEnvelope?.summary ?? state.spec.goal, state, preserveSandbox: preLandCheck.blockedByDrift,
       worktreeManager: input.worktreeManager, onStateChange: input.onStateChange,
     });
   }

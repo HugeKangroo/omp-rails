@@ -228,11 +228,15 @@ export function buildEntryStageDetailLines(snap: FlowRoomSnapshot, selected: Roo
   ];
   if (stage.envelope?.questionsForUser?.length) {
     out.push(
-      badge.isHistorical
-        ? (badge.isCoordNode ? "历史向总秘书确认的问题（已答复）:" : "历史确认问题（已答复）:")
-        : (badge.isCoordNode ? "待总秘书确认的问题:" : "待你确认的问题:"),
+      badge.isCancelledUnanswered
+        ? "中止前未答复的问题:"
+        : badge.isHistorical
+          ? (badge.isCoordNode ? "历史向总秘书确认的问题（已答复）:" : "历史确认问题（已答复）:")
+          : (badge.isCoordNode ? "待总秘书确认的问题:" : "待你确认的问题:"),
     );
-    for (const q of stage.envelope.questionsForUser) out.push(...wrapPlainText(`  ${badge.isHistorical ? "•" : "?"} ${q}`, w, 2));
+    for (const q of stage.envelope.questionsForUser) {
+      out.push(...wrapPlainText(`  ${badge.isHistorical || badge.isCancelledUnanswered ? "•" : "?"} ${q}`, w, 2));
+    }
     out.push("");
   }
   out.push(`操作记录 (${formatToolCallCountLabel(stage.calls)}):`);
@@ -298,18 +302,21 @@ export function buildFlowHelpLines(mode: "list" | "detail", width: number, kb?: 
   const downK = formatHostKeyHint(kb, "tui.select.down", "↓");
   const enterK = formatHostKeyHint(kb, "tui.select.confirm", "Enter");
   const escK = formatHostKeyHint(kb, "tui.select.cancel", "Esc");
+  const tabK = formatHostKeyHint(kb, "tui.input.tab", "Tab");
   const pgUp = formatHostKeyHint(kb, "tui.select.pageUp", "PgUp");
   const pgDn = formatHostKeyHint(kb, "tui.select.pageDown", "PgDn");
   const navKey = upK || downK ? `${upK || "-"} / ${downK || "-"} 或 j / k` : "j / k";
   const pageKey = pgUp || pgDn ? `${pgUp || "-"} / ${pgDn || "-"}` : "";
-  const confirmCancelHint = enterK ? `默认放弃中止（按 y 确认，${enterK}/n/${escK || "Esc"} 放弃）` : `默认放弃中止（按 y 确认，n/${escK || "Esc"} 放弃）`;
+  const abortKeys = [enterK, "n", escK].filter(Boolean).join("/");
+  const confirmCancelHint = `默认放弃中止（按 y 确认，${abortKeys} 放弃）`;
+  const scopeKeyLabel = tabK ? `${tabK} / Shift+Tab` : "[ / ]";
   return [
     `快捷键帮助（当前页面：${mode === "list" ? "任务与专员列表" : "任务详情"}）`,
     "─".repeat(Math.min(36, w)),
     "【纯查看 · 无任何副作用】",
     `  ${navKey.padEnd(18)} 切换选中项 / 滚动内容`,
     ...(enterK ? [`  ${enterK.padEnd(18)} ${mode === "list" ? "进入选中任务或专员的完整详情" : "当前已在详情页"}`] : []),
-    `  Tab / Shift+Tab    ${mode === "list" ? "在「当前项目 / 所有项目」之间切换" : "切换 1 摘要 / 2 对话记录 / 3 技术轨迹"}`,
+    `  ${scopeKeyLabel.padEnd(18)} ${mode === "list" ? "在「当前项目 / 所有项目」之间切换" : "切换 1 摘要 / 2 对话记录 / 3 技术轨迹"}`,
     "  /                  按关键词过滤任务（支持中文与粘贴）",
     "  1 / 2 / 3 (或 d)   直达摘要 / 对话记录 / 技术与决策轨迹",
     ...(pageKey ? [`  ${pageKey.padEnd(18)} 上下翻页滚动长内容`] : []),

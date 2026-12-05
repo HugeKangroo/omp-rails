@@ -469,8 +469,9 @@ export class TurnTracker {
       const curHead = baseForDelta ? getGitHeadShaSync(cwd) : null;
       const headChanged = curHead !== this.baselineGitHead;
       const gitDirty = baseForDelta && !headChanged ? listGitDirtyPathsSync(cwd) : null;
+      const isIgnoreFile = (p: string) => p === ".gitignore" || p.endsWith("/.gitignore");
       const gitignoreTouched = Boolean(
-        gitDirty?.includes(".gitignore") || this.knownDirtyPaths.has(".gitignore") || touchedPaths.includes(".gitignore"),
+        gitDirty?.some(isIgnoreFile) || [...this.knownDirtyPaths].some(isIgnoreFile) || touchedPaths.some(isIgnoreFile),
       );
       if (baseForDelta && gitDirty !== null && !gitignoreTouched) {
         curSnap = new Map(baseForDelta);
@@ -493,7 +494,7 @@ export class TurnTracker {
     const writtenDigests: Record<string, string | null> = {};
     const readDigests = okExec ? captureReadToolDigests(cwd, event.toolName, touchedPaths, extractToolResultText(event.result, event.output), preShas, this.baseline) : {};
     if (okExec && (event.toolName === "write" || event.toolName === "edit" || event.toolName === "apply_patch")) {
-      const gitignoreEdited = touchedPaths.includes(".gitignore");
+      const gitignoreEdited = touchedPaths.some((p) => p === ".gitignore" || p.endsWith("/.gitignore"));
       const nextMap = gitignoreEdited
         ? snapshotWorkspace(cwd)
         : (this.prevSnap ? new Map(this.prevSnap) : (this.baseline ? new Map(this.baseline) : snapshotWorkspace(cwd)));

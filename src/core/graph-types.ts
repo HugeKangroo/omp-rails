@@ -125,7 +125,11 @@ export interface FlowMachineState {
 export type FlowEvent =
   | { type: "FLOW_START" }
   | { type: "FLOW_RESUME"; replyText?: string; targetNodeId?: string }
-  | { type: "FLOW_CANCEL"; reason?: string }
+  | {
+      type: "FLOW_CANCEL"; reason?: string;
+      handoff?: HandoffEnvelope; extraHandoff?: HandoffEnvelope;
+      additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
+    }
   | {
       type: "FLOW_BUDGET_PAUSE"; reason: string; nodeId?: string; stageId?: string;
       handoff?: HandoffEnvelope; extraHandoff?: HandoffEnvelope;
