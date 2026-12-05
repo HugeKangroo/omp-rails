@@ -118,7 +118,7 @@ test("decision audit cross-checks stage, revision, invocation and result, and la
   // A long completed watch reply loses its JSON suffix in the display excerpt.
   // The durable job ID must still bind the result to this command and revision.
   const job = {
-    jobId: "long", mandateId: input.mandate.id, mandateRev: 1, hypothesisId: null, command: "bun test", cwd,
+    jobId: "long", executionTreeFingerprint: proof.testedTreeFingerprint, mandateId: input.mandate.id, mandateRev: 1, hypothesisId: null, command: "bun test", cwd,
     pid: 0, pgid: 0, logPath: "l", exitFilePath: "e", status: "completed" as const, exitCode: 0, startedAt: now, endedAt: now,
   };
   store.saveJob(job);

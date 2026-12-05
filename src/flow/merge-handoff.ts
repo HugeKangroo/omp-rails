@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { coversAllLines, type ReadRange } from "../core/read-coverage.ts";
 import { normalizeRelPath } from "../core/fs.ts";
 import type { ObservedToolCall } from "../core/types.ts";
 import type { MergeConflict } from "../core/graph-types.ts";
@@ -27,15 +28,21 @@ export function assertResolutionReads(
 ) {
   for (const artifact of artifacts) {
     if (artifact.role !== "inspected" || !conflicts.includes(artifact.path)) continue;
+    const ranges: ReadRange[] = [];
     const observed = calls.some(call => {
-      if (call.toolName !== "read" || call.isError || call.truncated || (call.executionOutcome && call.executionOutcome !== "ok")) return false;
-      if ((call.stageId && call.stageId !== stageId) || (call.shownLineStart ?? 1) > 1 || (call.shownLineEnd ?? Infinity) < (call.totalLines ?? 0)) return false;
+      if (call.toolName !== "read" || call.isError || (call.executionOutcome && call.executionOutcome !== "ok")) return false;
+      if (call.stageId && call.stageId !== stageId) return false;
       if (call.touchedPaths.length !== 1 || normalizeRelPath(call.touchedPaths[0]!) !== artifact.path) return false;
-      if (call.readDigests) return Object.entries(call.readDigests).some(([file, digest]) => normalizeRelPath(file) === artifact.path && digest === artifact.sha256);
-      // Older runners return only the raw result. A partial snippet cannot attest a whole file.
+      const digest = Object.entries(call.readDigests ?? {}).find(([file]) => normalizeRelPath(file) === artifact.path)?.[1];
+      if (typeof digest === "object") {
+        if (digest.snapshot === artifact.sha256 && digest.coverage && stageId && call.stageId === stageId) ranges.push(digest.coverage);
+        return false;
+      }
+      if (call.truncated || (call.shownLineStart ?? 1) > 1 || (call.shownLineEnd ?? Infinity) < (call.totalLines ?? 0)) return false;
+      if (digest !== undefined) return digest === artifact.sha256;
       return call.outputSnippet !== undefined && createHash("sha256").update(call.outputSnippet).digest("hex") === artifact.sha256;
     });
-    if (!observed) throw new Error("Resolver must read the current version of " + artifact.path + " in this stage before confirming a human fix.");
+    if (!observed && !coversAllLines(ranges)) throw new Error("Resolver must read the current version of " + artifact.path + " in this stage before confirming a human fix.");
   }
 }
 

@@ -17,7 +17,7 @@ import { assertResolutionCoverage, assertResolutionReads } from "./merge-handoff
 import { runHandoffCheckAssertions } from "./check-assertions.ts";
 import {
   countFileLines, extractEvidenceLineRange, findUnresolvedTaskToolGaps, isRecognizedTestCommand, MAX_LINE_CHECK_BYTES,
-  stripEvidenceSelectorAndNotes, verifyAlgoDeliverables, verifyCommandExecutionEvidence, verifyQaTestExecution,
+  resolveJobExecution, stripEvidenceSelectorAndNotes, verifyAlgoDeliverables, verifyCommandExecutionEvidence, verifyQaTestExecution,
 } from "./evidence.ts";
 import {
   aggregatePendingVerification, buildInheritedCheckSeeds, extractAcceptanceFileRefs, getEffectiveMandateAcceptance,
@@ -150,13 +150,18 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   const questionsForUser = rawQuestions.length > 0 ? rawQuestions : (input.verdict === "needs_input" ? [summary] : []);
 
   const observedCalls = input.observedCalls ?? [];
+  const existingMandate = input.mandate ?? input.store.getActiveMandate({ ...(input.flowId ? { flowId: input.flowId } : {}), ...(input.sessionId ? { sessionId: input.sessionId } : {}) });
+  const after = input.afterSnapshot ?? snapshotWorkspace(input.cwd);
+  const currentTreeFp = computeSnapshotFingerprint(after);
+  const executionCalls = observedCalls.filter(c => c.toolName !== "enhance_job"
+    || (c.testedTreeFingerprint === currentTreeFp && resolveJobExecution(c, input.store, existingMandate)));
   if (input.verdict === "ready") {
-    if (input.role.exit.requireToolEvidence && !observedCalls.some((c) => isValidExecutionEvidence(c.toolName, c.isError, c))) {
+    if (input.role.exit.requireToolEvidence && !executionCalls.some((c) => isValidExecutionEvidence(c.toolName, c.isError, c))) {
       throw new Error(`Role "${input.role.id}" requires at least one successful non-companion tool execution before a ready handoff.`);
     }
     const reqTools = !input.isConsultation ? (input.role.exit.requiredTools ?? []) : [];
     if (reqTools.length > 0) {
-      const okTools = new Set(observedCalls.filter((c) => isValidExecutionEvidence(c.toolName, c.isError, c)).map((c) => c.toolName));
+      const okTools = new Set(executionCalls.filter((c) => isValidExecutionEvidence(c.toolName, c.isError, c)).map((c) => c.toolName));
       const missingTools = reqTools.filter((req) => !okTools.has(req) && !(req === "bash" && okTools.has("enhance_job")));
       if (missingTools.length > 0) {
         throw new Error(`Role "${input.role.id}" cannot submit verdict="ready" without executing required verification tool(s): ${missingTools.join(", ")}.`);
@@ -164,7 +169,6 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     }
   }
 
-  const after = input.afterSnapshot ?? snapshotWorkspace(input.cwd);
   let externalConcurrentSet = new Set<string>();
   if (input.baselineSnapshot) {
     const checkIntegrity = input.enforceConfigIntegrity === true || hasWriteBoundary(input.role);
@@ -236,11 +240,10 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   const hasRequiredChecks = (input.role.exit.requiredChecks?.length ?? 0) > 0;
   if (input.verdict === "ready" && !input.isConsultation && (input.role.exit.requireTestExecution || input.role.exit.requireCommandVerification || hasRequiredChecks)) {
     verificationEvidence = !input.role.exit.requireTestExecution && input.role.exit.requireCommandVerification
-      ? verifyCommandExecutionEvidence(input.role.id, observedCalls, after, input.store, input.stageId, input.role.exit.requiredChecks)
-      : verifyQaTestExecution(input.role.id, observedCalls, after, input.store, input.stageId, input.role.exit.requiredChecks);
+      ? verifyCommandExecutionEvidence(input.role.id, executionCalls, after, input.store, input.stageId, input.role.exit.requiredChecks)
+      : verifyQaTestExecution(input.role.id, executionCalls, after, input.store, input.stageId, input.role.exit.requiredChecks);
   }
 
-  const existingMandate = input.mandate ?? input.store.getActiveMandate({ ...(input.flowId ? { flowId: input.flowId } : {}), ...(input.sessionId ? { sessionId: input.sessionId } : {}) });
   const mandateArtifacts = existingMandate ? input.store.listArtifacts(existingMandate.id) : [];
 
   const resolvedCwd = path.resolve(input.cwd);
@@ -281,7 +284,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
 
   const allowedCallAndHash = new Set<string>(), allowedFilePaths = new Set<string>();
   const validCallIds: string[] = [];
-  for (const call of observedCalls) {
+  for (const call of executionCalls) {
     if (isValidExecutionEvidence(call.toolName, call.isError, call)) {
       registerAllowedCallId(allowedCallAndHash, call.toolCallId);
       if (call.subagentSummary) registerAllowedCallId(allowedCallAndHash, call.subagentSummary);
@@ -398,7 +401,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     cwd: resolvedCwd, roleId: input.role.id, verdict: input.verdict, isConsultation: input.isConsultation,
     readOnly: isRoleReadOnly(input.role), includeUserGlobal, roleAssertions: input.role.exit.checkAssertions,
     nodeAssertions: input.checkAssertions, mandateAssertions: mandate.checkAssertions, effectiveAcceptance: effAcceptance,
-    observedCalls, stageId: input.stageId, currentTreeFp: computeSnapshotFingerprint(after), scope: normalizedScope,
+    observedCalls: executionCalls, stageId: input.stageId, currentTreeFp, scope: normalizedScope,
   });
   const mandateScopeText = [mandate.goal, ...getEffectiveMandateConstraints(mandate), ...effAcceptance].join("\n");
   if (input.verdict === "ready" && !input.isConsultation) {

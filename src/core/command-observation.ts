@@ -22,6 +22,7 @@ export function jobResult(text?: string) {
     const job: Record<string, unknown> = root.job ?? root;
     return {
       jobId: typeof job.jobId === "string" ? job.jobId : undefined,
+      executionTreeFingerprint: typeof job.executionTreeFingerprint === "string" ? job.executionTreeFingerprint : undefined,
       command: typeof job.command === "string" ? job.command : undefined,
       status: typeof job.status === "string" ? job.status : undefined,
       exitCode: typeof job.exitCode === "number" ? job.exitCode : undefined,

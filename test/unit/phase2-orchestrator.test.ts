@@ -867,7 +867,13 @@ describe("role flow repair loop & mandate completion", () => {
     try {
       const readCall: ObservedToolCall = { toolCallId: "rd-1", toolName: "read", isError: false, touchedPaths: [], timestamp: new Date().toISOString() };
       const bashCall: ObservedToolCall = { toolCallId: "bs-1", toolName: "bash", command: "pytest -q", exitCode: 0, isError: false, touchedPaths: [], timestamp: new Date().toISOString() };
-      const jobCall: ObservedToolCall = { toolCallId: "jb-1", toolName: "enhance_job", command: "bun test", exitCode: 0, outputSnippet: '{"status":"completed","exitCode":0}', isError: false, touchedPaths: [], timestamp: new Date().toISOString() };
+      const testedTreeFingerprint = (await import("../../src/core/fs.ts")).computeWorkspaceFingerprint(cwd);
+      const job = { jobId: "test-qa", mandateId: mandate.id, mandateRev: mandate.rev, hypothesisId: null, command: "bun test", cwd,
+        pid: 0, pgid: 0, logPath: "l", exitFilePath: "e", status: "completed" as const, exitCode: 0,
+        executionTreeFingerprint: testedTreeFingerprint, startedAt: readCall.timestamp, endedAt: readCall.timestamp };
+      store.saveJob(job);
+      const jobCall: ObservedToolCall = { ...readCall, toolCallId: "jb-1", toolName: "enhance_job", command: job.command,
+        jobId: job.jobId, exitCode: 0, testedTreeFingerprint, outputSnippet: JSON.stringify(job) };
 
       // 1) P2-1: Out-of-bounds line citations on 1-line src/math.ts are rejected with actual line count
       expect(() =>

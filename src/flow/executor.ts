@@ -105,6 +105,7 @@ export async function executeFlowGraph(
   if (input.signal?.aborted || input.observer?.isCancelled?.()) {
     state = { ...state, status: "cancelled", reason: "Cancelled by user.", endedAt: nowIso() };
     state = await settleDelivery(input, state);
+    recordFlowSettledToDecisionTrail(input.store, input.cwd, input.flowId, state.status, state, input.initialHandoff ?? null);
     return { status: "cancelled", cwd: input.cwd, steps: [], finalEnvelope: input.initialHandoff ?? null, reason: state.reason, finalState: state };
   }
 
@@ -117,6 +118,7 @@ export async function executeFlowGraph(
       if (cmd.type === "APPEND_BOARD") appendBoardEntrySafe(input.store, input.flowId, cmd.entry);
       if (cmd.type === "DISPOSE_SESSION") await input.sessionPool?.disposeNode(input.flowId, cmd.nodeId);
     }
+    recordFlowSettledToDecisionTrail(input.store, input.cwd, input.flowId, state.status, state, null);
     return { status: "blocked", cwd: input.cwd, steps: [], finalEnvelope: null, reason: state.reason, finalState: state };
   }
   let workspace = await prepareDefaultWorkspace(input, state, isRo);
@@ -460,9 +462,16 @@ export async function executeFlowGraph(
   const processPendingPatches = async (): Promise<void> => {
     while (pendingPatches.length > 0) {
       const req = pendingPatches.shift()!;
+      let authorizedRoles: ReadonlyMap<string, RoleSpec> | undefined;
+      try {
+        authorizedRoles = input.getLiveRoles?.();
+      } catch (error) {
+        req.resolve({ patched: false, retryable: true, error: "Could not refresh role authorization: " + String(error) });
+        continue;
+      }
       const applied = applyLivePatchOnState({
         state, flowId: input.flowId, cwd: input.cwd, patch: req.patch, baseRoles: input.roles, patchRoles: req.patchRoles,
-        authorizedRoles: input.getLiveRoles?.(),
+        authorizedRoles,
         isGitRepo: input.worktreeManager ? input.worktreeManager.isGitRepo(input.cwd) : false, isRoleReadOnly: isRo, nowIso: nowIso(),
         ...(req.parkedNodeIds ? { parkedNodeIds: req.parkedNodeIds } : {}), ...(req.onValidatedDraft ? { onValidatedDraft: req.onValidatedDraft } : {}),
       });
@@ -575,7 +584,7 @@ export async function executeFlowGraph(
     state.status === "completed" || state.status === "waiting_input" || state.status === "interrupted" || state.status === "rejected_max_rounds" ||
     state.status === "stagnated" || state.status === "blocked" || state.status === "violation" || state.status === "aborted_by_supervisor" || state.status === "cancelled"
       ? state.status : "failed";
-  recordFlowSettledToDecisionTrail(input.cwd, input.flowId, resultStatus, state, finalEnvelope);
+  recordFlowSettledToDecisionTrail(input.store, input.cwd, input.flowId, resultStatus, state, finalEnvelope);
   return {
     status: resultStatus, cwd: input.cwd, steps, finalEnvelope, finalState: state,
     ...(state.mergedRef ? { mergedRef: state.mergedRef } : {}),

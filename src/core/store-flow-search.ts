@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createFlowSearch, type SearchableFlow } from "./flow-search.ts";
-import { toFlowCheckpoint } from "./store-schema.ts";
+import { blockedOriginSql } from "./flow-recovery.ts";
+import { hasCol, toFlowCheckpoint } from "./store-schema.ts";
 
 // SQLite's built-in LOWER is ASCII-only. Even an ASCII query can match a
 // Unicode title after normalization. Apply the shared predicate before the
@@ -30,4 +31,17 @@ export function searchFlowRows(db: Database, columns: string, query: string, lim
     rows = page.all(String(last.updated_at), Number(last.search_rowid)) as Record<string, unknown>[];
   }
   return found;
+}
+
+export function summarySelectClause(db: Database, currentSchema: boolean): string {
+  const hasFullCols = currentSchema || hasCol(db, "flow_runs", "cancelled_from_status");
+  if (!hasFullCols) return "*";
+  return [
+    "flow_id, mandate_id, goal, cwd, role_chain, status, current_index, repair_round, last_handoff_id,",
+    "max_repair_rounds, snapshot_json, updated_at, owner_pid, owner_start_token, lease_token, state_version,",
+    "next_stage_seq, last_rejection_sig, user_steers, NULL AS graph_spec_json, NULL AS machine_state_json,",
+    blockedOriginSql + " AS blocked_origin,",
+    "lease_mode, has_pending_verification, verified_source_flow_id, origin_session_id, reviser_session_ids,",
+    "waiting_question_key, waiting_user_msg_count, waiting_last_user_turn_key, waiting_consumed_turn_key, cancelled_from_status",
+  ].join(" ");
 }

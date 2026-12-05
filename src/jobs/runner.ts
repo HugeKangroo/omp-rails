@@ -1,3 +1,4 @@
+import { computeWorkspaceFingerprint } from "../core/fs.ts";
 import { jobSignalTarget } from "../core/job-process.ts";
 import { pruneJobFiles, reconcileCancellation, stopJob } from "./job-lifecycle.ts";
 import { spawn } from "node:child_process";
@@ -102,6 +103,10 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
   try {
     input.onBeforeRelease?.();
     if (child.stdin!.destroyed) throw new Error("Background job stdin closed before GO release.");
+    // Bind the receipt while the child is still waiting at the release barrier.
+    if (!input.store.bindJobExecutionTree(runningJob, computeWorkspaceFingerprint(input.cwd))) {
+      throw new Error("Background job reservation changed before GO release.");
+    }
     child.stdin!.end("GO\n");
     (child.stdin as unknown as { unref?: () => void }).unref?.();
   } catch (error) { failChild("release_error", error); }

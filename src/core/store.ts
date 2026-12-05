@@ -1,7 +1,7 @@
-import { blockedOriginSql } from "./flow-recovery.ts";
+import { appendSettlement, readSettlement, type FlowSettlement } from "./store-settlements.ts";
 import { acquireRunner, ownedRunnerToken, withPublicationLease } from "./store-publication.ts";
 import { cancelWithCleanup } from "./store-cancel.ts";
-import { searchFlowRows } from "./store-flow-search.ts";
+import { searchFlowRows, summarySelectClause } from "./store-flow-search.ts";
 import { saveHandoffRow } from "./store-handoff.ts";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -16,7 +16,7 @@ import {
 } from "./store-board.ts";
 import {
   computeJobInputDigest, findJobByIdempotencyKeyQuery, isLiveJobReservation, JobIdempotencyConflictError,
-  reserveBackgroundJobTx, runTransitionJobStatusTx, saveJobTx,
+  bindJobExecutionTree, listJobs, reserveBackgroundJobTx, runTransitionJobStatusTx, saveJobTx,
 } from "./store-jobs.ts";
 import {
   listMandateRevisionsQuery, listOpenPendingFlowInputsQuery, MANDATE_REVISION_SCHEMA_INDEXES,
@@ -305,6 +305,8 @@ export class EnhanceStore {
   getHandoff(id: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE id = ?").get(id) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }
   getLatestHandoff(mandateId?: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE (? IS NULL OR mandate_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT 1").get(mandateId ?? null, mandateId ?? null) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }
   listHandoffs(mandateId?: string, limit?: number): HandoffEnvelope[] { const db = this.readConn(); return db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE (? IS NULL OR mandate_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT COALESCE(?, -1)").all(mandateId ?? null, mandateId ?? null, limit ?? null) as HandoffRow[]).map(toHandoff) : []; }
+  appendFlowSettlement(s: FlowSettlement) { return appendSettlement(this.writeConn(true)!, s); }
+  getFlowSettlement(flowId: string, seq: number) { return readSettlement(this.readConn(), flowId, seq); }
   saveJob(job: BackgroundJob): void { const db = this.writeConn(true)!; db.transaction(() => saveJobTx(db, job)).immediate(); }
   reserveBackgroundJob(job: BackgroundJob, ownerStartToken: string | null): { action: "reserved" | "reused"; job: BackgroundJob } {
     const db = this.writeConn(true)!, inputDigest = job.inputDigest ?? computeJobInputDigest(job.command, job.cwd);
@@ -322,10 +324,9 @@ export class EnhanceStore {
     const db = this.readConn();
     return db ? findJobByIdempotencyKeyQuery(db, this.db !== null, idempotencyKey, mandateId) : null;
   }
-  listJobs(status?: JobStatus, limit = 200): BackgroundJob[] {
-    const db = this.readConn();
-    return db && hasTable(db, "jobs") ? db.query("SELECT * FROM jobs WHERE (? IS NULL OR status = ?) ORDER BY started_at DESC, rowid DESC LIMIT ?")
-      .all(status ?? null, status ?? null, limit > 0 ? limit : -1).map((row) => toJob(row as JobRow)) : [];
+  listJobs(status?: JobStatus, limit = 200) { return listJobs(this.readConn(), status, limit); }
+  bindJobExecutionTree(job: BackgroundJob, fingerprint: string) {
+    return bindJobExecutionTree(this.writeConn(true)!, job, fingerprint);
   }
 
   runnerLeaseToken(id: string) { return ownedRunnerToken(this.db, id); }
@@ -562,24 +563,12 @@ export class EnhanceStore {
     ).get() as { c: number; u: string; v: number } | null;
     return r ? `${r.c}:${r.u}:${r.v}` : "0::0";
   }
-  private summarySelectClause(db: Database): string {
-    const hasFullCols = this.db !== null || hasCol(db, "flow_runs", "cancelled_from_status");
-    if (!hasFullCols) return "*";
-    return [
-      "flow_id, mandate_id, goal, cwd, role_chain, status, current_index, repair_round, last_handoff_id,",
-      "max_repair_rounds, snapshot_json, updated_at, owner_pid, owner_start_token, lease_token, state_version,",
-      "next_stage_seq, last_rejection_sig, user_steers, NULL AS graph_spec_json, NULL AS machine_state_json,",
-      blockedOriginSql + " AS blocked_origin,",
-      "lease_mode, has_pending_verification, verified_source_flow_id, origin_session_id, reviser_session_ids,",
-      "waiting_question_key, waiting_user_msg_count, waiting_last_user_turn_key, waiting_consumed_turn_key, cancelled_from_status",
-    ].join(" ");
-  }
   listFlowSummaryCheckpoints(limit = 20): PersistedFlowCheckpoint[] {
     const db = this.readConn();
     if (!db || !hasTable(db, "flow_runs")) return [];
     const lim = limit > 0 ? limit : 20;
     const rows = db.query(
-      `SELECT ${this.summarySelectClause(db)} FROM flow_runs WHERE status IN ('running', 'waiting_input', 'interrupted', 'failed') `
+      `SELECT ${summarySelectClause(db, this.db !== null)} FROM flow_runs WHERE status IN ('running', 'waiting_input', 'interrupted', 'failed') `
       + `OR flow_id IN (SELECT flow_id FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?) `
       + "ORDER BY updated_at DESC, rowid DESC",
     ).all(lim) as Array<Record<string, unknown>>;
@@ -591,7 +580,7 @@ export class EnhanceStore {
     if (!q) return this.listFlowSummaryCheckpoints(limit);
     const db = this.readConn();
     if (!db || !hasTable(db, "flow_runs")) return [];
-    const rows = searchFlowRows(db, this.summarySelectClause(db), q, limit > 0 ? limit : 200);
+    const rows = searchFlowRows(db, summarySelectClause(db, this.db !== null), q, limit > 0 ? limit : 200);
     const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
     return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
   }

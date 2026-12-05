@@ -153,7 +153,7 @@ export const isGateEnvelope = (env: Pick<HandoffEnvelope, "id" | "isGateHandoff"
 
 // Plain digests identify observed content. A one-sided filesystem sample
 // supports drift detection only, never proof that the reader saw that version.
-export type ReadDigest = string | { snapshot: string };
+export type ReadDigest = string | { snapshot: string; coverage?: import("./read-coverage.ts").ReadRange };
 export interface ObservedToolCall {
   metrics?: Record<string, number>;
   toolCallId: string; toolName: string; isError: boolean; touchedPaths: string[]; timestamp: string;
@@ -211,7 +211,7 @@ export interface BackgroundJob {
   jobId: string; mandateId: string | null; mandateRev?: number | null; hypothesisId: string | null;
   idempotencyKey?: string | null; reused?: boolean; command: string; cwd: string;
   pid: number; pgid: number; ownerPid?: number | null; ownerStartToken?: string | null;
-  processStartToken?: string | null; inputDigest?: string | null;
+  processStartToken?: string | null; inputDigest?: string | null; executionTreeFingerprint?: string;
   cancelRequestedAt?: string; logPath: string; exitFilePath: string; status: JobStatus; exitCode: number | null;
   startedAt: string; endedAt: string | null;
 }

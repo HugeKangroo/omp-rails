@@ -176,8 +176,20 @@ export function isLiveJobReservation(
   return job.ownerPid === process.pid || isProcessAliveWithToken(job.ownerPid, job.ownerStartToken ?? null);
 }
 
+export function bindJobExecutionTree(db: Database, job: BackgroundJob, fingerprint: string) {
+  return db.query(`UPDATE jobs SET execution_tree_fingerprint = ?
+    WHERE job_id = ? AND pid = ? AND status = 'running' AND cancel_requested_at IS NULL AND execution_tree_fingerprint IS NULL`)
+    .run(fingerprint, job.jobId, job.pid).changes === 1;
+}
+
+export function listJobs(db: Database | null, status: JobStatus | undefined, limit: number): BackgroundJob[] {
+  return db && hasTable(db, "jobs") ? db.query("SELECT * FROM jobs WHERE (? IS NULL OR status = ?) ORDER BY started_at DESC, rowid DESC LIMIT ?")
+    .all(status ?? null, status ?? null, limit > 0 ? limit : -1).map((row) => toJob(row as JobRow)) : [];
+}
+
 export function saveJobTx(db: Database, job: BackgroundJob): void {
   const hasCancellation = hasCol(db, "jobs", "cancel_requested_at");
+  const hasTree = hasCol(db, "jobs", "execution_tree_fingerprint");
   if (job.status === "running" && job.pid > 0) {
     // Normal PID publication leaves the cancellation column untouched.
     const cancel = hasCancellation && job.cancelRequestedAt != null ? ", cancel_requested_at = ?" : "";
@@ -202,6 +214,7 @@ export function saveJobTx(db: Database, job: BackgroundJob): void {
     log_path: job.logPath, exit_file_path: job.exitFilePath, status: job.status,
     exit_code: job.exitCode, started_at: job.startedAt, ended_at: job.endedAt,
     ...(hasCol(db, "jobs", "mandate_rev") ? { mandate_rev: job.mandateRev ?? existing?.mandate_rev ?? null } : {}),
+    ...(hasTree ? { execution_tree_fingerprint: (existing ? existing.execution_tree_fingerprint : job.executionTreeFingerprint) ?? null } : {}),
     ...(hasCancellation ? { cancel_requested_at: job.cancelRequestedAt ?? existing?.cancel_requested_at ?? null } : {}),
   };
   const columns = Object.keys(fields);

@@ -341,28 +341,37 @@ export function isValidExecutionEvidence(
   return !isCompanionTool(toolName) && Boolean(toolName && toolName !== "unknown");
 }
 
-function extractToolResultText(rawResult: unknown, rawOutput?: unknown): string {
+function extractToolResultText(rawResult: unknown, rawOutput?: unknown): string | undefined {
   if (typeof rawOutput === "string") return rawOutput;
   if (typeof rawResult === "string") return rawResult;
-  if (!rawResult || typeof rawResult !== "object") return "";
+  if (!rawResult || typeof rawResult !== "object") return;
   const r = rawResult as Record<string, unknown>;
   if (Array.isArray(r.content)) {
-    const joined = r.content.map((p) => (p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string" ? (p as { text: string }).text : "")).filter(Boolean).join("\n");
-    if (joined) return joined;
+    const texts = r.content.flatMap(p => typeof p?.text === "string" ? [p.text as string] : []);
+    if (texts.length) return texts.join("\n");
   }
-  for (const k of ["output", "stdout", "stderr", "text"] as const) if (typeof r[k] === "string" && r[k]) return r[k] as string;
-  return "";
+  let empty: string | undefined;
+  for (const k of ["output", "stdout", "stderr", "text"] as const) {
+    const value = r[k];
+    if (typeof value !== "string") continue;
+    if (value) return value;
+    empty = value;
+  }
+  return empty;
 }
 
 function extractToolOutcomeMeta(
   toolName: string, args: unknown,
   event: { toolCallId?: string; isError?: boolean; result?: unknown; output?: unknown; details?: unknown; exitCode?: number | null },
   accessedAt: string,
-): Pick<ObservedToolCall, "command" | "jobId" | "exitCode" | "metrics" | "outputSnippet" | "isBackgroundLaunch" | "externalSources" | "subagentRole" | "subagentSummary" | "executionOutcome"> {
+): Pick<ObservedToolCall,
+  "command" | "jobId" | "exitCode" | "metrics" | "outputSnippet" | "isBackgroundLaunch" | "externalSources" |
+  "subagentRole" | "subagentSummary" | "executionOutcome" | "testedTreeFingerprint" | "shownLineStart" | "shownLineEnd" | "totalLines"
+> {
   const rec = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
   const isExec = toolName === "bash" || toolName === "enhance_job";
   const rawCmd = isExec ? ([rec.command, rec.cmd].find((v): v is string => typeof v === "string" && Boolean(v.trim()))?.trim()) : undefined;
-  const rawText = extractToolResultText(event.result, event.output).replace(ANSI_STRIP_RE, "").trim();
+  const rawText = (extractToolResultText(event.result, event.output) ?? "").replace(ANSI_STRIP_RE, "").trim();
   const outputSnippet = rawText ? (rawText.length > 240 ? `${rawText.slice(0, 239)}…` : rawText) : undefined;
   const resObj = event.result && typeof event.result === "object" && !Array.isArray(event.result) ? (event.result as Record<string, unknown>) : null;
   const details = (event.details && typeof event.details === "object" ? event.details : resObj?.details) as Record<string, unknown> | undefined;
@@ -393,6 +402,7 @@ function extractToolOutcomeMeta(
     executionOutcome,
     ...(toolName === "read" ? extractTruncationMeta(rawText, details, rec) : {}),
     ...(terminalJob && job.jobId && typeof exitCode === "number" && job.exitCode === exitCode ? { jobId: job.jobId } : {}),
+    ...(terminalJob && job.jobId && job.executionTreeFingerprint ? { testedTreeFingerprint: job.executionTreeFingerprint } : {}),
     ...(rawCmd !== undefined ? { command: rawCmd } : {}), ...(exitCode !== undefined ? { exitCode } : {}),
     ...(Object.keys(metrics).length ? { metrics } : {}),
     ...(outputSnippet !== undefined ? { outputSnippet } : {}), ...(isBackgroundLaunch ? { isBackgroundLaunch: true } : {}),
@@ -476,7 +486,7 @@ export class TurnTracker {
     const accessedAt = new Date(endedMs).toISOString(), meta = extractToolOutcomeMeta(event.toolName, effArgs, { ...event, toolCallId }, accessedAt);
     const touchedPaths = extractObservedTouchedPaths(cwd, event.toolName, effArgs);
     const okExec = meta.executionOutcome === "ok";
-    const captureTree = isCommandObservation({ toolName: event.toolName, ...meta });
+    const captureTree = event.toolName === "bash" && isCommandObservation({ toolName: event.toolName, ...meta });
     const base = this.cursor?.snapshot ?? this.baseline;
     const edit = Object.hasOwn(WRITE_TOOLS, event.toolName);
     const mutating = edit || event.toolName === "bash" || event.toolName === "enhance_job";
@@ -491,7 +501,9 @@ export class TurnTracker {
     }
     const curSnap = captureTree ? current : undefined;
     const writtenDigests: Record<string, string | null> = {};
-    const readDigests = okExec ? captureReadToolDigests(cwd, event.toolName, touchedPaths, extractToolResultText(event.result, event.output), preShas, this.baseline) : {};
+    const readDigests = okExec ? captureReadToolDigests(
+      cwd, event.toolName, touchedPaths, extractToolResultText(event.result, event.output), preShas, this.baseline, meta,
+    ) : {};
     if (okExec && edit) {
       for (const rel of touchedPaths) writtenDigests[rel] = snapshotSinglePathSync(path.resolve(cwd, rel))?.sha256 ?? null;
     } else if (okExec && curSnap && base && meta.command) {

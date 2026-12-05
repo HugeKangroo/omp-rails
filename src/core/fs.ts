@@ -3,6 +3,7 @@ import { DEFAULT_SKIP_DIRS, type GitFiles, hasWorkspaceParents, listGitFilesSync
 export { getGitHeadShaSync, listGitDirtyPathsSync, resolveGitRootSync } from "./git-files.ts";
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { verifyReadRange, type ReadRangeMeta } from "./read-coverage.ts";
 import type { ArtifactDigestKind, ReadDigest, RolePermissions } from "./types.ts";
 
 export type SnapshotDigestKind = ArtifactDigestKind;
@@ -372,22 +373,23 @@ export function isExplicitBashWriteTarget(command: string, relPath: string): boo
   return new RegExp(`(?:^|[\\s;|&(])(?:[12&]?>|>>|<>)\\s*${p}|\\b(?:tee|rm|touch|truncate|unlink)\\b[^|;&\\n]*${p}|\\bsed\\b[^|;&\\n]*\\s-i\\b[^|;&\\n]*${p}|\\b(?:cp|mv|install)\\b[^|;&\\n]+\\s+${p}|\\bdd\\b[^|;&\\n]*\\bof=${p}|(?:writeFile|appendFile|unlink|rm)(?:Sync)?\\s*\\([^)\\n]*["'](?:\\.\\/)?${esc}["']|open\\s*\\([^)\\n]*["'](?:\\.\\/)?${esc}["'][^)\\n]*["'][wa+]|["'](?:\\.\\/)?${esc}["']\\)\\.(?:write_text|write_bytes|unlink)\\s*\\(`, "i").test(command);
 }
 export function captureReadToolDigests(
-  cwd: string, toolName: string, touchedPaths: readonly string[], rawText: string,
-  preShas?: ReadonlyMap<string, string>, baseline?: ReadonlyMap<string, SnapshotEntry> | null,
+  cwd: string, toolName: string, touchedPaths: readonly string[], rawText: string | undefined,
+  preShas?: ReadonlyMap<string, string>, baseline?: ReadonlyMap<string, SnapshotEntry> | null, meta: ReadRangeMeta = {},
 ): Record<string, ReadDigest> {
   const out: Record<string, ReadDigest> = {};
   if (toolName !== "read" && toolName !== "grep" && toolName !== "glob" && toolName !== "find") return out;
   for (const rel of touchedPaths) {
-    const live = snapshotSinglePathSync(path.resolve(cwd, rel))?.sha256, pre = preShas?.get(rel);
-    if (toolName === "read" && touchedPaths.length === 1 && rawText.length > 0) {
+    const entry = snapshotSinglePathSync(path.resolve(cwd, rel));
+    const live = entry?.sha256, pre = preShas?.get(rel);
+    if (toolName === "read" && touchedPaths.length === 1 && rawText !== undefined) {
       const rawSha = new Bun.CryptoHasher("sha256").update(rawText).digest("hex");
       if (rawSha === live || rawSha === pre || rawSha === baseline?.get(rel)?.sha256) { out[rel] = rawSha; continue; }
     }
-    // A read replay without its start event cannot attest a version by
-    // sampling the file at completion. Require exact output or a stable
-    // start/end observation for hosts that format read results.
     const dig = pre ?? live;
-    if (dig) out[rel] = toolName === "read" && rawText && pre === live ? dig : { snapshot: dig };
+    if (!dig) continue;
+    const range = toolName === "read" && touchedPaths.length === 1 && pre === live && entry?.digestKind === "sha256" && rawText !== undefined
+      ? verifyReadRange(path.resolve(cwd, rel), dig, entry.byteSize, rawText, meta) : undefined;
+    out[rel] = range ? { snapshot: dig, coverage: range } : { snapshot: dig };
   }
   return out;
 }

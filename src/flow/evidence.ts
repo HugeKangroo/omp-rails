@@ -132,23 +132,26 @@ export function extractUnderlyingTestCmd(rawCommand: string): string {
   return stages[0]?.canonicalKey ? normalizeTestCmdKey(stages[0].canonicalKey) : normalizeTestCmdKey(rawCommand);
 }
 
-function resolveCallShellInfo(call: ObservedToolCall, store: EnhanceStore): { cmd: string; statusOk: boolean; exitCode: number } | null {
+export function resolveJobExecution(call: ObservedToolCall, store: EnhanceStore, mandate?: { id: string; rev: number } | null) {
+  const reported = jobResult(call.outputSnippet);
+  const id = call.jobId ?? reported?.jobId;
+  const job = id && store.getJob(id);
+  if (!job || !isCommandObservation(call) || !job.executionTreeFingerprint
+      || job.executionTreeFingerprint !== call.testedTreeFingerprint || !job.endedAt
+      || !["completed", "failed"].includes(job.status) || !Number.isInteger(job.exitCode) || job.exitCode !== call.exitCode
+      || (call.command && call.command.trim() !== job.command.trim())
+      || (reported && (reported.jobId !== id || reported.status !== job.status || reported.exitCode !== job.exitCode))
+      || (mandate !== undefined && (mandate?.id !== job.mandateId || mandate?.rev !== job.mandateRev))) return;
+  return job;
+}
+
+function resolveCallShellInfo(call: ObservedToolCall, store: EnhanceStore) {
   if (!isCommandObservation(call)) return null;
-  let cmd = call.command?.trim() ?? "", statusOk = commandSucceeded(call);
-  let ec = typeof call.exitCode === "number" ? call.exitCode : 0;
   if (call.toolName === "enhance_job") {
-    const reported = jobResult(call.outputSnippet);
-    const id = call.jobId ?? reported?.jobId;
-    const job = id ? store.getJob(id) : reported;
-    if (!job || !["completed", "failed"].includes(job.status ?? "") || typeof job.exitCode !== "number") return null;
-    if (cmd && job.command && job.command.trim() !== cmd) return null;
-    // A newly retained ID in a truncated tail is useful for auditing an
-    // existing command claim, but cannot itself promote a poll into a test.
-    cmd ||= reported?.command?.trim() ?? (reported?.jobId ? job.command?.trim() : undefined) ?? "";
-    ec = job.exitCode;
-    if (job.status !== "completed" || ec !== 0) statusOk = false;
+    const job = resolveJobExecution(call, store);
+    return job ? { cmd: job.command.trim(), statusOk: job.status === "completed" && commandSucceeded(call), exitCode: job.exitCode! } : null;
   }
-  return cmd ? { cmd, statusOk, exitCode: ec } : null;
+  return call.command?.trim() ? { cmd: call.command.trim(), statusOk: commandSucceeded(call), exitCode: call.exitCode ?? 0 } : null;
 }
 
 export function classifyTestCall(call: ObservedToolCall, store: EnhanceStore, requiredCheckKeys?: ReadonlySet<string>, anyCommand = false): {

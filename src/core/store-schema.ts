@@ -1,3 +1,4 @@
+import { SETTLEMENT_SCHEMA } from "./store-settlements.ts";
 import { blockedOrigin, canDiscard } from "./flow-recovery.ts";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
@@ -11,7 +12,7 @@ import type {
   HandoffEnvelope, JobStatus, Mandate, MandateStageDraft, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 33;
+export const CURRENT_SCHEMA_VERSION = 34;
 export const DEFAULT_LEASE_TTL_MS = 20_000;
 export const DEFAULT_LEASE_HEARTBEAT_MS = 5_000;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
@@ -138,6 +139,7 @@ export const SCHEMA_TABLES = [
   ].join(" "),
   "CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, mandate_id TEXT REFERENCES mandates(id) ON DELETE SET NULL, mandate_rev INTEGER, hypothesis_id TEXT, idempotency_key TEXT, command TEXT NOT NULL, cwd TEXT NOT NULL, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, owner_pid INTEGER, process_start_token TEXT, log_path TEXT NOT NULL, exit_file_path TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, started_at TEXT NOT NULL, ended_at TEXT);",
   "CREATE TABLE IF NOT EXISTS flow_runs (flow_id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE, goal TEXT NOT NULL, cwd TEXT, role_chain TEXT NOT NULL, status TEXT NOT NULL, current_index INTEGER NOT NULL, repair_round INTEGER NOT NULL, last_handoff_id TEXT, max_repair_rounds INTEGER NOT NULL, snapshot_json TEXT NOT NULL, owner_pid INTEGER, owner_start_token TEXT, lease_token TEXT, state_version INTEGER NOT NULL DEFAULT 0, next_stage_seq INTEGER, last_rejection_sig TEXT, user_steers TEXT, updated_at TEXT NOT NULL);",
+  SETTLEMENT_SCHEMA + ";",
   "CREATE TABLE IF NOT EXISTS project_leases (lease_key TEXT PRIMARY KEY, flow_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_start_token TEXT, lease_token TEXT, acquired_at TEXT NOT NULL, heartbeat_at TEXT, expires_at TEXT);",
   "CREATE TABLE IF NOT EXISTS flow_steers (seq INTEGER PRIMARY KEY AUTOINCREMENT, steer_id TEXT UNIQUE NOT NULL, flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, text TEXT NOT NULL, target_role TEXT, source TEXT, evidence_ref TEXT, created_at TEXT NOT NULL, consumed_at TEXT, consumed_by_stage TEXT);",
 ].join("\n");
@@ -167,7 +169,7 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
   ["handoffs", "transcript_path", "TEXT"],
   ["handoffs", "winner_node_id", "TEXT"],
   ["handoffs", "stage_id", "TEXT"], ["handoffs", "is_consultation_request", "INTEGER"],
-  ["jobs", "cancel_requested_at", "TEXT"],
+  ["jobs", "cancel_requested_at", "TEXT"], ["jobs", "execution_tree_fingerprint", "TEXT"],
   ["jobs", "mandate_rev", "INTEGER"], ["jobs", "owner_pid", "INTEGER"], ["jobs", "owner_start_token", "TEXT"],
   ["jobs", "process_start_token", "TEXT"], ["jobs", "idempotency_key", "TEXT"], ["jobs", "input_digest", "TEXT"],
   ["flow_runs", "cwd", "TEXT"], ["flow_runs", "owner_pid", "INTEGER"], ["flow_runs", "owner_start_token", "TEXT"],
@@ -201,7 +203,8 @@ export interface HandoffRow {
 export interface JobRow {
   job_id: string; mandate_id: string | null; mandate_rev?: number | null; hypothesis_id: string | null; idempotency_key: string | null; command: string; cwd: string;
   pid: number; pgid: number; owner_pid: number | null; owner_start_token?: string | null; process_start_token: string | null;
-  input_digest?: string | null; cancel_requested_at?: string | null; log_path: string; exit_file_path: string; status: JobStatus; exit_code: number | null; started_at: string; ended_at: string | null;
+  execution_tree_fingerprint?: string | null; input_digest?: string | null; cancel_requested_at?: string | null;
+  log_path: string; exit_file_path: string; status: JobStatus; exit_code: number | null; started_at: string; ended_at: string | null;
 }
 export interface LeaseRow {
   lease_key: string; flow_id: string; owner_pid: number; owner_start_token: string | null; lease_token: string | null;
@@ -262,6 +265,7 @@ export const toHandoff = (r: HandoffRow): HandoffEnvelope => {
   };
 };
 export const toJob = (r: JobRow): BackgroundJob => ({
+  ...(r.execution_tree_fingerprint ? { executionTreeFingerprint: r.execution_tree_fingerprint } : {}),
   ...(r.cancel_requested_at ? { cancelRequestedAt: r.cancel_requested_at } : {}),
   jobId: r.job_id, mandateId: r.mandate_id, ...(r.mandate_rev != null ? { mandateRev: Number(r.mandate_rev) } : {}),
   hypothesisId: r.hypothesis_id, ...(r.idempotency_key != null ? { idempotencyKey: r.idempotency_key } : {}),

@@ -1,8 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
-import { jobResult } from "../core/command-observation.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import { isGateEnvelope, type FlowStageTrace, type HandoffEnvelope, type VerificationEvidenceRecord } from "../core/types.ts";
-import { classifyTestCall, extractUnderlyingTestCmd } from "./evidence.ts";
+import { classifyTestCall, extractUnderlyingTestCmd, resolveJobExecution } from "./evidence.ts";
 import { gateReceipt } from "./gate-receipt.ts";
 
 function observedResult(store: EnhanceStore, stage: FlowStageTrace, proof: VerificationEvidenceRecord) {
@@ -15,14 +14,8 @@ function observedResult(store: EnhanceStore, stage: FlowStageTrace, proof: Verif
   // The handoff gate normalizes failure output (even if a wrapper exits 0)
   // and interprets completed enhance_job results. Reuse that classification.
   if (call.toolName === "enhance_job") {
-    // A successful poll is not evidence of execution. Bind the observation
-    // to the actual job and mandate. Older short replies may still contain its ID.
-    const reported = jobResult(call.outputSnippet);
-    const id = call.jobId ?? reported?.jobId;
-    const job = id && store.getJob(id);
-    if (!job || !stage.envelope || job.mandateId !== stage.envelope.mandateId || job.mandateRev !== stage.envelope.mandateRev
-        || job.command.trim() !== proof.command || job.exitCode !== call.exitCode
-        || (reported && (reported.status !== job.status || reported.exitCode !== job.exitCode || reported.jobId !== id))) return;
+    const env = stage.envelope;
+    if (!env || !resolveJobExecution(call, store, { id: env.mandateId, rev: env.mandateRev })) return;
   }
   const result = classifyTestCall(call, store, new Set([extractUnderlyingTestCmd(proof.command)]), true);
   if (result.command !== proof.command || result.exitCode !== proof.exitCode) return;

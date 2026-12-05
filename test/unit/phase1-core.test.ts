@@ -1127,9 +1127,15 @@ describe("createAndVerifyHandoff", () => {
       const changedTest = "test('old', () => { expect(1).toBe(1); });\n";
       writeFile(cwd, "test/app.test.ts", changedTest);
       rmSync(path.join(cwd, "src/app.ts"));
+      const mandate = store.upsertMandate({ goal: "Verify" });
+      const testedTreeFingerprint = computeWorkspaceFingerprint(cwd), timestamp = "2026-01-01T00:00:00.000Z";
+      const job = { jobId: "verification", mandateId: mandate.id, mandateRev: mandate.rev, hypothesisId: null, command: "bun test", cwd,
+        pid: 0, pgid: 0, logPath: "l", exitFilePath: "e", status: "completed" as const, exitCode: 0,
+        executionTreeFingerprint: testedTreeFingerprint, startedAt: timestamp, endedAt: timestamp };
+      store.saveJob(job);
       const jobCall: ObservedToolCall = {
-        toolCallId: "call-job", toolName: "enhance_job", isError: false,
-        touchedPaths: [], timestamp: "2026-01-01T00:00:00.000Z",
+        toolCallId: "call-job", toolName: "enhance_job", isError: false, command: job.command, exitCode: 0,
+        jobId: job.jobId, testedTreeFingerprint, touchedPaths: [], timestamp,
       };
 
       // qa violated protected src/** by deleting src/app.ts -> throws BoundaryViolationError BEFORE saving to store!

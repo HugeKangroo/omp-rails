@@ -58,11 +58,30 @@ export function auditDecisionTrail(cwd: string, flowId: string, store?: EnhanceS
   const rows = readDecisionTrail(cwd, flowId);
   const issues: DecisionTrailAuditIssue[] = [];
   const verifier = store && !store.isClosed() ? createTrailVerifier(store, flowId, sanitizeTsvCell) : null;
+  let lastSettlement = 0;
   rows.forEach((row, idx) => {
     const line = idx + 2;
     if (!row.phase || !row.decision || !row.result) issues.push({ line, reason: "Missing required phase/decision/result cell.", row });
     if (!row.evidence) issues.push({ line, reason: "Missing evidence pointer.", row });
-    else if (row.evidence.startsWith("handoff:")) {
+    else if (row.phase === "settled" || row.decision.startsWith("flow:") || row.evidence.startsWith("settlement:")) {
+      const issue = (reason: string) => issues.push({ line, reason, row });
+      const seq = Number(/^settlement:(\d+)@/.exec(row.evidence)?.[1]);
+      const event = store && Number.isSafeInteger(seq) && seq > lastSettlement && store.getFlowSettlement(flowId, seq);
+      if (!event || !verifier || row.phase !== "settled" || row.decision !== "flow:" + event.status || row.result !== event.status
+          || row.ts !== event.createdAt || row.why !== sanitizeTsvCell(event.reason)
+          || row.evidence !== settlementPointer(seq, event, flowId)) issue("无法核对本次结算的状态、版本或收据");
+      else {
+        lastSettlement = seq;
+        if (event.handoffId) {
+          const env = store!.getHandoff(event.handoffId);
+          if (!env || env.mandateId !== event.mandateId) issue("结算关联的交接委托不匹配");
+          else {
+            try { verifier.verify(event.handoffId, row, issue); }
+            catch { issue("结算关联的交接记录不完整或格式错误"); }
+          }
+        }
+      }
+    } else if (row.evidence.startsWith("handoff:")) {
       const issue = (reason: string) => issues.push({ line, reason, row });
       if (!verifier) issue("缺少任务存储，无法核对交接");
       else {
@@ -112,14 +131,20 @@ export function recordFlowEventToDecisionTrail(
   }
 }
 
+function settlementPointer(seq: number, event: { mandateRev: number; state_version: number | null; handoffId: string | null }, flowId: string) {
+  const source = event.handoffId ? "handoff:" + event.handoffId : "flow:" + flowId;
+  return `settlement:${seq}@${event.mandateRev}/${event.state_version ?? "standalone"} ${source}`;
+}
+
 export function recordFlowSettledToDecisionTrail(
-  cwd: string, flowId: string, status: string, state: FlowMachineState, finalEnvelope: HandoffEnvelope | null,
+  store: EnhanceStore, cwd: string, flowId: string, status: string, state: FlowMachineState, finalEnvelope: HandoffEnvelope | null,
 ): void {
+  const reason = state.reason ?? finalEnvelope?.summary ?? state.spec.goal;
+  const createdAt = new Date().toISOString(), handoffId = finalEnvelope?.id ?? null;
+  const mandateRev = state.reconciledMandateRev ?? state.initialMandateRev ?? finalEnvelope?.mandateRev ?? 1;
+  const event = store.appendFlowSettlement({ flowId, mandateId: state.mandateId, mandateRev, status, handoffId, reason, createdAt });
   appendDecisionTrailRow(cwd, flowId, {
-    phase: "settled",
-    decision: `flow:${status}`,
-    why: state.reason ?? finalEnvelope?.summary ?? state.spec.goal,
-    evidence: finalEnvelope ? `handoff:${finalEnvelope.id}` : `flow:${flowId}`,
-    result: status,
+    ts: createdAt, phase: "settled", decision: "flow:" + status, why: reason,
+    evidence: settlementPointer(event.seq, { ...event, mandateRev, handoffId }, flowId), result: status,
   });
 }
