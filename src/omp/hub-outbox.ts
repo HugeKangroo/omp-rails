@@ -16,6 +16,7 @@ import type { BackgroundFlowSettlement, ManagedWorkspace } from "./workspace.ts"
 type OutboxOp = ClaimWrite | {
   kind: "enqueue"; ws: ManagedWorkspace; item: PendingWakeup; waitingGuard?: WaitingGuardPatch; expectedStateVersion?: number;
 };
+const MAX_WRITE_FAILURES = 3;
 interface Scan {
   ws: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; sid: string; waitForIdle?: boolean;
 }
@@ -28,7 +29,7 @@ const accepts = (sid: string, recipient: string) => sid === recipient || recipie
 export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
   const claimerId = `hub-${randomUUID()}`, selfStartToken = captureProcessStartToken(process.pid);
   const pendingWakeups = new Map<string, PendingWakeup>();
-  const pendingOutboxOps = new Map<ManagedWorkspace, OutboxOp[]>();
+  const pendingOutboxOps = new Map<ManagedWorkspace, Array<OutboxOp & { failures?: number }>>();
   const pendingScans = new Map<string, Scan>();
   const waitingCursors = new Map<string, { key: string; cursor: WaitingCursor }>();
   let foregroundTurnActive = false;
@@ -67,9 +68,12 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         } else writeClaim(claimerId, op);
       } catch (error) {
         if (isSqliteBusyError(error)) { scheduleFallbackFlush(); return; }
-        recordDiagnostic("hub:outbox_write", `Outbox ${op.kind} failed`, { cwd: ws.cwd, error });
-        scheduleFallbackFlush(5000);
-        return;
+        op.failures = (op.failures ?? 0) + 1;
+        if (op.failures < MAX_WRITE_FAILURES) { scheduleFallbackFlush(5000); return; }
+        const ids = op.kind === "enqueue" ? [op.item.flowId] : op.records.map(r => r.flowId);
+        recordDiagnostic("hub:outbox_write", `Dropped ${op.kind} after ${op.failures} failures for ${ids.join(", ")}`, { cwd: ws.cwd, error });
+        // Leave durable claims alone. Their normal lease/receipt recovery still
+        // applies, but unrelated records can be claimed on this scan.
       }
       ops.shift();
     }

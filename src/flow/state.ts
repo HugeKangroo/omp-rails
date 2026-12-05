@@ -5,7 +5,7 @@ import {
 } from "../core/store.ts";
 import type { FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult, FlowStageTrace, FlowUserSteer, RoleSpec, RoomEntry, VerificationCheckItem } from "../core/types.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
-import { abandonSettlement, prepareRoomSettlement, type RoomOutcome } from "./state-settlement.ts";
+import { abandonSettlement, appendDuringSettlement, prepareRoomSettlement, type RoomOutcome } from "./state-settlement.ts";
 import {
   acquireFlowRoomLease, applyStageEndToRoom, buildPersistedFlowCheckpoint, cloneFlowRoomSnapshot, computeMaxIdSeq, drainPendingFlowSteers,
   extractReusedHandoffIdsFromMachineJson, findMatchingActiveControl, formatWorkerSteerPayload, isCheckpointResumable, markInterruptedStagesAndEntries, parseDirectedSteer, recoverInterruptedMachineJson,
@@ -33,6 +33,8 @@ export class FlowRoomManager {
   private leaseToken: string | null = null; private stateVersion = 0; private originSessionId: string | null = null; private activeStageMandateRev = 0;
   private steerPollTimer: ReturnType<typeof setInterval> | null = null;
   private leaseHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private settling = false;
+  private readonly settlingSteers = new Set<Promise<FlowUserSteer>>();
   private drainingSteers = false;
   private cancelled = false; private pauseRequestedReason: string | null = null; private disposed = false; private seq = 0; private cwd: string | undefined;
   private viewRevision = 0;
@@ -116,6 +118,7 @@ export class FlowRoomManager {
   }
 
   private persist(opts?: { allowUnfencedRecovery?: boolean; throwOnError?: boolean; settlementOutbox?: SettlementOutboxSeed }): boolean | undefined {
+    if (this.settling) return;
     if (this.disposed || !this.store || this.store.isClosed() || !this.flowId || !this.mandateId) return;
     if (!this.leaseToken && !opts?.allowUnfencedRecovery) return;
     try {
@@ -148,6 +151,7 @@ export class FlowRoomManager {
     this.goal = clean;
     this.graphSpecJson = updateJsonGoalField(this.graphSpecJson, clean, false);
     this.machineStateJson = updateJsonGoalField(this.machineStateJson, clean, true);
+    if (this.settling) { this.notify(); return; }
     if (this.hasActiveLeaseOwnership()) this.persist();
     else if (this.flowId && this.store && !this.store.isClosed()) this.store.updateFlowRunGoal(this.flowId, clean);
     this.notify();
@@ -341,7 +345,7 @@ export class FlowRoomManager {
     if (!clean) return { deliveryState: "saved_pending_delivery", savedToCheckpoint: false, delivered: false, activeStageId: this.activeStageId };
     const { text: steerText, targetRole } = parseDirectedSteer(clean), now = new Date().toISOString();
     const source = opts?.source, evidenceRef = opts?.evidenceRef?.trim() || undefined;
-    const ownsLive = this.hasActiveLeaseOwnership();
+    const ownsLive = !this.settling && this.hasActiveLeaseOwnership();
     const matched = ownsLive ? findMatchingActiveControl(this.controlStack, this.stages, targetRole, this.activeStageId) : null;
     const currentStageId = matched?.control.stageId ?? this.activeStageId;
     const activeStage = matched?.stage ?? (currentStageId ? this.stages.find((s) => s.stageId === currentStageId) : undefined);
@@ -349,7 +353,13 @@ export class FlowRoomManager {
 
     let steerId: string | undefined, savedToCheckpoint = false;
     if (this.store && !this.store.isClosed() && this.flowId) {
-      const appended = this.store.appendFlowSteer(this.flowId, { text: steerText, targetRole: targetRole ?? null, ...(source ? { source } : {}), ...(evidenceRef ? { evidenceRef } : {}), createdAt: now });
+      const steer = { text: steerText, targetRole: targetRole ?? null, source, evidenceRef, createdAt: now };
+      let appended: FlowUserSteer;
+      if (this.settling) {
+        const write = appendDuringSettlement(this.store, this.flowId, steer);
+        this.settlingSteers.add(write);
+        try { appended = await write; } finally { this.settlingSteers.delete(write); }
+      } else appended = this.store.appendFlowSteer(this.flowId, steer);
       steerId = appended.steerId; savedToCheckpoint = true;
       this.syncSteerIntoMemory(appended, canDeliverNow, currentStageId);
     } else {
@@ -381,7 +391,7 @@ export class FlowRoomManager {
   }
 
   async cancelActiveFlow(ctx?: any, opts?: { actor?: "user" | "coordinator" | "supervisor" | "budget" | "timeout"; reason?: string }): Promise<boolean> {
-    if (this.status !== "running") return false;
+    if (this.settling || this.status !== "running") return false;
     const actor = opts?.actor ?? "user";
     const speaker = actor === "user" ? "你" : actor === "coordinator" ? "协调员" : actor === "supervisor" ? "督导" : actor === "budget" ? "预算护栏" : "超时护栏";
     const text = opts?.reason?.trim() || (actor === "user" ? "停止当前协作 Flow" : `由 ${speaker} 中止当前协作 Flow`);
@@ -391,7 +401,7 @@ export class FlowRoomManager {
     this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); return true;
   }
   async pauseActiveFlow(reason?: string, ctx?: any, opts?: { actor?: "user" | "coordinator" | "supervisor" | "budget" | "timeout" }): Promise<boolean> {
-    if (this.status !== "running") return false;
+    if (this.settling || this.status !== "running") return false;
     const actor = opts?.actor ?? "user";
     const speaker = actor === "user" ? "你" : actor === "coordinator" ? "协调员" : actor === "supervisor" ? "督导" : actor === "budget" ? "预算护栏" : "超时护栏";
     const prefix = actor === "user" ? "Paused by user" : `Paused by ${actor}`;
@@ -513,14 +523,29 @@ export class FlowRoomManager {
   }
 
   async settleBackground(outcome: RoomOutcome, ctx: any, build: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined) {
+    if (this.settling) throw new Error("Background settlement already in progress.");
+    this.settling = true;
+    try { return await this.commitBackground(outcome, ctx, build); }
+    finally { this.settling = false; }
+  }
+
+  private async commitBackground(outcome: RoomOutcome, ctx: unknown, build: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined) {
     const store = this.store, token = this.leaseToken;
     if (this.disposed || !store || store.isClosed() || !token) throw new Error("Cannot settle a background Flow without ownership.");
     const candidate = this.prepareSettlement(outcome);
     const seed = candidate.paused ? undefined : build(candidate.snap);
-    const cp = this.checkpoint(candidate.snap, candidate.machineStateJson);
+    let cp = this.checkpoint(candidate.snap, candidate.machineStateJson);
     const options = { expectedLeaseToken: token, expectedStateVersion: this.stateVersion, settlementOutbox: seed, nonBlocking: true };
     const deadline = Date.now() + DEFAULT_LEASE_TTL_MS;
     while (!this.disposed && !store.isClosed() && this.leaseToken === token) {
+      if (this.settlingSteers.size) { await Promise.allSettled(this.settlingSteers); continue; }
+      // Carry forward the latest goal without rebasing the ownership fence,
+      // changing the completed outcome or resampling the notification cursor.
+      if (candidate.snap.goal !== this.goal) {
+        candidate.snap.goal = this.goal;
+        candidate.machineStateJson = updateJsonGoalField(candidate.machineStateJson, this.goal, true);
+        cp = this.checkpoint(candidate.snap, candidate.machineStateJson);
+      }
       let saved: PersistedFlowCheckpoint | null;
       try {
         saved = store.saveFlowCheckpoint(cp, options);

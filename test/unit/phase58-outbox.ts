@@ -190,17 +190,83 @@ describe("Phase 58 · outbox write retries and waiting receipts", () => {
     }, 15_000);
   }
 
+  test("steer and goal during busy settlement preserve its fence, atomic outbox and heartbeat", async () => {
+    const sent: unknown[] = [], { ws, ctx, start, hub } = open(temp(), msg => sent.push(msg), true);
+    const { store, room } = ws, file = store.dbPath;
+    store.upsertMandate({ goal: "init" });
+    const lock = await writer(file, 450);
+    const save = store.saveFlowCheckpoint.bind(store);
+    let version: number | undefined, attempts = 0;
+    store.saveFlowCheckpoint = (cp, opts) => {
+      if (opts?.settlementOutbox && ++attempts === 1) {
+        version = opts.expectedStateVersion;
+        lock.lock();
+      }
+      return save(cp, opts);
+    };
+    await start();
+    await until(() => attempts > 0);
+    const before = performance.now();
+    const steer = room.postUserSteer("keep this input", ctx);
+    room.syncGoal("Revised goal");
+    expect(await room.pauseActiveFlow()).toBe(false);
+    expect(await room.cancelActiveFlow()).toBe(false);
+    await Bun.sleep(10);
+    expect(performance.now() - before).toBeLessThan(150);
+    expect(store.getFlowCheckpoint(flowId)?.stateVersion).toBe(version!);
+    expect((await steer).savedToCheckpoint).toBe(true);
+    expect(await lock.exited).toBe(0);
+    await until(() => sent.length > 0);
+    expect(attempts).toBeGreaterThan(1);
+    const cp = store.getFlowCheckpoint(flowId)!;
+    expect(cp.stateVersion).toBe(version! + 1);
+    expect(cp.status).toBe("waiting_input");
+    expect(cp.goal).toBe("Revised goal");
+    expect(store.listFlowSteers(flowId, { unconsumedOnly: true }).map(s => s.text)).toEqual(["keep this input"]);
+    expect(store.getProjectFlowLease(flowId)).toBeNull();
+    expect(statuses(file)).toEqual(["delivered"]);
+    expect(hub.replayUndeliveredSettlements(ctx)).toBe(0);
+    expect(sent).toHaveLength(1);
+    expect(getRecentDiagnostics({ cwd: ws.cwd }).filter(d => d.cwd === ws.cwd && d.scope === "room:settle")).toEqual([]);
+  });
+
+  test("a permanently broken confirm cannot starve the next settlement in the same workspace", () => {
+    const sent: unknown[] = [], f = open(temp(), msg => sent.push(msg));
+    const { hub, ws, ctx } = f, { store } = ws;
+    seed(f);
+    const confirm = store.confirmOutboxDelivered.bind(store);
+    let errors = 0;
+    store.confirmOutboxDelivered = (claimer, items, ...rest) => {
+      if (items.some(i => i.settlementKey === "event")) { errors++; throw new Error("broken confirm"); }
+      return confirm(claimer, items, ...rest);
+    };
+    expect(hub.replayUndeliveredSettlements(ctx)).toBe(1);
+    store.recordFlowSettlementOutbox(flowId, "next", "Next result", sid);
+    for (let i = 0; i < 5; i++) hub.flushPendingWakeups(ctx);
+    expect(errors).toBe(3);
+    expect(sent).toHaveLength(2);
+    expect(statuses(store.dbPath)).toEqual(["claimed", "delivered"]);
+    expect(getRecentDiagnostics({ cwd: ws.cwd }).some(d => d.scope === "hub:outbox_write" && d.message.includes("3") && d.error?.includes("broken confirm"))).toBe(true);
+  });
+
   test("a replaced lease fences the entire settlement, including its fallback enqueue", async () => {
     const sent: any[] = [], f = open(temp(), msg => sent.push(msg), true);
     const store = f.ws.store, save = store.saveFlowCheckpoint.bind(store);
     let replacement: string | undefined;
     store.saveFlowCheckpoint = (cp, opts) => {
       if (opts?.settlementOutbox && !replacement) {
-        const peer = new EnhanceStore(store.dbPath);
-        try {
-          peer.releaseProjectFlowLease(flowId, opts.expectedLeaseToken);
-          replacement = peer.acquireScopedFlowLease(flowId, cp.leaseMode ?? "write_main").leaseToken;
-        } finally { peer.close(); }
+        const peer = Bun.spawnSync([process.execPath, "-e", `
+          import { EnhanceStore } from "./src/core/store.ts";
+          const [file, id, token, mode, owner] = process.argv.slice(1);
+          const db = new EnhanceStore(file);
+          db.releaseProjectFlowLease(id, token);
+          // Hold on behalf of the still-live parent after this separate writer exits.
+          console.log(db.acquireScopedFlowLease(id, mode, Number(owner)).leaseToken);
+          db.close();
+        `, store.dbPath, flowId, opts.expectedLeaseToken!, cp.leaseMode ?? "write_main", String(process.pid)],
+        { cwd: path.resolve(import.meta.dir, "../..") });
+        if (peer.exitCode !== 0) throw new Error(peer.stderr.toString());
+        replacement = peer.stdout.toString().trim();
       }
       return save(cp, opts);
     };

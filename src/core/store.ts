@@ -377,10 +377,13 @@ export class EnhanceStore {
     return this.runImmediateWrite(options?.nonBlocking, null, db => runSaveFlowCheckpointTx(db, cp, options), true);
   }
 
-  appendFlowSteer(flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }): FlowUserSteer {
-    const db = this.writeConn(false);
-    if (!db || !hasTable(db, "flow_runs")) throw new Error(`Unknown flowId "${flowId}".`);
-    return db.transaction(() => runAppendFlowSteerTx(db, flowId, steer, nowIso())).immediate();
+  appendFlowSteer(
+    flowId: string, steer: Parameters<typeof runAppendFlowSteerTx>[2], opts?: { nonBlocking?: boolean },
+  ): FlowUserSteer {
+    const appended = this.runImmediateWrite(opts?.nonBlocking, null, db =>
+      hasTable(db, "flow_runs") ? runAppendFlowSteerTx(db, flowId, steer, nowIso()) : null);
+    if (!appended) throw new Error(`Unknown flowId "${flowId}".`);
+    return appended;
   }
 
   listFlowSteers(flowId: string, opts?: { afterSeq?: number; unconsumedOnly?: boolean }): FlowUserSteer[] {
