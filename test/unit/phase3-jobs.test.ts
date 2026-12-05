@@ -1,6 +1,8 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { EnhanceStore } from "../../src/core/store.ts";
@@ -10,6 +12,7 @@ import {
   readJobLogTail,
   reconcileJobs,
   startBackgroundJob,
+  type StartBackgroundJobInput,
 } from "../../src/jobs/runner.ts";
 
 const tempDirs: string[] = [];
@@ -18,6 +21,20 @@ function tempDir(): string {
   const dir = mkdtempSync(path.join(tmpdir(), "omp-enhance-jobs-"));
   tempDirs.push(dir);
   return dir;
+}
+
+// These fixtures run foreground commands, so reaping their wrapper also ends their group.
+function observeJobWrappers() {
+  const exits: Promise<unknown[]>[] = [];
+  const spawnImpl = ((...args: Parameters<typeof spawn>) => {
+    const child = spawn(...args);
+    exits.push(once(child, "exit"));
+    return child;
+  }) as typeof spawn;
+  return {
+    start: (input: Omit<StartBackgroundJobInput, "spawnImpl">) => startBackgroundJob({ ...input, spawnImpl }),
+    waitForExit: () => Promise.all(exits),
+  };
 }
 
 async function waitUntil(check: () => boolean, timeoutMs = 4000): Promise<void> {
@@ -47,15 +64,14 @@ describe("background jobs (src/jobs/runner.ts)", () => {
     const dbPath = path.join(cwd, "state.sqlite");
     const store = new EnhanceStore(dbPath);
     let jobId: string;
-    let exitFilePath: string;
+    const wrappers = observeJobWrappers();
     try {
-      const job = startBackgroundJob({
+      const job = wrappers.start({
         store,
         cwd,
         command: 'sleep 0.12 && echo "epoch_loss=0.12"',
       });
       jobId = job.jobId;
-      exitFilePath = job.exitFilePath;
       expect(job.status).toBe("running");
       expect(job.exitCode).toBeNull();
       expect(job.pid).toBeGreaterThan(0);
@@ -66,7 +82,7 @@ describe("background jobs (src/jobs/runner.ts)", () => {
       store.close();
     }
 
-    await waitUntil(() => existsSync(exitFilePath));
+    await wrappers.waitForExit();
     const restarted = new EnhanceStore(dbPath);
     try {
       const jobs = reconcileJobs(restarted);
@@ -81,18 +97,54 @@ describe("background jobs (src/jobs/runner.ts)", () => {
     }
   });
 
+  test("keeps a published exit receipt pending until the job group exits", async () => {
+    const cwd = tempDir();
+    const control = tempDir();
+    const gate = path.join(control, "release");
+    const shellBin = path.join(control, "shell");
+    expect(spawnSync("mkfifo", [gate]).status).toBe(0);
+    // Run the real wrapper to publish its receipt, then hold the group leader at the FIFO.
+    writeFileSync(shellBin, [
+      "#!/bin/sh", '/bin/sh "$@"', "status=$?", 'IFS= read -r release < "${0%/*}/release"', 'exit "$status"',
+    ].join("\n"), { mode: 0o700 });
+    const store = new EnhanceStore(path.join(control, "state.sqlite"));
+    const wrappers = observeJobWrappers();
+    try {
+      const job = wrappers.start({ store, cwd, command: "true", shellBin });
+      const release = await open(gate, "w"); // Pairs with the reader only after receipt publication.
+      let receipt;
+      try {
+        receipt = await Bun.file(job.exitFilePath).json();
+        expect(receipt).toMatchObject({ jobId: job.jobId, exitCode: 0 });
+        expect(receipt.terminalTreeFingerprint).toMatch(/^[a-f0-9]{64}$/);
+        reconcileJobs(store);
+        expect(store.getJob(job.jobId)).toMatchObject({ status: "running", exitCode: null, endedAt: null });
+      } finally {
+        await release.close();
+        await wrappers.waitForExit();
+      }
+
+      reconcileJobs(store);
+      expect(store.getJob(job.jobId)).toMatchObject({
+        status: "completed", exitCode: 0, endedAt: receipt.endedAt,
+        terminalTreeFingerprint: receipt.terminalTreeFingerprint,
+      });
+    } finally {
+      store.close();
+    }
+  });
+
   test("captures accurate exit codes for exit N, set -e failures, exec, and syntax errors", async () => {
     const cwd = tempDir();
     const store = new EnhanceStore(path.join(cwd, "state.sqlite"));
     try {
-      const explicitExit = startBackgroundJob({ store, cwd, command: "echo before_exit; exit 42" });
-      const errexitJob = startBackgroundJob({ store, cwd, command: "set -e\nfalse\necho never_printed" });
-      const execJob = startBackgroundJob({ store, cwd, command: 'exec printf "exec_replaced_ok\\n"' });
-      const syntaxJob = startBackgroundJob({ store, cwd, command: "if [" });
+      const wrappers = observeJobWrappers();
+      const explicitExit = wrappers.start({ store, cwd, command: "echo before_exit; exit 42" });
+      const errexitJob = wrappers.start({ store, cwd, command: "set -e\nfalse\necho never_printed" });
+      const execJob = wrappers.start({ store, cwd, command: 'exec printf "exec_replaced_ok\\n"' });
+      const syntaxJob = wrappers.start({ store, cwd, command: "if [" });
 
-      await waitUntil(() =>
-        [explicitExit, errexitJob, execJob, syntaxJob].every((j) => existsSync(j.exitFilePath)),
-      );
+      await wrappers.waitForExit();
       reconcileJobs(store);
 
       const j1 = store.getJob(explicitExit.jobId)!;
@@ -124,17 +176,18 @@ describe("background jobs (src/jobs/runner.ts)", () => {
     const markerFile = path.join(root, "pwned");
     const trickyCwd = path.join(root, `dir-$HOME-\`touch "${markerFile}"\``);
     mkdirSync(trickyCwd, { recursive: true });
+    const wrappers = observeJobWrappers();
     const prevCmdOut = process.env.OMP_ENHANCE_CMD_OUT;
     process.env.OMP_ENHANCE_CMD_OUT = path.join(root, "should-not-inherit.out");
 
     const store = new EnhanceStore(path.join(root, "state.sqlite"));
     try {
-      const job = startBackgroundJob({
+      const job = wrappers.start({
         store,
         cwd: trickyCwd,
         command: 'printf "sub=%s|out=%s\\n" "$OMP_ENHANCE_SUBPROCESS" "$OMP_ENHANCE_CMD_OUT"',
       });
-      await waitUntil(() => existsSync(job.exitFilePath));
+      await wrappers.waitForExit();
       reconcileJobs(store);
 
       const done = store.getJob(job.jobId)!;
@@ -289,11 +342,12 @@ describe("background jobs (src/jobs/runner.ts)", () => {
   test("cancelJobsByIds cancels only still-running jobs and ignores completed, duplicate, or missing IDs (F-C2)", async () => {
     const cwd = tempDir();
     const store = new EnhanceStore(path.join(cwd, "state.sqlite"));
-    const completedJob = startBackgroundJob({ store, cwd, command: 'sleep 0.02 && echo "done_ok"' });
+    const wrappers = observeJobWrappers();
+    const completedJob = wrappers.start({ store, cwd, command: 'sleep 0.02 && echo "done_ok"' });
     const runningJob = startBackgroundJob({ store, cwd, command: "sleep 30" });
 
     try {
-      await waitUntil(() => existsSync(completedJob.exitFilePath));
+      await wrappers.waitForExit();
 
       const cancelled = cancelJobsByIds(
         store,
@@ -376,13 +430,14 @@ describe("background jobs (src/jobs/runner.ts)", () => {
       expect(store.listJobs("failed")).toHaveLength(2);
 
       // 3) Retry succeeds cleanly with exactly 1 real execution!
-      const okJob = startBackgroundJob({
+      const wrappers = observeJobWrappers();
+      const okJob = wrappers.start({
         store,
         cwd,
         mandateId: validMandate.id,
         command: `printf "executed_once\\n" >> "${retryCounterFile}"`,
       });
-      await waitUntil(() => existsSync(okJob.exitFilePath));
+      await wrappers.waitForExit();
       reconcileJobs(store);
       expect(store.getJob(okJob.jobId)?.status).toBe("completed");
       expect(await Bun.file(retryCounterFile).text()).toBe("executed_once\n");
@@ -452,10 +507,11 @@ describe("background jobs (src/jobs/runner.ts)", () => {
       reconcileJobs(store);
       expect(store.listJobs("running")).toEqual([]);
 
+      const wrappers = observeJobWrappers();
       // Fault Point 4b + LangGraph Idempotency: crash AFTER "GO\n" release -> job IS running/completed with real PID;
       // retrying with the SAME idempotencyKey reuses the existing job instead of executing a second time!
       expect(() =>
-        startBackgroundJob({
+        wrappers.start({
           store, cwd, mandateId: mandate.id, idempotencyKey: "exp-001",
           command: `sleep 0.08 && printf "run_ok\\n" >> "${idemRunsLog}"`,
           onAfterRelease() { throw new Error("fault-4b: caller crashed right after GO release"); },
@@ -473,7 +529,7 @@ describe("background jobs (src/jobs/runner.ts)", () => {
       expect(reusedWhileRunning.reused).toBe(true);
       expect(reusedWhileRunning.jobId).toBe(inFlight.jobId);
 
-      await waitUntil(() => existsSync(inFlight.exitFilePath));
+      await wrappers.waitForExit();
       // Retry after completion with the SAME command ALSO reuses the completed job with zero duplicate execution!
       const reusedAfterComplete = startBackgroundJob({
         store, cwd, mandateId: mandate.id, idempotencyKey: "exp-001",
