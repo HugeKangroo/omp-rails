@@ -80,6 +80,27 @@ test("both safe actions may overlap and reserve a second candidate, including a 
   }
 });
 
+test("modifier order shares one shortcut across matching, hints and collisions", () => {
+  const kb = bindings({
+    "tui.select.up": ["super+ctrl+n"],
+    "tui.select.down": ["ctrl+super+n", "shift+alt++", "alt+shift++"],
+  });
+  for (const focus of ["detail", "role_list"] as const) {
+    const actions = resolveActions(focus, kb);
+    expect(actions.match("\x1b[110;13u")).toBe("up");
+    expect(actions.keys.get("up")).toEqual(["super+ctrl+n", "k"]);
+    expect(actions.keys.get("down")).toEqual(["shift+alt++", "j"]);
+    expect(actions.match("\x1b[43;4u")).toBe("down");
+    expect(actions.match("+")).toBeNull();
+  }
+  const detail = resolveActions("detail");
+  expect(detail.match("\x18")).toBe("cancel_flow");
+  expect(detail.match("\x1b[120;9u")).toBeNull();
+  expect(detail.match("\x1b[120;6u")).toBeNull();
+  const matchOnly = { matchesId: (id: string, action: string) => action === "tui.select.down" && id === "ctrl+alt+shift+super+n" };
+  expect(resolveActions("detail", matchOnly).match("\x1b[110;16u")).toBe("down");
+});
+
 test("unbound search stays editable, uses visible fallbacks and preserves the filter when leaving detail", async () => {
   await withFlow(bindings({}), (c, _room, closed) => {
     const key = (s: string) => c.handleInput(s), view = () => c.render(108).join("\n");

@@ -1,5 +1,5 @@
 import {
-  decodeTerminalInput, formatHostKeyHint, hostKeys, matchesHostKeybinding, searchText,
+  canonicalBinding, decodeTerminalInput, formatHostKeyHint, hostKeys, matchesHostKeybinding, searchText,
   type DecodedKeyEvent, type OverlayActionSpec, type OverlayFocus,
 } from "./keymap.ts";
 
@@ -102,12 +102,6 @@ export const overlayActions: readonly OverlayActionSpec[] = [
   { focus: "role_tools", id: "none", label: "清空当前组的勾选", compact: "清空", keys: ["z", "Z"], sideEffect: "draft" },
 ];
 
-const aliases: Record<string, string> = { esc: "escape", "↑": "up", "↓": "down", "←": "left", "→": "right", pgup: "pageup", pgdn: "pagedown", "shift+?": "?" };
-function canonical(key: string) {
-  const lower = /^[A-Z]$/.test(key) ? "shift+" + key.toLowerCase() : key.toLowerCase();
-  return aliases[lower] ?? lower;
-}
-
 // Resolve once per frame/input, so live host changes are reflected on both sides.
 // Reserve host bindings first, then local aliases, then the first free fallback.
 // A collision in the confirmation dialog always belongs to the safe action.
@@ -117,7 +111,7 @@ export function resolveActions(focus: OverlayFocus, kb?: unknown, disabled: read
   const keys = new Map<string, string[]>();
   const opaque: { spec: OverlayActionSpec; host: string }[] = [];
   function bind(spec: OverlayActionSpec, key: string, display = key) {
-    const id = canonical(key);
+    const id = canonicalBinding(key);
     if (owner.has(id)) return false;
     owner.set(id, spec);
     keys.set(spec.id, [...(keys.get(spec.id) ?? []), display]);
@@ -130,16 +124,16 @@ export function resolveActions(focus: OverlayFocus, kb?: unknown, disabled: read
     for (const [host, standard] of spec.host ?? []) {
       const actual = hostKeys(kb, host);
       if (!actual && kb) opaque.push({ spec, host });
-      if (standard && actual && !actual.some(k => canonical(k) === canonical(standard))) removed.add(canonical(standard));
+      if (standard && actual && !actual.some(k => canonicalBinding(k) === canonicalBinding(standard))) removed.add(canonicalBinding(standard));
       for (const key of actual ?? (standard ? [standard] : [])) {
-        if (!standard && removed.has(canonical(key))) continue;
-        bind(spec, key, standard && canonical(key) === canonical(standard) ? standard : key);
+        if (!standard && removed.has(canonicalBinding(key))) continue;
+        bind(spec, key, standard && canonicalBinding(key) === canonicalBinding(standard) ? standard : key);
       }
     }
   }
   for (const spec of specs) for (const key of spec.keys ?? []) bind(spec, key);
   for (const spec of specs) {
-    for (const alias of spec.aliases ?? []) if (!owner.has(canonical(alias))) owner.set(canonical(alias), spec);
+    for (const alias of spec.aliases ?? []) if (!owner.has(canonicalBinding(alias))) owner.set(canonicalBinding(alias), spec);
   }
   const hostMatch = (event: DecodedKeyEvent) => opaque.find(a => matchesHostKeybinding(kb, event, a.host));
   for (const spec of specs) {
@@ -156,8 +150,8 @@ export function resolveActions(focus: OverlayFocus, kb?: unknown, disabled: read
   }
   function read(data: string) {
     const ev = decodeTerminalInput(data);
-    const spec = ev?.kind === "key" ? hostMatch(ev)?.spec ?? owner.get(canonical(ev.canonicalId))
-      : ev?.kind === "text" && [...ev.text].length === 1 ? owner.get(canonical(ev.text)) : undefined;
+    const spec = ev?.kind === "key" ? hostMatch(ev)?.spec ?? owner.get(canonicalBinding(ev.canonicalId))
+      : ev?.kind === "text" && [...ev.text].length === 1 ? owner.get(canonicalBinding(ev.text)) : undefined;
     // A suppressed repeat of a bound letter must not leak into search text.
     const suppressed = ev?.kind === "key" && ev.isRepeat && (!spec?.acceptRepeat || spec.sideEffect);
     const editable = !spec && (focus === "search" || focus === "drawer_input");

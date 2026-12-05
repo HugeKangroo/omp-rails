@@ -90,7 +90,7 @@ export function renderMultiProjectWidgetLines(targets: readonly FlowMonitorTarge
   return lines;
 }
 
-export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, expanded: boolean, theme?: any): string[] {
+export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, expanded: boolean, theme?: any, expandKey = ""): string[] {
   const inner = Math.max(28, width - 4), fg = (c: string, s: string): string => (typeof theme?.fg === "function" ? theme.fg(c, s) : s);
   const totalCalls = snapshot.stages.reduce((acc, s) => acc + countExecutedToolCalls(s.calls).executed, 0), proj = snapshot.cwd ? `[${shortProjectLabel(snapshot.cwd)}] ` : "";
   const totalCost = snapshot.stages.reduce((acc, s) => acc + (s.envelope?.observedUsage?.costUsd ?? 0), 0);
@@ -119,7 +119,8 @@ export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, e
     }
   }
   if (expanded && snapshot.stages.length > 0) {
-    lines.push(fg("border", `├─ ${padLeftCell("🔎 专员动作轨迹 (Ctrl+O 收起)", inner - 2)} ─┤`));
+    const heading = expandKey ? `🔎 专员动作轨迹 (${expandKey} 收起)` : "🔎 专员动作轨迹";
+    lines.push(fg("border", `├─ ${padLeftCell(heading, inner - 2)} ─┤`));
     for (const st of snapshot.stages) {
       lines.push(`${fg("border", "│")} ${fg("accent", padLeftCell(`• ${st.roleId} (${st.modelLabel}) [${st.status}] · 工具 ${formatToolCallCountLabel(st.calls)}`, inner))} ${fg("border", "│")}`);
       st.calls.forEach((c: ObservedToolCall, i: number) => {
@@ -138,7 +139,8 @@ export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, e
       }
     }
   }
-  const foot = expanded ? "Ctrl+O 收起工具轨迹 · /flow 打开只读监控窗" : "Ctrl+O 展开每个专员工具轨迹 · /flow 打开只读监控窗";
+  const toggle = expandKey ? expandKey + (expanded ? " 收起工具轨迹 · " : " 展开每个专员工具轨迹 · ") : "";
+  const foot = toggle + "/flow 打开只读监控窗";
   lines.push(fg("border", `╰─ ${padLeftCell(foot, inner - 2)} ─╯`));
   return lines;
 }
@@ -186,13 +188,15 @@ export function createFlowRoomUiAdapter(
   };
 }
 
-export function registerRoomMessageRenderer(pi: any): void {
+export function registerRoomMessageRenderer(pi: any, getExpandKey: () => string = () => ""): void {
   if (typeof pi?.registerMessageRenderer !== "function") return;
   pi.registerMessageRenderer("omp-enhance-room", (message: any, opts: any, theme: any) => ({
     invalidate() {},
     render: (width: number): string[] => {
       const snap = message?.details as FlowRoomSnapshot | undefined;
-      return snap && Array.isArray(snap.entries) ? renderRoomCardLines(snap, width, Boolean(opts?.expanded), theme) : [String(message?.content ?? "")];
+      return snap && Array.isArray(snap.entries)
+        ? renderRoomCardLines(snap, width, Boolean(opts?.expanded), theme, getExpandKey())
+        : [String(message?.content ?? "")];
     },
   }));
 }

@@ -55,8 +55,8 @@ describe("Left-Right Group Chat rendering & CJK alignment", () => {
     expect(agentLines[1]!.startsWith("  │ 已完成 src/auth.ts")).toBe(true);
   });
 
-  test("renders permanent room summary card in collapsed and Ctrl+O expanded modes", () => {
-    const snap: FlowRoomSnapshot = {
+  function summarySnapshot(): FlowRoomSnapshot {
+    return {
       flowId: "flow-1",
       goal: "验证 JWT",
       roleChain: ["dev", "qa"],
@@ -79,7 +79,10 @@ describe("Left-Right Group Chat rendering & CJK alignment", () => {
         assistantText: "已完成修改", envelope: null, notes: [],
       }],
     };
+  }
 
+  test("renders permanent room summary card in collapsed and expanded modes", () => {
+    const snap = summarySnapshot();
     const collapsed = renderRoomCardLines(snap, 72, false);
     const expanded = renderRoomCardLines(snap, 72, true);
     for (const line of [...collapsed, ...expanded]) {
@@ -110,6 +113,42 @@ describe("Left-Right Group Chat rendering & CJK alignment", () => {
     const auditExpanded = renderRoomCardLines(auditSnap, 84, true).join("\n");
     expect(auditExpanded).toContain("✓ 审查完成（发现阻断项）");
     expect(auditExpanded).toContain("src/auth.ts#12345678 [inspected]");
+  });
+
+  test("registered summary cards follow live expansion bindings and hide unavailable shortcuts", () => {
+    const renderers = new Map<string, (msg: { details: FlowRoomSnapshot }, opts: { expanded: boolean }, theme: object) => {
+      render(width: number): string[];
+    }>();
+    const sdk = {
+      getKeybindings: () => ({ keysFor: (action: string) => action === "app.tools.expand" ? ["ctrl+o"] : [] }),
+      formatKeyHints: (keys: string[]) => keys.map(key => key === "ctrl+o" ? "⌃O" : key.toUpperCase()).join("/"),
+    };
+    const host = {
+      pi: sdk as Partial<typeof sdk>, on() {}, registerTool() {}, registerCommand() {},
+      registerMessageRenderer: renderers.set.bind(renderers),
+    };
+    ompEnhance(host);
+    const renderer = renderers.get("omp-enhance-room")!;
+    const msg = { details: summarySnapshot() };
+    const expanded = renderer(msg, { expanded: true }, {});
+    const collapsed = renderer(msg, { expanded: false }, {});
+    expect(expanded.render(120).join("\n")).toContain("(⌃O 收起)");
+    expect(collapsed.render(120).at(-1)).toContain("⌃O 展开");
+    host.pi.getKeybindings = () => ({ keysFor: () => ["f5", "f6"] });
+    expect(expanded.render(120).join("\n")).toContain("(F5/F6 收起)");
+    expect(collapsed.render(120).at(-1)).toContain("F5/F6 展开");
+    function expectHiddenHint() {
+      const detail = expanded.render(120).join("\n");
+      expect(detail).toContain("🔎 专员动作轨迹");
+      expect(detail).not.toContain("收起");
+      const footer = collapsed.render(120).at(-1);
+      expect(footer).toContain("/flow");
+      expect(footer).not.toContain("展开");
+    }
+    host.pi.getKeybindings = () => ({ keysFor: () => [] });
+    expectHiddenHint();
+    delete host.pi.getKeybindings;
+    expectHiddenHint();
   });
 });
 

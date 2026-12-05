@@ -103,6 +103,8 @@ export interface OmpHostExtensionApi {
   settings?: ModelRoleSettings;
   pi?: {
     settings?: ModelRoleSettings;
+    getKeybindings?(): { keysFor(action: "app.tools.expand"): string[] };
+    formatKeyHints?(keys: readonly string[]): string;
     BUILTIN_TOOLS?: Record<string, unknown>;
     createAgentSession?: (cfg: Record<string, unknown>) => Promise<{ session: any }>;
   };
@@ -114,6 +116,13 @@ export interface OmpHostCapabilities {
   hasBuiltinToolsRegistry: boolean;
   hasMessageRenderer: boolean;
   hasToolManagement: boolean;
+}
+
+export function toolExpansionHint(sdk: OmpHostExtensionApi["pi"]): string {
+  try {
+    const keys = sdk?.getKeybindings?.().keysFor("app.tools.expand");
+    return keys?.length ? sdk?.formatKeyHints?.(keys) ?? keys.join("/") : "";
+  } catch { return ""; }
 }
 
 export interface AdaptedOmpHost {

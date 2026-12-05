@@ -12,7 +12,7 @@ import { reconcileJobs } from "./jobs/runner.ts";
 import { isRecursiveExtensionReentry } from "./omp/agent-inheritance.ts";
 import { registerEnhanceCommands } from "./omp/commands.ts";
 import { isAdvisorAgentCtx } from "./omp/flow-input-sync.ts";
-import { adaptOmpHost, modelSettingsReader, toolExecutionEvents, trackHostToolEvent } from "./omp/host-adapter.ts";
+import { adaptOmpHost, modelSettingsReader, toolExecutionEvents, toolExpansionHint, trackHostToolEvent } from "./omp/host-adapter.ts";
 import { createWorkspaceHub } from "./omp/hub.ts";
 import { registerEnhanceTools } from "./omp/tools.ts";
 import { ForegroundWorkflowController } from "./omp/workflow-fg.ts";
@@ -32,7 +32,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
   const { raw: pi, capabilities } = adaptOmpHost(rawPi);
   const hub = createWorkspaceHub(pi, options);
   const fgWorkflow = new ForegroundWorkflowController();
-  if (capabilities.hasMessageRenderer) registerRoomMessageRenderer(pi);
+  if (capabilities.hasMessageRenderer) registerRoomMessageRenderer(pi, () => toolExpansionHint(pi.pi));
   if (!capabilities.hasSessionFactory && !options.runnerFactory) {
     recordDiagnostic("entry:capabilities", "Host lacks createAgentSession. Managed specialist execution is unavailable.");
   }

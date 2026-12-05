@@ -80,15 +80,33 @@ export function decodeKittyCsiU(data: string): DecodedKittyKey | null {
   };
 }
 
+// OMP's canonical modifier order, with the corresponding terminal protocol bits.
+const modifierBits = new Map<string, number>([["ctrl", 4], ["alt", 2], ["shift", 1], ["super", 8]]);
+const keyAliases = new Map([
+  ["esc", "escape"], ["↑", "up"], ["↓", "down"], ["←", "left"], ["→", "right"], ["pgup", "pageup"], ["pgdn", "pagedown"],
+]);
+
 function buildCanonicalId(key: string, mod: number): string {
   const parts: string[] = [];
-  if ((mod & 4) !== 0) parts.push("ctrl");
-  if ((mod & 2) !== 0) parts.push("alt");
-  if ((mod & 8) !== 0) parts.push("super");
   const isUpperSingle = key.length === 1 && key >= "A" && key <= "Z";
-  if ((mod & 1) !== 0 && !isUpperSingle) parts.push("shift");
-  parts.push(isUpperSingle ? `shift+${key.toLowerCase()}` : key);
+  if (isUpperSingle) mod |= 1;
+  for (const [name, bit] of modifierBits) if (mod & bit) parts.push(name);
+  parts.push(isUpperSingle ? key.toLowerCase() : key);
   return parts.join("+");
+}
+
+export function canonicalBinding(key: string): string {
+  let base = key.toLowerCase(), modifiers = 0;
+  // Consume modifier prefixes only. The remaining key can itself be '+'.
+  for (let end = base.indexOf("+"); end > 0; end = base.indexOf("+")) {
+    const bit = modifierBits.get(base.slice(0, end));
+    if (bit === undefined) return key.toLowerCase();
+    modifiers |= bit;
+    base = base.slice(end + 1);
+  }
+  if (/^[A-Z]$/.test(key)) modifiers |= 1;
+  const id = buildCanonicalId(keyAliases.get(base) ?? base, modifiers);
+  return id === "shift+?" ? "?" : id;
 }
 
 function makeKeyEvent(raw: string, key: string, mod: number, eventTypeNum = 1, text?: string): DecodedKeyEvent {
@@ -213,7 +231,12 @@ export function isHostActionUnbound(kb: unknown, actionId: string): boolean {
 
 export function matchesHostKeybinding(kb: any, ev: DecodedKeyEvent, actionId: string): boolean {
   if (!kb) return false;
-  if (isHostActionUnbound(kb, actionId)) return false;
+  const actual = hostKeys(kb, actionId);
+  if (actual) {
+    if (!actual.length) return false;
+    const id = canonicalBinding(ev.canonicalId);
+    if (actual.some(key => canonicalBinding(key) === id)) return true;
+  }
   if (typeof kb.matchesId === "function") {
     try {
       if (kb.matchesId(ev.canonicalId, actionId)) return true;
