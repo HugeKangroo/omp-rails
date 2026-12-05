@@ -8,9 +8,21 @@ export function redactStructuredValue(value: unknown, depth = 0): unknown {
   if (depth > 64) return MASK;
   if (typeof value === "string") return redactText(value, depth);
   const child = (item: unknown) => redactStructuredValue(item, depth + 1);
-  if (Array.isArray(value)) return value.map(child);
+  if (Array.isArray(value)) {
+    // Header tuples carry a key next to the value. In argv, a named option
+    // may occur anywhere, including among unrelated options and their values.
+    return value.map((item, i) => {
+      const previous = value[i - 1];
+      const namedPair = i === 1 && value.length === 2;
+      if (typeof previous === "string" && (namedPair || previous.startsWith("--")) && sensitive(previous)) return MASK;
+      return child(item);
+    });
+  }
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, sensitive(key) ? MASK : child(v)]));
+  const record = value as Record<string, unknown>;
+  const sensitiveName = typeof record.name === "string" && sensitive(record.name);
+  return Object.fromEntries(Object.entries(record).map(([key, v]) =>
+    [key, sensitive(key) || (key === "value" && sensitiveName) ? MASK : child(v)]));
 }
 
 function jsonText(text: string, depth: number): string | undefined {
@@ -54,9 +66,24 @@ function redactText(raw: string, depth: number): string {
   // an escaped, already-redacted value must not swallow the next diagnostic.
   // Remove input NULs so only placeholders created here can be expanded.
   const records: string[] = [];
-  const lines = text.replace(/\0/g, "").split("\n").map(line => {
+  const placeholder = (record: string) => "\0" + (records.push(record) - 1) + "\0";
+  const mixed = text.replace(/\0/g, "");
+  // Some loggers prefix or suffix a structured record with plain text. Use
+  // the same balanced-value scanner as the fallback and advance once per span.
+  const opening = /[\[{]/g;
+  let lines = "", offset = 0, open: RegExpExecArray | null;
+  while ((open = opening.exec(mixed))) {
+    const end = endOfValue(mixed, open.index);
+    const record = jsonText(mixed.slice(open.index, end), depth);
+    if (record !== undefined) {
+      lines += mixed.slice(offset, open.index) + placeholder(record);
+      offset = end;
+    }
+    opening.lastIndex = end;
+  }
+  lines = (lines + mixed.slice(offset)).split("\n").map(line => {
     const record = jsonText(line, depth);
-    return record === undefined ? line : "\0" + (records.push(record) - 1) + "\0";
+    return record === undefined ? line : placeholder(record);
   }).join("\n");
   // Also recognize escaped keys inside prefixed or incomplete JSON records.
   const fields = /(?<![\w.-])((?:[\w.-]|\\u[\da-f]{4})+)\\*["']?\s*[:=]\s*|(--[\w.-]+)\s+|\b(Bearer|Basic)\s+/gi;

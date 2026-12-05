@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readlinkSync, realpathSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readlinkSync, realpathSync, type Stats } from "node:fs";
 import path from "node:path";
 import { hasWorkspaceParents } from "../core/git-files.ts";
 import { git, ownsGitCheckout, resolveGitLayout, runGit } from "../core/git-layout.ts";
@@ -57,9 +57,9 @@ export function pausedDiff(cwd: string, state: FlowMachineState) {
 }
 
 // A diff against the working tree invokes Git clean drivers even with
-// --no-ext-diff and --no-textconv. Enumerate tracked names only. Compare raw
+// --no-ext-diff and --no-textconv. Read index stages directly and compare raw
 // bytes to Git blob identities; these display-only IDs are not artifact proofs.
-interface Blob { oid: string; mode: string; size: number }
+interface Blob { oid: string; mode: string; size?: number }
 const fileLimit = 256 * 1024;
 function baseline(dir: string, base: string) {
   const entries = new Map<string, Blob>();
@@ -67,13 +67,14 @@ function baseline(dir: string, base: string) {
     if (!row) continue;
     const tab = row.indexOf("\t");
     const [mode, type, oid, size] = row.slice(0, tab).split(/\s+/);
-    if (tab < 0 || !mode || !oid || type !== "blob") throw new Error("候选包含无法安全显示的条目。");
+    if (tab < 0 || !mode || !oid || (type !== "blob" && type !== "commit")) throw new Error("候选包含无法安全显示的条目。");
     entries.set(row.slice(tab + 1), { mode, oid, size: Number(size) });
   }
   return entries;
 }
 
 function textDelta(before: string, after: string) {
+  if (before === after) return "内容相同。";
   if ([before, after].some(s => s.includes("\0") || s.includes("\uFFFD"))) return "二进制内容或编码已变化。";
   const a = before.split("\n"), b = after.split("\n");
   let first = 0, last = 0;
@@ -86,52 +87,93 @@ function textDelta(before: string, after: string) {
   ].join("\n");
 }
 
+// Each path has a normal stage 0 entry or one or more unmerged stages.
+function indexStages(dir: string) {
+  const paths = new Map<string, Map<number, Blob>>();
+  for (const row of git(dir, ["ls-files", "--stage", "-z", "--", "."]).split("\0")) {
+    if (!row) continue;
+    const tab = row.indexOf("\t");
+    const [mode, oid, stage] = row.slice(0, tab).split(" ");
+    if (tab < 0 || !mode || !oid || !/^[0-3]$/.test(stage ?? "")) throw new Error("无法读取索引阶段");
+    const name = row.slice(tab + 1);
+    const entries = paths.get(name) ?? new Map<number, Blob>();
+    entries.set(Number(stage), { oid, mode });
+    paths.set(name, entries);
+  }
+  return paths;
+}
+
+function readWorkFile(file: string, stat: Stats) {
+  if (stat.isSymbolicLink()) return readlinkSync(file, { encoding: "buffer" });
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const current = fstatSync(fd);
+    if (!current.isFile() || current.ino !== stat.ino || current.dev !== stat.dev || current.size !== stat.size || current.nlink !== 1) {
+      throw new Error("读取期间文件已变化，请刷新。");
+    }
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const read = readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!read) throw new Error("读取期间文件已变化，请刷新。");
+      offset += read;
+    }
+    const after = fstatSync(fd);
+    if (after.size !== stat.size || after.ctimeMs !== stat.ctimeMs) throw new Error("读取期间文件已变化，请刷新。");
+    return bytes;
+  } finally { closeSync(fd); }
+}
+
 function rawCheckoutDiff(dir: string, base: string) {
-  const old = baseline(dir, base);
-  const indexed = new Set(git(dir, ["ls-files", "--cached", "-z", "--", "."]).split("\0").filter(Boolean));
+  const old = baseline(dir, base), indexed = indexStages(dir);
   const out: string[] = [];
   let remaining = 32 * 1024 * 1024;
-  for (const name of new Set([...old.keys(), ...indexed])) {
-    if (out.join("\n").length >= 12_000 || remaining < 0) { out.push("…达到预览上限，后续路径未核对"); break; }
+
+  // Only request object contents after checking the read budget and type.
+  function blobText(blob?: Blob) {
+    if (!blob) return "";
+    if (!["100644", "100755", "120000"].includes(blob.mode)) return;
+    const size = blob.size ?? Number(git(dir, ["cat-file", "-s", blob.oid]).trim());
+    if (size > fileLimit || size > remaining) return;
+    remaining -= size;
+    return git(dir, ["cat-file", "blob", blob.oid]);
+  }
+  for (const name of new Set([...old.keys(), ...indexed.keys()])) {
+    if (out.join("\n").length >= 12_000 || remaining <= 0) { out.push("…达到预览上限，后续路径未核对"); break; }
     const label = JSON.stringify(name);
     if (!name || path.isAbsolute(name) || name.includes("\uFFFD") || name.split("/").includes("..")) throw new Error("无法安全显示路径");
-    if (!indexed.has(name)) { out.push(label + " 已从索引移除"); continue; }
-    if (!hasWorkspaceParents(dir, name, new Map())) { out.push(label + " 父目录缺失或已重定向，未读取"); continue; }
-    const prior = old.get(name), file = path.join(dir, name);
-    const stat = lstatSync(file, { throwIfNoEntry: false });
-    if (!stat) { out.push(label + " 已删除"); continue; }
-    if (!stat.isSymbolicLink() && (!stat.isFile() || stat.nlink !== 1)) { out.push(label + " 非独立普通文件，未读取"); continue; }
-    if (stat.size > fileLimit) { out.push(label + " 超出单文件上限，未核对"); continue; }
-    let bytes: Buffer;
-    if (stat.isSymbolicLink()) bytes = readlinkSync(file, { encoding: "buffer" });
-    else {
-      const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      try {
-        const current = fstatSync(fd);
-        if (!current.isFile() || current.ino !== stat.ino || current.dev !== stat.dev || current.size !== stat.size || current.nlink !== 1) {
-          throw new Error("读取期间文件已变化，请刷新。");
-        }
-        bytes = Buffer.alloc(stat.size);
-        let offset = 0;
-        while (offset < bytes.length) {
-          const read = readSync(fd, bytes, offset, bytes.length - offset, offset);
-          if (!read) throw new Error("读取期间文件已变化，请刷新。");
-          offset += read;
-        }
-        const after = fstatSync(fd);
-        if (after.size !== stat.size || after.ctimeMs !== stat.ctimeMs) throw new Error("读取期间文件已变化，请刷新。");
-      } finally { closeSync(fd); }
+    const prior = old.get(name), stages = indexed.get(name), staged = stages?.get(0);
+    const conflicted = !!stages && !staged;
+    if (conflicted) {
+      out.push(label + " 未合并");
+      for (const [stage, entry] of stages) out.push("stage " + stage + " " + entry.mode + " " + entry.oid);
+    } else if (prior?.oid !== staged?.oid || prior?.mode !== staged?.mode) {
+      out.push(label + " 基线 → 索引 " + (prior?.mode ?? "新增") + " → " + (staged?.mode ?? "已从索引移除"));
+      const before = blobText(prior), after = blobText(staged);
+      out.push(before === undefined || after === undefined ? "索引内容超出预览范围，未核对" : textDelta(before, after));
     }
+    if (!stages) continue; // Any surviving working file appears in the untracked listing.
+    const diskLabel = label + (conflicted ? " 基线 → 冲突工作文件" : " 索引 → 工作文件");
+    if (!hasWorkspaceParents(dir, name, new Map())) { out.push(diskLabel + " 父目录缺失或已重定向，未读取"); continue; }
+    const file = path.join(dir, name), stat = lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) { out.push(diskLabel + " 已删除"); continue; }
+    if (!stat.isSymbolicLink() && (!stat.isFile() || stat.nlink !== 1)) { out.push(diskLabel + " 非独立普通文件，未读取"); continue; }
+    if (stat.size > Math.min(remaining, fileLimit)) { out.push(diskLabel + " 超出读取上限，未核对"); continue; }
+    const bytes = readWorkFile(file, stat);
     remaining -= bytes.length;
     const mode = stat.isSymbolicLink() ? "120000" : stat.mode & 0o100 ? "100755" : "100644";
-    if (prior) {
-      const oid = createHash(prior.oid.length === 64 ? "sha256" : "sha1").update('blob ' + bytes.length + '\0').update(bytes).digest("hex");
-      if (prior.oid === oid && prior.mode === mode) continue;
+    const reference = conflicted ? prior : staged;
+    if (reference) {
+      const algorithm = reference.oid.length === 64 ? "sha256" : "sha1";
+      const oid = createHash(algorithm).update('blob ' + bytes.length + '\0').update(bytes).digest("hex");
+      if (reference.oid === oid && reference.mode === mode) {
+        if (conflicted) out.push(diskLabel + " 与基线一致");
+        continue;
+      }
     }
-    out.push(label + " " + (prior?.mode ?? "新增") + " → " + mode);
-    if (prior && prior.size > fileLimit) { out.push("基线文件过大，内容已变化或模式不同"); continue; }
-    const before = prior ? git(dir, ["cat-file", "blob", prior.oid]) : "";
-    out.push(textDelta(before, bytes.toString("utf8")));
+    out.push(diskLabel + " " + (reference?.mode ?? "新增") + " → " + mode);
+    const before = blobText(reference);
+    out.push(before === undefined ? "原始内容超出预览范围，未核对" : textDelta(before, bytes.toString("utf8")));
   }
   return out.join("\n");
 }
