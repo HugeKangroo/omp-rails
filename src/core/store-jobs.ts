@@ -1,8 +1,8 @@
-import { jobSignalTarget } from "./job-process.ts";
+import { jobSignalTarget, readJobExit } from "./job-process.ts";
 import { hashFileSync } from "./fs.ts";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { BackgroundJob, JobStatus } from "./types.ts";
 import { hasCol, hasTable, isProcessAliveWithToken, type JobRow, toJob } from "./store-schema.ts";
@@ -156,16 +156,6 @@ export function computeJobInputDigest(command: string, cwd: string, declaredInpu
     .digest("hex");
 }
 
-function readExitFileCodeSync(exitFilePath: string): number | null {
-  if (!existsSync(exitFilePath)) return null;
-  try {
-    const raw = readFileSync(exitFilePath, "utf8").trim();
-    if (!raw) return null;
-    const code = Number.parseInt(raw, 10);
-    return Number.isNaN(code) ? null : code;
-  } catch { return null; }
-}
-
 export function isLiveJobReservation(
   job: Pick<BackgroundJob, "status" | "pid" | "ownerPid" | "ownerStartToken" | "startedAt">,
   nowMs = Date.now(),
@@ -214,6 +204,8 @@ export function saveJobTx(db: Database, job: BackgroundJob): void {
     log_path: job.logPath, exit_file_path: job.exitFilePath, status: job.status,
     exit_code: job.exitCode, started_at: job.startedAt, ended_at: job.endedAt,
     ...(hasCol(db, "jobs", "mandate_rev") ? { mandate_rev: job.mandateRev ?? existing?.mandate_rev ?? null } : {}),
+    ...(hasCol(db, "jobs", "terminal_tree_fingerprint")
+      ? { terminal_tree_fingerprint: (existing ? existing.terminal_tree_fingerprint : job.terminalTreeFingerprint) ?? null } : {}),
     ...(hasTree ? { execution_tree_fingerprint: (existing ? existing.execution_tree_fingerprint : job.executionTreeFingerprint) ?? null } : {}),
     ...(hasCancellation ? { cancel_requested_at: job.cancelRequestedAt ?? existing?.cancel_requested_at ?? null } : {}),
   };
@@ -224,15 +216,16 @@ export function saveJobTx(db: Database, job: BackgroundJob): void {
 
 export function runTransitionJobStatusTx(
   db: Database, jobId: string, expectedStatuses: readonly JobStatus[],
-  patch: { status: JobStatus; exitCode?: number | null; endedAt?: string | null; cancelRequestedAt?: string },
+  patch: { status: JobStatus; exitCode?: number | null; endedAt?: string | null; cancelRequestedAt?: string; terminalTreeFingerprint?: string },
 ): BackgroundJob | null {
   const row = db.query("SELECT * FROM jobs WHERE job_id = ?").get(jobId) as JobRow | null;
   if (!row) return null;
   if (!expectedStatuses.includes(row.status)) return toJob(row);
   const nextExit = patch.exitCode === undefined ? row.exit_code : patch.exitCode, nextEnded = patch.endedAt === undefined ? row.ended_at : patch.endedAt;
   row.cancel_requested_at = patch.cancelRequestedAt ?? row.cancel_requested_at ?? null;
-  db.query("UPDATE jobs SET status = ?, exit_code = ?, ended_at = ?, cancel_requested_at = ? WHERE job_id = ?")
-    .run(patch.status, nextExit, nextEnded, row.cancel_requested_at, jobId);
+  row.terminal_tree_fingerprint ??= patch.terminalTreeFingerprint ?? null;
+  db.query(`UPDATE jobs SET status = ?, exit_code = ?, ended_at = ?, cancel_requested_at = ?, terminal_tree_fingerprint = ? WHERE job_id = ?`)
+    .run(patch.status, nextExit, nextEnded, row.cancel_requested_at, row.terminal_tree_fingerprint, jobId);
   return toJob({ ...row, status: patch.status, exit_code: nextExit, ended_at: nextEnded });
 }
 
@@ -251,11 +244,11 @@ export function reserveBackgroundJobTx(db: Database, input: { job: BackgroundJob
       let existing = toJob(rawRow);
       if (existing.status === "cancelling") throw new Error(`Job ${existing.jobId} is still cancelling. Reconcile before starting it again.`);
       if (existing.status === "running" && !jobSignalTarget(existing)) {
-        const exitCode = readExitFileCodeSync(existing.exitFilePath);
-        if (exitCode !== null) {
-          const nextStatus = exitCode === 0 ? "completed" : "failed";
-          db.query("UPDATE jobs SET status = ?, exit_code = ?, ended_at = ? WHERE job_id = ?").run(nextStatus, exitCode, input.ts, existing.jobId);
-          existing = { ...existing, status: nextStatus, exitCode, endedAt: input.ts };
+        const receipt = readJobExit(existing);
+        if (receipt) {
+          existing = runTransitionJobStatusTx(db, existing.jobId, ["running"], {
+            ...receipt, status: receipt.exitCode === 0 ? "completed" : "failed", endedAt: receipt.endedAt ?? input.ts,
+          })!;
         } else if (existing.pid === 0) {
           if (!isLiveJobReservation(existing, nowMs)) { db.query("UPDATE jobs SET status = 'failed', ended_at = ? WHERE job_id = ?").run(input.ts, existing.jobId); existing = { ...existing, status: "failed", endedAt: input.ts }; }
         } else if (!isProcessAliveWithToken(existing.pid, existing.processStartToken ?? null)) {

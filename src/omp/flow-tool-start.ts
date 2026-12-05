@@ -79,7 +79,10 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   const denied = capacity();
   if (denied) return toolResult(denied.payload(), true);
   const effectiveRoutingMode = stricterRoutingMode(originWs.settings.flowRoutingMode, targetWs.settings.flowRoutingMode);
-  if (effectiveRoutingMode === "manual") {
+  const plan = input.confirmedPlan;
+  const confirmedHere = plan && verifyFromFlowId && plan.cwd === targetWs.cwd && plan.sourceFlowId === verifyFromFlowId
+    && roles.length === 1 && roles[0]?.id === plan.role;
+  if (effectiveRoutingMode === "manual" && !confirmedHere) {
     const culprit = targetWs.settings.flowRoutingMode === "manual" ? targetWs : originWs;
     const src = culprit.settingSources?.flowRoutingMode ?? { layer: "default" as const };
     const suggestion = src.layer === "project"
@@ -87,9 +90,6 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
       : `Automatic Flow dispatch is disabled (flowRoutingMode=manual, source=${src.layer}${src.filePath ? ` ${src.filePath}` : ""}). Enable auto or ask in /settings → Plugins → omp-enhance.`;
     return toolResult({ started: false, blockedByRoutingMode: "manual", effectiveRoutingModeSource: src, blockedWorkspaceCwd: culprit.cwd, suggestion });
   }
-  const plan = input.confirmedPlan;
-  const confirmedHere = plan && plan.cwd === targetWs.cwd && plan.sourceFlowId === verifyFromFlowId
-    && roles.length === 1 && roles[0]?.id === plan.role;
   if (effectiveRoutingMode === "ask" && !confirmedHere) {
     const planSummary = isGraphMode ? formatGraphWavesSummary(spec, validation) : roles.map((r) => r.id).join(" → ");
     if (ctx?.hasUI) {

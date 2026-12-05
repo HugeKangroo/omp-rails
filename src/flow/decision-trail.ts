@@ -139,6 +139,7 @@ function settlementPointer(seq: number, event: { mandateRev: number; state_versi
 export function recordFlowSettledToDecisionTrail(
   store: EnhanceStore, cwd: string, flowId: string, status: string, state: FlowMachineState, finalEnvelope: HandoffEnvelope | null,
 ): void {
+  if (store.isClosed()) return;
   const reason = state.reason ?? finalEnvelope?.summary ?? state.spec.goal;
   const createdAt = new Date().toISOString(), handoffId = finalEnvelope?.id ?? null;
   const mandateRev = state.reconciledMandateRev ?? state.initialMandateRev ?? finalEnvelope?.mandateRev ?? 1;

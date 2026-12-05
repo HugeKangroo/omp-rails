@@ -113,10 +113,12 @@ test("a mapped blocked badge cannot reset exhausted repair budgets", async () =>
   expect((await f.open()).actions.some(a => a.id === "resume")).toBe(false);
 });
 
-test("pending checks launch one linked verification under ask routing with the selected source", async () => {
+for (const routing of ["ask", "manual"]) test("confirmed drawer verification runs under " + routing, async () => {
   const f = fixture("completed", { inheritedVerificationChecks: [
     { id: "smoke", label: "未运行冒烟测试", status: "pending" }, { id: "risk", label: "未核对边界", status: "pending" },
   ] });
+  writeFileSync(path.join(f.cwd, "plugins.json"), JSON.stringify({ settings: { "omp-enhance": { flowRoutingMode: routing, supervisorEnabled: false } } }));
+  f.ws.refresh({ cwd: f.cwd });
   const menu = await f.open();
   expect(menu.lines.join(" ")).toContain("冒烟测试");
   expect(menu.lines.join(" ")).toContain("未核对边界");
@@ -349,10 +351,10 @@ test("active cancellation rechecks ownership before aborting the local runner", 
   const id = room.beginFlow({ mandateId: f.mandate.id, goal: "active", roleChain: ["reviewer"] });
   const cp = f.store.getFlowCheckpoint(id)!;
   const cancel = f.hub.getMonitorTargets(f.ws)[0]!.cancelActive!;
-  await expect(cancel({}, id, cp.stateVersion! - 1)).rejects.toThrow("版本");
+  await expect(cancel({}, id, new AbortController().signal)).rejects.toThrow("运行实例");
   expect(room.getAbortSignal()?.aborted).toBe(false);
   f.store.releaseProjectFlowLease(id, cp.leaseToken!);
-  await expect(cancel({}, id, cp.stateVersion!)).rejects.toThrow("执行权");
+  await expect(cancel({}, id, room.getAbortSignal()!)).rejects.toThrow("执行权");
   expect(room.getAbortSignal()?.aborted).toBe(false);
 });
 
@@ -384,4 +386,160 @@ test("stage and job tails scrub nested fields, split Authorization and incomplet
       expect(preview).toContain("诊断");
     }
   }
+});
+
+async function registeredPanel(f: ReturnType<typeof fixture>) {
+  const { registerEnhanceCommands } = await import("../../src/omp/commands.ts");
+  type Panel = { render(w: number): string[]; handleInput(s: string): void; dispose(): void };
+  let panel!: Panel, command!: { handler: (args: string, ctx: unknown) => Promise<void> };
+  registerEnhanceCommands({
+    cwd: f.cwd, registerCommand(name: string, spec: typeof command) { if (name === "flow") command = spec; },
+  }, f.hub, { globalRolesDir: f.ws.globalRolesDir });
+  await command.handler("", { cwd: f.cwd, hasUI: true, ui: {
+    custom(factory: (...args: unknown[]) => Panel) { panel = factory({ requestRender() {} }, {}, undefined, () => {}); },
+  } });
+  panel.render(100);
+  return panel;
+}
+async function openCancelPanel(f: ReturnType<typeof fixture>) {
+  const panel = await registeredPanel(f);
+  panel.handleInput("\r");
+  panel.handleInput("\x18");
+  expect(panel.render(100).join("\n")).toContain("确认安全中止");
+  return panel;
+}
+
+for (const rollover of [false, true]) test("active cancellation binds the run across tool completion and rejects its replacement · " + rollover, async () => {
+  const f = fixture("completed"), room = f.ws.room;
+  const params = { flowId, mandateId: f.mandate.id, goal: "active", roleChain: ["reviewer"] };
+  room.beginFlow(params);
+  const observer = room.createObserver(), before = f.store.getFlowCheckpoint(flowId)!.stateVersion!;
+  const panel = await openCancelPanel(f);
+  let aborts = 0;
+  const gate = Promise.withResolvers<void>();
+  try {
+    if (rollover) { room.failFlow(new Error("old run ended")); room.beginFlow(params); }
+    else observer.onToolEnd!("stage", { toolName: "read", toolCallId: "observed", timestamp: now(), isError: false, touchedPaths: [] });
+    expect(f.store.getFlowCheckpoint(flowId)!.stateVersion!).toBeGreaterThan(before);
+    room.createObserver().bindControls!({ steer: async () => {}, abort: async () => { aborts++; await gate.promise; } });
+    panel.handleInput("y");
+    expect(room.getAbortSignal()!.aborted).toBe(!rollover);
+    if (!rollover) {
+      expect(panel.render(100).join("\n")).toContain("正在发送中止指令");
+      panel.handleInput("\x18"); panel.handleInput("y");
+      expect(aborts).toBe(1);
+    }
+    expect(aborts).toBe(rollover ? 0 : 1);
+  } finally { gate.resolve(); await Bun.sleep(0); panel.dispose(); }
+});
+
+test("the registered /flow cancels a projected interrupted checkpoint with a dead owner", async () => {
+  const f = fixture("interrupted");
+  f.store.saveFlowCheckpoint({ ...f.store.getFlowCheckpoint(flowId)!, status: "running", ownerPid: null });
+  const panel = await openCancelPanel(f);
+  try {
+    expect(f.store.getFlowCheckpoint(flowId)!.status).toBe("running");
+    panel.handleInput("y");
+    expect(f.store.getFlowCheckpoint(flowId)!.status).toBe("cancelled");
+  } finally { panel.dispose(); }
+});
+
+test("drawer reply addressed to a parallel human node cannot approve the budget pause", async () => {
+  const f = fixture("waiting_input");
+  const human = f.state.spec.nodes[0]!;
+  f.state.spec.nodes.push({ ...human, id: "parallel" });
+  f.state.nodeOrder.push("parallel");
+  f.state.nodes.parallel = structuredClone(f.state.nodes.approval!);
+  f.state.pendingBudgetPause = { kind: "flow_cost", nodeId: "approval" };
+  f.save();
+  const reply = (await f.open()).actions.find(a => a.id === "reply:parallel")!;
+  const before = f.store.getFlowCheckpoint(flowId)!;
+  expect(reply.confirmDetail!("继续")).toContain("保持暂停");
+  await expect(reply.run("继续")).rejects.toThrow("预算暂停");
+  expect(f.store.getFlowCheckpoint(flowId)!.stateVersion).toBe(before.stateVersion);
+  expect(f.store.listFlowSteers(flowId)).toHaveLength(0);
+});
+
+test("a resumable blocked checkpoint accepts guidance only during confirmed resume", async () => {
+  const f = fixture("blocked");
+  expect(() => f.store.appendFlowSteer(flowId, { text: "ordinary steer" })).toThrow();
+  const { resumeFlow } = await import("../../src/omp/flow-resume.ts");
+  const result = await resumeFlow({
+    hub: f.hub, originWs: f.ws, ctx: { cwd: f.cwd, hasUI: false }, activeRole: null, toolResult: value => value,
+    params: { flowId, message: "复核要求", wait: true }, source: { kind: "tool" },
+  });
+  expect(result).toBeDefined();
+  expect(f.turns).toEqual(["reviewer"]);
+  expect(f.store.getFlowCheckpoint(flowId)?.status).toBe("completed");
+  expect(f.store.listFlowSteers(flowId).map(s => s.text)).toContain("复核要求");
+});
+
+test("queued node identity survives its first stage arriving while the action drawer is open", async () => {
+  const f = fixture("interrupted"), panel = await registeredPanel(f);
+  try {
+    panel.handleInput("j"); panel.handleInput("\r"); panel.handleInput("a");
+    await Bun.sleep(0);
+    expect(panel.render(100).join("\n")).toContain("任务操作");
+    f.save({ stages: [{ ...trace(), nodeId: f.state.nodeOrder[0] }] });
+    await Bun.sleep(600);
+    const frame = panel.render(100).join("\n");
+    expect(frame).toContain("阶段日志");
+    expect(frame).not.toContain("任务已变化或不可用");
+    expect(frame).toContain("从检查点续跑");
+  } finally { panel.dispose(); }
+});
+
+test("a partial publication hides verification and invalidates the previously opened verification action", async () => {
+  const { git } = await import("./delivery-graph-fixture.ts");
+  const { beginApply } = await import("../../src/flow/change-refs.ts");
+  const f = fixture("completed", { inheritedVerificationChecks: [{ id: "smoke", label: "smoke test", status: "pending" }] });
+  git(f.cwd, "init", "-q");
+  git(f.cwd, "config", "user.email", "test@local");
+  git(f.cwd, "config", "user.name", "test");
+  git(f.cwd, "commit", "-qm", "base", "--allow-empty");
+  const initial = git(f.cwd, "rev-parse", "HEAD"), index = git(f.cwd, "write-tree");
+  writeFileSync(path.join(f.cwd, "candidate"), "sample");
+  git(f.cwd, "add", "candidate"); git(f.cwd, "commit", "-qm", "candidate");
+  const before = (await f.open()).actions.find(a => a.id === "verify")!;
+  beginApply(f.cwd, flowId, initial, git(f.cwd, "rev-parse", "HEAD"), index);
+  const menu = await f.open();
+  expect(menu.actions.some(a => a.id === "undo")).toBe(true);
+  expect(menu.actions.some(a => a.id === "verify")).toBe(false);
+  await expect(before.run()).rejects.toThrow("恢复");
+  expect(f.turns).toHaveLength(0);
+});
+
+test("store shutdown before a settlement creates neither a receipt nor a decision row", async () => {
+  const { existsSync } = await import("node:fs");
+  const { getDecisionTrailPath, recordFlowSettledToDecisionTrail } = await import("../../src/flow/decision-trail.ts");
+  const f = fixture("completed");
+  f.store.close();
+  expect(() => recordFlowSettledToDecisionTrail(f.store, f.cwd, flowId, "completed", f.state, null)).not.toThrow();
+  expect(existsSync(getDecisionTrailPath(f.cwd, flowId))).toBe(false);
+});
+
+test("an abort listener that starts the next run cannot receive the old run's control or persistence", async () => {
+  const f = fixture("completed"), room = f.ws.room;
+  const params = { flowId, mandateId: f.mandate.id, goal: "active", roleChain: ["reviewer"] };
+  room.beginFlow(params);
+  const panel = await openCancelPanel(f);
+  const stops: string[] = [];
+  let versionAfterRestart: number | undefined;
+  const bind = (label: string) => room.createObserver().bindControls!({
+    steer: async () => {}, abort: async () => { stops.push(label); },
+  });
+  try {
+    bind("prior");
+    room.getAbortSignal()!.addEventListener("abort", () => {
+      room.failFlow(new Error("prior run ended"));
+      room.beginFlow(params);
+      bind("new");
+      versionAfterRestart = f.store.getFlowCheckpoint(flowId)!.stateVersion;
+    }, { once: true });
+    panel.handleInput("y");
+    await Bun.sleep(0);
+    expect(stops).toEqual(["prior"]);
+    expect(room.getAbortSignal()!.aborted).toBe(false);
+    expect(f.store.getFlowCheckpoint(flowId)!.stateVersion).toBe(versionAfterRestart);
+  } finally { panel.dispose(); }
 });

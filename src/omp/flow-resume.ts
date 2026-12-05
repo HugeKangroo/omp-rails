@@ -1,6 +1,6 @@
 import { canRoleUseCompanionTool } from "../core/policy.ts";
 import type { RoleSpec } from "../core/types.ts";
-import { classifyBudgetPauseReply, getBudgetPause } from "../flow/budget-pause.ts";
+import { budgetDecision, getBudgetPause } from "../flow/budget-pause.ts";
 import { retryableNode } from "../flow/machine.ts";
 import { evaluateHumanReply } from "../flow/human-policy.ts";
 import { getUnmetResumeDependencies } from "../flow/machine-helpers.ts";
@@ -116,8 +116,8 @@ export async function resumeFlow(input: {
   const rawQueuedSteers = !msg && waitingNow && cp?.status !== "cancelled" && !targetWs.store.isClosed() ? targetWs.store.listFlowSteers(targetFlowId, { unconsumedOnly: true }) : [];
   const queuedSteers = hasHumanWaiting ? rawQueuedSteers.filter((s) => Boolean(s.steerId?.startsWith("reply-"))) : rawQueuedSteers;
   const effectiveReplyText = msg ?? (queuedSteers.length > 0 ? queuedSteers.map((s) => s.text).join("\n") : undefined);
-  if (budgetPause && (direct ? classifyBudgetPauseReply(effectiveReplyText ?? "") === "unclear"
-    : !authorizeBudgetTool(hub, targetFlowId, ctx, { action: "resume", reply: effectiveReplyText }))) {
+  if (budgetPause && (budgetDecision(persistedMachine!, effectiveReplyText, reqNodeId) === "unclear"
+    || (!direct && !authorizeBudgetTool(hub, targetFlowId, ctx, { action: "resume", reply: effectiveReplyText })))) {
     return toolResult({
       started: false, resumed: false, held: true, awaitingUserReply: true,
       flowId: targetFlowId, status: "waiting_input",

@@ -1,4 +1,4 @@
-import { commandSucceeded, isCommandObservation, jobResult } from "../core/command-observation.ts";
+import { commandSucceeded, isCommandObservation, jobResult, jobTestedTree } from "../core/command-observation.ts";
 import { readFileSync } from "node:fs";
 import { computeSnapshotFingerprint, type SnapshotEntry } from "../core/fs.ts";
 import { WRITE_TOOLS } from "../core/policy.ts";
@@ -137,7 +137,7 @@ export function resolveJobExecution(call: ObservedToolCall, store: EnhanceStore,
   const id = call.jobId ?? reported?.jobId;
   const job = id && store.getJob(id);
   if (!job || !isCommandObservation(call) || !job.executionTreeFingerprint
-      || job.executionTreeFingerprint !== call.testedTreeFingerprint || !job.endedAt
+      || jobTestedTree(job) !== call.testedTreeFingerprint || !job.endedAt
       || !["completed", "failed"].includes(job.status) || !Number.isInteger(job.exitCode) || job.exitCode !== call.exitCode
       || (call.command && call.command.trim() !== job.command.trim())
       || (reported && (reported.jobId !== id || reported.status !== job.status || reported.exitCode !== job.exitCode))

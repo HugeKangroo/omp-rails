@@ -37,8 +37,8 @@ function outcome(value: unknown, action: "started" | "resumed") {
   const r = value as Record<string, unknown>;
   if (r?.held && r.decision === "hold") return `已记录回复，任务仍在等待。 ${r.reason ?? ""}`;
   if (r?.[action] !== true) {
-    const reason = r?.error ?? r?.reason ?? "未确认已启动，请查看任务状态。";
-    throw new Error(`${reason}${r?.savedReply ? " 回复已保存。" : ""}`);
+    const detail = [...new Set([r?.error ?? r?.reason, r?.suggestion].filter(Boolean))].join("\n");
+    throw new Error((detail || "未确认已启动，请查看任务状态。") + (r?.savedReply ? " 回复已保存。" : ""));
   }
   return `${action === "started" ? "已启动关联补验" : "已提交续跑"} · ${r.flowId}。执行结果请查看任务状态。`;
 }
@@ -118,10 +118,11 @@ export function flowDrawerReader(hub: WorkspaceHub, originWs: ManagedWorkspace, 
       });
       else lines.push("此检查点无法安全续跑。请检查失败原因、修复轮次或检查点完整性。");
     }
+    let recovering = false;
     if (["completed", "interrupted", "failed", "blocked", "waiting_input", "cancelled"].includes(snap.status)) {
       try {
         const plan = planFlowChanges(ws.cwd, id, cp, ws.store);
-        const recovering = plan.undo && (plan.undo.phase !== "applied" || snap.status !== "completed");
+        recovering = !!plan.undo && (plan.undo.phase !== "applied" || snap.status !== "completed");
         if (recovering) {
           actions.length = 0;
           lines.push("任务保留了工作区写入记录，请先检查变更并恢复。");
@@ -138,7 +139,7 @@ export function flowDrawerReader(hub: WorkspaceHub, originWs: ManagedWorkspace, 
         }
       } catch (error) { lines.push(`无法查看 Git 变更 · ${String(error)}`); }
     }
-    if (snap.status === "completed") {
+    if (snap.status === "completed" && !recovering) {
       const { pendingVerification: pending, reportedRisks } = resolveVerifyFollowupContext(ws, id);
       if (pending.length) {
         lines.push("待验清单", ...pending.map((p, i) => `${i + 1}. ${p}`));
@@ -153,6 +154,8 @@ export function flowDrawerReader(hub: WorkspaceHub, originWs: ManagedWorkspace, 
             async run() {
               ws.refresh(ctx);
               assertCurrent();
+              const undo = planFlowChanges(ws.cwd, id, cp, ws.store).undo;
+              if (undo && undo.phase !== "applied") throw new Error("请先恢复未完成的工作区写入。");
               if (JSON.stringify(verifier(ws)) !== frozen || JSON.stringify(resolveVerifyFollowupContext(ws, id).pendingVerification) !== JSON.stringify(pending)) {
                 throw new Error("专员或待验内容已变化，请重新确认。");
               }

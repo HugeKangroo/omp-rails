@@ -36,8 +36,12 @@ interface DrawerDeps {
 
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 const revision = (item: FlowTaskEntry) => item.snap ? flowSnapshotSignature(item.snap) : "";
-const sameTarget = (a: FlowTaskEntry, b?: FlowTaskEntry): b is FlowTaskEntry =>
-  !!b && a.cwd === b.cwd && a.key === b.key && a.snap?.flowId === b.snap?.flowId;
+const nodeOf = (item: FlowTaskEntry) => item.node?.nodeId ?? item.stage?.nodeId ?? item.stage?.envelope?.nodeId;
+function sameTarget(a: FlowTaskEntry, b?: FlowTaskEntry): b is FlowTaskEntry {
+  if (!b || a.cwd !== b.cwd || a.kind !== b.kind || a.snap?.flowId !== b.snap?.flowId) return false;
+  const left = nodeOf(a), right = nodeOf(b);
+  return a.kind === "specialist" && left && right ? left === right : a.key === b.key;
+}
 
 // Logs, diff contents and reply text must never inject terminal controls.
 const plain = (s: string) => stripAnsi(s).replace(/\r\n?/g, "\n").replace(/\t/g, "  ")

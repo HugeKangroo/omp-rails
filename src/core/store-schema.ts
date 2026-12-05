@@ -12,7 +12,7 @@ import type {
   HandoffEnvelope, JobStatus, Mandate, MandateStageDraft, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 34;
+export const CURRENT_SCHEMA_VERSION = 35;
 export const DEFAULT_LEASE_TTL_MS = 20_000;
 export const DEFAULT_LEASE_HEARTBEAT_MS = 5_000;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
@@ -170,6 +170,7 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
   ["handoffs", "winner_node_id", "TEXT"],
   ["handoffs", "stage_id", "TEXT"], ["handoffs", "is_consultation_request", "INTEGER"],
   ["jobs", "cancel_requested_at", "TEXT"], ["jobs", "execution_tree_fingerprint", "TEXT"],
+  ["jobs", "terminal_tree_fingerprint", "TEXT"],
   ["jobs", "mandate_rev", "INTEGER"], ["jobs", "owner_pid", "INTEGER"], ["jobs", "owner_start_token", "TEXT"],
   ["jobs", "process_start_token", "TEXT"], ["jobs", "idempotency_key", "TEXT"], ["jobs", "input_digest", "TEXT"],
   ["flow_runs", "cwd", "TEXT"], ["flow_runs", "owner_pid", "INTEGER"], ["flow_runs", "owner_start_token", "TEXT"],
@@ -203,7 +204,7 @@ export interface HandoffRow {
 export interface JobRow {
   job_id: string; mandate_id: string | null; mandate_rev?: number | null; hypothesis_id: string | null; idempotency_key: string | null; command: string; cwd: string;
   pid: number; pgid: number; owner_pid: number | null; owner_start_token?: string | null; process_start_token: string | null;
-  execution_tree_fingerprint?: string | null; input_digest?: string | null; cancel_requested_at?: string | null;
+  terminal_tree_fingerprint?: string | null; execution_tree_fingerprint?: string | null; input_digest?: string | null; cancel_requested_at?: string | null;
   log_path: string; exit_file_path: string; status: JobStatus; exit_code: number | null; started_at: string; ended_at: string | null;
 }
 export interface LeaseRow {
@@ -265,6 +266,7 @@ export const toHandoff = (r: HandoffRow): HandoffEnvelope => {
   };
 };
 export const toJob = (r: JobRow): BackgroundJob => ({
+  ...(r.terminal_tree_fingerprint ? { terminalTreeFingerprint: r.terminal_tree_fingerprint } : {}),
   ...(r.execution_tree_fingerprint ? { executionTreeFingerprint: r.execution_tree_fingerprint } : {}),
   ...(r.cancel_requested_at ? { cancelRequestedAt: r.cancel_requested_at } : {}),
   jobId: r.job_id, mandateId: r.mandate_id, ...(r.mandate_rev != null ? { mandateRev: Number(r.mandate_rev) } : {}),
@@ -526,10 +528,12 @@ export function assertStoredFlowVersion(db: Database, flowId: string, expected?:
   }
 }
 
-export function runAppendFlowSteerTx(db: Database, flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }, ts: string, opts?: { allowCancelledResume?: boolean }): FlowUserSteer {
-  const row = db.query("SELECT status FROM flow_runs WHERE flow_id = ?").get(flowId) as { status: string } | null;
+export function runAppendFlowSteerTx(db: Database, flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }, ts: string, opts?: { resumeReply?: boolean }): FlowUserSteer {
+  const row = db.query("SELECT status, machine_state_json FROM flow_runs WHERE flow_id = ?").get(flowId) as
+    { status: string; machine_state_json: string | null } | null;
   if (!row) throw new Error(`Unknown flowId "${flowId}".`);
-  if (!(STEERABLE_FLOW_STATUSES.has(row.status) || (Boolean(opts?.allowCancelledResume) && row.status === "cancelled"))) throw new Error(`Flow "${flowId}" is in terminal status "${row.status}" and cannot accept steers.`);
+  const recoveryReply = opts?.resumeReply && (row.status === "cancelled" || canDiscard(row.status, blockedOrigin(row.status, row.machine_state_json)));
+  if (!STEERABLE_FLOW_STATUSES.has(row.status) && !recoveryReply) throw new Error(`Flow "${flowId}" is in terminal status "${row.status}" and cannot accept steers.`);
   const norm = normalizeCheckpointSteer(steer, ts), dup = db.query("SELECT * FROM flow_steers WHERE steer_id = ?").get(norm.steerId) as SteerRow | null;
   if (dup) return toFlowSteer(dup);
   db.query("INSERT INTO flow_steers (steer_id, flow_id, text, target_role, source, evidence_ref, created_at, consumed_at, consumed_by_stage) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)").run(norm.steerId, flowId, norm.text, norm.targetRole ?? null, norm.source ?? null, norm.evidenceRef ?? null, norm.createdAt);
@@ -540,10 +544,11 @@ export function runCancelCheckpointTx(db: Database, flowId: string, ts: string, 
   const row = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown> | null;
   if (!row) return { cancelled: false, checkpoint: null, reason: `Unknown flowId "${flowId}".` };
   const cp = toFlowCheckpoint(row, listFlowSteersQuery(db, flowId));
-  if (guard?.expectedStatus && cp.status !== guard.expectedStatus) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" status changed (${guard.expectedStatus} -> ${cp.status}); cancel aborted.` };
+  const deadRunning = cp.status === "running" && (cp.ownerPid == null || !isProcessAliveWithToken(cp.ownerPid, cp.ownerStartToken));
+  const presentedStatus = deadRunning ? "interrupted" : cp.status;
+  if (guard?.expectedStatus && presentedStatus !== guard.expectedStatus && cp.status !== guard.expectedStatus) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" status changed (${guard.expectedStatus} -> ${cp.status}); cancel aborted.` };
   if (guard?.expectedUpdatedAt && cp.updatedAt !== guard.expectedUpdatedAt) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" updated concurrently; cancel aborted.` };
   if (guard?.expectedStateVersion !== undefined && cp.stateVersion !== guard.expectedStateVersion) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" version changed (${guard.expectedStateVersion} -> ${cp.stateVersion}); cancel aborted.` };
-  const deadRunning = cp.status === "running" && (cp.ownerPid == null || !isProcessAliveWithToken(cp.ownerPid, cp.ownerStartToken));
   const recoverable = canDiscard(cp.status, blockedOrigin(cp.status, cp.machineStateJson));
   if (!recoverable && !deadRunning) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" cannot be checkpoint-cancelled while in status "${cp.status}".` };
   const leases = db.query("SELECT * FROM project_leases WHERE flow_id = ?").all(flowId) as LeaseRow[];

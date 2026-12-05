@@ -402,7 +402,7 @@ function extractToolOutcomeMeta(
     executionOutcome,
     ...(toolName === "read" ? extractTruncationMeta(rawText, details, rec) : {}),
     ...(terminalJob && job.jobId && typeof exitCode === "number" && job.exitCode === exitCode ? { jobId: job.jobId } : {}),
-    ...(terminalJob && job.jobId && job.executionTreeFingerprint ? { testedTreeFingerprint: job.executionTreeFingerprint } : {}),
+    ...(terminalJob && job.jobId && job.testedTreeFingerprint ? { testedTreeFingerprint: job.testedTreeFingerprint } : {}),
     ...(rawCmd !== undefined ? { command: rawCmd } : {}), ...(exitCode !== undefined ? { exitCode } : {}),
     ...(Object.keys(metrics).length ? { metrics } : {}),
     ...(outputSnippet !== undefined ? { outputSnippet } : {}), ...(isBackgroundLaunch ? { isBackgroundLaunch: true } : {}),

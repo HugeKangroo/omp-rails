@@ -51,6 +51,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       key: string; parentTaskKey: string; cwd: string; flowId: string | null;
       nodeId: string | null; stageId: string | null; entry: FlowTaskEntry;
     } | null = null;
+    let sendingCancel = false;
     let pendingCancel: {
       cwd: string; flowId: string; goal: string; status: string; updatedAt: string | null; remoteOwnerPid: number | null; version?: number; activeRun?: AbortSignal;
     } | null = null;
@@ -213,7 +214,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       if (mode === "list") return resolveActions(mode, kb);
       const snap = resolveSelection().selected?.snap, disabled: string[] = [];
       if (!drawer || !snap?.flowId) disabled.push("drawer");
-      if (!snap?.flowId || snap.remoteOwnerPid || !cancellable(snap)) disabled.push("cancel_flow");
+      if (sendingCancel || !snap?.flowId || snap.remoteOwnerPid || !cancellable(snap)) disabled.push("cancel_flow");
       return resolveActions(mode, kb, disabled);
     };
     const actionsNow = () => {
@@ -259,22 +260,25 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             if (liveSnap.remoteOwnerPid || bound.remoteOwnerPid) {
               statusNote = `⚠ 由另一窗口 (pid=${liveSnap.remoteOwnerPid ?? bound.remoteOwnerPid}) 持有，无法从本窗口直接取消`; return rr();
             }
-            if (bound.version === undefined || liveSnap.checkpointVersion !== bound.version || liveSnap.status !== bound.status
-                || (liveSnap.updatedAt ?? null) !== bound.updatedAt || !cancellable(liveSnap)) {
+            const changedCheckpoint = !bound.activeRun && (bound.version === undefined || liveSnap.checkpointVersion !== bound.version
+              || (liveSnap.updatedAt ?? null) !== bound.updatedAt);
+            if (changedCheckpoint || liveSnap.status !== bound.status || !cancellable(liveSnap)) {
               statusNote = `⚠ 任务状态已变化（当前: ${liveSnap.status}），已取消中止操作`; return rr();
             }
             const active = tgt.room.hasActiveLeaseOwnership() && tgt.room.getSnapshot().flowId === bound.flowId;
             if (active !== Boolean(bound.activeRun) || (active && tgt.room.getAbortSignal() !== bound.activeRun)) {
               statusNote = "⚠ 执行窗口已变化，请重新确认。"; return rr();
             }
-            if (active) {
+            if (active && bound.activeRun) {
               const cancel = tgt.cancelActive;
               if (!cancel) { statusNote = "当前视图没有中止权限。"; return rr(); }
-              void cancel(deps.ctx, bound.flowId, bound.version).then(
-                (ok) => { cacheDirty = true; statusNote = ok ? "⏹ 已发送安全中止指令" : "当前任务未在运行"; rr(); },
-                (e) => { cacheDirty = true; statusNote = `✕ ${e instanceof Error ? e.message : String(e)}`; rr(); },
-              );
-            } else if (tgt.cancelFlowById) {
+              sendingCancel = true;
+              statusNote = "正在发送中止指令…";
+              void cancel(deps.ctx, bound.flowId, bound.activeRun).then(
+                ok => { statusNote = ok ? "⏹ 已发送安全中止指令" : "当前任务未在运行"; },
+                e => { statusNote = `✕ ${e instanceof Error ? e.message : String(e)}`; },
+              ).finally(() => { sendingCancel = false; cacheDirty = true; if (!disposed) rr(); });
+            } else if (tgt.cancelFlowById && bound.version !== undefined) {
               const res = tgt.cancelFlowById(bound.flowId, { expectedStatus: bound.status, expectedUpdatedAt: bound.updatedAt, expectedStateVersion: bound.version });
               cacheDirty = true;
               statusNote = res.cancelled ? (res.reason ?? "⏹ 已取消该任务") : (res.reason ?? "无法取消该任务");

@@ -21,7 +21,7 @@ export interface FlowMonitorTarget {
   getSnapshot?: () => FlowRoomSnapshot;
   listSnapshots?: () => FlowRoomSnapshot[];
   audit?: (flowId: string) => ReturnType<typeof auditDecisionTrail>;
-  cancelActive?: (ctx: unknown, flowId: string, version: number) => Promise<boolean>;
+  cancelActive?: (ctx: unknown, flowId: string, activeRun: AbortSignal) => Promise<boolean>;
   cancelFlowById?: (
     flowId: string,
     guard: { expectedStatus: string; expectedUpdatedAt: string | null; expectedStateVersion: number },

@@ -211,7 +211,7 @@ export interface BackgroundJob {
   jobId: string; mandateId: string | null; mandateRev?: number | null; hypothesisId: string | null;
   idempotencyKey?: string | null; reused?: boolean; command: string; cwd: string;
   pid: number; pgid: number; ownerPid?: number | null; ownerStartToken?: string | null;
-  processStartToken?: string | null; inputDigest?: string | null; executionTreeFingerprint?: string;
+  processStartToken?: string | null; inputDigest?: string | null; executionTreeFingerprint?: string; terminalTreeFingerprint?: string;
   cancelRequestedAt?: string; logPath: string; exitFilePath: string; status: JobStatus; exitCode: number | null;
   startedAt: string; endedAt: string | null;
 }

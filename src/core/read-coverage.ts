@@ -8,14 +8,55 @@ export function validReadRange({ first, last, total }: ReadRange): boolean {
   return [first, last, total].every(Number.isSafeInteger) && first >= 1 && last >= first && total >= last;
 }
 
-// Compare the returned page to the corresponding bytes, checking the version
-// and the physical line count in the same pass. Memory is bounded by the tool result.
+const pageMarker = /^\[?Showing lines (\d+)[-–](\d+) of (\d+)(?:\. Use .+ to continue)?\]?$/i;
+const moreMarker = /^\[(\d+) more lines? in file\. Use .+?:(\d+)- to continue\]$/i;
+
+function displayedPage(output: string, meta: ReadRangeMeta) {
+  const lines = output.replaceAll("\r\n", "\n").split("\n");
+  if (lines.length > 1 && lines.at(-1) === "") lines.pop();
+  const header = pageMarker.exec(lines[0]!);
+  const footer = pageMarker.exec(lines.at(-1)!), more = moreMarker.exec(lines.at(-1)!);
+  const bounds = header ?? footer;
+  let start = meta.shownLineStart, end = meta.shownLineEnd, total = meta.totalLines;
+  if (header) lines.shift();
+  if (footer || more) {
+    lines.pop();
+    if (lines.at(-1) === "") lines.pop(); // OMP separates its footer with a blank line.
+  }
+  if (!lines.length) return;
+  if (bounds || more) {
+    const last = bounds ? Number(bounds[2]) : Number(more![2]) - 1;
+    const first = bounds ? Number(bounds[1]) : last - lines.length + 1;
+    const size = bounds ? Number(bounds[3]) : last + Number(more![1]);
+    if ((start !== undefined && first !== start) || (total !== undefined && size !== total)
+        || (end !== undefined && last !== Math.min(end, size))) return;
+    start = first;
+    end = last;
+    total = size;
+  }
+  const first = start ?? 1, last = first + lines.length - 1;
+  if (!Number.isSafeInteger(first) || first < 1 || (end !== undefined && last !== Math.min(end, total ?? end))) return;
+  return { first, last, total, whole: start === undefined && end === undefined && !total, lines };
+}
+
+function pageMatches(bytes: Buffer, lines: string[], first: number) {
+  // Reject undecodable data. Only line endings and an exact sequence of known
+  // host prefixes are presentation. Whitespace within each line is content.
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes).replaceAll("\r\n", "\n");
+  const actual = text.split("\n");
+  if (actual.length > 1 && actual.at(-1) === "") actual.pop();
+  if (actual.length !== lines.length) return false;
+  if (actual.every((line, i) => line === lines[i])) return true;
+  return [":", ": ", "|"].some(sep => actual.every((line, i) => lines[i] === String(first + i) + sep + line));
+}
+
+// Compare the shown page and hash the complete raw file on the same descriptor.
+// A historical result without a start event can establish precisely the bytes it shows.
 export function verifyReadRange(file: string, version: string, byteSize: number, output: string, meta: ReadRangeMeta): ReadRange | undefined {
-  const { shownLineStart: first, shownLineEnd: last, totalLines: total } = meta;
-  if (first === undefined || last === undefined || total === undefined) return;
-  const range = { first, last, total };
-  if (!validReadRange(range)) return;
-  const expected = Buffer.from(output);
+  const shown = displayedPage(output, meta);
+  if (!shown) return;
+  const { first, last } = shown;
+  const pageLimit = Buffer.byteLength(output) + shown.lines.length + 2;
   const hash = createHash("sha256");
   const buffer = Buffer.allocUnsafe(64 * 1024);
   const page: Buffer[] = [];
@@ -36,7 +77,7 @@ export function verifyReadRange(file: string, version: string, byteSize: number,
         const end = lf < 0 ? size : lf + 1;
         if (line >= first && line <= last) {
           pageBytes += end - pos;
-          if (pageBytes > expected.length + 2) return;
+          if (pageBytes > pageLimit) return;
           page.push(Buffer.from(chunk.subarray(pos, end)));
         }
         if (lf >= 0) line++;
@@ -44,13 +85,10 @@ export function verifyReadRange(file: string, version: string, byteSize: number,
       }
     }
     const actualTotal = lastByte === 10 || lastByte === -1 ? line - 1 : line;
-    if (actualTotal !== total || hash.digest("hex") !== version) return;
-    let bytes = Buffer.concat(page, pageBytes);
-    if (bytes.equals(expected)) return range;
-    if (bytes.at(-1) === 10) {
-      bytes = bytes.subarray(0, -1);
-      if (bytes.equals(expected) || (bytes.at(-1) === 13 && bytes.subarray(0, -1).equals(expected))) return range;
-    }
+    const range = { first, last, total: actualTotal };
+    if (!validReadRange(range) || (shown.total !== undefined && actualTotal !== shown.total) || (shown.whole && last !== actualTotal)
+        || hash.digest("hex") !== version) return;
+    if (pageMatches(Buffer.concat(page, pageBytes), shown.lines, first)) return range;
   } catch { /* Unavailable content cannot establish coverage. */ }
   finally { if (fd !== undefined) closeSync(fd); }
 }

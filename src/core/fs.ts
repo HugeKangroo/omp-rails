@@ -387,7 +387,7 @@ export function captureReadToolDigests(
     }
     const dig = pre ?? live;
     if (!dig) continue;
-    const range = toolName === "read" && touchedPaths.length === 1 && pre === live && entry?.digestKind === "sha256" && rawText !== undefined
+    const range = toolName === "read" && touchedPaths.length === 1 && (!pre || pre === live) && entry?.digestKind === "sha256" && rawText !== undefined
       ? verifyReadRange(path.resolve(cwd, rel), dig, entry.byteSize, rawText, meta) : undefined;
     out[rel] = range ? { snapshot: dig, coverage: range } : { snapshot: dig };
   }

@@ -214,7 +214,7 @@ export function commitWaitingResumeReplyTx(db: Database, input: {
   consumedTurnKey?: string | null; ts: string;
 }): { steer?: FlowUserSteer } {
   assertStoredFlowVersion(db, input.flowId, input.expectedVersion);
-  const savedSteer = input.steer ? runAppendFlowSteerTx(db, input.flowId, input.steer, input.ts, { allowCancelledResume: true }) : undefined;
+  const savedSteer = input.steer ? runAppendFlowSteerTx(db, input.flowId, input.steer, input.ts, { resumeReply: true }) : undefined;
   if (input.consumedTurnKey !== undefined && hasCol(db, "flow_runs", "waiting_consumed_turn_key")) {
     db.query("UPDATE flow_runs SET waiting_consumed_turn_key = COALESCE(?, waiting_consumed_turn_key), cancelled_from_status = NULL, updated_at = ? WHERE flow_id = ?")
       .run(input.consumedTurnKey ?? null, input.ts, input.flowId);

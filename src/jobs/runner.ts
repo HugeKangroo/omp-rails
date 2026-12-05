@@ -1,9 +1,10 @@
 import { computeWorkspaceFingerprint } from "../core/fs.ts";
-import { jobSignalTarget } from "../core/job-process.ts";
+import { fileURLToPath } from "node:url";
+import { jobSignalTarget, readJobExit } from "../core/job-process.ts";
 import { pruneJobFiles, reconcileCancellation, stopJob } from "./job-lifecycle.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   captureProcessStartToken, computeJobInputDigest, isLiveJobReservation,
@@ -26,18 +27,12 @@ const WRAPPER_SCRIPT = [
   '  printf "%s\\n" "$1" > "$__tmp" 2>/dev/null && mv -f "$__tmp" "$OMP_ENHANCE_JOB_EXIT" 2>/dev/null || rm -f "$__tmp" 2>/dev/null',
   "}", "trap '__omp_write_exit 143; exit 143' TERM", "trap '__omp_write_exit 130; exit 130' INT", "trap '__omp_write_exit 129; exit 129' HUP",
   "IFS= read -r __omp_go || exit 125", '[ "$__omp_go" = "GO" ] || exit 125', "exec </dev/null",
-  'sh -c "$OMP_ENHANCE_JOB_CMD"', '__omp_ec=$?; __omp_write_exit "$__omp_ec"; exit "$__omp_ec"',
+  'sh -c "$OMP_ENHANCE_JOB_CMD"', '__omp_ec=$?',
+  '__omp_receipt=$(BUN_BE_BUN=1 "$OMP_ENHANCE_RUNTIME" --no-env-file --config=/dev/null "$OMP_ENHANCE_EXIT_WRITER"' +
+    ' "$OMP_ENHANCE_JOB_ID" "$PWD" "$__omp_ec") || __omp_receipt=$__omp_ec',
+  '__omp_write_exit "$__omp_receipt"; exit "$__omp_ec"',
 ].join("\n");
 
-function parseExitCode(exitFilePath: string): number | null {
-  if (!existsSync(exitFilePath)) return null;
-  try {
-    const raw = readFileSync(exitFilePath, "utf8").trim();
-    if (!/^-?\d+$/.test(raw)) return null;
-    const code = Number.parseInt(raw, 10);
-    return Number.isSafeInteger(code) ? code : null;
-  } catch { return null; }
-}
 function bestEffortTerminatePid(pid: number): void {
   if (!Number.isInteger(pid) || pid <= 0) return;
   try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch {} }
@@ -68,7 +63,10 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
   try {
     mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
     logFd = openSync(logPath, "a");
-    const childEnv: NodeJS.ProcessEnv = { ...process.env, OMP_ENHANCE_SUBPROCESS: "1", OMP_ENHANCE_JOB_CMD: input.command, OMP_ENHANCE_JOB_EXIT: exitFilePath };
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, OMP_ENHANCE_SUBPROCESS: "1", OMP_ENHANCE_JOB_CMD: input.command, OMP_ENHANCE_JOB_EXIT: exitFilePath,
+      OMP_ENHANCE_RUNTIME: process.execPath, OMP_ENHANCE_JOB_ID: jobId,
+      OMP_ENHANCE_EXIT_WRITER: fileURLToPath(new URL("../core/job-process.ts", import.meta.url)),
+    };
     delete childEnv.OMP_ENHANCE_CMD_OUT;
     child = (input.spawnImpl ?? spawn)(input.shellBin ?? "sh", ["-c", WRAPPER_SCRIPT], { cwd: input.cwd, env: childEnv, detached: true, stdio: ["pipe", logFd, logFd] });
     child.on("error", () => {}); child.stdin?.on("error", () => {});
@@ -118,9 +116,9 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
 function reconcileRecord(store: EnhanceStore, job: BackgroundJob): BackgroundJob {
   if (job.status === "cancelling") return reconcileCancellation(store, job);
   if (job.status !== "running" || isLiveJobReservation(job) || jobSignalTarget(job)) return job;
-  const code = parseExitCode(job.exitFilePath);
+  const receipt = readJobExit(job);
   return store.transitionJobStatus(job.jobId, ["running"], {
-    status: code === null ? "unknown" : code === 0 ? "completed" : "failed", exitCode: code, endedAt: new Date().toISOString(),
+    ...receipt, status: !receipt ? "unknown" : receipt.exitCode === 0 ? "completed" : "failed", endedAt: receipt?.endedAt ?? new Date().toISOString(),
   }) ?? job;
 }
 export function reconcileSingleJob(store: EnhanceStore, jobId: string): BackgroundJob | null {
