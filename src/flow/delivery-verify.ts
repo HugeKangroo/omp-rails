@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolutionDelivery } from "./merge-handoff.ts";
 import { excludedBatchNodes } from "./swarm-selection.ts";
 import { lstatSync } from "node:fs";
@@ -29,6 +30,11 @@ function successfulReceipts(state: FlowMachineState) {
     .filter((rt) => rt.status === "succeeded" && rt.lastHandoff)
     .sort((a, b) => (a.endedAt ?? "").localeCompare(b.endedAt ?? "") || a.waveIndex - b.waveIndex);
   return nodes.map(rt => resolutionDelivery(rt.lastHandoff!, rt.resolution));
+}
+
+export function deliveryEvidence(state: FlowMachineState) {
+  const receipts = [successfulReceipts(state), state.reuseAttestations ?? []];
+  return createHash("sha256").update(JSON.stringify(receipts)).digest("hex");
 }
 
 export function collectDeliveryExpectations(state: FlowMachineState): Expectations {

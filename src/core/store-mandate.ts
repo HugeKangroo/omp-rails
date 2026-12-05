@@ -1,3 +1,4 @@
+import { assertPublicationIdle } from "./store-publication.ts";
 import { Database } from "bun:sqlite";
 import type {
   CheckAssertionSpec, EvidenceContractSpec, ExpectedCoverageSpec, FlowUserSteer, Mandate, MandateRevisionRecord,
@@ -138,6 +139,7 @@ function syncFlowRunInTx(db: Database, flowId: string, nextGoal: string, reviser
 
 export function runUpsertMandateTx(db: Database, input: UpsertMandateInput, ts: string, newId: () => string): Mandate {
   const existingRow = input.id ? (db.query("SELECT * FROM mandates WHERE id = ?").get(input.id) as MandateRow | null) : null;
+  assertPublicationIdle(db, { flowId: input.flowId ?? existingRow?.flow_id, mandateId: input.id });
   if (!existingRow) {
     const id = input.id ?? newId(), status = input.status ?? "active", sessionId = input.sessionId ?? null, flowId = input.flowId ?? null;
     if (status === "active") {
@@ -190,6 +192,7 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
   });
   const targetFlowId = binding.flowId;
   let existing = binding.mandate;
+  assertPublicationIdle(db, { flowId: targetFlowId, mandateId: existing?.id });
   if (!existing) {
     if (!input.allowCreate) throw new MandateBindingError("No target mandate found to revise.");
     if (!input.goal?.trim()) throw new MandateBindingError("Creating a new mandate requires a non-empty goal.");

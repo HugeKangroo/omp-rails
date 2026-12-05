@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { FlowCommand, FlowEvent, FlowMachineState, PendingLanding } from "../core/graph-types.ts";
 import type { HandoffEnvelope, Mandate } from "../core/types.ts";
 import { appendBoardEntrySafe, buildStaleMandateNodeEvent, completeDeliveredMandate, finalizeMandateOrBlockState } from "./board.ts";
-import { collectDeliveryExpectations, verifyCandidateCommitAgainstExpectations, verifyWorkspaceDelivery } from "./delivery-verify.ts";
+import { deliveryEvidence, collectDeliveryExpectations, verifyCandidateCommitAgainstExpectations, verifyWorkspaceDelivery } from "./delivery-verify.ts";
 import type { ExecuteFlowGraphInput } from "./executor.ts";
 import type { PreparedMerge, WorktreeManagerLike } from "./executor-gate.ts";
 import { computeAncestorMap } from "./graph.ts";
@@ -76,19 +76,24 @@ function land(
   state: FlowMachineState,
   candidate: PendingLanding,
   manager: WorktreeManagerLike,
+  authority: { mandateId: string; rev: number; verify: () => void },
 ): FlowMachineState {
   const { cwd, flowId } = state, { candidateCommitSha: commitSha, baseRef } = candidate;
   const expected = collectDeliveryExpectations(state);
   const applied = candidate.mode === "apply"
     ? manager.applyVerifiedCommitToMain({
-        cwd, flowId, landingBaseRef: baseRef, commitSha,
+        cwd, flowId, landingBaseRef: baseRef, commitSha, authorize: authority.verify,
         checkUnchanged: (changed) => verifyWorkspaceDelivery(cwd, expected, changed),
       })
     : undefined;
   const mainWorkspaceModified = Boolean(state.mainWorkspaceModified || applied?.mainWorkspaceModified);
   let preview: ReturnType<WorktreeManagerLike["publishPreview"]> | undefined;
   if (!applied?.ok) {
-    try { preview = manager.publishPreview({ cwd, flowId, commitSha, baseRef }); }
+    try {
+      const authorization = { mandateId: authority.mandateId, rev: authority.rev, evidence: deliveryEvidence(state) };
+      authority.verify();
+      preview = manager.publishPreview({ cwd, flowId, commitSha, baseRef, authorization });
+    }
     catch (err) { preview = { ok: false, error: String(err) }; }
   }
   const mergedRef = preview?.ok ? preview.branch : null;
@@ -139,6 +144,14 @@ export async function finishFlowDelivery(
       state = { ...state, pendingLanding: await combineIndependentTips(state, manager) };
     }
     const candidate = state.pendingLanding;
+    const mandateId = input.mandate.id;
+    const rev = finalEnvelope?.mandateRev ?? store.getMandate(mandateId)?.rev;
+    const verify = () => {
+      const current = store.getMandate(mandateId);
+      if (!current || current.rev !== rev || current.status === "archived") throw new Error("Mandate revised before landing");
+      if (input.signal?.aborted || input.observer?.isCancelled?.()) throw new Error("Cancelled before landing.");
+      if (store.listOpenPendingFlowInputs(flowId).length) throw new Error("Pending input before landing");
+    };
     if (!candidate && state.spec.nodes.some((n) => n.kind === "merge" && state.nodes[n.id]?.status === "succeeded")) {
       throw new Error("Legacy merged checkpoint lacks a verified landing base. Preserve it and review the previous landing before retrying.");
     }
@@ -171,7 +184,10 @@ export async function finishFlowDelivery(
     } else if (state.status === "completed") {
       if (finalEnvelope && store.getMandate(input.mandate.id)?.rev !== finalEnvelope.mandateRev) throw new Error("Mandate revised before landing");
       state = hold() ?? state;
-      if (state.status === "completed" && candidate && manager) state = land(state, candidate, manager);
+      if (state.status === "completed" && candidate && manager) {
+        if (!rev) throw new Error("Missing verified Mandate revision");
+        state = land(state, candidate, manager, { mandateId, rev, verify });
+      }
       if (state.status === "completed") state = completeDeliveredMandate(state, store, input.mandate.id, finalEnvelope);
     }
   } catch (err) {

@@ -45,7 +45,7 @@ export interface BlobEvidence extends SnapshotEntry {
   mode: string;
 }
 
-function withBlob<T>(root: string, mode: string, oid: string, fn: (file: string) => T): T {
+export function withBlob<T>(root: string, mode: string, oid: string, fn: (file: string) => T): T {
   return withScratch((file) => {
     if (mode === "120000") {
       if (Number(git(root, ["cat-file", "-s", oid])) > 4096) throw new Error("Unsupported symlink target length");
@@ -140,11 +140,11 @@ export function mismatchedPaths(cwd: string, changes: readonly CommitChange[], s
   }).map((c) => c.path);
 }
 
-export function withBinaryPatch<T>(root: string, from: string, to: string, fn: (file: string | null) => T): T {
+export function withBinaryPatch<T>(root: string, from: string, to: string, fn: (file: string | null) => T, paths: string[] = []): T {
   return withScratch((file) => {
     gitToFile(root, [
-      "diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
-      "--src-prefix=a/", "--dst-prefix=b/", "--no-color", from, to, "--",
+      "--literal-pathspecs", "diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
+      "--src-prefix=a/", "--dst-prefix=b/", "--no-color", from, to, "--", ...paths,
     ], file);
     return fn(statSync(file).size ? file : null);
   });
@@ -155,43 +155,4 @@ export interface ApplyResult {
   mainWorkspaceModified: boolean;
   driftedPaths?: string[];
   error?: string;
-}
-
-export function applyCheckedPatch(
-  input: CommitRange & { baseIndexRef: string; onApplied: () => void; checkUnchanged?: (changed: ReadonlySet<string>) => void },
-): ApplyResult {
-  const { cwd, baseRef, commitSha } = input;
-  const { gitRoot, relSubdir } = resolveGitLayout(cwd);
-  const changes = inspectCommitDiff(input);
-  const touched = changes.map((c) => path.join(relSubdir, c.path));
-  const changed = new Set(changes.map((c) => c.path));
-  input.checkUnchanged?.(changed);
-  if (!touched.length) return { ok: true, mainWorkspaceModified: false };
-  return withBinaryPatch(gitRoot, baseRef, commitSha, (file) => {
-    if (!file) throw new Error("Empty patch for nonempty commit diff");
-    const driftedPaths = mismatchedPaths(cwd, changes, "before");
-    const index = git(gitRoot, ["write-tree"]).trim();
-    const sameIndex = runGit(gitRoot, ["--literal-pathspecs", "diff-tree", "--no-renames", "--quiet", input.baseIndexRef, index, "--", ...touched]);
-    if (driftedPaths.length || !sameIndex.ok) {
-      return { ok: false, mainWorkspaceModified: false, driftedPaths, error: `working-tree-drift: ${driftedPaths.join(", ") || "staging index modified"}` };
-    }
-    const check = runGit(gitRoot, ["apply", "--check", "--whitespace=nowarn", file]);
-    if (!check.ok) return { ok: false, mainWorkspaceModified: false, error: `working-tree-drift: ${check.stderr}` };
-    const apply = runGit(gitRoot, ["apply", "--whitespace=nowarn", file]);
-    // Once apply has run, never infer a clean workspace from its exit code.
-    try {
-      const driftedPaths = mismatchedPaths(cwd, changes, "after");
-      if (!apply.ok || driftedPaths.length) {
-        return {
-          ok: false, mainWorkspaceModified: mismatchedPaths(cwd, changes, "before").length > 0, driftedPaths,
-          error: apply.stderr || `Post-apply mismatch: ${driftedPaths.join(", ")}`,
-        };
-      }
-      input.onApplied();
-      input.checkUnchanged?.(changed);
-      return { ok: true, mainWorkspaceModified: true };
-    } catch (error) {
-      return { ok: false, mainWorkspaceModified: true, error: `Apply ran, could not confirm workspace/undo: ${String(error)}` };
-    }
-  });
 }

@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import type { FlowMachineState } from "../core/graph-types.ts";
 import { git, runGit } from "./git-delivery.ts";
@@ -20,7 +22,7 @@ export function requireObject(cwd: string, oid: string, type: "commit" | "tree" 
 
 // Resolve exact names together, without revision expressions, replacement
 // objects, symbolic aliases or HEAD fallback. This is also used on drawer open.
-function readRefs(root: string, names: Record<string, "commit" | "tree">) {
+function readRefs(root: string, names: Record<string, "commit" | "tree" | "blob">) {
   const refs = Object.keys(names);
   const result = runGit(root, ["for-each-ref", "--format=%(refname)%09%(objecttype)%09%(objectname)%09%(symref)", ...refs]);
   if (!result.ok || result.stderr) throw new Error(result.stderr || "无法读取 Git 快照");
@@ -34,7 +36,7 @@ function readRefs(root: string, names: Record<string, "commit" | "tree">) {
   return found;
 }
 
-export function directRef(cwd: string, ref: string, type: "commit" | "tree" = "commit") {
+export function directRef(cwd: string, ref: string, type: "commit" | "tree" | "blob" = "commit") {
   return readRefs(cwd, { [ref]: type }).get(ref);
 }
 
@@ -49,7 +51,7 @@ type PreviewBase = NonNullable<FlowMachineState["previewBase"]>;
 
 // Ordinary Flow refs are deleted at settlement. Retain both the original dirty
 // tree and the independent staging tree across cleanup, reopen and git gc.
-export function pinPreview(root: string, id: string, base: string): PreviewBase {
+export function pinPreview(root: string, id: string, base: string, tip: string, authorization: PreviewBase["authorization"]): PreviewBase {
   const active = flowRefPrefix(id), saved = previewPrefix(id);
   const index = directRef(root, active + "/base-index", "tree");
   if (!index || directRef(root, active + "/base") !== base) throw new Error("预览基线已变化，无法固定");
@@ -59,8 +61,15 @@ export function pinPreview(root: string, id: string, base: string): PreviewBase 
     if (old && old !== oid) throw new Error("已有预览基线不匹配");
     return old ? `verify ${ref} ${oid}` : `create ${ref} ${oid}`;
   });
+  if (authorization) {
+    const ref = saved + "/authorization";
+    const blob = writeRecord(root, { owner: identity(root), id, ...pair, tip, authorization });
+    const old = directRef(root, ref, "blob");
+    // Re-publication is allowed only for exactly the same reviewed candidate.
+    commands.push(old ? `verify ${ref} ${blob}` : `create ${ref} ${blob}`);
+  }
   transaction(root, commands);
-  return pair;
+  return { ...pair, authorization };
 }
 
 export function checkPreview(root: string, id: string, branch: string, tip: string, frozen: PreviewBase) {
@@ -71,65 +80,112 @@ export function checkPreview(root: string, id: string, branch: string, tip: stri
   if (!tip || refs.get(head) !== tip) {
     throw new Error("预览分支已移动、缺失或不属于该任务");
   }
+  const proof = directRef(root, saved + "/authorization", "blob");
+  const expected = { owner: identity(root), id, base: frozen.base, index: frozen.index, tip, authorization: frozen.authorization };
+  if (!proof || !frozen.authorization || git(root, ["cat-file", "blob", proof]) !== JSON.stringify(expected)) {
+    throw new Error("预览缺少匹配的终验授权或工作树身份，不能安全应用。");
+  }
   if (!frozen.base || !frozen.index || refs.get(base) !== frozen.base || refs.get(index) !== frozen.index) throw new Error("预览基线已变化或缺失");
 }
 
-export interface UndoPair { flowId: string; before: string; after: string; index?: string }
+// Ordinary refs are shared by linked worktrees. Bind their contents to the
+// private git directory as well as the exact project, including its subpath.
+function identity(cwd: string) {
+  return { project: realpathSync(cwd), gitDir: realpathSync(git(cwd, ["rev-parse", "--absolute-git-dir"]).replace(/\n$/, "")) };
+}
 
-export function readUndo(root: string, requested?: string): UndoPair | undefined {
-  let id = requested;
-  if (!id) {
-    const list = git(root, ["for-each-ref", "--sort=-creatordate", "--format=%(refname)", "refs/omp-enhance-undo/"]);
-    id = list.split("\n").find(ref => ref.endsWith("/after"))?.split("/")[2];
-  }
-  if (!id) return;
+function writeRecord(root: string, value: unknown) {
+  const r = spawnSync("git", ["hash-object", "-w", "--stdin"], {
+    cwd: root, encoding: "utf8", timeout: 30_000, input: JSON.stringify(value),
+  });
+  if (r.status !== 0) throw r.error ?? new Error(r.stderr);
+  return r.stdout.trim();
+}
+
+type Phase = "applying" | "applied" | "undoing";
+interface Receipt {
+  owner: ReturnType<typeof identity>;
+  flowId: string; before: string; after: string; index: string;
+  operation: string; created: number; phase: Phase;
+  failure?: { reason: string; observed: Record<string, string> };
+}
+export interface UndoPair extends Receipt { oid: string }
+
+function owned(root: string, id: string, skipForeign: boolean): UndoPair | undefined {
   if (safeToken(id) !== id) throw new Error("无效的撤回标识");
-  const prefix = undoPrefix(id);
-  const refs = readRefs(root, { [prefix + "/before"]: "commit", [prefix + "/after"]: "commit", [prefix + "/index"]: "tree" });
-  const after = refs.get(prefix + "/after"), before = refs.get(prefix + "/before"), index = refs.get(prefix + "/index");
-  if (!after && !before && !index) return;
-  if (!after || !before) throw new Error("撤回快照不完整");
-  return { flowId: id, before, after, index };
-}
-
-export function sameUndo(a: UndoPair | undefined, b: UndoPair) {
-  return a?.flowId === b.flowId && a.before === b.before && a.after === b.after && a.index === b.index;
-}
-
-// A dangling symbolic ref is omitted by for-each-ref. Check the complete undo
-// destination after confirmation, before writing the first workspace byte.
-export function requireFreeUndo(root: string, id: string) {
-  const prefix = undoPrefix(id);
-  const paths = ["before", "after", "index"].map(name => `${prefix}/${name}`);
-  if (directRef(root, prefix) || paths.some(ref => runGit(root, ["symbolic-ref", "-q", ref]).status !== 1)) {
-    throw new Error("撤回快照位置已被占用");
+  const p = undoPrefix(id);
+  const refs = readRefs(root, { [p + "/before"]: "commit", [p + "/after"]: "commit", [p + "/index"]: "tree", [p + "/receipt"]: "blob" });
+  if (!refs.size) return;
+  const oid = refs.get(p + "/receipt");
+  if (!oid) throw new Error("旧撤回快照没有可核对的工作树身份，请人工恢复。");
+  const r = JSON.parse(git(root, ["cat-file", "blob", oid])) as Receipt;
+  if (JSON.stringify(r.owner) !== JSON.stringify(identity(root))) {
+    if (skipForeign) return;
+    throw new Error("撤回快照属于另一工作树或项目。");
   }
-  transaction(root, paths.map(ref => `verify ${ref}`));
+  if (!r.before || !r.after || !r.index || r.flowId !== id || !["applying", "applied", "undoing"].includes(r.phase)
+    || r.before !== refs.get(p + "/before") || r.after !== refs.get(p + "/after") || r.index !== refs.get(p + "/index")) {
+    throw new Error("撤回快照不完整或已变化");
+  }
+  return { ...r, oid };
+}
+
+function receipts(root: string) {
+  const refs = git(root, ["for-each-ref", "--format=%(refname)", "refs/omp-enhance-undo/"]);
+  const pairs: UndoPair[] = [];
+  for (const ref of refs.split("\n").filter(r => r.endsWith("/receipt"))) {
+    const pair = owned(root, ref.split("/")[2]!, true);
+    if (pair) pairs.push(pair);
+  }
+  return pairs.sort((a, b) => b.created - a.created);
+}
+
+export function readUndo(root: string, requested?: string) {
+  if (requested) return owned(root, requested, false);
+  const pairs = receipts(root);
+  return pairs.find(p => p.phase !== "applied") ?? pairs[0];
+}
+
+export function sameUndo(a: UndoPair | undefined, b: UndoPair) { return a?.oid === b.oid; }
+
+function pins(r: Receipt) {
+  const p = undoPrefix(r.flowId);
+  return [`${p}/before ${r.before}`, `${p}/after ${r.after}`, `${p}/index ${r.index}`];
+}
+
+export function beginApply(root: string, flowId: string, before: string, after: string, index: string): UndoPair {
+  const r: Receipt = {
+    owner: identity(root), operation: randomUUID(), created: Date.now(), flowId, phase: "applying",
+    before: requireObject(root, before), after: requireObject(root, after), index: requireObject(root, index, "tree"),
+  };
+  const oid = writeRecord(root, r), p = undoPrefix(flowId);
+  // A dangling symbolic ref can be invisible to for-each-ref.
+  for (const name of ["before", "after", "index", "receipt"]) {
+    if (runGit(root, ["symbolic-ref", "-q", p + "/" + name]).status !== 1) throw new Error("撤回快照位置已被占用");
+  }
+  transaction(root, [...pins(r).map(pin => "create " + pin), `create ${p}/receipt ${oid}`]);
+  return { ...r, oid };
+}
+
+export function advanceReceipt(root: string, current: UndoPair, phase: Phase, failure?: Receipt["failure"]): UndoPair {
+  if (!sameUndo(owned(root, current.flowId, false), current)) throw new Error("写入记录已变化。");
+  if (phase !== current.phase && !(current.phase === "applying" && phase === "applied") && phase !== "undoing") {
+    throw new Error("无效的写入状态转换");
+  }
+  const { oid: old, ...data } = current;
+  const next = { ...data, phase, failure }, oid = writeRecord(root, next);
+  transaction(root, [...pins(current).map(pin => "verify " + pin), `update ${undoPrefix(current.flowId)}/receipt ${oid} ${old}`]);
+  if (phase === "applied") {
+    try {
+      for (const stale of receipts(root).filter(p => p.phase === "applied" && p.flowId !== current.flowId).slice(19)) {
+        consumeUndo(root, stale);
+      }
+    } catch { /* Never prune unverified, foreign or unfinished publications. */ }
+  }
+  return { ...next, oid };
 }
 
 export function consumeUndo(root: string, pair: UndoPair) {
-  const prefix = undoPrefix(pair.flowId);
-  transaction(root, [
-    `delete ${prefix}/before ${pair.before}`, `delete ${prefix}/after ${pair.after}`,
-    pair.index ? `delete ${prefix}/index ${pair.index}` : `verify ${prefix}/index`,
-  ]);
-}
-
-export function recordFlowUndoSnapshot(root: string, id: string, before: string, after: string, index: string) {
-  const prefix = undoPrefix(id);
-  transaction(root, [
-    `create ${prefix}/before ${requireObject(root, before)}`,
-    `create ${prefix}/after ${requireObject(root, after)}`,
-    `create ${prefix}/index ${requireObject(root, index, "tree")}`,
-  ]);
-  const refs = runGit(root, ["for-each-ref", "--sort=-creatordate", "--format=%(refname)", "refs/omp-enhance-undo/"]);
-  if (!refs.ok) return;
-  const ids = new Set(refs.stdout.split("\n").filter(ref => ref.endsWith("/after")).map(ref => ref.split("/")[2]!));
-  ids.delete(safeToken(id));
-  for (const stale of [...ids].slice(19)) {
-    try {
-      const pair = readUndo(root, stale);
-      if (pair) consumeUndo(root, pair);
-    } catch { /* Leave damaged or concurrently changed records for inspection. */ }
-  }
+  if (!sameUndo(owned(root, pair.flowId, false), pair)) throw new Error("撤回快照已变化");
+  transaction(root, [...pins(pair).map(pin => "delete " + pin), `delete ${undoPrefix(pair.flowId)}/receipt ${pair.oid}`]);
 }

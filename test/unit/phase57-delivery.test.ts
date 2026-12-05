@@ -132,15 +132,15 @@ describe("Wave 1 immutable Git delivery", () => {
     expect(git(cwd, "show", `${result.mergedRef}:answer.txt`)).toBe("reviewed");
   });
 
-  test("undo bookkeeping failure after a real apply reports the write and preserves the candidate", async () => {
+  test("an occupied undo destination blocks the write and preserves the candidate", async () => {
     const { input, cwd, flowId } = fixture(writeAnswer);
     // A file ref prevents creation of its /before and /after children.
     git(cwd, "update-ref", `refs/omp-enhance-undo/${flowId}`, "HEAD");
     const result = await executeFlowGraph(input);
     expect(result.status).toBe("waiting_input");
-    expect(result.mainWorkspaceModified).toBe(true);
-    expect(result.reason).toContain("mainWorkspaceModified=true");
-    expect(readFileSync(path.join(cwd, "answer.txt"), "utf8")).toBe("reviewed\n");
+    expect(result.mainWorkspaceModified).toBe(false);
+    expect(result.reason).toContain("mainWorkspaceModified=false");
+    expect(existsSync(path.join(cwd, "answer.txt"))).toBe(false);
     expect(git(cwd, "rev-parse", result.mergedRef!)).toBe(result.finalState.pendingLanding!.candidateCommitSha);
   });
 

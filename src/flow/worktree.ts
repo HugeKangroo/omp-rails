@@ -1,12 +1,14 @@
 import { captureConflict, verifyResolution } from "./merge-checkout.ts";
 import { randomUUID } from "node:crypto";
 import {
-  consumeUndo, directRef, flowRefPrefix, pinPreview, previewBranches, readUndo, recordFlowUndoSnapshot, safeToken, sameUndo, type UndoPair,
+  directRef, flowRefPrefix, pinPreview, previewBranches, readUndo, safeToken, sameUndo, type UndoPair,
 } from "./change-refs.ts";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { WorktreeManagerLike } from "./executor.ts";
-import { applyCheckedPatch, describeCommitDiff, git, inspectCommitDiff, resolveGitLayout, runGit } from "./git-delivery.ts";
+import { publishChanges } from "./publication.ts";
+import { withManualPublication } from "./publication-authority.ts";
+import { describeCommitDiff, git, inspectCommitDiff, resolveGitLayout, runGit } from "./git-delivery.ts";
 
 export function isGitRepo(cwd: string): boolean { const res = runGit(cwd, ["rev-parse", "--is-inside-work-tree"]); return res.ok && res.stdout === "true"; }
 export function hasGitHead(cwd: string): boolean { return isGitRepo(cwd) && runGit(cwd, ["rev-parse", "--verify", "HEAD"]).ok; }
@@ -44,14 +46,11 @@ export function undoFlowChanges(cwd: string, flowId?: string, confirmed?: UndoPa
     if (!pair) throw new Error("未找到可撤回快照（或已撤回）。");
     if (confirmed && !sameUndo(pair, confirmed)) throw new Error("撤回快照已变化，请重新确认");
     const { before, after } = pair;
-    const { gitRoot } = resolveGitLayout(cwd);
     const restoredFiles = describeCommitDiff({ cwd, baseRef: before, commitSha: after }).map(change => change.path);
-    const result = applyCheckedPatch({
-      cwd, baseRef: after, commitSha: before,
-      // Legacy snapshots have no separate staging tree. Only allow undo if the
-      // affected index entries still match the original pre-delivery contents.
-      baseIndexRef: pair.index ?? before, onApplied: () => consumeUndo(gitRoot, pair),
-    });
+    const result = withManualPublication(cwd, pair.flowId, (_store, verify) => publishChanges({
+      cwd, flowId: pair.flowId, baseRef: after, commitSha: before, undo: pair,
+      baseIndexRef: pair.index, authorize: verify,
+    }));
     if (!result.ok) throw new Error(`${result.mainWorkspaceModified ? "工作区可能已修改，请核对。" : ""}${result.error}`);
     return { ok: true, flowId: pair.flowId, restoredFiles };
   } catch (error) {
@@ -204,20 +203,19 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       return candidate.candidateCommitSha === base ? null : candidate.commitRef;
     },
     inspectCommitDiff,
-    publishPreview({ cwd, flowId, commitSha, baseRef }) {
+    publishPreview({ cwd, flowId, commitSha, baseRef, authorization }) {
       const { gitRoot } = resolveGitLayout(cwd);
-      const previewBase = baseRef ? pinPreview(gitRoot, flowId, baseRef) : undefined;
+      const previewBase = baseRef ? pinPreview(cwd, flowId, baseRef, commitSha, authorization) : undefined;
       const result = publishPreview(gitRoot, flowId, commitSha);
       return result.ok && previewBase ? { ...result, previewBase } : result;
     },
-    applyVerifiedCommitToMain({ cwd, flowId, landingBaseRef, commitSha, baseIndexSha, checkUnchanged }) {
+    applyVerifiedCommitToMain({ cwd, flowId, landingBaseRef, commitSha, baseIndexSha, checkUnchanged, authorize }) {
       try {
         const { gitRoot } = resolveGitLayout(cwd);
         const index = baseIndexSha ?? directRef(gitRoot, `${flowRefPrefix(flowId)}/base-index`, "tree");
         if (!index) throw new Error("缺少原始暂存区基线");
-        return applyCheckedPatch({
-          cwd, baseRef: landingBaseRef, commitSha, checkUnchanged, baseIndexRef: index,
-          onApplied: () => recordFlowUndoSnapshot(gitRoot, flowId, landingBaseRef, commitSha, index),
+        return publishChanges({
+          cwd, flowId, baseRef: landingBaseRef, commitSha, checkUnchanged, baseIndexRef: index, authorize,
         });
       } catch (error) {
         return { ok: false, mainWorkspaceModified: false, error: String(error) };

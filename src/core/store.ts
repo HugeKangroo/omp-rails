@@ -1,3 +1,4 @@
+import { withPublicationLease } from "./store-publication.ts";
 import { searchFlowRows } from "./store-flow-search.ts";
 import { saveHandoffRow } from "./store-handoff.ts";
 import { Database } from "bun:sqlite";
@@ -323,6 +324,10 @@ export class EnhanceStore {
     const db = this.readConn();
     return db && hasTable(db, "jobs") ? db.query("SELECT * FROM jobs WHERE (? IS NULL OR status = ?) ORDER BY started_at DESC, rowid DESC LIMIT ?")
       .all(status ?? null, status ?? null, limit > 0 ? limit : -1).map((row) => toJob(row as JobRow)) : [];
+  }
+
+  withPublication<T>(flowId: string, run: (verify: () => void) => T): T {
+    return withPublicationLease(this.writeConn(true)!, flowId, run);
   }
 
   acquireProjectFlowLease(

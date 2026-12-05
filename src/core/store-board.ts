@@ -1,3 +1,4 @@
+import { assertPublicationIdle } from "./store-publication.ts";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { recordDiagnostic } from "./diagnostics.ts";
@@ -73,6 +74,7 @@ export function listBoardEventsQuery(
 export function runAcquireScopedLeaseTx(
   db: Database, dbPath: string, targetFlowId: string, mode: FlowLeaseMode, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS,
 ): { leaseToken: string; stateVersion: number; leaseKey: string } {
+  assertPublicationIdle(db);
   const leaseKey = leaseKeyForMode(targetFlowId, mode);
   const existing = db.query("SELECT * FROM project_leases WHERE lease_key = ?").get(leaseKey) as LeaseRow | null;
   const sameOwner = Boolean(existing && existing.flow_id === targetFlowId && (reqLeaseToken ? existing.lease_token === reqLeaseToken : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))));

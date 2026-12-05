@@ -118,14 +118,21 @@ export function flowDrawerReader(hub: WorkspaceHub, originWs: ManagedWorkspace, 
       });
       else lines.push("此检查点无法安全续跑。请检查失败原因、修复轮次或检查点完整性。");
     }
-    if (["completed", "interrupted", "failed", "blocked"].includes(snap.status)) {
+    if (["completed", "interrupted", "failed", "blocked", "waiting_input", "cancelled"].includes(snap.status)) {
       try {
-        const plan = planFlowChanges(ws.cwd, id, cp);
-        actions.push({ id: "diff", kind: "view", label: "查看变更 diff", detail: scope, run: async () => plan.diff() });
-        if (snap.status === "completed") for (const key of ["apply", "undo"] as const) {
+        const plan = planFlowChanges(ws.cwd, id, cp, ws.store);
+        const recovering = plan.undo && plan.undo.phase !== "applied";
+        if (recovering) {
+          actions.length = 0;
+          lines.push("上次工作区写入尚未完成，请先检查变更并恢复。");
+        }
+        if (plan.undo || !["waiting_input", "cancelled"].includes(snap.status)) {
+          actions.push({ id: "diff", kind: "view", label: "查看变更 diff", detail: scope, run: async () => plan.diff() });
+        }
+        for (const key of ["apply", "undo"] as const) {
           const change = plan[key];
           if (change) actions.push({
-            id: key, kind: "write", label: key === "apply" ? "应用候选到主工作区" : "撤回已写入的变更",
+            id: key, kind: "write", label: key === "apply" ? "应用候选到主工作区" : recovering ? "恢复写入前的工作区" : "撤回已写入的变更",
             detail: `${scope}\n${change.detail}`, async run() { assertCurrent(); return change.run(); },
           });
         }
@@ -169,7 +176,7 @@ export async function runChangeCommand(hub: WorkspaceHub, origin: ManagedWorkspa
   const id = requested ?? (kind === "undo" ? planFlowChanges(ws.cwd).flowId : current);
   if (kind === "apply" && !id) throw new Error("请指定要应用的任务。");
   const cp = id ? checkpoint(ws, id) : null;
-  const plan = planFlowChanges(ws.cwd, id || undefined, cp);
+  const plan = planFlowChanges(ws.cwd, id || undefined, cp, ws.store);
   const scope = `Project: ${ws.cwd} · Flow: ${plan.flowId}`;
   if (kind === "diff") return `${scope}\n${plan.diff()}`;
   const change = plan[kind];

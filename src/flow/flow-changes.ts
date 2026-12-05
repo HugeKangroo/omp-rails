@@ -2,12 +2,14 @@ import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { FlowMachineState } from "../core/graph-types.ts";
 import type { PersistedFlowCheckpoint } from "../core/types.ts";
-import { checkPreview, directRef, flowRefPrefix, readUndo, requireFreeUndo, requireObject, safeToken, sameUndo } from "./change-refs.ts";
+import { checkPreview, directRef, flowRefPrefix, readUndo, requireObject, safeToken, sameUndo } from "./change-refs.ts";
 import { collectDeliveryExpectations, verifyCandidateObjects, verifyWorkspaceDelivery } from "./delivery-verify.ts";
 import { describeCommitDiff, git, resolveGitLayout, runGit } from "./git-delivery.ts";
+import { verifyPreviewAuthority, withManualPublication } from "./publication-authority.ts";
+import type { EnhanceStore } from "../core/store.ts";
 import { createGitWorktreeManager, undoFlowChanges } from "./worktree.ts";
 
-interface WritePlan { detail: string; run: () => string }
+interface WritePlan { detail: string; run: () => string; phase?: import("./change-refs.ts").UndoPair["phase"] }
 export interface FlowChangePlan { flowId: string; diff: () => string; apply?: WritePlan; undo?: WritePlan }
 
 const unavailable = (flowId: string, reason: string): FlowChangePlan => ({ flowId, diff: () => reason });
@@ -75,7 +77,7 @@ function impact(cwd: string, from: string, to: string) {
   return [`${changes.length} 个文件，保留暂存区，不创建提交。`, ...names, from + " → " + to].join("\n");
 }
 
-export function planFlowChanges(cwd: string, flowId?: string, cp?: PersistedFlowCheckpoint | null): FlowChangePlan {
+export function planFlowChanges(cwd: string, flowId?: string, cp?: PersistedFlowCheckpoint | null, store?: EnhanceStore): FlowChangePlan {
   let id = flowId ?? cp?.flowId ?? "";
   try {
     const project = realpathSync(cwd);
@@ -84,19 +86,20 @@ export function planFlowChanges(cwd: string, flowId?: string, cp?: PersistedFlow
         || (state && (state.flowId !== id || realpathSync(state.cwd) !== project))) {
       return unavailable(id, "任务或工作区不匹配，已拒绝操作。");
     }
-    if (cp && cp.status !== "completed") {
+    const undo = readUndo(project, id);
+    const recovery = undo && undo.phase !== "applied";
+    if (!recovery && cp && cp.status !== "completed") {
       return state ? { flowId: id, diff: () => pausedDiff(project, state) } : unavailable(id, "没有可核对的现场记录。");
     }
-    if (state && state.status !== "completed") return unavailable(id, "检查点状态不一致，请刷新。");
+    if (!recovery && state && state.status !== "completed") return unavailable(id, "检查点状态不一致，请刷新。");
 
-    const undo = readUndo(project, id);
     if (undo) {
       id = undo.flowId;
       const guard = () => {
         if (realpathSync(cwd) !== project || !sameUndo(readUndo(project, id), undo)
-            || (state && state.mergedCommitSha !== undo.after)
-            || (state?.mergedRef && !state.previewBase)
-            || (state?.previewBase && (state.previewBase.base !== undo.before || state.previewBase.index !== undo.index))) {
+            || (!recovery && state && state.mergedCommitSha !== undo.after)
+            || (!recovery && state?.mergedRef && !state.previewBase)
+            || (!recovery && state?.previewBase && (state.previewBase.base !== undo.before || state.previewBase.index !== undo.index))) {
           throw new Error("撤回对象已变化或不匹配，请重新核对");
         }
       };
@@ -105,7 +108,8 @@ export function planFlowChanges(cwd: string, flowId?: string, cp?: PersistedFlow
       const detail = impact(project, undo.after, undo.before);
       const plan: FlowChangePlan = { flowId: id, diff: () => { guard(); return rangeDiff(project, undo.before, undo.after); } };
       if (detail) plan.undo = {
-        detail: `撤回 ${id} 已写入 ${project} 的变更。\n${detail}`,
+        phase: undo.phase,
+        detail: (recovery ? "上次写入未完成。仅恢复可核对的文件，发现其他版本会停止。\n" : "") + `撤回 ${id} 已写入 ${project} 的变更。\n${detail}`,
         run: () => {
           guard();
           const result = undoFlowChanges(project, id, undo);
@@ -127,15 +131,28 @@ export function planFlowChanges(cwd: string, flowId?: string, cp?: PersistedFlow
     if (!runGit(project, ["merge-base", "--is-ancestor", frozen.base, tip]).ok) throw new Error("候选与原基线不相关");
     const detail = impact(project, frozen.base, tip);
     const plan: FlowChangePlan = { flowId: id, diff: () => { guard(); return rangeDiff(project, frozen.base, tip); } };
+    if (!cp) return plan;
+    if (store) {
+      try { verifyPreviewAuthority(store, cp, state); }
+      catch (err) {
+        const diff = plan.diff;
+        return { flowId: id, diff: () => String(err) + "\n" + diff() };
+      }
+    }
     if (detail) plan.apply = {
       detail: `将 ${id} 的预览 ${branch} 写入 ${project}，保留预览分支并记录撤回快照。\n${detail}`,
-      run: () => {
+      run: () => withManualPublication(project, id, (db, verify) => {
         guard();
         const manager = createGitWorktreeManager(), expected = collectDeliveryExpectations(state);
         verifyCandidateObjects({ cwd: project, baseRef: frozen.base, candidateCommitSha: tip, worktreeManager: manager, ...expected });
-        requireFreeUndo(project, id);
+        const authorize = () => {
+          verify();
+          checkPreview(project, id, branch, tip, frozen);
+          verifyPreviewAuthority(db, cp, state);
+        };
+        authorize();
         const result = manager.applyVerifiedCommitToMain({
-          cwd: project, flowId: id, landingBaseRef: frozen.base, commitSha: tip, baseIndexSha: frozen.index,
+          cwd: project, flowId: id, landingBaseRef: frozen.base, commitSha: tip, baseIndexSha: frozen.index, authorize,
           checkUnchanged: changed => {
             checkPreview(project, id, branch, tip, frozen);
             verifyWorkspaceDelivery(project, expected, changed);
@@ -143,7 +160,7 @@ export function planFlowChanges(cwd: string, flowId?: string, cp?: PersistedFlow
         });
         if (!result.ok) throw new Error(`${result.mainWorkspaceModified ? "工作区可能已修改，请核对。" : ""}${result.error}`);
         return `已应用 ${id} 的预览 ${branch}，可通过 /flow undo ${id} 撤回。`;
-      },
+      }),
     };
     return plan;
   } catch (error) { return unavailable(id, `无法核对变更，已停用写操作。\n${String(error)}`); }
