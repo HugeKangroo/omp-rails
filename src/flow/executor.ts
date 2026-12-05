@@ -1,3 +1,5 @@
+import { MergeInputDrift } from "./node-receipt.ts";
+import { isFlowResumable } from "../core/flow-recovery.ts";
 import { executeCandidateCommand } from "./executor-candidates.ts";
 import { bindLiveAssertions } from "./check-assertions.ts";
 import { judgeBrief } from "./swarm-selection.ts";
@@ -26,6 +28,7 @@ import {
 import { buildWorkPackageFreshnessNotice, createWorkPackageCoordinator, findWorkPackageForNode, resolveFlowDeliveryEnvelope } from "./work-packages.ts";
 import { recordFlowEventToDecisionTrail, recordFlowSettledToDecisionTrail } from "./decision-trail.ts";
 import { createInitialFlowState, isFlowTerminal, transitionFlow } from "./machine.ts";
+import { publishReviewedResolution } from "./resolution-publication.ts";
 import { resolverRole } from "./merge-resolution.ts";
 import { findUpstreamCommitBase, inferNearestWritableAncestor } from "./machine-helpers.ts";
 import { executeRoleStep, type RoleSessionPoolLike, type RoleSessionRunner, type RoleSupervisorConfig } from "./orchestrator.ts";
@@ -98,10 +101,21 @@ export async function executeFlowGraph(
   if (input.initialState && state.startedAt) reconcileStoreHandoffUsage(state, input.store, input.mandate.id);
   if (input.signal?.aborted || input.observer?.isCancelled?.()) {
     state = { ...state, status: "cancelled", reason: "Cancelled by user.", endedAt: nowIso() };
-    if (state.pendingLanding) state = await settleDelivery(input, state);
+    state = await settleDelivery(input, state);
     return { status: "cancelled", cwd: input.cwd, steps: [], finalEnvelope: input.initialHandoff ?? null, reason: state.reason, finalState: state };
   }
 
+  const missing = input.initialState && isFlowResumable(state.status) ? input.worktreeManager?.missingRecoveryInputs?.(state) : undefined;
+  if (missing?.length) {
+    const out = transitionFlow(state, { type: "RECOVERY_INPUTS_LOST", nodeIds: missing }, nowIso(), { isRoleReadOnly: isRo });
+    state = out.state;
+    input.onStateChange?.(state, { strictPersist: true });
+    for (const cmd of out.commands) {
+      if (cmd.type === "APPEND_BOARD") appendBoardEntrySafe(input.store, input.flowId, cmd.entry);
+      if (cmd.type === "DISPOSE_SESSION") await input.sessionPool?.disposeNode(input.flowId, cmd.nodeId);
+    }
+    return { status: "blocked", cwd: input.cwd, steps: [], finalEnvelope: null, reason: state.reason, finalState: state };
+  }
   let workspace = await prepareDefaultWorkspace(input, state, isRo);
   let defaultExecCwd = workspace?.sandboxCwd ?? input.cwd;
 
@@ -127,6 +141,7 @@ export async function executeFlowGraph(
     const isInternalAbort = () => ac.signal.aborted && !input.signal?.aborted && !input.observer?.isCancelled?.();
     const p: Promise<void> = fn(effSignal, isInternalAbort).catch((err) => {
       if (isInternalAbort()) return;
+      if (err instanceof MergeInputDrift) { pushEvent({ type: "NODE_BLOCKED", nodeId, stageId, reason: err.message }); return; }
       if (input.propagateRunnerException && !state.nodes[nodeId]?.resolution) { uncaughtRunnerError = err; pushEvent({ type: "FLOW_CANCEL", reason: "Runner exception" }); return; }
       const msg = err instanceof Error ? err.message : String(err);
       pushEvent({ type: "NODE_HOST_ERROR", nodeId, ...(stageId ? { stageId } : {}), error: msg, retryable: false });
@@ -357,6 +372,9 @@ export async function executeFlowGraph(
             });
           }, cmd.stageId);
           break;
+        case "PUBLISH_RESOLUTION":
+          pushEvent(publishReviewedResolution(input, state, cmd, resolveLiveMandate));
+          break;
         case "DISPATCH_ROLE_NODE":
           runRoleDispatch(cmd);
           break;
@@ -401,6 +419,7 @@ export async function executeFlowGraph(
           await input.sessionPool?.disposeNode(input.flowId, cmd.nodeId);
           break;
         case "CLEANUP_WORKTREES":
+          input.onStateChange?.(state, { strictPersist: true });
           await input.worktreeManager?.cleanupFlowWorktrees(input.cwd, cmd.flowId);
           break;
         case "WAKE_COORDINATOR":

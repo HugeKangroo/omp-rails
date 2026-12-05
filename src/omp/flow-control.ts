@@ -1,3 +1,4 @@
+import { cleanupCancelledFlow } from "../flow/worktree.ts";
 import type { PersistedFlowCheckpoint } from "../core/types.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
@@ -65,7 +66,8 @@ export async function executeCancelFlow(
       return { cancelled: false, cwd: ws.cwd, flowId: reqFlowId, status: cp.status, reason: "预算暂停中。需要用户明确取消。" };
     }
     const confirm = stopReceipt(hub, ws, reqFlowId, sid, "cancel");
-    const tx = ws.store.cancelFlowCheckpoint(reqFlowId, undefined, { expectedStatus: cp?.status, expectedStateVersion: cp?.stateVersion });
+    const tx = ws.store.cancelFlowCheckpoint(reqFlowId, undefined,
+      { expectedStatus: cp?.status, expectedStateVersion: cp?.stateVersion }, checkpoint => cleanupCancelledFlow(ws.cwd, checkpoint));
     if (!tx.checkpoint) throw new Error(tx.reason ?? `Unknown flowId "${reqFlowId}".`);
     if (tx.cancelled) confirm();
     if (!ws.room.isRunning() && snap.flowId === reqFlowId) ws.room.syncFromCheckpoint(tx.checkpoint, ctx);

@@ -1,3 +1,4 @@
+import { blockedOrigin, canDiscard } from "./flow-recovery.ts";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -298,6 +299,7 @@ export const toFlowCheckpoint = (row: Record<string, unknown>, tableSteers?: rea
     ...(row.last_rejection_sig != null ? { lastRejectionSig: String(row.last_rejection_sig) } : {}),
     ...(mergedSteers !== undefined ? { userSteers: mergedSteers } : {}),
     ...(row.graph_spec_json != null ? { graphSpecJson: String(row.graph_spec_json) } : {}),
+    ...(typeof row.blocked_origin === "string" ? { blockedOrigin: row.blocked_origin } : {}),
     ...(row.machine_state_json != null ? { machineStateJson: String(row.machine_state_json) } : {}),
     ...(row.lease_mode != null ? { leaseMode: String(row.lease_mode) as FlowLeaseMode } : {}),
     ...(row.has_pending_verification != null ? { hasPendingVerification: Boolean(Number(row.has_pending_verification)) } : {}),
@@ -467,7 +469,18 @@ export function listFlowSteersBatchQuery(db: Database, flowIds: readonly string[
   }
   return out;
 }
+// Cleanup is itself an owner. Keep the claim until synchronous Git removal
+// finishes or this process dies. Neither lease acquisition may race a restart.
+export function assertNoCleanup(db: Database, flowId: string) {
+  const key = "cleanup:" + flowId;
+  const owner = db.query("SELECT * FROM project_leases WHERE lease_key = ?").get(key) as LeaseRow | null;
+  if (!owner) return;
+  if (isLeaseHolderAlive(owner)) throw new Error("Flow cleanup in progress. Retry after it finishes.");
+  db.query("DELETE FROM project_leases WHERE lease_key = ?").run(key);
+}
+
 export function runAcquireProjectLeaseTx(db: Database, dbPath: string, targetFlowId: string, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS): { leaseToken: string; stateVersion: number } {
+  assertNoCleanup(db, targetFlowId);
   const existing = db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow'").get() as LeaseRow | null;
   const sameOwnerReacquire = Boolean(existing && existing.flow_id === targetFlowId && (reqLeaseToken ? existing.lease_token === reqLeaseToken : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))));
   if (existing && !sameOwnerReacquire) {
@@ -527,13 +540,15 @@ export function runCancelCheckpointTx(db: Database, flowId: string, ts: string, 
   if (guard?.expectedUpdatedAt && cp.updatedAt !== guard.expectedUpdatedAt) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" updated concurrently; cancel aborted.` };
   if (guard?.expectedStateVersion !== undefined && cp.stateVersion !== guard.expectedStateVersion) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" version changed (${guard.expectedStateVersion} -> ${cp.stateVersion}); cancel aborted.` };
   const deadRunning = cp.status === "running" && (cp.ownerPid == null || !isProcessAliveWithToken(cp.ownerPid, cp.ownerStartToken));
-  if (cp.status !== "waiting_input" && cp.status !== "interrupted" && cp.status !== "failed" && !deadRunning) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" cannot be checkpoint-cancelled while in status "${cp.status}".` };
-  const activeLease = db.query("SELECT * FROM project_leases WHERE flow_id = ? ORDER BY CASE WHEN lease_key = 'active_flow' THEN 0 ELSE 1 END LIMIT 1").get(flowId) as LeaseRow | null;
-  if (activeLease) {
-    const live = isLeaseHolderAlive(activeLease, process.pid);
-    if (live && expectedLeaseToken !== undefined && activeLease.lease_token !== expectedLeaseToken) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" is actively owned by another runner.` };
-    if (!live || expectedLeaseToken === undefined || activeLease.lease_token === expectedLeaseToken) db.query("DELETE FROM project_leases WHERE flow_id = ?").run(flowId);
+  const recoverable = canDiscard(cp.status, blockedOrigin(cp.status, cp.machineStateJson));
+  if (!recoverable && !deadRunning) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" cannot be checkpoint-cancelled while in status "${cp.status}".` };
+  const leases = db.query("SELECT * FROM project_leases WHERE flow_id = ?").all(flowId) as LeaseRow[];
+  for (const lease of leases) {
+    if ((isLeaseHolderAlive(lease) || isLiveOwnerTtlTakeover(lease)) && (!expectedLeaseToken || lease.lease_token !== expectedLeaseToken)) {
+      return { cancelled: false, checkpoint: cp, reason: 'Flow "' + flowId + '" is actively owned by another runner.' };
+    }
   }
+  db.query("DELETE FROM project_leases WHERE flow_id = ?").run(flowId);
   const nextVer = Number(row.state_version ?? 0) + 1;
   db.query("UPDATE flow_runs SET status = 'cancelled', cancelled_from_status = ?, owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, state_version = ?, snapshot_json = ?, updated_at = ? WHERE flow_id = ?").run(cp.status, nextVer, mutateSnapshotForCancel(cp.snapshotJson, ts), ts, flowId);
   return { cancelled: true, checkpoint: toFlowCheckpoint(db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown>, listFlowSteersQuery(db, flowId)) };

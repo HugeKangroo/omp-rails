@@ -6,7 +6,7 @@ import path from "node:path";
 import { computeWorkspaceFingerprint } from "../core/fs.ts";
 import {
   isWorkPackageNodeSpec, mergeResolverId, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec,
-  type MergeConflict, type FlowMachineState, type FlowNodeSpec, type GateNodeConfig, type GraphValidationIssue,
+  type MergeConflict, type ResolutionPublication, type FlowMachineState, type FlowNodeSpec, type GateNodeConfig, type GraphValidationIssue,
 } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveEffectiveWritableScope } from "../core/scope.ts";
@@ -27,7 +27,7 @@ export {
   verifyDeliveredArtifactsMatchDisk,
 } from "./settle-handoff.ts";
 
-type CandidateInput = { resolution?: MergeConflict; worktreePath: string; flowId: string; nodeId: string; summary: string; baseRef?: string };
+type CandidateInput = { worktreePath: string; flowId: string; nodeId: string; summary: string; baseRef?: string };
 type MergeInput = { retainConflict?: boolean; cwd: string; flowId: string; nodeId: string; sourceRefs: Record<string, string>; baseCommitSha?: string };
 export type PreparedMerge =
   | { ok: true; baseRef: string; candidateCommitSha: string; commitRef: string; summary: string }
@@ -38,6 +38,9 @@ export interface WorktreeManagerLike {
   hasGitHead?(cwd: string): boolean;
   prepareFlowSandbox?(input: { cwd: string; flowId: string }): Promise<{ sandboxCwd: string; baseRef: string }>;
   listSandboxChanges?(input: { cwd: string; sandboxCwd: string; baseRef: string }): string[];
+  missingRecoveryInputs?(state: FlowMachineState): string[];
+  stageResolution?(conflict: MergeConflict, handoff: HandoffEnvelope, reviewedTree?: string): string;
+  publishResolution?(flowId: string, nodeId: string, conflict: MergeConflict, receipt: ResolutionPublication): { candidateCommitSha: string; commitRef: string };
   verifyConflictCheckout?(cwd: string, flowId: string, conflict: MergeConflict): void;
   prepareCandidateCommit(input: CandidateInput): Promise<{ candidateCommitSha: string; commitRef: string }>;
   snapshotParkedParent?(input: { cwd: string; flowId: string; worktreePath: string }): Promise<string>;

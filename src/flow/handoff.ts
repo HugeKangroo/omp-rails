@@ -13,7 +13,7 @@ import type {
   ExternalSourceRecord, HandoffEnvelope, HandoffVerdict, Mandate, ObservedToolCall, ReworkCategory, RoleSpec,
   UsageSummary, VerificationCheckItem, VerificationEvidenceRecord, VerificationScope, VerifiedFact,
 } from "../core/types.ts";
-import { assertResolutionCoverage } from "./merge-handoff.ts";
+import { assertResolutionCoverage, assertResolutionReads } from "./merge-handoff.ts";
 import { runHandoffCheckAssertions } from "./check-assertions.ts";
 import {
   countFileLines, extractEvidenceLineRange, findUnresolvedTaskToolGaps, isRecognizedTestCommand, MAX_LINE_CHECK_BYTES,
@@ -189,7 +189,9 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   const writtenDigestPaths = new Set(observedCalls.flatMap((c) => Object.keys(c.writtenDigests ?? {})).map((p) => normalizeRelPath(p)));
   const readOnlyCallPaths = new Set(observedCalls.filter((c) => c.toolName === "read" || c.toolName === "grep" || c.toolName === "glob").flatMap((c) => c.touchedPaths ?? []).map((p) => normalizeRelPath(p)));
   const readDigestByPath = new Map<string, string>();
-  for (const c of observedCalls) if (!c.isError && c.readDigests) for (const [p, dig] of Object.entries(c.readDigests)) readDigestByPath.set(normalizeRelPath(p), dig);
+  for (const c of observedCalls) if (!c.isError && c.readDigests) {
+    for (const [p, dig] of Object.entries(c.readDigests)) readDigestByPath.set(normalizeRelPath(p), typeof dig === "string" ? dig : dig.snapshot);
+  }
   // A human can delete a conflict before this turn's baseline. Only host-provided
   // conflict paths may attest such a deletion. Never infer it from a snapshot gap.
   const conflicts = new Set(input.resolutionConflicts);
@@ -274,6 +276,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   const deletedFiles = [...deletedSet].sort();
   if (input.resolutionConflicts && input.verdict === "ready" && !input.isConsultation) {
     assertResolutionCoverage(input.resolutionConflicts, { artifacts, deletedFiles }, explicitRelPaths);
+    assertResolutionReads(input.resolutionConflicts, artifacts, observedCalls, input.stageId);
   }
 
   const allowedCallAndHash = new Set<string>(), allowedFilePaths = new Set<string>();

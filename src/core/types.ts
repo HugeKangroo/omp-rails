@@ -151,13 +151,16 @@ export interface HandoffEnvelope {
 export const isGateEnvelope = (env: Pick<HandoffEnvelope, "id" | "isGateHandoff">): boolean =>
   Boolean(env.isGateHandoff) || env.id.startsWith("ho-gate-");
 
+// Plain digests identify observed content. A one-sided filesystem sample
+// supports drift detection only, never proof that the reader saw that version.
+export type ReadDigest = string | { snapshot: string };
 export interface ObservedToolCall {
   metrics?: Record<string, number>;
   toolCallId: string; toolName: string; isError: boolean; touchedPaths: string[]; timestamp: string;
   executionOutcome?: "ok" | "error" | "not_executed" | "unknown";
   summary?: string; command?: string; exitCode?: number | null; outputSnippet?: string;
   externalSources?: ExternalSourceRecord[]; isBackgroundLaunch?: boolean; stageId?: string; testedTreeFingerprint?: string;
-  subagentRole?: string; subagentSummary?: string; writtenDigests?: Record<string, string | null>; readDigests?: Record<string, string>;
+  subagentRole?: string; subagentSummary?: string; writtenDigests?: Record<string, string | null>; readDigests?: Record<string, ReadDigest>;
   truncated?: boolean; shownLineStart?: number; shownLineEnd?: number; totalLines?: number;
 }
 
@@ -224,6 +227,8 @@ export type FlowRoomStatus =
   | "blocked" | "violation" | "failed" | "cancelled";
 
 export interface PersistedFlowCheckpoint {
+  /** Read-only projection for summaries without machineStateJson. */
+  blockedOrigin?: string;
   flowId: string; mandateId: string; goal: string; cwd?: string; roleChain: string[]; status: string;
   currentIndex: number; repairRound: number; lastHandoffId: string | null; maxRepairRounds: number;
   snapshotJson: string; updatedAt: string; ownerPid?: number | null; ownerStartToken?: string | null;

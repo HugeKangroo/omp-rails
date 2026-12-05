@@ -304,3 +304,54 @@ test("a live job in a monorepo checkout exposes only this Flow's matching projec
     await expect(other.run()).rejects.toThrow("工作树");
   } finally { await cancelJobAsync(f.store, job.jobId); }
 }, 10_000);
+
+for (const status of ["waiting_input", "failed", "blocked"] as const) test("Ctrl+X defaults to abandon and binds confirmation to the persisted version even within one millisecond · " + status, async () => {
+  const { registerEnhanceCommands } = await import("../../src/omp/commands.ts");
+  const { EnhanceStore } = await import("../../src/core/store.ts");
+  const f = fixture(status);
+  type Panel = { render(w: number): string[]; handleInput(s: string): void; dispose(): void };
+  let panel!: Panel, command!: { handler: (args: string, ctx: unknown) => Promise<void> };
+  registerEnhanceCommands({
+    cwd: f.cwd, registerCommand(name: string, spec: typeof command) { if (name === "flow") command = spec; },
+  }, f.hub, { globalRolesDir: f.ws.globalRolesDir });
+  await command.handler("", {
+    cwd: f.cwd, hasUI: true, isProjectTrusted: () => true, sessionManager: { getSessionId: () => "my-window" },
+    ui: { custom(factory: (...args: unknown[]) => Panel) { panel = factory({ requestRender() {} }, {}, undefined, () => {}); } },
+  });
+  const other = new EnhanceStore(path.join(f.cwd, ".omp-enhance/state.sqlite"));
+  try {
+    const ask = () => {
+      panel.render(100);
+      panel.handleInput("\x18");
+      expect(panel.render(100).join("\n")).toContain("确认安全中止");
+      expect(panel.render(100).join("\n")).toContain("未交付修改可能丢失");
+    };
+    panel.render(100);
+    panel.handleInput("\r");
+    ask();
+    panel.handleInput("\r");
+    const before = other.getFlowCheckpoint(flowId)!;
+    expect(before.status).toBe(status);
+    ask();
+    other.saveFlowCheckpoint({ ...before, goal: "new question", updatedAt: before.updatedAt });
+    expect(other.getFlowCheckpoint(flowId)!.stateVersion!).toBeGreaterThan(before.stateVersion!);
+    panel.handleInput("y");
+    expect(other.getFlowCheckpoint(flowId)!.status).toBe(status);
+    ask();
+    panel.handleInput("y");
+    expect(other.getFlowCheckpoint(flowId)!.status).toBe("cancelled");
+  } finally { other.close(); panel.dispose(); }
+});
+
+test("active cancellation rechecks ownership before aborting the local runner", async () => {
+  const f = fixture("completed");
+  const { room } = f.ws;
+  const id = room.beginFlow({ mandateId: f.mandate.id, goal: "active", roleChain: ["reviewer"] });
+  const cp = f.store.getFlowCheckpoint(id)!;
+  const cancel = f.hub.getMonitorTargets(f.ws)[0]!.cancelActive!;
+  await expect(cancel({}, id, cp.stateVersion! - 1)).rejects.toThrow("版本");
+  expect(room.getAbortSignal()?.aborted).toBe(false);
+  f.store.releaseProjectFlowLease(id, cp.leaseToken!);
+  await expect(cancel({}, id, cp.stateVersion!)).rejects.toThrow("执行权");
+  expect(room.getAbortSignal()?.aborted).toBe(false);
+});

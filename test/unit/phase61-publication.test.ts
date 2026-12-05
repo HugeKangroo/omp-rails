@@ -77,6 +77,7 @@ test("the publication lease excludes all competing runners and revisions without
       for (const mode of ["read", "write_worktree", "write_main"] as const) expect(() => peer.acquireScopedFlowLease("next", mode)).toThrow();
       expect(() => peer.reviseMandate({ mandateId: f.cp.mandateId!, goal: "changed" })).toThrow();
       peer.recordPendingFlowInput({ flowId: f.flowId, inputId: "late", text: "pause", sessionId: "other" });
+      expect(peer.releaseProjectFlowLease()).toBe(false);
       verify();
     });
     expect(() => old.run()).toThrow("待裁定");

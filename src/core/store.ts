@@ -1,4 +1,6 @@
+import { blockedOriginSql } from "./flow-recovery.ts";
 import { withPublicationLease } from "./store-publication.ts";
+import { cancelWithCleanup } from "./store-cancel.ts";
 import { searchFlowRows } from "./store-flow-search.ts";
 import { saveHandoffRow } from "./store-handoff.ts";
 import { Database } from "bun:sqlite";
@@ -417,11 +419,12 @@ export class EnhanceStore {
 
   cancelFlowCheckpoint(
     flowId: string, expectedLeaseToken?: string | null, guard?: { expectedStatus?: string; expectedUpdatedAt?: string | null; expectedStateVersion?: number },
+    cleanup?: (checkpoint: PersistedFlowCheckpoint) => void,
   ): { cancelled: boolean; checkpoint: PersistedFlowCheckpoint | null; reason?: string } {
     const ro = this.readConn();
     if (!ro || !hasTable(ro, "flow_runs")) return { cancelled: false, checkpoint: null, reason: `Unknown flowId "${flowId}".` };
     const db = this.writeConn(false)!;
-    return db.transaction(() => runCancelCheckpointTx(db, flowId, nowIso(), expectedLeaseToken, guard)).immediate();
+    return cancelWithCleanup(db, flowId, () => runCancelCheckpointTx(db, flowId, nowIso(), expectedLeaseToken, guard), cleanup);
   }
 
   releaseFlowOwnership(flowId?: string | null, ownerPid?: number, expectedLeaseToken?: string | null, opts?: { nonBlocking?: boolean }): void {
@@ -564,6 +567,7 @@ export class EnhanceStore {
       "flow_id, mandate_id, goal, cwd, role_chain, status, current_index, repair_round, last_handoff_id,",
       "max_repair_rounds, snapshot_json, updated_at, owner_pid, owner_start_token, lease_token, state_version,",
       "next_stage_seq, last_rejection_sig, user_steers, NULL AS graph_spec_json, NULL AS machine_state_json,",
+      blockedOriginSql + " AS blocked_origin,",
       "lease_mode, has_pending_verification, verified_source_flow_id, origin_session_id, reviser_session_ids,",
       "waiting_question_key, waiting_user_msg_count, waiting_last_user_turn_key, waiting_consumed_turn_key, cancelled_from_status",
     ].join(" ");

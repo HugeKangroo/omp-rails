@@ -4,7 +4,7 @@ import { WorkspaceSnapshotCursor } from "./snapshot-cursor.ts";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import type { ConsultationRecord, HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
-import { extractExternalSourcesFromTool, extractSubagentReceiptMeta } from "./external-sources.ts";
+import { extractExternalSourcesFromTool, extractSubagentReceiptMeta, extractTruncationMeta } from "./external-sources.ts";
 import {
   captureReadToolDigests, computeSnapshotFingerprint, isExplicitBashWriteTarget,
   matchesGlobList, resolveSafeTargetRealpath,
@@ -393,6 +393,7 @@ function extractToolOutcomeMeta(
   const subMeta = okOutcome ? extractSubagentReceiptMeta(toolName, args, rawText, details) : {};
   return {
     executionOutcome,
+    ...(toolName === "read" ? extractTruncationMeta(rawText, details, rec) : {}),
     ...(rawCmd !== undefined ? { command: rawCmd } : {}), ...(exitCode !== undefined ? { exitCode } : {}),
     ...(Object.keys(metrics).length ? { metrics } : {}),
     ...(outputSnippet !== undefined ? { outputSnippet } : {}), ...(isBackgroundLaunch ? { isBackgroundLaunch: true } : {}),

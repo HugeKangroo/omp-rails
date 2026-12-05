@@ -2,6 +2,7 @@ import type { StageUsage } from "./usage-ledger.ts";
 import { findProtectedViolations, restoreProtectedFiles, snapshotConfigIntegrity, snapshotProtectedFiles, snapshotWorkspace, type SnapshotEntry } from "../core/fs.ts";
 import { isRoleReadOnly, roleAllowsBash } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
+import { assertResolutionReads } from "./merge-handoff.ts";
 import type { EpistemicItem, FlowRunResult, FlowUserSteer, HandoffEnvelope, Mandate, ObservedToolCall, RoleSpec, SupervisorDecision, SupervisorPulse, UsageSummary } from "../core/types.ts";
 import { renderConditioningBlock } from "../roles/conditioning.ts";
 import { evaluateMandateCompletionGuard } from "./board.ts";
@@ -284,6 +285,15 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     const reason = `[stage:${input.role.id}] Role ended without calling enhance_handoff.`;
     input.observer?.onStageEnd?.(stageId, { status: "missing_handoff", outcome, reason });
     return { ok: false, status: "missing_handoff", reason, noProgress, ...charge };
+  }
+  if (input.resolutionConflicts && outcome.envelope.verdict === "ready") {
+    try {
+      assertResolutionReads(input.resolutionConflicts, outcome.envelope.artifacts, outcome.observedCalls, stageId);
+    } catch (err) {
+      const reason = String(err);
+      input.observer?.onStageEnd?.(stageId, { status: "violation", outcome, reason });
+      return { ok: false, status: "violation", violations: [reason], reason, ...charge };
+    }
   }
   input.observer?.onStageEnd?.(stageId, { status: outcome.envelope.verdict, outcome });
   return { ok: true, envelope: outcome.envelope, ...(outcome.sessionWarm ? { sessionWarm: true } : {}), ...(outcome.modelLabel ? { modelLabel: outcome.modelLabel } : {}), ...(outcome.localChecklist ? { localChecklist: outcome.localChecklist } : {}) };

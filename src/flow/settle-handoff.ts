@@ -416,7 +416,15 @@ export async function settleReadyRoleHandoff(input: {
     const candidate = {
       worktreePath: input.worktreePath, flowId: input.flowId, nodeId: input.nodeSpec.id, summary: env.summary,
     };
-    const prepared = await input.worktreeManager.prepareCandidateCommit({ ...candidate, resolution });
+    if (resolution) {
+      const manager = input.worktreeManager;
+      if (!manager.verifyConflictCheckout || !manager.stageResolution) throw new Error("Missing merge review support");
+      manager.verifyConflictCheckout(input.projectCwd, input.flowId, resolution);
+      const tree = manager.stageResolution(resolution, env);
+      input.pushEvent({ type: "RESOLUTION_REVIEWED", nodeId: candidate.nodeId, stageId: input.stageId, tree, handoff: env, extraHandoff, ...addUsage });
+      return;
+    }
+    const prepared = await input.worktreeManager.prepareCandidateCommit(candidate);
     commitRef = prepared.commitRef;
     if (input.state.nodes[input.nodeSpec.id]?.effectiveWorkspace === "inherit" || input.nodeSpec.workPackageId) {
       commitSha = prepared.candidateCommitSha;

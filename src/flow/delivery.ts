@@ -1,3 +1,4 @@
+import { retainsRecoveryInputs } from "../core/flow-recovery.ts";
 import { randomUUID } from "node:crypto";
 import type { FlowCommand, FlowEvent, FlowMachineState, PendingLanding } from "../core/graph-types.ts";
 import type { HandoffEnvelope, Mandate } from "../core/types.ts";
@@ -121,7 +122,7 @@ export async function finishFlowDelivery(
   const { cwd, flowId, store, worktreeManager: manager } = input;
   let state = initial;
   if (state.status !== "completed") {
-    if (sandbox && !state.pendingLanding && state.status !== "waiting_input" && state.status !== "interrupted" && state.status !== "blocked") {
+    if (sandbox && !state.pendingLanding && !retainsRecoveryInputs(state.status)) {
       await manager?.cleanupFlowWorktrees(cwd, flowId);
     }
     return state;

@@ -1,3 +1,4 @@
+import { blockedOrigin } from "../core/flow-recovery.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import {
   captureProcessStartToken, DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, isProcessAliveWithToken, isSqliteBusyError,
@@ -51,7 +52,10 @@ export class FlowRoomManager {
     this.lastHandoffId = state.lastHandoffId; this.lastRejectionSig = state.lastRejectionSig;
     this.nextStageSeq = Math.max(this.nextStageSeq, state.nextStageSeq);
     if (state.roleSnapshots) this.roleSnapshots = { ...state.roleSnapshots };
-    try { this.persist({ throwOnError: opts?.strictPersist }); }
+    try {
+      const saved = this.persist({ throwOnError: opts?.strictPersist });
+      if (opts?.strictPersist && !saved) throw new Error("Required Flow checkpoint was not persisted.");
+    }
     catch (err) {
       [this.graphSnapshot, this.graphSpecJson, this.machineStateJson, this.currentIndex, this.repairRound, this.lastHandoffId, this.lastRejectionSig, this.nextStageSeq, this.roleSnapshots] = prev;
       throw err;
@@ -215,7 +219,9 @@ export class FlowRoomManager {
       const persisted = this.getPersistedSnapshotById(this.flowId);
       if (persisted) return persisted;
     }
-    return cloneFlowRoomSnapshot(this.buildRawSnapshot());
+    return cloneFlowRoomSnapshot({
+      ...this.buildRawSnapshot(), checkpointVersion: this.stateVersion, blockedOrigin: blockedOrigin(this.status, this.machineStateJson),
+    });
   }
   private mapPersistedCheckpoint(raw: PersistedFlowCheckpoint): FlowRoomSnapshot {
     const isLiveSelf = this.hasActiveLeaseOwnership() && this.flowId === raw.flowId;

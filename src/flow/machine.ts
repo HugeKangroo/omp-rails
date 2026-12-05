@@ -1,3 +1,5 @@
+import { isFlowResumable } from "../core/flow-recovery.ts";
+import { requireRecovery } from "./recovery.ts";
 import { awaitResolution, resolutionFailure, spawnResolver } from "./merge-resolution.ts";
 import { beginApprovedSegment, budgetDecision, migrateBudgetPause } from "./budget-pause.ts";
 import { recordEventUsage } from "./usage-ledger.ts";
@@ -26,13 +28,10 @@ const SETTLED_FLOW_STATUSES = new Set([
   "violation", "aborted_by_supervisor", "failed", "cancelled",
 ]);
 
-const RESUMABLE_FLOW_STATUSES = new Set([
-  "waiting_input", "interrupted", "failed", "cancelled", "blocked",
-]);
+export { isFlowResumable };
 
 /** True when the current execution loop has reached a settled outcome (note: failed/cancelled remain explicitly resumable via FLOW_RESUME). */
 export const isFlowTerminal = (status: FlowMachineState["status"]): boolean => SETTLED_FLOW_STATUSES.has(status);
-export const isFlowResumable = (status: string): boolean => RESUMABLE_FLOW_STATUSES.has(status);
 
 export const retryableNode = (status: string) => ["ready", "running", "failed", "cancelled", "blocked"].includes(status);
 
@@ -112,6 +111,10 @@ export function transitionFlow(
       evaluateFlowSettlement(next, commands, nowIso);
       return finish();
     }
+    case "RECOVERY_INPUTS_LOST":
+      if (!isFlowResumable(next.status) || !event.nodeIds.length) return unchanged();
+      requireRecovery(next, event.nodeIds, commands, nowIso);
+      return finish();
     case "FLOW_RESUME": {
       if (!isFlowResumable(next.status)) {
         return { state: next, commands };
@@ -328,9 +331,23 @@ export function transitionFlow(
       }
       return finish();
     }
+    case "RESOLUTION_REVIEWED":
+    case "RESOLUTION_INVALIDATED": {
+      const rt = next.nodes[event.nodeId];
+      if (!rt?.resolution || isStaleNodeEvent(next, event.nodeId, event.stageId)) return unchanged();
+      if (event.type === "RESOLUTION_INVALIDATED") {
+        rt.resolution = { ...rt.resolution, publication: undefined };
+        awaitResolution(next, commands, event.nodeId, event.reason);
+      } else {
+        rt.resolution = { ...rt.resolution, publication: { tree: event.tree, createdAt: nowIso, handoff: event.handoff } };
+        commands.push({ type: "PUBLISH_RESOLUTION", nodeId: event.nodeId, stageId: event.stageId });
+      }
+      return finish();
+    }
     case "NODE_SUCCEEDED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return unchanged();
       const rt = next.nodes[event.nodeId]!;
+      if (rt.resolution) rt.resolution = { ...rt.resolution, publication: undefined };
       rt.status = "succeeded"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.lastError = null; rt.lastRepairFeedback = null; rt.questionsForUser = []; rt.escalatedModel = null;
       rt.critiquedHandoffId = null; rt.critiquedWorkspaceFingerprint = null; rt.handoffWorkspaceFingerprint = null;

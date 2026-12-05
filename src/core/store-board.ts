@@ -1,3 +1,4 @@
+import { needsRecoverySql } from "./flow-recovery.ts";
 import { assertPublicationIdle } from "./store-publication.ts";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -6,7 +7,7 @@ import type { FlowBoardEntry, FlowBoardKind, FlowLeaseMode } from "./graph-types
 import type { Mandate, PersistedFlowCheckpoint } from "./types.ts";
 import { computeSettlementKey, enqueueSettlementOutboxTx, OUTBOX_SETTLEABLE_STATUSES } from "./store-outbox.ts";
 import {
-  buildLiveTtlTakeoverReason, computeLeaseExpiresIso, DEFAULT_LEASE_TTL_MS, hasTable, inferStoreCwd, isLeaseHolderAlive,
+  assertNoCleanup, buildLiveTtlTakeoverReason, computeLeaseExpiresIso, DEFAULT_LEASE_TTL_MS, hasTable, inferStoreCwd, isLeaseHolderAlive,
   isLiveOwnerTtlTakeover, isProcessAliveWithToken, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery,
   type MandateRow, MAX_ARCHIVED_FLOW_RUNS, mergeSteerLists, mergeSteersIntoSnapshotJson, mutateMachineStateForInterrupt,
   mutateSnapshotForInterrupt, ProjectBusyError, type ProjectFlowLease, safeParseObject, type SaveFlowCheckpointOptions,
@@ -75,6 +76,7 @@ export function runAcquireScopedLeaseTx(
   db: Database, dbPath: string, targetFlowId: string, mode: FlowLeaseMode, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS,
 ): { leaseToken: string; stateVersion: number; leaseKey: string } {
   assertPublicationIdle(db);
+  assertNoCleanup(db, targetFlowId);
   const leaseKey = leaseKeyForMode(targetFlowId, mode);
   const existing = db.query("SELECT * FROM project_leases WHERE lease_key = ?").get(leaseKey) as LeaseRow | null;
   const sameOwner = Boolean(existing && existing.flow_id === targetFlowId && (reqLeaseToken ? existing.lease_token === reqLeaseToken : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))));
@@ -118,7 +120,10 @@ export function findFlowLeaseRow(db: Database, flowId: string): LeaseRow | null 
 export function releaseScopedLeaseQuery(db: Database, flowId?: string, expectedLeaseToken?: string | null): boolean {
   if (!hasTable(db, "project_leases")) return false;
   if (expectedLeaseToken !== undefined) return db.query("DELETE FROM project_leases WHERE (? IS NULL OR flow_id = ?) AND lease_token IS ?").run(flowId ?? null, flowId ?? null, expectedLeaseToken).changes > 0;
-  return flowId ? db.query("DELETE FROM project_leases WHERE flow_id = ?").run(flowId).changes > 0 : db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow'").run().changes > 0;
+  const ordinary = "lease_key NOT LIKE 'cleanup:%' AND flow_id NOT LIKE 'publication/%'";
+  return flowId
+    ? db.query("DELETE FROM project_leases WHERE flow_id = ? AND " + ordinary).run(flowId).changes > 0
+    : db.query("DELETE FROM project_leases WHERE lease_key = 'active_flow' AND " + ordinary).run().changes > 0;
 }
 export const listActiveLeasesQuery = (db: Database): Array<ProjectFlowLease & { leaseKey: string }> =>
   hasTable(db, "project_leases")
@@ -136,7 +141,7 @@ export function runReclaimDeadCheckpointTx(db: Database, flowId: string, ts: str
   if (pid != null && isProcessAliveWithToken(pid, tok)) return toFlowCheckpoint(row, listFlowSteersQuery(db, flowId));
   db.query("UPDATE flow_runs SET status = 'interrupted', owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, state_version = COALESCE(state_version, 0) + 1, snapshot_json = ?, machine_state_json = ?, updated_at = ? WHERE flow_id = ?")
     .run(mutateSnapshotForInterrupt(String(row.snapshot_json ?? "{}"), ts), mutateMachineStateForInterrupt(row.machine_state_json != null ? String(row.machine_state_json) : null, ts), ts, flowId);
-  if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE flow_id = ?").run(flowId);
+  if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE flow_id = ? AND lease_key NOT LIKE 'cleanup:%'").run(flowId);
   return toFlowCheckpoint(db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown>, listFlowSteersQuery(db, flowId));
 }
 
@@ -147,11 +152,11 @@ export function runReleaseFlowOwnershipTx(db: Database, flowId?: string | null, 
       if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE flow_id = ? AND lease_token IS ?").run(flowId, expectedLeaseToken);
     } else {
       db.query("UPDATE flow_runs SET owner_pid = NULL, owner_start_token = NULL, lease_token = NULL WHERE flow_id = ? AND status = 'running'").run(flowId);
-      if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE flow_id = ?").run(flowId);
+      if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE flow_id = ? AND lease_key NOT LIKE 'cleanup:%'").run(flowId);
     }
   } else if (ownerPid !== undefined) {
     db.query("UPDATE flow_runs SET owner_pid = NULL, owner_start_token = NULL, lease_token = NULL WHERE owner_pid = ? AND status = 'running'").run(ownerPid);
-    if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE owner_pid = ?").run(ownerPid);
+    if (hasTable(db, "project_leases")) db.query("DELETE FROM project_leases WHERE owner_pid = ? AND lease_key NOT LIKE 'cleanup:%'").run(ownerPid);
   }
 }
 
@@ -199,7 +204,9 @@ export function listOpenActionableCheckpointsQuery(db: Database): PersistedFlowC
 }
 export function runEvictArchivedFlowsTx(db: Database, keepFlowId: string, maxArchived: number): void {
   const obGuard = hasTable(db, "flow_settlement_outbox") ? " AND NOT EXISTS (SELECT 1 FROM flow_settlement_outbox o WHERE o.flow_id = flow_runs.flow_id AND o.status != 'delivered')" : "";
-  db.query(`DELETE FROM flow_runs WHERE flow_id != ? AND status NOT IN ('running', 'waiting_input', 'interrupted') AND COALESCE(has_pending_verification, 0) = 0 AND (settled_event_key IS NULL OR delivered_event_key = settled_event_key)${obGuard} AND flow_id NOT IN (SELECT flow_id FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?)`).run(keepFlowId, maxArchived);
+  db.query(`DELETE FROM flow_runs WHERE flow_id != ? AND status != 'running' AND NOT ${needsRecoverySql}
+    AND COALESCE(has_pending_verification, 0) = 0 AND (settled_event_key IS NULL OR delivered_event_key = settled_event_key)${obGuard}
+    AND flow_id NOT IN (SELECT flow_id FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?)`).run(keepFlowId, maxArchived);
 }
 export function runCompleteMandateTx(db: Database, id: string, ts: string, expectedRev?: number): Mandate | null {
   const existing = db.query("SELECT * FROM mandates WHERE id = ?").get(id) as MandateRow | null;
@@ -209,6 +216,7 @@ export function runCompleteMandateTx(db: Database, id: string, ts: string, expec
 }
 
 export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoint, options?: SaveFlowCheckpointOptions): PersistedFlowCheckpoint | null {
+  assertNoCleanup(db, cp.flowId);
   const strict = options?.expectedLeaseToken !== undefined || options?.expectedStateVersion !== undefined;
   const hasExplicitToken = options?.expectedLeaseToken !== undefined || cp.leaseToken !== undefined;
   const callerToken = options?.expectedLeaseToken !== undefined ? options.expectedLeaseToken : (cp.leaseToken ?? null);

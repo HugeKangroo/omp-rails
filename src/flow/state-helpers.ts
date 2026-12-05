@@ -7,7 +7,8 @@ import type {
   HandoffEnvelope, Mandate, ObservedToolCall, RoleSpec, RoomEntry, SupervisorDecision, UsageSummary, VerificationCheckItem,
 } from "../core/types.ts";
 import { extractAcceptanceFileRefs } from "./handoff-coverage.ts";
-import { buildFlowGraphSnapshot, isFlowResumable } from "./machine.ts";
+import { blockedOrigin, canDiscard } from "../core/flow-recovery.ts";
+import { buildFlowGraphSnapshot } from "./machine.ts";
 import { aggregatePendingVerification, filterActiveRevisionEnvelopes } from "./verification-ledger.ts";
 
 export interface ActiveStageControls {
@@ -38,7 +39,10 @@ export interface FlowObserver {
   onStageEnd?: (stageId: string, info: { status: "ready" | "needs_input" | "rejected" | "blocked" | "violation" | "host_error" | "missing_handoff" | "aborted"; outcome: StageTurnSummaryLike | null; reason?: string; hostError?: string | null }) => void;
 }
 export interface FlowRoomSnapshot {
+  // The render revision can advance without a checkpoint write. Mutations bind the persisted revision.
   viewRevision?: number;
+  checkpointVersion?: number;
+  blockedOrigin?: string;
   flowId: string | null; mandateId?: string; goal: string; cwd?: string; roleChain: string[]; status: FlowRoomStatus; reason?: string;
   currentIndex?: number; repairRound?: number; startedAt: string | null; endedAt: string | null; activeStageId: string | null;
   entries: RoomEntry[]; stages: FlowStageTrace[]; userSteers?: FlowUserSteer[]; graphSnapshot?: FlowGraphSnapshot | null;
@@ -62,7 +66,7 @@ export function snapshotPendingItems(
 export function flowSnapshotSignature(s: FlowRoomSnapshot): string {
   const last = s.entries.at(-1);
   return JSON.stringify([
-    s.flowId, s.status, s.updatedAt, s.viewRevision, s.goal, s.reason, s.roleChain, s.remoteOwnerPid, s.activeStageId,
+    s.flowId, s.status, s.updatedAt, s.viewRevision, s.blockedOrigin, s.checkpointVersion, s.goal, s.reason, s.roleChain, s.remoteOwnerPid, s.activeStageId,
     s.entries.length, last?.id, last?.text.length, last?.text, s.inheritedVerificationChecks, s.reusedHandoffIds,
     s.stages.map(st => [
       st.stageId, st.nodeId, st.roleId, st.roleName, st.status, st.modelLabel, st.activeTool,
@@ -132,11 +136,7 @@ export function parseDirectedSteer(rawMessage: string): { text: string; targetRo
 }
 
 export function resumableStatus(status: string, machineJson?: string | null): boolean {
-  // The room also displays exhausted repair budgets and stagnation as blocked.
-  // Never reinterpret those terminal outcomes as retryable node failures.
-  if (status !== "blocked") return isFlowResumable(status);
-  try { return JSON.parse(machineJson ?? "null")?.status === "blocked"; }
-  catch { return false; }
+  return status === "cancelled" || canDiscard(status, blockedOrigin(status, machineJson));
 }
 
 export function isCheckpointResumable(cp: PersistedFlowCheckpoint | null | undefined): boolean {
@@ -182,7 +182,8 @@ export function snapshotFromCheckpoint(cp: PersistedFlowCheckpoint, fallbackCwd?
       return rIds.length > 0 ? { reusedHandoffIds: rIds } : (Array.isArray(snap.reusedHandoffIds) && snap.reusedHandoffIds.length > 0 ? { reusedHandoffIds: [...snap.reusedHandoffIds] } : {});
     })(),
     ...(cp.status === "running" && cp.ownerPid && cp.ownerPid !== process.pid ? { remoteOwnerPid: cp.ownerPid } : {}),
-    viewRevision: cp.stateVersion, ...(cp.updatedAt ? { updatedAt: cp.updatedAt } : {}),
+    blockedOrigin: cp.machineStateJson ? blockedOrigin(cp.status, cp.machineStateJson) : cp.blockedOrigin,
+    viewRevision: cp.stateVersion, checkpointVersion: cp.stateVersion, ...(cp.updatedAt ? { updatedAt: cp.updatedAt } : {}),
   };
 }
 

@@ -36,7 +36,7 @@ export function spawnResolver(
     id, kind: "role", role, title: `Resolve conflicts for ${merge.id}`, dependsOn: [...merge.dependsOn],
     sessionMode: "fresh", workspace: "inherit", writableScope: [...checkout.conflicts],
     brief: `Resolve only these Git conflicts in this checkout: ${JSON.stringify(checkout.conflicts)}. `
-      + "Remove markers and verify every resolution, including manual edits. List each conflict in enhance_handoff.artifactPaths or deletedFiles. Leave the merge commit to the host.",
+      + "Remove markers. Read every manually edited conflict in full this turn. List conflicts in enhance_handoff.artifactPaths or deletedFiles. Leave the merge commit to the host.",
   };
   if (!resolveNodeEffectiveRole(effective, spec).ok) return false;
   if (merge.workPackageId) {
@@ -81,7 +81,7 @@ export function awaitResolution(state: FlowMachineState, commands: FlowCommand[]
   const checkout = rt.resolution;
   const detail = checkout ? `${reason} (${checkout.conflicts.join(", ")} in ${checkout.worktreePath})` : reason;
   rt.status = "waiting_input"; rt.activeStageId = null; rt.lastError = detail; rt.escalationTarget = "user";
-  const prompt = checkout ? "请说明解决策略，或在上述工作树中处理冲突后回复，由专员复核。"
+  const prompt = checkout?.publication ? "已保留复核过的树。请处理发布故障后回复，重试时会核对候选，无需重复复核。" : checkout ? "请说明解决策略，或在上述工作树中处理冲突后回复，由专员复核。"
     : "请修订上游改动以消除冲突，或另行处理保留的候选。原输入不变时会保留现场，不会自动发布人工修改。";
   rt.questionsForUser = [`${detail}。${prompt}`];
   suspendRunningNodes(state, commands, "Paused while flow resolves merge conflict.");

@@ -1,3 +1,4 @@
+import { canDiscard } from "../core/flow-recovery.ts";
 import { FlowActionDrawer, type FlowDrawerModel } from "./flow-action-drawer.ts";
 import { resolveActions } from "./overlay-actions.ts";
 import { cancelHint, flowFooter } from "./overlay-hints.ts";
@@ -19,6 +20,8 @@ import {
 } from "./flow-graph-view.ts";
 import { deleteLastGrapheme } from "./keymap.ts";
 import { computeScrollWindow, padLeftCell, padRightCell, truncateDisplay, wrapPlainText } from "./kit.ts";
+
+const cancellable = (snap: FlowRoomSnapshot) => snap.status === "running" || canDiscard(snap.status, snap.blockedOrigin);
 
 export {
   createFlowRoomUiAdapter, FlowRoomManager, flowStatusIcon, padLeftCell, padRightCell, parseFlowOverlayInput,
@@ -48,7 +51,9 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       key: string; parentTaskKey: string; cwd: string; flowId: string | null;
       nodeId: string | null; stageId: string | null; entry: FlowTaskEntry;
     } | null = null;
-    let pendingCancel: { key: string; cwd: string; flowId: string; goal: string; status: string; updatedAt: string | null; remoteOwnerPid: number | null } | null = null;
+    let pendingCancel: {
+      cwd: string; flowId: string; goal: string; status: string; updatedAt: string | null; remoteOwnerPid: number | null; version?: number; activeRun?: AbortSignal;
+    } | null = null;
 
     let cachedTargets: readonly FlowMonitorTarget[] = [];
     let cachedBuckets: CachedTargetSnapshots[] = [];
@@ -208,7 +213,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       if (mode === "list") return resolveActions(mode, kb);
       const snap = resolveSelection().selected?.snap, disabled: string[] = [];
       if (!drawer || !snap?.flowId) disabled.push("drawer");
-      if (!snap?.flowId || snap.remoteOwnerPid || !["running", "waiting_input", "interrupted"].includes(snap.status)) disabled.push("cancel_flow");
+      if (!snap?.flowId || snap.remoteOwnerPid || !cancellable(snap)) disabled.push("cancel_flow");
       return resolveActions(mode, kb, disabled);
     };
     const actionsNow = () => {
@@ -254,20 +259,25 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             if (liveSnap.remoteOwnerPid || bound.remoteOwnerPid) {
               statusNote = `⚠ 由另一窗口 (pid=${liveSnap.remoteOwnerPid ?? bound.remoteOwnerPid}) 持有，无法从本窗口直接取消`; return rr();
             }
-            if (liveSnap.status !== bound.status || (liveSnap.updatedAt ?? null) !== bound.updatedAt || !["running", "waiting_input", "interrupted"].includes(liveSnap.status)) {
+            if (bound.version === undefined || liveSnap.checkpointVersion !== bound.version || liveSnap.status !== bound.status
+                || (liveSnap.updatedAt ?? null) !== bound.updatedAt || !cancellable(liveSnap)) {
               statusNote = `⚠ 任务状态已变化（当前: ${liveSnap.status}），已取消中止操作`; return rr();
             }
-            if (tgt.room.hasActiveLeaseOwnership() && tgt.room.getSnapshot().flowId === bound.flowId) {
+            const active = tgt.room.hasActiveLeaseOwnership() && tgt.room.getSnapshot().flowId === bound.flowId;
+            if (active !== Boolean(bound.activeRun) || (active && tgt.room.getAbortSignal() !== bound.activeRun)) {
+              statusNote = "⚠ 执行窗口已变化，请重新确认。"; return rr();
+            }
+            if (active) {
               const cancel = tgt.cancelActive;
               if (!cancel) { statusNote = "当前视图没有中止权限。"; return rr(); }
-              void cancel(deps.ctx).then(
+              void cancel(deps.ctx, bound.flowId, bound.version).then(
                 (ok) => { cacheDirty = true; statusNote = ok ? "⏹ 已发送安全中止指令" : "当前任务未在运行"; rr(); },
                 (e) => { cacheDirty = true; statusNote = `✕ ${e instanceof Error ? e.message : String(e)}`; rr(); },
               );
             } else if (tgt.cancelFlowById) {
-              const res = tgt.cancelFlowById(bound.flowId, { expectedStatus: bound.status, expectedUpdatedAt: bound.updatedAt });
+              const res = tgt.cancelFlowById(bound.flowId, { expectedStatus: bound.status, expectedUpdatedAt: bound.updatedAt, expectedStateVersion: bound.version });
               cacheDirty = true;
-              statusNote = res.cancelled ? "⏹ 已取消该任务" : (res.reason ?? "无法取消该任务");
+              statusNote = res.cancelled ? (res.reason ?? "⏹ 已取消该任务") : (res.reason ?? "无法取消该任务");
             } else statusNote = "当前任务无法取消";
             rr();
           }
@@ -368,11 +378,13 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         }
         if (key === "cancel_flow" && snap && selected) {
           if (snap.remoteOwnerPid) statusNote = `⚠ 由另一窗口 (pid=${snap.remoteOwnerPid}) 持有，无法从本窗口直接取消`;
-          else if (!snap.flowId || !["running", "waiting_input", "interrupted"].includes(snap.status)) {
+          else if (!snap.flowId || !cancellable(snap)) {
             statusNote = `任务已处于 ${snap.status}，无需中止`;
           } else {
+            const room = cachedTargets.find(t => t.cwd === selected.cwd)?.room;
             pendingCancel = {
-              key: selected.parentTaskKey ?? selected.key, cwd: selected.cwd, flowId: snap.flowId,
+              activeRun: room?.hasActiveLeaseOwnership() && room.getSnapshot().flowId === snap.flowId ? room.getAbortSignal() : undefined,
+              version: snap.checkpointVersion, cwd: selected.cwd, flowId: snap.flowId,
               goal: snap.goal, status: snap.status, updatedAt: snap.updatedAt ?? null, remoteOwnerPid: snap.remoteOwnerPid ?? null,
             };
             statusNote = "";
@@ -451,7 +463,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             fg("warning", padLeftCell("⚠ 确认安全中止以下后台任务？", inner)),
             padLeftCell(`  项目: ${shortProjectLabel(pendingCancel.cwd)} (${pendingCancel.cwd})`, inner),
             ...wrapPlainText(`  目标: ${pendingCancel.goal || "(未命名任务)"}`, inner, 3).map((l) => padLeftCell(l, inner)),
-            ...wrapPlainText("  效果: 立即停止后台专员，不会删除主工作区已有文件", inner, 2).map((l) => padLeftCell(l, inner)),
+            ...wrapPlainText("中止并清理临时工作树，未交付修改可能丢失。重跑可能产生费用。不会删除主工作区已有文件", inner, 5).map((l) => padLeftCell(l, inner)),
             " ".repeat(inner),
             fg("accent", padLeftCell("  默认放弃中止", inner)),
             ...(split ? [padLeftCell(yes, inner)] : []),

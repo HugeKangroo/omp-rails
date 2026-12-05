@@ -1,3 +1,4 @@
+import { retainsRecoveryInputs } from "../core/flow-recovery.ts";
 import { localConcurrency } from "./swarm-batch.ts";
 import { selectedSources } from "./swarm-selection.ts";
 import { invalidateNodeDeliveries, retainedGroupBase } from "./delivery-invalidation.ts";
@@ -139,7 +140,7 @@ export function emitTerminalCleanup(next: FlowMachineState, commands: FlowComman
   }
   const hadWorktree = next.nodeOrder.some((id) => next.nodes[id]!.worktreePath !== null) || Boolean(next.preparingWorktreeGroups);
   if (next.status === "completed") return; // Executor publishes completion only after final delivery.
-  if (hadWorktree && (!next.pendingLanding || next.status === "cancelled")) {
+  if (hadWorktree && !retainsRecoveryInputs(next.status) && (!next.pendingLanding || next.status === "cancelled")) {
     for (const id of next.nodeOrder) next.nodes[id]!.worktreePath = null;
     next.preparingWorktreeGroups = undefined;
     commands.push({ type: "CLEANUP_WORKTREES", flowId: next.flowId });
@@ -217,6 +218,10 @@ export function dispatchSingleNode(
 
   rt.status = "running";
   if (spec.kind === "role") {
+    if (rt.resolution?.publication) {
+      commands.push({ type: "PUBLISH_RESOLUTION", nodeId, stageId });
+      return;
+    }
     const groupWarm = Boolean(spec.sessionGroup && next.nodeOrder.some((id) => getNodeSpec(next, id)?.sessionGroup === spec.sessionGroup && next.nodes[id]!.sessionResidency === "warm"));
     const reuseSession = Boolean(next.spec.policies.enableSessionReuse && spec.sessionMode !== "fresh" && (rt.sessionResidency === "warm" || groupWarm));
     const preview = !rt.worktreePath ? findUpstreamCommitBase(next, nodeId) : null;

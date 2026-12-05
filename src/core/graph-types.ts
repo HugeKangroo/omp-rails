@@ -84,12 +84,14 @@ export interface RoleWorkflowPhaseSpec {
 }
 export interface RoleWorkflowSpec { session?: "reuse" | "fresh"; repairEntry?: string; deliveryPhase?: string; maxRepairRounds?: number; phases: RoleWorkflowPhaseSpec[] }
 
+export interface ResolutionPublication { tree: string; createdAt: string; handoff: HandoffEnvelope }
 export interface MergeConflict {
+  markerWidths?: Record<string, number>;
   worktreePath: string; conflicts: string[]; head: string; other: string; indexDigest: string;
 }
 export interface FlowNodeRuntime {
   pendingConflict?: MergeConflict;
-  resolution?: MergeConflict & { mergeId: string };
+  resolution?: MergeConflict & { mergeId: string; publication?: ResolutionPublication };
   nodeId: string; status: NodeStatus; waveIndex: number; effectiveWorkspace: WorkspaceMode;
   sessionResidency: SessionResidency; attempt: number; repairRound: number;
   activeStageId: string | null; worktreePath: string | null;
@@ -156,6 +158,7 @@ export interface FlowMachineState {
 
 export type FlowEvent =
   | { type: "FLOW_START" }
+  | { type: "RECOVERY_INPUTS_LOST"; nodeIds: string[] }
   | { type: "FLOW_RESUME"; replyText?: string; targetNodeId?: string; revision?: Extract<FlowEvent, { type: "MANDATE_REVISED" }> }
   | {
       type: "FLOW_CANCEL"; reason?: string;
@@ -179,6 +182,11 @@ export type FlowEvent =
       reuseAttestations?: MandateReuseAttestation[]; fromNodeId?: string; handoff?: HandoffEnvelope;
       extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
     }
+  | {
+      type: "RESOLUTION_REVIEWED"; nodeId: string; stageId: string; tree: string; handoff: HandoffEnvelope;
+      extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
+    }
+  | { type: "RESOLUTION_INVALIDATED"; nodeId: string; stageId: string; reason: string }
   | { type: "NODE_WORKTREE_READY"; nodeId: string; stageId?: string; worktreeGroup?: string; worktreePath: string }
   | { type: "NODE_DISPATCHED"; nodeId: string; attempt: number; stageId: string; modelLabel?: string }
   | {
@@ -222,6 +230,7 @@ export type FlowEvent =
 
 export type FlowCommand =
   | { type: "PREPARE_WORKTREE"; nodeId: string; stageId: string; worktreeGroup?: string; baseCommitSha?: string; dependsOn: string[] }
+  | { type: "PUBLISH_RESOLUTION"; nodeId: string; stageId: string }
   | {
       type: "DISPATCH_ROLE_NODE"; nodeId: string; stageId: string; attempt: number; repairRound: number;
       reuseSession: boolean; sessionGroup?: string; worktreePath?: string;

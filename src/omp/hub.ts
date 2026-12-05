@@ -1,3 +1,4 @@
+import { cleanupCancelledFlow } from "../flow/worktree.ts";
 import { createHubOutbox } from "./hub-outbox.ts";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
@@ -238,8 +239,17 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
           if (w.store.isClosed()) throw new Error("项目存储已关闭");
           return auditDecisionTrail(w.cwd, fid, w.store);
         },
-        cancelActive: ctx => w.room.cancelActiveFlow(ctx),
-        cancelFlowById: (fid, guard) => (!w.store.isClosed() ? w.store.cancelFlowCheckpoint(fid, undefined, guard) : { cancelled: false, reason: "Store closed." }),
+        cancelActive: async (ctx, id, version) => {
+          const local = w.room.getSnapshot();
+          const cp = !w.store.isClosed() && w.store.getFlowCheckpoint(id);
+          if (!cp || cp.status !== "running" || cp.stateVersion !== version || local.checkpointVersion !== version
+              || !cp.leaseToken || cp.leaseToken !== w.store.getProjectFlowLease(id)?.leaseToken
+              || local.flowId !== id || !w.room.hasActiveLeaseOwnership()) throw new Error("任务版本或执行权已变化，请重新确认。");
+          return w.room.cancelActiveFlow(ctx);
+        },
+        cancelFlowById: (fid, guard) => w.store.isClosed()
+          ? { cancelled: false, reason: "Store closed." }
+          : w.store.cancelFlowCheckpoint(fid, undefined, guard, cp => cleanupCancelledFlow(w.cwd, cp)),
       }));
     },
     getAllFlowSummaries: () => collectAllWorkspaceFlowSummaries(workspaces.values()),

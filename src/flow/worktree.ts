@@ -1,9 +1,12 @@
-import { captureConflict, verifyResolution } from "./merge-checkout.ts";
+import { MergeInputDrift, pinnedNodeCommit } from "./node-receipt.ts";
+import { missingRecoveryInputs } from "./recovery.ts";
+import { captureConflict, publishResolution, verifyResolution } from "./merge-checkout.ts";
 import { randomUUID } from "node:crypto";
 import {
   directRef, flowRefPrefix, pinPreview, previewBranches, readUndo, safeToken, sameUndo, type UndoPair,
 } from "./change-refs.ts";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import type { PersistedFlowCheckpoint } from "../core/types.ts";
+import { existsSync, mkdirSync, lstatSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { WorktreeManagerLike } from "./executor.ts";
 import { publishChanges } from "./publication.ts";
@@ -178,13 +181,21 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
         throw new Error("Conflict checkout changed before dispatch.");
       }
     },
-    async prepareCandidateCommit({ worktreePath, flowId, nodeId, summary, resolution }) {
-      const { gitRoot, relSubdir } = resolveGitLayout(worktreePath);
+    missingRecoveryInputs,
+    stageResolution(conflict, handoff, reviewedTree) {
+      const root = resolveGitLayout(conflict.worktreePath).gitRoot;
+      if (reviewedTree && git(root, ["write-tree"]).trim() !== reviewedTree) throw new Error("Reviewed index changed before publication");
+      const staged = stageAllExcludingEnhance(root);
+      if (!staged.ok) throw new Error("Could not stage merge resolution: " + staged.stderr);
+      return verifyResolution(conflict, handoff);
+    },
+    publishResolution,
+    async prepareCandidateCommit({ worktreePath, flowId, nodeId, summary }) {
+      const { gitRoot } = resolveGitLayout(worktreePath);
       const staged = stageAllExcludingEnhance(gitRoot);
       if (!staged.ok) throw new Error(`git stage failed in worktree "${nodeId}": ${staged.stderr}`);
-      if (resolution) verifyResolution(gitRoot, relSubdir, resolution);
       const diff = runGit(gitRoot, ["diff", "--no-renames", "--cached", "--quiet"]);
-      if ((diff.status === 1 && !diff.stderr) || (resolution && diff.ok)) {
+      if (diff.status === 1 && !diff.stderr) {
         git(gitRoot, [
           "-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local",
           "commit", "--no-verify", "--no-gpg-sign", "-m", `[${nodeId}] ${summary.slice(0, 120)}`,
@@ -244,7 +255,12 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
         if (!addWt.ok) return { ok: false, summary: `Failed to create merge worktree: ${addWt.stderr}` };
         try {
           for (const [srcNode, ref] of entries) {
-            const m = runGit(mergeWt, ["-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local", "merge", "--no-verify", "--no-gpg-sign", "--no-ff", "--no-edit", ref]);
+            // Keep the named receipt visible through the merge boundary, but
+            // never let an update between verification and merge change the input.
+            const pinned = pinnedNodeCommit(flowId, srcNode, ref);
+            if (pinned && directRef(gitRoot, ref) !== pinned) throw new MergeInputDrift("content_drifted: restore the original candidate ref " + ref);
+            const m = runGit(mergeWt, ["-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local",
+              "merge", "--no-verify", "--no-gpg-sign", "--no-ff", "--no-edit", pinned ?? ref]);
             if (!m.ok) {
               const { conflicts, checkout } = captureConflict(mergeWt, relSubdir);
               retained = Boolean(retainConflict && checkout);
@@ -273,20 +289,37 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       try { return await fn({ worktreePath: relSubdir ? path.join(wtPath, relSubdir) : wtPath, commitSha }); } finally { removeWorktreeSafe(gitRoot, wtPath); }
     },
     async cleanupFlowWorktrees(cwd, flowId) {
-      if (!isGitRepo(cwd)) return;
-      const { gitRoot } = resolveGitLayout(cwd), root = worktreeRoot(gitRoot, flowId), list = runGit(gitRoot, ["worktree", "list", "--porcelain"]);
-      if (list.ok && list.stdout) {
-        const resolvedRoot = path.resolve(root);
-        for (const line of list.stdout.split("\n")) {
-          if (!line.startsWith("worktree ")) continue;
-          const wtPath = path.resolve(line.slice("worktree ".length).trim());
-          if (wtPath === resolvedRoot || wtPath.startsWith(`${resolvedRoot}${path.sep}`)) removeWorktreeSafe(gitRoot, wtPath);
-        }
-      }
-      try { rmSync(root, { recursive: true, force: true }); } catch {}
-      runGit(gitRoot, ["worktree", "prune"]);
-      const refs = runGit(gitRoot, ["for-each-ref", "--format=%(refname)", flowRefPrefix(flowId), `refs/omp-enhance-bases/${safeToken(flowId)}`]);
-      if (refs.ok && refs.stdout) for (const r of refs.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) runGit(gitRoot, ["update-ref", "-d", r]);
+      cleanupOwnedWorktrees(cwd, flowId);
     },
   };
+}
+
+export function cleanupCancelledFlow(cwd: string, cp: PersistedFlowCheckpoint) {
+  if (!cp.machineStateJson) return;
+  const machine = JSON.parse(cp.machineStateJson);
+  if (machine.flowId !== cp.flowId || machine.cwd !== cwd || cp.cwd !== cwd) throw new Error("Unverified checkout owner");
+  if (machine.pendingLanding || machine.mergedCommitSha) throw new Error("Retaining delivery recovery data");
+  cleanupOwnedWorktrees(cwd, cp.flowId);
+}
+
+function cleanupOwnedWorktrees(cwd: string, flowId: string) {
+  if (!isGitRepo(cwd)) return;
+  const { gitRoot } = resolveGitLayout(cwd), root = worktreeRoot(gitRoot, flowId), list = runGit(gitRoot, ["worktree", "list", "--porcelain"]);
+  if (!flowId || safeToken(flowId) !== flowId || flowId === "." || flowId === "..") throw new Error("Ambiguous Flow cleanup namespace");
+  for (let dir = root; dir !== gitRoot; dir = path.dirname(dir)) {
+    if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("Refusing symlinked Flow cleanup");
+  }
+  if (list.ok && list.stdout) {
+    const resolvedRoot = path.resolve(root);
+    for (const line of list.stdout.split("\n")) {
+      if (!line.startsWith("worktree ")) continue;
+      const wtPath = path.resolve(line.slice("worktree ".length).trim());
+      if (wtPath === resolvedRoot || wtPath.startsWith(`${resolvedRoot}${path.sep}`)) removeWorktreeSafe(gitRoot, wtPath);
+    }
+  }
+  rmSync(root, { recursive: true, force: true });
+  runGit(gitRoot, ["worktree", "prune"]);
+  const refs = runGit(gitRoot, ["for-each-ref", "--format=%(refname)", flowRefPrefix(flowId), `refs/omp-enhance-bases/${safeToken(flowId)}`]);
+  if (!refs.ok || refs.stderr) throw new Error(refs.stderr || "Could not enumerate Flow refs");
+  for (const ref of refs.stdout.split("\n").filter(Boolean)) git(gitRoot, ["update-ref", "--no-deref", "-d", ref]);
 }
