@@ -1,10 +1,11 @@
 import { redactStructuredValue } from "./log-redaction.ts";
 export { redactTranscriptSecrets } from "./log-redaction.ts";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { recordDiagnostic } from "./diagnostics.ts";
 import type { ReadOnlyIsolationMode } from "./sandbox.ts";
-import { MAX_ARCHIVED_FLOW_RUNS } from "./store-schema.ts";
+import { transcriptDirectory, validateTranscriptRead, writeStageTranscript } from "./transcript-storage.ts";
+export { pruneArchivedTranscriptDirs, resolveStageTranscriptRelPath } from "./transcript-storage.ts";
 import type { ObservedToolCall, UsageSummary } from "./types.ts";
 
 export interface StageTranscriptInput {
@@ -25,52 +26,6 @@ export interface StageTranscriptInput {
   error?: string | null;
   readOnlyIsolationMode?: ReadOnlyIsolationMode;
   maxRetainedFlows?: number;
-}
-
-function ensureEnhanceGitignore(projectCwd: string): void {
-  const enhanceDir = path.join(projectCwd, ".omp-enhance");
-  const gitignorePath = path.join(enhanceDir, ".gitignore");
-  if (!existsSync(gitignorePath)) {
-    mkdirSync(enhanceDir, { recursive: true });
-    writeFileSync(gitignorePath, "*\n", "utf8");
-  }
-}
-
-export function pruneArchivedTranscriptDirs(
-  projectCwd: string,
-  keepFlowId: string,
-  maxRetainedFlows = MAX_ARCHIVED_FLOW_RUNS,
-): number {
-  const transcriptsRoot = path.join(projectCwd, ".omp-enhance", "transcripts");
-  if (!existsSync(transcriptsRoot) || maxRetainedFlows < 1) return 0;
-  const keepSeg = safeSegment(keepFlowId);
-  const dirs = readdirSync(transcriptsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
-  if (dirs.length <= maxRetainedFlows) return 0;
-  const candidates = dirs
-    .filter((d) => d.name !== keepSeg)
-    .map((d) => {
-      const fullPath = path.join(transcriptsRoot, d.name);
-      let mtimeMs = 0;
-      try { mtimeMs = statSync(fullPath).mtimeMs; } catch {}
-      return { name: d.name, fullPath, mtimeMs };
-    })
-    .sort((a, b) => (a.mtimeMs !== b.mtimeMs ? a.mtimeMs - b.mtimeMs : a.name.localeCompare(b.name)));
-  const excess = dirs.length - maxRetainedFlows;
-  let removed = 0;
-  for (let i = 0; i < excess && i < candidates.length; i += 1) {
-    try {
-      rmSync(candidates[i]!.fullPath, { recursive: true, force: true });
-      removed += 1;
-    } catch {}
-  }
-  return removed;
-}
-
-const safeSegment = (raw: string): string =>
-  raw.trim().replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96) || "stage";
-
-export function resolveStageTranscriptRelPath(flowId: string, stageId: string): string {
-  return path.posix.join(".omp-enhance", "transcripts", safeSegment(flowId), `${safeSegment(stageId)}.jsonl`);
 }
 
 function summarizeMessageItem(msg: any): Record<string, unknown> {
@@ -120,10 +75,6 @@ function summarizeMessageItem(msg: any): Record<string, unknown> {
  */
 export function persistStageTranscript(input: StageTranscriptInput): string | null {
   try {
-    const relPath = resolveStageTranscriptRelPath(input.flowId, input.stageId);
-    const absPath = path.join(input.projectCwd, relPath);
-    ensureEnhanceGitignore(input.projectCwd);
-    mkdirSync(path.dirname(absPath), { recursive: true });
     const rows: Array<Record<string, unknown>> = [
       {
         kind: "stage_meta",
@@ -164,35 +115,33 @@ export function persistStageTranscript(input: StageTranscriptInput): string | nu
       endedAt: input.endedAt,
     });
     const lines = rows.map((row) => JSON.stringify(redactStructuredValue(row)));
-    writeFileSync(absPath, `${lines.join("\n")}\n`, "utf8");
-    pruneArchivedTranscriptDirs(input.projectCwd, input.flowId, input.maxRetainedFlows);
-    return relPath;
+    return writeStageTranscript(input.projectCwd, input.flowId, input.stageId, lines.join("\n") + "\n", input.maxRetainedFlows);
   } catch (err) {
     recordDiagnostic("transcript:persist", `Failed to write transcript for stage "${input.stageId}"`, {
       cwd: input.projectCwd,
       error: err,
+      persist: false,
     });
     return null;
   }
 }
 
 export function listFlowTranscriptFiles(projectCwd: string, flowId: string): string[] {
-  const dir = path.join(projectCwd, ".omp-enhance", "transcripts", safeSegment(flowId));
-  if (!existsSync(dir)) return [];
   try {
-    return readdirSync(dir)
-      .filter((f) => f.endsWith(".jsonl"))
-      .sort()
-      .map((f) => path.posix.join(".omp-enhance", "transcripts", safeSegment(flowId), f));
+    const dir = transcriptDirectory(projectCwd, flowId);
+    return readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isFile() && entry.name.endsWith(".jsonl"))
+      .map(entry => path.posix.join(".omp-enhance", "transcripts", path.basename(dir), entry.name))
+      .filter(file => { try { return Boolean(validateTranscriptRead(projectCwd, file)); } catch { return false; } })
+      .sort();
   } catch {
     return [];
   }
 }
 
 export function formatStageTranscriptPreview(projectCwd: string, relOrAbsPath: string, maxLines = 40): string[] {
-  const absPath = path.isAbsolute(relOrAbsPath) ? relOrAbsPath : path.join(projectCwd, relOrAbsPath);
-  if (!existsSync(absPath)) return [`(未找到对话记录文件: ${relOrAbsPath})`];
   try {
+    const absPath = validateTranscriptRead(projectCwd, relOrAbsPath);
     const rawLines = readFileSync(absPath, "utf8").split("\n").filter((l) => l.trim().length > 0);
     const out: string[] = [];
     for (const raw of rawLines) {

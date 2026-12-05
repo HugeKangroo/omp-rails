@@ -27,7 +27,7 @@ function formatErrorText(err: unknown): string | undefined {
 export function recordDiagnostic(
   scope: string,
   message: string,
-  opts?: { cwd?: string; error?: unknown },
+  opts?: { cwd?: string; error?: unknown; persist?: boolean },
 ): DiagnosticEntry {
   const errText = formatErrorText(opts?.error);
   const entry: DiagnosticEntry = {
@@ -41,7 +41,7 @@ export function recordDiagnostic(
   if (recentDiagnostics.length > MAX_BUFFER_ENTRIES) {
     recentDiagnostics.splice(0, recentDiagnostics.length - MAX_BUFFER_ENTRIES);
   }
-  if (opts?.cwd) {
+  if (opts?.cwd && opts.persist !== false) {
     const enhanceDir = path.join(opts.cwd, ".omp-enhance");
     if (existsSync(enhanceDir)) {
       const logPath = path.join(enhanceDir, "diagnostics.log");
