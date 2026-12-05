@@ -7,6 +7,7 @@ import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, Mandate, RoleSpec, UsageSummary } from "../core/types.ts";
 import { evaluateBlindCritiqueTrigger, maybeRunSoloBlindCritique } from "./blind-critique.ts";
 import { buildStaleMandateNodeEvent, formatPendingHoldReason, waitForPendingInputAdjudication } from "./board.ts";
+import { assertResolutionCoverage, resolutionDelivery } from "./merge-handoff.ts";
 import type { WorktreeManagerLike } from "./executor-gate.ts";
 import type { FlowObserver, RoleSessionRunner, RoleSupervisorConfig } from "./orchestrator.ts";
 
@@ -38,7 +39,7 @@ export function verifyDeliveredArtifactsMatchDisk(
 }
 
 export function isHeldWorkspaceIntact(cwd: string, env: HandoffEnvelope, rt: FlowNodeRuntime): boolean {
-  if (!verifyDeliveredArtifactsMatchDisk(cwd, env).ok) return false;
+  if (!verifyDeliveredArtifactsMatchDisk(cwd, resolutionDelivery(env, rt.resolution)).ok) return false;
   const curFp = computeWorkspaceFingerprint(cwd);
   if (rt.handoffWorkspaceFingerprint && curFp !== rt.handoffWorkspaceFingerprint) return false;
   if (rt.critiquedHandoffId === env.id) {
@@ -241,7 +242,10 @@ export async function settleReadyRoleHandoff(input: {
   }
 
   const rt = input.state.nodes[input.nodeSpec.id];
-  const artifactsIntactPre = verifyDeliveredArtifactsMatchDisk(input.cwd, env).ok;
+  const resolution = rt?.resolution;
+  if (resolution) assertResolutionCoverage(resolution.conflicts, env);
+  const delivery = resolutionDelivery(env, resolution);
+  const artifactsIntactPre = verifyDeliveredArtifactsMatchDisk(input.cwd, delivery).ok;
   const alreadyCritiqued = Boolean(
     input.skipBlindCritiqueIfAlreadyPassed
     && rt?.critiquedHandoffId === env.id
@@ -255,7 +259,7 @@ export async function settleReadyRoleHandoff(input: {
     const mode = input.state.spec.policies.soloBlindCritiqueMode ?? "off";
     const previewTrigger = evaluateBlindCritiqueTrigger({
       mode, cwd: input.cwd, state: input.state, nodeSpec: input.nodeSpec, authorRole: input.authorRole,
-      envelope: env, attempt: input.attempt, repairRound: input.repairRound, roleOf: input.roleOf,
+      envelope: delivery, attempt: input.attempt, repairRound: input.repairRound, roleOf: input.roleOf,
     });
     if (previewTrigger.shouldCritique) {
       const pause = costBudgetPause(input.state, {
@@ -273,7 +277,7 @@ export async function settleReadyRoleHandoff(input: {
     : await maybeRunSoloBlindCritique({
         cwd: input.cwd, projectCwd: input.projectCwd, store: input.store, state: input.state,
         nodeSpec: input.nodeSpec, stageId: input.stageId, attempt: input.attempt, repairRound: input.repairRound,
-        authorRole: input.authorRole, mandate: input.mandate, envelope: env, roles: input.roles, roleOf: input.roleOf,
+        authorRole: input.authorRole, mandate: input.mandate, envelope: delivery, roles: input.roles, roleOf: input.roleOf,
         runner: input.runner, onStageUsage: input.onStageUsage, observer: input.observer, supervisor: input.supervisor, signal: input.nodeSignal,
         enabledPacks: input.enabledPacks,
         ...(rt?.critiqueClarifications?.length ? { critiqueClarifications: rt.critiqueClarifications } : {}),
@@ -379,7 +383,7 @@ export async function settleReadyRoleHandoff(input: {
     }
     const postWaitFp = computeWorkspaceFingerprint(input.cwd);
     if (!wPost.settled) {
-      const critiqueStillValid = didPassCritique && postWaitFp === preCritiqueFp && verifyDeliveredArtifactsMatchDisk(input.cwd, env).ok;
+      const critiqueStillValid = didPassCritique && postWaitFp === preCritiqueFp && verifyDeliveredArtifactsMatchDisk(input.cwd, delivery).ok;
       holdForPending(wPost.openInputs, {
         ...(extraHandoff ? { extraHandoff } : {}),
         ...addUsage,
@@ -392,7 +396,7 @@ export async function settleReadyRoleHandoff(input: {
 
   // Final pre-landing verification: refuse to land if artifacts or critiqued sandbox drifted after review!
   const preLandFp = computeWorkspaceFingerprint(input.cwd);
-  const preLandArt = verifyDeliveredArtifactsMatchDisk(input.cwd, env);
+  const preLandArt = verifyDeliveredArtifactsMatchDisk(input.cwd, delivery);
   if (!preLandArt.ok || (didPassCritique && preLandFp !== preCritiqueFp)) {
     input.pushEvent({
       type: "NODE_BLOCKED",
@@ -412,13 +416,6 @@ export async function settleReadyRoleHandoff(input: {
     const candidate = {
       worktreePath: input.worktreePath, flowId: input.flowId, nodeId: input.nodeSpec.id, summary: env.summary,
     };
-    const resolution = input.state.nodes[input.nodeSpec.id]?.resolution;
-    if (resolution) {
-      const declared = new Set([...env.artifacts.filter(a => a.role !== "inspected").map(a => a.path), ...(env.deletedFiles ?? [])]);
-      if (resolution.conflicts.some(file => !declared.has(file)) || [...declared].some(file => !resolution.conflicts.includes(file))) {
-        throw new Error("Resolver must report exactly the resolved files, including deletions.");
-      }
-    }
     const prepared = await input.worktreeManager.prepareCandidateCommit({ ...candidate, resolution });
     commitRef = prepared.commitRef;
     if (input.state.nodes[input.nodeSpec.id]?.effectiveWorkspace === "inherit" || input.nodeSpec.workPackageId) {

@@ -177,16 +177,36 @@ export function isLiveJobReservation(
 }
 
 export function saveJobTx(db: Database, job: BackgroundJob): void {
+  const hasCancellation = hasCol(db, "jobs", "cancel_requested_at");
   if (job.status === "running" && job.pid > 0) {
-    const committed = db.query("UPDATE jobs SET pid = ?, pgid = ?, process_start_token = ?, input_digest = COALESCE(?, input_digest), started_at = ? WHERE job_id = ? AND status = 'running' AND (pid = 0 OR pid = ?) AND (? IS NULL OR owner_pid IS NULL OR owner_pid = ?) AND (? IS NULL OR owner_start_token IS NULL OR owner_start_token = ?)").run(job.pid, job.pgid, job.processStartToken ?? null, job.inputDigest ?? null, job.startedAt, job.jobId, job.pid, job.ownerPid ?? null, job.ownerPid ?? null, job.ownerStartToken ?? null, job.ownerStartToken ?? null);
+    // Normal PID publication leaves the cancellation column untouched.
+    const cancel = hasCancellation && job.cancelRequestedAt != null ? ", cancel_requested_at = ?" : "";
+    const committed = db.query(
+      `UPDATE jobs SET pid = ?, pgid = ?, process_start_token = ?, input_digest = COALESCE(?, input_digest), started_at = ?${cancel}
+       WHERE job_id = ? AND status = 'running' AND (pid = 0 OR pid = ?)
+         AND (? IS NULL OR owner_pid IS NULL OR owner_pid = ?)
+         AND (? IS NULL OR owner_start_token IS NULL OR owner_start_token = ?)`,
+    ).run(
+      job.pid, job.pgid, job.processStartToken ?? null, job.inputDigest ?? null, job.startedAt,
+      ...(cancel ? [job.cancelRequestedAt!] : []),
+      job.jobId, job.pid, job.ownerPid ?? null, job.ownerPid ?? null, job.ownerStartToken ?? null, job.ownerStartToken ?? null,
+    );
     if (committed.changes > 0 || db.query("SELECT 1 FROM jobs WHERE job_id = ?").get(job.jobId)) return;
   }
-  const existing = db.query("SELECT mandate_rev FROM jobs WHERE job_id = ?").get(job.jobId) as Pick<JobRow, "mandate_rev"> | null;
-  if (hasCol(db, "jobs", "mandate_rev")) {
-    db.query("INSERT OR REPLACE INTO jobs (job_id, mandate_id, mandate_rev, hypothesis_id, idempotency_key, command, cwd, pid, pgid, owner_pid, owner_start_token, process_start_token, input_digest, log_path, exit_file_path, status, exit_code, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(job.jobId, job.mandateId, job.mandateRev ?? existing?.mandate_rev ?? null, job.hypothesisId, job.idempotencyKey ?? null, job.command, job.cwd, job.pid, job.pgid, job.ownerPid ?? null, job.ownerStartToken ?? null, job.processStartToken ?? null, job.inputDigest ?? null, job.logPath, job.exitFilePath, job.status, job.exitCode, job.startedAt, job.endedAt);
-    return;
-  }
-  db.query("INSERT OR REPLACE INTO jobs (job_id, mandate_id, hypothesis_id, idempotency_key, command, cwd, pid, pgid, owner_pid, owner_start_token, process_start_token, input_digest, log_path, exit_file_path, status, exit_code, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(job.jobId, job.mandateId, job.hypothesisId, job.idempotencyKey ?? null, job.command, job.cwd, job.pid, job.pgid, job.ownerPid ?? null, job.ownerStartToken ?? null, job.processStartToken ?? null, job.inputDigest ?? null, job.logPath, job.exitFilePath, job.status, job.exitCode, job.startedAt, job.endedAt);
+  const existing = db.query("SELECT * FROM jobs WHERE job_id = ?").get(job.jobId) as JobRow | null;
+  const fields = {
+    job_id: job.jobId, mandate_id: job.mandateId, hypothesis_id: job.hypothesisId,
+    idempotency_key: job.idempotencyKey ?? null, command: job.command, cwd: job.cwd, pid: job.pid, pgid: job.pgid,
+    owner_pid: job.ownerPid ?? null, owner_start_token: job.ownerStartToken ?? null,
+    process_start_token: job.processStartToken ?? null, input_digest: job.inputDigest ?? null,
+    log_path: job.logPath, exit_file_path: job.exitFilePath, status: job.status,
+    exit_code: job.exitCode, started_at: job.startedAt, ended_at: job.endedAt,
+    ...(hasCol(db, "jobs", "mandate_rev") ? { mandate_rev: job.mandateRev ?? existing?.mandate_rev ?? null } : {}),
+    ...(hasCancellation ? { cancel_requested_at: job.cancelRequestedAt ?? existing?.cancel_requested_at ?? null } : {}),
+  };
+  const columns = Object.keys(fields);
+  db.query(`INSERT OR REPLACE INTO jobs (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`)
+    .run(...Object.values(fields));
 }
 
 export function runTransitionJobStatusTx(

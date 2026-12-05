@@ -226,7 +226,7 @@ export async function executeFlowGraph(
       cwd: stepCwd, projectCwd: input.cwd, store: input.store, role: effRole, mandate: currentMandate, upstreamHandoff, upstreamHandoffs,
       userSteers: input.userSteers, toTarget, repairTargetRoleId: effRepairTarget, flowId: input.flowId, nodeId: cmd.nodeId, sessionSlotId,
       isFinalContractStage, availableRoles: [...input.roles.values()], ...(input.enabledPacks ? { enabledPacks: input.enabledPacks } : {}),
-      ...(!resolution ? { delegateWorkPackage: wpCoord.delegate, delegateSubagentBatch: wpCoord.delegateBatch } : {}),
+      ...(resolution ? { resolutionConflicts: resolution.conflicts } : { delegateWorkPackage: wpCoord.delegate, delegateSubagentBatch: wpCoord.delegateBatch }),
       ...(concurrentPeerWritableGlobs.length ? { concurrentPeerWritableGlobs } : {}), ...(downstreamObligations.length ? { downstreamObligations } : {}),
       runner: input.runner, onStageUsage, stageId: cmd.stageId, round: cmd.repairRound, observer: input.observer, supervisor: input.supervisor,
       signal: nodeSignal, reuseSession: reuseSharedWarm, keepSessionWarm: keepWarm,

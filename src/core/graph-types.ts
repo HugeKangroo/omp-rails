@@ -21,8 +21,12 @@ export interface CheckAssertionSpec {
 export interface NodeBrief { owns: string; nonGoals?: string[]; acceptance: string[]; contextRefs?: string[] }
 export interface GateNodeConfig { command: string; cwd?: string; timeoutSec?: number; expectExitCode?: number; parseJsonMetricsPath?: string; repairTargetNodeId?: string; assertions?: CheckAssertionSpec[]; optional?: boolean }
 export interface MergeNodeConfig { sourceNodeIds: string[]; landingMode?: "apply" | "branch_preview"; conflictPolicy?: "spawn_resolver" | "ask_human" | "fail"; resolverRoleId?: string }
-export function mergeResolverId(merge: MergeNodeConfig | undefined): string | undefined {
-  return merge && (merge.conflictPolicy ?? "spawn_resolver") === "spawn_resolver" ? merge.resolverRoleId ?? "dev" : undefined;
+export function usesMergeResolver(merge: MergeNodeConfig | undefined): boolean {
+  return !!merge && (merge.conflictPolicy ?? "spawn_resolver") === "spawn_resolver";
+}
+export function mergeResolverId(merge: MergeNodeConfig | undefined, hasRole: (id: string) => boolean): string | undefined {
+  if (!merge || !usesMergeResolver(merge)) return undefined;
+  return merge.resolverRoleId ?? ["dev", "worker"].find(hasRole);
 }
 export type HumanNodeMode = "approval" | "input";
 export type HumanOptionAction = "proceed" | "hold" | "cancel";

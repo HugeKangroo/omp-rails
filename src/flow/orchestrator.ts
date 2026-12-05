@@ -80,6 +80,7 @@ export interface RoleStepContext {
   reuseSession?: boolean; keepSessionWarm?: boolean; modelOverride?: string; repairFeedback?: string; replyText?: string;
   nodeBrief?: string; nodeAcceptance?: readonly string[]; boardContext?: string; stallTimeoutMs?: number;
   sessionPool?: RoleSessionPoolLike; isConsultation?: boolean; isFinalContractStage?: boolean;
+  resolutionConflicts?: readonly string[];
   concurrentPeerWritableGlobs?: readonly string[]; downstreamObligations?: readonly string[];
   delegateWorkPackage?: WorkPackageDelegateFn; delegateSubagentBatch?: SubagentBatchDelegateFn;
 }
@@ -101,6 +102,7 @@ export interface ExecuteRoleStepInput {
   reuseSession?: boolean; keepSessionWarm?: boolean; modelOverride?: string; repairFeedback?: string; replyText?: string;
   nodeBrief?: string; nodeAcceptance?: readonly string[]; boardContext?: string; stallTimeoutMs?: number;
   sessionPool?: RoleSessionPoolLike; isConsultation?: boolean; isFinalContractStage?: boolean;
+  resolutionConflicts?: readonly string[];
   concurrentPeerWritableGlobs?: readonly string[]; downstreamObligations?: readonly string[];
   availableRoles?: readonly RoleSpec[]; enabledPacks?: readonly string[];
   delegateWorkPackage?: WorkPackageDelegateFn; delegateSubagentBatch?: SubagentBatchDelegateFn;
@@ -220,6 +222,7 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     ...(input.isConsultation ? { isConsultation: true } : {}), ...(input.isFinalContractStage !== undefined ? { isFinalContractStage: input.isFinalContractStage } : {}),
     ...(input.concurrentPeerWritableGlobs?.length ? { concurrentPeerWritableGlobs: input.concurrentPeerWritableGlobs } : {}),
     ...(input.downstreamObligations?.length ? { downstreamObligations: input.downstreamObligations } : {}),
+    ...(input.resolutionConflicts ? { resolutionConflicts: input.resolutionConflicts } : {}),
     ...(wrappedDelegateWorkPackage ? { delegateWorkPackage: wrappedDelegateWorkPackage } : {}),
     ...(wrappedDelegateSubagentBatch ? { delegateSubagentBatch: wrappedDelegateSubagentBatch } : {}),
   });

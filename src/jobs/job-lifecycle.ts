@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, readdirSync, unlinkSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { jobSignalTarget } from "../core/job-process.ts";
@@ -64,14 +64,26 @@ export function* stopJob(store: EnhanceStore, current: BackgroundJob, graceMs = 
 // Preserve DB history, active jobs and unrelated files. Never traverse a
 // redirected jobs directory or trust a free-form log path from an old record.
 export function pruneJobFiles(store: EnhanceStore, keep = 50) {
+  // Resolve external aliases once per sweep. A missing checkout is normal
+  // after cleanup, and cannot be used as proof of ownership.
+  const roots = new Map<string, string | undefined>();
+  const canonical = (dir: string) => {
+    if (!roots.has(dir)) {
+      try { roots.set(dir, realpathSync(dir)); }
+      catch { roots.set(dir, undefined); }
+    }
+    return roots.get(dir);
+  };
   const parent = path.dirname(path.resolve(store.dbPath));
-  const workspace = path.basename(parent) === ".omp-enhance" ? path.dirname(parent) : parent;
+  const workspace = canonical(path.basename(parent) === ".omp-enhance" ? path.dirname(parent) : parent);
+  if (!workspace) return;
   const worktrees = path.join(workspace, ".omp-enhance", "worktrees");
+  const localTrees = canonical(worktrees) === worktrees;
   const byRoot = new Map<string, BackgroundJob[]>();
   for (const job of store.listJobs(undefined, 0)) {
     if (!job.endedAt || !["completed", "failed", "cancelled"].includes(job.status)) continue;
-    const root = path.resolve(job.cwd);
-    if (root !== workspace && !root.startsWith(worktrees + path.sep)) continue;
+    const root = canonical(job.cwd);
+    if (!root || (root !== workspace && !(localTrees && root.startsWith(worktrees + path.sep)))) continue;
     const list = byRoot.get(root) ?? [];
     list.push(job);
     byRoot.set(root, list);
@@ -91,7 +103,8 @@ export function pruneJobFiles(store: EnhanceStore, keep = 50) {
       for (const job of jobs.slice(keep)) {
         for (const [ext, recorded] of [["log", job.logPath], ["exit", job.exitFilePath]] as const) {
           const name = `${job.jobId}.${ext}`, file = path.join(dir, name);
-          if (!files.has(name) || file !== path.resolve(recorded)) continue;
+          if (!files.has(name) || path.basename(recorded) !== name || canonical(path.dirname(recorded)) !== dir) continue;
+          if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
           try { unlinkSync(file); }
           catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") recordDiagnostic("job:gc", `Cannot prune ${name}`, { cwd, error });

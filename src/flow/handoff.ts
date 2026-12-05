@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import path from "node:path";
 import {
   computeSnapshotFingerprint, diffSnapshots, findBoundaryViolations, matchesGlobList, normalizeRelPath, snapshotWorkspace,
@@ -13,6 +13,7 @@ import type {
   ExternalSourceRecord, HandoffEnvelope, HandoffVerdict, Mandate, ObservedToolCall, ReworkCategory, RoleSpec,
   UsageSummary, VerificationCheckItem, VerificationEvidenceRecord, VerificationScope, VerifiedFact,
 } from "../core/types.ts";
+import { assertResolutionCoverage } from "./merge-handoff.ts";
 import { runHandoffCheckAssertions } from "./check-assertions.ts";
 import {
   countFileLines, extractEvidenceLineRange, findUnresolvedTaskToolGaps, isRecognizedTestCommand, MAX_LINE_CHECK_BYTES,
@@ -125,6 +126,7 @@ export interface CreateHandoffInput {
   stageId?: string; parentHandoffId?: string | null; toTarget?: string; artifactPaths?: readonly string[];
   baselineSnapshot?: ReadonlyMap<string, SnapshotEntry> | null; baselineConfigSnapshot?: ReadonlyMap<string, SnapshotEntry> | null;
   afterSnapshot?: ReadonlyMap<string, SnapshotEntry> | null; enforceConfigIntegrity?: boolean;
+  resolutionConflicts?: readonly string[]; deletedFiles?: readonly string[];
   observedCalls?: readonly ObservedToolCall[]; verifiedFacts?: readonly VerifiedFact[];
   verificationScope?: VerificationScope | null; expectedCoverage?: readonly ExpectedCoverageSpec[];
   evidenceContracts?: readonly EvidenceContractSpec[]; checkAssertions?: readonly CheckAssertionSpec[]; reworkCategory?: ReworkCategory | null;
@@ -188,12 +190,23 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   const readOnlyCallPaths = new Set(observedCalls.filter((c) => c.toolName === "read" || c.toolName === "grep" || c.toolName === "glob").flatMap((c) => c.touchedPaths ?? []).map((p) => normalizeRelPath(p)));
   const readDigestByPath = new Map<string, string>();
   for (const c of observedCalls) if (!c.isError && c.readDigests) for (const [p, dig] of Object.entries(c.readDigests)) readDigestByPath.set(normalizeRelPath(p), dig);
+  // A human can delete a conflict before this turn's baseline. Only host-provided
+  // conflict paths may attest such a deletion. Never infer it from a snapshot gap.
+  const conflicts = new Set(input.resolutionConflicts);
+  const absent = (rel: string) => !lstatSync(path.resolve(input.cwd, rel), { throwIfNoEntry: false });
+  for (const file of input.deletedFiles ?? []) {
+    const rel = normalizeRelPath(path.relative(input.cwd, path.resolve(input.cwd, file)));
+    if (!conflicts.has(rel) && !input.baselineSnapshot?.has(rel)) throw new Error(`Unrecognized deletion outside the baseline and conflicts: ${rel}`);
+    if (!absent(rel)) throw new Error(`Declared deletion still exists: ${rel}`);
+    explicitRelPaths.add(rel);
+    deletedSet.add(rel);
+  }
   for (const artifactPath of input.artifactPaths ?? []) {
     const rel = normalizeRelPath(path.relative(input.cwd, path.resolve(input.cwd, artifactPath)));
     if (!rel || rel === ".." || rel.startsWith("../")) continue;
     explicitRelPaths.add(rel);
     if (after.has(rel)) candidates.add(rel);
-    else if (input.baselineSnapshot?.has(rel)) deletedSet.add(rel);
+    else if (input.baselineSnapshot?.has(rel) || (conflicts.has(rel) && absent(rel))) deletedSet.add(rel);
   }
   if (input.baselineSnapshot) {
     const diff = diffSnapshots(input.baselineSnapshot, after);
@@ -259,6 +272,9 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     })
     .sort((left, right) => left.path.localeCompare(right.path));
   const deletedFiles = [...deletedSet].sort();
+  if (input.resolutionConflicts && input.verdict === "ready" && !input.isConsultation) {
+    assertResolutionCoverage(input.resolutionConflicts, { artifacts, deletedFiles }, explicitRelPaths);
+  }
 
   const allowedCallAndHash = new Set<string>(), allowedFilePaths = new Set<string>();
   const validCallIds: string[] = [];

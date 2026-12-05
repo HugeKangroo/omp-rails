@@ -70,7 +70,7 @@ export function compileFanOutJoin(input: {
     const { id = "merge", landingMode = "apply", conflictPolicy = "spawn_resolver", resolverRoleId } = input.merge;
     nodes.push({
       id, title: "Merge parallel branches", kind: "merge", dependsOn: [...tailDeps],
-      merge: { sourceNodeIds: [...tailDeps], landingMode, conflictPolicy, ...(resolverRoleId ? { resolverRoleId } : {}) },
+      merge: { sourceNodeIds: [...tailDeps], landingMode, conflictPolicy, ...(resolverRoleId !== undefined ? { resolverRoleId } : {}) },
     });
     tailDeps = [id];
   }

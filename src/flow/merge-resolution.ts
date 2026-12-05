@@ -1,14 +1,13 @@
 import { mergeResolverId } from "../core/graph-types.ts";
 import type { FlowCommand, FlowEvent, FlowMachineState, FlowNodeSpec } from "../core/graph-types.ts";
-import { isInternalRole, isRoleReadOnly } from "../core/policy.ts";
 import { resolveDelegatedRole, resolveNodeEffectiveRole } from "../core/scope.ts";
 import type { RoleSpec } from "../core/types.ts";
-import { graphWaves } from "./graph.ts";
+import { graphWaves, resolverRoleIssue } from "./graph.ts";
 import { getNodeSpec, makeNodeRuntime, scheduleReadyNodes, suspendRunningNodes } from "./machine-helpers.ts";
 
 export function resolverRole(state: FlowMachineState, mergeId: string, role: RoleSpec): RoleSpec | undefined {
   const merge = getNodeSpec(state, mergeId);
-  if (!merge || isInternalRole(role) || isRoleReadOnly(role)) return;
+  if (!merge || resolverRoleIssue(mergeId, role.id, role)) return;
   if (!merge.workPackageId) return role;
   const requester = state.workPackages?.[merge.workPackageId]?.requesterNodeId;
   const parent = requester && getNodeSpec(state, requester);
@@ -26,7 +25,7 @@ export function spawnResolver(
   state: FlowMachineState, merge: FlowNodeSpec, event: Extract<FlowEvent, { type: "MERGE_COMPLETED" }>,
   commands: FlowCommand[], now: string,
 ): boolean {
-  const checkout = event.checkout, role = mergeResolverId(merge.merge);
+  const checkout = event.checkout, role = mergeResolverId(merge.merge, id => !!state.roleSnapshots?.[id]);
   if (!checkout || !role || state.repairRound >= state.maxRepairRounds) return false;
   const frozen = state.roleSnapshots?.[role];
   const effective = frozen && resolverRole(state, merge.id, frozen);
@@ -37,7 +36,7 @@ export function spawnResolver(
     id, kind: "role", role, title: `Resolve conflicts for ${merge.id}`, dependsOn: [...merge.dependsOn],
     sessionMode: "fresh", workspace: "inherit", writableScope: [...checkout.conflicts],
     brief: `Resolve only these Git conflicts in this checkout: ${JSON.stringify(checkout.conflicts)}. `
-      + "Remove markers, verify the result and hand off every resolution or deletion. Leave the merge commit to the host.",
+      + "Remove markers and verify every resolution, including manual edits. List each conflict in enhance_handoff.artifactPaths or deletedFiles. Leave the merge commit to the host.",
   };
   if (!resolveNodeEffectiveRole(effective, spec).ok) return false;
   if (merge.workPackageId) {

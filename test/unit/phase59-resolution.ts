@@ -1,18 +1,20 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { executeFlowGraph } from "../../src/flow/executor.ts";
 import { compileFanOutJoin } from "../../src/flow/graph.ts";
+import { createAndVerifyHandoff } from "../../src/flow/handoff.ts";
+import { collectDeliveryExpectations } from "../../src/flow/delivery-verify.ts";
 import { changedFiles } from "./delivery-fixtures.ts";
 import { clearDeliveryFixtures, dev, fixture, git } from "./delivery-graph-fixture.ts";
 
 afterEach(clearDeliveryFixtures);
 
-function conflict(rounds: number, mode: "solve" | "markers" | "throw" | "extra" | "ours", count = 2, custom = false) {
+function conflict(rounds: number, mode: "solve" | "markers" | "throw" | "extra" | "ours" | "delete", count = 2, custom = false) {
   const spec = compileFanOutJoin({
     goal: "Resolve competing edits", merge: { conflictPolicy: "spawn_resolver" }, policies: { maxRepairRounds: rounds },
     shards: ["a", "b", "c"].slice(0, count).map(id => ({ id, role: dev.id, brief: id, workspace: "worktree", writableScope: ["old.txt", id] })),
-    gate: { command: `grep -qx '${mode === "ours" ? "a" : "resolved"}' old.txt && test -f a && test -f b` },
+    gate: { command: mode === "delete" ? "test ! -e old.txt && test -f a && test -f b" : `grep -qx '${mode === "ours" ? "a" : "resolved"}' old.txt && test -f a && test -f b` },
   });
   const merge = spec.nodes.find(n => n.kind === "merge")!;
   if (custom) merge.merge!.resolverRoleId = dev.id;
@@ -25,7 +27,7 @@ function conflict(rounds: number, mode: "solve" | "markers" | "throw" | "extra" 
       return ["old.txt", id];
     }
     if (readFileSync(file, "utf8").includes("<<<<<<< HEAD")) sawMarkers++;
-    if (mode === "throw") throw new Error("resolver unavailable");
+    if (mode === "throw" || mode === "delete") throw new Error("resolver unavailable");
     if (mode === "extra") writeFileSync(path.join(cwd, "unreviewed"), "extra");
     if (mode !== "markers") writeFileSync(file, mode === "ours" ? "a\n" : "resolved\n");
     return ["old.txt"];
@@ -102,3 +104,68 @@ test("zero repair budget retains one inspection checkout across replies without 
   expect(readFileSync(path.join(checkout, "old.txt"), "utf8")).toBe("unverified manual edit");
   expect(readFileSync(path.join(f.cwd, "old.txt"), "utf8")).toBe("original\n");
 });
+
+for (const mode of ["inspect", "delete", "declareDeletion", "omit", "drift", "markers", "otherDeletion", "falseDeletion"] as const) {
+  test(`resolver reviews a human resolution through the real role step and handoff · ${mode}`, async () => {
+    const deleted = mode === "delete" || mode === "declareDeletion";
+    const f = conflict(1, deleted ? "delete" : "throw");
+    const held = await executeFlowGraph(f.input);
+    expect(held.status).toBe("waiting_input");
+    const rt = Object.values(held.finalState.nodes).find(n => n.resolution)!;
+    const dir = rt.resolution!.worktreePath, file = path.join(dir, "old.txt");
+    if (deleted) unlinkSync(file);
+    else if (mode !== "markers") writeFileSync(file, "resolved\n");
+
+    // The edit predates executeRoleStep's baseline. This turn only inspects and hands off.
+    let reviewed = false;
+    f.input.runner.runRoleTurn = async ctx => {
+      expect(ctx.cwd).toBe(dir);
+      expect(ctx.beforeSnapshot!.has("old.txt")).toBe(!deleted);
+      const calls = (deleted ? ["a"] : ["a", "old.txt"]).map(rel => ({
+        toolName: "read", toolCallId: `read-${rel}`, timestamp: new Date().toISOString(),
+        isError: false, touchedPaths: [rel], outputSnippet: readFileSync(path.join(dir, rel), "utf8"),
+      }));
+      const explicitDeletion = mode === "declareDeletion" || mode === "falseDeletion" || mode === "otherDeletion";
+      const envelope = createAndVerifyHandoff({
+        store: ctx.store, role: ctx.role, cwd: dir, mandate: ctx.mandate, stageId: ctx.stageId, nodeId: ctx.nodeId,
+        toTarget: ctx.toTarget, verdict: "ready", summary: "Checked the manual resolution", observedCalls: calls,
+        baselineSnapshot: ctx.beforeSnapshot, resolutionConflicts: ctx.resolutionConflicts,
+        artifactPaths: mode === "omit" || explicitDeletion ? ["a"] : ["a", "old.txt"],
+        ...(explicitDeletion ? { deletedFiles: [mode === "otherDeletion" ? "unrelated" : "old.txt"] } : {}),
+      });
+      expect(envelope.artifacts.find(a => a.path === "a")?.role).toBe("inspected");
+      if (deleted) expect(envelope.deletedFiles).toEqual(["old.txt"]);
+      else if (mode !== "omit") expect(envelope.artifacts.find(a => a.path === "old.txt")?.role).toBe("inspected");
+      reviewed = true;
+      if (mode === "drift") writeFileSync(file, "changed after review\n");
+      return { envelope, observedCalls: calls, assistantText: envelope.summary, usage: null };
+    };
+    const resumed = await executeFlowGraph({
+      ...f.input, initialState: JSON.parse(JSON.stringify(held.finalState)), resumeReplyText: "Please review the manual resolution",
+    });
+    if (mode !== "inspect" && !deleted) {
+      expect(resumed.status, resumed.reason).toBe("waiting_input");
+      expect(resumed.finalState.nodes["verify-gate"]!.attempt).toBe(0);
+      expect(readFileSync(path.join(f.cwd, "old.txt"), "utf8")).toBe("original\n");
+      expect(resumed.reason).toMatch({
+        omit: /report|missing/i, drift: /drift/i, markers: /marker|invalid patch/i,
+        otherDeletion: /outside|conflict/i, falseDeletion: /exists|present/i,
+      }[mode]);
+      return;
+    }
+    expect(resumed.status, resumed.reason).toBe("completed");
+    expect(reviewed).toBe(true);
+    const receipt = Object.values(resumed.finalState.nodes).find(node => node.resolution)!.lastHandoff!;
+    expect(receipt.artifacts.every(artifact => artifact.role === "inspected")).toBe(true);
+    expect(f.store.getHandoff(receipt.id)?.artifacts).toEqual(receipt.artifacts);
+    expect(resumed.finalState.nodes["verify-gate"]!.lastGateEvidence?.testedCommitSha).toBe(resumed.mergedCommitSha!);
+    const expected = collectDeliveryExpectations(resumed.finalState);
+    if (deleted) {
+      expect(expected.expectedDeleted.has("old.txt")).toBe(true);
+      expect(existsSync(path.join(f.cwd, "old.txt"))).toBe(false);
+    } else {
+      expect(expected.expectedArtifacts.has("old.txt")).toBe(true);
+      expect(readFileSync(path.join(f.cwd, "old.txt"), "utf8")).toBe("resolved\n");
+    }
+  }, 15_000);
+}

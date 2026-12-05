@@ -84,7 +84,8 @@ export function createOmpRoleSessionRunner(
   const handoffSchema = kit.obj({
     verdict: kit.en(["ready", "needs_input", "rejected", "blocked"]), summary: kit.str(), toTarget: kit.str(), delegateNow: kit.bool(),
     delegationMode: kit.en(["advisory", "work_package"]), workPackageAcceptance: kit.arr(kit.str()), requestKey: kit.str(), replacesPackageId: kit.str(),
-    artifactPaths: kit.arr(kit.str()), verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str(), basis: kit.en(["verified_source", "executor_inference"]), impact: kit.str() }, ["claim", "evidenceRef"])),
+    artifactPaths: kit.arr(kit.str()), deletedFiles: kit.arr(kit.str()),
+    verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str(), basis: kit.en(["verified_source", "executor_inference"]), impact: kit.str() }, ["claim", "evidenceRef"])),
     openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()),
     escalationTarget: kit.en(["coordinator", "user"]), feedbackForUpstream: kit.str(), winnerNodeId: kit.str(),
     verificationScope: buildVerificationScopeSchema(kit, false), reworkCategory: kit.en(["goal_revision", "artifact_fix", "rubric_revision"]),
@@ -174,6 +175,7 @@ export function createOmpRoleSessionRunner(
               flowId: cur.stepCtx.flowId, stageId: cur.stageId, parentHandoffId: cur.stepCtx.upstreamHandoff?.id ?? null,
               toTarget: effectiveTarget, verdict: params.verdict, summary: params.summary,
               artifactPaths: params.artifactPaths, baselineSnapshot: cur.baselineSnap,
+              resolutionConflicts: cur.stepCtx.resolutionConflicts, deletedFiles: params.deletedFiles,
               baselineConfigSnapshot: cur.baselineConfigSnap, enforceConfigIntegrity: true,
               observedCalls: collectObservedCalls(), verifiedFacts: asVerifiedFacts(params.verifiedFacts),
               openRisks: params.openRisks, questionsForUser,

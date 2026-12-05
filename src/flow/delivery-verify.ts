@@ -1,3 +1,4 @@
+import { resolutionDelivery } from "./merge-handoff.ts";
 import { excludedBatchNodes } from "./swarm-selection.ts";
 import { lstatSync } from "node:fs";
 import path from "node:path";
@@ -27,7 +28,7 @@ function successfulReceipts(state: FlowMachineState) {
   const nodes = state.nodeOrder.filter(id => !excluded.has(id)).map((id) => state.nodes[id]!)
     .filter((rt) => rt.status === "succeeded" && rt.lastHandoff)
     .sort((a, b) => (a.endedAt ?? "").localeCompare(b.endedAt ?? "") || a.waveIndex - b.waveIndex);
-  return nodes.map((rt) => rt.lastHandoff!);
+  return nodes.map(rt => resolutionDelivery(rt.lastHandoff!, rt.resolution));
 }
 
 export function collectDeliveryExpectations(state: FlowMachineState): Expectations {

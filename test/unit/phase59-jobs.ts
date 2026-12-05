@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
+import { saveJobTx } from "../../src/core/store-jobs.ts";
+import { pruneJobFiles } from "../../src/jobs/job-lifecycle.ts";
 import { EnhanceStore } from "../../src/core/store.ts";
 import type { BackgroundJob } from "../../src/core/types.ts";
 import { cancelJobAsync, reconcileJobs, reconcileSingleJob, startBackgroundJob } from "../../src/jobs/runner.ts";
@@ -62,15 +64,20 @@ test("restart resumes a pending cancellation and cannot confuse a late exit rece
   } finally { peer.close(); }
 });
 
+function endedJob(cwd: string, jobId: string, i: number): BackgroundJob {
+  const dir = path.join(cwd, ".omp-enhance", "jobs");
+  return {
+    jobId, mandateId: null, hypothesisId: null, command: "true", cwd, pid: 0, pgid: 0,
+    logPath: path.join(dir, jobId + ".log"), exitFilePath: path.join(dir, jobId + ".exit"),
+    status: i % 2 ? "failed" : "completed", exitCode: i % 2, startedAt: new Date(0).toISOString(), endedAt: new Date(i).toISOString(),
+  };
+}
+
 test("schema 32 migration keeps history and GC only unlinks owned completed pairs beyond the newest 50", () => {
   const { cwd, store } = setup();
   const dir = path.join(cwd, ".omp-enhance", "jobs");
   mkdirSync(dir, { recursive: true });
-  const make = (jobId: string, i: number): BackgroundJob => ({
-    jobId, mandateId: null, hypothesisId: null, command: "true", cwd, pid: 0, pgid: 0,
-    logPath: path.join(dir, jobId + ".log"), exitFilePath: path.join(dir, jobId + ".exit"),
-    status: i % 2 ? "failed" : "completed", exitCode: i % 2, startedAt: new Date(0).toISOString(), endedAt: new Date(i).toISOString(),
-  });
+  const make = (jobId: string, i: number) => endedJob(cwd, jobId, i);
   for (let i = 0; i < 53; i++) {
     const job = make(String(i), i);
     store.saveJob(job);
@@ -125,15 +132,92 @@ test("copied job metadata cannot prune another project's logs even when its path
   const { store } = setup(), { cwd } = setup();
   const dir = path.join(cwd, ".omp-enhance", "jobs");
   mkdirSync(dir, { recursive: true });
-  for (let i = 0; i < 51; i++) {
-    const jobId = String(i);
-    store.saveJob({
-      jobId, mandateId: null, hypothesisId: null, command: "true", cwd, pid: 0, pgid: 0,
-      logPath: path.join(dir, jobId + ".log"), exitFilePath: path.join(dir, jobId + ".exit"),
-      status: "completed", exitCode: 0, startedAt: new Date(0).toISOString(), endedAt: new Date(i).toISOString(),
-    });
-  }
+  for (let i = 0; i < 51; i++) store.saveJob(endedJob(cwd, String(i), i));
   writeFileSync(path.join(dir, "0.log"), "foreign");
   reconcileJobs(store);
   expect(readFileSync(path.join(dir, "0.log"), "utf8")).toBe("foreign");
+});
+
+test("job GC shares retention across workspace aliases and canonical worktree paths", () => {
+  const { cwd } = setup();
+  // Model /var -> /private/var independently of the machine running the test.
+  const project = path.join(cwd, "private", "var", "project");
+  const alias = path.join(cwd, "var");
+  mkdirSync(project, { recursive: true });
+  symlinkSync(path.dirname(project), alias);
+  const linked = path.join(alias, "project");
+  const store = new EnhanceStore(path.join(linked, ".omp-enhance", "state.sqlite"));
+  cleanup.push(() => store.close());
+  const tree = path.join(linked, ".omp-enhance", "worktrees", "flow", "node");
+  mkdirSync(path.join(tree, ".omp-enhance", "jobs"), { recursive: true });
+  const old = endedJob(realpathSync(tree), "old", 1), fresh = endedJob(tree, "fresh", 2);
+  // The recorded path may use a different spelling than the job cwd.
+  old.exitFilePath = path.join(tree, ".omp-enhance", "jobs", "old.exit");
+  for (const job of [old, fresh]) {
+    store.saveJob(job);
+    writeFileSync(job.logPath, "log");
+    writeFileSync(job.exitFilePath, "exit");
+  }
+  pruneJobFiles(store, 1);
+  expect([old.logPath, old.exitFilePath].map(file => existsSync(file))).toEqual([false, false]);
+  expect([fresh.logPath, fresh.exitFilePath].map(file => existsSync(file))).toEqual([true, true]);
+});
+
+for (const redirect of ["worktrees", "jobs"]) {
+  test(`job GC refuses a redirected internal ${redirect} directory`, () => {
+    const { cwd, store } = setup(), outside = setup().cwd;
+    const trees = path.join(cwd, ".omp-enhance", "worktrees");
+    const tree = path.join(trees, "node");
+    const dir = path.join(tree, ".omp-enhance", "jobs");
+    const link = redirect === "worktrees" ? trees : dir;
+    mkdirSync(path.dirname(link), { recursive: true });
+    symlinkSync(outside, link);
+    if (redirect === "worktrees") mkdirSync(dir, { recursive: true });
+    const job = endedJob(tree, "preserve", 1);
+    store.saveJob(job);
+    writeFileSync(job.logPath, "foreign");
+    pruneJobFiles(store, 0);
+    expect(readFileSync(job.logPath, "utf8")).toBe("foreign");
+  });
+}
+
+test("job GC leaves a matching log symlink untouched", () => {
+  const { cwd, store } = setup(), job = endedJob(cwd, "linked", 1);
+  store.saveJob(job);
+  mkdirSync(path.dirname(job.logPath), { recursive: true });
+  const target = path.join(cwd, "other");
+  writeFileSync(target, "foreign");
+  symlinkSync(target, job.logPath);
+  pruneJobFiles(store, 0);
+  expect(readFileSync(job.logPath, "utf8")).toBe("foreign");
+});
+
+test("saveJob writes and preserves the cancellation timestamp through replacements", () => {
+  const { cwd, store } = setup(), job = endedJob(cwd, "cancel", 1);
+  const first = new Date(10).toISOString(), next = new Date(20).toISOString();
+  store.saveJob({ ...job, status: "cancelling", endedAt: null, mandateRev: 3, cancelRequestedAt: first });
+  expect(store.getJob(job.jobId)?.cancelRequestedAt).toBe(first);
+  store.saveJob({ ...job, status: "cancelled" });
+  expect(store.getJob(job.jobId)).toMatchObject({ cancelRequestedAt: first, mandateRev: 3 });
+  store.saveJob({ ...job, status: "cancelled", cancelRequestedAt: next });
+  expect(store.getJob(job.jobId)?.cancelRequestedAt).toBe(next);
+});
+
+test("saveJobTx tolerates legacy jobs without cancellation or revision columns", () => {
+  const { cwd, store } = setup(), job = endedJob(cwd, "legacy", 1);
+  store.saveJob({ ...job, mandateRev: 7 });
+  store.close();
+  const db = new Database(store.dbPath);
+  try {
+    db.exec("ALTER TABLE jobs DROP COLUMN cancel_requested_at");
+    saveJobTx(db, { ...job, status: "cancelled", cancelRequestedAt: new Date().toISOString() });
+    expect(db.query("SELECT status, mandate_rev FROM jobs").get()).toEqual({ status: "cancelled", mandate_rev: 7 });
+    const reservation: BackgroundJob = { ...job, jobId: "reserved", status: "running", endedAt: null };
+    saveJobTx(db, reservation);
+    saveJobTx(db, { ...reservation, pid: 321 });
+    expect(db.query("SELECT pid FROM jobs WHERE job_id = 'reserved'").get()).toEqual({ pid: 321 });
+    db.exec("ALTER TABLE jobs DROP COLUMN mandate_rev");
+    saveJobTx(db, { ...job, status: "failed" });
+    expect(db.query("SELECT status FROM jobs WHERE job_id = 'legacy'").get()).toEqual({ status: "failed" });
+  } finally { db.close(); }
 });

@@ -14,7 +14,7 @@ import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, Mandate, RoleSpec, VerificationCheckItem, VerificationEvidenceRecord } from "../core/types.ts";
 import { evaluateCheckAssertions } from "./check-assertions.ts";
 import { appendDecisionTrailRow } from "./decision-trail.ts";
-import { computeAncestorMap, computeDescendantMap, validateGraphPatch } from "./graph.ts";
+import { computeAncestorMap, computeDescendantMap, resolverRoleIssue, validateGraphPatch } from "./graph.ts";
 import { isFlowTerminal, transitionFlow } from "./machine.ts";
 import { cloneState } from "./machine-helpers.ts";
 export {
@@ -161,7 +161,7 @@ export function snapshotReferencedRoles(
 ): Record<string, RoleSpec> {
   const out: Record<string, RoleSpec> = existing ? { ...existing } : {};
   for (const n of spec.nodes) {
-    const id = n.kind === "merge" ? mergeResolverId(n.merge) : n.role;
+    const id = n.kind === "merge" ? mergeResolverId(n.merge, key => !!out[key] || roles.has(key)) : n.role;
     if (id && !out[id]) {
       const r = roles.get(id);
       if (r) out[id] = structuredClone(r);
@@ -189,11 +189,18 @@ export function applyLivePatchOnState(input: {
   const mergedRoles = new Map<string, RoleSpec>(liveRoles);
   // Internal batch patches supply only assigned workers. Freeze the optional
   // resolver from the parent catalog too. External patches use the live roster.
-  if (input.parkedNodeIds?.size) {
-    for (const node of input.patch.addNodes ?? []) {
-      const id = mergeResolverId(node.merge);
+  for (const node of input.patch.addNodes ?? []) {
+    if (node.kind !== "merge") continue;
+    const explicit = node.merge?.resolverRoleId;
+    if (input.parkedNodeIds?.size) {
+      const id = explicit ?? mergeResolverId(node.merge, key => mergedRoles.has(key) || input.baseRoles.has(key));
       const role = id && input.baseRoles.get(id);
       if (id && role && !mergedRoles.has(id)) mergedRoles.set(id, role);
+    }
+    // A historical snapshot can serve an existing node, never authorize a new explicit assignment.
+    if (explicit !== undefined) {
+      const issue = resolverRoleIssue(node.id, explicit, mergedRoles.get(explicit));
+      if (issue) return { result: { patched: false, invalidGraph: true, issues: [issue], error: issue.message } };
     }
   }
   for (const [id, r] of Object.entries(input.state.roleSnapshots ?? {})) mergedRoles.set(id, r);

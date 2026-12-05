@@ -1,4 +1,4 @@
-import { mergeResolverId } from "../core/graph-types.ts";
+import { usesMergeResolver } from "../core/graph-types.ts";
 import type { FlowCommand, FlowMachineState } from "../core/graph-types.ts";
 import type { ExecuteFlowGraphInput, WorktreeManagerLike } from "./executor.ts";
 import { computeAncestorMap } from "./graph.ts";
@@ -69,7 +69,7 @@ export async function prepareNodeMerge(
   if (checkout) return { ok: false as const, checkout, conflicts: checkout.conflicts, summary: "Merge still needs a resolution." };
   const parent = parkedParentWorkspace(state, cmd.nodeId, defaultCwd);
   const baseCommitSha = cmd.resolvedBase ?? (parent ? await forkParkedParent(manager, state, cmd.nodeId, defaultCwd) : cmd.baseCommitSha);
-  const retainConflict = Boolean(mergeResolverId(cmd.config));
+  const retainConflict = usesMergeResolver(cmd.config);
   const merged = await manager.prepareMergeCandidate({ cwd, flowId, nodeId: cmd.nodeId, sourceRefs: cmd.sourceRefs, baseCommitSha, retainConflict });
   if (parent && merged.ok && !signal.aborted && getState().nodes[cmd.nodeId]?.activeStageId === cmd.stageId) {
     if (!manager.advanceParkedParent) throw new Error("Cannot continue the parked Swarm parent on its candidate.");

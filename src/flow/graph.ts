@@ -1,3 +1,4 @@
+import { mergeResolverId } from "../core/graph-types.ts";
 import type { FlowGraphPatch, FlowGraphSpec, FlowLeaseMode, FlowNodeSpec, GraphValidationIssue, GraphValidationResult, WorkspaceMode } from "../core/graph-types.ts";
 import { isInternalRole, isRoleReadOnly } from "../core/policy.ts";
 import { globScopesMayOverlap, resolveEffectiveWritableScope, resolveNodeEffectiveRole } from "../core/scope.ts";
@@ -32,6 +33,14 @@ export function computeDescendantMap(nodes: readonly FlowNodeSpec[]): Map<string
   return desc;
 }
 
+export function resolverRoleIssue(nodeId: string, id: string, role: RoleSpec | undefined): GraphValidationIssue | undefined {
+  const field = `Merge "${nodeId}" resolverRoleId "${id}"`;
+  if (!role) return { nodeId, code: "unknown_role", message: `${field} does not exist.` };
+  if (isInternalRole(role)) return { nodeId, code: "internal_role_forbidden", message: `${field} is internal.` };
+  if (isRoleReadOnly(role)) return { nodeId, code: "invalid_node_config", message: `${field} is read-only. Choose a writable role.` };
+  return undefined;
+}
+
 function validateNodeConfigs(
   nodes: readonly FlowNodeSpec[], byId: ReadonlyMap<string, FlowNodeSpec>, roles: ReadonlyMap<string, RoleSpec>,
   issues: GraphValidationIssue[], writableRoleByNode: Map<string, RoleSpec>,
@@ -60,6 +69,9 @@ function validateNodeConfigs(
         issues.push({ code: "invalid_repair_target", nodeId: node.id, message: `Gate "${node.id}" references unknown repairTargetNodeId "${node.gate.repairTargetNodeId}".` });
       }
     } else if (node.kind === "merge") {
+      const id = node.merge?.resolverRoleId;
+      const issue = id === undefined ? undefined : resolverRoleIssue(node.id, id, roles.get(id));
+      if (issue) issues.push(issue);
       if (node.join === "any") issues.push({ code: "invalid_node_config", nodeId: node.id, message: `Merge node "${node.id}" cannot use join="any" (all write sources must complete before merge).` });
       if (!node.merge?.sourceNodeIds?.length) issues.push({ code: "invalid_merge_source", nodeId: node.id, message: `Merge node "${node.id}" requires non-empty merge.sourceNodeIds.` });
       else for (const src of node.merge.sourceNodeIds) if (!byId.has(src)) issues.push({ code: "invalid_merge_source", nodeId: node.id, message: `Merge node "${node.id}" references unknown sourceNodeId "${src}".` });
@@ -210,7 +222,14 @@ export function validateFlowGraph(input: {
     policies,
     nodes: spec.nodes.map((n) => {
       const ws = effectiveWorkspaceByNode[n.id] ?? n.workspace ?? "inherit";
-      return { ...n, workspace: ws, ...(ws === "worktree" && n.parentGroupId ? { worktreeGroup: n.parentGroupId } : {}) };
+      const normalized = { ...n, workspace: ws, ...(ws === "worktree" && n.parentGroupId ? { worktreeGroup: n.parentGroupId } : {}) };
+      // Pin the chosen default so later patches and resumed flows cannot switch
+      // an existing merge to a newly installed dev. Missing defaults allow manual resolution.
+      if (n.kind === "merge" && n.merge && n.merge.resolverRoleId === undefined) {
+        const id = mergeResolverId(n.merge, key => roles.has(key));
+        if (id && !resolverRoleIssue(n.id, id, roles.get(id))) normalized.merge = { ...n.merge, resolverRoleId: id };
+      }
+      return normalized;
     }),
   };
   return { ok: issues.length === 0, issues, waveByNode, waves, effectiveWorkspaceByNode, hasWritableNodes, usesWorktree, leaseMode, ...(issues.length === 0 ? { normalizedSpec } : {}) };
