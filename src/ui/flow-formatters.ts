@@ -27,9 +27,11 @@ export function friendlySpecialistStatus(status: string): { glyph: string; label
   if (status === "running") return { glyph: "●", label: "处理中", color: "accent" };
   if (status === "waiting_input" || status === "needs_input") return { glyph: "?", label: "等你拍板", color: "warning" };
   if (status === "answered") return { glyph: "✓", label: "已答复", color: "muted" };
-  if (status === "completed" || status === "succeeded") return { glyph: "✓", label: "已交付", color: "success" };
+  if (status === "completed" || status === "succeeded" || status === "ready") return { glyph: "✓", label: "已交付", color: "success" };
+  if (status === "rejected") return { glyph: "↩", label: "已打回", color: "warning" };
   if (status === "failed" || status === "violation") return { glyph: "✕", label: "出错", color: "error" };
   if (status === "blocked") return { glyph: "!", label: "卡住", color: "warning" };
+  if (status === "aborted") return { glyph: "⏹", label: "已中止", color: "error" };
   if (status === "cancelled") return { glyph: "⏹", label: "已中止", color: "muted" };
   if (status === "skipped") return { glyph: "↷", label: "已跳过", color: "muted" };
   return { glyph: "○", label: "排队中", color: "muted" };

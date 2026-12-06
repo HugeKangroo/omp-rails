@@ -162,5 +162,5 @@ OMP 原生压缩完成后，前台在系统提示尾部追加当前 Mandate，�
 | 长作业与监督 | `jobs/runner`、`job-lifecycle`、`supervisor`。宿主会话中的进展采样和取消联动见 `omp/session` |
 | 宿主命令和工具 | `omp/commands`、`tools`、`flow-tool`、`flow-tool-start`、`flow-actions`、`flow-log-tail`、`flow-schema`、`graph-dispatch`、`workflow-fg`。四个 Flow 工具分别是 `enhance_flow_start`、`enhance_flow_status`、`enhance_flow_steer`、`enhance_flow_control` |
 | 跨项目与会话 | `omp/hub`、`hub-helpers`、`hub-outbox`、`workspace`、`trust`、`session`、`session-pool`、`session-delegation`、`agent-inheritance` |
-| 输入、投递与关联复验 | `omp/flow-input-sync`、`omp/proxy-answer`（待答门禁与引用核验）、`flow-delivery`、`delivery-projection`、`delivery-inventory`、`flow-scope-sync`、`cross-flow-lineage` |
+| 输入、投递与关联复验 | `omp/flow-input-sync`、`omp/proxy-answer`（待答门禁与引用核验）、`flow-delivery`、`settlement-context`、`settlement-receipts`、`delivery-projection`、`delivery-inventory`、`flow-scope-sync`、`cross-flow-lineage` |
 | 面板、状态与按键 | `ui/flow-room`、`flow-action-drawer`、`flow-graph-view`、`flow-cards`、`flow-formatters`、`keymap`、`overlay-actions`、`overlay-hints`、`kit`。同时检查宿主键位解析、宽字符排版与终端实际输入 |

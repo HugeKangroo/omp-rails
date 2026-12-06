@@ -44,7 +44,10 @@ function loadCheckpointActiveEnvelopes(targetWs: ManagedWorkspace, cp: Persisted
   return { envelopes: publishedEnvelopes(cp.machineStateJson, active), snap };
 }
 
-function extractIndependentBaselineChecks(cwd: string, cp: PersistedFlowCheckpoint, envelopes: readonly HandoffEnvelope[], independentRoles: ReadonlySet<string>, inheritedChecks?: readonly VerificationCheckItem[]): VerificationCheckItem[] {
+function extractIndependentBaselineChecks(
+  cwd: string, cp: PersistedFlowCheckpoint, envelopes: readonly HandoffEnvelope[], independentRoles: ReadonlySet<string>,
+  inheritedChecks?: readonly VerificationCheckItem[], implicit = false,
+): VerificationCheckItem[] {
   const agg = aggregatePendingVerification(envelopes, { inheritedChecks, independentRoles }), seeds: VerificationCheckItem[] = [];
   const verifiedByPath = new Map<string, { sha256: string; verifierId: string }>(), deliveredPaths = new Map<string, string>();
   for (const env of envelopes) {
@@ -69,8 +72,14 @@ function extractIndependentBaselineChecks(cwd: string, cp: PersistedFlowCheckpoi
   for (const c of agg.checks) {
     if (c.status !== "passed") continue;
     const cPath = c.artifactPath ? normalizeRelPath(c.artifactPath) : "";
+    // Implicit same-session lineage seals delivered files via a single independent_verify check
+    // (avoiding ad-hoc check snowballing) while preserving path-bound checks on read-only inputs.
+    if (implicit && (!cPath || (deliveredPaths.has(cPath) && c.id !== "independent_verify"))) continue;
     let cleaned = c;
-    if (cPath && !deliveredPaths.has(cPath) && c.inputDigests) {
+    if (implicit && c.inputDigests) {
+      const { inputDigests: _drop, ...rest } = c;
+      cleaned = rest;
+    } else if (cPath && !deliveredPaths.has(cPath) && c.inputDigests) {
       const filtered = Object.fromEntries(Object.entries(c.inputDigests).filter(([k]) => !deliveredPaths.has(normalizeRelPath(k))));
       const { inputDigests: _drop, ...rest } = c;
       cleaned = Object.keys(filtered).length > 0 ? { ...rest, inputDigests: filtered } : rest;
@@ -112,7 +121,9 @@ export function resolveCrossFlowLineageContext(
   for (const cp of candidates) {
     const { envelopes, snap } = loadCheckpointActiveEnvelopes(targetWs, cp);
     const indepRoles = collectIndependentRoleIds(targetWs.roles, snap.roleSnapshots);
-    const rawSeeds = extractIndependentBaselineChecks(targetWs.cwd, cp, envelopes, indepRoles, snap.inheritedVerificationChecks);
+    const rawSeeds = extractIndependentBaselineChecks(
+      targetWs.cwd, cp, envelopes, indepRoles, explicitId ? snap.inheritedVerificationChecks : undefined, !explicitId,
+    );
     let contributed = false;
     for (const seed of rawSeeds) {
       const p = seed.artifactPath ? normalizeRelPath(seed.artifactPath) : "";

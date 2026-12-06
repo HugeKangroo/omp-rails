@@ -14,7 +14,7 @@ import {
   areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, proxyHumanOnlyReason, transitionFlow,
 } from "../flow/machine.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
-import { buildFlowRecoverySummary, flowSnapshotSignature, type FlowRecoverySummary } from "../flow/state-helpers.ts";
+import { buildFlowRecoverySummary, completedStageEnvelopes, flowSnapshotSignature, type FlowRecoverySummary } from "../flow/state-helpers.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import { discoverRolesWithDiagnostics } from "../roles/loader.ts";
 import { reportInventory } from "./delivery-inventory.ts";
@@ -147,9 +147,10 @@ export function decorateFlowDeliveryPayload<T extends object>(
 ): T {
   const rec = payload as Record<string, unknown>;
   if (rec.status !== "completed") return payload;
-  const fromSteps = Array.isArray(rec.steps) ? (rec.steps as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope) : [];
-  const fromStages = Array.isArray(rec.stages) ? (rec.stages as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope) : [];
+  const fromSteps = Array.isArray(rec.steps) ? completedStageEnvelopes(rec.steps as Array<{ stageId?: string; envelope?: HandoffEnvelope | null }>) : [];
+  const fromStages = Array.isArray(rec.stages) ? completedStageEnvelopes(rec.stages as Array<{ stageId?: string; envelope?: HandoffEnvelope | null }>) : [];
   const finalEnv = rec.finalEnvelope as HandoffEnvelope | null | undefined;
+  if (finalEnv?.verdict === "rejected") return payload;
   const inherited = opts?.inheritedChecks ?? (Array.isArray(rec.inheritedVerificationChecks) ? (rec.inheritedVerificationChecks as VerificationCheckItem[]) : undefined);
   const reusedSet = opts?.reusedHandoffIds ?? (Array.isArray(rec.reusedHandoffIds) ? new Set(rec.reusedHandoffIds as string[]) : undefined);
   const envelopes = filterActiveRevisionEnvelopes(dedupeEnvelopes([...(opts?.extraEnvelopes ?? []), ...fromSteps, ...fromStages, finalEnv]), opts?.targetRev, reusedSet);
@@ -246,8 +247,8 @@ export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: bo
   const gNodes = snap.graphSnapshot?.nodes;
   const graphProgress = gNodes?.length ? { done: gNodes.filter((n) => n.status === "succeeded" || n.status === "skipped").length, total: gNodes.length } : undefined;
   const reusedSet = snap.reusedHandoffIds?.length ? new Set(snap.reusedHandoffIds) : undefined;
-  const agg = snap.status === "completed"
-    ? aggregatePendingVerification(filterActiveRevisionEnvelopes(dedupeEnvelopes(snap.stages.map((s) => s.envelope)), undefined, reusedSet), { inheritedChecks: snap.inheritedVerificationChecks, cwd, target: snap.graphSnapshot, independentRoles: collectIndependentRoleIds(undefined, snap.roleSnapshots) })
+  const agg = snap.status === "completed" && snap.stages.at(-1)?.envelope?.verdict !== "rejected"
+    ? aggregatePendingVerification(filterActiveRevisionEnvelopes(dedupeEnvelopes(completedStageEnvelopes(snap.stages)), undefined, reusedSet), { inheritedChecks: snap.inheritedVerificationChecks, cwd, target: snap.graphSnapshot, independentRoles: collectIndependentRoleIds(undefined, snap.roleSnapshots) })
     : null;
   const pendingVerification = agg?.pending ?? [];
   const failedChecks = agg?.failedChecks.map((c) => c.id) ?? [];

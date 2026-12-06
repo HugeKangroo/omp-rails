@@ -36,7 +36,9 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
   const hub = createWorkspaceHub(pi, options);
   const fgWorkflow = new ForegroundWorkflowController();
   const compactedSessions = new Set<string>();
-  pi.on("context", (event: any, ctx: any) => projectWaitingContext(event.messages, () => hub.listWorkspaces(), () => sessionKey(ctx)));
+  pi.on("context", (event: any, ctx: any) => projectWaitingContext(event.messages, () => {
+    try { return hub.hydrateTrackedWorkspaces(hub.getWorkspace(ctx), ctx); } catch { return hub.listWorkspaces(); }
+  }, () => sessionKey(ctx)));
   pi.on("session_compact", (_ev: unknown, ctx: any) => {
     if (!isHostSubagentSession(ctx)) compactedSessions.add(sessionKey(ctx));
   });

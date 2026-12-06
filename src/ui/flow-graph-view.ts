@@ -177,15 +177,15 @@ export function isCoordinatorOnlyWaiting(snap: Pick<FlowRoomSnapshot, "status" |
 }
 
 export function taskPriorityRank(snap: FlowRoomSnapshot, pendingCount: number): number {
-  if (snap.status === "waiting_input") return isCoordinatorOnlyWaiting(snap) ? 2 : 0;
+  if (snap.status === "waiting_input") return isCoordinatorOnlyWaiting(snap) ? 1 : 0;
+  if (snap.status === "running") return 1;
   const rejectedAudit = snap.status === "completed" && snap.stages.at(-1)?.envelope?.verdict === "rejected";
   if (
     rejectedAudit
     || ["failed", "violation", "interrupted", "blocked", "rejected_max_rounds", "stagnated", "aborted_by_supervisor"].includes(snap.status)
   ) {
-    return 1;
+    return 2;
   }
-  if (snap.status === "running") return 2;
   if (snap.status === "completed" && pendingCount > 0) return 3;
   if (snap.status === "completed") return 4;
   return 5;
