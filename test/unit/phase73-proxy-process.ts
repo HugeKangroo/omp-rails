@@ -1,3 +1,4 @@
+import { projectWaitingContext } from "../../src/omp/settlement-context.ts";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
@@ -28,7 +29,10 @@ if (import.meta.main) {
       appendFileSync(transcript, JSON.stringify({ message }) + "\n");
       if (mode === "exit-during-visible-receipt") process.exit(76);
     }
-    if (message.customType === "omp-enhance-flow-event") emitted.resolve(message.content);
+    if (message.customType === "omp-enhance-flow-event") {
+      const context = projectWaitingContext([message], () => [ws], () => window);
+      emitted.resolve(String(context?.messages[0]?.content ?? message.content));
+    }
   } };
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const hub = createWorkspaceHub(pi, {

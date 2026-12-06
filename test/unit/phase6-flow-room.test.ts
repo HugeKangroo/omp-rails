@@ -509,7 +509,9 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(wakeEvent.msg.display).toBe(false);
     expect(wakeEvent.msg.excludeFromContext).toBe(false);
     expect(wakeEvent.msg.content).toContain("waiting_input");
-    expect(wakeEvent.msg.content).toContain("Use SQLite or Postgres for Project B?");
+    expect(wakeEvent.msg.content).not.toContain("enhance_flow_control");
+    const projected = await handlers.get("context")![0]!({ messages: [wakeEvent.msg] }, ctx);
+    expect(projected.messages[0].content).toContain("Use SQLite or Postgres for Project B?");
     expect(wakeEvent.opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
 
     // Medium-3: Multi-project aboveEditor widget renders BOTH running cwdA (●) and waiting_input cwdB (?) simultaneously!

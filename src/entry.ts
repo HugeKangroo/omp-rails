@@ -15,6 +15,7 @@ import { registerEnhanceCommands } from "./omp/commands.ts";
 import { isAdvisorAgentCtx } from "./omp/flow-input-sync.ts";
 import { adaptOmpHost, modelSettingsReader, toolExecutionEvents, toolExpansionHint, trackHostToolEvent } from "./omp/host-adapter.ts";
 import { createWorkspaceHub } from "./omp/hub.ts";
+import { projectWaitingContext } from "./omp/settlement-context.ts";
 import { projectForegroundPrompt, readForegroundTaskAnchor, tryTaskAnchorProjection } from "./omp/task-anchor.ts";
 import { registerEnhanceTools } from "./omp/tools.ts";
 import { ForegroundWorkflowController } from "./omp/workflow-fg.ts";
@@ -35,6 +36,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
   const hub = createWorkspaceHub(pi, options);
   const fgWorkflow = new ForegroundWorkflowController();
   const compactedSessions = new Set<string>();
+  pi.on("context", (event: any, ctx: any) => projectWaitingContext(event.messages, () => hub.listWorkspaces(), () => sessionKey(ctx)));
   pi.on("session_compact", (_ev: unknown, ctx: any) => {
     if (!isHostSubagentSession(ctx)) compactedSessions.add(sessionKey(ctx));
   });

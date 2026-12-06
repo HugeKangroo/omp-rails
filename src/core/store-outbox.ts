@@ -282,6 +282,15 @@ const matchesRecipient = `(? IS NULL OR o.recipient_session_id = ? OR (o.recipie
   SELECT 1 FROM flow_settlement_outbox named WHERE named.flow_id = o.flow_id
     AND named.settlement_key = o.settlement_key AND named.recipient_session_id != '__default__')))`;
 
+// Only the current, addressed waiting settlement can supply instructions to a host turn.
+export function readWaitingReport(db: Database | null, flowId: string, key: string, sid: string): string | undefined {
+  if (!db || !hasTable(db, "flow_settlement_outbox")) return;
+  const row = db.query(`SELECT o.report_text AS report FROM flow_settlement_outbox o JOIN flow_runs f USING(flow_id)
+    WHERE o.flow_id = ? AND o.settlement_key = ? AND f.status = 'waiting_input' AND f.settled_event_key = o.settlement_key
+      AND ${matchesRecipient} LIMIT 1`).get(flowId, key, sid, sid) as { report: string } | null;
+  return row?.report;
+}
+
 export function hasUndeliveredOutbox(db: Database, sid?: string | null): boolean {
   if (hasTable(db, "flow_settlement_outbox")) {
     const recipient = sid ? normalizeRecipientSessionId(sid) : null;

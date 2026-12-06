@@ -243,7 +243,11 @@ workflow:
     const eventMsgs = () => h.sentMessages.filter((m) => m.msg?.customType === "omp-enhance-flow-event");
     for (let i = 0; i < 40 && eventMsgs().length < 1; i++) await Bun.sleep(15);
     expect(eventMsgs()).toHaveLength(1);
-    expect(eventMsgs()[0]!.msg.content).toContain("确认第一步？");
+    const current = async (index: number) => {
+      const projected = await h.emit("context", { messages: [eventMsgs()[index]!.msg] }, ctx);
+      return projected.messages[0].content;
+    };
+    expect(await current(0)).toContain("确认第一步？");
 
     const flowId = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("l1", { list: true }, null, null, ctx)).content[0].text).flows[0].flowId as string;
     const snap1 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st1", { flowId }, null, null, ctx)).content[0].text);
@@ -258,7 +262,8 @@ workflow:
     }, null, null, ctx);
     for (let i = 0; i < 40 && eventMsgs().length < 2; i++) await Bun.sleep(15);
     expect(eventMsgs()).toHaveLength(2);
-    expect(eventMsgs()[1]!.msg.content).toContain("确认第二步？");
+    expect(await current(1)).toContain("确认第二步？");
+    expect(await current(0)).not.toContain("确认第一步？");
     const snap2 = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("st2", { flowId }, null, null, ctx)).content[0].text);
     expect(computeSettlementKey(snap2)).not.toBe(key1a);
 

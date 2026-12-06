@@ -368,7 +368,9 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
     expect(sentCalls.some((c) => c.msg.customType === "omp-enhance-room")).toBe(false);
     const evA = sentCalls.find((c) => c.msg.customType === "omp-enhance-flow-event")!;
     expect(evA.opts.triggerTurn).toBe(true);
-    expect(evA.msg.content).toContain("Questions for user:");
+    const project = async (message: unknown) => (await hooks.get("context")![0]!({ messages: [message] }, ctx)).messages[0].content;
+    expect(evA.msg.content).not.toContain("enhance_flow_control");
+    expect(await project(evA.msg)).toContain("Questions for user:");
 
     for (const fn of hooks.get("before_agent_start") ?? []) await fn({ triggerReason: "extension", messages: branchEntries }, ctx);
 
@@ -396,8 +398,9 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
     for (let i = 0; i < 40 && !sentCalls.some((c) => c.msg.customType === "omp-enhance-flow-event"); i += 1) await Bun.sleep(10);
 
     const evB = sentCalls.find((c) => c.msg.customType === "omp-enhance-flow-event")!;
-    expect(evB.msg.content).toContain('Questions for coordinator (escalationTarget="coordinator"):');
-    expect(evB.msg.content).toContain('evidenceRef="<verified reference>"');
+    const currentReport = await project(evB.msg);
+    expect(currentReport).toContain('Questions for coordinator (escalationTarget="coordinator"):');
+    expect(currentReport).toContain('evidenceRef="<verified reference>"');
     expect(sentCalls.some((c) => c.msg.customType === "omp-enhance-room")).toBe(false);
 
     // Indirect Advisor turn MUST remain hard-blocked even on escalationTarget="coordinator"!
@@ -416,7 +419,7 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
     for (const fn of hooks.get("agent_end") ?? []) await fn({}, ctx);
     for (const fn of hooks.get("before_agent_start") ?? []) await fn({ triggerReason: "extension", messages: branchEntries }, ctx);
     const coordResumed = JSON.parse((await tools.get("enhance_flow_control")!.execute("rB-coord", {
-      action: "resume", flowId: startB.flowId, questionKey: /questionKey="([^"]+)"/.exec(evB.msg.content)?.[1],
+      action: "resume", flowId: startB.flowId, questionKey: /questionKey="([^"]+)"/.exec(currentReport)?.[1],
       message: "优先使用 config/prod.yaml", proxyBasis: "user_mandate", evidenceRef: "优先使用 config/prod.yaml", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(coordResumed.status).toBe("completed");

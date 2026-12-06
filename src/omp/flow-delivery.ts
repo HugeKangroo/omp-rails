@@ -1,3 +1,4 @@
+import { waitingReceiptText } from "./settlement-context.ts";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
@@ -437,7 +438,7 @@ export function deliverClaimedOutboxRecords(input: {
       : stored ?? (current ??= captureUserTranscriptCursor(input.ctx));
     const waitingGuard = origin && cursor && (!stored || cursor.count < stored.count)
       ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey } : undefined;
-    return { ws, rec, id, receipt, retired, historical, cursor, waitingGuard };
+    return { ws, rec, id, receipt, retired, historical, waiting, cursor, waitingGuard };
   }));
   const toEmit = items.filter(it => !it.receipt && !it.retired);
   if (toEmit.length) {
@@ -448,8 +449,11 @@ export function deliverClaimedOutboxRecords(input: {
     for (const { rec, id, cursor } of toEmit) {
       if (cursor) waitingCursors[flowCounts.get(rec.flowId) === 1 ? rec.flowId : id] = { count: cursor.count, lastUserTurnKey: cursor.lastUserTurnKey };
     }
-    const reports = toEmit.map(it => it.historical ? historicalSettlementReport(it.rec.flowId, it.rec)
-      : annotateOutboxReportWithLiveDrift(it.ws, it.rec));
+    const reports = toEmit.map(it => {
+      if (it.historical) return historicalSettlementReport(it.rec.flowId, it.rec);
+      if (it.waiting) return waitingReceiptText(it.id);
+      return annotateOutboxReportWithLiveDrift(it.ws, it.rec);
+    });
     const report = reports.join("\n\n---\n\n");
     const wakeCoordinator = toEmit.some(it => !it.historical);
     if (!input.emit(report, input.fgWs, input.ctx, toEmit.map(it => it.id), waitingCursors, reports, wakeCoordinator)) {

@@ -1,4 +1,5 @@
 import { persistedFlowEvents, readSyncReceipts, settlementEventId } from "./settlement-receipts.ts";
+import { projectWaitingContext } from "./settlement-context.ts";
 import { randomUUID } from "node:crypto";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { canRoleDispatch } from "../core/policy.ts";
@@ -123,7 +124,10 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     for (const [index, report] of reports.entries()) {
       const noticeKey = JSON.stringify([session(originWs, ctx), eventIds?.[index]]);
       if (ctx?.hasUI && typeof ctx.ui?.notify === "function" && !notifiedWhileUndelivered.has(noticeKey)) {
-        const firstLine = report.trimStart().split("\n", 1)[0] || "后台任务状态已更新";
+        const item = { customType: "omp-enhance-flow-event", content: report, details: { eventIds: [eventIds?.[index]] } };
+        const live = projectWaitingContext([item], () => hub().listWorkspaces(), () => session(originWs, ctx));
+        const text = live?.messages[0]?.content;
+        const firstLine = (typeof text === "string" ? text : report).trimStart().split("\n", 1)[0] || "后台任务状态已更新";
         try {
           ctx.ui.notify(`[omp-enhance] ${firstLine.slice(0, 120)} · 请在主会话处理，详情见 /flow`, "info");
           if (!delivered) notifiedWhileUndelivered.add(noticeKey);

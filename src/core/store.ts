@@ -29,7 +29,7 @@ import {
 import {
   backfillLegacyOutboxTx, claimUndeliveredOutboxTx, commitWaitingResumeReplyTx,
   computeSettlementKey, confirmOutboxDeliveredTx, enqueueSettlementOutboxTx, reserveSyncSettlementTx, SyncSettlementPresenter, type SyncSettlementReceipt, type SyncReceiptEvidence,
-  hasUndeliveredOutbox, listUndeliveredOutboxQuery, migrateColumnsTx, OUTBOX_SCHEMA_INDEXES,
+  readWaitingReport, hasUndeliveredOutbox, listUndeliveredOutboxQuery, migrateColumnsTx, OUTBOX_SCHEMA_INDEXES,
   OUTBOX_SCHEMA_TABLE, type OutboxRecord, releaseOutboxClaimTx, openSettlementWait, retrySettlementWrite, type WaitingGuardPatch,
 } from "./store-outbox.ts";
 import {
@@ -462,6 +462,7 @@ export class EnhanceStore {
       recipientSessionIds: originSessionId ? [originSessionId] : undefined, waitingGuard, historicalReport: opts?.historicalReport,
     }));
   }
+  currentWaitingReport(flowId: string, key: string, sid: string) { return readWaitingReport(this.readConn(0), flowId, key, sid); }
   settlementWait(flowId: string, sid: string, runToken: string | null) {
     return openSettlementWait(flowId, sid, runToken, () => this.readConn(0), f => {
       if (!this.runImmediateWrite(true, false, db => { f(db); return true; })) throw new Error("Flow settlement store unavailable.");

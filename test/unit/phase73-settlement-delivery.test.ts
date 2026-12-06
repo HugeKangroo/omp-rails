@@ -1,3 +1,4 @@
+import { projectWaitingContext } from "../../src/omp/settlement-context.ts";
 import { confirmHostSyncResults, reserveSyncResult } from "../../src/omp/settlement-receipts.ts";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -60,7 +61,9 @@ function fixture(ask = false) {
       return JSON.parse(result.content[0]!.text);
     };
     return {
-      ws, events, wakeups, replay: () => hub.replayUndeliveredSettlements(ctx, ws),
+      ws, events, wakeups,
+      projectEvents: () => projectWaitingContext(branch, () => [ws], () => sid)?.messages.map(m => m.content),
+      replay: () => hub.replayUndeliveredSettlements(ctx, ws),
       start: (wait = false) => call("enhance_flow_start", { roles: ["reviewer"], goal: "Review both dates", wait }),
       resume: (flowId: string, questionKey: string) => call("enhance_flow_control", { action: "resume", flowId, wait: true,
         message: "Use both dates", proxyBasis: "user_mandate", evidenceRef: "Review both dates", questionKey,
@@ -504,7 +507,8 @@ describe("settlement belongs to the session waiting for this run", () => {
       expect(result.deliveryState).toBe("settlement_notification");
       expect(result.finalEnvelope).toBeUndefined();
       expect(other.events).toHaveLength(1);
-      expect(other.events[0]).toContain("Which dates?");
+      expect(other.events[0]).not.toContain("enhance_flow_control");
+      expect(other.projectEvents()?.at(-1)).toContain("Which dates?");
       expect(b.replay()).toBe(0);
     } finally { off(); await f.close(); }
   });
