@@ -190,6 +190,7 @@ export interface UserTranscriptCursor {
   count: number;
   lastUserTurnKey: string;
   lastUserText: string;
+  lastUserAt?: number;
 }
 
 function extractEntryText(msg: any): string {
@@ -231,8 +232,8 @@ export function isHostSubagentSession(ctx: any): boolean {
   return false;
 }
 
-export function captureUserTranscriptCursor(ctx: any): UserTranscriptCursor | null {
-  const fn = ctx?.sessionManager?.getBranch ?? ctx?.sessionManager?.getEntries;
+export function captureUserTranscriptCursor(ctx: any, activeBranchOnly = false): UserTranscriptCursor | null {
+  const fn = ctx?.sessionManager?.getBranch ?? (!activeBranchOnly && ctx?.sessionManager?.getEntries);
   if (typeof fn !== "function") return null;
   try {
     const entries: any[] = fn.call(ctx.sessionManager) ?? [];
@@ -241,7 +242,7 @@ export function captureUserTranscriptCursor(ctx: any): UserTranscriptCursor | nu
     let lastMsg: any = null;
     for (const e of entries) {
       const m = e?.type === "message" ? e.message : e;
-      if (m?.role === "user") { count += 1; lastEntry = e; lastMsg = m; }
+      if (m?.role === "user" && !m.customType && !e?.customType) { count += 1; lastEntry = e; lastMsg = m; }
     }
     if (count === 0) return { count: 0, lastUserTurnKey: "empty:0", lastUserText: "" };
     const lastUserText = extractEntryText(lastMsg);
@@ -249,7 +250,12 @@ export function captureUserTranscriptCursor(ctx: any): UserTranscriptCursor | nu
       .update(JSON.stringify({ id: typeof lastEntry?.id === "string" ? lastEntry.id : null, text: lastUserText }))
       .digest("hex")
       .slice(0, 16);
-    return { count, lastUserTurnKey: `u:${count}:${digest}`, lastUserText };
+    // Only the active branch attests which human message belongs to this turn.
+    // Preserve the original message time when the host later appends its wrapper.
+    const timestamp = lastMsg.timestamp ?? lastEntry.timestamp;
+    const at = typeof timestamp === "number" ? timestamp : typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
+    const dated = fn === ctx.sessionManager.getBranch && Number.isFinite(at);
+    return { count, lastUserTurnKey: `u:${count}:${digest}`, lastUserText, ...(dated ? { lastUserAt: at } : {}) };
   } catch { return null; }
 }
 

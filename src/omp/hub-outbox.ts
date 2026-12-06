@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { canRoleDispatch } from "../core/policy.ts";
+import { safeParseObject } from "../core/store-schema.ts";
 import {
   captureProcessStartToken, computeSettlementKey, isSqliteBusyError, type OutboxRecord, type WaitingGuardPatch,
 } from "../core/store.ts";
@@ -280,14 +281,25 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     };
 
   function isSelfResumeBlockedDuringWakeup(flowId: string, ctx?: any): boolean {
-    const current = captureUserTranscriptCursor(ctx);
-    if (!current) return false;
     const ws = hub().findWorkspaceByFlowId(flowId, ctx) ?? (ctx ? hub().getWorkspace(ctx) : undefined);
     const sid = ws ? session(ws, ctx) : "__default__";
     const cp = ws && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
     const origin = !cp?.originSessionId || sid === normalizeRecipientSessionId(cp.originSessionId);
+    const peerWaiting = !origin && (cp?.status === "waiting_input" || cp?.cancelledFromStatus === "waiting_input");
+    const current = captureUserTranscriptCursor(ctx, peerWaiting);
+    if (!current) return peerWaiting;
     if (cp?.waitingConsumedTurnKey === current.lastUserTurnKey) return true;
     if (!origin && current.count === 0) return true;
+    if (peerWaiting) {
+      const endedAt = safeParseObject<{ endedAt?: string }>(cp.snapshotJson)?.endedAt;
+      const issuedAt = Date.parse(endedAt ?? cp.updatedAt);
+      const at = current.lastUserAt;
+      if (at !== undefined && (at < issuedAt || at > Date.now())) return true;
+      // The in-memory emission may belong to another branch of this session.
+      const receipt = cp.settledEventKey && branchWaitingCursor(ctx, flowId, cp.settledEventKey);
+      if (receipt) return current.count <= receipt.count || current.lastUserTurnKey === receipt.lastUserTurnKey;
+      return !(at !== undefined && at > issuedAt);
+    }
     const saved = waitingCursors.get(`${sid}::${flowId}`);
     const emitted = saved && (!cp?.settledEventKey || saved.key === cp.settledEventKey) ? saved.cursor : null;
     const stored = origin && cp?.waitingUserMsgCount != null

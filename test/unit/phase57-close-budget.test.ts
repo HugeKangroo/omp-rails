@@ -47,7 +47,7 @@ function fixture(options: { paused?: boolean; unlinked?: boolean; raw?: string; 
   const paused = transitionFlow(running, { type: "FLOW_BUDGET_PAUSE", kind: "flow_cost", reason: "Confirm budget" }, now).state;
   const state = options.paused === false ? { ...running, status: "interrupted" as const } : paused;
   store.saveFlowCheckpoint({
-    cwd, flowId, mandateId: mandate.id, goal: mandate.goal, roleChain: ["worker"], status: state.status,
+    cwd, flowId, mandateId: mandate.id, originSessionId: sessionId, goal: mandate.goal, roleChain: ["worker"], status: state.status,
     currentIndex: 0, repairRound: 0, maxRepairRounds: 2, lastHandoffId: null, updatedAt: now, snapshotJson: "{}",
     graphSpecJson: JSON.stringify(spec), machineStateJson: options.raw ?? JSON.stringify(state),
   });

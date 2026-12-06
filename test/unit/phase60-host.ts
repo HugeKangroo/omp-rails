@@ -58,7 +58,7 @@ function fixture(status: "waiting_input" | "blocked" | "interrupted" | "failed" 
   if (status === "waiting_input") rt.questionsForUser = ["是否继续？"];
   const save = (changes: Partial<FlowRoomSnapshot> = {}) => store.saveFlowCheckpoint({
     flowId, mandateId: mandate.id, goal, roleChain: state.nodeOrder, status, currentIndex: 0, repairRound: 0, maxRepairRounds: 1,
-    lastHandoffId: null, updatedAt: now(), graphSpecJson: JSON.stringify(spec), machineStateJson: JSON.stringify(state),
+    lastHandoffId: null, originSessionId: ctx.sessionManager.getSessionId(), updatedAt: now(), graphSpecJson: JSON.stringify(spec), machineStateJson: JSON.stringify(state),
     snapshotJson: JSON.stringify({ graphSnapshot: buildFlowGraphSnapshot(state), ...extra, ...changes }),
   });
   save();

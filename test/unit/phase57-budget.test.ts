@@ -223,7 +223,7 @@ describe("Wave 1 budget intent and accounting", () => {
     const state = paused.finalState;
     f.store.saveFlowCheckpoint({
       flowId: f.flowId, mandateId: f.mandate.id, goal: f.mandate.goal, cwd: f.cwd, roleChain: ["worker"],
-      status: "waiting_input", currentIndex: 0, repairRound: 0, lastHandoffId: state.lastHandoffId, maxRepairRounds: 2,
+      status: "waiting_input", originSessionId: "owner", currentIndex: 0, repairRound: 0, lastHandoffId: state.lastHandoffId, maxRepairRounds: 2,
       snapshotJson: "{}", machineStateJson: JSON.stringify(state), graphSpecJson: JSON.stringify(f.spec),
       updatedAt: new Date().toISOString(),
     });

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -36,6 +36,7 @@ afterEach(() => {
 });
 
 function makeTranscriptCtx(cwd: string, sessionId: string, userMessages: readonly string[]) {
+  const timestamp = Date.now();
   return {
     cwd,
     hasUI: false,
@@ -44,7 +45,7 @@ function makeTranscriptCtx(cwd: string, sessionId: string, userMessages: readonl
       getBranch: () => userMessages.map((text, idx) => ({
         id: `${sessionId}-u-${idx + 1}`,
         type: "message",
-        message: { role: "user", content: [{ type: "text", text }] },
+        message: { role: "user", content: [{ type: "text", text }], timestamp },
       })),
     },
   };
@@ -381,6 +382,8 @@ describe("Phase 32 — Complete Remediation Across All 3 GPT Reviews & Self-Audi
       resumed: false, awaitingUserReply: true,
     });
     // Window B with 2 user messages (count=2 < Window A's 6) succeeds in ONE ID-less group resume call!
+    const afterQuestion = Date.now() + 1;
+    using clock = spyOn(Date, "now").mockReturnValue(afterQuestion);
     const winBReply = makeTranscriptCtx(cwdTwoWin, "session-B", ["查看进度", "中文"]);
     const winBDone = await callTwoWin("resume", { flowId: startedTwoWin.flowId, message: "中文", wait: true }, winBReply);
     expect(winBDone.status).toBe("completed");
