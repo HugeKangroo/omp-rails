@@ -128,6 +128,13 @@ export function transitionFlow(
       evaluateFlowSettlement(next, commands, nowIso);
       return finish();
     }
+    case "FLOW_CONTINUE": {
+      if (next.status !== "running") return unchanged();
+      const hasReply = next.nodeOrder.some(id => next.nodes[id]?.pendingReplyText);
+      scheduleReadyNodes(next, commands, nowIso);
+      evaluateFlowSettlement(next, commands, nowIso, hasReply);
+      return finish();
+    }
     case "RECOVERY_INPUTS_LOST":
       if (!isFlowResumable(next.status) || !event.nodeIds.length) return unchanged();
       requireRecovery(next, event.nodeIds, commands, nowIso);
@@ -238,7 +245,7 @@ export function transitionFlow(
           }
           appendHumanReply(id, rt.questionPrompt, evalRes.decision);
         } else {
-          rt.status = "pending";
+          rt.status = event.proxyAnswer ? "ready" : "pending";
           rt.activeStageId = null;
           rt.lastError = null;
           rt.endedAt = null;
@@ -264,12 +271,13 @@ export function transitionFlow(
           }
         }
       }
-      // Commit the receipt and fuse before dispatching the specialist that can ask again.
-      if (event.proxyAnswer) commands.push({ type: "PERSIST_STATE", proxyAccepted: true });
       syncWorkPackagesOnState(next, nowIso);
+      // The lease transaction commits accepted replies while they are still pending dispatch.
+      if (event.proxyAnswer) return finish();
+      const hasPendingReply = next.nodeOrder.some(id => next.nodes[id]?.pendingReplyText);
       scheduleReadyNodes(next, commands, nowIso, replyByNode);
-      evaluateFlowSettlement(next, commands, nowIso, Boolean(event.targetNodeId));
-      return event.proxyAnswer ? { state: next, commands } : finish();
+      evaluateFlowSettlement(next, commands, nowIso, Boolean(event.targetNodeId) || hasPendingReply);
+      return finish();
     }
     case "FLOW_CANCEL": {
       if (isFlowTerminal(next.status)) return unchanged();

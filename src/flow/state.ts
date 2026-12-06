@@ -331,7 +331,7 @@ export class FlowRoomManager {
     this.endedAt = null; this.reason = undefined; this.controlStack = [];
     this.flowAbortController = new AbortController(); this.activeStageId = null; this.seq += 1;
     const now = new Date().toISOString();
-    const rec = recoverInterruptedMachineJson(this.machineStateJson, now);
+    const rec = confirmed?.proxy ? null : recoverInterruptedMachineJson(this.machineStateJson, now);
     if (rec) { this.machineStateJson = rec.machineStateJson; this.graphSnapshot = rec.graphSnapshot; }
     for (const st of this.stages) if (st.status === "running") { st.status = "aborted"; st.endedAt = now; st.activeTool = null; }
     const roleId = this.roleChain[this.currentIndex] ?? this.roleChain[0]!;

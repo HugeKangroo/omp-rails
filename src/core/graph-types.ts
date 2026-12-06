@@ -166,6 +166,7 @@ export interface FlowMachineState {
 
 export type FlowEvent =
   | { type: "FLOW_START" }
+  | { type: "FLOW_CONTINUE" }
   | { type: "RECOVERY_INPUTS_LOST"; nodeIds: string[] }
   | { type: "FLOW_RESUME"; proxyAnswer?: ProxyAnswerEvidence; replyText?: string; targetNodeId?: string; revision?: Extract<FlowEvent, { type: "MANDATE_REVISED" }> }
   | {
@@ -253,7 +254,7 @@ export type FlowCommand =
   | { type: "CLEANUP_WORKTREES"; flowId: string }
   | { type: "APPEND_BOARD"; entry: Omit<FlowBoardEntry, "seq" | "eventId" | "flowId" | "createdAt"> }
   | { type: "WAKE_COORDINATOR"; kind: "needs_input" | "settled" | "conflict"; summary: string; nodeId?: string }
-  | { type: "PERSIST_STATE"; proxyAccepted?: true };
+  | { type: "PERSIST_STATE" };
 
 export interface FlowGraphNodeView {
   nodeId: string; title: string; kind: NodeKind; role?: string; waveIndex: number; dependsOn: string[];

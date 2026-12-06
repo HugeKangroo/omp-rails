@@ -409,7 +409,11 @@ const DEFAULT_INTERRUPT_REASON = "上次进程中断，可在总秘书 (/coord) 
 export function markMachineStateInterrupted(state: FlowMachineState, ts: string, reasonOverride?: string): FlowMachineState {
   const nodes: FlowMachineState["nodes"] = {};
   for (const [id, rt] of Object.entries(state.nodes)) {
-    nodes[id] = rt.status === "running" ? { ...rt, status: "ready", activeStageId: null, sessionResidency: "disposed", endedAt: ts } : rt;
+    nodes[id] = rt.status === "running" ? {
+      ...rt, status: "ready", activeStageId: null, sessionResidency: "disposed", endedAt: ts,
+      // A retry of an interrupted dispatch carries the already accepted answer.
+      ...(rt.proxyAnswerCount && rt.lastReply ? { pendingReplyText: rt.lastReply } : {}),
+    } : rt;
   }
   const reason = reasonOverride ?? DEFAULT_INTERRUPT_REASON;
   return state.status === "running" ? { ...state, status: "interrupted", endedAt: ts, reason, nodes } : { ...state, nodes };

@@ -1,7 +1,6 @@
 import path from "node:path";
 import { checkFlowCapacity, reviewPolicyDefaults } from "./flow-runtime-policy.ts";
 import { hostTrust, modelSettingsReader, type OmpHostContext } from "./host-adapter.ts";
-import type { ProxyAnswerEvidence } from "../core/graph-types.ts";
 import { waitWithUserInput, type RegisterSyncWait, type SyncWaitHandle } from "./flow-input-sync.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { loadProjectDocSyncRules, type DocSyncRule } from "../core/doc-drift.ts";
@@ -48,7 +47,7 @@ export interface WorkspaceRuntime {
   resumeManagedFlow(
     ctx: any, background: boolean, signal?: AbortSignal, originWs?: ManagedWorkspace, targetFlowId?: string,
     opts?: {
-      proxyAnswer?: ProxyAnswerEvidence; onResumed?: () => void;
+      onResumed?: () => void;
       confirmed?: ConfirmedResume; pendingReply?: { sessionId: string; inputId: string }; targetNodeId?: string; replyText?: string;
       waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[]; preExistingWaitingIds?: string[];
     },
@@ -271,7 +270,7 @@ export function createManagedWorkspace(
     roles: RoleSpec[]; mandate: Mandate; initialHandoff: HandoffEnvelope | null; maxRepairRounds: number;
     startIndex?: number; initialRepairRound?: number; initialStageSeq?: number; initialLastRejectionSig?: string | null; pendingInputHeld?: boolean; signal?: AbortSignal;
     graphSpec?: FlowGraphSpec; graphValidation?: GraphValidationResult; resumeGraph?: boolean; resumeTargetNodeId?: string; resumeReplyText?: string;
-    preExistingWaitingIds?: string[]; proxyAnswer?: ProxyAnswerEvidence; onProxyAccepted?: () => void;
+    preExistingWaitingIds?: string[]; continueAcceptedReply?: boolean;
   }, register?: RegisterSyncWait): Promise<FlowRunResult | Record<string, unknown>> => {
     let isBackground = background;
     const toolSignal = execInput.signal, foreground = new AbortController();
@@ -309,7 +308,7 @@ export function createManagedWorkspace(
         const rawPersisted = isResume ? room.getPersistedMachineState() : null;
         for (const [k, v] of Object.entries(rawPersisted?.roleSnapshots ?? {})) effRoles.set(k, v);
         const migratedPersisted = rawPersisted ? migrateLegacySubStateMachine(rawPersisted, effRoles) : null;
-        let persistedState = migratedPersisted?.status === "running"
+        let persistedState = migratedPersisted?.status === "running" && !execInput.continueAcceptedReply
           ? markMachineStateInterrupted(migratedPersisted, new Date().toISOString())
           : migratedPersisted;
         let effSpec = persistedState?.spec ?? compiledFallback;
@@ -349,11 +348,11 @@ export function createManagedWorkspace(
         result = await executeFlowGraph({
           cwd, store, flowId, mandate: execInput.mandate, spec: effSpec, validation: val,
           runnerLeaseToken: room.publicationRunnerToken,
+          continueAcceptedReply: execInput.continueAcceptedReply,
           initialState: persistedState, roles: effRoles, enabledPacks: ws.settings.enabledPacks, runner: ws.runnerFor(fCtx),
           ...(execInput.resumeTargetNodeId ? { resumeTargetNodeId: execInput.resumeTargetNodeId } : {}),
           ...(execInput.resumeReplyText ? { resumeReplyText: execInput.resumeReplyText } : {}),
           initialHandoff: execInput.initialHandoff, observer: room.createObserver(fCtx), supervisor: ws.supervisorFor(fCtx),
-          proxyAnswer: execInput.proxyAnswer, onProxyAccepted: execInput.onProxyAccepted,
           signal, sessionPool, worktreeManager, onStateChange: (st, opts) => room.setGraphState(st, opts),
           getReuseAttestations: () => room.getPersistedMachineState()?.reuseAttestations,
           getLiveRoles: () => ws.refresh(fCtx),
@@ -543,7 +542,9 @@ export function createManagedWorkspace(
       });
       const wasPendingInputHeld = Boolean(cp?.status === "interrupted" && snapshotFromCheckpoint(cp, cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX));
       requireCapacity(originWs);
-      const plan = room.resumeFlow(c, targetFlowId, opts?.confirmed);
+      const confirmed = opts?.confirmed;
+      const plan = room.resumeFlow(c, targetFlowId, confirmed);
+      if (confirmed?.proxy) opts?.onResumed?.();
       if (opts?.waitingConsumedTurnKey && !store.isClosed()) { try { store.commitWaitingResumeReply(plan.flowId, { consumedTurnKey: opts.waitingConsumedTurnKey }); } catch {} }
       if (opts?.consumedReplySteerIds?.length && !store.isClosed()) { try { store.markFlowSteersConsumed(plan.flowId, opts.consumedReplySteerIds, "human-resume"); } catch {} }
       let mandate: Mandate, initialHandoff: HandoffEnvelope | null;
@@ -554,23 +555,18 @@ export function createManagedWorkspace(
           store.resolvePendingFlowInput(plan.flowId, { ...opts.pendingReply, classification: "supplement" });
         }
       } catch (setupErr) { room.failFlow(setupErr, c); throw setupErr; }
-      let onProxyAccepted: (() => void) | undefined;
-      const accepted = opts?.proxyAnswer ? new Promise<void>(resolve => {
-        onProxyAccepted = () => { opts.onResumed?.(); resolve(); };
-      }) : undefined;
       const p = runFlowTask(c, originWs ?? ws, background, plan.flowId, {
         roles: rList, mandate, initialHandoff, maxRepairRounds: plan.maxRepairRounds,
         startIndex: plan.startIndex, initialRepairRound: plan.repairRound, initialStageSeq: plan.initialStageSeq,
         initialLastRejectionSig: plan.lastRejectionSig, ...(wasPendingInputHeld ? { pendingInputHeld: true } : {}), signal,
-        proxyAnswer: opts?.proxyAnswer, onProxyAccepted,
+        continueAcceptedReply: Boolean(confirmed?.proxy),
         ...(persistedSpec ? { graphSpec: persistedSpec, resumeGraph: true } : {}),
         ...(opts?.targetNodeId ? { resumeTargetNodeId: opts.targetNodeId } : {}),
-        ...(opts?.replyText ? { resumeReplyText: opts.replyText } : {}),
+        ...(!confirmed?.proxy && opts?.replyText ? { resumeReplyText: opts.replyText } : {}),
         ...(opts?.preExistingWaitingIds ? { preExistingWaitingIds: opts.preExistingWaitingIds } : {}),
       });
       if (!background) return await p;
       const receipt = { resumed: true, flowId: plan.flowId, cwd, startIndex: plan.startIndex, background: true, status: "running", roleChain: plan.roleChain } as const;
-      if (accepted) return await Promise.race([p, accepted.then(() => receipt)]);
       void p.catch(() => {});
       return receipt;
     },

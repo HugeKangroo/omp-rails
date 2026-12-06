@@ -116,6 +116,7 @@ export function recordFlowEventToDecisionTrail(
     appendDecisionTrailRow(cwd, flowId, { phase, decision, why, evidence, result });
   if (ev.type === "FLOW_START") add("start", `preset:${state.spec.preset ?? "custom"}`, state.spec.goal, `mandate:${state.mandateId}`, `${state.status} (${state.nodeOrder.length} nodes)`);
   else if (ev.type === "FLOW_RESUME") add("resume", `resume:${ev.targetNodeId ?? "flow"}`, ev.replyText ?? "resume flow", `flow:${flowId}`, state.status);
+  else if (ev.type === "FLOW_CONTINUE") add("resume", "resume:flow", "Dispatch accepted reply", `flow:${flowId}`, state.status);
   else if (ev.type === "NODE_SUCCEEDED") add("node_done", `node:${ev.nodeId}`, ev.handoff.summary, `handoff:${ev.handoff.id}`, "succeeded");
   else if (ev.type === "NODE_REJECTED") add("node_rejected", `node:${ev.nodeId}`, ev.feedback, `handoff:${ev.handoff.id}`, `round=${state.repairRound} (${state.status})`);
   else if (ev.type === "GATE_COMPLETED") add("gate", `gate:${ev.nodeId}`, ev.evidence.command, ev.handoff ? `handoff:${ev.handoff.id}` : `exit:${ev.evidence.exitCode}`, ev.passed ? "pass" : `fail(exit=${ev.evidence.exitCode})`);
