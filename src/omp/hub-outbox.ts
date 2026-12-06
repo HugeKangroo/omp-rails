@@ -65,7 +65,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
   function drain(ws: ManagedWorkspace): void {
     const ops = pendingOutboxOps.get(ws);
     if (!ops || ws.store.isClosed()) return;
-    while (ops.length) {
+    for (let remaining = ops.length; remaining; remaining--) {
       const op = ops[0]!;
       try {
         if (op.kind === "enqueue") {
@@ -79,13 +79,25 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         op.failures = (op.failures ?? 0) + 1;
         if (op.failures < MAX_WRITE_FAILURES) { scheduleFallbackFlush(5000); return; }
         const ids = op.kind === "enqueue" ? [op.item.flowId] : op.records.map(r => r.flowId);
+        if (op.kind === "release") {
+          // The host declined these rows. Keep the owner-fenced release until it succeeds,
+          // but let unrelated settlements and queued writes progress after repeated failures.
+          if (op.failures === MAX_WRITE_FAILURES) recordDiagnostic("hub:outbox_write", "Retrying failed claim release", { cwd: ws.cwd, error });
+          ops.push(ops.shift()!);
+          scheduleFallbackFlush(5000);
+          continue;
+        }
         recordDiagnostic("hub:outbox_write", `Dropped ${op.kind} after ${op.failures} failures for ${ids.join(", ")}`, { cwd: ws.cwd, error });
         // Leave durable claims alone. Their normal lease/receipt recovery still
         // applies, but unrelated records can be claimed on this scan.
       }
       ops.shift();
     }
-    pendingOutboxOps.delete(ws);
+    if (!ops.length) pendingOutboxOps.delete(ws);
+  }
+
+  function hasBlockingWrites(ws: ManagedWorkspace) {
+    return pendingOutboxOps.get(ws)?.some(op => op.kind !== "release" || (op.failures ?? 0) < MAX_WRITE_FAILURES);
   }
 
   function write(op: OutboxOp): void {
@@ -208,7 +220,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       const { ws } = scan;
       if (ws.store.isClosed()) { pendingScans.delete(scanKey(scan)); continue; }
       pendingScans.set(scanKey(scan), scan);
-      if (pendingOutboxOps.has(ws)) continue;
+      if (hasBlockingWrites(ws)) continue;
       let records: OutboxRecord[];
       try {
         records = ws.store.claimUndeliveredOutbox(sid, claimerId, selfStartToken, {

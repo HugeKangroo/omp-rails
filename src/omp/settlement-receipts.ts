@@ -3,7 +3,8 @@ import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { captureProcessStartToken, isSqliteBusyError } from "../core/store-schema.ts";
 import type { EnhanceStore } from "../core/store.ts";
-import { normalizeRecipientSessionId, type SyncSettlementReceipt } from "../core/store-outbox.ts";
+import { recordDiagnostic } from "../core/diagnostics.ts";
+import { normalizeRecipientSessionId, retrySettlementWrite, type SyncSettlementReceipt } from "../core/store-outbox.ts";
 
 const ownerStart = captureProcessStartToken(process.pid);
 const flowTools = new Set(["enhance_flow_start", "enhance_flow_control", "enhance_flow_steer"]);
@@ -35,13 +36,20 @@ export function parseSettlementEventId(id: unknown) {
 export function reserveSyncResult(store: EnhanceStore, cwd: string, flowId: string, settlementKey: string, sid: string) {
   const recipientSessionId = normalizeRecipientSessionId(sid);
   const reservation = { cwd, flowId, settlementKey, recipientSessionId, claimId: `sync-${randomUUID()}` };
+  let reserved = false;
   try {
-    const receipt = store.reserveSyncSettlement(reservation, ownerStart) && store.presentSyncSettlement(reservation);
+    reserved = store.reserveSyncSettlement(reservation, ownerStart);
+    const receipt = reserved && store.presentSyncSettlement(reservation);
     if (receipt) {
       return { settlementKey, syncReceipt: receipt };
     }
   } catch (error) {
     if (!isSqliteBusyError(error)) throw error;
+    if (reserved) {
+      // The caller is returning a pointer. Release only its provisional token, even after a peer takes over.
+      void retrySettlementWrite(() => store.releaseOutboxClaim(reservation.claimId, [reservation], { nonBlocking: true }))
+        .catch(error => recordDiagnostic("store:outbox_release", "Could not release foreground reservation", { cwd, error }));
+    }
   }
   // No right to return a second copy. The durable Outbox owns the full report.
   return { flowId, cwd, settlementKey, deliveryState: "settlement_notification" as const };
