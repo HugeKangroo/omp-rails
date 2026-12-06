@@ -1,7 +1,8 @@
 import path from "node:path";
 import { checkFlowCapacity, reviewPolicyDefaults } from "./flow-runtime-policy.ts";
-import { hostTrust, modelSettingsReader } from "./host-adapter.ts";
+import { hostTrust, modelSettingsReader, type OmpHostContext } from "./host-adapter.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
+import { loadProjectDocSyncRules, type DocSyncRule } from "../core/doc-drift.ts";
 import { canRoleDispatch, isCompanionTool, isInternalRole, resolveRoleActiveTools } from "../core/policy.ts";
 import { extractModelSpecThinking, loadEnhanceSettingsWithSources, resolveDefaultGlobalRolesDir, resolveDefaultRoleId, resolveEffectiveRoleModelSpec, resolveModelSpec, type EnhanceSettingsWithSources } from "../core/settings.ts";
 import { EnhanceStore, type SettlementOutboxSeed } from "../core/store.ts";
@@ -213,6 +214,7 @@ export class SessionBaselineManager {
 export { emitWorkspaceMessage as emitMessage };
 
 export interface ManagedWorkspace extends WorkspaceRuntime {
+  readDocSyncRules(): DocSyncRule[];
   roleDiagnostics?: ReturnType<typeof discoverRolesWithDiagnostics>["diagnostics"];
   rolesBySession: Map<string, string | null>; baselines: SessionBaselineManager;
   lastSessionId?: string; lastBranchOverrideSig?: string; lastAppliedRoleSig?: string;
@@ -225,17 +227,23 @@ export type WorkspaceState = ManagedWorkspace;
 export function createManagedWorkspace(
   pi: any, cwd: string, initialTrust: boolean | TrustEvaluation,
   options: { globalRolesDir?: string; builtinRolesDir?: string; pluginLockPath?: string; runnerFactory?: (pi: any, ctx: any) => RoleSessionRunner },
-  hooks?: WorkspaceHubHooks,
+  hooks?: WorkspaceHubHooks, initialHostContext?: OmpHostContext,
 ): ManagedWorkspace {
   const resolveGlobalDir = () => options.globalRolesDir ?? resolveDefaultGlobalRolesDir();
   const initTrusted = typeof initialTrust === "boolean" ? initialTrust : initialTrust.trusted;
   const initNotice = typeof initialTrust === "boolean" ? undefined : initialTrust.trustNotice;
   const seenWarnings = new Set<string>();
-  const warnOnce = (ctxForWarn?: any) => (warning: string): void => {
-    if (seenWarnings.has(warning)) return;
-    seenWarnings.add(warning);
-    try { ctxForWarn?.ui?.notify?.(warning, "warning"); } catch {}
+  const warnOnce = (ctxForWarn?: any, diagnosticScope?: string) => (warning: string): void => {
+    const key = diagnosticScope ? `${diagnosticScope}:${warning}` : warning;
+    if (seenWarnings.has(key)) return;
+    seenWarnings.add(key);
+    if (diagnosticScope) recordDiagnostic(diagnosticScope, warning, { cwd });
+    else try { ctxForWarn?.ui?.notify?.(warning, "warning"); } catch {}
   };
+  let hostContext = initialHostContext;
+  const evaluateTrust = (c?: OmpHostContext) => hooks?.evaluateTrust?.(cwd, c)
+    ?? { trusted: c === undefined ? ws.isTrusted : isProjectTrusted(c, cwd), trustNotice: undefined };
+  const warnDocRule = warnOnce(undefined, "workspace:doc_sync_rules");
   const { roles, diagnostics: roleDiagnostics } = discoverRolesWithDiagnostics({ cwd, globalRolesDir: resolveGlobalDir(), builtinRolesDir: options.builtinRolesDir, isProjectTrusted: initTrusted });
   const loadedSettings = loadEnhanceSettingsWithSources({ cwd, pluginLockPath: options.pluginLockPath, isProjectTrusted: initTrusted, onWarning: warnOnce() });
   const settings = loadedSettings.settings;
@@ -362,6 +370,12 @@ export function createManagedWorkspace(
     cwd, globalRolesDir: resolveGlobalDir(), builtinRolesDir: options.builtinRolesDir,
     isTrusted: initTrusted, ...(initNotice ? { trustNotice: initNotice } : {}),
     store, trackers, room, roles, roleDiagnostics, settings, settingSources: loadedSettings.sources, rolesBySession, baselines,
+    readDocSyncRules: () => {
+      let trusted: boolean;
+      try { trusted = evaluateTrust(hostContext).trusted; }
+      catch { warnDocRule("Skipped project docSyncRules because current workspace trust is unavailable."); return []; }
+      return loadProjectDocSyncRules(cwd, trusted, warnDocRule);
+    },
     getSessionId: (c) => sessionKey(c),
     getSessionRoleId: (c) => {
       if (isHostSubagentSession(c)) return null;
@@ -379,15 +393,14 @@ export function createManagedWorkspace(
     },
     getActiveRole: (c) => { const id = ws.getSessionRoleId(c); return id ? ws.roles.get(id) ?? null : null; },
     reloadSettings: (c) => {
+      if (c !== undefined) hostContext = c;
       const loaded = loadEnhanceSettingsWithSources({ cwd, pluginLockPath: options.pluginLockPath, isProjectTrusted: ws.isTrusted, onWarning: warnOnce(c) });
       ws.settings = loaded.settings; ws.settingSources = loaded.sources; return ws.settings;
     },
     refresh: (c) => {
-      if (hooks?.evaluateTrust) {
-        const ev = hooks.evaluateTrust(cwd, c);
-        ws.isTrusted = ev.trusted; ws.trustNotice = ev.trustNotice;
-      } else if (c !== undefined) {
-        ws.isTrusted = isProjectTrusted(c, cwd); ws.trustNotice = undefined;
+      if (hooks?.evaluateTrust || c !== undefined) {
+        const trust = evaluateTrust(c);
+        ws.isTrusted = trust.trusted; ws.trustNotice = trust.trustNotice;
       }
       ws.globalRolesDir = resolveGlobalDir();
       const discovered = discoverRolesWithDiagnostics({

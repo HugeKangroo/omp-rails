@@ -40,7 +40,7 @@ export function resolveLiveDeliveredInventory(
 }
 
 export function completedDeliveryDocDrift(ws: ManagedWorkspace, changedFiles: readonly string[]) {
-  return changedFiles.length ? detectDocDrift({ cwd: ws.cwd, changedFiles, isProjectTrusted: ws.isTrusted === true }) : null;
+  return changedFiles.length ? detectDocDrift({ cwd: ws.cwd, changedFiles, rules: ws.readDocSyncRules?.() ?? [] }) : null;
 }
 
 export function settledReportDocDrift(

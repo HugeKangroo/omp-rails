@@ -116,7 +116,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     const created = createManagedWorkspace(pi, cwd, trustEval, options, {
       flowSummaries: () => hub.getAllFlowSummaries(),
       syncGlobalUi: (c, ws) => hub.syncGlobalUi(c, ws), getActiveTargets, onBackgroundFlowSettled, evaluateTrust: evaluateTrustFor,
-    });
+    }, effectiveCtx);
     workspaces.set(cwd, created); return created;
   };
 
