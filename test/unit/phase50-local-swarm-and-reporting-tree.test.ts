@@ -416,7 +416,8 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
     for (const fn of hooks.get("agent_end") ?? []) await fn({}, ctx);
     for (const fn of hooks.get("before_agent_start") ?? []) await fn({ triggerReason: "extension", messages: branchEntries }, ctx);
     const coordResumed = JSON.parse((await tools.get("enhance_flow_control")!.execute("rB-coord", {
-      action: "resume", flowId: startB.flowId, message: "优先使用 config/prod.yaml", proxyBasis: "user_mandate", evidenceRef: "优先使用 config/prod.yaml", wait: true,
+      action: "resume", flowId: startB.flowId, questionKey: /questionKey="([^"]+)"/.exec(evB.msg.content)?.[1],
+      message: "优先使用 config/prod.yaml", proxyBasis: "user_mandate", evidenceRef: "优先使用 config/prod.yaml", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(coordResumed.status).toBe("completed");
     expect(coordResumed.finalEnvelope?.summary).toContain("config/prod.yaml");

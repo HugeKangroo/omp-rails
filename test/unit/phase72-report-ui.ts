@@ -6,6 +6,7 @@ import { compileLinearChain, validateFlowGraph } from "../../src/flow/graph.ts";
 import { buildFlowGraphSnapshot, createInitialFlowState } from "../../src/flow/machine.ts";
 import { snapshotFromCheckpoint } from "../../src/flow/state.ts";
 import { flowDrawerReader } from "../../src/omp/flow-actions.ts";
+import { buildAtomicSettlementSeed } from "../../src/omp/flow-delivery.ts";
 import { formatFlowEventReport } from "../../src/omp/hub-helpers.ts";
 import { createWorkspaceHub } from "../../src/omp/hub.ts";
 
@@ -90,9 +91,13 @@ test("waiting drawers show complete questions and read-only diff while reports f
     expect(menu.lines.join("\n")).toContain("请在主会话对话中直接回复或交由总控处理");
     expect(menu.actions.map(a => a.id)).toContain("diff");
     expect(menu.actions.every(a => a.kind !== "write" && !/^(option|reply):/.test(a.id))).toBe(true);
-    const report = () => formatFlowEventReport({ flowId, mandate, roleChain: ["reviewer"], targetWs: f.ws, originWs: f.ws, ctx: f.ctx,
-      result: { status: "waiting_input", steps: [], finalEnvelope: null } }, checkpoint());
-    expect(report()).toContain('proxyBasis="<user_mandate|workspace_file|prior_handoff>", evidenceRef=');
+    const input = { flowId, mandate, roleChain: ["reviewer"], targetWs: f.ws, originWs: f.ws, ctx: f.ctx,
+      result: { status: "waiting_input" as const, steps: [], finalEnvelope: null } };
+    const seed = buildAtomicSettlementSeed({ ...input, snap })!;
+    expect(seed.reportText).toContain('proxyBasis="<user_mandate|workspace_file|prior_handoff>", evidenceRef=');
+    expect(seed.reportText).toContain(`questionKey="${seed.waitingQuestionKey}"`);
+    const report = () => formatFlowEventReport(input, checkpoint());
+    expect(report()).not.toContain("proxyBasis=");
     // A peer may publish a newer wait while this window still holds the previous
     // waiting machine for the same Flow. The persisted question owns its policy.
     const staleMachine = structuredClone(state);

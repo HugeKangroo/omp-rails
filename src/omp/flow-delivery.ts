@@ -295,7 +295,6 @@ export function buildAtomicSettlementSeed(input: {
   const isPendingHold = status === "interrupted" && Boolean((input.result?.reason ?? input.snap.reason)?.startsWith(PENDING_INPUT_HOLD_PREFIX));
   if (status === "cancelled" || status === "running" || status === "idle" || isPendingHold) return undefined;
   const settlementKey = computeSettlementKey(input.snap) ?? `${input.flowId}:${status}:${input.snap.stages.length}`;
-  const reportText = formatFlowEventReport(input, input.snap);
   // Host session managers can switch branches while a background role runs.
   // Never add the newly active session as a recipient or sample its transcript.
   const liveSid = input.originWs.getSessionId(input.ctx), originSid = input.recipientSessionId ?? liveSid;
@@ -305,12 +304,16 @@ export function buildAtomicSettlementSeed(input: {
     ? captureUserTranscriptCursor(input.ctx) : null;
   const lockTranscript = Boolean(cursor && (cursor.count > 0 || input.isBackground));
   const lastHId = input.result?.finalEnvelope?.id ?? input.snap.stages.at(-1)?.envelope?.id ?? null;
+  const waitingQuestionKey = status === "waiting_input" ? computeWaitingQuestionKey(input.snap, input.result?.reason, {
+    lastHandoffId: lastHId, candidateArtifacts: collectWaitingCandidateDigests(input.targetWs, input.mandate.id, lastHId),
+  }) : undefined;
+  const reportText = formatFlowEventReport(input, input.snap, waitingQuestionKey);
   const postWaiting = status === "waiting_input" ? collectWaitingNodes(input.snap) : [];
   const preserveExisting = Boolean(status === "waiting_input" && input.preExistingWaitingIds?.length && postWaiting.length > 0 && postWaiting.every((w) => input.preExistingWaitingIds!.includes(w.nodeId)));
   return {
     settlementKey, reportText, recipientSessionIds: originSid ? [originSid] : undefined,
     ...(status === "waiting_input" ? {
-      waitingQuestionKey: computeWaitingQuestionKey(input.snap, input.result?.reason, { lastHandoffId: lastHId, candidateArtifacts: collectWaitingCandidateDigests(input.targetWs, input.mandate.id, lastHId) }),
+      waitingQuestionKey,
       ...(preserveExisting ? { preserveExistingWaitingGuard: true } : {}),
       ...(lockTranscript && cursor ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey } : {}),
     } : {}),

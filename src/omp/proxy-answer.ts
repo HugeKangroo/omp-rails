@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { resolveSafeTargetRealpath } from "../core/fs.ts";
 import { PROXY_BASES, type ProxyAnswerEvidence } from "../core/graph-types.ts";
+import type { Mandate, MandateRevisionRecord } from "../core/types.ts";
 import type { EnhanceStore, PersistedFlowCheckpoint } from "../core/store.ts";
 export { proxyHumanOnlyReason } from "../flow/machine.ts";
 import { snapshotFromCheckpoint } from "../flow/state.ts";
@@ -8,19 +9,34 @@ import { hostMessages, visibleText } from "./turn-origin.ts";
 
 const normalizeQuote = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
 
-function mandateHasQuote(store: EnhanceStore, id: string, ctx: any, ref: string): boolean {
+function quoteSource(store: EnhanceStore, mandate: Mandate, ctx: any, ref: string): ProxyAnswerEvidence["quoteField"] {
   const quote = normalizeQuote(ref);
-  // Count meaningful characters, allowing shorter CJK quotations with no word separators.
-  if ((quote.match(/[\p{L}\p{N}]/gu)?.length ?? 0) < 6 && (quote.match(/\p{Script=Han}/gu)?.length ?? 0) < 4) return false;
+  if ((quote.match(/[\p{L}\p{N}]/gu)?.length ?? 0) < 6 && (quote.match(/\p{Script=Han}/gu)?.length ?? 0) < 4) return;
   const contains = (s?: string) => s !== undefined && normalizeQuote(s).includes(quote);
-  const mandate = store.getMandate(id);
-  if (mandate && [mandate.goal, mandate.userPrompt, ...mandate.constraints, ...mandate.acceptance].some(contains)) return true;
-  if (store.listMandateRevisions(id).some(r => [r.goal, ...r.constraints, ...r.acceptance].some(contains))) return true;
-  const entries = ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.();
-  return hostMessages(entries).some(m => m.role === "user" && !m.customType && contains(visibleText(m)));
+  const fields = (m: Mandate | MandateRevisionRecord) => [
+    { field: "goal" as const, values: [m.goal] },
+    { field: "constraints" as const, values: m.constraints },
+    { field: "acceptance" as const, values: m.acceptance },
+    { field: "userPrompt" as const, values: m.userPrompt ? [m.userPrompt] : [] },
+  ];
+  const current = fields(mandate);
+  const primary = current.filter(f => f.field !== "userPrompt");
+  const exact = primary.find(f => f.values.some(value => normalizeQuote(value) === quote));
+  if (exact) return exact.field;
+  // A retired clause can still occur in a negation, the launch prompt or chat.
+  // In that case require the complete current clause as evidence.
+  const retired = mandate.rev > 1 && store.listMandateRevisions(mandate.id).some(r => r.rev < mandate.rev && fields(r).some(f => {
+    const active = current.find(c => c.field === f.field)!.values;
+    return f.values.some(old => contains(old) && !active.some(value => normalizeQuote(value) === normalizeQuote(old)));
+  }));
+  if (retired) return;
+  const match = current.find(f => f.values.some(contains));
+  if (match) return match.field;
+  const entries = ctx?.sessionManager?.getBranch?.();
+  if (hostMessages(entries).some(m => m.role === "user" && !m.customType && contains(visibleText(m)))) return "currentBranch";
 }
 
-function evidenceExists(evidence: ProxyAnswerEvidence, cwd: string, store: EnhanceStore, cp: PersistedFlowCheckpoint, ctx: any): boolean {
+function evidenceExists(evidence: ProxyAnswerEvidence, cwd: string, store: EnhanceStore, cp: PersistedFlowCheckpoint): boolean {
   const ref = evidence.evidenceRef;
   switch (evidence.proxyBasis) {
     case "workspace_file": {
@@ -35,34 +51,40 @@ function evidenceExists(evidence: ProxyAnswerEvidence, cwd: string, store: Enhan
       return store.listArtifacts(cp.mandateId).some(a => a.path === ref)
         || store.listHandoffs(cp.mandateId).some(h => h.stageId === ref || h.artifacts.some(a => a.path === ref));
     }
-    case "user_mandate": return mandateHasQuote(store, cp.mandateId, ctx, ref);
+    case "user_mandate": return Boolean(evidence.quoteField);
   }
 }
 
 export function verifyProxyEvidence(
   params: Record<string, unknown>, cwd: string, store: EnhanceStore, cp: PersistedFlowCheckpoint, ctx: any,
-): { evidence: ProxyAnswerEvidence } | { error: string; proxyEvidenceRequired?: true; proxyEvidenceInvalid?: true } {
+): { evidence: ProxyAnswerEvidence & { mandateRev: number } } | { error: string; proxyEvidenceRequired?: true; proxyEvidenceInvalid?: true } {
   const evidenceRef = typeof params.evidenceRef === "string" ? params.evidenceRef.trim() : "";
   const proxyBasis = PROXY_BASES.find(b => b === params.proxyBasis);
   const guide = "请先用只读工具核实目标、工作区文件或上游记录，缺少依据时直接在主会话向用户提问。";
   if (!params.proxyBasis || !evidenceRef) return { proxyEvidenceRequired: true, error: `代答须提供 proxyBasis 和 evidenceRef。${guide}` };
   if (proxyBasis) {
-    const evidence = { proxyBasis, evidenceRef };
     try {
-      if (evidenceExists(evidence, cwd, store, cp, ctx)) return { evidence };
+      const mandate = store.getMandate(cp.mandateId);
+      if (mandate) {
+        const quoteField = proxyBasis === "user_mandate" ? quoteSource(store, mandate, ctx, evidenceRef) : undefined;
+        const evidence = { proxyBasis, evidenceRef, mandateRev: mandate.rev, ...(quoteField ? { quoteField } : {}) };
+        if (evidenceExists(evidence, cwd, store, cp)) return { evidence };
+      }
     } catch { /* Missing, unreadable or changed evidence cannot authorize a reply. */ }
   }
   return { proxyEvidenceInvalid: true, error: `未能核验代答引用。${guide}` };
 }
 
 const oneLine = (s: string) => s.replace(/[\p{Cc}\s]+/gu, " ").trim();
-export function formatProxyAnswer(reply: string, { proxyBasis, evidenceRef }: ProxyAnswerEvidence): string {
-  return `[Coordinator Proxy Answer · basis=${proxyBasis} · ref=${oneLine(evidenceRef)}]\n${reply}`;
+export function formatProxyAnswer(reply: string, { proxyBasis, evidenceRef, mandateRev, quoteField }: ProxyAnswerEvidence): string {
+  const source = quoteField ? ` · source=rev${mandateRev}/${quoteField}` : "";
+  return `[Coordinator Proxy Answer · basis=${proxyBasis} · ref=${oneLine(evidenceRef)}${source}]\n${reply}`;
 }
 
-export function notifyProxyAnswer(ctx: any, flowId: string, nodes: readonly string[], reply: string, ref: string): void {
+export function notifyProxyAnswer(ctx: any, flowId: string, nodes: readonly string[], reply: string, evidence: ProxyAnswerEvidence): void {
   if (!ctx?.hasUI) return;
   const brief = (s: string) => oneLine(s).slice(0, 100);
-  try { ctx.ui?.notify?.(`[omp-enhance] 已代答 ${flowId}/${nodes.join(", ")}：${brief(reply)}（依据：${brief(ref)}）`, "info"); }
+  const source = evidence.quoteField ? ` · rev${evidence.mandateRev}/${evidence.quoteField}` : "";
+  try { ctx.ui?.notify?.(`[omp-enhance] 已代答 ${flowId}/${nodes.join(", ")}：${brief(reply)}（依据：${brief(evidence.evidenceRef)}${source}）`, "info"); }
   catch { /* UI teardown must not turn an accepted resume into a failed tool call. */ }
 }

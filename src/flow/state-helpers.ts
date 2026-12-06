@@ -357,6 +357,7 @@ export function updateJsonGoalField(rawJson: string | null, nextGoal: string, ne
 export interface ConfirmedResume {
   expectedVersion: number;
   steer?: Parameters<EnhanceStore["appendFlowSteer"]>[1];
+  proxyGuard?: { questionKey: string; mandateId: string; mandateRev: number };
 }
 
 export function acquireFlowRoomLease(
@@ -372,6 +373,13 @@ export function acquireFlowRoomLease(
   if (!confirmed) return acquire();
   // A rejected lease must not leave an answer for a later question to consume.
   return store.commitAtFlowVersion(flowId, confirmed.expectedVersion, () => {
+    if (confirmed.proxyGuard) {
+      const { questionKey, mandateId, mandateRev } = confirmed.proxyGuard;
+      const current = store.getFlowCheckpoint(flowId);
+      if (current?.waitingQuestionKey !== questionKey || current.mandateId !== mandateId || store.getMandate(mandateId)?.rev !== mandateRev) {
+        throw new Error("当前问题或目标修订已更新，未提交代答。");
+      }
+    }
     if (confirmed.steer) {
       const { steer } = store.commitWaitingResumeReply(flowId, { steer: confirmed.steer });
       // The FLOW_RESUME event delivers this answer to the exact target nodes.

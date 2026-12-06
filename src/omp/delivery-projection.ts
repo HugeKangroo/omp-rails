@@ -58,7 +58,7 @@ function repeatedReceiptPaths(receipts: readonly HandoffEnvelope[]) {
 // supply history but cannot select main over the preview in the settlement being emitted.
 export function projectReportDelivery(args: {
   ws: ManagedWorkspace; flowId?: string; result?: ReportResult; room: FlowRoomSnapshot; rev?: number;
-  checkpoint?: PersistedFlowCheckpoint | null; extra?: readonly (HandoffEnvelope | null | undefined)[];
+  checkpoint?: PersistedFlowCheckpoint | null; extra?: readonly (HandoffEnvelope | null | undefined)[]; settlingQuestion?: boolean;
 }) {
   const { ws, flowId, result } = args;
   const status = result?.status ?? args.room.status;
@@ -73,7 +73,7 @@ export function projectReportDelivery(args: {
   const snap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : undefined;
   const stored = recordedMachine(cp?.machineStateJson);
   const persisted = stored?.flowId && stored.flowId !== flowId ? undefined : stored;
-  const machine = status === "waiting_input" && cp?.status === status ? persisted ?? live
+  const machine = status === "waiting_input" && cp?.status === status && !args.settlingQuestion ? persisted ?? live
     : live?.status === status ? live : persisted ?? live;
   const completed = (result?.status ?? snap?.status ?? room?.status) === "completed";
   const attestations = [{ record: result, status: result?.status }, { record: result?.graphSnapshot, status: result?.status },

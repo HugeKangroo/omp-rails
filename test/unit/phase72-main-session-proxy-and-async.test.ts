@@ -1,8 +1,9 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { FlowMachineState } from "../../src/core/types.ts";
+import type { FlowMachineState, Mandate } from "../../src/core/types.ts";
 import { EnhanceStore } from "../../src/core/store.ts";
 import { createAndVerifyHandoff } from "../../src/flow/handoff.ts";
 import { createWorkspaceHub } from "../../src/omp/hub.ts";
@@ -16,10 +17,10 @@ const flowId = "review-release", sid = "main-session", goal = "Preserve existing
 const file = "compatibility.md", question = "Which compatibility target should we preserve?";
 type Basis = "user_mandate" | "prior_handoff" | "workspace_file";
 
-async function waiting(askAgain = false) {
+async function waiting(askAgain = false, defaultRole = "on", prepare?: (store: EnhanceStore, initial: Mandate) => Mandate) {
   const cwd = mkdtempSync(path.join(tmpdir(), "p72-proxy-"));
   const pluginLockPath = path.join(cwd, "plugins.json");
-  writeFileSync(pluginLockPath, JSON.stringify({ settings: { "omp-enhance": { defaultRole: "on", supervisorEnabled: false } } }));
+  writeFileSync(pluginLockPath, JSON.stringify({ settings: { "omp-enhance": { defaultRole, supervisorEnabled: false } } }));
   writeFileSync(path.join(cwd, file), "Keep legacy clients supported.\n");
   const tools = new Map<string, any>(), receipts: string[] = [], replies: string[] = [];
   const messages = [{ role: "user", content: "Review the stable protocol for the legacy clients." }];
@@ -42,7 +43,7 @@ async function waiting(askAgain = false) {
         const envelope = createAndVerifyHandoff({
           ...step, observedCalls, verdict: needsInput ? "needs_input" : "ready",
           summary: needsInput ? question : "Reviewed the compatibility target",
-          ...(needsInput ? { questionsForUser: [question] } : {}),
+          ...(needsInput ? { questionsForUser: [replies.length ? "Which second profile should we test?" : question] } : {}),
           ...(askAgain && needsInput ? { escalationTarget: "coordinator" } : {}), ...(planning ? { artifactPaths: [file] } : {}),
         });
         return { envelope, observedCalls, assistantText: envelope.summary, usage: null };
@@ -51,22 +52,31 @@ async function waiting(askAgain = false) {
   });
   cleanups.push(async () => { release.resolve(); await hub.shutdownAll(); rmSync(cwd, { recursive: true, force: true }); });
   registerEnhanceTools(pi, hub);
-  const ws = hub.getWorkspace(ctx), { store } = ws, mandate = store.upsertMandate({ flowId, goal, sessionId: sid });
+  const ws = hub.getWorkspace(ctx), { store } = ws, initial = store.upsertMandate({ flowId, goal, sessionId: sid });
+  const mandate = prepare?.(store, initial) ?? initial;
   const settled = await ws.startManagedFlow({
     ctx, flowId, mandate, roles: [ws.roles.get("planner")!, ws.roles.get("reviewer")!], initialHandoff: null, background: false, maxRepairRounds: 0,
   });
   expect(settled.status).toBe("waiting_input");
   const checkpoint = () => store.getFlowCheckpoint(flowId)!;
+  const report = () => {
+    const db = new Database(store.dbPath, { readonly: true });
+    try {
+      const row = db.query("SELECT settled_report_text AS report FROM flow_runs WHERE flow_id = ?").get(flowId) as { report: string };
+      return row.report;
+    } finally { db.close(); }
+  };
   const machine = (): FlowMachineState => JSON.parse(checkpoint().machineStateJson!);
   const nodeId = machine().nodeOrder.find(id => machine().nodes[id]!.status === "waiting_input")!;
   const handoff = store.listHandoffs(mandate.id).find(h => h.fromRole === "planner")!;
   const answer = async (args: Record<string, unknown>, origin: string | null = "extension") => {
     const response = await tools.get("enhance_flow_control").execute("answer", {
-      action: "resume", flowId, nodeId, message: "Keep legacy clients supported", ...args,
+      action: "resume", flowId, nodeId, message: "Keep legacy clients supported",
+      ...((origin || args.proxyBasis) ? { questionKey: /questionKey="([^"]+)"/.exec(report())?.[1] } : {}), ...args,
     }, undefined, undefined, { ...ctx, ...(origin ? { turnOrigin: origin } : {}) });
     return JSON.parse(response.content[0].text);
   };
-  return { ctx, hub, ws, store, mandate, receipts, replies, messages, entered, release, checkpoint, machine, nodeId, handoff, answer };
+  return { ctx, hub, ws, store, mandate, receipts, replies, messages, entered, release, checkpoint, report, machine, nodeId, handoff, answer };
 }
 
 for (const [basis, refType] of [
@@ -194,4 +204,70 @@ test("budget holds, explicit human approval and outstanding merge conflicts cann
     expect(f.checkpoint().status).toBe("waiting_input");
   }
   expect(f.store.listFlowSteers(flowId)).toEqual([]);
+});
+
+test("a delayed question receipt cannot consume the next question on the same node", async () => {
+  const f = await waiting(true);
+  const first = f.checkpoint();
+  expect(f.report()).toContain(`questionKey="${first.waitingQuestionKey}"`);
+  f.messages.push({ role: "user", content: "Keep the first compatibility profile" });
+  f.release.resolve();
+  expect((await f.answer({ message: f.messages.at(-1)!.content, wait: true }, null)).status).toBe("waiting_input");
+  const second = f.checkpoint(), steers = f.store.listFlowSteers(flowId), board = f.store.listFlowBoardEvents(flowId);
+  expect(second.waitingQuestionKey).not.toEqual(first.waitingQuestionKey);
+  expect(f.report()).toContain(`questionKey="${second.waitingQuestionKey}"`);
+  const evidence = { proxyBasis: "workspace_file", evidenceRef: file, wait: true };
+  expect(await f.answer({ ...evidence, questionKey: first.waitingQuestionKey })).toMatchObject({ staleQuestion: true });
+  expect(await f.answer({ ...evidence, questionKey: undefined })).toMatchObject({ questionKeyRequired: true });
+  expect(f.checkpoint()).toEqual(second);
+  expect(f.store.listFlowSteers(flowId)).toEqual(steers);
+  expect(f.store.listFlowBoardEvents(flowId)).toEqual(board);
+  expect((await f.answer(evidence)).status).toBe("completed");
+});
+
+test("disabling a role rejects automatic answers and preserves a fresh human reply", async () => {
+  const f = await waiting(false, "off"), before = f.checkpoint();
+  const denied = await f.answer({ proxyBasis: "workspace_file", evidenceRef: file });
+  expect(denied).toMatchObject({ blockedByAuthorityGuard: true });
+  expect(f.checkpoint()).toEqual(before);
+  expect(f.store.listFlowSteers(flowId)).toBeEmpty();
+  f.messages.push({ role: "user", content: "Use the older compatibility target" });
+  f.release.resolve();
+  expect((await f.answer({ message: f.messages.at(-1)!.content, wait: true }, null)).status).toBe("completed");
+  expect(f.replies).toEqual(["Use the older compatibility target"]);
+});
+
+test("a replaced requirement in history, original prompt and chat cannot supply current evidence", async () => {
+  const obsolete = "export the Markdown profile", current = "never export the Markdown profile; export plain text";
+  const f = await waiting(false, "on", (store, initial) => {
+    store.upsertMandate({ id: initial.id, goal, constraints: [obsolete], userPrompt: `Please ${obsolete}.` });
+    return store.reviseMandate({ mandateId: initial.id, constraints: [current] }).mandate;
+  });
+  f.messages[0]!.content = `Remember to ${obsolete}.`;
+  const denied = await f.answer({ proxyBasis: "user_mandate", evidenceRef: obsolete });
+  expect(denied).toMatchObject({ proxyEvidenceInvalid: true });
+  expect(f.store.listFlowSteers(flowId)).toBeEmpty();
+  f.release.resolve();
+  expect((await f.answer({ proxyBasis: "user_mandate", evidenceRef: current, wait: true })).status).toBe("completed");
+  expect(f.store.listFlowBoardEvents(flowId)).toContainEqual(expect.objectContaining({
+    metadata: expect.objectContaining({ mandateRev: f.mandate.rev, quoteField: "constraints", evidenceRef: current }),
+  }));
+  expect(f.receipts.some(r => r.includes(`rev${f.mandate.rev}/constraints`))).toBe(true);
+});
+
+test("a revision after quote verification invalidates the proxy before any receipt or steer", async () => {
+  const f = await waiting(), old = "use the historical profile", fresh = "use the revised profile";
+  f.store.reviseMandate({ mandateId: f.mandate.id, constraints: [old] });
+  const peer = new EnhanceStore(f.store.dbPath), resume = f.ws.room.resumeFlow.bind(f.ws.room);
+  f.ws.room.resumeFlow = (...args) => {
+    peer.reviseMandate({ mandateId: f.mandate.id, constraints: [fresh] });
+    return resume(...args);
+  };
+  try {
+    expect((await f.answer({ proxyBasis: "user_mandate", evidenceRef: old })).resumed).not.toBe(true);
+    expect(f.store.listFlowSteers(flowId)).toBeEmpty();
+    expect(f.checkpoint().status).toBe("waiting_input");
+    expect(f.replies).toBeEmpty();
+    expect(f.receipts.some(r => r.includes("已代答"))).toBe(false);
+  } finally { peer.close(); }
 });

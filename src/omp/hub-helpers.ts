@@ -268,12 +268,14 @@ export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: bo
   };
 }
 
-export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap = settlement.targetWs.room.getSnapshot()): string {
+export function formatFlowEventReport(
+  settlement: BackgroundFlowSettlement, snap = settlement.targetWs.room.getSnapshot(), frozenQuestionKey?: string,
+): string {
   const { targetWs, flowId, mandate, roleChain, result, error } = settlement;
   const status = error ? "failed" : (result?.status ?? "failed"), env = result?.finalEnvelope ?? null;
   const summary = error ? (error instanceof Error ? error.message : String(error)) : (env?.summary ?? result?.reason ?? status);
   const isRejectedAudit = status === "completed" && env?.verdict === "rejected";
-  const projection = projectReportDelivery({ ws: targetWs, flowId, result, room: snap, rev: mandate.rev });
+  const projection = projectReportDelivery({ ws: targetWs, flowId, result, room: snap, rev: mandate.rev, settlingQuestion: Boolean(frozenQuestionKey) });
   const { target, receipts: allEnvs } = projection;
   const evidenceSnap = snap.flowId && snap.flowId !== flowId ? projection.snap : snap;
   const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: evidenceSnap?.inheritedVerificationChecks, cwd: targetWs.cwd, target,
@@ -318,7 +320,7 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap
   if (env?.reworkCategory) lines.push(`Rework category: ${env.reworkCategory}`);
   if (env?.openRisks.length) lines.push("Open risks:", ...env.openRisks.map((r) => `- ${r}`));
   if (status === "waiting_input") {
-    const waitingSnap = projection.snap?.status === status ? projection.snap : evidenceSnap;
+    const waitingSnap = frozenQuestionKey ? snap : projection.snap?.status === status ? projection.snap : evidenceSnap;
     const waitingNodes = waitingSnap ? collectWaitingNodes(waitingSnap) : [];
     const cands = env?.artifacts.length ? env.artifacts : (!targetWs.store.isClosed() ? targetWs.store.listArtifacts(mandate.id) : []);
     if (cands.length > 0) lines.push(`Candidate artifacts: ${cands.slice(-6).map((a) => `${a.path}@${a.sha256.slice(0, 8)}`).join(", ")}`);
@@ -344,13 +346,15 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap
       if (reason) lines.push(`[${nodeId}] User decision required. No proxy answer: ${reason}`);
       else eligible.push(nodeId);
     }
-    if (eligible.length) {
+    if (eligible.length && frozenQuestionKey) {
       const targetNode = waitingNodes.length > 1 ? ', nodeId="<eligible nodeId>"' : "";
       lines.push(
         `[${eligible.join(", ")}] A single coordinator answer is allowed with mechanically verifiable evidence from the mandate, workspace or a prior handoff.`,
-        `Use enhance_flow_control(action="resume", flowId=${JSON.stringify(flowId)}, cwd=${JSON.stringify(targetWs.cwd)}${targetNode},`,
+        `Use enhance_flow_control(action="resume", flowId=${JSON.stringify(flowId)}, cwd=${JSON.stringify(targetWs.cwd)}${targetNode}, questionKey=${JSON.stringify(frozenQuestionKey)},`,
         ' message="<answer>", proxyBasis="<user_mandate|workspace_file|prior_handoff>", evidenceRef="<verified reference>") and briefly tell the user.',
       );
+    } else if (eligible.length) {
+      lines.push("This event has no bound question key. Ask the user in the main conversation.");
     } else if (!waitingNodes.length) {
       lines.push("No verified waiting node. A direct user reply is required. Do not proxy.");
     }

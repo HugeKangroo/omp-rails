@@ -89,7 +89,7 @@ export async function resumeFlow(input: {
   if (proxyTurn) {
     const context = { started: false, resumed: false, ok: false, awaitingUserReply: true, cwd: targetWs.cwd, flowId: targetFlowId, status: cp?.status };
     const barred = nonHumanOrigin && nonHumanOrigin !== "extension" ? `来源 ${nonHumanOrigin} 无代答权限`
-      : (activeRole && !canRoleDispatch(activeRole)) || isHostSubagentSession(ctx) ? "仅主会话总控可以代答"
+      : !canRoleDispatch(activeRole) || isHostSubagentSession(ctx) ? "仅主会话总控可以代答"
       : cp?.status !== "waiting_input" ? "代答仅适用于普通专员待答问题"
       : proxyHumanOnlyReason(persistedMachine, targetWaitIds);
     if (barred || !cp) return toolResult({
@@ -99,10 +99,14 @@ export async function resumeFlow(input: {
     const result = verifyProxyEvidence(params, targetWs.cwd, targetWs.store, cp, ctx);
     if ("error" in result) return toolResult({ ...context, ...result }, true);
     if (!msg) return toolResult({ ...context, requiresReply: true, error: "请在 message 中提供有依据的回复。" }, true);
+    if (!reqQuestionKey || !cp.waitingQuestionKey) return toolResult({
+      ...context, questionKeyRequired: true, error: "代答须绑定本次通知所载的问题键。旧通知缺少键时，请在主会话询问用户。",
+    }, true);
+    if (cp.stateVersion === undefined) throw new Error("缺少可绑定的检查点版本，无法代答。");
+    confirmed = { expectedVersion: cp.stateVersion, proxyGuard: { questionKey: reqQuestionKey, mandateId: cp.mandateId, mandateRev: result.evidence.mandateRev } };
     proxyAnswer = result.evidence;
   }
-  if (waitingNow && cp?.stateVersion !== undefined) confirmed = { expectedVersion: cp.stateVersion };
-  if (proxyAnswer && !confirmed) throw new Error("缺少可绑定的检查点版本，无法代答。");
+  if (!confirmed && waitingNow && cp?.stateVersion !== undefined) confirmed = { expectedVersion: cp.stateVersion };
   const resumeCursor = !direct && waitingNow && !proxyTurn ? captureUserTranscriptCursor(ctx) : null;
   if (waitingNow && resumeCursor && resumeCursor.count > 0 && classifyBusyUserInput(resumeCursor.lastUserText) === "query") {
     return toolResult({
@@ -217,7 +221,7 @@ export async function resumeFlow(input: {
   const pendingId = pendingReplies.length ? hub.inputSync.getBoundInputId(sid) : undefined;
   const resume = () => targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, targetFlowId, {
     ...(confirmed ? { confirmed } : {}),
-    ...(proxyAnswer ? { proxyAnswer, onResumed: () => notifyProxyAnswer(ctx, targetFlowId, targetWaitIds, msg!, proxyAnswer!.evidenceRef) } : {}),
+    ...(proxyAnswer ? { proxyAnswer, onResumed: () => notifyProxyAnswer(ctx, targetFlowId, targetWaitIds, msg!, proxyAnswer!) } : {}),
     ...(pendingId ? { pendingReply: { sessionId: sid, inputId: pendingId } } : {}),
     ...(reqNodeId ? { targetNodeId: reqNodeId } : {}), ...(effectiveReplyText ? { replyText: effectiveReplyText } : {}),
     ...(!isPartialBatch && waitingNow && consumedKey ? { waitingConsumedTurnKey: consumedKey } : {}),

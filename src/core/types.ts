@@ -87,7 +87,7 @@ export interface Mandate {
 }
 export interface MandateRevisionRecord {
   mandateId: string; rev: number; requestId?: string | null; baseRev?: number | null; sourceSessionId?: string | null; sourceMessageId?: string | null;
-  changedFields: string[]; goal: string; constraints: string[]; acceptance: string[];
+  changedFields: string[]; goal: string; constraints: string[]; acceptance: string[]; userPrompt?: string;
   expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; checkAssertions?: CheckAssertionSpec[]; createdAt: string;
 }
 export type PendingInputClassification = "pending" | "revision" | "supplement" | "pause" | "cancel" | "query" | "separate_order" | "ambiguous";

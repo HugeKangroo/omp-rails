@@ -90,7 +90,10 @@ export interface MergeConflict {
   worktreePath: string; conflicts: string[]; head: string; other: string; indexDigest: string;
 }
 export const PROXY_BASES = ["user_mandate", "workspace_file", "prior_handoff"] as const;
-export interface ProxyAnswerEvidence { proxyBasis: typeof PROXY_BASES[number]; evidenceRef: string }
+export interface ProxyAnswerEvidence {
+  proxyBasis: typeof PROXY_BASES[number]; evidenceRef: string;
+  mandateRev?: number; quoteField?: "goal" | "constraints" | "acceptance" | "userPrompt" | "currentBranch";
+}
 
 export interface FlowNodeRuntime {
   proxyAnswerCount?: number;

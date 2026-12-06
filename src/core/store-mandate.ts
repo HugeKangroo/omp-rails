@@ -320,6 +320,7 @@ export function listMandateRevisionsQuery(db: Database, mandateId: string): Mand
       ...(r.source_session_id != null ? { sourceSessionId: String(r.source_session_id) } : {}), ...(r.source_message_id != null ? { sourceMessageId: String(r.source_message_id) } : {}),
       changedFields: safeParseArray<string>(String(r.changed_fields ?? "[]")),
       goal: snap?.goal ?? "", constraints: snap?.constraints ?? [], acceptance: snap?.acceptance ?? [],
+      ...(snap?.userPrompt ? { userPrompt: snap.userPrompt } : {}),
       ...(snap?.expectedCoverage !== undefined ? { expectedCoverage: snap.expectedCoverage } : {}),
       ...(snap?.evidenceContracts !== undefined ? { evidenceContracts: snap.evidenceContracts } : {}), createdAt: String(r.created_at),
     };
