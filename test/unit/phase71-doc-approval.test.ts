@@ -62,13 +62,31 @@ test("instruction basenames stay protected when they are links to ordinary files
   });
 });
 
+test("instruction filenames require approval case-insensitively even when absent or symlinked", () => {
+  const missing = project();
+  expect(hint(missing, [{ when, docs: ["agents.md", "sub/Claude.md", "docs/a*.md", "docs/readme.md"] }])).toMatchObject({
+    suggestedDocs: ["docs/readme.md"],
+    approvalRequiredDocs: ["agents.md", "docs/a*.md", "sub/Claude.md"],
+  });
+  const linked = project();
+  mkdirSync(path.join(linked, "docs"), { recursive: true });
+  writeFileSync(path.join(linked, "agents.md"), "instructions");
+  symlinkSync("../agents.md", path.join(linked, "docs/guide.md"));
+  expect(hint(linked, [{ when, docs: ["docs/guide.md", "docs/help.md"] }])).toMatchObject({
+    suggestedDocs: ["docs/help.md"],
+    approvalRequiredDocs: ["docs/guide.md"],
+  });
+});
+
 test("validate paths after brace expansion, and keep excessively complex targets proposal-only", () => {
   const cwd = project(), notes: string[] = [];
   const unsafe = { when, docs: ["docs/{.,draft}./guide.md"] };
   mkdirSync(path.join(cwd, ".omp"));
+  writeFileSync(path.join(cwd, "README.md"), "# readme\n");
   writeFileSync(path.join(cwd, ".omp/plugin-overrides.json"), JSON.stringify({ settings: { "omp-enhance": { docSyncRules: [unsafe] } } }));
-  expect(loadProjectDocSyncRules(cwd, true, message => notes.push(message))).toEqual([]);
+  expect(loadProjectDocSyncRules(cwd, true, message => notes.push(message))).toBeUndefined();
   expect(notes).toHaveLength(1);
+  expect(detectDocDrift({ cwd, changedFiles: ["package.json"], isProjectTrusted: true })?.suggestedDocs).toEqual(["README.md"]);
   const broad = "docs/" + "{a,b}".repeat(10) + "/guide.md";
   expect(hint(cwd, [{ when, docs: [broad] }])).toMatchObject({ suggestedDocs: [], approvalRequiredDocs: [broad] });
 });

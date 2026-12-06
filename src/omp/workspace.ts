@@ -214,7 +214,7 @@ export class SessionBaselineManager {
 export { emitWorkspaceMessage as emitMessage };
 
 export interface ManagedWorkspace extends WorkspaceRuntime {
-  readDocSyncRules(): DocSyncRule[];
+  readDocSyncRules(): DocSyncRule[] | undefined;
   roleDiagnostics?: ReturnType<typeof discoverRolesWithDiagnostics>["diagnostics"];
   rolesBySession: Map<string, string | null>; baselines: SessionBaselineManager;
   lastSessionId?: string; lastBranchOverrideSig?: string; lastAppliedRoleSig?: string;
@@ -373,7 +373,7 @@ export function createManagedWorkspace(
     readDocSyncRules: () => {
       let trusted: boolean;
       try { trusted = evaluateTrust(hostContext).trusted; }
-      catch { warnDocRule("Skipped project docSyncRules because current workspace trust is unavailable."); return []; }
+      catch { warnDocRule("Skipped project docSyncRules because current workspace trust is unavailable."); return undefined; }
       return loadProjectDocSyncRules(cwd, trusted, warnDocRule);
     },
     getSessionId: (c) => sessionKey(c),

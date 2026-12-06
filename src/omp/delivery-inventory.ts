@@ -56,7 +56,7 @@ export function reportInventory(ws: ManagedWorkspace, delivery: ReportDelivery, 
       // a hint needs a live digest check when rendering an asynchronous event.
       const changedFiles = [...changed.keys()].filter(file => !uncertain?.has(file));
       return detectDocDrift({
-        cwd: ws.cwd, changedFiles, rules: ws.readDocSyncRules?.() ?? [],
+        cwd: ws.cwd, changedFiles, rules: ws.readDocSyncRules?.() ?? null,
         verifyChangedFile: file => verify(file, changed.get(file)!).ok,
         defaultDocs: target?.mergedRef ? () => previewDocTargets(ws.cwd, target) : undefined,
       });

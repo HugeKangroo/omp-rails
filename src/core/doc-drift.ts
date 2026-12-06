@@ -1,6 +1,6 @@
 import { lstatSync, statSync, type Stats } from "node:fs";
 import path from "node:path";
-import { classifyDocumentTargets, docPatternAlternatives, instructionNames } from "./doc-approval.ts";
+import { classifyDocumentTargets, docPatternAlternatives, isInstructionBasename } from "./doc-approval.ts";
 import { matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath } from "./fs.ts";
 import { staticPrefixOfGlob, validateScopePattern } from "./scope.ts";
 import { collectProjectOverrideFiles, PLUGIN_NAME, readJsonRecord } from "./settings.ts";
@@ -20,7 +20,7 @@ export interface DocDriftSummary {
 
 const contractEntries = ["package.json", "roles/**", "skills/**", "**/*schema*.ts", "**/*command*.ts", "**/*cli*.ts", "bin/**"];
 const ordinaryDocs = ["README.md", "docs/**"];
-const nonTriggers = [...ordinaryDocs, ...instructionNames.map(name => `**/${name}`), "test/**", "tests/**", "**/*.test.*", "**/*.spec.*"];
+const nonTriggers = [...ordinaryDocs, "test/**", "tests/**", "**/*.test.*", "**/*.spec.*"];
 
 function relativePath(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -60,9 +60,9 @@ function pathStat(file: string, follow = false): Stats | undefined {
   try { return (follow ? statSync : lstatSync)(file, { throwIfNoEntry: false }); } catch { return undefined; }
 }
 
-export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, onWarning?: (message: string) => void): DocSyncRule[] {
-  if (!isProjectTrusted) return [];
-  let rules: DocSyncRule[] = [];
+export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, onWarning?: (message: string) => void): DocSyncRule[] | undefined {
+  if (!isProjectTrusted) return undefined;
+  let rules: DocSyncRule[] | undefined;
   for (const file of collectProjectOverrideFiles(cwd)) {
     if (!pathStat(file)) continue;
     const root = path.dirname(path.dirname(file));
@@ -87,22 +87,22 @@ export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, 
 }
 
 export function detectDocDrift(input: {
-  cwd: string; changedFiles: readonly string[]; isProjectTrusted?: boolean; rules?: readonly DocSyncRule[];
+  cwd: string; changedFiles: readonly string[]; isProjectTrusted?: boolean; rules?: readonly DocSyncRule[] | null;
   verifyChangedFile?: (path: string) => boolean;
   defaultDocs?: () => readonly string[];
 }): DocDriftSummary | null {
   const changed = [...new Set(input.changedFiles.map(relativePath).filter((p): p is string => p !== null))];
-  const candidates = changed.filter(file => !matchesGlobList(file, nonTriggers));
+  const candidates = changed.filter(file => !matchesGlobList(file, nonTriggers) && !isInstructionBasename(file));
   if (!candidates.length) return null;
-  const rules = input.rules
-    ? input.rules.map(rule => parseRule(rule, input.cwd)).filter((r): r is DocSyncRule => r !== null)
+  const rules = input.rules !== undefined
+    ? input.rules?.map(rule => parseRule(rule, input.cwd)).filter((r): r is DocSyncRule => r !== null)
     : loadProjectDocSyncRules(input.cwd, input.isProjectTrusted === true);
   const triggers = new Set<string>(), labels = new Set<string>();
   let suggestedDocs: string[] = [], approvalRequiredDocs: string[] = [];
   const verified = (file: string) => input.verifyChangedFile?.(file) ?? true;
-  if (!rules.length) {
+  if (rules === undefined) {
     for (const file of candidates) if (matchesGlobList(file, contractEntries) && verified(file)) triggers.add(file);
-    if (!triggers.size || changed.some(file => matchesGlobList(file, ordinaryDocs) && !instructionNames.includes(path.posix.basename(file)) && verified(file))) return null;
+    if (!triggers.size || changed.some(file => matchesGlobList(file, ordinaryDocs) && !isInstructionBasename(file) && verified(file))) return null;
     if (input.defaultDocs) suggestedDocs = [...input.defaultDocs()];
     else {
       if (pathStat(path.join(input.cwd, "README.md"))?.isFile()) suggestedDocs.push("README.md");

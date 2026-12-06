@@ -4,7 +4,12 @@ import { matchesGlobList, resolveSafeTargetRealpath } from "./fs.ts";
 import { normalizeScopeGlob, singleGlobsMayOverlap, staticPrefixOfGlob } from "./scope.ts";
 
 export const instructionNames = ["AGENTS.md", "CLAUDE.md"];
+const instructionNamesLower = instructionNames.map(name => name.toLowerCase());
 const hasMeta = (s: string) => /[*?[\]{}]/.test(s);
+
+export function isInstructionBasename(filePath: string): boolean {
+  return instructionNamesLower.includes(path.posix.basename(filePath).toLowerCase());
+}
 
 // Expand innermost alternatives first. Keep unfamiliar or expansive syntax proposal-only.
 export function docPatternAlternatives(pattern: string): string[] | null {
@@ -24,7 +29,9 @@ export function docPatternAlternatives(pattern: string): string[] | null {
 }
 
 function isInstructionPattern(pattern: string): boolean {
-  return instructionNames.some(name => matchesGlobList(name, [path.posix.basename(pattern)]));
+  const base = path.posix.basename(pattern), lower = base.toLowerCase();
+  return instructionNames.some(name => matchesGlobList(name, [base]))
+    || instructionNamesLower.some(name => matchesGlobList(name, [base]) || matchesGlobList(name, [lower]));
 }
 
 interface Target {

@@ -41,6 +41,9 @@ test("default hints use existing doc targets, normalize contract paths and stay 
   expect(hint?.suggestedDocs.slice().sort()).toEqual(["README.md", "docs/"]);
   expect(hint?.approvalRequiredDocs).toEqual([]);
   expect(detect("package.json", "docs/team/AGENTS.md")?.suggestedDocs).toContain("README.md");
+  expect(detect("package.json", "docs/team/agents.md")?.suggestedDocs).toContain("README.md");
+  expect(detect("package.json", "docs/Claude.md")?.suggestedDocs).toContain("README.md");
+  expect(detect("agents.md", "sub/Claude.md")).toBeNull();
   for (const contract of ["skills/demo/SKILL.md", "bin/demo", "src/schema.ts", "src/commands.ts", "cli.ts"]) {
     expect(detect(contract)?.triggers).toEqual([contract]);
   }
@@ -79,9 +82,14 @@ test("trusted parent overrides validate each rule, isolate untrusted projects an
   expect(detect(changed)?.suggestedDocs).toEqual(["docs/routes.md"]);
   configure(child, [{ when: ["src/routes/**"], docs: ["docs/child.md"] }]);
   expect(detect(changed)?.suggestedDocs).toEqual(["docs/child.md"]);
+  configure(child, []);
+  expect(loadProjectDocSyncRules(child, true)).toEqual([]);
+  expect(detect(changed)).toBeNull();
+  expect(detect(["package.json"])).toBeNull();
+  expect(detect(["package.json"], false)?.suggestedDocs).toEqual(["README.md"]);
   write(cwd, ".omp/plugin-overrides.json", "{");
   const untrustedWarnings: string[] = [];
-  expect(loadProjectDocSyncRules(child, false, (msg) => untrustedWarnings.push(msg))).toEqual([]);
+  expect(loadProjectDocSyncRules(child, false, (msg) => untrustedWarnings.push(msg))).toBeUndefined();
   expect(untrustedWarnings).toEqual([]);
 });
 
@@ -173,7 +181,7 @@ test("completed payload and event report agree on verified changes and deletions
   expect(deleted.hints).toHaveLength(1);
 });
 
-test("both delivery surfaces use the target workspace trust for project-only rules", () => {
+test("both delivery surfaces use the target workspace trust for project-only rules and honor explicit disable", () => {
   for (const trusted of [true, false]) {
     const { cwd, artifact, reports } = reportingFixture(trusted);
     configure(cwd, [{ when: ["src/math.ts"], docs: ["AGENTS.md"] }]);
@@ -184,6 +192,16 @@ test("both delivery surfaces use the target workspace trust for project-only rul
     } else {
       expect(Object.hasOwn(payload, "docDrift")).toBe(false);
       expect(hints).toEqual([]);
+    }
+    write(cwd, "README.md");
+    configure(cwd, []);
+    const disabled = reports("completed", [artifact("package.json")]);
+    if (trusted) {
+      expect(Object.hasOwn(disabled.payload, "docDrift")).toBe(false);
+      expect(disabled.hints).toEqual([]);
+    } else {
+      expect(disabled.payload.docDrift).toMatchObject({ suggestedDocs: ["README.md"] });
+      expect(disabled.hints).toHaveLength(1);
     }
   }
 });

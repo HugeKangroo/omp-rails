@@ -90,7 +90,7 @@ OMP 原生压缩完成后，前台在系统提示尾部追加当前 Mandate，�
 | 任务是否结束，用户是否已知晓 | 活跃时看运行控制与实时事件，重开后看检查点与外部副作用。另查 `flow_settlement_outbox` 和收件会话记录 | 结算、入队、发送、确认、用户答复分别可能失败 |
 | 长作业是否仍在运行 | `jobs`、PID 与启动指纹、输出和退出证据 | 作业存活、可重新观察与能恢复原专员会话是不同能力 |
 
-每个目标项目使用 `.omp-enhance/state.sqlite`。当前有 14 张业务表，含上表之外的 `epistemic_items`、`flow_board_events`、`flow_settlements` 和 `transcript_files`。表结构、迁移和索引以 `src/core/store*.ts` 及 `src/core/transcript-storage.ts` 为准。进程中的 Hub、房间、会话池和 UI 缓存服务于协调与展示。重启后需重新核对持久化状态和真实副作用。
+每个目标项目使用 `.omp-enhance/state.sqlite`。当前有 15 张业务表，含上表之外的 `epistemic_items`、`flow_board_events`、`flow_settlements`、`flow_workspace_baselines` 和 `transcript_files`。表结构、迁移和索引以 `src/core/store*.ts` 及 `src/core/transcript-storage.ts` 为准。进程中的 Hub、房间、会话池和 UI 缓存服务于协调与展示。重启后需重新核对持久化状态和真实副作用。
 
 ### 插话、等待与恢复
 
@@ -151,15 +151,15 @@ OMP 原生压缩完成后，前台在系统提示尾部追加当前 Mandate，�
 
 | 改动 | 从哪里追踪 |
 | --- | --- |
-| 数据契约、能力和日志 | `core/types`、`graph-types`、`capabilities`、`settings`、`external-sources`、`diagnostics`、`transcript`、`transcript-storage`、`log-redaction`。对话记录需考虑脱敏、登记归属、保留范围和清理 |
+| 数据契约、能力和日志 | `core/types`、`graph-types`、`capabilities`、`settings`、`doc-drift`、`doc-approval`、`external-sources`、`diagnostics`、`transcript`、`transcript-storage`、`log-redaction`。对话记录需考虑脱敏、登记归属、保留范围和清理 |
 | 权限、路径和只读执行 | `core/policy` 的工具筛选及 `TurnTracker`，结合 `scope`、`fs`、`git-files` 和 `sandbox` |
 | 检查点、租约和持久化 | `core/store` 调用 `store-schema`、`store-board`、`store-mandate`、`store-jobs`、`store-outbox`、`store-publication`、`store-settlements`、`store-cancel`。连同迁移、旧库读取与并发写入一起验证 |
 | 角色及流程配置 | `roles/loader`、`serializer`、`workflow-yaml`、`conditioning`，结合 `ui/role-studio` 检查读写往返 |
 | 图的构造和调度 | `flow/graph`、`graph-presets`、`workflow`、`work-packages`、`machine`、`machine-helpers`。实际执行看 `executor`、`orchestrator` |
 | 运行态与裁定 | `flow/state`、`state-helpers`、`tracker`、`board`、`human-policy`、`decision-trail` |
-| 交接、审核、写回 | `flow/handoff`、`handoff-coverage`、`blind-critique`、`settle-handoff`、`executor-gate`、`worktree`、`delivery`、`publication`、`flow-changes`。核验证据看 `evidence`、`check-assertions`、`verification-ledger`、`media-check`、`algo-evidence` |
+| 交接、审核、写回 | `flow/handoff`、`handoff-coverage`、`blind-critique`、`settle-handoff`、`executor-gate`、`worktree`、`delivery`、`delivery-verify`、`delivery-target`、`publication`、`flow-changes`。核验证据看 `evidence`、`check-assertions`、`verification-ledger`、`media-check`、`algo-evidence` |
 | 长作业与监督 | `jobs/runner`、`job-lifecycle`、`supervisor`。宿主会话中的进展采样和取消联动见 `omp/session` |
 | 宿主命令和工具 | `omp/commands`、`tools`、`flow-tool`、`flow-tool-start`、`flow-actions`、`flow-log-tail`、`flow-schema`、`graph-dispatch`、`workflow-fg`。四个 Flow 工具分别是 `enhance_flow_start`、`enhance_flow_status`、`enhance_flow_steer`、`enhance_flow_control` |
 | 跨项目与会话 | `omp/hub`、`hub-helpers`、`hub-outbox`、`workspace`、`trust`、`session`、`session-pool`、`session-delegation`、`agent-inheritance` |
-| 输入、投递与关联复验 | `omp/flow-input-sync`、`flow-delivery`、`flow-scope-sync`、`cross-flow-lineage` |
+| 输入、投递与关联复验 | `omp/flow-input-sync`、`flow-delivery`、`delivery-projection`、`delivery-inventory`、`flow-scope-sync`、`cross-flow-lineage` |
 | 面板、状态与按键 | `ui/flow-room`、`flow-action-drawer`、`flow-graph-view`、`flow-cards`、`flow-formatters`、`keymap`、`overlay-actions`、`overlay-hints`、`kit`。同时检查宿主键位解析、宽字符排版与终端实际输入 |
