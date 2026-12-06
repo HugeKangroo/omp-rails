@@ -79,9 +79,6 @@ export const overlayActions: readonly OverlayActionSpec[] = [
   { focus: "detail", id: "drawer", label: "打开任务操作与日志", compact: "操作", fallback: ["a", "Ctrl+A", "Ctrl+O"] },
   ...drawerBrowse("drawer"), ...drawerBrowse("drawer_output"),
   { focus: "drawer", id: "enter", label: "选择", host: [confirm], fallback: ["o", "Ctrl+O"] },
-  { focus: "drawer_input", id: "escape", label: "返回", host: [cancel], fallback: ["Ctrl+U", "Ctrl+B"] },
-  { focus: "drawer_input", id: "enter", label: "核对回复", host: [confirm], fallback: ["Ctrl+G", "Ctrl+O"] },
-  { focus: "drawer_input", id: "erase", label: "删字", keys: ["Backspace"], acceptRepeat: true },
   ...confirmation("cancel_confirm", "确认中止"),
   ...confirmation("drawer_confirm", "确认执行"), ...navigation("drawer_confirm"), ...pages("drawer_confirm"),
   { focus: "drawer_confirm", id: "quit", label: "关闭", keys: quit, fallback: ["Ctrl+Q", "Ctrl+W"] },
@@ -154,8 +151,7 @@ export function resolveActions(focus: OverlayFocus, kb?: unknown, disabled: read
       : ev?.kind === "text" && [...ev.text].length === 1 ? owner.get(canonicalBinding(ev.text)) : undefined;
     // A suppressed repeat of a bound letter must not leak into search text.
     const suppressed = ev?.kind === "key" && ev.isRepeat && (!spec?.acceptRepeat || spec.sideEffect);
-    const editable = !spec && (focus === "search" || focus === "drawer_input");
-    const text = editable && focus === "drawer_input" && ev?.kind === "paste" ? ev.text : editable ? searchText(ev) : null;
+    const text = !spec && focus === "search" ? searchText(ev) : null;
     return { action: spec && !suppressed ? spec.id : null, text };
   }
   function hint(id: string, count = 1) {

@@ -210,7 +210,7 @@ export function listUndeliveredOutboxQuery(db: Database, sessionId?: string | nu
 
 export function commitWaitingResumeReplyTx(db: Database, input: {
   expectedVersion?: number;
-  flowId: string; steer?: { steerId?: string; text: string; targetRole?: string | null; createdAt?: string };
+  flowId: string; steer?: Parameters<typeof runAppendFlowSteerTx>[2];
   consumedTurnKey?: string | null; ts: string;
 }): { steer?: FlowUserSteer } {
   assertStoredFlowVersion(db, input.flowId, input.expectedVersion);

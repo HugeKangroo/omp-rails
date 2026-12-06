@@ -389,7 +389,7 @@ export function writeClaim(claimerId: string, op: ClaimWrite): void {
 
 export function deliverClaimedOutboxRecords(input: {
   claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }>; fgWs: ManagedWorkspace; ctx: any; curSid: string; claimerId: string;
-  emit: (content: string, originWs: ManagedWorkspace, ctx: any, eventIds?: string[], waitingCursors?: WaitingCursors) => boolean;
+  emit: (content: string, originWs: ManagedWorkspace, ctx: any, eventIds?: string[], waitingCursors?: WaitingCursors, reports?: string[]) => boolean;
   onDelivered: (rec: OutboxRecord, cursor: WaitingCursor | null) => void;
   write?: (op: ClaimWrite) => void;
 }): number {
@@ -418,8 +418,9 @@ export function deliverClaimedOutboxRecords(input: {
   }));
   const toEmit = items.filter(it => !it.receipt && !it.retired);
   if (toEmit.length) {
-    const report = toEmit.map(it => annotateOutboxReportWithLiveDrift(it.ws, it.rec)).join("\n\n---\n\n");
-    if (!input.emit(report, input.fgWs, input.ctx, toEmit.map(it => it.id), waitingCursors)) {
+    const reports = toEmit.map(it => annotateOutboxReportWithLiveDrift(it.ws, it.rec));
+    const report = reports.join("\n\n---\n\n");
+    if (!input.emit(report, input.fgWs, input.ctx, toEmit.map(it => it.id), waitingCursors, reports)) {
       for (const group of input.claimedGroups) write({ kind: "release", ...group });
       return 0;
     }

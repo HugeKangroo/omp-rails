@@ -108,7 +108,8 @@ export function applySteerScopeRevision(
     sourceSessionId?: string | null; sourceMessageId?: string | null; toolCallId?: string; steerSource?: "user" | "coordinator";
     steer?: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string } | null;
     resolvePendingInputId?: string | null;
-    checkRevision?: (pause: ReturnType<typeof checkpointBudgetPause>) => RevisionDenial | undefined;
+    expectedWaitingVersion?: number | null;
+    checkRevision?: (pause: ReturnType<typeof checkpointBudgetPause>, status: string | undefined, hasScopePatch: boolean) => RevisionDenial | undefined;
   },
 ): ScopeRevisionOutcome {
   const rawMode = asString(params.steerMode);
@@ -116,7 +117,6 @@ export function applySteerScopeRevision(
   const nextGoal = asString(params.goal), nextConstraints = parsePatchStringArray(params.constraints), nextAcceptance = parsePatchStringArray(params.acceptance), nextNonGoals = parsePatchStringArray(params.nonGoals);
   const nextCoverage = parsePatchExpectedCoverage(params.expectedCoverage), nextContracts = parsePatchEvidenceContracts(params.evidenceContracts), nextAssertions = parseCheckAssertionsInput(params.checkAssertions);
   const hasBreakingPatch = nextGoal !== undefined || nextAcceptance !== undefined || nextNonGoals !== undefined || nextCoverage !== undefined || nextContracts !== undefined || nextAssertions !== undefined;
-  if (rawMode === "supplement" && hasBreakingPatch) throw new Error('steerMode="supplement" only supports additive info/constraints without replacing goal, acceptance, nonGoals, expectedCoverage, evidenceContracts, or checkAssertions; use steerMode="revise" for direction changes.');
   const effectiveMode: "supplement" | "revise" = rawMode === "supplement" ? "supplement" : "revise";
   const requestId = asString(params.requestId) ?? asString(params.idempotencyKey) ?? asString(params.steerId) ?? deriveImplicitRequestId(opts?.toolCallId, { flowId, effectiveMode, nextGoal, nextConstraints, nextAcceptance, nextNonGoals, nextCoverage, nextContracts, nextAssertions, text: opts?.steer?.text });
   const baseRev = typeof params.baseRev === "number" && Number.isInteger(params.baseRev) ? params.baseRev : undefined;
@@ -125,9 +125,10 @@ export function applySteerScopeRevision(
   // pending input, even when the Mandate itself needs no new revision.
   const cp = ws.store.isClosed() ? null : ws.store.getFlowCheckpoint(flowId);
   const pause = checkpointBudgetPause(cp);
-  const denied: RevisionDenial | undefined = opts?.checkRevision ? opts.checkRevision(pause)
+  const denied: RevisionDenial | undefined = opts?.checkRevision ? opts.checkRevision(pause, cp?.status, hasScopePatch)
     : pause ? { blockedByAuthorityGuard: true, held: true, error: "Budget pause requires explicit user authorization." } : undefined;
   if (denied) return { scopeUpdated: false, denied };
+  if (rawMode === "supplement" && hasBreakingPatch) throw new Error('steerMode="supplement" only supports additive info/constraints without replacing goal, acceptance, nonGoals, expectedCoverage, evidenceContracts, or checkAssertions; use steerMode="revise" for direction changes.');
   if (ws.store.isClosed()) return { scopeUpdated: false, steerMode: effectiveMode, preemptRecommended: false };
 
   if (effectiveMode === "supplement") {
@@ -153,7 +154,7 @@ export function applySteerScopeRevision(
         const inheritedClauses = rev1Prompt.length > 0 ? [...new Set(extractAcceptanceFileRefs(rev1Prompt).required.map((r) => r.clause.trim()).filter(Boolean))] : [];
         const addedClauses = [...new Set(addedReqs.map((r) => r.clause.trim()).filter(Boolean))];
         const res = ws.store.reviseMandate({
-          flowId, acceptance: [...new Set([...curMandate.acceptance, ...inheritedClauses, ...addedClauses])],
+          expectedWaitingVersion: opts?.expectedWaitingVersion, flowId, acceptance: [...new Set([...curMandate.acceptance, ...inheritedClauses, ...addedClauses])],
           ...(nextConstraints?.length ? { constraints: [...curMandate.constraints, ...nextConstraints] } : {}),
           requestId, sourceSessionId: opts?.sourceSessionId, resolvePendingInputId: effectiveResolveId,
           resolutionKind: "supplement", steer: opts?.steer,
@@ -161,14 +162,14 @@ export function applySteerScopeRevision(
         return { scopeUpdated: res.changed || res.deduped, steerMode: "supplement", preemptRecommended: false, mandate: res.mandate, result: res };
       }
     }
-    const appended = opts?.steer && suppText ? ws.store.appendFlowSteer(flowId, { ...opts.steer, text: suppText }) : undefined;
+    const appended = opts?.steer && suppText ? ws.store.appendFlowSteer(flowId, { ...opts.steer, text: suppText }, opts) : undefined;
     return { scopeUpdated: false, steerMode: "supplement", preemptRecommended: false, ...(curMandate ? { mandate: curMandate } : {}), ...(appended && curMandate ? { result: { mandate: curMandate, changed: false, changedFields: [], deduped: false, appliedRev: curMandate.rev, currentRev: curMandate.rev, superseded: false, steer: appended } } : {}) };
   }
 
   if (!hasScopePatch && !opts?.steer) return { scopeUpdated: false, steerMode: "revise", preemptRecommended: false };
   try {
     const res = ws.store.reviseMandate({
-      flowId, ...(asString(params.mandateId) ? { mandateId: asString(params.mandateId) } : {}),
+      expectedWaitingVersion: opts?.expectedWaitingVersion, flowId, ...(asString(params.mandateId) ? { mandateId: asString(params.mandateId) } : {}),
       ...(nextGoal !== undefined ? { goal: nextGoal } : {}), ...(nextConstraints !== undefined ? { constraints: nextConstraints } : {}),
       ...(nextNonGoals !== undefined ? { nonGoals: nextNonGoals } : {}), ...(nextAcceptance !== undefined ? { acceptance: nextAcceptance } : {}),
       ...(nextCoverage !== undefined ? { expectedCoverage: nextCoverage } : {}), ...(nextContracts !== undefined ? { evidenceContracts: nextContracts } : {}), ...(nextAssertions !== undefined ? { checkAssertions: nextAssertions } : {}),

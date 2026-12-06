@@ -1,4 +1,6 @@
-import { canRoleUseCompanionTool } from "../core/policy.ts";
+import type { ProxyAnswerEvidence } from "../core/graph-types.ts";
+import { ProjectBusyError } from "../core/store.ts";
+import { canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import type { RoleSpec } from "../core/types.ts";
 import { budgetDecision, getBudgetPause } from "../flow/budget-pause.ts";
 import { retryableNode } from "../flow/machine.ts";
@@ -7,17 +9,17 @@ import { getUnmetResumeDependencies } from "../flow/machine-helpers.ts";
 import { type ConfirmedResume, isCheckpointResumable, parseDirectedSteer } from "../flow/state.ts";
 import { migrateLegacySubStateMachine, resolveLegacyTargetNodeId } from "../flow/workflow.ts";
 import { authorizeBudgetTool, readCheckpointMachine } from "./budget-authority.ts";
-import { captureUserTranscriptCursor, enrichAuthoritativeFlowPayload } from "./flow-delivery.ts";
+import { captureUserTranscriptCursor, enrichAuthoritativeFlowPayload, isHostSubagentSession } from "./flow-delivery.ts";
 import { classifyBusyUserInput } from "./flow-input-sync.ts";
 import { checkFlowCapacity } from "./flow-runtime-policy.ts";
 import { areWaitingNodesSingleGroup, collectResumableFlowCandidates, decorateFlowDeliveryPayload, persistHeldHumanDecision } from "./hub-helpers.ts";
 import type { WorkspaceHub } from "./hub.ts";
+import { formatProxyAnswer, notifyProxyAnswer, proxyHumanOnlyReason, verifyProxyEvidence } from "./proxy-answer.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
 const asString = (v: unknown) => typeof v === "string" && v.trim() ? v.trim() : undefined;
 
-// Only the host drawer supplies a confirmed human answer. Tool arguments cannot
-// select this source or turn a wakeup into user authority.
+// Only the main conversation answers waiting questions. Source and checkpoint fences come from the host.
 export async function resumeFlow(input: {
   hub: WorkspaceHub; originWs: ManagedWorkspace; ctx: any; params: Record<string, unknown>; signal?: AbortSignal;
   activeRole: RoleSpec | null; toolResult: (payload: unknown, isError?: boolean) => unknown;
@@ -81,32 +83,28 @@ export async function resumeFlow(input: {
   const hasHumanWaiting = waitingIds.some((id) => persistedMachine?.spec.nodes.find((n) => n.id === id)?.kind === "human");
   const targetWaitIds = reqNodeId ? [reqNodeId] : waitingIds;
   const budgetPause = persistedMachine && getBudgetPause(persistedMachine);
-  const isCoordinatorEscalationOnly = !budgetPause && Boolean(
-    waitingNow
-    && persistedMachine
-    && targetWaitIds.length > 0
-    && !hasHumanWaiting
-    && targetWaitIds.every((id) => {
-      const nSpec = persistedMachine!.spec.nodes.find((n) => n.id === id);
-      const nRt = persistedMachine!.nodes[id];
-      const esc = nRt?.escalationTarget ?? nRt?.lastHandoff?.escalationTarget ?? "user";
-      return nSpec?.kind !== "human" && esc === "coordinator";
-    }),
-  );
-  if (nonHumanOrigin === "extension" && !isCoordinatorEscalationOnly) {
-    return toolResult({
-      ok: false, blockedByAuthorityGuard: true, turnOrigin: nonHumanOrigin,
-      error: `User-sovereign Flow action "resume" is blocked on a non-human-triggered (${nonHumanOrigin}) turn. Present any suggestion to the user and wait for a direct user message.`,
+  if (direct && waitingNow) throw new Error("请在主会话对话中回复待答问题。");
+  const proxyTurn = !direct && (Boolean(nonHumanOrigin) || (waitingNow && hub.isSelfResumeBlockedDuringWakeup(targetFlowId, ctx)));
+  let proxyAnswer: ProxyAnswerEvidence | undefined;
+  if (proxyTurn) {
+    const context = { started: false, resumed: false, ok: false, awaitingUserReply: true, cwd: targetWs.cwd, flowId: targetFlowId, status: cp?.status };
+    const barred = nonHumanOrigin && nonHumanOrigin !== "extension" ? `来源 ${nonHumanOrigin} 无代答权限`
+      : (activeRole && !canRoleDispatch(activeRole)) || isHostSubagentSession(ctx) ? "仅主会话总控可以代答"
+      : cp?.status !== "waiting_input" ? "代答仅适用于普通专员待答问题"
+      : proxyHumanOnlyReason(persistedMachine, targetWaitIds);
+    if (barred || !cp) return toolResult({
+      ...context, blockedByAuthorityGuard: true, proxyEscalatedToUser: true, turnOrigin: nonHumanOrigin ?? "wakeup",
+      error: `${barred}。请在主会话向用户提问并等待真人回复。`,
     }, true);
+    const result = verifyProxyEvidence(params, targetWs.cwd, targetWs.store, cp, ctx);
+    if ("error" in result) return toolResult({ ...context, ...result }, true);
+    if (!msg) return toolResult({ ...context, requiresReply: true, error: "请在 message 中提供有依据的回复。" }, true);
+    proxyAnswer = result.evidence;
   }
-  if (!direct && waitingNow && !isCoordinatorEscalationOnly && hub.isSelfResumeBlockedDuringWakeup(targetFlowId, ctx)) {
-    return toolResult({
-      started: false, resumed: false, awaitingUserReply: true, cwd: targetWs.cwd, flowId: targetFlowId, status: cp?.status ?? "waiting_input",
-      error: `Flow "${targetFlowId}" paused awaiting user input. Relay the specialist's questions to the user in plain language and wait for a new explicit user message before calling resume.`,
-    }, true);
-  }
-  const resumeCursor = !direct && waitingNow && !isCoordinatorEscalationOnly ? captureUserTranscriptCursor(ctx) : null;
-  if (waitingNow && !isCoordinatorEscalationOnly && resumeCursor && resumeCursor.count > 0 && classifyBusyUserInput(resumeCursor.lastUserText) === "query") {
+  if (waitingNow && cp?.stateVersion !== undefined) confirmed = { expectedVersion: cp.stateVersion };
+  if (proxyAnswer && !confirmed) throw new Error("缺少可绑定的检查点版本，无法代答。");
+  const resumeCursor = !direct && waitingNow && !proxyTurn ? captureUserTranscriptCursor(ctx) : null;
+  if (waitingNow && resumeCursor && resumeCursor.count > 0 && classifyBusyUserInput(resumeCursor.lastUserText) === "query") {
     return toolResult({
       started: false, resumed: false, awaitingUserReply: true, queryNotAnswer: true, cwd: targetWs.cwd, flowId: targetFlowId,
       status: cp?.status ?? "waiting_input", actualUserMessage: resumeCursor.lastUserText,
@@ -114,8 +112,9 @@ export async function resumeFlow(input: {
     }, true);
   }
   const rawQueuedSteers = !msg && waitingNow && cp?.status !== "cancelled" && !targetWs.store.isClosed() ? targetWs.store.listFlowSteers(targetFlowId, { unconsumedOnly: true }) : [];
-  const queuedSteers = hasHumanWaiting ? rawQueuedSteers.filter((s) => Boolean(s.steerId?.startsWith("reply-"))) : rawQueuedSteers;
-  const effectiveReplyText = msg ?? (queuedSteers.length > 0 ? queuedSteers.map((s) => s.text).join("\n") : undefined);
+  const queuedSteers = rawQueuedSteers.filter(s => s.source !== "coordinator" && (!hasHumanWaiting || s.steerId?.startsWith("reply-")));
+  const replyMessage = proxyAnswer ? formatProxyAnswer(msg!, proxyAnswer) : msg;
+  const effectiveReplyText = replyMessage ?? (queuedSteers.length > 0 ? queuedSteers.map((s) => s.text).join("\n") : undefined);
   if (budgetPause && (budgetDecision(persistedMachine!, effectiveReplyText, reqNodeId) === "unclear"
     || (!direct && !authorizeBudgetTool(hub, targetFlowId, ctx, { action: "resume", reply: effectiveReplyText })))) {
     return toolResult({
@@ -173,11 +172,14 @@ export async function resumeFlow(input: {
   let savedReply = false;
   const consumedKey = resumeCursor && resumeCursor.count > 0 ? resumeCursor.lastUserTurnKey : null;
   const replySteerIds: string[] = queuedSteers.map((s) => s.steerId).filter((s): s is string => Boolean(s));
-  if (msg) {
-    const { text: steerText, targetRole } = parseDirectedSteer(msg);
+  if (replyMessage) {
+    const { text: steerText, targetRole } = parseDirectedSteer(replyMessage);
     const effTargetRole = reqNodeId ?? targetRole ?? null;
     const replySteerId = `reply-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const steer = { steerId: replySteerId, text: steerText, targetRole: effTargetRole };
+    const steer = {
+      steerId: replySteerId, text: steerText, targetRole: effTargetRole,
+      ...(proxyAnswer ? { source: "coordinator" as const, evidenceRef: proxyAnswer.evidenceRef } : {}),
+    };
     if (confirmed) {
       confirmed.steer = steer;
       replySteerIds.push(replySteerId);
@@ -187,32 +189,47 @@ export async function resumeFlow(input: {
       const refreshed = targetWs.store.getFlowCheckpoint(targetFlowId);
       if (refreshed) targetWs.room.syncFromCheckpoint(refreshed, ctx);
     } else {
-      await targetWs.room.postUserSteer(msg, ctx);
+      await targetWs.room.postUserSteer(replyMessage, ctx);
     }
     savedReply = !confirmed;
   }
-  if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId !== targetFlowId) {
-    const activeFlowId = targetWs.room.getSnapshot().flowId ?? "unknown";
+  const busyResult = (activeFlowId: string, ownerPid: number | null, reason: string) => {
+    // Preserve an actual user's early answer when another Flow owns the project.
+    // A proxy receipt is only valid together with acquisition of this Flow's lease.
+    if (!proxyTurn && !direct && confirmed?.steer) {
+      targetWs.store.commitWaitingResumeReply(targetFlowId, { expectedVersion: confirmed.expectedVersion, steer: confirmed.steer });
+      savedReply = true;
+    }
     return toolResult({
       started: false, resumed: false, busy: true, cwd: targetWs.cwd, flowId: targetFlowId,
-      status: cp?.status ?? "waiting_input", activeFlowId, ownerPid: process.pid, savedReply,
-      reason: `Project "${targetWs.cwd}" already has active Flow "${activeFlowId}" owned by PID ${process.pid}.`,
+      status: cp?.status ?? "waiting_input", activeFlowId, ownerPid, savedReply, reason,
     });
+  };
+  if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId !== targetFlowId) {
+    const activeFlowId = targetWs.room.getSnapshot().flowId ?? "unknown";
+    return busyResult(activeFlowId, process.pid, `Project "${targetWs.cwd}" already has active Flow "${activeFlowId}" owned by PID ${process.pid}.`);
   }
   const background = params.wait === true ? false : Boolean(ctx?.hasUI);
   const otherWaitingIds = reqNodeId ? waitingIds.filter((id) => id !== reqNodeId) : [];
   const isPartialBatch = otherWaitingIds.length > 0;
-  const pendingReplies = !direct && !nonHumanOrigin && !targetWs.store.isClosed()
+  const pendingReplies = !direct && !proxyTurn && !targetWs.store.isClosed()
     ? targetWs.store.listOpenPendingFlowInputs(targetFlowId).filter((p) => p.sessionId === sid) : [];
   const pendingId = pendingReplies.length ? hub.inputSync.getBoundInputId(sid) : undefined;
-  const res = await targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, targetFlowId, {
+  const resume = () => targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, targetFlowId, {
     ...(confirmed ? { confirmed } : {}),
+    ...(proxyAnswer ? { proxyAnswer, onResumed: () => notifyProxyAnswer(ctx, targetFlowId, targetWaitIds, msg!, proxyAnswer!.evidenceRef) } : {}),
     ...(pendingId ? { pendingReply: { sessionId: sid, inputId: pendingId } } : {}),
     ...(reqNodeId ? { targetNodeId: reqNodeId } : {}), ...(effectiveReplyText ? { replyText: effectiveReplyText } : {}),
     ...(!isPartialBatch && waitingNow && consumedKey ? { waitingConsumedTurnKey: consumedKey } : {}),
     ...(isPartialBatch ? { preExistingWaitingIds: otherWaitingIds } : {}),
     ...(hasHumanWaiting && replySteerIds.length > 0 ? { consumedReplySteerIds: replySteerIds } : {}),
   });
+  let res: Awaited<ReturnType<typeof resume>>;
+  try { res = await resume(); }
+  catch (error) {
+    if (error instanceof ProjectBusyError) return busyResult(error.activeFlowId, error.ownerPid, error.message);
+    throw error;
+  }
   hub.syncGlobalUi(ctx, originWs);
   const dec = decorateFlowDeliveryPayload({ ...(res as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) });
   return toolResult(background ? dec : enrichAuthoritativeFlowPayload(targetWs, dec, { flowId: targetFlowId }));

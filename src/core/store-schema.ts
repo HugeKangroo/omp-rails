@@ -526,7 +526,20 @@ export function assertStoredFlowVersion(db: Database, flowId: string, expected?:
   }
 }
 
-export function runAppendFlowSteerTx(db: Database, flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }, ts: string, opts?: { resumeReply?: boolean }): FlowUserSteer {
+export class WaitingFlowSteerError extends Error {
+  constructor(readonly flowId: string) { super('Flow 正在等待主会话答复。请使用 enhance_flow_control(action="resume", flowId=..., message=...) 恢复执行。'); }
+}
+
+// Only an explicitly authorized revision of the observed waiting checkpoint
+// may write while paused. Progress writes on a running Flow do not stale steers.
+export function checkSteerWaitingVersion(db: Database, flowId: string, expected?: number | null): boolean {
+  if (expected === undefined) return false;
+  const row = db.query("SELECT state_version FROM flow_runs WHERE flow_id = ? AND status = 'waiting_input'").get(flowId) as { state_version: number | null } | null;
+  if (row && (expected === null || (row.state_version ?? 0) !== expected)) throw new WaitingFlowSteerError(flowId);
+  return row !== null;
+}
+export function runAppendFlowSteerTx(db: Database, flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }, ts: string, opts?: { resumeReply?: boolean; expectedWaitingVersion?: number | null }): FlowUserSteer {
+  checkSteerWaitingVersion(db, flowId, opts?.expectedWaitingVersion);
   const row = db.query("SELECT status, machine_state_json FROM flow_runs WHERE flow_id = ?").get(flowId) as
     { status: string; machine_state_json: string | null } | null;
   if (!row) throw new Error(`Unknown flowId "${flowId}".`);

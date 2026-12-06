@@ -1,6 +1,6 @@
 import { flowSnapshotSignature } from "../flow/state-helpers.ts";
 import type { FlowTaskEntry } from "./flow-graph-view.ts";
-import { computeScrollWindow, deleteLastGrapheme, padLeftCell, stripAnsi, wrapPlainText } from "./kit.ts";
+import { computeScrollWindow, padLeftCell, stripAnsi, wrapPlainText } from "./kit.ts";
 import { resolveActions, type Actions } from "./overlay-actions.ts";
 
 export interface FlowDrawerAction {
@@ -8,9 +8,7 @@ export interface FlowDrawerAction {
   label: string;
   detail: string;
   kind: "view" | "log" | "write";
-  input?: boolean;
-  confirmDetail?: (text: string) => string;
-  run: (text?: string) => Promise<string>;
+  run: () => Promise<string>;
 }
 
 export interface FlowDrawerModel {
@@ -21,8 +19,7 @@ export interface FlowDrawerModel {
 type Page =
   | { kind: "loading" }
   | { kind: "menu"; model: FlowDrawerModel; index: number; note: string }
-  | { kind: "input"; action: FlowDrawerAction; text: string }
-  | { kind: "confirm"; action: FlowDrawerAction; text?: string }
+  | { kind: "confirm"; action: FlowDrawerAction }
   | { kind: "output"; action?: FlowDrawerAction; busy: boolean; text: string };
 
 interface DrawerDeps {
@@ -43,7 +40,7 @@ function sameTarget(a: FlowTaskEntry, b?: FlowTaskEntry): b is FlowTaskEntry {
   return a.kind === "specialist" && left && right ? left === right : a.key === b.key;
 }
 
-// Logs, diff contents and reply text must never inject terminal controls.
+// Logs, diffs and questions must never inject terminal controls.
 const plain = (s: string) => stripAnsi(s).replace(/\r\n?/g, "\n").replace(/\t/g, "  ")
   .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
 const wrap = (lines: string[], width: number) => lines.flatMap(line => wrapPlainText(plain(line), width, Infinity));
@@ -55,7 +52,6 @@ function hints(a: Actions, page: Page, scrollable: boolean) {
     return keys ? keys + " " + label : "";
   };
   const arrows = pair("up", "down", "滚动"), pages = pair("scroll_up", "scroll_down", "翻页");
-  if (page.kind === "input") return [a.caption("enter"), back, a.caption("erase")];
   if (page.kind === "confirm") {
     const no = (a.keys.get("confirm_no") ?? []).join("/");
     return [no + " 放弃", a.caption("confirm_yes") || "无可用确认键", scrollable ? arrows || pages : "", quit];
@@ -137,12 +133,12 @@ export class FlowActionDrawer {
     }
   }
 
-  private async run(page: Extract<Page, { kind: "output" }>, action: FlowDrawerAction, text?: string) {
+  private async run(page: Extract<Page, { kind: "output" }>, action: FlowDrawerAction) {
     const write = action.kind === "write";
     page.busy = true;
     if (write) this.writing = true;
     try {
-      page.text = await action.run(text);
+      page.text = await action.run();
     } catch (e) {
       page.text = "操作未确认成功，请核对任务状态。\n" + errorText(e);
     } finally {
@@ -155,7 +151,7 @@ export class FlowActionDrawer {
     }
   }
 
-  private execute(action: FlowDrawerAction, text?: string) {
+  private execute(action: FlowDrawerAction) {
     if (action.kind === "write") {
       if (this.writing) return this.fail("上一次操作仍在处理，请稍后核对任务状态。");
       // The host also fences the actual mutation against the persisted target.
@@ -166,19 +162,18 @@ export class FlowActionDrawer {
     }
     const page = { kind: "output" as const, action, busy: true, text: action.kind === "write" ? "正在提交，尚未确认结果。" : "读取中…" };
     this.show(page, action.kind === "log" ? Infinity : 0);
-    void this.run(page, action, text);
+    void this.run(page, action);
   }
 
   private keys(page: Page) {
-    const focus = page.kind === "menu" ? "drawer" : page.kind === "input" ? "drawer_input"
-      : page.kind === "confirm" ? "drawer_confirm" : "drawer_output";
+    const focus = page.kind === "menu" ? "drawer" : page.kind === "confirm" ? "drawer_confirm" : "drawer_output";
     return resolveActions(focus, this.deps.kb);
   }
 
   handle(data: string) {
     const page = this.page;
     if (!page) return;
-    const { action: key, text } = this.keys(page).read(data);
+    const { action: key } = this.keys(page).read(data);
     try {
       if (key === "quit") return this.deps.quit();
       if (key === "escape" || key === "confirm_no") {
@@ -186,12 +181,8 @@ export class FlowActionDrawer {
         else void this.load(this.deps.current(false), key === "confirm_no" ? "已放弃，未执行。" : "");
         return;
       }
-      if (page.kind === "input") {
-        if (text) page.text += plain(text);
-        if (key === "erase") page.text = deleteLastGrapheme(page.text);
-        if (key === "enter" && page.text.trim()) this.show({ kind: "confirm", action: page.action, text: page.text.trim() });
-      } else if (page.kind === "confirm" && key === "confirm_yes") {
-        return this.execute(page.action, page.text);
+      if (page.kind === "confirm" && key === "confirm_yes") {
+        return this.execute(page.action);
       } else if (page.kind === "menu" && page.model.actions.length && (key === "up" || key === "down" || key === "enter")) {
         const choices = page.model.actions;
         if (key !== "enter") page.index = Math.max(0, Math.min(choices.length - 1, page.index + (key === "up" ? -1 : 1)));
@@ -200,8 +191,7 @@ export class FlowActionDrawer {
         this.scroll = 0;
         if (key === "enter") {
           if (chosen.kind !== "write") return this.execute(chosen);
-          if (chosen.input) this.show({ kind: "input", action: chosen, text: "" });
-          else this.show({ kind: "confirm", action: chosen });
+          this.show({ kind: "confirm", action: chosen });
         }
       } else {
         const delta = key === "up" ? -1 : key === "down" ? 1 : key === "scroll_up" ? -6 : key === "scroll_down" ? 6 : 0;
@@ -217,7 +207,7 @@ export class FlowActionDrawer {
     const page = this.page!, inner = Math.max(8, width - 4);
     const actions = this.keys(page);
     const target = this.item, goal = target.snap?.goal || target.snap?.flowId || "";
-    const title = page.kind === "confirm" ? "确认操作" : page.kind === "input" ? "输入回复"
+    const title = page.kind === "confirm" ? "确认操作"
       : page.kind === "output" ? page.action?.label ?? "操作提示" : "任务操作";
     const fixed: string[] = [];
     let content: string[];
@@ -234,13 +224,9 @@ export class FlowActionDrawer {
       if (range.hasAbove || range.hasBelow) fixed.push(`第 ${page.index + 1} 项，共 ${choices.length} 项`);
       fixed.push("─".repeat(inner));
       content = [...page.model.lines, ...(chosen ? [chosen.label, chosen.detail] : [])];
-    } else if (page.kind === "input") {
-      fixed.push("输入后先核对，再确认执行。");
-      content = [page.action.label, page.action.detail, page.text + "▏"];
-      this.scroll = Infinity;
     } else if (page.kind === "confirm") {
       fixed.push(fg("warning", "默认放弃，核对后执行"));
-      content = [page.action.label, page.action.confirmDetail?.(page.text ?? "") ?? page.action.detail, ...(page.text ? ["你的回复", page.text] : []),
+      content = [page.action.label, page.action.detail,
         "项目 " + target.cwd, "任务 " + goal, "标识 " + target.snap?.flowId, ...(target.specialistLabel ? [target.specialistLabel] : [])];
     } else {
       content = [page.text];

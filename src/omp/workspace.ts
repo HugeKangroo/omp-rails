@@ -1,6 +1,8 @@
 import path from "node:path";
 import { checkFlowCapacity, reviewPolicyDefaults } from "./flow-runtime-policy.ts";
 import { hostTrust, modelSettingsReader, type OmpHostContext } from "./host-adapter.ts";
+import type { ProxyAnswerEvidence } from "../core/graph-types.ts";
+import { waitWithUserInput, type RegisterSyncWait, type SyncWaitHandle } from "./flow-input-sync.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { loadProjectDocSyncRules, type DocSyncRule } from "../core/doc-drift.ts";
 import { canRoleDispatch, isCompanionTool, isInternalRole, resolveRoleActiveTools } from "../core/policy.ts";
@@ -41,21 +43,23 @@ export interface WorkspaceRuntime {
     ctx: any; originWs?: ManagedWorkspace; flowId?: string; roles: RoleSpec[]; mandate: Mandate; initialHandoff: HandoffEnvelope | null;
     maxRepairRounds: number; background: boolean; initiatorText?: string; signal?: AbortSignal; graphSpec?: FlowGraphSpec;
     graphValidation?: GraphValidationResult; verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[];
-    registerSyncWait?: (handle: { flowId: string; detach: (payload: Record<string, unknown>) => void }) => () => void;
+    registerSyncWait?: RegisterSyncWait;
   }): Promise<{ started: true; flowId: string; cwd: string; background: true; status: "running"; roleChain: string[]; goal: string } | FlowRunResult | Record<string, unknown>>;
   resumeManagedFlow(
     ctx: any, background: boolean, signal?: AbortSignal, originWs?: ManagedWorkspace, targetFlowId?: string,
     opts?: {
+      proxyAnswer?: ProxyAnswerEvidence; onResumed?: () => void;
       confirmed?: ConfirmedResume; pendingReply?: { sessionId: string; inputId: string }; targetNodeId?: string; replyText?: string;
       waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[]; preExistingWaitingIds?: string[];
     },
-  ): Promise<{ resumed: true; flowId: string; cwd: string; startIndex: number; background: true; status: "running"; roleChain: string[] } | FlowRunResult>;
+  ): Promise<{ resumed: true; flowId: string; cwd: string; startIndex: number; background: true; status: "running"; roleChain: string[] } | FlowRunResult | Record<string, unknown>>;
 }
 export interface BackgroundFlowSettlement {
   alreadyPersistedOutboxKey?: string; seed?: SettlementOutboxSeed; committedVersion?: number;
   targetWs: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; flowId: string; mandate: Mandate; roleChain: string[]; result?: FlowRunResult; error?: unknown;
 }
 export interface WorkspaceHubHooks {
+  registerSyncWait?: (handle: SyncWaitHandle) => () => void;
   flowSummaries?: () => readonly { status: string; flowId?: string | null }[];
   syncGlobalUi?: (ctx: any, ws: ManagedWorkspace) => void; getActiveTargets?: () => readonly FlowMonitorTarget[];
   onBackgroundFlowSettled?: (settlement: BackgroundFlowSettlement) => void; evaluateTrust?: (targetCwd: string, ctx?: any) => TrustEvaluation;
@@ -263,12 +267,18 @@ export function createManagedWorkspace(
   const inFlightTasks = new Set<Promise<FlowRunResult>>();
   let activePatchTarget: { flowId: string; handler: LivePatchHandler } | null = null;
 
-  const runFlowTask = (fCtx: any, originWs: ManagedWorkspace, isBg: () => boolean, flowId: string, execInput: {
+  const runFlowTask = (fCtx: any, originWs: ManagedWorkspace, background: boolean, flowId: string, execInput: {
     roles: RoleSpec[]; mandate: Mandate; initialHandoff: HandoffEnvelope | null; maxRepairRounds: number;
     startIndex?: number; initialRepairRound?: number; initialStageSeq?: number; initialLastRejectionSig?: string | null; pendingInputHeld?: boolean; signal?: AbortSignal;
     graphSpec?: FlowGraphSpec; graphValidation?: GraphValidationResult; resumeGraph?: boolean; resumeTargetNodeId?: string; resumeReplyText?: string;
-    preExistingWaitingIds?: string[];
-  }): Promise<FlowRunResult> => {
+    preExistingWaitingIds?: string[]; proxyAnswer?: ProxyAnswerEvidence; onProxyAccepted?: () => void;
+  }, register?: RegisterSyncWait): Promise<FlowRunResult | Record<string, unknown>> => {
+    let isBackground = background;
+    const toolSignal = execInput.signal, foreground = new AbortController();
+    const abort = () => foreground.abort(toolSignal?.reason);
+    if (toolSignal?.aborted) abort();
+    else toolSignal?.addEventListener("abort", abort, { once: true });
+    const signal = combineAbortSignals(foreground.signal, room.getAbortSignal());
     const roleChain = execInput.graphSpec ? execInput.graphSpec.nodes.map((n) => n.id) : execInput.roles.map((r) => r.id);
     const recipientSessionId = originWs.getSessionId(fCtx);
     ws.syncStatusBar(fCtx);
@@ -277,7 +287,7 @@ export function createManagedWorkspace(
         if (store.isClosed()) throw new Error("Cannot settle a Flow after its workspace closed.");
         return settleManagedFlowOutcome({
           ws, originWs, ctx: fCtx, flowId, mandate: execInput.mandate, roleChain, recipientSessionId,
-          isBackground: isBg(), onBackgroundFlowSettled: hooks?.onBackgroundFlowSettled,
+          isBackground, onBackgroundFlowSettled: hooks?.onBackgroundFlowSettled,
           ...(execInput.preExistingWaitingIds ? { preExistingWaitingIds: execInput.preExistingWaitingIds } : {}),
           ...(res ? { result: res } : {}), ...(err !== undefined ? { error: err } : {}),
         }).catch(error => {
@@ -343,7 +353,8 @@ export function createManagedWorkspace(
           ...(execInput.resumeTargetNodeId ? { resumeTargetNodeId: execInput.resumeTargetNodeId } : {}),
           ...(execInput.resumeReplyText ? { resumeReplyText: execInput.resumeReplyText } : {}),
           initialHandoff: execInput.initialHandoff, observer: room.createObserver(fCtx), supervisor: ws.supervisorFor(fCtx),
-          signal: execInput.signal, sessionPool, worktreeManager, onStateChange: (st, opts) => room.setGraphState(st, opts),
+          proxyAnswer: execInput.proxyAnswer, onProxyAccepted: execInput.onProxyAccepted,
+          signal, sessionPool, worktreeManager, onStateChange: (st, opts) => room.setGraphState(st, opts),
           getReuseAttestations: () => room.getPersistedMachineState()?.reuseAttestations,
           getLiveRoles: () => ws.refresh(fCtx),
           registerLivePatchHandler: (h) => { activePatchTarget = h ? { flowId, handler: h } : null; },
@@ -357,7 +368,11 @@ export function createManagedWorkspace(
     })().finally(() => ws.syncStatusBar(fCtx));
     inFlightTasks.add(taskPromise);
     void taskPromise.finally(() => { inFlightTasks.delete(taskPromise); }).catch(() => {});
-    return taskPromise;
+    const releaseSignal = () => toolSignal?.removeEventListener("abort", abort);
+    const hostRegister = hooks?.registerSyncWait;
+    const registerWait = register ?? (hostRegister && (h => hostRegister({ ...h, sessionId: recipientSessionId, ws })));
+    if (background || !registerWait) return taskPromise.finally(releaseSignal);
+    return waitWithUserInput(taskPromise, flowId, registerWait, () => { isBackground = true; releaseSignal(); }).finally(releaseSignal);
   };
 
   const requireCapacity = (origin?: ManagedWorkspace) => {
@@ -495,15 +510,11 @@ export function createManagedWorkspace(
         ...(inheritedVerificationChecks?.length ? { inheritedVerificationChecks } : {}),
         ...(graphValidation ? { leaseMode: graphValidation.leaseMode } : {}),
       });
-      let detachedToBg = background;
-      const effSignal = combineAbortSignals(signal, room.getAbortSignal());
-      const p = runFlowTask(c, originWs ?? ws, () => detachedToBg, flowId, { roles: rList, mandate, initialHandoff, maxRepairRounds, signal: effSignal, graphSpec, graphValidation });
+      const p = runFlowTask(c, originWs ?? ws, background, flowId, {
+        roles: rList, mandate, initialHandoff, maxRepairRounds, signal, graphSpec, graphValidation,
+      }, registerSyncWait);
       if (background) { void p.catch(() => {}); return { started: true, flowId, cwd, background: true, status: "running", roleChain, goal: mandate.goal }; }
-      if (!registerSyncWait) return await p;
-      let resolveDetach!: (payload: Record<string, unknown>) => void;
-      const detachP = new Promise<Record<string, unknown>>((r) => { resolveDetach = r; });
-      const unregister = registerSyncWait({ flowId, detach: (payload) => { detachedToBg = true; void p.catch(() => {}); resolveDetach(payload); } });
-      try { return await Promise.race([p, detachP]); } finally { unregister(); }
+      return await p;
     },
     resumeManagedFlow: async (c, background, signal, originWs, targetFlowId, opts) => {
       const effectiveFlowId = targetFlowId ?? room.getSnapshot().flowId;
@@ -543,19 +554,25 @@ export function createManagedWorkspace(
           store.resolvePendingFlowInput(plan.flowId, { ...opts.pendingReply, classification: "supplement" });
         }
       } catch (setupErr) { room.failFlow(setupErr, c); throw setupErr; }
-      const effSignal = combineAbortSignals(signal, room.getAbortSignal());
-      const p = runFlowTask(c, originWs ?? ws, () => background, plan.flowId, {
+      let onProxyAccepted: (() => void) | undefined;
+      const accepted = opts?.proxyAnswer ? new Promise<void>(resolve => {
+        onProxyAccepted = () => { opts.onResumed?.(); resolve(); };
+      }) : undefined;
+      const p = runFlowTask(c, originWs ?? ws, background, plan.flowId, {
         roles: rList, mandate, initialHandoff, maxRepairRounds: plan.maxRepairRounds,
         startIndex: plan.startIndex, initialRepairRound: plan.repairRound, initialStageSeq: plan.initialStageSeq,
-        initialLastRejectionSig: plan.lastRejectionSig, ...(wasPendingInputHeld ? { pendingInputHeld: true } : {}), signal: effSignal,
+        initialLastRejectionSig: plan.lastRejectionSig, ...(wasPendingInputHeld ? { pendingInputHeld: true } : {}), signal,
+        proxyAnswer: opts?.proxyAnswer, onProxyAccepted,
         ...(persistedSpec ? { graphSpec: persistedSpec, resumeGraph: true } : {}),
         ...(opts?.targetNodeId ? { resumeTargetNodeId: opts.targetNodeId } : {}),
         ...(opts?.replyText ? { resumeReplyText: opts.replyText } : {}),
         ...(opts?.preExistingWaitingIds ? { preExistingWaitingIds: opts.preExistingWaitingIds } : {}),
       });
       if (!background) return await p;
+      const receipt = { resumed: true, flowId: plan.flowId, cwd, startIndex: plan.startIndex, background: true, status: "running", roleChain: plan.roleChain } as const;
+      if (accepted) return await Promise.race([p, accepted.then(() => receipt)]);
       void p.catch(() => {});
-      return { resumed: true, flowId: plan.flowId, cwd, startIndex: plan.startIndex, background: true, status: "running", roleChain: plan.roleChain };
+      return receipt;
     },
     shutdown: async () => {
       try { room.dispose(); } catch {}

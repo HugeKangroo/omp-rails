@@ -89,7 +89,11 @@ export interface MergeConflict {
   markerWidths?: Record<string, number>;
   worktreePath: string; conflicts: string[]; head: string; other: string; indexDigest: string;
 }
+export const PROXY_BASES = ["user_mandate", "workspace_file", "prior_handoff"] as const;
+export interface ProxyAnswerEvidence { proxyBasis: typeof PROXY_BASES[number]; evidenceRef: string }
+
 export interface FlowNodeRuntime {
+  proxyAnswerCount?: number;
   pendingConflict?: MergeConflict;
   resolution?: MergeConflict & { mergeId: string; publication?: ResolutionPublication };
   nodeId: string; status: NodeStatus; waveIndex: number; effectiveWorkspace: WorkspaceMode;
@@ -160,7 +164,7 @@ export interface FlowMachineState {
 export type FlowEvent =
   | { type: "FLOW_START" }
   | { type: "RECOVERY_INPUTS_LOST"; nodeIds: string[] }
-  | { type: "FLOW_RESUME"; replyText?: string; targetNodeId?: string; revision?: Extract<FlowEvent, { type: "MANDATE_REVISED" }> }
+  | { type: "FLOW_RESUME"; proxyAnswer?: ProxyAnswerEvidence; replyText?: string; targetNodeId?: string; revision?: Extract<FlowEvent, { type: "MANDATE_REVISED" }> }
   | {
       type: "FLOW_CANCEL"; reason?: string;
       handoff?: HandoffEnvelope; extraHandoff?: HandoffEnvelope;
@@ -246,7 +250,7 @@ export type FlowCommand =
   | { type: "CLEANUP_WORKTREES"; flowId: string }
   | { type: "APPEND_BOARD"; entry: Omit<FlowBoardEntry, "seq" | "eventId" | "flowId" | "createdAt"> }
   | { type: "WAKE_COORDINATOR"; kind: "needs_input" | "settled" | "conflict"; summary: string; nodeId?: string }
-  | { type: "PERSIST_STATE" };
+  | { type: "PERSIST_STATE"; proxyAccepted?: true };
 
 export interface FlowGraphNodeView {
   nodeId: string; title: string; kind: NodeKind; role?: string; waveIndex: number; dependsOn: string[];

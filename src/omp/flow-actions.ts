@@ -1,9 +1,7 @@
 import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import type { PersistedFlowCheckpoint } from "../core/types.ts";
 import { isInternalRole, isRoleReadOnly } from "../core/policy.ts";
-import { budgetDecision } from "../flow/budget-pause.ts";
 import { planFlowChanges } from "../flow/flow-changes.ts";
-import { evaluateHumanReply } from "../flow/human-policy.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint } from "../flow/state.ts";
 import type { FlowDrawerAction, FlowDrawerModel } from "../ui/flow-action-drawer.ts";
 import type { FlowTaskEntry } from "../ui/flow-graph-view.ts";
@@ -11,7 +9,7 @@ import { readCheckpointMachine } from "./budget-authority.ts";
 import { logActions } from "./flow-log-tail.ts";
 import { resumeFlow } from "./flow-resume.ts";
 import { executeStartFlowTool } from "./flow-tool-start.ts";
-import { resolveVerifyFollowupContext } from "./hub-helpers.ts";
+import { collectWaitingNodes, resolveVerifyFollowupContext } from "./hub-helpers.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
@@ -35,7 +33,6 @@ function bindChange(ws: ManagedWorkspace, id: string, cp: PersistedFlowCheckpoin
 const rawResult = (value: unknown) => value;
 function outcome(value: unknown, action: "started" | "resumed") {
   const r = value as Record<string, unknown>;
-  if (r?.held && r.decision === "hold") return `已记录回复，任务仍在等待。 ${r.reason ?? ""}`;
   if (r?.[action] !== true) {
     const detail = [...new Set([r?.error ?? r?.reason, r?.suggestion].filter(Boolean))].join("\n");
     throw new Error((detail || "未确认已启动，请查看任务状态。") + (r?.savedReply ? " 回复已保存。" : ""));
@@ -72,49 +69,34 @@ export function flowDrawerReader(hub: WorkspaceHub, originWs: ManagedWorkspace, 
     for (const node of Object.values(machine?.nodes ?? {})) {
       if (node.lastError && node.lastError !== reason && ["failed", "blocked", "waiting_input"].includes(node.status)) lines.push(node.lastError);
     }
-    const resume = async (text?: string, nodeId?: string) => {
+    const resume = async () => {
       assertCurrent();
       if (ws.room.hasActiveLeaseOwnership()) throw new Error("当前项目仍有任务在运行。");
       const value = await resumeFlow({
         hub, originWs, ctx, activeRole: null, source: { kind: "drawer", version: cp?.stateVersion }, toolResult: rawResult,
-        params: { cwd: ws.cwd, flowId: id, nodeId, message: text, questionKey: cp?.waitingQuestionKey },
+        params: { cwd: ws.cwd, flowId: id },
       });
       return outcome(value, "resumed");
     };
-    if (snap.status === "waiting_input" && isCheckpointResumable(cp)) {
-      const waiting = snap.graphSnapshot?.nodes.filter(n => n.status === "waiting_input") ?? [];
-      const ids = waiting.length ? waiting.map(n => n.nodeId) : machine?.nodeOrder.filter(k => machine.nodes[k]?.status === "waiting_input") ?? [];
-      for (const nodeId of ids.length ? ids : [undefined]) {
-        const node = waiting.find(n => n.nodeId === nodeId);
-        const spec = machine?.spec.nodes.find(n => n.id === nodeId);
-        const rt = nodeId ? machine?.nodes[nodeId] : undefined;
-        const source = [node?.title ?? spec?.title ?? node?.role ?? spec?.role, nodeId].filter(Boolean).join(" · ") || snap.activeStageId || "任务";
-        const question = (node?.questionsForUser ?? rt?.questionsForUser ?? []).join("\n") || spec?.human?.prompt || reason || "等待你的回复";
-        const detail = `${scope}\n${source} 提问 · ${question}\n继续执行可能消耗预算并修改项目。`;
-        const impact = (text: string) => {
-          const budget = machine && budgetDecision(machine, text, nodeId);
-          if (budget === "cancel") return "取消整个任务，已产生的费用与外部副作用不会撤销。";
-          if (budget === "approve") return "批准继续使用预算，开始新的计费段。";
-          if (budget === "revise") return "将修订要求交给任务处理，可能重新执行。";
-          if (budget === "unclear") return "预算意图不明确，任务将保持暂停。";
-          const decision = spec?.human && evaluateHumanReply(spec.human, text).decision;
-          if (decision === "invalid") return "回复不符合此问题的选项，任务将继续等待。";
-          if (decision === "cancel") return "取消此决策节点，可能终止依赖它的任务。";
-          if (decision === "hold") return "记录回复并保持等待。";
-          return "提交回复并尝试继续。";
-        };
-        lines.push(`${source} · ${question}`);
-        for (const [index, option] of (node?.humanOptions ?? spec?.human?.options ?? []).entries()) {
-          actions.push({ id: `option:${nodeId}:${index}`, kind: "write", label: `${option} · ${source}`,
-            detail: `${impact(option)}\n${detail}`, run: () => resume(option, nodeId) });
+    if (snap.status === "waiting_input") {
+      lines.push("请在主会话对话中直接回复或交由总控处理。");
+      const waiting = collectWaitingNodes(snap);
+      if (!waiting.length && machine) {
+        for (const id of machine.nodeOrder.filter(id => machine.nodes[id]?.status === "waiting_input")) {
+          const spec = machine.spec.nodes.find(n => n.id === id), rt = machine.nodes[id]!;
+          waiting.push({ nodeId: id, questions: rt.questionsForUser.length ? rt.questionsForUser : [spec?.human?.prompt || reason || "等待回复"], options: spec?.human?.options });
         }
-        actions.push({ id: `reply:${nodeId}`, kind: "write", label: `输入回复 · ${source}`, detail, input: true,
-          confirmDetail: text => `${impact(text)}\n${detail}`, run: text => resume(text, nodeId) });
+      }
+      for (const { nodeId, questions, options } of waiting) {
+        const node = snap.graphSnapshot?.nodes.find(n => n.nodeId === nodeId);
+        const title = node?.title ?? machine?.spec.nodes.find(n => n.id === nodeId)?.title;
+        lines.push(`${title ? title + " · " : ""}${nodeId} · ${questions.join("\n")}`);
+        if (options?.length) lines.push(`可选回复 · ${options.join(" / ")}`);
       }
     } else if (["interrupted", "failed", "blocked"].includes(snap.status)) {
       if (isCheckpointResumable(cp)) actions.push({
         id: "resume", kind: "write", label: "从检查点续跑", detail: `${scope}\n${reason ?? snap.status}\n将重试未完成工作，可能消耗预算并修改项目。`,
-        run: () => resume(),
+        run: resume,
       });
       else lines.push("此检查点无法安全续跑。请检查失败原因、修复轮次或检查点完整性。");
     }
@@ -127,7 +109,7 @@ export function flowDrawerReader(hub: WorkspaceHub, originWs: ManagedWorkspace, 
           actions.length = 0;
           lines.push("任务保留了工作区写入记录，请先检查变更并恢复。");
         }
-        if (plan.undo || !["waiting_input", "cancelled"].includes(snap.status)) {
+        if (plan.undo || snap.status !== "cancelled") {
           actions.push({ id: "diff", kind: "view", label: "查看变更 diff", detail: scope, run: async () => plan.diff() });
         }
         for (const key of ["apply", "undo"] as const) {

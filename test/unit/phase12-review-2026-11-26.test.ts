@@ -87,6 +87,8 @@ export default function(pi: any) {
           patch: { skipNodeIds: ["n2"], addNodes: [{ id: "rev", kind: "role", role: "reviewer", dependsOn: ["n1"] }] },
         }),
         resumeTargeted: checkCtrl({ action: "resume", flowId: "flow-1", nodeId: "approve_backend", message: "Approve backend only" }),
+        proxyAnswer: checkCtrl({ action: "resume", message: "Use the compatibility profile", proxyBasis: "workspace_file", evidenceRef: "config.yml" }),
+        unknownBasis: checkCtrl({ action: "resume", message: "Use my guess", proxyBasis: "guess", evidenceRef: "config.yml" }),
         badNodeMissingId: checkStart({ goal: "Bad", nodes: [{ kind: "role", role: "planner" }] }),
         badWorkerMissingBrief: checkStart({ preset: "contract_parallel_verify", goal: "Bad", workers: [{ role: "dev" }] }),
         badUnknownField: checkStart({ roles: ["dev"], unknownExtraField: 123 }),
@@ -109,6 +111,8 @@ export default function(pi: any) {
     expect(report.presetShards.ok).toBe(true);
     expect(report.livePatch.ok).toBe(true);
     expect(report.resumeTargeted.ok).toBe(true);
+    expect(report.proxyAnswer.ok).toBe(true);
+    expect(report.unknownBasis.ok).toBe(false);
     expect(report.badNodeMissingId.ok).toBe(false);
     expect(report.badNodeMissingId.error).toContain("id");
     expect(report.badWorkerMissingBrief.ok).toBe(false);

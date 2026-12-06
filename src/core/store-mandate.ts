@@ -6,7 +6,7 @@ import type {
   StageDraftEntry, StageDraftHistoryEntry,
 } from "./types.ts";
 import {
-  CURRENT_SCHEMA_VERSION, hasCol, hasTable, type MandateRow, runAppendFlowSteerTx,
+  checkSteerWaitingVersion, WaitingFlowSteerError, CURRENT_SCHEMA_VERSION, hasCol, hasTable, type MandateRow, runAppendFlowSteerTx,
   safeParseArray, safeParseObject, toMandate,
 } from "./store-schema.ts";
 
@@ -38,6 +38,7 @@ export interface UpsertMandateInput {
   status?: MandateStatus; sessionId?: string | null; flowId?: string | null;
 }
 export interface ReviseMandateInput {
+  expectedWaitingVersion?: number | null;
   flowId?: string | null; mandateId?: string | null; sessionId?: string | null;
   goal?: string; userPrompt?: string; constraints?: string[]; nonGoals?: string[]; acceptance?: string[];
   expectedCoverage?: ExpectedCoverageSpec[]; evidenceContracts?: EvidenceContractSpec[]; checkAssertions?: CheckAssertionSpec[];
@@ -193,6 +194,7 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
     allowSessionFallback: !hasExplicitTarget && (!input.allowCreate || input.goal === undefined),
   });
   const targetFlowId = binding.flowId;
+  const waitingFlowId = targetFlowId && checkSteerWaitingVersion(db, targetFlowId, input.expectedWaitingVersion) ? targetFlowId : null;
   let existing = binding.mandate;
   assertPublicationIdle(db, { flowId: targetFlowId, mandateId: existing?.id });
   if (!existing) {
@@ -212,8 +214,9 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
 
   const reqId = input.requestId?.trim() || input.sourceMessageId?.trim() || null;
   if (reqId && hasTable(db, "mandate_revisions")) {
-    const prev = db.query("SELECT rev FROM mandate_revisions WHERE mandate_id = ? AND request_id = ? LIMIT 1").get(existing.id, reqId) as { rev: number } | null;
+    const prev = db.query("SELECT rev, changed_fields FROM mandate_revisions WHERE mandate_id = ? AND request_id = ? LIMIT 1").get(existing.id, reqId) as { rev: number; changed_fields: string } | null;
     if (prev) {
+      if (waitingFlowId && !safeParseArray<string>(prev.changed_fields).some(f => f !== "status")) throw new WaitingFlowSteerError(waitingFlowId);
       const existingSteer = targetFlowId && input.steer ? runAppendFlowSteerTx(db, targetFlowId, { ...input.steer, steerId: input.steer.steerId ?? `steer-req-${reqId}` }, ts) : undefined;
       return { mandate: existing, changed: false, changedFields: [], deduped: true, appliedRev: prev.rev, currentRev: existing.rev, superseded: existing.rev > prev.rev, ...(targetFlowId ? { syncedFlowId: targetFlowId } : {}), ...(existingSteer ? { steer: existingSteer } : {}) };
     }
@@ -258,6 +261,7 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
   }
 
   const scopeChanged = changedFields.some((f) => f !== "status"), nextRev = scopeChanged ? existing.rev + 1 : existing.rev;
+  if (waitingFlowId && !scopeChanged) throw new WaitingFlowSteerError(waitingFlowId);
   if (changedFields.length > 0) {
     const clearDraft = scopeChanged && hasCol(db, "mandates", "stage_draft");
     db.query(`UPDATE mandates SET rev = ?, goal = ?, constraints = ?, acceptance = ?, expected_coverage = ?, evidence_contracts = ?, check_assertions = ?, ${clearDraft ? "stage_draft = NULL, " : ""}status = ?, updated_at = ? WHERE id = ?`)

@@ -62,11 +62,11 @@ export function abandonSettlement(store: EnhanceStore, flowId: string, token: st
 // A steer accepted while running must reach flow_steers before a terminal
 // checkpoint makes the Flow non-steerable. Never sleep on SQLite's UI thread.
 export async function appendDuringSettlement(
-  store: EnhanceStore, flowId: string, steer: Parameters<EnhanceStore["appendFlowSteer"]>[1],
+  store: EnhanceStore, flowId: string, steer: Parameters<EnhanceStore["appendFlowSteer"]>[1], expectedWaitingVersion?: number | null,
 ) {
   const deadline = Date.now() + DEFAULT_LEASE_TTL_MS;
   for (;;) {
-    try { return store.appendFlowSteer(flowId, steer, { nonBlocking: true }); }
+    try { return store.appendFlowSteer(flowId, steer, { nonBlocking: true, expectedWaitingVersion }); }
     catch (error) {
       if (!isSqliteBusyError(error) || Date.now() >= deadline) throw error;
       await Bun.sleep(150);

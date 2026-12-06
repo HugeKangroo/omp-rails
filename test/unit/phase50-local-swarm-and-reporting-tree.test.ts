@@ -358,7 +358,7 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
     for (const fn of hooks.get("input") ?? []) await fn({ text: "执行任务 A", id: "u-1" }, ctx);
     for (const fn of hooks.get("before_agent_start") ?? []) await fn({ messages: branchEntries }, ctx);
 
-    // Case A: default escalationTarget="user" -> background flow settles to waiting_input -> extension wakeup turn BLOCKED!
+    // Case A: default escalationTarget="user" -> background flow settles to waiting_input -> a guess without evidence is blocked.
     nextQuestionMode = "user";
     const startA = JSON.parse((await tools.get("enhance_flow_start")!.execute("sA", { roles: ["worker"], goal: "任务 A" }, null, null, ctx)).content[0].text);
     for (const fn of hooks.get("agent_end") ?? []) await fn({}, ctx);
@@ -375,7 +375,8 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
     const blockedUserRes = JSON.parse((await tools.get("enhance_flow_control")!.execute("rA-block", {
       action: "resume", flowId: startA.flowId, message: "猜测同意", wait: true,
     }, null, null, ctx)).content[0].text);
-    expect(blockedUserRes.blockedByAuthorityGuard).toBe(true);
+    expect(blockedUserRes.proxyEvidenceRequired).toBe(true);
+    expect(blockedUserRes.resumed).not.toBe(true);
 
     // Direct human reply unblocks escalationTarget="user"
     for (const fn of hooks.get("agent_end") ?? []) await fn({}, ctx);
@@ -390,18 +391,19 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
     // Case B & C: escalationTarget="coordinator" -> Advisor STILL blocked, genuine extension wakeup CAN resume!
     sentCalls.length = 0;
     nextQuestionMode = "coordinator";
-    const startB = JSON.parse((await tools.get("enhance_flow_start")!.execute("sB", { roles: ["worker"], goal: "任务 B" }, null, null, ctx)).content[0].text);
+    const startB = JSON.parse((await tools.get("enhance_flow_start")!.execute("sB", { roles: ["worker"], goal: "优先使用 config/prod.yaml 完成任务 B" }, null, null, ctx)).content[0].text);
     for (const fn of hooks.get("agent_end") ?? []) await fn({}, ctx);
     for (let i = 0; i < 40 && !sentCalls.some((c) => c.msg.customType === "omp-enhance-flow-event"); i += 1) await Bun.sleep(10);
 
     const evB = sentCalls.find((c) => c.msg.customType === "omp-enhance-flow-event")!;
     expect(evB.msg.content).toContain('Questions for coordinator (escalationTarget="coordinator"):');
+    expect(evB.msg.content).toContain('evidenceRef="<verified reference>"');
     expect(sentCalls.some((c) => c.msg.customType === "omp-enhance-room")).toBe(false);
 
     // Indirect Advisor turn MUST remain hard-blocked even on escalationTarget="coordinator"!
     for (const fn of hooks.get("before_agent_start") ?? []) await fn({ triggerReason: "advisor", messages: branchEntries }, ctx);
     const advisorBlocked = JSON.parse((await tools.get("enhance_flow_control")!.execute("rB-adv", {
-      action: "resume", flowId: startB.flowId, message: "advisor 越权回答", wait: true,
+      action: "resume", flowId: startB.flowId, message: "advisor 越权回答", proxyBasis: "user_mandate", evidenceRef: "优先使用 config/prod.yaml", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(advisorBlocked.blockedByAuthorityGuard).toBe(true);
     expect(advisorBlocked.turnOrigin).toBe("advisor");
@@ -414,7 +416,7 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
     for (const fn of hooks.get("agent_end") ?? []) await fn({}, ctx);
     for (const fn of hooks.get("before_agent_start") ?? []) await fn({ triggerReason: "extension", messages: branchEntries }, ctx);
     const coordResumed = JSON.parse((await tools.get("enhance_flow_control")!.execute("rB-coord", {
-      action: "resume", flowId: startB.flowId, message: "优先使用 config/prod.yaml", wait: true,
+      action: "resume", flowId: startB.flowId, message: "优先使用 config/prod.yaml", proxyBasis: "user_mandate", evidenceRef: "优先使用 config/prod.yaml", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(coordResumed.status).toBe("completed");
     expect(coordResumed.finalEnvelope?.summary).toContain("config/prod.yaml");

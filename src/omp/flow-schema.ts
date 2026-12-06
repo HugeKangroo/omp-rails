@@ -1,3 +1,4 @@
+import { PROXY_BASES } from "../core/graph-types.ts";
 import { ASSERTION_OPS } from "../core/assertions.ts";
 
 export interface SchemaKitLike {
@@ -251,6 +252,8 @@ export function buildFlowControlParameters(kit: SchemaKitLike): unknown {
       nodeId: kit.str(),
       message: kit.str(),
       questionKey: kit.str(),
+      proxyBasis: kit.en(PROXY_BASES),
+      evidenceRef: kit.str(),
       patch: patchSchema,
       wait: kit.bool(),
     },

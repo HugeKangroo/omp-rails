@@ -10,7 +10,9 @@ import { publishedEnvelopes } from "../flow/delivery-verify.ts";
 import { publishedDeliveryIssues } from "../flow/delivery-target.ts";
 import { appendBoardEntrySafe } from "../flow/board.ts";
 import { aggregatePendingVerification, buildInheritedCheckSeeds, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
-import { areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, transitionFlow } from "../flow/machine.ts";
+import {
+  areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, proxyHumanOnlyReason, transitionFlow,
+} from "../flow/machine.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
 import { buildFlowRecoverySummary, flowSnapshotSignature, type FlowRecoverySummary } from "../flow/state-helpers.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
@@ -315,18 +317,15 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap
   }
   if (env?.reworkCategory) lines.push(`Rework category: ${env.reworkCategory}`);
   if (env?.openRisks.length) lines.push("Open risks:", ...env.openRisks.map((r) => `- ${r}`));
-  const waitingNodes = status === "waiting_input" ? collectWaitingNodes(snap) : [];
-  if (waitingNodes.length > 0) {
+  if (status === "waiting_input") {
+    const waitingSnap = projection.snap?.status === status ? projection.snap : evidenceSnap;
+    const waitingNodes = waitingSnap ? collectWaitingNodes(waitingSnap) : [];
     const cands = env?.artifacts.length ? env.artifacts : (!targetWs.store.isClosed() ? targetWs.store.listArtifacts(mandate.id) : []);
     if (cands.length > 0) lines.push(`Candidate artifacts: ${cands.slice(-6).map((a) => `${a.path}@${a.sha256.slice(0, 8)}`).join(", ")}`);
     const coordNodes = waitingNodes.filter((w) => w.escalationTarget === "coordinator" && !w.options?.length);
     const userNodes = waitingNodes.filter((w) => !(w.escalationTarget === "coordinator" && !w.options?.length));
     const coordDeduped = dedupeWaitingQuestions(coordNodes);
     const userDeduped = dedupeWaitingQuestions(userNodes);
-    const singleTarget = waitingNodes.length === 1;
-    const resumeHint = singleTarget
-      ? `enhance_flow_control(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", message="<answer>")`
-      : `enhance_flow_control(action="resume", flowId="${flowId}", cwd="${targetWs.cwd}", nodeId="<nodeId>", message="<answer>")`;
     if (coordDeduped.length > 0) {
       lines.push(
         'Questions for coordinator (escalationTarget="coordinator"):',
@@ -339,19 +338,23 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap
         ...userDeduped.map((g) => `- [${g.nodeIds.join(", ")}] ${g.question}${g.options?.length ? ` (options: ${g.options.join(" / ")})` : ""}`),
       );
     }
-    if (coordDeduped.length > 0 && userDeduped.length === 0) {
-      lines.push(
-        `Action required: These questions target the coordinator (non-sovereign clarification). If you have the authoritative context, answer directly via ${resumeHint}; otherwise ask the user in plain language and wait.`,
-      );
-    } else if (coordDeduped.length > 0 && userDeduped.length > 0) {
-      lines.push(
-        `Action required: Handle coordinator-targeted items via ${resumeHint} (by nodeId) if known; for user-targeted items, ask each distinct question ONCE in plain language and STOP to wait for the user's reply — do NOT guess on the user's behalf.`,
-      );
-    } else {
-      lines.push(
-        `Action required: Ask each distinct question ONCE in plain language (merge overlapping questions so the user never answers the same question twice) and STOP to wait for their reply — do NOT guess or answer on the user's behalf. Once the user replies, resume with ${resumeHint}.`,
-      );
+    const eligible: string[] = [];
+    for (const { nodeId } of waitingNodes) {
+      const reason = proxyHumanOnlyReason(projection.machine, [nodeId]);
+      if (reason) lines.push(`[${nodeId}] User decision required. No proxy answer: ${reason}`);
+      else eligible.push(nodeId);
     }
+    if (eligible.length) {
+      const targetNode = waitingNodes.length > 1 ? ', nodeId="<eligible nodeId>"' : "";
+      lines.push(
+        `[${eligible.join(", ")}] A single coordinator answer is allowed with mechanically verifiable evidence from the mandate, workspace or a prior handoff.`,
+        `Use enhance_flow_control(action="resume", flowId=${JSON.stringify(flowId)}, cwd=${JSON.stringify(targetWs.cwd)}${targetNode},`,
+        ' message="<answer>", proxyBasis="<user_mandate|workspace_file|prior_handoff>", evidenceRef="<verified reference>") and briefly tell the user.',
+      );
+    } else if (!waitingNodes.length) {
+      lines.push("No verified waiting node. A direct user reply is required. Do not proxy.");
+    }
+    lines.push("For user decisions, business tradeoffs, or missing evidence: Ask each distinct question ONCE in plain language in the main conversation and STOP for the user's reply.");
   }
   return lines.join("\n");
 }

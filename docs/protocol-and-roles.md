@@ -133,7 +133,7 @@ OMP 原生 Advisor 的会话意见、上述巡检决定、[独立盲评](../src/
 | `mandateId`、`mandateRev`、`parentHandoffId` | 绑定目标、版本与可选上游交接。多分支依赖还需查看图和节点记录 |
 | `fromRole`、`toTarget`、`summary` | 来源、接收目标和阶段结论 |
 | `verdict` | `ready` 表示本阶段按配置提交就绪，`needs_input` 请求答复，`rejected` 报告不满足要求，`blocked` 表示前置条件受阻 |
-| `questionsForUser`、`escalationTarget` | 请示问题及接收方。缺问题时以摘要兜底。默认 `user`，明确指定 `coordinator` 时由主控在授权内处理 |
+| `questionsForUser`、`escalationTarget` | 请示原文及首选接收方，默认 `user`。缺问题时以摘要兜底。`escalationTarget` 用于路由，代答须另行核验 |
 | `feedbackForUpstream`、`reworkCategory` | 拒绝时必须给出具体复现或偏差信息。可另标记目标修订、产物修复或验收标准调整 |
 | `artifacts`、`deletedFiles` | 路径、指纹、大小和用途，以及相对基线的删除记录。仅查阅的产物可标为 `inspected` |
 | `verifiedFacts`、`externalSources` | 每项事实带 `claim`、`evidenceRef`。可标明观察依据或执行者推断。引用需符合可用工具回执、文件、咨询或来源规则。引用文件行号时，应满足 `1 <= start <= end <= 实际总行数`。引用存在仍需判断内容是否支持结论 |
@@ -141,7 +141,11 @@ OMP 原生 Advisor 的会话意见、上述巡检决定、[独立盲评](../src/
 | `verificationScope`、`consultations`、`openRisks` | 核验范围、待验项、环境缺口、咨询依据与剩余风险。保留未验证事项直至有证据关闭 |
 | `observedUsage`、`transcriptPath` | 可用时记录输入与输出 token、估算费用和轨迹路径。缺失用量不能按零花费解释 |
 
-**答复与恢复。** 总控通过 `enhance_flow_start` 派单、`enhance_flow_status` 查询、`enhance_flow_steer` 补充或修订、`enhance_flow_control` 管理暂停、恢复和取消等操作。针对等待问题，应核对 Flow、目标版本、待答对象和新输入来源。主控可以在完成通知唤醒后处理明确交给它的问题。用户拍板的事项需要真实用户依据。原生审核、历史通知或仅有思考的续轮不能自行授予该权限。核对工具返回及检查点后再向用户声称已经执行。
+**答复与恢复。** 交互派工和恢复默认回到主会话，显式 `wait: true` 时仍可插话。对 `waiting_input` 的回复须调用 `enhance_flow_control(action="resume", message=...)`，有多个不同问题时指定 `nodeId`。真人在主会话回复即可。
+
+普通专员询问已有事实时，总控可随回复提交 `proxyBasis` 和 `evidenceRef`。用 `user_mandate` 引用目标、约束、验收或真人消息中的实质原文，用 `workspace_file` 引用目标工作区内实际存在的文件或目录，用 `prior_handoff` 引用本任务的交接 ID、阶段 ID 或已记录的产物路径。引用通过机械核验后恢复执行，专员收到注明来源的答复，主会话显示依据。
+
+同一节点代答后再次提问，或问题涉及预算、显式人工审批、待裁定的合并冲突时，须在主会话询问真人。Advisor、`btw` 和来源未知的回合均无代答权限。引用缺失、无法核验或需要新的业务取舍时，保留待答状态。
 
 **按需回查阶段轨迹。** L1 交接包保留结论和证据引用。需要核对上游细节时，前台调用 `enhance_flow_status(flowId=…, transcriptStageId="list")`，从清单选取 `stageId`。把该 ID 传给 `transcriptStageId`，可用 `transcriptQuery`、`transcriptOffset`、`transcriptLimit` 筛选和翻页。专员调用 `enhance_mandate(action="read_transcript")` 列出本 Flow 的阶段，指定 `stageId`、`query`、`offset`、`limit` 读取片段。worktree 阶段使用 Flow 所属主项目的登记记录。独立盲审阶段及其派生专员关闭此归档入口，以保持独立评估。两种入口均返回 `transcript`。[归档查询](../src/core/transcript-query.ts)
 

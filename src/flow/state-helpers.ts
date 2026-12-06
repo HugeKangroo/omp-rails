@@ -356,7 +356,7 @@ export function updateJsonGoalField(rawJson: string | null, nextGoal: string, ne
 
 export interface ConfirmedResume {
   expectedVersion: number;
-  steer?: { steerId: string; text: string; targetRole: string | null };
+  steer?: Parameters<EnhanceStore["appendFlowSteer"]>[1];
 }
 
 export function acquireFlowRoomLease(
@@ -372,9 +372,31 @@ export function acquireFlowRoomLease(
   if (!confirmed) return acquire();
   // A rejected lease must not leave an answer for a later question to consume.
   return store.commitAtFlowVersion(flowId, confirmed.expectedVersion, () => {
-    if (confirmed.steer) store.commitWaitingResumeReply(flowId, { steer: confirmed.steer });
+    if (confirmed.steer) {
+      const { steer } = store.commitWaitingResumeReply(flowId, { steer: confirmed.steer });
+      // The FLOW_RESUME event delivers this answer to the exact target nodes.
+      // It must never be picked up as a later, independently queued steer.
+      if (steer?.source === "coordinator" && steer.steerId) store.markFlowSteersConsumed(flowId, [steer.steerId], "coordinator-resume");
+    }
     return acquire();
   });
+}
+
+export function persistMachineProgress(state: FlowMachineState, input: {
+  onStateChange?: (machine: FlowMachineState, options?: { strictPersist?: boolean }) => number | void;
+  observer?: FlowObserver;
+}, strictPersist = false): void {
+  if (input.onStateChange) {
+    // Final delivery persists completed only after it has verified the actual landing.
+    const checkpoint = state.status === "completed" ? { ...state, status: "running" as const, endedAt: null } : state;
+    input.onStateChange(checkpoint, { strictPersist });
+  } else if (input.observer?.onProgress) {
+    const remaining = state.nodeOrder.findIndex(id => !["succeeded", "skipped"].includes(state.nodes[id]!.status));
+    input.observer.onProgress({
+      currentIndex: remaining >= 0 ? remaining : state.nodeOrder.length, repairRound: state.repairRound,
+      lastHandoffId: state.lastHandoffId, lastRejectionSig: state.lastRejectionSig, nextStageSeq: state.nextStageSeq,
+    });
+  }
 }
 
 export function buildPersistedFlowCheckpoint(

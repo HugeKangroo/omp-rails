@@ -395,10 +395,10 @@ export class EnhanceStore {
   }
 
   appendFlowSteer(
-    flowId: string, steer: Parameters<typeof runAppendFlowSteerTx>[2], opts?: { nonBlocking?: boolean },
+    flowId: string, steer: Parameters<typeof runAppendFlowSteerTx>[2], opts?: { nonBlocking?: boolean; expectedWaitingVersion?: number | null },
   ): FlowUserSteer {
     const appended = this.runImmediateWrite(opts?.nonBlocking, null, db =>
-      hasTable(db, "flow_runs") ? runAppendFlowSteerTx(db, flowId, steer, nowIso()) : null);
+      hasTable(db, "flow_runs") ? runAppendFlowSteerTx(db, flowId, steer, nowIso(), opts) : null);
     if (!appended) throw new Error(`Unknown flowId "${flowId}".`);
     return appended;
   }
@@ -510,7 +510,7 @@ export class EnhanceStore {
     const db = this.readConn();
     return db ? listUndeliveredOutboxQuery(db, sessionId).map((r) => ({ flowId: r.flowId, settlementKey: r.settlementKey, report: r.report, originSessionId: r.recipientSessionId, updatedAt: r.createdAt })) : [];
   }
-  commitWaitingResumeReply(flowId: string, opts: { expectedVersion?: number; steer?: { steerId?: string; text: string; targetRole?: string | null; createdAt?: string }; consumedTurnKey?: string | null }): { steer?: FlowUserSteer } {
+  commitWaitingResumeReply(flowId: string, opts: { expectedVersion?: number; steer?: Parameters<typeof runAppendFlowSteerTx>[2]; consumedTurnKey?: string | null }): { steer?: FlowUserSteer } {
     const db = this.writeConn(false);
     if (!db || !hasTable(db, "flow_runs")) throw new Error(`Unknown flowId "${flowId}".`);
     return db.transaction(() => commitWaitingResumeReplyTx(db, { flowId, ...opts, ts: nowIso() })).immediate();

@@ -67,7 +67,7 @@ function fixture(status: "waiting_input" | "blocked" | "interrupted" | "failed" 
     snap: snapshotFromCheckpoint(store.getFlowCheckpoint(flowId)!, cwd),
   });
   const open = () => flowDrawerReader(hub, ws, ctx)(item());
-  return { cwd, hub, ws, store, mandate, state, item, open, save, turns };
+  return { cwd, ctx, hub, ws, store, mandate, state, item, open, save, turns };
 }
 
 async function settled(f: ReturnType<typeof fixture>, id = flowId) {
@@ -79,17 +79,23 @@ async function settled(f: ReturnType<typeof fixture>, id = flowId) {
   throw new Error("Flow did not settle");
 }
 
-test("drawer answers the selected human node, independent of an older chat query; invalid and hold replies do not advance", async () => {
+async function mainReply(f: ReturnType<typeof fixture>, message: string, nodeId = "approval") {
+  const { resumeFlow } = await import("../../src/omp/flow-resume.ts");
+  const ctx = { ...f.ctx, sessionManager: { ...f.ctx.sessionManager,
+    getBranch: () => [{ type: "message", id: "user-" + message, message: { role: "user", content: message } }],
+  } };
+  return resumeFlow({
+    hub: f.hub, originWs: f.ws, ctx, activeRole: null, source: { kind: "tool" },
+    params: { flowId, message, nodeId }, toolResult: value => value,
+  });
+}
+
+test("a main-session human decision validates the selected option and preserves a hold until a fresh reply", async () => {
   const f = fixture("waiting_input");
-  const menu = await f.open();
-  expect(menu.lines.join(" ")).toContain("是否继续");
-  const reply = menu.actions.find(a => a.input)!;
-  expect(reply.detail).toContain("发布审批");
-  await expect(reply.run("无效")).rejects.toThrow();
-  expect(await menu.actions.find(a => a.label.includes("稍后"))!.run()).toContain("仍在等待");
+  expect(await mainReply(f, "无效")).toMatchObject({ invalidReply: true, resumed: false });
+  expect(await mainReply(f, "稍后")).toMatchObject({ held: true, resumed: false });
   expect(f.store.getFlowCheckpoint(flowId)?.status).toBe("waiting_input");
-  await expect(reply.run("继续")).rejects.toThrow("变化");
-  expect(await (await f.open()).actions.find(a => a.label.includes("继续"))!.run()).toContain("续跑");
+  expect(await mainReply(f, "继续")).toMatchObject({ resumed: true });
   expect((await settled(f)).status).toBe("completed");
   expect(f.store.listFlowSteers(flowId).some(s => s.text === "无效")).toBe(false);
 });
@@ -194,9 +200,9 @@ test("drawer reclaims a dead SQLite owner on the first confirmed resume without 
 
 for (const leaseMode of ["write_main", "read"] as const) {
   test(`drawer rejects a newer SQLite version immediately before ${leaseMode} acquisition without leaving a reply`, async () => {
-    const f = fixture("waiting_input");
+    const f = fixture("interrupted");
     f.store.saveFlowCheckpoint({ ...f.store.getFlowCheckpoint(flowId)!, leaseMode });
-    const reply = (await f.open()).actions.find(a => a.input)!;
+    const reply = (await f.open()).actions.find(a => a.id === "resume")!;
     const { EnhanceStore } = await import("../../src/core/store.ts");
     const peer = new EnhanceStore(f.store.dbPath);
     const resume = f.ws.resumeManagedFlow;
@@ -205,8 +211,8 @@ for (const leaseMode of ["write_main", "read"] as const) {
       return resume(...args);
     };
     try {
-      await expect(reply.run("继续")).rejects.toThrow(/变化|更新/);
-      expect(peer.getFlowCheckpoint(flowId)?.status).toBe("waiting_input");
+      await expect(reply.run()).rejects.toThrow(/变化|更新/);
+      expect(peer.getFlowCheckpoint(flowId)?.status).toBe("interrupted");
       expect(peer.getFlowCheckpoint(flowId)?.goal).toBe("changed after confirmation");
       expect(peer.getProjectFlowLease(flowId)).toBeNull();
       expect(peer.listFlowSteers(flowId)).toHaveLength(0);
@@ -215,7 +221,7 @@ for (const leaseMode of ["write_main", "read"] as const) {
   });
 }
 
-test("registered /flow reads the actual waiting checkpoint and only the second confirmation advances it", async () => {
+test("registered /flow displays the actual waiting question and leaves every reply to the main conversation", async () => {
   const { registerEnhanceCommands } = await import("../../src/omp/commands.ts");
   const f = fixture("waiting_input");
   type Panel = { render(w: number): string[]; handleInput(s: string): void; dispose(): void };
@@ -232,24 +238,24 @@ test("registered /flow reads the actual waiting checkpoint and only the second c
     panel.render(44);
     panel.handleInput("\r"); panel.handleInput("a"); await Bun.sleep(1);
     expect(panel.render(44).join("\n")).toContain("发布审批");
-    panel.handleInput("\r");
-    expect(panel.render(44).join("\n")).toContain("默认放弃");
-    panel.handleInput("\r"); await Bun.sleep(1);
+    const frame = panel.render(90).join("\n");
+    expect(frame).toContain("是否继续？");
+    expect(frame).toContain("主会话");
+    expect(frame).not.toContain("输入回复");
+    panel.handleInput("\r"); panel.handleInput("y"); await Bun.sleep(0);
+    expect(f.store.getFlowCheckpoint(flowId)?.status).toBe("waiting_input");
     expect(f.store.getFlowCheckpoint(flowId)?.stateVersion).toBe(before.stateVersion);
     expect(f.store.listFlowSteers(flowId)).toHaveLength(0);
-    panel.handleInput("\r"); panel.handleInput("y"); await Bun.sleep(20);
-    expect((await settled(f)).status).toBe("completed");
   } finally { panel.dispose(); }
 });
 
-test("budget replies describe the actual decision before writing", async () => {
+test("budget questions remain read-only in the hub and an unclear main-session answer leaves the flow paused", async () => {
   const f = fixture("waiting_input");
   f.state.pendingBudgetPause = { kind: "flow_cost", nodeId: "approval" };
   f.save();
-  const reply = (await f.open()).actions.find(a => a.input)!;
-  expect(reply.confirmDetail!("取消")).toContain("取消整个任务");
-  expect(reply.confirmDetail!("继续")).toContain("预算");
-  expect(reply.confirmDetail!("再说")).toContain("保持暂停");
+  expect((await f.open()).actions.filter(a => a.kind === "write")).toEqual([]);
+  expect(await mainReply(f, "再说")).toMatchObject({ resumed: false, awaitingUserReply: true });
+  expect(f.store.getFlowCheckpoint(flowId)?.status).toBe("waiting_input");
   expect(f.store.listFlowSteers(flowId)).toHaveLength(0);
 });
 
@@ -263,15 +269,14 @@ test("a confirmed dead-owner reclaim cannot adopt a competing version or change 
 });
 
 for (const answer of ["稍后", "继续"]) {
-  test(`SQLite failure rolls back the drawer reply, board and lease together · ${answer}`, async () => {
+  test(`SQLite failure rolls back the main-session reply, board and lease together · ${answer}`, async () => {
     const f = fixture("waiting_input");
     const version = f.store.getFlowCheckpoint(flowId)!.stateVersion;
-    const reply = (await f.open()).actions.find(a => a.input)!;
     const { Database } = await import("bun:sqlite");
     const db = new Database(f.store.dbPath);
     try {
       db.exec("CREATE TRIGGER refuse_version BEFORE UPDATE OF state_version ON flow_runs BEGIN SELECT RAISE(ABORT, 'forced checkpoint failure'); END");
-      await expect(reply.run(answer)).rejects.toThrow("forced checkpoint failure");
+      await expect(mainReply(f, answer)).rejects.toThrow("forced checkpoint failure");
       expect(f.store.getFlowCheckpoint(flowId)?.stateVersion).toBe(version);
       expect(f.store.listFlowBoardEvents(flowId)).toHaveLength(0);
       expect(f.store.listFlowSteers(flowId)).toHaveLength(0);
@@ -444,7 +449,7 @@ test("the registered /flow cancels a projected interrupted checkpoint with a dea
   } finally { panel.dispose(); }
 });
 
-test("drawer reply addressed to a parallel human node cannot approve the budget pause", async () => {
+test("main-session reply addressed to a parallel human node cannot approve the budget pause", async () => {
   const f = fixture("waiting_input");
   const human = f.state.spec.nodes[0]!;
   f.state.spec.nodes.push({ ...human, id: "parallel" });
@@ -452,10 +457,9 @@ test("drawer reply addressed to a parallel human node cannot approve the budget 
   f.state.nodes.parallel = structuredClone(f.state.nodes.approval!);
   f.state.pendingBudgetPause = { kind: "flow_cost", nodeId: "approval" };
   f.save();
-  const reply = (await f.open()).actions.find(a => a.id === "reply:parallel")!;
   const before = f.store.getFlowCheckpoint(flowId)!;
-  expect(reply.confirmDetail!("继续")).toContain("保持暂停");
-  await expect(reply.run("继续")).rejects.toThrow("预算暂停");
+  expect((await f.open()).actions.some(a => a.kind === "write")).toBe(false);
+  expect(await mainReply(f, "继续", "parallel")).toMatchObject({ held: true, resumed: false, reason: expect.stringContaining("预算暂停") });
   expect(f.store.getFlowCheckpoint(flowId)!.stateVersion).toBe(before.stateVersion);
   expect(f.store.listFlowSteers(flowId)).toHaveLength(0);
 });

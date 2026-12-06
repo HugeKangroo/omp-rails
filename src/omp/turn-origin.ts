@@ -48,10 +48,11 @@ function readTurnEvidence(event: any, ctx: any) {
   const branch = ctx?.sessionManager?.getBranch?.() ?? [];
   const tails = [sliceMessagesAfterLastUser(event?.messages ?? []), sliceMessagesAfterLastUser(branch)];
   const triggers = [event?.triggerReason, ctx?.turnOrigin].map((v) => String(v ?? "").toLowerCase());
-  let origin: "advisor" | "extension" | "unknown" | null = null;
+  let origin: NonHumanTurnOrigin | null = null;
   if (isAdvisorAgentCtx(ctx) || triggers.includes("advisor") || triggers.includes("watchdog") || tails.some((t) => t.some(isAdvisorMessage))) origin = "advisor";
-  else if (triggers.includes("extension") || tails.some((t) => t.some(isExtensionWakeupMessage))) origin = "extension";
+  else if (triggers.includes("btw") || tails.some(t => t.some(isBtwMessage))) origin = "btw";
   else if (triggers.includes("unknown")) origin = "unknown";
+  else if (triggers.includes("extension") || tails.some(t => t.some(isExtensionWakeupMessage))) origin = "extension";
   const developerTail = tails.some((tail) => tail.at(-1)?.role === "developer" && tail.at(-2)?.role === "assistant");
   return { origin, developerTail, branch };
 }
@@ -111,6 +112,7 @@ export class ForegroundTurns {
     const branch = branchBoundary(evidence.branch);
     let kind: ForegroundTurnKind;
     if (previous?.kind === "btw") kind = "btw";
+    else if (previous?.phase === "active" && previous.kind === "unknown" && !before && explicit === "extension") kind = "unknown";
     else if (previous?.kind === "advisor" && explicit) kind = "advisor";
     else if (explicit) kind = explicit;
     else if (before && (
@@ -132,7 +134,7 @@ export class ForegroundTurns {
     else if (previous?.kind === "btw") return;
     else if (isAdvisorMessage(m)) kind = "advisor";
     else if (m?.role === "user") kind = "human";
-    else if (previous?.kind === "advisor") return;
+    else if (previous?.kind === "advisor" || (previous?.phase === "active" && previous.kind === "unknown")) return;
     else if (isExtensionWakeupMessage(m)) kind = "extension";
     else if (customType(m) === "omp-enhance-skill") kind = "human";
     else return;
@@ -145,6 +147,8 @@ export class ForegroundTurns {
     const live = evidence.origin;
     if (current?.kind === "btw") return "btw";
     if (live === "advisor" || (current?.phase === "active" && current.kind === "advisor")) return "advisor";
+    if (live === "btw" || live === "unknown") return live;
+    if (current?.phase === "active" && current.kind === "unknown") return "unknown";
     if (live) return live;
     // Cold attachment has no previously authenticated turn. Only a current
     // user boundary can authorize a tool before the first lifecycle event.

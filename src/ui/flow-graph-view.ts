@@ -283,9 +283,9 @@ export function describeFlowStatusAndAction(input: {
   }
   if (s === "waiting_input") {
     if (input.coordinatorOnlyWaiting) {
-      return { text: "? 待主控确认", short: "主控确认", color: "accent", nextAction: `等待总秘书确认: ${qs[0] ?? "无需你操作，总秘书处理中"}` };
+      return { text: "? 待主控确认", short: "主控确认", color: "accent", nextAction: `等待总秘书确认: ${qs[0] ?? "请在主会话查看问题"}` };
     }
-    return { text: "? 待你确认", short: "待确认", color: "warning", nextAction: `待你答复: ${qs[0] ?? "请在 /coord 中回复确认"}` };
+    return { text: "? 待你确认", short: "待确认", color: "warning", nextAction: `待你答复: ${qs[0] ?? "请在主会话直接回复"}` };
   }
   if (s === "interrupted") {
     return { text: "⏸ 中断可续跑", short: "中断", color: "warning", nextAction: input.resumable !== false ? "需介入: 可在 /coord 续跑或 /flow cancel 取消" : "已中断" };
@@ -379,7 +379,7 @@ function buildSpecialistPreviewLines(
     for (const q of qs.slice(0, 4)) out.push(...wrapPlainText(`  • ${q}`, width, 3));
     out.push("是否需要你: 无需操作（该问题已答复）");
   } else if (qs.length > 0 && isCoordNode) {
-    out.push("待总秘书确认（无需你操作）:");
+    out.push("待总秘书确认（可在主会话补充）:");
     for (const q of qs.slice(0, 4)) out.push(...wrapPlainText(`  ? ${q}`, width, 3));
   } else if (qs.length > 0) {
     out.push("需要你拍板:");
@@ -467,11 +467,9 @@ export function buildTaskPreviewLines(
     const replyHint = opts?.multiProject
       ? `${close} 回主聊天框回复，例如：“[${item.projectLabel}] 你的决定”`
       : `${close} 关闭窗口回到主聊天框直接回复即可`;
-    const drawer = actions.hint("drawer");
-    const reply = drawer ? `按 ${drawer} 查看回复选项，或${replyHint}` : replyHint;
-    out.push(...wrapPlainText(`  如何回复: ${reply}`, w, 2));
+    out.push(...wrapPlainText(`  如何回复: ${replyHint}`, w, 2));
   } else if (coordQs.length > 0) {
-    out.push("待总秘书确认（无需你操作）:");
+    out.push("待总秘书确认（可在主会话补充）:");
     for (const q of coordQs.slice(0, 3)) out.push(...wrapPlainText(`  ? ${q}`, w, 3));
   } else if (pendingItems.length > 0) {
     out.push(`待验证项 (${pendingItems.length}):`);

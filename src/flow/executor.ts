@@ -8,7 +8,7 @@ import { costBudgetPause } from "./budget-pause.ts";
 import { finishFlowDelivery, pendingLandingRevision, settleDelivery } from "./delivery.ts";
 import { addStageUsage, failedStageEvent, type StageUsage } from "./usage-ledger.ts";
 import {
-  isWorkPackageNodeSpec, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec, type FlowMachineState, type GraphValidationResult, type MandateReuseAttestation,
+  isWorkPackageNodeSpec, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec, type FlowMachineState, type GraphValidationResult, type MandateReuseAttestation, type ProxyAnswerEvidence,
 } from "../core/graph-types.ts";
 import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveNodeEffectiveRole } from "../core/scope.ts";
@@ -33,6 +33,7 @@ import { resolverRole } from "./merge-resolution.ts";
 import { findUpstreamCommitBase, inferNearestWritableAncestor } from "./machine-helpers.ts";
 import { executeRoleStep, type RoleSessionPoolLike, type RoleSessionRunner, type RoleSupervisorConfig } from "./orchestrator.ts";
 import type { FlowObserver } from "./state.ts";
+import { persistMachineProgress } from "./state-helpers.ts";
 import { migrateLegacySubStateMachine } from "./workflow.ts";
 
 export type { LivePatchHandler, LivePatchResult, WorktreeManagerLike };
@@ -42,6 +43,7 @@ export interface ExecuteFlowGraphInput {
   spec: FlowGraphSpec; validation: GraphValidationResult;
   roles: ReadonlyMap<string, RoleSpec>; runner: RoleSessionRunner;
   initialState?: FlowMachineState | null; resumeReplyText?: string; resumeTargetNodeId?: string;
+  proxyAnswer?: ProxyAnswerEvidence; onProxyAccepted?: () => void;
   initialHandoff?: HandoffEnvelope | null; userSteers?: readonly FlowUserSteer[];
   observer?: FlowObserver; supervisor?: RoleSupervisorConfig; signal?: AbortSignal;
   sessionPool?: RoleSessionPoolLike; worktreeManager?: WorktreeManagerLike;
@@ -356,11 +358,8 @@ export async function executeFlowGraph(
           break;
         }
         case "PERSIST_STATE": {
-          input.onStateChange?.(state.status === "completed" ? { ...state, status: "running", endedAt: null } : state);
-          if (!input.onStateChange && input.observer?.onProgress) {
-            const remIdx = state.nodeOrder.findIndex((id) => state.nodes[id]?.status !== "succeeded" && state.nodes[id]?.status !== "skipped");
-            input.observer.onProgress({ currentIndex: remIdx >= 0 ? remIdx : state.nodeOrder.length, repairRound: state.repairRound, lastHandoffId: state.lastHandoffId, lastRejectionSig: state.lastRejectionSig, nextStageSeq: state.nextStageSeq });
-          }
+          persistMachineProgress(state, input, cmd.proxyAccepted);
+          if (cmd.proxyAccepted) input.onProxyAccepted?.();
           break;
         }
         case "PREPARE_WORKTREE":
@@ -533,7 +532,7 @@ export async function executeFlowGraph(
     } else {
       if (state.pendingLanding) syncLiveReuseAttestations();
       pushEvent(state.status === "draft" ? { type: "FLOW_START" } : {
-        type: "FLOW_RESUME", replyText: input.resumeReplyText, targetNodeId: input.resumeTargetNodeId,
+        type: "FLOW_RESUME", replyText: input.resumeReplyText, targetNodeId: input.resumeTargetNodeId, proxyAnswer: input.proxyAnswer,
         revision: pendingLandingRevision(state, input),
       });
     }

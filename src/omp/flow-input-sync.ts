@@ -52,6 +52,16 @@ export function extractIncomingHostInput(event: any): { text: string; inputId: s
   return { text, inputId: rawId };
 }
 export interface SyncWaitHandle { sessionId: string; flowId: string; ws: ManagedWorkspace; detach: (payload: Record<string, unknown>) => void; }
+export type RegisterSyncWait = (handle: Pick<SyncWaitHandle, "flowId" | "detach">) => () => void;
+
+export async function waitWithUserInput<T>(
+  task: Promise<T>, flowId: string, register: RegisterSyncWait, onDetach: () => void,
+): Promise<T | Record<string, unknown>> {
+  let detach!: SyncWaitHandle["detach"];
+  const input = new Promise<Record<string, unknown>>(resolve => { detach = payload => { onDetach(); resolve(payload); }; });
+  const unregister = register({ flowId, detach });
+  try { return await Promise.race([task, input]); } finally { unregister(); }
+}
 export interface RemoteWatchEntry { flowId: string; sessionId: string; ws: ManagedWorkspace; minRev: number; timer: ReturnType<typeof setInterval>; }
 
 interface OpenPendingInput {
@@ -65,7 +75,7 @@ interface OpenPendingInput {
 
 export class FlowInputSyncCoordinator {
   readonly dispatchGuard = new SessionDispatchGuard();
-  private readonly syncWaitsBySession = new Map<string, SyncWaitHandle>();
+  private readonly syncWaitsBySession = new Map<string, Set<SyncWaitHandle>>();
   private readonly userTurnKeyBySession = new Map<string, string>();
   private readonly userTextBySession = new Map<string, string>();
   private readonly lastInputBySession = new Map<string, { inputId: string; text: string }>();
@@ -113,8 +123,13 @@ export class FlowInputSyncCoordinator {
   getCurrentUserText(sessionId: string): string | null { return this.userTextBySession.get(sessionId) ?? null; }
   getLastInputId(sessionId: string): string | null { return this.lastInputBySession.get(sessionId)?.inputId ?? null; }
   registerSyncWait(handle: SyncWaitHandle): () => void {
-    this.syncWaitsBySession.set(handle.sessionId, handle);
-    return () => { if (this.syncWaitsBySession.get(handle.sessionId) === handle) this.syncWaitsBySession.delete(handle.sessionId); };
+    const waits = this.syncWaitsBySession.get(handle.sessionId) ?? new Set<SyncWaitHandle>();
+    waits.add(handle);
+    this.syncWaitsBySession.set(handle.sessionId, waits);
+    return () => {
+      waits.delete(handle);
+      if (!waits.size && this.syncWaitsBySession.get(handle.sessionId) === waits) this.syncWaitsBySession.delete(handle.sessionId);
+    };
   }
 
   onHostUserInput(
@@ -129,14 +144,15 @@ export class FlowInputSyncCoordinator {
     this.lastInputBySession.set(sid, incoming);
     this.userTextBySession.set(sid, incoming.text);
 
-    const activeWait = this.syncWaitsBySession.get(sid);
+    const waits = [...(this.syncWaitsBySession.get(sid) ?? [])];
+    const activeWait = waits[0];
     const candidates = collectNonTerminalFlowCandidates(allWorkspaces);
     const runningCandidates = candidates.filter((c) => c.status === "running");
     const cls = classifyBusyUserInput(incoming.text);
 
     // Ambiguous target across multiple active/waiting flows: never mutate silently.
     if (candidates.length > 1) {
-      if (activeWait) {
+      for (const activeWait of waits) {
         activeWait.detach({
           detachedOnUserInput: true, ambiguous: true, inputClassification: "ambiguous", flowId: activeWait.flowId, cwd: activeWait.ws.cwd, status: "running",
           pendingInputId: incoming.inputId, pendingUserInput: incoming.text,
@@ -158,7 +174,7 @@ export class FlowInputSyncCoordinator {
     const mandate = cp && !target.ws.store.isClosed() ? target.ws.store.getMandate(cp.mandateId) : null;
 
     if (cls === "query" || cls === "separate_order") {
-      if (activeWait) {
+      for (const activeWait of waits) {
         activeWait.detach({
           detachedOnUserInput: true, inputClassification: cls, flowId: target.flowId, cwd: target.ws.cwd, status: cp?.status ?? "running",
           ...(mandate ? { mandateId: mandate.id, mandateRev: mandate.rev, goal: mandate.goal } : {}),
@@ -197,11 +213,11 @@ export class FlowInputSyncCoordinator {
           ? `User asked to cancel Flow "${target.flowId}": "${incoming.text}". Call enhance_flow_control(action="cancel", flowId="${target.flowId}") and acknowledge in 1 line.`
           : `New user message arrived while Flow "${target.flowId}" is running: "${incoming.text}". Classify the interruption cleanly before acting (always open your reply with a 1-line acknowledgment of how you handled it): `
             + `(1) Additive info/hint/reference (same goal) -> enhance_flow_steer(steerMode="supplement", flowId="${target.flowId}", requestId="${incoming.inputId}", message=...); `
-            + `(2) Direction pivot / changed goal or acceptance -> enhance_flow_steer(steerMode="revise", flowId="${target.flowId}", requestId="${incoming.inputId}", message=..., goal=..., acceptance=[...], nonGoals=[...], wait=true); `
+            + `(2) Direction pivot / changed goal or acceptance -> enhance_flow_steer(steerMode="revise", flowId="${target.flowId}", requestId="${incoming.inputId}", message=..., goal=..., acceptance=[...], nonGoals=[...]); `
             + `(3) Soft pause / cancel -> enhance_flow_control(action="pause"|"cancel", flowId="${target.flowId}"); `
             + `(4) Pure question -> answer directly (auto-releases hold); `
             + `(5) Genuinely ambiguous -> do NOT mutate; ask ONE concise disambiguation question with 2-3 short options.`;
-      activeWait.detach({
+      for (const wait of waits) wait.detach({
         detachedOnUserInput: true, inputClassification: cls, flowId: target.flowId, cwd: target.ws.cwd, status: cp?.status ?? "running",
         ...(mandate ? { mandateId: mandate.id, mandateRev: mandate.rev, goal: mandate.goal } : {}),
         pendingInputId: incoming.inputId, pendingUserInput: incoming.text, actionRequired: guidance,
@@ -327,28 +343,37 @@ ${String(error)}`;
 export async function waitForFlowSettlement(
   ws: ManagedWorkspace,
   flowId: string,
-  opts: { minRev?: number; timeoutMs?: number; signal?: AbortSignal; initialMandateRev?: number; initialGoal?: string } = {},
+  opts: {
+    minRev?: number; timeoutMs?: number; signal?: AbortSignal; initialMandateRev?: number; initialGoal?: string;
+    registerSyncWait: RegisterSyncWait; delivery?: Promise<unknown>;
+  },
 ): Promise<Record<string, unknown>> {
-  const deadline = Date.now() + (opts.timeoutMs ?? 180_000);
-  while (Date.now() < deadline) {
-    if (opts.signal?.aborted) break;
-    if (ws.store.isClosed()) break;
-    const cp = ws.store.getFlowCheckpoint(flowId);
-    if (cp && cp.status !== "running") {
-      const mandate = ws.store.getMandate(cp.mandateId);
-      if (!opts.minRev || !mandate || mandate.rev >= opts.minRev) {
-        const snap = snapshotFromCheckpoint(cp, ws.cwd);
-        const finalEnvelope = cp.lastHandoffId ? ws.store.getHandoff(cp.lastHandoffId) : null;
-        return enrichAuthoritativeFlowPayload(
-          ws,
-          decorateFlowDeliveryPayload({ cwd: ws.cwd, ...snap, finalEnvelope }),
-          { flowId, mandateId: cp.mandateId, initialMandateRev: opts.initialMandateRev, initialGoal: opts.initialGoal },
-        );
+  let detached = false;
+  const poll = async () => {
+    await opts.delivery;
+    const deadline = Date.now() + (opts.timeoutMs ?? 180_000);
+    while (Date.now() < deadline) {
+      if (detached) return {};
+      if (opts.signal?.aborted) break;
+      if (ws.store.isClosed()) break;
+      const cp = ws.store.getFlowCheckpoint(flowId);
+      if (cp && cp.status !== "running") {
+        const mandate = ws.store.getMandate(cp.mandateId);
+        if (!opts.minRev || !mandate || mandate.rev >= opts.minRev) {
+          const snap = snapshotFromCheckpoint(cp, ws.cwd);
+          const finalEnvelope = cp.lastHandoffId ? ws.store.getHandoff(cp.lastHandoffId) : null;
+          return enrichAuthoritativeFlowPayload(
+            ws,
+            decorateFlowDeliveryPayload({ cwd: ws.cwd, ...snap, finalEnvelope }),
+            { flowId, mandateId: cp.mandateId, initialMandateRev: opts.initialMandateRev, initialGoal: opts.initialGoal },
+          );
+        }
       }
+      await new Promise((r) => setTimeout(r, 120));
     }
-    await new Promise((r) => setTimeout(r, 120));
-  }
-  const cp = !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
-  const snap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : ws.room.getSnapshot();
-  return enrichAuthoritativeFlowPayload(ws, { cwd: ws.cwd, ...snap, waitTimedOut: true }, { flowId });
+    const cp = !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
+    const snap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : ws.room.getSnapshot();
+    return enrichAuthoritativeFlowPayload(ws, { cwd: ws.cwd, ...snap, waitTimedOut: true }, { flowId });
+  };
+  return waitWithUserInput(poll(), flowId, opts.registerSyncWait, () => { detached = true; });
 }

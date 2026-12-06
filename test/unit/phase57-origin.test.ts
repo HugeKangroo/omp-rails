@@ -92,6 +92,21 @@ describe("Wave 1.1 foreground authority and durable acknowledgements", () => {
     expect(f.sync.getNonHumanTurnOrigin(f.sid, f.ctx)).toBe("advisor");
   });
 
+  for (const origin of ["unknown", "btw"] as const) {
+    test(`an explicit ${origin} turn cannot use an older extension wakeup as proxy authority`, () => {
+      const f = fixture();
+      f.observe(user("previous request"));
+      f.observe(custom("omp-enhance-flow-event"));
+      expect(f.sync.getNonHumanTurnOrigin(f.sid, { ...f.ctx, turnOrigin: origin })).toBe(origin);
+      f.sync.markForegroundTurnStart(f.sid, { event: { triggerReason: origin }, ctx: f.ctx });
+      f.sync.observeHostTurnEvent(f.sid, "turn_start", {}, f.ctx);
+      expect(f.sync.getNonHumanTurnOrigin(f.sid, f.ctx)).toBe(origin);
+      f.end([answer("reported")]);
+      f.observe(user("fresh decision"));
+      expect(f.sync.getNonHumanTurnOrigin(f.sid, f.ctx)).toBeNull();
+    });
+  }
+
   test("an old branch key and an unbound continuation prompt never renew human authority", () => {
     const f = fixture();
     f.observe(user("old"));

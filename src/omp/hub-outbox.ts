@@ -29,6 +29,7 @@ const accepts = (sid: string, recipient: string) => sid === recipient || recipie
 export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
   const claimerId = `hub-${randomUUID()}`, selfStartToken = captureProcessStartToken(process.pid);
   const pendingWakeups = new Map<string, PendingWakeup>();
+  const notifiedWhileUndelivered = new Set<string>();
   const pendingOutboxOps = new Map<ManagedWorkspace, Array<OutboxOp & { failures?: number }>>();
   const pendingScans = new Map<string, Scan>();
   const waitingCursors = new Map<string, { key: string; cursor: WaitingCursor }>();
@@ -87,27 +88,35 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     drain(op.ws);
   }
 
-  const emitEventMessage = (content: string, originWs: ManagedWorkspace, ctx: any, eventIds?: string[], waitingCursors: WaitingCursors = {}): boolean => {
-    if (typeof pi?.sendMessage !== "function") return false;
+  const emitEventMessage = (content: string, originWs: ManagedWorkspace, ctx: any,
+    eventIds?: string[], waitingCursors: WaitingCursors = {}, reports = [content]): boolean => {
+    let delivered = false;
     try {
       const shouldWake = Boolean(!isHostSubagentSession(ctx) && canRoleDispatch(originWs.getActiveRole(ctx)));
-      const res = pi.sendMessage(
+      delivered = typeof pi?.sendMessage === "function" && pi.sendMessage(
         {
           customType: "omp-enhance-flow-event", content, display: false, excludeFromContext: false,
           ...(eventIds?.length ? { details: { eventIds, ...(Object.keys(waitingCursors).length ? { waitingCursors } : {}) } } : {}),
         },
         { triggerTurn: shouldWake, deliverAs: "followUp" },
-      );
-      if (res !== false && !shouldWake && ctx?.hasUI) {
-        const firstLine = content.split("\n").map((s) => s.trim()).find(Boolean) ?? "后台任务状态已更新";
-        try { ctx.ui?.notify?.(`[omp-enhance] ${firstLine.slice(0, 120)} (输入 /flow 查看详情或 /coord 处理)`, "info"); } catch {}
+      ) !== false;
+    } catch { /* The durable outbox retries a refused or failed delivery. */ }
+    for (const [index, report] of reports.entries()) {
+      const noticeKey = JSON.stringify([session(originWs, ctx), eventIds?.[index]]);
+      if (ctx?.hasUI && typeof ctx.ui?.notify === "function" && !notifiedWhileUndelivered.has(noticeKey)) {
+        const firstLine = report.trimStart().split("\n", 1)[0] || "后台任务状态已更新";
+        try {
+          ctx.ui.notify(`[omp-enhance] ${firstLine.slice(0, 120)} · 请在主会话处理，详情见 /flow`, "info");
+          if (!delivered) notifiedWhileUndelivered.add(noticeKey);
+        } catch { /* A UI failure does not invalidate transcript delivery. */ }
       }
-      return res !== false;
-    } catch { return false; }
+      if (delivered) notifiedWhileUndelivered.delete(noticeKey);
+    }
+    return delivered;
   };
 
   function onBackgroundFlowSettled(settlement: BackgroundFlowSettlement): void {
-    if (typeof pi?.sendMessage !== "function") return;
+    if (typeof pi?.sendMessage !== "function" && !settlement.ctx?.hasUI) return;
     const { targetWs: ws, originWs, ctx, flowId, seed } = settlement;
     const snap = ws.room.getSnapshot();
     const status = settlement.error ? "failed" : (settlement.result?.status ?? snap.status);
@@ -146,7 +155,10 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     for (const [k, item] of pendingWakeups) {
       if (item.targetWs !== ws || !accepts(sid, item.recipientSessionId)) continue;
       if (!open.some(r => r.flowId === item.flowId && r.settlementKey === item.settlementKey
-        && r.originSessionId === item.recipientSessionId)) pendingWakeups.delete(k);
+        && r.originSessionId === item.recipientSessionId)) {
+        pendingWakeups.delete(k);
+        notifiedWhileUndelivered.delete(JSON.stringify([sid, `${item.flowId}::${item.settlementKey}`]));
+      }
     }
   }
 
@@ -298,7 +310,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     dispose() {
       for (const ws of pendingOutboxOps.keys()) drain(ws);
       clearTimeout(timer); timer = undefined;
-      pendingOutboxOps.clear(); pendingWakeups.clear(); pendingScans.clear(); waitingCursors.clear();
+      pendingOutboxOps.clear(); pendingWakeups.clear(); pendingScans.clear(); waitingCursors.clear(); notifiedWhileUndelivered.clear();
       foregroundTurnActive = false; activeCtx = undefined;
     },
   };

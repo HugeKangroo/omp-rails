@@ -95,7 +95,8 @@ OMP 原生压缩完成后，前台在系统提示尾部追加当前 Mandate，�
 ### 插话、等待与恢复
 
 - 用户可在任务运行时继续聊天。潜在目标变更应暂缓最终交付，直到该输入得到裁定。按输入 ID 关联处理结果。宿主的 `willContinue`、`developer` 补答提示、模型是否产生可见答复和用户要求是否实际落实，要分别判断。
-- `needs_input` 可指定 `escalationTarget`。发给用户的问题由用户决定。仅发给总秘书的问题可由总秘书在权限内回答。真正的审核续答不能代为拍板。来源不明或同一任务混有不同对象的问题时，保留待决项并说明缺什么。
+- 交互派工和续跑默认立即返回主会话。显式等待可由真人插话解除，任务继续运行。结算事件可唤醒总控并在主会话提示。`/flow` 展示问题原文，所有问答在主会话进行。
+- 对普通 `needs_input`，宿主核验回合来源、等待节点和证据后，以绑定检查点的恢复操作提交代答。节点的 `proxyAnswerCount` 随机器状态持久化，同节点再次提问须真人答复，真人回复或成功后清零。预算、显式审批和待裁定的合并冲突始终由真人决定。
 - `waiting_input` 保存问题并等待恢复，通常释放执行租约，避免专员持续空转。其他活动任务、前台会话或尚未结束的外部作业仍可能产生费用。恢复时核对目标、问题、角色可用性、租约、工作区与检查点。热会话可以丢失，不能据此承诺原上下文完整恢复。
 - `host_error`、`missing_handoff`、`violation` 分别指向宿主或模型异常、缺少有效交接、违反边界。区分这些原因和用户主动暂停、取消、验收阻断。依据当前检查点和可恢复条件决定后续操作。子会话创建前、创建后首个请求前、模型运行中都可能收到取消。检查是否还有迟到请求、会话是否退出、作业进程组是否清理以及文件是否已改变。
 - 预算以已观测用量为依据。热会话按本轮增量归账，目标升版、返修、失败、中止和取消均应保留已发生用量且每次只计一次。分段额度恢复只影响对应范围。回答含否定、疑问或附加条件时，无法确认意图就保留草稿并继续等待，避免重派、取消或追加费用。
@@ -161,5 +162,5 @@ OMP 原生压缩完成后，前台在系统提示尾部追加当前 Mandate，�
 | 长作业与监督 | `jobs/runner`、`job-lifecycle`、`supervisor`。宿主会话中的进展采样和取消联动见 `omp/session` |
 | 宿主命令和工具 | `omp/commands`、`tools`、`flow-tool`、`flow-tool-start`、`flow-actions`、`flow-log-tail`、`flow-schema`、`graph-dispatch`、`workflow-fg`。四个 Flow 工具分别是 `enhance_flow_start`、`enhance_flow_status`、`enhance_flow_steer`、`enhance_flow_control` |
 | 跨项目与会话 | `omp/hub`、`hub-helpers`、`hub-outbox`、`workspace`、`trust`、`session`、`session-pool`、`session-delegation`、`agent-inheritance` |
-| 输入、投递与关联复验 | `omp/flow-input-sync`、`flow-delivery`、`delivery-projection`、`delivery-inventory`、`flow-scope-sync`、`cross-flow-lineage` |
+| 输入、投递与关联复验 | `omp/flow-input-sync`、`omp/proxy-answer`（待答门禁与引用核验）、`flow-delivery`、`delivery-projection`、`delivery-inventory`、`flow-scope-sync`、`cross-flow-lineage` |
 | 面板、状态与按键 | `ui/flow-room`、`flow-action-drawer`、`flow-graph-view`、`flow-cards`、`flow-formatters`、`keymap`、`overlay-actions`、`overlay-hints`、`kit`。同时检查宿主键位解析、宽字符排版与终端实际输入 |

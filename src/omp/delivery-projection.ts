@@ -61,15 +61,20 @@ export function projectReportDelivery(args: {
   checkpoint?: PersistedFlowCheckpoint | null; extra?: readonly (HandoffEnvelope | null | undefined)[];
 }) {
   const { ws, flowId, result } = args;
-  const cp = args.checkpoint !== undefined ? args.checkpoint
-    : flowId && (result?.status ?? args.room.status) === "completed" && ws.store?.isClosed() === false ? ws.store.getFlowCheckpoint(flowId) : null;
-  const snap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : undefined;
+  const status = result?.status ?? args.room.status;
   const room = args.room.flowId === flowId || !args.room.flowId ? args.room : undefined;
   const current = room && ws.room.getPersistedMachineState?.();
   const live = current?.flowId === flowId ? current : undefined;
+  // Atomic background settlement formats its event before saving the final row.
+  // When the live room is elsewhere, read this Flow's own waiting checkpoint.
+  const needsCheckpoint = status === "completed" || status === "waiting_input";
+  const cp = args.checkpoint !== undefined ? args.checkpoint
+    : flowId && needsCheckpoint && ws.store?.isClosed() === false ? ws.store.getFlowCheckpoint(flowId) : null;
+  const snap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : undefined;
   const stored = recordedMachine(cp?.machineStateJson);
   const persisted = stored?.flowId && stored.flowId !== flowId ? undefined : stored;
-  const machine = live?.status === "completed" ? live : persisted ?? live;
+  const machine = status === "waiting_input" && cp?.status === status ? persisted ?? live
+    : live?.status === status ? live : persisted ?? live;
   const completed = (result?.status ?? snap?.status ?? room?.status) === "completed";
   const attestations = [{ record: result, status: result?.status }, { record: result?.graphSnapshot, status: result?.status },
     { record: room?.graphSnapshot, status: room?.status }, { record: machine, status: machine?.status },
@@ -113,7 +118,7 @@ export function projectReportDelivery(args: {
     } catch { net = new Set(); }
   }
   const uncertain = net ? undefined : repeatedReceiptPaths(receipts);
-  return { history, receipts, target, snap, net, uncertain };
+  return { history, receipts, target, snap, net, uncertain, machine };
 }
 
 export type ReportDelivery = ReturnType<typeof projectReportDelivery>;

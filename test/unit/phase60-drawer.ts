@@ -43,20 +43,20 @@ async function overlay(
   };
 }
 
-function write(id: string, run: FlowDrawerAction["run"], input = false): FlowDrawerAction {
-  return { id, label: id, kind: "write", input, detail: "将恢复本任务并继续使用预算", run };
+function write(id: string, run: FlowDrawerAction["run"]): FlowDrawerAction {
+  return { id, label: id, kind: "write", detail: "将恢复本任务并继续使用预算", run };
 }
 
-test("the list and detail remain read-only; a chosen human option requires explicit confirmation, even with a long impact", async () => {
+test("the list and detail remain read-only; a chosen publication action requires explicit confirmation, even with a long impact", async () => {
   const calls: string[] = [];
   const model: FlowDrawerModel = {
-    lines: ["提问来自审阅专员", "请选择交付范围"],
-    actions: ["保留原稿", "生成中文版"].map(id => ({
-      ...write(id, async () => { calls.push(id); return "已收到恢复请求"; }),
+    lines: ["交付来自审阅专员", "请选择要查看的变更"],
+    actions: ["查看撤回范围", "应用候选"].map(id => ({
+      ...write(id, async () => { calls.push(id); return "已确认应用"; }),
       detail: "影响范围\n" + "逐项检查\n".repeat(17) + "保留全部原始资料",
     })),
   };
-  const p = await overlay([snap()], async () => model);
+  const p = await overlay([snap("completed")], async () => model);
   try {
     p.key("a", "y");
     expect(p.frame()).not.toContain("a 操作");
@@ -65,10 +65,10 @@ test("the list and detail remain read-only; a chosen human option requires expli
     expect(p.state().reads).toBe(0);
     p.key("a");
     await flush();
-    expect(p.frame(32)).toContain("提问来自审阅专员");
+    expect(p.frame(32)).toContain("交付来自审阅专员");
     p.key(down, enter);
     const confirm = p.frame(24);
-    expect(confirm).toContain("生成中文版");
+    expect(confirm).toContain("应用候选");
     expect(confirm).toContain("默认放弃");
     expect(confirm).toContain("y 确认执行");
     p.key(pageDown, pageDown, pageDown);
@@ -81,30 +81,27 @@ test("the list and detail remain read-only; a chosen human option requires expli
     expect(calls).toEqual([]);
     p.key("y", "y");
     await flush();
-    expect(calls).toEqual(["生成中文版"]);
-    expect(p.frame()).toContain("已收到恢复请求");
+    expect(calls).toEqual(["应用候选"]);
+    expect(p.frame()).toContain("已确认应用");
     p.key("q");
     expect(p.state().closed).toBe(true);
     expect(p.state().cancelled).toBe(0);
   } finally { p.dispose(); }
 });
 
-test("reply editing treats pasted y and q as text, deletes a grapheme and reports a rejected resume", async () => {
-  const calls: string[] = [];
-  const p = await overlay([snap()], async () => ({
-    lines: [], actions: [write("输入回复", async text => { calls.push(text!); throw new Error("预算未获批准"); }, true)],
+test("pasted confirmation cannot execute a retry and a rejected retry leaves the error visible", async () => {
+  let calls = 0;
+  const p = await overlay([snap("failed")], async () => ({
+    lines: [], actions: [write("续跑", async () => { calls++; throw new Error("预算未获批准"); })],
   }));
   try {
     p.key(enter, "a");
     await flush();
-    p.key(enter, enter);
-    expect(p.frame()).toContain("输入后先核对");
-    p.key("\x1b[200~保留换行\n继续 y\x1b[201~", "q", "👩‍💻", "\x7f", enter);
-    expect(p.frame(32)).toContain("继续 yq");
-    expect(calls).toEqual([]);
+    p.key(enter, "\x1b[200~y\x1b[201~");
+    expect(calls).toBe(0);
     p.key("y");
     await flush();
-    expect(calls).toEqual(["保留换行\n继续 yq"]);
+    expect(calls).toBe(1);
     expect(p.frame()).toContain("预算未获批准");
     expect(p.frame()).not.toContain("已恢复");
   } finally { p.dispose(); }

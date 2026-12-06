@@ -136,6 +136,7 @@ describe("Phase 27 — Interruption Clarity (steerMode/pause) & GPT genVideos Re
     await stage1StartedP;
 
     // Supplement steer with breaking field (goal) is rejected fast
+    await h.emit("message_end", { message: { role: "user", content: "Switch" } }, ctx);
     const badSupp = JSON.parse((await h.tools.get("enhance_flow_steer")!.execute("s-bad", {
       flowId, steerMode: "supplement", message: "Switch", goal: "Brand new goal",
     }, null, null, ctx)).content[0].text);

@@ -335,7 +335,11 @@ export class FlowRoomManager {
     if (rec) { this.machineStateJson = rec.machineStateJson; this.graphSnapshot = rec.graphSnapshot; }
     for (const st of this.stages) if (st.status === "running") { st.status = "aborted"; st.endedAt = now; st.activeTool = null; }
     const roleId = this.roleChain[this.currentIndex] ?? this.roleChain[0]!;
-    this.entries.push({ id: `user-${this.seq}-resume`, side: "right", speaker: "你", badge: "续跑", tone: "success", text: `从阶段 ${this.currentIndex + 1}/${this.roleChain.length} (${roleId}) 断点继续`, timestamp: now });
+    const proxy = confirmed?.steer?.source === "coordinator";
+    this.entries.push({
+      id: `${proxy ? "coord" : "user"}-${this.seq}-resume`, side: proxy ? "left" : "right", speaker: proxy ? "coordinator" : "你",
+      badge: "续跑", tone: "success", text: `从阶段 ${this.currentIndex + 1}/${this.roleChain.length} (${roleId}) 断点继续`, timestamp: now,
+    });
     this.persist(); this.startSteerPoll(); this.ui?.mountWidget?.(this, ctx); this.notify();
     return {
       flowId: this.flowId!, mandateId: this.mandateId, roleChain: [...this.roleChain],
@@ -344,7 +348,7 @@ export class FlowRoomManager {
     };
   }
 
-  async postUserSteer(message: string, ctx?: any, opts?: { source?: "user" | "coordinator"; evidenceRef?: string }): Promise<{
+  async postUserSteer(message: string, ctx?: any, opts?: { source?: "user" | "coordinator"; evidenceRef?: string; expectedWaitingVersion?: number | null }): Promise<{
     steerId?: string; deliveryState: "delivered_to_stage" | "saved_pending_delivery";
     savedToCheckpoint: boolean; delivered: boolean; queuedForRole?: string; activeStageId: string | null;
   }> {
@@ -363,10 +367,10 @@ export class FlowRoomManager {
       const steer = { text: steerText, targetRole: targetRole ?? null, source, evidenceRef, createdAt: now };
       let appended: FlowUserSteer;
       if (this.settling) {
-        const write = appendDuringSettlement(this.store, this.flowId, steer);
+        const write = appendDuringSettlement(this.store, this.flowId, steer, opts?.expectedWaitingVersion);
         this.settlingSteers.add(write);
         try { appended = await write; } finally { this.settlingSteers.delete(write); }
-      } else appended = this.store.appendFlowSteer(this.flowId, steer);
+      } else appended = this.store.appendFlowSteer(this.flowId, steer, opts);
       steerId = appended.steerId; savedToCheckpoint = true;
       this.syncSteerIntoMemory(appended, canDeliverNow, currentStageId);
     } else {

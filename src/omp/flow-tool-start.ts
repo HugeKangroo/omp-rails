@@ -155,7 +155,7 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     const effSourceFlowId = followup?.sourceFlowId ?? (supersedesFlowId ? crossLineage?.sourceFlowIds[0] : undefined);
     const started = await targetWs.startManagedFlow({
       ctx, originWs, flowId, roles: baseRoles, mandate, initialHandoff, maxRepairRounds, background, initiatorText,
-      ...(background ? {} : { signal, registerSyncWait: (h) => hub.inputSync.registerSyncWait({ sessionId: sid, ws: targetWs, ...h }) }),
+      ...(background ? {} : { signal }),
       ...(isGraphMode ? { graphSpec: spec, graphValidation: effValidation } : {}),
       ...(effSourceFlowId ? { verifiedSourceFlowId: effSourceFlowId } : {}),
       ...(effInheritedChecks?.length ? { inheritedVerificationChecks: effInheritedChecks } : {}),

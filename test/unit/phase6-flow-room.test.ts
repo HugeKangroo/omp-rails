@@ -1125,7 +1125,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(statusA.status).toBe("waiting_input");
     expect(statusA.resumable).toBe(true);
 
-    // 4. Steer without flowId while > 1 non-terminal flows exist returns explicit disambiguation; steer(flowId=A) saves ONLY to A!
+    // 4. Steer without flowId while > 1 non-terminal flows exist returns explicit disambiguation; steer(flowId=A) refuses to enqueue an answer or mutate B.
     const ambigRaw = await tools.get("enhance_flow_steer")!.execute("st-ambig", {
       message: "Ambiguous steer without flowId",
     }, null, null, ctx);
@@ -1137,7 +1137,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
       flowId: flowAId, message: "A_STEER_ONE",
     }, null, null, ctx)).content[0].text);
     expect(steerA).toMatchObject({
-      ok: true, flowId: flowAId, deliveryState: "saved_pending_delivery", delivered: false, savedToCheckpoint: true, status: "waiting_input",
+      ok: false, flowId: flowAId, status: "waiting_input", error: expect.stringContaining('action="resume"'),
     });
 
     await handlers.get("message_end")![0]!({ message: { role: "user", content: "A_STEER_TWO" } }, ctx);
@@ -1162,7 +1162,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(statusBMid.status).toBe("running");
     expect(statusBMid.userSteers).toEqual([]);
 
-    // 6. Finish Flow B -> then resume Flow A from its original waiting_input checkpoint with both saved replies!
+    // 6. Finish Flow B -> then resume Flow A from its original waiting_input checkpoint with its saved resume reply.
     releaseB!();
     for (let i = 0; i < 30; i++) {
       const sb = JSON.parse((await tools.get("enhance_flow_status")!.execute("qb2", { flowId: flowBId }, null, null, ctx)).content[0].text);
@@ -1178,7 +1178,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
       action: "resume", flowId: flowAId, wait: true,
     }, null, null, ctx)).content[0].text);
     expect(resumedA.status).toBe("completed");
-    expect(aResumedPrompts[0]).toContain("A_STEER_ONE");
+    expect(aResumedPrompts[0]).not.toContain("A_STEER_ONE");
     expect(aResumedPrompts[0]).toContain("A_STEER_TWO");
     expect(existsSync(path.join(cwd, "a-work.txt"))).toBe(true);
     expect(existsSync(path.join(cwd, "b-work.txt"))).toBe(true);

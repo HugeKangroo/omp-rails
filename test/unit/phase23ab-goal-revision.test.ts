@@ -187,8 +187,9 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     expect(storeBefore.getActiveMandate({ flowId: "absent-flow-data" })).toBeNull();
 
     // Explicit empty arrays via BOTH steer and enhance_mandate(set) actually clear fields!
+    for (const fn of h.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "clear extra restrictions" } }, ctx);
     const steerClear = JSON.parse((await h.tools.get("enhance_flow_steer")!.execute("steer-clear", {
-      flowId: fA.flowId, message: "clear extra restrictions", constraints: [], acceptance: [], expectedCoverage: [],
+      flowId: fA.flowId, steerMode: "revise", message: "clear extra restrictions", constraints: [], acceptance: [], expectedCoverage: [],
     }, null, null, ctx)).content[0].text);
     expect(steerClear.ok).toBe(true);
     const afterClearA = storeBefore.getMandate(fA.mandateId)!;

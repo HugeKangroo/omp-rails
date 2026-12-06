@@ -3,7 +3,7 @@ import { requireRecovery } from "./recovery.ts";
 import { bindMergeResolver } from "./graph.ts";
 import { gateReceipt } from "./gate-receipt.ts";
 import { awaitResolution, resolutionFailure, spawnResolver } from "./merge-resolution.ts";
-import { beginApprovedSegment, budgetDecision, migrateBudgetPause } from "./budget-pause.ts";
+import { beginApprovedSegment, budgetDecision, getBudgetPause, migrateBudgetPause } from "./budget-pause.ts";
 import { recordEventUsage } from "./usage-ledger.ts";
 import type {
   FlowCommand,
@@ -43,6 +43,20 @@ function isStaleNodeEvent(state: FlowMachineState, nodeId: string, eventStageId?
   if (rt.status !== "running") return true;
   if (eventStageId && rt.activeStageId && rt.activeStageId !== eventStageId) return true;
   return false;
+}
+
+export function proxyHumanOnlyReason(machine: FlowMachineState | null | undefined, targetIds?: readonly string[]): string | null {
+  if (!machine || machine.status !== "waiting_input") return "没有可核对的待答专员节点";
+  if (getBudgetPause(machine)) return "预算暂停需用户授权";
+  if (machine.pendingInputHeld) return "需先处理用户已提交的待判输入";
+  const waiting = machine.nodeOrder.filter(id => machine.nodes[id]?.status === "waiting_input");
+  if (machine.spec.nodes.some(n => n.kind === "human" && waiting.includes(n.id))) return "显式人工审批或决策需用户回复";
+  if (waiting.some(id => machine.nodes[id]?.pendingConflict || machine.nodes[id]?.resolution)) return "合并冲突需用户裁定";
+  const targets = targetIds ?? waiting;
+  if (!targets.length || targets.some(id => !waiting.includes(id) || machine.spec.nodes.find(n => n.id === id)?.kind !== "role")) {
+    return "只可代答正在等待的普通专员";
+  }
+  return targets.some(id => (machine.nodes[id]?.proxyAnswerCount ?? 0) >= 1) ? "该专员在总控代答后再次提问，需用户回复" : null;
 }
 
 export function createInitialFlowState(input: {
@@ -124,6 +138,14 @@ export function transitionFlow(
       }
       const waitingNodes = next.nodeOrder.filter((id) => next.nodes[id]!.status === "waiting_input");
       const trimmedReply = event.replyText?.trim();
+      if (event.proxyAnswer) {
+        const blocked = proxyHumanOnlyReason(next, event.targetNodeId ? [event.targetNodeId] : waitingNodes);
+        if (blocked || !trimmedReply) return unchanged();
+        if (event.revision) {
+          next.reason = "目标已修订，请先核对当前问题与修订内容。";
+          return finish();
+        }
+      }
       const pause = next.pendingBudgetPause;
       if (pause) {
         const decision = budgetDecision(next, trimmedReply, event.targetNodeId);
@@ -230,17 +252,24 @@ export function transitionFlow(
               ];
               rt.critiquePendingQuestions = [];
             }
+            if (event.proxyAnswer) rt.proxyAnswerCount = (rt.proxyAnswerCount ?? 0) + 1;
+            else delete rt.proxyAnswerCount;
             rt.lastReply = trimmedReply;
             rt.pendingReplyText = trimmedReply;
             replyByNode.set(id, trimmedReply);
-            commands.push({ type: "APPEND_BOARD", entry: { nodeId: id, kind: "user_steer", speaker: "user", target: id, text: trimmedReply } });
+            commands.push({ type: "APPEND_BOARD", entry: {
+              nodeId: id, kind: "user_steer", speaker: event.proxyAnswer ? "coordinator" : "user", target: id, text: trimmedReply,
+              ...(event.proxyAnswer ? { metadata: { source: "coordinator", ...event.proxyAnswer } } : {}),
+            } });
           }
         }
       }
+      // Commit the receipt and fuse before dispatching the specialist that can ask again.
+      if (event.proxyAnswer) commands.push({ type: "PERSIST_STATE", proxyAccepted: true });
       syncWorkPackagesOnState(next, nowIso);
       scheduleReadyNodes(next, commands, nowIso, replyByNode);
       evaluateFlowSettlement(next, commands, nowIso, Boolean(event.targetNodeId));
-      return finish();
+      return event.proxyAnswer ? { state: next, commands } : finish();
     }
     case "FLOW_CANCEL": {
       if (isFlowTerminal(next.status)) return unchanged();
@@ -350,6 +379,7 @@ export function transitionFlow(
     case "NODE_SUCCEEDED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return unchanged();
       const rt = next.nodes[event.nodeId]!;
+      delete rt.proxyAnswerCount;
       if (rt.resolution) rt.resolution = { ...rt.resolution, publication: undefined };
       rt.status = "succeeded"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.lastError = null; rt.lastRepairFeedback = null; rt.questionsForUser = []; rt.escalatedModel = null;
@@ -376,7 +406,7 @@ export function transitionFlow(
       rt.status = "waiting_input"; rt.activeStageId = null; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.questionsForUser = [...event.questions];
       if (event.fromBlindCritique) rt.critiquePendingQuestions = [...event.questions];
-      rt.escalationTarget = event.escalationTarget ?? event.handoff.escalationTarget ?? "user";
+      rt.escalationTarget = (rt.proxyAnswerCount ?? 0) >= 1 ? "user" : event.escalationTarget ?? event.handoff.escalationTarget ?? "user";
       rt.sessionResidency = event.sessionWarm ? "warm" : "disposed";
       next.lastHandoffId = event.handoff.id;
       const escLabel = rt.escalationTarget === "coordinator" ? "待主控确认" : "待确认";

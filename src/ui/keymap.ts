@@ -29,7 +29,7 @@ export interface DecodedTextEvent {
 
 export type DecodedTerminalInput = DecodedKeyEvent | DecodedPasteEvent | DecodedTextEvent;
 
-export type DrawerFocus = "drawer" | "drawer_input" | "drawer_confirm" | "drawer_output";
+export type DrawerFocus = "drawer" | "drawer_confirm" | "drawer_output";
 export type OverlayFocus = DrawerFocus | "list" | "search" | "detail" | "cancel_confirm" | "help" | "role_list" | "role_tools";
 export interface OverlayActionSpec {
   focus: OverlayFocus;
