@@ -65,7 +65,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         if (op.kind === "enqueue") {
           const { flowId, settlementKey, report, recipientSessionId } = op.item;
           ws.store.recordFlowSettlementOutbox(flowId, settlementKey, report, recipientSessionId, op.waitingGuard, {
-            nonBlocking: true, expectedStateVersion: op.expectedStateVersion,
+            nonBlocking: true, expectedStateVersion: op.expectedStateVersion, historicalReport: op.item.historicalReport,
           });
         } else writeClaim(claimerId, op);
       } catch (error) {
@@ -90,10 +90,10 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
   }
 
   const emitEventMessage = (content: string, originWs: ManagedWorkspace, ctx: any,
-    eventIds?: string[], waitingCursors: WaitingCursors = {}, reports = [content]): boolean => {
+    eventIds?: string[], waitingCursors: WaitingCursors = {}, reports = [content], wakeCoordinator = true): boolean => {
     let delivered = false;
     try {
-      const shouldWake = Boolean(!isHostSubagentSession(ctx) && canRoleDispatch(originWs.getActiveRole(ctx)));
+      const shouldWake = Boolean(wakeCoordinator && !isHostSubagentSession(ctx) && canRoleDispatch(originWs.getActiveRole(ctx)));
       delivered = typeof pi?.sendMessage === "function" && pi.sendMessage(
         {
           customType: "omp-enhance-flow-event", content, display: false, excludeFromContext: false,
@@ -121,13 +121,13 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     const { targetWs: ws, originWs, ctx, flowId, seed } = settlement;
     const snap = ws.room.getSnapshot();
     const status = settlement.error ? "failed" : (settlement.result?.status ?? snap.status);
-    const key = seed?.settlementKey ?? computeSettlementKey(snap) ?? `${flowId}:${status}:${snap.stages.length}`;
     const liveSid = session(originWs, ctx), sid = normalizeRecipientSessionId(seed?.recipientSessionIds?.[0] ?? liveSid);
     const cp = !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
     if (cp && settlement.committedVersion !== undefined && cp.stateVersion !== settlement.committedVersion) return;
+    const key = seed?.settlementKey ?? cp?.settledEventKey ?? computeSettlementKey(snap) ?? `${flowId}:${status}:${snap.stages.length}`;
     const item = {
       targetWs: ws, originWs, ctx, flowId, status, settlementKey: key, recipientSessionId: sid,
-      report: seed?.reportText ?? formatFlowEventReport(settlement),
+      report: seed?.reportText ?? formatFlowEventReport(settlement), historicalReport: seed?.historicalReport,
     };
     pendingWakeups.set(wakeKey(item), item);
     const origin = !cp?.originSessionId || sid === normalizeRecipientSessionId(cp.originSessionId);
@@ -241,7 +241,8 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       if (!accepts(sid, item.recipientSessionId)) continue;
       const ws = item.targetWs;
       if (!ws.store.isClosed()) { targets.add(ws); continue; }
-      if (pendingOutboxOps.has(ws)) continue;
+      // A closed store cannot attest that the frozen question is still current. Reopen will project it.
+      if (pendingOutboxOps.has(ws) || item.status === "waiting_input") continue;
       const saved = waitingCursors.get(`${sid}::${item.flowId}`);
       const cursors = saved?.key === item.settlementKey ? { [item.flowId]: saved.cursor } : {};
       const ids = [`${item.flowId}::${item.settlementKey}`];
@@ -278,7 +279,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
           if (!cp || cp.status === "running") return null;
           const m = ws.store.getMandate(cp.mandateId);
           const snap = snapshotFromCheckpoint(cp, ws.cwd);
-          const key = computeSettlementKey(snap) ?? `${fid}:${cp.status}:${snap.stages.length}`;
+          const key = cp.settledEventKey ?? computeSettlementKey(snap) ?? `${fid}:${cp.status}:${snap.stages.length}`;
           return { settlementKey: key, report: "", mandateRev: m?.rev ?? minRev };
         },
         onSettled: () => {

@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { recordDiagnostic } from "./diagnostics.ts";
 import type { FlowBoardEntry, FlowBoardKind, FlowLeaseMode } from "./graph-types.ts";
 import type { Mandate, PersistedFlowCheckpoint } from "./types.ts";
-import { computeSettlementKey, enqueueSettlementOutboxTx, OUTBOX_SETTLEABLE_STATUSES } from "./store-outbox.ts";
+import { checkpointSettlementKey, enqueueSettlementOutboxTx, OUTBOX_SETTLEABLE_STATUSES } from "./store-outbox.ts";
 import {
   buildLiveTtlTakeoverReason, computeLeaseExpiresIso, DEFAULT_LEASE_TTL_MS, hasTable, inferStoreCwd, isLeaseHolderAlive,
   isLiveOwnerTtlTakeover, isProcessAliveWithToken, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery,
@@ -287,17 +287,19 @@ export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoin
   }
   const ob = options?.settlementOutbox;
   const runToken = existingRow?.lease_token != null ? String(existingRow.lease_token) : null;
-  if (ob && ob.settlementKey) {
+  // Allocate the identity inside the write that settles the run. A retry of the transaction
+  // sees the same predecessor version; another run always crosses a new version.
+  const key = existingRow?.status !== "running" && ob?.settlementKey ? ob.settlementKey : checkpointSettlementKey(cp.flowId, nextVer);
+  if (ob) {
     enqueueSettlementOutboxTx(db, {
-      flowId: cp.flowId, status: cp.status, settlementKey: ob.settlementKey, settleWaiters: true, runToken, reportText: ob.reportText, recipientSessionIds: ob.recipientSessionIds,
+      flowId: cp.flowId, status: cp.status, settlementKey: key, settleWaiters: true, runToken,
+      reportText: ob.reportText, historicalReport: ob.historicalReport, recipientSessionIds: ob.recipientSessionIds,
       ...(cp.status === "waiting_input" && (ob.waitingQuestionKey !== undefined || ob.waitingUserMsgCount !== undefined || ob.waitingLastUserTurnKey !== undefined)
         ? { waitingGuard: { waitingQuestionKey: ob.waitingQuestionKey, waitingUserMsgCount: ob.waitingUserMsgCount, waitingLastUserTurnKey: ob.waitingLastUserTurnKey, ...(ob.preserveExistingWaitingGuard ? { preserveExistingWaitingGuard: true } : {}) } } : {}),
       ts: cp.updatedAt,
     });
   } else if (OUTBOX_SETTLEABLE_STATUSES.has(cp.status) && (!existingRow || String(existingRow.status) === "running")) {
-    const ps = safeParseObject<{ stages?: unknown[]; graphSnapshot?: any; reason?: string }>(nextSnap) ?? {};
-    const autoKey = computeSettlementKey({ flowId: cp.flowId, status: cp.status, stages: ps.stages, graphSnapshot: ps.graphSnapshot, reason: ps.reason }) ?? `${cp.flowId}:${cp.status}:${ps.stages?.length ?? 0}`;
-    enqueueSettlementOutboxTx(db, { flowId: cp.flowId, status: cp.status, settlementKey: autoKey, settleWaiters: true, runToken, ts: cp.updatedAt });
+    enqueueSettlementOutboxTx(db, { flowId: cp.flowId, status: cp.status, settlementKey: key, settleWaiters: true, runToken, ts: cp.updatedAt });
   } else if (cp.status !== "running") {
     db.query("DELETE FROM flow_settlement_waiters WHERE flow_id = ?").run(cp.flowId);
   }

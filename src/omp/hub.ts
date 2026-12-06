@@ -31,7 +31,7 @@ export interface HubOptions {
 }
 
 export interface PendingWakeup {
-  flowId: string; settlementKey: string; recipientSessionId: string; status: string;
+  flowId: string; settlementKey: string; recipientSessionId: string; status: string; historicalReport?: string;
   targetWs: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; report: string;
 }
 

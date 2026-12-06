@@ -454,11 +454,11 @@ export class EnhanceStore {
   listOpenActionableCheckpoints(): PersistedFlowCheckpoint[] { const db = this.readConn(); return db ? listOpenActionableCheckpointsQuery(db) : []; }
   recordFlowSettlementOutbox(
     flowId: string, settlementKey: string, report: string, originSessionId?: string | null, waitingGuard?: WaitingGuardPatch,
-    opts?: { nonBlocking?: boolean; expectedStateVersion?: number },
+    opts?: { nonBlocking?: boolean; expectedStateVersion?: number; historicalReport?: string },
   ): void {
     this.runImmediateWrite(opts?.nonBlocking, undefined, db => enqueueSettlementOutboxTx(db, {
       flowId, status: "completed", settlementKey, reportText: report, ts: nowIso(), expectedStateVersion: opts?.expectedStateVersion,
-      recipientSessionIds: originSessionId ? [originSessionId] : undefined, waitingGuard,
+      recipientSessionIds: originSessionId ? [originSessionId] : undefined, waitingGuard, historicalReport: opts?.historicalReport,
     }));
   }
   settlementWait(flowId: string, sid: string, runToken: string | null) {

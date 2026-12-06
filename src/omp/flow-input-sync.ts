@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { recordDiagnostic } from "../core/diagnostics.ts";
-import { computeSettlementKey } from "../core/store.ts";
+import { currentSettlement, historicalSettlementReport, OUTBOX_SETTLEABLE_STATUSES } from "../core/store-outbox.ts";
 import type { PendingInputClassification } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { snapshotFromCheckpoint } from "../flow/state.ts";
@@ -382,12 +382,13 @@ export async function waitForFlowSettlement(
         if (waiting.finish() || !observed) return;
         try { await ws.store.acknowledgeSyncSettlement(flowId, observed.settlementKey, opts.sessionId); } catch { /* Reopen can replay it. */ }
       };
-      if (observed && (!snap || computeSettlementKey(snap) !== observed.settlementKey || cp?.settledEventKey !== observed.settlementKey)) {
+      if (observed && !currentSettlement(cp, observed)) {
         await acknowledge();
-        return { cwd: ws.cwd, flowId, deliveryState: "settlement_report", settlementKey: observed.settlementKey, settlementReport: observed.report };
+        return { cwd: ws.cwd, flowId, deliveryState: "settlement_report", settlementKey: observed.settlementKey,
+          settlementReport: historicalSettlementReport(flowId, observed) };
       }
       const differentRun = cp?.status === "running" ? cp.leaseToken !== opts.runToken
-        : Boolean(snap && cp?.settledEventKey && computeSettlementKey(snap) === cp.settledEventKey);
+        : Boolean(cp?.settledEventKey && OUTBOX_SETTLEABLE_STATUSES.has(cp.status));
       if (opts.runToken && !observed && differentRun) {
         waiting.finish();
         return { cwd: ws.cwd, flowId, waitSuperseded: true, reason: "The observed run ended without a settlement report before another run took over." };

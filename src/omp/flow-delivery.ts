@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { snapshotSinglePathSync, verifyArtifactDigest, normalizeRelPath } from "../core/fs.ts";
-import { computeSettlementKey, projectDeadCheckpointAsInterrupted, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
+import { checkpointSettlementKey, currentSettlement, historicalSettlementReport } from "../core/store-outbox.ts";
+import { projectDeadCheckpointAsInterrupted, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
 import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { getDecisionTrailPath } from "../flow/decision-trail.ts";
@@ -294,7 +295,6 @@ export function buildAtomicSettlementSeed(input: {
   const status = input.error ? "failed" : (input.result?.status ?? input.snap.status);
   const isPendingHold = status === "interrupted" && Boolean((input.result?.reason ?? input.snap.reason)?.startsWith(PENDING_INPUT_HOLD_PREFIX));
   if (status === "cancelled" || status === "running" || status === "idle" || isPendingHold) return undefined;
-  const settlementKey = computeSettlementKey(input.snap) ?? `${input.flowId}:${status}:${input.snap.stages.length}`;
   // Host session managers can switch branches while a background role runs.
   // Never add the newly active session as a recipient or sample its transcript.
   const liveSid = input.originWs.getSessionId(input.ctx), originSid = input.recipientSessionId ?? liveSid;
@@ -309,9 +309,13 @@ export function buildAtomicSettlementSeed(input: {
   }) : undefined;
   const reportText = formatFlowEventReport(input, input.snap, waitingQuestionKey);
   const postWaiting = status === "waiting_input" ? collectWaitingNodes(input.snap) : [];
+  const historicalReport = status === "waiting_input" ? [
+    `[Flow history · waiting_input] flowId=${input.flowId} · Earlier questions from a superseded settlement:`,
+    ...postWaiting.flatMap(node => node.questions.map(question => `- [${node.nodeId}] ${question}`)),
+  ].join("\n") : undefined;
   const preserveExisting = Boolean(status === "waiting_input" && input.preExistingWaitingIds?.length && postWaiting.length > 0 && postWaiting.every((w) => input.preExistingWaitingIds!.includes(w.nodeId)));
   return {
-    settlementKey, reportText, recipientSessionIds: originSid ? [originSid] : undefined,
+    reportText, historicalReport, recipientSessionIds: originSid ? [originSid] : undefined,
     ...(status === "waiting_input" ? {
       waitingQuestionKey,
       ...(preserveExisting ? { preserveExistingWaitingGuard: true } : {}),
@@ -328,7 +332,8 @@ export async function settleManagedFlowOutcome(input: {
   const { ws, originWs, ctx, flowId, roleChain, onBackgroundFlowSettled, result, error } = input;
   const mandate = (!ws.store.isClosed() ? ws.store.getMandate(input.mandate.id) : null) ?? input.mandate;
   const makeSeed = (snap: FlowRoomSnapshot) => buildAtomicSettlementSeed({ ...input, targetWs: ws, mandate, snap });
-  const { saved, seed, snap } = await ws.room.settleBackground(result ? { result } : { error }, ctx, makeSeed);
+  const { saved, seed: draft, snap } = await ws.room.settleBackground(result ? { result } : { error }, ctx, makeSeed);
+  const seed = draft && { ...draft, settlementKey: saved.settledEventKey ?? checkpointSettlementKey(flowId, saved.stateVersion!) };
   // Once the committed result wins the wait, further input cannot take its place.
   const detached = input.finishWait?.();
   if (!seed || snap.status === "cancelled" || (snap.status === "interrupted" && snap.reason?.startsWith("Paused by user"))) return;
@@ -394,7 +399,7 @@ export function writeClaim(claimerId: string, op: ClaimWrite): void {
 
 export function deliverClaimedOutboxRecords(input: {
   claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }>; fgWs: ManagedWorkspace; ctx: any; curSid: string; claimerId: string;
-  emit: (content: string, originWs: ManagedWorkspace, ctx: any, eventIds?: string[], waitingCursors?: WaitingCursors, reports?: string[]) => boolean;
+  emit: (content: string, originWs: ManagedWorkspace, ctx: any, eventIds?: string[], waitingCursors?: WaitingCursors, reports?: string[], wakeCoordinator?: boolean) => boolean;
   onDelivered: (rec: OutboxRecord, cursor: WaitingCursor | null) => void;
   write?: (op: ClaimWrite) => void;
 }): number {
@@ -404,12 +409,14 @@ export function deliverClaimedOutboxRecords(input: {
   const waitingCursors: WaitingCursors = Object.create(null);
   const items = input.claimedGroups.flatMap(({ ws, records }) => records.map(rec => {
     const id = `${rec.flowId}::${rec.settlementKey}`, receipt = receipts.get(id);
-    const check = rec.flowStatus === "waiting_input" || rec.flowStatus === "cancelled";
+    // Pre-migration rows lack a frozen event status. Consult the live checkpoint before replaying their actions.
+    const check = rec.eventStatus === "waiting_input" || !rec.eventStatus || rec.flowStatus === "cancelled";
     const cp = check && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(rec.flowId) : null;
     // Keep the durable history but retire an unanswered prompt that another
     // window already cancelled. It must not wake a coordinator to ask again.
     const retired = cp?.status === "cancelled" && cp.cancelledFromStatus === "waiting_input" && cp.settledEventKey === rec.settlementKey;
-    const waiting = rec.flowStatus === "waiting_input" && (!cp?.settledEventKey || cp.settledEventKey === rec.settlementKey);
+    const historical = check && !currentSettlement(cp, rec);
+    const waiting = !historical && cp?.status === "waiting_input";
     const origin = !cp?.originSessionId || input.curSid === normalizeRecipientSessionId(cp.originSessionId);
     const stored = origin && cp?.waitingUserMsgCount != null
       ? { count: cp.waitingUserMsgCount, lastUserTurnKey: cp.waitingLastUserTurnKey ?? "" } : null;
@@ -419,13 +426,15 @@ export function deliverClaimedOutboxRecords(input: {
     if (!receipt && cursor) waitingCursors[rec.flowId] = { count: cursor.count, lastUserTurnKey: cursor.lastUserTurnKey };
     const waitingGuard = origin && cursor && (!stored || cursor.count < stored.count)
       ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey } : undefined;
-    return { ws, rec, id, receipt, retired, cursor, waitingGuard };
+    return { ws, rec, id, receipt, retired, historical, cursor, waitingGuard };
   }));
   const toEmit = items.filter(it => !it.receipt && !it.retired);
   if (toEmit.length) {
-    const reports = toEmit.map(it => annotateOutboxReportWithLiveDrift(it.ws, it.rec));
+    const reports = toEmit.map(it => it.historical ? historicalSettlementReport(it.rec.flowId, it.rec)
+      : annotateOutboxReportWithLiveDrift(it.ws, it.rec));
     const report = reports.join("\n\n---\n\n");
-    if (!input.emit(report, input.fgWs, input.ctx, toEmit.map(it => it.id), waitingCursors, reports)) {
+    const wakeCoordinator = toEmit.some(it => !it.historical);
+    if (!input.emit(report, input.fgWs, input.ctx, toEmit.map(it => it.id), waitingCursors, reports, wakeCoordinator)) {
       for (const group of input.claimedGroups) write({ kind: "release", ...group });
       return 0;
     }

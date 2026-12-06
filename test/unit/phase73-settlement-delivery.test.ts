@@ -19,9 +19,9 @@ function fixture(ask = false) {
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const hubs = new Set<ReturnType<typeof createWorkspaceHub>>();
   function open(sid: string) {
-    const events: string[] = [];
-    const pi = { cwd, getAllTools: () => [], sendMessage(msg: { customType: string; content: string }) {
-      if (msg.customType === "omp-enhance-flow-event") events.push(msg.content);
+    const events: string[] = [], wakeups: boolean[] = [];
+    const pi = { cwd, getAllTools: () => [], sendMessage(msg: { customType: string; content: string }, options: { triggerTurn: boolean }) {
+      if (msg.customType === "omp-enhance-flow-event") { events.push(msg.content); wakeups.push(options.triggerTurn); }
     } };
     const hub = createWorkspaceHub(pi, {
       pluginLockPath, builtinRolesDir: path.resolve(import.meta.dir, "../../roles"), globalRolesDir: path.join(cwd, "none"),
@@ -49,7 +49,7 @@ function fixture(ask = false) {
       return JSON.parse(result.content[0]!.text);
     };
     return {
-      ws, events, replay: () => hub.replayUndeliveredSettlements(ctx, ws),
+      ws, events, wakeups, replay: () => hub.replayUndeliveredSettlements(ctx, ws),
       start: (wait = false) => call("enhance_flow_start", { roles: ["reviewer"], goal: "Review both dates", wait }),
       resume: (flowId: string, questionKey: string) => call("enhance_flow_control", { action: "resume", flowId, wait: true,
         message: "Use both dates", proxyBasis: "user_mandate", evidenceRef: "Review both dates", questionKey,
@@ -209,7 +209,7 @@ describe("settlement belongs to the session waiting for this run", () => {
       const result = await pending;
       expect(result).toMatchObject({ deliveryState: "settlement_report", settlementKey: q1, settlementReport: expect.stringContaining("Which dates?") });
       expect(result.questionKey).toBeUndefined();
-      expect(peer.listUndeliveredSettlements("peer").map(r => r.settlementKey)).toEqual(["q2"]);
+      expect(peer.listUndeliveredSettlements("peer").map(r => r.settlementKey)).toEqual([peer.getFlowCheckpoint(flowId)!.settledEventKey!]);
       expect(oldLease).toBeTruthy();
       const late = peer.settlementWait(flowId, "late", oldLease!);
       await late.subscribe();
@@ -217,6 +217,36 @@ describe("settlement belongs to the session waiting for this run", () => {
       expect(peer.listUndeliveredSettlements("late").map(r => r.settlementKey)).toEqual([q1!]);
     } finally { off(); peer.close(); await f.close(); }
   });
+
+  for (const offline of [false, true]) {
+    test(`a superseded Q1 carries history without Q1 actions (offline: ${offline})`, async () => {
+      const f = fixture(true), owner = f.open("owner");
+      let peer = f.open("peer");
+      const settled = Promise.withResolvers<void>();
+      const off = owner.ws.room.subscribe(() => { if (owner.ws.room.getSnapshot().status === "waiting_input") settled.resolve(); });
+      try {
+        const { flowId } = await owner.start();
+        await f.entered.promise;
+        const waiting = peer.steer(flowId);
+        if (offline) { peer.interrupt(); expect((await waiting).detachedOnUserInput).toBe(true); await peer.close(); }
+        f.release.resolve();
+        await settled.promise;
+        const q1 = owner.ws.store.getFlowCheckpoint(flowId)!.waitingQuestionKey!;
+        const q2 = await owner.resume(flowId, q1);
+        expect(q2.questionKey).not.toBe(q1);
+        expect(q2.finalEnvelope.questionsForUser).toEqual(["Which time zone?"]);
+        if (offline) { peer = f.open("peer"); expect(peer.replay()).toBe(1); }
+        if (offline) expect(peer.wakeups).toEqual([false]);
+        const report = offline ? peer.events[0] : (await waiting).settlementReport;
+        expect(report).toContain("[Flow history");
+        expect(report).toContain("Which dates?");
+        expect(report).not.toContain(q1);
+        expect(report).not.toContain("enhance_flow_control");
+        expect(report).not.toContain("Ask each distinct question");
+        expect(peer.replay()).toBe(0);
+      } finally { off(); await f.close(); }
+    });
+  }
 
   test("busy subscription yields to host input and confirms detachment only after durable registration", async () => {
     const f = fixture(), a = f.open("owner"), b = f.open("peer");
@@ -332,9 +362,13 @@ describe("settlement belongs to the session waiting for this run", () => {
       const cp = store.saveFlowCheckpoint({ flowId, mandateId: mandate.id, goal: mandate.goal,
         roleChain: ["reviewer"], status: "running", snapshotJson: "{}", currentIndex: 0, repairRound: 0, maxRepairRounds: 0,
         lastHandoffId: null, updatedAt: new Date().toISOString() })!;
-      store.saveFlowCheckpoint({ ...cp, status: "completed" });
+      const settled = store.saveFlowCheckpoint({ ...cp, status: "completed" })!;
       store.close();
       const db = new Database(file);
+      // Reconstruct the legacy on-disk identity as well as its missing columns.
+      db.query("UPDATE flow_runs SET settled_event_key = ? WHERE flow_id = ?").run("review:completed:0", flowId);
+      db.query("UPDATE flow_settlement_outbox SET settlement_key = ? WHERE settlement_key = ?").run("review:completed:0", settled.settledEventKey!);
+      db.exec("ALTER TABLE flow_settlement_outbox DROP COLUMN event_status; ALTER TABLE flow_settlement_outbox DROP COLUMN historical_report");
       db.exec("DROP TRIGGER clear_previous_flow_waiters; DROP TABLE flow_settlement_waiters; ALTER TABLE flow_settlement_outbox DROP COLUMN run_token; PRAGMA user_version=36");
       db.close();
       store = new EnhanceStore(file);

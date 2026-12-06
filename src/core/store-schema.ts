@@ -12,7 +12,7 @@ import type {
   HandoffEnvelope, JobStatus, Mandate, MandateStageDraft, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 37;
+export const CURRENT_SCHEMA_VERSION = 38;
 export const DEFAULT_LEASE_TTL_MS = 20_000;
 export const DEFAULT_LEASE_HEARTBEAT_MS = 5_000;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
@@ -21,7 +21,7 @@ const DIRECTED_STEER_RE = /^(?:\[@([a-zA-Z0-9][a-zA-Z0-9_-]*)\]|@([a-zA-Z0-9][a-
 
 export interface MandateScope { sessionId?: string | null; flowId?: string | null }
 export interface SettlementOutboxSeed {
-  settlementKey: string; reportText?: string; recipientSessionIds?: readonly string[];
+  settlementKey?: string; reportText?: string; historicalReport?: string; recipientSessionIds?: readonly string[];
   waitingQuestionKey?: string | null; waitingUserMsgCount?: number | null; waitingLastUserTurnKey?: string | null;
   preserveExistingWaitingGuard?: boolean;
 }
@@ -164,7 +164,8 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
   ["mandates", "session_id", "TEXT"], ["mandates", "flow_id", "TEXT"], ["mandates", "user_prompt", "TEXT"],
   ["mandates", "expected_coverage", "TEXT"], ["mandates", "evidence_contracts", "TEXT"], ["mandates", "check_assertions", "TEXT"], ["mandates", "stage_draft", "TEXT"],
   ["epistemic_items", "mandate_rev", "INTEGER"],
-  ["flow_settlement_outbox", "run_token", "TEXT"],
+  ["flow_settlement_outbox", "run_token", "TEXT"], ["flow_settlement_outbox", "event_status", "TEXT"],
+  ["flow_settlement_outbox", "historical_report", "TEXT"],
   ["artifacts", "digest_kind", "TEXT"],
   ["handoffs", "node_id", "TEXT"], ["handoffs", "deleted_files", "TEXT"], ["handoffs", "questions_for_user", "TEXT"],
   ["handoffs", "escalation_target", "TEXT"],

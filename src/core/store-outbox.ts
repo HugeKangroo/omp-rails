@@ -34,10 +34,16 @@ export function computeSettlementKey(snap: {
   return `${snap.flowId}:${snap.status}:${snap.stages?.length ?? 0}${extra ? `:${extra}` : ""}`;
 }
 
+export const checkpointSettlementKey = (flowId: string, version: number) => `${flowId}:settlement:${version}`;
+
 const OUTBOX_CLAIM_STALE_MS = 30_000;
 
-export interface OutboxRecord {
-  flowId: string; settlementKey: string; recipientSessionId: string; report: string;
+export interface SettlementReport {
+  settlementKey: string; report: string; eventStatus?: string | null; historicalReport?: string | null;
+}
+
+export interface OutboxRecord extends SettlementReport {
+  flowId: string; recipientSessionId: string;
   status: "pending" | "claimed" | "delivered"; createdAt: string; flowStatus?: string;
 }
 export interface WaitingGuardPatch {
@@ -108,7 +114,17 @@ export async function retrySettlementWrite<T>(write: () => T): Promise<T> {
   }
 }
 
-interface WaitedEvent { settlementKey: string; report: string; }
+export function currentSettlement(
+  cp: { status: string; settledEventKey?: string | null } | null, event: SettlementReport,
+): boolean {
+  return Boolean(cp && cp.status !== "running" && cp.settledEventKey === event.settlementKey
+    && (event.eventStatus ? cp.status === event.eventStatus : OUTBOX_SETTLEABLE_STATUSES.has(cp.status)));
+}
+
+export function historicalSettlementReport(flowId: string, event: SettlementReport): string {
+  return event.historicalReport ?? (event.eventStatus && event.eventStatus !== "waiting_input" ? event.report
+    : `[Flow history] flowId=${flowId} · A previous settlement was superseded.`);
+}
 
 export function openSettlementWait(
   flowId: string, sessionId: string, runToken: string | null, read: () => Database | null, write: (f: (db: Database) => void) => void,
@@ -121,29 +137,28 @@ export function openSettlementWait(
   let knownKey: string | null = null;
   const event = (db: Database | null) => {
     if (!db) return null;
-    const query = `SELECT settlement_key AS settlementKey, report_text AS report FROM flow_settlement_outbox
+    const query = `SELECT settlement_key AS settlementKey, report_text AS report, event_status AS eventStatus, historical_report AS historicalReport FROM flow_settlement_outbox
       WHERE flow_id = ? AND `;
-    if (knownKey) return db.query(query + "settlement_key = ? LIMIT 1").get(flowId, knownKey) as WaitedEvent | null;
+    if (knownKey) return db.query(query + "settlement_key = ? LIMIT 1").get(flowId, knownKey) as SettlementReport | null;
     const predicate = runToken ? "run_token = ?" : "run_token IS NULL AND rowid > ?";
-    return db.query(query + predicate + " ORDER BY rowid LIMIT 1").get(flowId, runToken ?? boundary) as WaitedEvent | null;
+    return db.query(query + predicate + " ORDER BY rowid LIMIT 1").get(flowId, runToken ?? boundary) as SettlementReport | null;
   };
   const subscribe = (db: Database) => {
-    const row = db.query("SELECT status, lease_token, settled_event_key, snapshot_json FROM flow_runs WHERE flow_id = ?")
-      .get(flowId) as { status: string; lease_token: string | null; settled_event_key: string | null; snapshot_json: string } | null;
+    const row = db.query("SELECT status, lease_token, settled_event_key FROM flow_runs WHERE flow_id = ?")
+      .get(flowId) as { status: string; lease_token: string | null; settled_event_key: string | null } | null;
     if (!row) throw new Error(`Unknown flowId "${flowId}".`);
     if (row.status === "running" && row.lease_token === runToken) {
       db.query("INSERT OR REPLACE INTO flow_settlement_waiters (flow_id, recipient_session_id, run_token) VALUES (?, ?, ?)").run(flowId, sid, runToken);
       return;
     }
     if (!runToken && row.status !== "running" && !event(db)) {
-      const snap = safeParseObject<Parameters<typeof computeSettlementKey>[0]>(row.snapshot_json);
-      if (computeSettlementKey({ ...snap, flowId, status: row.status }) === row.settled_event_key) knownKey = row.settled_event_key;
+      if (OUTBOX_SETTLEABLE_STATUSES.has(row.status)) knownKey = row.settled_event_key;
     }
     const result = event(db);
     if (!result) return;
     knownKey = result.settlementKey;
-    db.query(`INSERT OR IGNORE INTO flow_settlement_outbox (flow_id, settlement_key, recipient_session_id, report_text, status, created_at, run_token)
-      SELECT flow_id, settlement_key, ?, report_text, 'pending', created_at, run_token
+    db.query(`INSERT OR IGNORE INTO flow_settlement_outbox (flow_id, settlement_key, recipient_session_id, report_text, status, created_at, run_token, event_status, historical_report)
+      SELECT flow_id, settlement_key, ?, report_text, 'pending', created_at, run_token, event_status, historical_report
       FROM flow_settlement_outbox WHERE flow_id = ? AND settlement_key = ? LIMIT 1`).run(sid, flowId, knownKey);
   };
   return {
@@ -153,27 +168,36 @@ export function openSettlementWait(
 }
 
 export function enqueueSettlementOutboxTx(db: Database, input: {
-  flowId: string; status: string; settlementKey: string; reportText?: string | null;
+  flowId: string; status: string; settlementKey: string; reportText?: string | null; historicalReport?: string;
   recipientSessionIds?: readonly string[]; waitingGuard?: WaitingGuardPatch; settleWaiters?: boolean; runToken?: string | null; expectedStateVersion?: number; ts: string;
 }): void {
   if (!hasTable(db, "flow_runs") || !hasTable(db, "flow_settlement_outbox")) return;
-  const row = db.query(`SELECT mandate_id, goal, role_chain, snapshot_json, origin_session_id, reviser_session_ids, state_version
+  const row = db.query(`SELECT status, mandate_id, goal, role_chain, snapshot_json, origin_session_id, reviser_session_ids, state_version, settled_event_key
     FROM flow_runs WHERE flow_id = ?`).get(input.flowId) as Record<string, unknown> | null;
   if (!row || (input.expectedStateVersion !== undefined && row.state_version !== input.expectedStateVersion)) return;
+  const previous = db.query(`SELECT report_text, event_status, historical_report, run_token FROM flow_settlement_outbox
+    WHERE flow_id = ? AND settlement_key = ? ORDER BY rowid LIMIT 1`).get(input.flowId, input.settlementKey) as {
+    report_text: string; event_status: string | null; historical_report: string | null; run_token: string | null;
+  } | null;
+  // A delayed enqueue can add a recipient to the current occurrence, but cannot reinstate a superseded checkpoint.
+  if (previous && row.settled_event_key !== input.settlementKey) return;
   const recipients = collectRecipients(row.origin_session_id != null ? String(row.origin_session_id) : null, row.reviser_session_ids != null ? String(row.reviser_session_ids) : null, input.recipientSessionIds);
   if (input.settleWaiters) {
     const waiters = db.query("DELETE FROM flow_settlement_waiters WHERE flow_id = ? AND run_token IS ? RETURNING recipient_session_id")
       .all(input.flowId, input.runToken ?? null) as { recipient_session_id: string }[];
     for (const { recipient_session_id: sid } of waiters) if (!recipients.includes(sid)) recipients.push(sid);
   }
-  const report = input.reportText?.trim() || synthesizeFallbackReport(db, input.flowId, input.status, row);
+  const report = previous?.report_text ?? (input.reportText?.trim() || synthesizeFallbackReport(db, input.flowId, input.status, row));
+  const eventStatus = previous ? previous.event_status : String(row.status);
+  const historical = previous ? previous.historical_report : input.historicalReport ?? null;
+  const token = previous ? previous.run_token : input.runToken ?? null;
   const primaryOrigin = row.origin_session_id != null ? String(row.origin_session_id) : (recipients[0] ?? "__default__");
   db.query("UPDATE flow_runs SET settled_event_key = ?, settled_report_text = ?, origin_session_id = COALESCE(origin_session_id, ?) WHERE flow_id = ?").run(input.settlementKey, report, primaryOrigin, input.flowId);
   if (input.waitingGuard) applyWaitingGuardTx(db, input.flowId, input.waitingGuard);
-  const stmt = db.query(`INSERT INTO flow_settlement_outbox (flow_id, settlement_key, recipient_session_id, report_text, status, created_at, run_token)
-    VALUES (?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT(flow_id, settlement_key, recipient_session_id)
-    DO UPDATE SET report_text = excluded.report_text WHERE flow_settlement_outbox.status = 'pending'`);
-  for (const sid of recipients) stmt.run(input.flowId, input.settlementKey, sid, report, input.ts, input.runToken ?? null);
+  const stmt = db.query(`INSERT OR IGNORE INTO flow_settlement_outbox
+    (flow_id, settlement_key, recipient_session_id, report_text, status, created_at, run_token, event_status, historical_report)
+    VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)`);
+  for (const sid of recipients) stmt.run(input.flowId, input.settlementKey, sid, report, input.ts, token, eventStatus, historical);
 }
 
 export function applyWaitingGuardTx(db: Database, flowId: string, guard: WaitingGuardPatch): void {
@@ -198,7 +222,7 @@ export function claimUndeliveredOutboxTx(db: Database, input: {
 }): OutboxRecord[] {
   if (!hasTable(db, "flow_settlement_outbox")) return [];
   const normSid = input.sessionId ? normalizeSessionId(input.sessionId) : null, staleMs = input.staleMs ?? OUTBOX_CLAIM_STALE_MS, nowMs = Date.parse(input.ts) || Date.now();
-  const rows = db.query("SELECT o.flow_id, o.settlement_key, o.recipient_session_id, o.report_text, o.status, o.claimed_by, o.claimed_pid, o.claimed_start_token, o.claimed_at, o.created_at, f.status AS flow_status FROM flow_settlement_outbox o LEFT JOIN flow_runs f ON f.flow_id = o.flow_id WHERE o.status IN ('pending', 'claimed') AND (? IS NULL OR o.recipient_session_id = ? OR o.recipient_session_id = '__default__') ORDER BY o.created_at ASC, o.rowid ASC").all(normSid, normSid) as Array<Record<string, unknown>>;
+  const rows = db.query("SELECT o.event_status, o.historical_report, o.flow_id, o.settlement_key, o.recipient_session_id, o.report_text, o.status, o.claimed_by, o.claimed_pid, o.claimed_start_token, o.claimed_at, o.created_at, f.status AS flow_status FROM flow_settlement_outbox o LEFT JOIN flow_runs f ON f.flow_id = o.flow_id WHERE o.status IN ('pending', 'claimed') AND (? IS NULL OR o.recipient_session_id = ? OR o.recipient_session_id = '__default__') ORDER BY o.created_at ASC, o.rowid ASC").all(normSid, normSid) as Array<Record<string, unknown>>;
   const claimed: OutboxRecord[] = [];
   const claimStmt = db.query("UPDATE flow_settlement_outbox SET status = 'claimed', claimed_by = ?, claimed_pid = ?, claimed_start_token = ?, claimed_at = ? WHERE flow_id = ? AND settlement_key = ? AND recipient_session_id = ?");
   for (const r of rows) {
@@ -209,7 +233,10 @@ export function claimUndeliveredOutboxTx(db: Database, input: {
     }
     const flowId = String(r.flow_id), settlementKey = String(r.settlement_key), recipientSessionId = String(r.recipient_session_id);
     claimStmt.run(input.claimerId, input.pid, input.startToken ?? null, input.ts, flowId, settlementKey, recipientSessionId);
-    claimed.push({ flowId, settlementKey, recipientSessionId, report: String(r.report_text), status: "claimed", createdAt: String(r.created_at), ...(r.flow_status != null ? { flowStatus: String(r.flow_status) } : {}) });
+    claimed.push({ flowId, settlementKey, recipientSessionId, report: String(r.report_text), status: "claimed", createdAt: String(r.created_at),
+      eventStatus: r.event_status == null ? null : String(r.event_status), historicalReport: r.historical_report == null ? null : String(r.historical_report),
+      ...(r.flow_status != null ? { flowStatus: String(r.flow_status) } : {}),
+    });
   }
   return claimed;
 }

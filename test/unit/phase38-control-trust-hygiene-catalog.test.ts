@@ -291,7 +291,7 @@ describe("Phase 38: Control Trust, Cross-Flow Lineage, Check Assertions, Stage H
       writeText(path.join(cwd, "handoff.md"), "# Externally mutated on disk after settlement!\n");
       const emitted: string[] = [];
       deliverClaimedOutboxRecords({
-        claimedGroups: [{ ws, records: [{ flowId: f3.flowId, settlementKey: "k-drift", recipientSessionId: "sess-A", flowStatus: "completed", report: `[Flow Event · completed] flowId=${f3.flowId}\nSummary: verified`, status: "claimed", createdAt: new Date().toISOString() }] }],
+        claimedGroups: [{ ws, records: [{ flowId: f3.flowId, settlementKey: ws.store.getFlowCheckpoint(f3.flowId)!.settledEventKey!, recipientSessionId: "sess-A", flowStatus: "completed", report: `[Flow Event · completed] flowId=${f3.flowId}\nSummary: verified`, status: "claimed", createdAt: new Date().toISOString() }] }],
         fgWs: ws, ctx, curSid: "sess-A", claimerId: "c1",
         emit: (content) => { emitted.push(content); return true; },
         onDelivered: () => {},
