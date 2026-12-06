@@ -1,6 +1,7 @@
 import { hostToolCallId, modelSettingsReader, toolExecutionEvents } from "./host-adapter.ts";
 import { collectStageCalls, trackStageToolEvent, watchBoundaryChanges } from "./session-evidence.ts";
 import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
+import { appendObservationNotice } from "../core/tool-observation.ts";
 import { resolveDelegatedRole } from "../core/scope.ts";
 import { stageUsage } from "./session-usage.ts";
 import { canRoleDelegateTo, canRoleUseCompanionTool, isRoleReadOnly, resolveRoleActiveTools, TurnTracker } from "../core/policy.ts";
@@ -11,7 +12,7 @@ import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, RoleSpec, Su
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
 import { executeRoleStep, type RoleSessionRunner, type RoleStepContext, type RoleTurnOutcome } from "../flow/orchestrator.ts";
 import { cancelJobAsync } from "../jobs/runner.ts";
-import { parseSupervisorDecision, renderSupervisorPrompt, runWithSessionSupervisor, type SessionSupervisorControl, type SupervisorInspector } from "../jobs/supervisor.ts";
+import { latestObservationSignals, parseSupervisorDecision, renderSupervisorPrompt, runWithSessionSupervisor, type SessionSupervisorControl, type SupervisorInspector } from "../jobs/supervisor.ts";
 import { formatExternalLookupHint, formatRuntimeVisionHint } from "../roles/conditioning.ts";
 import {
   type ActiveTurnBindings, buildConsultationRecord, captureConsultationSourceArtifacts, countActiveAsyncJobs,
@@ -20,6 +21,7 @@ import {
   isRetryableHostError, isSupervisorSteerSubscribeEvent, lastAssistantErroredOrAborted, recordWarmConditioningBaseline,
   sanitizeHostError, startStallWatchdog, syncWarmConditioningDelta, turnFailedOrAborted, type WarmSessionHandle,
 } from "./session-pool.ts";
+import { projectStageContext } from "./task-anchor.ts";
 import { resolveAgentInheritanceProfile, withChildSessionReentryGuard } from "./agent-inheritance.ts";
 import { buildSpawnSubagentsTool, cleanupStageTempDir, createStageTempDir, executeDelegatedWorkPackage, extractAllowedExternalReadPaths, inspectChildRuntimeTools, maybeEscalateSessionToBrain, resolveForwardedHostTools } from "./session-delegation.ts";
 import { asVerifiedFacts, buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
@@ -113,6 +115,7 @@ export function createOmpRoleSessionRunner(
       const stageTempDir = createStageTempDir(stepCtx.flowId, stageId), allowedExternalPaths = extractAllowedExternalReadPaths(stepCtx);
       const bindings: ActiveTurnBindings = {
         stepCtx, childTracker, baselineSnap, baselineConfigSnap, stageId, turnStartMessageIndex: 0,
+        compactedAnchorActive: warmHandle?.turnRef.current.compactedAnchorActive,
         stageStartedJobIds: new Set<string>(), submittedEnvelope: null, boundaryViolations: [],
         touchActivity: () => watchdogRef?.touch(),
         activeConsultation: null, consultations: [], visionCapable: warmHandle ? warmHandle.visionCapable : null, stageTempDir, allowedExternalPaths,
@@ -204,7 +207,7 @@ export function createOmpRoleSessionRunner(
               const bridge = createConsultationBridge(cur, consultRole.id, cur.stepCtx.signal);
               try {
                 const delegated = await executeRoleStep({
-                  cwd: cur.stepCtx.cwd, store: cur.stepCtx.store, role: consultRole, mandate: cur.stepCtx.mandate,
+                  cwd: cur.stepCtx.cwd, projectCwd: cur.stepCtx.projectCwd, store: cur.stepCtx.store, role: consultRole, mandate: cur.stepCtx.mandate,
                   upstreamHandoff: envelope, userSteers: cur.stepCtx.userSteers, toTarget: cur.stepCtx.role.id,
                   flowId: cur.stepCtx.flowId, observer: bridge.observer, supervisor: cur.stepCtx.supervisor, signal: bridge.signal,
                   onStageUsage: cur.stepCtx.onStageUsage, isConsultation: true, availableRoles: roles ? [...roles.values()] : undefined, enabledPacks: settings?.enabledPacks,
@@ -241,6 +244,8 @@ export function createOmpRoleSessionRunner(
       };
 
       const childGuardExt = (childPi: any): void => {
+        childPi.on("session_compact", () => { turnRef.current.compactedAnchorActive = true; });
+        childPi.on("context", (ev: { messages?: Parameters<typeof projectStageContext>[1] }) => projectStageContext(turnRef.current, ev.messages));
         childPi.on("tool_call", (ev: any) => {
           const cur = turnRef.current; cur.touchActivity();
           const toolName = ev.toolName ?? ev.name ?? "";
@@ -248,6 +253,7 @@ export function createOmpRoleSessionRunner(
           const decision = cur.childTracker.checkToolCallAllowed(cur.stepCtx.cwd, cur.stepCtx.role, { toolName, input: ev.input ?? ev.args, ...(toolMeta ? { toolMeta } : {}) }, roles, "stage", { stageTempDir: cur.stageTempDir, allowedExternalPaths: cur.allowedExternalPaths });
           return decision.block ? decision : undefined;
         });
+        childPi.on("tool_result", appendObservationNotice);
         for (const type of toolExecutionEvents) {
           childPi.on(type, (ev: unknown) => { trackStageToolEvent(turnRef.current, type, ev); });
         }
@@ -512,6 +518,7 @@ export function createOmpRoleSessionRunner(
               calls: calls.length, streamEvents: sessionStreamEvents, toolRevision: tracker.getToolRevision(), activeTool: tracker.getActiveTool(),
               // Preserve the existing two handoff validation retries before escalating.
               lastCompletedError: failure?.name === "enhance_handoff" && retryHandoff ? undefined : failure,
+              observationSignals: latestObservationSignals(calls),
               activeConsultation: formatActiveConsultationPulse(turnRef.current.activeConsultation),
               summary: calls.slice(-3).map(c => {
                 if (c.executionOutcome === "not_executed") return c.toolName + ":not_executed";

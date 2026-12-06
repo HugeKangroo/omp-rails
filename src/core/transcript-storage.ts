@@ -1,7 +1,8 @@
+import { open, type FileHandle } from "node:fs/promises";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  lstatSync, mkdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
+  type BigIntStats, constants, lstatSync, mkdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { CURRENT_SCHEMA_VERSION, MAX_ARCHIVED_FLOW_RUNS } from "./store-schema.ts";
@@ -28,18 +29,12 @@ function directory(dir: string, create = false) {
 function fileIdentity(file: string): string | undefined {
   const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!stat) return;
-  if (!stat.isFile() || stat.nlink !== 1n) throw new Error("Expected a private regular file");
-  return [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.size].join("/");
+  return privateFileIdentity(stat);
 }
 
-export function transcriptDirectory(cwd: string, flowId: string): string {
-  const enhance = path.join(realpathSync(cwd), ".omp-enhance");
-  directory(enhance);
-  const root = path.join(enhance, "transcripts");
-  directory(root);
-  const flow = path.join(root, segment(flowId));
-  directory(flow);
-  return flow;
+function privateFileIdentity(stat: BigIntStats): string {
+  if (!stat.isFile() || stat.nlink !== 1n) throw new Error("Expected a private regular file");
+  return [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.size].join("/");
 }
 
 export function validateTranscriptRead(cwd: string, file: string): string {
@@ -58,7 +53,8 @@ export function validateTranscriptRead(cwd: string, file: string): string {
 
 type Entry = { flow: string; stage: string; directory_id: string; file_id: string; created_dir: number };
 
-function withRegistry<T>(cwd: string, create: boolean, run: (db: Database, root: string, owner: string) => T): T {
+function withRegistry<T>(cwd: string, mode: "write" | "prune" | "read", run: (db: Database, root: string, owner: string) => T): T {
+  const create = mode === "write";
   const project = realpathSync(cwd);
   const enhance = path.join(project, ".omp-enhance");
   directory(enhance, create);
@@ -70,19 +66,64 @@ function withRegistry<T>(cwd: string, create: boolean, run: (db: Database, root:
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !fileIdentity(ignore)) throw error; }
   }
   const databasePath = path.join(enhance, "state.sqlite");
-  for (const suffix of ["", "-journal", "-wal", "-shm"]) fileIdentity(databasePath + suffix);
-  const db = new Database(databasePath, { readwrite: true, create });
+  const existing = fileIdentity(databasePath);
+  if (mode === "read" && !existing) throw Object.assign(new Error("Missing transcript registry"), { code: "ENOENT" });
+  for (const suffix of ["-journal", "-wal", "-shm"]) fileIdentity(databasePath + suffix);
+  const db = new Database(databasePath, mode === "read" ? { readonly: true } : { readwrite: true, create });
   try {
     db.exec("PRAGMA busy_timeout = 500");
-    return db.transaction(() => {
+    const transaction = db.transaction(() => {
       const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
       if (version.user_version > CURRENT_SCHEMA_VERSION) throw new Error("Unsupported transcript registry version");
-      db.exec(`CREATE TABLE IF NOT EXISTS transcript_files (
+      if (mode !== "read") db.exec(`CREATE TABLE IF NOT EXISTS transcript_files (
         owner TEXT NOT NULL, flow TEXT NOT NULL, stage TEXT NOT NULL, directory_id TEXT NOT NULL,
         file_id TEXT NOT NULL, created_dir INTEGER NOT NULL, PRIMARY KEY(owner, flow, stage))`);
       return run(db, root, owner);
-    }).immediate();
+    });
+    return mode === "read" ? transaction.deferred() : transaction.immediate();
   } finally { db.close(); }
+}
+
+function registeredPath(cwd: string, row: Entry): string {
+  const file = validateTranscriptRead(cwd, resolveStageTranscriptRelPath(row.flow, row.stage));
+  if (directory(path.dirname(file)) !== row.directory_id || fileIdentity(file) !== row.file_id) {
+    throw new Error("Transcript registration no longer matches its file");
+  }
+  return file;
+}
+
+export function listFlowTranscriptFiles(cwd: string, flow: string): { stageId: string; path: string }[] {
+  try {
+    return withRegistry(cwd, "read", (db, _root, owner) => {
+      if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcript_files'").get()) return [];
+      const rows = db.query<Entry, [string, string]>("SELECT * FROM transcript_files WHERE owner=? AND flow=? ORDER BY stage").all(owner, flow);
+      return rows.flatMap(row => {
+        try {
+          registeredPath(cwd, row);
+          return [{ stageId: row.stage, path: resolveStageTranscriptRelPath(flow, row.stage) }];
+        } catch { return []; } // Stale or replaced stages are unavailable.
+      });
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+export async function readRegisteredTranscript<T>(cwd: string, flow: string, stage: string, read: (file: FileHandle) => Promise<T>): Promise<T> {
+  const row = withRegistry(cwd, "read", (db, _root, owner) =>
+    db.query<Entry, [string, string, string]>("SELECT * FROM transcript_files WHERE owner=? AND flow=? AND stage=?").get(owner, flow, stage));
+  if (!row) throw new Error("Stage transcript is not registered for this Flow");
+  const file = await open(registeredPath(cwd, row), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const check = async () => {
+      if (privateFileIdentity(await file.stat({ bigint: true })) !== row.file_id) throw new Error("Transcript changed during read");
+    };
+    await check();
+    const result = await read(file);
+    await check();
+    return result;
+  } finally { await file.close(); }
 }
 
 function prune(db: Database, root: string, owner: string, keepFlowId: string, limit: number): number {
@@ -112,12 +153,12 @@ function prune(db: Database, root: string, owner: string, keepFlowId: string, li
 }
 
 export function pruneArchivedTranscriptDirs(cwd: string, keep: string, limit = MAX_ARCHIVED_FLOW_RUNS): number {
-  try { return withRegistry(cwd, false, (db, root, owner) => prune(db, root, owner, keep, limit)); }
+  try { return withRegistry(cwd, "prune", (db, root, owner) => prune(db, root, owner, keep, limit)); }
   catch { return 0; }
 }
 
 export function writeStageTranscript(cwd: string, flow: string, stage: string, content: string, limit = MAX_ARCHIVED_FLOW_RUNS) {
-  return withRegistry(cwd, true, (db, root, owner) => {
+  return withRegistry(cwd, "write", (db, root, owner) => {
     const dir = path.join(root, segment(flow));
     const prior = db.query<Entry, [string, string]>("SELECT * FROM transcript_files WHERE owner=? AND flow=? LIMIT 1").get(owner, flow);
     const created = !lstatSync(dir, { throwIfNoEntry: false });

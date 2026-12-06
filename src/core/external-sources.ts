@@ -14,6 +14,8 @@ const THIN_PAGE_READ_CHARS = 1000, THIN_HTTP_FETCH_CHARS = 200;
 const CALL_ID_PREFIX_RE = /^(?:observed\s+)?(?:call_id|toolcallid|tool_call_id|callid|id)\s*[:=]\s*/i;
 const SPECIFIC_CLAUSE_RE = /(?:\b(?:Example|Table|Figure|Appendix)\s+[A-Z0-9]+(?:\.\d+)*\b|§\s*\d+(?:\.\d+)*|\bSection\s+\d+(?:\.\d+)*|(?:示例|表|图|附录)\s*[A-Z0-9]+(?:\.\d+)*)/gi;
 const SHELL_FOR_LOOP_RE = /\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+);/g;
+const BRACKETED_TRUNCATION = /\[(?:\d+ more lines? not shown|(?:content|output) truncated)(?:\s*[:,;–-][^\]\n]*)?\][ \t]*$/im;
+const TRUNCATION_LINE = /^[ \t]*(?:(?:warning|note):[ \t]*)?(?:content|output) truncated\b(?=[ \t]*(?:$|[.:;(–-]|(?:to|at|after|by)\b))/im;
 const deliveredTextCache = new Map<string, string>();
 
 function rememberDeliveredText(callId: string, text: string): void {
@@ -29,13 +31,15 @@ export function extractTruncationMeta(rawText: string, details?: Record<string, 
   const shObj = (details?.shownRange ?? details?.lineRange) as Record<string, unknown> | undefined;
   const argOff = typeof argsRec?.offset === "number" ? argsRec.offset : (typeof argsRec?.startLine === "number" ? argsRec.startLine : undefined);
   const argLim = typeof argsRec?.limit === "number" ? argsRec.limit : undefined;
-  let start = typeof shObj?.start === "number" ? shObj.start : (typeof details?.startLine === "number" ? details.startLine : (typeof trObj?.startLine === "number" ? trObj.startLine : argOff));
-  let end = typeof shObj?.end === "number" ? shObj.end : (typeof details?.endLine === "number" ? details.endLine : (typeof trObj?.endLine === "number" ? trObj.endLine : (argOff !== undefined && argLim !== undefined ? argOff + argLim - 1 : undefined)));
+  const number = (value: unknown) => typeof value === "number" ? value : undefined;
+  let start = number(shObj?.start) ?? number(details?.shownLineStart) ?? number(details?.startLine) ?? number(trObj?.startLine) ?? argOff;
+  let end = number(shObj?.end) ?? number(details?.shownLineEnd) ?? number(details?.endLine) ?? number(trObj?.endLine)
+    ?? (argOff !== undefined && argLim !== undefined ? argOff + argLim - 1 : undefined);
   let total = typeof details?.totalLines === "number" ? details.totalLines : (typeof trObj?.totalLines === "number" ? trObj.totalLines : undefined);
   let truncated = details?.truncated === true || trObj?.truncated === true;
   const m = /(?:Showing|Lines?)\s+(?:lines?\s+)?(\d+)\s*[-–]\s*(\d+)\s+of\s+(\d+)/i.exec(rawText);
   if (m) { start ??= Number(m[1]); end ??= Number(m[2]); total ??= Number(m[3]); if (total !== undefined && (start ?? 1) === 1 && (end ?? total) < total) truncated = true; }
-  if (!truncated && /(?:\[\d+\s+more\s+lines?\s+not\s+shown|\bcontent\s+truncated\b|\boutput\s+truncated\b)/i.test(rawText)) truncated = true;
+  if (!truncated && (BRACKETED_TRUNCATION.test(rawText) || TRUNCATION_LINE.test(rawText))) truncated = true;
   if (end === undefined && typeof trObj?.outputLines === "number" && (start ?? 1) >= 1) { start ??= 1; end = start + trObj.outputLines - 1; }
   if (total !== undefined && end !== undefined && (start ?? 1) === 1 && end < total && details?.truncated !== false) truncated = true;
   return { ...(truncated ? { truncated: true } : {}), ...(start !== undefined ? { shownLineStart: start } : {}), ...(end !== undefined ? { shownLineEnd: end } : {}), ...(total !== undefined ? { totalLines: total } : {}) };
@@ -106,6 +110,17 @@ export function formatExternalSource(s: ExternalSourceRecord): string {
   return `${s.url}${s.canonicalUrl ? ` -> ${s.canonicalUrl}` : ""} [${hints.join(", ")}] (call=${s.toolCallId})`;
 }
 
+export function directReadUrls(rec: Record<string, unknown>): Set<string> {
+  const directUrls = new Set<string>();
+  for (const k of READ_URL_KEYS) if (typeof rec[k] === "string") { const n = normalizeExternalUrl(rec[k]!); if (n) directUrls.add(n.full); }
+  for (const k of ["urls", "paths"] as const) if (Array.isArray(rec[k])) for (const it of rec[k] as unknown[]) if (typeof it === "string") { const n = normalizeExternalUrl(it); if (n) directUrls.add(n.full); }
+  return directUrls;
+}
+
+export function isThinPageRead(bodyChars: number): boolean {
+  return bodyChars < THIN_PAGE_READ_CHARS;
+}
+
 export function extractExternalSourcesFromTool(input: {
   toolName: string; args: unknown; rawText: string; details?: Record<string, unknown>; toolCallId: string; accessedAt: string;
 }): ExternalSourceRecord[] {
@@ -137,9 +152,7 @@ export function extractExternalSourcesFromTool(input: {
       };
     });
   }
-  const directUrls = new Set<string>();
-  for (const k of READ_URL_KEYS) if (typeof rec[k] === "string") { const n = normalizeExternalUrl(rec[k]!); if (n) directUrls.add(n.full); }
-  for (const k of ["urls", "paths"] as const) if (Array.isArray(rec[k])) for (const it of rec[k] as unknown[]) if (typeof it === "string") { const n = normalizeExternalUrl(it); if (n) directUrls.add(n.full); }
+  const directUrls = directReadUrls(rec);
   if (directUrls.size === 0) return [];
   const bodyChars = rawText.length, trunc = extractTruncationMeta(rawText, details, rec);
   if (rawText) rememberDeliveredText(toolCallId, rawText);
@@ -148,7 +161,7 @@ export function extractExternalSourcesFromTool(input: {
     return {
       url, ...(canonicalUrl ? { canonicalUrl } : {}), accessedAt, toolCallId, toolName, kind: "page_read" as const,
       ...sectionLocator(url, directUrls.size === 1 ? rawText : "", details),
-      bodyChars, ...(bodyChars < THIN_PAGE_READ_CHARS ? { thinContent: true } : {}),
+      bodyChars, ...(isThinPageRead(bodyChars) ? { thinContent: true } : {}),
       ...(trunc.truncated ? { truncated: true } : {}), ...(trunc.shownLineStart !== undefined ? { shownLineStart: trunc.shownLineStart } : {}),
       ...(trunc.shownLineEnd !== undefined ? { shownLineEnd: trunc.shownLineEnd } : {}), ...(trunc.totalLines !== undefined ? { totalLines: trunc.totalLines } : {}),
     };

@@ -1,5 +1,6 @@
 import { isCommandObservation, jobResult } from "./command-observation.ts";
 import { commandJson, numericMetrics } from "./json-metrics.ts";
+import { cleanToolResultText, observeToolExecutionResult } from "./tool-observation.ts";
 import { ToolActivity } from "./tool-activity.ts";
 import { WorkspaceSnapshotCursor } from "./snapshot-cursor.ts";
 import { existsSync, readdirSync, statSync } from "node:fs";
@@ -23,7 +24,7 @@ export const DEFAULT_READONLY_TOOLS = ["read", "grep", "glob", "find", "lsp", "w
 const GLOB_META = /[*?[\]{}]/, READONLY_SUBAGENT_SET = new Set<string>(READONLY_SUBAGENTS);
 const STRICT_READONLY_BLOCKED_TOOLS = new Set<string>(["write", "edit", "apply_patch", "ast_edit", "eval", "python", "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context"]);
 const COORDINATOR_BLOCKED_DIRECT_TOOLS = new Set<string>([...MUTATING_HOST_TOOLS]);
-const FG_COORD_HINT = "(/coord off 退回标准 OMP，或 /coord 切回总秘书)", ANSI_STRIP_RE = /\x1b\[[0-9;:?]*[A-Za-z]/g;
+const FG_COORD_HINT = "(/coord off 退回标准 OMP，或 /coord 切回总秘书)";
 const BG_LAUNCH_OUTPUT_RE = /^\s*(?:Started background job|Background job started|Launched background|bg_[a-zA-Z0-9_-]+\s+started)\b/i;
 
 export const isFlowCompanionTool = (toolName: string): boolean => (FLOW_TOOL_NAMES as readonly string[]).includes(toolName);
@@ -66,6 +67,9 @@ export function canRoleUseCompanionTool(
   role: RoleSpec | null | undefined, toolName: string, action?: string, targetRoles?: readonly RoleSpec[],
 ): { allowed: boolean; reason?: string } {
   if (role?.permissions.denyTools?.includes(toolName)) return { allowed: false, reason: `Role "${role.id}" explicitly denies "${toolName}".` };
+  if (toolName === "enhance_mandate" && action === "read_transcript" && role?.permissions.transcriptScope === "none") {
+    return { allowed: false, reason: "Stage archives are withheld during independent blind review" };
+  }
   if (!role || toolName === "enhance_mandate") return { allowed: true };
   const norm = action?.trim().toLowerCase();
   if (canRoleDispatch(role)) {
@@ -341,40 +345,20 @@ export function isValidExecutionEvidence(
   return !isCompanionTool(toolName) && Boolean(toolName && toolName !== "unknown");
 }
 
-function extractToolResultText(rawResult: unknown, rawOutput?: unknown): string | undefined {
-  if (typeof rawOutput === "string") return rawOutput;
-  if (typeof rawResult === "string") return rawResult;
-  if (!rawResult || typeof rawResult !== "object") return;
-  const r = rawResult as Record<string, unknown>;
-  if (Array.isArray(r.content)) {
-    const texts = r.content.flatMap(p => typeof p?.text === "string" ? [p.text as string] : []);
-    if (texts.length) return texts.join("\n");
-  }
-  let empty: string | undefined;
-  for (const k of ["output", "stdout", "stderr", "text"] as const) {
-    const value = r[k];
-    if (typeof value !== "string") continue;
-    if (value) return value;
-    empty = value;
-  }
-  return empty;
-}
-
 function extractToolOutcomeMeta(
   toolName: string, args: unknown,
   event: { toolCallId?: string; isError?: boolean; result?: unknown; output?: unknown; details?: unknown; exitCode?: number | null },
-  accessedAt: string,
+  accessedAt: string, observation: ReturnType<typeof observeToolExecutionResult>,
 ): Pick<ObservedToolCall,
   "command" | "jobId" | "exitCode" | "metrics" | "outputSnippet" | "isBackgroundLaunch" | "externalSources" |
-  "subagentRole" | "subagentSummary" | "executionOutcome" | "testedTreeFingerprint" | "shownLineStart" | "shownLineEnd" | "totalLines"
+  "subagentRole" | "subagentSummary" | "executionOutcome" | "testedTreeFingerprint" | "shownLineStart" | "shownLineEnd" | "totalLines" | "observationSignals"
 > {
   const rec = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
   const isExec = toolName === "bash" || toolName === "enhance_job";
   const rawCmd = isExec ? ([rec.command, rec.cmd].find((v): v is string => typeof v === "string" && Boolean(v.trim()))?.trim()) : undefined;
-  const rawText = (extractToolResultText(event.result, event.output) ?? "").replace(ANSI_STRIP_RE, "").trim();
+  const rawText = cleanToolResultText(observation.text ?? "");
   const outputSnippet = rawText ? (rawText.length > 240 ? `${rawText.slice(0, 239)}…` : rawText) : undefined;
-  const resObj = event.result && typeof event.result === "object" && !Array.isArray(event.result) ? (event.result as Record<string, unknown>) : null;
-  const details = (event.details && typeof event.details === "object" ? event.details : resObj?.details) as Record<string, unknown> | undefined;
+  const { details } = observation;
   const isSyntheticNotExecuted = Boolean(details?.__synthetic === true || details?.executed === false);
   const action = typeof rec.action === "string" ? rec.action.trim().toLowerCase() : "";
   const isBackgroundLaunch = !isSyntheticNotExecuted && ((toolName === "enhance_job" && (action === "start" || (!action && Boolean(rawCmd)))) ||
@@ -395,11 +379,14 @@ function extractToolOutcomeMeta(
       ? "error"
       : "ok";
   const okOutcome = executionOutcome === "ok";
-  const externalSources = okOutcome ? extractExternalSourcesFromTool({ toolName, args, rawText, details, toolCallId: event.toolCallId ?? "call", accessedAt }) : [];
+  const externalSources = okOutcome ? extractExternalSourcesFromTool({
+    toolName, args, rawText, details, toolCallId: event.toolCallId ?? "call", accessedAt,
+  }) : [];
   const metrics = isExec && okOutcome && !isBackgroundLaunch ? numericMetrics(commandJson(rawText)) : {};
   const subMeta = okOutcome ? extractSubagentReceiptMeta(toolName, args, rawText, details) : {};
   return {
     executionOutcome,
+    ...(observation.signals.length ? { observationSignals: observation.signals.map(signal => signal.code) } : {}),
     ...(toolName === "read" ? extractTruncationMeta(rawText, details, rec) : {}),
     ...(terminalJob && job.jobId && typeof exitCode === "number" && job.exitCode === exitCode ? { jobId: job.jobId } : {}),
     ...(terminalJob && job.jobId && job.testedTreeFingerprint ? { testedTreeFingerprint: job.testedTreeFingerprint } : {}),
@@ -483,7 +470,8 @@ export class TurnTracker {
     const effArgs = event.args ?? event.input ?? active?.input;
     const preShas = active?.preShas;
     const endedMs = historical?.endedMs ?? this.activity.now();
-    const accessedAt = new Date(endedMs).toISOString(), meta = extractToolOutcomeMeta(event.toolName, effArgs, { ...event, toolCallId }, accessedAt);
+    const observation = observeToolExecutionResult(event, effArgs), accessedAt = new Date(endedMs).toISOString();
+    const meta = extractToolOutcomeMeta(event.toolName, effArgs, { ...event, toolCallId }, accessedAt, observation);
     const touchedPaths = extractObservedTouchedPaths(cwd, event.toolName, effArgs);
     const okExec = meta.executionOutcome === "ok";
     const captureTree = event.toolName === "bash" && isCommandObservation({ toolName: event.toolName, ...meta });
@@ -502,7 +490,7 @@ export class TurnTracker {
     const curSnap = captureTree ? current : undefined;
     const writtenDigests: Record<string, string | null> = {};
     const readDigests = okExec ? captureReadToolDigests(
-      cwd, event.toolName, touchedPaths, extractToolResultText(event.result, event.output), preShas, this.baseline, meta,
+      cwd, event.toolName, touchedPaths, observation.text, preShas, this.baseline, meta,
     ) : {};
     if (okExec && edit) {
       for (const rel of touchedPaths) writtenDigests[rel] = snapshotSinglePathSync(path.resolve(cwd, rel))?.sha256 ?? null;

@@ -171,7 +171,7 @@ export function selectBlindCriticRole(roles: ReadonlyMap<string, RoleSpec>, auth
   return {
     ...picked,
     independentVerification: true,
-    permissions: { ...picked.permissions, writable: [], protected: ["**"] },
+    permissions: { ...picked.permissions, writable: [], protected: ["**"], transcriptScope: "none" },
     exit: { ...picked.exit, requireCommandVerification: false, requireTestExecution: false },
   };
 }

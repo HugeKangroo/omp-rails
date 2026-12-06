@@ -1,7 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import type { EnhanceStore } from "../core/store.ts";
-import type { BackgroundJob, JobStatus, RoleSpec, SupervisorActiveConsultation, SupervisorActiveTool, SupervisorDecision, SupervisorPriorDecision, SupervisorPulse } from "../core/types.ts";
+import type { BackgroundJob, JobStatus, ObservedToolCall, RoleSpec, SupervisorActiveConsultation, SupervisorActiveTool, SupervisorDecision, SupervisorPriorDecision, SupervisorPulse } from "../core/types.ts";
 import { cancelJobAsync, readJobLogTail, reconcileSingleJob } from "./runner.ts";
 
 export interface SupervisorInspector {
@@ -13,11 +13,19 @@ export interface WatchBackgroundJobResult {
   status: Exclude<JobStatus, "running"> | "aborted_by_supervisor";
   job: BackgroundJob; checks: number; decisions: SupervisorDecision[]; logTail: string;
 }
+export function latestObservationSignals(calls: readonly ObservedToolCall[]): string[] | undefined {
+  let latest: ObservedToolCall | undefined;
+  for (const call of calls) {
+    if (call.observationSignals?.length && (!latest || call.timestamp >= latest.timestamp)) latest = call;
+  }
+  return latest?.observationSignals;
+}
+
 export interface RunWithSessionSupervisorInput<T> {
   supervisorRole: RoleSpec; inspector: SupervisorInspector; goal: string; run: (control: SessionSupervisorControl) => Promise<T>;
   getPulse: () => {
     calls: number; summary: string; activeTool?: SupervisorActiveTool | null; activeConsultation?: SupervisorActiveConsultation | null;
-    lastCompletedError?: SupervisorPulse["lastCompletedError"]; toolRevision?: number;
+    observationSignals?: string[]; lastCompletedError?: SupervisorPulse["lastCompletedError"]; toolRevision?: number;
     streamEvents?: number; roleId?: string; readOnly?: boolean; allowedTools?: string[]; activeAsyncJobs?: number;
   };
   onSteer?: (message: string) => void | Promise<void>; onAbort?: () => void | Promise<void>;
@@ -330,6 +338,7 @@ export async function runWithSessionSupervisor<T>(
       ...(snapshot.allowedTools !== undefined ? { allowedTools: [...snapshot.allowedTools] } : {}),
       ...(activeAsyncJobs !== undefined ? { activeAsyncJobs } : {}),
       ...(activeConsultation ? { activeConsultation } : {}),
+      ...(snapshot.observationSignals?.length ? { observationSignals: [...snapshot.observationSignals] } : {}),
       activeTool, ...(snapshot.lastCompletedError ? { lastCompletedError: { ...snapshot.lastCompletedError } } : {}),
       priorDecisions: priorDecisions.slice(-5),
     };

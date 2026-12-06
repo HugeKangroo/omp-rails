@@ -1,3 +1,4 @@
+import { readFlowTranscript } from "../core/transcript-query.ts";
 import { buildSharedCheckSchemas } from "./flow-schema.ts";
 import { resolveDelegatedRole } from "../core/scope.ts";
 import { authorizeBudgetTool, checkpointBudgetPause, mandateCheckpoint } from "./budget-authority.ts";
@@ -180,17 +181,28 @@ export function buildStageCompanionTools(
   const kit = schemaKit(pi), getCtx = (): RoleStepContext => opts?.getStepCtx?.() ?? stepCtx;
   const tools: any[] = [{
     name: "enhance_mandate", label: "Stage Mandate, Epistemic & Flow Board", loadMode: "essential",
-    description: "Read the active Mandate, save an additive stage acceptance/constraints draft (or consultation-local checklist), update epistemic-board items, or post/read Flow Board findings.",
+    description: "Read the Mandate, save a stage draft or local checklist, update epistemic items, use the Flow Board, or query an archived stage.",
     parameters: kit.obj({
-      action: kit.en(["set", "get", "add_item", "update_item", "post_board", "read_board"]), goal: kit.str(),
+      action: kit.en(["set", "get", "add_item", "update_item", "post_board", "read_board", "read_transcript"]), goal: kit.str(),
       constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()), reason: kit.str(),
       status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES]), kind: kit.en(EPISTEMIC_KINDS),
       statement: kit.str(), evidenceRef: kit.str(), verificationPlan: kit.str(), itemId: kit.str(),
       text: kit.str(), target: kit.str(), afterSeq: kit.num(), limit: kit.num(),
+      stageId: kit.str(), query: kit.str(), offset: kit.num(),
     }, ["action"]),
     async execute(_id: string, params: Record<string, unknown>) {
       try {
         const ctx = getCtx(), action = asString(params.action);
+        if (action === "read_transcript") {
+          const access = canRoleUseCompanionTool(ctx.role, "enhance_mandate", action);
+          if (!access.allowed) throw new Error(access.reason);
+          if (!ctx.flowId || (params.flowId !== undefined && params.flowId !== ctx.flowId)) throw new Error("Transcript lookup requires the current Flow");
+          const transcript = await readFlowTranscript(ctx.projectCwd ?? ctx.cwd, {
+            flowId: ctx.flowId, stageId: asString(params.stageId) ?? "list", query: asString(params.query),
+            offset: typeof params.offset === "number" ? params.offset : undefined, limit: typeof params.limit === "number" ? params.limit : undefined,
+          });
+          return { content: [{ type: "text", text: JSON.stringify({ transcript }) }] };
+        }
         if (action === "post_board") {
           const text = asString(params.text) ?? asString(params.statement);
           if (!text) throw new Error("enhance_mandate post_board requires non-empty text.");

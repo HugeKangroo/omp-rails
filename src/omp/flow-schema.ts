@@ -197,7 +197,10 @@ export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
 }
 
 export function buildFlowStatusParameters(kit: SchemaKitLike): unknown {
-  return kit.obj({ flowId: kit.str(), cwd: kit.str(), list: kit.bool() }, []);
+  return kit.obj({
+    flowId: kit.str(), cwd: kit.str(), list: kit.bool(), transcriptStageId: kit.str(),
+    transcriptQuery: kit.str(), transcriptOffset: kit.num(), transcriptLimit: kit.num(),
+  }, []);
 }
 
 export function buildFlowSteerParameters(kit: SchemaKitLike): unknown {

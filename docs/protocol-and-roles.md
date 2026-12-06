@@ -143,6 +143,12 @@ OMP 原生 Advisor 的会话意见、上述巡检决定、[独立盲评](../src/
 
 **答复与恢复。** 总控通过 `enhance_flow_start` 派单、`enhance_flow_status` 查询、`enhance_flow_steer` 补充或修订、`enhance_flow_control` 管理暂停、恢复和取消等操作。针对等待问题，应核对 Flow、目标版本、待答对象和新输入来源。主控可以在完成通知唤醒后处理明确交给它的问题。用户拍板的事项需要真实用户依据。原生审核、历史通知或仅有思考的续轮不能自行授予该权限。核对工具返回及检查点后再向用户声称已经执行。
 
+**按需回查阶段轨迹。** L1 交接包保留结论和证据引用。需要核对上游细节时，前台调用 `enhance_flow_status(flowId=…, transcriptStageId="list")`，从清单选取 `stageId`。把该 ID 传给 `transcriptStageId`，可用 `transcriptQuery`、`transcriptOffset`、`transcriptLimit` 筛选和翻页。专员调用 `enhance_mandate(action="read_transcript")` 列出本 Flow 的阶段，指定 `stageId`、`query`、`offset`、`limit` 读取片段。worktree 阶段使用 Flow 所属主项目的登记记录。独立盲审阶段及其派生专员关闭此归档入口，以保持独立评估。两种入口均返回 `transcript`。[归档查询](../src/core/transcript-query.ts)
+
+清单列出阶段、角色、节点、结论和记录数。查询先对每条 JSONL 记录脱敏，再做大小写不敏感匹配。`entryIndex` 是从 0 起的归档条目序号，`offset` 是匹配结果中的偏移。每页默认 30 条、最多 80 条，面向模型的紧凑 JSON 默认限 8,000 个 UTF-16 代码单元，含元数据、引号和转义，查询器硬上限为 16,000。单条正文过长时，关键词查询优先返回命中处的片段。`hasMore` 表示仍有匹配条目，`truncated` 表示字符预算限制了本页内容。查询只接受登记的阶段标识，文件身份不符时拒绝读取。[登记与读取校验](../src/core/transcript-storage.ts)
+
+**工具结果的完整性。** 专员工具报告输出截断、明确的后续页或过短的外部页面时，宿主保留原始输出，并为下一次模型请求追加一行提醒。`ObservedToolCall.observationSignals` 记录对应的 `truncated_output`、`partial_pagination` 或 `thin_external_fetch`，Supervisor 脉搏带上最近一次有信号的调用所记录的代码。专员据此选择补读范围、获取下一页或缩小结论。显式工具错误沿用原有处理流程。[工具观测](../src/core/tool-observation.ts)
+
 **交接与最终交付。** 拒绝后的去向由图策略、可写返修节点和剩余轮次决定。纯只读审计即使正常结束也可以给出否定结论。普通阶段的 `ready` 只覆盖该阶段已执行的检查。中途咨询、盲评、最终验收及 Git 写回各有独立结果。宣告完成前，核对实际目标目录或预览提交、增删改路径、适用的审核版本和待验项。
 
 **指纹限制。** [快照](../src/core/fs.ts)默认对不超过 512 MiB 的常规文件分块计算 SHA-256。更大的文件可能把 `stat:<大小>:<修改时间>` 存入兼容字段 `sha256`，同时标记 `digestKind: stat_fingerprint`。这种元数据只能辅助识别变化。若需要内容一致性而缺少可比摘要，保留待验并说明原因。交付与证据核验按 `digestKind` 区分比较，避免混用元数据指纹与内容摘要；在 Git 仓库中，全量与增量快照均结合 [Git 文件清单](../src/core/git-files.ts) 核对已跟踪文件，避免忽略规则掩盖已跟踪源码改动。参见[测试证据核验](../src/flow/evidence.ts)和[交付检查](../src/flow/executor-gate.ts)。

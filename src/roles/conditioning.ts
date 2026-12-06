@@ -1,5 +1,5 @@
 import { formatExternalSource } from "../core/external-sources.ts";
-import { canRoleDelegateTo, canRoleDispatch, isCompanionTool, isHostToolPermitted, isInternalRole, isRoleReadOnly, roleAllowsMcp } from "../core/policy.ts";
+import { canRoleDelegateTo, canRoleDispatch, canRoleUseCompanionTool, isCompanionTool, isHostToolPermitted, isInternalRole, isRoleReadOnly, roleAllowsMcp } from "../core/policy.ts";
 import { isVisionSpecialistRole } from "../core/settings.ts";
 import type { EpistemicItem, FlowUserSteer, HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
 
@@ -283,6 +283,9 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       ...(ho.questionsForUser?.length ? bullets(`${prefix}questionsForUser:`, ho.questionsForUser) : []),
       `${prefix}feedbackForUpstream: ${ho.feedbackForUpstream ? sanitizeConditioningText(ho.feedbackForUpstream) : "(none)"}`,
     ];
+    if (canUse("enhance_mandate") && allUpstreams.some(ho => ho.transcriptPath) && canRoleUseCompanionTool(role, "enhance_mandate", "read_transcript").allowed) {
+      lines.push('Upstream stage archives are queryable on demand via enhance_mandate(action="read_transcript", stageId=...)');
+    }
     if (allUpstreams.length === 1) lines.push(...renderSingleUpstream(allUpstreams[0]!));
     else allUpstreams.forEach((ho, idx) => lines.push(`### Branch ${idx + 1}: ${sanitizeConditioningText(ho.nodeId ?? ho.fromRole)}`, ...renderSingleUpstream(ho)));
   } else lines.push("(none)");

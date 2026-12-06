@@ -1,10 +1,9 @@
 import { redactStructuredValue } from "./log-redaction.ts";
 export { redactTranscriptSecrets } from "./log-redaction.ts";
-import { readdirSync, readFileSync } from "node:fs";
-import path from "node:path";
+import { readFileSync } from "node:fs";
 import { recordDiagnostic } from "./diagnostics.ts";
 import type { ReadOnlyIsolationMode } from "./sandbox.ts";
-import { transcriptDirectory, validateTranscriptRead, writeStageTranscript } from "./transcript-storage.ts";
+import { listFlowTranscriptFiles as listRegisteredFiles, validateTranscriptRead, writeStageTranscript } from "./transcript-storage.ts";
 export { pruneArchivedTranscriptDirs, resolveStageTranscriptRelPath } from "./transcript-storage.ts";
 import type { ObservedToolCall, UsageSummary } from "./types.ts";
 
@@ -49,7 +48,7 @@ function summarizeMessageItem(msg: any): Record<string, unknown> {
       }
       return p;
     });
-    return { role, parts };
+    return { role, ...(typeof msg.toolName === "string" ? { toolName: msg.toolName } : {}), parts };
   }
   if (role === "toolResult") {
     const rawOut = typeof msg.output === "string"
@@ -128,12 +127,7 @@ export function persistStageTranscript(input: StageTranscriptInput): string | nu
 
 export function listFlowTranscriptFiles(projectCwd: string, flowId: string): string[] {
   try {
-    const dir = transcriptDirectory(projectCwd, flowId);
-    return readdirSync(dir, { withFileTypes: true })
-      .filter(entry => entry.isFile() && entry.name.endsWith(".jsonl"))
-      .map(entry => path.posix.join(".omp-enhance", "transcripts", path.basename(dir), entry.name))
-      .filter(file => { try { return Boolean(validateTranscriptRead(projectCwd, file)); } catch { return false; } })
-      .sort();
+    return listRegisteredFiles(projectCwd, flowId).map(file => file.path);
   } catch {
     return [];
   }

@@ -46,6 +46,8 @@ export interface HostToolMeta {
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
 }
 export interface RolePermissions {
+  /** Host-only scope inherited by blind reviewers and their delegates. */
+  transcriptScope?: "none";
   capabilities?: RoleCapability[]; tools?: string[]; denyTools?: string[];
   writable?: string[]; protected?: string[]; dispatch?: boolean; mcp?: boolean;
 }
@@ -155,6 +157,7 @@ export const isGateEnvelope = (env: Pick<HandoffEnvelope, "id" | "isGateHandoff"
 // supports drift detection only, never proof that the reader saw that version.
 export type ReadDigest = string | { snapshot: string; coverage?: import("./read-coverage.ts").ReadRange };
 export interface ObservedToolCall {
+  observationSignals?: string[];
   metrics?: Record<string, number>;
   toolCallId: string; toolName: string; isError: boolean; touchedPaths: string[]; timestamp: string;
   executionOutcome?: "ok" | "error" | "not_executed" | "unknown";
@@ -204,6 +207,7 @@ export interface SupervisorPulse {
   roleId?: string; readOnly?: boolean; allowedTools?: string[]; activeAsyncJobs?: number;
   activeTool?: SupervisorActiveTool | null; activeConsultation?: SupervisorActiveConsultation | null;
   lastCompletedError?: SupervisorCompletedError;
+  observationSignals?: string[];
   priorDecisions?: SupervisorPriorDecision[];
 }
 

@@ -26,6 +26,7 @@ export interface ActiveTurnBindings {
   stageStartedJobIds: Set<string>; submittedEnvelope: HandoffEnvelope | null; boundaryViolations: string[];
   touchActivity: () => void; activeConsultation: ActiveConsultationState | null; consultations: ConsultationRecord[];
   visionCapable: boolean | null; modelLabel?: string; localChecklist?: { acceptance: string[]; constraints: string[] } | null;
+  compactedAnchorActive?: boolean;
   consecutiveHandoffErrors?: number; escalatedToBrain?: boolean; stageTempDir?: string; allowedExternalPaths?: string[];
 }
 export interface WarmSessionSyncState {

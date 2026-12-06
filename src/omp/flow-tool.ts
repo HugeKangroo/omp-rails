@@ -1,3 +1,4 @@
+import { readFlowTranscript } from "../core/transcript-query.ts";
 import { resumeFlow } from "./flow-resume.ts";
 import { checkFlowCapacity, FlowCapacityError } from "./flow-runtime-policy.ts";
 import { authorizeBudgetTool, checkpointBudgetPause } from "./budget-authority.ts";
@@ -94,7 +95,8 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         const originWs = hub.getWorkspace(ctx);
         originWs.refresh(ctx);
         const reqFlowId = asString(params.flowId), reqCwd = asString(params.cwd);
-        if (params.list === true) {
+        const stageId = asString(params.transcriptStageId);
+        if (params.list === true && !stageId) {
           const flows = hub.getAllFlowSummaries();
           const pendingFollowUps = flows.filter((f) => f.pendingFollowUp);
           return toolResult({ cwd: originWs.cwd, flows, ...(pendingFollowUps.length ? { pendingFollowUps } : {}), runningJobs: hub.getAllRunningJobs() });
@@ -103,8 +105,19 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
           const dec = decorateFlowDeliveryPayload(raw);
           return typeof raw.flowId === "string" && raw.flowId ? enrichAuthoritativeFlowPayload(ws, dec, { flowId: raw.flowId }) : dec;
         };
+        const targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx);
+        const rawLatest = !reqFlowId && !targetWs.room.hasActiveLeaseOwnership() && !targetWs.store.isClosed() ? targetWs.store.getLatestFlowCheckpoint() : null;
+        if (stageId) {
+          const flowId = reqFlowId ?? rawLatest?.flowId ?? targetWs.room.getSnapshot().flowId;
+          if (!flowId) throw new Error("No Flow selected for transcript lookup");
+          const transcript = await readFlowTranscript(targetWs.cwd, {
+            flowId, stageId, query: asString(params.transcriptQuery),
+            offset: typeof params.transcriptOffset === "number" ? params.transcriptOffset : undefined,
+            limit: typeof params.transcriptLimit === "number" ? params.transcriptLimit : undefined,
+          });
+          return { content: [{ type: "text", text: JSON.stringify({ transcript }) }] };
+        }
         if (reqFlowId) {
-          const targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx);
           if (targetWs.room.hasActiveLeaseOwnership() && targetWs.room.getSnapshot().flowId === reqFlowId) {
             return toolResult(enrichStatus(targetWs, { cwd: targetWs.cwd, ...targetWs.room.getSnapshot(), resumable: targetWs.room.isResumable() }));
           }
@@ -114,21 +127,14 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
           if (targetWs.room.getSnapshot().flowId === reqFlowId) return toolResult(enrichStatus(targetWs, { cwd: targetWs.cwd, ...targetWs.room.getSnapshot(), resumable: targetWs.room.isResumable() }));
           throw new Error(`Unknown flowId "${reqFlowId}".`);
         }
-        if (reqCwd) {
-          const targetWs = hub.resolveTargetWorkspace(originWs, reqCwd, ctx);
-          const rawLatest = !targetWs.room.hasActiveLeaseOwnership() && !targetWs.store.isClosed() ? targetWs.store.getLatestFlowCheckpoint() : null;
-          const latest = rawLatest ? projectDeadCheckpointAsInterrupted(rawLatest) : null;
-          const snap = latest ? snapshotFromCheckpoint(latest, targetWs.cwd) : targetWs.room.getSnapshot();
-          return toolResult(enrichStatus(targetWs, { cwd: targetWs.cwd, ...snap, resumable: latest ? isCheckpointResumable(latest) : targetWs.room.isResumable(), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) }));
-        }
-        const rawOrigin = !originWs.room.hasActiveLeaseOwnership() && !originWs.store.isClosed() ? originWs.store.getLatestFlowCheckpoint() : null;
-        const latestOrigin = rawOrigin ? projectDeadCheckpointAsInterrupted(rawOrigin) : null;
-        const baseSnap = latestOrigin ? snapshotFromCheckpoint(latestOrigin, originWs.cwd) : originWs.room.getSnapshot();
+        const latest = rawLatest ? projectDeadCheckpointAsInterrupted(rawLatest) : null;
+        const snapshot = latest ? snapshotFromCheckpoint(latest, targetWs.cwd) : targetWs.room.getSnapshot();
+        const status = { cwd: targetWs.cwd, ...snapshot, resumable: latest ? isCheckpointResumable(latest) : targetWs.room.isResumable() };
+        if (reqCwd) return toolResult(enrichStatus(targetWs, { ...status, ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) }));
         const flows = hub.getAllFlowSummaries();
         const pendingFollowUps = flows.filter((f) => f.pendingFollowUp);
         return toolResult(enrichStatus(originWs, {
-          cwd: originWs.cwd, ...baseSnap,
-          resumable: latestOrigin ? isCheckpointResumable(latestOrigin) : originWs.room.isResumable(),
+          ...status,
           flows, ...(pendingFollowUps.length ? { pendingFollowUps } : {}), runningJobs: hub.getAllRunningJobs(),
         }));
       } catch (error) {

@@ -14,6 +14,7 @@ import { registerEnhanceCommands } from "./omp/commands.ts";
 import { isAdvisorAgentCtx } from "./omp/flow-input-sync.ts";
 import { adaptOmpHost, modelSettingsReader, toolExecutionEvents, toolExpansionHint, trackHostToolEvent } from "./omp/host-adapter.ts";
 import { createWorkspaceHub } from "./omp/hub.ts";
+import { projectForegroundPrompt, readForegroundTaskAnchor, tryTaskAnchorProjection } from "./omp/task-anchor.ts";
 import { registerEnhanceTools } from "./omp/tools.ts";
 import { ForegroundWorkflowController } from "./omp/workflow-fg.ts";
 import { isHostSubagentSession, sessionKey } from "./omp/workspace.ts";
@@ -32,6 +33,10 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
   const { raw: pi, capabilities } = adaptOmpHost(rawPi);
   const hub = createWorkspaceHub(pi, options);
   const fgWorkflow = new ForegroundWorkflowController();
+  const compactedSessions = new Set<string>();
+  pi.on("session_compact", (_ev: unknown, ctx: any) => {
+    if (!isHostSubagentSession(ctx)) compactedSessions.add(sessionKey(ctx));
+  });
   if (capabilities.hasMessageRenderer) registerRoomMessageRenderer(pi, () => toolExpansionHint(pi.pi));
   if (!capabilities.hasSessionFactory && !options.runnerFactory) {
     recordDiagnostic("entry:capabilities", "Host lacks createAgentSession. Managed specialist execution is unavailable.");
@@ -50,10 +55,21 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
     }
   };
   for (const lifecycleEvent of ["session_start", "session_switch", "session_branch", "session_tree"] as const) {
-    pi.on(lifecycleEvent, onSessionLifecycle);
+    pi.on(lifecycleEvent, (ev: unknown, ctx: any) => {
+      // Rebuild from the selected branch; a fork or tree move can jump before the summary.
+      if (lifecycleEvent === "session_switch") compactedSessions.clear();
+      const branch = ctx?.sessionManager?.getBranch?.();
+      if (Array.isArray(branch)) {
+        const sid = sessionKey(ctx);
+        if (branch.some(e => e?.type === "compaction" || e?.message?.role === "compactionSummary")) compactedSessions.add(sid);
+        else compactedSessions.delete(sid);
+      }
+      return onSessionLifecycle(ev, ctx);
+    });
   }
 
   pi.on("session_shutdown", async () => {
+    compactedSessions.clear();
     await hub.shutdownAll();
   });
 
@@ -104,7 +120,10 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
         if (fallbackInputId) hub.inputSync.setCurrentUserTurn(sid, fallbackInputId);
       }
       const role = ws.getActiveRole(ctx);
-      if (!role) return undefined;
+      const anchor = !isSub && compactedSessions.has(sid)
+        ? tryTaskAnchorProjection(ws.cwd, () => readForegroundTaskAnchor(hub.hydrateTrackedWorkspaces(ws, ctx), ws, sid, Boolean(role))) : null;
+      const existing = Array.isArray(event?.systemPrompt) ? event.systemPrompt : event?.systemPrompt ? [event.systemPrompt] : [];
+      if (!role) return anchor ? { systemPrompt: projectForegroundPrompt(existing, anchor) } : undefined;
 
       const tracker = ws.trackers.get(sid);
       const isPureDispatch = canRoleDispatch(role);
@@ -147,8 +166,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       if (fgPhase && ws.settings.showStatusBar) {
         try { ctx?.ui?.setStatus?.("omp-enhance", `enhance:${role.id} [${fgPhase.badge}]`); } catch {}
       }
-      const existing = Array.isArray(event?.systemPrompt) ? event.systemPrompt : event?.systemPrompt ? [event.systemPrompt] : [];
-      return { systemPrompt: [...existing, block] };
+      return { systemPrompt: anchor ? projectForegroundPrompt(existing, anchor, block) : [...existing, block] };
     } catch (err) {
       recordDiagnostic("entry:before_agent_start", "Conditioning hook failed", { cwd: ctx?.cwd, error: err });
       return undefined;

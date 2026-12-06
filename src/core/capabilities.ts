@@ -92,10 +92,11 @@ export function isHostToolPermitted(
 export function intersectStageTools(parent: RoleSpec, child: RoleSpec, parentReadOnly: boolean, childReadOnly: boolean): RoleSpec {
   const a = parent.permissions, b = child.permissions;
   const denyTools = [...new Set([...(a.denyTools ?? []), ...(b.denyTools ?? [])])];
+  const inherited = { ...b, ...(a.transcriptScope ? { transcriptScope: a.transcriptScope } : {}), denyTools };
   const unrestricted = (p: typeof a, ro: boolean) => !ro && !p.dispatch && !p.tools && !p.capabilities;
   const mcp = roleAllowsMcp(parent) && roleAllowsMcp(child);
   if (unrestricted(a, parentReadOnly) && unrestricted(b, childReadOnly)) {
-    return { ...child, permissions: { ...b, denyTools, mcp } };
+    return { ...child, permissions: { ...inherited, mcp } };
   }
   const names = new Set([...Object.keys(TOOL_CAP_MAP), ...(a.tools ?? []), ...(b.tools ?? [])]);
   const tools = [...names].filter(name =>
@@ -103,7 +104,7 @@ export function intersectStageTools(parent: RoleSpec, child: RoleSpec, parentRea
     && isHostToolPermitted(parent, name, "stage", parentReadOnly, Boolean(a.dispatch))
     && isHostToolPermitted(child, name, "stage", childReadOnly, Boolean(b.dispatch)));
   const all = resolveMcpGrant(a) === "all" && resolveMcpGrant(b) === "all";
-  const permissions = restrictToNamedTools({ ...b, denyTools }, tools);
+  const permissions = restrictToNamedTools(inherited, tools);
   if (all) {
     permissions.mcp = true;
     permissions.capabilities = ["mcp"];
