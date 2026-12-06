@@ -1,4 +1,7 @@
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { recordDiagnostic } from "./diagnostics.ts";
 import type { FlowUserSteer } from "./types.ts";
 import { DEFAULT_LEASE_TTL_MS, isSqliteBusyError, assertStoredFlowVersion, hasCol, hasTable, isProcessAliveWithToken, runAppendFlowSteerTx, safeParseArray, safeParseObject } from "./store-schema.ts";
 
@@ -119,7 +122,7 @@ export async function retrySettlementWrite<T>(write: () => T): Promise<T> {
 }
 
 export function currentSettlement(
-  cp: { status: string; settledEventKey?: string | null } | null, event: SettlementReport,
+  cp: { status: string; settledEventKey?: string | null } | null, event: Pick<SettlementReport, "settlementKey" | "eventStatus">,
 ): boolean {
   return Boolean(cp && cp.status !== "running" && cp.settledEventKey === event.settlementKey
     && (event.eventStatus ? cp.status === event.eventStatus : OUTBOX_SETTLEABLE_STATUSES.has(cp.status)));
@@ -144,6 +147,43 @@ export function reserveSyncSettlementTx(db: Database, receipt: SyncSettlementRec
     WHERE flow_id = ? AND settlement_key = ? AND recipient_session_id = ? AND status = 'pending'`)
     .run(receipt.claimId, process.pid, startToken, new Date().toISOString(), receipt.flowId, receipt.settlementKey, receipt.recipientSessionId);
   return changed.changes === 1;
+}
+
+// Transfer a time-limited reservation to the live host only if this caller still owns it.
+export class SyncSettlementPresenter {
+  private owner?: string;
+
+  present(db: Database, reservation: SyncSettlementReceipt): SyncSettlementReceipt | null {
+    this.owner ??= `presented-sync-${randomUUID()}`;
+    const receipt = { ...reservation, claimId: `${this.owner}/${reservation.claimId}` };
+    const updated = db.query(`UPDATE flow_settlement_outbox SET claimed_by = ?
+      WHERE flow_id = ? AND settlement_key = ? AND recipient_session_id = ? AND status = 'claimed' AND claimed_by = ?`)
+      .run(receipt.claimId, receipt.flowId, receipt.settlementKey, receipt.recipientSessionId, reservation.claimId);
+    return updated.changes === 1 ? receipt : null;
+  }
+
+  dispose(file: string): void {
+    if (this.owner) retireOutboxPresenter(file, this.owner);
+    this.owner = undefined;
+  }
+}
+
+// On host disposal retain the claim identity for receipt reconciliation, while letting
+// a new host recover an undelivered result even if the old process is still running.
+export function retireOutboxPresenter(file: string, owner: string, delay = 50): void {
+  if (!existsSync(file)) return;
+  let conn: Database | undefined;
+  try {
+    conn = new Database(file, { readwrite: true, create: false });
+    conn.exec("PRAGMA busy_timeout = 0");
+    if (hasTable(conn, "flow_settlement_outbox")) {
+      conn.query(`UPDATE flow_settlement_outbox SET claimed_pid = NULL, claimed_start_token = NULL
+        WHERE status = 'claimed' AND claimed_pid = ? AND (claimed_by = ? OR claimed_by GLOB ?)`).run(process.pid, owner, owner + "/*");
+    }
+  } catch (error) {
+    if (isSqliteBusyError(error)) setTimeout(() => retireOutboxPresenter(file, owner, Math.min(5000, delay * 2)), delay).unref();
+    else recordDiagnostic("store:outbox_release", "Could not retire the host delivery claim", { error });
+  } finally { conn?.close(); }
 }
 
 export function openSettlementWait(
@@ -273,8 +313,11 @@ export function claimUndeliveredOutboxTx(db: Database, input: {
         continue;
       }
       const cPid = r.claimed_pid != null ? Number(r.claimed_pid) : null, cTok = r.claimed_start_token != null ? String(r.claimed_start_token) : null, cAt = r.claimed_at ? Date.parse(String(r.claimed_at)) : 0;
-      if (Number.isFinite(cAt) && nowMs - cAt < staleMs
-          && (r.claimed_by === input.claimerId || (cPid != null && isProcessAliveWithToken(cPid, cTok)))) continue;
+      const fresh = Number.isFinite(cAt) && nowMs - cAt < staleMs;
+      const owner = String(r.claimed_by);
+      const handedToHost = owner.startsWith("presented-sync-") || owner.startsWith("hub-async-");
+      if (fresh && owner === input.claimerId) continue;
+      if ((fresh || handedToHost) && cPid != null && isProcessAliveWithToken(cPid, cTok)) continue;
     }
     const flowId = String(r.flow_id), settlementKey = String(r.settlement_key), recipientSessionId = String(r.recipient_session_id);
     claimStmt.run(input.claimerId, input.pid, input.startToken ?? null, input.ts, flowId, settlementKey, recipientSessionId);

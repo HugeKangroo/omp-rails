@@ -57,7 +57,7 @@ if (import.meta.main) {
     }),
   });
   const ctx = { cwd, hasUI: true, sessionManager: {
-    getSessionId: () => window, getBranch: branch,
+    getSessionId: () => window, getEntries: branch, getBranch: () => mode === "reopen-sibling" ? branch().slice(0, 1) : branch(),
   }, ui: { notify: (message: string) => {
     if (!message.includes("已代答")) return;
     appendFileSync(path.join(cwd, "receipts"), message + "\n");
@@ -82,7 +82,7 @@ if (import.meta.main) {
       const key = /questionKey="([^"]+)"/.exec(await emitted.promise)?.[1];
       if (!key || key !== reportKey()) throw new Error("waiting report did not emit the frozen question");
       writeFileSync(path.join(cwd, "first-question"), key);
-    } else if (mode === "reopen") {
+    } else if (mode === "reopen" || mode === "reopen-sibling") {
       hub.replayUndeliveredSettlements(ctx, ws);
     } else {
       if (mode === "exit-before-notice") {

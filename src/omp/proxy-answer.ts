@@ -1,3 +1,4 @@
+import { sessionReceiptEntries } from "./settlement-receipts.ts";
 import { retrySettlementWrite } from "../core/store-outbox.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { statSync } from "node:fs";
@@ -96,7 +97,7 @@ export function replayProxyNotices(pi: any, ctx: any, store: EnhanceStore, curre
     if (recipient !== currentSession()) return false;
     const seen = () => {
       try {
-        return (ctx.sessionManager?.getBranch?.() ?? []).some((entry: any) => {
+        return sessionReceiptEntries(ctx).some((entry: any) => {
           const msg = entry.message ?? entry;
           return msg.customType === "omp-enhance-proxy-receipt" && msg.details?.eventId === eventId;
         });

@@ -2,6 +2,7 @@ import { persistedFlowEvents, readSyncReceipts } from "./settlement-receipts.ts"
 import { randomUUID } from "node:crypto";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { canRoleDispatch } from "../core/policy.ts";
+import { retireOutboxPresenter } from "../core/store-outbox.ts";
 import { safeParseObject } from "../core/store-schema.ts";
 import {
   captureProcessStartToken, computeSettlementKey, isSqliteBusyError, type OutboxRecord, type WaitingGuardPatch,
@@ -385,7 +386,9 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       await Promise.allSettled(flushingReceipts.values());
     },
     dispose() {
-      for (const { op } of submitted.values()) write({ ...op, kind: "release" });
+      const stores = new Set([...pendingScans.values()].map(scan => scan.ws.store));
+      for (const { op } of submitted.values()) stores.add(op.ws.store);
+      for (const store of stores) retireOutboxPresenter(store.dbPath, claimerId);
       submitted.clear();
       for (const ws of pendingOutboxOps.keys()) drain(ws);
       clearTimeout(timer); timer = undefined;

@@ -1,4 +1,4 @@
-import { confirmHostSyncResults } from "../../src/omp/settlement-receipts.ts";
+import { confirmHostSyncResults, reserveSyncResult } from "../../src/omp/settlement-receipts.ts";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -179,7 +179,8 @@ describe("settlement belongs to the session waiting for this run", () => {
       f.release.resolve();
       const result = await a.start(true);
       expect(emittedKey).toMatch(/^wq:/);
-      expect(result.questionKey).toBe(emittedKey);
+      expect(result.questionKey).toBeUndefined();
+      expect(result.settlementKey).not.toBe("later");
       expect(result.deliveryState).toBe("settlement_report");
       expect(result.settlementReport).toContain("Which dates?");
       expect(result.settlementReport).not.toContain("enhance_flow_control");
@@ -187,6 +188,40 @@ describe("settlement belongs to the session waiting for this run", () => {
       expect(peer.getFlowCheckpoint(result.flowId)?.waitingQuestionKey).toBe("wq:newer");
     } finally { off(); peer.close(); await f.close(); }
   });
+
+  for (const [next, remote] of [["cancelled", false], ["running", false], ["cancelled", true], ["running", true]] as const) {
+    test(`Q1 reservation carries only history after ${next} (remote wait: ${remote})`, async () => {
+      const f = fixture(true), a = f.open("owner"), recipient = remote ? f.open("peer") : a;
+      const store = recipient.ws.store, peer = new EnhanceStore(store.dbPath);
+      const reserve = store.reserveSyncSettlement.bind(store);
+      store.reserveSyncSettlement = (...args) => {
+        const acquired = reserve(...args), { flowId, settlementKey } = args[0];
+        const cp = peer.getFlowCheckpoint(flowId)!;
+        if (next === "cancelled") peer.cancelFlowCheckpoint(flowId);
+        else {
+          const { leaseToken } = peer.acquireProjectFlowLease(flowId);
+          peer.saveFlowCheckpoint({ ...cp, status: "running", leaseToken }, { expectedLeaseToken: leaseToken });
+        }
+        expect(peer.getFlowCheckpoint(flowId)).toMatchObject({ status: next, settledEventKey: settlementKey });
+        return acquired;
+      };
+      try {
+        let pending;
+        if (remote) {
+          const { flowId } = await a.start();
+          await f.entered.promise;
+          pending = recipient.steer(flowId);
+        } else pending = a.start(true);
+        f.release.resolve();
+        const result = await pending;
+        expect(result.deliveryState).toBe("settlement_report");
+        expect(result.settlementReport).toContain("Which dates?");
+        expect(result.settlementReport).not.toContain("enhance_flow_control");
+        expect(result.questionKey).toBeUndefined();
+        expect(result.finalEnvelope).toBeUndefined();
+      } finally { peer.close(); await f.close(); }
+    });
+  }
 
   test("remote synchronous steer returns the key of the reported waiting checkpoint", async () => {
     const f = fixture(true), a = f.open("owner"), b = f.open("peer");
@@ -383,6 +418,77 @@ describe("settlement belongs to the session waiting for this run", () => {
       expect(a.replay()).toBe(0);
     } finally { locker?.close(); await f.close(); }
   });
+
+  test("a reclaimed reservation cannot return a second full report", async () => {
+    const f = fixture(), a = f.open("owner"), b = f.open("owner"), store = a.ws.store;
+    let db: Database | undefined;
+    const reserve = store.reserveSyncSettlement.bind(store);
+    store.reserveSyncSettlement = (...args) => {
+      const acquired = reserve(...args);
+      db = new Database(store.dbPath);
+      expect(acquired).toBe(true);
+      db.query("UPDATE flow_settlement_outbox SET claimed_at = ? WHERE claimed_by = ?").run(new Date(0).toISOString(), args[0].claimId);
+      expect(b.replay()).toBe(1);
+      return acquired;
+    };
+    try {
+      f.release.resolve();
+      const result = await a.start(true);
+      expect(result.deliveryState).toBe("settlement_notification");
+      expect(result.finalEnvelope).toBeUndefined();
+      expect(b.events).toHaveLength(1);
+      expect(b.events[0]).toContain("Reviewed both dates");
+    } finally { db?.close(); await f.close(); }
+  });
+
+  test("a live host holding a full result keeps ownership until its native receipt", async () => {
+    const f = fixture(), a = f.open("owner"), b = f.open("owner"), store = a.ws.store;
+    let db: Database | undefined;
+    const present = store.presentSyncSettlement.bind(store);
+    store.presentSyncSettlement = (...args) => {
+      const presented = present(...args);
+      expect(presented).toBeTruthy();
+      db = new Database(store.dbPath);
+      db.query("UPDATE flow_settlement_outbox SET claimed_at = ? WHERE claimed_by = ?").run(new Date(0).toISOString(), presented!.claimId);
+      expect(b.replay()).toBe(0);
+      return presented;
+    };
+    try {
+      f.release.resolve();
+      expect(await a.start(true)).toMatchObject({ status: "completed", finalEnvelope: { summary: "Reviewed both dates" } });
+      expect(b.replay()).toBe(0);
+      expect(b.events).toBeEmpty();
+    } finally { db?.close(); await f.close(); }
+  });
+
+  for (const persisted of [false, true]) {
+    test(`reopening a disposed host reconciles its claim after SQLite contention (persisted=${persisted})`, async () => {
+      const f = fixture(), a = f.open("owner"), store = a.ws.store, peer = new EnhanceStore(store.dbPath), flowId = "handoff-close";
+      const mandate = store.upsertMandate({ flowId, goal: "Review" });
+      const cp = store.saveFlowCheckpoint({ flowId, mandateId: mandate.id, goal: mandate.goal, status: "completed", roleChain: ["reviewer"],
+        currentIndex: 0, repairRound: 0, maxRepairRounds: 1, lastHandoffId: null, snapshotJson: "{}", updatedAt: new Date().toISOString(),
+        originSessionId: "owner" }, { settlementOutbox: { settlementKey: "result", reportText: "Reviewed" } });
+      const receipt = reserveSyncResult(store, a.ws.cwd, flowId, cp!.settledEventKey!, "owner").syncReceipt!;
+      const locker = new Database(store.dbPath);
+      try {
+        expect(receipt).toBeTruthy();
+        locker.exec("BEGIN IMMEDIATE");
+        store.close();
+        locker.exec("ROLLBACK");
+        const deadline = Date.now() + 3000;
+        while (locker.query("SELECT 1 FROM flow_settlement_outbox WHERE claimed_pid IS NOT NULL").get()) {
+          if (Date.now() > deadline) throw new Error("Disposed presentation remained live");
+          await Bun.sleep(10);
+        }
+        const claim = peer.claimUndeliveredOutbox("owner", "next-window", null, {
+          readReceipts: () => ({ persistent: true, receipts: persisted ? [receipt] : [] }),
+        });
+        expect(claim.map(r => r.report)).toEqual(persisted ? [] : ["Reviewed"]);
+        if (!persisted) expect(peer.confirmOutboxDelivered("next-window", claim)).toBe(1);
+        expect(peer.listUndeliveredSettlements("owner")).toBeEmpty();
+      } finally { locker.close(); peer.close(); await f.close(); }
+    });
+  }
 
   test("two windows for one session cannot both return a complete settlement", async () => {
     const f = fixture(true), a = f.open("owner"), b = f.open("peer"), other = f.open("peer");

@@ -380,7 +380,12 @@ export async function waitForFlowSettlement(
       const observed = receipt.event();
       const snap = cp && snapshotFromCheckpoint(cp, ws.cwd);
       const reserve = () => {
-        if (!waiting.finish() && observed) return reserveSyncResult(ws.store, ws.cwd, flowId, observed.settlementKey, opts.sessionId);
+        if (waiting.finish() || !observed) return;
+        const delivery = reserveSyncResult(ws.store, ws.cwd, flowId, observed.settlementKey, opts.sessionId);
+        if (delivery.syncReceipt && !currentSettlement(ws.store.getFlowCheckpoint(flowId), observed)) {
+          return { ...delivery, cwd: ws.cwd, flowId, deliveryState: "settlement_report", settlementReport: historicalSettlementReport(flowId, observed) };
+        }
+        return delivery;
       };
       if (observed && !currentSettlement(cp, observed)) {
         const delivery = reserve();

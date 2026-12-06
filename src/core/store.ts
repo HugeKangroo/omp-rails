@@ -28,7 +28,7 @@ import {
 } from "./store-mandate.ts";
 import {
   backfillLegacyOutboxTx, claimUndeliveredOutboxTx, commitWaitingResumeReplyTx,
-  computeSettlementKey, confirmOutboxDeliveredTx, enqueueSettlementOutboxTx, reserveSyncSettlementTx, type SyncSettlementReceipt, type SyncReceiptEvidence,
+  computeSettlementKey, confirmOutboxDeliveredTx, enqueueSettlementOutboxTx, reserveSyncSettlementTx, SyncSettlementPresenter, type SyncSettlementReceipt, type SyncReceiptEvidence,
   hasUndeliveredOutbox, listUndeliveredOutboxQuery, migrateColumnsTx, OUTBOX_SCHEMA_INDEXES,
   OUTBOX_SCHEMA_TABLE, type OutboxRecord, releaseOutboxClaimTx, openSettlementWait, retrySettlementWrite, type WaitingGuardPatch,
 } from "./store-outbox.ts";
@@ -72,6 +72,7 @@ export class EnhanceStore {
   private db: Database | null = null;
   private roDb: Database | null = null;
   private closed = false;
+  private readonly presenter = new SyncSettlementPresenter();
 
   constructor(readonly dbPath: string) {}
 
@@ -79,6 +80,7 @@ export class EnhanceStore {
   reopen(): void { this.closed = false; }
   close(): void {
     this.closed = true;
+    this.presenter.dispose(this.dbPath);
     try { this.roDb?.close(); } catch {}
     try { this.db?.close(); } catch {}
     this.roDb = null; this.db = null;
@@ -475,6 +477,9 @@ export class EnhanceStore {
   }
   reserveSyncSettlement(receipt: SyncSettlementReceipt, startToken: string | null) {
     return this.runImmediateWrite(true, false, db => reserveSyncSettlementTx(db, receipt, startToken));
+  }
+  presentSyncSettlement(reservation: SyncSettlementReceipt) {
+    return this.runImmediateWrite(true, null, db => this.presenter.present(db, reservation));
   }
   claimUndeliveredOutbox(
     sessionId: string | null | undefined,

@@ -186,6 +186,7 @@ test("a committed answer is displayed on the accepting session after a crash bef
 test("a visible native receipt survives exit before local acknowledgement without a duplicate on reopening", async () => {
   const cwd = await seed();
   await run(cwd, "exit-during-visible-receipt", "main", 76);
+  await run(cwd, "reopen-sibling");
   await run(cwd, "reopen");
   await run(cwd, "recover");
   const entries = readFileSync(path.join(cwd, "branch-main"), "utf8").trim().split("\n");

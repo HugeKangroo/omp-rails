@@ -10,9 +10,10 @@ const flowTools = new Set(["enhance_flow_start", "enhance_flow_control", "enhanc
 
 export function reserveSyncResult(store: EnhanceStore, cwd: string, flowId: string, settlementKey: string, sid: string) {
   const recipientSessionId = normalizeRecipientSessionId(sid);
-  const receipt = { cwd, flowId, settlementKey, recipientSessionId, claimId: `sync-${randomUUID()}` };
+  const reservation = { cwd, flowId, settlementKey, recipientSessionId, claimId: `sync-${randomUUID()}` };
   try {
-    if (store.reserveSyncSettlement(receipt, ownerStart)) {
+    const receipt = store.reserveSyncSettlement(reservation, ownerStart) && store.presentSyncSettlement(reservation);
+    if (receipt) {
       return { settlementKey, syncReceipt: receipt };
     }
   } catch (error) {

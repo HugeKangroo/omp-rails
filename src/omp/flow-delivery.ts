@@ -346,8 +346,9 @@ export async function settleManagedFlowOutcome(input: {
       ...(result ? { result } : {}), ...(error !== undefined ? { error } : {}),
     });
   }
-  if (sync?.syncReceipt && seed.historicalReport && ws.store.getFlowCheckpoint(flowId)?.settledEventKey !== seed.settlementKey) {
-    return { sync: { ...sync, flowId, cwd: ws.cwd, questionKey: seed.waitingQuestionKey, deliveryState: "settlement_report",
+  if (sync?.syncReceipt && seed.historicalReport &&
+      !currentSettlement(ws.store.getFlowCheckpoint(flowId), { eventStatus: "waiting_input", settlementKey: seed.settlementKey })) {
+    return { sync: { ...sync, flowId, cwd: ws.cwd, deliveryState: "settlement_report",
       settlementReport: seed.historicalReport } };
   }
   return { sync, questionKey: seed.waitingQuestionKey };
