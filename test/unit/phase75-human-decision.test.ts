@@ -82,3 +82,14 @@ for (const matching of [true, false]) {
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   });
 }
+
+test("a newer peer decision received between reservation and acceptance fences the older reply", async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "p75-opposed-"));
+  try {
+    await run(cwd, "seed");
+    await run(cwd, "opposed");
+    expect(inspect(cwd)).toEqual({
+      flow: "waiting_input", node: "waiting_input", receipts: [["Approve", null], ["Cancel", null]], board: [], dispatched: [],
+    });
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});

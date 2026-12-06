@@ -1,3 +1,4 @@
+import { inferHumanNodeMode, resolveHumanOptionAction } from "./human-policy.ts";
 import { retainsRecoveryInputs } from "../core/flow-recovery.ts";
 import { localConcurrency } from "./swarm-batch.ts";
 import { selectedSources } from "./swarm-selection.ts";
@@ -44,6 +45,17 @@ export function cloneState(state: FlowMachineState): FlowMachineState {
   };
 }
 
+export function finishTransition(before: FlowMachineState, state: FlowMachineState, commands: FlowCommand[]) {
+  for (const rt of Object.values(state.nodes)) {
+    const old = before.nodes[rt.nodeId];
+    if (rt.questionIssuedAt && (rt.status !== "waiting_input" || rt.activeStageId !== old?.activeStageId || rt.lastHandoffId !== old?.lastHandoffId)) {
+      delete rt.questionIssuedAt;
+    }
+  }
+  commands.push({ type: "PERSIST_STATE" });
+  return { state, commands };
+}
+
 export function getUnmetResumeDependencies(state: FlowMachineState, nodeId: string): Array<{ nodeId: string; status: NodeStatus }> {
   const spec = getNodeSpec(state, nodeId);
   if (!spec || spec.dependsOn.length === 0) return [];
@@ -56,12 +68,16 @@ export const getNodeSpec = (state: FlowMachineState, nodeId: string): FlowNodeSp
 
 export function computeHumanOptionsSig(spec?: FlowNodeSpec): string {
   if (spec?.kind !== "human" || !spec.human) return "free";
-  return JSON.stringify({ mode: spec.human.mode ?? "approval", free: Boolean(spec.human.allowFreeText), opts: (spec.human.options ?? []).map((o) => o.trim().toLowerCase()) });
+  const config = spec.human;
+  return JSON.stringify({
+    mode: inferHumanNodeMode(config), free: config.allowFreeText !== false,
+    options: (config.options ?? []).map(option => [option.trim(), resolveHumanOptionAction(config, option)]),
+  });
 }
 
 export function normalizeWaitingQuestionKeyText(raw: string): string {
-  const q = raw.trim().toLowerCase();
-  return q.replace(/(?<!\d)\.(?!\d)/g, "").replace(/[\s?!？！。,，:;；'"`()（）[\]【】]+/g, "") || q;
+  // Only the terminal form of a question mark is presentation. Preserve identifiers, units and internal punctuation.
+  return raw.trim().replace(/？$/, "?");
 }
 
 export function areWaitingNodesSingleGroup(state: FlowMachineState, waitingIds: readonly string[]): boolean {

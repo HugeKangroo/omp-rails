@@ -51,7 +51,7 @@ export interface WorkspaceHub {
   flushPendingWakeups(ctx?: any): void;
   replayUndeliveredSettlements(ctx: any, originWs?: ManagedWorkspace): number;
   watchRemoteFlowSettlement(targetWs: ManagedWorkspace, flowId: string, sessionId: string, minRev: number, originWs: ManagedWorkspace, ctx: any): void;
-  waitingUserTurn(flowId: string, ctx?: any): { blocked: boolean; reply: HostUserReply | undefined };
+  waitingUserTurn(flowId: string, ctx?: any, target?: { ws: ManagedWorkspace; questionIssuedAt?: string }): { blocked: boolean; reply: HostUserReply | undefined };
   isSelfResumeBlockedDuringWakeup(flowId: string, ctx?: any): boolean;
   hydrateTrackedWorkspaces(originWs: ManagedWorkspace, ctx?: any): ManagedWorkspace[];
   collectTrustedPeerRoles(originWs: ManagedWorkspace, ctx?: any): TrustedPeerRoleGroup[];

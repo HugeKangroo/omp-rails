@@ -16,7 +16,7 @@ import type {
 import { evaluateHumanReply } from "./human-policy.ts";
 import {
   areNodeDependenciesSatisfied, areWaitingNodesSingleGroup, buildFlowGraphSnapshot, cloneState, computeHumanOptionsSig, dispatchSingleNode,
-  emitTerminalCleanup, evaluateFlowSettlement, formatWaitingNodesReason, getNodeSpec, getUnmetResumeDependencies,
+  emitTerminalCleanup, evaluateFlowSettlement, finishTransition, formatWaitingNodesReason, getNodeSpec, getUnmetResumeDependencies,
   handleMandateRevised, handleRejection, handleResilienceRecovery, makeNodeRuntime, normalizeWaitingQuestionKeyText,
   scheduleReadyNodes, suspendRunningNodes, type MachineTransitionOptions,
 } from "./machine-helpers.ts";
@@ -103,7 +103,7 @@ export function transitionFlow(
   const next = cloneState(state);
   migrateBudgetPause(next);
   const commands: FlowCommand[] = [];
-  const finish = () => { commands.push({ type: "PERSIST_STATE" }); return { state: next, commands }; };
+  const finish = () => finishTransition(state, next, commands);
 
   // A stale result cannot change control state, but the underlying request
   // can still have incurred a bill (abort, cancellation, revision preemption).

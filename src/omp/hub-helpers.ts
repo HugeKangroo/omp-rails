@@ -8,7 +8,7 @@ import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import type { FlowMachineState, FlowRoomStatus, HandoffEnvelope, PersistedFlowCheckpoint, VerificationCheckItem } from "../core/types.ts";
 import { publishedEnvelopes } from "../flow/delivery-verify.ts";
 import { publishedDeliveryIssues } from "../flow/delivery-target.ts";
-import { appendBoardEntrySafe } from "../flow/board.ts";
+import type { ConfirmedResume } from "../flow/state.ts";
 import { aggregatePendingVerification, buildInheritedCheckSeeds, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
 import {
   areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, proxyHumanOnlyReason, transitionFlow,
@@ -491,28 +491,31 @@ export function collectWorkspaceFlowSnapshots(ws: ManagedWorkspace): FlowRoomSna
 }
 
 export function persistHeldHumanDecision(input: {
-  expectedVersion?: number; targetWs: ManagedWorkspace; cp: PersistedFlowCheckpoint | null; persistedMachine: FlowMachineState; flowId: string; nodeId: string; replyText: string; ctx?: any;
-}): { state: FlowMachineState; reason?: string } {
+  targetWs: ManagedWorkspace; cp: PersistedFlowCheckpoint; persistedMachine: FlowMachineState; flowId: string;
+  nodeIds: string[]; replyText: string; ctx?: any; steer?: ConfirmedResume["steer"]; queuedIds: string[]; consumedKey: string;
+}): string | undefined {
+  const { cp, flowId, nodeIds, replyText, targetWs: { store, room, cwd } } = input;
+  const expected = cp.stateVersion!;
   const now = new Date().toISOString();
-  const out = transitionFlow(input.persistedMachine, { type: "FLOW_RESUME", targetNodeId: input.nodeId, replyText: input.replyText }, now);
-  const { store, room, cwd } = input.targetWs;
-  const { cp, flowId, expectedVersion } = input;
-  const save = () => {
-    for (const cmd of out.commands) if (cmd.type === "APPEND_BOARD") {
-      const saved = expectedVersion === undefined ? appendBoardEntrySafe(store, flowId, cmd.entry) : store.appendFlowBoardEvent(flowId, cmd.entry);
-      if (saved?.seq) out.state.boardSeq = Math.max(out.state.boardSeq, saved.seq);
+  let state = input.persistedMachine;
+  const savedCp = store.commitAtFlowVersion(flowId, expected, () => {
+    const receipt = store.commitWaitingResumeReply(flowId, { steer: input.steer, consumedTurnKey: input.consumedKey });
+    const ids = new Set(input.queuedIds);
+    if (receipt.steer?.steerId) ids.add(receipt.steer.steerId);
+    if (!ids.size || store.markFlowSteersConsumed(flowId, [...ids], "human-hold") !== ids.size) throw new Error("这条真人回复已被消费。");
+    for (const id of nodeIds) {
+      const out = transitionFlow(state, { type: "FLOW_RESUME", targetNodeId: id, replyText }, now);
+      state = out.state;
+      for (const cmd of out.commands) if (cmd.type === "APPEND_BOARD") {
+        const saved = store.appendFlowBoardEvent(flowId, cmd.entry);
+        if (saved.seq) state.boardSeq = Math.max(state.boardSeq, saved.seq);
+      }
     }
-    if (!cp || store.isClosed()) return null;
-    const updatedSnap = {
-      ...snapshotFromCheckpoint(cp, cwd), status: "waiting_input" as const,
-      ...(out.state.reason ? { reason: out.state.reason } : {}), graphSnapshot: buildFlowGraphSnapshot(out.state),
-    };
+    const snap = { ...snapshotFromCheckpoint(cp, cwd), status: "waiting_input", reason: state.reason, graphSnapshot: buildFlowGraphSnapshot(state) };
     return store.saveFlowCheckpoint({
-      ...cp, status: "waiting_input", ownerPid: null, ownerStartToken: null, leaseToken: null,
-      snapshotJson: JSON.stringify(updatedSnap), machineStateJson: JSON.stringify(out.state), updatedAt: now,
-    }, expectedVersion === undefined ? undefined : { expectedStateVersion: expectedVersion, expectedLeaseToken: null });
-  };
-  const savedCp = expectedVersion === undefined ? save() : store.commitAtFlowVersion(flowId, expectedVersion, save);
+      ...cp, status: "waiting_input", snapshotJson: JSON.stringify(snap), machineStateJson: JSON.stringify(state), updatedAt: now,
+    }, { expectedStateVersion: expected, expectedLeaseToken: null });
+  });
   if (savedCp && room.getSnapshot().flowId === flowId) room.syncFromCheckpoint(savedCp, input.ctx);
-  return { state: out.state, ...(out.state.reason ? { reason: out.state.reason } : {}) };
+  return state.reason;
 }

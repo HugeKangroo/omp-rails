@@ -332,8 +332,9 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       });
     };
 
-  function waitingUserTurn(flowId: string, ctx?: any) {
-    const ws = hub().findWorkspaceByFlowId(flowId, ctx) ?? (ctx ? hub().getWorkspace(ctx) : undefined);
+  function waitingUserTurn(flowId: string, ctx?: any, target?: { ws: ManagedWorkspace; questionIssuedAt?: string }) {
+    const questionIssuedAt = target?.questionIssuedAt;
+    const ws = target?.ws ?? hub().findWorkspaceByFlowId(flowId, ctx) ?? (ctx ? hub().getWorkspace(ctx) : undefined);
     const sid = ws ? session(ws, ctx) : "__default__";
     const cp = ws && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
     const origin = !cp?.originSessionId || sid === normalizeRecipientSessionId(cp.originSessionId);
@@ -341,7 +342,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     const peerWaiting = !origin && waiting;
     const current = captureUserTranscriptCursor(ctx, waiting);
     const endedAt = cp && safeParseObject<{ endedAt?: string }>(cp.snapshotJson)?.endedAt;
-    const issuedAt = cp ? Date.parse(endedAt ?? cp.updatedAt) : undefined;
+    const issuedAt = cp ? Date.parse(questionIssuedAt ?? endedAt ?? cp.updatedAt) : undefined;
     const reply = current?.count ? { text: current.lastUserText, key: current.lastUserTurnKey, at: current.lastUserAt } : hub().inputSync.getBoundUserReply(sid);
     function blocked() {
       if (!current || (current.count === 0 && reply)) {
@@ -361,7 +362,9 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         ? { count: cp.waitingUserMsgCount, lastUserTurnKey: cp.waitingLastUserTurnKey } : null;
       // A matching emission can repair a replay-inflated count while its writer waits.
       const cursor = emitted && (!stored || emitted.count < stored.count) ? emitted : stored;
-      if (origin && cursor?.lastUserTurnKey === current.lastUserTurnKey) return true;
+      // A later settlement can freeze this turn as its baseline while the addressed question was already open.
+      const retained = questionIssuedAt && endedAt && questionIssuedAt < endedAt;
+      if (!retained && origin && cursor?.lastUserTurnKey === current.lastUserTurnKey) return true;
       if (at !== undefined && issuedAt !== undefined && at > issuedAt) return false;
       // Missing or tied timestamps need a receipt physically preceding the
       // message. A shared ancestor can predate both sibling branches.

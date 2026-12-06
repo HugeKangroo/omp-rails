@@ -108,6 +108,7 @@ export interface FlowNodeRuntime {
   lastGateEvidence: VerificationEvidenceRecord | null;
   lastError: string | null; lastRepairFeedback: string | null; consecutiveNoProgressTurns?: number;
   lastReply?: string | null; pendingReplyText?: string | null; questionPrompt?: string | null;
+  questionIssuedAt?: string;
   questionsForUser: string[]; escalationTarget?: EscalationTarget;
   critiquedHandoffId?: string | null;
   handoffWorkspaceFingerprint?: string | null;

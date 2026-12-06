@@ -1,6 +1,6 @@
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { DEFAULT_LEASE_TTL_MS, isSqliteBusyError, type EnhanceStore } from "../core/store.ts";
-import type { FlowRunResult } from "../core/types.ts";
+import type { FlowMachineState, FlowRunResult } from "../core/types.ts";
 import { mapFlowRunStatusToRoomStatus, recoverInterruptedMachineJson, type FlowRoomSnapshot } from "./state-helpers.ts";
 
 export type RoomOutcome = { result: FlowRunResult } | { error: unknown };
@@ -41,6 +41,13 @@ export function prepareRoomSettlement(
       id: `err-${++seq}`, side: "left", speaker: "flow", target: "user", badge: "✕ 错误",
       tone: "error", text: snap.reason, timestamp: endedAt,
     });
+  }
+  if (snap.status === "waiting_input" && machineStateJson) {
+    const machine = JSON.parse(machineStateJson) as FlowMachineState;
+    for (const rt of Object.values(machine.nodes ?? {})) {
+      if (rt.status === "waiting_input") rt.questionIssuedAt ??= endedAt;
+    }
+    machineStateJson = JSON.stringify(machine);
   }
   const summary = (!paused && snap.status !== "cancelled" ? result?.finalEnvelope?.summary : undefined) ?? snap.reason ?? snap.status;
   return { snap, machineStateJson, seq, summary, paused };

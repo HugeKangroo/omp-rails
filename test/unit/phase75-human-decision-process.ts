@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { EnhanceStore } from "../../src/core/store.ts";
 import { createAndVerifyHandoff } from "../../src/flow/handoff.ts";
 import { registerFlowTool } from "../../src/omp/flow-tool.ts";
 import { createWorkspaceHub } from "../../src/omp/hub.ts";
@@ -55,9 +56,28 @@ try {
         return result;
       };
     }
+    if (mode === "opposed") {
+      const commit: typeof store.commitAtFlowVersion = store.commitAtFlowVersion.bind(store);
+      store.commitAtFlowVersion = (flowId, version, write) => {
+        const result = commit(flowId, version, write);
+        const peer = new EnhanceStore(store.dbPath);
+        try {
+          const cp = peer.getFlowCheckpoint(flowId)!, first = cp.userSteers?.[0];
+          if (cp.status === "waiting_input" && first?.replyTo && !first.consumedAt) {
+            peer.commitWaitingResumeReply(flowId, { expectedVersion: cp.stateVersion, steer: {
+              steerId: "peer-cancel", source: "user", text: "Cancel", targetRole: first.targetRole,
+              replyTo: { ...first.replyTo, turnKey: "peer-B" },
+            } });
+          }
+        } finally { peer.close(); }
+        return result;
+      };
+    }
     const resume = await call("enhance_flow_control", { action: "resume", flowId: readFileSync(flowFile, "utf8"), wait: true,
       ...(mode === "recover-accepted" ? {} : { nodeId: "approve" }), ...(mode.startsWith("recover") ? {} : { message: answer }) });
-    if (mode === "recover-mismatch") {
+    if (mode === "opposed") {
+      if (!String(resume.error).includes("回复已更新")) throw new Error(JSON.stringify(resume));
+    } else if (mode === "recover-mismatch") {
       if (resume.resumed !== false || !resume.blockedByAuthorityGuard) throw new Error(JSON.stringify(resume));
     } else if (resume.status !== (answer === "Cancel" ? "cancelled" : "completed")) throw new Error(JSON.stringify(resume));
   }

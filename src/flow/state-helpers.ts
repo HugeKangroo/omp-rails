@@ -379,10 +379,12 @@ function commitAnsweredResume(
   }
   const now = new Date().toISOString();
   const machine = migrateLegacySubStateMachine(JSON.parse(cp.machineStateJson) as FlowMachineState, roles);
-  const pending = human && cp.userSteers?.filter(s => s.source === "user" && s.replyTo?.question === human.question && s.steerId
-    && human.steerIds.includes(s.steerId) && (!s.consumedAt || (s.steerId === human.strandedId && s.consumedByStage === "human-resume")));
-  const answer = pending?.find(s => s.steerId === human?.steerIds.at(-1));
-  if (human && (!answer || !pending || pending.length !== new Set(human.steerIds).size)) throw new Error("待处理的真人回复已更新，请重新读取。");
+  const pending = human && cp.userSteers?.filter(s => s.source === "user" && s.replyTo?.question === human.question
+    && (!s.consumedAt || (s.steerId === human.strandedId && s.consumedByStage === "human-resume")));
+  const answer = pending?.at(-1);
+  if (human && (!answer || answer.steerId !== human.steerIds.at(-1) || pending!.some(s => !s.steerId || !human.steerIds.includes(s.steerId)))) {
+    throw new Error("待处理的真人回复已更新，请重新读取。");
+  }
   if (human?.strandedId) {
     const audited = store.listFlowBoardEvents(flowId, { target: human.targetNodeId }).some(e =>
       e.kind === "user_steer" && e.speaker === "user" && e.createdAt >= answer!.createdAt && e.metadata?.decision);

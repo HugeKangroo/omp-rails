@@ -17,6 +17,9 @@ import type { WorkspaceHub } from "./hub.ts";
 import { formatProxyAnswer, formatProxyNotice, proxyHumanOnlyReason, verifyProxyEvidence } from "./proxy-answer.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
+const humanReceiptId = (flowId: string, sid: string, turnKey: string) =>
+  "reply-" + createHash("sha256").update(JSON.stringify([flowId, sid, turnKey])).digest("hex");
+
 const asString = (v: unknown) => typeof v === "string" && v.trim() ? v.trim() : undefined;
 
 // Only the main conversation answers waiting questions. Source and checkpoint fences come from the host.
@@ -83,14 +86,16 @@ export async function resumeFlow(input: {
   const targetWaitIds = reqNodeId ? [reqNodeId] : waitingIds;
   const budgetPause = persistedMachine && getBudgetPause(persistedMachine);
   if (direct && waitingNow) throw new Error("请在主会话对话中回复待答问题。");
-  const userTurn = !direct && waitingNow && !nonHumanOrigin ? hub.waitingUserTurn(targetFlowId, ctx) : undefined;
+  const issued = targetWaitIds.map(id => persistedMachine?.nodes[id]?.questionIssuedAt);
+  const questionIssuedAt = cp?.status === "waiting_input" && issued.length && issued.every((at): at is string => Boolean(at)) ? issued.sort().at(-1) : undefined;
+  const userTurn = !direct && waitingNow && !nonHumanOrigin ? hub.waitingUserTurn(targetFlowId, ctx, { ws: targetWs, questionIssuedAt }) : undefined;
   const questionFor = (ids: string[]) => JSON.stringify(ids.length ? ids.map(id => {
     const rt = persistedMachine?.nodes[id];
     return [id, rt?.activeStageId ?? rt?.lastHandoffId ?? cp?.settledEventKey, rt?.questionsForUser];
   }) : [cp?.settledEventKey]);
   const question = questionFor(targetWaitIds);
-  const receiptId = userTurn?.reply && "reply-" + createHash("sha256").update(JSON.stringify([targetFlowId, sid, userTurn.reply.key])).digest("hex");
-  const previous = receiptId && cp?.userSteers?.find(s => s.steerId === receiptId);
+  const receiptId = userTurn?.reply ? humanReceiptId(targetFlowId, sid, userTurn.reply.key) : undefined;
+  const previous = receiptId ? cp?.userSteers?.find(s => s.steerId === receiptId) : undefined;
   // Older versions consumed human approvals before moving the node. Recover only the same visible turn and pending instance.
   const stranded = cp?.status === "interrupted" && persistedMachine?.status === "waiting_input" && previous && userTurn?.reply
     && previous.source === "user" && previous.consumedByStage === "human-resume" && previous.replyTo?.question === question
@@ -99,9 +104,20 @@ export async function resumeFlow(input: {
     ? previous : undefined;
   // A previously accepted answer can explicitly finish an equivalent sibling
   // which was already asking at the time. A queued answer cannot be redirected.
-  const compatible = !!(msg && previous && previous.consumedAt && previous.replyTo?.compatible?.includes(question)
+  const compatible = !!(msg && previous && previous.consumedAt && previous.consumedByStage !== "human-hold" && previous.replyTo?.compatible?.includes(question)
+    && previous.targetRole && reqNodeId && persistedMachine && areWaitingNodesSingleGroup(persistedMachine, [previous.targetRole, reqNodeId])
     && (!userTurn?.blocked || (previous.replyTo.at !== undefined && previous.replyTo.at === userTurn.reply?.at)));
-  const proxyTurn = Boolean(nonHumanOrigin || (userTurn?.blocked && !compatible && !stranded));
+  const queued = waitingNow && cp?.status !== "cancelled"
+    ? (cp?.userSteers ?? []).filter(s => s.source === "user" && s.replyTo?.question === question && !s.consumedAt) : [];
+  if (stranded) queued.push(stranded);
+  const savedAnswer = queued.at(-1);
+  const ownerId = savedAnswer?.replyTo && humanReceiptId(targetFlowId, sid, savedAnswer.replyTo.turnKey);
+  const owned = Boolean(ownerId && (savedAnswer?.steerId === ownerId || savedAnswer?.steerId === ownerId + "-" + createHash("sha256").update(question).digest("hex")));
+  const replay = !direct && !nonHumanOrigin && !msg && owned;
+  if (!nonHumanOrigin && previous?.consumedByStage === "human-hold" && previous.replyTo?.question === question) {
+    return toolResult({ resumed: false, held: true, decision: "hold", flowId: targetFlowId, status: cp?.status, reply: previous.text });
+  }
+  const proxyTurn = Boolean(nonHumanOrigin || (userTurn?.blocked && !compatible && !replay && !stranded));
   if (!proxyTurn && msg && previous && previous.replyTo?.question !== question && !compatible) {
     return toolResult({ resumed: false, requiresReply: true, flowId: targetFlowId, status: cp?.status,
       error: "这条真人回复已绑定另一个问题。请在主会话提供当前问题的回复。" }, true);
@@ -141,15 +157,11 @@ export async function resumeFlow(input: {
       error: `Latest user message (${JSON.stringify(humanReply.text)}) is a progress query, not an answer to the pending question. Report status and wait for the user's explicit answer.`,
     }, true);
   }
-  const queued = waitingNow && cp?.status !== "cancelled" && !targetWs.store.isClosed()
-    ? targetWs.store.listFlowSteers(targetFlowId, { unconsumedOnly: true }).filter(s => s.source === "user" && s.replyTo?.question === question) : [];
-  if (stranded) queued.push(stranded);
-  const savedAnswer = queued.at(-1);
   // Only the registered host turn supplies a human's words. The latest saved
   // answer supersedes earlier attempts for the same question.
   const requestedReply = msg && waitingNow ? humanReply?.text : msg;
   const replyMessage = proxyAnswer ? formatProxyAnswer(msg!, proxyAnswer) : requestedReply;
-  const effectiveReplyText = replyMessage ?? savedAnswer?.text;
+  const effectiveReplyText = replyMessage ?? (owned ? savedAnswer?.text : undefined);
   if (budgetPause && (budgetDecision(persistedMachine!, effectiveReplyText, reqNodeId) === "unclear"
     || (!direct && !authorizeBudgetTool(hub, targetFlowId, ctx, { action: "resume", reply: msg ?? effectiveReplyText })))) {
     return toolResult({
@@ -164,6 +176,25 @@ export async function resumeFlow(input: {
       error: `Flow "${targetFlowId}" is waiting for user input; pass the user's explicit non-empty reply in message before resuming.`,
     }, true);
   }
+  const consumedKey = replyMessage ? humanReply?.key : savedAnswer?.replyTo?.turnKey;
+  const replySteerIds: string[] = queued.map((s) => s.steerId).filter((s): s is string => Boolean(s));
+  const steer = (() => {
+    if (!replyMessage) return undefined;
+    const { text: steerText, targetRole } = waitingNow
+      ? { text: replyMessage, targetRole: targetWaitIds.length === 1 ? targetWaitIds[0] : null }
+      : parseDirectedSteer(replyMessage);
+    const effTargetRole = reqNodeId ?? targetRole ?? null;
+    const siblings = reqNodeId && persistedMachine ? waitingIds.filter(id =>
+      id !== reqNodeId && areWaitingNodesSingleGroup(persistedMachine!, [reqNodeId, id])).map(id => questionFor([id])) : [];
+    const replyTo = waitingNow && humanReply ? { question, turnKey: humanReply.key, at: humanReply.at, ...(siblings.length ? { compatible: siblings } : {}) } : undefined;
+    const scopedId = compatible && receiptId ? receiptId + "-" + createHash("sha256").update(question).digest("hex") : receiptId;
+    const replySteerId = scopedId || `reply-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    return {
+      steerId: replySteerId, text: steerText, targetRole: effTargetRole,
+      ...(replyTo ? { replyTo, source: "user" as const } : {}),
+      ...(proxyAnswer ? { source: "coordinator" as const, evidenceRef: proxyAnswer.evidenceRef } : {}),
+    };
+  })();
   if (persistedMachine?.status === "waiting_input") {
     const waitingNodes = waitingIds.map((id) => ({ nodeId: id, questions: [...(persistedMachine!.nodes[id]?.questionsForUser ?? [])] }));
     if (reqNodeId && !waitingIds.includes(reqNodeId)) {
@@ -172,7 +203,7 @@ export async function resumeFlow(input: {
     if (!reqNodeId && waitingIds.length > 1 && !areWaitingNodesSingleGroup(persistedMachine, waitingIds)) {
       return toolResult({ started: false, resumed: false, requiresNodeId: true, cwd: targetWs.cwd, flowId: targetFlowId, waitingNodes, error: `Flow "${targetFlowId}" has multiple waiting nodes (${waitingIds.join(", ")}); specify nodeId to bind the user's answer to a single node.` }, true);
     }
-    let heldReason: string | undefined, heldAny = false;
+    const heldIds: string[] = [];
     for (const thId of (reqNodeId ? [reqNodeId] : waitingIds)) {
       const thSpec = persistedMachine.spec.nodes.find((n) => n.id === thId);
       if (thSpec?.kind === "human" && thSpec.human && effectiveReplyText) {
@@ -180,18 +211,17 @@ export async function resumeFlow(input: {
         if (evalRes.decision === "invalid") {
           return toolResult({ started: false, resumed: false, invalidReply: true, decision: "invalid", cwd: targetWs.cwd, flowId: targetFlowId, nodeId: thId, status: "waiting_input", ...(thSpec.human.options?.length ? { options: thSpec.human.options } : {}), error: evalRes.reason ?? "User reply is not valid for this human decision gate." }, true);
         }
-        if (evalRes.decision === "hold") {
-          const held = persistHeldHumanDecision({
-            targetWs, cp, persistedMachine, flowId: targetFlowId, nodeId: thId, replyText: effectiveReplyText, ctx,
-            expectedVersion: confirmed?.expectedVersion,
-          });
-          persistedMachine = held.state; heldReason = held.reason ?? heldReason; heldAny = true;
-        }
+        if (evalRes.decision === "hold") heldIds.push(thId);
       }
     }
-    if (heldAny) {
+    if (heldIds.length && cp?.stateVersion !== undefined && consumedKey && effectiveReplyText) {
+      const held = persistHeldHumanDecision({
+        targetWs, cp, persistedMachine, flowId: targetFlowId, nodeIds: heldIds, replyText: effectiveReplyText, ctx,
+        steer, queuedIds: replySteerIds, consumedKey,
+      });
       hub.syncGlobalUi(ctx, originWs);
-      return toolResult({ started: false, resumed: false, held: true, decision: "hold", cwd: targetWs.cwd, flowId: targetFlowId, ...(reqNodeId ? { nodeId: reqNodeId } : {}), status: "waiting_input", reply: effectiveReplyText, ...(heldReason ? { reason: heldReason } : {}) });
+      return toolResult({ started: false, resumed: false, held: true, decision: "hold", cwd: targetWs.cwd, flowId: targetFlowId,
+        nodeId: reqNodeId, status: "waiting_input", reply: effectiveReplyText, reason: held });
     }
   } else if (persistedMachine && reqNodeId) {
     const tRt = persistedMachine.nodes[reqNodeId];
@@ -205,26 +235,10 @@ export async function resumeFlow(input: {
   const denied = checkFlowCapacity(originWs.settings, targetWs.settings, hub.getAllFlowSummaries());
   if (denied) return toolResult({ ...denied.payload(), cwd: targetWs.cwd, flowId: targetFlowId, savedReply: false }, true);
   let savedReply = false;
-  const consumedKey = replyMessage ? humanReply?.key : savedAnswer?.replyTo?.turnKey;
-  const replySteerIds: string[] = queued.map((s) => s.steerId).filter((s): s is string => Boolean(s));
-  if (replyMessage) {
-    const { text: steerText, targetRole } = waitingNow
-      ? { text: replyMessage, targetRole: targetWaitIds.length === 1 ? targetWaitIds[0] : null }
-      : parseDirectedSteer(replyMessage);
-    const effTargetRole = reqNodeId ?? targetRole ?? null;
-    const siblings = reqNodeId && persistedMachine ? waitingIds.filter(id =>
-      id !== reqNodeId && areWaitingNodesSingleGroup(persistedMachine!, [reqNodeId, id])).map(id => questionFor([id])) : [];
-    const replyTo = waitingNow && humanReply ? { question, turnKey: humanReply.key, at: humanReply.at, ...(siblings.length ? { compatible: siblings } : {}) } : undefined;
-    const scopedId = compatible && receiptId ? receiptId + "-" + createHash("sha256").update(question).digest("hex") : receiptId;
-    const replySteerId = scopedId || `reply-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const steer = {
-      steerId: replySteerId, text: steerText, targetRole: effTargetRole,
-      ...(replyTo ? { replyTo, source: "user" as const } : {}),
-      ...(proxyAnswer ? { source: "coordinator" as const, evidenceRef: proxyAnswer.evidenceRef } : {}),
-    };
+  if (steer && replyMessage) {
     if (confirmed) {
       confirmed.steer = steer;
-      replySteerIds.push(replySteerId);
+      replySteerIds.push(steer.steerId);
     } else if (!targetWs.store.isClosed() && cp) {
       const saved = targetWs.store.commitWaitingResumeReply(targetFlowId, { expectedVersion: cp.stateVersion, steer });
       if (saved.steer?.steerId) replySteerIds.push(saved.steer.steerId);
