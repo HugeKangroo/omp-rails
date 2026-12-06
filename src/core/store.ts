@@ -31,7 +31,7 @@ import {
   backfillLegacyOutboxTx, claimUndeliveredOutboxTx, commitWaitingResumeReplyTx,
   computeSettlementKey, confirmOutboxDeliveredTx, enqueueSettlementOutboxTx,
   listUndeliveredOutboxQuery, migrateColumnsTx, OUTBOX_SCHEMA_INDEXES,
-  OUTBOX_SCHEMA_TABLE, type OutboxRecord, releaseOutboxClaimTx, type WaitingGuardPatch,
+  OUTBOX_SCHEMA_TABLE, type OutboxRecord, releaseOutboxClaimTx, openSettlementWait, retrySettlementWrite, type WaitingGuardPatch,
 } from "./store-outbox.ts";
 import {
   type ArtifactRow, assertStoredFlowVersion, captureProcessStartToken, computeLeaseExpiresIso, CURRENT_SCHEMA_VERSION, DEFAULT_LEASE_HEARTBEAT_MS,
@@ -454,20 +454,23 @@ export class EnhanceStore {
     flowId: string, settlementKey: string, report: string, originSessionId?: string | null, waitingGuard?: WaitingGuardPatch,
     opts?: { nonBlocking?: boolean; expectedStateVersion?: number },
   ): void {
-    this.runImmediateWrite(opts?.nonBlocking, undefined, db => {
-      if (opts?.expectedStateVersion !== undefined) {
-        const row = db.query("SELECT state_version FROM flow_runs WHERE flow_id = ?").get(flowId) as { state_version: number } | null;
-        if (row?.state_version !== opts.expectedStateVersion) return;
-      }
-      enqueueSettlementOutboxTx(db, {
-        flowId, status: "completed", settlementKey, reportText: report, ts: nowIso(),
-        ...(originSessionId ? { recipientSessionIds: [originSessionId] } : {}), ...(waitingGuard ? { waitingGuard } : {}),
-      });
+    this.runImmediateWrite(opts?.nonBlocking, undefined, db => enqueueSettlementOutboxTx(db, {
+      flowId, status: "completed", settlementKey, reportText: report, ts: nowIso(), expectedStateVersion: opts?.expectedStateVersion,
+      recipientSessionIds: originSessionId ? [originSessionId] : undefined, waitingGuard,
+    }));
+  }
+  settlementWait(flowId: string, sid: string, runToken: string | null) {
+    return openSettlementWait(flowId, sid, runToken, () => this.readConn(0), f => {
+      if (!this.runImmediateWrite(true, false, db => { f(db); return true; })) throw new Error("Flow settlement store unavailable.");
     });
   }
-  markFlowSettlementDelivered(flowId: string, settlementKey: string, recipientSessionId?: string | null, waitingGuard?: WaitingGuardPatch): void {
-    const db = !this.closed ? this.writeConn(false) : null;
-    if (db) db.transaction(() => confirmOutboxDeliveredTx(db, { items: [{ flowId, settlementKey, recipientSessionId }], ts: nowIso(), ...(waitingGuard ? { waitingGuard } : {}) })).immediate();
+  markFlowSettlementDelivered(flowId: string, settlementKey: string, recipientSessionId?: string | null, waitingGuard?: WaitingGuardPatch,
+    opts?: { nonBlocking: boolean; exactRecipient: boolean }): void {
+    this.runImmediateWrite(opts?.nonBlocking, undefined, db =>
+      confirmOutboxDeliveredTx(db, { items: [{ flowId, settlementKey, recipientSessionId }], ts: nowIso(), waitingGuard, exactRecipient: opts?.exactRecipient }));
+  }
+  acknowledgeSyncSettlement(flowId: string, key: string, sid: string) {
+    return retrySettlementWrite(() => this.markFlowSettlementDelivered(flowId, key, sid, undefined, { nonBlocking: true, exactRecipient: true }));
   }
   claimUndeliveredOutbox(
     sessionId: string | null | undefined,

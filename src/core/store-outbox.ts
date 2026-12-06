@@ -1,8 +1,15 @@
 import { Database } from "bun:sqlite";
 import type { FlowUserSteer } from "./types.ts";
-import { assertStoredFlowVersion, hasCol, hasTable, isProcessAliveWithToken, runAppendFlowSteerTx, safeParseArray, safeParseObject } from "./store-schema.ts";
+import { DEFAULT_LEASE_TTL_MS, isSqliteBusyError, assertStoredFlowVersion, hasCol, hasTable, isProcessAliveWithToken, runAppendFlowSteerTx, safeParseArray, safeParseObject } from "./store-schema.ts";
 
-export const OUTBOX_SCHEMA_TABLE =
+const SETTLEMENT_WAITER_TABLE = `CREATE TABLE IF NOT EXISTS flow_settlement_waiters (
+  flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE,
+  recipient_session_id TEXT NOT NULL, run_token TEXT, PRIMARY KEY (flow_id, recipient_session_id));
+  CREATE TRIGGER IF NOT EXISTS clear_previous_flow_waiters AFTER UPDATE OF status, lease_token ON flow_runs
+  WHEN NEW.status = 'cancelled' OR (NEW.status = 'running' AND (OLD.status != 'running' OR OLD.lease_token IS NOT NEW.lease_token))
+  BEGIN DELETE FROM flow_settlement_waiters WHERE flow_id = NEW.flow_id; END;`;
+
+export const OUTBOX_SCHEMA_TABLE = SETTLEMENT_WAITER_TABLE +
   "CREATE TABLE IF NOT EXISTS flow_settlement_outbox (flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, settlement_key TEXT NOT NULL, recipient_session_id TEXT NOT NULL, report_text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', claimed_by TEXT, claimed_pid INTEGER, claimed_start_token TEXT, claimed_at TEXT, delivered_at TEXT, created_at TEXT NOT NULL, PRIMARY KEY (flow_id, settlement_key, recipient_session_id));";
 
 export const OUTBOX_SCHEMA_INDEXES = [
@@ -90,20 +97,83 @@ export function backfillLegacyOutboxTx(db: Database, ts: string): void {
   }
 }
 
+export async function retrySettlementWrite<T>(write: () => T): Promise<T> {
+  const deadline = Date.now() + DEFAULT_LEASE_TTL_MS;
+  for (;;) {
+    try { return write(); }
+    catch (error) {
+      if (!isSqliteBusyError(error) || Date.now() >= deadline) throw error;
+      await Bun.sleep(100);
+    }
+  }
+}
+
+interface WaitedEvent { settlementKey: string; report: string; }
+
+export function openSettlementWait(
+  flowId: string, sessionId: string, runToken: string | null, read: () => Database | null, write: (f: (db: Database) => void) => void,
+) {
+  const sid = normalizeSessionId(sessionId);
+  // Managed runs have a lease identity. A legacy unleased running checkpoint
+  // can at least bind the first event published after this read.
+  const boundary = runToken ? 0 : (read()?.query("SELECT MAX(rowid) AS seq FROM flow_settlement_outbox WHERE flow_id = ?")
+    .get(flowId) as { seq: number | null } | null)?.seq ?? 0;
+  let knownKey: string | null = null;
+  const event = (db: Database | null) => {
+    if (!db) return null;
+    const query = `SELECT settlement_key AS settlementKey, report_text AS report FROM flow_settlement_outbox
+      WHERE flow_id = ? AND `;
+    if (knownKey) return db.query(query + "settlement_key = ? LIMIT 1").get(flowId, knownKey) as WaitedEvent | null;
+    const predicate = runToken ? "run_token = ?" : "run_token IS NULL AND rowid > ?";
+    return db.query(query + predicate + " ORDER BY rowid LIMIT 1").get(flowId, runToken ?? boundary) as WaitedEvent | null;
+  };
+  const subscribe = (db: Database) => {
+    const row = db.query("SELECT status, lease_token, settled_event_key, snapshot_json FROM flow_runs WHERE flow_id = ?")
+      .get(flowId) as { status: string; lease_token: string | null; settled_event_key: string | null; snapshot_json: string } | null;
+    if (!row) throw new Error(`Unknown flowId "${flowId}".`);
+    if (row.status === "running" && row.lease_token === runToken) {
+      db.query("INSERT OR REPLACE INTO flow_settlement_waiters (flow_id, recipient_session_id, run_token) VALUES (?, ?, ?)").run(flowId, sid, runToken);
+      return;
+    }
+    if (!runToken && row.status !== "running" && !event(db)) {
+      const snap = safeParseObject<Parameters<typeof computeSettlementKey>[0]>(row.snapshot_json);
+      if (computeSettlementKey({ ...snap, flowId, status: row.status }) === row.settled_event_key) knownKey = row.settled_event_key;
+    }
+    const result = event(db);
+    if (!result) return;
+    knownKey = result.settlementKey;
+    db.query(`INSERT OR IGNORE INTO flow_settlement_outbox (flow_id, settlement_key, recipient_session_id, report_text, status, created_at, run_token)
+      SELECT flow_id, settlement_key, ?, report_text, 'pending', created_at, run_token
+      FROM flow_settlement_outbox WHERE flow_id = ? AND settlement_key = ? LIMIT 1`).run(sid, flowId, knownKey);
+  };
+  return {
+    event: () => event(read()),
+    subscribe: () => retrySettlementWrite(() => write(subscribe)),
+  };
+}
+
 export function enqueueSettlementOutboxTx(db: Database, input: {
   flowId: string; status: string; settlementKey: string; reportText?: string | null;
-  recipientSessionIds?: readonly string[]; waitingGuard?: WaitingGuardPatch; ts: string;
+  recipientSessionIds?: readonly string[]; waitingGuard?: WaitingGuardPatch; settleWaiters?: boolean; runToken?: string | null; expectedStateVersion?: number; ts: string;
 }): void {
   if (!hasTable(db, "flow_runs") || !hasTable(db, "flow_settlement_outbox")) return;
-  const row = db.query("SELECT mandate_id, goal, role_chain, snapshot_json, origin_session_id, reviser_session_ids FROM flow_runs WHERE flow_id = ?").get(input.flowId) as Record<string, unknown> | null;
-  if (!row) return;
+  const row = db.query(`SELECT mandate_id, goal, role_chain, snapshot_json, origin_session_id, reviser_session_ids, state_version
+    FROM flow_runs WHERE flow_id = ?`).get(input.flowId) as Record<string, unknown> | null;
+  if (!row || (input.expectedStateVersion !== undefined && row.state_version !== input.expectedStateVersion)) return;
   const recipients = collectRecipients(row.origin_session_id != null ? String(row.origin_session_id) : null, row.reviser_session_ids != null ? String(row.reviser_session_ids) : null, input.recipientSessionIds);
+  if (input.settleWaiters) {
+    const waiters = db.query("DELETE FROM flow_settlement_waiters WHERE flow_id = ? AND run_token IS ? RETURNING recipient_session_id")
+      .all(input.flowId, input.runToken ?? null) as { recipient_session_id: string }[];
+    for (const { recipient_session_id: sid } of waiters) if (!recipients.includes(sid)) recipients.push(sid);
+  }
   const report = input.reportText?.trim() || synthesizeFallbackReport(db, input.flowId, input.status, row);
   const primaryOrigin = row.origin_session_id != null ? String(row.origin_session_id) : (recipients[0] ?? "__default__");
   db.query("UPDATE flow_runs SET settled_event_key = ?, settled_report_text = ?, origin_session_id = COALESCE(origin_session_id, ?) WHERE flow_id = ?").run(input.settlementKey, report, primaryOrigin, input.flowId);
   if (input.waitingGuard) applyWaitingGuardTx(db, input.flowId, input.waitingGuard);
-  const stmt = db.query("INSERT INTO flow_settlement_outbox (flow_id, settlement_key, recipient_session_id, report_text, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?) ON CONFLICT(flow_id, settlement_key, recipient_session_id) DO UPDATE SET report_text = excluded.report_text WHERE flow_settlement_outbox.status = 'pending'");
-  for (const sid of recipients) stmt.run(input.flowId, input.settlementKey, sid, report, input.ts);
+  const stmt = db.query(`INSERT INTO flow_settlement_outbox (flow_id, settlement_key, recipient_session_id, report_text, status, created_at, run_token)
+    VALUES (?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT(flow_id, settlement_key, recipient_session_id)
+    DO UPDATE SET report_text = excluded.report_text WHERE flow_settlement_outbox.status = 'pending'`);
+  for (const sid of recipients) stmt.run(input.flowId, input.settlementKey, sid, report, input.ts, input.runToken ?? null);
 }
 
 export function applyWaitingGuardTx(db: Database, flowId: string, guard: WaitingGuardPatch): void {
@@ -146,7 +216,7 @@ export function claimUndeliveredOutboxTx(db: Database, input: {
 
 export function confirmOutboxDeliveredTx(db: Database, input: {
   items: ReadonlyArray<{ flowId: string; settlementKey: string; recipientSessionId?: string | null }>;
-  claimerId?: string; ts: string; waitingGuard?: WaitingGuardPatch;
+  claimerId?: string; ts: string; waitingGuard?: WaitingGuardPatch; exactRecipient?: boolean;
 }): number {
   if (!hasTable(db, "flow_settlement_outbox") || input.items.length === 0) return 0;
   let updated = 0;
@@ -157,7 +227,9 @@ export function confirmOutboxDeliveredTx(db: Database, input: {
     if (input.claimerId && recSid) {
       updated += db.query("UPDATE flow_settlement_outbox SET status = 'delivered', delivered_at = ? WHERE flow_id = ? AND settlement_key = ? AND recipient_session_id = ? AND claimed_by = ?").run(input.ts, it.flowId, it.settlementKey, recSid, input.claimerId).changes;
     } else if (recSid) {
-      updated += db.query("UPDATE flow_settlement_outbox SET status = 'delivered', delivered_at = ? WHERE flow_id = ? AND settlement_key = ? AND (recipient_session_id = ? OR recipient_session_id = '__default__')").run(input.ts, it.flowId, it.settlementKey, recSid).changes;
+      updated += db.query(`UPDATE flow_settlement_outbox SET status = 'delivered', delivered_at = ?
+        WHERE flow_id = ? AND settlement_key = ? AND (recipient_session_id = ? OR (? = 0 AND recipient_session_id = '__default__'))`)
+        .run(input.ts, it.flowId, it.settlementKey, recSid, input.exactRecipient ? 1 : 0).changes;
     } else {
       updated += db.query("UPDATE flow_settlement_outbox SET status = 'delivered', delivered_at = ? WHERE flow_id = ? AND settlement_key = ?").run(input.ts, it.flowId, it.settlementKey).changes;
     }

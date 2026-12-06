@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { recordDiagnostic } from "../core/diagnostics.ts";
+import { computeSettlementKey } from "../core/store.ts";
 import type { PendingInputClassification } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { snapshotFromCheckpoint } from "../flow/state.ts";
@@ -54,13 +55,23 @@ export function extractIncomingHostInput(event: any): { text: string; inputId: s
 export interface SyncWaitHandle { sessionId: string; flowId: string; ws: ManagedWorkspace; detach: (payload: Record<string, unknown>) => void; }
 export type RegisterSyncWait = (handle: Pick<SyncWaitHandle, "flowId" | "detach">) => () => void;
 
-export async function waitWithUserInput<T>(
-  task: Promise<T>, flowId: string, register: RegisterSyncWait, onDetach: () => void,
-): Promise<T | Record<string, unknown>> {
-  let detach!: SyncWaitHandle["detach"];
-  const input = new Promise<Record<string, unknown>>(resolve => { detach = payload => { onDetach(); resolve(payload); }; });
-  const unregister = register({ flowId, detach });
-  try { return await Promise.race([task, input]); } finally { unregister(); }
+export function openSyncWait(flowId: string, register: RegisterSyncWait, onDetach?: () => void) {
+  const input = Promise.withResolvers<Record<string, unknown>>();
+  let state: "waiting" | "detached" | "returning" = "waiting";
+  const unregister = register({ flowId, detach(payload) {
+    if (state !== "waiting") return;
+    state = "detached";
+    onDetach?.();
+    input.resolve(payload);
+  } });
+  const finish = () => {
+    if (state === "waiting") state = "returning";
+    return state === "detached";
+  };
+  return {
+    finish, get detached() { return state === "detached"; },
+    wait<T>(task: Promise<T>) { return Promise.race([task, input.promise]).finally(unregister); },
+  };
 }
 export interface RemoteWatchEntry { flowId: string; sessionId: string; ws: ManagedWorkspace; minRev: number; timer: ReturnType<typeof setInterval>; }
 
@@ -130,6 +141,10 @@ export class FlowInputSyncCoordinator {
       waits.delete(handle);
       if (!waits.size && this.syncWaitsBySession.get(handle.sessionId) === waits) this.syncWaitsBySession.delete(handle.sessionId);
     };
+  }
+
+  hasSyncWait(sessionId: string, ws: ManagedWorkspace, flowId: string): boolean {
+    return [...(this.syncWaitsBySession.get(sessionId) ?? [])].some(wait => wait.ws === ws && wait.flowId === flowId);
   }
 
   onHostUserInput(
@@ -345,28 +360,50 @@ export async function waitForFlowSettlement(
   flowId: string,
   opts: {
     minRev?: number; timeoutMs?: number; signal?: AbortSignal; initialMandateRev?: number; initialGoal?: string;
-    registerSyncWait: RegisterSyncWait; delivery?: Promise<unknown>;
+    sessionId: string; runToken?: string | null; registerSyncWait: RegisterSyncWait; delivery?: Promise<unknown>;
   },
 ): Promise<Record<string, unknown>> {
+  const receipt = ws.store.settlementWait(flowId, opts.sessionId, opts.runToken ?? null);
+  const subscribed = opts.delivery ? opts.delivery.then(() => receipt.subscribe()) : receipt.subscribe();
   let detached = false;
+  const waiting = openSyncWait(flowId, opts.registerSyncWait, () => { detached = true; });
   const poll = async () => {
-    await opts.delivery;
+    await subscribed;
     const deadline = Date.now() + (opts.timeoutMs ?? 180_000);
     while (Date.now() < deadline) {
       if (detached) return {};
       if (opts.signal?.aborted) break;
       if (ws.store.isClosed()) break;
       const cp = ws.store.getFlowCheckpoint(flowId);
-      if (cp && cp.status !== "running") {
+      const observed = receipt.event();
+      const snap = cp && snapshotFromCheckpoint(cp, ws.cwd);
+      const acknowledge = async () => {
+        if (waiting.finish() || !observed) return;
+        try { await ws.store.acknowledgeSyncSettlement(flowId, observed.settlementKey, opts.sessionId); } catch { /* Reopen can replay it. */ }
+      };
+      if (observed && (!snap || computeSettlementKey(snap) !== observed.settlementKey || cp?.settledEventKey !== observed.settlementKey)) {
+        await acknowledge();
+        return { cwd: ws.cwd, flowId, deliveryState: "settlement_report", settlementKey: observed.settlementKey, settlementReport: observed.report };
+      }
+      const differentRun = cp?.status === "running" ? cp.leaseToken !== opts.runToken
+        : Boolean(snap && cp?.settledEventKey && computeSettlementKey(snap) === cp.settledEventKey);
+      if (opts.runToken && !observed && differentRun) {
+        waiting.finish();
+        return { cwd: ws.cwd, flowId, waitSuperseded: true, reason: "The observed run ended without a settlement report before another run took over." };
+      }
+      if (cp && snap && cp.status !== "running") {
         const mandate = ws.store.getMandate(cp.mandateId);
         if (!opts.minRev || !mandate || mandate.rev >= opts.minRev) {
-          const snap = snapshotFromCheckpoint(cp, ws.cwd);
           const finalEnvelope = cp.lastHandoffId ? ws.store.getHandoff(cp.lastHandoffId) : null;
-          return enrichAuthoritativeFlowPayload(
+          const result = enrichAuthoritativeFlowPayload(
             ws,
-            decorateFlowDeliveryPayload({ cwd: ws.cwd, ...snap, finalEnvelope }),
+            decorateFlowDeliveryPayload({
+              cwd: ws.cwd, ...snap, finalEnvelope, ...(cp.status === "waiting_input" && cp.waitingQuestionKey ? { questionKey: cp.waitingQuestionKey } : {}),
+            }),
             { flowId, mandateId: cp.mandateId, initialMandateRev: opts.initialMandateRev, initialGoal: opts.initialGoal },
           );
+          await acknowledge();
+          return result;
         }
       }
       await new Promise((r) => setTimeout(r, 120));
@@ -375,5 +412,7 @@ export async function waitForFlowSettlement(
     const snap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : ws.room.getSnapshot();
     return enrichAuthoritativeFlowPayload(ws, { cwd: ws.cwd, ...snap, waitTimedOut: true }, { flowId });
   };
-  return waitWithUserInput(poll(), flowId, opts.registerSyncWait, () => { detached = true; });
+  const result = await waiting.wait(poll());
+  await subscribed;
+  return result;
 }

@@ -4,7 +4,7 @@ import { resumeFlow } from "./flow-resume.ts";
 import { checkFlowCapacity, FlowCapacityError } from "./flow-runtime-policy.ts";
 import { authorizeBudgetTool, checkpointBudgetPause } from "./budget-authority.ts";
 import { canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
-import { computeSettlementKey, ProjectBusyError, projectDeadCheckpointAsInterrupted } from "../core/store.ts";
+import { ProjectBusyError, projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import type { FlowMachineState } from "../core/types.ts";
 import { appendBoardEntrySafe, PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { isCheckpointResumable, parseDirectedSteer, snapshotFromCheckpoint } from "../flow/state.ts";
@@ -51,13 +51,6 @@ const toolError = (error: unknown) =>
     : toolResult({ error: error instanceof Error ? error.message : String(error) }, true);
 
 export { executeCancelFlow } from "./flow-control.ts";
-
-const markSettledOutboxDelivered = (ws: ManagedWorkspace, flowId: string, sid: string, settled: Record<string, unknown>): void => {
-  if (settled.detachedOnUserInput || settled.waitTimedOut || ws.store.isClosed()) return;
-  const cpDone = ws.store.getFlowCheckpoint(flowId);
-  const sk = cpDone ? computeSettlementKey(snapshotFromCheckpoint(cpDone, ws.cwd)) : null;
-  if (sk) { try { ws.store.markFlowSettlementDelivered(flowId, sk, sid); } catch {} }
-};
 
 type RegisterToolFn = (input: {
   name: string;
@@ -283,8 +276,12 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
             return res;
           };
           if (params.wait === true) {
-            const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, signal, registerSyncWait, delivery: post() });
-            markSettledOutboxDelivered(targetWs, resolvedFlowId, sid, settled);
+            const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, {
+              minRev: scopeRev.mandate?.rev, signal, sessionId: sid, runToken: prevCp?.leaseToken, registerSyncWait, delivery: post(),
+            });
+            if (settled.detachedOnUserInput || settled.waitTimedOut) {
+              hub.watchRemoteFlowSettlement(targetWs, resolvedFlowId, sid, scopeRev.mandate?.rev ?? 1, originWs, ctx);
+            }
             return toolResult({ ok: true, ...scopeMeta, ...settled });
           }
           const res = await post();
@@ -310,8 +307,10 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
           const dec = decorateFlowDeliveryPayload({ ok: true, steerId: appended.steerId, ...scopeMeta, ...(resumed as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) });
           return toolResult(background ? dec : enrichAuthoritativeFlowPayload(targetWs, dec, { flowId: resolvedFlowId, mandateId: liveCp.mandateId }));
         }
-        if (params.wait === true && liveCp.status === "running") {
-          const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, { minRev: scopeRev.mandate?.rev, timeoutMs: hub.remoteWaitTimeoutMs, signal, registerSyncWait });
+        if (params.wait === true && (liveCp.status === "running" || prevCp?.status === "running")) {
+          const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, {
+            minRev: scopeRev.mandate?.rev, timeoutMs: hub.remoteWaitTimeoutMs, signal, sessionId: sid, runToken: prevCp?.leaseToken, registerSyncWait,
+          });
           if (settled.detachedOnUserInput) {
             hub.watchRemoteFlowSettlement(targetWs, resolvedFlowId, sid, scopeRev.mandate?.rev ?? 1, originWs, ctx);
             return toolResult({ ok: true, steerId: appended.steerId, ...scopeMeta, ...settled });
@@ -320,7 +319,6 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
             hub.watchRemoteFlowSettlement(targetWs, resolvedFlowId, sid, scopeRev.mandate?.rev ?? 1, originWs, ctx);
             return toolResult({ ok: true, steerId: appended.steerId, ...scopeMeta, ...settled, deliveryState: "watching_remote_settlement", deliveryNote: "Revised Flow is still running after sync wait timeout; background settlement subscription is active and will deliver the final verified result automatically once finished." });
           }
-          markSettledOutboxDelivered(targetWs, resolvedFlowId, sid, settled);
           return toolResult({ ok: true, steerId: appended.steerId, ...scopeMeta, ...settled });
         }
         if (liveCp.status === "running") {

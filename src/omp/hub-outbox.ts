@@ -185,6 +185,12 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         }
         continue;
       }
+      // This caller may still receive the complete result through its explicit wait.
+      const held = records.filter(r => hub().inputSync.hasSyncWait(originWs.getSessionId(ctx), ws, r.flowId));
+      if (held.length) {
+        write({ kind: "release", ws, records: held });
+        records = records.filter(r => !held.includes(r));
+      }
       checked.push(scan);
       for (const r of records) {
         const item = {

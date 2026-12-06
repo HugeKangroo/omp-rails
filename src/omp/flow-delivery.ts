@@ -322,30 +322,26 @@ export function buildAtomicSettlementSeed(input: {
 
 export async function settleManagedFlowOutcome(input: {
   ws: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; flowId: string; mandate: Mandate; roleChain: string[];
-  isBackground: boolean; onBackgroundFlowSettled?: (s: BackgroundFlowSettlement) => void; result?: FlowRunResult; error?: unknown;
+  isBackground: boolean; finishWait?: () => boolean; onBackgroundFlowSettled?: (s: BackgroundFlowSettlement) => void; result?: FlowRunResult; error?: unknown;
   preExistingWaitingIds?: readonly string[]; recipientSessionId?: string;
-}): Promise<void> {
-  const { ws, originWs, ctx, flowId, roleChain, isBackground, onBackgroundFlowSettled, result, error } = input;
+}): Promise<string | undefined> {
+  const { ws, originWs, ctx, flowId, roleChain, onBackgroundFlowSettled, result, error } = input;
   const mandate = (!ws.store.isClosed() ? ws.store.getMandate(input.mandate.id) : null) ?? input.mandate;
   const makeSeed = (snap: FlowRoomSnapshot) => buildAtomicSettlementSeed({ ...input, targetWs: ws, mandate, snap });
-  if (isBackground) {
-    const committed = await ws.room.settleBackground(result ? { result } : { error }, ctx, makeSeed);
-    if (!committed.seed) return;
-    const { saved, seed, snap } = committed;
-    if (snap.status === "cancelled" || (snap.status === "interrupted" && snap.reason?.startsWith("Paused by user"))) return;
+  const { saved, seed, snap } = await ws.room.settleBackground(result ? { result } : { error }, ctx, makeSeed);
+  // Once the committed result wins the wait, further input cannot take its place.
+  const detached = input.finishWait?.();
+  if (!seed || snap.status === "cancelled" || (snap.status === "interrupted" && snap.reason?.startsWith("Paused by user"))) return;
+  if (input.isBackground || detached) {
     onBackgroundFlowSettled?.({
       targetWs: ws, originWs, ctx, flowId, mandate, roleChain, seed, committedVersion: saved.stateVersion,
       ...(saved.settledEventKey === seed.settlementKey ? { alreadyPersistedOutboxKey: seed.settlementKey } : {}),
       ...(result ? { result } : {}), ...(error !== undefined ? { error } : {}),
     });
-    return;
+  } else if (!ws.store.isClosed()) {
+    try { await ws.store.acknowledgeSyncSettlement(flowId, seed.settlementKey, input.recipientSessionId ?? originWs.getSessionId(ctx)); } catch { /* Keep pending for replay. */ }
   }
-  let key: string | undefined;
-  const capture = (snap: FlowRoomSnapshot) => { const seed = makeSeed(snap); key = seed?.settlementKey; return seed; };
-  if (result) ws.room.finishFlow(result, ctx, capture); else ws.room.failFlow(error, ctx, capture);
-  if (key && !ws.store.isClosed()) {
-    try { ws.store.markFlowSettlementDelivered(flowId, key, input.recipientSessionId ?? originWs.getSessionId(ctx)); } catch {}
-  }
+  return seed.waitingQuestionKey ?? undefined;
 }
 
 export type WaitingCursor = Pick<UserTranscriptCursor, "count" | "lastUserTurnKey">;

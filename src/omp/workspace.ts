@@ -1,7 +1,7 @@
 import path from "node:path";
 import { checkFlowCapacity, reviewPolicyDefaults } from "./flow-runtime-policy.ts";
 import { hostTrust, modelSettingsReader, type OmpHostContext } from "./host-adapter.ts";
-import { waitWithUserInput, type RegisterSyncWait, type SyncWaitHandle } from "./flow-input-sync.ts";
+import { openSyncWait, type RegisterSyncWait, type SyncWaitHandle } from "./flow-input-sync.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { loadProjectDocSyncRules, type DocSyncRule } from "../core/doc-drift.ts";
 import { canRoleDispatch, isCompanionTool, isInternalRole, resolveRoleActiveTools } from "../core/policy.ts";
@@ -272,7 +272,6 @@ export function createManagedWorkspace(
     graphSpec?: FlowGraphSpec; graphValidation?: GraphValidationResult; resumeGraph?: boolean; resumeTargetNodeId?: string; resumeReplyText?: string;
     preExistingWaitingIds?: string[]; continueAcceptedReply?: boolean;
   }, register?: RegisterSyncWait): Promise<FlowRunResult | Record<string, unknown>> => {
-    let isBackground = background;
     const toolSignal = execInput.signal, foreground = new AbortController();
     const abort = () => foreground.abort(toolSignal?.reason);
     if (toolSignal?.aborted) abort();
@@ -280,13 +279,17 @@ export function createManagedWorkspace(
     const signal = combineAbortSignals(foreground.signal, room.getAbortSignal());
     const roleChain = execInput.graphSpec ? execInput.graphSpec.nodes.map((n) => n.id) : execInput.roles.map((r) => r.id);
     const recipientSessionId = originWs.getSessionId(fCtx);
+    const releaseSignal = () => toolSignal?.removeEventListener("abort", abort);
+    const hostRegister = hooks?.registerSyncWait;
+    const registerWait = register ?? (hostRegister && (h => hostRegister({ ...h, sessionId: recipientSessionId, ws })));
+    const wait = !background && registerWait ? openSyncWait(flowId, registerWait, releaseSignal) : undefined;
     ws.syncStatusBar(fCtx);
     const taskPromise = (async () => {
       const settle = (res?: FlowRunResult, err?: unknown) => {
         if (store.isClosed()) throw new Error("Cannot settle a Flow after its workspace closed.");
         return settleManagedFlowOutcome({
           ws, originWs, ctx: fCtx, flowId, mandate: execInput.mandate, roleChain, recipientSessionId,
-          isBackground, onBackgroundFlowSettled: hooks?.onBackgroundFlowSettled,
+          isBackground: background || Boolean(wait?.detached), finishWait: wait?.finish, onBackgroundFlowSettled: hooks?.onBackgroundFlowSettled,
           ...(execInput.preExistingWaitingIds ? { preExistingWaitingIds: execInput.preExistingWaitingIds } : {}),
           ...(res ? { result: res } : {}), ...(err !== undefined ? { error: err } : {}),
         }).catch(error => {
@@ -362,16 +365,12 @@ export function createManagedWorkspace(
         await settle(undefined, err);
         throw err;
       }
-      await settle(result);
-      return result;
+      const questionKey = await settle(result);
+      return questionKey ? { ...result, questionKey } : result;
     })().finally(() => ws.syncStatusBar(fCtx));
     inFlightTasks.add(taskPromise);
     void taskPromise.finally(() => { inFlightTasks.delete(taskPromise); }).catch(() => {});
-    const releaseSignal = () => toolSignal?.removeEventListener("abort", abort);
-    const hostRegister = hooks?.registerSyncWait;
-    const registerWait = register ?? (hostRegister && (h => hostRegister({ ...h, sessionId: recipientSessionId, ws })));
-    if (background || !registerWait) return taskPromise.finally(releaseSignal);
-    return waitWithUserInput(taskPromise, flowId, registerWait, () => { isBackground = true; releaseSignal(); }).finally(releaseSignal);
+    return (wait?.wait(taskPromise) ?? taskPromise).finally(releaseSignal);
   };
 
   const requireCapacity = (origin?: ManagedWorkspace) => {

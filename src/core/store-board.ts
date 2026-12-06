@@ -267,9 +267,10 @@ export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoin
     }
   }
   const ob = options?.settlementOutbox;
+  const runToken = existingRow?.lease_token != null ? String(existingRow.lease_token) : null;
   if (ob && ob.settlementKey) {
     enqueueSettlementOutboxTx(db, {
-      flowId: cp.flowId, status: cp.status, settlementKey: ob.settlementKey, reportText: ob.reportText, recipientSessionIds: ob.recipientSessionIds,
+      flowId: cp.flowId, status: cp.status, settlementKey: ob.settlementKey, settleWaiters: true, runToken, reportText: ob.reportText, recipientSessionIds: ob.recipientSessionIds,
       ...(cp.status === "waiting_input" && (ob.waitingQuestionKey !== undefined || ob.waitingUserMsgCount !== undefined || ob.waitingLastUserTurnKey !== undefined)
         ? { waitingGuard: { waitingQuestionKey: ob.waitingQuestionKey, waitingUserMsgCount: ob.waitingUserMsgCount, waitingLastUserTurnKey: ob.waitingLastUserTurnKey, ...(ob.preserveExistingWaitingGuard ? { preserveExistingWaitingGuard: true } : {}) } } : {}),
       ts: cp.updatedAt,
@@ -277,7 +278,9 @@ export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoin
   } else if (OUTBOX_SETTLEABLE_STATUSES.has(cp.status) && (!existingRow || String(existingRow.status) === "running")) {
     const ps = safeParseObject<{ stages?: unknown[]; graphSnapshot?: any; reason?: string }>(nextSnap) ?? {};
     const autoKey = computeSettlementKey({ flowId: cp.flowId, status: cp.status, stages: ps.stages, graphSnapshot: ps.graphSnapshot, reason: ps.reason }) ?? `${cp.flowId}:${cp.status}:${ps.stages?.length ?? 0}`;
-    enqueueSettlementOutboxTx(db, { flowId: cp.flowId, status: cp.status, settlementKey: autoKey, ts: cp.updatedAt });
+    enqueueSettlementOutboxTx(db, { flowId: cp.flowId, status: cp.status, settlementKey: autoKey, settleWaiters: true, runToken, ts: cp.updatedAt });
+  } else if (cp.status !== "running") {
+    db.query("DELETE FROM flow_settlement_waiters WHERE flow_id = ?").run(cp.flowId);
   }
   if (cp.status !== "running" && activeLease && activeLease.flow_id === cp.flowId) {
     const canRelease = hasExplicitToken ? activeLease.lease_token === callerToken : activeLease.owner_pid === process.pid;

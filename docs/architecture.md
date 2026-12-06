@@ -90,7 +90,7 @@ OMP 原生压缩完成后，前台在系统提示尾部追加当前 Mandate，�
 | 任务是否结束，用户是否已知晓 | 活跃时看运行控制与实时事件，重开后看检查点与外部副作用。另查 `flow_settlement_outbox` 和收件会话记录 | 结算、入队、发送、确认、用户答复分别可能失败 |
 | 长作业是否仍在运行 | `jobs`、PID 与启动指纹、输出和退出证据 | 作业存活、可重新观察与能恢复原专员会话是不同能力 |
 
-每个目标项目使用 `.omp-enhance/state.sqlite`。当前有 15 张业务表，含上表之外的 `epistemic_items`、`flow_board_events`、`flow_settlements`、`flow_workspace_baselines` 和 `transcript_files`。表结构、迁移和索引以 `src/core/store*.ts` 及 `src/core/transcript-storage.ts` 为准。进程中的 Hub、房间、会话池和 UI 缓存服务于协调与展示。重启后需重新核对持久化状态和真实副作用。
+每个目标项目使用 `.omp-enhance/state.sqlite`。当前有 16 张业务表，含上表之外的 `epistemic_items`、`flow_board_events`、`flow_settlements`、`flow_workspace_baselines`、`flow_settlement_waiters` 和 `transcript_files`。表结构、迁移和索引以 `src/core/store*.ts` 及 `src/core/transcript-storage.ts` 为准。进程中的 Hub、房间、会话池和 UI 缓存服务于协调与展示。重启后需重新核对持久化状态和真实副作用。
 
 ### 插话、等待与恢复
 
@@ -105,7 +105,7 @@ OMP 原生压缩完成后，前台在系统提示尾部追加当前 Mandate，�
 
 - **执行租约。** 区分读、隔离 worktree 写和项目独占等作用域。检查点写入时支持核对预期 `lease_token`、`state_version`，释放时核对相应持有条件。不同 API 的保护参数有差别，改动时沿实际调用链确认传参。遇 `LeaseLostError` 应停止旧持有者写入并重读。心跳过期后接管还要检查旧进程及外部副作用。
 - **跨窗留言。** 通过追加记录传给持有者，避免另一窗口用旧快照覆盖任务。区分 `saved_pending_delivery` 与 `delivered_to_stage`。持有者拉取、消费并记录位置，重启或竞争时需复验是否遗漏或重复。
-- **结算通知。** Outbox 持久化待投结果，Hub 按收件会话领取、发送并确认，尝试利用分支 `details.eventIds` 去重。前台忙、发送失败、释放争锁、确认失败、分支变化与重开需分别验证。缺少收件证据时仍可能漏发或重复，不能承诺严格一次送达。
+- **结算通知。** 显式等待当前轮结算的会话登记为一次性收件人，结算入队时消费登记。同步工具按运行租约取得结果并确认本会话的收件。检查点已前移时返回本轮已存报告，插话脱身后由 Outbox 投递。Outbox 持久化待投结果，Hub 按收件会话领取、发送并确认，尝试利用分支 `details.eventIds` 去重。前台忙、发送失败、释放争锁、确认失败、分支变化与重开需分别验证。缺少收件证据时仍可能漏发或重复，不能承诺严格一次送达。
 - **长作业。** 常规命令和短异步工作优先走原生工具。需要跨进程追踪时，`enhance_job` 先预登记，派生等待子进程，记录 PID 与启动指纹，再经标准输入发送 `GO` 放行。相容请求可用 `idempotencyKey` 复用。检查握手失败、结果回收和进程组清理。外部进程可独立存活，所有前台退出后没有常驻 Flow 调度保证。
 
 ## 4. 项目信任、执行隔离与证据强度
