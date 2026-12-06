@@ -16,7 +16,8 @@ test("a peer's pre-question input cannot reset a persisted fuse; a new main-sess
   const origin = createWorkspaceHub({ cwd }, opts);
   const replies: Array<string | undefined> = [];
   const tools = new Map<string, any>();
-  const pi = { cwd, registerTool: (tool: any) => tools.set(tool.name, tool), getActiveTools: () => [], getAllTools: () => [] };
+  const delivered: any[] = [];
+  const pi = { cwd, sendMessage(msg: any) { delivered.push({ type: "message", message: { role: "custom", ...msg } }); }, registerTool: (tool: any) => tools.set(tool.name, tool), getActiveTools: () => [], getAllTools: () => [] };
   const peer = createWorkspaceHub(pi, { ...opts, runnerFactory: () => ({
     async runRoleTurn(step) {
       replies.push(step.replyText);
@@ -42,19 +43,19 @@ test("a peer's pre-question input cannot reset a persisted fuse; a new main-sess
       flowId, goal, mandateId: mandate.id, roleChain: ["reviewer"], currentIndex: 0, repairRound: 0, maxRepairRounds: 0,
       lastHandoffId: null, status: "waiting_input", updatedAt: endedAt, originSessionId: "owner", graphSpecJson: JSON.stringify(spec),
       machineStateJson: JSON.stringify(state), snapshotJson: JSON.stringify({ endedAt }),
-    });
+    }, { settlementOutbox: { settlementKey: "Q1", reportText: "Which format?", recipientSessionIds: ["owner", "peer"] } });
     if (!cp?.settledEventKey) throw new Error("Waiting fixture did not persist its settlement key");
     const message = "Plain text";
     let timestamp: number | undefined;
     const ctx = { cwd, sessionManager: { getSessionId: () => "peer", getBranch: () => [
-      { type: "message", id: "choice", message: { role: "user", content: message, timestamp } },
+      { type: "message", id: "choice", message: { role: "user", content: message, timestamp } }, ...delivered,
     ] } };
     expect(peer.getWorkspace(ctx).store).not.toBe(ws.store);
     const answer = async () => {
       const result = await tools.get("enhance_flow_control").execute("call", { action: "resume", flowId, nodeId, message, wait: true }, undefined, undefined, ctx);
       return JSON.parse(result.content[0].text);
     };
-    for (timestamp of [issued - 1, issued, undefined]) {
+    for (timestamp of [issued - 1, issued, issued + 600_000, undefined]) {
       expect(await answer()).toMatchObject({ resumed: false });
       expect(ws.store.getFlowCheckpoint(flowId)).toEqual(cp);
       expect(ws.store.listFlowSteers(flowId)).toBeEmpty();
@@ -71,6 +72,15 @@ test("a peer's pre-question input cannot reset a persisted fuse; a new main-sess
     timestamp = issued + 1;
     const allBranches = { ...ctx, sessionManager: { getSessionId: () => "peer", getEntries: withReceipt } };
     expect(peer.isSelfResumeBlockedDuringWakeup(flowId, allBranches)).toBe(true);
+    peer.inputSync.observeHostTurnEvent("peer", "message_end", ctx.sessionManager.getBranch()[0], ctx);
+    expect(peer.isSelfResumeBlockedDuringWakeup(flowId, ctx)).toBe(false);
+    expect(peer.replayUndeliveredSettlements(ctx)).toBe(1);
+    expect(delivered[0]?.message.details.triggerTurn).toBe(false);
+    expect(peer.isSelfResumeBlockedDuringWakeup(flowId, ctx)).toBe(false);
+    const onlyReceipt = { cwd, sessionManager: { getSessionId: () => "events-only", getBranch: () => delivered } };
+    peer.inputSync.observeHostTurnEvent("events-only", "message_end", delivered[0], onlyReceipt);
+    expect(peer.inputSync.getNonHumanTurnOrigin("events-only", onlyReceipt)).toBe("unknown");
+    expect(peer.isSelfResumeBlockedDuringWakeup(flowId, onlyReceipt)).toBe(true);
     expect((await answer()).status).toBe("waiting_input");
     expect(replies).toEqual([message]);
     const saved = JSON.parse(ws.store.getFlowCheckpoint(flowId)!.machineStateJson!);

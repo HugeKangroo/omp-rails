@@ -271,3 +271,13 @@ test("a revision after quote verification invalidates the proxy before any recei
     expect(f.receipts.some(r => r.includes("已代答"))).toBe(false);
   } finally { peer.close(); }
 });
+
+test("a main-session reply preserves the user's time zone when the tool paraphrases the date", async () => {
+  const f = await waiting(false, "off"), original = "Friday at 16:00 UTC+8.";
+  f.messages.push({ role: "user", content: original });
+  f.release.resolve();
+  expect((await f.answer({ message: "Friday at 16:00.", wait: true }, null)).status).toBe("completed");
+  expect(f.replies).toEqual([original]);
+  expect(f.store.listFlowSteers(flowId).map(s => s.text)).toContain(original);
+  expect(f.store.listFlowBoardEvents(flowId).filter(e => e.kind === "user_steer" && e.speaker === "user").map(e => e.text)).toContain(original);
+});

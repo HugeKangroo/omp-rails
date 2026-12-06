@@ -18,6 +18,7 @@ import type { FlowMonitorTarget } from "../ui/flow-room.ts";
 import { collectAllWorkspaceFlowSummaries } from "./flow-delivery.ts";
 import { FlowInputSyncCoordinator } from "./flow-input-sync.ts";
 import { collectTrustedPeerProjectRoles, collectWorkspaceFlowSnapshots, persistSecondaryProject, readHubProjectsMap, resolveHubProjectsFilePath, type HubFlowSummary } from "./hub-helpers.ts";
+import type { HostUserReply } from "./turn-origin.ts";
 import { evaluateWorkspaceTrust, grantProjectTrust, resolveTrustedProjectsFilePath, revokeProjectTrust } from "./trust.ts";
 import { createManagedWorkspace, type ManagedWorkspace } from "./workspace.ts";
 
@@ -50,6 +51,7 @@ export interface WorkspaceHub {
   flushPendingWakeups(ctx?: any): void;
   replayUndeliveredSettlements(ctx: any, originWs?: ManagedWorkspace): number;
   watchRemoteFlowSettlement(targetWs: ManagedWorkspace, flowId: string, sessionId: string, minRev: number, originWs: ManagedWorkspace, ctx: any): void;
+  waitingUserTurn(flowId: string, ctx?: any): { blocked: boolean; reply: HostUserReply | undefined };
   isSelfResumeBlockedDuringWakeup(flowId: string, ctx?: any): boolean;
   hydrateTrackedWorkspaces(originWs: ManagedWorkspace, ctx?: any): ManagedWorkspace[];
   collectTrustedPeerRoles(originWs: ManagedWorkspace, ctx?: any): TrustedPeerRoleGroup[];
@@ -216,6 +218,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     replayUndeliveredSettlements: outbox.replayUndeliveredSettlements,
     watchRemoteFlowSettlement: outbox.watchRemoteFlowSettlement,
     isSelfResumeBlockedDuringWakeup: outbox.isSelfResumeBlockedDuringWakeup,
+    waitingUserTurn: outbox.waitingUserTurn,
     hydrateTrackedWorkspaces(originWs, ctx): ManagedWorkspace[] {
       hydrateTrackedProjectsFor(primaryCwd, ctx, true);
       if (originWs.cwd !== primaryCwd) hydrateTrackedProjectsFor(originWs.cwd, ctx, true);

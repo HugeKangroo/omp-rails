@@ -95,6 +95,7 @@ export class FlowInputSyncCoordinator {
   private readonly turns = new ForegroundTurns();
 
   isBtwTurn(sessionId: string): boolean { return this.turns.isBtwTurn(sessionId); }
+  getBoundUserReply(sessionId: string) { return this.turns.currentReply(sessionId); }
   getNonHumanTurnOrigin(sessionId: string, ctx?: any) { return this.turns.origin(sessionId, ctx); }
 
   private bindInput(sessionId: string, text: string, phase: "starting" | "bound"): string | undefined {

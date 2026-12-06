@@ -8,7 +8,7 @@ import { getUnmetResumeDependencies } from "../flow/machine-helpers.ts";
 import { type ConfirmedResume, isCheckpointResumable, parseDirectedSteer } from "../flow/state.ts";
 import { migrateLegacySubStateMachine, resolveLegacyTargetNodeId } from "../flow/workflow.ts";
 import { authorizeBudgetTool, readCheckpointMachine } from "./budget-authority.ts";
-import { captureUserTranscriptCursor, enrichAuthoritativeFlowPayload, isHostSubagentSession } from "./flow-delivery.ts";
+import { enrichAuthoritativeFlowPayload, isHostSubagentSession } from "./flow-delivery.ts";
 import { classifyBusyUserInput } from "./flow-input-sync.ts";
 import { checkFlowCapacity } from "./flow-runtime-policy.ts";
 import { areWaitingNodesSingleGroup, collectResumableFlowCandidates, decorateFlowDeliveryPayload, persistHeldHumanDecision } from "./hub-helpers.ts";
@@ -83,7 +83,8 @@ export async function resumeFlow(input: {
   const targetWaitIds = reqNodeId ? [reqNodeId] : waitingIds;
   const budgetPause = persistedMachine && getBudgetPause(persistedMachine);
   if (direct && waitingNow) throw new Error("请在主会话对话中回复待答问题。");
-  const proxyTurn = !direct && (Boolean(nonHumanOrigin) || (waitingNow && hub.isSelfResumeBlockedDuringWakeup(targetFlowId, ctx)));
+  const userTurn = !direct && waitingNow && !nonHumanOrigin ? hub.waitingUserTurn(targetFlowId, ctx) : undefined;
+  const proxyTurn = Boolean(nonHumanOrigin || userTurn?.blocked);
   if (proxyTurn) {
     const context = { started: false, resumed: false, ok: false, awaitingUserReply: true, cwd: targetWs.cwd, flowId: targetFlowId, status: cp?.status };
     const barred = nonHumanOrigin && nonHumanOrigin !== "extension" ? `来源 ${nonHumanOrigin} 无代答权限`
@@ -108,20 +109,22 @@ export async function resumeFlow(input: {
   }
   if (!confirmed && waitingNow && cp?.stateVersion !== undefined) confirmed = { expectedVersion: cp.stateVersion };
   const proxyAnswer = confirmed?.proxy?.evidence;
-  const resumeCursor = !direct && waitingNow && !proxyTurn ? captureUserTranscriptCursor(ctx) : null;
-  if (waitingNow && resumeCursor && resumeCursor.count > 0 && classifyBusyUserInput(resumeCursor.lastUserText) === "query") {
+  const humanReply = !proxyTurn && userTurn?.reply?.text ? userTurn.reply : undefined;
+  if (humanReply && classifyBusyUserInput(humanReply.text) === "query") {
     return toolResult({
       started: false, resumed: false, awaitingUserReply: true, queryNotAnswer: true, cwd: targetWs.cwd, flowId: targetFlowId,
-      status: cp?.status ?? "waiting_input", actualUserMessage: resumeCursor.lastUserText,
-      error: `Latest user message (${JSON.stringify(resumeCursor.lastUserText)}) is a progress query, not an answer to the pending question. Report status and wait for the user's explicit answer.`,
+      status: cp?.status ?? "waiting_input", actualUserMessage: humanReply.text,
+      error: `Latest user message (${JSON.stringify(humanReply.text)}) is a progress query, not an answer to the pending question. Report status and wait for the user's explicit answer.`,
     }, true);
   }
   const rawQueuedSteers = !msg && waitingNow && cp?.status !== "cancelled" && !targetWs.store.isClosed() ? targetWs.store.listFlowSteers(targetFlowId, { unconsumedOnly: true }) : [];
   const queuedSteers = rawQueuedSteers.filter(s => s.source !== "coordinator" && (!hasHumanWaiting || s.steerId?.startsWith("reply-")));
-  const replyMessage = proxyAnswer ? formatProxyAnswer(msg!, proxyAnswer) : msg;
+  // The tool identifies which question is being answered. The host owns the words attributed to the user.
+  const requestedReply = msg && waitingNow ? humanReply?.text : msg;
+  const replyMessage = proxyAnswer ? formatProxyAnswer(msg!, proxyAnswer) : requestedReply;
   const effectiveReplyText = replyMessage ?? (queuedSteers.length > 0 ? queuedSteers.map((s) => s.text).join("\n") : undefined);
   if (budgetPause && (budgetDecision(persistedMachine!, effectiveReplyText, reqNodeId) === "unclear"
-    || (!direct && !authorizeBudgetTool(hub, targetFlowId, ctx, { action: "resume", reply: effectiveReplyText })))) {
+    || (!direct && !authorizeBudgetTool(hub, targetFlowId, ctx, { action: "resume", reply: msg ?? effectiveReplyText })))) {
     return toolResult({
       started: false, resumed: false, held: true, awaitingUserReply: true,
       flowId: targetFlowId, status: "waiting_input",
@@ -175,7 +178,7 @@ export async function resumeFlow(input: {
   const denied = checkFlowCapacity(originWs.settings, targetWs.settings, hub.getAllFlowSummaries());
   if (denied) return toolResult({ ...denied.payload(), cwd: targetWs.cwd, flowId: targetFlowId, savedReply: false }, true);
   let savedReply = false;
-  const consumedKey = resumeCursor && resumeCursor.count > 0 ? resumeCursor.lastUserTurnKey : null;
+  const consumedKey = humanReply?.key;
   const replySteerIds: string[] = queuedSteers.map((s) => s.steerId).filter((s): s is string => Boolean(s));
   if (replyMessage) {
     const { text: steerText, targetRole } = parseDirectedSteer(replyMessage);

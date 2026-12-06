@@ -97,7 +97,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       delivered = typeof pi?.sendMessage === "function" && pi.sendMessage(
         {
           customType: "omp-enhance-flow-event", content, display: false, excludeFromContext: false,
-          ...(eventIds?.length ? { details: { eventIds, ...(Object.keys(waitingCursors).length ? { waitingCursors } : {}) } } : {}),
+          ...(eventIds?.length ? { details: { eventIds, triggerTurn: shouldWake, ...(Object.keys(waitingCursors).length ? { waitingCursors } : {}) } } : {}),
         },
         { triggerTurn: shouldWake, deliverAs: "followUp" },
       ) !== false;
@@ -286,41 +286,53 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       });
     };
 
-  function isSelfResumeBlockedDuringWakeup(flowId: string, ctx?: any): boolean {
+  function waitingUserTurn(flowId: string, ctx?: any) {
     const ws = hub().findWorkspaceByFlowId(flowId, ctx) ?? (ctx ? hub().getWorkspace(ctx) : undefined);
     const sid = ws ? session(ws, ctx) : "__default__";
     const cp = ws && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
     const origin = !cp?.originSessionId || sid === normalizeRecipientSessionId(cp.originSessionId);
     const peerWaiting = !origin && (cp?.status === "waiting_input" || cp?.cancelledFromStatus === "waiting_input");
     const current = captureUserTranscriptCursor(ctx, peerWaiting);
-    if (!current) return peerWaiting;
-    if (cp?.waitingConsumedTurnKey === current.lastUserTurnKey) return true;
-    if (!origin && current.count === 0) return true;
-    if (peerWaiting) {
-      const endedAt = safeParseObject<{ endedAt?: string }>(cp.snapshotJson)?.endedAt;
-      const issuedAt = Date.parse(endedAt ?? cp.updatedAt);
-      const at = current.lastUserAt;
-      if (at !== undefined && (at < issuedAt || at > Date.now())) return true;
-      // The in-memory emission may belong to another branch of this session.
-      const receipt = cp.settledEventKey && branchWaitingCursor(ctx, flowId, cp.settledEventKey);
-      if (receipt) return current.count <= receipt.count || current.lastUserTurnKey === receipt.lastUserTurnKey;
-      return !(at !== undefined && at > issuedAt);
+    const endedAt = cp && safeParseObject<{ endedAt?: string }>(cp.snapshotJson)?.endedAt;
+    const issuedAt = cp ? Date.parse(endedAt ?? cp.updatedAt) : undefined;
+    const reply = current?.count ? { text: current.lastUserText, key: current.lastUserTurnKey, at: current.lastUserAt } : hub().inputSync.getBoundUserReply(sid);
+    function blocked() {
+      if (!current || (current.count === 0 && reply)) {
+        if (!reply) return peerWaiting;
+        return peerWaiting || cp?.waitingConsumedTurnKey === reply.key || (issuedAt !== undefined && (reply.at === undefined || reply.at <= issuedAt || reply.at > Date.now()));
+      }
+      if (cp?.waitingConsumedTurnKey === current.lastUserTurnKey) return true;
+      if (!origin && current.count === 0) return true;
+      if (peerWaiting) {
+        const at = current.lastUserAt;
+        if (at !== undefined && issuedAt !== undefined) {
+          if (at < issuedAt || at > Date.now()) return true;
+          // A delayed notification can be appended after a genuine answer.
+          if (at > issuedAt) return false;
+        }
+        // The in-memory emission may belong to another branch of this session.
+        const receipt = cp.settledEventKey && branchWaitingCursor(ctx, flowId, cp.settledEventKey);
+        if (receipt) return current.count <= receipt.count || current.lastUserTurnKey === receipt.lastUserTurnKey;
+        return true;
+      }
+      const saved = waitingCursors.get(`${sid}::${flowId}`);
+      const emitted = saved && (!cp?.settledEventKey || saved.key === cp.settledEventKey) ? saved.cursor : null;
+      const stored = origin && cp?.waitingUserMsgCount != null
+        ? { count: cp.waitingUserMsgCount, lastUserTurnKey: cp.waitingLastUserTurnKey } : null;
+      // A pending confirm can be repairing a replay-inflated DB count. The
+      // matching receipt is already available in memory while the writer waits.
+      const cursor = emitted && (!stored || emitted.count < stored.count) ? emitted
+        : stored ?? (cp?.settledEventKey ? branchWaitingCursor(ctx, flowId, cp.settledEventKey) : null);
+      if (!cursor) return Boolean(origin && cp?.waitingLastUserTurnKey === current.lastUserTurnKey);
+      return current.count <= cursor.count || current.lastUserTurnKey === cursor.lastUserTurnKey;
     }
-    const saved = waitingCursors.get(`${sid}::${flowId}`);
-    const emitted = saved && (!cp?.settledEventKey || saved.key === cp.settledEventKey) ? saved.cursor : null;
-    const stored = origin && cp?.waitingUserMsgCount != null
-      ? { count: cp.waitingUserMsgCount, lastUserTurnKey: cp.waitingLastUserTurnKey } : null;
-    // A pending confirm can be repairing a replay-inflated DB count. The
-    // matching receipt is already available in memory while the writer waits.
-    const cursor = emitted && (!stored || emitted.count < stored.count) ? emitted
-      : stored ?? (cp?.settledEventKey ? branchWaitingCursor(ctx, flowId, cp.settledEventKey) : null);
-    if (!cursor) return Boolean(origin && cp?.waitingLastUserTurnKey === current.lastUserTurnKey);
-    return current.count <= cursor.count || current.lastUserTurnKey === cursor.lastUserTurnKey;
+    return { reply, blocked: blocked() };
   }
 
   return {
     pendingWakeups, onBackgroundFlowSettled, flushPendingWakeups, replayUndeliveredSettlements,
-    watchRemoteFlowSettlement, isSelfResumeBlockedDuringWakeup,
+    watchRemoteFlowSettlement, waitingUserTurn,
+    isSelfResumeBlockedDuringWakeup: (flowId: string, ctx?: any) => waitingUserTurn(flowId, ctx).blocked,
     setForegroundTurnActive(active: boolean) {
       foregroundTurnActive = active;
       if (!active && (pendingWakeups.size || pendingScans.size)) scheduleFallbackFlush(0);
