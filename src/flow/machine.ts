@@ -119,6 +119,15 @@ export function transitionFlow(
     }
   }
 
+  // An accepted negative decision survives a crash before the next scheduling pass.
+  if (event.type === "FLOW_CONTINUE" || (event.type === "FLOW_RESUME" && state.status === "interrupted")) {
+    const rejected = next.spec.nodes.find(n => {
+      const rt = next.nodes[n.id];
+      return n.kind === "human" && n.human && rt?.status === "cancelled" && rt.lastReply && evaluateHumanReply(n.human, rt.lastReply).decision === "cancel";
+    });
+    if (rejected) return transitionFlow(next, { type: "FLOW_CANCEL", reason: next.nodes[rejected.id]!.lastError ?? "Cancelled by user." }, nowIso, opts);
+  }
+
   switch (event.type) {
     case "FLOW_START": {
       if (next.status !== "draft") return { state: next, commands };
@@ -132,7 +141,7 @@ export function transitionFlow(
       if (next.status !== "running") return unchanged();
       const hasReply = next.nodeOrder.some(id => next.nodes[id]?.pendingReplyText);
       scheduleReadyNodes(next, commands, nowIso);
-      evaluateFlowSettlement(next, commands, nowIso, hasReply);
+      evaluateFlowSettlement(next, commands, nowIso, hasReply || Boolean(event.targetNodeId));
       return finish();
     }
     case "RECOVERY_INPUTS_LOST":
@@ -273,7 +282,7 @@ export function transitionFlow(
       }
       syncWorkPackagesOnState(next, nowIso);
       // The lease transaction commits accepted replies while they are still pending dispatch.
-      if (event.proxyAnswer) return finish();
+      if (event.deferDispatch || event.proxyAnswer) return finish();
       const hasPendingReply = next.nodeOrder.some(id => next.nodes[id]?.pendingReplyText);
       scheduleReadyNodes(next, commands, nowIso, replyByNode);
       evaluateFlowSettlement(next, commands, nowIso, Boolean(event.targetNodeId) || hasPendingReply);

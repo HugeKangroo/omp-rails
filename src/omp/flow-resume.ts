@@ -91,11 +91,17 @@ export async function resumeFlow(input: {
   const question = questionFor(targetWaitIds);
   const receiptId = userTurn?.reply && "reply-" + createHash("sha256").update(JSON.stringify([targetFlowId, sid, userTurn.reply.key])).digest("hex");
   const previous = receiptId && cp?.userSteers?.find(s => s.steerId === receiptId);
+  // Older versions consumed human approvals before moving the node. Recover only the same visible turn and pending instance.
+  const stranded = cp?.status === "interrupted" && persistedMachine?.status === "waiting_input" && previous && userTurn?.reply
+    && previous.source === "user" && previous.consumedByStage === "human-resume" && previous.replyTo?.question === question
+    && previous.replyTo.turnKey === userTurn.reply.key && previous.text === userTurn.reply.text
+    && previous.replyTo.at === userTurn.reply.at && targetWaitIds.every(id => persistedMachine!.spec.nodes.some(n => n.id === id && n.kind === "human"))
+    ? previous : undefined;
   // A previously accepted answer can explicitly finish an equivalent sibling
   // which was already asking at the time. A queued answer cannot be redirected.
   const compatible = !!(msg && previous && previous.consumedAt && previous.replyTo?.compatible?.includes(question)
     && (!userTurn?.blocked || (previous.replyTo.at !== undefined && previous.replyTo.at === userTurn.reply?.at)));
-  const proxyTurn = Boolean(nonHumanOrigin || (userTurn?.blocked && !compatible));
+  const proxyTurn = Boolean(nonHumanOrigin || (userTurn?.blocked && !compatible && !stranded));
   if (!proxyTurn && msg && previous && previous.replyTo?.question !== question && !compatible) {
     return toolResult({ resumed: false, requiresReply: true, flowId: targetFlowId, status: cp?.status,
       error: "这条真人回复已绑定另一个问题。请在主会话提供当前问题的回复。" }, true);
@@ -137,6 +143,7 @@ export async function resumeFlow(input: {
   }
   const queued = waitingNow && cp?.status !== "cancelled" && !targetWs.store.isClosed()
     ? targetWs.store.listFlowSteers(targetFlowId, { unconsumedOnly: true }).filter(s => s.source === "user" && s.replyTo?.question === question) : [];
+  if (stranded) queued.push(stranded);
   const savedAnswer = queued.at(-1);
   // Only the registered host turn supplies a human's words. The latest saved
   // answer supersedes earlier attempts for the same question.
@@ -251,14 +258,17 @@ export async function resumeFlow(input: {
     ? targetWs.store.listOpenPendingFlowInputs(targetFlowId).filter((p) => p.sessionId === sid) : [];
   const pendingId = pendingReplies.length ? hub.inputSync.getBoundInputId(sid) : undefined;
   const humanDecision = targetWaitIds.some(id => persistedMachine?.spec.nodes.find(n => n.id === id)?.kind === "human");
+  if (confirmed && humanDecision && effectiveReplyText && consumedKey && replySteerIds.length && !budgetPause) {
+    confirmed.human = { steerIds: replySteerIds, question, targetNodeId: reqNodeId, roles: targetWs.roles, strandedId: stranded?.steerId,
+      ...(!isPartialBatch ? { consumedTurnKey: consumedKey } : {}) };
+  }
   const resume = () => targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, targetFlowId, {
     ...(confirmed ? { confirmed } : {}),
     ...(pendingId ? { pendingReply: { sessionId: sid, inputId: pendingId } } : {}),
     ...(reqNodeId ? { targetNodeId: reqNodeId } : {}), ...(effectiveReplyText ? { replyText: effectiveReplyText } : {}),
-    ...(!isPartialBatch && waitingNow && consumedKey ? { waitingConsumedTurnKey: consumedKey } : {}),
+    ...(!confirmed?.human && !isPartialBatch && waitingNow && consumedKey ? { waitingConsumedTurnKey: consumedKey } : {}),
     ...(isPartialBatch ? { preExistingWaitingIds: otherWaitingIds } : {}),
-    ...(waitingNow && !proxyTurn && replySteerIds.length
-      ? humanDecision ? { consumedReplySteerIds: replySteerIds } : { roleReplySteerIds: replySteerIds } : {}),
+    ...(waitingNow && !proxyTurn && !humanDecision && replySteerIds.length ? { roleReplySteerIds: replySteerIds } : {}),
   });
   let res: Awaited<ReturnType<typeof resume>>;
   try { res = await resume(); }

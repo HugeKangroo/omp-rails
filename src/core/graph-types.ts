@@ -166,9 +166,9 @@ export interface FlowMachineState {
 
 export type FlowEvent =
   | { type: "FLOW_START" }
-  | { type: "FLOW_CONTINUE" }
+  | { type: "FLOW_CONTINUE"; targetNodeId?: string }
   | { type: "RECOVERY_INPUTS_LOST"; nodeIds: string[] }
-  | { type: "FLOW_RESUME"; proxyAnswer?: ProxyAnswerEvidence; replyText?: string; targetNodeId?: string; revision?: Extract<FlowEvent, { type: "MANDATE_REVISED" }> }
+  | { type: "FLOW_RESUME"; deferDispatch?: boolean; proxyAnswer?: ProxyAnswerEvidence; replyText?: string; targetNodeId?: string; revision?: Extract<FlowEvent, { type: "MANDATE_REVISED" }> }
   | {
       type: "FLOW_CANCEL"; reason?: string;
       handoff?: HandoffEnvelope; extraHandoff?: HandoffEnvelope;

@@ -359,43 +359,64 @@ export function updateJsonGoalField(rawJson: string | null, nextGoal: string, ne
 export interface ConfirmedResume {
   expectedVersion: number;
   steer?: Parameters<EnhanceStore["appendFlowSteer"]>[1];
+  human?: {
+    steerIds: string[]; question: string; targetNodeId?: string; consumedTurnKey?: string; strandedId?: string; roles: ReadonlyMap<string, RoleSpec>;
+  };
   proxy?: {
     questionKey: string; mandateId: string; evidence: ProxyAnswerEvidence & { mandateRev: number };
     roles: ReadonlyMap<string, RoleSpec>; notice: { recipient: string; text: string };
   };
 }
 
-function commitProxyResume(
+function commitAnsweredResume(
   store: EnhanceStore, flowId: string, confirmed: ConfirmedResume, lease: { leaseToken: string; stateVersion: number },
 ) {
   const cp = store.getFlowCheckpoint(flowId);
-  const { steer, proxy } = confirmed;
-  if (cp?.status !== "waiting_input" || !cp.machineStateJson || !proxy || steer?.source !== "coordinator") {
-    throw new Error("缺少待答检查点或代答依据。");
+  const { steer, proxy, human } = confirmed;
+  const roles = proxy?.roles ?? human?.roles;
+  if (!cp?.machineStateJson || !roles || (proxy && (cp.status !== "waiting_input" || steer?.source !== "coordinator"))) {
+    throw new Error("缺少待答检查点或回复依据。");
   }
   const now = new Date().toISOString();
-  const machine = migrateLegacySubStateMachine(JSON.parse(cp.machineStateJson) as FlowMachineState, proxy.roles);
+  const machine = migrateLegacySubStateMachine(JSON.parse(cp.machineStateJson) as FlowMachineState, roles);
+  const pending = human && cp.userSteers?.filter(s => s.source === "user" && s.replyTo?.question === human.question && s.steerId
+    && human.steerIds.includes(s.steerId) && (!s.consumedAt || (s.steerId === human.strandedId && s.consumedByStage === "human-resume")));
+  const answer = pending?.find(s => s.steerId === human?.steerIds.at(-1));
+  if (human && (!answer || !pending || pending.length !== new Set(human.steerIds).size)) throw new Error("待处理的真人回复已更新，请重新读取。");
+  if (human?.strandedId) {
+    const audited = store.listFlowBoardEvents(flowId, { target: human.targetNodeId }).some(e =>
+      e.kind === "user_steer" && e.speaker === "user" && e.createdAt >= answer!.createdAt && e.metadata?.decision);
+    const sameQuestion = cp.userSteers?.filter(s => s.replyTo?.question === human.question && s.consumedByStage === "human-resume");
+    if (cp.status !== "interrupted" || machine.status !== "waiting_input" || sameQuestion?.length !== 1 || audited) throw new Error("旧回复的消费与审计记录不一致，请重新确认。");
+  }
   const { state, commands } = transitionFlow(machine, {
-    type: "FLOW_RESUME", replyText: steer.text, targetNodeId: steer.targetRole ?? undefined, proxyAnswer: proxy.evidence,
+    type: "FLOW_RESUME", replyText: answer?.text ?? steer?.text, targetNodeId: human?.targetNodeId ?? steer?.targetRole ?? undefined,
+    deferDispatch: true, proxyAnswer: proxy?.evidence,
   }, now);
   const audits = commands.filter(cmd => cmd.type === "APPEND_BOARD");
-  if (state.status !== "running" || !audits.length) throw new Error(state.reason ?? "当前专员已不能接受代答。");
+  if (state.status !== "running" || !audits.length) throw new Error(state.reason ?? "当前节点无法接受回复。");
   for (const [i, cmd] of audits.entries()) {
-    const entry = i === 0 ? { ...cmd.entry, metadata: { ...cmd.entry.metadata, proxyNotice: proxy.notice } } : cmd.entry;
+    const entry = proxy && i === 0 ? { ...cmd.entry, metadata: { ...cmd.entry.metadata, proxyNotice: proxy.notice } } : cmd.entry;
     const saved = store.appendFlowBoardEvent(flowId, entry);
-    if (!saved.seq) throw new Error("代答审计记录缺少序号。");
+    if (!saved.seq) throw new Error("回复审计记录缺少序号。");
     state.boardSeq = Math.max(state.boardSeq, saved.seq);
   }
-  const receipt = store.commitWaitingResumeReply(flowId, { steer }).steer;
-  if (!receipt?.steerId || store.markFlowSteersConsumed(flowId, [receipt.steerId], "coordinator-resume") !== 1) {
-    throw new Error("代答未能与节点检查点一同登记。");
+  if (human) {
+    const ids = pending!.filter(s => !s.consumedAt).map(s => s.steerId!);
+    if (store.markFlowSteersConsumed(flowId, ids, "human-resume") !== ids.length) throw new Error("真人回复已被消费。");
+    if (human.consumedTurnKey) store.commitWaitingResumeReply(flowId, { consumedTurnKey: human.consumedTurnKey });
+  } else {
+    const receipt = store.commitWaitingResumeReply(flowId, { steer }).steer;
+    if (!receipt?.steerId || store.markFlowSteersConsumed(flowId, [receipt.steerId], "coordinator-resume") !== 1) {
+      throw new Error("代答未能与节点检查点一同登记。");
+    }
   }
   const snap = snapshotFromCheckpoint(cp);
   const saved = store.saveFlowCheckpoint({
     ...cp, status: "running", machineStateJson: JSON.stringify(state), graphSpecJson: JSON.stringify(state.spec), updatedAt: now,
     snapshotJson: serializeFlowSnapshotJson({ ...snap, status: "running", reason: undefined, endedAt: null, graphSnapshot: buildFlowGraphSnapshot(state) }),
   }, { expectedLeaseToken: lease.leaseToken, expectedStateVersion: lease.stateVersion });
-  if (!saved?.stateVersion) throw new Error("未能保存代答检查点。");
+  if (!saved?.stateVersion) throw new Error("未能保存回复检查点。");
   return { ...lease, stateVersion: saved.stateVersion };
 }
 
@@ -410,7 +431,16 @@ export function acquireFlowRoomLease(
     ? store.acquireProjectFlowLease(flowId, process.pid, selfStartToken)
     : store.acquireScopedFlowLease(flowId, leaseMode, process.pid, selfStartToken);
   if (!confirmed) return acquire();
-  // A rejected lease must not leave an answer for a later question to consume.
+  // A busy/failed claim rolls the new reply back. Once claimed, the same question can replay it if the decision transaction is interrupted.
+  if (confirmed.human) {
+    const lease = store.commitAtFlowVersion(flowId, confirmed.expectedVersion, () => {
+      const claim = acquire();
+      if (confirmed.steer) store.commitWaitingResumeReply(flowId, { steer: confirmed.steer });
+      return claim;
+    });
+    try { return store.commitAtFlowVersion(flowId, lease.stateVersion, () => commitAnsweredResume(store, flowId, confirmed, lease)); }
+    catch (error) { store.releaseFlowOwnership(flowId, process.pid, lease.leaseToken); throw error; }
+  }
   return store.commitAtFlowVersion(flowId, confirmed.expectedVersion, () => {
     if (confirmed.proxy) {
       const { questionKey, mandateId, evidence } = confirmed.proxy;
@@ -418,8 +448,8 @@ export function acquireFlowRoomLease(
       if (current?.waitingQuestionKey !== questionKey || current.mandateId !== mandateId || store.getMandate(mandateId)?.rev !== evidence.mandateRev) {
         throw new Error("当前问题或目标修订已更新，未提交代答。");
       }
-      return commitProxyResume(store, flowId, confirmed, acquire());
     }
+    if (confirmed.proxy) return commitAnsweredResume(store, flowId, confirmed, acquire());
     if (confirmed.steer?.source === "coordinator") throw new Error("缺少可绑定的代答检查点。");
     if (confirmed.steer) store.commitWaitingResumeReply(flowId, { steer: confirmed.steer });
     return acquire();

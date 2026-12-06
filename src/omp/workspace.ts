@@ -52,7 +52,7 @@ export interface WorkspaceRuntime {
     ctx: any, background: boolean, signal?: AbortSignal, originWs?: ManagedWorkspace, targetFlowId?: string,
     opts?: {
       confirmed?: ConfirmedResume; pendingReply?: { sessionId: string; inputId: string }; targetNodeId?: string; replyText?: string;
-      waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[]; roleReplySteerIds?: string[]; preExistingWaitingIds?: string[];
+      waitingConsumedTurnKey?: string | null; roleReplySteerIds?: string[]; preExistingWaitingIds?: string[];
     },
   ): Promise<{ resumed: true; flowId: string; cwd: string; startIndex: number; background: true; status: "running"; roleChain: string[] } | FlowRunResult | Record<string, unknown>>;
 }
@@ -547,15 +547,15 @@ export function createManagedWorkspace(
       const wasPendingInputHeld = Boolean(cp?.status === "interrupted" && snapshotFromCheckpoint(cp, cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX));
       requireCapacity(originWs);
       const proposed = opts?.confirmed;
-      const original = proposed?.proxy ? readCheckpointMachine(cp) : null;
-      const missing = original && proposed?.proxy
-        ? inspectRecoveryWorkspace(migrateLegacySubStateMachine(original, proposed.proxy.roles), proposed.proxy.roles, worktreeManager) : [];
+      const replyRoles = proposed?.proxy?.roles ?? proposed?.human?.roles;
+      const original = replyRoles ? readCheckpointMachine(cp) : null;
+      const missing = original && replyRoles
+        ? inspectRecoveryWorkspace(migrateLegacySubStateMachine(original, replyRoles), replyRoles, worktreeManager) : [];
       // Preserve the version fence. Missing inputs settle through RECOVERY_INPUTS_LOST before accepting or dispatching this answer.
       const confirmed = missing.length && proposed ? { expectedVersion: proposed.expectedVersion } : proposed;
       const plan = room.resumeFlow(c, targetFlowId, confirmed);
       ws.replayProxyNotices(c);
       if (opts?.waitingConsumedTurnKey && !store.isClosed()) { try { store.commitWaitingResumeReply(plan.flowId, { consumedTurnKey: opts.waitingConsumedTurnKey }); } catch {} }
-      if (opts?.consumedReplySteerIds?.length && !store.isClosed()) { try { store.markFlowSteersConsumed(plan.flowId, opts.consumedReplySteerIds, "human-resume"); } catch {} }
       let mandate: Mandate, initialHandoff: HandoffEnvelope | null;
       try {
         mandate = store.getMandate(plan.mandateId) ?? store.upsertMandate({ goal: room.getSnapshot().goal || "Resumed Flow", flowId: plan.flowId });
@@ -569,10 +569,10 @@ export function createManagedWorkspace(
         roles: rList, mandate, initialHandoff, maxRepairRounds: plan.maxRepairRounds,
         startIndex: plan.startIndex, initialRepairRound: plan.repairRound, initialStageSeq: plan.initialStageSeq,
         initialLastRejectionSig: plan.lastRejectionSig, ...(wasPendingInputHeld ? { pendingInputHeld: true } : {}), signal,
-        continueAcceptedReply: Boolean(confirmed?.proxy), ...(missing.length ? { lostRecoveryInputs: missing } : {}),
+        continueAcceptedReply: Boolean(confirmed?.proxy || confirmed?.human), ...(missing.length ? { lostRecoveryInputs: missing } : {}),
         ...(persistedSpec ? { graphSpec: persistedSpec, resumeGraph: true } : {}),
         ...(opts?.targetNodeId ? { resumeTargetNodeId: opts.targetNodeId } : {}),
-        ...(!confirmed?.proxy && opts?.replyText ? { resumeReplyText: opts.replyText, roleReplySteerIds: opts.roleReplySteerIds } : {}),
+        ...(!confirmed?.proxy && !confirmed?.human && opts?.replyText ? { resumeReplyText: opts.replyText, roleReplySteerIds: opts.roleReplySteerIds } : {}),
         ...(opts?.preExistingWaitingIds ? { preExistingWaitingIds: opts.preExistingWaitingIds } : {}),
       });
       if (!runInBackground) return await p;

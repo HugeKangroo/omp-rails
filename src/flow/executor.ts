@@ -531,7 +531,7 @@ export async function executeFlowGraph(
     } else {
       if (state.pendingLanding) syncLiveReuseAttestations();
       const revision = pendingLandingRevision(state, input);
-      if (input.continueAcceptedReply && state.status === "running") pushEvent(revision ?? { type: "FLOW_CONTINUE" });
+      if (input.continueAcceptedReply && state.status === "running") pushEvent(revision ?? { type: "FLOW_CONTINUE", targetNodeId: input.resumeTargetNodeId });
       else pushEvent(state.status === "draft" ? { type: "FLOW_START" } : {
         type: "FLOW_RESUME", replyText: input.resumeReplyText, targetNodeId: input.resumeTargetNodeId,
         revision,
