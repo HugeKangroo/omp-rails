@@ -4,6 +4,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { FlowMachineState } from "../../src/core/graph-types.ts";
+import { missingRecoveryInputs } from "../../src/flow/recovery.ts";
+import { snapshotSinglePathSync } from "../../src/core/fs.ts";
 import { EnhanceStore } from "../../src/core/store.ts";
 import { answer, flowId } from "./phase73-proxy-process.ts";
 
@@ -132,23 +134,40 @@ test("normal steer and pause after proxy acceptance keep the original receipt an
   expect(state.steers.some(s => s.text === "Check exported names")).toBe(true);
 });
 
-for (const keepSandbox of [false, true]) {
-  test("recovery checks the upstream writer checkout before accepting a coordinator answer · keep " + keepSandbox, async () => {
-    const cwd = await seed(true);
-    if (!keepSandbox) execFileSync("git", ["worktree", "remove", "--force", path.join(cwd, ".omp-enhance/worktrees", flowId, "_flow")], { cwd });
-    const result = await run(cwd, "answer"), state = inspect(cwd);
-    if (!keepSandbox) {
-      expect(result.status).toBe("blocked");
-      expect(result.reason).toContain("恢复依赖缺失");
-      for (const list of [state.steers, state.board, state.turns, state.receipts]) expect(list).toBeEmpty();
-      expect(state.node.proxyAnswerCount ?? 0).toBe(0);
-      expect(existsSync(path.join(cwd, "observations"))).toBe(false);
-    } else {
-      expect(result.status).toBe("waiting_input");
-      for (const list of [state.steers, state.board, state.turns, state.receipts]) expect(list).toHaveLength(1);
-      expect(readFileSync(path.join(cwd, "observations"), "utf8").trim()).toBe("true");
-    }
-  });
+function changeSandbox(cwd: string, change: string) {
+  const sandbox = path.join(cwd, ".omp-enhance/worktrees", flowId, "_flow");
+  const artifact = path.join(sandbox, "upstream.txt");
+  expect(readFileSync(artifact, "utf8")).toBe("upstream output");
+  if (change === "worktree") execFileSync("git", ["worktree", "remove", "--force", sandbox], { cwd });
+  if (change === "edited") writeFileSync(artifact, "different bytes");
+  if (change === "deleted") rmSync(artifact);
+  if (change === "old-head") execFileSync("git", ["checkout", "--quiet", "--detach", "HEAD^"], { cwd: sandbox });
+}
+
+for (const boundary of ["before acceptance", "after crash"]) {
+  for (const change of ["intact", "worktree", "edited", "deleted", "old-head"]) {
+    test(`proxy recovery ${boundary} verifies the actual upstream output · ${change}`, async () => {
+      const cwd = await seed(true);
+      if (boundary === "after crash") await run(cwd, "exit-before-notice", "main", 75);
+      changeSandbox(cwd, change);
+      // Even a matching copy in the main tree is not the resumed role's input.
+      writeFileSync(path.join(cwd, "upstream.txt"), "upstream output");
+      const result = await run(cwd, boundary === "after crash" ? "recover" : "answer"), state = inspect(cwd);
+      const accepted = change === "intact" || boundary === "after crash" ? 1 : 0;
+      for (const list of [state.steers, state.board, state.receipts]) expect(list).toHaveLength(accepted);
+      expect(state.node.proxyAnswerCount ?? 0).toBe(accepted);
+      if (change === "intact") {
+        expect(result.status).toBe("waiting_input");
+        expect(state.turns).toHaveLength(1);
+        expect(readFileSync(path.join(cwd, "observations"), "utf8").trim()).toBe("true");
+      } else {
+        expect(result.status).toBe("blocked");
+        expect(result.reason).toContain("恢复依赖缺失");
+        expect(state.turns).toBeEmpty();
+        expect(existsSync(path.join(cwd, "observations"))).toBe(false);
+      }
+    });
+  }
 }
 
 test("a committed answer is displayed on the accepting session after a crash before notification", async () => {
@@ -175,13 +194,31 @@ test("a visible native receipt survives exit before local acknowledgement withou
   expect(inspect(cwd).turns).toHaveLength(1);
 });
 
-test("a vanished upstream checkout after atomic acceptance blocks the recovered dispatch", async () => {
-  const cwd = await seed(true);
-  await run(cwd, "exit-before-notice", "main", 75);
-  execFileSync("git", ["worktree", "remove", "--force", path.join(cwd, ".omp-enhance/worktrees", flowId, "_flow")], { cwd });
-  expect((await run(cwd, "recover")).status).toBe("blocked");
-  const state = inspect(cwd);
-  expect(state.turns).toBeEmpty();
-  expect(existsSync(path.join(cwd, "observations"))).toBe(false);
-  for (const list of [state.board, state.receipts, state.steers]) expect(list).toHaveLength(1);
+test("recovery verifies only the current producer of each mutable path and its recorded deletions", async () => {
+  const cwd = await seed(true), store = new EnhanceStore(path.join(cwd, ".omp-enhance/state.sqlite"));
+  try {
+    const state = JSON.parse(store.getFlowCheckpoint(flowId)!.machineStateJson!) as FlowMachineState;
+    const writer = state.nodes.worker!, first = writer.lastHandoff!;
+    const file = "upstream.txt", removed = "removed.txt", reappeared = "restore.txt";
+    const sandbox = path.join(cwd, ".omp-enhance/worktrees", flowId, "_flow");
+    const live = path.join(sandbox, file), later = structuredClone(writer);
+    first.artifacts.push({ ...first.artifacts[0]!, path: removed });
+    writeFileSync(live, "legitimate successor output");
+    later.nodeId = "successor";
+    later.lastHandoff = { ...first, id: "second", artifacts: [{ ...first.artifacts[0]!, ...snapshotSinglePathSync(live)! }],
+      deletedFiles: [removed, reappeared] };
+    state.nodes.successor = later;
+    state.nodeOrder.push(later.nodeId);
+    const writers = [writer.nodeId, later.nodeId];
+    expect(missingRecoveryInputs(state, { kind: "flow", writers })).toEqual([]);
+    writeFileSync(path.join(sandbox, reappeared), "unreviewed");
+    expect(missingRecoveryInputs(state, { kind: "flow", writers })).toEqual([later.nodeId]);
+    rmSync(path.join(sandbox, reappeared));
+    writeFileSync(live, "out of date");
+    expect(missingRecoveryInputs(state, { kind: "flow", writers })).toEqual([later.nodeId]);
+    writeFileSync(path.join(cwd, file), "legitimate successor output");
+    expect(missingRecoveryInputs(state, { kind: "project", writers })).toEqual([]);
+    rmSync(path.join(cwd, file));
+    expect(missingRecoveryInputs(state, { kind: "project", writers })).toEqual([later.nodeId]);
+  } finally { store.close(); }
 });

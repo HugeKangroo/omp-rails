@@ -20,9 +20,9 @@ export function inspectRecoveryWorkspace(
   if (!manager?.missingRecoveryInputs) return [];
   const effective = new Map([...roles, ...Object.entries(state.roleSnapshots ?? {})]);
   const checked = validation ?? validateFlowGraph({ spec: state.spec, roles: effective, isGitRepo: manager.isGitRepo(state.cwd) });
-  const solo = defaultWorkspaceMode({ validation: checked, cwd: state.cwd, worktreeManager: manager }, state) === "flow";
-  const writers = solo ? state.spec.nodes.filter(n => n.role && !isRoleReadOnly(effective.get(n.role))).map(n => n.id) : [];
-  return manager.missingRecoveryInputs(state, writers);
+  const mode = defaultWorkspaceMode({ validation: checked, cwd: state.cwd, worktreeManager: manager }, state);
+  const writers = state.spec.nodes.filter(n => n.role && !isRoleReadOnly(effective.get(n.role))).map(n => n.id);
+  return manager.missingRecoveryInputs(state, mode === "shared" ? undefined : { writers, kind: mode ?? "project" });
 }
 
 // An inherited writer can park in a tool and later continue in the *same* cwd.

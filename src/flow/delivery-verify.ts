@@ -52,10 +52,10 @@ function projectPath(raw: string) {
   return rel;
 }
 
-function successfulReceipts(state: FlowMachineState) {
+function successfulReceipts(state: FlowMachineState, include?: ReadonlySet<string>) {
   // nodeOrder is the stable tie-breaker for receipts recorded in the same millisecond.
   const excluded = excludedBatchNodes(state);
-  const nodes = state.nodeOrder.filter(id => !excluded.has(id)).map((id) => state.nodes[id]!)
+  const nodes = state.nodeOrder.filter(id => !excluded.has(id) && (!include || include.has(id))).map((id) => state.nodes[id]!)
     .filter((rt) => rt.status === "succeeded" && rt.lastHandoff)
     .sort((a, b) => (a.endedAt ?? "").localeCompare(b.endedAt ?? "") || a.waveIndex - b.waveIndex);
   return nodes.map(rt => resolutionDelivery(rt.lastHandoff!, rt.resolution));
@@ -88,7 +88,9 @@ export function publishedEnvelopes(machineStateJson: string | null | undefined, 
     && !e.deletedFiles?.length && e.artifacts.every(a => a.role === "inspected"))];
 }
 
-export function collectEnvelopeExpectations(envelopes: readonly HandoffEnvelope[]): Expectations {
+export function collectEnvelopeExpectations(
+  envelopes: readonly HandoffEnvelope[], recordOwner?: (file: string, receipt: HandoffEnvelope) => void,
+): Expectations {
   const expectedArtifacts = new Map<string, ArtifactRecord>(), expectedDeleted = new Set<string>();
   for (const envelope of envelopes) {
     for (const art of envelope.artifacts ?? []) {
@@ -96,27 +98,45 @@ export function collectEnvelopeExpectations(envelopes: readonly HandoffEnvelope[
       const rel = projectPath(art.path);
       expectedArtifacts.set(rel, art.path === rel ? art : { ...art, path: rel });
       expectedDeleted.delete(rel);
+      recordOwner?.(rel, envelope);
     }
     for (const raw of envelope.deletedFiles ?? []) {
       const rel = projectPath(raw);
       expectedDeleted.add(rel);
       expectedArtifacts.delete(rel);
+      recordOwner?.(rel, envelope);
     }
   }
   // An empty receipt authorizes an empty diff, including when blind critique is disabled.
   return { expectedArtifacts, expectedDeleted, enforceExactScope: true };
 }
 
-export function verifyWorkspaceDelivery(cwd: string, expected: Expectations, exclude?: ReadonlySet<string>): void {
+function* workspaceDeliveryIssues(cwd: string, expected: Expectations, exclude?: ReadonlySet<string>) {
   for (const [rel, art] of expected.expectedArtifacts) {
     if (exclude?.has(rel)) continue;
     const result = verifyArtifactDigest(path.join(cwd, rel), art);
-    if (!result.ok) throw new Error(`reviewed artifact "${rel}": ${result.reason}`);
+    if (!result.ok) yield { file: rel, reason: `reviewed artifact "${rel}": ${result.reason}` };
   }
   for (const rel of expected.expectedDeleted) {
     if (exclude?.has(rel)) continue;
-    if (!deletedFileIsAbsent(cwd, rel, expected.expectedArtifacts.keys())) throw new Error(`deleted artifact "${rel}" reappeared`);
+    if (!deletedFileIsAbsent(cwd, rel, expected.expectedArtifacts.keys())) yield { file: rel, reason: `deleted artifact "${rel}" reappeared` };
   }
+}
+
+export function verifyWorkspaceDelivery(cwd: string, expected: Expectations, exclude?: ReadonlySet<string>): void {
+  for (const issue of workspaceDeliveryIssues(cwd, expected, exclude)) throw new Error(issue.reason);
+}
+
+// One mutable checkout can contain several successful writes to the same file.
+// Resolve the last authoritative producer with the same projection used at landing.
+export function driftedWorkspaceProducers(cwd: string, state: FlowMachineState, writers: readonly string[]): Set<string> {
+  const owners = new Map<string, string>(), drifted = new Set<string>();
+  const producer = new Map(writers.map(id => [state.nodes[id]!.lastHandoff!.id, id]));
+  const expected = collectEnvelopeExpectations(successfulReceipts(state, new Set(writers)), (file, receipt) => {
+    owners.set(file, producer.get(receipt.id)!);
+  });
+  for (const issue of workspaceDeliveryIssues(cwd, expected)) drifted.add(owners.get(issue.file)!);
+  return drifted;
 }
 
 type Candidate = Pick<PendingLanding, "baseRef" | "candidateCommitSha"> & Expectations & {

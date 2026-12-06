@@ -1,3 +1,4 @@
+import type { RecoveryWorkspace } from "./recovery.ts";
 import type { PublicationAuthority } from "./publication-authority.ts";
 import type { ApplyResult, CommitChange, CommitRange } from "./git-delivery.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -40,7 +41,7 @@ export interface WorktreeManagerLike {
   hasGitHead?(cwd: string): boolean;
   prepareFlowSandbox?(input: { cwd: string; flowId: string }): Promise<{ sandboxCwd: string; baseRef: string }>;
   listSandboxChanges?(input: { cwd: string; sandboxCwd: string; baseRef: string }): string[];
-  missingRecoveryInputs?(state: FlowMachineState, soloWriters?: readonly string[]): string[];
+  missingRecoveryInputs?(state: FlowMachineState, workspace?: RecoveryWorkspace): string[];
   stageResolution?(conflict: MergeConflict, handoff: HandoffEnvelope, reviewedTree?: string): string;
   publishResolution?(flowId: string, nodeId: string, conflict: MergeConflict, receipt: ResolutionPublication): { candidateCommitSha: string; commitRef: string };
   verifyConflictCheckout?(cwd: string, flowId: string, conflict: MergeConflict): void;

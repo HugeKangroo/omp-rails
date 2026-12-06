@@ -5,26 +5,36 @@ import type { FlowCommand, FlowMachineState } from "../core/graph-types.ts";
 import { pinnedNodeCommit } from "./node-receipt.ts";
 import { directRef, flowRefPrefix, requireObject, safeToken } from "./change-refs.ts";
 import { invalidateNodeDeliveries } from "./delivery-invalidation.ts";
+import { driftedWorkspaceProducers } from "./delivery-verify.ts";
 import { computeDescendantMap } from "./graph.ts";
+
+export interface RecoveryWorkspace {
+  kind: "flow" | "project";
+  writers: readonly string[];
+}
 
 // Older releases deleted refs even for retryable failures. A missing branch
 // must not be silently replaced with current HEAD or reconstructed at user cost.
-export function missingRecoveryInputs(state: FlowMachineState, soloWriters: readonly string[] = []): string[] {
+export function missingRecoveryInputs(state: FlowMachineState, workspace?: RecoveryWorkspace): string[] {
   const prefix = flowRefPrefix(state.flowId), missing = new Set<string>();
   let baseAvailable: boolean | undefined;
-  const prior = soloWriters.filter(id => {
+  const prior = (workspace?.writers ?? []).filter(id => {
     const rt = state.nodes[id];
-    return rt?.status === "succeeded" && !rt.commitSha && rt.lastHandoff
+    return rt?.status === "succeeded" && !rt.commitSha && !rt.commitRef && rt.lastHandoff
       && (rt.lastHandoff.deletedFiles?.length || rt.lastHandoff.artifacts.some(a => a.role !== "inspected"));
   });
-  if (prior.length && !state.pendingLanding) {
+  if (prior.length && !state.pendingLanding && workspace?.kind === "project") {
+    for (const id of driftedWorkspaceProducers(state.cwd, state, prior)) missing.add(id);
+  } else if (prior.length && !state.pendingLanding) {
     const { gitRoot, relSubdir } = resolveGitLayout(state.cwd), flow = safeToken(state.flowId);
-    const cwd = path.join(gitRoot, ".omp-enhance", "worktrees", flow, "_flow", relSubdir);
+    const cwd = path.join(realpathSync(gitRoot), ".omp-enhance", "worktrees", flow, "_flow", relSubdir);
     const base = directRef(state.cwd, prefix + "/base");
-    if (!existsSync(cwd) || !base || !directRef(state.cwd, prefix + "/base-index", "tree")
+    if (!existsSync(cwd) || realpathSync(cwd) !== cwd || !base || !directRef(state.cwd, prefix + "/base-index", "tree")
         || !ownsGitCheckout(gitRoot, realpathSync(state.cwd), realpathSync(cwd), flow)
-        || runGit(cwd, ["symbolic-ref", "-q", "HEAD"]).status !== 1) {
+        || runGit(cwd, ["symbolic-ref", "-q", "HEAD"]).status !== 1 || !runGit(cwd, ["merge-base", "--is-ancestor", base, "HEAD"]).ok) {
       for (const id of prior) missing.add(id);
+    } else {
+      for (const id of driftedWorkspaceProducers(cwd, state, prior)) missing.add(id);
     }
   }
   for (const [id, rt] of Object.entries(state.nodes)) {

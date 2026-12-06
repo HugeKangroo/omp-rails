@@ -144,7 +144,7 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
     const val = validateFlowGraph({ spec, roles, isGitRepo: true });
     expect(val.ok).toBe(true);
 
-    // Scenario A: worker creates plan.md, dev pauses; during pause plan.md drifts and undeclared extra.txt is written.
+    // Scenario A: worker creates plan.md, dev pauses, and the checkout drifts between the resumed handoff and final landing.
     let devCalls = 0;
     let sandboxDirSeen = "";
     const driftRunner = {
@@ -174,13 +174,13 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
         }
         writeText(path.join(c.cwd, "app.ts"), "export const x = 1;\n");
         const call = { toolCallId: "d2", toolName: "write", isError: false, touchedPaths: ["app.ts"], timestamp: new Date().toISOString() };
-        return {
-          envelope: createAndVerifyHandoff({
-            store: c.store, role: c.role, cwd: c.cwd, mandate: c.mandate, toTarget: c.toTarget,
-            verdict: "ready", summary: "App written", artifactPaths: ["app.ts"], observedCalls: [call], nodeId: c.nodeId,
-          }),
-          observedCalls: [call], assistantText: "done",
-        };
+        const envelope = createAndVerifyHandoff({
+          store: c.store, role: c.role, cwd: c.cwd, mandate: c.mandate, toTarget: c.toTarget,
+          verdict: "ready", summary: "App written", artifactPaths: ["app.ts"], observedCalls: [call], nodeId: c.nodeId,
+        });
+        writeText(path.join(c.cwd, "plan.md"), "TAMPERED PLAN\n");
+        writeText(path.join(c.cwd, "extra.txt"), "undeclared\n");
+        return { envelope, observedCalls: [call], assistantText: "done" };
       },
     };
     const paused = await executeFlowGraph({
@@ -189,14 +189,11 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
     expect(paused.status).toBe("waiting_input");
     expect(sandboxDirSeen).toBeTruthy();
 
-    // Tamper with upstream planner artifact and drop an undeclared file in sandbox during pause
-    writeText(path.join(sandboxDirSeen, "plan.md"), "TAMPERED PLAN\n");
-    writeText(path.join(sandboxDirSeen, "extra.txt"), "undeclared\n");
-
     const blocked = await executeFlowGraph({
       cwd, flowId: "flw-p56-drift", mandate, roles, spec, validation: val, runner: driftRunner as any, store, worktreeManager,
       initialState: paused.finalState, resumeReplyText: "Go ahead",
     });
+    expect(devCalls).toBe(2);
     expect(blocked.status).toBe("blocked");
     expect(blocked.reason ?? "").toMatch(/drifted|unverified|undeclared/i);
     expect(existsSync(path.join(cwd, "plan.md"))).toBe(false);
