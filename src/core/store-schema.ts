@@ -12,7 +12,7 @@ import type {
   HandoffEnvelope, JobStatus, Mandate, MandateStageDraft, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 35;
+export const CURRENT_SCHEMA_VERSION = 36;
 export const DEFAULT_LEASE_TTL_MS = 20_000;
 export const DEFAULT_LEASE_HEARTBEAT_MS = 5_000;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
@@ -140,6 +140,9 @@ export const SCHEMA_TABLES = [
   "CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, mandate_id TEXT REFERENCES mandates(id) ON DELETE SET NULL, mandate_rev INTEGER, hypothesis_id TEXT, idempotency_key TEXT, command TEXT NOT NULL, cwd TEXT NOT NULL, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, owner_pid INTEGER, process_start_token TEXT, log_path TEXT NOT NULL, exit_file_path TEXT NOT NULL, status TEXT NOT NULL, exit_code INTEGER, started_at TEXT NOT NULL, ended_at TEXT);",
   "CREATE TABLE IF NOT EXISTS flow_runs (flow_id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE, goal TEXT NOT NULL, cwd TEXT, role_chain TEXT NOT NULL, status TEXT NOT NULL, current_index INTEGER NOT NULL, repair_round INTEGER NOT NULL, last_handoff_id TEXT, max_repair_rounds INTEGER NOT NULL, snapshot_json TEXT NOT NULL, owner_pid INTEGER, owner_start_token TEXT, lease_token TEXT, state_version INTEGER NOT NULL DEFAULT 0, next_stage_seq INTEGER, last_rejection_sig TEXT, user_steers TEXT, updated_at TEXT NOT NULL);",
   SETTLEMENT_SCHEMA + ";",
+  `CREATE TABLE IF NOT EXISTS flow_workspace_baselines (
+    flow_id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE,
+    checkpoint_id TEXT REFERENCES flow_runs(flow_id) ON DELETE CASCADE, digests TEXT NOT NULL);`,
   "CREATE TABLE IF NOT EXISTS project_leases (lease_key TEXT PRIMARY KEY, flow_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_start_token TEXT, lease_token TEXT, acquired_at TEXT NOT NULL, heartbeat_at TEXT, expires_at TEXT);",
   "CREATE TABLE IF NOT EXISTS flow_steers (seq INTEGER PRIMARY KEY AUTOINCREMENT, steer_id TEXT UNIQUE NOT NULL, flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, text TEXT NOT NULL, target_role TEXT, source TEXT, evidence_ref TEXT, created_at TEXT NOT NULL, consumed_at TEXT, consumed_by_stage TEXT);",
 ].join("\n");

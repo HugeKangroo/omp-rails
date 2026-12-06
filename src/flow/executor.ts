@@ -590,6 +590,7 @@ export async function executeFlowGraph(
   recordFlowSettledToDecisionTrail(input.store, input.cwd, input.flowId, resultStatus, state, finalEnvelope);
   return {
     status: resultStatus, cwd: input.cwd, steps, finalEnvelope, finalState: state,
+    ...(resultStatus === "completed" && state.netChangedFiles ? { netChangedFiles: state.netChangedFiles } : {}),
     ...(state.mergedRef ? { mergedRef: state.mergedRef } : {}),
     ...(state.mergedCommitSha ? { mergedCommitSha: state.mergedCommitSha } : {}),
     ...(state.mainWorkspaceModified !== undefined ? { mainWorkspaceModified: state.mainWorkspaceModified } : {}),

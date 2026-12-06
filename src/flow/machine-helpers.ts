@@ -97,7 +97,11 @@ export function buildFlowGraphSnapshot(state: FlowMachineState): FlowGraphSnapsh
       ...(rt.lastHandoff?.summary ? { summary: rt.lastHandoff.summary } : rt.lastReply ? { summary: rt.lastReply } : rt.lastError ? { summary: rt.lastError } : {}),
     };
   });
-  return { preset: state.spec.preset ?? "custom", waves: state.waves.map((w) => [...w]), nodes, mergedRef: state.mergedRef, ...(state.mergedCommitSha ? { mergedCommitSha: state.mergedCommitSha } : {}) };
+  return {
+    preset: state.spec.preset ?? "custom", waves: state.waves.map((w) => [...w]), nodes, mergedRef: state.mergedRef,
+    ...(state.mergedCommitSha ? { mergedCommitSha: state.mergedCommitSha } : {}),
+    ...(state.status === "completed" && state.netChangedFiles ? { netChangedFiles: state.netChangedFiles } : {}),
+  };
 }
 
 export function inferNearestWritableAncestor(state: FlowMachineState, fromNodeId: string, isRoleReadOnly?: (roleId: string) => boolean): string | null {

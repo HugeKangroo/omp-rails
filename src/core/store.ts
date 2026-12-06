@@ -301,6 +301,17 @@ export class EnhanceStore {
   getHandoff(id: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE id = ?").get(id) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }
   getLatestHandoff(mandateId?: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE (? IS NULL OR mandate_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT 1").get(mandateId ?? null, mandateId ?? null) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }
   listHandoffs(mandateId?: string, limit?: number): HandoffEnvelope[] { const db = this.readConn(); return db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE (? IS NULL OR mandate_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT COALESCE(?, -1)").all(mandateId ?? null, mandateId ?? null, limit ?? null) as HandoffRow[]).map(toHandoff) : []; }
+  saveWorkspaceBaseline(flowId: string, mandateId: string, entries: readonly (readonly [string, string])[]): void {
+    this.writeConn(true)!.query(`INSERT INTO flow_workspace_baselines(flow_id, mandate_id, checkpoint_id, digests)
+      VALUES (?, ?, (SELECT flow_id FROM flow_runs WHERE flow_id=?), ?) ON CONFLICT(flow_id) DO NOTHING`)
+      .run(flowId, mandateId, flowId, JSON.stringify(entries));
+  }
+  getWorkspaceBaseline(flowId: string, mandateId: string): Map<string, string> | null {
+    const db = this.readConn();
+    if (!db || !hasTable(db, "flow_workspace_baselines")) return null;
+    const row = db.query("SELECT digests FROM flow_workspace_baselines WHERE flow_id=? AND mandate_id=?").get(flowId, mandateId) as { digests: string } | null;
+    return row ? new Map(JSON.parse(row.digests) as [string, string][]) : null;
+  }
   appendFlowSettlement(s: FlowSettlement) { return appendSettlement(this.writeConn(true)!, s); }
   getFlowSettlement(flowId: string, seq: number) { return readSettlement(this.readConn(), flowId, seq); }
   saveJob(job: BackgroundJob): void { const db = this.writeConn(true)!; db.transaction(() => saveJobTx(db, job)).immediate(); }

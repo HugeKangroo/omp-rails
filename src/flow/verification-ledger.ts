@@ -1,9 +1,10 @@
 import { verifyPublishedArtifact, type PublishedTarget } from "./delivery-target.ts";
+import { normalizeRelPath } from "../core/fs.ts";
 import { isGateEnvelope, type ArtifactRecord, type HandoffEnvelope, type VerificationCheckItem } from "../core/types.ts";
 
 const normScopeItem = (s: string): string => s.trim().toLowerCase().replace(/[\s:：,，;；]+/g, " ");
 const normCheckId = (s: string): string => s.trim().toLowerCase().replace(/\s+/g, " ");
-const normArtPath = (p?: string): string => (p ? p.trim().replace(/^\.\//, "") : "");
+const normArtPath = (p?: string): string => normalizeRelPath(p ?? "");
 const checkCompositeKey = (id: string, artifactPath?: string): string => {
   const nId = normCheckId(id), nPath = normArtPath(artifactPath);
   return nPath ? `${nId}::${nPath}` : nId;

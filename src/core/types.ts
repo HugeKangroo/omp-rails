@@ -248,6 +248,7 @@ export interface PersistedFlowCheckpoint {
 export interface FlowStepResult { stepIndex: number; roleId: string; round: number; envelope: HandoffEnvelope; }
 
 export interface FlowRunResult {
+  netChangedFiles?: string[];
   mainWorkspaceModified?: boolean;
   status: "completed" | "waiting_input" | "interrupted" | "rejected_max_rounds" | "stagnated" | "blocked" | "failed" | "violation" | "aborted_by_supervisor" | "cancelled";
   cwd?: string; steps: FlowStepResult[]; finalEnvelope: HandoffEnvelope | null;

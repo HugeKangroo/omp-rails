@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { resolutionDelivery } from "./merge-handoff.ts";
 import { excludedBatchNodes } from "./swarm-selection.ts";
-import { deletedFileIsAbsent, hasNestedFile, normalizeRelPath, verifyArtifactDigest } from "../core/fs.ts";
+import { recordDiagnostic } from "../core/diagnostics.ts";
+import type { EnhanceStore } from "../core/store.ts";
+import { snapshotWorkspace, deletedFileIsAbsent, hasNestedFile, normalizeRelPath, verifyArtifactDigest } from "../core/fs.ts";
 import path from "node:path";
 import type { FlowMachineState, PendingLanding } from "../core/graph-types.ts";
 import type { ArtifactRecord, HandoffEnvelope } from "../core/types.ts";
@@ -12,6 +14,34 @@ interface Expectations {
   expectedArtifacts: Map<string, ArtifactRecord>;
   expectedDeleted: Set<string>;
   enforceExactScope: boolean;
+}
+
+type WorkspaceRun = Pick<FlowMachineState, "flowId" | "cwd" | "mandateId">;
+
+// Direct-workspace writers have no immutable candidate commit. Preserve the
+// initial tree once, including local edits, across interrupted runs and retries.
+export function captureWorkspaceBaseline(store: EnhanceStore, run: WorkspaceRun) {
+  try {
+    const digests = [...snapshotWorkspace(run.cwd)].map(([file, entry]) => [file, entry.sha256] as const);
+    store.saveWorkspaceBaseline(run.flowId, run.mandateId, digests);
+  } catch (error) {
+    recordDiagnostic("flow:delivery_baseline", "Initial workspace inventory unavailable", { cwd: run.cwd, error });
+  }
+}
+
+export function netWorkspaceChanges(store: EnhanceStore, run: WorkspaceRun, expected: Expectations): string[] | undefined {
+  try {
+    const before = store.getWorkspaceBaseline(run.flowId, run.mandateId);
+    if (!before) return undefined;
+    const files = [...expected.expectedDeleted].filter(file => before.has(file));
+    for (const [file, artifact] of expected.expectedArtifacts) {
+      if (before.get(file) !== artifact.sha256) files.push(file);
+    }
+    return files.sort();
+  } catch (error) {
+    recordDiagnostic("flow:delivery_baseline", "Cannot read the initial workspace inventory", { cwd: run.cwd, error });
+    return undefined;
+  }
 }
 
 function projectPath(raw: string) {
@@ -64,7 +94,7 @@ export function collectEnvelopeExpectations(envelopes: readonly HandoffEnvelope[
     for (const art of envelope.artifacts ?? []) {
       if (art.role === "inspected") continue;
       const rel = projectPath(art.path);
-      expectedArtifacts.set(rel, art);
+      expectedArtifacts.set(rel, art.path === rel ? art : { ...art, path: rel });
       expectedDeleted.delete(rel);
     }
     for (const raw of envelope.deletedFiles ?? []) {
@@ -114,9 +144,10 @@ export function verifyCandidateObjects(input: Candidate) {
   return changes;
 }
 
-export function verifyCandidateCommitAgainstExpectations(input: Candidate & { verificationCwd: string }): void {
+export function verifyCandidateCommitAgainstExpectations(input: Candidate & { verificationCwd: string }) {
   const changes = verifyCandidateObjects(input);
   verifyWorkspaceDelivery(input.verificationCwd, input);
   const drift = mismatchedPaths(input.verificationCwd, changes, "after");
   if (drift.length) throw new Error(`verification checkout drifted from candidate: ${drift.join(", ")}`);
+  return changes.map(change => change.path);
 }

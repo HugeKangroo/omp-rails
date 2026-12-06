@@ -24,7 +24,7 @@ const nonTriggers = [...ordinaryDocs, ...instructionNames.map(name => `**/${name
 
 function relativePath(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  const value = normalizeRelPath(raw.trim());
+  const value = normalizeRelPath(raw);
   if (validateScopePattern(value) || path.win32.parse(value).root || /[\x00-\x1f]/.test(value)) return null;
   const normalized = path.posix.normalize(value);
   return normalized === "." || normalized === "./" ? null : normalized;
@@ -34,7 +34,7 @@ function rulePaths(raw: unknown, cwd: string): string[] | null {
   if (!Array.isArray(raw) || !raw.length) return null;
   const result = new Set<string>();
   for (const item of raw) {
-    const pattern = relativePath(item);
+    const pattern = typeof item === "string" ? relativePath(item.trim()) : null;
     if (!pattern || /(?:^|[/{,])\.\.(?=$|[/},])|[{,](?:\/|[a-z]:\/)/i.test(pattern)) return null;
     for (const branch of docPatternAlternatives(pattern) ?? [pattern]) {
       if (!relativePath(branch)) return null;
@@ -88,6 +88,8 @@ export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, 
 
 export function detectDocDrift(input: {
   cwd: string; changedFiles: readonly string[]; isProjectTrusted?: boolean; rules?: readonly DocSyncRule[];
+  verifyChangedFile?: (path: string) => boolean;
+  defaultDocs?: () => readonly string[];
 }): DocDriftSummary | null {
   const changed = [...new Set(input.changedFiles.map(relativePath).filter((p): p is string => p !== null))];
   const candidates = changed.filter(file => !matchesGlobList(file, nonTriggers));
@@ -97,18 +99,20 @@ export function detectDocDrift(input: {
     : loadProjectDocSyncRules(input.cwd, input.isProjectTrusted === true);
   const triggers = new Set<string>(), labels = new Set<string>();
   let suggestedDocs: string[] = [], approvalRequiredDocs: string[] = [];
+  const verified = (file: string) => input.verifyChangedFile?.(file) ?? true;
   if (!rules.length) {
-    if (changed.some(file => matchesGlobList(file, ordinaryDocs) && !instructionNames.includes(path.posix.basename(file)))) return null;
-    for (const file of candidates) if (matchesGlobList(file, contractEntries)) triggers.add(file);
-    if (!triggers.size) return null;
-    if (pathStat(path.join(input.cwd, "README.md"))?.isFile()) suggestedDocs.push("README.md");
-    if (pathStat(path.join(input.cwd, "docs"))?.isDirectory()) suggestedDocs.push("docs/");
+    for (const file of candidates) if (matchesGlobList(file, contractEntries) && verified(file)) triggers.add(file);
+    if (!triggers.size || changed.some(file => matchesGlobList(file, ordinaryDocs) && !instructionNames.includes(path.posix.basename(file)) && verified(file))) return null;
+    if (input.defaultDocs) suggestedDocs = [...input.defaultDocs()];
+    else {
+      if (pathStat(path.join(input.cwd, "README.md"))?.isFile()) suggestedDocs.push("README.md");
+      if (pathStat(path.join(input.cwd, "docs"))?.isDirectory()) suggestedDocs.push("docs/");
+    }
   } else {
     const declarations = new Map<string, boolean>();
     for (const rule of rules) {
-      if (changed.some(file => matchesGlobList(file, rule.docs))) continue;
-      const hits = candidates.filter(file => matchesGlobList(file, rule.when));
-      if (!hits.length) continue;
+      const hits = candidates.filter(file => matchesGlobList(file, rule.when) && verified(file));
+      if (!hits.length || changed.some(file => matchesGlobList(file, rule.docs) && verified(file))) continue;
       for (const hit of hits) triggers.add(hit);
       for (const doc of rule.docs) declarations.set(doc, declarations.get(doc) === true || rule.requireApproval === true);
       if (rule.label) labels.add(rule.label);

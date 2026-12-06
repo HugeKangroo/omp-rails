@@ -138,6 +138,7 @@ export interface PendingLanding {
 }
 
 export interface FlowMachineState {
+  netChangedFiles?: string[];
   previewBase?: { base: string; index: string; authorization?: { mandateId: string; rev: number; evidence: string } };
   pendingLanding?: PendingLanding;
   mainWorkspaceModified?: boolean;
@@ -257,6 +258,7 @@ export interface FlowGraphNodeView {
 }
 
 export interface FlowGraphSnapshot {
+  netChangedFiles?: string[];
   preset: FlowPreset; waves: string[][]; nodes: FlowGraphNodeView[];
   mergedRef: string | null; mergedCommitSha?: string | null;
 }

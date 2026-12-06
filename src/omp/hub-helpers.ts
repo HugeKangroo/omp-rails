@@ -15,7 +15,8 @@ import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } 
 import { buildFlowRecoverySummary, flowSnapshotSignature, type FlowRecoverySummary } from "../flow/state-helpers.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import { discoverRolesWithDiagnostics } from "../roles/loader.ts";
-import { settledReportDocDrift } from "./delivery-inventory.ts";
+import { reportInventory } from "./delivery-inventory.ts";
+import { dedupeEnvelopes, projectReportDelivery } from "./delivery-projection.ts";
 import { collectIndependentRoleIds } from "./cross-flow-lineage.ts";
 import { buildRevisionContextLine } from "./flow-delivery.ts";
 import { readTrustStore, sameProjectPath, type TrustEvaluation } from "./trust.ts";
@@ -128,16 +129,6 @@ export function dedupeWaitingQuestions(
     }
   }
   return [...byKey.values()];
-}
-
-function dedupeEnvelopes(list: readonly (HandoffEnvelope | null | undefined)[]): HandoffEnvelope[] {
-  const seen = new Set<string>(), out: HandoffEnvelope[] = [];
-  for (const env of list) {
-    if (!env || seen.has(env.id)) continue;
-    seen.add(env.id);
-    out.push(env);
-  }
-  return out;
 }
 
 export function collectPendingVerification(
@@ -280,18 +271,11 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap
   const status = error ? "failed" : (result?.status ?? "failed"), env = result?.finalEnvelope ?? null;
   const summary = error ? (error instanceof Error ? error.message : String(error)) : (env?.summary ?? result?.reason ?? status);
   const isRejectedAudit = status === "completed" && env?.verdict === "rejected";
-  const sameFlow = !snap.flowId || snap.flowId === flowId;
-  const reusedSet = new Set<string>(sameFlow ? snap.reusedHandoffIds : []);
-  const currentMachine = targetWs.room.getPersistedMachineState?.();
-  const liveMs = currentMachine?.flowId === flowId ? currentMachine : null;
-  for (const att of liveMs?.reuseAttestations ?? []) {
-    if (att.toRev === mandate.rev) { const hid = liveMs?.nodes?.[att.nodeId]?.lastHandoff?.id; if (hid) reusedSet.add(hid); }
-  }
-  const stageEnvelopes = sameFlow ? snap.stages.map((stage) => stage.envelope) : [];
-  const allEnvs = filterActiveRevisionEnvelopes(dedupeEnvelopes([...(result?.steps?.map((s) => s.envelope) ?? []), ...stageEnvelopes, env]), mandate.rev, reusedSet);
-  const target = result?.mergedRef ? result : sameFlow ? snap.graphSnapshot : undefined;
-  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks, cwd: targetWs.cwd, target,
-    independentRoles: collectIndependentRoleIds(targetWs.roles, snap.roleSnapshots) });
+  const projection = projectReportDelivery({ ws: targetWs, flowId, result, room: snap, rev: mandate.rev });
+  const { target, receipts: allEnvs } = projection;
+  const evidenceSnap = snap.flowId && snap.flowId !== flowId ? projection.snap : snap;
+  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: evidenceSnap?.inheritedVerificationChecks, cwd: targetWs.cwd, target,
+    independentRoles: collectIndependentRoleIds(targetWs.roles, evidenceSnap?.roleSnapshots) });
   const pendingVerification = status === "completed" && !isRejectedAudit ? aggScope.pending : [];
   const statusTag = isRejectedAudit ? " (audit_rejected)" : pendingVerification.length > 0 ? " (pending_verification)" : "";
   const revLine = buildRevisionContextLine(targetWs, mandate);
@@ -299,8 +283,8 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap
     `[Flow Event · ${status}${statusTag}] flowId=${flowId} · rev=${mandate.rev} · cwd=${targetWs.cwd} · chain=${roleChain.join(" → ")}`,
     `Goal: ${mandate.goal}`, ...(revLine ? [revLine] : []), `Summary: ${summary}`,
   ];
-  const mergedRef = result?.mergedRef ?? snap.graphSnapshot?.mergedRef;
-  const mergedSha = result?.mergedCommitSha ?? snap.graphSnapshot?.mergedCommitSha;
+  const mergedRef = target?.mergedRef, mergedSha = target?.mergedCommitSha;
+  if (target?.unavailable) lines.push(`Delivery target: ${target.unavailable}`);
   if (mergedRef) lines.push(`Delivery ref: ${mergedRef}${mergedSha ? ` (${mergedSha})` : ""}`);
   if (isRejectedAudit && env?.feedbackForUpstream) lines.push(`Findings: ${env.feedbackForUpstream}`);
   else if (result?.reason && result.reason !== summary) lines.push(`Detail: ${result.reason}`);
@@ -310,8 +294,12 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap
   }
   if (env?.artifacts.length) lines.push(`Artifacts: ${env.artifacts.map((a) => `${a.path} [${a.role}]`).join(", ")}`);
   if (env?.deletedFiles?.length) lines.push(`Deleted files: ${env.deletedFiles.join(", ")}`);
-  const docDrift = status === "completed" ? settledReportDocDrift(targetWs, flowId, liveMs, allEnvs, mandate.acceptance, target) : null;
-  if (docDrift) lines.push(`Doc sync hint (non-blocking): ${docDrift.summary} Use /coord skill doc-sync or a doc-scoped follow-up. AGENTS.md and CLAUDE.md edits require user approval.`);
+  if (status === "completed") {
+    try {
+      const hint = reportInventory(targetWs, projection, mandate.acceptance).docDrift();
+      if (hint) lines.push(`Doc sync hint (non-blocking): ${hint.summary} Use /coord skill doc-sync for a doc-scoped follow-up. AGENTS.md and CLAUDE.md edits require user approval.`);
+    } catch { /* A malformed legacy receipt must not prevent persistence of the settlement. */ }
+  }
   if (env?.verifiedFacts.length) lines.push("Claimed facts (self-reported with evidenceRef):", ...env.verifiedFacts.map((f) => `- ${f.basis === "executor_inference" ? "[executor_inference] " : ""}${f.claim} (evidence: ${f.evidenceRef}${f.impact ? `; impact: ${f.impact}` : ""})`));
   if (env?.externalSources?.length) lines.push("External sources (host-observed):", ...env.externalSources.map(s => `- ${formatExternalSource(s)}`));
   if (aggScope.checked.length > 0 || aggScope.pending.length > 0) {

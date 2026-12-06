@@ -1,4 +1,3 @@
-import { publishedEnvelopes } from "../flow/delivery-verify.ts";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
@@ -8,9 +7,10 @@ import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, Manda
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { getDecisionTrailPath } from "../flow/decision-trail.ts";
 import { aggregatePendingVerification, CREATIVE_MEDIA_EXT_RE } from "../flow/handoff.ts";
-import { filterActiveRevisionEnvelopes, getEffectiveMandateAcceptance, getEffectiveMandateConstraints } from "../flow/handoff-coverage.ts";
+import { getEffectiveMandateAcceptance, getEffectiveMandateConstraints } from "../flow/handoff-coverage.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
-import { completedDeliveryDocDrift, resolveLiveDeliveredInventory, type LiveMediaArtifact } from "./delivery-inventory.ts";
+import { projectReportDelivery } from "./delivery-projection.ts";
+import { reportInventory, type LiveMediaArtifact } from "./delivery-inventory.ts";
 import { annotateOutboxReportWithLiveDrift } from "./cross-flow-lineage.ts";
 import { collectWaitingNodes, formatFlowEventReport, toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
 import type { BackgroundFlowSettlement, ManagedWorkspace } from "./workspace.ts";
@@ -127,31 +127,11 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const effectiveInitialRev = opts?.initialMandateRev ?? (revisions.length > 0 ? revisions[0]!.rev : mandate?.rev);
   const userRevisions = revisions.filter((r) => r.rev > (effectiveInitialRev ?? 1) && !r.sourceSessionId?.startsWith("stage:"));
   const revisedInFlight = Boolean(mandate && effectiveInitialRev !== undefined && mandate.rev > effectiveInitialRev && (revisions.length === 0 || userRevisions.length > 0));
-  const fromSteps = Array.isArray(rec.steps) ? (rec.steps as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope) : [];
-  const fromStages = Array.isArray(rec.stages) ? (rec.stages as Array<{ envelope?: HandoffEnvelope | null }>).map((s) => s?.envelope) : [];
-  const cpSnap = cp ? snapshotFromCheckpoint(cp, ws.cwd) : null;
-  const fromCpStages = cpSnap ? cpSnap.stages.map((s) => s.envelope) : [];
-  const finalEnv = (rec.finalEnvelope as HandoffEnvelope | null | undefined) ?? (cp?.lastHandoffId && !ws.store.isClosed() ? ws.store.getHandoff(cp.lastHandoffId) : null);
-  const allEnvs = [...(opts?.extraEnvelopes ?? []), ...fromCpStages, ...fromSteps, ...fromStages, finalEnv].filter(Boolean) as HandoffEnvelope[];
-  const seenEnv = new Set<string>(), uniqEnvs = allEnvs.filter((e) => (seenEnv.has(e.id) ? false : (seenEnv.add(e.id), true)));
-  const reusedIds = new Set<string>(Array.isArray(rec.reusedHandoffIds) ? (rec.reusedHandoffIds as string[]) : []);
-  const liveMs = ws.room.getSnapshot().flowId === flowId ? ws.room.getPersistedMachineState?.() : null;
-  const rawMsJson = cp?.machineStateJson ?? (liveMs ? JSON.stringify(liveMs) : null);
-  if (rawMsJson && mandate && mandate.rev > 1) {
-    try {
-      const ms = JSON.parse(rawMsJson);
-      for (const att of ms?.reuseAttestations ?? []) {
-        if (att.toRev === mandate.rev) { const hid = ms?.nodes?.[att.nodeId]?.lastHandoff?.id; if (hid) reusedIds.add(hid); }
-      }
-    } catch {}
-  }
-  const active = mandate && mandate.rev > 1 ? filterActiveRevisionEnvelopes(uniqEnvs, mandate.rev, reusedIds) : uniqEnvs;
-  const activeEnvs = publishedEnvelopes(rawMsJson, active);
-  const target = cpSnap?.graphSnapshot ?? (typeof rec.mergedRef === "string"
-    ? { mergedRef: rec.mergedRef, mergedCommitSha: typeof rec.mergedCommitSha === "string" ? rec.mergedCommitSha : null }
-    : undefined);
+  const projection = projectReportDelivery({ ws, flowId, result: rec, room: ws.room.getSnapshot(), rev: mandate?.rev, checkpoint: cp, extra: opts?.extraEnvelopes });
+  const { receipts: activeEnvs, history: uniqEnvs, target, snap: cpSnap } = projection;
+  const inventory = reportInventory(ws, projection, mandate?.acceptance ?? []);
   const sources = aggregatePendingVerification(activeEnvs, { inheritedChecks: cpSnap?.inheritedVerificationChecks }).sourceArtifacts;
-  const inv = resolveLiveDeliveredInventory(ws, activeEnvs, mandate?.acceptance ?? [], target, sources);
+  const inv = inventory.summary(sources);
   const deliveredArtifacts = inv.liveAll.map((a) => a.path);
   const driftedSet = new Set(inv.drifted.map((d) => d.path));
   const historicalArtifacts = extractDeliveredArtifactPaths(uniqEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !deliveredArtifacts.includes(p) && !driftedSet.has(p));
@@ -169,7 +149,7 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
     ? ws.store.listFlowBoardEvents(flowId).filter((e) => e.kind === "finding").map((e) => e.text.trim()).filter(Boolean) : [];
   const activeStageDraft = mandate && mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
   const effStatus = String(rec.status ?? cp?.status ?? "unknown");
-  const docDrift = effStatus === "completed" ? completedDeliveryDocDrift(ws, inv.changedFiles) : null;
+  const docDrift = effStatus === "completed" ? inventory.docDrift() : null;
   const pendingItems = effStatus === "completed" ? aggregatePendingVerification(activeEnvs, { inheritedChecks: cpSnap?.inheritedVerificationChecks, cwd: ws.cwd, target }).pending : [];
   const effDeliveryState = inv.drifted.length > 0 && rec.status === "completed"
     ? "artifact_drift"
@@ -182,6 +162,7 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const enriched: T & Record<string, unknown> = {
     ...payload, ...driftPatch, userFacingStatusSummary, ...(flowId ? { flowId } : {}), ...(mandateId ? { mandateId } : {}),
     ...(docDrift ? { docDrift } : {}),
+    ...(target?.unavailable ? { deliveryTargetIssue: target.unavailable } : {}),
     ...(decisionTrailPath && existsSync(decisionTrailPath) ? { decisionTrailPath } : {}),
     ...(mandate ? { mandateRev: mandate.rev, goal: mandate.goal, constraints: getEffectiveMandateConstraints(mandate), acceptance: getEffectiveMandateAcceptance(mandate), ...(activeStageDraft ? { userAcceptance: mandate.acceptance, stageDraft: activeStageDraft } : {}) } : {}),
     ...(effectiveInitialRev !== undefined ? { initialMandateRev: effectiveInitialRev } : {}),
@@ -191,6 +172,7 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
     ...(revisedInFlight ? { revisedInFlight: true, ...(supersededGoal ? { supersededGoal } : {}), ...(revisions.length > 1 ? { revisions: compactRevisionHistory(revisions) } : {}), ...(revisionNotice ? { revisionNotice } : {}) } : {}),
   };
   if (!docDrift) delete enriched.docDrift;
+  if (projection.net && !deliveredArtifacts.length) delete enriched.deliveredArtifacts;
   return enriched;
 }
 

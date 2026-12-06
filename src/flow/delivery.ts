@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { FlowCommand, FlowEvent, FlowMachineState, PendingLanding } from "../core/graph-types.ts";
 import type { HandoffEnvelope, Mandate } from "../core/types.ts";
 import { appendBoardEntrySafe, buildStaleMandateNodeEvent, completeDeliveredMandate, finalizeMandateOrBlockState } from "./board.ts";
-import { deliveryEvidence, collectDeliveryExpectations, verifyCandidateCommitAgainstExpectations, verifyWorkspaceDelivery } from "./delivery-verify.ts";
+import { deliveryEvidence, collectDeliveryExpectations, netWorkspaceChanges, verifyCandidateCommitAgainstExpectations, verifyWorkspaceDelivery } from "./delivery-verify.ts";
 import type { ExecuteFlowGraphInput } from "./executor.ts";
 import type { PreparedMerge, WorktreeManagerLike } from "./executor-gate.ts";
 import { computeAncestorMap } from "./graph.ts";
@@ -178,16 +178,20 @@ export async function finishFlowDelivery(
         if (checked.status !== "completed") return checked;
         const held = hold();
         if (held) return held;
-        verifyCandidateCommitAgainstExpectations({
+        const netChangedFiles = verifyCandidateCommitAgainstExpectations({
           cwd, verificationCwd: worktreePath, worktreeManager: manager,
           ...candidate, ...collectDeliveryExpectations(state),
         });
-        return checked;
+        return { ...checked, netChangedFiles };
       });
     } else {
       state = finalizeMandateOrBlockState(state, store, input.mandate.id, finalEnvelope, cwd);
       if (state.status === "completed") state = hold() ?? state;
-      if (state.status === "completed") verifyWorkspaceDelivery(cwd, collectDeliveryExpectations(state));
+      if (state.status === "completed") {
+        const expected = collectDeliveryExpectations(state);
+        verifyWorkspaceDelivery(cwd, expected);
+        state = { ...state, netChangedFiles: netWorkspaceChanges(store, state, expected) };
+      }
     }
     // Re-read authorisation after asynchronous checkout and before the synchronous publication.
     if (input.signal?.aborted || input.observer?.isCancelled?.()) {

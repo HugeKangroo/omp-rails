@@ -252,6 +252,11 @@ export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoin
     const sid = s.steerId?.trim() || `steer-inline-${createHash("sha256").update(`${cp.flowId}\0${s.createdAt}\0${s.targetRole ?? ""}\0${s.text}`).digest("hex").slice(0, 16)}`;
     db.query("INSERT OR IGNORE INTO flow_steers (steer_id, flow_id, text, target_role, source, evidence_ref, created_at, consumed_at, consumed_by_stage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(sid, cp.flowId, s.text, s.targetRole ?? null, s.source ?? null, s.evidenceRef ?? null, s.createdAt, s.consumedAt ?? null, s.consumedByStage ?? null);
   }
+  if (cp.status === "completed") {
+    // Discard the baseline only in the transaction that durably records the verified net changes.
+    db.query(`DELETE FROM flow_workspace_baselines WHERE flow_id = ? AND
+      CASE WHEN json_valid(?) THEN json_type(?, '$.netChangedFiles') = 'array' ELSE 0 END`).run(cp.flowId, cp.machineStateJson ?? null, cp.machineStateJson ?? null);
+  }
   if (cp.status === "completed" && cp.verifiedSourceFlowId) markSourceFlowPendingClosedTx(db, cp.verifiedSourceFlowId);
   if (cp.status === "running") {
     db.query("UPDATE flow_runs SET cancelled_from_status = NULL WHERE flow_id = ?").run(cp.flowId);

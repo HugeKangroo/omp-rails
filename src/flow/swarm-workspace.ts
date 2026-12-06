@@ -1,4 +1,5 @@
 import type { FlowCommand, FlowMachineState } from "../core/graph-types.ts";
+import { captureWorkspaceBaseline } from "./delivery-verify.ts";
 import type { ExecuteFlowGraphInput, WorktreeManagerLike } from "./executor.ts";
 import { computeAncestorMap } from "./graph.ts";
 
@@ -18,7 +19,10 @@ export async function prepareDefaultWorkspace(
   isReadOnly: (role: string) => boolean,
 ) {
   const manager = input.worktreeManager, mode = defaultWorkspaceMode(input, state);
-  if (!manager || !mode) return null;
+  if (!manager || !mode) {
+    if (!state.startedAt && input.validation.hasWritableNodes) captureWorkspaceBaseline(input.store, state);
+    return null;
+  }
   const args = { cwd: input.cwd, flowId: input.flowId };
   const merges = state.spec.nodes.filter(n => n.kind === "merge");
   if (mode === "flow") return { kind: "flow" as const, ...await manager.prepareFlowSandbox!(args) };

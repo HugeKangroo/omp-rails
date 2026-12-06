@@ -16,8 +16,12 @@ export function appendSettlement(db: Database, s: FlowSettlement) {
   const row = db.query(`INSERT INTO flow_settlements
     (flow_id, mandate_id, mandate_rev, state_version, checkpoint_id, status, handoff_id, reason, created_at)
     SELECT ?, ?, ?, f.state_version, f.flow_id, ?, ?, ?, ? FROM (SELECT 1) LEFT JOIN flow_runs f ON f.flow_id = ?
-    RETURNING seq, state_version`).get(s.flowId, s.mandateId, s.mandateRev, s.status, s.handoffId, s.reason, s.createdAt, s.flowId);
-  return row as { seq: number; state_version: number | null };
+    RETURNING seq, state_version`).get(s.flowId, s.mandateId, s.mandateRev, s.status, s.handoffId, s.reason, s.createdAt, s.flowId) as { seq: number; state_version: number | null };
+  if (s.status === "completed" && row.state_version === null) {
+    // Standalone runs have no checkpoint transaction to release their baseline.
+    db.query("DELETE FROM flow_workspace_baselines WHERE flow_id = ? AND mandate_id = ?").run(s.flowId, s.mandateId);
+  }
+  return row;
 }
 
 export function readSettlement(db: Database | null, flowId: string, seq: number) {
