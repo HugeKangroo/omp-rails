@@ -15,6 +15,7 @@ import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } 
 import { buildFlowRecoverySummary, flowSnapshotSignature, type FlowRecoverySummary } from "../flow/state-helpers.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import { discoverRolesWithDiagnostics } from "../roles/loader.ts";
+import { settledReportDocDrift } from "./delivery-inventory.ts";
 import { collectIndependentRoleIds } from "./cross-flow-lineage.ts";
 import { buildRevisionContextLine } from "./flow-delivery.ts";
 import { readTrustStore, sameProjectPath, type TrustEvaluation } from "./trust.ts";
@@ -279,13 +280,18 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap
   const status = error ? "failed" : (result?.status ?? "failed"), env = result?.finalEnvelope ?? null;
   const summary = error ? (error instanceof Error ? error.message : String(error)) : (env?.summary ?? result?.reason ?? status);
   const isRejectedAudit = status === "completed" && env?.verdict === "rejected";
-  const reusedSet = new Set<string>(snap.reusedHandoffIds ?? []);
-  const liveMs = targetWs.room.getPersistedMachineState?.();
+  const sameFlow = !snap.flowId || snap.flowId === flowId;
+  const reusedSet = new Set<string>(sameFlow ? snap.reusedHandoffIds : []);
+  const currentMachine = targetWs.room.getPersistedMachineState?.();
+  const liveMs = currentMachine?.flowId === flowId ? currentMachine : null;
   for (const att of liveMs?.reuseAttestations ?? []) {
     if (att.toRev === mandate.rev) { const hid = liveMs?.nodes?.[att.nodeId]?.lastHandoff?.id; if (hid) reusedSet.add(hid); }
   }
-  const allEnvs = filterActiveRevisionEnvelopes(dedupeEnvelopes([...(result?.steps?.map((s) => s.envelope) ?? []), ...snap.stages.map((s) => s.envelope), env]), mandate.rev, reusedSet);
-  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks, cwd: targetWs.cwd, target: result?.mergedRef ? result : snap.graphSnapshot, independentRoles: collectIndependentRoleIds(targetWs.roles, snap.roleSnapshots) });
+  const stageEnvelopes = sameFlow ? snap.stages.map((stage) => stage.envelope) : [];
+  const allEnvs = filterActiveRevisionEnvelopes(dedupeEnvelopes([...(result?.steps?.map((s) => s.envelope) ?? []), ...stageEnvelopes, env]), mandate.rev, reusedSet);
+  const target = result?.mergedRef ? result : sameFlow ? snap.graphSnapshot : undefined;
+  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: snap.inheritedVerificationChecks, cwd: targetWs.cwd, target,
+    independentRoles: collectIndependentRoleIds(targetWs.roles, snap.roleSnapshots) });
   const pendingVerification = status === "completed" && !isRejectedAudit ? aggScope.pending : [];
   const statusTag = isRejectedAudit ? " (audit_rejected)" : pendingVerification.length > 0 ? " (pending_verification)" : "";
   const revLine = buildRevisionContextLine(targetWs, mandate);
@@ -304,6 +310,8 @@ export function formatFlowEventReport(settlement: BackgroundFlowSettlement, snap
   }
   if (env?.artifacts.length) lines.push(`Artifacts: ${env.artifacts.map((a) => `${a.path} [${a.role}]`).join(", ")}`);
   if (env?.deletedFiles?.length) lines.push(`Deleted files: ${env.deletedFiles.join(", ")}`);
+  const docDrift = status === "completed" ? settledReportDocDrift(targetWs, flowId, liveMs, allEnvs, mandate.acceptance, target) : null;
+  if (docDrift) lines.push(`Doc sync hint (non-blocking): ${docDrift.summary} Use /coord skill doc-sync or a doc-scoped follow-up. AGENTS.md and CLAUDE.md edits require user approval.`);
   if (env?.verifiedFacts.length) lines.push("Claimed facts (self-reported with evidenceRef):", ...env.verifiedFacts.map((f) => `- ${f.basis === "executor_inference" ? "[executor_inference] " : ""}${f.claim} (evidence: ${f.evidenceRef}${f.impact ? `; impact: ${f.impact}` : ""})`));
   if (env?.externalSources?.length) lines.push("External sources (host-observed):", ...env.externalSources.map(s => `- ${formatExternalSource(s)}`));
   if (aggScope.checked.length > 0 || aggScope.pending.length > 0) {

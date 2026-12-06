@@ -445,9 +445,9 @@ describe("Phase 35: Dual-Model Orchestrator, Empirical Interrogate, Decision Tra
   test("T4: Bundled opt-in skills, package.json wiring, /coord status dual-model, /coord skill, /coord btw non-disruptive query, /flow trail, and strict command list", async () => {
     const cwd = makeTempDir("p35-commands-");
     try {
-      // 1) All 5 bundled skills exist with disable-model-invocation: true
+      // 1) All bundled skills exist with disable-model-invocation: true
       const skills = listBundledSkills();
-      expect(skills.map((s) => s.name)).toEqual(["grill-me", "interrogate", "reframe", "sharpen", "unslop"]);
+      expect(skills.map((s) => s.name)).toEqual(["doc-sync", "grill-me", "interrogate", "reframe", "sharpen", "unslop"]);
       for (const sk of skills) {
         expect(sk.disableModelInvocation).toBe(true);
         expect(sk.description.length).toBeGreaterThan(15);
@@ -488,6 +488,7 @@ describe("Phase 35: Dual-Model Orchestrator, Empirical Interrogate, Decision Tra
       // /coord skill list lists opt-in skills
       await host.commands.get("coord")!.handler("skill list", host.ctx);
       const skillListMsg = host.sentMessages.at(-1)!.msg.content;
+      expect(skillListMsg).toContain("doc-sync [opt-in]");
       expect(skillListMsg).toContain("reframe [opt-in]");
       expect(skillListMsg).toContain("unslop [opt-in]");
 

@@ -65,12 +65,12 @@ export function resolveDefaultGlobalRolesDir(explicitProfile?: string): string {
   if (profile) { const d = path.join(homedir(), ".omp", "profiles", profile, "enhance", "roles"); if (existsSync(d)) return d; }
   return path.join(homedir(), ".omp", "enhance", "roles");
 }
-function readJsonRecord(filePath: string, onWarning?: (warning: string) => void): Record<string, unknown> | null {
+export function readJsonRecord(filePath: string, onWarning?: (warning: string) => void): Record<string, unknown> | null {
   if (!existsSync(filePath)) return null;
   try { const p: unknown = JSON.parse(readFileSync(filePath, "utf8")); return p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null; }
   catch (error) { onWarning?.(`Ignored malformed settings file ${filePath}: ${error instanceof Error ? error.message : String(error)}`); return null; }
 }
-function collectProjectOverrideFiles(cwd: string): string[] {
+export function collectProjectOverrideFiles(cwd: string): string[] {
   const start = path.resolve(cwd), stopRoots = new Set<string>([path.resolve(homedir()), path.resolve(tmpdir()), path.parse(start).root]), dirs: string[] = [];
   for (let current = start; ; ) {
     dirs.unshift(current);

@@ -133,6 +133,12 @@ omp
 
 ---
 
+## 显式技能
+
+`/coord skill list` 列出内置技能。交付摘要中的 `docDrift` 是非阻断的文档核对提示。需要同步时，显式运行 `/coord skill doc-sync`，按已验收变更更新普通文档。涉及根目录或子目录的 `AGENTS.md`、`CLAUDE.md` 时，先看最小 diff 提案，确认后才写入。
+
+受信任项目可在 `.omp/plugin-overrides.json` 中用 `docSyncRules` 指定哪些变更对应哪些文档。[配置示例与提示字段](docs/protocol-and-roles.md#文档同步提示)
+
 ## 开发与验证
 
 在源码仓库中先读根目录 `AGENTS.md`。环境准备、隔离运行示例、测试覆盖边界和已知回归见[开发与验证](docs/development.md)。

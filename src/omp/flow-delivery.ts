@@ -1,5 +1,4 @@
-import { collectEnvelopeExpectations, publishedEnvelopes } from "../flow/delivery-verify.ts";
-import { verifyPublishedArtifact, type PublishedTarget } from "../flow/delivery-target.ts";
+import { publishedEnvelopes } from "../flow/delivery-verify.ts";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
@@ -9,8 +8,9 @@ import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, Manda
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { getDecisionTrailPath } from "../flow/decision-trail.ts";
 import { aggregatePendingVerification, CREATIVE_MEDIA_EXT_RE } from "../flow/handoff.ts";
-import { extractAcceptanceFileRefs, filterActiveRevisionEnvelopes, getEffectiveMandateAcceptance, getEffectiveMandateConstraints } from "../flow/handoff-coverage.ts";
+import { filterActiveRevisionEnvelopes, getEffectiveMandateAcceptance, getEffectiveMandateConstraints } from "../flow/handoff-coverage.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
+import { completedDeliveryDocDrift, resolveLiveDeliveredInventory, type LiveMediaArtifact } from "./delivery-inventory.ts";
 import { annotateOutboxReportWithLiveDrift } from "./cross-flow-lineage.ts";
 import { collectWaitingNodes, formatFlowEventReport, toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
 import type { BackgroundFlowSettlement, ManagedWorkspace } from "./workspace.ts";
@@ -78,33 +78,6 @@ const isVariantSiblingStem = (sibPath: string, candPath: string): boolean => {
   return (cRaw.startsWith(sRaw) && /^[-_.\s]/.test(cRaw.slice(sRaw.length)))
     || (sRaw.startsWith(cRaw) && /^[-_.\s]/.test(sRaw.slice(cRaw.length)));
 };
-
-interface LiveMediaArtifact { path: string; sha256: string; byteSize: number; }
-interface DriftedArtifactRecord { path: string; expectedSha256: string; status: "missing" | "modified"; actualSha256?: string; }
-
-function resolveLiveDeliveredInventory(
-  cwd: string, activeEnvs: readonly HandoffEnvelope[], inheritedChecks: readonly import("../core/types.ts").VerificationCheckItem[] | undefined, negatedSet: ReadonlySet<string>, target?: PublishedTarget,
-): { liveAll: LiveMediaArtifact[]; liveMedia: LiveMediaArtifact[]; drifted: DriftedArtifactRecord[] } {
-  const agg = aggregatePendingVerification(activeEnvs, { inheritedChecks });
-  const liveAll: LiveMediaArtifact[] = [], liveMedia: LiveMediaArtifact[] = [], drifted: DriftedArtifactRecord[] = [];
-  const { expectedDeleted } = collectEnvelopeExpectations(activeEnvs);
-  for (const rel of expectedDeleted) {
-    const live = verifyPublishedArtifact(cwd, rel, null, target);
-    if (!live.ok) drifted.push({ path: rel, expectedSha256: "(deleted)", status: "modified" });
-  }
-  for (const s of agg.sourceArtifacts) {
-    if (negatedSet.has(s.path.toLowerCase())) continue;
-    const live = verifyPublishedArtifact(cwd, s.path, s, target);
-    if (!live.ok || live.byteSize === undefined) {
-      drifted.push({ path: s.path, expectedSha256: s.sha256, actualSha256: live.actualDigest, status: live.reason === "missing" ? "missing" : "modified" });
-      continue;
-    }
-    const item: LiveMediaArtifact = { path: s.path, sha256: s.sha256, byteSize: live.byteSize };
-    liveAll.push(item);
-    if (CREATIVE_MEDIA_EXT_RE.test(s.path)) liveMedia.push(item);
-  }
-  return { liveAll, liveMedia, drifted };
-}
 
 function buildCandidateComparison(
   cwd: string, liveCandidates: readonly LiveMediaArtifact[], uniqEnvs: readonly HandoffEnvelope[],
@@ -174,11 +147,11 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   }
   const active = mandate && mandate.rev > 1 ? filterActiveRevisionEnvelopes(uniqEnvs, mandate.rev, reusedIds) : uniqEnvs;
   const activeEnvs = publishedEnvelopes(rawMsJson, active);
-  const negatedSet = new Set(mandate ? extractAcceptanceFileRefs(mandate.acceptance).negated.map((p) => p.toLowerCase()) : []);
   const target = cpSnap?.graphSnapshot ?? (typeof rec.mergedRef === "string"
     ? { mergedRef: rec.mergedRef, mergedCommitSha: typeof rec.mergedCommitSha === "string" ? rec.mergedCommitSha : null }
     : undefined);
-  const inv = resolveLiveDeliveredInventory(ws.cwd, activeEnvs, cpSnap?.inheritedVerificationChecks, negatedSet, target);
+  const sources = aggregatePendingVerification(activeEnvs, { inheritedChecks: cpSnap?.inheritedVerificationChecks }).sourceArtifacts;
+  const inv = resolveLiveDeliveredInventory(ws, activeEnvs, mandate?.acceptance ?? [], target, sources);
   const deliveredArtifacts = inv.liveAll.map((a) => a.path);
   const driftedSet = new Set(inv.drifted.map((d) => d.path));
   const historicalArtifacts = extractDeliveredArtifactPaths(uniqEnvs, cpSnap?.inheritedVerificationChecks).filter((p) => !deliveredArtifacts.includes(p) && !driftedSet.has(p));
@@ -196,6 +169,7 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
     ? ws.store.listFlowBoardEvents(flowId).filter((e) => e.kind === "finding").map((e) => e.text.trim()).filter(Boolean) : [];
   const activeStageDraft = mandate && mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
   const effStatus = String(rec.status ?? cp?.status ?? "unknown");
+  const docDrift = effStatus === "completed" ? completedDeliveryDocDrift(ws, inv.changedFiles) : null;
   const pendingItems = effStatus === "completed" ? aggregatePendingVerification(activeEnvs, { inheritedChecks: cpSnap?.inheritedVerificationChecks, cwd: ws.cwd, target }).pending : [];
   const effDeliveryState = inv.drifted.length > 0 && rec.status === "completed"
     ? "artifact_drift"
@@ -205,8 +179,9 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
     ? { driftedArtifacts: inv.drifted, ...(rec.status === "completed" ? { deliveryState: "artifact_drift" } : {}) }
     : (pendingItems.length > 0 && !rec.deliveryState ? { deliveryState: "pending_verification", pendingVerification: pendingItems } : {});
   const decisionTrailPath = flowId ? getDecisionTrailPath(ws.cwd, flowId) : null;
-  return {
+  const enriched: T & Record<string, unknown> = {
     ...payload, ...driftPatch, userFacingStatusSummary, ...(flowId ? { flowId } : {}), ...(mandateId ? { mandateId } : {}),
+    ...(docDrift ? { docDrift } : {}),
     ...(decisionTrailPath && existsSync(decisionTrailPath) ? { decisionTrailPath } : {}),
     ...(mandate ? { mandateRev: mandate.rev, goal: mandate.goal, constraints: getEffectiveMandateConstraints(mandate), acceptance: getEffectiveMandateAcceptance(mandate), ...(activeStageDraft ? { userAcceptance: mandate.acceptance, stageDraft: activeStageDraft } : {}) } : {}),
     ...(effectiveInitialRev !== undefined ? { initialMandateRev: effectiveInitialRev } : {}),
@@ -215,6 +190,8 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
     ...(preservedFindings.length > 0 ? { preservedFindings } : {}),
     ...(revisedInFlight ? { revisedInFlight: true, ...(supersededGoal ? { supersededGoal } : {}), ...(revisions.length > 1 ? { revisions: compactRevisionHistory(revisions) } : {}), ...(revisionNotice ? { revisionNotice } : {}) } : {}),
   };
+  if (!docDrift) delete enriched.docDrift;
+  return enriched;
 }
 
 export function buildRevisionContextLine(ws: ManagedWorkspace, mandate: Mandate): string | null {

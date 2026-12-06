@@ -153,6 +153,31 @@ OMP 原生 Advisor 的会话意见、上述巡检决定、[独立盲评](../src/
 
 **指纹限制。** [快照](../src/core/fs.ts)默认对不超过 512 MiB 的常规文件分块计算 SHA-256。更大的文件可能把 `stat:<大小>:<修改时间>` 存入兼容字段 `sha256`，同时标记 `digestKind: stat_fingerprint`。这种元数据只能辅助识别变化。若需要内容一致性而缺少可比摘要，保留待验并说明原因。交付与证据核验按 `digestKind` 区分比较，避免混用元数据指纹与内容摘要；在 Git 仓库中，全量与增量快照均结合 [Git 文件清单](../src/core/git-files.ts) 核对已跟踪文件，避免忽略规则掩盖已跟踪源码改动。参见[测试证据核验](../src/flow/evidence.ts)和[交付检查](../src/flow/executor-gate.ts)。
 
+### 文档同步提示
+
+Flow 到达 `completed` 且交付了新增、修改或删除的文件时，宿主按路径核对文档。命中时交付摘要附上 `docDrift`，完成通知也会显示一行提示。这个检查不调用模型，也不阻断交付。
+
+`triggers` 列出触发核对的变更路径，`suggestedDocs` 列出建议核对的普通文档，`approvalRequiredDocs` 列出需用户确认的目标。
+
+默认规则关注 `package.json`、角色、技能和 CLI 等契约入口，仅提示项目中已有的 `README.md` 或 `docs/`。本次交付已修改普通文档时，默认提示自动消音。以下示例在受信任项目的 `.omp/plugin-overrides.json` 中分别设置命令说明和仓库指令的核对条件。
+
+```json
+{
+  "settings": {
+    "omp-enhance": {
+      "docSyncRules": [
+        { "when": ["bin/**", "src/cli/**"], "docs": ["docs/cli.md"], "label": "命令说明" },
+        { "when": ["scripts/check-*.ts"], "docs": ["AGENTS.md"], "requireApproval": true }
+      ]
+    }
+  }
+}
+```
+
+`when` 与 `docs` 都是非空数组，只接受工作区相对路径或 glob。同一次交付命中某条规则的任一目标文档，就消音该条规则。多个项目覆盖文件给出数组时，以较近的为准。未信任项目跳过项目配置。
+
+显式运行 `/coord skill doc-sync` 后，普通文档按已验收的 diff 更新，专员的 `writableScope` 限于具体文档。涉及任意层的 `AGENTS.md`、`CLAUDE.md` 或标为 `requireApproval: true` 的目标时，先列出最小 diff 和逐条依据，待用户明确确认后才写入。[doc-sync 技能协议](../skills/doc-sync/SKILL.md)
+
 ---
 
 ## 3. 原生设置与项目持久化
