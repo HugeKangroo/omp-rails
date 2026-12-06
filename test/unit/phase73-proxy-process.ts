@@ -42,13 +42,15 @@ if (import.meta.main) {
         if (mode === "exit-after-dispatch") await new Promise<void>(() => {});
         if (mode !== "seed") appendFileSync(path.join(cwd, "turns"), JSON.stringify(step.replyText ?? null) + "\n");
         const observedCalls = [{ toolCallId: "read", toolName: "read", isError: false, timestamp: new Date().toISOString(), touchedPaths: [ref] }];
-        const writer = step.role.id === "worker";
+        const writer = step.nodeId === "worker";
         if (writer) writeFileSync(path.join(step.cwd, artifact), "upstream output");
         if (gitSandbox && !writer && mode !== "seed") {
           appendFileSync(path.join(cwd, "observations"), String(existsSync(path.join(step.cwd, artifact))) + "\n");
         }
+        const authored = !writer && mode === "seed" && process.env.TEST_RECOVERY_DRAFT === "true";
+        if (authored) writeFileSync(path.join(step.cwd, artifact), "verified local draft");
         const envelope = createAndVerifyHandoff({
-          ...step, observedCalls, ...(writer ? {
+          ...step, observedCalls, ...(authored ? { artifactPaths: [artifact], baselineSnapshot: step.beforeSnapshot } : {}), ...(writer ? {
             verdict: "ready", summary: "Produced upstream output", artifactPaths: [artifact], baselineSnapshot: step.beforeSnapshot,
           } : { verdict: "needs_input", summary: question, questionsForUser: [question], escalationTarget: "coordinator" }),
         });
@@ -78,7 +80,9 @@ if (import.meta.main) {
     if (mode === "seed") {
       const mandate = store.upsertMandate({ goal: "Review our compatibility policy.", flowId, sessionId: window });
       const roles = (gitSandbox ? ["worker", "reviewer"] : ["reviewer"]).map(id => ws.roles.get(id)!);
-      await ws.startManagedFlow({ ctx, flowId, mandate, roles, background: true, initialHandoff: null, maxRepairRounds: 0 });
+      await ws.startManagedFlow({ ctx, flowId, mandate, roles, background: true, initialHandoff: null, maxRepairRounds: 0,
+        ...(process.env.TEST_RECOVERY_GRAPH ? { graphSpec: JSON.parse(process.env.TEST_RECOVERY_GRAPH) } : {}),
+      });
       const key = /questionKey="([^"]+)"/.exec(await emitted.promise)?.[1];
       if (!key || key !== reportKey()) throw new Error("waiting report did not emit the frozen question");
       writeFileSync(path.join(cwd, "first-question"), key);

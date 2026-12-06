@@ -104,7 +104,7 @@ export function verifyCommitPath(cwd: string, commitSha: string, rel: string, ex
   });
 }
 
-export function mismatchedPaths(cwd: string, changes: readonly CommitChange[], side: "before" | "after"): string[] {
+export function mismatchedPaths(cwd: string, changes: readonly CommitChange[], side: "before" | "after", liveFiles?: readonly string[]): string[] {
   return changes.filter((change) => {
     // Do not follow an intervening directory link to read or patch another workspace.
     let parent = cwd;
@@ -115,7 +115,7 @@ export function mismatchedPaths(cwd: string, changes: readonly CommitChange[], s
     const file = path.join(cwd, change.path), expected = change[side];
     const st = lstatIfPresent(file);
     if (!expected && st?.isDirectory()) {
-      const children = new Set(changes.filter(c => c[side]).map(c => c.path));
+      const children = new Set(liveFiles ?? changes.filter(c => c[side]).map(c => c.path));
       // A patch replacing a directory must not remove a third party's extras.
       const ownedDirectory = (dir: string): boolean => hasNestedFile(dir, children)
         && readdirSync(path.join(cwd, dir), { withFileTypes: true }).every(e => {

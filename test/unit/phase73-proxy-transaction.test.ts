@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { FlowMachineState } from "../../src/core/graph-types.ts";
+import { DEFAULT_FLOW_POLICIES, type FlowGraphSpec, type FlowMachineState } from "../../src/core/graph-types.ts";
 import { missingRecoveryInputs } from "../../src/flow/recovery.ts";
 import { snapshotSinglePathSync } from "../../src/core/fs.ts";
 import { EnhanceStore } from "../../src/core/store.ts";
@@ -12,16 +12,16 @@ import { answer, flowId } from "./phase73-proxy-process.ts";
 const projects: string[] = [];
 afterEach(() => { for (const cwd of projects.splice(0)) rmSync(cwd, { recursive: true, force: true }); });
 
-async function run(cwd: string, mode: string, sid = "main", expected = 0) {
+async function run(cwd: string, mode: string, sid = "main", expected = 0, env: Record<string, string> = {}) {
   const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "phase73-proxy-process.ts"), cwd, mode, sid], {
-    env: { ...process.env, HOME: cwd, OMP_ENHANCE_HOME: path.join(cwd, ".plugin-home") }, stdout: "pipe", stderr: "pipe",
+    env: { ...process.env, ...env, HOME: cwd, OMP_ENHANCE_HOME: path.join(cwd, ".plugin-home") }, stdout: "pipe", stderr: "pipe",
   });
   const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect(code, err).toBe(expected);
   return out.trim() ? JSON.parse(out) : null;
 }
 
-async function seed(gitSandbox = false) {
+async function seed(gitSandbox = false, seedEnv?: Record<string, string>) {
   const cwd = mkdtempSync(path.join(tmpdir(), "p73-proxy-"));
   projects.push(cwd);
   if (gitSandbox) {
@@ -31,7 +31,7 @@ async function seed(gitSandbox = false) {
     execFileSync("git", ["add", ".gitignore", "policy.txt"], { cwd });
     execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base"], { cwd });
   }
-  await run(cwd, "seed");
+  await run(cwd, "seed", "main", 0, seedEnv);
   return cwd;
 }
 
@@ -223,3 +223,39 @@ test("recovery verifies only the current producer of each mutable path and its r
     expect(missingRecoveryInputs(state, { kind: "project", writers })).toEqual([later.nodeId]);
   } finally { store.close(); }
 });
+
+
+for (const checkout of ["solo", "retained"] as const) {
+  const retained = checkout === "retained";
+  const graph: FlowGraphSpec = {
+    version: 1, goal: "Review our compatibility policy.", policies: DEFAULT_FLOW_POLICIES,
+    nodes: [
+      { id: "worker", kind: "role", role: "worker", dependsOn: [], workspace: retained ? "worktree" : "inherit" },
+      ...(retained ? [{ id: "merge", kind: "merge" as const, dependsOn: ["worker"], merge: { sourceNodeIds: ["worker"], conflictPolicy: "fail" as const } }] : []),
+      { id: "reviewer", kind: "role", role: "worker", dependsOn: [retained ? "merge" : "worker"], workspace: "inherit" },
+    ],
+  };
+  for (const boundary of ["before acceptance", "after crash"]) {
+    for (const change of ["unchanged", "edited", "deleted", "authored", "authored then edited"]) {
+      test(`resuming ${checkout} checkout ${boundary} verifies the effective upstream output · ${change}`, async () => {
+        const authored = change.startsWith("authored");
+        const cwd = await seed(true, { TEST_RECOVERY_GRAPH: JSON.stringify(graph), TEST_RECOVERY_DRAFT: String(authored) });
+        const node = inspect(cwd).node;
+        const dir = retained ? node.worktreePath! : path.join(cwd, ".omp-enhance/worktrees", flowId, "_flow");
+        const file = path.join(dir, "upstream.txt");
+        expect(readFileSync(file, "utf8")).toBe(authored ? "verified local draft" : "upstream output");
+        if (authored) expect(node.lastHandoff).toMatchObject({ verdict: "needs_input", artifacts: [{ path: "upstream.txt", role: "changed" }] });
+        const crashed = boundary === "after crash";
+        if (crashed) await run(cwd, "exit-before-notice", "main", 75);
+        if (change === "edited" || change === "authored then edited") writeFileSync(file, "different bytes");
+        if (change === "deleted") rmSync(file);
+        const result = await run(cwd, crashed ? "recover" : "answer"), state = inspect(cwd);
+        const valid = change === "unchanged" || change === "authored";
+        expect(result.status).toBe(valid ? "waiting_input" : "blocked");
+        expect(state.turns).toHaveLength(valid ? 1 : 0);
+        expect(state.board).toHaveLength(valid || crashed ? 1 : 0);
+        if (!valid) expect(result.reason).toContain("恢复依赖缺失");
+      });
+    }
+  }
+}

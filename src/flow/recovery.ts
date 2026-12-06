@@ -4,13 +4,36 @@ import { existsSync, realpathSync } from "node:fs";
 import type { FlowCommand, FlowMachineState } from "../core/graph-types.ts";
 import { pinnedNodeCommit } from "./node-receipt.ts";
 import { directRef, flowRefPrefix, requireObject, safeToken } from "./change-refs.ts";
-import { invalidateNodeDeliveries } from "./delivery-invalidation.ts";
-import { driftedWorkspaceProducers } from "./delivery-verify.ts";
+import { invalidateNodeDeliveries, retainedGroupBase } from "./delivery-invalidation.ts";
+import { driftedWorkspaceProducers, recoveryHandoff } from "./delivery-verify.ts";
+import { findUpstreamCommitBase } from "./machine-helpers.ts";
 import { computeDescendantMap } from "./graph.ts";
 
 export interface RecoveryWorkspace {
-  kind: "flow" | "project";
+  kind: "flow" | "project" | "shared";
   writers: readonly string[];
+}
+
+function validRecoveryCheckout(state: FlowMachineState, checkout: string, base: string): boolean {
+  const root = realpathSync(resolveGitLayout(state.cwd).gitRoot);
+  return realpathSync(checkout) === checkout && ownsGitCheckout(root, realpathSync(state.cwd), checkout, safeToken(state.flowId))
+    && runGit(checkout, ["symbolic-ref", "-q", "HEAD"]).status === 1 && runGit(checkout, ["merge-base", "--is-ancestor", base, "HEAD"]).ok;
+}
+
+function checkRetainedCheckouts(state: FlowMachineState, workspace: RecoveryWorkspace, missing: Set<string>) {
+  for (const spec of state.spec.nodes) {
+    const rt = state.nodes[spec.id]!, checkout = rt.worktreePath;
+    if (!checkout || !spec.role || rt.resolution || rt.status === "succeeded" || rt.status === "skipped") continue;
+    try {
+      const base = directRef(state.cwd, flowRefPrefix(state.flowId) + "/base");
+      const upstream = findUpstreamCommitBase(state, spec.id);
+      const pinned = retainedGroupBase(state, spec) ?? upstream?.commitSha ?? upstream?.commitRef;
+      if (!base || !validRecoveryCheckout(state, checkout, pinned ?? base)) { missing.add(spec.id); continue; }
+      const writers = workspace.writers.filter(id => state.nodes[id]?.worktreePath === checkout);
+      const candidate = pinned ? { cwd: state.cwd, baseRef: base, commitSha: pinned, consumer: spec.id } : undefined;
+      for (const id of driftedWorkspaceProducers(checkout, state, writers, candidate)) missing.add(id);
+    } catch { missing.add(spec.id); }
+  }
 }
 
 // Older releases deleted refs even for retryable failures. A missing branch
@@ -20,23 +43,22 @@ export function missingRecoveryInputs(state: FlowMachineState, workspace?: Recov
   let baseAvailable: boolean | undefined;
   const prior = (workspace?.writers ?? []).filter(id => {
     const rt = state.nodes[id];
-    return rt?.status === "succeeded" && !rt.commitSha && !rt.commitRef && rt.lastHandoff
-      && (rt.lastHandoff.deletedFiles?.length || rt.lastHandoff.artifacts.some(a => a.role !== "inspected"));
+    const receipt = rt && recoveryHandoff(rt);
+    return receipt && !rt.worktreePath && !rt.commitSha && !rt.commitRef
+      && (receipt.deletedFiles?.length || receipt.artifacts.some(a => a.role !== "inspected"));
   });
   if (prior.length && !state.pendingLanding && workspace?.kind === "project") {
     for (const id of driftedWorkspaceProducers(state.cwd, state, prior)) missing.add(id);
-  } else if (prior.length && !state.pendingLanding) {
+  } else if (prior.length && !state.pendingLanding && workspace?.kind === "flow") {
     const { gitRoot, relSubdir } = resolveGitLayout(state.cwd), flow = safeToken(state.flowId);
     const cwd = path.join(realpathSync(gitRoot), ".omp-enhance", "worktrees", flow, "_flow", relSubdir);
     const base = directRef(state.cwd, prefix + "/base");
-    if (!existsSync(cwd) || realpathSync(cwd) !== cwd || !base || !directRef(state.cwd, prefix + "/base-index", "tree")
-        || !ownsGitCheckout(gitRoot, realpathSync(state.cwd), realpathSync(cwd), flow)
-        || runGit(cwd, ["symbolic-ref", "-q", "HEAD"]).status !== 1 || !runGit(cwd, ["merge-base", "--is-ancestor", base, "HEAD"]).ok) {
-      for (const id of prior) missing.add(id);
-    } else {
+    try {
+      if (!base || !directRef(state.cwd, prefix + "/base-index", "tree") || !validRecoveryCheckout(state, cwd, base)) throw new Error("Lost Flow checkout");
       for (const id of driftedWorkspaceProducers(cwd, state, prior)) missing.add(id);
-    }
+    } catch { for (const id of prior) missing.add(id); }
   }
+  if (workspace) checkRetainedCheckouts(state, workspace, missing);
   for (const [id, rt] of Object.entries(state.nodes)) {
     if (rt.status === "skipped") continue;
     const checkout = rt.worktreePath ?? rt.pendingConflict?.worktreePath ?? rt.resolution?.worktreePath;

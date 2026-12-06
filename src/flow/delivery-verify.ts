@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
+import { heldDraftNodeId } from "./settle-handoff.ts";
 import { resolutionDelivery } from "./merge-handoff.ts";
 import { excludedBatchNodes } from "./swarm-selection.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import { snapshotWorkspace, deletedFileIsAbsent, hasNestedFile, normalizeRelPath, verifyArtifactDigest } from "../core/fs.ts";
 import path from "node:path";
-import type { FlowMachineState, PendingLanding } from "../core/graph-types.ts";
+import type { FlowMachineState, FlowNodeRuntime, PendingLanding } from "../core/graph-types.ts";
 import type { ArtifactRecord, HandoffEnvelope } from "../core/types.ts";
 import type { WorktreeManagerLike } from "./executor-gate.ts";
-import { mismatchedPaths, verifyCommitPath } from "./git-delivery.ts";
+import { inspectCommitDiff, mismatchedPaths, verifyCommitPath, type CommitRange } from "./git-delivery.ts";
 
 interface Expectations {
   expectedArtifacts: Map<string, ArtifactRecord>;
@@ -52,10 +53,10 @@ function projectPath(raw: string) {
   return rel;
 }
 
-function successfulReceipts(state: FlowMachineState, include?: ReadonlySet<string>) {
+function successfulReceipts(state: FlowMachineState) {
   // nodeOrder is the stable tie-breaker for receipts recorded in the same millisecond.
   const excluded = excludedBatchNodes(state);
-  const nodes = state.nodeOrder.filter(id => !excluded.has(id) && (!include || include.has(id))).map((id) => state.nodes[id]!)
+  const nodes = state.nodeOrder.filter(id => !excluded.has(id)).map((id) => state.nodes[id]!)
     .filter((rt) => rt.status === "succeeded" && rt.lastHandoff)
     .sort((a, b) => (a.endedAt ?? "").localeCompare(b.endedAt ?? "") || a.waveIndex - b.waveIndex);
   return nodes.map(rt => resolutionDelivery(rt.lastHandoff!, rt.resolution));
@@ -111,7 +112,7 @@ export function collectEnvelopeExpectations(
   return { expectedArtifacts, expectedDeleted, enforceExactScope: true };
 }
 
-function* workspaceDeliveryIssues(cwd: string, expected: Expectations, exclude?: ReadonlySet<string>) {
+function* workspaceDeliveryIssues(cwd: string, expected: Expectations, exclude?: ReadonlySet<string>, liveFiles?: Iterable<string>) {
   for (const [rel, art] of expected.expectedArtifacts) {
     if (exclude?.has(rel)) continue;
     const result = verifyArtifactDigest(path.join(cwd, rel), art);
@@ -119,7 +120,7 @@ function* workspaceDeliveryIssues(cwd: string, expected: Expectations, exclude?:
   }
   for (const rel of expected.expectedDeleted) {
     if (exclude?.has(rel)) continue;
-    if (!deletedFileIsAbsent(cwd, rel, expected.expectedArtifacts.keys())) yield { file: rel, reason: `deleted artifact "${rel}" reappeared` };
+    if (!deletedFileIsAbsent(cwd, rel, liveFiles ?? expected.expectedArtifacts.keys())) yield { file: rel, reason: `deleted artifact "${rel}" reappeared` };
   }
 }
 
@@ -127,15 +128,54 @@ export function verifyWorkspaceDelivery(cwd: string, expected: Expectations, exc
   for (const issue of workspaceDeliveryIssues(cwd, expected, exclude)) throw new Error(issue.reason);
 }
 
-// One mutable checkout can contain several successful writes to the same file.
-// Resolve the last authoritative producer with the same projection used at landing.
-export function driftedWorkspaceProducers(cwd: string, state: FlowMachineState, writers: readonly string[]): Set<string> {
-  const owners = new Map<string, string>(), drifted = new Set<string>();
-  const producer = new Map(writers.map(id => [state.nodes[id]!.lastHandoff!.id, id]));
-  const expected = collectEnvelopeExpectations(successfulReceipts(state, new Set(writers)), (file, receipt) => {
-    owners.set(file, producer.get(receipt.id)!);
+// A verified draft is evidence for resuming the same checkout, including an
+// accepted reply awaiting dispatch. It never participates in final delivery.
+export function recoveryHandoff(rt: FlowNodeRuntime) {
+  const handoff = rt.lastHandoff;
+  if (!handoff) return null;
+  if (rt.status === "succeeded") return resolutionDelivery(handoff, rt.resolution);
+  const active = ["waiting_input", "pending", "ready", "running"].includes(rt.status);
+  if (active && rt.lastHandoffId === handoff.id && (rt.status === "waiting_input" || handoff.verdict === "needs_input"
+      || rt.critiquePendingQuestions?.length || rt.critiqueClarifications?.length || rt.handoffWorkspaceFingerprint)) {
+    return resolutionDelivery(handoff, rt.resolution);
+  }
+  return null;
+}
+
+// For a retained successor, start with the exact candidate its dispatch used.
+// Apply only receipts produced in this checkout; an independent sibling's
+// candidate or live edits cannot supersede these inputs.
+export function driftedWorkspaceProducers(
+  cwd: string, state: FlowMachineState, writers: readonly string[], candidate?: CommitRange & { consumer: string },
+): Set<string> {
+  const owners = new Map<string, string[]>(), drifted = new Set<string>();
+  const excluded = excludedBatchNodes(state);
+  const records = writers.filter(id => !excluded.has(id)).flatMap(id => {
+    const rt = state.nodes[id]!, receipt = recoveryHandoff(rt);
+    const at = rt.status === "succeeded" ? rt.endedAt : null;
+    return receipt ? [{ rt, receipt, at: at ?? receipt.createdAt }] : [];
+  }).sort((a, b) => a.at.localeCompare(b.at) || a.rt.waveIndex - b.rt.waveIndex);
+  const producer = new Map(records.map(({ rt, receipt }) => [receipt.id, rt.nodeId]));
+  const expected = collectEnvelopeExpectations(records.map(({ receipt }) => receipt), (file, receipt) => {
+    const ids = owners.get(file) ?? [];
+    ids.push(producer.get(receipt.id)!);
+    owners.set(file, ids);
   });
-  for (const issue of workspaceDeliveryIssues(cwd, expected)) drifted.add(owners.get(issue.file)!);
+  let liveFiles: string[] | undefined;
+  if (candidate) {
+    const inherited = inspectCommitDiff(candidate).filter(change => !owners.has(change.path));
+    liveFiles = [...expected.expectedArtifacts.keys(), ...inherited.filter(c => c.after).map(c => c.path)];
+    if (mismatchedPaths(cwd, inherited, "after", liveFiles).length) drifted.add(candidate.consumer);
+  }
+  const held = heldDraftNodeId(state);
+  for (const issue of workspaceDeliveryIssues(cwd, expected, undefined, liveFiles)) {
+    const ids = owners.get(issue.file)!, last = ids.at(-1)!;
+    if (last === held) continue; // prepareHeldFlowResume owns this draft's drift handling.
+    // Without an immutable base, removing a bad pending overlay also exposes
+    // the superseded producer. Request its replay in the same recovery notice.
+    if (!candidate && state.nodes[last]!.status !== "succeeded") for (const id of ids) drifted.add(id);
+    else drifted.add(last);
+  }
   return drifted;
 }
 
