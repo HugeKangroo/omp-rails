@@ -335,40 +335,39 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     const sid = ws ? session(ws, ctx) : "__default__";
     const cp = ws && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
     const origin = !cp?.originSessionId || sid === normalizeRecipientSessionId(cp.originSessionId);
-    const peerWaiting = !origin && (cp?.status === "waiting_input" || cp?.cancelledFromStatus === "waiting_input");
-    const current = captureUserTranscriptCursor(ctx, peerWaiting);
+    const waiting = cp?.status === "waiting_input" || cp?.cancelledFromStatus === "waiting_input";
+    const peerWaiting = !origin && waiting;
+    const current = captureUserTranscriptCursor(ctx, waiting);
     const endedAt = cp && safeParseObject<{ endedAt?: string }>(cp.snapshotJson)?.endedAt;
     const issuedAt = cp ? Date.parse(endedAt ?? cp.updatedAt) : undefined;
     const reply = current?.count ? { text: current.lastUserText, key: current.lastUserTurnKey, at: current.lastUserAt } : hub().inputSync.getBoundUserReply(sid);
     function blocked() {
       if (!current || (current.count === 0 && reply)) {
-        if (!reply) return peerWaiting;
+        if (!reply) return waiting;
         return peerWaiting || cp?.waitingConsumedTurnKey === reply.key || (issuedAt !== undefined && (reply.at === undefined || reply.at <= issuedAt || reply.at > Date.now()));
       }
       if (cp?.waitingConsumedTurnKey === current.lastUserTurnKey) return true;
       if (!origin && current.count === 0) return true;
-      if (peerWaiting) {
-        const at = current.lastUserAt;
-        if (at !== undefined && issuedAt !== undefined) {
-          if (at < issuedAt || at > Date.now()) return true;
-          // A delayed notification can be appended after a genuine answer.
-          if (at > issuedAt) return false;
-        }
-        // The in-memory emission may belong to another branch of this session.
-        const receipt = cp.settledEventKey && branchWaitingCursor(ctx, flowId, cp.settledEventKey);
-        if (receipt) return current.count <= receipt.count || current.lastUserTurnKey === receipt.lastUserTurnKey;
-        return true;
-      }
-      const saved = waitingCursors.get(`${sid}::${flowId}`);
+      // Counts from sibling branches of one session are not comparable. A dated
+      // active-branch turn can establish order even when its branch is shorter.
+      const at = current.lastUserAt;
+      if (at !== undefined && issuedAt !== undefined && (at < issuedAt || at > Date.now())) return true;
+      const receipt = () => cp?.settledEventKey ? branchWaitingCursor(ctx, flowId, cp.settledEventKey) : null;
+      const saved = origin && waitingCursors.get(`${sid}::${flowId}`);
       const emitted = saved && (!cp?.settledEventKey || saved.key === cp.settledEventKey) ? saved.cursor : null;
       const stored = origin && cp?.waitingUserMsgCount != null
         ? { count: cp.waitingUserMsgCount, lastUserTurnKey: cp.waitingLastUserTurnKey } : null;
-      // A pending confirm can be repairing a replay-inflated DB count. The
-      // matching receipt is already available in memory while the writer waits.
-      const cursor = emitted && (!stored || emitted.count < stored.count) ? emitted
-        : stored ?? (cp?.settledEventKey ? branchWaitingCursor(ctx, flowId, cp.settledEventKey) : null);
-      if (!cursor) return Boolean(origin && cp?.waitingLastUserTurnKey === current.lastUserTurnKey);
-      return current.count <= cursor.count || current.lastUserTurnKey === cursor.lastUserTurnKey;
+      // A matching emission can repair a replay-inflated count while its writer waits.
+      const cursor = emitted && (!stored || emitted.count < stored.count) ? emitted : stored;
+      if (origin && cursor?.lastUserTurnKey === current.lastUserTurnKey) return true;
+      if (at !== undefined && issuedAt !== undefined && at > issuedAt) return false;
+      // Missing or tied timestamps need a receipt physically preceding the
+      // message. A shared ancestor can predate both sibling branches.
+      const baseline = waiting ? receipt() : cursor ?? receipt();
+      if (!baseline) return waiting || Boolean(cp?.waitingLastUserTurnKey === current.lastUserTurnKey);
+      // For equal or absent timestamps require the frozen prefix on this branch.
+      return current.count <= baseline.count
+        || captureUserTranscriptCursor(ctx, waiting, baseline.count)?.lastUserTurnKey !== baseline.lastUserTurnKey;
     }
     return { reply, blocked: blocked() };
   }

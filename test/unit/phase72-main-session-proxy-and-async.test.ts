@@ -23,7 +23,7 @@ async function waiting(askAgain = false, defaultRole = "on", prepare?: (store: E
   writeFileSync(pluginLockPath, JSON.stringify({ settings: { "omp-enhance": { defaultRole, supervisorEnabled: false } } }));
   writeFileSync(path.join(cwd, file), "Keep legacy clients supported.\n");
   const tools = new Map<string, any>(), receipts: string[] = [], replies: string[] = [];
-  const messages = [{ role: "user", content: "Review the stable protocol for the legacy clients." }];
+  const messages: Array<{ role: string; content: string; timestamp?: number }> = [{ role: "user", content: "Review the stable protocol for the legacy clients." }];
   const entered = Promise.withResolvers<string>(), release = Promise.withResolvers<void>();
   const ctx = { cwd, hasUI: true, sessionManager: { getSessionId: () => sid, getBranch: () => messages },
     ui: { notify: (msg: string) => receipts.push(msg) } };
@@ -78,6 +78,36 @@ async function waiting(askAgain = false, defaultRole = "on", prepare?: (store: E
   };
   return { ctx, hub, ws, store, mandate, receipts, replies, messages, entered, release, checkpoint, report, machine, nodeId, handoff, answer };
 }
+
+test("an origin session compares sibling branches against the question, not their user counts", async () => {
+  const f = await waiting(false, "off");
+  const { messages, checkpoint, store } = f, cp = checkpoint();
+  const issued = Date.parse(JSON.parse(cp.snapshotJson).endedAt ?? cp.updatedAt);
+  const user = (content: string, timestamp?: number) => ({ role: "user", content, timestamp });
+  const original = messages[0]!;
+  f.release.resolve();
+  for (const at of [issued - 1, undefined, issued]) {
+    messages.splice(0, messages.length, user("Older branch root"), user("Previously selected CSV", at));
+    expect((await f.answer({ message: "Use CSV", wait: true }, null)).resumed).toBe(false);
+    expect(checkpoint()).toEqual(cp);
+    expect(store.listFlowSteers(flowId)).toBeEmpty();
+    expect(f.replies).toBeEmpty();
+  }
+  const allBranches = { ...f.ctx, sessionManager: { getSessionId: () => sid, getEntries: () => [user("Stale", issued - 1)] } };
+  expect(f.hub.waitingUserTurn(flowId, allBranches)).toEqual({ blocked: true, reply: undefined });
+  messages.splice(0, messages.length, original, user("Same timestamp on a sibling of the asking branch", issued));
+  expect(f.hub.waitingUserTurn(flowId, f.ctx).blocked).toBe(true);
+  messages.splice(0, messages.length, original, user("Undated reply after a shared ancestor"));
+  expect(f.hub.waitingUserTurn(flowId, f.ctx).blocked).toBe(true);
+  const literal = "@alice wants plain text.";
+  // Native hosts record millisecond times. Establish strict order even on a fast clock.
+  while (Date.now() <= issued) await Bun.sleep(1);
+  messages.splice(0, messages.length, user(literal, Date.now()));
+  expect((await f.answer({ message: "Plain text", wait: true }, null)).status).toBe("completed");
+  expect(f.replies).toEqual([literal]);
+  expect(store.listFlowSteers(flowId)).toContainEqual(expect.objectContaining({ text: literal, targetRole: f.nodeId }));
+  expect(store.listFlowBoardEvents(flowId)).toContainEqual(expect.objectContaining({ nodeId: f.nodeId, speaker: "user", text: literal }));
+});
 
 for (const [basis, refType] of [
   ["user_mandate", "goal"], ["user_mandate", "chat"], ["workspace_file", "file"], ["prior_handoff", "handoff"],
@@ -170,7 +200,7 @@ test("a second question retains a persisted one-answer fuse until a new main-ses
   expect(await f.answer(params)).toMatchObject({ blockedByAuthorityGuard: true, proxyEscalatedToUser: true });
   expect(f.checkpoint()).toEqual(first);
   expect(f.replies).toHaveLength(1);
-  f.messages.push({ role: "user", content: "I confirm the legacy protocol." });
+  f.messages.push({ role: "user", content: "I confirm the legacy protocol.", timestamp: Date.now() });
   expect((await f.answer({ message: f.messages.at(-1)!.content, wait: true }, null)).status).toBe("completed");
   expect(f.machine().nodes[f.nodeId]?.proxyAnswerCount ?? 0).toBe(0);
   expect(f.replies.at(-1)).toBe("I confirm the legacy protocol.");
@@ -210,7 +240,7 @@ test("a delayed question receipt cannot consume the next question on the same no
   const f = await waiting(true);
   const first = f.checkpoint();
   expect(f.report()).toContain(`questionKey="${first.waitingQuestionKey}"`);
-  f.messages.push({ role: "user", content: "Keep the first compatibility profile" });
+  f.messages.push({ role: "user", content: "Keep the first compatibility profile", timestamp: Date.now() });
   f.release.resolve();
   expect((await f.answer({ message: f.messages.at(-1)!.content, wait: true }, null)).status).toBe("waiting_input");
   const second = f.checkpoint(), steers = f.store.listFlowSteers(flowId), board = f.store.listFlowBoardEvents(flowId);
@@ -222,6 +252,14 @@ test("a delayed question receipt cannot consume the next question on the same no
   expect(f.checkpoint()).toEqual(second);
   expect(f.store.listFlowSteers(flowId)).toEqual(steers);
   expect(f.store.listFlowBoardEvents(flowId)).toEqual(board);
+  // Simulate an unconsumed Q1 reply left by an interrupted client. Even with
+  // the same role and node, a message-free retry must not answer Q2 with it.
+  const q1 = steers[0]!;
+  expect(q1.replyTo).toBeDefined();
+  f.store.appendFlowSteer(flowId, { ...q1, steerId: "queued-first", text: "A different Q1 reply" });
+  f.messages.push({ role: "user", content: "Retry the saved answer.", timestamp: Date.now() });
+  expect(await f.answer({ message: undefined, wait: true }, null)).toMatchObject({ resumed: false, requiresReply: true });
+  expect(f.store.listFlowSteers(flowId, { unconsumedOnly: true }).map(s => s.steerId)).toContain("queued-first");
   expect((await f.answer(evidence)).status).toBe("completed");
 });
 
@@ -231,7 +269,7 @@ test("disabling a role rejects automatic answers and preserves a fresh human rep
   expect(denied).toMatchObject({ blockedByAuthorityGuard: true });
   expect(f.checkpoint()).toEqual(before);
   expect(f.store.listFlowSteers(flowId)).toBeEmpty();
-  f.messages.push({ role: "user", content: "Use the older compatibility target" });
+  f.messages.push({ role: "user", content: "Use the older compatibility target", timestamp: Date.now() });
   f.release.resolve();
   expect((await f.answer({ message: f.messages.at(-1)!.content, wait: true }, null)).status).toBe("completed");
   expect(f.replies).toEqual(["Use the older compatibility target"]);
@@ -274,7 +312,7 @@ test("a revision after quote verification invalidates the proxy before any recei
 
 test("a main-session reply preserves the user's time zone when the tool paraphrases the date", async () => {
   const f = await waiting(false, "off"), original = "Friday at 16:00 UTC+8.";
-  f.messages.push({ role: "user", content: original });
+  f.messages.push({ role: "user", content: original, timestamp: Date.now() });
   f.release.resolve();
   expect((await f.answer({ message: "Friday at 16:00.", wait: true }, null)).status).toBe("completed");
   expect(f.replies).toEqual([original]);

@@ -52,7 +52,7 @@ export interface WorkspaceRuntime {
     ctx: any, background: boolean, signal?: AbortSignal, originWs?: ManagedWorkspace, targetFlowId?: string,
     opts?: {
       confirmed?: ConfirmedResume; pendingReply?: { sessionId: string; inputId: string }; targetNodeId?: string; replyText?: string;
-      waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[]; preExistingWaitingIds?: string[];
+      waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[]; roleReplySteerIds?: string[]; preExistingWaitingIds?: string[];
     },
   ): Promise<{ resumed: true; flowId: string; cwd: string; startIndex: number; background: true; status: "running"; roleChain: string[] } | FlowRunResult | Record<string, unknown>>;
 }
@@ -273,7 +273,7 @@ export function createManagedWorkspace(
     roles: RoleSpec[]; mandate: Mandate; initialHandoff: HandoffEnvelope | null; maxRepairRounds: number;
     startIndex?: number; initialRepairRound?: number; initialStageSeq?: number; initialLastRejectionSig?: string | null; pendingInputHeld?: boolean; signal?: AbortSignal;
     graphSpec?: FlowGraphSpec; graphValidation?: GraphValidationResult; resumeGraph?: boolean; resumeTargetNodeId?: string; resumeReplyText?: string;
-    preExistingWaitingIds?: string[]; continueAcceptedReply?: boolean; lostRecoveryInputs?: string[];
+    preExistingWaitingIds?: string[]; roleReplySteerIds?: string[]; continueAcceptedReply?: boolean; lostRecoveryInputs?: string[];
   }, register?: RegisterSyncWait): Promise<FlowRunResult | Record<string, unknown>> => {
     const toolSignal = execInput.signal, foreground = new AbortController();
     const abort = () => foreground.abort(toolSignal?.reason);
@@ -357,7 +357,7 @@ export function createManagedWorkspace(
           continueAcceptedReply: execInput.continueAcceptedReply, lostRecoveryInputs: execInput.lostRecoveryInputs,
           initialState: persistedState, roles: effRoles, enabledPacks: ws.settings.enabledPacks, runner: ws.runnerFor(fCtx),
           ...(execInput.resumeTargetNodeId ? { resumeTargetNodeId: execInput.resumeTargetNodeId } : {}),
-          ...(execInput.resumeReplyText ? { resumeReplyText: execInput.resumeReplyText } : {}),
+          ...(execInput.resumeReplyText ? { resumeReplyText: execInput.resumeReplyText, roleReplySteerIds: execInput.roleReplySteerIds } : {}),
           initialHandoff: execInput.initialHandoff, observer: room.createObserver(fCtx), supervisor: ws.supervisorFor(fCtx),
           signal, sessionPool, worktreeManager, onStateChange: (st, opts) => room.setGraphState(st, opts),
           getReuseAttestations: () => room.getPersistedMachineState()?.reuseAttestations,
@@ -572,7 +572,7 @@ export function createManagedWorkspace(
         continueAcceptedReply: Boolean(confirmed?.proxy), ...(missing.length ? { lostRecoveryInputs: missing } : {}),
         ...(persistedSpec ? { graphSpec: persistedSpec, resumeGraph: true } : {}),
         ...(opts?.targetNodeId ? { resumeTargetNodeId: opts.targetNodeId } : {}),
-        ...(!confirmed?.proxy && opts?.replyText ? { resumeReplyText: opts.replyText } : {}),
+        ...(!confirmed?.proxy && opts?.replyText ? { resumeReplyText: opts.replyText, roleReplySteerIds: opts.roleReplySteerIds } : {}),
         ...(opts?.preExistingWaitingIds ? { preExistingWaitingIds: opts.preExistingWaitingIds } : {}),
       });
       if (!runInBackground) return await p;

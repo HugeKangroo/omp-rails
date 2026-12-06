@@ -223,6 +223,7 @@ export interface BackgroundJob {
 export interface FlowUserSteer {
   steerId?: string; seq?: number; text: string; targetRole?: string | null;
   source?: "user" | "coordinator"; evidenceRef?: string;
+  replyTo?: { question: string; turnKey: string; at?: number; compatible?: string[] };
   createdAt: string; consumedAt?: string | null; consumedByStage?: string | null;
 }
 

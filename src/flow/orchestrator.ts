@@ -103,7 +103,7 @@ export interface ExecuteRoleStepInput {
   reuseSession?: boolean; keepSessionWarm?: boolean; modelOverride?: string; repairFeedback?: string; replyText?: string;
   nodeBrief?: string; nodeAcceptance?: readonly string[]; boardContext?: string; stallTimeoutMs?: number;
   sessionPool?: RoleSessionPoolLike; isConsultation?: boolean; isFinalContractStage?: boolean;
-  resolutionConflicts?: readonly string[];
+  resolutionConflicts?: readonly string[]; roleReplySteerIds?: readonly string[];
   concurrentPeerWritableGlobs?: readonly string[]; downstreamObligations?: readonly string[];
   availableRoles?: readonly RoleSpec[]; enabledPacks?: readonly string[];
   delegateWorkPackage?: WorkPackageDelegateFn; delegateSubagentBatch?: SubagentBatchDelegateFn;
@@ -160,9 +160,12 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
   const before = snapshotWorkspace(input.cwd), beforeIntegrity = snapshotConfigIntegrity(input.cwd);
   const protGlobs = input.role.permissions.protected ?? [], protSnap = snapshotProtectedFiles(input.cwd, before, protGlobs);
   backupProtectedMediaBaselines(input.cwd, [input.mandate.goal, ...input.mandate.constraints, ...input.mandate.acceptance, ...(input.nodeAcceptance ?? [])].join("\n"), before);
+  if (input.flowId && input.roleReplySteerIds?.length) input.store.markFlowSteersConsumed(input.flowId, input.roleReplySteerIds, stageId);
   await input.observer?.drainPendingSteers?.({ roleId: input.role.id, ...(input.nodeId ? { nodeId: input.nodeId } : {}), stageId, phase: "pre_stage" });
   const epistemicItems = input.store.listEpistemicItems(input.mandate.id).filter((it) => (it.mandateRev ?? 1) === input.mandate.rev);
-  const userSteers = input.userSteers ?? input.observer?.getUserSteers?.() ?? (input.flowId ? input.store.listFlowSteers(input.flowId) : []);
+  const storedSteers = input.userSteers ?? input.observer?.getUserSteers?.() ?? (input.flowId ? input.store.listFlowSteers(input.flowId) : []);
+  // Only the selected answer belongs in the resumed specialist's conditioning.
+  const userSteers = storedSteers.filter(s => !s.replyTo || (s.text === input.replyText && !!s.steerId && input.roleReplySteerIds?.includes(s.steerId)));
   const conditioningPrompt = renderConditioningBlock({
     role: input.role, mandate: input.mandate, epistemicItems, upstreamHandoff: input.upstreamHandoff,
     upstreamHandoffs: input.upstreamHandoffs, userSteers, availableRoles: input.availableRoles, enabledPacks: input.enabledPacks,

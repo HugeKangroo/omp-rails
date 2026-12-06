@@ -269,7 +269,9 @@ export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoin
     .run(cp.flowId, cp.mandateId, cp.goal, cp.cwd ?? null, JSON.stringify(cp.roleChain), cp.status, cp.currentIndex, cp.repairRound, cp.lastHandoffId, cp.maxRepairRounds, nextSnap, cp.ownerPid ?? null, cp.ownerStartToken ?? null, savedLeaseTok, nextVer, cp.nextStageSeq ?? null, cp.lastRejectionSig ?? null, steersJson, cp.graphSpecJson ?? null, cp.machineStateJson ?? null, cp.leaseMode ?? null, cp.hasPendingVerification ? 1 : 0, cp.verifiedSourceFlowId ?? null, cp.originSessionId ?? null, cp.updatedAt);
   for (const s of cp.userSteers ?? []) {
     const sid = s.steerId?.trim() || `steer-inline-${createHash("sha256").update(`${cp.flowId}\0${s.createdAt}\0${s.targetRole ?? ""}\0${s.text}`).digest("hex").slice(0, 16)}`;
-    db.query("INSERT OR IGNORE INTO flow_steers (steer_id, flow_id, text, target_role, source, evidence_ref, created_at, consumed_at, consumed_by_stage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(sid, cp.flowId, s.text, s.targetRole ?? null, s.source ?? null, s.evidenceRef ?? null, s.createdAt, s.consumedAt ?? null, s.consumedByStage ?? null);
+    db.query(`INSERT OR IGNORE INTO flow_steers (steer_id, flow_id, text, target_role, source, evidence_ref, reply_to, created_at, consumed_at, consumed_by_stage)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(sid, cp.flowId, s.text, s.targetRole ?? null, s.source ?? null, s.evidenceRef ?? null,
+      s.replyTo ? JSON.stringify(s.replyTo) : null, s.createdAt, s.consumedAt ?? null, s.consumedByStage ?? null);
   }
   if (cp.status === "completed") {
     // Discard the baseline only in the transaction that durably records the verified net changes.

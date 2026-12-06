@@ -224,7 +224,7 @@ describe("Wave 1 budget intent and accounting", () => {
     f.store.saveFlowCheckpoint({
       flowId: f.flowId, mandateId: f.mandate.id, goal: f.mandate.goal, cwd: f.cwd, roleChain: ["worker"],
       status: "waiting_input", originSessionId: "owner", currentIndex: 0, repairRound: 0, lastHandoffId: state.lastHandoffId, maxRepairRounds: 2,
-      snapshotJson: "{}", machineStateJson: JSON.stringify(state), graphSpecJson: JSON.stringify(f.spec),
+      snapshotJson: JSON.stringify({ endedAt: new Date(Date.now() - 1_000).toISOString() }), machineStateJson: JSON.stringify(state), graphSpecJson: JSON.stringify(f.spec),
       updatedAt: new Date().toISOString(),
     });
     type Registered = {
@@ -239,7 +239,7 @@ describe("Wave 1 budget intent and accounting", () => {
     const hub = createWorkspaceHub(pi, { pluginLockPath: path.join(f.cwd, "isolated-plugin-lock.json"), builtinRolesDir: path.resolve(import.meta.dir, "../../roles"), globalRolesDir: path.join(f.cwd, "none") });
     cleanups.push(() => hub.disposeAll());
     registerEnhanceTools(pi, hub);
-    const branch = [{ role: "user", content: "不取消，也不要修改，别再花钱" }];
+    const branch = [{ role: "user", content: "不取消，也不要修改，别再花钱", timestamp: Date.now() }];
     const ctx = { cwd: f.cwd, hasUI: false, sessionManager: { getSessionId: () => "owner", getBranch: () => branch } };
     hub.getWorkspace(ctx);
     hub.inputSync.observeHostTurnEvent("owner", "message_end", { message: branch[0] }, ctx);
@@ -254,7 +254,7 @@ describe("Wave 1 budget intent and accounting", () => {
     expect(f.store.getFlowCheckpoint(f.flowId)?.status).toBe("waiting_input");
     expect(f.store.getMandate(f.mandate.id)?.rev).toBe(f.mandate.rev);
     expect(f.store.listFlowSteers(f.flowId)).toEqual([]);
-    branch.push({ role: "user", content: "取消" });
+    branch.push({ role: "user", content: "取消", timestamp: Date.now() });
     hub.inputSync.observeHostTurnEvent("owner", "message_end", { message: branch[1] }, ctx);
     expect(await call("enhance_flow_control", { action: "cancel" })).toMatchObject({ cancelled: true });
     expect(f.store.getFlowCheckpoint(f.flowId)?.status).toBe("cancelled");

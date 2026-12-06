@@ -324,7 +324,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       await new Promise((r) => setTimeout(r, 80));
 
       // User immediately replies BEFORE delayed outbox flush runs!
-      branch.push({ type: "message", id: "u2", message: { role: "user", content: "Landscape, please." } });
+      branch.push({ type: "message", id: "u2", message: { role: "user", content: "Landscape, please.", timestamp: Date.now() } });
       hostIdle = true;
       await h.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, ctx);
 
@@ -366,7 +366,7 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       expect(s1.status).toBe("waiting_input");
 
       // User only asks progress -> model guesses "Portrait, please." -> MUST be rejected!
-      branch.push({ type: "message", id: "u2", message: { role: "user", content: "进度怎么样？" } });
+      branch.push({ type: "message", id: "u2", message: { role: "user", content: "进度怎么样？", timestamp: Date.now() } });
       const guessed = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("g-2", {
         action: "resume", flowId: s1.flowId, message: "Portrait, please.", wait: true,
       }, null, null, ctx)).content[0].text);
@@ -407,7 +407,8 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
         goal: "Create poster",
         nodes: [
           { id: "choice", kind: "human", human: { prompt: "Portrait or landscape?" } },
-          { id: "dev", role: "dev", dependsOn: ["choice"], brief: "Write poster.txt" },
+          { id: "signer", kind: "human", human: { prompt: "Name the reviewer?" } },
+          { id: "dev", role: "dev", dependsOn: ["choice", "signer"], brief: "Write poster.txt" },
         ],
         wait: true,
       }, null, null, ctx)).content[0].text);
@@ -418,25 +419,97 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
       const lockStore = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
       const otherLease = lockStore.acquireProjectFlowLease("flow-other-busy", process.pid);
 
-      branch.push({ type: "message", id: "u2", message: { role: "user", content: "Landscape, please." } });
-      const busyRes = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("b-2", {
-        action: "resume", flowId, nodeId: "choice", message: "Landscape, please.", wait: true,
+      const literal = "@alice will approve the landscape poster.";
+      branch.push({ type: "message", id: "u2", message: { role: "user", content: literal, timestamp: Date.now() } });
+      const resumeNode = async (nodeId: string, message?: string) => JSON.parse((await h.tools.get("enhance_flow_control")!.execute("busy", {
+        action: "resume", flowId, nodeId, message, wait: true,
       }, null, null, ctx)).content[0].text);
-      expect(busyRes.busy).toBe(true);
-      expect(busyRes.savedReply).toBe(true);
-      expect(lockStore.getFlowCheckpoint(flowId)?.waitingConsumedTurnKey).toBeUndefined();
+      try {
+        for (let i = 0; i < 2; i++) expect(await resumeNode("choice", "Landscape")).toMatchObject({ busy: true, savedReply: true });
+        expect(lockStore.getFlowCheckpoint(flowId)?.waitingConsumedTurnKey).toBeUndefined();
+        const [receipt] = lockStore.listFlowSteers(flowId);
+        expect(lockStore.listFlowSteers(flowId)).toHaveLength(1);
+        expect(receipt).toMatchObject({ text: literal, targetRole: "choice", source: "user" });
+        lockStore.releaseProjectFlowLease("flow-other-busy", otherLease.leaseToken);
 
-      // Release other flow lease -> auto-resume WITHOUT repeating message succeeds and completes ONCE!
-      lockStore.releaseProjectFlowLease("flow-other-busy", otherLease.leaseToken);
-      lockStore.close();
-
-      const retryRes = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("b-3", {
-        action: "resume", flowId, nodeId: "choice", wait: true,
-      }, null, null, ctx)).content[0].text);
-      expect(retryRes.status).toBe("completed");
-      expect(turns).toBe(1);
+        // Old databases have untargeted or node-only rows, neither proves this question.
+        lockStore.appendFlowSteer(flowId, { steerId: "reply-legacy", text: "obsolete", targetRole: "signer" });
+        expect(await resumeNode("signer")).toMatchObject({ resumed: false, requiresReply: true });
+        expect(await resumeNode("signer", "Reassign the answer")).toMatchObject({ resumed: false, requiresReply: true });
+        const audits = () => lockStore.listFlowBoardEvents(flowId).filter(e => e.kind === "user_steer").map(e => [e.nodeId, e.text]);
+        expect(audits()).toEqual([]);
+        expect(lockStore.listFlowSteers(flowId, { unconsumedOnly: true })).toHaveLength(2);
+        expect(await resumeNode("choice")).toMatchObject({ status: "waiting_input" });
+        expect(audits()).toEqual([["choice", literal]]);
+        expect(lockStore.listFlowSteers(flowId, { unconsumedOnly: true }).map(s => s.steerId)).toEqual(["reply-legacy"]);
+        branch.push({ type: "message", id: "u3", message: { role: "user", content: "Morgan will sign.", timestamp: Date.now() } });
+        expect(await resumeNode("signer", "Morgan")).toMatchObject({ status: "completed" });
+        expect(audits()).toEqual([["choice", literal], ["signer", "Morgan will sign."]]);
+        expect(turns).toBe(1);
+      } finally { lockStore.close(); }
       await h.emit("session_shutdown", {}, ctx);
     }
+  });
+
+  test("a queued specialist reply remains bound to its asking handoff when a parallel human settles", async () => {
+    const cwd = makeTempDir("same-question"), lockPath = path.join(cwd, "plugins.json");
+    writeText(lockPath, JSON.stringify({ settings: { "omp-enhance": { defaultRole: "coordinator", flowRoutingMode: "auto", supervisorEnabled: false } } }));
+    const branch: any[] = [];
+    const post = (id: string, content: string) => branch.push({ type: "message", id, message: { role: "user", content, timestamp: Date.now() } });
+    const dispatched: string[] = [];
+    const h = createHarness({ cwd, globalDir: path.join(cwd, "roles"), lockPath, branchEntries: branch, runner: {
+      async runRoleTurn(step) {
+        const asking = step.nodeId === "review" && !step.replyText;
+        if (step.replyText) dispatched.push(step.replyText);
+        const observedCalls = [{ toolCallId: "read-" + step.stageId, toolName: "read", isError: false, touchedPaths: ["plugins.json"], timestamp: new Date().toISOString() }];
+        const delivering = step.nodeId === "deliver";
+        if (delivering) {
+          writeText(path.join(step.cwd, "release.txt"), "Reviewed");
+          observedCalls.push({ toolCallId: "write", toolName: "write", isError: false, touchedPaths: ["release.txt"], timestamp: new Date().toISOString() });
+        }
+        const envelope = createAndVerifyHandoff({
+          ...step, observedCalls, verdict: asking ? "needs_input" : "ready", summary: asking ? "Which format?" : "Checked format",
+          ...(delivering ? { artifactPaths: ["release.txt"] } : {}),
+          ...(asking ? { questionsForUser: ["Which format?"] } : {}),
+        });
+        return { envelope, observedCalls, assistantText: envelope.summary, usage: null };
+      },
+    } });
+    const ctx = h.makeCtx({ hasUI: false });
+    await h.emit("session_start", {}, ctx);
+    post("start", "Review the release notes");
+    const start = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start", {
+      goal: "Review the release notes", wait: true, nodes: [
+        { id: "review", role: "reviewer" },
+        { id: "owner", kind: "human", human: { prompt: "Who owns the notes?" } },
+        { id: "deliver", role: "dev", dependsOn: ["review", "owner"] },
+      ],
+    }, null, null, ctx)).content[0].text);
+    expect(start.status).toBe("waiting_input");
+    const store = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite")), id = start.flowId;
+    const resume = async (nodeId: string, message?: string) => JSON.parse((await h.tools.get("enhance_flow_control")!.execute("reply", {
+      action: "resume", flowId: id, nodeId, message, wait: true,
+    }, null, null, ctx)).content[0].text);
+    try {
+      const cp = store.getFlowCheckpoint(id)!;
+      const rt = JSON.parse(cp.machineStateJson!).nodes.review;
+      expect(rt.activeStageId).toBeNull();
+      expect(rt.lastHandoffId).toBeString();
+      const lease = store.acquireProjectFlowLease("busy-project", process.pid);
+      post("format", "@morgan requests PDF");
+      expect(await resume("review", "PDF")).toMatchObject({ busy: true, savedReply: true });
+      store.releaseProjectFlowLease("busy-project", lease.leaseToken);
+      post("owner", "Taylor owns them");
+      expect(await resume("owner", "Taylor")).toMatchObject({ status: "waiting_input" });
+      const next = store.getFlowCheckpoint(id)!;
+      expect(next.settledEventKey).not.toBe(cp.settledEventKey);
+      expect(JSON.parse(next.machineStateJson!).nodes.review.lastHandoffId).toBe(rt.lastHandoffId);
+      post("retry", "Resume my saved format reply.");
+      expect(await resume("review")).toMatchObject({ status: "completed" });
+      expect(dispatched).toEqual(["@morgan requests PDF"]);
+      expect(store.listFlowBoardEvents(id).filter(e => e.kind === "user_steer").map(e => [e.nodeId, e.text]))
+        .toEqual([["owner", "Taylor owns them"], ["review", "@morgan requests PDF"]]);
+    } finally { store.close(); await h.emit("session_shutdown", {}, ctx); }
   });
 
   test("4. classifies negated/attribute-preserving Chinese revisions as pending while keeping genuine separate orders as separate_order", () => {

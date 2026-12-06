@@ -64,6 +64,7 @@ export function needsSchemaMigration(db: Database): boolean {
     if (!hasTable(db, "flow_runs")) return false;
     const verRow = db.query("PRAGMA user_version").get() as { user_version?: number } | null;
     if ((verRow?.user_version ?? 0) < CURRENT_SCHEMA_VERSION) return true;
+    if (!hasCol(db, "flow_steers", "reply_to")) return true;
     if (!hasCol(db, "flow_settlement_outbox", "event_status") || !hasCol(db, "flow_settlement_outbox", "historical_report")) return true;
     if (!hasTable(db, "flow_workspace_baselines") || !hasTable(db, "flow_settlement_waiters") || !hasCol(db, "flow_settlement_outbox", "run_token")) return true;
     if (!hasTable(db, "flow_settlements") || !hasCol(db, "jobs", "execution_tree_fingerprint") || !hasCol(db, "jobs", "terminal_tree_fingerprint")) return true;

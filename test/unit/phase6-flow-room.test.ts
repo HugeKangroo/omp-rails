@@ -960,7 +960,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     const statusBeforeResume = JSON.parse((await tools.get("enhance_flow_status")!.execute("st1", {}, null, null, ctx)).content[0].text);
     const res = JSON.parse((await tools.get("enhance_flow_control")!.execute("f1-res", {
       action: "resume", flowId: statusBeforeResume.flowId, message: "更关注 P95 误差，无显存红线", wait: true,
-    }, null, null, { ...ctx, sessionManager: { getBranch: () => [{ role: "user", content: "更关注 P95 误差，无显存红线" }] } })).content[0].text);
+    }, null, null, { ...ctx, sessionManager: { getBranch: () => [{ role: "user", content: "更关注 P95 误差，无显存红线", timestamp: Date.now() }] } })).content[0].text);
 
     expect(res.status).toBe("completed");
     expect(res.finalEnvelope.observedUsage).toEqual({ inputTokens: 30, outputTokens: 15, costUsd: 0.0005 });

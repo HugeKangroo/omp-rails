@@ -247,7 +247,7 @@ export async function drainPendingFlowSteers(ctx: {
   const allDbSteers = ctx.store.listFlowSteers(ctx.flowId);
   let addedNew = false;
   for (const s of allDbSteers) if (ctx.syncSteer(s, false)) addedNew = true;
-  const unconsumed = allDbSteers.filter((s) => !s.consumedAt && Boolean(s.steerId));
+  const unconsumed = allDbSteers.filter((s) => !s.replyTo && !s.consumedAt && Boolean(s.steerId));
   if (unconsumed.length === 0) { if (addedNew) ctx.onChanged(false); return 0; }
   if (ctx.info?.phase === "pre_stage" && ctx.info.roleId && ctx.info.stageId) {
     const matching = unconsumed.filter((s) => !s.targetRole || s.targetRole === ctx.info!.roleId || (ctx.info!.nodeId && s.targetRole === ctx.info!.nodeId));

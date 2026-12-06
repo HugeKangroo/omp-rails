@@ -1,7 +1,6 @@
 import type { EnhanceStore } from "../core/store.ts";
 import type { FlowMachineState, PersistedFlowCheckpoint } from "../core/types.ts";
 import { classifyBudgetPauseReply, getBudgetPause } from "../flow/budget-pause.ts";
-import { captureUserTranscriptCursor } from "./flow-delivery.ts";
 import type { WorkspaceHub } from "./hub.ts";
 
 // Legacy linear checkpoints may omit the machine. Unreadable persisted
@@ -45,8 +44,9 @@ export function authorizeBudgetTool(
   hub: WorkspaceHub, flowId: string, ctx: unknown,
   request: { action: "cancel" } | { action: "revise" | "resume"; reply?: string },
 ): boolean {
-  if (hub.isSelfResumeBlockedDuringWakeup(flowId, ctx)) return false;
-  const actual = captureUserTranscriptCursor(ctx)?.lastUserText.trim() ?? "";
+  const turn = hub.waitingUserTurn(flowId, ctx);
+  if (turn.blocked) return false;
+  const actual = turn.reply?.text.trim() ?? "";
   const decision = classifyBudgetPauseReply(actual);
   if (request.action === "cancel") return decision === "cancel";
   if (request.action === "revise") return decision === "revise" && (request.reply === undefined || actual === request.reply.trim());

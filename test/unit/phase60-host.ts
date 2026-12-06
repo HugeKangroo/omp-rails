@@ -59,7 +59,8 @@ function fixture(status: "waiting_input" | "blocked" | "interrupted" | "failed" 
   const save = (changes: Partial<FlowRoomSnapshot> = {}) => store.saveFlowCheckpoint({
     flowId, mandateId: mandate.id, goal, roleChain: state.nodeOrder, status, currentIndex: 0, repairRound: 0, maxRepairRounds: 1,
     lastHandoffId: null, originSessionId: ctx.sessionManager.getSessionId(), updatedAt: now(), graphSpecJson: JSON.stringify(spec), machineStateJson: JSON.stringify(state),
-    snapshotJson: JSON.stringify({ graphSnapshot: buildFlowGraphSnapshot(state), ...extra, ...changes }),
+    snapshotJson: JSON.stringify({ ...(status === "waiting_input" ? { endedAt: new Date(Date.now() - 1_000).toISOString() } : {}),
+      graphSnapshot: buildFlowGraphSnapshot(state), ...extra, ...changes }),
   });
   save();
   const item = (): FlowTaskEntry => ({
@@ -79,10 +80,10 @@ async function settled(f: ReturnType<typeof fixture>, id = flowId) {
   throw new Error("Flow did not settle");
 }
 
-async function mainReply(f: ReturnType<typeof fixture>, message: string, nodeId = "approval") {
+async function mainReply(f: ReturnType<typeof fixture>, message: string, nodeId = "approval", timestamp: number | null = Date.now()) {
   const { resumeFlow } = await import("../../src/omp/flow-resume.ts");
   const ctx = { ...f.ctx, sessionManager: { ...f.ctx.sessionManager,
-    getBranch: () => [{ type: "message", id: "user-" + message, message: { role: "user", content: message } }],
+    getBranch: () => [{ type: "message", id: "user-" + message, message: { role: "user", content: message, timestamp } }],
   } };
   return resumeFlow({
     hub: f.hub, originWs: f.ws, ctx, activeRole: null, source: { kind: "tool" },
@@ -92,6 +93,8 @@ async function mainReply(f: ReturnType<typeof fixture>, message: string, nodeId 
 
 test("a main-session human decision validates the selected option and preserves a hold until a fresh reply", async () => {
   const f = fixture("waiting_input");
+  // A legacy checkpoint with no waiting cursor cannot order an undated user turn.
+  expect(await mainReply(f, "继续", "approval", null)).toMatchObject({ awaitingUserReply: true, resumed: false });
   expect(await mainReply(f, "无效")).toMatchObject({ invalidReply: true, resumed: false });
   expect(await mainReply(f, "稍后")).toMatchObject({ held: true, resumed: false });
   expect(f.store.getFlowCheckpoint(flowId)?.status).toBe("waiting_input");

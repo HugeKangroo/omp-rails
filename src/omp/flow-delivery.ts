@@ -232,7 +232,7 @@ export function isHostSubagentSession(ctx: any): boolean {
   return false;
 }
 
-export function captureUserTranscriptCursor(ctx: any, activeBranchOnly = false): UserTranscriptCursor | null {
+export function captureUserTranscriptCursor(ctx: any, activeBranchOnly = false, throughUser?: number): UserTranscriptCursor | null {
   const fn = ctx?.sessionManager?.getBranch ?? (!activeBranchOnly && ctx?.sessionManager?.getEntries);
   if (typeof fn !== "function") return null;
   try {
@@ -241,6 +241,7 @@ export function captureUserTranscriptCursor(ctx: any, activeBranchOnly = false):
     let lastEntry: any = null;
     let lastMsg: any = null;
     for (const e of entries) {
+      if (count === throughUser) break;
       const m = e?.type === "message" ? e.message : e;
       if (m?.role === "user" && !m.customType && !e?.customType) { count += 1; lastEntry = e; lastMsg = m; }
     }
@@ -387,8 +388,7 @@ function receiptCursor(receipt: BranchReceipt | undefined, flowId: string): Wait
 }
 
 export function branchWaitingCursor(ctx: any, flowId: string, key: string): WaitingCursor | null {
-  const receipt = branchReceipts(ctx).get(`${flowId}::${key}`);
-  return receiptCursor(receipt, flowId) ?? receipt?.before() ?? null;
+  return branchReceipts(ctx).get(`${flowId}::${key}`)?.before() ?? null;
 }
 
 export function registeredFlowEvents(ctx: any) {

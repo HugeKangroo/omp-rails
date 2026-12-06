@@ -339,7 +339,7 @@ describe("Phase 50: Local Swarm Same-Role Forking, Subagent Tree & Dual-Level Up
       sendMessage: (msg: any, opts: any) => {
         sentCalls.push({ msg, opts });
         if (msg?.customType === "omp-enhance-flow-event") {
-          branchEntries.push({ type: "message", customType: "omp-enhance-flow-event", message: { role: "custom", customType: "omp-enhance-flow-event", content: msg.content } });
+          branchEntries.push({ type: "message", message: { role: "custom", ...msg } });
         }
       },
     };

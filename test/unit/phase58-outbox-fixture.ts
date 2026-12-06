@@ -4,7 +4,7 @@ import { createAndVerifyHandoff } from "../../src/flow/handoff.ts";
 import { createWorkspaceHub } from "../../src/omp/hub.ts";
 
 export const sid = "outbox-session", flowId = "outbox-flow";
-export const user = (id: string, content: string) => ({ type: "message", id, message: { role: "user", content } });
+export const user = (id: string, content: string) => ({ type: "message", id, message: { role: "user", content, timestamp: Date.now() } });
 
 export function fixture(cwd: string, emit: (msg: any) => unknown, ask = false, registerEvent = true) {
   const branch: any[] = [user("u1", "Review the layout")];

@@ -387,7 +387,7 @@ describe("Phase 23C + 23D: Outbox Isolation, Waiting/Cancel Guards, Job Idempote
     // Even AFTER a genuine new user reply arrives, empty resume MUST STILL be blocked (requiresReply)!
     const transcriptWithReply = [
       ...transcript,
-      { id: "u-2", type: "message", message: { role: "user", content: "Use crimson red" } },
+      { id: "u-2", type: "message", message: { role: "user", content: "Use crimson red", timestamp: Date.now() } },
     ];
     const ctx2WithReply = makeCtx(cwd, () => "wait-sess-1", transcriptWithReply, { hasUI: true });
     const emptyEvenAfterReply = await h2.callTool("enhance_flow_control", { action: "resume", flowId, wait: true }, ctx2WithReply);

@@ -36,7 +36,7 @@ function fixture(options: { paused?: boolean; unlinked?: boolean; raw?: string; 
   cleanup.push(() => hub.disposeAll());
   registerEnhanceTools(pi, hub);
   const text = options.text ?? "别改，也别再花钱";
-  const branch = [{ role: "user", content: text }];
+  const branch = [{ role: "user", content: text, timestamp: Date.parse(now) + 1 }];
   const ctx = { cwd, hasUI: false, sessionManager: { getSessionId: () => sessionId, getBranch: () => branch } };
   const ws = hub.getWorkspace(ctx), store = ws.store;
   const mandate = store.upsertMandate({ goal: "Prepare answer", sessionId, ...(!options.unlinked ? { flowId } : {}) });

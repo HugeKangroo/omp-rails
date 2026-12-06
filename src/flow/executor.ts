@@ -42,7 +42,7 @@ export interface ExecuteFlowGraphInput {
   cwd: string; store: EnhanceStore; flowId: string; mandate: Mandate;
   spec: FlowGraphSpec; validation: GraphValidationResult;
   roles: ReadonlyMap<string, RoleSpec>; runner: RoleSessionRunner;
-  initialState?: FlowMachineState | null; resumeReplyText?: string; resumeTargetNodeId?: string;
+  initialState?: FlowMachineState | null; resumeReplyText?: string; resumeTargetNodeId?: string; roleReplySteerIds?: readonly string[];
   continueAcceptedReply?: boolean;
   lostRecoveryInputs?: string[];
   initialHandoff?: HandoffEnvelope | null; userSteers?: readonly FlowUserSteer[];
@@ -255,6 +255,7 @@ export async function executeFlowGraph(
       runner: input.runner, onStageUsage, stageId: cmd.stageId, round: cmd.repairRound, observer: input.observer, supervisor: input.supervisor,
       signal: nodeSignal, reuseSession: reuseSharedWarm, keepSessionWarm: keepWarm,
       ...(cmd.modelOverride ? { modelOverride: cmd.modelOverride } : {}), ...(effRepairFeedback ? { repairFeedback: effRepairFeedback } : {}),
+      ...(cmd.replyText === input.resumeReplyText && (!input.resumeTargetNodeId || input.resumeTargetNodeId === cmd.nodeId) ? { roleReplySteerIds: input.roleReplySteerIds } : {}),
       ...(cmd.replyText ? { replyText: cmd.replyText } : {}), ...(nodeBrief ? { nodeBrief } : {}),
       ...(nodeAcceptance?.length ? { nodeAcceptance } : {}), ...(workPackageScope ? { workPackageScope } : {}), ...(boardContext ? { boardContext } : {}),
       ...(spec.stallTimeoutSec ? { stallTimeoutMs: spec.stallTimeoutSec * 1000 } : {}), ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),

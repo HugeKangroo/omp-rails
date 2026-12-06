@@ -12,7 +12,7 @@ import type {
   HandoffEnvelope, JobStatus, Mandate, MandateStageDraft, MandateStatus, PersistedFlowCheckpoint, RoomEntry, VerificationEvidenceRecord,
 } from "./types.ts";
 
-export const CURRENT_SCHEMA_VERSION = 38;
+export const CURRENT_SCHEMA_VERSION = 39;
 export const DEFAULT_LEASE_TTL_MS = 20_000;
 export const DEFAULT_LEASE_HEARTBEAT_MS = 5_000;
 export const MAX_ARCHIVED_FLOW_RUNS = 50;
@@ -144,7 +144,7 @@ export const SCHEMA_TABLES = [
     flow_id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE,
     checkpoint_id TEXT REFERENCES flow_runs(flow_id) ON DELETE CASCADE, digests TEXT NOT NULL);`,
   "CREATE TABLE IF NOT EXISTS project_leases (lease_key TEXT PRIMARY KEY, flow_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_start_token TEXT, lease_token TEXT, acquired_at TEXT NOT NULL, heartbeat_at TEXT, expires_at TEXT);",
-  "CREATE TABLE IF NOT EXISTS flow_steers (seq INTEGER PRIMARY KEY AUTOINCREMENT, steer_id TEXT UNIQUE NOT NULL, flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, text TEXT NOT NULL, target_role TEXT, source TEXT, evidence_ref TEXT, created_at TEXT NOT NULL, consumed_at TEXT, consumed_by_stage TEXT);",
+  "CREATE TABLE IF NOT EXISTS flow_steers (seq INTEGER PRIMARY KEY AUTOINCREMENT, steer_id TEXT UNIQUE NOT NULL, flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, text TEXT NOT NULL, target_role TEXT, source TEXT, evidence_ref TEXT, reply_to TEXT, created_at TEXT NOT NULL, consumed_at TEXT, consumed_by_stage TEXT);",
 ].join("\n");
 
 export const SCHEMA_INDEXES = [
@@ -182,7 +182,7 @@ export const MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: stri
   ["flow_runs", "lease_token", "TEXT"], ["flow_runs", "state_version", "INTEGER DEFAULT 0"],
   ["flow_runs", "next_stage_seq", "INTEGER"], ["flow_runs", "last_rejection_sig", "TEXT"], ["flow_runs", "user_steers", "TEXT"],
   ["project_leases", "lease_token", "TEXT"], ["project_leases", "heartbeat_at", "TEXT"], ["project_leases", "expires_at", "TEXT"],
-  ["flow_steers", "source", "TEXT"], ["flow_steers", "evidence_ref", "TEXT"],
+  ["flow_steers", "source", "TEXT"], ["flow_steers", "evidence_ref", "TEXT"], ["flow_steers", "reply_to", "TEXT"],
 ];
 
 export interface MandateRow {
@@ -218,7 +218,7 @@ export interface LeaseRow {
 }
 export interface SteerRow {
   seq: number; steer_id: string; flow_id: string; text: string; target_role: string | null;
-  source?: string | null; evidence_ref?: string | null;
+  source?: string | null; evidence_ref?: string | null; reply_to?: string | null;
   created_at: string; consumed_at: string | null; consumed_by_stage: string | null;
 }
 
@@ -287,6 +287,7 @@ export const toFlowSteer = (r: SteerRow): FlowUserSteer => ({
   steerId: r.steer_id, seq: r.seq, text: r.text, ...(r.target_role ? { targetRole: r.target_role } : {}),
   ...(r.source === "user" || r.source === "coordinator" ? { source: r.source } : {}),
   ...(r.evidence_ref ? { evidenceRef: r.evidence_ref } : {}),
+  ...(r.reply_to ? { replyTo: safeParseObject<FlowUserSteer["replyTo"]>(r.reply_to) ?? undefined } : {}),
   createdAt: r.created_at, consumedAt: r.consumed_at, consumedByStage: r.consumed_by_stage,
 });
 export const toFlowCheckpoint = (row: Record<string, unknown>, tableSteers?: readonly FlowUserSteer[]): PersistedFlowCheckpoint => {
@@ -364,16 +365,18 @@ export const inferStoreCwd = (dbPath: string, flowCwd?: string | null): string =
   return path.basename(dir) === ".omp-enhance" ? path.dirname(dir) : dir;
 };
 
+type SteerInput = Omit<FlowUserSteer, "createdAt" | "seq" | "consumedAt" | "consumedByStage"> & { createdAt?: string };
+
 export function normalizeCheckpointSteer(
-  steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }, fallbackTs: string,
+  steer: SteerInput, fallbackTs: string,
 ): FlowUserSteer & { steerId: string } {
   const clean = steer.text.trim();
   if (!clean) throw new Error("Steer text must not be empty.");
   const steerId = steer.steerId?.trim() || `steer-${randomUUID()}`;
   const meta = { ...(steer.source ? { source: steer.source } : {}), ...(steer.evidenceRef?.trim() ? { evidenceRef: steer.evidenceRef.trim() } : {}) };
-  if (steer.targetRole !== undefined) {
+  if (steer.targetRole !== undefined || steer.replyTo) {
     const t = steer.targetRole?.trim() || null;
-    return { steerId, text: clean, ...(t && t !== "supervisor" ? { targetRole: t } : {}), ...meta, createdAt: steer.createdAt || fallbackTs };
+    return { steerId, text: clean, ...(t && t !== "supervisor" ? { targetRole: t } : {}), ...meta, ...(steer.replyTo ? { replyTo: steer.replyTo } : {}), createdAt: steer.createdAt || fallbackTs };
   }
   const m = DIRECTED_STEER_RE.exec(clean);
   const cand = m ? (m[1] ?? m[2] ?? "").trim() : "";
@@ -544,7 +547,7 @@ export function checkSteerWaitingVersion(db: Database, flowId: string, expected?
   if (row && (expected === null || (row.state_version ?? 0) !== expected)) throw new WaitingFlowSteerError(flowId);
   return row !== null;
 }
-export function runAppendFlowSteerTx(db: Database, flowId: string, steer: { steerId?: string; text: string; targetRole?: string | null; source?: "user" | "coordinator"; evidenceRef?: string; createdAt?: string }, ts: string, opts?: { resumeReply?: boolean; expectedWaitingVersion?: number | null }): FlowUserSteer {
+export function runAppendFlowSteerTx(db: Database, flowId: string, steer: SteerInput, ts: string, opts?: { resumeReply?: boolean; expectedWaitingVersion?: number | null }): FlowUserSteer {
   checkSteerWaitingVersion(db, flowId, opts?.expectedWaitingVersion);
   const row = db.query("SELECT status, machine_state_json FROM flow_runs WHERE flow_id = ?").get(flowId) as
     { status: string; machine_state_json: string | null } | null;
@@ -552,8 +555,14 @@ export function runAppendFlowSteerTx(db: Database, flowId: string, steer: { stee
   const recoveryReply = opts?.resumeReply && (row.status === "cancelled" || canDiscard(row.status, blockedOrigin(row.status, row.machine_state_json)));
   if (!STEERABLE_FLOW_STATUSES.has(row.status) && !recoveryReply) throw new Error(`Flow "${flowId}" is in terminal status "${row.status}" and cannot accept steers.`);
   const norm = normalizeCheckpointSteer(steer, ts), dup = db.query("SELECT * FROM flow_steers WHERE steer_id = ?").get(norm.steerId) as SteerRow | null;
-  if (dup) return toFlowSteer(dup);
-  db.query("INSERT INTO flow_steers (steer_id, flow_id, text, target_role, source, evidence_ref, created_at, consumed_at, consumed_by_stage) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)").run(norm.steerId, flowId, norm.text, norm.targetRole ?? null, norm.source ?? null, norm.evidenceRef ?? null, norm.createdAt);
+  if (dup) {
+    const saved = toFlowSteer(dup);
+    if (norm.replyTo && saved.replyTo?.question !== norm.replyTo.question) throw new Error("这条真人回复已绑定另一个问题。");
+    return saved;
+  }
+  db.query(`INSERT INTO flow_steers (steer_id, flow_id, text, target_role, source, evidence_ref, reply_to, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(norm.steerId, flowId, norm.text, norm.targetRole ?? null,
+    norm.source ?? null, norm.evidenceRef ?? null, norm.replyTo ? JSON.stringify(norm.replyTo) : null, norm.createdAt);
   return toFlowSteer(db.query("SELECT * FROM flow_steers WHERE steer_id = ?").get(norm.steerId) as SteerRow);
 }
 export interface CancelCheckpointGuard { expectedStatus?: string; expectedUpdatedAt?: string | null; expectedStateVersion?: number }
