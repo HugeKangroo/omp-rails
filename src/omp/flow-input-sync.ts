@@ -1,3 +1,4 @@
+import { reserveSyncResult } from "./settlement-receipts.ts";
 import { randomUUID } from "node:crypto";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { currentSettlement, historicalSettlementReport, OUTBOX_SETTLEABLE_STATUSES } from "../core/store-outbox.ts";
@@ -378,13 +379,13 @@ export async function waitForFlowSettlement(
       const cp = ws.store.getFlowCheckpoint(flowId);
       const observed = receipt.event();
       const snap = cp && snapshotFromCheckpoint(cp, ws.cwd);
-      const acknowledge = async () => {
-        if (waiting.finish() || !observed) return;
-        try { await ws.store.acknowledgeSyncSettlement(flowId, observed.settlementKey, opts.sessionId); } catch { /* Reopen can replay it. */ }
+      const reserve = () => {
+        if (!waiting.finish() && observed) return reserveSyncResult(ws.store, ws.cwd, flowId, observed.settlementKey, opts.sessionId);
       };
       if (observed && !currentSettlement(cp, observed)) {
-        await acknowledge();
-        return { cwd: ws.cwd, flowId, deliveryState: "settlement_report", settlementKey: observed.settlementKey,
+        const delivery = reserve();
+        if (delivery?.deliveryState) return delivery;
+        return { ...delivery, cwd: ws.cwd, flowId, deliveryState: "settlement_report", settlementKey: observed.settlementKey,
           settlementReport: historicalSettlementReport(flowId, observed) };
       }
       const differentRun = cp?.status === "running" ? cp.leaseToken !== opts.runToken
@@ -404,8 +405,8 @@ export async function waitForFlowSettlement(
             }),
             { flowId, mandateId: cp.mandateId, initialMandateRev: opts.initialMandateRev, initialGoal: opts.initialGoal },
           );
-          await acknowledge();
-          return result;
+          const delivery = reserve();
+          return delivery?.deliveryState ? delivery : { ...result, ...delivery };
         }
       }
       await new Promise((r) => setTimeout(r, 120));

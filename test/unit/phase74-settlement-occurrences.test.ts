@@ -48,6 +48,24 @@ for (const ackFirst of [false, true]) {
   });
 }
 
+test("a named recipient cannot claim an explicitly addressed default window's settlement", () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "settlement-default-"));
+  const store = new EnhanceStore(path.join(cwd, "state.sqlite"));
+  try {
+    const flowId = "review", mandate = store.upsertMandate({ flowId, goal: "Review" });
+    const running = store.saveFlowCheckpoint({ flowId, status: "running", mandateId: mandate.id, originSessionId: "default",
+      goal: mandate.goal, roleChain: ["reviewer"], snapshotJson: "{}", currentIndex: 0, repairRound: 0, maxRepairRounds: 0,
+      lastHandoffId: null, updatedAt: new Date().toISOString() })!;
+    store.saveFlowCheckpoint({ ...running, status: "completed" }, { settlementOutbox: {
+      reportText: "Review complete", recipientSessionIds: [" default ", "ledger"],
+    } });
+    const recipients = (sid: string) => store.claimUndeliveredOutbox(sid, "claim-" + sid).map(row => row.recipientSessionId);
+    expect(recipients("other")).toEqual([]);
+    expect(recipients("ledger")).toEqual(["ledger"]);
+    expect(recipients("default")).toEqual(["__default__"]);
+  } finally { store.close(); rmSync(cwd, { recursive: true, force: true }); }
+});
+
 test("foreground blocked landing and a second background retry announce distinct settlements with one writer stage", async () => {
   const cwd = mkdtempSync(path.join(tmpdir(), "settlement-blocked-")), pluginLockPath = path.join(cwd, "plugins.json");
   const git = (...args: string[]) => execFileSync("git", args, { cwd });

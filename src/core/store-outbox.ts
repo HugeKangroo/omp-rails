@@ -67,14 +67,18 @@ export function migrateColumnsTx(db: Database, migrations: ReadonlyArray<[table:
   }
 }
 
-const normalizeSessionId = (raw: string | null | undefined): string => { const s = raw?.trim(); return !s || s === "default" ? "__default__" : s; };
+export function normalizeRecipientSessionId(raw: string | null | undefined): string {
+  const sid = raw?.trim();
+  return !sid || sid === "default" ? "__default__" : sid;
+}
 
 function collectRecipients(originRaw: string | null | undefined, revisersRaw: string | null | undefined, extra?: readonly string[]): string[] {
   const all = new Set<string>();
-  if (originRaw?.trim()) all.add(normalizeSessionId(originRaw));
-  for (const r of safeParseArray<string>(revisersRaw)) if (r?.trim()) all.add(normalizeSessionId(r));
-  for (const e of extra ?? []) if (e?.trim()) all.add(normalizeSessionId(e));
-  if (all.size > 1 && all.has("__default__")) all.delete("__default__");
+  if (originRaw?.trim()) all.add(normalizeRecipientSessionId(originRaw));
+  for (const r of safeParseArray<string>(revisersRaw)) if (r?.trim()) all.add(normalizeRecipientSessionId(r));
+  const explicit = (extra ?? []).filter(sid => sid?.trim()).map(normalizeRecipientSessionId);
+  for (const sid of explicit) all.add(sid);
+  if (all.size > 1 && !explicit.includes("__default__")) all.delete("__default__");
   if (all.size === 0) all.add("__default__");
   return [...all];
 }
@@ -126,10 +130,26 @@ export function historicalSettlementReport(flowId: string, event: SettlementRepo
     : `[Flow history] flowId=${flowId} · A previous settlement was superseded.`);
 }
 
+export interface SyncSettlementReceipt {
+  cwd: string; flowId: string; settlementKey: string; recipientSessionId: string; claimId: string;
+}
+
+export interface SyncReceiptEvidence {
+  persistent: boolean;
+  receipts?: readonly SyncSettlementReceipt[];
+}
+
+export function reserveSyncSettlementTx(db: Database, receipt: SyncSettlementReceipt, startToken: string | null): boolean {
+  const changed = db.query(`UPDATE flow_settlement_outbox SET status = 'claimed', claimed_by = ?, claimed_pid = ?, claimed_start_token = ?, claimed_at = ?
+    WHERE flow_id = ? AND settlement_key = ? AND recipient_session_id = ? AND status = 'pending'`)
+    .run(receipt.claimId, process.pid, startToken, new Date().toISOString(), receipt.flowId, receipt.settlementKey, receipt.recipientSessionId);
+  return changed.changes === 1;
+}
+
 export function openSettlementWait(
   flowId: string, sessionId: string, runToken: string | null, read: () => Database | null, write: (f: (db: Database) => void) => void,
 ) {
-  const sid = normalizeSessionId(sessionId);
+  const sid = normalizeRecipientSessionId(sessionId);
   // Managed runs have a lease identity. A legacy unleased running checkpoint
   // can at least bind the first event published after this read.
   const boundary = runToken ? 0 : (read()?.query("SELECT MAX(rowid) AS seq FROM flow_settlement_outbox WHERE flow_id = ?")
@@ -217,16 +237,41 @@ export function applyWaitingGuardTx(db: Database, flowId: string, guard: Waiting
     .run(guard.waitingQuestionKey ?? null, guard.waitingUserMsgCount ?? null, guard.waitingLastUserTurnKey ?? null, flowId);
 }
 
+// A sole default recipient is a fallback. Alongside named recipients it owns a separate copy.
+const matchesRecipient = `(? IS NULL OR o.recipient_session_id = ? OR (o.recipient_session_id = '__default__' AND NOT EXISTS (
+  SELECT 1 FROM flow_settlement_outbox named WHERE named.flow_id = o.flow_id
+    AND named.settlement_key = o.settlement_key AND named.recipient_session_id != '__default__')))`;
+
+export function hasUndeliveredOutbox(db: Database, sid?: string | null): boolean {
+  if (hasTable(db, "flow_settlement_outbox")) {
+    const recipient = sid ? normalizeRecipientSessionId(sid) : null;
+    return Boolean(db.query(`SELECT 1 FROM flow_settlement_outbox o WHERE o.status != 'delivered' AND ${matchesRecipient} LIMIT 1`).get(recipient, recipient));
+  }
+  return hasTable(db, "flow_runs") && hasCol(db, "flow_runs", "settled_event_key") &&
+    Boolean(db.query(`SELECT 1 FROM flow_runs WHERE settled_event_key IS NOT NULL AND settled_report_text IS NOT NULL
+      AND (delivered_event_key IS NULL OR delivered_event_key != settled_event_key) LIMIT 1`).get());
+}
+
 export function claimUndeliveredOutboxTx(db: Database, input: {
-  sessionId?: string | null; claimerId: string; pid: number; startToken: string | null; ts: string; staleMs?: number;
+  sessionId?: string | null; claimerId: string; pid: number; startToken: string | null; ts: string; staleMs?: number; evidence?: SyncReceiptEvidence;
 }): OutboxRecord[] {
   if (!hasTable(db, "flow_settlement_outbox")) return [];
-  const normSid = input.sessionId ? normalizeSessionId(input.sessionId) : null, staleMs = input.staleMs ?? OUTBOX_CLAIM_STALE_MS, nowMs = Date.parse(input.ts) || Date.now();
-  const rows = db.query("SELECT o.event_status, o.historical_report, o.flow_id, o.settlement_key, o.recipient_session_id, o.report_text, o.status, o.claimed_by, o.claimed_pid, o.claimed_start_token, o.claimed_at, o.created_at, f.status AS flow_status FROM flow_settlement_outbox o LEFT JOIN flow_runs f ON f.flow_id = o.flow_id WHERE o.status IN ('pending', 'claimed') AND (? IS NULL OR o.recipient_session_id = ? OR o.recipient_session_id = '__default__') ORDER BY o.created_at ASC, o.rowid ASC").all(normSid, normSid) as Array<Record<string, unknown>>;
+  const normSid = input.sessionId ? normalizeRecipientSessionId(input.sessionId) : null, staleMs = input.staleMs ?? OUTBOX_CLAIM_STALE_MS, nowMs = Date.parse(input.ts) || Date.now();
+  const receipts = new Map(input.evidence?.receipts?.map(receipt => [receipt.claimId, receipt]));
+  const rows = db.query(`SELECT o.event_status, o.historical_report, o.flow_id, o.settlement_key, o.recipient_session_id, o.report_text, o.status,
+      o.claimed_by, o.claimed_pid, o.claimed_start_token, o.claimed_at, o.created_at, f.status AS flow_status
+    FROM flow_settlement_outbox o LEFT JOIN flow_runs f ON f.flow_id = o.flow_id
+    WHERE o.status IN ('pending', 'claimed') AND ${matchesRecipient} ORDER BY o.created_at ASC, o.rowid ASC`).all(normSid, normSid) as Array<Record<string, unknown>>;
   const claimed: OutboxRecord[] = [];
   const claimStmt = db.query("UPDATE flow_settlement_outbox SET status = 'claimed', claimed_by = ?, claimed_pid = ?, claimed_start_token = ?, claimed_at = ? WHERE flow_id = ? AND settlement_key = ? AND recipient_session_id = ?");
   for (const r of rows) {
     if (String(r.status) === "claimed") {
+      const proof = receipts.get(String(r.claimed_by));
+      if (proof && proof.flowId === r.flow_id && proof.settlementKey === r.settlement_key && proof.recipientSessionId === r.recipient_session_id) {
+        // Ephemeral native results suppress a local repeat but cannot retire durable recovery.
+        if (input.evidence?.persistent) confirmOutboxDeliveredTx(db, { items: [proof], claimerId: proof.claimId, ts: input.ts });
+        continue;
+      }
       const cPid = r.claimed_pid != null ? Number(r.claimed_pid) : null, cTok = r.claimed_start_token != null ? String(r.claimed_start_token) : null, cAt = r.claimed_at ? Date.parse(String(r.claimed_at)) : 0;
       if (Number.isFinite(cAt) && nowMs - cAt < staleMs
           && (r.claimed_by === input.claimerId || (cPid != null && isProcessAliveWithToken(cPid, cTok)))) continue;
@@ -249,10 +294,10 @@ export function confirmOutboxDeliveredTx(db: Database, input: {
   let updated = 0;
   const touchedFlows = new Set<string>();
   for (const it of input.items) {
-    const recSid = it.recipientSessionId ? normalizeSessionId(it.recipientSessionId) : null;
+    const recSid = it.recipientSessionId ? normalizeRecipientSessionId(it.recipientSessionId) : null;
     const before = updated;
     if (input.claimerId && recSid) {
-      updated += db.query("UPDATE flow_settlement_outbox SET status = 'delivered', delivered_at = ? WHERE flow_id = ? AND settlement_key = ? AND recipient_session_id = ? AND claimed_by = ?").run(input.ts, it.flowId, it.settlementKey, recSid, input.claimerId).changes;
+      updated += db.query("UPDATE flow_settlement_outbox SET status = 'delivered', delivered_at = ? WHERE flow_id = ? AND settlement_key = ? AND recipient_session_id = ? AND claimed_by = ? AND status = 'claimed'").run(input.ts, it.flowId, it.settlementKey, recSid, input.claimerId).changes;
     } else if (recSid) {
       updated += db.query(`UPDATE flow_settlement_outbox SET status = 'delivered', delivered_at = ?
         WHERE flow_id = ? AND settlement_key = ? AND (recipient_session_id = ? OR (? = 0 AND recipient_session_id = '__default__'))`)
@@ -298,8 +343,10 @@ export function releaseOutboxClaimTx(db: Database, input: { claimerId: string; i
 
 export function listUndeliveredOutboxQuery(db: Database, sessionId?: string | null): OutboxRecord[] {
   if (!hasTable(db, "flow_settlement_outbox")) return [];
-  const normSid = sessionId ? normalizeSessionId(sessionId) : null;
-  const rows = db.query("SELECT o.flow_id, o.settlement_key, o.recipient_session_id, o.report_text, o.status, o.created_at, f.status AS flow_status FROM flow_settlement_outbox o LEFT JOIN flow_runs f ON f.flow_id = o.flow_id WHERE o.status != 'delivered' AND (? IS NULL OR o.recipient_session_id = ? OR o.recipient_session_id = '__default__') ORDER BY o.created_at ASC, o.rowid ASC").all(normSid, normSid) as Array<Record<string, unknown>>;
+  const normSid = sessionId ? normalizeRecipientSessionId(sessionId) : null;
+  const rows = db.query(`SELECT o.flow_id, o.settlement_key, o.recipient_session_id, o.report_text, o.status, o.created_at, f.status AS flow_status
+    FROM flow_settlement_outbox o LEFT JOIN flow_runs f ON f.flow_id = o.flow_id
+    WHERE o.status != 'delivered' AND ${matchesRecipient} ORDER BY o.created_at ASC, o.rowid ASC`).all(normSid, normSid) as Array<Record<string, unknown>>;
   return rows.map((r) => ({
     flowId: String(r.flow_id), settlementKey: String(r.settlement_key), recipientSessionId: String(r.recipient_session_id),
     report: String(r.report_text), status: String(r.status) as OutboxRecord["status"], createdAt: String(r.created_at),

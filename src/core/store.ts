@@ -1,4 +1,3 @@
-import { isSqliteBusyError } from "./store-schema.ts";
 export { isSqliteBusyError } from "./store-schema.ts";
 import { appendSettlement, readSettlement, type FlowSettlement } from "./store-settlements.ts";
 import { acquireRunner, ownedRunnerToken, withPublicationLease } from "./store-publication.ts";
@@ -29,12 +28,12 @@ import {
 } from "./store-mandate.ts";
 import {
   backfillLegacyOutboxTx, claimUndeliveredOutboxTx, commitWaitingResumeReplyTx,
-  computeSettlementKey, confirmOutboxDeliveredTx, enqueueSettlementOutboxTx,
-  listUndeliveredOutboxQuery, migrateColumnsTx, OUTBOX_SCHEMA_INDEXES,
+  computeSettlementKey, confirmOutboxDeliveredTx, enqueueSettlementOutboxTx, reserveSyncSettlementTx, type SyncSettlementReceipt, type SyncReceiptEvidence,
+  hasUndeliveredOutbox, listUndeliveredOutboxQuery, migrateColumnsTx, OUTBOX_SCHEMA_INDEXES,
   OUTBOX_SCHEMA_TABLE, type OutboxRecord, releaseOutboxClaimTx, openSettlementWait, retrySettlementWrite, type WaitingGuardPatch,
 } from "./store-outbox.ts";
 import {
-  type ArtifactRow, assertStoredFlowVersion, captureProcessStartToken, computeLeaseExpiresIso, CURRENT_SCHEMA_VERSION, DEFAULT_LEASE_HEARTBEAT_MS,
+  type ArtifactRow, assertStoredFlowVersion, isSqliteBusyError, captureProcessStartToken, computeLeaseExpiresIso, CURRENT_SCHEMA_VERSION, DEFAULT_LEASE_HEARTBEAT_MS,
   DEFAULT_LEASE_TTL_MS, type EpistemicRow, type HandoffRow, hasCol, hasTable, isLeaseHolderAlive, isProcessAliveWithToken,
   type JobRow, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery, type MandateRow,
   type MandateScope, MIGRATIONS, ProjectBusyError, projectDeadCheckpointAsInterrupted, type ProjectFlowLease, runAcquireProjectLeaseTx,
@@ -474,28 +473,23 @@ export class EnhanceStore {
   acknowledgeSyncSettlement(flowId: string, key: string, sid: string) {
     return retrySettlementWrite(() => this.markFlowSettlementDelivered(flowId, key, sid, undefined, { nonBlocking: true, exactRecipient: true }));
   }
+  reserveSyncSettlement(receipt: SyncSettlementReceipt, startToken: string | null) {
+    return this.runImmediateWrite(true, false, db => reserveSyncSettlementTx(db, receipt, startToken));
+  }
   claimUndeliveredOutbox(
     sessionId: string | null | undefined,
     claimerId: string,
     startToken?: string | null,
-    opts?: { nonBlocking?: boolean },
+    opts?: { nonBlocking?: boolean; readReceipts?: () => SyncReceiptEvidence },
   ): OutboxRecord[] {
     if (this.closed) return [];
     const ro = this.readConn(opts?.nonBlocking ? 0 : 5000);
     if (!ro) return [];
-    if (hasTable(ro, "flow_settlement_outbox")) {
-      if (listUndeliveredOutboxQuery(ro, sessionId).length === 0) return [];
-    } else if (hasTable(ro, "flow_runs") && hasCol(ro, "flow_runs", "settled_event_key")) {
-      const legacy = ro.query(
-        "SELECT 1 FROM flow_runs WHERE settled_event_key IS NOT NULL AND settled_report_text IS NOT NULL AND (delivered_event_key IS NULL OR delivered_event_key != settled_event_key) LIMIT 1",
-      ).get();
-      if (!legacy) return [];
-    } else {
-      return [];
-    }
+    if (!hasUndeliveredOutbox(ro, sessionId)) return [];
     const tok = startToken !== undefined ? startToken : captureProcessStartToken(process.pid);
+    const evidence = opts?.readReceipts?.();
     return this.runImmediateWrite(opts?.nonBlocking, [], db =>
-      claimUndeliveredOutboxTx(db, { sessionId, claimerId, pid: process.pid, startToken: tok, ts: nowIso() }));
+      claimUndeliveredOutboxTx(db, { sessionId, claimerId, pid: process.pid, startToken: tok, ts: nowIso(), evidence }));
   }
   private runImmediateWrite<T>(nonBlocking: boolean | undefined, fallback: T, fn: (db: Database) => T, create = false): T {
     if (this.closed) return fallback;

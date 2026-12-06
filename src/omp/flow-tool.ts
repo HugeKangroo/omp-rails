@@ -29,10 +29,13 @@ import {
 import type { ManagedWorkspace } from "./workspace.ts";
 
 const asString = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-const toolResult = (payload: unknown, isError = false) => ({
-  content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-  ...(isError ? { isError: true } : {}),
-});
+const toolResult = (payload: unknown, isError = false) => {
+  if (!isError && payload && typeof payload === "object" && "syncReceipt" in payload) {
+    const { syncReceipt, ...body } = payload;
+    return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }], details: { syncReceipt } };
+  }
+  return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], ...(isError ? { isError: true } : {}) };
+};
 const toolError = (error: unknown) =>
   error instanceof WaitingFlowSteerError ? toolResult({
     ok: false, held: true, blockedByAuthorityGuard: true, status: "waiting_input", flowId: error.flowId, error: error.message,
@@ -279,7 +282,7 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
             const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, {
               minRev: scopeRev.mandate?.rev, signal, sessionId: sid, runToken: prevCp?.leaseToken, registerSyncWait, delivery: post(),
             });
-            if (settled.detachedOnUserInput || settled.waitTimedOut) {
+            if (settled.detachedOnUserInput || settled.waitTimedOut || settled.deliveryState === "settlement_notification") {
               hub.watchRemoteFlowSettlement(targetWs, resolvedFlowId, sid, scopeRev.mandate?.rev ?? 1, originWs, ctx);
             }
             return toolResult({ ok: true, ...scopeMeta, ...settled });
@@ -311,7 +314,7 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
           const settled = await waitForFlowSettlement(targetWs, resolvedFlowId, {
             minRev: scopeRev.mandate?.rev, timeoutMs: hub.remoteWaitTimeoutMs, signal, sessionId: sid, runToken: prevCp?.leaseToken, registerSyncWait,
           });
-          if (settled.detachedOnUserInput) {
+          if (settled.detachedOnUserInput || settled.deliveryState === "settlement_notification") {
             hub.watchRemoteFlowSettlement(targetWs, resolvedFlowId, sid, scopeRev.mandate?.rev ?? 1, originWs, ctx);
             return toolResult({ ok: true, steerId: appended.steerId, ...scopeMeta, ...settled });
           }

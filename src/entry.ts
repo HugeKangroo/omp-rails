@@ -1,3 +1,4 @@
+import { confirmHostSyncResults } from "./omp/settlement-receipts.ts";
 import { recordDiagnostic } from "./core/diagnostics.ts";
 import { classifyHostTool, PURE_READONLY_CAPABILITIES } from "./core/capabilities.ts";
 import { canRoleDispatch, MUTATING_HOST_TOOLS, resolveRoleActiveTools } from "./core/policy.ts";
@@ -85,12 +86,20 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
     }
   });
 
+  const confirmResults = (ctx: any, sid: string, messages: readonly unknown[]) => {
+    const busy = confirmHostSyncResults(ctx, sid, messages, receipt => {
+      const target = hub.findWorkspaceByFlowId(receipt.flowId, ctx);
+      return target?.cwd === receipt.cwd ? target.store : undefined;
+    });
+    if (busy) hub.replayUndeliveredSettlements(ctx);
+  };
   for (const hostEv of ["agent_start", "turn_start", "message_end"] as const) {
     pi.on(hostEv, (event: any, ctx: any) => {
       try {
         if (isHostSubagentSession(ctx)) return;
         const sid = sessionKey(ctx);
         if (hostEv === "agent_start") hub.setForegroundTurnActive(true);
+        if (hostEv === "message_end") confirmResults(ctx, sid, [event?.message]);
         hub.inputSync.observeHostTurnEvent(sid, hostEv, event, ctx);
       } catch (err) {
         recordDiagnostic(`entry:${hostEv}`, `Host ${hostEv} origin tracking failed`, { cwd: ctx?.cwd, error: err });
@@ -193,6 +202,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
           tracker.completeTurn();
         }
       }
+      confirmResults(ctx, sid, event?.messages ?? []);
       hub.flushPendingWakeups(ctx);
     } catch (err) {
       recordDiagnostic("entry:agent_end", "Agent end hook failed", { cwd: ctx?.cwd, error: err });

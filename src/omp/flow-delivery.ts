@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { snapshotSinglePathSync, verifyArtifactDigest, normalizeRelPath } from "../core/fs.ts";
-import { checkpointSettlementKey, currentSettlement, historicalSettlementReport } from "../core/store-outbox.ts";
+import { checkpointSettlementKey, currentSettlement, historicalSettlementReport, normalizeRecipientSessionId } from "../core/store-outbox.ts";
 import { projectDeadCheckpointAsInterrupted, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
+import { reserveSyncResult } from "./settlement-receipts.ts";
 import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { getDecisionTrailPath } from "../flow/decision-trail.ts";
@@ -119,6 +120,7 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   opts?: { flowId?: string | null; mandateId?: string | null; initialMandateRev?: number; initialGoal?: string; extraEnvelopes?: readonly (HandoffEnvelope | null | undefined)[] },
 ): T & Record<string, unknown> {
   const rec = payload as Record<string, unknown>;
+  if (rec.deliveryState === "settlement_notification" || rec.deliveryState === "settlement_report") return { ...payload, deliveryState: rec.deliveryState };
   const flowId = (opts?.flowId ?? (typeof rec.flowId === "string" ? rec.flowId : undefined) ?? ws.room.getSnapshot().flowId) || undefined;
   const cp = flowId && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(flowId) : null;
   const mandateId = (opts?.mandateId ?? (typeof rec.mandateId === "string" ? rec.mandateId : undefined) ?? cp?.mandateId ?? ws.room.getSnapshot().mandateId) || undefined;
@@ -204,10 +206,7 @@ function extractEntryText(msg: any): string {
   return typeof msg.text === "string" ? msg.text.trim() : "";
 }
 
-export function normalizeRecipientSessionId(raw: string | null | undefined): string {
-  const s = raw?.trim();
-  return !s || s === "default" ? "__default__" : s;
-}
+export { normalizeRecipientSessionId };
 
 export function isHostSubagentSession(ctx: any): boolean {
   if (process.env.OMP_ENHANCE_SUBPROCESS === "1") return true;
@@ -328,7 +327,7 @@ export async function settleManagedFlowOutcome(input: {
   ws: ManagedWorkspace; originWs: ManagedWorkspace; ctx: any; flowId: string; mandate: Mandate; roleChain: string[];
   isBackground: boolean; finishWait?: () => boolean; onBackgroundFlowSettled?: (s: BackgroundFlowSettlement) => void; result?: FlowRunResult; error?: unknown;
   preExistingWaitingIds?: readonly string[]; recipientSessionId?: string;
-}): Promise<string | undefined> {
+}) {
   const { ws, originWs, ctx, flowId, roleChain, onBackgroundFlowSettled, result, error } = input;
   const mandate = (!ws.store.isClosed() ? ws.store.getMandate(input.mandate.id) : null) ?? input.mandate;
   const makeSeed = (snap: FlowRoomSnapshot) => buildAtomicSettlementSeed({ ...input, targetWs: ws, mandate, snap });
@@ -337,16 +336,20 @@ export async function settleManagedFlowOutcome(input: {
   // Once the committed result wins the wait, further input cannot take its place.
   const detached = input.finishWait?.();
   if (!seed || snap.status === "cancelled" || (snap.status === "interrupted" && snap.reason?.startsWith("Paused by user"))) return;
-  if (input.isBackground || detached) {
+  const sync = !input.isBackground && !detached && !error && !ws.store.isClosed()
+    ? reserveSyncResult(ws.store, ws.cwd, flowId, seed.settlementKey, input.recipientSessionId ?? originWs.getSessionId(ctx)) : undefined;
+  if (!sync?.syncReceipt) {
     onBackgroundFlowSettled?.({
       targetWs: ws, originWs, ctx, flowId, mandate, roleChain, seed, committedVersion: saved.stateVersion,
       ...(saved.settledEventKey === seed.settlementKey ? { alreadyPersistedOutboxKey: seed.settlementKey } : {}),
       ...(result ? { result } : {}), ...(error !== undefined ? { error } : {}),
     });
-  } else if (!ws.store.isClosed()) {
-    try { await ws.store.acknowledgeSyncSettlement(flowId, seed.settlementKey, input.recipientSessionId ?? originWs.getSessionId(ctx)); } catch { /* Keep pending for replay. */ }
   }
-  return seed.waitingQuestionKey ?? undefined;
+  if (sync?.syncReceipt && seed.historicalReport && ws.store.getFlowCheckpoint(flowId)?.settledEventKey !== seed.settlementKey) {
+    return { sync: { ...sync, flowId, cwd: ws.cwd, questionKey: seed.waitingQuestionKey, deliveryState: "settlement_report",
+      settlementReport: seed.historicalReport } };
+  }
+  return { sync, questionKey: seed.waitingQuestionKey };
 }
 
 export type WaitingCursor = Pick<UserTranscriptCursor, "count" | "lastUserTurnKey">;

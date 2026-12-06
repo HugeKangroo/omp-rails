@@ -266,7 +266,7 @@ export function createManagedWorkspace(
 
   const sessionPool = new FlowSessionPool(pi, { cwd });
   const worktreeManager = createGitWorktreeManager();
-  const inFlightTasks = new Set<Promise<FlowRunResult>>();
+  const inFlightTasks = new Set<Promise<unknown>>();
   let activePatchTarget: { flowId: string; handler: LivePatchHandler } | null = null;
 
   const runFlowTask = (fCtx: any, originWs: ManagedWorkspace, background: boolean, flowId: string, execInput: {
@@ -368,8 +368,9 @@ export function createManagedWorkspace(
         await settle(undefined, err);
         throw err;
       }
-      const questionKey = await settle(result);
-      return questionKey ? { ...result, questionKey } : result;
+      const settled = await settle(result);
+      if (settled?.sync?.deliveryState) return settled.sync;
+      return { ...result, ...settled?.sync, ...(settled?.questionKey ? { questionKey: settled.questionKey } : {}) };
     })().finally(() => ws.syncStatusBar(fCtx));
     inFlightTasks.add(taskPromise);
     void taskPromise.finally(() => { inFlightTasks.delete(taskPromise); }).catch(() => {});

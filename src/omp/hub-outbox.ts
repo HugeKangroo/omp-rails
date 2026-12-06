@@ -1,3 +1,4 @@
+import { readSyncReceipts } from "./settlement-receipts.ts";
 import { randomUUID } from "node:crypto";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { canRoleDispatch } from "../core/policy.ts";
@@ -169,6 +170,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     const { originWs, ctx, sid } = first;
     const groups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }> = [];
     const checked: Scan[] = [];
+    let receipts: ReturnType<typeof readSyncReceipts> | undefined;
     for (const scan of scans) {
       const { ws } = scan;
       if (ws.store.isClosed()) { pendingScans.delete(scanKey(scan)); continue; }
@@ -176,7 +178,12 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       if (pendingOutboxOps.has(ws)) continue;
       let records: OutboxRecord[];
       try {
-        records = ws.store.claimUndeliveredOutbox(sid, claimerId, selfStartToken, { nonBlocking: true });
+        records = ws.store.claimUndeliveredOutbox(sid, claimerId, selfStartToken, {
+          nonBlocking: true, readReceipts: () => {
+            const evidence = receipts ??= readSyncReceipts(ctx, sid);
+            return { persistent: evidence.persistent, receipts: evidence.receipts.get(ws.cwd) };
+          },
+        });
       } catch (error) {
         if (isSqliteBusyError(error)) scheduleFallbackFlush();
         else {

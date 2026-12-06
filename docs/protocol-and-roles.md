@@ -214,6 +214,8 @@ Flow 到达 `completed` 且交付了新增、修改或删除的文件时，宿�
 | `flow_settlements` | 持久化任务结算回执、对应检查点版本与有序恢复依据 |
 | `transcript_files` | 登记本项目拥有的阶段轨迹文件与目录身份，限定保留清理和防重定向读取边界 |
 
+前台显式等待与后台通知共用同一个结算事件和收件会话。前台先领取，再根据宿主已登记的工具结果确认。若领取时数据库忙或该事件已由另一窗口领取，工具返回 `deliveryState: "settlement_notification"`，完整报告走通知渠道。重开时按原事件核对回执，补发未送达的结果。临时会话（`--no-session`）中的内存回执只用于本次会话去重，数据库仍保留可重放记录。
+
 排查恢复和重复操作时，分别核对以下记录。
 
 - **执行权。** 检查点写回要核对适用的 `lease_token` 和 `state_version`。租约键可能为 `active_flow`、`read:<flowId>`、`worktree:<flowId>` 或 `publication` / `publication/<op>`，检查时要覆盖适用作用域。超时接管后先确认原执行者及外部副作用，再决定可否重做。

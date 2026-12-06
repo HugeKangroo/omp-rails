@@ -1,3 +1,4 @@
+import { confirmHostSyncResults } from "../../src/omp/settlement-receipts.ts";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -37,15 +38,21 @@ function fixture(ask = false) {
       } }),
     });
     hubs.add(hub);
+    const branch: Record<string, unknown>[] = [{ role: "user", content: "Review the dates" }];
     const ctx = { cwd, hasUI: true, isIdle: () => true, sessionManager: {
-      getSessionId: () => sid, getBranch: () => [{ role: "user", content: "Review the dates" }],
+      getSessionId: () => sid, getSessionFile: () => path.join(cwd, sid + ".jsonl"), getBranch: () => branch,
     } };
     const ws = hub.getWorkspace(ctx);
     type Tool = Parameters<Parameters<typeof registerFlowTool>[0]>[0];
     const tools = new Map<string, Tool>();
     registerFlowTool(t => tools.set(t.name, t), schemaKit(pi), hub);
     const call = async (name: string, params: Record<string, unknown>, callCtx: typeof ctx & { turnOrigin?: string } = ctx) => {
-      const result = await tools.get(name)!.execute(params, callCtx) as { content: Array<{ text: string }> };
+      const result = await tools.get(name)!.execute(params, callCtx) as { content: Array<{ text: string }>; details?: unknown };
+      const message = { role: "toolResult", toolName: name, ...result };
+      if (result.details) {
+        branch.push({ type: "message", message });
+        confirmHostSyncResults(callCtx, sid, [message], () => ws.store);
+      }
       return JSON.parse(result.content[0]!.text);
     };
     return {
@@ -169,6 +176,10 @@ describe("settlement belongs to the session waiting for this run", () => {
       const result = await a.start(true);
       expect(emittedKey).toMatch(/^wq:/);
       expect(result.questionKey).toBe(emittedKey);
+      expect(result.deliveryState).toBe("settlement_report");
+      expect(result.settlementReport).toContain("Which dates?");
+      expect(result.settlementReport).not.toContain("enhance_flow_control");
+      expect(result.finalEnvelope).toBeUndefined();
       expect(peer.getFlowCheckpoint(result.flowId)?.waitingQuestionKey).toBe("wq:newer");
     } finally { off(); peer.close(); await f.close(); }
   });
@@ -317,19 +328,75 @@ describe("settlement belongs to the session waiting for this run", () => {
       const start = a.start(true);
       await f.entered.promise;
       let elapsed: number | undefined;
-      const confirm = a.ws.store.acknowledgeSyncSettlement.bind(a.ws.store);
-      a.ws.store.acknowledgeSyncSettlement = (...args) => {
+      const confirm = a.ws.store.confirmOutboxDelivered.bind(a.ws.store);
+      a.ws.store.confirmOutboxDelivered = (...args) => {
+        a.ws.store.confirmOutboxDelivered = confirm;
         locker = new Database(a.ws.store.dbPath);
         locker.exec("BEGIN IMMEDIATE");
         const t = performance.now();
-        setImmediate(() => { elapsed = performance.now() - t; locker!.exec("ROLLBACK"); });
+        setImmediate(() => { elapsed = performance.now() - t; });
         return confirm(...args);
       };
       f.release.resolve();
       expect(await start).toMatchObject({ status: "completed", finalEnvelope: { summary: "Reviewed both dates" } });
+      await new Promise(resolve => setImmediate(resolve));
       expect(elapsed).toBeLessThan(150);
+      expect(a.ws.store.listUndeliveredSettlements("owner")).toHaveLength(1);
+      locker!.exec("ROLLBACK");
       expect(a.replay()).toBe(0);
     } finally { locker?.close(); await f.close(); }
+  });
+
+  test("native and stored default-session aliases confirm the same recipient", async () => {
+    const f = fixture(), a = f.open(" default ");
+    try {
+      f.release.resolve();
+      expect(await a.start(true)).toMatchObject({ status: "completed", finalEnvelope: { summary: "Reviewed both dates" } });
+      expect(a.ws.store.listUndeliveredSettlements("__default__")).toBeEmpty();
+      expect(a.replay()).toBe(0);
+    } finally { await f.close(); }
+  });
+
+  test("a lock at the time of reservation gives the full report to the Outbox only", async () => {
+    const f = fixture(), a = f.open("owner");
+    let locker: Database | undefined;
+    try {
+      const start = a.start(true);
+      await f.entered.promise;
+      const reserve = a.ws.store.reserveSyncSettlement.bind(a.ws.store);
+      a.ws.store.reserveSyncSettlement = (...args) => {
+        locker = new Database(a.ws.store.dbPath);
+        locker.exec("BEGIN IMMEDIATE");
+        return reserve(...args);
+      };
+      f.release.resolve();
+      const result = await start;
+      expect(result.deliveryState).toBe("settlement_notification");
+      expect(result.finalEnvelope).toBeUndefined();
+      locker!.exec("ROLLBACK");
+      expect(a.replay()).toBe(1);
+      expect(a.events[0]).toContain("Reviewed both dates");
+      expect(a.replay()).toBe(0);
+    } finally { locker?.close(); await f.close(); }
+  });
+
+  test("two windows for one session cannot both return a complete settlement", async () => {
+    const f = fixture(true), a = f.open("owner"), b = f.open("peer"), other = f.open("peer");
+    const off = a.ws.room.subscribe(() => {
+      if (a.ws.room.getSnapshot().status === "waiting_input") other.replay();
+    });
+    try {
+      const { flowId } = await a.start();
+      await f.entered.promise;
+      const wait = b.steer(flowId);
+      f.release.resolve();
+      const result = await wait;
+      expect(result.deliveryState).toBe("settlement_notification");
+      expect(result.finalEnvelope).toBeUndefined();
+      expect(other.events).toHaveLength(1);
+      expect(other.events[0]).toContain("Which dates?");
+      expect(b.replay()).toBe(0);
+    } finally { off(); await f.close(); }
   });
 
   test("cancel and manual pause retire subscribers before the next run", async () => {
@@ -372,12 +439,14 @@ describe("settlement belongs to the session waiting for this run", () => {
       db.exec("DROP TRIGGER clear_previous_flow_waiters; DROP TABLE flow_settlement_waiters; ALTER TABLE flow_settlement_outbox DROP COLUMN run_token; PRAGMA user_version=36");
       db.close();
       store = new EnhanceStore(file);
+      expect(store.listUndeliveredSettlements(sid).map(r => r.originSessionId)).toEqual(["__default__"]);
       await store.settlementWait(flowId, sid, null).subscribe();
       const event = store.listUndeliveredSettlements(sid).find(r => r.originSessionId === sid);
       expect(event?.settlementKey).toBe("review:completed:0");
       await store.acknowledgeSyncSettlement(flowId, event!.settlementKey, sid);
       await store.settlementWait(flowId, sid, null).subscribe();
-      expect(store.listUndeliveredSettlements(sid).map(r => r.originSessionId)).toEqual(["__default__"]);
+      expect(store.listUndeliveredSettlements(sid)).toBeEmpty();
+      expect(store.listUndeliveredSettlements("__default__").map(r => r.originSessionId)).toEqual(["__default__"]);
       const upgraded = new Database(file, { readonly: true });
       expect(upgraded.query("PRAGMA user_version").get()).toEqual({ user_version: CURRENT_SCHEMA_VERSION });
       upgraded.close();

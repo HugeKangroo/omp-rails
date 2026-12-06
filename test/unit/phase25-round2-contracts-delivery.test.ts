@@ -404,6 +404,11 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
     const hB = createHarness({ cwd, globalDir, lockPath, runner });
     const ctxA = hA.makeCtx("sess-A");
     const ctxB = hB.makeCtx("sess-B");
+    const sessionFile = path.join(root, "sess-B.jsonl");
+    Object.assign(ctxB.sessionManager, {
+      getSessionFile: () => sessionFile,
+      getEntries: () => existsSync(sessionFile) ? [JSON.parse(readFileSync(sessionFile, "utf8"))] : [],
+    });
     await hA.emit("session_start", {}, ctxA);
     await hB.emit("session_start", {}, ctxB);
 
@@ -453,11 +458,17 @@ describe("Phase 25 Round 2 — Multi-Exit Hard Checks, Final Disk Integrity, Del
     expect(parsedA.mandateRev).toBe(3);
     expect(readFileSync(path.join(cwd, "out.txt"), "utf8")).toBe("Deliver GREEN");
 
-    // 4) Window B's outbox row MUST already be marked delivered (zero stale pending outbox on close!)
-    expect(storeCheck.listUndeliveredSettlements("sess-B")).toEqual([]);
-    storeCheck.close();
-    await hA.emit("session_shutdown", {}, ctxA);
-    await hB.emit("session_shutdown", {}, ctxB);
+    try {
+      expect(storeCheck.listUndeliveredSettlements("sess-B").map(r => r.settlementKey)).toEqual([resB.details.syncReceipt.settlementKey]);
+      const message = { role: "toolResult", toolName: "enhance_flow_steer", toolCallId: "tc-red-1", ...resB };
+      writeText(sessionFile, JSON.stringify({ type: "message", message }) + "\n");
+      await hB.emit("message_end", { message }, ctxB);
+      expect(storeCheck.listUndeliveredSettlements("sess-B")).toEqual([]);
+    } finally {
+      storeCheck.close();
+      await hA.emit("session_shutdown", {}, ctxA);
+      await hB.emit("session_shutdown", {}, ctxB);
+    }
   });
 
   test("6. background job inputDigest tracks referenced input files so modifying palette.txt rejects stale reuse", async () => {
