@@ -1,81 +1,85 @@
 # 交接协议与 YAML 角色编写指南
 
-本文定义 `omp-enhance` 的纯 YAML 角色规范（`RoleSpec`）、单一原生配置与跨目录信任门禁、跨主体标准交接包（`HandoffEnvelope`）以及 SQLite **8 张表**持久化结构。
+本页供角色作者和维护交接协议的开发者使用。角色定义工作立场、允许的能力和准出条件。项目约定放在目标项目的 `AGENTS.md` 或 Skills。运行时职责和降级路径见[架构说明](architecture.md)。
+
+下文区分期望规则与当前实现的限制。排查具体任务时，同时核对生效角色、目标修订、实际工具事件、交接记录和最终文件。
 
 ---
 
 ## 1. 纯 YAML 角色规范 (`RoleSpec`)
 
-每个角色定义为一个 `.yaml`（或 `.yml`，同目录重名时优先 `.yaml` 并在保存时自动清理旧 `.yml`）文件，由 `src/roles/serializer.ts` 基于 Bun 原生 `Bun.YAML.parse()` 严格解析校验。
+每个角色对应一个 YAML 文件。[解析器](../src/roles/serializer.ts)使用 Bun YAML，拒绝未知字段。文件名去掉扩展名后必须与 `id` 完全一致，包括大小写。同目录同名时优先读取 `.yaml`，通过角色编辑器保存时会清理旧 `.yml`。
 
-### 1.1 完整字段说明
+### 1.1 常用字段
+
+以下示例演示如何约束 QA 专员，内置版本见 [qa.yaml](../roles/packs/software/qa.yaml)。
 
 ```yaml
-# 必填：唯一角色标识（字母、数字、连字符或下划线，需与文件名严格区分大小写一致）
+# 必填。1 至 64 个字符，以英文字母或数字开头，其余还可用连字符和下划线。
 id: qa
 
-# 可选：人类可读名称与一句话简介（省略 name 时默认取 id）
+# 可选。省略 name 时使用 id。
 name: 独立测试与证伪工程师
 description: 基于原始需求独立构造正常、边界与异常测试，证伪上游实现
+tier: worker
 
-# 可选：为该角色绑定专属模型与推理档位（省略或显式设为 "inherit" 表示优先继承 @<role> 配置的 :thinking 后缀，否则沿用当前会话档位）
-# 支持 OMP 模型角色别名（@advisor, @vision, @default, @smol, @slow, @plan, @task）或精确 provider/model-id
-# thinking 支持：inherit | off | minimal | low | medium | high | xhigh | max | auto
+# model 支持 OMP 模型别名、provider/model-id 或 inherit。
+# thinking 可选 inherit、off、minimal、low、medium、high、xhigh、max、auto。
 model: "@slow"
 thinking: high
 
-# 可选：标记为系统内部角色（默认 false；设为 true 时如 supervisor 从用户角色选择器、Role Studio 与 /role 激活入口中隐藏）
+# internal 默认为 false。内部角色从用户角色选择器隐藏。
 internal: false
 
-# 必填：认知立场（决定模型默认关注点与怀疑先验，序列化统一采用 |2 块标量无损保留前导空格）
+# stance 和 method 必填。method 至少包含一项非空步骤。
 stance: |2
-  证伪优先：在看到本轮真实测试运行输出前，默认上游实现存在未覆盖边界或缺陷；
-  不采信上游自评，禁止顺着业务实现代码抄写必过断言。
-
-# 必填：有序方法论步骤（至少 1 条非空字符串）
+  独立核对原始需求。用真实测试和最小反例检查上游结论。
 method:
   - 对照原始 Mandate 独立列出正常、边界与异常测试点
   - 编写或补充测试代码并真实执行，获取退出码与输出证据
-  - 发现缺陷时附最小复现命令标为 rejected 打回；全部通过标为 ready
+  - 发现缺陷时附最小复现命令并提交 rejected。满足准出条件后提交 ready。
 
-# 可选：工具与目录边界（整块省略表示沿用常规全量权限）
-# 保护机制分两层：编辑工具 (write/edit/apply_patch/ast_edit) 执行事前路径拦截；
-# 开放 bash 的角色在阶段结束交接时执行全目录内容摘要快照比对（越界修改判 violation 拒收；若需命令运行期间源码全程严格只读，请在隔离工作区或只读挂载下执行）
+# 可选。省略时仍受宿主、信任状态和阶段策略限制。
 permissions:
-  # 可选：允许的宿主工具列表；只读脚手架 (--readonly) 默认收敛为只读工具白名单
   tools: [read, grep, glob, find, lsp, edit, write, apply_patch, bash, task, wait]
-  # 可选：允许被写入或改动的相对路径 glob（支持 {a,b} 花括号语法）；[] 表示纯只读
+  # 相对路径 glob 支持花括号。writable 为空数组表示只读。
   writable: ["test/**", "tests/**", "**/*.test.*", "**/*.spec.*"]
-  # 可选：运行期间严禁发生任何字节变更的相对路径 glob（落库前自动校验 protected + writable + .omp 完整性）
   protected: ["src/**"]
-  # 可选：纯总控派单权（默认 false；coordinator 设为 true 时事前拦截一切直接文件写/Shell 命令、禁用 enhance_handoff 与 enhance_job(action="start")，仅开放跨项目 enhance_flow_start / enhance_flow_status / enhance_flow_steer / enhance_flow_control 派单管控、enhance_job 状态巡检/取消与 enhance_mandate）
   dispatch: false
 
-# 可选：准出硬判据（仅在 verdict === "ready" 时强制校验；verdict === "needs_input" 或 "blocked" 可在材料未齐时合法挂起/阻断）
+# 普通交接声明 ready 时，按角色配置检查所需工具、产物和执行回执。
+# needs_input 或 blocked 可以在材料未齐时提交，仍需遵守权限边界。
 exit:
-  # 声明 ready 时，本轮是否必须至少有一次非报错的真实工具执行证据（默认 false）
+  # 默认 false。启用后要求有效工具执行证据。
   require_tool_evidence: true
-  # 可选：声明 ready 时必须在本轮非报错调用过的工具名列表（如 qa 要求 ["bash"]）
   required_tools: ["bash"]
-  # 可选：声明 ready 时强制核验本轮真实测试/类型检查命令完结且 exitCode === 0（如 qa 设为 true，拒绝 bash pwd/echo 或刚启动未完结的后台任务，并自动记录 verificationEvidence）
+  # 要求可识别的测试或检查命令完成且退出码为 0。仅启动后台作业不够。
   require_test_execution: true
-  # 可选：声明 ready 时工作区快照必须存在的交付产物 glob 列表（如 algo 要求 ["algo_work/REPORT.md", "algo_work/runs/**/metrics.json"]）
   required_artifacts: []
-  # 可选：声明 ready 时强制核验非空 REPORT.md 与本轮产出的合法 JSON 实验血统 metrics.json（如 algo 设为 true）
   require_algo_deliverables: false
-  # 交付前必须逐条核对的准出条件列表
+  # criteria 给角色逐条核对。需要程序验证的条件应另配对应字段。
   criteria:
     - 核心验收条件均有本轮真实测试运行记录支撑
     - 受保护目录 src/** 未发生任何字节变动
 ```
 
-### 1.2 最小合法自定义专员示例（30 秒手写）
+普通角色优先用显式指定的模型。省略或选择 `inherit` 时还会查看 `tier` 对应的 `brainModel` 或 `workerModel`。推理档位优先取显式值，其次为模型角色配置中的后缀，最后沿用当前会话。督导有独立配置。见[设置解析](../src/core/settings.ts)。
 
-> **设计建议（`Role × Project Context/Skills`）**：项目专属的框架规范、代码风格、接口约定与常用命令应写在项目根目录的 `AGENTS.md` 或领域 `Skills` 中（后台专员进入该目录时会自动加载）。仅当需要**新的工作立场或硬目录边界规则**时，才新建 `Role YAML`。
+按需使用的其他字段见 [RoleSpec](../src/core/types.ts) 和 [工作流 YAML 解析](../src/roles/workflow-yaml.ts)。
+
+- `pack` 用于角色分组，`tier` 可取 `brain` 或 `worker`，`independent_verification` 标记独立验证角色。模型档位和角色分组本身不授予写权限。
+- `permissions` 还可配置 `capabilities`、`deny_tools` 和 `mcp`。实际可用工具由宿主和[权限策略](../src/core/policy.ts)共同决定。内置 `coordinator` 启用 `dispatch`，负责派单和管理任务，禁止直接写文件、执行 Shell、提交阶段交接或启动长作业。
+- `exit.require_command_verification` 用于命令验证。`required_checks`、`expected_coverage` 和 `evidence_contracts` 可细化检查项与证据要求。`require_algo_deliverables` 对应[算法交付规范](algo-workflow-and-report.md)。`workflow` 描述角色的工作流。
+
+**权限边界。** 对可识别路径的编辑工具，插件会在执行前检查写入范围。开放 Shell 后还要结合实际隔离级别、观察到的调用和阶段前后快照判断。快照有遗漏路径和无法发现中途修改后还原的限制。若要求命令执行期间源码始终只读，应先确认有效的隔离或只读挂载。
+
+### 1.2 自定义文档专员示例
+
+需要独立立场、模型偏好或权限边界时再增加角色。普通阶段允许 OMP 从实际执行目录加载项目上下文，督导关闭上下文文件继承。跨目录、worktree 或特殊启动参数下，先核对专员收到的规范版本。见[会话继承策略](../src/omp/agent-inheritance.ts)。
 
 ```yaml
 id: docs-writer
-description: 只读源码核实契约、仅允许修改文档目录的技术文档专员
+description: 只读源码核实契约，仅允许修改 README.md 和 docs 目录的文档专员
 stance: |2
   文档中的每个配置项、命令与参数必须与真实源码逐一核对，绝不凭印象编造未实现特性。
 method:
@@ -91,58 +95,87 @@ exit:
   required_artifacts: ["README.md"]
 ```
 
-### 1.3 三级发现目录与跨目录独立信任门禁
+### 1.3 发现顺序、角色包与目标信任
 
-按以下优先级从高到低合并（支持指向合法 YAML 文件的符号链接；单文件语法错误隔离记录告警，绝不阻塞其余角色加载）：
-1. **项目级 (`project`)**：`<目标工作区>/.omp/roles/*.{yaml,yml}`
-   - **按目标目录独立校验信任状态**：主工作区使用宿主 `ctx.isProjectTrusted()` 判定；跨目录派单至外部目录 `B` 时，绝不继承发起目录 `A` 的信任状态——若宿主未对 `B` 提供路径级信任判定，须由用户显式执行 `/coord trust <B>`（持久化于 `~/.omp/enhance/trusted-projects.json`，可用 `/coord untrust <B>` 撤销）后才加载 `B/.omp/*` 项目覆盖，否则仅使用全局与内置配置并给出未启用提示。
-2. **个人全局级 (`global`)**：`~/.omp/enhance/roles/*.{yaml,yml}`（支持 OMP `--profile` 隔离目录，`/role create` 默认保存位置）
-3. **插件内置 (`builtin`)**：`<omp-enhance>/roles/*.yaml`，共 **8 个内置文件**（默认开机会话处于 `"off"` 标准模式，敲 `/coord` 激活 `coordinator`）：
-   - **总控入口（1 个）**：`coordinator`（`dispatch: true`，只读探路 + 跨项目派发专员链）
-   - **后台专员（6 个）**：`planner`（探查与规划）、`dev`（构建与修改）、`algo`（防泄漏实验调优，准出强制核验 `algo_work/REPORT.md` 与 `metrics.json`）、`qa`（测试目录限定证伪，准出强制核验 `required_tools: ["bash"]`）、`reviewer`（代码与架构方案静态盲审）、`vision`（默认 `@vision` 视觉图表诊断）
-   - **内部巡检角色（1 个）**：`supervisor`（`internal: true`、默认 `@advisor` + `thinking: inherit`）
+[加载器](../src/roles/loader.ts)按内置、全局、受信任项目的顺序加载。同一 ID 以后加载的有效定义为准。每层先读目录根部，再读其 `packs/<包名>/` 子目录。内置文件错误或开启严格模式时可能中止加载，其他单文件错误通常进入诊断。
 
-### 1.4 内部监督角色 (`supervisor`) 裁决契约
+| 来源 | 默认位置 | 说明 |
+| --- | --- | --- |
+| 内置 | [roles](../roles) | 总控 `coordinator`、通用专员 `planner`、`worker`、`reviewer`、`verifier`、`vision`，以及隐藏的 `supervisor` |
+| 全局 | `~/.omp/enhance/roles/` | `/role create` 默认保存到全局目录。环境变量可覆盖路径，存在对应 profile 目录时也可按 profile 隔离 |
+| 项目 | `<目标工作区>/.omp/roles/` | 用 `/role create <id> --project <描述>` 创建。加载取决于目标项目的信任判定 |
 
-`roles/supervisor.yaml` 是隐藏的无工具运行期巡检角色（`internal: true`、`model: "@advisor"`、`thinking: inherit`、`permissions.tools: []`）。它周期性读取 `SupervisorPulse`（含巡检序号、总耗时、静默时长、阶段权限 `roleId` / `readOnly` / `allowedTools`、原生异步任务数 `activeAsyncJobs`、定界隔离的 `untrusted_log_tail`、运行中 `activeTool` 及最近 5 次 `priorDecisions`），严禁要求只读或无 `bash` 阶段执行 Shell 命令，并输出单个 JSON 对象（`continue` | `steer` | `abort`）。
+[内置角色包](../roles/packs)提供 `software` 的 `dev`、`qa`，`ml-algo` 的 `algo`，以及 `optimizer` 的同名专员。发现一个角色和把它放进默认候选池是两步，后者受 `enabledPacks` 控制。默认 `defaultRole=off`，可用 `/coord` 启用总控。排查时查看 `/coord status` 和 `/role list`。
+
+[信任判定](../src/omp/trust.ts)针对每个目标目录独立执行，决定是否加载项目级角色和插件覆盖。当前顺序如下。
+
+1. 显式拒绝优先，其次为显式信任。用 `/coord trust <目录>` 或 `/coord untrust <目录>` 设置，默认记入 `~/.omp/enhance/trusted-projects.json`。
+2. 无显式记录时，发起目录使用宿主提供的信任函数。没有该函数时，当前实现默认信任发起目录。
+3. 外部目标可由接受路径参数的宿主函数单独授信。只有无参函数或缺少目标判定时，默认跳过外部项目的角色与设置覆盖，可由用户显式授信。发起目录的信任不会自动传给外部目标。
+
+项目配置授信、工具写权限和用户对某次任务变更的批准分别判定。
+
+### 1.4 督导、原生审核与交付盲评
+
+[supervisor](../roles/supervisor.yaml) 是内部无工具巡检角色，默认配置引用 `@advisor`。它根据 `SupervisorPulse` 中的进度、活跃工具、异步任务、历史决定和不可信日志片段输出 `continue`、`steer` 或 `abort`。[巡检逻辑](../src/jobs/supervisor.ts)再判断是否执行。诊断中止时核对错误时间和正在运行的工具。
+
+OMP 原生 Advisor 的会话意见、上述巡检决定、[独立盲评](../src/flow/blind-critique.ts)分别记录和解释。模型别名相同不代表权限相同。盲评可能委托下游独立验收，`auto` 在部分缺少评审能力或评审异常的场景允许降级。报告应标明实际是否完成审核及未核验范围。
 
 ---
 
 ## 2. 标准交接包 (`HandoffEnvelope`)
 
-所有后台专员收束阶段结论、中途咨询 `vision`（`delegateNow: true`）或挂起请示用户时，均在通过目录边界与准出条件核验后生成同一结构：
+专员通过 `enhance_handoff` 汇报，宿主结合工具观察、工作区和目标修订生成交接记录。以下是常用字段。完整定义见[共享类型](../src/core/types.ts)，具体校验见[交接实现](../src/flow/handoff.ts)。
 
-| 字段 | 类型 | 含义与校验规则 |
-| --- | --- | --- |
-| `id` | `string` | 唯一交接包 UUID |
-| `mandateId` / `mandateRev` | `string` / `number` | 绑定的原始用户需求契约及修订版本号 |
-| `parentHandoffId` | `string \| null` | 上游交接包 ID（构成可追溯的完整交接链） |
-| `fromRole` | `string` | 产出该交接包的角色 ID |
-| `toTarget` | `"user" \| string` | 接收目标（`"user"`、下游角色 ID，或 `rejected` 时指向首个可写返修角色） |
-| `verdict` | `"ready" \| "needs_input" \| "rejected" \| "blocked"` | `ready`：通过 `required_tools` / `required_artifacts` 核验后向下游推进；`needs_input`：遇业务分叉点挂起为 `waiting_input`（0 Token 空耗，释放项目租约）并唤醒 `coordinator` 请示用户；`rejected`：发现阻断缺陷——前序含可写专员（如 `dev → qa`）则自动打回返修，整条链均为纯只读审计（如单跑 `reviewer`）则审计完结为 `status: "completed"`，若存在尚未执行的下游可写交付阶段（如 `planner → dev → qa` 中 `planner` 首轮 `rejected`）则收束为 `status: "blocked"` 并保持 `Mandate` 活跃；`blocked`：外部前置条件缺失 |
-| `summary` | `string` | 交付成果、挂起背景或打回结论的精炼摘要 |
-| `questionsForUser` | `string[] \| undefined` | 当 `verdict === "needs_input"` 时附带的简明通俗待决策问题列表，支持按 `flowId` 接收用户答复并在 `resume` 后注入续跑上下文 |
-| `artifacts` | `ArtifactRecord[]` | 自动扫描工作区新增/修改/匹配交付文件并记录 `{ path, sha256, digestKind, byteSize, role }`：`<= 512 MiB` 文件采用 64 KiB 分块流式计算真实 `sha256`（`digestKind: "sha256"`），`> 512 MiB` 文件记录 `stat:<size>:<mtime>` 并明确标为 `digestKind: "stat_fingerprint"`；未变被审文件 `role` 标为 `"inspected"` |
-| `deletedFiles` | `string[] \| undefined` | 本阶段相对基线被删除的文件路径列表，随条件块同步告知下游 |
-| `verifiedFacts` | `{ claim, evidenceRef }[]` | 已验证结论列表，`evidenceRef` 必须命中本轮**非报错真实执行 `toolCallId`** 或有效工作区路径/行号选择器（带 `:line` / `:start-end` / `#Lstart-Lend` 行号引用时强制核验 `1 <= start <= end <= 文件实际总行数`，越界行号直接拒收） |
-| `verificationEvidence` | `VerificationEvidenceRecord[] \| undefined` | 当角色启用 `require_test_execution` 时自动记录的实测回执 `{ command, exitCode, outputSnippet, testedTreeFingerprint, toolCallId }`，绑定受测工作区完整文件树哈希指纹 |
-| `openRisks` | `string[]` | 诚实披露的未覆盖边界、已知限制或待下游重点核查的疑点 |
-| `feedbackForUpstream` | `string \| null` | 当 `verdict === "rejected"` 时必填最小复现步骤与期望/实际差异 |
-| `observedUsage` | `UsageSummary \| null` | 被动归一化的实测 `{ inputTokens, outputTokens, costUsd }`（不作阻断限制） |
+| 字段 | 含义与核对方法 |
+| --- | --- |
+| `id`、`createdAt`、`nodeId` | 交接标识、时间和可选节点标识。图内也可能有程序生成的门禁交接 |
+| `mandateId`、`mandateRev`、`parentHandoffId` | 绑定目标、版本与可选上游交接。多分支依赖还需查看图和节点记录 |
+| `fromRole`、`toTarget`、`summary` | 来源、接收目标和阶段结论 |
+| `verdict` | `ready` 表示本阶段按配置提交就绪，`needs_input` 请求答复，`rejected` 报告不满足要求，`blocked` 表示前置条件受阻 |
+| `questionsForUser`、`escalationTarget` | 请示问题及接收方。缺问题时以摘要兜底。默认 `user`，明确指定 `coordinator` 时由主控在授权内处理 |
+| `feedbackForUpstream`、`reworkCategory` | 拒绝时必须给出具体复现或偏差信息。可另标记目标修订、产物修复或验收标准调整 |
+| `artifacts`、`deletedFiles` | 路径、指纹、大小和用途，以及相对基线的删除记录。仅查阅的产物可标为 `inspected` |
+| `verifiedFacts`、`externalSources` | 每项事实带 `claim`、`evidenceRef`。可标明观察依据或执行者推断。引用需符合可用工具回执、文件、咨询或来源规则。引用文件行号时，应满足 `1 <= start <= end <= 实际总行数`。引用存在仍需判断内容是否支持结论 |
+| `verificationEvidence` | 测试或命令核验记录含 `command`、`exitCode`、`outputSnippet`、`toolCallId` 和 `testedTreeFingerprint` 等。需比对受测版本与交付版本 |
+| `verificationScope`、`consultations`、`openRisks` | 核验范围、待验项、环境缺口、咨询依据与剩余风险。保留未验证事项直至有证据关闭 |
+| `observedUsage`、`transcriptPath` | 可用时记录输入与输出 token、估算费用和轨迹路径。缺失用量不能按零花费解释 |
+
+**答复与恢复。** 总控通过 `enhance_flow_start` 派单、`enhance_flow_status` 查询、`enhance_flow_steer` 补充或修订、`enhance_flow_control` 管理暂停、恢复和取消等操作。针对等待问题，应核对 Flow、目标版本、待答对象和新输入来源。主控可以在完成通知唤醒后处理明确交给它的问题。用户拍板的事项需要真实用户依据。原生审核、历史通知或仅有思考的续轮不能自行授予该权限。核对工具返回及检查点后再向用户声称已经执行。
+
+**交接与最终交付。** 拒绝后的去向由图策略、可写返修节点和剩余轮次决定。纯只读审计即使正常结束也可以给出否定结论。普通阶段的 `ready` 只覆盖该阶段已执行的检查。中途咨询、盲评、最终验收及 Git 写回各有独立结果。宣告完成前，核对实际目标目录或预览提交、增删改路径、适用的审核版本和待验项。
+
+**指纹限制。** [快照](../src/core/fs.ts)默认对不超过 512 MiB 的常规文件分块计算 SHA-256。更大的文件可能把 `stat:<大小>:<修改时间>` 存入兼容字段 `sha256`，同时标记 `digestKind: stat_fingerprint`。这种元数据只能辅助识别变化。若需要内容一致性而缺少可比摘要，保留待验并说明原因。交付与证据核验按 `digestKind` 区分比较，避免混用元数据指纹与内容摘要；在 Git 仓库中，全量与增量快照均结合 [Git 文件清单](../src/core/git-files.ts) 核对已跟踪文件，避免忽略规则掩盖已跟踪源码改动。参见[测试证据核验](../src/flow/evidence.ts)和[交付检查](../src/flow/executor-gate.ts)。
 
 ---
 
-## 3. 单一原生设置与 SQLite **8 张表**持久化结构 (`.omp-enhance/state.sqlite`)
+## 3. 原生设置与项目持久化
 
-**单一插件设置入口**：插件参数仅从 OMP 原生 `/settings → Plugins → omp-enhance`（`omp-plugins.lock.json`）及受信任工作区的 `.omp/plugin-overrides.json` 读取（历史 `.omp/enhance.yaml` 已退役停用并发出迁移提示）。
+[package.json](../package.json) 的 `omp.settings` 声明全局设置，用户通过 OMP 的 Plugins 设置管理。[设置加载器](../src/core/settings.ts)合并默认值、`omp-plugins.lock.json` 中的全局值和受信任项目的 `.omp/plugin-overrides.json`。项目覆盖在发现边界内由外向内读取，较近目录优先。旧 `.omp/enhance.yaml` 和 `.yml` 已停用。跨项目索引与信任记录默认分别保存在 `~/.omp/enhance/hub-projects.json` 和 `~/.omp/enhance/trusted-projects.json`。
 
-每个目标项目下的 `.omp-enhance/state.sqlite` 按需惰性创建（纯只读查询不建空库、不脏写 WAL；首次建目录时自动写入 `.omp-enhance/.gitignore` `*`；跨子项目索引与信任记录分别存于 `~/.omp/enhance/{hub-projects,trusted-projects}.json`），启用 `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;`，共包含 **8 张表**：
+每个项目按需创建 `.omp-enhance/state.sqlite`，启用 WAL 和外键。[存储实现](../src/core/store.ts)区分常规等待与部分交互路径的短等待。读状态时注意当前进程内存、持久化检查点和跨窗通知可能处在不同阶段。
 
-1. **`mandates`**：保存原始目标、硬约束数组、验收标准数组、版本号 `rev`、状态（`active` | `completed` | `archived`）及 `session_id` / `flow_id` 作用域字段。
-2. **`epistemic_items`**：外键关联 `mandates(id)` 的认知黑板条目（`fact` | `hypothesis` | `inquiry` | `decision`）；`CHECK` 约束强制 `fact` 附带非空 `evidence_ref`。
-3. **`artifacts`**：外键关联 `mandates(id)`，按 `(mandate_id, path, sha256)` 记录文件指纹与 `digest_kind`（`"sha256"` 或 `"stat_fingerprint"`）。
-4. **`handoffs`**：外键关联 `mandates(id)`，完整持久化历次 `HandoffEnvelope`（含 `deleted_files`、`verified_facts`、`verification_evidence`、`questions_for_user` 与 `observed_usage`）及父子链路。
-5. **`jobs`**：面向跨会话脱机长作业（常规命令优先使用 OMP 原生 `bash`/`bg_*`），采用**四阶段 `stdin "GO"` 握手**（先落库 `pid=0` → 派生阻塞子进程 → 持久化真实 `pid` 与 `process_start_token` → 发送 `"GO\n"` 放行执行；任一中间写库失败立即销毁管道终止子进程，零无记录副作用），并支持 `idempotency_key` 幂等复用在途或已完成作业。
-6. **`flow_runs`**：外键关联 `mandates(id)`，持久化各 `flow_id` 检查点及 `lease_token` / `state_version` 版本栅栏（非当前持锁 `lease_token` 的陈旧写回一律拒绝覆写）。
-7. **`flow_steers`**：外键级联关联 `flow_runs(flow_id)` 的**独立追加式留言表**（`seq`, `steer_id`, `flow_id`, `text`, `target_role`, `created_at`, `consumed_at`, `consumed_by_stage`），跨窗口留言纯追加不覆写快照，执行窗口按游标拉取并幂等消费。
-8. **`project_leases`**：以 `BEGIN IMMEDIATE` 事务维护单项目执行互斥租约（`lease_key = 'active_flow'`, `flow_id`, `owner_pid`, `owner_start_token`, `lease_token`, `acquired_at`），仅匹配的 `lease_token` 允许释放或更新执行态，并在原属主进程异常退出后自动移交执行权。
+当前有 14 张业务表，基础字段与迁移见[存储结构](../src/core/store-schema.ts)，另见[目标修订](../src/core/store-mandate.ts)、[看板](../src/core/store-board.ts)、[通知](../src/core/store-outbox.ts)、[结算回执](../src/core/store-settlements.ts)和[轨迹登记](../src/core/transcript-storage.ts)。
+
+| 表 | 用途 |
+| --- | --- |
+| `mandates` | 目标、约束、验收标准、版本、状态以及会话或 Flow 作用域 |
+| `mandate_revisions` | 目标修订记录、变更字段、请求及来源信息 |
+| `epistemic_items` | 事实、假设、问题与决定。事实须附证据引用 |
+| `artifacts` | 目标下的文件路径、版本指纹及指纹种类 |
+| `handoffs` | 阶段结论、证据、问题、风险、用量与关联信息 |
+| `jobs` | 跨会话长作业、进程身份、状态与幂等键 |
+| `flow_runs` | 各 Flow 检查点、执行游标、租约令牌和状态版本 |
+| `project_leases` | 执行与发布作用域、持有进程、令牌、心跳和到期信息 |
+| `flow_steers` | 跨窗口追加的留言、目标角色及消费记录 |
+| `flow_pending_inputs` | 用户在途输入、分类与裁定状态 |
+| `flow_board_events` | 共享看板事件 |
+| `flow_settlement_outbox` | 任务结算通知及其领取、送达状态 |
+| `flow_settlements` | 持久化任务结算回执、对应检查点版本与有序恢复依据 |
+| `transcript_files` | 登记本项目拥有的阶段轨迹文件与目录身份，限定保留清理和防重定向读取边界 |
+
+排查恢复和重复操作时，分别核对以下记录。
+
+- **执行权。** 检查点写回要核对适用的 `lease_token` 和 `state_version`。租约键可能为 `active_flow`、`read:<flowId>`、`worktree:<flowId>` 或 `publication` / `publication/<op>`，检查时要覆盖适用作用域。超时接管后先确认原执行者及外部副作用，再决定可否重做。
+- **用户输入与通知。** 对照用户消息、输入 ID、实际工具结果和检查点。待判表中的 `resolved` 本身不足以证明暂停或取消成功。通知已领取也可能尚未送达。遇到写锁或重启时，还要核对释放、确认和接收分支中的事件标识。
+- **长作业。** [启动器](../src/jobs/runner.ts)先以 `pid=0` 登记，再派生等待中的进程、写回实际进程身份，最后通过标准输入发送 `GO`。重试前核实进程身份、幂等键和实际产物。恢复 Flow 与重新接管仍存活的作业需要分别验证。

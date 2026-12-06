@@ -1,13 +1,28 @@
-# 给 Gemini 和 Opus 的架构讨论稿 · omp-enhance 应该自己负责什么
+# omp-enhance 的能力归属与产品形态
 
-2026-12-04 · 供独立评审 · 仅讨论 **omp-enhance**。本文汇总用户的问题、Opus 的方案、当前实现、可复查证据及备选路线。建议尚未成为项目决策，不授权迁移、重写、调整默认策略或对外发布。
+## 已记录的决策（2026-12-04）
 
-> **架构决策与收敛状态更新（2026-12-04）**：经复核本文及 [`probe.py`](evidence/omp-boundary-2026-12-04/probe.py) 实证，项目正式锁定 **形态 B（OMP 对话入口 + `omp-enhance` 独立任务语义内核 + 单一 `createAgentSession` 执行通道）**：不拆常驻守护进程、不迁移上游 Pi、不引入 `runSubprocess`/`task` 双轨执行器、不恢复第三方扩展动态 `import()` 兼容壳。针对本文第 2–4 节基于 `c15ed38` 快照指出的全部真实工程缺口，已在后续提交中闭环落地：
+采用**形态 B**。OMP 保留日常对话、模型和工具循环。Enhance 作为扩展负责跨会话的任务语义、权限与交付，受管专员统一通过公开 SDK 的 `createAgentSession` 执行。当前不拆常驻守护进程、不迁移到上游 Pi、不引入 `runSubprocess` / `task` 双轨执行器、不恢复第三方扩展动态 `import()` 兼容层。
+
+这项选择保留原生会话体验，同时给任务修订、跨窗恢复和验收证据提供明确归属。[当时的接口探针](evidence/omp-boundary-2026-12-04/probe.py)只覆盖其测试条件。若宿主补齐能力，或同一任务的对照证明当前边界无法满足已确认需求，应重新比较价值、稳定性、维护成本和回退办法。
+
+**适用范围。** 上述决定只确定产品形态。其余候选、试验和实施顺序保留为历史讨论，不能据此推断已获批准。当前职责见[运行架构](architecture.md)，已知限制与复验方法见[开发与验证](development.md)。
+
+### 后续实现记录
+
+以下条目记录各阶段引入的机制。它们的覆盖范围随版本变化，费用去重、恢复、会话归属和实际交付等组合场景仍需独立验证。
+
 > 1. **单图引擎与工具面收敛**（`5c9dce0`、`6fe2fef`、`e625321`）：删除 `executeRoleFlow` 线性双轨与死状态枚举，彻底移除 54 参数 `enhance_flow` 巨型工具并拆分为 4 个独立工具（`enhance_flow_start`、`enhance_flow_status`、`enhance_flow_steer`、`enhance_flow_control`），提炼 `src/omp/host-adapter.ts` 收拢私有 SDK 访问并下沉 `roles/packs/ml-algo/verify-deliverables.ts`。
 > 2. **热会话增量计费与失败阶段记账**（Phase 6）：`extractSessionUsage(session, turnStartMessageIndex)` 按当轮增量切片避免复用子会话重复计费，并将未提交 Handoff 的失败/督导中止/越界阶段开销统一累加至 `FlowMachineState.totalUsage` 与成本熔断。
 > 3. **作用域租约跨窗可见性与超时接管告警**（Phase 6）：跨窗 `pause`/`cancel` 支持探测活跃 `read` / `write_worktree` 作用域租约；当原持有 PID 仍存活但心跳 TTL 超时被接管时，记录 `store:lease_ttl_takeover` 诊断并在中断说明中显式提示核查外部副作用。
 > 4. **只读沙箱降级显式化与 Transcript 治理**（Phase 6）：`/coord status` 与阶段 Transcript 元数据显式标示 `kernel_sandbox_exec` / `post_turn_snapshot` 隔离级别，自动守护 `.omp-enhance/.gitignore`、脱敏凭证字段并按最多 50 组历史 Flow 目录轮转清理。
 > 5. **统一单兵/军队模型无关内核与防递归继承装配**（Phase 8）：落地单兵边界 Harness 与风险自适应干净上下文盲审（`src/flow/blind-critique.ts`，支持 `soloBlindCritiqueMode` 与外层军队去重）；提供 `enhance_spawn_subagents` 局部 Swarm 同型分身（扇出 `<=3`、深度 `<=1`、`all/any/judge` 汇聚与 `/flow` 二级子兵树）；收口严格向上汇报链（`escalationTarget: "coordinator" | "user"` 与 `/coord` 下抑制旁路 `omp-enhance-room` 卡片）；统一 `src/omp/agent-inheritance.ts` 同源继承装配并在 `src/entry.ts` 增加子会话防递归扩展守卫。
+
+---
+
+## 历史讨论原文（2026-12-04）
+
+以下保留当时给 Gemini 和 Opus 的评审问题。文中的“当前”“暂定”和末尾的决策状态均以原稿时点为准。源码路径和行号按文中标明的旧提交查阅，例如 `git show c15ed38:src/omp/session.ts`。后续决定以本文顶部为准。
 
 ## 先读这一页
 
