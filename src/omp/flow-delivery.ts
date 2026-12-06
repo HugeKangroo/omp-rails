@@ -4,7 +4,7 @@ import path from "node:path";
 import { snapshotSinglePathSync, verifyArtifactDigest, normalizeRelPath } from "../core/fs.ts";
 import { checkpointSettlementKey, currentSettlement, historicalSettlementReport, normalizeRecipientSessionId } from "../core/store-outbox.ts";
 import { projectDeadCheckpointAsInterrupted, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
-import { reserveSyncResult, sessionReceiptEntries } from "./settlement-receipts.ts";
+import { reserveSyncResult, sessionReceiptEntries, settlementEventId } from "./settlement-receipts.ts";
 import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { getDecisionTrailPath } from "../flow/decision-trail.ts";
@@ -383,13 +383,15 @@ function branchReceipts(ctx: any, wholeSession = false): Map<string, BranchRecei
   return out;
 }
 
-function receiptCursor(receipt: BranchReceipt | undefined, flowId: string): WaitingCursor | null {
-  const c = receipt?.cursors?.[flowId];
+function receiptCursor(receipt: BranchReceipt | undefined, id: string, flowId: string): WaitingCursor | null {
+  const c = receipt?.cursors?.[id] ?? receipt?.cursors?.[flowId];
   return c && Number.isSafeInteger(c.count) && c.count >= 0 && typeof c.lastUserTurnKey === "string" ? c : null;
 }
 
-export function branchWaitingCursor(ctx: any, flowId: string, key: string): WaitingCursor | null {
-  return branchReceipts(ctx).get(`${flowId}::${key}`)?.before() ?? null;
+export function branchWaitingCursor(ctx: any, id: string, flowId: string, key: string): WaitingCursor | null {
+  const onBranch = branchReceipts(ctx);
+  // Old events can locate a turn on this branch, but never prove durable delivery.
+  return (onBranch.get(id) ?? onBranch.get(`${flowId}::${key}`))?.before() ?? null;
 }
 
 export function registeredFlowEvents(ctx: any) {
@@ -409,7 +411,7 @@ export function writeClaim(claimerId: string, op: ClaimWrite): void {
 export function deliverClaimedOutboxRecords(input: {
   claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }>; fgWs: ManagedWorkspace; ctx: any; curSid: string; claimerId: string;
   emit: (content: string, originWs: ManagedWorkspace, ctx: any, eventIds?: string[], waitingCursors?: WaitingCursors, reports?: string[], wakeCoordinator?: boolean) => boolean;
-  onDelivered: (rec: OutboxRecord, cursor: WaitingCursor | null) => void;
+  onDelivered: (ws: ManagedWorkspace, rec: OutboxRecord, cursor: WaitingCursor | null) => void;
   awaitReceipt: (id: string, op: Extract<ClaimWrite, { kind: "confirm" }>) => void;
   write?: (op: ClaimWrite) => void;
 }): number {
@@ -418,7 +420,7 @@ export function deliverClaimedOutboxRecords(input: {
   let current: WaitingCursor | null | undefined;
   const waitingCursors: WaitingCursors = Object.create(null);
   const items = input.claimedGroups.flatMap(({ ws, records }) => records.map(rec => {
-    const id = `${rec.flowId}::${rec.settlementKey}`, receipt = receipts.get(id);
+    const id = settlementEventId(ws, input.curSid, rec.flowId, rec.settlementKey), receipt = receipts.get(id);
     // Pre-migration rows lack a frozen event status. Consult the live checkpoint before replaying their actions.
     const check = rec.eventStatus === "waiting_input" || !rec.eventStatus || rec.flowStatus === "cancelled";
     const cp = check && !ws.store.isClosed() ? ws.store.getFlowCheckpoint(rec.flowId) : null;
@@ -431,15 +433,21 @@ export function deliverClaimedOutboxRecords(input: {
     const stored = origin && cp?.waitingUserMsgCount != null
       ? { count: cp.waitingUserMsgCount, lastUserTurnKey: cp.waitingLastUserTurnKey ?? "" } : null;
     const cursor = !waiting ? null : receipt
-      ? receiptCursor(receipt, rec.flowId) ?? stored ?? branchWaitingCursor(input.ctx, rec.flowId, rec.settlementKey)
+      ? receiptCursor(receipt, id, rec.flowId) ?? stored ?? branchWaitingCursor(input.ctx, id, rec.flowId, rec.settlementKey)
       : stored ?? (current ??= captureUserTranscriptCursor(input.ctx));
-    if (!receipt && cursor) waitingCursors[rec.flowId] = { count: cursor.count, lastUserTurnKey: cursor.lastUserTurnKey };
     const waitingGuard = origin && cursor && (!stored || cursor.count < stored.count)
       ? { waitingUserMsgCount: cursor.count, waitingLastUserTurnKey: cursor.lastUserTurnKey } : undefined;
     return { ws, rec, id, receipt, retired, historical, cursor, waitingGuard };
   }));
   const toEmit = items.filter(it => !it.receipt && !it.retired);
   if (toEmit.length) {
+    // Older hosts index single-Flow cursors by flowId. A batch from two copies
+    // needs a cursor per occurrence, even when both copies wait on the same ID.
+    const flowCounts = new Map<string, number>();
+    for (const { rec } of toEmit) flowCounts.set(rec.flowId, (flowCounts.get(rec.flowId) ?? 0) + 1);
+    for (const { rec, id, cursor } of toEmit) {
+      if (cursor) waitingCursors[flowCounts.get(rec.flowId) === 1 ? rec.flowId : id] = { count: cursor.count, lastUserTurnKey: cursor.lastUserTurnKey };
+    }
     const reports = toEmit.map(it => it.historical ? historicalSettlementReport(it.rec.flowId, it.rec)
       : annotateOutboxReportWithLiveDrift(it.ws, it.rec));
     const report = reports.join("\n\n---\n\n");
@@ -453,7 +461,7 @@ export function deliverClaimedOutboxRecords(input: {
     const op = { kind: "confirm" as const, ws, records: [rec], waitingGuard };
     if (retired) write(op);
     else input.awaitReceipt(id, op);
-    input.onDelivered(rec, cursor);
+    input.onDelivered(ws, rec, cursor);
   }
   return items.filter(it => !it.retired).length;
 }

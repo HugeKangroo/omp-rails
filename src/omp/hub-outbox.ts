@@ -1,4 +1,4 @@
-import { persistedFlowEvents, readSyncReceipts } from "./settlement-receipts.ts";
+import { persistedFlowEvents, readSyncReceipts, settlementEventId } from "./settlement-receipts.ts";
 import { randomUUID } from "node:crypto";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { canRoleDispatch } from "../core/policy.ts";
@@ -27,6 +27,7 @@ interface Scan {
 const session = (ws: ManagedWorkspace, ctx: any) => normalizeRecipientSessionId(ws.getSessionId(ctx));
 const scanKey = (s: Scan) => JSON.stringify([s.ws.cwd, s.sid]);
 const wakeKey = (w: PendingWakeup) => JSON.stringify([w.targetWs.cwd, w.recipientSessionId, w.flowId, w.settlementKey]);
+const waitingKey = (ws: ManagedWorkspace, sid: string, flowId: string) => JSON.stringify([ws.cwd, sid, flowId]);
 const accepts = (sid: string, recipient: string) => sid === recipient || recipient === "__default__";
 
 export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
@@ -140,7 +141,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     const cursor = !missingGuard ? null : seed?.waitingUserMsgCount != null
       ? { count: seed.waitingUserMsgCount, lastUserTurnKey: seed.waitingLastUserTurnKey ?? "" }
       : liveSid === sid ? captureUserTranscriptCursor(ctx) : null;
-    if (cursor) waitingCursors.set(`${sid}::${flowId}`, { key, cursor: { count: cursor.count, lastUserTurnKey: cursor.lastUserTurnKey } });
+    if (cursor) waitingCursors.set(waitingKey(ws, sid, flowId), { key, cursor: { count: cursor.count, lastUserTurnKey: cursor.lastUserTurnKey } });
     if (!ws.store.isClosed() && (settlement.alreadyPersistedOutboxKey !== key || cursor)) {
       const waitingGuard = status === "waiting_input" ? {
         waitingQuestionKey: seed?.waitingQuestionKey, preserveExistingWaitingGuard: seed?.preserveExistingWaitingGuard,
@@ -163,7 +164,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       if (!open.some(r => r.flowId === item.flowId && r.settlementKey === item.settlementKey
         && r.originSessionId === item.recipientSessionId)) {
         pendingWakeups.delete(k);
-        notifiedWhileUndelivered.delete(JSON.stringify([sid, `${item.flowId}::${item.settlementKey}`]));
+        notifiedWhileUndelivered.delete(JSON.stringify([sid, settlementEventId(ws, sid, item.flowId, item.settlementKey)]));
       }
     }
   }
@@ -238,7 +239,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         };
         pendingWakeups.set(wakeKey(item), item);
       }
-      records = records.filter(r => !submitted.has(JSON.stringify([ws.cwd, sid, `${r.flowId}::${r.settlementKey}`])));
+      records = records.filter(r => !submitted.has(settlementEventId(ws, sid, r.flowId, r.settlementKey)));
       if (records.length) groups.push({ ws, records });
     }
     let handled = 0;
@@ -247,9 +248,9 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     } else if (groups.length) {
       handled = deliverClaimedOutboxRecords({
         claimedGroups: groups, fgWs: originWs, ctx, curSid: sid, claimerId, emit: emitEventMessage, write,
-        awaitReceipt(id, op) { submitted.set(JSON.stringify([op.ws.cwd, sid, id]), { sid, id, op }); },
-        onDelivered: (rec, cursor) => {
-          const id = `${sid}::${rec.flowId}`;
+        awaitReceipt(id, op) { submitted.set(id, { sid, id, op }); },
+        onDelivered: (ws, rec, cursor) => {
+          const id = waitingKey(ws, sid, rec.flowId);
           if (cursor) waitingCursors.set(id, { key: rec.settlementKey, cursor });
           else waitingCursors.delete(id);
         },
@@ -285,9 +286,9 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       if (!ws.store.isClosed()) { targets.add(ws); continue; }
       // A closed store cannot attest that the frozen question is still current. Reopen will project it.
       if (pendingOutboxOps.has(ws) || item.status === "waiting_input") continue;
-      const saved = waitingCursors.get(`${sid}::${item.flowId}`);
+      const saved = waitingCursors.get(waitingKey(ws, sid, item.flowId));
       const cursors = saved?.key === item.settlementKey ? { [item.flowId]: saved.cursor } : {};
-      const ids = [`${item.flowId}::${item.settlementKey}`];
+      const ids = [settlementEventId(ws, sid, item.flowId, item.settlementKey)];
       if (emitEventMessage(item.report, originWs, liveCtx, ids, cursors)) pendingWakeups.delete(wakeKey(item));
       else scheduleFallbackFlush();
     }
@@ -353,8 +354,8 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       // active-branch turn can establish order even when its branch is shorter.
       const at = current.lastUserAt;
       if (at !== undefined && issuedAt !== undefined && (at < issuedAt || at > Date.now())) return true;
-      const receipt = () => cp?.settledEventKey ? branchWaitingCursor(ctx, flowId, cp.settledEventKey) : null;
-      const saved = origin && waitingCursors.get(`${sid}::${flowId}`);
+      const receipt = () => cp?.settledEventKey && ws ? branchWaitingCursor(ctx, settlementEventId(ws, sid, flowId, cp.settledEventKey), flowId, cp.settledEventKey) : null;
+      const saved = origin && ws && waitingCursors.get(waitingKey(ws, sid, flowId));
       const emitted = saved && (!cp?.settledEventKey || saved.key === cp.settledEventKey) ? saved.cursor : null;
       const stored = origin && cp?.waitingUserMsgCount != null
         ? { count: cp.waitingUserMsgCount, lastUserTurnKey: cp.waitingLastUserTurnKey } : null;

@@ -1,4 +1,4 @@
-import { createReadStream } from "node:fs";
+import { createReadStream, realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { captureProcessStartToken, isSqliteBusyError } from "../core/store-schema.ts";
@@ -7,6 +7,30 @@ import { normalizeRecipientSessionId, type SyncSettlementReceipt } from "../core
 
 const ownerStart = captureProcessStartToken(process.pid);
 const flowTools = new Set(["enhance_flow_start", "enhance_flow_control", "enhance_flow_steer"]);
+
+const eventPrefix = "settlement:v2:";
+const workspaceRoots = new WeakMap<{ cwd: string }, string>();
+
+// Session-wide receipts outlive the active branch. Their namespace must include the
+// originating workspace, even when a copied database contains the same Flow and version.
+export function settlementEventId(ws: { cwd: string }, sid: string, flowId: string, settlementKey: string): string {
+  let cwd = workspaceRoots.get(ws);
+  if (!cwd) {
+    try { cwd = realpathSync.native(ws.cwd); } catch { cwd = ws.cwd; }
+    workspaceRoots.set(ws, cwd);
+  }
+  return eventPrefix + JSON.stringify([cwd, normalizeRecipientSessionId(sid), flowId, settlementKey]);
+}
+
+export function parseSettlementEventId(id: unknown) {
+  if (typeof id !== "string" || !id.startsWith(eventPrefix)) return;
+  try {
+    const parts: unknown = JSON.parse(id.slice(eventPrefix.length));
+    if (!Array.isArray(parts) || parts.length !== 4 || !parts.every(p => typeof p === "string" && p.length)) return;
+    const [cwd, recipientSessionId, flowId, settlementKey] = parts as [string, string, string, string];
+    return { cwd, recipientSessionId, flowId, settlementKey };
+  } catch { return; }
+}
 
 export function reserveSyncResult(store: EnhanceStore, cwd: string, flowId: string, settlementKey: string, sid: string) {
   const recipientSessionId = normalizeRecipientSessionId(sid);
