@@ -7,6 +7,7 @@ import { EnhanceStore } from "../../src/core/store.ts";
 import { appendObservationNotice, inspectToolResultCompleteness, type ToolResultObservationInput } from "../../src/core/tool-observation.ts";
 import type { ObservedToolCall, SupervisorPulse } from "../../src/core/types.ts";
 import { executeRoleStep } from "../../src/flow/orchestrator.ts";
+import { renderSupervisorPrompt } from "../../src/jobs/supervisor.ts";
 import { createOmpRoleSessionRunner } from "../../src/omp/session.ts";
 import { discoverRoles } from "../../src/roles/loader.ts";
 
@@ -70,6 +71,30 @@ describe("live specialist tool observations", () => {
     expect(appendObservationNotice({ toolName: "read", details: { truncated: true }, content: "no content blocks" })).toBeUndefined();
   });
 
+  test("skips notices and ledger signals for unexecuted and failed tools", () => {
+    const cases = [
+      { toolName: "web_fetch", details: { __synthetic: true, executed: false } },
+      { toolName: "web_fetch", details: { __synthetic: true } },
+      { toolName: "web_fetch", details: { executed: false } },
+      { toolName: "bash", details: { exitCode: 1, truncated: true } },
+      { toolName: "bash", details: { code: 1, truncated: true } },
+    ];
+    for (const { toolName, details } of cases) {
+      const content = [block("short result")];
+      const event = { toolName, content, details, isError: false };
+      expect(codes(event)).toEqual([]);
+      expect(appendObservationNotice(event)).toBeUndefined();
+      const call = new TurnTracker().recordToolExecutionEnd(tmpdir(), { toolName, isError: false, result: { content, details } });
+      expect(call.executionOutcome).toBe(toolName === "bash" ? "error" : "not_executed");
+      expect(call.observationSignals).toBeUndefined();
+    }
+    const failed = new TurnTracker().recordToolExecutionEnd(tmpdir(), {
+      toolName: "bash", exitCode: 1, result: { content: [block("output truncated")] },
+    });
+    expect(failed.executionOutcome).toBe("error");
+    expect(failed.observationSignals).toBeUndefined();
+  });
+
   test("preserves original blocks and records identical codes for raw events and annotated history", () => {
     const image = { type: "image", mimeType: "image/png", data: "sample" };
     const text = block('{"has_more": true}');
@@ -128,6 +153,8 @@ describe("live specialist tool observations", () => {
       } },
     };
     try {
+      const prompt = renderSupervisorPrompt(roles.get("supervisor")!, "role_session");
+      expect(prompt).toMatch(/pulse\.observationSignals[^\n]*alone never justify an abort/i);
       await executeRoleStep({
         cwd, store, role: roles.get("dev")!, mandate: store.upsertMandate({ goal: "Inspect results" }), upstreamHandoff: null, toTarget: "user",
         runner: createOmpRoleSessionRunner(pi, { cwd, modelRegistry: {} }),

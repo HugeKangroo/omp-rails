@@ -52,8 +52,8 @@ export async function listRegisteredFlowStages(projectCwd: string, flowId: strin
         } else if (row.kind === "stage_outcome") verdict = str(redactStructuredValue(row.verdict)) ?? null;
       }
       return { stageId: file.stageId, roleId, nodeId, verdict, lineCount };
-    });
-    stages.push(stage);
+    }).catch(() => undefined); // A corrupt or changed stage does not invalidate its siblings.
+    if (stage) stages.push(stage);
   }
   return stages;
 }

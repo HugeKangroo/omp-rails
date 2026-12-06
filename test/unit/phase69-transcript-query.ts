@@ -122,6 +122,17 @@ test("stage archive queries reject unregistered, replaced and redirected files a
   await expect(queryStageTranscript(uninitialized, { flowId, stageId: "legit" })).rejects.toThrow();
 });
 
+test("a malformed registered stage is omitted from the list and rejected on direct query", async () => {
+  const cwd = project(), flowId = "flow";
+  writeStageTranscript(cwd, flowId, "broken", '{"kind":"stage_meta"}\n{"kind":\n');
+  archive(cwd, flowId, "healthy");
+
+  expect(await listRegisteredFlowStages(cwd, flowId)).toEqual([
+    { stageId: "healthy", roleId: "worker", nodeId: "n", verdict: "ready", lineCount: 5 },
+  ]);
+  await expect(queryStageTranscript(cwd, { flowId, stageId: "broken" })).rejects.toThrow("Invalid stage transcript record");
+});
+
 test("stage transcript pages count remaining matches, enforce limit and cap escaped content before returning", async () => {
   const cwd = project(), flowId = "flow", stageId = "s";
   const rows = Array.from({ length: 85 }, () => ({ role: "user", text: "find" }));

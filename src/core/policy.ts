@@ -1,6 +1,6 @@
 import { isCommandObservation, jobResult } from "./command-observation.ts";
 import { commandJson, numericMetrics } from "./json-metrics.ts";
-import { cleanToolResultText, observeToolExecutionResult } from "./tool-observation.ts";
+import { cleanToolResultText, isUnexecutedToolResult, observeToolExecutionResult } from "./tool-observation.ts";
 import { ToolActivity } from "./tool-activity.ts";
 import { WorkspaceSnapshotCursor } from "./snapshot-cursor.ts";
 import { existsSync, readdirSync, statSync } from "node:fs";
@@ -359,7 +359,7 @@ function extractToolOutcomeMeta(
   const rawText = cleanToolResultText(observation.text ?? "");
   const outputSnippet = rawText ? (rawText.length > 240 ? `${rawText.slice(0, 239)}…` : rawText) : undefined;
   const { details } = observation;
-  const isSyntheticNotExecuted = Boolean(details?.__synthetic === true || details?.executed === false);
+  const isSyntheticNotExecuted = isUnexecutedToolResult(details);
   const action = typeof rec.action === "string" ? rec.action.trim().toLowerCase() : "";
   const isBackgroundLaunch = !isSyntheticNotExecuted && ((toolName === "enhance_job" && (action === "start" || (!action && Boolean(rawCmd)))) ||
     (toolName === "bash" && (rec.background === true || rec.run_in_background === true || rec.async === true || details?.background === true || BG_LAUNCH_OUTPUT_RE.test(rawText))));
@@ -386,7 +386,7 @@ function extractToolOutcomeMeta(
   const subMeta = okOutcome ? extractSubagentReceiptMeta(toolName, args, rawText, details) : {};
   return {
     executionOutcome,
-    ...(observation.signals.length ? { observationSignals: observation.signals.map(signal => signal.code) } : {}),
+    ...(okOutcome && observation.signals.length ? { observationSignals: observation.signals.map(signal => signal.code) } : {}),
     ...(toolName === "read" ? extractTruncationMeta(rawText, details, rec) : {}),
     ...(terminalJob && job.jobId && typeof exitCode === "number" && job.exitCode === exitCode ? { jobId: job.jobId } : {}),
     ...(terminalJob && job.jobId && job.testedTreeFingerprint ? { testedTreeFingerprint: job.testedTreeFingerprint } : {}),

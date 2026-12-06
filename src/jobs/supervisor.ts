@@ -111,6 +111,7 @@ export function renderSupervisorPrompt(role: RoleSpec, targetKind: "job" | "role
         'When action is "steer", provide a concise steerMessage and avoid repeating identical steers while activeTool is running.',
         'When pulse.readOnly is true or pulse.allowedTools does not include "bash", NEVER steer the role to execute shell/CLI/test commands (bash, npm test, node, pytest, etc.) — static read/grep/find/lsp inspection is its intended verification mode.',
         "Compare lastCompletedError.endedMs with activeTool.startedMs. A prior failure is historical once another tool starts. Check lastActivitySecAgo before intervening.",
+        "pulse.observationSignals flag truncated output, partial pages, or thin content and alone never justify an abort.",
         "When pulse.activeAsyncJobs > 0, native background jobs are actively running; waiting on them is active progress, not an idle stall.",
         "When pulse.activeConsultation is non-null, this role is waiting on a delegated specialist consultation (e.g. vision). If childCalls are growing or childIdleSec is low, treat it as active progress (continue); only intervene if childIdleSec grows persistently with zero child progress.",
       ].join("\n");

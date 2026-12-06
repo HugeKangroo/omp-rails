@@ -58,11 +58,18 @@ function hasNextPage(text: string): boolean {
   return pending(root, 0);
 }
 
+export function isUnexecutedToolResult(details?: Record<string, unknown>): boolean {
+  return details?.__synthetic === true || details?.executed === false;
+}
+
 export function inspectToolResultCompleteness(event: ToolResultObservationInput): ObservationSignal[] {
-  if (event.isError || event.toolName.startsWith("enhance_")) return [];
+  const details = record(event.details);
+  if (event.isError || event.toolName.startsWith("enhance_") || isUnexecutedToolResult(details)
+      || (typeof details?.exitCode === "number" && details.exitCode !== 0)
+      || (typeof details?.code === "number" && details.code !== 0)) return [];
   const text = cleanToolResultText(rawContentText(event.content) ?? "");
   const args = record(event.input) ?? {};
-  const meta = extractTruncationMeta(text, record(event.details), args);
+  const meta = extractTruncationMeta(text, details, args);
   const signals: ObservationSignal[] = [];
   if (meta.truncated || (meta.shownLineEnd !== undefined && meta.totalLines !== undefined && meta.shownLineEnd < meta.totalLines)) {
     signals.push({ code: "truncated_output", detail: "Request the missing range of truncated output." });
