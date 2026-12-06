@@ -136,7 +136,7 @@ export function transitionFlow(
       return finish();
     }
     case "RECOVERY_INPUTS_LOST":
-      if (!isFlowResumable(next.status) || !event.nodeIds.length) return unchanged();
+      if ((!isFlowResumable(next.status) && next.status !== "running") || !event.nodeIds.length) return unchanged();
       requireRecovery(next, event.nodeIds, commands, nowIso);
       return finish();
     case "FLOW_RESUME": {

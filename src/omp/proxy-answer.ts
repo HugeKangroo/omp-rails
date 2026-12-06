@@ -1,3 +1,5 @@
+import { retrySettlementWrite } from "../core/store-outbox.ts";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { statSync } from "node:fs";
 import { resolveSafeTargetRealpath } from "../core/fs.ts";
 import { PROXY_BASES, type ProxyAnswerEvidence } from "../core/graph-types.ts";
@@ -81,10 +83,35 @@ export function formatProxyAnswer(reply: string, { proxyBasis, evidenceRef, mand
   return `[Coordinator Proxy Answer · basis=${proxyBasis} · ref=${oneLine(evidenceRef)}${source}]\n${reply}`;
 }
 
-export function notifyProxyAnswer(ctx: any, flowId: string, nodes: readonly string[], reply: string, evidence: ProxyAnswerEvidence): void {
-  if (!ctx?.hasUI) return;
+export function formatProxyNotice(flowId: string, nodes: readonly string[], reply: string, evidence: ProxyAnswerEvidence): string {
   const brief = (s: string) => oneLine(s).slice(0, 100);
   const source = evidence.quoteField ? ` · rev${evidence.mandateRev}/${evidence.quoteField}` : "";
-  try { ctx.ui?.notify?.(`[omp-enhance] 已代答 ${flowId}/${nodes.join(", ")}：${brief(reply)}（依据：${brief(evidence.evidenceRef)}${source}）`, "info"); }
-  catch { /* UI teardown must not turn an accepted resume into a failed tool call. */ }
+  return `[omp-enhance] 已代答 ${flowId}/${nodes.join(", ")}：${brief(reply)}（依据：${brief(evidence.evidenceRef)}${source}）`;
+}
+
+export function replayProxyNotices(pi: any, ctx: any, store: EnhanceStore, currentSession: () => string): void {
+  if (!ctx?.hasUI) return;
+  const recipient = currentSession();
+  const show = (eventId: string, text: string) => {
+    if (recipient !== currentSession()) return false;
+    const seen = () => {
+      try {
+        return (ctx.sessionManager?.getBranch?.() ?? []).some((entry: any) => {
+          const msg = entry.message ?? entry;
+          return msg.customType === "omp-enhance-proxy-receipt" && msg.details?.eventId === eventId;
+        });
+      } catch { return false; }
+    };
+    if (seen()) return true;
+    try {
+      pi?.sendMessage?.({ customType: "omp-enhance-proxy-receipt", content: text, display: true, excludeFromContext: true, details: { eventId } },
+        { triggerTurn: false, deliverAs: "followUp" });
+    } catch { /* Interactive notification can still present the receipt. */ }
+    if (typeof ctx.ui?.notify !== "function") return seen();
+    ctx.ui.notify(text, "info");
+    return true;
+  };
+  void retrySettlementWrite(() => store.deliverProxyNotices(recipient, show)).catch(error => {
+    recordDiagnostic("proxy:notice", "Could not deliver a proxy answer receipt", { error });
+  });
 }

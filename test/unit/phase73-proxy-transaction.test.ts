@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { FlowMachineState } from "../../src/core/graph-types.ts";
@@ -18,9 +19,16 @@ async function run(cwd: string, mode: string, sid = "main", expected = 0) {
   return out.trim() ? JSON.parse(out) : null;
 }
 
-async function seed() {
+async function seed(gitSandbox = false) {
   const cwd = mkdtempSync(path.join(tmpdir(), "p73-proxy-"));
   projects.push(cwd);
+  if (gitSandbox) {
+    execFileSync("git", ["init", "-q"], { cwd });
+    writeFileSync(path.join(cwd, ".gitignore"), ".omp-enhance/\n.plugin-home/\n");
+    writeFileSync(path.join(cwd, "policy.txt"), answer);
+    execFileSync("git", ["add", ".gitignore", "policy.txt"], { cwd });
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base"], { cwd });
+  }
   await run(cwd, "seed");
   return cwd;
 }
@@ -122,4 +130,58 @@ test("normal steer and pause after proxy acceptance keep the original receipt an
   expect(state.board).toHaveLength(1);
   expect(state.steers.filter(s => s.consumedByStage === "coordinator-resume")).toHaveLength(1);
   expect(state.steers.some(s => s.text === "Check exported names")).toBe(true);
+});
+
+for (const keepSandbox of [false, true]) {
+  test("recovery checks the upstream writer checkout before accepting a coordinator answer · keep " + keepSandbox, async () => {
+    const cwd = await seed(true);
+    if (!keepSandbox) execFileSync("git", ["worktree", "remove", "--force", path.join(cwd, ".omp-enhance/worktrees", flowId, "_flow")], { cwd });
+    const result = await run(cwd, "answer"), state = inspect(cwd);
+    if (!keepSandbox) {
+      expect(result.status).toBe("blocked");
+      expect(result.reason).toContain("恢复依赖缺失");
+      for (const list of [state.steers, state.board, state.turns, state.receipts]) expect(list).toBeEmpty();
+      expect(state.node.proxyAnswerCount ?? 0).toBe(0);
+      expect(existsSync(path.join(cwd, "observations"))).toBe(false);
+    } else {
+      expect(result.status).toBe("waiting_input");
+      for (const list of [state.steers, state.board, state.turns, state.receipts]) expect(list).toHaveLength(1);
+      expect(readFileSync(path.join(cwd, "observations"), "utf8").trim()).toBe("true");
+    }
+  });
+}
+
+test("a committed answer is displayed on the accepting session after a crash before notification", async () => {
+  const cwd = await seed();
+  await run(cwd, "exit-before-notice", "main", 75);
+  expect(inspect(cwd).receipts).toBeEmpty();
+  await run(cwd, "reopen", "elsewhere");
+  expect(inspect(cwd).receipts).toBeEmpty();
+  await run(cwd, "reopen");
+  await run(cwd, "reopen");
+  expect(inspect(cwd).receipts).toEqual([expect.stringContaining("policy.txt")]);
+  expect(inspect(cwd).steers).toHaveLength(1);
+  expect(inspect(cwd).turns).toBeEmpty();
+});
+
+test("a visible native receipt survives exit before local acknowledgement without a duplicate on reopening", async () => {
+  const cwd = await seed();
+  await run(cwd, "exit-during-visible-receipt", "main", 76);
+  await run(cwd, "reopen");
+  await run(cwd, "recover");
+  const entries = readFileSync(path.join(cwd, "branch-main"), "utf8").trim().split("\n");
+  expect(entries).toHaveLength(1);
+  expect(JSON.parse(entries[0]!).message).toMatchObject({ display: true, details: { eventId: expect.any(String) }, content: expect.stringContaining("已代答") });
+  expect(inspect(cwd).turns).toHaveLength(1);
+});
+
+test("a vanished upstream checkout after atomic acceptance blocks the recovered dispatch", async () => {
+  const cwd = await seed(true);
+  await run(cwd, "exit-before-notice", "main", 75);
+  execFileSync("git", ["worktree", "remove", "--force", path.join(cwd, ".omp-enhance/worktrees", flowId, "_flow")], { cwd });
+  expect((await run(cwd, "recover")).status).toBe("blocked");
+  const state = inspect(cwd);
+  expect(state.turns).toBeEmpty();
+  expect(existsSync(path.join(cwd, "observations"))).toBe(false);
+  for (const list of [state.board, state.receipts, state.steers]) expect(list).toHaveLength(1);
 });

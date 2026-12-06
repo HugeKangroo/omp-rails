@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
-  BOARD_SCHEMA_INDEX, BOARD_SCHEMA_TABLE, findFlowCheckpointByMandateQuery, findFlowLeaseRow,
+  openProxyNoticeInbox, BOARD_SCHEMA_INDEX, BOARD_SCHEMA_TABLE, findFlowCheckpointByMandateQuery, findFlowLeaseRow,
   GRAPH_COLUMN_MIGRATIONS, listActiveLeasesQuery, listBoardEventsQuery, listOpenActionableCheckpointsQuery,
   releaseScopedLeaseQuery, runAcquireScopedLeaseTx, runAppendBoardEventTx,
   runCompleteMandateTx, runReclaimDeadCheckpointTx, runReleaseFlowOwnershipTx,
@@ -381,6 +381,8 @@ export class EnhanceStore {
     return row && isLeaseHolderAlive(row) ? toLease(row) : null;
   }
   listActiveFlowLeases(): Array<ProjectFlowLease & { leaseKey: string }> { const db = this.readConn(); return db ? listActiveLeasesQuery(db) : []; }
+  readonly deliverProxyNotices = openProxyNoticeInbox(() => this.readConn(0), f => this.runImmediateWrite(true, undefined, f));
+
   appendFlowBoardEvent(flowId: string, entry: Omit<FlowBoardEntry, "seq" | "eventId" | "flowId" | "createdAt"> & { eventId?: string; createdAt?: string }): FlowBoardEntry {
     const db = this.writeConn(false);
     if (!db || !hasTable(db, "flow_runs")) throw new Error(`Unknown flowId "${flowId}".`);

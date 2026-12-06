@@ -13,7 +13,7 @@ import { classifyBusyUserInput } from "./flow-input-sync.ts";
 import { checkFlowCapacity } from "./flow-runtime-policy.ts";
 import { areWaitingNodesSingleGroup, collectResumableFlowCandidates, decorateFlowDeliveryPayload, persistHeldHumanDecision } from "./hub-helpers.ts";
 import type { WorkspaceHub } from "./hub.ts";
-import { formatProxyAnswer, notifyProxyAnswer, proxyHumanOnlyReason, verifyProxyEvidence } from "./proxy-answer.ts";
+import { formatProxyAnswer, formatProxyNotice, proxyHumanOnlyReason, verifyProxyEvidence } from "./proxy-answer.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
 const asString = (v: unknown) => typeof v === "string" && v.trim() ? v.trim() : undefined;
@@ -104,7 +104,10 @@ export async function resumeFlow(input: {
     if (cp.stateVersion === undefined) throw new Error("缺少可绑定的检查点版本，无法代答。");
     confirmed = {
       expectedVersion: cp.stateVersion,
-      proxy: { questionKey: reqQuestionKey, mandateId: cp.mandateId, evidence: result.evidence, roles: targetWs.roles },
+      proxy: {
+        questionKey: reqQuestionKey, mandateId: cp.mandateId, evidence: result.evidence, roles: targetWs.roles,
+        notice: { recipient: sid, text: formatProxyNotice(targetFlowId, targetWaitIds, msg, result.evidence) },
+      },
     };
   }
   if (!confirmed && waitingNow && cp?.stateVersion !== undefined) confirmed = { expectedVersion: cp.stateVersion };
@@ -225,7 +228,6 @@ export async function resumeFlow(input: {
   const pendingId = pendingReplies.length ? hub.inputSync.getBoundInputId(sid) : undefined;
   const resume = () => targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, targetFlowId, {
     ...(confirmed ? { confirmed } : {}),
-    ...(proxyAnswer ? { onResumed: () => notifyProxyAnswer(ctx, targetFlowId, targetWaitIds, msg!, proxyAnswer) } : {}),
     ...(pendingId ? { pendingReply: { sessionId: sid, inputId: pendingId } } : {}),
     ...(reqNodeId ? { targetNodeId: reqNodeId } : {}), ...(effectiveReplyText ? { replyText: effectiveReplyText } : {}),
     ...(!isPartialBatch && waitingNow && consumedKey ? { waitingConsumedTurnKey: consumedKey } : {}),

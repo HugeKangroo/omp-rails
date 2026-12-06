@@ -1,13 +1,28 @@
 import type { FlowCommand, FlowMachineState } from "../core/graph-types.ts";
 import { captureWorkspaceBaseline } from "./delivery-verify.ts";
 import type { ExecuteFlowGraphInput, WorktreeManagerLike } from "./executor.ts";
-import { computeAncestorMap } from "./graph.ts";
+import { isRoleReadOnly } from "../core/policy.ts";
+import type { RoleSpec } from "../core/types.ts";
+import { computeAncestorMap, validateFlowGraph } from "./graph.ts";
 
-export function defaultWorkspaceMode(input: ExecuteFlowGraphInput, state: FlowMachineState) {
+type WorkspaceInput = Pick<ExecuteFlowGraphInput, "cwd" | "worktreeManager" | "validation">;
+
+function defaultWorkspaceMode(input: WorkspaceInput, state: FlowMachineState) {
   const manager = input.worktreeManager;
   if (!manager || state.spec.policies.workspaceStrategy !== "auto_worktree" || !input.validation.hasWritableNodes
       || !(manager.hasGitHead?.(input.cwd) ?? manager.isGitRepo(input.cwd))) return null;
   return !input.validation.usesWorktree && !state.spec.nodes.some(n => n.kind === "merge") && manager.prepareFlowSandbox ? "flow" : "shared";
+}
+
+export function inspectRecoveryWorkspace(
+  state: FlowMachineState, roles: ReadonlyMap<string, RoleSpec>, manager?: WorktreeManagerLike, validation?: WorkspaceInput["validation"],
+): string[] {
+  if (!manager?.missingRecoveryInputs) return [];
+  const effective = new Map([...roles, ...Object.entries(state.roleSnapshots ?? {})]);
+  const checked = validation ?? validateFlowGraph({ spec: state.spec, roles: effective, isGitRepo: manager.isGitRepo(state.cwd) });
+  const solo = defaultWorkspaceMode({ validation: checked, cwd: state.cwd, worktreeManager: manager }, state) === "flow";
+  const writers = solo ? state.spec.nodes.filter(n => n.role && !isRoleReadOnly(effective.get(n.role))).map(n => n.id) : [];
+  return manager.missingRecoveryInputs(state, writers);
 }
 
 // An inherited writer can park in a tool and later continue in the *same* cwd.

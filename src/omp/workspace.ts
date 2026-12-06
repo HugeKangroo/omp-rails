@@ -24,6 +24,9 @@ import { createFlowRoomUiAdapter, type FlowMonitorTarget } from "../ui/flow-room
 import { isHostSubagentSession, settleManagedFlowOutcome } from "./flow-delivery.ts";
 import { emitWorkspaceMessage } from "./hub-helpers.ts";
 import { createOmpRoleSessionRunner, createOmpSupervisorInspector } from "./session.ts";
+import { readCheckpointMachine } from "./budget-authority.ts";
+import { replayProxyNotices } from "./proxy-answer.ts";
+import { inspectRecoveryWorkspace } from "../flow/swarm-workspace.ts";
 import { FlowSessionPool } from "./session-pool.ts";
 import { sameProjectPath, type TrustEvaluation } from "./trust.ts";
 
@@ -31,6 +34,7 @@ export interface EmitMessageOptions { excludeFromContext?: boolean; cmdOutText?:
 export interface WorkspaceRuntime {
   cwd: string; globalRolesDir: string; builtinRolesDir?: string; isTrusted: boolean; trustNotice?: string;
   store: EnhanceStore; trackers: SessionTrackerRegistry; room: FlowRoomManager; roles: Map<string, RoleSpec>; settings: EnhanceSettings; settingSources?: EnhanceSettingsWithSources["sources"];
+  replayProxyNotices(ctx: any): void;
   getSessionId(ctx: any): string; getSessionRoleId(ctx: any): string | null; getActiveRole(ctx: any): RoleSpec | null;
   applyActiveRole(roleId: string | null, ctx: any, persistToSession?: boolean): Promise<void>;
   refresh(ctx?: any): Map<string, RoleSpec>; reloadSettings(ctx?: any): EnhanceSettings;
@@ -47,7 +51,6 @@ export interface WorkspaceRuntime {
   resumeManagedFlow(
     ctx: any, background: boolean, signal?: AbortSignal, originWs?: ManagedWorkspace, targetFlowId?: string,
     opts?: {
-      onResumed?: () => void;
       confirmed?: ConfirmedResume; pendingReply?: { sessionId: string; inputId: string }; targetNodeId?: string; replyText?: string;
       waitingConsumedTurnKey?: string | null; consumedReplySteerIds?: string[]; preExistingWaitingIds?: string[];
     },
@@ -270,7 +273,7 @@ export function createManagedWorkspace(
     roles: RoleSpec[]; mandate: Mandate; initialHandoff: HandoffEnvelope | null; maxRepairRounds: number;
     startIndex?: number; initialRepairRound?: number; initialStageSeq?: number; initialLastRejectionSig?: string | null; pendingInputHeld?: boolean; signal?: AbortSignal;
     graphSpec?: FlowGraphSpec; graphValidation?: GraphValidationResult; resumeGraph?: boolean; resumeTargetNodeId?: string; resumeReplyText?: string;
-    preExistingWaitingIds?: string[]; continueAcceptedReply?: boolean;
+    preExistingWaitingIds?: string[]; continueAcceptedReply?: boolean; lostRecoveryInputs?: string[];
   }, register?: RegisterSyncWait): Promise<FlowRunResult | Record<string, unknown>> => {
     const toolSignal = execInput.signal, foreground = new AbortController();
     const abort = () => foreground.abort(toolSignal?.reason);
@@ -351,7 +354,7 @@ export function createManagedWorkspace(
         result = await executeFlowGraph({
           cwd, store, flowId, mandate: execInput.mandate, spec: effSpec, validation: val,
           runnerLeaseToken: room.publicationRunnerToken,
-          continueAcceptedReply: execInput.continueAcceptedReply,
+          continueAcceptedReply: execInput.continueAcceptedReply, lostRecoveryInputs: execInput.lostRecoveryInputs,
           initialState: persistedState, roles: effRoles, enabledPacks: ws.settings.enabledPacks, runner: ws.runnerFor(fCtx),
           ...(execInput.resumeTargetNodeId ? { resumeTargetNodeId: execInput.resumeTargetNodeId } : {}),
           ...(execInput.resumeReplyText ? { resumeReplyText: execInput.resumeReplyText } : {}),
@@ -389,6 +392,7 @@ export function createManagedWorkspace(
       catch { warnDocRule("Skipped project docSyncRules because current workspace trust is unavailable."); return undefined; }
       return loadProjectDocSyncRules(cwd, trusted, warnDocRule);
     },
+    replayProxyNotices: c => { if (!isHostSubagentSession(c)) replayProxyNotices(pi, c, store, () => sessionKey(c)); },
     getSessionId: (c) => sessionKey(c),
     getSessionRoleId: (c) => {
       if (isHostSubagentSession(c)) return null;
@@ -541,9 +545,14 @@ export function createManagedWorkspace(
       });
       const wasPendingInputHeld = Boolean(cp?.status === "interrupted" && snapshotFromCheckpoint(cp, cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX));
       requireCapacity(originWs);
-      const confirmed = opts?.confirmed;
+      const proposed = opts?.confirmed;
+      const original = proposed?.proxy ? readCheckpointMachine(cp) : null;
+      const missing = original && proposed?.proxy
+        ? inspectRecoveryWorkspace(migrateLegacySubStateMachine(original, proposed.proxy.roles), proposed.proxy.roles, worktreeManager) : [];
+      // Preserve the version fence. Missing inputs settle through RECOVERY_INPUTS_LOST before accepting or dispatching this answer.
+      const confirmed = missing.length && proposed ? { expectedVersion: proposed.expectedVersion } : proposed;
       const plan = room.resumeFlow(c, targetFlowId, confirmed);
-      if (confirmed?.proxy) opts?.onResumed?.();
+      ws.replayProxyNotices(c);
       if (opts?.waitingConsumedTurnKey && !store.isClosed()) { try { store.commitWaitingResumeReply(plan.flowId, { consumedTurnKey: opts.waitingConsumedTurnKey }); } catch {} }
       if (opts?.consumedReplySteerIds?.length && !store.isClosed()) { try { store.markFlowSteersConsumed(plan.flowId, opts.consumedReplySteerIds, "human-resume"); } catch {} }
       let mandate: Mandate, initialHandoff: HandoffEnvelope | null;
@@ -554,17 +563,18 @@ export function createManagedWorkspace(
           store.resolvePendingFlowInput(plan.flowId, { ...opts.pendingReply, classification: "supplement" });
         }
       } catch (setupErr) { room.failFlow(setupErr, c); throw setupErr; }
-      const p = runFlowTask(c, originWs ?? ws, background, plan.flowId, {
+      const runInBackground = background && !missing.length;
+      const p = runFlowTask(c, originWs ?? ws, runInBackground, plan.flowId, {
         roles: rList, mandate, initialHandoff, maxRepairRounds: plan.maxRepairRounds,
         startIndex: plan.startIndex, initialRepairRound: plan.repairRound, initialStageSeq: plan.initialStageSeq,
         initialLastRejectionSig: plan.lastRejectionSig, ...(wasPendingInputHeld ? { pendingInputHeld: true } : {}), signal,
-        continueAcceptedReply: Boolean(confirmed?.proxy),
+        continueAcceptedReply: Boolean(confirmed?.proxy), ...(missing.length ? { lostRecoveryInputs: missing } : {}),
         ...(persistedSpec ? { graphSpec: persistedSpec, resumeGraph: true } : {}),
         ...(opts?.targetNodeId ? { resumeTargetNodeId: opts.targetNodeId } : {}),
         ...(!confirmed?.proxy && opts?.replyText ? { resumeReplyText: opts.replyText } : {}),
         ...(opts?.preExistingWaitingIds ? { preExistingWaitingIds: opts.preExistingWaitingIds } : {}),
       });
-      if (!background) return await p;
+      if (!runInBackground) return await p;
       const receipt = { resumed: true, flowId: plan.flowId, cwd, startIndex: plan.startIndex, background: true, status: "running", roleChain: plan.roleChain } as const;
       void p.catch(() => {});
       return receipt;

@@ -19,7 +19,26 @@ export interface BoardEventRow {
   speaker: string; target: string | null; payload_json: string; created_at: string; consumed_at: string | null; consumed_by_node: string | null;
 }
 export const BOARD_SCHEMA_TABLE = "CREATE TABLE IF NOT EXISTS flow_board_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL, flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, node_id TEXT, kind TEXT NOT NULL, speaker TEXT NOT NULL, target TEXT, payload_json TEXT NOT NULL, created_at TEXT NOT NULL, consumed_at TEXT, consumed_by_node TEXT);";
-export const BOARD_SCHEMA_INDEX = "CREATE INDEX IF NOT EXISTS idx_flow_board_flow_seq ON flow_board_events(flow_id, seq ASC);";
+const pendingProxyNotice = "kind = 'user_steer' AND speaker = 'coordinator' AND consumed_at IS NULL AND json_valid(payload_json)";
+const noticeRecipient = "json_extract(payload_json, '$.metadata.proxyNotice.recipient')";
+export const BOARD_SCHEMA_INDEX = `CREATE INDEX IF NOT EXISTS idx_flow_board_flow_seq ON flow_board_events(flow_id, seq ASC);
+  CREATE INDEX IF NOT EXISTS idx_board_proxy_notice ON flow_board_events(${noticeRecipient}, seq) WHERE ${pendingProxyNotice};`;
+
+// The first board event of an accepted reply owns its recipient and UI receipt.
+// Older audits without an addressed notice do not enter the inbox.
+export function openProxyNoticeInbox(read: () => Database | null, write: (apply: (db: Database) => void) => void) {
+  return (recipient: string, show: (id: string, text: string) => boolean) => {
+    const db = read();
+    if (!db || !hasTable(db, "flow_board_events")) return;
+    const pending = db.query(`SELECT event_id AS id, json_extract(payload_json, '$.metadata.proxyNotice.text') AS text
+      FROM flow_board_events WHERE ${pendingProxyNotice} AND ${noticeRecipient} = ? ORDER BY seq`).all(recipient) as { id: string; text: string }[];
+    for (const { id, text } of pending) write(tx => {
+      if (!tx.query("SELECT 1 FROM flow_board_events WHERE event_id = ? AND consumed_at IS NULL").get(id)) return;
+      if (show(id, text)) tx.query("UPDATE flow_board_events SET consumed_at = ?, consumed_by_node = ? WHERE event_id = ?")
+        .run(new Date().toISOString(), recipient, id);
+    });
+  };
+}
 export const GRAPH_COLUMN_MIGRATIONS: ReadonlyArray<[table: string, column: string, ddl: string]> = [
   ["flow_runs", "graph_spec_json", "TEXT"], ["flow_runs", "machine_state_json", "TEXT"], ["flow_runs", "lease_mode", "TEXT"],
   ["flow_runs", "has_pending_verification", "INTEGER"], ["flow_runs", "verified_source_flow_id", "TEXT"],

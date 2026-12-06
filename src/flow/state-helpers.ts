@@ -361,7 +361,7 @@ export interface ConfirmedResume {
   steer?: Parameters<EnhanceStore["appendFlowSteer"]>[1];
   proxy?: {
     questionKey: string; mandateId: string; evidence: ProxyAnswerEvidence & { mandateRev: number };
-    roles: ReadonlyMap<string, RoleSpec>;
+    roles: ReadonlyMap<string, RoleSpec>; notice: { recipient: string; text: string };
   };
 }
 
@@ -380,8 +380,9 @@ function commitProxyResume(
   }, now);
   const audits = commands.filter(cmd => cmd.type === "APPEND_BOARD");
   if (state.status !== "running" || !audits.length) throw new Error(state.reason ?? "当前专员已不能接受代答。");
-  for (const cmd of audits) {
-    const saved = store.appendFlowBoardEvent(flowId, cmd.entry);
+  for (const [i, cmd] of audits.entries()) {
+    const entry = i === 0 ? { ...cmd.entry, metadata: { ...cmd.entry.metadata, proxyNotice: proxy.notice } } : cmd.entry;
+    const saved = store.appendFlowBoardEvent(flowId, entry);
     if (!saved.seq) throw new Error("代答审计记录缺少序号。");
     state.boardSeq = Math.max(state.boardSeq, saved.seq);
   }

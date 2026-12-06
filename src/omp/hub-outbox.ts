@@ -263,7 +263,9 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     for (const ws of pendingOutboxOps.keys()) drain(ws);
     if (pendingWakeups.size) scheduleFallbackFlush(0);
     const originWs = origin ?? hub().getWorkspace(ctx), sid = session(originWs, ctx);
-    return deliver(hub().hydrateTrackedWorkspaces(originWs, ctx).map(ws => ({ ws, originWs, ctx, sid })));
+    const workspaces = hub().hydrateTrackedWorkspaces(originWs, ctx);
+    for (const ws of workspaces) ws.replayProxyNotices(ctx);
+    return deliver(workspaces.map(ws => ({ ws, originWs, ctx, sid })));
   }
 
   const watchRemoteFlowSettlement: WorkspaceHub["watchRemoteFlowSettlement"] =

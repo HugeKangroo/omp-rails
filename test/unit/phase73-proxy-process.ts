@@ -16,8 +16,18 @@ if (import.meta.main) {
     writeFileSync(lock, JSON.stringify({ settings: { "omp-enhance": { defaultRole: "on", supervisorEnabled: false } } }));
     writeFileSync(path.join(cwd, ref), answer);
   }
+  const gitSandbox = existsSync(path.join(cwd, ".git")), artifact = "upstream.txt";
+  const transcript = path.join(cwd, "branch-" + window);
+  const branch = () => [
+    { role: "user", content: "Review our compatibility policy." },
+    ...(existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\n").map(line => JSON.parse(line)) : []),
+  ];
   const emitted = Promise.withResolvers<string>();
   const pi = { cwd, getAllTools: () => [], sendMessage(message: { customType: string; content: string }) {
+    if (message.customType === "omp-enhance-proxy-receipt") {
+      appendFileSync(transcript, JSON.stringify({ message }) + "\n");
+      if (mode === "exit-during-visible-receipt") process.exit(76);
+    }
     if (message.customType === "omp-enhance-flow-event") emitted.resolve(message.content);
   } };
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -32,15 +42,22 @@ if (import.meta.main) {
         if (mode === "exit-after-dispatch") await new Promise<void>(() => {});
         if (mode !== "seed") appendFileSync(path.join(cwd, "turns"), JSON.stringify(step.replyText ?? null) + "\n");
         const observedCalls = [{ toolCallId: "read", toolName: "read", isError: false, timestamp: new Date().toISOString(), touchedPaths: [ref] }];
+        const writer = step.role.id === "worker";
+        if (writer) writeFileSync(path.join(step.cwd, artifact), "upstream output");
+        if (gitSandbox && !writer && mode !== "seed") {
+          appendFileSync(path.join(cwd, "observations"), String(existsSync(path.join(step.cwd, artifact))) + "\n");
+        }
         const envelope = createAndVerifyHandoff({
-          ...step, observedCalls, verdict: "needs_input", summary: question, questionsForUser: [question], escalationTarget: "coordinator",
+          ...step, observedCalls, ...(writer ? {
+            verdict: "ready", summary: "Produced upstream output", artifactPaths: [artifact], baselineSnapshot: step.beforeSnapshot,
+          } : { verdict: "needs_input", summary: question, questionsForUser: [question], escalationTarget: "coordinator" }),
         });
         return { envelope, observedCalls, assistantText: envelope.summary, usage: null };
       },
     }),
   });
   const ctx = { cwd, hasUI: true, sessionManager: {
-    getSessionId: () => window, getBranch: () => [{ role: "user", content: "Review our compatibility policy." }],
+    getSessionId: () => window, getBranch: branch,
   }, ui: { notify: (message: string) => {
     if (!message.includes("已代答")) return;
     appendFileSync(path.join(cwd, "receipts"), message + "\n");
@@ -60,11 +77,18 @@ if (import.meta.main) {
   try {
     if (mode === "seed") {
       const mandate = store.upsertMandate({ goal: "Review our compatibility policy.", flowId, sessionId: window });
-      await ws.startManagedFlow({ ctx, flowId, mandate, roles: [ws.roles.get("reviewer")!], background: true, initialHandoff: null, maxRepairRounds: 0 });
+      const roles = (gitSandbox ? ["worker", "reviewer"] : ["reviewer"]).map(id => ws.roles.get(id)!);
+      await ws.startManagedFlow({ ctx, flowId, mandate, roles, background: true, initialHandoff: null, maxRepairRounds: 0 });
       const key = /questionKey="([^"]+)"/.exec(await emitted.promise)?.[1];
       if (!key || key !== reportKey()) throw new Error("waiting report did not emit the frozen question");
       writeFileSync(path.join(cwd, "first-question"), key);
+    } else if (mode === "reopen") {
+      hub.replayUndeliveredSettlements(ctx, ws);
     } else {
+      if (mode === "exit-before-notice") {
+        const commit = store.commitAtFlowVersion.bind(store);
+        store.commitAtFlowVersion = (...args) => { commit(...args); process.exit(75); };
+      }
       if (mode === "exit-inside-commit" || mode === "exit-after-dispatch") {
         const save = store.saveFlowCheckpoint.bind(store);
         store.saveFlowCheckpoint = (...args) => {
