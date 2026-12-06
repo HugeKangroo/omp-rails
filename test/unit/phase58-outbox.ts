@@ -340,6 +340,49 @@ describe("Phase 58 · outbox write retries and waiting receipts", () => {
     console.info("[outbox enqueue]", { busy, delivered: sent.length });
   });
 
+  test("accepted follow-up waits for its registered occurrence and the native persistence barrier", async () => {
+    const sent: any[] = [], f = open(temp(), msg => sent.push(msg), false, false);
+    const persisted = Promise.withResolvers<void>();
+    Object.assign(f.ctx.sessionManager, { flush: () => persisted.promise });
+    seed(f);
+    expect(f.hub.replayUndeliveredSettlements(f.ctx)).toBe(1);
+    expect(statuses(f.ws.store.dbPath)).toEqual(["claimed"]);
+    f.branch.push({ ...sent[0], details: { eventIds: ["other-flow::event"] }, type: "custom_message" });
+    expect(f.hub.replayUndeliveredSettlements(f.ctx)).toBe(0);
+    expect(statuses(f.ws.store.dbPath)).toEqual(["claimed"]);
+    f.branch.push({ ...sent[0], type: "custom_message" });
+    f.hub.flushPendingWakeups(f.ctx);
+    expect(statuses(f.ws.store.dbPath)).toEqual(["claimed"]);
+    persisted.resolve();
+    await until(() => statuses(f.ws.store.dbPath)[0] === "delivered");
+    expect(sent).toHaveLength(1);
+  });
+
+  test("legacy registered event on disk confirms even when the host lacks a flush barrier", async () => {
+    const sent: any[] = [], f = open(temp(), msg => sent.push(msg));
+    const file = f.ctx.sessionManager.getSessionFile()!;
+    writeFileSync(file, JSON.stringify({ type: "session", id: sid }) + "\n");
+    Reflect.deleteProperty(f.ctx.sessionManager, "flush");
+    seed(f);
+    expect(f.hub.replayUndeliveredSettlements(f.ctx)).toBe(1);
+    expect(statuses(f.ws.store.dbPath)).toEqual(["claimed"]);
+    await Bun.file(file).text();
+    expect(statuses(f.ws.store.dbPath)).toEqual(["claimed"]);
+    writeFileSync(file, f.branch.map(e => JSON.stringify(e)).join("\n") + "\n");
+    await until(() => statuses(f.ws.store.dbPath)[0] === "delivered");
+    expect(sent).toHaveLength(1);
+  });
+
+  test("an ephemeral custom event suppresses repeated polling and leaves durable recovery pending", () => {
+    const sent: any[] = [], f = open(temp(), msg => sent.push(msg));
+    f.ctx.sessionManager.getSessionFile = () => undefined;
+    seed(f);
+    expect(f.hub.replayUndeliveredSettlements(f.ctx)).toBe(1);
+    expect(f.hub.replayUndeliveredSettlements(f.ctx)).toBe(0);
+    expect(statuses(f.ws.store.dbPath)).toEqual(["claimed"]);
+    expect(sent).toHaveLength(1);
+  });
+
   test("a busy confirm survives a session switch without replaying the notification", async () => {
     let attempts = 0;
     const f = open(temp(), () => { attempts++; lock.lock(); return true; });

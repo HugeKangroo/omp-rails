@@ -22,7 +22,10 @@ function fixture(ask = false) {
   function open(sid: string) {
     const events: string[] = [], wakeups: boolean[] = [];
     const pi = { cwd, getAllTools: () => [], sendMessage(msg: { customType: string; content: string }, options: { triggerTurn: boolean }) {
-      if (msg.customType === "omp-enhance-flow-event") { events.push(msg.content); wakeups.push(options.triggerTurn); }
+      if (msg.customType === "omp-enhance-flow-event") {
+        events.push(msg.content); wakeups.push(options.triggerTurn);
+        branch.push({ type: "custom_message", ...msg });
+      }
     } };
     const hub = createWorkspaceHub(pi, {
       pluginLockPath, builtinRolesDir: path.resolve(import.meta.dir, "../../roles"), globalRolesDir: path.join(cwd, "none"),
@@ -41,6 +44,7 @@ function fixture(ask = false) {
     const branch: Record<string, unknown>[] = [{ role: "user", content: "Review the dates" }];
     const ctx = { cwd, hasUI: true, isIdle: () => true, sessionManager: {
       getSessionId: () => sid, getSessionFile: () => path.join(cwd, sid + ".jsonl"), getBranch: () => branch,
+      flush: () => writeFileSync(path.join(cwd, sid + ".jsonl"), branch.map(e => JSON.stringify(e)).join("\n") + "\n"),
     } };
     const ws = hub.getWorkspace(ctx);
     type Tool = Parameters<Parameters<typeof registerFlowTool>[0]>[0];

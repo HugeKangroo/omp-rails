@@ -30,3 +30,16 @@ test("ephemeral host observation suppresses a repeat in memory and retains recov
     expect(await run(cwd, "reopen", 0)).toEqual({ results: 0, notifications: 1, replayed: 1, repeated: 0, pending: 0 });
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
+
+for (const mode of ["queued-crash", "registered-crash"] as const) {
+  test("an asynchronous report recovered on a sibling branch after SIGKILL " + mode, async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "async-settlement-"));
+    try {
+      await run(cwd, "before-reserve", 72);
+      await run(cwd, mode, 137);
+      const reopened = await run(cwd, "sibling", 0);
+      expect(reopened).toEqual({ results: 0, notifications: Number(mode === "queued-crash"), replayed: 1, repeated: 0, pending: 0 });
+      expect(await run(cwd, "reopen", 0)).toEqual({ results: 0, notifications: 0, replayed: 0, repeated: 0, pending: 0 });
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+}

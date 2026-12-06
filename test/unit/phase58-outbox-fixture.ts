@@ -6,13 +6,22 @@ import { createWorkspaceHub } from "../../src/omp/hub.ts";
 export const sid = "outbox-session", flowId = "outbox-flow";
 export const user = (id: string, content: string) => ({ type: "message", id, message: { role: "user", content } });
 
-export function fixture(cwd: string, emit: (msg: any) => unknown, ask = false) {
+export function fixture(cwd: string, emit: (msg: any) => unknown, ask = false, registerEvent = true) {
   const branch: any[] = [user("u1", "Review the layout")];
-  const ctx = { cwd, hasUI: false, isIdle: () => true, sessionManager: { getSessionId: () => sid, getBranch: () => branch } };
+  const file = path.join(cwd, "session.jsonl");
+  const ctx = { cwd, hasUI: false, isIdle: () => true, sessionManager: {
+    getSessionId: () => sid, getSessionFile: (): string | undefined => file, getBranch: () => branch,
+    flush: () => writeFileSync(file, branch.map(e => JSON.stringify(e)).join("\n") + "\n"),
+  } };
   const pluginLockPath = path.join(cwd, "lock.json");
   writeFileSync(pluginLockPath, JSON.stringify({ settings: { "omp-enhance": { defaultRole: "coordinator", supervisorEnabled: false } } }));
   const hub = createWorkspaceHub({
-    cwd, sendMessage(msg: any) { if (msg.customType === "omp-enhance-flow-event") return emit(msg); },
+    cwd, sendMessage(msg: any) {
+      if (msg.customType !== "omp-enhance-flow-event") return;
+      const result = emit(msg);
+      if (registerEvent && result !== false) branch.push({ type: "custom_message", ...msg });
+      return result;
+    },
   }, {
     builtinRolesDir: path.resolve(import.meta.dir, "../../roles"), globalRolesDir: path.join(cwd, "none"), pluginLockPath,
     runnerFactory: () => ({

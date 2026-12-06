@@ -15,10 +15,18 @@ function open(send?: () => boolean) {
   const pluginLockPath = path.join(cwd, "plugins.json");
   writeFileSync(pluginLockPath, JSON.stringify({ settings: { "omp-enhance": { defaultRole: "coordinator" } } }));
   const notices: string[] = [], wakeups: boolean[] = [];
-  const ctx = { cwd, hasUI: true, ui: { notify: (message: string) => notices.push(message) }, sessionManager: { getSessionId: () => "main" } };
+  const entries: unknown[] = [];
+  const ctx = { cwd, hasUI: true, ui: { notify: (message: string) => notices.push(message) }, sessionManager: {
+    getSessionId: () => "main", getSessionFile: () => path.join(cwd, "session.jsonl"), getEntries: () => entries,
+    flush: () => writeFileSync(path.join(cwd, "session.jsonl"), entries.map(e => JSON.stringify(e)).join("\n") + "\n"),
+  } };
   const hub = createWorkspaceHub({
     cwd, sendMessage: (msg: { customType: string }, opts: { triggerTurn: boolean }) => {
-      if (msg.customType === "omp-enhance-flow-event") { wakeups.push(opts.triggerTurn); return send?.(); }
+      if (msg.customType !== "omp-enhance-flow-event") return;
+      wakeups.push(opts.triggerTurn);
+      const accepted = send?.();
+      if (accepted !== false) entries.push({ type: "custom_message", ...msg });
+      return accepted;
     },
   }, { pluginLockPath, builtinRolesDir: path.resolve(import.meta.dir, "../../roles"), globalRolesDir: path.join(cwd, "none") });
   return { cwd, ctx, notices, wakeups, hub, ws: hub.getWorkspace(ctx), async close() {

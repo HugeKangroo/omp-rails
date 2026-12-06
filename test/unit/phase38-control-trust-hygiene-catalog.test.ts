@@ -294,7 +294,7 @@ describe("Phase 38: Control Trust, Cross-Flow Lineage, Check Assertions, Stage H
         claimedGroups: [{ ws, records: [{ flowId: f3.flowId, settlementKey: ws.store.getFlowCheckpoint(f3.flowId)!.settledEventKey!, recipientSessionId: "sess-A", flowStatus: "completed", report: `[Flow Event · completed] flowId=${f3.flowId}\nSummary: verified`, status: "claimed", createdAt: new Date().toISOString() }] }],
         fgWs: ws, ctx, curSid: "sess-A", claimerId: "c1",
         emit: (content) => { emitted.push(content); return true; },
-        onDelivered: () => {},
+        onDelivered: () => {}, awaitReceipt: () => {},
       });
       expect(emitted[0]).toContain("[⚠ pending_verification · artifact_drift]");
       expect(emitted[0]).toContain("handoff.md");

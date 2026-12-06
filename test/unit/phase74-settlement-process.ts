@@ -10,10 +10,14 @@ const [cwd, mode] = process.argv.slice(2) as [string, string];
 const lock = path.join(cwd, "settings.json"), transcript = path.join(cwd, "session.json");
 const user = { role: "user", content: "Review the dates" };
 const branch = () => existsSync(transcript) ? JSON.parse(readFileSync(transcript, "utf8")) : [user];
-const ctx = { cwd, hasUI: true, isIdle: () => true, sessionManager: { getSessionId: () => "owner", getSessionFile: () => mode === "ephemeral" ? undefined : transcript, getBranch: branch } };
+const ctx = { cwd, hasUI: true, isIdle: () => true, sessionManager: { getSessionId: () => "owner", getSessionFile: () => mode === "ephemeral" ? undefined : transcript, getBranch: branch, flush: () => {} } };
 let notifications = 0;
 const pi = { cwd, getAllTools: () => [], sendMessage(msg: { customType: string }) {
-  if (msg.customType === "omp-enhance-flow-event") notifications++;
+  if (msg.customType === "omp-enhance-flow-event") {
+    notifications++;
+    if (mode === "queued-crash") return;
+    writeFileSync(transcript, JSON.stringify([...branch(), { type: "custom_message", ...msg }]));
+  }
 } };
 writeFileSync(lock, JSON.stringify({ settings: { "omp-enhance": {
   defaultRole: "on", flowRoutingMode: "auto", supervisorEnabled: false, soloBlindCritiqueMode: "off",
@@ -27,10 +31,17 @@ const hub = createWorkspaceHub(pi, {
   } }),
 });
 const ws = hub.getWorkspace(ctx);
-if (mode === "reopen") {
+if (mode === "queued-crash" || mode === "registered-crash") {
+  if (mode === "registered-crash") ws.store.confirmOutboxDelivered = () => { process.kill(process.pid, "SIGKILL"); return 0; };
+  const sent = hub.replayUndeliveredSettlements(ctx, ws);
+  if (sent !== 1 || notifications !== 1 || ws.store.listUndeliveredSettlements("owner").length !== 1) throw new Error("Lost pending delivery");
+  process.kill(process.pid, "SIGKILL");
+} else if (mode === "reopen" || mode === "sibling") {
+  if (mode === "sibling") Object.assign(ctx.sessionManager, { getEntries: branch, getBranch: () => [user] });
+
   const replayed = hub.replayUndeliveredSettlements(ctx, ws);
   const repeated = hub.replayUndeliveredSettlements(ctx, ws);
-  console.log(JSON.stringify({ replayed, repeated, notifications, results: branch().length - 1,
+  console.log(JSON.stringify({ replayed, repeated, notifications, results: branch().filter((e: any) => e.message?.role === "toolResult").length,
     pending: ws.store.listUndeliveredSettlements("owner").length }));
 } else {
   const reserve = ws.store.reserveSyncSettlement.bind(ws.store);

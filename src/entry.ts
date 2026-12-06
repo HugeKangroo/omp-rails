@@ -69,9 +69,9 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
     });
   }
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (_event: unknown, ctx: any) => {
     compactedSessions.clear();
-    await hub.shutdownAll();
+    await hub.shutdownAll(ctx);
   });
 
   pi.on("input", (event: any, ctx: any) => {

@@ -187,7 +187,11 @@ describe("Phase 30 (review-0d5a6d3) — Unified Mandate Ownership, Online Window
     const winA = makeWin();
     const winB = makeWin(80); // 80ms sync wait timeout to deterministically cross deadline!
     const ctxA = { cwd, hasUI: false, sessionManager: { getSessionId: () => "sess-win-A", getEntries: () => [] }, isProjectTrusted: () => true };
-    const ctxB = { cwd, hasUI: false, sessionManager: { getSessionId: () => "sess-win-B", getEntries: () => [] }, isProjectTrusted: () => true };
+    const ctxB = { cwd, hasUI: false, sessionManager: {
+      getSessionId: () => "sess-win-B", getEntries: () => winB.sent.map(({ msg }) => ({ type: "custom_message", ...msg })),
+      getSessionFile: () => path.join(cwd, "win-b.jsonl"),
+      flush: () => writeFileSync(path.join(cwd, "win-b.jsonl"), winB.sent.map(({ msg }) => JSON.stringify({ type: "custom_message", ...msg })).join("\n") + "\n"),
+    }, isProjectTrusted: () => true };
     await winA.hub.getWorkspace(ctxA).applyActiveRole("coordinator", ctxA, true);
     await winB.hub.getWorkspace(ctxB).applyActiveRole("coordinator", ctxB, true);
 

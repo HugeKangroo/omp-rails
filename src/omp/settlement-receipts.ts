@@ -1,3 +1,5 @@
+import { createReadStream } from "node:fs";
+import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { captureProcessStartToken, isSqliteBusyError } from "../core/store-schema.ts";
 import type { EnhanceStore } from "../core/store.ts";
@@ -27,17 +29,43 @@ export function syncReceiptFromMessage(msg: any, sid: string): SyncSettlementRec
       typeof r.settlementKey === "string" && typeof r.claimId === "string") return r;
 }
 
+// A receipt belongs to the recipient session even after the user changes branches.
+export function sessionReceiptEntries(ctx: any): any[] {
+  const sm = ctx?.sessionManager;
+  try {
+    const entries = (sm?.getEntries ?? sm?.getBranch)?.call(sm);
+    return Array.isArray(entries) ? entries : [];
+  } catch { return []; }
+}
+
+// Older hosts may expose their JSONL and entries without a flush barrier.
+export async function persistedFlowEvents(file: string, wanted: ReadonlySet<string>): Promise<Set<string>> {
+  const found = new Set<string>();
+  const stream = createReadStream(file, { encoding: "utf8" });
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line.includes("omp-enhance-flow-event")) continue;
+      let entry;
+      try { entry = JSON.parse(line); } catch { continue; }
+      const event = entry?.message ?? entry;
+      if (event?.customType !== "omp-enhance-flow-event" || !Array.isArray(event.details?.eventIds)) continue;
+      for (const id of event.details.eventIds) if (wanted.has(id)) found.add(id);
+      if (found.size === wanted.size) break;
+    }
+  } finally { lines.close(); stream.destroy(); }
+  return found;
+}
+
 export function readSyncReceipts(ctx: any, sid: string) {
   const receipts = new Map<string, SyncSettlementReceipt[]>();
   const sm = ctx?.sessionManager;
-  let entries: unknown, persistent = false;
+  let persistent = false;
   // Delivery belongs to a session, including an earlier branch. Reply authority is branch-local.
   try {
-    entries = (sm?.getEntries ?? sm?.getBranch)?.call(sm);
     persistent = Boolean(sm?.getSessionFile?.());
   } catch { /* Without host evidence the Outbox can still replay. */ }
-  if (!Array.isArray(entries)) return { persistent, receipts };
-  for (const entry of entries) {
+  for (const entry of sessionReceiptEntries(ctx)) {
     const receipt = syncReceiptFromMessage(entry?.message ?? entry, sid);
     if (!receipt) continue;
     const group = receipts.get(receipt.cwd) ?? [];

@@ -334,7 +334,9 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
     const hub = createWorkspaceHub(pi, { builtinRolesDir: BUILTIN_ROLES_DIR, globalRolesDir: path.join(cwd, "none") });
     const ctx: any = {
       cwd, hasUI: false, isIdle: () => true,
-      sessionManager: { getSessionId: () => "sess-lock", getBranch: () => branchEntries },
+      sessionManager: { getSessionId: () => "sess-lock", getSessionFile: () => path.join(cwd, "session.jsonl"), getBranch: () => branchEntries,
+        flush: () => writeFileSync(path.join(cwd, "session.jsonl"), branchEntries.map(e => JSON.stringify(e)).join("\n") + "\n"),
+      },
     };
     const ws = hub.getWorkspace(cwd, ctx);
     const m = ws.store.upsertMandate({ goal: "Outbox lock test", flowId: "flw-lock" });

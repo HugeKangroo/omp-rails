@@ -64,7 +64,7 @@ export interface WorkspaceHub {
   collectActiveWorkloads(): string[];
   syncGlobalUi(ctx: any, originWs?: ManagedWorkspace): void;
   disposeAll(): void;
-  shutdownAll(): Promise<void>;
+  shutdownAll(ctx?: any): Promise<void>;
 }
 
 function assertExistingDir(targetCwd: string): void {
@@ -312,7 +312,8 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       }
       workspaces.clear(); hydratedRoots.clear();
     },
-    async shutdownAll(): Promise<void> {
+    async shutdownAll(ctx?: any): Promise<void> {
+      await outbox.finishReceipts(ctx);
       outbox.dispose(); inputSync.disposeAll();
       const list = [...workspaces.values()];
       workspaces.clear(); hydratedRoots.clear();

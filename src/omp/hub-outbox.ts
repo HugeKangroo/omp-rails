@@ -1,4 +1,4 @@
-import { readSyncReceipts } from "./settlement-receipts.ts";
+import { persistedFlowEvents, readSyncReceipts } from "./settlement-receipts.ts";
 import { randomUUID } from "node:crypto";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { canRoleDispatch } from "../core/policy.ts";
@@ -9,7 +9,7 @@ import {
 import { snapshotFromCheckpoint } from "../flow/state.ts";
 import {
   branchWaitingCursor, captureUserTranscriptCursor, deliverClaimedOutboxRecords, isHostSubagentSession,
-  normalizeRecipientSessionId, writeClaim, type ClaimWrite, type WaitingCursor, type WaitingCursors,
+  normalizeRecipientSessionId, registeredFlowEvents, writeClaim, type ClaimWrite, type WaitingCursor, type WaitingCursors,
 } from "./flow-delivery.ts";
 import type { PendingWakeup, WorkspaceHub } from "./hub.ts";
 import { formatFlowEventReport } from "./hub-helpers.ts";
@@ -29,12 +29,15 @@ const wakeKey = (w: PendingWakeup) => JSON.stringify([w.targetWs.cwd, w.recipien
 const accepts = (sid: string, recipient: string) => sid === recipient || recipient === "__default__";
 
 export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
-  const claimerId = `hub-${randomUUID()}`, selfStartToken = captureProcessStartToken(process.pid);
+  const claimerId = `hub-async-${randomUUID()}`, selfStartToken = captureProcessStartToken(process.pid);
   const pendingWakeups = new Map<string, PendingWakeup>();
   const notifiedWhileUndelivered = new Set<string>();
   const pendingOutboxOps = new Map<ManagedWorkspace, Array<OutboxOp & { failures?: number }>>();
   const pendingScans = new Map<string, Scan>();
   const waitingCursors = new Map<string, { key: string; cursor: WaitingCursor }>();
+  type Confirmation = Extract<ClaimWrite, { kind: "confirm" }>;
+  const submitted = new Map<string, { sid: string; id: string; op: Confirmation }>();
+  const flushingReceipts = new Map<string, Promise<void>>();
   let foregroundTurnActive = false;
   let timer: ReturnType<typeof setTimeout> | undefined, deadline = 0;
   let activeCtx: any;
@@ -164,10 +167,38 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     }
   }
 
+  // sendMessage may only queue a follow-up. Keep its claim until the recipient session
+  // registers the occurrence, then let the native writer finish before acknowledging it.
+  function confirmRegistered(ctx: any, sid: string): void {
+    if (!submitted.size || flushingReceipts.has(sid)) return;
+    const sm = ctx?.sessionManager;
+    try {
+      const file = sm?.getSessionFile?.();
+      if (!file) return;
+      const receipts = registeredFlowEvents(ctx);
+      const found = [...submitted].filter(([, item]) => item.sid === sid && receipts.has(item.id));
+      if (!found.length) return;
+      const confirm = (onDisk?: Set<string>) => {
+        if (sm.getSessionFile() !== file || sm.isSessionConfirmedOnDisk?.() === false) return;
+        for (const [key, item] of found) {
+          if (submitted.get(key) !== item || (onDisk && !onDisk.has(item.id))) continue;
+          submitted.delete(key);
+          write(item.op);
+        }
+      };
+      const barrier = typeof sm.flush === "function" ? sm.flush() : persistedFlowEvents(file, new Set(found.map(([, item]) => item.id)));
+      if (!barrier?.then) { confirm(); return; }
+      flushingReceipts.set(sid, Promise.resolve(barrier).then(confirmed => confirm(confirmed instanceof Set ? confirmed : undefined)).catch(error => {
+        recordDiagnostic("hub:outbox_receipt", "Session flush failed", { error });
+      }).finally(() => flushingReceipts.delete(sid)));
+    } catch (error) { recordDiagnostic("hub:outbox_receipt", "Session receipt unavailable", { error }); }
+  }
+
   function deliver(scans: Scan[], remote = false): number {
     const first = scans[0];
     if (!first) return 0;
     const { originWs, ctx, sid } = first;
+    confirmRegistered(ctx, sid);
     const groups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }> = [];
     const checked: Scan[] = [];
     let receipts: ReturnType<typeof readSyncReceipts> | undefined;
@@ -206,6 +237,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         };
         pendingWakeups.set(wakeKey(item), item);
       }
+      records = records.filter(r => !submitted.has(JSON.stringify([ws.cwd, sid, `${r.flowId}::${r.settlementKey}`])));
       if (records.length) groups.push({ ws, records });
     }
     let handled = 0;
@@ -214,6 +246,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     } else if (groups.length) {
       handled = deliverClaimedOutboxRecords({
         claimedGroups: groups, fgWs: originWs, ctx, curSid: sid, claimerId, emit: emitEventMessage, write,
+        awaitReceipt(id, op) { submitted.set(JSON.stringify([op.ws.cwd, sid, id]), { sid, id, op }); },
         onDelivered: (rec, cursor) => {
           const id = `${sid}::${rec.flowId}`;
           if (cursor) waitingCursors.set(id, { key: rec.settlementKey, cursor });
@@ -221,6 +254,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         },
       });
     }
+    if (groups.length) confirmRegistered(ctx, sid);
     for (const scan of checked) {
       reconcile(scan);
       if (pendingScans.has(scanKey(scan)) && !pendingOutboxOps.has(scan.ws)) scheduleFallbackFlush();
@@ -347,7 +381,13 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       foregroundTurnActive = active;
       if (!active && (pendingWakeups.size || pendingScans.size)) scheduleFallbackFlush(0);
     },
+    async finishReceipts(ctx: any) {
+      if (ctx && submitted.size) confirmRegistered(ctx, session(hub().getWorkspace(ctx), ctx));
+      await Promise.allSettled(flushingReceipts.values());
+    },
     dispose() {
+      for (const { op } of submitted.values()) write({ ...op, kind: "release" });
+      submitted.clear();
       for (const ws of pendingOutboxOps.keys()) drain(ws);
       clearTimeout(timer); timer = undefined;
       pendingOutboxOps.clear(); pendingWakeups.clear(); pendingScans.clear(); waitingCursors.clear(); notifiedWhileUndelivered.clear();

@@ -4,7 +4,7 @@ import path from "node:path";
 import { snapshotSinglePathSync, verifyArtifactDigest, normalizeRelPath } from "../core/fs.ts";
 import { checkpointSettlementKey, currentSettlement, historicalSettlementReport, normalizeRecipientSessionId } from "../core/store-outbox.ts";
 import { projectDeadCheckpointAsInterrupted, type OutboxRecord, type SettlementOutboxSeed, type WaitingGuardPatch } from "../core/store.ts";
-import { reserveSyncResult } from "./settlement-receipts.ts";
+import { reserveSyncResult, sessionReceiptEntries } from "./settlement-receipts.ts";
 import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, MandateRevisionRecord } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { getDecisionTrailPath } from "../flow/decision-trail.ts";
@@ -362,18 +362,19 @@ interface BranchReceipt {
 
 // A legacy event may lack cursor metadata. Only the branch prefix *preceding*
 // that event is admissible evidence. Later user messages may already be replies.
-function branchReceipts(ctx: any): Map<string, BranchReceipt> {
+function branchReceipts(ctx: any, wholeSession = false): Map<string, BranchReceipt> {
   const out = new Map<string, BranchReceipt>();
   const fn = ctx?.sessionManager?.getBranch ?? ctx?.sessionManager?.getEntries;
-  if (typeof fn !== "function") return out;
+
   try {
-    const entries = fn.call(ctx.sessionManager) ?? [];
+    const entries = wholeSession ? sessionReceiptEntries(ctx) : fn?.call(ctx.sessionManager) ?? [];
     for (const [i, raw] of entries.entries()) {
       const m = raw?.message ?? raw;
       if (String(m?.customType ?? raw?.customType ?? "").toLowerCase() !== "omp-enhance-flow-event") continue;
       const details = m?.details ?? raw?.details;
       if (!Array.isArray(details?.eventIds)) continue;
-      const before = () => captureUserTranscriptCursor({ sessionManager: { getBranch: () => entries.slice(0, i) } });
+      // A session-wide prefix can include siblings. Legacy cursors must come from the selected branch.
+      const before = () => wholeSession ? null : captureUserTranscriptCursor({ sessionManager: { getBranch: () => entries.slice(0, i) } });
       for (const id of details.eventIds) if (typeof id === "string" && !out.has(id)) out.set(id, { cursors: details.waitingCursors, before });
     }
   } catch {}
@@ -390,6 +391,10 @@ export function branchWaitingCursor(ctx: any, flowId: string, key: string): Wait
   return receiptCursor(receipt, flowId) ?? receipt?.before() ?? null;
 }
 
+export function registeredFlowEvents(ctx: any) {
+  return branchReceipts(ctx, true);
+}
+
 export type ClaimWrite =
   | { kind: "confirm"; ws: ManagedWorkspace; records: OutboxRecord[]; waitingGuard?: WaitingGuardPatch }
   | { kind: "release"; ws: ManagedWorkspace; records: OutboxRecord[] };
@@ -404,10 +409,11 @@ export function deliverClaimedOutboxRecords(input: {
   claimedGroups: Array<{ ws: ManagedWorkspace; records: OutboxRecord[] }>; fgWs: ManagedWorkspace; ctx: any; curSid: string; claimerId: string;
   emit: (content: string, originWs: ManagedWorkspace, ctx: any, eventIds?: string[], waitingCursors?: WaitingCursors, reports?: string[], wakeCoordinator?: boolean) => boolean;
   onDelivered: (rec: OutboxRecord, cursor: WaitingCursor | null) => void;
+  awaitReceipt: (id: string, op: Extract<ClaimWrite, { kind: "confirm" }>) => void;
   write?: (op: ClaimWrite) => void;
 }): number {
   const write = input.write ?? ((op: ClaimWrite) => writeClaim(input.claimerId, op));
-  const receipts = branchReceipts(input.ctx);
+  const receipts = registeredFlowEvents(input.ctx);
   let current: WaitingCursor | null | undefined;
   const waitingCursors: WaitingCursors = Object.create(null);
   const items = input.claimedGroups.flatMap(({ ws, records }) => records.map(rec => {
@@ -424,7 +430,7 @@ export function deliverClaimedOutboxRecords(input: {
     const stored = origin && cp?.waitingUserMsgCount != null
       ? { count: cp.waitingUserMsgCount, lastUserTurnKey: cp.waitingLastUserTurnKey ?? "" } : null;
     const cursor = !waiting ? null : receipt
-      ? receiptCursor(receipt, rec.flowId) ?? stored ?? receipt.before()
+      ? receiptCursor(receipt, rec.flowId) ?? stored ?? branchWaitingCursor(input.ctx, rec.flowId, rec.settlementKey)
       : stored ?? (current ??= captureUserTranscriptCursor(input.ctx));
     if (!receipt && cursor) waitingCursors[rec.flowId] = { count: cursor.count, lastUserTurnKey: cursor.lastUserTurnKey };
     const waitingGuard = origin && cursor && (!stored || cursor.count < stored.count)
@@ -442,8 +448,10 @@ export function deliverClaimedOutboxRecords(input: {
       return 0;
     }
   }
-  for (const { ws, rec, cursor, waitingGuard } of items) {
-    write({ kind: "confirm", ws, records: [rec], ...(waitingGuard ? { waitingGuard } : {}) });
+  for (const { ws, rec, id, retired, cursor, waitingGuard } of items) {
+    const op = { kind: "confirm" as const, ws, records: [rec], waitingGuard };
+    if (retired) write(op);
+    else input.awaitReceipt(id, op);
     input.onDelivered(rec, cursor);
   }
   return items.filter(it => !it.retired).length;
