@@ -12,7 +12,7 @@ method:
   - 逐条对照原始 Mandate 的 goal、constraints 与 acceptance，核查产物与验收脚本是否存在遗漏、越界、等价合法解误拒或高分退化漏洞
   - 核对方案或报告中的关键数字、单位、工况、容差、接口契约与文件引用是否与真实源文件逐一吻合
   - 核查上游 verificationScope 是否如实披露缺失环境（如缺少目标引擎时是否仅声明“已预检，导入待验证”），绝不放行未测冒充已测的结论
-  - 存在阻断性缺陷、评分误判或验证越界时标为 rejected，附定位依据与 reworkCategory；无阻断问题时标为 ready 并填写自身 verificationScope 与残余风险
+  - 存在阻断性缺陷、评分误判或验证越界时标为 rejected，附定位依据与 reworkCategory；无阻断问题时标为 ready。verificationScope.unchecked / environmentGaps 仅填写 Mandate 明确要求但尚未完成的验收项或缺失目标运行环境；只读评审角色本身无 shell/git、宿主已算好的 sha256 或超出任务范围的真机操作只写进 openRisks，不填 unchecked/environmentGaps
 
 permissions:
   capabilities: [fs_read, web_read, subagent_read]

@@ -264,18 +264,53 @@ export const verifyCommandExecutionEvidence = (
 const stripTrailingEvidenceNotes = (rawRef: string): string =>
   rawRef.trim().replace(/\s+\([^)]*\)\s*$/, "").replace(/\s+(?:—|--)\s+[\s\S]*$/, "").replace(/\s*(?:;\s+|；)[\s\S]*$/, "").replace(/\s+§[\s\S]*$/, "").replace(/\s+\([^)]*\)\s*$/, "").trim();
 
-export function extractEvidenceLineRange(rawRef: string): { start: number; end: number; malformed?: boolean } | null {
+const HASH_LINE_LIST_RE = /#(L\d+(?:-L?\d+)?(?:\s*,\s*L?\d+(?:-L?\d+)?)*)$/i;
+const COLON_LINE_LIST_RE = /:(\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*)(?::\d+)?$/;
+
+export function extractEvidenceLineRanges(rawRef: string): Array<{ start: number; end: number; malformed?: boolean }> {
   const cleaned = stripTrailingEvidenceNotes(rawRef).replace(/:(?:raw|summary)$/i, "").trim();
-  const m = /#L(\d+)(?:-L?(\d+))?$/i.exec(cleaned) ?? /:(\d+)(?:-(\d+))?(?::\d+)?$/.exec(cleaned);
-  if (!m) return null;
-  const start = Number(m[1]), end = m[2] ? Number(m[2]) : start;
-  return { start, end, malformed: start < 1 || end < start };
+  const match = HASH_LINE_LIST_RE.exec(cleaned) ?? COLON_LINE_LIST_RE.exec(cleaned);
+  if (!match) return [];
+  return match[1]!.split(",").map((part) => {
+    const m = /^L?(\d+)(?:-L?(\d+))?$/i.exec(part.trim());
+    if (!m) return { start: 0, end: 0, malformed: true };
+    const start = Number(m[1]), end = m[2] ? Number(m[2]) : start;
+    return { start, end, malformed: start < 1 || end < start };
+  });
+}
+
+export function extractEvidenceLineRange(rawRef: string): { start: number; end: number; malformed?: boolean } | null {
+  const ranges = extractEvidenceLineRanges(rawRef);
+  if (!ranges.length) return null;
+  const bad = ranges.find((r) => r.malformed);
+  return bad ?? { start: Math.min(...ranges.map((r) => r.start)), end: Math.max(...ranges.map((r) => r.end)), malformed: false };
 }
 
 export function stripEvidenceSelectorAndNotes(rawRef: string): string {
   let s = stripTrailingEvidenceNotes(rawRef), prev = "";
-  while (s && s !== prev) { prev = s; s = s.replace(/:(?:raw|summary)$/i, "").replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/:\d+(?:-\d+)?(?::\d+)?$/i, "").trim(); }
+  while (s && s !== prev) {
+    prev = s;
+    s = s.replace(/:(?:raw|summary)$/i, "").replace(HASH_LINE_LIST_RE, "").replace(COLON_LINE_LIST_RE, "").trim();
+  }
   return s;
+}
+
+const COMPOUND_REF_LIKE_RE = /^(?:https?:\/\/|call_|@|consultation:)|(?::\d|#L\d|\.[A-Za-z0-9]{1,8}(?:$|[:#\s(—-]))/i;
+
+export function splitCompoundEvidenceRefs(rawRef: string): string[] | null {
+  const trimmed = rawRef.trim();
+  if (!trimmed || /^https?:\/\/\S+$/i.test(trimmed)) return null;
+  if (/\s+\+\s+/.test(trimmed)) {
+    const parts = trimmed.split(/\s+\+\s+/).map((p) => p.trim()).filter(Boolean);
+    return parts.length >= 2 && parts.length <= 8 ? parts : null;
+  }
+  if (/[;；]/.test(trimmed)) {
+    const parts = trimmed.split(/\s*[;；]\s*/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2 && parts.length <= 8 && parts.every((p) => COMPOUND_REF_LIKE_RE.test(p))) {
+      return parts;
+    }
+  }
+  return null;
 }
 
 export function countFileLines(filePath: string): number {

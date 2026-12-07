@@ -265,7 +265,7 @@ export async function settleReadyRoleHandoff(input: {
   if (!alreadyCritiqued) {
     const mode = input.state.spec.policies.soloBlindCritiqueMode ?? "off";
     const previewTrigger = evaluateBlindCritiqueTrigger({
-      mode, cwd: input.cwd, state: input.state, nodeSpec: input.nodeSpec, authorRole: input.authorRole,
+      mode, cwd: input.cwd, store: input.store, state: input.state, nodeSpec: input.nodeSpec, authorRole: input.authorRole,
       envelope: delivery, attempt: input.attempt, repairRound: input.repairRound, roleOf: input.roleOf,
     });
     if (previewTrigger.shouldCritique) {

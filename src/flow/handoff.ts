@@ -17,8 +17,8 @@ import type {
 import { assertResolutionCoverage, assertResolutionReads } from "./merge-handoff.ts";
 import { runHandoffCheckAssertions } from "./check-assertions.ts";
 import {
-  countFileLines, extractEvidenceLineRange, findUnresolvedTaskToolGaps, isRecognizedTestCommand, MAX_LINE_CHECK_BYTES,
-  resolveJobExecution, stripEvidenceSelectorAndNotes, verifyAlgoDeliverables, verifyCommandExecutionEvidence, verifyQaTestExecution,
+  countFileLines, extractEvidenceLineRanges, findUnresolvedTaskToolGaps, isRecognizedTestCommand, MAX_LINE_CHECK_BYTES,
+  resolveJobExecution, splitCompoundEvidenceRefs, stripEvidenceSelectorAndNotes, verifyAlgoDeliverables, verifyCommandExecutionEvidence, verifyQaTestExecution,
 } from "./evidence.ts";
 import {
   aggregatePendingVerification, buildInheritedCheckSeeds, extractAcceptanceFileRefs, getEffectiveMandateAcceptance,
@@ -302,6 +302,25 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   }
 
   const observedExternalSources = collectObservedExternalSources(observedCalls);
+  const isRepairStage = Boolean(input.stageId && /-r[1-9]\d*-/.test(input.stageId));
+  if (existingMandate && !input.store.isClosed() && (isRepairStage || input.parentHandoffId)) {
+    const seenUrls = new Set(observedExternalSources.map((s) => `${s.kind}:${s.url}`));
+    const priorSameNode = input.store.listHandoffs(existingMandate.id).filter((h) =>
+      h.fromRole === input.role.id
+      && h.mandateRev === existingMandate.rev
+      && (input.nodeId ? h.nodeId === input.nodeId : h.id === input.parentHandoffId)
+      && (isRepairStage || h.id === input.parentHandoffId),
+    );
+    for (const prev of priorSameNode) {
+      for (const src of prev.externalSources ?? []) {
+        const key = `${src.kind}:${src.url}`;
+        if (!seenUrls.has(key)) {
+          seenUrls.add(key);
+          observedExternalSources.push(src);
+        }
+      }
+    }
+  }
   for (const c of input.consultations ?? []) {
     if (c.handoffId) registerAllowedCallId(allowedCallAndHash, c.handoffId);
     if (c.targetRole) { allowedCallAndHash.add(`@${c.targetRole}`); allowedCallAndHash.add(`consultation:${c.targetRole}`); }
@@ -309,7 +328,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   const citedSearchSources: ExternalSourceRecord[] = [], externalThinWarnings: string[] = [];
   const verifiedFacts = [...(input.verifiedFacts ?? [])];
   const lineCountCache = new Map<string, number>();
-  const verifySingleEvidenceRef = (rawRef: string, label: string, fieldKind: "verifiedFacts" | "verificationScope.checks", basis?: VerifiedFact["basis"]): void => {
+  const verifyAtomicEvidenceRef = (rawRef: string, label: string, fieldKind: "verifiedFacts" | "verificationScope.checks", basis?: VerifiedFact["basis"]): void => {
     const ext = verifyExternalEvidenceRef({ rawRef, label, basis, sources: observedExternalSources, validCallIds, observedCalls });
     if (ext.isExternal) {
       if (ext.source.kind === "search") citedSearchSources.push(ext.source);
@@ -317,35 +336,45 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
       return;
     }
     if (matchesAllowedCallOrHash(allowedCallAndHash, rawRef)) return;
-    const lineRange = extractEvidenceLineRange(rawRef);
-    if (lineRange?.malformed) {
+    const lineRanges = extractEvidenceLineRanges(rawRef);
+    if (lineRanges.some((r) => r.malformed)) {
       throw new Error(fieldKind === "verifiedFacts" ? `Invalid verifiedFacts line range "${rawRef}" for ${label}.` : `Unverified ${fieldKind} evidenceRef "${rawRef}" for ${label}: invalid line range.`);
     }
     const stripped = stripEvidenceSelectorAndNotes(rawRef);
     if (stripped) {
       const absTarget = path.resolve(resolvedCwd, stripped);
-      if (absTarget === resolvedCwd && !lineRange && hasValidTool && after.size > 0) return;
+      if (absTarget === resolvedCwd && lineRanges.length === 0 && hasValidTool && after.size > 0) return;
       if (absTarget !== resolvedCwd) {
         const normRel = normalizeRelPath(path.relative(resolvedCwd, absTarget));
         if (normRel && normRel !== ".." && !normRel.startsWith("../") && normRel !== ".omp-enhance" && !normRel.startsWith(".omp-enhance/")) {
           const fileEntry = after.get(normRel);
           const fileAllowed = allowedFilePaths.has(normRel) || (hasValidTool && fileEntry !== undefined);
-          if (fileAllowed && lineRange && fileEntry && fileEntry.byteSize <= MAX_LINE_CHECK_BYTES && existsSync(absTarget)) {
+          if (fileAllowed && lineRanges.length > 0 && fileEntry && fileEntry.byteSize <= MAX_LINE_CHECK_BYTES && existsSync(absTarget)) {
             let totalLines = lineCountCache.get(absTarget);
             if (totalLines === undefined) { totalLines = countFileLines(absTarget); lineCountCache.set(absTarget, totalLines); }
-            if (lineRange.start < 1 || lineRange.end > totalLines) {
-              const span = lineRange.end !== lineRange.start ? `${lineRange.start}-${lineRange.end}` : `${lineRange.start}`;
-              throw new Error(fieldKind === "verifiedFacts"
-                ? `Out-of-bounds verifiedFacts line citation "${rawRef}" for ${label}: line ${span} exceeds "${normRel}" (${totalLines} line${totalLines === 1 ? "" : "s"}).`
-                : `Unverified ${fieldKind} evidenceRef "${rawRef}" for ${label}: out-of-bounds line ${span} exceeds "${normRel}" (${totalLines} line${totalLines === 1 ? "" : "s"}).`);
+            for (const lr of lineRanges) {
+              if (lr.start < 1 || lr.end > totalLines) {
+                const span = lr.end !== lr.start ? `${lr.start}-${lr.end}` : `${lr.start}`;
+                throw new Error(fieldKind === "verifiedFacts"
+                  ? `Out-of-bounds verifiedFacts line citation "${rawRef}" for ${label}: line ${span} exceeds "${normRel}" (${totalLines} line${totalLines === 1 ? "" : "s"}).`
+                  : `Unverified ${fieldKind} evidenceRef "${rawRef}" for ${label}: out-of-bounds line ${span} exceeds "${normRel}" (${totalLines} line${totalLines === 1 ? "" : "s"}).`);
+              }
             }
           }
-          if (fileAllowed || (!lineRange && hasValidTool && afterPaths.some((p) => p.startsWith(`${normRel}/`)))) return;
+          if (fileAllowed || (lineRanges.length === 0 && hasValidTool && afterPaths.some((p) => p.startsWith(`${normRel}/`)))) return;
         }
       }
     }
     const hint = validCallIds.length > 0 ? `valid toolCallIds: ${validCallIds.join(", ")}, accessed external URL, or workspace path[:line]` : "run a verification tool first and cite its toolCallId, accessed URL, artifact sha256, or workspace path[:line]";
     throw new Error(`Unverified ${fieldKind} evidenceRef "${rawRef}" for ${label} (${hint}).`);
+  };
+  const verifySingleEvidenceRef = (rawRef: string, label: string, fieldKind: "verifiedFacts" | "verificationScope.checks", basis?: VerifiedFact["basis"]): void => {
+    const compound = splitCompoundEvidenceRefs(rawRef);
+    if (compound) {
+      for (const seg of compound) verifyAtomicEvidenceRef(seg, label, fieldKind, basis);
+      return;
+    }
+    verifyAtomicEvidenceRef(rawRef, label, fieldKind, basis);
   };
   for (const fact of verifiedFacts) {
     const evidenceRef = fact.evidenceRef?.trim();

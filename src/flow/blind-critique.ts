@@ -15,10 +15,21 @@ import { appendDecisionTrailRow } from "./decision-trail.ts";
 import { executeRoleStep, type FlowObserver, type RoleSessionRunner, type RoleSupervisorConfig } from "./orchestrator.ts";
 
 const HIGH_RISK_PATH_RE = /(?:^|\/)(?:auth|security|crypto|billing|payment|migration|schema|policy|sandbox|permissions)\b/i;
+const PLAIN_DOC_EXT_RE = /\.(?:md|markdown|txt|rst|adoc)$/i;
+const CONTRACT_DOC_BASENAME_RE = /^(?:AGENTS|CLAUDE|SKILL|REPORT)\.md$/i;
 const MAX_LINE_SCAN_BYTES = 512 * 1024;
 const MAX_DIFF_EXCERPT_CHARS = 6_000;
 const RISK_MIN_FILES = 2;
 const RISK_MIN_DIFF_LINES = 40;
+const DOC_RISK_MIN_FILES = 4;
+const DOC_RISK_MIN_DIFF_LINES = 120;
+
+const isPlainProseDoc = (relPath: string): boolean => {
+  const norm = relPath.replaceAll("\\", "/");
+  return PLAIN_DOC_EXT_RE.test(norm)
+    && !CONTRACT_DOC_BASENAME_RE.test(path.posix.basename(norm))
+    && !HIGH_RISK_PATH_RE.test(norm);
+};
 
 export function hasDownstreamIndependentCritic(
   state: FlowMachineState,
@@ -68,7 +79,11 @@ function collectChangedPaths(envelope: HandoffEnvelope): string[] {
   return [...paths];
 }
 
-export function estimateChangedLines(cwd: string, changedPaths: readonly string[]): number {
+export function estimateChangedLines(
+  cwd: string,
+  changedPaths: readonly string[],
+  existingPaths?: ReadonlySet<string>,
+): number {
   if (changedPaths.length === 0) return 0;
   let total = 0;
   const accounted = new Set<string>();
@@ -84,7 +99,10 @@ export function estimateChangedLines(cwd: string, changedPaths: readonly string[
     }
   } catch {}
   for (const rel of changedPaths.slice(0, 32)) {
-    if (accounted.has(rel)) continue;
+    const norm = rel.replaceAll("\\", "/");
+    if (accounted.has(rel) || accounted.has(norm)) continue;
+    // Without Git diff, counting the entire pre-existing prose document exaggerates small edits.
+    if (existingPaths?.has(norm) && isPlainProseDoc(norm)) continue;
     const abs = path.resolve(cwd, rel);
     if (!existsSync(abs)) continue;
     try {
@@ -110,6 +128,7 @@ export interface BlindCritiqueTriggerResult {
 export function evaluateBlindCritiqueTrigger(input: {
   mode?: SoloBlindCritiqueMode;
   cwd: string;
+  store?: EnhanceStore;
   state: FlowMachineState;
   nodeSpec: FlowNodeSpec;
   authorRole: RoleSpec;
@@ -132,7 +151,10 @@ export function evaluateBlindCritiqueTrigger(input: {
   if (mode === "delegated_to_outer_army") {
     return skip("delegated_to_outer_army", true);
   }
-  const changedLines = estimateChangedLines(input.cwd, changedPaths);
+  const baseline = input.store && !input.store.isClosed()
+    ? input.store.getWorkspaceBaseline(input.state.flowId, input.state.mandateId) : null;
+  const existingPaths = baseline ? new Set(baseline.keys()) : undefined;
+  const changedLines = estimateChangedLines(input.cwd, changedPaths, existingPaths);
   if (mode === "always") {
     return {
       shouldCritique: true, delegatedToOuterArmy: false, reason: "policy_always",
@@ -141,9 +163,12 @@ export function evaluateBlindCritiqueTrigger(input: {
   }
   const rt = input.state.nodes[input.nodeSpec.id];
   const hadRealRetry = Boolean(rt?.lastError) || (rt?.triedModels.length ?? 0) > 1;
+  const allPlainDocs = changedPaths.length > 0 && changedPaths.every(isPlainProseDoc);
+  const minFiles = allPlainDocs ? DOC_RISK_MIN_FILES : RISK_MIN_FILES;
+  const minDiffLines = allPlainDocs ? DOC_RISK_MIN_DIFF_LINES : RISK_MIN_DIFF_LINES;
   const signals: string[] = [];
-  if (changedPaths.length >= RISK_MIN_FILES) signals.push(`multi_file:${changedPaths.length}`);
-  if (changedLines >= RISK_MIN_DIFF_LINES) signals.push(`diff_lines:${changedLines}`);
+  if (changedPaths.length >= minFiles) signals.push(`multi_file:${changedPaths.length}`);
+  if (changedLines >= minDiffLines) signals.push(`diff_lines:${changedLines}`);
   if (hadRealRetry) signals.push("prior_retry");
   if (changedPaths.some((p) => HIGH_RISK_PATH_RE.test(p))) signals.push("high_risk_path");
   return {
@@ -218,6 +243,9 @@ function buildBlindCritiqueBrief(
     diffExcerpt,
     "Inspect actual files directly. Return verdict='ready' ONLY if deliverables satisfy goal & acceptance with no concrete defects or hallucinated claims;",
     "otherwise return verdict='rejected' with exact file/line feedbackForUpstream.",
+    "VerificationScope rule: Put ONLY unsatisfied mandate-required acceptance checks or missing mandate-required target runtime environments",
+    "into verificationScope.unchecked / environmentGaps; NEVER list this read-only critic's own lack of shell/git/sha256 tools",
+    "(the host already computes artifact digests) or out-of-scope live actions not required by the mandate — record FYI observations in openRisks instead.",
   ].join("\n");
 }
 
@@ -297,7 +325,7 @@ export async function maybeRunSoloBlindCritique(input: {
   const mode = input.state.spec.policies.soloBlindCritiqueMode ?? "off";
   const trigger = evaluateBlindCritiqueTrigger({
     mode,
-    cwd: input.cwd, state: input.state, nodeSpec: input.nodeSpec, authorRole: input.authorRole,
+    cwd: input.cwd, store: input.store, state: input.state, nodeSpec: input.nodeSpec, authorRole: input.authorRole,
     envelope: input.envelope, attempt: input.attempt, repairRound: input.repairRound, roleOf: input.roleOf,
   });
   if (!trigger.shouldCritique) {

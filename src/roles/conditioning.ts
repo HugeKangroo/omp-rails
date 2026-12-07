@@ -108,7 +108,11 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
         'Cite full URL + section in verifiedFacts[].evidenceRef; mark unverified assumptions basis="executor_inference" in openRisks.',
         'When pausing with verdict="needs_input", do NOT overwrite formal target deliverable paths with tentative multi-option notes.',
       ].join(" "),
-      "VerificationScope rule: Put ONLY unsatisfied required checks or missing prerequisites in verificationScope.unchecked / environmentGaps; put FYI notes in openRisks. Prompt/spec text is NEVER proof.",
+      [
+        "VerificationScope rule: Put ONLY unsatisfied mandate-required checks or missing mandate-required target runtime environments",
+        "in verificationScope.unchecked / environmentGaps; put read-only role tool limits (e.g. no shell/git/sha256, already hashed by host)",
+        "and out-of-scope FYI notes in openRisks. Prompt/spec text is NEVER proof.",
+      ].join(" "),
     ] : []),
     ...(canUse("enhance_mandate") && !canRoleDispatch(role) && !workPackageScope && !isVisionSpecialistRole(role) && mandate && mandate.acceptance.length === 0 && !(mandate.stageDraft?.baseRev === mandate.rev && mandate.stageDraft.acceptance.length > 0) ? ['Acceptance-Draft rule: Mandate acceptance is empty; before editing, call enhance_mandate(action="set", acceptance=[...], constraints=[...]) once to persist measurable stage-draft criteria without changing goal.'] : []),
     ...(role.exit.requiredChecks?.length ? bullets("Required checks (must run and pass before verdict=ready):", role.exit.requiredChecks) : []),
