@@ -431,7 +431,14 @@ describe("Phase 16 — Cross-Domain Extension & Ambiguous-Intent-to-Verifiable-T
     }, undefined, undefined, ctx);
     const badParsed = JSON.parse(String(badRes.content?.[0]?.text ?? "{}"));
     expect(badParsed.status).toBe("rejected_max_rounds");
-    expect(badParsed.finalState?.nodes?.["verify-sim"]?.lastGateEvidence?.exitCode).toBe(1);
+    expect(badParsed.finalState).toBeUndefined();
+    const badStore = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
+    try {
+      const ms = JSON.parse(badStore.getFlowCheckpoint(badParsed.flowId)?.machineStateJson ?? "{}");
+      expect(ms.nodes?.["verify-sim"]?.lastGateEvidence?.exitCode).toBe(1);
+    } finally {
+      badStore.close();
+    }
 
     // Positive control: runner executes real Python solver.py -> deterministic gate passes with zero extra roles needed
     const goodRunner: RoleSessionRunner = {
@@ -455,7 +462,7 @@ describe("Phase 16 — Cross-Domain Extension & Ambiguous-Intent-to-Verifiable-T
       wait: true,
     }, undefined, undefined, ctx);
     expect(goodRes.isError).toBeUndefined();
-    expect(String(goodRes.content?.[0]?.text ?? "")).toContain('"status": "completed"');
+    expect(JSON.parse(String(goodRes.content?.[0]?.text ?? "{}")).status).toBe("completed");
 
     // Promotion: materialize project-local .omp/roles/sim-operator.yaml (trusted loads it; untrusted ignores it)
     const simOperatorYaml = serializeRoleYaml({

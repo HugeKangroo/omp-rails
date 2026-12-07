@@ -51,25 +51,30 @@ export function buildForegroundTaskAnchor(mandate: Mandate | null, flows: readon
   });
 }
 
+const EMBEDDED_CONDITIONING_RE = /\n*<omp-enhance-conditioning>\n[\s\S]*?\n<\/omp-enhance-conditioning>\n*/g;
+
 // Some host adapters replay a previously projected system prompt. Replace only
 // our own complete blocks; another extension may have added blocks after them.
-export function projectForegroundPrompt(existing: readonly unknown[], anchor: string, conditioning?: string): unknown[] {
+export function projectForegroundPrompt(existing: readonly unknown[], anchor: string | null, conditioning?: string): unknown[] {
   const result: unknown[] = [];
   let hasAnchor = false, hasConditioning = false;
   for (const block of existing) {
     if (typeof block === "string" && block.startsWith(`<${anchorType}>\n`) && block.endsWith(`\n</${anchorType}>`)) {
-      if (hasAnchor) continue;
+      if (!anchor || hasAnchor) continue;
       if (conditioning && !hasConditioning) { result.push(conditioning); hasConditioning = true; }
       result.push(anchor);
       hasAnchor = true;
     } else if (typeof block === "string" && block.startsWith("<omp-enhance-conditioning>\n") && block.includes("\n</omp-enhance-conditioning>")) {
       if (conditioning && !hasConditioning) { result.push(conditioning); hasConditioning = true; }
+    } else if (typeof block === "string" && block.includes("<omp-enhance-conditioning>\n") && block.includes("\n</omp-enhance-conditioning>")) {
+      const cleaned = block.replace(EMBEDDED_CONDITIONING_RE, "\n\n").trim();
+      if (cleaned) result.push(cleaned);
     } else {
       result.push(block);
     }
   }
   if (conditioning && !hasConditioning) result.push(conditioning);
-  if (!hasAnchor) result.push(anchor);
+  if (anchor && !hasAnchor) result.push(anchor);
   return result;
 }
 

@@ -19,6 +19,7 @@ import {
   type SchemaKitLike,
 } from "./flow-schema.ts";
 import { executeCancelFlow, executePauseFlow } from "./flow-control.ts";
+import { serializeFlowToolPayload } from "./flow-payload.ts";
 import { executeStartFlowTool } from "./flow-tool-start.ts";
 import { parsePatchObject } from "./graph-dispatch.ts";
 import type { WorkspaceHub } from "./hub.ts";
@@ -32,9 +33,9 @@ const asString = (v: unknown): string | undefined => (typeof v === "string" && v
 const toolResult = (payload: unknown, isError = false) => {
   if (!isError && payload && typeof payload === "object" && "syncReceipt" in payload) {
     const { syncReceipt, ...body } = payload;
-    return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }], details: { syncReceipt } };
+    return { content: [{ type: "text", text: serializeFlowToolPayload(body) }], details: { syncReceipt } };
   }
-  return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], ...(isError ? { isError: true } : {}) };
+  return { content: [{ type: "text", text: serializeFlowToolPayload(payload) }], ...(isError ? { isError: true } : {}) };
 };
 const toolError = (error: unknown) =>
   error instanceof WaitingFlowSteerError ? toolResult({

@@ -500,7 +500,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
       cwd: cwdB, room: roomB,
       getSnapshot: () => ({
         flowId: "flow-tui-b", goal: "远端渲染视频", cwd: cwdB, roleChain: ["algo"], status: "running",
-        startedAt: new Date().toISOString(), endedAt: null, activeStageId: null, entries: [], stages: [], remoteOwnerPid: 98765,
+        startedAt: "2026-01-01T00:00:00.000Z", endedAt: null, activeStageId: null, entries: [], stages: [], remoteOwnerPid: 98765,
       }),
     };
 

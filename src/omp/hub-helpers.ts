@@ -20,6 +20,7 @@ import { buildFlowRecoverySummary, completedStageEnvelopes, flowSnapshotSignatur
 import { reportInventory } from "./delivery-inventory.ts";
 import { dedupeEnvelopes, projectReportDelivery } from "./delivery-projection.ts";
 import { buildRevisionContextLine } from "./flow-delivery.ts";
+import { clipToolText } from "./flow-payload.ts";
 import type { BackgroundFlowSettlement, EmitMessageOptions, ManagedWorkspace } from "./workspace.ts";
 
 const NON_TERMINAL_FLOW_STATUSES = new Set(["running", "waiting_input", "interrupted", "failed"]);
@@ -239,7 +240,8 @@ export function formatFlowEventReport(
 ): string {
   const { targetWs, flowId, mandate, roleChain, result, error } = settlement;
   const status = error ? "failed" : (result?.status ?? "failed"), env = result?.finalEnvelope ?? null;
-  const summary = error ? (error instanceof Error ? error.message : String(error)) : (env?.summary ?? result?.reason ?? status);
+  const rawSummary = error ? (error instanceof Error ? error.message : String(error)) : (env?.summary ?? result?.reason ?? status);
+  const summary = clipToolText(rawSummary, 1_200);
   const isRejectedAudit = status === "completed" && env?.verdict === "rejected";
   const projection = projectReportDelivery({ ws: targetWs, flowId, result, room: snap, rev: mandate.rev, settlingQuestion: Boolean(frozenQuestionKey) });
   const { target, receipts: allEnvs } = projection;
@@ -266,35 +268,55 @@ export function formatFlowEventReport(
   const mergedRef = target?.mergedRef, mergedSha = target?.mergedCommitSha;
   if (target?.unavailable) lines.push(`Delivery target: ${target.unavailable}`);
   if (mergedRef) lines.push(`Delivery ref: ${mergedRef}${mergedSha ? ` (${mergedSha})` : ""}`);
-  if (isRejectedAudit && env?.feedbackForUpstream) lines.push(`Findings: ${env.feedbackForUpstream}`);
-  else if (result?.reason && result.reason !== summary) lines.push(`Detail: ${result.reason}`);
+  if (isRejectedAudit && env?.feedbackForUpstream) lines.push(`Findings: ${clipToolText(env.feedbackForUpstream, 1_200)}`);
+  else if (result?.reason && result.reason !== rawSummary) lines.push(`Detail: ${clipToolText(result.reason, 800)}`);
   if (status === "violation" && !targetWs.store.isClosed()) {
     const boardFindings = targetWs.store.listFlowBoardEvents(flowId).filter((e) => e.kind === "finding").map((e) => e.text.trim()).filter(Boolean);
     if (boardFindings.length > 0) lines.push("Preserved findings (do NOT drop despite violation):", ...boardFindings.slice(-3).map((f) => `- ${f.slice(0, 240)}`));
   }
-  if (env?.artifacts.length) lines.push(`Artifacts: ${env.artifacts.map((a) => `${a.path} [${a.role}]`).join(", ")}`);
-  if (env?.deletedFiles?.length) lines.push(`Deleted files: ${env.deletedFiles.join(", ")}`);
+  if (env?.artifacts.length) {
+    const shownArts = env.artifacts.slice(0, 25).map((a) => `${a.path} [${a.role}]`);
+    if (env.artifacts.length > 25) shownArts.push(`… (+${env.artifacts.length - 25} more)`);
+    lines.push(`Artifacts: ${shownArts.join(", ")}`);
+  }
+  if (env?.deletedFiles?.length) {
+    const shownDel = env.deletedFiles.slice(0, 25);
+    if (env.deletedFiles.length > 25) shownDel.push(`… (+${env.deletedFiles.length - 25} more)`);
+    lines.push(`Deleted files: ${shownDel.join(", ")}`);
+  }
   if (status === "completed") {
     try {
       const hint = reportInventory(targetWs, projection, mandate.acceptance).docDrift();
       if (hint) lines.push(`Doc sync hint (non-blocking): ${hint.summary} Use /coord skill doc-sync for a doc-scoped follow-up. AGENTS.md and CLAUDE.md edits require user approval.`);
     } catch { /* A malformed legacy receipt must not prevent persistence of the settlement. */ }
   }
-  if (env?.verifiedFacts.length) lines.push("Claimed facts (self-reported with evidenceRef):", ...env.verifiedFacts.map((f) => `- ${f.basis === "executor_inference" ? "[executor_inference] " : ""}${f.claim} (evidence: ${f.evidenceRef}${f.impact ? `; impact: ${f.impact}` : ""})`));
-  if (env?.externalSources?.length) lines.push("External sources (host-observed):", ...env.externalSources.map(s => `- ${formatExternalSource(s)}`));
+  if (env?.verifiedFacts.length) {
+    const shownFacts = env.verifiedFacts.slice(0, 16).map((f) => `- ${f.basis === "executor_inference" ? "[executor_inference] " : ""}${clipToolText(f.claim, 260)} (evidence: ${clipToolText(f.evidenceRef, 160)}${f.impact ? `; impact: ${clipToolText(f.impact, 160)}` : ""})`);
+    if (env.verifiedFacts.length > 16) shownFacts.push(`- … (+${env.verifiedFacts.length - 16} more facts in stage transcript)`);
+    lines.push("Claimed facts (self-reported with evidenceRef):", ...shownFacts);
+  }
+  if (env?.externalSources?.length) {
+    const shownExt = env.externalSources.slice(0, 12).map(s => `- ${formatExternalSource(s)}`);
+    if (env.externalSources.length > 12) shownExt.push(`- … (+${env.externalSources.length - 12} more sources)`);
+    lines.push("External sources (host-observed):", ...shownExt);
+  }
   if (aggScope.checked.length > 0 || aggScope.pending.length > 0) {
     const parts: string[] = [];
-    if (aggScope.checked.length) parts.push(`checked=[${aggScope.checked.join(", ")}]`);
-    if (aggScope.pending.length) parts.push(`pending=[${aggScope.pending.join(", ")}]`);
+    if (aggScope.checked.length) parts.push(`checked=[${aggScope.checked.slice(0, 24).join(", ")}]`);
+    if (aggScope.pending.length) parts.push(`pending=[${aggScope.pending.slice(0, 24).join(", ")}]`);
     lines.push(`Verification scope: ${parts.join("; ")}`);
   }
   if (pendingVerification.length > 0) {
     lines.push(
-      `Delivery notice (pending_verification): Pre-checks completed, but end-to-end verification is still pending for [${pendingVerification.join("; ")}]. Lead your reply with what passed pre-checks AND clearly flag these pending items (do NOT open with bare "完成" or claim full target-side acceptance passed). When the missing environment/engine is ready, start a linked follow-up verification with enhance_flow_start(verifyFromFlowId="${flowId}", cwd="${targetWs.cwd}", ...).`,
+      `Delivery notice (pending_verification): Pre-checks completed, but end-to-end verification is still pending for [${pendingVerification.join("; ")}]. Lead your reply with what passed pre-checks AND clearly flag these pending items (do NOT open with bare "完成" or claim full target-side acceptance passed). When the missing environment/engine is ready, start a linked follow-up verification with enhance_flow_start(verifyFromFlowId="${flowId}", ...).`,
     );
   }
   if (env?.reworkCategory) lines.push(`Rework category: ${env.reworkCategory}`);
-  if (env?.openRisks.length) lines.push("Open risks:", ...env.openRisks.map((r) => `- ${r}`));
+  if (env?.openRisks.length) {
+    const shownRisks = env.openRisks.slice(0, 12).map((r) => `- ${clipToolText(r, 240)}`);
+    if (env.openRisks.length > 12) shownRisks.push(`- … (+${env.openRisks.length - 12} more risks)`);
+    lines.push("Open risks:", ...shownRisks);
+  }
   if (status === "waiting_input") {
     const waitingSnap = frozenQuestionKey ? snap : projection.snap?.status === status ? projection.snap : evidenceSnap;
     const waitingNodes = waitingSnap ? collectWaitingNodes(waitingSnap) : [];

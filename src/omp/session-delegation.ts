@@ -6,7 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import type { AuthorizationPause } from "../core/graph-types.ts";
 import { canRoleDelegateTo, extractWriteTargetPaths, isRoleReadOnly, WRITE_TOOLS } from "../core/policy.ts";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { modelSettingsReader } from "./host-adapter.ts";
+import { assessWarmModelSwitch } from "./flow-payload.ts";
 import { modelSupportsVision, resolveModelSpec } from "../core/settings.ts";
 import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, InspectedArtifactRef, RoleSpec } from "../core/types.ts";
 import { AUTH_PAUSE_OPTIONS } from "../flow/auth-pause.ts";
@@ -418,12 +420,17 @@ export async function maybeEscalateSessionToBrain(input: {
   if (!brainModel) return { escalated: false };
   const nextLabel = formatResolvedModelLabel(brainModel, brainSpec);
   if (nextLabel === currentModelLabel) return { escalated: false };
+  const switchCheck = assessWarmModelSwitch(childSession, activeHandle?.modelMeta ?? {}, brainModel);
+  if (!switchCheck.safe) {
+    recordDiagnostic("session:brain_escalation_skipped", switchCheck.reason, { cwd: cur.stepCtx.cwd });
+    return { escalated: false };
+  }
   try {
     await childSession.setModel(brainModel);
     cur.escalatedToBrain = true;
     const visionCapable = modelSupportsVision(brainModel);
     cur.modelLabel = nextLabel; cur.visionCapable = visionCapable;
-    if (activeHandle) { activeHandle.modelLabel = nextLabel; activeHandle.visionCapable = visionCapable; activeHandle.escalatedToBrain = true; }
+    if (activeHandle) { activeHandle.modelLabel = nextLabel; activeHandle.modelMeta = switchCheck.next; activeHandle.visionCapable = visionCapable; activeHandle.escalatedToBrain = true; }
     cur.stepCtx.observer?.onStageModelResolved?.(cur.stageId, nextLabel);
     if (cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
       const reason = (error instanceof Error ? error.message : String(error)).slice(0, 180);

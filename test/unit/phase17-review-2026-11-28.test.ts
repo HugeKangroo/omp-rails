@@ -325,7 +325,12 @@ describe("Phase 17 — Review 2026-11-28 Regression Suite (6 P1 + 4 P2 + Evaluat
       expect(res.status, res.reason).toBe("completed");
       expect(existsSync(path.join(cwd, "product.txt"))).toBe(true);
       expect(readFileSync(path.join(cwd, "product.txt"), "utf8")).toBe(`artifact-${mode}\n`);
-      const previewSha = res.finalState.nodes.preview.commitSha;
+      expect(res.finalState).toBeUndefined();
+      const verifyStore = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
+      const previewSha = (() => {
+        try { return JSON.parse(verifyStore.getFlowCheckpoint(res.flowId)?.machineStateJson ?? "{}").nodes?.preview?.commitSha; }
+        finally { verifyStore.close(); }
+      })();
       expect(typeof previewSha).toBe("string");
       expect(res.mergedCommitSha).toBe(previewSha);
       expect(git(cwd, ["show", `${previewSha}:product.txt`])).toBe(`artifact-${mode}`);

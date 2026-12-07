@@ -9,6 +9,7 @@ import path from "node:path";
 import { hashFileExactSync, type SnapshotEntry } from "../core/fs.ts";
 import type { TurnTracker } from "../core/policy.ts";
 import { modelSettingsReader } from "./host-adapter.ts";
+import { assessWarmModelSwitch, type WarmModelMeta } from "./flow-payload.ts";
 import { modelSupportsVision, resolveModelSpec } from "../core/settings.ts";
 import type { AuthorizationPause } from "../core/graph-types.ts";
 import type {
@@ -42,7 +43,7 @@ export interface WarmSessionSyncState {
 }
 export interface WarmSessionHandle {
   key: string; flowId: string; nodeId: string; roleId: string; cwd: string; session: any;
-  modelLabel: string; visionCapable: boolean | null; turnRef: { current: ActiveTurnBindings }; disposed: boolean;
+  modelLabel: string; modelMeta?: WarmModelMeta; visionCapable: boolean | null; turnRef: { current: ActiveTurnBindings }; disposed: boolean;
   syncedState?: WarmSessionSyncState; escalatedToBrain?: boolean; lastUsedMs?: number;
 }
 
@@ -417,11 +418,17 @@ export class FlowSessionPool implements RoleSessionPoolLike {
     if (!handle) return { switched: false, reason: `No warm session found for node "${nodeId}".` };
     const resolved = Boolean(this.hostCtx?.modelRegistry || this.pi?.modelRegistry) ? resolveModelSpec(nextModelSpec, this.hostCtx, modelSettingsReader(this.pi, this.hostCtx)) : nextModelSpec;
     if (!resolved) return { switched: false, reason: `Could not resolve fallback model "${nextModelSpec}".` };
+    const switchCheck = assessWarmModelSwitch(handle.session, handle.modelMeta ?? {}, resolved);
+    if (!switchCheck.safe) {
+      await this.disposeNode(flowId, nodeId);
+      return { switched: false, reason: switchCheck.reason };
+    }
     try { await handle.session.abort?.(); } catch {}
     if (typeof handle.session?.setModel !== "function") return { switched: false, reason: "Child session does not support in-place setModel()." };
     try {
       await handle.session.setModel(resolved);
       handle.modelLabel = typeof resolved === "string" ? resolved : formatResolvedModelLabel(resolved, nextModelSpec);
+      handle.modelMeta = switchCheck.next;
       if (typeof resolved !== "string") handle.visionCapable = modelSupportsVision(resolved);
       handle.lastUsedMs = Date.now();
       return { switched: true, modelLabel: handle.modelLabel };

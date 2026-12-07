@@ -301,7 +301,7 @@ export function createManagedWorkspace(
           throw error;
         });
       };
-      let result: FlowRunResult;
+      let result: FlowRunResult & { finalState?: unknown };
       try {
         const effRoles = new Map(ws.roles);
         for (const r of execInput.roles) effRoles.set(r.id, r);
@@ -371,7 +371,8 @@ export function createManagedWorkspace(
       }
       const settled = await settle(result);
       if (settled?.sync?.deliveryState) return settled.sync;
-      return { ...result, ...settled?.sync, ...(settled?.questionKey ? { questionKey: settled.questionKey } : {}) };
+      const { finalState: _finalState, ...publicResult } = result;
+      return { ...publicResult, ...settled?.sync, ...(settled?.questionKey ? { questionKey: settled.questionKey } : {}) };
     })().finally(() => ws.syncStatusBar(fCtx));
     inFlightTasks.add(taskPromise);
     void taskPromise.finally(() => { inFlightTasks.delete(taskPromise); }).catch(() => {});

@@ -24,6 +24,7 @@ import {
   sanitizeHostError, startStallWatchdog, syncWarmConditioningDelta, turnFailedOrAborted, type WarmSessionHandle,
 } from "./session-pool.ts";
 import { projectStageContext } from "./task-anchor.ts";
+import { assessWarmModelSwitch, extractModelMeta } from "./flow-payload.ts";
 import { resolveAgentInheritanceProfile, withChildSessionReentryGuard } from "./agent-inheritance.ts";
 import { buildSpawnSubagentsTool, classifyPolicyAuthorization, cleanupStageTempDir, createStageTempDir, executeDelegatedWorkPackage, extractAllowedExternalReadPaths, inspectChildRuntimeTools, maybeEscalateSessionToBrain, resolveForwardedHostTools } from "./session-delegation.ts";
 import { asVerifiedFacts, buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
@@ -122,12 +123,21 @@ export function createOmpRoleSessionRunner(
       const allowedTools = compiledAuthority.allowedTools;
       const stageId = stepCtx.stageId ?? `${stepCtx.role.id}-${Date.now()}`, pool = stepCtx.sessionPool instanceof FlowSessionPool ? stepCtx.sessionPool : null;
       const nodeKeyId = stepCtx.sessionSlotId ?? stepCtx.nodeId ?? stepCtx.role.id;
+      const reader = modelSettingsReader(pi, hostCtx);
+      const { model: defaultModel, thinkingLevel } = resolveRoleRuntimeConfig(stepCtx.role, reader, hostCtx, settings);
+      const overrideModel = stepCtx.modelOverride ? resolveModelSpec(stepCtx.modelOverride, hostCtx, reader) : undefined;
+      const model = overrideModel ?? defaultModel;
+      let modelLabel = formatResolvedModelLabel(model, stepCtx.modelOverride ?? stepCtx.role.model ?? "default");
       let warmHandle = stepCtx.reuseSession && pool && stepCtx.flowId ? pool.checkoutWarm(stepCtx.flowId, nodeKeyId, stepCtx.cwd) : null;
+      let warmSwitchCheck = warmHandle && model ? assessWarmModelSwitch(warmHandle.session, warmHandle.modelMeta ?? {}, model) : null;
       if (warmHandle) {
         const existingTools = inspectChildRuntimeTools(warmHandle.session);
-        if (existingTools && allowedTools.some((t) => !existingTools.includes(t))) {
+        const unsafeModel = Boolean(warmSwitchCheck && !warmSwitchCheck.safe);
+        if ((existingTools && allowedTools.some((t) => !existingTools.includes(t))) || unsafeModel) {
+          if (warmSwitchCheck && !warmSwitchCheck.safe) recordDiagnostic("session:warm_model_switch", warmSwitchCheck.reason, { cwd: stepCtx.cwd });
           await pool?.disposeNode(stepCtx.flowId!, nodeKeyId);
           warmHandle = null;
+          warmSwitchCheck = null;
         }
       }
       let childSession: any = null, stalledInfo: { idleSec: number } | null = null;
@@ -299,11 +309,6 @@ export function createOmpRoleSessionRunner(
         }
       };
 
-      const reader = modelSettingsReader(pi, hostCtx);
-      const { model: defaultModel, thinkingLevel } = resolveRoleRuntimeConfig(stepCtx.role, reader, hostCtx, settings);
-      const overrideModel = stepCtx.modelOverride ? resolveModelSpec(stepCtx.modelOverride, hostCtx, reader) : undefined;
-      const model = overrideModel ?? defaultModel;
-      let modelLabel = formatResolvedModelLabel(model, stepCtx.modelOverride ?? stepCtx.role.model ?? "default");
       let activeHandle: WarmSessionHandle | null = warmHandle;
       bindings.modelLabel = modelLabel; bindings.visionCapable = warmHandle ? warmHandle.visionCapable : modelSupportsVision(model);
 
@@ -311,9 +316,15 @@ export function createOmpRoleSessionRunner(
         childSession = warmHandle.session;
         modelLabel = warmHandle.modelLabel; bindings.modelLabel = modelLabel;
         if (typeof childSession.setActiveTools === "function") { try { await childSession.setActiveTools(allowedTools); } catch {} }
-        const desiredWarmModel = overrideModel ?? (warmHandle.escalatedToBrain ? defaultModel : undefined);
-        if (desiredWarmModel && typeof childSession.setModel === "function") {
-          try { await childSession.setModel(desiredWarmModel); modelLabel = formatResolvedModelLabel(desiredWarmModel, stepCtx.modelOverride ?? stepCtx.role.model ?? "default"); warmHandle.modelLabel = modelLabel; warmHandle.visionCapable = modelSupportsVision(desiredWarmModel); warmHandle.escalatedToBrain = Boolean(overrideModel); bindings.modelLabel = modelLabel; bindings.visionCapable = warmHandle.visionCapable; } catch {}
+        const shouldHotSwitch = Boolean(model && warmSwitchCheck?.safe && (!warmSwitchCheck.unchanged || warmHandle.escalatedToBrain || Boolean(overrideModel)));
+        if (shouldHotSwitch && model && typeof childSession.setModel === "function") {
+          try {
+            await childSession.setModel(model);
+            modelLabel = formatResolvedModelLabel(model, stepCtx.modelOverride ?? stepCtx.role.model ?? "default");
+            warmHandle.modelLabel = modelLabel; warmHandle.modelMeta = extractModelMeta(model);
+            warmHandle.visionCapable = modelSupportsVision(model); warmHandle.escalatedToBrain = Boolean(overrideModel);
+            bindings.modelLabel = modelLabel; bindings.visionCapable = warmHandle.visionCapable;
+          } catch {}
         }
         stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
       } else {
@@ -426,7 +437,10 @@ export function createOmpRoleSessionRunner(
           }
         }
         if (pool && stepCtx.flowId) {
-          activeHandle = { key: `${stepCtx.flowId}::${nodeKeyId}`, flowId: stepCtx.flowId, nodeId: nodeKeyId, roleId: stepCtx.role.id, cwd: stepCtx.cwd, session: childSession, modelLabel, visionCapable: bindings.visionCapable, turnRef, disposed: false };
+          activeHandle = {
+            key: `${stepCtx.flowId}::${nodeKeyId}`, flowId: stepCtx.flowId, nodeId: nodeKeyId, roleId: stepCtx.role.id, cwd: stepCtx.cwd,
+            session: childSession, modelLabel, modelMeta: extractModelMeta(model), visionCapable: bindings.visionCapable, turnRef, disposed: false,
+          };
           recordWarmConditioningBaseline(activeHandle, stepCtx);
         }
       }

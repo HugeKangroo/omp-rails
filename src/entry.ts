@@ -203,7 +203,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       if (fgPhase && ws.settings.showStatusBar) {
         try { ctx?.ui?.setStatus?.("omp-enhance", `enhance:${role.id} [${fgPhase.badge}]`); } catch {}
       }
-      return { systemPrompt: anchor ? projectForegroundPrompt(existing, anchor, block) : [...existing, block] };
+      return { systemPrompt: projectForegroundPrompt(existing, anchor ?? null, block) };
     } catch (err) {
       recordDiagnostic("entry:before_agent_start", "Conditioning hook failed", { cwd: ctx?.cwd, error: err });
       return undefined;
