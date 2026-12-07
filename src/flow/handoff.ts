@@ -437,7 +437,13 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   if (input.verdict === "ready" && !input.isConsultation) {
     const coverageSpecs = [...(input.role.exit.expectedCoverage ?? []), ...(input.expectedCoverage ?? [])];
     if (coverageSpecs.length > 0) verifyDeliverableCoverage(resolvedCwd, coverageSpecs, normalizedScope);
-    verifyEvidenceGapConsistency(resolvedCwd, observedCalls, verifiedFacts, summary, normalizedScope, [...(input.role.exit.evidenceContracts ?? []), ...(input.evidenceContracts ?? [])]);
+    const evidenceContracts = [...(input.role.exit.evidenceContracts ?? []), ...(input.evidenceContracts ?? [])];
+    const hasStructuredJsonEvidence = evidenceContracts.length > 0
+      || observedCalls.some((c) => Boolean(c.outputSnippet?.includes("{")) || (c.touchedPaths ?? []).some((p) => p.toLowerCase().endsWith(".json")))
+      || verifiedFacts.some((f) => f.evidenceRef.toLowerCase().includes(".json"));
+    if (hasStructuredJsonEvidence) {
+      verifyEvidenceGapConsistency(resolvedCwd, observedCalls, verifiedFacts, summary, normalizedScope, evidenceContracts);
+    }
     verifyAcceptanceDeliverables({
       cwd: resolvedCwd, mandate, afterPaths, artifacts, observedCalls, verifiedFacts, scope: normalizedScope, nodeId: input.nodeId, roleId: input.role.id,
       nodeAcceptance: input.nodeAcceptance, readOnly: isRoleReadOnly(input.role), includeUserGlobal: input.isFinalContractStage ?? (input.toTarget === undefined || input.toTarget === "user"),
@@ -461,10 +467,13 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
       verifyTextOnlyVisualConsultations({ cwd: resolvedCwd, roleId: input.role.id, artifacts, consultations: input.consultations, baselineSnapshot: input.baselineSnapshot, explicitRelPaths, afterPaths, mandateScopeText, summary, verifiedFacts, scope: normalizedScope });
     }
   }
-  const extraRisks: string[] = evaluateCreativeMediaIntegrity({
-    cwd: resolvedCwd, verdict: input.verdict, isConsultation: input.isConsultation, mandateScopeText,
-    baselineSnapshot: input.baselineSnapshot, turnChangedSet, deletedSet,
-  });
+  const touchesMediaPath = [...turnChangedSet, ...deletedSet].some((p) => CREATIVE_MEDIA_EXT_RE.test(p));
+  const extraRisks: string[] = touchesMediaPath
+    ? evaluateCreativeMediaIntegrity({
+        cwd: resolvedCwd, verdict: input.verdict, isConsultation: input.isConsultation, mandateScopeText,
+        baselineSnapshot: input.baselineSnapshot, turnChangedSet, deletedSet,
+      })
+    : [];
   if (externalConcurrentSet.size > 0) {
     const extList = [...externalConcurrentSet].sort();
     extraRisks.push(`External concurrent workspace change(s) observed during read-only turn: ${extList.join(", ")}`);

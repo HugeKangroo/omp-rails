@@ -156,39 +156,60 @@ test("non-Git auto_by_risk fast-passes small edits to existing plain prose docs 
     artifacts: paths.map((p) => ({ path: p, sha256: "abc", byteSize: 100, role: "changed" as const })),
   });
 
-  // 1) Editing 2 existing 260-line plain prose .md docs -> fast-passes without triggering diff_lines=520!
+  // 1) Editing 2 existing 260-line plain prose .md docs -> light tier fast-passes without blind critique!
   const twoDocs = evaluateBlindCritiqueTrigger({
     mode: "auto", cwd, store, state, nodeSpec, authorRole: worker, envelope: envFor(["guide.md", "notes.md"]),
     attempt: 1, repairRound: 0, roleOf,
   });
   expect(twoDocs.shouldCritique).toBe(false);
-  expect(twoDocs.reason).toBe("low_risk_fast_pass");
+  expect(twoDocs.executionTier).toBe("light");
+  expect(twoDocs.reason).toBe("light_task_tier");
 
-  // 2) Contract doc AGENTS.md -> still triggers critique even alone or with 1 doc!
-  const contractDoc = evaluateBlindCritiqueTrigger({
-    mode: "auto", cwd, store, state, nodeSpec, authorRole: worker, envelope: envFor(["guide.md", "AGENTS.md"]),
-    attempt: 1, repairRound: 0, roleOf,
-  });
-  expect(contractDoc.shouldCritique).toBe(true);
-
-  // 3) 2 small code files -> still triggers multi_file:2!
-  const twoCode = evaluateBlindCritiqueTrigger({
-    mode: "auto", cwd, store, state, nodeSpec, authorRole: worker, envelope: envFor(["a.ts", "b.ts"]),
-    attempt: 1, repairRound: 0, roleOf,
-  });
-  expect(twoCode.shouldCritique).toBe(true);
-  expect(twoCode.riskSignals).toContain("multi_file:2");
-
-  // 4) Brand-new 150-line prose doc -> still triggers diff_lines!
+  // 2) Brand-new 150-line plain prose doc -> still stays in light tier (no heavy blind critique on everyday prose docs)!
   writeFileSync(path.join(cwd, "brand-new.md"), Array.from({ length: 150 }, (_, i) => `New ${i}`).join("\n") + "\n");
   const newLargeDoc = evaluateBlindCritiqueTrigger({
     mode: "auto", cwd, store, state, nodeSpec, authorRole: worker, envelope: envFor(["brand-new.md"]),
     attempt: 1, repairRound: 0, roleOf,
   });
-  expect(newLargeDoc.shouldCritique).toBe(true);
-  expect(newLargeDoc.riskSignals.some((s) => s.startsWith("diff_lines:"))).toBe(true);
+  expect(newLargeDoc.shouldCritique).toBe(false);
+  expect(newLargeDoc.executionTier).toBe("light");
 
-  // 5) Reviewer conditioning explicitly excludes read-only tool limits from unchecked/environmentGaps.
+  // 3) Contract doc AGENTS.md -> escalates to strict tier and triggers critique even alone!
+  const contractDoc = evaluateBlindCritiqueTrigger({
+    mode: "auto", cwd, store, state, nodeSpec, authorRole: worker, envelope: envFor(["AGENTS.md"]),
+    attempt: 1, repairRound: 0, roleOf,
+  });
+  expect(contractDoc.shouldCritique).toBe(true);
+  expect(contractDoc.executionTier).toBe("strict");
+  expect(contractDoc.riskSignals).toContain("contract_doc");
+
+  // 4) 2 small code files -> strict tier + triggers multi_file:2!
+  const twoCode = evaluateBlindCritiqueTrigger({
+    mode: "auto", cwd, store, state, nodeSpec, authorRole: worker, envelope: envFor(["a.ts", "b.ts"]),
+    attempt: 1, repairRound: 0, roleOf,
+  });
+  expect(twoCode.shouldCritique).toBe(true);
+  expect(twoCode.executionTier).toBe("strict");
+  expect(twoCode.riskSignals).toContain("multi_file:2");
+
+  // 5) High-risk prose path (auth/policy.md) -> escalates to strict tier and triggers high_risk_path!
+  const highRiskDoc = evaluateBlindCritiqueTrigger({
+    mode: "auto", cwd, store, state, nodeSpec, authorRole: worker, envelope: envFor(["auth/policy.md"]),
+    attempt: 1, repairRound: 0, roleOf,
+  });
+  expect(highRiskDoc.shouldCritique).toBe(true);
+  expect(highRiskDoc.executionTier).toBe("strict");
+  expect(highRiskDoc.riskSignals).toContain("high_risk_path");
+
+  // 6) Explicit policy mode="always" still critiques even plain prose docs!
+  const forced = evaluateBlindCritiqueTrigger({
+    mode: "always", cwd, store, state, nodeSpec, authorRole: worker, envelope: envFor(["guide.md"]),
+    attempt: 1, repairRound: 0, roleOf,
+  });
+  expect(forced.shouldCritique).toBe(true);
+  expect(forced.executionTier).toBe("strict");
+
+  // 7) Reviewer conditioning explicitly excludes read-only tool limits from unchecked/environmentGaps.
   const reviewerBlock = renderConditioningBlock({ role: roles.get("reviewer")!, mandate, epistemicItems: [], upstreamHandoff: null });
   expect(reviewerBlock).toContain("read-only role tool limits");
   expect(reviewerBlock).toContain("openRisks");

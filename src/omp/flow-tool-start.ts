@@ -172,8 +172,16 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
         ...(followup.sourcePreview ? { sourcePreview: followup.sourcePreview, artifactIntegrityTarget: "main_workspace" } : {}),
       }
       : (supersedesFlowId && crossLineage ? { verifiedSourceFlowId: supersedesFlowId, hasArtifactDrift: crossLineage.hasArtifactDrift } : {});
+    const hasExplicitContract = Boolean(
+      followup || supersedesFlowId || reqCoverage?.length || reqContracts?.length || reqAssertions?.length,
+    );
     const decorated = decorateFlowDeliveryPayload(
-      { ...(started as object), compiledDispatch: buildCompiledDispatchSummary(spec, effValidation), ...meta, ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) },
+      {
+        ...(started as object),
+        compiledDispatch: buildCompiledDispatchSummary(spec, effValidation, { roles, hasExplicitVerificationContract: hasExplicitContract }),
+        ...meta,
+        ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}),
+      },
       { ...(effInheritedChecks?.length ? { inheritedChecks: effInheritedChecks } : {}), independentRoles: collectIndependentRoleIds(targetWs.roles) },
     );
     return toolResult(

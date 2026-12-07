@@ -5,6 +5,7 @@ import type {
 import { isInternalRole } from "../core/policy.ts";
 import { mergeExitContracts } from "../core/scope.ts";
 import type { RoleSpec } from "../core/types.ts";
+import { classifyDispatchTierHint, type DispatchTierHint } from "../flow/execution-tier.ts";
 import {
   compileContractParallelVerify, compileExperimentLoop, compileFanOutJoin, compileInterrogateGraph, compileLinearChain,
   normalizePolicies, validateFlowGraph, type FanOutShardInput,
@@ -250,13 +251,25 @@ export function formatGraphWavesSummary(spec: FlowGraphSpec, validation: GraphVa
     .join(" → ");
 }
 
-export function buildCompiledDispatchSummary(spec: FlowGraphSpec, validation: GraphValidationResult): {
-  preset: string; waves: string[][];
+export function buildCompiledDispatchSummary(
+  spec: FlowGraphSpec,
+  validation: GraphValidationResult,
+  opts?: { roles?: readonly RoleSpec[]; hasExplicitVerificationContract?: boolean },
+): {
+  preset: string; waves: string[][]; executionTierHint?: DispatchTierHint;
   nodes: Array<{ id: string; kind: string; role?: string; dependsOn: string[]; writableScope?: string[]; brief?: string }>;
 } {
+  const executionTierHint = opts?.roles
+    ? classifyDispatchTierHint({
+        spec,
+        roles: opts.roles,
+        hasExplicitVerificationContract: opts.hasExplicitVerificationContract,
+      })
+    : undefined;
   return {
     preset: spec.preset ?? "custom",
     waves: validation.waves.map((w) => [...w]),
+    ...(executionTierHint ? { executionTierHint } : {}),
     nodes: spec.nodes.map((n) => {
       const rawBrief = typeof n.brief === "string" ? n.brief.trim() : (n.brief?.owns?.trim() ?? "");
       return {

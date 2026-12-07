@@ -12,24 +12,20 @@ import type {
   HandoffEnvelope, Mandate, RoleSpec, SoloBlindCritiqueMode, UsageSummary,
 } from "../core/types.ts";
 import { appendDecisionTrailRow } from "./decision-trail.ts";
+import {
+  classifyTaskExecutionTier,
+  hasMandateVerificationContract,
+  isContractDocPath,
+  isHighRiskPath,
+  isPlainProseDocPath,
+  type TaskExecutionTier,
+} from "./execution-tier.ts";
 import { executeRoleStep, type FlowObserver, type RoleSessionRunner, type RoleSupervisorConfig } from "./orchestrator.ts";
 
-const HIGH_RISK_PATH_RE = /(?:^|\/)(?:auth|security|crypto|billing|payment|migration|schema|policy|sandbox|permissions)\b/i;
-const PLAIN_DOC_EXT_RE = /\.(?:md|markdown|txt|rst|adoc)$/i;
-const CONTRACT_DOC_BASENAME_RE = /^(?:AGENTS|CLAUDE|SKILL|REPORT)\.md$/i;
 const MAX_LINE_SCAN_BYTES = 512 * 1024;
 const MAX_DIFF_EXCERPT_CHARS = 6_000;
 const RISK_MIN_FILES = 2;
 const RISK_MIN_DIFF_LINES = 40;
-const DOC_RISK_MIN_FILES = 4;
-const DOC_RISK_MIN_DIFF_LINES = 120;
-
-const isPlainProseDoc = (relPath: string): boolean => {
-  const norm = relPath.replaceAll("\\", "/");
-  return PLAIN_DOC_EXT_RE.test(norm)
-    && !CONTRACT_DOC_BASENAME_RE.test(path.posix.basename(norm))
-    && !HIGH_RISK_PATH_RE.test(norm);
-};
 
 export function hasDownstreamIndependentCritic(
   state: FlowMachineState,
@@ -102,7 +98,7 @@ export function estimateChangedLines(
     const norm = rel.replaceAll("\\", "/");
     if (accounted.has(rel) || accounted.has(norm)) continue;
     // Without Git diff, counting the entire pre-existing prose document exaggerates small edits.
-    if (existingPaths?.has(norm) && isPlainProseDoc(norm)) continue;
+    if (existingPaths?.has(norm) && isPlainProseDocPath(norm)) continue;
     const abs = path.resolve(cwd, rel);
     if (!existsSync(abs)) continue;
     try {
@@ -119,6 +115,7 @@ export function estimateChangedLines(
 export interface BlindCritiqueTriggerResult {
   shouldCritique: boolean;
   delegatedToOuterArmy: boolean;
+  executionTier?: TaskExecutionTier;
   reason: string;
   riskSignals: string[];
   changedPaths: string[];
@@ -151,29 +148,53 @@ export function evaluateBlindCritiqueTrigger(input: {
   if (mode === "delegated_to_outer_army") {
     return skip("delegated_to_outer_army", true);
   }
-  const baseline = input.store && !input.store.isClosed()
-    ? input.store.getWorkspaceBaseline(input.state.flowId, input.state.mandateId) : null;
-  const existingPaths = baseline ? new Set(baseline.keys()) : undefined;
-  const changedLines = estimateChangedLines(input.cwd, changedPaths, existingPaths);
   if (mode === "always") {
+    const baseline = input.store && !input.store.isClosed()
+      ? input.store.getWorkspaceBaseline(input.state.flowId, input.state.mandateId) : null;
+    const existingPaths = baseline ? new Set(baseline.keys()) : undefined;
+    const changedLines = estimateChangedLines(input.cwd, changedPaths, existingPaths);
     return {
-      shouldCritique: true, delegatedToOuterArmy: false, reason: "policy_always",
+      shouldCritique: true, delegatedToOuterArmy: false, executionTier: "strict", reason: "policy_always",
       riskSignals: ["policy:always"], changedPaths, changedLines,
     };
   }
   const rt = input.state.nodes[input.nodeSpec.id];
   const hadRealRetry = Boolean(rt?.lastError) || (rt?.triedModels.length ?? 0) > 1;
-  const allPlainDocs = changedPaths.length > 0 && changedPaths.every(isPlainProseDoc);
-  const minFiles = allPlainDocs ? DOC_RISK_MIN_FILES : RISK_MIN_FILES;
-  const minDiffLines = allPlainDocs ? DOC_RISK_MIN_DIFF_LINES : RISK_MIN_DIFF_LINES;
+  const mandate = input.store && !input.store.isClosed()
+    ? input.store.getMandate(input.state.mandateId) : null;
+  const hasNodeContract = Boolean(
+    (input.nodeSpec.expectedCoverage?.length ?? 0) > 0
+    || (input.nodeSpec.evidenceContracts?.length ?? 0) > 0
+    || (input.nodeSpec.checkAssertions?.length ?? 0) > 0,
+  );
+  const topLevelNodes = input.state.spec.nodes.filter((n) => !isWorkPackageNodeSpec(n));
+  const tierResult = classifyTaskExecutionTier({
+    role: input.authorRole,
+    changedPaths,
+    isMultiRoleOrGraph: topLevelNodes.length > 1,
+    hasExplicitVerificationContract: hasNodeContract || hasMandateVerificationContract(mandate),
+    hasPriorRetry: hadRealRetry,
+  });
+  if (tierResult.tier === "light") {
+    return {
+      shouldCritique: false, delegatedToOuterArmy: false, executionTier: "light",
+      reason: "light_task_tier", riskSignals: [], changedPaths, changedLines: 0,
+    };
+  }
+  const baseline = input.store && !input.store.isClosed()
+    ? input.store.getWorkspaceBaseline(input.state.flowId, input.state.mandateId) : null;
+  const existingPaths = baseline ? new Set(baseline.keys()) : undefined;
+  const changedLines = estimateChangedLines(input.cwd, changedPaths, existingPaths);
   const signals: string[] = [];
-  if (changedPaths.length >= minFiles) signals.push(`multi_file:${changedPaths.length}`);
-  if (changedLines >= minDiffLines) signals.push(`diff_lines:${changedLines}`);
+  if (changedPaths.length >= RISK_MIN_FILES) signals.push(`multi_file:${changedPaths.length}`);
+  if (changedLines >= RISK_MIN_DIFF_LINES) signals.push(`diff_lines:${changedLines}`);
   if (hadRealRetry) signals.push("prior_retry");
-  if (changedPaths.some((p) => HIGH_RISK_PATH_RE.test(p))) signals.push("high_risk_path");
+  if (changedPaths.some(isHighRiskPath)) signals.push("high_risk_path");
+  if (changedPaths.some(isContractDocPath)) signals.push("contract_doc");
   return {
     shouldCritique: signals.length > 0,
     delegatedToOuterArmy: false,
+    executionTier: "strict",
     reason: signals.length > 0 ? `risk:${signals.join(",")}` : "low_risk_fast_pass",
     riskSignals: signals,
     changedPaths,
