@@ -192,7 +192,12 @@ export async function watchBackgroundJob(input: WatchBackgroundJobInput): Promis
     try {
       raced = await Promise.race([
         pollDuringEval.then((job) => ({ kind: "finished" as const, job })),
-        input.inspector!.evaluatePulse(pulse, input.supervisorRole!, pulseAc.signal).then((decision) => ({ kind: "decision" as const, decision })).catch(() => ({ kind: "decision" as const, decision: null })),
+        input.inspector!.evaluatePulse(pulse, input.supervisorRole!, pulseAc.signal)
+          .then((decision) => ({ kind: "decision" as const, decision }))
+          .catch((err) => {
+            recordDiagnostic("supervisor:eval_error", `Supervisor job pulse evaluation failed for ${input.jobId}`, { error: err });
+            return { kind: "decision" as const, decision: null };
+          }),
       ]);
     } finally {
       pollStopped = true; pulseAc.abort(); input.signal?.removeEventListener("abort", onExtJobAbort);
@@ -358,7 +363,10 @@ export async function runWithSessionSupervisor<T>(
         settled.then((result) => ({ kind: "settled" as const, result })),
         input.inspector.evaluatePulse(pulse, input.supervisorRole, pulseAc.signal)
           .then((decision) => ({ kind: "decision" as const, decision }))
-          .catch(() => ({ kind: "decision" as const, decision: null })),
+          .catch((err) => {
+            recordDiagnostic("supervisor:eval_error", "Supervisor session pulse evaluation failed", { error: err });
+            return { kind: "decision" as const, decision: null };
+          }),
       ]);
     } finally {
       pulseAc.abort();
@@ -408,12 +416,18 @@ export async function runWithSessionSupervisor<T>(
     if (dec.action === "abort") {
       if (isSettled) return unwrapSettled(await settled);
       aborted = dec;
-      try { await input.onAbort?.(); } catch {}
+      try {
+        await input.onAbort?.();
+      } catch (err) {
+        recordDiagnostic("supervisor:abort_error", `Supervisor onAbort hook failed: ${dec.reason}`, { error: err });
+        aborted = { ...dec, reason: `${dec.reason} (onAbort failed: ${err instanceof Error ? err.message : String(err)})` };
+      }
       const result = await settled;
       return { result: result.ok ? result.value : null, decisions, aborted };
     }
     if (dec.action === "steer" && !isSettled) {
-      try { await input.onSteer?.(dec.steerMessage || dec.reason); } catch {}
+      try { await input.onSteer?.(dec.steerMessage || dec.reason); }
+      catch (err) { recordDiagnostic("supervisor:steer_error", `Supervisor onSteer hook failed: ${dec.reason}`, { error: err }); }
     }
     nextWaitMs = clamp(dec.nextCheckSec * 1000, minIntervalMs, maxIntervalMs);
   }

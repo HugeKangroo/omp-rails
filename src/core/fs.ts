@@ -3,6 +3,7 @@ import { DEFAULT_SKIP_DIRS, type GitFiles, hasWorkspaceParents, listGitFilesSync
 export { getGitHeadShaSync, listGitDirtyPathsSync, resolveGitRootSync } from "./git-files.ts";
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import path from "node:path";
+import { recordDiagnostic } from "./diagnostics.ts";
 import { verifyReadRange, type ReadRangeMeta } from "./read-coverage.ts";
 import type { ArtifactDigestKind, ReadDigest, RolePermissions } from "./types.ts";
 
@@ -352,7 +353,8 @@ export function snapshotProtectedFiles(cwd: string, before: ReadonlyMap<string, 
   for (const [rel, e] of before) {
     if (e.digestKind === "symlink" || e.byteSize > MAX_PROTECTED_BACKUP_FILE_BYTES || !matchesGlobList(rel, protectedGlobs)) continue;
     if (total + e.byteSize > MAX_PROTECTED_BACKUP_TOTAL_BYTES) break;
-    try { const buf = readFileSync(path.join(cwd, rel)); backup.set(rel, buf); total += buf.byteLength; } catch {}
+    try { const buf = readFileSync(path.join(cwd, rel)); backup.set(rel, buf); total += buf.byteLength; }
+    catch (err) { recordDiagnostic("fs:protected_backup", `Failed to back up protected file "${rel}"`, { cwd, error: err }); }
   }
   return backup;
 }
@@ -360,11 +362,17 @@ export function restoreProtectedFiles(cwd: string, before: ReadonlyMap<string, S
   if (!protectedGlobs.length || protectedGlobs.includes("**")) return [];
   const canRb = (rel: string): boolean => !attributableDigests || (attributableDigests.has(rel) && (after.get(rel)?.sha256 ?? null) === attributableDigests.get(rel));
   const restored: string[] = [], diff = diffSnapshots(before, after);
-  for (const rel of diff.added) { if (matchesGlobList(rel, protectedGlobs) && canRb(rel)) { try { rmSync(path.join(cwd, rel), { force: true }); restored.push(rel); } catch {} } }
+  for (const rel of diff.added) {
+    if (matchesGlobList(rel, protectedGlobs) && canRb(rel)) {
+      try { rmSync(path.join(cwd, rel), { force: true }); restored.push(rel); }
+      catch (err) { recordDiagnostic("fs:protected_restore", `Failed to remove added protected file "${rel}"`, { cwd, error: err }); }
+    }
+  }
   for (const rel of [...diff.modified, ...diff.deleted]) {
     if (!matchesGlobList(rel, protectedGlobs) || !canRb(rel)) continue;
     const orig = backup.get(rel); if (!orig) continue;
-    try { const full = path.join(cwd, rel); mkdirSync(path.dirname(full), { recursive: true }); writeFileSync(full, orig); restored.push(rel); } catch {}
+    try { const full = path.join(cwd, rel); mkdirSync(path.dirname(full), { recursive: true }); writeFileSync(full, orig); restored.push(rel); }
+    catch (err) { recordDiagnostic("fs:protected_restore", `Failed to restore protected file "${rel}"`, { cwd, error: err }); }
   }
   return restored.sort();
 }

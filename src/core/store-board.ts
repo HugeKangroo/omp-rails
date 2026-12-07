@@ -10,8 +10,8 @@ import {
   buildLiveTtlTakeoverReason, computeLeaseExpiresIso, DEFAULT_LEASE_TTL_MS, hasTable, inferStoreCwd, isLeaseHolderAlive,
   isLiveOwnerTtlTakeover, isProcessAliveWithToken, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery,
   type MandateRow, MAX_ARCHIVED_FLOW_RUNS, mergeSteerLists, mergeSteersIntoSnapshotJson, mutateMachineStateForInterrupt,
-  mutateSnapshotForInterrupt, ProjectBusyError, type ProjectFlowLease, safeParseObject, type SaveFlowCheckpointOptions,
-  toFlowCheckpoint, toLease, toMandate,
+  mutateSnapshotForInterrupt, parseSnapshotObjectOrThrow, ProjectBusyError, type ProjectFlowLease, safeParseObject,
+  type SaveFlowCheckpointOptions, toFlowCheckpoint, toLease, toMandate,
 } from "./store-schema.ts";
 
 export interface BoardEventRow {
@@ -131,8 +131,16 @@ export function runAcquireScopedLeaseTx(
 export function findFlowLeaseRow(db: Database, flowId: string): LeaseRow | null {
   if (!hasTable(db, "project_leases")) return null;
   return (db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow' AND flow_id = ?").get(flowId) as LeaseRow | null)
-    ?? (db.query("SELECT * FROM project_leases WHERE flow_id = ? LIMIT 1").get(flowId) as LeaseRow | null)
-    ?? (db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow'").get() as LeaseRow | null);
+    ?? (db.query("SELECT * FROM project_leases WHERE flow_id = ? LIMIT 1").get(flowId) as LeaseRow | null);
+}
+export function findActiveProjectLeaseRow(db: Database): LeaseRow | null {
+  if (!hasTable(db, "project_leases")) return null;
+  return db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow'").get() as LeaseRow | null;
+}
+export function renewFlowLeaseQuery(db: Database, flowId: string, leaseToken: string, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS): boolean {
+  if (!hasTable(db, "project_leases")) return false;
+  return db.query("UPDATE project_leases SET heartbeat_at = ?, expires_at = ? WHERE flow_id = ? AND lease_token = ?")
+    .run(ts, computeLeaseExpiresIso(ts, ttlMs), flowId, leaseToken).changes > 0;
 }
 export function releaseScopedLeaseQuery(db: Database, flowId?: string, expectedLeaseToken?: string | null): boolean {
   if (!hasTable(db, "project_leases")) return false;
@@ -190,13 +198,18 @@ export function runUpdateFlowGoalTx(db: Database, flowId: string, nextGoal: stri
   if (!hasTable(db, "flow_runs")) return null;
   const row = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown> | null;
   if (!row) return null;
-  const nextSnap = JSON.stringify({ ...(safeParseObject<Record<string, unknown>>(String(row.snapshot_json ?? "{}")) ?? {}), goal: nextGoal });
+  const nextSnap = JSON.stringify({ ...parseSnapshotObjectOrThrow(String(row.snapshot_json ?? "{}"), "goal update"), goal: nextGoal });
   let nextSpecJson: string | null = row.graph_spec_json != null ? String(row.graph_spec_json) : null;
-  if (nextSpecJson) { const p = safeParseObject<Record<string, unknown>>(nextSpecJson); if (p) nextSpecJson = JSON.stringify({ ...p, goal: nextGoal }); }
+  if (nextSpecJson && nextSpecJson.trim()) {
+    const p = safeParseObject<Record<string, unknown>>(nextSpecJson);
+    if (!p) throw new Error(`Corrupt flow graph_spec_json for "${flowId}" during goal update.`);
+    nextSpecJson = JSON.stringify({ ...p, goal: nextGoal });
+  }
   let nextMachineJson: string | null = row.machine_state_json != null ? String(row.machine_state_json) : null;
-  if (nextMachineJson) {
+  if (nextMachineJson && nextMachineJson.trim()) {
     const pm = safeParseObject<Record<string, unknown>>(nextMachineJson), sp = pm?.spec && typeof pm.spec === "object" ? (pm.spec as Record<string, unknown>) : null;
-    if (pm && sp) nextMachineJson = JSON.stringify({ ...pm, spec: { ...sp, goal: nextGoal } });
+    if (!pm) throw new Error(`Corrupt flow machine_state_json for "${flowId}" during goal update.`);
+    if (sp) nextMachineJson = JSON.stringify({ ...pm, spec: { ...sp, goal: nextGoal } });
   }
   db.query("UPDATE flow_runs SET goal = ?, snapshot_json = ?, graph_spec_json = ?, machine_state_json = ?, updated_at = ? WHERE flow_id = ?").run(nextGoal, nextSnap, nextSpecJson, nextMachineJson, ts, flowId);
   return toFlowCheckpoint(db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown>, listFlowSteersQuery(db, flowId));
@@ -240,7 +253,7 @@ export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoin
   const strict = options?.expectedLeaseToken !== undefined || options?.expectedStateVersion !== undefined;
   const hasExplicitToken = options?.expectedLeaseToken !== undefined || cp.leaseToken !== undefined;
   const callerToken = options?.expectedLeaseToken !== undefined ? options.expectedLeaseToken : (cp.leaseToken ?? null);
-  const activeLease = findFlowLeaseRow(db, cp.flowId);
+  const activeLease = findFlowLeaseRow(db, cp.flowId) ?? findActiveProjectLeaseRow(db);
   const existingRow = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(cp.flowId) as Record<string, unknown> | null;
   const leaseLive = Boolean(activeLease && isLeaseHolderAlive(activeLease));
   const refuse = (actualTok: string | null, actualPid: number | null, msg?: string): PersistedFlowCheckpoint | null => {

@@ -403,7 +403,9 @@ export function verifyEvidenceGapConsistency(
     };
     const call = callById.get(ref);
     if (call) {
-      if (call.outputSnippet) for (const obj of tryExtractJsonObjects(call.outputSnippet)) add(undefined, detectStructuredEvidenceGaps(obj, matchContracts()));
+      for (const text of [call.outputSnippet, call.outputTail]) {
+        if (text) for (const obj of tryExtractJsonObjects(text)) add(undefined, detectStructuredEvidenceGaps(obj, matchContracts()));
+      }
       for (const p of call.touchedPaths ?? []) {
         if (!p.toLowerCase().endsWith(".json")) continue;
         const parsed = readJsonAtPath(path.resolve(cwd, p));

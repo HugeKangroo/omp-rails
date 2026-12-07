@@ -356,16 +356,18 @@ export function isValidExecutionEvidence(
   toolName: string, isError: boolean, call?: Pick<ObservedToolCall, "isBackgroundLaunch" | "exitCode">,
 ): boolean {
   if (isError || call?.isBackgroundLaunch || (typeof call?.exitCode === "number" && call.exitCode !== 0)) return false;
-  if (toolName === "enhance_job") return true;
+  if (toolName === "enhance_job") return call?.exitCode !== null;
   return !isCompanionTool(toolName) && Boolean(toolName && toolName !== "unknown");
 }
+
+const TEST_FAILURE_TAIL_RE = /(?:^|\n)\s*(?:\(fail\)\s|FAIL(?:ED)?\b[:\s])|\b[1-9]\d*\s+fail(?:ed|ures?)?\b/i;
 
 function extractToolOutcomeMeta(
   toolName: string, args: unknown,
   event: { toolCallId?: string; isError?: boolean; result?: unknown; output?: unknown; details?: unknown; exitCode?: number | null },
   accessedAt: string, observation: ReturnType<typeof observeToolExecutionResult>,
 ): Pick<ObservedToolCall,
-  "command" | "jobId" | "exitCode" | "metrics" | "outputSnippet" | "isBackgroundLaunch" | "externalSources" |
+  "command" | "jobId" | "exitCode" | "metrics" | "outputSnippet" | "outputTail" | "outputShowedFailure" | "isBackgroundLaunch" | "externalSources" |
   "subagentRole" | "subagentSummary" | "executionOutcome" | "testedTreeFingerprint" | "shownLineStart" | "shownLineEnd" | "totalLines" | "observationSignals"
 > {
   const rec = typeof args === "object" && args !== null && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
@@ -373,21 +375,30 @@ function extractToolOutcomeMeta(
   const rawCmd = isExec ? ([rec.command, rec.cmd].find((v): v is string => typeof v === "string" && Boolean(v.trim()))?.trim()) : undefined;
   const rawText = cleanToolResultText(observation.text ?? "");
   const outputSnippet = rawText ? (rawText.length > 240 ? `${rawText.slice(0, 239)}…` : rawText) : undefined;
+  const outputTail = isExec && rawText.length > 240 ? rawText.slice(-2048) : undefined;
+  const outputShowedFailure = isExec && TEST_FAILURE_TAIL_RE.test(rawText) ? true : undefined;
   const { details } = observation;
   const isSyntheticNotExecuted = isUnexecutedToolResult(details);
   const action = typeof rec.action === "string" ? rec.action.trim().toLowerCase() : "";
+  const job = toolName === "enhance_job" ? jobResult(rawText) : undefined;
+  const terminalJob = job?.status === "completed" || job?.status === "failed";
+  const isNonExecJobAction = toolName === "enhance_job" && (action === "list" || action === "cancel" || (action === "tail" && !terminalJob));
   const isBackgroundLaunch = !isSyntheticNotExecuted && ((toolName === "enhance_job" && (action === "start" || (!action && Boolean(rawCmd)))) ||
     (toolName === "bash" && (rec.background === true || rec.run_in_background === true || rec.async === true || details?.background === true || BG_LAUNCH_OUTPUT_RE.test(rawText))));
 
   let exitCode: number | null | undefined = event.exitCode;
   if (exitCode === undefined && details) exitCode = typeof details.exitCode === "number" ? details.exitCode : (typeof details.code === "number" ? details.code : undefined);
-  const job = toolName === "enhance_job" ? jobResult(rawText) : undefined;
-  const terminalJob = job?.status === "completed" || job?.status === "failed";
-  if (job?.status && !terminalJob) exitCode = null;
+  if (isNonExecJobAction || (job?.status && !terminalJob)) exitCode = null;
   else if (exitCode === undefined && job?.exitCode !== undefined) exitCode = job.exitCode;
-  // A read/search result may quote another command's exit message.
-  if (isExec && exitCode === undefined && rawText) { const m = /(?:Exit code:|exited with code)\s*(-?\d+)/i.exec(rawText); if (m) exitCode = Number.parseInt(m[1]!, 10); }
-  if (exitCode === undefined && (isExec || event.result !== undefined || event.output !== undefined)) exitCode = isBackgroundLaunch ? null : (event.isError || isSyntheticNotExecuted ? 1 : 0);
+  // A read/search result may quote another command's exit message; for shell commands prefer the final status line.
+  if (isExec && !isNonExecJobAction && exitCode === undefined && rawText) {
+    const matches = [...rawText.matchAll(/(?:Exit code:|exited with code)\s*(-?\d+)/gi)];
+    const last = matches.at(-1);
+    if (last) exitCode = Number.parseInt(last[1]!, 10);
+  }
+  if (exitCode === undefined && (isExec || event.result !== undefined || event.output !== undefined)) {
+    exitCode = isBackgroundLaunch || (toolName === "enhance_job" && !terminalJob) ? null : (event.isError || isSyntheticNotExecuted ? 1 : 0);
+  }
   const executionOutcome: ObservedToolCall["executionOutcome"] = isSyntheticNotExecuted
     ? "not_executed"
     : (event.isError || job?.status === "failed" || (typeof exitCode === "number" && exitCode !== 0))
@@ -397,7 +408,7 @@ function extractToolOutcomeMeta(
   const externalSources = okOutcome ? extractExternalSourcesFromTool({
     toolName, args, rawText, details, toolCallId: event.toolCallId ?? "call", accessedAt,
   }) : [];
-  const metrics = isExec && okOutcome && !isBackgroundLaunch ? numericMetrics(commandJson(rawText)) : {};
+  const metrics = isExec && !isNonExecJobAction && okOutcome && !isBackgroundLaunch ? numericMetrics(commandJson(rawText)) : {};
   const subMeta = okOutcome ? extractSubagentReceiptMeta(toolName, args, rawText, details) : {};
   return {
     executionOutcome,
@@ -407,7 +418,8 @@ function extractToolOutcomeMeta(
     ...(terminalJob && job.jobId && job.testedTreeFingerprint ? { testedTreeFingerprint: job.testedTreeFingerprint } : {}),
     ...(rawCmd !== undefined ? { command: rawCmd } : {}), ...(exitCode !== undefined ? { exitCode } : {}),
     ...(Object.keys(metrics).length ? { metrics } : {}),
-    ...(outputSnippet !== undefined ? { outputSnippet } : {}), ...(isBackgroundLaunch ? { isBackgroundLaunch: true } : {}),
+    ...(outputSnippet !== undefined ? { outputSnippet } : {}), ...(outputTail !== undefined ? { outputTail } : {}),
+    ...(outputShowedFailure ? { outputShowedFailure } : {}), ...(isBackgroundLaunch ? { isBackgroundLaunch: true } : {}),
     ...(externalSources.length > 0 ? { externalSources } : {}), ...subMeta,
   };
 }

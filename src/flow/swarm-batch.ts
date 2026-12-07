@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
+import { compileDelegatedAuthority } from "../core/authority.ts";
 import type { FlowMachineState, FlowNodeSpec, WorkPackageRecord } from "../core/graph-types.ts";
-import { canRoleDelegateTo, isRoleReadOnly } from "../core/policy.ts";
-import { globScopesMayOverlap, resolveDelegatedScope, resolveEffectiveWritableScope } from "../core/scope.ts";
+import { isRoleReadOnly } from "../core/policy.ts";
+import { globScopesMayOverlap, resolveEffectiveWritableScope } from "../core/scope.ts";
 import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
 import type { RoleSpec } from "../core/types.ts";
 import type { SubagentBatchRequest, SubagentBatchResult, WorkPackageResult } from "./orchestrator.ts";
@@ -16,9 +17,37 @@ export function batchFingerprint(req: SubagentBatchRequest) {
 
 export function countBatchTasks(state: FlowMachineState, pkg: WorkPackageRecord): number {
   if (pkg.batch) return pkg.batch.taskIds.length;
-  // Old checkpoints have no batch manifest. Count distinct role groups
-  // conservatively, including any judge, so recovery cannot reset the budget.
+  // Standalone work_package occupies 1 task slot; legacy batch checkpoints count distinct role groups.
+  if (!pkg.joinPolicy) return 1;
   return new Set(state.spec.nodes.filter(n => pkg.nodeIds.includes(n.id) && n.kind === "role").map(n => n.parentGroupId ?? n.id)).size;
+}
+
+export function checkStageSubagentQuota(input: {
+  state: FlowMachineState;
+  requesterNodeId: string;
+  additionalTasks: number;
+  maxFanout: number;
+  currentRev: number;
+  currentRound: number;
+  ignorePackageId?: string;
+}): { ok: true; used: number } | { ok: false; used: number; error: string } {
+  const { state, requesterNodeId, additionalTasks, maxFanout, currentRev, currentRound, ignorePackageId } = input;
+  let used = 0;
+  for (const pkg of Object.values(state.workPackages ?? {})) {
+    if (pkg.requesterNodeId !== requesterNodeId || pkg.replacedByPackageId || pkg.id === ignorePackageId) continue;
+    const pkgRev = pkg.initialHandoff?.mandateRev ?? currentRev;
+    const pkgRound = pkg.batch ? pkg.batch.requesterRound : currentRound;
+    if (pkgRev !== currentRev || pkgRound !== currentRound) continue;
+    used += countBatchTasks(state, pkg);
+  }
+  if (additionalTasks < 1 || used + additionalTasks > maxFanout) {
+    return {
+      ok: false,
+      used,
+      error: `Local swarm fanout must be 1..${maxFanout} total tasks per stage (${used} already allocated).`,
+    };
+  }
+  return { ok: true, used };
 }
 
 export function planBatch(state: FlowMachineState, req: SubagentBatchRequest, parent: RoleSpec, seq: number, git: boolean) {
@@ -31,11 +60,12 @@ export function planBatch(state: FlowMachineState, req: SubagentBatchRequest, pa
   const tasks = [];
   for (const task of req.tasks) {
     const role = state.roleSnapshots?.[task.role.id] ?? task.role;
-    const check = canRoleDelegateTo(parent, role, opts);
-    if (!check.allowed) return fail("scope_rejected", check.reason!);
-    const scope = resolveDelegatedScope(parent, role, task.writableScope);
-    if (!scope.ok) return fail("scope_rejected", scope.reason);
-    const { writableScope, lockedProtected, delegatedPermissions } = scope;
+    const compiled = compileDelegatedAuthority(parent, role, {
+      allowSameRoleFork: localSwarm.allowSameRoleFork,
+      requestedWritableScope: task.writableScope,
+    });
+    if (!compiled.ok) return fail("scope_rejected", compiled.reason);
+    const { writableScope, lockedProtected, delegatedPermissions } = compiled;
     const globs = resolveEffectiveWritableScope(role, writableScope);
     tasks.push({ ...task, role, scope: { writableScope, lockedProtected, delegatedPermissions }, globs, writable: globs?.length !== 0 });
     patchRoles.set(role.id, role);
@@ -70,15 +100,15 @@ export function planBatch(state: FlowMachineState, req: SubagentBatchRequest, pa
   }
   if (judgeId) {
     const judge = req.judgeRole && (state.roleSnapshots?.[req.judgeRole.id] ?? req.judgeRole);
-    if (!judge || !isRoleReadOnly(judge) || !canRoleDelegateTo(parent, judge, opts).allowed || patchRoles.has(judge.id)) {
+    if (!judge || !isRoleReadOnly(judge) || patchRoles.has(judge.id)) {
       return fail("invalid_judge", "Choose an independent read-only judge outside the task roles.");
     }
-    const scope = resolveDelegatedScope(parent, judge, []);
-    if (!scope.ok) return fail("invalid_judge", scope.reason);
+    const compiledJudge = compileDelegatedAuthority(parent, judge, { allowSameRoleFork: false, requestedWritableScope: [] });
+    if (!compiledJudge.ok) return fail("invalid_judge", compiledJudge.reason);
     patchRoles.set(judge.id, judge);
     addNodes.push({
       ...link, id: judgeId, kind: "role", role: judge.id, dependsOn: [...taskIds], workspace: "inherit", sessionMode: "fresh",
-      writableScope: [], lockedProtected: scope.lockedProtected, delegatedPermissions: scope.delegatedPermissions,
+      writableScope: [], lockedProtected: compiledJudge.lockedProtected, delegatedPermissions: compiledJudge.delegatedPermissions,
       brief: "Compare all upstream results independently. Explain the decision with evidence.",
     });
   }

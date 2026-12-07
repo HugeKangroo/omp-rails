@@ -427,8 +427,15 @@ export function mutateMachineStateForInterrupt(machineStateJson: string | null |
   const parsed = safeParseObject<FlowMachineState>(machineStateJson);
   return parsed?.nodes ? JSON.stringify(markMachineStateInterrupted(parsed, ts, reasonOverride)) : (machineStateJson ?? null);
 }
+export function parseSnapshotObjectOrThrow(snapshotJson: string, op: string): Record<string, unknown> {
+  const trimmed = snapshotJson.trim();
+  if (!trimmed) return {};
+  const parsed = safeParseObject<Record<string, unknown>>(trimmed);
+  if (!parsed) throw new Error(`Corrupt flow snapshot_json cannot be mutated during ${op}.`);
+  return parsed;
+}
 export function mutateSnapshotForInterrupt(snapshotJson: string, ts: string, reasonOverride?: string): string {
-  const snap = safeParseObject<Record<string, unknown>>(snapshotJson) ?? {};
+  const snap = parseSnapshotObjectOrThrow(snapshotJson, "interrupt");
   const stages = (Array.isArray(snap.stages) ? [...(snap.stages as FlowStageTrace[])] : []).map((st) => (
     st.status === "running" ? { ...st, status: "aborted" as const, endedAt: ts, activeTool: null } : st
   ));
@@ -444,7 +451,7 @@ export function mutateSnapshotForInterrupt(snapshotJson: string, ts: string, rea
   return JSON.stringify({ ...snap, status: "interrupted", activeStageId: null, endedAt: ts, reason, stages, entries, ...(graphSnapshot ? { graphSnapshot } : {}) });
 }
 export function mutateSnapshotForCancel(snapshotJson: string, ts: string): string {
-  const snap = safeParseObject<Record<string, unknown>>(snapshotJson) ?? {};
+  const snap = parseSnapshotObjectOrThrow(snapshotJson, "cancel");
   const stages = (Array.isArray(snap.stages) ? [...(snap.stages as FlowStageTrace[])] : []).map((st) => st.status === "running" ? { ...st, status: "aborted" as const, endedAt: ts, activeTool: null } : st);
   const entries = Array.isArray(snap.entries) ? [...(snap.entries as RoomEntry[])] : [];
   entries.push({ id: `user-db-cancel-${entries.length + 1}`, side: "right", speaker: "你", badge: "中止", tone: "warning", text: "停止当前协作 Flow", timestamp: ts });

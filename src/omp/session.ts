@@ -34,6 +34,7 @@ export {
 };
 
 const MAX_CONSULTATION_DEPTH = 3;
+const MAX_ADVISORY_CONSULTATIONS_PER_STAGE = 6;
 
 export function createOmpSupervisorInspector(pi: any, hostCtx: any, settings?: EnhanceSettings): SupervisorInspector {
   return {
@@ -174,22 +175,14 @@ export function createOmpRoleSessionRunner(
             let consultRole: RoleSpec | undefined;
             if (wantDelegate) {
               if (consultationDepth >= MAX_CONSULTATION_DEPTH) throw new Error(`Maximum specialist consultation depth (${MAX_CONSULTATION_DEPTH}) reached.`);
-              const check = canRoleDelegateTo(cur.stepCtx.role, roles?.get(consultId), {
-                allowSameRoleFork: params.delegationMode === "work_package",
-              });
-              if (!check.allowed) throw new Error(check.reason ?? `Unknown delegation target role "${consultId}".`);
-              const target = roles?.get(consultId);
-              if (!target) throw new Error(`Unknown delegation target role "${consultId}".`);
-              // The graph pins work-package permissions per node. Inline consultations
-              // and the standalone fallback need the equivalent effective role here.
-              if (params.delegationMode === "work_package" && cur.stepCtx.delegateWorkPackage && cur.stepCtx.nodeId) consultRole = target;
-              else {
-                const compiled = compileDelegatedAuthority(cur.stepCtx.role, target, {
-                  allowSameRoleFork: params.delegationMode === "work_package",
-                });
-                if (!compiled.ok) throw new Error(compiled.reason);
-                consultRole = compiled.effectiveRole;
+              const isWp = params.delegationMode === "work_package";
+              if (!isWp && cur.consultations.filter((c) => !c.workPackageId).length >= MAX_ADVISORY_CONSULTATIONS_PER_STAGE) {
+                throw new Error(`Maximum advisory consultations (${MAX_ADVISORY_CONSULTATIONS_PER_STAGE}) per stage reached.`);
               }
+              const target = roles?.get(consultId);
+              const compiled = compileDelegatedAuthority(cur.stepCtx.role, target, { allowSameRoleFork: isWp });
+              if (!compiled.ok || !target) throw new Error(compiled.ok ? `Unknown delegation target role "${consultId}".` : compiled.reason);
+              consultRole = isWp && cur.stepCtx.delegateWorkPackage && cur.stepCtx.nodeId ? target : compiled.effectiveRole;
             }
             const effectiveTarget = consultRole ? consultRole.id : (params.verdict === "rejected" ? (cur.stepCtx.repairTargetRoleId ?? "user") : cur.stepCtx.toTarget);
             const questionsForUser = Array.isArray(params.questionsForUser)

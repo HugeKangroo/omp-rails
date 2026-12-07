@@ -1,3 +1,4 @@
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { computeWorkspaceFingerprint } from "../core/fs.ts";
 import { fileURLToPath } from "node:url";
 import { jobSignalTarget, readJobExit } from "../core/job-process.ts";
@@ -76,7 +77,8 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
     if (typeof child?.pid === "number" && child.pid > 0) bestEffortTerminatePid(child.pid);
     try { child?.unref(); } catch {}
     appendJobDiag(jobsDir, logPath, "spawn_error", error);
-    try { input.store.saveJob({ ...initialJob, status: "failed", exitCode: -1, endedAt: new Date().toISOString() }); } catch {}
+    try { input.store.saveJob({ ...initialJob, status: "failed", exitCode: -1, endedAt: new Date().toISOString() }); }
+    catch (saveErr) { recordDiagnostic("jobs:persist", `Failed to mark job ${jobId} failed after spawn error`, { cwd: input.cwd, error: saveErr }); }
     throw error;
   } finally { if (logFd !== null) { try { closeSync(logFd); } catch {} } }
 
@@ -87,7 +89,8 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
     bestEffortTerminatePid(pid);
     try { child!.unref(); } catch {}
     appendJobDiag(jobsDir, logPath, tag, error);
-    try { input.store.transitionJobStatus(jobId, ["running"], { status: "failed", exitCode: 125, endedAt: new Date().toISOString() }); } catch {}
+    try { input.store.transitionJobStatus(jobId, ["running"], { status: "failed", exitCode: 125, endedAt: new Date().toISOString() }); }
+    catch (saveErr) { recordDiagnostic("jobs:persist", `Failed to transition job ${jobId} failed (${tag})`, { cwd: input.cwd, error: saveErr }); }
     throw error;
   };
   try { input.onBeforePidSave?.(); input.store.saveJob(runningJob); } catch (error) { failChild("pid_persist_error", error); }
@@ -172,7 +175,8 @@ export function cancelJobsByIds(store: EnhanceStore, jobIds: Iterable<string>, o
     seen.add(jobId);
     const current = reconcileSingleJob(store, jobId);
     if (!current || current.status !== "running") continue;
-    try { const updated = cancelJob(store, jobId, options); if (updated.status === "cancelled") cancelled.push(updated); } catch {}
+    try { const updated = cancelJob(store, jobId, options); if (updated.status === "cancelled") cancelled.push(updated); }
+    catch (err) { recordDiagnostic("jobs:cancel", `Failed to cancel job ${jobId}`, { error: err }); }
   }
   return cancelled;
 }
@@ -181,7 +185,11 @@ export function readJobLogTail(job: BackgroundJob, maxBytes = 4096): string {
   const cap = Math.floor(maxBytes);
   if (cap <= 0 || !existsSync(job.logPath)) return "";
   let fd: number;
-  try { fd = openSync(job.logPath, "r"); } catch { return ""; }
+  try { fd = openSync(job.logPath, "r"); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") recordDiagnostic("jobs:log_read", `Failed to open log for job ${job.jobId}`, { error: err });
+    return "";
+  }
   try {
     const { size } = fstatSync(fd);
     if (size <= 0) return "";

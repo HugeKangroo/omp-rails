@@ -1,6 +1,5 @@
-import { isConfigIntegrityPath } from "../core/authority.ts";
+import { compileDelegatedAuthority, isConfigIntegrityPath } from "../core/authority.ts";
 import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
-import { resolveDelegatedScope } from "../core/scope.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -194,10 +193,6 @@ export async function executeSpawnSubagentsBatch(input: {
     if (!roleId) return errOut(`tasks[${i}].role is required.`);
     if (!brief) return errOut(`tasks[${i}].brief must be a non-empty task description.`);
     const targetRole = roles?.get(roleId) ?? (roleId === cur.stepCtx.role.id ? cur.stepCtx.role : undefined);
-    const check = canRoleDelegateTo(cur.stepCtx.role, targetRole, { allowSameRoleFork: localSwarm.allowSameRoleFork });
-    if (!check.allowed || !targetRole) {
-      return errOut(`tasks[${i}] role "${roleId}" rejected: ${check.reason ?? "unknown role"}`);
-    }
     const acceptance = Array.isArray(item?.acceptance)
       ? item.acceptance.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : undefined;
@@ -205,11 +200,14 @@ export async function executeSpawnSubagentsBatch(input: {
     if (rawScope !== undefined && (!Array.isArray(rawScope) || !rawScope.every(v => typeof v === "string" && v.trim()))) {
       return errOut(`tasks[${i}].writableScope must be an array of non-empty globs.`);
     }
-    const scoped = resolveDelegatedScope(cur.stepCtx.role, targetRole, rawScope);
-    if (!scoped.ok) return errOut(`tasks[${i}]: ${scoped.reason}`);
-    const writableScope = scoped.writableScope;
+    const compiled = compileDelegatedAuthority(cur.stepCtx.role, targetRole, {
+      allowSameRoleFork: localSwarm.allowSameRoleFork,
+      requestedWritableScope: rawScope,
+    });
+    if (!compiled.ok) return errOut(`tasks[${i}] role "${roleId}" rejected: ${compiled.reason}`);
+    const writableScope = compiled.writableScope;
     tasks.push({
-      role: targetRole,
+      role: targetRole!,
       brief,
       ...(acceptance?.length ? { acceptance } : {}),
       ...(writableScope ? { writableScope } : {}),

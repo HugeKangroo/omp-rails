@@ -440,7 +440,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     if (coverageSpecs.length > 0) verifyDeliverableCoverage(resolvedCwd, coverageSpecs, normalizedScope);
     const evidenceContracts = [...(input.role.exit.evidenceContracts ?? []), ...(input.evidenceContracts ?? [])];
     const hasStructuredJsonEvidence = evidenceContracts.length > 0
-      || observedCalls.some((c) => Boolean(c.outputSnippet?.includes("{")) || (c.touchedPaths ?? []).some((p) => p.toLowerCase().endsWith(".json")))
+      || observedCalls.some((c) => Boolean(c.outputSnippet?.includes("{") || c.outputTail?.includes("{")) || (c.touchedPaths ?? []).some((p) => p.toLowerCase().endsWith(".json")))
       || verifiedFacts.some((f) => f.evidenceRef.toLowerCase().includes(".json"));
     if (hasStructuredJsonEvidence) {
       verifyEvidenceGapConsistency(resolvedCwd, observedCalls, verifiedFacts, summary, normalizedScope, evidenceContracts);

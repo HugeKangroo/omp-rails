@@ -175,7 +175,8 @@ export function evaluateCheckAssertions(input: {
       for (const c of validCalls) {
         const rawCmd = c.command ?? "", cKey = rawCmd ? normCmd(extractUnderlyingTestCmd(rawCmd)) : "";
         if (wantCmd && !cKey.includes(wantCmd) && !normCmd(rawCmd).includes(normCmd(a.command!))) continue;
-        add(c.outputSnippet ?? "", c.toolCallId, rawCmd || c.toolName, c.metrics);
+        const text = c.outputTail ? `${c.outputSnippet ?? ""}\n${c.outputTail}` : (c.outputSnippet ?? "");
+        add(text, c.toolCallId, rawCmd || c.toolName, c.metrics);
       }
     }
 

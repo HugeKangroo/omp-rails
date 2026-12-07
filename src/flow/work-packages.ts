@@ -5,7 +5,8 @@ import {
   type WorkPackageRecord, type WorkPackageStatus,
 } from "../core/graph-types.ts";
 import { MAX_LOCAL_SWARM_DEPTH, resolveSoloHarnessSpec } from "../core/solo-harness.ts";
-import { batchFingerprint, batchResult, countBatchTasks, planBatch } from "./swarm-batch.ts";
+import { compileDelegatedAuthority } from "../core/authority.ts";
+import { batchFingerprint, batchResult, checkStageSubagentQuota, planBatch } from "./swarm-batch.ts";
 import { batchWinner, taskNodes } from "./swarm-selection.ts";
 import { resolveDelegatedScope, resolveNodeEffectiveRole } from "../core/scope.ts";
 import type { EnhanceStore } from "../core/store.ts";
@@ -334,12 +335,31 @@ export function createWorkPackageCoordinator(input: {
       }
     }
     const parent = requesterRole(state, req.requesterNodeId);
-    const target = state.roleSnapshots?.[req.targetRole.id] ?? req.targetRole;
-    const scope = parent.ok ? resolveDelegatedScope(parent.role, target) : parent;
-    if (!scope.ok) {
+    if (!parent.ok) {
       return {
         ok: false, status: "scope_rejected", workPackageNodeIds: [], terminalNodeId: "",
-        envelope: null, phaseEnvelopes: [], error: scope.reason,
+        envelope: null, phaseEnvelopes: [], error: parent.reason,
+      };
+    }
+    const target = state.roleSnapshots?.[req.targetRole.id] ?? req.targetRole;
+    const scope = compileDelegatedAuthority(parent.role, target, { allowSameRoleFork: true });
+    if (!scope.ok) {
+      return {
+        ok: false, status: target.internal || target.id === "supervisor" ? "patch_rejected" : "scope_rejected",
+        workPackageNodeIds: [], terminalNodeId: "", envelope: null, phaseEnvelopes: [], error: scope.reason,
+      };
+    }
+    const limits = resolveSoloHarnessSpec(parent.role).localSwarm;
+    const revision = state.reconciledMandateRev ?? state.initialMandateRev ?? req.upstreamHandoff.mandateRev;
+    const round = state.nodes[req.requesterNodeId]?.repairRound ?? 0;
+    const quota = checkStageSubagentQuota({
+      state, requesterNodeId: req.requesterNodeId, additionalTasks: 1, maxFanout: limits.maxFanout,
+      currentRev: revision, currentRound: round, ignorePackageId: replacesId,
+    });
+    if (!quota.ok) {
+      return {
+        ok: false, status: "fanout_exceeded", workPackageNodeIds: [], terminalNodeId: "",
+        envelope: null, phaseEnvelopes: [], error: quota.error,
       };
     }
     const seq = nextWpSequence(state);
@@ -441,10 +461,11 @@ export function createWorkPackageCoordinator(input: {
     if (dup) return dup.batch?.fingerprint === fingerprint ? wait(dup.id) : conflict();
     if (previous.some(p => !SETTLED_WP.has(p.status))) return fail("batch_active", "Resume the pending batch first.");
     if (previous.length >= limits.maxBatches) return fail("batch_limit", "Local batch limit reached for this stage.");
-    const used = previous.reduce((total, pkg) => total + countBatchTasks(state, pkg), 0);
-    if (!req.tasks.length || used + req.tasks.length > limits.maxFanout) {
-      return fail("fanout_exceeded", `Local swarm fanout must be 1..${limits.maxFanout} total tasks per stage (${used} already allocated).`);
-    }
+    const quota = checkStageSubagentQuota({
+      state, requesterNodeId: requester, additionalTasks: req.tasks.length, maxFanout: limits.maxFanout,
+      currentRev: revision, currentRound: round,
+    });
+    if (!quota.ok) return fail("fanout_exceeded", quota.error);
     const seq = nextWpSequence(state);
     const plan = planBatch(state, req, parent.role, seq, Boolean(input.isGitRepo?.()));
     if (!plan.ok) return fail(plan.status, plan.error);

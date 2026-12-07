@@ -234,8 +234,12 @@ export function runReviseMandateTx(db: Database, input: ReviseMandateInput, ts: 
     } else if (input.nonGoals.length > 0) {
       const ng = input.nonGoals.map((g) => (g.toLowerCase().startsWith("non-goal") ? g : `Non-goal: ${g}`));
       if (input.constraints === undefined) {
+        const stopArgs = new Set(["or", "and", "to", "in", "on", "for", "with", "from", "into", "as", "by", "of", "the", "a", "an", "is", "are", "be", "not"]);
         const negTokens = [...new Set([...input.nonGoals, ...nextAcceptance.filter((a) => /(?:not|no|不要|不得|不把|不作|不再|不产|不交付)/i.test(a))]
-          .flatMap((s) => [...s.matchAll(/([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,6}|proof\.py\s+\w+)/gi)].map((m) => m[1]!.toLowerCase())))];
+          .flatMap((s) => [...s.matchAll(/([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,6})(?:\s+([A-Za-z0-9_-]+))?/gi)].map((m) => {
+            const file = m[1]!.toLowerCase(), arg = m[2]?.toLowerCase();
+            return arg && !stopArgs.has(arg) ? `${file} ${arg}` : file;
+          })))];
         nextConstraints = nextConstraints.filter((c) => !/^non-goal\s*:/i.test(c.trim()) && (negTokens.length === 0 || /(?:not|no|不要|不得|不把|不作|不再|不产|不交付)/i.test(c) || !negTokens.some((tok) => c.toLowerCase().includes(tok))));
       }
       nextConstraints = [...new Set([...nextConstraints, ...ng])];

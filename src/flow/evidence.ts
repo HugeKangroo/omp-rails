@@ -166,7 +166,9 @@ export function classifyTestCall(call: ObservedToolCall, store: EnhanceStore, re
   const matchedReqStages = requiredCheckKeys?.size ? stages.filter((s) => requiredCheckKeys.has(s.canonicalKey)) : [];
   const fullCanonical = extractUnderlyingTestCmd(cmd), fullMatchesReq = Boolean(requiredCheckKeys?.has(fullCanonical));
   if (!mentionsRunner && !substantive && matchedReqStages.length === 0 && !fullMatchesReq) return { kind: "none" };
-  const outputShowedFailure = mentionsRunner ? hasTestFailureOutput(call.outputSnippet) : false;
+  const outputShowedFailure = mentionsRunner
+    ? Boolean(call.outputShowedFailure || hasTestFailureOutput(call.outputSnippet) || hasTestFailureOutput(call.outputTail))
+    : false;
   const keys = [...new Set([...runnerStages.map((s) => s.canonicalKey), ...matchedReqStages.map((s) => s.canonicalKey), ...(fullMatchesReq || substantive ? [fullCanonical] : [])])];
   if (keys.length === 0) keys.push(fullCanonical);
   const reqVerifiable = matchedReqStages.length > 0

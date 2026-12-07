@@ -8,10 +8,11 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { recordDiagnostic } from "./diagnostics.ts";
 import {
-  openProxyNoticeInbox, BOARD_SCHEMA_INDEX, BOARD_SCHEMA_TABLE, findFlowCheckpointByMandateQuery, findFlowLeaseRow,
+  openProxyNoticeInbox, BOARD_SCHEMA_INDEX, BOARD_SCHEMA_TABLE, findActiveProjectLeaseRow, findFlowCheckpointByMandateQuery, findFlowLeaseRow,
   GRAPH_COLUMN_MIGRATIONS, listActiveLeasesQuery, listBoardEventsQuery, listOpenActionableCheckpointsQuery,
-  releaseScopedLeaseQuery, runAcquireScopedLeaseTx, runAppendBoardEventTx,
+  releaseScopedLeaseQuery, renewFlowLeaseQuery, runAcquireScopedLeaseTx, runAppendBoardEventTx,
   runCompleteMandateTx, runReclaimDeadCheckpointTx, runReleaseFlowOwnershipTx,
   runSaveFlowCheckpointTx, runUpdateFlowGoalTx, type UndeliveredSettlementRecord,
 } from "./store-board.ts";
@@ -142,6 +143,7 @@ export class EnhanceStore {
     if (this.db || this.roDb) return this.db ?? this.roDb;
     if (!existsSync(this.dbPath)) return null;
     const walPath = `${this.dbPath}-wal`;
+    let migrationAttempted = false;
     try {
       if (existsSync(walPath) && statSync(walPath).size > 0 && !existsSync(`${this.dbPath}-shm`)) return this.writeConn(false, busyTimeoutMs);
       const ro = new Database(this.dbPath, { readonly: true });
@@ -153,16 +155,16 @@ export class EnhanceStore {
       }
       if (needsSchemaMigration(ro)) {
         try { ro.close(); } catch {}
-        try { return this.writeConn(false, busyTimeoutMs); } catch {
-          const fallback = new Database(this.dbPath, { readonly: true });
-          this.roDb = fallback;
-          return fallback;
+        migrationAttempted = true;
+        try { return this.writeConn(false, busyTimeoutMs); } catch (migErr) {
+          recordDiagnostic("store:migrate", `Schema migration failed on ${this.dbPath}`, { error: migErr });
+          throw migErr;
         }
       }
       this.roDb = ro;
       return ro;
     } catch (err) {
-      if (err instanceof SchemaVersionTooNewError) throw err;
+      if (err instanceof SchemaVersionTooNewError || migrationAttempted) throw err;
       return this.writeConn(false, busyTimeoutMs);
     }
   }
@@ -367,18 +369,14 @@ export class EnhanceStore {
     return db ? releaseScopedLeaseQuery(db, flowId, expectedLeaseToken) : false;
   }
   renewFlowLease(flowId: string, leaseToken: string, ttlMs = DEFAULT_LEASE_TTL_MS): boolean {
-    if (this.closed) return false;
-    const db = this.writeConn(false);
-    if (!db || !hasTable(db, "project_leases")) return false;
-    const ts = nowIso(), expIso = computeLeaseExpiresIso(ts, ttlMs);
-    return db.query("UPDATE project_leases SET heartbeat_at = ?, expires_at = ? WHERE flow_id = ? AND lease_token = ?")
-      .run(ts, expIso, flowId, leaseToken).changes > 0;
+    const db = this.closed ? null : this.writeConn(false);
+    return db ? renewFlowLeaseQuery(db, flowId, leaseToken, nowIso(), ttlMs) : false;
   }
 
   getProjectFlowLease(flowId?: string): ProjectFlowLease | null {
     const db = this.readConn();
     if (!db || !hasTable(db, "project_leases")) return null;
-    const row = flowId ? findFlowLeaseRow(db, flowId) : (db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow'").get() as LeaseRow | null);
+    const row = flowId ? findFlowLeaseRow(db, flowId) : findActiveProjectLeaseRow(db);
     return row && isLeaseHolderAlive(row) ? toLease(row) : null;
   }
   listActiveFlowLeases(): Array<ProjectFlowLease & { leaseKey: string }> { const db = this.readConn(); return db ? listActiveLeasesQuery(db) : []; }
