@@ -874,7 +874,7 @@ describe("roles loader, serializer, and conditioning", () => {
     expect(coordBlock).toContain("NEVER expose JSON brackets");
     expect(roles.get("coordinator")!.stance).toContain("Host Advisor Note:");
     expect(roles.get("coordinator")!.stance).toContain("worker → verifier");
-    expect(coordBlock).toContain("## Multi-Project Active Workloads");
+    expect(coordBlock).toContain("## Active Project Workload");
     expect(coordBlock).toContain("flow-api [waiting_input] cwd=/tmp/proj-a (algo)");
 
     // Vision role on text-only fallback must NOT be told to delegate to itself

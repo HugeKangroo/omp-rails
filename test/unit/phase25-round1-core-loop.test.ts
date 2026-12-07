@@ -512,14 +512,14 @@ describe("Phase 25 Round 1 — Core Loop (P1-1, P1-2, P1-5, Classification, MCP 
     } finally { store.close(); await h.emit("session_shutdown", {}, ctx); }
   });
 
-  test("4. classifies negated/attribute-preserving Chinese revisions as pending while keeping genuine separate orders as separate_order", () => {
-    expect(classifyBusyUserInput("保留原单，另做一个红版。")).toBe("separate_order");
+  test("4. classifies negated/attribute-preserving Chinese revisions and separate-order requests as pending under single-active-Flow while keeping queries as query", () => {
+    expect(classifyBusyUserInput("保留原单，另做一个红版。")).toBe("pending");
     expect(classifyBusyUserInput("不要保留原单，也不要另开一个，把这单换成红版。")).toBe("pending");
     expect(classifyBusyUserInput("保留原来的画幅比例，蓝色改成红色。")).toBe("pending");
     expect(classifyBusyUserInput("客户改主意了，只要红版。")).toBe("pending");
     expect(classifyBusyUserInput("进度怎么样？")).toBe("query");
     expect(classifyBusyUserInput("Keep the original aspect ratio, change blue to red.")).toBe("pending");
-    expect(classifyBusyUserInput("Keep the original order and start a separate task for red.")).toBe("separate_order");
+    expect(classifyBusyUserInput("Keep the original order and start a separate task for red.")).toBe("pending");
   });
 
   test("5. hot-reloads permissions.mcp false -> true on an open session so registered mcp_* tools immediately appear", async () => {

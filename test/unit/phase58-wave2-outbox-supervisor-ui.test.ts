@@ -227,7 +227,7 @@ test("a live remap owns its key across list, search, detail tabs and help withou
     const frame = () => c.render(108).join("\n");
     expect(frame()).toContain("alt+o 详情");
     c.handleInput("\r");
-    expect(frame()).toContain("Flow 监控");
+    expect(frame()).toContain("Flow · ");
     c.handleInput("\x1bo");
     expect(frame()).toContain("[g 摘要]");
     c.handleInput("?");

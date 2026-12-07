@@ -93,7 +93,7 @@ test("specialist anchors project effective stage contracts, routed steers, consu
   } finally { store.close(); rmSync(cwd, { recursive: true, force: true }); }
 });
 
-test("foreground compaction respects session scope, preserves the role prefix and restores cross-project waiting questions", async () => {
+test("foreground compaction respects session scope, preserves the role prefix, isolates peer projects and restores local waiting questions", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "omp-foreground-anchor-")), cwd = path.join(root, "main"), peer = path.join(root, "peer");
   mkdirSync(cwd); mkdirSync(peer);
   const lockPath = path.join(root, "plugins.json"), globalDir = path.join(root, "roles");
@@ -121,25 +121,34 @@ test("foreground compaction respects session scope, preserves the role prefix an
     const replay = [...after.systemPrompt, "peer extension suffix"];
     expect((await h.emit("before_agent_start", { systemPrompt: replay }, ctx)).systemPrompt).toEqual(replay);
 
-    const flowId = "waiting-peer";
-    const flowMandate = remote.upsertMandate({ goal: "pick a layout", flowId });
-    remote.saveFlowCheckpoint({ flowId, mandateId: flowMandate.id, goal: flowMandate.goal, cwd: peer, roleChain: ["reviewer"], status: "waiting_input",
+    const peerFlowId = "waiting-peer";
+    const peerMandate = remote.upsertMandate({ goal: "foreign layout", flowId: peerFlowId });
+    remote.saveFlowCheckpoint({ flowId: peerFlowId, mandateId: peerMandate.id, goal: peerMandate.goal, cwd: peer, roleChain: ["reviewer"], status: "waiting_input",
+      currentIndex: 0, repairRound: 0, lastHandoffId: null, maxRepairRounds: 1, updatedAt: "2026-12-06",
+      snapshotJson: JSON.stringify({ graphSnapshot: { nodes: [{ nodeId: "review", status: "waiting_input", escalationTarget: "user",
+        questionsForUser: ["Foreign question?"] }] } }) });
+    const foreignStatus = await h.tools.get("enhance_flow_status").execute("select-peer", { cwd: peer, flowId: peerFlowId }, undefined, undefined, ctx);
+    expect(foreignStatus.isError).toBe(true);
+
+    const flowId = "waiting-local";
+    const flowMandate = local.upsertMandate({ goal: "pick a layout", flowId });
+    local.saveFlowCheckpoint({ flowId, mandateId: flowMandate.id, goal: flowMandate.goal, cwd, roleChain: ["reviewer"], status: "waiting_input",
       currentIndex: 0, repairRound: 0, lastHandoffId: null, maxRepairRounds: 1, updatedAt: "2026-12-06",
       snapshotJson: JSON.stringify({ graphSnapshot: { nodes: [{ nodeId: "review", status: "waiting_input", escalationTarget: "user",
         questionsForUser: ["Portrait or landscape?"], humanOptions: ["portrait", "landscape"] }] } }) });
-    const old = remote.appendFlowSteer(flowId, { text: "consumed steer" });
-    remote.markFlowSteersConsumed(flowId, [old.steerId!], "finished");
-    remote.appendFlowSteer(flowId, { text: "keep captions" });
-    await h.tools.get("enhance_flow_status").execute("select-peer", { cwd: peer, flowId }, undefined, undefined, ctx);
+    const old = local.appendFlowSteer(flowId, { text: "consumed steer" });
+    local.markFlowSteersConsumed(flowId, [old.steerId!], "finished");
+    local.appendFlowSteer(flowId, { text: "keep captions" });
+    await h.tools.get("enhance_flow_status").execute("select-local", { flowId }, undefined, undefined, ctx);
     settings("off");
     const waiting = await turn();
     expect(waiting.systemPrompt.slice(0, -1)).toEqual(["host prefix"]);
     expect(parseAnchor(waiting.systemPrompt.at(-1)).flows).toMatchObject([{
-      cwd: peer, flowId, status: "waiting_input", mandateRev: 1,
+      cwd, flowId, status: "waiting_input", mandateRev: 1,
       waitingNodes: [{ nodeId: "review", recipient: "user", questions: ["Portrait or landscape?"], options: ["portrait", "landscape"] }],
       userSteers: [{ text: "keep captions" }],
     }]);
-    remote.reviseMandate({ mandateId: flowMandate.id, goal: "new layout", baseRev: 1 });
+    local.reviseMandate({ mandateId: flowMandate.id, goal: "new layout", baseRev: 1 });
     const replaced = (await h.emit("before_agent_start", { systemPrompt: [...waiting.systemPrompt, "suffix"] }, ctx)).systemPrompt;
     expect(replaced).toHaveLength(3);
     expect(parseAnchor(replaced[1]).flows[0]).toMatchObject({ goal: "new layout", mandateRev: 2 });
@@ -147,14 +156,14 @@ test("foreground compaction respects session scope, preserves the role prefix an
     settings("on");
     const readCheckpoint = EnhanceStore.prototype.getFlowCheckpoint;
     const failure = spyOn(EnhanceStore.prototype, "getFlowCheckpoint").mockImplementation(function(this: EnhanceStore, id) {
-      if (this.dbPath === remote.dbPath && id === flowId) throw new Error("peer read unavailable");
+      if (this.dbPath === local.dbPath && id === flowId) throw new Error("local read unavailable");
       return readCheckpoint.call(this, id);
     });
     try {
       const partial = (await turn()).systemPrompt;
       expect(partial[1]).toContain("<omp-enhance-conditioning>");
       expect(parseAnchor(partial.at(-1))).toMatchObject({ mandate: { id: mandate.id }, flows: [] });
-      expect(getRecentDiagnostics({ cwd: peer }).at(-1)?.scope).toBe("task-anchor:projection");
+      expect(getRecentDiagnostics({ cwd }).at(-1)?.scope).toBe("task-anchor:projection");
     } finally { failure.mockRestore(); }
     settings("off");
     expect(await turn({ ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "other" } })).toBeUndefined();

@@ -123,7 +123,7 @@ afterEach(() => {
 });
 
 describe("Phase 15: Review 2026-11-27b Regression Suite (6d59c16 Follow-up)", () => {
-  test("1. P1-1: cross-project waiting Flows require flowId/cwd when both Alpha and Beta wait on decide", async () => {
+  test("1. P1-1: cross-project Flow dispatch is rejected and single-project waiting Flow resumes unambiguously", async () => {
     const alphaDir = makeTmpDir("alpha");
     const betaDir = makeTmpDir("beta");
     const globalDir = makeTmpDir("global-p1");
@@ -149,55 +149,40 @@ describe("Phase 15: Review 2026-11-27b Regression Suite (6d59c16 Follow-up)", ()
     }, null, null, ctx)).content[0].text);
     expect(startAlpha.status).toBe("waiting_input");
 
-    const startBeta = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("sb", {
+    // Cross-project dispatch into betaDir MUST be rejected (1 OMP window = 1 project).
+    const startBetaRes = await h.tools.get("enhance_flow_start")!.execute("sb", {
       cwd: betaDir, goal: "Beta migration approval", wait: true,
       nodes: [
         { id: "decide", kind: "human", dependsOn: [], human: { prompt: "是否批准 Beta 迁移？" } },
         { id: "after", kind: "role", role: "planner", dependsOn: ["decide"] },
       ],
-    }, null, null, ctx)).content[0].text);
-    expect(startBeta.status).toBe("waiting_input");
-
-    // Omitting flowId and cwd MUST report cross-project ambiguity without advancing Alpha OR Beta!
-    await h.emit("message_end", { message: { role: "user", content: "仅同意 Beta 项目" } }, ctx);
-    const ambig1 = await h.tools.get("enhance_flow_control")!.execute("r1", {
-      action: "resume", message: "仅同意 Beta 项目", wait: true,
     }, null, null, ctx);
-    expect(ambig1.isError).toBe(true);
-    const ambigPayload1 = JSON.parse(ambig1.content[0].text);
-    expect(ambigPayload1.ambiguous).toBe(true);
-    expect(ambigPayload1.requiresFlowId).toBe(true);
-    expect(ambigPayload1.candidates.map((c: any) => c.cwd).sort()).toEqual([alphaDir, betaDir].sort());
+    expect(startBetaRes.isError).toBe(true);
+    expect(JSON.parse(startBetaRes.content[0].text).error).toContain("不支持跨项目");
+
+    // Cross-project control & status against betaDir MUST also be rejected.
+    const statusBetaRes = await h.tools.get("enhance_flow_status")!.execute("stb", { cwd: betaDir }, null, null, ctx);
+    expect(statusBetaRes.isError).toBe(true);
+    expect(JSON.parse(statusBetaRes.content[0].text).error).toContain("不支持跨项目");
+
+    // Starting a second unresolved Flow in the SAME project MUST be blocked by single-active-Flow invariant.
+    const secondAlphaRes = await h.tools.get("enhance_flow_start")!.execute("sa2", {
+      goal: "Unrelated second flow", roles: ["planner"], wait: true,
+    }, null, null, ctx);
+    expect(secondAlphaRes.isError).toBe(true);
+    const secondAlpha = JSON.parse(secondAlphaRes.content[0].text);
+    expect(secondAlpha.started).toBe(false);
+    expect(secondAlpha.activeFlowBlocked).toBe(true);
+    expect(secondAlpha.activeFlowId).toBe(startAlpha.flowId);
     expect(dispatched).toEqual([]);
 
-    // Even passing nodeId="decide" without flowId/cwd MUST stay ambiguous!
-    await h.emit("message_end", { message: { role: "user", content: "仅同意 Beta 项目" } }, ctx);
-    const ambig2 = await h.tools.get("enhance_flow_control")!.execute("r2", {
-      action: "resume", nodeId: "decide", message: "仅同意 Beta 项目", wait: true,
-    }, null, null, ctx);
-    expect(ambig2.isError).toBe(true);
-    expect(JSON.parse(ambig2.content[0].text).ambiguous).toBe(true);
-    expect(dispatched).toEqual([]);
-
-    // Steer omitting flowId/cwd across 2 active/waiting projects MUST also report ambiguity!
-    const ambigSteer = await h.tools.get("enhance_flow_steer")!.execute("st1", {
-      message: "加急处理",
-    }, null, null, ctx);
-    expect(ambigSteer.isError).toBe(true);
-    expect(JSON.parse(ambigSteer.content[0].text).ambiguous).toBe(true);
-
-    // Explicitly targeting Beta advances ONLY Beta; Alpha remains waiting_input!
-    await h.emit("message_end", { message: { role: "user", content: "同意 Beta 迁移" } }, ctx);
-    const okBeta = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("rb", {
-      action: "resume", cwd: betaDir, nodeId: "decide", message: "同意 Beta 迁移", wait: true,
+    // Resuming the single local waiting Flow works unambiguously without needing flowId or cwd.
+    await h.emit("message_end", { message: { role: "user", content: "同意 Alpha 发布" } }, ctx);
+    const okAlpha = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("ra", {
+      action: "resume", nodeId: "decide", message: "同意 Alpha 发布", wait: true,
     }, null, null, ctx)).content[0].text);
-    expect(okBeta.status).toBe("completed");
-    expect(dispatched).toEqual([{ cwd: betaDir, nodeId: "after" }]);
-
-    const statusAlpha = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("sta", {
-      cwd: alphaDir,
-    }, null, null, ctx)).content[0].text);
-    expect(statusAlpha.status).toBe("waiting_input");
+    expect(okAlpha.status).toBe("completed");
+    expect(dispatched).toEqual([{ cwd: alphaDir, nodeId: "after" }]);
     await h.emit("session_shutdown", {}, ctx);
   });
 
@@ -646,7 +631,7 @@ exit:
     await h.emit("session_shutdown", {}, ctx);
   });
 
-  test("7. Cross-project trusted peer role visibility exposes trusted project roles and hides untrusted ones", async () => {
+  test("7. Project role visibility stays strictly isolated to the current OMP window and never leaks peer project roles", async () => {
     const gameDir = makeTmpDir("game");
     const filmDir = makeTmpDir("film");
     const untrustedDir = makeTmpDir("untrusted");
@@ -685,29 +670,31 @@ exit:
 
     const h1 = makeHarness({ cwd: gameDir, globalDir, lockPath });
     const ctx1 = { cwd: gameDir, hasUI: false };
-    // Trust filmDir via /coord trust, touch untrustedDir via status (without trusting it)
+    // Foreign /coord trust and foreign enhance_flow_status MUST be rejected without leaking peer roles into gameDir!
     await h1.commands.get("coord")!.handler(`trust ${filmDir}`, ctx1);
-    await h1.tools.get("enhance_flow_status")!.execute("st-untrusted", { cwd: untrustedDir }, null, null, ctx1);
+    const untrustedRes = await h1.tools.get("enhance_flow_status")!.execute("st-untrusted", { cwd: untrustedDir }, null, null, ctx1);
+    expect(untrustedRes.isError).toBe(true);
 
     const promptRes1 = await h1.emit("before_agent_start", { systemPrompt: [] }, ctx1);
     const sys1 = promptRes1[0]?.systemPrompt?.join("\n") ?? "";
-    expect(sys1).toContain("## Trusted Peer Project Roles");
-    expect(sys1).toContain("shot-reader");
-    expect(sys1).toContain(filmDir);
+    expect(sys1).not.toContain("## Trusted Peer Project Roles");
+    expect(sys1).not.toContain("shot-reader");
+    expect(sys1).not.toContain(filmDir);
     expect(sys1).not.toContain("secret-bot");
     expect(sys1).not.toContain(untrustedDir);
+    expect(existsSync(path.join(filmDir, ".omp-enhance", "state.sqlite"))).toBe(false);
     await h1.emit("session_shutdown", {}, ctx1);
 
-    // Fresh session restart in gameDir: trusted-projects.json alone surfaces filmDir's shot-reader WITHOUT touching filmDir's SQLite!
-    const filmDbBefore = existsSync(path.join(filmDir, ".omp-enhance", "state.sqlite"));
-    const h2 = makeHarness({ cwd: gameDir, globalDir, lockPath });
-    const ctx2 = { cwd: gameDir, hasUI: false };
-    const promptRes2 = await h2.emit("before_agent_start", { systemPrompt: [] }, ctx2);
-    const sys2 = promptRes2[0]?.systemPrompt?.join("\n") ?? "";
-    expect(sys2).toContain("shot-reader");
-    expect(sys2).not.toContain("secret-bot");
-    expect(existsSync(path.join(filmDir, ".omp-enhance", "state.sqlite"))).toBe(filmDbBefore);
-    await h2.emit("session_shutdown", {}, ctx2);
+    // Opening a dedicated OMP window in filmDir and trusting filmDir locally surfaces shot-reader ONLY in filmDir!
+    const hFilm = makeHarness({ cwd: filmDir, globalDir, lockPath });
+    const ctxFilm = { cwd: filmDir, hasUI: false };
+    await hFilm.commands.get("coord")!.handler("trust", ctxFilm);
+    const promptResFilm = await hFilm.emit("before_agent_start", { systemPrompt: [] }, ctxFilm);
+    const sysFilm = promptResFilm[0]?.systemPrompt?.join("\n") ?? "";
+    expect(sysFilm).toContain("shot-reader");
+    expect(sysFilm).not.toContain("secret-bot");
+    expect(sysFilm).not.toContain(gameDir);
+    await hFilm.emit("session_shutdown", {}, ctxFilm);
   });
 
   test("8. CI evaluator rejects opposite-conclusion & deferred answers and prevents blind-review leakage", () => {

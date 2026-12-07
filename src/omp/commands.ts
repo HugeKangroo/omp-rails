@@ -84,8 +84,8 @@ const nextActionHint = (s: { status: string; resumable: boolean; questionsForUse
 
 function renderMultiProjectFlowStatus(hub: WorkspaceHub, primaryWs: ManagedWorkspace): string {
   hub.getMonitorTargets(primaryWs);
-  const summaries = hub.getAllFlowSummaries();
-  const lines = ["跨项目后台专员监控 (/flow status)"];
+  const summaries = hub.getAllFlowSummaries().filter((s) => s.cwd === primaryWs.cwd);
+  const lines = ["项目后台专员状态 (/flow status)"];
   for (const s of summaries) {
     const chain = s.roleChain.length > 0 ? s.roleChain.join(" → ") : "待命";
     const stageInfo = s.graphProgress ? ` · 节点 ${s.graphProgress.done}/${s.graphProgress.total}` : (s.roleChain.length > 0 ? ` · 阶段 ${s.currentIndex + 1}/${s.roleChain.length}` : "");
@@ -139,7 +139,7 @@ function renderCoordStatusCard(
   const rSrc = routingSourceLabel(ws), packsUi = s.enabledPacks?.length ? s.enabledPacks.join(",") : "无(纯通用默认)";
   const roIso = getReadOnlyIsolationMode();
   const roIsoUi = roIso === "kernel_sandbox_exec" ? "kernel_sandbox_exec (macOS sandbox-exec)" : "post_turn_snapshot (快照兜底)";
-  const limits = `maxConcurrentFlows=${s.maxConcurrentFlows}, flowMaxCostUsd=${s.flowMaxCostUsd}, flowMaxWallClockSec=${s.flowMaxWallClockSec}`;
+  const limits = `flowMaxCostUsd=${s.flowMaxCostUsd}, flowMaxWallClockSec=${s.flowMaxWallClockSec}`;
   const runtime = `soloBlindCritiqueMode=${s.soloBlindCritiqueMode}, inheritSafeExtensions=${s.inheritSafeExtensions}, `
     + `supervisorInitialDelaySec=${s.supervisorInitialDelaySec}, showStatusBar=${s.showStatusBar}, escalateToBrainAfterFailures=${escThreshold}`;
   const uiText = [
@@ -148,11 +148,11 @@ function renderCoordStatusCard(
     `• 双模型协作: 大脑=${brainLabel} · 执行=${workerLabel} · 卡壳升级=${escUi}`,
     `• 可用编制: ${visible.length} 个角色 (${visible.map((r) => r.id).join(", ")})`,
     `• 运行设置: 默认模式=${effectiveDefault} · 督导=${supUi} · 最大返修=${s.flowMaxRepairRounds}轮 · 派单确认=${s.flowRoutingMode}${rSrc.detail} · 特化包=${packsUi}`,
-    `• 并发与预算（费用或时间为 0 时不限，跨项目并发取两端较小值）  ${limits}`,
+    `• 预算护栏（费用或时间为 0 时不限）  ${limits}`,
     `• 盲审、继承与运行设置  ${runtime}`,
     `• 安全隔离: 只读专员=${roIsoUi}`,
-    "• 受管项目:", ...uiProjects,
-    "提示: /coord 开启总秘书 · /coord skill 显式思考技能 · /coord btw 不打断顺便问 · /coord trust <dir> 授权项目 · /role 配置专员 · /flow 监控/trail 审计",
+    "• 当前项目:", ...uiProjects,
+    "提示: /coord 开启总秘书 · /coord skill 显式思考技能 · /coord btw 不打断顺便问 · /coord trust 授权当前项目 · /role 配置专员 · /flow 监控/trail 审计",
   ].join("\n");
   const packsSummary = s.enabledPacks?.length ? s.enabledPacks.join(",") : "none";
   const settingsLine = `Settings: defaultRole=${effectiveDefault}, supervisorEnabled=${s.supervisorEnabled}, supervisorModel=${s.supervisorModel}, `
@@ -265,7 +265,7 @@ export function registerEnhanceCommands(
           const uiText = noModelWarn ? `✓ 总秘书模式已开启${noModelWarn}（输入 /coord off 退回标准 OMP）。` : `✓ 总秘书模式已开启 — 直接用自然语言描述需求${manualNote}（输入 /coord off 退回标准 OMP）。`;
           return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nActive role: ${coord.id} [${coord.source}]` });
         }
-        return ws.emitMessage(ctx, "用法: /coord | /coord off | /coord status | /coord skill [list|<name> [topic]] | /coord btw <question> | /coord trust <dir>");
+        return ws.emitMessage(ctx, "用法: /coord | /coord off | /coord status | /coord skill [list|<name> [topic]] | /coord btw <question> | /coord trust | /coord untrust");
       } catch (err) {
         hub.getWorkspace(ctx).emitMessage(ctx, err instanceof Error ? err.message : String(err));
       }
@@ -408,7 +408,7 @@ export function registerEnhanceCommands(
   });
 
   pi.registerCommand("flow", {
-    description: "打开跨项目全屏任务台 (/flow)、查看进度 (/flow status)、暂停 (/flow pause)、变更对比 (/flow diff)、确认应用或撤回 (/flow apply、/flow undo)、专员日志 (/flow logs)、审计轨迹 (/flow trail) 或紧急停止 (/flow cancel).",
+    description: "打开全屏任务台 (/flow)、查看进度 (/flow status)、暂停 (/flow pause)、变更对比 (/flow diff)、确认应用或撤回 (/flow apply、/flow undo)、专员日志 (/flow logs)、审计轨迹 (/flow trail) 或紧急停止 (/flow cancel).",
     getArgumentCompletions: (prefix: string) => {
       if (/^(?:pause|cancel|trail|diff|apply|undo|logs)\s+/i.test(prefix)) {
         const head = prefix.match(/^(?:pause|cancel|trail|diff|apply|undo|logs)\s+/i)![0], q = prefix.slice(head.length).trim().toLowerCase();

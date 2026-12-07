@@ -49,12 +49,12 @@ export function flowFooter(a: Actions, width: number, filtered = false) {
   const close = a.caption("quit");
   if (a.focus === "list") {
     const back = a.caption("escape", filtered ? "清除筛选" : "关闭");
-    const views = join([h("tab_1") && `${h("tab_1")} 任务`, h("tab_2") && `${h("tab_2")} 动态`], " ");
+    const views = join([h("tab_1") && `${h("tab_1")} 当前`, h("tab_2") && `${h("tab_2")} 动态`, h("tab_3") && `${h("tab_3")} 历史`], " ");
     const ctrl = join([a.caption("pause_flow"), a.caption("resume_flow")]);
     const main = [a.caption("enter"), ctrl, a.caption("search"), back, help];
     return width < 72
       ? join(main, " ")
-      : join([views, nav(a) + " 选择", a.caption("enter"), ctrl, a.caption("search"), a.caption("next_project", "范围"), help, back, close]);
+      : join([views, nav(a) + " 选择", a.caption("enter"), ctrl, a.caption("search"), help, back, close]);
   }
   const tabs = join(["tab_1", "tab_2", "tab_3"].map(id => h(id)), "/");
   return join([a.caption("drawer"), a.caption("pause_flow"), a.caption("resume_flow"), a.caption("escape"), close, a.caption("cancel_flow"), tabs && tabs + " 切标签", nav(a) + " 滚动", help]);

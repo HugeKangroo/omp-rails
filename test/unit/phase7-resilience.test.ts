@@ -545,7 +545,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
     await emit("session_shutdown", {}, ctxB);
   });
 
-  test("persists secondary project paths in ~/.omp/enhance/hub-projects.json across restarts without writing inside primaryCwd", async () => {
+  test("rejects cross-project dispatch and never writes hub-projects.json across restarts", async () => {
     const primaryCwd = makeTempDir("p7-hub-primary");
     const subCwd = makeTempDir("p7-hub-sub");
     const fakeHome = makeTempDir("p7-hub-home");
@@ -556,49 +556,18 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
     const prevHome = process.env.OMP_ENHANCE_HOME;
     process.env.OMP_ENHANCE_HOME = fakeHome;
     try {
-      const subRunner: RoleSessionRunner = {
-        async runRoleTurn(stepCtx) {
-          const env = createAndVerifyHandoff({
-            store: stepCtx.store, role: stepCtx.role, cwd: stepCtx.cwd, mandate: stepCtx.mandate,
-            toTarget: stepCtx.toTarget, verdict: "needs_input", summary: "Subproject awaiting API key",
-            questionsForUser: ["Which sandbox API key should subproject use?"],
-          });
-          return { envelope: env, observedCalls: [], assistantText: "wait", usage: null };
-        },
-      };
-
-      const h1 = createHarness({ cwd: primaryCwd, globalDir, lockPath, runner: subRunner });
+      const h1 = createHarness({ cwd: primaryCwd, globalDir, lockPath });
       const ctx1 = { cwd: primaryCwd, hasUI: false };
       await h1.emit("session_start", {}, ctx1);
-      const startedSub = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("f-sub", {
+      const denied = await h1.tools.get("enhance_flow_start")!.execute("f-sub", {
         cwd: subCwd, roles: ["planner"], goal: "Audit subproject", wait: true,
-      }, null, null, ctx1)).content[0].text);
-      expect(startedSub.status).toBe("waiting_input");
+      }, null, null, ctx1);
+      expect(denied.isError).toBe(true);
+      expect(denied.content[0].text).toContain("不支持跨项目");
       await h1.emit("session_shutdown", {}, ctx1);
 
-      // Zero files written inside primaryCwd!
       expect(readdirSync(primaryCwd)).toEqual([]);
-      const hubProjectsFile = path.join(fakeHome, ".omp", "enhance", "hub-projects.json");
-      expect(existsSync(hubProjectsFile)).toBe(true);
-      const persistedMap = JSON.parse(readFileSync(hubProjectsFile, "utf8")) as Record<string, string[]>;
-      expect(persistedMap[primaryCwd]).toEqual([subCwd]);
-
-      // Reopen omp in primaryCwd -> /flow status & enhance_flow_status(list=true) automatically remember subCwd!
-      const h2 = createHarness({ cwd: primaryCwd, globalDir, lockPath });
-      const ctx2 = { cwd: primaryCwd, hasUI: false };
-      await h2.emit("session_start", {}, ctx2);
-      const listOut = JSON.parse((await h2.tools.get("enhance_flow_status")!.execute("fl-2", {
-        list: true,
-      }, null, null, ctx2)).content[0].text);
-      expect(listOut.flows.find((f: any) => f.cwd === subCwd)).toMatchObject({
-        status: "waiting_input",
-        resumable: true,
-        goal: "Audit subproject",
-      });
-      await h2.commands.get("flow")!.handler("status", ctx2);
-      expect(h2.sentMessages.at(-1)!.content).toContain(subCwd);
-      expect(h2.sentMessages.at(-1)!.content).toContain("Audit subproject");
-      await h2.emit("session_shutdown", {}, ctx2);
+      expect(existsSync(path.join(fakeHome, ".omp", "enhance", "hub-projects.json"))).toBe(false);
     } finally {
       if (prevHome === undefined) delete process.env.OMP_ENHANCE_HOME;
       else process.env.OMP_ENHANCE_HOME = prevHome;
@@ -652,11 +621,14 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
     const conflictPayload = JSON.parse(conflictRaw.content[0].text);
     expect(conflictPayload).toMatchObject({ started: false, busy: true, cwd: cwdSame, activeFlowId: s1.flowId });
 
-    // Meanwhile h2 CAN dispatch in parallel to a distinct project directory cwdOther!
-    const parallelOther = JSON.parse((await h2.tools.get("enhance_flow_start")!.execute("l-other", {
-      cwd: cwdOther, roles: ["reviewer"], goal: "Parallel Project Flow", wait: true,
-    }, null, null, ctx2)).content[0].text);
+    // Meanwhile a separate OMP window (hOther) on cwdOther runs in parallel with 100% physical isolation!
+    const hOther = createHarness({ cwd: cwdOther, globalDir, lockPath, runner: gatedRunner });
+    const ctxOther = { cwd: cwdOther, hasUI: true, ui: { setWidget() {}, setStatus() {}, notify() {} } };
+    const parallelOther = JSON.parse((await hOther.tools.get("enhance_flow_start")!.execute("l-other", {
+      roles: ["reviewer"], goal: "Parallel Project Flow", wait: true,
+    }, null, null, ctxOther)).content[0].text);
     expect(parallelOther.status).toBe("completed");
+    await hOther.emit("session_shutdown", {}, ctxOther);
 
     releaseFirst!();
     for (let i = 0; i < 30; i++) {
@@ -665,7 +637,7 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       await Bun.sleep(10);
     }
 
-    // 2) Simulate dead owner PID holding a stale lease -> next start marks stale flow 'interrupted' and acquires lease once!
+    // 2) Simulate dead owner PID holding a stale lease -> single-active-Flow surfaces it as interrupted instead of silently abandoning it; cancelling/resuming clears the dead lease!
     const inspectStore = new EnhanceStore(path.join(cwdSame, ".omp-enhance", "state.sqlite"));
     try {
       expect(inspectStore.getProjectFlowLease()).toBeNull();
@@ -681,14 +653,21 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       inspectStore.close();
     }
 
-    const recoveredRun = JSON.parse((await h2.tools.get("enhance_flow_start")!.execute("l-rec", {
-      roles: ["reviewer"], goal: "Recovered after dead PID", wait: true,
+    const blockedByDead = JSON.parse((await h2.tools.get("enhance_flow_start")!.execute("l-rec-blocked", {
+      roles: ["reviewer"], goal: "Blocked by dead owner", wait: true,
     }, null, null, ctx2)).content[0].text);
-    expect(recoveredRun.status).toBe("completed");
+    expect(blockedByDead).toMatchObject({ started: false, busy: true, activeFlowBlocked: true, activeFlowId: "flow-dead-owner", activeStatus: "interrupted" });
+
+    // Resuming dead owner reclaims the stale lease cleanly and completes!
+    await h2.emit("message_end", { message: { role: "user", content: "恢复之前中断的任务" } }, ctx2);
+    const recoveredResume = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("l-rec-resume", {
+      action: "resume", flowId: "flow-dead-owner", wait: true,
+    }, null, null, ctx2)).content[0].text);
+    expect(recoveredResume.status).toBe("completed");
 
     const verifyStore = new EnhanceStore(path.join(cwdSame, ".omp-enhance", "state.sqlite"));
     try {
-      expect(verifyStore.getFlowCheckpoint("flow-dead-owner")?.status).toBe("interrupted");
+      expect(verifyStore.getFlowCheckpoint("flow-dead-owner")?.status).toBe("completed");
       expect(verifyStore.getProjectFlowLease()).toBeNull();
     } finally {
       verifyStore.close();
@@ -749,14 +728,12 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
         },
       };
 
-      // Host ctx has 0-arg `isProjectTrusted: () => true` (origin A is trusted, foreign B & C have NO host decision!)
-      const h1 = createHarness({ cwd: cwdA, globalDir, lockPath, runner: inspectRunner });
-      const ctxA = { cwd: cwdA, hasUI: false, isProjectTrusted: () => true };
-
-      // 1) Before `/coord trust`, dispatching to cwdB MUST NOT inherit A's trust: B's .omp/roles & plugin-overrides are skipped!
-      const untrustedResB = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("tb-1", {
-        cwd: cwdB, roles: ["reviewer"], goal: "Audit untrusted B", wait: true,
-      }, null, null, ctxA)).content[0].text);
+      // 1) In untrusted project B's own OMP window, B's .omp/roles & plugin-overrides are skipped until `/coord trust`!
+      const hB = createHarness({ cwd: cwdB, globalDir, lockPath, runner: inspectRunner });
+      const ctxB = { cwd: cwdB, hasUI: false, isProjectTrusted: false };
+      const untrustedResB = JSON.parse((await hB.tools.get("enhance_flow_start")!.execute("tb-1", {
+        roles: ["reviewer"], goal: "Audit untrusted B", wait: true,
+      }, null, null, ctxB)).content[0].text);
       expect(untrustedResB.status).toBe("completed");
       expect(untrustedResB.trustNotice).toContain(".omp/roles/*.yaml");
       expect(seenRolePrompts[0]?.source).toBe("builtin");
@@ -764,41 +741,44 @@ describe("Phase 7 State Persistence & Interruption/Retry Resilience", () => {
       const checkUntrustedStore = new EnhanceStore(path.join(cwdB, ".omp-enhance", "state.sqlite"));
       try { expect(checkUntrustedStore.getLatestFlowCheckpoint()?.maxRepairRounds).toBe(2); } finally { checkUntrustedStore.close(); }
 
-      // 2) Explicitly trust cwdB via `/coord trust <cwdB>` -> ONLY cwdB overrides take effect; cwdC stays untrusted!
-      await h1.commands.get("coord")!.handler(`trust ${cwdB}`, ctxA);
-      expect(h1.sentMessages.at(-1)!.content).toContain(cwdB);
+      // 2) Explicitly trust current project via `/coord trust` -> B overrides take effect; foreign dispatch from A is still rejected!
+      await hB.commands.get("coord")!.handler("trust", ctxB);
+      expect(hB.sentMessages.at(-1)!.content).toContain(cwdB);
       expect(existsSync(path.join(fakeHome, ".omp", "enhance", "trusted-projects.json"))).toBe(true);
 
-      const trustedResB = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("tb-2", {
-        cwd: cwdB, roles: ["reviewer"], goal: "Audit trusted B", wait: true,
-      }, null, null, ctxA)).content[0].text);
+      const trustedResB = JSON.parse((await hB.tools.get("enhance_flow_start")!.execute("tb-2", {
+        roles: ["reviewer"], goal: "Audit trusted B", wait: true,
+      }, null, null, ctxB)).content[0].text);
       expect(trustedResB.trustNotice).toBeUndefined();
       expect(seenRolePrompts[1]?.source).toBe("project");
       expect(seenRolePrompts[1]?.prompt).toContain("PROJECT_B_CUSTOM_REVIEWER_STANCE");
       const checkBStore = new EnhanceStore(path.join(cwdB, ".omp-enhance", "state.sqlite"));
       try { expect(checkBStore.getLatestFlowCheckpoint()?.maxRepairRounds).toBe(7); } finally { checkBStore.close(); }
+      await hB.emit("session_shutdown", {}, ctxB);
 
-      await h1.tools.get("enhance_flow_start")!.execute("tc-1", {
-        cwd: cwdC, roles: ["reviewer"], goal: "Audit still-untrusted C", wait: true,
+      // Foreign dispatch from project A to project B or C is cleanly blocked!
+      const hA = createHarness({ cwd: cwdA, globalDir, lockPath, runner: inspectRunner });
+      const ctxA = { cwd: cwdA, hasUI: false, isProjectTrusted: () => true };
+      const crossDenied = await hA.tools.get("enhance_flow_start")!.execute("tc-1", {
+        cwd: cwdC, roles: ["reviewer"], goal: "Foreign C", wait: true,
       }, null, null, ctxA);
-      expect(seenRolePrompts[2]?.source).toBe("builtin");
-      expect(seenRolePrompts[2]?.prompt).not.toContain("PROJECT_C_CUSTOM_REVIEWER_STANCE");
-      await h1.emit("session_shutdown", {}, ctxA);
+      expect(crossDenied.isError).toBe(true);
+      await hA.emit("session_shutdown", {}, ctxA);
 
-      // 3) Restart in h2 -> cwdB trust persists across restart; `/coord untrust <cwdB>` revokes it cleanly!
-      const h2 = createHarness({ cwd: cwdA, globalDir, lockPath, runner: inspectRunner });
-      await h2.tools.get("enhance_flow_start")!.execute("tb-3", {
-        cwd: cwdB, roles: ["reviewer"], goal: "Audit B after restart", wait: true,
-      }, null, null, ctxA);
-      expect(seenRolePrompts[3]?.source).toBe("project");
+      // 3) Restart in hB2 -> cwdB trust persists across restart; `/coord untrust` revokes it cleanly!
+      const hB2 = createHarness({ cwd: cwdB, globalDir, lockPath, runner: inspectRunner });
+      await hB2.tools.get("enhance_flow_start")!.execute("tb-3", {
+        roles: ["reviewer"], goal: "Audit B after restart", wait: true,
+      }, null, null, ctxB);
+      expect(seenRolePrompts[2]?.source).toBe("project");
 
-      await h2.commands.get("coord")!.handler(`untrust ${cwdB}`, ctxA);
-      await h2.tools.get("enhance_flow_start")!.execute("tb-4", {
-        cwd: cwdB, roles: ["reviewer"], goal: "Audit B after untrust", wait: true,
-      }, null, null, ctxA);
-      expect(seenRolePrompts[4]?.source).toBe("builtin");
-      expect(seenRolePrompts[4]?.prompt).not.toContain("PROJECT_B_CUSTOM_REVIEWER_STANCE");
-      await h2.emit("session_shutdown", {}, ctxA);
+      await hB2.commands.get("coord")!.handler("untrust", ctxB);
+      await hB2.tools.get("enhance_flow_start")!.execute("tb-4", {
+        roles: ["reviewer"], goal: "Audit B after untrust", wait: true,
+      }, null, null, ctxB);
+      expect(seenRolePrompts[3]?.source).toBe("builtin");
+      expect(seenRolePrompts[3]?.prompt).not.toContain("PROJECT_B_CUSTOM_REVIEWER_STANCE");
+      await hB2.emit("session_shutdown", {}, ctxB);
     } finally {
       if (prevHome === undefined) delete process.env.OMP_ENHANCE_HOME;
       else process.env.OMP_ENHANCE_HOME = prevHome;

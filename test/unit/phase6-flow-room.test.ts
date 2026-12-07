@@ -406,7 +406,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
           touchedPaths: [], timestamp: new Date().toISOString(), summary: "read src/index.ts",
         };
         stepCtx.observer?.onToolEnd?.(stageId, call);
-        if (stepCtx.cwd === cwdA) {
+        if (stepCtx.role.id === "dev") {
           stepCtx.observer?.bindControls?.({
             steer: async () => {},
             abort: async () => { abortedA = true; releaseA?.(); },
@@ -490,61 +490,41 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     // Activate /coord first so coordinator auto-wakeup (triggerTurn: true) is active!
     await commands.get("coord")!.handler("", ctx);
     sentCalls.length = 0;
-    // 1) Start Flow A in cwdA (stays running) AND Flow B in cwdB concurrently!
+    // 1) Start Flow A in cwdA (stays running); cross-project cwdB MUST be rejected!
     const startA = JSON.parse((await tools.get("enhance_flow_start")!.execute("fa", { roles: ["dev"], goal: "Build Service A" }, null, null, ctx)).content[0].text);
     expect(startA).toMatchObject({ started: true, cwd: cwdA, status: "running" });
     for (let i = 0; i < 20 && !releaseA; i++) await Bun.sleep(5);
 
-    // Per-project single-writer guard blocks a second Flow on cwdA while cwdA is running...
+    // Per-project single-active-Flow guard blocks a second Flow on cwdA while cwdA is running...
     const dupA = await tools.get("enhance_flow_start")!.execute("fa-dup", { roles: ["dev"], goal: "Conflict A" }, null, null, ctx);
     expect(dupA.isError).toBe(true);
 
-    // ...but allows Flow B in cwdB to run concurrently!
-    const startB = JSON.parse((await tools.get("enhance_flow_start")!.execute("fb", { cwd: cwdB, roles: ["planner"], goal: "Plan Service B" }, null, null, ctx)).content[0].text);
-    expect(startB).toMatchObject({ started: true, cwd: cwdB, status: "running" });
+    // ...and single-project session isolation rejects foreign cwdB dispatch!
+    const crossB = await tools.get("enhance_flow_start")!.execute("fb", { cwd: cwdB, roles: ["planner"], goal: "Plan Service B" }, null, null, ctx);
+    expect(crossB.isError).toBe(true);
+    expect(crossB.content[0].text).toContain("不支持跨项目");
 
-    // Wait for Flow B to settle into waiting_input and fire silent coordinator auto-wakeup (display: false)!
-    for (let i = 0; i < 40 && !sentCalls.some((c) => c.msg.customType === "omp-enhance-flow-event"); i++) await Bun.sleep(10);
-    const wakeEvent = sentCalls.find((c) => c.msg.customType === "omp-enhance-flow-event")!;
-    expect(wakeEvent.msg.display).toBe(false);
-    expect(wakeEvent.msg.excludeFromContext).toBe(false);
-    expect(wakeEvent.msg.content).toContain("waiting_input");
-    expect(wakeEvent.msg.content).not.toContain("enhance_flow_control");
-    const projected = await handlers.get("context")![0]!({ messages: [wakeEvent.msg] }, ctx);
-    expect(projected.messages[0].content).toContain("Use SQLite or Postgres for Project B?");
-    expect(wakeEvent.opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
-
-    // Medium-3: Multi-project aboveEditor widget renders BOTH running cwdA (●) and waiting_input cwdB (?) simultaneously!
+    // Above-editor widget renders active current project cwdA cleanly
     expect(liveWidgetFactory).not.toBeNull();
-    const multiWidgetLines: string[] = liveWidgetFactory({ requestRender() {} }, {}).render(92);
-    for (const line of multiWidgetLines) expect(Bun.stringWidth(line)).toBe(92);
-    const multiWidgetText = multiWidgetLines.join("\n");
-    expect(multiWidgetText).toContain("2 个项目活跃");
-    expect(multiWidgetText).toContain(`● [${path.basename(cwdA)}]`);
-    expect(multiWidgetText).toContain(`? [${path.basename(cwdB)}]`);
+    const widgetLines: string[] = liveWidgetFactory({ requestRender() {} }, {}).render(92);
+    for (const line of widgetLines) expect(Bun.stringWidth(line)).toBe(92);
+    expect(widgetLines.join("\n")).toContain(`● [${path.basename(cwdA)}]`);
 
-    // Verify enhance_flow_status(list=true) reports both cwdA (running) and cwdB (waiting_input, resumable: true)
-    const listed = JSON.parse((await tools.get("enhance_flow_status")!.execute("fl", { list: true }, null, null, ctx)).content[0].text);
-    expect(listed.flows).toHaveLength(2);
-    expect(listed.flows.find((f: any) => f.cwd === cwdA)?.status).toBe("running");
-    expect(listed.flows.find((f: any) => f.cwd === cwdB)).toMatchObject({ status: "waiting_input", resumable: true });
-
-    // Verify coordinator conditioning includes Multi-Project Active Workloads!
+    // Coordinator conditioning includes Active Project Workload (only current project)!
     const startHookOut = await handlers.get("before_agent_start")![0]!({ systemPrompt: [] }, ctx);
     await handlers.get("agent_end")![0]!({ messages: [] }, ctx);
     const coordSys = (startHookOut as { systemPrompt: string[] }).systemPrompt.join("\n");
-    expect(coordSys).toContain("## Multi-Project Active Workloads");
+    expect(coordSys).toContain("## Active Project Workload");
     expect(coordSys).toContain(startA.flowId);
-    expect(coordSys).toContain(startB.flowId);
 
-    // 2) Open task-first /flow monitor: defaults to current project (cwdA), Tab toggles to All Projects, Enter drills into detail, top-level Ctrl+X is safely blocked, detail Ctrl+X + y confirms cancel!
+    // 2) Open fullscreen /flow monitor: 1 当前 focuses on cwdA, top-level Ctrl+X is safely blocked, detail Ctrl+X + y confirms cancel!
     const overlayPromise = commands.get("flow")!.handler("", ctx);
     await Bun.sleep(5);
     expect(capturedComp).not.toBeNull();
     const frameA: string[] = capturedComp.render(96);
     for (const line of frameA) expect(Bun.stringWidth(line)).toBe(96);
-    expect(frameA.join("\n")).toContain("Flow 监控");
-    expect(frameA.join("\n")).toContain(`当前项目 (${path.basename(cwdA)})`);
+    expect(frameA.join("\n")).toContain(`Flow · ${path.basename(cwdA)}`);
+    expect(frameA.join("\n")).toContain("[1 当前]");
     expect(frameA.join("\n")).toContain("Build Service A");
     expect(frameA.join("\n")).not.toContain("💬");
 
@@ -553,20 +533,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(abortedA).toBe(false);
     expect(capturedComp.render(96).join("\n")).toContain("先按 Enter 进入任务详情");
 
-    // Tab switches to All Projects; priority ordering places waiting_input (Project B) ABOVE running (Project A),
-    // while keeping focus on Project A; moving Up reaches Project B (past Project B's specialist child row)!
-    capturedComp.handleInput("\t");
-    capturedComp.handleInput("\x1b[A"); // Project B's specialist (planner)
-    capturedComp.handleInput("\x1b[A"); // Project B task row
-    capturedComp.handleInput("\r");
-    const frameB = capturedComp.render(104).join("\n");
-    expect(frameB).toContain("? 待你确认");
-    expect(frameB).toContain("Use SQLite or Postgres for Project B?");
-
-    // Esc returns to list; Down × 2 reaches Project A task row; Enter drills into Project A detail; Ctrl+X prompts confirm; y cancels!
-    capturedComp.handleInput("\x1b");
-    capturedComp.handleInput("\x1b[B");
-    capturedComp.handleInput("\x1b[B");
+    // Enter drills into Project A detail; Ctrl+X prompts confirm; y cancels!
     capturedComp.handleInput("\r");
     capturedComp.handleInput("\x1b[120;5u");
     expect(abortedA).toBe(false);
@@ -578,13 +545,25 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     capturedComp.handleInput("q");
     await overlayPromise;
 
-    // 3) Resume Flow B by flowId with user's answer in `message` -> wakes coordinator silently (display: false) on completion!
+    // 3) After cancelling A, start a new Flow in cwdA that pauses on needs_input, wakes coordinator silently, and resumes with user's answer!
+    sentCalls.length = 0;
+    const startWait = JSON.parse((await tools.get("enhance_flow_start")!.execute("fw", { roles: ["planner"], goal: "Plan Service B" }, null, null, ctx)).content[0].text);
+    expect(startWait).toMatchObject({ started: true, cwd: cwdA, status: "running" });
+    for (let i = 0; i < 40 && !sentCalls.some((c) => c.msg.customType === "omp-enhance-flow-event"); i++) await Bun.sleep(10);
+    const wakeEvent = sentCalls.find((c) => c.msg.customType === "omp-enhance-flow-event")!;
+    expect(wakeEvent.msg.display).toBe(false);
+    expect(wakeEvent.msg.excludeFromContext).toBe(false);
+    expect(wakeEvent.msg.content).toContain("waiting_input");
+    const projected = await handlers.get("context")![0]!({ messages: [wakeEvent.msg] }, ctx);
+    expect(projected.messages[0].content).toContain("Use SQLite or Postgres");
+    expect(wakeEvent.opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+
     sentCalls.length = 0;
     await handlers.get("message_end")![0]!({ message: { role: "user", content: "Use SQLite with WAL mode" } }, ctx);
     const resumedB = JSON.parse((await tools.get("enhance_flow_control")!.execute("fb-res", {
-      action: "resume", flowId: startB.flowId, message: "Use SQLite with WAL mode",
+      action: "resume", flowId: startWait.flowId, message: "Use SQLite with WAL mode",
     }, null, null, ctx)).content[0].text);
-    expect(resumedB).toMatchObject({ resumed: true, flowId: startB.flowId, cwd: cwdB });
+    expect(resumedB).toMatchObject({ resumed: true, flowId: startWait.flowId, cwd: cwdA });
 
     for (let i = 0; i < 40 && !sentCalls.some((c) => c.msg.customType === "omp-enhance-flow-event"); i++) await Bun.sleep(10);
     expect(bResumedPrompt).toContain("## User Interjections");
@@ -596,16 +575,16 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(completedWake.msg.content).toContain("Project B shipped with SQLite");
     expect(completedWake.opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
 
-    // 4) Medium-4: coordinator blocks enhance_job(start), while /coord off allows enhance_job(start, cwd=cwdB)!
+    // 4) Coordinator blocks enhance_job(start), while /coord off allows enhance_job(start) in current project cwdA (and rejects foreign cwdB)!
     const blockedJob = await tools.get("enhance_job")!.execute("jb-block", {
-      action: "start", cwd: cwdB, command: "echo no-direct-shell",
+      action: "start", command: "echo no-direct-shell",
     }, null, null, ctx);
     expect(blockedJob.isError).toBe(true);
     await commands.get("coord")!.handler("off", ctx);
-    const jobRes = JSON.parse((await tools.get("enhance_job")!.execute("jb-b", {
-      action: "start", cwd: cwdB, command: "echo multi-project-ok",
+    const jobRes = JSON.parse((await tools.get("enhance_job")!.execute("jb-a", {
+      action: "start", command: "echo single-project-ok",
     }, null, null, ctx)).content[0].text);
-    expect(jobRes.job.cwd).toBe(cwdB);
+    expect(jobRes.job.cwd).toBe(cwdA);
     await handlers.get("session_shutdown")?.[0]?.({}, ctx);
   });
 
@@ -629,13 +608,13 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     }
     expect(flowStatusIcon("idle")).toBe("○");
 
-    // Verify openFlowRoomOverlay defaults to CURRENT project even when idle (never steals focus!), and Tab reveals other projects!
+    // Verify openFlowRoomOverlay focuses on CURRENT project (1 当前 / 2 动态 / 3 历史) and never leaks foreign projects!
     const idleRoom = new FlowRoomManager(undefined, undefined, cwdHub);
-    const failedRoom = new FlowRoomManager(undefined, undefined, cwdOne);
+    const failedRoom = new FlowRoomManager(undefined, undefined, cwdHub);
     failedRoom.beginFlow({ goal: "Broken deploy", roleChain: ["dev"] });
     failedRoom.failFlow(new Error("boom"));
     let currentFrame = "";
-    let allProjectsFrame = "";
+    let historyFrame = "";
     await openFlowRoomOverlay({
       ctx: {
         cwd: cwdHub, hasUI: true,
@@ -644,26 +623,24 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
             await new Promise<void>((resolve) => {
               const comp = factory({ requestRender() {} }, {}, null, () => resolve());
               currentFrame = comp.render(92).join("\n");
-              comp.handleInput("\t");
-              allProjectsFrame = comp.render(92).join("\n");
+              comp.handleInput("3");
+              historyFrame = comp.render(92).join("\n");
               comp.handleInput("q");
             });
           },
         },
       },
       targets: [
-        { cwd: cwdHub, room: idleRoom },
-        { cwd: cwdOne, room: failedRoom },
+        { cwd: cwdHub, room: idleRoom, listSnapshots: () => [failedRoom.getSnapshot()] },
       ],
     });
-    // Defaults to current project (idle) without patch tutorial clutter or fake button, and Tab reveals other projects!
-    expect(currentFrame).toContain(`当前项目 (${path.basename(cwdHub)})`);
-    expect(currentFrame).toContain("当前项目暂无协作任务");
-    expect(currentFrame).toContain("按 Tab 查看其他项目 (1 个任务)");
+    expect(currentFrame).toContain(`Flow · ${path.basename(cwdHub)}`);
+    expect(currentFrame).toContain("[1 当前]");
+    expect(currentFrame).toContain("Broken deploy");
     expect(currentFrame).not.toContain("＋ 给一个新目标");
-    expect(allProjectsFrame).toContain("所有项目 (2)");
-    expect(allProjectsFrame).toContain("Broken deploy");
-    expect(allProjectsFrame).toContain("[异常]");
+    expect(historyFrame).toContain("[3 历史(1)]");
+    expect(historyFrame).toContain("Broken deploy");
+    expect(historyFrame).toContain("[异常]");
 
     // Verify renderMultiProjectWidgetLines caps at 4 active projects cleanly
     const fiveRooms = [0, 1, 2, 3, 4].map((i) => {
@@ -711,11 +688,14 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     // Open a foreground coordinator turn (streaming = true)
     streaming = true;
     await handlers.get("before_agent_start")![0]!({ systemPrompt: [] }, ctx);
-    const s1 = JSON.parse((await tools.get("enhance_flow_start")!.execute("d1", { cwd: cwdOne, roles: ["reviewer"], goal: "Audit 1" }, null, null, ctx)).content[0].text);
-    const s2 = JSON.parse((await tools.get("enhance_flow_start")!.execute("d2", { cwd: cwdTwo, roles: ["reviewer"], goal: "Audit 2" }, null, null, ctx)).content[0].text);
-    const s3 = JSON.parse((await tools.get("enhance_flow_start")!.execute("d3", { cwd: cwdThree, roles: ["reviewer"], goal: "Audit 3" }, null, null, ctx)).content[0].text);
+    const s1 = JSON.parse((await tools.get("enhance_flow_start")!.execute("d1", { roles: ["reviewer"], goal: "Audit 1" }, null, null, ctx)).content[0].text);
+    expect(s1.started).toBe(true);
+    // Foreign cwdOne/cwdTwo dispatch MUST be rejected without polluting cwdHub
+    const foreignRes = await tools.get("enhance_flow_start")!.execute("d2", { cwd: cwdOne, roles: ["reviewer"], goal: "Audit foreign" }, null, null, ctx);
+    expect(foreignRes.isError).toBe(true);
+    expect(foreignRes.content[0].text).toContain("不支持跨项目");
 
-    // Wait for all 3 background flows to finish while coordinator is STILL mid-turn -> held in pendingWakeups, 0 sentEvents!
+    // Wait for background flow s1 to finish while coordinator is STILL mid-turn -> held in pendingWakeups, 0 sentEvents!
     await Bun.sleep(40);
     expect(sentEvents).toHaveLength(0);
 
@@ -723,7 +703,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     const status1 = JSON.parse((await tools.get("enhance_flow_status")!.execute("st-1", { flowId: s1.flowId }, null, null, ctx)).content[0].text);
     expect(status1.status).toBe("completed");
 
-    // Turn ends (agent_end) -> ALL 3 settled flows (s1, s2, s3) flush together in ONE single merged omp-enhance-flow-event, and a second flush emits nothing!
+    // Turn ends (agent_end) -> settled flow s1 flushes in ONE single omp-enhance-flow-event, and a second flush emits nothing!
     streaming = false;
     await handlers.get("agent_end")![0]!({ messages: [] }, ctx);
     expect(sentEvents).toHaveLength(1);
@@ -731,8 +711,6 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(sentEvents[0]!.msg.excludeFromContext).toBe(false);
     expect(sentEvents[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
     expect(sentEvents[0]!.msg.content).toContain(s1.flowId);
-    expect(sentEvents[0]!.msg.content).toContain(s2.flowId);
-    expect(sentEvents[0]!.msg.content).toContain(s3.flowId);
     await handlers.get("agent_end")![0]!({ messages: [] }, ctx);
     expect(sentEvents).toHaveLength(1);
 
@@ -1101,39 +1079,16 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     const { cwd, tools, commands, handlers } = setupHarness({ flowRoutingMode: "auto" }, p1Runner);
     const ctx = { cwd, hasUI: true, ui: { setWidget() {}, setStatus() {}, notify() {} } };
 
-    // 1. Create paused Flow A (to be resumed later), paused A2 (to test /flow cancel), and paused A3 (to test enhance_flow cancel)
+    // 1. Create paused Flow A (waiting_input); attempting to start a second Flow while A is unresolved MUST be blocked!
     const startA = JSON.parse((await tools.get("enhance_flow_start")!.execute("sa", { roles: ["dev"], goal: "FLOW_A_MAIN", wait: true }, null, null, ctx)).content[0].text);
     expect(startA.status).toBe("waiting_input");
     const flowAId = (JSON.parse((await tools.get("enhance_flow_status")!.execute("sta0", {}, null, null, ctx)).content[0].text)).flowId as string;
 
-    const a2Pause = JSON.parse((await tools.get("enhance_flow_start")!.execute("sa2", { roles: ["planner"], goal: "PAUSE_CANCEL_CMD", wait: true }, null, null, ctx)).content[0].text);
-    expect(a2Pause.status).toBe("waiting_input");
-    const flowA2Id = (JSON.parse((await tools.get("enhance_flow_status")!.execute("sta2", {}, null, null, ctx)).content[0].text)).flowId as string;
+    const blockedSecond = await tools.get("enhance_flow_start")!.execute("sa2", { roles: ["planner"], goal: "SECOND_UNRESOLVED", wait: true }, null, null, ctx);
+    expect(blockedSecond.isError).toBe(true);
+    expect(JSON.parse(blockedSecond.content[0].text)).toMatchObject({ started: false, busy: true, activeFlowBlocked: true, activeFlowId: flowAId, activeStatus: "waiting_input" });
 
-    const a3Pause = JSON.parse((await tools.get("enhance_flow_start")!.execute("sa3", { roles: ["planner"], goal: "PAUSE_CANCEL_TOOL", wait: true }, null, null, ctx)).content[0].text);
-    expect(a3Pause.status).toBe("waiting_input");
-    const flowA3Id = (JSON.parse((await tools.get("enhance_flow_status")!.execute("sta3", {}, null, null, ctx)).content[0].text)).flowId as string;
-
-    // 2. Start Flow B in the SAME cwd -> B is now running in room!
-    const startB = JSON.parse((await tools.get("enhance_flow_start")!.execute("sb", { roles: ["dev"], goal: "FLOW_B_ACTIVE" }, null, null, ctx)).content[0].text);
-    expect(startB).toMatchObject({ started: true, status: "running" });
-    const flowBId = startB.flowId as string;
-    for (let i = 0; i < 20 && !releaseB; i++) await Bun.sleep(5);
-
-    // 3. Query status(flowId=A) while B runs -> MUST return Flow A, NOT Flow B!
-    const statusA = JSON.parse((await tools.get("enhance_flow_status")!.execute("q-a", { flowId: flowAId }, null, null, ctx)).content[0].text);
-    expect(statusA.flowId).toBe(flowAId);
-    expect(statusA.goal).toBe("FLOW_A_MAIN");
-    expect(statusA.status).toBe("waiting_input");
-    expect(statusA.resumable).toBe(true);
-
-    // 4. Steer without flowId while > 1 non-terminal flows exist returns explicit disambiguation; steer(flowId=A) refuses to enqueue an answer or mutate B.
-    const ambigRaw = await tools.get("enhance_flow_steer")!.execute("st-ambig", {
-      message: "Ambiguous steer without flowId",
-    }, null, null, ctx);
-    expect(ambigRaw.isError).toBe(true);
-    expect(JSON.parse(ambigRaw.content[0].text)).toMatchObject({ ok: false, ambiguous: true, requiresFlowId: true });
-
+    // Steer on waiting_input Flow refuses to enqueue an answer and points to action="resume"
     await handlers.get("message_end")![0]!({ message: { role: "user", content: "A_STEER_ONE" } }, ctx);
     const steerA = JSON.parse((await tools.get("enhance_flow_steer")!.execute("st-a", {
       flowId: flowAId, message: "A_STEER_ONE",
@@ -1142,29 +1097,28 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
       ok: false, flowId: flowAId, status: "waiting_input", error: expect.stringContaining('action="resume"'),
     });
 
+    // Resume Flow A with user's answer -> completes cleanly, unblocking subsequent Flow B!
     await handlers.get("message_end")![0]!({ message: { role: "user", content: "A_STEER_TWO" } }, ctx);
-    const busyResumeA = JSON.parse((await tools.get("enhance_flow_control")!.execute("res-a-busy", {
-      action: "resume", flowId: flowAId, message: "A_STEER_TWO",
+    const resumedA = JSON.parse((await tools.get("enhance_flow_control")!.execute("res-a-ok", {
+      action: "resume", flowId: flowAId, message: "A_STEER_TWO", wait: true,
     }, null, null, ctx)).content[0].text);
-    expect(busyResumeA).toMatchObject({
-      started: false, resumed: false, busy: true, flowId: flowAId, activeFlowId: flowBId, savedReply: true, status: "waiting_input",
-    });
+    expect(resumedA.status).toBe("completed");
+    expect(aResumedPrompts[0]).not.toContain("A_STEER_ONE");
+    expect(aResumedPrompts[0]).toContain("A_STEER_TWO");
+    expect(existsSync(path.join(cwd, "a-work.txt"))).toBe(true);
 
-    // 5. Cancel A2 via `/flow cancel <flowA2Id>` AND cancel A3 via `enhance_flow_control(action="cancel", flowId=flowA3Id)` -> B stays running!
-    await commands.get("flow")!.handler(`cancel ${flowA2Id}`, ctx);
-    await handlers.get("message_end")![0]!({ message: { role: "user", content: "cancel A3" } }, ctx);
-    const cancelA3 = JSON.parse((await tools.get("enhance_flow_control")!.execute("can-a3", { action: "cancel", flowId: flowA3Id }, null, null, ctx)).content[0].text);
-    expect(cancelA3).toMatchObject({ cancelled: true, flowId: flowA3Id, status: "cancelled" });
+    // 2. Now Flow B starts cleanly in the same cwd, runs, and completes; status(flowId=A) stays isolated!
+    const startB = JSON.parse((await tools.get("enhance_flow_start")!.execute("sb", { roles: ["dev"], goal: "FLOW_B_ACTIVE" }, null, null, ctx)).content[0].text);
+    expect(startB).toMatchObject({ started: true, status: "running" });
+    const flowBId = startB.flowId as string;
+    for (let i = 0; i < 20 && !releaseB; i++) await Bun.sleep(5);
 
-    const statusA2After = JSON.parse((await tools.get("enhance_flow_status")!.execute("q-a2", { flowId: flowA2Id }, null, null, ctx)).content[0].text);
-    expect(statusA2After.status).toBe("cancelled");
+    const statusA = JSON.parse((await tools.get("enhance_flow_status")!.execute("q-a", { flowId: flowAId }, null, null, ctx)).content[0].text);
+    expect(statusA.flowId).toBe(flowAId);
+    expect(statusA.status).toBe("completed");
     expect(bAborted).toBe(false);
     expect(bLiveSteers).toEqual([]);
-    const statusBMid = JSON.parse((await tools.get("enhance_flow_status")!.execute("q-b", { flowId: flowBId }, null, null, ctx)).content[0].text);
-    expect(statusBMid.status).toBe("running");
-    expect(statusBMid.userSteers).toEqual([]);
 
-    // 6. Finish Flow B -> then resume Flow A from its original waiting_input checkpoint with its saved resume reply.
     releaseB!();
     for (let i = 0; i < 30; i++) {
       const sb = JSON.parse((await tools.get("enhance_flow_status")!.execute("qb2", { flowId: flowBId }, null, null, ctx)).content[0].text);
@@ -1173,16 +1127,6 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     }
     const finalB = JSON.parse((await tools.get("enhance_flow_status")!.execute("qb3", { flowId: flowBId }, null, null, ctx)).content[0].text);
     expect(finalB.status).toBe("completed");
-    expect(finalB.userSteers).toEqual([]);
-
-    await handlers.get("message_end")![0]!({ message: { role: "user", content: "resume" } }, ctx);
-    const resumedA = JSON.parse((await tools.get("enhance_flow_control")!.execute("res-a-ok", {
-      action: "resume", flowId: flowAId, wait: true,
-    }, null, null, ctx)).content[0].text);
-    expect(resumedA.status).toBe("completed");
-    expect(aResumedPrompts[0]).not.toContain("A_STEER_ONE");
-    expect(aResumedPrompts[0]).toContain("A_STEER_TWO");
-    expect(existsSync(path.join(cwd, "a-work.txt"))).toBe(true);
     expect(existsSync(path.join(cwd, "b-work.txt"))).toBe(true);
   });
 });

@@ -29,44 +29,27 @@ export function handleHostPauseInput(
   if (arg === "--freeze" || arg === "--native") return undefined;
 
   const originWs = hub.getWorkspace(ctx);
-  const allWorkspaces = hub.hydrateTrackedWorkspaces(originWs, ctx);
-  const running = allWorkspaces.filter((w) => {
-    const snap = w.room.getSnapshot();
-    return w.room.hasActiveLeaseOwnership() && snap.status === "running" && Boolean(snap.flowId);
-  });
-  // No locally running Enhance Flow: pass straight through to OMP's native /pause freeze screen.
-  if (running.length === 0) return undefined;
+  const snap = originWs.room.getSnapshot();
+  const runningId = originWs.room.hasActiveLeaseOwnership() && snap.status === "running" && snap.flowId ? snap.flowId : null;
+  // No locally running Enhance Flow in this project: pass straight through to OMP's native /pause freeze screen.
+  if (!runningId) return undefined;
 
   return (async (): Promise<{ handled: true }> => {
-    const targets = arg
-      ? running.filter((w) => w.room.getSnapshot().flowId === arg)
-      : running;
-    if (arg && targets.length === 0) {
-      const msg = `未找到本窗正在运行的后台任务 "${arg}"。`;
-      originWs.emitMessage(ctx, msg);
+    if (arg && arg !== runningId) {
+      originWs.emitMessage(ctx, `未找到当前项目正在运行的后台任务 "${arg}"（当前运行中: ${runningId}）。`);
       return { handled: true };
     }
-    const pausedIds: string[] = [];
-    const errors: string[] = [];
-    for (const targetWs of targets) {
-      const flowId = targetWs.room.getSnapshot().flowId ?? undefined;
-      try {
-        const res = await executePauseFlow(hub, originWs, { flowId, cwd: targetWs.cwd, message: "Paused via /pause" }, ctx);
-        if (res.paused && res.flowId) pausedIds.push(res.flowId);
-        else errors.push(`${flowId ?? targetWs.cwd}: ${res.reason ?? "未能确认暂停"}`);
-      } catch (err) {
-        recordDiagnostic("shortcut:pause", `Failed to pause running Flow ${flowId ?? ""} via /pause`, { cwd: targetWs.cwd, error: err });
-        errors.push(`${flowId ?? targetWs.cwd}: ${err instanceof Error ? err.message : String(err)}`);
+    try {
+      const res = await executePauseFlow(hub, originWs, { flowId: runningId, cwd: originWs.cwd, message: "Paused via /pause" }, ctx);
+      if (res.paused && res.flowId) {
+        originWs.emitMessage(ctx, `⏸ 已暂停后台任务 ${res.flowId}（检查点已落盘，主会话已释放；按 F5 或在 /flow 中按 F5/r 可随时续跑）`);
+      } else {
+        originWs.emitMessage(ctx, `⚠ 未能暂停 ${runningId}: ${res.reason ?? "未能确认暂停"}`);
       }
+    } catch (err) {
+      recordDiagnostic("shortcut:pause", `Failed to pause running Flow ${runningId} via /pause`, { cwd: originWs.cwd, error: err });
+      originWs.emitMessage(ctx, `⚠ 暂停失败: ${err instanceof Error ? err.message : String(err)}`);
     }
-    const parts: string[] = [];
-    if (pausedIds.length === 1) {
-      parts.push(`⏸ 已暂停后台任务 ${pausedIds[0]}（检查点已落盘，主会话已释放；按 F5 或在 /flow 中按 F5/r 可随时续跑）`);
-    } else if (pausedIds.length > 1) {
-      parts.push(`⏸ 已暂停 ${pausedIds.length} 个后台任务 (${pausedIds.join(", ")})（检查点已落盘，主会话已释放；在 /flow 中选择目标后按 F5/r 续跑）`);
-    }
-    if (errors.length > 0) parts.push(`⚠ 未能暂停: ${errors.join("；")}`);
-    if (parts.length > 0) originWs.emitMessage(ctx, parts.join("\n"));
     return { handled: true };
   })();
 }
@@ -108,25 +91,17 @@ export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any): (() => voi
     if (ctx?.isIdle?.() === false || hasHostRetryableAssistantTurn(ctx)) return false;
 
     let originWs;
-    let allWorkspaces;
     try {
       originWs = hub.getWorkspace(ctx);
-      allWorkspaces = hub.hydrateTrackedWorkspaces(originWs, ctx);
     } catch {
       return false;
     }
-    const allCandidates = collectResumableFlowCandidates(allWorkspaces);
-    const localCandidates = allCandidates.filter((c) => c.ws.cwd === originWs.cwd);
-    const candidates = localCandidates.length > 0 ? localCandidates : allCandidates;
+    // Single-project single-active-Flow: inspect only the current project.
+    const candidates = collectResumableFlowCandidates([originWs]);
     if (candidates.length === 0) return false;
 
     if (resuming) {
       notifyUser(ctx, "正在续跑后台任务，请稍候…", "info");
-      return true;
-    }
-    if (candidates.length > 1) {
-      const ids = candidates.slice(0, 4).map((c) => c.flowId).join(", ");
-      notifyUser(ctx, `存在 ${candidates.length} 个可续跑任务 (${ids})，请打开 /flow 选择目标后按 F5 续跑。`, "info");
       return true;
     }
     const cand = candidates[0]!;
@@ -134,7 +109,7 @@ export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any): (() => voi
       notifyUser(ctx, `⏸ 任务 ${cand.flowId} 正等待你在主会话拍板/回复，无法按 F5 跳过。请直接输入回复或打开 /flow 查看详情。`, "warning");
       return true;
     }
-    const cp = !cand.ws.store.isClosed() ? cand.ws.store.getFlowCheckpoint(cand.flowId) : null;
+    const cp = !originWs.store.isClosed() ? originWs.store.getFlowCheckpoint(cand.flowId) : null;
     if (!cp || !isCheckpointResumable(cp)) return false;
 
     resuming = true;
@@ -142,7 +117,7 @@ export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any): (() => voi
     void resumeFlow({
       hub, originWs, ctx, activeRole: null,
       source: { kind: "drawer", version: cp.stateVersion },
-      params: { cwd: cand.ws.cwd, flowId: cand.flowId },
+      params: { flowId: cand.flowId },
       toolResult: (value) => value,
     }).then(
       (res: any) => {
@@ -154,7 +129,7 @@ export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any): (() => voi
         }
       },
       (err: unknown) => {
-        recordDiagnostic("shortcut:f5", `Failed to resume Flow ${cand.flowId} via F5 shortcut`, { cwd: cand.ws.cwd, error: err });
+        recordDiagnostic("shortcut:f5", `Failed to resume Flow ${cand.flowId} via F5 shortcut`, { cwd: originWs.cwd, error: err });
         notifyUser(ctx, `⚠ 续跑 ${cand.flowId} 失败: ${err instanceof Error ? err.message : String(err)}`, "warning");
       },
     ).finally(() => { resuming = false; });

@@ -263,7 +263,7 @@ type OverlayAction =
 function buildStudioDetailRows(sel: RoleSpec | undefined, builtinDir?: string): Array<{ text: string; style?: "head" | "accent" }> {
   if (!sel) return [{ text: "(无可用角色)", style: "head" }];
   const builtin = hasBuiltinRole(sel.id, builtinDir), isCoord = canRoleDispatch(sel);
-  const subRule = isCoord ? "跨项目异步调度专员链 (/coord 总秘书)"
+  const subRule = isCoord ? "当前项目异步调度专员链 (/coord 总秘书)"
     : (sel.permissions.writable !== undefined || (sel.permissions.protected?.length ?? 0) > 0 ? `只读子代理 (${READONLY_SUBAGENTS.join(", ")})` : "全部 OMP 子代理");
   const layerNote = sel.pack ? `特化包:${sel.pack}` : (builtin ? "通用默认底座" : "自定义");
   return [

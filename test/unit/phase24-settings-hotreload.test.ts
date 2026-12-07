@@ -60,7 +60,6 @@ describe("Phase 24 — Settings parsing, open-session hot-reload, trust rollback
       enabledPacks: [],
       flowMaxCostUsd: 0,
       flowMaxWallClockSec: 0,
-      maxConcurrentFlows: 4,
       soloBlindCritiqueMode: "auto",
       inheritSafeExtensions: false,
     });
@@ -362,7 +361,7 @@ describe("Phase 24 — Settings parsing, open-session hot-reload, trust rollback
     expect(activated).toEqual(["coordinator"]);
   });
 
-  test("6. enforces stricter target project flowRoutingMode on cross-project dispatch, honors ask on enhance_handoff(delegateNow), and displays accurate /coord status", async () => {
+  test("6. enforces project flowRoutingMode overrides locally, blocks cross-project dispatch, honors ask on enhance_handoff(delegateNow), and displays accurate /coord status", async () => {
     const root = makeTempDir("p24-routing-status");
     const cwdA = path.join(root, "proj-a");
     const cwdB = path.join(root, "proj-b");
@@ -413,25 +412,37 @@ describe("Phase 24 — Settings parsing, open-session hot-reload, trust rollback
       expect(statusText).toContain("督导=已关闭");
       expect(readFileSync(cmdOutFile, "utf8")).toContain("supervisorEnabled=false");
 
-      // Trust project B -> B's flowRoutingMode=manual MUST block auto-dispatch from A!
-      await h.commands.get("coord")!.handler(`trust ${cwdB}`, ctx);
-      const manualBlocked = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("fl-1", {
+      // Cross-project dispatch from A into B MUST be rejected outright (single-project isolation).
+      const crossBlockedRes = await h.tools.get("enhance_flow_start")!.execute("fl-cross", {
         cwd: cwdB, roles: ["reviewer"], goal: "Audit B", wait: true,
-      }, null, null, ctx)).content[0].text);
+      }, null, null, ctx);
+      expect(crossBlockedRes.isError).toBe(true);
+      expect(JSON.parse(crossBlockedRes.content[0].text).error).toContain("不支持跨项目");
+      expect(runnerCalls).toBe(0);
+
+      // Inside B's own OMP window, trusting B applies B's flowRoutingMode=manual and ask overrides!
+      const hB = createHarness({ cwd: cwdB, globalDir, lockPath, runner: stubRunner });
+      const { ctx: ctxB } = hB.makeCtx({ hasUI: false, isProjectTrusted: () => true });
+      await hB.emit("session_start", {}, ctxB);
+      await hB.commands.get("coord")!.handler("trust", ctxB);
+      const manualBlocked = JSON.parse((await hB.tools.get("enhance_flow_start")!.execute("fl-1", {
+        roles: ["reviewer"], goal: "Audit B", wait: true,
+      }, null, null, ctxB)).content[0].text);
       expect(manualBlocked.started).toBe(false);
       expect(manualBlocked.blockedByRoutingMode).toBe("manual");
       expect(runnerCalls).toBe(0);
 
-      // Change B's override to flowRoutingMode=ask -> headless cross-project dispatch MUST require confirmation!
+      // Change B's override to flowRoutingMode=ask -> headless dispatch MUST require confirmation!
       writeText(path.join(cwdB, ".omp", "plugin-overrides.json"), JSON.stringify({
         settings: { "omp-enhance": { flowRoutingMode: "ask" } },
       }));
-      const askBlocked = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("fl-2", {
-        cwd: cwdB, roles: ["reviewer"], goal: "Audit B", wait: true,
-      }, null, null, ctx)).content[0].text);
+      const askBlocked = JSON.parse((await hB.tools.get("enhance_flow_start")!.execute("fl-2", {
+        roles: ["reviewer"], goal: "Audit B", wait: true,
+      }, null, null, ctxB)).content[0].text);
       expect(askBlocked.started).toBe(false);
       expect(askBlocked.requiresConfirmation).toBe(true);
       expect(runnerCalls).toBe(0);
+      await hB.emit("session_shutdown", {}, ctxB);
 
       // enhance_handoff(delegateNow=true) under flowRoutingMode=ask enforces confirmation (headless + UI decline/accept)
       writeText(lockPath, JSON.stringify({

@@ -1,4 +1,4 @@
-import { checkFlowCapacity } from "./flow-runtime-policy.ts";
+import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import { evaluateGraphCapabilityPreflight, evaluateStartPreflight } from "./flow-preflight.ts";
 import { canRoleUseCompanionTool } from "../core/policy.ts";
 import { stricterRoutingMode } from "../core/settings.ts";
@@ -87,11 +87,22 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   if (!dispatchCheck.allowed) return toolResult(dispatchCheck.payload);
   if (targetWs.room.hasActiveLeaseOwnership()) {
     const activeId = targetWs.room.getSnapshot().flowId ?? "unknown";
-    return toolResult({ error: `项目 ${targetWs.cwd} 已有正在运行的协作 Flow (${activeId})；可通过 steer 留言、/flow 查看或 cancel 取消。`, started: false, busy: true, cwd: targetWs.cwd, activeFlowId: activeId, ownerPid: process.pid }, true);
+    return toolResult({ error: `项目 ${targetWs.cwd} 已有正在运行的协作 Flow (${activeId})；可通过 steer 留言、/flow 查看、/pause 暂停或 cancel 取消。`, started: false, busy: true, cwd: targetWs.cwd, activeFlowId: activeId, ownerPid: process.pid }, true);
   }
-  const capacity = () => checkFlowCapacity(originWs.settings, targetWs.settings, hub.getAllFlowSummaries());
-  const denied = capacity();
-  if (denied) return toolResult(denied.payload(), true);
+  const unresolved = !targetWs.store.isClosed()
+    ? targetWs.store.listFlowCheckpoints(12)
+        .map((cp) => (cp.status === "running" ? projectDeadCheckpointAsInterrupted(cp) : cp))
+        .find((cp) => cp.status === "running" || cp.status === "waiting_input" || cp.status === "interrupted")
+    : undefined;
+  if (unresolved) {
+    const statusText = unresolved.status === "waiting_input" ? "等待拍板" : unresolved.status === "interrupted" ? "已暂停" : "运行中";
+    return toolResult({
+      started: false, busy: true, activeFlowBlocked: true, cwd: targetWs.cwd,
+      activeFlowId: unresolved.flowId, activeStatus: unresolved.status, activeGoal: unresolved.goal,
+      ...(unresolved.status === "running" && unresolved.ownerPid ? { ownerPid: unresolved.ownerPid } : {}),
+      error: `当前项目已有未收口的当前任务 (${unresolved.flowId} [${statusText}]: ${unresolved.goal})。单会话仅保持 1 个活跃任务：请先继续/回复该任务，或先取消它后再启动新任务。`,
+    }, true);
+  }
   const effectiveRoutingMode = stricterRoutingMode(originWs.settings.flowRoutingMode, targetWs.settings.flowRoutingMode);
   const plan = input.confirmedPlan;
   const confirmedHere = plan && verifyFromFlowId && plan.cwd === targetWs.cwd && plan.sourceFlowId === verifyFromFlowId
@@ -109,9 +120,6 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     if (ctx?.hasUI) {
       if (typeof ctx?.ui?.confirm !== "function") return toolResult({ started: false, declined: true, reason: "Interactive confirmation unavailable under flowRoutingMode=ask." });
       if ((await ctx.ui.confirm("启动后台专员协作 Flow？", `目录: ${targetWs.cwd}\n编排计划: ${planSummary}\n目标: ${effectiveGoal}`)) !== true) return toolResult({ started: false, declined: true, reason: "User declined multi-role Flow dispatch." });
-      // Other workspaces may have started while the prompt was open.
-      const nowBusy = capacity();
-      if (nowBusy) return toolResult(nowBusy.payload(), true);
     } else if (params.confirmed !== true) {
       return toolResult({ started: false, requiresConfirmation: true, cwd: targetWs.cwd, goal: effectiveGoal, planSummary, roles: roles.map((r) => r.id), reason: 'flowRoutingMode is "ask" without interactive UI; confirm the plan and re-call with confirmed=true to start.' });
     }

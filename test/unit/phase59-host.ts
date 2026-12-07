@@ -151,7 +151,7 @@ describe("Phase 59 · host policy, tool availability and foreground evidence", (
     expect(notices.at(-1)).toMatchObject({ display: true, excludeFromContext: true });
     await commands.get("coord")!("status", ctx);
     const status = notices.at(-1)!.content;
-    for (const field of ["maxConcurrentFlows=2", "flowMaxCostUsd=3", "flowMaxWallClockSec=600", "inheritSafeExtensions=true",
+    for (const field of ["flowMaxCostUsd=3", "flowMaxWallClockSec=600", "inheritSafeExtensions=true",
       "soloBlindCritiqueMode=always", "supervisorInitialDelaySec=30", "showStatusBar=true", "escalateToBrainAfterFailures=2"]) expect(status).toContain(field);
   });
 
@@ -211,34 +211,21 @@ describe("Phase 59 · host policy, tool availability and foreground evidence", (
     });
   }
 
-  for (const [originLimit, targetLimit] of [[1, 4], [4, 1]] as const) {
-    test(`start and resume use the lower cross-project limit (${originLimit}, ${targetLimit}) before consuming a reply`, async () => {
-      const { hub, ws, ctx } = workspace({ maxConcurrentFlows: originLimit });
-      const peer = temp();
-      mkdirSync(path.join(peer, ".omp"));
-      writeFileSync(path.join(peer, ".omp/plugin-overrides.json"), JSON.stringify({ settings: { "omp-enhance": { maxConcurrentFlows: targetLimit } } }));
-      const target = hub.resolveTargetWorkspace(ws, peer, ctx);
-      expect(target.settings.maxConcurrentFlows).toBe(targetLimit);
-      const flowId = interrupted(target, "chain");
-      const mandate = ws.store.upsertMandate({ goal: "busy", flowId: "active" });
-      ws.room.beginFlow({ flowId: "active", mandateId: mandate.id, goal: mandate.goal, roleChain: ["reviewer"] });
-      const tools = new Map<string, (params: Record<string, unknown>, ctx: unknown) => Promise<unknown>>();
-      registerFlowTool(tool => { tools.set(tool.name, tool.execute); }, schemaKit(undefined), hub);
-      const invoke = async (name: string, params: object) => {
-        const result = await tools.get(name)!({ cwd: peer, ...params }, ctx) as { content: Array<{ text: string }> };
-        return JSON.parse(result.content[0]!.text);
-      };
-      const blocked = { busy: true, started: false, maxConcurrentFlows: 1, runningFlowIds: ["active"] };
-      expect(await invoke("enhance_flow_start", { goal: "new work", roles: ["reviewer"] })).toMatchObject(blocked);
-      expect(await invoke("enhance_flow_control", { action: "resume", flowId, message: "continue" })).toMatchObject({ ...blocked, resumed: false, savedReply: false });
-      await expect(target.resumeManagedFlow(ctx, false, undefined, ws, flowId)).rejects.toThrow("并发上限");
-      expect(target.store.getFlowCheckpoint(flowId)?.status).toBe("interrupted");
-      expect(target.store.listFlowSteers(flowId)).toEqual([]);
-      expect(target.store.getProjectFlowLease(flowId)).toBeNull();
-      ws.room.failFlow(Error("release slot"));
-      expect(await target.resumeManagedFlow(ctx, false, undefined, ws, flowId)).toMatchObject({ status: "completed" });
-    });
-  }
+  test("single-project session rejects foreign cwd dispatch and blocks starting a second active Flow while an interrupted Flow is open", async () => {
+    const { hub, ws, ctx } = workspace({});
+    const peer = temp();
+    expect(() => hub.resolveTargetWorkspace(ws, peer, ctx)).toThrow("不支持跨项目");
+    const flowId = interrupted(ws, "chain");
+    const tools = new Map<string, (params: Record<string, unknown>, ctx: unknown) => Promise<unknown>>();
+    registerFlowTool(tool => { tools.set(tool.name, tool.execute); }, schemaKit(undefined), hub);
+    const invoke = async (name: string, params: Record<string, unknown>) => {
+      const result = await tools.get(name)!(params, ctx) as { content: Array<{ text: string }> };
+      return JSON.parse(result.content[0]!.text);
+    };
+    const blocked = await invoke("enhance_flow_start", { goal: "new unrelated work", roles: ["reviewer"] });
+    expect(blocked).toMatchObject({ started: false, busy: true, activeFlowBlocked: true, activeFlowId: flowId, activeStatus: "interrupted" });
+    expect(await ws.resumeManagedFlow(ctx, false, undefined, ws, flowId)).toMatchObject({ status: "completed" });
+  });
 
   for (const mode of ["chain", "graph", "machine", "frozen"] as const) {
     test(`resume fills missing policy values in both stored specs while preserving explicit zero and off · ${mode}`, async () => {

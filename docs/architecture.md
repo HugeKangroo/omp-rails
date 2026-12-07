@@ -10,21 +10,21 @@
 
 ## 0. 核心目标与设计哲学
 
-`omp-enhance` 的核心目标是：**让用户在一个原生 Oh My Pi（`omp`）对话窗口内，用自然语言可靠地指挥跨项目、长周期、多专员协作任务**——平时不打扰原生体验，任务进行中可随时插话、改意、查看真实证据与恢复接续。
+`omp-enhance` 的核心目标是：**让用户在一个原生 Oh My Pi（`omp`）对话窗口内，用自然语言专注指挥当前项目的长周期、多专员协作任务**——保持单窗单项目单主线（零上下文污染），平时不打扰原生体验，任务进行中可随时插话、改意、暂停/续跑、查看真实证据与接续历史任务。
 
 整套架构围绕五条正交原则展开：
 
 1. **默认零侵入（Zero-Intrusion Default）**：未激活角色且无在途任务/待投通知时，不注入角色指令、不改原生工具与 `@file` 补全；需要受管分工时再平滑切入 `/coord`。
-2. **形态 B 清晰分层（OMP 对话宿主 + Enhance 任务内核 + 单一 SDK 通道）**：OMP 负责会话、模型路由、原生工具、重试与原生 Advisor；Enhance 持有跨回合/跨窗口/跨项目的任务契约（`Mandate`）、图状态机、权限边界、持久化检查点与证据验收；所有受管专员统一走公开 `createAgentSession` 通道。
+2. **形态 B 清晰分层（OMP 对话宿主 + Enhance 任务内核 + 单一 SDK 通道）**：OMP 负责会话、模型路由、原生工具、重试与原生 Advisor；Enhance 持有单项目内跨回合/跨窗口的任务契约（`Mandate`）、图状态机、权限边界、持久化检查点与证据验收（单会话仅服务当前目录项目，最多保持 1 个未收口活跃 Flow）；所有受管专员统一走公开 `createAgentSession` 通道。
 3. **模型无关的单兵/军队统一内核（Model-Agnostic Harness）**：将 LLM 视为可替换推理内核，不用刚性瀑布流程限制强模型发挥，也不因模型强弱放松交付底线。约束落在**入口隔离（作用域/Worktree/只读沙箱）+ 按需局部 Swarm（扇出 `<=3`、深度 `<=1`）+ 出口机械证据与风险自适应干净上下文盲审 + 运行期督导**上；单专员与多专员共用同一 `FlowGraphSpec` / `executeFlowGraph` 引擎，外层已有独立验收时自动去重单兵盲审。
 4. **角色立场与领域方法正交解耦（`Role × Project Context/Skills`）**：`RoleSpec`（YAML）只承载可复用的工作立场、模型偏好、工具/路径权限与准出门禁；项目规范、构建测试命令与领域知识由目标项目的 `AGENTS.md` / `Skills` 承载。
 5. **严格单入口汇报与真相可追溯（Single-Entry Reporting & Verifiable Truth）**：总控模式下按 `子兵 → 负责专员 → 总秘书 → 用户` 逐级汇报；人类主权（目标、预算、暂停、取消）、三类审核（原生 Advisor / Supervisor / 独立盲审）、工具承诺与实际执行、预览与实际写回，全部以持久化事实与内容摘要为唯一裁决依据。
 
 ## 1. 为什么保留 OMP 入口和独立任务状态
 
-当前采用形态 B。用户在 OMP 正常对话，宿主负责模型路由、消息分支、工具协议和基础 Agent 循环。Enhance 通过 Extension 接入，受管专员通过宿主 `createAgentSession` 执行。Enhance 负责跨轮、跨窗口和跨项目的任务语义。当前不另建常驻调度进程，不维护第二套模型执行通道，不迁移到上游 Pi。
+当前采用形态 B。用户在 OMP 正常对话，宿主负责模型路由、消息分支、工具协议和基础 Agent 循环。Enhance 通过 Extension 接入，受管专员通过宿主 `createAgentSession` 执行。Enhance 负责当前项目内跨回合、跨会话重开的任务语义；多项目通过独立 OMP 窗口或标签页物理隔离。当前不另建常驻调度进程，不维护第二套模型执行通道，不迁移到上游 Pi。
 
-一个例子是用户在项目 A 的对话里让项目 B 修改文件，随后要求先暂停。OMP 知道用户消息、重试和工具调用的顺序。Enhance 还需要知道 B 的哪项任务正在运行、谁持有执行权、哪版要求有效、哪些文件已经写回。用户关闭监控面板或前台答复结束，均不足以判断 B 的任务已经结束。
+一个例子是用户在当前项目对话里派专员在后台修改代码，随后要求先暂停或重开终端继续。OMP 知道当前会话的消息、重试和工具调用顺序。Enhance 还需要知道哪项任务正在运行、谁持有执行权、哪版要求有效、哪些文件已经写回。用户关闭监控面板或前台答复结束，均不足以判断后台任务已经结束。
 
 **能力归属的判断方法。** 先比较 OMP 原生路径能否满足同一用户目标。普通命令、短时后台任务优先沿用宿主。若需要跨重启识别已有作业、跨窗口交接或将验收绑定到目标修订，插件可以增加相应控制。新增重叠实现时，写明具体缺口、用户收益、故障与恢复行为、版本兼容和维护成本。用相同任务比较结果、延迟、费用和可诊断性。原生能力补齐时，重新评估能否收回适配代码。仓库外的历史建议需另行决定是否采用。
 
@@ -161,6 +161,6 @@ OMP 原生压缩完成后，前台在系统提示尾部追加当前 Mandate，�
 | 交接、审核、写回 | `flow/handoff`、`handoff-coverage`、`blind-critique`、`settle-handoff`、`executor-gate`、`worktree`、`delivery`、`delivery-verify`、`delivery-target`、`publication`、`flow-changes`。核验证据看 `evidence`、`check-assertions`、`verification-ledger`、`media-check`、`algo-evidence` |
 | 长作业与监督 | `jobs/runner`、`job-lifecycle`、`supervisor`。宿主会话中的进展采样、策略拦截熔断和取消联动见 `omp/session` |
 | 宿主命令和工具 | `omp/commands`、`tools`、`flow-tool`、`flow-tool-start`、`flow-preflight`（派前目录/信任/能力核对）、`flow-actions`、`flow-log-tail`、`flow-schema`、`graph-dispatch`、`workflow-fg`。四个 Flow 工具分别是 `enhance_flow_start`、`enhance_flow_status`、`enhance_flow_steer`、`enhance_flow_control` |
-| 跨项目与会话 | `omp/hub`、`hub-helpers`、`hub-outbox`、`workspace`、`trust`、`session`、`session-pool`、`session-delegation`、`agent-inheritance` |
+| 工作区与会话 | `omp/hub`、`hub-helpers`、`hub-outbox`、`workspace`、`trust`、`session`、`session-pool`、`session-delegation`、`agent-inheritance` |
 | 输入、投递与关联复验 | `omp/flow-input-sync`、`omp/proxy-answer`（待答门禁与引用核验）、`flow-delivery`、`settlement-context`、`settlement-receipts`、`delivery-projection`、`delivery-inventory`、`flow-scope-sync`、`cross-flow-lineage`（仅显式 `supersedesFlowId` 继承） |
 | 面板、状态与按键 | `ui/flow-room`、`flow-action-drawer`、`flow-graph-view`、`flow-cards`、`flow-formatters`、`keymap`、`overlay-actions`、`overlay-hints`、`kit`。同时检查宿主键位解析、宽字符排版与终端实际输入 |

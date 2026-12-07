@@ -52,12 +52,11 @@ export function formatRuntimeVisionHint(visionCapable: boolean | null | undefine
   return null;
 }
 
-export interface TrustedPeerRoleGroup { cwd: string; roles: readonly { id: string; name: string; description: string }[]; }
 export interface RenderConditioningBlockInput {
   role: RoleSpec; mandate?: Mandate | null; epistemicItems?: readonly EpistemicItem[];
   upstreamHandoff?: HandoffEnvelope | null; upstreamHandoffs?: readonly HandoffEnvelope[];
   visionCapable?: boolean | null; availableTools?: readonly string[]; userSteers?: readonly FlowUserSteer[];
-  availableRoles?: readonly RoleSpec[]; enabledPacks?: readonly string[]; trustedPeerRoles?: readonly TrustedPeerRoleGroup[];
+  availableRoles?: readonly RoleSpec[]; enabledPacks?: readonly string[];
   activeWorkloads?: readonly string[]; downstreamObligations?: readonly string[]; maxEpistemicItems?: number;
   workPackageScope?: { brief: string; acceptance?: readonly string[] };
   mode?: "foreground" | "stage";
@@ -77,7 +76,7 @@ function partitionRolesByPacks(candidates: readonly RoleSpec[], enabledPacks: re
 }
 
 export function renderConditioningBlock(input: RenderConditioningBlockInput): string {
-  const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, upstreamHandoffs, visionCapable, availableTools, userSteers = [], availableRoles = [], enabledPacks = [], trustedPeerRoles = [], activeWorkloads = [], downstreamObligations = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS, workPackageScope, mode = "stage" } = input;
+  const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, upstreamHandoffs, visionCapable, availableTools, userSteers = [], availableRoles = [], enabledPacks = [], activeWorkloads = [], downstreamObligations = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS, workPackageScope, mode = "stage" } = input;
   const canUse = (name: string) => !availableTools || availableTools.includes(name);
   // Preserve role-authored constraints, but never present an unavailable
   // companion in an example as a callable instruction. Do not rewrite evidence.
@@ -141,7 +140,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       "Composition patterns (domain-agnostic outer Flow):",
       "- worker (wait=true for bounded single-stage tasks): fast single-executor short path in 1 turn",
       "- worker → verifier (or → reviewer): independent empirical command verification & blind audit",
-      "- planner or planner → reviewer: research blueprints, route comparisons & cross-project audits",
+      "- planner or planner → reviewer: research blueprints, route comparisons & architecture audits",
       "- vision: objective pixel/coordinate evidence from renders, keyframes, plots & layouts",
       "- DAG presets (fan_out_join / contract_parallel_verify / experiment_loop / interrogate / nodes): use for independent multi-module work or adversarial/scorer loops",
       ...Object.entries({
@@ -151,20 +150,6 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       ...(canUse("enhance_flow_start") ? [
         "- Pending follow-ups: match open pending_verification items via enhance_flow_start(verifyFromFlowId=...) without asking for internal IDs",
       ] : []),
-      ...(trustedPeerRoles.length > 0
-        ? [
-            "",
-            "## Trusted Peer Project Roles",
-            "Note: Project-local specialists discovered in other trusted managed projects (specify their `cwd` when dispatching):",
-            ...trustedPeerRoles.flatMap((group) => [
-              `- Project ${sanitizeConditioningText(group.cwd)}:`,
-              ...group.roles.map(
-                (r) =>
-                  `  - ${r.id} (${sanitizeConditioningText(r.name)}): ${sanitizeConditioningText(r.description)}`,
-              ),
-            ]),
-          ]
-        : []),
       "",
       "## Coordinator Safety Gate & Human-Language Surface",
       ...(canUse("enhance_flow_start") ? [
@@ -173,7 +158,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       ] : ["Dispatch is unavailable this turn. Explain the limitation before proposing further work."]),
       '- Speak in natural names/arrows (e.g. `worker → verifier`), and NEVER expose JSON brackets (`["worker", "verifier"]`), tool names, or internal IDs (`flow-...`, `mandateId`) unless asked.',
       "",
-      ...bullets("## Multi-Project Active Workloads", activeWorkloads),
+      ...bullets("## Active Project Workload", activeWorkloads),
     );
   } else {
     const consultableAll = availableRoles

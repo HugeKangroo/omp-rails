@@ -502,21 +502,21 @@ exit:
     // 2. User updates policy-writer.yaml to V2 while Old Flow is suspended
     writeText(yamlPath, specYaml("V2"));
 
-    // 3. New Flow starts -> adopts V2 AND honors node-level tools narrowing (no bash!)
-    const newDone = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f2", {
-      goal: "New Flow", wait: true,
-      nodes: [{ id: "w2", kind: "role", role: "policy-writer", dependsOn: [], tools: ["read", "write"], writableScope: ["docs/refunds.md"] }],
-    }, null, null, ctx)).content[0].text);
-    expect(newDone.status).toBe("completed");
-    expect(seenByGoal["New Flow"]).toEqual({ method: ["METHOD_V2"], tools: ["read", "write"] });
-
-    // 4. Resume Old Flow -> STILL uses frozen V1 method + narrowed tools!
+    // 3. Resume Old Flow -> STILL uses frozen V1 method + narrowed tools!
     await h.emit("message_end", { message: { role: "user", content: "Use formal tone" } }, ctx);
     const oldDone = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("r1", {
       action: "resume", flowId: oldFlowId, message: "Use formal tone", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(oldDone.status).toBe("completed");
     expect(seenByGoal["Old Flow"]).toEqual({ method: ["METHOD_V1"], tools: ["read", "write"] });
+
+    // 4. New Flow starts after Old Flow completes -> adopts V2 AND honors node-level tools narrowing (no bash!)
+    const newDone = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f2", {
+      goal: "New Flow", wait: true,
+      nodes: [{ id: "w2", kind: "role", role: "policy-writer", dependsOn: [], tools: ["read", "write"], writableScope: ["docs/refunds.md"] }],
+    }, null, null, ctx)).content[0].text);
+    expect(newDone.status).toBe("completed");
+    expect(seenByGoal["New Flow"]).toEqual({ method: ["METHOD_V2"], tools: ["read", "write"] });
 
     // 5. Node-level tools escalation (asking for bash on read-only reviewer) MUST be rejected pre-flight!
     const escalated = await h.tools.get("enhance_flow_start")!.execute("f-bad-tools", {

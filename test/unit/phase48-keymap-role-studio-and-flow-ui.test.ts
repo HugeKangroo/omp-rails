@@ -342,7 +342,7 @@ describe("Phase 48: Keymap Protocol, Safe Role Studio, and Plain-Language /flow 
 
     const roomA = new FlowRoomManager(undefined, undefined, cwdA);
     const roomB = new FlowRoomManager(undefined, undefined, cwdB);
-    const auditStore = new EnhanceStore(path.join(cwdB, ".omp-enhance", "state.sqlite"));
+    const auditStore = new EnhanceStore(path.join(cwdA, ".omp-enhance", "state.sqlite"));
     let wideAllFrame = "";
     let narrowSpecFrame = "";
     let techTabFrame = "";
@@ -356,18 +356,12 @@ describe("Phase 48: Keymap Protocol, Safe Role Studio, and Plain-Language /flow 
           async custom(factory: any) {
             await new Promise<void>((resolve) => {
               const comp = factory({ requestRender() {} }, {}, null, () => resolve());
-              // Toggle to All Projects: waiting_input MUST appear before running!
-              comp.handleInput("\t");
+              // Priority order within current project: waiting_input MUST appear before running!
               const wideLines: string[] = comp.render(110);
               for (const l of wideLines) expect(Bun.stringWidth(l)).toBe(110);
               wideAllFrame = wideLines.join("\n");
 
               // Move to waiting task's specialist child row ("审片专员") and drill in on NARROW (78 cols)!
-              comp.handleInput("\x1b[A"); // move up if needed
-              // Locate waiting_input specialist by starting at top:
-              // Currently cursor stayed on runningSnap (cwdA); press Up twice to reach waitingSnap, then Down once for its specialist!
-              comp.handleInput("\x1b[A");
-              comp.handleInput("\x1b[A");
               comp.handleInput("\x1b[B"); // specialist: 审片专员
               comp.handleInput("\r");     // open detail on specialist
               const narrowLines: string[] = comp.render(78);
@@ -387,10 +381,10 @@ describe("Phase 48: Keymap Protocol, Safe Role Studio, and Plain-Language /flow 
         },
       },
       targets: [
-        { cwd: cwdA, room: roomA, getSnapshot: () => runningSnap, listSnapshots: () => [runningSnap] },
         {
-          cwd: cwdB, room: roomB, getSnapshot: () => waitingSnap, listSnapshots: () => [waitingSnap],
-          audit: id => auditDecisionTrail(cwdB, id, auditStore),
+          cwd: cwdA, room: roomA, getSnapshot: () => waitingSnap,
+          listSnapshots: () => [runningSnap, { ...waitingSnap, cwd: cwdA }],
+          audit: id => auditDecisionTrail(cwdA, id, auditStore),
         },
       ],
     }).finally(() => auditStore.close());

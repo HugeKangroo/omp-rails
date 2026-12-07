@@ -206,7 +206,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     await (pi as any).__dispose?.();
   });
 
-  test("P1: resolves cross-project /flow trail, remote-owned widget parity, violation hint, and effective brainModel badge", async () => {
+  test("P1: resolves current-project /flow trail, remote-owned widget parity, violation hint, and effective brainModel badge", async () => {
     const cwdA = makeTempDir("trail-a");
     const cwdB = makeTempDir("trail-b");
     const globalDir = makeTempDir("trail-global");
@@ -219,26 +219,27 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     await commands.get("coord")!.handler("", ctx);
     expect(statuses.some((s) => s.key === "omp-enhance" && s.value?.includes("enhance:coordinator (openai/gpt-5)"))).toBe(true);
 
-    // 2) Cross-project /flow trail resolves flowId residing in cwdB while user is in cwdA!
-    const storeB = new EnhanceStore(path.join(cwdB, ".omp-enhance", "state.sqlite"));
-    const mB = storeB.upsertMandate({ goal: "Project B build", flowId: "flow-remote-b" });
-    storeB.saveFlowCheckpoint({
-      flowId: "flow-remote-b", mandateId: mB.id, cwd: cwdB, goal: mB.goal, roleChain: ["dev"],
+    // 2) Single-project /flow trail resolves flowId in cwdA, and /coord trust rejects foreign cwdB!
+    const storeA = new EnhanceStore(path.join(cwdA, ".omp-enhance", "state.sqlite"));
+    const mA = storeA.upsertMandate({ goal: "Project A build", flowId: "flow-local-a" });
+    storeA.saveFlowCheckpoint({
+      flowId: "flow-local-a", mandateId: mA.id, cwd: cwdA, goal: mA.goal, roleChain: ["dev"],
       status: "violation", currentIndex: 0, repairRound: 0, lastHandoffId: null, maxRepairRounds: 1,
-      snapshotJson: JSON.stringify({ flowId: "flow-remote-b", goal: mB.goal, roleChain: ["dev"], status: "violation", reason: "Modified protected file", entries: [], stages: [] }),
+      snapshotJson: JSON.stringify({ flowId: "flow-local-a", goal: mA.goal, roleChain: ["dev"], status: "violation", reason: "Modified protected file", entries: [], stages: [] }),
       updatedAt: new Date().toISOString(),
     });
-    storeB.close();
-    appendDecisionTrailRow(cwdB, "flow-remote-b", {
-      phase: "start", decision: "preset:linear", why: "Project B build", evidence: `mandate:${mB.id}`, result: "running",
+    storeA.close();
+    appendDecisionTrailRow(cwdA, "flow-local-a", {
+      phase: "start", decision: "preset:linear", why: "Project A build", evidence: `mandate:${mA.id}`, result: "running",
     });
 
-    // Register cwdB into hub by inspecting it once via /coord trust
-    await commands.get("coord")!.handler(`trust ${cwdB}`, ctx);
     sentMessages.length = 0;
-    await commands.get("flow")!.handler("trail flow-remote-b", ctx);
+    await commands.get("coord")!.handler(`trust ${cwdB}`, ctx);
+    expect(sentMessages.map((m) => String(m.msg?.content ?? "")).join("\n")).toContain("不支持跨项目");
+    sentMessages.length = 0;
+    await commands.get("flow")!.handler("trail flow-local-a", ctx);
     const trailOut = sentMessages.map((m) => String(m.msg?.content ?? "")).join("\n");
-    expect(trailOut).toContain(`Project: ${cwdB} · Flow: flow-remote-b`);
+    expect(trailOut).toContain(`Project: ${cwdA} · Flow: flow-local-a`);
     expect(trailOut).toContain("✓ audited (1 rows)");
 
     // 3) /flow status renders actionable violation hint (NEVER "待命"!)
@@ -246,7 +247,7 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
     await commands.get("flow")!.handler("status", ctx);
     const statusOut = sentMessages.map((m) => String(m.msg?.content ?? "")).join("\n");
     expect(statusOut).toContain("越界已拦截");
-    expect(statusOut).not.toContain("Project B build｜待命");
+    expect(statusOut).not.toContain("Project A build｜待命");
 
     // 4) Cross-window widget uses targetSnap(t) so idle local room + live remoteOwnerPid renders widget!
     const idleRoom = new FlowRoomManager(undefined, undefined, cwdB);
@@ -540,11 +541,10 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
               expect(comp.render(100).join("\n")).toContain("决策轨迹");
               expect(comp.render(100).join("\n")).toContain("景天转面小样制作");
 
-              // Remote-owned Flow refuses local cancel honestly with remote PID
+              // Remote-owned Flow in same project refuses local cancel honestly with remote PID
               comp.handleInput("\x1b"); // back to list
-              comp.handleInput("\t");   // All projects
-              comp.handleInput("\x1b[B"); // select remote B
-              comp.handleInput("\r");   // detail B
+              comp.handleInput("\x1b[B"); // select remote-owned Flow snapshot
+              comp.handleInput("\r");   // detail remote
               comp.handleInput("\x1b[120;5u"); // Ctrl+X
               expect(comp.render(100).join("\n")).toContain("pid=98765");
 
@@ -556,7 +556,10 @@ describe("Phase 36: UX, provenance, TUI parity, config transparency, and recover
           },
         },
       },
-      targets: [{ cwd: cwdA, room: roomA, audit: id => auditDecisionTrail(cwdA, id, auditStore) }, remoteBTarget],
+      targets: [{
+        cwd: cwdA, room: roomA, audit: id => auditDecisionTrail(cwdA, id, auditStore),
+        listSnapshots: () => [roomA.getSnapshot(), { ...remoteBTarget.getSnapshot!(), cwd: cwdA }],
+      }],
     }).finally(() => auditStore.close());
     expect(notifications).toEqual([]);
 

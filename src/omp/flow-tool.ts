@@ -2,7 +2,6 @@ import { summarizeRecentDiagnostics } from "../core/diagnostics.ts";
 import { WaitingFlowSteerError } from "../core/store-schema.ts";
 import { readFlowTranscript } from "../core/transcript-query.ts";
 import { resumeFlow } from "./flow-resume.ts";
-import { checkFlowCapacity, FlowCapacityError } from "./flow-runtime-policy.ts";
 import { authorizeAuthorizationTool, authorizeBudgetTool, checkpointAuthorizationPause, checkpointBudgetPause } from "./budget-authority.ts";
 import { canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import { ProjectBusyError, projectDeadCheckpointAsInterrupted } from "../core/store.ts";
@@ -40,7 +39,7 @@ const toolResult = (payload: unknown, isError = false) => {
 const toolError = (error: unknown) =>
   error instanceof WaitingFlowSteerError ? toolResult({
     ok: false, held: true, blockedByAuthorityGuard: true, status: "waiting_input", flowId: error.flowId, error: error.message,
-  }, true) : error instanceof FlowCapacityError ? toolResult(error.payload(), true) : error instanceof ProjectBusyError
+  }, true) : error instanceof ProjectBusyError
     ? toolResult(
         {
           error: error.message,
@@ -70,7 +69,7 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
     name: "enhance_flow_start",
     label: "Enhance Flow Start",
     approval: "exec",
-    description: "Start a Markov-isolated specialist Flow (linear roles or DAG nodes/presets) in the current or specified project directory (cwd).",
+    description: "Start a Markov-isolated specialist Flow (linear roles or DAG nodes/presets) in the current project directory.",
     parameters: buildFlowStartParameters(kit),
     async execute(params, ctx, signal) {
       try {
@@ -88,7 +87,7 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
     name: "enhance_flow_status",
     label: "Enhance Flow Status",
     approval: "read",
-    description: "Inspect status, stage transcripts, pending verification items, or list all specialist Flows across workspaces.",
+    description: "Inspect status, stage transcripts, pending verification items, or list specialist Flows in the current project.",
     parameters: buildFlowStatusParameters(kit),
     async execute(params, ctx) {
       try {
@@ -174,7 +173,7 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
               ok: false, ambiguous: true, requiresFlowId: true,
               ...(reqCwd ? { cwd: scopeWorkspaces[0]!.cwd } : {}),
               candidates: candidates.map(({ cwd, flowId, status, goal, roleChain }) => ({ cwd, flowId, status, goal, roleChain })),
-              error: `Multiple active/paused Flows exist; specify flowId or cwd (${choices}).`,
+              error: `Multiple active/paused Flows exist; specify flowId (${choices}).`,
             }, true);
           }
           targetWs = candidates[0]?.ws ?? scopeWorkspaces[0] ?? originWs;
@@ -305,8 +304,6 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         }
         const heldPending = liveCp.status === "interrupted" && (Boolean(scopeRev.result?.changed) || Boolean(snapshotFromCheckpoint(liveCp, targetWs.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX)));
         if (heldPending) {
-          const denied = checkFlowCapacity(originWs.settings, targetWs.settings, hub.getAllFlowSummaries());
-          if (denied) return toolResult({ ...denied.payload(), ...scopeMeta, flowId: resolvedFlowId, steerId: appended.steerId, savedReply: true }, true);
           const background = params.wait === true ? false : Boolean(ctx?.hasUI);
           const resumed = await targetWs.resumeManagedFlow(ctx, background, background ? undefined : signal, originWs, resolvedFlowId);
           hub.syncGlobalUi(ctx, originWs);

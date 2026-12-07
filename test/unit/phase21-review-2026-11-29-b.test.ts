@@ -578,15 +578,14 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
     expect(cloned.role.exit.evidenceContracts).toEqual(parsed1.exit.evidenceContracts);
   });
 
-  test("6. Idle dual-project simultaneous settlements coalesce into ONE single batched wakeup instead of interrupting twice", async () => {
+  test("6. Idle single-project settlement delivers one clean wakeup while foreign cwd dispatch is rejected", async () => {
     const cwdHub = makeTmpDir("p21-idle-hub");
-    const cwdOne = makeTmpDir("p21-idle-one");
-    const cwdTwo = makeTmpDir("p21-idle-two");
+    const cwdForeign = makeTmpDir("p21-idle-foreign");
     const globalDir = makeTmpDir("p21-idle-g");
     const lockPath = path.join(makeTmpDir("p21-idle-l"), "lock.json");
 
-    let releaseBoth!: () => void;
-    const gateP = new Promise<void>((r) => { releaseBoth = r; });
+    let releaseWork!: () => void;
+    const gateP = new Promise<void>((r) => { releaseWork = r; });
     const runner: RoleSessionRunner = {
       async runRoleTurn(stepCtx) {
         await gateP;
@@ -597,20 +596,22 @@ describe("Phase 21 (review-2026-11-29 follow-up): Cross-Session v1→v2 Reopen, 
     const h = makeHarness({ cwd: cwdHub, globalDir, lockPath, runner });
     const ctx = { cwd: cwdHub, hasUI: true, isIdle: () => true, ui: { setWidget() {}, setStatus() {}, notify() {} } };
 
-    const s1 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f1", { cwd: cwdOne, roles: ["reviewer"], goal: "Audit proj 1" }, null, null, ctx)).content[0].text);
-    const s2 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f2", { cwd: cwdTwo, roles: ["reviewer"], goal: "Audit proj 2" }, null, null, ctx)).content[0].text);
+    const s1 = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("f1", { roles: ["reviewer"], goal: "Audit current project" }, null, null, ctx)).content[0].text);
     expect(s1.started).toBe(true);
-    expect(s2.started).toBe(true);
 
-    // Release both projects simultaneously while foreground is IDLE -> should coalesce into 1 wakeup!
-    releaseBoth();
+    // Cross-project dispatch into cwdForeign MUST be rejected without polluting cwdHub.
+    const sForeignRes = await h.tools.get("enhance_flow_start")!.execute("f2", { cwd: cwdForeign, roles: ["reviewer"], goal: "Audit foreign proj" }, null, null, ctx);
+    expect(sForeignRes.isError).toBe(true);
+    expect(JSON.parse(sForeignRes.content[0].text).error).toContain("不支持跨项目");
+
+    // Release active project while foreground is IDLE -> delivers exactly 1 followUp wakeup!
+    releaseWork();
     const wakeEvents = () => h.messages.filter((m) => m.customType === "omp-enhance-flow-event");
     for (let i = 0; i < 40 && wakeEvents().length < 1; i++) await Bun.sleep(15);
     await Bun.sleep(90);
 
     expect(wakeEvents()).toHaveLength(1);
     expect(wakeEvents()[0]!.content).toContain(s1.flowId);
-    expect(wakeEvents()[0]!.content).toContain(s2.flowId);
     expect(wakeEvents()[0]!.opts).toEqual({ triggerTurn: true, deliverAs: "followUp" });
   });
 });

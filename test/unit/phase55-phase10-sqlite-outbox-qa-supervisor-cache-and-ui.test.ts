@@ -290,17 +290,16 @@ describe("Phase 55 (Phase 10 Batch 2 & 3): SQLite WAL Init, Outbox Retry, QA Sna
         expect(view().join("\n")).toContain("FIRST");
       });
 
-      // Same-name project disambiguation + Enter opens detail + unbound confirm footer
+      // Single-project view stays strictly scoped to primary project + Enter opens detail + unbound confirm footer
       const mkProj = (dir: string, id: string) => ({
         cwd: dir,
         room,
         listSnapshots: () => [{ ...completedSnap, cwd: dir, flowId: id, goal: "Same goal", status: "waiting_input", stages: [], entries: [] }],
       });
       await runOverlay([mkProj(`${cwd}/one/sample`, "a"), mkProj(`${cwd}/two/sample`, "b")], (k, view) => {
-        k("\t");
         const listScreen = view(72).join("\n");
         expect(listScreen).toContain("one/sample");
-        expect(listScreen).toContain("two/sample");
+        expect(listScreen).not.toContain("two/sample");
         k("\r");
         expect(view(72)[0]).toContain("[one/sample]");
       });

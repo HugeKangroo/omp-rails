@@ -1,9 +1,7 @@
 import { formatExternalSource } from "../core/external-sources.ts";
 import { verifyArtifactDigest } from "../core/fs.ts";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
-import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
 import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import type { FlowMachineState, FlowRoomStatus, HandoffEnvelope, PersistedFlowCheckpoint, VerificationCheckItem } from "../core/types.ts";
 import { publishedEnvelopes } from "../flow/delivery-verify.ts";
@@ -19,15 +17,11 @@ import {
 } from "../flow/machine.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
 import { buildFlowRecoverySummary, completedStageEnvelopes, flowSnapshotSignature, type FlowRecoverySummary } from "../flow/state-helpers.ts";
-import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
-import { discoverRolesWithDiagnostics } from "../roles/loader.ts";
 import { reportInventory } from "./delivery-inventory.ts";
 import { dedupeEnvelopes, projectReportDelivery } from "./delivery-projection.ts";
 import { buildRevisionContextLine } from "./flow-delivery.ts";
-import { readTrustStore, sameProjectPath, type TrustEvaluation } from "./trust.ts";
 import type { BackgroundFlowSettlement, EmitMessageOptions, ManagedWorkspace } from "./workspace.ts";
 
-const MAX_TRACKED_SUBPROJECTS = 24;
 const NON_TERMINAL_FLOW_STATUSES = new Set(["running", "waiting_input", "interrupted", "failed"]);
 
 export interface HubFlowSummary {
@@ -59,43 +53,6 @@ export function emitWorkspaceMessage(pi: any, ctx: any, text: string, options?: 
     } else {
       ctx?.ui?.notify?.(text, "info");
     }
-  } catch {}
-}
-
-export function resolveHubProjectsFilePath(options: { globalRolesDir?: string } = {}): string {
-  const envHome = process.env.OMP_ENHANCE_HOME?.trim();
-  if (envHome) return path.join(path.resolve(envHome), ".omp", "enhance", "hub-projects.json");
-  if (options.globalRolesDir) {
-    const defaultRoles = path.join(homedir(), ".omp", "enhance", "roles");
-    const resolvedRoles = path.resolve(options.globalRolesDir);
-    if (resolvedRoles !== path.resolve(defaultRoles)) return path.join(path.dirname(resolvedRoles), "hub-projects.json");
-  }
-  return path.join(homedir(), ".omp", "enhance", "hub-projects.json");
-}
-
-export function readHubProjectsMap(filePath: string): Record<string, string[]> {
-  if (!existsSync(filePath)) return {};
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out: Record<string, string[]> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (Array.isArray(v)) out[k] = v.filter((it): it is string => typeof it === "string" && it.trim().length > 0);
-    }
-    return out;
-  } catch { return {}; }
-}
-
-export function persistSecondaryProject(filePath: string, primaryCwd: string, targetCwd: string): void {
-  if (primaryCwd === targetCwd) return;
-  try {
-    const map = readHubProjectsMap(filePath);
-    const prev = (map[primaryCwd] ?? []).filter((p) => p !== targetCwd && p !== primaryCwd);
-    map[primaryCwd] = [targetCwd, ...prev].slice(0, MAX_TRACKED_SUBPROJECTS);
-    mkdirSync(path.dirname(filePath), { recursive: true });
-    const tmp = `${filePath}.tmp-${process.pid}-${Date.now().toString(36)}`;
-    writeFileSync(tmp, `${JSON.stringify(map, null, 2)}\n`, "utf8");
-    renameSync(tmp, filePath);
   } catch {}
 }
 
@@ -453,30 +410,6 @@ export function collectNonTerminalFlowCandidates(workspaces: readonly ManagedWor
     }
   }
   return out;
-}
-
-export function collectTrustedPeerProjectRoles(input: {
-  workspaces: ReadonlyMap<string, ManagedWorkspace>; originWs: ManagedWorkspace; trustStorePath: string;
-  evaluateTrust: (targetCwd: string, ctx?: any) => TrustEvaluation; globalRolesDir: string; builtinRolesDir?: string; ctx?: any;
-}): TrustedPeerRoleGroup[] {
-  const candidatePaths: string[] = [];
-  const addCandidate = (rawPath: string): void => {
-    const resolved = path.resolve(rawPath);
-    if (!sameProjectPath(resolved, input.originWs.cwd) && !candidatePaths.some((p) => sameProjectPath(p, resolved))) candidatePaths.push(resolved);
-  };
-  for (const ws of input.workspaces.values()) addCandidate(ws.cwd);
-  for (const trustedPath of readTrustStore(input.trustStorePath).trustedProjects) addCandidate(trustedPath);
-  const groups: TrustedPeerRoleGroup[] = [];
-  for (const peerCwd of candidatePaths.sort()) {
-    let isDir = false;
-    try { isDir = existsSync(peerCwd) && statSync(peerCwd).isDirectory(); } catch {}
-    if (!isDir || !input.evaluateTrust(peerCwd, input.ctx).trusted) continue;
-    const loaded = [...input.workspaces.values()].find((w) => sameProjectPath(w.cwd, peerCwd));
-    const roleMap = loaded ? loaded.refresh(input.ctx) : discoverRolesWithDiagnostics({ cwd: peerCwd, globalRolesDir: input.globalRolesDir, builtinRolesDir: input.builtinRolesDir, isProjectTrusted: true }).roles;
-    const projectSpecialists = [...roleMap.values()].filter((r) => r.source === "project" && !isInternalRole(r) && !canRoleDispatch(r)).sort((a, b) => a.id.localeCompare(b.id)).map((r) => ({ id: r.id, name: r.name, description: r.description }));
-    if (projectSpecialists.length > 0) groups.push({ cwd: peerCwd, roles: projectSpecialists });
-  }
-  return groups;
 }
 
 export { areWaitingNodesSingleGroup, computeHumanOptionsSig };

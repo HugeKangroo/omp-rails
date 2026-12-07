@@ -1271,7 +1271,7 @@ describe("entry extension (SuperAgent /coord, zero-intrusion default off, and co
     expect(systemPrompt[1]).toContain("Active Role: coordinator");
     expect(systemPrompt[1]).toContain("## Available Specialists (Universal Primitives × Project Context/Skills)");
     expect(systemPrompt[1]).toContain("planner");
-    expect(systemPrompt[1]).toContain("## Multi-Project Active Workloads");
+    expect(systemPrompt[1]).toContain("## Active Project Workload");
     expect(systemPrompt[1]).toContain("MANDATE_X");
 
     // 3) Medium-1: Bare `/role dev` does NOT hijack foreground session (shows card + tip in headless, or opens editor in UI)!

@@ -24,33 +24,20 @@ describe("Phase 14: Review 2026-11-27 Regression Suite (All 13 Items + Node Tool
     }, null, null, ctx);
     const flowA = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("la", { list: true }, null, null, ctx)).content[0].text).flows[0].flowId as string;
 
-    await h.tools.get("enhance_flow_start")!.execute("sb", {
+    // Starting a second Flow while Flow A is waiting_input MUST be blocked by single-active-Flow!
+    const blockedB = await h.tools.get("enhance_flow_start")!.execute("sb", {
       goal: "清理过期备份", wait: true,
       nodes: [{ id: "decide", kind: "human", dependsOn: [], human: { prompt: "确定清理过期备份吗？" } }],
     }, null, null, ctx);
-    const allFlows = JSON.parse((await h.tools.get("enhance_flow_status")!.execute("lb", { list: true }, null, null, ctx)).content[0].text).flows as any[];
-    const flowB = allFlows.find((f) => f.flowId !== flowA)!.flowId as string;
+    expect(blockedB.isError).toBe(true);
+    expect(JSON.parse(blockedB.content[0].text)).toMatchObject({ started: false, busy: true, activeFlowBlocked: true, activeFlowId: flowA, activeStatus: "waiting_input" });
 
-    // Omitting flowId MUST return ambiguous candidates; neither A nor B advances!
-    await h.emit("message_end", { message: { role: "user", content: "发票按月汇总" } }, ctx);
-    const ambig = await h.tools.get("enhance_flow_control")!.execute("r-ambig", {
-      action: "resume", nodeId: "decide", message: "发票按月汇总", wait: true,
-    }, null, null, ctx);
-    expect(ambig.isError).toBe(true);
-    const ambigBody = JSON.parse(ambig.content[0].text);
-    expect(ambigBody).toMatchObject({ ambiguous: true, requiresFlowId: true });
-    expect(ambigBody.candidates.map((c: any) => c.flowId).sort()).toEqual([flowA, flowB].sort());
-
-    expect(JSON.parse((await h.tools.get("enhance_flow_status")!.execute("qa1", { flowId: flowA }, null, null, ctx)).content[0].text).status).toBe("waiting_input");
-    expect(JSON.parse((await h.tools.get("enhance_flow_status")!.execute("qb1", { flowId: flowB }, null, null, ctx)).content[0].text).status).toBe("waiting_input");
-
-    // Explicit flowId=A advances ONLY A; B stays waiting_input!
+    // Resuming Flow A unambiguously completes it without needing flowId disambiguation!
     await h.emit("message_end", { message: { role: "user", content: "发票按月汇总" } }, ctx);
     const okA = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("ra", {
-      action: "resume", flowId: flowA, nodeId: "decide", message: "发票按月汇总", wait: true,
+      action: "resume", nodeId: "decide", message: "发票按月汇总", wait: true,
     }, null, null, ctx)).content[0].text);
     expect(okA.status).toBe("completed");
-    expect(JSON.parse((await h.tools.get("enhance_flow_status")!.execute("qb2", { flowId: flowB }, null, null, ctx)).content[0].text).status).toBe("waiting_input");
     await h.emit("session_shutdown", {}, ctx);
   });
 

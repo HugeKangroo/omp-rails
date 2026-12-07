@@ -613,7 +613,6 @@ workflow:
 
   test("8. P2-2: Flow completed in Window 2 does NOT reappear in Window 1's waiting candidates", async () => {
     const projA = makeTmpDir("p2-2-a");
-    const projB = makeTmpDir("p2-2-b");
     const globalDir = makeTmpDir("p2-2-global");
     const lockPath = path.join(makeTmpDir("p2-2-lock"), "lock.json");
 
@@ -624,41 +623,40 @@ workflow:
     const ctx1 = { cwd: projA, hasUI: false };
 
     await h1.tools.get("enhance_flow_start")!.execute("sa", {
-      cwd: projA, goal: "Wait A", wait: true,
+      goal: "Wait A", wait: true,
       nodes: [
         { id: "ask", kind: "human", dependsOn: [], human: { prompt: "是否批准 A？" } },
         { id: "go", kind: "role", role: "planner", dependsOn: ["ask"] },
       ],
     }, null, null, ctx1);
-    const flowIdA = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("sta", { cwd: projA }, null, null, ctx1)).content[0].text).flowId;
+    const flowIdA = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("sta", {}, null, null, ctx1)).content[0].text).flowId;
 
-    await h1.tools.get("enhance_flow_start")!.execute("sb", {
-      cwd: projB, goal: "Wait B", wait: true,
-      nodes: [
-        { id: "ask", kind: "human", dependsOn: [], human: { prompt: "是否批准 B？" } },
-        { id: "go", kind: "role", role: "planner", dependsOn: ["ask"] },
-      ],
-    }, null, null, ctx1);
-    const flowIdB = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("stb", { cwd: projB }, null, null, ctx1)).content[0].text).flowId;
-
-    // Window 2 completes Flow A directly!
+    // Window 2 on the same project completes Flow A directly!
     const h2 = makeHarness({ cwd: projA, globalDir, lockPath, runner });
     await h2.emit("message_end", { message: { role: "user", content: "同意" } }, ctx1);
     const doneA = JSON.parse((await h2.tools.get("enhance_flow_control")!.execute("w2-res", {
-      action: "resume", cwd: projA, flowId: flowIdA, nodeId: "ask", message: "同意", wait: true,
+      action: "resume", flowId: flowIdA, nodeId: "ask", message: "同意", wait: true,
     }, null, null, { cwd: projA, hasUI: false })).content[0].text);
     expect(doneA.status).toBe("completed");
 
     // Back in Window 1 (whose in-memory snapshot for projA was stale waiting_input):
-    // Omitting flowId/cwd MUST NOT show completed A as waiting — it cleanly resumes ONLY B!
+    // Status reads authoritative completed state from SQLite, stale resume does NOT re-run A,
+    // and starting a fresh follow-up Flow succeeds cleanly!
+    const stA = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("sta2", {}, null, null, ctx1)).content[0].text);
+    expect(stA.flowId).toBe(flowIdA);
+    expect(stA.status).toBe("completed");
+
     await h1.emit("message_end", { message: { role: "user", content: "同意" } }, ctx1);
-    const resB = JSON.parse((await h1.tools.get("enhance_flow_control")!.execute("w1-res-b", {
+    const staleResume = await h1.tools.get("enhance_flow_control")!.execute("w1-res-stale", {
       action: "resume", message: "同意", wait: true,
+    }, null, null, ctx1);
+    expect(staleResume.isError).toBe(true);
+
+    const nextFlow = JSON.parse((await h1.tools.get("enhance_flow_start")!.execute("sa2", {
+      goal: "Next task on A", roles: ["planner"], wait: true,
     }, null, null, ctx1)).content[0].text);
-    expect(resB.ambiguous).toBeUndefined();
-    expect(resB.status).toBe("completed");
-    const stB = JSON.parse((await h1.tools.get("enhance_flow_status")!.execute("stb2", { cwd: projB, flowId: flowIdB }, null, null, ctx1)).content[0].text);
-    expect(stB.status).toBe("completed");
+    expect(nextFlow.status).toBe("completed");
+    expect(nextFlow.flowId).not.toBe(flowIdA);
   });
 
   test("9. P2-3: live GRAPH_PATCH refuses patched:true when checkpoint SQLite write fails, then succeeds durably on retry", async () => {

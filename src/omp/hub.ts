@@ -5,7 +5,7 @@ import path from "node:path";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { diffSnapshots, snapshotWorkspace } from "../core/fs.ts";
 import { isInternalRole } from "../core/policy.ts";
-import { resolveDefaultGlobalRolesDir, resolveEffectiveRoleModelSpec } from "../core/settings.ts";
+import { resolveEffectiveRoleModelSpec } from "../core/settings.ts";
 import { computeSettlementKey, projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import type { BackgroundJob, HandoffEnvelope, Mandate } from "../core/types.ts";
 import { auditDecisionTrail } from "../flow/decision-trail.ts";
@@ -13,18 +13,17 @@ import { createAndVerifyHandoff } from "../flow/handoff.ts";
 import type { RoleSessionRunner } from "../flow/orchestrator.ts";
 import { snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
 import { reconcileJobs } from "../jobs/runner.ts";
-import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import type { FlowMonitorTarget } from "../ui/flow-room.ts";
 import { collectAllWorkspaceFlowSummaries } from "./flow-delivery.ts";
 import { executeCancelFlow, executePauseFlow } from "./flow-control.ts";
 import { resumeFlow } from "./flow-resume.ts";
 import { FlowInputSyncCoordinator } from "./flow-input-sync.ts";
-import { collectTrustedPeerProjectRoles, collectWorkspaceFlowSnapshots, persistSecondaryProject, readHubProjectsMap, resolveHubProjectsFilePath, type HubFlowSummary } from "./hub-helpers.ts";
+import { collectWorkspaceFlowSnapshots, type HubFlowSummary } from "./hub-helpers.ts";
 import type { HostUserReply } from "./turn-origin.ts";
-import { evaluateWorkspaceTrust, grantProjectTrust, resolveTrustedProjectsFilePath, revokeProjectTrust } from "./trust.ts";
+import { evaluateWorkspaceTrust, grantProjectTrust, resolveTrustedProjectsFilePath, revokeProjectTrust, sameProjectPath } from "./trust.ts";
 import { createManagedWorkspace, type ManagedWorkspace } from "./workspace.ts";
 
-export { computeSettlementKey, resolveHubProjectsFilePath, type HubFlowSummary };
+export { computeSettlementKey, type HubFlowSummary };
 
 export interface HubOptions {
   globalRolesDir?: string; builtinRolesDir?: string; pluginLockPath?: string;
@@ -56,7 +55,6 @@ export interface WorkspaceHub {
   waitingUserTurn(flowId: string, ctx?: any, target?: { ws: ManagedWorkspace; questionIssuedAt?: string }): { blocked: boolean; reply: HostUserReply | undefined };
   isSelfResumeBlockedDuringWakeup(flowId: string, ctx?: any): boolean;
   hydrateTrackedWorkspaces(originWs: ManagedWorkspace, ctx?: any): ManagedWorkspace[];
-  collectTrustedPeerRoles(originWs: ManagedWorkspace, ctx?: any): TrustedPeerRoleGroup[];
   listWorkspaces(): ManagedWorkspace[];
   getEffectiveSnapshot(ws: ManagedWorkspace): FlowRoomSnapshot;
   getMonitorTargets(primaryWs?: ManagedWorkspace): FlowMonitorTarget[];
@@ -76,11 +74,11 @@ function assertExistingDir(targetCwd: string): void {
 }
 
 export function createWorkspaceHub(pi: any, options: HubOptions = {}): WorkspaceHub {
-  const workspaces = new Map<string, ManagedWorkspace>(), hydratedRoots = new Set<string>();
+  const workspaces = new Map<string, ManagedWorkspace>();
   const inputSync = new FlowInputSyncCoordinator();
   const outbox = createHubOutbox(pi, () => hub);
   const { pendingWakeups, onBackgroundFlowSettled } = outbox;
-  const hubProjectsPath = resolveHubProjectsFilePath(options), trustStorePath = resolveTrustedProjectsFilePath(options);
+  const trustStorePath = resolveTrustedProjectsFilePath(options);
   let primaryCwd = path.resolve(pi?.cwd ?? process.cwd());
   let lastReconcileAtMs = 0;
 
@@ -125,16 +123,6 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     workspaces.set(cwd, created); return created;
   };
 
-  const hydrateTrackedProjectsFor = (rootCwd: string, ctx: any, force = false): void => {
-    if (!force && hydratedRoots.has(rootCwd)) return;
-    hydratedRoots.add(rootCwd);
-    for (const rawSub of readHubProjectsMap(hubProjectsPath)[rootCwd] ?? []) {
-      const subCwd = path.resolve(rawSub);
-      if (subCwd === rootCwd || workspaces.has(subCwd)) continue;
-      try { if (existsSync(subCwd) && statSync(subCwd).isDirectory()) ensureWorkspace(subCwd, ctx); } catch {}
-    }
-  };
-
   const hub: WorkspaceHub = {
     pendingWakeups,
     inputSync,
@@ -144,33 +132,33 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       const cwd = path.resolve(isDirectCwd ? ctxOrCwd : (ctxOrCwd?.cwd ?? hostCtx?.cwd ?? process.cwd()));
       const effectiveCtx = isDirectCwd ? hostCtx : ctxOrCwd;
       if (!isDirectCwd && workspaces.size === 0) primaryCwd = cwd;
-      const ws = ensureWorkspace(cwd, effectiveCtx);
-      if (!isDirectCwd) hydrateTrackedProjectsFor(cwd, effectiveCtx);
-      return ws;
+      return ensureWorkspace(cwd, effectiveCtx);
     },
-    resolveTargetWorkspace(originWs, rawCwd, ctx): ManagedWorkspace {
-      if (!rawCwd) return originWs;
-      const targetCwd = path.resolve(originWs.cwd, rawCwd);
+    resolveTargetWorkspace(originWs, rawCwd, _ctx): ManagedWorkspace {
+      if (!rawCwd?.trim()) return originWs;
+      const targetCwd = path.resolve(originWs.cwd, rawCwd.trim());
       assertExistingDir(targetCwd);
-      const targetWs = hub.getWorkspace(targetCwd, ctx);
-      if (targetCwd !== originWs.cwd) persistSecondaryProject(hubProjectsPath, originWs.cwd, targetCwd);
-      return targetWs;
+      if (!sameProjectPath(targetCwd, originWs.cwd)) {
+        throw new Error(`当前会话仅服务项目 ${originWs.cwd}，不支持跨项目派工或控制 (${targetCwd})。请在新 OMP 窗口/标签页中打开目标项目，避免上下文污染。`);
+      }
+      return originWs;
     },
     grantProjectTrust(rawCwd, originWs, ctx): ManagedWorkspace {
-      const targetCwd = rawCwd ? path.resolve(originWs.cwd, rawCwd) : originWs.cwd;
-      assertExistingDir(targetCwd); grantProjectTrust(trustStorePath, targetCwd);
-      const ws = hub.resolveTargetWorkspace(originWs, targetCwd, ctx); ws.refresh(ctx); return ws;
+      const ws = hub.resolveTargetWorkspace(originWs, rawCwd, ctx);
+      grantProjectTrust(trustStorePath, ws.cwd);
+      ws.refresh(ctx);
+      return ws;
     },
     revokeProjectTrust(rawCwd, originWs, ctx): ManagedWorkspace {
-      const targetCwd = rawCwd ? path.resolve(originWs.cwd, rawCwd) : originWs.cwd;
-      assertExistingDir(targetCwd); revokeProjectTrust(trustStorePath, targetCwd);
-      const ws = hub.resolveTargetWorkspace(originWs, targetCwd, ctx); ws.refresh(ctx); return ws;
+      const ws = hub.resolveTargetWorkspace(originWs, rawCwd, ctx);
+      revokeProjectTrust(trustStorePath, ws.cwd);
+      ws.refresh(ctx);
+      return ws;
     },
     findWorkspaceByFlowId(flowId, ctx): ManagedWorkspace | undefined {
-      for (const ws of workspaces.values()) if (ws.room.getSnapshot().flowId === flowId) return ws;
-      for (const ws of workspaces.values()) if (!ws.store.isClosed() && ws.store.getFlowCheckpoint(flowId)) return ws;
-      hydrateTrackedProjectsFor(primaryCwd, ctx, true);
-      for (const ws of workspaces.values()) if (!ws.store.isClosed() && ws.store.getFlowCheckpoint(flowId)) return ws;
+      const scope = ctx?.cwd ? [hub.getWorkspace(ctx)] : [...workspaces.values()];
+      for (const ws of scope) if (ws.room.getSnapshot().flowId === flowId) return ws;
+      for (const ws of scope) if (!ws.store.isClosed() && ws.store.getFlowCheckpoint(flowId)) return ws;
       return undefined;
     },
     findWorkspaceByJobId(jobId): ManagedWorkspace | undefined {
@@ -221,23 +209,13 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     watchRemoteFlowSettlement: outbox.watchRemoteFlowSettlement,
     isSelfResumeBlockedDuringWakeup: outbox.isSelfResumeBlockedDuringWakeup,
     waitingUserTurn: outbox.waitingUserTurn,
-    hydrateTrackedWorkspaces(originWs, ctx): ManagedWorkspace[] {
-      hydrateTrackedProjectsFor(primaryCwd, ctx, true);
-      if (originWs.cwd !== primaryCwd) hydrateTrackedProjectsFor(originWs.cwd, ctx, true);
-      return [...workspaces.values()];
-    },
-    collectTrustedPeerRoles(originWs, ctx): TrustedPeerRoleGroup[] {
-      hub.hydrateTrackedWorkspaces(originWs, ctx);
-      return collectTrustedPeerProjectRoles({
-        workspaces, originWs, trustStorePath, evaluateTrust: evaluateTrustFor,
-        globalRolesDir: options.globalRolesDir ?? resolveDefaultGlobalRolesDir(), builtinRolesDir: options.builtinRolesDir, ctx,
-      });
+    hydrateTrackedWorkspaces(originWs): ManagedWorkspace[] {
+      return [originWs];
     },
     listWorkspaces: () => [...workspaces.values()],
     getEffectiveSnapshot: getEffectiveSnapshotFor,
     getMonitorTargets(primaryWs?: ManagedWorkspace): FlowMonitorTarget[] {
-      if (primaryWs) hydrateTrackedProjectsFor(primaryWs.cwd, undefined);
-      const ordered = primaryWs ? [primaryWs, ...[...workspaces.values()].filter((w) => w.cwd !== primaryWs.cwd)] : [...workspaces.values()];
+      const ordered = primaryWs ? [primaryWs] : [...workspaces.values()].slice(0, 1);
       return ordered.map((w) => ({
         cwd: w.cwd, room: w.room, getSnapshot: () => getEffectiveSnapshotFor(w),
         listSnapshots: () => collectWorkspaceFlowSnapshots(w),
@@ -339,13 +317,13 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         try { ws.store.close(); } catch (err) { recordDiagnostic("hub:dispose", "Store close error", { cwd: ws.cwd, error: err }); }
         ws.trackers.clear(); ws.baselines.clear();
       }
-      workspaces.clear(); hydratedRoots.clear();
+      workspaces.clear();
     },
     async shutdownAll(ctx?: any): Promise<void> {
       await outbox.finishReceipts(ctx);
       outbox.dispose(); inputSync.disposeAll();
       const list = [...workspaces.values()];
-      workspaces.clear(); hydratedRoots.clear();
+      workspaces.clear();
       await Promise.allSettled(list.map((ws) => ws.shutdown()));
     },
   };

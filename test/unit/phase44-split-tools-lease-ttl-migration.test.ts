@@ -35,7 +35,7 @@ describe("Phase 44 — Split Flow Tools, Heartbeat+TTL Leases, Batched Checkpoin
 
       const statusProps = Object.keys(registered.get("enhance_flow_status").parameters.properties);
       expect(statusProps).toEqual([
-        "flowId", "cwd", "list", "transcriptStageId", "transcriptQuery", "transcriptOffset", "transcriptLimit",
+        "flowId", "list", "transcriptStageId", "transcriptQuery", "transcriptOffset", "transcriptLimit",
       ]);
 
       const { roles } = discoverRolesWithDiagnostics({ cwd, isProjectTrusted: true });

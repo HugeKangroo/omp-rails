@@ -159,14 +159,20 @@ describe("Phase 23A + 23B: Transactional Revision, Old-DB Upgrade, Ledger Integr
     for (const fn of h.handlers.get("message_end") ?? []) await fn({ message: { role: "user", content: "Create my private draft and update the task requirements." } }, ctx);
     await mandateTool.execute("m-draft", { action: "set", goal: "PRIVATE SESSION DRAFT", constraints: ["draft-only"] }, null, null, ctx);
 
-    // Pause Flow A and Flow B
+    // Pause Flow A, seed historical Flow B in store (single-active-Flow prevents two live waiting Flows)
     const covBlue: ExpectedCoverageSpec[] = [{ filePath: "asset.json", arrayPath: "swatches", keyField: "color", requiredKeys: ["BLUE"] }];
     const fA = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start-a", {
       roles: ["dev"], goal: "Task A", constraints: ["public links only"], acceptance: ["also deliver mobile"], expectedCoverage: covBlue, wait: true,
     }, null, null, ctx)).content[0].text);
-    const fB = JSON.parse((await h.tools.get("enhance_flow_start")!.execute("start-b", {
-      roles: ["dev"], goal: "Task B", constraints: ["B constraint"], acceptance: ["B acceptance"], wait: true,
-    }, null, null, ctx)).content[0].text);
+    const seedStore = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
+    const mB = seedStore.upsertMandate({ goal: "Task B", constraints: ["B constraint"], acceptance: ["B acceptance"], flowId: "flow-hist-b" });
+    seedStore.saveFlowCheckpoint({
+      flowId: "flow-hist-b", mandateId: mB.id, goal: mB.goal, roleChain: ["dev"], status: "completed",
+      currentIndex: 1, repairRound: 0, lastHandoffId: null, maxRepairRounds: 1, updatedAt: new Date().toISOString(),
+      snapshotJson: JSON.stringify({ flowId: "flow-hist-b", goal: mB.goal, roleChain: ["dev"], status: "completed", startedAt: null, endedAt: null, activeStageId: null, entries: [], stages: [] }),
+    });
+    seedStore.close();
+    const fB = { flowId: "flow-hist-b", mandateId: mB.id };
 
     // enhance_mandate(get) with flowId A returns Task A (NOT private session draft)
     const getA = JSON.parse((await mandateTool.execute("get-a", { action: "get", flowId: fA.flowId }, null, null, ctx)).content[0].text);

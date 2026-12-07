@@ -21,9 +21,6 @@ const EXPLANATORY_QUERY_RE = /(?:^(?:(?:你|你们|当前|现在|这里|刚才|�
 const ACTION_OR_MUTATION_RE = /(?:改成|换成|改为|换为|改用|换用|改一下|换一下|停掉|暂停|先停|别往下|取消|算了|(?<!为什么|为啥|为何)(?:不要|别用|不用)|避开|加上|补充|参考|注意|保留原|另(?:做|开|建)|change\s+to|switch\s+to|replace|stop|pause|cancel|abort|don['’]?t\s+use|avoid|instead\s+of|use\s+.+\s+instead)/i;
 const PAUSE_INTENT_RE = /^(?:先(?:停一下|暂停|别往下(?:跑|做|生成|执行)了?)|暂停(?:一下|当前(?:任务|流程))?|等(?:一下|会儿?)[，,。\s]*(?:先)?(?:别往下|我(?:先)?看)|hold\s+on|pause(?:\s+(?:this|the)\s+(?:flow|task))?)[？?。!！\s]*$/i;
 const CANCEL_INTENT_RE = /^(?:(?:算了[，,\s]*)?(?:取消|彻底停掉|终止)(?:这个|当前)?(?:任务|流程|吧)?|不要(?:做了|继续了|再跑了)|cancel(?:\s+(?:this|the)\s+(?:flow|task))?|abort(?:\s+(?:this|the)\s+(?:flow|task))?)[？?。!！\s]*$/i;
-const NEGATED_SEPARATE_RE = /(?:不要|别|不用|不必|无需|不是|并非|勿|don['’]?t|do\s+not|not)\s*(?:再)?(?:保留原|保留(?:原来的|原本的|之前的|第一)|另|再|单独|keep\s+(?:the\s+)?(?:original|first|existing)|separate|open\s+a\s+new)/i;
-const IN_PLACE_REPLACE_RE = /(?:把这(?:一)?单|把原单|原单直接|就地|(?:改|换)(?:成|为)|replace\s+(?:this|the\s+current)\s+(?:order|task|flow))/i;
-const SEPARATE_ORDER_RE = /(?:保留(?:原单|(?:原来的|原本的|之前的|第一(?:个|单))(?:任务|订单|单子?|流程|版本)?(?=[，,。；;\s]|$))|原单(?:不变|继续|留着)|(?:另|再)(?:做|开|建|起)一(?:个|单|份)|单独(?:再)?(?:做|开|建)|keep\s+(?:the\s+)?(?:original|first|existing)\s+(?:order|task|flow|one)|separate\s+(?:order|task|flow)|in\s+addition,?\s+(?:make|create|start))/i;
 
 const READONLY_SLASH_CMD_RE = /^\/(?:flow(?:\s+(?:status|hub|room|monitor|(?:trail|diff)(?:\s+\S+)?|(?:logs|transcript)(?:\s+\S+){0,2}))?|coord\s+(?:status|btw(?:\s+[\s\S]*)?|skill(?:\s+list)?)|role(?:\s+(?:list|studio|show(?:\s+\S*)?))?|hub|jobs|todo|btw(?:\s+[\s\S]*)?|skills|help|status)\s*$/i;
 
@@ -39,8 +36,6 @@ export function classifyBusyUserInput(rawText: string): PendingInputClassificati
   if (PAUSE_INTENT_RE.test(clean)) return "pause";
   if (CANCEL_INTENT_RE.test(clean)) return "cancel";
   if (EXPLANATORY_QUERY_RE.test(clean) && !ACTION_OR_MUTATION_RE.test(clean)) return "query";
-  if (NEGATED_SEPARATE_RE.test(clean) || IN_PLACE_REPLACE_RE.test(clean)) return "pending";
-  if (SEPARATE_ORDER_RE.test(clean)) return "separate_order";
   return "pending";
 }
 

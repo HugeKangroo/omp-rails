@@ -12,7 +12,6 @@ import { migrateLegacySubStateMachine, resolveLegacyTargetNodeId } from "../flow
 import { authorizeAuthorizationTool, authorizeBudgetTool, readCheckpointMachine } from "./budget-authority.ts";
 import { enrichAuthoritativeFlowPayload, isHostSubagentSession } from "./flow-delivery.ts";
 import { classifyBusyUserInput } from "./flow-input-sync.ts";
-import { checkFlowCapacity } from "./flow-runtime-policy.ts";
 import { areWaitingNodesSingleGroup, collectResumableFlowCandidates, decorateFlowDeliveryPayload, persistHeldHumanDecision } from "./hub-helpers.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import { formatProxyAnswer, formatProxyNotice, proxyHumanOnlyReason, verifyProxyEvidence } from "./proxy-answer.ts";
@@ -242,8 +241,6 @@ export async function resumeFlow(input: {
       return toolResult({ started: false, resumed: false, cwd: targetWs.cwd, flowId: targetFlowId, nodeId: reqNodeId, nodeStatus: tRt.status, unmetDependencies: unmet, error: `Node "${reqNodeId}" cannot be resumed yet (status=${tRt.status}${unmet.length ? `; unmet dependencies: ${unmet.map((u) => `${u.nodeId} (${u.status})`).join(", ")}` : ""}).` }, true);
     }
   }
-  const denied = checkFlowCapacity(originWs.settings, targetWs.settings, hub.getAllFlowSummaries());
-  if (denied) return toolResult({ ...denied.payload(), cwd: targetWs.cwd, flowId: targetFlowId, savedReply: false }, true);
   let savedReply = false;
   if (steer && replyMessage) {
     if (confirmed) {

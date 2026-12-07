@@ -1,5 +1,5 @@
 import path from "node:path";
-import { checkFlowCapacity, reviewPolicyDefaults } from "./flow-runtime-policy.ts";
+import { reviewPolicyDefaults } from "./flow-runtime-policy.ts";
 import { hostTrust, modelSettingsReader, type OmpHostContext } from "./host-adapter.ts";
 import { openSyncWait, type RegisterSyncWait, type SyncWaitHandle } from "./flow-input-sync.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
@@ -378,12 +378,6 @@ export function createManagedWorkspace(
     return (wait?.wait(taskPromise) ?? taskPromise).finally(releaseSignal);
   };
 
-  const requireCapacity = (origin?: ManagedWorkspace) => {
-    if (!hooks?.flowSummaries) return;
-    const denied = checkFlowCapacity((origin ?? ws).settings, ws.settings, hooks.flowSummaries());
-    if (denied) throw denied;
-  };
-
   const ws: ManagedWorkspace = {
     cwd, globalRolesDir: resolveGlobalDir(), builtinRolesDir: options.builtinRolesDir,
     isTrusted: initTrusted, ...(initNotice ? { trustNotice: initNotice } : {}),
@@ -503,7 +497,6 @@ export function createManagedWorkspace(
       return await activePatchTarget.handler(patch, patchRoles ?? ws.roles);
     },
     startManagedFlow: async ({ ctx: c, originWs, flowId: explicitId, roles: rList, mandate, initialHandoff, maxRepairRounds, background, initiatorText, signal, graphSpec, graphValidation, verifiedSourceFlowId, inheritedVerificationChecks, registerSyncWait }) => {
-      requireCapacity(originWs);
       const roleChain = graphSpec ? graphSpec.nodes.map((n) => n.id) : rList.map((r) => r.id);
       const roleSnapshots: Record<string, RoleSpec> = {};
       for (const r of rList) roleSnapshots[r.id] = structuredClone(r);
@@ -546,7 +539,6 @@ export function createManagedWorkspace(
         return frozenRoles[id] ?? live;
       });
       const wasPendingInputHeld = Boolean(cp?.status === "interrupted" && snapshotFromCheckpoint(cp, cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX));
-      requireCapacity(originWs);
       const proposed = opts?.confirmed;
       const replyRoles = proposed?.proxy?.roles ?? proposed?.human?.roles;
       const original = replyRoles ? readCheckpointMachine(cp) : null;

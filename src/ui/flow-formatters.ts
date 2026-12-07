@@ -114,7 +114,7 @@ export type MonitorInputEvent = {
 export function parseFlowOverlayInput(data: string, kb?: unknown): MonitorInputEvent | null {
   for (const focus of ["list", "detail", "cancel_confirm"] as const) {
     const id = resolveActions(focus, kb).match(data);
-    if (id) return { kind: (id === "quit" ? "escape" : id) as MonitorInputEvent["kind"] };
+    if (id) return { kind: (id === "quit" ? "escape" : id === "open_trail" ? "tab_3" : id) as MonitorInputEvent["kind"] };
   }
   return null;
 }

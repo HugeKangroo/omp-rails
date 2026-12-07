@@ -31,7 +31,7 @@ export const DEFAULT_ENHANCE_SETTINGS: EnhanceSettings = {
   defaultRole: null, showStatusBar: true, supervisorEnabled: true, supervisorModel: "@advisor",
   supervisorThinking: "inherit", supervisorInitialDelaySec: 30, flowMaxRepairRounds: 2, flowRoutingMode: "auto",
   brainModel: "", workerModel: "", escalateToBrainAfterFailures: 2, enabledPacks: [],
-  flowMaxCostUsd: 0, flowMaxWallClockSec: 0, maxConcurrentFlows: 4,
+  flowMaxCostUsd: 0, flowMaxWallClockSec: 0,
   soloBlindCritiqueMode: "auto", inheritSafeExtensions: false,
 };
 
@@ -145,8 +145,6 @@ function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: st
   if (maxCost !== undefined) { target.flowMaxCostUsd = maxCost; applied.push("flowMaxCostUsd"); }
   const maxWall = parseIntSetting("flowMaxWallClockSec", r.flowMaxWallClockSec, 0, 86_400, onWarning);
   if (maxWall !== undefined) { target.flowMaxWallClockSec = maxWall; applied.push("flowMaxWallClockSec"); }
-  const maxConc = parseIntSetting("maxConcurrentFlows", r.maxConcurrentFlows, 1, 16, onWarning);
-  if (maxConc !== undefined) { target.maxConcurrentFlows = maxConc; applied.push("maxConcurrentFlows"); }
   if (r.soloBlindCritiqueMode !== undefined) {
     const low = typeof r.soloBlindCritiqueMode === "string" ? r.soloBlindCritiqueMode.trim().toLowerCase() : "";
     if (low && CRITIQUE_MODES.has(low)) { target.soloBlindCritiqueMode = low as SoloBlindCritiqueMode; applied.push("soloBlindCritiqueMode"); }

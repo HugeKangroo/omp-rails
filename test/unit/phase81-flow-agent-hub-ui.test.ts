@@ -25,14 +25,13 @@ const ansiTheme = {
   style: (_kind: string, text: string) => `\x1b[1m${text}\x1b[22m`,
 };
 
-test("Phase 81: /flow Agent-Hub two-tab views (1:Tasks, 2:Activity), timestamps, T-junction borders, theme styling, and zero patch clutter", async () => {
+test("Phase 81: /flow Agent-Hub 3-tab views (1:Current, 2:Activity, 3:History), timestamps, T-junction borders, theme styling, and zero patch clutter", async () => {
   const cwdA = makeDir("p81-projA-");
-  const cwdB = makeDir("p81-projB-");
   const now = Date.now();
   const tStart = new Date(now - 95_000).toISOString();
   const tCall1 = new Date(now - 60_000).toISOString();
   const tCall2 = new Date(now - 12_000).toISOString();
-  const tWait = new Date(now - 35_000).toISOString();
+  const tOld = new Date(now - 350_000).toISOString();
 
   const runningSnap: FlowRoomSnapshot = {
     flowId: "flw-run-1",
@@ -56,54 +55,39 @@ test("Phase 81: /flow Agent-Hub two-tab views (1:Tasks, 2:Activity), timestamps,
           { toolCallId: "tc-1", toolName: "read", summary: "read src/core/authority.ts", isError: false, touchedPaths: ["src/core/authority.ts"], timestamp: tCall1 },
           { toolCallId: "tc-2", toolName: "bash", summary: "bash bun test phase78", isError: false, touchedPaths: [], timestamp: tCall2 },
         ],
-        assistantText: "", envelope: null, notes: [],
+        assistantText: "", envelope: {
+          id: "h-run", mandateId: "m-run-1", mandateRev: 1, parentHandoffId: null, fromRole: "worker", toTarget: "user",
+          verdict: "ready", summary: "执行中", artifacts: [], verifiedFacts: [], openRisks: [],
+          questionsForUser: [], feedbackForUpstream: null,
+          observedUsage: { inputTokens: 1200, outputTokens: 300, costUsd: 0.015 }, createdAt: tCall2,
+        }, notes: [],
       },
     ],
   };
 
-  const waitingSnap: FlowRoomSnapshot = {
-    flowId: "flw-wait-1",
-    mandateId: "m-wait-1",
-    goal: "审核受保护路径修改",
-    cwd: cwdB,
+  const historySnap: FlowRoomSnapshot = {
+    flowId: "flw-hist-1",
+    mandateId: "m-hist-1",
+    goal: "往期权限收口归档任务",
+    cwd: cwdA,
     roleChain: ["worker"],
-    status: "waiting_input",
-    startedAt: tStart,
-    endedAt: tWait,
-    updatedAt: tWait,
+    status: "completed",
+    startedAt: tOld,
+    endedAt: tOld,
+    updatedAt: tOld,
     activeStageId: null,
-    entries: [
-      { id: "ew1", side: "left", speaker: "worker", badge: "? 待你确认", tone: "warning", text: "是否放行修改 AGENTS.md？", stageId: "stg-w1", timestamp: tWait },
-    ],
-    stages: [
-      {
-        stageId: "stg-w1", roleId: "worker", roleName: "通用执行专员", round: 0, modelLabel: "sonnet", status: "needs_input",
-        startedAt: tStart, endedAt: tWait, activeTool: null,
-        calls: [
-          { toolCallId: "tc-w1", toolName: "read", summary: "read AGENTS.md", isError: false, touchedPaths: ["AGENTS.md"], timestamp: tWait },
-        ],
-        assistantText: "",
-        envelope: {
-          id: "h-w1", mandateId: "m-wait-1", mandateRev: 1, parentHandoffId: null, fromRole: "worker", toTarget: "user",
-          verdict: "needs_input", summary: "等待放行 AGENTS.md", artifacts: [], verifiedFacts: [], openRisks: [],
-          questionsForUser: ["是否放行修改 AGENTS.md？"], feedbackForUpstream: null,
-          observedUsage: { inputTokens: 1200, outputTokens: 300, costUsd: 0.015 }, createdAt: tWait,
-        },
-        notes: [],
-      },
-    ],
+    entries: [],
+    stages: [],
   };
 
   const roomA = new FlowRoomManager(undefined, undefined, cwdA);
-  const roomB = new FlowRoomManager(undefined, undefined, cwdB);
-  cleanup.push(() => { roomA.dispose(); roomB.dispose(); });
+  cleanup.push(() => { roomA.dispose(); });
 
   const targets: FlowMonitorTarget[] = [
-    { cwd: cwdA, room: roomA, getSnapshot: () => runningSnap, listSnapshots: () => [runningSnap] },
-    { cwd: cwdB, room: roomB, getSnapshot: () => waitingSnap, listSnapshots: () => [waitingSnap] },
+    { cwd: cwdA, room: roomA, getSnapshot: () => runningSnap, listSnapshots: () => [runningSnap, historySnap] },
   ];
 
-  let tasksWide = "", activityWide = "", detailTimelineWide = "", styledLineCount = 0;
+  let currentWide = "", activityWide = "", historyWide = "", detailTimelineWide = "", styledLineCount = 0;
   const widthChecks: number[] = [24, 32, 72, 78, 88, 110, 144];
 
   await openFlowRoomOverlay({
@@ -115,8 +99,6 @@ test("Phase 81: /flow Agent-Hub two-tab views (1:Tasks, 2:Activity), timestamps,
           const plainComp = factory({ requestRender() {}, terminal: { rows: 30 } }, {}, null, () => {});
           const styledComp = factory({ requestRender() {}, terminal: { rows: 30 } }, ansiTheme, null, () => {});
           try {
-            // Switch to All Projects in 1:Tasks
-            plainComp.handleInput("\t");
             for (const w of widthChecks) {
               const lines: string[] = plainComp.render(w);
               for (const l of lines) expect(Bun.stringWidth(l)).toBe(w);
@@ -124,24 +106,29 @@ test("Phase 81: /flow Agent-Hub two-tab views (1:Tasks, 2:Activity), timestamps,
               for (const l of styledLines) expect(Bun.stringWidth(l)).toBe(w);
             }
             styledLineCount = styledComp.render(110).filter((l: string) => l.includes("\x1b[")).length;
-            tasksWide = plainComp.render(116).join("\n");
+            currentWide = plainComp.render(116).join("\n");
 
-            // Switch to 2:Activity (top-level global feed)
+            // Switch to 2:Activity (current task live feed)
             plainComp.handleInput("2");
             for (const w of [72, 116]) {
               for (const l of plainComp.render(w)) expect(Bun.stringWidth(l)).toBe(w);
             }
             activityWide = plainComp.render(116).join("\n");
 
-            // Enter from 2:Activity jumps directly into the task's detail timeline tab!
+            // Switch to 3:History (archived flows separated from 1:Current!)
+            plainComp.handleInput("3");
+            historyWide = plainComp.render(116).join("\n");
+
+            // Back to 2:Activity -> Enter jumps directly into the task's detail timeline tab!
+            plainComp.handleInput("2");
             plainComp.handleInput("\r");
             detailTimelineWide = plainComp.render(116).join("\n");
 
-            // Esc returns to list (activity), second Esc returns to 1:Tasks!
+            // Esc returns to list (activity), second Esc returns to 1:Current!
             plainComp.handleInput("\x1b");
-            expect(plainComp.render(116).join("\n")).toContain("[2 动态]");
+            expect(plainComp.render(116).join("\n")).toContain("[2 动态");
             plainComp.handleInput("\x1b");
-            expect(plainComp.render(116).join("\n")).toContain("[1 任务]");
+            expect(plainComp.render(116).join("\n")).toContain("[1 当前]");
           } finally {
             plainComp.dispose();
             styledComp.dispose();
@@ -154,25 +141,31 @@ test("Phase 81: /flow Agent-Hub two-tab views (1:Tasks, 2:Activity), timestamps,
   // Styled theme actually applies ANSI color/bold/bg hierarchy while keeping exact visual widths!
   expect(styledLineCount).toBeGreaterThan(10);
 
-  // 1:Tasks view: Agent Hub frame with connected T-junctions, instant live action, timestamps, cost, and ZERO patch clutter!
-  expect(tasksWide).toContain("Flow 监控");
-  expect(tasksWide).toContain("[1 任务]");
-  expect(tasksWide).toContain("2 动态");
-  expect(tasksWide).toContain("┬");
-  expect(tasksWide).toContain("┴");
-  expect(tasksWide).toContain("edit src/omp/session-pool.ts");
-  expect(tasksWide).toContain("当前正在");
-  expect(tasksWide).toContain(formatLocalClock(tCall2));
-  expect(tasksWide).toContain("$0.015");
-  expect(tasksWide).not.toContain("不会中断任务");
-  expect(tasksWide).not.toContain("回主聊天框");
-  expect(tasksWide).not.toContain("如何回复");
-  expect(tasksWide).not.toContain("本窗口只用于查看");
-  expect(tasksWide).not.toContain("/flow 查看详情");
-  expect(tasksWide).not.toContain("▾");
+  // 1:Current focuses strictly on current active task + specialists (never cluttered by archived history!)
+  expect(currentWide).toContain("Flow · ");
+  expect(currentWide).toContain("[1 当前]");
+  expect(currentWide).toContain("2 动态");
+  expect(currentWide).toContain("3 历史(1)");
+  expect(currentWide).toContain("┬");
+  expect(currentWide).toContain("┴");
+  expect(currentWide).toContain("edit src/omp/session-pool.ts");
+  expect(currentWide).toContain("当前正在");
+  expect(currentWide).toContain(formatLocalClock(tCall2));
+  expect(currentWide).toContain("$0.015");
+  expect(currentWide).not.toContain("往期权限收口归档任务");
+  expect(currentWide).not.toContain("不会中断任务");
+  expect(currentWide).not.toContain("回主聊天框");
+  expect(currentWide).not.toContain("如何回复");
+  expect(currentWide).not.toContain("本窗口只用于查看");
+  expect(currentWide).not.toContain("/flow 查看详情");
+  expect(currentWide).not.toContain("▾");
 
-  // 2:Activity view: timestamped unified feed across projects with live row pinned at top!
-  expect(activityWide).toContain("[2 动态]");
+  // 3:History cleanly houses archived completed flows
+  expect(historyWide).toContain("[3 历史(1)]");
+  expect(historyWide).toContain("往期权限收口归档任务");
+
+  // 2:Activity view: timestamped unified feed for current task with live row pinned at top!
+  expect(activityWide).toContain("[2 动态");
   expect(activityWide).toContain("实时");
   expect(activityWide).toContain(formatLocalClock(tCall1));
   expect(activityWide).toContain(formatLocalClock(tCall2));

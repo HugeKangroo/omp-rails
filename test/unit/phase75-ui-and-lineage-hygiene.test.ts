@@ -66,11 +66,12 @@ test("taskPriorityRank and /flow tree order waiting_input > running > failed > c
   expect(taskPriorityRank(running, 0)).toBeLessThan(taskPriorityRank(failed, 0));
   expect(taskPriorityRank(failed, 0)).toBeLessThan(taskPriorityRank(done, 1));
 
-  const tree = buildTaskTreeFromCache([{
+  const curTree = buildTaskTreeFromCache([{
     target: { cwd: "/tmp/proj", label: "proj", room: { getSnapshot: () => running, subscribe: () => () => {} } } as any,
     targetIdx: 0, projectLabel: "proj", snaps: [failed, done, running, waiting],
   }], "current", "");
-  expect(tree.items.filter(i => i.kind === "task").map(i => i.snap?.flowId)).toEqual(["f-wait", "f-run", "f-fail", "f-done"]);
+  expect(curTree.items.filter(i => i.kind === "task").map(i => i.snap?.flowId)).toEqual(["f-wait", "f-run"]);
+  expect(curTree.historyItems.map(i => i.snap?.flowId)).toEqual(["f-done", "f-fail"]);
 });
 
 test("completed repair flows drop round-1 rejected critiques and superseded drafts from pending verification", () => {
@@ -197,7 +198,7 @@ test("implicit cross-flow lineage skips unpathed ad-hoc checks and cross-file in
   expect(reviewed.pending.some(p => p.includes("pdf-content-13"))).toBe(true);
 });
 
-test("context hook lazily hydrates a tracked cross-project workspace to expand waiting receipts", () => {
+test("context hook expands current project waiting receipts and never hydrates foreign projects", () => {
   const prevHome = process.env.OMP_ENHANCE_HOME;
   const fakeHome = makeDir("p75-ctx-home-");
   const originCwd = makeDir("p75-ctx-origin-");
@@ -207,22 +208,26 @@ test("context hook lazily hydrates a tracked cross-project workspace to expand w
 
   mkdirSync(path.join(fakeHome, ".omp", "enhance"), { recursive: true });
   writeFileSync(path.join(fakeHome, ".omp", "enhance", "hub-projects.json"), JSON.stringify({ [originCwd]: [targetCwd] }));
-  const store = new EnhanceStore(path.join(targetCwd, ".omp-enhance/state.sqlite"));
-  const m = store.upsertMandate({ goal: "Cross-project ask", flowId: "f-cross" });
-  store.saveFlowCheckpoint({
-    flowId: "f-cross", mandateId: m.id, goal: m.goal, cwd: targetCwd, roleChain: ["worker"], status: "waiting_input",
-    currentIndex: 0, repairRound: 0, lastHandoffId: null, maxRepairRounds: 1,
-    originSessionId: "sess-cold",
-    snapshotJson: JSON.stringify({ flowId: "f-cross", mandateId: m.id, goal: m.goal, roleChain: ["worker"], status: "waiting_input", stages: [], entries: [] }),
-    updatedAt: new Date().toISOString(),
-  }, {
-    settlementOutbox: {
-      settlementKey: "f-cross:waiting_input:1",
-      reportText: "LIVE QUESTION: Ship option A or B?",
-      recipientSessionIds: ["sess-cold"],
-    },
-  });
-  store.close();
+  const seedWaiting = (dir: string, flowId: string, reportText: string) => {
+    const store = new EnhanceStore(path.join(dir, ".omp-enhance/state.sqlite"));
+    const m = store.upsertMandate({ goal: "Ask", flowId });
+    store.saveFlowCheckpoint({
+      flowId, mandateId: m.id, goal: m.goal, cwd: dir, roleChain: ["worker"], status: "waiting_input",
+      currentIndex: 0, repairRound: 0, lastHandoffId: null, maxRepairRounds: 1,
+      originSessionId: "sess-cold",
+      snapshotJson: JSON.stringify({ flowId, mandateId: m.id, goal: m.goal, roleChain: ["worker"], status: "waiting_input", stages: [], entries: [] }),
+      updatedAt: new Date().toISOString(),
+    }, {
+      settlementOutbox: {
+        settlementKey: `${flowId}:waiting_input:1`,
+        reportText,
+        recipientSessionIds: ["sess-cold"],
+      },
+    });
+    store.close();
+  };
+  seedWaiting(originCwd, "f-local", "LOCAL QUESTION: Ship option A or B?");
+  seedWaiting(targetCwd, "f-cross", "FOREIGN QUESTION: Must not bleed!");
 
   const hooks = new Map<string, Array<(...a: any[]) => any>>();
   const pi = {
@@ -236,13 +241,17 @@ test("context hook lazily hydrates a tracked cross-project workspace to expand w
   const ctx = { cwd: originCwd, sessionManager: { getSessionId: () => "sess-cold" } };
   cleanup.push(() => { for (const fn of hooks.get("session_shutdown") ?? []) fn({}, ctx); });
 
-  const eventId = settlementEventId({ cwd: targetCwd }, "sess-cold", "f-cross", "f-cross:waiting_input:1");
-  const placeholder = waitingReceiptText(eventId);
+  const localId = settlementEventId({ cwd: originCwd }, "sess-cold", "f-local", "f-local:waiting_input:1");
+  const foreignId = settlementEventId({ cwd: targetCwd }, "sess-cold", "f-cross", "f-cross:waiting_input:1");
   const contextHook = hooks.get("context")![0]!;
-  const projected = contextHook({
-    messages: [{ role: "custom", customType: "omp-enhance-flow-event", content: placeholder, details: { eventIds: [eventId] } }],
+  const projectedLocal = contextHook({
+    messages: [{ role: "custom", customType: "omp-enhance-flow-event", content: waitingReceiptText(localId), details: { eventIds: [localId] } }],
   }, ctx);
-  expect(projected?.messages?.[0]?.content).toBe("LIVE QUESTION: Ship option A or B?");
+  expect(projectedLocal?.messages?.[0]?.content).toBe("LOCAL QUESTION: Ship option A or B?");
+  const projectedForeign = contextHook({
+    messages: [{ role: "custom", customType: "omp-enhance-flow-event", content: waitingReceiptText(foreignId), details: { eventIds: [foreignId] } }],
+  }, ctx);
+  expect(projectedForeign?.messages?.[0]?.content ?? waitingReceiptText(foreignId)).not.toContain("FOREIGN QUESTION");
 });
 
 test("single outcome projection unifies UI and OMP status/pending/priority and blocks non-independent self-clear of independent_verify", () => {

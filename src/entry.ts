@@ -195,7 +195,6 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
         ...(canRoleDispatch(effectiveRole)
           ? {
               enabledPacks: ws.settings.enabledPacks,
-              trustedPeerRoles: hub.collectTrustedPeerRoles(ws, ctx),
               activeWorkloads: hub.collectActiveWorkloads(),
             }
           : {}),

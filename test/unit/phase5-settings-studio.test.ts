@@ -73,7 +73,6 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
       enabledPacks: [],
       flowMaxCostUsd: 0,
       flowMaxWallClockSec: 0,
-      maxConcurrentFlows: 4,
       soloBlindCritiqueMode: "auto",
       inheritSafeExtensions: false,
     });
@@ -106,7 +105,6 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
       enabledPacks: [],
       flowMaxCostUsd: 0,
       flowMaxWallClockSec: 0,
-      maxConcurrentFlows: 4,
       soloBlindCritiqueMode: "auto",
       inheritSafeExtensions: false,
     });
@@ -136,7 +134,6 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
       enabledPacks: [],
       flowMaxCostUsd: 0,
       flowMaxWallClockSec: 0,
-      maxConcurrentFlows: 4,
       soloBlindCritiqueMode: "auto",
       inheritSafeExtensions: false,
     });

@@ -157,7 +157,6 @@ export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
   return kit.obj(
     {
       goal: kit.str(),
-      cwd: kit.str(),
       roles: kit.arr(kit.str()),
       preset: kit.en(["linear", "fan_out_join", "contract_parallel_verify", "experiment_loop", "interrogate", "custom"]),
       nodes: kit.arr(nodeSchema),
@@ -199,7 +198,7 @@ export function buildFlowStartParameters(kit: SchemaKitLike): unknown {
 
 export function buildFlowStatusParameters(kit: SchemaKitLike): unknown {
   return kit.obj({
-    flowId: kit.str(), cwd: kit.str(), list: kit.bool(), transcriptStageId: kit.str(),
+    flowId: kit.str(), list: kit.bool(), transcriptStageId: kit.str(),
     transcriptQuery: kit.str(), transcriptOffset: kit.num(), transcriptLimit: kit.num(),
   }, []);
 }
@@ -209,7 +208,6 @@ export function buildFlowSteerParameters(kit: SchemaKitLike): unknown {
   return kit.obj(
     {
       flowId: kit.str(),
-      cwd: kit.str(),
       message: kit.str(),
       steerMode: kit.en(["supplement", "revise"]),
       steerSource: kit.en(["user", "coordinator"]),
@@ -248,7 +246,6 @@ export function buildFlowControlParameters(kit: SchemaKitLike): unknown {
     {
       action: kit.en(["pause", "resume", "cancel", "patch"]),
       flowId: kit.str(),
-      cwd: kit.str(),
       nodeId: kit.str(),
       message: kit.str(),
       questionKey: kit.str(),

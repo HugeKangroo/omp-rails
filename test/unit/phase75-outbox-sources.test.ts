@@ -31,11 +31,16 @@ test("a sibling receipt confirms only its own workspace; an unscoped legacy rece
     expect(seed(peer, "BETA")).toBe(key);
 
     // Reopen after ALPHA reached the host while its confirmation was still pending.
+    // Single-project session isolation: root session replays ONLY root (ALPHA) and never injects foreign BETA.
     const db = new Database(f.ws.store.dbPath);
     try { db.run("UPDATE flow_settlement_outbox SET status='pending', claimed_by=NULL, delivered_at=NULL"); }
     finally { db.close(); }
     sibling.push({ type: "custom_message", customType: "omp-enhance-flow-event", details: { eventIds: [flowId + "::" + key] } });
     f.hub.replayUndeliveredSettlements(f.ctx);
+    expect(sent.map(m => m.content)).toEqual(["ALPHA"]);
+    expect(peer.store.listUndeliveredSettlements(sid)).toHaveLength(1);
+    // Foreign project's own OMP window replays BETA cleanly into its own session.
+    f.hub.replayUndeliveredSettlements({ ...f.ctx, cwd: second }, peer);
     expect(sent.map(m => m.content)).toEqual(["ALPHA", "BETA"]);
     const [a, b] = sent.map(m => parseSettlementEventId(m.details.eventIds[0]));
     expect(a).toEqual({ cwd: realpathSync(root), recipientSessionId: sid, flowId, settlementKey: key });

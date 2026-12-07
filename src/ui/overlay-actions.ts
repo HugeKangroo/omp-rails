@@ -33,12 +33,13 @@ function browse(focus: "list" | "detail"): OverlayActionSpec[] {
     { focus, id: "escape", label: list ? "清除筛选或关闭" : "返回列表", host: [cancel], fallback: ["b", "Ctrl+B"] },
     { focus, id: "quit", label: "直接关闭", keys: quit, fallback: ["Ctrl+Q", "Ctrl+W"] },
     { focus, id: "help", label: "帮助", keys: ["?"], fallback: ["Ctrl+K", "Ctrl+G"] },
-    { focus, id: "next_project", label: list ? "切换项目范围" : "下一标签", host: [tab], keys: ["]", "→"] },
-    { focus, id: "prev_project", label: list ? "反向切换范围" : "上一标签", keys: ["Shift+Tab", "[", "←"] },
-    // Top-level matches OMP Agent Hub: 1=Tasks, 2=Activity; d jumps straight to trail.
-    { focus, id: "tab_1", label: list ? "任务视角" : "摘要", compact: list ? "任务" : "摘要", keys: ["1", "g", "G"] },
-    { focus, id: "tab_2", label: list ? "动态时间线" : "动态时间线", compact: "动态", keys: ["2", "t", "T"] },
-    { focus, id: "tab_3", label: list ? "打开技术轨迹" : "技术轨迹", compact: "轨迹", keys: list ? ["d", "D"] : ["3", "d", "D"], aliases: list ? ["3"] : [] },
+    { focus, id: "next_project", label: "下一标签", host: [tab], keys: ["]", "→"] },
+    { focus, id: "prev_project", label: "上一标签", keys: ["Shift+Tab", "[", "←"] },
+    // Top-level: 1=Current active task, 2=Live activity feed, 3=Project history; d jumps straight to trail.
+    { focus, id: "tab_1", label: list ? "当前任务" : "摘要", compact: list ? "当前" : "摘要", keys: ["1", "g", "G"] },
+    { focus, id: "tab_2", label: "动态时间线", compact: "动态", keys: ["2", "t", "T"] },
+    { focus, id: "tab_3", label: list ? "历史任务" : "技术轨迹", compact: list ? "历史" : "轨迹", keys: list ? ["3"] : ["3", "d", "D"] },
+    ...(list ? [{ focus, id: "open_trail", label: "打开技术轨迹", compact: "轨迹", keys: ["d", "D"] }] : []),
     { focus, id: "pause_flow", label: "暂停运行中任务（保留检查点）", compact: "暂停", keys: ["p", "P"], sideEffect: "mutate" },
     { focus, id: "resume_flow", label: "从检查点续跑任务", compact: "续跑", host: [["app.retry", "F5"]], keys: ["r", "R"], sideEffect: "mutate" },
     // In the list this only explains how to open the detail page.

@@ -108,13 +108,6 @@
         "max": 86400,
         "description": "Default per-Flow wall-clock duration ceiling in seconds (0 disables limit; pauses in waiting_input when reached)"
       },
-      "maxConcurrentFlows": {
-        "type": "number",
-        "default": 4,
-        "min": 1,
-        "max": 16,
-        "description": "Maximum simultaneously running background Flows across all managed workspaces"
-      },
       "soloBlindCritiqueMode": {
         "type": "enum",
         "values": [

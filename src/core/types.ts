@@ -34,7 +34,7 @@ export interface EnhanceSettings {
   defaultRole: string | null; showStatusBar: boolean; supervisorEnabled: boolean; supervisorModel: string;
   supervisorThinking: RoleThinkingLevel; supervisorInitialDelaySec: number; flowMaxRepairRounds: number; flowRoutingMode: FlowRoutingMode;
   brainModel?: string; workerModel?: string; escalateToBrainAfterFailures?: number; enabledPacks?: string[];
-  flowMaxCostUsd?: number; flowMaxWallClockSec?: number; maxConcurrentFlows?: number;
+  flowMaxCostUsd?: number; flowMaxWallClockSec?: number;
   soloBlindCritiqueMode?: SoloBlindCritiqueMode; inheritSafeExtensions?: boolean;
 }
 
