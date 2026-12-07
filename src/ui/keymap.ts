@@ -56,6 +56,9 @@ export interface DecodedKittyKey {
 const KITTY_CSI_U_RE = /^\x1b\[(\d+)(?::(\d*))?(?::(\d*))?(?:;(\d*)(?::(\d*))?)?(?:;([\d:]*))?u$/;
 const CSI_ARROW_RE = /^\x1b\[(?:1;(\d+)(?::(\d+))?)?([ABCD])$/;
 const CSI_TILDE_RE = /^\x1b\[(\d+)(?:;(\d+)(?::(\d+))?)?~$/;
+const TILDE_FUNCTION_KEYS: Readonly<Record<number, string>> = {
+  11: "f1", 12: "f2", 13: "f3", 14: "f4", 15: "f5", 17: "f6", 18: "f7", 19: "f8", 20: "f9", 21: "f10", 23: "f11", 24: "f12",
+};
 const BRACKETED_PASTE_RE = /^\x1b\[200~([\s\S]*?)\x1b\[201~$/;
 
 export function decodeKittyCsiU(data: string): DecodedKittyKey | null {
@@ -185,6 +188,11 @@ export function decodeTerminalInput(data: string): DecodedTerminalInput | null {
   if (data === "\x1bOB") return makeKeyEvent(data, "down", 0);
   if (data === "\x1bOC") return makeKeyEvent(data, "right", 0);
   if (data === "\x1bOD") return makeKeyEvent(data, "left", 0);
+  if (data === "\x1bOP" || data === "\x1b[[A") return makeKeyEvent(data, "f1", 0);
+  if (data === "\x1bOQ" || data === "\x1b[[B") return makeKeyEvent(data, "f2", 0);
+  if (data === "\x1bOR" || data === "\x1b[[C") return makeKeyEvent(data, "f3", 0);
+  if (data === "\x1bOS" || data === "\x1b[[D") return makeKeyEvent(data, "f4", 0);
+  if (data === "\x1b[[E") return makeKeyEvent(data, "f5", 0);
 
   const arrow = CSI_ARROW_RE.exec(data);
   if (arrow) {
@@ -204,6 +212,8 @@ export function decodeTerminalInput(data: string): DecodedTerminalInput | null {
     if (code === 3) return makeKeyEvent(data, "delete", mod, evType);
     if (code === 5) return makeKeyEvent(data, "pageUp", mod, evType);
     if (code === 6) return makeKeyEvent(data, "pageDown", mod, evType);
+    const fnKey = TILDE_FUNCTION_KEYS[code];
+    if (fnKey) return makeKeyEvent(data, fnKey, mod, evType);
     return null;
   }
 

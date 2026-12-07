@@ -1,4 +1,3 @@
-import { canDiscard } from "../core/flow-recovery.ts";
 import { FlowActionDrawer, type FlowDrawerModel } from "./flow-action-drawer.ts";
 import { resolveActions } from "./overlay-actions.ts";
 import { cancelHint, flowFooter } from "./overlay-hints.ts";
@@ -22,10 +21,12 @@ import {
   buildTaskPreviewLines, compactTaskStatus, extractSpecialistEntries,
   renderTaskRosterWindow, type FlowDetailTab, type FlowTaskEntry,
 } from "./flow-graph-view.ts";
+import {
+  canPauseInOverlay, canResumeInOverlay, executeOverlayCancel, isOverlayCancellable, resolveOverlayBodyRows,
+  triggerOverlayControl, type PendingFlowCancel,
+} from "./flow-room-controls.ts";
 import { deleteLastGrapheme } from "./keymap.ts";
 import { padLeftCell, padRightCell, truncateDisplay, wrapPlainText } from "./kit.ts";
-
-const cancellable = (snap: FlowRoomSnapshot) => snap.status === "running" || canDiscard(snap.status, snap.blockedOrigin);
 
 export {
   createFlowRoomUiAdapter, FlowRoomManager, flowStatusIcon, padLeftCell, padRightCell, parseFlowOverlayInput,
@@ -58,9 +59,8 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       nodeId: string | null; stageId: string | null; entry: FlowTaskEntry;
     } | null = null;
     let sendingCancel = false;
-    let pendingCancel: {
-      cwd: string; flowId: string; goal: string; status: string; updatedAt: string | null; remoteOwnerPid: number | null; version?: number; activeRun?: AbortSignal;
-    } | null = null;
+    const pendingControls = new Set<string>();
+    let pendingCancel: PendingFlowCancel | null = null;
 
     let cachedTargets: readonly FlowMonitorTarget[] = [];
     let cachedBuckets: CachedTargetSnapshots[] = [];
@@ -226,11 +226,24 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         return selected;
       },
     });
+    const targetFor = (entry?: FlowTaskEntry) => entry ? cachedTargets.find(t => t.cwd === entry.cwd) : undefined;
+    const focusedEntryForControl = (sel = resolveSelection()) => {
+      if (mode === "list" && topTab === "activity") {
+        const feed = resolveGlobalActivity(sel.items, cachedTreeKey);
+        const row = feed[syncActivityCursor(feed, false)];
+        if (row) return sel.items.find(it => it.key === row.taskKey) ?? sel.selected;
+      }
+      return sel.selected;
+    };
     const browseActions = () => {
-      if (mode === "list") return resolveActions(mode, kb);
-      const snap = resolveSelection().selected?.snap, disabled: string[] = [];
-      if (!drawer || !snap?.flowId) disabled.push("drawer");
-      if (sendingCancel || !snap?.flowId || snap.remoteOwnerPid || !cancellable(snap)) disabled.push("cancel_flow");
+      const selected = focusedEntryForControl(), snap = selected?.snap, tgt = targetFor(selected), disabled: string[] = [];
+      const busy = Boolean(snap?.flowId && pendingControls.has(snap.flowId));
+      if (busy || !canPauseInOverlay(tgt, snap)) disabled.push("pause_flow");
+      if (busy || !canResumeInOverlay(tgt, snap)) disabled.push("resume_flow");
+      if (mode === "detail") {
+        if (!drawer || !snap?.flowId) disabled.push("drawer");
+        if (sendingCancel || !snap?.flowId || snap.remoteOwnerPid || !isOverlayCancellable(snap)) disabled.push("cancel_flow");
+      }
       return resolveActions(mode, kb, disabled);
     };
     const actionsNow = () => {
@@ -251,7 +264,17 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
           if (text) { searchQuery += text; rr(); }
           return;
         }
-        if (!key) return;
+        if (!key) {
+          if (!showHelp && !pendingCancel) {
+            const rawAct = resolveActions(mode, kb).match(data);
+            const curSnap = focusedEntryForControl()?.snap;
+            if (rawAct === "resume_flow" && curSnap?.status === "waiting_input") {
+              statusNote = "该任务正等你拍板，请按 Esc 回主会话回复";
+              rr();
+            }
+          }
+          return;
+        }
         if (key === "quit") return quit();
 
         if (showHelp) {
@@ -270,35 +293,12 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
           if (key === "confirm_yes") {
             const bound = pendingCancel; pendingCancel = null;
             ensureCache(true);
-            const tgt = cachedTargets.find((t) => t.cwd === bound.cwd);
-            const liveSnap = tgt ? ([...(tgt.listSnapshots?.() ?? []), targetSnap(tgt)].find((s) => s.flowId === bound.flowId) ?? null) : null;
-            if (!tgt || !liveSnap) { statusNote = "⚠ 目标任务已不存在，已取消中止操作"; return rr(); }
-            if (liveSnap.remoteOwnerPid || bound.remoteOwnerPid) {
-              statusNote = `⚠ 由另一窗口 (pid=${liveSnap.remoteOwnerPid ?? bound.remoteOwnerPid}) 持有，无法从本窗口直接取消`; return rr();
-            }
-            const changedCheckpoint = !bound.activeRun && (bound.version === undefined || liveSnap.checkpointVersion !== bound.version
-              || (liveSnap.updatedAt ?? null) !== bound.updatedAt);
-            if (changedCheckpoint || liveSnap.status !== bound.status || !cancellable(liveSnap)) {
-              statusNote = `⚠ 任务状态已变化（当前: ${liveSnap.status}），已取消中止操作`; return rr();
-            }
-            const active = tgt.room.hasActiveLeaseOwnership() && tgt.room.getSnapshot().flowId === bound.flowId;
-            if (active !== Boolean(bound.activeRun) || (active && tgt.room.getAbortSignal() !== bound.activeRun)) {
-              statusNote = "⚠ 执行窗口已变化，请重新确认。"; return rr();
-            }
-            if (active && bound.activeRun) {
-              const cancel = tgt.cancelActive;
-              if (!cancel) { statusNote = "当前视图没有中止权限。"; return rr(); }
-              sendingCancel = true;
-              statusNote = "正在发送中止指令…";
-              void cancel(deps.ctx, bound.flowId, bound.activeRun).then(
-                ok => { statusNote = ok ? "⏹ 已发送安全中止指令" : "当前任务未在运行"; },
-                e => { statusNote = `✕ ${e instanceof Error ? e.message : String(e)}`; },
-              ).finally(() => { sendingCancel = false; cacheDirty = true; if (!disposed) rr(); });
-            } else if (tgt.cancelFlowById && bound.version !== undefined) {
-              const res = tgt.cancelFlowById(bound.flowId, { expectedStatus: bound.status, expectedUpdatedAt: bound.updatedAt, expectedStateVersion: bound.version });
-              cacheDirty = true;
-              statusNote = res.cancelled ? (res.reason ?? "⏹ 已取消该任务") : (res.reason ?? "无法取消该任务");
-            } else statusNote = "当前任务无法取消";
+            executeOverlayCancel({
+              bound, targets: cachedTargets, ctx: deps.ctx,
+              setBusy: v => { sendingCancel = v; }, setNote: n => { statusNote = n; },
+              markDirty: () => { cacheDirty = true; },
+              onSettled: () => { cacheDirty = true; if (!disposed) rr(); },
+            });
             rr();
           }
           return;
@@ -306,7 +306,20 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
 
         if (key === "help") { showHelp = true; helpScroll = 0; return rr(); }
 
-        const { items, idx, selected } = resolveSelection();
+        const sel = resolveSelection(), { items, idx, selected } = sel;
+        if (key === "pause_flow" || key === "resume_flow") {
+          const activeTarget = focusedEntryForControl(sel);
+          const fid = activeTarget?.snap?.flowId;
+          if (fid && pendingControls.has(fid)) return;
+          if (triggerOverlayControl({
+            kind: key === "pause_flow" ? "pause" : "resume",
+            target: targetFor(activeTarget), snap: activeTarget?.snap, ctx: deps.ctx,
+            setBusy: v => { if (fid) { if (v) pendingControls.add(fid); else pendingControls.delete(fid); } },
+            setNote: n => { statusNote = n; },
+            onSettled: () => { cacheDirty = true; if (!disposed) rr(); },
+          })) rr();
+          return;
+        }
         const openDetail = (targetItem: FlowTaskEntry, tab: FlowDetailTab, focusActivityId?: string) => {
           mode = "detail";
           detailTab = tab;
@@ -418,7 +431,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         }
         if (key === "cancel_flow" && snap && selected) {
           if (snap.remoteOwnerPid) statusNote = `⚠ 由另一窗口 (pid=${snap.remoteOwnerPid}) 持有，无法从本窗口直接取消`;
-          else if (!snap.flowId || !cancellable(snap)) {
+          else if (!snap.flowId || !isOverlayCancellable(snap)) {
             statusNote = `任务已处于 ${snap.status}，无需中止`;
           } else {
             const room = cachedTargets.find(t => t.cwd === selected.cwd)?.room;
@@ -433,12 +446,12 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         }
       },
       render(width: number): string[] {
-        if (drawer?.active) return drawer.render(width, fg);
+        if (drawer?.active) return drawer.render(width, fg, resolveOverlayBodyRows(tui, 6));
         const frame = createFlowFrameBuilder(width, pen);
         const { inner, boxRow, topRule, hRule, splitTopRule, splitBotRule, botBorder } = frame;
         const wide = width >= 88;
-        const termRows = Number(tui?.terminal?.rows ?? process.stdout?.rows ?? 0);
-        const bodyRows = termRows >= 22 ? Math.max(16, Math.min(26, termRows - 9)) : 16;
+        const chromeRows = 6 + (mode === "list" && (searchMode || searchQuery) ? 1 : 0) + (statusNote ? 1 : 0);
+        const bodyRows = resolveOverlayBodyRows(tui, chromeRows);
 
         const { items, idx, selected, otherCount, waitingCount, runningCount } = resolveSelection();
         if (mode === "detail" && !pendingCancel && (!selected || !selected.snap)) mode = "list";
@@ -575,5 +588,5 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         return finish(out);
       },
     };
-  }, { overlay: true });
+  }, { overlay: true, fullscreen: true, mouse: "off" });
 }

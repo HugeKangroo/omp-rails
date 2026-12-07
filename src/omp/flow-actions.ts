@@ -6,6 +6,7 @@ import { isCheckpointResumable, snapshotFromCheckpoint } from "../flow/state.ts"
 import type { FlowDrawerAction, FlowDrawerModel } from "../ui/flow-action-drawer.ts";
 import type { FlowTaskEntry } from "../ui/flow-graph-view.ts";
 import { readCheckpointMachine } from "./budget-authority.ts";
+import { executePauseFlow } from "./flow-control.ts";
 import { logActions } from "./flow-log-tail.ts";
 import { resumeFlow } from "./flow-resume.ts";
 import { executeStartFlowTool } from "./flow-tool-start.ts";
@@ -78,6 +79,18 @@ export function flowDrawerReader(hub: WorkspaceHub, originWs: ManagedWorkspace, 
       });
       return outcome(value, "resumed");
     };
+    if (snap.status === "running" && !snap.remoteOwnerPid) {
+      actions.push({
+        id: "pause", kind: "write", label: "暂停运行中任务（保留检查点）",
+        detail: `${scope}\n暂停后台专员并将当前进度落盘为可续跑检查点；稍后可按 F5 或 r 随时继续。`,
+        async run() {
+          assertCurrent();
+          const res = await executePauseFlow(hub, originWs, { cwd: ws.cwd, flowId: id, message: "Paused from /flow drawer" }, ctx);
+          if (!res.paused) throw new Error(res.reason ?? "未确认暂停，请核对任务状态。");
+          return `已暂停任务 · ${id}（检查点已保留，按 F5 或 r 可随时续跑）。`;
+        },
+      });
+    }
     if (snap.status === "waiting_input") {
       lines.push("请在主会话对话中直接回复或交由总控处理。");
       const waiting = collectWaitingNodes(snap);

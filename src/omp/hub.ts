@@ -16,7 +16,8 @@ import { reconcileJobs } from "../jobs/runner.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import type { FlowMonitorTarget } from "../ui/flow-room.ts";
 import { collectAllWorkspaceFlowSummaries } from "./flow-delivery.ts";
-import { executeCancelFlow } from "./flow-control.ts";
+import { executeCancelFlow, executePauseFlow } from "./flow-control.ts";
+import { resumeFlow } from "./flow-resume.ts";
 import { FlowInputSyncCoordinator } from "./flow-input-sync.ts";
 import { collectTrustedPeerProjectRoles, collectWorkspaceFlowSnapshots, persistSecondaryProject, readHubProjectsMap, resolveHubProjectsFilePath, type HubFlowSummary } from "./hub-helpers.ts";
 import type { HostUserReply } from "./turn-origin.ts";
@@ -243,6 +244,22 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         audit: fid => {
           if (w.store.isClosed()) throw new Error("项目存储已关闭");
           return auditDecisionTrail(w.cwd, fid, w.store);
+        },
+        pauseActive: async (ctx, id) => {
+          const res = await executePauseFlow(hub, w, { flowId: id, cwd: w.cwd, message: "Paused from /flow" }, ctx);
+          return { paused: res.paused, ...(res.reason ? { reason: res.reason } : {}) };
+        },
+        resumeFlow: async (ctx, id, expectedVersion) => {
+          const cp = !w.store.isClosed() ? w.store.getFlowCheckpoint(id) : null;
+          const version = expectedVersion ?? cp?.stateVersion;
+          const res = await resumeFlow({
+            hub, originWs: w, ctx, activeRole: null,
+            source: { kind: "drawer", version },
+            params: { cwd: w.cwd, flowId: id },
+            toolResult: (value) => value,
+          }) as Record<string, unknown>;
+          if (res?.resumed === true) return { resumed: true, message: `▶ 已续跑 ${id}（后台执行中）` };
+          return { resumed: false, message: String(res?.error ?? res?.reason ?? "未能确认续跑，请查看任务状态") };
         },
         cancelActive: async (ctx, id, activeRun) => {
           const local = w.room.getSnapshot();

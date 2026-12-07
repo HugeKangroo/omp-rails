@@ -203,8 +203,9 @@ export class FlowActionDrawer {
     } catch (e) { this.fail("无法核对当前任务，未提交操作。\n" + errorText(e)); }
   }
 
-  render(width: number, fg: (color: string, text: string) => string) {
+  render(width: number, fg: (color: string, text: string) => string, maxBodyRows = 14) {
     const page = this.page!, inner = Math.max(8, width - 4);
+    const bodyHeight = Math.max(10, maxBodyRows);
     const actions = this.keys(page);
     const target = this.item, goal = target.snap?.goal || target.snap?.flowId || "";
     const title = page.kind === "confirm" ? "确认操作"
@@ -214,7 +215,8 @@ export class FlowActionDrawer {
     if (page.kind === "loading") content = ["正在读取操作…"];
     else if (page.kind === "menu") {
       const choices = page.model.actions, chosen = choices[page.index];
-      const range = computeScrollWindow(choices.length, page.index, 6);
+      const menuSlots = Math.min(10, Math.max(6, Math.floor(bodyHeight / 3)));
+      const range = computeScrollWindow(choices.length, page.index, menuSlots);
       if (page.note) fixed.push(fg("accent", page.note));
       if (!chosen) fixed.push("暂无可用操作");
       for (let i = range.start; i < range.end; i++) {
@@ -232,7 +234,7 @@ export class FlowActionDrawer {
       content = [page.text];
     }
     const lines = wrap(content, inner);
-    const rows = 14 - fixed.length;
+    const rows = Math.max(2, bodyHeight - fixed.length);
     this.maxScroll = Math.max(0, lines.length - rows);
     const start = Math.min(this.scroll, this.maxScroll);
     const body = [...fixed, ...lines.slice(start, start + rows)];
@@ -241,7 +243,7 @@ export class FlowActionDrawer {
     const heading = plain(`${title} · [${target.projectLabel}] ${goal}`).replaceAll("\n", " ");
     return [
       fg("border", "╭─ " + padLeftCell(heading, inner - 2) + " ─╮"),
-      ...Array.from({ length: 14 }, (_, i) => `${fg("border", "│")} ${padLeftCell(body[i] ?? "", inner)} ${fg("border", "│")}`),
+      ...Array.from({ length: bodyHeight }, (_, i) => `${fg("border", "│")} ${padLeftCell(body[i] ?? "", inner)} ${fg("border", "│")}`),
       fg("border", "├" + "─".repeat(inner + 2) + "┤"),
       ...footer.map(line => `${fg("border", "│")} ${fg("muted", padLeftCell(line, inner))} ${fg("border", "│")}`),
       fg("border", "╰" + "─".repeat(inner + 2) + "╯"),

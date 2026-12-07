@@ -12,7 +12,7 @@ import { openFlowRoomOverlay } from "../ui/flow-room.ts";
 import { roleDefinitions } from "../roles/role-files.ts";
 import { studioRoleWrites, studioPackSettings } from "./studio-settings.ts";
 import { openRoleEditor, openRoleStudioHome, roleGroupBadge, type RoleStudioDeps } from "../ui/role-studio.ts";
-import { executeCancelFlow } from "./flow-tool.ts";
+import { executeCancelFlow, executePauseFlow } from "./flow-control.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import { defaultRoleId, type ManagedWorkspace } from "./workspace.ts";
 
@@ -408,17 +408,17 @@ export function registerEnhanceCommands(
   });
 
   pi.registerCommand("flow", {
-    description: "打开跨项目任务窗（默认只读） (/flow)、查看进度 (/flow status)、变更对比 (/flow diff)、确认应用或撤回 (/flow apply、/flow undo)、专员日志 (/flow logs)、审计轨迹 (/flow trail) 或紧急停止 (/flow cancel).",
+    description: "打开跨项目全屏任务台 (/flow)、查看进度 (/flow status)、暂停 (/flow pause)、变更对比 (/flow diff)、确认应用或撤回 (/flow apply、/flow undo)、专员日志 (/flow logs)、审计轨迹 (/flow trail) 或紧急停止 (/flow cancel).",
     getArgumentCompletions: (prefix: string) => {
-      if (/^(?:cancel|trail|diff|apply|undo|logs)\s+/i.test(prefix)) {
-        const head = prefix.match(/^(?:cancel|trail|diff|apply|undo|logs)\s+/i)![0], q = prefix.slice(head.length).trim().toLowerCase();
-        const isCancel = /^cancel\s+/i.test(head);
+      if (/^(?:pause|cancel|trail|diff|apply|undo|logs)\s+/i.test(prefix)) {
+        const head = prefix.match(/^(?:pause|cancel|trail|diff|apply|undo|logs)\s+/i)![0], q = prefix.slice(head.length).trim().toLowerCase();
+        const isCancel = /^cancel\s+/i.test(head), isPause = /^pause\s+/i.test(head);
         return hub.getAllFlowSummaries()
-          .filter((s) => (!isCancel || s.status === "running" || s.resumable) && s.flowId && (!q || s.flowId.toLowerCase().startsWith(q)))
+          .filter((s) => (isPause ? s.status === "running" : (!isCancel || s.status === "running" || s.resumable)) && s.flowId && (!q || s.flowId.toLowerCase().startsWith(q)))
           .map((s) => ({ value: `${head}${s.flowId}`, label: s.flowId!, description: `${s.cwd} [${s.status}]` }));
       }
       const q = prefix.trim().toLowerCase();
-      const base = q ? ["status", "cancel", "diff", "apply", "undo", "logs", "trail"] : ["status", "cancel"];
+      const base = q ? ["status", "pause", "cancel", "diff", "apply", "undo", "logs", "trail"] : ["status", "cancel"];
       return base.filter((v) => !q || v.startsWith(q)).map((v) => ({ value: v, label: v }));
     },
     handler: async (args: string, ctx: any) => {
@@ -461,11 +461,15 @@ export function registerEnhanceCommands(
           const audit = auditDecisionTrail(targetWs.cwd, targetId, targetWs.store);
           return ws.emitMessage(ctx, `Project: ${targetWs.cwd} · Flow: ${targetId}\n${formatDecisionTrail(audit)}`);
         }
+        if (first === "pause") {
+          const res = await executePauseFlow(hub, ws, { flowId: restRaw || undefined, message: "Paused via /flow pause" }, ctx);
+          return ws.emitMessage(ctx, res.paused ? `⏸ 已暂停项目 ${res.cwd} 的协作 Flow (${res.flowId ?? "flow"})（按 F5 或在 /flow 中按 r/F5 可续跑）。` : (res.reason ?? "当前没有正在运行的协作 Flow。"));
+        }
         if (first === "cancel" || first === "stop") {
           const res = await executeCancelFlow(hub, ws, { flowId: restRaw || undefined }, ctx);
           return ws.emitMessage(ctx, res.cancelled ? `已中止项目 ${res.cwd} 的协作 Flow (${res.flowId ?? "flow"})。` : (res.reason ?? "当前没有正在运行的协作 Flow。"));
         }
-        return ws.emitMessage(ctx, "用法: /flow | /flow status | /flow diff [flowId] | /flow apply [flowId] | /flow undo [flowId] | /flow logs [flowId] | /flow trail [flowId] | /flow cancel [flowId]");
+        return ws.emitMessage(ctx, "用法: /flow | /flow status | /flow pause [flowId] | /flow diff [flowId] | /flow apply [flowId] | /flow undo [flowId] | /flow logs [flowId] | /flow trail [flowId] | /flow cancel [flowId]");
       } catch (err) { hub.getWorkspace(ctx).emitMessage(ctx, err instanceof Error ? err.message : String(err)); }
     },
   });

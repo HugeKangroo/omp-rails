@@ -39,6 +39,8 @@ function browse(focus: "list" | "detail"): OverlayActionSpec[] {
     { focus, id: "tab_1", label: list ? "任务视角" : "摘要", compact: list ? "任务" : "摘要", keys: ["1", "g", "G"] },
     { focus, id: "tab_2", label: list ? "动态时间线" : "动态时间线", compact: "动态", keys: ["2", "t", "T"] },
     { focus, id: "tab_3", label: list ? "打开技术轨迹" : "技术轨迹", compact: "轨迹", keys: list ? ["d", "D"] : ["3", "d", "D"], aliases: list ? ["3"] : [] },
+    { focus, id: "pause_flow", label: "暂停运行中任务（保留检查点）", compact: "暂停", keys: ["p", "P"], sideEffect: "mutate" },
+    { focus, id: "resume_flow", label: "从检查点续跑任务", compact: "续跑", host: [["app.retry", "F5"]], keys: ["r", "R"], sideEffect: "mutate" },
     // In the list this only explains how to open the detail page.
     { focus, id: "cancel_flow", label: list ? "" : "请求安全中止，需二次确认", compact: "安全中止", keys: ["Ctrl+X"], fallback: ["Ctrl+K"] },
   ];

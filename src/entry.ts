@@ -14,6 +14,7 @@ import { isRecursiveExtensionReentry } from "./omp/agent-inheritance.ts";
 import { registerEnhanceCommands } from "./omp/commands.ts";
 import { isAdvisorAgentCtx } from "./omp/flow-input-sync.ts";
 import { adaptOmpHost, modelSettingsReader, toolExecutionEvents, toolExpansionHint, trackHostToolEvent } from "./omp/host-adapter.ts";
+import { attachHostRetryShortcut, handleHostPauseInput } from "./omp/host-shortcuts.ts";
 import { createWorkspaceHub } from "./omp/hub.ts";
 import { projectWaitingContext } from "./omp/settlement-context.ts";
 import { projectForegroundPrompt, readForegroundTaskAnchor, tryTaskAnchorProjection } from "./omp/task-anchor.ts";
@@ -36,6 +37,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
   const hub = createWorkspaceHub(pi, options);
   const fgWorkflow = new ForegroundWorkflowController();
   const compactedSessions = new Set<string>();
+  let disposeRetryShortcut: (() => void) | undefined;
   pi.on("context", (event: any, ctx: any) => projectWaitingContext(event.messages, () => {
     try { return hub.hydrateTrackedWorkspaces(hub.getWorkspace(ctx), ctx); } catch { return hub.listWorkspaces(); }
   }, () => sessionKey(ctx)));
@@ -54,7 +56,13 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
     try {
       const ws = hub.getWorkspace(ctx);
       await ws.syncSessionLifecycle(ctx);
-      if (!isHostSubagentSession(ctx)) hub.replayUndeliveredSettlements(ctx, ws);
+      if (!isHostSubagentSession(ctx)) {
+        if (typeof ctx?.ui?.composer?.addKeyHandler === "function") {
+          disposeRetryShortcut?.();
+          disposeRetryShortcut = attachHostRetryShortcut(hub, ctx);
+        }
+        hub.replayUndeliveredSettlements(ctx, ws);
+      }
     } catch (err) {
       recordDiagnostic("entry:lifecycle", "Session lifecycle sync failed", { cwd: ctx?.cwd, error: err });
     }
@@ -79,6 +87,8 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
   }
 
   pi.on("session_shutdown", async (_event: unknown, ctx: any) => {
+    disposeRetryShortcut?.();
+    disposeRetryShortcut = undefined;
     compactedSessions.clear();
     fgWorkflow.resetAll();
     await hub.shutdownAll(ctx);
@@ -87,6 +97,8 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
   pi.on("input", (event: any, ctx: any) => {
     try {
       if (isHostSubagentSession(ctx)) return;
+      const pauseHandled = handleHostPauseInput(event, ctx, hub);
+      if (pauseHandled) return pauseHandled;
       hub.inputSync.onHostUserInput(event, ctx, (c) => {
         const originWs = hub.getWorkspace(c);
         return { originWs, allWorkspaces: hub.hydrateTrackedWorkspaces(originWs, c) };

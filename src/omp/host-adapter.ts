@@ -39,6 +39,24 @@ export function trackHostToolEvent(
   return { type, call };
 }
 
+export interface OmpCustomUiOptions {
+  overlay?: boolean;
+  fullscreen?: boolean;
+  mouse?: "off" | "click" | "all";
+  signal?: AbortSignal;
+}
+
+export interface OmpComposerKeyEvent {
+  id?: string;
+  key?: string;
+  raw?: string;
+  kind?: "press" | "repeat" | "release";
+  ctrl?: boolean;
+  shift?: boolean;
+  alt?: boolean;
+  super?: boolean;
+}
+
 export interface OmpUiLike {
   notify?: (message: string, level?: "info" | "warning" | "error" | "success") => void;
   confirm?: (title: string, detail?: string) => Promise<boolean>;
@@ -46,7 +64,13 @@ export interface OmpUiLike {
   input?: (title: string, placeholder?: string) => Promise<string | undefined>;
   setStatus?: (key: string, value: string | undefined) => void;
   setWidget?: (key: string, widget: unknown) => void;
-  custom?: <T = unknown>(factory: (tui: any, theme: any, kb: any, done: (val: T) => void) => any) => Promise<T>;
+  custom?: <T = unknown>(
+    factory: (tui: any, theme: any, kb: any, done: (val: T) => void) => any,
+    options?: OmpCustomUiOptions,
+  ) => Promise<T>;
+  composer?: {
+    addKeyHandler?: (handler: (key: OmpComposerKeyEvent) => boolean) => () => void;
+  };
 }
 
 export interface OmpSessionManagerLike {
@@ -65,6 +89,8 @@ export interface OmpHostContext {
   settings?: ModelRoleSettings;
   model?: unknown;
   ui?: OmpUiLike;
+  isIdle?: () => boolean;
+  keybindings?: { matches?: (key: unknown, action: string) => boolean; keysFor?: (action: string) => string[] };
   sessionManager?: OmpSessionManagerLike;
   modelRegistry?: { getAvailable?: () => unknown[]; find?: (provider: string, id: string) => unknown };
   getLastAssistantMessage?: () => { usage?: unknown } | undefined;
