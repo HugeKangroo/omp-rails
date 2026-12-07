@@ -4,6 +4,7 @@ import { findProtectedViolations, restoreProtectedFiles, snapshotConfigIntegrity
 import { isRoleReadOnly, roleAllowsBash } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import { assertResolutionReads } from "./merge-handoff.ts";
+import type { AuthorizationPause } from "../core/graph-types.ts";
 import type { EpistemicItem, FlowRunResult, FlowUserSteer, HandoffEnvelope, Mandate, ObservedToolCall, RoleSpec, SupervisorDecision, SupervisorPulse, UsageSummary } from "../core/types.ts";
 import { renderConditioningBlock } from "../roles/conditioning.ts";
 import { evaluateMandateCompletionGuard } from "./board.ts";
@@ -92,6 +93,7 @@ export interface RoleTurnOutcome {
   boundaryViolations?: string[]; hostError?: string | null; retryableHostError?: boolean;
   stalled?: { idleSec: number; currentModel?: string } | null; sessionWarm?: boolean; modelLabel?: string; noProgressTurn?: boolean;
   localChecklist?: { acceptance: string[]; constraints: string[] } | null; transcriptPath?: string | null;
+  authorizationRequest?: AuthorizationPause | null;
   policyBlocked?: { category: "permission" | "capability"; toolName: string; reason: string; denials: number } | null;
 }
 export interface RoleSessionRunner { runRoleTurn(ctx: RoleStepContext): Promise<RoleTurnOutcome>; }
@@ -114,6 +116,7 @@ export interface ExecuteRoleStepInput {
 export type ExecuteRoleStepResult =
   | { ok: true; envelope: HandoffEnvelope; sessionWarm?: boolean; modelLabel?: string; localChecklist?: { acceptance: string[]; constraints: string[] } | null }
   | (StageUsage & { ok: false; reason: string } & (
+      | { status: "needs_authorization"; authorizationRequest: AuthorizationPause; sessionWarm?: boolean }
       | { status: "blocked"; blockedCategory?: "permission" | "capability" }
       | { status: "violation"; violations: string[] }
       | { status: "host_error"; hostError: string; retryable?: boolean; modelLabel?: string; noProgress?: boolean }
@@ -270,8 +273,8 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
   const evalBound = evaluateRoleBoundaryViolations({ cwd: input.cwd, role: input.role, before, after, beforeIntegrity, observedCalls: outcome.observedCalls, concurrentPeerWritableGlobs: input.concurrentPeerWritableGlobs });
   const allViolations = [...new Set([...(outcome.boundaryViolations ?? []), ...evalBound.violations])].sort();
   if (allViolations.length > 0) {
-    const protHits = findProtectedViolations(input.cwd, before, protGlobs, after), selfWritten = new Map<string, string | null>();
-    for (const c of outcome.observedCalls ?? []) for (const [p, dig] of Object.entries(c.writtenDigests ?? {})) selfWritten.set(p, dig);
+    const protHits = findProtectedViolations(input.cwd, before, protGlobs, after).filter((p) => allViolations.includes(p)), selfWritten = new Map<string, string | null>();
+    for (const c of outcome.observedCalls ?? []) for (const [p, dig] of Object.entries(c.writtenDigests ?? {})) if (allViolations.includes(p)) selfWritten.set(p, dig);
     if (protHits.length > 0 && (protSnap.size > 0 || selfWritten.size > 0)) restoreProtectedFiles(input.cwd, before, after, protGlobs, protSnap, selfWritten);
     const label = protHits.length > 0 ? "modified protected paths" : "violated workspace boundaries";
     const subNote = evalBound.nestedSubprojects.length > 0 ? `; nested subproject(s): ${evalBound.nestedSubprojects.join(", ")}` : "";
@@ -283,6 +286,12 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     return { ok: false, status: "violation", violations: allViolations, reason, ...charge };
   }
   if (!outcome.envelope) {
+    if (outcome.authorizationRequest) {
+      const req = outcome.authorizationRequest;
+      const reason = req.reason;
+      input.observer?.onStageEnd?.(stageId, { status: "needs_input", outcome, reason });
+      return { ok: false, status: "needs_authorization", authorizationRequest: req, ...(outcome.sessionWarm ? { sessionWarm: true } : {}), reason, ...charge };
+    }
     if (outcome.policyBlocked) {
       const pb = outcome.policyBlocked;
       const reason = `[stage:${input.role.id}] Blocked (${pb.category}) after ${pb.denials} consecutive policy denials on "${pb.toolName}": ${pb.reason}`;

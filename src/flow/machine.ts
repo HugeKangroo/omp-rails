@@ -3,16 +3,10 @@ import { requireRecovery } from "./recovery.ts";
 import { bindMergeResolver } from "./graph.ts";
 import { gateReceipt } from "./gate-receipt.ts";
 import { awaitResolution, resolutionFailure, spawnResolver } from "./merge-resolution.ts";
+import { applyAuthorizationDecision, applyAuthorizationPause, authorizationDecision, proxyHumanOnlyReason } from "./auth-pause.ts";
 import { beginApprovedSegment, budgetDecision, getBudgetPause, migrateBudgetPause } from "./budget-pause.ts";
 import { recordEventUsage } from "./usage-ledger.ts";
-import type {
-  FlowCommand,
-  FlowEvent,
-  FlowGraphSpec,
-  FlowMachineState,
-  FlowNodeRuntime,
-  GraphValidationResult,
-} from "../core/graph-types.ts";
+import type { FlowCommand, FlowEvent, FlowGraphSpec, FlowMachineState, FlowNodeRuntime, GraphValidationResult } from "../core/graph-types.ts";
 import { evaluateHumanReply } from "./human-policy.ts";
 import {
   areNodeDependenciesSatisfied, areWaitingNodesSingleGroup, buildFlowGraphSnapshot, cloneState, computeHumanOptionsSig, dispatchSingleNode,
@@ -23,7 +17,7 @@ import {
 import { syncWorkPackagesOnState } from "./work-packages.ts";
 import type { RoleSpec } from "../core/types.ts";
 
-export { areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, type MachineTransitionOptions };
+export { areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, proxyHumanOnlyReason, type MachineTransitionOptions };
 
 const SETTLED_FLOW_STATUSES = new Set([
   "completed", "blocked", "stagnated", "rejected_max_rounds",
@@ -43,20 +37,6 @@ function isStaleNodeEvent(state: FlowMachineState, nodeId: string, eventStageId?
   if (rt.status !== "running") return true;
   if (eventStageId && rt.activeStageId && rt.activeStageId !== eventStageId) return true;
   return false;
-}
-
-export function proxyHumanOnlyReason(machine: FlowMachineState | null | undefined, targetIds?: readonly string[]): string | null {
-  if (!machine || machine.status !== "waiting_input") return "没有可核对的待答专员节点";
-  if (getBudgetPause(machine)) return "预算暂停需用户授权";
-  if (machine.pendingInputHeld) return "需先处理用户已提交的待判输入";
-  const waiting = machine.nodeOrder.filter(id => machine.nodes[id]?.status === "waiting_input");
-  if (machine.spec.nodes.some(n => n.kind === "human" && waiting.includes(n.id))) return "显式人工审批或决策需用户回复";
-  if (waiting.some(id => machine.nodes[id]?.pendingConflict || machine.nodes[id]?.resolution)) return "合并冲突需用户裁定";
-  const targets = targetIds ?? waiting;
-  if (!targets.length || targets.some(id => !waiting.includes(id) || machine.spec.nodes.find(n => n.id === id)?.kind !== "role")) {
-    return "只可代答正在等待的普通专员";
-  }
-  return targets.some(id => (machine.nodes[id]?.proxyAnswerCount ?? 0) >= 1) ? "该专员在总控代答后再次提问，需用户回复" : null;
 }
 
 export function createInitialFlowState(input: {
@@ -169,6 +149,12 @@ export function transitionFlow(
         // A critique approval must first verify the retained draft in prepareHeldFlowResume.
         if (decision === "unclear" || (pause.kind === "critique" && decision === "approve")) return unchanged();
       }
+      const authPause = next.pendingAuthorization;
+      const authDecision = authPause && !event.revision ? authorizationDecision(next, trimmedReply, event.targetNodeId) : undefined;
+      if (authPause && !event.revision) {
+        if (authDecision === "cancel") return transitionFlow(next, { type: "FLOW_CANCEL", reason: "Cancelled by user at authorization pause." }, nowIso, opts);
+        if (!authDecision || authDecision === "unclear") return unchanged();
+      }
       if (next.status === "waiting_input" && !trimmedReply) {
         next.reason = formatWaitingNodesReason(next, waitingNodes);
         return finish();
@@ -235,10 +221,14 @@ export function transitionFlow(
       // Older suspended checkpoints could retain waiters for aborted work.
       delete next.preparingWorktreeGroups;
       if (pause) beginApprovedSegment(next, nowIso);
+      const authReplyText = authPause && authDecision && (authDecision === "approve" || authDecision === "decline_suggest")
+        ? applyAuthorizationDecision(next, authDecision, nowIso, commands)
+        : undefined;
       if (event.revision) {
         handleMandateRevised(next, event.revision, commands, nowIso);
         return finish();
       }
+      const effectiveNodeReply = authReplyText ?? trimmedReply;
       for (const id of targets) {
         const rt = next.nodes[id]!, spec = getNodeSpec(next, id)!;
         if (spec.kind === "human" && rt.status === "waiting_input") {
@@ -260,23 +250,25 @@ export function transitionFlow(
           rt.endedAt = null;
           rt.questionsForUser = [];
           rt.escalationTarget = undefined;
-          if (trimmedReply) {
+          if (effectiveNodeReply) {
             if (rt.critiquePendingQuestions?.length) {
               rt.critiqueClarifications = [
                 ...(rt.critiqueClarifications ?? []),
-                { questions: [...rt.critiquePendingQuestions], answer: trimmedReply },
+                { questions: [...rt.critiquePendingQuestions], answer: effectiveNodeReply },
               ];
               rt.critiquePendingQuestions = [];
             }
             if (event.proxyAnswer) rt.proxyAnswerCount = (rt.proxyAnswerCount ?? 0) + 1;
             else delete rt.proxyAnswerCount;
-            rt.lastReply = trimmedReply;
-            rt.pendingReplyText = trimmedReply;
-            replyByNode.set(id, trimmedReply);
-            commands.push({ type: "APPEND_BOARD", entry: {
-              nodeId: id, kind: "user_steer", speaker: event.proxyAnswer ? "coordinator" : "user", target: id, text: trimmedReply,
-              ...(event.proxyAnswer ? { metadata: { source: "coordinator", ...event.proxyAnswer } } : {}),
-            } });
+            rt.lastReply = effectiveNodeReply;
+            rt.pendingReplyText = effectiveNodeReply;
+            replyByNode.set(id, effectiveNodeReply);
+            if (!authReplyText) {
+              commands.push({ type: "APPEND_BOARD", entry: {
+                nodeId: id, kind: "user_steer", speaker: event.proxyAnswer ? "coordinator" : "user", target: id, text: effectiveNodeReply,
+                ...(event.proxyAnswer ? { metadata: { source: "coordinator", ...event.proxyAnswer } } : {}),
+              } });
+            }
           }
         }
       }
@@ -290,7 +282,7 @@ export function transitionFlow(
     }
     case "FLOW_CANCEL": {
       if (isFlowTerminal(next.status)) return unchanged();
-      delete next.pendingBudgetPause;
+      delete next.pendingBudgetPause; delete next.pendingAuthorization;
       next.status = "cancelled"; next.endedAt = nowIso; next.reason = event.reason ?? "Cancelled by user.";
       for (const id of next.nodeOrder) {
         const rt = next.nodes[id]!;
@@ -420,14 +412,19 @@ export function transitionFlow(
     case "NODE_NEEDS_INPUT": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return unchanged();
       const rt = next.nodes[event.nodeId]!;
-      rt.status = "waiting_input"; rt.activeStageId = null; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
+      rt.status = "waiting_input"; rt.activeStageId = null;
+      if (event.handoff) { rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id; next.lastHandoffId = event.handoff.id; }
       rt.questionsForUser = [...event.questions];
       if (event.fromBlindCritique) rt.critiquePendingQuestions = [...event.questions];
-      rt.escalationTarget = (rt.proxyAnswerCount ?? 0) >= 1 ? "user" : event.escalationTarget ?? event.handoff.escalationTarget ?? "user";
       rt.sessionResidency = event.sessionWarm ? "warm" : "disposed";
-      next.lastHandoffId = event.handoff.id;
+      if (event.authorizationRequest) {
+        applyAuthorizationPause(next, event.authorizationRequest, commands, event.questions);
+        syncWorkPackagesOnState(next, nowIso);
+        return finish();
+      }
+      rt.escalationTarget = (rt.proxyAnswerCount ?? 0) >= 1 ? "user" : event.escalationTarget ?? event.handoff?.escalationTarget ?? "user";
       const escLabel = rt.escalationTarget === "coordinator" ? "待主控确认" : "待确认";
-      commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "handoff", speaker: event.handoff.fromRole, target: rt.escalationTarget, text: `${escLabel}: ${event.questions.join(" | ") || event.handoff.summary}` } });
+      commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "handoff", speaker: event.handoff?.fromRole ?? event.nodeId, target: rt.escalationTarget, text: `${escLabel}: ${event.questions.join(" | ") || event.handoff?.summary || ""}` } });
       syncWorkPackagesOnState(next, nowIso);
       evaluateFlowSettlement(next, commands, nowIso);
       return finish();

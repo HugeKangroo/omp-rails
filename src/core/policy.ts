@@ -196,10 +196,12 @@ function staticPrefixOfGlob(raw: string): string {
 
 function validateWriteTarget(cwd: string, rawTarget: string, role: RoleSpec): { block: boolean; reason?: string } {
   const writable = role.permissions.writable, protectedGlobs = role.permissions.protected ?? [];
+  const grantedPaths = role.permissions.grantedPaths;
   if (!GLOB_META.test(rawTarget)) {
     const resolved = resolveSafeTargetRealpath(cwd, rawTarget);
     if (resolved.escapesWorkspace) return { block: true, reason: `Path "${rawTarget}" escapes the workspace boundary.` };
     if (resolved.relPath !== "" && !isExistingDir(resolved.resolvedPath)) {
+      if (grantedPaths?.includes(resolved.relPath)) return { block: false };
       if (matchesGlobList(resolved.relPath, protectedGlobs)) return { block: true, reason: `Path "${resolved.relPath}" is protected for role "${role.id}".` };
       if (writable && !matchesGlobList(resolved.relPath, writable)) return { block: true, reason: `Path "${resolved.relPath}" is outside the writable globs for role "${role.id}".` };
       return { block: false };

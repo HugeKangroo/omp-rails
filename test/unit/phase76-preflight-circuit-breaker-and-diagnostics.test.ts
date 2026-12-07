@@ -128,12 +128,12 @@ test("policy denial circuit-breaker stops consecutive denied tool loops into uni
               abort: async () => { aborted = true; },
               dispose: async () => {},
               prompt: async () => {
-                // Attempt 1 & 2: denied write on read-only reviewer
-                expect(emitEvent("tool_call", { toolName: "write", input: { path: "README.md", content: "x" } })?.block).toBe(true);
-                expect(emitEvent("tool_call", { toolName: "write", input: { path: "README.md", content: "y" } })?.block).toBe(true);
+                // Attempt 1 & 2: denied non-grantable workspace-escape write on read-only reviewer
+                expect(emitEvent("tool_call", { toolName: "write", input: { path: "../escape.txt", content: "x" } })?.block).toBe(true);
+                expect(emitEvent("tool_call", { toolName: "write", input: { path: "../escape.txt", content: "y" } })?.block).toBe(true);
                 if (mode === "loop_3_denials") {
-                  // Attempt 3: triggers circuit breaker!
-                  expect(emitEvent("tool_call", { toolName: "write", input: { path: "README.md", content: "z" } })?.block).toBe(true);
+                  // Attempt 3: non-grantable policy denials trip circuit breaker -> blocked!
+                  expect(emitEvent("tool_call", { toolName: "write", input: { path: "../escape.txt", content: "z" } })?.block).toBe(true);
                   return;
                 }
                 // Positive control: allowed read resets denial streak, executes read, then submits valid handoff!

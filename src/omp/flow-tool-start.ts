@@ -44,8 +44,15 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
 
   // Preserve parse failures for explicitly requested roles rejected before graph compilation.
   const requested = new Set(asStringArray(params.roles));
-  if (Array.isArray(params.nodes)) {
-    for (const node of params.nodes) if (typeof node?.role === "string") requested.add(node.role);
+  const addRole = (v: unknown) => { const s = asString(v); if (s) requested.add(s); };
+  for (const key of ["workerRole", "reviewerRole", "verifierRole"] as const) addRole(params[key]);
+  for (const objKey of ["joinRole", "contract"] as const) {
+    const o = params[objKey];
+    if (o && typeof o === "object" && !Array.isArray(o)) addRole((o as Record<string, unknown>).role);
+  }
+  for (const listKey of ["nodes", "shards", "workers", "adversaries"] as const) {
+    const list = params[listKey];
+    if (Array.isArray(list)) for (const item of list) if (item && typeof item === "object") addRole((item as Record<string, unknown>).role);
   }
   const preflight = evaluateStartPreflight({ targetWs, requestedRoleIds: requested });
   if (!preflight.ok) return toolResult(preflight.payload, true);

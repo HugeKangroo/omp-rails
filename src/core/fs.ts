@@ -330,9 +330,11 @@ export function findBoundaryViolations(input: FindBoundaryViolationsInput): stri
   const violations = new Set<string>();
   if (input.beforeIntegrity) { const d = diffSnapshots(input.beforeIntegrity, input.afterIntegrity ?? snapshotConfigIntegrity(input.cwd)); for (const p of [...d.added, ...d.modified, ...d.deleted]) violations.add(p); }
   const prot = input.permissions.protected ?? [], writ = input.permissions.writable;
+  const granted = input.permissions.grantedPaths?.length ? new Set(input.permissions.grantedPaths.map(normalizeRelPath)) : null;
   if (!prot.length && writ === undefined) return [...violations].sort();
   const diff = diffSnapshots(input.before, input.after ?? snapshotWorkspace(input.cwd));
   for (const rel of [...diff.added, ...diff.modified, ...diff.deleted]) {
+    if (granted?.has(normalizeRelPath(rel))) continue;
     if (prot.length && matchesGlobList(rel, prot)) { violations.add(rel); continue; }
     if (writ !== undefined && (writ.length === 0 || !matchesGlobList(rel, writ))) violations.add(rel);
   }

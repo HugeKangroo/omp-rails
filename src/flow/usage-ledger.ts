@@ -1,6 +1,7 @@
 import type { FlowEvent, FlowMachineState } from "../core/graph-types.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, UsageSummary } from "../core/types.ts";
+import { formatAuthorizationQuestion } from "./auth-pause.ts";
 import type { ExecuteRoleStepResult } from "./orchestrator.ts";
 
 export interface StageUsage {
@@ -67,6 +68,17 @@ export function reconcileStoreHandoffUsage(state: FlowMachineState, store: Enhan
 export function failedStageEvent(nodeId: string, res: Extract<ExecuteRoleStepResult, { ok: false }>): FlowEvent {
   const charge = { nodeId, stageId: res.stageId, envelopeId: res.envelopeId, observedUsage: res.observedUsage };
   switch (res.status) {
+    case "needs_authorization":
+      return {
+        type: "NODE_NEEDS_INPUT",
+        nodeId,
+        ...(res.stageId ? { stageId: res.stageId } : {}),
+        questions: [formatAuthorizationQuestion(res.authorizationRequest)],
+        escalationTarget: "user",
+        ...(res.sessionWarm ? { sessionWarm: true } : {}),
+        authorizationRequest: res.authorizationRequest,
+        ...(res.observedUsage ? { additionalUsage: res.observedUsage, additionalUsageKey: res.stageId ?? nodeId } : {}),
+      };
     case "blocked":
       return {
         type: "NODE_BLOCKED",

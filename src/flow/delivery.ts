@@ -39,7 +39,7 @@ export function mergeCompletion(
 // A late hold can outlive its mandate. Use normal revision reconciliation and
 // repair limits for either a single sandbox or a merged candidate.
 export function pendingLandingRevision(state: FlowMachineState, input: ExecuteFlowGraphInput) {
-  if (!state.pendingLanding || state.pendingBudgetPause) return;
+  if (!state.pendingLanding || state.pendingBudgetPause || state.pendingAuthorization) return;
   const nodeId = state.deliveryNodeId ?? resolveFlowDeliveryNodeId(state);
   const env = nodeId ? state.nodes[nodeId]?.lastHandoff : undefined;
   if (!nodeId || !env) return;

@@ -48,6 +48,8 @@ export interface HostToolMeta {
 export interface RolePermissions {
   /** Host-only scope inherited by blind reviewers and their delegates. */
   transcriptScope?: "none";
+  /** Host-only exact workspace-relative paths unlocked by explicit user breakpoint authorization. */
+  grantedPaths?: string[];
   capabilities?: RoleCapability[]; tools?: string[]; denyTools?: string[];
   writable?: string[]; protected?: string[]; dispatch?: boolean; mcp?: boolean;
 }

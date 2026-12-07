@@ -3,7 +3,7 @@ import { WaitingFlowSteerError } from "../core/store-schema.ts";
 import { readFlowTranscript } from "../core/transcript-query.ts";
 import { resumeFlow } from "./flow-resume.ts";
 import { checkFlowCapacity, FlowCapacityError } from "./flow-runtime-policy.ts";
-import { authorizeBudgetTool, checkpointBudgetPause } from "./budget-authority.ts";
+import { authorizeAuthorizationTool, authorizeBudgetTool, checkpointAuthorizationPause, checkpointBudgetPause } from "./budget-authority.ts";
 import { canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import { ProjectBusyError, projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import type { FlowMachineState } from "../core/types.ts";
@@ -370,7 +370,8 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
 
         if (action === "cancel") return toolResult(await executeCancelFlow(
           hub, originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx,
-          cp => !checkpointBudgetPause(cp) || authorizeBudgetTool(hub, cp.flowId, ctx, { action: "cancel" }),
+          cp => (!checkpointBudgetPause(cp) || authorizeBudgetTool(hub, cp.flowId, ctx, { action: "cancel" }))
+            && (!checkpointAuthorizationPause(cp) || authorizeAuthorizationTool(hub, cp.flowId, ctx, { action: "cancel" })),
         ));
         if (action === "pause") return toolResult(await executePauseFlow(hub, originWs, { flowId: reqFlowId, cwd: reqCwd, message: asString(params.message) }, ctx));
 

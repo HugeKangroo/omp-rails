@@ -41,6 +41,8 @@ export function cloneState(state: FlowMachineState): FlowMachineState {
     ...(preparingWorktreeGroups ? { preparingWorktreeGroups } : {}),
     ...(workPackages ? { workPackages } : {}),
     ...(state.roleSnapshots ? { roleSnapshots: { ...state.roleSnapshots } } : {}),
+    ...(state.pendingAuthorization ? { pendingAuthorization: { ...state.pendingAuthorization, ...(state.pendingAuthorization.targetPaths ? { targetPaths: [...state.pendingAuthorization.targetPaths] } : {}), options: [...state.pendingAuthorization.options] } } : {}),
+    ...(state.temporaryGrants ? { temporaryGrants: state.temporaryGrants.map((g) => ({ ...g, ...(g.paths ? { paths: [...g.paths] } : {}) })) } : {}),
     ...(state.reuseAttestations ? { reuseAttestations: state.reuseAttestations.map((a) => ({ ...a, artifactShas: { ...a.artifactShas } })) } : {}),
   };
 }
@@ -98,7 +100,8 @@ export function buildFlowGraphSnapshot(state: FlowMachineState): FlowGraphSnapsh
   const specById = new Map(state.spec.nodes.map((n) => [n.id, n]));
   const nodes: FlowGraphNodeView[] = state.nodeOrder.map((id) => {
     const spec = specById.get(id)!, rt = state.nodes[id]!;
-    const humanOptions = spec.kind === "human" && spec.human?.options?.length ? [...spec.human.options] : undefined;
+    const authOpts = state.pendingAuthorization?.nodeId === id && state.pendingAuthorization.options.length > 0 ? [...state.pendingAuthorization.options] : undefined;
+    const humanOptions = spec.kind === "human" && spec.human?.options?.length ? [...spec.human.options] : authOpts;
     const humanOptionsSig = spec.kind === "human" ? computeHumanOptionsSig(spec) : undefined;
     return {
       nodeId: id, title: spec.title ?? spec.role ?? id, kind: spec.kind, ...(spec.role ? { role: spec.role } : {}),
@@ -493,6 +496,7 @@ export function handleMandateRevised(
   commands: FlowCommand[], nowIso: string,
 ): void {
   next.spec = { ...next.spec, goal: event.goal };
+  delete next.pendingAuthorization;
   next.reconciledMandateRev = event.mandateRev;
   next.revisionCount = (next.revisionCount ?? 0) + 1;
   next.repairRound = 0;

@@ -5,12 +5,13 @@ import {
   LeaseLostError, projectDeadCheckpointAsInterrupted, type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed,
 } from "../core/store.ts";
 import type { FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult, FlowStageTrace, FlowUserSteer, RoleSpec, RoomEntry, VerificationCheckItem } from "../core/types.ts";
-import { buildFlowGraphSnapshot } from "./machine.ts";
 import { abandonSettlement, appendDuringSettlement, prepareRoomSettlement, type RoomOutcome } from "./state-settlement.ts";
 import {
-  acquireFlowRoomLease, applyStageEndToRoom, buildPersistedFlowCheckpoint, cloneFlowRoomSnapshot, computeMaxIdSeq, drainPendingFlowSteers,
-  extractReusedHandoffIdsFromMachineJson, findMatchingActiveControl, formatWorkerSteerPayload, isCheckpointResumable, resumableStatus, markInterruptedStagesAndEntries, parseDirectedSteer, recoverInterruptedMachineJson,
-  snapshotFromCheckpoint, syncSteerRecord, updateJsonGoalField, type ActiveStageControls, type ConfirmedResume, type FlowObserver, type FlowRoomSnapshot, type StageTurnSummaryLike,
+  acquireFlowRoomLease, applyStageEndToRoom, buildPersistedFlowCheckpoint, cloneFlowRoomSnapshot, computeMaxIdSeq,
+  deriveRoomFieldsFromMachine, drainPendingFlowSteers, extractReusedHandoffIdsFromMachineJson, findMatchingActiveControl,
+  formatWorkerSteerPayload, isCheckpointResumable, resumableStatus, markInterruptedStagesAndEntries, parseDirectedSteer,
+  recoverInterruptedMachineJson, snapshotFromCheckpoint, syncSteerRecord, updateJsonGoalField,
+  type ActiveStageControls, type ConfirmedResume, type FlowObserver, type FlowRoomSnapshot, type StageTurnSummaryLike,
 } from "./state-helpers.ts";
 
 export { isCheckpointResumable, parseDirectedSteer, snapshotFromCheckpoint };
@@ -45,20 +46,19 @@ export class FlowRoomManager {
   constructor(private readonly ui?: FlowRoomUiAdapter, private readonly store?: EnhanceStore, cwd?: string) { this.cwd = cwd; this.hydrateFromStore(); }
 
   setGraphState(state: FlowMachineState, opts?: { strictPersist?: boolean }): number {
-    const prev = [this.graphSnapshot, this.graphSpecJson, this.machineStateJson, this.currentIndex, this.repairRound, this.lastHandoffId, this.lastRejectionSig, this.nextStageSeq, this.roleSnapshots] as const;
-    this.graphSnapshot = buildFlowGraphSnapshot(state); this.graphSpecJson = JSON.stringify(state.spec);
-    this.machineStateJson = JSON.stringify(state); this.repairRound = state.repairRound;
-    const remIdx = state.nodeOrder.findIndex((id) => state.nodes[id]?.status !== "succeeded" && state.nodes[id]?.status !== "skipped");
-    this.currentIndex = remIdx >= 0 ? remIdx : state.nodeOrder.length;
-    this.lastHandoffId = state.lastHandoffId; this.lastRejectionSig = state.lastRejectionSig;
-    this.nextStageSeq = Math.max(this.nextStageSeq, state.nextStageSeq);
-    if (state.roleSnapshots) this.roleSnapshots = { ...state.roleSnapshots };
+    const prev = [
+      this.graphSnapshot, this.graphSpecJson, this.machineStateJson, this.goal, this.reason, this.currentIndex,
+      this.repairRound, this.lastHandoffId, this.lastRejectionSig, this.nextStageSeq, this.roleSnapshots,
+    ] as const;
+    Object.assign(this, deriveRoomFieldsFromMachine(state, this.nextStageSeq, this.goal, this.roleSnapshots));
     try {
       const saved = this.persist({ throwOnError: opts?.strictPersist });
       if (opts?.strictPersist && !saved) throw new Error("Required Flow checkpoint was not persisted.");
-    }
-    catch (err) {
-      [this.graphSnapshot, this.graphSpecJson, this.machineStateJson, this.currentIndex, this.repairRound, this.lastHandoffId, this.lastRejectionSig, this.nextStageSeq, this.roleSnapshots] = prev;
+    } catch (err) {
+      [
+        this.graphSnapshot, this.graphSpecJson, this.machineStateJson, this.goal, this.reason, this.currentIndex,
+        this.repairRound, this.lastHandoffId, this.lastRejectionSig, this.nextStageSeq, this.roleSnapshots,
+      ] = prev;
       throw err;
     }
     this.notify(); return this.stateVersion;

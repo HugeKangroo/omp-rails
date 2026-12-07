@@ -25,7 +25,7 @@ import {
 } from "./session-pool.ts";
 import { projectStageContext } from "./task-anchor.ts";
 import { resolveAgentInheritanceProfile, withChildSessionReentryGuard } from "./agent-inheritance.ts";
-import { buildSpawnSubagentsTool, cleanupStageTempDir, createStageTempDir, executeDelegatedWorkPackage, extractAllowedExternalReadPaths, inspectChildRuntimeTools, maybeEscalateSessionToBrain, resolveForwardedHostTools } from "./session-delegation.ts";
+import { buildSpawnSubagentsTool, classifyPolicyAuthorization, cleanupStageTempDir, createStageTempDir, executeDelegatedWorkPackage, extractAllowedExternalReadPaths, inspectChildRuntimeTools, maybeEscalateSessionToBrain, resolveForwardedHostTools } from "./session-delegation.ts";
 import { asVerifiedFacts, buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
 
 export {
@@ -108,9 +108,27 @@ export function createOmpRoleSessionRunner(
       });
       const baselineSnap = childTracker.getBaselineSnapshot(stepCtx.cwd);
       const baselineConfigSnap = childTracker.getBaselineConfigSnapshot(stepCtx.cwd);
+      const available = pi.getAllTools?.() ?? ["read", "write", "edit", "grep", "bash"];
+      const { localSwarm } = resolveSoloHarnessSpec(stepCtx.role, settings);
+      const canSpawnLocalSwarm = Boolean(
+        stepCtx.delegateSubagentBatch
+        && stepCtx.nodeId
+        && localSwarm.enabled && consultationDepth < localSwarm.maxNestingDepth
+        && !stepCtx.nodeId.startsWith("wp-")
+        && canRoleUseCompanionTool(stepCtx.role, "enhance_spawn_subagents").allowed,
+      );
+      const compiledAuthority = compileRoleAuthority(stepCtx.role, available, "stage", { allowLocalSwarm: canSpawnLocalSwarm });
+      const allowedTools = compiledAuthority.allowedTools;
       const stageId = stepCtx.stageId ?? `${stepCtx.role.id}-${Date.now()}`, pool = stepCtx.sessionPool instanceof FlowSessionPool ? stepCtx.sessionPool : null;
       const nodeKeyId = stepCtx.sessionSlotId ?? stepCtx.nodeId ?? stepCtx.role.id;
-      const warmHandle = stepCtx.reuseSession && pool && stepCtx.flowId ? pool.checkoutWarm(stepCtx.flowId, nodeKeyId, stepCtx.cwd) : null;
+      let warmHandle = stepCtx.reuseSession && pool && stepCtx.flowId ? pool.checkoutWarm(stepCtx.flowId, nodeKeyId, stepCtx.cwd) : null;
+      if (warmHandle) {
+        const existingTools = inspectChildRuntimeTools(warmHandle.session);
+        if (existingTools && allowedTools.some((t) => !existingTools.includes(t))) {
+          await pool?.disposeNode(stepCtx.flowId!, nodeKeyId);
+          warmHandle = null;
+        }
+      }
       let childSession: any = null, stalledInfo: { idleSec: number } | null = null;
       let watchdogRef: ReturnType<typeof startStallWatchdog> | null = null;
       const stageStartedAt = new Date().toISOString();
@@ -232,17 +250,26 @@ export function createOmpRoleSessionRunner(
             cur.stepCtx.observer?.bindControls?.(null, cur.stageId);
             return { content: [{ type: "text", text: JSON.stringify(envelope, null, 2) }] };
           } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
             if (error instanceof BoundaryViolationError) {
               cur.boundaryViolations.push(...error.violations);
+              cur.fatalViolationAbort = true;
               const fb = params.verdict === "rejected" ? String(params.feedbackForUpstream ?? params.summary ?? "").trim() : "";
               if (fb && cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
                 try { cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: cur.stepCtx.role.id, target: cur.stepCtx.repairTargetRoleId ?? "all", text: fb }); } catch {}
               }
+              void triggerSessionAbort(true);
+              return { content: [{ type: "text", text: JSON.stringify({ error: msg, fatalViolation: true }, null, 2) }], isError: true };
             }
             cur.consecutiveHandoffErrors = (cur.consecutiveHandoffErrors ?? 0) + 1;
+            if (cur.consecutiveHandoffErrors >= 3 && !cur.policyBlocked) {
+              cur.policyBlocked = { category: "capability", toolName: "enhance_handoff", reason: msg, denials: cur.consecutiveHandoffErrors };
+              void triggerSessionAbort(true);
+              return { content: [{ type: "text", text: JSON.stringify({ error: msg, circuitBreakerTripped: true }, null, 2) }], isError: true };
+            }
             const esc = await maybeEscalateSessionToBrain({ cur, childSession, settings, pi, hostCtx, currentModelLabel: cur.modelLabel ?? modelLabel, activeHandle, error });
             if (esc.escalated) { modelLabel = esc.modelLabel; }
-            return { content: [{ type: "text", text: JSON.stringify({ error: error instanceof Error ? error.message : String(error), ...(esc.escalated ? { orchestratorEscalatedTo: esc.modelLabel } : {}) }, null, 2) }], isError: true };
+            return { content: [{ type: "text", text: JSON.stringify({ error: msg, ...(esc.escalated ? { orchestratorEscalatedTo: esc.modelLabel } : {}) }, null, 2) }], isError: true };
           }
         },
       };
@@ -259,7 +286,11 @@ export function createOmpRoleSessionRunner(
             cur.consecutivePolicyDenials = (cur.consecutivePolicyDenials ?? 0) + 1;
             const reason = decision.reason ?? `Tool "${toolName}" denied by role policy.`;
             recordDiagnostic("policy.tool_denied", `${cur.stepCtx.role.id} denied ${toolName}: ${reason}`, { cwd: cur.stepCtx.cwd });
-            if (cur.consecutivePolicyDenials >= 3 && !cur.policyBlocked) {
+            const authReq = !cur.authorizationRequest ? classifyPolicyAuthorization({ cur, toolName, toolInput: ev.input ?? ev.args, reason }) : null;
+            if (authReq) {
+              cur.authorizationRequest = authReq;
+              void triggerSessionAbort(true);
+            } else if (cur.consecutivePolicyDenials >= 3 && !cur.policyBlocked && !cur.authorizationRequest) {
               cur.policyBlocked = { category: "permission", toolName, reason, denials: cur.consecutivePolicyDenials };
               void triggerSessionAbort(true);
             }
@@ -274,17 +305,6 @@ export function createOmpRoleSessionRunner(
         }
       };
 
-      const available = pi.getAllTools?.() ?? ["read", "write", "edit", "grep", "bash"];
-      const { localSwarm } = resolveSoloHarnessSpec(stepCtx.role, settings);
-      const canSpawnLocalSwarm = Boolean(
-        stepCtx.delegateSubagentBatch
-        && stepCtx.nodeId
-        && localSwarm.enabled && consultationDepth < localSwarm.maxNestingDepth
-        && !stepCtx.nodeId.startsWith("wp-")
-        && canRoleUseCompanionTool(stepCtx.role, "enhance_spawn_subagents").allowed,
-      );
-      const compiledAuthority = compileRoleAuthority(stepCtx.role, available, "stage", { allowLocalSwarm: canSpawnLocalSwarm });
-      const allowedTools = compiledAuthority.allowedTools;
       const reader = modelSettingsReader(pi, hostCtx);
       const { model: defaultModel, thinkingLevel } = resolveRoleRuntimeConfig(stepCtx.role, reader, hostCtx, settings);
       const overrideModel = stepCtx.modelOverride ? resolveModelSpec(stepCtx.modelOverride, hostCtx, reader) : undefined;
@@ -449,13 +469,15 @@ export function createOmpRoleSessionRunner(
           const observedCalls = collectObservedCalls();
           const assistantText = childSession?.getLastAssistantText?.() ?? "";
           const cancelled = isCancelledNow(), preempted = preemptedForRevision && !cancelled && !cur.submittedEnvelope, stalled = stalledInfo ?? watchdog.wasStalled();
-          const policyBlocked = !cur.submittedEnvelope && !cancelled && !preempted ? (cur.policyBlocked ?? null) : null;
-          const hostError = !cur.submittedEnvelope && !cancelled && !preempted && !abortedBySupervisor && !stalled && !policyBlocked ? (thrownHostError ?? extractSessionHostError(childSession)) : null;
-          shouldKeepWarm = Boolean(stepCtx.keepSessionWarm && pool && activeHandle && !cancelled && !preempted && !abortedBySupervisor && !policyBlocked && (cur.submittedEnvelope?.verdict === "ready" || cur.submittedEnvelope?.verdict === "needs_input" || Boolean(stalled) || isRetryableHostError(hostError)));
+          const fatalViolation = Boolean(cur.fatalViolationAbort);
+          const authorizationRequest = !cur.submittedEnvelope && !cancelled && !preempted && !fatalViolation ? (cur.authorizationRequest ?? null) : null;
+          const policyBlocked = !cur.submittedEnvelope && !cancelled && !preempted && !fatalViolation && !authorizationRequest ? (cur.policyBlocked ?? null) : null;
+          const hostError = !cur.submittedEnvelope && !cancelled && !preempted && !abortedBySupervisor && !stalled && !fatalViolation && !authorizationRequest && !policyBlocked ? (thrownHostError ?? extractSessionHostError(childSession)) : null;
+          shouldKeepWarm = Boolean(stepCtx.keepSessionWarm && pool && activeHandle && !cancelled && !preempted && !abortedBySupervisor && !fatalViolation && !policyBlocked && (cur.submittedEnvelope?.verdict === "ready" || cur.submittedEnvelope?.verdict === "needs_input" || Boolean(authorizationRequest) || Boolean(stalled) || isRetryableHostError(hostError)));
           const effectiveModelLabel = cur.modelLabel ?? modelLabel;
           const turnMessages: unknown[] = (Array.isArray(childSession?.messages) ? childSession.messages : []).slice(cur.turnStartMessageIndex);
           const verdictLabel = cur.submittedEnvelope?.verdict
-            ?? (cancelled ? "cancelled" : preempted ? "revision_preempted" : policyBlocked ? "blocked" : abortedBySupervisor ? "aborted_by_supervisor" : stalled ? "stalled" : hostError ? "host_error" : "missing_handoff");
+            ?? (cancelled ? "cancelled" : preempted ? "revision_preempted" : fatalViolation ? "violation" : authorizationRequest ? "needs_authorization" : policyBlocked ? "blocked" : abortedBySupervisor ? "aborted_by_supervisor" : stalled ? "stalled" : hostError ? "host_error" : "missing_handoff");
           const transcriptPath = stepCtx.flowId
             ? persistStageTranscript({
                 projectCwd: stepCtx.projectCwd ?? stepCtx.cwd, flowId: stepCtx.flowId, stageId, nodeId: stepCtx.nodeId,
@@ -463,7 +485,7 @@ export function createOmpRoleSessionRunner(
                 ...(isRoleReadOnly(stepCtx.role) ? { readOnlyIsolationMode: getReadOnlyIsolationMode() } : {}),
                 startedAt: stageStartedAt, endedAt: new Date().toISOString(), verdict: verdictLabel,
                 usage, assistantText, messages: turnMessages, observedCalls,
-                error: hostError ?? policyBlocked?.reason ?? abortedBySupervisor?.reason ?? null,
+                error: hostError ?? authorizationRequest?.reason ?? policyBlocked?.reason ?? abortedBySupervisor?.reason ?? null,
               })
             : null;
           if (cur.submittedEnvelope) {
@@ -488,6 +510,7 @@ export function createOmpRoleSessionRunner(
             ...(noProgressTurn ? { noProgressTurn: true } : {}),
             ...(transcriptPath ? { transcriptPath } : {}),
             ...(shouldKeepWarm ? { sessionWarm: true } : {}), ...(stalled && !cur.submittedEnvelope ? { stalled: { idleSec: stalled.idleSec, currentModel: effectiveModelLabel } } : {}),
+            ...(authorizationRequest ? { authorizationRequest } : {}),
             ...(policyBlocked ? { policyBlocked } : {}),
             ...(abortedBySupervisor && !cur.submittedEnvelope ? { abortedBySupervisor } : {}), ...(preempted ? { preemptedForRevision: true } : {}),
             ...(cancelled ? { cancelledByUser: true } : {}), ...(cur.boundaryViolations.length > 0 ? { boundaryViolations: cur.boundaryViolations } : {}),
@@ -509,11 +532,11 @@ export function createOmpRoleSessionRunner(
                 roleId: stepCtx.role.id, ...(stepCtx.nodeId ? { nodeId: stepCtx.nodeId } : {}), stageId, phase: "mid_stage",
               });
             }
-            if (!control.aborted && !isCancelledNow() && !preemptedForRevision && !stalledInfo && !watchdog.wasStalled() && !turnRef.current.policyBlocked && !turnRef.current.submittedEnvelope && !lastAssistantErroredOrAborted(childSession)) {
+            if (!control.aborted && !isCancelledNow() && !preemptedForRevision && !stalledInfo && !watchdog.wasStalled() && !turnRef.current.fatalViolationAbort && !turnRef.current.authorizationRequest && !turnRef.current.policyBlocked && !turnRef.current.submittedEnvelope && !lastAssistantErroredOrAborted(childSession)) {
               await childSession.prompt("Submit your final role conclusion now using the enhance_handoff tool.");
             }
           } catch (err) {
-            if (!isCancelledNow() && !preemptedForRevision && !supervisorAborted && !control.aborted && !stalledInfo && !turnRef.current.policyBlocked) thrownHostError = sanitizeHostError(err instanceof Error ? err.message : String(err));
+            if (!isCancelledNow() && !preemptedForRevision && !supervisorAborted && !control.aborted && !stalledInfo && !turnRef.current.fatalViolationAbort && !turnRef.current.authorizationRequest && !turnRef.current.policyBlocked) thrownHostError = sanitizeHostError(err instanceof Error ? err.message : String(err));
           }
         };
         const supervisor = stepCtx.supervisor;

@@ -16,6 +16,7 @@ import { reconcileJobs } from "../jobs/runner.ts";
 import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import type { FlowMonitorTarget } from "../ui/flow-room.ts";
 import { collectAllWorkspaceFlowSummaries } from "./flow-delivery.ts";
+import { executeCancelFlow } from "./flow-control.ts";
 import { FlowInputSyncCoordinator } from "./flow-input-sync.ts";
 import { collectTrustedPeerProjectRoles, collectWorkspaceFlowSnapshots, persistSecondaryProject, readHubProjectsMap, resolveHubProjectsFilePath, type HubFlowSummary } from "./hub-helpers.ts";
 import type { HostUserReply } from "./turn-origin.ts";
@@ -249,11 +250,20 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
           if (!cp || cp.status !== "running" || !cp.leaseToken || cp.leaseToken !== w.room.publicationRunnerToken
               || local.flowId !== id || !w.room.hasActiveLeaseOwnership() || w.room.getAbortSignal() !== activeRun
               || activeRun.aborted) throw new Error("任务执行权或运行实例已变化，请重新确认。");
-          return w.room.cancelActiveFlow(ctx);
+          const res = await executeCancelFlow(hub, w, { flowId: id, cwd: w.cwd }, ctx);
+          return res.cancelled || Boolean(activeRun.aborted);
         },
-        cancelFlowById: (fid, guard) => w.store.isClosed()
-          ? { cancelled: false, reason: "Store closed." }
-          : w.store.cancelFlowCheckpoint(fid, undefined, guard, cp => cleanupCancelledFlow(w.cwd, cp)),
+        cancelFlowById: (fid, guard) => {
+          if (w.store.isClosed()) return { cancelled: false, reason: "Store closed." };
+          const tx = w.store.cancelFlowCheckpoint(fid, undefined, guard, cp => cleanupCancelledFlow(w.cwd, cp));
+          if (tx.cancelled && tx.checkpoint) {
+            if (!w.room.isRunning() && w.room.getSnapshot().flowId === fid) w.room.syncFromCheckpoint(tx.checkpoint);
+            for (const p of w.store.listOpenPendingFlowInputs(fid)) {
+              w.store.resolvePendingFlowInput(fid, { sessionId: p.sessionId, inputId: p.inputId, classification: "cancel" });
+            }
+          }
+          return tx;
+        },
       }));
     },
     getAllFlowSummaries: () => collectAllWorkspaceFlowSummaries(workspaces.values()),

@@ -10,6 +10,7 @@ import { hashFileExactSync, type SnapshotEntry } from "../core/fs.ts";
 import type { TurnTracker } from "../core/policy.ts";
 import { modelSettingsReader } from "./host-adapter.ts";
 import { modelSupportsVision, resolveModelSpec } from "../core/settings.ts";
+import type { AuthorizationPause } from "../core/graph-types.ts";
 import type {
   ArtifactRecord, ConsultationLocalChecklist, ConsultationRecord, ConsultationSampleProvenance,
   HandoffEnvelope, InspectedArtifactRef, ObservedToolCall, RoleSpec, SupervisorActiveConsultation,
@@ -30,6 +31,8 @@ export interface ActiveTurnBindings {
   compactedAnchorActive?: boolean;
   consecutiveHandoffErrors?: number; escalatedToBrain?: boolean; stageTempDir?: string; allowedExternalPaths?: string[];
   consecutivePolicyDenials?: number;
+  fatalViolationAbort?: boolean;
+  authorizationRequest?: AuthorizationPause | null;
   policyBlocked?: { category: "permission" | "capability"; toolName: string; reason: string; denials: number } | null;
 }
 export interface WarmSessionSyncState {

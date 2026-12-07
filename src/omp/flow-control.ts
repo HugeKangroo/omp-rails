@@ -3,6 +3,7 @@ import type { PersistedFlowCheckpoint } from "../core/types.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { snapshotFromCheckpoint } from "../flow/state.ts";
+import { checkpointAuthorizationPause } from "./budget-authority.ts";
 import type { WorkspaceHub } from "./hub.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
@@ -63,7 +64,8 @@ export async function executeCancelFlow(
   if (reqFlowId) {
     const cp = ws.store.getFlowCheckpoint(reqFlowId);
     if (cp && authorizeCheckpoint && !authorizeCheckpoint(cp)) {
-      return { cancelled: false, cwd: ws.cwd, flowId: reqFlowId, status: cp.status, reason: "预算暂停中。需要用户明确取消。" };
+      const reason = checkpointAuthorizationPause(cp) ? "外部授权暂停中。需要用户明确取消。" : "预算暂停中。需要用户明确取消。";
+      return { cancelled: false, cwd: ws.cwd, flowId: reqFlowId, status: cp.status, reason };
     }
     const confirm = stopReceipt(hub, ws, reqFlowId, sid, "cancel");
     const tx = ws.store.cancelFlowCheckpoint(reqFlowId, undefined,

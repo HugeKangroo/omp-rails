@@ -1,5 +1,6 @@
 import type { EnhanceStore } from "../core/store.ts";
 import type { FlowMachineState, PersistedFlowCheckpoint } from "../core/types.ts";
+import { classifyAuthorizationReply } from "../flow/auth-pause.ts";
 import { classifyBudgetPauseReply, getBudgetPause } from "../flow/budget-pause.ts";
 import type { WorkspaceHub } from "./hub.ts";
 
@@ -12,7 +13,8 @@ export function readCheckpointMachine(cp: PersistedFlowCheckpoint | null): FlowM
     if (!state || typeof state.status !== "string" || !Array.isArray(state.nodeOrder)
       || !state.nodes || typeof state.nodes !== "object" || Array.isArray(state.nodes)
       || state.nodeOrder.some(id => typeof state.nodes[id]?.status !== "string")
-      || (state.pendingBudgetPause != null && !["critique", "flow_cost", "flow_wall_clock"].includes(state.pendingBudgetPause.kind))) {
+      || (state.pendingBudgetPause != null && !["critique", "flow_cost", "flow_wall_clock"].includes(state.pendingBudgetPause.kind))
+      || (state.pendingAuthorization != null && (typeof state.pendingAuthorization.nodeId !== "string" || !["protected_path", "writable_scope", "tool_elevation"].includes(state.pendingAuthorization.category)))) {
       throw new Error("Invalid machine state");
     }
     return state;
@@ -24,6 +26,10 @@ export function readCheckpointMachine(cp: PersistedFlowCheckpoint | null): FlowM
 export function checkpointBudgetPause(cp: PersistedFlowCheckpoint | null) {
   const state = readCheckpointMachine(cp);
   return state ? getBudgetPause(state) : undefined;
+}
+
+export function checkpointAuthorizationPause(cp: PersistedFlowCheckpoint | null) {
+  return readCheckpointMachine(cp)?.pendingAuthorization;
 }
 
 // Match reviseMandate's binding rules. Supplying a fresh goal with no IDs
@@ -52,4 +58,16 @@ export function authorizeBudgetTool(
   if (request.action === "revise") return decision === "revise" && (request.reply === undefined || actual === request.reply.trim());
   return decision !== "unclear" && decision === classifyBudgetPauseReply(request.reply ?? "")
     && (decision !== "revise" || actual === request.reply?.trim());
+}
+
+export function authorizeAuthorizationTool(
+  hub: WorkspaceHub, flowId: string, ctx: unknown,
+  request: { action: "cancel" } | { action: "resume"; reply?: string },
+): boolean {
+  const turn = hub.waitingUserTurn(flowId, ctx);
+  if (turn.blocked) return false;
+  const actual = turn.reply?.text.trim() ?? "";
+  const decision = classifyAuthorizationReply(actual);
+  if (request.action === "cancel") return decision === "cancel";
+  return decision !== "unclear" && decision === classifyAuthorizationReply(request.reply ?? "");
 }

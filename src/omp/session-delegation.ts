@@ -1,17 +1,21 @@
+import { isConfigIntegrityPath } from "../core/authority.ts";
 import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
 import { resolveDelegatedScope } from "../core/scope.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { canRoleDelegateTo, isRoleReadOnly } from "../core/policy.ts";
+import type { AuthorizationPause } from "../core/graph-types.ts";
+import { canRoleDelegateTo, extractWriteTargetPaths, isRoleReadOnly, WRITE_TOOLS } from "../core/policy.ts";
 import { modelSettingsReader } from "./host-adapter.ts";
 import { modelSupportsVision, resolveModelSpec } from "../core/settings.ts";
 import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, InspectedArtifactRef, RoleSpec } from "../core/types.ts";
+import { AUTH_PAUSE_OPTIONS } from "../flow/auth-pause.ts";
 import { selectBlindCriticRole } from "../flow/blind-critique.ts";
 import { appendDecisionTrailRow } from "../flow/decision-trail.ts";
 import { executeFlowGraph } from "../flow/executor.ts";
 import { compileLinearChain, validateFlowGraph } from "../flow/graph.ts";
+import { BoundaryViolationError } from "../flow/handoff.ts";
 import type { RoleSessionRunner, SubagentBatchTaskSpec, WorkPackageResult } from "../flow/orchestrator.ts";
 import { mintWorkPackageReceiptId } from "../flow/work-packages.ts";
 import { type ActiveTurnBindings, captureConsultationSourceArtifacts, formatResolvedModelLabel, type WarmSessionHandle } from "./session-pool.ts";
@@ -364,11 +368,51 @@ export function buildSpawnSubagentsTool(input: {
   };
 }
 
+export function classifyPolicyAuthorization(input: {
+  cur: ActiveTurnBindings;
+  toolName: string;
+  toolInput: unknown;
+  reason: string;
+}): AuthorizationPause | null {
+  const { cur, toolName, toolInput, reason } = input;
+  const { stepCtx } = cur;
+  if (stepCtx.isConsultation || !stepCtx.flowId || !stepCtx.nodeId) return null;
+  if (/escapes the workspace boundary|symlinks?/i.test(reason)) return null;
+  const isWrite = Boolean(WRITE_TOOLS[toolName]);
+  const rawTargets = isWrite ? extractWriteTargetPaths(stepCtx.cwd, toolName, toolInput) : [];
+  const safeTargets = rawTargets.filter((p) => !p.startsWith("../") && !path.isAbsolute(p) && !isConfigIntegrityPath(p));
+  if (isWrite && rawTargets.some((p) => p.startsWith("../") || path.isAbsolute(p) || isConfigIntegrityPath(p))) return null;
+  const readOnly = isRoleReadOnly(stepCtx.role);
+  if (isWrite && !readOnly && safeTargets.length > 0) {
+    if (/is protected for role|overlaps protected path/i.test(reason)) {
+      return {
+        category: "protected_path", nodeId: stepCtx.nodeId, roleId: stepCtx.role.id,
+        toolName, targetPaths: safeTargets, reason, options: [...AUTH_PAUSE_OPTIONS],
+      };
+    }
+    if (/outside the writable globs/i.test(reason)) {
+      return {
+        category: "writable_scope", nodeId: stepCtx.nodeId, roleId: stepCtx.role.id,
+        toolName, targetPaths: safeTargets, reason, options: [...AUTH_PAUSE_OPTIONS],
+      };
+    }
+  }
+  if ((cur.consecutivePolicyDenials ?? 0) >= 3 && (isWrite || toolName === "bash")) {
+    if (isWrite && safeTargets.length === 0) return null;
+    return {
+      category: "tool_elevation", nodeId: stepCtx.nodeId, roleId: stepCtx.role.id,
+      toolName, ...(safeTargets.length ? { targetPaths: safeTargets } : {}), reason, options: [...AUTH_PAUSE_OPTIONS],
+    };
+  }
+  return null;
+}
+
 export async function maybeEscalateSessionToBrain(input: {
   cur: ActiveTurnBindings; childSession: any; settings?: EnhanceSettings; pi: any; hostCtx: any;
   currentModelLabel: string; activeHandle: WarmSessionHandle | null; error: unknown;
 }): Promise<{ escalated: true; modelLabel: string; visionCapable: boolean | null } | { escalated: false }> {
   const { cur, childSession, settings, pi, hostCtx, currentModelLabel, activeHandle, error } = input;
+  if (error instanceof BoundaryViolationError || cur.fatalViolationAbort) return { escalated: false };
   const brainSpec = settings?.brainModel?.trim(), threshold = settings?.escalateToBrainAfterFailures ?? 2;
   if (!brainSpec || threshold <= 0 || cur.escalatedToBrain || (cur.consecutiveHandoffErrors ?? 0) < threshold) return { escalated: false };
   if (typeof childSession?.setModel !== "function") return { escalated: false };

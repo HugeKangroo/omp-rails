@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import { ProjectBusyError } from "../core/store.ts";
 import { canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import type { RoleSpec } from "../core/types.ts";
+import { authorizationDecision } from "../flow/auth-pause.ts";
 import { budgetDecision, getBudgetPause } from "../flow/budget-pause.ts";
 import { retryableNode } from "../flow/machine.ts";
 import { evaluateHumanReply } from "../flow/human-policy.ts";
 import { getUnmetResumeDependencies } from "../flow/machine-helpers.ts";
 import { type ConfirmedResume, isCheckpointResumable, parseDirectedSteer } from "../flow/state.ts";
 import { migrateLegacySubStateMachine, resolveLegacyTargetNodeId } from "../flow/workflow.ts";
-import { authorizeBudgetTool, readCheckpointMachine } from "./budget-authority.ts";
+import { authorizeAuthorizationTool, authorizeBudgetTool, readCheckpointMachine } from "./budget-authority.ts";
 import { enrichAuthoritativeFlowPayload, isHostSubagentSession } from "./flow-delivery.ts";
 import { classifyBusyUserInput } from "./flow-input-sync.ts";
 import { checkFlowCapacity } from "./flow-runtime-policy.ts";
@@ -168,6 +169,15 @@ export async function resumeFlow(input: {
       started: false, resumed: false, held: true, awaitingUserReply: true,
       flowId: targetFlowId, status: "waiting_input",
       reason: "预算暂停中。请明确回复继续、取消或具体修订要求。未启动新阶段。",
+    });
+  }
+  const authPause = persistedMachine?.pendingAuthorization;
+  if (authPause && (authorizationDecision(persistedMachine!, effectiveReplyText, reqNodeId) === "unclear"
+    || (!direct && !authorizeAuthorizationTool(hub, targetFlowId, ctx, { action: "resume", reply: msg ?? effectiveReplyText })))) {
+    return toolResult({
+      started: false, resumed: false, held: true, awaitingUserReply: true,
+      flowId: targetFlowId, status: "waiting_input",
+      reason: "外部授权暂停中。请明确回复「放行本次操作」、「仅给建议不执行」或「取消任务」。未启动新阶段。",
     });
   }
   if (waitingNow && !effectiveReplyText) {

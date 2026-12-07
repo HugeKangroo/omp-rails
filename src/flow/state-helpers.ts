@@ -494,3 +494,20 @@ export function buildPersistedFlowCheckpoint(
     updatedAt: meta.updatedAt,
   };
 }
+
+export function deriveRoomFieldsFromMachine(state: FlowMachineState, curNextStageSeq: number, curGoal: string, curRoles: Record<string, RoleSpec> | null) {
+  const remIdx = state.nodeOrder.findIndex((id) => state.nodes[id]?.status !== "succeeded" && state.nodes[id]?.status !== "skipped");
+  return {
+    graphSnapshot: buildFlowGraphSnapshot(state),
+    graphSpecJson: JSON.stringify(state.spec),
+    machineStateJson: JSON.stringify(state),
+    goal: state.spec.goal?.trim() ? state.spec.goal : curGoal,
+    reason: state.reason,
+    currentIndex: remIdx >= 0 ? remIdx : state.nodeOrder.length,
+    repairRound: state.repairRound,
+    lastHandoffId: state.lastHandoffId,
+    lastRejectionSig: state.lastRejectionSig,
+    nextStageSeq: Math.max(curNextStageSeq, state.nextStageSeq),
+    roleSnapshots: state.roleSnapshots ? { ...state.roleSnapshots } : curRoles,
+  };
+}

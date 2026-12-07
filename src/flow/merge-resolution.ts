@@ -71,7 +71,7 @@ export function resolutionFailure(event: FlowEvent): string | undefined {
     case "NODE_HOST_ERROR": return event.error;
     case "NODE_REJECTED": return event.feedback;
     case "NODE_STALLED": return "Resolver stalled";
-    case "NODE_NEEDS_INPUT": return event.questions.join("\n") || event.handoff.summary;
+    case "NODE_NEEDS_INPUT": return event.questions.join("\n") || event.handoff?.summary || "需要用户确认";
     case "NODE_SUCCEEDED": return event.commitSha ? undefined : "Missing resolved merge commit";
   }
 }

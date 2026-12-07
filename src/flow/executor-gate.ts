@@ -20,6 +20,7 @@ import { appendDecisionTrailRow } from "./decision-trail.ts";
 import { bindMergeResolver, computeAncestorMap, computeDescendantMap, resolverRoleIssue, validateGraphPatch } from "./graph.ts";
 import { isFlowTerminal, transitionFlow } from "./machine.ts";
 import { cloneState } from "./machine-helpers.ts";
+export { applyNodeTemporaryGrants } from "./auth-pause.ts";
 export {
   applyLatePendingInputHold,
   classifyBudgetPauseReply,

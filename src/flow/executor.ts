@@ -20,7 +20,7 @@ import {
   resolveLiveNodeBrief, waitForPendingInputAdjudication,
 } from "./board.ts";
 import {
-  applyLivePatchOnState, computeConcurrentPeerWritableGlobs, computeDownstreamObligations,
+  applyLivePatchOnState, applyNodeTemporaryGrants, computeConcurrentPeerWritableGlobs, computeDownstreamObligations,
   prepareHeldFlowResume, reconcileStoreHandoffUsage, resolveUpstreamHandoff, resolveUpstreamHandoffs,
   settleReadyRoleHandoff, snapshotReferencedRoles,
   type LivePatchHandler, type LivePatchResult, type WorktreeManagerLike,
@@ -232,7 +232,7 @@ export async function executeFlowGraph(
     const writableSinks = state.spec.nodes.filter((n) => !isWorkPackageNodeSpec(n) && n.kind === "role" && n.role && !isRo(n.role) && !state.spec.nodes.some((d) => !isWorkPackageNodeSpec(d) && d.dependsOn.includes(n.id) && state.nodes[d.id]?.status !== "skipped"));
     const isFinalContractStage = isWpNode ? false : (writableSinks.length > 1 ? spec.id === contractTargetId : (spec.id === contractTargetId || !state.spec.nodes.some((n) => !isWorkPackageNodeSpec(n) && n.dependsOn.includes(spec.id))));
     const checkedRole = applyMandateMachineChecksToRole(narrowed.role, currentMandate, { isContractTarget: !isWpNode && spec.id === contractTargetId, initialMandateRev });
-    const effRole = spec.isWorkflowPhase ? { ...checkedRole, id: `${baseRole.id}__${spec.id.split("__").slice(1).join("__") || spec.id}` } : checkedRole;
+    const effRole = applyNodeTemporaryGrants(spec.isWorkflowPhase ? { ...checkedRole, id: `${baseRole.id}__${spec.id.split("__").slice(1).join("__") || spec.id}` } : checkedRole, state, cmd.nodeId);
     const boardContext = renderBoardContextForNode({ store: input.store, flowId: input.flowId, nodeSpec: spec, allNodes: state.spec.nodes });
     const nodeBrief = judgeBrief(state, spec, resolveLiveNodeBrief(spec.brief, currentMandate, initialMandateRev, initialGoal));
     const nodeAcceptance = spec.brief && typeof spec.brief === "object" && (isWpNode || currentMandate.rev <= initialMandateRev) ? spec.brief.acceptance : undefined;

@@ -183,7 +183,7 @@ export function buildStageCompanionTools(
     name: "enhance_mandate", label: "Stage Mandate, Epistemic & Flow Board", loadMode: "essential",
     description: "Read the Mandate, save a stage draft or local checklist, update epistemic items, use the Flow Board, or query an archived stage.",
     parameters: kit.obj({
-      action: kit.en(["set", "get", "add_item", "update_item", "post_board", "read_board", "read_transcript"]), goal: kit.str(),
+      action: kit.en(["set", "get", "add_item", "update_item", "post_board", "read_board", "read_transcript"]),
       constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()), reason: kit.str(),
       status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES]), kind: kit.en(EPISTEMIC_KINDS),
       statement: kit.str(), evidenceRef: kit.str(), verificationPlan: kit.str(), itemId: kit.str(),

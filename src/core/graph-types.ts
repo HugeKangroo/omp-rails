@@ -138,6 +138,25 @@ export interface BudgetPause {
   nodeId?: string;
 }
 
+export type AuthorizationCategory = "protected_path" | "writable_scope" | "tool_elevation";
+export interface AuthorizationPause {
+  category: AuthorizationCategory;
+  nodeId: string;
+  roleId: string;
+  toolName: string;
+  targetPaths?: string[];
+  reason: string;
+  options: string[];
+}
+export interface AuthorizationGrant {
+  nodeId: string;
+  roleId: string;
+  category: AuthorizationCategory;
+  toolName?: string;
+  paths?: string[];
+  grantedAt: string;
+}
+
 export interface PendingLanding {
   mode: "apply" | "branch_preview";
   candidateCommitSha: string;
@@ -151,6 +170,8 @@ export interface FlowMachineState {
   pendingLanding?: PendingLanding;
   mainWorkspaceModified?: boolean;
   pendingBudgetPause?: BudgetPause;
+  pendingAuthorization?: AuthorizationPause;
+  temporaryGrants?: AuthorizationGrant[];
   flowId: string; mandateId: string; cwd: string; spec: FlowGraphSpec; status: FlowMachineStatus;
   nodes: Record<string, FlowNodeRuntime>; nodeOrder: string[]; waves: string[][];
   repairRound: number; maxRepairRounds: number; lastRejectionSig: string | null; recentRejectionSigs?: string[];
@@ -205,8 +226,9 @@ export type FlowEvent =
       additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
     }
   | {
-      type: "NODE_NEEDS_INPUT"; nodeId: string; stageId?: string; handoff: HandoffEnvelope;
+      type: "NODE_NEEDS_INPUT"; nodeId: string; stageId?: string; handoff?: HandoffEnvelope;
       questions: string[]; escalationTarget?: EscalationTarget; sessionWarm?: boolean; fromBlindCritique?: boolean;
+      authorizationRequest?: AuthorizationPause;
       extraHandoff?: HandoffEnvelope; additionalUsage?: UsageSummary | null; additionalUsageKey?: string;
     }
   | {

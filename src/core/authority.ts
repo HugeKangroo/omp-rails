@@ -1,15 +1,18 @@
 import { isHostToolPermitted, roleAllowsMcp } from "./capabilities.ts";
-import { findBoundaryViolations, matchesGlobList, type FindBoundaryViolationsInput } from "./fs.ts";
+import { findBoundaryViolations, matchesGlobList, normalizeRelPath, type FindBoundaryViolationsInput } from "./fs.ts";
+import type { AuthorizationGrant } from "./graph-types.ts";
 import {
   canRoleDelegateTo,
   canRoleDispatch,
   canRoleUseCompanionTool,
+  DEFAULT_READONLY_TOOLS,
   hasWriteBoundary,
   isCompanionTool,
   isRoleReadOnly,
   READONLY_SUBAGENTS,
   resolveRoleActiveTools,
   roleAllowsBash,
+  WRITE_TOOLS,
 } from "./policy.ts";
 import {
   expandBraceAlternatives,
@@ -254,4 +257,62 @@ export function compileRoleAuthority(
     taskSubagentAllowlist: restrictsTask && allowedTools.includes("task") ? READONLY_SUBAGENTS : null,
     exitSatisfiability: checkRoleExitSatisfiability(role, mode),
   };
+}
+
+export function isConfigIntegrityPath(relPath: string): boolean {
+  const norm = normalizeRelPath(relPath).replace(/^\/+/, "");
+  return norm === ".omp/plugin-overrides.json"
+    || norm === ".omp/enhance.yaml"
+    || norm === ".omp/enhance.yml"
+    || norm === ".omp/roles"
+    || norm.startsWith(".omp/roles/");
+}
+
+/**
+ * Compile explicit user-approved breakpoint authorization grants onto a node's effective role.
+ * Grants are strictly scoped to exact concrete workspace-relative paths (never wildcards, never
+ * workspace escapes, and never host config integrity paths under .omp/roles or plugin-overrides).
+ */
+export function applyAuthorizationGrants(role: RoleSpec, grants: readonly AuthorizationGrant[] | undefined): RoleSpec {
+  if (!grants?.length) return role;
+  const p = role.permissions;
+  const grantedPaths = new Set((p.grantedPaths ?? []).map(normalizeRelPath));
+  let writable = p.writable ? [...p.writable] : undefined;
+  let tools = p.tools ? [...p.tools] : undefined;
+  let denyTools = p.denyTools ? [...p.denyTools] : undefined;
+  let capabilities = p.capabilities ? [...p.capabilities] : undefined;
+  let changed = false;
+
+  for (const g of grants) {
+    for (const raw of g.paths ?? []) {
+      const norm = normalizeRelPath(raw);
+      if (!norm || norm === "." || norm.startsWith("../") || norm.startsWith("/") || GLOB_META.test(norm) || isConfigIntegrityPath(norm)) continue;
+      if (!grantedPaths.has(norm)) { grantedPaths.add(norm); changed = true; }
+      if (writable === undefined && (p.protected ?? []).includes("**")) { writable = [norm]; changed = true; }
+      else if (writable && !writable.includes(norm)) { writable.push(norm); changed = true; }
+    }
+    if (g.category === "tool_elevation" && g.toolName) {
+      const t = g.toolName.trim();
+      if (t) {
+        if (denyTools?.includes(t)) { denyTools = denyTools.filter((d) => d !== t); changed = true; }
+        if (tools) {
+          if (!tools.includes(t)) { tools.push(t); changed = true; }
+        } else if (capabilities) {
+          tools = [t]; changed = true;
+        } else if (isRoleReadOnly(role) && !WRITE_TOOLS[t]) {
+          tools = [...DEFAULT_READONLY_TOOLS, t]; changed = true;
+        }
+      }
+    }
+  }
+  if (!changed) return role;
+  const nextPerms: RolePermissions = {
+    ...p,
+    ...(grantedPaths.size > 0 ? { grantedPaths: [...grantedPaths].sort() } : {}),
+    ...(writable !== undefined ? { writable } : {}),
+    ...(tools !== undefined ? { tools } : {}),
+    ...(denyTools !== undefined ? { denyTools } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
+  };
+  return { ...role, permissions: nextPerms };
 }
