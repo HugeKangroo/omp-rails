@@ -16,12 +16,25 @@ const SPECIFIC_CLAUSE_RE = /(?:\b(?:Example|Table|Figure|Appendix)\s+[A-Z0-9]+(?
 const SHELL_FOR_LOOP_RE = /\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+);/g;
 const BRACKETED_TRUNCATION = /\[(?:\d+ more lines? not shown|(?:content|output) truncated)(?:\s*[:,;–-][^\]\n]*)?\][ \t]*$/im;
 const TRUNCATION_LINE = /^[ \t]*(?:(?:warning|note):[ \t]*)?(?:content|output) truncated\b(?=[ \t]*(?:$|[.:;(–-]|(?:to|at|after|by)\b))/im;
+const MAX_DELIVERED_TEXT_ENTRIES = 160;
+const MAX_DELIVERED_TEXT_ENTRY_CHARS = 128 * 1024;
+const MAX_DELIVERED_TEXT_TOTAL_CHARS = 2 * 1024 * 1024; // ~4 MB in UTF-16
 const deliveredTextCache = new Map<string, string>();
+let deliveredTextTotalChars = 0;
 
 function rememberDeliveredText(callId: string, text: string): void {
   if (!callId || !text) return;
-  if (deliveredTextCache.size >= 160) { const first = deliveredTextCache.keys().next().value; if (first) deliveredTextCache.delete(first); }
-  deliveredTextCache.set(callId, text);
+  const bounded = text.length > MAX_DELIVERED_TEXT_ENTRY_CHARS ? text.slice(0, MAX_DELIVERED_TEXT_ENTRY_CHARS) : text;
+  const prev = deliveredTextCache.get(callId);
+  if (prev !== undefined) { deliveredTextTotalChars -= prev.length; deliveredTextCache.delete(callId); }
+  while (deliveredTextCache.size >= MAX_DELIVERED_TEXT_ENTRIES || (deliveredTextCache.size > 0 && deliveredTextTotalChars + bounded.length > MAX_DELIVERED_TEXT_TOTAL_CHARS)) {
+    const first = deliveredTextCache.keys().next().value;
+    if (first === undefined) break;
+    deliveredTextTotalChars -= deliveredTextCache.get(first)?.length ?? 0;
+    deliveredTextCache.delete(first);
+  }
+  deliveredTextCache.set(callId, bounded);
+  deliveredTextTotalChars += bounded.length;
 }
 
 export function extractTruncationMeta(rawText: string, details?: Record<string, unknown>, argsRec?: Record<string, unknown>): {

@@ -178,7 +178,8 @@ export function buildStageCompanionTools(
     onLocalChecklistUpdated?: (cl: { acceptance: string[]; constraints: string[] }) => void;
   },
 ): any[] {
-  const kit = schemaKit(pi), getCtx = (): RoleStepContext => opts?.getStepCtx?.() ?? stepCtx;
+  const kit = schemaKit(pi), fallbackCtx = opts?.getStepCtx ? undefined : stepCtx;
+  const getCtx = (): RoleStepContext => opts?.getStepCtx?.() ?? fallbackCtx!;
   const tools: any[] = [{
     name: "enhance_mandate", label: "Stage Mandate, Epistemic & Flow Board", loadMode: "essential",
     description: "Read the Mandate, save a stage draft or local checklist, update epistemic items, use the Flow Board, or query an archived stage.",

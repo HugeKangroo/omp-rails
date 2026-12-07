@@ -50,9 +50,12 @@ function pageMatches(bytes: Buffer, lines: string[], first: number) {
   return [":", ": ", "|"].some(sep => actual.every((line, i) => lines[i] === String(first + i) + sep + line));
 }
 
+const MAX_READ_COVERAGE_BYTES = 16 * 1024 * 1024;
+
 // Compare the shown page and hash the complete raw file on the same descriptor.
 // A historical result without a start event can establish precisely the bytes it shows.
 export function verifyReadRange(file: string, version: string, byteSize: number, output: string, meta: ReadRangeMeta): ReadRange | undefined {
+  if (byteSize > MAX_READ_COVERAGE_BYTES) return;
   const shown = displayedPage(output, meta);
   if (!shown) return;
   const { first, last } = shown;
@@ -71,18 +74,20 @@ export function verifyReadRange(file: string, version: string, byteSize: number,
       const chunk = buffer.subarray(0, size);
       hash.update(chunk);
       lastByte = chunk[size - 1]!;
-      let pos = 0;
+      let pos = 0, spanStart = -1, spanEnd = -1;
       while (pos < size) {
         const lf = chunk.indexOf(10, pos);
         const end = lf < 0 ? size : lf + 1;
         if (line >= first && line <= last) {
           pageBytes += end - pos;
           if (pageBytes > pageLimit) return;
-          page.push(Buffer.from(chunk.subarray(pos, end)));
+          if (spanStart < 0) spanStart = pos;
+          spanEnd = end;
         }
         if (lf >= 0) line++;
         pos = end;
       }
+      if (spanStart >= 0 && spanEnd > spanStart) page.push(Buffer.from(chunk.subarray(spanStart, spanEnd)));
     }
     const actualTotal = lastByte === 10 || lastByte === -1 ? line - 1 : line;
     const range = { first, last, total: actualTotal };

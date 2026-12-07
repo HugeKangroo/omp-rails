@@ -7,10 +7,10 @@ import type { FlowBoardEntry, FlowBoardKind, FlowLeaseMode } from "./graph-types
 import type { Mandate, PersistedFlowCheckpoint } from "./types.ts";
 import { checkpointSettlementKey, enqueueSettlementOutboxTx, OUTBOX_SETTLEABLE_STATUSES } from "./store-outbox.ts";
 import {
-  buildLiveTtlTakeoverReason, computeLeaseExpiresIso, DEFAULT_LEASE_TTL_MS, hasTable, inferStoreCwd, isLeaseHolderAlive,
+  buildLiveTtlTakeoverReason, computeLeaseExpiresIso, DEFAULT_LEASE_TTL_MS, hasCol, hasTable, inferStoreCwd, isLeaseHolderAlive,
   isLiveOwnerTtlTakeover, isProcessAliveWithToken, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery,
   type MandateRow, MAX_ARCHIVED_FLOW_RUNS, mergeSteerLists, mergeSteersIntoSnapshotJson, mutateMachineStateForInterrupt,
-  mutateSnapshotForInterrupt, parseSnapshotObjectOrThrow, ProjectBusyError, type ProjectFlowLease, safeParseObject,
+  mutateSnapshotForInterrupt, parseSnapshotObjectOrThrow, ProjectBusyError, type ProjectFlowLease, safeParseArray, safeParseObject,
   type SaveFlowCheckpointOptions, toFlowCheckpoint, toLease, toMandate,
 } from "./store-schema.ts";
 
@@ -248,17 +248,43 @@ export function runCompleteMandateTx(db: Database, id: string, ts: string, expec
   return toMandate({ ...existing, status: "completed", updated_at: ts });
 }
 
+export function getFlowSummaryRevisionQuery(db: Database, migrated: boolean): string {
+  if (!hasTable(db, "flow_runs")) return "0::0::0::0";
+  const verExpr = migrated || hasCol(db, "flow_runs", "state_version") ? "COALESCE(SUM(COALESCE(state_version, 0)), 0)" : "0";
+  const pendExpr = migrated || hasCol(db, "flow_runs", "has_pending_verification") ? "COALESCE(SUM(COALESCE(has_pending_verification, 0)), 0)" : "0";
+  const delExpr = migrated || hasCol(db, "flow_runs", "delivered_event_key")
+    ? "SUM(CASE WHEN settled_event_key IS NOT NULL AND (delivered_event_key IS NULL OR delivered_event_key != settled_event_key) THEN 1 ELSE 0 END)"
+    : "0";
+  const fr = db.query(`SELECT COUNT(*) AS c, COALESCE(MAX(updated_at), '') AS u, ${verExpr} AS v, ${pendExpr} AS p, COALESCE(${delExpr}, 0) AS d FROM flow_runs`)
+    .get() as { c: number; u: string; v: number; p: number; d: number } | null;
+  const m = hasTable(db, "mandates")
+    ? (db.query("SELECT COUNT(*) AS c, COALESCE(SUM(rev), 0) AS r, COALESCE(MAX(updated_at), '') AS u FROM mandates").get() as { c: number; r: number; u: string } | null)
+    : null;
+  const ob = hasTable(db, "flow_settlement_outbox")
+    ? (db.query("SELECT COUNT(*) AS c FROM flow_settlement_outbox WHERE status != 'delivered'").get() as { c: number } | null)
+    : null;
+  const st = hasTable(db, "flow_steers")
+    ? (db.query("SELECT COUNT(*) AS c FROM flow_steers").get() as { c: number } | null)
+    : null;
+  return `${fr?.c ?? 0}:${fr?.u ?? ""}:${fr?.v ?? 0}:${fr?.p ?? 0}:${fr?.d ?? 0}|${m?.c ?? 0}:${m?.r ?? 0}:${m?.u ?? ""}|${ob?.c ?? 0}|${st?.c ?? 0}`;
+}
+
 export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoint, options?: SaveFlowCheckpointOptions): PersistedFlowCheckpoint | null {
   assertNoCleanup(db, cp.flowId);
   const strict = options?.expectedLeaseToken !== undefined || options?.expectedStateVersion !== undefined;
   const hasExplicitToken = options?.expectedLeaseToken !== undefined || cp.leaseToken !== undefined;
   const callerToken = options?.expectedLeaseToken !== undefined ? options.expectedLeaseToken : (cp.leaseToken ?? null);
   const activeLease = findFlowLeaseRow(db, cp.flowId) ?? findActiveProjectLeaseRow(db);
-  const existingRow = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(cp.flowId) as Record<string, unknown> | null;
+  const existingRow = db.query(
+    "SELECT state_version, lease_token, owner_pid, status, lease_mode, verified_source_flow_id, origin_session_id, "
+    + "reviser_session_ids, settled_event_key, waiting_question_key, waiting_user_msg_count, waiting_last_user_turn_key, "
+    + "waiting_consumed_turn_key FROM flow_runs WHERE flow_id = ?",
+  ).get(cp.flowId) as Record<string, unknown> | null;
   const leaseLive = Boolean(activeLease && isLeaseHolderAlive(activeLease));
   const refuse = (actualTok: string | null, actualPid: number | null, msg?: string): PersistedFlowCheckpoint | null => {
     if (strict) throw new LeaseLostError({ flowId: cp.flowId, expectedLeaseToken: callerToken, actualLeaseToken: actualTok, actualOwnerPid: actualPid, ...(msg ? { message: msg } : {}) });
-    return existingRow ? toFlowCheckpoint(existingRow, listFlowSteersQuery(db, cp.flowId)) : null;
+    const fullRow = existingRow ? db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(cp.flowId) as Record<string, unknown> | null : null;
+    return fullRow ? toFlowCheckpoint(fullRow, listFlowSteersQuery(db, cp.flowId)) : null;
   };
   if (options?.expectedLeaseToken !== undefined) {
     if (options.expectedLeaseToken !== null) {
@@ -275,12 +301,17 @@ export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoin
   }
   const nextVer = existingRow ? Number(existingRow.state_version ?? 0) + 1 : Math.max(1, cp.stateVersion ?? 1);
   const savedLeaseTok = cp.status === "running" ? (callerToken ?? (activeLease?.flow_id === cp.flowId ? activeLease.lease_token : null)) : null;
-  const mergedSteers = mergeSteerLists(cp.userSteers ?? [], listFlowSteersQuery(db, cp.flowId));
+  const dbSteers = listFlowSteersQuery(db, cp.flowId);
+  const mergedSteers = mergeSteerLists(cp.userSteers ?? [], dbSteers);
   const nextSnap = mergedSteers.length > 0 ? mergeSteersIntoSnapshotJson(cp.snapshotJson, mergedSteers) : cp.snapshotJson;
   const steersJson = cp.userSteers !== undefined || mergedSteers.length > 0 ? JSON.stringify(mergedSteers) : null;
   db.query("INSERT INTO flow_runs (flow_id, mandate_id, goal, cwd, role_chain, status, current_index, repair_round, last_handoff_id, max_repair_rounds, snapshot_json, owner_pid, owner_start_token, lease_token, state_version, next_stage_seq, last_rejection_sig, user_steers, graph_spec_json, machine_state_json, lease_mode, has_pending_verification, verified_source_flow_id, origin_session_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(flow_id) DO UPDATE SET mandate_id=excluded.mandate_id, goal=excluded.goal, cwd=excluded.cwd, role_chain=excluded.role_chain, status=excluded.status, current_index=excluded.current_index, repair_round=excluded.repair_round, last_handoff_id=excluded.last_handoff_id, max_repair_rounds=excluded.max_repair_rounds, snapshot_json=excluded.snapshot_json, owner_pid=excluded.owner_pid, owner_start_token=excluded.owner_start_token, lease_token=excluded.lease_token, state_version=excluded.state_version, next_stage_seq=excluded.next_stage_seq, last_rejection_sig=excluded.last_rejection_sig, user_steers=excluded.user_steers, graph_spec_json=COALESCE(excluded.graph_spec_json, flow_runs.graph_spec_json), machine_state_json=COALESCE(excluded.machine_state_json, flow_runs.machine_state_json), lease_mode=COALESCE(excluded.lease_mode, flow_runs.lease_mode), has_pending_verification=excluded.has_pending_verification, verified_source_flow_id=COALESCE(excluded.verified_source_flow_id, flow_runs.verified_source_flow_id), origin_session_id=COALESCE(excluded.origin_session_id, flow_runs.origin_session_id), updated_at=excluded.updated_at")
     .run(cp.flowId, cp.mandateId, cp.goal, cp.cwd ?? null, JSON.stringify(cp.roleChain), cp.status, cp.currentIndex, cp.repairRound, cp.lastHandoffId, cp.maxRepairRounds, nextSnap, cp.ownerPid ?? null, cp.ownerStartToken ?? null, savedLeaseTok, nextVer, cp.nextStageSeq ?? null, cp.lastRejectionSig ?? null, steersJson, cp.graphSpecJson ?? null, cp.machineStateJson ?? null, cp.leaseMode ?? null, cp.hasPendingVerification ? 1 : 0, cp.verifiedSourceFlowId ?? null, cp.originSessionId ?? null, cp.updatedAt);
+  const knownSteerIds = dbSteers.length > 0 ? new Set(dbSteers.map((s) => s.steerId).filter(Boolean)) : null;
+  let hasInlineSteer = false;
   for (const s of cp.userSteers ?? []) {
+    if (!s.steerId?.trim()) hasInlineSteer = true;
+    else if (knownSteerIds?.has(s.steerId.trim())) continue;
     const sid = s.steerId?.trim() || `steer-inline-${createHash("sha256").update(`${cp.flowId}\0${s.createdAt}\0${s.targetRole ?? ""}\0${s.text}`).digest("hex").slice(0, 16)}`;
     db.query(`INSERT OR IGNORE INTO flow_steers (steer_id, flow_id, text, target_role, source, evidence_ref, reply_to, created_at, consumed_at, consumed_by_stage)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(sid, cp.flowId, s.text, s.targetRole ?? null, s.source ?? null, s.evidenceRef ?? null,
@@ -322,7 +353,34 @@ export function runSaveFlowCheckpointTx(db: Database, cp: PersistedFlowCheckpoin
     const canRelease = hasExplicitToken ? activeLease.lease_token === callerToken : activeLease.owner_pid === process.pid;
     if (canRelease) releaseScopedLeaseQuery(db, cp.flowId, hasExplicitToken ? callerToken : undefined);
   }
-  runEvictArchivedFlowsTx(db, cp.flowId, MAX_ARCHIVED_FLOW_RUNS);
+  if (cp.status !== "running" || !existingRow) runEvictArchivedFlowsTx(db, cp.flowId, MAX_ARCHIVED_FLOW_RUNS);
+  if (cp.status === "running" && !ob && !hasInlineSteer && (!existingRow || (cp.graphSpecJson !== undefined && cp.machineStateJson !== undefined))) {
+    const effLeaseMode = cp.leaseMode ?? (existingRow?.lease_mode != null ? String(existingRow.lease_mode) as FlowLeaseMode : undefined);
+    const effVerifiedSrc = cp.verifiedSourceFlowId ?? (existingRow?.verified_source_flow_id != null ? String(existingRow.verified_source_flow_id) : undefined);
+    const effOrigin = cp.originSessionId ?? (existingRow?.origin_session_id != null ? String(existingRow.origin_session_id) : undefined);
+    return {
+      flowId: cp.flowId, mandateId: cp.mandateId, goal: cp.goal, ...(cp.cwd != null ? { cwd: cp.cwd } : {}),
+      roleChain: cp.roleChain, status: cp.status, currentIndex: cp.currentIndex, repairRound: cp.repairRound,
+      lastHandoffId: cp.lastHandoffId, maxRepairRounds: cp.maxRepairRounds, snapshotJson: nextSnap, updatedAt: cp.updatedAt,
+      ...(cp.ownerPid != null ? { ownerPid: cp.ownerPid } : {}), ...(cp.ownerStartToken != null ? { ownerStartToken: cp.ownerStartToken } : {}),
+      ...(savedLeaseTok != null ? { leaseToken: savedLeaseTok } : {}), stateVersion: nextVer,
+      ...(cp.nextStageSeq != null ? { nextStageSeq: cp.nextStageSeq } : {}),
+      ...(cp.lastRejectionSig != null ? { lastRejectionSig: cp.lastRejectionSig } : {}),
+      ...(steersJson !== null ? { userSteers: mergedSteers } : {}),
+      ...(cp.graphSpecJson != null ? { graphSpecJson: cp.graphSpecJson } : {}),
+      ...(cp.machineStateJson != null ? { machineStateJson: cp.machineStateJson } : {}),
+      ...(effLeaseMode !== undefined ? { leaseMode: effLeaseMode } : {}),
+      hasPendingVerification: Boolean(cp.hasPendingVerification),
+      ...(effVerifiedSrc !== undefined ? { verifiedSourceFlowId: effVerifiedSrc } : {}),
+      ...(effOrigin !== undefined ? { originSessionId: effOrigin } : {}),
+      ...(existingRow?.reviser_session_ids != null ? { reviserSessionIds: safeParseArray<string>(String(existingRow.reviser_session_ids)) } : {}),
+      ...(existingRow?.settled_event_key != null ? { settledEventKey: String(existingRow.settled_event_key) } : {}),
+      ...(existingRow?.waiting_question_key != null ? { waitingQuestionKey: String(existingRow.waiting_question_key) } : {}),
+      ...(existingRow?.waiting_user_msg_count != null ? { waitingUserMsgCount: Number(existingRow.waiting_user_msg_count) } : {}),
+      ...(existingRow?.waiting_last_user_turn_key != null ? { waitingLastUserTurnKey: String(existingRow.waiting_last_user_turn_key) } : {}),
+      ...(existingRow?.waiting_consumed_turn_key != null ? { waitingConsumedTurnKey: String(existingRow.waiting_consumed_turn_key) } : {}),
+    };
+  }
   const row = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(cp.flowId) as Record<string, unknown> | null;
   return row ? toFlowCheckpoint(row, listFlowSteersQuery(db, cp.flowId)) : cp;
 }

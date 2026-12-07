@@ -27,30 +27,49 @@ export interface StageTranscriptInput {
   maxRetainedFlows?: number;
 }
 
+const MAX_TOOL_RESULT_CHARS = 4_000;
+const clipToolText = (s: string): string => (s.length > MAX_TOOL_RESULT_CHARS ? `${s.slice(0, MAX_TOOL_RESULT_CHARS)}…[truncated ${s.length - MAX_TOOL_RESULT_CHARS} chars]` : s);
+
+function sanitizeContentPart(p: any, isToolResult: boolean): Record<string, unknown> {
+  if (typeof p === "string") return { type: "text", text: isToolResult ? clipToolText(p) : p };
+  if (!p || typeof p !== "object") return { type: "unknown", value: String(p) };
+  if (p.type === "text" && typeof p.text === "string") return { type: "text", text: isToolResult ? clipToolText(p.text) : p.text };
+  if (p.type === "toolCall") {
+    return { type: "toolCall", id: p.id, name: p.name ?? p.toolName, args: p.arguments ?? p.input ?? p.args };
+  }
+  if ((p.type === "image" || p.type === "image_url") || (typeof p.data === "string" && p.data.length > 512)) {
+    const rawLen = typeof p.data === "string" ? p.data.length : (typeof p.image_url?.url === "string" ? p.image_url.url.length : 0);
+    return {
+      type: typeof p.type === "string" ? p.type : "binary",
+      ...(typeof p.mimeType === "string" ? { mimeType: p.mimeType } : {}),
+      ...(rawLen > 0 ? { omittedBase64Chars: rawLen } : {}),
+    };
+  }
+  return p as Record<string, unknown>;
+}
+
 function summarizeMessageItem(msg: any): Record<string, unknown> {
   if (!msg || typeof msg !== "object") return { raw: String(msg ?? "") };
   const role = typeof msg.role === "string" ? msg.role : "unknown";
+  const isToolResult = role === "toolResult";
   if (typeof msg.content === "string") {
-    return { role, text: msg.content };
+    return {
+      role,
+      ...(isToolResult && typeof msg.toolCallId === "string" ? { toolCallId: msg.toolCallId } : {}),
+      ...(typeof msg.toolName === "string" ? { toolName: msg.toolName } : {}),
+      text: isToolResult ? clipToolText(msg.content) : msg.content,
+    };
   }
   if (Array.isArray(msg.content)) {
-    const parts = msg.content.map((p: any) => {
-      if (typeof p === "string") return { type: "text", text: p };
-      if (!p || typeof p !== "object") return { type: "unknown", value: String(p) };
-      if (p.type === "text" && typeof p.text === "string") return { type: "text", text: p.text };
-      if (p.type === "toolCall") {
-        return {
-          type: "toolCall",
-          id: p.id,
-          name: p.name ?? p.toolName,
-          args: p.arguments ?? p.input ?? p.args,
-        };
-      }
-      return p;
-    });
-    return { role, ...(typeof msg.toolName === "string" ? { toolName: msg.toolName } : {}), parts };
+    const parts = msg.content.map((p: any) => sanitizeContentPart(p, isToolResult));
+    return {
+      role,
+      ...(isToolResult && typeof msg.toolCallId === "string" ? { toolCallId: msg.toolCallId } : {}),
+      ...(typeof msg.toolName === "string" ? { toolName: msg.toolName } : {}),
+      parts,
+    };
   }
-  if (role === "toolResult") {
+  if (isToolResult) {
     const rawOut = typeof msg.output === "string"
       ? msg.output
       : typeof msg.text === "string"
@@ -62,7 +81,7 @@ function summarizeMessageItem(msg: any): Record<string, unknown> {
       toolName: msg.toolName,
       isError: Boolean(msg.isError),
       ...(typeof msg.exitCode === "number" ? { exitCode: msg.exitCode } : {}),
-      ...(rawOut !== undefined ? { output: rawOut.slice(0, 4_000) } : {}),
+      ...(rawOut !== undefined ? { output: clipToolText(rawOut) } : {}),
     };
   }
   return msg as Record<string, unknown>;

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
 import path from "node:path";
 import { hashFileExactSync, verifyArtifactDigest, type SnapshotEntry } from "../core/fs.ts";
 import type {
@@ -28,13 +28,14 @@ export function backupProtectedMediaBaselines(cwd: string, scopeText: string, ba
   if (!baseline || !hasOriginalMediaProtectionIntent(scopeText)) return;
   const dir = path.join(cwd, ".omp-enhance", "baselines");
   for (const [relPath, entry] of baseline) {
-    if (!CREATIVE_MEDIA_EXT_RE.test(relPath) || entry.byteSize > MAX_PROTECTED_BACKUP_BYTES) continue;
+    if (!CREATIVE_MEDIA_EXT_RE.test(relPath) || entry.byteSize > MAX_PROTECTED_BACKUP_BYTES || entry.digestKind === "symlink") continue;
+    const dest = path.join(dir, `${entry.sha256}${path.extname(relPath).toLowerCase()}`);
+    if (existsSync(dest)) continue;
     const src = path.resolve(cwd, relPath); if (!existsSync(src)) continue;
     try {
-      if (entry.digestKind === "symlink" || !verifyArtifactDigest(src, entry, { requireStrongHash: true }).ok) continue;
+      if (!verifyArtifactDigest(src, entry, { requireStrongHash: true }).ok) continue;
       mkdirSync(dir, { recursive: true });
-      const dest = path.join(dir, `${entry.sha256}${path.extname(relPath).toLowerCase()}`);
-      if (!existsSync(dest)) copyFileSync(src, dest);
+      copyFileSync(src, dest);
     } catch {}
   }
 }
@@ -189,17 +190,34 @@ function parseExpectedMediaSpecs(clause: string, isVideo: boolean): ExpectedMedi
   return Object.keys(spec).length > 0 ? spec : null;
 }
 function inspectWavHeader(absPath: string, relPath: string, criterion: string): MeasuredMediaSpec {
-  const buf = readFileSync(absPath);
-  if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") throw new Error(`Deliverable "${relPath}" is not a valid RIFF/WAVE file for "${criterion}".`);
-  let channels: number | undefined, sampleRate: number | undefined, byteRate: number | undefined, dataSize: number | undefined, off = 12;
-  while (off + 8 <= buf.length) {
-    const id = buf.toString("ascii", off, off + 4), size = buf.readUInt32LE(off + 4);
-    if (id === "fmt " && off + 24 <= buf.length) { channels = buf.readUInt16LE(off + 10); sampleRate = buf.readUInt32LE(off + 12); byteRate = buf.readUInt32LE(off + 16); }
-    else if (id === "data") dataSize = Math.min(size, Math.max(0, buf.length - (off + 8)));
-    off += 8 + size + (size % 2);
-  }
-  if (!channels || !sampleRate || !byteRate || dataSize === undefined) throw new Error(`Deliverable "${relPath}" has incomplete WAV fmt/data chunks for "${criterion}".`);
-  return { durationSec: dataSize / byteRate, sampleRate, channels, hasAudio: true };
+  const fd = openSync(absPath, "r");
+  try {
+    const fileSize = fstatSync(fd).size;
+    if (fileSize < 44) throw new Error(`Deliverable "${relPath}" is not a valid RIFF/WAVE file for "${criterion}".`);
+    const head = Buffer.allocUnsafe(12);
+    if (readSync(fd, head, 0, 12, 0) < 12 || head.toString("ascii", 0, 4) !== "RIFF" || head.toString("ascii", 8, 12) !== "WAVE") {
+      throw new Error(`Deliverable "${relPath}" is not a valid RIFF/WAVE file for "${criterion}".`);
+    }
+    let channels: number | undefined, sampleRate: number | undefined, byteRate: number | undefined, dataSize: number | undefined, off = 12;
+    const hdr = Buffer.allocUnsafe(24);
+    while (off + 8 <= fileSize) {
+      if (readSync(fd, hdr, 0, 8, off) < 8) break;
+      const id = hdr.toString("ascii", 0, 4), size = hdr.readUInt32LE(4);
+      if (id === "fmt " && off + 24 <= fileSize && readSync(fd, hdr, 8, 16, off + 8) === 16) {
+        channels = hdr.readUInt16LE(10); sampleRate = hdr.readUInt32LE(12); byteRate = hdr.readUInt32LE(16);
+      } else if (id === "data") {
+        dataSize = Math.min(size, Math.max(0, fileSize - (off + 8)));
+      }
+      if (channels && sampleRate && byteRate && dataSize !== undefined) break;
+      const step = 8 + size + (size % 2);
+      if (step <= 0) break;
+      off += step;
+    }
+    if (!channels || !sampleRate || !byteRate || dataSize === undefined) {
+      throw new Error(`Deliverable "${relPath}" has incomplete WAV fmt/data chunks for "${criterion}".`);
+    }
+    return { durationSec: dataSize / byteRate, sampleRate, channels, hasAudio: true };
+  } finally { closeSync(fd); }
 }
 const parseFraction = (raw: unknown): number | undefined => {
   if (typeof raw !== "string" || !raw.trim()) return undefined;

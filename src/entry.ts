@@ -63,7 +63,11 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
     pi.on(lifecycleEvent, (ev: unknown, ctx: any) => {
       // Rebuild from the selected branch; a fork or tree move can jump before the summary.
       const sid = sessionKey(ctx);
-      if (lifecycleEvent === "session_switch") compactedSessions.clear();
+      if (lifecycleEvent === "session_switch") {
+        compactedSessions.clear();
+        const prevSid = hub.getWorkspace(ctx).lastSessionId;
+        if (prevSid && prevSid !== sid) { hub.getWorkspace(ctx).trackers.delete(prevSid); fgWorkflow.reset(prevSid); }
+      }
       if (lifecycleEvent !== "session_start") fgWorkflow.reset(sid);
       const branch = ctx?.sessionManager?.getBranch?.();
       if (Array.isArray(branch)) {

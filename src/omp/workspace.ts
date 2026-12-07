@@ -225,6 +225,7 @@ export interface ManagedWorkspace extends WorkspaceRuntime {
   rolesBySession: Map<string, string | null>; baselines: SessionBaselineManager;
   lastSessionId?: string; lastBranchOverrideSig?: string; lastAppliedRoleSig?: string;
   syncSessionLifecycle(ctx: any): Promise<void>;
+  disposeFlowSessions(flowId?: string): Promise<void>;
   shutdown(): Promise<void>;
 }
 
@@ -579,6 +580,9 @@ export function createManagedWorkspace(
       const receipt = { resumed: true, flowId: plan.flowId, cwd, startIndex: plan.startIndex, background: true, status: "running", roleChain: plan.roleChain } as const;
       void p.catch(() => {});
       return receipt;
+    },
+    disposeFlowSessions: async (flowId?: string) => {
+      try { if (flowId) await sessionPool.disposeFlow(flowId); else await sessionPool.disposeAll(); } catch {}
     },
     shutdown: async () => {
       try { room.dispose(); } catch {}

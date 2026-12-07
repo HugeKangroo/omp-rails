@@ -1,6 +1,7 @@
 import { reserveSyncResult } from "./settlement-receipts.ts";
 import { randomUUID } from "node:crypto";
 import { recordDiagnostic } from "../core/diagnostics.ts";
+import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import { currentSettlement, historicalSettlementReport, OUTBOX_SETTLEABLE_STATUSES } from "../core/store-outbox.ts";
 import type { PendingInputClassification } from "../core/types.ts";
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
@@ -334,19 +335,23 @@ ${String(error)}`;
     const key = `${input.sessionId}::${input.flowId}`;
     const prev = this.remoteWatches.get(key);
     if (prev) { clearInterval(prev.timer); this.remoteWatches.delete(key); }
-    let emptyTicks = 0;
+    let emptyTicks = 0, staleRevTicks = 0;
+    const startedAt = Date.now(), MAX_REMOTE_WATCH_MS = 30 * 60 * 1000;
+    const stop = () => { clearInterval(timer); this.remoteWatches.delete(key); };
     const timer = setInterval(() => {
-      if (input.ws.store.isClosed()) { clearInterval(timer); this.remoteWatches.delete(key); return; }
-      const cp = input.ws.store.getFlowCheckpoint(input.flowId);
-      if (!cp || cp.status === "running") return;
+      if (input.ws.store.isClosed() || Date.now() - startedAt > MAX_REMOTE_WATCH_MS) { stop(); return; }
+      const rawCp = input.ws.store.getFlowCheckpoint(input.flowId);
+      if (!rawCp) { if (++emptyTicks >= 6) stop(); return; }
+      const cp = rawCp.status === "running" ? projectDeadCheckpointAsInterrupted(rawCp) : rawCp;
+      if (cp.status === "running") return;
       const mandate = input.ws.store.getMandate(cp.mandateId);
-      if (mandate && mandate.rev < input.minRev) return;
+      if (mandate && mandate.rev < input.minRev) {
+        if (++staleRevTicks >= 25) stop();
+        return;
+      }
       const built = input.buildReport(input.ws, input.flowId);
       const handled = built ? input.onSettled({ flowId: input.flowId, ...built }) : false;
-      if (handled !== false || ++emptyTicks >= 6) {
-        clearInterval(timer);
-        this.remoteWatches.delete(key);
-      }
+      if (handled !== false || ++emptyTicks >= 6) stop();
     }, 200);
     timer.unref?.();
     this.remoteWatches.set(key, { flowId: input.flowId, sessionId: input.sessionId, ws: input.ws, minRev: input.minRev, timer });

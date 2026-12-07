@@ -13,6 +13,7 @@ import { aggregatePendingVerification, CREATIVE_MEDIA_EXT_RE } from "../flow/han
 import { flowStatusPriorityRank, projectFlowVerification } from "../flow/outcome-projection.ts";
 import { getEffectiveMandateAcceptance, getEffectiveMandateConstraints } from "../flow/handoff-coverage.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
+import { flowSnapshotSignature } from "../flow/state-helpers.ts";
 import { projectReportDelivery } from "./delivery-projection.ts";
 import { reportInventory, type LiveMediaArtifact } from "./delivery-inventory.ts";
 import { annotateOutboxReportWithLiveDrift } from "./cross-flow-lineage.ts";
@@ -30,23 +31,46 @@ function summaryPriorityRank(summary: HubFlowSummary): number {
   });
 }
 
+const workspaceFlowSummaryCache = new WeakMap<
+  ManagedWorkspace,
+  { rev: string; checkedAt: number; hasRemoteRunning: boolean; summaries: HubFlowSummary[] }
+>();
+
 export function collectAllWorkspaceFlowSummaries(workspaces: Iterable<ManagedWorkspace>): HubFlowSummary[] {
-  const out: HubFlowSummary[] = [], seen = new Set<string>();
+  const out: HubFlowSummary[] = [], globalSeen = new Set<string>(), now = Date.now();
   for (const ws of workspaces) {
-    let emitted = 0;
     const roomSnap = ws.room.getSnapshot();
-    if (ws.room.hasActiveLeaseOwnership() && roomSnap.flowId) {
-      out.push(toFlowSummary(ws.cwd, roomSnap, ws.room.isResumable()));
+    const hasLease = ws.room.hasActiveLeaseOwnership();
+    const storeRev = !ws.store.isClosed() ? ws.store.getFlowRunsRevision() : "closed";
+    const rev = `${storeRev}::${hasLease}::${flowSnapshotSignature(roomSnap)}`;
+    const cached = workspaceFlowSummaryCache.get(ws);
+    if (cached && cached.rev === rev && (!cached.hasRemoteRunning || now - cached.checkedAt < 1_000)) {
+      for (const s of cached.summaries) {
+        if (s.flowId && globalSeen.has(s.flowId)) continue;
+        if (s.flowId) globalSeen.add(s.flowId);
+        out.push(s);
+      }
+      continue;
+    }
+    const wsOut: HubFlowSummary[] = [], seen = new Set<string>();
+    let emitted = 0;
+    if (hasLease && roomSnap.flowId) {
+      wsOut.push(toFlowSummary(ws.cwd, roomSnap, ws.room.isResumable()));
       seen.add(roomSnap.flowId); emitted += 1;
     }
     const recentCps = !ws.store.isClosed() ? ws.store.listFlowCheckpoints(20) : [];
     const openCps = !ws.store.isClosed() ? ws.store.listOpenActionableCheckpoints() : [];
     const mergedCps = [...recentCps], cpSeen = new Set(recentCps.map((c) => c.flowId));
     for (const ocp of openCps) if (!cpSeen.has(ocp.flowId)) { cpSeen.add(ocp.flowId); mergedCps.push(ocp); }
+    const mandateAccCache = new Map<string, readonly string[] | undefined>();
     const parsed = mergedCps.map((raw) => {
       const cp = raw.status === "running" ? projectDeadCheckpointAsInterrupted(raw) : raw;
       const snap = snapshotFromCheckpoint(cp, ws.cwd);
-      const acc = !ws.store.isClosed() && cp.mandateId ? ws.store.getMandate(cp.mandateId)?.acceptance : undefined;
+      let acc: readonly string[] | undefined;
+      if (!ws.store.isClosed() && cp.mandateId) {
+        if (mandateAccCache.has(cp.mandateId)) acc = mandateAccCache.get(cp.mandateId);
+        else { acc = ws.store.getMandate(cp.mandateId)?.acceptance; mandateAccCache.set(cp.mandateId, acc); }
+      }
       return { cp, summary: toFlowSummary(ws.cwd, cp.status === "running" ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap, isCheckpointResumable(cp), acc) };
     });
     const sourceByFlow = new Map<string, string>(), closed = new Set<string>();
@@ -61,11 +85,18 @@ export function collectAllWorkspaceFlowSummaries(workspaces: Iterable<ManagedWor
       if (seen.has(cp.flowId)) continue;
       const isOpenFollowUp = summary.status === "completed" && summary.deliveryState === "pending_verification" && !closed.has(cp.flowId);
       if (emitted === 0 || cp.status === "running" || cp.status === "waiting_input" || cp.status === "interrupted" || isOpenFollowUp) {
-        out.push(isOpenFollowUp ? { ...summary, pendingFollowUp: true } : summary);
+        wsOut.push(isOpenFollowUp ? { ...summary, pendingFollowUp: true } : summary);
         seen.add(cp.flowId); emitted += 1;
       }
     }
-    if (emitted === 0) out.push(toFlowSummary(ws.cwd, roomSnap, ws.room.isResumable()));
+    if (emitted === 0) wsOut.push(toFlowSummary(ws.cwd, roomSnap, ws.room.isResumable()));
+    const hasRemoteRunning = wsOut.some((s) => s.status === "running" && Boolean(s.remoteOwnerPid));
+    workspaceFlowSummaryCache.set(ws, { rev, checkedAt: now, hasRemoteRunning, summaries: wsOut });
+    for (const s of wsOut) {
+      if (s.flowId && globalSeen.has(s.flowId)) continue;
+      if (s.flowId) globalSeen.add(s.flowId);
+      out.push(s);
+    }
   }
   return out.sort((a, b) => summaryPriorityRank(a) - summaryPriorityRank(b));
 }

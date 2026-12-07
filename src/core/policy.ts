@@ -8,8 +8,8 @@ import path from "node:path";
 import type { ConsultationRecord, HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
 import { extractExternalSourcesFromTool, extractSubagentReceiptMeta, extractTruncationMeta } from "./external-sources.ts";
 import {
-  captureReadToolDigests, computeSnapshotFingerprint, isExplicitBashWriteTarget,
-  matchesGlobList, resolveSafeTargetRealpath,
+  captureReadToolDigests, computeSnapshotFingerprint, DEFAULT_SKIP_DIRS, isExplicitBashWriteTarget,
+  matchesGlobList, resolveSafeTargetRealpath, resolveWorkspaceRealpath,
   snapshotConfigIntegrity, snapshotSinglePathSync, snapshotWorkspace, type SnapshotEntry,
 } from "./fs.ts";
 import { checkStageHygieneGuard, classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext } from "./capabilities.ts";
@@ -241,14 +241,15 @@ function validateWriteTarget(cwd: string, rawTarget: string, role: RoleSpec): { 
   }
 
   if (existsSync(resolvedBase.resolvedPath)) {
+    const realCwd = resolveWorkspaceRealpath(cwd);
     const stack = [resolvedBase.resolvedPath];
     while (stack.length > 0) {
       const dir = stack.pop()!;
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (entry.name === ".git" || entry.name === "node_modules" || entry.name === ".omp-enhance") continue;
-        const full = path.join(dir, entry.name), safe = resolveSafeTargetRealpath(cwd, full);
+        if (DEFAULT_SKIP_DIRS.has(entry.name)) continue;
+        const full = path.join(dir, entry.name), safe = resolveSafeTargetRealpath(cwd, full, realCwd);
         if (safe.escapesWorkspace) return { block: true, reason: `Symlink "${safe.relPath}" inside "${subRoot}" escapes workspace.` };
-        const checkPath = isExistingDir(safe.resolvedPath) ? `${safe.relPath}/__probe__` : safe.relPath;
+        const checkPath = entry.isDirectory() || (entry.isSymbolicLink() && isExistingDir(safe.resolvedPath)) ? `${safe.relPath}/__probe__` : safe.relPath;
         if (matchesGlobList(safe.relPath, protectedGlobs) || matchesGlobList(checkPath, protectedGlobs)) {
           return { block: true, reason: `Path "${safe.relPath}" inside "${subRoot}" is protected for role "${role.id}".` };
         }
@@ -504,7 +505,11 @@ export class TurnTracker {
     const captureTree = event.toolName === "bash" && isCommandObservation({ toolName: event.toolName, ...meta });
     const base = this.cursor?.snapshot ?? this.baseline;
     const edit = Object.hasOwn(WRITE_TOOLS, event.toolName);
-    const mutating = edit || event.toolName === "bash" || event.toolName === "enhance_job";
+    const jobAction = event.toolName === "enhance_job" && effArgs && typeof effArgs === "object"
+      ? String((effArgs as Record<string, unknown>).action ?? "").trim().toLowerCase()
+      : "";
+    const mutatingJob = event.toolName === "enhance_job" && jobAction !== "list" && (jobAction !== "tail" || meta.exitCode !== null);
+    const mutating = edit || event.toolName === "bash" || mutatingJob;
     let current: ReadonlyMap<string, SnapshotEntry> | undefined;
     let auditSnapshot: ReadonlyMap<string, SnapshotEntry> | undefined;
     if (mutating && (this.cursor || captureTree || edit)) {

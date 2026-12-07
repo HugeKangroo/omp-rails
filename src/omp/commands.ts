@@ -113,12 +113,14 @@ function renderCoordStatusCard(
   const modelInfo = detectHostModel(pi, ctx);
   const uiProjects: string[] = [];
   const metaProjects: string[] = [];
+  const summaryByCwd = new Map<string, ReturnType<WorkspaceHub["getAllFlowSummaries"]>[number]>();
+  for (const item of hub.getAllFlowSummaries()) if (!summaryByCwd.has(item.cwd)) summaryByCwd.set(item.cwd, item);
 
   for (const t of targets) {
     const w = hub.getWorkspace(t.cwd, ctx);
     if (!w.store.isClosed()) { try { reconcileJobs(w.store); } catch {} }
     const snap = hub.getEffectiveSnapshot(w);
-    const summary = hub.getAllFlowSummaries().find((item) => item.cwd === w.cwd);
+    const summary = summaryByCwd.get(w.cwd);
     const pendingTag = summary?.deliveryState === "pending_verification" ? " [待验证]" : "";
     const jobs = !w.store.isClosed() ? w.store.listJobs() : [];
     const runningJobs = jobs.filter((j) => j.status === "running" || j.status === "cancelling").length;

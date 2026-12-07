@@ -71,12 +71,14 @@ export function renderChatBubbleLines(
 }
 
 export function renderMultiProjectWidgetLines(targets: readonly FlowMonitorTarget[], width: number, theme?: any): string[] {
-  const active = targets.filter((t) => { const st = targetSnap(t).status; return st === "running" || st === "waiting_input"; });
+  const active = targets
+    .map((item) => ({ item, snap: targetSnap(item) }))
+    .filter(({ snap }) => snap.status === "running" || snap.status === "waiting_input");
   if (active.length === 0) return [];
   const inner = Math.max(28, width - 4), fg = (c: string, s: string): string => (typeof theme?.fg === "function" ? theme.fg(c, s) : s);
   const lines = [fg("border", `╭─ ${padLeftCell(`⇄ 后台专员动态 (${active.length} 个项目活跃 · /flow 打开监控窗)`, inner - 2)} ─╮`)];
-  for (const item of active.slice(0, 4)) {
-    const snap = targetSnap(item), curStage = snap.stages.find((s) => s.stageId === snap.activeStageId) ?? snap.stages.at(-1);
+  for (const { item, snap } of active.slice(0, 4)) {
+    const curStage = snap.stages.find((s) => s.stageId === snap.activeStageId) ?? snap.stages.at(-1);
     const graphSummary = snap.graphSnapshot && snap.graphSnapshot.preset !== "linear" ? renderConcurrentWidgetSummary(snap.graphSnapshot) : null;
     const remoteTag = snap.remoteOwnerPid ? ` [另一窗口 pid=${snap.remoteOwnerPid}]` : "";
     const detail = snap.status === "waiting_input"
@@ -85,7 +87,7 @@ export function renderMultiProjectWidgetLines(targets: readonly FlowMonitorTarge
     const row = `${flowStatusIcon(snap.status)} [${shortProjectLabel(item.cwd)}]${remoteTag} ${snap.roleChain.join("→")} · ${detail}`;
     lines.push(`${fg("border", "│")} ${fg(snap.status === "waiting_input" ? "warning" : "accent", padLeftCell(row, inner))} ${fg("border", "│")}`);
   }
-  const foot = `${active.length > 4 ? ` (+${active.length - 4} 个项目) · ` : ""}目标: ${targetSnap(active[0]).goal}`;
+  const foot = `${active.length > 4 ? ` (+${active.length - 4} 个项目) · ` : ""}目标: ${active[0]!.snap.goal}`;
   lines.push(fg("border", `╰─ ${padLeftCell(foot, inner - 2)} ─╯`));
   return lines;
 }

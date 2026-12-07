@@ -15,7 +15,7 @@ export interface SnapshotWorkspaceOptions {
 }
 export const MAX_STREAM_HASH_BYTES = 512 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024, sharedChunkBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
-const RACILY_CLEAN_WINDOW_MS = 2_000, MAX_HASH_CACHE_SIZE = 100_000, MAX_GLOB_CACHE_SIZE = 2_048;
+const RACILY_CLEAN_WINDOW_MS = 2_000, MAX_HASH_CACHE_SIZE = 100_000, MAX_GLOB_CACHE_SIZE = 2_048, MAX_GITIGNORE_CACHE_SIZE = 1_024;
 
 interface CachedFileHash { dev: number; ino: number; mtimeMs: number; ctimeMs: number; size: number; sha256: string; slot: number; tick: number }
 interface ParsedGitignoreRule { isNeg: boolean; globs: string[]; dirGlobs: string[] }
@@ -92,6 +92,10 @@ function parseGitignoreFile(filePath: string): ParsedGitignore | null {
       rules.push({ isNeg, globs: exp.globs, dirGlobs: exp.dirGlobs });
     }
     const parsed: ParsedGitignore = { mtimeMs: st.mtimeMs, size: st.size, rules };
+    if (!gitignoreCache.has(filePath) && gitignoreCache.size >= MAX_GITIGNORE_CACHE_SIZE) {
+      const oldest = gitignoreCache.keys().next().value;
+      if (oldest !== undefined) gitignoreCache.delete(oldest);
+    }
     gitignoreCache.set(filePath, parsed);
     return parsed;
   } catch { return null; }
@@ -120,8 +124,9 @@ function isIgnoredByGitignoreLayers(relPath: string, isDir: boolean, layers: rea
   return ignored;
 }
 
-export function hashFileSync(fullPath: string, maxStreamHashBytes = MAX_STREAM_HASH_BYTES, nowMs = Date.now()): SnapshotEntry | null {
-  let st; try { st = statSync(fullPath); } catch { return null; }
+export function hashFileSync(fullPath: string, maxStreamHashBytes = MAX_STREAM_HASH_BYTES, nowMs = Date.now(), preStat?: Stats): SnapshotEntry | null {
+  let st = preStat;
+  if (!st) { try { st = statSync(fullPath); } catch { return null; } }
   if (!st.isFile()) return null;
   if (st.size > maxStreamHashBytes) return { sha256: `stat:${st.size}:${Math.trunc(st.mtimeMs)}`, byteSize: st.size, digestKind: "stat_fingerprint" };
   const cached = fileHashCache.get(fullPath), safe = nowMs - st.mtimeMs >= RACILY_CLEAN_WINDOW_MS && nowMs - st.ctimeMs >= RACILY_CLEAN_WINDOW_MS;
@@ -253,7 +258,7 @@ export function snapshotSinglePathSync(fullPath: string, limit = MAX_STREAM_HASH
       const t = readlinkSync(fullPath);
       return { sha256: `symlink:${t}`, byteSize: Buffer.byteLength(t), digestKind: "symlink" };
     }
-    return st.isFile() ? hashFileSync(fullPath, limit, now) : null;
+    return st.isFile() ? hashFileSync(fullPath, limit, now, st) : null;
   } catch { return null; }
 }
 
@@ -319,8 +324,9 @@ export function diffSnapshots(before: ReadonlyMap<string, SnapshotEntry>, after:
   return { added: added.sort(), modified: modified.sort(), deleted: deleted.sort() };
 }
 const tryRealpath = (target: string): string => { try { return realpathSync(target); } catch { return path.resolve(target); } };
-export function resolveSafeTargetRealpath(cwd: string, targetPath: string): { resolvedPath: string; relPath: string; escapesWorkspace: boolean } {
-  const realCwd = tryRealpath(path.resolve(cwd)), missing: string[] = []; let probe = path.resolve(realCwd, targetPath);
+export const resolveWorkspaceRealpath = (cwd: string): string => tryRealpath(path.resolve(cwd));
+export function resolveSafeTargetRealpath(cwd: string, targetPath: string, preRealCwd?: string): { resolvedPath: string; relPath: string; escapesWorkspace: boolean } {
+  const realCwd = preRealCwd ?? tryRealpath(path.resolve(cwd)), missing: string[] = []; let probe = path.resolve(realCwd, targetPath);
   while (!existsSync(probe)) { const parent = path.dirname(probe); if (parent === probe) break; missing.unshift(path.basename(probe)); probe = parent; }
   const anchor = existsSync(probe) ? tryRealpath(probe) : probe, resolvedPath = missing.length ? path.join(anchor, ...missing) : anchor;
   const rawRel = path.relative(realCwd, resolvedPath).replaceAll("\\", "/");

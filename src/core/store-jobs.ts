@@ -173,8 +173,12 @@ export function bindJobExecutionTree(db: Database, job: BackgroundJob, fingerpri
 }
 
 export function listJobs(db: Database | null, status: JobStatus | undefined, limit: number): BackgroundJob[] {
-  return db && hasTable(db, "jobs") ? db.query("SELECT * FROM jobs WHERE (? IS NULL OR status = ?) ORDER BY started_at DESC, rowid DESC LIMIT ?")
-    .all(status ?? null, status ?? null, limit > 0 ? limit : -1).map((row) => toJob(row as JobRow)) : [];
+  if (!db || !hasTable(db, "jobs")) return [];
+  const lim = limit > 0 ? limit : -1;
+  const rows = status !== undefined
+    ? db.query("SELECT * FROM jobs WHERE status = ? ORDER BY started_at DESC, rowid DESC LIMIT ?").all(status, lim)
+    : db.query("SELECT * FROM jobs ORDER BY started_at DESC, rowid DESC LIMIT ?").all(lim);
+  return (rows as JobRow[]).map(toJob);
 }
 
 export function saveJobTx(db: Database, job: BackgroundJob): void {

@@ -172,9 +172,9 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
 
   // Only forget a wakeup after all its writes succeeded and SQLite agrees it
   // no longer needs delivery. This also covers a peer holding a live claim.
-  function reconcile(scan: Scan): void {
+  function reconcile(scan: Scan): boolean {
     const { ws, sid } = scan;
-    if (pendingOutboxOps.has(ws) || ws.store.isClosed()) return;
+    if (pendingOutboxOps.has(ws) || ws.store.isClosed()) return false;
     const open = ws.store.listUndeliveredSettlements(sid);
     if (!open.length) pendingScans.delete(scanKey(scan));
     for (const [k, item] of pendingWakeups) {
@@ -185,6 +185,9 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         notifiedWhileUndelivered.delete(JSON.stringify([sid, settlementEventId(ws, sid, item.flowId, item.settlementKey)]));
       }
     }
+    const ephemeral = !scan.ctx?.sessionManager?.getSessionFile?.();
+    const allSubmitted = open.length > 0 && open.every(r => submitted.has(settlementEventId(ws, sid, r.flowId, r.settlementKey)));
+    return !(ephemeral && allSubmitted);
   }
 
   // sendMessage may only queue a follow-up. Keep its claim until the recipient session
@@ -276,8 +279,8 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     }
     if (groups.length) confirmRegistered(ctx, sid);
     for (const scan of checked) {
-      reconcile(scan);
-      if (pendingScans.has(scanKey(scan)) && !pendingOutboxOps.has(scan.ws)) scheduleFallbackFlush();
+      const needsPoll = reconcile(scan);
+      if (needsPoll && pendingScans.has(scanKey(scan)) && !pendingOutboxOps.has(scan.ws)) scheduleFallbackFlush();
     }
     return handled;
   }

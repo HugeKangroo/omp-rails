@@ -257,6 +257,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
           if (w.store.isClosed()) return { cancelled: false, reason: "Store closed." };
           const tx = w.store.cancelFlowCheckpoint(fid, undefined, guard, cp => cleanupCancelledFlow(w.cwd, cp));
           if (tx.cancelled && tx.checkpoint) {
+            void w.disposeFlowSessions?.(fid);
             if (!w.room.isRunning() && w.room.getSnapshot().flowId === fid) w.room.syncFromCheckpoint(tx.checkpoint);
             for (const p of w.store.listOpenPendingFlowInputs(fid)) {
               w.store.resolvePendingFlowInput(fid, { sessionId: p.sessionId, inputId: p.inputId, classification: "cancel" });
@@ -316,6 +317,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     disposeAll(): void {
       outbox.dispose(); inputSync.disposeAll();
       for (const ws of workspaces.values()) {
+        void ws.disposeFlowSessions?.();
         try { ws.room.dispose(); } catch (err) { recordDiagnostic("hub:dispose", "Room dispose error", { cwd: ws.cwd, error: err }); }
         try { ws.store.close(); } catch (err) { recordDiagnostic("hub:dispose", "Store close error", { cwd: ws.cwd, error: err }); }
         ws.trackers.clear(); ws.baselines.clear();

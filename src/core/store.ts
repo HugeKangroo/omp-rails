@@ -3,7 +3,7 @@ import { appendSettlement, readSettlement, type FlowSettlement } from "./store-s
 import { acquireRunner, ownedRunnerToken, withPublicationLease } from "./store-publication.ts";
 import { cancelWithCleanup } from "./store-cancel.ts";
 import { searchFlowRows, summarySelectClause } from "./store-flow-search.ts";
-import { saveHandoffRow } from "./store-handoff.ts";
+import { getLatestHandoffQuery, listHandoffsQuery, saveHandoffRow } from "./store-handoff.ts";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
@@ -11,7 +11,7 @@ import path from "node:path";
 import { recordDiagnostic } from "./diagnostics.ts";
 import {
   openProxyNoticeInbox, BOARD_SCHEMA_INDEX, BOARD_SCHEMA_TABLE, findActiveProjectLeaseRow, findFlowCheckpointByMandateQuery, findFlowLeaseRow,
-  GRAPH_COLUMN_MIGRATIONS, listActiveLeasesQuery, listBoardEventsQuery, listOpenActionableCheckpointsQuery,
+  getFlowSummaryRevisionQuery, GRAPH_COLUMN_MIGRATIONS, listActiveLeasesQuery, listBoardEventsQuery, listOpenActionableCheckpointsQuery,
   releaseScopedLeaseQuery, renewFlowLeaseQuery, runAcquireScopedLeaseTx, runAppendBoardEventTx,
   runCompleteMandateTx, runReclaimDeadCheckpointTx, runReleaseFlowOwnershipTx,
   runSaveFlowCheckpointTx, runUpdateFlowGoalTx, type UndeliveredSettlementRecord,
@@ -302,8 +302,8 @@ export class EnhanceStore {
     saveHandoffRow(this.writeConn(true)!, envelope);
   }
   getHandoff(id: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE id = ?").get(id) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }
-  getLatestHandoff(mandateId?: string): HandoffEnvelope | null { const db = this.readConn(), row = db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE (? IS NULL OR mandate_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT 1").get(mandateId ?? null, mandateId ?? null) as HandoffRow | null) : null; return row ? toHandoff(row) : null; }
-  listHandoffs(mandateId?: string, limit?: number): HandoffEnvelope[] { const db = this.readConn(); return db && hasTable(db, "handoffs") ? (db.query("SELECT * FROM handoffs WHERE (? IS NULL OR mandate_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT COALESCE(?, -1)").all(mandateId ?? null, mandateId ?? null, limit ?? null) as HandoffRow[]).map(toHandoff) : []; }
+  getLatestHandoff(mandateId?: string): HandoffEnvelope | null { return getLatestHandoffQuery(this.readConn(), mandateId); }
+  listHandoffs(mandateId?: string, limit?: number): HandoffEnvelope[] { return listHandoffsQuery(this.readConn(), mandateId, limit); }
   saveWorkspaceBaseline(flowId: string, mandateId: string, entries: readonly (readonly [string, string])[]): void {
     this.writeConn(true)!.query(`INSERT INTO flow_workspace_baselines(flow_id, mandate_id, checkpoint_id, digests)
       VALUES (?, ?, (SELECT flow_id FROM flow_runs WHERE flow_id=?), ?) ON CONFLICT(flow_id) DO NOTHING`)
@@ -564,14 +564,7 @@ export class EnhanceStore {
   }
   getFlowRunsRevision(): string {
     const db = this.readConn();
-    if (!db || !hasTable(db, "flow_runs")) return "0::0";
-    const verExpr = this.db !== null || hasCol(db, "flow_runs", "state_version")
-      ? "COALESCE(SUM(COALESCE(state_version, 0)), 0)"
-      : "0";
-    const r = db.query(
-      `SELECT COUNT(*) AS c, COALESCE(MAX(updated_at), '') AS u, ${verExpr} AS v FROM flow_runs`,
-    ).get() as { c: number; u: string; v: number } | null;
-    return r ? `${r.c}:${r.u}:${r.v}` : "0::0";
+    return db ? getFlowSummaryRevisionQuery(db, this.db !== null) : "0::0::0::0";
   }
   listFlowSummaryCheckpoints(limit = 20): PersistedFlowCheckpoint[] {
     const db = this.readConn();

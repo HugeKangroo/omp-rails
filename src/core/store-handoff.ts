@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { hasTable, type HandoffRow, toHandoff } from "./store-schema.ts";
 import type { HandoffEnvelope } from "./types.ts";
 
 export function saveHandoffRow(db: Database, envelope: HandoffEnvelope): void {
@@ -24,4 +25,21 @@ export function saveHandoffRow(db: Database, envelope: HandoffEnvelope): void {
     envelope.feedbackForUpstream, envelope.observedUsage ? JSON.stringify(envelope.observedUsage) : null,
     envelope.transcriptPath ?? null, envelope.createdAt, envelope.stageId ?? null, envelope.isConsultationRequest ? 1 : null, envelope.winnerNodeId ?? null,
   );
+}
+
+export function getLatestHandoffQuery(db: Database | null, mandateId?: string): HandoffEnvelope | null {
+  if (!db || !hasTable(db, "handoffs")) return null;
+  const row = (mandateId !== undefined
+    ? db.query("SELECT * FROM handoffs WHERE mandate_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(mandateId)
+    : db.query("SELECT * FROM handoffs ORDER BY created_at DESC, rowid DESC LIMIT 1").get()) as HandoffRow | null;
+  return row ? toHandoff(row) : null;
+}
+
+export function listHandoffsQuery(db: Database | null, mandateId?: string, limit?: number): HandoffEnvelope[] {
+  if (!db || !hasTable(db, "handoffs")) return [];
+  const lim = limit !== undefined ? limit : -1;
+  const rows = (mandateId !== undefined
+    ? db.query("SELECT * FROM handoffs WHERE mandate_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?").all(mandateId, lim)
+    : db.query("SELECT * FROM handoffs ORDER BY created_at DESC, rowid DESC LIMIT ?").all(lim)) as HandoffRow[];
+  return rows.map(toHandoff);
 }

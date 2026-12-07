@@ -71,7 +71,7 @@ export async function executeCancelFlow(
     const tx = ws.store.cancelFlowCheckpoint(reqFlowId, undefined,
       { expectedStatus: cp?.status, expectedStateVersion: cp?.stateVersion }, checkpoint => cleanupCancelledFlow(ws.cwd, checkpoint));
     if (!tx.checkpoint) throw new Error(tx.reason ?? `Unknown flowId "${reqFlowId}".`);
-    if (tx.cancelled) confirm();
+    if (tx.cancelled) { confirm(); void ws.disposeFlowSessions?.(reqFlowId); }
     if (!ws.room.isRunning() && snap.flowId === reqFlowId) ws.room.syncFromCheckpoint(tx.checkpoint, ctx);
     hub.syncGlobalUi(ctx, originWs);
     return { cancelled: tx.cancelled, cwd: ws.cwd, flowId: reqFlowId, status: tx.checkpoint.status, ...(tx.reason ? { reason: tx.reason } : {}) };

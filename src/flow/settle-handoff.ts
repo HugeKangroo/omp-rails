@@ -365,6 +365,7 @@ export async function settleReadyRoleHandoff(input: {
 
   // Post-critique gate: re-verify live mandate rev, cancellation, and newly arrived pending inputs before landing!
   const didPassCritique = Boolean(alreadyCritiqued || critique?.trigger.shouldCritique);
+  let postWaitFp: string | null = null;
   if (!hasDownstream) {
     input.syncLiveReuseAttestations();
     const stalePost = buildStaleMandateNodeEvent({
@@ -388,7 +389,7 @@ export async function settleReadyRoleHandoff(input: {
       input.pushEvent(attachUsageToStaleEvent(staleAfterWait, extraHandoff, addUsage));
       return;
     }
-    const postWaitFp = computeWorkspaceFingerprint(input.cwd);
+    postWaitFp = computeWorkspaceFingerprint(input.cwd);
     if (!wPost.settled) {
       const critiqueStillValid = didPassCritique && postWaitFp === preCritiqueFp && verifyDeliveredArtifactsMatchDisk(input.cwd, delivery).ok;
       holdForPending(wPost.openInputs, {
@@ -402,7 +403,7 @@ export async function settleReadyRoleHandoff(input: {
   }
 
   // Final pre-landing verification: refuse to land if artifacts or critiqued sandbox drifted after review!
-  const preLandFp = computeWorkspaceFingerprint(input.cwd);
+  const preLandFp = postWaitFp ?? computeWorkspaceFingerprint(input.cwd);
   const preLandArt = verifyDeliveredArtifactsMatchDisk(input.cwd, delivery);
   if (!preLandArt.ok || (didPassCritique && preLandFp !== preCritiqueFp)) {
     input.pushEvent({

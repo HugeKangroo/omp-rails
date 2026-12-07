@@ -24,7 +24,8 @@ export class WorkspaceSnapshotCursor {
     const previous = this.snapshot, next = inventory(cwd);
     this.snapshot = next ? snapshotGitFilesSync(cwd, next.files) : snapshotWorkspace(cwd);
     // A new nested rule can hide its own directory, including the rule itself.
-    const removed = Array.from(previous.keys()).some(rel => !this.snapshot.has(rel));
+    let removed = false;
+    for (const rel of previous.keys()) { if (!this.snapshot.has(rel)) { removed = true; break; } }
     if (!next || this.rules !== next.rules || removed) audit?.(this.snapshot);
     this.rules = next?.rules;
     return this.snapshot;

@@ -215,10 +215,12 @@ export async function watchBackgroundJob(input: WatchBackgroundJobInput): Promis
       recordDiagnostic("supervisor:job_abort_downgraded", `Downgraded zero-evidence abort on active job ${input.jobId}: ${jobDec.reason}`);
       const downgraded: SupervisorDecision = { ...jobDec, action: "continue", reason: `[downgraded unverified abort] ${jobDec.reason}` };
       decisions.push(downgraded); priorDecisions.push({ checkNumber: checks, action: "continue", reason: downgraded.reason });
+      if (priorDecisions.length > 10) priorDecisions.splice(0, priorDecisions.length - 10);
       nextWaitMs = clamp(jobDec.nextCheckSec * 1000, minIntervalMs, maxIntervalMs);
       continue;
     }
     decisions.push(jobDec); priorDecisions.push({ checkNumber: checks, action: jobDec.action, reason: jobDec.reason });
+    if (priorDecisions.length > 10) priorDecisions.splice(0, priorDecisions.length - 10);
     if (jobDec.action === "abort") {
       const cancelled = await cancelJobAsync(input.store, input.jobId);
       if (cancelled.status !== "cancelled" && cancelled.status !== "running") return finishJob(cancelled, cancelled.status);
@@ -412,6 +414,7 @@ export async function runWithSessionSupervisor<T>(
 
     decisions.push(dec);
     priorDecisions.push({ checkNumber: checks, action: dec.action, reason: dec.reason });
+    if (priorDecisions.length > 10) priorDecisions.splice(0, priorDecisions.length - 10);
 
     if (dec.action === "abort") {
       if (isSettled) return unwrapSettled(await settled);

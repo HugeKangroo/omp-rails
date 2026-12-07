@@ -70,12 +70,15 @@ export function prepareRoomSettlement(
 // A timeout can outlive the writer lock and the lease TTL. Clear only this
 // token so the last running checkpoint can be recovered even while our PID
 // stays alive. A peer may have taken over by the time the lock is released.
-export function abandonSettlement(store: EnhanceStore, flowId: string, token: string): void {
+const MAX_ABANDON_RETRIES = 20;
+
+export function abandonSettlement(store: EnhanceStore, flowId: string, token: string, attempt = 0): void {
   if (store.isClosed()) return;
   try { store.releaseFlowOwnership(flowId, process.pid, token, { nonBlocking: true }); }
   catch (error) {
-    if (isSqliteBusyError(error)) {
-      setTimeout(() => abandonSettlement(store, flowId, token), 150).unref?.();
+    if (isSqliteBusyError(error) && attempt < MAX_ABANDON_RETRIES) {
+      const delay = Math.min(2000, 150 * Math.pow(1.4, attempt));
+      setTimeout(() => abandonSettlement(store, flowId, token, attempt + 1), delay).unref?.();
     } else recordDiagnostic("room:settle", `Could not release failed settlement ownership for ${flowId}`, { error });
   }
 }

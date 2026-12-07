@@ -168,9 +168,11 @@ export class SyncSettlementPresenter {
   }
 }
 
+const MAX_RETIRE_RETRIES = 12;
+
 // On host disposal retain the claim identity for receipt reconciliation, while letting
 // a new host recover an undelivered result even if the old process is still running.
-export function retireOutboxPresenter(file: string, owner: string, delay = 50): void {
+export function retireOutboxPresenter(file: string, owner: string, delay = 50, attempt = 0): void {
   if (!existsSync(file)) return;
   let conn: Database | undefined;
   try {
@@ -181,8 +183,9 @@ export function retireOutboxPresenter(file: string, owner: string, delay = 50): 
         WHERE status = 'claimed' AND claimed_pid = ? AND (claimed_by = ? OR claimed_by GLOB ?)`).run(process.pid, owner, owner + "/*");
     }
   } catch (error) {
-    if (isSqliteBusyError(error)) setTimeout(() => retireOutboxPresenter(file, owner, Math.min(5000, delay * 2)), delay).unref();
-    else recordDiagnostic("store:outbox_release", "Could not retire the host delivery claim", { error });
+    if (isSqliteBusyError(error) && attempt < MAX_RETIRE_RETRIES) {
+      setTimeout(() => retireOutboxPresenter(file, owner, Math.min(5000, delay * 2), attempt + 1), delay).unref();
+    } else recordDiagnostic("store:outbox_release", "Could not retire the host delivery claim", { error });
   } finally { conn?.close(); }
 }
 

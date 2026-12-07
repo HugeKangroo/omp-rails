@@ -40,7 +40,7 @@ export class FlowRoomManager {
   private readonly settlingSteers = new Set<Promise<FlowUserSteer>>();
   private drainingSteers = false;
   private cancelled = false; private pauseRequestedReason: string | null = null; private disposed = false; private seq = 0; private cwd: string | undefined;
-  private viewRevision = 0;
+  private viewRevision = 0; private reusedCache: { json: string | null; ids: string[] } = { json: null, ids: [] };
   private readonly selfStartToken = captureProcessStartToken(process.pid); private readonly listeners = new Set<() => void>();
 
   constructor(private readonly ui?: FlowRoomUiAdapter, private readonly store?: EnhanceStore, cwd?: string) { this.cwd = cwd; this.hydrateFromStore(); }
@@ -200,6 +200,7 @@ export class FlowRoomManager {
   }
 
   private buildRawSnapshot(): FlowRoomSnapshot {
+    if (this.reusedCache.json !== this.machineStateJson) this.reusedCache = { json: this.machineStateJson, ids: extractReusedHandoffIdsFromMachineJson(this.machineStateJson) };
     return {
       viewRevision: this.viewRevision, flowId: this.flowId, mandateId: this.mandateId, goal: this.goal, ...(this.cwd ? { cwd: this.cwd } : {}),
       roleChain: this.roleChain, status: this.status, currentIndex: this.currentIndex, repairRound: this.repairRound,
@@ -209,7 +210,7 @@ export class FlowRoomManager {
       ...(this.roleSnapshots ? { roleSnapshots: this.roleSnapshots } : {}),
       ...(this.verifiedSourceFlowId ? { verifiedSourceFlowId: this.verifiedSourceFlowId } : {}),
       ...(this.inheritedVerificationChecks?.length ? { inheritedVerificationChecks: this.inheritedVerificationChecks } : {}),
-      ...(() => { const rIds = extractReusedHandoffIdsFromMachineJson(this.machineStateJson); return rIds.length > 0 ? { reusedHandoffIds: rIds } : {}; })(),
+      ...(this.reusedCache.ids.length > 0 ? { reusedHandoffIds: this.reusedCache.ids } : {}),
     };
   }
 
@@ -593,6 +594,6 @@ export class FlowRoomManager {
       try { this.store?.releaseProjectFlowLease(this.flowId ?? undefined, tok); } catch {}
     }
     for (const item of [...this.controlStack].reverse()) void Promise.resolve(item.controls.abort()).catch(() => {});
-    this.controlStack = []; this.ui?.clearWidget?.(ctx); this.listeners.clear();
+    this.controlStack = []; this.reusedCache = { json: null, ids: [] }; this.ui?.clearWidget?.(ctx); this.listeners.clear();
   }
 }

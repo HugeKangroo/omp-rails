@@ -543,7 +543,7 @@ export function handleResilienceRecovery(
     if (rt.consecutiveNoProgressTurns >= MAX_CONSECUTIVE_NO_PROGRESS_TURNS) {
       const capReason = `连续 ${rt.consecutiveNoProgressTurns} 轮无有效工具调用与交接进展，已中止空转（最后原因: ${reason}）`;
       rt.status = "failed"; rt.endedAt = nowIso; rt.lastError = capReason;
-      if (rt.sessionResidency === "warm") { rt.sessionResidency = "disposed"; commands.push({ type: "DISPOSE_SESSION", nodeId }); }
+      if (rt.sessionResidency === "warm") { rt.sessionResidency = "disposed"; commands.push({ type: "DISPOSE_SESSION", nodeId: spec.sessionGroup ?? nodeId }); }
       syncWorkPackagesOnState(next, nowIso);
       scheduleReadyNodes(next, commands, nowIso);
       evaluateFlowSettlement(next, commands, nowIso);
@@ -579,7 +579,7 @@ export function handleResilienceRecovery(
     return;
   }
   rt.status = "failed"; rt.endedAt = nowIso; rt.lastError = reason;
-  if (rt.sessionResidency === "warm") { rt.sessionResidency = "disposed"; commands.push({ type: "DISPOSE_SESSION", nodeId }); }
+  if (rt.sessionResidency === "warm") { rt.sessionResidency = "disposed"; commands.push({ type: "DISPOSE_SESSION", nodeId: spec.sessionGroup ?? nodeId }); }
   syncWorkPackagesOnState(next, nowIso);
   scheduleReadyNodes(next, commands, nowIso);
   evaluateFlowSettlement(next, commands, nowIso);

@@ -126,58 +126,87 @@ export async function readRegisteredTranscript<T>(cwd: string, flow: string, sta
   } finally { await file.close(); }
 }
 
-function prune(db: Database, root: string, owner: string, keepFlowId: string, limit: number): number {
-  if (!Number.isSafeInteger(limit) || limit < 1) return 0;
+type PruneBatch = { dir: string; dirId: string; createdDir: number; files: Array<{ file: string; fileId: string }> };
+
+function collectPruneBatches(db: Database, root: string, owner: string, keepFlowId: string, limit: number): PruneBatch[] {
+  if (!Number.isSafeInteger(limit) || limit < 1) return [];
   const flows = db.query<{ flow: string }, [string]>(
     "SELECT flow FROM transcript_files WHERE owner=? GROUP BY flow ORDER BY MAX(rowid) DESC",
   ).all(owner);
   const others = flows.filter(row => row.flow !== keepFlowId);
   const slots = flows.length - others.length;
-  let removed = 0;
+  const batches: PruneBatch[] = [];
   for (const { flow } of others.slice(limit - slots)) {
     const rows = db.query<Entry, [string, string]>("SELECT * FROM transcript_files WHERE owner=? AND flow=?").all(owner, flow);
     const dir = path.join(root, segment(flow));
-    for (const row of rows) {
+    if (rows[0]) {
+      batches.push({
+        dir, dirId: rows[0].directory_id, createdDir: rows[0].created_dir,
+        files: rows.map(row => ({ file: path.join(dir, segment(row.stage) + ".jsonl"), fileId: row.file_id })),
+      });
+    }
+    db.run("DELETE FROM transcript_files WHERE owner=? AND flow=?", [owner, flow]);
+  }
+  return batches;
+}
+
+function unlinkPruneBatches(batches: readonly PruneBatch[]): number {
+  let removed = 0;
+  for (const b of batches) {
+    for (const item of b.files) {
       try {
-        const file = path.join(dir, segment(row.stage) + ".jsonl");
-        if (directory(dir) === row.directory_id && fileIdentity(file) === row.file_id) unlinkSync(file);
+        if (directory(b.dir) === b.dirId && fileIdentity(item.file) === item.fileId) unlinkSync(item.file);
       } catch { /* Missing or externally changed files are left alone. */ }
     }
-    const first = rows[0];
     try {
-      if (first?.created_dir && directory(dir) === first.directory_id) { rmdirSync(dir); removed++; }
+      if (b.createdDir && directory(b.dir) === b.dirId) { rmdirSync(b.dir); removed++; }
     } catch { /* An unregistered entry keeps its directory. */ }
-    db.run("DELETE FROM transcript_files WHERE owner=? AND flow=?", [owner, flow]);
   }
   return removed;
 }
 
 export function pruneArchivedTranscriptDirs(cwd: string, keep: string, limit = MAX_ARCHIVED_FLOW_RUNS): number {
-  try { return withRegistry(cwd, "prune", (db, root, owner) => prune(db, root, owner, keep, limit)); }
-  catch { return 0; }
+  try {
+    const batches = withRegistry(cwd, "prune", (db, root, owner) => collectPruneBatches(db, root, owner, keep, limit));
+    return unlinkPruneBatches(batches);
+  } catch { return 0; }
 }
 
 export function writeStageTranscript(cwd: string, flow: string, stage: string, content: string, limit = MAX_ARCHIVED_FLOW_RUNS) {
-  return withRegistry(cwd, "write", (db, root, owner) => {
-    const dir = path.join(root, segment(flow));
-    const prior = db.query<Entry, [string, string]>("SELECT * FROM transcript_files WHERE owner=? AND flow=? LIMIT 1").get(owner, flow);
-    const created = !lstatSync(dir, { throwIfNoEntry: false });
-    const dirId = directory(dir, created);
-    if (prior && prior.directory_id !== dirId) throw new Error("Transcript flow directory was replaced");
-    const destination = path.join(dir, segment(stage) + ".jsonl");
-    const existing = fileIdentity(destination);
-    const row = db.query<Entry, [string, string, string]>(
-      "SELECT * FROM transcript_files WHERE owner=? AND flow=? AND stage=?",
-    ).get(owner, flow, stage);
-    if (existing && existing !== row?.file_id) throw new Error("Unregistered or modified transcript");
-    if (existing) {
-      const temp = path.join(dir, "." + randomUUID() + ".tmp");
-      writeFileSync(temp, content, { flag: "wx", mode: 0o600 });
-      try { renameSync(temp, destination); } catch (error) { unlinkSync(temp); throw error; }
-    } else writeFileSync(destination, content, { flag: "wx", mode: 0o600 });
-    db.run("INSERT OR REPLACE INTO transcript_files(owner,flow,stage,directory_id,file_id,created_dir) VALUES(?,?,?,?,?,?)",
-      [owner, flow, stage, dirId, fileIdentity(destination)!, prior?.created_dir ?? Number(created)]);
-    prune(db, root, owner, flow, limit);
-    return resolveStageTranscriptRelPath(flow, stage);
-  });
+  const project = realpathSync(cwd);
+  const enhance = path.join(project, ".omp-enhance");
+  directory(enhance, true);
+  const root = path.join(enhance, "transcripts");
+  directory(root, true);
+  const dir = path.join(root, segment(flow));
+  const createdBefore = !lstatSync(dir, { throwIfNoEntry: false });
+  const dirId = directory(dir, createdBefore);
+  // Write the JSONL payload to a private temp file BEFORE taking SQLite's IMMEDIATE lock.
+  const temp = path.join(dir, "." + randomUUID() + ".tmp");
+  writeFileSync(temp, content, { flag: "wx", mode: 0o600 });
+  let moved = false;
+  let batches: PruneBatch[] = [];
+  try {
+    const rel = withRegistry(cwd, "write", (db, regRoot, owner) => {
+      const regDir = path.join(regRoot, segment(flow));
+      const prior = db.query<Entry, [string, string]>("SELECT * FROM transcript_files WHERE owner=? AND flow=? LIMIT 1").get(owner, flow);
+      if (prior && prior.directory_id !== dirId) throw new Error("Transcript flow directory was replaced");
+      const destination = path.join(regDir, segment(stage) + ".jsonl");
+      const existing = fileIdentity(destination);
+      const row = db.query<Entry, [string, string, string]>(
+        "SELECT * FROM transcript_files WHERE owner=? AND flow=? AND stage=?",
+      ).get(owner, flow, stage);
+      if (existing && existing !== row?.file_id) throw new Error("Unregistered or modified transcript");
+      renameSync(temp, destination);
+      moved = true;
+      db.run("INSERT OR REPLACE INTO transcript_files(owner,flow,stage,directory_id,file_id,created_dir) VALUES(?,?,?,?,?,?)",
+        [owner, flow, stage, dirId, fileIdentity(destination)!, prior?.created_dir ?? Number(createdBefore)]);
+      batches = collectPruneBatches(db, regRoot, owner, flow, limit);
+      return resolveStageTranscriptRelPath(flow, stage);
+    });
+    if (batches.length) unlinkPruneBatches(batches);
+    return rel;
+  } finally {
+    if (!moved) { try { unlinkSync(temp); } catch {} }
+  }
 }

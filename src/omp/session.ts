@@ -151,6 +151,7 @@ export function createOmpRoleSessionRunner(
         sessionAbortSent = true;
         await childSession.abort?.();
       };
+      bindings.triggerAbort = triggerSessionAbort;
       const onExternalAbort = () => { void triggerSessionAbort(false); };
       stepCtx.signal?.addEventListener("abort", onExternalAbort, { once: true });
       const watchdog = startStallWatchdog({
@@ -251,13 +252,13 @@ export function createOmpRoleSessionRunner(
               if (fb && cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
                 try { cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: cur.stepCtx.role.id, target: cur.stepCtx.repairTargetRoleId ?? "all", text: fb }); } catch {}
               }
-              void triggerSessionAbort(true);
+              void cur.triggerAbort?.(true);
               return { content: [{ type: "text", text: JSON.stringify({ error: msg, fatalViolation: true }, null, 2) }], isError: true };
             }
             cur.consecutiveHandoffErrors = (cur.consecutiveHandoffErrors ?? 0) + 1;
             if (cur.consecutiveHandoffErrors >= 3 && !cur.policyBlocked) {
               cur.policyBlocked = { category: "capability", toolName: "enhance_handoff", reason: msg, denials: cur.consecutiveHandoffErrors };
-              void triggerSessionAbort(true);
+              void cur.triggerAbort?.(true);
               return { content: [{ type: "text", text: JSON.stringify({ error: msg, circuitBreakerTripped: true }, null, 2) }], isError: true };
             }
             const esc = await maybeEscalateSessionToBrain({ cur, childSession, settings, pi, hostCtx, currentModelLabel: cur.modelLabel ?? modelLabel, activeHandle, error });
@@ -282,10 +283,10 @@ export function createOmpRoleSessionRunner(
             const authReq = !cur.authorizationRequest ? classifyPolicyAuthorization({ cur, toolName, toolInput: ev.input ?? ev.args, reason }) : null;
             if (authReq) {
               cur.authorizationRequest = authReq;
-              void triggerSessionAbort(true);
+              void cur.triggerAbort?.(true);
             } else if (cur.consecutivePolicyDenials >= 3 && !cur.policyBlocked && !cur.authorizationRequest) {
               cur.policyBlocked = { category: "permission", toolName, reason, denials: cur.consecutivePolicyDenials };
-              void triggerSessionAbort(true);
+              void cur.triggerAbort?.(true);
             }
             return decision;
           }
@@ -418,6 +419,7 @@ export function createOmpRoleSessionRunner(
         if (runtimeTools && !isConsultStage && (stepCtx.role.exit.requiredTools?.length ?? 0) > 0) {
           const missingReq = stepCtx.role.exit.requiredTools!.filter((t) => !runtimeTools.includes(t) && !(t === "bash" && runtimeTools.includes("enhance_job")));
           if (missingReq.length > 0) {
+            watchdog.stop(); stepCtx.signal?.removeEventListener("abort", onExternalAbort);
             try { await childSession?.dispose?.(); } catch {}
             cleanupStageTempDir(stageTempDir);
             throw new Error(`Role "${stepCtx.role.id}" required tool(s) unavailable in child session runtime: [${missingReq.join(", ")}].`);
