@@ -6,6 +6,104 @@ import type { FlowRoomSnapshot } from "../flow/state.ts";
 import { resolveActions } from "./overlay-actions.ts";
 import { flowFooter } from "./overlay-hints.ts";
 
+export interface UiPen {
+  fg: (color: string, text: string) => string;
+  bg: (color: string, text: string) => string;
+  bold: (text: string) => string;
+  strong: (color: string, text: string) => string;
+  dim: (text: string) => string;
+  muted: (text: string) => string;
+  pill: (label: string, active: boolean) => string;
+  section: (title: string) => string;
+  sep: string;
+  dimSep: string;
+}
+
+export function createUiPen(theme?: any): UiPen {
+  const hasFg = typeof theme?.fg === "function";
+  const fg = (color: string, text: string): string => {
+    if (!hasFg || !text) return text;
+    try { return theme.fg(color, text); } catch {
+      try { return color === "dim" ? theme.fg("muted", text) : text; } catch { return text; }
+    }
+  };
+  const bg = (color: string, text: string): string => {
+    if (typeof theme?.bg !== "function" || !text) return text;
+    try { return theme.bg(color, text); } catch { return text; }
+  };
+  const bold = (text: string): string => {
+    if (!text) return text;
+    if (typeof theme?.style === "function") { try { return theme.style("strong", text); } catch {} }
+    if (typeof theme?.bold === "function") { try { return theme.bold(text); } catch {} }
+    return text;
+  };
+  const strong = (color: string, text: string): string => bold(fg(color, text));
+  const dim = (text: string): string => fg("dim", text);
+  const muted = (text: string): string => fg("muted", text);
+  const pill = (label: string, active: boolean): string => {
+    if (!active) return muted(` ${label} `);
+    return typeof theme?.bg === "function" ? bg("selectedBg", strong("accent", ` ${label} `)) : strong("accent", `[${label}]`);
+  };
+  const section = (title: string): string => strong("accent", title);
+  const sep = " · ";
+  return { fg, bg, bold, strong, dim, muted, pill, section, sep, dimSep: dim(sep) };
+}
+
+const pad2 = (n: number): string => (n < 10 ? `0${n}` : String(n));
+
+export function formatLocalClock(iso?: string | null): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+export function formatLocalDateTime(iso?: string | null, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms), now = new Date(nowMs);
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  if (sameDay) return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+export function formatRelativeAge(iso?: string | null, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const sec = Math.max(0, Math.round((nowMs - ms) / 1000));
+  if (sec < 15) return "刚刚";
+  if (sec < 60) return `${sec}秒前`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}分前`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}小时前`;
+  return `${Math.floor(hr / 24)}天前`;
+}
+
+export function formatCostUsd(costUsd: number): string {
+  if (!Number.isFinite(costUsd) || costUsd <= 0) return "";
+  if (costUsd < 0.001) return `$${costUsd.toFixed(4)}`;
+  if (costUsd < 1) return `$${costUsd.toFixed(3)}`;
+  return `$${costUsd.toFixed(2)}`;
+}
+
+export function summarizeSnapshotMetrics(snap: Pick<FlowRoomSnapshot, "stages">): { executedCalls: number; costUsd: number; tokens: number } {
+  let executedCalls = 0, costUsd = 0, tokens = 0;
+  for (const st of snap.stages) {
+    executedCalls += countExecutedToolCalls(st.calls).executed;
+    const u = st.envelope?.observedUsage;
+    if (u) {
+      if (Number.isFinite(u.costUsd)) costUsd += u.costUsd;
+      if (Number.isFinite(u.inputTokens)) tokens += u.inputTokens;
+      if (Number.isFinite(u.outputTokens)) tokens += u.outputTokens;
+    }
+  }
+  return { executedCalls, costUsd, tokens };
+}
+
 export type MonitorInputEvent = {
   kind: "escape" | "next_project" | "prev_project" | "up" | "down" | "scroll_up" | "scroll_down"
     | "drawer" | "cancel_flow" | "enter" | "search" | "tab_1" | "tab_2" | "tab_3" | "confirm_yes" | "confirm_no" | "help";
@@ -154,6 +252,39 @@ export function formatSilenceHint(updatedAt?: string | null, status?: string): s
   if (sec < 15) return "";
   if (sec < 60) return ` · 最近动态 ${sec}秒前`;
   return ` · 已静默 ${Math.floor(sec / 60)}分${sec % 60}秒`;
+}
+
+export function summarizeCurrentTaskActivity(
+  snap: FlowRoomSnapshot,
+  pendingItems: readonly string[] = [],
+  friendlyRole: (roleId: string, roleName?: string) => string = (id, name) => name || id,
+): { text: string; tone: string } {
+  const curStage = snap.stages.find((s) => s.stageId === snap.activeStageId) ?? snap.stages.at(-1);
+  const roleName = curStage ? friendlyRole(curStage.roleId, curStage.roleName) : "";
+  if (snap.status === "waiting_input") {
+    const waitingNodes = (snap.graphSnapshot?.nodes ?? []).filter((n) => n.status === "waiting_input");
+    const q = waitingNodes.flatMap((n) => n.questionsForUser ?? [])[0]
+      ?? curStage?.envelope?.questionsForUser?.[0]
+      ?? snap.reason;
+    if (q) return { text: `? ${q}`, tone: "warning" };
+  }
+  if (snap.status === "running") {
+    if (curStage?.activeTool) return { text: `${roleName ? `${roleName} · ` : ""}⚙ ${curStage.activeTool}`, tone: "accent" };
+    const lastCall = curStage?.calls.at(-1);
+    if (lastCall) return { text: `${roleName ? `${roleName} · ` : ""}${describeToolCallPlain(lastCall)}`, tone: "muted" };
+    if (roleName) return { text: `${roleName} · 正在分析上下文`, tone: "muted" };
+    return { text: "准备执行中…", tone: "muted" };
+  }
+  if (snap.status === "completed") {
+    if (pendingItems.length > 0) return { text: `⏳ 待验证: ${pendingItems[0]}`, tone: "warning" };
+    const summary = curStage?.envelope?.summary?.trim();
+    if (summary) return { text: summary, tone: "muted" };
+    const arts = [...new Set(snap.stages.flatMap((s) => s.envelope?.artifacts?.map((a) => a.path) ?? []))];
+    if (arts.length > 0) return { text: `产出: ${arts.slice(-3).join(", ")}`, tone: "muted" };
+  }
+  const errOrReason = curStage?.hostError || snap.reason || curStage?.envelope?.summary || snap.entries.at(-1)?.text;
+  if (errOrReason) return { text: errOrReason, tone: snap.status === "failed" || snap.status === "violation" ? "error" : "muted" };
+  return { text: snap.roleChain.map((r) => friendlyRole(r)).join(" → ") || "无动态", tone: "muted" };
 }
 
 export function computeProjectLabels(cwds: readonly string[]): string[] {

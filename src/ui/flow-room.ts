@@ -6,20 +6,24 @@ import { normalizeFlowSearch } from "../core/flow-search.ts";
 import { buildTaskTreeFromCache, computeBucketsSig, taskEntry, type CachedTargetSnapshots } from "./flow-room-search.ts";
 import { FlowRoomManager, type FlowRoomSnapshot, type FlowRoomStatus, type FlowRoomUiAdapter } from "../flow/state.ts";
 import {
+  appendActivitySplitView, collectGlobalActivityItems, collectTaskActivityItems, createFlowFrameBuilder,
+  type FlowActivityItem,
+} from "./flow-activity.ts";
+import {
   buildEntryStageDetailLines, buildFlowHelpLines, buildTechnicalDetailsLines, createFlowRoomUiAdapter,
   flowStatusIcon, registerRoomMessageRenderer, renderChatBubbleLines, renderMultiProjectWidgetLines,
   renderRoomCardLines, shortProjectLabel, targetSnap, type FlowMonitorTarget,
 } from "./flow-cards.ts";
 import {
-  computeProjectLabels, parseFlowOverlayInput, resolveInitialEntryCursor,
+  computeProjectLabels, createUiPen, formatCostUsd, parseFlowOverlayInput, summarizeSnapshotMetrics,
   type MonitorInputEvent,
 } from "./flow-formatters.ts";
 import {
   buildTaskPreviewLines, compactTaskStatus, extractSpecialistEntries,
-  renderTaskRowLine, type FlowDetailTab, type FlowTaskEntry,
+  renderTaskRosterWindow, type FlowDetailTab, type FlowTaskEntry,
 } from "./flow-graph-view.ts";
 import { deleteLastGrapheme } from "./keymap.ts";
-import { computeScrollWindow, padLeftCell, padRightCell, truncateDisplay, wrapPlainText } from "./kit.ts";
+import { padLeftCell, padRightCell, truncateDisplay, wrapPlainText } from "./kit.ts";
 
 const cancellable = (snap: FlowRoomSnapshot) => snap.status === "running" || canDiscard(snap.status, snap.blockedOrigin);
 
@@ -42,10 +46,12 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
     return d?.length ? d : (deps.room ? [{ cwd: deps.room.getSnapshot().cwd ?? deps.ctx?.cwd ?? process.cwd(), room: deps.room }] : []);
   };
   await ui.custom((tui: any, theme: any, kb: any, done: (res: undefined) => void) => {
-    const fg = (c: string, s: string): string => (typeof theme?.fg === "function" ? theme.fg(c, s) : s);
-    let focused = true, scope: "current" | "all" = "current", mode: "list" | "detail" = "list", detailTab: FlowDetailTab = "overview";
+    const pen = createUiPen(theme);
+    const fg = pen.fg;
+    let focused = true, scope: "current" | "all" = "current", mode: "list" | "detail" = "list";
+    let topTab: "tasks" | "activity" = "tasks", detailTab: FlowDetailTab = "overview";
     let searchMode = false, searchQuery = "", showHelp = false, helpScroll = 0;
-    let selectedKey: string | null = null, detailScroll = 0, entryCursor = 0, selectedEntryId: string | null = null, statusNote = "";
+    let selectedKey: string | null = null, detailScroll = 0, activityCursor = 0, selectedActivityId: string | null = null, statusNote = "";
     let timelineCursorPinnedByUser = false;
     let pinnedDetail: {
       key: string; parentTaskKey: string; cwd: string; flowId: string | null;
@@ -62,6 +68,8 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
     let cacheVersion = 0;
     let cachedTreeKey = "";
     let cachedTree: ReturnType<typeof buildTaskTreeFromCache> | null = null;
+    let cachedActivityKey = "";
+    let cachedGlobalActivity: FlowActivityItem[] = [];
     let lastSig = "";
     let disposed = false;
     const unsubs = new Map<FlowRoomManager, () => void>();
@@ -89,6 +97,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         cacheVersion += 1;
         cachedTree = null;
         cachedTreeKey = "";
+        cachedActivityKey = "";
       }
       cacheDirty = false;
     };
@@ -103,15 +112,22 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
     }, 400);
     const cleanup = () => { disposed = true; drawer?.close(); clearInterval(timer); for (const u of unsubs.values()) u(); unsubs.clear(); };
 
-    const syncEntryCursor = (entries: readonly { id: string }[]): number => {
-      if (entries.length === 0) { entryCursor = 0; selectedEntryId = null; return 0; }
-      if (selectedEntryId) {
-        const found = entries.findIndex((e) => e.id === selectedEntryId);
-        if (found >= 0) { entryCursor = found; return found; }
+    const syncActivityCursor = (rows: readonly FlowActivityItem[], defaultToEnd: boolean): number => {
+      if (rows.length === 0) { activityCursor = 0; selectedActivityId = null; return 0; }
+      if (selectedActivityId) {
+        const found = rows.findIndex((r) => r.id === selectedActivityId);
+        if (found >= 0) { activityCursor = found; return found; }
       }
-      entryCursor = Math.max(0, Math.min(entryCursor, entries.length - 1));
-      selectedEntryId = entries[entryCursor]?.id ?? null;
-      return entryCursor;
+      activityCursor = defaultToEnd ? rows.length - 1 : Math.max(0, Math.min(activityCursor, rows.length - 1));
+      selectedActivityId = rows[activityCursor]?.id ?? null;
+      return activityCursor;
+    };
+    const resolveGlobalActivity = (items: readonly FlowTaskEntry[], treeKey: string): FlowActivityItem[] => {
+      if (cachedActivityKey !== treeKey) {
+        cachedGlobalActivity = collectGlobalActivityItems(items);
+        cachedActivityKey = treeKey;
+      }
+      return cachedGlobalActivity;
     };
 
     let evictedRead: { buckets: CachedTargetSnapshots[]; key: string } | undefined;
@@ -291,43 +307,67 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         if (key === "help") { showHelp = true; helpScroll = 0; return rr(); }
 
         const { items, idx, selected } = resolveSelection();
+        const openDetail = (targetItem: FlowTaskEntry, tab: FlowDetailTab, focusActivityId?: string) => {
+          mode = "detail";
+          detailTab = tab;
+          detailScroll = 0; pendingCancel = null; statusNote = "";
+          timelineCursorPinnedByUser = Boolean(focusActivityId);
+          selectedActivityId = focusActivityId ?? null;
+          activityCursor = 0;
+          pinnedDetail = {
+            key: targetItem.key, parentTaskKey: targetItem.parentTaskKey ?? targetItem.key, cwd: targetItem.cwd,
+            flowId: targetItem.snap?.flowId ?? null, nodeId: targetItem.node?.nodeId ?? targetItem.stage?.nodeId ?? null,
+            stageId: targetItem.stage?.stageId ?? null, entry: targetItem,
+          };
+        };
+
         if (mode === "list") {
           if (key === "escape") {
             if (searchQuery) { searchQuery = ""; return rr(); }
+            if (topTab === "activity") { topTab = "tasks"; detailScroll = 0; return rr(); }
             cleanup(); return done(undefined);
           }
           if (key === "search") { searchMode = true; statusNote = ""; return rr(); }
           if (key === "next_project" || key === "prev_project") {
-            scope = scope === "current" ? "all" : "current"; cacheDirty = true; statusNote = ""; return rr();
+            scope = scope === "current" ? "all" : "current"; cacheDirty = true; statusNote = ""; detailScroll = 0; return rr();
+          }
+          if (key === "tab_1") { topTab = "tasks"; detailScroll = 0; statusNote = ""; return rr(); }
+          if (key === "tab_2") {
+            topTab = "activity"; detailScroll = 0; selectedActivityId = null; activityCursor = 0; statusNote = ""; return rr();
           }
           if (key === "up" || key === "down") {
-            if (items.length > 0) {
+            if (topTab === "activity") {
+              const feed = resolveGlobalActivity(items, cachedTreeKey);
+              if (feed.length > 0) {
+                const cur = syncActivityCursor(feed, false);
+                activityCursor = key === "up" ? Math.max(0, cur - 1) : Math.min(feed.length - 1, cur + 1);
+                selectedActivityId = feed[activityCursor]?.id ?? null;
+                detailScroll = 0;
+              }
+            } else if (items.length > 0) {
               const nextIdx = key === "up" ? Math.max(0, idx - 1) : Math.min(items.length - 1, idx + 1);
               selectedKey = items[nextIdx]?.key ?? selectedKey;
-              statusNote = "";
+              detailScroll = 0; statusNote = "";
             }
             return rr();
           }
-          if (key === "enter" || key === "tab_1" || key === "tab_2" || key === "tab_3") {
+          if (key === "scroll_up" || key === "scroll_down") {
+            detailScroll = Math.max(0, detailScroll + (key === "scroll_up" ? -4 : 4)); return rr();
+          }
+          if (key === "enter" || key === "tab_3") {
+            if (topTab === "activity") {
+              const feed = resolveGlobalActivity(items, cachedTreeKey);
+              const curRow = feed[syncActivityCursor(feed, false)];
+              const targetItem = curRow ? items.find((it) => it.key === curRow.taskKey) : selected;
+              if (!targetItem?.snap) return;
+              openDetail(targetItem, key === "tab_3" ? "trail" : "timeline", key === "tab_3" ? undefined : curRow?.id);
+              return rr();
+            }
             if (!selected || !selected.snap) {
-              if (key === "enter") {
-                cleanup();
-                deps.ctx?.ui?.notify?.("已返回聊天框 — 直接输入你的目标即可（未开启总秘书可先发送 /coord）", "info");
-                return done(undefined);
-              }
+              if (key === "enter") { cleanup(); return done(undefined); }
               return;
             }
-            mode = "detail";
-            detailTab = key === "tab_3" ? "trail" : key === "tab_2" ? "timeline" : "overview";
-            detailScroll = 0; pendingCancel = null; statusNote = "";
-            timelineCursorPinnedByUser = false;
-            pinnedDetail = {
-              key: selected.key, parentTaskKey: selected.parentTaskKey ?? selected.key, cwd: selected.cwd,
-              flowId: selected.snap.flowId ?? null, nodeId: selected.node?.nodeId ?? selected.stage?.nodeId ?? null,
-              stageId: selected.stage?.stageId ?? null, entry: selected,
-            };
-            entryCursor = resolveInitialEntryCursor(selected);
-            selectedEntryId = selected.snap.entries[entryCursor]?.id ?? null;
+            openDetail(selected, key === "tab_3" ? "trail" : "overview");
             return rr();
           }
           if (key === "cancel_flow") {
@@ -339,7 +379,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         }
 
         if (key === "escape") {
-          mode = "list"; detailScroll = 0; pendingCancel = null; pinnedDetail = null; selectedEntryId = null; timelineCursorPinnedByUser = false; statusNote = ""; return rr();
+          mode = "list"; detailScroll = 0; pendingCancel = null; pinnedDetail = null; selectedActivityId = null; timelineCursorPinnedByUser = false; statusNote = ""; return rr();
         }
         if (key === "drawer" && selected && drawer) {
           statusNote = "";
@@ -349,29 +389,25 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         const tabOrder: FlowDetailTab[] = ["overview", "timeline", "trail"];
         if (key === "tab_1" || key === "tab_2" || key === "tab_3") {
           detailTab = tabOrder[key === "tab_1" ? 0 : key === "tab_2" ? 1 : 2]!;
-          if (detailTab === "timeline" && !timelineCursorPinnedByUser && selected) {
-            entryCursor = resolveInitialEntryCursor(selected);
-            selectedEntryId = selected.snap?.entries[entryCursor]?.id ?? null;
-          }
+          if (detailTab === "timeline" && !timelineCursorPinnedByUser) selectedActivityId = null;
           detailScroll = 0; return rr();
         }
         if (key === "next_project" || key === "prev_project") {
           detailTab = tabOrder[(tabOrder.indexOf(detailTab) + (key === "next_project" ? 1 : 2)) % 3]!;
-          if (detailTab === "timeline" && !timelineCursorPinnedByUser && selected) {
-            entryCursor = resolveInitialEntryCursor(selected);
-            selectedEntryId = selected.snap?.entries[entryCursor]?.id ?? null;
-          }
+          if (detailTab === "timeline" && !timelineCursorPinnedByUser) selectedActivityId = null;
           detailScroll = 0; return rr();
         }
         const snap = selected?.snap;
         if (key === "up" || key === "down") {
-          if (detailTab === "timeline" && snap) {
-            if (selected?.kind === "specialist" && resolveInitialEntryCursor(selected) < 0) return rr();
-            const cur = syncEntryCursor(snap.entries);
-            entryCursor = key === "up" ? Math.max(0, cur - 1) : Math.min(Math.max(0, snap.entries.length - 1), cur + 1);
-            selectedEntryId = snap.entries[entryCursor]?.id ?? null;
-            timelineCursorPinnedByUser = true;
-            detailScroll = 0;
+          if (detailTab === "timeline" && selected && snap) {
+            const rows = collectTaskActivityItems(selected, { specialistOnly: selected.kind === "specialist" });
+            if (rows.length > 0) {
+              const cur = syncActivityCursor(rows, !timelineCursorPinnedByUser);
+              activityCursor = key === "up" ? Math.max(0, cur - 1) : Math.min(rows.length - 1, cur + 1);
+              selectedActivityId = rows[activityCursor]?.id ?? null;
+              timelineCursorPinnedByUser = true;
+              detailScroll = 0;
+            }
           } else {
             detailScroll = Math.max(0, detailScroll + (key === "up" ? -1 : 1));
           }
@@ -398,68 +434,89 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       },
       render(width: number): string[] {
         if (drawer?.active) return drawer.render(width, fg);
-        const inner = Math.max(8, width - 4), bodyRows = 14, wide = width >= 88;
-        const boxRow = (txt: string) => `${fg("border", "│")} ${txt} ${fg("border", "│")}`;
+        const frame = createFlowFrameBuilder(width, pen);
+        const { inner, boxRow, topRule, hRule, splitTopRule, splitBotRule, botBorder } = frame;
+        const wide = width >= 88;
+        const termRows = Number(tui?.terminal?.rows ?? process.stdout?.rows ?? 0);
+        const bodyRows = termRows >= 22 ? Math.max(16, Math.min(26, termRows - 9)) : 16;
+
         const { items, idx, selected, otherCount, waitingCount, runningCount } = resolveSelection();
         if (mode === "detail" && !pendingCancel && (!selected || !selected.snap)) mode = "list";
 
         const multiProject = cachedTargets.length > 1;
         const actions = actionsNow();
-        const footer = (text: string) => fg("border", `╰─ ${padLeftCell(text, inner - 2)} ─╯`);
-        const finish = (out: string[]) => {
+        const finish = (out: string[], split?: [number, number]) => {
+          out.push(split ? splitBotRule(split[0], split[1]) : hRule());
           if (statusNote) out.push(boxRow(fg("accent", padLeftCell(statusNote, inner))));
-          return [...out, footer(flowFooter(actions, inner, !!searchQuery))];
+          out.push(boxRow(pen.dim(padLeftCell(flowFooter(actions, inner, !!searchQuery), inner))));
+          out.push(botBorder());
+          return out;
         };
         const cancelKey = actions.hint("escape"), tabKey = actions.hint("next_project");
-        const closeHint = searchQuery ? actions.hint("quit") : cancelKey;
-        const backBadge = `← 返回(${cancelKey}) · 关闭(${actions.hint("quit")})`;
         if (showHelp) {
           const helpLines = buildFlowHelpLines(mode, inner, kb, browseActions());
           helpScroll = Math.min(helpScroll, Math.max(0, helpLines.length - bodyRows));
-          const out = [fg("border", `╭─ ${padLeftCell("/flow 监控窗快捷键与边界说明", inner - 2)} ─╮`)];
+          const out = [topRule("Flow 快捷键与边界说明"), hRule()];
           for (let r = 0; r < bodyRows; r++) out.push(boxRow(padLeftCell(helpLines[helpScroll + r] ?? "", inner)));
-          return [...out, footer(flowFooter(actions, inner))];
+          return finish(out);
         }
 
         if (mode === "list") {
           const curName = cachedBuckets[0]?.projectLabel ?? shortProjectLabel(cachedTargets[0]?.cwd ?? deps.ctx?.cwd);
-          const scopeLabel = scope === "current" ? `当前项目 (${curName}) ▾` : `所有项目 (${cachedTargets.length}) ▾`;
-          const badges = [waitingCount > 0 ? `等你拍板 ${waitingCount}` : "", runningCount > 0 ? `运行中 ${runningCount}` : ""].filter(Boolean).join(" · ");
-          const headTitle = `⇄ Flow 任务面板 · ${scopeLabel}${badges ? ` · ${badges}` : ""}`;
-          const out = [fg("border", `╭─ ${padLeftCell(headTitle, inner - 2)} ─╮`)];
+          const scopeLabel = scope === "current" ? `当前项目 (${curName})` : `所有项目 (${cachedTargets.length})`;
+          let totalCost = 0;
+          for (const it of items) if (it.kind === "task" && it.snap) totalCost += summarizeSnapshotMetrics(it.snap).costUsd;
+          const costTag = formatCostUsd(totalCost);
+          const navTabs = `${pen.pill(`${actions.hint("tab_1") || "1"} 任务`, topTab === "tasks")} ${pen.pill(`${actions.hint("tab_2") || "2"} 动态`, topTab === "activity")}`;
+          const counts = [
+            waitingCount > 0 ? fg("warning", `? 等你拍板 ${waitingCount}`) : "",
+            runningCount > 0 ? fg("accent", `● 运行中 ${runningCount}`) : "",
+          ].filter(Boolean).join("  ");
+          const barParts = [navTabs, pen.muted(scopeLabel), ...(counts ? [counts] : []), ...(costTag ? [pen.dim(costTag)] : [])].join(pen.dimSep);
+          const out = [topRule("Flow 监控"), boxRow(padLeftCell(barParts, inner))];
           if (searchMode || searchQuery) {
             out.push(boxRow(fg("accent", padLeftCell(`🔍 搜索: ${searchQuery}${searchMode ? "▏" : ""}`, inner))));
           }
-          const leftW = wide ? Math.max(26, Math.floor(inner * 0.44)) : inner, rightW = wide ? inner - leftW - 3 : 0;
+
+          if (topTab === "activity") {
+            const feed = resolveGlobalActivity(items, cachedTreeKey);
+            const cur = syncActivityCursor(feed, false);
+            const res = appendActivitySplitView({
+              out, frame, rows: feed, cursor: cur, showProject: scope === "all", wide, leftRatio: 0.56, bodyRows, detailScroll, pen,
+              emptyLabel: searchQuery ? `无匹配动态（按 ${cancelKey} 清除搜索）` : "暂无活动记录",
+            });
+            detailScroll = res.nextDetailScroll;
+            return finish(out, res.split);
+          }
+
+          const leftW = wide ? Math.max(28, Math.floor(inner * 0.44)) : inner, rightW = wide ? inner - leftW - 3 : 0;
           const leftLines: string[] = [];
           if (items.length === 0) {
-            const emptyMsg = searchQuery
-              ? `  无匹配任务（按 ${cancelKey} 清除搜索）`
-              : "  当前项目暂无协作任务";
-            leftLines.push(fg("muted", padLeftCell(emptyMsg, leftW)));
-            if (!searchQuery && !searchMode) {
-              leftLines.push(fg("muted", padLeftCell(`  按 ${closeHint} 回主聊天框输入目标即可开始`, leftW)));
-              if (otherCount > 0) leftLines.push(fg("accent", padLeftCell(`  按 ${tabKey} 查看所有项目 (${otherCount} 个任务)`, leftW)));
+            const emptyMsg = searchQuery ? `  无匹配任务（按 ${cancelKey} 清除搜索）` : "  当前项目暂无协作任务";
+            leftLines.push(pen.muted(padLeftCell(emptyMsg, leftW)));
+            if (!searchQuery && !searchMode && otherCount > 0) {
+              leftLines.push(fg("accent", padLeftCell(`  按 ${tabKey} 查看其他项目 (${otherCount} 个任务)`, leftW)));
             }
           } else {
-            const win = computeScrollWindow(items.length, idx, bodyRows);
-            for (let i = win.start; i < win.end && leftLines.length < bodyRows; i++) {
-              const it = items[i]!;
-              leftLines.push(renderTaskRowLine(it, i === idx, scope === "all", leftW, fg));
+            leftLines.push(...renderTaskRosterWindow(items, idx, scope === "all", leftW, bodyRows, pen));
+          }
+          if (wide) {
+            const rightLines = buildTaskPreviewLines(selected, rightW, { inDetail: false, multiProject, actions, theme });
+            detailScroll = Math.min(detailScroll, Math.max(0, rightLines.length - bodyRows));
+            out.push(splitTopRule(leftW, rightW));
+            for (let r = 0; r < bodyRows; r++) {
+              out.push(`${fg("border", "│")} ${leftLines[r] ?? " ".repeat(leftW)} ${fg("border", "│")} ${padLeftCell(rightLines[detailScroll + r] ?? "", rightW)} ${fg("border", "│")}`);
             }
+            return finish(out, [leftW, rightW]);
           }
-          const rightLines = wide ? buildTaskPreviewLines(selected, rightW, { inDetail: false, multiProject, actions }) : [];
-          for (let r = 0; r < bodyRows; r++) {
-            out.push(wide
-              ? `${fg("border", "│")} ${leftLines[r] ?? " ".repeat(leftW)} ${fg("border", "│")} ${padLeftCell(rightLines[r] ?? "", rightW)} ${fg("border", "│")}`
-              : boxRow(leftLines[r] ?? " ".repeat(leftW)));
-          }
+          out.push(hRule());
+          for (let r = 0; r < bodyRows; r++) out.push(boxRow(leftLines[r] ?? " ".repeat(leftW)));
           return finish(out);
         }
 
         if (pendingCancel) {
           const title = `[${shortProjectLabel(pendingCancel.cwd)}] ${pendingCancel.goal || pendingCancel.flowId}`;
-          const out = [fg("border", `╭─ ${padLeftCell(title, inner - 2)} ─╮`), fg("border", `├─${"─".repeat(inner)}─┤`)];
+          const out = [topRule(title), hRule()];
           const [yes, no] = cancelHint(actions);
           const together = yes + " · " + no;
           const split = Bun.stringWidth(together) > inner - 2;
@@ -473,68 +530,48 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
             ...(split ? [padLeftCell(yes, inner)] : []),
           ];
           for (let r = 0; r < bodyRows; r++) out.push(boxRow(cf[r] ?? " ".repeat(inner)));
-          return [...out, footer(split ? no : together)];
+          out.push(hRule(), boxRow(pen.dim(padLeftCell(split ? no : together, inner))), botBorder());
+          return out;
         }
 
         const item = selected!, snap = item.snap!;
         const st = compactTaskStatus(snap, item.pendingItems.length);
+        const taskActivity = collectTaskActivityItems(item, { specialistOnly: item.kind === "specialist" });
         const headName = item.kind === "specialist" ? `${item.specialistLabel ?? "专员"} · ${snap.goal || "任务详情"}` : (snap.goal || "任务详情");
-        const out = [fg("border", `╭─ ${padLeftCell(`${backBadge} · [${item.projectLabel}] ${headName}`, inner - 2)} ─╮`)];
+        const out = [topRule(`[${item.projectLabel}] ${headName}`)];
         const tabs = ([
-          ["overview", `${actions.hint("tab_1")} 摘要`],
-          ["timeline", `${actions.hint("tab_2")} 对话记录(${snap.entries.length})`],
-          ["trail", `${actions.hint("tab_3")} 技术/轨迹`],
+          ["overview", `${actions.hint("tab_1") || "1"} 摘要`],
+          ["timeline", `${actions.hint("tab_2") || "2"} 动态(${taskActivity.length})`],
+          ["trail", `${actions.hint("tab_3") || "3"} 技术/轨迹`],
         ] as const)
-          .map(([k, lbl]) => (detailTab === k ? fg("accent", `[${lbl}]`) : fg("muted", ` ${lbl} `)))
+          .map(([k, lbl]) => pen.pill(lbl, detailTab === k))
           .join(" ");
-        out.push(boxRow(padLeftCell(`${tabs}  ${fg(st.color, st.text)}`, inner)));
-        out.push(fg("border", `├─${"─".repeat(inner)}─┤`));
+        const statusRight = fg(st.color, st.text);
+        const tabGap = Math.max(1, inner - Bun.stringWidth(tabs) - Bun.stringWidth(statusRight));
+        const tabRow = Bun.stringWidth(tabs) + 1 + Bun.stringWidth(statusRight) <= inner
+          ? `${tabs}${" ".repeat(tabGap)}${statusRight}`
+          : padLeftCell(`${tabs} ${statusRight}`, inner);
+        out.push(boxRow(padLeftCell(tabRow, inner)));
 
         if (detailTab === "timeline") {
-          if (!timelineCursorPinnedByUser) {
-            entryCursor = resolveInitialEntryCursor(item);
-            selectedEntryId = snap.entries[entryCursor]?.id ?? null;
-          } else {
-            syncEntryCursor(snap.entries);
-          }
-          const leftW = wide ? Math.max(24, Math.floor(inner * 0.48)) : inner, rightW = wide ? inner - leftW - 3 : 0;
-          const empty = item.kind === "specialist" && entryCursor < 0;
+          const cur = syncActivityCursor(taskActivity, !timelineCursorPinnedByUser);
           const queued = item.node?.status === "pending" || item.node?.status === "ready";
-          const emptyLabel = `${item.specialistLabel ?? "专员"} ${queued ? "尚在排队，" : ""}暂无本人操作记录`;
-          const inspect = (width: number) => empty ? wrapPlainText(emptyLabel, width, 3)
-            : buildEntryStageDetailLines(snap, snap.entries[entryCursor], width);
-          const flatLeft: string[] = [];
-          let selEnd = 0;
-          if (!empty) snap.entries.forEach((e, i) => {
-            for (const l of renderChatBubbleLines(e, leftW, { selected: i === entryCursor, maxBodyLines: 3, theme })) flatLeft.push(l);
-            if (i === entryCursor) selEnd = flatLeft.length;
+          const emptyLabel = item.kind === "specialist"
+            ? `${item.specialistLabel ?? "专员"} ${queued ? "尚在排队，" : ""}暂无本人操作记录`
+            : "暂无活动记录";
+          const res = appendActivitySplitView({
+            out, frame, rows: taskActivity, cursor: cur, emptyLabel, showProject: false, wide, leftRatio: 0.5, bodyRows, detailScroll, pen,
           });
-          if (wide) {
-            const start = Math.max(0, Math.min(Math.max(0, flatLeft.length - bodyRows), selEnd - bodyRows + 2));
-            const visL = flatLeft.length ? flatLeft.slice(start, start + bodyRows) : [fg("muted", padLeftCell("  (暂无对话记录)", leftW))];
-            const ins = inspect(rightW);
-            detailScroll = Math.min(detailScroll, Math.max(0, ins.length - bodyRows));
-            for (let r = 0; r < bodyRows; r++) {
-              out.push(`${fg("border", "│")} ${visL[r] ?? " ".repeat(leftW)} ${fg("border", "│")} ${padLeftCell(ins[detailScroll + r] ?? "", rightW)} ${fg("border", "│")}`);
-            }
-          } else {
-            const topRows = 8, botRows = bodyRows - topRows - 1;
-            const start = Math.max(0, Math.min(Math.max(0, flatLeft.length - topRows), selEnd - topRows + 2));
-            const visL = flatLeft.length ? flatLeft.slice(start, start + topRows) : [fg("muted", padLeftCell("  (暂无对话记录)", inner))];
-            const ins = inspect(inner);
-            detailScroll = Math.min(detailScroll, Math.max(0, ins.length - botRows));
-            for (let r = 0; r < topRows; r++) out.push(boxRow(visL[r] ?? " ".repeat(inner)));
-            out.push(fg("border", `├─${"─".repeat(inner)}─┤`));
-            for (let r = 0; r < botRows; r++) out.push(boxRow(padLeftCell(ins[detailScroll + r] ?? "", inner)));
-          }
-        } else {
-          const allLines = detailTab === "trail"
-            ? buildTechnicalDetailsLines(item, inner, theme, cachedTargets.find(t => t.cwd === item.cwd)?.audit)
-            : buildTaskPreviewLines(item, inner, { inDetail: true, multiProject, actions });
-          detailScroll = Math.min(detailScroll, Math.max(0, allLines.length - bodyRows));
-          for (let r = 0; r < bodyRows; r++) out.push(boxRow(padLeftCell(allLines[detailScroll + r] ?? "", inner)));
+          detailScroll = res.nextDetailScroll;
+          return finish(out, res.split);
         }
 
+        const allLines = detailTab === "trail"
+          ? buildTechnicalDetailsLines(item, inner, theme, cachedTargets.find(t => t.cwd === item.cwd)?.audit)
+          : buildTaskPreviewLines(item, inner, { inDetail: true, multiProject, actions, theme });
+        detailScroll = Math.min(detailScroll, Math.max(0, allLines.length - bodyRows));
+        out.push(hRule());
+        for (let r = 0; r < bodyRows; r++) out.push(boxRow(padLeftCell(allLines[detailScroll + r] ?? "", inner)));
         return finish(out);
       },
     };

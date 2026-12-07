@@ -377,7 +377,7 @@ export function formatFlowEventReport(
     } else if (!waitingNodes.length) {
       lines.push("No verified waiting node. A direct user reply is required. Do not proxy.");
     }
-    lines.push("For user decisions, business tradeoffs, or missing evidence: Ask each distinct question ONCE in plain language in the main conversation and STOP for the user's reply.");
+    lines.push("For user decisions, business tradeoffs, or missing evidence: Ask each distinct question ONCE in plain language in the main conversation with crisp direct-reply options (listing any explicit options verbatim and noting impact), then STOP for the user's reply. Do NOT tell the user to navigate /flow or type internal slash commands to answer.");
   }
   return lines.join("\n");
 }

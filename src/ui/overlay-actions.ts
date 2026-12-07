@@ -35,11 +35,10 @@ function browse(focus: "list" | "detail"): OverlayActionSpec[] {
     { focus, id: "help", label: "帮助", keys: ["?"], fallback: ["Ctrl+K", "Ctrl+G"] },
     { focus, id: "next_project", label: list ? "切换项目范围" : "下一标签", host: [tab], keys: ["]", "→"] },
     { focus, id: "prev_project", label: list ? "反向切换范围" : "上一标签", keys: ["Shift+Tab", "[", "←"] },
-    // Direct entry aliases remain available from the list, where only the
-    // destination is advertised. Numbered tabs belong to the detail page.
-    { focus, id: "tab_1", label: list ? "" : "摘要", keys: ["1", "g", "G"] },
-    { focus, id: "tab_2", label: list ? "打开对话记录" : "对话记录", keys: list ? ["t", "T"] : ["2", "t", "T"], aliases: list ? ["2"] : [] },
-    { focus, id: "tab_3", label: list ? "打开技术轨迹" : "技术轨迹", keys: list ? ["d", "D"] : ["3", "d", "D"], aliases: list ? ["3"] : [] },
+    // Top-level matches OMP Agent Hub: 1=Tasks, 2=Activity; d jumps straight to trail.
+    { focus, id: "tab_1", label: list ? "任务视角" : "摘要", compact: list ? "任务" : "摘要", keys: ["1", "g", "G"] },
+    { focus, id: "tab_2", label: list ? "动态时间线" : "动态时间线", compact: "动态", keys: ["2", "t", "T"] },
+    { focus, id: "tab_3", label: list ? "打开技术轨迹" : "技术轨迹", compact: "轨迹", keys: list ? ["d", "D"] : ["3", "d", "D"], aliases: list ? ["3"] : [] },
     // In the list this only explains how to open the detail page.
     { focus, id: "cancel_flow", label: list ? "" : "请求安全中止，需二次确认", compact: "安全中止", keys: ["Ctrl+X"], fallback: ["Ctrl+K"] },
   ];
@@ -69,7 +68,7 @@ function drawerBrowse(focus: "drawer" | "drawer_output"): OverlayActionSpec[] {
 }
 
 export const overlayActions: readonly OverlayActionSpec[] = [
-  ...browse("list"),
+  ...browse("list"), ...pages("list"),
   { focus: "list", id: "enter", label: "打开任务或专员详情", compact: "详情", host: [confirm], fallback: ["o", "Ctrl+O"] },
   { focus: "list", id: "search", label: "搜索任务，支持中文和粘贴", compact: "搜索", keys: ["/"], fallback: ["Ctrl+F"] },
   ...browse("detail"), ...pages("detail"),

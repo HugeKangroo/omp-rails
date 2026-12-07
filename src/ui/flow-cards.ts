@@ -5,8 +5,8 @@ import { snapshotPendingItems } from "../flow/state-helpers.ts";
 export { snapshotPendingItems };
 import type { FlowRoomManager, FlowRoomSnapshot, FlowRoomUiAdapter } from "../flow/state.ts";
 import {
-  countExecutedToolCalls, describeToolCallPlain, formatToolCallCountLabel,
-  friendlyRoleLabel, resolveSpecialistBadge,
+  countExecutedToolCalls, createUiPen, describeToolCallPlain, formatDurationChinese, formatLocalClock,
+  formatLocalDateTime, formatToolCallCountLabel, friendlyRoleLabel, resolveSpecialistBadge,
 } from "./flow-formatters.ts";
 import {
   compactTaskStatus, renderConcurrentWidgetSummary, renderGraphNodeInspectorSection,
@@ -81,10 +81,12 @@ export function renderMultiProjectWidgetLines(targets: readonly FlowMonitorTarge
     const curStage = snap.stages.find((s) => s.stageId === snap.activeStageId) ?? snap.stages.at(-1);
     const graphSummary = snap.graphSnapshot && snap.graphSnapshot.preset !== "linear" ? renderConcurrentWidgetSummary(snap.graphSnapshot) : null;
     const remoteTag = snap.remoteOwnerPid ? ` [另一窗口 pid=${snap.remoteOwnerPid}]` : "";
+    const dur = formatDurationChinese(snap.startedAt, snap.endedAt);
+    const durSuffix = dur && !curStage?.activeTool ? ` · ${dur}` : "";
     const detail = snap.status === "waiting_input"
-      ? (graphSummary ?? `待确认: ${curStage?.envelope?.questionsForUser?.[0] ?? snap.reason ?? snap.goal}`)
-      : graphSummary ?? (curStage ? `${curStage.roleId} (${curStage.modelLabel})${curStage.activeTool ? ` → ${curStage.activeTool}` : ` · 工具 ${curStage.calls.length} 次`}` : snap.goal);
-    const row = `${flowStatusIcon(snap.status)} [${shortProjectLabel(item.cwd)}]${remoteTag} ${snap.roleChain.join("→")} · ${detail}`;
+      ? (graphSummary ?? `待拍板: ${curStage?.envelope?.questionsForUser?.[0] ?? snap.reason ?? snap.goal}`)
+      : graphSummary ?? (curStage ? `${curStage.roleId} (${curStage.modelLabel})${curStage.activeTool ? ` → ${curStage.activeTool}` : ` · ${curStage.calls.length} 步`}` : snap.goal);
+    const row = `${flowStatusIcon(snap.status)} [${shortProjectLabel(item.cwd)}]${remoteTag} ${snap.roleChain.join("→")} · ${detail}${durSuffix}`;
     lines.push(`${fg("border", "│")} ${fg(snap.status === "waiting_input" ? "warning" : "accent", padLeftCell(row, inner))} ${fg("border", "│")}`);
   }
   const foot = `${active.length > 4 ? ` (+${active.length - 4} 个项目) · ` : ""}目标: ${active[0]!.snap.goal}`;
@@ -203,78 +205,95 @@ export function registerRoomMessageRenderer(pi: any, getExpandKey: () => string 
   }));
 }
 
-export function buildEntryStageDetailLines(snap: FlowRoomSnapshot, selected: RoomEntry | undefined, width: number): string[] {
+export function buildEntryStageDetailLines(snap: FlowRoomSnapshot, selected: RoomEntry | undefined, width: number, theme?: any): string[] {
+  const pen = createUiPen(theme);
   const w = Math.max(16, width);
   const stage = selected?.stageId ? snap.stages.find((s) => s.stageId === selected.stageId) : undefined;
+  const entryTime = selected?.timestamp ? formatLocalDateTime(selected.timestamp) : "";
   if (!stage) {
     return [
-      selected ? `发言者: ${selected.speaker}${selected.badge ? ` (${selected.badge})` : ""}` : "执行记录说明",
-      "─".repeat(Math.min(24, w)),
-      ...(selected?.text ? wrapPlainText(selected.text, w, 8) : wrapPlainText("选中左侧记录可查看对应专员的操作明细。", w, 3)),
+      selected ? pen.bold(`${selected.speaker}${selected.badge ? ` (${selected.badge})` : ""}`) : pen.bold("执行记录说明"),
+      ...(entryTime ? [pen.dim(`时间: ${entryTime}`)] : []),
+      "",
+      ...(selected?.text ? wrapPlainText(selected.text, w, 8) : wrapPlainText("选中左侧记录可查看对应专员的操作明细。", w, 3).map((l) => pen.muted(l))),
     ];
   }
   const matchedNode = snap.graphSnapshot?.nodes.find((n) =>
     n.activeStageId === stage.stageId || (stage.nodeId && n.nodeId === stage.nodeId) || (stage.envelope?.nodeId && n.nodeId === stage.envelope.nodeId),
   );
   const badge = resolveSpecialistBadge(snap, stage, matchedNode);
+  const dur = formatDurationChinese(stage.startedAt, stage.endedAt);
+  const startClock = formatLocalDateTime(stage.startedAt);
   const out: string[] = [
-    `专员: ${friendlyRoleLabel(stage.roleId, stage.roleName)} · ${badge.glyph} ${badge.label}`,
-    ...(stage.activeTool ? wrapPlainText(`当前正在: ${stage.activeTool}`, w, 2) : []),
-    ...(stage.hostError ? wrapPlainText(`异常说明: ${stage.hostError}`, w, 3) : []),
-    "─".repeat(Math.min(24, w)),
+    `${pen.fg(badge.color, badge.glyph)} ${pen.bold(friendlyRoleLabel(stage.roleId, stage.roleName))} ${pen.fg(badge.color, badge.label)}`,
+    pen.dim([stage.modelLabel, dur ? `耗时 ${dur}` : "", startClock ? `${startClock} 开始` : ""].filter(Boolean).join(pen.sep)),
+    ...(stage.activeTool ? ["", pen.section("当前正在"), ...wrapPlainText(`⚙ ${stage.activeTool}`, w, 2).map((l) => pen.fg("accent", l))] : []),
+    ...(stage.hostError ? ["", pen.strong("error", "异常说明"), ...wrapPlainText(stage.hostError, w, 3).map((l) => pen.fg("error", l))] : []),
   ];
   if (stage.envelope?.questionsForUser?.length) {
     out.push(
-      badge.isCancelledUnanswered
-        ? "中止前未答复的问题:"
-        : badge.isHistorical
-          ? (badge.isCoordNode ? "历史向总秘书确认的问题（已答复）:" : "历史确认问题（已答复）:")
-          : (badge.isCoordNode ? "待总秘书确认的问题:" : "待你确认的问题:"),
+      "",
+      pen.strong(
+        badge.isHistorical || badge.isCancelledUnanswered ? "muted" : "warning",
+        badge.isCancelledUnanswered
+          ? "中止前未答复的问题"
+          : badge.isHistorical
+            ? (badge.isCoordNode ? "历史向总秘书确认（已答复）" : "历史确认问题（已答复）")
+            : (badge.isCoordNode ? "待总秘书确认" : "待你拍板"),
+      ),
     );
     for (const q of stage.envelope.questionsForUser) {
       out.push(...wrapPlainText(`  ${badge.isHistorical || badge.isCancelledUnanswered ? "•" : "?"} ${q}`, w, 2));
     }
-    out.push("");
   }
-  out.push(`操作记录 (${formatToolCallCountLabel(stage.calls)}):`);
-  if (stage.calls.length === 0) out.push("  (尚无工具操作)");
-  for (const c of stage.calls.slice(-8)) out.push(...wrapPlainText(`  ${describeToolCallPlain(c)}`, w, 2));
+  out.push("", pen.section(`操作记录 (${formatToolCallCountLabel(stage.calls)})`));
+  if (stage.calls.length === 0) out.push(pen.dim("  暂无工具调用"));
+  for (const c of stage.calls.slice(-8)) {
+    const clk = formatLocalClock(c.timestamp);
+    out.push(...wrapPlainText(`  ${clk ? `${pen.dim(clk)}  ` : ""}${describeToolCallPlain(c)}`, w, 2));
+  }
   if (stage.envelope?.artifacts.length) {
-    out.push(...wrapPlainText(`产出文件: ${stage.envelope.artifacts.map((a) => a.path).join(", ")}`, w, 2));
+    out.push("", pen.section("产出文件"), ...stage.envelope.artifacts.slice(-6).map((a) => pen.muted(`  • ${a.path}`)));
   }
   const summary = stage.envelope?.summary ?? stage.envelope?.feedbackForUpstream ?? stage.assistantText;
-  if (summary) out.push("", "阶段小结:", ...wrapPlainText(summary, w, 6));
+  if (summary) out.push("", pen.section("阶段小结"), ...wrapPlainText(summary, w, 6));
   return out;
 }
 
-export function buildDecisionTrailViewLines(cwd: string, flowId: string | null, width: number, read?: FlowMonitorTarget["audit"]): string[] {
+export function buildDecisionTrailViewLines(cwd: string, flowId: string | null, width: number, read?: FlowMonitorTarget["audit"], theme?: any): string[] {
+  const pen = createUiPen(theme);
   const w = Math.max(20, width);
-  if (!flowId) return ["当前任务暂无 Flow ID，无法加载决策轨迹。"];
-  if (!read) return [`当前项目未接入决策审计 · ${cwd}`];
+  if (!flowId) return [pen.muted("当前任务暂无 Flow ID，无法加载决策轨迹。")];
+  if (!read) return [pen.muted(`当前项目未接入决策审计 · ${cwd}`)];
   let audit: ReturnType<typeof auditDecisionTrail>;
   try { audit = read(flowId); }
-  catch (error) { return wrapPlainText(`决策审计不可用 · ${String(error)}`, w, 3); }
-  if (!audit.exists) return ["尚未生成决策审计轨迹 (decisions.tsv)", ...wrapPlainText(`预期路径: ${audit.path}`, w, 2)];
+  catch (error) { return wrapPlainText(`决策审计不可用 · ${String(error)}`, w, 3).map((l) => pen.fg("error", l)); }
+  if (!audit.exists) return [pen.muted("尚未生成决策审计轨迹 (decisions.tsv)"), ...wrapPlainText(`预期路径: ${audit.path}`, w, 2).map((l) => pen.dim(l))];
   const counts = "执行记录匹配 " + (audit.recordedExecutions ?? 0) + " 项，含失败 " + (audit.recordedFailures ?? 0) + " 项";
-  const badge = !audit.rows.length ? "无可核验记录" : audit.ok ? `✓ 审计通过 (${audit.rows.length} 条)` : `⚠ ${audit.issues.length} 项异常 (${audit.rows.length} 条)`;
-  const out = [`决策轨迹 · ${badge}`, ...wrapPlainText(counts, w, 2), ...wrapPlainText(`路径: ${audit.path}`, w, 2), "─".repeat(Math.min(36, w))];
+  const badge = !audit.rows.length ? pen.muted("无可核验记录") : audit.ok ? pen.fg("success", `✓ 审计通过 (${audit.rows.length} 条)`) : pen.fg("warning", `⚠ ${audit.issues.length} 项异常 (${audit.rows.length} 条)`);
+  const out = [`${pen.section("决策轨迹")} · ${badge}`, ...wrapPlainText(counts, w, 2).map((l) => pen.muted(l)), ...wrapPlainText(`路径: ${audit.path}`, w, 2).map((l) => pen.dim(l)), ""];
   for (const r of audit.rows.slice(-25)) {
-    out.push(...wrapPlainText(`[${r.phase}] ${r.decision} → ${r.result} | why=${r.why} | ev=${r.evidence}`, w, 3));
+    const clk = formatLocalClock(r.ts);
+    const prefix = clk ? `${pen.dim(clk)} ` : "";
+    out.push(...wrapPlainText(`${prefix}[${r.phase}] ${r.decision} → ${r.result} | why=${r.why} | ev=${r.evidence}`, w, 3));
   }
-  for (const iss of audit.issues.slice(0, 5)) out.push(...wrapPlainText(`! L${iss.line}: ${iss.reason}`, w, 2));
+  for (const iss of audit.issues.slice(0, 5)) out.push(...wrapPlainText(`! L${iss.line}: ${iss.reason}`, w, 2).map((l) => pen.fg("error", l)));
   return out;
 }
 
 export function buildTechnicalDetailsLines(item: FlowTaskEntry, width: number, theme?: any, audit?: FlowMonitorTarget["audit"]): string[] {
+  const pen = createUiPen(theme);
   const w = Math.max(20, width), snap = item.snap!;
+  const startLabel = snap.startedAt ? `${formatLocalDateTime(snap.startedAt)} (${snap.startedAt})` : "";
+  const updateLabel = snap.updatedAt ? `${formatLocalDateTime(snap.updatedAt)} (${snap.updatedAt})` : "";
   const out: string[] = [
-    ...buildDecisionTrailViewLines(item.cwd, snap.flowId, w, audit),
+    ...buildDecisionTrailViewLines(item.cwd, snap.flowId, w, audit, theme),
     "",
-    "─".repeat(Math.min(36, w)),
-    `技术诊断 · Flow: ${snap.flowId ?? "(无)"}`,
-    ...wrapPlainText(`工作目录: ${item.cwd}`, w, 2),
-    ...(snap.updatedAt ? [`更新时间: ${snap.updatedAt}`] : []),
-    `专员链: ${snap.roleChain.join(" → ") || "(无)"}`,
+    pen.section(`技术诊断 · Flow: ${snap.flowId ?? "(无)"}`),
+    ...wrapPlainText(`工作目录: ${item.cwd}`, w, 2).map((l) => pen.muted(l)),
+    ...(startLabel ? [pen.dim(`开始时间: ${startLabel}`)] : []),
+    ...(updateLabel ? [pen.dim(`更新时间: ${updateLabel}`)] : []),
+    pen.muted(`专员链: ${snap.roleChain.join(" → ") || "(无)"}`),
   ];
   if (snap.graphSnapshot?.waves.length) {
     out.push(`波次概览: ${renderWaveOverviewBar(snap.graphSnapshot, Math.max(16, w - 10), theme)}`);
@@ -282,13 +301,13 @@ export function buildTechnicalDetailsLines(item: FlowTaskEntry, width: number, t
   if (snap.graphSnapshot?.nodes.length) out.push("", ...renderGraphNodeInspectorSection(snap.graphSnapshot, w));
   const targetStage = item.stage ?? snap.stages.find((s) => s.stageId === snap.activeStageId) ?? snap.stages.at(-1);
   if (targetStage) {
-    out.push("", `阶段明细: ${targetStage.roleId} (${targetStage.modelLabel}) · R${targetStage.round} · [${targetStage.status}]`);
+    out.push("", pen.section(`阶段明细: ${targetStage.roleId} (${targetStage.modelLabel}) · R${targetStage.round} · [${targetStage.status}]`));
     if (targetStage.envelope?.artifacts.length) {
-      for (const a of targetStage.envelope.artifacts) out.push(`  📦 ${a.path} [${a.role}] (${a.sha256.slice(0, 8)})`);
+      for (const a of targetStage.envelope.artifacts) out.push(pen.muted(`  📦 ${a.path} [${a.role}] (${a.sha256.slice(0, 8)})`));
     }
     const transcriptPath = targetStage.transcriptPath ?? targetStage.envelope?.transcriptPath;
     if (transcriptPath) {
-      out.push(`对话日志: ${transcriptPath}`);
+      out.push(pen.dim(`对话日志: ${transcriptPath}`));
     }
   }
   return out;

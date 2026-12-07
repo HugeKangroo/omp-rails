@@ -493,8 +493,8 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
           },
         },
       });
-      expect(mixedSpecText).toContain("历史确认问题（已答复）:");
-      expect(mixedSpecText).not.toContain("历史向总秘书确认的问题（已答复）:");
+      expect(mixedSpecText).toContain("历史确认问题（已答复）");
+      expect(mixedSpecText).not.toContain("历史向总秘书确认（已答复）");
       expect(mixedSpecText).toContain("主控确认");
 
       // Cancel while Round 2 is unanswered -> Round 2 shows 已中止 / 中止前未答复的问题 (never 已答复 / 需要你拍板)
@@ -517,10 +517,10 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
           },
         },
       });
-      expect(cancelledTaskText).not.toContain("需要你拍板");
+      expect(cancelledTaskText).not.toContain("待你拍板");
       expect(cancelledRound2Text).toContain("已中止");
-      expect(cancelledRound2Text).toContain("中止前未答复的问题:");
-      expect(cancelledRound2Text).toContain("无需操作（任务已取消）");
+      expect(cancelledRound2Text).toContain("中止前未答复的问题");
+      expect(cancelledRound2Text).not.toContain("待你拍板");
     } finally {
       await ws.shutdown();
     }
@@ -559,18 +559,18 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
               c.render(112);
               for (const ch of "/ARCH-000\r") c.handleInput(ch);
               // The host explicitly unbound Enter. Keep editing until the advertised fallback.
-              expect(c.render(112).at(-1)).toContain("Ctrl+G 保留筛选");
+              expect(c.render(112).slice(-2).join("\n")).toContain("Ctrl+G 保留筛选");
               c.handleInput("\x07");
-              foundOldest = c.render(112).slice(0, 4).join("\n");
+              foundOldest = c.render(112).slice(0, 6).join("\n");
               const readsAfterFirst = searchReads;
               // 6 navigation cycles on unchanged filter must hit cache (0 additional SQLite searches)
               for (let i = 0; i < 6; i++) { c.handleInput(i % 2 ? "k" : "j"); c.render(112); }
               expect(searchReads).toBe(readsAfterFirst);
-              // Enter detail with '1' (Enter unbound) and verify no phantom Esc/Enter hints
-              c.handleInput("1");
+              // Enter detail with fallback 'o' (Enter unbound) and verify no phantom Esc/Enter hints
+              c.handleInput("o");
               const detailLines = c.render(112);
-              unboundHeader = detailLines[0] ?? "";
-              expect(unboundHeader).toContain("关闭(q)");
+              unboundHeader = detailLines.slice(-2).join("\n");
+              expect(unboundHeader).toContain("q 直接关闭");
               expect(unboundHeader).not.toContain("Esc");
               // Switch to a cancellable flow to test confirm banner hints
             } finally { c.dispose(); }
@@ -600,11 +600,11 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
             const c = f({ requestRender() {} }, {}, unboundKb, () => {});
             try {
               c.render(112);
-              c.handleInput("j"); c.handleInput("j"); c.handleInput("1");
+              c.handleInput("j"); c.handleInput("j"); c.handleInput("o");
               c.render(112);
               // Confirm cancel banner with unbound Enter & Esc
               c.handleInput("\x18");
-              unboundCancelFooter = c.render(112).at(-1) ?? "";
+              unboundCancelFooter = c.render(112).slice(-2).join("\n");
               c.handleInput("n");
               // Specialist B starts live while user is on summary tab
               liveSnap = {
@@ -615,7 +615,7 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
               };
               await Bun.sleep(480);
               c.handleInput("2");
-              timelineAfterStart = c.render(112).slice(0, 8).join("\n");
+              timelineAfterStart = c.render(112).slice(0, 10).join("\n");
             } finally { c.dispose(); }
           },
         },
@@ -624,8 +624,9 @@ describe("Phase 56 (Phase 11 Audit Remediation): Origin, Final Delivery Gate, Bu
     expect(unboundCancelFooter).toContain("按 n 放弃");
     expect(unboundCancelFooter).not.toContain("Esc");
     expect(unboundCancelFooter).not.toContain("Enter");
-    expect(timelineAfterStart).toContain("▸ ▶ [B]");
-    expect(timelineAfterStart).toContain("专员: B");
+    expect(timelineAfterStart).toContain("❯");
+    expect(timelineAfterStart).toContain("B-msg");
+    expect(timelineAfterStart).toContain("▶ B");
 
     store.close();
   });

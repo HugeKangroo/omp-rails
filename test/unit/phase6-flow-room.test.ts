@@ -543,7 +543,7 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
     expect(capturedComp).not.toBeNull();
     const frameA: string[] = capturedComp.render(96);
     for (const line of frameA) expect(Bun.stringWidth(line)).toBe(96);
-    expect(frameA.join("\n")).toContain("Flow 任务面板");
+    expect(frameA.join("\n")).toContain("Flow 监控");
     expect(frameA.join("\n")).toContain(`当前项目 (${path.basename(cwdA)})`);
     expect(frameA.join("\n")).toContain("Build Service A");
     expect(frameA.join("\n")).not.toContain("💬");
@@ -656,10 +656,10 @@ describe("Dual-Flow routing modes, live widget, mid-flight steer, and @role inpu
         { cwd: cwdOne, room: failedRoom },
       ],
     });
-    // Defaults to current project (idle) with plain-language return hint (no fake "＋ 给一个新目标" button), and Tab reveals other projects!
+    // Defaults to current project (idle) without patch tutorial clutter or fake button, and Tab reveals other projects!
     expect(currentFrame).toContain(`当前项目 (${path.basename(cwdHub)})`);
     expect(currentFrame).toContain("当前项目暂无协作任务");
-    expect(currentFrame).toContain("按 Esc 回主聊天框输入目标即可开始");
+    expect(currentFrame).toContain("按 Tab 查看其他项目 (1 个任务)");
     expect(currentFrame).not.toContain("＋ 给一个新目标");
     expect(allProjectsFrame).toContain("所有项目 (2)");
     expect(allProjectsFrame).toContain("Broken deploy");

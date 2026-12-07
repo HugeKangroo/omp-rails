@@ -422,8 +422,9 @@ describe("Phase 53: Host Advisor Continuation, Outbox Non-Blocking, Supervisor R
               const comp = factory({ requestRender() {} }, {}, null, () => resolve());
               listWide = comp.render(110).join("\n");
 
-              // Select specialist A (1st child of 1st task), press '2' -> starts on A, question visible on 72-col, PageDown scrolls!
+              // Select specialist A (1st child of 1st task), Enter detail & press '2' -> starts on A, question visible on 72-col, PageDown scrolls!
               comp.handleInput("\x1b[B");
+              comp.handleInput("\r");
               comp.handleInput("2");
               narrowBefore = comp.render(72).join("\n");
               comp.handleInput("\x1b[6~"); // PageDown
@@ -459,7 +460,7 @@ describe("Phase 53: Host Advisor Continuation, Outbox Non-Blocking, Supervisor R
 
     expect(listWide).toContain("等你拍板 1"); // Coordinator-only wait excluded!
     expect(listWide).toContain("出错");       // b-failed-dup same-role failed node stays visible!
-    expect(narrowBefore).toContain("专员: A");
+    expect(narrowBefore).toContain("A");
     expect(narrowBefore).toContain("CRITICAL_Q_ABOVE_CALLS?");
     expect(narrowAfter).not.toBe(narrowBefore);
     expect(refreshedFrame).toContain("WAIT2_EXTERNAL");

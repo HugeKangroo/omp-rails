@@ -290,7 +290,7 @@ describe("Phase 55 (Phase 10 Batch 2 & 3): SQLite WAL Init, Outbox Retry, QA Sna
         expect(view().join("\n")).toContain("FIRST");
       });
 
-      // Same-name project disambiguation + 1 key opens detail + unbound confirm footer
+      // Same-name project disambiguation + Enter opens detail + unbound confirm footer
       const mkProj = (dir: string, id: string) => ({
         cwd: dir,
         room,
@@ -301,12 +301,12 @@ describe("Phase 55 (Phase 10 Batch 2 & 3): SQLite WAL Init, Outbox Retry, QA Sna
         const listScreen = view(72).join("\n");
         expect(listScreen).toContain("one/sample");
         expect(listScreen).toContain("two/sample");
-        k("1");
+        k("\r");
         expect(view(72)[0]).toContain("[one/sample]");
       });
 
       await runOverlay([mkProj(cwd, "k")], (_k, view) => {
-        const footer = view().at(-1)!;
+        const footer = view().slice(-2).join("\n");
         expect(footer).not.toContain("Enter");
       }, { keysFor: () => [], matchesId: () => false });
 
@@ -317,10 +317,11 @@ describe("Phase 55 (Phase 10 Batch 2 & 3): SQLite WAL Init, Outbox Retry, QA Sna
         entries: [{ id: "A", side: "left", tone: "info", speaker: "A", text: "A", stageId: "A", timestamp: ts }],
       };
       await runOverlay([{ cwd, room, listSnapshots: () => [live] }], async (k, view) => {
-        k("j", "2");
+        k("j", "\r", "2");
         live = { ...live, entries: [{ id: "sup", side: "left", tone: "warning", speaker: "supervisor-note", text: "sup", timestamp: ts }, ...live.entries] };
         await Bun.sleep(480);
-        expect(view().join("\n")).toContain("▸ ▶ [A]");
+        expect(view().join("\n")).toContain("❯");
+        expect(view().join("\n")).toContain("事件内容");
       });
 
       let nodeSnap: any = {

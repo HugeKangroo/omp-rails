@@ -241,8 +241,9 @@ export class FlowActionDrawer {
     const heading = plain(`${title} · [${target.projectLabel}] ${goal}`).replaceAll("\n", " ");
     return [
       fg("border", "╭─ " + padLeftCell(heading, inner - 2) + " ─╮"),
-      ...Array.from({ length: 14 }, (_, i) => "│ " + padLeftCell(body[i] ?? "", inner) + " │"),
-      ...footer.map(line => "│ " + padLeftCell(line, inner) + " │"),
+      ...Array.from({ length: 14 }, (_, i) => `${fg("border", "│")} ${padLeftCell(body[i] ?? "", inner)} ${fg("border", "│")}`),
+      fg("border", "├" + "─".repeat(inner + 2) + "┤"),
+      ...footer.map(line => `${fg("border", "│")} ${fg("muted", padLeftCell(line, inner))} ${fg("border", "│")}`),
       fg("border", "╰" + "─".repeat(inner + 2) + "╯"),
     ];
   }

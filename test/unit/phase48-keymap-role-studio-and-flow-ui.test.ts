@@ -395,21 +395,22 @@ describe("Phase 48: Keymap Protocol, Safe Role Studio, and Plain-Language /flow 
       ],
     }).finally(() => auditStore.close());
 
-    // Priority order & plain Chinese without developer jargon in primary view
+    // Priority order & plain Chinese without developer jargon or patch lecture clutter in primary view
     expect(wideAllFrame.indexOf("最终封面风格定稿")).toBeLessThan(wideAllFrame.indexOf("整理剪辑素材"));
     expect(wideAllFrame).toContain("等你拍板 1");
     expect(wideAllFrame).toContain("审片专员");
     expect(wideAllFrame).toContain("剪辑专员");
-    expect(wideAllFrame).toContain("不会中断任务");
+    expect(wideAllFrame).not.toContain("不会中断任务");
     expect(wideAllFrame).not.toContain("W0[");
     expect(wideAllFrame).not.toContain("flw_run_alpha");
     expect(wideAllFrame).not.toContain("flw_wait_beta");
     expect(wideAllFrame).not.toContain("＋ 给一个新目标");
 
-    // Narrow 78-col specialist drill-down shows full question, actions, and reply hint!
+    // Narrow 78-col specialist drill-down shows full question, timestamps, artifacts without patch lecture copy!
     expect(narrowSpecFrame).toContain("审片专员");
     expect(narrowSpecFrame).toContain("选用暗色版还是亮色版封面？");
-    expect(narrowSpecFrame).toContain("回主聊天框回复");
+    expect(narrowSpecFrame).toContain("主会话答复");
+    expect(narrowSpecFrame).not.toContain("回主聊天框回复");
     expect(narrowSpecFrame).toContain("out/cover_v1.png");
     expect(narrowSpecFrame).not.toContain("abcdef12");
 

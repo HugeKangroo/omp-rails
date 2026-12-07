@@ -49,19 +49,22 @@ export function flowFooter(a: Actions, width: number, filtered = false) {
   const close = a.caption("quit");
   if (a.focus === "list") {
     const back = a.caption("escape", filtered ? "清除筛选" : "关闭");
+    const views = join([h("tab_1") && `${h("tab_1")} 任务`, h("tab_2") && `${h("tab_2")} 动态`], " ");
     const main = [a.caption("enter"), a.caption("search"), back, help];
-    return width < 72 ? join(main, " ") : join([...main, close, nav(a) + " 选择", a.caption("next_project", "范围")]);
+    return width < 72
+      ? join(main, " ")
+      : join([views, nav(a) + " 选择", a.caption("enter"), a.caption("search"), a.caption("next_project", "范围"), help, back, close]);
   }
   const tabs = join(["tab_1", "tab_2", "tab_3"].map(id => h(id)), "/");
-  return join([a.caption("drawer"), a.caption("escape"), close, help, a.caption("cancel_flow"), tabs && tabs + " 切标签", nav(a) + " 滚动"]);
+  return join([a.caption("drawer"), a.caption("escape"), close, a.caption("cancel_flow"), tabs && tabs + " 切标签", nav(a) + " 滚动", help]);
 }
 
 export function previewActions(a: Actions) {
   if (a.focus === "search") return flowFooter(a, 0);
   const links = a.focus === "detail"
-    ? [a.caption("drawer"), a.caption("tab_2", "看对话记录"), a.caption("tab_3", "看技术与轨迹"), a.caption("cancel_flow")]
-    : [a.caption("enter", "看完整详情"), a.caption("tab_3", "看技术与轨迹")];
-  return join([...links, a.caption("quit", "关闭(不中断任务)"), a.caption("help")]);
+    ? [a.caption("drawer"), a.caption("tab_2", "动态"), a.caption("tab_3", "轨迹"), a.caption("cancel_flow")]
+    : [a.caption("enter", "详情"), a.caption("tab_2", "动态"), a.caption("tab_3", "轨迹")];
+  return join([...links, a.caption("quit"), a.caption("help")]);
 }
 
 export function studioFooter(a: Actions, width: number, dirty = false) {

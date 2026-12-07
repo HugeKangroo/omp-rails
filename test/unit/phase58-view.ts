@@ -186,7 +186,7 @@ test("210 SQLite archives share Unicode and role matching with live rows and nav
     }
     search("archive-");
     for (let i = 0; i < 215; i++) keys("j");
-    expect(view()).toContain("❯ title-210");
+    expect(view()).toContain("❯ ✓ title-210");
     keys("\x1b");
     const queries = spyOn(Database.prototype, "query"), prepares = spyOn(Database.prototype, "prepare");
     try {
@@ -203,7 +203,7 @@ test("210 SQLite archives share Unicode and role matching with live rows and nav
       try {
         for (let i = 0; i < 12; i++) {
           keys(i % 2 ? "k" : "j");
-          expect(view()).toContain(i % 2 ? "❯ recent-Übersicht" : "❯ deep-ÜberSicht");
+          expect(view()).toContain(i % 2 ? "❯ ✓ recent-Übersicht" : "❯ ✓ deep-ÜberSicht");
         }
         expect(queries.mock.calls.length + prepares.mock.calls.length - baseline).toBe(0);
         expect(reads.length).toBeGreaterThan(0);
@@ -232,7 +232,7 @@ test("a queued namesake shows no other specialist's timeline and follows its own
     },
   }];
   await overlay({ ...target, listSnapshots }, ({ view, keys }) => {
-    view(); keys("j", "j", "2");
+    view(); keys("j", "j", "\r", "2");
     for (const width of [144, 72]) {
       keys("j");
       const empty = view(width);

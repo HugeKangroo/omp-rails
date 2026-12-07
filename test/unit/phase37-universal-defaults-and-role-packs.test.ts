@@ -567,13 +567,13 @@ describe("Phase 37: Universal Default Primitives × Opt-In Role Packs × Outer-F
       { name: "running local", status: "running", expectShort: "运行中", expectActionSub: "后台执行中" },
       { name: "running remote", status: "running", remoteOwnerPid: 4242, expectShort: "外窗运行", expectActionSub: "pid=4242" },
       { name: "waiting_input", status: "waiting_input", resumable: true, questionsForUser: ["选方案A还是B？"], expectShort: "待确认", expectActionSub: "选方案A还是B？" },
-      { name: "interrupted", status: "interrupted", resumable: true, expectShort: "中断", expectActionSub: "/coord 续跑" },
+      { name: "interrupted", status: "interrupted", resumable: true, expectShort: "中断", expectActionSub: "可续跑" },
       { name: "completed verified", status: "completed", expectShort: "已完成", expectActionSub: "已完成" },
       { name: "completed pending_verification", status: "completed", pendingVerification: ["真机导入未验"], expectShort: "待验证", expectActionSub: "真机导入未验" },
       { name: "completed rejectedAudit", status: "completed", rejectedAudit: true, expectShort: "审查阻断", expectActionSub: "阻断项" },
       { name: "violation", status: "violation", expectShort: "越界", expectActionSub: "越界已拦截" },
-      { name: "blocked", status: "blocked", resumable: false, expectShort: "需介入", expectActionSub: "已中止需处理" },
-      { name: "failed resumable", status: "failed", resumable: true, expectShort: "异常", expectActionSub: "/coord 续跑" },
+      { name: "blocked", status: "blocked", resumable: false, expectShort: "需介入", expectActionSub: "已中止" },
+      { name: "failed resumable", status: "failed", resumable: true, expectShort: "异常", expectActionSub: "可续跑" },
       { name: "cancelled", status: "cancelled", resumable: false, expectShort: "已取消", expectActionSub: "已取消" },
       { name: "idle", status: "idle", expectShort: "空闲", expectActionSub: "待命" },
     ];
@@ -606,8 +606,7 @@ describe("Phase 37: Universal Default Primitives × Opt-In Role Packs × Outer-F
       expect(compact.text).toBe(desc.text);
 
       const preview = buildTaskPreviewLines({ kind: "task", key: "k", cwd: "/tmp/proj", projectLabel: "proj", isCurrentProject: true, snap: fakeSnap, pendingItems: c.pendingVerification ?? [] }, 64).join("\n");
-      expect(preview).toContain(`状态: ${desc.text}`);
-      expect(preview).toContain(desc.nextAction.slice(0, 12));
+      expect(preview).toContain(desc.text);
     }
   });
 });

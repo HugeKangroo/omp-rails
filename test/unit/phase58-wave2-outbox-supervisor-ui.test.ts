@@ -47,7 +47,7 @@ for (const action of ["tui.select.cancel", "tui.select.confirm"]) {
     await withFlow(bindings({ [action]: ["y"] }), (c, room) => {
       const key = (s: string) => c.handleInput(s), frame = () => c.render(100).join("\n");
       c.render(100);
-      key("1"); key("\x18");
+      key(action === "tui.select.confirm" ? "y" : "o"); key("\x18");
       const dialog = frame();
       expect(dialog).toContain("按 Ctrl+Y 确认中止");
       expect(dialog).toContain("按 y / n 放弃");
@@ -56,7 +56,7 @@ for (const action of ["tui.select.cancel", "tui.select.confirm"]) {
       const narrow = c.render(32);
       expect(narrow.every(l => Bun.stringWidth(l) === 32)).toBe(true);
       expect(narrow.join("\n")).toContain("按 Ctrl+Y 确认中止");
-      expect(narrow.at(-1)).toContain("按 y / n 放弃");
+      expect(narrow.at(-2)).toContain("按 y / n 放弃");
       key("y");
       expect(frame()).toContain("已取消中止操作");
       expect(room.getAbortSignal()?.aborted).toBe(false);
@@ -160,7 +160,7 @@ test("page hints follow the current focus, wide key names align by terminal cell
     for (const k of ["/", "核对", "\r", "\r"]) c.handleInput(k);
     for (const width of [48, 72, 120]) {
       const lines = c.render(width);
-      expect(lines.at(-1)).toContain("Esc 返回列表 · q 直接关闭");
+      expect(lines.at(-2)).toContain("Esc 返回列表 · q 直接关闭");
       expect(lines.every(l => Bun.stringWidth(l) === width)).toBe(true);
     }
     c.handleInput("\x1b");
@@ -227,7 +227,7 @@ test("a live remap owns its key across list, search, detail tabs and help withou
     const frame = () => c.render(108).join("\n");
     expect(frame()).toContain("alt+o 详情");
     c.handleInput("\r");
-    expect(frame()).toContain("Flow 任务面板");
+    expect(frame()).toContain("Flow 监控");
     c.handleInput("\x1bo");
     expect(frame()).toContain("[g 摘要]");
     c.handleInput("?");
