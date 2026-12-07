@@ -91,6 +91,7 @@ export interface RoleTurnOutcome {
   boundaryViolations?: string[]; hostError?: string | null; retryableHostError?: boolean;
   stalled?: { idleSec: number; currentModel?: string } | null; sessionWarm?: boolean; modelLabel?: string; noProgressTurn?: boolean;
   localChecklist?: { acceptance: string[]; constraints: string[] } | null; transcriptPath?: string | null;
+  policyBlocked?: { category: "permission" | "capability"; toolName: string; reason: string; denials: number } | null;
 }
 export interface RoleSessionRunner { runRoleTurn(ctx: RoleStepContext): Promise<RoleTurnOutcome>; }
 export interface ExecuteRoleStepInput {
@@ -112,6 +113,7 @@ export interface ExecuteRoleStepInput {
 export type ExecuteRoleStepResult =
   | { ok: true; envelope: HandoffEnvelope; sessionWarm?: boolean; modelLabel?: string; localChecklist?: { acceptance: string[]; constraints: string[] } | null }
   | (StageUsage & { ok: false; reason: string } & (
+      | { status: "blocked"; blockedCategory?: "permission" | "capability" }
       | { status: "violation"; violations: string[] }
       | { status: "host_error"; hostError: string; retryable?: boolean; modelLabel?: string; noProgress?: boolean }
       | { status: "stalled"; idleSec: number; modelLabel?: string; noProgress?: boolean }
@@ -280,6 +282,12 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     return { ok: false, status: "violation", violations: allViolations, reason, ...charge };
   }
   if (!outcome.envelope) {
+    if (outcome.policyBlocked) {
+      const pb = outcome.policyBlocked;
+      const reason = `[stage:${input.role.id}] Blocked (${pb.category}) after ${pb.denials} consecutive policy denials on "${pb.toolName}": ${pb.reason}`;
+      input.observer?.onStageEnd?.(stageId, { status: "blocked", outcome, reason });
+      return { ok: false, status: "blocked", blockedCategory: pb.category, reason, ...charge };
+    }
     if (outcome.hostError) {
       const reason = `[stage:${input.role.id}] Host/model error: ${outcome.hostError}`;
       input.observer?.onStageEnd?.(stageId, { status: "host_error", outcome, reason, hostError: outcome.hostError });

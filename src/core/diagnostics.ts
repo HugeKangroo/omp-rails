@@ -66,6 +66,27 @@ export function getRecentDiagnostics(opts?: { cwd?: string; limit?: number }): D
   return filtered.slice(-limit);
 }
 
+export interface DiagnosticSummary {
+  count: number;
+  recent: Array<{ scope: string; message: string; timestamp: string }>;
+}
+
+export function summarizeRecentDiagnostics(opts?: { cwd?: string; limit?: number }): DiagnosticSummary | undefined {
+  const all = opts?.cwd
+    ? recentDiagnostics.filter((e) => e.cwd === opts.cwd)
+    : recentDiagnostics;
+  if (all.length === 0) return undefined;
+  const limit = Math.max(1, opts?.limit ?? 5);
+  return {
+    count: all.length,
+    recent: all.slice(-limit).map((e) => ({
+      scope: e.scope,
+      message: e.message.length > 240 ? `${e.message.slice(0, 239)}…` : e.message,
+      timestamp: e.timestamp,
+    })),
+  };
+}
+
 export function clearDiagnosticsForTest(): void {
   recentDiagnostics.length = 0;
 }

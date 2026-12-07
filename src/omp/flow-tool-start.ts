@@ -1,4 +1,5 @@
 import { checkFlowCapacity } from "./flow-runtime-policy.ts";
+import { evaluateGraphCapabilityPreflight, evaluateStartPreflight } from "./flow-preflight.ts";
 import { canRoleUseCompanionTool } from "../core/policy.ts";
 import { stricterRoutingMode } from "../core/settings.ts";
 import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
@@ -46,6 +47,8 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   if (Array.isArray(params.nodes)) {
     for (const node of params.nodes) if (typeof node?.role === "string") requested.add(node.role);
   }
+  const preflight = evaluateStartPreflight({ targetWs, requestedRoleIds: requested });
+  if (!preflight.ok) return toolResult(preflight.payload, true);
   const issues = (targetWs.roleDiagnostics ?? []).flatMap(({ roleId, error }) =>
     roleId && requested.has(roleId) && !targetWs.roles.has(roleId) ? [{ roleId, message: error }] : []);
   if (issues.length) return toolResult({
@@ -62,6 +65,8 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     escalateAfterFailures: targetWs.settings.escalateToBrainAfterFailures,
   });
   if (!built.validation.ok) return toolResult({ started: false, invalidGraph: true, issues: built.validation.issues, error: `Flow graph validation failed: ${built.validation.issues.map((i) => i.message).join(" | ")}` }, true);
+  const capBlocked = evaluateGraphCapabilityPreflight({ cwd: targetWs.cwd, spec: built.spec, rolesMap: targetWs.roles });
+  if (capBlocked) return toolResult(capBlocked.payload, true);
   const { roles, spec, validation, isGraphMode } = built;
   // Dispatch previews include node-specific contracts. Freeze the underlying role
   // definitions so a later instance cannot overwrite another instance's rules.
@@ -181,6 +186,7 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
         compiledDispatch: buildCompiledDispatchSummary(spec, effValidation, { roles, hasExplicitVerificationContract: hasExplicitContract }),
         ...meta,
         ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}),
+        ...(preflight.warnings.length > 0 ? { preflightWarnings: preflight.warnings } : {}),
       },
       { ...(effInheritedChecks?.length ? { inheritedChecks: effInheritedChecks } : {}), independentRoles: collectIndependentRoleIds(targetWs.roles) },
     );

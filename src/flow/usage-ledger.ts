@@ -67,6 +67,14 @@ export function reconcileStoreHandoffUsage(state: FlowMachineState, store: Enhan
 export function failedStageEvent(nodeId: string, res: Extract<ExecuteRoleStepResult, { ok: false }>): FlowEvent {
   const charge = { nodeId, stageId: res.stageId, envelopeId: res.envelopeId, observedUsage: res.observedUsage };
   switch (res.status) {
+    case "blocked":
+      return {
+        type: "NODE_BLOCKED",
+        nodeId,
+        ...(res.stageId ? { stageId: res.stageId } : {}),
+        reason: res.reason,
+        ...(res.observedUsage ? { additionalUsage: res.observedUsage, additionalUsageKey: res.stageId ?? nodeId } : {}),
+      };
     case "violation":
       return { ...charge, type: "NODE_VIOLATION", violations: res.violations, reason: res.reason };
     case "aborted_by_supervisor":

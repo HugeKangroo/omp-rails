@@ -28,6 +28,8 @@ export interface ActiveTurnBindings {
   visionCapable: boolean | null; modelLabel?: string; localChecklist?: { acceptance: string[]; constraints: string[] } | null;
   compactedAnchorActive?: boolean;
   consecutiveHandoffErrors?: number; escalatedToBrain?: boolean; stageTempDir?: string; allowedExternalPaths?: string[];
+  consecutivePolicyDenials?: number;
+  policyBlocked?: { category: "permission" | "capability"; toolName: string; reason: string; denials: number } | null;
 }
 export interface WarmSessionSyncState {
   mandateRev: number; goal: string; constraintsKey: string; acceptanceKey: string;

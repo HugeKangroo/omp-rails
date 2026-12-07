@@ -1,3 +1,4 @@
+import { summarizeRecentDiagnostics } from "../core/diagnostics.ts";
 import { WaitingFlowSteerError } from "../core/store-schema.ts";
 import { readFlowTranscript } from "../core/transcript-query.ts";
 import { resumeFlow } from "./flow-resume.ts";
@@ -102,7 +103,9 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         }
         const enrichStatus = (ws: ManagedWorkspace, raw: Record<string, unknown>) => {
           const dec = decorateFlowDeliveryPayload(raw);
-          return typeof raw.flowId === "string" && raw.flowId ? enrichAuthoritativeFlowPayload(ws, dec, { flowId: raw.flowId }) : dec;
+          const diag = summarizeRecentDiagnostics({ cwd: ws.cwd, limit: 5 });
+          const withDiag = diag ? { ...dec, recentDiagnostics: diag } : dec;
+          return typeof raw.flowId === "string" && raw.flowId ? enrichAuthoritativeFlowPayload(ws, withDiag, { flowId: raw.flowId }) : withDiag;
         };
         const targetWs = hub.resolveFlowWorkspace(originWs, { flowId: reqFlowId, cwd: reqCwd }, ctx);
         const rawLatest = !reqFlowId && !targetWs.room.hasActiveLeaseOwnership() && !targetWs.store.isClosed() ? targetWs.store.getLatestFlowCheckpoint() : null;
