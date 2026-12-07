@@ -10,6 +10,7 @@ import type { ConsultationRecord, FlowRunResult, HandoffEnvelope, Mandate, Manda
 import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { getDecisionTrailPath } from "../flow/decision-trail.ts";
 import { aggregatePendingVerification, CREATIVE_MEDIA_EXT_RE } from "../flow/handoff.ts";
+import { flowStatusPriorityRank, projectFlowVerification } from "../flow/outcome-projection.ts";
 import { getEffectiveMandateAcceptance, getEffectiveMandateConstraints } from "../flow/handoff-coverage.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
 import { projectReportDelivery } from "./delivery-projection.ts";
@@ -18,7 +19,16 @@ import { annotateOutboxReportWithLiveDrift } from "./cross-flow-lineage.ts";
 import { collectWaitingNodes, formatFlowEventReport, toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
 import type { BackgroundFlowSettlement, ManagedWorkspace } from "./workspace.ts";
 
-const FLOW_PRIORITY_ORDER: Record<string, number> = { waiting_input: 0, running: 1, interrupted: 2, blocked: 2, failed: 2, violation: 2, completed: 3, cancelled: 3, idle: 4 };
+function summaryPriorityRank(summary: HubFlowSummary): number {
+  const isCoordOnly = summary.status === "waiting_input"
+    && Boolean(summary.waitingNodes?.length)
+    && (!summary.questionsForUser || summary.questionsForUser.length === 0);
+  return flowStatusPriorityRank({
+    status: summary.status,
+    isCoordinatorOnlyWaiting: isCoordOnly,
+    pendingCount: summary.pendingVerification?.length ?? 0,
+  });
+}
 
 export function collectAllWorkspaceFlowSummaries(workspaces: Iterable<ManagedWorkspace>): HubFlowSummary[] {
   const out: HubFlowSummary[] = [], seen = new Set<string>();
@@ -57,7 +67,7 @@ export function collectAllWorkspaceFlowSummaries(workspaces: Iterable<ManagedWor
     }
     if (emitted === 0) out.push(toFlowSummary(ws.cwd, roomSnap, ws.room.isResumable()));
   }
-  return out.sort((a, b) => (FLOW_PRIORITY_ORDER[a.status] ?? 9) - (FLOW_PRIORITY_ORDER[b.status] ?? 9));
+  return out.sort((a, b) => summaryPriorityRank(a) - summaryPriorityRank(b));
 }
 
 export interface AuthoritativeRevisionSummary { rev: number; goal: string; changedFields: string[]; sourceSessionId?: string | null; createdAt: string; }
@@ -133,8 +143,21 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const revisedInFlight = Boolean(mandate && effectiveInitialRev !== undefined && mandate.rev > effectiveInitialRev && (revisions.length === 0 || userRevisions.length > 0));
   const projection = projectReportDelivery({ ws, flowId, result: rec, room: ws.room.getSnapshot(), rev: mandate?.rev, checkpoint: cp, extra: opts?.extraEnvelopes });
   const { receipts: activeEnvs, history: uniqEnvs, target, snap: cpSnap } = projection;
+  const effStatus = String(rec.status ?? cp?.status ?? "unknown");
+  const finalVerdict = (rec.finalEnvelope as HandoffEnvelope | null | undefined)?.verdict ?? cpSnap?.stages.at(-1)?.envelope?.verdict ?? null;
+  const verificationProj = projectFlowVerification({
+    status: effStatus,
+    envelopes: activeEnvs,
+    preFiltered: true,
+    finalVerdict,
+    inheritedChecks: cpSnap?.inheritedVerificationChecks,
+    cwd: ws.cwd,
+    target,
+    roles: ws.roles,
+    roleSnapshots: cpSnap?.roleSnapshots,
+  });
   const inventory = reportInventory(ws, projection, mandate?.acceptance ?? []);
-  const sources = aggregatePendingVerification(activeEnvs, { inheritedChecks: cpSnap?.inheritedVerificationChecks }).sourceArtifacts;
+  const sources = verificationProj.ledger.sourceArtifacts;
   const inv = inventory.summary(sources);
   const deliveredArtifacts = inv.liveAll.map((a) => a.path);
   const driftedSet = new Set(inv.drifted.map((d) => d.path));
@@ -152,9 +175,8 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   const preservedFindings = rec.status === "violation" && flowId && !ws.store.isClosed()
     ? ws.store.listFlowBoardEvents(flowId).filter((e) => e.kind === "finding").map((e) => e.text.trim()).filter(Boolean) : [];
   const activeStageDraft = mandate && mandate.stageDraft?.baseRev === mandate.rev ? mandate.stageDraft : null;
-  const effStatus = String(rec.status ?? cp?.status ?? "unknown");
   const docDrift = effStatus === "completed" ? inventory.docDrift() : null;
-  const pendingItems = effStatus === "completed" ? aggregatePendingVerification(activeEnvs, { inheritedChecks: cpSnap?.inheritedVerificationChecks, cwd: ws.cwd, target }).pending : [];
+  const pendingItems = verificationProj.pending;
   const effDeliveryState = inv.drifted.length > 0 && rec.status === "completed"
     ? "artifact_drift"
     : (typeof rec.deliveryState === "string" ? rec.deliveryState : (pendingItems.length > 0 ? "pending_verification" : undefined));

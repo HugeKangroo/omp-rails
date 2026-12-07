@@ -2,29 +2,19 @@ import { publishedEnvelopes } from "../flow/delivery-verify.ts";
 import { publishedDeliveryIssues } from "../flow/delivery-target.ts";
 import path from "node:path";
 import { snapshotSinglePathSync, verifyArtifactDigest, normalizeRelPath } from "../core/fs.ts";
-import { isRoleReadOnly } from "../core/policy.ts";
 import type { OutboxRecord } from "../core/store.ts";
-const normalizeSid = (raw?: string | null): string => { const s = raw?.trim(); return !s || s === "default" ? "__default__" : s; };
-import { isGateEnvelope, type FlowMachineState, type HandoffEnvelope, type PersistedFlowCheckpoint, type RoleSpec, type VerificationCheckItem } from "../core/types.ts";
+import { isGateEnvelope, type FlowMachineState, type HandoffEnvelope, type PersistedFlowCheckpoint, type VerificationCheckItem } from "../core/types.ts";
 import { aggregatePendingVerification, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
+import { collectIndependentRoleIds } from "../flow/outcome-projection.ts";
 import { snapshotFromCheckpoint } from "../flow/state.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
+
+export { collectIndependentRoleIds };
 
 export interface CrossFlowLineageContext {
   sourceFlowIds: string[];
   inheritedChecks: VerificationCheckItem[];
   hasArtifactDrift: boolean;
-}
-
-const isIndependentRoleSpec = (role?: RoleSpec): boolean =>
-  Boolean(role && (role.independentVerification || isRoleReadOnly(role) || role.exit.requireTestExecution || role.exit.requireCommandVerification));
-
-export function collectIndependentRoleIds(roles?: ReadonlyMap<string, RoleSpec>, roleSnapshots?: Readonly<Record<string, RoleSpec>>): Set<string> {
-  const out = new Set<string>();
-  if (roles) for (const r of roles.values()) if (isIndependentRoleSpec(r)) out.add(r.id);
-  if (roleSnapshots) for (const r of Object.values(roleSnapshots)) if (isIndependentRoleSpec(r)) out.add(r.id);
-  if (out.size === 0) for (const fallback of ["verifier", "reviewer", "qa", "vision"]) out.add(fallback);
-  return out;
 }
 
 function loadCheckpointActiveEnvelopes(targetWs: ManagedWorkspace, cp: PersistedFlowCheckpoint) {
@@ -46,7 +36,7 @@ function loadCheckpointActiveEnvelopes(targetWs: ManagedWorkspace, cp: Persisted
 
 function extractIndependentBaselineChecks(
   cwd: string, cp: PersistedFlowCheckpoint, envelopes: readonly HandoffEnvelope[], independentRoles: ReadonlySet<string>,
-  inheritedChecks?: readonly VerificationCheckItem[], implicit = false,
+  inheritedChecks?: readonly VerificationCheckItem[],
 ): VerificationCheckItem[] {
   const agg = aggregatePendingVerification(envelopes, { inheritedChecks, independentRoles }), seeds: VerificationCheckItem[] = [];
   const verifiedByPath = new Map<string, { sha256: string; verifierId: string }>(), deliveredPaths = new Map<string, string>();
@@ -72,14 +62,8 @@ function extractIndependentBaselineChecks(
   for (const c of agg.checks) {
     if (c.status !== "passed") continue;
     const cPath = c.artifactPath ? normalizeRelPath(c.artifactPath) : "";
-    // Implicit same-session lineage seals delivered files via a single independent_verify check
-    // (avoiding ad-hoc check snowballing) while preserving path-bound checks on read-only inputs.
-    if (implicit && (!cPath || (deliveredPaths.has(cPath) && c.id !== "independent_verify"))) continue;
     let cleaned = c;
-    if (implicit && c.inputDigests) {
-      const { inputDigests: _drop, ...rest } = c;
-      cleaned = rest;
-    } else if (cPath && !deliveredPaths.has(cPath) && c.inputDigests) {
+    if (cPath && !deliveredPaths.has(cPath) && c.inputDigests) {
       const filtered = Object.fromEntries(Object.entries(c.inputDigests).filter(([k]) => !deliveredPaths.has(normalizeRelPath(k))));
       const { inputDigests: _drop, ...rest } = c;
       cleaned = Object.keys(filtered).length > 0 ? { ...rest, inputDigests: filtered } : rest;
@@ -94,62 +78,46 @@ function extractIndependentBaselineChecks(
   return seeds;
 }
 
+// Explicit cross-flow lineage only: independent tasks never inherit checks implicitly by session.
 export function resolveCrossFlowLineageContext(
   targetWs: ManagedWorkspace,
   opts: { originSessionId?: string | null; supersedesFlowId?: string },
 ): CrossFlowLineageContext | null {
   if (targetWs.store.isClosed()) return null;
   const explicitId = opts.supersedesFlowId?.trim();
-  const candidates: PersistedFlowCheckpoint[] = [];
-  if (explicitId) {
-    const cp = targetWs.store.getFlowCheckpoint(explicitId);
-    if (!cp) throw new Error(`Unknown supersedesFlowId "${explicitId}".`);
-    candidates.push(cp);
-  } else {
-    const curSid = normalizeSid(opts.originSessionId);
-    if (!curSid) return null;
-    for (const cp of targetWs.store.listFlowCheckpoints(12)) {
-      if (cp.status !== "completed" || !cp.originSessionId) continue;
-      if (normalizeSid(cp.originSessionId) === curSid) candidates.push(cp);
-      if (candidates.length >= 5) break;
-    }
-  }
-  if (candidates.length === 0) return null;
+  if (!explicitId) return null;
+  const cp = targetWs.store.getFlowCheckpoint(explicitId);
+  if (!cp) throw new Error(`Unknown supersedesFlowId "${explicitId}".`);
 
-  const bySlot = new Map<string, VerificationCheckItem>(), sourceFlowIds: string[] = [];
+  const bySlot = new Map<string, VerificationCheckItem>();
   let hasArtifactDrift = false;
-  for (const cp of candidates) {
-    const { envelopes, snap } = loadCheckpointActiveEnvelopes(targetWs, cp);
-    const indepRoles = collectIndependentRoleIds(targetWs.roles, snap.roleSnapshots);
-    const rawSeeds = extractIndependentBaselineChecks(
-      targetWs.cwd, cp, envelopes, indepRoles, explicitId ? snap.inheritedVerificationChecks : undefined, !explicitId,
-    );
-    let contributed = false;
-    for (const seed of rawSeeds) {
-      const p = seed.artifactPath ? normalizeRelPath(seed.artifactPath) : "";
-      const slot = `${seed.id.toLowerCase()}::${p}`;
-      if (bySlot.has(slot)) continue;
-      if (p && seed.artifactSha256) {
-        const check = verifyArtifactDigest(path.resolve(targetWs.cwd, p), { sha256: seed.artifactSha256 });
-        if (!check.ok) {
-          const actual = check.actualDigest;
-          if (!explicitId) continue;
-          hasArtifactDrift = true;
-          bySlot.set(slot, {
-            ...seed, status: "pending", ...(actual ? { artifactSha256: actual } : {}),
-            detail: check.reason === "missing" ? `stale: artifact "${p}" missing on disk since ${cp.flowId}` : `stale: artifact "${p}" changed since ${cp.flowId} (${seed.artifactSha256.slice(0, 8)} -> ${actual?.slice(0, 8) ?? check.reason})`,
-          });
-          contributed = true;
-          continue;
-        }
+  const { envelopes, snap } = loadCheckpointActiveEnvelopes(targetWs, cp);
+  const indepRoles = collectIndependentRoleIds(targetWs.roles, snap.roleSnapshots);
+  const rawSeeds = extractIndependentBaselineChecks(
+    targetWs.cwd, cp, envelopes, indepRoles, snap.inheritedVerificationChecks,
+  );
+  for (const seed of rawSeeds) {
+    const p = seed.artifactPath ? normalizeRelPath(seed.artifactPath) : "";
+    const slot = `${seed.id.toLowerCase()}::${p}`;
+    if (bySlot.has(slot)) continue;
+    if (p && seed.artifactSha256) {
+      const check = verifyArtifactDigest(path.resolve(targetWs.cwd, p), { sha256: seed.artifactSha256 });
+      if (!check.ok) {
+        const actual = check.actualDigest;
+        hasArtifactDrift = true;
+        bySlot.set(slot, {
+          ...seed, status: "pending", ...(actual ? { artifactSha256: actual } : {}),
+          detail: check.reason === "missing"
+            ? `stale: artifact "${p}" missing on disk since ${cp.flowId}`
+            : `stale: artifact "${p}" changed since ${cp.flowId} (${seed.artifactSha256.slice(0, 8)} -> ${actual?.slice(0, 8) ?? check.reason})`,
+        });
+        continue;
       }
-      bySlot.set(slot, seed);
-      contributed = true;
     }
-    if (contributed) sourceFlowIds.push(cp.flowId);
+    bySlot.set(slot, seed);
   }
   const inheritedChecks = [...bySlot.values()];
-  return inheritedChecks.length > 0 ? { sourceFlowIds, inheritedChecks, hasArtifactDrift } : null;
+  return inheritedChecks.length > 0 ? { sourceFlowIds: [cp.flowId], inheritedChecks, hasArtifactDrift } : null;
 }
 
 export function annotateOutboxReportWithLiveDrift(ws: ManagedWorkspace, rec: OutboxRecord): string {

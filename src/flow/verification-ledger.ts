@@ -193,9 +193,14 @@ export function aggregatePendingVerification(
         const sameObs = obsTag ? matching.find(([mk, v]) => !writtenThisEnv.has(mk) && checkObsTag(v) === obsTag) : undefined;
         const singlePrev = matching.length === 1 ? matching[0]![1] : undefined;
         const blockedSelfClear = Boolean(
-          singlePrev && rawCheck.status === "passed" && inferredPath && mutatedInThisEnv.has(inferredPath)
+          singlePrev && rawCheck.status === "passed"
           && !isIndependentEnv(env, options?.independentRoles)
-          && (singlePrev.id === "independent_verify" || (isIndependentVerifierId(singlePrev.verifierId, options?.independentRoles) && singlePrev.verifierId !== effVerifierId)),
+          && (
+            singlePrev.id === "independent_verify"
+            || (inferredPath && mutatedInThisEnv.has(inferredPath)
+              && isIndependentVerifierId(singlePrev.verifierId, options?.independentRoles)
+              && singlePrev.verifierId !== effVerifierId)
+          ),
         );
         if (sameObs) [targetKey, prev] = sameObs;
         else if (!blockedSelfClear && matching.length === 1 && !writtenThisEnv.has(matching[0]![0]) && (inheritedKeys.has(matching[0]![0]) || matching[0]![1].status === "pending")) { [targetKey, prev] = matching[0]!; inheritedKeys.delete(targetKey); }

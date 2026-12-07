@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { snapshotSinglePathSync } from "../../src/core/fs.ts";
 import { EnhanceStore } from "../../src/core/store.ts";
-import type { HandoffEnvelope } from "../../src/core/types.ts";
+import type { HandoffEnvelope, VerificationCheckItem } from "../../src/core/types.ts";
 import ompEnhance from "../../src/entry.ts";
+import { flowStatusPriorityRank, projectFlowVerification } from "../../src/flow/outcome-projection.ts";
 import { completedStageEnvelopes, snapshotPendingItems, type FlowRoomSnapshot } from "../../src/flow/state-helpers.ts";
 import { aggregatePendingVerification } from "../../src/flow/verification-ledger.ts";
 import { resolveCrossFlowLineageContext } from "../../src/omp/cross-flow-lineage.ts";
@@ -159,32 +160,41 @@ test("implicit cross-flow lineage skips unpathed ad-hoc checks and cross-file in
   });
 
   const ws = { cwd, store, roles: new Map() } as any;
+  // Without explicit supersedesFlowId, independent tasks in the same session do NOT inherit prior checks.
   const implicit = resolveCrossFlowLineageContext(ws, { originSessionId: "sess-1" });
-  expect(implicit?.inheritedChecks.some(c => c.id === "pdf-content-13")).toBe(false);
-  expect(implicit?.inheritedChecks.some(c => c.id === "list-count")).toBe(false);
-  const guideSeed = implicit?.inheritedChecks.find(c => c.id === "guide-fee");
+  expect(implicit).toBeNull();
+
+  // With explicit supersedesFlowId, cross-flow lineage inherits f1's checks (still isolating non-delivered inputs from delivered files).
+  const explicit = resolveCrossFlowLineageContext(ws, { supersedesFlowId: "f1" });
+  expect(explicit?.sourceFlowIds).toEqual(["f1"]);
+  const guideSeed = explicit?.inheritedChecks.find(c => c.id === "guide-fee");
   expect(guideSeed?.artifactPath).toBe("guide.md");
   expect(guideSeed?.inputDigests).toBeUndefined();
-  expect(implicit?.inheritedChecks.some(c => c.id === "independent_verify" && c.artifactPath === "list.md")).toBe(true);
+  expect(explicit?.inheritedChecks.some(c => c.id === "list-count" && c.artifactPath === "list.md")).toBe(true);
 
-  // Flow 2 edits list.md without independent reviewer -> independent_verify on list.md goes pending, guide-fee stays passed!
+  // Flow 2 edits list.md without independent reviewer -> list-count on list.md goes pending, guide-fee stays passed!
   writeFileSync(listPath, "list v2\n");
   const listV2 = snapshotSinglePathSync(listPath)!;
   const f2Worker = makeEnv({
     id: "f2-w", mandateId: "m2", fromRole: "worker", verdict: "ready",
     artifacts: [{ path: "list.md", role: "changed", ...listV2 }],
   });
-  const unreviewed = aggregatePendingVerification([f2Worker], { inheritedChecks: implicit!.inheritedChecks, cwd });
+  const unreviewed = aggregatePendingVerification([f2Worker], { inheritedChecks: explicit!.inheritedChecks, cwd });
   expect(unreviewed.pending.some(p => p.includes("list.md"))).toBe(true);
   expect(unreviewed.pending.some(p => p.includes("guide-fee"))).toBe(false);
 
-  // Flow 2 WITH independent reviewer approving list.md@v2 -> clears inherited stale check on list.md!
+  // Flow 2 WITH independent reviewer re-verifying list-count on list.md@v2 -> clears list-count while unpathed pdf-content-13 stays pending until re-checked!
   const f2Reviewer = makeEnv({
     id: "f2-r", mandateId: "m2", fromRole: "reviewer", verdict: "ready",
     artifacts: [{ path: "list.md", role: "inspected", ...listV2 }],
+    verificationScope: {
+      checked: ["list-count"],
+      checks: [{ id: "list-count", label: "List count check", status: "passed", artifactPath: "list.md", artifactSha256: listV2.sha256 }],
+    },
   });
-  const reviewed = aggregatePendingVerification([f2Worker, f2Reviewer], { inheritedChecks: implicit!.inheritedChecks, cwd });
-  expect(reviewed.pending).toEqual([]);
+  const reviewed = aggregatePendingVerification([f2Worker, f2Reviewer], { inheritedChecks: explicit!.inheritedChecks, cwd });
+  expect(reviewed.pending.some(p => p.includes("list-count"))).toBe(false);
+  expect(reviewed.pending.some(p => p.includes("pdf-content-13"))).toBe(true);
 });
 
 test("context hook lazily hydrates a tracked cross-project workspace to expand waiting receipts", () => {
@@ -233,4 +243,47 @@ test("context hook lazily hydrates a tracked cross-project workspace to expand w
     messages: [{ role: "custom", customType: "omp-enhance-flow-event", content: placeholder, details: { eventIds: [eventId] } }],
   }, ctx);
   expect(projected?.messages?.[0]?.content).toBe("LIVE QUESTION: Ship option A or B?");
+});
+
+test("single outcome projection unifies UI and OMP status/pending/priority and blocks non-independent self-clear of independent_verify", () => {
+  const cwd = makeDir("p75-ssot-");
+  const filePath = path.join(cwd, "plan.md");
+  writeFileSync(filePath, "plan v2\n");
+  const snapV2 = snapshotSinglePathSync(filePath)!;
+
+  const inherited: VerificationCheckItem[] = [{
+    id: "independent_verify", label: "独立复核 (verifier)", status: "pending",
+    artifactPath: "plan.md", artifactSha256: snapV2.sha256, verifierId: "verifier",
+    detail: "stale: artifact changed prior to this turn",
+  }];
+  // Non-independent worker did NOT mutate plan.md in this turn (role="inspected") yet tries to self-clear independent_verify.
+  const workerEnv = makeEnv({
+    id: "w-self", mandateId: "m-ssot", fromRole: "worker", verdict: "ready",
+    artifacts: [{ path: "plan.md", role: "inspected", ...snapV2 }],
+    verificationScope: {
+      checked: ["independent_verify"],
+      checks: [{ id: "independent_verify", status: "passed", artifactPath: "plan.md" }],
+    },
+  });
+  const snap: FlowRoomSnapshot = {
+    flowId: "f-ssot", mandateId: "m-ssot", goal: "Check SSOT", cwd, roleChain: ["worker"],
+    status: "completed", startedAt: null, endedAt: null, activeStageId: null, entries: [],
+    inheritedVerificationChecks: inherited,
+    stages: [{
+      stageId: "step-1-r0-worker", roleId: "worker", roleName: "worker", round: 0, modelLabel: "test-model",
+      status: "ready", calls: [], startedAt: workerEnv.createdAt, endedAt: workerEnv.createdAt,
+      activeTool: null, assistantText: "", hostError: null, notes: [], envelope: workerEnv,
+    }],
+  };
+
+  const proj = projectFlowVerification({ status: "completed", envelopes: [workerEnv], inheritedChecks: inherited, cwd });
+  const uiPending = snapshotPendingItems(snap);
+  const summary = toFlowSummary(cwd, snap, false);
+  const decorated = decorateFlowDeliveryPayload({ status: "completed", cwd, stages: snap.stages, finalEnvelope: workerEnv, inheritedVerificationChecks: inherited });
+
+  expect(proj.pending.length).toBeGreaterThan(0);
+  expect(uiPending).toEqual(proj.pending);
+  expect(summary.pendingVerification).toEqual(proj.pending);
+  expect((decorated as any).pendingVerification).toEqual(proj.pending);
+  expect(taskPriorityRank(snap, uiPending.length)).toBe(flowStatusPriorityRank({ status: "completed", pendingCount: uiPending.length }));
 });

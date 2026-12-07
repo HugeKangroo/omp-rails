@@ -11,6 +11,10 @@ import { publishedDeliveryIssues } from "../flow/delivery-target.ts";
 import type { ConfirmedResume } from "../flow/state.ts";
 import { aggregatePendingVerification, buildInheritedCheckSeeds, filterActiveRevisionEnvelopes } from "../flow/handoff-coverage.ts";
 import {
+  projectFlowVerification,
+  projectSnapshotVerification,
+} from "../flow/outcome-projection.ts";
+import {
   areWaitingNodesSingleGroup, buildFlowGraphSnapshot, computeHumanOptionsSig, normalizeWaitingQuestionKeyText, proxyHumanOnlyReason, transitionFlow,
 } from "../flow/machine.ts";
 import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts";
@@ -19,7 +23,6 @@ import type { TrustedPeerRoleGroup } from "../roles/conditioning.ts";
 import { discoverRolesWithDiagnostics } from "../roles/loader.ts";
 import { reportInventory } from "./delivery-inventory.ts";
 import { dedupeEnvelopes, projectReportDelivery } from "./delivery-projection.ts";
-import { collectIndependentRoleIds } from "./cross-flow-lineage.ts";
 import { buildRevisionContextLine } from "./flow-delivery.ts";
 import { readTrustStore, sameProjectPath, type TrustEvaluation } from "./trust.ts";
 import type { BackgroundFlowSettlement, EmitMessageOptions, ManagedWorkspace } from "./workspace.ts";
@@ -138,7 +141,7 @@ export function collectPendingVerification(
   inheritedChecks?: readonly VerificationCheckItem[],
 ): string[] {
   const list = Array.isArray(envOrList) ? envOrList : [envOrList];
-  return aggregatePendingVerification(dedupeEnvelopes(list), { inheritedChecks }).pending;
+  return projectFlowVerification({ status: "completed", envelopes: list, inheritedChecks }).pending;
 }
 
 export function decorateFlowDeliveryPayload<T extends object>(
@@ -150,24 +153,32 @@ export function decorateFlowDeliveryPayload<T extends object>(
   const fromSteps = Array.isArray(rec.steps) ? completedStageEnvelopes(rec.steps as Array<{ stageId?: string; envelope?: HandoffEnvelope | null }>) : [];
   const fromStages = Array.isArray(rec.stages) ? completedStageEnvelopes(rec.stages as Array<{ stageId?: string; envelope?: HandoffEnvelope | null }>) : [];
   const finalEnv = rec.finalEnvelope as HandoffEnvelope | null | undefined;
-  if (finalEnv?.verdict === "rejected") return payload;
   const inherited = opts?.inheritedChecks ?? (Array.isArray(rec.inheritedVerificationChecks) ? (rec.inheritedVerificationChecks as VerificationCheckItem[]) : undefined);
   const reusedSet = opts?.reusedHandoffIds ?? (Array.isArray(rec.reusedHandoffIds) ? new Set(rec.reusedHandoffIds as string[]) : undefined);
-  const envelopes = filterActiveRevisionEnvelopes(dedupeEnvelopes([...(opts?.extraEnvelopes ?? []), ...fromSteps, ...fromStages, finalEnv]), opts?.targetRev, reusedSet);
-  const indepRoles = opts?.independentRoles ?? (rec.roleSnapshots && typeof rec.roleSnapshots === "object" ? collectIndependentRoleIds(undefined, rec.roleSnapshots as Record<string, import("../core/types.ts").RoleSpec>) : undefined);
   const target = typeof rec.mergedRef === "string"
     ? { mergedRef: rec.mergedRef, mergedCommitSha: typeof rec.mergedCommitSha === "string" ? rec.mergedCommitSha : null }
     : undefined;
-  const agg = aggregatePendingVerification(envelopes, { target, inheritedChecks: inherited, ...(typeof rec.cwd === "string" ? { cwd: rec.cwd } : {}), ...(indepRoles ? { independentRoles: indepRoles } : {}) });
-  if (agg.pending.length === 0) return payload;
+  const proj = projectFlowVerification({
+    status: String(rec.status),
+    envelopes: [...(opts?.extraEnvelopes ?? []), ...fromSteps, ...fromStages, finalEnv],
+    finalVerdict: finalEnv?.verdict ?? null,
+    targetRev: opts?.targetRev,
+    reusedHandoffIds: reusedSet,
+    inheritedChecks: inherited,
+    ...(typeof rec.cwd === "string" ? { cwd: rec.cwd } : {}),
+    ...(target ? { target } : {}),
+    ...(opts?.independentRoles ? { independentRoles: opts.independentRoles } : {}),
+    ...(rec.roleSnapshots && typeof rec.roleSnapshots === "object" ? { roleSnapshots: rec.roleSnapshots as Record<string, import("../core/types.ts").RoleSpec> } : {}),
+  });
+  if (proj.pending.length === 0) return payload;
   return {
     ...payload,
     deliveryState: "pending_verification",
     verificationIncomplete: true,
-    pendingVerification: agg.pending,
-    ...(agg.checked.length ? { checkedVerification: agg.checked } : {}),
-    ...(agg.checks.length ? { verificationChecks: agg.checks } : {}),
-    ...(agg.failedChecks.length ? { failedVerificationChecks: agg.failedChecks.map((c) => c.id) } : {}),
+    pendingVerification: proj.pending,
+    ...(proj.checked.length ? { checkedVerification: proj.checked } : {}),
+    ...(proj.ledger.checks.length ? { verificationChecks: proj.ledger.checks } : {}),
+    ...(proj.failedCheckIds.length ? { failedVerificationChecks: proj.failedCheckIds } : {}),
   };
 }
 
@@ -246,12 +257,9 @@ export function toFlowSummary(cwd: string, snap: FlowRoomSnapshot, resumable: bo
   const allQuestions = dedupedQ.map((g) => (userWaitingNodes.length > 1 ? `[${g.nodeIds.join(", ")}] ${g.question}` : g.question));
   const gNodes = snap.graphSnapshot?.nodes;
   const graphProgress = gNodes?.length ? { done: gNodes.filter((n) => n.status === "succeeded" || n.status === "skipped").length, total: gNodes.length } : undefined;
-  const reusedSet = snap.reusedHandoffIds?.length ? new Set(snap.reusedHandoffIds) : undefined;
-  const agg = snap.status === "completed" && snap.stages.at(-1)?.envelope?.verdict !== "rejected"
-    ? aggregatePendingVerification(filterActiveRevisionEnvelopes(dedupeEnvelopes(completedStageEnvelopes(snap.stages)), undefined, reusedSet), { inheritedChecks: snap.inheritedVerificationChecks, cwd, target: snap.graphSnapshot, independentRoles: collectIndependentRoleIds(undefined, snap.roleSnapshots) })
-    : null;
-  const pendingVerification = agg?.pending ?? [];
-  const failedChecks = agg?.failedChecks.map((c) => c.id) ?? [];
+  const proj = projectSnapshotVerification(snap, { cwd });
+  const pendingVerification = proj.pending;
+  const failedChecks = proj.failedCheckIds;
   const recoverySummary = (snap.status === "interrupted" || snap.status === "waiting_input" || snap.status === "failed" || snap.status === "blocked")
     ? buildFlowRecoverySummary(cwd, snap, mandateAcceptance) : undefined;
   return {
@@ -279,9 +287,19 @@ export function formatFlowEventReport(
   const projection = projectReportDelivery({ ws: targetWs, flowId, result, room: snap, rev: mandate.rev, settlingQuestion: Boolean(frozenQuestionKey) });
   const { target, receipts: allEnvs } = projection;
   const evidenceSnap = snap.flowId && snap.flowId !== flowId ? projection.snap : snap;
-  const aggScope = aggregatePendingVerification(allEnvs, { inheritedChecks: evidenceSnap?.inheritedVerificationChecks, cwd: targetWs.cwd, target,
-    independentRoles: collectIndependentRoleIds(targetWs.roles, evidenceSnap?.roleSnapshots) });
-  const pendingVerification = status === "completed" && !isRejectedAudit ? aggScope.pending : [];
+  const proj = projectFlowVerification({
+    status,
+    envelopes: allEnvs,
+    preFiltered: true,
+    finalVerdict: env?.verdict ?? null,
+    inheritedChecks: evidenceSnap?.inheritedVerificationChecks,
+    cwd: targetWs.cwd,
+    target,
+    roles: targetWs.roles,
+    roleSnapshots: evidenceSnap?.roleSnapshots,
+  });
+  const aggScope = proj.ledger;
+  const pendingVerification = proj.pending;
   const statusTag = isRejectedAudit ? " (audit_rejected)" : pendingVerification.length > 0 ? " (pending_verification)" : "";
   const revLine = buildRevisionContextLine(targetWs, mandate);
   const lines = [

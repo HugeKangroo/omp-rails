@@ -246,29 +246,35 @@ describe("Phase 38: Control Trust, Cross-Flow Lineage, Check Assertions, Stage H
     expect(f1.status).toBe("completed");
     expect(f1.deliveryState).toBeUndefined();
 
-    // Flow 2: same session, author-only worker edits handoff.md (V1 -> V2) without verifier -> MUST flag pending_verification on handoff.md while keeping stock_check passed!
+    // Independent task in the SAME session without supersedesFlowId -> NO implicit cross-task snowballing!
     mode = "f2-author-only";
-    const f2 = await callFlow({ action: "start", roles: ["worker"], goal: "修改 handoff.md 备注", wait: true });
+    const f2Independent = await callFlow({ action: "start", roles: ["worker"], goal: "同会话独立新任务写 handoff.md", wait: true });
+    expect(f2Independent.status).toBe("completed");
+    expect(f2Independent.deliveryState).toBeUndefined();
+
+    // Flow 2 (explicit supersedesFlowId): author-only worker edits handoff.md (V1 -> V2) without verifier -> MUST flag pending_verification on handoff.md while keeping stock_check passed!
+    mode = "f2-author-only";
+    const f2 = await callFlow({ action: "start", roles: ["worker"], supersedesFlowId: f1.flowId, goal: "修改 handoff.md 备注", wait: true });
     expect(f2.status).toBe("completed");
     expect(f2.deliveryState).toBe("pending_verification");
     expect(f2.pendingVerification.some((p: string) => p.includes("handoff.md"))).toBe(true);
     expect(f2.pendingVerification.some((p: string) => p.includes("stock_check"))).toBe(false);
     expect(f2.checkedVerification.some((c: string) => c.includes("stock_check"))).toBe(true);
 
-    // Flow 3: same session, worker -> verifier updates handoff.md (V2 -> V3) AND independently verifies V3 -> clears pending_verification!
+    // Flow 3 (explicit supersedesFlowId): worker -> verifier updates handoff.md (V2 -> V3) AND independently verifies V3 -> clears pending_verification!
     mode = "f3-with-verifier";
-    const f3 = await callFlow({ action: "start", roles: ["worker", "verifier"], goal: "修订并重新独立核验 handoff.md", wait: true });
+    const f3 = await callFlow({ action: "start", roles: ["worker", "verifier"], supersedesFlowId: f1.flowId, goal: "修订并重新独立核验 handoff.md", wait: true });
     expect(f3.status).toBe("completed");
     expect(f3.deliveryState).toBeUndefined();
 
-    // Visual Flow 4 -> Flow 5: poster.png verified by vision consultation, then swapped to V2 without vision -> pending_verification!
+    // Visual Flow 4 -> Flow 5 (explicit supersedesFlowId): poster.png verified by vision consultation, then swapped to V2 without vision -> pending_verification!
     mode = "f4-visual";
     const f4 = await callFlow({ action: "start", roles: ["worker"], goal: "生成并视觉审查 poster.png", wait: true });
     expect(f4.status).toBe("completed");
     expect(f4.deliveryState).toBeUndefined();
 
     mode = "f5-visual-swap";
-    const f5 = await callFlow({ action: "start", roles: ["worker"], goal: "替换 poster.png", wait: true });
+    const f5 = await callFlow({ action: "start", roles: ["worker"], supersedesFlowId: f4.flowId, goal: "替换 poster.png", wait: true });
     expect(f5.status).toBe("completed");
     expect(f5.deliveryState).toBe("pending_verification");
     expect(f5.pendingVerification.some((p: string) => p.includes("poster.png"))).toBe(true);

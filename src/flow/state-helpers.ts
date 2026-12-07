@@ -11,7 +11,8 @@ import { blockedOrigin, canDiscard } from "../core/flow-recovery.ts";
 import { buildFlowGraphSnapshot, transitionFlow } from "./machine.ts";
 import { migrateLegacySubStateMachine } from "./workflow.ts";
 import type { ProxyAnswerEvidence } from "../core/graph-types.ts";
-import { aggregatePendingVerification, filterActiveRevisionEnvelopes } from "./verification-ledger.ts";
+import { completedStageEnvelopes, projectSnapshotVerification } from "./outcome-projection.ts";
+export { completedStageEnvelopes };
 
 export interface ActiveStageControls {
   steer: (message: string) => Promise<void>;
@@ -52,41 +53,10 @@ export interface FlowRoomSnapshot {
   verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[]; reusedHandoffIds?: string[];
 }
 
-const REPAIR_STAGE_RE = /^step-\d+-r(\d+)-(.+)$/;
-
-// Superseded repair drafts and earlier rejected critiques stay in stage history,
-// but a completed non-rejected Flow's verification ledger should reflect the final accepted rounds.
-export function completedStageEnvelopes(stages: readonly { stageId?: string; envelope?: HandoffEnvelope | null }[]): HandoffEnvelope[] {
-  const maxReadyRound = new Map<string, number>();
-  for (const st of stages) {
-    if (!st.envelope || st.envelope.verdict === "rejected") continue;
-    const sid = st.stageId ?? st.envelope.stageId;
-    const match = sid ? REPAIR_STAGE_RE.exec(sid) : null;
-    if (!match) continue;
-    const round = Number(match[1]), slot = match[2]!;
-    maxReadyRound.set(slot, Math.max(maxReadyRound.get(slot) ?? -1, round));
-  }
-  const out: HandoffEnvelope[] = [];
-  for (const st of stages) {
-    const env = st.envelope;
-    if (!env || env.verdict === "rejected") continue;
-    const sid = st.stageId ?? env.stageId;
-    const match = sid ? REPAIR_STAGE_RE.exec(sid) : null;
-    if (match && Number(match[1]) < (maxReadyRound.get(match[2]!) ?? -1)) continue;
-    out.push(env);
-  }
-  return out;
-}
-
 export function snapshotPendingItems(
-  snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks" | "reusedHandoffIds" | "graphSnapshot" | "cwd">,
+  snap: Pick<FlowRoomSnapshot, "status" | "stages" | "inheritedVerificationChecks" | "reusedHandoffIds" | "graphSnapshot" | "roleSnapshots" | "cwd">,
 ): string[] {
-  if (snap.status !== "completed" || snap.stages.at(-1)?.envelope?.verdict === "rejected") return [];
-  const envs = completedStageEnvelopes(snap.stages);
-  return aggregatePendingVerification(
-    filterActiveRevisionEnvelopes(envs, undefined, snap.reusedHandoffIds?.length ? new Set(snap.reusedHandoffIds) : undefined),
-    { target: snap.graphSnapshot, inheritedChecks: snap.inheritedVerificationChecks, ...(snap.cwd ? { cwd: snap.cwd } : {}) },
-  ).pending;
+  return projectSnapshotVerification(snap).pending;
 }
 
 // Used by both cache layers. Live notifications advance viewRevision even

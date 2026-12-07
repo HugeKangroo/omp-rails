@@ -5,6 +5,8 @@ import { publishedEnvelopes } from "../flow/delivery-verify.ts";
 import type { PublishedTarget } from "../flow/delivery-target.ts";
 import { describeCommitDiff } from "../flow/git-delivery.ts";
 import { filterActiveRevisionEnvelopes } from "../flow/verification-ledger.ts";
+import { dedupeEnvelopes } from "../flow/outcome-projection.ts";
+export { dedupeEnvelopes };
 import { snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state-helpers.ts";
 import type { ManagedWorkspace } from "./workspace.ts";
 
@@ -29,16 +31,6 @@ function hasVersion(target?: RecordedTarget | null): target is RecordedTarget {
 function compatible(a: RecordedTarget, b: RecordedTarget) {
   return (a.mergedRef ?? null) === (b.mergedRef ?? null)
     && (!a.mergedCommitSha || !b.mergedCommitSha || a.mergedCommitSha === b.mergedCommitSha);
-}
-
-export function dedupeEnvelopes(list: readonly (HandoffEnvelope | null | undefined)[]): HandoffEnvelope[] {
-  const seen = new Set<string>(), out: HandoffEnvelope[] = [];
-  for (const env of list) {
-    if (!env || seen.has(env.id)) continue;
-    seen.add(env.id);
-    out.push(env);
-  }
-  return out;
 }
 
 function repeatedReceiptPaths(receipts: readonly HandoffEnvelope[]) {

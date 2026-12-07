@@ -33,7 +33,9 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   const sid = originWs.getSessionId(ctx), goal = asString(params.goal);
   const verifyFromFlowId = asString(params.verifyFromFlowId), supersedesFlowId = asString(params.supersedesFlowId);
   const followup = verifyFromFlowId ? resolveVerifyFollowupContext(targetWs, verifyFromFlowId) : null;
-  const crossLineage = !followup ? resolveCrossFlowLineageContext(targetWs, { originSessionId: sid, supersedesFlowId }) : null;
+  const crossLineage = !followup && supersedesFlowId
+    ? resolveCrossFlowLineageContext(targetWs, { supersedesFlowId })
+    : null;
   const priorSessionMandate = targetWs.store.getActiveMandate({ sessionId: sid });
   const existingMandate = goal || followup ? null : priorSessionMandate;
   const effectiveGoal = goal ?? followup?.defaultGoal ?? existingMandate?.goal;
