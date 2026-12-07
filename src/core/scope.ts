@@ -104,6 +104,111 @@ export function validateScopePattern(raw: string): string | null {
   if (normalizeRelPath(trimmed).split("/").includes("..")) return `Writable scope "${raw}" cannot escape workspace via "..".`;
   return null;
 }
+
+function hasBalancedDelimiters(pattern: string): boolean {
+  let braceDepth = 0;
+  let inBracket = false;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "\\" && i + 1 < pattern.length) { i += 1; continue; }
+    if (inBracket) {
+      if (ch === "]") inBracket = false;
+      continue;
+    }
+    if (ch === "[") { inBracket = true; continue; }
+    if (ch === "{") braceDepth += 1;
+    else if (ch === "}") {
+      braceDepth -= 1;
+      if (braceDepth < 0) return false;
+    }
+  }
+  return braceDepth === 0 && !inBracket;
+}
+
+export function validatePermissionGlob(
+  raw: string,
+  fieldName: "permissions.writable" | "permissions.protected" = "permissions.writable",
+): string | null {
+  const trimmed = raw.trim().replaceAll("\\", "/");
+  if (!trimmed) return `${fieldName} pattern must be non-empty.`;
+  if (trimmed.startsWith("/") || /^[a-zA-Z]:\//.test(trimmed)) {
+    return `${fieldName} "${raw}" must be a workspace-relative path/glob.`;
+  }
+  const clean = trimmed.startsWith("!") ? trimmed.slice(1) : trimmed;
+  if (!clean) return `${fieldName} "${raw}" cannot be bare negation.`;
+  if (normalizeRelPath(clean).split("/").includes("..")) {
+    return `${fieldName} "${raw}" cannot escape workspace via "..".`;
+  }
+  if (!hasBalancedDelimiters(clean)) {
+    return `${fieldName} "${raw}" has unbalanced glob braces or character classes.`;
+  }
+  try {
+    // Compile eagerly so invalid patterns fail at load time instead of silently failing open at runtime.
+    new Bun.Glob(clean);
+  } catch (err) {
+    return `${fieldName} "${raw}" is not a valid glob (${err instanceof Error ? err.message : String(err)}).`;
+  }
+  return null;
+}
+
+export function expandBraceAlternatives(pattern: string, maxBranches = 32): string[] | null {
+  if (!hasBalancedDelimiters(pattern)) return null;
+  const openIdx = pattern.indexOf("{");
+  if (openIdx === -1) return [pattern];
+  let depth = 0;
+  let closeIdx = -1;
+  const parts: string[] = [];
+  let segStart = openIdx + 1;
+  for (let i = openIdx; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "\\" && i + 1 < pattern.length) { i += 1; continue; }
+    if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        parts.push(pattern.slice(segStart, i));
+        closeIdx = i;
+        break;
+      }
+    } else if (ch === "," && depth === 1) {
+      parts.push(pattern.slice(segStart, i));
+      segStart = i + 1;
+    }
+  }
+  if (closeIdx === -1) return null;
+  const prefix = pattern.slice(0, openIdx);
+  const suffix = pattern.slice(closeIdx + 1);
+  const results: string[] = [];
+  for (const part of parts) {
+    const expanded = expandBraceAlternatives(`${prefix}${part}${suffix}`, maxBranches);
+    if (!expanded) return null;
+    for (const item of expanded) {
+      results.push(item);
+      if (results.length > maxBranches) return null;
+    }
+  }
+  return results;
+}
+
+export function isWriteTargetPatternContainedIn(
+  rawGlobTarget: string,
+  parentGlobs: readonly string[],
+): boolean {
+  const childBranches = expandBraceAlternatives(rawGlobTarget);
+  if (!childBranches || childBranches.length === 0) return false;
+  const expandedParents: string[] = [];
+  for (const p of parentGlobs) {
+    const branches = expandBraceAlternatives(p);
+    if (!branches) continue;
+    expandedParents.push(...branches);
+  }
+  if (expandedParents.length === 0) return false;
+  return childBranches.every((branch) => {
+    if (!GLOB_META.test(branch)) return matchesGlobList(branch, parentGlobs);
+    return isGlobContainedIn(branch, expandedParents);
+  });
+}
 export function narrowRolePermissions(role: RoleSpec, writableScope?: readonly string[]): { ok: true; role: RoleSpec } | { ok: false; reason: string } {
   if (writableScope === undefined) return { ok: true, role };
   if (writableScope.length === 0) return { ok: true, role: { ...role, permissions: { ...role.permissions, writable: [] } } };

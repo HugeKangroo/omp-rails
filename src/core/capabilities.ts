@@ -83,6 +83,7 @@ export function isHostToolPermitted(
     return false;
   }
   if (readOnly) return cap !== "unknown" && READONLY_CAPABILITIES.has(cap);
+  if (dispatch) return cap !== "unknown" && READONLY_CAPABILITIES.has(cap);
   return true;
 }
 

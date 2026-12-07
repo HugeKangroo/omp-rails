@@ -13,6 +13,7 @@ import {
   snapshotConfigIntegrity, snapshotSinglePathSync, snapshotWorkspace, type SnapshotEntry,
 } from "./fs.ts";
 import { checkStageHygieneGuard, classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext } from "./capabilities.ts";
+import { expandBraceAlternatives, isWriteTargetPatternContainedIn } from "./scope.ts";
 export { checkStageHygieneGuard, classifyHostTool, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext };
 export const FLOW_TOOL_NAMES = ["enhance_flow_start", "enhance_flow_status", "enhance_flow_steer", "enhance_flow_control"] as const;
 export const COMPANION_TOOL_NAMES = ["enhance_mandate", "enhance_handoff", ...FLOW_TOOL_NAMES, "enhance_job"] as const;
@@ -114,7 +115,13 @@ export function resolveRoleActiveTools(role: RoleSpec, allAvailableTools: readon
   const hostFiltered = allAvailableTools.filter((t) => { const n = hostToolName(t); return !isCompanionTool(n) && isHostToolPermitted(role, t, mode, readOnly, dispatch); }).map(hostToolName);
   const baseCompanions = dispatch
     ? ["enhance_mandate", ...FLOW_TOOL_NAMES, "enhance_job"]
-    : (mode === "stage" ? ["enhance_handoff", "enhance_mandate"] : ["enhance_mandate", "enhance_handoff", ...FLOW_TOOL_NAMES]);
+    : (mode === "stage"
+      ? ["enhance_handoff", "enhance_mandate"]
+      : [
+          "enhance_mandate",
+          "enhance_handoff",
+          ...FLOW_TOOL_NAMES.filter((name) => name === "enhance_flow_start" || canRoleUseCompanionTool(role, name).allowed),
+        ]);
   if (!dispatch && canRoleUseCompanionTool(role, "enhance_job", "start").allowed) baseCompanions.push("enhance_job");
   return [...new Set([...hostFiltered, ...baseCompanions.filter(name => !role.permissions.denyTools?.includes(name))])];
 }
@@ -211,10 +218,14 @@ function validateWriteTarget(cwd: string, rawTarget: string, role: RoleSpec): { 
   if (!subRoot) return { block: true, reason: `Role "${role.id}" restricts write paths; "${rawTarget}" must target a bounded subdirectory or file.` };
 
   const tailSegs = restSegs.slice(staticSegs.length);
-  const probeTail = tailSegs.length > 0
-    ? tailSegs.map((s) => (s === "**" ? "__sub__" : s.replace(/\{([^,}]+)(?:,[^}]*)?\}/g, "$1").replace(/\*\*/g, "__sub__").replace(/[*?]/g, "x").replace(/\[[^\]]*\]/g, "x"))).join("/")
-    : "__probe__";
-  const probes = [...new Set([`${subRoot}/${probeTail}`, `${subRoot}/__probe__`])];
+  const fullTargetGlob = tailSegs.length > 0 ? `${subRoot}/${tailSegs.join("/")}` : `${subRoot}/**`;
+  const expandedBranches = expandBraceAlternatives(fullTargetGlob);
+  if (!expandedBranches) {
+    return { block: true, reason: `Target "${rawTarget}" uses an unprovable or unbalanced glob pattern for role "${role.id}".` };
+  }
+  const toProbe = (branch: string): string =>
+    branch.split("/").map((s) => (s === "**" ? "__sub__" : s.replace(/\*\*/g, "__sub__").replace(/[*?]/g, "x").replace(/\[[^\]]*\]/g, "x"))).join("/");
+  const probes = [...new Set([...expandedBranches.map(toProbe), `${subRoot}/__probe__`])];
 
   for (const pGlob of protectedGlobs) {
     const pPre = staticPrefixOfGlob(pGlob);
@@ -223,7 +234,9 @@ function validateWriteTarget(cwd: string, rawTarget: string, role: RoleSpec): { 
     }
   }
   if (probes.some((p) => matchesGlobList(p, protectedGlobs))) return { block: true, reason: `Target "${rawTarget}" is protected for role "${role.id}".` };
-  if (writable && !matchesGlobList(probes[0]!, writable)) return { block: true, reason: `Target "${rawTarget}" is outside the writable globs for role "${role.id}".` };
+  if (writable && !isWriteTargetPatternContainedIn(fullTargetGlob, writable)) {
+    return { block: true, reason: `Target "${rawTarget}" is outside the writable globs for role "${role.id}".` };
+  }
 
   if (existsSync(resolvedBase.resolvedPath)) {
     const stack = [resolvedBase.resolvedPath];

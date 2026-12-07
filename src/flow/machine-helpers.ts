@@ -494,7 +494,8 @@ export function handleMandateRevised(
 ): void {
   next.spec = { ...next.spec, goal: event.goal };
   next.reconciledMandateRev = event.mandateRev;
-  next.repairRound += 1;
+  next.revisionCount = (next.revisionCount ?? 0) + 1;
+  next.repairRound = 0;
   next.lastRejectionSig = null;
   next.recentRejectionSigs = [];
   if (event.reuseAttestations?.length) {

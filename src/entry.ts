@@ -62,10 +62,11 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
   for (const lifecycleEvent of ["session_start", "session_switch", "session_branch", "session_tree"] as const) {
     pi.on(lifecycleEvent, (ev: unknown, ctx: any) => {
       // Rebuild from the selected branch; a fork or tree move can jump before the summary.
+      const sid = sessionKey(ctx);
       if (lifecycleEvent === "session_switch") compactedSessions.clear();
+      if (lifecycleEvent !== "session_start") fgWorkflow.reset(sid);
       const branch = ctx?.sessionManager?.getBranch?.();
       if (Array.isArray(branch)) {
-        const sid = sessionKey(ctx);
         if (branch.some(e => e?.type === "compaction" || e?.message?.role === "compactionSummary")) compactedSessions.add(sid);
         else compactedSessions.delete(sid);
       }
@@ -75,6 +76,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
 
   pi.on("session_shutdown", async (_event: unknown, ctx: any) => {
     compactedSessions.clear();
+    fgWorkflow.resetAll();
     await hub.shutdownAll(ctx);
   });
 
@@ -102,7 +104,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       try {
         if (isHostSubagentSession(ctx)) return;
         const sid = sessionKey(ctx);
-        if (hostEv === "agent_start") hub.setForegroundTurnActive(true);
+        if (hostEv === "agent_start") hub.setForegroundTurnActive(true, sid);
         if (hostEv === "message_end") confirmResults(ctx, sid, [event?.message]);
         hub.inputSync.observeHostTurnEvent(sid, hostEv, event, ctx);
       } catch (err) {
@@ -114,11 +116,11 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
   pi.on("before_agent_start", async (event: any, ctx: any) => {
     try {
       const isSub = isHostSubagentSession(ctx);
-      if (!isSub) hub.setForegroundTurnActive(true);
+      const sid = sessionKey(ctx);
+      if (!isSub) hub.setForegroundTurnActive(true, sid);
       const ws = hub.getWorkspace(ctx);
       if (!isSub && !ws.store.isClosed()) reconcileJobs(ws.store);
       ws.refresh(ctx);
-      const sid = sessionKey(ctx);
       await ws.syncActiveRole(ctx);
       if (!isSub) hub.syncGlobalUi(ctx, ws);
       const userTurn = extractLatestUserTurn(event, ctx);
@@ -136,7 +138,10 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const anchor = !isSub && compactedSessions.has(sid)
         ? tryTaskAnchorProjection(ws.cwd, () => readForegroundTaskAnchor(hub.hydrateTrackedWorkspaces(ws, ctx), ws, sid, Boolean(role))) : null;
       const existing = Array.isArray(event?.systemPrompt) ? event.systemPrompt : event?.systemPrompt ? [event.systemPrompt] : [];
-      if (!role) return anchor ? { systemPrompt: projectForegroundPrompt(existing, anchor) } : undefined;
+      if (!role) {
+        fgWorkflow.reset(sid);
+        return anchor ? { systemPrompt: projectForegroundPrompt(existing, anchor) } : undefined;
+      }
 
       const tracker = ws.trackers.get(sid);
       const isPureDispatch = canRoleDispatch(role);
@@ -156,11 +161,15 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const liveActiveTools = ws.baselines.getLiveActiveToolsIfReliable(pi);
       const catalog = hostTools ?? liveActiveTools;
       const roleTools = catalog ? resolveRoleActiveTools(effectiveRole, catalog, "foreground") : undefined;
-      const effectiveAvailTools = roleTools && liveActiveTools
+      if (fgPhase && roleTools && typeof pi.setActiveTools === "function") {
+        try { await pi.setActiveTools(roleTools); } catch {}
+      }
+      const effectiveAvailTools = roleTools && liveActiveTools && !fgPhase
         ? roleTools.filter((t) => liveActiveTools.includes(t))
         : roleTools;
       const baseBlock = renderConditioningBlock({
         role: effectiveRole,
+        mode: "foreground",
         mandate,
         epistemicItems: mandate ? ws.store.listEpistemicItems(mandate.id) : [],
         upstreamHandoff: mandate ? ws.store.getLatestHandoff(mandate.id) : null,
@@ -188,9 +197,10 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
 
   pi.on("agent_end", (event: any, ctx: any) => {
     try {
-      hub.setForegroundTurnActive(false);
-      const ws = hub.getWorkspace(ctx);
+      if (isHostSubagentSession(ctx)) return;
       const sid = sessionKey(ctx);
+      hub.setForegroundTurnActive(false, sid);
+      const ws = hub.getWorkspace(ctx);
       const inspected = hub.inputSync.onForegroundTurnEnd(sid, ctx, event);
       if (ws.getActiveRole(ctx)) {
         const tracker = ws.trackers.get(sid);
@@ -269,6 +279,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
     pluginLockPath: options.pluginLockPath,
     globalRolesDir: options.globalRolesDir ?? resolveDefaultGlobalRolesDir(),
     builtinRolesDir: options.builtinRolesDir,
+    onRoleChanged: (sid) => fgWorkflow.reset(sid),
   });
 }
 

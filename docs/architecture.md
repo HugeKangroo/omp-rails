@@ -153,7 +153,7 @@ OMP 原生压缩完成后，前台在系统提示尾部追加当前 Mandate，�
 | 改动 | 从哪里追踪 |
 | --- | --- |
 | 数据契约、能力和日志 | `core/types`、`graph-types`、`capabilities`、`settings`、`doc-drift`、`doc-approval`、`external-sources`、`diagnostics`、`transcript`、`transcript-storage`、`log-redaction`。对话记录需考虑脱敏、登记归属、保留范围和清理 |
-| 权限、路径和只读执行 | `core/policy` 的工具筛选及 `TurnTracker`，结合 `scope`、`fs`、`git-files` 和 `sandbox` |
+| 权限、路径和只读执行 | `core/authority`（统一权限编译内核、出口可满足性证明与静态防绕过入口）、`core/policy` 的工具筛选及 `TurnTracker`，结合 `scope`、`fs`、`git-files` 和 `sandbox` |
 | 检查点、租约和持久化 | `core/store` 调用 `store-schema`、`store-board`、`store-mandate`、`store-jobs`、`store-outbox`、`store-publication`、`store-settlements`、`store-cancel`。连同迁移、旧库读取与并发写入一起验证 |
 | 角色及流程配置 | `roles/loader`、`serializer`、`workflow-yaml`、`conditioning`，结合 `ui/role-studio` 检查读写往返 |
 | 图的构造和调度 | `flow/graph`、`graph-presets`、`workflow`、`work-packages`、`machine`、`machine-helpers`。实际执行看 `executor`、`orchestrator` |

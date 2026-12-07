@@ -112,7 +112,7 @@ export function resolveUpstreamHandoffs(
   for (const depId of node.dependsOn) collect(depId);
   if (out.length > 0) return out;
   const selfRt = state.nodes[node.id];
-  if (selfRt?.lastHandoff && selfRt.repairRound > 0) return [selfRt.lastHandoff];
+  if (selfRt?.lastHandoff && (selfRt.repairRound > 0 || (state.revisionCount ?? 0) > 0)) return [selfRt.lastHandoff];
   return initialHandoff ? [initialHandoff] : [];
 }
 

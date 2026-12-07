@@ -41,7 +41,9 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
   type Confirmation = Extract<ClaimWrite, { kind: "confirm" }>;
   const submitted = new Map<string, { sid: string; id: string; op: Confirmation }>();
   const flushingReceipts = new Map<string, Promise<void>>();
-  let foregroundTurnActive = false;
+  const activeForegroundSessions = new Set<string>();
+  const hasForegroundTurnActive = (sid?: string): boolean =>
+    sid ? activeForegroundSessions.has(sid) : activeForegroundSessions.size > 0;
   let timer: ReturnType<typeof setTimeout> | undefined, deadline = 0;
   let activeCtx: any;
 
@@ -259,7 +261,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       if (records.length) groups.push({ ws, records });
     }
     let handled = 0;
-    if (remote && (foregroundTurnActive || ctx?.isIdle?.() === false)) {
+    if (remote && (hasForegroundTurnActive(sid) || ctx?.isIdle?.() === false)) {
       for (const group of groups) { write({ kind: "release", ...group }); handled += group.records.length; }
     } else if (groups.length) {
       handled = deliverClaimedOutboxRecords({
@@ -283,7 +285,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
   function flushPendingWakeups(ctx?: any): void {
     if (ctx) activeCtx = ctx;
     for (const ws of pendingOutboxOps.keys()) drain(ws);
-    if (foregroundTurnActive && !ctx) {
+    if (hasForegroundTurnActive() && !ctx) {
       if (pendingScans.size || pendingWakeups.size) scheduleFallbackFlush();
       return;
     }
@@ -397,9 +399,11 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     pendingWakeups, onBackgroundFlowSettled, flushPendingWakeups, replayUndeliveredSettlements,
     watchRemoteFlowSettlement, waitingUserTurn,
     isSelfResumeBlockedDuringWakeup: (flowId: string, ctx?: any) => waitingUserTurn(flowId, ctx).blocked,
-    setForegroundTurnActive(active: boolean) {
-      foregroundTurnActive = active;
-      if (!active && (pendingWakeups.size || pendingScans.size)) scheduleFallbackFlush(0);
+    setForegroundTurnActive(active: boolean, sessionId?: string) {
+      const key = sessionId?.trim() || "__default__";
+      if (active) activeForegroundSessions.add(key);
+      else activeForegroundSessions.delete(key);
+      if (activeForegroundSessions.size === 0 && (pendingWakeups.size || pendingScans.size)) scheduleFallbackFlush(0);
     },
     async finishReceipts(ctx: any) {
       if (ctx && submitted.size) confirmRegistered(ctx, session(hub().getWorkspace(ctx), ctx));
@@ -413,7 +417,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
       for (const ws of pendingOutboxOps.keys()) drain(ws);
       clearTimeout(timer); timer = undefined;
       pendingOutboxOps.clear(); pendingWakeups.clear(); pendingScans.clear(); waitingCursors.clear(); notifiedWhileUndelivered.clear();
-      foregroundTurnActive = false; activeCtx = undefined;
+      activeForegroundSessions.clear(); activeCtx = undefined;
     },
   };
 }

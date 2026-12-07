@@ -1,5 +1,11 @@
+import {
+  compileDelegatedAuthority,
+  formatRolePermissionHint,
+  formatTaskSubagentHint,
+  getRoleToolsSummary,
+} from "../core/authority.ts";
 import { formatExternalSource } from "../core/external-sources.ts";
-import { canRoleDelegateTo, canRoleDispatch, canRoleUseCompanionTool, isCompanionTool, isHostToolPermitted, isInternalRole, isRoleReadOnly, roleAllowsMcp } from "../core/policy.ts";
+import { canRoleDispatch, canRoleUseCompanionTool, isCompanionTool, isHostToolPermitted, isInternalRole, isRoleReadOnly } from "../core/policy.ts";
 import { isVisionSpecialistRole } from "../core/settings.ts";
 import type { EpistemicItem, FlowUserSteer, HandoffEnvelope, Mandate, RoleSpec } from "../core/types.ts";
 
@@ -54,6 +60,7 @@ export interface RenderConditioningBlockInput {
   availableRoles?: readonly RoleSpec[]; enabledPacks?: readonly string[]; trustedPeerRoles?: readonly TrustedPeerRoleGroup[];
   activeWorkloads?: readonly string[]; downstreamObligations?: readonly string[]; maxEpistemicItems?: number;
   workPackageScope?: { brief: string; acceptance?: readonly string[] };
+  mode?: "foreground" | "stage";
 }
 
 function partitionRolesByPacks(candidates: readonly RoleSpec[], enabledPacks: readonly string[]): { active: RoleSpec[]; packHint: string[] } {
@@ -70,8 +77,7 @@ function partitionRolesByPacks(candidates: readonly RoleSpec[], enabledPacks: re
 }
 
 export function renderConditioningBlock(input: RenderConditioningBlockInput): string {
-  const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, upstreamHandoffs, visionCapable, availableTools, userSteers = [], availableRoles = [], enabledPacks = [], trustedPeerRoles = [], activeWorkloads = [], downstreamObligations = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS, workPackageScope } = input;
-  const permissions = role.permissions;
+  const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, upstreamHandoffs, visionCapable, availableTools, userSteers = [], availableRoles = [], enabledPacks = [], trustedPeerRoles = [], activeWorkloads = [], downstreamObligations = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS, workPackageScope, mode = "stage" } = input;
   const canUse = (name: string) => !availableTools || availableTools.includes(name);
   // Preserve role-authored constraints, but never present an unavailable
   // companion in an example as a callable instruction. Do not rewrite evidence.
@@ -82,16 +88,8 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     : visionCapable === true && !canUse("read")
       ? "RuntimeVision: native-multimodal. Only describe images actually supplied to the model."
       : formatRuntimeVisionHint(visionCapable, role);
-  const permissionHint = [
-    ...(!availableTools && permissions.capabilities ? ["capabilities=" + permissions.capabilities.join(", ")] : []),
-    "tools=" + (availableTools?.join(", ") || (availableTools ? "(none)"
-      : permissions.tools?.join(", ") || (permissions.tools ? "(none)" : permissions.capabilities ? "(by-capability)" : "(unrestricted)"))),
-    ...(permissions.denyTools?.length ? ["deny=" + permissions.denyTools.join(", ")] : []),
-    "writable=" + (permissions.writable?.join(", ") || (permissions.writable ? "(none)" : "(unrestricted)")),
-    "protected=" + (permissions.protected?.join(", ") || "(none)"),
-    ...(permissions.dispatch && canUse("enhance_flow_start") ? ["dispatch=true"] : []),
-    ...(roleAllowsMcp(role) && (!availableTools || availableTools.some(t => t.startsWith("mcp_"))) ? ["mcp=true"] : []),
-  ].join("; ");
+  const permissionHint = formatRolePermissionHint(role, availableTools);
+  const taskSubagentHint = formatTaskSubagentHint(role, mode, availableTools);
   const externalLookupHint = formatExternalLookupHint(role, availableTools);
   const lines = [
     "<omp-enhance-conditioning>", `## Active Role: ${role.id}`, `Name: ${sanitizeConditioningText(role.name)}`, `Source: ${role.source}`,
@@ -99,6 +97,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     ...(visionHint ? [visionHint] : []), externalLookupHint, "Stance:", roleText(role.stance.trim()),
     "Method:", ...role.method.map((step, index) => `${index + 1}. ${roleText(step)}`),
     `Permissions: ${permissionHint}`,
+    ...(taskSubagentHint ? [taskSubagentHint] : []),
     `Exit: require_tool_evidence=${role.exit.requireToolEvidence}`,
     "Research rule: Verify locally when workspace primary sources suffice. When external specs/APIs affect a decision and local evidence is missing or conflicting, read authoritative primary sources directly (search snippets, HTTP 200, or <1KB/TOC pages are NOT full-text proof).",
     ...(!canRoleDispatch(role) ? [
@@ -133,10 +132,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
       "Note: Every dispatched specialist automatically inherits the target `cwd`'s `AGENTS.md`, project tools, and workspace skills.",
       ...(specialists.length > 0
         ? specialists.map((spec) => {
-            const w = spec.permissions.writable
-              ? spec.permissions.writable.join(", ") || "read-only"
-              : "unrestricted";
-            const t = spec.permissions.tools?.join(", ") || (spec.permissions.capabilities ? `caps:${spec.permissions.capabilities.join(",")}` : "unrestricted");
+            const { writableLabel: w, toolsLabel: t } = getRoleToolsSummary(spec);
             const pTag = spec.pack ? ` [pack:${spec.pack}]` : "";
             return `- ${spec.id}${pTag} (${sanitizeConditioningText(spec.name)}): ${sanitizeConditioningText(spec.description)} [writable=${w}; tools=${t}]`;
           })
@@ -181,14 +177,16 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     );
   } else {
     const consultableAll = availableRoles
-      .filter((c) => !isInternalRole(c) && !canRoleDispatch(c) && c.id !== role.id && canRoleDelegateTo(role, c).allowed)
+      .filter((c) => !isInternalRole(c) && !canRoleDispatch(c) && c.id !== role.id && compileDelegatedAuthority(role, c).ok)
       .sort((a, b) => a.id.localeCompare(b.id));
     const { active: consultable, packHint: childPackHint } = partitionRolesByPacks(consultableAll, enabledPacks);
     if (canUse("enhance_handoff") && (consultable.length > 0 || childPackHint.length > 0)) {
       lines.push(
         "",
         "## Consultable Specialists (via enhance_handoff delegateNow=true)",
-        'Delegation modes: delegationMode="advisory" (default; quick single-turn consult — does NOT count as full independent sign-off) | delegationMode="work_package" (formal sub-DAG work package executing the target role\'s full workflow & exit gates).',
+        ...(mode === "stage"
+          ? ['Delegation modes: delegationMode="advisory" (default; quick single-turn consult — does NOT count as full independent sign-off) | delegationMode="work_package" (formal sub-DAG work package executing the target role\'s full workflow & exit gates).']
+          : ['Inline consultation via enhance_handoff(toTarget="<role>", delegateNow=true) runs a quick single-turn advisory consult.']),
         ...(consultable.length > 0 ? consultable.map((c) => `- ${c.id}${c.pack ? ` [pack:${c.pack}]` : ""} (${sanitizeConditioningText(c.name)}): ${sanitizeConditioningText(c.description)}`) : ["- (none in active default catalog)"]),
         ...childPackHint,
       );

@@ -6,7 +6,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { isWorkPackageNodeSpec, type FlowMachineState, type FlowNodeSpec } from "../core/graph-types.ts";
-import { isInternalRole, isRoleReadOnly } from "../core/policy.ts";
+import { canRoleDispatch, isInternalRole, isRoleReadOnly } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type {
   HandoffEnvelope, Mandate, RoleSpec, SoloBlindCritiqueMode, UsageSummary,
@@ -211,7 +211,7 @@ export function selectBlindCriticRole(roles: ReadonlyMap<string, RoleSpec>, auth
     if (r && r.id !== baseAuthor && !excluded.has(r.id) && !isInternalRole(r) && isRoleReadOnly(r)) { picked = r; break; }
   }
   if (!picked) {
-    picked = [...roles.values()].find((r) => r.id !== baseAuthor && !excluded.has(r.id) && !isInternalRole(r) && !r.permissions.dispatch && isRoleReadOnly(r));
+    picked = [...roles.values()].find((r) => r.id !== baseAuthor && !excluded.has(r.id) && !isInternalRole(r) && !canRoleDispatch(r) && isRoleReadOnly(r));
   }
   if (!picked) return null;
   return {

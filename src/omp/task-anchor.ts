@@ -1,4 +1,5 @@
 import { recordDiagnostic } from "../core/diagnostics.ts";
+import { getRoleProtectedGlobs } from "../core/authority.ts";
 import { resolveEffectiveWritableScope } from "../core/scope.ts";
 import type { FlowUserSteer, Mandate } from "../core/types.ts";
 import { snapshotFromCheckpoint } from "../flow/state.ts";
@@ -117,7 +118,7 @@ export function buildStageTaskAnchor(bindings: ActiveTurnBindings): string {
   const { expectedCoverage, evidenceContracts, checkAssertions, requiredChecks } = role.exit;
   return formatAnchor({
     mandate: mandateFields(mandate), roleId: role.id, nodeId: stepCtx.nodeId,
-    permissions: { writable: resolveEffectiveWritableScope(role) ?? ["**"], protected: role.permissions.protected ?? [] },
+    permissions: { writable: resolveEffectiveWritableScope(role) ?? ["**"], protected: [...getRoleProtectedGlobs(role)] },
     exit: { expectedCoverage, evidenceContracts, checkAssertions, requiredChecks }, localChecklist,
     userSteers: orderedSteers((userSteers ?? []).filter(s =>
       (!s.consumedAt || s.consumedByStage === bindings.stageId) && (!s.targetRole || s.targetRole === role.id || s.targetRole === stepCtx.nodeId))),

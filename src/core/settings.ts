@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
+import { canRoleDispatch, isRoleReadOnly, roleAllowsBash } from "./policy.ts";
 import { ROLE_THINKING_LEVELS, type EnhanceSettings, type FlowRoutingMode, type RoleSpec, type RoleThinkingLevel, type SoloBlindCritiqueMode, type UsageSummary } from "./types.ts";
 
 export const PLUGIN_NAME = "omp-enhance";
@@ -269,15 +270,9 @@ export function isVisionSpecialistRole(role: Pick<RoleSpec, "id" | "model"> | nu
 export function isBrainRole(role: RoleSpec): boolean {
   if (role.tier === "brain") return true;
   if (role.tier === "worker") return false;
-  if (role.permissions?.dispatch === true) return true;
+  if (canRoleDispatch(role)) return true;
   if (isVisionSpecialistRole(role)) return false;
-  const ro = role.permissions.writable !== undefined ? role.permissions.writable.length === 0 : (role.permissions.protected ?? []).includes("**");
-  const allowsBash = role.permissions.denyTools?.includes("bash")
-    ? false
-    : (role.permissions.tools !== undefined || role.permissions.capabilities !== undefined
-        ? Boolean(role.permissions.tools?.includes("bash") || role.permissions.capabilities?.includes("exec"))
-        : !ro);
-  return ro && !allowsBash;
+  return isRoleReadOnly(role) && !roleAllowsBash(role);
 }
 
 export function resolveEffectiveRoleModelSpec(role: RoleSpec, settings: EnhanceSettings = DEFAULT_ENHANCE_SETTINGS): string | undefined {

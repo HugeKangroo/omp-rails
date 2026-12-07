@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { deletedFileIsAbsent } from "../core/fs.ts";
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { findRoleBoundaryViolations, getRoleProtectedGlobs } from "../core/authority.ts";
 import {
-  computeSnapshotFingerprint, diffSnapshots, findBoundaryViolations, matchesGlobList, normalizeRelPath, snapshotWorkspace,
+  computeSnapshotFingerprint, diffSnapshots, matchesGlobList, normalizeRelPath, snapshotWorkspace,
   type SnapshotEntry,
 } from "../core/fs.ts";
 import { collectObservedExternalSources, verifyExternalEvidenceRef } from "../core/external-sources.ts";
@@ -83,8 +84,8 @@ export function evaluateRoleBoundaryViolations(input: {
   beforeIntegrity?: ReadonlyMap<string, SnapshotEntry>; observedCalls?: readonly ObservedToolCall[];
   concurrentPeerWritableGlobs?: readonly string[]; claimedArtifactPaths?: readonly string[];
 }): { violations: string[]; externalConcurrentChanges: string[]; externalSuspected: boolean; nestedSubprojects: string[] } {
-  const raw = findBoundaryViolations({
-    cwd: input.cwd, before: input.before, after: input.after, permissions: input.role.permissions,
+  const raw = findRoleBoundaryViolations({
+    cwd: input.cwd, before: input.before, after: input.after, role: input.role,
     ...(input.beforeIntegrity ? { beforeIntegrity: input.beforeIntegrity } : {}),
   });
   if (raw.length === 0) return { violations: [], externalConcurrentChanges: [], externalSuspected: false, nestedSubprojects: [] };
@@ -94,7 +95,7 @@ export function evaluateRoleBoundaryViolations(input: {
     return { violations: [], externalConcurrentChanges: raw, externalSuspected: true, nestedSubprojects };
   }
   const claimedSet = new Set((input.claimedArtifactPaths ?? []).map((p) => normalizeRelPath(path.relative(input.cwd, path.resolve(input.cwd, p)))));
-  const protectedGlobs = input.role.permissions.protected ?? [];
+  const protectedGlobs = getRoleProtectedGlobs(input.role);
   const isSelfReferenced = (rel: string): boolean =>
     claimedSet.has(rel) || calls.some((c) =>
       (c.touchedPaths ?? []).some((p) => normalizeRelPath(p) === rel)

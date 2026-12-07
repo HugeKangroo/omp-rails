@@ -4,6 +4,7 @@ import {
   ROLE_CAPABILITIES, ROLE_THINKING_LEVELS, type RoleCapability, type RoleExitSpec, type RolePermissions,
   type RoleSource, type RoleSpec, type RoleThinkingLevel, type RoleTier, type RoleWorkflowSpec,
 } from "../core/types.ts";
+import { validatePermissionGlob } from "../core/authority.ts";
 import { parseExitContractsYaml, parseRoleWorkflowYaml, serializeExitContractsYaml, serializeRoleWorkflowYaml } from "./workflow-yaml.ts";
 
 export { ROLE_THINKING_LEVELS };
@@ -114,10 +115,20 @@ export function parseRoleYaml(yamlText: string, source: RoleSource, filePath: st
     assertKeys(py, PERMISSION_KEYS, "permissions", filePath);
     if (py.dispatch !== undefined && typeof py.dispatch !== "boolean") throw new Error(`permissions.dispatch must be a boolean in ${filePath}`);
     if (py.mcp !== undefined && typeof py.mcp !== "boolean") throw new Error(`permissions.mcp must be a boolean in ${filePath}`);
+    const writable = py.writable === undefined ? undefined : stringList(py.writable, "permissions.writable", filePath);
+    const protectedList = py.protected === undefined ? undefined : stringList(py.protected, "permissions.protected", filePath);
+    for (const pat of writable ?? []) {
+      const err = validatePermissionGlob(pat, "permissions.writable");
+      if (err) throw new Error(`${err} (in ${filePath})`);
+    }
+    for (const pat of protectedList ?? []) {
+      const err = validatePermissionGlob(pat, "permissions.protected");
+      if (err) throw new Error(`${err} (in ${filePath})`);
+    }
     permissions = {
       ...(py.capabilities === undefined ? {} : { capabilities: capabilityList(py.capabilities, filePath) }), ...(py.tools === undefined ? {} : { tools: stringList(py.tools, "permissions.tools", filePath) }),
-      ...(py.deny_tools === undefined ? {} : { denyTools: stringList(py.deny_tools, "permissions.deny_tools", filePath) }), ...(py.writable === undefined ? {} : { writable: stringList(py.writable, "permissions.writable", filePath) }),
-      ...(py.protected === undefined ? {} : { protected: stringList(py.protected, "permissions.protected", filePath) }), ...(py.dispatch === undefined ? {} : { dispatch: py.dispatch }), ...(py.mcp === undefined ? {} : { mcp: py.mcp }),
+      ...(py.deny_tools === undefined ? {} : { denyTools: stringList(py.deny_tools, "permissions.deny_tools", filePath) }), ...(writable === undefined ? {} : { writable }),
+      ...(protectedList === undefined ? {} : { protected: protectedList }), ...(py.dispatch === undefined ? {} : { dispatch: py.dispatch }), ...(py.mcp === undefined ? {} : { mcp: py.mcp }),
     };
   }
   let exitSpec: RoleExitSpec = { requireToolEvidence: false, criteria: [] };

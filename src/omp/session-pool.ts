@@ -1,3 +1,4 @@
+import { getRoleProtectedGlobs } from "../core/authority.ts";
 import { formatExternalSource } from "../core/external-sources.ts";
 import { hasHardExitContract } from "../core/scope.ts";
 import { sanitizeConditioningText } from "../roles/conditioning.ts";
@@ -157,7 +158,7 @@ function buildWarmStateSnapshot(stepCtx: RoleStepContext): WarmSessionSyncState 
     contractsKey: JSON.stringify({
       checkAssertions: stepCtx.role.exit.checkAssertions, expectedCoverage: stepCtx.role.exit.expectedCoverage, evidenceContracts: stepCtx.role.exit.evidenceContracts,
     }),
-    stageDraftKey: draft, protectedKey: JSON.stringify(stepCtx.role.permissions.protected ?? []), epistemicSigs, externalSourceKeys,
+    stageDraftKey: draft, protectedKey: JSON.stringify(getRoleProtectedGlobs(stepCtx.role)), epistemicSigs, externalSourceKeys,
   };
 }
 
@@ -181,8 +182,9 @@ export function syncWarmConditioningDelta(handle: WarmSessionHandle, stepCtx: Ro
     if (m.stageDraft.constraints?.length) lines.push(`Stage Constraints Draft: ${m.stageDraft.constraints.join("; ")}`);
   }
   if (prev.contractsKey !== next.contractsKey) lines.push(`Current stage verification contracts: ${sanitizeConditioningText(next.contractsKey ?? "{}")}`);
-  if (prev.protectedKey !== next.protectedKey && stepCtx.role.permissions.protected?.length) {
-    lines.push(`Protected paths: ${stepCtx.role.permissions.protected.join(", ")}`);
+  const nextProtected = getRoleProtectedGlobs(stepCtx.role);
+  if (prev.protectedKey !== next.protectedKey && nextProtected.length) {
+    lines.push(`Protected paths: ${nextProtected.join(", ")}`);
   }
   const changedEpistemic = stepCtx.epistemicItems.filter((it) => prev.epistemicSigs.get(it.id) !== next.epistemicSigs.get(it.id));
   if (changedEpistemic.length > 0) {

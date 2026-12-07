@@ -8,6 +8,20 @@ const PRIVATE_OMP_IMPORT =
   /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']@oh-my-pi\/[^"']+\/[^"']+["']/;
 const RELATIVE_SPECIFIER =
   /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["'](\.[^"']+)["']/g;
+const DIRECT_PERMISSIONS_FIELD_RE =
+  /\bpermissions\.(?:tools|capabilities|denyTools|writable|protected|dispatch|mcp|transcriptScope)\b/;
+const AUTHORITY_PERMISSION_ALLOWLIST = new Set([
+  "core/authority.ts",
+  "core/capabilities.ts",
+  "core/fs.ts",
+  "core/policy.ts",
+  "core/scope.ts",
+  "roles/loader.ts",
+  "roles/serializer.ts",
+  "ui/role-draft.ts",
+  "ui/role-permissions.ts",
+  "ui/role-studio.ts",
+]);
 
 const ALLOWED_LAYERS: Record<string, ReadonlySet<string>> = {
   core: new Set(["core"]),
@@ -63,6 +77,9 @@ for (const relFile of files) {
 
   if (PRIVATE_OMP_IMPORT.test(text)) {
     violations.push(`${relFile}: contains forbidden private @oh-my-pi/* subpath import`);
+  }
+  if (!AUTHORITY_PERMISSION_ALLOWLIST.has(relFile) && DIRECT_PERMISSIONS_FIELD_RE.test(text)) {
+    violations.push(`${relFile}: reads role.permissions.* directly; use src/core/authority.ts instead`);
   }
 
   if (isRootFile) {

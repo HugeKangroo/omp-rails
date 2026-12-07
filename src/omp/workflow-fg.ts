@@ -1,6 +1,7 @@
+import { clampRolePermissionsReadOnly } from "../core/authority.ts";
 import type { FlowMachineState, RoleWorkflowPhaseSpec } from "../core/graph-types.ts";
 import { MUTATING_HOST_TOOLS } from "../core/policy.ts";
-import type { HandoffEnvelope, RoleCapability, RoleSpec, VerificationEvidenceRecord } from "../core/types.ts";
+import type { HandoffEnvelope, RoleSpec, VerificationEvidenceRecord } from "../core/types.ts";
 import { runDeterministicGateExec, runDeterministicGateSync } from "../flow/executor-gate.ts";
 import { validateFlowGraph } from "../flow/graph.ts";
 import { evaluateHumanReply, inferHumanNodeMode, isStatusOrProgressQuery } from "../flow/human-policy.ts";
@@ -10,13 +11,6 @@ import { compileRoleWorkflow, type CompiledRoleWorkflow } from "../flow/workflow
 export { isStatusOrProgressQuery };
 
 const MUTATING_SET = new Set<string>(MUTATING_HOST_TOOLS);
-const RO_CAP_SET = new Set<RoleCapability>(["fs_read", "web_read", "ui_interact"]);
-const clampReadOnlyPermissions = (p: RoleSpec["permissions"]): RoleSpec["permissions"] => ({
-  ...(p.capabilities ? { capabilities: p.capabilities.filter((c) => RO_CAP_SET.has(c)) } : {}),
-  ...(p.tools ? { tools: p.tools.filter((t) => !MUTATING_SET.has(t)) } : {}),
-  ...(p.denyTools ? { denyTools: [...p.denyTools] } : {}),
-  writable: [], protected: ["**"],
-});
 
 interface ForegroundWorkflowEntry {
   roleId: string; roleSha: string; compiled: CompiledRoleWorkflow; state: FlowMachineState;
@@ -34,6 +28,7 @@ export class ForegroundWorkflowController {
   private readonly pendingTurnBySession = new Map<string, { turnKey: string; userText: string }>();
 
   reset(sessionId: string): void { this.bySession.delete(sessionId); this.pendingTurnBySession.delete(sessionId); }
+  resetAll(): void { this.bySession.clear(); this.pendingTurnBySession.clear(); }
 
   observeUserTurn(sessionId: string, turn: { turnKey: string; userText: string }): void {
     this.pendingTurnBySession.set(sessionId, turn);
@@ -67,7 +62,7 @@ export class ForegroundWorkflowController {
     if (isFlowTerminal(entry.state.status) && entry.state.status !== "completed") {
       const readOnlyRole: RoleSpec = {
         ...role,
-        permissions: clampReadOnlyPermissions(role.permissions),
+        permissions: clampRolePermissionsReadOnly(role, MUTATING_SET),
         exit: { requireToolEvidence: false, criteria: [] },
       };
       const label = entry.state.status.toUpperCase();
@@ -92,7 +87,7 @@ export class ForegroundWorkflowController {
     const effectiveRole: RoleSpec = waitingHumanPrompt
       ? {
           ...role,
-          permissions: clampReadOnlyPermissions(role.permissions),
+          permissions: clampRolePermissionsReadOnly(role, MUTATING_SET),
           exit: { requireToolEvidence: false, criteria: [waitingHumanPrompt] },
         }
       : { ...phaseRole, id: role.id, name: role.name };
@@ -111,6 +106,93 @@ export class ForegroundWorkflowController {
     };
   }
 
+  private advanceBeforeGates(
+    entry: ForegroundWorkflowEntry,
+    input: { role: RoleSpec; handoff: HandoffEnvelope; userReplyText?: string; userTurnKey?: string },
+  ):
+    | { ok: true; recordedReply?: string }
+    | { ok: false; result: ReturnType<ForegroundWorkflowController["onPhaseHandoff"]> } {
+    if (isFlowTerminal(entry.state.status) && entry.state.status !== "completed") {
+      return {
+        ok: false,
+        result: {
+          advanced: false,
+          ...(entry.state.status === "cancelled" ? { cancelled: true } : {}),
+          gateError: entry.state.reason ?? `This foreground workflow ended (${entry.state.status}) and cannot advance.`,
+        },
+      };
+    }
+    const now = new Date().toISOString();
+    const waitingHumanId = entry.state.nodeOrder.find((id) => entry.state.spec.nodes.find((s) => s.id === id)?.kind === "human" && entry.state.nodes[id]!.status === "waiting_input");
+    if (waitingHumanId) {
+      const effTurnKey = input.userTurnKey ?? entry.latestUserTurnKey;
+      const effUserText = (input.userReplyText ?? entry.latestUserText ?? "").trim();
+      if (!effTurnKey || effTurnKey === entry.pausedAtUserTurnKey || effTurnKey === entry.lastConsumedUserTurnKey) {
+        return { ok: false, result: { advanced: false, gateError: "Human gate requires a new explicit user reply before advancing (same-turn or duplicate approvals are blocked)." } };
+      }
+      const humanCfg = entry.state.spec.nodes.find((s) => s.id === waitingHumanId)?.human ?? { prompt: "" };
+      const evalRes = evaluateHumanReply(humanCfg, effUserText);
+      if (evalRes.decision === "invalid") {
+        return {
+          ok: false,
+          result: {
+            advanced: false,
+            gateError: evalRes.reason ?? "User's latest message did not satisfy this human gate; phase remains paused.",
+          },
+        };
+      }
+      entry.state = transitionFlow(entry.state, { type: "FLOW_RESUME", targetNodeId: waitingHumanId, replyText: effUserText }, now).state;
+      if (evalRes.decision === "hold") {
+        entry.pausedAtUserTurnKey = effTurnKey;
+        return {
+          ok: false,
+          result: {
+            advanced: false,
+            held: true,
+            userReply: effUserText,
+            gateError: evalRes.reason ?? "User deferred this human gate; phase remains paused.",
+          },
+        };
+      }
+      if (evalRes.decision === "cancel" || entry.state.status === "cancelled") {
+        entry.lastConsumedUserTurnKey = effTurnKey;
+        return {
+          ok: false,
+          result: {
+            advanced: false,
+            cancelled: true,
+            userReply: effUserText,
+            gateError: evalRes.reason ?? "Foreground workflow cancelled by user.",
+          },
+        };
+      }
+      entry.lastConsumedUserTurnKey = effTurnKey;
+      return { ok: true, recordedReply: effUserText };
+    }
+    const activeId = entry.state.nodeOrder.find((id) => entry.state.nodes[id]!.status === "running");
+    if (!activeId) return { ok: false, result: { advanced: false } };
+    entry.state = transitionFlow(entry.state, { type: "NODE_SUCCEEDED", nodeId: activeId, handoff: input.handoff }, now).state;
+    return { ok: true };
+  }
+
+  private finalizeAdvance(
+    sessionId: string,
+    entry: ForegroundWorkflowEntry,
+    roleId: string,
+    recordedReply?: string,
+  ): ReturnType<ForegroundWorkflowController["onPhaseHandoff"]> {
+    if (entry.state.status === "completed") {
+      this.bySession.delete(sessionId);
+      return { advanced: true, completed: true, ...(recordedReply ? { userReply: recordedReply } : {}) };
+    }
+    const nextId = entry.state.nodeOrder.find((id) => { const st = entry.state.nodes[id]!.status; return st === "running" || st === "waiting_input"; });
+    const nextNode = nextId ? entry.state.spec.nodes.find((s) => s.id === nextId) : undefined;
+    const humanPrompt = nextNode?.kind === "human" ? nextNode.human?.prompt : undefined;
+    if (humanPrompt) entry.pausedAtUserTurnKey = entry.latestUserTurnKey ?? "__paused__";
+    const shortNext = nextId && nextId.startsWith(`${roleId}__`) ? nextId.slice(roleId.length + 2) : nextId;
+    return { advanced: true, ...(shortNext ? { nextPhaseId: shortNext } : {}), ...(humanPrompt ? { humanPrompt } : {}), ...(recordedReply ? { userReply: recordedReply } : {}) };
+  }
+
   onPhaseHandoff(input: {
     sessionId: string; cwd: string; role: RoleSpec; handoff: HandoffEnvelope; userReplyText?: string; userTurnKey?: string;
   }): {
@@ -119,57 +201,8 @@ export class ForegroundWorkflowController {
   } {
     const entry = this.bySession.get(input.sessionId);
     if (!entry || entry.roleId !== input.role.id || input.handoff.verdict !== "ready") return { advanced: false };
-    if (isFlowTerminal(entry.state.status) && entry.state.status !== "completed") {
-      return {
-        advanced: false,
-        ...(entry.state.status === "cancelled" ? { cancelled: true } : {}),
-        gateError: entry.state.reason ?? `This foreground workflow ended (${entry.state.status}) and cannot advance.`,
-      };
-    }
-    const now = new Date().toISOString();
-    const waitingHumanId = entry.state.nodeOrder.find((id) => entry.state.spec.nodes.find((s) => s.id === id)?.kind === "human" && entry.state.nodes[id]!.status === "waiting_input");
-    let recordedReply: string | undefined;
-    if (waitingHumanId) {
-      const effTurnKey = input.userTurnKey ?? entry.latestUserTurnKey;
-      const effUserText = (input.userReplyText ?? entry.latestUserText ?? "").trim();
-      if (!effTurnKey || effTurnKey === entry.pausedAtUserTurnKey || effTurnKey === entry.lastConsumedUserTurnKey) {
-        return { advanced: false, gateError: "Human gate requires a new explicit user reply before advancing (same-turn or duplicate approvals are blocked)." };
-      }
-      const humanCfg = entry.state.spec.nodes.find((s) => s.id === waitingHumanId)?.human ?? { prompt: "" };
-      const evalRes = evaluateHumanReply(humanCfg, effUserText);
-      if (evalRes.decision === "invalid") {
-        return {
-          advanced: false,
-          gateError: evalRes.reason ?? "User's latest message did not satisfy this human gate; phase remains paused.",
-        };
-      }
-      entry.state = transitionFlow(entry.state, { type: "FLOW_RESUME", targetNodeId: waitingHumanId, replyText: effUserText }, now).state;
-      if (evalRes.decision === "hold") {
-        entry.pausedAtUserTurnKey = effTurnKey;
-        return {
-          advanced: false,
-          held: true,
-          userReply: effUserText,
-          gateError: evalRes.reason ?? "User deferred this human gate; phase remains paused.",
-        };
-      }
-      if (evalRes.decision === "cancel" || entry.state.status === "cancelled") {
-        entry.lastConsumedUserTurnKey = effTurnKey;
-        return {
-          advanced: false,
-          cancelled: true,
-          userReply: effUserText,
-          gateError: evalRes.reason ?? "Foreground workflow cancelled by user.",
-        };
-      }
-      entry.lastConsumedUserTurnKey = effTurnKey;
-      recordedReply = effUserText;
-    } else {
-      const activeId = entry.state.nodeOrder.find((id) => entry.state.nodes[id]!.status === "running");
-      if (!activeId) return { advanced: false };
-      entry.state = transitionFlow(entry.state, { type: "NODE_SUCCEEDED", nodeId: activeId, handoff: input.handoff }, now).state;
-    }
-
+    const pre = this.advanceBeforeGates(entry, input);
+    if (!pre.ok) return pre.result;
     let gateGuard = entry.state.nodeOrder.length + 1;
     while (gateGuard-- > 0) {
       const gateId = entry.state.nodeOrder.find(
@@ -193,17 +226,7 @@ export class ForegroundWorkflowController {
         };
       }
     }
-
-    if (entry.state.status === "completed") {
-      this.bySession.delete(input.sessionId);
-      return { advanced: true, completed: true, ...(recordedReply ? { userReply: recordedReply } : {}) };
-    }
-    const nextId = entry.state.nodeOrder.find((id) => { const st = entry.state.nodes[id]!.status; return st === "running" || st === "waiting_input"; });
-    const nextNode = nextId ? entry.state.spec.nodes.find((s) => s.id === nextId) : undefined;
-    const humanPrompt = nextNode?.kind === "human" ? nextNode.human?.prompt : undefined;
-    if (humanPrompt) entry.pausedAtUserTurnKey = entry.latestUserTurnKey ?? "__paused__";
-    const shortNext = nextId && nextId.startsWith(`${input.role.id}__`) ? nextId.slice(input.role.id.length + 2) : nextId;
-    return { advanced: true, ...(shortNext ? { nextPhaseId: shortNext } : {}), ...(humanPrompt ? { humanPrompt } : {}), ...(recordedReply ? { userReply: recordedReply } : {}) };
+    return this.finalizeAdvance(input.sessionId, entry, input.role.id, pre.recordedReply);
   }
 
   async onPhaseHandoffAsync(input: {
@@ -211,14 +234,8 @@ export class ForegroundWorkflowController {
   }): Promise<ReturnType<ForegroundWorkflowController["onPhaseHandoff"]>> {
     const entry = this.bySession.get(input.sessionId);
     if (!entry || entry.roleId !== input.role.id || input.handoff.verdict !== "ready") return { advanced: false };
-    const hasPendingGate = entry.state.spec.nodes.some((s) => s.kind === "gate");
-    if (!hasPendingGate) return this.onPhaseHandoff(input);
-    if (isFlowTerminal(entry.state.status) && entry.state.status !== "completed") return this.onPhaseHandoff(input);
-    const waitingHumanId = entry.state.nodeOrder.find((id) => entry.state.spec.nodes.find((s) => s.id === id)?.kind === "human" && entry.state.nodes[id]!.status === "waiting_input");
-    if (waitingHumanId) return this.onPhaseHandoff(input);
-    const activeId = entry.state.nodeOrder.find((id) => entry.state.nodes[id]!.status === "running");
-    if (!activeId) return { advanced: false };
-    entry.state = transitionFlow(entry.state, { type: "NODE_SUCCEEDED", nodeId: activeId, handoff: input.handoff }, new Date().toISOString()).state;
+    const pre = this.advanceBeforeGates(entry, input);
+    if (!pre.ok) return pre.result;
     let gateGuard = entry.state.nodeOrder.length + 1;
     while (gateGuard-- > 0) {
       const gateId = entry.state.nodeOrder.find((id) => entry.state.spec.nodes.find((s) => s.id === id)?.kind === "gate" && entry.state.nodes[id]!.status === "running");
@@ -228,12 +245,6 @@ export class ForegroundWorkflowController {
       entry.state = transitionFlow(entry.state, { type: "GATE_COMPLETED", nodeId: gateId, passed: gateRes.passed, evidence: gateRes.evidence, ...(gateRes.feedback ? { feedback: gateRes.feedback } : {}) }, new Date().toISOString()).state;
       if (!gateRes.passed) return { advanced: false, gateError: gateRes.feedback ?? `Gate "${gateSpec.command}" failed.`, gateEvidence: gateRes.evidence };
     }
-    if (entry.state.status === "completed") { this.bySession.delete(input.sessionId); return { advanced: true, completed: true }; }
-    const nextId = entry.state.nodeOrder.find((id) => { const st = entry.state.nodes[id]!.status; return st === "running" || st === "waiting_input"; });
-    const nextNode = nextId ? entry.state.spec.nodes.find((s) => s.id === nextId) : undefined;
-    const humanPrompt = nextNode?.kind === "human" ? nextNode.human?.prompt : undefined;
-    if (humanPrompt) entry.pausedAtUserTurnKey = entry.latestUserTurnKey ?? "__paused__";
-    const shortNext = nextId && nextId.startsWith(`${input.role.id}__`) ? nextId.slice(input.role.id.length + 2) : nextId;
-    return { advanced: true, ...(shortNext ? { nextPhaseId: shortNext } : {}), ...(humanPrompt ? { humanPrompt } : {}) };
+    return this.finalizeAdvance(input.sessionId, entry, input.role.id, pre.recordedReply);
   }
 }

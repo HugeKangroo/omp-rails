@@ -1,0 +1,257 @@
+import { isHostToolPermitted, roleAllowsMcp } from "./capabilities.ts";
+import { findBoundaryViolations, matchesGlobList, type FindBoundaryViolationsInput } from "./fs.ts";
+import {
+  canRoleDelegateTo,
+  canRoleDispatch,
+  canRoleUseCompanionTool,
+  hasWriteBoundary,
+  isCompanionTool,
+  isRoleReadOnly,
+  READONLY_SUBAGENTS,
+  resolveRoleActiveTools,
+  roleAllowsBash,
+} from "./policy.ts";
+import {
+  expandBraceAlternatives,
+  isWriteTargetPatternContainedIn,
+  normalizeScopeGlob,
+  resolveDelegatedScope,
+  resolveEffectiveWritableScope,
+  resolveNodeEffectiveRole,
+  validatePermissionGlob,
+} from "./scope.ts";
+import type { HostToolMeta, RoleCapability, RolePermissions, RoleSpec } from "./types.ts";
+
+export {
+  expandBraceAlternatives,
+  isWriteTargetPatternContainedIn,
+  validatePermissionGlob,
+};
+
+const GLOB_META = /[*?[\]{}]/;
+const RO_CAP_SET = new Set<RoleCapability>(["fs_read", "web_read", "ui_interact"]);
+
+export function getRoleProtectedGlobs(role: RoleSpec | null | undefined): readonly string[] {
+  return role?.permissions.protected ?? [];
+}
+
+export function getRoleWritableGlobs(role: RoleSpec | null | undefined): readonly string[] | undefined {
+  return role?.permissions.writable;
+}
+
+export function getRoleTranscriptScope(role: RoleSpec | null | undefined): RolePermissions["transcriptScope"] {
+  return role?.permissions.transcriptScope;
+}
+
+export function isRoleDeniedTool(role: RoleSpec | null | undefined, toolName: string): boolean {
+  return Boolean(role?.permissions.denyTools?.includes(toolName));
+}
+
+export function getRoleToolsSummary(role: RoleSpec): { writableLabel: string; toolsLabel: string } {
+  const writableLabel = role.permissions.writable
+    ? (role.permissions.writable.join(", ") || "read-only")
+    : "unrestricted";
+  const toolsLabel = role.permissions.tools?.join(", ")
+    || (role.permissions.capabilities ? `caps:${role.permissions.capabilities.join(",")}` : "unrestricted");
+  return { writableLabel, toolsLabel };
+}
+
+export function formatRolePermissionHint(role: RoleSpec, availableTools?: readonly string[]): string {
+  const permissions = role.permissions;
+  const canUse = (name: string) => !availableTools || availableTools.includes(name);
+  return [
+    ...(!availableTools && permissions.capabilities ? ["capabilities=" + permissions.capabilities.join(", ")] : []),
+    "tools=" + (availableTools?.join(", ") || (availableTools ? "(none)"
+      : permissions.tools?.join(", ") || (permissions.tools ? "(none)" : permissions.capabilities ? "(by-capability)" : "(unrestricted)"))),
+    ...(permissions.denyTools?.length ? ["deny=" + permissions.denyTools.join(", ")] : []),
+    "writable=" + (permissions.writable?.join(", ") || (permissions.writable ? "(none)" : "(unrestricted)")),
+    "protected=" + (permissions.protected?.join(", ") || "(none)"),
+    ...(permissions.dispatch && canUse("enhance_flow_start") ? ["dispatch=true"] : []),
+    ...(roleAllowsMcp(role) && (!availableTools || availableTools.some((t) => t.startsWith("mcp_"))) ? ["mcp=true"] : []),
+  ].join("; ");
+}
+
+export function formatTaskSubagentHint(
+  role: RoleSpec,
+  mode: "foreground" | "stage",
+  availableTools?: readonly string[],
+): string | null {
+  if (availableTools && !availableTools.includes("task")) return null;
+  if (mode !== "stage" && !hasWriteBoundary(role)) return null;
+  return `Native task subagent allowlist: ONLY [${READONLY_SUBAGENTS.join(", ")}] are permitted${mode === "stage" ? " (use enhance_spawn_subagents for managed subagent work)" : ""}.`;
+}
+
+export function findRoleBoundaryViolations(
+  input: Omit<FindBoundaryViolationsInput, "permissions"> & { role: RoleSpec },
+): string[] {
+  const { role, ...rest } = input;
+  return findBoundaryViolations({ ...rest, permissions: role.permissions });
+}
+
+export function clampRolePermissionsReadOnly(role: RoleSpec, mutatingTools: ReadonlySet<string>): RolePermissions {
+  const p = role.permissions;
+  return {
+    ...(p.capabilities ? { capabilities: p.capabilities.filter((c) => RO_CAP_SET.has(c)) } : {}),
+    ...(p.tools ? { tools: p.tools.filter((t) => !mutatingTools.has(t)) } : {}),
+    ...(p.denyTools ? { denyTools: [...p.denyTools] } : {}),
+    writable: [],
+    protected: ["**"],
+  };
+}
+
+export interface ExitSatisfiabilityResult {
+  ok: boolean;
+  reasons: string[];
+}
+
+// Prove before starting a stage or advertising a delegated target that the role's
+// declared exit contract is actually satisfiable under its compiled permissions.
+export function checkRoleExitSatisfiability(
+  role: RoleSpec,
+  mode: "foreground" | "stage" = "stage",
+): ExitSatisfiabilityResult {
+  const reasons: string[] = [];
+  const readOnly = isRoleReadOnly(role);
+  const dispatch = canRoleDispatch(role);
+  const allowsBash = roleAllowsBash(role);
+
+  for (const toolName of role.exit.requiredTools ?? []) {
+    const allowed = isCompanionTool(toolName)
+      ? canRoleUseCompanionTool(role, toolName).allowed
+      : isHostToolPermitted(role, toolName, mode, readOnly, dispatch);
+    if (!allowed) {
+      reasons.push(`exit.required_tools requires "${toolName}", which is not permitted for role "${role.id}"`);
+    }
+  }
+
+  if ((role.exit.requireCommandVerification || role.exit.requireTestExecution) && !allowsBash) {
+    reasons.push(`role "${role.id}" requires command/test verification but lacks bash permission`);
+  }
+
+  if (role.workflow?.phases.some((p) => p.exitGate) && !allowsBash) {
+    reasons.push(`role "${role.id}" workflow defines exit_gate command(s) but lacks bash permission`);
+  }
+
+  const protectedGlobs = getRoleProtectedGlobs(role);
+  const writableGlobs = resolveEffectiveWritableScope(role);
+  const canWriteConcretePath = (relPath: string): boolean => {
+    const norm = normalizeScopeGlob(relPath);
+    if (!norm) return true;
+    if (protectedGlobs.length > 0 && matchesGlobList(norm, protectedGlobs)) return false;
+    if (writableGlobs !== undefined) {
+      if (writableGlobs.length === 0) return false;
+      if (!matchesGlobList(norm, writableGlobs)) return false;
+    }
+    return true;
+  };
+
+  if (role.exit.requireAlgoDeliverables && !canWriteConcretePath("algo_work/REPORT.md")) {
+    reasons.push(`role "${role.id}" requires algo deliverables (algo_work/REPORT.md) outside its writable scope`);
+  }
+
+  // Only validate concrete requiredArtifacts when the role is writable; read-only roles
+  // may declare pre-existing artifacts they inspect rather than create.
+  if (!readOnly) {
+    for (const art of role.exit.requiredArtifacts ?? []) {
+      const norm = normalizeScopeGlob(art);
+      if (!norm || GLOB_META.test(norm)) continue;
+      if (!canWriteConcretePath(norm)) {
+        reasons.push(`exit.required_artifacts "${art}" is outside effective writable/protected bounds for role "${role.id}"`);
+      }
+    }
+  }
+
+  return { ok: reasons.length === 0, reasons };
+}
+
+export type DelegatedAuthorityResult =
+  | {
+      ok: true;
+      effectiveRole: RoleSpec;
+      writableScope?: string[];
+      lockedProtected: string[];
+      delegatedPermissions: RolePermissions;
+    }
+  | { ok: false; reason: string };
+
+export function compileDelegatedAuthority(
+  parent: RoleSpec,
+  target: RoleSpec | null | undefined,
+  opts?: { allowSameRoleFork?: boolean; requestedWritableScope?: readonly string[] },
+): DelegatedAuthorityResult {
+  const adm = canRoleDelegateTo(parent, target, { allowSameRoleFork: opts?.allowSameRoleFork });
+  if (!adm.allowed || !target) return { ok: false, reason: adm.reason ?? "Delegation target not allowed." };
+
+  const scoped = resolveDelegatedScope(parent, target, opts?.requestedWritableScope);
+  if (!scoped.ok) return scoped;
+
+  const materialized = resolveNodeEffectiveRole(target, {
+    id: target.id,
+    role: target.id,
+    kind: "role",
+    dependsOn: [],
+    writableScope: scoped.writableScope,
+    lockedProtected: scoped.lockedProtected,
+    delegatedPermissions: scoped.delegatedPermissions,
+  });
+  if (!materialized.ok) return materialized;
+
+  const sat = checkRoleExitSatisfiability(materialized.role, "stage");
+  if (!sat.ok) {
+    return {
+      ok: false,
+      reason: `Cannot delegate "${parent.id}" -> "${target.id}": intersected permissions cannot satisfy target exit contract (${sat.reasons.join("; ")}).`,
+    };
+  }
+
+  return {
+    ok: true,
+    effectiveRole: materialized.role,
+    ...(scoped.writableScope !== undefined ? { writableScope: scoped.writableScope } : {}),
+    lockedProtected: scoped.lockedProtected,
+    delegatedPermissions: scoped.delegatedPermissions,
+  };
+}
+
+export interface CompiledRoleAuthority {
+  role: RoleSpec;
+  mode: "foreground" | "stage";
+  readOnly: boolean;
+  dispatch: boolean;
+  allowsBash: boolean;
+  allowsMcp: boolean;
+  allowedTools: string[];
+  protectedGlobs: readonly string[];
+  writableGlobs: readonly string[] | undefined;
+  taskSubagentAllowlist: readonly string[] | null;
+  exitSatisfiability: ExitSatisfiabilityResult;
+}
+
+export function compileRoleAuthority(
+  role: RoleSpec,
+  allAvailableTools: readonly (string | HostToolMeta)[],
+  mode: "foreground" | "stage",
+  opts?: { allowLocalSwarm?: boolean },
+): CompiledRoleAuthority {
+  const baseTools = resolveRoleActiveTools(role, allAvailableTools, mode);
+  const allowedTools = opts?.allowLocalSwarm
+    && mode === "stage"
+    && !baseTools.includes("enhance_spawn_subagents")
+    && !isRoleDeniedTool(role, "enhance_spawn_subagents")
+    ? [...baseTools, "enhance_spawn_subagents"]
+    : baseTools;
+  const restrictsTask = mode === "stage" || hasWriteBoundary(role);
+  return {
+    role,
+    mode,
+    readOnly: isRoleReadOnly(role),
+    dispatch: canRoleDispatch(role),
+    allowsBash: roleAllowsBash(role),
+    allowsMcp: roleAllowsMcp(role),
+    allowedTools,
+    protectedGlobs: getRoleProtectedGlobs(role),
+    writableGlobs: getRoleWritableGlobs(role),
+    taskSubagentAllowlist: restrictsTask && allowedTools.includes("task") ? READONLY_SUBAGENTS : null,
+    exitSatisfiability: checkRoleExitSatisfiability(role, mode),
+  };
+}

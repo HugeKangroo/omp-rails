@@ -47,7 +47,7 @@ export interface WorkspaceHub {
   findWorkspaceByJobId(jobId: string): ManagedWorkspace | undefined;
   resolveFlowWorkspace(originWs: ManagedWorkspace, params: { flowId?: string; cwd?: string }, ctx: any, predicate?: (ws: ManagedWorkspace) => boolean): ManagedWorkspace;
   seedLocalChangesHandoff(ws: ManagedWorkspace, sid: string, mandate: Mandate, firstRoleId: string): HandoffEnvelope | null;
-  setForegroundTurnActive(active: boolean): void;
+  setForegroundTurnActive(active: boolean, sessionId?: string): void;
   flushPendingWakeups(ctx?: any): void;
   replayUndeliveredSettlements(ctx: any, originWs?: ManagedWorkspace): number;
   watchRemoteFlowSettlement(targetWs: ManagedWorkspace, flowId: string, sessionId: string, minRev: number, originWs: ManagedWorkspace, ctx: any): void;

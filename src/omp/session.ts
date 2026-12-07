@@ -1,3 +1,4 @@
+import { compileDelegatedAuthority, compileRoleAuthority } from "../core/authority.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { hostToolCallId, modelSettingsReader, toolExecutionEvents } from "./host-adapter.ts";
 import { collectStageCalls, trackStageToolEvent, watchBoundaryChanges } from "./session-evidence.ts";
@@ -165,9 +166,11 @@ export function createOmpRoleSessionRunner(
               // and the standalone fallback need the equivalent effective role here.
               if (params.delegationMode === "work_package" && cur.stepCtx.delegateWorkPackage && cur.stepCtx.nodeId) consultRole = target;
               else {
-                const resolved = resolveDelegatedRole(cur.stepCtx.role, target);
-                if (!resolved.ok) throw new Error(resolved.reason);
-                consultRole = resolved.role;
+                const compiled = compileDelegatedAuthority(cur.stepCtx.role, target, {
+                  allowSameRoleFork: params.delegationMode === "work_package",
+                });
+                if (!compiled.ok) throw new Error(compiled.reason);
+                consultRole = compiled.effectiveRole;
               }
             }
             const effectiveTarget = consultRole ? consultRole.id : (params.verdict === "rejected" ? (cur.stepCtx.repairTargetRoleId ?? "user") : cur.stepCtx.toTarget);
@@ -280,10 +283,8 @@ export function createOmpRoleSessionRunner(
         && !stepCtx.nodeId.startsWith("wp-")
         && canRoleUseCompanionTool(stepCtx.role, "enhance_spawn_subagents").allowed,
       );
-      const baseAllowedTools = resolveRoleActiveTools(stepCtx.role, available, "stage");
-      const allowedTools = canSpawnLocalSwarm && !baseAllowedTools.includes("enhance_spawn_subagents")
-        ? [...baseAllowedTools, "enhance_spawn_subagents"]
-        : baseAllowedTools;
+      const compiledAuthority = compileRoleAuthority(stepCtx.role, available, "stage", { allowLocalSwarm: canSpawnLocalSwarm });
+      const allowedTools = compiledAuthority.allowedTools;
       const reader = modelSettingsReader(pi, hostCtx);
       const { model: defaultModel, thinkingLevel } = resolveRoleRuntimeConfig(stepCtx.role, reader, hostCtx, settings);
       const overrideModel = stepCtx.modelOverride ? resolveModelSpec(stepCtx.modelOverride, hostCtx, reader) : undefined;

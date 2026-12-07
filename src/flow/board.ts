@@ -159,13 +159,18 @@ export function buildStaleMandateNodeEvent(input: {
   input.onSynced?.(guard.latestMandate.goal);
   const roots = collectStaleMandateRootNodeIds(input.state, guard.latestMandate.rev, input.env.mandateRev < guard.latestMandate.rev ? input.nodeId : undefined);
   const targets = roots.length > 0 ? roots : [input.nodeId];
-  if (input.state.repairRound >= input.state.maxRepairRounds) {
+  const isNewRevision = (input.state.reconciledMandateRev ?? 0) < guard.latestMandate.rev;
+  const MAX_USER_REVISIONS = 20;
+  if (
+    input.state.maxRepairRounds === 0
+    || (isNewRevision ? (input.state.revisionCount ?? 0) >= MAX_USER_REVISIONS : input.state.repairRound >= input.state.maxRepairRounds)
+  ) {
     return {
       type: "NODE_BLOCKED", nodeId: input.nodeId, ...(input.stageId ? { stageId: input.stageId } : {}),
       handoff: input.env, reason: guard.feedback, syncedGoal: guard.latestMandate.goal,
     };
   }
-  if ((input.state.reconciledMandateRev ?? 0) < guard.latestMandate.rev) {
+  if (isNewRevision) {
     return {
       type: "MANDATE_REVISED", mandateRev: guard.latestMandate.rev, goal: guard.latestMandate.goal,
       targetNodeIds: targets, feedback: guard.feedback, fromNodeId: input.nodeId, handoff: input.env,

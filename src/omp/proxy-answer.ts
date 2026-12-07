@@ -7,6 +7,7 @@ import { PROXY_BASES, type ProxyAnswerEvidence } from "../core/graph-types.ts";
 import type { Mandate, MandateRevisionRecord } from "../core/types.ts";
 import type { EnhanceStore, PersistedFlowCheckpoint } from "../core/store.ts";
 export { proxyHumanOnlyReason } from "../flow/machine.ts";
+import { stripEvidenceSelectorAndNotes } from "../flow/evidence.ts";
 import { snapshotFromCheckpoint } from "../flow/state.ts";
 import { hostMessages, visibleText } from "./turn-origin.ts";
 
@@ -43,10 +44,13 @@ function evidenceExists(evidence: ProxyAnswerEvidence, cwd: string, store: Enhan
   const ref = evidence.evidenceRef;
   switch (evidence.proxyBasis) {
     case "workspace_file": {
-      const path = resolveSafeTargetRealpath(cwd, ref);
-      if (path.escapesWorkspace) return false;
-      const stat = statSync(path.resolvedPath, { throwIfNoEntry: false });
-      return Boolean(stat?.isFile() || stat?.isDirectory());
+      const stripped = stripEvidenceSelectorAndNotes(ref) || ref;
+      if (!stripped || stripped === "." || stripped === "./") return false;
+      const resolved = resolveSafeTargetRealpath(cwd, stripped);
+      if (resolved.escapesWorkspace || !resolved.relPath) return false;
+      if (resolved.relPath === ".omp-enhance" || resolved.relPath.startsWith(".omp-enhance/")) return false;
+      const stat = statSync(resolved.resolvedPath, { throwIfNoEntry: false });
+      return Boolean(stat?.isFile());
     }
     case "prior_handoff": {
       if (store.getHandoff(ref)?.mandateId === cp.mandateId) return true;

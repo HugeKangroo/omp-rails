@@ -165,7 +165,14 @@ function renderCoordStatusCard(
   return { uiText, cmdOutText };
 }
 
-export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { globalRolesDir: string; builtinRolesDir?: string; pluginLockPath?: string }): void {
+export function registerEnhanceCommands(
+  pi: any,
+  hub: WorkspaceHub,
+  options: { globalRolesDir: string; builtinRolesDir?: string; pluginLockPath?: string; onRoleChanged?: (sessionId: string) => void },
+): void {
+  const notifyRoleChanged = (ws: ManagedWorkspace, ctx: any): void => {
+    options.onRoleChanged?.(ws.getSessionId(ctx));
+  };
   const completeRoleIds = (prefix: string, extras: readonly string[] = []) => {
     try {
       const baseCwd = path.resolve(pi?.cwd ?? process.cwd()), curWs = hub.listWorkspaces().find((w) => w.cwd === baseCwd);
@@ -289,7 +296,7 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           cwd: ws.cwd, get globalRolesDir() { return ws.globalRolesDir; }, builtinRolesDir: ws.builtinRolesDir, pi, ctx,
           get isProjectTrusted() { return ws.isTrusted; },
           getRoles: () => ws.roles, refreshRoles: () => ws.refresh(ctx), getSettings: () => ws.settings,
-          getActiveRoleId: () => ws.getSessionRoleId(ctx), activateRole: (id) => ws.applyActiveRole(id, ctx, true),
+          getActiveRoleId: () => ws.getSessionRoleId(ctx), activateRole: async (id) => { notifyRoleChanged(ws, ctx); await ws.applyActiveRole(id, ctx, true); },
           syncActiveRole: () => ws.syncActiveRole(ctx),
         });
         const { head, rest } = splitHeadAndRest(args), trimmed = args.trim();
@@ -369,6 +376,7 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           } catch (err) { return ws.emitMessage(ctx, err instanceof Error ? err.message : String(err)); }
         }
         if (head === "off") {
+          notifyRoleChanged(ws, ctx);
           await ws.applyActiveRole(null, ctx, true);
           const uiText = "○ 已关闭总秘书模式，退回标准原生 OMP。";
           return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nActive role: off` });
@@ -383,6 +391,7 @@ export function registerEnhanceCommands(pi: any, hub: WorkspaceHub, options: { g
           if (ctx?.hasUI && typeof ctx?.ui?.select === "function") return await openRoleEditor(role.id, studioDeps());
           return ws.emitMessage(ctx, [`# Role: ${role.id} [${role.source}] — ${role.description || role.name}`, `模型=${role.model ?? "inherit"} · 推理=${role.thinking ?? "inherit"}`, "提示: 后台专员由 /coord 总秘书自动调度，不会接管当前前台会话；如需定制模型请在 /role 面板配置。"].join("\n"));
         }
+        notifyRoleChanged(ws, ctx);
         await ws.applyActiveRole(role.id, ctx, true);
         if (canRoleDispatch(role)) {
           const manualNote = ws.settings.flowRoutingMode === "manual"

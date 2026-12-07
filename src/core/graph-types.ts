@@ -161,7 +161,7 @@ export interface FlowMachineState {
   roleSnapshots?: Record<string, RoleSpec>;
   initialMandateRev?: number; initialGoal?: string; pendingInputHeld?: boolean;
   totalUsage?: UsageSummary; countedUsageKeys?: string[]; budgetBaselineCostUsd?: number; segmentStartedAt?: string | null;
-  reconciledMandateRev?: number; reuseAttestations?: MandateReuseAttestation[];
+  reconciledMandateRev?: number; revisionCount?: number; reuseAttestations?: MandateReuseAttestation[];
   startedAt: string | null; endedAt: string | null;
 }
 

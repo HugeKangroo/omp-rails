@@ -165,15 +165,38 @@ export class FlowInputSyncCoordinator {
     const activeWait = waits[0];
     const candidates = collectNonTerminalFlowCandidates(allWorkspaces);
     const runningCandidates = candidates.filter((c) => c.status === "running");
+    const activeCandidates = candidates.filter((c) => c.status === "running" || c.status === "waiting_input");
     const cls = classifyBusyUserInput(incoming.text);
 
-    // Ambiguous target across multiple active/waiting flows: never mutate silently.
-    if (candidates.length > 1) {
+    const holdRunningTarget = (flowTarget: { ws: ManagedWorkspace; flowId: string }): void => {
+      if (flowTarget.ws.store.isClosed()) return;
+      try {
+        const saved = flowTarget.ws.store.recordPendingFlowInput({
+          inputId: incoming.inputId, flowId: flowTarget.flowId, sessionId: sid, text: incoming.text, classification: cls,
+        });
+        if (saved?.status === "pending") {
+          const queue = this.openInputsBySession.get(sid) ?? [];
+          if (!queue.some((p) => p.inputId === saved.inputId && p.flowId === flowTarget.flowId)) {
+            queue.push({ ...flowTarget, originWs, inputId: saved.inputId, text: saved.text, phase: "queued" });
+          }
+          this.openInputsBySession.set(sid, queue);
+        } else if (!saved) throw new Error("No matching Flow checkpoint for incoming input");
+      } catch (error) {
+        recordDiagnostic("input:record", "未能持久化插话，无法保证交付已暂停。", { cwd: flowTarget.ws.cwd, error });
+        ctx?.ui?.notify?.("插话保存失败，无法保证交付已暂停。请检查任务状态并重试。", "warning");
+      }
+    };
+
+    // Ambiguous target across multiple active/waiting flows: hold every running Flow so none lands stale output while disambiguating.
+    if (activeCandidates.length > 1) {
+      if (cls !== "query" && cls !== "separate_order") {
+        for (const runCand of runningCandidates) holdRunningTarget({ ws: runCand.ws, flowId: runCand.flowId });
+      }
       for (const activeWait of waits) {
         activeWait.detach({
           detachedOnUserInput: true, ambiguous: true, inputClassification: "ambiguous", flowId: activeWait.flowId, cwd: activeWait.ws.cwd, status: "running",
           pendingInputId: incoming.inputId, pendingUserInput: incoming.text,
-          candidates: candidates.map(({ cwd, flowId, status, goal, roleChain }) => ({ cwd, flowId, status, goal, roleChain })),
+          candidates: activeCandidates.map(({ cwd, flowId, status, goal, roleChain }) => ({ cwd, flowId, status, goal, roleChain })),
           actionRequired: "Multiple active/paused Flows exist. Ask ONE brief disambiguation question before modifying any Flow.",
         });
       }
@@ -205,23 +228,7 @@ export class FlowInputSyncCoordinator {
     }
 
     // Potential mid-flight interruption (supplement / revise / pause / cancel / ambiguous): hold premature completion until adjudicated.
-    if (!target.ws.store.isClosed()) {
-      try {
-        const saved = target.ws.store.recordPendingFlowInput({
-          inputId: incoming.inputId, flowId: target.flowId, sessionId: sid, text: incoming.text, classification: cls,
-        });
-        if (saved?.status === "pending") {
-          const queue = this.openInputsBySession.get(sid) ?? [];
-          if (!queue.some((p) => p.inputId === saved.inputId)) {
-            queue.push({ ...target, originWs, inputId: saved.inputId, text: saved.text, phase: "queued" });
-          }
-          this.openInputsBySession.set(sid, queue);
-        } else if (!saved) throw new Error("No matching Flow checkpoint for incoming input");
-      } catch (error) {
-        recordDiagnostic("input:record", "未能持久化插话，无法保证交付已暂停。", { cwd: target.ws.cwd, error });
-        ctx?.ui?.notify?.("插话保存失败，无法保证交付已暂停。请检查任务状态并重试。", "warning");
-      }
-    }
+    holdRunningTarget(target);
 
     if (activeWait) {
       const guidance = cls === "pause"

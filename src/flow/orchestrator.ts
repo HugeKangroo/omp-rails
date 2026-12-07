@@ -1,4 +1,5 @@
 import type { StageUsage } from "./usage-ledger.ts";
+import { getRoleProtectedGlobs } from "../core/authority.ts";
 import { findProtectedViolations, restoreProtectedFiles, snapshotConfigIntegrity, snapshotProtectedFiles, snapshotWorkspace, type SnapshotEntry } from "../core/fs.ts";
 import { isRoleReadOnly, roleAllowsBash } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
@@ -160,7 +161,7 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
   if (input.signal?.aborted || input.observer?.isCancelled?.()) return { ok: false, status: "cancelled", reason: "Cancelled by user." };
   const stageId = input.stageId ?? `${input.role.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const before = snapshotWorkspace(input.cwd), beforeIntegrity = snapshotConfigIntegrity(input.cwd);
-  const protGlobs = input.role.permissions.protected ?? [], protSnap = snapshotProtectedFiles(input.cwd, before, protGlobs);
+  const protGlobs = getRoleProtectedGlobs(input.role), protSnap = snapshotProtectedFiles(input.cwd, before, protGlobs);
   backupProtectedMediaBaselines(input.cwd, [input.mandate.goal, ...input.mandate.constraints, ...input.mandate.acceptance, ...(input.nodeAcceptance ?? [])].join("\n"), before);
   if (input.flowId && input.roleReplySteerIds?.length) input.store.markFlowSteersConsumed(input.flowId, input.roleReplySteerIds, stageId);
   await input.observer?.drainPendingSteers?.({ roleId: input.role.id, ...(input.nodeId ? { nodeId: input.nodeId } : {}), stageId, phase: "pre_stage" });
