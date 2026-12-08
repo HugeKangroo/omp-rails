@@ -1,3 +1,4 @@
+import { isActiveFlowStatus } from "../core/flow-recovery.ts";
 import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import { evaluateGraphCapabilityPreflight, evaluateStartPreflight } from "./flow-preflight.ts";
 import { canRoleUseCompanionTool } from "../core/policy.ts";
@@ -92,7 +93,7 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
   const unresolved = !targetWs.store.isClosed()
     ? targetWs.store.listFlowCheckpoints(12)
         .map((cp) => (cp.status === "running" ? projectDeadCheckpointAsInterrupted(cp) : cp))
-        .find((cp) => cp.status === "running" || cp.status === "waiting_input" || cp.status === "interrupted")
+        .find((cp) => isActiveFlowStatus(cp.status))
     : undefined;
   if (unresolved) {
     const statusText = unresolved.status === "waiting_input" ? "等待拍板" : unresolved.status === "interrupted" ? "已暂停" : "运行中";

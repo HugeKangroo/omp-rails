@@ -195,7 +195,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
         ...(canRoleDispatch(effectiveRole)
           ? {
               enabledPacks: ws.settings.enabledPacks,
-              activeWorkloads: hub.collectActiveWorkloads(),
+              activeWorkloads: hub.collectActiveWorkloads(ws),
             }
           : {}),
       });

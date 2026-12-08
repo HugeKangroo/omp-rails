@@ -101,7 +101,12 @@ export function validateScopePattern(raw: string): string | null {
   const trimmed = raw.trim().replaceAll("\\", "/");
   if (!trimmed) return "Writable scope pattern must be non-empty.";
   if (trimmed.startsWith("/") || /^[a-zA-Z]:\//.test(trimmed)) return `Writable scope "${raw}" must be a workspace-relative path/glob.`;
-  if (normalizeRelPath(trimmed).split("/").includes("..")) return `Writable scope "${raw}" cannot escape workspace via "..".`;
+  const clean = trimmed.startsWith("!") ? trimmed.slice(1) : trimmed;
+  if (!clean) return `Writable scope "${raw}" cannot be bare negation.`;
+  if (normalizeRelPath(clean).split("/").includes("..")) return `Writable scope "${raw}" cannot escape workspace via "..".`;
+  if (!hasBalancedDelimiters(clean)) return `Writable scope "${raw}" has unbalanced glob braces or character classes.`;
+  try { new Bun.Glob(clean); }
+  catch (err) { return `Writable scope "${raw}" is not a valid glob (${err instanceof Error ? err.message : String(err)}).`; }
   return null;
 }
 

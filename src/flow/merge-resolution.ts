@@ -1,6 +1,7 @@
+import { compileDelegatedAuthority } from "../core/authority.ts";
 import { usesMergeResolver } from "../core/graph-types.ts";
 import type { FlowCommand, FlowEvent, FlowMachineState, FlowNodeSpec } from "../core/graph-types.ts";
-import { resolveDelegatedRole, resolveNodeEffectiveRole } from "../core/scope.ts";
+import { resolveNodeEffectiveRole } from "../core/scope.ts";
 import type { RoleSpec } from "../core/types.ts";
 import { graphWaves, resolverRoleIssue } from "./graph.ts";
 import { getNodeSpec, makeNodeRuntime, scheduleReadyNodes, suspendRunningNodes } from "./machine-helpers.ts";
@@ -15,8 +16,8 @@ export function resolverRole(state: FlowMachineState, mergeId: string, role: Rol
   if (!parent || !base) return;
   const effective = resolveNodeEffectiveRole(base, parent);
   if (!effective.ok) return;
-  const child = resolveDelegatedRole(effective.role, role);
-  return child.ok ? child.role : undefined;
+  const child = compileDelegatedAuthority(effective.role, role, { allowSameRoleFork: true });
+  return child.ok ? child.effectiveRole : undefined;
 }
 
 // A conflict becomes a normal predecessor of the merge. Its immutable result

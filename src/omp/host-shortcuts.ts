@@ -1,4 +1,5 @@
 import { recordDiagnostic } from "../core/diagnostics.ts";
+import { isDirectResumableStatus } from "../core/flow-recovery.ts";
 import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import { isCheckpointResumable } from "../flow/state.ts";
 import { executePauseFlow } from "./flow-control.ts";
@@ -6,8 +7,6 @@ import { extractIncomingHostInput } from "./flow-input-sync.ts";
 import { resumeFlow } from "./flow-resume.ts";
 import type { OmpComposerKeyEvent } from "./host-adapter.ts";
 import type { WorkspaceHub } from "./hub.ts";
-
-const DIRECT_F5_RESUME_STATUSES = new Set(["interrupted", "failed", "blocked"]);
 
 const PAUSE_SLASH_CMD_RE = /^\/pause(?:\s+([\s\S]*))?$/i;
 
@@ -112,7 +111,7 @@ export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any): (() => voi
       notifyUser(ctx, `⏸ 任务 ${latest.flowId} 正等待你在主会话拍板/回复，无法按 F5 跳过。请直接输入回复或打开 /flow 查看详情。`, "warning");
       return true;
     }
-    if (!DIRECT_F5_RESUME_STATUSES.has(latest.status) || !isCheckpointResumable(latest)) return false;
+    if (!isDirectResumableStatus(latest.status) || !isCheckpointResumable(latest)) return false;
 
     if (resuming) {
       notifyUser(ctx, "正在续跑后台任务，请稍候…", "info");

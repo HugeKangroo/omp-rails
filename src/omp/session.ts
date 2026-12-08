@@ -4,7 +4,6 @@ import { hostToolCallId, modelSettingsReader, toolExecutionEvents } from "./host
 import { collectStageCalls, trackStageToolEvent, watchBoundaryChanges } from "./session-evidence.ts";
 import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
 import { appendObservationNotice } from "../core/tool-observation.ts";
-import { resolveDelegatedRole } from "../core/scope.ts";
 import { stageUsage } from "./session-usage.ts";
 import { canRoleDelegateTo, canRoleUseCompanionTool, isRoleReadOnly, resolveRoleActiveTools, TurnTracker } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";

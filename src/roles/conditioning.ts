@@ -78,10 +78,17 @@ function partitionRolesByPacks(candidates: readonly RoleSpec[], enabledPacks: re
 export function renderConditioningBlock(input: RenderConditioningBlockInput): string {
   const { role, mandate = null, epistemicItems = [], upstreamHandoff = null, upstreamHandoffs, visionCapable, availableTools, userSteers = [], availableRoles = [], enabledPacks = [], activeWorkloads = [], downstreamObligations = [], maxEpistemicItems = DEFAULT_MAX_EPISTEMIC_ITEMS, workPackageScope, mode = "stage" } = input;
   const canUse = (name: string) => !availableTools || availableTools.includes(name);
-  // Preserve role-authored constraints, but never present an unavailable
-  // companion in an example as a callable instruction. Do not rewrite evidence.
-  const roleText = (text: string) => sanitizeConditioningText(text).replace(/[a-zA-Z_][a-zA-Z_0-9]*/g,
-    name => isCompanionTool(name) && !canUse(name) ? "[operation unavailable this turn]" : name);
+  // Preserve role-authored constraints and explicit prohibitions (e.g. "绝不直接调用 enhance_handoff"),
+  // while never presenting an unavailable companion in a positive example as a callable instruction.
+  const PROHIBITION_BEFORE_RE = /(?:绝不|禁止|严禁|不要|不得|切勿|never|not|do not|don't|cannot|can't)[^\n.;。；]{0,40}$/i;
+  const roleText = (text: string) => {
+    const clean = sanitizeConditioningText(text);
+    return clean.replace(/[a-zA-Z_][a-zA-Z_0-9]*/g, (name, offset: number) => {
+      if (!isCompanionTool(name) || canUse(name)) return name;
+      const before = clean.slice(Math.max(0, offset - 48), offset);
+      return PROHIBITION_BEFORE_RE.test(before) ? name : "[operation unavailable this turn]";
+    });
+  };
   const visionHint = visionCapable === false && !isVisionSpecialistRole(role) && !canUse("enhance_handoff")
     ? "RuntimeVision: text-only. Report missing visual evidence rather than inferring image contents."
     : visionCapable === true && !canUse("read")
@@ -138,7 +145,7 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
         : ["- (none)"]),
       ...packHint,
       "Composition patterns (domain-agnostic outer Flow):",
-      "- worker (wait=true for bounded single-stage tasks): fast single-executor short path in 1 turn",
+      "- worker (async by default in interactive chat; wait=true for explicit waits or scripts): fast single-executor short path",
       "- worker → verifier (or → reviewer): independent empirical command verification & blind audit",
       "- planner or planner → reviewer: research blueprints, route comparisons & architecture audits",
       "- vision: objective pixel/coordinate evidence from renders, keyframes, plots & layouts",

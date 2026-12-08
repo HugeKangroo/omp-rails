@@ -1,4 +1,3 @@
-import { cleanupCancelledFlow } from "../flow/worktree.ts";
 import { createHubOutbox } from "./hub-outbox.ts";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
@@ -15,7 +14,7 @@ import { snapshotFromCheckpoint, type FlowRoomSnapshot } from "../flow/state.ts"
 import { reconcileJobs } from "../jobs/runner.ts";
 import type { FlowMonitorTarget } from "../ui/flow-room.ts";
 import { collectAllWorkspaceFlowSummaries } from "./flow-delivery.ts";
-import { executeCancelFlow, executePauseFlow } from "./flow-control.ts";
+import { cancelStoredFlowCheckpoint, executeCancelFlow, executePauseFlow } from "./flow-control.ts";
 import { resumeFlow } from "./flow-resume.ts";
 import { FlowInputSyncCoordinator } from "./flow-input-sync.ts";
 import { collectWorkspaceFlowSnapshots, type HubFlowSummary } from "./hub-helpers.ts";
@@ -61,7 +60,7 @@ export interface WorkspaceHub {
   getAllFlowSummaries(): HubFlowSummary[];
   getAllJobs(status?: BackgroundJob["status"]): BackgroundJob[];
   getAllRunningJobs(): BackgroundJob[];
-  collectActiveWorkloads(): string[];
+  collectActiveWorkloads(originWs?: ManagedWorkspace): string[];
   syncGlobalUi(ctx: any, originWs?: ManagedWorkspace): void;
   disposeAll(): void;
   shutdownAll(ctx?: any): Promise<void>;
@@ -105,8 +104,10 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
     }
     return ws.room.getSnapshot();
   };
-  const getActiveTargets = (): readonly FlowMonitorTarget[] =>
-    [...workspaces.values()].map((w) => ({ cwd: w.cwd, room: w.room, getSnapshot: () => getEffectiveSnapshotFor(w) }));
+  const getActiveTargets = (): readonly FlowMonitorTarget[] => {
+    const primary = (primaryCwd ? workspaces.get(primaryCwd) : undefined) ?? [...workspaces.values()][0];
+    return primary ? [{ cwd: primary.cwd, room: primary.room, getSnapshot: () => getEffectiveSnapshotFor(primary) }] : [];
+  };
 
   const ensureWorkspace = (cwd: string, effectiveCtx: any): ManagedWorkspace => {
     const trustEval = evaluateTrustFor(cwd, effectiveCtx), existing = workspaces.get(cwd);
@@ -248,18 +249,7 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
           const res = await executeCancelFlow(hub, w, { flowId: id, cwd: w.cwd }, ctx);
           return res.cancelled || Boolean(activeRun.aborted);
         },
-        cancelFlowById: (fid, guard) => {
-          if (w.store.isClosed()) return { cancelled: false, reason: "Store closed." };
-          const tx = w.store.cancelFlowCheckpoint(fid, undefined, guard, cp => cleanupCancelledFlow(w.cwd, cp));
-          if (tx.cancelled && tx.checkpoint) {
-            void w.disposeFlowSessions?.(fid);
-            if (!w.room.isRunning() && w.room.getSnapshot().flowId === fid) w.room.syncFromCheckpoint(tx.checkpoint);
-            for (const p of w.store.listOpenPendingFlowInputs(fid)) {
-              w.store.resolvePendingFlowInput(fid, { sessionId: p.sessionId, inputId: p.inputId, classification: "cancel" });
-            }
-          }
-          return tx;
-        },
+        cancelFlowById: (fid, guard) => cancelStoredFlowCheckpoint(w, fid, guard, { resolveAllPendingInputs: true }),
       }));
     },
     getAllFlowSummaries: () => collectAllWorkspaceFlowSummaries(workspaces.values()),
@@ -270,10 +260,12 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
       return jobs;
     },
     getAllRunningJobs: () => hub.getAllJobs("running"),
-    collectActiveWorkloads(): string[] {
+    collectActiveWorkloads(originWs?: ManagedWorkspace): string[] {
       reconcileAllStores();
+      const targetWs = originWs ?? (primaryCwd ? workspaces.get(primaryCwd) : undefined) ?? [...workspaces.values()][0];
+      if (!targetWs) return [];
       const lines: string[] = [];
-      for (const s of hub.getAllFlowSummaries()) {
+      for (const s of collectAllWorkspaceFlowSummaries([targetWs])) {
         if (!s.flowId || s.status === "idle" || s.status === "cancelled") continue;
         if (s.status === "completed") {
           if (s.pendingFollowUp && s.pendingVerification?.length) {
@@ -286,17 +278,20 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         const recHint = r ? ` owner=${r.ownerPid ?? "none"} existing=${JSON.stringify(r.existingArtifacts.slice(0, 4))} missing=${JSON.stringify(r.missingExpectedArtifacts.slice(0, 4))}` : "";
         lines.push(`[flow ${s.flowId}] cwd=${s.cwd} status=${s.status} chain=${s.roleChain.join("->")} stage=${s.currentIndex + 1}/${Math.max(1, s.roleChain.length)} goal=${JSON.stringify(s.goal)}${qHint}${recHint}`);
       }
-      const runningJobs: BackgroundJob[] = [];
-      for (const ws of workspaces.values()) if (!ws.store.isClosed()) runningJobs.push(...ws.store.listJobs("running"), ...ws.store.listJobs("cancelling"));
+      const runningJobs: BackgroundJob[] = !targetWs.store.isClosed()
+        ? [...targetWs.store.listJobs("running"), ...targetWs.store.listJobs("cancelling")]
+        : [];
       for (const j of runningJobs) lines.push(`[job ${j.jobId}] cwd=${j.cwd} status=${j.status} pid=${j.pid} cmd=${JSON.stringify(j.command)}`);
       return lines;
     },
     syncGlobalUi(ctx: any, originWs?: ManagedWorkspace): void {
       reconcileAllStores();
-      const fgWs = originWs ?? hub.getWorkspace(ctx), role = fgWs.getActiveRole(ctx), summaries = hub.getAllFlowSummaries();
+      const fgWs = originWs ?? hub.getWorkspace(ctx), role = fgWs.getActiveRole(ctx);
+      const summaries = collectAllWorkspaceFlowSummaries([fgWs]);
       const runningFlows = summaries.filter((s) => s.status === "running"), waitingFlows = summaries.filter((s) => s.status === "waiting_input");
-      const runningJobs: BackgroundJob[] = [];
-      for (const ws of workspaces.values()) if (!ws.store.isClosed()) runningJobs.push(...ws.store.listJobs("running"), ...ws.store.listJobs("cancelling"));
+      const runningJobs: BackgroundJob[] = !fgWs.store.isClosed()
+        ? [...fgWs.store.listJobs("running"), ...fgWs.store.listJobs("cancelling")]
+        : [];
       if (!role && runningFlows.length === 0 && waitingFlows.length === 0 && runningJobs.length === 0) {
         try { ctx?.ui?.setStatus?.("omp-enhance", undefined); ctx?.ui?.setWidget?.("omp-enhance-flow", undefined); } catch {}
         return;

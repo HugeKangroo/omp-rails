@@ -185,14 +185,16 @@ export function registerEnhanceCommands(
   };
 
   pi.registerCommand("coord", {
-    description: "开启或退出 SuperAgent 总秘书模式 (/coord, /coord off, /coord status, /coord skill, /coord btw, /coord trust <dir>).",
+    description: "开启或退出 SuperAgent 总秘书模式 (/coord, /coord off, /coord status, /coord skill, /coord btw, /coord trust).",
     getArgumentCompletions: (prefix: string) => {
       if (/^(?:trust|untrust)\s+/i.test(prefix)) {
         const head = prefix.match(/^(?:trust|untrust)\s+/i)![0];
         const q = prefix.slice(head.length).trim().toLowerCase();
-        return hub.listWorkspaces()
-          .filter((w) => !q || w.cwd.toLowerCase().includes(q))
-          .map((w) => ({ value: `${head}${w.cwd}`, label: w.cwd, description: w.isTrusted ? "trusted" : "untrusted" }));
+        const baseCwd = path.resolve(pi?.cwd ?? process.cwd());
+        const curWs = hub.listWorkspaces().find((w) => w.cwd === baseCwd) ?? hub.listWorkspaces()[0];
+        return curWs && (!q || curWs.cwd.toLowerCase().includes(q))
+          ? [{ value: `${head}${curWs.cwd}`, label: curWs.cwd, description: curWs.isTrusted ? "trusted" : "untrusted" }]
+          : [];
       }
       if (/^skill\s+/i.test(prefix)) {
         const head = prefix.match(/^skill\s+/i)![0], q = prefix.slice(head.length).trim().toLowerCase();

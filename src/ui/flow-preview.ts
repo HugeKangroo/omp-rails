@@ -1,3 +1,4 @@
+import { isPreviewResumableStatus } from "../core/flow-recovery.ts";
 import { type Actions } from "./overlay-actions.ts";
 import {
   createUiPen, describeToolCallPlain, formatCostUsd, formatDurationChinese, formatLocalClock, formatLocalDateTime,
@@ -119,7 +120,7 @@ export function buildTaskPreviewLines(
     : (coordOnlyWait ? (snap.stages.at(-1)?.envelope?.questionsForUser ?? []) : []);
   const desc = describeFlowStatusAndAction({
     status: snap.status, coordinatorOnlyWaiting: coordOnlyWait,
-    resumable: ["waiting_input", "interrupted", "failed"].includes(snap.status),
+    resumable: isPreviewResumableStatus(snap.status),
     rejectedAudit: snap.status === "completed" && snap.stages.at(-1)?.envelope?.verdict === "rejected",
     pendingVerification: pendingItems, questionsForUser: userQs.length > 0 ? userQs : coordQs,
     remoteOwnerPid: snap.remoteOwnerPid,

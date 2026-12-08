@@ -203,10 +203,34 @@ export interface ModelSettingsReader {
   getThinkingLevel?: () => string | undefined;
 }
 
+export function listHostModels(hostCtx: any): any[] {
+  const fromLegacy: any[] = Array.isArray(hostCtx?.models?.list?.()) ? hostCtx.models.list() : [];
+  const reg = hostCtx?.modelRegistry;
+  let fromReg: any[] = [];
+  if (reg) {
+    try {
+      const avail = typeof reg.getAvailable === "function" ? reg.getAvailable() : null;
+      const all = !Array.isArray(avail) || avail.length === 0
+        ? (typeof reg.getAll === "function" ? reg.getAll() : null)
+        : avail;
+      if (Array.isArray(all)) fromReg = all;
+    } catch { /* Unavailable registry falls back to legacy models.list(). */ }
+  }
+  const seen = new Set<string>(), out: any[] = [];
+  for (const m of [...fromLegacy, ...fromReg]) {
+    if (!m || typeof m !== "object") continue;
+    const key = m.provider && m.id ? `${m.provider}/${m.id}` : String(m.id ?? "");
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(m);
+  }
+  return out;
+}
+
 function resolveModelSpecInner(spec: string | undefined, hostCtx: any, settingsReader: ModelSettingsReader | undefined, visitedRoles: Set<string>): unknown {
   const normalized = normalizeModelSpec(spec);
   if (!normalized) return hostCtx?.model;
-  const list: any[] = Array.isArray(hostCtx?.models?.list?.()) ? hostCtx.models.list() : [];
+  const list = listHostModels(hostCtx);
   if (!normalized.startsWith("@")) {
     const literalMatch = list.find((m) => m && (`${m.provider}/${m.id}` === normalized || m.id === normalized));
     if (literalMatch !== undefined) return literalMatch;
@@ -236,7 +260,7 @@ export const resolveModelSpec = (spec: string | undefined, hostCtx: any, setting
 export function extractModelSpecThinking(spec: string | undefined, settingsReader: ModelSettingsReader | undefined, hostCtx: any, resolvedModel?: unknown): Exclude<RoleThinkingLevel, "inherit"> | undefined {
   const normalized = normalizeModelSpec(spec);
   if (!normalized) return undefined;
-  const list: any[] = Array.isArray(hostCtx?.models?.list?.()) ? hostCtx.models.list() : [];
+  const list = listHostModels(hostCtx);
   if (!normalized.startsWith("@") && list.some((m) => m && (`${m.provider}/${m.id}` === normalized || m.id === normalized))) return undefined;
   const { base, thinking } = splitModelThinkingSuffix(normalized);
   if (thinking) return thinking;

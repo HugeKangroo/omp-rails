@@ -217,7 +217,8 @@ export class FlowInputSyncCoordinator {
           pendingInputId: incoming.inputId, pendingUserInput: incoming.text,
           actionRequired: cls === "query"
             ? "User is asking a progress or explanatory question. Answer directly in plain language (note that the background Flow continues untouched) WITHOUT modifying the mandate or starting a second Flow."
-            : "User explicitly requested keeping the original Flow and creating a separate order. Acknowledge keeping the original Flow untouched and start a separate Flow for the new order.",
+            : "This OMP window keeps 1 active Flow at a time. Leave the running Flow untouched and ask the user whether to "
+              + "finish/pause/cancel it first, or open a separate OMP window/tab for the new unrelated task.",
         });
       }
       return;

@@ -1,4 +1,5 @@
 import { formatExternalSource } from "../core/external-sources.ts";
+import { isActiveFlowStatus } from "../core/flow-recovery.ts";
 import { verifyArtifactDigest } from "../core/fs.ts";
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
@@ -22,8 +23,6 @@ import { dedupeEnvelopes, projectReportDelivery } from "./delivery-projection.ts
 import { buildRevisionContextLine } from "./flow-delivery.ts";
 import { clipToolText } from "./flow-payload.ts";
 import type { BackgroundFlowSettlement, EmitMessageOptions, ManagedWorkspace } from "./workspace.ts";
-
-const NON_TERMINAL_FLOW_STATUSES = new Set(["running", "waiting_input", "interrupted", "failed"]);
 
 export interface HubFlowSummary {
   cwd: string; flowId: string | null; status: FlowRoomStatus; resumable: boolean;
@@ -405,12 +404,12 @@ export function collectResumableFlowCandidates(workspaces: readonly ManagedWorks
 }
 
 export function collectNonTerminalFlowCandidates(workspaces: readonly ManagedWorkspace[]): NonTerminalFlowCandidate[] {
-  const out: NonTerminalFlowCandidate[] = [], seen = new Set<string>();
-  const add = (ws: ManagedWorkspace, flowId: string, status: string, goal: string, roleChain: readonly string[]): void => {
+  const active: NonTerminalFlowCandidate[] = [], failedFallback: NonTerminalFlowCandidate[] = [], seen = new Set<string>();
+  const add = (target: NonTerminalFlowCandidate[], ws: ManagedWorkspace, flowId: string, status: string, goal: string, roleChain: readonly string[]): void => {
     const key = `${ws.cwd}::${flowId}`;
     if (seen.has(key)) return;
     seen.add(key);
-    out.push({ ws, cwd: ws.cwd, flowId, status, goal, roleChain: [...roleChain] });
+    target.push({ ws, cwd: ws.cwd, flowId, status, goal, roleChain: [...roleChain] });
   };
   for (const ws of workspaces) {
     const persistedIds = new Set<string>();
@@ -422,16 +421,17 @@ export function collectNonTerminalFlowCandidates(workspaces: readonly ManagedWor
       for (const c of merged) {
         persistedIds.add(c.flowId);
         if (snap.flowId === c.flowId && c.status !== "running" && snap.status !== c.status) ws.room.syncFromCheckpoint(c);
-        if (NON_TERMINAL_FLOW_STATUSES.has(c.status)) add(ws, c.flowId, c.status, c.goal, c.roleChain);
+        if (isActiveFlowStatus(c.status)) add(active, ws, c.flowId, c.status, c.goal, c.roleChain);
+        else if (c.status === "failed") add(failedFallback, ws, c.flowId, c.status, c.goal, c.roleChain);
       }
     }
     const freshSnap = ws.room.getSnapshot();
     if (ws.room.hasActiveLeaseOwnership() && freshSnap.flowId) {
       if (!ws.store.isClosed() && persistedIds.has(freshSnap.flowId)) continue;
-      add(ws, freshSnap.flowId, freshSnap.status, freshSnap.goal, freshSnap.roleChain);
+      add(active, ws, freshSnap.flowId, freshSnap.status, freshSnap.goal, freshSnap.roleChain);
     }
   }
-  return out;
+  return active.length > 0 ? active : failedFallback;
 }
 
 export { areWaitingNodesSingleGroup, computeHumanOptionsSig };

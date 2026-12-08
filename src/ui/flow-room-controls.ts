@@ -1,8 +1,7 @@
-import { canDiscard } from "../core/flow-recovery.ts";
+import { canDiscard, isDirectResumableStatus } from "../core/flow-recovery.ts";
 import type { FlowRoomSnapshot } from "../flow/state.ts";
 import { targetSnap, type FlowMonitorTarget } from "./flow-cards.ts";
 
-const DIRECT_RESUME_STATUSES = new Set(["interrupted", "failed", "blocked"]);
 export const isOverlayCancellable = (snap: FlowRoomSnapshot) => snap.status === "running" || canDiscard(snap.status, snap.blockedOrigin);
 
 export interface PendingFlowCancel {
@@ -29,7 +28,7 @@ export function canPauseInOverlay(target: FlowMonitorTarget | undefined, snap: F
 }
 
 export function canResumeInOverlay(target: FlowMonitorTarget | undefined, snap: FlowRoomSnapshot | undefined): boolean {
-  return Boolean(target?.resumeFlow && snap?.flowId && DIRECT_RESUME_STATUSES.has(snap.status) && !snap.remoteOwnerPid);
+  return Boolean(target?.resumeFlow && snap?.flowId && isDirectResumableStatus(snap.status) && !snap.remoteOwnerPid);
 }
 
 export function triggerOverlayControl(input: {
@@ -61,7 +60,7 @@ export function triggerOverlayControl(input: {
     setNote("该任务正等你拍板，请按 Esc 回主会话回复");
     return true;
   }
-  if (!target.resumeFlow || !DIRECT_RESUME_STATUSES.has(snap.status)) return false;
+  if (!target.resumeFlow || !isDirectResumableStatus(snap.status)) return false;
   setBusy(true);
   setNote(`正在续跑任务 ${snap.flowId}…`);
   void target.resumeFlow(ctx, snap.flowId, snap.checkpointVersion).then(

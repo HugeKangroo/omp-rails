@@ -6,6 +6,13 @@ const recovery = new Map<string, "retain" | "restart">([
 export const isFlowResumable = (status: string) => recovery.has(status);
 export const retainsRecoveryInputs = (status: string) => recovery.get(status) === "retain";
 
+// Single source of truth for active/unresolved vs directly resumable Flow status sets.
+export const ACTIVE_FLOW_STATUSES: ReadonlySet<string> = new Set(["running", "waiting_input", "interrupted"]);
+export const DIRECT_RESUME_STATUSES: ReadonlySet<string> = new Set(["interrupted", "failed", "blocked"]);
+export const isActiveFlowStatus = (status: string): boolean => ACTIVE_FLOW_STATUSES.has(status);
+export const isDirectResumableStatus = (status: string): boolean => DIRECT_RESUME_STATUSES.has(status);
+export const isPreviewResumableStatus = (status: string): boolean => status === "waiting_input" || DIRECT_RESUME_STATUSES.has(status);
+
 // The room maps exhausted budgets and stagnation to "blocked". Only the
 // original blocked state has retained retry inputs.
 export function blockedOrigin(status: string, machineJson?: string | null): string | undefined {

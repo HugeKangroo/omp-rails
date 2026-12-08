@@ -7,6 +7,7 @@ const MAX_FILE_LINES = 600;
 const WARN_LINE_LENGTH = 200;
 const MAX_LONG_LINES_RATCHET = 602; // Ratcheted after Phase 8; may only decrease, never increase
 const STALE_FLOW_CWD_PROMPT_RE = /enhance_flow_(?:start|status|steer|control)\([^)\n]*\bcwd=/;
+const LEGACY_DELEGATED_ROLE_RE = /\bresolveDelegatedRole\b/;
 const PRIVATE_OMP_IMPORT =
   /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']@oh-my-pi\/[^"']+\/[^"']+["']/;
 const RELATIVE_SPECIFIER =
@@ -86,6 +87,9 @@ for (const relFile of files) {
   }
   if ((relFile.startsWith("omp/") || relFile.startsWith("roles/")) && STALE_FLOW_CWD_PROMPT_RE.test(text)) {
     violations.push(`${relFile}: references removed cwd= parameter on enhance_flow_* tool instruction`);
+  }
+  if (!relFile.startsWith("core/") && LEGACY_DELEGATED_ROLE_RE.test(text)) {
+    violations.push(`${relFile}: calls legacy resolveDelegatedRole directly; use compileDelegatedAuthority from src/core/authority.ts instead`);
   }
 
   if (isRootFile) {

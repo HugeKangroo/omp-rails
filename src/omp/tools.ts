@@ -1,6 +1,6 @@
+import { compileDelegatedAuthority } from "../core/authority.ts";
 import { readFlowTranscript } from "../core/transcript-query.ts";
 import { buildSharedCheckSchemas } from "./flow-schema.ts";
-import { resolveDelegatedRole } from "../core/scope.ts";
 import { authorizeBudgetTool, checkpointBudgetPause, mandateCheckpoint } from "./budget-authority.ts";
 import { canRoleDelegateTo, canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import { isVisionSpecialistRole, modelSupportsVision, normalizeUsageSummary } from "../core/settings.ts";
@@ -180,16 +180,22 @@ export function buildStageCompanionTools(
 ): any[] {
   const kit = schemaKit(pi), fallbackCtx = opts?.getStepCtx ? undefined : stepCtx;
   const getCtx = (): RoleStepContext => opts?.getStepCtx?.() ?? fallbackCtx!;
+  const allowReadTranscript = canRoleUseCompanionTool(stepCtx.role, "enhance_mandate", "read_transcript").allowed;
+  const stageMandateActions = allowReadTranscript
+    ? ["set", "get", "add_item", "update_item", "post_board", "read_board", "read_transcript"]
+    : ["set", "get", "add_item", "update_item", "post_board", "read_board"];
   const tools: any[] = [{
     name: "enhance_mandate", label: "Stage Mandate, Epistemic & Flow Board", loadMode: "essential",
-    description: "Read the Mandate, save a stage draft or local checklist, update epistemic items, use the Flow Board, or query an archived stage.",
+    description: allowReadTranscript
+      ? "Read the Mandate, save a stage draft or local checklist, update epistemic items, use the Flow Board, or query an archived stage."
+      : "Read the Mandate, save a stage draft or local checklist, update epistemic items, or use the Flow Board.",
     parameters: kit.obj({
-      action: kit.en(["set", "get", "add_item", "update_item", "post_board", "read_board", "read_transcript"]),
+      action: kit.en(stageMandateActions),
       constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()), reason: kit.str(),
       status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES]), kind: kit.en(EPISTEMIC_KINDS),
       statement: kit.str(), evidenceRef: kit.str(), verificationPlan: kit.str(), itemId: kit.str(),
       text: kit.str(), target: kit.str(), afterSeq: kit.num(), limit: kit.num(),
-      stageId: kit.str(), query: kit.str(), offset: kit.num(),
+      ...(allowReadTranscript ? { stageId: kit.str(), query: kit.str(), offset: kit.num() } : {}),
     }, ["action"]),
     async execute(_id: string, params: Record<string, unknown>) {
       try {
@@ -285,7 +291,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
   const checks = buildSharedCheckSchemas(kit);
   registerTool({
     name: "enhance_mandate", label: "Enhance Mandate",
-    description: "Set or read the active Mandate, and add/update epistemic-board items (optionally scoped to cwd).",
+    description: "Set or read the active Mandate, and add/update epistemic-board items for the current project.",
     parameters: kit.obj({
       action: kit.en(["set", "get", "add_item", "update_item"]), cwd: kit.str(), goal: kit.str(),
       constraints: kit.arr(kit.str()), nonGoals: kit.arr(kit.str()), acceptance: kit.arr(kit.str()),
@@ -380,11 +386,9 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
 
         if (wantDelegate) {
           targetRole = ws.roles.get(toTarget);
-          const delCheck = canRoleDelegateTo(effectiveRole, targetRole);
-          if (!delCheck.allowed || !targetRole) throw new Error(delCheck.reason ?? `Unknown delegation target role "${toTarget}".`);
-          const delegatedRole = resolveDelegatedRole(effectiveRole, targetRole);
-          if (!delegatedRole.ok) throw new Error(delegatedRole.reason);
-          targetRole = delegatedRole.role;
+          const compiled = compileDelegatedAuthority(effectiveRole, targetRole);
+          if (!compiled.ok || !targetRole) throw new Error(compiled.ok ? `Unknown delegation target role "${toTarget}".` : compiled.reason);
+          targetRole = compiled.effectiveRole;
           if (ws.settings.flowRoutingMode === "manual" && !isVisionSpecialistRole(targetRole)) {
             return toolResult({ started: false, blockedByRoutingMode: "manual", suggestion: "Automatic delegation is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance." });
           }
@@ -448,7 +452,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
 
   registerTool({
     name: "enhance_job", label: "Enhance Job", approval: "exec",
-    description: "Start, watch with adaptive supervision, list, reconcile, tail, or cancel background jobs (optionally scoped to cwd).",
+    description: "Start, watch with adaptive supervision, list, reconcile, tail, or cancel background jobs in the current project.",
     parameters: kit.obj({
       action: kit.en(["start", "watch", "list", "reconcile", "tail", "cancel"]),
       cwd: kit.str(), command: kit.str(), jobId: kit.str(), mandateId: kit.str(),
@@ -457,16 +461,9 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
     async execute(params, ctx, signal) {
       try {
         const originWs = hub.getWorkspace(ctx); originWs.refresh(ctx);
-        const reqCwd = asString(params.cwd), reqJobId = asString(params.jobId), action = asString(params.action);
-        const targetWs = reqCwd
-          ? hub.resolveTargetWorkspace(originWs, reqCwd, ctx)
-          : (reqJobId ? (hub.findWorkspaceByJobId(reqJobId) ?? originWs) : originWs);
+        const reqCwd = asString(params.cwd);
+        const targetWs = reqCwd ? hub.resolveTargetWorkspace(originWs, reqCwd, ctx) : originWs;
         targetWs.refresh(ctx);
-        if ((action === "list" || action === "reconcile") && !reqCwd && hub.listWorkspaces().length > 1) {
-          const perm = canRoleUseCompanionTool(originWs.getActiveRole(ctx), "enhance_job", action);
-          if (!perm.allowed) throw new Error(perm.reason);
-          return toolResult({ jobs: hub.getAllJobs() });
-        }
         const sid = originWs.getSessionId(ctx), activeMandate = targetWs.store.getActiveMandate({ sessionId: sid });
         const res = await executeJobParams({
           store: targetWs.store, cwd: targetWs.cwd, role: originWs.getActiveRole(ctx), params, settings: targetWs.settings,

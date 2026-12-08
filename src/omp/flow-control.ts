@@ -44,6 +44,26 @@ async function stopLive(hub: WorkspaceHub, ws: ManagedWorkspace, flowId: string,
   return false;
 }
 
+export function cancelStoredFlowCheckpoint(
+  ws: ManagedWorkspace,
+  flowId: string,
+  guard?: { expectedStatus?: string; expectedUpdatedAt?: string | null; expectedStateVersion?: number },
+  opts?: { ctx?: any; resolveAllPendingInputs?: boolean },
+): { cancelled: boolean; checkpoint: PersistedFlowCheckpoint | null; reason?: string } {
+  if (ws.store.isClosed()) return { cancelled: false, checkpoint: null, reason: "Store closed." };
+  const tx = ws.store.cancelFlowCheckpoint(flowId, undefined, guard, (cp) => cleanupCancelledFlow(ws.cwd, cp));
+  if (tx.cancelled && tx.checkpoint) {
+    void ws.disposeFlowSessions?.(flowId);
+    if (!ws.room.isRunning() && ws.room.getSnapshot().flowId === flowId) ws.room.syncFromCheckpoint(tx.checkpoint, opts?.ctx);
+    if (opts?.resolveAllPendingInputs) {
+      for (const p of ws.store.listOpenPendingFlowInputs(flowId)) {
+        ws.store.resolvePendingFlowInput(flowId, { sessionId: p.sessionId, inputId: p.inputId, classification: "cancel" });
+      }
+    }
+  }
+  return tx;
+}
+
 export async function executeCancelFlow(
   hub: WorkspaceHub,
   originWs: ManagedWorkspace,
@@ -68,11 +88,9 @@ export async function executeCancelFlow(
       return { cancelled: false, cwd: ws.cwd, flowId: reqFlowId, status: cp.status, reason };
     }
     const confirm = stopReceipt(hub, ws, reqFlowId, sid, "cancel");
-    const tx = ws.store.cancelFlowCheckpoint(reqFlowId, undefined,
-      { expectedStatus: cp?.status, expectedStateVersion: cp?.stateVersion }, checkpoint => cleanupCancelledFlow(ws.cwd, checkpoint));
+    const tx = cancelStoredFlowCheckpoint(ws, reqFlowId, { expectedStatus: cp?.status, expectedStateVersion: cp?.stateVersion }, { ctx });
     if (!tx.checkpoint) throw new Error(tx.reason ?? `Unknown flowId "${reqFlowId}".`);
-    if (tx.cancelled) { confirm(); void ws.disposeFlowSessions?.(reqFlowId); }
-    if (!ws.room.isRunning() && snap.flowId === reqFlowId) ws.room.syncFromCheckpoint(tx.checkpoint, ctx);
+    if (tx.cancelled) confirm();
     hub.syncGlobalUi(ctx, originWs);
     return { cancelled: tx.cancelled, cwd: ws.cwd, flowId: reqFlowId, status: tx.checkpoint.status, ...(tx.reason ? { reason: tx.reason } : {}) };
   }

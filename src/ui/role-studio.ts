@@ -8,7 +8,7 @@ import { editYaml, fallbackFile, roleDraft, targetDirFor, verifySaved } from "./
 import type { EnhanceSettings, RoleSpec, RoleThinkingLevel } from "../core/types.ts";
 import { splitBraceSafeGlobs } from "../core/fs.ts";
 import { canRoleDispatch, DEFAULT_READONLY_TOOLS, isInternalRole, isRoleReadOnly, READONLY_SUBAGENTS } from "../core/policy.ts";
-import { DEFAULT_ENHANCE_SETTINGS, resolveDefaultRoleId } from "../core/settings.ts";
+import { DEFAULT_ENHANCE_SETTINGS, listHostModels, resolveDefaultRoleId } from "../core/settings.ts";
 import { hasBuiltinRole, listUserVisibleRoles, ROLE_THINKING_LEVELS } from "../roles/loader.ts";
 import { computeScrollWindow, padLeftCell as padCell, parseOverlayKey } from "./kit.ts";
 
@@ -56,7 +56,7 @@ async function pickScope(ui: any, defaultScope: "global" | "project"): Promise<"
 
 async function pickRoleModel(current: string | undefined, deps: RoleStudioDeps): Promise<string | null> {
   const ui = deps.ctx?.ui, customOpt = "自定义模型 ID 或 @role 别名...";
-  const discovered: string[] = (Array.isArray(deps.ctx?.models?.list?.()) ? deps.ctx.models.list() : []).flatMap((m: any) => (m?.provider && m?.id ? [`${m.provider}/${m.id}`] : []));
+  const discovered: string[] = listHostModels(deps.ctx).flatMap((m: any) => (m?.provider && m?.id ? [`${m.provider}/${m.id}`] : []));
   const choices = [...new Set([...PINNED_MODELS, ...discovered]), customOpt];
   const picked: string | undefined = await ui.select("选择角色绑定模型", choices, { outline: true, initialIndex: Math.max(0, choices.indexOf(current ?? "inherit")) });
   if (!picked) return null;

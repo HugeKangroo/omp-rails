@@ -111,8 +111,10 @@ export function listFlowTranscriptFiles(cwd: string, flow: string): { stageId: s
 }
 
 export async function readRegisteredTranscript<T>(cwd: string, flow: string, stage: string, read: (file: FileHandle) => Promise<T>): Promise<T> {
-  const row = withRegistry(cwd, "read", (db, _root, owner) =>
-    db.query<Entry, [string, string, string]>("SELECT * FROM transcript_files WHERE owner=? AND flow=? AND stage=?").get(owner, flow, stage));
+  const row = withRegistry(cwd, "read", (db, _root, owner) => {
+    if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcript_files'").get()) return null;
+    return db.query<Entry, [string, string, string]>("SELECT * FROM transcript_files WHERE owner=? AND flow=? AND stage=?").get(owner, flow, stage);
+  });
   if (!row) throw new Error("Stage transcript is not registered for this Flow");
   const file = await open(registeredPath(cwd, row), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
