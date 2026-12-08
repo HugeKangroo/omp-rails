@@ -68,7 +68,7 @@ export function needsSchemaMigration(db: Database): boolean {
     if (!hasCol(db, "flow_settlement_outbox", "event_status") || !hasCol(db, "flow_settlement_outbox", "historical_report")) return true;
     if (!hasTable(db, "flow_workspace_baselines") || !hasTable(db, "flow_settlement_waiters") || !hasCol(db, "flow_settlement_outbox", "run_token")) return true;
     if (!hasTable(db, "flow_settlements") || !hasCol(db, "jobs", "execution_tree_fingerprint") || !hasCol(db, "jobs", "terminal_tree_fingerprint")) return true;
-    if (!hasTable(db, "flow_board_events") || !hasTable(db, "mandate_revisions") || !hasTable(db, "flow_pending_inputs") || !hasTable(db, "flow_settlement_outbox")) return true;
+    if (!hasTable(db, "flow_board_events") || !hasTable(db, "mandate_revisions") || !hasTable(db, "flow_pending_inputs") || !hasTable(db, "flow_settlement_outbox") || !hasTable(db, "transcript_files")) return true;
     if (!hasCol(db, "flow_runs", "has_pending_verification") || !hasCol(db, "flow_runs", "settled_event_key") || !hasCol(db, "flow_runs", "reviser_session_ids") || !hasCol(db, "flow_runs", "cancelled_from_status")) return true;
     if (hasTable(db, "mandates") && (!hasCol(db, "mandates", "expected_coverage") || !hasCol(db, "mandates", "evidence_contracts") || !hasCol(db, "mandates", "check_assertions") || !hasCol(db, "mandates", "stage_draft") || !hasCol(db, "mandates", "user_prompt"))) return true;
     if (hasTable(db, "handoffs") && (!hasCol(db, "handoffs", "stage_id") || !hasCol(db, "handoffs", "is_consultation_request") || !hasCol(db, "handoffs", "winner_node_id"))) return true;

@@ -4,7 +4,7 @@ import { verifyArtifactDigest } from "../core/fs.ts";
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
-import type { FlowMachineState, FlowRoomStatus, HandoffEnvelope, PersistedFlowCheckpoint, VerificationCheckItem } from "../core/types.ts";
+import type { FlowMachineState, FlowRoomStatus, HandoffEnvelope, Mandate, PersistedFlowCheckpoint, VerificationCheckItem } from "../core/types.ts";
 import { publishedEnvelopes } from "../flow/delivery-verify.ts";
 import { publishedDeliveryIssues } from "../flow/delivery-target.ts";
 import type { ConfirmedResume } from "../flow/state.ts";
@@ -20,9 +20,18 @@ import { isCheckpointResumable, snapshotFromCheckpoint, type FlowRoomSnapshot } 
 import { buildFlowRecoverySummary, completedStageEnvelopes, flowSnapshotSignature, type FlowRecoverySummary } from "../flow/state-helpers.ts";
 import { reportInventory } from "./delivery-inventory.ts";
 import { dedupeEnvelopes, projectReportDelivery } from "./delivery-projection.ts";
-import { buildRevisionContextLine } from "./flow-delivery.ts";
 import { clipToolText } from "./flow-payload.ts";
 import type { BackgroundFlowSettlement, EmitMessageOptions, ManagedWorkspace } from "./workspace.ts";
+
+export function buildRevisionContextLine(ws: ManagedWorkspace, mandate: Mandate): string | null {
+  if (mandate.rev <= 1 || ws.store.isClosed()) return null;
+  const revs = ws.store.listMandateRevisions(mandate.id);
+  const rev1 = revs.find((r) => r.rev === 1);
+  const latest = revs.at(-1);
+  const prevNote = rev1 && rev1.goal !== mandate.goal ? ` (superseded rev 1 goal: "${rev1.goal}")` : "";
+  const byNote = latest?.sourceSessionId ? ` by session ${latest.sourceSessionId}` : "";
+  return `Authoritative revision: rev ${mandate.rev}${byNote}${prevNote}. Do NOT re-dispatch superseded requirements; report this rev-${mandate.rev} outcome.`;
+}
 
 export interface HubFlowSummary {
   cwd: string; flowId: string | null; status: FlowRoomStatus; resumable: boolean;

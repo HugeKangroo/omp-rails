@@ -17,7 +17,8 @@ import { flowSnapshotSignature } from "../flow/state-helpers.ts";
 import { projectReportDelivery } from "./delivery-projection.ts";
 import { reportInventory, type LiveMediaArtifact } from "./delivery-inventory.ts";
 import { annotateOutboxReportWithLiveDrift } from "./cross-flow-lineage.ts";
-import { collectWaitingNodes, formatFlowEventReport, toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
+import { buildRevisionContextLine, collectWaitingNodes, formatFlowEventReport, toFlowSummary, type HubFlowSummary } from "./hub-helpers.ts";
+export { buildRevisionContextLine };
 import type { BackgroundFlowSettlement, ManagedWorkspace } from "./workspace.ts";
 
 function summaryPriorityRank(summary: HubFlowSummary): number {
@@ -231,16 +232,6 @@ export function enrichAuthoritativeFlowPayload<T extends object>(
   if (!docDrift) delete enriched.docDrift;
   if (projection.net && !deliveredArtifacts.length) delete enriched.deliveredArtifacts;
   return enriched;
-}
-
-export function buildRevisionContextLine(ws: ManagedWorkspace, mandate: Mandate): string | null {
-  if (mandate.rev <= 1 || ws.store.isClosed()) return null;
-  const revs = ws.store.listMandateRevisions(mandate.id);
-  const rev1 = revs.find((r) => r.rev === 1);
-  const latest = revs.at(-1);
-  const prevNote = rev1 && rev1.goal !== mandate.goal ? ` (superseded rev 1 goal: "${rev1.goal}")` : "";
-  const byNote = latest?.sourceSessionId ? ` by session ${latest.sourceSessionId}` : "";
-  return `Authoritative revision: rev ${mandate.rev}${byNote}${prevNote}. Do NOT re-dispatch superseded requirements; report this rev-${mandate.rev} outcome.`;
 }
 
 export interface UserTranscriptCursor {

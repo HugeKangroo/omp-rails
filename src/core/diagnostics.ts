@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, lstatSync, realpathSync, renameSync } from "node:fs";
 import path from "node:path";
 
 export interface DiagnosticEntry {
@@ -42,17 +42,22 @@ export function recordDiagnostic(
     recentDiagnostics.splice(0, recentDiagnostics.length - MAX_BUFFER_ENTRIES);
   }
   if (opts?.cwd && opts.persist !== false) {
-    const enhanceDir = path.join(opts.cwd, ".omp-enhance");
-    if (existsSync(enhanceDir)) {
-      const logPath = path.join(enhanceDir, "diagnostics.log");
-      try {
-        if (existsSync(logPath) && statSync(logPath).size >= MAX_LOG_FILE_BYTES) {
-          renameSync(logPath, `${logPath}.1`);
+    try {
+      const realCwd = realpathSync(opts.cwd);
+      const enhanceDir = path.join(realCwd, ".omp-enhance");
+      const dirStat = lstatSync(enhanceDir, { throwIfNoEntry: false });
+      if (dirStat?.isDirectory() && realpathSync(enhanceDir) === enhanceDir) {
+        const logPath = path.join(enhanceDir, "diagnostics.log");
+        const logStat = lstatSync(logPath, { throwIfNoEntry: false });
+        if (!logStat || logStat.isFile()) {
+          if (logStat && logStat.size >= MAX_LOG_FILE_BYTES) {
+            renameSync(logPath, `${logPath}.1`);
+          }
+          appendFileSync(logPath, `${JSON.stringify(entry)}\n`, "utf8");
         }
-        appendFileSync(logPath, `${JSON.stringify(entry)}\n`, "utf8");
-      } catch {
-        // Last-resort logger must never throw into host hooks.
       }
+    } catch {
+      // Last-resort logger must never throw into host hooks.
     }
   }
   return entry;

@@ -100,6 +100,7 @@ export function planFlowChanges(cwd: string, flowId?: string, cp?: PersistedFlow
         };
         const result = manager.applyVerifiedCommitToMain({
           cwd: project, flowId: id, landingBaseRef: frozen.base, commitSha: tip, baseIndexSha: frozen.index, authorize,
+          ...(store && !store.isClosed() ? { store } : {}),
           checkUnchanged: changed => {
             checkPreview(project, id, branch, tip, frozen);
             verifyWorkspaceDelivery(project, expected, changed);

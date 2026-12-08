@@ -1,4 +1,4 @@
-import { consumeTemporaryGrants } from "./auth-pause.ts";
+import { consumeTemporaryGrants } from "./auth-grants.ts";
 import { inferHumanNodeMode, resolveHumanOptionAction } from "./human-policy.ts";
 import { retainsRecoveryInputs } from "../core/flow-recovery.ts";
 import { localConcurrency } from "./swarm-batch.ts";

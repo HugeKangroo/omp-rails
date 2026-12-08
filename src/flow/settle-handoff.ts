@@ -7,14 +7,15 @@ import type { HandoffEnvelope, Mandate, RoleSpec, UsageSummary } from "../core/t
 import { evaluateBlindCritiqueTrigger, maybeRunSoloBlindCritique } from "./blind-critique.ts";
 import { buildStaleMandateNodeEvent, formatPendingHoldReason, waitForPendingInputAdjudication } from "./board.ts";
 import { assertResolutionCoverage, resolutionDelivery } from "./merge-handoff.ts";
+import { heldDraftNodeId } from "./delivery-verify.ts";
 import type { WorktreeManagerLike } from "./executor-gate.ts";
-import type { FlowObserver, RoleSessionRunner, RoleSupervisorConfig } from "./orchestrator.ts";
+import type { FlowObserver, RoleSessionRunner, RoleSupervisorConfig } from "./stage-runner.ts";
 
 import { beginApprovedSegment, budgetDecision, costBudgetPause, getBudgetPause, migrateBudgetPause } from "./budget-pause.ts";
 import type { StageUsage } from "./usage-ledger.ts";
 export { classifyBudgetPauseReply } from "./budget-pause.ts";
 
-export { computeWorkspaceFingerprint };
+export { computeWorkspaceFingerprint, heldDraftNodeId };
 
 export function verifyDeliveredArtifactsMatchDisk(
   cwd: string,
@@ -45,14 +46,6 @@ export function isHeldWorkspaceIntact(cwd: string, env: HandoffEnvelope, rt: Flo
     if (!rt.critiquedWorkspaceFingerprint || curFp !== rt.critiquedWorkspaceFingerprint) return false;
   }
   return true;
-}
-
-// This draft has a dedicated continuation: recheck its whole tree, then
-// reuse it, request approval, or rerun the author according to its pause.
-export function heldDraftNodeId(state: FlowMachineState) {
-  const pause = getBudgetPause(state);
-  if (pause) return pause.kind === "critique" ? pause.nodeId : undefined;
-  return state.pendingInputHeld ? state.nodeOrder.find(id => state.nodes[id]?.status === "ready" && state.nodes[id]?.lastHandoff) : undefined;
 }
 
 export function prepareHeldFlowResume(input: {

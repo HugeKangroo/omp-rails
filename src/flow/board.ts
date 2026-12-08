@@ -7,18 +7,11 @@ import type { EnhanceStore } from "../core/store.ts";
 import type { EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, Mandate, RoleSpec, VerificationScope } from "../core/types.ts";
 import { computeAncestorMap } from "./graph.ts";
 import { verifyAcceptanceDeliverables, verifyDeliverableCoverage, verifyEvidenceGapConsistency } from "./handoff-coverage.ts";
+import { formatNodeBrief } from "./workflow.ts";
+
+export { formatNodeBrief };
 
 const DEFAULT_MAX_BOARD_CHARS = 3_600;
-
-export function formatNodeBrief(brief: NodeBrief | string | undefined, fallbackGoal: string): string {
-  if (!brief) return `Goal: ${fallbackGoal}`;
-  if (typeof brief === "string") return brief;
-  const lines = [`Owns: ${brief.owns}`];
-  if (brief.nonGoals?.length) lines.push("Non-goals / Constraints:", ...brief.nonGoals.map((g) => `- ${g}`));
-  if (brief.acceptance.length) lines.push("Definition of Done:", ...brief.acceptance.map((a) => `- ${a}`));
-  if (brief.contextRefs?.length) lines.push(`Context refs: ${brief.contextRefs.join(", ")}`);
-  return lines.join("\n");
-}
 
 export function resolveLiveNodeBrief(specBrief: NodeBrief | string | undefined, mandate: Mandate, initialMandateRev: number, initialGoal?: string): string | undefined {
   if (mandate.rev <= initialMandateRev) return specBrief ? formatNodeBrief(specBrief, mandate.goal) : undefined;
@@ -96,12 +89,13 @@ const PRESENTATION_STOPWORDS = new Set([
   "write", "written", "report", "reported", "output", "print", "printed", "publish", "published", "render", "rendered",
   "display", "show", "format", "formatted", "formatting", "style", "styled", "all", "capitals", "capital", "uppercase",
   "lowercase", "markdown", "json", "csv", "tsv", "html", "yaml", "xml", "table", "bullet", "bullets", "prefix", "suffix",
-  "header", "title", "pretty", "indent", "usd", "with", "in", "the", "a", "an", "to", "as", "of", "for", "and", "by", "into", "from", "please",
+  "header", "title", "pretty", "indent", "with", "in", "the", "a", "an", "to", "as", "of", "for", "and", "by", "into", "from", "please",
 ]);
-const CJK_PRESENTATION_RE = /全大写|全小写|大写|小写|格式|排版|样式|输出|写入|打印|展示|汇报|前缀|后缀|标题|表格|单位|请|把|将|中|的|为|成|以/g;
+const PRESENTATION_AFFIX_RE = /\b(?:with\s+)?[a-z0-9_$-]+\s+(?:prefix|suffix)\b/gi;
+const CJK_PRESENTATION_RE = /全大写|全小写|大写|小写|格式|排版|样式|输出|写入|打印|展示|汇报|前缀|后缀|标题|表格|请|把|将|中|的|为|成|以/g;
 
 function extractOrderedSemanticTokens(text: string): string[] {
-  const cleaned = text.toLowerCase().replace(CJK_PRESENTATION_RE, " ");
+  const cleaned = text.toLowerCase().replace(PRESENTATION_AFFIX_RE, " ").replace(CJK_PRESENTATION_RE, " ");
   const tokens: string[] = [];
   for (const m of cleaned.matchAll(/[a-z0-9_.-]+|[\u4e00-\u9fff]+|[+\-*/=<>−]/g)) {
     const t = m[0]!;

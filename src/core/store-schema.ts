@@ -122,6 +122,9 @@ export function isProcessAliveWithToken(pid: number, expectedToken?: string | nu
   return tok === null ? true : tok === expectedToken;
 }
 
+export const TRANSCRIPT_FILES_SCHEMA_TABLE =
+  "CREATE TABLE IF NOT EXISTS transcript_files (owner TEXT NOT NULL, flow TEXT NOT NULL, stage TEXT NOT NULL, directory_id TEXT NOT NULL, file_id TEXT NOT NULL, created_dir INTEGER NOT NULL, PRIMARY KEY(owner, flow, stage));";
+
 export const SCHEMA_TABLES = [
   "CREATE TABLE IF NOT EXISTS mandates (id TEXT PRIMARY KEY, rev INTEGER NOT NULL, goal TEXT NOT NULL, user_prompt TEXT, constraints TEXT NOT NULL, acceptance TEXT NOT NULL, status TEXT NOT NULL, session_id TEXT, flow_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
   "CREATE TABLE IF NOT EXISTS epistemic_items (id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL REFERENCES mandates(id) ON DELETE CASCADE, mandate_rev INTEGER, kind TEXT NOT NULL CHECK (kind IN ('fact', 'hypothesis', 'inquiry', 'decision')), statement TEXT NOT NULL, evidence_ref TEXT, verification_plan TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL, CHECK (kind != 'fact' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0)));",
@@ -145,6 +148,7 @@ export const SCHEMA_TABLES = [
     checkpoint_id TEXT REFERENCES flow_runs(flow_id) ON DELETE CASCADE, digests TEXT NOT NULL);`,
   "CREATE TABLE IF NOT EXISTS project_leases (lease_key TEXT PRIMARY KEY, flow_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_start_token TEXT, lease_token TEXT, acquired_at TEXT NOT NULL, heartbeat_at TEXT, expires_at TEXT);",
   "CREATE TABLE IF NOT EXISTS flow_steers (seq INTEGER PRIMARY KEY AUTOINCREMENT, steer_id TEXT UNIQUE NOT NULL, flow_id TEXT NOT NULL REFERENCES flow_runs(flow_id) ON DELETE CASCADE, text TEXT NOT NULL, target_role TEXT, source TEXT, evidence_ref TEXT, reply_to TEXT, created_at TEXT NOT NULL, consumed_at TEXT, consumed_by_stage TEXT);",
+  TRANSCRIPT_FILES_SCHEMA_TABLE,
 ].join("\n");
 
 export const SCHEMA_INDEXES = [

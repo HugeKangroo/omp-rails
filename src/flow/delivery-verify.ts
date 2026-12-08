@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { heldDraftNodeId } from "./settle-handoff.ts";
+import { getBudgetPause } from "./budget-pause.ts";
 import { resolutionDelivery } from "./merge-handoff.ts";
 import { excludedBatchNodes } from "./swarm-selection.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
@@ -10,6 +10,16 @@ import type { FlowMachineState, FlowNodeRuntime, PendingLanding } from "../core/
 import type { ArtifactRecord, HandoffEnvelope } from "../core/types.ts";
 import type { WorktreeManagerLike } from "./executor-gate.ts";
 import { inspectCommitDiff, mismatchedPaths, verifyCommitPath, type CommitRange } from "./git-delivery.ts";
+
+// This draft has a dedicated continuation: recheck its whole tree, then
+// reuse it, request approval, or rerun the author according to its pause.
+export function heldDraftNodeId(state: FlowMachineState): string | undefined {
+  const pause = getBudgetPause(state);
+  if (pause) return pause.kind === "critique" ? pause.nodeId : undefined;
+  return state.pendingInputHeld
+    ? state.nodeOrder.find((id) => state.nodes[id]?.status === "ready" && state.nodes[id]?.lastHandoff)
+    : undefined;
+}
 
 interface Expectations {
   expectedArtifacts: Map<string, ArtifactRecord>;

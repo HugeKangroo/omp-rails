@@ -19,16 +19,16 @@ import { assertResolutionCoverage, assertResolutionReads } from "./merge-handoff
 import { runHandoffCheckAssertions } from "./check-assertions.ts";
 import {
   countFileLines, extractEvidenceLineRanges, findUnresolvedTaskToolGaps, isRecognizedTestCommand, MAX_LINE_CHECK_BYTES,
-  resolveJobExecution, splitCompoundEvidenceRefs, stripEvidenceSelectorAndNotes, verifyAlgoDeliverables, verifyCommandExecutionEvidence, verifyQaTestExecution,
+  resolveJobExecution, splitCompoundEvidenceRefs, stripEvidenceSelectorAndNotes, verifyCommandExecutionEvidence, verifyQaTestExecution,
 } from "./evidence.ts";
 import {
   aggregatePendingVerification, buildInheritedCheckSeeds, extractAcceptanceFileRefs, getEffectiveMandateAcceptance,
   getEffectiveMandateConstraints, verifyAcceptanceDeliverables, verifyDeliverableCoverage, verifyEvidenceGapConsistency,
 } from "./handoff-coverage.ts";
 import {
-  CREATIVE_MEDIA_EXT_RE, evaluateCreativeMediaIntegrity, IMAGE_ARTIFACT_EXT_RE,
-  verifyTextOnlyVisualConsultations, VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE,
-} from "./media-check.ts";
+  CREATIVE_MEDIA_EXT_RE, IMAGE_ARTIFACT_EXT_RE, runDomainHandoffVerifiers, runDomainPreHandoffVerifiers,
+  VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE, type DomainVerifier,
+} from "./domain-verifiers.ts";
 
 export {
   aggregatePendingVerification, buildInheritedCheckSeeds, CREATIVE_MEDIA_EXT_RE, IMAGE_ARTIFACT_EXT_RE,
@@ -139,6 +139,7 @@ export interface CreateHandoffInput {
   visionCapable?: boolean | null; hasVisionConsultant?: boolean; consultations?: readonly ConsultationRecord[];
   nodeId?: string; nodeAcceptance?: readonly string[]; isFinalContractStage?: boolean;
   concurrentPeerWritableGlobs?: readonly string[];
+  domainVerifiers?: readonly DomainVerifier[];
 }
 
 export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelope {
@@ -249,10 +250,18 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
   const mandateArtifacts = existingMandate ? input.store.listArtifacts(existingMandate.id) : [];
 
   const resolvedCwd = path.resolve(input.cwd);
-  if (input.verdict === "ready" && !input.isConsultation && input.role.exit.requireAlgoDeliverables) {
-    const mandateMetricsSet = new Set(mandateArtifacts.filter((a) => (a.role === "metrics" || a.role === "changed") && after.get(a.path)?.sha256 === a.sha256).map((a) => a.path));
-    verifyAlgoDeliverables({ roleId: input.role.id, resolvedCwd, after, afterPaths, hasBaselineSnapshot: Boolean(input.baselineSnapshot), turnChangedSet, mandateMetricsSet, explicitRelPaths });
-  }
+  runDomainPreHandoffVerifiers({
+    cwd: resolvedCwd,
+    role: input.role,
+    verdict: input.verdict,
+    isConsultation: input.isConsultation,
+    after,
+    afterPaths,
+    hasBaselineSnapshot: Boolean(input.baselineSnapshot),
+    turnChangedSet,
+    explicitRelPaths,
+    mandateArtifacts,
+  }, input.domainVerifiers);
 
   if (isRoleReadOnly(input.role) && candidates.size === 0) {
     for (const rp of readOnlyCallPaths) if (after.has(rp)) candidates.add(rp);
@@ -448,6 +457,7 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     verifyAcceptanceDeliverables({
       cwd: resolvedCwd, mandate, afterPaths, artifacts, observedCalls, verifiedFacts, scope: normalizedScope, nodeId: input.nodeId, roleId: input.role.id,
       nodeAcceptance: input.nodeAcceptance, readOnly: isRoleReadOnly(input.role), includeUserGlobal: input.isFinalContractStage ?? (input.toTarget === undefined || input.toTarget === "user"),
+      ...(input.domainVerifiers ? { domainVerifiers: input.domainVerifiers } : {}),
     });
     const taskToolGaps = findUnresolvedTaskToolGaps(observedCalls);
     if (taskToolGaps.length > 0) {
@@ -464,17 +474,26 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
         throw new Error(`Role "${input.role.id}" cannot submit verdict="ready" while delegated consultation @${c.targetRole} reported unresolved failure(s): ${desc}. Fix and re-verify or submit verdict="blocked" / "rejected".`);
       }
     }
-    if (input.visionCapable === false && input.hasVisionConsultant === true) {
-      verifyTextOnlyVisualConsultations({ cwd: resolvedCwd, roleId: input.role.id, artifacts, consultations: input.consultations, baselineSnapshot: input.baselineSnapshot, explicitRelPaths, afterPaths, mandateScopeText, summary, verifiedFacts, scope: normalizedScope });
-    }
   }
-  const touchesMediaPath = [...turnChangedSet, ...deletedSet].some((p) => CREATIVE_MEDIA_EXT_RE.test(p));
-  const extraRisks: string[] = touchesMediaPath
-    ? evaluateCreativeMediaIntegrity({
-        cwd: resolvedCwd, verdict: input.verdict, isConsultation: input.isConsultation, mandateScopeText,
-        baselineSnapshot: input.baselineSnapshot, turnChangedSet, deletedSet,
-      })
-    : [];
+  const extraRisks: string[] = runDomainHandoffVerifiers({
+    cwd: resolvedCwd,
+    role: input.role,
+    verdict: input.verdict,
+    isConsultation: input.isConsultation,
+    afterPaths,
+    artifacts,
+    baselineSnapshot: input.baselineSnapshot,
+    turnChangedSet,
+    deletedSet,
+    explicitRelPaths,
+    mandateScopeText,
+    summary,
+    verifiedFacts,
+    scope: normalizedScope,
+    consultations: input.consultations,
+    visionCapable: input.visionCapable,
+    hasVisionConsultant: input.hasVisionConsultant,
+  }, input.domainVerifiers);
   if (externalConcurrentSet.size > 0) {
     const extList = [...externalConcurrentSet].sort();
     extraRisks.push(`External concurrent workspace change(s) observed during read-only turn: ${extList.join(", ")}`);

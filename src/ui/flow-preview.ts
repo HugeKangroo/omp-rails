@@ -7,7 +7,7 @@ import {
 } from "./flow-formatters.ts";
 import {
   describeFlowStatusAndAction, isCoordinatorOnlyWaiting, type FlowTaskEntry,
-} from "./flow-graph-view.ts";
+} from "./flow-status.ts";
 import { wrapPlainText } from "./kit.ts";
 
 function buildSpecialistPreviewLines(

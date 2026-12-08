@@ -1,11 +1,20 @@
-import type { FlowGraphSpec, FlowMachineState, FlowNodeRuntime, FlowNodeSpec, GraphValidationResult, RoleWorkflowSpec } from "../core/graph-types.ts";
+import type { FlowGraphSpec, FlowMachineState, FlowNodeRuntime, FlowNodeSpec, GraphValidationResult, NodeBrief, RoleWorkflowSpec } from "../core/graph-types.ts";
 import {
   applyPhasePermissions, hasHardExitContract, mergeExitContracts, narrowRolePermissions, narrowRoleTools,
   resolveGateRepairTargetPhase, resolveTopologicalWorkflowPhases, resolveWorkflowDeliveryPhaseIds,
 } from "../core/scope.ts";
 import type { RoleSpec } from "../core/types.ts";
-import { formatNodeBrief } from "./board.ts";
 import { normalizePolicies } from "./graph-presets.ts";
+
+export function formatNodeBrief(brief: NodeBrief | string | undefined, fallbackGoal: string): string {
+  if (!brief) return `Goal: ${fallbackGoal}`;
+  if (typeof brief === "string") return brief;
+  const lines = [`Owns: ${brief.owns}`];
+  if (brief.nonGoals?.length) lines.push("Non-goals / Constraints:", ...brief.nonGoals.map((g) => `- ${g}`));
+  if (brief.acceptance.length) lines.push("Definition of Done:", ...brief.acceptance.map((a) => `- ${a}`));
+  if (brief.contextRefs?.length) lines.push(`Context refs: ${brief.contextRefs.join(", ")}`);
+  return lines.join("\n");
+}
 
 export interface CompiledRoleWorkflow {
   spec: FlowGraphSpec; validation?: GraphValidationResult;

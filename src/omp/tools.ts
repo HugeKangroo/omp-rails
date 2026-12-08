@@ -10,8 +10,8 @@ import type {
   ReworkCategory, RoleSpec, UsageSummary, VerificationCheckItem, VerificationCheckStatus,
   VerificationScope, VerifiedFact,
 } from "../core/types.ts";
+import { runDomainStagePrepare } from "../flow/domain-verifiers.ts";
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
-import { backupProtectedMediaBaselines } from "../flow/media-check.ts";
 import { executeRoleStep, type RoleStepContext, type RoleSupervisorConfig } from "../flow/orchestrator.ts";
 import { cancelJobAsync, readJobLogTail, reconcileJobs, startBackgroundJob } from "../jobs/runner.ts";
 import { watchBackgroundJob, type SupervisorInspector } from "../jobs/supervisor.ts";
@@ -237,7 +237,8 @@ export function buildStageCompanionTools(
           if (acceptance === undefined && constraints === undefined) throw new Error("Stage enhance_mandate set requires acceptance or constraints.");
           try {
             const saved = ctx.store.saveMandateStageDraft({ mandateId: curMandate.id, baseRev: curMandate.rev, authorRole: ctx.role.id, nodeId: ctx.nodeId, acceptance, constraints, ...(reason ? { reason } : {}) });
-            backupProtectedMediaBaselines(ctx.cwd, [saved.mandate.goal, ...saved.mandate.constraints, ...saved.mandate.acceptance, ...saved.draft.constraints, ...saved.draft.acceptance].join("\n"), ctx.beforeSnapshot);
+            const stageDraftScope = [saved.mandate.goal, ...saved.mandate.constraints, ...saved.mandate.acceptance, ...saved.draft.constraints, ...saved.draft.acceptance].join("\n");
+            runDomainStagePrepare({ cwd: ctx.cwd, scopeText: stageDraftScope, baselineSnapshot: ctx.beforeSnapshot });
             opts?.onSelfMandateUpdated?.(saved.mandate);
             return toolResult({ scope: "stage_draft", mandate: saved.mandate, stageDraft: saved.draft, epistemicItems: ctx.store.listEpistemicItems(saved.mandate.id) });
           } catch (err) {
@@ -321,7 +322,8 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
               const baseRev = (typeof params.baseRev === "number" && Number.isInteger(params.baseRev)) ? params.baseRev : (tracker.getObservedMandateRev(bound.id) ?? bound.rev);
               try {
                 const saved = ws.store.saveMandateStageDraft({ mandateId: bound.id, baseRev, authorRole: activeRole.id, acceptance, constraints, ...(reason ? { reason } : {}) });
-                backupProtectedMediaBaselines(ws.cwd, [saved.mandate.goal, ...saved.mandate.constraints, ...saved.mandate.acceptance, ...saved.draft.constraints, ...saved.draft.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
+                const draftScopeText = [saved.mandate.goal, ...saved.mandate.constraints, ...saved.mandate.acceptance, ...saved.draft.constraints, ...saved.draft.acceptance].join("\n");
+                runDomainStagePrepare({ cwd: ws.cwd, scopeText: draftScopeText, baselineSnapshot: tracker.getBaselineSnapshot(ws.cwd) });
                 return toolResult({ scope: "stage_draft", cwd: ws.cwd, mandate: saved.mandate, stageDraft: saved.draft, epistemicItems: ws.store.listEpistemicItems(saved.mandate.id) });
               } catch (err) {
                 if (err instanceof MandateRevisionConflictError) {
@@ -345,7 +347,8 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
           const out = applyMandateToolSet(ws, params, { sessionId: sid, toolCallId }, MANDATE_STATUSES);
           if (out.conflict) return toolResult({ ok: false, conflict: true, cwd: ws.cwd, ...out.conflict }, true);
           tracker.recordObservedMandateRev(out.mandate.id, out.mandate.rev, true);
-          backupProtectedMediaBaselines(ws.cwd, [out.mandate.goal, ...out.mandate.constraints, ...out.mandate.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
+          const setScopeText = [out.mandate.goal, ...out.mandate.constraints, ...out.mandate.acceptance].join("\n");
+          runDomainStagePrepare({ cwd: ws.cwd, scopeText: setScopeText, baselineSnapshot: tracker.getBaselineSnapshot(ws.cwd) });
           return toolResult({ cwd: ws.cwd, ...out });
         }
         const got = executeMandateParams(ws.store, params, { sessionId: sid });

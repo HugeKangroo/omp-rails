@@ -1,8 +1,8 @@
 import type { FlowEvent, FlowMachineState } from "../core/graph-types.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, UsageSummary } from "../core/types.ts";
-import { formatAuthorizationQuestion } from "./auth-pause.ts";
-import type { ExecuteRoleStepResult } from "./orchestrator.ts";
+import { formatAuthorizationQuestion } from "./auth-grants.ts";
+import type { ExecuteRoleStepResult } from "./stage-runner.ts";
 
 export interface StageUsage {
   stageId?: string;

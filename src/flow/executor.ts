@@ -31,7 +31,7 @@ import { createInitialFlowState, isFlowTerminal, transitionFlow } from "./machin
 import { publishReviewedResolution } from "./resolution-publication.ts";
 import { resolverRole } from "./merge-resolution.ts";
 import { findUpstreamCommitBase, inferNearestWritableAncestor } from "./machine-helpers.ts";
-import { executeRoleStep, type RoleSessionPoolLike, type RoleSessionRunner, type RoleSupervisorConfig } from "./orchestrator.ts";
+import { executeRoleStep, type RoleSessionPoolLike, type RoleSessionRunner, type RoleSupervisorConfig } from "./stage-runner.ts";
 import type { FlowObserver } from "./state.ts";
 import { persistMachineProgress } from "./state-helpers.ts";
 import { migrateLegacySubStateMachine } from "./workflow.ts";

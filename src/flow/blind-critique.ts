@@ -20,7 +20,7 @@ import {
   isPlainProseDocPath,
   type TaskExecutionTier,
 } from "./execution-tier.ts";
-import { executeRoleStep, type FlowObserver, type RoleSessionRunner, type RoleSupervisorConfig } from "./orchestrator.ts";
+import { executeRoleStep, type FlowObserver, type RoleSessionRunner, type RoleSupervisorConfig } from "./stage-runner.ts";
 
 const MAX_LINE_SCAN_BYTES = 512 * 1024;
 const MAX_DIFF_EXCERPT_CHARS = 6_000;

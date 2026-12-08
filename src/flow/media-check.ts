@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
 import path from "node:path";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { hashFileExactSync, verifyArtifactDigest, type SnapshotEntry } from "../core/fs.ts";
 import type {
   ArtifactRecord, ConsultationRecord, HandoffVerdict, VerificationScope, VerifiedFact,
@@ -36,7 +37,9 @@ export function backupProtectedMediaBaselines(cwd: string, scopeText: string, ba
       if (!verifyArtifactDigest(src, entry, { requireStrongHash: true }).ok) continue;
       mkdirSync(dir, { recursive: true });
       copyFileSync(src, dest);
-    } catch {}
+    } catch (error) {
+      recordDiagnostic("media:baseline_backup", `Failed to preserve media baseline "${relPath}".`, { cwd, error });
+    }
   }
 }
 const videoThumbCache = new Map<string, { frames: Buffer; count: number } | null>();

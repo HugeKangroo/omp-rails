@@ -5,7 +5,8 @@ import {
   type BigIntStats, constants, lstatSync, mkdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { CURRENT_SCHEMA_VERSION, MAX_ARCHIVED_FLOW_RUNS } from "./store-schema.ts";
+import { recordDiagnostic } from "./diagnostics.ts";
+import { CURRENT_SCHEMA_VERSION, MAX_ARCHIVED_FLOW_RUNS, TRANSCRIPT_FILES_SCHEMA_TABLE } from "./store-schema.ts";
 
 function segment(id: string): string {
   if (/^[a-zA-Z0-9._-]{1,96}$/.test(id) && id !== "." && id !== "..") return id;
@@ -75,9 +76,7 @@ function withRegistry<T>(cwd: string, mode: "write" | "prune" | "read", run: (db
     const transaction = db.transaction(() => {
       const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
       if (version.user_version > CURRENT_SCHEMA_VERSION) throw new Error("Unsupported transcript registry version");
-      if (mode !== "read") db.exec(`CREATE TABLE IF NOT EXISTS transcript_files (
-        owner TEXT NOT NULL, flow TEXT NOT NULL, stage TEXT NOT NULL, directory_id TEXT NOT NULL,
-        file_id TEXT NOT NULL, created_dir INTEGER NOT NULL, PRIMARY KEY(owner, flow, stage))`);
+      if (mode !== "read") db.exec(TRANSCRIPT_FILES_SCHEMA_TABLE);
       return run(db, root, owner);
     });
     return mode === "read" ? transaction.deferred() : transaction.immediate();
@@ -171,7 +170,12 @@ export function pruneArchivedTranscriptDirs(cwd: string, keep: string, limit = M
   try {
     const batches = withRegistry(cwd, "prune", (db, root, owner) => collectPruneBatches(db, root, owner, keep, limit));
     return unlinkPruneBatches(batches);
-  } catch { return 0; }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      recordDiagnostic("transcript:prune", `Failed to prune archived transcripts (keep=${keep}).`, { cwd, error });
+    }
+    return 0;
+  }
 }
 
 export function writeStageTranscript(cwd: string, flow: string, stage: string, content: string, limit = MAX_ARCHIVED_FLOW_RUNS) {
@@ -209,6 +213,13 @@ export function writeStageTranscript(cwd: string, flow: string, stage: string, c
     if (batches.length) unlinkPruneBatches(batches);
     return rel;
   } finally {
-    if (!moved) { try { unlinkSync(temp); } catch {} }
+    if (!moved) {
+      try { unlinkSync(temp); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          recordDiagnostic("transcript:cleanup_temp", `Failed to remove temporary transcript "${temp}".`, { cwd, error });
+        }
+      }
+    }
   }
 }

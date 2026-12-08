@@ -1,13 +1,26 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 import { checkRoleExitSatisfiability } from "../src/core/authority.ts";
 import { parseRoleYaml } from "../src/roles/loader.ts";
 
 const MAX_FILE_LINES = 600;
 const WARN_LINE_LENGTH = 200;
-const MAX_LONG_LINES_RATCHET = 602; // Ratcheted after Phase 8; may only decrease, never increase
+const MAX_LONG_LINES_RATCHET = 480; // Ratcheted after Wave 3; may only decrease, never increase
 const STALE_FLOW_CWD_PROMPT_RE = /enhance_flow_(?:start|status|steer|control)\([^)\n]*\bcwd=/;
 const LEGACY_DELEGATED_ROLE_RE = /\bresolveDelegatedRole\b/;
+const DOMAIN_VERIFIER_CORE_FILES = new Set([
+  "flow/handoff.ts",
+  "flow/handoff-coverage.ts",
+  "flow/stage-runner.ts",
+  "flow/orchestrator.ts",
+  "omp/tools.ts",
+]);
+const DOMAIN_VERIFIER_IMPL_FILES = new Set([
+  "flow/algo-evidence.ts",
+  "flow/ppm-verifier.ts",
+  "flow/media-check.ts",
+]);
 const PRIVATE_OMP_IMPORT =
   /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']@oh-my-pi\/[^"']+\/[^"']+["']/;
 const RELATIVE_SPECIFIER =
@@ -18,6 +31,7 @@ const AUTHORITY_PERMISSION_ALLOWLIST = new Set([
   "core/authority.ts",
   "core/capabilities.ts",
   "core/fs.ts",
+  "core/glob-scope.ts",
   "core/policy.ts",
   "core/scope.ts",
   "roles/loader.ts",
@@ -125,6 +139,11 @@ for (const relFile of files) {
         if (!allowedTargets.has(targetLayer)) {
           violations.push(`${relFile}: forbidden layer import "${layer}" -> "${targetLayer}" (${spec})`);
         }
+        if (DOMAIN_VERIFIER_CORE_FILES.has(relFile) && DOMAIN_VERIFIER_IMPL_FILES.has(targetRel)) {
+          violations.push(
+            `${relFile}: imports domain verifier "${targetRel}" directly; route through src/flow/domain-verifiers.ts instead`,
+          );
+        }
       }
     }
   }
@@ -145,6 +164,76 @@ if (longLines > MAX_LONG_LINES_RATCHET) {
   violations.push(
     `Lines exceeding ${WARN_LINE_LENGTH} chars (${longLines}) regressed above ratchet (${MAX_LONG_LINES_RATCHET}); format readable multi-line code instead of cramming single lines.`,
   );
+}
+
+// Enforce acyclic runtime module graph across src/ (excluding type-only imports/re-exports).
+{
+  const runtimeEdges = new Map<string, string[]>();
+  for (const relFile of files) {
+    const fullPath = path.join(srcDir, relFile);
+    const sf = ts.createSourceFile(fullPath, readFileSync(fullPath, "utf8"), ts.ScriptTarget.Latest, false);
+    const deps = new Set<string>();
+    const addSpec = (spec: string): void => {
+      if (!spec.startsWith(".")) return;
+      const targetRel = path.relative(srcDir, path.resolve(path.dirname(fullPath), spec)).replaceAll(path.sep, "/");
+      if (targetRel.endsWith(".ts") && !targetRel.startsWith("..")) deps.add(targetRel);
+    };
+    for (const stmt of sf.statements) {
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        const clause = stmt.importClause;
+        if (!clause) { addSpec(stmt.moduleSpecifier.text); continue; }
+        if (clause.isTypeOnly) continue;
+        const nb = clause.namedBindings;
+        const hasValueNamed = nb
+          ? (ts.isNamespaceImport(nb) ? true : nb.elements.some((el) => !el.isTypeOnly))
+          : false;
+        if (clause.name || hasValueNamed) addSpec(stmt.moduleSpecifier.text);
+      } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        if (stmt.isTypeOnly) continue;
+        const ec = stmt.exportClause;
+        if (!ec || ts.isNamespaceExport(ec) || ec.elements.some((el) => !el.isTypeOnly)) {
+          addSpec(stmt.moduleSpecifier.text);
+        }
+      }
+    }
+    runtimeEdges.set(relFile, [...deps]);
+  }
+  let idx = 0;
+  const index = new Map<string, number>();
+  const low = new Map<string, number>();
+  const stack: string[] = [];
+  const onStack = new Set<string>();
+  const sccs: string[][] = [];
+  const strongConnect = (v: string): void => {
+    index.set(v, idx);
+    low.set(v, idx);
+    idx += 1;
+    stack.push(v);
+    onStack.add(v);
+    for (const w of runtimeEdges.get(v) ?? []) {
+      if (!index.has(w)) {
+        strongConnect(w);
+        low.set(v, Math.min(low.get(v)!, low.get(w)!));
+      } else if (onStack.has(w)) {
+        low.set(v, Math.min(low.get(v)!, index.get(w)!));
+      }
+    }
+    if (low.get(v) === index.get(v)) {
+      const comp: string[] = [];
+      while (true) {
+        const w = stack.pop()!;
+        onStack.delete(w);
+        comp.push(w);
+        if (w === v) break;
+      }
+      if (comp.length > 1) sccs.push(comp.sort());
+    }
+  };
+  for (const v of runtimeEdges.keys()) if (!index.has(v)) strongConnect(v);
+  console.log(`Runtime import cycles (SCCs > 1): ${sccs.length}`);
+  for (const scc of sccs) {
+    violations.push(`Runtime import cycle (${scc.length} files): ${scc.join(" <-> ")}`);
+  }
 }
 
 // Validate all built-in role YAML specs parse cleanly and satisfy exit/permission contracts.
