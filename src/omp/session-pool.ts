@@ -1,4 +1,5 @@
 import { getRoleProtectedGlobs } from "../core/authority.ts";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { formatExternalSource } from "../core/external-sources.ts";
 import { hasHardExitContract } from "../core/scope.ts";
 import { sanitizeConditioningText } from "../roles/conditioning.ts";
@@ -9,7 +10,7 @@ import path from "node:path";
 import { hashFileExactSync, type SnapshotEntry } from "../core/fs.ts";
 import type { TurnTracker } from "../core/policy.ts";
 import { modelSettingsReader } from "./host-adapter.ts";
-import { assessWarmModelSwitch, type WarmModelMeta } from "./flow-payload.ts";
+import { assessWarmModelSwitch, extractModelMeta, type WarmModelMeta } from "./flow-payload.ts";
 import { modelSupportsVision, resolveModelSpec } from "../core/settings.ts";
 import type { AuthorizationPause } from "../core/graph-types.ts";
 import type {
@@ -567,3 +568,31 @@ export const lastAssistantErroredOrAborted = (session: any): boolean => {
   return Boolean(last && (last.stopReason === "error" || last.stopReason === "aborted" || last.errorMessage))
     || turnFailedOrAborted({ messages: session?.messages });
 };
+
+export async function rebindWarmSession(input: {
+  warmHandle: WarmSessionHandle; allowedTools: readonly string[]; model: any; fallbackLabel: string;
+  shouldHotSwitch: boolean; isBrainEscalation: boolean; cwd: string; disposeWarm: () => Promise<void>;
+}): Promise<{ ok: true; modelLabel: string; visionCapable: boolean | null } | { ok: false }> {
+  const { warmHandle, allowedTools, model, fallbackLabel, shouldHotSwitch, isBrainEscalation, cwd, disposeWarm } = input;
+  const session = warmHandle.session;
+  if (typeof session.setActiveTools === "function") {
+    try { await session.setActiveTools([...allowedTools]); }
+    catch (err) {
+      recordDiagnostic("session:warm_rebind", "Warm session setActiveTools failed; falling back to fresh session", { cwd, error: err });
+      await disposeWarm(); return { ok: false };
+    }
+  }
+  let modelLabel = warmHandle.modelLabel;
+  if (shouldHotSwitch && model && typeof session.setModel === "function") {
+    try {
+      await session.setModel(model);
+      modelLabel = formatResolvedModelLabel(model, fallbackLabel);
+      warmHandle.modelLabel = modelLabel; warmHandle.modelMeta = extractModelMeta(model);
+      warmHandle.visionCapable = modelSupportsVision(model); warmHandle.escalatedToBrain = isBrainEscalation;
+    } catch (err) {
+      recordDiagnostic("session:warm_rebind", "Warm session setModel failed; falling back to fresh session", { cwd, error: err });
+      await disposeWarm(); return { ok: false };
+    }
+  }
+  return { ok: true, modelLabel, visionCapable: warmHandle.visionCapable };
+}

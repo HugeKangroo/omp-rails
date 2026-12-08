@@ -84,7 +84,7 @@ export function invalidateNodeDeliveries(state: FlowMachineState, redispatch: Se
 function retireParkedBatches(state: FlowMachineState, dirty: ReadonlySet<string>, commands: FlowCommand[]): string[] {
   const retired: string[] = [];
   for (const pkg of Object.values(state.workPackages ?? {})) {
-    if (!dirty.has(pkg.requesterNodeId) || !pkg.joinPolicy) continue;
+    if (!dirty.has(pkg.requesterNodeId) || pkg.status === "cancelled") continue;
     pkg.status = "cancelled";
     const parent = state.nodes[pkg.requesterNodeId]!;
     parent.parkedWorkPackageIds = parent.parkedWorkPackageIds?.filter(id => id !== pkg.id);

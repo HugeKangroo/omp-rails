@@ -1,7 +1,7 @@
 export { isSqliteBusyError } from "./store-schema.ts";
 import { appendSettlement, readSettlement, type FlowSettlement } from "./store-settlements.ts";
 import { acquireRunner, ownedRunnerToken, withPublicationLease } from "./store-publication.ts";
-import { cancelWithCleanup } from "./store-cancel.ts";
+import { cancelWithCleanup, runCancelCheckpointTx } from "./store-cancel.ts";
 import { searchFlowRows, summarySelectClause } from "./store-flow-search.ts";
 import { getLatestHandoffQuery, listHandoffsQuery, saveHandoffRow } from "./store-handoff.ts";
 import { Database } from "bun:sqlite";
@@ -38,7 +38,7 @@ import {
   DEFAULT_LEASE_TTL_MS, type EpistemicRow, type HandoffRow, hasCol, hasTable, isLeaseHolderAlive, isProcessAliveWithToken,
   type JobRow, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery, type MandateRow,
   type MandateScope, MIGRATIONS, ProjectBusyError, projectDeadCheckpointAsInterrupted, type ProjectFlowLease, runAcquireProjectLeaseTx,
-  runAppendFlowSteerTx, runCancelCheckpointTx, type SaveFlowCheckpointOptions, SCHEMA_INDEXES, SCHEMA_TABLES,
+  runAppendFlowSteerTx, type SaveFlowCheckpointOptions, SCHEMA_INDEXES, SCHEMA_TABLES,
   SchemaVersionTooNewError, type SettlementOutboxSeed, toArtifact, toEpistemicItem, toFlowCheckpoint, toHandoff, toJob, toLease, toMandate,
 } from "./store-schema.ts";
 import type {

@@ -23,12 +23,14 @@ import { type ActiveTurnBindings, captureConsultationSourceArtifacts, formatReso
 import { schemaKit } from "./tools.ts";
 
 export async function resolveForwardedHostTools(input: {
-  pi: any; hostCtx?: any; allowedTools: readonly string[]; providedNames: ReadonlySet<string>;
+  pi: any; hostCtx?: any; execCwd?: string; allowedTools: readonly string[]; providedNames: ReadonlySet<string>;
 }): Promise<{ tools: any[]; unavailableExpected: string[] }> {
-  const { pi, hostCtx, allowedTools, providedNames } = input;
+  const { pi, hostCtx, execCwd, allowedTools, providedNames } = input;
   const allHost: any[] = Array.isArray(pi?.getAllTools?.()) ? pi.getAllTools() : [];
   const builtins = new Set<string>(Object.keys(pi?.pi?.BUILTIN_TOOLS ?? {}));
   const allowedSet = new Set(allowedTools);
+  const hostCwd = typeof hostCtx?.cwd === "string" && hostCtx.cwd.trim() ? path.resolve(hostCtx.cwd) : null;
+  const isolatedWorktree = Boolean(execCwd && hostCwd && path.resolve(execCwd) !== hostCwd);
   const tools: any[] = [], loaded = new Set<string>(), expected = new Set<string>();
   for (const raw of allHost) {
     if (!raw || typeof raw !== "object" || typeof raw.name !== "string") continue;
@@ -39,6 +41,11 @@ export async function resolveForwardedHostTools(input: {
     expected.add(name);
     if (typeof raw.execute === "function") { tools.push(raw); loaded.add(name); continue; }
     if (typeof hostCtx?.invokeTool === "function") {
+      // Never forward non-readonly hostCtx.invokeTool proxies into an isolated worktree:
+      // hostCtx executes against the main workspace cwd, which would silently bypass worktree isolation.
+      const explicitlyReadOnly = (raw.readOnlyHint === true || raw.annotations?.readOnlyHint === true)
+        && raw.destructiveHint !== true && raw.annotations?.destructiveHint !== true;
+      if (isolatedWorktree && !explicitlyReadOnly) continue;
       tools.push({
         name, label: raw.label ?? name, description: raw.description ?? name,
         parameters: raw.parameters ?? { type: "object", properties: {} },

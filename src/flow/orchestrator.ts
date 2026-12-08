@@ -273,9 +273,12 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
   const evalBound = evaluateRoleBoundaryViolations({ cwd: input.cwd, role: input.role, before, after, beforeIntegrity, observedCalls: outcome.observedCalls, concurrentPeerWritableGlobs: input.concurrentPeerWritableGlobs });
   const allViolations = [...new Set([...(outcome.boundaryViolations ?? []), ...evalBound.violations])].sort();
   if (allViolations.length > 0) {
-    const protHits = findProtectedViolations(input.cwd, before, protGlobs, after).filter((p) => allViolations.includes(p)), selfWritten = new Map<string, string | null>();
+    const grantedPaths = input.role.permissions.grantedPaths;
+    const protHits = findProtectedViolations(input.cwd, before, protGlobs, after, grantedPaths).filter((p) => allViolations.includes(p)), selfWritten = new Map<string, string | null>();
     for (const c of outcome.observedCalls ?? []) for (const [p, dig] of Object.entries(c.writtenDigests ?? {})) if (allViolations.includes(p)) selfWritten.set(p, dig);
-    if (protHits.length > 0 && (protSnap.size > 0 || selfWritten.size > 0)) restoreProtectedFiles(input.cwd, before, after, protGlobs, protSnap, selfWritten);
+    if (protHits.length > 0 && (protSnap.size > 0 || selfWritten.size > 0)) {
+      restoreProtectedFiles(input.cwd, before, after, protGlobs, protSnap, selfWritten, grantedPaths);
+    }
     const label = protHits.length > 0 ? "modified protected paths" : "violated workspace boundaries";
     const subNote = evalBound.nestedSubprojects.length > 0 ? `; nested subproject(s): ${evalBound.nestedSubprojects.join(", ")}` : "";
     const findings = input.flowId && !input.store.isClosed() ? input.store.listFlowBoardEvents(input.flowId).filter((e) => e.kind === "finding").slice(-3).map((e) => e.text.trim()).filter(Boolean) : [];

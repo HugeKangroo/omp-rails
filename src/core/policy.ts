@@ -8,7 +8,7 @@ import path from "node:path";
 import type { ConsultationRecord, HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
 import { extractExternalSourcesFromTool, extractSubagentReceiptMeta, extractTruncationMeta } from "./external-sources.ts";
 import {
-  captureReadToolDigests, computeSnapshotFingerprint, DEFAULT_SKIP_DIRS, isExplicitBashWriteTarget,
+  captureReadToolDigests, computeSnapshotFingerprint, DEFAULT_SKIP_DIRS, isConfigIntegrityPath, isExplicitBashWriteTarget,
   matchesGlobList, resolveSafeTargetRealpath, resolveWorkspaceRealpath,
   snapshotConfigIntegrity, snapshotSinglePathSync, snapshotWorkspace, type SnapshotEntry,
 } from "./fs.ts";
@@ -194,12 +194,20 @@ function staticPrefixOfGlob(raw: string): string {
   return segs.join("/");
 }
 
-function validateWriteTarget(cwd: string, rawTarget: string, role: RoleSpec): { block: boolean; reason?: string } {
+function validateWriteTarget(cwd: string, rawTarget: string, role: RoleSpec, mode: "foreground" | "stage" = "stage"): { block: boolean; reason?: string } {
   const writable = role.permissions.writable, protectedGlobs = role.permissions.protected ?? [];
   const grantedPaths = role.permissions.grantedPaths;
+  const hasExplicitBoundary = hasWriteBoundary(role);
+  const enforceWorkspaceEscape = hasExplicitBoundary || mode === "stage";
   if (!GLOB_META.test(rawTarget)) {
     const resolved = resolveSafeTargetRealpath(cwd, rawTarget);
-    if (resolved.escapesWorkspace) return { block: true, reason: `Path "${rawTarget}" escapes the workspace boundary.` };
+    if (resolved.escapesWorkspace) {
+      if (enforceWorkspaceEscape) return { block: true, reason: `Path "${rawTarget}" escapes the workspace boundary.` };
+      return { block: false };
+    }
+    if (resolved.relPath !== "" && isConfigIntegrityPath(resolved.relPath)) {
+      return { block: true, reason: `Path "${resolved.relPath}" is a protected host configuration path and cannot be modified.` };
+    }
     if (resolved.relPath !== "" && !isExistingDir(resolved.resolvedPath)) {
       if (grantedPaths?.includes(resolved.relPath)) return { block: false };
       if (matchesGlobList(resolved.relPath, protectedGlobs)) return { block: true, reason: `Path "${resolved.relPath}" is protected for role "${role.id}".` };
@@ -215,9 +223,19 @@ function validateWriteTarget(cwd: string, rawTarget: string, role: RoleSpec): { 
   for (const seg of restSegs) { if (GLOB_META.test(seg)) break; staticSegs.push(seg); }
   const prefixTarget = rootLead ? `${rootLead}${staticSegs.join("/")}` : (staticSegs.join("/") || ".");
   const resolvedBase = resolveSafeTargetRealpath(cwd, prefixTarget);
-  if (resolvedBase.escapesWorkspace) return { block: true, reason: `Path "${rawTarget}" escapes the workspace boundary.` };
+  if (resolvedBase.escapesWorkspace) {
+    if (enforceWorkspaceEscape) return { block: true, reason: `Path "${rawTarget}" escapes the workspace boundary.` };
+    return { block: false };
+  }
   const subRoot = resolvedBase.relPath;
-  if (!subRoot) return { block: true, reason: `Role "${role.id}" restricts write paths; "${rawTarget}" must target a bounded subdirectory or file.` };
+  if (subRoot && (subRoot === ".omp" || isConfigIntegrityPath(subRoot))) {
+    return { block: true, reason: `Target "${rawTarget}" overlaps protected host configuration path "${subRoot}".` };
+  }
+  if (!subRoot) {
+    if (!hasExplicitBoundary) return { block: false };
+    return { block: true, reason: `Role "${role.id}" restricts write paths; "${rawTarget}" must target a bounded subdirectory or file.` };
+  }
+  if (!hasExplicitBoundary) return { block: false };
 
   const tailSegs = restSegs.slice(staticSegs.length);
   const fullTargetGlob = tailSegs.length > 0 ? `${subRoot}/${tailSegs.join("/")}` : `${subRoot}/**`;
@@ -345,11 +363,16 @@ export function checkToolCallAllowed(
     }
     return { block: false };
   }
-  if (!WRITE_TOOLS[event.toolName] || !boundary) return { block: false };
+  if (!WRITE_TOOLS[event.toolName]) return { block: false };
   if (role.permissions.writable?.length === 0) return { block: true, reason: addFgHint(`Role "${role.id}" is read-only; write operations are not permitted.`) };
   const { targets: rawTargets, invalid } = extractRawWriteTargets(event.toolName, event.input);
-  if (invalid || rawTargets.length === 0) return { block: true, reason: addFgHint(`Role "${role.id}" restricts write paths and could not verify target path for "${event.toolName}".`) };
-  for (const rawTarget of rawTargets) { const res = validateWriteTarget(cwd, rawTarget, role); if (res.block) return { block: true, reason: res.reason ? addFgHint(res.reason) : undefined }; }
+  if (invalid || (boundary && rawTargets.length === 0)) {
+    return { block: true, reason: addFgHint(`Role "${role.id}" restricts write paths and could not verify target path for "${event.toolName}".`) };
+  }
+  for (const rawTarget of rawTargets) {
+    const res = validateWriteTarget(cwd, rawTarget, role, mode);
+    if (res.block) return { block: true, reason: res.reason ? addFgHint(res.reason) : undefined };
+  }
   return { block: false };
 }
 

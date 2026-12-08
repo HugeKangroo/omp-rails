@@ -270,16 +270,16 @@ export function buildDecisionTrailViewLines(cwd: string, flowId: string | null, 
   let audit: ReturnType<typeof auditDecisionTrail>;
   try { audit = read(flowId); }
   catch (error) { return wrapPlainText(`决策审计不可用 · ${String(error)}`, w, 3).map((l) => pen.fg("error", l)); }
-  if (!audit.exists) return [pen.muted("尚未生成决策审计轨迹 (decisions.tsv)"), ...wrapPlainText(`预期路径: ${audit.path}`, w, 2).map((l) => pen.dim(l))];
+  if (!audit.exists) return [pen.muted("尚未生成决策审计轨迹 (decisions.tsv)"), ...wrapPlainText(`预期路径: ${audit.path}`, w, Infinity).map((l) => pen.dim(l))];
   const counts = "执行记录匹配 " + (audit.recordedExecutions ?? 0) + " 项，含失败 " + (audit.recordedFailures ?? 0) + " 项";
   const badge = !audit.rows.length ? pen.muted("无可核验记录") : audit.ok ? pen.fg("success", `✓ 审计通过 (${audit.rows.length} 条)`) : pen.fg("warning", `⚠ ${audit.issues.length} 项异常 (${audit.rows.length} 条)`);
-  const out = [`${pen.section("决策轨迹")} · ${badge}`, ...wrapPlainText(counts, w, 2).map((l) => pen.muted(l)), ...wrapPlainText(`路径: ${audit.path}`, w, 2).map((l) => pen.dim(l)), ""];
+  const out = [`${pen.section("决策轨迹")} · ${badge}`, ...wrapPlainText(counts, w, 4).map((l) => pen.muted(l)), ...wrapPlainText(`路径: ${audit.path}`, w, Infinity).map((l) => pen.dim(l)), ""];
   for (const r of audit.rows.slice(-25)) {
     const clk = formatLocalClock(r.ts);
     const prefix = clk ? `${pen.dim(clk)} ` : "";
-    out.push(...wrapPlainText(`${prefix}[${r.phase}] ${r.decision} → ${r.result} | why=${r.why} | ev=${r.evidence}`, w, 3));
+    out.push(...wrapPlainText(`${prefix}[${r.phase}] ${r.decision} → ${r.result} | why=${r.why} | ev=${r.evidence}`, w, Infinity));
   }
-  for (const iss of audit.issues.slice(0, 5)) out.push(...wrapPlainText(`! L${iss.line}: ${iss.reason}`, w, 2).map((l) => pen.fg("error", l)));
+  for (const iss of audit.issues.slice(0, 10)) out.push(...wrapPlainText(`! L${iss.line}: ${iss.reason}`, w, Infinity).map((l) => pen.fg("error", l)));
   return out;
 }
 
@@ -292,10 +292,10 @@ export function buildTechnicalDetailsLines(item: FlowTaskEntry, width: number, t
     ...buildDecisionTrailViewLines(item.cwd, snap.flowId, w, audit, theme),
     "",
     pen.section(`技术诊断 · Flow: ${snap.flowId ?? "(无)"}`),
-    ...wrapPlainText(`工作目录: ${item.cwd}`, w, 2).map((l) => pen.muted(l)),
-    ...(startLabel ? [pen.dim(`开始时间: ${startLabel}`)] : []),
-    ...(updateLabel ? [pen.dim(`更新时间: ${updateLabel}`)] : []),
-    pen.muted(`专员链: ${snap.roleChain.join(" → ") || "(无)"}`),
+    ...wrapPlainText(`工作目录: ${item.cwd}`, w, Infinity).map((l) => pen.muted(l)),
+    ...(startLabel ? wrapPlainText(`开始时间: ${startLabel}`, w, 3).map((l) => pen.dim(l)) : []),
+    ...(updateLabel ? wrapPlainText(`更新时间: ${updateLabel}`, w, 3).map((l) => pen.dim(l)) : []),
+    ...wrapPlainText(`专员链: ${snap.roleChain.join(" → ") || "(无)"}`, w, 4).map((l) => pen.muted(l)),
   ];
   if (snap.graphSnapshot?.waves.length) {
     out.push(`波次概览: ${renderWaveOverviewBar(snap.graphSnapshot, Math.max(16, w - 10), theme)}`);
@@ -303,13 +303,15 @@ export function buildTechnicalDetailsLines(item: FlowTaskEntry, width: number, t
   if (snap.graphSnapshot?.nodes.length) out.push("", ...renderGraphNodeInspectorSection(snap.graphSnapshot, w));
   const targetStage = item.stage ?? snap.stages.find((s) => s.stageId === snap.activeStageId) ?? snap.stages.at(-1);
   if (targetStage) {
-    out.push("", pen.section(`阶段明细: ${targetStage.roleId} (${targetStage.modelLabel}) · R${targetStage.round} · [${targetStage.status}]`));
+    out.push("", ...wrapPlainText(pen.section(`阶段明细: ${targetStage.roleId} (${targetStage.modelLabel}) · R${targetStage.round} · [${targetStage.status}]`), w, 3));
     if (targetStage.envelope?.artifacts.length) {
-      for (const a of targetStage.envelope.artifacts) out.push(pen.muted(`  📦 ${a.path} [${a.role}] (${a.sha256.slice(0, 8)})`));
+      for (const a of targetStage.envelope.artifacts) {
+        out.push(...wrapPlainText(`  📦 ${a.path} [${a.role}] (${a.sha256.slice(0, 8)})`, w, Infinity).map((l) => pen.muted(l)));
+      }
     }
     const transcriptPath = targetStage.transcriptPath ?? targetStage.envelope?.transcriptPath;
     if (transcriptPath) {
-      out.push(pen.dim(`对话日志: ${transcriptPath}`));
+      out.push(...wrapPlainText(`对话日志: ${transcriptPath}`, w, Infinity).map((l) => pen.dim(l)));
     }
   }
   return out;

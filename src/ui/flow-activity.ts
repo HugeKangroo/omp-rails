@@ -208,9 +208,9 @@ export function renderActivityDetailLines(
     ? `实时执行中 · ${formatLocalClock(row.timestamp)}`
     : `${formatLocalDateTime(row.timestamp) || "未知时间"}${row.timestamp ? ` (${formatRelativeAge(row.timestamp)})` : ""}`;
   const out: string[] = [
-    `${pen.fg(row.tone, row.glyph)} ${pen.bold(truncateDisplay(`${row.speaker}${row.badge ? ` · ${row.badge}` : ""}`, Math.max(10, w - 3)))}`,
-    pen.dim(truncateDisplay(`${timeText} · ${row.projectLabel}`, w)),
-    ...wrapPlainText(`所属任务: ${row.taskGoal}`, w, 2).map((l) => pen.muted(l)),
+    ...wrapPlainText(`${pen.fg(row.tone, row.glyph)} ${pen.bold(`${row.speaker}${row.badge ? ` · ${row.badge}` : ""}`)}`, w, 4),
+    ...wrapPlainText(`${timeText} · ${row.projectLabel}`, w, 4).map((l) => pen.dim(l)),
+    ...wrapPlainText(`所属任务: ${row.taskGoal}`, w, 6).map((l) => pen.muted(l)),
   ];
 
   const stage = row.stage;
@@ -229,7 +229,7 @@ export function renderActivityDetailLines(
       "",
       stageBadge?.isCoordNode ? pen.strong("accent", "待总秘书确认") : `${pen.strong("warning", "待你拍板")} ${pen.dim("(主会话答复)")}`,
     );
-    for (const q of activeStageQuestions.slice(0, 4)) out.push(...wrapPlainText(`  ? ${q}`, w, 3));
+    for (const q of activeStageQuestions) out.push(...wrapPlainText(`  ? ${q}`, w, Infinity));
   }
 
   if (row.call) {
@@ -238,16 +238,16 @@ export function renderActivityDetailLines(
       ? pen.fg("warning", "未执行（输出截断）")
       : row.call.isError ? pen.fg("error", "执行失败") : pen.fg("success", "执行成功");
     out.push(`${pen.muted("工具:")} ${row.call.toolName} · ${outcome}`);
-    if (row.call.command) out.push(...wrapPlainText(`命令: ${row.call.command}`, w, 3).map((l) => pen.dim(l)));
+    if (row.call.command) out.push(...wrapPlainText(`命令: ${row.call.command}`, w, Infinity).map((l) => pen.dim(l)));
     if (row.call.touchedPaths.length > 0) {
-      out.push(...wrapPlainText(`涉及路径: ${row.call.touchedPaths.slice(0, 6).join(", ")}`, w, 2).map((l) => pen.muted(l)));
+      out.push(...wrapPlainText(`涉及路径: ${row.call.touchedPaths.slice(0, 20).join(", ")}`, w, Infinity).map((l) => pen.muted(l)));
     }
     if (typeof row.call.exitCode === "number") out.push(pen.dim(`退出码: ${row.call.exitCode}`));
-    out.push("", pen.section("调用摘要"), ...wrapPlainText(row.call.summary || describeToolCallPlain(row.call), w, 6));
+    out.push("", pen.section("调用摘要"), ...wrapPlainText(row.call.summary || describeToolCallPlain(row.call), w, Infinity));
   } else if (row.entry?.text) {
-    out.push("", pen.section("事件内容"), ...wrapPlainText(row.entry.text, w, 8));
+    out.push("", pen.section("事件内容"), ...wrapPlainText(row.entry.text, w, Infinity));
   } else if (row.isLive) {
-    out.push("", pen.section("当前正在"), ...wrapPlainText(`⚙ ${row.summary}`, w, 4).map((l) => pen.fg("accent", l)));
+    out.push("", pen.section("当前正在"), ...wrapPlainText(`⚙ ${row.summary}`, w, Infinity).map((l) => pen.fg("accent", l)));
   }
 
   if (stage && stageBadge) {
@@ -255,33 +255,37 @@ export function renderActivityDetailLines(
     const startClock = formatLocalClock(stage.startedAt);
     out.push("", pen.section("阶段上下文"));
     out.push(
-      `${pen.fg(stageBadge.color, `${stageBadge.glyph} ${stageBadge.label}`)}${pen.dimSep}${pen.muted(stage.modelLabel)}`
-      + `${dur ? `${pen.dimSep}${pen.dim(dur)}` : ""}${startClock ? `${pen.dimSep}${pen.dim(`${startClock} 开始`)}` : ""}`,
+      ...wrapPlainText(
+        `${pen.fg(stageBadge.color, `${stageBadge.glyph} ${stageBadge.label}`)}${pen.dimSep}${pen.muted(stage.modelLabel)}`
+        + `${dur ? `${pen.dimSep}${pen.dim(dur)}` : ""}${startClock ? `${pen.dimSep}${pen.dim(`${startClock} 开始`)}` : ""}`,
+        w,
+        4,
+      ),
     );
     if (stage.activeTool && !row.isLive) {
-      out.push(...wrapPlainText(`当前正在: ${stage.activeTool}`, w, 2).map((l) => pen.fg("accent", l)));
+      out.push(...wrapPlainText(`当前正在: ${stage.activeTool}`, w, Infinity).map((l) => pen.fg("accent", l)));
     }
-    if (stage.hostError) out.push(...wrapPlainText(`异常: ${stage.hostError}`, w, 3).map((l) => pen.fg("error", l)));
+    if (stage.hostError) out.push(...wrapPlainText(`异常: ${stage.hostError}`, w, Infinity).map((l) => pen.fg("error", l)));
     if (stage.envelope?.questionsForUser?.length && activeStageQuestions.length === 0) {
       const qTitle = stageBadge.isCancelledUnanswered ? "中止前未答复的问题"
         : (stageBadge.isCoordNode ? "历史向总秘书确认（已答复）" : "历史确认问题（已答复）");
       out.push("", pen.muted(qTitle));
-      for (const q of stage.envelope.questionsForUser.slice(0, 4)) out.push(...wrapPlainText(`  • ${q}`, w, 3).map((l) => pen.dim(l)));
+      for (const q of stage.envelope.questionsForUser) out.push(...wrapPlainText(`  • ${q}`, w, Infinity).map((l) => pen.dim(l)));
     }
     if (!row.call && stage.calls.length > 0) {
       out.push("", pen.section(`操作记录 (${formatToolCallCountLabel(stage.calls)})`));
-      for (const c of stage.calls.slice(-6)) {
+      for (const c of stage.calls.slice(-12)) {
         const clk = formatLocalClock(c.timestamp);
         const line = `${clk ? `${pen.dim(clk)}  ` : ""}${describeToolCallPlain(c)}`;
-        out.push(...wrapPlainText(line, w, 2));
+        out.push(...wrapPlainText(line, w, 6));
       }
     }
     if (stage.envelope?.artifacts.length) {
       out.push("", pen.section("产出文件"));
-      for (const a of stage.envelope.artifacts.slice(-5)) out.push(pen.muted(`  • ${a.path}`));
+      for (const a of stage.envelope.artifacts) out.push(...wrapPlainText(`  • ${a.path}`, w, Infinity).map((l) => pen.muted(l)));
     }
     const summary = stage.envelope?.summary ?? stage.envelope?.feedbackForUpstream ?? stage.assistantText;
-    if (summary && !row.call) out.push("", pen.section("阶段小结"), ...wrapPlainText(summary, w, 6));
+    if (summary && !row.call) out.push("", pen.section("阶段小结"), ...wrapPlainText(summary, w, Infinity));
   }
 
   return out;

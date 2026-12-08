@@ -136,7 +136,7 @@ export function renderGraphNodeInspectorSection(graph: FlowGraphSnapshot, rightW
     const tagStr = tags.length > 0 ? ` [${tags.join(",")}]` : "";
     out.push(` ${glyph} W${n.waveIndex} ${n.nodeId} (${kindLabel})${tagStr}`);
     if (n.writableScope?.length) {
-      out.push(...wrapPlainText(`   scope: ${n.writableScope.join(", ")}`, Math.max(16, rightW - 2), 2));
+      out.push(...wrapPlainText(`   scope: ${n.writableScope.join(", ")}`, Math.max(16, rightW - 2), Infinity));
     }
   }
   if (graph.mergedRef) {

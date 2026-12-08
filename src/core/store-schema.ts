@@ -455,7 +455,11 @@ export function mutateSnapshotForCancel(snapshotJson: string, ts: string): strin
   const stages = (Array.isArray(snap.stages) ? [...(snap.stages as FlowStageTrace[])] : []).map((st) => st.status === "running" ? { ...st, status: "aborted" as const, endedAt: ts, activeTool: null } : st);
   const entries = Array.isArray(snap.entries) ? [...(snap.entries as RoomEntry[])] : [];
   entries.push({ id: `user-db-cancel-${entries.length + 1}`, side: "right", speaker: "你", badge: "中止", tone: "warning", text: "停止当前协作 Flow", timestamp: ts });
-  return JSON.stringify({ ...snap, status: "cancelled", activeStageId: null, endedAt: ts, reason: "已由用户取消", stages, entries });
+  const rawGraph = snap.graphSnapshot && typeof snap.graphSnapshot === "object" ? (snap.graphSnapshot as Record<string, unknown>) : null;
+  const graphSnapshot = rawGraph && Array.isArray(rawGraph.nodes)
+    ? { ...rawGraph, nodes: rawGraph.nodes.map((n: any) => (n?.status === "running" ? { ...n, status: "cancelled", activeStageId: null, sessionResidency: "disposed" } : n)) }
+    : rawGraph;
+  return JSON.stringify({ ...snap, status: "cancelled", activeStageId: null, endedAt: ts, reason: "已由用户取消", stages, entries, ...(graphSnapshot ? { graphSnapshot } : {}) });
 }
 export function projectDeadCheckpointAsInterrupted(cp: PersistedFlowCheckpoint): PersistedFlowCheckpoint {
   if (cp.status !== "running") return cp;
@@ -571,27 +575,4 @@ export function runAppendFlowSteerTx(db: Database, flowId: string, steer: SteerI
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(norm.steerId, flowId, norm.text, norm.targetRole ?? null,
     norm.source ?? null, norm.evidenceRef ?? null, norm.replyTo ? JSON.stringify(norm.replyTo) : null, norm.createdAt);
   return toFlowSteer(db.query("SELECT * FROM flow_steers WHERE steer_id = ?").get(norm.steerId) as SteerRow);
-}
-export interface CancelCheckpointGuard { expectedStatus?: string; expectedUpdatedAt?: string | null; expectedStateVersion?: number }
-export function runCancelCheckpointTx(db: Database, flowId: string, ts: string, expectedLeaseToken?: string | null, guard?: CancelCheckpointGuard): { cancelled: boolean; checkpoint: PersistedFlowCheckpoint | null; reason?: string } {
-  const row = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown> | null;
-  if (!row) return { cancelled: false, checkpoint: null, reason: `Unknown flowId "${flowId}".` };
-  const cp = toFlowCheckpoint(row, listFlowSteersQuery(db, flowId));
-  const deadRunning = cp.status === "running" && (cp.ownerPid == null || !isProcessAliveWithToken(cp.ownerPid, cp.ownerStartToken));
-  const presentedStatus = deadRunning ? "interrupted" : cp.status;
-  if (guard?.expectedStatus && presentedStatus !== guard.expectedStatus && cp.status !== guard.expectedStatus) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" status changed (${guard.expectedStatus} -> ${cp.status}); cancel aborted.` };
-  if (guard?.expectedUpdatedAt && cp.updatedAt !== guard.expectedUpdatedAt) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" updated concurrently; cancel aborted.` };
-  if (guard?.expectedStateVersion !== undefined && cp.stateVersion !== guard.expectedStateVersion) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" version changed (${guard.expectedStateVersion} -> ${cp.stateVersion}); cancel aborted.` };
-  const recoverable = canDiscard(cp.status, blockedOrigin(cp.status, cp.machineStateJson));
-  if (!recoverable && !deadRunning) return { cancelled: false, checkpoint: cp, reason: `Flow "${flowId}" cannot be checkpoint-cancelled while in status "${cp.status}".` };
-  const leases = db.query("SELECT * FROM project_leases WHERE flow_id = ?").all(flowId) as LeaseRow[];
-  for (const lease of leases) {
-    if ((isLeaseHolderAlive(lease) || isLiveOwnerTtlTakeover(lease)) && (!expectedLeaseToken || lease.lease_token !== expectedLeaseToken)) {
-      return { cancelled: false, checkpoint: cp, reason: 'Flow "' + flowId + '" is actively owned by another runner.' };
-    }
-  }
-  db.query("DELETE FROM project_leases WHERE flow_id = ?").run(flowId);
-  const nextVer = Number(row.state_version ?? 0) + 1;
-  db.query("UPDATE flow_runs SET status = 'cancelled', cancelled_from_status = ?, owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, state_version = ?, snapshot_json = ?, updated_at = ? WHERE flow_id = ?").run(cp.status, nextVer, mutateSnapshotForCancel(cp.snapshotJson, ts), ts, flowId);
-  return { cancelled: true, checkpoint: toFlowCheckpoint(db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown>, listFlowSteersQuery(db, flowId)) };
 }

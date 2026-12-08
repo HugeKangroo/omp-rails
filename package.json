@@ -139,6 +139,7 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test test/unit",
     "check:loc": "bun run scripts/check-loc.ts",
+    "check:e2e": "bun run scripts/verify-release-gate.ts",
     "check": "bun run typecheck && bun run check:loc && bun run test",
     "probe:phase0": "bun run scripts/phase0-probe.ts",
     "verify:omp": "bun run scripts/verify-omp-e2e.ts",

@@ -3,7 +3,7 @@ import { requireRecovery } from "./recovery.ts";
 import { bindMergeResolver } from "./graph.ts";
 import { gateReceipt } from "./gate-receipt.ts";
 import { awaitResolution, resolutionFailure, spawnResolver } from "./merge-resolution.ts";
-import { applyAuthorizationDecision, applyAuthorizationPause, authorizationDecision, proxyHumanOnlyReason } from "./auth-pause.ts";
+import { applyAuthorizationDecision, applyAuthorizationPause, authorizationDecision, consumeTemporaryGrants, proxyHumanOnlyReason } from "./auth-pause.ts";
 import { beginApprovedSegment, budgetDecision, getBudgetPause, migrateBudgetPause } from "./budget-pause.ts";
 import { recordEventUsage } from "./usage-ledger.ts";
 import type { FlowCommand, FlowEvent, FlowGraphSpec, FlowMachineState, FlowNodeRuntime, GraphValidationResult } from "../core/graph-types.ts";
@@ -389,6 +389,7 @@ export function transitionFlow(
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return unchanged();
       const rt = next.nodes[event.nodeId]!;
       delete rt.proxyAnswerCount;
+      consumeTemporaryGrants(next, nowIso, event.nodeId);
       if (rt.resolution) rt.resolution = { ...rt.resolution, publication: undefined };
       rt.status = "succeeded"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastHandoff = event.handoff; rt.lastHandoffId = event.handoff.id;
       rt.lastError = null; rt.lastRepairFeedback = null; rt.questionsForUser = []; rt.escalatedModel = null;

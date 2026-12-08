@@ -348,7 +348,7 @@ export function formatFlowEventReport(
       const targetNode = waitingNodes.length > 1 ? ', nodeId="<eligible nodeId>"' : "";
       lines.push(
         `[${eligible.join(", ")}] A single coordinator answer is allowed with mechanically verifiable evidence from the mandate, workspace or a prior handoff.`,
-        `Use enhance_flow_control(action="resume", flowId=${JSON.stringify(flowId)}, cwd=${JSON.stringify(targetWs.cwd)}${targetNode}, questionKey=${JSON.stringify(frozenQuestionKey)},`,
+        `Use enhance_flow_control(action="resume", flowId=${JSON.stringify(flowId)}${targetNode}, questionKey=${JSON.stringify(frozenQuestionKey)},`,
         ' message="<answer>", proxyBasis="<user_mandate|workspace_file|prior_handoff>", evidenceRef="<verified reference>") and briefly tell the user.',
       );
     } else if (eligible.length) {

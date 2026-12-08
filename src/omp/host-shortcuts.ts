@@ -1,11 +1,13 @@
 import { recordDiagnostic } from "../core/diagnostics.ts";
+import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import { isCheckpointResumable } from "../flow/state.ts";
 import { executePauseFlow } from "./flow-control.ts";
 import { extractIncomingHostInput } from "./flow-input-sync.ts";
 import { resumeFlow } from "./flow-resume.ts";
 import type { OmpComposerKeyEvent } from "./host-adapter.ts";
-import { collectResumableFlowCandidates } from "./hub-helpers.ts";
 import type { WorkspaceHub } from "./hub.ts";
+
+const DIRECT_F5_RESUME_STATUSES = new Set(["interrupted", "failed", "blocked"]);
 
 const PAUSE_SLASH_CMD_RE = /^\/pause(?:\s+([\s\S]*))?$/i;
 
@@ -96,41 +98,47 @@ export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any): (() => voi
     } catch {
       return false;
     }
-    // Single-project single-active-Flow: inspect only the current project.
-    const candidates = collectResumableFlowCandidates([originWs]);
-    if (candidates.length === 0) return false;
+    // Single-project single-active-Flow: inspect ONLY the current/latest Flow of this project.
+    // Never interrupt a running Flow, never resurrect a cancelled Flow, and never dig past a newer
+    // completed/cancelled Flow to resurrect an older historical failure.
+    const liveSnap = originWs.room.getSnapshot();
+    if (originWs.room.hasActiveLeaseOwnership() && liveSnap.status === "running") return false;
+    if (originWs.store.isClosed()) return false;
+    const rawLatest = originWs.store.listFlowCheckpoints(1)[0] ?? null;
+    if (!rawLatest) return false;
+    const latest = projectDeadCheckpointAsInterrupted(rawLatest);
+
+    if (latest.status === "waiting_input") {
+      notifyUser(ctx, `⏸ 任务 ${latest.flowId} 正等待你在主会话拍板/回复，无法按 F5 跳过。请直接输入回复或打开 /flow 查看详情。`, "warning");
+      return true;
+    }
+    if (!DIRECT_F5_RESUME_STATUSES.has(latest.status) || !isCheckpointResumable(latest)) return false;
 
     if (resuming) {
       notifyUser(ctx, "正在续跑后台任务，请稍候…", "info");
       return true;
     }
-    const cand = candidates[0]!;
-    if (cand.status === "waiting_input") {
-      notifyUser(ctx, `⏸ 任务 ${cand.flowId} 正等待你在主会话拍板/回复，无法按 F5 跳过。请直接输入回复或打开 /flow 查看详情。`, "warning");
-      return true;
-    }
-    const cp = !originWs.store.isClosed() ? originWs.store.getFlowCheckpoint(cand.flowId) : null;
-    if (!cp || !isCheckpointResumable(cp)) return false;
+    const flowId = latest.flowId;
 
     resuming = true;
-    notifyUser(ctx, `▶ 正在续跑后台任务 ${cand.flowId}…`, "info");
+    notifyUser(ctx, `▶ 正在续跑后台任务 ${flowId}…`, "info");
     void resumeFlow({
       hub, originWs, ctx, activeRole: null,
-      source: { kind: "drawer", version: cp.stateVersion },
-      params: { flowId: cand.flowId },
+      source: { kind: "drawer", version: latest.stateVersion },
+      params: { flowId },
       toolResult: (value) => value,
     }).then(
       (res: any) => {
         if (res?.resumed === true) {
-          notifyUser(ctx, `▶ 已续跑后台任务 ${cand.flowId}（后台执行中，输入 /flow 查看实时动态）`, "info");
+          notifyUser(ctx, `▶ 已续跑后台任务 ${flowId}（后台执行中，输入 /flow 查看实时动态）`, "info");
         } else {
           const reason = res?.error ?? res?.reason ?? "未能确认续跑，请查看 /flow 状态";
-          notifyUser(ctx, `⚠ 未能续跑 ${cand.flowId}: ${reason}`, "warning");
+          notifyUser(ctx, `⚠ 未能续跑 ${flowId}: ${reason}`, "warning");
         }
       },
       (err: unknown) => {
-        recordDiagnostic("shortcut:f5", `Failed to resume Flow ${cand.flowId} via F5 shortcut`, { cwd: originWs.cwd, error: err });
-        notifyUser(ctx, `⚠ 续跑 ${cand.flowId} 失败: ${err instanceof Error ? err.message : String(err)}`, "warning");
+        recordDiagnostic("shortcut:f5", `Failed to resume Flow ${flowId} via F5 shortcut`, { cwd: originWs.cwd, error: err });
+        notifyUser(ctx, `⚠ 续跑 ${flowId} 失败: ${err instanceof Error ? err.message : String(err)}`, "warning");
       },
     ).finally(() => { resuming = false; });
     return true;

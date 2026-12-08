@@ -121,6 +121,7 @@ export interface FlowNodeRuntime {
 export type WorkPackageStatus = "active" | "waiting_input" | "completed" | "blocked" | "failed" | "cancelled";
 export interface WorkPackageRecord {
   id: string; requesterNodeId: string; targetRoleId: string; joinPolicy?: "all" | "any" | "judge";
+  requesterRound?: number;
   batch?: { taskIds: string[]; judgeId?: string; fingerprint: string; requesterRound: number };
   requestKey?: string; replacesPackageId?: string; replacedByPackageId?: string;
   brief: string; acceptance?: string[]; nodeIds: string[]; terminalNodeIds: string[];
@@ -155,6 +156,7 @@ export interface AuthorizationGrant {
   toolName?: string;
   paths?: string[];
   grantedAt: string;
+  consumedAt?: string;
 }
 
 export interface PendingLanding {

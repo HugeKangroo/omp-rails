@@ -298,6 +298,14 @@ export function computeSnapshotFingerprint(snapshot: ReadonlyMap<string, Snapsho
 export const computeWorkspaceFingerprint = (cwd: string, options?: SnapshotWorkspaceOptions): string => computeSnapshotFingerprint(snapshotWorkspace(cwd, options));
 export const hashFileExactSync = (fullPath: string): SnapshotEntry | null => hashFileSync(fullPath, Number.POSITIVE_INFINITY);
 
+export function isConfigIntegrityPath(relPath: string): boolean {
+  const norm = normalizeRelPath(relPath).replace(/^\/+/, "");
+  return norm === ".omp/plugin-overrides.json"
+    || norm === ".omp/enhance.yaml"
+    || norm === ".omp/enhance.yml"
+    || norm === ".omp/roles"
+    || norm.startsWith(".omp/roles/");
+}
 export function snapshotConfigIntegrity(cwd: string): Map<string, SnapshotEntry> {
   const integrity = new Map<string, SnapshotEntry>(), nowMs = Date.now();
   for (const relFile of [".omp/plugin-overrides.json", ".omp/enhance.yaml", ".omp/enhance.yml"]) {
@@ -347,10 +355,19 @@ export function findBoundaryViolations(input: FindBoundaryViolationsInput): stri
   }
   return [...violations].sort();
 }
-export function findProtectedViolations(cwd: string, before: ReadonlyMap<string, SnapshotEntry>, protectedGlobs: readonly string[], after?: ReadonlyMap<string, SnapshotEntry>): string[] {
+export function findProtectedViolations(
+  cwd: string,
+  before: ReadonlyMap<string, SnapshotEntry>,
+  protectedGlobs: readonly string[],
+  after?: ReadonlyMap<string, SnapshotEntry>,
+  grantedPaths?: readonly string[],
+): string[] {
   if (!protectedGlobs.length) return [];
+  const granted = grantedPaths?.length ? new Set(grantedPaths.map(normalizeRelPath)) : null;
   const d = diffSnapshots(before, after ?? snapshotWorkspace(cwd));
-  return [...d.added, ...d.modified, ...d.deleted].filter((rel) => matchesGlobList(rel, protectedGlobs)).sort();
+  return [...d.added, ...d.modified, ...d.deleted]
+    .filter((rel) => !granted?.has(normalizeRelPath(rel)) && matchesGlobList(rel, protectedGlobs))
+    .sort();
 }
 const MAX_PROTECTED_BACKUP_FILE_BYTES = 2 * 1024 * 1024, MAX_PROTECTED_BACKUP_TOTAL_BYTES = 32 * 1024 * 1024;
 export function snapshotProtectedFiles(cwd: string, before: ReadonlyMap<string, SnapshotEntry>, protectedGlobs: readonly string[]): Map<string, Buffer> {
@@ -364,9 +381,19 @@ export function snapshotProtectedFiles(cwd: string, before: ReadonlyMap<string, 
   }
   return backup;
 }
-export function restoreProtectedFiles(cwd: string, before: ReadonlyMap<string, SnapshotEntry>, after: ReadonlyMap<string, SnapshotEntry>, protectedGlobs: readonly string[], backup: ReadonlyMap<string, Buffer>, attributableDigests?: ReadonlyMap<string, string | null>): string[] {
+export function restoreProtectedFiles(
+  cwd: string,
+  before: ReadonlyMap<string, SnapshotEntry>,
+  after: ReadonlyMap<string, SnapshotEntry>,
+  protectedGlobs: readonly string[],
+  backup: ReadonlyMap<string, Buffer>,
+  attributableDigests?: ReadonlyMap<string, string | null>,
+  grantedPaths?: readonly string[],
+): string[] {
   if (!protectedGlobs.length || protectedGlobs.includes("**")) return [];
-  const canRb = (rel: string): boolean => !attributableDigests || (attributableDigests.has(rel) && (after.get(rel)?.sha256 ?? null) === attributableDigests.get(rel));
+  const granted = grantedPaths?.length ? new Set(grantedPaths.map(normalizeRelPath)) : null;
+  const canRb = (rel: string): boolean => !granted?.has(normalizeRelPath(rel))
+    && (!attributableDigests || (attributableDigests.has(rel) && (after.get(rel)?.sha256 ?? null) === attributableDigests.get(rel)));
   const restored: string[] = [], diff = diffSnapshots(before, after);
   for (const rel of diff.added) {
     if (matchesGlobList(rel, protectedGlobs) && canRb(rel)) {

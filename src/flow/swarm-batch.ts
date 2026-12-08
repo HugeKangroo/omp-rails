@@ -36,7 +36,7 @@ export function checkStageSubagentQuota(input: {
   for (const pkg of Object.values(state.workPackages ?? {})) {
     if (pkg.requesterNodeId !== requesterNodeId || pkg.replacedByPackageId || pkg.id === ignorePackageId) continue;
     const pkgRev = pkg.initialHandoff?.mandateRev ?? currentRev;
-    const pkgRound = pkg.batch ? pkg.batch.requesterRound : currentRound;
+    const pkgRound = pkg.batch ? pkg.batch.requesterRound : (pkg.requesterRound ?? currentRound);
     if (pkgRev !== currentRev || pkgRound !== currentRound) continue;
     used += countBatchTasks(state, pkg);
   }

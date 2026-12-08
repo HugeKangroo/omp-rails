@@ -6,8 +6,8 @@ import type {
   StageDraftEntry, StageDraftHistoryEntry,
 } from "./types.ts";
 import {
-  checkSteerWaitingVersion, WaitingFlowSteerError, CURRENT_SCHEMA_VERSION, hasCol, hasTable, type MandateRow, runAppendFlowSteerTx,
-  safeParseArray, safeParseObject, toMandate,
+  checkSteerWaitingVersion, WaitingFlowSteerError, CURRENT_SCHEMA_VERSION, hasCol, hasTable, type MandateRow,
+  parseSnapshotObjectOrThrow, runAppendFlowSteerTx, safeParseArray, safeParseObject, toMandate,
 } from "./store-schema.ts";
 
 export const MANDATE_REVISION_SCHEMA_TABLES = [
@@ -119,18 +119,20 @@ function syncFlowRunInTx(db: Database, flowId: string, nextGoal: string, reviser
   if (!hasTable(db, "flow_runs")) return false;
   const row = db.query("SELECT * FROM flow_runs WHERE flow_id = ?").get(flowId) as Record<string, unknown> | null;
   if (!row) return false;
-  const snapObj = safeParseObject<Record<string, unknown>>(String(row.snapshot_json ?? "{}")) ?? {};
+  const snapObj = parseSnapshotObjectOrThrow(String(row.snapshot_json ?? "{}"), "mandate sync");
   const nextSnap = JSON.stringify({ ...snapObj, goal: nextGoal });
   let nextSpecJson: string | null = row.graph_spec_json != null ? String(row.graph_spec_json) : null;
-  if (nextSpecJson) {
+  if (nextSpecJson && nextSpecJson.trim()) {
     const parsedSpec = safeParseObject<Record<string, unknown>>(nextSpecJson);
-    if (parsedSpec) nextSpecJson = JSON.stringify({ ...parsedSpec, goal: nextGoal });
+    if (!parsedSpec) throw new Error(`Corrupt flow graph_spec_json for "${flowId}" during mandate sync.`);
+    nextSpecJson = JSON.stringify({ ...parsedSpec, goal: nextGoal });
   }
   let nextMachineJson: string | null = row.machine_state_json != null ? String(row.machine_state_json) : null;
-  if (nextMachineJson) {
+  if (nextMachineJson && nextMachineJson.trim()) {
     const parsedMachine = safeParseObject<Record<string, unknown>>(nextMachineJson);
-    const spec = parsedMachine?.spec && typeof parsedMachine.spec === "object" ? (parsedMachine.spec as Record<string, unknown>) : null;
-    if (parsedMachine && spec) nextMachineJson = JSON.stringify({ ...parsedMachine, spec: { ...spec, goal: nextGoal } });
+    if (!parsedMachine) throw new Error(`Corrupt flow machine_state_json for "${flowId}" during mandate sync.`);
+    const spec = parsedMachine.spec && typeof parsedMachine.spec === "object" ? (parsedMachine.spec as Record<string, unknown>) : null;
+    if (spec) nextMachineJson = JSON.stringify({ ...parsedMachine, spec: { ...spec, goal: nextGoal } });
   }
   const existingRevisers = row.reviser_session_ids != null ? safeParseArray<string>(String(row.reviser_session_ids)) : [];
   const nextRevisers = reviserSessionId?.trim() && !existingRevisers.includes(reviserSessionId.trim())

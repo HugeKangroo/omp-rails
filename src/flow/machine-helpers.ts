@@ -1,3 +1,4 @@
+import { consumeTemporaryGrants } from "./auth-pause.ts";
 import { inferHumanNodeMode, resolveHumanOptionAction } from "./human-policy.ts";
 import { retainsRecoveryInputs } from "../core/flow-recovery.ts";
 import { localConcurrency } from "./swarm-batch.ts";
@@ -497,6 +498,7 @@ export function handleMandateRevised(
 ): void {
   next.spec = { ...next.spec, goal: event.goal };
   delete next.pendingAuthorization;
+  consumeTemporaryGrants(next, nowIso);
   next.reconciledMandateRev = event.mandateRev;
   next.revisionCount = (next.revisionCount ?? 0) + 1;
   next.repairRound = 0;

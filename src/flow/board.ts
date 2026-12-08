@@ -161,6 +161,8 @@ export function buildStaleMandateNodeEvent(input: {
   const targets = roots.length > 0 ? roots : [input.nodeId];
   const isNewRevision = (input.state.reconciledMandateRev ?? 0) < guard.latestMandate.rev;
   const MAX_USER_REVISIONS = 20;
+  // maxRepairRounds === 0 opts into strict single-pass execution (block instead of re-running on stale rev);
+  // when maxRepairRounds >= 1, user mandate revisions count independently against MAX_USER_REVISIONS.
   if (
     input.state.maxRepairRounds === 0
     || (isNewRevision ? (input.state.revisionCount ?? 0) >= MAX_USER_REVISIONS : input.state.repairRound >= input.state.maxRepairRounds)

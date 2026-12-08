@@ -119,7 +119,15 @@ export interface FlowVerificationProjection {
   deliveryState?: "pending_verification";
 }
 
+const EMPTY_VERIFICATION_LEDGER: AggregatedVerificationLedger = {
+  checked: [], pending: [], checks: [], openChecks: [], failedChecks: [],
+  sourceArtifacts: [], inspectedArtifacts: [], trackedArtifacts: [],
+};
+
 export function projectFlowVerification(input: FlowVerificationProjectionInput): FlowVerificationProjection {
+  if (input.status === "running") {
+    return { isRejectedAudit: false, ledger: EMPTY_VERIFICATION_LEDGER, pending: [], checked: [], failedCheckIds: [] };
+  }
   const deduped = dedupeEnvelopes(input.envelopes);
   const reusedSet = input.reusedHandoffIds
     ? (input.reusedHandoffIds instanceof Set ? input.reusedHandoffIds : new Set(input.reusedHandoffIds))

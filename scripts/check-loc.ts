@@ -1,9 +1,12 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { checkRoleExitSatisfiability } from "../src/core/authority.ts";
+import { parseRoleYaml } from "../src/roles/loader.ts";
 
 const MAX_FILE_LINES = 600;
 const WARN_LINE_LENGTH = 200;
 const MAX_LONG_LINES_RATCHET = 602; // Ratcheted after Phase 8; may only decrease, never increase
+const STALE_FLOW_CWD_PROMPT_RE = /enhance_flow_(?:start|status|steer|control)\([^)\n]*\bcwd=/;
 const PRIVATE_OMP_IMPORT =
   /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']@oh-my-pi\/[^"']+\/[^"']+["']/;
 const RELATIVE_SPECIFIER =
@@ -81,6 +84,9 @@ for (const relFile of files) {
   if (!AUTHORITY_PERMISSION_ALLOWLIST.has(relFile) && DIRECT_PERMISSIONS_FIELD_RE.test(text)) {
     violations.push(`${relFile}: reads role.permissions.* directly; use src/core/authority.ts instead`);
   }
+  if ((relFile.startsWith("omp/") || relFile.startsWith("roles/")) && STALE_FLOW_CWD_PROMPT_RE.test(text)) {
+    violations.push(`${relFile}: references removed cwd= parameter on enhance_flow_* tool instruction`);
+  }
 
   if (isRootFile) {
     if (relFile !== "entry.ts") {
@@ -135,6 +141,39 @@ if (longLines > MAX_LONG_LINES_RATCHET) {
   violations.push(
     `Lines exceeding ${WARN_LINE_LENGTH} chars (${longLines}) regressed above ratchet (${MAX_LONG_LINES_RATCHET}); format readable multi-line code instead of cramming single lines.`,
   );
+}
+
+// Validate all built-in role YAML specs parse cleanly and satisfy exit/permission contracts.
+const repoRoot = path.resolve(import.meta.dir, "..");
+const rolesDir = path.join(repoRoot, "roles");
+const collectExtFiles = (dir: string, ext: string): string[] => {
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  const walk = (cur: string): void => {
+    for (const e of readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, e.name);
+      if (e.isDirectory()) walk(full);
+      else if (e.isFile() && e.name.endsWith(ext)) out.push(full);
+    }
+  };
+  walk(dir);
+  return out.sort();
+};
+for (const roleFile of collectExtFiles(rolesDir, ".yaml")) {
+  const rel = path.relative(repoRoot, roleFile).replaceAll(path.sep, "/");
+  try {
+    const role = parseRoleYaml(readFileSync(roleFile, "utf8"), "builtin", roleFile);
+    const sat = checkRoleExitSatisfiability(role);
+    if (!sat.ok) violations.push(`${rel}: unsatisfiable role contract: ${sat.reasons.join("; ")}`);
+  } catch (err) {
+    violations.push(`${rel}: failed to parse built-in role YAML: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+for (const skillFile of collectExtFiles(path.join(repoRoot, "skills"), ".md")) {
+  const rel = path.relative(repoRoot, skillFile).replaceAll(path.sep, "/");
+  if (STALE_FLOW_CWD_PROMPT_RE.test(readFileSync(skillFile, "utf8"))) {
+    violations.push(`${rel}: references removed cwd= parameter on enhance_flow_* tool instruction`);
+  }
 }
 
 if (violations.length > 0) {

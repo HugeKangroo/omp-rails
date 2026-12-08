@@ -15,7 +15,6 @@ export function projectWaitingContext(messages: readonly Message[] | undefined, 
   let projected: Message[] | undefined, known: readonly ManagedWorkspace[] | undefined, sid: string | undefined;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg: Message = messages[i]!;
-    if (msg.role === "user") break;
     if (msg.customType !== "omp-enhance-flow-event" || typeof msg.content !== "string" || !Array.isArray(msg.details?.eventIds)) continue;
     let content = msg.content;
     for (const id of msg.details.eventIds) {

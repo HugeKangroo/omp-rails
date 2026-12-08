@@ -20,7 +20,7 @@ import {
   type ActiveTurnBindings, buildConsultationRecord, captureConsultationSourceArtifacts, countActiveAsyncJobs,
   createChildSettingsProxy, createConsultationBridge, extractSessionHostError, extractSessionUsage, FlowSessionPool,
   formatActiveConsultationPulse, formatConsultationResultPayload, formatResolvedModelLabel, inspectForegroundTurnEnd, isolateModelRegistry,
-  isRetryableHostError, isSupervisorSteerSubscribeEvent, lastAssistantErroredOrAborted, recordWarmConditioningBaseline,
+  isRetryableHostError, isSupervisorSteerSubscribeEvent, lastAssistantErroredOrAborted, rebindWarmSession, recordWarmConditioningBaseline,
   sanitizeHostError, startStallWatchdog, syncWarmConditioningDelta, turnFailedOrAborted, type WarmSessionHandle,
 } from "./session-pool.ts";
 import { projectStageContext } from "./task-anchor.ts";
@@ -313,21 +313,21 @@ export function createOmpRoleSessionRunner(
       bindings.modelLabel = modelLabel; bindings.visionCapable = warmHandle ? warmHandle.visionCapable : modelSupportsVision(model);
 
       if (warmHandle) {
-        childSession = warmHandle.session;
-        modelLabel = warmHandle.modelLabel; bindings.modelLabel = modelLabel;
-        if (typeof childSession.setActiveTools === "function") { try { await childSession.setActiveTools(allowedTools); } catch {} }
         const shouldHotSwitch = Boolean(model && warmSwitchCheck?.safe && (!warmSwitchCheck.unchanged || warmHandle.escalatedToBrain || Boolean(overrideModel)));
-        if (shouldHotSwitch && model && typeof childSession.setModel === "function") {
-          try {
-            await childSession.setModel(model);
-            modelLabel = formatResolvedModelLabel(model, stepCtx.modelOverride ?? stepCtx.role.model ?? "default");
-            warmHandle.modelLabel = modelLabel; warmHandle.modelMeta = extractModelMeta(model);
-            warmHandle.visionCapable = modelSupportsVision(model); warmHandle.escalatedToBrain = Boolean(overrideModel);
-            bindings.modelLabel = modelLabel; bindings.visionCapable = warmHandle.visionCapable;
-          } catch {}
+        const rebound = await rebindWarmSession({
+          warmHandle, allowedTools, model, fallbackLabel: stepCtx.modelOverride ?? stepCtx.role.model ?? "default",
+          shouldHotSwitch, isBrainEscalation: Boolean(overrideModel), cwd: stepCtx.cwd,
+          disposeWarm: async () => { await pool?.disposeNode(stepCtx.flowId!, nodeKeyId); try { await warmHandle?.session?.dispose?.(); } catch {} },
+        });
+        if (rebound.ok) {
+          childSession = warmHandle.session; modelLabel = rebound.modelLabel;
+          bindings.modelLabel = modelLabel; bindings.visionCapable = rebound.visionCapable;
+          stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
+        } else {
+          warmHandle = null; activeHandle = null; bindings.visionCapable = modelSupportsVision(model);
         }
-        stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
-      } else {
+      }
+      if (!warmHandle) {
         const isConsultStage = consultationDepth > 0 || stepCtx.isConsultation === true;
         const extraStageTools = buildStageCompanionTools(pi, stepCtx, settings ?? DEFAULT_ENHANCE_SETTINGS, (jobId) => turnRef.current.stageStartedJobIds.add(jobId), {
           getStepCtx: () => turnRef.current.stepCtx, isConsultationStage: isConsultStage,
@@ -387,7 +387,7 @@ export function createOmpRoleSessionRunner(
           ...readOnlyBashTool.map((t) => t.name),
           ...extraStageTools.map((t: any) => String(t?.name ?? "")),
         ]);
-        const forwardedHost = await resolveForwardedHostTools({ pi, hostCtx, allowedTools, providedNames });
+        const forwardedHost = await resolveForwardedHostTools({ pi, hostCtx, execCwd: stepCtx.cwd, allowedTools, providedNames });
         const unavailHint = forwardedHost.unavailableExpected.length > 0 ? `RuntimeUnavailableTools: ${forwardedHost.unavailableExpected.join(", ")} (not bound in this child session; use an available alternative or report capability gap)` : null;
         const basePrompt = vHint ? withExt.replace("\nStance:\n", `\n${vHint}\nStance:\n`) : withExt;
         const tempHint = `StageTempDir: ${stageTempDir} (write temporary scratch files/probes ONLY here; never wildcard-delete shared /tmp; host cleans this directory automatically on stage exit)`;

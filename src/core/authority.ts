@@ -1,5 +1,5 @@
 import { isHostToolPermitted, roleAllowsMcp } from "./capabilities.ts";
-import { findBoundaryViolations, matchesGlobList, normalizeRelPath, type FindBoundaryViolationsInput } from "./fs.ts";
+import { findBoundaryViolations, isConfigIntegrityPath, matchesGlobList, normalizeRelPath, type FindBoundaryViolationsInput } from "./fs.ts";
 import type { AuthorizationGrant } from "./graph-types.ts";
 import {
   canRoleDelegateTo,
@@ -259,23 +259,19 @@ export function compileRoleAuthority(
   };
 }
 
-export function isConfigIntegrityPath(relPath: string): boolean {
-  const norm = normalizeRelPath(relPath).replace(/^\/+/, "");
-  return norm === ".omp/plugin-overrides.json"
-    || norm === ".omp/enhance.yaml"
-    || norm === ".omp/enhance.yml"
-    || norm === ".omp/roles"
-    || norm.startsWith(".omp/roles/");
-}
+export { isConfigIntegrityPath };
 
 /**
  * Compile explicit user-approved breakpoint authorization grants onto a node's effective role.
  * Grants are strictly scoped to exact concrete workspace-relative paths (never wildcards, never
  * workspace escapes, and never host config integrity paths under .omp/roles or plugin-overrides).
+ * Read-only roles receiving path/tool grants freeze their baseline tool list to DEFAULT_READONLY_TOOLS
+ * plus the explicitly granted tool so adding a writable path never silently unlocks bash/eval/python.
  */
 export function applyAuthorizationGrants(role: RoleSpec, grants: readonly AuthorizationGrant[] | undefined): RoleSpec {
   if (!grants?.length) return role;
   const p = role.permissions;
+  const wasReadOnly = isRoleReadOnly(role);
   const grantedPaths = new Set((p.grantedPaths ?? []).map(normalizeRelPath));
   let writable = p.writable ? [...p.writable] : undefined;
   let tools = p.tools ? [...p.tools] : undefined;
@@ -283,26 +279,43 @@ export function applyAuthorizationGrants(role: RoleSpec, grants: readonly Author
   let capabilities = p.capabilities ? [...p.capabilities] : undefined;
   let changed = false;
 
+  const ensureReadOnlyBaselineFrozen = (): void => {
+    if (wasReadOnly && !tools && !capabilities) {
+      tools = [...DEFAULT_READONLY_TOOLS];
+      changed = true;
+    }
+  };
+  const permitGrantedTool = (rawTool: string | undefined, removeDeny: boolean): void => {
+    const t = rawTool?.trim();
+    if (!t) return;
+    if (removeDeny && denyTools?.includes(t)) {
+      denyTools = denyTools.filter((d) => d !== t);
+      changed = true;
+    }
+    ensureReadOnlyBaselineFrozen();
+    if (tools) {
+      if (!tools.includes(t)) { tools.push(t); changed = true; }
+    } else if (capabilities) {
+      tools = [t]; changed = true;
+    }
+  };
+
   for (const g of grants) {
+    let addedPath = false;
     for (const raw of g.paths ?? []) {
       const norm = normalizeRelPath(raw);
       if (!norm || norm === "." || norm.startsWith("../") || norm.startsWith("/") || GLOB_META.test(norm) || isConfigIntegrityPath(norm)) continue;
       if (!grantedPaths.has(norm)) { grantedPaths.add(norm); changed = true; }
-      if (writable === undefined && (p.protected ?? []).includes("**")) { writable = [norm]; changed = true; }
-      else if (writable && !writable.includes(norm)) { writable.push(norm); changed = true; }
+      if (writable === undefined && (p.protected ?? []).includes("**")) { writable = [norm]; changed = true; addedPath = true; }
+      else if (writable && !writable.includes(norm)) { writable.push(norm); changed = true; addedPath = true; }
+      else if (wasReadOnly) { addedPath = true; }
+    }
+    if (addedPath && wasReadOnly) {
+      ensureReadOnlyBaselineFrozen();
+      if (g.toolName && WRITE_TOOLS[g.toolName.trim()]) permitGrantedTool(g.toolName, false);
     }
     if (g.category === "tool_elevation" && g.toolName) {
-      const t = g.toolName.trim();
-      if (t) {
-        if (denyTools?.includes(t)) { denyTools = denyTools.filter((d) => d !== t); changed = true; }
-        if (tools) {
-          if (!tools.includes(t)) { tools.push(t); changed = true; }
-        } else if (capabilities) {
-          tools = [t]; changed = true;
-        } else if (isRoleReadOnly(role) && !WRITE_TOOLS[t]) {
-          tools = [...DEFAULT_READONLY_TOOLS, t]; changed = true;
-        }
-      }
+      permitGrantedTool(g.toolName, true);
     }
   }
   if (!changed) return role;

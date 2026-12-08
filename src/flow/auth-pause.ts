@@ -133,8 +133,17 @@ export function proxyHumanOnlyReason(machine: FlowMachineState | null | undefine
 }
 
 export function applyNodeTemporaryGrants(role: RoleSpec, state: FlowMachineState, nodeId: string): RoleSpec {
-  const grants = state.temporaryGrants?.filter((g) => g.nodeId === nodeId);
+  const grants = state.temporaryGrants?.filter((g) => g.nodeId === nodeId && !g.consumedAt);
   return grants?.length ? applyAuthorizationGrants(role, grants) : role;
+}
+
+export function consumeTemporaryGrants(state: FlowMachineState, nowIso: string, nodeId?: string): void {
+  if (!state.temporaryGrants?.length) return;
+  for (const g of state.temporaryGrants) {
+    if (!g.consumedAt && (nodeId === undefined || g.nodeId === nodeId)) {
+      g.consumedAt = nowIso;
+    }
+  }
 }
 
 export function applyAuthorizationDecision(

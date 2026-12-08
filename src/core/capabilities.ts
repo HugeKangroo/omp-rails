@@ -155,9 +155,7 @@ function safeReal(p: string): string {
   return res;
 }
 const isInsideRoot = (target: string, root: string): boolean => {
-  const tAbs = path.resolve(target), rAbs = path.resolve(root);
-  if (tAbs === rAbs || tAbs.startsWith(`${rAbs}${path.sep}`)) return true;
-  const tReal = safeReal(tAbs), rReal = safeReal(rAbs);
+  const tReal = safeReal(target), rReal = safeReal(root);
   return tReal === rReal || tReal.startsWith(`${rReal}${path.sep}`);
 };
 

@@ -392,6 +392,7 @@ export function createWorkPackageCoordinator(input: {
           ...(draft.workPackages ?? {}),
           [rootId]: {
             id: rootId, requesterNodeId: req.requesterNodeId, targetRoleId: req.targetRole.id,
+            requesterRound: draft.nodes[req.requesterNodeId]?.repairRound ?? draft.repairRound,
             ...(reqKey ? { requestKey: reqKey } : {}), ...(replacesId ? { replacesPackageId: replacesId } : {}),
             brief: req.brief, ...(req.acceptance?.length ? { acceptance: [...req.acceptance] } : {}),
             nodeIds, terminalNodeIds: termIds.length > 0 ? termIds : nodeIds.slice(-1),
