@@ -1,6 +1,6 @@
 # omp-enhance
 
-`omp-enhance` 让你在一个 Oh My Pi（`omp`）窗口里协调多个项目。平时沿用 OMP 的对话方式。需要分工时用 `/coord` 开启总秘书，再用自然语言安排工作、插话、确认和查看结果。
+`omp-enhance` 让你在一个 Oh My Pi（`omp`）窗口里用自然语言专注推进当前项目的多专员长任务（多项目通过独立 OMP 窗口物理隔离）。平时沿用 OMP 的原生对话方式；需要分工时用 `/coord` 开启总秘书，再用自然语言安排工作、插话、确认和查看真实证据。
 
 [运行架构](docs/architecture.md) · [交接协议与角色](docs/protocol-and-roles.md) · [开发与验证](docs/development.md) · [算法实验与报告](docs/algo-workflow-and-report.md)
 
@@ -30,7 +30,7 @@ omp
 ### 3）在 OMP 聊天框验装并开启总秘书
 进入 OMP 对话框后输入：
 ```text
-/coord status     # 查看插件状态、可用专员编制与受管项目
+/coord status     # 查看插件状态、可用专员编制与当前项目任务概览
 /coord            # 开启总秘书模式
 ```
 - **已配好模型时**，你会看到：`✓ 总秘书模式已开启 — 直接用自然语言描述需求，方案确认后自动派发后台专员（输入 /coord off 退回标准 OMP）。`
@@ -148,7 +148,8 @@ omp
 在源码仓库中先读根目录 `AGENTS.md`。环境准备、隔离运行示例、测试覆盖边界和已知回归见[开发与验证](docs/development.md)。
 
 ```sh
-bun run check          # 类型、静态分层检查和 test/unit，需本机 OMP
+bun run check          # 类型、静态分层/零循环检查和 test/unit，需本机 OMP
+bun run check:e2e      # 零费用真实 OMP RPC 发布烟测（含打包/离线安装核验）
 bun run probe:phase0   # 检查 SDK 能力和会话创建、释放
 ```
 

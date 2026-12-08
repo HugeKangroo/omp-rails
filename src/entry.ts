@@ -7,7 +7,7 @@ import {
   resolveDefaultGlobalRolesDir,
   resolveModelSpec,
 } from "./core/settings.ts";
-import { backupProtectedMediaBaselines } from "./flow/media-check.ts";
+import { runDomainStagePrepare } from "./flow/domain-verifiers.ts";
 import type { RoleSessionRunner } from "./flow/orchestrator.ts";
 import { reconcileJobs } from "./jobs/runner.ts";
 import { isRecursiveExtensionReentry } from "./omp/agent-inheritance.ts";
@@ -166,7 +166,11 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       if (mandate) {
         tracker.recordObservedMandateRev(mandate.id, mandate.rev);
         if (!isPureDispatch) {
-          backupProtectedMediaBaselines(ws.cwd, [mandate.goal, ...mandate.constraints, ...mandate.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
+          runDomainStagePrepare({
+            cwd: ws.cwd,
+            scopeText: [mandate.goal, ...mandate.constraints, ...mandate.acceptance].join("\n"),
+            baselineSnapshot: tracker.getBaselineSnapshot(ws.cwd),
+          });
         }
       }
       const fgPhase = fgWorkflow.getActivePhaseContext(sid, ws.cwd, role, mandate?.goal);
@@ -269,7 +273,13 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const decision = tracker.checkToolCallAllowed(ws.cwd, effectiveRole, { toolName, input, ...(toolMeta ? { toolMeta } : {}) }, ws.roles);
       if (!decision.block && (MUTATING_HOST_TOOLS as readonly string[]).includes(toolName)) {
         const m = !ws.store.isClosed() ? ws.store.getActiveMandate({ sessionId: sid }) : null;
-        if (m) backupProtectedMediaBaselines(ws.cwd, [m.goal, ...m.constraints, ...m.acceptance].join("\n"), tracker.getBaselineSnapshot(ws.cwd));
+        if (m) {
+          runDomainStagePrepare({
+            cwd: ws.cwd,
+            scopeText: [m.goal, ...m.constraints, ...m.acceptance].join("\n"),
+            baselineSnapshot: tracker.getBaselineSnapshot(ws.cwd),
+          });
+        }
       }
       return decision.block ? decision : undefined;
     } catch (err) {

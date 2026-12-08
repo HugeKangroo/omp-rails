@@ -10,6 +10,7 @@ const MAX_LONG_LINES_RATCHET = 480; // Ratcheted after Wave 3; may only decrease
 const STALE_FLOW_CWD_PROMPT_RE = /enhance_flow_(?:start|status|steer|control)\([^)\n]*\bcwd=/;
 const LEGACY_DELEGATED_ROLE_RE = /\bresolveDelegatedRole\b/;
 const DOMAIN_VERIFIER_CORE_FILES = new Set([
+  "entry.ts",
   "flow/handoff.ts",
   "flow/handoff-coverage.ts",
   "flow/stage-runner.ts",
@@ -111,8 +112,19 @@ for (const relFile of files) {
       if (!allowLegacyFlat) {
         violations.push(`${relFile}: stray root file in src/ (only src/entry.ts is allowed)`);
       }
-    } else if (!allowLegacyFlat && lines > MAX_FILE_LINES) {
-      violations.push(`${relFile}: ${lines} lines exceeds per-file limit (${MAX_FILE_LINES})`);
+    } else {
+      if (!allowLegacyFlat && lines > MAX_FILE_LINES) {
+        violations.push(`${relFile}: ${lines} lines exceeds per-file limit (${MAX_FILE_LINES})`);
+      }
+      for (const match of text.matchAll(RELATIVE_SPECIFIER)) {
+        const spec = match[1]!;
+        const targetRel = path.relative(srcDir, path.resolve(path.dirname(fullPath), spec)).replaceAll(path.sep, "/");
+        if (DOMAIN_VERIFIER_CORE_FILES.has(relFile) && DOMAIN_VERIFIER_IMPL_FILES.has(targetRel)) {
+          violations.push(
+            `${relFile}: imports domain verifier "${targetRel}" directly; route through src/flow/domain-verifiers.ts instead`,
+          );
+        }
+      }
     }
   } else {
     const layer = relFile.split("/", 1)[0]!;
