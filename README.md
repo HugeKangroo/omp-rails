@@ -2,7 +2,7 @@
 
 `omp-enhance` 让你在一个 Oh My Pi（`omp`）窗口里用自然语言专注推进当前项目的多专员长任务（多项目通过独立 OMP 窗口物理隔离）。平时沿用 OMP 的原生对话方式；需要分工时用 `/coord` 开启总秘书，再用自然语言安排工作、插话、确认和查看真实证据。
 
-[运行架构](docs/architecture.md) · [交接协议与角色](docs/protocol-and-roles.md) · [开发与验证](docs/development.md) · [算法实验与报告](docs/algo-workflow-and-report.md)
+[运行架构](docs/architecture.md) · [交接协议与角色](docs/protocol-and-roles.md) · [知识与执行治理](docs/knowledge-and-execution-governance.md) · [开发与验证](docs/development.md) · [算法实验与报告](docs/algo-workflow-and-report.md)
 
 工程评审：[2026-11-28 审批、落地与验收复核](docs/review-2026-11-28.md) · [2026-11-27 使用体验与交付可靠性](docs/review-2026-11-27.md) · [2026-11-26 交互、任务恢复与交付验收](docs/review-2026-11-26.md) · [2026-11-23 验证结果、已知问题与改进建议](docs/review-2026-11-23.md)
 
@@ -122,7 +122,8 @@ omp
 | `reviewer` | **独立代码与方案盲审员** | 纯只读视角独立盲审代码、架构蓝图与接口契约，揪出未证实前提与边界漏洞 | 独立审计单派 `reviewer` |
 | `vision` | **视觉与图表诊断专员** | 默认绑定 `@vision` 多模态模型直读样本图、残差曲线与界面截图，输出客观像素证据 | 看图取证单派 `vision`（或中途委托） |
 
-> - **配置分工。** 技术栈、测试命令和领域约定写进目标项目的 `AGENTS.md` 或 Skills。实际加载取决于执行目录、宿主和继承设置。需要独立工作立场、模型或权限时再考虑新增角色。
+> - **配置分工。** 可复现检查与操作优先写成目标项目的真实脚本（或 `fastVerifyCommands`），静态规范与边界写入单一真源文档并由精简 `AGENTS.md` 做触发指针；Skill 仅保留给无法脚本化的按需交互 SOP。需要独立工作立场、模型或权限时再考虑新增角色。
+> - **模型自由选择。** 默认留空即直接沿用你在 OMP 中选择的任意模型，零配置开箱即用；强模型与次级模型共用同一套隔离、证据与复核规则。若你希望兼顾规划质量与执行成本，也可选配 `brainModel`（总控/评审）与 `workerModel`（执行），完全按你自己的场景自由取舍。
 > - **唯一设置入口**：全局参数统一在 OMP 原生 **`/settings → Plugins → omp-enhance`** 调整（受信任项目覆盖用 `.omp/plugin-overrides.json`）。
 
 ---

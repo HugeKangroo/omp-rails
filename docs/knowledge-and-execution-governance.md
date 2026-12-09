@@ -1,12 +1,25 @@
 # 设计哲学、知识沉淀阶梯与 OMP 治理边界
 
-本页记录 `omp-enhance` 在**模型执行能力**与**项目级知识/文档治理**上的第一性哲学、外部参考取舍、与 OMP 原生能力（`manage_skill` / `memory` / `autolearn`）的边界拆分，以及当前实现与已知缺口。
+本页记录 `omp-enhance` 在**模型无关 Harness 架构**、**极简用户配置边界**、**项目级知识/文档治理**上的第一性哲学、外部参考取舍、与 OMP 原生能力（`manage_skill` / `memory` / `autolearn`）的边界拆分，以及当前实现与已知缺口。
 
-> **区分约定与事实。** 第 1–3 节为设计规范与后续改动约束；第 4 节标明当前版本的已落地能力与未满足缺口。
+> **区分约定与事实。** 第 1–4 节为设计规范与后续改动约束；第 5 节标明当前版本的已落地能力与未满足缺口。
 
 ---
 
-## 1. 第一性原理：项目沉淀优先「可复现脚本 + 真源文档」，而非默认造 Skill
+## 1. 宏观定位：模型无关的统一 Harness 与用户模型选择自由
+
+1. **同一套架构服务所有模型，不造“弱模型特供分支”。**
+   强模型与次级模型（如 Flash / Mini 档）在长任务中面临**同性质的结构性失误**：长上下文漏项、同会话自我肯定盲点、跳过实跑验证、报错循环绕圈、在多份文档里无序堆砌重复或未核实信息。`omp-enhance` 的目标不是“用奇技淫巧把次级模型改造成强模型”，而是用一套统一的确定性底座（入口能力与审批隔离、过程防空转、出口实盘证据与按需干净上下文复核、知识防腐），让**任意模型都在各自能力上限内稳定、可验证、不破坏项目**。
+2. **用户的模型选择完全自由。**
+   架构不假定用户必须持有强 `brainModel`，也不强制绑定某种大小模型搭配：单模型（含全次级模型）默认零配置继承 OMP 当前会话模型即可运行；说明文档只提供客观参考与取舍提示，最终模型组合完全由用户自主决定。
+3. **极简意图配置与防参数膨胀铁律。**
+   用户只表达**意图与风险偏好**，不手工调内部引擎旋钮。面向用户的设置面应收口为极少数一眼看懂的意图控件（如默认启用开关、通用严格档位 `rigor: fast | balanced | strict`、可选模型覆盖与可选预算上限），由单一策略表派生内部盲审/返修/督导参数；历史细分工程键仅作底层 JSON 兼容覆盖保留。
+   - **新增设置项三问闸门**：① 不能由现有 `rigor` 档位或上下文自动推导吗？② 不能做成项目内可复现脚本解决吗？③ 超过 20% 普通用户能用一句话说清改它有什么后果吗？**任一答“否”，禁止进入面向用户的设置面板。**
+   - **项目级配置免手写**：`fastVerifyCommands`、`docSyncRules` 等项目事实优先由受控扫描提案生成、真人确认落盘，不要求用户背诵 JSON 结构。
+
+---
+
+## 2. 第一性原理：项目沉淀优先「可复现脚本 + 真源文档」，而非默认造 Skill
 
 日常工作以**项目（目录）**为单位，但具体业务跨度很大（软件工程、数据处理、文档方案、脚本自动化、音视频/视觉创作、运维调研等）。模型在跨任务协作中最常见的退化不是“记不住”，而是**无治理堆积**：在多份文档里重复写过期信息、在未对齐事实时把猜测写成“项目真理”、或把本该确定性执行的步骤写成几百行自然语言提示词。
 
@@ -23,7 +36,7 @@
 
 ---
 
-## 2. 对 OMP 原生 `manage_skill` / `memory` 的审慎态度与职责拆分
+## 3. 对 OMP 原生 `manage_skill` / `memory` 的审慎态度与职责拆分
 
 实测 OMP `19.4.9` 已内置 `manage_skill`、`learn`、`retain`、`recall`、`reflect`、`memory_edit`、`context_notes`、`autolearn.enabled` 与 `~/.omp/agent/managed-skills/`。这套机制方便，但**缺乏治理时本身就是熵增陷阱**：
 
@@ -37,13 +50,13 @@
 | 能力域 | 归 **OMP 原生** 负责 | 归 **`omp-enhance`** 负责 |
 | --- | --- | --- |
 | **个人跨项目软记忆**（个人偏好、通用习惯） | 原生 `retain`/`recall`/`memory_edit` 与 `~/.omp/agent/memories/` | 不建第二套个人记忆库；受管后台专员强制 `memory=off`、`autolearn=off` 且禁止直调 `manage_skill`/`learn`/`memory_edit`/`retain`，避免中途半成品与幻觉回流污染个人记忆 |
-| **Skill 扫描与按需加载** | OMP 原生自动发现与按需加载机制 | 不重造加载器；内置 `skills/` 严格限定为非确定性人机 SOP 且默认 `disable-model-invocation: true`（须用户显式调用），项目内优先脚本与文档而非鼓励滥建 Skill |
+| **Skill 扫描与按需加载** | OMP 原生自动发现与按需加载机制 | 不重造加载器、**默认不自动生成新 Skill**；对 OMP 原生 Skill 做**兼容读取 + 防守性治理**：① 原生模式（`/coord off`）不干扰宿主；② 受管后台阶段默认屏蔽 `state_mutate`（`manage_skill`/`learn`/`memory_edit`/`retain`），阻止后台偷偷向全局写 Skill；③ 把 `.omp/skills/**` 纳入强审批边界并支持零成本只读防腐体检（防缺头、超长、近亲重复） |
 | **项目级事实底座**（`AGENTS.md`、项目文档、快检与漂移规则） | OMP 原生只负责读取注入 `AGENTS.md` | 负责全生命周期治理：初始化对齐、目录落位约定、漂移检测、反膨胀/反死链/反重复体检，以及**证据化最小 diff 的真人审批闸门** |
-| **踩坑后的经验沉淀** | 原生 `learn` 偏自由文本自动写全局 | 按第 1 节 4 级阶梯沉淀：先锁脚本/配置/校验器，再修单一真源文档，最后才以提案 diff 更新 `AGENTS.md` 或极少数项目 SOP——**绝不未经对齐静默落盘** |
+| **踩坑后的经验沉淀** | 原生 `learn` 偏自由文本自动写全局 | 按第 2 节 4 级阶梯沉淀：先锁脚本/配置/校验器，再修单一真源文档，最后才以提案 diff 更新 `AGENTS.md` 或用户明确要求的极少数项目 SOP——**绝不未经对齐静默落盘** |
 
 ---
 
-## 3. 外部生态参考（吸收什么，明确拒绝什么）
+## 4. 外部生态参考（吸收什么，明确拒绝什么）
 
 1. **Matt Pocock — `mattpocock/skills`**（重点参考 `writing-for-agents`、`grill-with-docs`、`write-a-skill`、`setup-matt-pocock-skills`）
    - **吸收**：
@@ -66,16 +79,17 @@
 
 ---
 
-## 4. 现状与已识别缺口（2026-12-09 基线 `601f14b`）
+## 5. 现状与已识别缺口（2026-12-09 基线 `601f14b`）
 
 ### 已落地能力
-- **后台防污染隔离**：受管专员会话强制 `advisor=false`、`memory=off`、`autolearn=off`（[session-pool.ts](../src/omp/session-pool.ts)），并将 `manage_skill`/`learn`/`memory_edit`/`retain`/`context_notes`/`new_context` 纳入受控写工具（[policy.ts](../src/core/policy.ts)、[capabilities.ts](../src/core/capabilities.ts)）。
+- **后台防污染隔离**：受管专员会话强制 `advisor=false`、`memory=off`、`autolearn=off`（[session-pool.ts](../src/omp/session-pool.ts)），前台总控与只读角色已拦截 `manage_skill`/`learn`/`memory_edit`/`retain`/`context_notes`/`new_context`（[policy.ts](../src/core/policy.ts)、[capabilities.ts](../src/core/capabilities.ts)）。
 - **指令文件真人审批与漂移提示**：[doc-approval.ts](../src/core/doc-approval.ts) 与 [doc-drift.ts](../src/core/doc-drift.ts) 将 `AGENTS.md`、`CLAUDE.md`（不区分大小写，含符号链接/花括号展开防绕过）与 `requireApproval: true` 文档强制划入人工审批，交付后提示非阻断 `docDrift`，配套 [doc-sync](../skills/doc-sync/SKILL.md) 执行证据化同步。
 - **内置 SOP 克制原则**：`skills/` 下 6 个内置技能（`doc-sync`、`grill-me`、`interrogate`、`reframe`、`sharpen`、`unslop`）全部为无法脚本化的人机思考/交互 SOP，且均声明 `disable-model-invocation: true`。
 - **执行可靠性基座（Batch 1–2）**：工具 Schema 完整字段说明（TypeBox 实盘验证）、通用冷启动 `<project-orientation>`（[orientation.ts](../src/core/orientation.ts)）、盲审新文件/非 Git 预览（[blind-critique.ts](../src/flow/blind-critique.ts)）、可恢复交接纠偏（[flow-payload.ts](../src/omp/flow-payload.ts)）、确定性空转检测与提前 `brainModel` 热升档（[loop-guard.ts](../src/core/loop-guard.ts)），以及已信任项目按需 `fastVerifyCommands`（[fast-verify.ts](../src/flow/fast-verify.ts)）。
 
 ### 明确缺口（后续按优先级补齐，当前不得宣称已具备）
-1. **真实云端 Flash 次级模型基线实测缺失**：现有 1,037 个单测与 5 场景 `check:e2e` 为确定性本地/RPC 门禁；真实 Flash 档模型在单 Agent `auto_by_risk` 阈值（当前 `<2` 文件且 `<40` 行或纯文档跳过盲审）、总控降级服从率与工具一次正确率上的实测数据尚缺。
-2. **项目级 `.omp/skills/**` 尚未默认并入强审批边界**：当前仅默认强制保护 `AGENTS.md` / `CLAUDE.md` 与 `docSyncRules` 标记项，尚未对项目内 `.omp/skills/**` 及文档新建落位施加同等强审批。
-3. **缺少零成本的项目知识库确定性体检器**：尚未提供确定性脚本/工具扫描 `AGENTS.md` 行数膨胀、文档内路径死链、规则外野文档散落、以及项目/全局 Skill 的名称与触发词近亲重复。
-4. **缺少面向任意业务项目的受控规范初始化与主动维护提案**：当前 `doc-sync` 仅覆盖交付后的被动手动同步，尚未提供“扫描项目 → 聚焦对齐 1 轮 → 优先沉淀脚本与单一真源文档 → 生成极简 `AGENTS.md` 地图与 `.omp/plugin-overrides.json` → 真人审批落盘”的完整闭环，也未在交付收口时按需主动弹出 1 句短选项询问是否同步规范。
+1. **设置面尚未收敛到极简意图模型**：[package.json](../package.json) 当前仍平铺暴露 16 个工程设置项，尚未引入 `rigor: fast | balanced | strict` 单一策略派生与总控提示词瘦身（批次 A 目标）。
+2. **后台可写专员 `state_mutate` 与 `.omp/skills/**` 尚有治理漏口**：[capabilities.ts](../src/core/capabilities.ts#L87) 对未声明工具白名单的可写专员（如默认 `worker`）仍默认放行 `manage_skill`/`learn`/`memory_edit`/`retain`，且 `.omp/skills/**` 尚未与 `AGENTS.md`/`CLAUDE.md` 一并纳入默认强审批边界（批次 B 目标）。
+3. **缺少零成本的项目知识库确定性体检器**：尚未提供确定性脚本/工具只读扫描 `AGENTS.md` 行数膨胀、文档内路径死链、规则外野文档散落、以及已有 `.omp/skills/` 的格式/重名/近亲重复（批次 B 目标）。
+4. **缺少面向任意业务项目的受控规范初始化与主动维护提案**：当前 `doc-sync` 仅覆盖交付后的被动手动同步，尚未提供“扫描项目 → 聚焦对齐 1 轮 → 优先沉淀脚本与单一真源文档 → 生成极简 `AGENTS.md` 地图与 `.omp/plugin-overrides.json` 提案 → 真人审批落盘”的完整闭环（批次 B 目标）。
+5. **真实云端多档模型实测尚缺**：现有 1,037 个单测与 5 场景 `check:e2e` 为确定性本地/RPC 门禁；不同档位真实模型（含纯次级模型与强模型）在默认与 `strict` 档位下的实际表现尚待对照实测。
