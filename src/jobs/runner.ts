@@ -36,11 +36,17 @@ const WRAPPER_SCRIPT = [
 
 function bestEffortTerminatePid(pid: number): void {
   if (!Number.isInteger(pid) || pid <= 0) return;
-  try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch {} }
+  try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch (err) { recordDiagnostic("jobs:signal", `SIGTERM failed for pid ${pid}`, { error: err }); } }
+}
+function cleanupSpawnedChild(child: ReturnType<typeof spawn> | null, pid?: number): void {
+  try { child?.stdin?.destroy(); } catch (err) { recordDiagnostic("jobs:cleanup", "stdin destroy failed", { error: err }); }
+  if (typeof pid === "number" && pid > 0) bestEffortTerminatePid(pid);
+  try { child?.unref(); } catch (err) { recordDiagnostic("jobs:cleanup", "child unref failed", { error: err }); }
 }
 function appendJobDiag(jobsDir: string, logPath: string, tag: string, error: unknown): void {
   const detail = error instanceof Error ? error.message : String(error);
-  try { mkdirSync(jobsDir, { recursive: true, mode: 0o700 }); writeFileSync(logPath, `[${tag}] ${detail}\n`, { flag: "a" }); } catch {}
+  try { mkdirSync(jobsDir, { recursive: true, mode: 0o700 }); writeFileSync(logPath, `[${tag}] ${detail}\n`, { flag: "a" }); }
+  catch (err) { recordDiagnostic("jobs:diag", `Failed writing ${tag} log`, { error: err }); }
 }
 
 export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJob {
@@ -73,21 +79,17 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
     child.on("error", () => {}); child.stdin?.on("error", () => {});
     if (typeof child.pid !== "number" || child.pid <= 0 || !child.stdin) throw new Error("Failed to spawn background job process.");
   } catch (error) {
-    try { child?.stdin?.destroy(); } catch {}
-    if (typeof child?.pid === "number" && child.pid > 0) bestEffortTerminatePid(child.pid);
-    try { child?.unref(); } catch {}
+    cleanupSpawnedChild(child, child?.pid);
     appendJobDiag(jobsDir, logPath, "spawn_error", error);
     try { input.store.saveJob({ ...initialJob, status: "failed", exitCode: -1, endedAt: new Date().toISOString() }); }
     catch (saveErr) { recordDiagnostic("jobs:persist", `Failed to mark job ${jobId} failed after spawn error`, { cwd: input.cwd, error: saveErr }); }
     throw error;
-  } finally { if (logFd !== null) { try { closeSync(logFd); } catch {} } }
+  } finally { if (logFd !== null) { try { closeSync(logFd); } catch (err) { recordDiagnostic("jobs:cleanup", "closeSync failed", { error: err }); } } }
 
   const pid = child.pid!, processStartToken = captureProcessStartToken(pid);
   const runningJob: BackgroundJob = { ...initialJob, pid, pgid: pid, processStartToken };
   const failChild = (tag: string, error: unknown): never => {
-    try { child!.stdin?.destroy(); } catch {}
-    bestEffortTerminatePid(pid);
-    try { child!.unref(); } catch {}
+    cleanupSpawnedChild(child, pid);
     appendJobDiag(jobsDir, logPath, tag, error);
     try { input.store.transitionJobStatus(jobId, ["running"], { status: "failed", exitCode: 125, endedAt: new Date().toISOString() }); }
     catch (saveErr) { recordDiagnostic("jobs:persist", `Failed to transition job ${jobId} failed (${tag})`, { cwd: input.cwd, error: saveErr }); }
@@ -96,9 +98,7 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
   try { input.onBeforePidSave?.(); input.store.saveJob(runningJob); } catch (error) { failChild("pid_persist_error", error); }
   const afterPidSave = input.store.getJob(jobId);
   if (!afterPidSave || afterPidSave.status !== "running" || afterPidSave.pid !== pid) {
-    try { child.stdin!.destroy(); } catch {}
-    bestEffortTerminatePid(pid);
-    try { child.unref(); } catch {}
+    cleanupSpawnedChild(child, pid);
     return afterPidSave ?? { ...runningJob, status: "cancelled", endedAt: new Date().toISOString() };
   }
   try {

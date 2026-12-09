@@ -262,10 +262,14 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
           } : {}),
         };
         const acknowledgeSteer = () => {
-          if (steerSource !== "user" || !boundInput || scopeRev.result?.superseded) return;
-          targetWs.store.resolvePendingFlowInput(boundInput.flowId, {
-            sessionId: sid, inputId: boundInput.inputId, classification: scopeRev.steerMode === "supplement" ? "supplement" : "revision",
-          });
+          if (steerSource !== "user" || scopeRev.result?.superseded) return;
+          const cls = scopeRev.steerMode === "supplement" ? "supplement" : "revision";
+          if (boundInput) {
+            targetWs.store.resolvePendingFlowInput(boundInput.flowId, {
+              sessionId: sid, inputId: boundInput.inputId, classification: cls,
+            });
+          }
+          hub.inputSync.resolveClarifyingInputs(sid, resolvedFlowId, cls);
         };
         const registerSyncWait: RegisterSyncWait = h => hub.inputSync.registerSyncWait({ ...h, sessionId: sid, ws: targetWs });
         if (ownsLive) {

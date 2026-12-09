@@ -361,15 +361,20 @@ workflow:
     expect(stOld.resumable).toBe(true);
 
     await h.emit("message_end", { message: { role: "user", content: "resume" } }, ctx);
+    // Single-project lock prevents resuming flow-old while flow-new holds a live lease.
+    const blockedWhileBusy = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res-busy", { action: "resume", flowId: "flow-old", wait: true }, null, null, ctx)).content[0].text);
+    expect(blockedWhileBusy.resumed).not.toBe(true);
+    const verifyLive = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
+    try {
+      expect(verifyLive.getFlowCheckpoint("flow-new")?.status).toBe("running");
+      expect(verifyLive.listActiveFlowLeases().some((l) => l.flowId === "flow-new" && l.leaseToken === newLease.leaseToken)).toBe(true);
+      verifyLive.releaseProjectFlowLease("flow-new", newLease.leaseToken);
+    } finally { verifyLive.close(); }
+
+    // Once flow-new releases its lease, flow-old resumes cleanly and re-dispatches ONLY s2 (s1 preserved).
     const resOld = JSON.parse((await h.tools.get("enhance_flow_control")!.execute("res", { action: "resume", flowId: "flow-old", wait: true }, null, null, ctx)).content[0].text);
     expect(resOld.status).toBe("completed");
     expect(dispatched).toEqual(["s2"]); // ONLY s2 re-dispatched, s1 preserved!
-
-    const verifyStore = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
-    try {
-      expect(verifyStore.getFlowCheckpoint("flow-new")?.status).toBe("running");
-      expect(verifyStore.listActiveFlowLeases().some((l) => l.flowId === "flow-new" && l.leaseToken === newLease.leaseToken)).toBe(true);
-    } finally { verifyStore.close(); }
     await h.emit("session_shutdown", {}, ctx);
   });
 

@@ -60,14 +60,6 @@ export function flowFooter(a: Actions, width: number, filtered = false) {
   return join([a.caption("drawer"), a.caption("pause_flow"), a.caption("resume_flow"), a.caption("escape"), close, a.caption("cancel_flow"), tabs && tabs + " 切标签", nav(a) + " 滚动", help]);
 }
 
-export function previewActions(a: Actions) {
-  if (a.focus === "search") return flowFooter(a, 0);
-  const links = a.focus === "detail"
-    ? [a.caption("drawer"), a.caption("tab_2", "动态"), a.caption("tab_3", "轨迹"), a.caption("cancel_flow")]
-    : [a.caption("enter", "详情"), a.caption("tab_2", "动态"), a.caption("tab_3", "轨迹")];
-  return join([...links, a.caption("quit"), a.caption("help")]);
-}
-
 export function studioFooter(a: Actions, width: number, dirty = false) {
   const help = a.caption("help");
   const back = join([a.hint("escape"), a.hint("quit")], "/");

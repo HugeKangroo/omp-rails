@@ -107,14 +107,6 @@ export function dedupeWaitingQuestions(
   return [...byKey.values()];
 }
 
-export function collectPendingVerification(
-  envOrList: HandoffEnvelope | null | undefined | readonly (HandoffEnvelope | null | undefined)[],
-  inheritedChecks?: readonly VerificationCheckItem[],
-): string[] {
-  const list = Array.isArray(envOrList) ? envOrList : [envOrList];
-  return projectFlowVerification({ status: "completed", envelopes: list, inheritedChecks }).pending;
-}
-
 export function decorateFlowDeliveryPayload<T extends object>(
   payload: T,
   opts?: { extraEnvelopes?: readonly (HandoffEnvelope | null | undefined)[]; inheritedChecks?: readonly VerificationCheckItem[]; reusedHandoffIds?: ReadonlySet<string>; targetRev?: number; independentRoles?: ReadonlySet<string> },

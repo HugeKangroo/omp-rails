@@ -4,7 +4,6 @@ import type { FlowGraphNodeView } from "../core/graph-types.ts";
 import type { ObservedToolCall } from "../core/types.ts";
 import type { FlowRoomSnapshot } from "../flow/state.ts";
 import { resolveActions } from "./overlay-actions.ts";
-import { flowFooter } from "./overlay-hints.ts";
 
 export interface UiPen {
   fg: (color: string, text: string) => string;
@@ -319,25 +318,4 @@ export function computeProjectLabels(cwds: readonly string[]): string[] {
     if (!changed) break;
   }
   return cwds.map((_, i) => labelAt(i));
-}
-
-export function formatFlowFooterHint(mode: "list" | "detail", inner: number, kb?: unknown): string {
-  return flowFooter(resolveActions(mode, kb), inner);
-}
-
-export function resolveInitialEntryCursor(selected: {
-  kind: string;
-  snap?: FlowRoomSnapshot;
-  stage?: FlowStageState;
-  node?: FlowGraphNodeView;
-  specialistLabel?: string;
-}): number {
-  const entries = selected.snap?.entries ?? [];
-  if (selected.kind === "specialist") {
-    const stageId = selected.stage?.stageId ?? selected.node?.activeStageId;
-    // Role names are not unique. A queued instance cannot own a namesake's entry.
-    if (stageId) for (let i = entries.length - 1; i >= 0; i--) if (entries[i]!.stageId === stageId) return i;
-    return -1;
-  }
-  return entries.length - 1;
 }

@@ -140,14 +140,20 @@ export async function executeFlowGraph(
     if (wakeResolve) { const r = wakeResolve; wakeResolve = null; r(); }
   };
 
-  const onExternalAbort = () => pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." });
+  const onExternalAbort = () => {
+    if (input.observer?.isPaused?.()) {
+      pushEvent({ type: "FLOW_PAUSE", reason: input.observer.getPauseReason?.() ?? "Paused by user." });
+    } else {
+      pushEvent({ type: "FLOW_CANCEL", reason: "Cancelled by user." });
+    }
+  };
   input.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
   const launchAsync = (nodeId: string, fn: (nodeSignal: AbortSignal, isInternalAbort: () => boolean) => Promise<void>, stageId?: string): void => {
     const ac = new AbortController();
     nodeAborts.set(nodeId, ac);
     const effSignal = input.signal ? AbortSignal.any([input.signal, ac.signal]) : ac.signal;
-    const isInternalAbort = () => ac.signal.aborted && !input.signal?.aborted && !input.observer?.isCancelled?.();
+    const isInternalAbort = () => ac.signal.aborted && !input.signal?.aborted && !input.observer?.isCancelled?.() && !input.observer?.isPaused?.();
     const p: Promise<void> = fn(effSignal, isInternalAbort).catch((err) => {
       if (isInternalAbort()) return;
       if (err instanceof MergeInputDrift) { pushEvent({ type: "NODE_BLOCKED", nodeId, stageId, reason: err.message }); return; }
@@ -277,22 +283,20 @@ export async function executeFlowGraph(
       if (res.status === "revision_preempted" && preemptDepth < 4) {
         syncLiveReuseAttestations();
         const latestM = resolveLiveMandate(), roots = collectStaleMandateRootNodeIds(state, latestM.rev, cmd.nodeId);
-        if (roots.some((r) => r !== cmd.nodeId)) {
-          pushEvent({ type: "MANDATE_REVISED", mandateRev: latestM.rev, goal: latestM.goal, targetNodeIds: roots, feedback: "Mandate was revised mid-stage; supersede prior draft and execute strictly against the latest revision.", fromNodeId: cmd.nodeId });
-          return;
-        }
-        const pause = costBudgetPause(state);
-        if (pause) { pushEvent(pause); return; }
-        const nextStageId = `${cmd.stageId}-rev${preemptDepth + 1}`;
-        pushEvent({ type: "NODE_DISPATCHED", nodeId: cmd.nodeId, attempt: cmd.attempt, stageId: nextStageId });
-        await executeRoleDispatch({
-          ...cmd, stageId: nextStageId, reuseSession: false,
-          repairFeedback: "Mandate was revised mid-stage; supersede prior draft and execute strictly against the latest revision.",
-        }, nodeSignal, isInternalAbort, preemptDepth + 1);
+        const targets = roots.length > 0 ? roots : [cmd.nodeId];
+        pushEvent({
+          type: "MANDATE_REVISED", mandateRev: latestM.rev, goal: latestM.goal, targetNodeIds: targets,
+          feedback: "Mandate was revised mid-stage; supersede prior draft and execute strictly against the latest revision.",
+          fromNodeId: cmd.nodeId,
+        });
         return;
       }
       if (res.status === "cancelled") {
-        if (input.signal?.aborted || input.observer?.isCancelled?.()) pushEvent({ type: "FLOW_CANCEL", reason: res.reason });
+        if (input.observer?.isPaused?.()) {
+          pushEvent({ type: "FLOW_PAUSE", reason: input.observer.getPauseReason?.() ?? res.reason });
+        } else if (input.signal?.aborted || input.observer?.isCancelled?.()) {
+          pushEvent({ type: "FLOW_CANCEL", reason: res.reason });
+        }
         return;
       }
       pushEvent(failedStageEvent(cmd.nodeId, res));

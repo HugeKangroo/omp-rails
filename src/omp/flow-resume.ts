@@ -4,6 +4,7 @@ import { canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
 import type { RoleSpec } from "../core/types.ts";
 import { authorizationDecision } from "../flow/auth-pause.ts";
 import { budgetDecision, getBudgetPause } from "../flow/budget-pause.ts";
+import { planFlowChanges } from "../flow/flow-changes.ts";
 import { retryableNode } from "../flow/machine.ts";
 import { evaluateHumanReply } from "../flow/human-policy.ts";
 import { getUnmetResumeDependencies } from "../flow/machine-helpers.ts";
@@ -65,6 +66,12 @@ export async function resumeFlow(input: {
     confirmed = { expectedVersion: cp.stateVersion };
   }
   if (reqFlowId && !cp && targetWs.room.getSnapshot().flowId !== reqFlowId) throw new Error(`Unknown flowId "${reqFlowId}".`);
+  if (cp) {
+    const pendingUndo = planFlowChanges(targetWs.cwd, targetFlowId, cp, targetWs.store).undo;
+    if (pendingUndo && pendingUndo.phase !== "applied") {
+      throw new Error(`Flow "${targetFlowId}" 存在未完成的主工作区写入记录（phase=${pendingUndo.phase}），请先执行 /flow undo 或在 /flow 抽屉恢复写入前的工作区，再决定是否续跑。`);
+    }
+  }
   if (cp && !isCheckpointResumable(cp)) throw new Error(`Flow "${cp.flowId}" 当前状态为 ${cp.status}，无法断点续跑。`);
   let persistedMachine = readCheckpointMachine(cp);
   if (!persistedMachine && targetWs.room.getSnapshot().flowId === targetFlowId) persistedMachine = targetWs.room.getPersistedMachineState();
@@ -79,12 +86,20 @@ export async function resumeFlow(input: {
     }, true);
   }
   const msg = asString(params.message), rawNodeId = asString(params.nodeId);
-  const reqNodeId = persistedMachine ? resolveLegacyTargetNodeId(persistedMachine, rawNodeId) : rawNodeId;
   const waitingIds = persistedMachine?.status === "waiting_input"
     ? persistedMachine.nodeOrder.filter((id) => persistedMachine!.nodes[id]?.status === "waiting_input")
     : [];
-  const targetWaitIds = reqNodeId ? [reqNodeId] : waitingIds;
   const budgetPause = persistedMachine && getBudgetPause(persistedMachine);
+  const authPauseEarly = persistedMachine?.pendingAuthorization;
+  const implicitGateNodeId = !rawNodeId && waitingIds.length > 1
+    ? (authPauseEarly?.nodeId && waitingIds.includes(authPauseEarly.nodeId)
+      ? authPauseEarly.nodeId
+      : (budgetPause?.nodeId && waitingIds.includes(budgetPause.nodeId) ? budgetPause.nodeId : undefined))
+    : undefined;
+  const reqNodeId = persistedMachine
+    ? resolveLegacyTargetNodeId(persistedMachine, rawNodeId ?? implicitGateNodeId)
+    : (rawNodeId ?? implicitGateNodeId);
+  const targetWaitIds = reqNodeId ? [reqNodeId] : waitingIds;
   if (direct && waitingNow) throw new Error("请在主会话对话中回复待答问题。");
   const issued = targetWaitIds.map(id => persistedMachine?.nodes[id]?.questionIssuedAt);
   const questionIssuedAt = cp?.status === "waiting_input" && issued.length && issued.every((at): at is string => Boolean(at)) ? issued.sort().at(-1) : undefined;
@@ -171,7 +186,10 @@ export async function resumeFlow(input: {
     });
   }
   const authPause = persistedMachine?.pendingAuthorization;
-  if (authPause && (authorizationDecision(persistedMachine!, effectiveReplyText, reqNodeId) === "unclear"
+  const liveMandateRev = cp?.mandateId && !targetWs.store.isClosed() ? targetWs.store.getMandate(cp.mandateId)?.rev : undefined;
+  const reconciledRev = persistedMachine?.reconciledMandateRev ?? persistedMachine?.initialMandateRev ?? 1;
+  const authSupersededByRevision = Boolean(authPause && liveMandateRev && liveMandateRev > reconciledRev);
+  if (authPause && !authSupersededByRevision && (authorizationDecision(persistedMachine!, effectiveReplyText, reqNodeId) === "unclear"
     || (!direct && !authorizeAuthorizationTool(hub, targetFlowId, ctx, { action: "resume", reply: msg ?? effectiveReplyText })))) {
     return toolResult({
       started: false, resumed: false, held: true, awaitingUserReply: true,
@@ -179,7 +197,7 @@ export async function resumeFlow(input: {
       reason: "外部授权暂停中。请明确回复「放行本次操作」、「仅给建议不执行」或「取消任务」。未启动新阶段。",
     });
   }
-  if (waitingNow && !effectiveReplyText) {
+  if (waitingNow && !effectiveReplyText && !authSupersededByRevision) {
     return toolResult({
       started: false, resumed: false, requiresReply: true, cwd: targetWs.cwd, flowId: targetFlowId, status: cp?.status ?? "waiting_input",
       error: `Flow "${targetFlowId}" is waiting for user input; pass the user's explicit non-empty reply in message before resuming.`,

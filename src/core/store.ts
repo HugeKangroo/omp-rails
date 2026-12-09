@@ -12,7 +12,7 @@ import { recordDiagnostic } from "./diagnostics.ts";
 import {
   openProxyNoticeInbox, BOARD_SCHEMA_INDEX, BOARD_SCHEMA_TABLE, findActiveProjectLeaseRow, findFlowCheckpointByMandateQuery, findFlowLeaseRow,
   getFlowSummaryRevisionQuery, GRAPH_COLUMN_MIGRATIONS, listActiveLeasesQuery, listBoardEventsQuery, listOpenActionableCheckpointsQuery,
-  releaseScopedLeaseQuery, renewFlowLeaseQuery, runAcquireScopedLeaseTx, runAppendBoardEventTx,
+  releaseScopedLeaseQuery, renewFlowLeaseQuery, runAcquireProjectLeaseTx, runAcquireScopedLeaseTx, runAppendBoardEventTx,
   runCompleteMandateTx, runReclaimDeadCheckpointTx, runReleaseFlowOwnershipTx,
   runSaveFlowCheckpointTx, runUpdateFlowGoalTx, type UndeliveredSettlementRecord,
 } from "./store-board.ts";
@@ -37,7 +37,7 @@ import {
   type ArtifactRow, assertStoredFlowVersion, isSqliteBusyError, captureProcessStartToken, computeLeaseExpiresIso, CURRENT_SCHEMA_VERSION, DEFAULT_LEASE_HEARTBEAT_MS,
   DEFAULT_LEASE_TTL_MS, type EpistemicRow, type HandoffRow, hasCol, hasTable, isLeaseHolderAlive, isProcessAliveWithToken,
   type JobRow, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery, type MandateRow,
-  type MandateScope, MIGRATIONS, ProjectBusyError, projectDeadCheckpointAsInterrupted, type ProjectFlowLease, runAcquireProjectLeaseTx,
+  type MandateScope, MIGRATIONS, ProjectBusyError, projectDeadCheckpointAsInterrupted, type ProjectFlowLease,
   runAppendFlowSteerTx, type SaveFlowCheckpointOptions, SCHEMA_INDEXES, SCHEMA_TABLES,
   SchemaVersionTooNewError, type SettlementOutboxSeed, toArtifact, toEpistemicItem, toFlowCheckpoint, toHandoff, toJob, toLease, toMandate,
 } from "./store-schema.ts";
@@ -69,6 +69,11 @@ function sleepSyncMs(ms: number): void {
   }
 }
 
+const closeDb = (d: Database | null): void => {
+  if (!d) return;
+  try { d.close(); } catch (error) { recordDiagnostic("store:close", "Failed to close SQLite handle", { error }); }
+};
+
 export class EnhanceStore {
   private db: Database | null = null;
   private roDb: Database | null = null;
@@ -83,9 +88,7 @@ export class EnhanceStore {
   close(): void {
     this.closed = true;
     this.presenter.dispose(this.dbPath);
-    try { this.roNbDb?.close(); } catch {}
-    try { this.roDb?.close(); } catch {}
-    try { this.db?.close(); } catch {}
+    closeDb(this.roNbDb); closeDb(this.roDb); closeDb(this.db);
     this.roNbDb = null; this.roDb = null; this.db = null;
   }
 
@@ -93,8 +96,8 @@ export class EnhanceStore {
     if (this.closed) { if (!create) return null; throw new Error("EnhanceStore is closed."); }
     if (this.db) return this.db;
     if (!create && !existsSync(this.dbPath)) return null;
-    try { this.roDb?.close(); } catch {}
-    this.roDb = null;
+    closeDb(this.roNbDb); closeDb(this.roDb);
+    this.roNbDb = null; this.roDb = null;
     const dir = path.dirname(this.dbPath);
     mkdirSync(dir, { recursive: true });
     if (path.basename(dir) === ".omp-enhance") {
@@ -128,7 +131,7 @@ export class EnhanceStore {
         this.db = db;
         return db;
       } catch (err) {
-        try { db.close(); } catch {}
+        closeDb(db);
         lastErr = err;
         if (attempt < maxInitAttempts && isSqliteBusyError(err)) {
           sleepSyncMs(15 + Math.floor(Math.random() * 45));
@@ -145,9 +148,16 @@ export class EnhanceStore {
     if (busyTimeoutMs === 0) {
       if (this.roNbDb) return this.roNbDb;
       if (!existsSync(this.dbPath)) return null;
+      const nbWal = `${this.dbPath}-wal`;
       try {
+        if (existsSync(nbWal) && statSync(nbWal).size > 0 && !existsSync(`${this.dbPath}-shm`)) return null;
         const nb = new Database(this.dbPath, { readonly: true });
         nb.exec("PRAGMA busy_timeout = 0;");
+        const nbVer = Number((nb.query("PRAGMA user_version").get() as { user_version?: number } | null)?.user_version ?? 0);
+        if (nbVer > CURRENT_SCHEMA_VERSION || needsSchemaMigration(nb)) {
+          closeDb(nb);
+          return null;
+        }
         this.roNbDb = nb;
         return nb;
       } catch {
@@ -164,11 +174,11 @@ export class EnhanceStore {
       ro.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
       const roVer = Number((ro.query("PRAGMA user_version").get() as { user_version?: number } | null)?.user_version ?? 0);
       if (roVer > CURRENT_SCHEMA_VERSION) {
-        try { ro.close(); } catch {}
+        closeDb(ro);
         throw new SchemaVersionTooNewError(this.dbPath, roVer, CURRENT_SCHEMA_VERSION);
       }
       if (needsSchemaMigration(ro)) {
-        try { ro.close(); } catch {}
+        closeDb(ro);
         migrationAttempted = true;
         try { return this.writeConn(false, busyTimeoutMs); } catch (migErr) {
           recordDiagnostic("store:migrate", `Schema migration failed on ${this.dbPath}`, { error: migErr });
@@ -378,13 +388,10 @@ export class EnhanceStore {
     return acquireRunner(db, targetFlowId, () => runAcquireScopedLeaseTx(db, this.dbPath, targetFlowId, mode, pid, token, leaseToken, nowIso()));
   }
   releaseProjectFlowLease(flowId?: string, expectedLeaseToken?: string | null): boolean {
-    if (this.closed) return false;
-    const db = this.writeConn(false);
-    return db ? releaseScopedLeaseQuery(db, flowId, expectedLeaseToken) : false;
+    const db = this.closed ? null : this.writeConn(false); return db ? releaseScopedLeaseQuery(db, flowId, expectedLeaseToken) : false;
   }
-  renewFlowLease(flowId: string, leaseToken: string, ttlMs = DEFAULT_LEASE_TTL_MS): boolean {
-    const db = this.closed ? null : this.writeConn(false);
-    return db ? renewFlowLeaseQuery(db, flowId, leaseToken, nowIso(), ttlMs) : false;
+  renewFlowLease(flowId: string, leaseToken: string, ttlMs = DEFAULT_LEASE_TTL_MS, opts?: { nonBlocking?: boolean }): boolean {
+    return this.runImmediateWrite(opts?.nonBlocking, false, (db) => renewFlowLeaseQuery(db, flowId, leaseToken, nowIso(), ttlMs));
   }
 
   getProjectFlowLease(flowId?: string): ProjectFlowLease | null {
@@ -418,10 +425,7 @@ export class EnhanceStore {
     return appended;
   }
 
-  listFlowSteers(flowId: string, opts?: { afterSeq?: number; unconsumedOnly?: boolean }): FlowUserSteer[] {
-    const db = this.readConn();
-    return db ? listFlowSteersQuery(db, flowId, opts) : [];
-  }
+  listFlowSteers(flowId: string, opts?: { afterSeq?: number; unconsumedOnly?: boolean }): FlowUserSteer[] { const db = this.readConn(); return db ? listFlowSteersQuery(db, flowId, opts) : []; }
 
   markFlowSteersConsumed(flowId: string, steerIds: readonly string[], stageId: string): number {
     const ids = [...new Set(steerIds.map((id) => id.trim()).filter(Boolean))];
@@ -455,13 +459,9 @@ export class EnhanceStore {
   releaseFlowOwnership(flowId?: string | null, ownerPid?: number, expectedLeaseToken?: string | null, opts?: { nonBlocking?: boolean }): void {
     this.runImmediateWrite(opts?.nonBlocking, undefined, db => runReleaseFlowOwnershipTx(db, flowId, ownerPid, expectedLeaseToken));
   }
-  findFlowCheckpointByMandate(mandateId: string): PersistedFlowCheckpoint | null {
-    const db = this.readConn();
-    return db ? findFlowCheckpointByMandateQuery(db, mandateId) : null;
-  }
+  findFlowCheckpointByMandate(mandateId: string): PersistedFlowCheckpoint | null { const db = this.readConn(); return db ? findFlowCheckpointByMandateQuery(db, mandateId) : null; }
   updateFlowRunGoal(flowId: string, nextGoal: string): PersistedFlowCheckpoint | null {
-    if (this.closed) return null;
-    const db = this.writeConn(false);
+    const db = this.closed ? null : this.writeConn(false);
     return db ? db.transaction(() => runUpdateFlowGoalTx(db, flowId, nextGoal, nowIso())).immediate() : null;
   }
   listOpenActionableCheckpoints(): PersistedFlowCheckpoint[] { const db = this.readConn(); return db ? listOpenActionableCheckpointsQuery(db) : []; }
@@ -576,16 +576,9 @@ export class EnhanceStore {
     const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
     return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
   }
-  getFlowRunsRevision(): string {
-    const db = this.readConn();
-    return db ? getFlowSummaryRevisionQuery(db, this.db !== null) : "0::0::0::0";
-  }
-  listFlowSummaryCheckpoints(limit = 20): PersistedFlowCheckpoint[] {
-    const db = this.readConn();
-    return db ? listSummaryFlowCheckpointsQuery(db, this.db !== null, limit) : [];
-  }
+  getFlowRunsRevision(): string { const db = this.readConn(); return db ? getFlowSummaryRevisionQuery(db, this.db !== null) : "0::0::0::0"; }
+  listFlowSummaryCheckpoints(limit = 20): PersistedFlowCheckpoint[] { const db = this.readConn(); return db ? listSummaryFlowCheckpointsQuery(db, this.db !== null, limit) : []; }
   searchFlowCheckpoints(query: string, limit = 200): PersistedFlowCheckpoint[] {
-    const db = this.readConn();
-    return db ? searchFlowCheckpointsQuery(db, this.db !== null, query, limit) : [];
+    const db = this.readConn(); return db ? searchFlowCheckpointsQuery(db, this.db !== null, query, limit) : [];
   }
 }

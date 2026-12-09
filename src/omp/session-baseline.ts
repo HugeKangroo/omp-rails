@@ -10,83 +10,86 @@ function sameModel(a: unknown, b: unknown): boolean {
   return Boolean(ma.id && ma.provider === mb.provider && ma.id === mb.id);
 }
 
-export class SessionBaselineManager {
-  private baseModel: unknown = undefined;
-  private baseThinking: string | undefined = undefined;
-  private baseActiveTools: string[] | undefined = undefined;
-  private modelOverridden = false;
-  private overriddenModel: unknown = undefined;
-  private thinkingOverridden = false;
-  private overriddenThinking: string | undefined = undefined;
-  private toolsOverridden = false;
-  private appliedTools: string[] = [];
-  private manuallyDisabled = new Set<string>();
+type SessionBaselineState = {
+  baseModel: unknown; baseThinking?: string; baseActiveTools?: string[];
+  modelOverridden: boolean; overriddenModel: unknown;
+  thinkingOverridden: boolean; overriddenThinking?: string;
+  toolsOverridden: boolean; appliedTools: string[]; manuallyDisabled: Set<string>;
+};
+const emptyBaselineState = (): SessionBaselineState => ({
+  baseModel: undefined, modelOverridden: false, overriddenModel: undefined,
+  thinkingOverridden: false, toolsOverridden: false, appliedTools: [], manuallyDisabled: new Set(),
+});
 
-  reconcileManualChanges(pi: any, ctx: any): void {
-    this.reconcileTools(pi);
+export class SessionBaselineManager {
+  private st: SessionBaselineState = emptyBaselineState();
+
+  setActiveSession(_sessionId: string): void {}
+
+  reconcileManualChanges(pi: any, ctx: any, _sessionId?: string): void {
+    const st = this.st;
+    this.reconcileTools(pi, st);
     const curModel = ctx?.model;
-    if (curModel !== undefined) {
-      if (!this.modelOverridden || !sameModel(curModel, this.overriddenModel)) {
-        this.baseModel = curModel; this.modelOverridden = false; this.overriddenModel = undefined;
-      }
+    if (curModel !== undefined && (!st.modelOverridden || !sameModel(curModel, st.overriddenModel))) {
+      st.baseModel = curModel; st.modelOverridden = false; st.overriddenModel = undefined;
     }
     const curThinking = pi?.getThinkingLevel?.();
-    if (typeof curThinking === "string") {
-      if (!this.thinkingOverridden || curThinking !== this.overriddenThinking) {
-        this.baseThinking = curThinking; this.thinkingOverridden = false; this.overriddenThinking = undefined;
-      }
+    if (typeof curThinking === "string" && (!st.thinkingOverridden || curThinking !== st.overriddenThinking)) {
+      st.baseThinking = curThinking; st.thinkingOverridden = false; st.overriddenThinking = undefined;
     }
   }
 
-  private reconcileTools(pi: any): void {
-    if (!this.toolsOverridden) return;
+  private reconcileTools(pi: any, st: SessionBaselineState): void {
+    if (!st.toolsOverridden) return;
     const live = this.getLiveActiveToolsIfReliable(pi);
     if (!live) return;
-    const removed = this.appliedTools.filter(t => !live.includes(t));
-    const added = live.filter(t => !this.appliedTools.includes(t));
-    for (const t of removed) this.manuallyDisabled.add(t);
-    for (const t of added) this.manuallyDisabled.delete(t);
-    if (this.baseActiveTools) {
-      this.baseActiveTools = [...new Set([...this.baseActiveTools, ...added])]
+    const removed = st.appliedTools.filter(t => !live.includes(t));
+    const added = live.filter(t => !st.appliedTools.includes(t));
+    for (const t of removed) st.manuallyDisabled.add(t);
+    for (const t of added) st.manuallyDisabled.delete(t);
+    if (st.baseActiveTools) {
+      st.baseActiveTools = [...new Set([...st.baseActiveTools, ...added])]
         .filter(t => !isCompanionTool(t) && !removed.includes(t));
     }
-    this.appliedTools = live;
+    st.appliedTools = live;
   }
 
-  async applyToolOverrides(role: RoleSpec | null, pi: any): Promise<void> {
+  async applyToolOverrides(role: RoleSpec | null, pi: any, _sessionId?: string): Promise<void> {
     if (typeof pi?.setActiveTools !== "function") return;
-    this.reconcileTools(pi);
+    const st = this.st;
+    this.reconcileTools(pi, st);
     const current = this.getLiveActiveToolsIfReliable(pi);
     if (!role) {
-      if (this.toolsOverridden && this.baseActiveTools) await pi.setActiveTools([...this.baseActiveTools]);
+      if (st.toolsOverridden && st.baseActiveTools) await pi.setActiveTools([...st.baseActiveTools]);
       else if (current?.some(isCompanionTool)) await pi.setActiveTools(current.filter(n => !isCompanionTool(n)));
-      this.toolsOverridden = false;
-      this.appliedTools = [];
-      this.manuallyDisabled.clear();
+      st.toolsOverridden = false;
+      st.appliedTools = [];
+      st.manuallyDisabled.clear();
       return;
     }
     const allTools = pi.getAllTools?.() ?? current;
     if (!allTools) return;
     const base = current ?? allTools.map((t: { name: string }) => t.name);
-    const desired = resolveRoleActiveTools(role, allTools, "foreground").filter(t => !this.manuallyDisabled.has(t));
+    const desired = resolveRoleActiveTools(role, allTools, "foreground").filter(t => !st.manuallyDisabled.has(t));
     await pi.setActiveTools(desired);
-    if (!this.toolsOverridden) this.baseActiveTools = base.filter((n: string) => !isCompanionTool(n));
-    this.toolsOverridden = true;
-    this.appliedTools = this.getLiveActiveToolsIfReliable(pi) ?? desired;
+    if (!st.toolsOverridden) st.baseActiveTools = base.filter((n: string) => !isCompanionTool(n));
+    st.toolsOverridden = true;
+    st.appliedTools = this.getLiveActiveToolsIfReliable(pi) ?? desired;
   }
 
-  async applyPhaseTools(pi: any, desiredTools: readonly string[]): Promise<void> {
+  async applyPhaseTools(pi: any, desiredTools: readonly string[], _sessionId?: string): Promise<void> {
     if (typeof pi?.setActiveTools !== "function") return;
-    this.reconcileTools(pi);
-    const filtered = desiredTools.filter((t) => !this.manuallyDisabled.has(t));
-    if (!this.toolsOverridden) {
+    const st = this.st;
+    this.reconcileTools(pi, st);
+    const filtered = desiredTools.filter((t) => !st.manuallyDisabled.has(t));
+    if (!st.toolsOverridden) {
       const current = this.getLiveActiveToolsIfReliable(pi);
-      if (current) this.baseActiveTools = current.filter((n) => !isCompanionTool(n));
+      if (current) st.baseActiveTools = current.filter((n) => !isCompanionTool(n));
     }
     try {
       await pi.setActiveTools(filtered);
-      this.toolsOverridden = true;
-      this.appliedTools = this.getLiveActiveToolsIfReliable(pi) ?? [...filtered];
+      st.toolsOverridden = true;
+      st.appliedTools = this.getLiveActiveToolsIfReliable(pi) ?? [...filtered];
     } catch {}
   }
 
@@ -97,38 +100,33 @@ export class SessionBaselineManager {
   }
 
   async applyRoleOverrides(_sessionId: string, role: RoleSpec | null, pi: any, ctx: any, settings?: EnhanceSettings): Promise<void> {
+    const st = this.st;
     this.reconcileManualChanges(pi, ctx);
     const reader = modelSettingsReader(pi, ctx);
     const effModelSpec = role ? resolveEffectiveRoleModelSpec(role, settings) : undefined;
-    let resolvedModel: unknown = undefined;
-    if (effModelSpec && effModelSpec !== "inherit") {
-      if (!this.modelOverridden) this.baseModel = ctx?.model ?? this.baseModel;
-      resolvedModel = resolveModelSpec(effModelSpec, ctx, reader);
-      if (resolvedModel && typeof pi?.setModel === "function") {
-        await pi.setModel(resolvedModel); this.modelOverridden = true; this.overriddenModel = resolvedModel;
-      }
-    } else if (this.modelOverridden) {
-      if (this.baseModel !== undefined && typeof pi?.setModel === "function") await pi.setModel(this.baseModel);
-      this.modelOverridden = false; this.overriddenModel = undefined;
+    const baseCtx = st.modelOverridden && st.baseModel !== undefined && ctx && typeof ctx === "object"
+      ? Object.create(ctx, { model: { value: st.baseModel, enumerable: true } }) : ctx;
+    const resolvedModel = effModelSpec && effModelSpec !== "inherit" ? resolveModelSpec(effModelSpec, baseCtx, reader) : undefined;
+    if (resolvedModel && typeof pi?.setModel === "function") {
+      if (!st.modelOverridden) st.baseModel = ctx?.model ?? st.baseModel;
+      await pi.setModel(resolvedModel);
+      const restoredToBase = st.modelOverridden && st.baseModel !== undefined && sameModel(resolvedModel, st.baseModel);
+      st.modelOverridden = !restoredToBase;
+      st.overriddenModel = restoredToBase ? undefined : resolvedModel;
+    } else if (st.modelOverridden) {
+      if (st.baseModel !== undefined && typeof pi?.setModel === "function") await pi.setModel(st.baseModel);
+      st.modelOverridden = false; st.overriddenModel = undefined;
     }
     const effectiveThinking = role?.thinking && role.thinking !== "inherit"
       ? role.thinking
       : (effModelSpec && effModelSpec !== "inherit" ? extractModelSpecThinking(effModelSpec, reader, ctx, resolvedModel) : undefined);
-    if (effectiveThinking) {
-      if (!this.thinkingOverridden) this.baseThinking = pi?.getThinkingLevel?.() ?? this.baseThinking;
-      if (typeof pi?.setThinkingLevel === "function") {
-        pi.setThinkingLevel(effectiveThinking); this.thinkingOverridden = true; this.overriddenThinking = effectiveThinking;
-      }
-    } else if (this.thinkingOverridden) {
-      if (this.baseThinking !== undefined && typeof pi?.setThinkingLevel === "function") pi.setThinkingLevel(this.baseThinking);
-      this.thinkingOverridden = false; this.overriddenThinking = undefined;
+    if (effectiveThinking && typeof pi?.setThinkingLevel === "function") {
+      if (!st.thinkingOverridden) st.baseThinking = pi?.getThinkingLevel?.() ?? st.baseThinking;
+      pi.setThinkingLevel(effectiveThinking); st.thinkingOverridden = true; st.overriddenThinking = effectiveThinking;
+    } else if (!effectiveThinking && st.thinkingOverridden) {
+      if (st.baseThinking !== undefined && typeof pi?.setThinkingLevel === "function") pi.setThinkingLevel(st.baseThinking);
+      st.thinkingOverridden = false; st.overriddenThinking = undefined;
     }
   }
-
-  clear(): void {
-    this.baseModel = undefined; this.baseThinking = undefined; this.baseActiveTools = undefined;
-    this.modelOverridden = false; this.overriddenModel = undefined;
-    this.thinkingOverridden = false; this.overriddenThinking = undefined; this.toolsOverridden = false;
-    this.appliedTools = []; this.manuallyDisabled.clear();
-  }
+  clear(): void { this.st = emptyBaselineState(); }
 }

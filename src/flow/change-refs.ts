@@ -62,8 +62,19 @@ export function pinPreview(root: string, id: string, base: string, tip: string, 
     const ref = saved + "/authorization";
     const blob = writeRecord(root, { owner: identity(root, true), id, ...pair, tip, authorization });
     const old = directRef(root, ref, "blob");
-    // Re-publication is allowed only for exactly the same reviewed candidate.
-    commands.push(old ? `verify ${ref} ${blob}` : `create ${ref} ${blob}`);
+    let allowRevAdvance = false;
+    if (old && old !== blob) {
+      try {
+        const prev = JSON.parse(git(root, ["cat-file", "blob", old])) as { authorization?: { mandateId?: string; rev?: number } };
+        allowRevAdvance = Boolean(
+          prev?.authorization?.mandateId === authorization.mandateId
+          && typeof prev.authorization.rev === "number"
+          && authorization.rev > prev.authorization.rev,
+        );
+      } catch { allowRevAdvance = false; }
+    }
+    // Re-publication is allowed for the exact same reviewed candidate, or a strictly newer Mandate revision.
+    commands.push(old ? (allowRevAdvance ? `update ${ref} ${blob} ${old}` : `verify ${ref} ${blob}`) : `create ${ref} ${blob}`);
   }
   transaction(root, commands);
   return { ...pair, authorization };

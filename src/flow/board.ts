@@ -35,11 +35,6 @@ export function resolveLiveNodeBrief(specBrief: NodeBrief | string | undefined, 
   return `${header}\n${formatNodeBrief(revised, mandate.goal)}`;
 }
 
-export function resolveLinearContractTargetIndex(roles: readonly RoleSpec[]): number {
-  for (let i = roles.length - 1; i >= 0; i--) if (!isRoleReadOnly(roles[i]!)) return i;
-  return roles.length - 1;
-}
-
 export function resolveGraphContractTargetNodeId(nodes: readonly FlowNodeSpec[], roleOf: (roleId: string) => RoleSpec | undefined): string | undefined {
   const rev = [...nodes].reverse();
   const finalPhase = rev.find((n) => n.kind === "role" && n.isFinalWorkflowPhase && n.role && !isRoleReadOnly(roleOf(n.role)));
@@ -118,7 +113,7 @@ export function isNodeValidlyReused(state: FlowMachineState, nodeId: string, tar
   for (const [rel, expectedSha] of shaEntries) {
     const okDisk = verifyArtifactDigest(path.resolve(checkDir, rel), { sha256: expectedSha }).ok;
     const okCommit = !okDisk && Boolean(rt?.commitSha)
-      && verifyCommitPath(state.cwd, rt!.commitSha!, rel, { sha256: expectedSha }) === null;
+      && verifyCommitPath(state.cwd, rt!.commitSha!, rel, { sha256: expectedSha }) === undefined;
     if (!okDisk && !okCommit) return false;
   }
   if (att.fromGoal !== undefined && att.toGoal !== undefined) {

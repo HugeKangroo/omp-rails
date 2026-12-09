@@ -12,14 +12,23 @@
  *   5. Clean-Room Tarball Packaging & Auto-Discovery: `bun pm pack` -> extract into empty dir with no
  *      node_modules/repo files -> `omp plugin link` -> `omp plugin doctor` (0 errors) -> boot real `omp`
  *      WITHOUT `-e` and complete a real Flow from the packaged tarball.
+ *   6. Real Git Live `/pause` -> Worktree Preservation -> Resume -> Main Landing.
+ *   7. Real Local Slash Commands (`/coord status`, `/model`) + Clarification Turn 1 -> Turn 2
+ *      (zero orphaned `flow_pending_inputs` deadlocks).
+ *   8. Real Crash-Mid-Publication Recovery: dead `active_flow` lease + `phase="applying"` receipt blocks
+ *      blind resume via real OMP RPC, reports recovery via `/flow diff`, and auto-reclaims lease on undo.
  *
  * Run: `bun run check:e2e`
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { EnhanceStore } from "../src/core/store.ts";
+import { beginApply, readUndo } from "../src/flow/change-refs.ts";
+import { planFlowChanges } from "../src/flow/flow-changes.ts";
 
 type ChatMsg = { role?: string; content?: unknown; tool_calls?: unknown[]; tool_call_id?: string };
 
@@ -79,13 +88,16 @@ async function runOmpScenario(input: {
   name: string;
   defaultRole: "off" | "on";
   extensionMode?: "repo" | "tarball-link";
+  interactiveRpc?: boolean;
+  extraEnv?: (home: string) => Record<string, string>;
   setupProject?: (cwd: string) => void;
-  onRequest: (body: { messages?: ChatMsg[]; tools?: any[] }) => Response | Promise<Response>;
+  onRequest: (body: { messages?: ChatMsg[]; tools?: any[] }, signal?: AbortSignal) => Response | Promise<Response>;
   drive: (ctx: {
     send: (cmd: object) => Promise<void>;
     waitFor: (pred: (ev: any) => boolean, label: string, timeoutMs?: number) => Promise<any>;
     events: any[];
     cwd: string;
+    home: string;
   }) => Promise<void>;
 }): Promise<void> {
   const home = mkdtempSync(path.join(tmpdir(), `omp-release-gate-${input.name}-`));
@@ -105,7 +117,7 @@ async function runOmpScenario(input: {
         return sseText("391");
       }
       reqTrace.push(`req#${reqTrace.length + 1} msgs=${msgs.length} lastRole=${last?.role} lastPreview=${lastPreview.slice(0, 140).replace(/\n/g, " ")}`);
-      return await input.onRequest(body);
+      return await input.onRequest(body, req.signal);
     },
   });
   try {
@@ -125,6 +137,7 @@ async function runOmpScenario(input: {
       TMPDIR: home,
       PATH: process.env.PATH,
       OMP_ENHANCE_HOME: home,
+      ...(input.extraEnv ? input.extraEnv(home) : {}),
     };
 
     if (input.extensionMode === "tarball-link") {
@@ -163,7 +176,7 @@ async function runOmpScenario(input: {
     } else {
       writeFileSync(lock, JSON.stringify({ settings: { "omp-enhance": { defaultRole: input.defaultRole, supervisorEnabled: false } } }));
       env.OMP_ENHANCE_PLUGIN_LOCK_PATH = lock;
-      cmd = [ompBin, "--mode", "rpc", "--no-ui", "--model", "lab/primary", "--offline",
+      cmd = [ompBin, "--mode", "rpc", ...(input.interactiveRpc ? [] : ["--no-ui"]), "--model", "lab/primary", "--offline",
         "--no-session", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title", "--no-extensions", "-e", root];
     }
 
@@ -217,7 +230,7 @@ async function runOmpScenario(input: {
     };
 
     try {
-      await input.drive({ send, waitFor, events, cwd });
+      await input.drive({ send, waitFor, events, cwd, home });
     } finally {
       child.kill();
       await Promise.allSettled([child.exited, stdoutReader, stderrReader]);
@@ -684,6 +697,320 @@ async function testCleanRoomTarballInstallAndAutoDiscovery(): Promise<void> {
   console.log(`  ✓ Scenario 5: clean-room bun pm pack -> omp plugin link & doctor -> real OMP auto-discovery Flow (${observedFlowId})`);
 }
 
+function initGitRepo(cwd: string): void {
+  const g = (args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  g(["init", "-q"]);
+  g(["config", "user.name", "Release Gate"]);
+  g(["config", "user.email", "gate@example.com"]);
+  g(["add", "."]);
+  g(["commit", "-q", "-m", "initial"]);
+}
+
+async function waitUntil(pred: () => boolean, label: string, timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pred()) return;
+    await Bun.sleep(50);
+  }
+  throw new Error(`Timed out waiting for condition: ${label}`);
+}
+
+async function testGitLivePauseWorktreePreservationAndResume(): Promise<void> {
+  let observedFlowId = "";
+  let workerPausedGateResolve: (() => void) | null = null;
+  let workerEnteredHold = false;
+  let workerRunPhase = 0;
+  let coordStep = 0;
+
+  await runOmpScenario({
+    name: "git-pause-resume",
+    defaultRole: "on",
+    interactiveRpc: true,
+    setupProject(cwd) {
+      initGitRepo(cwd);
+    },
+    async onRequest(body, signal) {
+      const msgs = body.messages ?? [];
+      const sys = msgs.filter((m) => m.role === "system" || m.role === "developer").map(msgText).join("\n");
+      const joined = msgs.map(msgText).join("\n");
+      if (sys.includes("## Active Role: worker")) {
+        const toolResults = msgs.filter((m) => m.role === "tool");
+        const alreadyHandedOff = toolResults.some((m) => msgText(m).includes('"fromRole"') || msgText(m).includes("handoffId"));
+        if (alreadyHandedOff) return sseText("Worker finished.");
+        if (workerRunPhase === 0) {
+          workerRunPhase = 1;
+          return sseToolCall("s6-write", "write", { path: "paused-work.txt", content: "preserved-across-pause\n" });
+        }
+        if (workerRunPhase === 1) {
+          workerRunPhase = 2;
+          workerEnteredHold = true;
+          await new Promise<void>((resolve) => {
+            workerPausedGateResolve = resolve;
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return sseText("Aborted on pause.");
+        }
+        if (toolResults.length === 0) {
+          return sseToolCall("s6-read", "read", { path: "paused-work.txt" });
+        }
+        return sseToolCall("s6-ho", "enhance_handoff", {
+          verdict: "ready",
+          summary: "Completed paused-work.txt after pause and resume.",
+          artifactPaths: ["paused-work.txt"],
+          verifiedFacts: [{ claim: "paused-work.txt preserved across pause", evidenceRef: "paused-work.txt:1" }],
+        });
+      }
+
+      const lastMsg = msgs.at(-1);
+      const lastText = lastMsg ? msgText(lastMsg) : "";
+      if (joined.includes("Start pausable git task") && coordStep === 0) {
+        coordStep = 1;
+        return sseToolCall("s6-start", "enhance_flow_start", {
+          roles: ["worker"],
+          goal: "Write paused-work.txt",
+          wait: false,
+        });
+      }
+      if (coordStep === 1 && lastMsg?.role === "tool" && lastText.includes('"flowId"')) {
+        observedFlowId = parseFlowIdFromToolText(lastText);
+        coordStep = 2;
+        return sseText(`Started background task ${observedFlowId}.`);
+      }
+      if (joined.includes("Resume paused git task") && coordStep === 2) {
+        coordStep = 3;
+        return sseToolCall("s6-resume", "enhance_flow_control", {
+          action: "resume",
+          flowId: observedFlowId,
+          wait: true,
+        });
+      }
+      if (coordStep === 3 && lastMsg?.role === "tool" && lastText.includes('"completed"')) {
+        coordStep = 4;
+        return sseText("Paused git task resumed and completed.");
+      }
+      return sseText("OK.");
+    },
+    async drive({ send, waitFor, events, cwd }) {
+      const dbPath = path.join(cwd, ".omp-enhance", "state.sqlite");
+      await send({ type: "prompt", id: "s6-1", message: "Start pausable git task" });
+      await waitFor((e) => e.type === "session_settled" && events.filter((x) => x.type === "session_settled").length >= 1, "s6-started", 25_000);
+      await waitUntil(() => workerEnteredHold, "worker-wrote-and-held", 20_000);
+
+      // Trigger real OMP `/pause` slash command via RPC prompt!
+      await send({ type: "prompt", id: "s6-pause", message: "/pause" });
+      workerPausedGateResolve?.();
+
+      await waitUntil(() => {
+        if (!existsSync(dbPath)) return false;
+        const db = new Database(dbPath, { readonly: true });
+        try {
+          const row = db.query("SELECT status, machine_state_json FROM flow_runs WHERE flow_id = ?").get(observedFlowId) as { status?: string; machine_state_json?: string } | null;
+          return row?.status === "interrupted" && Boolean(row.machine_state_json?.includes('"status":"interrupted"'));
+        } finally { db.close(); }
+      }, "checkpoint-interrupted", 20_000);
+
+      // Pause MUST preserve worktree & partial file without prematurely landing to main!
+      const wtDir = path.join(cwd, ".omp-enhance", "worktrees", observedFlowId);
+      assert.equal(existsSync(wtDir), true, "Live /pause must preserve Flow worktrees directory");
+      assert.equal(existsSync(path.join(cwd, "paused-work.txt")), false, "Paused edit must not land in main before completion");
+
+      await send({ type: "prompt", id: "s6-resume", message: "Resume paused git task" });
+      await waitFor((e) => e.type === "message_end" && e.message?.role === "assistant" && JSON.stringify(e.message.content).includes("Paused git task resumed and completed."), "s6-resumed-done", 30_000);
+      assert.equal(readFileSync(path.join(cwd, "paused-work.txt"), "utf8"), "preserved-across-pause\n", "Resumed Flow must land preserved paused-work.txt to main");
+    },
+  });
+  console.log(`  ✓ Scenario 6: real OMP Git /pause -> interrupted + worktree preserved -> resume -> landed (${observedFlowId})`);
+}
+
+async function testSlashCommandsAndClarificationTurn2(): Promise<void> {
+  let observedFlowId = "";
+  let releaseReviewer: (() => void) | null = null;
+  let reviewerHeld = false;
+  let coordStep = 0;
+
+  await runOmpScenario({
+    name: "slash-and-clarify",
+    defaultRole: "on",
+    interactiveRpc: true,
+    async onRequest(body, signal) {
+      const msgs = body.messages ?? [];
+      const sys = msgs.filter((m) => m.role === "system" || m.role === "developer").map(msgText).join("\n");
+      const joined = msgs.map(msgText).join("\n");
+      if (sys.includes("## Active Role: reviewer")) {
+        const toolResults = msgs.filter((m) => m.role === "tool");
+        if (toolResults.length === 0) return sseToolCall("s7-read", "read", { path: "spec.txt" });
+        const alreadyHandedOff = toolResults.some((m) => msgText(m).includes('"fromRole"') || msgText(m).includes("handoffId"));
+        if (alreadyHandedOff) return sseText("Reviewer finished.");
+        if (!reviewerHeld) {
+          reviewerHeld = true;
+          await new Promise<void>((resolve) => {
+            releaseReviewer = resolve;
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+        return sseToolCall("s7-ho", "enhance_handoff", {
+          verdict: "ready",
+          summary: "Spec verified cleanly with zero orphaned input holds.",
+          verifiedFacts: [{ claim: "spec.txt verified", evidenceRef: "spec.txt:1" }],
+        });
+      }
+
+      const lastMsg = msgs.at(-1);
+      const lastText = lastMsg ? msgText(lastMsg) : "";
+      if (joined.includes("Start background review") && coordStep === 0) {
+        coordStep = 1;
+        return sseToolCall("s7-start", "enhance_flow_start", {
+          roles: ["reviewer"],
+          goal: "Review spec.txt in background",
+          wait: false,
+        });
+      }
+      if (coordStep === 1 && lastMsg?.role === "tool" && lastText.includes('"flowId"')) {
+        observedFlowId = parseFlowIdFromToolText(lastText);
+        coordStep = 2;
+        return sseText(`Background review ${observedFlowId} running.`);
+      }
+      if (lastMsg?.role === "user" && lastText.includes("改一下输出")) {
+        return sseText("请问你想改成 JSON 还是 Markdown？");
+      }
+      if (lastMsg?.role === "user" && lastText.includes("不用改了")) {
+        return sseText("好的，当前继续沿用原格式执行后台评审。");
+      }
+      return sseText("OK.");
+    },
+    async drive({ send, waitFor, events, cwd }) {
+      const dbPath = path.join(cwd, ".omp-enhance", "state.sqlite");
+      const countOpenPending = (): number => {
+        if (!existsSync(dbPath)) return 0;
+        const db = new Database(dbPath, { readonly: true });
+        try {
+          const row = db.query("SELECT COUNT(*) AS cnt FROM flow_pending_inputs WHERE flow_id = ? AND status = 'pending'").get(observedFlowId) as { cnt?: number } | null;
+          return Number(row?.cnt ?? 0);
+        } finally { db.close(); }
+      };
+
+      await send({ type: "prompt", id: "s7-1", message: "Start background review" });
+      await waitFor((e) => e.type === "session_settled" && events.filter((x) => x.type === "session_settled").length >= 1, "s7-started", 25_000);
+      await waitUntil(() => reviewerHeld, "s7-reviewer-held", 20_000);
+
+      // 1) Local host slash commands while Flow is running must NOT create orphaned flow_pending_inputs rows!
+      await send({ type: "prompt", id: "s7-cmd1", message: "/coord status" });
+      await send({ type: "prompt", id: "s7-cmd2", message: "/model lab/primary" });
+      await Bun.sleep(400);
+      assert.equal(countOpenPending(), 0, "Local slash commands must never create orphaned flow_pending_inputs holds");
+
+      // 2) Turn 1 ambiguous message -> coordinator asks clarification -> hold stays open (count=1).
+      const beforeT1 = events.filter((x) => x.type === "session_settled").length;
+      await send({ type: "prompt", id: "s7-t1", message: "改一下输出" });
+      await waitFor((e) => e.type === "message_end" && e.message?.role === "assistant" && JSON.stringify(e.message.content).includes("请问你想改成"), "s7-clarify-ask", 20_000);
+      await waitFor((e) => e.type === "session_settled" && events.filter((x) => x.type === "session_settled").length > beforeT1, "s7-t1-settled", 15_000);
+      assert.equal(countOpenPending(), 1, "Turn 1 clarification question should hold pending input open");
+
+      // 3) Turn 2 user resolves without mutating -> Turn 1 clarifying hold MUST clear to 0!
+      const beforeT2 = events.filter((x) => x.type === "session_settled").length;
+      await send({ type: "prompt", id: "s7-t2", message: "不用改了，只告诉我当前格式" });
+      await waitFor((e) => e.type === "message_end" && e.message?.role === "assistant" && JSON.stringify(e.message.content).includes("继续沿用原格式"), "s7-t2-answer", 20_000);
+      await waitFor((e) => e.type === "session_settled" && events.filter((x) => x.type === "session_settled").length > beforeT2, "s7-t2-settled", 15_000);
+      assert.equal(countOpenPending(), 0, "Turn 2 clean answer must clear Turn 1 clarifying hold");
+
+      // 4) Release reviewer -> Flow settles cleanly to completed (not stuck on pending hold)!
+      releaseReviewer?.();
+      await waitUntil(() => {
+        const db = new Database(dbPath, { readonly: true });
+        try {
+          const row = db.query("SELECT status FROM flow_runs WHERE flow_id = ?").get(observedFlowId) as { status?: string } | null;
+          return row?.status === "completed";
+        } finally { db.close(); }
+      }, "s7-flow-completed", 25_000);
+    },
+  });
+  console.log(`  ✓ Scenario 7: real OMP slash cmds + clarification Turn 1->Turn 2 -> 0 orphaned holds -> completed (${observedFlowId})`);
+}
+
+async function testCrashMidPublicationRecoveryAndUndo(): Promise<void> {
+  const crashFlowId = "flw-crash-gate";
+  let resumeBlockedByIncompleteWrite = false;
+  let step = 0;
+
+  await runOmpScenario({
+    name: "crash-mid-publication",
+    defaultRole: "on",
+    extraEnv: (home) => ({ OMP_ENHANCE_CMD_OUT: path.join(home, "cmd-out.txt") }),
+    setupProject(cwd) {
+      initGitRepo(cwd);
+      const g = (args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+      const base = g(["rev-parse", "HEAD"]);
+      const baseIdx = g(["write-tree"]);
+      writeFileSync(path.join(cwd, "spec.txt"), "partial-crash-bytes\n", "utf8");
+      g(["add", "spec.txt"]);
+      g(["commit", "-q", "-m", "candidate"]);
+      const cand = g(["rev-parse", "HEAD"]);
+      g(["reset", "--hard", "-q", base]);
+      beginApply(cwd, crashFlowId, base, cand, baseIdx);
+      writeFileSync(path.join(cwd, "spec.txt"), "partial-crash-bytes\n", "utf8");
+
+      const store = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
+      const m = store.upsertMandate({ goal: "Modify spec.txt", flowId: crashFlowId });
+      store.saveFlowCheckpoint({
+        flowId: crashFlowId, mandateId: m.id, goal: m.goal, cwd, roleChain: ["worker"],
+        status: "running", currentIndex: 0, repairRound: 0, lastHandoffId: null, maxRepairRounds: 1,
+        snapshotJson: JSON.stringify({ flowId: crashFlowId, status: "running", roleChain: ["worker"], stages: [], entries: [] }),
+        ownerPid: 999999, ownerStartToken: "dead-crash-token", leaseToken: "dead-lease",
+        updatedAt: new Date().toISOString(),
+      });
+      store.close();
+      const db = new Database(path.join(cwd, ".omp-enhance", "state.sqlite"));
+      db.query(
+        "INSERT OR REPLACE INTO project_leases (lease_key, flow_id, owner_pid, owner_start_token, lease_token, acquired_at, heartbeat_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run("active_flow", crashFlowId, 999999, "dead-crash-token", "dead-lease", new Date().toISOString(), new Date().toISOString(), new Date(Date.now() + 60_000).toISOString());
+      db.close();
+    },
+    onRequest(body) {
+      const msgs = body.messages ?? [];
+      const joined = msgs.map(msgText).join("\n");
+      const lastMsg = msgs.at(-1);
+      const lastText = lastMsg ? msgText(lastMsg) : "";
+      if (joined.includes("Try resuming crashed flow") && step === 0) {
+        step = 1;
+        return sseToolCall("s8-resume", "enhance_flow_control", { action: "resume", flowId: crashFlowId });
+      }
+      if (step === 1 && lastMsg?.role === "tool") {
+        if (lastText.includes("未完成") || lastText.includes("/flow undo") || lastText.includes("applying")) {
+          resumeBlockedByIncompleteWrite = true;
+        }
+        step = 2;
+        return sseText("Blocked resume until incomplete publication is recovered.");
+      }
+      return sseText("OK.");
+    },
+    async drive({ send, waitFor, events, cwd, home }) {
+      await send({ type: "prompt", id: "s8-1", message: "Try resuming crashed flow" });
+      await waitFor((e) => e.type === "session_settled" && events.filter((x) => x.type === "session_settled").length >= 1, "s8-resume-blocked", 25_000);
+      assert.equal(resumeBlockedByIncompleteWrite, true, "resumeFlow must block blind resume while applying undo receipt exists");
+
+      await send({ type: "prompt", id: "s8-diff", message: `/flow diff ${crashFlowId}` });
+      await waitUntil(() => existsSync(path.join(home, "cmd-out.txt")), "s8-diff-output", 10_000);
+      const diffOut = readFileSync(path.join(home, "cmd-out.txt"), "utf8");
+      assert.ok(diffOut.includes(crashFlowId), `Expected /flow diff output to mention ${crashFlowId}, got: ${diffOut}`);
+
+      // Execute undo with live EnhanceStore -> must auto-reclaim dead active_flow lease and restore spec.txt!
+      const store = new EnhanceStore(path.join(cwd, ".omp-enhance", "state.sqlite"));
+      try {
+        const cp = store.getFlowCheckpoint(crashFlowId);
+        const plan = planFlowChanges(cwd, crashFlowId, cp, store);
+        assert.ok(plan.undo, "Incomplete applying receipt must expose undo recovery action");
+        const undoMsg = plan.undo.run();
+        assert.ok(undoMsg.includes("已撤回"), `Expected undo success, got: ${undoMsg}`);
+        assert.equal(readFileSync(path.join(cwd, "spec.txt"), "utf8"), "release-gate-spec v1\n", "Undo must restore original spec.txt bytes");
+        assert.equal(readUndo(cwd, crashFlowId), undefined, "Undo must clean up completed applying receipt");
+      } finally {
+        store.close();
+      }
+    },
+  });
+  console.log(`  ✓ Scenario 8: real OMP crash-mid-publication blocks blind resume & auto-reclaims dead lease on undo (${crashFlowId})`);
+}
+
 async function main(): Promise<void> {
   console.log(`Running zero-cost real OMP RPC release smoke gate (${ompBin})...`);
   await testDefaultOffNativePreservation();
@@ -691,7 +1018,10 @@ async function main(): Promise<void> {
   await testSingleActiveGuardCancelAndContextCeiling();
   await testBreakpointAuthPauseAndInPlaceGrant();
   await testCleanRoomTarballInstallAndAutoDiscovery();
-  console.log("ALL 5 REAL OMP RPC RELEASE GATES PASSED.");
+  await testGitLivePauseWorktreePreservationAndResume();
+  await testSlashCommandsAndClarificationTurn2();
+  await testCrashMidPublicationRecoveryAndUndo();
+  console.log("ALL 8 REAL OMP RPC RELEASE GATES PASSED.");
 }
 
 main().catch((err) => {

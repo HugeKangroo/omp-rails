@@ -75,7 +75,10 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
         compactedSessions.clear();
         sessionKnowledgeHintSeen.clear();
         const prevSid = hub.getWorkspace(ctx).lastSessionId;
+        hub.onSessionSwitched(prevSid, sid);
         if (prevSid && prevSid !== sid) { hub.getWorkspace(ctx).trackers.delete(prevSid); fgWorkflow.reset(prevSid); }
+      } else if (lifecycleEvent === "session_branch" || lifecycleEvent === "session_tree") {
+        hub.setForegroundTurnActive(false, sid);
       }
       if (lifecycleEvent !== "session_start") fgWorkflow.reset(sid);
       const branch = ctx?.sessionManager?.getBranch?.();
@@ -123,7 +126,18 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
         if (isHostSubagentSession(ctx)) return;
         const sid = sessionKey(ctx);
         if (hostEv === "agent_start") hub.setForegroundTurnActive(true, sid);
-        if (hostEv === "message_end") confirmResults(ctx, sid, [event?.message]);
+        if (hostEv === "message_end") {
+          confirmResults(ctx, sid, [event?.message]);
+          const msg = event?.message;
+          if (msg?.role === "user" && !msg?.customType) {
+            const committedText = extractMsgText(msg);
+            if (committedText) {
+              const turnKey = typeof event?.id === "string" ? event.id : typeof msg?.id === "string" ? msg.id : (hub.inputSync.getLastInputId(sid) ? `in-${hub.inputSync.getLastInputId(sid)}` : `ev-${++fgTurnSeq}`);
+              fgWorkflow.observeUserTurn(sid, { turnKey, userText: committedText });
+              hub.inputSync.setCurrentUserTurn(sid, turnKey, committedText);
+            }
+          }
+        }
         hub.inputSync.observeHostTurnEvent(sid, hostEv, event, ctx);
       } catch (err) {
         recordDiagnostic(`entry:${hostEv}`, `Host ${hostEv} origin tracking failed`, { cwd: ctx?.cwd, error: err });
@@ -139,9 +153,11 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const ws = hub.getWorkspace(ctx);
       if (!isSub && !ws.store.isClosed()) reconcileJobs(ws.store);
       ws.refresh(ctx);
-      await ws.syncActiveRole(ctx);
+      try { await ws.syncActiveRole(ctx); } catch (syncErr) {
+        recordDiagnostic("entry:sync_role", "Failed to sync active role in before_agent_start", { cwd: ws.cwd, error: syncErr });
+      }
       if (!isSub) hub.syncGlobalUi(ctx, ws);
-      const userTurn = extractLatestUserTurn(event, ctx);
+      const userTurn = extractLatestUserTurn(event, ctx, hub.inputSync.getLastInputId(sid));
       if (!isSub) {
         hub.inputSync.markForegroundTurnStart(sid, { event, ctx, userTurnKey: userTurn?.turnKey ?? null });
       }
@@ -347,19 +363,28 @@ function extractMsgText(msg: any): string {
 
 let fgTurnSeq = 0;
 
-function extractLatestUserTurn(event: any, ctx: any): { turnKey: string; userText: string } | null {
+function extractLatestUserTurn(event: any, ctx: any, fallbackInputId?: string | null): { turnKey: string; userText: string } | null {
+  const direct = extractMsgText(event?.userMessage ?? event?.prompt ?? event?.message);
   const fn = ctx?.sessionManager?.getBranch ?? ctx?.sessionManager?.getEntries;
+  let userCount = 0, lastKey = "", lastText = "";
   if (typeof fn === "function") {
     try {
       const entries: any[] = fn.call(ctx.sessionManager) ?? [];
-      let userCount = 0, lastKey = "", lastText = "";
       for (let i = 0; i < entries.length; i++) {
         const e = entries[i], m = e?.type === "message" ? e.message : e;
-        if (m?.role === "user") { userCount += 1; lastKey = typeof e?.id === "string" ? e.id : `u-${userCount}`; lastText = extractMsgText(m); }
+        if (m?.role === "user" && !m?.customType) {
+          userCount += 1;
+          lastKey = typeof e?.id === "string" ? e.id : `u-${userCount}`;
+          lastText = extractMsgText(m);
+        }
       }
-      if (userCount > 0) return { turnKey: lastKey, userText: lastText };
     } catch {}
   }
-  const direct = extractMsgText(event?.userMessage ?? event?.prompt ?? event?.message);
-  return direct ? { turnKey: `ev-${++fgTurnSeq}`, userText: direct } : null;
+  // In real OMP 19.4.9, before_agent_start fires before the incoming user prompt is
+  // committed to getBranch(). Prefer the fresh incoming prompt when branch still trails it.
+  if (direct && (userCount === 0 || lastText !== direct)) {
+    return { turnKey: fallbackInputId ? `in-${fallbackInputId}` : `ev-${++fgTurnSeq}`, userText: direct };
+  }
+  if (userCount > 0) return { turnKey: lastKey, userText: lastText };
+  return direct ? { turnKey: fallbackInputId ? `in-${fallbackInputId}` : `ev-${++fgTurnSeq}`, userText: direct } : null;
 }

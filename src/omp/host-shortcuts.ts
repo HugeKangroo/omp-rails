@@ -7,6 +7,7 @@ import { extractIncomingHostInput } from "./flow-input-sync.ts";
 import { resumeFlow } from "./flow-resume.ts";
 import type { OmpComposerKeyEvent } from "./host-adapter.ts";
 import type { WorkspaceHub } from "./hub.ts";
+import { decodeTerminalInput, isEnhanceOverlayActive } from "../ui/kit.ts";
 
 const PAUSE_SLASH_CMD_RE = /^\/pause(?:\s+([\s\S]*))?$/i;
 
@@ -87,8 +88,9 @@ export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any, pi?: any): 
   if (typeof addKeyHandler !== "function" && typeof onTerminalInput !== "function") return undefined;
   let resuming = false;
   const triggerRetry = (): boolean => {
-    // Preserve OMP native F5 retry whenever the main session is busy or its latest turn failed.
-    if (ctx?.isIdle?.() === false || hasHostRetryableAssistantTurn(ctx)) return false;
+    // Never hijack F5/Alt+R while a fullscreen /flow or /role overlay is active,
+    // or while the main session is busy / its latest turn failed (OMP native F5 retry).
+    if (isEnhanceOverlayActive() || ctx?.isIdle?.() === false || hasHostRetryableAssistantTurn(ctx)) return false;
 
     let originWs;
     try {
@@ -142,14 +144,6 @@ export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any, pi?: any): 
     return true;
   };
   const disposers: Array<() => void> = [];
-  if (typeof onTerminalInput === "function") {
-    const offTerm = onTerminalInput((data: string) => {
-      // Raw VT F5 sequence (\x1b[15~) or Alt+R (\x1br) runs BEFORE OMP composer FIFO handlers.
-      if (data !== "\x1b[15~" && data !== "\x1br") return undefined;
-      return triggerRetry() ? { consume: true } : undefined;
-    });
-    if (typeof offTerm === "function") disposers.push(offTerm);
-  }
   if (typeof addKeyHandler === "function") {
     const offKey = addKeyHandler((key: OmpComposerKeyEvent): boolean => {
       if (!key || key.kind === "release" || key.kind === "repeat") return false;
@@ -157,6 +151,15 @@ export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any, pi?: any): 
       return triggerRetry();
     });
     if (typeof offKey === "function") disposers.push(offKey);
+  } else if (typeof onTerminalInput === "function") {
+    const offTerm = onTerminalInput((data: string) => {
+      if (isEnhanceOverlayActive()) return undefined;
+      const ev = decodeTerminalInput(data);
+      if (ev?.kind !== "key") return undefined;
+      if (!matchesHostRetryKey(ctx, { id: ev.canonicalId, key: ev.key }, pi)) return undefined;
+      return triggerRetry() ? { consume: true } : undefined;
+    });
+    if (typeof offTerm === "function") disposers.push(offTerm);
   }
   return disposers.length > 0 ? () => { for (const d of disposers) { try { d(); } catch {} } } : undefined;
 }

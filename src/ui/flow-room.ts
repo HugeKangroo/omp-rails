@@ -26,7 +26,7 @@ import {
   triggerOverlayControl, type PendingFlowCancel,
 } from "./flow-room-controls.ts";
 import { deleteLastGrapheme } from "./keymap.ts";
-import { padLeftCell, padRightCell, truncateDisplay, wrapPlainText } from "./kit.ts";
+import { padLeftCell, padRightCell, truncateDisplay, withEnhanceOverlayScope, wrapPlainText } from "./kit.ts";
 
 export {
   createFlowRoomUiAdapter, FlowRoomManager, flowStatusIcon, padLeftCell, padRightCell, parseFlowOverlayInput,
@@ -46,7 +46,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
     const d = deps.getTargets?.() ?? deps.targets;
     return d?.length ? d : (deps.room ? [{ cwd: deps.room.getSnapshot().cwd ?? deps.ctx?.cwd ?? process.cwd(), room: deps.room }] : []);
   };
-  await ui.custom((tui: any, theme: any, kb: any, done: (res: undefined) => void) => {
+  await withEnhanceOverlayScope(() => ui.custom((tui: any, theme: any, kb: any, done: (res: undefined) => void) => {
     const pen = createUiPen(theme);
     const fg = pen.fg;
     let focused = true, mode: "list" | "detail" = "list";
@@ -595,5 +595,5 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
         return finish(out);
       },
     };
-  }, { overlay: true, fullscreen: true, mouse: "off" });
+  }, { overlay: true, fullscreen: true, mouse: "off" }));
 }

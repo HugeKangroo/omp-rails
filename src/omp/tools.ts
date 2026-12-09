@@ -2,7 +2,7 @@ import { compileDelegatedAuthority } from "../core/authority.ts";
 import { readFlowTranscript } from "../core/transcript-query.ts";
 import { buildSharedCheckSchemas } from "./flow-schema.ts";
 import { authorizeBudgetTool, checkpointBudgetPause, mandateCheckpoint } from "./budget-authority.ts";
-import { canRoleDelegateTo, canRoleDispatch, canRoleUseCompanionTool } from "../core/policy.ts";
+import { canRoleDelegateTo, canRoleDispatch, canRoleUseCompanionTool, resolveRoleActiveTools } from "../core/policy.ts";
 import { isVisionSpecialistRole, modelSupportsVision, normalizeUsageSummary } from "../core/settings.ts";
 import { JobIdempotencyConflictError, MandateRevisionConflictError, type EnhanceStore } from "../core/store.ts";
 import type {
@@ -536,7 +536,14 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
         if (fgPhase && fgWorkflow) {
           const prog = await fgWorkflow.onPhaseHandoffAsync({ sessionId: sid, cwd: ws.cwd, role, handoff: envelope, signal });
           if (prog.gateError) return toolResult({ handoff: envelope, error: prog.gateError, phaseAdvanced: false, ...(prog.gateEvidence ? { gateEvidence: prog.gateEvidence } : {}), ...(prog.cancelled ? { cancelled: true } : {}), ...(prog.held ? { held: true } : {}) }, true);
-          if (prog.advanced) ws.trackers.reset(sid, ws.cwd);
+          if (prog.advanced) {
+            ws.trackers.reset(sid, ws.cwd);
+            const nextPhase = fgWorkflow.getActivePhaseContext(sid, ws.cwd, role, mandate?.goal);
+            const catalog = pi.getAllTools?.() ?? ws.baselines.getLiveActiveToolsIfReliable(pi);
+            if (nextPhase && catalog) {
+              await ws.baselines.applyPhaseTools(pi, resolveRoleActiveTools(nextPhase.effectiveRole, catalog, "foreground"), sid);
+            }
+          }
           return toolResult({ handoff: envelope, workflowProgress: prog });
         }
         return toolResult({ handoff: envelope });

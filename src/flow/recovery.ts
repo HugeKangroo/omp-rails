@@ -7,6 +7,7 @@ import { directRef, flowRefPrefix, requireObject, safeToken } from "./change-ref
 import { invalidateNodeDeliveries, retainedGroupBase } from "./delivery-invalidation.ts";
 import { driftedWorkspaceProducers, recoveryHandoff } from "./delivery-verify.ts";
 import { findUpstreamCommitBase } from "./machine-helpers.ts";
+import { consumeTemporaryGrants } from "./auth-pause.ts";
 import { computeDescendantMap } from "./graph.ts";
 
 export interface RecoveryWorkspace {
@@ -97,5 +98,30 @@ export function requireRecovery(state: FlowMachineState, lost: string[], command
   const reason = "恢复依赖缺失或已改变（" + lost.join(", ") + "）。已作废 " + [...dirty].join(", ")
     + "。再次恢复会重跑这些节点，可能产生额外模型费用，请先核对范围。";
   state.status = "blocked"; state.endedAt = now; state.reason = reason;
+  delete state.pendingAuthorization;
+  delete state.pendingBudgetPause;
+  consumeTemporaryGrants(state, now);
   commands.push({ type: "APPEND_BOARD", entry: { kind: "system", speaker: "flow", target: "user", text: reason } });
+}
+
+export function applyFlowPause(state: FlowMachineState, commands: FlowCommand[], reason: string | undefined, nowIso: string): void {
+  state.status = "interrupted"; state.endedAt = nowIso; state.reason = reason ?? "Paused by user.";
+  for (const id of state.nodeOrder) {
+    const rt = state.nodes[id]!;
+    if (rt.status !== "running") continue;
+    commands.push({ type: "ABORT_NODE", nodeId: id, reason: state.reason });
+    rt.status = "ready"; rt.activeStageId = null; rt.sessionResidency = "disposed";
+  }
+}
+
+export function applyFlowCancel(state: FlowMachineState, commands: FlowCommand[], reason: string | undefined, nowIso: string): void {
+  delete state.pendingBudgetPause; delete state.pendingAuthorization; consumeTemporaryGrants(state, nowIso);
+  state.status = "cancelled"; state.endedAt = nowIso; state.reason = reason ?? "Cancelled by user.";
+  for (const id of state.nodeOrder) {
+    const rt = state.nodes[id]!;
+    if (rt.status === "running") commands.push({ type: "ABORT_NODE", nodeId: id, reason: state.reason });
+    if (rt.status === "running" || rt.status === "ready" || rt.status === "pending" || rt.status === "waiting_input") {
+      rt.status = "cancelled"; rt.activeStageId = null; rt.endedAt = nowIso;
+    }
+  }
 }

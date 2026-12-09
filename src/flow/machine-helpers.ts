@@ -404,6 +404,13 @@ export function evaluateFlowSettlement(
       }
     }
   }
+  for (const spec of next.spec.nodes) {
+    if (spec.join === "any" && next.nodes[spec.id]?.status === "succeeded") {
+      for (const dep of spec.dependsOn) {
+        if (next.nodes[dep]?.status !== "succeeded") ignoredAnyLosers.add(dep);
+      }
+    }
+  }
   const pick = (st: NodeStatus) => next.nodeOrder.find((id) => !ignoredAnyLosers.has(id) && next.nodes[id]!.status === st);
   const viol = pick("violation"), blocked = pick("blocked"), failed = pick("failed"), cancelled = pick("cancelled");
   if (viol) { next.status = "violation"; next.endedAt = nowIso; next.reason = next.nodes[viol]!.lastError ?? `Node "${viol}" violated boundaries.`; emitTerminalCleanup(next, commands); return; }
@@ -453,7 +460,7 @@ export function handleRejection(next: FlowMachineState, fromNodeId: string, feed
   const targetId = explicitTarget ?? fromSpec?.repairTargetNodeId ?? fromSpec?.gate?.repairTargetNodeId ?? inferNearestWritableAncestor(next, fromNodeId, opts?.isRoleReadOnly) ?? undefined;
   if (!targetId || !next.nodes[targetId]) {
     next.nodes[fromNodeId]!.status = "blocked"; next.nodes[fromNodeId]!.lastError = feedback; next.nodes[fromNodeId]!.endedAt = nowIso;
-    syncWorkPackagesOnState(next, nowIso); evaluateFlowSettlement(next, commands, nowIso); return;
+    syncWorkPackagesOnState(next, nowIso); scheduleReadyNodes(next, commands, nowIso); evaluateFlowSettlement(next, commands, nowIso); return;
   }
   const sig = `${targetId}:${feedback.trim().toLowerCase().replace(/\s+/g, " ")}`;
   const historySigs = next.recentRejectionSigs ?? (next.lastRejectionSig ? [next.lastRejectionSig] : []);

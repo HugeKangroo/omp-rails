@@ -519,39 +519,36 @@ export function isSqliteBusyError(err: unknown): boolean {
   return [code, msg].some(value => value.includes("SQLITE_BUSY") || value.includes("SQLITE_LOCKED")) || msg.includes("DATABASE IS LOCKED");
 }
 
-export function runAcquireProjectLeaseTx(db: Database, dbPath: string, targetFlowId: string, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS): { leaseToken: string; stateVersion: number } {
-  const existing = db.query("SELECT * FROM project_leases WHERE lease_key = 'active_flow'").get() as LeaseRow | null;
-  const sameOwnerReacquire = Boolean(existing && existing.flow_id === targetFlowId && (reqLeaseToken ? existing.lease_token === reqLeaseToken : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))));
-  if (existing && !sameOwnerReacquire) {
-    const flowRow = db.query("SELECT status, cwd, snapshot_json, machine_state_json FROM flow_runs WHERE flow_id = ?").get(existing.flow_id) as { status: string; cwd: string | null; snapshot_json: string; machine_state_json: string | null } | null;
-    if (!(flowRow && flowRow.status !== "running") && isLeaseHolderAlive(existing, pid)) {
-      throw new ProjectBusyError({ cwd: inferStoreCwd(dbPath, flowRow?.cwd), activeFlowId: existing.flow_id, ownerPid: existing.owner_pid });
+export const ORDINARY_LEASE_SQL = "lease_key NOT LIKE 'cleanup:%' AND lease_key != 'publication' AND flow_id NOT LIKE 'publication/%'";
+
+export function evictDeadRunningFlowTx(
+  db: Database, dbPath: string, lease: LeaseRow, ts: string, pid = process.pid,
+): void {
+  const flowRow = db.query("SELECT status, cwd, snapshot_json, machine_state_json FROM flow_runs WHERE flow_id = ?").get(lease.flow_id) as {
+    status: string; cwd: string | null; snapshot_json: string; machine_state_json: string | null;
+  } | null;
+  if (flowRow && flowRow.status === "running") {
+    const liveTakeover = isLiveOwnerTtlTakeover(lease, pid);
+    const reasonOverride = liveTakeover ? buildLiveTtlTakeoverReason(lease.owner_pid) : undefined;
+    if (liveTakeover) {
+      recordDiagnostic(
+        "store:lease_ttl_takeover",
+        `Evicted expired ${lease.lease_key} lease of "${lease.flow_id}" while owner PID ${lease.owner_pid} is still alive.`,
+        { cwd: inferStoreCwd(dbPath, flowRow.cwd) },
+      );
     }
-    if (flowRow && flowRow.status === "running") {
-      const liveTakeover = isLiveOwnerTtlTakeover(existing, pid);
-      const reasonOverride = liveTakeover ? buildLiveTtlTakeoverReason(existing.owner_pid) : undefined;
-      if (liveTakeover) {
-        recordDiagnostic(
-          "store:lease_ttl_takeover",
-          `Evicted expired active_flow lease of "${existing.flow_id}" while owner PID ${existing.owner_pid} is still alive; taken over by "${targetFlowId}".`,
-          { cwd: inferStoreCwd(dbPath, flowRow.cwd) },
-        );
-      }
-      const nextSnap = mutateSnapshotForInterrupt(flowRow.snapshot_json, ts, reasonOverride);
-      const nextMach = mutateMachineStateForInterrupt(flowRow.machine_state_json, ts, reasonOverride);
-      const sql = "UPDATE flow_runs SET status = 'interrupted', owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, "
-        + "state_version = COALESCE(state_version, 0) + 1, snapshot_json = ?, machine_state_json = ?, updated_at = ? WHERE flow_id = ?";
-      db.query(sql).run(nextSnap, nextMach, ts, existing.flow_id);
+    let nextSnap: string;
+    try { nextSnap = mutateSnapshotForInterrupt(flowRow.snapshot_json, ts, reasonOverride); }
+    catch (err) {
+      recordDiagnostic("store:corrupt_evict", `Replaced corrupt snapshot_json while reclaiming dead Flow "${lease.flow_id}"`, { cwd: inferStoreCwd(dbPath, flowRow.cwd), error: err });
+      nextSnap = JSON.stringify({ flowId: lease.flow_id, status: "interrupted", activeStageId: null, stages: [], entries: [], endedAt: ts, reason: reasonOverride ?? "检查点快照已损坏，已中断以解除阻塞。" });
     }
+    const nextMach = mutateMachineStateForInterrupt(flowRow.machine_state_json, ts, reasonOverride);
+    const sql = "UPDATE flow_runs SET status = 'interrupted', owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, "
+      + "state_version = COALESCE(state_version, 0) + 1, snapshot_json = ?, machine_state_json = ?, updated_at = ? WHERE flow_id = ?";
+    db.query(sql).run(nextSnap, nextMach, ts, lease.flow_id);
   }
-  const effectiveLeaseToken = sameOwnerReacquire ? (reqLeaseToken?.trim() || existing!.lease_token || randomUUID()) : (reqLeaseToken?.trim() || randomUUID());
-  const targetRow = db.query("SELECT state_version FROM flow_runs WHERE flow_id = ?").get(targetFlowId) as { state_version: number | null } | null;
-  const nextVersion = Number(targetRow?.state_version ?? 0) + 1;
-  const expIso = computeLeaseExpiresIso(ts, ttlMs);
-  db.query("INSERT OR REPLACE INTO project_leases (lease_key, flow_id, owner_pid, owner_start_token, lease_token, acquired_at, heartbeat_at, expires_at) VALUES ('active_flow', ?, ?, ?, ?, ?, ?, ?)")
-    .run(targetFlowId, pid, token ?? null, effectiveLeaseToken, ts, ts, expIso);
-  if (targetRow) db.query("UPDATE flow_runs SET lease_token = ?, owner_pid = ?, owner_start_token = ?, state_version = ?, updated_at = ? WHERE flow_id = ?").run(effectiveLeaseToken, pid, token ?? null, nextVersion, ts, targetFlowId);
-  return { leaseToken: effectiveLeaseToken, stateVersion: nextVersion };
+  db.query("DELETE FROM project_leases WHERE lease_key = ?").run(lease.lease_key);
 }
 export function assertStoredFlowVersion(db: Database, flowId: string, expected?: number): void {
   const row = db.query("SELECT state_version FROM flow_runs WHERE flow_id = ?").get(flowId) as { state_version: number | null } | null;

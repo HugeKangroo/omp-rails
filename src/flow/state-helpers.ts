@@ -26,6 +26,8 @@ export interface StageTurnSummaryLike {
 }
 export interface FlowObserver {
   isCancelled?: () => boolean;
+  isPaused?: () => boolean;
+  getPauseReason?: () => string | null;
   allocateStageId?: (info: { roleId: string; round: number; stepIndex: number }) => string;
   getUserSteers?: () => readonly FlowUserSteer[];
   drainPendingSteers?: (info?: { roleId?: string; nodeId?: string; stageId?: string; phase?: "pre_stage" | "mid_stage" }) => Promise<number>;

@@ -2,7 +2,9 @@ import { existsSync, lstatSync, mkdirSync, rmdirSync } from "node:fs";
 import { recordDiagnostic } from "./diagnostics.ts";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { captureProcessStartToken, hasTable, isLeaseHolderAlive, isSqliteBusyError, type LeaseRow } from "./store-schema.ts";
+import {
+  captureProcessStartToken, evictDeadRunningFlowTx, hasTable, isLeaseHolderAlive, isSqliteBusyError, type LeaseRow,
+} from "./store-schema.ts";
 
 const prefix = "publication/";
 const leaseKey = "publication";
@@ -131,8 +133,9 @@ export function withPublicationLease<T>(db: Database, id: string, run: (verify: 
     const active = rows.find(row => !reconcileFinishedLease(db, row) && !(runnerToken && row.flow_id === id && row.lease_token === runnerToken) && isLeaseHolderAlive(row));
     if (active) throw new Error("项目仍由 " + active.flow_id + " 占用，未执行写入。");
     const prior = rows.find(row => row.lease_key === "active_flow" && row.lease_token !== runnerToken);
-    if (prior && db.query("SELECT 1 FROM flow_runs WHERE flow_id=? AND status='running'").get(prior.flow_id)) {
-      throw new Error("项目仍有未回收的运行记录，请先恢复或中止。");
+    if (prior) {
+      // Line 131 already verified no live holder exists; reclaim the dead owner's checkpoint so /flow undo can recover!
+      evictDeadRunningFlowTx(db, db.filename, prior, now, pid);
     }
     db.query(`INSERT OR REPLACE INTO project_leases
       (lease_key,flow_id,owner_pid,owner_start_token,lease_token,acquired_at,heartbeat_at,expires_at)

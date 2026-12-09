@@ -1,5 +1,5 @@
 import { isFlowResumable } from "../core/flow-recovery.ts";
-import { requireRecovery } from "./recovery.ts";
+import { applyFlowCancel, applyFlowPause, requireRecovery } from "./recovery.ts";
 import { bindMergeResolver } from "./graph.ts";
 import { gateReceipt } from "./gate-receipt.ts";
 import { awaitResolution, resolutionFailure, spawnResolver } from "./merge-resolution.ts";
@@ -280,17 +280,14 @@ export function transitionFlow(
       evaluateFlowSettlement(next, commands, nowIso, Boolean(event.targetNodeId) || hasPendingReply);
       return finish();
     }
+    case "FLOW_PAUSE": {
+      if (isFlowTerminal(next.status)) return unchanged();
+      applyFlowPause(next, commands, event.reason, nowIso);
+      return finish();
+    }
     case "FLOW_CANCEL": {
       if (isFlowTerminal(next.status)) return unchanged();
-      delete next.pendingBudgetPause; delete next.pendingAuthorization; consumeTemporaryGrants(next, nowIso);
-      next.status = "cancelled"; next.endedAt = nowIso; next.reason = event.reason ?? "Cancelled by user.";
-      for (const id of next.nodeOrder) {
-        const rt = next.nodes[id]!;
-        if (rt.status === "running") commands.push({ type: "ABORT_NODE", nodeId: id, reason: next.reason });
-        if (rt.status === "running" || rt.status === "ready" || rt.status === "pending" || rt.status === "waiting_input") {
-          rt.status = "cancelled"; rt.activeStageId = null; rt.endedAt = nowIso;
-        }
-      }
+      applyFlowCancel(next, commands, event.reason, nowIso);
       emitTerminalCleanup(next, commands);
       return finish();
     }
@@ -427,6 +424,7 @@ export function transitionFlow(
       const escLabel = rt.escalationTarget === "coordinator" ? "待主控确认" : "待确认";
       commands.push({ type: "APPEND_BOARD", entry: { nodeId: event.nodeId, kind: "handoff", speaker: event.handoff?.fromRole ?? event.nodeId, target: rt.escalationTarget, text: `${escLabel}: ${event.questions.join(" | ") || event.handoff?.summary || ""}` } });
       syncWorkPackagesOnState(next, nowIso);
+      if (next.spec.policies.pauseOnWaitingInput !== "whole_flow") scheduleReadyNodes(next, commands, nowIso);
       evaluateFlowSettlement(next, commands, nowIso);
       return finish();
     }
@@ -475,6 +473,7 @@ export function transitionFlow(
         emitTerminalCleanup(next, commands);
       } else {
         syncWorkPackagesOnState(next, nowIso);
+        scheduleReadyNodes(next, commands, nowIso);
         evaluateFlowSettlement(next, commands, nowIso);
       }
       return finish();
@@ -536,7 +535,8 @@ export function transitionFlow(
         const conflictList = (event.conflicts ?? []).join(", ");
         const msg = `Merge conflicts in ${event.nodeId}: ${conflictList || event.summary}`;
         if ((spec.merge?.conflictPolicy ?? "spawn_resolver") === "fail") {
-          rt.status = "blocked"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = msg; evaluateFlowSettlement(next, commands, nowIso);
+          rt.status = "blocked"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = msg;
+          scheduleReadyNodes(next, commands, nowIso); evaluateFlowSettlement(next, commands, nowIso);
         } else {
           if (!spawnResolver(next, spec, event, commands, nowIso)) {
             rt.pendingConflict = event.checkout;

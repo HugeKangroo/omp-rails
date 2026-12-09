@@ -353,13 +353,6 @@ export function extractEvidenceLineRanges(rawRef: string): Array<{ start: number
   });
 }
 
-export function extractEvidenceLineRange(rawRef: string): { start: number; end: number; malformed?: boolean } | null {
-  const ranges = extractEvidenceLineRanges(rawRef);
-  if (!ranges.length) return null;
-  const bad = ranges.find((r) => r.malformed);
-  return bad ?? { start: Math.min(...ranges.map((r) => r.start)), end: Math.max(...ranges.map((r) => r.end)), malformed: false };
-}
-
 export function stripEvidenceSelectorAndNotes(rawRef: string): string {
   let s = stripTrailingEvidenceNotes(rawRef), prev = "";
   while (s && s !== prev) {

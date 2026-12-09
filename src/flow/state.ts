@@ -102,7 +102,7 @@ export class FlowRoomManager {
         return;
       }
       try {
-        if (!this.store.renewFlowLease(this.flowId, this.leaseToken, DEFAULT_LEASE_TTL_MS)) {
+        if (!this.store.renewFlowLease(this.flowId, this.leaseToken, DEFAULT_LEASE_TTL_MS, { nonBlocking: true })) {
           this.onOwnershipLost();
         }
       } catch {}
@@ -113,9 +113,9 @@ export class FlowRoomManager {
     this.leaseToken = null; this.cancelled = true; this.status = "idle";
     this.stopSteerPoll(); this.flowAbortController?.abort(); this.ui?.clearWidget?.(ctx); this.notify();
   }
-  private stopSteerPoll(): void {
+  private stopSteerPoll(keepHeartbeat = false): void {
     if (this.steerPollTimer !== null) { clearInterval(this.steerPollTimer); this.steerPollTimer = null; }
-    if (this.leaseHeartbeatTimer !== null) { clearInterval(this.leaseHeartbeatTimer); this.leaseHeartbeatTimer = null; }
+    if (!keepHeartbeat && this.leaseHeartbeatTimer !== null) { clearInterval(this.leaseHeartbeatTimer); this.leaseHeartbeatTimer = null; }
   }
 
   private checkpoint(snap: FlowRoomSnapshot, machineStateJson = this.machineStateJson): PersistedFlowCheckpoint {
@@ -283,10 +283,15 @@ export class FlowRoomManager {
   }
   async preemptActiveStageForRevision(): Promise<boolean> {
     if (this.status !== "running" || !this.hasActiveLeaseOwnership()) return false;
-    const top = this.controlStack.at(-1);
-    if (!top?.controls.preemptForRevision) return false;
+    const targets = [...this.controlStack].reverse().filter((i) => typeof i.controls.preemptForRevision === "function");
+    if (!targets.length) return false;
     this.activeStageMandateRev = 0;
-    try { await top.controls.preemptForRevision(); return true; } catch { return false; }
+    let preempted = false;
+    for (const item of targets) {
+      try { await item.controls.preemptForRevision!(); preempted = true; }
+      catch (error) { recordDiagnostic("room:preempt", "Stage revision preemption failed", { cwd: this.cwd, error }); }
+    }
+    return preempted;
   }
 
   beginFlow(input: {
@@ -407,36 +412,43 @@ export class FlowRoomManager {
     };
   }
 
+  private actorSpeaker(actor: "user" | "coordinator" | "supervisor" | "budget" | "timeout"): string {
+    return actor === "user" ? "你" : actor === "coordinator" ? "协调员" : actor === "supervisor" ? "督导" : actor === "budget" ? "预算护栏" : "超时护栏";
+  }
   async cancelActiveFlow(ctx?: any, opts?: { actor?: "user" | "coordinator" | "supervisor" | "budget" | "timeout"; reason?: string }): Promise<boolean> {
     const run = this.flowAbortController;
     if (this.settling || this.status !== "running" || !run || run.signal.aborted) return false;
-    const actor = opts?.actor ?? "user";
-    const speaker = actor === "user" ? "你" : actor === "coordinator" ? "协调员" : actor === "supervisor" ? "督导" : actor === "budget" ? "预算护栏" : "超时护栏";
+    const actor = opts?.actor ?? "user", speaker = this.actorSpeaker(actor);
     const text = opts?.reason?.trim() || (actor === "user" ? "停止当前协作 Flow" : `由 ${speaker} 中止当前协作 Flow`);
     const controls = [...this.controlStack].reverse();
     this.pauseRequestedReason = null; this.cancelled = true; this.stopSteerPoll(); this.seq += 1;
     this.insertBeforeRunning({ id: `${actor}-${this.seq}-cancel`, side: actor === "user" ? "right" : "left", speaker, badge: "中止", tone: "warning", text, timestamp: new Date().toISOString() });
-    run.abort();
-    for (const item of controls) { try { await item.controls.abort(); } catch {} }
+    run.abort(); await this.abortControls(controls, "cancel");
     if (this.flowAbortController === run) { this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); }
     return true;
   }
   async pauseActiveFlow(reason?: string, ctx?: any, opts?: { actor?: "user" | "coordinator" | "supervisor" | "budget" | "timeout" }): Promise<boolean> {
     if (this.settling || this.status !== "running") return false;
-    const actor = opts?.actor ?? "user";
-    const speaker = actor === "user" ? "你" : actor === "coordinator" ? "协调员" : actor === "supervisor" ? "督导" : actor === "budget" ? "预算护栏" : "超时护栏";
-    const prefix = actor === "user" ? "Paused by user" : `Paused by ${actor}`;
-    const label = reason?.trim() || prefix;
+    const actor = opts?.actor ?? "user", speaker = this.actorSpeaker(actor);
+    const prefix = actor === "user" ? "Paused by user" : `Paused by ${actor}`, label = reason?.trim() || prefix;
     this.pauseRequestedReason = label.startsWith(prefix) ? label : `${prefix}: ${label}`;
-    this.cancelled = true; this.stopSteerPoll(); this.flowAbortController?.abort(); this.seq += 1;
+    this.stopSteerPoll(); this.flowAbortController?.abort(); this.seq += 1;
     this.insertBeforeRunning({ id: `${actor}-${this.seq}-pause`, side: actor === "user" ? "right" : "left", speaker, badge: "⏸ 暂停", tone: "warning", text: `暂停当前协作 Flow（保留现场）：${this.pauseRequestedReason}`, timestamp: new Date().toISOString() });
-    for (const item of [...this.controlStack].reverse()) { try { await item.controls.abort(); } catch {} }
+    await this.abortControls([...this.controlStack].reverse(), "pause");
     this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); return true;
+  }
+  private async abortControls(controls: Array<{ stageId: string; controls: ActiveStageControls }>, op: string): Promise<void> {
+    for (const item of controls) {
+      try { await item.controls.abort(); }
+      catch (error) { recordDiagnostic(`room:${op}`, `Failed to abort stage ${item.stageId}`, { cwd: this.cwd, error }); }
+    }
   }
 
   createObserver(_ctx?: any): FlowObserver {
     return {
       isCancelled: () => this.cancelled,
+      isPaused: () => Boolean(this.pauseRequestedReason),
+      getPauseReason: () => this.pauseRequestedReason,
       allocateStageId: ({ roleId, round, stepIndex }) => `step-${++this.nextStageSeq}-r${round}-${stepIndex}-${roleId}`,
       getUserSteers: () => this.userSteers,
       drainPendingSteers: (info) => this.drainPendingSteersInternal(info),
@@ -502,11 +514,10 @@ export class FlowRoomManager {
     };
   }
 
-  private prepareSettlement(outcome: RoomOutcome) {
-    this.stopSteerPoll();
+  private prepareSettlement(outcome: RoomOutcome, keepHeartbeat = false) {
+    this.stopSteerPoll(keepHeartbeat);
     return prepareRoomSettlement(this.buildRawSnapshot(), this.machineStateJson, this.seq, outcome, this.cancelled, this.pauseRequestedReason);
   }
-
   private applySettlement(candidate: ReturnType<typeof prepareRoomSettlement>): void {
     const { snap } = candidate;
     this.status = snap.status; this.reason = snap.reason; this.endedAt = snap.endedAt;
@@ -515,15 +526,10 @@ export class FlowRoomManager {
     this.pauseRequestedReason = null; this.activeStageId = null; this.controlStack = [];
     this.flowAbortController = null; this.activeStageMandateRev = 0;
   }
-
   private publishSettlement(summary: string, ctx?: any): FlowRoomSnapshot {
-    this.leaseToken = null;
-    this.ui?.clearWidget?.(ctx);
-    const snap = this.getSnapshot();
-    this.ui?.sendSummaryCard?.(snap, summary, ctx);
-    this.notify(); return snap;
+    this.stopSteerPoll(); this.leaseToken = null; this.ui?.clearWidget?.(ctx);
+    const snap = this.getSnapshot(); this.ui?.sendSummaryCard?.(snap, summary, ctx); this.notify(); return snap;
   }
-
   private settleRoom(outcome: RoomOutcome, ctx?: any, build?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot {
     if (this.disposed) return this.getSnapshot();
     const candidate = this.prepareSettlement(outcome);
@@ -531,41 +537,30 @@ export class FlowRoomManager {
     const seed = candidate.paused ? undefined : build?.(candidate.snap);
     const saved = this.persist(seed ? { settlementOutbox: seed } : undefined);
     if (this.leaseToken && !saved) {
-      try { this.store?.releaseProjectFlowLease(this.flowId ?? undefined, this.leaseToken); } catch {}
+      try { this.store?.releaseProjectFlowLease(this.flowId ?? undefined, this.leaseToken); }
+      catch (error) { recordDiagnostic("room:release", "Failed to release flow lease after unsaved settlement", { cwd: this.cwd, error }); }
     }
     return this.publishSettlement(candidate.summary, ctx);
   }
-
-  finishFlow(result: FlowRunResult, ctx?: any, build?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot {
-    return this.settleRoom({ result }, ctx, build);
-  }
-  failFlow(error: unknown, ctx?: any, build?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot {
-    return this.settleRoom({ error }, ctx, build);
-  }
-
+  finishFlow(result: FlowRunResult, ctx?: any, build?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot { return this.settleRoom({ result }, ctx, build); }
+  failFlow(error: unknown, ctx?: any, build?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot { return this.settleRoom({ error }, ctx, build); }
   async settleBackground(outcome: RoomOutcome, ctx: any, build: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined) {
     if (this.settling) throw new Error("Background settlement already in progress.");
     this.settling = true;
-    try { return await this.commitBackground(outcome, ctx, build); }
-    finally { this.settling = false; }
+    try { return await this.commitBackground(outcome, ctx, build); } finally { this.settling = false; }
   }
-
   private async commitBackground(outcome: RoomOutcome, ctx: unknown, build: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined) {
     const store = this.store, token = this.leaseToken;
     if (this.disposed || !store || store.isClosed() || !token) {
       if (this.status === "running") this.onOwnershipLost(ctx);
       throw new Error("Cannot settle a background Flow without ownership.");
     }
-    const candidate = this.prepareSettlement(outcome);
+    const candidate = this.prepareSettlement(outcome, true);
     const seed = candidate.paused ? undefined : build(candidate.snap);
     const saved = await saveSettledCheckpointWithRetry({
       store, cwd: this.cwd, token, stateVersion: this.stateVersion, seed,
       isOwned: () => !this.disposed && !store.isClosed() && this.leaseToken === token,
-      waitSettlingSteers: async () => {
-        if (!this.settlingSteers.size) return false;
-        await Promise.allSettled(this.settlingSteers);
-        return true;
-      },
+      waitSettlingSteers: async () => { if (!this.settlingSteers.size) return false; await Promise.allSettled(this.settlingSteers); return true; },
       buildCheckpoint: () => {
         if (candidate.snap.goal !== this.goal) {
           candidate.snap.goal = this.goal;
@@ -575,11 +570,8 @@ export class FlowRoomManager {
       },
       onAbandon: () => this.onOwnershipLost(ctx),
     });
-    this.applySettlement(candidate);
-    this.stateVersion = saved.stateVersion ?? this.stateVersion;
-    this.userSteers = saved.userSteers ?? this.userSteers;
-    const snap = this.publishSettlement(candidate.summary, ctx);
-    return { seed, saved, snap };
+    this.applySettlement(candidate); this.stateVersion = saved.stateVersion ?? this.stateVersion; this.userSteers = saved.userSteers ?? this.userSteers;
+    return { seed, saved, snap: this.publishSettlement(candidate.summary, ctx) };
   }
   dispose(ctx?: any): void {
     this.disposed = true; this.cancelled = true; this.stopSteerPoll(); this.flowAbortController?.abort(); this.flowAbortController = null;

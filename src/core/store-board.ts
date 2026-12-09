@@ -7,10 +7,11 @@ import type { FlowBoardEntry, FlowBoardKind, FlowLeaseMode } from "./graph-types
 import type { Mandate, PersistedFlowCheckpoint } from "./types.ts";
 import { checkpointSettlementKey, enqueueSettlementOutboxTx, OUTBOX_SETTLEABLE_STATUSES } from "./store-outbox.ts";
 import {
-  buildLiveTtlTakeoverReason, computeLeaseExpiresIso, DEFAULT_LEASE_TTL_MS, hasCol, hasTable, inferStoreCwd, isLeaseHolderAlive,
-  isLiveOwnerTtlTakeover, isProcessAliveWithToken, LeaseLostError, type LeaseRow, listFlowSteersBatchQuery, listFlowSteersQuery,
-  type MandateRow, MAX_ARCHIVED_FLOW_RUNS, mergeSteerLists, mergeSteersIntoSnapshotJson, mutateMachineStateForInterrupt,
-  mutateSnapshotForInterrupt, parseSnapshotObjectOrThrow, ProjectBusyError, type ProjectFlowLease, safeParseArray, safeParseObject,
+  buildLiveTtlTakeoverReason, computeLeaseExpiresIso, DEFAULT_LEASE_TTL_MS, evictDeadRunningFlowTx, hasCol, hasTable,
+  inferStoreCwd, isLeaseHolderAlive, isLiveOwnerTtlTakeover, isProcessAliveWithToken, LeaseLostError, type LeaseRow,
+  listFlowSteersBatchQuery, listFlowSteersQuery, type MandateRow, MAX_ARCHIVED_FLOW_RUNS, mergeSteerLists,
+  mergeSteersIntoSnapshotJson, mutateMachineStateForInterrupt, mutateSnapshotForInterrupt, ORDINARY_LEASE_SQL,
+  parseSnapshotObjectOrThrow, ProjectBusyError, type ProjectFlowLease, safeParseArray, safeParseObject,
   type SaveFlowCheckpointOptions, toFlowCheckpoint, toLease, toMandate,
 } from "./store-schema.ts";
 
@@ -91,34 +92,26 @@ export function listBoardEventsQuery(
   return (db.query(sql).all(flowId, opts?.afterSeq ?? null, opts?.afterSeq ?? null, opts?.target ?? null, opts?.target ?? null, lim) as BoardEventRow[]).map(toFlowBoardEntry);
 }
 
+// Single-project single-active-Flow mutex across all ordinary lease keys (active_flow / worktree:* / read:*).
 export function runAcquireScopedLeaseTx(
   db: Database, dbPath: string, targetFlowId: string, mode: FlowLeaseMode, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS,
 ): { leaseToken: string; stateVersion: number; leaseKey: string } {
   const leaseKey = leaseKeyForMode(targetFlowId, mode);
-  const existing = db.query("SELECT * FROM project_leases WHERE lease_key = ?").get(leaseKey) as LeaseRow | null;
-  const sameOwner = Boolean(existing && existing.flow_id === targetFlowId && (reqLeaseToken ? existing.lease_token === reqLeaseToken : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))));
-  if (existing && !sameOwner) {
-    const flowRow = db.query("SELECT status, cwd, snapshot_json, machine_state_json FROM flow_runs WHERE flow_id = ?").get(existing.flow_id) as { status: string; cwd: string | null; snapshot_json: string; machine_state_json: string | null } | null;
-    const holderActive = !(flowRow && flowRow.status !== "running") && isLeaseHolderAlive(existing, pid);
-    if (holderActive) throw new ProjectBusyError({ cwd: inferStoreCwd(dbPath, flowRow?.cwd), activeFlowId: existing.flow_id, ownerPid: existing.owner_pid });
-    if (flowRow && flowRow.status === "running") {
-      const liveTakeover = isLiveOwnerTtlTakeover(existing, pid);
-      const reasonOverride = liveTakeover ? buildLiveTtlTakeoverReason(existing.owner_pid) : undefined;
-      if (liveTakeover) {
-        recordDiagnostic(
-          "store:lease_ttl_takeover",
-          `Evicted expired ${leaseKey} lease of "${existing.flow_id}" while owner PID ${existing.owner_pid} is still alive; taken over by "${targetFlowId}".`,
-          { cwd: inferStoreCwd(dbPath, flowRow.cwd) },
-        );
-      }
-      const nextSnap = mutateSnapshotForInterrupt(flowRow.snapshot_json, ts, reasonOverride);
-      const nextMach = mutateMachineStateForInterrupt(flowRow.machine_state_json, ts, reasonOverride);
-      const sql = "UPDATE flow_runs SET status = 'interrupted', owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, "
-        + "state_version = COALESCE(state_version, 0) + 1, snapshot_json = ?, machine_state_json = ?, updated_at = ? WHERE flow_id = ?";
-      db.query(sql).run(nextSnap, nextMach, ts, existing.flow_id);
+  const rows = db.query(`SELECT * FROM project_leases WHERE ${ORDINARY_LEASE_SQL}`).all() as LeaseRow[];
+  let sameOwner: LeaseRow | null = null;
+  for (const existing of rows) {
+    const isSame = existing.flow_id === targetFlowId && existing.lease_key === leaseKey && (
+      reqLeaseToken ? existing.lease_token === reqLeaseToken
+        : (existing.owner_pid === pid && (existing.owner_start_token ?? null) === (token ?? null))
+    );
+    if (isSame) { sameOwner = existing; continue; }
+    const flowRow = db.query("SELECT status, cwd FROM flow_runs WHERE flow_id = ?").get(existing.flow_id) as { status: string; cwd: string | null } | null;
+    if (!(flowRow && flowRow.status !== "running") && isLeaseHolderAlive(existing, pid)) {
+      throw new ProjectBusyError({ cwd: inferStoreCwd(dbPath, flowRow?.cwd), activeFlowId: existing.flow_id, ownerPid: existing.owner_pid });
     }
+    evictDeadRunningFlowTx(db, dbPath, existing, ts, pid);
   }
-  const effectiveLeaseToken = sameOwner ? (reqLeaseToken?.trim() || existing!.lease_token || randomUUID()) : (reqLeaseToken?.trim() || randomUUID());
+  const effectiveLeaseToken = sameOwner ? (reqLeaseToken?.trim() || sameOwner.lease_token || randomUUID()) : (reqLeaseToken?.trim() || randomUUID());
   const targetRow = db.query("SELECT state_version FROM flow_runs WHERE flow_id = ?").get(targetFlowId) as { state_version: number | null } | null;
   const nextVersion = Number(targetRow?.state_version ?? 0) + 1;
   const expIso = computeLeaseExpiresIso(ts, ttlMs);
@@ -126,6 +119,13 @@ export function runAcquireScopedLeaseTx(
     .run(leaseKey, targetFlowId, pid, token ?? null, effectiveLeaseToken, ts, ts, expIso);
   if (targetRow) db.query("UPDATE flow_runs SET lease_token = ?, lease_mode = ?, owner_pid = ?, owner_start_token = ?, state_version = ?, updated_at = ? WHERE flow_id = ?").run(effectiveLeaseToken, mode, pid, token ?? null, nextVersion, ts, targetFlowId);
   return { leaseToken: effectiveLeaseToken, stateVersion: nextVersion, leaseKey };
+}
+
+export function runAcquireProjectLeaseTx(
+  db: Database, dbPath: string, targetFlowId: string, pid: number, token: string | null | undefined, reqLeaseToken: string | undefined, ts: string, ttlMs = DEFAULT_LEASE_TTL_MS,
+): { leaseToken: string; stateVersion: number } {
+  const { leaseToken, stateVersion } = runAcquireScopedLeaseTx(db, dbPath, targetFlowId, "write_main", pid, token, reqLeaseToken, ts, ttlMs);
+  return { leaseToken, stateVersion };
 }
 
 export function findFlowLeaseRow(db: Database, flowId: string): LeaseRow | null {

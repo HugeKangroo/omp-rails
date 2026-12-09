@@ -10,7 +10,6 @@ import {
 
 export const PLUGIN_NAME = "omp-enhance";
 export const PUBLIC_ENHANCE_SETTING_KEYS = ["defaultRole", "rigor", "brainModel", "workerModel", "flowMaxCostUsd"] as const;
-export type PublicEnhanceSettingKey = (typeof PUBLIC_ENHANCE_SETTING_KEYS)[number];
 export const RIGOR_POLICY_DEFAULTS: Readonly<Record<RigorMode, {
   soloBlindCritiqueMode: SoloBlindCritiqueMode;
   flowMaxRepairRounds: number;

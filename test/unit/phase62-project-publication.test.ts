@@ -21,8 +21,16 @@ for (const busy of [true, false]) test("automatic landing upgrades its scoped le
   });
   const f = fixture(answer, spec), peer = new EnhanceStore(f.store.dbPath);
   try {
-    if (busy) peer.acquireScopedFlowLease("other", "write_main");
     const own = f.store.acquireScopedFlowLease(f.flowId, "write_worktree");
+    if (busy) {
+      // Simulate a legacy/external active_flow row racing publication to verify defense-in-depth inside withPublicationLease.
+      const db = new Database(f.store.dbPath);
+      const now = new Date().toISOString();
+      db.query(
+        "INSERT OR REPLACE INTO project_leases (lease_key, flow_id, owner_pid, owner_start_token, lease_token, acquired_at, heartbeat_at, expires_at) VALUES ('active_flow', 'other', ?, NULL, 'tok-other', ?, ?, ?)",
+      ).run(process.pid, now, now, new Date(Date.now() + 60_000).toISOString());
+      db.close();
+    }
     const result = await executeFlowGraph(f.input);
     expect(f.store.getProjectFlowLease(f.flowId)?.leaseToken).toBe(own.leaseToken);
     expect(existsSync(path.join(f.cwd, "a"))).toBe(!busy);

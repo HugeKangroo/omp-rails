@@ -17,7 +17,6 @@ function segmentAnsiText(text: string): AnsiSegment[] {
 }
 
 export const stripAnsi = (text: string): string => text.replace(ANSI_TOKEN_RE, "");
-export const visibleWidth = (text: string): number => Bun.stringWidth(text);
 
 export function truncateDisplay(text: string, maxWidth: number): string {
   if (maxWidth <= 0) return "";
@@ -81,6 +80,13 @@ export function wrapPlainText(text: string, maxWidth: number, maxLines = 4): str
     }
   }
   return out.length > 0 ? out.slice(0, maxLines) : [""];
+}
+
+let activeEnhanceOverlayCount = 0;
+export const isEnhanceOverlayActive = (): boolean => activeEnhanceOverlayCount > 0;
+export async function withEnhanceOverlayScope<T>(fn: () => Promise<T>): Promise<T> {
+  activeEnhanceOverlayCount += 1;
+  try { return await fn(); } finally { activeEnhanceOverlayCount = Math.max(0, activeEnhanceOverlayCount - 1); }
 }
 
 export interface ScrollWindow { start: number; end: number; hasAbove: boolean; hasBelow: boolean }

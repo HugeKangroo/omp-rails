@@ -48,6 +48,7 @@ export interface WarmSessionSyncState {
 export interface WarmSessionHandle {
   key: string; flowId: string; nodeId: string; roleId: string; cwd: string; session: any;
   modelLabel: string; modelMeta?: WarmModelMeta; visionCapable: boolean | null; turnRef: { current: ActiveTurnBindings }; disposed: boolean;
+  readOnlyBashSandbox?: boolean; allowReadTranscript?: boolean; registeredToolNames?: readonly string[];
   syncedState?: WarmSessionSyncState; escalatedToBrain?: boolean; lastUsedMs?: number;
 }
 
@@ -329,7 +330,7 @@ export class FlowSessionPool implements RoleSessionPoolLike {
 
   constructor(
     private readonly pi?: any,
-    private readonly hostCtx?: any,
+    private hostCtx?: any,
     opts?: { maxHandles?: number; idleTtlMs?: number },
   ) {
     this.maxHandles = Math.max(1, opts?.maxHandles ?? DEFAULT_MAX_WARM_HANDLES);
@@ -341,50 +342,28 @@ export class FlowSessionPool implements RoleSessionPoolLike {
     this.sweepTimer = setInterval(() => { this.evictExpired(); }, Math.min(WARM_SWEEP_INTERVAL_MS, Math.max(1_000, Math.floor(this.idleTtlMs / 2))));
     this.sweepTimer.unref?.();
   }
-
-  private stopSweepTimerIfEmpty(): void {
-    if (this.handles.size === 0 && this.sweepTimer) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = null;
-    }
-  }
-
+  private stopSweepTimerIfEmpty(): void { if (this.handles.size === 0 && this.sweepTimer) { clearInterval(this.sweepTimer); this.sweepTimer = null; } }
   private disposeHandleAsync(handle: WarmSessionHandle): void {
     if (handle.disposed) return;
-    handle.disposed = true;
-    scrubWarmHandleBindings(handle);
+    handle.disposed = true; scrubWarmHandleBindings(handle);
     void Promise.resolve(handle.session?.dispose?.()).catch(() => {});
   }
-
   evictExpired(nowMs = Date.now()): number {
     if (this.idleTtlMs <= 0) return 0;
     let evicted = 0;
     for (const [k, h] of [...this.handles.entries()]) {
-      if (this.checkedOut.has(k)) continue;
-      if (h.lastUsedMs !== undefined && nowMs - h.lastUsedMs > this.idleTtlMs) {
-        this.handles.delete(k);
-        this.disposeHandleAsync(h);
-        evicted += 1;
+      if (!this.checkedOut.has(k) && h.lastUsedMs !== undefined && nowMs - h.lastUsedMs > this.idleTtlMs) {
+        this.handles.delete(k); this.disposeHandleAsync(h); evicted += 1;
       }
     }
-    this.stopSweepTimerIfEmpty();
-    return evicted;
+    this.stopSweepTimerIfEmpty(); return evicted;
   }
-
   private evictExcess(): void {
     if (this.handles.size <= this.maxHandles) return;
-    const idle = [...this.handles.entries()]
-      .filter(([k]) => !this.checkedOut.has(k))
-      .sort((a, b) => (a[1].lastUsedMs ?? 0) - (b[1].lastUsedMs ?? 0));
-    while (this.handles.size > this.maxHandles && idle.length > 0) {
-      const [k, h] = idle.shift()!;
-      this.handles.delete(k);
-      this.disposeHandleAsync(h);
-    }
+    const idle = [...this.handles.entries()].filter(([k]) => !this.checkedOut.has(k)).sort((a, b) => (a[1].lastUsedMs ?? 0) - (b[1].lastUsedMs ?? 0));
+    while (this.handles.size > this.maxHandles && idle.length > 0) { const [k, h] = idle.shift()!; this.handles.delete(k); this.disposeHandleAsync(h); }
   }
-
   size(): number { return this.handles.size; }
-
   hasWarm(flowId: string, nodeId: string): boolean {
     this.evictExpired();
     const k = poolKey(flowId, nodeId), h = this.handles.get(k);
@@ -393,17 +372,14 @@ export class FlowSessionPool implements RoleSessionPoolLike {
   getWarm(flowId: string, nodeId: string, expectedCwd?: string): WarmSessionHandle | null {
     this.evictExpired();
     const h = this.handles.get(poolKey(flowId, nodeId));
-    if (!h || h.disposed || (expectedCwd && path.resolve(h.cwd) !== path.resolve(expectedCwd))) return null;
-    return h;
+    return !h || h.disposed || (expectedCwd && path.resolve(h.cwd) !== path.resolve(expectedCwd)) ? null : h;
   }
   checkoutWarm(flowId: string, nodeId: string, expectedCwd?: string): WarmSessionHandle | null {
     const k = poolKey(flowId, nodeId);
     if (this.checkedOut.has(k)) return null;
     const h = this.getWarm(flowId, nodeId, expectedCwd);
     if (!h) return null;
-    this.checkedOut.add(k);
-    h.lastUsedMs = Date.now();
-    return h;
+    this.checkedOut.add(k); h.lastUsedMs = Date.now(); return h;
   }
   releaseWarm(flowId: string, nodeId: string): void { this.checkedOut.delete(poolKey(flowId, nodeId)); }
   putWarm(handle: WarmSessionHandle): void {
@@ -417,10 +393,14 @@ export class FlowSessionPool implements RoleSessionPoolLike {
     this.evictExcess();
     this.ensureSweepTimer();
   }
+  setHostCtx(hostCtx: any): void {
+    if (hostCtx) this.hostCtx = hostCtx;
+  }
   async switchModelInPlace(flowId: string, nodeId: string, nextModelSpec: string): Promise<{ switched: boolean; modelLabel?: string; reason?: string }> {
     const handle = this.getWarm(flowId, nodeId);
     if (!handle) return { switched: false, reason: `No warm session found for node "${nodeId}".` };
-    const resolved = Boolean(this.hostCtx?.modelRegistry || this.pi?.modelRegistry) ? resolveModelSpec(nextModelSpec, this.hostCtx, modelSettingsReader(this.pi, this.hostCtx)) : nextModelSpec;
+    const hasRegistry = Boolean(this.hostCtx?.modelRegistry || this.hostCtx?.models || this.pi?.modelRegistry);
+    const resolved = hasRegistry ? resolveModelSpec(nextModelSpec, this.hostCtx, modelSettingsReader(this.pi, this.hostCtx)) : nextModelSpec;
     if (!resolved) return { switched: false, reason: `Could not resolve fallback model "${nextModelSpec}".` };
     const switchCheck = assessWarmModelSwitch(handle.session, handle.modelMeta ?? {}, resolved);
     if (!switchCheck.safe) {
@@ -436,7 +416,10 @@ export class FlowSessionPool implements RoleSessionPoolLike {
       if (typeof resolved !== "string") handle.visionCapable = modelSupportsVision(resolved);
       handle.lastUsedMs = Date.now();
       return { switched: true, modelLabel: handle.modelLabel };
-    } catch (err) { return { switched: false, reason: err instanceof Error ? err.message : String(err) }; }
+    } catch (err) {
+      await this.disposeNode(flowId, nodeId);
+      return { switched: false, reason: err instanceof Error ? err.message : String(err) };
+    }
   }
   async disposeNode(flowId: string, nodeId: string): Promise<void> {
     const key = poolKey(flowId, nodeId), h = this.handles.get(key);

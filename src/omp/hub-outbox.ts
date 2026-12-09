@@ -39,7 +39,8 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
   const pendingScans = new Map<string, Scan>();
   const waitingCursors = new Map<string, { key: string; cursor: WaitingCursor }>();
   type Confirmation = Extract<ClaimWrite, { kind: "confirm" }>;
-  const submitted = new Map<string, { sid: string; id: string; op: Confirmation }>();
+  const SUBMITTED_STALE_MS = 120_000;
+  const submitted = new Map<string, { sid: string; id: string; op: Confirmation; submittedAt: number }>();
   const flushingReceipts = new Map<string, Promise<void>>();
   const activeForegroundSessions = new Set<string>();
   const hasForegroundTurnActive = (sid?: string): boolean =>
@@ -260,7 +261,14 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         };
         pendingWakeups.set(wakeKey(item), item);
       }
-      records = records.filter(r => !submitted.has(settlementEventId(ws, sid, r.flowId, r.settlementKey)));
+      const now = Date.now();
+      records = records.filter((r) => {
+        const key = settlementEventId(ws, sid, r.flowId, r.settlementKey);
+        const prev = submitted.get(key);
+        if (!prev) return true;
+        if (now - prev.submittedAt > SUBMITTED_STALE_MS) { submitted.delete(key); return true; }
+        return false;
+      });
       if (records.length) groups.push({ ws, records });
     }
     let handled = 0;
@@ -269,7 +277,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     } else if (groups.length) {
       handled = deliverClaimedOutboxRecords({
         claimedGroups: groups, fgWs: originWs, ctx, curSid: sid, claimerId, emit: emitEventMessage, write,
-        awaitReceipt(id, op) { submitted.set(id, { sid, id, op }); },
+        awaitReceipt(id, op) { submitted.set(id, { sid, id, op, submittedAt: Date.now() }); },
         onDelivered: (ws, rec, cursor) => {
           const id = waitingKey(ws, sid, rec.flowId);
           if (cursor) waitingCursors.set(id, { key: rec.settlementKey, cursor });
@@ -403,9 +411,20 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
     watchRemoteFlowSettlement, waitingUserTurn,
     isSelfResumeBlockedDuringWakeup: (flowId: string, ctx?: any) => waitingUserTurn(flowId, ctx).blocked,
     setForegroundTurnActive(active: boolean, sessionId?: string) {
-      const key = sessionId?.trim() || "__default__";
+      const key = normalizeRecipientSessionId(sessionId);
       if (active) activeForegroundSessions.add(key);
       else activeForegroundSessions.delete(key);
+      if (activeForegroundSessions.size === 0 && (pendingWakeups.size || pendingScans.size)) scheduleFallbackFlush(0);
+    },
+    onSessionSwitched(prevSessionId?: string, nextSessionId?: string) {
+      for (const raw of [prevSessionId, nextSessionId]) {
+        if (!raw) continue;
+        const norm = normalizeRecipientSessionId(raw);
+        activeForegroundSessions.delete(norm);
+        if (raw === prevSessionId) {
+          for (const [k, item] of submitted) if (item.sid === norm) submitted.delete(k);
+        }
+      }
       if (activeForegroundSessions.size === 0 && (pendingWakeups.size || pendingScans.size)) scheduleFallbackFlush(0);
     },
     async finishReceipts(ctx: any) {

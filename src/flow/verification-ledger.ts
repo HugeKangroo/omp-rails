@@ -43,8 +43,9 @@ const checkObsTag = (c: { scenario?: string; verifierId?: string }): string =>
   normCheckId(c.scenario?.trim() || c.verifierId?.trim() || "");
 
 const LEGACY_INDEP_ROLE_IDS = new Set(["verifier", "reviewer", "qa", "vision"]);
+const baseRoleToken = (id?: string): string => (id ? id.split("__", 1)[0]!.toLowerCase() : "");
 const isIndependentVerifierId = (id?: string, indep?: ReadonlySet<string>): boolean =>
-  Boolean(id && (indep ? indep.has(id) : LEGACY_INDEP_ROLE_IDS.has(id.toLowerCase())));
+  Boolean(id && (indep ? (indep.has(id) || indep.has(id.split("__", 1)[0]!)) : LEGACY_INDEP_ROLE_IDS.has(baseRoleToken(id))));
 const isIndependentEnv = (env: HandoffEnvelope, indep?: ReadonlySet<string>): boolean =>
   isGateEnvelope(env) || Boolean(env.isIndependentVerifier) || isIndependentVerifierId(env.fromRole, indep)
   || Boolean(env.verificationEvidence?.length && (env.artifacts ?? []).every((a) => a.role === "inspected"));
@@ -53,7 +54,7 @@ export function aggregatePendingVerification(
   envelopes: readonly (HandoffEnvelope | null | undefined)[],
   options?: { inheritedChecks?: readonly VerificationCheckItem[]; cwd?: string; target?: PublishedTarget | null; independentRoles?: ReadonlySet<string> },
 ): AggregatedVerificationLedger {
-  const checksByKey = new Map<string, VerificationCheckItem>(), inheritedKeys = new Set<string>();
+  const checksByKey = new Map<string, VerificationCheckItem>(), inheritedKeys = new Set<string>(), independentCheckKeys = new Set<string>();
   const legacyCheckedMap = new Map<string, string>(), legacyPendingMap = new Map<string, string>();
   const deliverablesByPath = new Map<string, ArtifactRecord>(), inspectedByPath = new Map<string, ArtifactRecord>();
   const latestShaByPath = new Map<string, string>(), checkInputDepsByKey = new Map<string, Set<string>>(), checkInputShaByKey = new Map<string, Map<string, string>>();
@@ -71,6 +72,7 @@ export function aggregatePendingVerification(
       const deps = checkInputDepsByKey.get(oldKey); if (deps) { checkInputDepsByKey.delete(oldKey); checkInputDepsByKey.set(newKey, deps); }
       const shas = checkInputShaByKey.get(oldKey); if (shas) { checkInputShaByKey.delete(oldKey); checkInputShaByKey.set(newKey, shas); }
       if (inheritedKeys.delete(oldKey)) inheritedKeys.add(newKey);
+      if (independentCheckKeys.delete(oldKey)) independentCheckKeys.add(newKey);
     }
     checksByKey.set(newKey, cur);
   };
@@ -81,6 +83,7 @@ export function aggregatePendingVerification(
     const artPath = normArtPath(seed.artifactPath) || undefined, baseKey = checkCompositeKey(id, artPath), tag = checkObsTag(seed);
     const key = (seedCounts.get(baseKey) ?? 0) > 1 && tag ? `${baseKey}@${tag}` : baseKey;
     checksByKey.set(key, { ...seed, id, ...(artPath ? { artifactPath: artPath } : {}) }); inheritedKeys.add(key);
+    if (id === "independent_verify" || isIndependentVerifierId(seed.verifierId, options?.independentRoles)) independentCheckKeys.add(key);
     if (artPath && seed.artifactSha256) latestShaByPath.set(artPath, seed.artifactSha256);
     if (seed.inputDigests) {
       recordInputDigests(key, artPath, seed.inputDigests);
@@ -129,7 +132,9 @@ export function aggregatePendingVerification(
       for (const cc of c.verificationChecks ?? []) {
         const cid = cc.id.trim(); if (cc.status === "passed" || !cid) continue;
         const cPath = normArtPath(cc.artifactPath) || undefined, cTag = checkObsTag({ scenario: cc.scenario, verifierId: cc.verifierId ?? c.targetRole });
-        checksByKey.set(cTag ? `${checkCompositeKey(cid, cPath)}@${cTag}` : checkCompositeKey(cid, cPath), { ...cc, id: cid, ...(cPath ? { artifactPath: cPath } : {}), verifierId: cc.verifierId ?? c.targetRole });
+        const cKey = cTag ? `${checkCompositeKey(cid, cPath)}@${cTag}` : checkCompositeKey(cid, cPath);
+        checksByKey.set(cKey, { ...cc, id: cid, ...(cPath ? { artifactPath: cPath } : {}), verifierId: cc.verifierId ?? c.targetRole });
+        if (isIndependentVerifierId(c.targetRole, options?.independentRoles)) independentCheckKeys.add(cKey);
       }
       for (const rawGap of c.uncoveredItems ?? []) {
         const gap = rawGap.trim(), gk = normScopeItem(gap);
@@ -174,13 +179,20 @@ export function aggregatePendingVerification(
         if (unpathed && !unpathed.artifactPath && ![...checksByKey.entries()].some(([k, v]) => k !== normCheckId(id) && normCheckId(v.id) === normCheckId(id))) rekeySlot(normCheckId(id), checkCompositeKey(id, explicitPath), { ...unpathed, artifactPath: explicitPath });
       }
       const inferredPath = explicitPath || (() => { const uniq = [...new Set([...checksByKey.values()].filter((v) => normCheckId(v.id) === normCheckId(id) && v.artifactPath).map((v) => normArtPath(v.artifactPath)))].filter(Boolean); return uniq.length === 1 ? uniq[0] : undefined; })();
-      const baseKey = checkCompositeKey(id, inferredPath), effVerifierId = rawCheck.verifierId?.trim() || env.nodeId?.trim() || env.fromRole || undefined, obsTag = checkObsTag({ scenario: rawCheck.scenario, verifierId: effVerifierId });
+      const baseKey = checkCompositeKey(id, inferredPath);
       const envIsIndependent = isIndependentEnv(env, options?.independentRoles);
-      const isProtectedIndependentEntry = (entry: VerificationCheckItem): boolean =>
+      const rawVerifierId = rawCheck.verifierId?.trim();
+      // Non-independent writers cannot spoof an independent verifier role identity via rawCheck.verifierId.
+      const effVerifierId = (!envIsIndependent && rawVerifierId && isIndependentVerifierId(rawVerifierId, options?.independentRoles))
+        ? (env.nodeId?.trim() || env.fromRole || undefined)
+        : (rawVerifierId || env.nodeId?.trim() || env.fromRole || undefined);
+      const obsTag = checkObsTag({ scenario: rawCheck.scenario, verifierId: effVerifierId });
+      const isProtectedIndependentEntry = (key: string, entry: VerificationCheckItem): boolean =>
         !envIsIndependent
         && (
           entry.id === "independent_verify"
-          || (isIndependentVerifierId(entry.verifierId, options?.independentRoles) && entry.verifierId !== effVerifierId)
+          || independentCheckKeys.has(key)
+          || isIndependentVerifierId(entry.verifierId, options?.independentRoles)
         );
       if (rawCheck.supersedesCheckId?.trim()) {
         const supRaw = rawCheck.supersedesCheckId.trim(), supBase = checkCompositeKey(supRaw, inferredPath), reqScen = normCheckId(rawCheck.scenario ?? "");
@@ -191,24 +203,25 @@ export function aggregatePendingVerification(
             const vScen = normCheckId(v.scenario ?? "");
             if (reqScen && vScen && reqScen !== vScen && !normCheckId(supRaw).includes(vScen)) continue;
             // Non-independent writers can never erase open/failed independent verifier entries via supersedesCheckId.
-            if (isProtectedIndependentEntry(v)) continue;
-            checksByKey.delete(k); checkInputDepsByKey.delete(k); checkInputShaByKey.delete(k); inheritedKeys.delete(k);
+            if (isProtectedIndependentEntry(k, v)) continue;
+            checksByKey.delete(k); checkInputDepsByKey.delete(k); checkInputShaByKey.delete(k); inheritedKeys.delete(k); independentCheckKeys.delete(k);
           }
         }
       }
       const matching = [...checksByKey.entries()].filter(([, v]) => inferredPath ? checkCompositeKey(v.id, normArtPath(v.artifactPath) || undefined) === baseKey : normCheckId(v.id) === normCheckId(id));
       let targetKey = baseKey, prev: VerificationCheckItem | undefined;
       if (matching.length > 0) {
-        const sameObs = obsTag ? matching.find(([mk, v]) => !writtenThisEnv.has(mk) && checkObsTag(v) === obsTag) : undefined;
         const blockedSelfClear = Boolean(
           rawCheck.status === "passed"
           && !envIsIndependent
-          && matching.some(([, cand]) =>
+          && matching.some(([mk, cand]) =>
             cand.id === "independent_verify"
-            || (inferredPath && mutatedInThisEnv.has(inferredPath)
-              && isIndependentVerifierId(cand.verifierId, options?.independentRoles)
-              && cand.verifierId !== effVerifierId)),
+            || ((independentCheckKeys.has(mk) || isIndependentVerifierId(cand.verifierId, options?.independentRoles))
+              && (cand.status !== "passed" || Boolean(inferredPath && mutatedInThisEnv.has(inferredPath))))),
         );
+        const sameObs = !blockedSelfClear && obsTag
+          ? matching.find(([mk, v]) => !writtenThisEnv.has(mk) && !isProtectedIndependentEntry(mk, v) && checkObsTag(v) === obsTag)
+          : undefined;
         if (sameObs) [targetKey, prev] = sameObs;
         else if (!blockedSelfClear && matching.length === 1 && !writtenThisEnv.has(matching[0]![0]) && (inheritedKeys.has(matching[0]![0]) || matching[0]![1].status === "pending")) { [targetKey, prev] = matching[0]!; inheritedKeys.delete(targetKey); }
         else if (!blockedSelfClear && inheritedKeys.size > 0 && matching.every(([k]) => inheritedKeys.has(k)) && rawCheck.status === "passed") {
@@ -223,6 +236,7 @@ export function aggregatePendingVerification(
         }
       }
       writtenThisEnv.add(targetKey);
+      if (envIsIndependent) independentCheckKeys.add(targetKey);
       const artPath = inferredPath || (prev?.artifactPath ? normArtPath(prev.artifactPath) : undefined), mergedInputDigests: Record<string, string> = { ...(prev?.inputDigests ?? {}) };
       for (const [p, sha] of Object.entries(envInspectedMap)) if (p !== artPath) mergedInputDigests[p] = sha;
       for (const [rawP, sha] of Object.entries(rawCheck.inputDigests ?? {})) { const p = normArtPath(rawP); if (p && p !== artPath && sha) mergedInputDigests[p] = sha; }

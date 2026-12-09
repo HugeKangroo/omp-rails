@@ -1,4 +1,4 @@
-import { compileDelegatedAuthority, isConfigIntegrityPath } from "../core/authority.ts";
+import { compileDelegatedAuthority, compileRoleAuthority, isConfigIntegrityPath } from "../core/authority.ts";
 import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
@@ -386,7 +386,7 @@ export function classifyPolicyAuthorization(input: {
   const { cur, toolName, toolInput, reason } = input;
   const { stepCtx } = cur;
   if (stepCtx.isConsultation || !stepCtx.flowId || !stepCtx.nodeId) return null;
-  if (/escapes the workspace boundary|symlinks?/i.test(reason)) return null;
+  if (/escapes the workspace boundary|symlinks?|destructive (?:wildcard deletion|find -delete) on shared temp|outside task workspace boundary/i.test(reason)) return null;
   const isWrite = Boolean(WRITE_TOOLS[toolName]);
   const rawTargets = isWrite ? extractWriteTargetPaths(stepCtx.cwd, toolName, toolInput) : [];
   const safeTargets = rawTargets.filter((p) => !p.startsWith("../") && !path.isAbsolute(p) && !isConfigIntegrityPath(p));
@@ -454,7 +454,7 @@ export async function maybeEscalateSessionToBrain(input: {
           text: `[Orchestrator Escalation] Hot-switched ${currentModelLabel} → ${nextLabel} ${triggerDesc}.`,
         });
       } catch {}
-      appendDecisionTrailRow(cur.stepCtx.cwd, cur.stepCtx.flowId, {
+      appendDecisionTrailRow(cur.stepCtx.projectCwd ?? cur.stepCtx.cwd, cur.stepCtx.flowId, {
         phase: "escalate", decision: `hot_switch:${cur.stepCtx.nodeId ?? cur.stepCtx.role.id}`, why: reason,
         evidence: `stage:${cur.stageId}`, result: `${currentModelLabel} -> ${nextLabel}`,
       });
@@ -476,6 +476,19 @@ export function createStageTempDir(flowId: string | null | undefined, stageId: s
 export function cleanupStageTempDir(dir: string | null | undefined): void {
   if (!dir) return;
   try { rmSync(dir, { recursive: true, force: true }); } catch {}
+}
+
+export function resolveWarmSessionToolNames(input: {
+  role: RoleSpec; roles?: ReadonlyMap<string, RoleSpec>; available: readonly unknown[];
+  allowedTools: readonly string[]; keepSessionWarm?: boolean;
+  readOnlyBashSandbox: boolean; allowLocalSwarm: boolean;
+}): string[] {
+  const { role, roles, available, allowedTools, keepSessionWarm, readOnlyBashSandbox, allowLocalSwarm } = input;
+  if (!keepSessionWarm || readOnlyBashSandbox || !role.id.includes("__")) return [...allowedTools];
+  const baseRole = roles?.get(role.id.split("__", 1)[0]!);
+  if (!baseRole || baseRole.workflow?.session !== "reuse" || isRoleReadOnly(baseRole)) return [...allowedTools];
+  const baseAllowed = compileRoleAuthority(baseRole, available as any, "stage", { allowLocalSwarm }).allowedTools;
+  return [...new Set([...allowedTools, ...baseAllowed])];
 }
 
 export function extractAllowedExternalReadPaths(stepCtx: {

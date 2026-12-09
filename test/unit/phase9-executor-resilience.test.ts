@@ -31,25 +31,25 @@ function makeRole(id: string, ro = false): RoleSpec {
 }
 
 describe("Phase 2: Flow Board, Scoped Leases, Session Pool, Model Switch, and Zero-Token Gate", () => {
-  test("scoped SQLite leases allow concurrent read Flows while keeping write_main exclusive", () => {
+  test("single-project SQLite leases enforce cross-mode mutual exclusion while preserving mode keys", () => {
     const { store } = mkWorkspace();
     const r1 = store.acquireScopedFlowLease("flow-ro-1", "read");
-    const r2 = store.acquireScopedFlowLease("flow-ro-2", "read");
     expect(r1.leaseKey).toBe("read:flow-ro-1");
-    expect(r2.leaseKey).toBe("read:flow-ro-2");
-    expect(store.listActiveFlowLeases().length).toBe(2);
+    expect(() => store.acquireScopedFlowLease("flow-ro-2", "read")).toThrow(ProjectBusyError);
+    expect(() => store.acquireScopedFlowLease("flow-main-1", "write_main")).toThrow(ProjectBusyError);
+    expect(() => store.acquireScopedFlowLease("flow-wt-1", "write_worktree")).toThrow(ProjectBusyError);
+    expect(store.listActiveFlowLeases().length).toBe(1);
 
+    store.releaseProjectFlowLease("flow-ro-1", r1.leaseToken);
     const w1 = store.acquireScopedFlowLease("flow-main-1", "write_main");
     expect(w1.leaseKey).toBe("active_flow");
     expect(() => store.acquireScopedFlowLease("flow-main-2", "write_main")).toThrow(ProjectBusyError);
+    expect(() => store.acquireScopedFlowLease("flow-wt-1", "write_worktree")).toThrow(ProjectBusyError);
 
-    // Worktree write lease can coexist with read leases without colliding on active_flow
+    store.releaseProjectFlowLease("flow-main-1", w1.leaseToken);
     const wt1 = store.acquireScopedFlowLease("flow-wt-1", "write_worktree");
     expect(wt1.leaseKey).toBe("worktree:flow-wt-1");
-
-    store.releaseProjectFlowLease("flow-ro-1", r1.leaseToken);
-    store.releaseProjectFlowLease("flow-main-1", w1.leaseToken);
-    expect(store.listActiveFlowLeases().map((l) => l.flowId).sort()).toEqual(["flow-ro-2", "flow-wt-1"]);
+    expect(store.listActiveFlowLeases().map((l) => l.flowId)).toEqual(["flow-wt-1"]);
     store.close();
   });
 

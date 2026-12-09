@@ -18,10 +18,10 @@ export function prepareRoomSettlement(
   const endedAt = new Date().toISOString();
   const snap: FlowRoomSnapshot = { ...current, entries: [...current.entries], activeStageId: null, endedAt };
   const result = "result" in outcome ? outcome.result : undefined;
-  const paused = pauseReason && (!result || result.status === "cancelled");
+  const paused = Boolean(pauseReason && (!result || result.status === "cancelled" || result.status === "interrupted"));
   if (paused) {
     snap.status = "interrupted";
-    snap.reason = pauseReason;
+    snap.reason = pauseReason!;
     const rec = recoverInterruptedMachineJson(machineStateJson, endedAt);
     if (rec) { machineStateJson = rec.machineStateJson; snap.graphSnapshot = rec.graphSnapshot; }
   } else if (cancelled && result?.status !== "completed") {

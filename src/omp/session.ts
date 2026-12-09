@@ -25,7 +25,7 @@ import {
 import { projectStageContext } from "./task-anchor.ts";
 import { assessWarmModelSwitch, buildHandoffErrorHint, buildMissingHandoffNudge, extractModelMeta } from "./flow-payload.ts";
 import { resolveAgentInheritanceProfile, withChildSessionReentryGuard } from "./agent-inheritance.ts";
-import { buildSpawnSubagentsTool, classifyPolicyAuthorization, cleanupStageTempDir, createStageTempDir, executeDelegatedWorkPackage, extractAllowedExternalReadPaths, inspectChildRuntimeTools, maybeEscalateSessionToBrain, resolveForwardedHostTools } from "./session-delegation.ts";
+import { buildSpawnSubagentsTool, classifyPolicyAuthorization, cleanupStageTempDir, createStageTempDir, executeDelegatedWorkPackage, extractAllowedExternalReadPaths, inspectChildRuntimeTools, maybeEscalateSessionToBrain, resolveForwardedHostTools, resolveWarmSessionToolNames } from "./session-delegation.ts";
 import { asVerifiedFacts, buildStageCompanionTools, buildStageHandoffSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
 
 export {
@@ -104,10 +104,8 @@ export function createOmpRoleSessionRunner(
       const available = pi.getAllTools?.() ?? ["read", "write", "edit", "grep", "bash"];
       const { localSwarm } = resolveSoloHarnessSpec(stepCtx.role, settings);
       const canSpawnLocalSwarm = Boolean(
-        stepCtx.delegateSubagentBatch
-        && stepCtx.nodeId
-        && localSwarm.enabled && consultationDepth < localSwarm.maxNestingDepth
-        && !stepCtx.nodeId.startsWith("wp-")
+        stepCtx.delegateSubagentBatch && stepCtx.nodeId && localSwarm.enabled
+        && consultationDepth < localSwarm.maxNestingDepth && !stepCtx.nodeId.startsWith("wp-")
         && canRoleUseCompanionTool(stepCtx.role, "enhance_spawn_subagents").allowed,
       );
       const compiledAuthority = compileRoleAuthority(stepCtx.role, available, "stage", { allowLocalSwarm: canSpawnLocalSwarm });
@@ -119,16 +117,23 @@ export function createOmpRoleSessionRunner(
       const overrideModel = stepCtx.modelOverride ? resolveModelSpec(stepCtx.modelOverride, hostCtx, reader) : undefined;
       const model = overrideModel ?? defaultModel;
       let modelLabel = formatResolvedModelLabel(model, stepCtx.modelOverride ?? stepCtx.role.model ?? "default");
+      const inheritance = resolveAgentInheritanceProfile({
+        role: stepCtx.role, settings, allowedTools, isProjectTrusted, mode: "stage",
+      });
+      const allowReadTranscript = allowedTools.includes("enhance_mandate")
+        && canRoleUseCompanionTool(stepCtx.role, "enhance_mandate", "read_transcript").allowed;
       let warmHandle = stepCtx.reuseSession && pool && stepCtx.flowId ? pool.checkoutWarm(stepCtx.flowId, nodeKeyId, stepCtx.cwd) : null;
       let warmSwitchCheck = warmHandle && model ? assessWarmModelSwitch(warmHandle.session, warmHandle.modelMeta ?? {}, model) : null;
       if (warmHandle) {
-        const existingTools = inspectChildRuntimeTools(warmHandle.session);
+        const existingTools = inspectChildRuntimeTools(warmHandle.session) ?? warmHandle.registeredToolNames ?? null;
+        const missingTools = existingTools === null ? allowedTools.length > 0 : allowedTools.some((t) => !existingTools.includes(t));
+        const envelopeChanged = (warmHandle.readOnlyBashSandbox !== undefined && warmHandle.readOnlyBashSandbox !== inheritance.readOnlyBashSandbox)
+          || (warmHandle.allowReadTranscript !== undefined && warmHandle.allowReadTranscript !== allowReadTranscript);
         const unsafeModel = Boolean(warmSwitchCheck && !warmSwitchCheck.safe);
-        if ((existingTools && allowedTools.some((t) => !existingTools.includes(t))) || unsafeModel) {
+        if (missingTools || envelopeChanged || unsafeModel) {
           if (warmSwitchCheck && !warmSwitchCheck.safe) recordDiagnostic("session:warm_model_switch", warmSwitchCheck.reason, { cwd: stepCtx.cwd });
           await pool?.disposeNode(stepCtx.flowId!, nodeKeyId);
-          warmHandle = null;
-          warmSwitchCheck = null;
+          warmHandle = null; warmSwitchCheck = null;
         }
       }
       let childSession: any = null, stalledInfo: { idleSec: number } | null = null;
@@ -144,8 +149,9 @@ export function createOmpRoleSessionRunner(
         stageTempDir, allowedExternalPaths, loopGuard: new StageLoopGuard({ strict: settings?.rigor === "strict" }),
       };
       watchBoundaryChanges(bindings);
-      const turnRef = warmHandle ? warmHandle.turnRef : { current: bindings };
-      if (warmHandle) warmHandle.turnRef.current = bindings;
+      // Do NOT bind onto warmHandle.turnRef before rebindWarmSession succeeds; otherwise a failed
+      // rebind -> disposeWarm -> scrubWarmHandleBindings would wipe this turn's live bindings!
+      let turnRef: { current: ActiveTurnBindings } = { current: bindings };
       const triggerSessionAbort = async (isStall = false): Promise<void> => {
         if (!isStall) { cancelledByUser = true; cancelRequested = true; }
         turnRef.current.activeConsultation?.abortController.abort();
@@ -158,10 +164,7 @@ export function createOmpRoleSessionRunner(
       stepCtx.signal?.addEventListener("abort", onExternalAbort, { once: true });
       const watchdog = startStallWatchdog({
         timeoutMs: stepCtx.stallTimeoutMs,
-        onStall: (idleSec) => {
-          stalledInfo = { idleSec };
-          void triggerSessionAbort(true);
-        },
+        onStall: (idleSec) => { stalledInfo = { idleSec }; void triggerSessionAbort(true); },
       });
       watchdogRef = watchdog;
       const collectObservedCalls = () => collectStageCalls(turnRef.current, childSession?.messages);
@@ -183,7 +186,14 @@ export function createOmpRoleSessionRunner(
                 throw new Error(`Maximum advisory consultations (${MAX_ADVISORY_CONSULTATIONS_PER_STAGE}) per stage reached.`);
               }
               const target = roles?.get(consultId);
-              const compiled = compileDelegatedAuthority(cur.stepCtx.role, target, { allowSameRoleFork: isWp });
+              const baseRole = roles?.get(cur.stepCtx.role.id.split("__", 1)[0]!);
+              const hasTempGrant = Boolean(cur.stepCtx.role.permissions.grantedPaths?.length);
+              const delegatorRole = hasTempGrant && baseRole && isRoleReadOnly(baseRole)
+                ? baseRole
+                : hasTempGrant
+                  ? { ...cur.stepCtx.role, permissions: { ...cur.stepCtx.role.permissions, grantedPaths: undefined } }
+                  : cur.stepCtx.role;
+              const compiled = compileDelegatedAuthority(delegatorRole, target, { allowSameRoleFork: isWp });
               if (!compiled.ok || !target) throw new Error(compiled.ok ? `Unknown delegation target role "${consultId}".` : compiled.reason);
               consultRole = isWp && cur.stepCtx.delegateWorkPackage && cur.stepCtx.nodeId ? target : compiled.effectiveRole;
             }
@@ -329,6 +339,8 @@ export function createOmpRoleSessionRunner(
           disposeWarm: async () => { await pool?.disposeNode(stepCtx.flowId!, nodeKeyId); try { await warmHandle?.session?.dispose?.(); } catch {} },
         });
         if (rebound.ok) {
+          warmHandle.turnRef.current = bindings;
+          turnRef = warmHandle.turnRef;
           childSession = warmHandle.session; modelLabel = rebound.modelLabel;
           bindings.modelLabel = modelLabel; bindings.modelMeta = warmHandle.modelMeta; bindings.visionCapable = rebound.visionCapable;
           stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
@@ -348,9 +360,6 @@ export function createOmpRoleSessionRunner(
         const extHint = formatExternalLookupHint(stepCtx.role, allowedTools);
         const withExt = /^ExternalLookup:[^\n]*$/m.test(baseCond) ? baseCond.replace(/^ExternalLookup:[^\n]*$/m, extHint) : baseCond.replace("\nStance:\n", `\n${extHint}\nStance:\n`);
         const vHint = !withExt.includes("\nRuntimeVision: ") ? formatRuntimeVisionHint(bindings.visionCapable, stepCtx.role.id) : null;
-        const inheritance = resolveAgentInheritanceProfile({
-          role: stepCtx.role, settings, allowedTools, isProjectTrusted, mode: "stage",
-        });
         const readOnlyBashTool = inheritance.readOnlyBashSandbox
           ? [buildReadOnlySandboxedBashTool(kit, () => turnRef.current, stageTempDir)]
           : [];
@@ -363,7 +372,11 @@ export function createOmpRoleSessionRunner(
           ...readOnlyBashTool.map((t) => t.name),
           ...extraStageTools.map((t: any) => String(t?.name ?? "")),
         ]);
-        const forwardedHost = await resolveForwardedHostTools({ pi, hostCtx, execCwd: stepCtx.cwd, allowedTools, providedNames });
+        const sessionToolNames = resolveWarmSessionToolNames({
+          role: stepCtx.role, roles, available, allowedTools, keepSessionWarm: stepCtx.keepSessionWarm,
+          readOnlyBashSandbox: inheritance.readOnlyBashSandbox, allowLocalSwarm: canSpawnLocalSwarm,
+        });
+        const forwardedHost = await resolveForwardedHostTools({ pi, hostCtx, execCwd: stepCtx.cwd, allowedTools: sessionToolNames, providedNames });
         const unavailHint = forwardedHost.unavailableExpected.length > 0 ? `RuntimeUnavailableTools: ${forwardedHost.unavailableExpected.join(", ")} (not bound in this child session; use an available alternative or report capability gap)` : null;
         const basePrompt = vHint ? withExt.replace("\nStance:\n", `\n${vHint}\nStance:\n`) : withExt;
         const tempHint = `StageTempDir: ${stageTempDir} (write temporary scratch files/probes ONLY here; never wildcard-delete shared /tmp; host cleans this directory automatically on stage exit)`;
@@ -382,7 +395,7 @@ export function createOmpRoleSessionRunner(
           preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [],
           customSystemPrompt: sysPrompt, customTools: [childHandoffTool, ...extraStageTools, ...localSwarmTools, ...readOnlyBashTool, ...forwardedHost.tools],
           preloadedPreparedExtensions: [{ path: "<enhance-guard>", resolvedPath: "<enhance-guard>", factory: childGuardExt, error: null }],
-          restrictToolNames: true, toolNames: allowedTools, allowRestrictedCustomTools: true,
+          restrictToolNames: true, toolNames: sessionToolNames, allowRestrictedCustomTools: true,
         });
         const created = await (
           inheritance.disableExtensionDiscovery
@@ -403,6 +416,9 @@ export function createOmpRoleSessionRunner(
             : { envelope: null, observedCalls: [], assistantText: "", usage: null, modelLabel, stalled: { idleSec: earlyStall!.idleSec, currentModel: modelLabel } };
         }
         const runtimeTools = inspectChildRuntimeTools(childSession);
+        if (sessionToolNames.length > allowedTools.length && typeof childSession?.setActiveTools === "function") {
+          await childSession.setActiveTools(allowedTools);
+        }
         if (runtimeTools && !isConsultStage && (stepCtx.role.exit.requiredTools?.length ?? 0) > 0) {
           const missingReq = stepCtx.role.exit.requiredTools!.filter((t) => !runtimeTools.includes(t) && !(t === "bash" && runtimeTools.includes("enhance_job")));
           if (missingReq.length > 0) {
@@ -416,6 +432,7 @@ export function createOmpRoleSessionRunner(
           activeHandle = {
             key: `${stepCtx.flowId}::${nodeKeyId}`, flowId: stepCtx.flowId, nodeId: nodeKeyId, roleId: stepCtx.role.id, cwd: stepCtx.cwd,
             session: childSession, modelLabel, modelMeta: extractModelMeta(model), visionCapable: bindings.visionCapable, turnRef, disposed: false,
+            readOnlyBashSandbox: inheritance.readOnlyBashSandbox, allowReadTranscript, registeredToolNames: runtimeTools ?? [...sessionToolNames],
           };
           recordWarmConditioningBaseline(activeHandle, stepCtx);
         }

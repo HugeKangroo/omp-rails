@@ -169,6 +169,9 @@ describe("Phase 45 — Post-GPT Audit Hardening (Warm Usage Delta, Scoped Lease 
       expect(cancelRes.status).toBe("running");
       expect(cancelRes.reason).toContain("actively running in another OMP window");
 
+      // Release Window A's read-only lease before testing live-PID TTL takeover (single-project mutex enforces 1 active Flow at a time).
+      writerStore.releaseProjectFlowLease("flw_ro_winA");
+
       // Now expire the primary active_flow lease while PID is STILL alive and trigger takeover
       const m2 = writerStore.upsertMandate({ goal: "Main flow hung", flowId: "flw_hung_live" });
       writerStore.saveFlowCheckpoint({

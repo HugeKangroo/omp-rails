@@ -55,8 +55,10 @@ export function canRoleDelegateTo(
   if (!targetRole) return { allowed: false, reason: "Unknown delegation target role." };
   if (isInternalRole(targetRole)) return { allowed: false, reason: `Role "${targetRole.id}" is an internal monitor and cannot be delegated to.` };
   if (canRoleDispatch(targetRole)) return { allowed: false, reason: `Coordinator role "${targetRole.id}" cannot be a subagent delegation target.` };
-  if (fromRole && fromRole.id === targetRole.id) {
-    const canFork = Boolean(opts?.allowSameRoleFork && fromRole.id !== "vision" && !canRoleDispatch(fromRole));
+  const fromBaseId = fromRole?.id.split("__", 1)[0];
+  const targetBaseId = targetRole.id.split("__", 1)[0];
+  if (fromRole && fromBaseId === targetBaseId) {
+    const canFork = Boolean(opts?.allowSameRoleFork && fromBaseId !== "vision" && !canRoleDispatch(fromRole));
     if (!canFork) return { allowed: false, reason: `Role "${fromRole.id}" cannot delegate to itself.` };
   }
   if (fromRole && isRoleReadOnly(fromRole) && !canRoleDispatch(fromRole) && !isRoleReadOnly(targetRole)) {

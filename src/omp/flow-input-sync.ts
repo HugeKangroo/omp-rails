@@ -23,9 +23,20 @@ const PAUSE_INTENT_RE = /^(?:先(?:停一下|暂停|别往下(?:跑|做|生成|�
 const CANCEL_INTENT_RE = /^(?:(?:算了[，,\s]*)?(?:取消|彻底停掉|终止)(?:这个|当前)?(?:任务|流程|吧)?|不要(?:做了|继续了|再跑了)|cancel(?:\s+(?:this|the)\s+(?:flow|task))?|abort(?:\s+(?:this|the)\s+(?:flow|task))?)[？?。!！\s]*$/i;
 
 const READONLY_SLASH_CMD_RE = /^\/(?:flow(?:\s+(?:status|hub|room|monitor|(?:trail|diff)(?:\s+\S+)?|(?:logs|transcript)(?:\s+\S+){0,2}))?|coord\s+(?:status|btw(?:\s+[\s\S]*)?|skill(?:\s+list)?)|role(?:\s+(?:list|studio|show(?:\s+\S*)?))?|hub|jobs|todo|btw(?:\s+[\s\S]*)?|skills|help|status)\s*$/i;
+const LOCAL_HOST_CMD_RE = new RegExp(
+  "^(?:!|\\/(?:flow|coord|role|pause|hub|jobs|todo|btw|skills|help|status|model|models|thinking|compact|clear|new|reset|resume|"
+  + "session|sessions|tree|branch|fork|switch|settings|config|theme|hotkeys|keybindings|login|logout|auth|plugin|plugins|mcp|lsp|"
+  + "memory|export|share|copy|reload|quit|exit|cost|usage|stats|context|doctor|permissions|trust|debug|version|about)(?:\\s|$))",
+  "i",
+);
 
 export function isReadOnlySlashCommand(rawText: string): boolean {
   return READONLY_SLASH_CMD_RE.test(rawText.trim());
+}
+
+export function isLocalHostCommand(rawText: string): boolean {
+  const clean = rawText.trim();
+  return READONLY_SLASH_CMD_RE.test(clean) || LOCAL_HOST_CMD_RE.test(clean);
 }
 
 export function classifyBusyUserInput(rawText: string): PendingInputClassification {
@@ -78,7 +89,7 @@ interface OpenPendingInput {
   flowId: string;
   inputId: string;
   text: string;
-  phase: "queued" | "starting" | "bound";
+  phase: "queued" | "starting" | "bound" | "clarifying";
 }
 
 export class FlowInputSyncCoordinator {
@@ -96,14 +107,35 @@ export class FlowInputSyncCoordinator {
   getNonHumanTurnOrigin(sessionId: string, ctx?: any) { return this.turns.origin(sessionId, ctx); }
 
   private bindInput(sessionId: string, text: string, phase: "starting" | "bound"): string | undefined {
-    const item = this.openInputsBySession.get(sessionId)?.find((p) => p.phase !== "bound" && p.text === text);
-    if (item) item.phase = phase;
-    return item?.inputId;
+    const queue = this.openInputsBySession.get(sessionId);
+    const first = queue?.find((p) => (p.phase === "queued" || p.phase === "starting") && p.text === text);
+    if (!first || !queue) return undefined;
+    for (const item of queue) {
+      if (item.inputId === first.inputId && (item.phase === "queued" || item.phase === "starting")) item.phase = phase;
+    }
+    return first.inputId;
   }
 
   getBoundInputId(sessionId: string): string | undefined {
     const id = this.turns.currentInputId(sessionId);
-    return this.openInputsBySession.get(sessionId)?.find((p) => p.inputId === id && p.phase !== "queued")?.inputId;
+    return this.openInputsBySession.get(sessionId)?.find((p) => p.inputId === id && (p.phase === "starting" || p.phase === "bound"))?.inputId;
+  }
+
+  resolveClarifyingInputs(sessionId: string, flowId: string, classification: PendingInputClassification): number {
+    const queue = this.openInputsBySession.get(sessionId);
+    if (!queue?.length) return 0;
+    let resolved = 0;
+    const kept: OpenPendingInput[] = [];
+    for (const item of queue) {
+      if (item.phase === "clarifying" && item.flowId === flowId && !item.ws.store.isClosed()) {
+        if (item.ws.store.resolvePendingFlowInput(flowId, { inputId: item.inputId, sessionId, classification })) resolved += 1;
+        continue;
+      }
+      kept.push(item);
+    }
+    if (kept.length) this.openInputsBySession.set(sessionId, kept);
+    else this.openInputsBySession.delete(sessionId);
+    return resolved;
   }
 
   markForegroundTurnStart(sessionId: string, opts: { event?: any; ctx?: any; userTurnKey?: string | null }): void {
@@ -151,7 +183,7 @@ export class FlowInputSyncCoordinator {
     resolveWorkspaces: (ctx: any) => { originWs: ManagedWorkspace; allWorkspaces: ManagedWorkspace[] },
   ): void {
     const incoming = extractIncomingHostInput(event);
-    if (!incoming || isReadOnlySlashCommand(incoming.text)) return;
+    if (!incoming || isLocalHostCommand(incoming.text)) return;
     const { originWs, allWorkspaces } = resolveWorkspaces(ctx);
     const sid = originWs.getSessionId(ctx);
     this.lastInputBySession.set(sid, incoming);
@@ -256,7 +288,7 @@ export class FlowInputSyncCoordinator {
     // OMP may consume several queued user messages in one agent run. Associate each
     // bound input with its own answer, never a later answer following an empty attempt.
     const answers = new Map<string, typeof inspected>();
-    const bound = queue.filter((p) => p.phase !== "queued").reverse();
+    const bound = queue.filter((p) => p.phase === "starting" || p.phase === "bound").reverse();
     const collectAnswers = (messages: any[], fromEvent: boolean) => {
       const unmatched = [...bound];
       let end = messages.length;
@@ -278,51 +310,50 @@ export class FlowInputSyncCoordinator {
     // need their own branch evidence, even if the final reply was visible.
     if (!delta.some((m) => m.role === "user") && currentId) answers.set(currentId, inspected);
     if (answers.size < bound.length) collectAnswers(hostMessages(ctx?.sessionManager?.getBranch?.()), false);
-    // The database owns unresolved holds. Once an attempt ends, a later unrelated
-    // foreground answer must not acknowledge a failed attempt.
-    const queued = queue.filter((p) => p.phase === "queued");
-    if (queued.length) this.openInputsBySession.set(sessionId, queued);
-    else this.openInputsBySession.delete(sessionId);
+    const turnCleanAnswer = origin === "human" && inspected.hasVisibleText && !inspected.failedOrAborted && !inspected.truncatedLength && !inspected.unfulfilledAction && !inspected.asksClarification;
+    const retained: OpenPendingInput[] = queue.filter((p) => p.phase === "queued");
     for (const item of queue) {
       if (item.phase === "queued" || item.ws.store.isClosed()) continue;
-      const answer = answers.get(item.inputId);
       const { ws, flowId, inputId } = item;
+      const isClarifying = item.phase === "clarifying";
+      const answer = isClarifying ? undefined : answers.get(inputId);
       try {
         const pending = ws.store.listOpenPendingFlowInputs(flowId).find((p) => p.inputId === inputId && p.sessionId === sessionId);
         if (!pending) continue;
-        const canAnswer = origin === "human" && answer?.hasVisibleText
-          && !answer.failedOrAborted && !answer.truncatedLength && !answer.hasFlowMutation
-          && !answer.unfulfilledAction && !answer.asksClarification;
-        if (origin === "human" && answer?.asksClarification && pending.classification === "pending") {
+        if (!isClarifying && origin === "human" && answer?.asksClarification && pending.classification === "pending") {
+          item.phase = "clarifying"; retained.push(item);
           recordDiagnostic("input:clarification_hold", `Flow ${flowId} kept pending input ${inputId} open while awaiting user clarification.`, { cwd: ws.cwd });
           continue;
         }
-        if (!canAnswer || !ws.store.resolvePendingFlowInput(flowId, { inputId, sessionId, classification: "query" })) {
-          const action = pending.classification === "pause" || pending.classification === "cancel"
-            ? `尚未确认 ${pending.classification} 已执行` : "未收到可确认的答复或执行结果";
-          const prefix = answer?.stoppedWithoutTools ? "本轮未执行工具调用。" : "";
-          const message = `${prefix}Flow ${flowId} 的插话仍待处理（${action}）。已保留交付，需继续处理或重试。`;
+        const canResolve = isClarifying
+          ? (turnCleanAnswer && !inspected.hasFlowMutation)
+          : (origin === "human" && Boolean(answer?.hasVisibleText) && !answer?.failedOrAborted
+            && !answer?.truncatedLength && !answer?.hasFlowMutation && !answer?.unfulfilledAction && !answer?.asksClarification);
+        if (!canResolve || !ws.store.resolvePendingFlowInput(flowId, { inputId, sessionId, classification: "query" })) {
+          if (isClarifying) { retained.push(item); continue; }
+          const action = pending.classification === "pause" || pending.classification === "cancel" ? `尚未确认 ${pending.classification} 已执行` : "未收到可确认的答复或执行结果";
+          const message = `${answer?.stoppedWithoutTools ? "本轮未执行工具调用。" : ""}Flow ${flowId} 的插话仍待处理（${action}）。已保留交付，需继续处理或重试。`;
           recordDiagnostic("input:held", message, { cwd: ws.cwd });
           item.originWs.emitMessage(ctx, message);
-          // This answer already has a more specific, durable notice.
           if (answer === inspected && answer.unfulfilledAction) inspected.notice = undefined;
           continue;
         }
         if (ws.store.listOpenPendingFlowInputs(flowId).length) continue;
         const cp = ws.store.getFlowCheckpoint(flowId);
         if (cp?.status === "interrupted" && snapshotFromCheckpoint(cp, ws.cwd).reason?.startsWith(PENDING_INPUT_HOLD_PREFIX)) {
-          void ws.resumeManagedFlow(ctx ?? { cwd: ws.cwd, hasUI: false }, Boolean(ctx?.hasUI), undefined, item.originWs, flowId)
-            .catch((error) => {
-              const message = `待判输入已处理，恢复交付失败。请稍后继续。
-${String(error)}`;
-              recordDiagnostic("input:resume", message, { cwd: ws.cwd, error });
-              item.originWs.emitMessage(ctx, message);
-            });
+          void ws.resumeManagedFlow(ctx ?? { cwd: ws.cwd, hasUI: false }, Boolean(ctx?.hasUI), undefined, item.originWs, flowId).catch((error) => {
+            const message = `待判输入已处理，恢复交付失败。请稍后继续。\n${String(error)}`;
+            recordDiagnostic("input:resume", message, { cwd: ws.cwd, error });
+            item.originWs.emitMessage(ctx, message);
+          });
         }
       } catch (error) {
+        if (isClarifying) retained.push(item);
         recordDiagnostic("input:settle", "未能确认待判输入处理结果。", { cwd: ws.cwd, error });
       }
     }
+    if (retained.length) this.openInputsBySession.set(sessionId, retained);
+    else this.openInputsBySession.delete(sessionId);
     return inspected;
   }
 

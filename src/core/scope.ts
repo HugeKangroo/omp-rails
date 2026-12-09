@@ -87,6 +87,19 @@ export function mergeExitContracts(...parts: ExitContracts[]): ExitContracts {
   };
 }
 
+function checkWritableAgainstLocks(writable: readonly string[] | undefined, locks: readonly string[], roleId: string): string | null {
+  if (!writable?.length || !locks.length) return null;
+  for (const w of writable) {
+    const norm = normalizeScopeGlob(w);
+    for (const lock of locks) {
+      if (isGlobContainedIn(norm, [lock])) {
+        return `Writable scope "${norm}" overlaps protected path "${lock}" on role "${roleId}".`;
+      }
+    }
+  }
+  return null;
+}
+
 export function applyPhasePermissions(
   baseRole: RoleSpec, phase: RoleWorkflowPhaseSpec, cumulativeProtected: readonly string[] = [], isFinalPhase = false,
 ): { ok: true; role: RoleSpec; nextCumulativeProtected: string[] } | { ok: false; reason: string } {
@@ -112,6 +125,8 @@ export function applyPhasePermissions(
     else {
       const narrowed = narrowRolePermissions(baseRole, phase.writable);
       if (!narrowed.ok) return { ok: false, reason: `Phase "${phase.id}": ${narrowed.reason}` };
+      const lockErr = checkWritableAgainstLocks(narrowed.role.permissions.writable, nextLocks, baseRole.id);
+      if (lockErr) return { ok: false, reason: `Phase "${phase.id}": ${lockErr}` };
       nextWritable = [...(narrowed.role.permissions.writable ?? [])];
     }
   }
@@ -172,6 +187,8 @@ function resolveOwnRole(baseRole: RoleSpec, nodeSpec: FlowNodeSpec): { ok: true;
   if (!nodeSpec.isWorkflowPhase) {
     const narrowed = narrowRolePermissions(tooled.role, nodeSpec.writableScope);
     if (!narrowed.ok) return narrowed;
+    const lockErr = checkWritableAgainstLocks(narrowed.role.permissions.writable, nodeSpec.lockedProtected ?? [], tooled.role.id);
+    if (lockErr) return { ok: false, reason: lockErr };
     const role = attachNodeChecks(narrowed.role);
     if (!nodeSpec.lockedProtected?.length) return { ok: true, role };
     const denied = [...new Set([...(role.permissions.protected ?? []), ...nodeSpec.lockedProtected])];

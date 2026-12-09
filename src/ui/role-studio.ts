@@ -12,7 +12,7 @@ import {
 } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, listHostModels, resolveDefaultRoleId } from "../core/settings.ts";
 import { hasBuiltinRole, listUserVisibleRoles, ROLE_THINKING_LEVELS } from "../roles/loader.ts";
-import { computeScrollWindow, padLeftCell as padCell, parseOverlayKey } from "./kit.ts";
+import { computeScrollWindow, padLeftCell as padCell, parseOverlayKey, withEnhanceOverlayScope } from "./kit.ts";
 
 export { parseOverlayKey };
 export { stripRoleDraft } from "./role-draft.ts";
@@ -321,7 +321,7 @@ export async function openRoleStudioHome(deps: RoleStudioDeps): Promise<void> {
       if (cursor < 0) cursor = Math.max(0, roles.findIndex((r) => r.id === activeId));
       cursor = Math.min(cursor, roles.length - 1);
 
-      const action = await ui.custom((tui: any, theme: any, kb: any, done: (res: OverlayAction) => void) => {
+      const action = await withEnhanceOverlayScope<OverlayAction>(() => ui.custom((tui: any, theme: any, kb: any, done: (res: OverlayAction) => void) => {
         const fg = (c: string, s: string): string => (typeof theme?.fg === "function" ? theme.fg(c, s) : s);
         const bold = (s: string): string => (typeof theme?.bold === "function" ? theme.bold(s) : s);
         let focused = true;
@@ -377,7 +377,7 @@ export async function openRoleStudioHome(deps: RoleStudioDeps): Promise<void> {
             return out;
           },
         };
-      }, { overlay: true });
+      }, { overlay: true }));
 
       if (!action) return;
       if (action.act === "off") { await deps.activateRole(null); ui.notify?.("已退回标准原生 OMP", "info"); return; }

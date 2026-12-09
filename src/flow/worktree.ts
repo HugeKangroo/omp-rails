@@ -6,8 +6,9 @@ import {
   directRef, flowRefPrefix, pinPreview, previewBranches, readUndo, safeToken, sameUndo, type UndoPair,
 } from "./change-refs.ts";
 import { DEFAULT_SKIP_DIRS } from "../core/git-files.ts";
+import { snapshotSinglePathSync } from "../core/fs.ts";
 import type { ArtifactRecord, PersistedFlowCheckpoint } from "../core/types.ts";
-import { existsSync, mkdirSync, lstatSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, lstatSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { WorktreeManagerLike } from "./executor.ts";
 import { publishChanges } from "./publication.ts";
@@ -69,67 +70,63 @@ function stageAllExcludingEnhance(gitRoot: string, extraEnv?: Record<string, str
   return runGit(gitRoot, ["add", "-A", "--", ".", ":(exclude,glob)**/.omp-enhance/**"], extraEnv);
 }
 
+function listUntrackedScopePaths(gitRoot: string, relSubdir: string, filterSkipped: boolean): { ok: true; paths: string[] } | { ok: false; stderr: string } {
+  const scope = relSubdir || ".", skillsScope = relSubdir ? path.posix.join(relSubdir.replaceAll("\\", "/"), ".omp/skills") : ".omp/skills";
+  const others = runGit(gitRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--", scope]);
+  if (!others.ok) return { ok: false, stderr: others.stderr };
+  const skillsOthers = runGit(gitRoot, ["ls-files", "--others", "-z", "--", skillsScope]);
+  const out = new Set<string>();
+  for (const rawOutput of [others.raw, skillsOthers.ok ? skillsOthers.raw : ""]) {
+    for (const raw of rawOutput.split("\0")) {
+      if (!raw || isEnhanceInternalPath(raw)) continue;
+      const rel = relSubdir ? path.relative(relSubdir, raw).replaceAll("\\", "/") : raw;
+      if (!rel || rel === ".." || rel.startsWith("../") || (filterSkipped && isSkippedUntrackedPath(rel))) continue;
+      out.add(raw);
+    }
+  }
+  return { ok: true, paths: [...out] };
+}
+
 // Stage candidate changes strictly within relSubdir using the same untracked-dir ignore policy as snapshotWorkspace.
 function stageCandidateScope(gitRoot: string, relSubdir: string): { ok: boolean; stderr: string } {
-  const scope = relSubdir || ".";
-  const trackedList = runGit(gitRoot, ["ls-files", "-z", "--", scope]);
+  const trackedList = runGit(gitRoot, ["ls-files", "-z", "--", relSubdir || "."]);
   if (!trackedList.ok) return trackedList;
-  const trackedFiles = trackedList.stdout.split("\0").filter((raw) => raw && !isEnhanceInternalPath(raw));
+  const trackedFiles = trackedList.raw.split("\0").filter((raw) => raw && !isEnhanceInternalPath(raw));
   for (let i = 0; i < trackedFiles.length; i += 200) {
-    const updated = runGit(gitRoot, ["add", "-u", "--", ...trackedFiles.slice(i, i + 200)]);
+    const updated = runGit(gitRoot, ["--literal-pathspecs", "add", "-u", "--", ...trackedFiles.slice(i, i + 200)]);
     if (!updated.ok) return updated;
   }
-  const others = runGit(gitRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--", scope]);
-  if (!others.ok) return others;
-  const toAdd: string[] = [];
-  for (const raw of others.stdout.split("\0")) {
-    if (!raw || isEnhanceInternalPath(raw)) continue;
-    const rel = relSubdir ? path.relative(relSubdir, raw).replaceAll("\\", "/") : raw;
-    if (!rel || rel === ".." || rel.startsWith("../") || isSkippedUntrackedPath(rel)) continue;
-    toAdd.push(raw);
-  }
-  for (let i = 0; i < toAdd.length; i += 200) {
-    const added = runGit(gitRoot, ["add", "--", ...toAdd.slice(i, i + 200)]);
+  const untracked = listUntrackedScopePaths(gitRoot, relSubdir, true);
+  if (!untracked.ok) return untracked;
+  for (let i = 0; i < untracked.paths.length; i += 200) {
+    const added = runGit(gitRoot, ["--literal-pathspecs", "add", "-f", "--", ...untracked.paths.slice(i, i + 200)]);
     if (!added.ok) return added;
   }
   return { ok: true, stderr: "" };
 }
 
-function collectAutoMergedArtifacts(
-  mergeWt: string,
-  relSubdir: string,
-  baseRef: string,
-  sourceShas: readonly string[],
-): { mergedArtifacts: ArtifactRecord[]; mergedDeletedFiles: string[] } {
+function collectAutoMergedArtifacts(mergeWt: string, relSubdir: string, baseRef: string, sourceShas: readonly string[]): { mergedArtifacts: ArtifactRecord[]; mergedDeletedFiles: string[] } {
   if (sourceShas.length < 2) return { mergedArtifacts: [], mergedDeletedFiles: [] };
   const touchCounts = new Map<string, number>();
   for (const sha of sourceShas) {
     const res = runGit(mergeWt, ["diff", "--no-renames", "--name-only", "-z", baseRef, sha, "--", relSubdir || "."]);
     if (!res.ok) continue;
     const seen = new Set<string>();
-    for (const raw of res.stdout.split("\0")) {
+    for (const raw of res.raw.split("\0")) {
       if (!raw || isEnhanceInternalPath(raw) || seen.has(raw)) continue;
-      seen.add(raw);
-      touchCounts.set(raw, (touchCounts.get(raw) ?? 0) + 1);
+      seen.add(raw); touchCounts.set(raw, (touchCounts.get(raw) ?? 0) + 1);
     }
   }
-  const mergedArtifacts: ArtifactRecord[] = [];
-  const mergedDeletedFiles: string[] = [];
+  const mergedArtifacts: ArtifactRecord[] = [], mergedDeletedFiles: string[] = [];
   for (const [gitPath, count] of touchCounts) {
     if (count < 2) continue;
     const rel = (relSubdir ? path.relative(relSubdir, gitPath) : gitPath).replaceAll("\\", "/");
     if (!rel || rel.startsWith("../")) continue;
     const abs = path.join(mergeWt, gitPath);
-    if (existsSync(abs)) {
-      const st = statSync(abs);
-      if (st.isFile()) {
-        const buf = readFileSync(abs);
-        const sha256 = createHash("sha256").update(buf).digest("hex");
-        mergedArtifacts.push({ path: rel, sha256, byteSize: st.size, role: "changed" });
-      }
-    } else {
-      mergedDeletedFiles.push(rel);
-    }
+    if (lstatSync(abs, { throwIfNoEntry: false })) {
+      const snap = snapshotSinglePathSync(abs);
+      if (snap) mergedArtifacts.push({ path: rel, sha256: snap.sha256, byteSize: snap.byteSize, role: "changed", ...(snap.digestKind ? { digestKind: snap.digestKind } : {}) });
+    } else mergedDeletedFiles.push(rel);
   }
   return { mergedArtifacts, mergedDeletedFiles };
 }
@@ -216,9 +213,12 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       const addPath = (name: string) => {
         if (name && !isEnhanceInternalPath(name)) changed.add(path.relative(relSubdir || ".", name));
       };
-      const diff = git(gitRoot, ["diff", "--no-renames", "--name-status", "-z", ref, "--"]).split("\0");
+      const diffRes = runGit(gitRoot, ["diff", "--no-renames", "--name-status", "-z", ref, "--"]);
+      if (!diffRes.ok) throw new Error(diffRes.stderr || "git diff failed");
+      const diff = diffRes.raw.split("\0");
       for (let i = 1; i < diff.length; i += 2) addPath(diff[i]!);
-      for (const name of git(gitRoot, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0")) addPath(name);
+      const untracked = listUntrackedScopePaths(gitRoot, relSubdir, false);
+      if (untracked.ok) for (const name of untracked.paths) addPath(name);
       return [...changed].sort();
     },
     async prepareNodeWorktree({ cwd, flowId, nodeId, baseCommitSha, resumePath }) {

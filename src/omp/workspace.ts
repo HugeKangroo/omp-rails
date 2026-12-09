@@ -75,7 +75,7 @@ export { isHostSubagentSession };
 export const defaultRoleId = (roles: Map<string, RoleSpec>, settings: EnhanceSettings, ctx?: any, onWarning?: (w: string) => void): string | null =>
   isHostSubagentSession(ctx) ? null : resolveDefaultRoleId(roles, settings, onWarning);
 const roleOverrideSig = (role: RoleSpec | null, settings?: EnhanceSettings): string =>
-  role ? JSON.stringify([role.id, role.source, resolveEffectiveRoleModelSpec(role, settings) ?? null, role.thinking ?? null, role.permissions]) : "off";
+  role ? JSON.stringify([role.id, role.source, resolveEffectiveRoleModelSpec(role, settings) ?? null, role.thinking ?? null, role.permissions, role.workflow?.phases.map((p) => p.id) ?? null]) : "off";
 
 export function readSessionRoleOverride(ctx: any, roles: ReadonlyMap<string, RoleSpec>): { found: boolean; roleId: string | null } {
   const entries: any[] = ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? [];
@@ -103,13 +103,6 @@ export function branchOverrideSignature(ctx: any): string {
   return "none";
 }
 
-function sameModel(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
-  const ma = a as { provider?: unknown; id?: unknown }, mb = b as { provider?: unknown; id?: unknown };
-  return Boolean(ma.id && ma.provider === mb.provider && ma.id === mb.id);
-}
-
 const bindCtxToCwd = (ctx: any, cwd: string): any =>
   ctx && typeof ctx === "object" && ctx.cwd !== cwd ? Object.create(ctx, { cwd: { value: cwd, enumerable: true } }) : (ctx ?? { cwd });
 
@@ -127,8 +120,6 @@ export interface ManagedWorkspace extends WorkspaceRuntime {
   disposeFlowSessions(flowId?: string): Promise<void>;
   shutdown(): Promise<void>;
 }
-
-export type WorkspaceState = ManagedWorkspace;
 
 export function createManagedWorkspace(
   pi: any, cwd: string, initialTrust: boolean | TrustEvaluation,
@@ -339,6 +330,17 @@ export function createManagedWorkspace(
       const sid = sessionKey(c), validRole = roleId ? ws.roles.get(roleId) ?? null : null;
       const effectiveId = validRole && !isInternalRole(validRole) ? validRole.id : null;
       const role = effectiveId ? validRole : null;
+      baselines.setActiveSession(sid);
+      try {
+        await baselines.applyToolOverrides(role, pi, sid);
+        await baselines.applyRoleOverrides(sid, role, pi, c, ws.settings);
+        ws.lastAppliedRoleSig = roleOverrideSig(role, ws.settings);
+      } catch (err) {
+        ws.lastAppliedRoleSig = undefined;
+        recordDiagnostic("workspace:apply_role", `Failed to apply tool/model overrides for role "${effectiveId ?? "off"}"`, { cwd, error: err });
+        throw err;
+      }
+      ws.lastSessionId = sid; ws.lastBranchOverrideSig = branchOverrideSignature(c);
       if (persist) {
         rolesBySession.set(sid, effectiveId);
         ws.trackers.reset(sid, ws.cwd);
@@ -355,20 +357,11 @@ export function createManagedWorkspace(
         }
         try { pi.appendEntry?.("omp-enhance-role", { roleId: effectiveId }); } catch {}
       }
-      ws.lastSessionId = sid; ws.lastBranchOverrideSig = branchOverrideSignature(c);
-      try {
-        await baselines.applyToolOverrides(role, pi);
-        await baselines.applyRoleOverrides(sid, role, pi, c, ws.settings);
-        ws.lastAppliedRoleSig = roleOverrideSig(role, ws.settings);
-      } catch (err) {
-        ws.lastAppliedRoleSig = undefined;
-        recordDiagnostic("workspace:apply_role", `Failed to apply tool/model overrides for role "${effectiveId ?? "off"}"`, { cwd, error: err });
-        throw err;
-      }
       ws.syncStatusBar(c);
     },
     syncActiveRole: async (c) => {
       const sid = sessionKey(c), curBranchSig = branchOverrideSignature(c);
+      baselines.setActiveSession(sid);
       const sessionChanged = ws.lastSessionId !== undefined && sid !== ws.lastSessionId;
       const branchChanged = ws.lastSessionId !== undefined && curBranchSig !== ws.lastBranchOverrideSig;
       if (sessionChanged || branchChanged) ws.trackers.reset(sid, ws.cwd);
@@ -376,11 +369,12 @@ export function createManagedWorkspace(
       const desiredId = ws.getSessionRoleId(c), desiredSig = roleOverrideSig(desiredId ? ws.roles.get(desiredId) ?? null : null, ws.settings);
       if (ws.lastSessionId === undefined || sessionChanged || branchChanged || desiredSig !== ws.lastAppliedRoleSig) {
         await ws.applyActiveRole(desiredId, c, false);
-      } else { ws.baselines.reconcileManualChanges(pi, c); }
+      } else { ws.baselines.reconcileManualChanges(pi, c, sid); }
     },
     syncSessionLifecycle: async (c) => {
       ws.refresh(c);
       const sid = sessionKey(c);
+      baselines.setActiveSession(sid);
       ws.trackers.reset(sid, ws.cwd);
       const ov = readSessionRoleOverride(c, ws.roles);
       if (!ov.found) rolesBySession.delete(sid);
@@ -388,6 +382,7 @@ export function createManagedWorkspace(
     },
     runnerFor: (c) => {
       const scopedCtx = bindCtxToCwd(c, cwd);
+      sessionPool.setHostCtx(scopedCtx);
       return options.runnerFactory?.(pi, scopedCtx) ?? createOmpRoleSessionRunner(pi, scopedCtx, ws.settings, ws.roles, 0, ws.isTrusted);
     },
     supervisorFor: (c) => {
@@ -432,10 +427,10 @@ export function createManagedWorkspace(
         throw new Error(cp ? `Flow "${cp.flowId}" 当前状态为 ${cp.status}，无法断点续跑。` : "当前没有可断点续跑的中断/失败 Flow。");
       }
       let persistedSpec: FlowGraphSpec | undefined;
-      if (cp?.graphSpecJson) { try { persistedSpec = JSON.parse(cp.graphSpecJson) as FlowGraphSpec; } catch {} }
+      if (cp?.graphSpecJson) { try { persistedSpec = JSON.parse(cp.graphSpecJson) as FlowGraphSpec; } catch (error) { recordDiagnostic("workspace:resume", "Corrupt graphSpecJson on resume", { cwd, error }); } }
       const snapRoles = cp ? snapshotFromCheckpoint(cp, cwd).roleSnapshots : room.getSnapshot().roleSnapshots;
       let machineRoleSnaps: Record<string, RoleSpec> | undefined;
-      if (cp?.machineStateJson) { try { machineRoleSnaps = (JSON.parse(cp.machineStateJson) as { roleSnapshots?: Record<string, RoleSpec> }).roleSnapshots; } catch {} }
+      if (cp?.machineStateJson) { try { machineRoleSnaps = (JSON.parse(cp.machineStateJson) as { roleSnapshots?: Record<string, RoleSpec> }).roleSnapshots; } catch (error) { recordDiagnostic("workspace:resume", "Corrupt machineStateJson on resume", { cwd, error }); } }
       const frozenRoles: Record<string, RoleSpec> = { ...(snapRoles ?? {}), ...(machineRoleSnaps ?? {}) };
       const chainToValidate = persistedSpec ? persistedSpec.nodes.filter((n) => n.kind === "role" && n.role).map((n) => n.role!) : (cp ? cp.roleChain : room.getSnapshot().roleChain);
       const rList = chainToValidate.map((id) => {
@@ -480,17 +475,15 @@ export function createManagedWorkspace(
       return receipt;
     },
     disposeFlowSessions: async (flowId?: string) => {
-      try { if (flowId) await sessionPool.disposeFlow(flowId); else await sessionPool.disposeAll(); } catch {}
+      try { if (flowId) await sessionPool.disposeFlow(flowId); else await sessionPool.disposeAll(); }
+      catch (error) { recordDiagnostic("workspace:dispose_sessions", "Failed to dispose Flow sessions", { cwd, error }); }
     },
     shutdown: async () => {
-      try { room.dispose(); } catch {}
-      if (inFlightTasks.size > 0) {
-        await Promise.race([Promise.allSettled([...inFlightTasks]), Bun.sleep(2_000)]);
-      }
-      try { await sessionPool.disposeAll(); } catch {}
-      try { store.close(); } catch {}
-      ws.trackers.clear();
-      ws.baselines.clear();
+      try { room.dispose(); } catch (error) { recordDiagnostic("workspace:shutdown", "Room dispose failed", { cwd, error }); }
+      if (inFlightTasks.size > 0) await Promise.race([Promise.allSettled([...inFlightTasks]), Bun.sleep(2_000)]);
+      try { await sessionPool.disposeAll(); } catch (error) { recordDiagnostic("workspace:shutdown", "SessionPool dispose failed", { cwd, error }); }
+      try { store.close(); } catch (error) { recordDiagnostic("workspace:shutdown", "Store close failed", { cwd, error }); }
+      ws.trackers.clear(); ws.baselines.clear();
     },
   };
   return ws;

@@ -20,6 +20,7 @@ function stopReceipt(hub: WorkspaceHub, ws: ManagedWorkspace, flowId: string, se
     const status = ws.store.getFlowCheckpoint(flowId)?.status;
     if (status !== (action === "cancel" ? "cancelled" : "interrupted")) return false;
     for (const { inputId } of targets) ws.store.resolvePendingFlowInput(flowId, { sessionId, inputId, classification: action });
+    hub.inputSync.resolveClarifyingInputs(sessionId, flowId, action);
     return true;
   };
 }

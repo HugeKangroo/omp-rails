@@ -9,7 +9,6 @@ import type { ManagedWorkspace } from "./workspace.ts";
 
 const EPISTEMIC_KINDS: readonly EpistemicKind[] = ["fact", "hypothesis", "inquiry", "decision"];
 const EPISTEMIC_STATUSES: readonly EpistemicStatus[] = ["open", "verified", "falsified", "deferred"];
-const MANDATE_STATUSES: readonly MandateStatus[] = ["active", "completed", "archived"];
 const asString = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 
 export const parsePatchStringArray = (v: unknown): string[] | undefined =>
@@ -42,23 +41,6 @@ export function parsePatchEvidenceContracts(raw: unknown): EvidenceContractSpec[
     if (Object.keys(c).length > 0) out.push(c);
   }
   return out;
-}
-
-export function syncMandateScopeToWorkspaceFlow(ws: ManagedWorkspace, mandate: Mandate, opts?: { flowId?: string }): { syncedFlowId?: string } {
-  const roomSnap = ws.room.getSnapshot();
-  if (opts?.flowId) {
-    const existsInRoom = roomSnap.flowId === opts.flowId, cp = !ws.store.isClosed() ? ws.store.getFlowCheckpoint(opts.flowId) : null;
-    if ((!existsInRoom && !cp) || (cp && cp.mandateId !== mandate.id)) return {};
-    if (existsInRoom) ws.room.syncGoal(mandate.goal);
-    if (cp && !ws.store.isClosed()) ws.store.updateFlowRunGoal(opts.flowId, mandate.goal);
-    return { syncedFlowId: opts.flowId };
-  }
-  const byMandate = !ws.store.isClosed() ? ws.store.findFlowCheckpointByMandate(mandate.id) : null;
-  const targetFlowId = (mandate.flowId && !ws.store.isClosed() && ws.store.getFlowCheckpoint(mandate.flowId)?.mandateId === mandate.id ? mandate.flowId : undefined) ?? byMandate?.flowId ?? (roomSnap.mandateId === mandate.id ? roomSnap.flowId ?? undefined : undefined);
-  if (!targetFlowId) return {};
-  if (roomSnap.flowId === targetFlowId) ws.room.syncGoal(mandate.goal);
-  if (!ws.store.isClosed()) ws.store.updateFlowRunGoal(targetFlowId, mandate.goal);
-  return { syncedFlowId: targetFlowId };
 }
 
 interface RevisionDenial { blockedByAuthorityGuard: true; error: string; turnOrigin?: string; held?: boolean }

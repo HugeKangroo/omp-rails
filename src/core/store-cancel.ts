@@ -41,6 +41,7 @@ export function mutateMachineStateForCancel(machineStateJson: string | null | un
   };
   delete next.pendingBudgetPause;
   delete next.pendingAuthorization;
+  delete next.temporaryGrants;
   delete next.preparingWorktreeGroups;
   return JSON.stringify(next);
 }
@@ -78,8 +79,24 @@ export function runCancelCheckpointTx(
   }
   db.query("DELETE FROM project_leases WHERE flow_id = ?").run(flowId);
   const nextVer = Number(row.state_version ?? 0) + 1;
-  const nextSnap = mutateSnapshotForCancel(cp.snapshotJson, ts);
-  const nextMachine = mutateMachineStateForCancel(cp.machineStateJson, ts);
+  let nextSnap: string;
+  try {
+    nextSnap = mutateSnapshotForCancel(cp.snapshotJson, ts);
+  } catch (err) {
+    recordDiagnostic("store:corrupt_cancel", `Replaced corrupt snapshot_json while cancelling Flow "${flowId}"`, { cwd: cp.cwd, error: err });
+    nextSnap = JSON.stringify({
+      flowId: cp.flowId, mandateId: cp.mandateId, goal: cp.goal, status: "cancelled",
+      roleChain: cp.roleChain, currentIndex: cp.currentIndex, activeStageId: null, stages: [], entries: [],
+      startedAt: ts, endedAt: ts, reason: "已由用户取消（原检查点快照已损坏）",
+    });
+  }
+  let nextMachine: string | null;
+  try {
+    nextMachine = mutateMachineStateForCancel(cp.machineStateJson, ts);
+  } catch (err) {
+    recordDiagnostic("store:corrupt_cancel", `Cleared corrupt machine_state_json while cancelling Flow "${flowId}"`, { cwd: cp.cwd, error: err });
+    nextMachine = null;
+  }
   db.query(
     "UPDATE flow_runs SET status = 'cancelled', cancelled_from_status = ?, owner_pid = NULL, owner_start_token = NULL, lease_token = NULL, state_version = ?, snapshot_json = ?, machine_state_json = ?, updated_at = ? WHERE flow_id = ?",
   ).run(cp.status, nextVer, nextSnap, nextMachine, ts, flowId);

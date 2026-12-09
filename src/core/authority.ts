@@ -42,10 +42,6 @@ export function getRoleWritableGlobs(role: RoleSpec | null | undefined): readonl
   return role?.permissions.writable;
 }
 
-export function getRoleTranscriptScope(role: RoleSpec | null | undefined): RolePermissions["transcriptScope"] {
-  return role?.permissions.transcriptScope;
-}
-
 export function isRoleDeniedTool(role: RoleSpec | null | undefined, toolName: string): boolean {
   return Boolean(role?.permissions.denyTools?.includes(toolName));
 }

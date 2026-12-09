@@ -77,8 +77,15 @@ export function deliveryEvidence(state: FlowMachineState) {
   return createHash("sha256").update(JSON.stringify(receipts)).digest("hex");
 }
 
-export function collectDeliveryExpectations(state: FlowMachineState): Expectations {
-  return collectEnvelopeExpectations(successfulReceipts(state));
+export function collectDeliveryExpectations(state: FlowMachineState, extra?: { artifacts?: readonly ArtifactRecord[]; deletedFiles?: readonly string[] }): Expectations {
+  const receipts = successfulReceipts(state);
+  if (!extra?.artifacts?.length && !extra?.deletedFiles?.length) return collectEnvelopeExpectations(receipts);
+  return collectEnvelopeExpectations([...receipts, {
+    id: "ho-combined-merge", mandateId: state.mandateId, mandateRev: state.reconciledMandateRev ?? 1, parentHandoffId: null,
+    fromRole: "_delivery", toTarget: "user", verdict: "ready", summary: "Combined independent merge tips",
+    artifacts: [...(extra.artifacts ?? [])], ...(extra.deletedFiles?.length ? { deletedFiles: [...extra.deletedFiles] } : {}),
+    verifiedFacts: [], openRisks: [], feedbackForUpstream: null, observedUsage: null, createdAt: "",
+  }]);
 }
 
 // Earlier drafts and superseded attempts stay in history. Project the same

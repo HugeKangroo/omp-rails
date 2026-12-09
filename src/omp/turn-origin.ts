@@ -49,35 +49,29 @@ export function visibleText(m: any): string {
 export const isToolBlock = (p: any) => p?.type === "toolCall" || p?.type === "toolUse" || p?.type === "tool_use";
 
 function readTurnEvidence(event: any, ctx: any) {
-  // Take each source once. getBranch() may advance between host events.
   const branch = ctx?.sessionManager?.getBranch?.() ?? [];
-  const tails = [sliceMessagesAfterLastUser(event?.messages ?? []), sliceMessagesAfterLastUser(branch)];
+  const evTail = sliceMessagesAfterLastUser(event?.messages ?? []), brTail = sliceMessagesAfterLastUser(branch);
   const triggers = [event?.triggerReason, ctx?.turnOrigin].map((v) => String(v ?? "").toLowerCase());
-  let origin: NonHumanTurnOrigin | null = null;
-  if (isAdvisorAgentCtx(ctx) || triggers.includes("advisor") || triggers.includes("watchdog") || tails.some((t) => t.some(isAdvisorMessage))) origin = "advisor";
-  else if (triggers.includes("btw") || tails.some(t => t.some(isBtwMessage))) origin = "btw";
-  else if (triggers.includes("unknown")) origin = "unknown";
-  else if (triggers.includes("extension") || tails.some(t => t.some(isExtensionWakeupMessage))) origin = "extension";
-  const developerTail = tails.some((tail) => tail.at(-1)?.role === "developer" && tail.at(-2)?.role === "assistant");
-  return { origin, developerTail, branch };
+  const classify = (slice: readonly any[], checkCtx: boolean): NonHumanTurnOrigin | null => {
+    if ((checkCtx && (isAdvisorAgentCtx(ctx) || triggers.includes("advisor") || triggers.includes("watchdog"))) || slice.some(isAdvisorMessage)) return "advisor";
+    if ((checkCtx && triggers.includes("btw")) || slice.some(isBtwMessage)) return "btw";
+    if (checkCtx && triggers.includes("unknown")) return "unknown";
+    if ((checkCtx && triggers.includes("extension")) || slice.some(isExtensionWakeupMessage)) return "extension";
+    return null;
+  };
+  const directOrigin = classify(evTail, true), branchOrigin = classify(brTail, false);
+  const origin: NonHumanTurnOrigin | null =
+    directOrigin === "advisor" || branchOrigin === "advisor" ? "advisor"
+      : directOrigin === "btw" || branchOrigin === "btw" ? "btw"
+        : directOrigin === "unknown" ? "unknown" : directOrigin ?? branchOrigin;
+  const developerTail = [evTail, brTail].some((t) => t.at(-1)?.role === "developer" && t.at(-2)?.role === "assistant");
+  return { origin, directOrigin, branchOrigin, developerTail, branch };
 }
 
-export function detectNonHumanTurnOrigin(event: any, ctx: any) {
-  return readTurnEvidence(event, ctx).origin;
-}
-
-export function isHostAutoRetryTail(event: any, ctx: any): boolean {
-  const evidence = readTurnEvidence(event, ctx);
-  return !evidence.origin && evidence.developerTail;
-}
-
-function continues(event: any, evidence: ReturnType<typeof readTurnEvidence>): boolean {
-  return !evidence.origin && (event?.willContinue === true || evidence.developerTail);
-}
-
-export function isHostAutoRetryAgentEnd(event: any, ctx: any): boolean {
-  return continues(event, readTurnEvidence(event, ctx));
-}
+export const detectNonHumanTurnOrigin = (event: any, ctx: any) => readTurnEvidence(event, ctx).origin;
+export const isHostAutoRetryTail = (event: any, ctx: any): boolean => { const e = readTurnEvidence(event, ctx); return !e.origin && e.developerTail; };
+const continues = (event: any, e: ReturnType<typeof readTurnEvidence>): boolean => !e.origin && (event?.willContinue === true || e.developerTail);
+export const isHostAutoRetryAgentEnd = (event: any, ctx: any): boolean => continues(event, readTurnEvidence(event, ctx));
 
 export interface HostUserReply { text: string; key: string; at?: number; }
 
@@ -90,6 +84,7 @@ interface ForegroundTurn {
   reply?: HostUserReply;
   kind: ForegroundTurnKind;
   phase: "active" | "idle";
+  explicitUnknown?: boolean;
   // Independent host identities for the committed user entry and the input hook.
   // OMP can emit before_agent_start before committing the new branch entry.
   branchKey?: string;
@@ -138,17 +133,20 @@ export class ForegroundTurns {
     if (previous?.phase === "active" && previous.kind === "btw" && !freshHumanBefore) kind = "btw";
     else if (previous?.phase === "active" && previous.kind === "unknown" && !before && explicit === "extension") kind = "unknown";
     else if (previous?.kind === "advisor" && explicit) kind = "advisor";
+    else if (evidence.directOrigin) kind = evidence.directOrigin;
+    else if (freshHumanBefore && previous?.phase !== "active") kind = "human";
     else if (explicit) kind = explicit;
     else if (freshHumanBefore) kind = "human";
     else if (previous?.phase === "active") kind = previous.kind;
     else if (previous?.kind === "human_retry") kind = "human_retry";
     else kind = "unknown";
+    const explicitUnknown = kind === "unknown" && (evidence.directOrigin === "unknown" || (previous?.phase === "active" && Boolean(previous.explicitUnknown)));
     // Some hosts expose only the initial before_agent_start prompt on a newly opened session.
     const initialPrompt = !previous && !hostMessages(evidence.branch).length && !hostMessages(event?.messages).length;
     const reply = before
       ? (before.prompt && kind === "human" && (before.inputId || initialPrompt) ? eventReply(before.prompt, before.inputId) : undefined)
       : previous?.reply;
-    this.turns.set(id, { phase: "active", kind, branchKey: branch.key, inputId: before?.inputId ?? previous?.inputId, reply });
+    this.turns.set(id, { phase: "active", kind, ...(explicitUnknown ? { explicitUnknown } : {}), branchKey: branch.key, inputId: before?.inputId ?? previous?.inputId, reply });
   }
 
   message(id: string, event: any, ctx?: any, inputId?: string): void {
@@ -157,11 +155,11 @@ export class ForegroundTurns {
     let kind: ForegroundTurnKind;
     if (isBtwMessage(m)) kind = "btw";
     else if (isUserMessage(m)) kind = "human";
+    else if (customType(m) === "omp-enhance-skill") kind = "human";
     else if (previous?.kind === "btw") return;
     else if (isAdvisorMessage(m)) kind = "advisor";
-    else if (previous?.kind === "advisor" || (previous?.phase === "active" && previous.kind === "unknown")) return;
+    else if (previous?.kind === "advisor" || (previous?.phase === "active" && previous.kind === "unknown" && (previous.explicitUnknown || !isExtensionWakeupMessage(m)))) return;
     else if (isExtensionWakeupMessage(m)) kind = "extension";
-    else if (customType(m) === "omp-enhance-skill") kind = "human";
     else return;
     const reply = kind === "human" && isUserMessage(m) ? eventReply(visibleText(m), inputId ?? event?.id ?? m.id, m.timestamp) : undefined;
     this.turns.set(id, { phase: "active", kind, branchKey: branchBoundary(ctx?.sessionManager?.getBranch?.()).key, inputId: isUserMessage(m) ? inputId : previous?.inputId, reply });
@@ -172,8 +170,12 @@ export class ForegroundTurns {
     const evidence = readTurnEvidence(event, ctx);
     const live = evidence.origin;
     if (current?.kind === "btw") return "btw";
-    if (live === "advisor" || (current?.phase === "active" && current.kind === "advisor")) return "advisor";
-    if (live === "btw" || live === "unknown") return live;
+    if (evidence.directOrigin === "advisor" || (current?.phase === "active" && current.kind === "advisor")) return "advisor";
+    if (evidence.directOrigin === "btw" || evidence.directOrigin === "unknown") return evidence.directOrigin;
+    // Before OMP commits the new user message to getBranch(), a freshly authenticated
+    // human turn must not be shadowed by a stale branch tail from the prior turn.
+    if (current?.phase === "active" && current.kind === "human" && !evidence.directOrigin) return null;
+    if (live === "advisor" || live === "btw" || live === "unknown") return live;
     if (current?.phase === "active" && current.kind === "unknown") return "unknown";
     if (live) return live;
     // Cold attachment has no previously authenticated turn. Only a current

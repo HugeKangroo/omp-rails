@@ -2,8 +2,11 @@ import { readUndo } from "./change-refs.ts";
 import { retainsRecoveryInputs } from "../core/flow-recovery.ts";
 import { randomUUID } from "node:crypto";
 import type { FlowCommand, FlowEvent, FlowMachineState, PendingLanding } from "../core/graph-types.ts";
-import type { HandoffEnvelope, Mandate } from "../core/types.ts";
-import { appendBoardEntrySafe, buildStaleMandateNodeEvent, completeDeliveredMandate, finalizeMandateOrBlockState } from "./board.ts";
+import type { ArtifactRecord, HandoffEnvelope, Mandate } from "../core/types.ts";
+import {
+  appendBoardEntrySafe, buildStaleMandateNodeEvent, collectStaleMandateRootNodeIds,
+  completeDeliveredMandate, finalizeMandateOrBlockState,
+} from "./board.ts";
 import { deliveryEvidence, collectDeliveryExpectations, netWorkspaceChanges, verifyCandidateCommitAgainstExpectations, verifyWorkspaceDelivery } from "./delivery-verify.ts";
 import type { ExecuteFlowGraphInput } from "./executor.ts";
 import type { PreparedMerge, WorktreeManagerLike } from "./executor-gate.ts";
@@ -43,41 +46,46 @@ export function mergeCompletion(
 // A late hold can outlive its mandate. Use normal revision reconciliation and
 // repair limits for either a single sandbox or a merged candidate.
 export function pendingLandingRevision(state: FlowMachineState, input: ExecuteFlowGraphInput) {
-  if (!state.pendingLanding || state.pendingBudgetPause || state.pendingAuthorization) return;
-  const nodeId = state.deliveryNodeId ?? resolveFlowDeliveryNodeId(state);
-  const env = nodeId ? state.nodes[nodeId]?.lastHandoff : undefined;
+  if (state.pendingAuthorization) {
+    const live = input.store.getMandate(input.mandate.id), reconciled = state.reconciledMandateRev ?? state.initialMandateRev ?? 1;
+    if (!live || live.rev <= reconciled) return;
+    const roots = collectStaleMandateRootNodeIds(state, live.rev, state.pendingAuthorization.nodeId);
+    return {
+      type: "MANDATE_REVISED" as const, mandateRev: live.rev, goal: live.goal,
+      targetNodeIds: roots.length > 0 ? roots : [state.pendingAuthorization.nodeId],
+      feedback: `Mandate revised to rev ${live.rev} while awaiting authorization; superseding obsolete authorization pause.`,
+    };
+  }
+  if (!state.pendingLanding || state.pendingBudgetPause) return;
+  const nodeId = state.deliveryNodeId ?? resolveFlowDeliveryNodeId(state), env = nodeId ? state.nodes[nodeId]?.lastHandoff : undefined;
   if (!nodeId || !env) return;
-  const event = buildStaleMandateNodeEvent({
-    state, nodeId, env, store: input.store, mandateId: input.mandate.id, readOnly: false,
-  });
+  const event = buildStaleMandateNodeEvent({ state, nodeId, env, store: input.store, mandateId: input.mandate.id, readOnly: false });
   return event?.type === "MANDATE_REVISED" ? event : undefined;
 }
 
 // Independent terminal merges used to apply separately, losing atomicity. Combine their
 // immutable tips once, then check the whole tree. A held combined SHA remains pinned on resume.
-async function combineIndependentTips(state: FlowMachineState, manager: WorktreeManagerLike): Promise<PendingLanding> {
+async function combineIndependentTips(state: FlowMachineState, manager: WorktreeManagerLike): Promise<{ pending: PendingLanding; mergedArtifacts?: ArtifactRecord[]; mergedDeletedFiles?: string[] }> {
   let pending = state.pendingLanding!;
-  const ancestors = computeAncestorMap(state.spec.nodes);
-  const excluded = excludedBatchNodes(state);
+  const ancestors = computeAncestorMap(state.spec.nodes), excluded = excludedBatchNodes(state);
   const committed = state.spec.nodes.filter((n) => !excluded.has(n.id) && state.nodes[n.id]?.status === "succeeded" && state.nodes[n.id]?.commitSha);
   const outerCommitted = committed.filter((n) => !n.workPackageId || !state.nodes[n.spawnedByNodeId ?? ""]?.commitSha);
   const tips = outerCommitted.filter((n) => !outerCommitted.some((other) => ancestors.get(other.id)?.has(n.id)));
-  const merges = committed.filter((n) => n.kind === "merge");
-  const outer = merges.filter(n => !n.workPackageId);
+  const merges = committed.filter((n) => n.kind === "merge"), outer = merges.filter(n => !n.workPackageId);
   const modes = outer.filter(n => !outer.some(other => ancestors.get(other.id)?.has(n.id))).map(n => n.merge?.landingMode ?? "apply");
   if (new Set(modes).size > 1) throw new Error("Independent terminal merges have conflicting landing modes");
-  // A local join belongs to its requester, not an independent publication.
-  // Never let an internal apply widen a preview, or publish a judge preview to main.
-  if (modes.includes("branch_preview") || merges.some(n => n.workPackageId && n.merge?.landingMode === "branch_preview")) {
-    pending = { ...pending, mode: "branch_preview" };
-  }
-  if (tips.length <= 1) return pending;
+  if (modes.includes("branch_preview") || merges.some(n => n.workPackageId && n.merge?.landingMode === "branch_preview")) pending = { ...pending, mode: "branch_preview" };
+  if (tips.length <= 1) return { pending };
   const sourceRefs = Object.fromEntries(tips.map((n) => [n.id, state.nodes[n.id]!.commitSha!]));
-  if (!Object.values(sourceRefs).includes(pending.candidateCommitSha)) return pending;
+  if (!Object.values(sourceRefs).includes(pending.candidateCommitSha)) return { pending };
   const combined = await manager.prepareMergeCandidate({ cwd: state.cwd, flowId: state.flowId, nodeId: "_delivery", sourceRefs });
   if (!combined.ok) throw new Error(combined.summary);
   if (combined.baseRef !== pending.baseRef) throw new Error("Candidate landing base changed");
-  return { ...pending, candidateCommitSha: combined.candidateCommitSha };
+  return {
+    pending: { ...pending, candidateCommitSha: combined.candidateCommitSha },
+    ...(combined.mergedArtifacts?.length ? { mergedArtifacts: combined.mergedArtifacts } : {}),
+    ...(combined.mergedDeletedFiles?.length ? { mergedDeletedFiles: combined.mergedDeletedFiles } : {}),
+  };
 }
 
 function land(
@@ -86,9 +94,10 @@ function land(
   manager: WorktreeManagerLike,
   input: ExecuteFlowGraphInput,
   authority: { mandateId: string; rev: number; verify: () => void },
+  extraExpectations?: { artifacts?: readonly ArtifactRecord[]; deletedFiles?: readonly string[] },
 ): FlowMachineState {
   const { cwd, flowId } = state, { candidateCommitSha: commitSha, baseRef } = candidate;
-  const expected = collectDeliveryExpectations(state);
+  const expected = collectDeliveryExpectations(state, extraExpectations);
   let applied: ReturnType<WorktreeManagerLike["applyVerifiedCommitToMain"]> | undefined;
   if (candidate.mode === "apply") {
     try {
@@ -139,6 +148,7 @@ export async function finishFlowDelivery(
   let state = initial;
   if (state.status !== "completed") {
     if (sandbox && !state.pendingLanding && !retainsRecoveryInputs(state.status)) {
+      if (input.store && !input.store.isClosed()) input.onStateChange?.(state, { strictPersist: true });
       await manager?.cleanupFlowWorktrees(cwd, flowId);
     }
     return state;
@@ -157,8 +167,13 @@ export async function finishFlowDelivery(
         ...state, pendingLanding: { mode: "apply", baseRef: sandbox.baseRef, candidateCommitSha: prepared.candidateCommitSha },
       };
     }
+    let combinedExtra: { artifacts?: readonly ArtifactRecord[]; deletedFiles?: readonly string[] } | undefined;
     if (state.pendingLanding && manager && !sandbox) {
-      state = { ...state, pendingLanding: await combineIndependentTips(state, manager) };
+      const comb = await combineIndependentTips(state, manager);
+      state = { ...state, pendingLanding: comb.pending };
+      if (comb.mergedArtifacts?.length || comb.mergedDeletedFiles?.length) {
+        combinedExtra = { artifacts: comb.mergedArtifacts, deletedFiles: comb.mergedDeletedFiles };
+      }
     }
     const candidate = state.pendingLanding;
     const mandateId = input.mandate.id;
@@ -166,6 +181,7 @@ export async function finishFlowDelivery(
     const verify = () => {
       const current = store.getMandate(mandateId);
       if (!current || current.rev !== rev || current.status === "archived") throw new Error("Mandate revised before landing");
+      if (input.observer?.isPaused?.()) throw new Error("Paused before landing.");
       if (input.signal?.aborted || input.observer?.isCancelled?.()) throw new Error("Cancelled before landing.");
       if (store.listOpenPendingFlowInputs(flowId).length) throw new Error("Pending input before landing");
     };
@@ -186,7 +202,7 @@ export async function finishFlowDelivery(
         if (held) return held;
         const netChangedFiles = verifyCandidateCommitAgainstExpectations({
           cwd, verificationCwd: worktreePath, worktreeManager: manager,
-          ...candidate, ...collectDeliveryExpectations(state),
+          ...candidate, ...collectDeliveryExpectations(state, combinedExtra),
         });
         return { ...checked, netChangedFiles };
       });
@@ -200,14 +216,16 @@ export async function finishFlowDelivery(
       }
     }
     // Re-read authorisation after asynchronous checkout and before the synchronous publication.
-    if (input.signal?.aborted || input.observer?.isCancelled?.()) {
+    if (input.observer?.isPaused?.()) {
+      state = { ...state, status: "interrupted", reason: input.observer.getPauseReason?.() ?? "Paused before landing.", endedAt: new Date().toISOString() };
+    } else if (input.signal?.aborted || input.observer?.isCancelled?.()) {
       state = { ...state, status: "cancelled", reason: "Cancelled before landing." };
     } else if (state.status === "completed") {
       if (finalEnvelope && store.getMandate(input.mandate.id)?.rev !== finalEnvelope.mandateRev) throw new Error("Mandate revised before landing");
       state = hold() ?? state;
       if (state.status === "completed" && candidate && manager) {
         if (!rev) throw new Error("Missing verified Mandate revision");
-        state = land(state, candidate, manager, input, { mandateId, rev, verify });
+        state = land(state, candidate, manager, input, { mandateId, rev, verify }, combinedExtra);
       }
       if (state.status === "completed") state = completeDeliveredMandate(state, store, input.mandate.id, finalEnvelope);
     }
@@ -226,11 +244,12 @@ export async function settleDelivery(input: ExecuteFlowGraphInput, state: FlowMa
   if (cancelled) {
     state = { ...state, endedAt: new Date().toISOString(), pendingLanding: undefined, pendingInputHeld: false };
   }
-  // Persist cancellation before removing recovery data. A lost lease must not
-  // allow the old owner to clean another executor's worktrees.
-  input.onStateChange?.(state, { strictPersist: cancelled });
   const allocated = Object.values(state.nodes).some(rt => rt.worktreePath);
-  if (manager && (cancelled || (state.status === "completed" && (state.mergedCommitSha || allocated)))) {
+  const needsCleanup = Boolean(manager && (cancelled || (state.status === "completed" && (state.mergedCommitSha || allocated))));
+  const strict = Boolean(needsCleanup && input.store && !input.store.isClosed());
+  // Persist before removing recovery data. A lost lease must not allow an old owner to clean another executor's worktrees.
+  input.onStateChange?.(state, { strictPersist: strict });
+  if (needsCleanup && manager) {
     try {
       await manager.cleanupFlowWorktrees(cwd, flowId);
       for (const rt of Object.values(state.nodes)) rt.worktreePath = null;
@@ -238,7 +257,7 @@ export async function settleDelivery(input: ExecuteFlowGraphInput, state: FlowMa
     } catch (err) {
       state = { ...state, reason: `${state.reason ?? state.status}. Worktree cleanup failed: ${String(err)}` };
     }
-    input.onStateChange?.(state, { strictPersist: cancelled });
+    input.onStateChange?.(state, { strictPersist: strict });
   }
   appendBoardEntrySafe(store, flowId, { kind: "done", speaker: "flow", target: "all", text: `[${state.status}] ${state.reason ?? state.spec.goal}` });
   return state;
