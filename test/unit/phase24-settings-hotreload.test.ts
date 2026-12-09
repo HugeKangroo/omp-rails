@@ -47,6 +47,7 @@ describe("Phase 24 — Settings parsing, open-session hot-reload, trust rollback
     const parsed = loadEnhanceSettings({ cwd, pluginLockPath: lockPath, onWarning: (w) => w1.push(w) });
     expect(parsed).toEqual({
       defaultRole: "coordinator",
+      rigor: "balanced",
       showStatusBar: false,
       supervisorEnabled: false,
       supervisorModel: "@slow",

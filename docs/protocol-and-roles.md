@@ -210,7 +210,7 @@ Flow 到达 `completed` 且交付了新增、修改或删除的文件时，宿�
 
 ## 3. 原生设置与项目持久化
 
-[package.json](../package.json) 的 `omp.settings` 声明全局设置，用户通过 OMP 的 Plugins 设置管理。[设置加载器](../src/core/settings.ts)合并默认值、`omp-plugins.lock.json` 中的全局值和受信任项目的 `.omp/plugin-overrides.json`。项目覆盖在发现边界内由外向内读取，较近目录优先。旧 `.omp/enhance.yaml` 和 `.yml` 已停用。项目信任记录默认保存在 `~/.omp/enhance/trusted-projects.json`（单会话仅服务当前目录项目，不维护跨项目索引）。
+[package.json](../package.json) 的 `omp.settings` 面向用户仅暴露 5 项意图级全局设置（由 OMP 的 `/settings → Plugins → omp-enhance` 管理）：`defaultRole`（默认 `off`）、`rigor`（`fast` / `balanced` / `strict`，默认 `balanced`）、可选 `brainModel` / `workerModel`（默认留空即继承当前 OMP 模型）与 `flowMaxCostUsd`（默认 `0` 不限）。其中 `rigor` 由单一策略表派生默认盲审、返修上限、督导延迟与卡壳升档阈值（`fast` → `auto` / 1 轮 / 45s；`balanced` → `auto` / 2 轮 / 30s；`strict` → `always` / 3 轮 / 20s / 更紧的 `StageLoopGuard`）。历史细粒度工程键（`soloBlindCritiqueMode`、`flowMaxRepairRounds`、`supervisor*`、`flowRoutingMode`、`enabledPacks`、`flowMaxWallClockSec`、`inheritSafeExtensions`、`escalateToBrainAfterFailures`、`showStatusBar`）仍可在 `omp-plugins.lock.json` 或受信任项目的 `.omp/plugin-overrides.json` 中作为显式高级覆盖兼容生效，显式键值优先于同层 `rigor` 派生值。[设置加载器](../src/core/settings.ts)按默认 → 全局锁文件 → 受信任项目 `.omp/plugin-overrides.json`（发现边界内由外向内，较近优先）合并。旧 `.omp/enhance.yaml` 和 `.yml` 已停用。项目信任记录默认保存在 `~/.omp/enhance/trusted-projects.json`（单会话仅服务当前目录项目，不维护跨项目索引）。
 
 每个项目按需创建 `.omp-enhance/state.sqlite`，启用 WAL 和外键。[存储实现](../src/core/store.ts)区分常规等待与部分交互路径的短等待。读状态时注意当前进程内存、持久化检查点和跨窗通知可能处在不同阶段。
 

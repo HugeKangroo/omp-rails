@@ -351,7 +351,7 @@ function formatAlwaysBlockReason(input: {
       "【独立盲审未完成 · 已按 always 策略拦截自动落地】",
       `原因：当前环境未找到可用的只读评审角色（如 reviewer / verifier），无法执行强制独立盲审（${cleanDetail}）。`,
       `受影响文件：${files}（尚未自动写回主目录）。`,
-      "请你处理：1) 通过 /role 恢复或创建只读评审角色后重试；2) 或在 /settings 将 soloBlindCritiqueMode 改为 auto / off 后继续交付。",
+      "请你处理：1) 通过 /role 恢复或创建只读评审角色后重试；2) 或在 /settings 将 rigor 调为 balanced / fast（或将 soloBlindCritiqueMode 改为 auto / off）后继续交付。",
     ].join(" ");
   }
   if (input.kind === "critic_blocked") {
@@ -359,14 +359,14 @@ function formatAlwaysBlockReason(input: {
       "【独立盲审受阻 · 已按 always 策略拦截自动落地】",
       `评审员：${input.criticRoleId ?? "reviewer"} 返回 blocked；说明：${cleanDetail}。`,
       `受影响文件：${files}（尚未自动写回主目录）。`,
-      "请你处理：1) 按上述受阻说明补齐依赖或环境后在 /coord 回复重试；2) 或人工复核改动后，将 soloBlindCritiqueMode 调整为 auto / off 放行。",
+      "请你处理：1) 按上述受阻说明补齐依赖或环境后在 /coord 回复重试；2) 或人工复核改动后，将 rigor 调为 balanced / fast（或 soloBlindCritiqueMode 调整为 auto / off）放行。",
     ].join(" ");
   }
   return [
     "【独立盲审执行异常 · 已按 always 策略拦截自动落地】",
     `评审员：${input.criticRoleId ?? "reviewer"}；报错摘要：${cleanDetail}。`,
     `受影响文件：${files}（尚未自动写回主目录）。`,
-    "请你处理：1) 检查模型额度/网络或切换更稳定的评审模型后在 /coord 回复重试；2) 如确认无需盲审，可在 /settings 将 soloBlindCritiqueMode 改为 auto / off。",
+    "请你处理：1) 检查模型额度/网络或切换更稳定的评审模型后在 /coord 回复重试；2) 如确认无需盲审，可在 /settings 将 rigor 调为 balanced / fast（或将 soloBlindCritiqueMode 改为 auto / off）。",
   ].join(" ");
 }
 

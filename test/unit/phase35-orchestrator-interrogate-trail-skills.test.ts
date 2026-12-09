@@ -453,12 +453,12 @@ describe("Phase 35: Dual-Model Orchestrator, Empirical Interrogate, Decision Tra
         expect(sk.description.length).toBeGreaterThan(15);
       }
 
-      // 2) package.json exposes skills + 3 new dual-model settings
+      // 2) package.json exposes skills + minimal intent settings (including optional dual-model overrides)
       const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
       expect(pkg.files).toContain("skills");
       expect(pkg.omp.settings.brainModel.default).toBe("");
       expect(pkg.omp.settings.workerModel.default).toBe("");
-      expect(pkg.omp.settings.escalateToBrainAfterFailures.default).toBe(2);
+      expect(pkg.omp.settings.rigor.default).toBe("balanced");
 
       // 3) Install extension with project dual-model overrides
       mkdirSync(path.join(cwd, ".omp"), { recursive: true });

@@ -4,6 +4,8 @@ import type { CheckAssertionSpec, FlowLeaseMode, NodeKind, RoleWorkflowSpec } fr
 export type RoleSource = "project" | "global" | "builtin";
 export const ROLE_THINKING_LEVELS = ["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"] as const;
 export type RoleThinkingLevel = (typeof ROLE_THINKING_LEVELS)[number];
+export const RIGOR_MODES = ["fast", "balanced", "strict"] as const;
+export type RigorMode = (typeof RIGOR_MODES)[number];
 export type FlowRoutingMode = "ask" | "auto" | "manual";
 export type SoloBlindCritiqueMode = "auto" | "always" | "off";
 export type SoloExtensionInheritMode = "off" | "safe_inherit";
@@ -31,7 +33,7 @@ export interface SoloHarnessSpec {
 }
 
 export interface EnhanceSettings {
-  defaultRole: string | null; showStatusBar: boolean; supervisorEnabled: boolean; supervisorModel: string;
+  defaultRole: string | null; rigor?: RigorMode; showStatusBar: boolean; supervisorEnabled: boolean; supervisorModel: string;
   supervisorThinking: RoleThinkingLevel; supervisorInitialDelaySec: number; flowMaxRepairRounds: number; flowRoutingMode: FlowRoutingMode;
   brainModel?: string; workerModel?: string; escalateToBrainAfterFailures?: number; enabledPacks?: string[];
   flowMaxCostUsd?: number; flowMaxWallClockSec?: number;

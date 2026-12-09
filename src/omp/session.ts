@@ -1,13 +1,13 @@
 import { compileDelegatedAuthority, compileRoleAuthority } from "../core/authority.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { hostToolCallId, modelSettingsReader, toolExecutionEvents } from "./host-adapter.ts";
-import { collectStageCalls, enforceStageFastVerify, handleStageToolResult, trackStageToolEvent, watchBoundaryChanges } from "./session-evidence.ts";
+import { buildReadOnlySandboxedBashTool, collectStageCalls, enforceStageFastVerify, handleStageToolResult, trackStageToolEvent, watchBoundaryChanges } from "./session-evidence.ts";
 import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
 import { StageLoopGuard } from "../core/loop-guard.ts";
 import { stageUsage } from "./session-usage.ts";
 import { canRoleDelegateTo, canRoleUseCompanionTool, isRoleReadOnly, resolveRoleActiveTools, TurnTracker } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
-import { execReadOnlySandboxedBash, getReadOnlyIsolationMode } from "../core/sandbox.ts";
+import { getReadOnlyIsolationMode } from "../core/sandbox.ts";
 import { persistStageTranscript } from "../core/transcript.ts";
 import type { ConsultationRecord, EnhanceSettings, HandoffEnvelope, RoleSpec, SupervisorDecision } from "../core/types.ts";
 import { BoundaryViolationError, createAndVerifyHandoff } from "../flow/handoff.ts";
@@ -140,7 +140,8 @@ export function createOmpRoleSessionRunner(
         compactedAnchorActive: warmHandle?.turnRef.current.compactedAnchorActive,
         stageStartedJobIds: new Set<string>(), submittedEnvelope: null, boundaryViolations: [],
         touchActivity: () => watchdogRef?.touch(),
-        activeConsultation: null, consultations: [], visionCapable: warmHandle ? warmHandle.visionCapable : null, stageTempDir, allowedExternalPaths, loopGuard: new StageLoopGuard(),
+        activeConsultation: null, consultations: [], visionCapable: warmHandle ? warmHandle.visionCapable : null,
+        stageTempDir, allowedExternalPaths, loopGuard: new StageLoopGuard({ strict: settings?.rigor === "strict" }),
       };
       watchBoundaryChanges(bindings);
       const turnRef = warmHandle ? warmHandle.turnRef : { current: bindings };
@@ -343,40 +344,7 @@ export function createOmpRoleSessionRunner(
           role: stepCtx.role, settings, allowedTools, isProjectTrusted, mode: "stage",
         });
         const readOnlyBashTool = inheritance.readOnlyBashSandbox
-          ? [{
-              name: "bash",
-              label: "Read-Only Sandboxed Shell",
-              loadMode: "essential",
-              description: "Execute a read-only verification command in an OS-sandboxed shell (workspace writes denied; scratch files permitted under $TMPDIR).",
-              parameters: kit.obj({ command: kit.str(), timeoutSec: kit.num() }, ["command"]),
-              async execute(toolCallId: string, params: any) {
-                const cur = turnRef.current;
-                cur.touchActivity();
-                const cmd = typeof params?.command === "string" ? params.command : "";
-                if (!cmd.trim()) return { content: [{ type: "text", text: "Empty command." }], isError: true };
-                trackStageToolEvent(cur, "tool_execution_start", { toolCallId, toolName: "bash", args: params });
-                const timeoutMs = typeof params?.timeoutSec === "number" && Number.isFinite(params.timeoutSec)
-                  ? Math.max(1_000, Math.min(600_000, Math.round(params.timeoutSec * 1000)))
-                  : 120_000;
-                const execRes = await execReadOnlySandboxedBash({
-                  command: cmd,
-                  cwd: cur.stepCtx.cwd,
-                  stageTempDir: cur.stageTempDir ?? stageTempDir,
-                  timeoutMs,
-                  signal: cur.stepCtx.signal,
-                });
-                cur.touchActivity();
-                const resPayload = {
-                  content: [{ type: "text", text: execRes.output || `(exit ${execRes.exitCode})` }],
-                  details: { exitCode: execRes.exitCode, sandboxed: execRes.sandboxed },
-                  ...(execRes.exitCode !== 0 ? { isError: true } : {}),
-                };
-                trackStageToolEvent(cur, "tool_execution_end", {
-                  toolCallId, toolName: "bash", args: params, result: resPayload, output: execRes.output, exitCode: execRes.exitCode,
-                });
-                return resPayload;
-              },
-            }]
+          ? [buildReadOnlySandboxedBashTool(kit, () => turnRef.current, stageTempDir)]
           : [];
         const localSwarmTools = canSpawnLocalSwarm
           ? [buildSpawnSubagentsTool({ pi, roles, consultationDepth, getCur: () => turnRef.current })]

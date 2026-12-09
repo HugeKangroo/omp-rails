@@ -87,9 +87,10 @@
 - **内置 SOP 克制原则**：`skills/` 下 6 个内置技能（`doc-sync`、`grill-me`、`interrogate`、`reframe`、`sharpen`、`unslop`）全部为无法脚本化的人机思考/交互 SOP，且均声明 `disable-model-invocation: true`。
 - **执行可靠性基座（Batch 1–2）**：工具 Schema 完整字段说明（TypeBox 实盘验证）、通用冷启动 `<project-orientation>`（[orientation.ts](../src/core/orientation.ts)）、盲审新文件/非 Git 预览（[blind-critique.ts](../src/flow/blind-critique.ts)）、可恢复交接纠偏（[flow-payload.ts](../src/omp/flow-payload.ts)）、确定性空转检测与提前 `brainModel` 热升档（[loop-guard.ts](../src/core/loop-guard.ts)），以及已信任项目按需 `fastVerifyCommands`（[fast-verify.ts](../src/flow/fast-verify.ts)）。
 
+- **极简意图设置与统一严格档位（批次 A）**：[package.json](../package.json) 面向用户仅暴露 5 项意图级全局设置（`defaultRole`、`rigor`、`brainModel`、`workerModel`、`flowMaxCostUsd`），`rigor`（`fast` / `balanced` / `strict`）统一派生盲审、返修、督导延迟、升档阈值与 `StageLoopGuard` 敏感度，历史细粒度工程键仍兼容底层 JSON 覆盖；[coordinator.yaml](../roles/coordinator.yaml) 提示词同步瘦身。
+
 ### 明确缺口（后续按优先级补齐，当前不得宣称已具备）
-1. **设置面尚未收敛到极简意图模型**：[package.json](../package.json) 当前仍平铺暴露 16 个工程设置项，尚未引入 `rigor: fast | balanced | strict` 单一策略派生与总控提示词瘦身（批次 A 目标）。
-2. **后台可写专员 `state_mutate` 与 `.omp/skills/**` 尚有治理漏口**：[capabilities.ts](../src/core/capabilities.ts#L87) 对未声明工具白名单的可写专员（如默认 `worker`）仍默认放行 `manage_skill`/`learn`/`memory_edit`/`retain`，且 `.omp/skills/**` 尚未与 `AGENTS.md`/`CLAUDE.md` 一并纳入默认强审批边界（批次 B 目标）。
-3. **缺少零成本的项目知识库确定性体检器**：尚未提供确定性脚本/工具只读扫描 `AGENTS.md` 行数膨胀、文档内路径死链、规则外野文档散落、以及已有 `.omp/skills/` 的格式/重名/近亲重复（批次 B 目标）。
-4. **缺少面向任意业务项目的受控规范初始化与主动维护提案**：当前 `doc-sync` 仅覆盖交付后的被动手动同步，尚未提供“扫描项目 → 聚焦对齐 1 轮 → 优先沉淀脚本与单一真源文档 → 生成极简 `AGENTS.md` 地图与 `.omp/plugin-overrides.json` 提案 → 真人审批落盘”的完整闭环（批次 B 目标）。
-5. **真实云端多档模型实测尚缺**：现有 1,037 个单测与 5 场景 `check:e2e` 为确定性本地/RPC 门禁；不同档位真实模型（含纯次级模型与强模型）在默认与 `strict` 档位下的实际表现尚待对照实测。
+1. **后台可写专员 `state_mutate` 与 `.omp/skills/**` 尚有治理漏口**：[capabilities.ts](../src/core/capabilities.ts#L87) 对未声明工具白名单的可写专员（如默认 `worker`）仍默认放行 `manage_skill`/`learn`/`memory_edit`/`retain`，且 `.omp/skills/**` 尚未与 `AGENTS.md`/`CLAUDE.md` 一并纳入默认强审批边界（批次 B 目标）。
+2. **缺少零成本的项目知识库确定性体检器**：尚未提供确定性脚本/工具只读扫描 `AGENTS.md` 行数膨胀、文档内路径死链、规则外野文档散落、以及已有 `.omp/skills/` 的格式/重名/近亲重复（批次 B 目标）。
+3. **缺少面向任意业务项目的受控规范初始化与主动维护提案**：当前 `doc-sync` 仅覆盖交付后的被动手动同步，尚未提供“扫描项目 → 聚焦对齐 1 轮 → 优先沉淀脚本与单一真源文档 → 生成极简 `AGENTS.md` 地图与 `.omp/plugin-overrides.json` 提案 → 真人审批落盘”的完整闭环（批次 B 目标）。
+4. **真实云端多档模型实测尚缺**：现有全量单测与 5 场景 `check:e2e` 为确定性本地/RPC 门禁；不同档位真实模型（含纯次级模型与强模型）在默认与 `strict` 档位下的实际表现尚待对照实测。

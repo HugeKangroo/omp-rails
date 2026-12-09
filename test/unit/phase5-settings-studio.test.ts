@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { DEFAULT_ENHANCE_SETTINGS, loadEnhanceSettings, normalizeModelSpec, resolveDefaultPluginLockPath, resolveModelSpec, resolveRoleRuntimeConfig } from "../../src/core/settings.ts";
-import { ROLE_THINKING_LEVELS } from "../../src/core/types.ts";
+import { DEFAULT_ENHANCE_SETTINGS, loadEnhanceSettings, normalizeModelSpec, PUBLIC_ENHANCE_SETTING_KEYS, resolveDefaultPluginLockPath, resolveModelSpec, resolveRoleRuntimeConfig } from "../../src/core/settings.ts";
+import { RIGOR_MODES } from "../../src/core/types.ts";
 import { discoverRoles, saveRoleSpec } from "../../src/roles/loader.ts";
 import { modelSettingsReader } from "../../src/omp/host-adapter.ts";
 import ompEnhance from "../../src/entry.ts";
@@ -13,25 +13,21 @@ import { studioTests } from "./phase5-studio.ts";
 afterEach(cleanup);
 
 describe("package.json omp.settings parity & native OMP settings loader", () => {
-  test("keeps package.json omp.settings keys, defaults, and thinking levels (including xhigh) in sync with runtime", () => {
+  test("keeps package.json minimal public omp.settings keys and defaults in sync with runtime", () => {
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
     const schema = pkg?.omp?.settings as Record<string, any>;
-    expect(Object.keys(schema).sort()).toEqual(Object.keys(DEFAULT_ENHANCE_SETTINGS).sort());
+    expect(Object.keys(schema).sort()).toEqual([...PUBLIC_ENHANCE_SETTING_KEYS].sort());
     expect(schema.defaultRole.default).toBe("off");
     expect(DEFAULT_ENHANCE_SETTINGS.defaultRole).toBeNull();
-    expect(schema.showStatusBar.default).toBe(DEFAULT_ENHANCE_SETTINGS.showStatusBar);
-    expect(schema.supervisorEnabled.default).toBe(DEFAULT_ENHANCE_SETTINGS.supervisorEnabled);
-    expect(schema.supervisorModel.default).toBe(DEFAULT_ENHANCE_SETTINGS.supervisorModel);
-    expect(schema.supervisorThinking.default).toBe(DEFAULT_ENHANCE_SETTINGS.supervisorThinking);
-    expect(schema.supervisorInitialDelaySec.default).toBe(DEFAULT_ENHANCE_SETTINGS.supervisorInitialDelaySec);
-    expect(schema.flowMaxRepairRounds.default).toBe(DEFAULT_ENHANCE_SETTINGS.flowMaxRepairRounds);
-    expect(schema.flowRoutingMode.default).toBe("auto");
+    expect(schema.rigor.default).toBe(DEFAULT_ENHANCE_SETTINGS.rigor);
+    expect([...schema.rigor.values].sort()).toEqual([...RIGOR_MODES].sort());
+    expect(schema.brainModel.default).toBe(DEFAULT_ENHANCE_SETTINGS.brainModel);
+    expect(schema.workerModel.default).toBe(DEFAULT_ENHANCE_SETTINGS.workerModel);
+    expect(schema.flowMaxCostUsd.default).toBe(DEFAULT_ENHANCE_SETTINGS.flowMaxCostUsd);
+    // Internal/advanced defaults remain intact for backward-compatible JSON overrides.
     expect(DEFAULT_ENHANCE_SETTINGS.flowRoutingMode).toBe("auto");
-    expect([...schema.supervisorThinking.values].sort()).toEqual([...ROLE_THINKING_LEVELS].sort());
-    expect(schema.supervisorThinking.values).toContain("xhigh");
-    expect(schema.supervisorThinking.values).toContain("max");
-    expect(schema.supervisorThinking.values).toContain("auto");
-    expect(schema.supervisorThinking.default).toBe("inherit");
+    expect(DEFAULT_ENHANCE_SETTINGS.supervisorThinking).toBe("inherit");
+    expect(DEFAULT_ENHANCE_SETTINGS.soloBlindCritiqueMode).toBe("auto");
   });
 
   test("uses OMP native lockfile + .omp/plugin-overrides.json exclusively, warns on deprecated .omp/enhance.yaml, clamps bounds, and gates untrusted projects", () => {
@@ -60,6 +56,7 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
     }));
     expect(loadEnhanceSettings({ cwd, pluginLockPath: lockPath })).toEqual({
       defaultRole: "qa",
+      rigor: "balanced",
       showStatusBar: false,
       supervisorEnabled: true,
       supervisorModel: "smol",
@@ -92,6 +89,7 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
     }));
     expect(loadEnhanceSettings({ cwd, pluginLockPath: lockPath })).toEqual({
       defaultRole: null,
+      rigor: "balanced",
       showStatusBar: false,
       supervisorEnabled: false,
       supervisorModel: "smol",
@@ -121,6 +119,7 @@ describe("package.json omp.settings parity & native OMP settings loader", () => 
     });
     expect(withDeprecatedYaml).toEqual({
       defaultRole: null,
+      rigor: "balanced",
       showStatusBar: false,
       supervisorEnabled: false,
       supervisorModel: "smol",

@@ -15,113 +15,34 @@
       "defaultRole": {
         "type": "string",
         "default": "off",
-        "description": "Role activated automatically on session start ('off' for standard OMP, 'on'/'coordinator', or a custom role id)"
+        "description": "Start sessions in standard OMP ('off', default) or activate coordinator automatically ('on'/'coordinator' or a custom role id)"
       },
-      "showStatusBar": {
-        "type": "boolean",
-        "default": true,
-        "description": "Show active role and bound model badge in the OMP status bar"
-      },
-      "supervisorEnabled": {
-        "type": "boolean",
-        "default": true,
-        "description": "Enable periodic supervisor monitoring for long-running sessions and background jobs"
-      },
-      "supervisorModel": {
-        "type": "string",
-        "default": "@advisor",
-        "description": "Model or OMP role (@advisor, @smol, @slow, inherit, or provider/model-id) for supervisor"
-      },
-      "supervisorThinking": {
+      "rigor": {
         "type": "enum",
         "values": [
-          "off",
-          "minimal",
-          "low",
-          "medium",
-          "high",
-          "xhigh",
-          "max",
-          "auto",
-          "inherit"
+          "fast",
+          "balanced",
+          "strict"
         ],
-        "default": "inherit",
-        "description": "Thinking effort level for periodic supervisor inspections"
-      },
-      "supervisorInitialDelaySec": {
-        "type": "number",
-        "default": 30,
-        "min": 5,
-        "max": 600,
-        "description": "Seconds before the first supervisor check triggers on a running task"
-      },
-      "flowMaxRepairRounds": {
-        "type": "number",
-        "default": 2,
-        "min": 0,
-        "max": 10,
-        "description": "Default maximum automatic repair rounds in /flow"
-      },
-      "flowRoutingMode": {
-        "type": "enum",
-        "values": [
-          "ask",
-          "auto",
-          "manual"
-        ],
-        "default": "auto",
-        "description": "How foreground sessions dispatch multi-role flows: auto (default), ask, or manual"
+        "default": "balanced",
+        "description": "Execution rigor for any model: fast (lightweight, max 1 repair), balanced (default: risk-gated blind critique, max 2 repairs), or strict (always clean-context blind critique, tighter loop-guard, max 3 repairs)"
       },
       "brainModel": {
         "type": "string",
         "default": "",
-        "description": "Default planning/dispatch/review model (@slow, @plan, provider/model-id) for brain roles (coordinator, planner, reviewer) and logic-stuck escalation; empty inherits session model"
+        "description": "Optional model override for planning, coordination, and review (e.g. '@slow' or 'provider/model-id'); leave empty to inherit your chosen OMP session model"
       },
       "workerModel": {
         "type": "string",
         "default": "",
-        "description": "Default fast execution model (@smol, @task, provider/model-id) for worker roles (dev, qa, algo, custom workers); empty inherits session model"
-      },
-      "escalateToBrainAfterFailures": {
-        "type": "number",
-        "default": 2,
-        "min": 0,
-        "max": 6,
-        "description": "Automatic consecutive failure/rejection threshold before escalating a stuck worker to brainModel (0 disables)"
-      },
-      "enabledPacks": {
-        "type": "string",
-        "default": "",
-        "description": "Comma-separated built-in specialized role packs added to the default coordinator roster (e.g. 'software,ml-algo,optimizer'); empty keeps universal defaults only"
+        "description": "Optional model override for execution specialists (e.g. '@smol' or 'provider/model-id'); leave empty to inherit your chosen OMP session model"
       },
       "flowMaxCostUsd": {
         "type": "number",
         "default": 0,
         "min": 0,
         "max": 1000,
-        "description": "Default per-Flow cost budget ceiling in USD including specialist and supervisor turns (0 disables limit; pauses in waiting_input when reached)"
-      },
-      "flowMaxWallClockSec": {
-        "type": "number",
-        "default": 0,
-        "min": 0,
-        "max": 86400,
-        "description": "Default per-Flow wall-clock duration ceiling in seconds (0 disables limit; pauses in waiting_input when reached)"
-      },
-      "soloBlindCritiqueMode": {
-        "type": "enum",
-        "values": [
-          "auto",
-          "always",
-          "off"
-        ],
-        "default": "auto",
-        "description": "Risk-gated clean-context blind critique on solo writable deliveries: auto (default: >=2 files, >=40 diff lines, high-risk paths, or prior failure retry; degrades with explicit openRisk note), always (fail-closed with clear Chinese blocker if critique cannot pass), or off"
-      },
-      "inheritSafeExtensions": {
-        "type": "boolean",
-        "default": false,
-        "description": "Allow trusted-project child specialist sessions to inherit non-conflicting host OMP extensions (guarded against omp-enhance recursive reentry)"
+        "description": "Optional per-Flow cost cap in USD across specialists and supervisor (0 disables limit; pauses for approval when reached)"
       }
     }
   },
@@ -131,6 +52,7 @@
     "skills",
     "docs/architecture.md",
     "docs/protocol-and-roles.md",
+    "docs/knowledge-and-execution-governance.md",
     "docs/algo-workflow-and-report.md",
     "docs/development.md",
     "README.md"

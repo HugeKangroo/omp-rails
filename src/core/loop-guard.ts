@@ -96,11 +96,16 @@ export function appendLoopGuardNotice(content: unknown, notice: string): unknown
  * consecutive and recurring across failed edits), and redundant identical read loops.
  */
 export class StageLoopGuard {
+  private readonly strict: boolean;
   private lastEditFail: { target: string; count: number } | null = null;
   private lastErrorConsecutive: { sig: string; count: number } | null = null;
   private lastErrorAcrossEdits: { sig: string; count: number } | null = null;
   private lastReadCall: { key: string; count: number } | null = null;
   private totalNudges = 0;
+
+  constructor(options?: { strict?: boolean }) {
+    this.strict = options?.strict === true;
+  }
 
   reset(): void {
     this.lastEditFail = null;
@@ -154,7 +159,9 @@ export class StageLoopGuard {
       this.lastErrorConsecutive = { sig, count: consec };
       this.lastErrorAcrossEdits = { sig, count: across };
 
-      if (consec >= 3 || across >= 4) {
+      const acrossNudgeAt = this.strict ? 2 : 3;
+      const acrossEscalateAt = this.strict ? 3 : 4;
+      if (consec >= 3 || across >= acrossEscalateAt) {
         const count = Math.max(consec, across);
         const reason = `persistent identical ${toolName} error (${count}x): ${sig.split("|")[2] ?? sig}`;
         return {
@@ -162,10 +169,10 @@ export class StageLoopGuard {
           notice: `${LOOP_GUARD_MARKER} Persistent identical ${toolName} error (${count}x). Stop repeating the same failing approach; inspect the root cause or switch strategy.`,
         };
       }
-      if (consec === 2 || across === 3) {
+      if (consec === 2 || across === acrossNudgeAt) {
         this.totalNudges += 1;
         const escalate = this.totalNudges >= 3;
-        const acrossHint = across === 3 && consec < 2
+        const acrossHint = across === acrossNudgeAt && consec < 2
           ? `Repeated identical ${toolName} error (${across}x across edits). Your recent edits did not resolve the root cause; inspect the failing code/data directly before editing again.`
           : `Repeated identical ${toolName} error (${consec}x). Do not re-run the same failing command unchanged; inspect the error output and change your approach.`;
         return {
@@ -189,14 +196,16 @@ export class StageLoopGuard {
       const key = `${toolName}:${canonicalizeArgs(ev.input)}`;
       const count = this.lastReadCall?.key === key ? this.lastReadCall.count + 1 : 1;
       this.lastReadCall = { key, count };
-      if (count >= 4) {
+      const readNudgeAt = this.strict ? 2 : 3;
+      const readEscalateAt = this.strict ? 3 : 4;
+      if (count >= readEscalateAt) {
         return {
           severity: "escalate", kind: "redundant_read_loop", count, target: toolName,
           reason: `persistent identical ${toolName} read loop (${count}x)`,
           notice: `${LOOP_GUARD_MARKER} Persistent identical ${toolName} call (${count}x) with unchanged arguments. Stop re-reading the same result; proceed to action or call enhance_handoff.`,
         };
       }
-      if (count === 3) {
+      if (count === readNudgeAt) {
         this.totalNudges += 1;
         const escalate = this.totalNudges >= 3;
         return {

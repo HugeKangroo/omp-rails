@@ -1,5 +1,6 @@
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { appendLoopGuardNotice } from "../core/loop-guard.ts";
+import { execReadOnlySandboxedBash } from "../core/sandbox.ts";
 import { appendObservationNotice, type ToolResultObservationInput } from "../core/tool-observation.ts";
 import { formatFastVerifyFailure, runProjectFastVerifyChecks } from "../flow/fast-verify.ts";
 import { trackHostToolEvent, type ToolExecutionEvent } from "./host-adapter.ts";
@@ -112,4 +113,45 @@ export function collectStageCalls(cur: ActiveTurnBindings, history: unknown): Ob
     }, { endedMs });
   }
   return cur.childTracker.getObservedCalls();
+}
+
+export function buildReadOnlySandboxedBashTool(
+  kit: { obj: (props: Record<string, unknown>, required: string[]) => unknown; str: (desc?: string) => unknown; num: (desc?: string) => unknown },
+  getCur: () => ActiveTurnBindings,
+  fallbackTempDir: string,
+) {
+  return {
+    name: "bash",
+    label: "Read-Only Sandboxed Shell",
+    loadMode: "essential",
+    description: "Execute a read-only verification command in an OS-sandboxed shell (workspace writes denied; scratch files permitted under $TMPDIR).",
+    parameters: kit.obj({ command: kit.str("Shell command to execute read-only"), timeoutSec: kit.num("Optional timeout in seconds") }, ["command"]),
+    async execute(toolCallId: string, params: any) {
+      const cur = getCur();
+      cur.touchActivity();
+      const cmd = typeof params?.command === "string" ? params.command : "";
+      if (!cmd.trim()) return { content: [{ type: "text", text: "Empty command." }], isError: true };
+      trackStageToolEvent(cur, "tool_execution_start", { toolCallId, toolName: "bash", args: params });
+      const timeoutMs = typeof params?.timeoutSec === "number" && Number.isFinite(params.timeoutSec)
+        ? Math.max(1_000, Math.min(600_000, Math.round(params.timeoutSec * 1000)))
+        : 120_000;
+      const execRes = await execReadOnlySandboxedBash({
+        command: cmd,
+        cwd: cur.stepCtx.cwd,
+        stageTempDir: cur.stageTempDir ?? fallbackTempDir,
+        timeoutMs,
+        signal: cur.stepCtx.signal,
+      });
+      cur.touchActivity();
+      const resPayload = {
+        content: [{ type: "text", text: execRes.output || `(exit ${execRes.exitCode})` }],
+        details: { exitCode: execRes.exitCode, sandboxed: execRes.sandboxed },
+        ...(execRes.exitCode !== 0 ? { isError: true } : {}),
+      };
+      trackStageToolEvent(cur, "tool_execution_end", {
+        toolCallId, toolName: "bash", args: params, result: resPayload, output: execRes.output, exitCode: execRes.exitCode,
+      });
+      return resPayload;
+    },
+  };
 }

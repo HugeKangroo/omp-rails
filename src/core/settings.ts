@@ -2,12 +2,29 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { canRoleDispatch, isRoleReadOnly, roleAllowsBash } from "./policy.ts";
-import { ROLE_THINKING_LEVELS, type EnhanceSettings, type FlowRoutingMode, type RoleSpec, type RoleThinkingLevel, type SoloBlindCritiqueMode, type UsageSummary } from "./types.ts";
+import {
+  RIGOR_MODES, ROLE_THINKING_LEVELS,
+  type EnhanceSettings, type FlowRoutingMode, type RigorMode, type RoleSpec,
+  type RoleThinkingLevel, type SoloBlindCritiqueMode, type UsageSummary,
+} from "./types.ts";
 
 export const PLUGIN_NAME = "omp-enhance";
+export const PUBLIC_ENHANCE_SETTING_KEYS = ["defaultRole", "rigor", "brainModel", "workerModel", "flowMaxCostUsd"] as const;
+export type PublicEnhanceSettingKey = (typeof PUBLIC_ENHANCE_SETTING_KEYS)[number];
+export const RIGOR_POLICY_DEFAULTS: Readonly<Record<RigorMode, {
+  soloBlindCritiqueMode: SoloBlindCritiqueMode;
+  flowMaxRepairRounds: number;
+  supervisorInitialDelaySec: number;
+  escalateToBrainAfterFailures: number;
+}>> = {
+  fast: { soloBlindCritiqueMode: "auto", flowMaxRepairRounds: 1, supervisorInitialDelaySec: 45, escalateToBrainAfterFailures: 2 },
+  balanced: { soloBlindCritiqueMode: "auto", flowMaxRepairRounds: 2, supervisorInitialDelaySec: 30, escalateToBrainAfterFailures: 2 },
+  strict: { soloBlindCritiqueMode: "always", flowMaxRepairRounds: 3, supervisorInitialDelaySec: 20, escalateToBrainAfterFailures: 1 },
+};
 export const OMP_MODEL_ROLE_IDS = ["default", "smol", "slow", "vision", "plan", "commit", "tiny", "memory", "task", "advisor", "widget", "image", "web", "speech", "dictation", "judge"] as const;
 
 const MODEL_ROLE_SET = new Set<string>(OMP_MODEL_ROLE_IDS);
+const RIGOR_MODE_SET = new Set<string>(RIGOR_MODES);
 const THINKING_SET = new Set<string>(ROLE_THINKING_LEVELS);
 const EXPLICIT_THINKING_SET = new Set<string>(ROLE_THINKING_LEVELS.filter((level) => level !== "inherit"));
 const ROUTING_MODES = new Set<string>(["ask", "auto", "manual"]);
@@ -28,7 +45,7 @@ export function resolveDefaultRoleId(roles: ReadonlyMap<string, RoleSpec>, setti
 }
 
 export const DEFAULT_ENHANCE_SETTINGS: EnhanceSettings = {
-  defaultRole: null, showStatusBar: true, supervisorEnabled: true, supervisorModel: "@advisor",
+  defaultRole: null, rigor: "balanced", showStatusBar: true, supervisorEnabled: true, supervisorModel: "@advisor",
   supervisorThinking: "inherit", supervisorInitialDelaySec: 30, flowMaxRepairRounds: 2, flowRoutingMode: "auto",
   brainModel: "", workerModel: "", escalateToBrainAfterFailures: 2, enabledPacks: [],
   flowMaxCostUsd: 0, flowMaxWallClockSec: 0,
@@ -108,6 +125,19 @@ function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: st
     else if (r.defaultRole === true) { target.defaultRole = "coordinator"; applied.push("defaultRole"); }
     else if (typeof r.defaultRole === "string") { const t = r.defaultRole.trim(), low = t.toLowerCase(); target.defaultRole = DEFAULT_ROLE_OFF.has(low) ? null : DEFAULT_ROLE_ON.has(low) ? "coordinator" : t; applied.push("defaultRole"); }
     else onWarning?.(`Ignored invalid setting "defaultRole": ${JSON.stringify(r.defaultRole)}.`);
+  }
+  if (r.rigor !== undefined) {
+    const low = typeof r.rigor === "string" ? r.rigor.trim().toLowerCase() : "";
+    if (low && RIGOR_MODE_SET.has(low)) {
+      const mode = low as RigorMode;
+      const derived = RIGOR_POLICY_DEFAULTS[mode];
+      target.rigor = mode;
+      target.soloBlindCritiqueMode = derived.soloBlindCritiqueMode;
+      target.flowMaxRepairRounds = derived.flowMaxRepairRounds;
+      target.supervisorInitialDelaySec = derived.supervisorInitialDelaySec;
+      target.escalateToBrainAfterFailures = derived.escalateToBrainAfterFailures;
+      applied.push("rigor", "soloBlindCritiqueMode", "flowMaxRepairRounds", "supervisorInitialDelaySec", "escalateToBrainAfterFailures");
+    } else onWarning?.(`Ignored invalid setting "rigor": ${JSON.stringify(r.rigor)}.`);
   }
   const showBar = parseBoolSetting("showStatusBar", r.showStatusBar, onWarning); if (showBar !== undefined) { target.showStatusBar = showBar; applied.push("showStatusBar"); }
   const supOn = parseBoolSetting("supervisorEnabled", r.supervisorEnabled, onWarning); if (supOn !== undefined) { target.supervisorEnabled = supOn; applied.push("supervisorEnabled"); }
