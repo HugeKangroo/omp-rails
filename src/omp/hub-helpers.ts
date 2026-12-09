@@ -1,3 +1,4 @@
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { formatExternalSource } from "../core/external-sources.ts";
 import { isActiveFlowStatus } from "../core/flow-recovery.ts";
 import { verifyArtifactDigest } from "../core/fs.ts";
@@ -57,7 +58,7 @@ export function emitWorkspaceMessage(pi: any, ctx: any, text: string, options?: 
     try {
       mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
       appendFileSync(outPath, outPayload.endsWith("\n") ? outPayload : `${outPayload}\n`, "utf8");
-    } catch {}
+    } catch (error) { recordDiagnostic("hub:cmd_out", `Failed to append OMP_ENHANCE_CMD_OUT at ${outPath}`, { error }); }
   }
   try {
     const excludeFromContext = options?.excludeFromContext ?? true;
@@ -67,7 +68,7 @@ export function emitWorkspaceMessage(pi: any, ctx: any, text: string, options?: 
     } else {
       ctx?.ui?.notify?.(text, "info");
     }
-  } catch {}
+  } catch (error) { recordDiagnostic("hub:emit", "Failed to emit workspace message", { error }); }
 }
 
 export function collectWaitingNodes(
@@ -169,7 +170,7 @@ export function resolveVerifyFollowupContext(targetWs: ManagedWorkspace, verifyF
       for (const att of ms.reuseAttestations ?? []) {
         if (att.toRev === curRev) { const hid = ms.nodes?.[att.nodeId]?.lastHandoff?.id; if (hid) reusedIds.add(hid); }
       }
-    } catch {}
+    } catch (error) { recordDiagnostic("hub:followup", `Corrupt machineStateJson on verifyFromFlowId ${verifyFromFlowId}`, { cwd: targetWs.cwd, error }); }
   }
   const active = filterActiveRevisionEnvelopes(dedupeEnvelopes([...persistedHandoffs, ...snap.stages.map((s) => s.envelope)]), mandate?.rev, reusedIds);
   const allEnvs = publishedEnvelopes(cp?.machineStateJson, active);
@@ -309,7 +310,7 @@ export function formatFlowEventReport(
           "(scripts & single-source docs first; never silently edit protected files or auto-generate Skills).",
         ].join(" "));
       }
-    } catch { /* A malformed legacy receipt must not prevent persistence of the settlement. */ }
+    } catch (error) { recordDiagnostic("hub:report_audit", "Non-blocking knowledge/doc-drift hint failed during settlement report", { cwd: targetWs.cwd, error }); }
   }
   if (env?.verifiedFacts.length) {
     const shownFacts = env.verifiedFacts.slice(0, 16).map((f) => `- ${f.basis === "executor_inference" ? "[executor_inference] " : ""}${clipToolText(f.claim, 260)} (evidence: ${clipToolText(f.evidenceRef, 160)}${f.impact ? `; impact: ${clipToolText(f.impact, 160)}` : ""})`);

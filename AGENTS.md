@@ -107,8 +107,8 @@
 - **保持可读。** Bun、TypeScript 严格模式、ESM、相对导入带 `.ts`。在边界校验外部值，避免无依据的 `any` 和断言。源码单文件上限（当前 600 行）与超长行棘轮（`> 200` 字符当前上限 480，只降不升）按脚本执行，接近上限按内聚职责拆分，勿压行、关闭检查或提高阈值过关。
 - **同步契约与资源。** 增删或重命名注册工具、命令、设置项、角色字段或内置路径时，同步更新 `skills/`、`roles/`、`src/roles/serializer.ts`、`src/omp/flow-schema.ts` 与受影响的文档；严禁在代码、角色或技能文档中重新引用已移除的 `enhance_flow_*(cwd=...)`。
 - **分级验证与发布前门禁。** 修复和新功能在 `test/unit/` 补自动化覆盖：复现旧失败、保留正常对照、补受影响的组合或失败场景，不得跳过测试或削弱断言。
-  - **常规改动提交前**：运行 `bun run typecheck`、`bun run check:loc` 与全量 `test/unit`（`bun run check`；长跑环境可按独立临时 `OMP_ENHANCE_HOME` 分片并行执行全量文件，避免系统休眠误超时）。
-  - **涉及宿主边界、工具 Schema、生命周期、权限暂停、持久化或打包路径的改动**：提交前**必须额外运行 `bun run check:e2e`**（零 API 费用真实 OMP RPC 5 场景门禁，覆盖默认关闭无侵入、等待回复恢复、单活跃任务拦截与上下文上限、断点授权真人放行，以及 `bun pm pack` 洁净室解包 → `omp plugin link/doctor` → 无 `-e` 自动发现）。
+  - **常规改动提交前**：运行 `bun run typecheck`、`bun run check:loc`、`bun run check:quality` 与全量 `test/unit`（`bun run check`；长跑环境可按独立临时 `OMP_ENHANCE_HOME` 分片并行执行全量文件，避免系统休眠误超时）。
+  - **涉及宿主边界、工具 Schema、生命周期、权限暂停、持久化或打包路径的改动**：提交前**必须额外运行 `bun run check:e2e`**（零 API 费用真实 OMP RPC 9 场景门禁，覆盖默认关闭无侵入、等待回复恢复、单活跃任务拦截与上下文上限、断点授权真人放行、`bun pm pack` 洁净室解包与无 `-e` 自动发现、Git 实机 `/pause` 与 worktree 保留续跑、本地斜杠命令与 Turn 1→2 澄清零孤儿 hold、发布中途崩溃恢复与撤回自动回收死租约，以及运行中动态 DAG 扩图、并行 join 与局部修订复用）。
   - 若子 shell 缺少 `bun`/`omp`，先显式配置 `PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"` 并核对 `omp --version`。专项验证与真实计费调用边界见[开发与验证](docs/development.md)。
 - **控制知识腐烂与信息堆积。** 维护 `AGENTS.md` 与 `docs/` 遵循“瘦地图 + 单一真源 + 证据先行”：`AGENTS.md` 只保留跨任务硬规则与精准触发指针，删除不改变模型行为的空话（No-Op Test）；禁止未经对齐写入推测性结论，或把同一事实重复堆积在多份文档中；新增/修改 `AGENTS.md`、`CLAUDE.md` 及受管规范须附可核查依据并经真人确认，沉淀顺序遵循「脚本/校验 → 单一真源文档 → 瘦 `AGENTS.md` 指针 → 极少数交互 SOP」。
 - **交付可复查。** 同步受影响的文档。说明改动、验证条件、结果、未验证项和残余风险。无法执行门禁时说明阻碍，不能宣称已通过。自动化、真实宿主 RPC、人工终端审查与真实云端模型验收各自注明，互不替代。

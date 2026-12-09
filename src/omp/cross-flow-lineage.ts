@@ -1,6 +1,7 @@
 import { publishedEnvelopes } from "../flow/delivery-verify.ts";
 import { publishedDeliveryIssues } from "../flow/delivery-target.ts";
 import path from "node:path";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { snapshotSinglePathSync, verifyArtifactDigest, normalizeRelPath } from "../core/fs.ts";
 import type { OutboxRecord } from "../core/store.ts";
 import { isGateEnvelope, type FlowMachineState, type HandoffEnvelope, type PersistedFlowCheckpoint, type VerificationCheckItem } from "../core/types.ts";
@@ -26,7 +27,7 @@ function loadCheckpointActiveEnvelopes(targetWs: ManagedWorkspace, cp: Persisted
     try {
       const ms = JSON.parse(cp.machineStateJson) as FlowMachineState, curRev = mandate?.rev ?? ms.reconciledMandateRev ?? 1;
       for (const att of ms.reuseAttestations ?? []) if (att.toRev === curRev) { const hid = ms.nodes?.[att.nodeId]?.lastHandoff?.id; if (hid) reusedIds.add(hid); }
-    } catch {}
+    } catch (err) { recordDiagnostic("lineage:machine-json", `Failed to parse machineStateJson for "${cp.flowId}"`, { cwd: targetWs.cwd, error: err }); }
   }
   const seen = new Set<string>(), deduped: HandoffEnvelope[] = [];
   for (const e of [...persisted, ...snap.stages.map((s) => s.envelope)]) if (e && !seen.has(e.id)) { seen.add(e.id); deduped.push(e); }

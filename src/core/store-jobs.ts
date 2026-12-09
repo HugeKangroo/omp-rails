@@ -1,4 +1,5 @@
 import { jobSignalTarget, readJobExit } from "./job-process.ts";
+import { recordDiagnostic } from "./diagnostics.ts";
 import { hashFileSync } from "./fs.ts";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -102,7 +103,7 @@ function collectCommandInputFileDigests(command: string, cwd: string, declaredIn
           if (!written.has(cand)) tryAdd(cand, scriptDir) ?? tryAdd(cand, root);
         }
       }
-    } catch {}
+    } catch (error) { recordDiagnostic("jobs:input_scan", `Failed scanning script ${sf}`, { cwd: root, error }); }
   }
   // Transitive scan (up to depth 2) for workspace paths referenced inside manifest/config inputs (e.g. manifest.json -> subtitles.txt), ignoring output keys.
   const MANIFEST_OUTPUT_KEY_RE = /^(?:output|out|out_?file|output_?path|dest(?:ination)?|target|report|artifact|log_?file|log|result)(?:_?(?:file|path|dir|video|audio|image|csv|json|txt))?$/i;
@@ -126,7 +127,7 @@ function collectCommandInputFileDigests(command: string, cwd: string, declaredIn
           }
         };
         let parsedJson: unknown;
-        if (rel.toLowerCase().endsWith(".json")) { try { parsedJson = JSON.parse(body); } catch {} }
+        if (rel.toLowerCase().endsWith(".json")) { try { parsedJson = JSON.parse(body); } catch (error) { recordDiagnostic("jobs:manifest", `Non-JSON manifest ${rel}`, { cwd: root, error }); } }
         if (parsedJson !== undefined) {
           const walkJson = (node: unknown, outCtx: boolean, d = 0): void => {
             if (d > 8 || unbounded || node == null) return;
@@ -142,7 +143,7 @@ function collectCommandInputFileDigests(command: string, cwd: string, declaredIn
             if (unbounded) break;
           }
         }
-      } catch {}
+      } catch (error) { recordDiagnostic("jobs:manifest", `Failed scanning manifest ${rel}`, { cwd: root, error }); }
     }
   }
   return { files: [...seen.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([p, digest]) => ({ path: p, digest })), unbounded };

@@ -142,7 +142,7 @@ export async function executeDelegatedWorkPackage(input: {
         text: `[Host WorkPackage Receipt ${receiptId ?? "unverified"}] pkg=${workPackageId ?? targetRole.id} role=${targetRole.id} status=${wpRes.status} verdict=${rec.verdict}${artNote}`,
         metadata: { ...(receiptId ? { receiptId } : {}), ...(workPackageId ? { workPackageId } : {}), ...(replacesPackageId?.trim() ? { replacesPackageId: replacesPackageId.trim() } : {}), targetRole: targetRole.id, status: wpRes.status, verdict: rec.verdict, ...(wpRes.envelope?.id ? { handoffId: wpRes.envelope.id } : {}) },
       });
-    } catch {}
+    } catch (error) { recordDiagnostic("delegation:board", "WorkPackage receipt board append failed", { cwd: cur.stepCtx.cwd, error }); }
   }
   return {
     isError: !wpRes.ok,
@@ -309,7 +309,7 @@ export async function executeSpawnSubagentsBatch(input: {
           childNodeIds: batchRes.workPackageNodeIds,
         },
       });
-    } catch {}
+    } catch (error) { recordDiagnostic("delegation:board", "LocalSwarm receipt board append failed", { cwd: cur.stepCtx.cwd, error }); }
   }
 
   return {
@@ -453,7 +453,7 @@ export async function maybeEscalateSessionToBrain(input: {
           nodeId: cur.stepCtx.nodeId ?? null, kind: "system", speaker: "orchestrator", target: cur.stepCtx.role.id,
           text: `[Orchestrator Escalation] Hot-switched ${currentModelLabel} → ${nextLabel} ${triggerDesc}.`,
         });
-      } catch {}
+      } catch (error) { recordDiagnostic("delegation:board", "Escalation board append failed", { cwd: cur.stepCtx.cwd, error }); }
       appendDecisionTrailRow(cur.stepCtx.projectCwd ?? cur.stepCtx.cwd, cur.stepCtx.flowId, {
         phase: "escalate", decision: `hot_switch:${cur.stepCtx.nodeId ?? cur.stepCtx.role.id}`, why: reason,
         evidence: `stage:${cur.stageId}`, result: `${currentModelLabel} -> ${nextLabel}`,
@@ -475,7 +475,7 @@ export function createStageTempDir(flowId: string | null | undefined, stageId: s
 
 export function cleanupStageTempDir(dir: string | null | undefined): void {
   if (!dir) return;
-  try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  try { rmSync(dir, { recursive: true, force: true }); } catch (error) { recordDiagnostic("delegation:cleanup", `Failed to clean stage temp dir ${dir}`, { error }); }
 }
 
 export function resolveWarmSessionToolNames(input: {

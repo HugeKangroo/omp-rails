@@ -8,7 +8,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { recordDiagnostic } from "./diagnostics.ts";
+import { recordDiagnostic, runWithDiagnostic } from "./diagnostics.ts";
 import {
   openProxyNoticeInbox, BOARD_SCHEMA_INDEX, BOARD_SCHEMA_TABLE, findActiveProjectLeaseRow, findFlowCheckpointByMandateQuery, findFlowLeaseRow,
   getFlowSummaryRevisionQuery, GRAPH_COLUMN_MIGRATIONS, listActiveLeasesQuery, listBoardEventsQuery, listOpenActionableCheckpointsQuery,
@@ -101,7 +101,7 @@ export class EnhanceStore {
     const dir = path.dirname(this.dbPath);
     mkdirSync(dir, { recursive: true });
     if (path.basename(dir) === ".omp-enhance") {
-      try { const gi = path.join(dir, ".gitignore"); if (!existsSync(gi)) writeFileSync(gi, "*\n", "utf8"); } catch {}
+      runWithDiagnostic("store:gitignore", "Write .omp-enhance/.gitignore", () => { const gi = path.join(dir, ".gitignore"); if (!existsSync(gi)) writeFileSync(gi, "*\n", "utf8"); });
     }
     const maxInitAttempts = busyTimeoutMs > 50 ? 12 : 1;
     let lastErr: unknown;
@@ -515,7 +515,8 @@ export class EnhanceStore {
     if (!db) return fallback;
     if (!nonBlocking) return db.transaction(() => fn(db)).immediate();
     db.exec("PRAGMA busy_timeout = 0");
-    try { return db.transaction(() => fn(db)).immediate(); } finally { try { db.exec("PRAGMA busy_timeout = 5000"); } catch {} }
+    try { return db.transaction(() => fn(db)).immediate(); }
+    finally { runWithDiagnostic("store:pragma", "Restore busy_timeout", () => db.exec("PRAGMA busy_timeout = 5000")); }
   }
   confirmOutboxDelivered(claimerId: string, items: ReadonlyArray<{ flowId: string; settlementKey: string; recipientSessionId?: string | null }>, waitingGuard?: WaitingGuardPatch, opts?: { nonBlocking?: boolean }): number {
     return this.runImmediateWrite(opts?.nonBlocking, 0, (db) => confirmOutboxDeliveredTx(db, { claimerId, items, ts: nowIso(), ...(waitingGuard ? { waitingGuard } : {}) }));

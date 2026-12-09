@@ -158,7 +158,7 @@ export function hashFileSync(fullPath: string, maxStreamHashBytes = MAX_STREAM_H
     }
     return { sha256, byteSize: totalRead, digestKind: "sha256" };
   } catch { return null; }
-  finally { if (fd !== null) { try { closeSync(fd); } catch {} } }
+  finally { if (fd !== null) { try { closeSync(fd); } catch (err) { recordDiagnostic("fs:close", `Failed to close fd for "${fullPath}"`, { error: err }); } } }
 }
 
 function recordFile(snapshot: Map<string, SnapshotEntry>, cwd: string, rel: string, limit: number, now: number) {
@@ -278,7 +278,7 @@ export function verifyArtifactDigest(
   const live = snapshotSinglePathSync(fullPath, metadata ? -1 : Infinity);
   if (!live) {
     try { if (!lstatIfPresent(fullPath)) return { ok: false, reason: "missing" }; }
-    catch { /* Preserve other read errors. */ }
+    catch (err) { recordDiagnostic("fs:verify_digest", `Failed to lstat "${fullPath}"`, { error: err }); }
     return { ok: false, reason: "unreadable" };
   }
   const actual = { actualDigest: live.sha256, actualKind: live.digestKind, byteSize: live.byteSize };
@@ -321,17 +321,18 @@ export function hasExplicitSkillWriteGrant(permissions: Pick<RolePermissions, "g
 export function snapshotConfigIntegrity(cwd: string): Map<string, SnapshotEntry> {
   const integrity = new Map<string, SnapshotEntry>(), nowMs = Date.now();
   for (const relFile of [".omp/plugin-overrides.json", ".omp/enhance.yaml", ".omp/enhance.yml"]) {
-    const full = path.join(cwd, relFile); if (!existsSync(full)) continue;
-    try { const t = readlinkSync(full); integrity.set(relFile, { sha256: `symlink:${t}`, byteSize: Buffer.byteLength(t), digestKind: "symlink" }); continue; } catch {}
-    const h = hashFileSync(full, MAX_STREAM_HASH_BYTES, nowMs); if (h) integrity.set(relFile, h);
+    const h = snapshotSinglePathSync(path.join(cwd, relFile), MAX_STREAM_HASH_BYTES, nowMs);
+    if (h) integrity.set(relFile, h);
   }
   const walkRoles = (dir: string): void => {
     let entries; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
-      const full = path.join(dir, e.name), rel = normalizeRelPath(path.relative(cwd, full));
-      if (e.isSymbolicLink()) { try { const t = readlinkSync(full); integrity.set(rel, { sha256: `symlink:${t}`, byteSize: Buffer.byteLength(t), digestKind: "symlink" }); } catch {} }
-      else if (e.isDirectory()) walkRoles(full);
-      else if (e.isFile()) { const h = hashFileSync(full, MAX_STREAM_HASH_BYTES, nowMs); if (h) integrity.set(rel, h); }
+      const full = path.join(dir, e.name);
+      if (e.isDirectory() && !e.isSymbolicLink()) { walkRoles(full); continue; }
+      if (e.isFile() || e.isSymbolicLink()) {
+        const h = snapshotSinglePathSync(full, MAX_STREAM_HASH_BYTES, nowMs);
+        if (h) integrity.set(normalizeRelPath(path.relative(cwd, full)), h);
+      }
     }
   };
   const rolesDir = path.join(cwd, ".omp", "roles"); if (existsSync(rolesDir)) walkRoles(rolesDir);

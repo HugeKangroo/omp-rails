@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { recordDiagnostic, runWithDiagnostic } from "../core/diagnostics.ts";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { getReadOnlyIsolationMode } from "../core/sandbox.ts";
@@ -36,7 +37,7 @@ export function listBundledSkills(skillsDir = BUNDLED_SKILLS_DIR): BundledSkillD
       const disableModelInvocation = /^disable-model-invocation:\s*true\b/im.test(meta);
       out.push({ name, description, disableModelInvocation, body, filePath });
     }
-  } catch {}
+  } catch (error) { recordDiagnostic("commands:skills", `Failed reading bundled skills from ${skillsDir}`, { error }); }
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -119,7 +120,7 @@ function renderCoordStatusCard(
 
   for (const t of targets) {
     const w = hub.getWorkspace(t.cwd, ctx);
-    if (!w.store.isClosed()) { try { reconcileJobs(w.store); } catch {} }
+    if (!w.store.isClosed()) runWithDiagnostic("commands:reconcile", "Reconcile jobs", () => reconcileJobs(w.store), w.cwd);
     const snap = hub.getEffectiveSnapshot(w);
     const summary = summaryByCwd.get(w.cwd);
     const pendingTag = summary?.deliveryState === "pending_verification" ? " [待验证]" : "";

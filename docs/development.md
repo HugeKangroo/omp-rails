@@ -17,8 +17,9 @@
 | 命令 | 可以证明什么 | 限制和副作用 |
 | --- | --- | --- |
 | `bun run typecheck` | 按 [tsconfig](../tsconfig.json) 检查 src、test 和 scripts | 无法证明运行时外部输入符合类型 |
-| `bun run check:loc` | 检查静态分层、权限内核收口、内置角色 YAML 可满足性、已移除参数防漂移与体量约束 | 下节列出人工审查范围 |
-| `bun run check:e2e` | 零 API 费用的真实 OMP RPC 5 场景发布烟测（本机 loopback 确定性模型）：① 默认关闭原生无侵入；② TypeBox 严格 Schema + `start → waiting_input → reply → resume → completed` + L1 载荷上限与单条 conditioning 块；③ 单活跃任务拦截 + `cancel` + 上下文体量上限；④ 越界写入断点授权暂停 + 真人放行原位续跑；⑤ `bun pm pack` 洁净室解包 → `omp plugin link` & `omp plugin doctor` → 无 `-e` 自动发现加载并完成真实 Flow | 不验证真实云端模型推理质量、实时人工终端肉眼交互与多窗交互 |
+| `bun run check:loc` | 检查静态分层、AST 零运行时循环、权限内核收口、领域校验外壳隔离、内置角色 YAML 可满足性、已移除参数防漂移与体量约束 | 下节列出人工审查范围 |
+| `bun run check:quality` | AST 代码质量与品味棘轮门禁（总行数、高压文件、超大函数、高分支函数、空 `catch {}`、胖类 `>= 10` 字段），上限只降不升 | 不替代逻辑正确性与运行时行为测试 |
+| `bun run check:e2e` | 零 API 费用的真实 OMP RPC 9 场景发布烟测（本机 loopback 确定性模型）：① 默认关闭原生无侵入；② TypeBox 严格 Schema + `start → waiting_input → reply → resume → completed` + L1 载荷上限与单条 conditioning 块；③ 单活跃任务拦截 + `cancel` + 上下文体量上限；④ 越界写入断点授权暂停 + 真人放行原位续跑；⑤ `bun pm pack` 洁净室解包 → `omp plugin link` & `omp plugin doctor` → 无 `-e` 自动发现加载并完成真实 Flow；⑥ Git 实机 `/pause` 保留 worktree → 续跑 → 落盘；⑦ 本地斜杠命令与 Turn 1→2 澄清零孤儿 hold；⑧ 发布中途崩溃阻断盲目续跑与撤回自动回收死租约；⑨ 运行中动态 DAG `patch` 扩图 + 并行 `join` + 局部修订复用 | 不验证真实云端模型推理质量、实时人工终端肉眼交互与多窗交互 |
 | `bun test test/unit/某文件.test.ts`、`bun run test` | 分别执行指定文件、整个 test/unit | 目录里既有单元测试，也有真实进程、Git、SQLite 和宿主测试 |
 | `bun run check` | 依次执行类型、静态和全套测试 | 提交前运行，任一失败要定位。单项绿灯不能替代整套结果 |
 | `bun run probe:phase0` | 探测本机公开 SDK、注册表、账号存储对象及隔离会话创建与释放 | 会启动本机 OMP。不能证明账号能成功请求模型 |

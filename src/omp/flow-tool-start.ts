@@ -1,3 +1,4 @@
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { isActiveFlowStatus } from "../core/flow-recovery.ts";
 import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
 import { evaluateGraphCapabilityPreflight, evaluateStartPreflight } from "./flow-preflight.ts";
@@ -213,7 +214,8 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     );
   } catch (startErr) {
     if (!targetWs.room.hasActiveLeaseOwnership() || targetWs.room.getSnapshot().flowId !== flowId) {
-      try { targetWs.store.releaseProjectFlowLease(flowId, preflightLease.leaseToken); } catch {}
+      try { targetWs.store.releaseProjectFlowLease(flowId, preflightLease.leaseToken); }
+      catch (err) { recordDiagnostic("flow-start:lease", `Failed to release preflight lease for "${flowId}"`, { cwd: targetWs.cwd, error: err }); }
     }
     throw startErr;
   }

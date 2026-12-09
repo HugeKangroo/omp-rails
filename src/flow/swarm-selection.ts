@@ -39,6 +39,29 @@ export function excludedBatchNodes(state: FlowMachineState): Set<string> {
   return excluded;
 }
 
+// Unified join="any" loser rule shared by local subgraph patches and top-level DAG joins.
+// Unreplaced blocked single work_packages and judge/all batches are never ignored.
+export function collectIgnorableJoinLosers(state: FlowMachineState): Set<string> {
+  const ignored = new Set<string>();
+  for (const pkg of Object.values(state.workPackages ?? {})) {
+    if (pkg.joinPolicy === "any" && pkg.status === "completed") {
+      for (const nid of pkg.nodeIds) if (state.nodes[nid]?.status !== "succeeded") ignored.add(nid);
+    }
+  }
+  const specById = new Map(state.spec.nodes.map((n) => [n.id, n]));
+  for (const spec of state.spec.nodes) {
+    if (spec.join !== "any" || state.nodes[spec.id]?.status !== "succeeded") continue;
+    const wonGroups = new Set(spec.dependsOn.filter((d) => state.nodes[d]?.status === "succeeded").map((d) => specById.get(d)?.parentGroupId).filter((g): g is string => Boolean(g)));
+    for (const dep of spec.dependsOn) {
+      if (state.nodes[dep]?.status === "succeeded") continue;
+      ignored.add(dep);
+      const grp = specById.get(dep)?.parentGroupId;
+      if (grp && !wonGroups.has(grp)) for (const n of taskNodes(state, grp)) if (state.nodes[n.id]?.status !== "succeeded") ignored.add(n.id);
+    }
+  }
+  return ignored;
+}
+
 export function selectedSources(state: FlowMachineState, spec: FlowNodeSpec): Record<string, string> {
   const pkg = spec.workPackageId && state.workPackages?.[spec.workPackageId];
   if (!pkg || !pkg.batch) {

@@ -55,7 +55,6 @@ export function planBatch(state: FlowMachineState, req: SubagentBatchRequest, pa
   const { localSwarm } = resolveSoloHarnessSpec(parent);
   if (!localSwarm.enabled || !localSwarm.joinPolicies.includes(req.join)) return fail("invalid_requester", "Local swarm policy forbids this request.");
   const batchId = `wp-${seq}-batch`, judgeId = req.join === "judge" ? `${batchId}-judge` : undefined;
-  const opts = { allowSameRoleFork: localSwarm.allowSameRoleFork };
   const patchRoles = new Map<string, RoleSpec>();
   const tasks = [];
   for (const task of req.tasks) {

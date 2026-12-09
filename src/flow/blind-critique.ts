@@ -4,7 +4,7 @@ import type { StageUsage } from "./usage-ledger.ts";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import { recordDiagnostic } from "../core/diagnostics.ts";
+import { recordDiagnostic, runWithDiagnostic } from "../core/diagnostics.ts";
 import { isWorkPackageNodeSpec, type FlowMachineState, type FlowNodeSpec } from "../core/graph-types.ts";
 import { canRoleDispatch, isInternalRole, isRoleReadOnly } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
@@ -85,7 +85,7 @@ export function estimateChangedLines(
   if (changedPaths.length === 0) return 0;
   let total = 0;
   const accounted = new Set<string>();
-  try {
+  runWithDiagnostic("critique:git_numstat", "git diff --numstat failed; falling back to line scan", () => {
     const out = execFileSync("git", ["diff", "--numstat", "HEAD", "--", ...changedPaths.slice(0, 32)], {
       cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000,
     });
@@ -95,21 +95,19 @@ export function estimateChangedLines(
       total += Number(m[1]) + Number(m[2]);
       accounted.add(m[3]!);
     }
-  } catch {}
+  }, cwd);
   for (const rel of changedPaths.slice(0, 32)) {
     const norm = rel.replaceAll("\\", "/");
     if (accounted.has(rel) || accounted.has(norm)) continue;
-    // Without Git diff, counting the entire pre-existing prose document exaggerates small edits.
     if (existingPaths?.has(norm) && isPlainProseDocPath(norm)) continue;
     const abs = path.resolve(cwd, rel);
     if (!existsSync(abs)) continue;
-    try {
+    runWithDiagnostic("critique:line_scan", `Failed scanning changed file ${rel}`, () => {
       const st = statSync(abs);
-      if (!st.isFile() || st.size > MAX_LINE_SCAN_BYTES) continue;
+      if (!st.isFile() || st.size > MAX_LINE_SCAN_BYTES) return;
       const buf = readFileSync(abs);
-      if (buf.includes(0)) continue;
-      total += buf.toString("utf8").split("\n").length;
-    } catch {}
+      if (!buf.includes(0)) total += buf.toString("utf8").split("\n").length;
+    }, cwd);
   }
   return total;
 }
@@ -249,22 +247,18 @@ export function captureDiffExcerpt(cwd: string, changedPaths: readonly string[])
   const coveredInDiff = new Set<string>();
   let usedChars = 0;
 
-  try {
+  runWithDiagnostic("critique:git_diff", "git diff HEAD unavailable; using file previews", () => {
     const out = execFileSync("git", ["diff", "HEAD", "--", ...changedPaths.slice(0, 16)], {
       cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000,
     }).trim();
-    if (out) {
-      for (const m of out.matchAll(/^diff --git a\/(.+?) b\/(.+)$/gm)) {
-        coveredInDiff.add(m[1]!.replaceAll("\\", "/"));
-        coveredInDiff.add(m[2]!.replaceAll("\\", "/"));
-      }
-      const clipped = out.length > MAX_DIFF_EXCERPT_CHARS
-        ? `${out.slice(0, MAX_DIFF_EXCERPT_CHARS)}\n...(truncated)`
-        : out;
-      sections.push(clipped);
-      usedChars += clipped.length;
+    if (!out) return;
+    for (const m of out.matchAll(/^diff --git a\/(.+?) b\/(.+)$/gm)) {
+      coveredInDiff.add(m[1]!.replaceAll("\\", "/"));
+      coveredInDiff.add(m[2]!.replaceAll("\\", "/"));
     }
-  } catch { /* non-Git workspace or missing HEAD; fall through to direct file previews */ }
+    const clipped = out.length > MAX_DIFF_EXCERPT_CHARS ? `${out.slice(0, MAX_DIFF_EXCERPT_CHARS)}\n...(truncated)` : out;
+    sections.push(clipped); usedChars += clipped.length;
+  }, cwd);
 
   // Include newly created untracked files (invisible to `git diff HEAD`) and non-Git changed files.
   const uncovered = changedPaths

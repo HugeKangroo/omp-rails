@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   directRef, flowRefPrefix, pinPreview, previewBranches, readUndo, safeToken, sameUndo, type UndoPair,
 } from "./change-refs.ts";
+import { runWithDiagnostic } from "../core/diagnostics.ts";
 import { DEFAULT_SKIP_DIRS } from "../core/git-files.ts";
 import { snapshotSinglePathSync } from "../core/fs.ts";
 import type { ArtifactRecord, PersistedFlowCheckpoint } from "../core/types.ts";
@@ -165,12 +166,12 @@ function captureOrGetBaseRef(gitRoot: string, flowId: string): string {
     if (!ct.ok || !ct.stdout) throw new Error(`git commit-tree failed: ${ct.stderr}`);
     git(gitRoot, ["update-ref", baseRef, ct.stdout]);
     return ct.stdout;
-  } finally { try { rmSync(tmpIndex, { force: true }); } catch {} }
+  } finally { runWithDiagnostic("worktree:cleanup", `Remove tmp index ${tmpIndex}`, () => rmSync(tmpIndex, { force: true }), gitRoot); }
 }
 function removeWorktreeSafe(gitRoot: string, wtPath: string): void {
   if (!existsSync(wtPath)) return;
   runGit(gitRoot, ["worktree", "remove", "--force", wtPath]);
-  try { rmSync(wtPath, { recursive: true, force: true }); } catch {}
+  runWithDiagnostic("worktree:cleanup", `Remove worktree dir ${wtPath}`, () => rmSync(wtPath, { recursive: true, force: true }), gitRoot);
 }
 
 export function createGitWorktreeManager(): WorktreeManagerLike {

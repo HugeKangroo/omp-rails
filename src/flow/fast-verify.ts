@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { lstatSync, statSync, type Stats } from "node:fs";
 import path from "node:path";
+import { runWithDiagnostic } from "../core/diagnostics.ts";
 import { docPatternAlternatives } from "../core/doc-approval.ts";
 import {
   diffSnapshots, matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath,
@@ -254,8 +255,8 @@ function runCommandAsync(
     child.stdout?.on("data", append);
     child.stderr?.on("data", append);
     const killChild = () => {
-      try { child.kill("SIGTERM"); } catch {}
-      const hard = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 1_000);
+      runWithDiagnostic("fast-verify:kill", "SIGTERM child", () => child.kill("SIGTERM"));
+      const hard = setTimeout(() => { runWithDiagnostic("fast-verify:kill", "SIGKILL child", () => child.kill("SIGKILL")); }, 1_000);
       hard.unref?.();
     };
     const timer = setTimeout(() => { timedOut = true; killChild(); }, rule.timeoutSec * 1000);

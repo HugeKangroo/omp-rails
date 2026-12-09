@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { readGateMetrics } from "./gate-metrics.ts";
 import path from "node:path";
 import { computeWorkspaceFingerprint } from "../core/fs.ts";
+import { runWithDiagnostic } from "../core/diagnostics.ts";
 import {
   isWorkPackageNodeSpec, mergeResolverId, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec,
   type MergeConflict, type ResolutionPublication, type FlowMachineState, type FlowNodeSpec, type GateNodeConfig, type GraphValidationIssue,
@@ -352,10 +353,10 @@ export async function runDeterministicGateExec(input: {
   const terminateGroup = () => {
     const pid = child.pid;
     if (pid && pid > 0) {
-      try { process.kill(-pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch {} }
+      try { process.kill(-pid, "SIGTERM"); } catch { runWithDiagnostic("gate:kill", "SIGTERM child failed", () => child.kill("SIGTERM")); }
       killTimer = setTimeout(() => {
-        try { process.kill(-pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
-        try { child.stdout?.destroy(); child.stderr?.destroy(); } catch {}
+        try { process.kill(-pid, "SIGKILL"); } catch { runWithDiagnostic("gate:kill", "SIGKILL child failed", () => child.kill("SIGKILL")); }
+        runWithDiagnostic("gate:kill", "Destroy child streams failed", () => { child.stdout?.destroy(); child.stderr?.destroy(); });
       }, 200);
       killTimer.unref?.();
     }

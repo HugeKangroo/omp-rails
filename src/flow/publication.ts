@@ -1,6 +1,7 @@
 import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { runWithDiagnostic } from "../core/diagnostics.ts";
 import { lstatIfPresent, snapshotSinglePathSync } from "../core/fs.ts";
 import { advanceReceipt, beginApply, consumeUndo, readUndo, sameUndo, type UndoPair } from "./change-refs.ts";
 import {
@@ -135,11 +136,10 @@ function writeChanges(input: Publication, verify: () => void): ApplyResult {
       return { ok: true, mainWorkspaceModified: Boolean(file) };
     } catch (err) {
       if (!writeStarted && !undo) {
-        try { consumeUndo(cwd, record); } catch { /* Fall back to preserving diagnostic receipt below if cleanup fails. */ }
+        runWithDiagnostic("publication:cleanup", "Consume undo after pre-apply abort", () => consumeUndo(cwd, record), cwd);
         return { ok: false, mainWorkspaceModified: false, error: String(err) };
       }
-      try { advanceReceipt(cwd, record, record.phase, { reason: String(err), observed: observations(cwd, changes) }); }
-      catch { /* The original intent remains durable even if recording diagnostics fails. */ }
+      runWithDiagnostic("publication:receipt", "Record failed apply diagnostics", () => advanceReceipt(cwd, record, record.phase, { reason: String(err), observed: observations(cwd, changes) }), cwd);
       return { ok: false, mainWorkspaceModified: true, error: String(err) + "。保留恢复记录，请核对后使用 /flow undo " + flowId };
     }
   };

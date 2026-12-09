@@ -150,7 +150,8 @@ omp
 
 ```sh
 bun run check          # 类型、静态分层/零循环检查和 test/unit，需本机 OMP
-bun run check:e2e      # 零费用真实 OMP RPC 发布烟测（含打包/离线安装核验）
+bun run check:quality  # AST 代码质量与品味棘轮门禁（LOC、分支、空捕获、胖类）
+bun run check:e2e      # 零费用真实 OMP RPC 9 场景发布烟测（含动态扩图与打包离线验装）
 bun run probe:phase0   # 检查 SDK 能力和会话创建、释放
 ```
 

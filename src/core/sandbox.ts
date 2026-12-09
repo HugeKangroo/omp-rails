@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
+import { runWithDiagnostic } from "./diagnostics.ts";
 
 const SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec";
 let cachedSandboxExecAvailable: boolean | null = null;
@@ -43,11 +44,7 @@ export function buildReadOnlySandboxProfile(writableTempDirs: readonly string[])
     if (!raw?.trim()) continue;
     const resolved = path.resolve(raw);
     allowedSubpaths.add(resolved);
-    try {
-      allowedSubpaths.add(realpathSync(resolved));
-    } catch {
-      // Directory may not exist yet; resolved path is still added.
-    }
+    runWithDiagnostic("sandbox:realpath", `Failed resolving realpath for ${resolved}`, () => allowedSubpaths.add(realpathSync(resolved)));
   }
   const subpathClauses = [...allowedSubpaths]
     .map((p) => `(subpath "${escapeSbplString(p)}")`)
@@ -105,8 +102,8 @@ export function execReadOnlySandboxedBash(input: ReadOnlyBashExecInput): Promise
 
     const killGroup = (): void => {
       if (child.pid && child.pid > 0) {
-        try { process.kill(-child.pid, "SIGTERM"); } catch {}
-        try { child.kill("SIGTERM"); } catch {}
+        runWithDiagnostic("sandbox:kill", "SIGTERM process group failed", () => process.kill(-child.pid!, "SIGTERM"));
+        runWithDiagnostic("sandbox:kill", "SIGTERM child failed", () => child.kill("SIGTERM"));
       }
     };
 

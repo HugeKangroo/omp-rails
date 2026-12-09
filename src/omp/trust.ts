@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { hostTrust } from "./host-adapter.ts";
 
 export interface TrustStoreData {
@@ -56,7 +57,7 @@ export function readTrustStore(filePath: string): TrustStoreData {
         Array.isArray(v) ? v.filter((it): it is string => typeof it === "string" && it.trim().length > 0) : [];
       return { version: 1, trustedProjects: toList(obj.trustedProjects), untrustedProjects: toList(obj.untrustedProjects) };
     }
-  } catch {}
+  } catch (error) { recordDiagnostic("trust:read", `Corrupt or unreadable trust store at ${filePath}`, { error }); }
   return { version: 1, trustedProjects: [], untrustedProjects: [] };
 }
 
@@ -92,7 +93,7 @@ export function detectProjectCustomizations(cwd: string): string[] {
   const rolesDir = path.join(ompDir, "roles");
   try {
     if (existsSync(rolesDir) && readdirSync(rolesDir).some((f) => /\.ya?ml$/i.test(f))) found.push(".omp/roles/*.yaml");
-  } catch {}
+  } catch (error) { recordDiagnostic("trust:detect", `Failed scanning project roles dir ${rolesDir}`, { cwd, error }); }
   for (const rel of ["plugin-overrides.json", "settings.json", "config.json", "enhance.yaml", "enhance.yml"]) {
     if (existsSync(path.join(ompDir, rel))) found.push(`.omp/${rel}`);
   }

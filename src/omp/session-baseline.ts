@@ -1,3 +1,4 @@
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { isCompanionTool, resolveRoleActiveTools } from "../core/policy.ts";
 import { extractModelSpecThinking, resolveEffectiveRoleModelSpec, resolveModelSpec } from "../core/settings.ts";
 import { modelSettingsReader } from "./host-adapter.ts";
@@ -90,7 +91,9 @@ export class SessionBaselineManager {
       await pi.setActiveTools(filtered);
       st.toolsOverridden = true;
       st.appliedTools = this.getLiveActiveToolsIfReliable(pi) ?? [...filtered];
-    } catch {}
+    } catch (err) {
+      recordDiagnostic("baseline:phase-tools", "Failed to apply phase active tools", { error: err });
+    }
   }
 
   getLiveActiveToolsIfReliable(pi: any): string[] | null {

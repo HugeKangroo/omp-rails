@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import type { EnhanceStore, PersistedFlowCheckpoint } from "../core/store.ts";
 import { markMachineStateInterrupted, projectDeadCheckpointAsInterrupted } from "../core/store-schema.ts";
 import type {
@@ -153,7 +154,7 @@ export function snapshotFromCheckpoint(cp: PersistedFlowCheckpoint, fallbackCwd?
   try {
     const parsed: unknown = JSON.parse(cp.snapshotJson);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) snap = parsed as Partial<FlowRoomSnapshot>;
-  } catch {}
+  } catch (err) { recordDiagnostic("room:snapshot-parse", `Malformed snapshotJson for Flow "${cp.flowId}"`, { cwd: cp.cwd ?? fallbackCwd, error: err }); }
   const resolvedCwd = cp.cwd ?? snap.cwd ?? fallbackCwd;
   const steers = Array.isArray(cp.userSteers)
     ? cp.userSteers.map((u) => ({ ...u }))

@@ -1,5 +1,5 @@
 import { getRoleProtectedGlobs } from "../core/authority.ts";
-import { recordDiagnostic } from "../core/diagnostics.ts";
+import { recordDiagnostic, runAsyncWithDiagnostic } from "../core/diagnostics.ts";
 import { formatExternalSource } from "../core/external-sources.ts";
 import { hasHardExitContract } from "../core/scope.ts";
 import { sanitizeConditioningText } from "../roles/conditioning.ts";
@@ -97,7 +97,7 @@ function captureConsultationReadCall(cwd: string, call: ObservedToolCall, inspec
         mkdirSync(dir, { recursive: true });
         if (!existsSync(destAbs)) copyFileSync(abs, destAbs);
         storedPath = `.omp-enhance/consult-samples/${h.sha256}${ext}`;
-      } catch {}
+      } catch (error) { recordDiagnostic("session-pool:sample", `Failed to stage consult sample ${abs}`, { cwd: resolvedRoot, error }); }
     }
     files.set(`${clean}\0${h.sha256}`, { path: clean, sha256: h.sha256, ...(storedPath ? { storedPath } : {}) });
   }
@@ -407,7 +407,7 @@ export class FlowSessionPool implements RoleSessionPoolLike {
       await this.disposeNode(flowId, nodeId);
       return { switched: false, reason: switchCheck.reason };
     }
-    try { await handle.session.abort?.(); } catch {}
+    try { await handle.session.abort?.(); } catch (error) { recordDiagnostic("session-pool:abort", `Warm session abort failed for ${nodeId}`, { cwd: handle.cwd, error }); }
     if (typeof handle.session?.setModel !== "function") return { switched: false, reason: "Child session does not support in-place setModel()." };
     try {
       await handle.session.setModel(resolved);
@@ -421,40 +421,33 @@ export class FlowSessionPool implements RoleSessionPoolLike {
       return { switched: false, reason: err instanceof Error ? err.message : String(err) };
     }
   }
+  private async disposeHandle(h: WarmSessionHandle): Promise<void> {
+    if (h.disposed) return;
+    h.disposed = true;
+    scrubWarmHandleBindings(h);
+    await runAsyncWithDiagnostic("session-pool:dispose", `Warm session dispose failed for ${h.nodeId}`, () => Promise.resolve(h.session?.dispose?.()), h.cwd);
+  }
   async disposeNode(flowId: string, nodeId: string): Promise<void> {
     const key = poolKey(flowId, nodeId), h = this.handles.get(key);
     this.checkedOut.delete(key);
     if (!h) return;
     this.handles.delete(key);
     this.stopSweepTimerIfEmpty();
-    if (h.disposed) return;
-    h.disposed = true;
-    scrubWarmHandleBindings(h);
-    try { await h.session?.dispose?.(); } catch {}
+    await this.disposeHandle(h);
   }
   async disposeFlow(flowId: string): Promise<void> {
     const prefix = `${flowId}::`, toDispose: WarmSessionHandle[] = [];
     for (const k of [...this.checkedOut]) if (k.startsWith(prefix)) this.checkedOut.delete(k);
     for (const [k, h] of this.handles) if (k.startsWith(prefix)) { this.handles.delete(k); toDispose.push(h); }
     this.stopSweepTimerIfEmpty();
-    await Promise.allSettled(toDispose.map(async (h) => {
-      if (!h.disposed) { h.disposed = true; scrubWarmHandleBindings(h); try { await h.session?.dispose?.(); } catch {} }
-    }));
+    await Promise.allSettled(toDispose.map((h) => this.disposeHandle(h)));
   }
   async disposeAll(): Promise<void> {
     const toDispose = [...this.handles.values()];
     this.handles.clear();
     this.checkedOut.clear();
     this.stopSweepTimerIfEmpty();
-    await Promise.allSettled(
-      toDispose.map(async (h) => {
-        if (!h.disposed) {
-          h.disposed = true;
-          scrubWarmHandleBindings(h);
-          try { await h.session?.dispose?.(); } catch {}
-        }
-      }),
-    );
+    await Promise.allSettled(toDispose.map((h) => this.disposeHandle(h)));
   }
 }
 
@@ -495,7 +488,7 @@ export function createChildSettingsProxy(rawSettings: any): any {
   }
   if (typeof rawSettings.overlay === "function") {
     try { return rawSettings.overlay({ "advisor.enabled": false, "memory.backend": "off", "autolearn.enabled": false }); }
-    catch { try { return rawSettings.overlay({ "advisor.enabled": false, "memory.backend": "off" }); } catch {} }
+    catch { try { return rawSettings.overlay({ "advisor.enabled": false, "memory.backend": "off" }); } catch (error) { recordDiagnostic("session-pool:overlay", "Fallback child settings overlay failed", { error }); } }
   }
   const obj = (v: unknown) => (v && typeof v === "object" ? v : {});
   return new Proxy(rawSettings as object, {

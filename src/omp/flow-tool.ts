@@ -360,7 +360,8 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         const reqFlowId = asString(params.flowId), reqCwd = asString(params.cwd);
         const sid = originWs.getSessionId(ctx);
         const nonHumanOrigin = hub.inputSync.getNonHumanTurnOrigin(sid, ctx);
-        if (nonHumanOrigin && (action === "cancel" || action === "pause" || (action === "resume" && nonHumanOrigin !== "extension"))) {
+        const patchBlocked = action === "patch" && (nonHumanOrigin === "advisor" || nonHumanOrigin === "btw");
+        if (nonHumanOrigin && (action === "cancel" || action === "pause" || patchBlocked || (action === "resume" && nonHumanOrigin !== "extension"))) {
           return toolResult({
             ok: false,
             blockedByAuthorityGuard: true,
@@ -380,7 +381,6 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
         if (action === "resume") return await resumeFlow({
           hub, originWs, ctx, params, signal, activeRole, toolResult, source: { kind: "tool", nonHumanOrigin },
         });
-
         if (action === "patch") {
           const perm = canRoleUseCompanionTool(activeRole, "enhance_flow_control", "patch");
           if (!perm.allowed) throw new Error(perm.reason);
@@ -400,10 +400,15 @@ export function registerFlowTool(registerTool: RegisterToolFn, kit: SchemaKitLik
             }, true);
           }
           const targetFlowId = reqFlowId ?? liveState.flowId;
-          const patch = parsePatchObject(params.patch);
+          const boundPatchInputId = !targetWs.store.isClosed()
+            ? targetWs.store.listOpenPendingFlowInputs(targetFlowId).find((p) => p.sessionId === sid && p.inputId === hub.inputSync.getBoundInputId(sid))?.inputId : undefined;
           const patchRes = targetWs.patchActiveFlow
-            ? await targetWs.patchActiveFlow(targetFlowId, patch, targetWs.roles)
+            ? await targetWs.patchActiveFlow(targetFlowId, parsePatchObject(params.patch), targetWs.roles)
             : { patched: false, error: `Flow "${targetFlowId}" is no longer active and could not be patched.` };
+          if (patchRes.patched && !nonHumanOrigin && !targetWs.store.isClosed()) {
+            if (boundPatchInputId) targetWs.store.resolvePendingFlowInput(targetFlowId, { sessionId: sid, inputId: boundPatchInputId, classification: "revision" });
+            hub.inputSync.resolveClarifyingInputs(sid, targetFlowId, "revision");
+          }
           return toolResult({ flowId: targetFlowId, ...patchRes }, !patchRes.patched);
         }
 

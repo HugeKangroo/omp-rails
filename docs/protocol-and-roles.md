@@ -214,7 +214,7 @@ Flow 到达 `completed` 且交付了新增、修改或删除的文件时，宿�
 
 每个项目按需创建 `.omp-enhance/state.sqlite`，启用 WAL 和外键。[存储实现](../src/core/store.ts)区分常规等待与部分交互路径的短等待。读状态时注意当前进程内存、持久化检查点和跨窗通知可能处在不同阶段。
 
-当前有 14 张业务表，基础字段与迁移见[存储结构](../src/core/store-schema.ts)，另见[目标修订](../src/core/store-mandate.ts)、[看板](../src/core/store-board.ts)、[通知](../src/core/store-outbox.ts)、[结算回执](../src/core/store-settlements.ts)和[轨迹登记](../src/core/transcript-storage.ts)。
+当前有 16 张业务表，基础字段与迁移见[存储结构](../src/core/store-schema.ts)，另见[目标修订](../src/core/store-mandate.ts)、[看板](../src/core/store-board.ts)、[通知](../src/core/store-outbox.ts)、[结算回执](../src/core/store-settlements.ts)和[轨迹登记](../src/core/transcript-storage.ts)。
 
 | 表 | 用途 |
 | --- | --- |
@@ -225,10 +225,12 @@ Flow 到达 `completed` 且交付了新增、修改或删除的文件时，宿�
 | `handoffs` | 阶段结论、证据、问题、风险、用量与关联信息 |
 | `jobs` | 跨会话长作业、进程身份、状态与幂等键 |
 | `flow_runs` | 各 Flow 检查点、执行游标、租约令牌和状态版本 |
+| `flow_workspace_baselines` | Flow 启动时的工作区基线与净变更比对依据 |
 | `project_leases` | 执行与发布作用域、持有进程、令牌、心跳和到期信息 |
 | `flow_steers` | 跨窗口追加的留言、目标角色及消费记录 |
 | `flow_pending_inputs` | 用户在途输入、分类与裁定状态 |
 | `flow_board_events` | 共享看板事件 |
+| `flow_settlement_waiters` | 显式等待本轮结算的一次性收件会话登记 |
 | `flow_settlement_outbox` | 每次运行的结算通知、冻结的提问摘要和各收件会话的送达状态。前台预留过期可被接管，原窗口须再次取得展示权才可返回完整报告。任务已取消或已开始下一轮时，先前的问题只展示历史摘要。 |
 | `flow_settlements` | 持久化任务结算回执、对应检查点版本与有序恢复依据 |
 | `transcript_files` | 登记本项目拥有的阶段轨迹文件与目录身份，限定保留清理和防重定向读取边界 |

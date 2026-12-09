@@ -458,104 +458,91 @@ function extractToolOutcomeMeta(
 }
 
 export class TurnTracker {
-  private baseline: ReadonlyMap<string, SnapshotEntry> | null = null;
-  private cursor: WorkspaceSnapshotCursor | null = null;
   onSnapshotRulesChanged?: (after: ReadonlyMap<string, SnapshotEntry>) => void;
-  private configBaseline: ReadonlyMap<string, SnapshotEntry> | null = null;
-  private lastCwd: string | null = null;
-  private readonly calls = new Map<string, ObservedToolCall>();
+  private readonly snap = {
+    baseline: null as ReadonlyMap<string, SnapshotEntry> | null,
+    cursor: null as WorkspaceSnapshotCursor | null,
+    configBaseline: null as ReadonlyMap<string, SnapshotEntry> | null,
+    lastCwd: null as string | null,
+  };
+  private readonly rec = {
+    calls: new Map<string, ObservedToolCall>(),
+    consultations: [] as ConsultationRecord[],
+    observedMandateRevs: new Map<string, number>(),
+  };
   private readonly activity: ToolActivity;
-
-  private consultations: ConsultationRecord[] = [];
-  private observedMandateRevs = new Map<string, number>();
-  private turnOpen = false;
-  private turnFailed = false;
+  private readonly turn = { open: false, failed: false };
 
   constructor(now: () => number = () => Date.now()) { this.activity = new ToolActivity(now); }
-
+  get baseline(): ReadonlyMap<string, SnapshotEntry> | null { return this.snap.baseline; }
   resetTurn(cwd?: string): void {
-    if (cwd) this.lastCwd = cwd;
-    this.baseline = null; this.cursor = null; this.configBaseline = null; this.calls.clear(); this.consultations = [];
-    this.observedMandateRevs.clear(); this.activity.reset(); this.turnOpen = false; this.turnFailed = false;
+    if (cwd) this.snap.lastCwd = cwd;
+    this.snap.baseline = null; this.snap.cursor = null; this.snap.configBaseline = null;
+    this.rec.calls.clear(); this.rec.consultations = []; this.rec.observedMandateRevs.clear();
+    this.activity.reset(); this.turn.open = false; this.turn.failed = false;
   }
   beginTurn(cwd: string, preserveIfIncomplete = true, opts?: {
     skipWorkspaceSnapshot?: boolean;
     beforeSnapshot?: ReadonlyMap<string, SnapshotEntry>;
     beforeConfigSnapshot?: ReadonlyMap<string, SnapshotEntry>;
   }): void {
-    this.lastCwd = cwd;
-    if (preserveIfIncomplete && this.turnOpen && (this.baseline !== null || opts?.skipWorkspaceSnapshot)) return;
-
+    this.snap.lastCwd = cwd;
+    if (preserveIfIncomplete && this.turn.open && (this.snap.baseline !== null || opts?.skipWorkspaceSnapshot)) return;
     if (opts?.skipWorkspaceSnapshot) {
-      this.baseline = null;
-      this.cursor = null;
-      this.configBaseline = null;
+      this.snap.baseline = null; this.snap.cursor = null; this.snap.configBaseline = null;
     } else {
-      this.baseline = opts?.beforeSnapshot ?? snapshotWorkspace(cwd);
-      this.cursor = new WorkspaceSnapshotCursor(cwd, this.baseline);
-      this.configBaseline = opts?.beforeConfigSnapshot ?? snapshotConfigIntegrity(cwd);
+      this.snap.baseline = opts?.beforeSnapshot ?? snapshotWorkspace(cwd);
+      this.snap.cursor = new WorkspaceSnapshotCursor(cwd, this.snap.baseline);
+      this.snap.configBaseline = opts?.beforeConfigSnapshot ?? snapshotConfigIntegrity(cwd);
     }
-    this.calls.clear(); this.consultations = []; this.activity.reset(); this.turnOpen = true; this.turnFailed = false;
+    this.rec.calls.clear(); this.rec.consultations = []; this.activity.reset(); this.turn.open = true; this.turn.failed = false;
   }
-  recordObservedMandateRev(mandateId: string, rev: number, overwrite = false): void { if (overwrite || !this.observedMandateRevs.has(mandateId)) this.observedMandateRevs.set(mandateId, rev); }
-  getObservedMandateRev(mandateId: string): number | undefined { return this.observedMandateRevs.get(mandateId); }
-  recordConsultation(rec: ConsultationRecord): void { this.consultations.push(rec); }
-  getConsultations(): ConsultationRecord[] { return [...this.consultations]; }
-  markTurnFailed(): void { this.turnFailed = true; this.activity.reset(); }
-  completeTurn(): void { this.turnOpen = false; this.turnFailed = false; this.activity.reset(); this.observedMandateRevs.clear(); }
+  recordObservedMandateRev(mandateId: string, rev: number, overwrite = false): void { if (overwrite || !this.rec.observedMandateRevs.has(mandateId)) this.rec.observedMandateRevs.set(mandateId, rev); }
+  getObservedMandateRev(mandateId: string): number | undefined { return this.rec.observedMandateRevs.get(mandateId); }
+  recordConsultation(rec: ConsultationRecord): void { this.rec.consultations.push(rec); }
+  getConsultations(): ConsultationRecord[] { return [...this.rec.consultations]; }
+  markTurnFailed(): void { this.turn.failed = true; this.activity.reset(); }
+  completeTurn(): void { this.turn.open = false; this.turn.failed = false; this.activity.reset(); this.rec.observedMandateRevs.clear(); }
   checkToolCallAllowed(cwd: string, role: RoleSpec | null, event: { toolName: string; input?: unknown; toolMeta?: HostToolMeta }, rolesMap?: ReadonlyMap<string, RoleSpec>, mode: "foreground" | "stage" = "foreground", stageGuard?: StageGuardContext): { block: boolean; reason?: string } {
     return checkToolCallAllowed(cwd, role, event, rolesMap, mode, stageGuard);
   }
   recordToolExecutionStart(toolName: string, input?: unknown, toolCallId?: string): boolean {
-    if (toolCallId && this.calls.has(toolCallId)) return false;
+    if (toolCallId && this.rec.calls.has(toolCallId)) return false;
     const active = this.activity.start(toolCallId, toolName, summarizeToolCall(toolName, input), input);
     if (!active) return false;
-    if (this.lastCwd && (toolName === "read" || toolName === "grep" || toolName === "glob" || toolName === "find")) {
+    if (this.snap.lastCwd && (toolName === "read" || toolName === "grep" || toolName === "glob" || toolName === "find")) {
       const shas = new Map<string, string>();
-      for (const rel of extractObservedTouchedPaths(this.lastCwd, toolName, input)) { const h = snapshotSinglePathSync(path.resolve(this.lastCwd, rel))?.sha256; if (h) shas.set(rel, h); }
+      for (const rel of extractObservedTouchedPaths(this.snap.lastCwd, toolName, input)) { const h = snapshotSinglePathSync(path.resolve(this.snap.lastCwd, rel))?.sha256; if (h) shas.set(rel, h); }
       if (shas.size > 0) active.preShas = shas;
     }
     return true;
   }
   recordToolExecutionUpdate(toolCallId: string): boolean { return this.activity.update(toolCallId); }
-  hasObservedCall(toolCallId: string): boolean { return this.calls.has(toolCallId); }
+  hasObservedCall(toolCallId: string): boolean { return this.rec.calls.has(toolCallId); }
   recordToolExecutionEnd(cwd: string, event: {
     toolCallId?: string; toolName: string; args?: unknown; input?: unknown; result?: unknown; output?: unknown;
     details?: unknown; exitCode?: number | null; isError?: boolean; stageId?: string;
   }, historical?: { endedMs?: number }): ObservedToolCall {
-    const prior = event.toolCallId && this.calls.get(event.toolCallId);
+    const prior = event.toolCallId && this.rec.calls.get(event.toolCallId);
     if (prior) return prior;
     const active = this.activity.take(event.toolCallId, event.toolName);
     const toolCallId = event.toolCallId || active?.toolCallId || crypto.randomUUID();
-    const effArgs = event.args ?? event.input ?? active?.input;
-    const preShas = active?.preShas;
+    const effArgs = event.args ?? event.input ?? active?.input, preShas = active?.preShas;
     const endedMs = historical?.endedMs ?? this.activity.now();
     const observation = observeToolExecutionResult(event, effArgs), accessedAt = new Date(endedMs).toISOString();
     const meta = extractToolOutcomeMeta(event.toolName, effArgs, { ...event, toolCallId }, accessedAt, observation);
-    const touchedPaths = extractObservedTouchedPaths(cwd, event.toolName, effArgs);
-    const okExec = meta.executionOutcome === "ok";
+    const touchedPaths = extractObservedTouchedPaths(cwd, event.toolName, effArgs), okExec = meta.executionOutcome === "ok";
     const captureTree = event.toolName === "bash" && isCommandObservation({ toolName: event.toolName, ...meta });
-    const base = this.cursor?.snapshot ?? this.baseline;
-    const edit = Object.hasOwn(WRITE_TOOLS, event.toolName);
-    const jobAction = event.toolName === "enhance_job" && effArgs && typeof effArgs === "object"
-      ? String((effArgs as Record<string, unknown>).action ?? "").trim().toLowerCase()
-      : "";
-    const mutatingJob = event.toolName === "enhance_job" && jobAction !== "list" && (jobAction !== "tail" || meta.exitCode !== null);
-    const mutating = edit || event.toolName === "bash" || mutatingJob;
-    let current: ReadonlyMap<string, SnapshotEntry> | undefined;
-    let auditSnapshot: ReadonlyMap<string, SnapshotEntry> | undefined;
-    if (mutating && (this.cursor || captureTree || edit)) {
-      if (this.cursor) current = this.cursor.refresh(cwd, after => { auditSnapshot = after; });
-      else {
-        current = snapshotWorkspace(cwd);
-        this.cursor = new WorkspaceSnapshotCursor(cwd, current);
-      }
+    const base = this.snap.cursor?.snapshot ?? this.snap.baseline, edit = Object.hasOwn(WRITE_TOOLS, event.toolName);
+    const jobAction = event.toolName === "enhance_job" && effArgs && typeof effArgs === "object" ? String((effArgs as Record<string, unknown>).action ?? "").trim().toLowerCase() : "";
+    const mutating = edit || event.toolName === "bash" || (event.toolName === "enhance_job" && jobAction !== "list" && (jobAction !== "tail" || meta.exitCode !== null));
+    let current: ReadonlyMap<string, SnapshotEntry> | undefined, auditSnapshot: ReadonlyMap<string, SnapshotEntry> | undefined;
+    if (mutating && (this.snap.cursor || captureTree || edit)) {
+      if (this.snap.cursor) current = this.snap.cursor.refresh(cwd, (after) => { auditSnapshot = after; });
+      else { current = snapshotWorkspace(cwd); this.snap.cursor = new WorkspaceSnapshotCursor(cwd, current); }
     }
-    const curSnap = captureTree ? current : undefined;
-    const writtenDigests: Record<string, string | null> = {};
-    const readDigests = okExec ? captureReadToolDigests(
-      cwd, event.toolName, touchedPaths, observation.text, preShas, this.baseline, meta,
-    ) : {};
+    const curSnap = captureTree ? current : undefined, writtenDigests: Record<string, string | null> = {};
+    const readDigests = okExec ? captureReadToolDigests(cwd, event.toolName, touchedPaths, observation.text, preShas, this.snap.baseline, meta) : {};
     if (okExec && edit) {
       for (const rel of touchedPaths) writtenDigests[rel] = snapshotSinglePathSync(path.resolve(cwd, rel))?.sha256 ?? null;
     } else if (okExec && curSnap && base && meta.command) {
@@ -568,7 +555,7 @@ export class TurnTracker {
       ...(curSnap ? { testedTreeFingerprint: computeSnapshotFingerprint(curSnap) } : {}),
       ...(Object.keys(writtenDigests).length > 0 ? { writtenDigests } : {}), ...(Object.keys(readDigests).length > 0 ? { readDigests } : {}),
     };
-    this.calls.set(call.toolCallId, call);
+    this.rec.calls.set(call.toolCallId, call);
     this.activity.complete(call, historical ? historical.endedMs : endedMs, Boolean(historical));
     if (auditSnapshot) this.onSnapshotRulesChanged?.(auditSnapshot);
     return call;
@@ -576,14 +563,11 @@ export class TurnTracker {
   getActiveTool(): SupervisorActiveTool | null { return this.activity.current(); }
   getToolRevision(): number { return this.activity.revision; }
   getLastCompletedError() { return this.activity.lastCompletedError; }
-  getObservedCalls(): ObservedToolCall[] { return [...this.calls.values()]; }
+  getObservedCalls(): ObservedToolCall[] { return [...this.rec.calls.values()]; }
   getBaselineSnapshot(cwd?: string): ReadonlyMap<string, SnapshotEntry> | null {
-    const target = cwd ?? this.lastCwd;
-    if (this.baseline === null && target) {
-      this.baseline = snapshotWorkspace(target);
-      this.cursor = new WorkspaceSnapshotCursor(target, this.baseline);
-    }
-    return this.baseline;
+    const target = cwd ?? this.snap.lastCwd;
+    if (this.snap.baseline === null && target) { this.snap.baseline = snapshotWorkspace(target); this.snap.cursor = new WorkspaceSnapshotCursor(target, this.snap.baseline); }
+    return this.snap.baseline;
   }
-  getBaselineConfigSnapshot(cwd?: string): ReadonlyMap<string, SnapshotEntry> | null { const target = cwd ?? this.lastCwd; if (this.configBaseline === null && target) this.configBaseline = snapshotConfigIntegrity(target); return this.configBaseline; }
+  getBaselineConfigSnapshot(cwd?: string): ReadonlyMap<string, SnapshotEntry> | null { const target = cwd ?? this.snap.lastCwd; if (this.snap.configBaseline === null && target) this.snap.configBaseline = snapshotConfigIntegrity(target); return this.snap.configBaseline; }
 }

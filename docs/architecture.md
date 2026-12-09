@@ -1,6 +1,6 @@
 # omp-enhance 架构与运行边界
 
-本文说明模块怎样协作、状态由谁持有、失败后可以相信哪些证据。行为说明以 `594aa35` 为核对基线。文中“应”表示验收目标，已知限制单独列出。实际部署还取决于宿主版本、角色、设置和项目环境。
+本文说明模块怎样协作、状态由谁持有、失败后可以相信哪些证据。行为说明以 2026-12-09 动态 DAG 收口基线为准。文中“应”表示验收目标，已知限制单独列出。实际部署还取决于宿主版本、角色、设置和项目环境。
 
 - [使用入口与命令](../README.md)
 - [开发环境、回归场景和验收方法](development.md)
@@ -57,7 +57,7 @@ flowchart TD
 ```
 
 1. **定位和确认。** 用目标 `cwd`、`flowId`、`mandateId` 和 `rev` 绑定任务。多个候选时先消歧。查询进度、补充信息、改变目标、另开任务、暂停和取消具有不同效果。改变交付目标或验收条件要记录新修订，并判断旧节点、证据和预算中哪些仍有效。
-2. **编译与执行。** `FlowGraphSpec` 描述节点、依赖和策略，线性链也进入 `executeFlowGraph`。状态机决定下一步，执行器负责会话、工具、资源和副作用。外层任务可包含局部协作。满足角色与继承条件的专员可用 `enhance_spawn_subagents`，同型分身最多扇出 3、深度 1。汇聚策略包括 `all`、`any` 和 `judge`。子结果由父节点汇聚，再按外层契约验收。
+2. **编译与执行。** `FlowGraphSpec` 描述 `role` / `gate` / `merge` / `human` 节点、依赖与汇聚策略，单专员、线性链与复杂并行图共用同一 `executeFlowGraph` 动态 DAG 引擎。运行期支持两种清晰分离的动态协作：① **轻量只读同步咨询**（不落图，适合 `@vision` 等短咨询）；② **统一动态 `SubgraphPatch` 扩图**（单节点 `work_package` 与 `enhance_spawn_subagents` 1~3 节点局部 Swarm 共用同一准入、工作树继承、`join="all" | "any" | "judge"` 落选分支清理、结算与取消机制，深度 `<= 1`、扇出 `<= 3`）。运行中亦支持通过 `enhance_flow_control(action="patch")` 动态增删/重连图节点并同步刷新共享工作区并发同行白名单与待判用户输入状态。
 3. **交接。** 专员通过 `enhance_handoff` 提交结构化结果。下游需要当前目标和限制、用户答复、可核对的事实与出处、产物标识、执行证据及未决风险。只传必要上下文，避免复制长篇试错对话。模型自述、看板摘要、工具出现在清单中都不足以证明执行成功。
 4. **验收和写回。** 分别核对阶段结果、有效目标版本、审查结论、待验项与目标位置。预览应返回可检查的候选版本。应用应核对实际项目中的结果。应明确区分未写回、已写回、部分写回和无法确认。失败返回值本身不能证明主目录未改变。
 5. **展示。** 用户应能看出当前任务、执行者、最近有证据的动作、阻塞原因、是否需要本人处理和下一步。将“打算调用”“已发起”“已执行”“被拒绝或截断”“结果已验证”分开展示。缺少目标环境时保留“已完成（待验证）”及具体清单。关闭 `/flow` 只退出界面。中止是另一个需确认的动作。
@@ -144,7 +144,7 @@ OMP 原生压缩完成后，前台在系统提示尾部追加当前 Mandate，�
 
 各层模块不得反向依赖根入口。宿主兼容差异优先收拢至 [host-adapter.ts](../src/omp/host-adapter.ts)。当前入口、工作区和会话仍有直接 SDK 调用。升级时还要检查这些调用者和真实事件形状。
 
-[静态脚本](../scripts/check-loc.ts)按 `src/**/*.ts` 检查目录、行数及可识别的导入。具体阈值以脚本为准。它按文本识别部分依赖，无法证明任意动态或副作用导入都符合分层，也不保证层内无环。私有 SDK 子路径、动态依赖、可读性和版本兼容仍需审查。
+[静态脚本](../scripts/check-loc.ts)用 TypeScript AST + Tarjan SCC 扫描 `src/**/*.ts`，强制 6 层单向依赖、全仓零运行时循环依赖（`SCCs > 1` 为 0）、单一权限内核入口、领域校验外壳隔离、内置角色 YAML 可满足性与文件/行长上限；配套 [质量与品味门禁](../scripts/check-quality.ts) 以棘轮约束总行数、高压文件、超大函数、高分支函数、空 `catch {}` 与胖类数量（只降不升）。私有 SDK 子路径、动态依赖、可读性和版本兼容仍需人工审查。
 
 ### 按改动定位模块
 
@@ -156,11 +156,11 @@ OMP 原生压缩完成后，前台在系统提示尾部追加当前 Mandate，�
 | 权限、路径和只读执行 | `core/authority`（统一权限编译内核、出口可满足性证明与静态防绕过入口）、`core/policy` 的工具筛选及 `TurnTracker`，结合 `scope`、`fs`、`git-files` 和 `sandbox` |
 | 检查点、租约和持久化 | `core/store` 调用 `store-schema`、`store-board`、`store-mandate`、`store-jobs`、`store-outbox`、`store-publication`、`store-settlements`、`store-cancel`。连同迁移、旧库读取与并发写入一起验证 |
 | 角色及流程配置 | `roles/loader`、`serializer`、`workflow-yaml`、`conditioning`，结合 `ui/role-studio` 检查读写往返 |
-| 图的构造和调度 | `flow/graph`、`graph-presets`、`workflow`、`work-packages`、`machine`、`machine-helpers`。实际执行看 `executor`、`orchestrator` |
-| 运行态与裁定 | `flow/state`、`state-helpers`、`outcome-projection`（状态/待验/排序单一投影真源）、`execution-tier`（轻重执行分流）、`tracker`、`board`、`human-policy`、`decision-trail` |
-| 交接、审核、写回 | `flow/handoff`、`handoff-coverage`、`blind-critique`、`settle-handoff`、`executor-gate`、`worktree`、`delivery`、`delivery-verify`、`delivery-target`、`publication`、`flow-changes`。核验证据看 `evidence`、`check-assertions`、`verification-ledger`、`media-check`、`algo-evidence` |
+| 图的构造和调度 | `flow/graph`、`graph-presets`、`workflow`、`work-packages`（统一 `SubgraphPatch` 准入）、`swarm-batch`、`swarm-selection`（统一 `join="any"` 落选判定与胜者选择）、`swarm-workspace`、`machine`、`machine-handlers`、`machine-helpers`。实际执行看 `executor`、`orchestrator` |
+| 运行态与裁定 | `flow/state`、`state-settlement`、`state-helpers`、`outcome-projection`（状态/待验/排序单一投影真源）、`execution-tier`（轻重执行分流）、`tracker`、`board`、`human-policy`、`decision-trail` |
+| 交接、审核、写回 | `flow/handoff`、`handoff-verify`、`handoff-coverage`、`domain-verifiers`（可插拔领域校验外壳）、`blind-critique`、`settle-handoff`、`executor-gate`、`worktree`、`delivery`、`delivery-verify`、`delivery-target`、`publication`、`flow-changes`。核验证据看 `evidence`、`check-assertions`、`verification-ledger`、`fast-verify`、`media-check`、`algo-evidence` |
 | 长作业与监督 | `jobs/runner`、`job-lifecycle`、`supervisor`。宿主会话中的进展采样、策略拦截熔断和取消联动见 `omp/session` |
-| 宿主命令和工具 | `omp/commands`、`tools`、`flow-tool`、`flow-tool-start`、`flow-preflight`（派前目录/信任/能力核对）、`flow-actions`、`flow-log-tail`、`flow-schema`、`graph-dispatch`、`workflow-fg`。四个 Flow 工具分别是 `enhance_flow_start`、`enhance_flow_status`、`enhance_flow_steer`、`enhance_flow_control` |
+| 宿主命令和工具 | `omp/commands`、`tools`、`flow-tool`、`flow-tool-start`、`flow-resume`、`flow-control`、`flow-preflight`（派前目录/信任/能力核对）、`flow-actions`、`flow-log-tail`、`flow-schema`、`graph-dispatch`、`workflow-fg`。四个 Flow 工具分别是 `enhance_flow_start`、`enhance_flow_status`、`enhance_flow_steer`、`enhance_flow_control` |
 | 工作区与会话 | `omp/hub`、`hub-helpers`、`hub-outbox`、`workspace`、`trust`、`session`、`session-pool`、`session-delegation`、`agent-inheritance` |
 | 输入、投递与关联复验 | `omp/flow-input-sync`、`omp/proxy-answer`（待答门禁与引用核验）、`flow-delivery`、`settlement-context`、`settlement-receipts`、`delivery-projection`、`delivery-inventory`、`flow-scope-sync`、`cross-flow-lineage`（仅显式 `supersedesFlowId` 继承） |
 | 面板、状态与按键 | `ui/flow-room`、`flow-action-drawer`、`flow-graph-view`、`flow-cards`、`flow-formatters`、`keymap`、`overlay-actions`、`overlay-hints`、`kit`。同时检查宿主键位解析、宽字符排版与终端实际输入 |

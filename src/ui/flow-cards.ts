@@ -1,4 +1,5 @@
 import path from "node:path";
+import { recordDiagnostic, runWithDiagnostic } from "../core/diagnostics.ts";
 import type { ObservedToolCall, RoomEntry } from "../core/types.ts";
 import type { auditDecisionTrail } from "../flow/decision-trail.ts";
 import { snapshotPendingItems } from "../flow/state-helpers.ts";
@@ -172,7 +173,7 @@ export function createFlowRoomUiAdapter(
       : (fallbackRoom && (fallbackRoom.isRunning() || fallbackRoom.getSnapshot().status === "waiting_input")
         ? [{ cwd: fallbackRoom.getSnapshot().cwd ?? ctx?.cwd ?? process.cwd(), room: fallbackRoom }]
         : []);
-    if (targets.length === 0) { widgetTui = null; try { ctx.ui.setWidget("omp-enhance-flow", undefined); } catch {} return; }
+    if (targets.length === 0) { widgetTui = null; runWithDiagnostic("ui:widget", "Clear flow widget", () => ctx.ui.setWidget("omp-enhance-flow", undefined)); return; }
     try {
       ctx.ui.setWidget("omp-enhance-flow", (tui: any, theme: any) => {
         widgetTui = tui;
@@ -181,7 +182,7 @@ export function createFlowRoomUiAdapter(
           render: (width: number): string[] => renderMultiProjectWidgetLines(getActiveTargets ? getActiveTargets() : targets, width, theme),
         };
       }, { placement: "aboveEditor" });
-    } catch {}
+    } catch (error) { recordDiagnostic("ui:widget", "Failed mounting flow widget", { error }); }
   };
   return {
     mountWidget(room, ctx) { syncWidget(room, ctx); }, clearWidget(ctx) { syncWidget(null, ctx); },
@@ -196,9 +197,9 @@ export function createFlowRoomUiAdapter(
           },
           { triggerTurn: false, ...(ctx?.isIdle?.() === false ? { deliverAs: "followUp" } : {}) },
         );
-      } catch {}
+      } catch (error) { recordDiagnostic("ui:summary_card", "Failed sending flow summary card", { error }); }
     },
-    requestRender() { try { widgetTui?.requestRender?.(); } catch {} },
+    requestRender() { runWithDiagnostic("ui:widget", "Widget requestRender failed", () => widgetTui?.requestRender?.()); },
   };
 }
 

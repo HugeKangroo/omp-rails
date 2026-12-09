@@ -1,5 +1,5 @@
 import { confirmHostSyncResults } from "./omp/settlement-receipts.ts";
-import { recordDiagnostic } from "./core/diagnostics.ts";
+import { recordDiagnostic, runWithDiagnostic } from "./core/diagnostics.ts";
 import { classifyHostTool, PURE_READONLY_CAPABILITIES } from "./core/capabilities.ts";
 import { auditProjectKnowledgeCached, summarizeKnowledgeMaintenanceHint } from "./core/knowledge-audit.ts";
 import { canRoleDispatch, MUTATING_HOST_TOOLS, resolveRoleActiveTools } from "./core/policy.ts";
@@ -248,7 +248,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
         }
       }
       if (fgPhase && ws.settings.showStatusBar) {
-        try { ctx?.ui?.setStatus?.("omp-enhance", `enhance:${role.id} [${fgPhase.badge}]`); } catch {}
+        runWithDiagnostic("entry:status", "Update phase status", () => ctx?.ui?.setStatus?.("omp-enhance", `enhance:${role.id} [${fgPhase.badge}]`), ws.cwd);
       }
       return { systemPrompt: projectForegroundPrompt(existing, anchor ?? null, block) };
     } catch (err) {
@@ -272,7 +272,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
             const scope = inspected.unfulfilledAction ? "entry:unfulfilled_action" : "entry:empty_or_truncated_turn";
             recordDiagnostic(scope, inspected.notice, { cwd: ws.cwd });
             if (inspected.unfulfilledAction) ws.emitMessage(ctx, inspected.notice);
-            else try { ctx?.ui?.notify?.(`[omp-enhance] ${inspected.notice}`, "warning"); } catch {}
+            else runWithDiagnostic("entry:notify", "Notify turn notice", () => ctx?.ui?.notify?.(`[omp-enhance] ${inspected.notice}`, "warning"), ws.cwd);
           }
         } else {
           tracker.completeTurn();
@@ -378,7 +378,7 @@ function extractLatestUserTurn(event: any, ctx: any, fallbackInputId?: string | 
           lastText = extractMsgText(m);
         }
       }
-    } catch {}
+    } catch (error) { recordDiagnostic("entry:user_turn", "Failed to inspect session branch for latest user turn", { cwd: ctx?.cwd, error }); }
   }
   // In real OMP 19.4.9, before_agent_start fires before the incoming user prompt is
   // committed to getBranch(). Prefer the fresh incoming prompt when branch still trails it.

@@ -1,3 +1,4 @@
+import { runWithDiagnostic } from "../core/diagnostics.ts";
 import { MergeInputDrift } from "./node-receipt.ts";
 import { isFlowResumable } from "../core/flow-recovery.ts";
 import { executeCandidateCommand, finalizeFlowRunResult } from "./executor-candidates.ts";
@@ -131,6 +132,7 @@ export async function executeFlowGraph(
   const queue: FlowEvent[] = [];
   const inFlight = new Map<string, Promise<void>>();
   const nodeAborts = new Map<string, AbortController>();
+  const livePeerGlobs = new Map<string, string[]>();
   const steps: FlowStepResult[] = [];
   let wakeResolve: (() => void) | null = null;
   let uncaughtRunnerError: unknown;
@@ -161,7 +163,7 @@ export async function executeFlowGraph(
       const msg = err instanceof Error ? err.message : String(err);
       pushEvent({ type: "NODE_HOST_ERROR", nodeId, ...(stageId ? { stageId } : {}), error: msg, retryable: false });
     }).finally(() => {
-      if (inFlight.get(nodeId) === p) inFlight.delete(nodeId);
+      if (inFlight.get(nodeId) === p) { inFlight.delete(nodeId); livePeerGlobs.delete(nodeId); }
       if (nodeAborts.get(nodeId) === ac) nodeAborts.delete(nodeId);
       if (wakeResolve) { const r = wakeResolve; wakeResolve = null; r(); }
     });
@@ -230,6 +232,7 @@ export async function executeFlowGraph(
     const upstreamHandoff = resolveUpstreamHandoff(state, spec, baseInitialHo);
     const upstreamHandoffs = resolveUpstreamHandoffs(state, spec, baseInitialHo);
     const concurrentPeerWritableGlobs = !cmd.worktreePath ? computeConcurrentPeerWritableGlobs(state, spec, roleOf) : [];
+    if (!cmd.worktreePath) livePeerGlobs.set(cmd.nodeId, concurrentPeerWritableGlobs);
     const downstreamObligations = computeDownstreamObligations(state, spec.id);
     const currentMandate = resolveLiveMandate();
     const narrowed = resolveNodeEffectiveRole(baseRole, bindLiveAssertions(spec, currentMandate.checkAssertions));
@@ -262,7 +265,7 @@ export async function executeFlowGraph(
         userSteers: input.userSteers, toTarget, repairTargetRoleId: effRepairTarget, flowId: input.flowId, nodeId: cmd.nodeId, sessionSlotId,
         isFinalContractStage, availableRoles: [...input.roles.values()], ...(input.enabledPacks ? { enabledPacks: input.enabledPacks } : {}),
         ...(resolution ? { resolutionConflicts: resolution.conflicts } : { delegateWorkPackage: wpCoord.delegate, delegateSubagentBatch: wpCoord.delegateBatch }),
-        ...(concurrentPeerWritableGlobs.length ? { concurrentPeerWritableGlobs } : {}), ...(downstreamObligations.length ? { downstreamObligations } : {}),
+        ...(!cmd.worktreePath ? { concurrentPeerWritableGlobs } : {}), ...(downstreamObligations.length ? { downstreamObligations } : {}),
         ...carryover, runner: input.runner, onStageUsage, stageId: cmd.stageId, round: cmd.repairRound, observer: input.observer, supervisor: input.supervisor,
         signal: nodeSignal, reuseSession: reuseSharedWarm, keepSessionWarm: keepWarm,
         ...(cmd.modelOverride ? { modelOverride: cmd.modelOverride } : {}), ...(effRepairFeedback ? { repairFeedback: effRepairFeedback } : {}),
@@ -493,9 +496,10 @@ export async function executeFlowGraph(
           catch (err) { req.resolve({ patched: false, retryable: true, error: `Failed to persist patched Flow checkpoint: ${err instanceof Error ? err.message : String(err)}` }); continue; }
         }
         state = applied.nextState;
+        for (const [nid, globs] of livePeerGlobs) { const s = state.spec.nodes.find((n) => n.id === nid); if (s) globs.splice(0, globs.length, ...computeConcurrentPeerWritableGlobs(state, s, roleOf)); }
         const remaining = applied.commands.filter((c) => c.type !== "PERSIST_STATE");
         await executeCommands(remaining);
-        if (remaining.length > 0) { try { input.onStateChange?.(state); } catch {} }
+        if (remaining.length > 0) runWithDiagnostic("executor:patch-state", "onStateChange failed after live patch", () => input.onStateChange?.(state), input.cwd);
         req.resolve({ ...applied.result, ...(stateVersion !== undefined ? { stateVersion } : {}) });
         wpCoord.settle();
         continue;

@@ -1,5 +1,5 @@
 import { compileDelegatedAuthority, compileRoleAuthority } from "../core/authority.ts";
-import { recordDiagnostic } from "../core/diagnostics.ts";
+import { recordDiagnostic, runAsyncWithDiagnostic, runWithDiagnostic } from "../core/diagnostics.ts";
 import { hostToolCallId, modelSettingsReader, toolExecutionEvents } from "./host-adapter.ts";
 import { buildReadOnlySandboxedBashTool, collectStageCalls, enforceStageFastVerify, handleStageToolResult, trackStageToolEvent, watchBoundaryChanges } from "./session-evidence.ts";
 import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
@@ -250,7 +250,7 @@ export function createOmpRoleSessionRunner(
                 });
                 cur.consultations.push(rec);
                 if (cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
-                  try { cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: consultRole.id, target: cur.stepCtx.role.id, text: `Consultation @${consultRole.id} -> ${rec.verdict}${rec.inspectedPaths.length ? ` (${rec.inspectedPaths.slice(0, 6).join(", ")})` : ""}` }); } catch {}
+                  runWithDiagnostic("session:board", "Consultation board append failed", () => cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId!, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: consultRole.id, target: cur.stepCtx.role.id, text: `Consultation @${consultRole.id} -> ${rec.verdict}${rec.inspectedPaths.length ? ` (${rec.inspectedPaths.slice(0, 6).join(", ")})` : ""}` }), cur.stepCtx.cwd);
                 }
                 return { content: [{ type: "text", text: JSON.stringify(formatConsultationResultPayload({ envelope, delegated, consultation: rec, targetRole: consultRole }), null, 2) }], ...(!delegated.ok ? { isError: true } : {}) };
               } finally { bridge.finish(); }
@@ -265,7 +265,7 @@ export function createOmpRoleSessionRunner(
               cur.fatalViolationAbort = true;
               const fb = params.verdict === "rejected" ? String(params.feedbackForUpstream ?? params.summary ?? "").trim() : "";
               if (fb && cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
-                try { cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: cur.stepCtx.role.id, target: cur.stepCtx.repairTargetRoleId ?? "all", text: fb }); } catch {}
+                runWithDiagnostic("session:board", "Violation feedback board append failed", () => cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId!, { nodeId: cur.stepCtx.nodeId ?? null, kind: "finding", speaker: cur.stepCtx.role.id, target: cur.stepCtx.repairTargetRoleId ?? "all", text: fb }), cur.stepCtx.cwd);
               }
               void cur.triggerAbort?.(true);
               return { content: [{ type: "text", text: JSON.stringify({ error: msg, fatalViolation: true }, null, 2) }], isError: true };
@@ -336,7 +336,7 @@ export function createOmpRoleSessionRunner(
         const rebound = await rebindWarmSession({
           warmHandle, allowedTools, model, fallbackLabel: stepCtx.modelOverride ?? stepCtx.role.model ?? "default",
           shouldHotSwitch, isBrainEscalation: Boolean(overrideModel), cwd: stepCtx.cwd,
-          disposeWarm: async () => { await pool?.disposeNode(stepCtx.flowId!, nodeKeyId); try { await warmHandle?.session?.dispose?.(); } catch {} },
+          disposeWarm: async () => { await pool?.disposeNode(stepCtx.flowId!, nodeKeyId); await runAsyncWithDiagnostic("session:dispose", "Warm dispose", () => Promise.resolve(warmHandle?.session?.dispose?.()), stepCtx.cwd); },
         });
         if (rebound.ok) {
           warmHandle.turnRef.current = bindings;
@@ -409,7 +409,7 @@ export function createOmpRoleSessionRunner(
         const earlyStall = stalledInfo ?? watchdog.wasStalled();
         if (isCancelledNow() || earlyStall) {
           watchdog.stop(); stepCtx.signal?.removeEventListener("abort", onExternalAbort);
-          try { await childSession?.dispose?.(); } catch {}
+          await runAsyncWithDiagnostic("session:dispose", "Child dispose", () => Promise.resolve(childSession?.dispose?.()), stepCtx.cwd);
           childSession = null; cleanupStageTempDir(stageTempDir);
           return isCancelledNow()
             ? { envelope: null, observedCalls: [], assistantText: "", usage: null, cancelledByUser: true }
@@ -423,7 +423,7 @@ export function createOmpRoleSessionRunner(
           const missingReq = stepCtx.role.exit.requiredTools!.filter((t) => !runtimeTools.includes(t) && !(t === "bash" && runtimeTools.includes("enhance_job")));
           if (missingReq.length > 0) {
             watchdog.stop(); stepCtx.signal?.removeEventListener("abort", onExternalAbort);
-            try { await childSession?.dispose?.(); } catch {}
+            await runAsyncWithDiagnostic("session:dispose", "Child dispose", () => Promise.resolve(childSession?.dispose?.()), stepCtx.cwd);
             cleanupStageTempDir(stageTempDir);
             throw new Error(`Role "${stepCtx.role.id}" required tool(s) unavailable in child session runtime: [${missingReq.join(", ")}].`);
           }
@@ -582,7 +582,7 @@ export function createOmpRoleSessionRunner(
         });
         return finish(supervised.aborted, supervised.decisions);
       } finally {
-        watchdog.stop(); if (typeof unsubActivity === "function") { try { unsubActivity(); } catch {} }
+        watchdog.stop(); if (typeof unsubActivity === "function") runWithDiagnostic("session:unsub", "Unsubscribe failed", unsubActivity, stepCtx.cwd);
         stepCtx.signal?.removeEventListener("abort", onExternalAbort); stepCtx.observer?.bindControls?.(null, stageId);
         if ((supervisorAborted && !turnRef.current.submittedEnvelope) || isCancelledNow()) {
           await Promise.allSettled([...turnRef.current.stageStartedJobIds].map(id => cancelJobAsync(stepCtx.store, id)));

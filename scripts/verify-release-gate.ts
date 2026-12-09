@@ -17,6 +17,10 @@
  *      (zero orphaned `flow_pending_inputs` deadlocks).
  *   8. Real Crash-Mid-Publication Recovery: dead `active_flow` lease + `phase="applying"` receipt blocks
  *      blind resume via real OMP RPC, reports recovery via `/flow diff`, and auto-reclaims lease on undo.
+ *   9. Real Live Dynamic DAG Expansion + Parallel Join + Partial Mandate Revision Reuse: mid-flight
+ *      `enhance_flow_control(action="patch")` adds parallel `stage-b` and rewires `final-review` to join
+ *      both `stage-a` and `stage-b`; presentation-only `enhance_flow_steer(steerMode="revise")` with
+ *      `reuseNodeIds` reuses both workers (attempt=1) while `final-review` settles cleanly to `completed`.
  *
  * Run: `bun run check:e2e`
  */
@@ -1011,6 +1015,198 @@ async function testCrashMidPublicationRecoveryAndUndo(): Promise<void> {
   console.log(`  ✓ Scenario 8: real OMP crash-mid-publication blocks blind resume & auto-reclaims dead lease on undo (${crashFlowId})`);
 }
 
+async function testLiveDynamicDagPatchParallelJoinAndPartialReuse(): Promise<void> {
+  let observedFlowId = "";
+  let releaseStageA: (() => void) | null = null;
+  let stageAHeld = false;
+  let stageADone = false;
+  let stageBDone = false;
+  let reviewSawBothDone = false;
+  let releaseReview1: (() => void) | null = null;
+  let review1Held = false;
+  let reviewTurns = 0;
+  let patchSucceeded = false;
+  let steerSucceeded = false;
+  let coordStep = 0;
+
+  await runOmpScenario({
+    name: "live-dag-patch-join-reuse",
+    defaultRole: "on",
+    interactiveRpc: true,
+    async onRequest(body, signal) {
+      const msgs = body.messages ?? [];
+      const sys = msgs.filter((m) => m.role === "system" || m.role === "developer").map(msgText).join("\n");
+      const joined = msgs.map(msgText).join("\n");
+      const toolResults = msgs.filter((m) => m.role === "tool");
+      const alreadyHandedOff = toolResults.some((m) => msgText(m).includes('"fromRole"') || msgText(m).includes("handoffId"));
+
+      if (sys.includes("## Active Role: worker") && joined.includes("Create a.txt")) {
+        if (alreadyHandedOff) return sseText("stage-a done.");
+        const wrote = toolResults.some((m) => msgText(m).includes("a.txt") || m.tool_call_id === "s9-write-a");
+        if (!wrote) return sseToolCall("s9-write-a", "write", { path: "a.txt", content: "artifact-a v1\n" });
+        if (!stageAHeld) {
+          stageAHeld = true;
+          await new Promise<void>((resolve) => {
+            releaseStageA = resolve;
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+        stageADone = true;
+        return sseToolCall("s9-ho-a", "enhance_handoff", {
+          verdict: "ready",
+          summary: "Created a.txt cleanly.",
+          artifactPaths: ["a.txt"],
+          verifiedFacts: [{ claim: "a.txt written", evidenceRef: "a.txt:1" }],
+        });
+      }
+
+      if (sys.includes("## Active Role: worker") && joined.includes("Create b.txt")) {
+        if (alreadyHandedOff) return sseText("stage-b done.");
+        const wrote = toolResults.some((m) => msgText(m).includes("b.txt") || m.tool_call_id === "s9-write-b");
+        if (!wrote) return sseToolCall("s9-write-b", "write", { path: "b.txt", content: "artifact-b v1\n" });
+        stageBDone = true;
+        return sseToolCall("s9-ho-b", "enhance_handoff", {
+          verdict: "ready",
+          summary: "Created b.txt cleanly.",
+          artifactPaths: ["b.txt"],
+          verifiedFacts: [{ claim: "b.txt written", evidenceRef: "b.txt:1" }],
+        });
+      }
+
+      if (sys.includes("## Active Role: reviewer")) {
+        let lastUserIdx = -1;
+        for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i]?.role === "user") { lastUserIdx = i; break; }
+        const turnTools = msgs.slice(lastUserIdx + 1).filter((m) => m.role === "tool");
+        const turnHandedOff = turnTools.some((m) => msgText(m).includes('"fromRole"') || msgText(m).includes("handoffId"));
+        if (turnHandedOff) return sseText("final-review done.");
+        if (stageADone && stageBDone) reviewSawBothDone = true;
+        const readA = turnTools.some((m) => m.tool_call_id?.startsWith("s9-read-a"));
+        const readB = turnTools.some((m) => m.tool_call_id?.startsWith("s9-read-b"));
+        if (!readA) return sseToolCall(`s9-read-a-${++reviewTurns}`, "read", { path: "a.txt" });
+        if (!readB) return sseToolCall(`s9-read-b-${reviewTurns}`, "read", { path: "b.txt" });
+        if (!review1Held) {
+          review1Held = true;
+          await new Promise<void>((resolve) => {
+            releaseReview1 = resolve;
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+        return sseToolCall(`s9-ho-rev-${reviewTurns}`, "enhance_handoff", {
+          verdict: "ready",
+          summary: joined.includes("capitals") || joined.includes("rev 2") ? "ALL CAPITALS SUMMARY: A.TXT AND B.TXT VERIFIED." : "Verified a.txt and b.txt.",
+          verifiedFacts: [
+            { claim: "a.txt verified", evidenceRef: "a.txt:1" },
+            { claim: "b.txt verified", evidenceRef: "b.txt:1" },
+          ],
+        });
+      }
+
+      const lastMsg = msgs.at(-1);
+      const lastText = lastMsg ? msgText(lastMsg) : "";
+      if (joined.includes("Start dynamic DAG flow") && coordStep === 0) {
+        coordStep = 1;
+        return sseToolCall("s9-start", "enhance_flow_start", {
+          goal: "Deliver a.txt and b.txt",
+          nodes: [
+            { id: "stage-a", kind: "role", role: "worker", dependsOn: [], writableScope: ["a.txt"], brief: { owns: "Create a.txt", acceptance: ["a.txt exists"] } },
+            { id: "final-review", kind: "role", role: "reviewer", dependsOn: ["stage-a"], brief: "Verify delivered artifacts" },
+          ],
+          policies: { workspaceStrategy: "inherit_only", maxConcurrency: 3 },
+          wait: false,
+        });
+      }
+      if (coordStep === 1 && lastMsg?.role === "tool" && lastText.includes('"flowId"')) {
+        observedFlowId = parseFlowIdFromToolText(lastText);
+        coordStep = 2;
+        return sseText(`Dynamic DAG flow ${observedFlowId} started.`);
+      }
+      if (lastMsg?.role === "user" && lastText.includes("Add parallel stage-b") && coordStep === 2) {
+        coordStep = 3;
+        return sseToolCall("s9-patch", "enhance_flow_control", {
+          action: "patch",
+          flowId: observedFlowId,
+          patch: {
+            addNodes: [{ id: "stage-b", kind: "role", role: "worker", dependsOn: [], writableScope: ["b.txt"], brief: { owns: "Create b.txt", acceptance: ["b.txt exists"] } }],
+            rewireDeps: [{ nodeId: "final-review", dependsOn: ["stage-a", "stage-b"] }],
+          },
+        });
+      }
+      if (coordStep === 3 && lastMsg?.role === "tool" && lastText.includes('"patched"')) {
+        if (lastText.includes('"patched": true') || lastText.includes('"patched":true')) patchSucceeded = true;
+        coordStep = 4;
+        return sseText("Patched stage-b into live DAG.");
+      }
+      if (lastMsg?.role === "user" && lastText.includes("Format summary in capitals") && coordStep === 4) {
+        coordStep = 5;
+        return sseToolCall("s9-revise", "enhance_flow_steer", {
+          flowId: observedFlowId,
+          message: "Format summary in all capitals; reuse stage-a and stage-b",
+          steerMode: "revise",
+          goal: "Deliver a.txt and b.txt in all capitals",
+          reuseNodeIds: ["stage-a", "stage-b"],
+          reuseReason: "a.txt and b.txt unchanged; presentation-only summary formatting update",
+        });
+      }
+      if (coordStep === 5 && lastMsg?.role === "tool" && lastText.includes('"mandateRev"')) {
+        steerSucceeded = true;
+        coordStep = 6;
+        return sseText("Applied presentation revision with stage-a and stage-b reuse.");
+      }
+      return sseText("OK.");
+    },
+    async drive({ send, waitFor, events, cwd }) {
+      const dbPath = path.join(cwd, ".omp-enhance", "state.sqlite");
+      // 1) Start initial DAG (stage-a -> final-review), wait until stage-a holds mid-flight
+      await send({ type: "prompt", id: "s9-1", message: "Start dynamic DAG flow" });
+      await waitFor((e) => e.type === "session_settled" && events.filter((x) => x.type === "session_settled").length >= 1, "s9-started", 25_000);
+      await waitUntil(() => stageAHeld, "s9-stage-a-held", 20_000);
+
+      // 2) Patch live DAG mid-flight: add parallel stage-b + rewire final-review to join [stage-a, stage-b]
+      const beforePatch = events.filter((x) => x.type === "session_settled").length;
+      await send({ type: "prompt", id: "s9-2", message: "Add parallel stage-b and join in final-review" });
+      await waitFor((e) => e.type === "session_settled" && events.filter((x) => x.type === "session_settled").length > beforePatch, "s9-patched", 25_000);
+      assert.equal(patchSucceeded, true, "Live GRAPH_PATCH must succeed while stage-a is running");
+
+      // 3) Release stage-a -> stage-b already ran/runs in parallel -> wait until final-review is held
+      releaseStageA?.();
+      await waitUntil(() => review1Held, "s9-review-held", 25_000);
+      assert.equal(reviewSawBothDone, true, "final-review must not execute until BOTH stage-a and dynamically patched stage-b finish");
+
+      // 4) Send presentation-only revision with reuseNodeIds=["stage-a", "stage-b"] while final-review is running
+      const beforeRev = events.filter((x) => x.type === "session_settled").length;
+      await send({ type: "prompt", id: "s9-3", message: "Format summary in capitals and reuse stage-a and stage-b" });
+      await waitFor((e) => e.type === "session_settled" && events.filter((x) => x.type === "session_settled").length > beforeRev, "s9-revised", 25_000);
+      assert.equal(steerSucceeded, true, "Partial revision steer with reuseNodeIds must succeed");
+
+      // 5) Release final-review -> completes with stage-a & stage-b reused (attempt=1)
+      releaseReview1?.();
+      await waitUntil(() => {
+        if (!existsSync(dbPath)) return false;
+        const db = new Database(dbPath, { readonly: true });
+        try {
+          const row = db.query("SELECT status FROM flow_runs WHERE flow_id = ?").get(observedFlowId) as { status?: string } | null;
+          return row?.status === "completed";
+        } finally { db.close(); }
+      }, "s9-flow-completed", 30_000);
+
+      assert.equal(readFileSync(path.join(cwd, "a.txt"), "utf8"), "artifact-a v1\n");
+      assert.equal(readFileSync(path.join(cwd, "b.txt"), "utf8"), "artifact-b v1\n");
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        const row = db.query("SELECT machine_state_json FROM flow_runs WHERE flow_id = ?").get(observedFlowId) as { machine_state_json?: string } | null;
+        const ms = JSON.parse(row?.machine_state_json ?? "{}");
+        assert.equal(ms.nodes?.["stage-a"]?.status, "succeeded");
+        assert.equal(ms.nodes?.["stage-b"]?.status, "succeeded");
+        assert.equal(ms.nodes?.["final-review"]?.status, "succeeded");
+        assert.equal(ms.nodes?.["stage-a"]?.attempt, 1, "stage-a must be reused across presentation-only revision (attempt=1)");
+        assert.equal(ms.nodes?.["stage-b"]?.attempt, 1, "stage-b must be reused across presentation-only revision (attempt=1)");
+        assert.ok((ms.reuseAttestations?.length ?? 0) >= 2, "Persisted machine state must record reuseAttestations for stage-a & stage-b");
+      } finally { db.close(); }
+    },
+  });
+  console.log(`  ✓ Scenario 9: real OMP live DAG patch + parallel join + partial revision reuse (${observedFlowId})`);
+}
+
 async function main(): Promise<void> {
   console.log(`Running zero-cost real OMP RPC release smoke gate (${ompBin})...`);
   await testDefaultOffNativePreservation();
@@ -1021,7 +1217,8 @@ async function main(): Promise<void> {
   await testGitLivePauseWorktreePreservationAndResume();
   await testSlashCommandsAndClarificationTurn2();
   await testCrashMidPublicationRecoveryAndUndo();
-  console.log("ALL 8 REAL OMP RPC RELEASE GATES PASSED.");
+  await testLiveDynamicDagPatchParallelJoinAndPartialReuse();
+  console.log("ALL 9 REAL OMP RPC RELEASE GATES PASSED.");
 }
 
 main().catch((err) => {

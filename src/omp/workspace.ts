@@ -2,7 +2,7 @@ import path from "node:path";
 import { reviewPolicyDefaults } from "./flow-runtime-policy.ts";
 import { hostTrust, modelSettingsReader, type OmpHostContext } from "./host-adapter.ts";
 import { openSyncWait, type RegisterSyncWait, type SyncWaitHandle } from "./flow-input-sync.ts";
-import { recordDiagnostic } from "../core/diagnostics.ts";
+import { recordDiagnostic, runWithDiagnostic } from "../core/diagnostics.ts";
 import { loadProjectDocSyncRules, type DocSyncRule } from "../core/doc-drift.ts";
 import { canRoleDispatch, isCompanionTool, isInternalRole, resolveRoleActiveTools } from "../core/policy.ts";
 import { extractModelSpecThinking, loadEnhanceSettingsWithSources, resolveDefaultGlobalRolesDir, resolveDefaultRoleId, resolveEffectiveRoleModelSpec, resolveModelSpec, type EnhanceSettingsWithSources } from "../core/settings.ts";
@@ -135,7 +135,7 @@ export function createManagedWorkspace(
     if (seenWarnings.has(key)) return;
     seenWarnings.add(key);
     if (diagnosticScope) recordDiagnostic(diagnosticScope, warning, { cwd });
-    else try { ctxForWarn?.ui?.notify?.(warning, "warning"); } catch {}
+    else runWithDiagnostic("workspace:notify", warning, () => ctxForWarn?.ui?.notify?.(warning, "warning"), cwd);
   };
   let hostContext = initialHostContext;
   const evaluateTrust = (c?: OmpHostContext) => hooks?.evaluateTrust?.(cwd, c)
@@ -355,7 +355,7 @@ export function createManagedWorkspace(
             });
           }
         }
-        try { pi.appendEntry?.("omp-enhance-role", { roleId: effectiveId }); } catch {}
+        runWithDiagnostic("workspace:role_entry", "Append role entry", () => pi.appendEntry?.("omp-enhance-role", { roleId: effectiveId }), cwd);
       }
       ws.syncStatusBar(c);
     },
@@ -449,7 +449,9 @@ export function createManagedWorkspace(
       const confirmed = missing.length && proposed ? { expectedVersion: proposed.expectedVersion } : proposed;
       const plan = room.resumeFlow(c, targetFlowId, confirmed);
       ws.replayProxyNotices(c);
-      if (opts?.waitingConsumedTurnKey && !missing.length && !store.isClosed()) { try { store.commitWaitingResumeReply(plan.flowId, { consumedTurnKey: opts.waitingConsumedTurnKey }); } catch {} }
+      if (opts?.waitingConsumedTurnKey && !missing.length && !store.isClosed()) {
+        runWithDiagnostic("workspace:resume", "Commit waiting turn key", () => store.commitWaitingResumeReply(plan.flowId, { consumedTurnKey: opts.waitingConsumedTurnKey }), cwd);
+      }
       let mandate: Mandate, initialHandoff: HandoffEnvelope | null;
       try {
         mandate = store.getMandate(plan.mandateId) ?? store.upsertMandate({ goal: room.getSnapshot().goal || "Resumed Flow", flowId: plan.flowId });

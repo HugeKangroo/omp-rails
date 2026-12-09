@@ -1,7 +1,7 @@
 import { createHubOutbox } from "./hub-outbox.ts";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { recordDiagnostic } from "../core/diagnostics.ts";
+import { recordDiagnostic, runWithDiagnostic } from "../core/diagnostics.ts";
 import { diffSnapshots, snapshotWorkspace } from "../core/fs.ts";
 import { isInternalRole } from "../core/policy.ts";
 import { resolveEffectiveRoleModelSpec } from "../core/settings.ts";
@@ -295,16 +295,16 @@ export function createWorkspaceHub(pi: any, options: HubOptions = {}): Workspace
         ? [...fgWs.store.listJobs("running"), ...fgWs.store.listJobs("cancelling")]
         : [];
       if (!role && runningFlows.length === 0 && waitingFlows.length === 0 && runningJobs.length === 0) {
-        try { ctx?.ui?.setStatus?.("omp-enhance", undefined); ctx?.ui?.setWidget?.("omp-enhance-flow", undefined); } catch {}
+        runWithDiagnostic("hub:ui", "Clear status", () => { ctx?.ui?.setStatus?.("omp-enhance", undefined); ctx?.ui?.setWidget?.("omp-enhance-flow", undefined); }, fgWs.cwd);
         return;
       }
-      if (!fgWs.settings.showStatusBar) { try { ctx?.ui?.setStatus?.("omp-enhance", undefined); } catch {} return; }
+      if (!fgWs.settings.showStatusBar) { runWithDiagnostic("hub:ui", "Hide status", () => ctx?.ui?.setStatus?.("omp-enhance", undefined), fgWs.cwd); return; }
       const effModel = role ? resolveEffectiveRoleModelSpec(role, fgWs.settings) : undefined;
       const rolePart = role ? `enhance:${role.id}${effModel ? ` (${effModel})` : ""}` : "enhance:bg";
       const flowPart = runningFlows.length === 1 ? ` · flow:${runningFlows[0]!.roleChain.join("→")}` : runningFlows.length > 1 ? ` · flows:${runningFlows.length} running` : "";
       const waitPart = waitingFlows.length > 0 ? ` · waiting_input:${waitingFlows.length}` : "";
       const jobPart = runningJobs.length > 0 ? ` · jobs:${runningJobs.length}` : "";
-      try { ctx?.ui?.setStatus?.("omp-enhance", `${rolePart}${flowPart}${waitPart}${jobPart}`); } catch {}
+      runWithDiagnostic("hub:ui", "Update status", () => ctx?.ui?.setStatus?.("omp-enhance", `${rolePart}${flowPart}${waitPart}${jobPart}`), fgWs.cwd);
     },
     disposeAll(): void {
       outbox.dispose(); inputSync.disposeAll();

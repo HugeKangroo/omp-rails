@@ -430,7 +430,7 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),
     ...(input.isConsultation ? { isConsultation: true } : {}),
     ...(input.isFinalContractStage !== undefined ? { isFinalContractStage: input.isFinalContractStage } : {}),
-    ...(input.concurrentPeerWritableGlobs?.length ? { concurrentPeerWritableGlobs: input.concurrentPeerWritableGlobs } : {}),
+    ...(input.concurrentPeerWritableGlobs ? { concurrentPeerWritableGlobs: input.concurrentPeerWritableGlobs } : {}),
     ...(input.downstreamObligations?.length ? { downstreamObligations: input.downstreamObligations } : {}),
     ...(input.priorTurnChangedPaths?.length ? { priorTurnChangedPaths: input.priorTurnChangedPaths } : {}),
     ...(input.priorTurnDeletedPaths?.length ? { priorTurnDeletedPaths: input.priorTurnDeletedPaths } : {}),

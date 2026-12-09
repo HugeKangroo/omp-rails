@@ -92,6 +92,16 @@ export function summarizeRecentDiagnostics(opts?: { cwd?: string; limit?: number
   };
 }
 
+export function runWithDiagnostic<T>(scope: string, message: string, fn: () => T, cwd?: string): T | undefined {
+  try { return fn(); }
+  catch (error) { recordDiagnostic(scope, message, { ...(cwd ? { cwd } : {}), error }); return undefined; }
+}
+
+export async function runAsyncWithDiagnostic<T>(scope: string, message: string, fn: () => Promise<T>, cwd?: string): Promise<T | undefined> {
+  try { return await fn(); }
+  catch (error) { recordDiagnostic(scope, message, { ...(cwd ? { cwd } : {}), error }); return undefined; }
+}
+
 export function clearDiagnosticsForTest(): void {
   recentDiagnostics.length = 0;
 }

@@ -19,12 +19,12 @@ interface ClassMetric {
 
 const srcDir = path.resolve(import.meta.dir, "..", "src");
 
-// Ratchet ceilings captured and tightened during Route A (2026-12-09). May only decrease, never increase!
-const MAX_TOTAL_SRC_LINES = 40_900;
-const MAX_HIGH_PRESSURE_FILES = 15;    // files >= 550 lines (down from 15 -> 14)
-const MAX_GIANT_FUNCTIONS = 40;        // functions > 120 lines (baseline: 40)
-const MAX_HIGH_BRANCH_FUNCTIONS = 160; // functions > 25 branches (baseline: 158)
-const MAX_EMPTY_CATCHES = 115;         // empty catch {} blocks (slashed 138 -> 113!)
+// Ratchet ceilings captured and tightened during S1/S2 (2026-12-09). May only decrease, never increase!
+const MAX_TOTAL_SRC_LINES = 40_880;    // down from 40,900 (actual: 40,875)
+const MAX_HIGH_PRESSURE_FILES = 9;     // files >= 550 lines (down from 15 -> 9)
+const MAX_GIANT_FUNCTIONS = 34;        // functions > 120 lines (down from 40 -> 34)
+const MAX_HIGH_BRANCH_FUNCTIONS = 152; // functions > 25 branches (down from 160 -> 152)
+const MAX_EMPTY_CATCHES = 26;          // empty catch {} blocks (slashed 138 -> 113 -> 25!)
 
 function collectTsFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];

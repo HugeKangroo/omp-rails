@@ -1,3 +1,5 @@
+import { runWithDiagnostic } from "../core/diagnostics.ts";
+
 export type KeyEventType = "press" | "repeat" | "release";
 
 export interface DecodedKeyEvent {
@@ -263,32 +265,16 @@ export function matchesHostKeybinding(kb: any, ev: DecodedKeyEvent, actionId: st
     if (actual.some(key => canonicalBinding(key) === id)) return true;
   }
   if (typeof kb.matchesId === "function") {
-    try {
-      if (kb.matchesId(ev.canonicalId, actionId)) return true;
-      const lower = ev.canonicalId.toLowerCase();
-      if (lower !== ev.canonicalId && kb.matchesId(lower, actionId)) return true;
-    } catch {}
+    const matched = runWithDiagnostic("keymap:match", `matchesId(${actionId}) threw`, () =>
+      Boolean(kb.matchesId(ev.canonicalId, actionId) || (ev.canonicalId.toLowerCase() !== ev.canonicalId && kb.matchesId(ev.canonicalId.toLowerCase(), actionId))),
+    );
+    if (matched) return true;
   }
   if (typeof kb.matches === "function") {
-    const keyEventPayload = {
-      key: ev.key,
-      id: ev.canonicalId,
-      canonicalId: ev.canonicalId,
-      raw: ev.raw,
-      ctrl: ev.ctrl,
-      shift: ev.shift,
-      alt: ev.alt,
-      super: ev.super,
-      repeat: ev.isRepeat,
-    };
-    try {
-      if (kb.matches(keyEventPayload, actionId)) return true;
-    } catch {}
-    // Only fall back to legacy string mocks when kb does not implement OMP 19.4+ KeybindingsManager APIs.
+    const payload = { key: ev.key, id: ev.canonicalId, canonicalId: ev.canonicalId, raw: ev.raw, ctrl: ev.ctrl, shift: ev.shift, alt: ev.alt, super: ev.super, repeat: ev.isRepeat };
+    if (runWithDiagnostic("keymap:match", `matches(${actionId}) threw`, () => Boolean(kb.matches(payload, actionId)))) return true;
     if (typeof kb.matchesId !== "function" && typeof kb.keysFor !== "function") {
-      try {
-        if (kb.matches(ev.raw, actionId)) return true;
-      } catch {}
+      if (runWithDiagnostic("keymap:match", `legacy matches(${actionId}) threw`, () => Boolean(kb.matches(ev.raw, actionId)))) return true;
     }
   }
   return false;

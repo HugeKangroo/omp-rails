@@ -13,7 +13,7 @@ const PAUSE_SLASH_CMD_RE = /^\/pause(?:\s+([\s\S]*))?$/i;
 
 function notifyUser(ctx: any, message: string, level: "info" | "warning" | "error" = "info"): void {
   if (typeof ctx?.ui?.notify === "function") {
-    try { ctx.ui.notify(message, level); return; } catch {}
+    try { ctx.ui.notify(message, level); return; } catch (error) { recordDiagnostic("shortcut:notify", "Host UI notify failed", { error }); }
   }
 }
 
@@ -59,7 +59,7 @@ export function handleHostPauseInput(
 function matchesHostRetryKey(ctx: any, key: OmpComposerKeyEvent, pi?: any): boolean {
   const kb = ctx?.keybindings ?? pi?.pi?.getKeybindings?.() ?? pi?.getKeybindings?.();
   if (kb && typeof kb.matches === "function") {
-    try { return Boolean(kb.matches(key, "app.retry")); } catch {}
+    try { return Boolean(kb.matches(key, "app.retry")); } catch (error) { recordDiagnostic("shortcut:keymatch", "Host keybinding match failed", { error }); }
   }
   const id = typeof key.id === "string" ? key.id.toLowerCase() : typeof key.key === "string" ? key.key.toLowerCase() : "";
   return id === "f5" || id === "alt+r";
@@ -76,7 +76,7 @@ function hasHostRetryableAssistantTurn(ctx: any): boolean {
         if (m.role === "assistant") return m.stopReason === "error" || m.stopReason === "aborted";
         if (m.role === "user") return false;
       }
-    } catch {}
+    } catch (error) { recordDiagnostic("shortcut:turn", "Failed to inspect session branch for retryable turn", { error }); }
   }
   const direct = ctx?.getLastAssistantMessage?.();
   return Boolean(direct && (direct.stopReason === "error" || direct.stopReason === "aborted"));
@@ -161,5 +161,5 @@ export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any, pi?: any): 
     });
     if (typeof offTerm === "function") disposers.push(offTerm);
   }
-  return disposers.length > 0 ? () => { for (const d of disposers) { try { d(); } catch {} } } : undefined;
+  return disposers.length > 0 ? () => { for (const d of disposers) { try { d(); } catch (error) { recordDiagnostic("shortcut:dispose", "Shortcut disposer threw", { error }); } } } : undefined;
 }

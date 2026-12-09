@@ -1,3 +1,4 @@
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import { waitingReceiptText } from "./settlement-context.ts";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
@@ -264,14 +265,14 @@ export function isHostSubagentSession(ctx: any): boolean {
     if (typeof rawFile === "string") sessionFile = rawFile.trim();
     const header = typeof sm.getHeader === "function" ? sm.getHeader() : undefined;
     if (typeof header?.parentSession === "string") parentSession = header.parentSession.trim();
-  } catch {}
+  } catch (error) { recordDiagnostic("delivery:subagent_check", "Failed reading sessionManager header/file", { error }); }
   if (sessionFile && parentSession) {
     const parentStem = path.resolve(parentSession.replace(/\.jsonl$/i, ""));
     if (path.resolve(sessionFile).startsWith(`${parentStem}${path.sep}`)) return true;
   }
   if (sessionFile) {
     const parentFile = `${path.dirname(path.resolve(sessionFile))}.jsonl`;
-    try { if (existsSync(parentFile)) return true; } catch {}
+    try { if (existsSync(parentFile)) return true; } catch (error) { recordDiagnostic("delivery:subagent_check", `Failed checking parent session file ${parentFile}`, { error }); }
   }
   if (!sessionFile && parentSession && ctx?.hasUI === false) return true;
   return false;
@@ -424,7 +425,7 @@ function branchReceipts(ctx: any, wholeSession = false): Map<string, BranchRecei
       const before = () => wholeSession ? null : captureUserTranscriptCursor({ sessionManager: { getBranch: () => entries.slice(0, i) } });
       for (const id of details.eventIds) if (typeof id === "string" && !out.has(id)) out.set(id, { cursors: details.waitingCursors, before });
     }
-  } catch {}
+  } catch (error) { recordDiagnostic("delivery:branch_receipts", "Failed scanning session branch receipts", { error }); }
   return out;
 }
 

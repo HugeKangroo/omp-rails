@@ -2,13 +2,13 @@ import path from "node:path";
 import { verifyArtifactDigest } from "../core/fs.ts";
 import {
   isWorkPackageNodeSpec, type FlowGraphPatch, type FlowMachineState, type FlowNodeRuntime,
-  type WorkPackageRecord, type WorkPackageStatus,
+  type FlowNodeSpec, type WorkPackageRecord, type WorkPackageStatus,
 } from "../core/graph-types.ts";
 import { MAX_LOCAL_SWARM_DEPTH, resolveSoloHarnessSpec } from "../core/solo-harness.ts";
 import { compileDelegatedAuthority } from "../core/authority.ts";
 import { batchFingerprint, batchResult, checkStageSubagentQuota, planBatch } from "./swarm-batch.ts";
 import { batchWinner, taskNodes } from "./swarm-selection.ts";
-import { resolveDelegatedScope, resolveNodeEffectiveRole } from "../core/scope.ts";
+import { resolveNodeEffectiveRole } from "../core/scope.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { HandoffEnvelope, RoleSpec } from "../core/types.ts";
 import type { LivePatchResult } from "./executor-gate.ts";
@@ -21,6 +21,7 @@ export { MAX_LOCAL_SWARM_FANOUT, MAX_LOCAL_SWARM_DEPTH } from "../core/solo-harn
 const TERMINAL_FLOW = new Set(["completed", "blocked", "stagnated", "rejected_max_rounds", "violation", "aborted_by_supervisor", "failed", "cancelled"]);
 const DEAD_END_NODE = new Set(["waiting_input", "blocked", "failed", "violation", "cancelled"]);
 const SETTLED_WP = new Set<WorkPackageStatus>(["completed", "blocked", "failed", "cancelled"]);
+const RUNNABLE_LOSER = new Set(["pending", "ready", "running"]);
 const STOP_TOKENS = new Set(["the", "and", "for", "with", "that", "this", "from", "into", "verify", "check", "confirm", "ensure", "must", "all"]);
 
 export const isNodeParked = (rt?: FlowNodeRuntime): boolean => Boolean(rt && ((rt.parkedWorkPackageIds?.length ?? 0) > 0 || rt.parkedForWorkPackage));
@@ -97,6 +98,26 @@ function replacementCoversAcceptance(oldPkg: WorkPackageRecord, newPkg: WorkPack
   return true;
 }
 
+function retireLosingNodes(
+  state: FlowMachineState,
+  candidateIds: readonly string[],
+  keepIds: ReadonlySet<string>,
+  nowIso: string,
+  onAbortNode?: (nodeId: string) => void,
+  statuses?: ReadonlySet<string>,
+): void {
+  for (const nid of candidateIds) {
+    if (keepIds.has(nid)) continue;
+    const rt = state.nodes[nid];
+    if (!rt || rt.status === "succeeded" || rt.status === "violation") continue;
+    if (statuses && !statuses.has(rt.status)) continue;
+    rt.status = "skipped";
+    rt.activeStageId = null;
+    rt.endedAt ??= nowIso;
+    onAbortNode?.(nid);
+  }
+}
+
 export function syncWorkPackagesOnState(
   state: FlowMachineState,
   nowIso: string,
@@ -108,9 +129,7 @@ export function syncWorkPackagesOnState(
     const reqRt = state.nodes[pkg.requesterNodeId];
     if (SETTLED_WP.has(pkg.status)) {
       if (pkg.joinPolicy === "any" && pkg.status === "completed" && onAbortNode) {
-        for (const nid of pkg.nodeIds) {
-          if (state.nodes[nid]?.status === "skipped") onAbortNode(nid);
-        }
+        for (const nid of pkg.nodeIds) if (state.nodes[nid]?.status === "skipped") onAbortNode(nid);
       }
       if (reqRt?.parkedWorkPackageIds?.includes(pkg.id)) reqRt.parkedWorkPackageIds = reqRt.parkedWorkPackageIds.filter((id) => id !== pkg.id);
       continue;
@@ -119,16 +138,9 @@ export function syncWorkPackagesOnState(
     // soon as the first complete candidate exists, then run that merge alone.
     if (pkg.joinPolicy === "any" && pkg.batch && pkg.terminalNodeIds.some(id => state.spec.nodes.some(n => n.id === id && n.kind === "merge"))) {
       const winner = batchWinner(state, pkg);
-      if (winner) for (const id of pkg.batch.taskIds) {
-        if (id === winner) continue;
-        for (const n of taskNodes(state, id)) {
-          const rt = state.nodes[n.id]!;
-          if (rt.status === "succeeded" || rt.status === "violation") continue;
-          rt.status = "skipped";
-          rt.activeStageId = null;
-          rt.endedAt ??= nowIso;
-          onAbortNode?.(n.id);
-        }
+      if (winner) {
+        const losers = pkg.batch.taskIds.filter(id => id !== winner).flatMap(id => taskNodes(state, id).map(n => n.id));
+        retireLosingNodes(state, losers, new Set(), nowIso, onAbortNode);
       }
     }
     const ev = evaluateWorkPackageStatus(state, pkg);
@@ -138,15 +150,7 @@ export function syncWorkPackagesOnState(
     if (ev.status === "completed") {
       if (pkg.joinPolicy === "any") {
         const winnerId = pkg.terminalNodeIds.find((id) => state.nodes[id]?.status === "succeeded");
-        for (const nid of pkg.nodeIds) {
-          if (nid === winnerId) continue;
-          const rt = state.nodes[nid];
-          if (rt && (rt.status === "pending" || rt.status === "ready" || rt.status === "running")) {
-            rt.status = "skipped";
-            rt.endedAt = rt.endedAt ?? nowIso;
-            onAbortNode?.(nid);
-          }
-        }
+        retireLosingNodes(state, pkg.nodeIds, new Set(winnerId ? [winnerId] : []), nowIso, onAbortNode, RUNNABLE_LOSER);
       }
       const termEnvs = pkg.terminalNodeIds
         .map((id) => state.nodes[id]?.lastHandoff)
@@ -250,18 +254,107 @@ function buildSettledResult(state: FlowMachineState, pkg: WorkPackageRecord): Wo
   };
 }
 
-function delegationDepthError(state: FlowMachineState, requester: string): string | undefined {
-  const node = state.spec.nodes.find(n => n.id === requester);
-  if (node && (isWorkPackageNodeSpec(node) || node.spawnedByNodeId)) {
-    return `Local swarm nesting depth limit (${MAX_LOCAL_SWARM_DEPTH}) reached: spawned subagents cannot recursively spawn subagents.`;
+export interface SubgraphPatchPlan {
+  packageId: string; seq: number; requesterNodeId: string;
+  addNodes: FlowNodeSpec[]; patchRoles: ReadonlyMap<string, RoleSpec>;
+  record: Omit<WorkPackageRecord, "id" | "requesterNodeId" | "nodeIds" | "terminalNodeIds" | "status" | "createdAt">;
+}
+
+export function applySubgraphPatchDraft(
+  plan: SubgraphPatchPlan, draft: FlowMachineState, addedIds: readonly string[], nextSpec: FlowMachineState["spec"],
+): void {
+  const nodeIds = addedIds.length > 0 ? [...addedIds] : plan.addNodes.map((n) => n.id), idSet = new Set(nodeIds);
+  for (const list of [nextSpec.nodes, draft.spec.nodes]) {
+    for (const n of list) if (idSet.has(n.id)) { n.workPackageId = plan.packageId; n.spawnedByNodeId = plan.requesterNodeId; }
+  }
+  const addedSpecs = nextSpec.nodes.filter((n) => idSet.has(n.id));
+  const termIds = nodeIds.filter((id) => !addedSpecs.some((n) => n.dependsOn.includes(id)));
+  draft.nextWorkPackageSeq = Math.max(draft.nextWorkPackageSeq ?? 0, plan.seq);
+  draft.workPackages = {
+    ...(draft.workPackages ?? {}),
+    [plan.packageId]: {
+      id: plan.packageId, requesterNodeId: plan.requesterNodeId, ...plan.record,
+      nodeIds, terminalNodeIds: termIds.length > 0 ? termIds : nodeIds.slice(-1),
+      status: "active", createdAt: new Date().toISOString(),
+    },
+  };
+  const reqRt = draft.nodes[plan.requesterNodeId];
+  if (reqRt) {
+    reqRt.parkedWorkPackageIds = [...new Set([...(reqRt.parkedWorkPackageIds ?? []), plan.packageId])];
+    reqRt.parkedForWorkPackage = true;
   }
 }
 
-function requesterRole(state: FlowMachineState, id: string) {
-  const node = state.spec.nodes.find(n => n.id === id);
+function preflightSubgraphDelegation(
+  state: FlowMachineState, requester: string, isLoopEnded: boolean, flowId: string, parentFailStatus: "scope_rejected" | "invalid_requester",
+) {
+  if (isLoopEnded || TERMINAL_FLOW.has(state.status)) return { ok: false as const, status: state.status, error: `Flow "${flowId}" is no longer active.` };
+  const node = state.spec.nodes.find((n) => n.id === requester);
+  if (node && (isWorkPackageNodeSpec(node) || node.spawnedByNodeId)) {
+    return { ok: false as const, status: "depth_exceeded", error: `Local swarm nesting depth limit (${MAX_LOCAL_SWARM_DEPTH}) reached: spawned subagents cannot recursively spawn subagents.` };
+  }
   const role = node?.role && state.roleSnapshots?.[node.role];
-  if (!role || !node) return { ok: false as const, reason: "Cannot establish the parent role from the Flow checkpoint." };
-  return resolveNodeEffectiveRole(role, node);
+  const parent = role && node ? resolveNodeEffectiveRole(role, node) : { ok: false as const, reason: "Cannot establish the parent role from the Flow checkpoint." };
+  if (!parent.ok) return { ok: false as const, status: parentFailStatus, error: parent.reason };
+  return { ok: true as const, parent: parent.role, limits: resolveSoloHarnessSpec(parent.role).localSwarm, round: state.nodes[requester]?.repairRound ?? 0 };
+}
+
+function planSingleWorkPackage(
+  state: FlowMachineState, req: Parameters<WorkPackageDelegateFn>[0], parent: RoleSpec, maxFanout: number, round: number,
+  reqKey?: string, replacesId?: string,
+): { ok: true; plan: SubgraphPatchPlan } | { ok: false; status: string; error: string } {
+  const target = state.roleSnapshots?.[req.targetRole.id] ?? req.targetRole;
+  const scope = compileDelegatedAuthority(parent, target, { allowSameRoleFork: true });
+  if (!scope.ok) return { ok: false, status: target.internal || target.id === "supervisor" ? "patch_rejected" : "scope_rejected", error: scope.reason };
+  const revision = state.reconciledMandateRev ?? state.initialMandateRev ?? req.upstreamHandoff.mandateRev;
+  const quota = checkStageSubagentQuota({ state, requesterNodeId: req.requesterNodeId, additionalTasks: 1, maxFanout, currentRev: revision, currentRound: round, ignorePackageId: replacesId });
+  if (!quota.ok) return { ok: false, status: "fanout_exceeded", error: quota.error };
+  const seq = nextWpSequence(state), slug = req.targetRole.id.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 24) || "role", rootId = `wp-${seq}-${slug}`;
+  return {
+    ok: true,
+    plan: {
+      packageId: rootId, seq, requesterNodeId: req.requesterNodeId,
+      addNodes: [{
+        id: rootId, kind: "role", role: req.targetRole.id, dependsOn: [], workPackageId: rootId, spawnedByNodeId: req.requesterNodeId,
+        writableScope: scope.writableScope, lockedProtected: scope.lockedProtected, delegatedPermissions: scope.delegatedPermissions,
+        brief: { owns: req.brief, acceptance: [...(req.acceptance ?? [])] },
+      }],
+      patchRoles: new Map([[req.targetRole.id, req.targetRole]]),
+      record: {
+        targetRoleId: req.targetRole.id, requesterRound: round, ...(reqKey ? { requestKey: reqKey } : {}), ...(replacesId ? { replacesPackageId: replacesId } : {}),
+        brief: req.brief, ...(req.acceptance?.length ? { acceptance: [...req.acceptance] } : {}), initialHandoffId: req.upstreamHandoff.id, initialHandoff: req.upstreamHandoff,
+      },
+    },
+  };
+}
+
+function resolveBatchSubgraphPlan(
+  state: FlowMachineState, req: Parameters<SubagentBatchDelegateFn>[0], pre: { parent: RoleSpec; limits: ReturnType<typeof resolveSoloHarnessSpec>["localSwarm"]; round: number },
+  key: string | undefined, fingerprint: string, revision: number, isGitRepo: boolean,
+): { kind: "dup"; pkgId: string } | { kind: "plan"; plan: SubgraphPatchPlan } | { kind: "err"; status: string; error: string } {
+  const requester = req.requesterNodeId;
+  const sameStage = (rev = revision, repair = pre.round) => rev === revision && repair === pre.round;
+  const previous = Object.values(state.workPackages ?? {}).filter((p) =>
+    p.requesterNodeId === requester && p.joinPolicy && sameStage(p.initialHandoff?.mandateRev, p.batch?.requesterRound));
+  const dup = key && previous.find((p) => p.requestKey === key);
+  if (dup) return dup.batch?.fingerprint === fingerprint ? { kind: "dup", pkgId: dup.id } : { kind: "err", status: "request_conflict", error: "requestKey already identifies a different batch." };
+  if (previous.some((p) => !SETTLED_WP.has(p.status))) return { kind: "err", status: "batch_active", error: "Resume the pending batch first." };
+  if (previous.length >= pre.limits.maxBatches) return { kind: "err", status: "batch_limit", error: "Local batch limit reached for this stage." };
+  const quota = checkStageSubagentQuota({ state, requesterNodeId: requester, additionalTasks: req.tasks.length, maxFanout: pre.limits.maxFanout, currentRev: revision, currentRound: pre.round });
+  if (!quota.ok) return { kind: "err", status: "fanout_exceeded", error: quota.error };
+  const seq = nextWpSequence(state), planned = planBatch(state, req, pre.parent, seq, isGitRepo);
+  if (!planned.ok) return { kind: "err", status: planned.status, error: planned.error };
+  return {
+    kind: "plan",
+    plan: {
+      packageId: planned.batchId, seq, requesterNodeId: requester, addNodes: planned.addNodes, patchRoles: planned.patchRoles,
+      record: {
+        batch: planned.batch, requestKey: key, targetRoleId: req.tasks.map((t) => t.role.id).join(","),
+        joinPolicy: req.join, brief: req.tasks.map((t) => t.brief).join(" | "),
+        initialHandoffId: req.upstreamHandoff.id, initialHandoff: req.upstreamHandoff,
+      },
+    },
+  };
 }
 
 export function createWorkPackageCoordinator(input: {
@@ -273,6 +366,8 @@ export function createWorkPackageCoordinator(input: {
   }) => Promise<LivePatchResult>;
 }) {
   const waiters = new Map<string, Array<(res: WorkPackageResult) => void>>();
+  const pending = new Map<string, { revision: number; round: number; key?: string; fingerprint: string; result: Promise<SubagentBatchResult> }>();
+
   const settle = (flowEnded = false): void => {
     const state = input.getState();
     syncWorkPackagesOnState(state, new Date().toISOString(), input.abortNode);
@@ -280,229 +375,77 @@ export function createWorkPackageCoordinator(input: {
       const pkg = state.workPackages?.[pkgId];
       if (!pkg) {
         waiters.delete(pkgId);
-        for (const cb of cbs) {
-          cb({
-            ok: false, status: state.status, workPackageId: pkgId, workPackageNodeIds: [], terminalNodeId: "",
-            envelope: null, phaseEnvelopes: [], error: `Work package "${pkgId}" missing from state.`,
-          });
-        }
+        const missing = { ok: false, status: state.status, workPackageId: pkgId, workPackageNodeIds: [], terminalNodeId: "", envelope: null, phaseEnvelopes: [], error: `Work package "${pkgId}" missing from state.` };
+        for (const cb of cbs) cb(missing);
         continue;
       }
-      const flowStopped = flowEnded || TERMINAL_FLOW.has(state.status)
-        || state.status === "interrupted" || state.status === "waiting_input";
-      if (!SETTLED_WP.has(pkg.status) && !flowStopped) continue;
+      if (!SETTLED_WP.has(pkg.status) && !flowEnded && !TERMINAL_FLOW.has(state.status) && state.status !== "interrupted" && state.status !== "waiting_input") continue;
       waiters.delete(pkgId);
       const res = buildSettledResult(state, pkg);
       for (const cb of cbs) cb(res);
     }
   };
+  const awaitWorkPackage = (pkgId: string): Promise<WorkPackageResult> =>
+    new Promise<WorkPackageResult>((resolve) => { waiters.set(pkgId, [...(waiters.get(pkgId) ?? []), resolve]); settle(); });
+  const admitSubgraphPatch = (plan: SubgraphPatchPlan): Promise<LivePatchResult> => input.enqueuePatch({
+    patch: { addNodes: plan.addNodes }, patchRoles: plan.patchRoles, parkedNodeIds: new Set([plan.requesterNodeId]),
+    onValidatedDraft: (draft, addedIds, nextSpec) => applySubgraphPatchDraft(plan, draft, addedIds, nextSpec),
+  });
+  const failWp = (status: string, error: string): WorkPackageResult => ({ ok: false, status, workPackageNodeIds: [], terminalNodeId: "", envelope: null, phaseEnvelopes: [], error });
+
   const delegate: WorkPackageDelegateFn = async (req) => {
-    const state = input.getState();
-    if (input.isLoopEnded() || TERMINAL_FLOW.has(state.status)) {
-      return {
-        ok: false, status: state.status, workPackageNodeIds: [], terminalNodeId: "",
-        envelope: null, phaseEnvelopes: [], error: `Flow "${input.flowId}" is no longer active.`,
-      };
-    }
-    const depthError = delegationDepthError(state, req.requesterNodeId);
-    if (depthError) return {
-      ok: false, status: "depth_exceeded", workPackageNodeIds: [], terminalNodeId: "",
-      envelope: null, phaseEnvelopes: [], error: depthError,
-    };
+    const state = input.getState(), requester = req.requesterNodeId;
+    const pre = preflightSubgraphDelegation(state, requester, input.isLoopEnded(), input.flowId, "scope_rejected");
+    if (!pre.ok) return failWp(pre.status, pre.error);
     const reqKey = req.requestKey?.trim() || undefined;
     if (reqKey) {
-      const dup = Object.values(state.workPackages ?? {}).find(
-        (p) => !p.joinPolicy && p.requesterNodeId === req.requesterNodeId && p.requestKey === reqKey,
-      );
-      if (dup) {
-        return SETTLED_WP.has(dup.status)
-          ? buildSettledResult(state, dup)
-          : await new Promise<WorkPackageResult>((resolve) => {
-              waiters.set(dup.id, [...(waiters.get(dup.id) ?? []), resolve]);
-              settle();
-            });
-      }
+      const dup = Object.values(state.workPackages ?? {}).find((p) => !p.joinPolicy && p.requesterNodeId === requester && p.requestKey === reqKey);
+      if (dup) return SETTLED_WP.has(dup.status) ? buildSettledResult(state, dup) : awaitWorkPackage(dup.id);
     }
     const replacesId = req.replacesPackageId?.trim() || undefined;
     if (replacesId) {
       const oldPkg = state.workPackages?.[replacesId];
       if (!oldPkg || (oldPkg.status !== "blocked" && oldPkg.status !== "failed") || oldPkg.replacedByPackageId) {
-        return {
-          ok: false, status: "invalid_replacement", workPackageNodeIds: [], terminalNodeId: "",
-          envelope: null, phaseEnvelopes: [],
-          error: `replacesPackageId "${replacesId}" does not reference an unresolved blocked/failed work package.`,
-        };
+        return failWp("invalid_replacement", `replacesPackageId "${replacesId}" does not reference an unresolved blocked/failed work package.`);
       }
     }
-    const parent = requesterRole(state, req.requesterNodeId);
-    if (!parent.ok) {
-      return {
-        ok: false, status: "scope_rejected", workPackageNodeIds: [], terminalNodeId: "",
-        envelope: null, phaseEnvelopes: [], error: parent.reason,
-      };
-    }
-    const target = state.roleSnapshots?.[req.targetRole.id] ?? req.targetRole;
-    const scope = compileDelegatedAuthority(parent.role, target, { allowSameRoleFork: true });
-    if (!scope.ok) {
-      return {
-        ok: false, status: target.internal || target.id === "supervisor" ? "patch_rejected" : "scope_rejected",
-        workPackageNodeIds: [], terminalNodeId: "", envelope: null, phaseEnvelopes: [], error: scope.reason,
-      };
-    }
-    const limits = resolveSoloHarnessSpec(parent.role).localSwarm;
-    const revision = state.reconciledMandateRev ?? state.initialMandateRev ?? req.upstreamHandoff.mandateRev;
-    const round = state.nodes[req.requesterNodeId]?.repairRound ?? 0;
-    const quota = checkStageSubagentQuota({
-      state, requesterNodeId: req.requesterNodeId, additionalTasks: 1, maxFanout: limits.maxFanout,
-      currentRev: revision, currentRound: round, ignorePackageId: replacesId,
-    });
-    if (!quota.ok) {
-      return {
-        ok: false, status: "fanout_exceeded", workPackageNodeIds: [], terminalNodeId: "",
-        envelope: null, phaseEnvelopes: [], error: quota.error,
-      };
-    }
-    const seq = nextWpSequence(state);
-    const slug = req.targetRole.id.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 24) || "role";
-    const rootId = `wp-${seq}-${slug}`;
-    const patchRes = await input.enqueuePatch({
-      patch: {
-        addNodes: [{
-          id: rootId, kind: "role", role: req.targetRole.id, dependsOn: [],
-          workPackageId: rootId, spawnedByNodeId: req.requesterNodeId,
-          writableScope: scope.writableScope, lockedProtected: scope.lockedProtected, delegatedPermissions: scope.delegatedPermissions,
-          brief: { owns: req.brief, acceptance: [...(req.acceptance ?? [])] },
-        }],
-      },
-      patchRoles: new Map([[req.targetRole.id, req.targetRole]]),
-      parkedNodeIds: new Set([req.requesterNodeId]),
-      onValidatedDraft: (draft, addedIds, nextSpec) => {
-        const nodeIds = addedIds.length > 0 ? addedIds : [rootId];
-        for (const n of nextSpec.nodes) {
-          if (nodeIds.includes(n.id)) { n.workPackageId = rootId; n.spawnedByNodeId = req.requesterNodeId; }
-        }
-        for (const n of draft.spec.nodes) {
-          if (nodeIds.includes(n.id)) { n.workPackageId = rootId; n.spawnedByNodeId = req.requesterNodeId; }
-        }
-        const termIds = nodeIds.filter(
-          (id) => !nodeIds.some((other) => nextSpec.nodes.find((n) => n.id === other)?.dependsOn.includes(id)),
-        );
-        draft.nextWorkPackageSeq = Math.max(draft.nextWorkPackageSeq ?? 0, seq);
-        draft.workPackages = {
-          ...(draft.workPackages ?? {}),
-          [rootId]: {
-            id: rootId, requesterNodeId: req.requesterNodeId, targetRoleId: req.targetRole.id,
-            requesterRound: draft.nodes[req.requesterNodeId]?.repairRound ?? draft.repairRound,
-            ...(reqKey ? { requestKey: reqKey } : {}), ...(replacesId ? { replacesPackageId: replacesId } : {}),
-            brief: req.brief, ...(req.acceptance?.length ? { acceptance: [...req.acceptance] } : {}),
-            nodeIds, terminalNodeIds: termIds.length > 0 ? termIds : nodeIds.slice(-1),
-            initialHandoffId: req.upstreamHandoff.id, initialHandoff: req.upstreamHandoff,
-            status: "active", createdAt: new Date().toISOString(),
-          },
-        };
-        const reqRt = draft.nodes[req.requesterNodeId];
-        if (reqRt) {
-          reqRt.parkedWorkPackageIds = [...new Set([...(reqRt.parkedWorkPackageIds ?? []), rootId])];
-          reqRt.parkedForWorkPackage = true;
-        }
-      },
-    });
-    if (!patchRes.patched) {
-      return {
-        ok: false, status: "patch_rejected", workPackageNodeIds: [], terminalNodeId: "",
-        envelope: null, phaseEnvelopes: [], error: patchRes.error,
-      };
-    }
-    return await new Promise<WorkPackageResult>((resolve) => {
-      waiters.set(rootId, [...(waiters.get(rootId) ?? []), resolve]);
-      settle();
-    });
+    const planned = planSingleWorkPackage(state, req, pre.parent, pre.limits.maxFanout, pre.round, reqKey, replacesId);
+    if (!planned.ok) return failWp(planned.status, planned.error);
+    const patchRes = await admitSubgraphPatch(planned.plan);
+    return patchRes.patched ? awaitWorkPackage(planned.plan.packageId) : failWp("patch_rejected", patchRes.error ?? "Failed to patch work package.");
   };
 
-  const pending = new Map<string, {
-    revision: number; round: number; key?: string; fingerprint: string; result: Promise<SubagentBatchResult>;
-  }>();
-  const delegateBatch: SubagentBatchDelegateFn = async req => {
+  const delegateBatch: SubagentBatchDelegateFn = async (req) => {
     const state = input.getState(), requester = req.requesterNodeId;
-    const fail = (status: string, error: string): SubagentBatchResult => ({
-      ok: false, status, joinPolicy: req.join, workPackageNodeIds: [], results: [], phaseEnvelopes: [], error,
-    });
-    if (input.isLoopEnded() || TERMINAL_FLOW.has(state.status)) return fail(state.status, "Flow is no longer active.");
-    const depthError = delegationDepthError(state, requester);
-    if (depthError) return fail("depth_exceeded", depthError);
-    const parent = requesterRole(state, requester);
-    if (!parent.ok) return fail("invalid_requester", parent.reason);
-    const limits = resolveSoloHarnessSpec(parent.role).localSwarm;
+    const fail = (status: string, error: string): SubagentBatchResult => ({ ok: false, status, joinPolicy: req.join, workPackageNodeIds: [], results: [], phaseEnvelopes: [], error });
+    const pre = preflightSubgraphDelegation(state, requester, input.isLoopEnded(), input.flowId, "invalid_requester");
+    if (!pre.ok) return fail(pre.status, pre.error);
     const key = req.requestKey?.trim(), fingerprint = batchFingerprint(req);
     if (req.requestKey !== undefined && !key) return fail("invalid_key", "requestKey must be non-empty.");
-    const conflict = () => fail("request_conflict", "requestKey already identifies a different batch.");
     const revision = state.reconciledMandateRev ?? state.initialMandateRev ?? req.upstreamHandoff.mandateRev;
-    const round = state.nodes[requester]!.repairRound;
     if (req.upstreamHandoff.mandateRev !== revision) return fail("stale_request", "Batch mandate revision does not match this stage.");
-    const sameStage = (rev = revision, repair = round) => rev === revision && repair === round;
     const active = pending.get(requester);
     if (active) {
-      if (sameStage(active.revision, active.round) && key && key === active.key) {
-        return fingerprint === active.fingerprint ? active.result : conflict();
+      if (active.revision === revision && active.round === pre.round && key && key === active.key) {
+        return fingerprint === active.fingerprint ? active.result : fail("request_conflict", "requestKey already identifies a different batch.");
       }
       return fail("batch_active", "Wait for the current batch before forking this parent checkout again.");
     }
-    const previous = Object.values(state.workPackages ?? {}).filter(p =>
-      p.requesterNodeId === requester && p.joinPolicy && sameStage(p.initialHandoff?.mandateRev, p.batch?.requesterRound));
-    const wait = async (id: string) => {
-      const res = await new Promise<WorkPackageResult>(resolve => {
-        waiters.set(id, [...(waiters.get(id) ?? []), resolve]);
-        settle();
-      });
-      const final = input.getState();
-      const pkg = final.workPackages?.[id];
+    const waitBatch = async (id: string) => {
+      const res = await awaitWorkPackage(id), final = input.getState(), pkg = final.workPackages?.[id];
       return pkg?.batch ? batchResult(final, pkg, res) : fail("missing_batch", res.error ?? "Batch disappeared.");
     };
-    const dup = key && previous.find(p => p.requestKey === key);
-    if (dup) return dup.batch?.fingerprint === fingerprint ? wait(dup.id) : conflict();
-    if (previous.some(p => !SETTLED_WP.has(p.status))) return fail("batch_active", "Resume the pending batch first.");
-    if (previous.length >= limits.maxBatches) return fail("batch_limit", "Local batch limit reached for this stage.");
-    const quota = checkStageSubagentQuota({
-      state, requesterNodeId: requester, additionalTasks: req.tasks.length, maxFanout: limits.maxFanout,
-      currentRev: revision, currentRound: round,
-    });
-    if (!quota.ok) return fail("fanout_exceeded", quota.error);
-    const seq = nextWpSequence(state);
-    const plan = planBatch(state, req, parent.role, seq, Boolean(input.isGitRepo?.()));
-    if (!plan.ok) return fail(plan.status, plan.error);
-    const { batchId, addNodes, patchRoles, batch } = plan;
-    const result = input.enqueuePatch({
-      patch: { addNodes }, patchRoles, parkedNodeIds: new Set([requester]),
-      onValidatedDraft: (draft, addedIds, nextSpec) => {
-        const nodeIds = addedIds.length ? addedIds : addNodes.map(n => n.id);
-        const nodes = nextSpec.nodes.filter(n => nodeIds.includes(n.id));
-        for (const n of nodes) { n.workPackageId = batchId; n.spawnedByNodeId = requester; }
-        const terminalNodeIds = nodeIds.filter(id => !nodes.some(n => n.dependsOn.includes(id)));
-        draft.nextWorkPackageSeq = Math.max(draft.nextWorkPackageSeq ?? 0, seq);
-        draft.workPackages = {
-          ...(draft.workPackages ?? {}),
-          [batchId]: {
-            id: batchId, requesterNodeId: requester, batch, requestKey: key,
-            targetRoleId: req.tasks.map(t => t.role.id).join(","), joinPolicy: req.join, brief: req.tasks.map(t => t.brief).join(" | "),
-            nodeIds, terminalNodeIds, initialHandoffId: req.upstreamHandoff.id, initialHandoff: req.upstreamHandoff,
-            status: "active", createdAt: new Date().toISOString(),
-          },
-        };
-        const rt = draft.nodes[requester]!;
-        rt.parkedWorkPackageIds = [...new Set([...(rt.parkedWorkPackageIds ?? []), batchId])];
-        rt.parkedForWorkPackage = true;
-      },
-    }).then(res => res.patched ? wait(batchId) : fail("patch_rejected", res.error ?? "Failed to patch local batch."));
-    pending.set(requester, { revision, round, key, fingerprint, result });
+    const resolved = resolveBatchSubgraphPlan(state, req, pre, key, fingerprint, revision, Boolean(input.isGitRepo?.()));
+    if (resolved.kind === "err") return fail(resolved.status, resolved.error);
+    if (resolved.kind === "dup") return waitBatch(resolved.pkgId);
+    const result = admitSubgraphPatch(resolved.plan).then((res) => res.patched ? waitBatch(resolved.plan.packageId) : fail("patch_rejected", res.error ?? "Failed to patch local batch."));
+    pending.set(requester, { revision, round: pre.round, key, fingerprint, result });
     try { return await result; } finally { pending.delete(requester); }
   };
 
   const getInitialHandoff = (nodeId: string, parentGroupId?: string): HandoffEnvelope | undefined => {
     const pkg = findWorkPackageForNode(input.getState(), nodeId, parentGroupId);
-    return !pkg
-      ? undefined
-      : (pkg.initialHandoff
-        ?? (pkg.initialHandoffId && !input.store.isClosed() ? (input.store.getHandoff(pkg.initialHandoffId) ?? undefined) : undefined));
+    return !pkg ? undefined : (pkg.initialHandoff ?? (pkg.initialHandoffId && !input.store.isClosed() ? (input.store.getHandoff(pkg.initialHandoffId) ?? undefined) : undefined));
   };
   return { delegate, delegateBatch, settle, getInitialHandoff };
 }

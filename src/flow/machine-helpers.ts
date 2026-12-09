@@ -2,7 +2,7 @@ import { consumeTemporaryGrants } from "./auth-grants.ts";
 import { inferHumanNodeMode, resolveHumanOptionAction } from "./human-policy.ts";
 import { retainsRecoveryInputs } from "../core/flow-recovery.ts";
 import { localConcurrency } from "./swarm-batch.ts";
-import { selectedSources } from "./swarm-selection.ts";
+import { collectIgnorableJoinLosers, selectedSources } from "./swarm-selection.ts";
 import { invalidateNodeDeliveries, retainedGroupBase } from "./delivery-invalidation.ts";
 import { isWorkPackageNodeSpec, type FlowCommand, type FlowGraphNodeView, type FlowGraphSnapshot, type FlowMachineState, type FlowNodeRuntime, type FlowNodeSpec, type NodeStatus } from "../core/graph-types.ts";
 import { computeAncestorMap, computeDescendantMap } from "./graph.ts";
@@ -152,16 +152,25 @@ function isStandaloneReadOnlyAuditSink(
   return sinks.length === 1 && sinks[0]!.id === fromNodeId;
 }
 
+function disposeWarmSession(next: FlowMachineState, id: string, commands: FlowCommand[], disposedSlots?: Set<string>): void {
+  const rt = next.nodes[id]!;
+  if (rt.sessionResidency !== "warm") return;
+  rt.sessionResidency = "disposed";
+  const slot = getNodeSpec(next, id)?.sessionGroup ?? id;
+  if (!disposedSlots || !disposedSlots.has(slot)) {
+    disposedSlots?.add(slot);
+    commands.push({ type: "DISPOSE_SESSION", nodeId: slot });
+  }
+}
+
+function settleTerminal(next: FlowMachineState, commands: FlowCommand[], nowIso: string, status: FlowMachineState["status"], reason: string): void {
+  next.status = status; next.endedAt = nowIso; next.reason = reason;
+  emitTerminalCleanup(next, commands);
+}
+
 export function emitTerminalCleanup(next: FlowMachineState, commands: FlowCommand[], kind: "settled" | "conflict" = "settled"): void {
   const disposedSlots = new Set<string>();
-  for (const id of next.nodeOrder) {
-    const rt = next.nodes[id]!, spec = getNodeSpec(next, id);
-    if (rt.sessionResidency === "warm") {
-      rt.sessionResidency = "disposed";
-      const slot = spec?.sessionGroup ?? id;
-      if (!disposedSlots.has(slot)) { disposedSlots.add(slot); commands.push({ type: "DISPOSE_SESSION", nodeId: slot }); }
-    }
-  }
+  for (const id of next.nodeOrder) disposeWarmSession(next, id, commands, disposedSlots);
   const hadWorktree = next.nodeOrder.some((id) => next.nodes[id]!.worktreePath !== null) || Boolean(next.preparingWorktreeGroups);
   if (next.status === "completed") return; // Executor publishes completion only after final delivery.
   if (hadWorktree && !retainsRecoveryInputs(next.status) && (!next.pendingLanding || next.status === "cancelled")) {
@@ -203,26 +212,19 @@ export function dispatchSingleNode(
       : null;
     if (existingGroupWt) {
       rt.worktreePath = existingGroupWt;
-    } else if (groupKey && next.preparingWorktreeGroups?.[groupKey]) {
-      if (!next.preparingWorktreeGroups[groupKey]!.includes(nodeId)) {
-        next.preparingWorktreeGroups[groupKey]!.push(nodeId);
-      }
-      rt.status = "running";
-      if (!rt.startedAt) rt.startedAt = nowIso;
-      return;
     } else {
-      if (groupKey) {
-        next.preparingWorktreeGroups = { ...(next.preparingWorktreeGroups ?? {}), [groupKey]: [nodeId] };
-      }
       rt.status = "running";
       if (!rt.startedAt) rt.startedAt = nowIso;
+      if (groupKey && next.preparingWorktreeGroups?.[groupKey]) {
+        if (!next.preparingWorktreeGroups[groupKey]!.includes(nodeId)) next.preparingWorktreeGroups[groupKey]!.push(nodeId);
+        return;
+      }
+      if (groupKey) next.preparingWorktreeGroups = { ...(next.preparingWorktreeGroups ?? {}), [groupKey]: [nodeId] };
       const base = retainedGroupBase(next, spec) ?? findUpstreamCommitBase(next, nodeId)?.commitSha;
       rt.activeStageId = `prepare-${++next.nextStageSeq}-${nodeId}`;
       commands.push({
-        type: "PREPARE_WORKTREE",
-        nodeId, stageId: rt.activeStageId,
-        ...(groupKey ? { worktreeGroup: groupKey } : {}),
-        ...(base ? { baseCommitSha: base } : {}),
+        type: "PREPARE_WORKTREE", nodeId, stageId: rt.activeStageId,
+        ...(groupKey ? { worktreeGroup: groupKey } : {}), ...(base ? { baseCommitSha: base } : {}),
         dependsOn: [...spec.dependsOn],
       });
       return;
@@ -379,67 +381,37 @@ export function evaluateFlowSettlement(
   next: FlowMachineState, commands: FlowCommand[], nowIso: string, allowActiveOnTargetedResume = false,
 ): void {
   if (next.status !== "running") return;
-  const statuses = next.nodeOrder.map((id) => next.nodes[id]!.status);
   const active = next.nodeOrder.some((id) => {
     const rt = next.nodes[id]!;
-    if (rt.status === "running") return !isNodeParked(rt);
-    if (rt.status === "ready") return !hasUnsettledParkedWorkPackages(next, rt);
-    return false;
+    return rt.status === "running" ? !isNodeParked(rt) : rt.status === "ready" ? !hasUnsettledParkedWorkPackages(next, rt) : false;
   });
   const waitingNodes = next.nodeOrder.filter((id) => next.nodes[id]!.status === "waiting_input");
-  const shouldPauseForWaiting = waitingNodes.length > 0 && (!active || (next.spec.policies.pauseOnWaitingInput === "whole_flow" && !allowActiveOnTargetedResume));
-  if (shouldPauseForWaiting) {
+  if (waitingNodes.length > 0 && (!active || (next.spec.policies.pauseOnWaitingInput === "whole_flow" && !allowActiveOnTargetedResume))) {
     suspendRunningNodes(next, commands, "Paused while flow awaits user input.");
-    next.status = "waiting_input";
-    next.reason = formatWaitingNodesReason(next, waitingNodes);
+    next.status = "waiting_input"; next.reason = formatWaitingNodesReason(next, waitingNodes);
     commands.push({ type: "WAKE_COORDINATOR", kind: "needs_input", summary: next.reason, ...(waitingNodes.length === 1 ? { nodeId: waitingNodes[0] } : {}) });
     return;
   }
   if (active) return;
-  const ignoredAnyLosers = new Set<string>();
-  for (const pkg of Object.values(next.workPackages ?? {})) {
-    if (pkg.joinPolicy === "any" && pkg.status === "completed") {
-      for (const nid of pkg.nodeIds) {
-        if (next.nodes[nid]?.status !== "succeeded") ignoredAnyLosers.add(nid);
-      }
-    }
-  }
-  for (const spec of next.spec.nodes) {
-    if (spec.join === "any" && next.nodes[spec.id]?.status === "succeeded") {
-      for (const dep of spec.dependsOn) {
-        if (next.nodes[dep]?.status !== "succeeded") ignoredAnyLosers.add(dep);
-      }
-    }
-  }
+  const ignoredAnyLosers = collectIgnorableJoinLosers(next);
   const pick = (st: NodeStatus) => next.nodeOrder.find((id) => !ignoredAnyLosers.has(id) && next.nodes[id]!.status === st);
   const viol = pick("violation"), blocked = pick("blocked"), failed = pick("failed"), cancelled = pick("cancelled");
-  if (viol) { next.status = "violation"; next.endedAt = nowIso; next.reason = next.nodes[viol]!.lastError ?? `Node "${viol}" violated boundaries.`; emitTerminalCleanup(next, commands); return; }
-  if (blocked) { next.status = "blocked"; next.endedAt = nowIso; next.reason = next.nodes[blocked]!.lastError ?? next.nodes[blocked]!.lastHandoff?.summary ?? `Node "${blocked}" blocked.`; emitTerminalCleanup(next, commands); return; }
+  if (viol) return settleTerminal(next, commands, nowIso, "violation", next.nodes[viol]!.lastError ?? `Node "${viol}" violated boundaries.`);
+  if (blocked) return settleTerminal(next, commands, nowIso, "blocked", next.nodes[blocked]!.lastError ?? next.nodes[blocked]!.lastHandoff?.summary ?? `Node "${blocked}" blocked.`);
   if (failed) {
-    const err = next.nodes[failed]!.lastError ?? `Node "${failed}" failed.`;
-    const isSup = err.startsWith("[supervisor] ");
-    next.status = isSup ? "aborted_by_supervisor" : "failed";
-    next.endedAt = nowIso;
-    next.reason = isSup ? err.slice("[supervisor] ".length) : err;
-    emitTerminalCleanup(next, commands);
-    return;
+    const err = next.nodes[failed]!.lastError ?? `Node "${failed}" failed.`, isSup = err.startsWith("[supervisor] ");
+    return settleTerminal(next, commands, nowIso, isSup ? "aborted_by_supervisor" : "failed", isSup ? err.slice("[supervisor] ".length) : err);
   }
-  if (cancelled) { next.status = "cancelled"; next.endedAt = nowIso; next.reason = next.nodes[cancelled]!.lastError ?? `Node "${cancelled}" cancelled by user.`; emitTerminalCleanup(next, commands); return; }
+  if (cancelled) return settleTerminal(next, commands, nowIso, "cancelled", next.nodes[cancelled]!.lastError ?? `Node "${cancelled}" cancelled by user.`);
   if (next.nodeOrder.every((id) => ignoredAnyLosers.has(id) || next.nodes[id]!.status === "succeeded" || next.nodes[id]!.status === "skipped")) {
-    const succeededMerges = next.spec.nodes.filter((n) => n.kind === "merge" && next.nodes[n.id]!.status === "succeeded");
-    const deliveredSources = new Set(succeededMerges.flatMap((n) => n.merge?.sourceNodeIds ?? []));
+    const deliveredSources = new Set(next.spec.nodes.filter((n) => n.kind === "merge" && next.nodes[n.id]!.status === "succeeded").flatMap((n) => n.merge?.sourceNodeIds ?? []));
     const undelivered = next.nodeOrder.filter((id) => {
       const rt = next.nodes[id]!;
       if (rt.effectiveWorkspace !== "worktree" || !rt.commitRef || rt.status !== "succeeded") return false;
       const group = getNodeSpec(next, id)?.worktreeGroup;
       return !deliveredSources.has(id) && !(group && [...deliveredSources].some((s) => getNodeSpec(next, s)?.worktreeGroup === group));
     });
-    if (undelivered.length > 0) {
-      next.status = "failed"; next.endedAt = nowIso;
-      next.reason = `Cannot complete Flow: worktree outputs from [${undelivered.join(", ")}] were not delivered by a succeeded merge node.`;
-      emitTerminalCleanup(next, commands);
-      return;
-    }
+    if (undelivered.length > 0) return settleTerminal(next, commands, nowIso, "failed", `Cannot complete Flow: worktree outputs from [${undelivered.join(", ")}] were not delivered by a succeeded merge node.`);
     next.status = "completed"; next.endedAt = nowIso;
     const deliveryId = resolveFlowDeliveryNodeId(next);
     if (deliveryId) {
@@ -464,18 +436,15 @@ export function handleRejection(next: FlowMachineState, fromNodeId: string, feed
   }
   const sig = `${targetId}:${feedback.trim().toLowerCase().replace(/\s+/g, " ")}`;
   const historySigs = next.recentRejectionSigs ?? (next.lastRejectionSig ? [next.lastRejectionSig] : []);
-  if (historySigs.includes(sig)) {
-    next.status = "stagnated"; next.endedAt = nowIso; next.reason = "Identical rejection feedback repeated without progress.";
-    emitTerminalCleanup(next, commands); return;
-  }
+  if (historySigs.includes(sig)) return settleTerminal(next, commands, nowIso, "stagnated", "Identical rejection feedback repeated without progress.");
   const isLocalGate = fromSpec?.localRepairBudget !== undefined;
   let roundLabel: number;
   if (isLocalGate) {
     const curLocal = next.nodes[fromNodeId]!.repairRound;
-    if (curLocal >= fromSpec!.localRepairBudget!) { next.status = "rejected_max_rounds"; next.endedAt = nowIso; next.reason = `Exceeded phase maxRepairRounds (${fromSpec!.localRepairBudget}).`; emitTerminalCleanup(next, commands); return; }
+    if (curLocal >= fromSpec!.localRepairBudget!) return settleTerminal(next, commands, nowIso, "rejected_max_rounds", `Exceeded phase maxRepairRounds (${fromSpec!.localRepairBudget}).`);
     roundLabel = curLocal + 1;
   } else {
-    if (next.repairRound >= next.maxRepairRounds) { next.status = "rejected_max_rounds"; next.endedAt = nowIso; next.reason = `Exceeded maxRepairRounds (${next.maxRepairRounds}).`; emitTerminalCleanup(next, commands); return; }
+    if (next.repairRound >= next.maxRepairRounds) return settleTerminal(next, commands, nowIso, "rejected_max_rounds", `Exceeded maxRepairRounds (${next.maxRepairRounds}).`);
     next.repairRound += 1; roundLabel = next.repairRound;
   }
   next.lastRejectionSig = sig;
@@ -524,11 +493,7 @@ export function handleMandateRevised(
   for (const id of dirty) {
     const rt = next.nodes[id]!, spec = getNodeSpec(next, id);
     if (rt.status === "running" && id !== event.fromNodeId) commands.push({ type: "ABORT_NODE", nodeId: id, reason: `Invalidated by Mandate rev ${event.mandateRev}` });
-    if (rt.sessionResidency === "warm") {
-      rt.sessionResidency = "disposed";
-      const slot = spec?.sessionGroup ?? id;
-      if (!disposedSlots.has(slot)) { disposedSlots.add(slot); commands.push({ type: "DISPOSE_SESSION", nodeId: slot }); }
-    }
+    disposeWarmSession(next, id, commands, disposedSlots);
     const isRootTarget = event.targetNodeIds.includes(id);
     const keepSelfHo = isRootTarget && (spec?.dependsOn.length ?? 0) === 0 ? (id === event.fromNodeId && event.handoff ? event.handoff : rt.lastHandoff) : null;
     rt.status = "pending"; rt.activeStageId = null; rt.endedAt = null; rt.lastError = null; rt.repairRound = next.repairRound;
@@ -547,37 +512,26 @@ export function handleResilienceRecovery(
   currentModel: string | undefined, commands: FlowCommand[], nowIso: string, noProgress = false,
 ): void {
   const spec = getNodeSpec(next, nodeId)!, rt = next.nodes[nodeId]!;
+  const failNode = (err: string): void => {
+    rt.status = "failed"; rt.endedAt = nowIso; rt.lastError = err;
+    disposeWarmSession(next, nodeId, commands);
+    syncWorkPackagesOnState(next, nowIso); scheduleReadyNodes(next, commands, nowIso); evaluateFlowSettlement(next, commands, nowIso);
+  };
   if (noProgress) {
     rt.consecutiveNoProgressTurns = (rt.consecutiveNoProgressTurns ?? 0) + 1;
     if (rt.consecutiveNoProgressTurns >= MAX_CONSECUTIVE_NO_PROGRESS_TURNS) {
-      const capReason = `连续 ${rt.consecutiveNoProgressTurns} 轮无有效工具调用与交接进展，已中止空转（最后原因: ${reason}）`;
-      rt.status = "failed"; rt.endedAt = nowIso; rt.lastError = capReason;
-      if (rt.sessionResidency === "warm") { rt.sessionResidency = "disposed"; commands.push({ type: "DISPOSE_SESSION", nodeId: spec.sessionGroup ?? nodeId }); }
-      syncWorkPackagesOnState(next, nowIso);
-      scheduleReadyNodes(next, commands, nowIso);
-      evaluateFlowSettlement(next, commands, nowIso);
+      failNode(`连续 ${rt.consecutiveNoProgressTurns} 轮无有效工具调用与交接进展，已中止空转（最后原因: ${reason}）`);
       return;
     }
-  } else {
-    rt.consecutiveNoProgressTurns = 0;
-  }
+  } else rt.consecutiveNoProgressTurns = 0;
   const activeModel = currentModel ?? rt.currentModel;
   if (activeModel && !rt.triedModels.includes(activeModel)) rt.triedModels.push(activeModel);
   const nextFallback = (spec.fallbackModels ?? []).find((m) => m && !rt.triedModels.includes(m));
   if (nextFallback && spec.kind === "role" && rt.activeStageId) {
-    // A hot model switch reuses the session, but starts a separately billed turn.
     rt.activeStageId = `step-${++next.nextStageSeq}-r${rt.repairRound}-${nodeId}`;
-    rt.currentModel = nextFallback;
-    rt.triedModels.push(nextFallback);
-    rt.status = "running";
-    commands.push({
-      type: "APPEND_BOARD",
-      entry: { nodeId, kind: "system", speaker: "flow", target: nodeId, text: `模型热切 ${activeModel ?? "default"} → ${nextFallback} (${reason})` },
-    });
-    commands.push({
-      type: "SWITCH_MODEL_AND_RESUME",
-      nodeId, stageId: rt.activeStageId, nextModel: nextFallback, reason, attempt: rt.attempt,
-    });
+    rt.currentModel = nextFallback; rt.triedModels.push(nextFallback); rt.status = "running";
+    commands.push({ type: "APPEND_BOARD", entry: { nodeId, kind: "system", speaker: "flow", target: nodeId, text: `模型热切 ${activeModel ?? "default"} → ${nextFallback} (${reason})` } });
+    commands.push({ type: "SWITCH_MODEL_AND_RESUME", nodeId, stageId: rt.activeStageId, nextModel: nextFallback, reason, attempt: rt.attempt });
     return;
   }
   const maxAttempts = spec.maxAttempts ?? 2;
@@ -587,9 +541,5 @@ export function handleResilienceRecovery(
     scheduleReadyNodes(next, commands, nowIso);
     return;
   }
-  rt.status = "failed"; rt.endedAt = nowIso; rt.lastError = reason;
-  if (rt.sessionResidency === "warm") { rt.sessionResidency = "disposed"; commands.push({ type: "DISPOSE_SESSION", nodeId: spec.sessionGroup ?? nodeId }); }
-  syncWorkPackagesOnState(next, nowIso);
-  scheduleReadyNodes(next, commands, nowIso);
-  evaluateFlowSettlement(next, commands, nowIso);
+  failNode(reason);
 }

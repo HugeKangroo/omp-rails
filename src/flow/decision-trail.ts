@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { recordDiagnostic } from "../core/diagnostics.ts";
 import type { FlowCommand, FlowEvent, FlowMachineState } from "../core/graph-types.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import { createTrailVerifier } from "./trail-evidence.ts";
@@ -34,7 +35,7 @@ export function appendDecisionTrailRow(cwd: string, flowId: string, row: Omit<De
     const ts = row.ts ?? new Date().toISOString();
     const line = [ts, row.phase, row.decision, row.why, row.evidence, row.result].map((v) => sanitizeTsvCell(v)).join("\t");
     appendFileSync(filePath, `${needsHeader ? `${DECISION_TRAIL_HEADER}\n` : ""}${line}\n`, "utf8");
-  } catch {}
+  } catch (err) { recordDiagnostic("trail:append", `Failed to append decision trail for "${flowId}"`, { cwd, error: err }); }
   return filePath;
 }
 

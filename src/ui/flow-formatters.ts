@@ -32,8 +32,8 @@ export function createUiPen(theme?: any): UiPen {
   };
   const bold = (text: string): string => {
     if (!text) return text;
-    if (typeof theme?.style === "function") { try { return theme.style("strong", text); } catch {} }
-    if (typeof theme?.bold === "function") { try { return theme.bold(text); } catch {} }
+    if (typeof theme?.style === "function") { try { return theme.style("strong", text); } catch { return typeof theme?.bold === "function" ? theme.bold(text) : text; } }
+    if (typeof theme?.bold === "function") { try { return theme.bold(text); } catch { return text; } }
     return text;
   };
   const strong = (color: string, text: string): string => bold(fg(color, text));

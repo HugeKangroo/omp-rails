@@ -96,7 +96,7 @@ export function parseSupervisorDecision(rawText: string, fallbackSec = 60): Supe
         const sec = typeof nextCheckSec === "number" && Number.isFinite(nextCheckSec) ? Math.round(nextCheckSec) : Math.round(fallbackSec);
         const evidence = typeof rawEv === "string" ? rawEv.trim() : "", steer = typeof rawSteer === "string" ? rawSteer.trim() : "";
         return { action, reason, nextCheckSec: clamp(sec, MIN_SEC, MAX_SEC), ...(evidence ? { evidence } : {}), ...(steer ? { steerMessage: steer } : {}) };
-      } catch {}
+      } catch (error) { recordDiagnostic("supervisor:parse", "Skipped non-JSON candidate while parsing supervisor decision", { error }); }
     }
   }
   return null;
@@ -293,7 +293,7 @@ export async function runWithSessionSupervisor<T>(
     (error) => { isSettled = true; return { ok: false as const, error }; },
   );
   const abortExternally = async (): Promise<never> => {
-    settled.catch(() => {}); try { await input.onAbort?.(); } catch {}
+    settled.catch(() => {}); try { await input.onAbort?.(); } catch (error) { recordDiagnostic("supervisor:abort", "Supervisor external onAbort callback threw", { error }); }
     throw new DOMException("Session supervision aborted.", "AbortError");
   };
   const unwrapSettled = (res: Settled<T>): SupervisedSessionResult<T> => {

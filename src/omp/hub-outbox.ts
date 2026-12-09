@@ -123,7 +123,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         },
         { triggerTurn: shouldWake, deliverAs: "followUp" },
       ) !== false;
-    } catch { /* The durable outbox retries a refused or failed delivery. */ }
+    } catch (error) { recordDiagnostic("outbox:send", "Outbox sendMessage failed; durable outbox will retry", { cwd: originWs.cwd, error }); }
     for (const [index, report] of reports.entries()) {
       const noticeKey = JSON.stringify([session(originWs, ctx), eventIds?.[index]]);
       if (ctx?.hasUI && typeof ctx.ui?.notify === "function" && !notifiedWhileUndelivered.has(noticeKey)) {
@@ -134,7 +134,7 @@ export function createHubOutbox(pi: any, hub: () => WorkspaceHub) {
         try {
           ctx.ui.notify(`[omp-enhance] ${firstLine.slice(0, 120)} · 请在主会话处理，详情见 /flow`, "info");
           if (!delivered) notifiedWhileUndelivered.add(noticeKey);
-        } catch { /* A UI failure does not invalidate transcript delivery. */ }
+        } catch (error) { recordDiagnostic("outbox:notify", "Outbox UI toast notification failed", { cwd: originWs.cwd, error }); }
       }
       if (delivered) notifiedWhileUndelivered.delete(noticeKey);
     }

@@ -1,13 +1,19 @@
 import { blockedOrigin } from "../core/flow-recovery.ts";
-import { recordDiagnostic } from "../core/diagnostics.ts";
+import { recordDiagnostic, runWithDiagnostic } from "../core/diagnostics.ts";
 import {
-  captureProcessStartToken, DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, isProcessAliveWithToken,
-  LeaseLostError, projectDeadCheckpointAsInterrupted, type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed,
+  DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, isProcessAliveWithToken, LeaseLostError,
+  projectDeadCheckpointAsInterrupted, type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed,
 } from "../core/store.ts";
-import type { FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult, FlowStageTrace, FlowUserSteer, RoleSpec, RoomEntry, VerificationCheckItem } from "../core/types.ts";
-import { appendDuringSettlement, prepareRoomSettlement, saveSettledCheckpointWithRetry, type RoomOutcome } from "./state-settlement.ts";
+import type {
+  FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult,
+  FlowUserSteer, RoleSpec, RoomEntry, VerificationCheckItem,
+} from "../core/types.ts";
 import {
-  acquireFlowRoomLease, applyStageEndToRoom, buildPersistedFlowCheckpoint, cloneFlowRoomSnapshot, computeMaxIdSeq,
+  appendDuringSettlement, buildRoomObserver, createInitialRoomState, prepareRoomSettlement,
+  saveSettledCheckpointWithRetry, type RoomExecution, type RoomIdentity, type RoomOutcome, type RoomProjection, type RoomRuntime,
+} from "./state-settlement.ts";
+import {
+  acquireFlowRoomLease, buildPersistedFlowCheckpoint, cloneFlowRoomSnapshot, computeMaxIdSeq,
   deriveRoomFieldsFromMachine, drainPendingFlowSteers, extractReusedHandoffIdsFromMachineJson, findMatchingActiveControl,
   formatWorkerSteerPayload, isCheckpointResumable, resumableStatus, markInterruptedStagesAndEntries, parseDirectedSteer,
   recoverInterruptedMachineJson, snapshotFromCheckpoint, syncSteerRecord, updateJsonGoalField,
@@ -21,227 +27,212 @@ export interface FlowRoomUiAdapter {
   sendSummaryCard?: (snapshot: FlowRoomSnapshot, summary: string, ctx?: any) => void; requestRender?: () => void;
 }
 
-export class FlowRoomManager {
-  private flowId: string | null = null; private mandateId = ""; private goal = ""; private roleChain: string[] = [];
-  private status: FlowRoomStatus = "idle"; private currentIndex = 0; private repairRound = 0;
-  private lastHandoffId: string | null = null; private maxRepairRounds = 2; private nextStageSeq = 0;
-  private lastRejectionSig: string | null = null; private userSteers: FlowUserSteer[] = [];
-  private graphSnapshot: FlowGraphSnapshot | null = null; private graphSpecJson: string | null = null;
-  private machineStateJson: string | null = null; private leaseMode: FlowLeaseMode = "write_main";
-  private roleSnapshots: Record<string, RoleSpec> | null = null; private verifiedSourceFlowId: string | undefined; private inheritedVerificationChecks: VerificationCheckItem[] | undefined;
-  private reason: string | undefined; private startedAt: string | null = null; private endedAt: string | null = null;
-  private activeStageId: string | null = null; private entries: RoomEntry[] = []; private stages: FlowStageTrace[] = [];
-  private controlStack: Array<{ stageId: string; controls: ActiveStageControls }> = []; private flowAbortController: AbortController | null = null;
-  get publicationRunnerToken() { return this.leaseToken; }
-  private leaseToken: string | null = null; private stateVersion = 0; private originSessionId: string | null = null; private activeStageMandateRev = 0;
-  private steerPollTimer: ReturnType<typeof setInterval> | null = null;
-  private leaseHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  private settling = false;
-  private readonly settlingSteers = new Set<Promise<FlowUserSteer>>();
-  private drainingSteers = false;
-  private cancelled = false; private pauseRequestedReason: string | null = null; private disposed = false; private seq = 0; private cwd: string | undefined;
-  private viewRevision = 0; private reusedCache: { json: string | null; ids: string[] } = { json: null, ids: [] };
-  private readonly selfStartToken = captureProcessStartToken(process.pid); private readonly listeners = new Set<() => void>();
+type DerivedRoomFields = Omit<ReturnType<typeof deriveRoomFieldsFromMachine>, "graphSnapshot" | "graphSpecJson" | "machineStateJson"> & {
+  graphSnapshot: FlowGraphSnapshot | null; graphSpecJson: string | null; machineStateJson: string | null;
+};
 
-  constructor(private readonly ui?: FlowRoomUiAdapter, private readonly store?: EnhanceStore, cwd?: string) { this.cwd = cwd; this.hydrateFromStore(); }
+export class FlowRoomManager {
+  private readonly id: RoomIdentity;
+  private readonly exec: RoomExecution;
+  private readonly view: RoomProjection;
+  private readonly rt: RoomRuntime;
+  get publicationRunnerToken() { return this.exec.leaseToken; }
+
+  constructor(private readonly ui?: FlowRoomUiAdapter, private readonly store?: EnhanceStore, cwd?: string) {
+    const init = createInitialRoomState(cwd);
+    this.id = init.id; this.exec = init.exec; this.view = init.view; this.rt = init.rt;
+    this.hydrateFromStore();
+  }
 
   setGraphState(state: FlowMachineState, opts?: { strictPersist?: boolean }): number {
-    const prev = [
-      this.graphSnapshot, this.graphSpecJson, this.machineStateJson, this.goal, this.reason, this.currentIndex,
-      this.repairRound, this.lastHandoffId, this.lastRejectionSig, this.nextStageSeq, this.roleSnapshots,
-    ] as const;
-    Object.assign(this, deriveRoomFieldsFromMachine(state, this.nextStageSeq, this.goal, this.roleSnapshots));
+    const prev: DerivedRoomFields = {
+      graphSnapshot: this.view.graphSnapshot, graphSpecJson: this.view.graphSpecJson, machineStateJson: this.view.machineStateJson,
+      goal: this.id.goal, reason: this.exec.reason, currentIndex: this.exec.currentIndex, repairRound: this.exec.repairRound,
+      lastHandoffId: this.exec.lastHandoffId, lastRejectionSig: this.exec.lastRejectionSig,
+      nextStageSeq: this.exec.nextStageSeq, roleSnapshots: this.view.roleSnapshots,
+    };
+    this.applyDerivedFields(deriveRoomFieldsFromMachine(state, this.exec.nextStageSeq, this.id.goal, this.view.roleSnapshots));
     try {
       const saved = this.persist({ throwOnError: opts?.strictPersist });
       if (opts?.strictPersist && !saved) throw new Error("Required Flow checkpoint was not persisted.");
     } catch (err) {
-      [
-        this.graphSnapshot, this.graphSpecJson, this.machineStateJson, this.goal, this.reason, this.currentIndex,
-        this.repairRound, this.lastHandoffId, this.lastRejectionSig, this.nextStageSeq, this.roleSnapshots,
-      ] = prev;
+      this.applyDerivedFields(prev);
       throw err;
     }
-    this.notify(); return this.stateVersion;
+    this.notify(); return this.exec.stateVersion;
+  }
+  private applyDerivedFields(f: DerivedRoomFields): void {
+    this.view.graphSnapshot = f.graphSnapshot; this.view.graphSpecJson = f.graphSpecJson;
+    this.view.machineStateJson = f.machineStateJson; this.view.roleSnapshots = f.roleSnapshots;
+    this.id.goal = f.goal; this.exec.reason = f.reason; this.exec.currentIndex = f.currentIndex;
+    this.exec.repairRound = f.repairRound; this.exec.lastHandoffId = f.lastHandoffId;
+    this.exec.lastRejectionSig = f.lastRejectionSig; this.exec.nextStageSeq = f.nextStageSeq;
   }
   getPersistedMachineState(): FlowMachineState | null {
-    if (!this.machineStateJson) return null;
-    try { return JSON.parse(this.machineStateJson) as FlowMachineState; } catch { return null; }
+    if (!this.view.machineStateJson) return null;
+    try { return JSON.parse(this.view.machineStateJson) as FlowMachineState; } catch { return null; }
   }
   recordReuseAttestations(attestations: readonly import("../core/graph-types.ts").MandateReuseAttestation[]): void {
     const st = this.getPersistedMachineState();
     if (!st || attestations.length === 0) return;
     st.reuseAttestations = [...(st.reuseAttestations ?? []).filter((a) => !attestations.some((n) => n.nodeId === a.nodeId && n.toRev === a.toRev)), ...attestations];
-    this.machineStateJson = JSON.stringify(st);
+    this.view.machineStateJson = JSON.stringify(st);
     if (this.hasActiveLeaseOwnership()) this.persist();
   }
-  isRunning(): boolean { return this.status === "running"; }
-  getUserSteers(): readonly FlowUserSteer[] { return this.userSteers; }
-  getAbortSignal(): AbortSignal | undefined { return this.flowAbortController?.signal; }
+  isRunning(): boolean { return this.exec.status === "running"; }
+  getUserSteers(): readonly FlowUserSteer[] { return this.view.userSteers; }
+  getAbortSignal(): AbortSignal | undefined { return this.rt.flowAbortController?.signal; }
   hasActiveLeaseOwnership(): boolean {
-    if (this.status !== "running" || !this.flowId) return false;
+    if (this.exec.status !== "running" || !this.id.flowId) return false;
     if (!this.store || this.store.isClosed()) return true;
-    if (!this.leaseToken) return false;
-    try { const live = this.store.getProjectFlowLease(this.flowId); return Boolean(live && live.flowId === this.flowId && live.leaseToken === this.leaseToken); }
+    if (!this.exec.leaseToken) return false;
+    try { const live = this.store.getProjectFlowLease(this.id.flowId); return Boolean(live && live.flowId === this.id.flowId && live.leaseToken === this.exec.leaseToken); }
     catch { return false; }
   }
   isResumable(): boolean {
-    return Boolean(this.flowId && this.mandateId && this.roleChain.length > 0 && (this.graphSnapshot !== null || this.currentIndex < this.roleChain.length) &&
-      resumableStatus(this.status, this.machineStateJson));
+    return Boolean(this.id.flowId && this.id.mandateId && this.id.roleChain.length > 0
+      && (this.view.graphSnapshot !== null || this.exec.currentIndex < this.id.roleChain.length)
+      && resumableStatus(this.exec.status, this.view.machineStateJson));
   }
 
-  subscribe(fn: () => void): () => void { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; }
-  private notify(): void { this.viewRevision++; try { this.ui?.requestRender?.(); } catch {} for (const fn of this.listeners) { try { fn(); } catch {} } }
+  subscribe(fn: () => void): () => void { this.rt.listeners.add(fn); return () => { this.rt.listeners.delete(fn); }; }
+  private notify(): void {
+    this.view.viewRevision++;
+    runWithDiagnostic("room:render", "UI requestRender failed", () => this.ui?.requestRender?.(), this.id.cwd);
+    for (const fn of this.rt.listeners) runWithDiagnostic("room:listener", "Room subscriber threw", fn, this.id.cwd);
+  }
   private startSteerPoll(): void {
     this.stopSteerPoll();
-    if (!this.store || this.store.isClosed() || this.status !== "running") return;
-    this.steerPollTimer = setInterval(() => { if (this.status !== "running") { this.stopSteerPoll(); return; } void this.drainPendingSteersInternal({ phase: "mid_stage" }); }, 150);
-    this.steerPollTimer.unref?.();
-    this.leaseHeartbeatTimer = setInterval(() => {
-      if (this.status !== "running" || !this.flowId || !this.leaseToken || !this.store || this.store.isClosed()) {
-        this.stopSteerPoll();
-        return;
-      }
-      try {
-        if (!this.store.renewFlowLease(this.flowId, this.leaseToken, DEFAULT_LEASE_TTL_MS, { nonBlocking: true })) {
-          this.onOwnershipLost();
-        }
-      } catch {}
+    if (!this.store || this.store.isClosed() || this.exec.status !== "running") return;
+    this.rt.steerPollTimer = setInterval(() => { if (this.exec.status !== "running") { this.stopSteerPoll(); return; } void this.drainPendingSteersInternal({ phase: "mid_stage" }); }, 150);
+    this.rt.steerPollTimer.unref?.();
+    this.rt.leaseHeartbeatTimer = setInterval(() => {
+      if (this.exec.status !== "running" || !this.id.flowId || !this.exec.leaseToken || !this.store || this.store.isClosed()) { this.stopSteerPoll(); return; }
+      try { if (!this.store.renewFlowLease(this.id.flowId, this.exec.leaseToken, DEFAULT_LEASE_TTL_MS, { nonBlocking: true })) this.onOwnershipLost(); }
+      catch (error) { recordDiagnostic("room:lease-renew", "Failed to renew Flow lease", { cwd: this.id.cwd, error }); }
     }, DEFAULT_LEASE_HEARTBEAT_MS);
-    this.leaseHeartbeatTimer.unref?.();
+    this.rt.leaseHeartbeatTimer.unref?.();
   }
   private onOwnershipLost(ctx?: unknown): void {
-    this.leaseToken = null; this.cancelled = true; this.status = "idle";
-    this.stopSteerPoll(); this.flowAbortController?.abort(); this.ui?.clearWidget?.(ctx); this.notify();
+    this.exec.leaseToken = null; this.exec.cancelled = true; this.exec.status = "idle";
+    this.stopSteerPoll(); this.rt.flowAbortController?.abort(); this.ui?.clearWidget?.(ctx); this.notify();
   }
   private stopSteerPoll(keepHeartbeat = false): void {
-    if (this.steerPollTimer !== null) { clearInterval(this.steerPollTimer); this.steerPollTimer = null; }
-    if (!keepHeartbeat && this.leaseHeartbeatTimer !== null) { clearInterval(this.leaseHeartbeatTimer); this.leaseHeartbeatTimer = null; }
+    if (this.rt.steerPollTimer !== null) { clearInterval(this.rt.steerPollTimer); this.rt.steerPollTimer = null; }
+    if (!keepHeartbeat && this.rt.leaseHeartbeatTimer !== null) { clearInterval(this.rt.leaseHeartbeatTimer); this.rt.leaseHeartbeatTimer = null; }
   }
 
-  private checkpoint(snap: FlowRoomSnapshot, machineStateJson = this.machineStateJson): PersistedFlowCheckpoint {
+  private checkpoint(snap: FlowRoomSnapshot, machineStateJson = this.view.machineStateJson): PersistedFlowCheckpoint {
     const owned = snap.status === "running";
     return buildPersistedFlowCheckpoint(snap, {
-      lastHandoffId: this.lastHandoffId, maxRepairRounds: this.maxRepairRounds,
-      ownerPid: owned ? process.pid : null, ownerStartToken: owned ? this.selfStartToken : null,
-      leaseToken: owned ? this.leaseToken : null, stateVersion: this.stateVersion,
-      nextStageSeq: this.nextStageSeq, lastRejectionSig: this.lastRejectionSig,
-      graphSpecJson: this.graphSpecJson, machineStateJson,
-      leaseMode: this.leaseMode, originSessionId: this.originSessionId, updatedAt: new Date().toISOString(),
+      lastHandoffId: this.exec.lastHandoffId, maxRepairRounds: this.exec.maxRepairRounds,
+      ownerPid: owned ? process.pid : null, ownerStartToken: owned ? this.rt.selfStartToken : null,
+      leaseToken: owned ? this.exec.leaseToken : null, stateVersion: this.exec.stateVersion,
+      nextStageSeq: this.exec.nextStageSeq, lastRejectionSig: this.exec.lastRejectionSig,
+      graphSpecJson: this.view.graphSpecJson, machineStateJson,
+      leaseMode: this.id.leaseMode, originSessionId: this.id.originSessionId, updatedAt: new Date().toISOString(),
     });
   }
-
   private persist(opts?: { allowUnfencedRecovery?: boolean; throwOnError?: boolean; settlementOutbox?: SettlementOutboxSeed }): boolean | undefined {
-    if (this.settling) return;
-    if (this.disposed || !this.store || this.store.isClosed() || !this.flowId || !this.mandateId) return;
-    if (!this.leaseToken && !opts?.allowUnfencedRecovery) return;
+    if (this.exec.settling || this.exec.disposed || !this.store || this.store.isClosed() || !this.id.flowId || !this.id.mandateId) return;
+    if (!this.exec.leaseToken && !opts?.allowUnfencedRecovery) return;
     try {
-      const cp = this.checkpoint(this.buildRawSnapshot());
-      const saveOpts = this.leaseToken || opts?.settlementOutbox
-        ? { ...(this.leaseToken ? { expectedLeaseToken: this.leaseToken } : {}), ...(opts?.settlementOutbox ? { settlementOutbox: opts.settlementOutbox } : {}) }
+      const saveOpts = this.exec.leaseToken || opts?.settlementOutbox
+        ? { ...(this.exec.leaseToken ? { expectedLeaseToken: this.exec.leaseToken } : {}), ...(opts?.settlementOutbox ? { settlementOutbox: opts.settlementOutbox } : {}) }
         : undefined;
-      const saved = this.store.saveFlowCheckpoint(cp, saveOpts);
+      const saved = this.store.saveFlowCheckpoint(this.checkpoint(this.buildRawSnapshot()), saveOpts);
       if (saved) {
-        if (typeof saved.stateVersion === "number") this.stateVersion = saved.stateVersion;
-        if (Array.isArray(saved.userSteers)) this.userSteers = saved.userSteers.map((u) => ({ ...u }));
+        if (typeof saved.stateVersion === "number") this.exec.stateVersion = saved.stateVersion;
+        if (Array.isArray(saved.userSteers)) this.view.userSteers = saved.userSteers.map((u) => ({ ...u }));
         return true;
       }
     } catch (err) {
-      if (err instanceof LeaseLostError) {
-        this.onOwnershipLost();
-      } else {
-        recordDiagnostic("room:persist", `Failed to persist Flow "${this.flowId}" checkpoint`, { cwd: this.cwd, error: err });
-      }
+      if (err instanceof LeaseLostError) this.onOwnershipLost();
+      else recordDiagnostic("room:persist", `Failed to persist Flow "${this.id.flowId}" checkpoint`, { cwd: this.id.cwd, error: err });
       if (opts?.throwOnError) throw err;
     }
   }
-
   syncGoal(nextGoal: string): void {
     const clean = nextGoal.trim();
-    if (!clean || clean === this.goal) return;
-    this.goal = clean;
-    this.graphSpecJson = updateJsonGoalField(this.graphSpecJson, clean, false);
-    this.machineStateJson = updateJsonGoalField(this.machineStateJson, clean, true);
-    if (this.settling) { this.notify(); return; }
+    if (!clean || clean === this.id.goal) return;
+    this.id.goal = clean;
+    this.view.graphSpecJson = updateJsonGoalField(this.view.graphSpecJson, clean, false);
+    this.view.machineStateJson = updateJsonGoalField(this.view.machineStateJson, clean, true);
+    if (this.exec.settling) { this.notify(); return; }
     if (this.hasActiveLeaseOwnership()) this.persist();
-    else if (this.flowId && this.store && !this.store.isClosed()) this.store.updateFlowRunGoal(this.flowId, clean);
+    else if (this.id.flowId && this.store && !this.store.isClosed()) this.store.updateFlowRunGoal(this.id.flowId, clean);
     this.notify();
   }
 
   private applyCheckpointState(cp: PersistedFlowCheckpoint): void {
-    const snap = snapshotFromCheckpoint(cp, this.cwd);
-    this.flowId = cp.flowId; this.mandateId = cp.mandateId; this.goal = cp.goal; this.cwd = snap.cwd ?? this.cwd;
-    this.roleChain = [...cp.roleChain]; this.currentIndex = cp.currentIndex; this.repairRound = cp.repairRound;
-    this.lastHandoffId = cp.lastHandoffId; this.maxRepairRounds = cp.maxRepairRounds; this.stateVersion = cp.stateVersion ?? 0;
-    this.startedAt = snap.startedAt; this.endedAt = snap.endedAt; this.reason = snap.reason;
-    this.entries = snap.entries; this.stages = snap.stages; this.userSteers = snap.userSteers ?? [];
-    this.graphSnapshot = snap.graphSnapshot ?? null; this.roleSnapshots = snap.roleSnapshots ?? null; this.graphSpecJson = cp.graphSpecJson ?? null;
-    this.verifiedSourceFlowId = snap.verifiedSourceFlowId; this.inheritedVerificationChecks = snap.inheritedVerificationChecks;
-    this.machineStateJson = cp.machineStateJson ?? null; this.leaseMode = cp.leaseMode ?? "write_main";
-    this.lastRejectionSig = cp.lastRejectionSig ?? null;
-    this.seq = Math.max(this.entries.length, computeMaxIdSeq(this.entries, this.stages)) + 1;
-    this.nextStageSeq = Math.max(cp.nextStageSeq ?? 0, this.stages.length, this.seq);
+    const snap = snapshotFromCheckpoint(cp, this.id.cwd);
+    this.id.flowId = cp.flowId; this.id.mandateId = cp.mandateId; this.id.goal = cp.goal;
+    this.id.cwd = snap.cwd ?? this.id.cwd; this.id.roleChain = [...cp.roleChain]; this.id.leaseMode = cp.leaseMode ?? "write_main";
+    this.id.verifiedSourceFlowId = snap.verifiedSourceFlowId; this.id.inheritedVerificationChecks = snap.inheritedVerificationChecks;
+    this.exec.currentIndex = cp.currentIndex; this.exec.repairRound = cp.repairRound;
+    this.exec.lastHandoffId = cp.lastHandoffId; this.exec.maxRepairRounds = cp.maxRepairRounds;
+    this.exec.stateVersion = cp.stateVersion ?? 0; this.exec.startedAt = snap.startedAt;
+    this.exec.endedAt = snap.endedAt; this.exec.reason = snap.reason; this.exec.lastRejectionSig = cp.lastRejectionSig ?? null;
+    this.view.entries = snap.entries; this.view.stages = snap.stages; this.view.userSteers = snap.userSteers ?? [];
+    this.view.graphSnapshot = snap.graphSnapshot ?? null; this.view.roleSnapshots = snap.roleSnapshots ?? null;
+    this.view.graphSpecJson = cp.graphSpecJson ?? null; this.view.machineStateJson = cp.machineStateJson ?? null;
+    this.view.seq = Math.max(this.view.entries.length, computeMaxIdSeq(this.view.entries, this.view.stages)) + 1;
+    this.exec.nextStageSeq = Math.max(cp.nextStageSeq ?? 0, this.view.stages.length, this.view.seq);
   }
-
   syncFromCheckpoint(cp: PersistedFlowCheckpoint, ctx?: any): void {
-    if (this.status === "running" || this.flowId !== cp.flowId || cp.status === "running") return;
+    if (this.exec.status === "running" || this.id.flowId !== cp.flowId || cp.status === "running") return;
     this.applyCheckpointState(cp);
-    this.status = cp.status as FlowRoomStatus; this.activeStageId = null;
-    if (this.status !== "waiting_input") this.ui?.clearWidget?.(ctx);
+    this.exec.status = cp.status as FlowRoomStatus; this.exec.activeStageId = null;
+    if (this.exec.status !== "waiting_input") this.ui?.clearWidget?.(ctx);
     this.notify();
   }
-
   private hydrateFromStore(): void {
     if (process.env.OMP_ENHANCE_SUBPROCESS === "1") return;
     let cp;
     try { cp = this.store?.getLatestFlowCheckpoint(); } catch { return; }
     if (!cp || (cp.status === "running" && cp.ownerPid != null && isProcessAliveWithToken(cp.ownerPid, cp.ownerStartToken))) return;
     this.applyCheckpointState(cp);
-    if (cp.status !== "running") { this.status = cp.status as FlowRoomStatus; return; }
-    this.status = "interrupted"; this.activeStageId = null; this.endedAt = new Date().toISOString();
-    this.reason = "上次进程中断，可在总秘书 (/coord) 中断点续跑";
-    markInterruptedStagesAndEntries(this.stages, this.entries, this.endedAt);
-    const rec = recoverInterruptedMachineJson(this.machineStateJson, this.endedAt);
-    if (rec) { this.machineStateJson = rec.machineStateJson; this.graphSnapshot = rec.graphSnapshot; }
+    if (cp.status !== "running") { this.exec.status = cp.status as FlowRoomStatus; return; }
+    this.exec.status = "interrupted"; this.exec.activeStageId = null; this.exec.endedAt = new Date().toISOString();
+    this.exec.reason = "上次进程中断，可在总秘书 (/coord) 中断点续跑";
+    markInterruptedStagesAndEntries(this.view.stages, this.view.entries, this.exec.endedAt);
+    const rec = recoverInterruptedMachineJson(this.view.machineStateJson, this.exec.endedAt);
+    if (rec) { this.view.machineStateJson = rec.machineStateJson; this.view.graphSnapshot = rec.graphSnapshot; }
   }
 
   private buildRawSnapshot(): FlowRoomSnapshot {
-    if (this.reusedCache.json !== this.machineStateJson) this.reusedCache = { json: this.machineStateJson, ids: extractReusedHandoffIdsFromMachineJson(this.machineStateJson) };
+    if (this.view.reusedCache.json !== this.view.machineStateJson) {
+      this.view.reusedCache = { json: this.view.machineStateJson, ids: extractReusedHandoffIdsFromMachineJson(this.view.machineStateJson) };
+    }
     return {
-      viewRevision: this.viewRevision, flowId: this.flowId, mandateId: this.mandateId, goal: this.goal, ...(this.cwd ? { cwd: this.cwd } : {}),
-      roleChain: this.roleChain, status: this.status, currentIndex: this.currentIndex, repairRound: this.repairRound,
-      ...(this.reason ? { reason: this.reason } : {}), startedAt: this.startedAt, endedAt: this.endedAt,
-      activeStageId: this.activeStageId, entries: this.entries, stages: this.stages, userSteers: this.userSteers,
-      ...(this.graphSnapshot ? { graphSnapshot: this.graphSnapshot } : {}),
-      ...(this.roleSnapshots ? { roleSnapshots: this.roleSnapshots } : {}),
-      ...(this.verifiedSourceFlowId ? { verifiedSourceFlowId: this.verifiedSourceFlowId } : {}),
-      ...(this.inheritedVerificationChecks?.length ? { inheritedVerificationChecks: this.inheritedVerificationChecks } : {}),
-      ...(this.reusedCache.ids.length > 0 ? { reusedHandoffIds: this.reusedCache.ids } : {}),
+      viewRevision: this.view.viewRevision, flowId: this.id.flowId, mandateId: this.id.mandateId, goal: this.id.goal,
+      ...(this.id.cwd ? { cwd: this.id.cwd } : {}), roleChain: this.id.roleChain, status: this.exec.status,
+      currentIndex: this.exec.currentIndex, repairRound: this.exec.repairRound,
+      ...(this.exec.reason ? { reason: this.exec.reason } : {}), startedAt: this.exec.startedAt, endedAt: this.exec.endedAt,
+      activeStageId: this.exec.activeStageId, entries: this.view.entries, stages: this.view.stages, userSteers: this.view.userSteers,
+      ...(this.view.graphSnapshot ? { graphSnapshot: this.view.graphSnapshot } : {}),
+      ...(this.view.roleSnapshots ? { roleSnapshots: this.view.roleSnapshots } : {}),
+      ...(this.id.verifiedSourceFlowId ? { verifiedSourceFlowId: this.id.verifiedSourceFlowId } : {}),
+      ...(this.id.inheritedVerificationChecks?.length ? { inheritedVerificationChecks: this.id.inheritedVerificationChecks } : {}),
+      ...(this.view.reusedCache.ids.length > 0 ? { reusedHandoffIds: this.view.reusedCache.ids } : {}),
     };
   }
-
   getSnapshot(): FlowRoomSnapshot {
-    // After losing ownership there is no local runner. Follow the committed
-    // checkpoint (including a replacement owner's progress) until next start.
-    if (this.status === "idle" && this.flowId) {
-      const persisted = this.getPersistedSnapshotById(this.flowId);
+    if (this.exec.status === "idle" && this.id.flowId) {
+      const persisted = this.getPersistedSnapshotById(this.id.flowId);
       if (persisted) return persisted;
     }
-    return cloneFlowRoomSnapshot({
-      ...this.buildRawSnapshot(), checkpointVersion: this.stateVersion, blockedOrigin: blockedOrigin(this.status, this.machineStateJson),
-    });
+    return cloneFlowRoomSnapshot({ ...this.buildRawSnapshot(), checkpointVersion: this.exec.stateVersion, blockedOrigin: blockedOrigin(this.exec.status, this.view.machineStateJson) });
   }
   private mapPersistedCheckpoint(raw: PersistedFlowCheckpoint): FlowRoomSnapshot {
-    const isLiveSelf = this.hasActiveLeaseOwnership() && this.flowId === raw.flowId;
+    const isLiveSelf = this.hasActiveLeaseOwnership() && this.id.flowId === raw.flowId;
     const cp = raw.status === "running" && !isLiveSelf ? projectDeadCheckpointAsInterrupted(raw) : raw;
-    const snap = snapshotFromCheckpoint(cp, this.cwd);
+    const snap = snapshotFromCheckpoint(cp, this.id.cwd);
     return cp.status === "running" && !isLiveSelf ? { ...snap, remoteOwnerPid: cp.ownerPid ?? process.pid } : snap;
   }
   getPersistedSnapshotById(flowId: string): FlowRoomSnapshot | null {
     if (!this.store || this.store.isClosed()) return null;
-    try {
-      const raw = this.store.getFlowCheckpoint(flowId);
-      return raw ? this.mapPersistedCheckpoint(raw) : null;
-    } catch { return null; }
+    try { const raw = this.store.getFlowCheckpoint(flowId); return raw ? this.mapPersistedCheckpoint(raw) : null; } catch { return null; }
   }
   listPersistedSnapshots(limit = 200): FlowRoomSnapshot[] {
     if (!this.store || this.store.isClosed()) return [];
@@ -252,163 +243,170 @@ export class FlowRoomManager {
     const q = query.trim();
     if (!q) return this.listPersistedSnapshots(limit);
     try {
-      const rows = this.store.searchFlowCheckpoints(q, limit);
-      const exact = this.store.getFlowCheckpoint(q);
+      const rows = this.store.searchFlowCheckpoints(q, limit), exact = this.store.getFlowCheckpoint(q);
       const merged = exact && !rows.some((r) => r.flowId === exact.flowId) ? [exact, ...rows] : rows;
       return merged.map((raw) => this.mapPersistedCheckpoint(raw));
     } catch { return []; }
   }
   private insertBeforeRunning(entry: RoomEntry): void {
-    const idx = this.activeStageId ? this.entries.findIndex((e) => e.id === `stage-${this.activeStageId}`) : -1;
-    if (idx >= 0) this.entries.splice(idx, 0, entry); else this.entries.push(entry);
+    const idx = this.exec.activeStageId ? this.view.entries.findIndex((e) => e.id === `stage-${this.exec.activeStageId}`) : -1;
+    if (idx >= 0) this.view.entries.splice(idx, 0, entry); else this.view.entries.push(entry);
   }
   private syncSteerIntoMemory(s: FlowUserSteer, deliveredLive: boolean, stageId?: string | null): boolean {
-    return syncSteerRecord(this.userSteers, (e) => this.insertBeforeRunning(e), this.entries, () => ++this.seq, s, deliveredLive, stageId);
+    return syncSteerRecord(this.view.userSteers, (e) => this.insertBeforeRunning(e), this.view.entries, () => ++this.view.seq, s, deliveredLive, stageId);
   }
   private async drainPendingSteersInternal(info?: { roleId?: string; nodeId?: string; stageId?: string; phase?: "pre_stage" | "mid_stage" }): Promise<number> {
-    if (this.drainingSteers || this.disposed || this.status !== "running" || !this.flowId || !this.store || this.store.isClosed() || !this.hasActiveLeaseOwnership()) return 0;
-    this.drainingSteers = true;
+    if (this.exec.drainingSteers || this.exec.disposed || this.exec.status !== "running" || !this.id.flowId || !this.store || this.store.isClosed() || !this.hasActiveLeaseOwnership()) return 0;
+    this.exec.drainingSteers = true;
     try {
       const drained = await drainPendingFlowSteers({
-        store: this.store, flowId: this.flowId, stages: this.stages, controlStack: this.controlStack, activeStageId: this.activeStageId,
+        store: this.store, flowId: this.id.flowId, stages: this.view.stages, controlStack: this.rt.controlStack, activeStageId: this.exec.activeStageId,
         syncSteer: (s, live, sid) => this.syncSteerIntoMemory(s, live, sid),
         onChanged: (persisted) => { if (persisted) this.persist(); this.notify(); }, info,
       });
-      if (this.mandateId && this.activeStageMandateRev > 0) {
-        const liveM = this.store.getMandate(this.mandateId);
-        if (liveM && liveM.rev > this.activeStageMandateRev) { this.syncGoal(liveM.goal); await this.preemptActiveStageForRevision(); }
+      if (this.id.mandateId && this.exec.activeStageMandateRev > 0) {
+        const liveM = this.store.getMandate(this.id.mandateId);
+        if (liveM && liveM.rev > this.exec.activeStageMandateRev) { this.syncGoal(liveM.goal); await this.preemptActiveStageForRevision(); }
       }
       return drained;
-    } finally { this.drainingSteers = false; }
+    } finally { this.exec.drainingSteers = false; }
   }
   async preemptActiveStageForRevision(): Promise<boolean> {
-    if (this.status !== "running" || !this.hasActiveLeaseOwnership()) return false;
-    const targets = [...this.controlStack].reverse().filter((i) => typeof i.controls.preemptForRevision === "function");
+    if (this.exec.status !== "running" || !this.hasActiveLeaseOwnership()) return false;
+    const targets = [...this.rt.controlStack].reverse().filter((i) => typeof i.controls.preemptForRevision === "function");
     if (!targets.length) return false;
-    this.activeStageMandateRev = 0;
+    this.exec.activeStageMandateRev = 0;
     let preempted = false;
     for (const item of targets) {
       try { await item.controls.preemptForRevision!(); preempted = true; }
-      catch (error) { recordDiagnostic("room:preempt", "Stage revision preemption failed", { cwd: this.cwd, error }); }
+      catch (error) { recordDiagnostic("room:preempt", "Stage revision preemption failed", { cwd: this.id.cwd, error }); }
     }
     return preempted;
   }
 
+  private resetRunLifecycle(leaseToken: string | null, stateVersion: number): void {
+    this.exec.leaseToken = leaseToken; this.exec.stateVersion = stateVersion;
+    this.exec.disposed = false; this.exec.status = "running"; this.exec.cancelled = false;
+    this.exec.pauseRequestedReason = null; this.exec.endedAt = null; this.exec.reason = undefined;
+    this.exec.activeStageId = null; this.rt.controlStack = []; this.rt.flowAbortController = new AbortController();
+    this.view.seq += 1;
+  }
   beginFlow(input: {
     flowId?: string; mandateId?: string; goal: string; roleChain: string[]; leaseMode?: FlowLeaseMode;
     maxRepairRounds?: number; lastHandoffId?: string | null; initiatorText?: string; roleSnapshots?: Record<string, RoleSpec>;
     verifiedSourceFlowId?: string; inheritedVerificationChecks?: VerificationCheckItem[]; originSessionId?: string | null; ctx?: any;
   }): string {
-    if (this.status === "running") throw new Error("已有正在运行的协作 Flow；可通过 steer 插话、/flow 查看或 cancel 取消。");
-    const nextFlowId = input.flowId ?? `flow-${Date.now().toString(36)}-${this.seq + 1}`;
-    this.leaseMode = input.leaseMode ?? "write_main";
-    const acq = acquireFlowRoomLease(this.store, nextFlowId, this.leaseMode, this.selfStartToken);
-    this.leaseToken = acq.leaseToken; this.stateVersion = acq.stateVersion;
-    this.disposed = false; this.seq += 1; this.flowId = nextFlowId; this.graphSnapshot = null; this.graphSpecJson = null; this.machineStateJson = null;
-    this.originSessionId = input.originSessionId ?? null; this.activeStageMandateRev = 0;
-    this.roleSnapshots = input.roleSnapshots ? { ...input.roleSnapshots } : null;
-    this.verifiedSourceFlowId = input.verifiedSourceFlowId; this.inheritedVerificationChecks = input.inheritedVerificationChecks?.length ? input.inheritedVerificationChecks.map((c) => ({ ...c })) : undefined;
-    this.mandateId = input.mandateId ?? ""; this.goal = input.goal; this.roleChain = [...input.roleChain];
-    this.currentIndex = 0; this.repairRound = 0; this.lastHandoffId = input.lastHandoffId ?? null;
-    this.maxRepairRounds = input.maxRepairRounds ?? 2; this.nextStageSeq = 0; this.lastRejectionSig = null;
-    this.userSteers = []; this.status = "running"; this.reason = undefined;
-    this.startedAt = new Date().toISOString(); this.endedAt = null; this.activeStageId = null;
-    this.controlStack = []; this.flowAbortController = new AbortController(); this.cancelled = false; this.pauseRequestedReason = null; this.stages = [];
-    this.entries = [{ id: `user-${this.seq}-init`, side: "right", speaker: "你", badge: "目标", tone: "success", text: input.initiatorText ?? input.goal, timestamp: this.startedAt }];
+    if (this.exec.status === "running") throw new Error("已有正在运行的协作 Flow；可通过 steer 插话、/flow 查看或 cancel 取消。");
+    const nextFlowId = input.flowId ?? `flow-${Date.now().toString(36)}-${this.view.seq + 1}`;
+    this.id.leaseMode = input.leaseMode ?? "write_main";
+    const acq = acquireFlowRoomLease(this.store, nextFlowId, this.id.leaseMode, this.rt.selfStartToken);
+    this.resetRunLifecycle(acq.leaseToken, acq.stateVersion);
+    this.id.flowId = nextFlowId; this.id.originSessionId = input.originSessionId ?? null; this.exec.activeStageMandateRev = 0;
+    this.id.verifiedSourceFlowId = input.verifiedSourceFlowId;
+    this.id.inheritedVerificationChecks = input.inheritedVerificationChecks?.length ? input.inheritedVerificationChecks.map((c) => ({ ...c })) : undefined;
+    this.id.mandateId = input.mandateId ?? ""; this.id.goal = input.goal; this.id.roleChain = [...input.roleChain];
+    this.exec.currentIndex = 0; this.exec.repairRound = 0; this.exec.lastHandoffId = input.lastHandoffId ?? null;
+    this.exec.maxRepairRounds = input.maxRepairRounds ?? 2; this.exec.nextStageSeq = 0; this.exec.lastRejectionSig = null;
+    this.exec.startedAt = new Date().toISOString();
+    this.view.graphSnapshot = null; this.view.graphSpecJson = null; this.view.machineStateJson = null;
+    this.view.roleSnapshots = input.roleSnapshots ? { ...input.roleSnapshots } : null;
+    this.view.userSteers = []; this.view.stages = [];
+    this.view.entries = [{ id: `user-${this.view.seq}-init`, side: "right", speaker: "你", badge: "目标", tone: "success", text: input.initiatorText ?? input.goal, timestamp: this.exec.startedAt }];
     this.persist(); this.startSteerPoll(); this.ui?.mountWidget?.(this, input.ctx); this.notify();
-    return this.flowId;
+    return this.id.flowId;
   }
 
-  resumeFlow(ctx?: any, targetFlowId?: string, confirmed?: ConfirmedResume): {
-    flowId: string; mandateId: string; roleChain: string[]; startIndex: number; repairRound: number;
-    lastHandoffId: string | null; maxRepairRounds: number; initialStageSeq: number; lastRejectionSig: string | null;
-  } {
-    if (this.status === "running") throw new Error("已有正在运行的协作 Flow；可通过 steer 插话、/flow 查看或 cancel 取消。");
-    const effectiveId = targetFlowId ?? this.flowId;
+  private loadResumableCheckpoint(targetFlowId?: string, confirmed?: ConfirmedResume): { cp: PersistedFlowCheckpoint | null; leaseFlowId: string } {
+    const effectiveId = targetFlowId ?? this.id.flowId;
     let cp: PersistedFlowCheckpoint | null = null;
     if (this.store && !this.store.isClosed() && effectiveId) {
       cp = confirmed ? this.store.getFlowCheckpoint(effectiveId) : this.store.reclaimDeadCheckpoint(effectiveId);
       if (cp && !isCheckpointResumable(cp)) throw new Error(`Flow "${effectiveId}" 当前状态为 ${cp.status}，无法断点续跑。`);
-      if (!cp && targetFlowId && targetFlowId !== this.flowId) throw new Error(`Unknown flowId "${targetFlowId}".`);
+      if (!cp && targetFlowId && targetFlowId !== this.id.flowId) throw new Error(`Unknown flowId "${targetFlowId}".`);
     }
     if (!cp && !this.isResumable()) throw new Error("当前没有可断点续跑的中断/失败 Flow。");
-    const leaseFlowId = cp?.flowId ?? effectiveId!;
-    const resumeLeaseMode = cp?.leaseMode ?? this.leaseMode;
-    const acq = acquireFlowRoomLease(this.store, leaseFlowId, resumeLeaseMode, this.selfStartToken, confirmed);
-    if (this.store && !this.store.isClosed()) { cp = this.store.getFlowCheckpoint(leaseFlowId) ?? cp; if (cp) this.applyCheckpointState(cp); }
-    this.leaseToken = acq.leaseToken; this.stateVersion = acq.stateVersion;
-
-    this.disposed = false; this.status = "running"; this.cancelled = false; this.pauseRequestedReason = null;
-    this.endedAt = null; this.reason = undefined; this.controlStack = [];
-    this.flowAbortController = new AbortController(); this.activeStageId = null; this.seq += 1;
+    return { cp, leaseFlowId: cp?.flowId ?? effectiveId! };
+  }
+  resumeFlow(ctx?: any, targetFlowId?: string, confirmed?: ConfirmedResume): {
+    flowId: string; mandateId: string; roleChain: string[]; startIndex: number; repairRound: number;
+    lastHandoffId: string | null; maxRepairRounds: number; initialStageSeq: number; lastRejectionSig: string | null;
+  } {
+    if (this.exec.status === "running") throw new Error("已有正在运行的协作 Flow；可通过 steer 插话、/flow 查看或 cancel 取消。");
+    const { cp: initialCp, leaseFlowId } = this.loadResumableCheckpoint(targetFlowId, confirmed);
+    const acq = acquireFlowRoomLease(this.store, leaseFlowId, initialCp?.leaseMode ?? this.id.leaseMode, this.rt.selfStartToken, confirmed);
+    const cp = this.store && !this.store.isClosed() ? (this.store.getFlowCheckpoint(leaseFlowId) ?? initialCp) : initialCp;
+    if (cp) this.applyCheckpointState(cp);
+    this.resetRunLifecycle(acq.leaseToken, acq.stateVersion);
     const now = new Date().toISOString();
-    const rec = confirmed?.proxy || confirmed?.human ? null : recoverInterruptedMachineJson(this.machineStateJson, now);
-    if (rec) { this.machineStateJson = rec.machineStateJson; this.graphSnapshot = rec.graphSnapshot; }
-    for (const st of this.stages) if (st.status === "running") { st.status = "aborted"; st.endedAt = now; st.activeTool = null; }
-    const roleId = this.roleChain[this.currentIndex] ?? this.roleChain[0]!;
-    const proxy = confirmed?.steer?.source === "coordinator";
-    this.entries.push({
-      id: `${proxy ? "coord" : "user"}-${this.seq}-resume`, side: proxy ? "left" : "right", speaker: proxy ? "coordinator" : "你",
-      badge: "续跑", tone: "success", text: `从阶段 ${this.currentIndex + 1}/${this.roleChain.length} (${roleId}) 断点继续`, timestamp: now,
+    const rec = confirmed?.proxy || confirmed?.human ? null : recoverInterruptedMachineJson(this.view.machineStateJson, now);
+    if (rec) { this.view.machineStateJson = rec.machineStateJson; this.view.graphSnapshot = rec.graphSnapshot; }
+    for (const st of this.view.stages) if (st.status === "running") { st.status = "aborted"; st.endedAt = now; st.activeTool = null; }
+    const roleId = this.id.roleChain[this.exec.currentIndex] ?? this.id.roleChain[0]!, proxy = confirmed?.steer?.source === "coordinator";
+    this.view.entries.push({
+      id: `${proxy ? "coord" : "user"}-${this.view.seq}-resume`, side: proxy ? "left" : "right", speaker: proxy ? "coordinator" : "你",
+      badge: "续跑", tone: "success", text: `从阶段 ${this.exec.currentIndex + 1}/${this.id.roleChain.length} (${roleId}) 断点继续`, timestamp: now,
     });
     this.persist(); this.startSteerPoll(); this.ui?.mountWidget?.(this, ctx); this.notify();
     return {
-      flowId: this.flowId!, mandateId: this.mandateId, roleChain: [...this.roleChain],
-      startIndex: this.currentIndex, repairRound: this.repairRound, lastHandoffId: this.lastHandoffId,
-      maxRepairRounds: this.maxRepairRounds, initialStageSeq: this.nextStageSeq, lastRejectionSig: this.lastRejectionSig,
+      flowId: this.id.flowId!, mandateId: this.id.mandateId, roleChain: [...this.id.roleChain],
+      startIndex: this.exec.currentIndex, repairRound: this.exec.repairRound, lastHandoffId: this.exec.lastHandoffId,
+      maxRepairRounds: this.exec.maxRepairRounds, initialStageSeq: this.exec.nextStageSeq, lastRejectionSig: this.exec.lastRejectionSig,
     };
   }
 
+  private async recordSteer(
+    steerText: string, targetRole: string | undefined, source: "user" | "coordinator" | undefined, evidenceRef: string | undefined,
+    now: string, canDeliverNow: boolean, currentStageId: string | null, opts?: { expectedWaitingVersion?: number | null },
+  ): Promise<{ steerId: string | undefined; savedToCheckpoint: boolean }> {
+    if (this.store && !this.store.isClosed() && this.id.flowId) {
+      const steer = { text: steerText, targetRole: targetRole ?? null, source, evidenceRef, createdAt: now };
+      let appended: FlowUserSteer;
+      if (this.exec.settling) {
+        const write = appendDuringSettlement(this.store, this.id.flowId, steer, opts?.expectedWaitingVersion);
+        this.rt.settlingSteers.add(write);
+        try { appended = await write; } finally { this.rt.settlingSteers.delete(write); }
+      } else appended = this.store.appendFlowSteer(this.id.flowId, steer, opts);
+      this.syncSteerIntoMemory(appended, canDeliverNow, currentStageId);
+      return { steerId: appended.steerId, savedToCheckpoint: true };
+    }
+    this.view.seq += 1;
+    const localSteer: FlowUserSteer = { steerId: `local-${this.view.seq}`, text: steerText, ...(targetRole ? { targetRole } : {}), ...(source ? { source } : {}), ...(evidenceRef ? { evidenceRef } : {}), createdAt: now };
+    this.syncSteerIntoMemory(localSteer, canDeliverNow, currentStageId);
+    return { steerId: localSteer.steerId, savedToCheckpoint: false };
+  }
+  private async deliverSteerLive(
+    matched: NonNullable<ReturnType<typeof findMatchingActiveControl>>, currentStageId: string, savedToCheckpoint: boolean,
+    steerId: string | undefined, steerText: string, source: "user" | "coordinator" | undefined, evidenceRef: string | undefined, now: string,
+  ): Promise<boolean> {
+    const claimed = savedToCheckpoint && this.store && this.id.flowId && steerId
+      ? this.store.markFlowSteersConsumed(this.id.flowId, [steerId], currentStageId) > 0 : true;
+    if (!claimed) return false;
+    await matched.control.controls.steer(formatWorkerSteerPayload(steerText, source, evidenceRef));
+    const activeStage = matched.stage ?? this.view.stages.find((s) => s.stageId === currentStageId);
+    if (activeStage) activeStage.notes.push(`${source === "coordinator" ? "协调员目检" : "你插话"}: ${steerText}`);
+    const hit = steerId ? this.view.userSteers.find((u) => u.steerId === steerId) : undefined;
+    if (hit) { hit.consumedAt = now; hit.consumedByStage = currentStageId; }
+    return true;
+  }
   async postUserSteer(message: string, ctx?: any, opts?: { source?: "user" | "coordinator"; evidenceRef?: string; expectedWaitingVersion?: number | null }): Promise<{
     steerId?: string; deliveryState: "delivered_to_stage" | "saved_pending_delivery";
     savedToCheckpoint: boolean; delivered: boolean; queuedForRole?: string; activeStageId: string | null;
   }> {
     const clean = message.trim();
-    if (!clean) return { deliveryState: "saved_pending_delivery", savedToCheckpoint: false, delivered: false, activeStageId: this.activeStageId };
+    if (!clean) return { deliveryState: "saved_pending_delivery", savedToCheckpoint: false, delivered: false, activeStageId: this.exec.activeStageId };
     const { text: steerText, targetRole } = parseDirectedSteer(clean), now = new Date().toISOString();
     const source = opts?.source, evidenceRef = opts?.evidenceRef?.trim() || undefined;
-    const ownsLive = !this.settling && this.hasActiveLeaseOwnership();
-    const matched = ownsLive ? findMatchingActiveControl(this.controlStack, this.stages, targetRole, this.activeStageId) : null;
-    const currentStageId = matched?.control.stageId ?? this.activeStageId;
-    const activeStage = matched?.stage ?? (currentStageId ? this.stages.find((s) => s.stageId === currentStageId) : undefined);
-    const canDeliverNow = ownsLive && Boolean(matched);
-
-    let steerId: string | undefined, savedToCheckpoint = false;
-    if (this.store && !this.store.isClosed() && this.flowId) {
-      const steer = { text: steerText, targetRole: targetRole ?? null, source, evidenceRef, createdAt: now };
-      let appended: FlowUserSteer;
-      if (this.settling) {
-        const write = appendDuringSettlement(this.store, this.flowId, steer, opts?.expectedWaitingVersion);
-        this.settlingSteers.add(write);
-        try { appended = await write; } finally { this.settlingSteers.delete(write); }
-      } else appended = this.store.appendFlowSteer(this.flowId, steer, opts);
-      steerId = appended.steerId; savedToCheckpoint = true;
-      this.syncSteerIntoMemory(appended, canDeliverNow, currentStageId);
-    } else {
-      this.seq += 1;
-      const localSteer: FlowUserSteer = { steerId: `local-${this.seq}`, text: steerText, ...(targetRole ? { targetRole } : {}), ...(source ? { source } : {}), ...(evidenceRef ? { evidenceRef } : {}), createdAt: now };
-      steerId = localSteer.steerId;
-      this.syncSteerIntoMemory(localSteer, canDeliverNow, currentStageId);
-    }
-
-    let delivered = false;
-    if (canDeliverNow && matched && currentStageId) {
-      const claimed = savedToCheckpoint && this.store && this.flowId && steerId
-        ? this.store.markFlowSteersConsumed(this.flowId, [steerId], currentStageId) > 0 : true;
-      if (claimed) {
-        await matched.control.controls.steer(formatWorkerSteerPayload(steerText, source, evidenceRef));
-        if (activeStage) activeStage.notes.push(`${source === "coordinator" ? "协调员目检" : "你插话"}: ${steerText}`);
-        const hit = steerId ? this.userSteers.find((u) => u.steerId === steerId) : undefined;
-        if (hit) { hit.consumedAt = now; hit.consumedByStage = currentStageId; }
-        delivered = true;
-      }
-    }
+    const ownsLive = !this.exec.settling && this.hasActiveLeaseOwnership();
+    const matched = ownsLive ? findMatchingActiveControl(this.rt.controlStack, this.view.stages, targetRole, this.exec.activeStageId) : null;
+    const currentStageId = matched?.control.stageId ?? this.exec.activeStageId, canDeliverNow = ownsLive && Boolean(matched);
+    const { steerId, savedToCheckpoint } = await this.recordSteer(steerText, targetRole, source, evidenceRef, now, canDeliverNow, currentStageId, opts);
+    const delivered = canDeliverNow && matched && currentStageId
+      ? await this.deliverSteerLive(matched, currentStageId, savedToCheckpoint, steerId, steerText, source, evidenceRef, now) : false;
     if (ownsLive) { this.ui?.mountWidget?.(this, ctx); this.persist(); }
     this.notify();
     return {
       ...(steerId ? { steerId } : {}), deliveryState: delivered ? "delivered_to_stage" : "saved_pending_delivery",
-      savedToCheckpoint, delivered, ...(targetRole && !delivered ? { queuedForRole: targetRole } : {}),
-      activeStageId: canDeliverNow ? currentStageId : null,
+      savedToCheckpoint, delivered, ...(targetRole && !delivered ? { queuedForRole: targetRole } : {}), activeStageId: canDeliverNow ? currentStageId : null,
     };
   }
 
@@ -416,171 +414,109 @@ export class FlowRoomManager {
     return actor === "user" ? "你" : actor === "coordinator" ? "协调员" : actor === "supervisor" ? "督导" : actor === "budget" ? "预算护栏" : "超时护栏";
   }
   async cancelActiveFlow(ctx?: any, opts?: { actor?: "user" | "coordinator" | "supervisor" | "budget" | "timeout"; reason?: string }): Promise<boolean> {
-    const run = this.flowAbortController;
-    if (this.settling || this.status !== "running" || !run || run.signal.aborted) return false;
+    const run = this.rt.flowAbortController;
+    if (this.exec.settling || this.exec.status !== "running" || !run || run.signal.aborted) return false;
     const actor = opts?.actor ?? "user", speaker = this.actorSpeaker(actor);
     const text = opts?.reason?.trim() || (actor === "user" ? "停止当前协作 Flow" : `由 ${speaker} 中止当前协作 Flow`);
-    const controls = [...this.controlStack].reverse();
-    this.pauseRequestedReason = null; this.cancelled = true; this.stopSteerPoll(); this.seq += 1;
-    this.insertBeforeRunning({ id: `${actor}-${this.seq}-cancel`, side: actor === "user" ? "right" : "left", speaker, badge: "中止", tone: "warning", text, timestamp: new Date().toISOString() });
+    const controls = [...this.rt.controlStack].reverse();
+    this.exec.pauseRequestedReason = null; this.exec.cancelled = true; this.stopSteerPoll(); this.view.seq += 1;
+    this.insertBeforeRunning({ id: `${actor}-${this.view.seq}-cancel`, side: actor === "user" ? "right" : "left", speaker, badge: "中止", tone: "warning", text, timestamp: new Date().toISOString() });
     run.abort(); await this.abortControls(controls, "cancel");
-    if (this.flowAbortController === run) { this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); }
+    if (this.rt.flowAbortController === run) { this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); }
     return true;
   }
   async pauseActiveFlow(reason?: string, ctx?: any, opts?: { actor?: "user" | "coordinator" | "supervisor" | "budget" | "timeout" }): Promise<boolean> {
-    if (this.settling || this.status !== "running") return false;
+    if (this.exec.settling || this.exec.status !== "running") return false;
     const actor = opts?.actor ?? "user", speaker = this.actorSpeaker(actor);
     const prefix = actor === "user" ? "Paused by user" : `Paused by ${actor}`, label = reason?.trim() || prefix;
-    this.pauseRequestedReason = label.startsWith(prefix) ? label : `${prefix}: ${label}`;
-    this.stopSteerPoll(); this.flowAbortController?.abort(); this.seq += 1;
-    this.insertBeforeRunning({ id: `${actor}-${this.seq}-pause`, side: actor === "user" ? "right" : "left", speaker, badge: "⏸ 暂停", tone: "warning", text: `暂停当前协作 Flow（保留现场）：${this.pauseRequestedReason}`, timestamp: new Date().toISOString() });
-    await this.abortControls([...this.controlStack].reverse(), "pause");
+    this.exec.pauseRequestedReason = label.startsWith(prefix) ? label : `${prefix}: ${label}`;
+    this.stopSteerPoll(); this.rt.flowAbortController?.abort(); this.view.seq += 1;
+    this.insertBeforeRunning({ id: `${actor}-${this.view.seq}-pause`, side: actor === "user" ? "right" : "left", speaker, badge: "⏸ 暂停", tone: "warning", text: `暂停当前协作 Flow（保留现场）：${this.exec.pauseRequestedReason}`, timestamp: new Date().toISOString() });
+    await this.abortControls([...this.rt.controlStack].reverse(), "pause");
     this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); return true;
   }
   private async abortControls(controls: Array<{ stageId: string; controls: ActiveStageControls }>, op: string): Promise<void> {
     for (const item of controls) {
       try { await item.controls.abort(); }
-      catch (error) { recordDiagnostic(`room:${op}`, `Failed to abort stage ${item.stageId}`, { cwd: this.cwd, error }); }
+      catch (error) { recordDiagnostic(`room:${op}`, `Failed to abort stage ${item.stageId}`, { cwd: this.id.cwd, error }); }
     }
   }
 
   createObserver(_ctx?: any): FlowObserver {
-    return {
-      isCancelled: () => this.cancelled,
-      isPaused: () => Boolean(this.pauseRequestedReason),
-      getPauseReason: () => this.pauseRequestedReason,
-      allocateStageId: ({ roleId, round, stepIndex }) => `step-${++this.nextStageSeq}-r${round}-${stepIndex}-${roleId}`,
-      getUserSteers: () => this.userSteers,
-      drainPendingSteers: (info) => this.drainPendingSteersInternal(info),
-      bindControls: (controls, stageId) => {
-        const key = stageId ?? this.activeStageId ?? "stage";
-        if (controls) this.controlStack = [...this.controlStack.filter((i) => i.stageId !== key), { stageId: key, controls }];
-        else if (stageId) this.controlStack = this.controlStack.filter((i) => i.stageId !== stageId);
-        else this.controlStack.pop();
-      },
-      onProgress: ({ currentIndex, repairRound, lastHandoffId, lastRejectionSig, nextStageSeq }) => {
-        this.currentIndex = currentIndex; this.repairRound = repairRound; this.lastHandoffId = lastHandoffId;
-        if (lastRejectionSig !== undefined) this.lastRejectionSig = lastRejectionSig;
-        if (typeof nextStageSeq === "number") this.nextStageSeq = Math.max(this.nextStageSeq, nextStageSeq);
-        this.persist();
-      },
-      onMandateSynced: (goal) => this.syncGoal(goal),
-      onStageMandateSynced: (stageId, mandate) => {
-        if (this.activeStageId === stageId && this.mandateId === mandate.id) this.activeStageMandateRev = Math.max(this.activeStageMandateRev, mandate.rev);
-      },
-      onStageStart: ({ stageId, nodeId, role, round, toTarget, modelLabel, mandateRev }) => {
-        if (typeof mandateRev === "number") this.activeStageMandateRev = mandateRev;
-        const existing = this.stages.find((s) => s.stageId === stageId);
-        if (existing && existing.status === "running") { existing.modelLabel = modelLabel; if (nodeId) existing.nodeId = nodeId; this.activeStageId = stageId; this.persist(); this.notify(); return; }
-        const finalStageId = existing ? `${stageId}-${++this.nextStageSeq}` : stageId, now = new Date().toISOString();
-        this.insertBeforeRunning({ id: `stage-${finalStageId}`, side: "left", speaker: nodeId ?? role.id, target: toTarget, badge: round > 0 ? `● 返修#${round}` : "● 执行中", tone: "info", text: "正在分析上下文并准备执行...", timestamp: now, stageId: finalStageId });
-        this.stages.push({ stageId: finalStageId, ...(nodeId ? { nodeId } : {}), roleId: role.id, roleName: role.name, round, status: "running", modelLabel, startedAt: now, endedAt: null, activeTool: null, calls: [], assistantText: "", envelope: null, notes: [] });
-        this.activeStageId = finalStageId; this.persist(); this.notify();
-      },
-      onStageModelResolved: (stageId, modelLabel) => {
-        const st = this.stages.find((s) => s.stageId === stageId && s.status === "running");
-        if (st && st.modelLabel !== modelLabel) { st.modelLabel = modelLabel; this.persist(); this.notify(); }
-      },
-      onToolStart: (stageId, summary) => {
-        const st = this.stages.find((s) => s.stageId === stageId); if (st) st.activeTool = summary;
-        const en = this.entries.find((e) => e.id === `stage-${stageId}`); if (en) en.text = `⚙ ${summary}`;
-        this.notify();
-      },
-      onToolEnd: (stageId, call) => {
-        const st = this.stages.find((s) => s.stageId === stageId);
-        if (st) {
-          st.activeTool = null;
-          if (!st.calls.some((c) => c.toolCallId === call.toolCallId)) st.calls.push(call);
-          const en = this.entries.find((e) => e.id === `stage-${stageId}`);
-          if (en) {
-            const execCount = st.calls.filter((c) => c.executionOutcome !== "not_executed").length;
-            en.text = call.executionOutcome === "not_executed"
-              ? `⊘ 未执行（输出截断） · 已执行 ${execCount} 步 · ${call.summary ?? call.toolName}`
-              : `${call.isError ? "✕" : "✓"} 已执行 ${execCount} 步 · ${call.summary ?? call.toolName}`;
-          }
-        }
-        this.persist(); this.notify();
-      },
-      onSupervisorNote: (stageId, note) => {
-        const st = this.stages.find((s) => s.stageId === stageId); if (st) st.notes.push(note);
-        this.seq += 1;
-        this.insertBeforeRunning({ id: `sup-${this.seq}`, side: "left", speaker: "supervisor", target: st?.roleId, badge: "↺ 督导", tone: "warning", text: note, timestamp: new Date().toISOString(), stageId });
-        this.persist(); this.notify();
-      },
-      onStageEnd: (stageId, { status, outcome, reason, hostError }) => {
-        this.activeStageId = applyStageEndToRoom({ stageId, status, outcome, reason, hostError, stages: this.stages, entries: this.entries, roleChain: this.roleChain });
-        this.persist(); this.notify();
-      },
-    };
+    return buildRoomObserver({
+      id: this.id, exec: this.exec, view: this.view, rt: this.rt,
+      insertBeforeRunning: (e) => this.insertBeforeRunning(e), drainPendingSteers: (i) => this.drainPendingSteersInternal(i),
+      syncGoal: (g) => this.syncGoal(g), persist: () => { this.persist(); }, notify: () => this.notify(),
+    });
   }
 
   private prepareSettlement(outcome: RoomOutcome, keepHeartbeat = false) {
     this.stopSteerPoll(keepHeartbeat);
-    return prepareRoomSettlement(this.buildRawSnapshot(), this.machineStateJson, this.seq, outcome, this.cancelled, this.pauseRequestedReason);
+    return prepareRoomSettlement(this.buildRawSnapshot(), this.view.machineStateJson, this.view.seq, outcome, this.exec.cancelled, this.exec.pauseRequestedReason);
   }
   private applySettlement(candidate: ReturnType<typeof prepareRoomSettlement>): void {
     const { snap } = candidate;
-    this.status = snap.status; this.reason = snap.reason; this.endedAt = snap.endedAt;
-    this.entries = snap.entries; this.graphSnapshot = snap.graphSnapshot ?? null;
-    this.machineStateJson = candidate.machineStateJson; this.seq = candidate.seq;
-    this.pauseRequestedReason = null; this.activeStageId = null; this.controlStack = [];
-    this.flowAbortController = null; this.activeStageMandateRev = 0;
+    this.exec.status = snap.status; this.exec.reason = snap.reason; this.exec.endedAt = snap.endedAt;
+    this.view.entries = snap.entries; this.view.graphSnapshot = snap.graphSnapshot ?? null;
+    this.view.machineStateJson = candidate.machineStateJson; this.view.seq = candidate.seq;
+    this.exec.pauseRequestedReason = null; this.exec.activeStageId = null; this.exec.activeStageMandateRev = 0;
+    this.rt.controlStack = []; this.rt.flowAbortController = null;
   }
   private publishSettlement(summary: string, ctx?: any): FlowRoomSnapshot {
-    this.stopSteerPoll(); this.leaseToken = null; this.ui?.clearWidget?.(ctx);
+    this.stopSteerPoll(); this.exec.leaseToken = null; this.ui?.clearWidget?.(ctx);
     const snap = this.getSnapshot(); this.ui?.sendSummaryCard?.(snap, summary, ctx); this.notify(); return snap;
   }
   private settleRoom(outcome: RoomOutcome, ctx?: any, build?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot {
-    if (this.disposed) return this.getSnapshot();
+    if (this.exec.disposed) return this.getSnapshot();
     const candidate = this.prepareSettlement(outcome);
     this.applySettlement(candidate);
     const seed = candidate.paused ? undefined : build?.(candidate.snap);
     const saved = this.persist(seed ? { settlementOutbox: seed } : undefined);
-    if (this.leaseToken && !saved) {
-      try { this.store?.releaseProjectFlowLease(this.flowId ?? undefined, this.leaseToken); }
-      catch (error) { recordDiagnostic("room:release", "Failed to release flow lease after unsaved settlement", { cwd: this.cwd, error }); }
+    if (this.exec.leaseToken && !saved) {
+      try { this.store?.releaseProjectFlowLease(this.id.flowId ?? undefined, this.exec.leaseToken); }
+      catch (error) { recordDiagnostic("room:release", "Failed to release flow lease after unsaved settlement", { cwd: this.id.cwd, error }); }
     }
     return this.publishSettlement(candidate.summary, ctx);
   }
   finishFlow(result: FlowRunResult, ctx?: any, build?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot { return this.settleRoom({ result }, ctx, build); }
   failFlow(error: unknown, ctx?: any, build?: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined): FlowRoomSnapshot { return this.settleRoom({ error }, ctx, build); }
   async settleBackground(outcome: RoomOutcome, ctx: any, build: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined) {
-    if (this.settling) throw new Error("Background settlement already in progress.");
-    this.settling = true;
-    try { return await this.commitBackground(outcome, ctx, build); } finally { this.settling = false; }
+    if (this.exec.settling) throw new Error("Background settlement already in progress.");
+    this.exec.settling = true;
+    try { return await this.commitBackground(outcome, ctx, build); } finally { this.exec.settling = false; }
   }
   private async commitBackground(outcome: RoomOutcome, ctx: unknown, build: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined) {
-    const store = this.store, token = this.leaseToken;
-    if (this.disposed || !store || store.isClosed() || !token) {
-      if (this.status === "running") this.onOwnershipLost(ctx);
+    const store = this.store, token = this.exec.leaseToken;
+    if (this.exec.disposed || !store || store.isClosed() || !token) {
+      if (this.exec.status === "running") this.onOwnershipLost(ctx);
       throw new Error("Cannot settle a background Flow without ownership.");
     }
     const candidate = this.prepareSettlement(outcome, true);
     const seed = candidate.paused ? undefined : build(candidate.snap);
     const saved = await saveSettledCheckpointWithRetry({
-      store, cwd: this.cwd, token, stateVersion: this.stateVersion, seed,
-      isOwned: () => !this.disposed && !store.isClosed() && this.leaseToken === token,
-      waitSettlingSteers: async () => { if (!this.settlingSteers.size) return false; await Promise.allSettled(this.settlingSteers); return true; },
+      store, cwd: this.id.cwd, token, stateVersion: this.exec.stateVersion, seed,
+      isOwned: () => !this.exec.disposed && !store.isClosed() && this.exec.leaseToken === token,
+      waitSettlingSteers: async () => { if (!this.rt.settlingSteers.size) return false; await Promise.allSettled(this.rt.settlingSteers); return true; },
       buildCheckpoint: () => {
-        if (candidate.snap.goal !== this.goal) {
-          candidate.snap.goal = this.goal;
-          candidate.machineStateJson = updateJsonGoalField(candidate.machineStateJson, this.goal, true);
-        }
+        if (candidate.snap.goal !== this.id.goal) { candidate.snap.goal = this.id.goal; candidate.machineStateJson = updateJsonGoalField(candidate.machineStateJson, this.id.goal, true); }
         return this.checkpoint(candidate.snap, candidate.machineStateJson);
       },
       onAbandon: () => this.onOwnershipLost(ctx),
     });
-    this.applySettlement(candidate); this.stateVersion = saved.stateVersion ?? this.stateVersion; this.userSteers = saved.userSteers ?? this.userSteers;
+    this.applySettlement(candidate); this.exec.stateVersion = saved.stateVersion ?? this.exec.stateVersion; this.view.userSteers = saved.userSteers ?? this.view.userSteers;
     return { seed, saved, snap: this.publishSettlement(candidate.summary, ctx) };
   }
   dispose(ctx?: any): void {
-    this.disposed = true; this.cancelled = true; this.stopSteerPoll(); this.flowAbortController?.abort(); this.flowAbortController = null;
-    const tok = this.leaseToken; this.leaseToken = null;
-    if (this.status === "running" && tok) {
-      try { this.store?.releaseFlowOwnership(this.flowId, process.pid, tok); } catch {}
-      try { this.store?.releaseProjectFlowLease(this.flowId ?? undefined, tok); } catch {}
+    this.exec.disposed = true; this.exec.cancelled = true; this.stopSteerPoll();
+    this.rt.flowAbortController?.abort(); this.rt.flowAbortController = null;
+    const tok = this.exec.leaseToken; this.exec.leaseToken = null;
+    if (this.exec.status === "running" && tok) {
+      runWithDiagnostic("room:dispose", "Release ownership on dispose", () => this.store?.releaseFlowOwnership(this.id.flowId, process.pid, tok), this.id.cwd);
+      runWithDiagnostic("room:dispose", "Release lease on dispose", () => this.store?.releaseProjectFlowLease(this.id.flowId ?? undefined, tok), this.id.cwd);
     }
-    for (const item of [...this.controlStack].reverse()) void Promise.resolve(item.controls.abort()).catch(() => {});
-    this.controlStack = []; this.reusedCache = { json: null, ids: [] }; this.ui?.clearWidget?.(ctx); this.listeners.clear();
+    for (const item of [...this.rt.controlStack].reverse()) {
+      void Promise.resolve(item.controls.abort()).catch((error) => { recordDiagnostic("room:dispose", `Abort ${item.stageId} on dispose`, { cwd: this.id.cwd, error }); });
+    }
+    this.rt.controlStack = []; this.view.reusedCache = { json: null, ids: [] }; this.ui?.clearWidget?.(ctx); this.rt.listeners.clear();
   }
 }
