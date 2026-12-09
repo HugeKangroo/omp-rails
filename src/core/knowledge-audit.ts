@@ -341,3 +341,45 @@ export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string
   lines.push("提示: 可按需运行 /coord skill doc-sync 发起带真人审批的最小 diff 治理提案（优先脚本与单一真源文档，不自动生成 Skill）。");
   return lines.join("\n");
 }
+
+const knowledgeAuditCache = new Map<string, { atMs: number; report: KnowledgeAuditReport }>();
+const DEFAULT_AUDIT_CACHE_TTL_MS = 30_000;
+
+export function auditProjectKnowledgeCached(cwd: string, ttlMs = DEFAULT_AUDIT_CACHE_TTL_MS): KnowledgeAuditReport {
+  const key = path.resolve(cwd);
+  const now = Date.now();
+  const hit = knowledgeAuditCache.get(key);
+  if (hit && now - hit.atMs < ttlMs) return hit.report;
+  const report = auditProjectKnowledge(key);
+  if (knowledgeAuditCache.size >= 32) knowledgeAuditCache.clear();
+  knowledgeAuditCache.set(key, { atMs: now, report });
+  return report;
+}
+
+export function invalidateKnowledgeAuditCache(cwd?: string): void {
+  if (!cwd) { knowledgeAuditCache.clear(); return; }
+  knowledgeAuditCache.delete(path.resolve(cwd));
+}
+
+/**
+ * Produces a concise 1-line maintenance signal for the coordinator when actionable
+ * knowledge rot exists. Intentionally stays silent on early evolving projects that
+ * simply do not have an AGENTS.md yet (unless multiple docs have already accumulated
+ * and `includeMissingAgents` is enabled on task delivery).
+ */
+export function summarizeKnowledgeMaintenanceHint(
+  report: KnowledgeAuditReport,
+  opts: { includeMissingAgents?: boolean } = {},
+): string | null {
+  const actionable = report.findings.filter((f) => {
+    if (f.severity === "error" || f.severity === "warn") return true;
+    return opts.includeMissingAgents === true && f.code === "missing_agents_md" && report.checkedDocs >= 2;
+  });
+  if (actionable.length === 0) return null;
+  const counts = new Map<KnowledgeAuditCode, number>();
+  for (const f of actionable) counts.set(f.code, (counts.get(f.code) ?? 0) + 1);
+  const summary = [...counts.entries()].map(([code, n]) => `${code}(${n})`).join(", ");
+  const sample = actionable[0]!;
+  const detail = `${sample.path}: ${sample.message}`.slice(0, 140);
+  return `${summary} [e.g. ${detail}]`;
+}

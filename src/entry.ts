@@ -1,6 +1,7 @@
 import { confirmHostSyncResults } from "./omp/settlement-receipts.ts";
 import { recordDiagnostic } from "./core/diagnostics.ts";
 import { classifyHostTool, PURE_READONLY_CAPABILITIES } from "./core/capabilities.ts";
+import { auditProjectKnowledgeCached, summarizeKnowledgeMaintenanceHint } from "./core/knowledge-audit.ts";
 import { canRoleDispatch, MUTATING_HOST_TOOLS, resolveRoleActiveTools } from "./core/policy.ts";
 import {
   modelSupportsVision,
@@ -37,6 +38,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
   const hub = createWorkspaceHub(pi, options);
   const fgWorkflow = new ForegroundWorkflowController();
   const compactedSessions = new Set<string>();
+  const sessionKnowledgeHintSeen = new Map<string, string>();
   let disposeRetryShortcut: (() => void) | undefined;
   pi.on("context", (event: any, ctx: any) => projectWaitingContext(event.messages, () => {
     try { return hub.hydrateTrackedWorkspaces(hub.getWorkspace(ctx), ctx); } catch { return hub.listWorkspaces(); }
@@ -73,6 +75,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const sid = sessionKey(ctx);
       if (lifecycleEvent === "session_switch") {
         compactedSessions.clear();
+        sessionKnowledgeHintSeen.clear();
         const prevSid = hub.getWorkspace(ctx).lastSessionId;
         if (prevSid && prevSid !== sid) { hub.getWorkspace(ctx).trackers.delete(prevSid); fgWorkflow.reset(prevSid); }
       }
@@ -90,6 +93,7 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
     disposeRetryShortcut?.();
     disposeRetryShortcut = undefined;
     compactedSessions.clear();
+    sessionKnowledgeHintSeen.clear();
     fgWorkflow.resetAll();
     await hub.shutdownAll(ctx);
   });
@@ -203,7 +207,22 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
             }
           : {}),
       });
-      const block = fgPhase ? `${baseBlock}\n\n${fgPhase.promptNote}` : baseBlock;
+      let block = fgPhase ? `${baseBlock}\n\n${fgPhase.promptNote}` : baseBlock;
+      if (canRoleDispatch(effectiveRole)) {
+        const maintHint = summarizeKnowledgeMaintenanceHint(auditProjectKnowledgeCached(ws.cwd), { includeMissingAgents: false });
+        const hintKey = `${sid}::${ws.cwd}`;
+        if (maintHint && sessionKnowledgeHintSeen.get(hintKey) !== maintHint) {
+          sessionKnowledgeHintSeen.set(hintKey, maintHint);
+          const note = [
+            `ProjectKnowledgeMaintenance (one-time notice): ${maintHint}.`,
+            "Only at a natural moment (never hijack an unrelated quick query), briefly offer 1 short-option maintenance proposal",
+            "(scripts & single-source docs first; proposal-only diff for AGENTS.md/CLAUDE.md/.omp/skills/**).",
+          ].join(" ");
+          block = block.includes("</omp-enhance-conditioning>")
+            ? block.replace("</omp-enhance-conditioning>", `${note}\n</omp-enhance-conditioning>`)
+            : `${block}\n${note}`;
+        }
+      }
       if (fgPhase && ws.settings.showStatusBar) {
         try { ctx?.ui?.setStatus?.("omp-enhance", `enhance:${role.id} [${fgPhase.badge}]`); } catch {}
       }

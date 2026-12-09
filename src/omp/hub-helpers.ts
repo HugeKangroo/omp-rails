@@ -1,6 +1,11 @@
 import { formatExternalSource } from "../core/external-sources.ts";
 import { isActiveFlowStatus } from "../core/flow-recovery.ts";
 import { verifyArtifactDigest } from "../core/fs.ts";
+import {
+  auditProjectKnowledge,
+  invalidateKnowledgeAuditCache,
+  summarizeKnowledgeMaintenanceHint,
+} from "../core/knowledge-audit.ts";
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { projectDeadCheckpointAsInterrupted } from "../core/store.ts";
@@ -294,8 +299,24 @@ export function formatFlowEventReport(
   }
   if (status === "completed") {
     try {
+      invalidateKnowledgeAuditCache(targetWs.cwd);
       const hint = reportInventory(targetWs, projection, mandate.acceptance).docDrift();
-      if (hint) lines.push(`Doc sync hint (non-blocking): ${hint.summary} Use /coord skill doc-sync for a doc-scoped follow-up. AGENTS.md and CLAUDE.md edits require user approval.`);
+      if (hint) {
+        lines.push([
+          `Doc sync hint (non-blocking): ${hint.summary}`,
+          "Proactively offer a 1-sentence short-option maintenance follow-up in plain language",
+          "(do not require the user to type /coord skill doc-sync manually);",
+          "AGENTS.md, CLAUDE.md, and .omp/skills/** require explicit user diff approval.",
+        ].join(" "));
+      }
+      const healthHint = summarizeKnowledgeMaintenanceHint(auditProjectKnowledge(targetWs.cwd), { includeMissingAgents: true });
+      if (healthHint) {
+        lines.push([
+          `Project knowledge maintenance hint (non-blocking): ${healthHint}.`,
+          "Mention briefly in 1 sentence with short options whether to tidy/maintain via minimal diff proposal",
+          "(scripts & single-source docs first; never silently edit protected files or auto-generate Skills).",
+        ].join(" "));
+      }
     } catch { /* A malformed legacy receipt must not prevent persistence of the settlement. */ }
   }
   if (env?.verifiedFacts.length) {

@@ -138,11 +138,11 @@ omp
 
 ---
 
-## 显式技能
+## 规范维护与显式技能
 
-`/coord skill list` 列出内置技能；`/coord audit` 可零费用只读检查当前项目的 `AGENTS.md` 行数、文档路径死链、根目录野文档与已有 `.omp/skills/` 重复堆积。交付摘要中的 `docDrift` 是非阻断的文档核对提示。需要同步文档或受控初始化项目规范时，显式运行 `/coord skill doc-sync`：优先沉淀可复现脚本与单一真源文档，涉及 `AGENTS.md`、`CLAUDE.md` 或 `.omp/skills/**` 时先看最小 diff 提案，确认后才写入。
+日常维护**无需记命令**：任务交付若引发文档漂移、路径死链、`AGENTS.md` 膨胀或重复规范堆积，总秘书会在合适时机主动用 1 句短选项询问是否顺手整理（优先沉淀可复现脚本与单一真源文档；涉及 `AGENTS.md`、`CLAUDE.md` 或 `.omp/skills/**` 一律先给最小 diff 经你确认后才写入，不会强催尚在早期演进中的项目提前写 `AGENTS.md`）。
 
-受信任项目可在 `.omp/plugin-overrides.json` 中用 `docSyncRules` 指定哪些变更对应哪些文档。[配置示例与提示字段](docs/protocol-and-roles.md#文档同步提示)
+如需手动精确控制，可使用 `/coord audit`（零费用只读体检）与 `/coord skill list` / `/coord skill doc-sync`。受信任项目可在 `.omp/plugin-overrides.json` 中用 `docSyncRules` 指定哪些变更对应哪些文档。[配置示例与提示字段](docs/protocol-and-roles.md#文档同步提示)
 
 ## 开发与验证
 

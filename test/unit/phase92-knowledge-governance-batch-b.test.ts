@@ -6,11 +6,18 @@ import { compileRoleAuthority } from "../../src/core/authority.ts";
 import { isHostToolPermitted } from "../../src/core/capabilities.ts";
 import { classifyDocumentTargets } from "../../src/core/doc-approval.ts";
 import { findBoundaryViolations, snapshotWorkspace } from "../../src/core/fs.ts";
-import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../../src/core/knowledge-audit.ts";
+import {
+  auditProjectKnowledge,
+  formatKnowledgeAuditReport,
+  invalidateKnowledgeAuditCache,
+  summarizeKnowledgeMaintenanceHint,
+} from "../../src/core/knowledge-audit.ts";
 import { TurnTracker } from "../../src/core/policy.ts";
 import { EnhanceStore } from "../../src/core/store.ts";
 import install from "../../src/entry.ts";
 import { listBundledSkills } from "../../src/omp/commands.ts";
+import { createWorkspaceHub } from "../../src/omp/hub.ts";
+import { formatFlowEventReport } from "../../src/omp/hub-helpers.ts";
 import { classifyPolicyAuthorization } from "../../src/omp/session-delegation.ts";
 import { discoverRoles } from "../../src/roles/loader.ts";
 
@@ -230,6 +237,78 @@ describe("Phase 92: Batch B — Defensive Skill Governance & Zero-Cost Project K
       expect(docSync.body).toContain("/coord audit");
     } finally {
       rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("B5: proactive maintenance stays silent on early evolving projects without AGENTS.md and injects once-per-session notice only on real rot", async () => {
+    const earlyDir = makeTempDir("phase92-early-");
+    const rotDir = makeTempDir("phase92-rot-");
+    try {
+      // Early evolving project (no AGENTS.md, only 1 README.md): zero nagging upfront OR on delivery.
+      writeFileSync(path.join(earlyDir, "README.md"), "# WIP Idea\nStill evolving.\n");
+      expect(summarizeKnowledgeMaintenanceHint(auditProjectKnowledge(earlyDir), { includeMissingAgents: false })).toBeNull();
+      expect(summarizeKnowledgeMaintenanceHint(auditProjectKnowledge(earlyDir), { includeMissingAgents: true })).toBeNull();
+
+      // Project with a real broken link in AGENTS.md: coordinator receives ONE-TIME notice inside single conditioning block.
+      writeFileSync(path.join(rotDir, "AGENTS.md"), "# Guide\nSee [Broken](docs/gone.md).\n");
+      invalidateKnowledgeAuditCache(rotDir);
+      const handlers = new Map<string, Array<(...args: any[]) => any>>();
+      const commands = new Map<string, any>();
+      const pi: any = {
+        cwd: rotDir,
+        registerCommand: (name: string, def: any) => commands.set(name, def),
+        registerTool: () => {},
+        registerShortcut: () => {},
+        on: (ev: string, fn: any) => { const list = handlers.get(ev) ?? []; list.push(fn); handlers.set(ev, list); },
+        getAllTools: () => [{ name: "read" }, { name: "ask" }],
+        sendMessage: () => {},
+      };
+      install(pi, { globalRolesDir: path.join(rotDir, "g-roles"), builtinRolesDir: BUILTIN_ROLES_DIR, pluginLockPath: path.join(rotDir, "no-lock.json") });
+      const ctx = { cwd: rotDir, hasUI: false, sessionManager: { getSessionId: () => "s-maint-1" } };
+
+      // 1) With defaultRole=off, zero injection (native OMP untouched).
+      const beforeStart = handlers.get("before_agent_start")![0]!;
+      expect(await beforeStart({ systemPrompt: "base" }, ctx)).toBeUndefined();
+
+      const asText = (sp: unknown) => (Array.isArray(sp) ? sp.join("\n") : String(sp ?? ""));
+      // 2) Turn on coordinator: first turn injects one-time ProjectKnowledgeMaintenance inside the single conditioning block.
+      await commands.get("coord")!.handler("on", ctx);
+      const turn1 = await beforeStart({ systemPrompt: "base" }, ctx);
+      const turn1Text = asText(turn1.systemPrompt);
+      expect(turn1Text).toContain("ProjectKnowledgeMaintenance (one-time notice):");
+      expect(turn1Text).toContain("broken_doc_link(1)");
+      expect((turn1Text.match(/<omp-enhance-conditioning>/g) ?? []).length).toBe(1);
+
+      // 3) Second turn with unchanged findings injects NO duplicate maintenance notice.
+      const turn2 = await beforeStart({ systemPrompt: "base" }, ctx);
+      expect(asText(turn2.systemPrompt)).not.toContain("ProjectKnowledgeMaintenance (one-time notice):");
+
+      // 4) Completed delivery report automatically appends proactive maintenance hint on real rot, and stays silent on clean project.
+      const hub = createWorkspaceHub(pi, { builtinRolesDir: BUILTIN_ROLES_DIR });
+      try {
+        const ws = hub.getWorkspace(rotDir);
+        const mandate = ws.store.upsertMandate({ goal: "Ship feature", flowId: "flw-maint" });
+        const now = new Date().toISOString();
+        const report = formatFlowEventReport({
+          targetWs: ws, originWs: ws, ctx, flowId: "flw-maint", mandate, roleChain: ["worker"],
+          result: { status: "completed", finalEnvelope: { id: "h1", mandateId: mandate.id, mandateRev: 1, parentHandoffId: null, fromRole: "worker", toTarget: "user", verdict: "ready", summary: "Done", artifacts: [], verifiedFacts: [], openRisks: [], feedbackForUpstream: null, observedUsage: null, createdAt: now }, steps: [] } as any,
+        }, { flowId: "flw-maint", mandateId: mandate.id, goal: mandate.goal, cwd: rotDir, roleChain: ["worker"], status: "completed", startedAt: now, endedAt: now, updatedAt: now, activeStageId: null, entries: [], stages: [] });
+        expect(report).toContain("Project knowledge maintenance hint (non-blocking):");
+        expect(report).toContain("broken_doc_link(1)");
+
+        const cleanWs = hub.getWorkspace(earlyDir);
+        const m2 = cleanWs.store.upsertMandate({ goal: "Explore idea", flowId: "flw-clean" });
+        const cleanReport = formatFlowEventReport({
+          targetWs: cleanWs, originWs: cleanWs, ctx: { ...ctx, cwd: earlyDir }, flowId: "flw-clean", mandate: m2, roleChain: ["worker"],
+          result: { status: "completed", finalEnvelope: { id: "h2", mandateId: m2.id, mandateRev: 1, parentHandoffId: null, fromRole: "worker", toTarget: "user", verdict: "ready", summary: "Done", artifacts: [], verifiedFacts: [], openRisks: [], feedbackForUpstream: null, observedUsage: null, createdAt: now }, steps: [] } as any,
+        }, { flowId: "flw-clean", mandateId: m2.id, goal: m2.goal, cwd: earlyDir, roleChain: ["worker"], status: "completed", startedAt: now, endedAt: now, updatedAt: now, activeStageId: null, entries: [], stages: [] });
+        expect(cleanReport).not.toContain("Project knowledge maintenance hint");
+      } finally {
+        await hub.disposeAll();
+      }
+    } finally {
+      rmSync(earlyDir, { recursive: true, force: true });
+      rmSync(rotDir, { recursive: true, force: true });
     }
   });
 });
