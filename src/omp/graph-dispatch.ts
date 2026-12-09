@@ -23,6 +23,10 @@ function asStrArr(v: unknown): string[] | undefined {
   const out = v.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim());
   return out.length > 0 ? out : undefined;
 }
+function asStrArrKeepEmpty(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  return v.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim());
+}
 
 const parseExpectedCoverage = (raw: unknown) => {
   const p = parsePatchExpectedCoverage(raw);
@@ -79,14 +83,14 @@ export function parseNodeSpecs(rawNodes: unknown): FlowNodeSpec[] {
     if (!id) throw new Error(`Node at index ${idx} requires a string id.`);
     const kind = (asStr(r.kind) ?? "role") as FlowNodeSpec["kind"];
     const dependsOn = Array.isArray(r.dependsOn) ? r.dependsOn.filter((d): d is string => typeof d === "string" && Boolean(d.trim())).map((d) => d.trim()) : [];
-    const tools = asStrArr(r.tools), writableScope = asStrArr(r.writableScope), requiredChecks = asStrArr(r.requiredChecks);
+    const tools = asStrArrKeepEmpty(r.tools), writableScope = asStrArrKeepEmpty(r.writableScope), requiredChecks = asStrArr(r.requiredChecks);
     const expectedCoverage = parseExpectedCoverage(r.expectedCoverage), evidenceContracts = parseEvidenceContracts(r.evidenceContracts);
     const checkAssertions = parseCheckAssertionsInput(r.checkAssertions), fallbackModels = asStrArr(r.fallbackModels);
     const gate = r.gate !== undefined ? (() => { const { id: _ignored, ...cfg } = normalizeGateConfig(r.gate, id); return cfg; })() : undefined;
     return {
       id, ...(asStr(r.title) ? { title: asStr(r.title) } : {}), kind, ...(asStr(r.role) ? { role: asStr(r.role) } : {}), dependsOn,
       ...(r.join === "any" || r.join === "all" ? { join: r.join } : {}), ...(r.brief !== undefined ? { brief: r.brief as FlowNodeSpec["brief"] } : {}),
-      ...(tools ? { tools } : {}), ...(writableScope ? { writableScope } : {}), ...(requiredChecks ? { requiredChecks } : {}),
+      ...(tools !== undefined ? { tools } : {}), ...(writableScope !== undefined ? { writableScope } : {}), ...(requiredChecks ? { requiredChecks } : {}),
       ...(expectedCoverage ? { expectedCoverage } : {}), ...(evidenceContracts ? { evidenceContracts } : {}), ...(checkAssertions?.length ? { checkAssertions } : {}),
       ...(r.workspace === "inherit" || r.workspace === "worktree" ? { workspace: r.workspace } : {}),
       ...(r.sessionMode === "fresh" || r.sessionMode === "reuse" ? { sessionMode: r.sessionMode } : {}),

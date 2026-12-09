@@ -1,11 +1,11 @@
 import { MergeInputDrift } from "./node-receipt.ts";
 import { isFlowResumable } from "../core/flow-recovery.ts";
-import { executeCandidateCommand } from "./executor-candidates.ts";
+import { executeCandidateCommand, finalizeFlowRunResult } from "./executor-candidates.ts";
 import { bindLiveAssertions } from "./check-assertions.ts";
 import { judgeBrief } from "./swarm-selection.ts";
 import { inspectRecoveryWorkspace, forkParkedParent, lostSharedCheckout, prepareDefaultWorkspace } from "./swarm-workspace.ts";
 import { costBudgetPause } from "./budget-pause.ts";
-import { finishFlowDelivery, pendingLandingRevision, settleDelivery } from "./delivery.ts";
+import { pendingLandingRevision, settleDelivery } from "./delivery.ts";
 import { addStageUsage, failedStageEvent, type StageUsage } from "./usage-ledger.ts";
 import {
   isWorkPackageNodeSpec, type FlowCommand, type FlowEvent, type FlowGraphPatch, type FlowGraphSpec, type FlowMachineState, type GraphValidationResult, type MandateReuseAttestation,
@@ -20,12 +20,12 @@ import {
   resolveLiveNodeBrief, waitForPendingInputAdjudication,
 } from "./board.ts";
 import {
-  applyLivePatchOnState, applyNodeTemporaryGrants, computeConcurrentPeerWritableGlobs, computeDownstreamObligations,
-  prepareHeldFlowResume, reconcileStoreHandoffUsage, resolveUpstreamHandoff, resolveUpstreamHandoffs,
-  settleReadyRoleHandoff, snapshotReferencedRoles,
+  applyLivePatchOnState, applyNodeTemporaryGrants, collectPriorCheckoutCarryover, computeConcurrentPeerWritableGlobs,
+  computeDownstreamObligations, prepareHeldFlowResume, reconcileStoreHandoffUsage, resolveInheritedCheckoutCwd,
+  resolveUpstreamHandoff, resolveUpstreamHandoffs, settleReadyRoleHandoff, snapshotReferencedRoles,
   type LivePatchHandler, type LivePatchResult, type WorktreeManagerLike,
 } from "./executor-gate.ts";
-import { buildWorkPackageFreshnessNotice, createWorkPackageCoordinator, findWorkPackageForNode, resolveFlowDeliveryEnvelope } from "./work-packages.ts";
+import { buildWorkPackageFreshnessNotice, createWorkPackageCoordinator, findWorkPackageForNode } from "./work-packages.ts";
 import { recordFlowEventToDecisionTrail, recordFlowSettledToDecisionTrail } from "./decision-trail.ts";
 import { createInitialFlowState, isFlowTerminal, transitionFlow } from "./machine.ts";
 import { publishReviewedResolution } from "./resolution-publication.ts";
@@ -214,7 +214,7 @@ export async function executeFlowGraph(
       state.nodes[cmd.nodeId]!.worktreePath = wt.worktreePath;
       return runPinned(wt.worktreePath);
     }
-    const effCwd = cmd.worktreePath ?? defaultExecCwd;
+    const effCwd = cmd.worktreePath ?? resolveInheritedCheckoutCwd(state, spec, defaultExecCwd);
     const localMerge = state.spec.nodes.some(n => n.workPackageId && n.merge && state.nodes[n.id]?.status !== "skipped");
     if (!cmd.worktreePath && workspace && (workspace.kind === "shared" || localMerge) && !isRoleReadOnly(baseRole)) {
       state.nodes[cmd.nodeId]!.worktreePath = effCwd;
@@ -246,20 +246,26 @@ export async function executeFlowGraph(
     const sessionSlotId = cmd.sessionGroup ?? spec.sessionGroup ?? cmd.nodeId;
     const reuseSharedWarm = Boolean(cmd.reuseSession || (spec.sessionGroup && keepWarm && input.sessionPool?.hasWarm(input.flowId, sessionSlotId)));
 
-    const runStepInCwd = async (stepCwd: string) => executeRoleStep({
-      cwd: stepCwd, projectCwd: input.cwd, store: input.store, role: effRole, mandate: currentMandate, upstreamHandoff, upstreamHandoffs,
-      userSteers: input.userSteers, toTarget, repairTargetRoleId: effRepairTarget, flowId: input.flowId, nodeId: cmd.nodeId, sessionSlotId,
-      isFinalContractStage, availableRoles: [...input.roles.values()], ...(input.enabledPacks ? { enabledPacks: input.enabledPacks } : {}),
-      ...(resolution ? { resolutionConflicts: resolution.conflicts } : { delegateWorkPackage: wpCoord.delegate, delegateSubagentBatch: wpCoord.delegateBatch }),
-      ...(concurrentPeerWritableGlobs.length ? { concurrentPeerWritableGlobs } : {}), ...(downstreamObligations.length ? { downstreamObligations } : {}),
-      runner: input.runner, onStageUsage, stageId: cmd.stageId, round: cmd.repairRound, observer: input.observer, supervisor: input.supervisor,
-      signal: nodeSignal, reuseSession: reuseSharedWarm, keepSessionWarm: keepWarm,
-      ...(cmd.modelOverride ? { modelOverride: cmd.modelOverride } : {}), ...(effRepairFeedback ? { repairFeedback: effRepairFeedback } : {}),
-      ...(cmd.replyText === input.resumeReplyText && (!input.resumeTargetNodeId || input.resumeTargetNodeId === cmd.nodeId) ? { roleReplySteerIds: input.roleReplySteerIds } : {}),
-      ...(cmd.replyText ? { replyText: cmd.replyText } : {}), ...(nodeBrief ? { nodeBrief } : {}),
-      ...(nodeAcceptance?.length ? { nodeAcceptance } : {}), ...(workPackageScope ? { workPackageScope } : {}), ...(boardContext ? { boardContext } : {}),
-      ...(spec.stallTimeoutSec ? { stallTimeoutMs: spec.stallTimeoutSec * 1000 } : {}), ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),
-    });
+    const runStepInCwd = async (stepCwd: string) => {
+      const carryover = collectPriorCheckoutCarryover({
+        cwd: stepCwd, projectCwd: input.cwd, state, nodeId: cmd.nodeId, readOnly: isRoleReadOnly(effRole),
+        baseRef: workspace?.baseRef ?? state.pendingLanding?.baseRef, listSandboxChanges: input.worktreeManager?.listSandboxChanges,
+      });
+      return executeRoleStep({
+        cwd: stepCwd, projectCwd: input.cwd, store: input.store, role: effRole, mandate: currentMandate, upstreamHandoff, upstreamHandoffs,
+        userSteers: input.userSteers, toTarget, repairTargetRoleId: effRepairTarget, flowId: input.flowId, nodeId: cmd.nodeId, sessionSlotId,
+        isFinalContractStage, availableRoles: [...input.roles.values()], ...(input.enabledPacks ? { enabledPacks: input.enabledPacks } : {}),
+        ...(resolution ? { resolutionConflicts: resolution.conflicts } : { delegateWorkPackage: wpCoord.delegate, delegateSubagentBatch: wpCoord.delegateBatch }),
+        ...(concurrentPeerWritableGlobs.length ? { concurrentPeerWritableGlobs } : {}), ...(downstreamObligations.length ? { downstreamObligations } : {}),
+        ...carryover, runner: input.runner, onStageUsage, stageId: cmd.stageId, round: cmd.repairRound, observer: input.observer, supervisor: input.supervisor,
+        signal: nodeSignal, reuseSession: reuseSharedWarm, keepSessionWarm: keepWarm,
+        ...(cmd.modelOverride ? { modelOverride: cmd.modelOverride } : {}), ...(effRepairFeedback ? { repairFeedback: effRepairFeedback } : {}),
+        ...(cmd.replyText === input.resumeReplyText && (!input.resumeTargetNodeId || input.resumeTargetNodeId === cmd.nodeId) ? { roleReplySteerIds: input.roleReplySteerIds } : {}),
+        ...(cmd.replyText ? { replyText: cmd.replyText } : {}), ...(nodeBrief ? { nodeBrief } : {}),
+        ...(nodeAcceptance?.length ? { nodeAcceptance } : {}), ...(workPackageScope ? { workPackageScope } : {}), ...(boardContext ? { boardContext } : {}),
+        ...(spec.stallTimeoutSec ? { stallTimeoutMs: spec.stallTimeoutSec * 1000 } : {}), ...(input.sessionPool ? { sessionPool: input.sessionPool } : {}),
+      });
+    };
 
     if (workspace?.kind === "flow" && state.pendingLanding && !localMerge && !isRoleReadOnly(effRole)) {
       state = { ...state, pendingLanding: undefined, mergedRef: null, mergedCommitSha: null };
@@ -579,21 +585,5 @@ export async function executeFlowGraph(
     if (isFlowTerminal(state.status) || state.pendingInputHeld) await input.sessionPool?.disposeFlow(input.flowId);
   }
   if (uncaughtRunnerError !== undefined) throw uncaughtRunnerError;
-
-  if (reconcileStoreHandoffUsage(state, input.store, input.mandate.id) && state.status !== "completed") input.onStateChange?.(state);
-  const finalEnvelope = resolveFlowDeliveryEnvelope(state, input.store, input.initialHandoff);
-  state = await finishFlowDelivery(input, state, finalEnvelope, state.spec.nodes.some(n => n.kind === "merge" && state.nodes[n.id]?.status !== "skipped") ? null : workspace);
-  const resultStatus: FlowRunResult["status"] =
-    state.status === "completed" || state.status === "waiting_input" || state.status === "interrupted" || state.status === "rejected_max_rounds" ||
-    state.status === "stagnated" || state.status === "blocked" || state.status === "violation" || state.status === "aborted_by_supervisor" || state.status === "cancelled"
-      ? state.status : "failed";
-  recordFlowSettledToDecisionTrail(input.store, input.cwd, input.flowId, resultStatus, state, finalEnvelope);
-  return {
-    status: resultStatus, cwd: input.cwd, steps, finalEnvelope, finalState: state,
-    ...(resultStatus === "completed" && state.netChangedFiles ? { netChangedFiles: state.netChangedFiles } : {}),
-    ...(state.mergedRef ? { mergedRef: state.mergedRef } : {}),
-    ...(state.mergedCommitSha ? { mergedCommitSha: state.mergedCommitSha } : {}),
-    ...(state.mainWorkspaceModified !== undefined ? { mainWorkspaceModified: state.mainWorkspaceModified } : {}),
-    ...(state.reason ? { reason: state.reason } : {}),
-  };
+  return finalizeFlowRunResult(input, state, steps, workspace);
 }

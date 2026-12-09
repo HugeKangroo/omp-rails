@@ -59,10 +59,8 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const ws = hub.getWorkspace(ctx);
       await ws.syncSessionLifecycle(ctx);
       if (!isHostSubagentSession(ctx)) {
-        if (typeof ctx?.ui?.composer?.addKeyHandler === "function") {
-          disposeRetryShortcut?.();
-          disposeRetryShortcut = attachHostRetryShortcut(hub, ctx);
-        }
+        disposeRetryShortcut?.();
+        disposeRetryShortcut = attachHostRetryShortcut(hub, ctx, pi);
         hub.replayUndeliveredSettlements(ctx, ws);
       }
     } catch (err) {
@@ -155,12 +153,18 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
         if (fallbackInputId) hub.inputSync.setCurrentUserTurn(sid, fallbackInputId);
       }
       const role = ws.getActiveRole(ctx);
-      const anchor = !isSub && compactedSessions.has(sid)
+      const branchEntries = ctx?.sessionManager?.getBranch?.();
+      const hasCompaction = compactedSessions.has(sid) || (
+        Array.isArray(branchEntries)
+        && branchEntries.some((e: any) => e?.type === "compaction" || e?.message?.role === "compactionSummary")
+      );
+      const anchor = !isSub && hasCompaction
         ? tryTaskAnchorProjection(ws.cwd, () => readForegroundTaskAnchor(hub.hydrateTrackedWorkspaces(ws, ctx), ws, sid, Boolean(role))) : null;
       const existing = Array.isArray(event?.systemPrompt) ? event.systemPrompt : event?.systemPrompt ? [event.systemPrompt] : [];
       if (!role) {
         fgWorkflow.reset(sid);
-        return anchor ? { systemPrompt: projectForegroundPrompt(existing, anchor) } : undefined;
+        const hasInjected = existing.some((b: unknown) => typeof b === "string" && (b.includes("<omp-enhance-conditioning>") || b.includes("<omp-enhance-task-anchor>")));
+        return anchor || hasInjected ? { systemPrompt: projectForegroundPrompt(existing, anchor ?? null) } : undefined;
       }
 
       const tracker = ws.trackers.get(sid);
@@ -185,8 +189,8 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
       const liveActiveTools = ws.baselines.getLiveActiveToolsIfReliable(pi);
       const catalog = hostTools ?? liveActiveTools;
       const roleTools = catalog ? resolveRoleActiveTools(effectiveRole, catalog, "foreground") : undefined;
-      if (fgPhase && roleTools && typeof pi.setActiveTools === "function") {
-        try { await pi.setActiveTools(roleTools); } catch {}
+      if (fgPhase && roleTools) {
+        await ws.baselines.applyPhaseTools(pi, roleTools);
       }
       const effectiveAvailTools = roleTools && liveActiveTools && !fgPhase
         ? roleTools.filter((t) => liveActiveTools.includes(t))
@@ -207,7 +211,11 @@ export default function ompEnhance(rawPi: any, options: EnhanceOptions = {}): vo
             }
           : {}),
       });
-      let block = fgPhase ? `${baseBlock}\n\n${fgPhase.promptNote}` : baseBlock;
+      let block = fgPhase
+        ? (baseBlock.includes("</omp-enhance-conditioning>")
+          ? baseBlock.replace("</omp-enhance-conditioning>", `${fgPhase.promptNote}\n</omp-enhance-conditioning>`)
+          : `${baseBlock}\n\n${fgPhase.promptNote}`)
+        : baseBlock;
       if (canRoleDispatch(effectiveRole)) {
         const maintHint = summarizeKnowledgeMaintenanceHint(auditProjectKnowledgeCached(ws.cwd), { includeMissingAgents: false });
         const hintKey = `${sid}::${ws.cwd}`;

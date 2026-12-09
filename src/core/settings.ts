@@ -117,9 +117,15 @@ function parseFloatSetting(key: string, val: unknown, min: number, max: number, 
   if (val !== undefined) onWarning?.(`Ignored invalid setting "${key}": expected number, got ${JSON.stringify(val)}.`);
   return undefined;
 }
-function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: string) => void): EnhanceSettingKey[] {
+function applyRawPatch(
+  target: EnhanceSettings,
+  raw: unknown,
+  onWarning?: (w: string) => void,
+  layer: "global" | "project" = "project",
+): EnhanceSettingKey[] {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
   const r = raw as Record<string, unknown>, applied: EnhanceSettingKey[] = [];
+  let globalRigorWins = false;
   if (r.defaultRole !== undefined) {
     if (r.defaultRole === null || r.defaultRole === false) { target.defaultRole = null; applied.push("defaultRole"); }
     else if (r.defaultRole === true) { target.defaultRole = "coordinator"; applied.push("defaultRole"); }
@@ -137,8 +143,14 @@ function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: st
       target.supervisorInitialDelaySec = derived.supervisorInitialDelaySec;
       target.escalateToBrainAfterFailures = derived.escalateToBrainAfterFailures;
       applied.push("rigor", "soloBlindCritiqueMode", "flowMaxRepairRounds", "supervisorInitialDelaySec", "escalateToBrainAfterFailures");
+      if (layer === "global") globalRigorWins = true;
     } else onWarning?.(`Ignored invalid setting "rigor": ${JSON.stringify(r.rigor)}.`);
   }
+  const warnSupersededGlobal = (key: string): void => {
+    onWarning?.(
+      `Global setting "${key}" was superseded by rigor="${target.rigor}"; use .omp/plugin-overrides.json for project-specific overrides.`,
+    );
+  };
   const showBar = parseBoolSetting("showStatusBar", r.showStatusBar, onWarning); if (showBar !== undefined) { target.showStatusBar = showBar; applied.push("showStatusBar"); }
   const supOn = parseBoolSetting("supervisorEnabled", r.supervisorEnabled, onWarning); if (supOn !== undefined) { target.supervisorEnabled = supOn; applied.push("supervisorEnabled"); }
   if (r.supervisorModel !== undefined) {
@@ -151,8 +163,18 @@ function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: st
     if (low && THINKING_SET.has(low)) { target.supervisorThinking = low as RoleThinkingLevel; applied.push("supervisorThinking"); }
     else onWarning?.(`Ignored invalid setting "supervisorThinking": ${JSON.stringify(r.supervisorThinking)}.`);
   }
-  const delaySec = parseIntSetting("supervisorInitialDelaySec", r.supervisorInitialDelaySec, 5, 600, onWarning); if (delaySec !== undefined) { target.supervisorInitialDelaySec = delaySec; applied.push("supervisorInitialDelaySec"); }
-  const maxRep = parseIntSetting("flowMaxRepairRounds", r.flowMaxRepairRounds, 0, 10, onWarning); if (maxRep !== undefined) { target.flowMaxRepairRounds = maxRep; applied.push("flowMaxRepairRounds"); }
+  if (r.supervisorInitialDelaySec !== undefined && globalRigorWins) {
+    warnSupersededGlobal("supervisorInitialDelaySec");
+  } else {
+    const delaySec = parseIntSetting("supervisorInitialDelaySec", r.supervisorInitialDelaySec, 5, 600, onWarning);
+    if (delaySec !== undefined) { target.supervisorInitialDelaySec = delaySec; applied.push("supervisorInitialDelaySec"); }
+  }
+  if (r.flowMaxRepairRounds !== undefined && globalRigorWins) {
+    warnSupersededGlobal("flowMaxRepairRounds");
+  } else {
+    const maxRep = parseIntSetting("flowMaxRepairRounds", r.flowMaxRepairRounds, 0, 10, onWarning);
+    if (maxRep !== undefined) { target.flowMaxRepairRounds = maxRep; applied.push("flowMaxRepairRounds"); }
+  }
   if (r.flowRoutingMode !== undefined) {
     const low = typeof r.flowRoutingMode === "string" ? r.flowRoutingMode.trim().toLowerCase() : "";
     if (low && ROUTING_MODES.has(low)) { target.flowRoutingMode = low as FlowRoutingMode; applied.push("flowRoutingMode"); }
@@ -164,7 +186,12 @@ function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: st
       else onWarning?.(`Ignored invalid setting "${key}": ${JSON.stringify(r[key])}.`);
     }
   }
-  const escAfter = parseIntSetting("escalateToBrainAfterFailures", r.escalateToBrainAfterFailures, 0, 6, onWarning); if (escAfter !== undefined) { target.escalateToBrainAfterFailures = escAfter; applied.push("escalateToBrainAfterFailures"); }
+  if (r.escalateToBrainAfterFailures !== undefined && globalRigorWins) {
+    warnSupersededGlobal("escalateToBrainAfterFailures");
+  } else {
+    const escAfter = parseIntSetting("escalateToBrainAfterFailures", r.escalateToBrainAfterFailures, 0, 6, onWarning);
+    if (escAfter !== undefined) { target.escalateToBrainAfterFailures = escAfter; applied.push("escalateToBrainAfterFailures"); }
+  }
   if (r.enabledPacks !== undefined) {
     if (r.enabledPacks === null) { target.enabledPacks = []; applied.push("enabledPacks"); }
     else if (typeof r.enabledPacks === "string") { target.enabledPacks = [...new Set(r.enabledPacks.split(/[,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean))]; applied.push("enabledPacks"); }
@@ -176,9 +203,13 @@ function applyRawPatch(target: EnhanceSettings, raw: unknown, onWarning?: (w: st
   const maxWall = parseIntSetting("flowMaxWallClockSec", r.flowMaxWallClockSec, 0, 86_400, onWarning);
   if (maxWall !== undefined) { target.flowMaxWallClockSec = maxWall; applied.push("flowMaxWallClockSec"); }
   if (r.soloBlindCritiqueMode !== undefined) {
-    const low = typeof r.soloBlindCritiqueMode === "string" ? r.soloBlindCritiqueMode.trim().toLowerCase() : "";
-    if (low && CRITIQUE_MODES.has(low)) { target.soloBlindCritiqueMode = low as SoloBlindCritiqueMode; applied.push("soloBlindCritiqueMode"); }
-    else onWarning?.(`Ignored invalid setting "soloBlindCritiqueMode": ${JSON.stringify(r.soloBlindCritiqueMode)}.`);
+    if (globalRigorWins) {
+      warnSupersededGlobal("soloBlindCritiqueMode");
+    } else {
+      const low = typeof r.soloBlindCritiqueMode === "string" ? r.soloBlindCritiqueMode.trim().toLowerCase() : "";
+      if (low && CRITIQUE_MODES.has(low)) { target.soloBlindCritiqueMode = low as SoloBlindCritiqueMode; applied.push("soloBlindCritiqueMode"); }
+      else onWarning?.(`Ignored invalid setting "soloBlindCritiqueMode": ${JSON.stringify(r.soloBlindCritiqueMode)}.`);
+    }
   }
   const inhExt = parseBoolSetting("inheritSafeExtensions", r.inheritSafeExtensions, onWarning);
   if (inhExt !== undefined) { target.inheritSafeExtensions = inhExt; applied.push("inheritSafeExtensions"); }
@@ -188,7 +219,12 @@ export function loadEnhanceSettingsWithSources(options: LoadEnhanceSettingsOptio
   const effective: EnhanceSettings = { ...DEFAULT_ENHANCE_SETTINGS, enabledPacks: [...(DEFAULT_ENHANCE_SETTINGS.enabledPacks ?? [])] };
   const sources = Object.fromEntries(Object.keys(DEFAULT_ENHANCE_SETTINGS).map((k) => [k, { layer: "default" }])) as Record<EnhanceSettingKey, SettingSourceInfo>;
   const lockPath = options.pluginLockPath ?? resolveDefaultPluginLockPath(options.profile), lock = readJsonRecord(lockPath, options.onWarning);
-  for (const k of applyRawPatch(effective, (lock?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME], options.onWarning)) sources[k] = { layer: "global", filePath: lockPath };
+  for (const k of applyRawPatch(
+    effective,
+    (lock?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME],
+    options.onWarning,
+    "global",
+  )) sources[k] = { layer: "global", filePath: lockPath };
   const enhanceYaml = path.join(options.cwd, ".omp", "enhance.yaml"), enhanceYml = path.join(options.cwd, ".omp", "enhance.yml");
   if (options.isProjectTrusted === false) {
     if (existsSync(path.join(options.cwd, ".omp", "plugin-overrides.json")) || existsSync(enhanceYaml) || existsSync(enhanceYml)) options.onWarning?.(`Skipped untrusted project settings in ${path.join(options.cwd, ".omp")} (workspace is not trusted).`);
@@ -196,7 +232,12 @@ export function loadEnhanceSettingsWithSources(options: LoadEnhanceSettingsOptio
   }
   for (const overrideFile of collectProjectOverrideFiles(options.cwd)) {
     const proj = readJsonRecord(overrideFile, options.onWarning);
-    for (const k of applyRawPatch(effective, (proj?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME], options.onWarning)) sources[k] = { layer: "project", filePath: overrideFile };
+    for (const k of applyRawPatch(
+      effective,
+      (proj?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME],
+      options.onWarning,
+      "project",
+    )) sources[k] = { layer: "project", filePath: overrideFile };
   }
   const deprecatedFile = existsSync(enhanceYaml) ? enhanceYaml : (existsSync(enhanceYml) ? enhanceYml : null);
   if (deprecatedFile) options.onWarning?.(`Deprecated config file ${deprecatedFile} is ignored; configure omp-enhance exclusively via OMP /settings → Plugins or .omp/plugin-overrides.json.`);

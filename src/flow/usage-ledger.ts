@@ -96,7 +96,7 @@ export function failedStageEvent(nodeId: string, res: Extract<ExecuteRoleStepRes
     default:
       return {
         ...charge, type: "NODE_HOST_ERROR", error: res.reason,
-        retryable: res.status === "host_error" && Boolean(res.retryable),
+        retryable: (res.status === "host_error" && Boolean(res.retryable)) || res.status === "missing_handoff",
         currentModel: res.status === "host_error" ? res.modelLabel : undefined,
         noProgress: "noProgress" in res && res.noProgress,
       };

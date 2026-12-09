@@ -9,7 +9,7 @@ import {
   type FlowActivityItem,
 } from "./flow-activity.ts";
 import {
-  buildEntryStageDetailLines, buildFlowHelpLines, buildTechnicalDetailsLines, createFlowRoomUiAdapter,
+  buildFlowHelpLines, buildTechnicalDetailsLines, createFlowRoomUiAdapter,
   flowStatusIcon, registerRoomMessageRenderer, renderChatBubbleLines, renderMultiProjectWidgetLines,
   renderRoomCardLines, shortProjectLabel, targetSnap, type FlowMonitorTarget,
 } from "./flow-cards.ts";
@@ -227,9 +227,10 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
       },
     });
     const targetFor = (entry?: FlowTaskEntry) => entry ? cachedTargets.find(t => t.cwd === entry.cwd) : undefined;
+    const globalActivityKey = () => `${cacheVersion}\0${normalizeFlowSearch(searchQuery)}`;
     const focusedEntryForControl = (sel = resolveSelection()) => {
       if (mode === "list" && topTab === "activity") {
-        const feed = resolveGlobalActivity(sel.currentItems, `${cacheVersion}\0${normalizeFlowSearch(searchQuery)}`);
+        const feed = resolveGlobalActivity(sel.currentItems, globalActivityKey());
         const row = feed[syncActivityCursor(feed, false)];
         if (row) return sel.currentItems.find(it => it.key === row.taskKey) ?? sel.selected;
       }
@@ -353,7 +354,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
           if (key === "tab_3") { topTab = "history"; detailScroll = 0; statusNote = ""; return rr(); }
           if (key === "up" || key === "down") {
             if (topTab === "activity") {
-              const feed = resolveGlobalActivity(sel.currentItems, cachedTreeKey);
+              const feed = resolveGlobalActivity(sel.currentItems, globalActivityKey());
               if (feed.length > 0) {
                 const cur = syncActivityCursor(feed, false);
                 activityCursor = key === "up" ? Math.max(0, cur - 1) : Math.min(feed.length - 1, cur + 1);
@@ -372,7 +373,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
           }
           if (key === "enter" || key === "open_trail") {
             if (topTab === "activity") {
-              const feed = resolveGlobalActivity(sel.currentItems, cachedTreeKey);
+              const feed = resolveGlobalActivity(sel.currentItems, globalActivityKey());
               const curRow = feed[syncActivityCursor(feed, false)];
               const targetItem = curRow ? sel.currentItems.find((it) => it.key === curRow.taskKey) : selected;
               if (!targetItem?.snap) return;
@@ -478,7 +479,7 @@ export async function openFlowRoomOverlay(deps: FlowRoomOverlayDeps): Promise<vo
 
         if (mode === "list") {
           const curName = cachedBuckets[0]?.projectLabel ?? shortProjectLabel(cachedTargets[0]?.cwd ?? deps.ctx?.cwd);
-          const feed = resolveGlobalActivity(currentItems, cachedTreeKey);
+          const feed = resolveGlobalActivity(currentItems, globalActivityKey());
           let totalCost = 0;
           for (const it of items) if (it.kind === "task" && it.snap) totalCost += summarizeSnapshotMetrics(it.snap).costUsd;
           const costTag = formatCostUsd(totalCost);

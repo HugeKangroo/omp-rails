@@ -1,11 +1,11 @@
 import { blockedOrigin } from "../core/flow-recovery.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import {
-  captureProcessStartToken, DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, isProcessAliveWithToken, isSqliteBusyError,
+  captureProcessStartToken, DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, isProcessAliveWithToken,
   LeaseLostError, projectDeadCheckpointAsInterrupted, type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed,
 } from "../core/store.ts";
 import type { FlowGraphSnapshot, FlowLeaseMode, FlowMachineState, FlowRoomStatus, FlowRunResult, FlowStageTrace, FlowUserSteer, RoleSpec, RoomEntry, VerificationCheckItem } from "../core/types.ts";
-import { abandonSettlement, appendDuringSettlement, prepareRoomSettlement, type RoomOutcome } from "./state-settlement.ts";
+import { appendDuringSettlement, prepareRoomSettlement, saveSettledCheckpointWithRetry, type RoomOutcome } from "./state-settlement.ts";
 import {
   acquireFlowRoomLease, applyStageEndToRoom, buildPersistedFlowCheckpoint, cloneFlowRoomSnapshot, computeMaxIdSeq,
   deriveRoomFieldsFromMachine, drainPendingFlowSteers, extractReusedHandoffIdsFromMachineJson, findMatchingActiveControl,
@@ -101,9 +101,17 @@ export class FlowRoomManager {
         this.stopSteerPoll();
         return;
       }
-      try { this.store.renewFlowLease(this.flowId, this.leaseToken, DEFAULT_LEASE_TTL_MS); } catch {}
+      try {
+        if (!this.store.renewFlowLease(this.flowId, this.leaseToken, DEFAULT_LEASE_TTL_MS)) {
+          this.onOwnershipLost();
+        }
+      } catch {}
     }, DEFAULT_LEASE_HEARTBEAT_MS);
     this.leaseHeartbeatTimer.unref?.();
+  }
+  private onOwnershipLost(ctx?: unknown): void {
+    this.leaseToken = null; this.cancelled = true; this.status = "idle";
+    this.stopSteerPoll(); this.flowAbortController?.abort(); this.ui?.clearWidget?.(ctx); this.notify();
   }
   private stopSteerPoll(): void {
     if (this.steerPollTimer !== null) { clearInterval(this.steerPollTimer); this.steerPollTimer = null; }
@@ -139,10 +147,7 @@ export class FlowRoomManager {
       }
     } catch (err) {
       if (err instanceof LeaseLostError) {
-        this.leaseToken = null;
-        this.cancelled = true;
-        this.stopSteerPoll();
-        this.flowAbortController?.abort();
+        this.onOwnershipLost();
       } else {
         recordDiagnostic("room:persist", `Failed to persist Flow "${this.flowId}" checkpoint`, { cwd: this.cwd, error: err });
       }
@@ -547,44 +552,34 @@ export class FlowRoomManager {
 
   private async commitBackground(outcome: RoomOutcome, ctx: unknown, build: (snap: FlowRoomSnapshot) => SettlementOutboxSeed | undefined) {
     const store = this.store, token = this.leaseToken;
-    if (this.disposed || !store || store.isClosed() || !token) throw new Error("Cannot settle a background Flow without ownership.");
+    if (this.disposed || !store || store.isClosed() || !token) {
+      if (this.status === "running") this.onOwnershipLost(ctx);
+      throw new Error("Cannot settle a background Flow without ownership.");
+    }
     const candidate = this.prepareSettlement(outcome);
     const seed = candidate.paused ? undefined : build(candidate.snap);
-    let cp = this.checkpoint(candidate.snap, candidate.machineStateJson);
-    const options = { expectedLeaseToken: token, expectedStateVersion: this.stateVersion, settlementOutbox: seed, nonBlocking: true };
-    const deadline = Date.now() + DEFAULT_LEASE_TTL_MS;
-    while (!this.disposed && !store.isClosed() && this.leaseToken === token) {
-      if (this.settlingSteers.size) { await Promise.allSettled(this.settlingSteers); continue; }
-      // Carry forward the latest goal without rebasing the ownership fence,
-      // changing the completed outcome or resampling the notification cursor.
-      if (candidate.snap.goal !== this.goal) {
-        candidate.snap.goal = this.goal;
-        candidate.machineStateJson = updateJsonGoalField(candidate.machineStateJson, this.goal, true);
-        cp = this.checkpoint(candidate.snap, candidate.machineStateJson);
-      }
-      let saved: PersistedFlowCheckpoint | null;
-      try {
-        saved = store.saveFlowCheckpoint(cp, options);
-        if (!saved) throw new Error("Background checkpoint was not saved.");
-      } catch (error) {
-        if (isSqliteBusyError(error) && Date.now() < deadline) { await Bun.sleep(150); continue; }
-        // Never publish or enqueue for an uncommitted result. On takeover the
-        // old runner must not release the replacement owner's lease.
-        recordDiagnostic("room:settle", "Background checkpoint did not commit", { cwd: this.cwd, error });
-        abandonSettlement(store, cp.flowId, token);
-        this.leaseToken = null;
-        this.status = "idle";
-        this.ui?.clearWidget?.(ctx);
-        this.notify();
-        throw error;
-      }
-      this.applySettlement(candidate);
-      this.stateVersion = saved.stateVersion ?? this.stateVersion;
-      this.userSteers = saved.userSteers ?? this.userSteers;
-      const snap = this.publishSettlement(candidate.summary, ctx);
-      return { seed, saved, snap };
-    }
-    throw new Error("Background Flow lost ownership before its checkpoint committed.");
+    const saved = await saveSettledCheckpointWithRetry({
+      store, cwd: this.cwd, token, stateVersion: this.stateVersion, seed,
+      isOwned: () => !this.disposed && !store.isClosed() && this.leaseToken === token,
+      waitSettlingSteers: async () => {
+        if (!this.settlingSteers.size) return false;
+        await Promise.allSettled(this.settlingSteers);
+        return true;
+      },
+      buildCheckpoint: () => {
+        if (candidate.snap.goal !== this.goal) {
+          candidate.snap.goal = this.goal;
+          candidate.machineStateJson = updateJsonGoalField(candidate.machineStateJson, this.goal, true);
+        }
+        return this.checkpoint(candidate.snap, candidate.machineStateJson);
+      },
+      onAbandon: () => this.onOwnershipLost(ctx),
+    });
+    this.applySettlement(candidate);
+    this.stateVersion = saved.stateVersion ?? this.stateVersion;
+    this.userSteers = saved.userSteers ?? this.userSteers;
+    const snap = this.publishSettlement(candidate.summary, ctx);
+    return { seed, saved, snap };
   }
   dispose(ctx?: any): void {
     this.disposed = true; this.cancelled = true; this.stopSteerPoll(); this.flowAbortController?.abort(); this.flowAbortController = null;

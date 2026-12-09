@@ -78,7 +78,9 @@ export function verifyPpmDeliverableContent(
     [/pure\s+white|\ball\s+white\b|纯白|全白|\(255,\s*255,\s*255\)/i, "pure white", [maxv, maxv, maxv]],
     [/pure\s+black|\ball\s+black\b|纯黑|全黑|\(0,\s*0,\s*0\)/i, "pure black", [0, 0, 0]],
   ];
-  const hit = colorRule.find(([re]) => re.test(clause));
+  const matchedColors = colorRule.filter(([re]) => re.test(clause));
+  const multiColorComposition = matchedColors.length > 1 || /\b(?:circle|square|rect|gradient|checker|stripe|border|on\s+(?:a\s+)?\w+\s+background)\b|背景/i.test(clause);
+  const hit = !multiColorComposition ? matchedColors[0] : undefined;
   if (hit) {
     const [, cname, [er, eg, eb]] = hit;
     const bad = pixels.find(([r, g, b]) => r !== er || g !== eg || b !== eb);

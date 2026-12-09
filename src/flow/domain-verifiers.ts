@@ -6,11 +6,15 @@ import { verifyAlgoDeliverables } from "./algo-evidence.ts";
 import {
   backupProtectedMediaBaselines, CREATIVE_MEDIA_EXT_RE, evaluateCreativeMediaIntegrity,
   hasOriginalMediaProtectionIntent, IMAGE_ARTIFACT_EXT_RE, MEDIA_DELIVERABLE_EXT_RE,
-  verifyMediaDeliverableSpec, verifyTextOnlyVisualConsultations, VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE,
+  verifyMediaDeliverableSpec, verifySampleMatchesVideo, verifyTextOnlyVisualConsultations,
+  VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE,
 } from "./media-check.ts";
 import { verifyPpmDeliverableContent } from "./ppm-verifier.ts";
 
-export { CREATIVE_MEDIA_EXT_RE, IMAGE_ARTIFACT_EXT_RE, VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE };
+export {
+  CREATIVE_MEDIA_EXT_RE, IMAGE_ARTIFACT_EXT_RE, verifySampleMatchesVideo,
+  VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE,
+};
 
 export interface DomainStagePrepareContext {
   cwd: string;

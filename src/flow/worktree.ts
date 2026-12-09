@@ -1,12 +1,13 @@
 import { MergeInputDrift, pinnedNodeCommit } from "./node-receipt.ts";
 import { missingRecoveryInputs } from "./recovery.ts";
 import { captureConflict, publishResolution, verifyResolution } from "./merge-checkout.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   directRef, flowRefPrefix, pinPreview, previewBranches, readUndo, safeToken, sameUndo, type UndoPair,
 } from "./change-refs.ts";
-import type { PersistedFlowCheckpoint } from "../core/types.ts";
-import { existsSync, mkdirSync, lstatSync, rmSync } from "node:fs";
+import { DEFAULT_SKIP_DIRS } from "../core/git-files.ts";
+import type { ArtifactRecord, PersistedFlowCheckpoint } from "../core/types.ts";
+import { existsSync, mkdirSync, lstatSync, readFileSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import type { WorktreeManagerLike } from "./executor.ts";
 import { publishChanges } from "./publication.ts";
@@ -61,8 +62,76 @@ export function undoFlowChanges(cwd: string, flowId?: string, confirmed?: UndoPa
 }
 const isEnhanceInternalPath = (rel: string): boolean => rel === ".omp-enhance" || rel.startsWith(".omp-enhance/") || rel.includes("/.omp-enhance/");
 
+const isSkippedUntrackedPath = (rel: string): boolean =>
+  rel.split("/").slice(0, -1).some((dir, i) => DEFAULT_SKIP_DIRS.has(dir) && !(i === 0 && rel.startsWith(".omp/skills/")));
+
 function stageAllExcludingEnhance(gitRoot: string, extraEnv?: Record<string, string>): { ok: boolean; stderr: string } {
   return runGit(gitRoot, ["add", "-A", "--", ".", ":(exclude,glob)**/.omp-enhance/**"], extraEnv);
+}
+
+// Stage candidate changes strictly within relSubdir using the same untracked-dir ignore policy as snapshotWorkspace.
+function stageCandidateScope(gitRoot: string, relSubdir: string): { ok: boolean; stderr: string } {
+  const scope = relSubdir || ".";
+  const trackedList = runGit(gitRoot, ["ls-files", "-z", "--", scope]);
+  if (!trackedList.ok) return trackedList;
+  const trackedFiles = trackedList.stdout.split("\0").filter((raw) => raw && !isEnhanceInternalPath(raw));
+  for (let i = 0; i < trackedFiles.length; i += 200) {
+    const updated = runGit(gitRoot, ["add", "-u", "--", ...trackedFiles.slice(i, i + 200)]);
+    if (!updated.ok) return updated;
+  }
+  const others = runGit(gitRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--", scope]);
+  if (!others.ok) return others;
+  const toAdd: string[] = [];
+  for (const raw of others.stdout.split("\0")) {
+    if (!raw || isEnhanceInternalPath(raw)) continue;
+    const rel = relSubdir ? path.relative(relSubdir, raw).replaceAll("\\", "/") : raw;
+    if (!rel || rel === ".." || rel.startsWith("../") || isSkippedUntrackedPath(rel)) continue;
+    toAdd.push(raw);
+  }
+  for (let i = 0; i < toAdd.length; i += 200) {
+    const added = runGit(gitRoot, ["add", "--", ...toAdd.slice(i, i + 200)]);
+    if (!added.ok) return added;
+  }
+  return { ok: true, stderr: "" };
+}
+
+function collectAutoMergedArtifacts(
+  mergeWt: string,
+  relSubdir: string,
+  baseRef: string,
+  sourceShas: readonly string[],
+): { mergedArtifacts: ArtifactRecord[]; mergedDeletedFiles: string[] } {
+  if (sourceShas.length < 2) return { mergedArtifacts: [], mergedDeletedFiles: [] };
+  const touchCounts = new Map<string, number>();
+  for (const sha of sourceShas) {
+    const res = runGit(mergeWt, ["diff", "--no-renames", "--name-only", "-z", baseRef, sha, "--", relSubdir || "."]);
+    if (!res.ok) continue;
+    const seen = new Set<string>();
+    for (const raw of res.stdout.split("\0")) {
+      if (!raw || isEnhanceInternalPath(raw) || seen.has(raw)) continue;
+      seen.add(raw);
+      touchCounts.set(raw, (touchCounts.get(raw) ?? 0) + 1);
+    }
+  }
+  const mergedArtifacts: ArtifactRecord[] = [];
+  const mergedDeletedFiles: string[] = [];
+  for (const [gitPath, count] of touchCounts) {
+    if (count < 2) continue;
+    const rel = (relSubdir ? path.relative(relSubdir, gitPath) : gitPath).replaceAll("\\", "/");
+    if (!rel || rel.startsWith("../")) continue;
+    const abs = path.join(mergeWt, gitPath);
+    if (existsSync(abs)) {
+      const st = statSync(abs);
+      if (st.isFile()) {
+        const buf = readFileSync(abs);
+        const sha256 = createHash("sha256").update(buf).digest("hex");
+        mergedArtifacts.push({ path: rel, sha256, byteSize: st.size, role: "changed" });
+      }
+    } else {
+      mergedDeletedFiles.push(rel);
+    }
+  }
+  return { mergedArtifacts, mergedDeletedFiles };
 }
 
 function publishPreview(gitRoot: string, flowId: string, commitSha: string): { ok: true; branch: string } | { ok: false; error: string } {
@@ -110,6 +179,7 @@ function removeWorktreeSafe(gitRoot: string, wtPath: string): void {
 export function createGitWorktreeManager(): WorktreeManagerLike {
   const mergeLocks = new Map<string, Promise<void>>();
   const prepareLocks = new Map<string, Promise<void>>();
+  const worktreeOpLocks = new Map<string, Promise<void>>();
   const withKeyLock = async <T>(locks: Map<string, Promise<void>>, key: string, fn: () => Promise<T>): Promise<T> => {
     const prev = locks.get(key) ?? Promise.resolve();
     let release!: () => void;
@@ -133,13 +203,20 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       const { worktreePath, baseRef } = await this.prepareNodeWorktree({ cwd, flowId, nodeId: "_flow" });
       return { sandboxCwd: worktreePath, baseRef };
     },
-    listSandboxChanges({ sandboxCwd, baseRef }) {
+    listSandboxChanges({ sandboxCwd, baseRef, flowId }) {
       const { gitRoot, relSubdir } = resolveGitLayout(sandboxCwd);
+      let ref = baseRef;
+      if (!ref && flowId) {
+        const nodeBase = runGit(gitRoot, ["rev-parse", "--verify", `refs/omp-enhance-bases/${safeToken(flowId)}/${path.basename(gitRoot)}`]);
+        const flowBase = nodeBase.ok && nodeBase.stdout ? nodeBase : runGit(gitRoot, ["rev-parse", "--verify", `${flowRefPrefix(flowId)}/base`]);
+        if (flowBase.ok && flowBase.stdout) ref = flowBase.stdout;
+      }
+      if (!ref) return [];
       const changed = new Set<string>();
       const addPath = (name: string) => {
         if (name && !isEnhanceInternalPath(name)) changed.add(path.relative(relSubdir || ".", name));
       };
-      const diff = git(gitRoot, ["diff", "--no-renames", "--name-status", "-z", baseRef, "--"]).split("\0");
+      const diff = git(gitRoot, ["diff", "--no-renames", "--name-status", "-z", ref, "--"]).split("\0");
       for (let i = 1; i < diff.length; i += 2) addPath(diff[i]!);
       for (const name of git(gitRoot, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0")) addPath(name);
       return [...changed].sort();
@@ -163,8 +240,10 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
         const token = existsSync(path.join(root, name)) ? `${name}-${randomUUID()}` : name;
         const wtPath = path.join(root, token);
         git(gitRoot, ["update-ref", `refs/omp-enhance-bases/${safeToken(flowId)}/${token}`, baseRef]);
-        runGit(gitRoot, ["worktree", "prune"]);
-        const added = runGit(gitRoot, ["worktree", "add", "--detach", wtPath, baseRef]);
+        const added = await withKeyLock(worktreeOpLocks, gitRoot, async () => {
+          runGit(gitRoot, ["worktree", "prune"]);
+          return runGit(gitRoot, ["worktree", "add", "--detach", wtPath, baseRef]);
+        });
         if (!added.ok) throw new Error(`git worktree add failed for "${nodeId}": ${added.stderr}`);
         const scopedPath = relSubdir ? path.join(wtPath, relSubdir) : wtPath;
         if (relSubdir && !existsSync(scopedPath)) mkdirSync(scopedPath, { recursive: true });
@@ -182,16 +261,34 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
     },
     missingRecoveryInputs,
     stageResolution(conflict, handoff, reviewedTree) {
-      const root = resolveGitLayout(conflict.worktreePath).gitRoot;
+      const { gitRoot: root, relSubdir } = resolveGitLayout(conflict.worktreePath);
       if (reviewedTree && git(root, ["write-tree"]).trim() !== reviewedTree) throw new Error("Reviewed index changed before publication");
-      const staged = stageAllExcludingEnhance(root);
-      if (!staged.ok) throw new Error("Could not stage merge resolution: " + staged.stderr);
+      if (conflict.conflicts.length > 0) {
+        const toAdd: string[] = [];
+        const toRm: string[] = [];
+        for (const rel of conflict.conflicts) {
+          const file = relSubdir ? path.posix.join(relSubdir.replaceAll("\\", "/"), rel) : rel;
+          if (existsSync(path.join(root, file))) toAdd.push(file);
+          else toRm.push(file);
+        }
+        if (toAdd.length > 0) {
+          const added = runGit(root, ["add", "--", ...toAdd]);
+          if (!added.ok) throw new Error("Could not stage merge resolution: " + added.stderr);
+        }
+        if (toRm.length > 0) {
+          const removed = runGit(root, ["rm", "-f", "--ignore-unmatch", "--", ...toRm]);
+          if (!removed.ok) throw new Error("Could not stage merge resolution: " + removed.stderr);
+        }
+      } else {
+        const staged = stageAllExcludingEnhance(root);
+        if (!staged.ok) throw new Error("Could not stage merge resolution: " + staged.stderr);
+      }
       return verifyResolution(conflict, handoff);
     },
     publishResolution,
     async prepareCandidateCommit({ worktreePath, flowId, nodeId, summary }) {
-      const { gitRoot } = resolveGitLayout(worktreePath);
-      const staged = stageAllExcludingEnhance(gitRoot);
+      const { gitRoot, relSubdir } = resolveGitLayout(worktreePath);
+      const staged = stageCandidateScope(gitRoot, relSubdir);
       if (!staged.ok) throw new Error(`git stage failed in worktree "${nodeId}": ${staged.stderr}`);
       const diff = runGit(gitRoot, ["diff", "--no-renames", "--cached", "--quiet"]);
       if (diff.status === 1 && !diff.stderr) {
@@ -249,17 +346,22 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
         const root = worktreeRoot(gitRoot, flowId); mkdirSync(root, { recursive: true });
         let retained = false;
         const mergeWt = path.join(root, `_merge-${safeToken(nodeId)}-${randomUUID()}`);
-        runGit(gitRoot, ["worktree", "prune"]);
-        const addWt = runGit(gitRoot, ["worktree", "add", "--detach", mergeWt, mergeCheckoutRef]);
+        const addWt = await withKeyLock(worktreeOpLocks, gitRoot, async () => {
+          runGit(gitRoot, ["worktree", "prune"]);
+          return runGit(gitRoot, ["worktree", "add", "--detach", mergeWt, mergeCheckoutRef]);
+        });
         if (!addWt.ok) return { ok: false, summary: `Failed to create merge worktree: ${addWt.stderr}` };
         try {
+          const mergedSourceShas: string[] = [];
           for (const [srcNode, ref] of entries) {
             // Keep the named receipt visible through the merge boundary, but
             // never let an update between verification and merge change the input.
             const pinned = pinnedNodeCommit(flowId, srcNode, ref);
             if (pinned && directRef(gitRoot, ref) !== pinned) throw new MergeInputDrift("content_drifted: restore the original candidate ref " + ref);
+            const targetRef = pinned ?? ref;
+            mergedSourceShas.push(targetRef);
             const m = runGit(mergeWt, ["-c", "user.name=omp-enhance", "-c", "user.email=omp-enhance@local",
-              "merge", "--no-verify", "--no-gpg-sign", "--no-ff", "--no-edit", pinned ?? ref]);
+              "merge", "--no-verify", "--no-gpg-sign", "--no-ff", "--no-edit", targetRef]);
             if (!m.ok) {
               const { conflicts, checkout } = captureConflict(mergeWt, relSubdir);
               retained = Boolean(retainConflict && checkout);
@@ -270,9 +372,15 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
             }
           }
           const candidateCommitSha = git(mergeWt, ["rev-parse", "--verify", "HEAD"]).trim();
+          const { mergedArtifacts, mergedDeletedFiles } = collectAutoMergedArtifacts(mergeWt, relSubdir, mergeCheckoutRef, mergedSourceShas);
           const commitRef = `${flowRefPrefix(flowId)}/candidates/${safeToken(nodeId)}`;
           git(gitRoot, ["update-ref", commitRef, candidateCommitSha]);
-          return { ok: true, baseRef, commitRef, candidateCommitSha, summary: `Prepared candidate ${candidateCommitSha} (not landed).` };
+          return {
+            ok: true, baseRef, commitRef, candidateCommitSha,
+            ...(mergedArtifacts.length ? { mergedArtifacts } : {}),
+            ...(mergedDeletedFiles.length ? { mergedDeletedFiles } : {}),
+            summary: `Prepared candidate ${candidateCommitSha} (not landed).`,
+          };
         } finally { if (!retained) removeWorktreeSafe(gitRoot, mergeWt); }
       });
     },
@@ -280,10 +388,11 @@ export function createGitWorktreeManager(): WorktreeManagerLike {
       const { gitRoot, relSubdir } = resolveGitLayout(cwd), rev = runGit(gitRoot, ["rev-parse", "--verify", commitRef]);
       if (!rev.ok || !rev.stdout) throw new Error(`Cannot resolve commit ref "${commitRef}" for node "${nodeId}": ${rev.stderr}`);
       const commitSha = rev.stdout, root = worktreeRoot(gitRoot, flowId); mkdirSync(root, { recursive: true });
-      const wtPath = path.join(root, `_eval-${safeToken(nodeId)}-${Date.now().toString(36)}`);
-      if (existsSync(wtPath)) removeWorktreeSafe(gitRoot, wtPath);
-      runGit(gitRoot, ["worktree", "prune"]);
-      const added = runGit(gitRoot, ["worktree", "add", "--detach", wtPath, commitSha]);
+      const wtPath = path.join(root, `_eval-${safeToken(nodeId)}-${randomUUID()}`);
+      const added = await withKeyLock(worktreeOpLocks, gitRoot, async () => {
+        runGit(gitRoot, ["worktree", "prune"]);
+        return runGit(gitRoot, ["worktree", "add", "--detach", wtPath, commitSha]);
+      });
       if (!added.ok) throw new Error(`git worktree add failed for "${nodeId}" at "${commitRef}": ${added.stderr}`);
       try { return await fn({ worktreePath: relSubdir ? path.join(wtPath, relSubdir) : wtPath, commitSha }); } finally { removeWorktreeSafe(gitRoot, wtPath); }
     },

@@ -113,7 +113,7 @@ export async function executeStartFlowTool(input: StartFlowToolInput): Promise<u
     const src = culprit.settingSources?.flowRoutingMode ?? { layer: "default" as const };
     const suggestion = src.layer === "project"
       ? `Automatic Flow dispatch is disabled (flowRoutingMode=manual, overridden by project file ${src.filePath ?? ".omp/plugin-overrides.json"}). Update or remove that project override, or run /coord untrust ${culprit.cwd}.`
-      : `Automatic Flow dispatch is disabled (flowRoutingMode=manual, source=${src.layer}${src.filePath ? ` ${src.filePath}` : ""}). Enable auto or ask in /settings → Plugins → omp-enhance.`;
+      : `Automatic Flow dispatch is disabled (flowRoutingMode=manual, source=${src.layer}${src.filePath ? ` ${src.filePath}` : ""}). Update or remove flowRoutingMode in ${src.filePath ?? ".omp/plugin-overrides.json / omp-plugins.lock.json"}.`;
     return toolResult({ started: false, blockedByRoutingMode: "manual", effectiveRoutingModeSource: src, blockedWorkspaceCwd: culprit.cwd, suggestion });
   }
   if (effectiveRoutingMode === "ask" && !confirmedHere) {

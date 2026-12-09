@@ -1,3 +1,4 @@
+import { checkRoleExitSatisfiability } from "../core/authority.ts";
 import { mergeResolverId } from "../core/graph-types.ts";
 import type { FlowGraphPatch, FlowGraphSpec, FlowLeaseMode, FlowNodeSpec, GraphValidationIssue, GraphValidationResult, WorkspaceMode } from "../core/graph-types.ts";
 import { isInternalRole, isRoleReadOnly } from "../core/policy.ts";
@@ -61,7 +62,11 @@ function validateNodeConfigs(
       else {
         const narrowed = resolveNodeEffectiveRole(role, node);
         if (!narrowed.ok) issues.push({ code: "scope_violation", nodeId: node.id, message: `Node "${node.id}": ${narrowed.reason}` });
-        else if (!isRoleReadOnly(narrowed.role)) writableRoleByNode.set(node.id, narrowed.role);
+        else {
+          const sat = checkRoleExitSatisfiability(narrowed.role, "stage");
+          if (!sat.ok) issues.push({ code: "scope_violation", nodeId: node.id, message: `Node "${node.id}": ${sat.reasons.join("; ")}` });
+          if (!isRoleReadOnly(narrowed.role)) writableRoleByNode.set(node.id, narrowed.role);
+        }
       }
     } else if (node.kind === "gate") {
       if (!node.gate?.command?.trim()) issues.push({ code: "invalid_node_config", nodeId: node.id, message: `Gate node "${node.id}" requires a non-empty gate.command.` });

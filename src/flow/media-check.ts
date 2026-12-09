@@ -14,7 +14,12 @@ export const VISUAL_ARTIFACT_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|ppm|pgm
 export const CREATIVE_MEDIA_EXT_RE = /\.(?:mp4|mov|mkv|webm|avi|m4v|wav|mp3|flac|aac|m4a|ogg|png|jpe?g|webp|ppm)$/i;
 
 const PROTECT_ORIGINAL_RE = /(?:(?:不要|别|勿|不得|禁止|切勿|不能|不可|无需|避免)\s*(?:覆盖|覆写|替换|修改|改动|删除|删掉|破坏|重剪|重渲染|改写)|保留\s*[A-Za-z0-9_./-]+\.[A-Za-z0-9]{2,6}\s*(?:不动|不变|不改)|保留(?:现在|当前|现有|目前|这|此|原|旧|首)?(?:这|那|一)?(?:版|版本|成片|片子?|文件|视频|音频|图|图片|素材|原件|原版|原片|成品)|(?:现在|当前|现有|目前|这|原|旧|首)(?:这|一)?(?:版|版本|成片|片子?|文件|视频|音频|图|素材|原件|成品)[^，。；\n]{0,16}(?:保留|留着|不动|不变|不要动|不得改|勿动|不改|别动|别改)|\b(?:do\s+not|don['’]?t|never|must\s+not)\s+(?:overwrite|replace|modify|delete|remove|touch)\b|\b(?:keep|preserve|retain)\s+(?:the\s+)?(?:original|existing|current|previous|this|old|v1|baseline)\b)/i;
-const AFFIRMATIVE_REPLACE_RE = /(?<!不要|别|勿|不得|禁止|不能|不可|切勿|避免|不|do\s+not\s+|don't\s+|don’t\s+|never\s+)(?:原地(?:覆写|覆盖|替换)|直接(?:覆写|覆盖|替换)原|覆盖原文件|覆写原文件|替换原文件|\boverwrite\s+(?:in[\s-]?place|existing|original)\b|\breplace\s+in[\s-]?place\b)/i;
+const AFFIRMATIVE_REPLACE_RE = new RegExp(
+  "(?<!不要|别|勿|不得|禁止|不能|不可|切勿|避免|不|do\\s+not\\s+|don't\\s+|don’t\\s+|never\\s+)" +
+  "(?:原地(?:覆写|覆盖|替换)|直接(?:覆写|覆盖|替换)原|覆盖原文件|覆写原文件|替换原文件" +
+  "|\\b(?:overwrite|replace)\\s+(?:[^\\s,;!?]+\\s+)?in[\\s-]?place\\b|\\boverwrite\\s+(?:existing|original)\\b)",
+  "i",
+);
 const MAX_PROTECTED_BACKUP_BYTES = 128 * 1024 * 1024;
 const PIXEL_MATCH_MAX_MAE = 26;
 const VISUAL_APPEARANCE_CLAIM_RE = /(?:颜色|纯红|纯蓝|纯绿|纯黑|纯白|红色|蓝色|绿色|偏红|偏蓝|偏暗|偏亮|黑帧|全黑|画面|构图|叠化|溶解|硬切|跳切|残影|鬼影|穿帮|水印|字幕位置|观感|目视|\b(?:color|red|blue|green|dark|bright|black\s+frame|dissolve|hard\s+cut|jump\s+cut|ghosting|watermark|composition|looks\s+like|visually\s+verified)\b)/i;
@@ -22,8 +27,40 @@ const TECH_METADATA_ONLY_RE = /(?:技术参数|规格报告|元数据|分辨率|
 const VISUAL_CREATION_OR_APPEARANCE_GOAL_RE = /(?:颜色|画面|构图|画质|视觉|剪辑|重剪|过渡|衔接|节奏|渲染|调色|调亮|生成.{0,8}图|看图|\b(?:color|visual|appearance|render|re-?cut|transition|pacing|brighten|generate\s+.*image|swatch|frame\s+check)\b)/i;
 const VISUAL_GAP_DISCLOSED_RE = /(?:vision|visual|unseen|cannot\s+see|not\s+inspected\s+visually|未看图|未目视|无法看图|无视觉|未做视觉|仅元数据|仅静态)/i;
 
-export const hasOriginalMediaProtectionIntent = (text: string): boolean => PROTECT_ORIGINAL_RE.test(text);
-export const hasAffirmativeReplaceInPlaceIntent = (text: string): boolean => !PROTECT_ORIGINAL_RE.test(text) && AFFIRMATIVE_REPLACE_RE.test(text);
+const NON_MEDIA_TARGET_RE = new RegExp(
+  [
+    "package\\.json|tsconfig\\.json|agents\\.md|readme\\.md|bun\\.lock|yarn\\.lock|Cargo\\.toml|pyproject\\.toml",
+    "\\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|rb|php|css|scss|html|sql|md|json|ya?ml|toml|lock)\\b",
+    "\\b(?:api|apis|schema|interface|signature|behavior|tests?|endpoint|config)\\b|接口|签名|测试|配置",
+  ].join("|"),
+  "i",
+);
+const MEDIA_TARGET_HINT_RE = new RegExp(
+  [
+    "视频|音频|图|图片|照片|素材|成片|片子?|原片|原版|原件|原图|画面|音轨",
+    "\\.(?:mp4|mov|mkv|webm|avi|m4v|wav|mp3|flac|aac|m4a|ogg|png|jpe?g|webp|ppm|svg)\\b",
+    "\\b(?:media|video|audio|image|photo|clip|render|frame|track)\\b",
+  ].join("|"),
+  "i",
+);
+const STRONG_VISUAL_INSPECT_RE = new RegExp(
+  [
+    "纯红|纯蓝|纯绿|纯黑|纯白|黑帧|全黑|画面|构图|叠化|溶解|硬切|跳切|残影|鬼影|穿帮|水印|字幕位置|观感|目视|片头|片尾|视频|成片|颜色诊断",
+    "\\b(?:black\\s+frame|dissolve|hard\\s+cut|jump\\s+cut|ghosting|watermark|composition|looks\\s+like|visually\\s+verified)\\b",
+  ].join("|"),
+  "i",
+);
+
+export function hasOriginalMediaProtectionIntent(text: string): boolean {
+  if (!PROTECT_ORIGINAL_RE.test(text)) return false;
+  const clauses = text.split(/[;；。！？!?\n]+|\.\s+/);
+  return clauses.some((clause) => {
+    if (!PROTECT_ORIGINAL_RE.test(clause)) return false;
+    if (NON_MEDIA_TARGET_RE.test(clause) && !MEDIA_TARGET_HINT_RE.test(clause)) return false;
+    return true;
+  });
+}
+export const hasAffirmativeReplaceInPlaceIntent = (text: string): boolean => !hasOriginalMediaProtectionIntent(text) && AFFIRMATIVE_REPLACE_RE.test(text);
 
 export function backupProtectedMediaBaselines(cwd: string, scopeText: string, baseline: ReadonlyMap<string, SnapshotEntry> | null | undefined): void {
   if (!baseline || !hasOriginalMediaProtectionIntent(scopeText)) return;
@@ -49,7 +86,11 @@ function decodeVideoThumbFrames(videoAbs: string, videoSha: string): { frames: B
     const r = spawnSync("ffmpeg", ["-v", "error", "-i", videoAbs, ...extra, "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], { timeout: 8000, maxBuffer: 4 * 1024 * 1024 });
     return r.status === 0 && Buffer.isBuffer(r.stdout) && r.stdout.length >= 192 ? r.stdout : null;
   };
-  const buf = run("fps=2,scale=8:8", ["-frames:v", "120"]) ?? run("scale=8:8", ["-frames:v", "1"]);
+  let sampleFps = 2;
+  const durProbe = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", videoAbs], { encoding: "utf8", timeout: 3000 });
+  const dur = Number((durProbe.stdout ?? "").trim());
+  if (Number.isFinite(dur) && dur > 60) sampleFps = Math.max(0.2, Math.min(2, Math.floor((118 / dur) * 100) / 100));
+  const buf = run(`fps=${sampleFps},scale=8:8`, ["-frames:v", "120"]) ?? run("scale=8:8", ["-frames:v", "1"]);
   const val = buf ? { frames: buf, count: Math.floor(buf.length / 192) } : null;
   if (videoThumbCache.size >= 16) videoThumbCache.delete(videoThumbCache.keys().next().value!);
   videoThumbCache.set(key, val); return val;
@@ -141,7 +182,10 @@ export function verifyTextOnlyVisualConsultations(input: {
   if (visual.length === 0 && hasVisualClaim) {
     const gapDisclosed = [...(input.scope?.unchecked ?? []), ...(input.scope?.environmentGaps ?? [])].some((t) => VISUAL_GAP_DISCLOSED_RE.test(t));
     const wsVisualPaths = (input.afterPaths ?? []).filter((p) => VISUAL_ARTIFACT_EXT_RE.test(p));
-    if (!gapDisclosed && wsVisualPaths.length > 0) {
+    const claimCorpus = [input.summary ?? "", ...(input.verifiedFacts ?? []).map((f) => f.claim), scopeText].join("\n");
+    const targetsWorkspaceVisual = STRONG_VISUAL_INSPECT_RE.test(claimCorpus)
+      || wsVisualPaths.some((vp) => claimCorpus.includes(vp) || claimCorpus.includes(path.basename(vp)));
+    if (!gapDisclosed && wsVisualPaths.length > 0 && targetsWorkspaceVisual) {
       const hasBound = completedVision.some((c) => {
         const files = c.inspectedFiles ?? [];
         if (!files.some((f) => IMAGE_ARTIFACT_EXT_RE.test(f.path) || VIDEO_ARTIFACT_EXT_RE.test(f.path))) return false;
@@ -182,7 +226,8 @@ interface ExpectedMediaSpec { durationSec?: number; exactDuration?: boolean; sam
 interface MeasuredMediaSpec { durationSec?: number; sampleRate?: number; channels?: number; fps?: number; width?: number; height?: number; hasAudio: boolean; }
 function parseExpectedMediaSpecs(clause: string, isVideo: boolean): ExpectedMediaSpec | null {
   const spec: ExpectedMediaSpec = {};
-  const dur = /(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds|秒)(?![a-zA-Z])/i.exec(clause); if (dur) { spec.durationSec = Number(dur[1]); spec.exactDuration = /exact|精确/i.test(clause); }
+  const dur = /(?<![0-9A-Za-z_])(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds|秒)(?![a-zA-Z0-9_])/i.exec(clause);
+  if (dur && !/^(?:19|20)\d0s$/i.test(dur[0].trim())) { spec.durationSec = Number(dur[1]); spec.exactDuration = /exact|精确/i.test(clause); }
   const sr = /(\d+(?:\.\d+)?)\s*(k?hz)\b/i.exec(clause); if (sr) spec.sampleRate = Math.round(Number(sr[1]) * (sr[2]!.toLowerCase() === "khz" ? 1000 : 1));
   const ch = /(\d+)\s*(?:ch\b|channels?\b|声道)/i.exec(clause);
   if (ch) spec.channels = Number(ch[1]); else if (/\bstereo\b|双声道|立体声/i.test(clause)) spec.channels = 2; else if (/\bmono\b|单声道/i.test(clause)) spec.channels = 1;

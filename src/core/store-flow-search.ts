@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { createFlowSearch, type SearchableFlow } from "./flow-search.ts";
 import { blockedOriginSql } from "./flow-recovery.ts";
-import { hasCol, toFlowCheckpoint } from "./store-schema.ts";
+import { hasCol, hasTable, listFlowSteersBatchQuery, toFlowCheckpoint } from "./store-schema.ts";
+import type { PersistedFlowCheckpoint } from "./types.ts";
 
 // SQLite's built-in LOWER is ASCII-only. Even an ASCII query can match a
 // Unicode title after normalization. Apply the shared predicate before the
@@ -44,4 +45,25 @@ export function summarySelectClause(db: Database, currentSchema: boolean): strin
     "lease_mode, has_pending_verification, verified_source_flow_id, origin_session_id, reviser_session_ids,",
     "waiting_question_key, waiting_user_msg_count, waiting_last_user_turn_key, waiting_consumed_turn_key, cancelled_from_status",
   ].join(" ");
+}
+
+export function listSummaryFlowCheckpointsQuery(db: Database, currentSchema: boolean, limit = 20): PersistedFlowCheckpoint[] {
+  if (!hasTable(db, "flow_runs")) return [];
+  const lim = limit > 0 ? limit : 20;
+  const rows = db.query(
+    `SELECT ${summarySelectClause(db, currentSchema)} FROM flow_runs WHERE status IN ('running', 'waiting_input', 'interrupted', 'failed') `
+    + "OR flow_id IN (SELECT flow_id FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?) "
+    + "ORDER BY updated_at DESC, rowid DESC",
+  ).all(lim) as Array<Record<string, unknown>>;
+  const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
+  return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
+}
+
+export function searchFlowCheckpointsQuery(db: Database, currentSchema: boolean, query: string, limit = 200): PersistedFlowCheckpoint[] {
+  const q = query.trim();
+  if (!q) return listSummaryFlowCheckpointsQuery(db, currentSchema, limit);
+  if (!hasTable(db, "flow_runs")) return [];
+  const rows = searchFlowRows(db, summarySelectClause(db, currentSchema), q, limit > 0 ? limit : 200);
+  const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
+  return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
 }

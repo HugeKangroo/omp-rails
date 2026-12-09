@@ -55,8 +55,8 @@ export function handleHostPauseInput(
   })();
 }
 
-function matchesHostRetryKey(ctx: any, key: OmpComposerKeyEvent): boolean {
-  const kb = ctx?.keybindings;
+function matchesHostRetryKey(ctx: any, key: OmpComposerKeyEvent, pi?: any): boolean {
+  const kb = ctx?.keybindings ?? pi?.pi?.getKeybindings?.() ?? pi?.getKeybindings?.();
   if (kb && typeof kb.matches === "function") {
     try { return Boolean(kb.matches(key, "app.retry")); } catch {}
   }
@@ -81,13 +81,12 @@ function hasHostRetryableAssistantTurn(ctx: any): boolean {
   return Boolean(direct && (direct.stopReason === "error" || direct.stopReason === "aborted"));
 }
 
-export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any): (() => void) | undefined {
+export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any, pi?: any): (() => void) | undefined {
   const addKeyHandler = ctx?.ui?.composer?.addKeyHandler;
-  if (typeof addKeyHandler !== "function") return undefined;
+  const onTerminalInput = ctx?.ui?.onTerminalInput;
+  if (typeof addKeyHandler !== "function" && typeof onTerminalInput !== "function") return undefined;
   let resuming = false;
-  return addKeyHandler((key: OmpComposerKeyEvent): boolean => {
-    if (!key || key.kind === "release" || key.kind === "repeat") return false;
-    if (!matchesHostRetryKey(ctx, key)) return false;
+  const triggerRetry = (): boolean => {
     // Preserve OMP native F5 retry whenever the main session is busy or its latest turn failed.
     if (ctx?.isIdle?.() === false || hasHostRetryableAssistantTurn(ctx)) return false;
 
@@ -141,5 +140,23 @@ export function attachHostRetryShortcut(hub: WorkspaceHub, ctx: any): (() => voi
       },
     ).finally(() => { resuming = false; });
     return true;
-  });
+  };
+  const disposers: Array<() => void> = [];
+  if (typeof onTerminalInput === "function") {
+    const offTerm = onTerminalInput((data: string) => {
+      // Raw VT F5 sequence (\x1b[15~) or Alt+R (\x1br) runs BEFORE OMP composer FIFO handlers.
+      if (data !== "\x1b[15~" && data !== "\x1br") return undefined;
+      return triggerRetry() ? { consume: true } : undefined;
+    });
+    if (typeof offTerm === "function") disposers.push(offTerm);
+  }
+  if (typeof addKeyHandler === "function") {
+    const offKey = addKeyHandler((key: OmpComposerKeyEvent): boolean => {
+      if (!key || key.kind === "release" || key.kind === "repeat") return false;
+      if (!matchesHostRetryKey(ctx, key, pi)) return false;
+      return triggerRetry();
+    });
+    if (typeof offKey === "function") disposers.push(offKey);
+  }
+  return disposers.length > 0 ? () => { for (const d of disposers) { try { d(); } catch {} } } : undefined;
 }

@@ -139,6 +139,8 @@ export interface CreateHandoffInput {
   visionCapable?: boolean | null; hasVisionConsultant?: boolean; consultations?: readonly ConsultationRecord[];
   nodeId?: string; nodeAcceptance?: readonly string[]; isFinalContractStage?: boolean;
   concurrentPeerWritableGlobs?: readonly string[];
+  priorTurnChangedPaths?: readonly string[];
+  priorTurnDeletedPaths?: readonly string[];
   domainVerifiers?: readonly DomainVerifier[];
 }
 
@@ -217,16 +219,33 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     if (after.has(rel)) candidates.add(rel);
     else if (input.baselineSnapshot?.has(rel) || (conflicts.has(rel) && absent(rel))) deletedSet.add(rel);
   }
+  const hasShellCall = observedCalls.some(
+    (c) => !c.isError && ["bash", "eval", "python"].includes(c.toolName),
+  );
   if (input.baselineSnapshot) {
     const diff = diffSnapshots(input.baselineSnapshot, after);
     for (const relPath of [...diff.added, ...diff.modified]) {
       if (externalConcurrentSet.has(relPath)) continue;
-      if (!explicitRelPaths.has(relPath) && !mutatingCallPaths.has(relPath) && !writtenDigestPaths.has(relPath) && readDigestByPath.has(relPath) && readDigestByPath.get(relPath) !== after.get(relPath)?.sha256) {
+      if (
+        !hasShellCall && !explicitRelPaths.has(relPath) && !mutatingCallPaths.has(relPath)
+        && !writtenDigestPaths.has(relPath) && readDigestByPath.has(relPath)
+        && readDigestByPath.get(relPath) !== after.get(relPath)?.sha256
+      ) {
         externalConcurrentSet.add(relPath); continue;
       }
       candidates.add(relPath); turnChangedSet.add(relPath);
     }
     for (const relPath of diff.deleted) if (!externalConcurrentSet.has(relPath)) deletedSet.add(relPath);
+  }
+  if (input.verdict === "ready" && !input.isConsultation) {
+    for (const raw of input.priorTurnChangedPaths ?? []) {
+      const rel = normalizeRelPath(raw);
+      if (rel && after.has(rel) && !externalConcurrentSet.has(rel)) { candidates.add(rel); turnChangedSet.add(rel); }
+    }
+    for (const raw of input.priorTurnDeletedPaths ?? []) {
+      const rel = normalizeRelPath(raw);
+      if (rel && absent(rel) && !externalConcurrentSet.has(rel)) deletedSet.add(rel);
+    }
   }
 
   if (input.verdict === "ready" && !input.isConsultation && (input.role.exit.requiredArtifacts?.length ?? 0) > 0) {
@@ -271,9 +290,11 @@ export function createAndVerifyHandoff(input: CreateHandoffInput): HandoffEnvelo
     .map((relPath): ArtifactRecord => {
       const entry = after.get(relPath)!;
       const beforeSha = input.baselineSnapshot?.get(relPath)?.sha256;
-      const unchanged = beforeSha !== undefined
-        ? beforeSha === entry.sha256
-        : (isRoleReadOnly(input.role) || (readOnlyCallPaths.has(relPath) && !mutatingCallPaths.has(relPath)));
+      const unchanged = turnChangedSet.has(relPath)
+        ? false
+        : beforeSha !== undefined
+          ? beforeSha === entry.sha256
+          : (isRoleReadOnly(input.role) || (readOnlyCallPaths.has(relPath) && !mutatingCallPaths.has(relPath)));
       const digestKind = entry.digestKind;
       const role = unchanged
         ? "inspected"

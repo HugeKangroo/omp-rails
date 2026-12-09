@@ -84,7 +84,10 @@ export function flowDrawerReader(hub: WorkspaceHub, originWs: ManagedWorkspace, 
         id: "pause", kind: "write", label: "暂停运行中任务（保留检查点）",
         detail: `${scope}\n暂停后台专员并将当前进度落盘为可续跑检查点；稍后可按 F5 或 r 随时继续。`,
         async run() {
-          assertCurrent();
+          if (ws.store.isClosed() || !ws.room.hasActiveLeaseOwnership()
+            || ws.room.getSnapshot().flowId !== id || ws.room.getSnapshot().status !== "running") {
+            throw new Error("任务已不在运行状态，无需暂停。请刷新核对最新状态。");
+          }
           const res = await executePauseFlow(hub, originWs, { cwd: ws.cwd, flowId: id, message: "Paused from /flow drawer" }, ctx);
           if (!res.paused) throw new Error(res.reason ?? "未确认暂停，请核对任务状态。");
           return `已暂停任务 · ${id}（检查点已保留，按 F5 或 r 可随时续跑）。`;

@@ -220,10 +220,45 @@ export function serializeFlowToolPayload(payload: unknown, maxChars = MAX_FLOW_T
   ];
   const minimal: Record<string, unknown> = {};
   for (const key of minimalKeys) if (key in slim) minimal[key] = slim[key];
+  if (typeof minimal.goal === "string") minimal.goal = clipToolText(minimal.goal, 400);
+  if (typeof minimal.activeGoal === "string") minimal.activeGoal = clipToolText(minimal.activeGoal, 400);
   if (typeof minimal.reason === "string") minimal.reason = clipToolText(minimal.reason, 800);
   if (typeof minimal.error === "string") minimal.error = clipToolText(minimal.error, 800);
   if (typeof minimal.userFacingStatusSummary === "string") minimal.userFacingStatusSummary = clipToolText(minimal.userFacingStatusSummary, 600);
-  return JSON.stringify(minimal);
+  if (Array.isArray(minimal.waitingNodes)) {
+    minimal.waitingNodes = minimal.waitingNodes.slice(0, 6).map((n: any) =>
+      n && typeof n === "object"
+        ? {
+            nodeId: n.nodeId,
+            ...(n.role ? { role: n.role } : {}),
+            ...(n.escalationTarget ? { escalationTarget: n.escalationTarget } : {}),
+            ...(Array.isArray(n.questions) ? { questions: n.questions.slice(0, 4).map((q: unknown) => clipToolText(String(q), 300)) } : {}),
+            ...(Array.isArray(n.options) ? { options: n.options.slice(0, 8).map((o: unknown) => clipToolText(String(o), 100)) } : {}),
+          }
+        : n,
+    );
+  }
+  if (Array.isArray(minimal.pendingVerification)) {
+    minimal.pendingVerification = minimal.pendingVerification.slice(0, 12).map((p: unknown) => clipToolText(String(p), 200));
+  }
+  if (Array.isArray(minimal.failedVerificationChecks)) {
+    minimal.failedVerificationChecks = minimal.failedVerificationChecks.slice(0, 12).map((c: unknown) =>
+      typeof c === "string" ? clipToolText(c, 200) : c,
+    );
+  }
+  let outJson = JSON.stringify(minimal);
+  if (outJson.length <= maxChars) return outJson;
+  delete minimal.waitingNodes;
+  delete minimal.pendingVerification;
+  delete minimal.failedVerificationChecks;
+  outJson = JSON.stringify(minimal);
+  if (outJson.length <= maxChars) return outJson;
+  return JSON.stringify({
+    flowId: minimal.flowId ?? null,
+    status: minimal.status ?? null,
+    payloadTruncated: true,
+    transcriptHint: TRANSCRIPT_HINT,
+  });
 }
 
 export interface WarmModelMeta {

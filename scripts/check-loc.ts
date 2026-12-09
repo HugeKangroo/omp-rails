@@ -119,7 +119,7 @@ for (const relFile of files) {
       for (const match of text.matchAll(RELATIVE_SPECIFIER)) {
         const spec = match[1]!;
         const targetRel = path.relative(srcDir, path.resolve(path.dirname(fullPath), spec)).replaceAll(path.sep, "/");
-        if (DOMAIN_VERIFIER_CORE_FILES.has(relFile) && DOMAIN_VERIFIER_IMPL_FILES.has(targetRel)) {
+        if ((DOMAIN_VERIFIER_CORE_FILES.has(relFile) || relFile.startsWith("omp/")) && DOMAIN_VERIFIER_IMPL_FILES.has(targetRel)) {
           violations.push(
             `${relFile}: imports domain verifier "${targetRel}" directly; route through src/flow/domain-verifiers.ts instead`,
           );
@@ -151,7 +151,7 @@ for (const relFile of files) {
         if (!allowedTargets.has(targetLayer)) {
           violations.push(`${relFile}: forbidden layer import "${layer}" -> "${targetLayer}" (${spec})`);
         }
-        if (DOMAIN_VERIFIER_CORE_FILES.has(relFile) && DOMAIN_VERIFIER_IMPL_FILES.has(targetRel)) {
+        if ((DOMAIN_VERIFIER_CORE_FILES.has(relFile) || relFile.startsWith("omp/")) && DOMAIN_VERIFIER_IMPL_FILES.has(targetRel)) {
           violations.push(
             `${relFile}: imports domain verifier "${targetRel}" directly; route through src/flow/domain-verifiers.ts instead`,
           );

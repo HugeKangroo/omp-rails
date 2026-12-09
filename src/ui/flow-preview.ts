@@ -120,7 +120,7 @@ export function buildTaskPreviewLines(
     : (coordOnlyWait ? (snap.stages.at(-1)?.envelope?.questionsForUser ?? []) : []);
   const desc = describeFlowStatusAndAction({
     status: snap.status, coordinatorOnlyWaiting: coordOnlyWait,
-    resumable: isPreviewResumableStatus(snap.status),
+    resumable: isPreviewResumableStatus(snap.status, snap.blockedOrigin),
     rejectedAudit: snap.status === "completed" && snap.stages.at(-1)?.envelope?.verdict === "rejected",
     pendingVerification: pendingItems, questionsForUser: userQs.length > 0 ? userQs : coordQs,
     remoteOwnerPid: snap.remoteOwnerPid,

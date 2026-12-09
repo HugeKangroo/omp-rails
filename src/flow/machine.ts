@@ -282,7 +282,7 @@ export function transitionFlow(
     }
     case "FLOW_CANCEL": {
       if (isFlowTerminal(next.status)) return unchanged();
-      delete next.pendingBudgetPause; delete next.pendingAuthorization;
+      delete next.pendingBudgetPause; delete next.pendingAuthorization; consumeTemporaryGrants(next, nowIso);
       next.status = "cancelled"; next.endedAt = nowIso; next.reason = event.reason ?? "Cancelled by user.";
       for (const id of next.nodeOrder) {
         const rt = next.nodes[id]!;
@@ -432,6 +432,7 @@ export function transitionFlow(
     }
     case "NODE_REJECTED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return unchanged();
+      consumeTemporaryGrants(next, nowIso, event.nodeId);
       if (event.syncedGoal) next.spec = { ...next.spec, goal: event.syncedGoal };
       const rt = next.nodes[event.nodeId]!;
       rt.lastHandoff = event.handoff;
@@ -443,6 +444,7 @@ export function transitionFlow(
     }
     case "NODE_BLOCKED": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return unchanged();
+      consumeTemporaryGrants(next, nowIso, event.nodeId);
       if (event.syncedGoal) next.spec = { ...next.spec, goal: event.syncedGoal };
       const rt = next.nodes[event.nodeId]!;
       rt.status = "blocked"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = event.reason;
@@ -454,6 +456,7 @@ export function transitionFlow(
     }
     case "NODE_VIOLATION": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return unchanged();
+      consumeTemporaryGrants(next, nowIso);
       const rt = next.nodes[event.nodeId]!;
       rt.status = "violation"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = event.reason;
       for (const id of next.nodeOrder) if (next.nodes[id]!.status === "running") commands.push({ type: "ABORT_NODE", nodeId: id, reason: event.reason });
@@ -463,6 +466,7 @@ export function transitionFlow(
     }
     case "NODE_ABORTED_BY_SUPERVISOR": {
       if (isStaleNodeEvent(next, event.nodeId, event.stageId)) return unchanged();
+      consumeTemporaryGrants(next, nowIso, event.nodeId);
       const rt = next.nodes[event.nodeId]!;
       rt.status = "failed"; rt.activeStageId = null; rt.endedAt = nowIso; rt.lastError = `[supervisor] ${event.reason}`;
       const runningSiblings = next.nodeOrder.filter((id) => id !== event.nodeId && next.nodes[id]!.status === "running");

@@ -12,17 +12,22 @@ const SEGMENT_WRAPPER_PREFIX_RE = /^(?:(?:time|nohup)\s+|timeout\s+(?:-\S+\s+)*\
 const NON_TEST_TRIVIAL_CMD_RE = /^(?:echo|printf|cat|ls|pwd|true|false|sleep|cd|export|unset|whoami|date|uname)\b/i;
 const EXPLORATORY_INSPECT_CMD_RE = /^(?:ls|find|stat|cat|head|tail|wc|sort|uniq|cut|tr|grep|egrep|fgrep|rg|sed|awk|file|du|df|pwd|echo|printf|which|type|dirname|basename|realpath|readlink|shasum|sha256sum|md5|md5sum|cksum|tree|xargs|tee|nl|column|true|false|sleep|cd|export|unset|whoami|date|uname)\b/i;
 const SEGMENT_TEST_RUNNER_RE = new RegExp([
-  "^bun\\s+(?:test\\b|x\\s+(?:tsc|vitest|jest|playwright|mocha)\\b|run\\s+(?:test|check|typecheck|verify)[\\w:-]*\\b)",
-  "^(?:npm|pnpm|yarn)\\s+(?:test\\b|run\\s+(?:test|check|typecheck|verify)[\\w:-]*\\b)",
+  "^(?:bunx|bun\\s+x)\\s+(?:tsc|vitest|jest|playwright|mocha)\\b",
+  "^bun\\s+(?:test\\b|run\\s+(?:test|check|typecheck|verify|unit|e2e|lint)[\\w:-]*\\b)",
+  "^(?:npm|pnpm|yarn)\\s+(?:test\\b|exec\\s+(?:vitest|jest|tsc|playwright|mocha)\\b|run\\s+(?:test|check|typecheck|verify|unit|e2e|lint)[\\w:-]*\\b)",
   "^(?:npx\\s+)?(?:vitest|jest|mocha|ava|tap|tsc|ctest|rspec|phpunit)\\b",
-  "^(?:npx\\s+)?(?:playwright\\s+test|cypress\\s+run)\\b", "^(?:pytest|py\\.test|tox|nox)\\b",
-  "^python3?\\s+-m\\s+(?:pytest|unittest)\\b", "^node\\s+--test\\b", "^go\\s+test\\b",
+  "^(?:npx\\s+)?(?:playwright\\s+test|cypress\\s+run)\\b",
+  "^(?:(?:uv|poetry|pipenv)\\s+run\\s+)?(?:(?:[\\w./-]+/)?\\.?venv/bin/)?(?:pytest|py\\.test|tox|nox)\\b",
+  "^(?:(?:uv|poetry|pipenv)\\s+run\\s+)?(?:(?:[\\w./-]+/)?\\.?venv/bin/)?python3?\\s+-m\\s+(?:pytest|unittest)\\b",
+  "^node\\s+--test\\b", "^deno\\s+test\\b", "^go\\s+test\\b",
   "^cargo\\s+(?:test|nextest|check)\\b", "^bundle\\s+exec\\s+rspec\\b", "^mvn\\s+(?:test|verify)\\b",
   "^gradle\\s+(?:test|check)\\b", "^dotnet\\s+test\\b", "^zig\\s+build\\s+test\\b", "^make\\s+(?:test|check)\\b",
 ].join("|"), "i");
 const TEST_OUTPUT_FAILURE_RE = /(?:^|\n)\s*(?:\(fail\)\s|FAIL(?:ED)?\b[:\s])|\b[1-9]\d*\s+fail(?:ed|ures?)?\b/i;
-const SHELL_PIPEFAIL_RE = /\bset\s+(?:-[A-Za-z]*o\s+pipefail|-o\s+pipefail)\b/;
-const SHELL_ERREXIT_RE = /\bset\s+(?:-[A-Za-z]*e[A-Za-z]*\b|-o\s+errexit\b)/;
+const SHELL_PIPEFAIL_ON_RE = /^set\s+(?:-[A-Za-z]*o\s+pipefail|-o\s+pipefail)\b/;
+const SHELL_PIPEFAIL_OFF_RE = /^set\s+\+o\s+pipefail\b/;
+const SHELL_ERREXIT_ON_RE = /^set\s+(?:-[A-Za-z]*e[A-Za-z]*\b|-o\s+errexit\b)/;
+const SHELL_ERREXIT_OFF_RE = /^set\s+(?:\+[A-Za-z]*e[A-Za-z]*\b|\+o\s+errexit\b)/;
 const SHELL_CONDITIONAL_RE = /\b(?:if|then|elif|else|fi|while|until|case)\b/;
 const SHELL_BG_OP_RE = /(?:^|[^&>])&(?!&|>)/;
 const LEADING_ENV_TOKEN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|'([^']*)'|([^\s]+))(?:\s+|$)/;
@@ -42,25 +47,82 @@ function isSubstantiveCommandSegment(rawSeg: string): boolean {
   return Boolean(seg && !NON_TEST_TRIVIAL_CMD_RE.test(seg) && !EXPLORATORY_INSPECT_CMD_RE.test(seg));
 }
 
-function splitShellStatements(rawCommand: string): Array<{ prevOp: string | null; stmt: string; nextOp: string | null }> {
-  const tokens = rawCommand.split(/(\&\&|\|\||;|\n)/), out: Array<{ prevOp: string | null; stmt: string; nextOp: string | null }> = [];
-  for (let i = 0; i < tokens.length; i += 2) {
-    const stmt = (tokens[i] ?? "").trim();
-    if (stmt) out.push({ prevOp: i > 0 ? (tokens[i - 1] ?? null) : null, stmt, nextOp: tokens[i + 1] ?? null });
+function stripQuotedShellLiterals(raw: string): string {
+  let out = "", quote: "'" | '"' | null = null, esc = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (esc) { esc = false; out += " "; continue; }
+    if (ch === "\\" && quote !== "'") { esc = true; out += " "; continue; }
+    if (quote) {
+      if (ch === quote) quote = null;
+      out += " ";
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; out += " "; continue; }
+    out += ch;
   }
   return out;
 }
 
+function splitShellStatements(rawCommand: string): Array<{ prevOp: string | null; stmt: string; nextOp: string | null }> {
+  const out: Array<{ prevOp: string | null; stmt: string; nextOp: string | null }> = [];
+  let quote: "'" | '"' | null = null, esc = false, start = 0, prevOp: string | null = null;
+  const pushStmt = (end: number, nextOp: string | null) => {
+    const stmt = rawCommand.slice(start, end).trim();
+    if (stmt) out.push({ prevOp, stmt, nextOp });
+    prevOp = nextOp;
+  };
+  for (let i = 0; i < rawCommand.length; i++) {
+    const ch = rawCommand[i]!;
+    if (esc) { esc = false; continue; }
+    if (ch === "\\" && quote !== "'") { esc = true; continue; }
+    if (quote) { if (ch === quote) quote = null; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    const two = rawCommand.slice(i, i + 2);
+    if (two === "&&" || two === "||") {
+      pushStmt(i, two);
+      i += 1;
+      start = i + 1;
+    } else if (ch === ";" || ch === "\n") {
+      pushStmt(i, ch);
+      start = i + 1;
+    }
+  }
+  pushStmt(rawCommand.length, null);
+  return out;
+}
+
+function splitShellPipeStages(stmt: string): string[] {
+  const stages: string[] = [];
+  let quote: "'" | '"' | null = null, esc = false, start = 0;
+  for (let i = 0; i < stmt.length; i++) {
+    const ch = stmt[i]!;
+    if (esc) { esc = false; continue; }
+    if (ch === "\\" && quote !== "'") { esc = true; continue; }
+    if (quote) { if (ch === quote) quote = null; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "|" && stmt[i + 1] !== "|" && stmt[i - 1] !== "|") {
+      stages.push(stmt.slice(start, i));
+      start = i + 1;
+    }
+  }
+  stages.push(stmt.slice(start));
+  return stages;
+}
+
 function isVerifiableShellStage(rawCommand: string, matchStage: (stage: string) => boolean): boolean {
   const trimmed = rawCommand.trim();
-  if (!trimmed || SHELL_CONDITIONAL_RE.test(trimmed) || SHELL_BG_OP_RE.test(trimmed)) return false;
+  const unquoted = stripQuotedShellLiterals(trimmed);
+  if (!trimmed || SHELL_CONDITIONAL_RE.test(unquoted) || SHELL_BG_OP_RE.test(unquoted)) return false;
   const statements = splitShellStatements(trimmed);
   let hasPipefail = false, hasErrexit = false;
   for (let i = 0; i < statements.length; i++) {
     const { prevOp, stmt, nextOp } = statements[i]!;
-    if (SHELL_PIPEFAIL_RE.test(stmt)) hasPipefail = true;
-    if (SHELL_ERREXIT_RE.test(stmt)) hasErrexit = true;
-    const pipeStages = stmt.split("|"), hitIdx = pipeStages.findIndex(matchStage);
+    if (SHELL_PIPEFAIL_ON_RE.test(stmt)) hasPipefail = true;
+    else if (SHELL_PIPEFAIL_OFF_RE.test(stmt)) hasPipefail = false;
+    if (SHELL_ERREXIT_ON_RE.test(stmt)) hasErrexit = true;
+    else if (SHELL_ERREXIT_OFF_RE.test(stmt)) hasErrexit = false;
+    const pipeStages = splitShellPipeStages(stmt), hitIdx = pipeStages.findIndex(matchStage);
     if (hitIdx < 0 || (hitIdx < pipeStages.length - 1 && !hasPipefail) || prevOp === "||" || nextOp === "||") continue;
     let maskedLater = false;
     for (let j = i; j < statements.length; j++) {
@@ -192,7 +254,14 @@ function verifyShellExecutionGate(
   const reqEntries = (requiredChecks ?? []).map((raw) => raw.trim()).filter(Boolean).map((raw) => ({ raw, key: extractUnderlyingTestCmd(raw) }));
   const requiredCheckKeys = new Set(reqEntries.map((r) => r.key));
   let sawPreMutationTest = false, sawStaleTest = false, sawUnverifiableTest = false, passedOnCurrentTree = 0;
-  const latestByCmd = new Map<string, { status: "passed" | "failed" | "unverifiable"; command: string; canonicalKey: string; exitCode: number; outputShowedFailure?: boolean }>();
+  const latestByCmd = new Map<string, {
+    status: "passed" | "failed" | "unverifiable";
+    command: string;
+    canonicalKey: string;
+    exitCode: number;
+    outputShowedFailure?: boolean;
+    beforeMutation?: boolean;
+  }>();
   const evidenceRecords: VerificationEvidenceRecord[] = [];
   const toRecord = (c: ObservedToolCall, command: string, exitCode: number): VerificationEvidenceRecord => ({
     ...(c.metrics ? { metrics: c.metrics } : {}),
@@ -217,7 +286,7 @@ function verifyShellExecutionGate(
     if (cls.kind === "failed") {
       if (sameStage) {
         evidenceRecords.push(toRecord(c, cmd, cls.exitCode ?? 1));
-        for (const key of keys) latestByCmd.set(key, { status: "failed", command: cmd, canonicalKey: key, exitCode: cls.exitCode ?? 1 });
+        for (const key of keys) latestByCmd.set(key, { status: "failed", command: cmd, canonicalKey: key, exitCode: cls.exitCode ?? 1, beforeMutation: i <= lastMutationIdx });
       }
       return;
     }
@@ -230,7 +299,10 @@ function verifyShellExecutionGate(
 
   const label = anyCommand ? "verification command" : "test";
   const passedCmds = [...latestByCmd.values()].filter((v) => v.status === "passed").map((v) => v.canonicalKey);
-  const stillBlocking = [...latestByCmd.values()].filter((v) => v.status !== "passed");
+  const coveredByBroaderPass = (f: { status: string; canonicalKey: string; beforeMutation?: boolean }): boolean =>
+    f.status === "failed" && f.beforeMutation === true && !requiredCheckKeys.has(f.canonicalKey)
+    && passedCmds.some((p) => f.canonicalKey.startsWith(`${p} `));
+  const stillBlocking = [...latestByCmd.values()].filter((v) => v.status !== "passed" && !coveredByBroaderPass(v));
   if (stillBlocking.length > 0) {
     const details = stillBlocking.map((f) => f.status === "unverifiable"
       ? `"${f.command}" (${f.outputShowedFailure ? "masked failure / unverifiable pipe" : "masked or unverifiable exit status"}; re-run cleanly without pipe/masking as: "${f.canonicalKey}")`

@@ -3,7 +3,9 @@ import path from "node:path";
 import { matchesGlobList, normalizeRelPath, type SnapshotEntry } from "../core/fs.ts";
 
 const MIN_ALGO_REPORT_NON_WS_CHARS = 40;
-const METRICS_NON_METRIC_NUM_KEYS = new Set(["version", "schemaVersion", "schema_version"]);
+const METRICS_NON_METRIC_NUM_KEYS = new Set([
+  "version", "schemaVersion", "schema_version", "seed", "epoch", "epochs", "step", "steps", "timestamp", "pid", "id",
+]);
 
 function firstNonEmptyStr(obj: Record<string, unknown>, keys: readonly string[]): string | undefined {
   for (const k of keys) {
@@ -20,16 +22,12 @@ function hasNonEmptyValue(v: unknown): boolean {
   return Boolean(v && typeof v === "object" && Object.keys(v as object).length > 0);
 }
 
-function hasFiniteMetric(obj: Record<string, unknown>): boolean {
+function hasFiniteMetric(obj: Record<string, unknown>, depth = 0): boolean {
+  if (depth > 4) return false;
   for (const [k, v] of Object.entries(obj)) {
     if (METRICS_NON_METRIC_NUM_KEYS.has(k)) continue;
     if (typeof v === "number" && Number.isFinite(v)) return true;
-  }
-  const nested = obj.metrics;
-  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
-    for (const v of Object.values(nested as Record<string, unknown>)) {
-      if (typeof v === "number" && Number.isFinite(v)) return true;
-    }
+    if (v && typeof v === "object" && !Array.isArray(v) && hasFiniteMetric(v as Record<string, unknown>, depth + 1)) return true;
   }
   return false;
 }

@@ -14,13 +14,14 @@ import {
 import { isRoleReadOnly } from "../core/policy.ts";
 import { resolveEffectiveWritableScope } from "../core/scope.ts";
 import type { EnhanceStore } from "../core/store.ts";
-import type { HandoffEnvelope, Mandate, RoleSpec, VerificationCheckItem, VerificationEvidenceRecord } from "../core/types.ts";
+import type { ArtifactRecord, HandoffEnvelope, Mandate, RoleSpec, VerificationCheckItem, VerificationEvidenceRecord } from "../core/types.ts";
 import { evaluateCheckAssertions } from "./check-assertions.ts";
 import { appendDecisionTrailRow } from "./decision-trail.ts";
 import { bindMergeResolver, computeAncestorMap, computeDescendantMap, resolverRoleIssue, validateGraphPatch } from "./graph.ts";
 import { isFlowTerminal, transitionFlow } from "./machine.ts";
 import { cloneState } from "./machine-helpers.ts";
 export { applyNodeTemporaryGrants } from "./auth-pause.ts";
+export { collectPriorCheckoutCarryover, resolveInheritedCheckoutCwd } from "./delivery-invalidation.ts";
 export {
   applyLatePendingInputHold,
   classifyBudgetPauseReply,
@@ -34,14 +35,14 @@ export {
 type CandidateInput = { worktreePath: string; flowId: string; nodeId: string; summary: string; baseRef?: string };
 type MergeInput = { retainConflict?: boolean; cwd: string; flowId: string; nodeId: string; sourceRefs: Record<string, string>; baseCommitSha?: string };
 export type PreparedMerge =
-  | { ok: true; baseRef: string; candidateCommitSha: string; commitRef: string; summary: string }
+  | { ok: true; baseRef: string; candidateCommitSha: string; commitRef: string; summary: string; mergedArtifacts?: ArtifactRecord[]; mergedDeletedFiles?: string[] }
   | { ok: false; checkout?: MergeConflict; conflicts?: string[]; summary: string };
 
 export interface WorktreeManagerLike {
   isGitRepo(cwd: string): boolean;
   hasGitHead?(cwd: string): boolean;
   prepareFlowSandbox?(input: { cwd: string; flowId: string }): Promise<{ sandboxCwd: string; baseRef: string }>;
-  listSandboxChanges?(input: { cwd: string; sandboxCwd: string; baseRef: string }): string[];
+  listSandboxChanges?(input: { cwd: string; sandboxCwd: string; baseRef?: string; flowId?: string }): string[];
   missingRecoveryInputs?(state: FlowMachineState, workspace?: RecoveryWorkspace): string[];
   stageResolution?(conflict: MergeConflict, handoff: HandoffEnvelope, reviewedTree?: string): string;
   publishResolution?(flowId: string, nodeId: string, conflict: MergeConflict, receipt: ResolutionPublication): { candidateCommitSha: string; commitRef: string };

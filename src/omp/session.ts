@@ -191,7 +191,7 @@ export function createOmpRoleSessionRunner(
             const questionsForUser = Array.isArray(params.questionsForUser)
               ? params.questionsForUser.filter((q: unknown): q is string => typeof q === "string" && q.trim().length > 0) : undefined;
             const hasVisionConsultant = Boolean(roles?.has("vision") && cur.stepCtx.role.id !== "vision" && canRoleDelegateTo(cur.stepCtx.role, roles.get("vision")).allowed);
-            enforceStageFastVerify({ cur, verdict: params.verdict, isConsultation: Boolean(consultRole), isProjectTrusted, observedCalls: collectObservedCalls() });
+            await enforceStageFastVerify({ cur, verdict: params.verdict, isConsultation: Boolean(consultRole), isProjectTrusted, observedCalls: collectObservedCalls() });
             const envelope = createAndVerifyHandoff({
               store: cur.stepCtx.store, role: cur.stepCtx.role, cwd: cur.stepCtx.cwd, mandate: cur.stepCtx.mandate,
               flowId: cur.stepCtx.flowId, stageId: cur.stageId, parentHandoffId: cur.stepCtx.upstreamHandoff?.id ?? null,
@@ -212,6 +212,8 @@ export function createOmpRoleSessionRunner(
               visionCapable: cur.visionCapable, hasVisionConsultant, consultations: cur.consultations,
               nodeId: cur.stepCtx.nodeId, nodeAcceptance: cur.stepCtx.nodeAcceptance,
               isFinalContractStage: cur.stepCtx.isFinalContractStage, concurrentPeerWritableGlobs: cur.stepCtx.concurrentPeerWritableGlobs,
+              ...(cur.stepCtx.priorTurnChangedPaths?.length ? { priorTurnChangedPaths: cur.stepCtx.priorTurnChangedPaths } : {}),
+              ...(cur.stepCtx.priorTurnDeletedPaths?.length ? { priorTurnDeletedPaths: cur.stepCtx.priorTurnDeletedPaths } : {}),
             });
             if (consultRole) {
               if (params.delegationMode === "work_package") {
@@ -297,11 +299,17 @@ export function createOmpRoleSessionRunner(
           cur.consecutivePolicyDenials = 0;
           return undefined;
         });
-        childPi.on("tool_result", (ev: any) => handleStageToolResult(turnRef.current, ev, (reason) => {
+        childPi.on("tool_result", (ev: any) => handleStageToolResult(turnRef.current, ev, (reason, hardStop) => {
           const cur = turnRef.current;
           void maybeEscalateSessionToBrain({
             cur, childSession, settings, pi, hostCtx, currentModelLabel: cur.modelLabel ?? modelLabel, activeHandle, forceReason: reason,
-          }).then((esc) => { if (esc.escalated) modelLabel = esc.modelLabel; });
+          }).then((esc) => {
+            if (esc.escalated) { modelLabel = esc.modelLabel; return; }
+            if (hardStop && !cur.policyBlocked && !cur.submittedEnvelope) {
+              cur.policyBlocked = { category: "capability", toolName: String(ev?.toolName ?? "loop_guard"), reason: `Loop guard stopped persistent thrashing: ${reason}`, denials: 3 };
+              void cur.triggerAbort?.(true);
+            }
+          });
         }));
         for (const type of toolExecutionEvents) {
           childPi.on(type, (ev: unknown) => { trackStageToolEvent(turnRef.current, type, ev); });
@@ -449,7 +457,10 @@ export function createOmpRoleSessionRunner(
           const fatalViolation = Boolean(cur.fatalViolationAbort);
           const authorizationRequest = !cur.submittedEnvelope && !cancelled && !preempted && !fatalViolation ? (cur.authorizationRequest ?? null) : null;
           const policyBlocked = !cur.submittedEnvelope && !cancelled && !preempted && !fatalViolation && !authorizationRequest ? (cur.policyBlocked ?? null) : null;
-          const hostError = !cur.submittedEnvelope && !cancelled && !preempted && !abortedBySupervisor && !stalled && !fatalViolation && !authorizationRequest && !policyBlocked ? (thrownHostError ?? extractSessionHostError(childSession)) : null;
+          const hostError = !cur.submittedEnvelope && !cancelled && !preempted && !abortedBySupervisor
+            && !stalled && !fatalViolation && !authorizationRequest && !policyBlocked
+            ? (thrownHostError ?? extractSessionHostError(childSession, cur.turnStartMessageIndex))
+            : null;
           shouldKeepWarm = Boolean(stepCtx.keepSessionWarm && pool && activeHandle && !cancelled && !preempted && !abortedBySupervisor && !fatalViolation && !policyBlocked && (cur.submittedEnvelope?.verdict === "ready" || cur.submittedEnvelope?.verdict === "needs_input" || Boolean(authorizationRequest) || Boolean(stalled) || isRetryableHostError(hostError)));
           const effectiveModelLabel = cur.modelLabel ?? modelLabel;
           const turnMessages: unknown[] = (Array.isArray(childSession?.messages) ? childSession.messages : []).slice(cur.turnStartMessageIndex);
@@ -501,7 +512,7 @@ export function createOmpRoleSessionRunner(
             if (isCancelledNow() || stalledInfo || watchdog.wasStalled() || control.aborted) return;
             const warmDelta = warmHandle ? syncWarmConditioningDelta(warmHandle, stepCtx) : null;
             const promptText = warmHandle
-              ? [`StageTempDir: ${stageTempDir}`, warmDelta ?? "", stepCtx.replyText ? `User reply: ${stepCtx.replyText}` : "", stepCtx.repairFeedback ? `Repair / continuation feedback: ${stepCtx.repairFeedback}` : "", stepCtx.taskPrompt].filter(Boolean).join("\n\n")
+              ? [`StageTempDir: ${stageTempDir}`, warmDelta ?? "", stepCtx.taskPrompt].filter(Boolean).join("\n\n")
               : stepCtx.taskPrompt;
             await childSession.prompt(promptText);
             if (!turnRef.current.submittedEnvelope) {

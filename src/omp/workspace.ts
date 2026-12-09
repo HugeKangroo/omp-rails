@@ -13,7 +13,7 @@ import { PENDING_INPUT_HOLD_PREFIX } from "../flow/board.ts";
 import { executeFlowGraph, type LivePatchHandler, type LivePatchResult } from "../flow/executor.ts";
 import { compileLinearChain, validateFlowGraph } from "../flow/graph.ts";
 import { createInitialFlowState } from "../flow/machine.ts";
-import { backupProtectedMediaBaselines } from "../flow/media-check.ts";
+import { runDomainStagePrepare } from "../flow/domain-verifiers.ts";
 import type { RoleSessionRunner, RoleSupervisorConfig } from "../flow/orchestrator.ts";
 import { type ConfirmedResume, FlowRoomManager, isCheckpointResumable, snapshotFromCheckpoint } from "../flow/state.ts";
 import { SessionTrackerRegistry } from "../flow/tracker.ts";
@@ -113,109 +113,8 @@ function sameModel(a: unknown, b: unknown): boolean {
 const bindCtxToCwd = (ctx: any, cwd: string): any =>
   ctx && typeof ctx === "object" && ctx.cwd !== cwd ? Object.create(ctx, { cwd: { value: cwd, enumerable: true } }) : (ctx ?? { cwd });
 
-export class SessionBaselineManager {
-  private baseModel: unknown = undefined; private baseThinking: string | undefined = undefined; private baseActiveTools: string[] | undefined = undefined;
-  private modelOverridden = false; private overriddenModel: unknown = undefined;
-  private thinkingOverridden = false; private overriddenThinking: string | undefined = undefined;
-  private toolsOverridden = false;
-  private appliedTools: string[] = [];
-  private manuallyDisabled = new Set<string>();
-
-  reconcileManualChanges(pi: any, ctx: any): void {
-    this.reconcileTools(pi);
-    const curModel = ctx?.model;
-    if (curModel !== undefined) {
-      if (!this.modelOverridden || !sameModel(curModel, this.overriddenModel)) {
-        this.baseModel = curModel; this.modelOverridden = false; this.overriddenModel = undefined;
-      }
-    }
-    const curThinking = pi?.getThinkingLevel?.();
-    if (typeof curThinking === "string") {
-      if (!this.thinkingOverridden || curThinking !== this.overriddenThinking) {
-        this.baseThinking = curThinking; this.thinkingOverridden = false; this.overriddenThinking = undefined;
-      }
-    }
-  }
-
-  private reconcileTools(pi: any): void {
-    if (!this.toolsOverridden) return;
-    const live = this.getLiveActiveToolsIfReliable(pi);
-    if (!live) return;
-    const removed = this.appliedTools.filter(t => !live.includes(t));
-    const added = live.filter(t => !this.appliedTools.includes(t));
-    for (const t of removed) this.manuallyDisabled.add(t);
-    for (const t of added) this.manuallyDisabled.delete(t);
-    if (this.baseActiveTools) {
-      this.baseActiveTools = [...new Set([...this.baseActiveTools, ...added])]
-        .filter(t => !isCompanionTool(t) && !removed.includes(t));
-    }
-    this.appliedTools = live;
-  }
-
-  async applyToolOverrides(role: RoleSpec | null, pi: any): Promise<void> {
-    if (typeof pi?.setActiveTools !== "function") return;
-    this.reconcileTools(pi);
-    const current = this.getLiveActiveToolsIfReliable(pi);
-    if (!role) {
-      if (this.toolsOverridden && this.baseActiveTools) await pi.setActiveTools([...this.baseActiveTools]);
-      else if (current?.some(isCompanionTool)) await pi.setActiveTools(current.filter(n => !isCompanionTool(n)));
-      this.toolsOverridden = false;
-      this.appliedTools = [];
-      this.manuallyDisabled.clear();
-      return;
-    }
-    const allTools = pi.getAllTools?.() ?? current;
-    if (!allTools) return;
-    const base = current ?? allTools.map((t: { name: string }) => t.name);
-    const desired = resolveRoleActiveTools(role, allTools, "foreground").filter(t => !this.manuallyDisabled.has(t));
-    await pi.setActiveTools(desired);
-    if (!this.toolsOverridden) this.baseActiveTools = base.filter((n: string) => !isCompanionTool(n));
-    this.toolsOverridden = true;
-    this.appliedTools = this.getLiveActiveToolsIfReliable(pi) ?? desired;
-  }
-
-  getLiveActiveToolsIfReliable(pi: any): string[] | null {
-    // A strict subset (even []) is authoritative when the user disables tools.
-    const live = pi?.getActiveTools?.();
-    return Array.isArray(live) ? live.filter((t: unknown): t is string => typeof t === "string") : null;
-  }
-
-  async applyRoleOverrides(_sessionId: string, role: RoleSpec | null, pi: any, ctx: any, settings?: EnhanceSettings): Promise<void> {
-    this.reconcileManualChanges(pi, ctx);
-    const reader = modelSettingsReader(pi, ctx);
-    const effModelSpec = role ? resolveEffectiveRoleModelSpec(role, settings) : undefined;
-    let resolvedModel: unknown = undefined;
-    if (effModelSpec && effModelSpec !== "inherit") {
-      if (!this.modelOverridden) this.baseModel = ctx?.model ?? this.baseModel;
-      resolvedModel = resolveModelSpec(effModelSpec, ctx, reader);
-      if (resolvedModel && typeof pi?.setModel === "function") {
-        await pi.setModel(resolvedModel); this.modelOverridden = true; this.overriddenModel = resolvedModel;
-      }
-    } else if (this.modelOverridden) {
-      if (this.baseModel !== undefined && typeof pi?.setModel === "function") await pi.setModel(this.baseModel);
-      this.modelOverridden = false; this.overriddenModel = undefined;
-    }
-    const effectiveThinking = role?.thinking && role.thinking !== "inherit"
-      ? role.thinking
-      : (effModelSpec && effModelSpec !== "inherit" ? extractModelSpecThinking(effModelSpec, reader, ctx, resolvedModel) : undefined);
-    if (effectiveThinking) {
-      if (!this.thinkingOverridden) this.baseThinking = pi?.getThinkingLevel?.() ?? this.baseThinking;
-      if (typeof pi?.setThinkingLevel === "function") {
-        pi.setThinkingLevel(effectiveThinking); this.thinkingOverridden = true; this.overriddenThinking = effectiveThinking;
-      }
-    } else if (this.thinkingOverridden) {
-      if (this.baseThinking !== undefined && typeof pi?.setThinkingLevel === "function") pi.setThinkingLevel(this.baseThinking);
-      this.thinkingOverridden = false; this.overriddenThinking = undefined;
-    }
-  }
-
-  clear(): void {
-    this.baseModel = undefined; this.baseThinking = undefined; this.baseActiveTools = undefined;
-    this.modelOverridden = false; this.overriddenModel = undefined;
-    this.thinkingOverridden = false; this.overriddenThinking = undefined; this.toolsOverridden = false;
-    this.appliedTools = []; this.manuallyDisabled.clear();
-  }
-}
+import { SessionBaselineManager } from "./session-baseline.ts";
+export { SessionBaselineManager };
 
 export { emitWorkspaceMessage as emitMessage };
 
@@ -446,7 +345,13 @@ export function createManagedWorkspace(
         const curM = !store.isClosed() ? store.getActiveMandate({ sessionId: sid }) : null;
         if (curM) {
           ws.trackers.get(sid).recordObservedMandateRev(curM.id, curM.rev);
-          backupProtectedMediaBaselines(ws.cwd, [curM.goal, ...curM.constraints, ...curM.acceptance].join("\n"), ws.trackers.get(sid).getBaselineSnapshot(ws.cwd));
+          if (role && !canRoleDispatch(role)) {
+            runDomainStagePrepare({
+              cwd: ws.cwd,
+              scopeText: [curM.goal, ...curM.constraints, ...curM.acceptance].join("\n"),
+              baselineSnapshot: ws.trackers.get(sid).getBaselineSnapshot(ws.cwd),
+            });
+          }
         }
         try { pi.appendEntry?.("omp-enhance-role", { roleId: effectiveId }); } catch {}
       }
@@ -549,7 +454,7 @@ export function createManagedWorkspace(
       const confirmed = missing.length && proposed ? { expectedVersion: proposed.expectedVersion } : proposed;
       const plan = room.resumeFlow(c, targetFlowId, confirmed);
       ws.replayProxyNotices(c);
-      if (opts?.waitingConsumedTurnKey && !store.isClosed()) { try { store.commitWaitingResumeReply(plan.flowId, { consumedTurnKey: opts.waitingConsumedTurnKey }); } catch {} }
+      if (opts?.waitingConsumedTurnKey && !missing.length && !store.isClosed()) { try { store.commitWaitingResumeReply(plan.flowId, { consumedTurnKey: opts.waitingConsumedTurnKey }); } catch {} }
       let mandate: Mandate, initialHandoff: HandoffEnvelope | null;
       try {
         mandate = store.getMandate(plan.mandateId) ?? store.upsertMandate({ goal: room.getSnapshot().goal || "Resumed Flow", flowId: plan.flowId });

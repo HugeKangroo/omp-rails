@@ -17,7 +17,28 @@ export function turnFailedOrAborted(event: any): boolean {
 const englishIntent = /^(?:i|we)(?:['’]ll| will|['’]m going to| am going to| are going to)\s+(?:(?:now|first|immediately|then|go ahead and|start by)\s+)*/i;
 const englishAction = /^(?:run|start|launch|dispatch|delegate|use|call|invoke|check|inspect|read|write|edit|update|fix|implement|test|verify|cancel|stop|pause|resume|apply|commit|send|execute|do)\b/i;
 const chineseIntent = /^(?:我(?:们)?|接下来|马上|现在|这就|立即)(?:(?:我|会|将|要|打算|现在|马上|立刻|立即|这就|接下来|先|再|就|直接|去|来|为你|帮你)\s*)*/;
-const chineseAction = /^(?:调用|使用|执行|运行|启动|派发|派单|派出|调度|安排|开始|继续|处理|落实|检查|查看|看看|读取|查|核实|核对|搜索|修复|修改|更新|写入|提交|实现|验证|测试|跑|重试|暂停|停止|中止|恢复|取消|把|用|打开|创建|做)/;
+const chineseAction = new RegExp(
+  "^(?:调用|使用|执行|运行|启动|派发|派单|派出|调度|安排|开始|继续|处理|落实|检查|查看|看看|读取|查|核实|核对|搜索|" +
+  "修复|修改|更新|写入|提交|实现|验证|测试|跑|重试|暂停|停止|中止|恢复|取消|打开|创建|做|" +
+  "把(?![^，,。！？!?]{0,12}(?:说明|解释|介绍|总结|汇总|列出|汇报|整理成说明)))",
+);
+const CLARIFICATION_PROMPT_RE = new RegExp(
+  [
+    "[?？]\\s*$",
+    "请问|请确认|请选择|请告诉我|你希望|您希望|你想|您想",
+    "还是.{1,16}[?？]?$",
+    "选项\\s*[12A]",
+    "which\\s+(?:one|option)|please\\s+(?:clarify|confirm|choose|specify)",
+  ].join("|"),
+  "i",
+);
+
+function asksClarificationQuestion(text: string): boolean {
+  const clean = text.replace(/```[\s\S]*?```/g, "").trim();
+  if (!clean) return false;
+  const tail = clean.split(/\n+/).map((l) => l.trim()).filter(Boolean).slice(-4).join("\n");
+  return CLARIFICATION_PROMPT_RE.test(tail);
+}
 
 function promisesAction(text: string): boolean {
   const prose = text.replace(/```[\s\S]*?```/g, "");
@@ -41,6 +62,7 @@ export interface ForegroundTurnInspection {
   hasVisibleText: boolean;
   hasFlowMutation: boolean;
   stoppedWithoutTools: boolean;
+  asksClarification: boolean;
   unfulfilledAction: boolean;
   notice?: string;
 }
@@ -49,7 +71,8 @@ export function inspectForegroundTurnEnd(event: any): ForegroundTurnInspection {
   const turnMsgs = sliceMessagesAfterLastUser(event?.messages ?? []);
   const failedOrAborted = turnFailedOrAborted({ ...event, messages: turnMsgs });
   const lastEntryMsg = turnMsgs.at(-1);
-  const mutatesFlow = (name: unknown) => name === "enhance_flow_control" || name === "enhance_flow_steer";
+  const mutatesFlow = (name: unknown) =>
+    name === "enhance_flow_control" || name === "enhance_flow_steer" || name === "enhance_flow_start" || name === "enhance_mandate";
   let hasFlowMutation = false, sawTool = false;
   const hostAutoContinuing = lastEntryMsg?.role === "developer" || event?.willContinue === true;
 
@@ -75,13 +98,16 @@ export function inspectForegroundTurnEnd(event: any): ForegroundTurnInspection {
   const stopReason = String(lastAsst?.stopReason ?? event?.stopReason ?? "");
   const sawUnrecoveredSyntheticCut = lastSyntheticCutIdx >= 0 && lastSyntheticCutIdx > lastRealToolExecIdx;
   const truncatedLength = !hostAutoContinuing && (stopReason === "length" || event?.stopReason === "length" || sawUnrecoveredSyntheticCut);
-  const hasVisibleText = Boolean(visibleText(lastAsst));
+  const lastText = visibleText(lastAsst);
+  const hasVisibleText = Boolean(lastText);
   const hasToolCall = Array.isArray(lastAsst?.content) && lastAsst.content.some(isToolBlock);
   const emptyThinkingOnly = Boolean(!failedOrAborted && !truncatedLength && !hostAutoContinuing && lastAsst
     && stopReason === "stop" && !hasVisibleText && !hasToolCall);
   const stoppedWithoutTools = !failedOrAborted && !truncatedLength && !hostAutoContinuing
     && stopReason === "stop" && !sawTool && lastRealToolExecIdx < 0;
-  const unfulfilledAction = stoppedWithoutTools && promisesAction(visibleText(lastAsst));
+  const asksClarification = !failedOrAborted && !truncatedLength && !hostAutoContinuing
+    && !hasFlowMutation && hasVisibleText && asksClarificationQuestion(lastText);
+  const unfulfilledAction = stoppedWithoutTools && !asksClarification && promisesAction(lastText);
   const notice = truncatedLength
     ? "本轮输出因长度上限被截断（未执行被截断的工具调用），任务尚未推进；请直接继续发消息要求续跑或重试。"
     : emptyThinkingOnly
@@ -89,5 +115,8 @@ export function inspectForegroundTurnEnd(event: any): ForegroundTurnInspection {
       : unfulfilledAction
         ? "本轮未执行工具调用。回复提到了后续操作，但没有执行记录。请发消息继续或查看 /flow。"
         : undefined;
-  return { failedOrAborted, emptyThinkingOnly, truncatedLength, hasVisibleText, hasFlowMutation, stoppedWithoutTools, unfulfilledAction, ...(notice ? { notice } : {}) };
+  return {
+    failedOrAborted, emptyThinkingOnly, truncatedLength, hasVisibleText, hasFlowMutation,
+    stoppedWithoutTools, asksClarification, unfulfilledAction, ...(notice ? { notice } : {}),
+  };
 }

@@ -48,7 +48,7 @@ export function startBackgroundJob(input: StartBackgroundJobInput): BackgroundJo
   const jobsDir = path.join(input.cwd, ".omp-enhance", "jobs"), jobId = randomUUID();
   const logPath = path.join(jobsDir, `${jobId}.log`), exitFilePath = path.join(jobsDir, `${jobId}.exit`);
   const startedAt = new Date().toISOString(), ownerStartToken = captureProcessStartToken(process.pid);
-  const inputDigest = computeJobInputDigest(input.command, input.cwd, input.inputPaths);
+  const inputDigest = idempotencyKey ? computeJobInputDigest(input.command, input.cwd, input.inputPaths) : null;
 
   const mandateRev = mandateId && !input.store.isClosed() ? input.store.getMandate(mandateId)?.rev : undefined;
   const initialJob: BackgroundJob = {

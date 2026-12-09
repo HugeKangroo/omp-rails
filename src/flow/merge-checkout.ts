@@ -41,11 +41,22 @@ function checkBlob(root: string, file: string, row: string, conflict: MergeConfl
   if (/[\0\ufffd]/.test(bytes)) throw new Error("Cannot verify binary or undecodable resolution. Resolve manually: " + file);
   // Git's diff driver can hide the entire blob (-diff). Attributes can
   // change after checkout too. Check both widths and the standard width.
+  // Reject real conflict markers (<<<, >>>, |||), and reject === fences only when
+  // accompanied by an opening/closing conflict marker (avoiding Markdown/RST === underlines).
   const widths = new Set([7, markerWidth(root, file), conflict.markerWidths?.[file]]);
+  let sawEqFence = false, sawBoundaryMarker = false;
   for (const line of bytes.split("\n")) {
-    const fence = /^(<+|>+|=+|\|+)(?:\s|$)/.exec(line)?.[1];
-    if (fence && widths.has(fence.length)) throw new Error("Unresolved merge marker in staged blob: " + file);
+    const cleanLine = line.endsWith("\r") ? line.slice(0, -1) : line;
+    const fence = /^(<+|>+|=+|\|+)(?:\s|$)/.exec(cleanLine)?.[1];
+    if (!fence || !widths.has(fence.length)) continue;
+    const ch = fence[0]!;
+    if (ch === "<" || ch === ">" || ch === "|") {
+      sawBoundaryMarker = true;
+      throw new Error("Unresolved merge marker in staged blob: " + file);
+    }
+    if (ch === "=" && cleanLine.trim() === fence) sawEqFence = true;
   }
+  if (sawEqFence && sawBoundaryMarker) throw new Error("Unresolved merge marker in staged blob: " + file);
 }
 
 export function verifyResolution(conflict: MergeConflict, handoff: HandoffEnvelope) {
@@ -64,8 +75,6 @@ export function verifyResolution(conflict: MergeConflict, handoff: HandoffEnvelo
       || untouchedIndex([...entries.values()], new Set(files)) !== conflict.indexDigest) {
     throw new Error("Merge parents or non-conflicting paths changed during resolution.");
   }
-  const checked = runGit(root, ["--literal-pathspecs", "diff", "--check", conflict.head, tree, "--", ...files]);
-  if (!checked.ok) throw new Error("Unresolved merge or invalid patch: " + (checked.stdout || checked.stderr));
   for (const rel of conflict.conflicts) {
     const file = path.join(relSubdir, rel), row = entries.get(file);
     const artifact = handoff.artifacts.find(a => a.path === rel);

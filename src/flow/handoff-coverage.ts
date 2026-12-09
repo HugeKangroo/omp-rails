@@ -153,11 +153,33 @@ function tryExtractJsonObjects(raw: string): unknown[] {
 }
 
 const ACCEPTANCE_FILE_TOKEN_RE = /(?:^|[\s`"'(\[（【：:,，])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z][A-Za-z0-9]{0,7})(?=$|[\s`"'.,;:!?)\]）】。，；！？])/g;
-const NON_FILE_EXTS = new Set(["com", "org", "net", "io", "dev", "ai", "edu", "gov", "eg", "ie", "vs", "etc"]);
+const NON_FILE_EXTS = new Set([
+  "com", "org", "net", "io", "dev", "ai", "edu", "gov", "eg", "ie", "vs", "etc",
+  "cn", "uk", "jp", "de", "fr", "co", "me", "app", "xyz", "gg", "tv", "site", "online", "cloud", "info", "biz", "local", "internal", "lan",
+  "g", "e", "s", "join", "ok", "ui", "name", "length", "size", "keys", "values", "map", "filter",
+  "push", "pop", "slice", "trim", "split", "replace", "match", "test", "exec", "max", "min", "floor",
+  "ceil", "round", "now", "parse", "stringify", "resolve", "dirname", "basename", "extname",
+  "relative", "env", "argv", "cwd", "exit", "pid", "stdout", "stderr",
+]);
+const FRAMEWORK_OR_CODE_BARE_RE = new RegExp(
+  [
+    "^(?:node|next|vue|nuxt|react|express|three|d3|chart|alpine|htmx|solid)\\.js$",
+    "^(?:console\\.(?:log|error|warn|info|debug)|bun\\.sh|deno\\.land|asp\\.net|e\\.g|i\\.e|u\\.s|a\\.m|p\\.m)$",
+  ].join("|"),
+  "i",
+);
 const EXCLUDE_DELIVERY_CTX_RE = /(?:\b(?:no|not|without|drop|dropped|exclude|excluded|omit|omitted|obsolete|cancel|cancelled|avoid|never|forbid|forbidden|missing|non-deliverable|do\s+not\s+deliver)\b|不要|不得|不把|未把|不将|未将|不作|未作|不作为|非作为|不是交付|非交付|不用交|不算交付|不保留|不生成|不交付|不产|不再|去掉|取消|作废|排除|不应|未生成|未交付|未落盘|没有|不含|未含|禁止|无需)/i;
 const MUST_BE_ABSENT_CTX_RE = /(?:\b(?:remove|removed|delete|deleted|absent|must\s+not\s+exist|does\s+not\s+exist|no\s+longer\s+exists?)\b|删除|移除|清理|删掉|不存在|已删|已删除|清空)/i;
+const EDIT_INSIDE_FILE_PREFIX_RE = /\b(?:remove|removed|removing|delete|deleted|deleting|clean(?:ing)?\s+up|drop(?:ping)?)\b[^,;.\n]{1,36}\b(?:in|from|inside|within)\s+$/i;
+const EDIT_INSIDE_FILE_SUFFIX_RE = /^\s*(?:中|里|内)的?(?:旧|冗余|无用|废弃|代码|函数|方法|辅助|逻辑|导入)/;
 const COMMAND_RUNNER_PREFIX_RE = /\b(?:python3?|bun|node|bash|sh|zsh|pytest|vitest|npx|uv\s+run)\s+$/i;
-const ACCEPTANCE_CLAUSE_SPLIT_RE = /[;；。！？!?\n]+|(?:\s*[,，]\s*)(?=(?:do\s+not|don['’]?t|no\b|not\b|without\b|never\b|avoid\b|不要|不得|不再|不把|未把|不保留|不生成|不交付|无需|禁止|删除|移除))/i;
+const ACCEPTANCE_CLAUSE_SPLIT_RE = new RegExp(
+  "[;；。！？!?\\n]+"
+  + "|\\s*\\((?=(?:do\\s+not|don['’]?t|no\\b|not\\b|without\\b|never\\b|avoid\\b|不要|不得|别|不再|不改|不动))"
+  + "|(?:\\s*[,，]\\s*|\\s+and\\s+)(?=(?:do\\s+not|don['’]?t|no\\b|not\\b|without\\b|never\\b|avoid\\b|delete\\b|remove\\b"
+  + "|不要|不得|不再|不把|未把|不保留|不生成|不交付|无需|禁止|删除|移除))",
+  "i",
+);
 
 const USER_PROMPT_OUTPUT_CLAUSE_RE = /(?:生成|输出|写出|写入|整理到|另交|一并交|同时交|交付|导出|存为|放进|保存为|\b(?:write|output|produce|generate|deliver|export|save)\b)/i;
 
@@ -211,13 +233,15 @@ export function extractAcceptanceFileRefs(acceptance: readonly string[]): {
         const token = m[1]!.replace(/^\.\//, "");
         const idx = (m.index ?? 0) + m[0].indexOf(m[1]!);
         if ((idx >= 3 && clause.slice(idx - 3, idx) === "://") || (idx >= 1 && clause[idx - 1] === "@")) continue;
+        if (!token.includes("/") && FRAMEWORK_OR_CODE_BARE_RE.test(token)) continue;
         if (NON_FILE_EXTS.has(token.slice(token.lastIndexOf(".") + 1).toLowerCase())) continue;
         const prefix = clause.slice(Math.max(0, idx - 32), idx);
         const suffix = clause.slice(idx + m[1]!.length, idx + m[1]!.length + 48);
         if (COMMAND_RUNNER_PREFIX_RE.test(prefix)) continue;
         const key = token.toLowerCase();
         const isExcl = EXCLUDE_DELIVERY_CTX_RE.test(prefix) || EXCLUDE_DELIVERY_CTX_RE.test(suffix);
-        const isAbs = MUST_BE_ABSENT_CTX_RE.test(prefix) || MUST_BE_ABSENT_CTX_RE.test(suffix);
+        const editInsideFile = EDIT_INSIDE_FILE_PREFIX_RE.test(prefix) || EDIT_INSIDE_FILE_SUFFIX_RE.test(suffix);
+        const isAbs = !editInsideFile && (MUST_BE_ABSENT_CTX_RE.test(prefix) || MUST_BE_ABSENT_CTX_RE.test(suffix));
         if (isExcl || isAbs) {
           negSet.add(token);
           if (isAbs && !isExcl && !absSet.has(key)) { absSet.add(key); mustBeAbsent.push({ path: token, clause, criterion }); }

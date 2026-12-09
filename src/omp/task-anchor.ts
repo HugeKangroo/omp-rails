@@ -34,7 +34,7 @@ function orderedSteers(steers: readonly FlowUserSteer[]) {
 }
 
 interface AnchorFlow {
-  cwd: string; flowId: string; goal: string; mandateRev?: number; status: "waiting_input" | "running" | "pending_verification";
+  cwd: string; flowId: string; goal: string; mandateRev?: number; status: "waiting_input" | "running" | "interrupted" | "pending_verification";
   waitingNodes: ReturnType<typeof collectWaitingNodes>; pendingVerification: readonly string[]; userSteers: readonly FlowUserSteer[];
 }
 
@@ -52,6 +52,7 @@ export function buildForegroundTaskAnchor(mandate: Mandate | null, flows: readon
 }
 
 const EMBEDDED_CONDITIONING_RE = /\n*<omp-enhance-conditioning>\n[\s\S]*?\n<\/omp-enhance-conditioning>\n*/g;
+const EMBEDDED_ANCHOR_RE = /\n*<omp-enhance-task-anchor>\n[\s\S]*?\n<\/omp-enhance-task-anchor>\n*/g;
 
 // Some host adapters replay a previously projected system prompt. Replace only
 // our own complete blocks; another extension may have added blocks after them.
@@ -64,10 +65,13 @@ export function projectForegroundPrompt(existing: readonly unknown[], anchor: st
       if (conditioning && !hasConditioning) { result.push(conditioning); hasConditioning = true; }
       result.push(anchor);
       hasAnchor = true;
-    } else if (typeof block === "string" && block.startsWith("<omp-enhance-conditioning>\n") && block.includes("\n</omp-enhance-conditioning>")) {
+    } else if (typeof block === "string" && block.startsWith("<omp-enhance-conditioning>\n") && block.endsWith("\n</omp-enhance-conditioning>")) {
       if (conditioning && !hasConditioning) { result.push(conditioning); hasConditioning = true; }
-    } else if (typeof block === "string" && block.includes("<omp-enhance-conditioning>\n") && block.includes("\n</omp-enhance-conditioning>")) {
-      const cleaned = block.replace(EMBEDDED_CONDITIONING_RE, "\n\n").trim();
+    } else if (typeof block === "string" && (block.includes("<omp-enhance-conditioning>\n") || block.includes(`<${anchorType}>\n`))) {
+      const cleaned = block
+        .replace(EMBEDDED_CONDITIONING_RE, "\n\n")
+        .replace(EMBEDDED_ANCHOR_RE, "\n\n")
+        .trim();
       if (cleaned) result.push(cleaned);
     } else {
       result.push(block);
@@ -92,7 +96,7 @@ function readWorkspaceAnchorFlows(ws: ManagedWorkspace): AnchorFlow[] {
   for (const s of collectAllWorkspaceFlowSummaries([ws])) {
     if (!s.flowId) continue;
     const status = s.pendingFollowUp ? "pending_verification" : s.status;
-    if (status !== "running" && status !== "waiting_input" && status !== "pending_verification") continue;
+    if (status !== "running" && status !== "waiting_input" && status !== "interrupted" && status !== "pending_verification") continue;
     const cp = ws.store.getFlowCheckpoint(s.flowId);
     const snap = live?.flowId === s.flowId ? live : cp ? snapshotFromCheckpoint(cp, ws.cwd) : null;
     if (!snap) continue;
@@ -113,7 +117,16 @@ export function readForegroundTaskAnchor(
   const flows = open.flatMap(ws => tryTaskAnchorProjection(ws.cwd, () => readWorkspaceAnchorFlows(ws)) ?? []);
   if (!hasRole && !flows.some(f => f.status !== "pending_verification")
       && !open.some(ws => tryTaskAnchorProjection(ws.cwd, () => ws.store.listUndeliveredSettlements(sid).length))) return null;
-  const mandate = tryTaskAnchorProjection(origin.cwd, () => origin.store.getActiveMandate({ sessionId: sid }));
+  let mandate = tryTaskAnchorProjection(origin.cwd, () => origin.store.getActiveMandate({ sessionId: sid }));
+  if (!mandate) {
+    const primaryFlow = flows.find((f) => f.cwd === origin.cwd && f.status !== "pending_verification") ?? flows.find((f) => f.cwd === origin.cwd);
+    if (primaryFlow) {
+      mandate = tryTaskAnchorProjection(origin.cwd, () => {
+        const cp = origin.store.getFlowCheckpoint(primaryFlow.flowId);
+        return cp?.mandateId ? origin.store.getMandate(cp.mandateId) : null;
+      });
+    }
+  }
   return buildForegroundTaskAnchor(mandate ?? null, flows);
 }
 

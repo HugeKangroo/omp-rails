@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { lstatSync, statSync, type Stats } from "node:fs";
 import path from "node:path";
 import { docPatternAlternatives } from "../core/doc-approval.ts";
@@ -191,7 +191,7 @@ export function formatFastVerifyFailure(failed: FastVerifyFailure): string {
   return `Project fast-verify "${title}" [${failed.command}] failed (exit ${failed.exitCode}${suffix}):\n${failed.outputTail}`;
 }
 
-export function runProjectFastVerifyChecks(input: {
+export interface FastVerifyCheckInput {
   cwd: string;
   configCwd?: string;
   role: RoleSpec;
@@ -202,38 +202,113 @@ export function runProjectFastVerifyChecks(input: {
   observedCalls: readonly ObservedToolCall[];
   changedPaths?: readonly string[];
   rules?: readonly FastVerifyRule[];
+  signal?: AbortSignal;
   onWarning?: (message: string) => void;
-}): FastVerifyOutcome {
-  if (!input.isProjectTrusted || input.isConsultation || input.verdict !== "ready") {
-    return { ok: true, ran: [] };
-  }
-  if (isRoleReadOnly(input.role) || !roleAllowsBash(input.role)) {
-    return { ok: true, ran: [] };
-  }
+}
+
+function resolveDueFastVerifyRules(input: FastVerifyCheckInput): { dueRules: FastVerifyRule[]; alreadyVerified: Set<string> } | null {
+  if (!input.isProjectTrusted || input.isConsultation || input.verdict !== "ready") return null;
+  if (isRoleReadOnly(input.role) || !roleAllowsBash(input.role)) return null;
   const rules = input.rules ?? (() => {
     const local = loadProjectFastVerifyRules(input.cwd, true, input.onWarning);
     if (local.length > 0 || !input.configCwd || path.resolve(input.configCwd) === path.resolve(input.cwd)) return local;
     return loadProjectFastVerifyRules(input.configCwd, true, input.onWarning);
   })();
-  if (rules.length === 0) return { ok: true, ran: [] };
-
+  if (rules.length === 0) return null;
   let changedPaths: string[];
   if (input.changedPaths) {
     changedPaths = input.changedPaths.map(normalizeRelPath).filter(Boolean);
   } else {
-    if (!input.baselineSnapshot) return { ok: true, ran: [] };
+    if (!input.baselineSnapshot) return null;
     const diff = diffSnapshots(input.baselineSnapshot, snapshotWorkspace(input.cwd));
     changedPaths = [...new Set([...diff.added, ...diff.modified, ...diff.deleted])];
   }
-  if (changedPaths.length === 0) return { ok: true, ran: [] };
-
+  if (changedPaths.length === 0) return null;
   const dueRules = rules.filter((r) => !r.when || changedPaths.some((p) => matchesGlobList(p, r.when!)));
-  if (dueRules.length === 0) return { ok: true, ran: [] };
+  if (dueRules.length === 0) return null;
+  return { dueRules, alreadyVerified: findRecentlyVerifiedRuleIds(input.observedCalls, dueRules) };
+}
 
-  const alreadyVerified = findRecentlyVerifiedRuleIds(input.observedCalls, dueRules);
+function trimFastVerifyTail(rawOut: string): string {
+  const cleaned = cleanToolResultText(rawOut);
+  return cleaned.length > MAX_OUTPUT_TAIL_CHARS ? `…${cleaned.slice(-MAX_OUTPUT_TAIL_CHARS)}` : cleaned;
+}
+
+function runCommandAsync(
+  cwd: string,
+  rule: FastVerifyRule,
+  signal?: AbortSignal,
+): Promise<{ exitCode: number; timedOut: boolean; outputTail: string; errorMessage?: string }> {
+  return new Promise((resolve) => {
+    const child = spawn("sh", ["-c", rule.command], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, CI: "1", OMP_ENHANCE_FAST_VERIFY: "1" },
+    });
+    const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
+    let out = "", settled = false, timedOut = false;
+    const append = (chunk: Buffer) => {
+      if (out.length >= MAX_CAPTURE_BYTES) return;
+      out += chunk.toString("utf8").slice(0, MAX_CAPTURE_BYTES - out.length);
+    };
+    child.stdout?.on("data", append);
+    child.stderr?.on("data", append);
+    const killChild = () => {
+      try { child.kill("SIGTERM"); } catch {}
+      const hard = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 1_000);
+      hard.unref?.();
+    };
+    const timer = setTimeout(() => { timedOut = true; killChild(); }, rule.timeoutSec * 1000);
+    timer.unref?.();
+    const onAbort = () => killChild();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const finish = (exitCode: number, errorMessage?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve({ exitCode, timedOut, outputTail: trimFastVerifyTail(out), ...(errorMessage ? { errorMessage } : {}) });
+    };
+    child.on("error", (err) => finish(1, err.message));
+    child.on("close", (code) => finish(typeof code === "number" ? code : (timedOut ? 124 : 1)));
+  });
+}
+
+export async function runProjectFastVerifyChecksAsync(input: FastVerifyCheckInput): Promise<FastVerifyOutcome> {
+  const resolved = resolveDueFastVerifyRules(input);
+  if (!resolved) return { ok: true, ran: [] };
   const ran: FastVerifyRunEntry[] = [];
-  for (const rule of dueRules) {
-    if (alreadyVerified.has(rule.id)) {
+  for (const rule of resolved.dueRules) {
+    if (resolved.alreadyVerified.has(rule.id)) {
+      ran.push({ id: rule.id, command: rule.command, exitCode: 0, skippedAlreadyVerified: true });
+      continue;
+    }
+    const res = await runCommandAsync(input.cwd, rule, input.signal);
+    if (res.exitCode !== 0 || res.errorMessage) {
+      return {
+        ok: false,
+        ran,
+        failed: {
+          id: rule.id,
+          ...(rule.label ? { label: rule.label } : {}),
+          command: rule.command,
+          exitCode: res.exitCode,
+          timedOut: res.timedOut,
+          outputTail: res.outputTail || res.errorMessage || `(exit ${res.exitCode})`,
+        },
+      };
+    }
+    ran.push({ id: rule.id, command: rule.command, exitCode: 0, outputTail: res.outputTail });
+  }
+  return { ok: true, ran };
+}
+
+export function runProjectFastVerifyChecks(input: FastVerifyCheckInput): FastVerifyOutcome {
+  const resolved = resolveDueFastVerifyRules(input);
+  if (!resolved) return { ok: true, ran: [] };
+  const ran: FastVerifyRunEntry[] = [];
+  for (const rule of resolved.dueRules) {
+    if (resolved.alreadyVerified.has(rule.id)) {
       ran.push({ id: rule.id, command: rule.command, exitCode: 0, skippedAlreadyVerified: true });
       continue;
     }
@@ -244,11 +319,7 @@ export function runProjectFastVerifyChecks(input: {
       maxBuffer: 2 * 1024 * 1024,
       env: { ...process.env, CI: "1", OMP_ENHANCE_FAST_VERIFY: "1" },
     });
-    const rawOut = [res.stdout ?? "", res.stderr ?? ""].filter(Boolean).join("\n");
-    const cleaned = cleanToolResultText(rawOut);
-    const outputTail = cleaned.length > MAX_OUTPUT_TAIL_CHARS
-      ? `…${cleaned.slice(-MAX_OUTPUT_TAIL_CHARS)}`
-      : cleaned;
+    const outputTail = trimFastVerifyTail([res.stdout ?? "", res.stderr ?? ""].filter(Boolean).join("\n"));
     const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
     const timedOut = errCode === "ETIMEDOUT";
     const exitCode = typeof res.status === "number" ? res.status : (timedOut ? 124 : 1);

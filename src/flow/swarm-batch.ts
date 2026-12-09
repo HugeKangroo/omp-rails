@@ -108,7 +108,8 @@ export function planBatch(state: FlowMachineState, req: SubagentBatchRequest, pa
     patchRoles.set(judge.id, judge);
     addNodes.push({
       ...link, id: judgeId, kind: "role", role: judge.id, dependsOn: [...taskIds], workspace: "inherit", sessionMode: "fresh",
-      writableScope: [], lockedProtected: compiledJudge.lockedProtected, delegatedPermissions: compiledJudge.delegatedPermissions,
+      writableScope: [], lockedProtected: compiledJudge.lockedProtected,
+      delegatedPermissions: { ...compiledJudge.delegatedPermissions, transcriptScope: "none" },
       brief: "Compare all upstream results independently. Explain the decision with evidence.",
     });
   }

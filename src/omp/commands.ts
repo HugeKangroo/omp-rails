@@ -176,12 +176,30 @@ export function registerEnhanceCommands(
   const notifyRoleChanged = (ws: ManagedWorkspace, ctx: any): void => {
     options.onRoleChanged?.(ws.getSessionId(ctx));
   };
+  let roleCompleteCache: { key: string; at: number; roles: Map<string, import("../core/types.ts").RoleSpec> } | null = null;
   const completeRoleIds = (prefix: string, extras: readonly string[] = []) => {
     try {
       const baseCwd = path.resolve(pi?.cwd ?? process.cwd()), curWs = hub.listWorkspaces().find((w) => w.cwd === baseCwd);
-      const roles = discoverRoles({ cwd: curWs?.cwd ?? baseCwd, globalRolesDir: options.globalRolesDir, builtinRolesDir: options.builtinRolesDir, ...(curWs ? { isProjectTrusted: curWs.isTrusted } : {}) });
+      const targetCwd = curWs?.cwd ?? baseCwd;
+      const cacheKey = `${targetCwd}\0${curWs ? String(curWs.isTrusted) : ""}`;
+      const now = Date.now();
+      let roles: Map<string, import("../core/types.ts").RoleSpec>;
+      if (roleCompleteCache && roleCompleteCache.key === cacheKey && now - roleCompleteCache.at < 2_000) {
+        roles = roleCompleteCache.roles;
+      } else {
+        roles = discoverRoles({
+          cwd: targetCwd,
+          globalRolesDir: options.globalRolesDir,
+          builtinRolesDir: options.builtinRolesDir,
+          ...(curWs ? { isProjectTrusted: curWs.isTrusted } : {}),
+        });
+        roleCompleteCache = { key: cacheKey, at: now, roles };
+      }
       const q = prefix.trim().toLowerCase();
-      return [...extras.map((v) => ({ value: v, label: v })), ...listUserVisibleRoles(roles).map((r) => ({ value: r.id, label: r.id, description: `[${r.source}] ${r.description || r.name}` }))].filter((item) => !q || item.value.toLowerCase().startsWith(q));
+      return [
+        ...extras.map((v) => ({ value: v, label: v })),
+        ...listUserVisibleRoles(roles).map((r) => ({ value: r.id, label: r.id, description: `[${r.source}] ${r.description || r.name}` })),
+      ].filter((item) => !q || item.value.toLowerCase().startsWith(q));
     } catch { return []; }
   };
 
@@ -255,6 +273,7 @@ export function registerEnhanceCommands(
         const curRoleId = ws.getSessionRoleId(ctx);
         if (sub === "off" || (sub === "toggle" && curRoleId === "coordinator")) {
           await ws.applyActiveRole(null, ctx, true);
+          notifyRoleChanged(ws, ctx);
           const uiText = "○ 已关闭总秘书模式，退回标准原生 OMP。";
           return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nActive role: off` });
         }
@@ -268,6 +287,7 @@ export function registerEnhanceCommands(
             return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nActive role: ${coord.id} [${coord.source}]` });
           }
           await ws.applyActiveRole(coord.id, ctx, true);
+          notifyRoleChanged(ws, ctx);
           const manualNote = ws.settings.flowRoutingMode === "manual" ? `；注意：当前派单模式为 manual${routingSourceLabel(ws).detail}，不会自动派发后台专员` : "，方案确认后自动派发后台专员";
           const uiText = noModelWarn ? `✓ 总秘书模式已开启${noModelWarn}（输入 /coord off 退回标准 OMP）。` : `✓ 总秘书模式已开启 — 直接用自然语言描述需求${manualNote}（输入 /coord off 退回标准 OMP）。`;
           return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nActive role: ${coord.id} [${coord.source}]` });
@@ -313,7 +333,9 @@ export function registerEnhanceCommands(
         if (head === "edit") {
           if (!ctx?.hasUI) return ws.emitMessage(ctx, "Interactive UI required for /role edit.");
           const candidate = rest ? ws.roles.get(rest) : undefined;
-          if (rest && (rest === "supervisor" || isInternalRole(candidate))) return ws.emitMessage(ctx, '角色 "supervisor" 为内部督导组件，请在 /settings → Plugins → omp-enhance 中配置。');
+          if (rest && (rest === "supervisor" || isInternalRole(candidate))) {
+            return ws.emitMessage(ctx, '角色 "supervisor" 为内部督导组件，请在 /settings → Plugins → omp-enhance（调节 rigor）或 .omp/plugin-overrides.json 中配置。');
+          }
           return await (candidate ? openRoleEditor(rest, studioDeps()) : openRoleStudioHome(studioDeps()));
         }
         if (!trimmed || head === "list") {
@@ -325,7 +347,9 @@ export function registerEnhanceCommands(
         }
         if (head === "show") {
           const r = ws.roles.get(rest);
-          if (rest === "supervisor" || (r && isInternalRole(r))) return ws.emitMessage(ctx, '角色 "supervisor" 为内部督导组件，不可直接查看或激活；请在 /settings → Plugins → omp-enhance 中配置。');
+          if (rest === "supervisor" || (r && isInternalRole(r))) {
+            return ws.emitMessage(ctx, '角色 "supervisor" 为内部督导组件，不可直接查看或激活；请在 /settings → Plugins → omp-enhance（调节 rigor）或 .omp/plugin-overrides.json 中配置。');
+          }
           if (!r) return ws.emitMessage(ctx, `Unknown role "${rest}".`);
           return ws.emitMessage(ctx, `# Role: ${r.id} [${r.source}] (${r.filePath})\n${serializeRoleYaml(r).trimEnd()}`);
         }
@@ -393,7 +417,9 @@ export function registerEnhanceCommands(
 
         const rawTokens = trimmed.split(/\s+/).filter(Boolean), forceForeground = rawTokens.includes("--foreground");
         const roleIdToken = rawTokens.find((t) => t !== "--foreground") ?? "", role = ws.roles.get(roleIdToken);
-        if (roleIdToken === "supervisor" || (role && isInternalRole(role))) return ws.emitMessage(ctx, '角色 "supervisor" 为内部督导组件，不可直接激活；请在 /settings → Plugins → omp-enhance 中配置。');
+        if (roleIdToken === "supervisor" || (role && isInternalRole(role))) {
+          return ws.emitMessage(ctx, '角色 "supervisor" 为内部督导组件，不可直接激活；请在 /settings → Plugins → omp-enhance（调节 rigor）或 .omp/plugin-overrides.json 中配置。');
+        }
         if (!role) return ws.emitMessage(ctx, `Unknown role "${roleIdToken}". Use /role list.`);
 
         if (!canRoleDispatch(role) && !forceForeground) {

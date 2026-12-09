@@ -28,7 +28,7 @@ export function canPauseInOverlay(target: FlowMonitorTarget | undefined, snap: F
 }
 
 export function canResumeInOverlay(target: FlowMonitorTarget | undefined, snap: FlowRoomSnapshot | undefined): boolean {
-  return Boolean(target?.resumeFlow && snap?.flowId && isDirectResumableStatus(snap.status) && !snap.remoteOwnerPid);
+  return Boolean(target?.resumeFlow && snap?.flowId && isDirectResumableStatus(snap.status, snap.blockedOrigin) && !snap.remoteOwnerPid);
 }
 
 export function triggerOverlayControl(input: {
@@ -60,7 +60,7 @@ export function triggerOverlayControl(input: {
     setNote("该任务正等你拍板，请按 Esc 回主会话回复");
     return true;
   }
-  if (!target.resumeFlow || !isDirectResumableStatus(snap.status)) return false;
+  if (!target.resumeFlow || !isDirectResumableStatus(snap.status, snap.blockedOrigin)) return false;
   setBusy(true);
   setNote(`正在续跑任务 ${snap.flowId}…`);
   void target.resumeFlow(ctx, snap.flowId, snap.checkpointVersion).then(

@@ -236,7 +236,8 @@ export async function executeSpawnSubagentsBatch(input: {
       }
       judgeRole = candidate;
     } else {
-      judgeRole = selectBlindCriticRole(roles ?? new Map(), cur.stepCtx.role.id, excluded) ?? undefined;
+      const picked = selectBlindCriticRole(roles ?? new Map(), cur.stepCtx.role.id, excluded);
+      judgeRole = picked ? (roles?.get(picked.id) ?? picked) : undefined;
       if (!judgeRole) return errOut('join="judge" could not resolve a read-only judge role.');
     }
   }

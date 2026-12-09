@@ -485,7 +485,11 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
           if (!compiled.ok || !targetRole) throw new Error(compiled.ok ? `Unknown delegation target role "${toTarget}".` : compiled.reason);
           targetRole = compiled.effectiveRole;
           if (ws.settings.flowRoutingMode === "manual" && !isVisionSpecialistRole(targetRole)) {
-            return toolResult({ started: false, blockedByRoutingMode: "manual", suggestion: "Automatic delegation is disabled (flowRoutingMode=manual). Enable auto or ask in /settings → Plugins → omp-enhance." });
+            return toolResult({
+              started: false,
+              blockedByRoutingMode: "manual",
+              suggestion: "Automatic delegation is disabled (flowRoutingMode=manual). Remove or change flowRoutingMode in .omp/plugin-overrides.json (or omp-plugins.lock.json).",
+            });
           }
           if (ws.settings.flowRoutingMode === "ask" && !isVisionSpecialistRole(targetRole)) {
             if (ctx?.hasUI) {

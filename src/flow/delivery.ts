@@ -9,6 +9,7 @@ import type { ExecuteFlowGraphInput } from "./executor.ts";
 import type { PreparedMerge, WorktreeManagerLike } from "./executor-gate.ts";
 import { computeAncestorMap } from "./graph.ts";
 import { applyLatePendingInputHold } from "./settle-handoff.ts";
+import { excludedBatchNodes } from "./swarm-selection.ts";
 import { resolveFlowDeliveryNodeId } from "./work-packages.ts";
 
 // Keep the handoff and pending publication tied to the same merge result and
@@ -22,7 +23,10 @@ export function mergeCompletion(
   const handoff: HandoffEnvelope = {
     id: `ho-merge-${randomUUID()}`, mandateId: mandate.id, mandateRev: mandate.rev,
     parentHandoffId: null, fromRole: nodeId, toTarget: "user", verdict: result.ok ? "ready" : "needs_input",
-    summary: result.summary, artifacts: [], verifiedFacts: [], openRisks: conflicts,
+    summary: result.summary,
+    artifacts: result.ok && result.mergedArtifacts ? result.mergedArtifacts : [],
+    ...(result.ok && result.mergedDeletedFiles?.length ? { deletedFiles: result.mergedDeletedFiles } : {}),
+    verifiedFacts: [], openRisks: conflicts,
     ...(conflicts.length ? { questionsForUser: [`Resolve merge conflicts in: ${conflicts.join(", ")}`] } : {}),
     feedbackForUpstream: null, observedUsage: { inputTokens: 0, outputTokens: 0, costUsd: 0 }, createdAt,
   };
@@ -54,8 +58,10 @@ export function pendingLandingRevision(state: FlowMachineState, input: ExecuteFl
 async function combineIndependentTips(state: FlowMachineState, manager: WorktreeManagerLike): Promise<PendingLanding> {
   let pending = state.pendingLanding!;
   const ancestors = computeAncestorMap(state.spec.nodes);
-  const committed = state.spec.nodes.filter((n) => state.nodes[n.id]?.status === "succeeded" && state.nodes[n.id]?.commitSha);
-  const tips = committed.filter((n) => !committed.some((other) => ancestors.get(other.id)?.has(n.id)));
+  const excluded = excludedBatchNodes(state);
+  const committed = state.spec.nodes.filter((n) => !excluded.has(n.id) && state.nodes[n.id]?.status === "succeeded" && state.nodes[n.id]?.commitSha);
+  const outerCommitted = committed.filter((n) => !n.workPackageId || !state.nodes[n.spawnedByNodeId ?? ""]?.commitSha);
+  const tips = outerCommitted.filter((n) => !outerCommitted.some((other) => ancestors.get(other.id)?.has(n.id)));
   const merges = committed.filter((n) => n.kind === "merge");
   const outer = merges.filter(n => !n.workPackageId);
   const modes = outer.filter(n => !outer.some(other => ancestors.get(other.id)?.has(n.id))).map(n => n.merge?.landingMode ?? "apply");

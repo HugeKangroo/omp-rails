@@ -290,7 +290,13 @@ export class FlowInputSyncCoordinator {
       try {
         const pending = ws.store.listOpenPendingFlowInputs(flowId).find((p) => p.inputId === inputId && p.sessionId === sessionId);
         if (!pending) continue;
-        const canAnswer = origin === "human" && answer?.hasVisibleText && !answer.failedOrAborted && !answer.truncatedLength && !answer.hasFlowMutation && !answer.unfulfilledAction;
+        const canAnswer = origin === "human" && answer?.hasVisibleText
+          && !answer.failedOrAborted && !answer.truncatedLength && !answer.hasFlowMutation
+          && !answer.unfulfilledAction && !answer.asksClarification;
+        if (origin === "human" && answer?.asksClarification && pending.classification === "pending") {
+          recordDiagnostic("input:clarification_hold", `Flow ${flowId} kept pending input ${inputId} open while awaiting user clarification.`, { cwd: ws.cwd });
+          continue;
+        }
         if (!canAnswer || !ws.store.resolvePendingFlowInput(flowId, { inputId, sessionId, classification: "query" })) {
           const action = pending.classification === "pause" || pending.classification === "cancel"
             ? `尚未确认 ${pending.classification} 已执行` : "未收到可确认的答复或执行结果";

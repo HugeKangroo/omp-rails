@@ -7,7 +7,9 @@ import type { bindRoleWrite, RoleGuard } from "../roles/role-write.ts";
 import { editYaml, fallbackFile, roleDraft, targetDirFor, verifySaved } from "./role-draft.ts";
 import type { EnhanceSettings, RoleSpec, RoleThinkingLevel } from "../core/types.ts";
 import { splitBraceSafeGlobs } from "../core/fs.ts";
-import { canRoleDispatch, DEFAULT_READONLY_TOOLS, isInternalRole, isRoleReadOnly, READONLY_SUBAGENTS } from "../core/policy.ts";
+import {
+  canRoleDispatch, DEFAULT_READONLY_TOOLS, hasWriteBoundary, isInternalRole, isRoleReadOnly, READONLY_SUBAGENTS,
+} from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, listHostModels, resolveDefaultRoleId } from "../core/settings.ts";
 import { hasBuiltinRole, listUserVisibleRoles, ROLE_THINKING_LEVELS } from "../roles/loader.ts";
 import { computeScrollWindow, padLeftCell as padCell, parseOverlayKey } from "./kit.ts";
@@ -34,6 +36,15 @@ export const roleGroupBadge = (role: RoleSpec, builtinDir?: string): string =>
   canRoleDispatch(role) ? "[总控入口]" : (role.pack ? `[特化:${role.pack}]` : (role.source === "builtin" || hasBuiltinRole(role.id, builtinDir) ? "[通用默认]" : "[自定义]"));
 const isDefaultReadonlyToolList = (tools?: readonly string[]): boolean =>
   Boolean(tools && tools.length === DEFAULT_READONLY_TOOLS.length && DEFAULT_READONLY_TOOLS.every((t) => tools.includes(t)));
+const READONLY_CAP_SET = new Set<string>(["fs_read", "web_read", "ui_interact", "subagent_read", "mcp"]);
+const isReadonlyCapabilitiesOnly = (caps?: readonly string[]): boolean =>
+  Boolean(caps && caps.length > 0 && caps.every((c) => READONLY_CAP_SET.has(c)));
+const resolveStudioRows = (tui: any, fallback: number): number => {
+  let hostRows: unknown;
+  try { hostRows = typeof tui?.size === "function" ? tui.size()?.rows : undefined; } catch { hostRows = undefined; }
+  const rows = Number(hostRows ?? tui?.terminal?.rows ?? process.stdout?.rows ?? fallback);
+  return Number.isFinite(rows) && rows > 0 ? Math.floor(rows) : fallback;
+};
 export function parseWritableGlobInput(raw: string): string[] | undefined {
   const t = raw.trim(), low = t.toLowerCase();
   if (t === "*" || t === "**" || low === "all" || low === "unrestricted") return undefined;
@@ -190,7 +201,10 @@ export async function openRoleEditor(roleId: string, deps: RoleStudioDeps, initi
     const session = editor();
     if (!session) return;
     const { role, persist, guard, file } = session;
-    if (isInternalRole(role)) { ui?.notify?.(`内部监控角色 "${role.id}" 不在 Role Studio 中编辑；请在 /settings → Plugins → omp-enhance 配置。`, "info"); return; }
+    if (isInternalRole(role)) {
+      ui?.notify?.(`内部监控角色 "${role.id}" 不在 Role Studio 中编辑；请在 /settings → Plugins → omp-enhance（调节 rigor）或 .omp/plugin-overrides.json 中配置。`, "info");
+      return;
+    }
     const builtin = hasBuiltinRole(role.id, deps.builtinRolesDir), isCoord = canRoleDispatch(role);
     const sourceGuard = role.source === scope || role.source === "builtin" ? guard : deps.writes.bindRoleWrite(deps, role.source, role);
     const fallback = fallbackFile(role, deps);
@@ -221,10 +235,23 @@ export async function openRoleEditor(roleId: string, deps: RoleStudioDeps, initi
           const ro = preset.startsWith("readonly");
           let clearedDefaultRo = false;
           const active = await persist((d) => {
-            if (ro) { d.permissions.writable = []; d.permissions.protected = ["**"]; }
-            else {
-              delete d.permissions.writable; delete d.permissions.protected;
-              if (isDefaultReadonlyToolList(d.permissions.tools)) { delete d.permissions.tools; clearedDefaultRo = true; }
+            if (ro) {
+              d.permissions.writable = [];
+              d.permissions.protected = ["**"];
+              if (d.permissions.capabilities) {
+                d.permissions.capabilities = d.permissions.capabilities.filter((c) => READONLY_CAP_SET.has(c));
+              }
+            } else {
+              delete d.permissions.writable;
+              delete d.permissions.protected;
+              if (isDefaultReadonlyToolList(d.permissions.tools)) {
+                delete d.permissions.tools;
+                clearedDefaultRo = true;
+              }
+              if (isReadonlyCapabilitiesOnly(d.permissions.capabilities)) {
+                delete d.permissions.capabilities;
+                clearedDefaultRo = true;
+              }
             }
           });
           if (!active) continue;
@@ -257,14 +284,17 @@ export async function openRoleEditor(roleId: string, deps: RoleStudioDeps, initi
 }
 
 type OverlayAction =
-  | { act: "activate" | "edit" | "copy" | "delete"; roleId: string }
+  | { act: "edit" | "copy" | "delete"; roleId: string }
   | { act: "new" | "off" | "packs" } | undefined;
 
 function buildStudioDetailRows(sel: RoleSpec | undefined, builtinDir?: string): Array<{ text: string; style?: "head" | "accent" }> {
   if (!sel) return [{ text: "(无可用角色)", style: "head" }];
   const builtin = hasBuiltinRole(sel.id, builtinDir), isCoord = canRoleDispatch(sel);
-  const subRule = isCoord ? "当前项目异步调度专员链 (/coord 总秘书)"
-    : (sel.permissions.writable !== undefined || (sel.permissions.protected?.length ?? 0) > 0 ? `只读子代理 (${READONLY_SUBAGENTS.join(", ")})` : "全部 OMP 子代理");
+  const subRule = isCoord
+    ? "当前项目异步调度专员链 (/coord 总秘书)"
+    : (isRoleReadOnly(sel) || hasWriteBoundary(sel)
+      ? `只读子代理 (${READONLY_SUBAGENTS.join(", ")})`
+      : "受管子代理（前台不限 / 阶段仅只读子代理）");
   const layerNote = sel.pack ? `特化包:${sel.pack}` : (builtin ? "通用默认底座" : "自定义");
   return [
     { text: `${roleGroupBadge(sel, builtinDir)} ${sel.id} — ${sel.name} [${sel.source} · ${layerNote}${builtin ? " · 内置保护" : ""}]`, style: "head" },
@@ -325,7 +355,7 @@ export async function openRoleStudioHome(deps: RoleStudioDeps): Promise<void> {
             }
             const leftW = wide ? Math.min(34, Math.max(28, Math.floor(inner * 0.38))) : inner, rightW = wide ? Math.max(18, inner - leftW - 3) : 0;
             const rightRows = wide ? buildStudioDetailRows(roles[cursor], deps.builtinRolesDir) : [];
-            const win = computeScrollWindow(roles.length, cursor, Math.max(10, (process.stdout?.rows ?? 30) - 8));
+            const win = computeScrollWindow(roles.length, cursor, Math.max(10, resolveStudioRows(tui, 30) - 8));
             const visibleRoles = roles.slice(win.start, win.end), rowCount = Math.max(visibleRoles.length, rightRows.length);
             for (let r = 0; r < rowCount; r++) {
               const absIdx = win.start + r, role = r < visibleRoles.length ? visibleRoles[r] : undefined, rRow = rightRows[r];
@@ -350,7 +380,6 @@ export async function openRoleStudioHome(deps: RoleStudioDeps): Promise<void> {
       }, { overlay: true });
 
       if (!action) return;
-      if (action.act === "activate") { await deps.activateRole(action.roleId); ui.notify?.(`已开启总秘书模式 (${action.roleId})`, "info"); return; }
       if (action.act === "off") { await deps.activateRole(null); ui.notify?.("已退回标准原生 OMP", "info"); return; }
       if (action.act === "packs") await editRolePacks(deps);
       else if (action.act === "edit") await openRoleEditor(action.roleId, deps);

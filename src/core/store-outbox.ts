@@ -327,7 +327,9 @@ export function claimUndeliveredOutboxTx(db: Database, input: {
       const cPid = r.claimed_pid != null ? Number(r.claimed_pid) : null, cTok = r.claimed_start_token != null ? String(r.claimed_start_token) : null, cAt = r.claimed_at ? Date.parse(String(r.claimed_at)) : 0;
       const fresh = Number.isFinite(cAt) && nowMs - cAt < staleMs;
       const owner = String(r.claimed_by);
-      const handedToHost = owner.startsWith("presented-sync-") || owner.startsWith("hub-async-");
+      const handedMaxMs = Math.max(staleMs * 6, 5 * 60_000);
+      const handedToHost = owner.startsWith("presented-sync-")
+        || (owner.startsWith("hub-async-") && Number.isFinite(cAt) && nowMs - cAt < handedMaxMs);
       if (fresh && owner === input.claimerId) continue;
       if ((fresh || handedToHost) && cPid != null && isProcessAliveWithToken(cPid, cTok)) continue;
     }

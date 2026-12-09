@@ -68,7 +68,7 @@ function successfulReceipts(state: FlowMachineState) {
   const excluded = excludedBatchNodes(state);
   const nodes = state.nodeOrder.filter(id => !excluded.has(id)).map((id) => state.nodes[id]!)
     .filter((rt) => rt.status === "succeeded" && rt.lastHandoff)
-    .sort((a, b) => (a.endedAt ?? "").localeCompare(b.endedAt ?? "") || a.waveIndex - b.waveIndex);
+    .sort((a, b) => a.waveIndex - b.waveIndex || (a.endedAt ?? "").localeCompare(b.endedAt ?? ""));
   return nodes.map(rt => resolutionDelivery(rt.lastHandoff!, rt.resolution));
 }
 

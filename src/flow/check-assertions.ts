@@ -14,6 +14,9 @@ const COMMAND_CTX_RE = /(?:运行|执行|跑|返回\s*0|退出(?:码)?\s*(?:为|
 const MACHINE_PRED_RE = /(?<![A-Za-z0-9_./-])([A-Za-z_][A-Za-z0-9_.-]{1,32})\s*(==|!=|>=|<=|=|>|<)\s*(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_.-])/g;
 const COMMAND_EXTRACT_RE = /\b((?:python3?|bun|node|pytest|npm|pnpm|yarn|cargo|go)\s+[A-Za-z0-9_./-]+(?:\s+[A-Za-z0-9_./-]+){0,3})/;
 const IGNORED_PRED_FIELDS = new Set(["exit", "code", "status", "exit_code", "exitcode", "rev", "port", "pid", "http", "utf", "sha", "sha256", "line", "lines", "python", "python3", "node", "bun"]);
+const CLI_PARAM_EQ_FIELDS = new Set(["timeout", "batch_size", "batchsize", "workers", "threads", "epochs", "seed", "retries", "concurrency", "jobs", "depth", "width", "height", "limit", "lr"]);
+const CLI_ARG_PREFIX_RE = /(?:--|\b(?:with|using|set|env)\s+|\(\s*)$/i;
+const ENV_BEFORE_CMD_RE = /^\s+(?:python3?|bun|node|pytest|npm|pnpm|yarn|cargo|go|sh|bash|uv)\b/;
 const STRICT_NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
 
 const OP_MAP: Readonly<Record<string, AssertionOp>> = { "=": "eq", "==": "eq", "!=": "ne", ">": "gt", ">=": "gte", "<": "lt", "<=": "lte" };
@@ -39,6 +42,14 @@ export function extractExplicitMachineCommandAssertions(acceptance: readonly str
     for (const m of line.matchAll(MACHINE_PRED_RE)) {
       const field = m[1]!.trim(), opTok = m[2]!, num = Number(m[3]!);
       if (!Number.isFinite(num) || IGNORED_PRED_FIELDS.has(field.toLowerCase())) continue;
+      if (opTok === "=") {
+        const idx = m.index ?? 0;
+        const pre = line.slice(Math.max(0, idx - 12), idx);
+        const post = line.slice(idx + m[0].length, idx + m[0].length + 24);
+        if (CLI_PARAM_EQ_FIELDS.has(field.toLowerCase()) || CLI_ARG_PREFIX_RE.test(pre) || (/^[A-Z][A-Z0-9_]+$/.test(field) && ENV_BEFORE_CMD_RE.test(post))) {
+          continue;
+        }
+      }
       const op = OP_MAP[opTok]; if (!op) continue;
       const id = `assert:${field}:${op}:${num}`;
       if (seen.has(id)) continue;
@@ -66,25 +77,34 @@ function parseScalar(raw: string): number | string | boolean {
   return clean;
 }
 
+function* iterBalancedJsonObjects(text: string): Generator<string> {
+  let depth = 0, start = -1, inStr = false, escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inStr = false;
+      continue;
+    }
+    if (ch === "\"") { inStr = true; continue; }
+    if (ch === "{") { if (depth === 0) start = i; depth += 1; }
+    else if (ch === "}" && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) { yield text.slice(start, i + 1); start = -1; }
+    }
+  }
+}
+
 export function extractObservedFieldFromText(text: string, field?: string): { found: true; value: number | string | boolean } | { found: false } {
   if (!field) return text.trim() ? { found: true, value: text.trim() } : { found: false };
-  const trimmed = text.trim();
-  if (trimmed.startsWith("{")) {
+  for (const jsonBlock of iterBalancedJsonObjects(text)) {
     try {
-      const val = getDotPath(JSON.parse(trimmed), field);
+      const val = getDotPath(JSON.parse(jsonBlock), field);
       if (typeof val === "number" || typeof val === "string" || typeof val === "boolean") return { found: true, value: val };
     } catch {}
   }
-  for (const ln of text.split(/\r?\n/)) {
-    const t = ln.trim();
-    if (t.startsWith("{") && t.endsWith("}")) {
-      try {
-        const val = getDotPath(JSON.parse(t), field);
-        if (typeof val === "number" || typeof val === "string" || typeof val === "boolean") return { found: true, value: val };
-      } catch {}
-    }
-  }
-  const kvRe = new RegExp(`(?<![A-Za-z0-9_.-])${escRe(field)}\\s*[:=]\\s*([^\\s,;|\\]}]+)`, "i");
+  const kvRe = new RegExp(`(?<![A-Za-z0-9_.-])["']?${escRe(field)}["']?\\s*[:=]\\s*([^\\s,;|\\]}]+)`, "i");
   const hit = kvRe.exec(text);
   return hit?.[1] !== undefined ? { found: true, value: parseScalar(hit[1]) } : { found: false };
 }
@@ -187,7 +207,8 @@ export function evaluateCheckAssertions(input: {
       continue;
     }
     const distinctVals = [...new Set(foundObs.map((x) => String(x.obs.value)))];
-    if (distinctVals.length > 1) {
+    const allPassRange = a.op !== "eq" && foundObs.every((x) => compareAssertionValue(x.obs.value, a.op, a.value));
+    if (distinctVals.length > 1 && !allPassRange) {
       const detail = `conflicting observed values [${distinctVals.join(", ")}] for ${expectedRule}`;
       checks.push({ id: a.id, ...(a.label ? { label: a.label } : {}), status: "failed", source: "structured", judge: "measured", expectedRule, detail });
       if (req) failures.push(`Check "${a.id}" failed: ${detail}.`);

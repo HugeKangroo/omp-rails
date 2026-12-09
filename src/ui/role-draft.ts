@@ -77,6 +77,10 @@ export function roleDraft(deps: RoleStudioDeps, role: RoleSpec, scope: Scope) {
 
 export async function editYaml(deps: RoleStudioDeps, session: ReturnType<typeof roleDraft>) {
   const { role, scope, file } = session, ui = deps.ctx.ui;
+  if (typeof ui?.editor !== "function") {
+    ui?.notify?.("当前宿主环境未提供内置编辑器，请直接编辑角色 YAML 文件：" + file, "warning");
+    return;
+  }
   let yaml = session.yaml ?? (role.source === scope && !session.dirty
     ? readFileSync(role.filePath, "utf8") : serializeRoleYaml(stripRoleDraft(role)));
   while (true) {

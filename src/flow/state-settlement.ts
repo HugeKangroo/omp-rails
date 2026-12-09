@@ -1,5 +1,8 @@
 import { recordDiagnostic } from "../core/diagnostics.ts";
-import { DEFAULT_LEASE_TTL_MS, isSqliteBusyError, type EnhanceStore } from "../core/store.ts";
+import {
+  DEFAULT_LEASE_TTL_MS, isSqliteBusyError,
+  type EnhanceStore, type PersistedFlowCheckpoint, type SettlementOutboxSeed,
+} from "../core/store.ts";
 import type { FlowMachineState, FlowRunResult } from "../core/types.ts";
 import { buildFlowGraphSnapshot } from "./machine.ts";
 import { mapFlowRunStatusToRoomStatus, recoverInterruptedMachineJson, type FlowRoomSnapshot } from "./state-helpers.ts";
@@ -96,4 +99,37 @@ export async function appendDuringSettlement(
       await Bun.sleep(150);
     }
   }
+}
+
+export async function saveSettledCheckpointWithRetry(input: {
+  store: EnhanceStore;
+  cwd: string | undefined;
+  token: string;
+  stateVersion: number;
+  seed: SettlementOutboxSeed | undefined;
+  isOwned: () => boolean;
+  waitSettlingSteers: () => Promise<boolean>;
+  buildCheckpoint: () => PersistedFlowCheckpoint;
+  onAbandon: () => void;
+}): Promise<PersistedFlowCheckpoint> {
+  const { store, cwd, token, stateVersion, seed, isOwned, waitSettlingSteers, buildCheckpoint, onAbandon } = input;
+  const options = { expectedLeaseToken: token, expectedStateVersion: stateVersion, settlementOutbox: seed, nonBlocking: true };
+  const deadline = Date.now() + DEFAULT_LEASE_TTL_MS;
+  while (isOwned()) {
+    if (await waitSettlingSteers()) continue;
+    const cp = buildCheckpoint();
+    try {
+      const saved = store.saveFlowCheckpoint(cp, options);
+      if (!saved) throw new Error("Background checkpoint was not saved.");
+      return saved;
+    } catch (error) {
+      if (isSqliteBusyError(error) && Date.now() < deadline) { await Bun.sleep(150); continue; }
+      recordDiagnostic("room:settle", "Background checkpoint did not commit", { cwd, error });
+      abandonSettlement(store, cp.flowId, token);
+      onAbandon();
+      throw error;
+    }
+  }
+  onAbandon();
+  throw new Error("Background Flow lost ownership before its checkpoint committed.");
 }

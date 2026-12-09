@@ -139,6 +139,8 @@ export interface RoleStepContext {
   resolutionConflicts?: readonly string[];
   concurrentPeerWritableGlobs?: readonly string[];
   downstreamObligations?: readonly string[];
+  priorTurnChangedPaths?: readonly string[];
+  priorTurnDeletedPaths?: readonly string[];
   delegateWorkPackage?: WorkPackageDelegateFn;
   delegateSubagentBatch?: SubagentBatchDelegateFn;
 }
@@ -203,6 +205,8 @@ export interface ExecuteRoleStepInput {
   roleReplySteerIds?: readonly string[];
   concurrentPeerWritableGlobs?: readonly string[];
   downstreamObligations?: readonly string[];
+  priorTurnChangedPaths?: readonly string[];
+  priorTurnDeletedPaths?: readonly string[];
   availableRoles?: readonly RoleSpec[];
   enabledPacks?: readonly string[];
   delegateWorkPackage?: WorkPackageDelegateFn;
@@ -428,6 +432,8 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
     ...(input.isFinalContractStage !== undefined ? { isFinalContractStage: input.isFinalContractStage } : {}),
     ...(input.concurrentPeerWritableGlobs?.length ? { concurrentPeerWritableGlobs: input.concurrentPeerWritableGlobs } : {}),
     ...(input.downstreamObligations?.length ? { downstreamObligations: input.downstreamObligations } : {}),
+    ...(input.priorTurnChangedPaths?.length ? { priorTurnChangedPaths: input.priorTurnChangedPaths } : {}),
+    ...(input.priorTurnDeletedPaths?.length ? { priorTurnDeletedPaths: input.priorTurnDeletedPaths } : {}),
     ...(input.resolutionConflicts ? { resolutionConflicts: input.resolutionConflicts } : {}),
     ...(wrappedDelegateWorkPackage ? { delegateWorkPackage: wrappedDelegateWorkPackage } : {}),
     ...(wrappedDelegateSubagentBatch ? { delegateSubagentBatch: wrappedDelegateSubagentBatch } : {}),

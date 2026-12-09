@@ -530,25 +530,19 @@ export async function maybeRunSoloBlindCritique(input: {
   }
   if (cEnv.verdict === "needs_input") {
     const rawQs = cEnv.questionsForUser?.length ? cEnv.questionsForUser : [cEnv.summary];
-    if (strictAlways) {
-      const files = formatTouchedFiles(trigger.changedPaths);
-      const formattedQs = rawQs.map(
-        (q) => `【独立盲审需要确认 · 已按 always 策略暂停自动落地】评审员 ${criticRole.id} 复核 ${files} 时存在未决问题：${q}（请直接答复决定或说明是否放行）`,
-      );
-      return {
-        action: "needs_input",
-        trigger,
-        criticEnvelope: cEnv,
-        questionsForUser: formattedQs,
-        escalationTarget: cEnv.escalationTarget ?? "user",
-        usage: cEnv.observedUsage ?? null,
-      };
-    }
+    const files = formatTouchedFiles(trigger.changedPaths);
+    const header = strictAlways
+      ? "【独立盲审需要确认 · 已按 always 策略暂停自动落地】"
+      : "【独立盲审需要确认】";
+    const formattedQs = rawQs.map(
+      (q) => `${header}评审员 ${criticRole.id} 复核 ${files} 时存在未决问题：${q}（请直接答复决定或说明是否放行）`,
+    );
     return {
-      action: "pass",
+      action: "needs_input",
       trigger,
       criticEnvelope: cEnv,
-      skippedNote: `blind_critique_skipped:critic_needs_input（${criticRole.id} 有未决疑问：${rawQs[0]!.slice(0, 120)}，已按 auto 降级放行）`,
+      questionsForUser: formattedQs,
+      escalationTarget: cEnv.escalationTarget ?? "user",
       usage: cEnv.observedUsage ?? null,
     };
   }

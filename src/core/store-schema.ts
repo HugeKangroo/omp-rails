@@ -469,13 +469,24 @@ export function projectDeadCheckpointAsInterrupted(cp: PersistedFlowCheckpoint):
   if (cp.status !== "running") return cp;
   if (cp.ownerPid != null && isProcessAliveWithToken(cp.ownerPid, cp.ownerStartToken)) return cp;
   const ts = cp.updatedAt || new Date().toISOString();
+  let snapshotJson: string;
+  try {
+    snapshotJson = mutateSnapshotForInterrupt(cp.snapshotJson, ts);
+  } catch (err) {
+    recordDiagnostic("store:corrupt_snapshot", `Corrupt snapshot_json on dead Flow "${cp.flowId}"`, { cwd: cp.cwd, error: err });
+    snapshotJson = JSON.stringify({
+      flowId: cp.flowId, mandateId: cp.mandateId, goal: cp.goal, status: "interrupted",
+      roleChain: cp.roleChain, currentIndex: cp.currentIndex, activeStageId: null, stages: [], entries: [],
+      startedAt: ts, endedAt: ts, reason: "检查点快照已损坏，无法安全恢复（可取消或重新发起任务）。",
+    });
+  }
   return {
     ...cp,
     status: "interrupted",
     ownerPid: undefined,
     ownerStartToken: undefined,
     leaseToken: undefined,
-    snapshotJson: mutateSnapshotForInterrupt(cp.snapshotJson, ts),
+    snapshotJson,
     ...(cp.machineStateJson ? { machineStateJson: mutateMachineStateForInterrupt(cp.machineStateJson, ts) ?? cp.machineStateJson } : {}),
   };
 }

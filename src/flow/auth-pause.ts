@@ -4,6 +4,7 @@ import {
   consumeTemporaryGrants, formatAuthorizationQuestion,
 } from "./auth-grants.ts";
 import { getBudgetPause } from "./budget-pause.ts";
+import { matchNumberedOption } from "./human-policy.ts";
 import { suspendRunningNodes } from "./machine-helpers.ts";
 
 export {
@@ -49,8 +50,10 @@ const APPROVE_RE = [
 const PREFIX_RE = /^(?:(?:好(?:的)?|行|可以|嗯|没问题|ok(?:ay)?|yes|yeah|yep|sure|alright|got it|fine)(?: *, *| +)|please +|请)/;
 const SUFFIX_RE = /(?: *, *| +)(?:谢谢|感谢|thanks|thank you|please)$/;
 
-export function classifyAuthorizationReply(text: string): AuthorizationReply {
-  let command = text.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ").replace(/[。!.]+$/, "").trim();
+export function classifyAuthorizationReply(text: string, options: readonly string[] = AUTH_PAUSE_OPTIONS): AuthorizationReply {
+  const numbered = matchNumberedOption(text, options);
+  const raw = numbered ?? text;
+  let command = raw.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ").replace(/[。!.]+$/, "").trim();
   if (!command || UNCERTAIN_RE.some((re) => re.test(command))) return "unclear";
   command = command.replace(SUFFIX_RE, "");
   if (CANCEL_RE.some((re) => re.test(command))) return "cancel";
@@ -69,7 +72,7 @@ export function authorizationDecision(
   const pause = state.pendingAuthorization;
   if (!pause) return undefined;
   if (targetNodeId && targetNodeId !== pause.nodeId) return "unclear";
-  return classifyAuthorizationReply(reply ?? "");
+  return classifyAuthorizationReply(reply ?? "", pause.options?.length ? pause.options : AUTH_PAUSE_OPTIONS);
 }
 
 export function applyAuthorizationPause(

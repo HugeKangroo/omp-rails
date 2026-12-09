@@ -1,3 +1,6 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { normalizeRelPath, verifyArtifactDigest } from "../core/fs.ts";
 import type { FlowCommand, FlowMachineState, FlowNodeSpec } from "../core/graph-types.ts";
 import { computeAncestorMap } from "./graph.ts";
 
@@ -12,6 +15,85 @@ export function retainedGroupBase(state: FlowMachineState, node: FlowNodeSpec): 
     .filter(rt => rt.status === "succeeded" && (rt.commitSha || rt.commitRef))
     .sort((a, b) => b.waveIndex - a.waveIndex)[0];
   return prior?.commitSha ?? prior?.commitRef ?? undefined;
+}
+
+export function resolveInheritedCheckoutCwd(
+  state: FlowMachineState,
+  spec: FlowNodeSpec,
+  defaultExecCwd: string,
+): string {
+  if (spec.workspace !== "worktree" && spec.spawnedByNodeId) {
+    const parentWt = state.nodes[spec.spawnedByNodeId]?.worktreePath;
+    if (parentWt) return parentWt;
+  }
+  return defaultExecCwd;
+}
+
+export function collectPriorCheckoutCarryover(input: {
+  cwd: string;
+  projectCwd: string;
+  state: FlowMachineState;
+  nodeId: string;
+  readOnly?: boolean;
+  baseRef?: string | null;
+  listSandboxChanges?: (opts: { cwd: string; sandboxCwd: string; baseRef?: string; flowId?: string }) => string[];
+}): { priorTurnChangedPaths?: string[]; priorTurnDeletedPaths?: string[] } {
+  const { cwd, projectCwd, state, nodeId, readOnly, baseRef, listSandboxChanges } = input;
+  if (readOnly || !listSandboxChanges || path.resolve(cwd) === path.resolve(projectCwd)) {
+    return {};
+  }
+  let sandboxPaths: string[];
+  try {
+    sandboxPaths = listSandboxChanges({
+      cwd: projectCwd,
+      sandboxCwd: cwd,
+      ...(baseRef ? { baseRef } : {}),
+      flowId: state.flowId,
+    });
+  } catch {
+    return {};
+  }
+  if (sandboxPaths.length === 0) return {};
+  const otherArtSha = new Map<string, string>();
+  const otherDeleted = new Set<string>();
+  const orderedOther = state.nodeOrder
+    .filter((id) => id !== nodeId)
+    .map((id) => state.nodes[id]!)
+    .filter((rt) => rt && rt.status === "succeeded" && rt.lastHandoff?.verdict === "ready")
+    .sort((a, b) => a.waveIndex - b.waveIndex || (a.endedAt ?? "").localeCompare(b.endedAt ?? ""));
+  for (const rt of orderedOther) {
+    const ho = rt.lastHandoff!;
+    for (const a of ho.artifacts) {
+      if (a.role === "inspected") continue;
+      const p = normalizeRelPath(a.path);
+      otherArtSha.set(p, a.sha256);
+      otherDeleted.delete(p);
+    }
+    for (const d of ho.deletedFiles ?? []) {
+      const p = normalizeRelPath(d);
+      otherArtSha.delete(p);
+      otherDeleted.add(p);
+    }
+  }
+  const changed: string[] = [];
+  const deleted: string[] = [];
+  for (const raw of sandboxPaths) {
+    const rel = normalizeRelPath(raw);
+    if (!rel || rel === "." || rel.startsWith("../")) continue;
+    const abs = path.join(cwd, rel);
+    if (existsSync(abs)) {
+      const ownedSha = otherArtSha.get(rel);
+      if (ownedSha && verifyArtifactDigest(abs, { sha256: ownedSha }).ok) continue;
+      changed.push(rel);
+    } else {
+      if (otherDeleted.has(rel)) continue;
+      deleted.push(rel);
+    }
+  }
+  return {
+    ...(changed.length ? { priorTurnChangedPaths: changed } : {}),
+    ...(deleted.length ? { priorTurnDeletedPaths: deleted } : {}),
+  };
 }
 
 export function invalidateNodeDeliveries(state: FlowMachineState, redispatch: Set<string>, commands: FlowCommand[]): void {

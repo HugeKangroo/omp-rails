@@ -1,5 +1,5 @@
 import { resolveMcpGrant } from "../core/capabilities.ts";
-import { COMPANION_TOOL_NAMES, resolveRoleActiveTools } from "../core/policy.ts";
+import { canRoleDispatch, COMPANION_TOOL_NAMES, resolveRoleActiveTools } from "../core/policy.ts";
 import { ROLE_CAPABILITIES, type HostToolMeta, type RoleCapability, type RolePermissions, type RoleSpec } from "../core/types.ts";
 import { computeScrollWindow, padLeftCell as padCell, wrapPlainText } from "./kit.ts";
 import { resolveActions } from "./overlay-actions.ts";
@@ -26,12 +26,13 @@ function catalog(role: RoleSpec, deps: RoleStudioDeps) {
   const discovered: HostToolMeta[] = (deps.pi?.getAllTools?.() ?? []).filter((t: HostToolMeta) => t.name && !companion.has(t.name));
   const available = discovered.length ? discovered : fallback.map(name => ({ name }));
   const names = [...new Set([...available.map(t => t.name), ...(role.permissions.tools ?? [])])].sort();
-  const effective = (permissions: RolePermissions) => new Set(resolveRoleActiveTools({ ...role, permissions }, available, "foreground"));
-  return { available, names, effective };
+  const previewMode: "foreground" | "stage" = canRoleDispatch(role) ? "foreground" : "stage";
+  const effective = (permissions: RolePermissions) => new Set(resolveRoleActiveTools({ ...role, permissions }, available, previewMode));
+  return { available, names, effective, previewMode };
 }
 
 export async function editPermissions(role: RoleSpec, deps: RoleStudioDeps, scope: string, mode: Mode): Promise<RolePermissions | null> {
-  const ui = deps.ctx.ui, p = role.permissions, { available, names, effective } = catalog(role, deps);
+  const ui = deps.ctx.ui, p = role.permissions, { available, names, effective, previewMode } = catalog(role, deps);
   const groups = mode === "capabilities";
   const converting = !groups && (p.capabilities !== undefined || p.tools === undefined);
   const items = groups ? [...ROLE_CAPABILITIES] : names;
@@ -125,7 +126,10 @@ export async function editPermissions(role: RoleSpec, deps: RoleStudioDeps, scop
           const out = [fg("border", "╭─" + padCell(title + " · " + status, inner) + "─╮")];
           if (showHelp) out.push(...studioHelp("role_tools", inner, kb).map(s => row(s)));
           else {
-            const win = computeScrollWindow(items.length, cursor, Math.max(4, (process.stdout.rows ?? 28) - 12));
+            let hostRows: unknown;
+            try { hostRows = typeof tui?.size === "function" ? tui.size()?.rows : undefined; } catch { hostRows = undefined; }
+            const termRows = Number(hostRows ?? tui?.terminal?.rows ?? process.stdout?.rows ?? 28);
+            const win = computeScrollWindow(items.length, cursor, Math.max(4, (Number.isFinite(termRows) && termRows > 0 ? Math.floor(termRows) : 28) - 12));
             for (let i = win.start; i < win.end; i++) {
               const item = items[i]!, on = selected.has(item);
               out.push(row(`${i === cursor ? "▸" : " "} [${on ? "✓" : " "}] ${label(item)}`, i === cursor ? "accent" : on ? "success" : "dim"));
@@ -134,7 +138,8 @@ export async function editPermissions(role: RoleSpec, deps: RoleStudioDeps, scop
               const current = draft(), previewTools = effective(current === null ? p : permissions(current));
               if (p.tools && !unrestricted) out.push(row("另保留显式工具 " + list(p.tools)));
               const preview = available.map(t => `[${previewTools.has(t.name) ? "✓" : " "}] ${t.name}`).join("  ");
-              for (const s of wrapPlainText("前台预览 · " + preview, inner, 3)) out.push(row(s, "dim"));
+              const previewLabel = previewMode === "stage" ? "专员预览 · " : "前台预览 · ";
+              for (const s of wrapPlainText(previewLabel + preview, inner, 3)) out.push(row(s, "dim"));
             }
             out.push(row(studioFooter(resolveActions("role_tools", kb), inner, dirty()), "dim"));
           }

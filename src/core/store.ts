@@ -2,7 +2,7 @@ export { isSqliteBusyError } from "./store-schema.ts";
 import { appendSettlement, readSettlement, type FlowSettlement } from "./store-settlements.ts";
 import { acquireRunner, ownedRunnerToken, withPublicationLease } from "./store-publication.ts";
 import { cancelWithCleanup, runCancelCheckpointTx } from "./store-cancel.ts";
-import { searchFlowRows, summarySelectClause } from "./store-flow-search.ts";
+import { listSummaryFlowCheckpointsQuery, searchFlowCheckpointsQuery } from "./store-flow-search.ts";
 import { getLatestHandoffQuery, listHandoffsQuery, saveHandoffRow } from "./store-handoff.ts";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -72,6 +72,7 @@ function sleepSyncMs(ms: number): void {
 export class EnhanceStore {
   private db: Database | null = null;
   private roDb: Database | null = null;
+  private roNbDb: Database | null = null;
   private closed = false;
   private readonly presenter = new SyncSettlementPresenter();
 
@@ -82,9 +83,10 @@ export class EnhanceStore {
   close(): void {
     this.closed = true;
     this.presenter.dispose(this.dbPath);
+    try { this.roNbDb?.close(); } catch {}
     try { this.roDb?.close(); } catch {}
     try { this.db?.close(); } catch {}
-    this.roDb = null; this.db = null;
+    this.roNbDb = null; this.roDb = null; this.db = null;
   }
 
   private writeConn(create: boolean, busyTimeoutMs = 5000): Database | null {
@@ -140,6 +142,18 @@ export class EnhanceStore {
 
   private readConn(busyTimeoutMs = 5000): Database | null {
     if (this.closed) return null;
+    if (busyTimeoutMs === 0) {
+      if (this.roNbDb) return this.roNbDb;
+      if (!existsSync(this.dbPath)) return null;
+      try {
+        const nb = new Database(this.dbPath, { readonly: true });
+        nb.exec("PRAGMA busy_timeout = 0;");
+        this.roNbDb = nb;
+        return nb;
+      } catch {
+        return null;
+      }
+    }
     if (this.db || this.roDb) return this.db ?? this.roDb;
     if (!existsSync(this.dbPath)) return null;
     const walPath = `${this.dbPath}-wal`;
@@ -319,7 +333,7 @@ export class EnhanceStore {
   getFlowSettlement(flowId: string, seq: number) { return readSettlement(this.readConn(), flowId, seq); }
   saveJob(job: BackgroundJob): void { const db = this.writeConn(true)!; db.transaction(() => saveJobTx(db, job)).immediate(); }
   reserveBackgroundJob(job: BackgroundJob, ownerStartToken: string | null): { action: "reserved" | "reused"; job: BackgroundJob } {
-    const db = this.writeConn(true)!, inputDigest = job.inputDigest ?? computeJobInputDigest(job.command, job.cwd);
+    const db = this.writeConn(true)!, inputDigest = job.idempotencyKey?.trim() ? (job.inputDigest ?? computeJobInputDigest(job.command, job.cwd)) : (job.inputDigest ?? null);
     return db.transaction(() => reserveBackgroundJobTx(db, { job, ownerStartToken, inputDigest, ts: nowIso(), persistReserved: (j) => this.saveJob(j) })).immediate();
   }
   transitionJobStatus(jobId: string, expectedStatuses: readonly JobStatus[], patch: Parameters<typeof runTransitionJobStatusTx>[3]): BackgroundJob | null {
@@ -568,23 +582,10 @@ export class EnhanceStore {
   }
   listFlowSummaryCheckpoints(limit = 20): PersistedFlowCheckpoint[] {
     const db = this.readConn();
-    if (!db || !hasTable(db, "flow_runs")) return [];
-    const lim = limit > 0 ? limit : 20;
-    const rows = db.query(
-      `SELECT ${summarySelectClause(db, this.db !== null)} FROM flow_runs WHERE status IN ('running', 'waiting_input', 'interrupted', 'failed') `
-      + `OR flow_id IN (SELECT flow_id FROM flow_runs ORDER BY updated_at DESC, rowid DESC LIMIT ?) `
-      + "ORDER BY updated_at DESC, rowid DESC",
-    ).all(lim) as Array<Record<string, unknown>>;
-    const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
-    return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
+    return db ? listSummaryFlowCheckpointsQuery(db, this.db !== null, limit) : [];
   }
   searchFlowCheckpoints(query: string, limit = 200): PersistedFlowCheckpoint[] {
-    const q = query.trim();
-    if (!q) return this.listFlowSummaryCheckpoints(limit);
     const db = this.readConn();
-    if (!db || !hasTable(db, "flow_runs")) return [];
-    const rows = searchFlowRows(db, summarySelectClause(db, this.db !== null), q, limit > 0 ? limit : 200);
-    const steersByFlow = listFlowSteersBatchQuery(db, rows.map((r) => String(r.flow_id)));
-    return rows.map((r) => toFlowCheckpoint(r, steersByFlow.get(String(r.flow_id))));
+    return db ? searchFlowCheckpointsQuery(db, this.db !== null, query, limit) : [];
   }
 }

@@ -240,9 +240,19 @@ export function findJobByIdempotencyKeyQuery(db: Database, hasFullSchema: boolea
   return row ? toJob(row) : null;
 }
 
-export function reserveBackgroundJobTx(db: Database, input: { job: BackgroundJob; ownerStartToken: string | null; inputDigest: string; ts: string; persistReserved?: (job: BackgroundJob) => void }): { action: "reserved" | "reused"; job: BackgroundJob } {
+export function reserveBackgroundJobTx(
+  db: Database,
+  input: {
+    job: BackgroundJob;
+    ownerStartToken: string | null;
+    inputDigest: string | null;
+    ts: string;
+    persistReserved?: (job: BackgroundJob) => void;
+  },
+): { action: "reserved" | "reused"; job: BackgroundJob } {
   const key = input.job.idempotencyKey?.trim() || null, nowMs = Date.parse(input.ts) || Date.now();
   if (key) {
+    const reqDigest = input.inputDigest ?? computeJobInputDigest(input.job.command, input.job.cwd);
     const rows = db.query("SELECT * FROM jobs WHERE idempotency_key = ? AND (? IS NULL OR mandate_id = ?) AND status IN ('running', 'cancelling', 'completed') ORDER BY CASE status WHEN 'cancelling' THEN 0 WHEN 'running' THEN 0 ELSE 1 END, started_at DESC, rowid DESC").all(key, input.job.mandateId ?? null, input.job.mandateId ?? null) as JobRow[];
     for (const rawRow of rows) {
       let existing = toJob(rawRow);
@@ -262,9 +272,9 @@ export function reserveBackgroundJobTx(db: Database, input: { job: BackgroundJob
       }
       if (existing.status === "running" || existing.status === "completed") {
         const existingDigest = existing.inputDigest || computeJobInputDigest(existing.command, existing.cwd);
-        const unbounded = input.inputDigest.startsWith("unbounded:") || existingDigest.startsWith("unbounded:");
+        const unbounded = reqDigest.startsWith("unbounded:") || existingDigest.startsWith("unbounded:");
         const sameRev = input.job.mandateRev === undefined || existing.mandateRev === undefined || existing.mandateRev === input.job.mandateRev;
-        if (!unbounded && existingDigest === input.inputDigest && sameRev) return { action: "reused", job: { ...existing, reused: true } };
+        if (!unbounded && existingDigest === reqDigest && sameRev) return { action: "reused", job: { ...existing, reused: true } };
         if (unbounded && sameRev && existing.command.trim() === input.job.command.trim() && path.resolve(existing.cwd) === path.resolve(input.job.cwd)) {
           if (existing.status === "running") return { action: "reused", job: { ...existing, reused: true } };
           continue;

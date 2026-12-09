@@ -10,8 +10,10 @@ export const retainsRecoveryInputs = (status: string) => recovery.get(status) ==
 export const ACTIVE_FLOW_STATUSES: ReadonlySet<string> = new Set(["running", "waiting_input", "interrupted"]);
 export const DIRECT_RESUME_STATUSES: ReadonlySet<string> = new Set(["interrupted", "failed", "blocked"]);
 export const isActiveFlowStatus = (status: string): boolean => ACTIVE_FLOW_STATUSES.has(status);
-export const isDirectResumableStatus = (status: string): boolean => DIRECT_RESUME_STATUSES.has(status);
-export const isPreviewResumableStatus = (status: string): boolean => status === "waiting_input" || DIRECT_RESUME_STATUSES.has(status);
+export const isDirectResumableStatus = (status: string, origin?: string): boolean =>
+  DIRECT_RESUME_STATUSES.has(status) && (status !== "blocked" || origin === undefined || origin === "blocked");
+export const isPreviewResumableStatus = (status: string, origin?: string): boolean =>
+  status === "waiting_input" || isDirectResumableStatus(status, origin);
 
 // The room maps exhausted budgets and stagnation to "blocked". Only the
 // original blocked state has retained retry inputs.

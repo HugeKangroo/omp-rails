@@ -121,10 +121,11 @@ function writeChanges(input: Publication, verify: () => void): ApplyResult {
     if (fresh.some((c, i) => c !== remaining[i]) || fresh.length !== remaining.length) throw new Error("恢复现场已变化");
     verify();
     const record = undo ? advanceReceipt(cwd, undo, "undoing") : beginApply(cwd, flowId, baseRef, commitSha, input.baseIndexRef);
+    let writeStarted = false;
     try {
       if (!sameUndo(readUndo(cwd, flowId), record)) throw new Error("写入记录已变化");
       verify();
-      if (file) apply(gitRoot, file);
+      if (file) { writeStarted = true; apply(gitRoot, file); }
       const drift = mismatchedPaths(cwd, changes, "after");
       if (drift.length) throw new Error("Post-apply mismatch: " + drift.join(", "));
       assertIndex(gitRoot, input.baseIndexRef, touched);
@@ -133,6 +134,10 @@ function writeChanges(input: Publication, verify: () => void): ApplyResult {
       else advanceReceipt(cwd, record, "applied");
       return { ok: true, mainWorkspaceModified: Boolean(file) };
     } catch (err) {
+      if (!writeStarted && !undo) {
+        try { consumeUndo(cwd, record); } catch { /* Fall back to preserving diagnostic receipt below if cleanup fails. */ }
+        return { ok: false, mainWorkspaceModified: false, error: String(err) };
+      }
       try { advanceReceipt(cwd, record, record.phase, { reason: String(err), observed: observations(cwd, changes) }); }
       catch { /* The original intent remains durable even if recording diagnostics fails. */ }
       return { ok: false, mainWorkspaceModified: true, error: String(err) + "。保留恢复记录，请核对后使用 /flow undo " + flowId };

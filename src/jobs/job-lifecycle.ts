@@ -18,7 +18,7 @@ function signal(target: number, name: NodeJS.Signals) {
 // A synchronous caller can keep its already-exited wrapper unreaped until
 // the next event-loop tick. Require positive evidence that only zombies remain.
 function onlyExited(target: number) {
-  const ps = spawnSync("ps", ["-axo", "pid=,pgid=,stat="], { encoding: "utf8", timeout: 75 });
+  const ps = spawnSync("ps", ["-axo", "pid=,pgid=,stat="], { encoding: "utf8", timeout: 400 });
   if (ps.status !== 0) return false;
   const members = ps.stdout.trim().split("\n").map(row => row.trim().split(/\s+/))
     .filter(([pid, group]) => target < 0 ? Number(group) === -target : Number(pid) === target);

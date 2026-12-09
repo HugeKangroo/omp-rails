@@ -32,7 +32,7 @@ async function stopLive(hub: WorkspaceHub, ws: ManagedWorkspace, flowId: string,
     const snap = ws.room.getSnapshot();
     return snap.flowId === flowId && snap.status === "running";
   };
-  for (let i = 0; i < 40 && isRunning(); i++) await Bun.sleep(25);
+  for (let i = 0; i < 120 && isRunning(); i++) await Bun.sleep(25);
   if (!isRunning()) return confirm();
   // A stop request may outlive the tool call. The room notifies after persisting settlement.
   const off = ws.room.subscribe(() => {
@@ -88,7 +88,7 @@ export async function executeCancelFlow(
       return { cancelled: false, cwd: ws.cwd, flowId: reqFlowId, status: cp.status, reason };
     }
     const confirm = stopReceipt(hub, ws, reqFlowId, sid, "cancel");
-    const tx = cancelStoredFlowCheckpoint(ws, reqFlowId, { expectedStatus: cp?.status, expectedStateVersion: cp?.stateVersion }, { ctx });
+    const tx = cancelStoredFlowCheckpoint(ws, reqFlowId, { expectedStatus: cp?.status, expectedStateVersion: cp?.stateVersion }, { ctx, resolveAllPendingInputs: true });
     if (!tx.checkpoint) throw new Error(tx.reason ?? `Unknown flowId "${reqFlowId}".`);
     if (tx.cancelled) confirm();
     hub.syncGlobalUi(ctx, originWs);

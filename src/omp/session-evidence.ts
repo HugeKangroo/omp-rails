@@ -2,23 +2,23 @@ import { recordDiagnostic } from "../core/diagnostics.ts";
 import { appendLoopGuardNotice } from "../core/loop-guard.ts";
 import { execReadOnlySandboxedBash } from "../core/sandbox.ts";
 import { appendObservationNotice, type ToolResultObservationInput } from "../core/tool-observation.ts";
-import { formatFastVerifyFailure, runProjectFastVerifyChecks } from "../flow/fast-verify.ts";
+import { formatFastVerifyFailure, runProjectFastVerifyChecksAsync } from "../flow/fast-verify.ts";
 import { trackHostToolEvent, type ToolExecutionEvent } from "./host-adapter.ts";
 import { isToolBlock } from "./turn-origin.ts";
 import type { HandoffVerdict, ObservedToolCall } from "../core/types.ts";
 import { evaluateRoleBoundaryViolations } from "../flow/handoff.ts";
 import type { ActiveTurnBindings } from "./session-pool.ts";
 
-export function enforceStageFastVerify(input: {
+export async function enforceStageFastVerify(input: {
   cur: ActiveTurnBindings;
   verdict: HandoffVerdict;
   isConsultation: boolean;
   isProjectTrusted: boolean;
   observedCalls: readonly ObservedToolCall[];
-}): void {
+}): Promise<void> {
   const { cur } = input;
   if (cur.boundaryViolations.length > 0) return;
-  const outcome = runProjectFastVerifyChecks({
+  const outcome = await runProjectFastVerifyChecksAsync({
     cwd: cur.stepCtx.cwd,
     configCwd: cur.stepCtx.projectCwd,
     role: cur.stepCtx.role,
@@ -27,6 +27,7 @@ export function enforceStageFastVerify(input: {
     isProjectTrusted: input.isProjectTrusted,
     baselineSnapshot: cur.baselineSnap,
     observedCalls: input.observedCalls,
+    signal: cur.stepCtx.signal,
     onWarning: (msg) => recordDiagnostic("fast-verify.config", msg, { cwd: cur.stepCtx.cwd }),
   });
   for (const entry of outcome.ran) {
@@ -49,14 +50,14 @@ export function enforceStageFastVerify(input: {
 export function handleStageToolResult(
   cur: ActiveTurnBindings,
   event: ToolResultObservationInput,
-  onLoopEscalate?: (reason: string) => void,
+  onLoopEscalate?: (reason: string, stop?: boolean) => void,
 ): { content: unknown[] } | undefined {
   const obs = appendObservationNotice(event);
   const decision = cur.loopGuard?.observeToolResult(event);
   let nextContent: unknown[] | undefined = obs?.content;
   if (decision && decision.severity !== "none" && decision.notice) {
-    if (decision.severity === "escalate" && decision.reason) {
-      onLoopEscalate?.(decision.reason);
+    if ((decision.severity === "escalate" || decision.severity === "stop") && decision.reason) {
+      onLoopEscalate?.(decision.reason, decision.severity === "stop");
     }
     const base = nextContent ?? (Array.isArray(event?.content) ? event.content : undefined);
     const updated = appendLoopGuardNotice(base, decision.notice);
@@ -154,4 +155,46 @@ export function buildReadOnlySandboxedBashTool(
       return resPayload;
     },
   };
+}
+
+export function sanitizeHostError(raw: string): string {
+  const redacted = raw.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]")
+    .replace(/\b(api[_-]?key|token|secret|password|authorization)\s*([=:])\s*([^\s"',;}\]]+)/gi, "$1$2[REDACTED]")
+    .replace(/(https?:\/\/)([^/@\s:]+):([^/@\s]+)@/gi, "$1[REDACTED]:[REDACTED]@").replace(/\s+/g, " ").trim();
+  return redacted.length > 600 ? `${redacted.slice(0, 599)}…` : redacted;
+}
+
+export function extractSessionHostError(session: any, startIndex = 0): string | null {
+  const inspectMsg = (m: any): string | null => {
+    if (!m || m.stopReason === "aborted") return null;
+    const rawErr = (typeof m.errorMessage === "string" && m.errorMessage.trim()) ? m.errorMessage
+      : (typeof m.error === "string" && m.error.trim()) ? m.error
+      : (typeof m.error?.message === "string" && m.error.message.trim()) ? m.error.message
+      : m.stopReason === "error" ? "Model turn terminated with stopReason=error" : null;
+    return rawErr ? sanitizeHostError(rawErr) : null;
+  };
+  const msgs: any[] = Array.isArray(session?.messages) ? session.messages : [];
+  const floor = Math.max(0, Math.min(startIndex, msgs.length));
+  if (msgs.length > floor || (msgs.length === 0 && startIndex === 0)) {
+    const fromLast = inspectMsg(session?.getLastAssistantMessage?.());
+    if (fromLast) return fromLast;
+  }
+  for (let i = msgs.length - 1; i >= floor; i--) {
+    const m = msgs[i];
+    if (m?.role === "assistant" || m?.stopReason || m?.errorMessage || m?.error) { const hit = inspectMsg(m); if (hit) return hit; }
+  }
+  return null;
+}
+
+export function countActiveAsyncJobs(session: any, hostCtx?: any): number {
+  for (const source of [session, hostCtx]) {
+    if (!source) continue;
+    const snap = source?.getAsyncJobSnapshot?.();
+    if (Array.isArray(snap?.running)) return snap.running.length;
+    if (typeof snap?.running === "number" && Number.isFinite(snap.running)) return Math.max(0, snap.running);
+    if (typeof snap?.active === "number" && Number.isFinite(snap.active)) return Math.max(0, snap.active);
+    const running = source?.asyncJobManager?.getRunningJobs?.();
+    if (Array.isArray(running)) return running.length;
+  }
+  return 0;
 }

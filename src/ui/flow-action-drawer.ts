@@ -122,14 +122,22 @@ export class FlowActionDrawer {
     }
   }
 
-  // The outer overlay supplies one timer. Only an expanded log polls its reader.
+  // The outer overlay supplies one timer. Only an active Flow's expanded log polls its reader.
   tick() {
     const page = this.page;
     if (page?.kind === "output" && page.action?.kind === "log" && !page.busy) {
-      void this.run(page, page.action);
+      const st = this.deps.current(false)?.snap?.status ?? this.item.snap?.status;
+      if (st === "running" || st === "waiting_input") void this.run(page, page.action);
     } else if (page?.kind === "menu") {
       const current = this.deps.current(false);
-      if (!sameTarget(this.item, current) || revision(current) !== this.version) void this.load(current, "任务已刷新");
+      if (!sameTarget(this.item, current)) {
+        void this.load(current, "任务已刷新");
+      } else if (this.item.snap?.status === "running" && current.snap?.status === "running") {
+        this.item = current;
+        this.version = revision(current);
+      } else if (revision(current) !== this.version) {
+        void this.load(current, "任务已刷新");
+      }
     }
   }
 
@@ -156,7 +164,10 @@ export class FlowActionDrawer {
       if (this.writing) return this.fail("上一次操作仍在处理，请稍后核对任务状态。");
       // The host also fences the actual mutation against the persisted target.
       const current = this.deps.current(true);
-      if (!sameTarget(this.item, current) || revision(current) !== this.version) {
+      const stillRunningPause = action.id === "pause"
+        && sameTarget(this.item, current)
+        && current.snap?.status === "running";
+      if (!stillRunningPause && (!sameTarget(this.item, current) || revision(current) !== this.version)) {
         return void this.load(current, "任务已变化，未执行。请重新选择并确认。");
       }
     }
@@ -205,8 +216,9 @@ export class FlowActionDrawer {
 
   render(width: number, fg: (color: string, text: string) => string, maxBodyRows = 14) {
     const page = this.page!, inner = Math.max(8, width - 4);
-    const bodyHeight = Math.max(10, maxBodyRows);
     const actions = this.keys(page);
+    const estFooter = hintRows([...hints(actions, page, true), "999–999/999"], inner);
+    const bodyHeight = Math.max(6, maxBodyRows - Math.max(0, estFooter.length - 1));
     const target = this.item, goal = target.snap?.goal || target.snap?.flowId || "";
     const title = page.kind === "confirm" ? "确认操作"
       : page.kind === "output" ? page.action?.label ?? "操作提示" : "任务操作";

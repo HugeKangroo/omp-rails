@@ -175,6 +175,13 @@ export function aggregatePendingVerification(
       }
       const inferredPath = explicitPath || (() => { const uniq = [...new Set([...checksByKey.values()].filter((v) => normCheckId(v.id) === normCheckId(id) && v.artifactPath).map((v) => normArtPath(v.artifactPath)))].filter(Boolean); return uniq.length === 1 ? uniq[0] : undefined; })();
       const baseKey = checkCompositeKey(id, inferredPath), effVerifierId = rawCheck.verifierId?.trim() || env.nodeId?.trim() || env.fromRole || undefined, obsTag = checkObsTag({ scenario: rawCheck.scenario, verifierId: effVerifierId });
+      const envIsIndependent = isIndependentEnv(env, options?.independentRoles);
+      const isProtectedIndependentEntry = (entry: VerificationCheckItem): boolean =>
+        !envIsIndependent
+        && (
+          entry.id === "independent_verify"
+          || (isIndependentVerifierId(entry.verifierId, options?.independentRoles) && entry.verifierId !== effVerifierId)
+        );
       if (rawCheck.supersedesCheckId?.trim()) {
         const supRaw = rawCheck.supersedesCheckId.trim(), supBase = checkCompositeKey(supRaw, inferredPath), reqScen = normCheckId(rawCheck.scenario ?? "");
         for (const [k, v] of [...checksByKey.entries()]) {
@@ -183,6 +190,8 @@ export function aggregatePendingVerification(
           if (k === supRaw || vBase === supBase || vBase === baseKey || normCheckId(v.id) === normCheckId(supRaw)) {
             const vScen = normCheckId(v.scenario ?? "");
             if (reqScen && vScen && reqScen !== vScen && !normCheckId(supRaw).includes(vScen)) continue;
+            // Non-independent writers can never erase open/failed independent verifier entries via supersedesCheckId.
+            if (isProtectedIndependentEntry(v)) continue;
             checksByKey.delete(k); checkInputDepsByKey.delete(k); checkInputShaByKey.delete(k); inheritedKeys.delete(k);
           }
         }
@@ -191,16 +200,14 @@ export function aggregatePendingVerification(
       let targetKey = baseKey, prev: VerificationCheckItem | undefined;
       if (matching.length > 0) {
         const sameObs = obsTag ? matching.find(([mk, v]) => !writtenThisEnv.has(mk) && checkObsTag(v) === obsTag) : undefined;
-        const singlePrev = matching.length === 1 ? matching[0]![1] : undefined;
         const blockedSelfClear = Boolean(
-          singlePrev && rawCheck.status === "passed"
-          && !isIndependentEnv(env, options?.independentRoles)
-          && (
-            singlePrev.id === "independent_verify"
+          rawCheck.status === "passed"
+          && !envIsIndependent
+          && matching.some(([, cand]) =>
+            cand.id === "independent_verify"
             || (inferredPath && mutatedInThisEnv.has(inferredPath)
-              && isIndependentVerifierId(singlePrev.verifierId, options?.independentRoles)
-              && singlePrev.verifierId !== effVerifierId)
-          ),
+              && isIndependentVerifierId(cand.verifierId, options?.independentRoles)
+              && cand.verifierId !== effVerifierId)),
         );
         if (sameObs) [targetKey, prev] = sameObs;
         else if (!blockedSelfClear && matching.length === 1 && !writtenThisEnv.has(matching[0]![0]) && (inheritedKeys.has(matching[0]![0]) || matching[0]![1].status === "pending")) { [targetKey, prev] = matching[0]!; inheritedKeys.delete(targetKey); }

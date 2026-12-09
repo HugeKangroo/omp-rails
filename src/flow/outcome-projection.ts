@@ -52,6 +52,8 @@ export function collectIndependentRoleIds(
 
 // Superseded repair drafts and earlier rejected critiques stay in stage history,
 // while a completed non-rejected Flow's verification ledger reflects the final accepted rounds.
+// Partition maxReadyRound by mandateRev so a revision resetting repairRound=0 is never dropped
+// by an earlier revision's higher repairRound.
 export function completedStageEnvelopes(
   stages: readonly { stageId?: string; envelope?: HandoffEnvelope | null }[],
 ): HandoffEnvelope[] {
@@ -62,8 +64,8 @@ export function completedStageEnvelopes(
     const match = sid ? REPAIR_STAGE_RE.exec(sid) : null;
     if (!match) continue;
     const round = Number(match[1]);
-    const slot = match[2]!;
-    maxReadyRound.set(slot, Math.max(maxReadyRound.get(slot) ?? -1, round));
+    const slotKey = `${st.envelope.mandateRev ?? 1}:${match[2]!}`;
+    maxReadyRound.set(slotKey, Math.max(maxReadyRound.get(slotKey) ?? -1, round));
   }
   const out: HandoffEnvelope[] = [];
   for (const st of stages) {
@@ -71,7 +73,8 @@ export function completedStageEnvelopes(
     if (!env || env.verdict === "rejected") continue;
     const sid = st.stageId ?? env.stageId;
     const match = sid ? REPAIR_STAGE_RE.exec(sid) : null;
-    if (match && Number(match[1]) < (maxReadyRound.get(match[2]!) ?? -1)) continue;
+    const slotKey = match ? `${env.mandateRev ?? 1}:${match[2]!}` : "";
+    if (match && Number(match[1]) < (maxReadyRound.get(slotKey) ?? -1)) continue;
     out.push(env);
   }
   return out;

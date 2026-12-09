@@ -131,17 +131,25 @@ export function renderRoomCardLines(snapshot: FlowRoomSnapshot, width: number, e
       lines.push(`${fg("border", "│")} ${fg("accent", padLeftCell(`• ${st.roleId} (${st.modelLabel}) [${st.status}] · 工具 ${formatToolCallCountLabel(st.calls)}`, inner))} ${fg("border", "│")}`);
       st.calls.forEach((c: ObservedToolCall, i: number) => {
         const mark = c.executionOutcome === "not_executed" ? "⊘ 未执行(截断)" : c.isError ? "✕" : "✓";
-        lines.push(`${fg("border", "│")} ${padLeftCell(`  ${i + 1}. ${mark} ${c.summary ?? c.toolName}`, inner)} ${fg("border", "│")}`);
+        for (const row of wrapPlainText(`  ${i + 1}. ${mark} ${c.summary ?? c.toolName}`, inner, 4)) {
+          lines.push(`${fg("border", "│")} ${padLeftCell(row, inner)} ${fg("border", "│")}`);
+        }
       });
       if (st.envelope && st.envelope.artifacts.length > 0) {
         const arts = st.envelope.artifacts.map((a) => `${a.path}#${a.sha256.slice(0, 8)} [${a.role}]`).join(", ");
-        lines.push(`${fg("border", "│")} ${fg("muted", padLeftCell(`  📦 ${arts}`, inner))} ${fg("border", "│")}`);
+        for (const row of wrapPlainText(`  📦 ${arts}`, inner, 4)) {
+          lines.push(`${fg("border", "│")} ${fg("muted", padLeftCell(row, inner))} ${fg("border", "│")}`);
+        }
       }
       if (st.envelope?.deletedFiles?.length) {
-        lines.push(`${fg("border", "│")} ${fg("warning", padLeftCell(`  🗑 ${st.envelope.deletedFiles.join(", ")}`, inner))} ${fg("border", "│")}`);
+        for (const row of wrapPlainText(`  🗑 ${st.envelope.deletedFiles.join(", ")}`, inner, 4)) {
+          lines.push(`${fg("border", "│")} ${fg("warning", padLeftCell(row, inner))} ${fg("border", "│")}`);
+        }
       }
       if (st.envelope?.questionsForUser?.length) {
-        lines.push(`${fg("border", "│")} ${fg("warning", padLeftCell(`  ❓ ${st.envelope.questionsForUser.join(" | ")}`, inner))} ${fg("border", "│")}`);
+        for (const row of wrapPlainText(`  ❓ ${st.envelope.questionsForUser.join(" | ")}`, inner, 6)) {
+          lines.push(`${fg("border", "│")} ${fg("warning", padLeftCell(row, inner))} ${fg("border", "│")}`);
+        }
       }
     }
   }

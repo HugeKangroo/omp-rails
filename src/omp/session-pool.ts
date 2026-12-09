@@ -18,7 +18,9 @@ import type {
   ArtifactRecord, ConsultationLocalChecklist, ConsultationRecord, ConsultationSampleProvenance,
   HandoffEnvelope, InspectedArtifactRef, ObservedToolCall, RoleSpec, SupervisorActiveConsultation,
 } from "../core/types.ts";
-import { IMAGE_ARTIFACT_EXT_RE, verifySampleMatchesVideo, VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE } from "../flow/media-check.ts";
+import {
+  IMAGE_ARTIFACT_EXT_RE, verifySampleMatchesVideo, VIDEO_ARTIFACT_EXT_RE, VISUAL_ARTIFACT_EXT_RE,
+} from "../flow/domain-verifiers.ts";
 import type { ExecuteRoleStepResult, FlowObserver, RoleSessionPoolLike, RoleStepContext } from "../flow/orchestrator.ts";
 
 export interface ActiveConsultationState {
@@ -488,31 +490,7 @@ export function startStallWatchdog(input: { timeoutMs?: number; onStall: (idleSe
   return { touch() { if (!stopped) lastActivityMs = Date.now(); }, wasStalled() { return stalledInfo; }, stop() { stopped = true; clearInterval(timer); } };
 }
 
-export function sanitizeHostError(raw: string): string {
-  const redacted = raw.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]")
-    .replace(/\b(api[_-]?key|token|secret|password|authorization)\s*([=:])\s*([^\s"',;}\]]+)/gi, "$1$2[REDACTED]")
-    .replace(/(https?:\/\/)([^/@\s:]+):([^/@\s]+)@/gi, "$1[REDACTED]:[REDACTED]@").replace(/\s+/g, " ").trim();
-  return redacted.length > 600 ? `${redacted.slice(0, 599)}…` : redacted;
-}
-
-export function extractSessionHostError(session: any): string | null {
-  const inspectMsg = (m: any): string | null => {
-    if (!m || m.stopReason === "aborted") return null;
-    const rawErr = (typeof m.errorMessage === "string" && m.errorMessage.trim()) ? m.errorMessage
-      : (typeof m.error === "string" && m.error.trim()) ? m.error
-      : (typeof m.error?.message === "string" && m.error.message.trim()) ? m.error.message
-      : m.stopReason === "error" ? "Model turn terminated with stopReason=error" : null;
-    return rawErr ? sanitizeHostError(rawErr) : null;
-  };
-  const fromLast = inspectMsg(session?.getLastAssistantMessage?.());
-  if (fromLast) return fromLast;
-  const msgs: any[] = Array.isArray(session?.messages) ? session.messages : [];
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    if (m?.role === "assistant" || m?.stopReason || m?.errorMessage || m?.error) { const hit = inspectMsg(m); if (hit) return hit; }
-  }
-  return null;
-}
+export { countActiveAsyncJobs, extractSessionHostError, sanitizeHostError } from "./session-evidence.ts";
 
 export function isolateModelRegistry<T>(registry: T): T {
   if (!registry || typeof registry !== "object") return registry;
@@ -547,19 +525,6 @@ export function createChildSettingsProxy(rawSettings: any): any {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-}
-
-export function countActiveAsyncJobs(session: any, hostCtx?: any): number {
-  for (const source of [session, hostCtx]) {
-    if (!source) continue;
-    const snap = source?.getAsyncJobSnapshot?.();
-    if (Array.isArray(snap?.running)) return snap.running.length;
-    if (typeof snap?.running === "number" && Number.isFinite(snap.running)) return Math.max(0, snap.running);
-    if (typeof snap?.active === "number" && Number.isFinite(snap.active)) return Math.max(0, snap.active);
-    const running = source?.asyncJobManager?.getRunningJobs?.();
-    if (Array.isArray(running)) return running.length;
-  }
-  return 0;
 }
 
 export { extractSessionUsage } from "./session-usage.ts";

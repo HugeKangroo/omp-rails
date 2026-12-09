@@ -1,10 +1,12 @@
 import type { FlowCommand, FlowEvent, FlowMachineState } from "../core/graph-types.ts";
-import type { HandoffEnvelope, Mandate } from "../core/types.ts";
+import type { FlowRunResult, FlowStepResult, HandoffEnvelope, Mandate } from "../core/types.ts";
 import { bindLiveAssertions } from "./check-assertions.ts";
-import { mergeCompletion } from "./delivery.ts";
+import { recordFlowSettledToDecisionTrail } from "./decision-trail.ts";
+import { finishFlowDelivery, mergeCompletion } from "./delivery.ts";
 import type { ExecuteFlowGraphInput } from "./executor.ts";
-import { runDeterministicGate } from "./executor-gate.ts";
+import { reconcileStoreHandoffUsage, runDeterministicGate } from "./executor-gate.ts";
 import { prepareNodeMerge } from "./swarm-workspace.ts";
+import { resolveFlowDeliveryEnvelope } from "./work-packages.ts";
 
 type Command = Extract<FlowCommand, { type: "RUN_GATE_NODE" | "RUN_MERGE_NODE" }>;
 type Completion = Extract<FlowEvent, { type: "GATE_COMPLETED" | "MERGE_COMPLETED" }> & { handoff: HandoffEnvelope };
@@ -38,5 +40,32 @@ export async function executeCandidateCommand(
   return {
     type: "GATE_COMPLETED", nodeId, stageId, passed: gate.passed, evidence: gate.evidence, handoff: gate.handoff,
     ...(gate.feedback ? { feedback: gate.feedback } : {}),
+  };
+}
+
+export async function finalizeFlowRunResult(
+  input: ExecuteFlowGraphInput,
+  rawState: FlowMachineState,
+  steps: FlowStepResult[],
+  workspace: Parameters<typeof finishFlowDelivery>[3],
+): Promise<FlowRunResult & { finalState: FlowMachineState }> {
+  if (reconcileStoreHandoffUsage(rawState, input.store, input.mandate.id) && rawState.status !== "completed") {
+    input.onStateChange?.(rawState);
+  }
+  const finalEnvelope = resolveFlowDeliveryEnvelope(rawState, input.store, input.initialHandoff);
+  const hasActiveMerge = rawState.spec.nodes.some((n) => n.kind === "merge" && rawState.nodes[n.id]?.status !== "skipped");
+  const state = await finishFlowDelivery(input, rawState, finalEnvelope, hasActiveMerge ? null : workspace);
+  const resultStatus: FlowRunResult["status"] =
+    state.status === "completed" || state.status === "waiting_input" || state.status === "interrupted" || state.status === "rejected_max_rounds" ||
+    state.status === "stagnated" || state.status === "blocked" || state.status === "violation" || state.status === "aborted_by_supervisor" || state.status === "cancelled"
+      ? state.status : "failed";
+  recordFlowSettledToDecisionTrail(input.store, input.cwd, input.flowId, resultStatus, state, finalEnvelope);
+  return {
+    status: resultStatus, cwd: input.cwd, steps, finalEnvelope, finalState: state,
+    ...(resultStatus === "completed" && state.netChangedFiles ? { netChangedFiles: state.netChangedFiles } : {}),
+    ...(state.mergedRef ? { mergedRef: state.mergedRef } : {}),
+    ...(state.mergedCommitSha ? { mergedCommitSha: state.mergedCommitSha } : {}),
+    ...(state.mainWorkspaceModified !== undefined ? { mainWorkspaceModified: state.mainWorkspaceModified } : {}),
+    ...(state.reason ? { reason: state.reason } : {}),
   };
 }

@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import path from "node:path";
+import { checkRoleExitSatisfiability } from "../core/authority.ts";
 import { bindConfigDir, configFileIdentity, configPath, replaceConfig, withConfigLocks } from "../core/config-write.ts";
-import { isInternalRole } from "../core/policy.ts";
+import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
 import type { RoleSpec } from "../core/types.ts";
 import { inferRoleSource, roleConfigRoot, roleDefinitions } from "./role-files.ts";
 import { parseRoleYaml, ROLE_ID_PATTERN } from "./serializer.ts";
@@ -144,6 +145,12 @@ export function writeRole(id: string, dir: string, text: string, options?: {
     const target = migrate ? file.slice(0, -4) + ".yaml" : file;
     const role = parseRoleYaml(text, source, target);
     if (options?.visibleOnly && isInternalRole(role)) throw new Error("Role Studio cannot mark user-visible roles as internal: true.");
+    if (!isInternalRole(role)) {
+      const sat = checkRoleExitSatisfiability(role, canRoleDispatch(role) ? "foreground" : "stage");
+      if (!sat.ok) {
+        throw new Error(`角色 "${role.id}" 的权限配置无法满足出口契约：${sat.reasons.join("；")}`);
+      }
+    }
     replaceConfig(target, text, check);
     if (migrate) {
       if (JSON.stringify(version(file)) !== before) throw new Error("旧版角色文件已变更，保留原文件 · " + file);

@@ -129,16 +129,17 @@ export class ForegroundTurns {
     const evidence = readTurnEvidence(event, ctx);
     const explicit = evidence.origin;
     const branch = branchBoundary(evidence.branch);
-    let kind: ForegroundTurnKind;
-    if (previous?.kind === "btw") kind = "btw";
-    else if (previous?.phase === "active" && previous.kind === "unknown" && !before && explicit === "extension") kind = "unknown";
-    else if (previous?.kind === "advisor" && explicit) kind = "advisor";
-    else if (explicit) kind = explicit;
-    else if (before && (
+    const freshHumanBefore = Boolean(before && (
       (before.inputId && before.inputId !== previous?.inputId)
       || (branch.atUser && branch.key !== previous?.branchKey)
       || (!previous && !branch.key && before.prompt)
-    )) kind = "human";
+    ));
+    let kind: ForegroundTurnKind;
+    if (previous?.phase === "active" && previous.kind === "btw" && !freshHumanBefore) kind = "btw";
+    else if (previous?.phase === "active" && previous.kind === "unknown" && !before && explicit === "extension") kind = "unknown";
+    else if (previous?.kind === "advisor" && explicit) kind = "advisor";
+    else if (explicit) kind = explicit;
+    else if (freshHumanBefore) kind = "human";
     else if (previous?.phase === "active") kind = previous.kind;
     else if (previous?.kind === "human_retry") kind = "human_retry";
     else kind = "unknown";
@@ -155,9 +156,9 @@ export class ForegroundTurns {
     const previous = this.turns.get(id);
     let kind: ForegroundTurnKind;
     if (isBtwMessage(m)) kind = "btw";
+    else if (isUserMessage(m)) kind = "human";
     else if (previous?.kind === "btw") return;
     else if (isAdvisorMessage(m)) kind = "advisor";
-    else if (isUserMessage(m)) kind = "human";
     else if (previous?.kind === "advisor" || (previous?.phase === "active" && previous.kind === "unknown")) return;
     else if (isExtensionWakeupMessage(m)) kind = "extension";
     else if (customType(m) === "omp-enhance-skill") kind = "human";

@@ -6,6 +6,7 @@ import { isRoleReadOnly } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import type { EvidenceContractSpec, ExpectedCoverageSpec, HandoffEnvelope, Mandate, RoleSpec, VerificationScope } from "../core/types.ts";
 import { computeAncestorMap } from "./graph.ts";
+import { verifyCommitPath } from "./git-delivery.ts";
 import { verifyAcceptanceDeliverables, verifyDeliverableCoverage, verifyEvidenceGapConsistency } from "./handoff-coverage.ts";
 import { formatNodeBrief } from "./workflow.ts";
 
@@ -87,12 +88,12 @@ export function evaluateMandateCompletionGuard(store: EnhanceStore, mandateId: s
 
 const PRESENTATION_STOPWORDS = new Set([
   "write", "written", "report", "reported", "output", "print", "printed", "publish", "published", "render", "rendered",
-  "display", "show", "format", "formatted", "formatting", "style", "styled", "all", "capitals", "capital", "uppercase",
-  "lowercase", "markdown", "json", "csv", "tsv", "html", "yaml", "xml", "table", "bullet", "bullets", "prefix", "suffix",
+  "display", "show", "format", "formatted", "formatting", "style", "styled", "all", "capitals", "capital",
+  "bullet", "bullets", "prefix", "suffix",
   "header", "title", "pretty", "indent", "with", "in", "the", "a", "an", "to", "as", "of", "for", "and", "by", "into", "from", "please",
 ]);
 const PRESENTATION_AFFIX_RE = /\b(?:with\s+)?[a-z0-9_$-]+\s+(?:prefix|suffix)\b/gi;
-const CJK_PRESENTATION_RE = /全大写|全小写|大写|小写|格式|排版|样式|输出|写入|打印|展示|汇报|前缀|后缀|标题|表格|请|把|将|中|的|为|成|以/g;
+const CJK_PRESENTATION_RE = /格式|排版|样式|输出|写入|打印|展示|汇报|前缀|后缀|标题|请|把|将|中|的|为|成|以/g;
 
 function extractOrderedSemanticTokens(text: string): string[] {
   const cleaned = text.toLowerCase().replace(PRESENTATION_AFFIX_RE, " ").replace(CJK_PRESENTATION_RE, " ");
@@ -106,14 +107,19 @@ function extractOrderedSemanticTokens(text: string): string[] {
 }
 const sameTokenSeq = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
 
-export function isNodeValidlyReused(state: FlowMachineState, nodeId: string, targetRev: number): boolean {
+export function isNodeValidlyReused(state: FlowMachineState, nodeId: string, targetRev: number, verificationCwd?: string): boolean {
   const att = (state.reuseAttestations ?? []).find((a) => a.nodeId === nodeId && a.toRev === targetRev && a.reason.trim().length > 0);
   if (!att) return false;
-  const ho = state.nodes[nodeId]?.lastHandoff;
+  const rt = state.nodes[nodeId];
+  const ho = rt?.lastHandoff;
   const shaEntries = Object.entries(att.artifactShas);
   if (shaEntries.length === 0 && (ho?.externalSources?.length ?? 0) === 0) return false;
+  const checkDir = rt?.worktreePath ?? verificationCwd ?? state.cwd;
   for (const [rel, expectedSha] of shaEntries) {
-    if (!verifyArtifactDigest(path.resolve(state.cwd, rel), { sha256: expectedSha }).ok) return false;
+    const okDisk = verifyArtifactDigest(path.resolve(checkDir, rel), { sha256: expectedSha }).ok;
+    const okCommit = !okDisk && Boolean(rt?.commitSha)
+      && verifyCommitPath(state.cwd, rt!.commitSha!, rel, { sha256: expectedSha }) === null;
+    if (!okDisk && !okCommit) return false;
   }
   if (att.fromGoal !== undefined && att.toGoal !== undefined) {
     if (!sameTokenSeq(extractOrderedSemanticTokens(att.fromGoal), extractOrderedSemanticTokens(att.toGoal))) return false;
@@ -123,12 +129,12 @@ export function isNodeValidlyReused(state: FlowMachineState, nodeId: string, tar
   return true;
 }
 
-export function collectStaleMandateRootNodeIds(state: FlowMachineState, targetRev: number, extraStaleNodeId?: string): string[] {
+export function collectStaleMandateRootNodeIds(state: FlowMachineState, targetRev: number, extraStaleNodeId?: string, verificationCwd?: string): string[] {
   const ancMap = computeAncestorMap(state.spec.nodes), stale = new Set<string>();
   for (const id of state.nodeOrder) {
     const rt = state.nodes[id];
     if (!rt || rt.status === "skipped") continue;
-    if (id === extraStaleNodeId || (rt.lastHandoff && rt.lastHandoff.mandateRev < targetRev && !isNodeValidlyReused(state, id, targetRev))) stale.add(id);
+    if (id === extraStaleNodeId || (rt.lastHandoff && rt.lastHandoff.mandateRev < targetRev && !isNodeValidlyReused(state, id, targetRev, verificationCwd))) stale.add(id);
   }
   return [...stale].filter((id) => ![...(ancMap.get(id) ?? [])].some((a) => stale.has(a)));
 }
@@ -200,7 +206,7 @@ export function finalizeMandateOrBlockState(state: FlowMachineState, store: Enha
   const guard = evaluateMandateCompletionGuard(store, mandateId, finalEnvelope);
   if (!guard.ok) return { ...state, status: "blocked", reason: guard.feedback };
   if (guard.latestMandate) {
-    const staleAncs = collectStaleMandateRootNodeIds(state, guard.latestMandate.rev);
+    const staleAncs = collectStaleMandateRootNodeIds(state, guard.latestMandate.rev, undefined, verificationCwd);
     if (staleAncs.length > 0) return { ...state, status: "blocked", reason: `Upstream node(s) [${staleAncs.join(", ")}] hold unattested receipts older than Mandate rev ${guard.latestMandate.rev}.` };
   }
   const excluded = excludedBatchNodes(state);
