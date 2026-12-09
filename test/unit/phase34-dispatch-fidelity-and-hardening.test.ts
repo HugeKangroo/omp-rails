@@ -219,8 +219,9 @@ describe("Phase 34: Execution Fidelity, Isolation, Work-Package Delegation & Pha
       expect(after.has(".omp/sessions/runtime.json")).toBe(false);
 
       const mandate = store.upsertMandate({ goal: `Deliver ${skillRel}`, acceptance: [`Deliver ${skillRel}`] });
+      const skillRole = makeDevRole({ permissions: { ...makeDevRole().permissions, grantedPaths: [skillRel] } });
       const env = createAndVerifyHandoff({
-        store, cwd, role: makeDevRole(), mandate, verdict: "ready", summary: "Delivered skill",
+        store, cwd, role: skillRole, mandate, verdict: "ready", summary: "Delivered skill",
         artifactPaths: [skillRel], baselineSnapshot: before, baselineConfigSnapshot: beforeInt, enforceConfigIntegrity: true,
         observedCalls: [{ toolCallId: "tc-w1", toolName: "write", isError: false, touchedPaths: [skillRel], timestamp: TS }],
         verificationScope: { checked: ["skill created"], checks: [{ id: "document", status: "passed", artifactPath: skillRel, evidenceRef: "tc-w1" }] },

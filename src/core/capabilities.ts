@@ -84,6 +84,9 @@ export function isHostToolPermitted(
   }
   if (readOnly) return cap !== "unknown" && READONLY_CAPABILITIES.has(cap);
   if (dispatch) return cap !== "unknown" && READONLY_CAPABILITIES.has(cap);
+  // Background stages never inherit global state_mutate tools (manage_skill/learn/memory_edit/retain)
+  // unless explicitly granted in the role's tools or capabilities.
+  if (mode === "stage" && cap === "state_mutate") return false;
   return true;
 }
 

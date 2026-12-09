@@ -28,7 +28,14 @@ export function docPatternAlternatives(pattern: string): string[] | null {
   return [...result];
 }
 
+function isProjectSkillPattern(pattern: string): boolean {
+  const norm = normalizeScopeGlob(pattern).toLowerCase();
+  return /(?:^|\/)\.omp\/skills(?:\/|$)/.test(norm)
+    || singleGlobsMayOverlap(norm, ".omp/skills/**");
+}
+
 function isInstructionPattern(pattern: string): boolean {
+  if (isProjectSkillPattern(pattern)) return true;
   const base = path.posix.basename(pattern), lower = base.toLowerCase();
   return instructionNames.some(name => matchesGlobList(name, [base]))
     || instructionNamesLower.some(name => matchesGlobList(name, [base]) || matchesGlobList(name, [lower]));

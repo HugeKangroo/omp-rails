@@ -82,15 +82,13 @@
 ## 5. 现状与已识别缺口（2026-12-09 基线 `601f14b`）
 
 ### 已落地能力
-- **后台防污染隔离**：受管专员会话强制 `advisor=false`、`memory=off`、`autolearn=off`（[session-pool.ts](../src/omp/session-pool.ts)），前台总控与只读角色已拦截 `manage_skill`/`learn`/`memory_edit`/`retain`/`context_notes`/`new_context`（[policy.ts](../src/core/policy.ts)、[capabilities.ts](../src/core/capabilities.ts)）。
-- **指令文件真人审批与漂移提示**：[doc-approval.ts](../src/core/doc-approval.ts) 与 [doc-drift.ts](../src/core/doc-drift.ts) 将 `AGENTS.md`、`CLAUDE.md`（不区分大小写，含符号链接/花括号展开防绕过）与 `requireApproval: true` 文档强制划入人工审批，交付后提示非阻断 `docDrift`，配套 [doc-sync](../skills/doc-sync/SKILL.md) 执行证据化同步。
+- **后台防污染隔离**：受管专员会话强制 `advisor=false`、`memory=off`、`autolearn=off`（[session-pool.ts](../src/omp/session-pool.ts)），前台总控、只读角色及**默认后台可写专员**均已彻底屏蔽 `manage_skill`/`learn`/`memory_edit`/`retain`/`context_notes`/`new_context`（除非角色 YAML 显式授权，见 [capabilities.ts](../src/core/capabilities.ts) 与 [policy.ts](../src/core/policy.ts)）。
+- **指令文件与项目 Skill 强审批边界**：[doc-approval.ts](../src/core/doc-approval.ts)、[doc-drift.ts](../src/core/doc-drift.ts)、[policy.ts](../src/core/policy.ts) 与 [fs.ts](../src/core/fs.ts) 将 `AGENTS.md`、`CLAUDE.md`、`.omp/skills/**`（不区分大小写，含符号链接/花括号防绕过）与 `requireApproval: true` 文档统一纳入人工审批边界；后台专员未经批准写 `.omp/skills/**` 自动触发断点人工授权暂停，交付后提示非阻断 `docDrift`，配套 [doc-sync](../skills/doc-sync/SKILL.md) 执行证据化同步与受控初始化提案（脚本与单一真源文档优先，默认不生成 Skill）。
+- **零成本项目知识库确定性体检（批次 B）**：[knowledge-audit.ts](../src/core/knowledge-audit.ts) 提供零 LLM 成本只读体检（`/coord audit`），检查 `AGENTS.md` 缺失/行数膨胀、Markdown 相对路径死链与越界链接、根目录散落野文档，并对已有 `.omp/skills/` 做纯防守只读卫生检查（缺 frontmatter、超长、近亲重复）。
 - **内置 SOP 克制原则**：`skills/` 下 6 个内置技能（`doc-sync`、`grill-me`、`interrogate`、`reframe`、`sharpen`、`unslop`）全部为无法脚本化的人机思考/交互 SOP，且均声明 `disable-model-invocation: true`。
 - **执行可靠性基座（Batch 1–2）**：工具 Schema 完整字段说明（TypeBox 实盘验证）、通用冷启动 `<project-orientation>`（[orientation.ts](../src/core/orientation.ts)）、盲审新文件/非 Git 预览（[blind-critique.ts](../src/flow/blind-critique.ts)）、可恢复交接纠偏（[flow-payload.ts](../src/omp/flow-payload.ts)）、确定性空转检测与提前 `brainModel` 热升档（[loop-guard.ts](../src/core/loop-guard.ts)），以及已信任项目按需 `fastVerifyCommands`（[fast-verify.ts](../src/flow/fast-verify.ts)）。
 
 - **极简意图设置与统一严格档位（批次 A）**：[package.json](../package.json) 面向用户仅暴露 5 项意图级全局设置（`defaultRole`、`rigor`、`brainModel`、`workerModel`、`flowMaxCostUsd`），`rigor`（`fast` / `balanced` / `strict`）统一派生盲审、返修、督导延迟、升档阈值与 `StageLoopGuard` 敏感度，历史细粒度工程键仍兼容底层 JSON 覆盖；[coordinator.yaml](../roles/coordinator.yaml) 提示词同步瘦身。
 
 ### 明确缺口（后续按优先级补齐，当前不得宣称已具备）
-1. **后台可写专员 `state_mutate` 与 `.omp/skills/**` 尚有治理漏口**：[capabilities.ts](../src/core/capabilities.ts#L87) 对未声明工具白名单的可写专员（如默认 `worker`）仍默认放行 `manage_skill`/`learn`/`memory_edit`/`retain`，且 `.omp/skills/**` 尚未与 `AGENTS.md`/`CLAUDE.md` 一并纳入默认强审批边界（批次 B 目标）。
-2. **缺少零成本的项目知识库确定性体检器**：尚未提供确定性脚本/工具只读扫描 `AGENTS.md` 行数膨胀、文档内路径死链、规则外野文档散落、以及已有 `.omp/skills/` 的格式/重名/近亲重复（批次 B 目标）。
-3. **缺少面向任意业务项目的受控规范初始化与主动维护提案**：当前 `doc-sync` 仅覆盖交付后的被动手动同步，尚未提供“扫描项目 → 聚焦对齐 1 轮 → 优先沉淀脚本与单一真源文档 → 生成极简 `AGENTS.md` 地图与 `.omp/plugin-overrides.json` 提案 → 真人审批落盘”的完整闭环（批次 B 目标）。
-4. **真实云端多档模型实测尚缺**：现有全量单测与 5 场景 `check:e2e` 为确定性本地/RPC 门禁；不同档位真实模型（含纯次级模型与强模型）在默认与 `strict` 档位下的实际表现尚待对照实测。
+1. **真实云端多档模型实测尚缺**：现有全量单测与 5 场景 `check:e2e` 为确定性本地/RPC 门禁；不同档位真实模型（含纯次级模型与强模型）在 `fast` / `balanced` / `strict` 档位下的实际表现尚待对照实测。

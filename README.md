@@ -132,7 +132,7 @@ omp
 
 | 命令 | 用途 |
 | --- | --- |
-| `/coord` | 开启/关闭总秘书：`/coord` 开启；`/coord off` 退回原版 OMP；`/coord status` 查当前项目概览；`/coord trust`（或 `untrust`）管理当前项目级配置信任 |
+| `/coord` | 开启/关闭总秘书：`/coord` 开启；`/coord off` 退回原版 OMP；`/coord status` 查当前项目概览；`/coord audit` 零成本只读体检项目文档与规范；`/coord trust`（或 `untrust`）管理当前项目级配置信任 |
 | `/role` | 专员配置工作台：`/role` 打开面板（`↑↓/jk` 选择、`Enter` 编辑模型/工具草稿、`p` 切换内置特化包、`d` 删除、`?` 帮助、`Esc` 逐级安全退出）；`/role list`、`/role show <id>` 文本查看 |
 | `/flow` | 当前项目独立全屏任务台（`1 当前` / `2 动态` / `3 历史` 三页签，打开首屏直接聚焦当前活跃任务及其专员）。默认用 ↑↓ 或 j/k 浏览、Tab 切页签、Enter 查看详情、d 查看轨迹、p 暂停运行中任务、F5/r 续跑可恢复任务、a 打开抽屉（查看待答原文、diff 与日志，或确认暂停、恢复、补验、应用与撤回）、/ 搜索、? 查看帮助。Esc 逐层返回，q 在浏览时关闭面板，后台继续运行。详情内 Ctrl+X 后按 y 确认中止，默认放弃。单会话专注当前项目、最多保持 1 个未收口活跃任务（其他项目请在新 OMP 窗口打开）。主会话输入 `/pause` 在有本窗运行中 Flow 时落盘暂停并释放主会话（无运行中 Flow 时原样放行给 OMP 原生冻结屏，可用 `/pause --freeze` 强制原生冻结）；主会话按 F5（跟随 `app.retry` 改键）在无主会话失败回合时自动续跑当前项目可恢复 Flow（遇需真人拍板的待答问题不跳过）。亦可用 `/flow status`、`/flow pause [flowId]`、`/flow cancel <flowId>` |
 
@@ -140,7 +140,7 @@ omp
 
 ## 显式技能
 
-`/coord skill list` 列出内置技能。交付摘要中的 `docDrift` 是非阻断的文档核对提示。需要同步时，显式运行 `/coord skill doc-sync`，按已验收变更更新普通文档。涉及根目录或子目录的 `AGENTS.md`、`CLAUDE.md` 时，先看最小 diff 提案，确认后才写入。
+`/coord skill list` 列出内置技能；`/coord audit` 可零费用只读检查当前项目的 `AGENTS.md` 行数、文档路径死链、根目录野文档与已有 `.omp/skills/` 重复堆积。交付摘要中的 `docDrift` 是非阻断的文档核对提示。需要同步文档或受控初始化项目规范时，显式运行 `/coord skill doc-sync`：优先沉淀可复现脚本与单一真源文档，涉及 `AGENTS.md`、`CLAUDE.md` 或 `.omp/skills/**` 时先看最小 diff 提案，确认后才写入。
 
 受信任项目可在 `.omp/plugin-overrides.json` 中用 `docSyncRules` 指定哪些变更对应哪些文档。[配置示例与提示字段](docs/protocol-and-roles.md#文档同步提示)
 

@@ -306,6 +306,18 @@ export function isConfigIntegrityPath(relPath: string): boolean {
     || norm === ".omp/roles"
     || norm.startsWith(".omp/roles/");
 }
+export function isProjectSkillPath(relPath: string): boolean {
+  const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
+  return norm === ".omp/skills" || norm.startsWith(".omp/skills/");
+}
+export function hasExplicitSkillWriteGrant(permissions: Pick<RolePermissions, "grantedPaths" | "writable">, relPath: string): boolean {
+  const norm = normalizeRelPath(relPath);
+  if (permissions.grantedPaths?.some((p) => normalizeRelPath(p) === norm)) return true;
+  return Boolean(permissions.writable?.some((g) => {
+    const lead = normalizeRelPath(g).replace(/\/\*.*$/, "");
+    return isProjectSkillPath(lead) && matchesGlobList(norm, [g]);
+  }));
+}
 export function snapshotConfigIntegrity(cwd: string): Map<string, SnapshotEntry> {
   const integrity = new Map<string, SnapshotEntry>(), nowMs = Date.now();
   for (const relFile of [".omp/plugin-overrides.json", ".omp/enhance.yaml", ".omp/enhance.yml"]) {
@@ -346,10 +358,13 @@ export function findBoundaryViolations(input: FindBoundaryViolationsInput): stri
   if (input.beforeIntegrity) { const d = diffSnapshots(input.beforeIntegrity, input.afterIntegrity ?? snapshotConfigIntegrity(input.cwd)); for (const p of [...d.added, ...d.modified, ...d.deleted]) violations.add(p); }
   const prot = input.permissions.protected ?? [], writ = input.permissions.writable;
   const granted = input.permissions.grantedPaths?.length ? new Set(input.permissions.grantedPaths.map(normalizeRelPath)) : null;
-  if (!prot.length && writ === undefined) return [...violations].sort();
   const diff = diffSnapshots(input.before, input.after ?? snapshotWorkspace(input.cwd));
   for (const rel of [...diff.added, ...diff.modified, ...diff.deleted]) {
     if (granted?.has(normalizeRelPath(rel))) continue;
+    if (isProjectSkillPath(rel)) {
+      if (!hasExplicitSkillWriteGrant(input.permissions, rel)) violations.add(rel);
+      continue;
+    }
     if (prot.length && matchesGlobList(rel, prot)) { violations.add(rel); continue; }
     if (writ !== undefined && (writ.length === 0 || !matchesGlobList(rel, writ))) violations.add(rel);
   }

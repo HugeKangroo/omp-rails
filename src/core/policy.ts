@@ -8,9 +8,10 @@ import path from "node:path";
 import type { ConsultationRecord, HostToolMeta, ObservedToolCall, RoleSpec, SupervisorActiveTool } from "./types.ts";
 import { extractExternalSourcesFromTool, extractSubagentReceiptMeta, extractTruncationMeta } from "./external-sources.ts";
 import {
-  captureReadToolDigests, computeSnapshotFingerprint, DEFAULT_SKIP_DIRS, isConfigIntegrityPath, isExplicitBashWriteTarget,
-  matchesGlobList, resolveSafeTargetRealpath, resolveWorkspaceRealpath,
-  snapshotConfigIntegrity, snapshotSinglePathSync, snapshotWorkspace, type SnapshotEntry,
+  captureReadToolDigests, computeSnapshotFingerprint, DEFAULT_SKIP_DIRS, hasExplicitSkillWriteGrant,
+  isConfigIntegrityPath, isExplicitBashWriteTarget, isProjectSkillPath, matchesGlobList,
+  resolveSafeTargetRealpath, resolveWorkspaceRealpath, snapshotConfigIntegrity, snapshotSinglePathSync,
+  snapshotWorkspace, type SnapshotEntry,
 } from "./fs.ts";
 import { checkStageHygieneGuard, classifyHostTool, hostToolName, isHostToolPermitted, isPhysicallyReadOnlyTurn, roleAllowsMcp, roleHasLocalMutationCapability, type StageGuardContext } from "./capabilities.ts";
 import { expandBraceAlternatives, isWriteTargetPatternContainedIn } from "./glob-scope.ts";
@@ -210,6 +211,9 @@ function validateWriteTarget(cwd: string, rawTarget: string, role: RoleSpec, mod
     }
     if (resolved.relPath !== "" && !isExistingDir(resolved.resolvedPath)) {
       if (grantedPaths?.includes(resolved.relPath)) return { block: false };
+      if (mode === "stage" && isProjectSkillPath(resolved.relPath) && !hasExplicitSkillWriteGrant(role.permissions, resolved.relPath)) {
+        return { block: true, reason: `Path "${resolved.relPath}" is protected for role "${role.id}" (project skills require explicit user approval).` };
+      }
       if (matchesGlobList(resolved.relPath, protectedGlobs)) return { block: true, reason: `Path "${resolved.relPath}" is protected for role "${role.id}".` };
       if (writable && !matchesGlobList(resolved.relPath, writable)) return { block: true, reason: `Path "${resolved.relPath}" is outside the writable globs for role "${role.id}".` };
       return { block: false };
@@ -230,6 +234,9 @@ function validateWriteTarget(cwd: string, rawTarget: string, role: RoleSpec, mod
   const subRoot = resolvedBase.relPath;
   if (subRoot && (subRoot === ".omp" || isConfigIntegrityPath(subRoot))) {
     return { block: true, reason: `Target "${rawTarget}" overlaps protected host configuration path "${subRoot}".` };
+  }
+  if (mode === "stage" && subRoot && isProjectSkillPath(subRoot)) {
+    return { block: true, reason: `Target "${rawTarget}" overlaps protected path ".omp/skills/**" for role "${role.id}" (project skills require explicit user approval).` };
   }
   if (!subRoot) {
     if (!hasExplicitBoundary) return { block: false };

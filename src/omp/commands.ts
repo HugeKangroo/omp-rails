@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { canRoleDispatch, isInternalRole } from "../core/policy.ts";
+import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { getReadOnlyIsolationMode } from "../core/sandbox.ts";
 import { formatStageTranscriptPreview, listFlowTranscriptFiles } from "../core/transcript.ts";
 import { auditDecisionTrail, formatDecisionTrail, getDecisionTrailPath } from "../flow/decision-trail.ts";
@@ -185,7 +186,7 @@ export function registerEnhanceCommands(
   };
 
   pi.registerCommand("coord", {
-    description: "开启或退出 SuperAgent 总秘书模式 (/coord, /coord off, /coord status, /coord skill, /coord btw, /coord trust).",
+    description: "开启或退出 SuperAgent 总秘书模式 (/coord, /coord off, /coord status, /coord audit, /coord skill, /coord btw, /coord trust).",
     getArgumentCompletions: (prefix: string) => {
       if (/^(?:trust|untrust)\s+/i.test(prefix)) {
         const head = prefix.match(/^(?:trust|untrust)\s+/i)![0];
@@ -202,7 +203,7 @@ export function registerEnhanceCommands(
           .filter((item) => !q || item.label.toLowerCase().startsWith(q));
       }
       const q = prefix.trim().toLowerCase();
-      const base = q ? ["on", "off", "status", "toggle", "trust ", "untrust ", "skill ", "btw "] : ["on", "off", "status", "toggle"];
+      const base = q ? ["on", "off", "status", "toggle", "audit", "trust ", "untrust ", "skill ", "btw "] : ["on", "off", "status", "toggle"];
       return base
         .filter((v) => !q || v.startsWith(q))
         .map((v) => ({ value: v, label: v.trim() }));
@@ -217,6 +218,10 @@ export function registerEnhanceCommands(
           await ws.syncActiveRole(ctx);
           const { uiText, cmdOutText } = renderCoordStatusCard(pi, hub, ws, ctx);
           return ws.emitMessage(ctx, uiText, { cmdOutText });
+        }
+        if (sub === "audit") {
+          const report = auditProjectKnowledge(ws.cwd);
+          return ws.emitMessage(ctx, formatKnowledgeAuditReport(report));
         }
         if (sub === "skill") {
           const skills = listBundledSkills();
@@ -267,7 +272,7 @@ export function registerEnhanceCommands(
           const uiText = noModelWarn ? `✓ 总秘书模式已开启${noModelWarn}（输入 /coord off 退回标准 OMP）。` : `✓ 总秘书模式已开启 — 直接用自然语言描述需求${manualNote}（输入 /coord off 退回标准 OMP）。`;
           return ws.emitMessage(ctx, uiText, { cmdOutText: `${uiText}\nActive role: ${coord.id} [${coord.source}]` });
         }
-        return ws.emitMessage(ctx, "用法: /coord | /coord off | /coord status | /coord skill [list|<name> [topic]] | /coord btw <question> | /coord trust | /coord untrust");
+        return ws.emitMessage(ctx, "用法: /coord | /coord off | /coord status | /coord audit | /coord skill [list|<name> [topic]] | /coord btw <question> | /coord trust | /coord untrust");
       } catch (err) {
         hub.getWorkspace(ctx).emitMessage(ctx, err instanceof Error ? err.message : String(err));
       }
