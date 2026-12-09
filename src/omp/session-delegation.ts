@@ -417,35 +417,40 @@ export function classifyPolicyAuthorization(input: {
 
 export async function maybeEscalateSessionToBrain(input: {
   cur: ActiveTurnBindings; childSession: any; settings?: EnhanceSettings; pi: any; hostCtx: any;
-  currentModelLabel: string; activeHandle: WarmSessionHandle | null; error: unknown;
+  currentModelLabel: string; activeHandle: WarmSessionHandle | null; error?: unknown; forceReason?: string;
 }): Promise<{ escalated: true; modelLabel: string; visionCapable: boolean | null } | { escalated: false }> {
-  const { cur, childSession, settings, pi, hostCtx, currentModelLabel, activeHandle, error } = input;
+  const { cur, childSession, settings, pi, hostCtx, currentModelLabel, activeHandle, error, forceReason } = input;
   if (error instanceof BoundaryViolationError || cur.fatalViolationAbort) return { escalated: false };
   const brainSpec = settings?.brainModel?.trim(), threshold = settings?.escalateToBrainAfterFailures ?? 2;
-  if (!brainSpec || threshold <= 0 || cur.escalatedToBrain || (cur.consecutiveHandoffErrors ?? 0) < threshold) return { escalated: false };
+  if (!brainSpec || threshold <= 0 || cur.escalatedToBrain || cur.escalationInFlight) return { escalated: false };
+  if (!forceReason && (cur.consecutiveHandoffErrors ?? 0) < threshold) return { escalated: false };
   if (typeof childSession?.setModel !== "function") return { escalated: false };
   const brainModel = resolveModelSpec(brainSpec, hostCtx, modelSettingsReader(pi, hostCtx));
   if (!brainModel) return { escalated: false };
   const nextLabel = formatResolvedModelLabel(brainModel, brainSpec);
   if (nextLabel === currentModelLabel) return { escalated: false };
-  const switchCheck = assessWarmModelSwitch(childSession, activeHandle?.modelMeta ?? {}, brainModel);
+  const switchCheck = assessWarmModelSwitch(childSession, cur.modelMeta ?? activeHandle?.modelMeta ?? {}, brainModel);
   if (!switchCheck.safe) {
     recordDiagnostic("session:brain_escalation_skipped", switchCheck.reason, { cwd: cur.stepCtx.cwd });
     return { escalated: false };
   }
+  cur.escalationInFlight = true;
   try {
     await childSession.setModel(brainModel);
     cur.escalatedToBrain = true;
     const visionCapable = modelSupportsVision(brainModel);
-    cur.modelLabel = nextLabel; cur.visionCapable = visionCapable;
+    cur.modelLabel = nextLabel; cur.modelMeta = switchCheck.next; cur.visionCapable = visionCapable;
     if (activeHandle) { activeHandle.modelLabel = nextLabel; activeHandle.modelMeta = switchCheck.next; activeHandle.visionCapable = visionCapable; activeHandle.escalatedToBrain = true; }
     cur.stepCtx.observer?.onStageModelResolved?.(cur.stageId, nextLabel);
     if (cur.stepCtx.flowId && !cur.stepCtx.store.isClosed()) {
-      const reason = (error instanceof Error ? error.message : String(error)).slice(0, 180);
+      const reason = (forceReason ?? (error instanceof Error ? error.message : String(error))).slice(0, 180);
+      const triggerDesc = forceReason
+        ? `after loop-guard thrash (${reason})`
+        : `after ${cur.consecutiveHandoffErrors} consecutive handoff errors (${reason})`;
       try {
         cur.stepCtx.store.appendFlowBoardEvent(cur.stepCtx.flowId, {
           nodeId: cur.stepCtx.nodeId ?? null, kind: "system", speaker: "orchestrator", target: cur.stepCtx.role.id,
-          text: `[Orchestrator Escalation] Hot-switched ${currentModelLabel} → ${nextLabel} after ${cur.consecutiveHandoffErrors} consecutive handoff errors (${reason}).`,
+          text: `[Orchestrator Escalation] Hot-switched ${currentModelLabel} → ${nextLabel} ${triggerDesc}.`,
         });
       } catch {}
       appendDecisionTrailRow(cur.stepCtx.cwd, cur.stepCtx.flowId, {
@@ -454,7 +459,7 @@ export async function maybeEscalateSessionToBrain(input: {
       });
     }
     return { escalated: true, modelLabel: nextLabel, visionCapable };
-  } catch { return { escalated: false }; }
+  } catch { return { escalated: false }; } finally { cur.escalationInFlight = false; }
 }
 
 const ABS_EXT_PATH_RE = /(?<![A-Za-z0-9_.:/-])(\/(?:private\/)?(?:tmp|var|Users|home|opt|etc|mnt|Volumes)\/[^\s"'`),;:\]}]+)/g;

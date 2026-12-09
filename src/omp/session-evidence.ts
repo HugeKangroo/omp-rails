@@ -1,8 +1,68 @@
+import { recordDiagnostic } from "../core/diagnostics.ts";
+import { appendLoopGuardNotice } from "../core/loop-guard.ts";
+import { appendObservationNotice, type ToolResultObservationInput } from "../core/tool-observation.ts";
+import { formatFastVerifyFailure, runProjectFastVerifyChecks } from "../flow/fast-verify.ts";
 import { trackHostToolEvent, type ToolExecutionEvent } from "./host-adapter.ts";
 import { isToolBlock } from "./turn-origin.ts";
-import type { ObservedToolCall } from "../core/types.ts";
+import type { HandoffVerdict, ObservedToolCall } from "../core/types.ts";
 import { evaluateRoleBoundaryViolations } from "../flow/handoff.ts";
 import type { ActiveTurnBindings } from "./session-pool.ts";
+
+export function enforceStageFastVerify(input: {
+  cur: ActiveTurnBindings;
+  verdict: HandoffVerdict;
+  isConsultation: boolean;
+  isProjectTrusted: boolean;
+  observedCalls: readonly ObservedToolCall[];
+}): void {
+  const { cur } = input;
+  if (cur.boundaryViolations.length > 0) return;
+  const outcome = runProjectFastVerifyChecks({
+    cwd: cur.stepCtx.cwd,
+    configCwd: cur.stepCtx.projectCwd,
+    role: cur.stepCtx.role,
+    verdict: input.verdict,
+    isConsultation: input.isConsultation,
+    isProjectTrusted: input.isProjectTrusted,
+    baselineSnapshot: cur.baselineSnap,
+    observedCalls: input.observedCalls,
+    onWarning: (msg) => recordDiagnostic("fast-verify.config", msg, { cwd: cur.stepCtx.cwd }),
+  });
+  for (const entry of outcome.ran) {
+    if (entry.skippedAlreadyVerified) continue;
+    cur.childTracker.recordToolExecutionEnd(cur.stepCtx.cwd, {
+      toolCallId: `fast-verify-${entry.id}-${Date.now().toString(36)}`,
+      toolName: "bash",
+      args: { command: entry.command },
+      output: entry.outputTail ?? "",
+      exitCode: entry.exitCode,
+      isError: false,
+      stageId: cur.stageId,
+    });
+  }
+  if (!outcome.ok && outcome.failed) {
+    throw new Error(formatFastVerifyFailure(outcome.failed));
+  }
+}
+
+export function handleStageToolResult(
+  cur: ActiveTurnBindings,
+  event: ToolResultObservationInput,
+  onLoopEscalate?: (reason: string) => void,
+): { content: unknown[] } | undefined {
+  const obs = appendObservationNotice(event);
+  const decision = cur.loopGuard?.observeToolResult(event);
+  let nextContent: unknown[] | undefined = obs?.content;
+  if (decision && decision.severity !== "none" && decision.notice) {
+    if (decision.severity === "escalate" && decision.reason) {
+      onLoopEscalate?.(decision.reason);
+    }
+    const base = nextContent ?? (Array.isArray(event?.content) ? event.content : undefined);
+    const updated = appendLoopGuardNotice(base, decision.notice);
+    if (updated) nextContent = updated;
+  }
+  return nextContent ? { content: nextContent } : undefined;
+}
 
 export function trackStageToolEvent(cur: ActiveTurnBindings, type: ToolExecutionEvent, event: unknown): boolean {
   const observed = trackHostToolEvent(cur.childTracker, cur.stepCtx.cwd, type, event, cur.stageId);

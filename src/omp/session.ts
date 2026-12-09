@@ -1,9 +1,9 @@
 import { compileDelegatedAuthority, compileRoleAuthority } from "../core/authority.ts";
 import { recordDiagnostic } from "../core/diagnostics.ts";
 import { hostToolCallId, modelSettingsReader, toolExecutionEvents } from "./host-adapter.ts";
-import { collectStageCalls, trackStageToolEvent, watchBoundaryChanges } from "./session-evidence.ts";
+import { collectStageCalls, enforceStageFastVerify, handleStageToolResult, trackStageToolEvent, watchBoundaryChanges } from "./session-evidence.ts";
 import { resolveSoloHarnessSpec } from "../core/solo-harness.ts";
-import { appendObservationNotice } from "../core/tool-observation.ts";
+import { StageLoopGuard } from "../core/loop-guard.ts";
 import { stageUsage } from "./session-usage.ts";
 import { canRoleDelegateTo, canRoleUseCompanionTool, isRoleReadOnly, resolveRoleActiveTools, TurnTracker } from "../core/policy.ts";
 import { DEFAULT_ENHANCE_SETTINGS, modelSupportsVision, resolveModelSpec, resolveRoleRuntimeConfig } from "../core/settings.ts";
@@ -140,7 +140,7 @@ export function createOmpRoleSessionRunner(
         compactedAnchorActive: warmHandle?.turnRef.current.compactedAnchorActive,
         stageStartedJobIds: new Set<string>(), submittedEnvelope: null, boundaryViolations: [],
         touchActivity: () => watchdogRef?.touch(),
-        activeConsultation: null, consultations: [], visionCapable: warmHandle ? warmHandle.visionCapable : null, stageTempDir, allowedExternalPaths,
+        activeConsultation: null, consultations: [], visionCapable: warmHandle ? warmHandle.visionCapable : null, stageTempDir, allowedExternalPaths, loopGuard: new StageLoopGuard(),
       };
       watchBoundaryChanges(bindings);
       const turnRef = warmHandle ? warmHandle.turnRef : { current: bindings };
@@ -190,6 +190,7 @@ export function createOmpRoleSessionRunner(
             const questionsForUser = Array.isArray(params.questionsForUser)
               ? params.questionsForUser.filter((q: unknown): q is string => typeof q === "string" && q.trim().length > 0) : undefined;
             const hasVisionConsultant = Boolean(roles?.has("vision") && cur.stepCtx.role.id !== "vision" && canRoleDelegateTo(cur.stepCtx.role, roles.get("vision")).allowed);
+            enforceStageFastVerify({ cur, verdict: params.verdict, isConsultation: Boolean(consultRole), isProjectTrusted, observedCalls: collectObservedCalls() });
             const envelope = createAndVerifyHandoff({
               store: cur.stepCtx.store, role: cur.stepCtx.role, cwd: cur.stepCtx.cwd, mandate: cur.stepCtx.mandate,
               flowId: cur.stepCtx.flowId, stageId: cur.stageId, parentHandoffId: cur.stepCtx.upstreamHandoff?.id ?? null,
@@ -295,14 +296,21 @@ export function createOmpRoleSessionRunner(
           cur.consecutivePolicyDenials = 0;
           return undefined;
         });
-        childPi.on("tool_result", appendObservationNotice);
+        childPi.on("tool_result", (ev: any) => handleStageToolResult(turnRef.current, ev, (reason) => {
+          const cur = turnRef.current;
+          void maybeEscalateSessionToBrain({
+            cur, childSession, settings, pi, hostCtx, currentModelLabel: cur.modelLabel ?? modelLabel, activeHandle, forceReason: reason,
+          }).then((esc) => { if (esc.escalated) modelLabel = esc.modelLabel; });
+        }));
         for (const type of toolExecutionEvents) {
           childPi.on(type, (ev: unknown) => { trackStageToolEvent(turnRef.current, type, ev); });
         }
       };
 
       let activeHandle: WarmSessionHandle | null = warmHandle;
-      bindings.modelLabel = modelLabel; bindings.visionCapable = warmHandle ? warmHandle.visionCapable : modelSupportsVision(model);
+      bindings.modelLabel = modelLabel;
+      bindings.modelMeta = warmHandle ? warmHandle.modelMeta : extractModelMeta(model);
+      bindings.visionCapable = warmHandle ? warmHandle.visionCapable : modelSupportsVision(model);
 
       if (warmHandle) {
         const shouldHotSwitch = Boolean(model && warmSwitchCheck?.safe && (!warmSwitchCheck.unchanged || warmHandle.escalatedToBrain || Boolean(overrideModel)));
@@ -313,7 +321,7 @@ export function createOmpRoleSessionRunner(
         });
         if (rebound.ok) {
           childSession = warmHandle.session; modelLabel = rebound.modelLabel;
-          bindings.modelLabel = modelLabel; bindings.visionCapable = rebound.visionCapable;
+          bindings.modelLabel = modelLabel; bindings.modelMeta = warmHandle.modelMeta; bindings.visionCapable = rebound.visionCapable;
           stepCtx.observer?.onStageModelResolved?.(stageId, modelLabel);
         } else {
           warmHandle = null; activeHandle = null; bindings.visionCapable = modelSupportsVision(model);

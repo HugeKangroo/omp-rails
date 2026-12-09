@@ -187,6 +187,25 @@ Flow 到达 `completed` 且交付了新增、修改或删除的文件时，宿�
 
 显式运行 `/coord skill doc-sync` 后，普通文档按已验收的 diff 更新，专员的 `writableScope` 限于具体文档。涉及任意层的 `AGENTS.md`、`CLAUDE.md` 或标为 `requireApproval: true` 的目标时，先列出最小 diff 和逐条依据，待用户明确确认后才写入。[doc-sync 技能协议](../skills/doc-sync/SKILL.md)
 
+### 项目快速自检命令（`fastVerifyCommands`）
+
+已信任项目可按需在 `.omp/plugin-overrides.json` 中声明 `fastVerifyCommands`，让具备 Shell 权限的可写专员在提交 `enhance_handoff(verdict="ready")` 前自动执行命中变更文件的轻量检查，失败时把退出码与输出尾部直接返还热会话原地修复（[实现](../src/flow/fast-verify.ts)）：
+
+```json
+{
+  "settings": {
+    "omp-enhance": {
+      "fastVerifyCommands": [
+        { "id": "typecheck", "when": ["**/*.ts"], "command": "bun run typecheck", "timeoutSec": 45 }
+      ]
+    }
+  }
+}
+```
+
+- **默认关闭且仅限已信任项目。** 未配置、未信任项目、非 `ready` 交接、咨询子阶段、只读角色或未授予 `bash` 权限的角色均直接跳过；文档、调研或媒体等未命中 `when` glob 的改动不执行任何命令。
+- **自动去重。** 若专员在最近一次文件改动之后已经运行并通过同一命令（含 `&&` 串联），直接复用当轮观察结果而不重复执行；若之后又有新改动或未知命令，则自动失效重跑。每项目最多生效 5 条，单条超时限定在 `5..120` 秒，显式配置 `"fastVerifyCommands": []` 可清空上级规则。
+
 ---
 
 ## 3. 原生设置与项目持久化

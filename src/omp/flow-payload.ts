@@ -323,6 +323,9 @@ export function buildHandoffErrorHint(errorMessage: string): string | undefined 
       "or disclose the limitation in verificationScope.environmentGaps.",
     ].join(" ");
   }
+  if (/Project fast-verify/i.test(errorMessage)) {
+    return "Fix the failing project fast-verify check and re-run it until it passes before calling enhance_handoff(verdict='ready').";
+  }
   if (/summary must be non-empty/i.test(errorMessage)) {
     return "Provide a concise, factual summary of your work or blocking reason, then retry enhance_handoff.";
   }

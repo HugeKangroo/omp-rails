@@ -10,6 +10,7 @@ export interface ObservationSignal {
 }
 
 const marker = "[omp-enhance observation]";
+const LOOP_GUARD_NOTICE_RE = /^\[omp-enhance loop-guard\] (?:Repeated|Persistent) /;
 const record = (v: unknown): Record<string, unknown> | undefined =>
   v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
 
@@ -102,13 +103,19 @@ export function appendObservationNotice(event: ToolResultObservationInput) {
   return { content: [...event.content, { type: "text", text: formatObservationNotice(event.toolName, signals) }] };
 }
 
+function stripTrailingLoopGuard(content: unknown): unknown {
+  if (!Array.isArray(content) || content.length === 0) return content;
+  const last = textOfBlock(content.at(-1));
+  return last && LOOP_GUARD_NOTICE_RE.test(last) ? content.slice(0, -1) : content;
+}
+
 export function observeToolExecutionResult(
   event: { toolName: string; result?: unknown; output?: unknown; details?: unknown; isError?: boolean }, input: unknown,
 ) {
   const result = record(event.result);
   const details = record(event.details) ?? record(result?.details);
   const base = { toolName: event.toolName, isError: event.isError, input, details };
-  const content = originalContent({ ...base, content: result?.content });
+  const content = originalContent({ ...base, content: stripTrailingLoopGuard(result?.content) });
   const text = typeof event.output === "string" ? event.output
     : typeof event.result === "string" ? event.result : rawContentText(content) ?? fallbackResultText(result);
   const signals = inspectToolResultCompleteness({ ...base, content: content ?? text });

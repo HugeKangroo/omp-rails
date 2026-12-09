@@ -8,6 +8,7 @@ export { inspectForegroundTurnEnd, turnFailedOrAborted, type ForegroundTurnInspe
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { hashFileExactSync, type SnapshotEntry } from "../core/fs.ts";
+import type { StageLoopGuard } from "../core/loop-guard.ts";
 import type { TurnTracker } from "../core/policy.ts";
 import { modelSettingsReader } from "./host-adapter.ts";
 import { assessWarmModelSwitch, extractModelMeta, type WarmModelMeta } from "./flow-payload.ts";
@@ -30,10 +31,10 @@ export interface ActiveTurnBindings {
   stageStartedJobIds: Set<string>; submittedEnvelope: HandoffEnvelope | null; boundaryViolations: string[];
   touchActivity: () => void; triggerAbort?: (isStall?: boolean) => Promise<void>;
   activeConsultation: ActiveConsultationState | null; consultations: ConsultationRecord[];
-  visionCapable: boolean | null; modelLabel?: string; localChecklist?: { acceptance: string[]; constraints: string[] } | null;
+  visionCapable: boolean | null; modelLabel?: string; modelMeta?: WarmModelMeta; localChecklist?: { acceptance: string[]; constraints: string[] } | null;
   compactedAnchorActive?: boolean;
-  consecutiveHandoffErrors?: number; escalatedToBrain?: boolean; stageTempDir?: string; allowedExternalPaths?: string[];
-  consecutivePolicyDenials?: number;
+  consecutiveHandoffErrors?: number; escalatedToBrain?: boolean; escalationInFlight?: boolean; stageTempDir?: string; allowedExternalPaths?: string[];
+  consecutivePolicyDenials?: number; loopGuard?: StageLoopGuard;
   fatalViolationAbort?: boolean;
   authorizationRequest?: AuthorizationPause | null;
   policyBlocked?: { category: "permission" | "capability"; toolName: string; reason: string; denials: number } | null;
