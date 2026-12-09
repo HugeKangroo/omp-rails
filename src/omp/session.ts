@@ -23,10 +23,10 @@ import {
   sanitizeHostError, startStallWatchdog, syncWarmConditioningDelta, turnFailedOrAborted, type WarmSessionHandle,
 } from "./session-pool.ts";
 import { projectStageContext } from "./task-anchor.ts";
-import { assessWarmModelSwitch, extractModelMeta } from "./flow-payload.ts";
+import { assessWarmModelSwitch, buildHandoffErrorHint, buildMissingHandoffNudge, extractModelMeta } from "./flow-payload.ts";
 import { resolveAgentInheritanceProfile, withChildSessionReentryGuard } from "./agent-inheritance.ts";
 import { buildSpawnSubagentsTool, classifyPolicyAuthorization, cleanupStageTempDir, createStageTempDir, executeDelegatedWorkPackage, extractAllowedExternalReadPaths, inspectChildRuntimeTools, maybeEscalateSessionToBrain, resolveForwardedHostTools } from "./session-delegation.ts";
-import { asVerifiedFacts, buildStageCompanionTools, buildVerificationScopeSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
+import { asVerifiedFacts, buildStageCompanionTools, buildStageHandoffSchema, parseReworkCategoryParam, parseVerificationScopeParam, schemaKit } from "./tools.ts";
 
 export {
   countActiveAsyncJobs, createChildSettingsProxy, extractSessionHostError, extractSessionUsage,
@@ -86,15 +86,7 @@ export function createOmpRoleSessionRunner(
   pi: any, hostCtx: any, settings?: EnhanceSettings, roles?: ReadonlyMap<string, RoleSpec>, consultationDepth = 0, isProjectTrusted = false,
 ): RoleSessionRunner {
   const kit = schemaKit(pi);
-  const handoffSchema = kit.obj({
-    verdict: kit.en(["ready", "needs_input", "rejected", "blocked"]), summary: kit.str(), toTarget: kit.str(), delegateNow: kit.bool(),
-    delegationMode: kit.en(["advisory", "work_package"]), workPackageAcceptance: kit.arr(kit.str()), requestKey: kit.str(), replacesPackageId: kit.str(),
-    artifactPaths: kit.arr(kit.str()), deletedFiles: kit.arr(kit.str()),
-    verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str(), basis: kit.en(["verified_source", "executor_inference"]), impact: kit.str() }, ["claim", "evidenceRef"])),
-    openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()),
-    escalationTarget: kit.en(["coordinator", "user"]), feedbackForUpstream: kit.str(), winnerNodeId: kit.str(),
-    verificationScope: buildVerificationScopeSchema(kit, false), reworkCategory: kit.en(["goal_revision", "artifact_fix", "rubric_revision"]),
-  }, ["verdict", "summary"]);
+  const handoffSchema = buildStageHandoffSchema(kit);
   return {
     async runRoleTurn(stepCtx: RoleStepContext): Promise<RoleTurnOutcome> {
       let cancelledByUser = false, cancelRequested = false, supervisorAborted = false, preemptedForRevision = false;
@@ -272,7 +264,8 @@ export function createOmpRoleSessionRunner(
             }
             const esc = await maybeEscalateSessionToBrain({ cur, childSession, settings, pi, hostCtx, currentModelLabel: cur.modelLabel ?? modelLabel, activeHandle, error });
             if (esc.escalated) { modelLabel = esc.modelLabel; }
-            return { content: [{ type: "text", text: JSON.stringify({ error: msg, ...(esc.escalated ? { orchestratorEscalatedTo: esc.modelLabel } : {}) }, null, 2) }], isError: true };
+            const nextAction = buildHandoffErrorHint(msg);
+            return { content: [{ type: "text", text: JSON.stringify({ error: msg, ...(nextAction ? { nextAction } : {}), ...(esc.escalated ? { orchestratorEscalatedTo: esc.modelLabel } : {}) }, null, 2) }], isError: true };
           }
         },
       };
@@ -541,7 +534,7 @@ export function createOmpRoleSessionRunner(
               });
             }
             if (!control.aborted && !isCancelledNow() && !preemptedForRevision && !stalledInfo && !watchdog.wasStalled() && !turnRef.current.fatalViolationAbort && !turnRef.current.authorizationRequest && !turnRef.current.policyBlocked && !turnRef.current.submittedEnvelope && !lastAssistantErroredOrAborted(childSession)) {
-              await childSession.prompt("Submit your final role conclusion now using the enhance_handoff tool.");
+              await childSession.prompt(buildMissingHandoffNudge(collectObservedCalls()));
             }
           } catch (err) {
             if (!isCancelledNow() && !preemptedForRevision && !supervisorAborted && !control.aborted && !stalledInfo && !turnRef.current.fatalViolationAbort && !turnRef.current.authorizationRequest && !turnRef.current.policyBlocked) thrownHostError = sanitizeHostError(err instanceof Error ? err.message : String(err));

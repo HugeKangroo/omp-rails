@@ -105,7 +105,9 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     `Permissions: ${permissionHint}`,
     ...(taskSubagentHint ? [taskSubagentHint] : []),
     `Exit: require_tool_evidence=${role.exit.requireToolEvidence}`,
-    "Research rule: Verify locally when workspace primary sources suffice. When external specs/APIs affect a decision and local evidence is missing or conflicting, read authoritative primary sources directly (search snippets, HTTP 200, or <1KB/TOC pages are NOT full-text proof).",
+    ...(!externalLookupHint.startsWith("ExternalLookup: unavailable")
+      ? ["Research rule: Verify locally when workspace primary sources suffice. When external specs/APIs affect a decision and local evidence is missing or conflicting, read authoritative primary sources directly (search snippets, HTTP 200, or <1KB/TOC pages are NOT full-text proof)."]
+      : []),
     ...(!canRoleDispatch(role) ? [
       [
         "Key-premise self-check: Re-read premises narrowing scope or skipping options; test one counterexample against the primary source",

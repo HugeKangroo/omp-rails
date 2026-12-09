@@ -344,11 +344,11 @@ export function buildSpawnSubagentsTool(input: {
 }) {
   const kit = schemaKit(input.pi);
   const taskItemSchema = kit.obj({
-    role: kit.str(),
-    brief: kit.str(),
-    acceptance: kit.arr(kit.str()),
-    writableScope: kit.arr(kit.str()),
-    isolatedWorktree: kit.bool(),
+    role: kit.str("Specialist role id to spawn (e.g. 'worker', 'reviewer', 'planner')"),
+    brief: kit.str("Self-contained sub-task assignment for this child specialist"),
+    acceptance: kit.arr(kit.str(), "Measurable acceptance criteria for this child"),
+    writableScope: kit.arr(kit.str(), "Optional narrowed workspace-relative writable globs (subset of parent scope)"),
+    isolatedWorktree: kit.bool("Run this child in an isolated Git worktree (recommended for competing/overlapping writers)"),
   }, ["role", "brief"]);
   return {
     name: "enhance_spawn_subagents",
@@ -357,9 +357,10 @@ export function buildSpawnSubagentsTool(input: {
     description:
       'Spawn up to 3 subagents total per stage. Reuse requestKey for retries. Join all, any, or judge. A writable judge contest previews only the selected branch.',
     parameters: kit.obj({
-      tasks: kit.arr(taskItemSchema),
-      join: kit.en(["all", "any", "judge"]),
-      judgeRole: kit.str(), requestKey: kit.str(),
+      tasks: kit.arr(taskItemSchema, "1 to 3 subagent task definitions to execute"),
+      join: kit.en(["all", "any", "judge"], "'all' waits for every child; 'any' returns first success; 'judge' runs judgeRole to pick winner"),
+      judgeRole: kit.str("Read-only judge role id when join='judge' (defaults to reviewer)"),
+      requestKey: kit.str("Stable idempotency key to avoid duplicating spawns on retries"),
     }, ["tasks"]),
     async execute(_toolCallId: string, params: any) {
       const cur = input.getCur();

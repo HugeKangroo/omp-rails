@@ -76,22 +76,87 @@ export function parseVerificationScopeParam(v: unknown): VerificationScope | und
   return { checked, ...(unchecked ? { unchecked } : {}), ...(environmentGaps ? { environmentGaps } : {}), ...(checks.length > 0 ? { checks } : {}) };
 }
 export function buildVerificationScopeSchema(kit: ReturnType<typeof schemaKit>, requireChecked = false): unknown {
-  const checkItemSchema = kit.obj({ id: kit.str(), label: kit.str(), status: kit.en(CHECK_STATUSES), artifactPath: kit.str(), artifactSha256: kit.str(), evidenceRef: kit.str(), detail: kit.str(), scenario: kit.str(), verifierId: kit.str(), supersedesCheckId: kit.str(), inputDigests: kit.rec(kit.str()) }, ["id", "status"]);
-  return kit.obj({ checked: kit.arr(kit.str()), unchecked: kit.arr(kit.str()), environmentGaps: kit.arr(kit.str()), checks: kit.arr(checkItemSchema) }, requireChecked ? ["checked"] : []);
+  const checkItemSchema = kit.obj({
+    id: kit.str("Stable check id"),
+    label: kit.str("Human-readable check description"),
+    status: kit.en(CHECK_STATUSES, "'passed' | 'failed' | 'pending'"),
+    artifactPath: kit.str("Workspace file path bound to this check"),
+    artifactSha256: kit.str("Optional verified SHA-256 digest"),
+    evidenceRef: kit.str("toolCallId, workspace path[:line], or accessed URL proving passed status"),
+    detail: kit.str("Concise observed result or failure detail"),
+    scenario: kit.str("Optional scenario/case label"),
+    verifierId: kit.str("Optional verifier role/node id"),
+    supersedesCheckId: kit.str("Prior check id superseded by this re-check"),
+    inputDigests: kit.rec(kit.str(), "Map of inspected input path -> sha256"),
+  }, ["id", "status"]);
+  return kit.obj({
+    checked: kit.arr(kit.str(), "Checks actually executed and verified in this turn"),
+    unchecked: kit.arr(kit.str(), "Mandate-required checks NOT yet executed (leave empty for FYI notes)"),
+    environmentGaps: kit.arr(kit.str(), "Missing mandate-required runtime tools/environments preventing verification"),
+    checks: kit.arr(checkItemSchema, "Structured per-artifact verification receipts"),
+  }, requireChecked ? ["checked"] : [], "Honest scope of what was verified vs left pending");
+}
+export function buildStageHandoffSchema(kit: ReturnType<typeof schemaKit>): unknown {
+  return kit.obj({
+    verdict: kit.en(
+      VERDICTS,
+      "'ready' when done; 'needs_input' to ask blocking question; 'rejected' (needs feedbackForUpstream) on audit fail; 'blocked' if stuck",
+    ),
+    summary: kit.str("Concise factual summary of what was accomplished, observed, or blocked"),
+    toTarget: kit.str("Target specialist role id ONLY when delegateNow=true (omit for normal stage completion)"),
+    delegateNow: kit.bool("Set true ONLY to consult/delegate mid-turn to toTarget instead of ending your stage"),
+    delegationMode: kit.en(["advisory", "work_package"], "'advisory' (default quick single-turn consult) or 'work_package' (full sub-workflow with exit gates)"),
+    workPackageAcceptance: kit.arr(kit.str(), "Measurable acceptance criteria when delegationMode='work_package'"),
+    requestKey: kit.str("Stable idempotency key for work_package retries"),
+    replacesPackageId: kit.str("Prior workPackageId replaced by this revised delegation"),
+    artifactPaths: kit.arr(kit.str(), "Workspace-relative paths of key deliverables created, modified, or inspected"),
+    deletedFiles: kit.arr(kit.str(), "Workspace-relative paths intentionally deleted in this turn"),
+    verifiedFacts: kit.arr(kit.obj({
+      claim: kit.str("Concrete factual claim"),
+      evidenceRef: kit.str("Exact workspace path[:line], observed toolCallId, artifact sha256, or accessed URL"),
+      basis: kit.en(["verified_source", "executor_inference"], "Source basis of this claim"),
+      impact: kit.str("Why this fact matters for downstream decisions"),
+    }, ["claim", "evidenceRef"]), "Evidence-backed facts verified during this turn"),
+    openRisks: kit.arr(kit.str(), "Non-blocking caveats, residual risks, or FYI observations"),
+    questionsForUser: kit.arr(kit.str(), "Concrete decision questions (required when verdict='needs_input')"),
+    escalationTarget: kit.en(["coordinator", "user"], "Set 'coordinator' if main coordinator can answer from workspace/mandate, else 'user'"),
+    feedbackForUpstream: kit.str("Concrete file:line reproduction & fix instructions (REQUIRED when verdict='rejected')"),
+    winnerNodeId: kit.str("Selected winning candidate node id when acting as judge"),
+    verificationScope: buildVerificationScopeSchema(kit, false),
+    reworkCategory: kit.en(REWORK_CATEGORIES, "Classification of rework when verdict='rejected'"),
+  }, ["verdict", "summary"]);
 }
 export const parseReworkCategoryParam = (v: unknown): ReworkCategory | undefined => { const s = asString(v); return s && REWORK_CATEGORIES.includes(s as ReworkCategory) ? (s as ReworkCategory) : undefined; };
 export function schemaKit(pi: any) {
   const T = pi?.typebox?.Type;
-  const opt = (v: unknown): unknown => (!T?.Optional ? v : (T.Union && T.Null ? T.Optional(T.Union([v, T.Null()])) : T.Optional(v)));
+  const withDesc = (desc?: string) => (desc ? { description: desc } : undefined);
+  const opt = (v: unknown): unknown => {
+    if (!T?.Optional) return v;
+    const desc = v && typeof v === "object" && typeof (v as { description?: unknown }).description === "string"
+      ? (v as { description: string }).description
+      : undefined;
+    return T.Union && T.Null
+      ? T.Optional(desc ? T.Union([v, T.Null()], { description: desc }) : T.Union([v, T.Null()]))
+      : T.Optional(v);
+  };
   return {
-    str: (): unknown => (T?.String ? T.String() : { type: "string" }), num: (): unknown => (T?.Number ? T.Number() : { type: "number" }),
-    bool: (): unknown => (T?.Boolean ? T.Boolean() : { type: "boolean" }), arr: (item: unknown): unknown => (T?.Array ? T.Array(item) : { type: "array", items: item }),
-    en: (values: readonly string[]): unknown => (T?.Union ? T.Union(values.map((v: string) => T.Literal(v))) : { type: "string", enum: values }),
-    anyOf: (variants: readonly unknown[]): unknown => (T?.Union ? T.Union([...variants]) : { anyOf: [...variants] }),
-    rec: (value: unknown): unknown => (T?.Record ? T.Record(T.String(), value) : { type: "object", additionalProperties: value }),
-    obj: (props: Record<string, unknown>, req: string[]): unknown =>
-      T?.Object ? T.Object(Object.fromEntries(Object.entries(props).map(([k, v]) => [k, req.includes(k) ? v : opt(v)])), { additionalProperties: false })
-        : { type: "object", properties: props, required: req, additionalProperties: false },
+    str: (desc?: string): unknown => (T?.String ? T.String(withDesc(desc)) : { type: "string", ...(desc ? { description: desc } : {}) }),
+    num: (desc?: string): unknown => (T?.Number ? T.Number(withDesc(desc)) : { type: "number", ...(desc ? { description: desc } : {}) }),
+    bool: (desc?: string): unknown => (T?.Boolean ? T.Boolean(withDesc(desc)) : { type: "boolean", ...(desc ? { description: desc } : {}) }),
+    arr: (item: unknown, desc?: string): unknown => (T?.Array ? T.Array(item, withDesc(desc)) : { type: "array", items: item, ...(desc ? { description: desc } : {}) }),
+    en: (values: readonly string[], desc?: string): unknown =>
+      T?.Union ? T.Union(values.map((v: string) => T.Literal(v)), withDesc(desc)) : { type: "string", enum: values, ...(desc ? { description: desc } : {}) },
+    anyOf: (variants: readonly unknown[], desc?: string): unknown =>
+      T?.Union ? T.Union([...variants], withDesc(desc)) : { anyOf: [...variants], ...(desc ? { description: desc } : {}) },
+    rec: (value: unknown, desc?: string): unknown =>
+      T?.Record ? T.Record(T.String(), value, withDesc(desc)) : { type: "object", additionalProperties: value, ...(desc ? { description: desc } : {}) },
+    obj: (props: Record<string, unknown>, req: string[], desc?: string): unknown =>
+      T?.Object
+        ? T.Object(
+            Object.fromEntries(Object.entries(props).map(([k, v]) => [k, req.includes(k) ? v : opt(v)])),
+            { additionalProperties: false, ...(desc ? { description: desc } : {}) },
+          )
+        : { type: "object", properties: props, required: req, additionalProperties: false, ...(desc ? { description: desc } : {}) },
   };
 }
 function extractForegroundUsage(ctx: any): UsageSummary | null {
@@ -190,12 +255,25 @@ export function buildStageCompanionTools(
       ? "Read the Mandate, save a stage draft or local checklist, update epistemic items, use the Flow Board, or query an archived stage."
       : "Read the Mandate, save a stage draft or local checklist, update epistemic items, or use the Flow Board.",
     parameters: kit.obj({
-      action: kit.en(stageMandateActions),
-      constraints: kit.arr(kit.str()), acceptance: kit.arr(kit.str()), reason: kit.str(),
-      status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES]), kind: kit.en(EPISTEMIC_KINDS),
-      statement: kit.str(), evidenceRef: kit.str(), verificationPlan: kit.str(), itemId: kit.str(),
-      text: kit.str(), target: kit.str(), afterSeq: kit.num(), limit: kit.num(),
-      ...(allowReadTranscript ? { stageId: kit.str(), query: kit.str(), offset: kit.num() } : {}),
+      action: kit.en(stageMandateActions, "Action: get/set stage draft, add_item/update_item epistemic fact, post_board/read_board finding, or read_transcript"),
+      constraints: kit.arr(kit.str(), "Additive stage-draft constraints when action='set'"),
+      acceptance: kit.arr(kit.str(), "Additive measurable acceptance criteria when action='set'"),
+      reason: kit.str("Rationale for stage-draft update"),
+      status: kit.en([...MANDATE_STATUSES, ...EPISTEMIC_STATUSES], "Epistemic item status when adding/updating"),
+      kind: kit.en(EPISTEMIC_KINDS, "Epistemic item kind: fact | hypothesis | inquiry | decision"),
+      statement: kit.str("Epistemic item statement (or fallback board text)"),
+      evidenceRef: kit.str("Workspace path[:line], toolCallId, or URL backing a fact"),
+      verificationPlan: kit.str("How to test/verify a hypothesis or inquiry"),
+      itemId: kit.str("Target epistemic item id for update_item"),
+      text: kit.str("Board finding text for post_board"),
+      target: kit.str("Target audience for post_board (default 'all')"),
+      afterSeq: kit.num("Read board entries with seq > afterSeq"),
+      limit: kit.num("Max entries/lines to return"),
+      ...(allowReadTranscript ? {
+        stageId: kit.str("Archived stageId (or 'list') for read_transcript"),
+        query: kit.str("Case-insensitive search filter for read_transcript"),
+        offset: kit.num("Zero-based line offset for read_transcript"),
+      } : {}),
     }, ["action"]),
     async execute(_id: string, params: Record<string, unknown>) {
       try {
@@ -362,12 +440,26 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
     name: "enhance_handoff", label: "Enhance Handoff",
     description: "Create a verified HandoffEnvelope for the active role; optionally delegate immediately.",
     parameters: kit.obj({
-      verdict: kit.en(VERDICTS), summary: kit.str(), toTarget: kit.str(), artifactPaths: kit.arr(kit.str()),
-      verifiedFacts: kit.arr(kit.obj({ claim: kit.str(), evidenceRef: kit.str(), basis: kit.en(["verified_source", "executor_inference"]), impact: kit.str() }, ["claim", "evidenceRef"])),
+      verdict: kit.en(VERDICTS, "'ready' when done, 'needs_input' for user decision, 'rejected' (requires feedbackForUpstream), or 'blocked'"),
+      summary: kit.str("Concise factual summary of results or blocking reason"),
+      toTarget: kit.str("Target specialist role id ONLY when delegateNow=true"),
+      artifactPaths: kit.arr(kit.str(), "Workspace-relative paths of key deliverables"),
+      verifiedFacts: kit.arr(
+        kit.obj({
+          claim: kit.str("Factual claim"),
+          evidenceRef: kit.str("path[:line], toolCallId, sha256, or URL"),
+          basis: kit.en(["verified_source", "executor_inference"]),
+          impact: kit.str(),
+        }, ["claim", "evidenceRef"]),
+        "Evidence-backed facts",
+      ),
       verificationScope: buildVerificationScopeSchema(kit, false),
-      reworkCategory: kit.en(REWORK_CATEGORIES),
-      openRisks: kit.arr(kit.str()), questionsForUser: kit.arr(kit.str()),
-      feedbackForUpstream: kit.str(), delegateNow: kit.bool(), confirmed: kit.bool(),
+      reworkCategory: kit.en(REWORK_CATEGORIES, "Rework classification on rejection"),
+      openRisks: kit.arr(kit.str(), "Non-blocking caveats or residual risks"),
+      questionsForUser: kit.arr(kit.str(), "Blocking questions when verdict='needs_input'"),
+      feedbackForUpstream: kit.str("Concrete reproduction/fix feedback (required when verdict='rejected')"),
+      delegateNow: kit.bool("Set true to consult toTarget immediately instead of finishing"),
+      confirmed: kit.bool("Explicit confirmation when flowRoutingMode='ask'"),
     }, ["verdict", "summary"]),
     async execute(params, ctx, signal) {
       try {

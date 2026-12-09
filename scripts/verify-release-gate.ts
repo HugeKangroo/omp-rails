@@ -251,6 +251,9 @@ async function testRealFlowWaitingResumeAndPayloadCeiling(): Promise<void> {
   let observedFlowId = "";
   let sawWaitingInSyncResult = false;
   let sawStaleCwdSchema = false;
+  let sawFlowStartFieldDescriptions = false;
+  let sawHandoffFieldDescriptions = false;
+  let sawWorkspaceOrientation = false;
   let sawStaleCwdHint = false;
   let sawForbiddenPayloadKey = false;
   let maxToolResultBytes = 0;
@@ -267,6 +270,14 @@ async function testRealFlowWaitingResumeAndPayloadCeiling(): Promise<void> {
       const joined = msgs.map(msgText).join("\n");
       const isReviewerStage = sys.includes("## Active Role: reviewer");
       if (isReviewerStage) {
+        if (joined.includes("Workspace orientation (")) sawWorkspaceOrientation = true;
+        for (const tool of body.tools ?? []) {
+          const name = String(tool?.function?.name ?? tool?.name ?? "");
+          const props = tool?.function?.parameters?.properties ?? tool?.parameters?.properties ?? {};
+          if (name === "enhance_handoff" && typeof props?.verdict?.description === "string" && typeof props?.summary?.description === "string") {
+            sawHandoffFieldDescriptions = true;
+          }
+        }
         const toolResults = msgs.filter((m) => m.role === "tool");
         if (toolResults.length === 0) {
           reviewerTurn++;
@@ -291,11 +302,17 @@ async function testRealFlowWaitingResumeAndPayloadCeiling(): Promise<void> {
         return sseText("Reviewer stage finished.");
       }
 
+      const hasDesc = (prop: any): boolean =>
+        typeof prop?.description === "string" && prop.description.trim().length > 0
+        || (Array.isArray(prop?.anyOf) && prop.anyOf.some((v: any) => typeof v?.description === "string" && v.description.trim().length > 0));
       for (const tool of body.tools ?? []) {
         const name = String(tool?.function?.name ?? tool?.name ?? "");
         const props = tool?.function?.parameters?.properties ?? tool?.parameters?.properties ?? {};
         if (name.startsWith("enhance_flow_") && Object.prototype.hasOwnProperty.call(props, "cwd")) {
           sawStaleCwdSchema = true;
+        }
+        if (name === "enhance_flow_start" && hasDesc(props?.goal) && hasDesc(props?.roles)) {
+          sawFlowStartFieldDescriptions = true;
         }
       }
 
@@ -370,6 +387,9 @@ async function testRealFlowWaitingResumeAndPayloadCeiling(): Promise<void> {
   assert.ok(observedFlowId.length > 0, "coordinator must receive a flowId from real enhance_flow_start");
   assert.equal(sawWaitingInSyncResult, true, "coordinator must receive specialist waiting_input question cleanly");
   assert.equal(sawStaleCwdSchema, false, "real OMP schema must not expose removed cwd on enhance_flow_* tools");
+  assert.equal(sawFlowStartFieldDescriptions, true, "real OMP TypeBox wire schema must preserve field descriptions on enhance_flow_start");
+  assert.equal(sawHandoffFieldDescriptions, true, "real OMP TypeBox wire schema must preserve field descriptions on stage enhance_handoff");
+  assert.equal(sawWorkspaceOrientation, true, "cold-start specialist turn must receive universal Workspace orientation");
   assert.equal(sawStaleCwdHint, false, "P0-1: no stale cwd= parameter in enhance_flow_control instruction");
   assert.equal(sawForbiddenPayloadKey, false, "Context isolation: no finalState/roleSnapshots/outputTail leaked into main session");
   assert.ok(maxToolResultBytes <= 32_768, `Tool result exceeded 32KB L1 ceiling (${maxToolResultBytes} bytes)`);

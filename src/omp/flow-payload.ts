@@ -296,3 +296,51 @@ export function assessWarmModelSwitch(
   }
   return { safe: true, unchanged: false, next };
 }
+
+/**
+ * Maps recoverable `enhance_handoff` validation failures to a concise, actionable
+ * next-step hint so models self-correct in 1 turn instead of guessing blindly.
+ */
+export function buildHandoffErrorHint(errorMessage: string): string | undefined {
+  if (/feedbackForUpstream/i.test(errorMessage)) {
+    return "Provide concrete file:line reproduction and fix guidance in feedbackForUpstream, then retry enhance_handoff.";
+  }
+  if (/Unverified .*evidenceRef|line citation|invalid line range/i.test(errorMessage)) {
+    return "Verify the file/line range on disk or cite an observed toolCallId, valid workspace path[:line], artifact sha256, or accessed URL in verifiedFacts[].evidenceRef.";
+  }
+  if (/requires at least one successful|required verification tool|cannot submit verdict="ready" without executing/i.test(errorMessage)) {
+    return "Execute the required verification tool/command directly first and verify it succeeds before calling enhance_handoff(verdict='ready').";
+  }
+  if (/Missing required deliverable|required deliverable artifact/i.test(errorMessage)) {
+    return "Create and verify the missing deliverable file(s), or record the exact gap in verificationScope.unchecked / environmentGaps.";
+  }
+  if (/Contradictory ready handoff|Incomplete deliverable coverage/i.test(errorMessage)) {
+    return "Either backfill the missing items/checks or disclose every open gap explicitly in verificationScope.checks / unchecked / environmentGaps.";
+  }
+  if (/text-only model \(visionCapable=false\)/i.test(errorMessage)) {
+    return [
+      'Delegate visual inspection via enhance_handoff(toTarget="vision", delegateNow=true, verdict="ready", artifactPaths=[...])',
+      "or disclose the limitation in verificationScope.environmentGaps.",
+    ].join(" ");
+  }
+  if (/summary must be non-empty/i.test(errorMessage)) {
+    return "Provide a concise, factual summary of your work or blocking reason, then retry enhance_handoff.";
+  }
+  return undefined;
+}
+
+export function buildMissingHandoffNudge(
+  observedCalls: ReadonlyArray<{ toolName: string; isError?: boolean; executionOutcome?: string }>,
+): string {
+  const recentErr = observedCalls.slice(-3).find((c) => c.isError || c.executionOutcome === "error");
+  if (recentErr) {
+    return [
+      `You finished without calling enhance_handoff (recent tool "${recentErr.toolName}" returned an error).`,
+      'Either resolve and verify it now, or call enhance_handoff with verdict="blocked" / verdict="needs_input" explaining the blocker.',
+    ].join(" ");
+  }
+  return [
+    'Submit your final role conclusion now using enhance_handoff (verdict="ready" if complete,',
+    '"needs_input" if awaiting a decision, "rejected" with feedbackForUpstream if verification failed, or "blocked" if stuck).',
+  ].join(" ");
+}

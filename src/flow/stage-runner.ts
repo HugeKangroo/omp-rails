@@ -4,6 +4,7 @@ import {
   findProtectedViolations, restoreProtectedFiles, snapshotConfigIntegrity, snapshotProtectedFiles,
   snapshotWorkspace, type SnapshotEntry,
 } from "../core/fs.ts";
+import { buildWorkspaceOrientation } from "../core/orientation.ts";
 import { isRoleReadOnly, roleAllowsBash } from "../core/policy.ts";
 import type { EnhanceStore } from "../core/store.ts";
 import { assertResolutionReads } from "./merge-handoff.ts";
@@ -239,6 +240,7 @@ function taskPromptFor(input: {
   boardContext?: string;
   repairFeedback?: string;
   replyText?: string;
+  workspaceOrientation?: string;
 }): string {
   const ups = input.upstreamHandoffs?.length
     ? input.upstreamHandoffs
@@ -247,6 +249,7 @@ function taskPromptFor(input: {
     ? ups.map((h) => `${h.nodeId ? `[from ${h.nodeId}] ` : ""}${h.fromRole} -> ${h.toTarget} [${h.verdict}]: ${h.summary}`).join(" || ")
     : "(none)";
   const extra: string[] = [];
+  if (input.workspaceOrientation) extra.push(input.workspaceOrientation);
   if (input.nodeBrief) extra.push(`Node assignment:\n${input.nodeBrief}`);
   if (input.boardContext) extra.push(input.boardContext);
   if (input.repairFeedback) extra.push(`Repair feedback from downstream verification (address this directly): ${input.repairFeedback}`);
@@ -402,6 +405,9 @@ export async function executeRoleStep(input: ExecuteRoleStepInput): Promise<Exec
       ...(input.boardContext ? { boardContext: input.boardContext } : {}),
       ...(input.repairFeedback ? { repairFeedback: input.repairFeedback } : {}),
       ...(input.replyText ? { replyText: input.replyText } : {}),
+      ...(!input.reuseSession && before.size > 0
+        ? { workspaceOrientation: buildWorkspaceOrientation(input.cwd, before) }
+        : {}),
     }),
     stageId,
     round: input.round,

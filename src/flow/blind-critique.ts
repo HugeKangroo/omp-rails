@@ -23,7 +23,9 @@ import {
 import { executeRoleStep, type FlowObserver, type RoleSessionRunner, type RoleSupervisorConfig } from "./stage-runner.ts";
 
 const MAX_LINE_SCAN_BYTES = 512 * 1024;
-const MAX_DIFF_EXCERPT_CHARS = 6_000;
+const MAX_DIFF_EXCERPT_CHARS = 10_000;
+const MAX_NEW_FILE_PREVIEW_BYTES = 256 * 1024;
+const MAX_NEW_FILE_PREVIEW_CHARS = 2_400;
 const RISK_MIN_FILES = 2;
 const RISK_MIN_DIFF_LINES = 40;
 
@@ -222,15 +224,62 @@ export function selectBlindCriticRole(roles: ReadonlyMap<string, RoleSpec>, auth
   };
 }
 
-function captureDiffExcerpt(cwd: string, changedPaths: readonly string[]): string {
+function readNewFilePreview(cwd: string, relPath: string, budgetChars: number): string | null {
+  if (budgetChars < 120) return null;
+  const abs = path.resolve(cwd, relPath);
+  if (!existsSync(abs)) return null;
+  try {
+    const st = statSync(abs);
+    if (!st.isFile() || st.size > MAX_NEW_FILE_PREVIEW_BYTES) return null;
+    const buf = readFileSync(abs);
+    if (buf.includes(0)) return `=== New/Untracked File: ${relPath} (binary, ${st.size}B) ===`;
+    const text = buf.toString("utf8");
+    const lineCount = text.length === 0 ? 0 : text.split("\n").length;
+    const limit = Math.min(budgetChars, MAX_NEW_FILE_PREVIEW_CHARS);
+    const body = text.length > limit ? `${text.slice(0, limit)}\n...(truncated)` : text;
+    return `=== New/Untracked File: ${relPath} (${lineCount} lines) ===\n${body}`;
+  } catch {
+    return null;
+  }
+}
+
+export function captureDiffExcerpt(cwd: string, changedPaths: readonly string[]): string {
   if (changedPaths.length === 0) return "(no file diffs captured)";
+  const sections: string[] = [];
+  const coveredInDiff = new Set<string>();
+  let usedChars = 0;
+
   try {
     const out = execFileSync("git", ["diff", "HEAD", "--", ...changedPaths.slice(0, 16)], {
       cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000,
     }).trim();
-    if (out) return out.length > MAX_DIFF_EXCERPT_CHARS ? `${out.slice(0, MAX_DIFF_EXCERPT_CHARS)}\n...(truncated)` : out;
-  } catch {}
-  return `Changed files: ${changedPaths.join(", ")}`;
+    if (out) {
+      for (const m of out.matchAll(/^diff --git a\/(.+?) b\/(.+)$/gm)) {
+        coveredInDiff.add(m[1]!.replaceAll("\\", "/"));
+        coveredInDiff.add(m[2]!.replaceAll("\\", "/"));
+      }
+      const clipped = out.length > MAX_DIFF_EXCERPT_CHARS
+        ? `${out.slice(0, MAX_DIFF_EXCERPT_CHARS)}\n...(truncated)`
+        : out;
+      sections.push(clipped);
+      usedChars += clipped.length;
+    }
+  } catch { /* non-Git workspace or missing HEAD; fall through to direct file previews */ }
+
+  // Include newly created untracked files (invisible to `git diff HEAD`) and non-Git changed files.
+  const uncovered = changedPaths
+    .slice(0, 16)
+    .filter((p) => !coveredInDiff.has(p.replaceAll("\\", "/")));
+  for (const rel of uncovered) {
+    const remaining = MAX_DIFF_EXCERPT_CHARS - usedChars - 2;
+    if (remaining < 160) break;
+    const preview = readNewFilePreview(cwd, rel, remaining);
+    if (!preview) continue;
+    sections.push(preview);
+    usedChars += preview.length + 2;
+  }
+
+  return sections.length > 0 ? sections.join("\n\n") : `Changed files: ${changedPaths.join(", ")}`;
 }
 
 function buildBlindCritiqueBrief(
