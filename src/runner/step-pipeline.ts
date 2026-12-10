@@ -4,6 +4,7 @@ import { getRigorPolicy } from "../core/settings.ts";
 import type { EnhanceSettings, RunState, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
 import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
+import { buildNonGitDiffSummary, diffDirSnapshots, snapshotDirLight, type DirDiffResult, type LightFileEntry } from "./fs-diff.ts";
 import { trimSummary } from "./run-store.ts";
 import { executeStepTurn, type ExecuteStepTurnResult } from "./step-executor.ts";
 import { buildCandidatePreview, commitStepChanges, createStepWorktree, mergeCommitsIntoWorktree } from "./worktree.ts";
@@ -108,14 +109,22 @@ async function verifyAndReviewWriteStep(
   step: StepState,
   workDir: string,
   signal: AbortSignal,
+  beforeNonGitSnap: ReadonlyMap<string, LightFileEntry> | null,
   lane?: AgentLaneCallbacks,
 ): Promise<{ passed: boolean; feedback: string }> {
   let changedFiles = step.changedFiles;
+  let nonGitDiff: DirDiffResult | null = null;
   if (run.isGitRepo) {
     const committed = commitStepChanges(workDir, step.id, step.title);
     if (committed.commitSha) {
       step.commitSha = committed.commitSha;
       changedFiles = [...new Set([...step.changedFiles, ...committed.changedFiles])].sort();
+      step.changedFiles = changedFiles;
+    }
+  } else if (beforeNonGitSnap) {
+    nonGitDiff = diffDirSnapshots(beforeNonGitSnap, snapshotDirLight(workDir));
+    if (nonGitDiff.allChanged.length > 0) {
+      changedFiles = [...new Set([...step.changedFiles, ...nonGitDiff.allChanged])].sort();
       step.changedFiles = changedFiles;
     }
   }
@@ -132,24 +141,28 @@ async function verifyAndReviewWriteStep(
     return { passed: false, feedback: formatFastVerifyFailure(verifyRes.failed) };
   }
 
-  if (shouldTriggerBlindReview({ settings: runtime.settings, step, changedFiles }) && run.isGitRepo && step.baseCommit && step.commitSha) {
-    lane?.setActivity(`${step.title}: 独立盲审中`);
-    const preview = buildCandidatePreview(workDir, step.baseCommit, step.commitSha);
-    const rev = runtime.reviewStep
-      ? await runtime.reviewStep({
-          step, workDir, repoRoot: run.cwd, diffStat: preview.diffStat, diffPatch: preview.diffPatch,
-          signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
-        })
-      : await runBlindReview({
-          pi: runtime.pi, hostCtx: runtime.hostCtx, settings: runtime.settings, step, workDir, repoRoot: run.cwd,
-          isProjectTrusted: runtime.isProjectTrusted, diffStat: preview.diffStat, diffPatch: preview.diffPatch,
-          verifyRuns: step.verifyRuns, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
-        });
-    step.reviewResult = rev.result;
-    step.spentUsd += rev.usage.costUsd;
-    run.spentUsd += rev.usage.costUsd;
-    if (!rev.result.passed) {
-      return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
+  if (shouldTriggerBlindReview({ settings: runtime.settings, step, changedFiles })) {
+    const reviewDiff = run.isGitRepo && step.baseCommit && step.commitSha
+      ? buildCandidatePreview(workDir, step.baseCommit, step.commitSha)
+      : (nonGitDiff ? buildNonGitDiffSummary(workDir, nonGitDiff) : null);
+    if (reviewDiff) {
+      lane?.setActivity(`${step.title}: 独立盲审中`);
+      const rev = runtime.reviewStep
+        ? await runtime.reviewStep({
+            step, workDir, repoRoot: run.cwd, diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch,
+            signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
+          })
+        : await runBlindReview({
+            pi: runtime.pi, hostCtx: runtime.hostCtx, settings: runtime.settings, step, workDir, repoRoot: run.cwd,
+            isProjectTrusted: runtime.isProjectTrusted, diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch,
+            verifyRuns: step.verifyRuns, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
+          });
+      step.reviewResult = rev.result;
+      step.spentUsd += rev.usage.costUsd;
+      run.spentUsd += rev.usage.costUsd;
+      if (!rev.result.passed) {
+        return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
+      }
     }
   }
   return { passed: true, feedback: "" };
@@ -172,6 +185,7 @@ export async function runStepPipeline(input: {
     .filter((s): s is StepState => Boolean(s && s.status === "passed" && s.summary))
     .map((s) => ({ id: s.id, title: s.title, summary: s.summary! }));
 
+  const beforeNonGitSnap = !run.isGitRepo && step.mode === "write" ? snapshotDirLight(workDir) : null;
   let repairFeedback: string | undefined;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     step.attempt += 1;
@@ -189,8 +203,10 @@ export async function runStepPipeline(input: {
       return;
     }
     if (turn.outcome === "aborted" || signal.aborted) {
-      if (step.status !== "skipped") step.status = "cancelled";
-      step.finishedAt = Date.now();
+      if (step.status !== "skipped" && step.status !== "paused") {
+        step.status = "cancelled";
+        step.finishedAt = Date.now();
+      }
       persist();
       return;
     }
@@ -209,7 +225,7 @@ export async function runStepPipeline(input: {
       return;
     }
 
-    const gate = await verifyAndReviewWriteStep(run, runtime, step, workDir, signal, lane);
+    const gate = await verifyAndReviewWriteStep(run, runtime, step, workDir, signal, beforeNonGitSnap, lane);
     if (gate.passed) {
       step.status = "passed";
       step.summary = trimSummary(turn.assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);

@@ -1,5 +1,8 @@
 import path from "node:path";
-import { auditProjectKnowledge, formatKnowledgeAuditReport } from "./core/knowledge-audit.ts";
+import {
+  auditProjectKnowledge, auditProjectKnowledgeCached, formatKnowledgeAuditReport,
+  summarizeKnowledgeMaintenanceHint,
+} from "./core/knowledge-audit.ts";
 import { loadEnhanceSettings } from "./core/settings.ts";
 import type { EnhanceSettings } from "./core/types.ts";
 import { buildPlaybookBlock, HARNESS_TOOL_NAMES, injectPlaybookOnce, STRICT_COORDINATOR_ALLOWED_TOOLS } from "./host/playbook.ts";
@@ -51,6 +54,7 @@ export default function enhanceExtension(pi: any): void {
   if (isRecursiveExtensionReentry(pi)) return;
 
   const schedulers = new Map<string, DagScheduler>();
+  const shownMaintenanceHints = new Map<string, string>();
   const getScheduler = (cwd: string): DagScheduler => {
     const key = inspectGitRepo(cwd).root || path.resolve(cwd);
     let inst = schedulers.get(key);
@@ -118,7 +122,14 @@ export default function enhanceExtension(pi: any): void {
       return undefined;
     }
     await applyToolSurfaceForMode(pi, settings.mode);
-    const block = buildPlaybookBlock(settings.mode, run);
+    const repoKey = inspectGitRepo(cwd).root || path.resolve(cwd);
+    const rawHint = summarizeKnowledgeMaintenanceHint(auditProjectKnowledgeCached(repoKey), { includeMissingAgents: false });
+    let onceHint: string | null = null;
+    if (rawHint && shownMaintenanceHints.get(repoKey) !== rawHint) {
+      shownMaintenanceHints.set(repoKey, rawHint);
+      onceHint = rawHint;
+    }
+    const block = buildPlaybookBlock(settings.mode, run, onceHint);
     const nextPrompt = injectPlaybookOnce(ev?.systemPrompt, block);
     if (nextPrompt !== ev?.systemPrompt) {
       return { systemPrompt: nextPrompt };
@@ -131,7 +142,7 @@ export default function enhanceExtension(pi: any): void {
     syncHostStatusUi(ctx, "off", null);
     const run = getScheduler(cwd).getRun();
     if (run && run.status === "running") {
-      getScheduler(cwd).cancelRun();
+      getScheduler(cwd).pauseRun();
     }
   });
 }

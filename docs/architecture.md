@@ -37,9 +37,10 @@ flowchart TB
 - **统一图抽象**：单 Agent（1 step）、预设模板（`implement` / `investigate` / `refactor` / `swarm_explore`）、自主 DAG 与 Swarm（多路并行 + `join: "all" | "first_pass"`）共用同一 `DagScheduler`。
 - **只追加动态规划（Append-Only `extend`）**：禁止篡改已完成或运行中节点；允许在探索/上游步骤完成后通过 `dag_control(action="extend")` 向图尾追加新的下游节点。
 - **智能 Agent Hub 粒度**：纯线性计划（如 `implement`、`refactor`）折叠为 **1 个 `ctx.startAgent`**（阶段变化通过 `setActivity` 实时呈现，结束或阻塞时精确唤醒主会话 1 次）；并行波次每路分支独立上 Agent Hub，方便单看单杀。
-- **冲突与降级**：
+- **软暂停、重启续跑与一键撤回**：`dag_control` 支持 `pause` / `resume`（关闭会话 `session_shutdown` 也会软暂停并保留 `.omp-enhance/active-run.json` 与 worktree，重开即可原地续跑）；`dag_apply(action="apply")` 落盘前自动保存 `.omp-enhance/last-apply-undo.json`，支持 `dag_apply(action="undo")` 一键还原已改/新增文件。
+- **冲突与非 Git 降级**：
   - 并行写分支在汇合时执行真实 `git merge --no-ff`；遇冲突立即 `git merge --abort` 保留上游分支并回报冲突文件列表，绝不静默覆盖。
-  - 非 Git 目录自动降级：只读并行正常执行，写步骤顺序执行并明确提示无法做并行 worktree 隔离。
+  - 非 Git 目录自动降级为顺序执行，并通过 [fs-diff.ts](../src/runner/fs-diff.ts) 轻量前后快照精确识别变更文件，照常触发 `fastVerify`、零历史盲审与治理高亮。
 - **治理高亮与防污染**：`dag_apply(action="preview")` 自动经 `inspectChangedGovernance` 检查是否触及 `AGENTS.md`、`CLAUDE.md`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 及 `docSyncRules` 漂移，要求人工明确同意后才写回。
 
 ---
@@ -51,7 +52,7 @@ flowchart TB
 | 层级 | 允许导入 | 模块与职责 |
 | --- | --- | --- |
 | `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath 与 glob）、`settings`（5 项意图设置 + `rigor` 策略）、`templates`（4 套模板）、`dag-graph`（拓扑/防环/Append-Only/join）、`tool-observation`、`loop-guard`（防空转熔断）、`orientation`（冷启动定向）、`doc-governance`（规范敏感文件与漂移）、`knowledge-audit`（零成本知识库体检，含 `.omp/agents/`） |
-| `src/runner/` | `core`, `runner` | `worktree`（Git worktree 隔离/合并/预览/应用/清理）、`fast-verify`（真实脚本验证）、`step-executor`（短命子会话 + 原生 `.omp/agents/*.md` 加载 + `need_decision` + 防递归）、`blind-review`（零历史独立复核）、`step-pipeline`（单步重试/校验/复核闭环）、`run-store`（原子 JSON 持久化 `.omp-enhance/active-run.json`）、`dag-scheduler`（确定性并行/线性 DAG 调度器） |
+| `src/runner/` | `core`, `runner` | `worktree`（Git worktree 隔离/合并/预览/应用/清理）、`fs-diff`（非 Git 前后目录快照对比与 `last-apply-undo.json` 一键撤回）、`fast-verify`（真实脚本验证）、`step-executor`（短命子会话 + 原生 `.omp/agents/*.md` 加载 + `need_decision` + 防递归）、`blind-review`（零历史独立复核）、`step-pipeline`（单步重试/校验/复核闭环）、`run-store`（原子 JSON 持久化与候选集成/落盘/撤回）、`dag-scheduler`（确定性并行/线性 DAG 调度与软暂停/续跑） |
 | `src/host/` | `core`, `runner`, `host` | `subagent-bridge`（桥接 `ctx.startAgent`）、`playbook`（~25 行无黑话手册 + `strict_coordinator` 工具集）、`status-ui`（原生状态栏进度 + `/dag` 摘要）、`tools`（4 主工具 TypeBox 注册与 L1 返回） |
 | `src/entry.ts` | 装配以上三层 | 防子会话递归加载、注册 4 工具与 `/dag` `/audit`、同步工具可见性与单块 `<omp-enhance-playbook>` |
 

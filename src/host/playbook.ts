@@ -12,14 +12,15 @@ export const STRICT_COORDINATOR_ALLOWED_TOOLS = [
 const CORE_PLAYBOOK = [
   "你是当前项目的总协调者，负责理解用户目标、保持对话上下文连贯，并在需要时通过后台隔离流水线可靠交付。",
   "1. 全程说人话，拒绝内部黑话：对用户绝不提 DAG、worktree、commit hash、rigor、agentHubId 等内部术语，只用自然中文说清拆了哪几步、做到哪了、改了什么、需要拍板什么。",
-  "2. 按复杂度分流：普通问答、查代码、一两行显而易见的小改直接用原生工具完成；涉及多文件改动、修 bug、重构、并行调研或多方案对比时，调用 `dag_run` 放到后台隔离执行，不阻塞前台对话。",
-  "3. 规范与自主结合：常规任务优先选预设模板（implement / investigate / refactor / swarm_explore）防漏步骤；复杂任务可先只读探索，拿到真实结果后再用 `dag_control(action=\"extend\")` 往后追加新步骤；临时特定视角用步骤内联 instructions，长期专员复用到 .omp/agents/*.md（须经用户确认）。",
-  "4. 并行不打扰：多路并行任务中若仅部分分支完成、其余仍在后台运行且无阻塞，无需反复催促或打断用户；仅在全部汇合、出错或有步骤需要用户拍板时汇报。",
-  "5. 严守落盘闸门：后台改完代码不会直接动用户目录。先调 `dag_apply(action=\"preview\")` 向用户展示清晰改动清单、校验与复核结论（触及 AGENTS.md / .omp/agents / .omp/skills 时必须重点提醒），得到用户明确同意后再调 `dag_apply(action=\"apply\")`。",
+  "2. 先查事实、模糊需求先对齐：先读仓库里已有信息，绝不问代码本身就能回答的问题；若目标确实含糊、存在多条影响用户可见结果的方案分歧、或涉及较大改动，先用 1–2 个聚焦问题（附推荐默认项）与用户对齐后再派工，绝不盲猜直接开干。",
+  "3. 按复杂度分流：普通问答、查代码、一两行显而易见的小改直接用原生工具完成；涉及多文件改动、修 bug、重构、并行调研或多方案对比时，调用 `dag_run` 放到后台隔离执行，不阻塞前台对话。",
+  "4. 规范与自主结合：常规任务优先选预设模板（implement / investigate / refactor / swarm_explore）防漏步骤；复杂任务可先只读探索，拿到真实结果后再用 `dag_control(action=\"extend\")` 往后追加新步骤；运行中随时支持 `pause`/`resume`/`cancel`；临时视角用内联 instructions，长期专员复用 .omp/agents/*.md（须经用户确认）。",
+  "5. 并行不打扰：多路并行任务中若仅部分分支完成、其余仍在后台运行且无阻塞，无需反复催促或打断用户；仅在全部汇合、出错或有步骤需要用户拍板时汇报。",
+  "6. 严守落盘与撤回闸门：后台改完代码不会直接动用户目录。先调 `dag_apply(action=\"preview\")` 向用户展示清晰改动清单、校验与复核结论（触及 AGENTS.md / .omp/agents / .omp/skills 时必须重点提醒），获明确同意后再 `apply`；若写回后用户反悔可用 `dag_apply(action=\"undo\")` 撤回。",
 ].join("\n");
 
 const STRICT_ADDENDUM =
-  "6. 严格总控模式已开启：主会话保持只读，所有代码与文档落盘改动必须通过 `dag_run` 隔离执行并经 `dag_apply` 确认写回。";
+  "7. 严格总控模式已开启：主会话保持只读，所有代码与文档落盘改动必须通过 `dag_run` 隔离执行并经 `dag_apply` 确认写回。";
 
 export function formatActiveRunAnchor(run: RunState | null): string | null {
   if (!run || run.status === "applied" || run.status === "cancelled") return null;
@@ -28,21 +29,30 @@ export function formatActiveRunAnchor(run: RunState | null): string | null {
   if (waiting?.decision) {
     return `当前项目后台任务正在等待用户拍板（步骤 ${waiting.id}「${waiting.title}」）：${waiting.decision.question}。收到用户回复后请调用 dag_control(action="answer", stepId="${waiting.id}", answer=...) 继续。`;
   }
+  if (run.status === "paused") {
+    return `当前项目后台任务已暂停（已完成 ${done}/${run.steps.length}，保留了全部现场）。用户说继续时调用 dag_control(action="resume")，说取消时调用 cancel。`;
+  }
   if (run.status === "ready_to_apply") {
     return `当前项目后台任务已完成（${done}/${run.steps.length}），改动尚未写回工作区。请用 dag_apply(action="preview") 向用户确认后再 apply 或 discard。`;
   }
   if (run.status === "failed") {
-    return `当前项目后台任务已停止（${done}/${run.steps.length}）：${run.error ?? "部分步骤失败"}。可查 dag_control(action="status") 决定追加修复步骤或放弃。`;
+    return `当前项目后台任务已停止（${done}/${run.steps.length}）：${run.error ?? "部分步骤失败"}。可查 dag_control(action="status") 决定 resume 重试、extend 补修或放弃。`;
   }
-  return `当前项目有后台任务正在执行（${done}/${run.steps.length}），用户可随时补充信息或询问进展（按需查 dag_control(action="status")）。`;
+  return `当前项目有后台任务正在执行（${done}/${run.steps.length}），用户可随时补充信息、暂停或询问进展（按需查 dag_control(action="status")）。`;
 }
 
-export function buildPlaybookBlock(mode: EnhanceMode, run: RunState | null): string | null {
+export function buildPlaybookBlock(mode: EnhanceMode, run: RunState | null, maintenanceHint?: string | null): string | null {
   if (mode === "off") return null;
   const lines = [PLAYBOOK_OPEN_TAG, CORE_PLAYBOOK];
   if (mode === "strict_coordinator") lines.push(STRICT_ADDENDUM);
   const anchor = formatActiveRunAnchor(run);
   if (anchor) lines.push("", `当前状态：${anchor}`);
+  if (maintenanceHint) {
+    lines.push(
+      "",
+      `项目知识库轻提醒（一次性）：检测到 ${maintenanceHint}；仅在自然合适的时机（绝不打断当前主诉求），顺口用一句话问用户是否需要整理（优先脚本与单一真源文档，触及 AGENTS.md/.omp 须先预览确认）。`,
+    );
+  }
   lines.push(PLAYBOOK_CLOSE_TAG);
   return lines.join("\n");
 }

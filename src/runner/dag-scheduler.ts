@@ -1,31 +1,22 @@
 import { randomUUID } from "node:crypto";
 import {
-  buildDagSteps, collectTerminalWriteSteps, extendDagSteps,
+  buildDagSteps, extendDagSteps,
   findReadySteps, findSupersededSiblings, isLinearPlan, isStepUnsatisfiable, projectRunStatus,
 } from "../core/dag-graph.ts";
-import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import type { RunState, StepInput, StepState, TemplateName } from "../core/types.ts";
 import {
-  collectRunBranches, formatDeliveryReport, formatStepLaneDelivery, isRunActive,
-  loadActiveRun, saveActiveRun,
+  buildRunApplyPreview, collectRunBranches, executeRunApply, executeRunUndo, formatDeliveryReport,
+  formatStepLaneDelivery, integrateSettledRun, isRunActive, loadActiveRun, saveActiveRun,
+  type ApplyPreviewResult,
 } from "./run-store.ts";
 import {
   prepareStepWorkDir, runStepPipeline,
   type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime,
 } from "./step-pipeline.ts";
-import {
-  applyCandidateToWorkspace, buildCandidatePreview, cleanupRunWorktrees,
-  createStepWorktree, inspectGitRepo, mergeCommitsIntoWorktree, type CandidatePreview,
-} from "./worktree.ts";
+import { cleanupRunWorktrees, inspectGitRepo } from "./worktree.ts";
 
-export { isRunActive, loadActiveRun, runStateFilePath } from "./run-store.ts";
+export { isRunActive, loadActiveRun, runStateFilePath, type ApplyPreviewResult } from "./run-store.ts";
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./step-pipeline.ts";
-
-export interface ApplyPreviewResult {
-  run: RunState;
-  preview: CandidatePreview | null;
-  governance: GovernanceHighlight;
-}
 
 export class DagScheduler {
   private run: RunState | null = null;
@@ -131,13 +122,58 @@ export class DagScheduler {
     return this.run;
   }
 
+  pauseRun(stepId?: string): RunState {
+    if (!this.run) throw new Error("当前项目没有可暂停的任务计划。");
+    const targets = stepId ? this.run.steps.filter((s) => s.id === stepId) : this.run.steps;
+    if (stepId && targets.length === 0) throw new Error(`未找到步骤 "${stepId}"。`);
+    for (const step of targets) {
+      if (step.status === "running" || step.status === "pending") {
+        step.status = "paused";
+        this.controllers.get(step.id)?.abort();
+      }
+    }
+    this.run.status = projectRunStatus(this.run.steps);
+    this.persist();
+    return this.run;
+  }
+
+  resumeRun(runtime?: SchedulerRuntime, retryFailed = true): RunState {
+    if (!this.run) throw new Error("当前项目没有可恢复的任务计划。");
+    if (this.run.status === "applied" || this.run.status === "cancelled") {
+      throw new Error(`任务计划已处于终态 (${this.run.status})，无法恢复。`);
+    }
+    if (runtime) this.runtime = runtime;
+    let reactivated = 0;
+    const isColdRestart = this.activeTasks.size === 0;
+    for (const step of this.run.steps) {
+      if (step.status === "paused" || (isColdRestart && step.status === "running")) {
+        step.status = "pending";
+        step.error = undefined;
+        reactivated += 1;
+      } else if (retryFailed && (step.status === "failed" || step.status === "skipped")) {
+        step.status = "pending";
+        step.error = undefined;
+        step.conflictFiles = undefined;
+        reactivated += 1;
+      }
+    }
+    if (reactivated === 0) {
+      throw new Error("当前计划没有处于暂停或失败状态的步骤可恢复。");
+    }
+    this.run.error = undefined;
+    this.run.status = "running";
+    this.persist();
+    this.kickSchedule();
+    return this.run;
+  }
+
   cancelRun(stepId?: string): RunState {
     if (!this.run) throw new Error("当前项目没有可取消的任务计划。");
     const targets = stepId ? this.run.steps.filter((s) => s.id === stepId) : this.run.steps;
     if (stepId && targets.length === 0) throw new Error(`未找到步骤 "${stepId}"。`);
     for (const step of targets) {
       this.controllers.get(step.id)?.abort();
-      if (step.status === "running" || step.status === "pending" || step.status === "waiting_decision") {
+      if (step.status === "running" || step.status === "pending" || step.status === "paused" || step.status === "waiting_decision") {
         step.status = "cancelled";
         step.finishedAt = Date.now();
       }
@@ -150,36 +186,19 @@ export class DagScheduler {
 
   previewApply(): ApplyPreviewResult {
     if (!this.run) throw new Error("当前项目没有可预览的任务计划。");
-    const preview = this.run.isGitRepo && this.run.baseCommit && this.run.candidateCommit
-      ? buildCandidatePreview(this.run.cwd, this.run.baseCommit, this.run.candidateCommit)
-      : null;
-    const changedFiles = preview?.changedFiles
-      ?? [...new Set(this.run.steps.flatMap((s) => s.changedFiles))].sort();
-    const governance = inspectChangedGovernance({
-      cwd: this.run.cwd,
-      changedFiles,
-      isProjectTrusted: this.runtime?.isProjectTrusted ?? false,
-    });
-    return { run: this.run, preview, governance };
+    return buildRunApplyPreview(this.run, this.runtime?.isProjectTrusted ?? false);
   }
 
   applyChanges(): { ok: boolean; appliedFiles: string[]; error?: string } {
     if (!this.run) return { ok: false, appliedFiles: [], error: "当前项目没有可应用的任务计划。" };
-    if (this.run.status !== "ready_to_apply") {
-      return { ok: false, appliedFiles: [], error: `当前计划状态为 ${this.run.status}，尚未达到可应用状态。` };
-    }
-    if (!this.run.isGitRepo || !this.run.baseCommit || !this.run.candidateCommit) {
-      this.run.status = "applied";
-      this.run.appliedFiles = [...new Set(this.run.steps.flatMap((s) => s.changedFiles))].sort();
-      this.persist();
-      return { ok: true, appliedFiles: this.run.appliedFiles };
-    }
-    const res = applyCandidateToWorkspace(this.run.cwd, this.run.baseCommit, this.run.candidateCommit);
-    if (!res.ok) return res;
-    cleanupRunWorktrees(this.run.cwd, this.run.runId, collectRunBranches(this.run));
-    this.run.status = "applied";
-    this.run.appliedFiles = res.appliedFiles;
-    this.persist();
+    const res = executeRunApply(this.run);
+    if (res.ok) this.persist();
+    return res;
+  }
+
+  undoLastApply(cwd?: string): { ok: boolean; restoredFiles: string[]; skippedFiles: string[]; error?: string } {
+    const res = executeRunUndo(this.run, cwd);
+    if (res.ok && this.run) this.persist();
     return res;
   }
 
@@ -359,28 +378,7 @@ export class DagScheduler {
   private finalizeIfSettled(): void {
     const run = this.run;
     if (!run) return;
-    run.status = projectRunStatus(run.steps);
-    if (run.status === "ready_to_apply" && run.isGitRepo) {
-      const terminalWrites = collectTerminalWriteSteps(run.steps);
-      if (terminalWrites.length === 1) {
-        const only = terminalWrites[0]!;
-        run.candidateCommit = only.commitSha;
-        run.candidateBranch = only.branchName;
-        run.candidateWorktree = only.worktreePath;
-      } else if (terminalWrites.length > 1) {
-        const wt = createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId: "_integrate", baseCommit: terminalWrites[0]!.commitSha! });
-        const merged = mergeCommitsIntoWorktree(wt.worktreePath, terminalWrites.slice(1).map((t) => t.commitSha!));
-        run.candidateBranch = wt.branchName;
-        run.candidateWorktree = wt.worktreePath;
-        if (!merged.ok) {
-          run.status = "failed";
-          run.error = `并行改动合并发生冲突（${merged.conflictFiles.join(", ")}），可追加冲突解决步骤或请用户裁定。`;
-        } else {
-          run.candidateCommit = merged.headSha;
-        }
-      }
-    }
-    run.summary = formatDeliveryReport(run);
+    integrateSettledRun(run);
     this.persist();
   }
 }

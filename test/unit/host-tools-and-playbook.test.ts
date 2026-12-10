@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { invalidateKnowledgeAuditCache } from "../../src/core/knowledge-audit.ts";
 import enhanceExtension from "../../src/entry.ts";
 import { buildPlaybookBlock, injectPlaybookOnce, PLAYBOOK_OPEN_TAG } from "../../src/host/playbook.ts";
 import { formatReadOnlyDagSummary, formatStatusLine } from "../../src/host/status-ui.ts";
@@ -91,8 +92,17 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const res = await before({ systemPrompt: ["Native OMP"] }, { cwd: dir, isProjectTrusted: true });
       expect(Array.isArray(res?.systemPrompt)).toBe(true);
       expect(res.systemPrompt.join("\n")).toContain("<omp-enhance-playbook>");
+      expect(res.systemPrompt.join("\n")).toContain("模糊需求先对齐");
       expect(activeTools).toContain("dag_run");
       expect(activeTools).toContain("project_audit");
+
+      // Proactive knowledge maintenance hint appears ONCE when broken link exists, then stays quiet:
+      writeFileSync(path.join(dir, "AGENTS.md"), "# Map\nSee [missing](docs/ghost.md)\n");
+      invalidateKnowledgeAuditCache(dir);
+      const resRot1 = await before({ systemPrompt: ["Native OMP"] }, { cwd: dir, isProjectTrusted: true });
+      expect(resRot1.systemPrompt.join("\n")).toContain("项目知识库轻提醒");
+      const resRot2 = await before({ systemPrompt: ["Native OMP"] }, { cwd: dir, isProjectTrusted: true });
+      expect(resRot2.systemPrompt.join("\n")).not.toContain("项目知识库轻提醒");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

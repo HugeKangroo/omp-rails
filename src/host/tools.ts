@@ -151,10 +151,10 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
   return {
     name: "dag_control",
     label: "Control Background Plan",
-    description: "Inspect status, append new downstream steps (extend), answer a paused decision, or cancel the active plan.",
+    description: "Inspect status, pause/resume from checkpoint, append new downstream steps (extend), answer a paused decision, or cancel.",
     parameters: kit.obj({
-      action: kit.en(["status", "extend", "answer", "cancel"]),
-      stepId: kit.str("Target step id for 'answer' or single-step 'cancel'."),
+      action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel"]),
+      stepId: kit.str("Target step id for 'answer', single-step 'pause', or single-step 'cancel'."),
       answer: kit.str("User's plain-language decision when action='answer'."),
       steps: kit.arr(stepSchema, "New downstream steps to append when action='extend'."),
     }, ["action"]),
@@ -170,6 +170,15 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
         if (action === "status") {
           const run = scheduler.getRun();
           return textResult(run ? formatCompactStatus(run) : "当前项目没有任务计划。");
+        }
+        if (action === "pause") {
+          const stepId = typeof params?.stepId === "string" && params.stepId.trim() ? params.stepId.trim() : undefined;
+          const run = scheduler.pauseRun(stepId);
+          return textResult(`已暂停${stepId ? `步骤 ${stepId}` : "当前计划"}（保留现场，随时可恢复）。\n${formatCompactStatus(run)}`);
+        }
+        if (action === "resume") {
+          const run = scheduler.resumeRun(buildRuntime(deps, ctx, settings, isTrusted), true);
+          return textResult(`已从保留现场恢复继续执行。\n${formatCompactStatus(run)}`);
         }
         if (action === "extend") {
           const additions = parseStepsParam(params?.steps);
@@ -200,9 +209,9 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
 function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>) {
   return {
     name: "dag_apply",
-    label: "Preview or Apply Changes",
-    description: "Preview isolated candidate changes (with AGENTS.md / .omp governance highlights), apply them after user confirmation, or discard them.",
-    parameters: kit.obj({ action: kit.en(["preview", "apply", "discard"]) }, ["action"]),
+    label: "Preview, Apply, or Undo Changes",
+    description: "Preview isolated candidate changes (with AGENTS.md / .omp governance highlights), apply them after user confirmation, undo the last apply, or discard.",
+    parameters: kit.obj({ action: kit.en(["preview", "apply", "undo", "discard"]) }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd();
       const scheduler = deps.getScheduler(cwd);
@@ -222,7 +231,12 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
             if (preview.diffStat) lines.push(`变更统计:\n${preview.diffStat}`);
             if (preview.diffPatch) lines.push(`改动详情:\n${preview.diffPatch}`);
           } else {
-            lines.push("当前计划无待应用的 Git 候选改动。");
+            const nonGitFiles = [...new Set(run.steps.flatMap((s) => s.changedFiles))].sort();
+            lines.push(
+              nonGitFiles.length > 0
+                ? `改动文件 (${nonGitFiles.length}): ${nonGitFiles.join(", ")}`
+                : "当前计划无待应用的 Git 候选改动。",
+            );
           }
           return textResult(lines.join("\n\n"), {
             sensitiveFiles: governance.sensitiveFiles,
@@ -232,7 +246,13 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
         if (action === "apply") {
           const res = scheduler.applyChanges();
           if (!res.ok) return textResult(`写回失败：${res.error}`);
-          return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${res.appliedFiles.join(", ") || "无文件变更"}）。`);
+          return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${res.appliedFiles.join(", ") || "无文件变更"}；如需撤回可调用 dag_apply(action="undo")）。`);
+        }
+        if (action === "undo") {
+          const res = scheduler.undoLastApply(cwd);
+          if (!res.ok) return textResult(`撤回失败：${res.error}`);
+          const skipNote = res.skippedFiles.length > 0 ? `（跳过超大或越界文件：${res.skippedFiles.join(", ")}）` : "";
+          return textResult(`已撤回最近一次写回，恢复 ${res.restoredFiles.length} 个文件：${res.restoredFiles.join(", ") || "无"}${skipNote}。`);
         }
         if (action === "discard") {
           const run = scheduler.discardRun();

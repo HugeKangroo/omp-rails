@@ -13,6 +13,7 @@ export type JoinPolicy = "all" | "first_pass";
 export type StepStatus =
   | "pending"
   | "running"
+  | "paused"
   | "passed"
   | "failed"
   | "waiting_decision"
@@ -21,6 +22,7 @@ export type StepStatus =
 
 export type RunStatus =
   | "running"
+  | "paused"
   | "waiting_decision"
   | "ready_to_apply"
   | "applied"

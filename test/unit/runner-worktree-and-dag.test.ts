@@ -217,4 +217,106 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  test("supports soft pause -> cold reload resume, and apply -> one-click undo", async () => {
+    const repo = initTempGitRepo("enhance-v2-pause-undo-");
+    try {
+      const s1 = new DagScheduler();
+      let step1Started!: () => void;
+      const startedP = new Promise<void>((r) => { step1Started = r; });
+
+      const runtime = {
+        isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir, signal }: any) => {
+          if (step.attempt === 1 && step.id === "w1") {
+            writeFileSync(path.join(workDir, "shared.txt"), "partial-work\n");
+            step1Started();
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 2_000);
+              signal?.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+            });
+            return { outcome: "aborted" as const, assistantText: "", usage: { inputTokens: 2, outputTokens: 1, costUsd: 0 } };
+          }
+          expect(readFileSync(path.join(workDir, "shared.txt"), "utf8")).toBe("partial-work\n");
+          writeFileSync(path.join(workDir, "shared.txt"), "final-updated\n");
+          writeFileSync(path.join(workDir, "brand_new.txt"), "hello\n");
+          return { outcome: "done" as const, assistantText: "Finished after resume", usage: { inputTokens: 5, outputTokens: 5, costUsd: 0.01 } };
+        },
+      };
+
+      s1.startRun({
+        cwd: repo,
+        goal: "Pause and undo demo",
+        steps: [{ id: "w1", title: "Write", goal: "Edit shared & add new", mode: "write", review: false }],
+        runtime,
+      });
+      await startedP;
+      s1.pauseRun();
+      await s1.waitForIdle();
+      expect(s1.getRun()!.status).toBe("paused");
+
+      // Simulate terminal restart with a brand-new DagScheduler instance hydrating from disk!
+      const s2 = new DagScheduler();
+      expect(s2.hydrate(repo)?.status).toBe("paused");
+      s2.resumeRun(runtime);
+      await s2.waitForIdle();
+      expect(s2.getRun()!.status).toBe("ready_to_apply");
+
+      const applied = s2.applyChanges();
+      expect(applied.ok).toBe(true);
+      expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("final-updated\n");
+      expect(existsSync(path.join(repo, "brand_new.txt"))).toBe(true);
+
+      // One-click undo restores modified file and removes newly added file!
+      const undone = s2.undoLastApply(repo);
+      expect(undone.ok).toBe(true);
+      expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("line1\n");
+      expect(existsSync(path.join(repo, "brand_new.txt"))).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("detects changed files, runs fastVerify repair loop & blind review in non-Git folders", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "enhance-v2-nongit-"));
+    try {
+      writeFileSync(path.join(dir, "notes.md"), "initial\n");
+      const scheduler = new DagScheduler();
+      let reviewSeenDiff = "";
+      scheduler.startRun({
+        cwd: dir,
+        goal: "Update non-git notes",
+        steps: [{
+          id: "edit-doc",
+          title: "Edit notes",
+          goal: "Write validated notes.md",
+          mode: "write",
+          verify: ["grep -q '^verified$' notes.md"],
+          review: true,
+        }],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async ({ workDir, repairFeedback }) => {
+            writeFileSync(path.join(workDir, "notes.md"), repairFeedback ? "verified\n" : "draft\n");
+            return { outcome: "done", assistantText: "Edited", usage: { inputTokens: 5, outputTokens: 5, costUsd: 0.01 } };
+          },
+          reviewStep: async ({ diffStat }) => {
+            reviewSeenDiff = diffStat;
+            return { result: parseBlindReviewVerdict("VERDICT: PASS\nClean update."), usage: { inputTokens: 5, outputTokens: 5, costUsd: 0.005 } };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      const run = scheduler.getRun()!;
+      expect(run.isGitRepo).toBe(false);
+      expect(run.status).toBe("ready_to_apply");
+      expect(run.steps[0]!.changedFiles).toEqual(["notes.md"]);
+      expect(run.steps[0]!.attempt).toBe(2); // 1 fail fastVerify + 1 repair pass!
+      expect(reviewSeenDiff).toContain("M notes.md");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

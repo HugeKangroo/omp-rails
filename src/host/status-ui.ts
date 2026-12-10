@@ -13,6 +13,9 @@ export function formatStatusLine(mode: EnhanceMode, run: RunState | null): strin
   if (run.status === "waiting_decision") {
     return `后台任务待拍板 (${done}/${total}) · 请在对话中回复`;
   }
+  if (run.status === "paused") {
+    return `后台任务已暂停 (${done}/${total}) · 可随时继续`;
+  }
   if (run.status === "ready_to_apply") {
     return `后台改动已就绪 (${done}/${total}) · 待确认写回`;
   }

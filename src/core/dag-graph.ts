@@ -224,6 +224,7 @@ export function isLinearPlan(steps: readonly StepState[]): boolean {
 export function projectRunStatus(steps: readonly StepState[]): RunStatus {
   if (steps.some((s) => s.status === "running")) return "running";
   if (steps.some((s) => s.status === "waiting_decision")) return "waiting_decision";
+  if (steps.some((s) => s.status === "paused")) return "paused";
   if (steps.some((s) => s.status === "pending")) return "running";
   if (steps.some((s) => s.status === "failed")) return "failed";
   if (steps.every((s) => s.status === "cancelled" || s.status === "skipped")) return "cancelled";

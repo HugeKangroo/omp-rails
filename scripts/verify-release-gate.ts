@@ -329,6 +329,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
           mainPhase = 3;
           return sseToolCall("m-apply", "dag_apply", { action: "apply" });
         }
+        if (mainPhase === 4) return sseText("已撤回写回改动。");
         return sseText("改动已全部写回你的工作区。");
       }
       if (mainPhase === 0) {
@@ -343,6 +344,10 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         mainPhase = 2;
         return sseToolCall("m-prev", "dag_apply", { action: "preview" });
       }
+      if (mainPhase === 3) {
+        mainPhase = 4;
+        return sseToolCall("m-undo", "dag_apply", { action: "undo" });
+      }
       return sseText("完成。");
     },
     async drive({ send, waitFor, waitForState, cwd }) {
@@ -353,7 +358,6 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         const st = JSON.parse(readFileSync(p, "utf8"));
         return st.status === "ready_to_apply";
       }, "run ready_to_apply");
-      // Main workspace must remain untouched until explicit apply!
       assert.equal(existsSync(path.join(cwd, "result.txt")), false, "worktree must isolate real workspace before apply");
 
       await send({ type: "prompt", id: "p-apply", message: "预览并应用改动" });
@@ -362,9 +366,13 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       assert.equal(sawReview, true, "blind review must run on template='implement'");
       assert.ok(previewText.includes("AGENTS.md"), "preview must highlight AGENTS.md");
       await waitFor((e) => e.type === "session_settled", "settled");
+
+      // Verify one-click undo removes newly applied files cleanly via real OMP RPC:
+      await send({ type: "prompt", id: "p-undo", message: "撤回刚才写回的改动" });
+      await waitForState(() => !existsSync(path.join(cwd, "result.txt")), "result.txt undone");
     },
   });
-  console.log("  ✓ Scenario 2: template=implement via ctx.startAgent + worktree + fastVerify + blind review + apply");
+  console.log("  ✓ Scenario 2: template=implement via ctx.startAgent + worktree + fastVerify + blind review + apply + undo");
 }
 
 // Scenario 3: Parallel DAG merge + conflict detection.
