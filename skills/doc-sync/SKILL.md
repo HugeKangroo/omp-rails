@@ -16,14 +16,14 @@ Keep unrelated working-tree changes outside the task. Never write unverified ass
 
 ## Mode A · Post-Delivery Docs Sync
 
-1. Start from the actual Git diff or `dag_apply(action="preview")` changed files and `docDrift` highlights. Treat drift hints as leads to verify.
+1. Start from the actual Git diff or `dag_apply(action="preview")` changed files and `文档同步提示` (`docDriftSummary`) highlights. Treat drift hints as leads to verify.
 2. Read the relevant passages in `README.md` or `docs/**`. If the text already agrees with verified evidence, report that finding and finish.
-3. Keep ordinary documentation edits scoped strictly to the affected docs; exclude unrelated source, tests, `AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, and `.omp/skills/**` unless the user explicitly approves them.
+3. Keep ordinary documentation edits scoped strictly to the affected docs; exclude unrelated source, tests, `AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, `.omp/skills/**`, and `.omp/plugin-overrides.json` unless the user explicitly approves them.
 4. Make the smallest factual edit. Verify changed examples and relative links, then report edited paths with supporting evidence.
 
-## Mode B · Protected Governance Proposal (`AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, `.omp/skills/**`)
+## Mode B · Protected Governance Proposal (`AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, `.omp/skills/**`, `.omp/plugin-overrides.json`)
 
-Use proposal-only review for every `AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, and `.omp/skills/**`.
+Use proposal-only review for every `AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, `.omp/skills/**`, and `.omp/plugin-overrides.json`.
 - Propose an instruction only when it applies across future tasks and is backed by a verified file path, script, or command output.
 - Revise, merge, or prune existing instructions first; keep one-off findings in the task report.
 - Present the smallest unified diff via `dag_apply(action="preview")` or in chat with concrete evidence. Wait for explicit user approval before applying.

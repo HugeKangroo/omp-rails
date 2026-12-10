@@ -1,5 +1,5 @@
-export const ENHANCE_MODES = ["off", "assist", "strict_coordinator"] as const;
-export type EnhanceMode = (typeof ENHANCE_MODES)[number];
+export const RAILS_MODES = ["off", "assist", "strict_coordinator"] as const;
+export type RailsMode = (typeof RAILS_MODES)[number];
 
 export const RIGOR_MODES = ["fast", "balanced", "strict"] as const;
 export type RigorMode = (typeof RIGOR_MODES)[number];
@@ -25,12 +25,13 @@ export type RunStatus =
   | "paused"
   | "waiting_decision"
   | "ready_to_apply"
+  | "completed"
   | "applied"
   | "failed"
   | "cancelled";
 
-export interface EnhanceSettings {
-  mode: EnhanceMode;
+export interface RailsSettings {
+  mode: RailsMode;
   rigor: RigorMode;
   brainModel: string;
   workerModel: string;
@@ -104,6 +105,9 @@ export interface StepState {
   agentHubId?: string;
   verifyRuns: StepVerifyEntry[];
   reviewResult?: StepReviewResult;
+  supersededByFirstPass?: boolean;
+  winnerStepId?: string;
+  allowConflictWorktree?: boolean;
   spentUsd: number;
   startedAt?: number;
   finishedAt?: number;
@@ -112,6 +116,7 @@ export interface StepState {
 export interface RunState {
   runId: string;
   cwd: string;
+  launchCwd?: string;
   goal: string;
   context?: string;
   template?: TemplateName;
@@ -121,6 +126,7 @@ export interface RunState {
   candidateWorktree?: string;
   candidateBranch?: string;
   status: RunStatus;
+  budgetPaused?: boolean;
   steps: StepState[];
   spentUsd: number;
   maxCostUsd: number;
@@ -130,7 +136,6 @@ export interface RunState {
   summary?: string;
   error?: string;
   appliedFiles?: string[];
-  appliedBackupCommit?: string;
 }
 
 export interface UsageSummary {

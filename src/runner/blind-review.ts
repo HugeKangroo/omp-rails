@@ -1,20 +1,37 @@
 import { isGovernanceSensitivePath } from "../core/doc-governance.ts";
+import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { getRigorPolicy } from "../core/settings.ts";
-import type { EnhanceSettings, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
+import type { RailsSettings, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { executeStepTurn } from "./step-executor.ts";
 
 export function shouldTriggerBlindReview(input: {
-  settings: EnhanceSettings;
+  settings: RailsSettings;
   step: StepState;
   changedFiles: readonly string[];
+  workDir?: string;
 }): boolean {
   if (input.step.mode !== "write" || input.changedFiles.length === 0) return false;
   if (input.step.review === false) return false;
   if (input.step.review === true) return true;
   const policy = getRigorPolicy(input.settings.rigor);
   if (policy.blindReviewMode === "always") return true;
-  if (input.changedFiles.some((f) => isGovernanceSensitivePath(f))) return true;
+  if (input.changedFiles.some((f) => {
+    if (isGovernanceSensitivePath(f)) return true;
+    if (!input.workDir) return false;
+    const phys = resolveSafeTargetRealpath(input.workDir, f);
+    return phys.escapesWorkspace || isGovernanceSensitivePath(phys.relPath);
+  })) {
+    return true;
+  }
   return input.settings.rigor === "balanced" && input.changedFiles.length >= 3;
+}
+
+function stripMarkdownDecorators(line: string): string {
+  return line
+    .trim()
+    .replace(/^[#>*\s`-]+/, "")
+    .replace(/[*`]+$/g, "")
+    .trim();
 }
 
 export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
@@ -23,14 +40,20 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
     return { passed: false, verdict: "盲审未输出明确结论", issues: ["Empty blind review output"] };
   }
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const verdictLine = lines.find((l) => /^(?:VERDICT\s*:\s*)?(?:PASS|FAIL|ISSUES?)\b/i.test(l)) ?? lines[0]!;
-  const isPass = /^(?:VERDICT\s*:\s*)?PASS\b/i.test(verdictLine) && !/\bFAIL\b/i.test(verdictLine);
+  const cleanedLines = lines.map(stripMarkdownDecorators);
+  const explicitVerdict = cleanedLines.find((l) => /^VERDICT\s*:\s*(?:PASS|FAIL)\b/i.test(l));
+  const standaloneVerdict = cleanedLines.find((l) => /^(?:PASS|FAIL)$/i.test(l));
+  const verdictLine = explicitVerdict ?? standaloneVerdict ?? cleanedLines[0]!;
+
+  const isExactPass = /^(?:VERDICT\s*:\s*)?PASS(?:\s*[.。!！]?|\s*\([^)]*\))$/i.test(verdictLine)
+    && !/\b(?:FAIL|ISSUE|BUG|ERROR|BLOCK)\b/i.test(verdictLine);
+
   const issues = lines
     .filter((l) => /^[-*•]\s+/.test(l) || /^\d+\.\s+/.test(l))
     .map((l) => l.replace(/^(?:[-*•]|\d+\.)\s+/, "").trim())
     .filter(Boolean);
 
-  if (isPass) {
+  if (isExactPass) {
     return { passed: true, verdict: verdictLine, issues: [] };
   }
   return {
@@ -43,13 +66,15 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
 export interface RunBlindReviewInput {
   pi: any;
   hostCtx: any;
-  settings: EnhanceSettings;
+  settings: RailsSettings;
   step: StepState;
   workDir: string;
   repoRoot: string;
+  launchCwd?: string;
   isProjectTrusted: boolean;
   diffStat: string;
   diffPatch: string;
+  truncated?: boolean;
   verifyRuns: readonly StepVerifyEntry[];
   signal?: AbortSignal;
   onActivity?: (label: string) => void;
@@ -60,6 +85,9 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
   const verifySummary = input.verifyRuns.length > 0
     ? input.verifyRuns.map((v) => `- ${v.id} [${v.command}] => exit ${v.exitCode}`).join("\n")
     : "- (no automated fastVerify commands configured)";
+  const truncNote = input.truncated
+    ? "\nNOTE: The inline diff patch was truncated. Use `read` to inspect any omitted changed files listed in Diff summary."
+    : "";
 
   const reviewStep: StepState = {
     id: `${input.step.id}-review`,
@@ -68,14 +96,15 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
       `Independently review the diff below against the original step goal. You have NO prior worker conversation.`,
       `Original goal:\n${input.step.goal}`,
       `Automated checks:\n${verifySummary}`,
-      `Diff summary:\n${input.diffStat || "(no stat)"}`,
-      `Diff patch:\n\`\`\`diff\n${input.diffPatch}\n\`\`\``,
+      `Diff summary:\n${input.diffStat || "(no stat)"}${truncNote}`,
+      `Diff patch:\n~~~~diff\n${input.diffPatch}\n~~~~`,
       `Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n\nOR:\nVERDICT: FAIL\n- <concrete bug, regression, missing requirement, or security/data defect with file:line>`,
       `Do NOT block on minor style preferences.`,
     ].join("\n\n"),
     mode: "read",
     dependsOn: [],
     join: "all",
+    // Only pick up a project-authored `.omp/agents/reviewer.md` (never OMP's bundled `reviewer.md` which requires `yield`).
     agent: "reviewer",
     instructions: "You are a zero-history independent reviewer. Only flag real correctness defects, missing requirements, or unsafe changes grounded in the actual diff and repository files.",
     status: "running",
@@ -92,7 +121,10 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
     step: reviewStep,
     workDir: input.workDir,
     repoRoot: input.repoRoot,
+    launchCwd: input.launchCwd,
     isProjectTrusted: input.isProjectTrusted,
+    noContextFiles: true,
+    projectAgentOnly: true,
     upstreamSummaries: [],
     signal: input.signal,
     onActivity: input.onActivity,

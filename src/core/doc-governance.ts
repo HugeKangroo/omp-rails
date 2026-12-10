@@ -38,9 +38,8 @@ export function isGovernanceSensitivePath(relPath: string): boolean {
   const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
   if (!norm) return false;
   if (isInstructionBasename(norm)) return true;
-  if (norm === ".omp/skills" || norm.startsWith(".omp/skills/")) return true;
-  if (norm === ".omp/agents" || norm.startsWith(".omp/agents/")) return true;
-  if (norm === ".omp/plugin-overrides.json") return true;
+  if (/(?:^|\/)\.omp\/(?:skills|agents)(?:\/|$)/.test(norm)) return true;
+  if (/(?:^|\/)\.omp\/plugin-overrides\.json$/.test(norm)) return true;
   return false;
 }
 
@@ -107,18 +106,20 @@ export function loadProjectDocSyncRules(
 
 export function inspectChangedGovernance(input: {
   cwd: string;
+  inspectRoot?: string;
   changedFiles: readonly string[];
   isProjectTrusted: boolean;
   rules?: readonly DocSyncRule[] | null;
 }): GovernanceHighlight {
   const changed = [...new Set(input.changedFiles.map(normalizeRelPath).filter(Boolean))].sort();
+  const inspectDir = input.inspectRoot ?? input.cwd;
   const sensitive = new Set<string>();
   for (const rel of changed) {
     if (isGovernanceSensitivePath(rel)) {
       sensitive.add(rel);
       continue;
     }
-    const physical = resolveSafeTargetRealpath(input.cwd, rel);
+    const physical = resolveSafeTargetRealpath(inspectDir, rel);
     if (physical.escapesWorkspace || isGovernanceSensitivePath(physical.relPath)) {
       sensitive.add(rel);
     }
@@ -127,34 +128,43 @@ export function inspectChangedGovernance(input: {
   const rules = input.rules !== undefined
     ? input.rules
     : loadProjectDocSyncRules(input.cwd, input.isProjectTrusted);
-  const candidates = changed.filter((f) => !matchesGlobList(f, NON_TRIGGERS) && !isInstructionBasename(f));
+  const defaultCandidates = changed.filter((f) => !matchesGlobList(f, NON_TRIGGERS) && !isInstructionBasename(f));
   const triggers = new Set<string>();
   const suggested = new Set<string>();
+  const labels = new Set<string>();
 
-  if (candidates.length > 0) {
+  if (changed.length > 0) {
     if (!rules) {
-      for (const file of candidates) {
+      for (const file of defaultCandidates) {
         if (matchesGlobList(file, DEFAULT_CONTRACT_ENTRIES)) triggers.add(file);
       }
       const docsTouched = changed.some((f) => matchesGlobList(f, ORDINARY_DOCS) && !isInstructionBasename(f));
       if (triggers.size > 0 && !docsTouched) {
-        if (pathStat(path.join(input.cwd, "README.md"))?.isFile()) suggested.add("README.md");
-        if (pathStat(path.join(input.cwd, "docs"))?.isDirectory()) suggested.add("docs/");
+        if (pathStat(path.join(inspectDir, "README.md"))?.isFile()) suggested.add("README.md");
+        if (pathStat(path.join(inspectDir, "docs"))?.isDirectory()) suggested.add("docs/");
       }
     } else {
       for (const rule of rules) {
-        const hits = candidates.filter((f) => matchesGlobList(f, rule.when));
-        if (!hits.length || changed.some((f) => matchesGlobList(f, rule.docs))) continue;
+        const hits = changed.filter((f) => matchesGlobList(f, rule.when));
+        if (!hits.length) continue;
+        if (rule.requireApproval) {
+          for (const touched of changed) {
+            if (matchesGlobList(touched, rule.docs)) sensitive.add(touched);
+          }
+        }
+        if (changed.some((f) => matchesGlobList(f, rule.docs))) continue;
         for (const h of hits) triggers.add(h);
         for (const d of rule.docs) suggested.add(d);
+        if (rule.label) labels.add(rule.label);
       }
     }
   }
 
   const suggestedDocs = [...suggested].sort();
   const triggerList = [...triggers].sort();
+  const labelNote = labels.size > 0 ? ` (${[...labels].sort().join(", ")})` : "";
   const docDriftSummary = suggestedDocs.length > 0
-    ? `本次修改了 ${triggerList.slice(0, 3).join(", ")}，建议顺便检查文档：${suggestedDocs.join(", ")}`
+    ? `本次修改了 ${triggerList.slice(0, 3).join(", ")}${labelNote}，建议顺便检查文档：${suggestedDocs.join(", ")}`
     : undefined;
 
   return {

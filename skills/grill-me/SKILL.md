@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Grill-Me (Structured Decision Interview)
 
-Explicit opt-in interactive alignment interview. Stay **100% read-only** — zero file edits or Flow dispatches until the decision tree is resolved and confirmed.
+Explicit opt-in interactive alignment interview. Stay **100% read-only** — zero file edits or `dag_run` dispatches until the decision tree is resolved and confirmed.
 
 ## Protocol
 

@@ -105,4 +105,67 @@ describe("core/templates & dag-graph", () => {
     steps[2]!.status = "waiting_decision";
     expect(projectRunStatus(steps)).toBe("waiting_decision");
   });
+
+  test("honors rigor on template review flags, read-only completed status, post-wave extend & first_pass lock", () => {
+    const balancedImpl = expandTemplateSteps({ template: "implement", goal: "Edit a file", rigor: "balanced" });
+    const strictImpl = expandTemplateSteps({ template: "implement", goal: "Edit a file", rigor: "strict" });
+    expect(balancedImpl[0]!.review).toBeUndefined();
+    expect(strictImpl[0]!.review).toBe(true);
+    const balancedRefactor = expandTemplateSteps({ template: "refactor", goal: "Refactor", rigor: "balanced" });
+    expect(balancedRefactor[1]!.review).toBeUndefined();
+
+    const readOnly = buildDagSteps([{ id: "r", title: "R", goal: "Inspect", mode: "read" }]);
+    readOnly[0]!.status = "passed";
+    expect(projectRunStatus(readOnly)).toBe("completed");
+    expect(projectRunStatus(readOnly, true)).toBe("waiting_decision");
+
+    const cancelled = buildDagSteps([{ id: "c", title: "C", goal: "Work", mode: "write" }]);
+    cancelled[0]!.status = "cancelled";
+    expect(projectRunStatus(cancelled)).toBe("cancelled");
+
+    // Completed wave of 4 does not block extending with new steps:
+    const wave1 = buildDagSteps([
+      { id: "w1", title: "1", goal: "1", mode: "read" },
+      { id: "w2", title: "2", goal: "2", mode: "read" },
+      { id: "w3", title: "3", goal: "3", mode: "read" },
+      { id: "w4", title: "4", goal: "4", mode: "read" },
+    ]);
+    for (const s of wave1) s.status = "passed";
+    const extended = extendDagSteps(wave1, [
+      { id: "w5", title: "5", goal: "5", mode: "read", dependsOn: ["w1"] },
+    ]);
+    expect(extended.length).toBe(5);
+
+    // first_pass superseded sibling is excluded from terminal writes even if both passed:
+    const raced = buildDagSteps([
+      { id: "a", title: "A", goal: "A", mode: "write" },
+      { id: "b", title: "B", goal: "B", mode: "write" },
+      { id: "j", title: "J", goal: "J", mode: "read", dependsOn: ["a", "b"], join: "first_pass" },
+    ]);
+    raced[0]!.status = "passed";
+    raced[0]!.commitSha = "sha-a";
+    raced[1]!.status = "passed";
+    raced[1]!.commitSha = "sha-b";
+    raced[1]!.supersededByFirstPass = true;
+    raced[2]!.status = "passed";
+    raced[2]!.winnerStepId = "a";
+    expect(collectTerminalWriteSteps(raced).map((s) => s.id)).toEqual(["a"]);
+
+    // Multi-hop first_pass excludes losing branch's upstream write step (b1 -> b2):
+    const multiHop = buildDagSteps([
+      { id: "a1", title: "A1", goal: "A1", mode: "write" },
+      { id: "a2", title: "A2", goal: "A2", mode: "read", dependsOn: ["a1"] },
+      { id: "b1", title: "B1", goal: "B1", mode: "write" },
+      { id: "b2", title: "B2", goal: "B2", mode: "read", dependsOn: ["b1"] },
+      { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["a2", "b2"], join: "first_pass" },
+    ]);
+    multiHop[0]!.status = "passed"; multiHop[0]!.commitSha = "sha-a1";
+    multiHop[1]!.status = "passed";
+    multiHop[2]!.status = "passed"; multiHop[2]!.commitSha = "sha-b1";
+    multiHop[3]!.status = "running";
+    expect(findSupersededSiblings(multiHop[4]!, multiHop).map((s) => s.id).sort()).toEqual(["b1", "b2"]);
+    multiHop[3]!.status = "skipped";
+    multiHop[4]!.status = "passed"; multiHop[4]!.winnerStepId = "a2";
+    expect(collectTerminalWriteSteps(multiHop).map((s) => s.id)).toEqual(["a1"]);
+  });
 });

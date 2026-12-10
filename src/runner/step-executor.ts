@@ -1,13 +1,14 @@
 import { appendLoopGuardNotice, StageLoopGuard } from "../core/loop-guard.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
-import { normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
-import type { EnhanceSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
+import { getRigorPolicy, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
+import type { RailsSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
-export const CHILD_REENTRY_ENV = "OMP_ENHANCE_V2_CHILD";
+export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
 export const READ_ONLY_TOOLS = ["read", "grep", "find", "glob", "lsp", "ast_grep", "web_search"] as const;
 export const WRITE_TOOLS_DEFAULT = ["read", "edit", "write", "bash", "grep", "find", "glob", "lsp", "ast_grep", "web_search"] as const;
 const FORBIDDEN_BACKGROUND_TOOLS = new Set([
   "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context",
+  "task", "ask", "eval", "exit_plan_mode", "set_plan_mode",
   "dag_run", "dag_control", "dag_apply", "project_audit",
 ]);
 
@@ -19,7 +20,7 @@ export function isRecursiveExtensionReentry(rawPi: any): boolean {
   const agentId = typeof rawPi?.agentId === "string"
     ? rawPi.agentId
     : (typeof rawPi?.pi?.agentId === "string" ? rawPi.pi.agentId : "");
-  return agentId.startsWith("enhance-v2-");
+  return agentId.startsWith("rails-v2-");
 }
 
 async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
@@ -52,6 +53,7 @@ export async function resolveNativeAgentSpec(input: {
   cwd: string;
   isProjectTrusted: boolean;
   agentName?: string;
+  projectOnly?: boolean;
 }): Promise<DiscoveredAgentSpec | null> {
   if (!input.agentName?.trim() || typeof input.pi?.pi?.discoverAgents !== "function") return null;
   try {
@@ -59,27 +61,56 @@ export async function resolveNativeAgentSpec(input: {
     const list: DiscoveredAgentSpec[] = Array.isArray(discovered?.agents) ? discovered.agents : [];
     const target = input.agentName.trim().toLowerCase();
     const match = list.find((a) => a?.name?.toLowerCase() === target);
+    if (input.projectOnly) {
+      return match && match.source === "project" && input.isProjectTrusted ? match : null;
+    }
     if (!match) return null;
-    if (!input.isProjectTrusted && match.source === "project") return null;
+    if (!input.isProjectTrusted && match.source === "project") {
+      const rawBundled = input.pi?.pi?.BUNDLED_AGENTS;
+      const resolvedBundled = typeof rawBundled === "function" ? rawBundled() : rawBundled;
+      const bundled: DiscoveredAgentSpec[] = Array.isArray(resolvedBundled) ? resolvedBundled : [];
+      return bundled.find((a) => a?.name?.toLowerCase() === target) ?? null;
+    }
     return match;
   } catch {
     return null;
   }
 }
 
-function createChildSettingsProxy(baseSettings: any): any {
-  if (!baseSettings || typeof baseSettings !== "object") return undefined;
-  return new Proxy(baseSettings, {
-    get(target, prop, receiver) {
-      if (prop === "get") {
-        return (key: string, ...rest: unknown[]) => {
-          if (key === "advisor.enabled" || key === "autolearn.enabled" || key === "memory.enabled") return false;
-          return typeof target.get === "function" ? target.get(key, ...rest) : undefined;
-        };
-      }
-      return Reflect.get(target, prop, receiver);
-    },
-  });
+/**
+ * Builds an isolated OMP 19.4.9 Settings overlay disabling memory, autolearn, and advisor
+ * using OMP's native createSubagentSettings / Settings.overlay API (never a broken Proxy).
+ */
+export function buildIsolatedChildSettings(pi: any): unknown {
+  const base = pi?.pi?.settings;
+  if (!base || typeof base !== "object") return undefined;
+  const overrides = {
+    "memory.backend": "off",
+    "autolearn.enabled": false,
+    "advisor.enabled": false,
+  };
+  if (typeof pi?.pi?.createSubagentSettings === "function") {
+    try {
+      return pi.pi.createSubagentSettings(base, overrides);
+    } catch (err) {
+      void err;
+    }
+  }
+  if (typeof base.overlay === "function") {
+    try {
+      return base.overlay(overrides, { derived: true });
+    } catch (err) {
+      void err;
+    }
+  }
+  return undefined;
+}
+
+function getLastAssistantMessage(messages: readonly any[]): any | undefined {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "assistant") return messages[i];
+  }
+  return undefined;
 }
 
 function extractAssistantText(messages: readonly any[]): string {
@@ -129,11 +160,14 @@ function resolveStepTools(mode: "read" | "write", agentSpec: DiscoveredAgentSpec
 export interface ExecuteStepTurnInput {
   pi: any;
   hostCtx: any;
-  settings: EnhanceSettings;
+  settings: RailsSettings;
   step: StepState;
   workDir: string;
   repoRoot: string;
+  launchCwd?: string;
   isProjectTrusted: boolean;
+  noContextFiles?: boolean;
+  projectAgentOnly?: boolean;
   upstreamSummaries: readonly { id: string; title: string; summary: string }[];
   repairFeedback?: string;
   escalateModel?: boolean;
@@ -172,20 +206,22 @@ function buildStepUserPrompt(input: ExecuteStepTurnInput): string {
     const lines = input.upstreamSummaries.map((u) => `- [${u.id}] ${u.title}:\n${u.summary}`).join("\n\n");
     parts.push(`Upstream completed steps:\n${lines}`);
   }
-  if (input.step.answer) {
-    parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
+  if (input.step.conflictFiles?.length) {
+    parts.push(`Merge conflicts present in workspace — resolve conflict markers cleanly in:\n- ${input.step.conflictFiles.join("\n- ")}`);
   }
-  if (input.repairFeedback) {
-    parts.push(`Previous check failed — fix the root cause and re-verify:\n${input.repairFeedback}`);
-  }
+  if (input.step.answer) parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
+  if (input.repairFeedback) parts.push(`Previous check failed — fix the root cause and re-verify:\n${input.repairFeedback}`);
   return parts.join("\n\n");
 }
 
 function pickModelSpec(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): string | undefined {
   if (input.step.model) return input.step.model;
   if (input.escalateModel && input.settings.brainModel) return input.settings.brainModel;
-  const agentModel = Array.isArray(agentSpec?.model) ? agentSpec.model[0] : agentSpec?.model;
-  if (agentModel) return agentModel;
+  // User's brainModel / workerModel or session inheritance takes priority over bundled agent defaults (e.g. scout=@smol).
+  if (agentSpec && agentSpec.source !== "bundled") {
+    const customModel = Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model;
+    if (customModel) return customModel;
+  }
   return input.step.mode === "read"
     ? (input.settings.brainModel || undefined)
     : (input.settings.workerModel || undefined);
@@ -215,8 +251,9 @@ function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
   };
 }
 
-function buildLoopGuardExtension(strict: boolean, onStop: (reason: string) => void) {
-  const loopGuard = new StageLoopGuard({ strict });
+function buildLoopGuardExtension(rigor: RailsSettings["rigor"], onStop: (reason: string) => void) {
+  const policy = getRigorPolicy(rigor);
+  const loopGuard = new StageLoopGuard({ strict: rigor === "strict", repeatThreshold: policy.loopGuardRepeatThreshold });
   return (childPi: any) => {
     childPi.on("tool_result", (ev: any) => {
       const res = loopGuard.observeToolResult({
@@ -239,19 +276,48 @@ function buildLoopGuardExtension(strict: boolean, onStop: (reason: string) => vo
   };
 }
 
+export function classifyTurnOutcome(
+  messages: readonly any[],
+  flags: { decision?: StepDecisionRequest; loopStopReason?: string; externalAborted: boolean; thrownErr?: unknown },
+): ExecuteStepTurnResult {
+  const usage = sumSessionUsage(messages);
+  const assistantText = extractAssistantText(messages);
+  if (flags.externalAborted) return { outcome: "aborted", assistantText, usage };
+  if (flags.decision) return { outcome: "needs_decision", assistantText, decision: flags.decision, usage };
+  if (flags.loopStopReason) return { outcome: "loop_stopped", assistantText, error: flags.loopStopReason, usage };
+  if (flags.thrownErr !== undefined) {
+    return { outcome: "error", assistantText, error: flags.thrownErr instanceof Error ? flags.thrownErr.message : String(flags.thrownErr), usage };
+  }
+  const lastAssistant = getLastAssistantMessage(messages);
+  if (lastAssistant?.stopReason === "error") {
+    const errMsg = typeof lastAssistant.errorMessage === "string" && lastAssistant.errorMessage.trim()
+      ? lastAssistant.errorMessage.trim()
+      : "Model request failed (stopReason=error)";
+    return { outcome: "error", assistantText, error: errMsg, usage };
+  }
+  if (lastAssistant?.stopReason === "aborted") {
+    return { outcome: "aborted", assistantText, usage };
+  }
+  return { outcome: "done", assistantText, usage };
+}
+
 export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<ExecuteStepTurnResult> {
   if (input.signal?.aborted) {
     return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
   }
   const agentSpec = await resolveNativeAgentSpec({
     pi: input.pi,
-    cwd: input.repoRoot,
+    cwd: input.launchCwd ?? input.repoRoot,
     isProjectTrusted: input.isProjectTrusted,
     agentName: input.step.agent,
+    projectOnly: input.projectAgentOnly,
   });
+  if (input.signal?.aborted) {
+    return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
+  }
   const allowedTools = resolveStepTools(input.step.mode, agentSpec);
   const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx);
-  const thinkingLevel = thinking ?? agentSpec?.thinkingLevel;
+  const thinkingLevel = thinking ?? (agentSpec?.source !== "bundled" ? agentSpec?.thinkingLevel : undefined);
 
   let decision: StepDecisionRequest | undefined;
   let loopStopReason: string | undefined;
@@ -261,7 +327,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     decision = req;
     childSession?.abort?.();
   });
-  const guardExtension = buildLoopGuardExtension(input.settings.rigor === "strict", (reason) => {
+  const guardExtension = buildLoopGuardExtension(input.settings.rigor, (reason) => {
     loopStopReason = reason;
     childSession?.abort?.();
   });
@@ -275,24 +341,28 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
 
   try {
     const inMem = input.pi?.pi?.SessionManager?.inMemory?.(input.workDir);
-    const agentId = `enhance-v2-${input.step.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+    const agentId = `rails-v2-${input.step.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+    const childSettings = buildIsolatedChildSettings(input.pi);
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
       cwd: input.workDir, agentId, parentTaskPrefix: agentId, taskDepth: 1,
       modelRegistry: input.hostCtx?.modelRegistry,
       ...(inMem ? { sessionManager: inMem } : {}),
       ...(model ? { model } : {}),
       ...(thinkingLevel ? { thinkingLevel } : {}),
-      settings: createChildSettingsProxy(input.pi?.pi?.settings),
-      hasUI: false, autoApprove: true, enableMemory: false, bindProcessState: false,
-      disableExtensionDiscovery: true, noContextFiles: false,
-      enableMCP: Boolean(input.isProjectTrusted), enableLsp: allowedTools.includes("lsp"),
-      preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [],
+      ...(childSettings ? { settings: childSettings } : {}),
+      hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false,
+      disableExtensionDiscovery: true, noContextFiles: input.noContextFiles === true,
+      enableMCP: false, enableLsp: allowedTools.includes("lsp"),
+      skills: [], preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [],
       customSystemPrompt: buildStepSystemPrompt(input, agentSpec),
       customTools,
-      preloadedPreparedExtensions: [{ path: "<enhance-v2-guard>", resolvedPath: "<enhance-v2-guard>", factory: guardExtension, error: null }],
+      preloadedPreparedExtensions: [{ path: "<omp-rails-guard>", resolvedPath: "<omp-rails-guard>", factory: guardExtension, error: null }],
       restrictToolNames: true, toolNames, allowRestrictedCustomTools: true,
     }));
     childSession = created.session;
+    if (input.signal?.aborted) {
+      return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
+    }
 
     const unsubscribe = typeof childSession?.subscribe === "function"
       ? childSession.subscribe((ev: any) => {
@@ -313,19 +383,10 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     }
 
     const messages: any[] = Array.isArray(childSession?.messages) ? childSession.messages : [];
-    const usage = sumSessionUsage(messages);
-    const assistantText = extractAssistantText(messages);
-    if (decision) return { outcome: "needs_decision", assistantText, decision, usage };
-    if (loopStopReason) return { outcome: "loop_stopped", assistantText, error: loopStopReason, usage };
-    if (input.signal?.aborted) return { outcome: "aborted", assistantText, usage };
-    return { outcome: "done", assistantText, usage };
+    return classifyTurnOutcome(messages, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted) });
   } catch (err) {
     const messages: any[] = Array.isArray(childSession?.messages) ? childSession.messages : [];
-    const usage = sumSessionUsage(messages);
-    if (decision) return { outcome: "needs_decision", assistantText: extractAssistantText(messages), decision, usage };
-    if (loopStopReason) return { outcome: "loop_stopped", assistantText: extractAssistantText(messages), error: loopStopReason, usage };
-    if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage };
-    return { outcome: "error", assistantText: extractAssistantText(messages), error: err instanceof Error ? err.message : String(err), usage };
+    return classifyTurnOutcome(messages, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), thrownErr: err });
   } finally {
     input.signal?.removeEventListener("abort", onAbort);
     try { await childSession?.dispose?.(); } catch (disposeErr) { void disposeErr; }

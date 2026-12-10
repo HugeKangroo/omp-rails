@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { invalidateKnowledgeAuditCache } from "../../src/core/knowledge-audit.ts";
-import enhanceExtension from "../../src/entry.ts";
+import railsExtension from "../../src/entry.ts";
 import { buildPlaybookBlock, injectPlaybookOnce, PLAYBOOK_OPEN_TAG } from "../../src/host/playbook.ts";
 import { formatReadOnlyDagSummary, formatStatusLine } from "../../src/host/status-ui.ts";
 import { createSubagentBridge } from "../../src/host/subagent-bridge.ts";
+import { runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 
 describe("host/playbook, status-ui, subagent-bridge & entry", () => {
   test("injects playbook at most once and stays silent in off mode", () => {
@@ -16,12 +17,15 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     const once = injectPlaybookOnce("Base prompt", block) as string;
     const twice = injectPlaybookOnce(once, block) as string;
     expect(twice).toBe(once);
-    expect(twice.match(/<omp-enhance-playbook>/g)?.length).toBe(1);
+    expect(twice.match(/<omp-rails-playbook>/g)?.length).toBe(1);
 
     const arrOnce = injectPlaybookOnce(["Base prompt block"], block) as string[];
     const arrTwice = injectPlaybookOnce(arrOnce, block) as string[];
+    expect(arrTwice).toBe(arrOnce); // exact same reference when unchanged!
     expect(arrTwice).toEqual(["Base prompt block", block]);
     expect(injectPlaybookOnce(arrTwice, null)).toEqual(["Base prompt block"]);
+    const baseArr = ["Base prompt block"];
+    expect(injectPlaybookOnce(baseArr, null)).toBe(baseArr);
 
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
@@ -33,6 +37,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     const bridge = createSubagentBridge({
       startAgent: async (opts: any, runFn: any) => {
         expect(opts.agent).toBe("scout");
+        expect(opts.name).toBe("s1");
+        expect(opts.task).toBe("check repo");
         const ctrl = new AbortController();
         const report = await runFn({
           id: "BrightFox",
@@ -50,6 +56,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         expect(lane.agentHubId).toBe("BrightFox");
         lane.setActivity("reading");
         lane.appendMessage({ role: "assistant", content: [{ type: "text", text: "ok" }] });
+        lane.appendMessage({ role: "assistant", content: "non-array string must be dropped" });
         lane.appendMessage("invalid raw string ignored");
         return "all done";
       },
@@ -62,8 +69,84 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(formatReadOnlyDagSummary(null)).toContain("没有任务计划");
   });
 
+  test("restores native tools when leaving strict_coordinator, preserves delivery tools in off mode & validates dag_run params", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-modes-"));
+    try {
+      mkdirSync(path.join(dir, ".omp"), { recursive: true });
+      const registeredTools = new Map<string, any>();
+      const handlers = new Map<string, (...args: any[]) => any>();
+      let activeTools = ["read", "edit", "write", "bash"];
+      let setCalls = 0;
+
+      const mockPi = {
+        registerTool: (t: any) => registeredTools.set(t.name, t),
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+        getActiveTools: () => activeTools,
+        setActiveTools: async (next: string[]) => { setCalls += 1; activeTools = next; },
+      };
+      railsExtension(mockPi);
+      const before = handlers.get("before_agent_start")!;
+      const onSwitch = handlers.get("session_switch")!;
+
+      // 1. Enter strict_coordinator -> narrows native tools to read-only + harness:
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { mode: "strict_coordinator" } },
+      }));
+      await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+      expect(activeTools).not.toContain("edit");
+      expect(activeTools).not.toContain("bash");
+      expect(activeTools).toContain("dag_run");
+
+      // Repeat turn is strictly idempotent (no extra setActiveTools call!):
+      const callsAfterStrict = setCalls;
+      await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+      expect(setCalls).toBe(callsAfterStrict);
+
+      // 2. Switch back to assist -> native edit/write/bash are restored!
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { mode: "assist" } },
+      }));
+      await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+      expect(activeTools).toContain("edit");
+      expect(activeTools).toContain("write");
+      expect(activeTools).toContain("bash");
+      expect(activeTools).toContain("dag_run");
+
+      // 3. Switch to off WITH a ready_to_apply run -> keeps only dag_control + dag_apply:
+      mkdirSync(path.dirname(runStateFilePath(dir)), { recursive: true });
+      writeFileSync(runStateFilePath(dir), JSON.stringify({
+        runId: "run-keep", cwd: dir, goal: "g", isGitRepo: false, status: "ready_to_apply",
+        steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 }],
+        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      }));
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { mode: "off" } },
+      }));
+      await onSwitch({}, { cwd: dir, isProjectTrusted: true });
+      expect(activeTools).toContain("dag_control");
+      expect(activeTools).toContain("dag_apply");
+      expect(activeTools).not.toContain("dag_run");
+      expect(activeTools).not.toContain("project_audit");
+
+      // 4. dag_run rejects invalid template and empty steps:
+      const dagRun = registeredTools.get("dag_run")!;
+      const badTpl = await dagRun.execute("1", { goal: "x", template: "nonexistent" }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
+      expect(badTpl.content[0].text).toContain("未知模板");
+      const emptySteps = await dagRun.execute("2", { goal: "x", steps: [] }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
+      expect(emptySteps.content[0].text).toContain("不能为空数组");
+
+      // 5. dag_control(status, stepId) returns detailed step info:
+      const dagCtrl = registeredTools.get("dag_control")!;
+      const detail = await dagCtrl.execute("3", { action: "status", stepId: "s1" }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
+      expect(detail.content[0].text).toContain("step=s1 (S1)");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("entry registers exactly 4 tools, 2 commands, honors mode=off zero intrusion & skips recursive child reentry", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "enhance-v2-entry-"));
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-entry-"));
     try {
       writeFileSync(path.join(dir, "AGENTS.md"), "# Map\n");
       const tools: string[] = [];
@@ -78,20 +161,20 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         getActiveTools: () => activeTools,
         setActiveTools: async (next: string[]) => { activeTools = next; },
       };
-      enhanceExtension(mockPi);
+      railsExtension(mockPi);
       expect(tools).toEqual(["dag_run", "dag_control", "dag_apply", "project_audit"]);
       expect(commands).toEqual(["dag", "audit"]);
 
       // Recursive child session must NOT register tools!
       const childTools: string[] = [];
-      enhanceExtension({ ...mockPi, taskDepth: 1, registerTool: (t: any) => childTools.push(t.name) });
+      railsExtension({ ...mockPi, taskDepth: 1, registerTool: (t: any) => childTools.push(t.name) });
       expect(childTools).toEqual([]);
 
       // Default mode="assist" injects playbook once and activates all 4 harness tools:
       const before = handlers.get("before_agent_start")!;
       const res = await before({ systemPrompt: ["Native OMP"] }, { cwd: dir, isProjectTrusted: true });
       expect(Array.isArray(res?.systemPrompt)).toBe(true);
-      expect(res.systemPrompt.join("\n")).toContain("<omp-enhance-playbook>");
+      expect(res.systemPrompt.join("\n")).toContain("<omp-rails-playbook>");
       expect(res.systemPrompt.join("\n")).toContain("模糊需求先对齐");
       expect(activeTools).toContain("dag_run");
       expect(activeTools).toContain("project_audit");

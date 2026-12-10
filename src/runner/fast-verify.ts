@@ -20,18 +20,22 @@ export interface FastVerifyFailure {
   command: string;
   exitCode: number;
   timedOut: boolean;
+  aborted?: boolean;
   outputTail: string;
 }
 
 export interface FastVerifyOutcome {
   ok: boolean;
+  aborted?: boolean;
   ran: StepVerifyEntry[];
   failed?: FastVerifyFailure;
 }
 
-const MAX_FAST_VERIFY_RULES = 5;
+const MAX_PROJECT_RULES = 5;
+const MAX_EXTRA_RULES = 5;
 const MAX_COMMAND_CHARS = 500;
 const MAX_OUTPUT_TAIL_CHARS = 800;
+const MAX_CAPTURE_CHARS = 2 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SEC = 45;
 const MIN_TIMEOUT_SEC = 5;
 const MAX_TIMEOUT_SEC = 180;
@@ -104,8 +108,8 @@ export function loadProjectFastVerifyRules(
       onWarning?.(`Ignored fastVerifyCommands in ${file}: expected array.`);
       continue;
     }
-    const valid = raw.map((item, idx) => parseRule(item, idx, cwd)).filter((r): r is FastVerifyRule => r !== null);
-    rules = valid.slice(0, MAX_FAST_VERIFY_RULES);
+    const valid = raw.map((item, idx) => parseRule(item, idx, root)).filter((r): r is FastVerifyRule => r !== null);
+    rules = valid.slice(0, MAX_PROJECT_RULES);
   }
   return rules ?? [];
 }
@@ -115,35 +119,51 @@ function trimTail(raw: string): string {
   return cleaned.length > MAX_OUTPUT_TAIL_CHARS ? `…${cleaned.slice(-MAX_OUTPUT_TAIL_CHARS)}` : cleaned;
 }
 
+function killProcessGroup(pid: number | undefined, sig: "SIGTERM" | "SIGKILL"): void {
+  if (!pid || pid <= 0) return;
+  try {
+    process.kill(-pid, sig);
+  } catch {
+    try { process.kill(pid, sig); } catch (err) { void err; }
+  }
+}
+
 function runCommandAsync(
   cwd: string,
   rule: FastVerifyRule,
   signal?: AbortSignal,
-): Promise<{ exitCode: number; timedOut: boolean; outputTail: string; errorMessage?: string }> {
+): Promise<{ exitCode: number; timedOut: boolean; aborted: boolean; outputTail: string; errorMessage?: string }> {
   return new Promise((resolve) => {
     const child = spawn("sh", ["-c", rule.command], {
       cwd,
+      detached: true,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, CI: "1", OMP_ENHANCE_FAST_VERIFY: "1" },
+      env: { ...process.env, CI: "1", OMP_RAILS_FAST_VERIFY: "1" },
     });
-    const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
+    const outDec = new TextDecoder("utf-8");
+    const errDec = new TextDecoder("utf-8");
     let out = "";
     let settled = false;
     let timedOut = false;
+    let aborted = false;
+    let hardTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const append = (chunk: Buffer) => {
-      if (out.length >= MAX_CAPTURE_BYTES) return;
-      out += chunk.toString("utf8").slice(0, MAX_CAPTURE_BYTES - out.length);
+    const appendText = (text: string) => {
+      if (!text) return;
+      out += text;
+      if (out.length > MAX_CAPTURE_CHARS) {
+        out = out.slice(-MAX_CAPTURE_CHARS);
+      }
     };
-    child.stdout?.on("data", append);
-    child.stderr?.on("data", append);
+    child.stdout?.on("data", (chunk: Buffer) => appendText(outDec.decode(chunk, { stream: true })));
+    child.stderr?.on("data", (chunk: Buffer) => appendText(errDec.decode(chunk, { stream: true })));
 
     const killChild = () => {
-      try { child.kill("SIGTERM"); } catch { return; }
-      const hard = setTimeout(() => {
-        try { child.kill("SIGKILL"); } catch { return; }
-      }, 1_000);
-      hard.unref?.();
+      killProcessGroup(child.pid, "SIGTERM");
+      if (!hardTimer) {
+        hardTimer = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 1_000);
+        hardTimer.unref?.();
+      }
     };
 
     const timer = setTimeout(() => {
@@ -152,24 +172,30 @@ function runCommandAsync(
     }, rule.timeoutSec * 1_000);
     timer.unref?.();
 
-    const onAbort = () => killChild();
+    const onAbort = () => {
+      aborted = true;
+      killChild();
+    };
     signal?.addEventListener("abort", onAbort, { once: true });
 
     const finish = (exitCode: number, errorMessage?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (hardTimer) clearTimeout(hardTimer);
       signal?.removeEventListener("abort", onAbort);
-      resolve({ exitCode, timedOut, outputTail: trimTail(out), ...(errorMessage ? { errorMessage } : {}) });
+      appendText(outDec.decode());
+      appendText(errDec.decode());
+      resolve({ exitCode, timedOut, aborted, outputTail: trimTail(out), ...(errorMessage ? { errorMessage } : {}) });
     };
     child.on("error", (err) => finish(1, err.message));
-    child.on("close", (code) => finish(typeof code === "number" ? code : (timedOut ? 124 : 1)));
+    child.on("close", (code) => finish(typeof code === "number" ? code : (aborted ? 130 : (timedOut ? 124 : 1))));
   });
 }
 
 export function formatFastVerifyFailure(failed: FastVerifyFailure): string {
   const title = failed.label ? `${failed.id} (${failed.label})` : failed.id;
-  const suffix = failed.timedOut ? ", timed out" : "";
+  const suffix = failed.aborted ? ", aborted" : (failed.timedOut ? ", timed out" : "");
   return `校验命令 "${title}" [${failed.command}] 失败 (exit ${failed.exitCode}${suffix}):\n${failed.outputTail}`;
 }
 
@@ -184,21 +210,21 @@ export interface RunFastVerifyInput {
 }
 
 export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<FastVerifyOutcome> {
-  if (!input.isProjectTrusted || input.changedFiles.length === 0) return { ok: true, ran: [] };
+  if (!input.isProjectTrusted) return { ok: true, ran: [] };
 
-  const projectRules = input.rules ?? (() => {
-    const local = loadProjectFastVerifyRules(input.cwd, true);
-    if (local.length > 0 || !input.configCwd || path.resolve(input.configCwd) === path.resolve(input.cwd)) return local;
-    return loadProjectFastVerifyRules(input.configCwd, true);
-  })();
+  // Always load project fastVerify rules from the trusted baseline configCwd (never mutable worker workDir).
+  const baselineCwd = input.configCwd ?? input.cwd;
   const extraRules = (input.extraCommands ?? [])
-    .map((cmd, idx) => parseRule(cmd, projectRules.length + idx, input.cwd))
+    .slice(0, MAX_EXTRA_RULES)
+    .map((cmd, idx) => parseRule(cmd, idx, baselineCwd))
     .filter((r): r is FastVerifyRule => r !== null);
 
   const changed = input.changedFiles.map(normalizeRelPath).filter(Boolean);
-  const dueRules = [...projectRules, ...extraRules]
-    .filter((r) => !r.when || changed.some((f) => matchesGlobList(f, r.when!)))
-    .slice(0, MAX_FAST_VERIFY_RULES);
+  if (changed.length === 0 && extraRules.length === 0) return { ok: true, ran: [] };
+
+  const projectRules = changed.length > 0 ? (input.rules ?? loadProjectFastVerifyRules(baselineCwd, true)) : [];
+  const matchingProject = projectRules.filter((r) => !r.when || changed.some((f) => matchesGlobList(f, r.when!)));
+  const dueRules = [...extraRules, ...matchingProject];
   if (dueRules.length === 0) return { ok: true, ran: [] };
 
   const ran: StepVerifyEntry[] = [];
@@ -206,11 +232,22 @@ export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<Fa
     if (input.signal?.aborted) {
       return {
         ok: false,
+        aborted: true,
         ran,
-        failed: { id: rule.id, command: rule.command, exitCode: 130, timedOut: false, outputTail: "Aborted" },
+        failed: { id: rule.id, command: rule.command, exitCode: 130, timedOut: false, aborted: true, outputTail: "Aborted" },
       };
     }
     const res = await runCommandAsync(input.cwd, rule, input.signal);
+    const entry: StepVerifyEntry = { id: rule.id, command: rule.command, exitCode: res.exitCode, outputTail: res.outputTail };
+    ran.push(entry);
+    if (res.aborted || input.signal?.aborted) {
+      return {
+        ok: false,
+        aborted: true,
+        ran,
+        failed: { id: rule.id, command: rule.command, exitCode: 130, timedOut: false, aborted: true, outputTail: res.outputTail || "Aborted" },
+      };
+    }
     if (res.exitCode !== 0 || res.errorMessage) {
       return {
         ok: false,
@@ -225,7 +262,6 @@ export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<Fa
         },
       };
     }
-    ran.push({ id: rule.id, command: rule.command, exitCode: 0, outputTail: res.outputTail });
   }
   return { ok: true, ran };
 }

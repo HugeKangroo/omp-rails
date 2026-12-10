@@ -34,7 +34,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           goal: `在隔离工作区完成以下目标的改动，并确保相关检查与测试通过。\n\n目标：${fullGoal}`,
           mode: "write",
           verify: input.verify,
-          review: reviewFlag ?? true,
+          review: reviewFlag,
         },
       ];
 
@@ -54,7 +54,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           mode: "write",
           dependsOn: ["analyze"],
           verify: input.verify,
-          review: true,
+          review: reviewFlag,
         },
       ];
 

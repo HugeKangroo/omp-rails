@@ -5,17 +5,21 @@ const MAX_FANOUT_PER_WAVE = 4;
 const STEP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 
 export function toInitialStepState(input: StepInput): StepState {
+  if (!input || typeof input !== "object") throw new Error("Each step must be an object.");
+  const id = typeof input.id === "string" ? input.id.trim() : "";
+  const title = typeof input.title === "string" && input.title.trim() ? input.title.trim() : id;
+  const goal = typeof input.goal === "string" ? input.goal.trim() : "";
   return {
-    id: input.id.trim(),
-    title: input.title.trim() || input.id.trim(),
-    goal: input.goal.trim(),
+    id,
+    title,
+    goal,
     mode: input.mode,
-    dependsOn: [...new Set((input.dependsOn ?? []).map((d) => d.trim()).filter(Boolean))],
+    dependsOn: [...new Set((Array.isArray(input.dependsOn) ? input.dependsOn : []).filter((d): d is string => typeof d === "string").map((d) => d.trim()).filter(Boolean))],
     join: input.join ?? "all",
-    ...(input.agent?.trim() ? { agent: input.agent.trim() } : {}),
-    ...(input.instructions?.trim() ? { instructions: input.instructions.trim() } : {}),
-    ...(input.model?.trim() ? { model: input.model.trim() } : {}),
-    ...(input.verify?.length ? { verify: input.verify.map((v) => v.trim()).filter(Boolean) } : {}),
+    ...(typeof input.agent === "string" && input.agent.trim() ? { agent: input.agent.trim() } : {}),
+    ...(typeof input.instructions === "string" && input.instructions.trim() ? { instructions: input.instructions.trim() } : {}),
+    ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
+    ...(Array.isArray(input.verify) && input.verify.length ? { verify: input.verify.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean) } : {}),
     ...(input.review !== undefined ? { review: input.review } : {}),
     status: "pending",
     attempt: 0,
@@ -43,7 +47,7 @@ function validateStepFields(step: StepState): void {
   }
 }
 
-function assertAcyclicAndBounded(steps: readonly StepState[]): void {
+function assertAcyclicAndBounded(steps: readonly StepState[], checkActiveFanoutOnly = false): void {
   if (steps.length === 0) throw new Error("Plan must contain at least 1 step.");
   if (steps.length > MAX_STEPS_PER_RUN) {
     throw new Error(`Plan has ${steps.length} steps, exceeding max ${MAX_STEPS_PER_RUN}.`);
@@ -61,7 +65,6 @@ function assertAcyclicAndBounded(steps: readonly StepState[]): void {
       }
     }
   }
-  // Topological sort (Kahn) to verify DAG has zero cycles and measure wave fanout.
   const inDegree = new Map<string, number>();
   const children = new Map<string, string[]>();
   for (const step of steps) {
@@ -74,9 +77,14 @@ function assertAcyclicAndBounded(steps: readonly StepState[]): void {
   }
   let wave = steps.filter((s) => (inDegree.get(s.id) ?? 0) === 0).map((s) => s.id);
   let visited = 0;
+  const isActiveWaveNode = (id: string) => {
+    const st = byId.get(id)?.status;
+    return st === "pending" || st === "running" || st === "paused" || st === "waiting_decision";
+  };
   while (wave.length > 0) {
-    if (wave.length > MAX_FANOUT_PER_WAVE) {
-      throw new Error(`Parallel wave has ${wave.length} concurrent steps (limit ${MAX_FANOUT_PER_WAVE}).`);
+    const fanout = checkActiveFanoutOnly ? wave.filter(isActiveWaveNode).length : wave.length;
+    if (fanout > MAX_FANOUT_PER_WAVE) {
+      throw new Error(`Parallel wave has ${fanout} concurrent steps (limit ${MAX_FANOUT_PER_WAVE}).`);
     }
     const nextWave: string[] = [];
     for (const id of wave) {
@@ -96,7 +104,7 @@ function assertAcyclicAndBounded(steps: readonly StepState[]): void {
 
 export function buildDagSteps(inputs: readonly StepInput[]): StepState[] {
   const steps = inputs.map(toInitialStepState);
-  assertAcyclicAndBounded(steps);
+  assertAcyclicAndBounded(steps, false);
   return steps;
 }
 
@@ -114,7 +122,7 @@ export function extendDagSteps(existing: readonly StepState[], additions: readon
     }
   }
   const merged = [...existing, ...added];
-  assertAcyclicAndBounded(merged);
+  assertAcyclicAndBounded(merged, true);
   return merged;
 }
 
@@ -134,18 +142,48 @@ export function findReadySteps(steps: readonly StepState[]): StepState[] {
   return steps.filter((s) => isStepReady(s, byId));
 }
 
+export function selectFirstPassWinner(readyStep: StepState, steps: readonly StepState[]): StepState | null {
+  if (readyStep.join !== "first_pass") return null;
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  if (readyStep.winnerStepId) {
+    const pinned = byId.get(readyStep.winnerStepId);
+    if (pinned?.status === "passed") return pinned;
+  }
+  const passed = readyStep.dependsOn
+    .map((id) => byId.get(id))
+    .filter((d): d is StepState => Boolean(d && d.status === "passed"))
+    .sort((a, b) => (a.finishedAt ?? Number.MAX_SAFE_INTEGER) - (b.finishedAt ?? Number.MAX_SAFE_INTEGER));
+  return passed[0] ?? null;
+}
+
+function collectAncestorIds(startIds: readonly string[], byId: ReadonlyMap<string, StepState>): Set<string> {
+  const seen = new Set<string>();
+  const stack = [...startIds];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const node = byId.get(id);
+    if (node) stack.push(...node.dependsOn);
+  }
+  return seen;
+}
+
 /**
- * For a `join: "first_pass"` step that just became ready, returns sibling upstream
- * steps that are still pending/running and can now be cancelled/skipped.
+ * For a `join: "first_pass"` step that just became ready, returns all losing sibling
+ * branches (direct losing deps and their exclusive ancestors not shared with the winner).
  */
 export function findSupersededSiblings(readyStep: StepState, steps: readonly StepState[]): StepState[] {
-  if (readyStep.join !== "first_pass") return [];
+  const winner = selectFirstPassWinner(readyStep, steps);
+  if (!winner) return [];
   const byId = new Map(steps.map((s) => [s.id, s]));
-  const hasWinner = readyStep.dependsOn.some((id) => byId.get(id)?.status === "passed");
-  if (!hasWinner) return [];
-  return readyStep.dependsOn
+  const winnerAncestors = collectAncestorIds([winner.id], byId);
+  const loserRoots = readyStep.dependsOn.filter((id) => id !== winner.id);
+  const loserBranch = collectAncestorIds(loserRoots, byId);
+  return [...loserBranch]
+    .filter((id) => !winnerAncestors.has(id))
     .map((id) => byId.get(id))
-    .filter((d): d is StepState => Boolean(d && (d.status === "pending" || d.status === "running")));
+    .filter((d): d is StepState => Boolean(d && d.status !== "skipped" && d.status !== "cancelled" && d.status !== "failed"));
 }
 
 /**
@@ -156,37 +194,49 @@ export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepS
   const byId = new Map(steps.map((s) => [s.id, s]));
   const result: StepState[] = [];
   const seen = new Set<string>();
-  const walk = (depIds: readonly string[], join: JoinPolicy): void => {
-    const candidates = join === "first_pass"
-      ? depIds.filter((id) => byId.get(id)?.status === "passed").slice(0, 1)
-      : depIds;
+  const walk = (cur: StepState): void => {
+    const candidates = cur.join === "first_pass"
+      ? (() => {
+          const w = selectFirstPassWinner(cur, steps);
+          return w ? [w.id] : [];
+        })()
+      : cur.dependsOn;
     for (const id of candidates) {
       if (seen.has(id)) continue;
       seen.add(id);
       const dep = byId.get(id);
-      if (!dep || dep.status !== "passed") continue;
+      if (!dep || dep.status !== "passed" || dep.supersededByFirstPass) continue;
       if (dep.commitSha) {
         result.push(dep);
       } else {
-        walk(dep.dependsOn, dep.join);
+        walk(dep);
       }
     }
   };
-  walk(step.dependsOn, step.join);
+  walk(step);
   return result;
 }
 
 /**
- * Collects terminal write steps (passed write steps that no other passed write step
- * supersedes via dependency) for final candidate integration.
+ * Collects terminal write steps (passed non-superseded write steps that no other
+ * passed write step supersedes via dependency) for final candidate integration.
  */
 export function collectTerminalWriteSteps(steps: readonly StepState[]): StepState[] {
-  const passedWrites = steps.filter((s) => s.status === "passed" && Boolean(s.commitSha));
+  const passedWrites = steps.filter((s) => s.status === "passed" && Boolean(s.commitSha) && !s.supersededByFirstPass);
   if (passedWrites.length <= 1) return passedWrites;
+  const byId = new Map(steps.map((s) => [s.id, s]));
   const covered = new Set<string>();
   for (const step of steps) {
     if (step.status !== "passed") continue;
-    if (step.commitSha) {
+    if (step.join === "first_pass") {
+      const winner = selectFirstPassWinner(step, steps);
+      if (winner) {
+        const winnerAnc = collectAncestorIds([winner.id], byId);
+        const loserAnc = collectAncestorIds(step.dependsOn.filter((id) => id !== winner.id), byId);
+        for (const id of loserAnc) if (!winnerAnc.has(id)) covered.add(id);
+      }
+    }
+    if (step.commitSha && !step.supersededByFirstPass) {
       for (const anc of collectUpstreamWriteSteps(step, steps)) covered.add(anc.id);
     }
   }
@@ -194,7 +244,7 @@ export function collectTerminalWriteSteps(steps: readonly StepState[]): StepStat
 }
 
 export function isStepUnsatisfiable(step: StepState, byId: ReadonlyMap<string, StepState>): boolean {
-  if (step.status !== "pending") return false;
+  if (step.status !== "pending" && step.status !== "paused") return false;
   const deps = step.dependsOn.map((id) => byId.get(id)).filter((s): s is StepState => Boolean(s));
   const terminalFail = (s: StepState) => s.status === "failed" || s.status === "cancelled" || s.status === "skipped";
   if (step.join === "first_pass") {
@@ -221,12 +271,14 @@ export function isLinearPlan(steps: readonly StepState[]): boolean {
   return [...childCount.values()].every((c) => c <= 1);
 }
 
-export function projectRunStatus(steps: readonly StepState[]): RunStatus {
+export function projectRunStatus(steps: readonly StepState[], budgetPaused = false): RunStatus {
   if (steps.some((s) => s.status === "running")) return "running";
-  if (steps.some((s) => s.status === "waiting_decision")) return "waiting_decision";
+  if (budgetPaused || steps.some((s) => s.status === "waiting_decision")) return "waiting_decision";
   if (steps.some((s) => s.status === "paused")) return "paused";
   if (steps.some((s) => s.status === "pending")) return "running";
   if (steps.some((s) => s.status === "failed")) return "failed";
-  if (steps.every((s) => s.status === "cancelled" || s.status === "skipped")) return "cancelled";
-  return "ready_to_apply";
+  if (steps.some((s) => s.status === "cancelled")) return "cancelled";
+  if (steps.every((s) => s.status === "skipped")) return "cancelled";
+  const hasMutations = steps.some((s) => s.status === "passed" && !s.supersededByFirstPass && (Boolean(s.commitSha) || s.changedFiles.length > 0));
+  return hasMutations ? "ready_to_apply" : "completed";
 }

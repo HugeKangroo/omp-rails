@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Reframe (Problem Stress-Test)
 
-Explicit opt-in pre-design challenge. Stay **100% read-only** — do NOT edit files or dispatch write Flows until the user selects a framing.
+Explicit opt-in pre-design challenge. Stay **100% read-only** — do NOT edit files or dispatch write steps via `dag_run` until the user selects a framing.
 
 ## Protocol
 

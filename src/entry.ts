@@ -1,14 +1,18 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   auditProjectKnowledge, auditProjectKnowledgeCached, formatKnowledgeAuditReport,
   summarizeKnowledgeMaintenanceHint,
 } from "./core/knowledge-audit.ts";
-import { loadEnhanceSettings } from "./core/settings.ts";
-import type { EnhanceSettings } from "./core/types.ts";
-import { buildPlaybookBlock, HARNESS_TOOL_NAMES, injectPlaybookOnce, STRICT_COORDINATOR_ALLOWED_TOOLS } from "./host/playbook.ts";
+import { loadRailsSettings } from "./core/settings.ts";
+import type { RailsSettings } from "./core/types.ts";
+import {
+  buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce,
+  STRICT_COORDINATOR_ALLOWED_TOOLS,
+} from "./host/playbook.ts";
 import { formatReadOnlyDagSummary, syncHostStatusUi } from "./host/status-ui.ts";
 import { registerHarnessTools } from "./host/tools.ts";
-import { DagScheduler, isRunActive } from "./runner/dag-scheduler.ts";
+import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
 import { isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { inspectGitRepo } from "./runner/worktree.ts";
 
@@ -25,63 +29,65 @@ function resolveProjectTrust(ctx: any, cwd: string): boolean {
   return false;
 }
 
-async function applyToolSurfaceForMode(pi: any, mode: EnhanceSettings["mode"]): Promise<void> {
-  if (typeof pi?.setActiveTools !== "function" || typeof pi?.getActiveTools !== "function") return;
-  try {
-    const active: string[] = Array.isArray(pi.getActiveTools()) ? pi.getActiveTools() : [];
-    const harnessSet = new Set<string>(HARNESS_TOOL_NAMES);
-    if (mode === "off") {
-      const filtered = active.filter((t) => !harnessSet.has(t));
-      if (filtered.length !== active.length) await pi.setActiveTools(filtered);
-      return;
-    }
-    if (mode === "assist") {
-      const missing = HARNESS_TOOL_NAMES.filter((t) => !active.includes(t));
-      if (missing.length > 0) await pi.setActiveTools([...active, ...missing]);
-      return;
-    }
-    if (mode === "strict_coordinator") {
-      const allowed = new Set<string>(STRICT_COORDINATOR_ALLOWED_TOOLS);
-      const next = [...new Set([...active.filter((t) => allowed.has(t)), ...HARNESS_TOOL_NAMES])];
-      await pi.setActiveTools(next);
-    }
-  } catch (err) {
-    void err;
-  }
+function sameToolSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  if (setA.size !== b.length) return false;
+  return b.every((item) => setA.has(item));
 }
 
-export default function enhanceExtension(pi: any): void {
-  if (isRecursiveExtensionReentry(pi)) return;
+function createToolSurfaceManager(pi: any) {
+  let strictBaselineTools: string[] | null = null;
+  const harnessSet = new Set<string>(HARNESS_TOOL_NAMES);
+  const deliverySet = new Set<string>(DELIVERY_ONLY_TOOL_NAMES);
+  const strictAllowedSet = new Set<string>(STRICT_COORDINATOR_ALLOWED_TOOLS);
 
-  const schedulers = new Map<string, DagScheduler>();
-  const shownMaintenanceHints = new Map<string, string>();
-  const getScheduler = (cwd: string): DagScheduler => {
-    const key = inspectGitRepo(cwd).root || path.resolve(cwd);
-    let inst = schedulers.get(key);
-    if (!inst) {
-      inst = new DagScheduler();
-      schedulers.set(key, inst);
+  return async (mode: RailsSettings["mode"], keepDeliveryTools: boolean): Promise<boolean> => {
+    if (typeof pi?.setActiveTools !== "function" || typeof pi?.getActiveTools !== "function") return false;
+    try {
+      const active: string[] = Array.isArray(pi.getActiveTools()) ? pi.getActiveTools() : [];
+      let next: string[];
+
+      if (mode === "strict_coordinator") {
+        if (strictBaselineTools === null) {
+          strictBaselineTools = active.filter((t) => !harnessSet.has(t));
+        }
+        next = [...new Set([...active.filter((t) => strictAllowedSet.has(t)), ...HARNESS_TOOL_NAMES])];
+      } else {
+        const baseNative = strictBaselineTools !== null
+          ? [...new Set([...strictBaselineTools, ...active.filter((t) => !harnessSet.has(t))])]
+          : active.filter((t) => !harnessSet.has(t));
+        strictBaselineTools = null;
+
+        if (mode === "off") {
+          next = keepDeliveryTools
+            ? [...new Set([...baseNative, ...DELIVERY_ONLY_TOOL_NAMES])]
+            : baseNative.filter((t) => !deliverySet.has(t));
+        } else {
+          next = [...new Set([...baseNative, ...HARNESS_TOOL_NAMES])];
+        }
+      }
+
+      if (sameToolSet(active, next)) return false;
+      await pi.setActiveTools(next);
+      return true;
+    } catch (err) {
+      void err;
+      return false;
     }
-    return inst;
   };
+}
 
-  const loadSettings = (_ctx: any, cwd: string, isTrusted: boolean): EnhanceSettings =>
-    loadEnhanceSettings({ cwd, isProjectTrusted: isTrusted });
-
-  registerHarnessTools({
-    pi,
-    getScheduler,
-    resolveTrust: resolveProjectTrust,
-    loadSettings,
-  });
-
+function registerDiagnosticCommands(
+  pi: any,
+  getScheduler: (cwd: string) => DagScheduler,
+  resolveRepoRoot: (cwd: string) => string,
+): void {
   pi.registerCommand("dag", {
     description: "查看当前项目后台任务计划的只读进度摘要（日常直接自然语言对话即可）",
     handler: async (_args: string, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd();
-      const scheduler = getScheduler(cwd);
-      const run = scheduler.hydrate(cwd);
-      const text = formatReadOnlyDagSummary(run);
+      const text = formatReadOnlyDagSummary(getScheduler(cwd).hydrate(cwd));
       if (ctx?.ui?.notify) ctx.ui.notify(text, "info");
       else console.log(text);
     },
@@ -91,23 +97,73 @@ export default function enhanceExtension(pi: any): void {
     description: "执行零成本项目知识库只读体检（AGENTS.md / 文档死链 / .omp/skills / .omp/agents）",
     handler: async (_args: string, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd();
-      const text = formatKnowledgeAuditReport(auditProjectKnowledge(cwd));
+      const text = formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd)));
       if (ctx?.ui?.notify) ctx.ui.notify(text, "info");
       else console.log(text);
     },
   });
+}
 
-  pi.on("session_start", async (_ev: any, ctx: any) => {
+export default function railsExtension(pi: any): void {
+  if (isRecursiveExtensionReentry(pi)) return;
+
+  const schedulers = new Map<string, DagScheduler>();
+  const shownMaintenanceHints = new Map<string, string>();
+  const gitRootCache = new Map<string, string>();
+  const applyToolSurface = createToolSurfaceManager(pi);
+
+  const resolveRepoKey = (cwd: string): string => {
+    const abs = path.resolve(cwd);
+    const cached = gitRootCache.get(abs);
+    if (cached && existsSync(path.join(cached, ".git"))) return cached;
+    const info = inspectGitRepo(abs);
+    if (info.isGit) gitRootCache.set(abs, info.root);
+    return info.root || abs;
+  };
+
+  const getScheduler = (cwd: string): DagScheduler => {
+    const key = resolveRepoKey(cwd);
+    let inst = schedulers.get(key);
+    if (!inst) {
+      inst = new DagScheduler();
+      schedulers.set(key, inst);
+    }
+    return inst;
+  };
+
+  const loadSettings = (_ctx: any, cwd: string, isTrusted: boolean): RailsSettings =>
+    loadRailsSettings({ cwd, isProjectTrusted: isTrusted });
+
+  const syncSessionSurface = async (ctx: any, resetHint: boolean): Promise<void> => {
     const cwd = ctx?.cwd ?? process.cwd();
+    const repoKey = resolveRepoKey(cwd);
+    if (resetHint) shownMaintenanceHints.delete(repoKey);
     const isTrusted = resolveProjectTrust(ctx, cwd);
     const settings = loadSettings(ctx, cwd, isTrusted);
     const run = getScheduler(cwd).hydrate(cwd);
     syncHostStatusUi(ctx, settings.mode, run);
-    if (settings.mode === "off" && !isRunActive(run)) {
-      await applyToolSurfaceForMode(pi, "off");
-    } else {
-      await applyToolSurfaceForMode(pi, settings.mode);
-    }
+    await applyToolSurface(settings.mode, runNeedsDeliveryTools(run));
+  };
+
+  registerHarnessTools({
+    pi,
+    getScheduler,
+    resolveRepoRoot: resolveRepoKey,
+    resolveTrust: resolveProjectTrust,
+    loadSettings,
+  });
+  registerDiagnosticCommands(pi, getScheduler, resolveRepoKey);
+
+  pi.on("session_start", async (_ev: any, ctx: any) => {
+    await syncSessionSurface(ctx, false);
+  });
+
+  pi.on("session_switch", async (_ev: any, ctx: any) => {
+    await syncSessionSurface(ctx, true);
+  });
+
+  pi.on("session_branch", async (_ev: any, ctx: any) => {
+    await syncSessionSurface(ctx, true);
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
@@ -115,34 +171,51 @@ export default function enhanceExtension(pi: any): void {
     const isTrusted = resolveProjectTrust(ctx, cwd);
     const settings = loadSettings(ctx, cwd, isTrusted);
     const run = getScheduler(cwd).hydrate(cwd);
+    const needsDelivery = runNeedsDeliveryTools(run);
     syncHostStatusUi(ctx, settings.mode, run);
 
-    if (settings.mode === "off" && !isRunActive(run)) {
-      await applyToolSurfaceForMode(pi, "off");
-      return undefined;
+    await applyToolSurface(settings.mode, needsDelivery);
+    if (settings.mode === "off") {
+      const stripped = injectPlaybookOnce(ev?.systemPrompt, null);
+      return stripped !== ev?.systemPrompt ? { systemPrompt: stripped } : undefined;
     }
-    await applyToolSurfaceForMode(pi, settings.mode);
-    const repoKey = inspectGitRepo(cwd).root || path.resolve(cwd);
-    const rawHint = summarizeKnowledgeMaintenanceHint(auditProjectKnowledgeCached(repoKey), { includeMissingAgents: false });
+
+    const repoKey = resolveRepoKey(cwd);
     let onceHint: string | null = null;
-    if (rawHint && shownMaintenanceHints.get(repoKey) !== rawHint) {
-      shownMaintenanceHints.set(repoKey, rawHint);
-      onceHint = rawHint;
+    try {
+      const rawHint = summarizeKnowledgeMaintenanceHint(auditProjectKnowledgeCached(repoKey), { includeMissingAgents: false });
+      if (rawHint && shownMaintenanceHints.get(repoKey) !== rawHint) {
+        shownMaintenanceHints.set(repoKey, rawHint);
+        onceHint = rawHint;
+      }
+    } catch (err) {
+      void err;
     }
+
     const block = buildPlaybookBlock(settings.mode, run, onceHint);
     const nextPrompt = injectPlaybookOnce(ev?.systemPrompt, block);
-    if (nextPrompt !== ev?.systemPrompt) {
-      return { systemPrompt: nextPrompt };
-    }
-    return undefined;
+    return nextPrompt !== ev?.systemPrompt ? { systemPrompt: nextPrompt } : undefined;
   });
 
-  pi.on("session_shutdown", (_ev: any, ctx: any) => {
-    const cwd = ctx?.cwd ?? process.cwd();
+  pi.on("session_shutdown", async (_ev: any, ctx: any) => {
     syncHostStatusUi(ctx, "off", null);
-    const run = getScheduler(cwd).getRun();
-    if (run && run.status === "running") {
-      getScheduler(cwd).pauseRun();
+    const waitList: Promise<void>[] = [];
+    for (const scheduler of schedulers.values()) {
+      const run = scheduler.getRun();
+      if (run && run.status === "running") {
+        try { scheduler.pauseRun(); } catch (err) { void err; }
+      }
+      waitList.push(scheduler.waitForIdle());
+    }
+    if (waitList.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(waitList),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_500); }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   });
 }

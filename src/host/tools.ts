@@ -1,16 +1,18 @@
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
-import { loadEnhanceSettings } from "../core/settings.ts";
+import { loadRailsSettings } from "../core/settings.ts";
 import { expandTemplateSteps } from "../core/templates.ts";
-import { TEMPLATE_NAMES, type EnhanceSettings, type RunState, type StepInput, type TemplateName } from "../core/types.ts";
+import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
+import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
 
 export interface ToolBindingDeps {
   pi: any;
   getScheduler: (cwd: string) => DagScheduler;
+  resolveRepoRoot: (cwd: string) => string;
   resolveTrust: (ctx: any, cwd: string) => boolean;
-  loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => EnhanceSettings;
+  loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
 }
 
 function makeSchemaKit(tb: any) {
@@ -59,7 +61,14 @@ const textResult = (text: string, details?: Record<string, unknown>) => ({
   ...(details ? { details } : {}),
 });
 
-function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: EnhanceSettings, isTrusted: boolean): SchedulerRuntime {
+const formatFileList = (files: readonly string[], max = 15): string =>
+  files.length === 0
+    ? "(无)"
+    : files.length <= max
+      ? files.join(", ")
+      : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`;
+
+function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean): SchedulerRuntime {
   return {
     pi: deps.pi,
     hostCtx: ctx,
@@ -70,15 +79,24 @@ function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: EnhanceSettings
   };
 }
 
-function parseTemplateName(raw: unknown): TemplateName | undefined {
-  if (typeof raw !== "string") return undefined;
+function parseTemplateParam(raw: unknown): { ok: true; value?: TemplateName } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || (typeof raw === "string" && !raw.trim())) return { ok: true };
+  if (typeof raw !== "string") {
+    return { ok: false, error: `未知模板参数，可选值：${TEMPLATE_NAMES.join(", ")}。` };
+  }
   const trimmed = raw.trim().toLowerCase();
-  return (TEMPLATE_NAMES as readonly string[]).includes(trimmed) ? (trimmed as TemplateName) : undefined;
+  if ((TEMPLATE_NAMES as readonly string[]).includes(trimmed)) {
+    return { ok: true, value: trimmed as TemplateName };
+  }
+  return { ok: false, error: `未知模板 "${raw}"，可选值：${TEMPLATE_NAMES.join(", ")}。` };
 }
 
-function parseStepsParam(raw: unknown): StepInput[] | undefined {
-  if (!Array.isArray(raw) || raw.length === 0) return undefined;
-  return raw.filter((item): item is StepInput => Boolean(item && typeof item === "object"));
+function parseStepsParam(raw: unknown): { provided: boolean; steps?: StepInput[]; error?: string } {
+  if (raw === undefined || raw === null) return { provided: false };
+  if (!Array.isArray(raw)) return { provided: true, error: "参数 steps 必须是步骤数组。" };
+  const steps = raw.filter((item): item is StepInput => Boolean(item && typeof item === "object"));
+  if (steps.length === 0) return { provided: true, error: "参数 steps 不能为空数组，请至少提供 1 个步骤。" };
+  return { provided: true, steps };
 }
 
 function formatCompactStatus(run: RunState): string {
@@ -88,16 +106,48 @@ function formatCompactStatus(run: RunState): string {
   ];
   for (const s of run.steps) {
     const bits = [`${s.id} (${s.title}): ${s.status}`];
-    if (s.changedFiles.length > 0) bits.push(`files=[${s.changedFiles.slice(0, 6).join(", ")}${s.changedFiles.length > 6 ? ", …" : ""}]`);
+    if (s.changedFiles.length > 0) bits.push(`files=[${formatFileList(s.changedFiles, 6)}]`);
     if (s.verifyRuns.length > 0) bits.push(`verify=${s.verifyRuns.map((v) => `${v.id}:${v.exitCode}`).join(",")}`);
     if (s.reviewResult) bits.push(`review=${s.reviewResult.passed ? "PASS" : "FAIL"}`);
-    if (s.decision) bits.push(`question="${s.decision.question}"`);
+    if (s.decision) {
+      const opts = s.decision.options?.length ? ` options=[${s.decision.options.join(" | ")}]` : "";
+      bits.push(`question="${s.decision.question}"${opts}`);
+    }
     if (s.conflictFiles?.length) bits.push(`conflicts=[${s.conflictFiles.join(", ")}]`);
     if (s.error) bits.push(`error="${s.error.slice(0, 240)}"`);
     if (s.summary && !s.decision && !s.error) bits.push(`summary="${s.summary.slice(0, 240)}"`);
     lines.push(`- ${bits.join(" | ")}`);
   }
+  if (run.budgetPaused) {
+    lines.push(`budgetPaused: ${formatBudgetPauseQuestion(run)} [选项: 继续执行 / 停止并保留已完成结果]`);
+  }
   if (run.error) lines.push(`runError: ${run.error}`);
+  return lines.join("\n");
+}
+
+function formatStepDetail(run: RunState, step: StepState): string {
+  const lines = [
+    `runId=${run.runId} step=${step.id} (${step.title}) mode=${step.mode} status=${step.status} attempt=${step.attempt}`,
+  ];
+  if (step.changedFiles.length > 0) lines.push(`changedFiles (${step.changedFiles.length}): ${formatFileList(step.changedFiles, 25)}`);
+  if (step.verifyRuns.length > 0) {
+    lines.push("verifyRuns:");
+    for (const v of step.verifyRuns) {
+      lines.push(`- ${v.id} (exit=${v.exitCode}): ${v.command}`);
+      if (v.outputTail) lines.push(`  output: ${v.outputTail.slice(0, 400)}`);
+    }
+  }
+  if (step.reviewResult) {
+    lines.push(`review: ${step.reviewResult.passed ? "PASS" : "FAIL"} — ${step.reviewResult.verdict}`);
+    if (step.reviewResult.issues.length > 0) lines.push(`reviewIssues: ${step.reviewResult.issues.join("; ")}`);
+  }
+  if (step.decision) {
+    const opts = step.decision.options?.length ? ` | options=[${step.decision.options.join(" | ")}]` : "";
+    lines.push(`decision: ${step.decision.question}${opts}`);
+  }
+  if (step.conflictFiles?.length) lines.push(`conflicts: ${step.conflictFiles.join(", ")}`);
+  if (step.error) lines.push(`error: ${step.error}`);
+  if (step.summary) lines.push(`summary:\n${step.summary}`);
   return lines.join("\n");
 }
 
@@ -111,7 +161,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       template: kit.en(TEMPLATE_NAMES, "Optional preset template: implement, investigate, refactor, or swarm_explore."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template when provided)."),
-      verify: kit.arr(kit.str(), "Optional shell verification commands for template write steps."),
+      verify: kit.arr(kit.str(), "Optional shell verification commands for write steps."),
       branches: kit.arr(kit.str(), "Optional parallel branch goals for template='swarm_explore'."),
     }, ["goal"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
@@ -121,16 +171,22 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       const goal = typeof params?.goal === "string" ? params.goal.trim() : "";
       if (!goal) return textResult("错误：请提供清晰的 goal。");
 
-      const customSteps = parseStepsParam(params?.steps);
-      const template = parseTemplateName(params?.template) ?? (customSteps ? undefined : "implement");
-      const verify = Array.isArray(params?.verify) ? params.verify.filter((x): x is string => typeof x === "string") : undefined;
+      const parsedSteps = parseStepsParam(params?.steps);
+      if (parsedSteps.error) return textResult(`错误：${parsedSteps.error}`);
+      const parsedTemplate = parseTemplateParam(params?.template);
+      if (!parsedTemplate.ok) return textResult(`错误：${parsedTemplate.error}`);
+
+      const template = parsedSteps.steps ? undefined : (parsedTemplate.value ?? "implement");
+      const verify = Array.isArray(params?.verify) ? params.verify.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
       const branches = Array.isArray(params?.branches) ? params.branches.filter((x): x is string => typeof x === "string") : undefined;
       const context = typeof params?.context === "string" ? params.context : undefined;
-      const steps = customSteps ?? expandTemplateSteps({ template: template!, goal, context, rigor: settings.rigor, verify, branches });
+      const steps = parsedSteps.steps
+        ? parsedSteps.steps.map((s) => (s.mode === "write" && verify?.length && !s.verify?.length ? { ...s, verify } : s))
+        : expandTemplateSteps({ template: template!, goal, context, rigor: settings.rigor, verify, branches });
 
       try {
         const run = deps.getScheduler(cwd).startRun({
-          cwd, goal, context, template, steps,
+          cwd, launchCwd: cwd, goal, context, template, steps,
           runtime: buildRuntime(deps, ctx, settings, isTrusted),
         });
         const nonGitNote = !run.isGitRepo && run.steps.some((s) => s.mode === "write")
@@ -151,10 +207,10 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
   return {
     name: "dag_control",
     label: "Control Background Plan",
-    description: "Inspect status, pause/resume from checkpoint, append new downstream steps (extend), answer a paused decision, or cancel.",
+    description: "Inspect status (or a single step's full summary), pause/resume from checkpoint, append new downstream steps (extend), answer a paused decision, or cancel.",
     parameters: kit.obj({
       action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel"]),
-      stepId: kit.str("Target step id for 'answer', single-step 'pause', or single-step 'cancel'."),
+      stepId: kit.str("Target step id for 'status' detail, 'answer', single-step 'pause', or single-step 'cancel'."),
       answer: kit.str("User's plain-language decision when action='answer'."),
       steps: kit.arr(stepSchema, "New downstream steps to append when action='extend'."),
     }, ["action"]),
@@ -165,37 +221,48 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
       const scheduler = deps.getScheduler(cwd);
       scheduler.hydrate(cwd);
       const action = typeof params?.action === "string" ? params.action : "";
+      const stepId = typeof params?.stepId === "string" && params.stepId.trim() ? params.stepId.trim() : undefined;
 
       try {
         if (action === "status") {
           const run = scheduler.getRun();
-          return textResult(run ? formatCompactStatus(run) : "当前项目没有任务计划。");
+          if (!run) return textResult("当前项目没有任务计划。");
+          if (stepId) {
+            const target = run.steps.find((s) => s.id === stepId);
+            return textResult(target ? formatStepDetail(run, target) : `未找到步骤 "${stepId}"。`);
+          }
+          return textResult(formatCompactStatus(run));
         }
         if (action === "pause") {
-          const stepId = typeof params?.stepId === "string" && params.stepId.trim() ? params.stepId.trim() : undefined;
           const run = scheduler.pauseRun(stepId);
+          syncHostStatusUi(ctx, settings.mode, run);
           return textResult(`已暂停${stepId ? `步骤 ${stepId}` : "当前计划"}（保留现场，随时可恢复）。\n${formatCompactStatus(run)}`);
         }
         if (action === "resume") {
-          const run = scheduler.resumeRun(buildRuntime(deps, ctx, settings, isTrusted), true);
+          const run = await scheduler.resumeRun(buildRuntime(deps, ctx, settings, isTrusted), true);
+          syncHostStatusUi(ctx, settings.mode, run);
           return textResult(`已从保留现场恢复继续执行。\n${formatCompactStatus(run)}`);
         }
         if (action === "extend") {
-          const additions = parseStepsParam(params?.steps);
-          if (!additions) return textResult("错误：action='extend' 必须提供至少 1 个新步骤 steps。");
-          const run = scheduler.extendRun(additions, buildRuntime(deps, ctx, settings, isTrusted));
-          return textResult(`已追加 ${additions.length} 个下游步骤并继续调度。\n${formatCompactStatus(run)}`);
+          const parsed = parseStepsParam(params?.steps);
+          if (!parsed.steps) return textResult(`错误：${parsed.error ?? "action='extend' 必须提供至少 1 个新步骤 steps。"}`);
+          const run = scheduler.extendRun(parsed.steps, buildRuntime(deps, ctx, settings, isTrusted));
+          syncHostStatusUi(ctx, settings.mode, run);
+          return textResult(`已追加 ${parsed.steps.length} 个下游步骤并继续调度。\n${formatCompactStatus(run)}`);
         }
         if (action === "answer") {
           const ans = typeof params?.answer === "string" ? params.answer.trim() : "";
           if (!ans) return textResult("错误：action='answer' 必须提供用户的明确回复 answer。");
-          const stepId = typeof params?.stepId === "string" ? params.stepId.trim() : "";
-          const run = scheduler.answerDecision(stepId, ans, buildRuntime(deps, ctx, settings, isTrusted));
-          return textResult(`已将用户拍板传回并在保留现场继续执行。\n${formatCompactStatus(run)}`);
+          const run = await scheduler.answerDecision(stepId ?? "", ans, buildRuntime(deps, ctx, settings, isTrusted));
+          syncHostStatusUi(ctx, settings.mode, run);
+          const heading = run.status === "running"
+            ? "已将用户拍板传回并在保留现场继续执行。"
+            : "已按用户决定结束等待并更新当前计划状态。";
+          return textResult(`${heading}\n${formatCompactStatus(run)}`);
         }
         if (action === "cancel") {
-          const stepId = typeof params?.stepId === "string" && params.stepId.trim() ? params.stepId.trim() : undefined;
-          const run = scheduler.cancelRun(stepId);
+          const run = await scheduler.cancelRun(stepId);
+          syncHostStatusUi(ctx, settings.mode, run);
           return textResult(`已取消${stepId ? `步骤 ${stepId}` : "当前计划"}。\n${formatCompactStatus(run)}`);
         }
         return textResult(`未知 action "${action}"。`);
@@ -210,33 +277,30 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
   return {
     name: "dag_apply",
     label: "Preview, Apply, or Undo Changes",
-    description: "Preview isolated candidate changes (with AGENTS.md / .omp governance highlights), apply them after user confirmation, undo the last apply, or discard.",
+    description: "Preview isolated candidate changes (highlighting AGENTS.md, CLAUDE.md, .omp/agents, .omp/skills, .omp/plugin-overrides.json), apply after user confirmation, undo the last apply, or discard.",
     parameters: kit.obj({ action: kit.en(["preview", "apply", "undo", "discard"]) }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd();
+      const isTrusted = deps.resolveTrust(ctx, cwd);
+      const settings = deps.loadSettings(ctx, cwd, isTrusted);
       const scheduler = deps.getScheduler(cwd);
       scheduler.hydrate(cwd);
       const action = typeof params?.action === "string" ? params.action : "";
 
       try {
         if (action === "preview") {
-          const { run, preview, governance } = scheduler.previewApply();
+          const { run, preview, governance } = scheduler.previewApply(isTrusted);
           const lines = [formatCompactStatus(run)];
           if (governance.sensitiveFiles.length > 0) {
-            lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${governance.sensitiveFiles.join(", ")}]，写回前必须向用户逐项说明并获得明确同意。`);
+            lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${formatFileList(governance.sensitiveFiles, 15)}]，写回前必须向用户逐项说明并获得明确同意。`);
           }
           if (governance.docDriftSummary) lines.push(`文档同步提示：${governance.docDriftSummary}`);
           if (preview) {
-            lines.push(`改动文件 (${preview.changedFiles.length}): ${preview.changedFiles.join(", ") || "(无)"}`);
+            lines.push(`改动文件 (${preview.changedFiles.length}): ${formatFileList(preview.changedFiles, 15)}`);
             if (preview.diffStat) lines.push(`变更统计:\n${preview.diffStat}`);
             if (preview.diffPatch) lines.push(`改动详情:\n${preview.diffPatch}`);
           } else {
-            const nonGitFiles = [...new Set(run.steps.flatMap((s) => s.changedFiles))].sort();
-            lines.push(
-              nonGitFiles.length > 0
-                ? `改动文件 (${nonGitFiles.length}): ${nonGitFiles.join(", ")}`
-                : "当前计划无待应用的 Git 候选改动。",
-            );
+            lines.push(run.status === "completed" ? "当前计划为只读或零文件改动任务，无需写回工作区。" : "当前计划无待应用的候选改动。");
           }
           return textResult(lines.join("\n\n"), {
             sensitiveFiles: governance.sensitiveFiles,
@@ -244,18 +308,24 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
           });
         }
         if (action === "apply") {
+          if (scheduler.getRun()?.status === "completed") {
+            return textResult("当前计划为只读或零文件改动任务，无需写回工作区。");
+          }
           const res = scheduler.applyChanges();
           if (!res.ok) return textResult(`写回失败：${res.error}`);
-          return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${res.appliedFiles.join(", ") || "无文件变更"}；如需撤回可调用 dag_apply(action="undo")）。`);
+          syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
+          return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}；如需撤回可调用 dag_apply(action="undo")）。`);
         }
         if (action === "undo") {
           const res = scheduler.undoLastApply(cwd);
           if (!res.ok) return textResult(`撤回失败：${res.error}`);
-          const skipNote = res.skippedFiles.length > 0 ? `（跳过超大或越界文件：${res.skippedFiles.join(", ")}）` : "";
-          return textResult(`已撤回最近一次写回，恢复 ${res.restoredFiles.length} 个文件：${res.restoredFiles.join(", ") || "无"}${skipNote}。`);
+          syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
+          const skipNote = res.skippedFiles.length > 0 ? `（跳过超大或越界文件：${formatFileList(res.skippedFiles, 10)}）` : "";
+          return textResult(`已撤回最近一次写回，恢复 ${res.restoredFiles.length} 个文件：${formatFileList(res.restoredFiles, 15)}${skipNote}。`);
         }
         if (action === "discard") {
-          const run = scheduler.discardRun();
+          const run = await scheduler.discardRun();
+          syncHostStatusUi(ctx, settings.mode, run);
           return textResult(`已放弃候选改动并清理临时现场（runId=${run.runId}）。`);
         }
         return textResult(`未知 action "${action}"。`);
@@ -266,7 +336,7 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
   };
 }
 
-function buildProjectAuditTool(kit: ReturnType<typeof makeSchemaKit>) {
+function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>) {
   return {
     name: "project_audit",
     label: "Project Knowledge Audit",
@@ -274,7 +344,7 @@ function buildProjectAuditTool(kit: ReturnType<typeof makeSchemaKit>) {
     parameters: kit.obj({}, []),
     execute: async (_id: string, _params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd();
-      const report = auditProjectKnowledge(cwd);
+      const report = auditProjectKnowledge(deps.resolveRepoRoot(cwd));
       return textResult(formatKnowledgeAuditReport(report), {
         checkedDocs: report.checkedDocs,
         checkedSkills: report.checkedSkills,
@@ -291,9 +361,9 @@ export function registerHarnessTools(deps: ToolBindingDeps): void {
   deps.pi.registerTool(buildDagRunTool(deps, kit, stepSchema));
   deps.pi.registerTool(buildDagControlTool(deps, kit, stepSchema));
   deps.pi.registerTool(buildDagApplyTool(deps, kit));
-  deps.pi.registerTool(buildProjectAuditTool(kit));
+  deps.pi.registerTool(buildProjectAuditTool(deps, kit));
 }
 
-export function defaultSettingsLoader(cwd: string, isTrusted: boolean): EnhanceSettings {
-  return loadEnhanceSettings({ cwd, isProjectTrusted: isTrusted });
+export function defaultSettingsLoader(cwd: string, isTrusted: boolean): RailsSettings {
+  return loadRailsSettings({ cwd, isProjectTrusted: isTrusted });
 }

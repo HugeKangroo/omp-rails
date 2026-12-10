@@ -1,19 +1,19 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import path from "node:path";
 
 const GIT_ENV = {
   ...process.env,
-  GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "omp-enhance",
-  GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "omp-enhance@local",
-  GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "omp-enhance",
-  GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "omp-enhance@local",
+  GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "omp-rails",
+  GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "omp-rails@local",
+  GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "omp-rails",
+  GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "omp-rails@local",
 };
 
 const MAX_DIFF_PREVIEW_CHARS = 12_000;
 
 function runGit(cwd: string, args: readonly string[], input?: string): { ok: boolean; stdout: string; stderr: string; code: number } {
-  const res = spawnSync("git", [...args], {
+  const res = spawnSync("git", ["-c", "core.quotePath=false", ...args], {
     cwd,
     encoding: "utf8",
     input,
@@ -24,6 +24,21 @@ function runGit(cwd: string, args: readonly string[], input?: string): { ok: boo
     ok: res.status === 0 && !res.error,
     stdout: res.stdout ?? "",
     stderr: res.stderr ?? (res.error?.message ?? ""),
+    code: typeof res.status === "number" ? res.status : 1,
+  };
+}
+
+function runGitBuffer(cwd: string, args: readonly string[], input?: Buffer): { ok: boolean; stdout: Buffer; stderr: string; code: number } {
+  const res = spawnSync("git", ["-c", "core.quotePath=false", ...args], {
+    cwd,
+    input,
+    maxBuffer: 32 * 1024 * 1024,
+    env: GIT_ENV,
+  });
+  return {
+    ok: res.status === 0 && !res.error,
+    stdout: Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout ?? ""),
+    stderr: Buffer.isBuffer(res.stderr) ? res.stderr.toString("utf8") : (res.stderr ?? res.error?.message ?? ""),
     code: typeof res.status === "number" ? res.status : 1,
   };
 }
@@ -42,15 +57,15 @@ export function inspectGitRepo(cwd: string): GitRepoInfo {
   return { isGit: true, root, ...(head.ok ? { headSha: head.stdout.trim() } : {}) };
 }
 
-function ensureWorktreeExcluded(repoRoot: string): void {
+export function ensureWorktreeExcluded(repoRoot: string): void {
   const gitCommon = runGit(repoRoot, ["rev-parse", "--git-common-dir"]);
   if (!gitCommon.ok) return;
   const excludeFile = path.resolve(repoRoot, gitCommon.stdout.trim(), "info", "exclude");
   try {
     mkdirSync(path.dirname(excludeFile), { recursive: true });
     const existing = existsSync(excludeFile) ? readFileSync(excludeFile, "utf8") : "";
-    if (!existing.split(/\r?\n/).some((line) => line.trim() === ".omp-enhance/")) {
-      appendFileSync(excludeFile, `${existing.endsWith("\n") || !existing ? "" : "\n"}.omp-enhance/\n`, "utf8");
+    if (!existing.split(/\r?\n/).some((line) => line.trim() === ".omp-rails/")) {
+      appendFileSync(excludeFile, `${existing.endsWith("\n") || !existing ? "" : "\n"}.omp-rails/\n`, "utf8");
     }
   } catch {
     return;
@@ -71,14 +86,15 @@ export function createStepWorktree(input: {
 }): WorktreeHandle {
   ensureWorktreeExcluded(input.repoRoot);
   const safeStep = input.stepId.replace(/[^a-zA-Z0-9_-]/g, "-");
-  const worktreePath = path.join(input.repoRoot, ".omp-enhance", "worktrees", input.runId, safeStep);
-  const branchName = `omp-enhance/${input.runId}/${safeStep}`;
+  const worktreePath = path.join(input.repoRoot, ".omp-rails", "worktrees", input.runId, safeStep);
+  const branchName = `omp-rails/${input.runId}/${safeStep}`;
   mkdirSync(path.dirname(worktreePath), { recursive: true });
 
   if (existsSync(worktreePath)) {
     runGit(input.repoRoot, ["worktree", "remove", "--force", worktreePath]);
     rmSync(worktreePath, { recursive: true, force: true });
   }
+  runGit(input.repoRoot, ["worktree", "prune"]);
   runGit(input.repoRoot, ["branch", "-D", branchName]);
 
   const add = runGit(input.repoRoot, ["worktree", "add", "-b", branchName, worktreePath, input.baseCommit]);
@@ -95,13 +111,19 @@ export interface MergeResult {
   error?: string;
 }
 
-export function mergeCommitsIntoWorktree(worktreePath: string, commits: readonly string[]): MergeResult {
+export function mergeCommitsIntoWorktree(
+  worktreePath: string,
+  commits: readonly string[],
+  options: { keepConflicts?: boolean } = {},
+): MergeResult {
   for (const sha of commits) {
-    const res = runGit(worktreePath, ["merge", "--no-edit", "--no-ff", sha]);
+    const res = runGit(worktreePath, ["-c", "commit.gpgsign=false", "merge", "--no-edit", "--no-ff", sha]);
     if (!res.ok) {
       const conflicts = runGit(worktreePath, ["diff", "--name-only", "--diff-filter=U"]);
       const conflictFiles = conflicts.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).sort();
-      runGit(worktreePath, ["merge", "--abort"]);
+      if (!options.keepConflicts || conflictFiles.length === 0) {
+        runGit(worktreePath, ["merge", "--abort"]);
+      }
       return {
         ok: false,
         conflictFiles,
@@ -121,16 +143,25 @@ export interface CommitStepResult {
 }
 
 export function commitStepChanges(worktreePath: string, stepId: string, title: string): CommitStepResult {
-  runGit(worktreePath, ["add", "-A"]);
-  const staged = runGit(worktreePath, ["diff", "--cached", "--name-only"]);
+  const add = runGit(worktreePath, ["add", "-A"]);
+  if (!add.ok) {
+    throw new Error(`Failed to stage step "${stepId}" changes: ${add.stderr.trim()}`);
+  }
+  const staged = runGit(worktreePath, ["diff", "--cached", "--name-only", "--no-renames"]);
   const changedFiles = staged.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).sort();
   if (changedFiles.length === 0) return { changedFiles: [] };
-  const commit = runGit(worktreePath, ["commit", "-m", `omp-enhance(${stepId}): ${title}`]);
+  const commit = runGit(worktreePath, ["-c", "commit.gpgsign=false", "commit", "--no-verify", "-m", `omp-rails(${stepId}): ${title}`]);
   if (!commit.ok) {
     throw new Error(`Failed to commit step "${stepId}" changes: ${commit.stderr.trim()}`);
   }
   const head = runGit(worktreePath, ["rev-parse", "HEAD"]);
   return { commitSha: head.stdout.trim(), changedFiles };
+}
+
+export function listChangedFilesBetween(cwd: string, baseCommit: string, headCommit: string): string[] {
+  const names = runGit(cwd, ["diff", "--name-only", "--no-renames", baseCommit, headCommit]);
+  if (!names.ok) return [];
+  return names.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).sort();
 }
 
 export interface CandidatePreview {
@@ -141,8 +172,7 @@ export interface CandidatePreview {
 }
 
 export function buildCandidatePreview(repoRoot: string, baseCommit: string, candidateCommit: string): CandidatePreview {
-  const names = runGit(repoRoot, ["diff", "--name-only", baseCommit, candidateCommit]);
-  const changedFiles = names.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).sort();
+  const changedFiles = listChangedFilesBetween(repoRoot, baseCommit, candidateCommit);
   const stat = runGit(repoRoot, ["diff", "--stat", baseCommit, candidateCommit]).stdout.trim();
   const rawPatch = runGit(repoRoot, ["diff", baseCommit, candidateCommit]).stdout;
   const truncated = rawPatch.length > MAX_DIFF_PREVIEW_CHARS;
@@ -150,21 +180,37 @@ export function buildCandidatePreview(repoRoot: string, baseCommit: string, cand
   return { changedFiles, diffStat: stat, diffPatch, truncated };
 }
 
-export interface ApplyResult {
+function listDirtyWorkspacePaths(repoRoot: string): Set<string> {
+  const dirty = runGitBuffer(repoRoot, ["status", "--porcelain=v1", "-z", "-uall"]);
+  const paths = new Set<string>();
+  if (!dirty.ok) return paths;
+  const tokens = dirty.stdout.toString("utf8").split("\0");
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i]!;
+    if (entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const p1 = entry.slice(3);
+    if (p1) paths.add(p1);
+    if ((xy.includes("R") || xy.includes("C")) && i + 1 < tokens.length) {
+      const p2 = tokens[++i]!;
+      if (p2) paths.add(p2);
+    }
+  }
+  return paths;
+}
+
+export interface PreparedApplyCandidate {
   ok: boolean;
   appliedFiles: string[];
+  patch?: Buffer;
   error?: string;
 }
 
-export function applyCandidateToWorkspace(repoRoot: string, baseCommit: string, candidateCommit: string): ApplyResult {
-  const names = runGit(repoRoot, ["diff", "--name-only", baseCommit, candidateCommit]);
-  const appliedFiles = names.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).sort();
-  if (appliedFiles.length === 0) return { ok: true, appliedFiles: [] };
+export function prepareApplyCandidate(repoRoot: string, baseCommit: string, candidateCommit: string): PreparedApplyCandidate {
+  const appliedFiles = listChangedFilesBetween(repoRoot, baseCommit, candidateCommit);
+  if (appliedFiles.length === 0) return { ok: true, appliedFiles: [], patch: Buffer.alloc(0) };
 
-  const dirty = runGit(repoRoot, ["status", "--porcelain"]);
-  const dirtyPaths = new Set(
-    dirty.stdout.split(/\r?\n/).map((l) => l.slice(3).trim()).filter(Boolean),
-  );
+  const dirtyPaths = listDirtyWorkspacePaths(repoRoot);
   const overlapping = appliedFiles.filter((f) => dirtyPaths.has(f));
   if (overlapping.length > 0) {
     return {
@@ -174,9 +220,11 @@ export function applyCandidateToWorkspace(repoRoot: string, baseCommit: string, 
     };
   }
 
-  const patch = runGit(repoRoot, ["diff", "--binary", baseCommit, candidateCommit]);
-  if (!patch.ok) return { ok: false, appliedFiles: [], error: patch.stderr.trim() || "Failed to generate candidate patch." };
-  const check = runGit(repoRoot, ["apply", "--check", "--whitespace=nowarn"], patch.stdout);
+  const patch = runGitBuffer(repoRoot, ["diff", "--binary", baseCommit, candidateCommit]);
+  if (!patch.ok) {
+    return { ok: false, appliedFiles: [], error: patch.stderr.trim() || "Failed to generate candidate patch." };
+  }
+  const check = runGitBuffer(repoRoot, ["apply", "--check", "--whitespace=nowarn"], patch.stdout);
   if (!check.ok) {
     return {
       ok: false,
@@ -184,11 +232,14 @@ export function applyCandidateToWorkspace(repoRoot: string, baseCommit: string, 
       error: `候选改动无法干净应用到当前工作区（可能基线已漂移）：${check.stderr.trim()}`,
     };
   }
-  const apply = runGit(repoRoot, ["apply", "--whitespace=nowarn"], patch.stdout);
-  if (!apply.ok) {
-    return { ok: false, appliedFiles: [], error: apply.stderr.trim() || "git apply failed." };
-  }
-  return { ok: true, appliedFiles };
+  return { ok: true, appliedFiles, patch: patch.stdout };
+}
+
+export function applyPreparedPatch(repoRoot: string, patch: Buffer): { ok: boolean; error?: string } {
+  if (patch.length === 0) return { ok: true };
+  const apply = runGitBuffer(repoRoot, ["apply", "--whitespace=nowarn"], patch);
+  if (!apply.ok) return { ok: false, error: apply.stderr.trim() || "git apply failed." };
+  return { ok: true };
 }
 
 export function removeStepWorktree(repoRoot: string, worktreePath?: string, branchName?: string): void {
@@ -199,24 +250,39 @@ export function removeStepWorktree(repoRoot: string, worktreePath?: string, bran
   if (branchName) runGit(repoRoot, ["branch", "-D", branchName]);
 }
 
+function safeRealpath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 export function cleanupRunWorktrees(repoRoot: string, runId: string, branches: readonly string[]): void {
-  const runDir = path.join(repoRoot, ".omp-enhance", "worktrees", runId);
+  const runDir = path.resolve(repoRoot, ".omp-rails", "worktrees", runId);
+  const runDirReal = safeRealpath(runDir);
   if (existsSync(runDir)) {
     try {
-      const list = execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repoRoot, encoding: "utf8" });
+      const list = execFileSync("git", ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+      });
       for (const line of list.split(/\r?\n/)) {
         if (line.startsWith("worktree ")) {
-          const wt = line.slice("worktree ".length).trim();
-          if (wt.startsWith(runDir)) runGit(repoRoot, ["worktree", "remove", "--force", wt]);
+          const rawWt = line.slice("worktree ".length).trim();
+          const wtReal = safeRealpath(rawWt);
+          if (wtReal === runDirReal || wtReal.startsWith(runDirReal + path.sep)) {
+            runGit(repoRoot, ["worktree", "remove", "--force", rawWt]);
+          }
         }
       }
-    } catch {
-      runGit(repoRoot, ["worktree", "prune"]);
+    } catch (err) {
+      void err;
     }
     rmSync(runDir, { recursive: true, force: true });
   }
-  for (const branch of branches) {
-    if (branch.startsWith(`omp-enhance/${runId}/`)) runGit(repoRoot, ["branch", "-D", branch]);
-  }
   runGit(repoRoot, ["worktree", "prune"]);
+  for (const branch of branches) {
+    if (branch.startsWith(`omp-rails/${runId}/`)) runGit(repoRoot, ["branch", "-D", branch]);
+  }
 }

@@ -18,7 +18,7 @@ const STANDARD_ROOT_DOCS = new Set([
   "history.md", "license.md", "contributing.md", "code_of_conduct.md",
   "security.md", "todo.md",
 ]);
-const SKIP_DOC_DIRS = new Set(["evidence", "node_modules", ".git", ".omp-enhance", "dist", "build"]);
+const SKIP_DOC_DIRS = new Set(["evidence", "node_modules", ".git", ".omp-rails", "dist", "build"]);
 const STOPWORDS = new Set([
   "the", "and", "for", "with", "from", "into", "that", "this", "when", "use", "using",
   "used", "your", "our", "all", "any", "not", "can", "will", "should", "must", "only",
@@ -77,16 +77,39 @@ function collectMarkdownFiles(cwd: string): string[] {
 function parseSkillFrontmatter(text: string): { name: string; description: string } | null {
   const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
   if (!match) return null;
-  let name = "", description = "";
-  for (const line of match[1]!.split(/\r?\n/)) {
-    const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(line.trim());
-    if (!kv) continue;
+  let name = "";
+  let description = "";
+  const lines = match[1]!.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(rawLine.trim());
+    if (!kv || /^\s/.test(rawLine)) continue;
     const key = kv[1]!.toLowerCase();
-    const val = kv[2]!.trim().replace(/^["']|["']$/g, "");
+    const rawVal = kv[2]!.trim();
+    const isBlockScalar = /^[|>][-+]?$/.test(rawVal) || rawVal === "";
+    if (key === "description" && isBlockScalar) {
+      const parts: string[] = [];
+      while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]!) || lines[i + 1]!.trim() === "")) {
+        i += 1;
+        const t = lines[i]!.trim();
+        if (t) parts.push(t);
+      }
+      description = parts.join(" ");
+      continue;
+    }
+    const val = rawVal.replace(/^["']|["']$/g, "");
     if (key === "name") name = val;
     else if (key === "description") description = val;
   }
   return name && description ? { name, description } : null;
+}
+
+function tryDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 function tokenizeSkill(name: string, description: string): Set<string> {
@@ -119,13 +142,15 @@ function auditProjectSkills(cwd: string, maxSkillLines: number, compareSkills: r
   let entries: Dirent[] = [];
   try { entries = readdirSync(skillsRoot, { withFileTypes: true }); } catch { entries = []; }
   entries.sort((a, b) => a.name.localeCompare(b.name));
+  let scanned = 0;
   for (const e of entries) {
-    if (parsed.length >= MAX_SKILLS_SCAN) break;
+    if (scanned >= MAX_SKILLS_SCAN) break;
     const skillFile = e.isDirectory() ? path.join(skillsRoot, e.name, "SKILL.md") : null;
     if (!skillFile || !existsSync(skillFile)) continue;
     try { if (lstatSync(skillFile).isSymbolicLink()) continue; } catch { continue; }
     const rel = normalizeRelPath(path.relative(cwd, skillFile)), data = safeReadUtf8(skillFile);
     if (!data) continue;
+    scanned += 1;
     const fm = parseSkillFrontmatter(data.text);
     if (!fm) push("warn", "skill_missing_frontmatter", rel, `Project skill ${rel} is missing valid YAML frontmatter (name + description).`, "Add concise name and trigger-focused description, or replace with a deterministic script/doc.");
     else parsed.push({ relPath: rel, name: fm.name, tokens: tokenizeSkill(fm.name, fm.description) });
@@ -152,7 +177,7 @@ function auditProjectSkills(cwd: string, maxSkillLines: number, compareSkills: r
       }
     }
   }
-  return parsed.length;
+  return scanned;
 }
 
 function auditProjectAgents(cwd: string, maxAgentDefLines: number, push: PushFindingFn): number {
@@ -162,14 +187,16 @@ function auditProjectAgents(cwd: string, maxAgentDefLines: number, push: PushFin
   let entries: Dirent[] = [];
   try { entries = readdirSync(agentsRoot, { withFileTypes: true }); } catch { entries = []; }
   entries.sort((a, b) => a.name.localeCompare(b.name));
+  let scanned = 0;
   for (const e of entries) {
-    if (parsed.length >= MAX_SKILLS_SCAN) break;
+    if (scanned >= MAX_SKILLS_SCAN) break;
     if (!e.isFile() || !e.name.toLowerCase().endsWith(".md")) continue;
     const agentFile = path.join(agentsRoot, e.name);
     try { if (lstatSync(agentFile).isSymbolicLink()) continue; } catch { continue; }
     const rel = normalizeRelPath(path.relative(cwd, agentFile));
     const data = safeReadUtf8(agentFile);
     if (!data) continue;
+    scanned += 1;
     const fm = parseSkillFrontmatter(data.text);
     if (!fm) {
       push("warn", "agent_missing_frontmatter", rel, `Project agent ${rel} is missing valid YAML frontmatter (name + description).`, "Add concise name and description in frontmatter.");
@@ -191,7 +218,31 @@ function auditProjectAgents(cwd: string, maxAgentDefLines: number, push: PushFin
       }
     }
   }
-  return parsed.length;
+  return scanned;
+}
+
+function auditMarkdownLinks(cwd: string, docFiles: readonly string[], push: PushFindingFn): void {
+  let linkFindingCount = 0;
+  for (const relDoc of docFiles) {
+    const read = safeReadUtf8(path.join(cwd, relDoc));
+    if (!read) continue;
+    const stripped = stripMarkdownCode(read.text);
+    const seenTargets = new Set<string>();
+    const docDir = path.dirname(path.join(cwd, relDoc));
+    for (const m of stripped.matchAll(/(?<!!)\[[^\]]+\]\((<[^>]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+["'][^)]*["'])?\)/g)) {
+      if (linkFindingCount >= MAX_LINK_FINDINGS) break;
+      const raw = m[1]!.replace(/^<|>$/g, "");
+      if (!raw || raw.startsWith("#") || /^(?:https?:|mailto:|data:|file:|tel:|javascript:)/i.test(raw) || /[<>{}]/.test(raw)) continue;
+      const cleanTarget = tryDecodeUriComponent(raw.split("#")[0]!.split("?")[0]!);
+      if (!cleanTarget || seenTargets.has(cleanTarget)) continue;
+      seenTargets.add(cleanTarget);
+      const absTarget = path.resolve(docDir, cleanTarget);
+      if (resolveSafeTargetRealpath(cwd, absTarget).escapesWorkspace || !existsSync(absTarget)) {
+        linkFindingCount += 1;
+        push("error", "broken_doc_link", relDoc, `Broken or out-of-workspace link "${raw}" in ${relDoc}.`, "Update or remove the stale reference so agents do not chase missing paths.");
+      }
+    }
+  }
 }
 
 /** Zero-LLM-cost deterministic knowledge health audit for any project workspace. */
@@ -202,16 +253,17 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   const findings: KnowledgeAuditFinding[] = [];
   const push: PushFindingFn = (severity, code, relPath, message, suggestion) => { findings.push({ severity, code, path: relPath, message, ...(suggestion ? { suggestion } : {}) }); };
 
-  const agentsAbs = path.join(cwd, "AGENTS.md"), claudeAbs = path.join(cwd, "CLAUDE.md");
-  const agentsData = existsSync(agentsAbs) ? safeReadUtf8(agentsAbs, 1024 * 1024) : null;
-  const claudeData = !agentsData && existsSync(claudeAbs) ? safeReadUtf8(claudeAbs, 1024 * 1024) : null;
-  if (!agentsData && !claudeData) {
+  const rootInstructions = (["AGENTS.md", "CLAUDE.md"] as const)
+    .map((label) => ({ label, data: existsSync(path.join(cwd, label)) ? safeReadUtf8(path.join(cwd, label), 1024 * 1024) : null }))
+    .filter((entry): entry is { label: "AGENTS.md" | "CLAUDE.md"; data: { text: string; byteSize: number } } => Boolean(entry.data));
+  if (rootInstructions.length === 0) {
     push("info", "missing_agents_md", "AGENTS.md", "No root AGENTS.md found.", "Align project structure and propose a lean AGENTS.md routing map for user approval.");
   } else {
-    const label = agentsData ? "AGENTS.md" : "CLAUDE.md", data = (agentsData ?? claudeData)!;
-    const lineCount = data.text.split(/\r?\n/).length, charCount = data.text.length;
-    if (lineCount > maxAgentsLines || charCount > maxAgentsChars) {
-      push("warn", "agents_md_bloated", label, `${label} is ${lineCount} lines (${charCount} chars), exceeding lean budget (${maxAgentsLines} lines / ${maxAgentsChars} chars).`, "Trim prose that fails the No-Op Test and move details into single-source docs/ or scripts/.");
+    for (const { label, data } of rootInstructions) {
+      const lineCount = data.text.split(/\r?\n/).length, charCount = data.text.length;
+      if (lineCount > maxAgentsLines || charCount > maxAgentsChars) {
+        push("warn", "agents_md_bloated", label, `${label} is ${lineCount} lines (${charCount} chars), exceeding lean budget (${maxAgentsLines} lines / ${maxAgentsChars} chars).`, "Trim prose that fails the No-Op Test and move details into single-source docs/ or scripts/.");
+      }
     }
   }
 
@@ -224,26 +276,7 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   }
 
   const docFiles = collectMarkdownFiles(cwd);
-  let linkFindingCount = 0;
-  for (const relDoc of docFiles) {
-    const read = safeReadUtf8(path.join(cwd, relDoc));
-    if (!read) continue;
-    const stripped = stripMarkdownCode(read.text), seenTargets = new Set<string>(), docDir = path.dirname(path.join(cwd, relDoc));
-    for (const m of stripped.matchAll(/(?<!!)\[[^\]]+\]\(([^)\s]+)(?:\s+["'][^)]*["'])?\)/g)) {
-      if (linkFindingCount >= MAX_LINK_FINDINGS) break;
-      const raw = m[1]!.replace(/^<|>$/g, "");
-      if (!raw || raw.startsWith("#") || /^(?:https?:|mailto:|data:|file:|tel:|javascript:)/i.test(raw) || /[<>{}]/.test(raw)) continue;
-      const cleanTarget = decodeURIComponent(raw.split("#")[0]!.split("?")[0]!);
-      if (!cleanTarget || seenTargets.has(cleanTarget)) continue;
-      seenTargets.add(cleanTarget);
-      const absTarget = path.resolve(docDir, cleanTarget);
-      if (resolveSafeTargetRealpath(cwd, absTarget).escapesWorkspace || !existsSync(absTarget)) {
-        linkFindingCount += 1;
-        push("error", "broken_doc_link", relDoc, `Broken or out-of-workspace link "${raw}" in ${relDoc}.`, "Update or remove the stale reference so agents do not chase missing paths.");
-      }
-    }
-  }
-
+  auditMarkdownLinks(cwd, docFiles, push);
   const checkedSkills = auditProjectSkills(cwd, maxSkillLines, options.compareSkills, push);
   const checkedAgents = auditProjectAgents(cwd, maxAgentDefLines, push);
   return { cwd: path.resolve(cwd), checkedDocs: docFiles.length, checkedSkills, checkedAgents, findings };

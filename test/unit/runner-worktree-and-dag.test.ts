@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { parseBlindReviewVerdict } from "../../src/runner/blind-review.ts";
-import { DagScheduler, loadActiveRun } from "../../src/runner/dag-scheduler.ts";
+import { DagScheduler, loadActiveRun, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
+import { buildIsolatedChildSettings, classifyTurnOutcome } from "../../src/runner/step-executor.ts";
 
 function initTempGitRepo(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -26,7 +27,7 @@ function initTempGitRepo(prefix: string): string {
 
 describe("runner/dag-scheduler & real git worktrees", () => {
   test("runs parallel DAG write branches in isolated worktrees, merges cleanly, highlights AGENTS.md, and applies", async () => {
-    const repo = initTempGitRepo("enhance-v2-par-");
+    const repo = initTempGitRepo("rails-v2-par-");
     try {
       const scheduler = new DagScheduler();
       scheduler.startRun({
@@ -65,14 +66,14 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(applied.ok).toBe(true);
       expect(readFileSync(path.join(repo, "a.ts"), "utf8")).toContain("a = 1");
       expect(readFileSync(path.join(repo, "b.ts"), "utf8")).toContain("b = 2");
-      expect(existsSync(path.join(repo, ".omp-enhance", "worktrees", run.runId))).toBe(false);
+      expect(existsSync(path.join(repo, ".omp-rails", "worktrees", run.runId))).toBe(false);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
   });
 
   test("detects real git merge conflict between parallel branches instead of silently overwriting", async () => {
-    const repo = initTempGitRepo("enhance-v2-conflict-");
+    const repo = initTempGitRepo("rails-v2-conflict-");
     try {
       const scheduler = new DagScheduler();
       scheduler.startRun({
@@ -102,7 +103,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
   });
 
   test("runs fastVerify repair loop + blind review and supports need_decision -> answer in preserved worktree", async () => {
-    const repo = initTempGitRepo("enhance-v2-repair-");
+    const repo = initTempGitRepo("rails-v2-repair-");
     try {
       const scheduler = new DagScheduler();
       let calls = 0;
@@ -155,7 +156,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(scheduler.getRun()!.status).toBe("waiting_decision");
       expect(scheduler.getRun()!.steps[0]!.decision?.question).toBe("Use JSON or YAML?");
 
-      scheduler.answerDecision("impl", "Use JSON", runtime);
+      await scheduler.answerDecision("impl", "Use JSON", runtime);
       await scheduler.waitForIdle();
       expect(scheduler.getRun()!.status).toBe("ready_to_apply");
       expect(calls).toBe(3); // 1 decision + 1 fail verify + 1 repair pass
@@ -166,7 +167,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
   });
 
   test("supports append-only extend and Swarm join='first_pass' cancelling slower sibling", async () => {
-    const repo = initTempGitRepo("enhance-v2-swarm-");
+    const repo = initTempGitRepo("rails-v2-swarm-");
     try {
       const scheduler = new DagScheduler();
       let slowAborted = false;
@@ -219,7 +220,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
   });
 
   test("supports soft pause -> cold reload resume, and apply -> one-click undo", async () => {
-    const repo = initTempGitRepo("enhance-v2-pause-undo-");
+    const repo = initTempGitRepo("rails-v2-pause-undo-");
     try {
       const s1 = new DagScheduler();
       let step1Started!: () => void;
@@ -259,7 +260,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       // Simulate terminal restart with a brand-new DagScheduler instance hydrating from disk!
       const s2 = new DagScheduler();
       expect(s2.hydrate(repo)?.status).toBe("paused");
-      s2.resumeRun(runtime);
+      await s2.resumeRun(runtime);
       await s2.waitForIdle();
       expect(s2.getRun()!.status).toBe("ready_to_apply");
 
@@ -279,7 +280,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
   });
 
   test("detects changed files, runs fastVerify repair loop & blind review in non-Git folders", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "enhance-v2-nongit-"));
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-nongit-"));
     try {
       writeFileSync(path.join(dir, "notes.md"), "initial\n");
       const scheduler = new DagScheduler();
@@ -315,6 +316,235 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(run.steps[0]!.changedFiles).toEqual(["notes.md"]);
       expect(run.steps[0]!.attempt).toBe(2); // 1 fail fastVerify + 1 repair pass!
       expect(reviewSeenDiff).toContain("M notes.md");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("handles budgetPaused stop/continue, unhandled turn throw, cold orphaned running normalize & conflict-resolve extend", async () => {
+    const repo = initTempGitRepo("rails-v2-edge-dag-");
+    try {
+      // 1. Budget pause -> stop retains passed work without raising budget:
+      const s1 = new DagScheduler();
+      const budgetRuntime = {
+        isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const, maxCostUsd: 0.05 },
+        executeTurn: async ({ step, workDir }: any) => {
+          writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
+          return { outcome: "done" as const, assistantText: step.id, usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.06 } };
+        },
+      };
+      s1.startRun({
+        cwd: repo,
+        goal: "Budget stop test",
+        steps: [
+          { id: "s1", title: "Step 1", goal: "Write s1", mode: "write", review: false },
+          { id: "s2", title: "Step 2", goal: "Write s2", mode: "write", dependsOn: ["s1"], review: false },
+        ],
+        runtime: budgetRuntime,
+      });
+      await s1.waitForIdle();
+      expect(s1.getRun()!.budgetPaused).toBe(true);
+      expect(s1.getRun()!.status).toBe("waiting_decision");
+
+      await s1.answerDecision("", "停止并保留已完成结果", budgetRuntime);
+      expect(s1.getRun()!.budgetPaused).toBe(false);
+      expect(s1.getRun()!.maxCostUsd).toBe(0.05);
+      expect(s1.getRun()!.steps[1]!.status).toBe("skipped");
+      expect(s1.getRun()!.status).toBe("ready_to_apply");
+      await s1.discardRun();
+
+      // 2. Unhandled throw in executeTurn fails step cleanly (never hangs "running"):
+      const s2 = new DagScheduler();
+      s2.startRun({
+        cwd: repo,
+        goal: "Throw safety",
+        steps: [{ id: "boom", title: "Boom", goal: "Fail", mode: "read" }],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async () => { throw new Error("network crash"); },
+        },
+      });
+      await s2.waitForIdle();
+      expect(s2.getRun()!.status).toBe("failed");
+      expect(s2.getRun()!.steps[0]!.error).toContain("network crash");
+      await s2.cancelRun();
+
+      // 3. Cold hydrate normalizes crashed orphaned "running" steps to "paused":
+      const runFile = runStateFilePath(repo);
+      const saved = JSON.parse(readFileSync(runFile, "utf8"));
+      saved.status = "running";
+      saved.steps[0].status = "running";
+      writeFileSync(runFile, JSON.stringify(saved, null, 2));
+      const sHydrate = new DagScheduler();
+      const hydrated = sHydrate.hydrate(repo)!;
+      expect(hydrated.status).toBe("paused");
+      expect(hydrated.steps[0]!.status).toBe("paused");
+      await sHydrate.cancelRun();
+
+      // 4. Conflict -> extendRun conflict-resolution step -> clean apply + Unicode filename undo:
+      const s3 = new DagScheduler();
+      const conflictRuntime = {
+        isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.id === "left" || step.id === "right") {
+            writeFileSync(path.join(workDir, "shared.txt"), `${step.id}-val\n`);
+          } else {
+            expect(step.allowConflictWorktree).toBe(true);
+            writeFileSync(path.join(workDir, "shared.txt"), "resolved-both\n");
+            writeFileSync(path.join(workDir, "中文报告.txt"), "ok\n");
+          }
+          return { outcome: "done" as const, assistantText: step.id, usage: { inputTokens: 5, outputTokens: 5, costUsd: 0.005 } };
+        },
+      };
+      s3.startRun({
+        cwd: repo,
+        goal: "Resolve conflict",
+        steps: [
+          { id: "left", title: "Left", goal: "Edit shared", mode: "write", review: false },
+          { id: "right", title: "Right", goal: "Edit shared", mode: "write", review: false },
+        ],
+        runtime: conflictRuntime,
+      });
+      await s3.waitForIdle();
+      expect(s3.getRun()!.status).toBe("failed");
+
+      s3.extendRun([{ id: "merge-fix", title: "Resolve", goal: "Merge both", mode: "write", dependsOn: ["left", "right"], review: false }], conflictRuntime);
+      await s3.waitForIdle();
+      expect(s3.getRun()!.status).toBe("ready_to_apply");
+      const applied = s3.applyChanges();
+      expect(applied.ok).toBe(true);
+      expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("resolved-both\n");
+      expect(readFileSync(path.join(repo, "中文报告.txt"), "utf8")).toBe("ok\n");
+
+      const undone = s3.undoLastApply(repo);
+      expect(undone.ok).toBe(true);
+      expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("line1\n");
+      expect(existsSync(path.join(repo, "中文报告.txt"))).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("serializes non-Git writes, merges undo across steps, and verifies verdict + child settings isolation", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-nongit-ser-"));
+    try {
+      writeFileSync(path.join(dir, "a.txt"), "orig-a\n");
+      writeFileSync(path.join(dir, "b.txt"), "orig-b\n");
+      let activeWrites = 0;
+      let maxConcurrentWrites = 0;
+      const scheduler = new DagScheduler();
+      scheduler.startRun({
+        cwd: dir,
+        goal: "Non-git parallel writes serialize",
+        steps: [
+          { id: "w1", title: "W1", goal: "Edit a", mode: "write", review: false },
+          { id: "w2", title: "W2", goal: "Edit b", mode: "write", review: false },
+        ],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, workDir }) => {
+            activeWrites += 1;
+            maxConcurrentWrites = Math.max(maxConcurrentWrites, activeWrites);
+            await new Promise((r) => setTimeout(r, 30));
+            writeFileSync(path.join(workDir, step.id === "w1" ? "a.txt" : "b.txt"), `new-${step.id}\n`);
+            activeWrites -= 1;
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 2, outputTokens: 2, costUsd: 0 } };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      expect(maxConcurrentWrites).toBe(1);
+      expect(scheduler.previewApply(true).preview?.changedFiles).toEqual(["a.txt", "b.txt"]);
+      await scheduler.discardRun();
+      expect(readFileSync(path.join(dir, "a.txt"), "utf8")).toBe("orig-a\n");
+      expect(readFileSync(path.join(dir, "b.txt"), "utf8")).toBe("orig-b\n");
+
+      // Blind review verdict hardening:
+      expect(parseBlindReviewVerdict("Pass 1 found a bug in auth.ts").passed).toBe(false);
+      expect(parseBlindReviewVerdict("**VERDICT: PASS**\nClean diff.").passed).toBe(true);
+
+      // Native child settings isolation via createSubagentSettings / overlay:
+      let capturedOverrides: Record<string, unknown> | undefined;
+      const isolated = buildIsolatedChildSettings({
+        pi: {
+          settings: { kind: "base" },
+          createSubagentSettings: (_base: unknown, ov: Record<string, unknown>) => {
+            capturedOverrides = ov;
+            return { kind: "derived", ov };
+          },
+        },
+      });
+      expect(capturedOverrides).toEqual({
+        "memory.backend": "off",
+        "autolearn.enabled": false,
+        "advisor.enabled": false,
+      });
+      expect((isolated as any)?.kind).toBe("derived");
+
+      // Assistant stopReason='error' detected cleanly:
+      const errRes = classifyTurnOutcome(
+        [{ role: "assistant", stopReason: "error", errorMessage: "rate limit" }],
+        { externalAborted: false },
+      );
+      expect(errRes.outcome).toBe("error");
+      expect(errRes.error).toBe("rate limit");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves non-Git partial undo on need_decision/discard & runs explicit step.verify on zero file changes", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-nongit-part-"));
+    try {
+      writeFileSync(path.join(dir, "doc.txt"), "original\n");
+      const s = new DagScheduler();
+      s.startRun({
+        cwd: dir,
+        goal: "Non-git partial rollback + explicit verify",
+        steps: [{ id: "edit", title: "Edit", goal: "Edit doc", mode: "write", review: false }],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "doc.txt"), "half-edited\n");
+            writeFileSync(path.join(workDir, "temp.txt"), "partial\n");
+            return {
+              outcome: "needs_decision",
+              assistantText: "Need input",
+              decision: { question: "Proceed?", askedAt: Date.now() },
+              usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+            };
+          },
+        },
+      });
+      await s.waitForIdle();
+      expect(s.getRun()!.status).toBe("waiting_decision");
+      expect(s.getRun()!.steps[0]!.changedFiles).toEqual(["doc.txt", "temp.txt"]);
+
+      // Discarding while waiting_decision cleanly rolls back ALL partial non-Git edits!
+      await s.discardRun();
+      expect(readFileSync(path.join(dir, "doc.txt"), "utf8")).toBe("original\n");
+      expect(existsSync(path.join(dir, "temp.txt"))).toBe(false);
+
+      // Explicit step.verify MUST run even if write step produced 0 file changes:
+      const s2 = new DagScheduler();
+      s2.startRun({
+        cwd: dir,
+        goal: "Verify on zero diff",
+        steps: [{ id: "noop", title: "Noop", goal: "Must produce out.txt", mode: "write", verify: ["test -f out.txt"], review: false }],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async () => ({ outcome: "done", assistantText: "did nothing", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+        },
+      });
+      await s2.waitForIdle();
+      expect(s2.getRun()!.status).toBe("failed");
+      expect(s2.getRun()!.steps[0]!.verifyRuns.length).toBeGreaterThan(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

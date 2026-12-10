@@ -9,8 +9,9 @@ interface StartAgentCtxLike {
 
 function isAppendableMessage(msg: unknown): boolean {
   if (!msg || typeof msg !== "object") return false;
-  const role = (msg as { role?: unknown }).role;
-  return role === "user" || role === "assistant" || role === "toolResult";
+  const rec = msg as { role?: unknown; content?: unknown };
+  if (rec.role === "assistant") return Array.isArray(rec.content);
+  return rec.role === "user" || rec.role === "toolResult";
 }
 
 /**
@@ -22,11 +23,35 @@ export function createSubagentBridge(hostCtx: any): AgentLaneLauncher {
   return {
     async launch(opts, work) {
       if (typeof hostCtx?.startAgent === "function") {
+        let settled = false;
         let resolveDone!: () => void;
-        const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+        let rejectDone!: (err: unknown) => void;
+        const done = new Promise<void>((resolve, reject) => {
+          resolveDone = resolve;
+          rejectDone = reject;
+        });
+        done.catch(() => undefined); // prevent unhandled rejection if startAgent throws synchronously before caller awaits done
+        const settleOk = () => {
+          if (settled) return;
+          settled = true;
+          resolveDone();
+        };
+        const settleErr = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          rejectDone(err);
+        };
+
+        let startedRunFn = false;
         const handle = await hostCtx.startAgent(
-          { agent: opts.agent, assignment: opts.assignment, label: opts.label },
+          {
+            agent: opts.agent,
+            name: opts.label,
+            description: opts.label,
+            task: opts.assignment,
+          },
           async (agentCtx: StartAgentCtxLike) => {
+            startedRunFn = true;
             const fallbackCtrl = new AbortController();
             const callbacks: AgentLaneCallbacks = {
               agentHubId: agentCtx?.id,
@@ -41,13 +66,23 @@ export function createSubagentBridge(hostCtx: any): AgentLaneLauncher {
             };
             try {
               const report = await work(callbacks);
+              settleOk();
               return typeof report === "string" ? report : String(report ?? "");
-            } finally {
-              resolveDone();
+            } catch (err) {
+              settleErr(err);
+              throw err;
             }
           },
         );
-        return { id: String(handle?.id ?? opts.label), done };
+        const cancel = () => {
+          try {
+            Promise.resolve(handle?.close?.()).catch(() => undefined);
+          } catch (err) {
+            void err;
+          }
+          if (!startedRunFn) settleOk();
+        };
+        return { id: String(handle?.id ?? opts.label), done, cancel };
       }
 
       const ctrl = new AbortController();
@@ -57,7 +92,7 @@ export function createSubagentBridge(hostCtx: any): AgentLaneLauncher {
         appendMessage: () => undefined,
       };
       const done = work(callbacks).then(() => undefined);
-      return { id: opts.label, done };
+      return { id: opts.label, done, cancel: () => ctrl.abort() };
     },
   };
 }

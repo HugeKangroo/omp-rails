@@ -1,6 +1,6 @@
-# omp-enhance
+# omp-rails
 
-`omp-enhance` 是面向 Oh My Pi（`omp >= 19.4.9`）的**极薄代码化 DAG 与验证 Harness 插件**。你在单个 OMP 窗口里用自然语言专注当前项目：平时零阻力沿用原生 OMP，需要多步改动、并行探索或高可靠交付时，前台“总 Agent”说人话帮你拆解协调，后台用确定性代码引擎 + 独立 Git worktree + 机械校验 + 零历史盲审执行，并**直接复用 OMP 原生 Agent Hub (`Alt+A`)** 实时查看与控制。
+`omp-rails` 是面向 Oh My Pi（`omp >= 19.4.9`）的**极薄确定性执行轨道与验证 Harness 插件**。你在单个 OMP 窗口里用自然语言专注当前项目：平时零阻力沿用原生 OMP，需要多步改动、并行探索或高可靠交付时，前台“总 Agent”说人话帮你拆解协调，后台用确定性代码引擎 + 独立 Git worktree + 机械校验 + 零历史盲审执行，并**直接复用 OMP 原生 Agent Hub (`Alt+A`)** 实时查看与控制。
 
 [运行架构](docs/architecture.md) · [知识与执行治理](docs/knowledge-and-execution-governance.md) · [开发规范](AGENTS.md)
 
@@ -9,8 +9,8 @@
 ## 1. 一分钟安装与启用
 
 ```sh
-# 1. 在 omp-enhance 仓库目录挂载为原生 OMP 插件
-cd /path/to/omp-enhance
+# 1. 在 omp-rails 仓库目录挂载为原生 OMP 插件
+cd /path/to/omp-rails
 omp plugin link .
 omp plugin doctor      # 确认 0 errors
 
@@ -22,7 +22,7 @@ omp
 装上默认即处于 **`assist` 模式**：
 - 日常闲聊、查代码、一两行微调：**不介入**，直接走 OMP 原生体验；
 - 复杂修改、重构、并行调研、文档体检：总 Agent 自动调用后台确定性流水线，你**无需记 `/命令` 或任何内部术语**，全程用自然语言沟通即可。
-- 如需完全退回零介入原版 OMP，可在 OMP `/settings → Plugins → omp-enhance` 将 `mode` 设为 `off`；若搭配次级/Flash 模型希望物理防止主会话偷懒绕过隔离流水线，可将 `mode` 设为 `strict_coordinator`（主会话保持只读）。
+- 如需完全退回零介入原版 OMP，可在 OMP `/settings → Plugins → omp-rails` 将 `mode` 设为 `off`；若搭配次级/Flash 模型希望物理防止主会话偷懒绕过隔离流水线，可将 `mode` 设为 `strict_coordinator`（主会话保持只读）。
 
 ---
 
@@ -38,7 +38,7 @@ omp
   子代理遇到必须由人决定的业务分歧时会停下并保留 worktree 现场，由总 Agent 在主对话用人话问你；你答复后在原 worktree 上干净续跑。
 - **项目知识库体检与主动轻维护**：
   > “帮我体检一下这个项目的文档和规范有没有漂移或堆积。”
-  零模型费用扫描 `AGENTS.md` 膨胀、Markdown 死链、根目录野文档、`.omp/skills/` 与 `.omp/agents/` 卫生（发现真实腐烂时总 Agent 也会一次性静默轻提醒，早期未建 `AGENTS.md` 的项目不强催）；任何触及 `AGENTS.md`、`CLAUDE.md`、`.omp/agents/**`、`.omp/skills/**` 的改动在写回预览时都会自动高亮提醒。
+  零模型费用扫描 `AGENTS.md` 膨胀、Markdown 死链、根目录野文档、`.omp/skills/` 与 `.omp/agents/` 卫生（发现真实腐烂时总 Agent 也会一次性静默轻提醒，早期未建 `AGENTS.md` 的项目不强催）；任何触及 `AGENTS.md`、`CLAUDE.md`、`.omp/agents/**`、`.omp/skills/**` 或 `.omp/plugin-overrides.json` 的改动在写回预览时都会自动高亮提醒。
 
 ---
 
@@ -51,7 +51,7 @@ omp
 
 ## 4. 极简设置与可选诊断命令
 
-全局设置统一在 OMP 原生 **`/settings → Plugins → omp-enhance`**（受信任项目可在 `.omp/plugin-overrides.json` 覆盖，并可配置 `fastVerifyCommands` 与 `docSyncRules`）：
+全局设置统一在 OMP 原生 **`/settings → Plugins → omp-rails`**（受信任项目可在 `.omp/plugin-overrides.json` 的 `settings["omp-rails"]` 下覆盖，并可配置 `fastVerifyCommands` 与 `docSyncRules`）：
 
 | 设置项 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -68,7 +68,15 @@ omp
 
 ---
 
-## 5. 开发与验证
+## 5. 安全边界与不可信仓库说明
+
+- **面向受信任项目设计**：`omp-rails` 用独立 Git worktree 防止模型误改主工作区，但它**不是操作系统级安全沙箱**。
+- **宿主信任与非交互执行事实**：实测 `omp/19.4.9` 宿主的 `ctx.isProjectTrusted()` 当前恒返回 `true`（宿主尚未提供项目信任确认弹窗），且后台写步骤在无 UI 模式下以 `autoApprove: true` 运行（交互式 `--approval-mode` 弹窗不会拦停后台子步骤的命令执行）。因此，打开仓库后，仓库内自带的 `.omp/plugin-overrides.json`（含 `fastVerifyCommands` 自动校验命令与设置覆盖）及 `.omp/agents/*.md` 会直接按受信任项目生效。
+- **不可信仓库使用建议**：如果要在**来源不明的陌生仓库**里执行代码修改或自动化验证，请放入 **Docker / 容器 / 虚拟机** 等外部隔离环境，或通过 OMP 的 `tools.approval.*` 显式拒绝规则约束命令权限；若仅在宿主机上临时看陌生代码，建议只做只读问答或先将 `mode` 设为 `off`。
+
+---
+
+## 6. 开发与验证
 
 ```sh
 bun run check          # typecheck + check:loc（3 层单向/零循环）+ check:quality + test/unit

@@ -3,10 +3,10 @@
  * (--mode rpc --no-ui --offline) using a deterministic local loopback OpenAI-compatible SSE server.
  *
  * Scenarios verified against real OMP 19.4.9:
- *   1. mode="off" zero intrusion (no <omp-enhance-playbook> injection, harness tools hidden).
+ *   1. mode="off" zero intrusion (no <omp-rails-playbook> injection, harness tools hidden).
  *   2. Template `implement`: real ctx.startAgent -> isolated git worktree -> real fastVerify ->
  *      zero-history blind-review -> dag_apply(preview highlights AGENTS.md) -> dag_apply(apply).
- *   3. Parallel DAG write branches -> real git merge & clean apply, plus real conflict detection.
+ *   3. Parallel DAG write branches -> real git merge & clean apply.
  *   4. Dynamic Append-Only `dag_control(action="extend")` appending a write step after read step.
  *   5. Child `need_decision` -> preserved worktree -> user reply -> `dag_control(action="answer")` resume.
  *   6. Native persistent `.omp/agents/custom-checker.md` loading + `project_audit` tool.
@@ -166,7 +166,7 @@ async function runOmpScenario(input: {
 
       const realLock = path.join(home, ".omp", "plugins", "omp-plugins.lock.json");
       const lockObj = JSON.parse(readFileSync(realLock, "utf8")) as Record<string, any>;
-      lockObj.settings = { ...(lockObj.settings ?? {}), "omp-enhance": pluginSettings };
+      lockObj.settings = { ...(lockObj.settings ?? {}), "omp-rails": pluginSettings };
       writeFileSync(realLock, JSON.stringify(lockObj, null, 2));
 
       cmd = [
@@ -174,8 +174,8 @@ async function runOmpScenario(input: {
         "--no-session", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title",
       ];
     } else {
-      writeFileSync(lock, JSON.stringify({ settings: { "omp-enhance": pluginSettings } }));
-      env.OMP_ENHANCE_PLUGIN_LOCK_PATH = lock;
+      writeFileSync(lock, JSON.stringify({ settings: { "omp-rails": pluginSettings } }));
+      env.OMP_RAILS_PLUGIN_LOCK_PATH = lock;
       cmd = [
         ompBin, "--mode", "rpc", "--no-ui", "--model", "lab/primary", "--offline",
         "--no-session", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title",
@@ -238,7 +238,7 @@ async function runOmpScenario(input: {
         if (pred()) return;
         await new Promise((r) => setTimeout(r, 80));
       }
-      const runFile = path.join(cwd, ".omp-enhance", "active-run.json");
+      const runFile = path.join(cwd, ".omp-rails", "active-run.json");
       const runSnap = existsSync(runFile) ? readFileSync(runFile, "utf8") : "(no active-run.json)";
       throw new Error(`[${input.name}] Timed out waiting for "${label}".\nactive-run.json: ${runSnap}\nRequests:\n${reqTrace.join("\n")}\nEvents: ${events.map((e) => e.type).join(", ")}\nStderr: ${stderrBuf.slice(-800)}`);
     };
@@ -282,7 +282,7 @@ async function scenario1OffZeroIntrusion(): Promise<void> {
     onRequest(body) {
       const msgs = body.messages ?? [];
       const allText = msgs.map(msgText).join("\n");
-      if (allText.includes("<omp-enhance-playbook>")) sawPlaybook = true;
+      if (allText.includes("<omp-rails-playbook>")) sawPlaybook = true;
       const tools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
       if (tools.includes("dag_run") || allText.includes("- `dag_run`")) sawHarnessTool = true;
       return sseText("Native OK");
@@ -315,11 +315,10 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         return sseText("VERDICT: PASS\nVerified result.txt and AGENTS.md cleanly.");
       }
       if (isChildSession(msgs)) {
-        if (last?.role === "tool") return sseText("Wrote result.txt and AGENTS.md.");
-        if (!msgs.some((m) => m.role === "tool")) {
-          return sseToolCall("c-w1", "write", { path: "result.txt", content: "ok\n" });
-        }
-        return sseToolCall("c-w2", "write", { path: "AGENTS.md", content: "# Project Map\n" });
+        const toolCount = msgs.filter((m) => m.role === "tool").length;
+        if (toolCount === 0) return sseToolCall("c-w1", "write", { path: "result.txt", content: "ok\n" });
+        if (toolCount === 1) return sseToolCall("c-w2", "write", { path: "AGENTS.md", content: "# Project Map\n" });
+        return sseText("Wrote result.txt and AGENTS.md.");
       }
       if (last?.role === "tool") {
         const txt = msgText(last);
@@ -353,7 +352,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
     async drive({ send, waitFor, waitForState, cwd }) {
       await send({ type: "prompt", id: "p-start", message: "帮我生成 result.txt 并补充 AGENTS.md" });
       await waitForState(() => {
-        const p = path.join(cwd, ".omp-enhance", "active-run.json");
+        const p = path.join(cwd, ".omp-rails", "active-run.json");
         if (!existsSync(p)) return false;
         const st = JSON.parse(readFileSync(p, "utf8"));
         return st.status === "ready_to_apply";
@@ -363,20 +362,21 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       await send({ type: "prompt", id: "p-apply", message: "预览并应用改动" });
       await waitForState(() => existsSync(path.join(cwd, "result.txt")), "result.txt applied");
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
-      assert.equal(sawReview, true, "blind review must run on template='implement'");
-      assert.ok(previewText.includes("AGENTS.md"), "preview must highlight AGENTS.md");
+      assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
+      assert.equal(sawReview, true, "blind review must trigger on balanced rigor when AGENTS.md changes");
+      assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes("AGENTS.md"), "preview must emit governance warning for AGENTS.md");
       await waitFor((e) => e.type === "session_settled", "settled");
 
       // Verify one-click undo removes newly applied files cleanly via real OMP RPC:
       await send({ type: "prompt", id: "p-undo", message: "撤回刚才写回的改动" });
-      await waitForState(() => !existsSync(path.join(cwd, "result.txt")), "result.txt undone");
+      await waitForState(() => !existsSync(path.join(cwd, "result.txt")) && !existsSync(path.join(cwd, "AGENTS.md")), "applied files undone");
     },
   });
   console.log("  ✓ Scenario 2: template=implement via ctx.startAgent + worktree + fastVerify + blind review + apply + undo");
 }
 
-// Scenario 3: Parallel DAG merge + conflict detection.
-async function scenario3ParallelMergeAndConflict(): Promise<void> {
+// Scenario 3: Parallel DAG worktree merge & clean apply.
+async function scenario3ParallelMerge(): Promise<void> {
   let phase = 0;
   await runOmpScenario({
     name: "s3-parallel",
@@ -410,7 +410,7 @@ async function scenario3ParallelMergeAndConflict(): Promise<void> {
     async drive({ send, cwd }) {
       await send({ type: "prompt", id: "p-par", message: "并行改两个文件" });
       await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-enhance", "active-run.json");
+        const p = path.join(cwd, ".omp-rails", "active-run.json");
         return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
       }, "parallel ready_to_apply");
       await send({ type: "prompt", id: "p-app", message: "应用改动" });
@@ -453,13 +453,13 @@ async function scenario4DynamicExtend(): Promise<void> {
     async drive({ send, cwd }) {
       await send({ type: "prompt", id: "p1", message: "先调研" });
       await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-enhance", "active-run.json");
-        return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
+        const p = path.join(cwd, ".omp-rails", "active-run.json");
+        return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "completed";
       }, "investigate settled");
 
       await send({ type: "prompt", id: "p2", message: "追加实现步骤" });
       await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-enhance", "active-run.json");
+        const p = path.join(cwd, ".omp-rails", "active-run.json");
         const st = existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null;
         return st && st.steps.length === 2 && st.status === "ready_to_apply";
       }, "extended step settled");
@@ -517,13 +517,13 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
     async drive({ send, cwd }) {
       await send({ type: "prompt", id: "p1", message: "帮我生成配置" });
       await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-enhance", "active-run.json");
+        const p = path.join(cwd, ".omp-rails", "active-run.json");
         return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "waiting_decision";
       }, "waiting_decision");
 
       await send({ type: "prompt", id: "p2", message: "用 JSON 吧" });
       await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-enhance", "active-run.json");
+        const p = path.join(cwd, ".omp-rails", "active-run.json");
         return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
       }, "resumed ready_to_apply");
 
@@ -582,11 +582,10 @@ async function scenario6CustomAgentAndAudit(): Promise<void> {
 
       await send({ type: "prompt", id: "p-ag", message: "用 custom-checker 跑一次检查" });
       await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-enhance", "active-run.json");
-        return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
+        const p = path.join(cwd, ".omp-rails", "active-run.json");
+        return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "completed";
       }, "custom agent settled");
-      // Note: in untrusted RPC mode project agents are gated by trust; verify no crash and clean settle.
-      void sawCustomAgentProfile;
+      assert.equal(sawCustomAgentProfile, true, "custom-checker.md body must be injected into child prompt");
     },
   });
   console.log("  ✓ Scenario 6: project_audit reports .omp/agents hygiene & native agent dispatch settles cleanly");
@@ -606,7 +605,7 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
       const allText = msgs.map(msgText).join("\n");
-      if (allText.includes("<omp-enhance-playbook>")) sawPlaybook = true;
+      if (allText.includes("<omp-rails-playbook>")) sawPlaybook = true;
       const tools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
       if (tools.includes("dag_run") || allText.includes("- `dag_run`")) sawDagRunAdvertised = true;
       if (last?.role === "tool") {
@@ -633,7 +632,7 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
 console.log(`Running v2 real OMP RPC release gate against ${ompBin}...`);
 await scenario1OffZeroIntrusion();
 await scenario2TemplateImplementAndApply();
-await scenario3ParallelMergeAndConflict();
+await scenario3ParallelMerge();
 await scenario4DynamicExtend();
 await scenario5NeedDecisionAndResume();
 await scenario6CustomAgentAndAudit();

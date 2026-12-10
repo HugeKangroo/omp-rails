@@ -163,7 +163,7 @@ export function buildWorkspaceOrientation(
     : `${joined.slice(0, MAX_ORIENTATION_CHARS - 16)}\n... (truncated)`;
 }
 
-const SCAN_SKIP_DIRS = new Set([".git", "node_modules", ".omp-enhance", "dist", "build", ".next", "__pycache__", ".venv"]);
+const SCAN_SKIP_DIRS = new Set([".git", "node_modules", ".omp-rails", "dist", "build", ".next", "__pycache__", ".venv"]);
 
 export function buildProjectOrientation(cwd: string): string {
   const entries = new Map<string, SnapshotEntry>();

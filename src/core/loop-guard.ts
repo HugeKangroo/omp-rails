@@ -1,6 +1,6 @@
 import { cleanToolResultText, isUnexecutedToolResult, type ToolResultObservationInput } from "./tool-observation.ts";
 
-export const LOOP_GUARD_MARKER = "[omp-enhance loop-guard]";
+export const LOOP_GUARD_MARKER = "[omp-rails loop-guard]";
 export type LoopGuardKind = "repeated_edit_failure" | "repeated_error_loop" | "redundant_read_loop";
 export type LoopGuardSeverity = "none" | "nudge" | "escalate" | "stop";
 
@@ -14,15 +14,19 @@ export interface LoopGuardDecision {
 }
 
 const MUTATE_FILE_TOOLS = new Set(["edit", "apply_patch", "multi_edit", "ast_edit", "write"]);
-const STATIC_READ_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir"]);
+const STATIC_READ_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep", "web_search"]);
 const READONLY_BASH_RE = /^(?:git\s+(?:status|diff|log|show|branch|rev-parse)\b|ls\b|pwd\b|cat\b|head\b|tail\b|wc\b|find\b|rg\b|grep\b|sort\b|uniq\b|cut\b|tr\b|stat\b|file\b|which\b|tree\b|true\b|:)/;
+const MUTATING_GIT_BRANCH_RE = /^git\s+branch\b.*\s(?:-[dDmMcC]\b|--(?:delete|move|copy|force|set-upstream|unset-upstream)\b)/;
 
-function isReadOnlyInspectionBash(toolName: string, input: unknown): boolean {
+export function isReadOnlyInspectionBash(toolName: string, input: unknown): boolean {
   if (toolName !== "bash") return false;
   const cmd = String(asRecord(input)?.command ?? "").replace(/(?:^|\s)2>\/dev\/null(?=\s|$)/g, " ").trim();
-  if (!cmd || /[><`;]|\$\(/.test(cmd)) return false;
+  if (!cmd || /[\n\r><`;]|\$\(|(?<!&)&(?!&)/.test(cmd)) return false;
   const segs = cmd.split(/\s*(?:&&|\|\||\|)\s*/).map((s) => s.trim()).filter(Boolean);
-  return segs.length > 0 && segs.every((s) => READONLY_BASH_RE.test(s) && !(s.startsWith("find") && /\s-(?:delete|exec|execdir|ok|okdir)\b/.test(s)));
+  return segs.length > 0 && segs.every((s) =>
+    READONLY_BASH_RE.test(s)
+    && !MUTATING_GIT_BRANCH_RE.test(s)
+    && !(s.startsWith("find") && /\s-(?:delete|exec|execdir|ok|okdir)\b/.test(s)));
 }
 const ERROR_LINE_RE = new RegExp(
   "\\b(error|failed|failure|exception|traceback|syntaxerror|typeerror|referenceerror"
@@ -77,9 +81,9 @@ function buildErrorSignature(toolName: string, details: Record<string, unknown> 
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const tail = lines.slice(-12);
   const informative = [...tail].reverse().find((l) => ERROR_LINE_RE.test(l))
-    ?? tail.at(-1)
-    ?? extractTargetPath(input)
-    ?? String(asRecord(input)?.command ?? "").slice(0, 80);
+    || tail.at(-1)
+    || extractTargetPath(input)
+    || String(asRecord(input)?.command ?? "").slice(0, 80);
   return `${toolName}|${exitVal}|${normalizeErrorLine(informative || "unknown")}`;
 }
 
@@ -93,7 +97,12 @@ function canonicalizeArgs(input: unknown): string {
 }
 
 export function appendLoopGuardNotice(content: unknown, notice: string): unknown[] | undefined {
-  if (!Array.isArray(content) || !notice) return undefined;
+  if (!notice) return undefined;
+  if (typeof content === "string") {
+    if (content.includes(`${LOOP_GUARD_MARKER} `)) return undefined;
+    return [{ type: "text", text: content }, { type: "text", text: notice }];
+  }
+  if (!Array.isArray(content)) return undefined;
   const last = asRecord(content.at(-1))?.text;
   if (typeof last === "string" && last.startsWith(`${LOOP_GUARD_MARKER} `)) return undefined;
   return [...content, { type: "text", text: notice }];
@@ -106,6 +115,7 @@ export function appendLoopGuardNotice(content: unknown, notice: string): unknown
  */
 export class StageLoopGuard {
   private readonly strict: boolean;
+  private readonly repeatThreshold: number;
   private lastEditFail: { target: string; count: number } | null = null;
   private lastErrorConsecutive: { sig: string; count: number } | null = null;
   private lastErrorAcrossEdits: { sig: string; count: number } | null = null;
@@ -115,8 +125,12 @@ export class StageLoopGuard {
   private totalNudges = 0;
   private totalEscalations = 0;
 
-  constructor(options?: { strict?: boolean }) {
+  constructor(options?: { strict?: boolean; repeatThreshold?: number }) {
     this.strict = options?.strict === true;
+    const defaultThresh = this.strict ? 2 : 3;
+    this.repeatThreshold = typeof options?.repeatThreshold === "number" && options.repeatThreshold >= 2
+      ? Math.round(options.repeatThreshold)
+      : defaultThresh;
   }
 
   reset(): void {
@@ -172,8 +186,8 @@ export class StageLoopGuard {
     this.lastErrorConsecutive = { sig, count: consec };
     this.lastErrorAcrossEdits = { sig, count: across };
 
-    const acrossNudgeAt = this.strict ? 2 : 3;
-    const acrossEscalateAt = this.strict ? 3 : 4;
+    const acrossNudgeAt = this.repeatThreshold;
+    const acrossEscalateAt = this.repeatThreshold + 1;
     const effAcross = Math.max(across, seen);
     if (consec >= 3 || effAcross >= acrossEscalateAt) {
       const count = Math.max(consec, effAcross);
@@ -209,8 +223,8 @@ export class StageLoopGuard {
     const alt6 = alt4 && len >= 6
       && this.recentReadKeys[len - 3] === this.recentReadKeys[len - 5]
       && this.recentReadKeys[len - 4] === this.recentReadKeys[len - 6];
-    const readNudgeAt = this.strict ? 2 : 3;
-    const readEscalateAt = this.strict ? 3 : 4;
+    const readNudgeAt = this.repeatThreshold;
+    const readEscalateAt = this.repeatThreshold + 1;
     const count = alt6 ? Math.max(consec, readEscalateAt) : alt4 ? Math.max(consec, readNudgeAt) : consec;
     if (count >= readEscalateAt) {
       return this.escalateOrStop(
@@ -262,10 +276,15 @@ export class StageLoopGuard {
     }
     this.lastEditFail = null;
     this.lastErrorConsecutive = null;
-    this.lastErrorAcrossEdits = null;
-    this.errorHistory.clear();
     this.lastReadCall = null;
     this.recentReadKeys = [];
+    // Clear matching tool error streaks when that tool succeeds, preserving unrelated errorHistory across edits.
+    if (this.lastErrorAcrossEdits?.sig.startsWith(`${toolName}|`)) {
+      this.lastErrorAcrossEdits = null;
+    }
+    for (const key of [...this.errorHistory.keys()]) {
+      if (key.startsWith(`${toolName}|`)) this.errorHistory.delete(key);
+    }
     return { severity: "none", count: 0 };
   }
 }

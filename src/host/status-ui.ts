@@ -1,10 +1,11 @@
-import type { EnhanceMode, RunState } from "../core/types.ts";
+import type { RailsMode, RunState } from "../core/types.ts";
+import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
 
-const STATUS_KEY = "omp-enhance";
+const STATUS_KEY = "omp-rails";
 
-export function formatStatusLine(mode: EnhanceMode, run: RunState | null): string | undefined {
+export function formatStatusLine(mode: RailsMode, run: RunState | null): string | undefined {
   if (mode === "off") return undefined;
-  if (!run || run.status === "applied" || run.status === "cancelled") {
+  if (!run || run.status === "applied" || run.status === "cancelled" || run.status === "completed") {
     return mode === "strict_coordinator" ? "总控模式" : undefined;
   }
   const done = run.steps.filter((s) => s.status === "passed").length;
@@ -25,7 +26,7 @@ export function formatStatusLine(mode: EnhanceMode, run: RunState | null): strin
   return `后台任务 ${done}/${total} 完成 · ${running} 进行中 · Alt+A 看详情`;
 }
 
-export function syncHostStatusUi(hostCtx: any, mode: EnhanceMode, run: RunState | null): void {
+export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null): void {
   const ui = hostCtx?.ui;
   if (!ui) return;
   const line = formatStatusLine(mode, run);
@@ -47,10 +48,14 @@ export function formatReadOnlyDagSummary(run: RunState | null): string {
     const deps = s.dependsOn.length > 0 ? ` ← [${s.dependsOn.join(", ")}]` : "";
     const hub = s.agentHubId ? ` (Agent Hub: ${s.agentHubId})` : "";
     const files = s.changedFiles.length > 0 ? ` · 改动 ${s.changedFiles.length} 文件` : "";
+    const opts = s.decision?.options?.length ? ` (${s.decision.options.join(" / ")})` : "";
     const extra = s.decision
-      ? ` · 待拍板: ${s.decision.question}`
+      ? ` · 待拍板: ${s.decision.question}${opts}`
       : (s.error ? ` · 错误: ${s.error}` : "");
     lines.push(`  • ${s.id}「${s.title}」[${s.mode}/${s.status}]${deps}${hub}${files}${extra}`);
+  }
+  if (run.budgetPaused) {
+    lines.push(`待拍板（预算上限）: ${formatBudgetPauseQuestion(run)}（继续执行 / 停止并保留已完成结果）`);
   }
   if (run.error) lines.push(`提示: ${run.error}`);
   lines.push("查看各子代理实时日志或单独取消请按 Alt+A 打开原生 Agent Hub。");

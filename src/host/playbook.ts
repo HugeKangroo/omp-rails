@@ -1,9 +1,11 @@
-import type { EnhanceMode, RunState } from "../core/types.ts";
+import type { RailsMode, RunState } from "../core/types.ts";
+import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
 
-export const PLAYBOOK_OPEN_TAG = "<omp-enhance-playbook>";
-export const PLAYBOOK_CLOSE_TAG = "</omp-enhance-playbook>";
+export const PLAYBOOK_OPEN_TAG = "<omp-rails-playbook>";
+export const PLAYBOOK_CLOSE_TAG = "</omp-rails-playbook>";
 
 export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "project_audit"] as const;
+export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 export const STRICT_COORDINATOR_ALLOWED_TOOLS = [
   "read", "grep", "find", "glob", "lsp", "ast_grep", "web_search",
   ...HARNESS_TOOL_NAMES,
@@ -16,18 +18,22 @@ const CORE_PLAYBOOK = [
   "3. 按复杂度分流：普通问答、查代码、一两行显而易见的小改直接用原生工具完成；涉及多文件改动、修 bug、重构、并行调研或多方案对比时，调用 `dag_run` 放到后台隔离执行，不阻塞前台对话。",
   "4. 规范与自主结合：常规任务优先选预设模板（implement / investigate / refactor / swarm_explore）防漏步骤；复杂任务可先只读探索，拿到真实结果后再用 `dag_control(action=\"extend\")` 往后追加新步骤；运行中随时支持 `pause`/`resume`/`cancel`；临时视角用内联 instructions，长期专员复用 .omp/agents/*.md（须经用户确认）。",
   "5. 并行不打扰：多路并行任务中若仅部分分支完成、其余仍在后台运行且无阻塞，无需反复催促或打断用户；仅在全部汇合、出错或有步骤需要用户拍板时汇报。",
-  "6. 严守落盘与撤回闸门：后台改完代码不会直接动用户目录。先调 `dag_apply(action=\"preview\")` 向用户展示清晰改动清单、校验与复核结论（触及 AGENTS.md / .omp/agents / .omp/skills 时必须重点提醒），获明确同意后再 `apply`；若写回后用户反悔可用 `dag_apply(action=\"undo\")` 撤回。",
+  "6. 严守落盘与撤回闸门：后台改完代码不会直接动用户目录。先调 `dag_apply(action=\"preview\")` 向用户展示清晰改动清单、校验与复核结论（触及 AGENTS.md / CLAUDE.md / .omp/agents / .omp/skills / .omp/plugin-overrides.json 时必须重点提醒），获明确同意后再 `apply`；若写回后用户反悔可用 `dag_apply(action=\"undo\")` 撤回。",
 ].join("\n");
 
 const STRICT_ADDENDUM =
   "7. 严格总控模式已开启：主会话保持只读，所有代码与文档落盘改动必须通过 `dag_run` 隔离执行并经 `dag_apply` 确认写回。";
 
 export function formatActiveRunAnchor(run: RunState | null): string | null {
-  if (!run || run.status === "applied" || run.status === "cancelled") return null;
+  if (!run || run.status === "applied" || run.status === "cancelled" || run.status === "completed") return null;
   const done = run.steps.filter((s) => s.status === "passed").length;
+  if (run.budgetPaused) {
+    return `当前项目后台任务已因费用上限暂停（已完成 ${done}/${run.steps.length}）：${formatBudgetPauseQuestion(run)}（选项：继续执行 / 停止并保留已完成结果）。收到用户回复后请调用 dag_control(action="answer", answer=...)。`;
+  }
   const waiting = run.steps.find((s) => s.status === "waiting_decision");
   if (waiting?.decision) {
-    return `当前项目后台任务正在等待用户拍板（步骤 ${waiting.id}「${waiting.title}」）：${waiting.decision.question}。收到用户回复后请调用 dag_control(action="answer", stepId="${waiting.id}", answer=...) 继续。`;
+    const opts = waiting.decision.options?.length ? `（选项：${waiting.decision.options.join(" / ")}）` : "";
+    return `当前项目后台任务正在等待用户拍板（步骤 ${waiting.id}「${waiting.title}」）：${waiting.decision.question}${opts}。收到用户回复后请调用 dag_control(action="answer", stepId="${waiting.id}", answer=...) 继续。`;
   }
   if (run.status === "paused") {
     return `当前项目后台任务已暂停（已完成 ${done}/${run.steps.length}，保留了全部现场）。用户说继续时调用 dag_control(action="resume")，说取消时调用 cancel。`;
@@ -41,7 +47,7 @@ export function formatActiveRunAnchor(run: RunState | null): string | null {
   return `当前项目有后台任务正在执行（${done}/${run.steps.length}），用户可随时补充信息、暂停或询问进展（按需查 dag_control(action="status")）。`;
 }
 
-export function buildPlaybookBlock(mode: EnhanceMode, run: RunState | null, maintenanceHint?: string | null): string | null {
+export function buildPlaybookBlock(mode: RailsMode, run: RunState | null, maintenanceHint?: string | null): string | null {
   if (mode === "off") return null;
   const lines = [PLAYBOOK_OPEN_TAG, CORE_PLAYBOOK];
   if (mode === "strict_coordinator") lines.push(STRICT_ADDENDUM);
@@ -50,17 +56,31 @@ export function buildPlaybookBlock(mode: EnhanceMode, run: RunState | null, main
   if (maintenanceHint) {
     lines.push(
       "",
-      `项目知识库轻提醒（一次性）：检测到 ${maintenanceHint}；仅在自然合适的时机（绝不打断当前主诉求），顺口用一句话问用户是否需要整理（优先脚本与单一真源文档，触及 AGENTS.md/.omp 须先预览确认）。`,
+      `项目知识库轻提醒（一次性）：检测到 ${maintenanceHint}；仅在自然合适的时机（绝不打断当前主诉求），顺口用一句话问用户是否需要整理（优先脚本与单一真源文档，触及 AGENTS.md/CLAUDE.md/.omp 须先预览确认）。`,
     );
   }
   lines.push(PLAYBOOK_CLOSE_TAG);
   return lines.join("\n");
 }
 
-const PLAYBOOK_BLOCK_RE = /<omp-enhance-playbook>[\s\S]*?<\/omp-enhance-playbook>\s*/g;
+const PLAYBOOK_BLOCK_RE = /<omp-rails-playbook>[\s\S]*?<\/omp-rails-playbook>\s*/g;
 
 export function injectPlaybookOnce(existingSystemPrompt: unknown, block: string | null): unknown {
   if (Array.isArray(existingSystemPrompt)) {
+    const playbookIndices: number[] = [];
+    for (let i = 0; i < existingSystemPrompt.length; i++) {
+      const item = existingSystemPrompt[i];
+      if (typeof item === "string" && item.includes(PLAYBOOK_OPEN_TAG)) playbookIndices.push(i);
+    }
+    if (!block && playbookIndices.length === 0) return existingSystemPrompt;
+    if (
+      block
+      && playbookIndices.length === 1
+      && playbookIndices[0] === existingSystemPrompt.length - 1
+      && existingSystemPrompt[playbookIndices[0]] === block
+    ) {
+      return existingSystemPrompt;
+    }
     const cleaned: unknown[] = [];
     for (const item of existingSystemPrompt) {
       if (typeof item !== "string") {
@@ -72,8 +92,12 @@ export function injectPlaybookOnce(existingSystemPrompt: unknown, block: string 
     }
     return block ? [...cleaned, block] : cleaned;
   }
-  if (!block) return existingSystemPrompt;
   const base = typeof existingSystemPrompt === "string" ? existingSystemPrompt : "";
+  if (!block) {
+    if (!base.includes(PLAYBOOK_OPEN_TAG)) return existingSystemPrompt;
+    return base.replace(PLAYBOOK_BLOCK_RE, "").trimEnd();
+  }
   const stripped = base.replace(PLAYBOOK_BLOCK_RE, "").trimEnd();
-  return stripped ? `${stripped}\n\n${block}` : block;
+  const next = stripped ? `${stripped}\n\n${block}` : block;
+  return next === existingSystemPrompt ? existingSystemPrompt : next;
 }

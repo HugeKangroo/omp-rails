@@ -1,14 +1,15 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
+import { resolveSafeTargetRealpath } from "./paths.ts";
 import {
-  ENHANCE_MODES, RIGOR_MODES,
-  type EnhanceMode, type EnhanceSettings, type RigorMode, type RigorPolicy, type UsageSummary,
+  RAILS_MODES, RIGOR_MODES,
+  type RailsMode, type RailsSettings, type RigorMode, type RigorPolicy, type UsageSummary,
 } from "./types.ts";
 
-export const PLUGIN_NAME = "omp-enhance";
+export const PLUGIN_NAME = "omp-rails";
 
-export const DEFAULT_SETTINGS: EnhanceSettings = {
+export const DEFAULT_SETTINGS: RailsSettings = {
   mode: "assist",
   rigor: "balanced",
   brainModel: "",
@@ -39,7 +40,7 @@ export const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
 
 export const getRigorPolicy = (rigor: RigorMode): RigorPolicy => RIGOR_POLICIES[rigor];
 
-const MODE_SET = new Set<string>(ENHANCE_MODES);
+const MODE_SET = new Set<string>(RAILS_MODES);
 const RIGOR_SET = new Set<string>(RIGOR_MODES);
 const MODEL_ROLE_SET = new Set([
   "default", "smol", "slow", "vision", "plan", "commit", "tiny",
@@ -53,8 +54,8 @@ export function resolveActiveOmpProfile(explicitProfile?: string): string | unde
 }
 
 export function resolveDefaultPluginLockPath(explicitProfile?: string): string {
-  if (process.env.OMP_ENHANCE_PLUGIN_LOCK_PATH?.trim()) {
-    return process.env.OMP_ENHANCE_PLUGIN_LOCK_PATH.trim();
+  if (process.env.OMP_RAILS_PLUGIN_LOCK_PATH?.trim()) {
+    return process.env.OMP_RAILS_PLUGIN_LOCK_PATH.trim();
   }
   const profile = resolveActiveOmpProfile(explicitProfile);
   if (profile) {
@@ -64,6 +65,11 @@ export function resolveDefaultPluginLockPath(explicitProfile?: string): string {
   if (agentDir?.trim()) {
     const candidate = path.join(path.resolve(agentDir.trim(), ".."), "plugins", "omp-plugins.lock.json");
     if (existsSync(candidate)) return candidate;
+  }
+  const xdgData = process.env.XDG_DATA_HOME?.trim();
+  if (xdgData) {
+    const xdgCandidate = path.join(xdgData, "omp", "plugins", "omp-plugins.lock.json");
+    if (existsSync(xdgCandidate)) return xdgCandidate;
   }
   return path.join(homedir(), ".omp", "plugins", "omp-plugins.lock.json");
 }
@@ -95,12 +101,12 @@ export function collectProjectOverrideFiles(cwd: string): string[] {
   return dirs.map((dir) => path.join(dir, ".omp", "plugin-overrides.json"));
 }
 
-function parseModeValue(raw: unknown): EnhanceMode | undefined {
+function parseModeValue(raw: unknown): RailsMode | undefined {
   if (raw === false || raw === null) return "off";
   if (raw === true) return "assist";
   if (typeof raw !== "string") return undefined;
   const low = raw.trim().toLowerCase();
-  if (MODE_SET.has(low)) return low as EnhanceMode;
+  if (MODE_SET.has(low)) return low as RailsMode;
   if (low === "coordinator" || low === "strict") return "strict_coordinator";
   if (low === "on" || low === "true" || low === "enabled") return "assist";
   if (low === "false" || low === "none" || low === "disabled") return "off";
@@ -115,7 +121,7 @@ function parseNonNegNumber(raw: unknown, max: number): number | undefined {
   return Math.min(max, num);
 }
 
-function applyRawSettings(target: EnhanceSettings, raw: unknown): void {
+function applyRawSettings(target: RailsSettings, raw: unknown): void {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
   const rec = raw as Record<string, unknown>;
   const modeVal = parseModeValue(rec.mode !== undefined ? rec.mode : rec.defaultRole);
@@ -139,14 +145,16 @@ export interface LoadSettingsOptions {
   onWarning?: (msg: string) => void;
 }
 
-export function loadEnhanceSettings(options: LoadSettingsOptions): EnhanceSettings {
-  const effective: EnhanceSettings = { ...DEFAULT_SETTINGS };
+export function loadRailsSettings(options: LoadSettingsOptions): RailsSettings {
+  const effective: RailsSettings = { ...DEFAULT_SETTINGS };
   const lockPath = options.pluginLockPath ?? resolveDefaultPluginLockPath(options.profile);
   const lock = readJsonRecord(lockPath, options.onWarning);
   applyRawSettings(effective, (lock?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME]);
 
-  if (options.isProjectTrusted === false) return effective;
+  if (options.isProjectTrusted !== true) return effective;
   for (const overrideFile of collectProjectOverrideFiles(options.cwd)) {
+    const root = path.dirname(path.dirname(overrideFile));
+    if (resolveSafeTargetRealpath(root, overrideFile).escapesWorkspace) continue;
     const proj = readJsonRecord(overrideFile, options.onWarning);
     applyRawSettings(effective, (proj?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME]);
   }
