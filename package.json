@@ -33,14 +33,34 @@
         "description": "Verification rigor: fast (1 auto-repair), balanced (default: 2 repairs, risk-gated blind review), or strict (3 repairs, always zero-history blind review, tighter loop-guard)"
       },
       "brainModel": {
-        "type": "string",
-        "default": "",
-        "description": "Optional model override for planning, read-only exploration, blind review, and escalated repairs (e.g. '@slow'); leave empty to inherit your OMP session model"
+        "type": "enum",
+        "values": [
+          "inherit",
+          "@default",
+          "@slow",
+          "@plan",
+          "@advisor",
+          "@task",
+          "@smol",
+          "@tiny"
+        ],
+        "default": "inherit",
+        "description": "OMP model role for planning, read-only exploration, blind review, and escalated repairs (inherit = current session model; map roles via /model; custom @role or provider/model also supported in .omp/plugin-overrides.json)"
       },
       "workerModel": {
-        "type": "string",
-        "default": "",
-        "description": "Optional model override for isolated write steps (e.g. '@smol'); leave empty to inherit your OMP session model"
+        "type": "enum",
+        "values": [
+          "inherit",
+          "@default",
+          "@task",
+          "@smol",
+          "@tiny",
+          "@slow",
+          "@plan",
+          "@advisor"
+        ],
+        "default": "inherit",
+        "description": "OMP model role for isolated write steps (inherit = current session model; map roles via /model; custom @role or provider/model also supported in .omp/plugin-overrides.json)"
       },
       "maxCostUsd": {
         "type": "number",

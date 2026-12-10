@@ -10,9 +10,12 @@ export function formatStatusLine(mode: RailsMode, run: RunState | null): string 
   }
   const done = run.steps.filter((s) => s.status === "passed").length;
   const running = run.steps.filter((s) => s.status === "running").length;
+  const waiting = run.steps.filter((s) => s.status === "waiting_decision").length;
   const total = run.steps.length;
-  if (run.status === "waiting_decision") {
-    return `后台任务待拍板 (${done}/${total}) · 请在对话中回复`;
+  if (run.status === "waiting_decision" || waiting > 0) {
+    return running > 0
+      ? `后台任务 ${running} 进行中 · ${waiting} 待拍板 · 请在对话中回复`
+      : `后台任务待拍板 (${done}/${total}) · 请在对话中回复`;
   }
   if (run.status === "paused") {
     return `后台任务已暂停 (${done}/${total}) · 可随时继续`;

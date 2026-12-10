@@ -29,6 +29,22 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
+
+    // Multi-branch simultaneous waiting_decision anchor lists ALL pending decisions + status line reflects both:
+    const multiWaitRun: any = {
+      runId: "r1", cwd: "/tmp", goal: "g", isGitRepo: true, status: "running",
+      steps: [
+        { id: "a", title: "Step A", goal: "A", mode: "write", dependsOn: [], join: "all", status: "waiting_decision", decision: { question: "Q1?", options: ["X", "Y"], askedAt: 1 }, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        { id: "b", title: "Step B", goal: "B", mode: "write", dependsOn: [], join: "all", status: "waiting_decision", decision: { question: "Q2?", askedAt: 2 }, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        { id: "c", title: "Step C", goal: "C", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+      ],
+      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+    };
+    const multiBlock = buildPlaybookBlock("assist", multiWaitRun)!;
+    expect(multiBlock).toContain("2 个后台步骤正在等待用户拍板");
+    expect(multiBlock).toContain("Q1?");
+    expect(multiBlock).toContain("Q2?");
+    expect(formatStatusLine("assist", multiWaitRun)).toContain("1 进行中 · 2 待拍板");
   });
 
   test("bridges ctx.startAgent cleanly, forwards only valid messages, and formats status lines", async () => {

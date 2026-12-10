@@ -41,6 +41,19 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       });
       expect((resolved.model as { id: string }).id).toBe("gpt-5");
       expect(resolved.thinking).toBe("high");
+
+      // "inherit" normalizes to empty string and @role inherits configured thinking suffix from OMP settings:
+      writeFileSync(lockFile, JSON.stringify({ settings: { "omp-rails": { brainModel: "inherit", workerModel: "@task" } } }));
+      const withInherit = loadRailsSettings({ cwd: dir, pluginLockPath: lockFile, isProjectTrusted: false });
+      expect(withInherit.brainModel).toBe("");
+      expect(withInherit.workerModel).toBe("@task");
+      const roleResolved = resolveModelSpec(
+        "@slow",
+        { model: { id: "fallback" }, models: { resolve: (s: string) => (s === "@slow" ? { provider: "openai", id: "astra" } : null) } },
+        { getModelRole: (r: string) => (r === "slow" ? "openai/astra:max" : undefined) },
+      );
+      expect((roleResolved.model as { id: string }).id).toBe("astra");
+      expect(roleResolved.thinking).toBe("max");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

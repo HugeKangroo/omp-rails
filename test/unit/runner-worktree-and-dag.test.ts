@@ -549,4 +549,69 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("answers a waiting parallel branch immediately without blocking on an unrelated running sibling", async () => {
+    const repo = initTempGitRepo("rails-v2-par-dec-");
+    try {
+      let aPaused!: () => void;
+      const aPausedP = new Promise<void>((r) => { aPaused = r; });
+      let aResumed!: () => void;
+      const aResumedP = new Promise<void>((r) => { aResumed = r; });
+      let releaseB!: () => void;
+      const releaseBP = new Promise<void>((r) => { releaseB = r; });
+      let aCalls = 0;
+
+      const runtime = {
+        isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.id === "branch-a") {
+            aCalls += 1;
+            if (aCalls === 1) {
+              setTimeout(aPaused, 10);
+              return {
+                outcome: "needs_decision" as const,
+                assistantText: "Pick format",
+                decision: { question: "JSON or TOML?", options: ["JSON", "TOML"], askedAt: Date.now() },
+                usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+              };
+            }
+            writeFileSync(path.join(workDir, "a.txt"), `${step.answer}\n`);
+            aResumed();
+            return { outcome: "done" as const, assistantText: "A done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          await releaseBP;
+          writeFileSync(path.join(workDir, "b.txt"), "B done\n");
+          return { outcome: "done" as const, assistantText: "B done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+
+      const scheduler = new DagScheduler();
+      scheduler.startRun({
+        cwd: repo,
+        goal: "Parallel decision non-blocking",
+        steps: [
+          { id: "branch-a", title: "Branch A", goal: "Ask then write a.txt", mode: "write", review: false },
+          { id: "branch-b", title: "Branch B", goal: "Slow sibling writing b.txt", mode: "write", review: false },
+        ],
+        runtime,
+      });
+
+      await aPausedP;
+      expect(scheduler.getRun()!.steps[0]!.status).toBe("waiting_decision");
+      expect(scheduler.getRun()!.steps[1]!.status).toBe("running");
+
+      // Answer A while B is STILL blocked on releaseBP — A must resume and finish BEFORE B is released!
+      await scheduler.answerDecision("branch-a", "JSON", runtime);
+      await aResumedP;
+      expect(scheduler.getRun()!.steps[1]!.status).toBe("running");
+
+      releaseB();
+      await scheduler.waitForIdle();
+      expect(scheduler.getRun()!.status).toBe("ready_to_apply");
+      expect(scheduler.previewApply(true).preview?.changedFiles).toEqual(["a.txt", "b.txt"]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

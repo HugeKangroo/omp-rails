@@ -57,8 +57,8 @@ omp
 | --- | --- | --- |
 | `mode` | `"assist"` | `"assist"`（默认原生伴随）、`"off"`（零介入原生 OMP）、`"strict_coordinator"`（严格总控：主会话只读） |
 | `rigor` | `"balanced"` | `"fast"`（最多 1 轮自动修复）、`"balanced"`（2 轮 + 按风险盲审）、`"strict"`（3 轮 + 强制零历史盲审 + 更严防空转） |
-| `brainModel` | `""` | 可选规划/只读/盲审/升档修复模型（如 `@slow`）；留空继承当前 OMP 会话模型 |
-| `workerModel` | `""` | 可选隔离写步骤模型（如 `@smol`）；留空继承当前 OMP 会话模型 |
+| `brainModel` | `"inherit"` | 可选规划/只读/盲审/升档修复角色（在 `/settings` 下拉选 `inherit` / `@default` / `@slow` / `@plan` / `@advisor` / `@task` / `@smol` / `@tiny`，通过 `/model` 映射到具体模型；项目覆盖文件亦支持自定义 `@role` 或 `provider/model`） |
+| `workerModel` | `"inherit"` | 可选隔离写步骤角色（同上，下拉选择或项目覆盖；默认 `"inherit"` 继承当前 OMP 会话模型） |
 | `maxCostUsd` | `0` | 单次计划可选费用上限（USD，`0` 表示不限制；超限时暂停询问） |
 
 可选诊断命令（日常无需记忆）：

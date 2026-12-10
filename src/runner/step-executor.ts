@@ -190,9 +190,11 @@ function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Discovere
   const blocks = [
     `You are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.`,
     input.step.mode === "read"
-      ? "Stay strictly read-only. Ground every claim in files or commands you actually observed. Finish with a concise factual report."
-      : "You are working inside an isolated workspace. Make clean, minimal changes directly on disk and verify your work. Only call `need_decision` if you hit a genuine ambiguity that requires the human user's decision.",
-    "Never invent file paths, test results, or external facts. Do not attempt to write global skills or memory.",
+      ? "Stay strictly read-only. Separate verified facts (citing observed files/lines) from inferences; "
+        + "explicitly flag unverified APIs, gaps, or uncovered scope instead of guessing to pad your answer. Finish with a concise factual report."
+      : "You are working inside an isolated workspace. Make clean, minimal changes directly on disk and verify your work. "
+        + "Only call `need_decision` if you hit a genuine ambiguity that requires the human user's decision.",
+    "Never invent file paths, APIs, test results, or external facts. Do not attempt to write global skills or memory.",
     `<project-orientation>\n${orient}\n</project-orientation>`,
   ];
   if (customBody) blocks.push(`<agent-profile name="${agentSpec!.name}">\n${customBody}\n</agent-profile>`);
@@ -316,7 +318,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
   }
   const allowedTools = resolveStepTools(input.step.mode, agentSpec);
-  const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx);
+  const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx, input.pi?.pi?.settings);
   const thinkingLevel = thinking ?? (agentSpec?.source !== "bundled" ? agentSpec?.thinkingLevel : undefined);
 
   let decision: StepDecisionRequest | undefined;

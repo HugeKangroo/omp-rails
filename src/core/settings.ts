@@ -121,6 +121,13 @@ function parseNonNegNumber(raw: unknown, max: number): number | undefined {
   return Math.min(max, num);
 }
 
+function parseModelSetting(raw: unknown): string | undefined {
+  if (raw === null) return "";
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.toLowerCase() === "inherit" ? "" : trimmed;
+}
+
 function applyRawSettings(target: RailsSettings, raw: unknown): void {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
   const rec = raw as Record<string, unknown>;
@@ -129,10 +136,10 @@ function applyRawSettings(target: RailsSettings, raw: unknown): void {
   if (typeof rec.rigor === "string" && RIGOR_SET.has(rec.rigor.trim().toLowerCase())) {
     target.rigor = rec.rigor.trim().toLowerCase() as RigorMode;
   }
-  if (typeof rec.brainModel === "string") target.brainModel = rec.brainModel.trim();
-  else if (rec.brainModel === null) target.brainModel = "";
-  if (typeof rec.workerModel === "string") target.workerModel = rec.workerModel.trim();
-  else if (rec.workerModel === null) target.workerModel = "";
+  const brainVal = parseModelSetting(rec.brainModel);
+  if (brainVal !== undefined) target.brainModel = brainVal;
+  const workerVal = parseModelSetting(rec.workerModel);
+  if (workerVal !== undefined) target.workerModel = workerVal;
   const costVal = parseNonNegNumber(rec.maxCostUsd !== undefined ? rec.maxCostUsd : rec.flowMaxCostUsd, 1_000);
   if (costVal !== undefined) target.maxCostUsd = costVal;
 }
@@ -207,10 +214,21 @@ export function listHostModels(hostCtx: any): any[] {
   return out;
 }
 
-export function resolveModelSpec(spec: string | undefined, hostCtx: any): { model: unknown; thinking?: string } {
+export function resolveModelSpec(
+  spec: string | undefined,
+  hostCtx: any,
+  ompSettings?: { getModelRole?: (role: string) => string | undefined },
+): { model: unknown; thinking?: string } {
   const normalized = normalizeModelSpec(spec);
   if (!normalized) return { model: hostCtx?.model };
-  const { base, thinking } = splitModelThinkingSuffix(normalized);
+  const { base, thinking: explicitThinking } = splitModelThinkingSuffix(normalized);
+  let thinking = explicitThinking;
+  if (!thinking && base.startsWith("@") && typeof ompSettings?.getModelRole === "function") {
+    const roleVal = ompSettings.getModelRole(base.slice(1));
+    if (typeof roleVal === "string" && roleVal.trim()) {
+      thinking = splitModelThinkingSuffix(roleVal).thinking;
+    }
+  }
   const models = listHostModels(hostCtx);
   const direct = hostCtx?.models?.resolve?.(normalized) ?? hostCtx?.models?.resolve?.(base);
   if (direct !== undefined && direct !== null) return { model: direct, ...(thinking ? { thinking } : {}) };

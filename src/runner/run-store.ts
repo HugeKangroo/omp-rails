@@ -112,10 +112,14 @@ export function createInitialRunState(params: {
   };
 }
 
-export function reactivateStepsForResume(run: RunState, retryFailed: boolean): number {
+export function reactivateStepsForResume(
+  run: RunState,
+  retryFailed: boolean,
+  liveStepIds?: ReadonlySet<string>,
+): number {
   let reactivated = 0;
   for (const step of run.steps) {
-    if (step.supersededByFirstPass) continue;
+    if (step.supersededByFirstPass || liveStepIds?.has(step.id)) continue;
     if (step.status === "paused" || step.status === "running") {
       step.status = "pending";
       step.error = undefined;

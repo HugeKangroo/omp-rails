@@ -30,10 +30,18 @@ export function formatActiveRunAnchor(run: RunState | null): string | null {
   if (run.budgetPaused) {
     return `当前项目后台任务已因费用上限暂停（已完成 ${done}/${run.steps.length}）：${formatBudgetPauseQuestion(run)}（选项：继续执行 / 停止并保留已完成结果）。收到用户回复后请调用 dag_control(action="answer", answer=...)。`;
   }
-  const waiting = run.steps.find((s) => s.status === "waiting_decision");
-  if (waiting?.decision) {
-    const opts = waiting.decision.options?.length ? `（选项：${waiting.decision.options.join(" / ")}）` : "";
-    return `当前项目后台任务正在等待用户拍板（步骤 ${waiting.id}「${waiting.title}」）：${waiting.decision.question}${opts}。收到用户回复后请调用 dag_control(action="answer", stepId="${waiting.id}", answer=...) 继续。`;
+  const waitingSteps = run.steps.filter((s) => s.status === "waiting_decision" && s.decision);
+  if (waitingSteps.length === 1) {
+    const w = waitingSteps[0]!;
+    const opts = w.decision!.options?.length ? `（选项：${w.decision!.options.join(" / ")}）` : "";
+    return `当前项目后台任务正在等待用户拍板（步骤 ${w.id}「${w.title}」）：${w.decision!.question}${opts}。收到用户回复后请调用 dag_control(action="answer", stepId="${w.id}", answer=...) 继续。`;
+  }
+  if (waitingSteps.length > 1) {
+    const items = waitingSteps.map((w) => {
+      const opts = w.decision!.options?.length ? `（选项：${w.decision!.options.join(" / ")}）` : "";
+      return `步骤 ${w.id}「${w.title}」：${w.decision!.question}${opts}`;
+    }).join("；");
+    return `当前项目有 ${waitingSteps.length} 个后台步骤正在等待用户拍板：${items}。收到用户回复后请按对应 stepId 分别调用 dag_control(action="answer", stepId=..., answer=...) 继续。`;
   }
   if (run.status === "paused") {
     return `当前项目后台任务已暂停（已完成 ${done}/${run.steps.length}，保留了全部现场）。用户说继续时调用 dag_control(action="resume")，说取消时调用 cancel。`;

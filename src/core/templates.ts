@@ -20,7 +20,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
         {
           id: "investigate",
           title: "只读调研分析",
-          goal: `围绕目标做只读调研，定位关键文件、根因与可行方案，给出清晰结论与建议下一步。\n\n目标：${fullGoal}`,
+          goal: `围绕目标做只读调研，定位关键文件、根因与可行方案；区分已核查事实与推论，证据不足时如实说明缺口与未覆盖范围（不凑数猜测），给出清晰结论与建议下一步。\n\n目标：${fullGoal}`,
           mode: "read",
           agent: "scout",
         },
@@ -81,7 +81,8 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
       steps.push({
         id: "synthesize",
         title: "多路汇合裁决",
-        goal: `综合所有并行探索分支的事实与依据，对比利弊并给出唯一推荐方案与清晰落地步骤。\n\n目标：${fullGoal}`,
+        goal: "综合所有并行探索分支的事实与依据：按核心根因与机制去重，标出未覆盖盲区与关键取舍（可靠性/成本/复杂度），"
+          + `给出唯一推荐方案、落地步骤及放弃或转向的判定条件。\n\n目标：${fullGoal}`,
         mode: "read",
         dependsOn: branchIds,
         join: "all",
