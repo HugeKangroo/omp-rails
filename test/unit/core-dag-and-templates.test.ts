@@ -1,0 +1,108 @@
+import { describe, expect, test } from "bun:test";
+import {
+  buildDagSteps,
+  collectTerminalWriteSteps,
+  collectUpstreamWriteSteps,
+  extendDagSteps,
+  findReadySteps,
+  findSupersededSiblings,
+  isLinearPlan,
+  projectRunStatus,
+} from "../../src/core/dag-graph.ts";
+import { expandTemplateSteps } from "../../src/core/templates.ts";
+
+describe("core/templates & dag-graph", () => {
+  test("expands all 4 built-in templates into valid acyclic DAGs", () => {
+    for (const template of ["investigate", "implement", "refactor", "swarm_explore"] as const) {
+      const inputs = expandTemplateSteps({ template, goal: "Fix reconnect timeout", rigor: "balanced" });
+      const steps = buildDagSteps(inputs);
+      expect(steps.length).toBeGreaterThanOrEqual(1);
+    }
+    const swarm = buildDagSteps(expandTemplateSteps({
+      template: "swarm_explore",
+      goal: "Compare caching designs",
+      rigor: "strict",
+      branches: ["In-memory LRU", "SQLite WAL", "Disk JSON"],
+    }));
+    expect(swarm.map((s) => s.id)).toEqual(["explore-1", "explore-2", "explore-3", "synthesize"]);
+    expect(isLinearPlan(swarm)).toBe(false);
+    expect(findReadySteps(swarm).map((s) => s.id)).toEqual(["explore-1", "explore-2", "explore-3"]);
+  });
+
+  test("rejects cycles, duplicate IDs, unknown dependencies, and oversized fanout", () => {
+    expect(() => buildDagSteps([
+      { id: "a", title: "A", goal: "A", mode: "read", dependsOn: ["b"] },
+      { id: "b", title: "B", goal: "B", mode: "read", dependsOn: ["a"] },
+    ])).toThrow(/cycle/i);
+
+    expect(() => buildDagSteps([
+      { id: "a", title: "A", goal: "A", mode: "read" },
+      { id: "a", title: "Dup", goal: "Dup", mode: "read" },
+    ])).toThrow(/Duplicate/i);
+
+    expect(() => buildDagSteps([
+      { id: "a", title: "A", goal: "A", mode: "read", dependsOn: ["missing"] },
+    ])).toThrow(/unknown/i);
+
+    expect(() => buildDagSteps([
+      { id: "s1", title: "1", goal: "1", mode: "read" },
+      { id: "s2", title: "2", goal: "2", mode: "read" },
+      { id: "s3", title: "3", goal: "3", mode: "read" },
+      { id: "s4", title: "4", goal: "4", mode: "read" },
+      { id: "s5", title: "5", goal: "5", mode: "read" },
+    ])).toThrow(/limit 4/i);
+  });
+
+  test("enforces append-only extend without overwriting existing steps", () => {
+    const initial = buildDagSteps([{ id: "scout", title: "Scout", goal: "Find root cause", mode: "read" }]);
+    initial[0]!.status = "passed";
+
+    expect(() => extendDagSteps(initial, [{ id: "scout", title: "Overwrite", goal: "Nope", mode: "write" }]))
+      .toThrow(/append-only/i);
+
+    const extended = extendDagSteps(initial, [
+      { id: "fix-a", title: "Fix A", goal: "Fix module A", mode: "write", dependsOn: ["scout"] },
+      { id: "fix-b", title: "Fix B", goal: "Fix module B", mode: "write", dependsOn: ["scout"] },
+      { id: "join", title: "Verify", goal: "Integrate", mode: "read", dependsOn: ["fix-a", "fix-b"] },
+    ]);
+    expect(extended.length).toBe(4);
+    expect(findReadySteps(extended).map((s) => s.id)).toEqual(["fix-a", "fix-b"]);
+  });
+
+  test("supports join='first_pass' winner detection and superseded sibling lookup", () => {
+    const steps = buildDagSteps([
+      { id: "try-1", title: "Try 1", goal: "Approach 1", mode: "write" },
+      { id: "try-2", title: "Try 2", goal: "Approach 2", mode: "write" },
+      { id: "pick", title: "Pick", goal: "Finalize", mode: "read", dependsOn: ["try-1", "try-2"], join: "first_pass" },
+    ]);
+    steps[0]!.status = "passed";
+    steps[0]!.commitSha = "aaa111";
+    steps[1]!.status = "running";
+
+    const ready = findReadySteps(steps);
+    expect(ready.map((s) => s.id)).toEqual(["pick"]);
+    expect(findSupersededSiblings(ready[0]!, steps).map((s) => s.id)).toEqual(["try-2"]);
+    expect(collectUpstreamWriteSteps(ready[0]!, steps).map((s) => s.id)).toEqual(["try-1"]);
+  });
+
+  test("collects upstream writes through read steps and computes terminal writes & run status", () => {
+    const steps = buildDagSteps([
+      { id: "w1", title: "W1", goal: "Write 1", mode: "write" },
+      { id: "r1", title: "R1", goal: "Read 1", mode: "read", dependsOn: ["w1"] },
+      { id: "w2", title: "W2", goal: "Write 2", mode: "write", dependsOn: ["r1"] },
+    ]);
+    expect(isLinearPlan(steps)).toBe(true);
+    steps[0]!.status = "passed";
+    steps[0]!.commitSha = "sha-w1";
+    steps[1]!.status = "passed";
+    expect(collectUpstreamWriteSteps(steps[2]!, steps).map((s) => s.id)).toEqual(["w1"]);
+
+    steps[2]!.status = "passed";
+    steps[2]!.commitSha = "sha-w2";
+    expect(collectTerminalWriteSteps(steps).map((s) => s.id)).toEqual(["w2"]);
+    expect(projectRunStatus(steps)).toBe("ready_to_apply");
+
+    steps[2]!.status = "waiting_decision";
+    expect(projectRunStatus(steps)).toBe("waiting_decision");
+  });
+});

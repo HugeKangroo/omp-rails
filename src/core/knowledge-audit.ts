@@ -1,16 +1,17 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
 import path from "node:path";
-import { normalizeRelPath, resolveSafeTargetRealpath } from "./fs.ts";
+import { normalizeRelPath, resolveSafeTargetRealpath } from "./paths.ts";
 
 export type KnowledgeAuditSeverity = "error" | "warn" | "info";
 export type KnowledgeAuditCode =
   | "missing_agents_md" | "agents_md_bloated" | "broken_doc_link" | "root_doc_sprawl"
-  | "skill_missing_frontmatter" | "skill_oversized" | "duplicate_skill_overlap";
+  | "skill_missing_frontmatter" | "skill_oversized" | "duplicate_skill_overlap"
+  | "agent_missing_frontmatter" | "agent_oversized" | "duplicate_agent_overlap";
 
 export interface KnowledgeAuditFinding { severity: KnowledgeAuditSeverity; code: KnowledgeAuditCode; path: string; message: string; suggestion?: string }
 export interface ExternalSkillSummary { name: string; description: string; source?: string }
-export interface KnowledgeAuditOptions { maxAgentsLines?: number; maxAgentsChars?: number; maxSkillLines?: number; maxRootExtraDocs?: number; compareSkills?: readonly ExternalSkillSummary[] }
-export interface KnowledgeAuditReport { cwd: string; checkedDocs: number; checkedSkills: number; findings: KnowledgeAuditFinding[] }
+export interface KnowledgeAuditOptions { maxAgentsLines?: number; maxAgentsChars?: number; maxSkillLines?: number; maxAgentDefLines?: number; maxRootExtraDocs?: number; compareSkills?: readonly ExternalSkillSummary[] }
+export interface KnowledgeAuditReport { cwd: string; checkedDocs: number; checkedSkills: number; checkedAgents: number; findings: KnowledgeAuditFinding[] }
 
 const STANDARD_ROOT_DOCS = new Set([
   "readme.md", "agents.md", "claude.md", "changelog.md", "changes.md",
@@ -154,10 +155,50 @@ function auditProjectSkills(cwd: string, maxSkillLines: number, compareSkills: r
   return parsed.length;
 }
 
+function auditProjectAgents(cwd: string, maxAgentDefLines: number, push: PushFindingFn): number {
+  const agentsRoot = path.join(cwd, ".omp", "agents");
+  const parsed: Array<{ relPath: string; name: string; tokens: Set<string> }> = [];
+  if (!existsSync(agentsRoot)) return 0;
+  let entries: Dirent[] = [];
+  try { entries = readdirSync(agentsRoot, { withFileTypes: true }); } catch { entries = []; }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const e of entries) {
+    if (parsed.length >= MAX_SKILLS_SCAN) break;
+    if (!e.isFile() || !e.name.toLowerCase().endsWith(".md")) continue;
+    const agentFile = path.join(agentsRoot, e.name);
+    try { if (lstatSync(agentFile).isSymbolicLink()) continue; } catch { continue; }
+    const rel = normalizeRelPath(path.relative(cwd, agentFile));
+    const data = safeReadUtf8(agentFile);
+    if (!data) continue;
+    const fm = parseSkillFrontmatter(data.text);
+    if (!fm) {
+      push("warn", "agent_missing_frontmatter", rel, `Project agent ${rel} is missing valid YAML frontmatter (name + description).`, "Add concise name and description in frontmatter.");
+    } else {
+      parsed.push({ relPath: rel, name: fm.name, tokens: tokenizeSkill(fm.name, fm.description) });
+    }
+    const lines = data.text.split(/\r?\n/).length;
+    if (lines > maxAgentDefLines) {
+      push("warn", "agent_oversized", rel, `Project agent ${rel} has ${lines} lines (limit ${maxAgentDefLines}).`, "Keep custom agent definitions focused on stance and key boundaries.");
+    }
+  }
+  for (let i = 0; i < parsed.length; i += 1) {
+    for (let j = i + 1; j < parsed.length; j += 1) {
+      const sameName = parsed[i]!.name.toLowerCase() === parsed[j]!.name.toLowerCase();
+      const { score, shared } = jaccardOverlap(parsed[i]!.tokens, parsed[j]!.tokens);
+      const hit = sameName ? "duplicate name" : (shared >= 3 && score >= 0.55 ? `${Math.round(score * 100)}% token overlap` : null);
+      if (hit) {
+        push("warn", "duplicate_agent_overlap", parsed[j]!.relPath, `Project agent "${parsed[j]!.name}" overlaps heavily with "${parsed[i]!.name}" (${hit}).`, "Merge overlapping project agents or use ad-hoc step instructions for one-off tasks.");
+      }
+    }
+  }
+  return parsed.length;
+}
+
 /** Zero-LLM-cost deterministic knowledge health audit for any project workspace. */
 export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOptions = {}): KnowledgeAuditReport {
   const maxAgentsLines = options.maxAgentsLines ?? 180, maxAgentsChars = options.maxAgentsChars ?? 14_000;
-  const maxSkillLines = options.maxSkillLines ?? 350, maxRootExtraDocs = options.maxRootExtraDocs ?? 4;
+  const maxSkillLines = options.maxSkillLines ?? 350, maxAgentDefLines = options.maxAgentDefLines ?? 250;
+  const maxRootExtraDocs = options.maxRootExtraDocs ?? 4;
   const findings: KnowledgeAuditFinding[] = [];
   const push: PushFindingFn = (severity, code, relPath, message, suggestion) => { findings.push({ severity, code, path: relPath, message, ...(suggestion ? { suggestion } : {}) }); };
 
@@ -165,7 +206,7 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   const agentsData = existsSync(agentsAbs) ? safeReadUtf8(agentsAbs, 1024 * 1024) : null;
   const claudeData = !agentsData && existsSync(claudeAbs) ? safeReadUtf8(claudeAbs, 1024 * 1024) : null;
   if (!agentsData && !claudeData) {
-    push("info", "missing_agents_md", "AGENTS.md", "No root AGENTS.md found.", "Run /coord skill doc-sync to align project structure and propose a lean AGENTS.md map.");
+    push("info", "missing_agents_md", "AGENTS.md", "No root AGENTS.md found.", "Align project structure and propose a lean AGENTS.md routing map for user approval.");
   } else {
     const label = agentsData ? "AGENTS.md" : "CLAUDE.md", data = (agentsData ?? claudeData)!;
     const lineCount = data.text.split(/\r?\n/).length, charCount = data.text.length;
@@ -174,13 +215,13 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
     }
   }
 
-  try {
-    const extraRootDocs = readdirSync(cwd, { withFileTypes: true })
-      .filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".md") && !STANDARD_ROOT_DOCS.has(e.name.toLowerCase())).map((e) => e.name).sort();
-    if (extraRootDocs.length >= maxRootExtraDocs) {
-      push("warn", "root_doc_sprawl", ".", `${extraRootDocs.length} ad-hoc markdown files at workspace root (${extraRootDocs.slice(0, 6).join(", ")}${extraRootDocs.length > 6 ? ", …" : ""}).`, "Consolidate durable documentation into single-source files under docs/ and delete one-off notes.");
-    }
-  } catch { /* unreadable root handled cleanly */ }
+  let rootEntries: Dirent[] = [];
+  try { rootEntries = readdirSync(cwd, { withFileTypes: true }); } catch { rootEntries = []; }
+  const extraRootDocs = rootEntries
+    .filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".md") && !STANDARD_ROOT_DOCS.has(e.name.toLowerCase())).map((e) => e.name).sort();
+  if (extraRootDocs.length >= maxRootExtraDocs) {
+    push("warn", "root_doc_sprawl", ".", `${extraRootDocs.length} ad-hoc markdown files at workspace root (${extraRootDocs.slice(0, 6).join(", ")}${extraRootDocs.length > 6 ? ", …" : ""}).`, "Consolidate durable documentation into single-source files under docs/ and delete one-off notes.");
+  }
 
   const docFiles = collectMarkdownFiles(cwd);
   let linkFindingCount = 0;
@@ -204,7 +245,8 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   }
 
   const checkedSkills = auditProjectSkills(cwd, maxSkillLines, options.compareSkills, push);
-  return { cwd: path.resolve(cwd), checkedDocs: docFiles.length, checkedSkills, findings };
+  const checkedAgents = auditProjectAgents(cwd, maxAgentDefLines, push);
+  return { cwd: path.resolve(cwd), checkedDocs: docFiles.length, checkedSkills, checkedAgents, findings };
 }
 
 export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string {
@@ -213,10 +255,10 @@ export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string
   const infos = report.findings.filter((f) => f.severity === "info");
   const lines = [
     `项目知识库只读体检 (${report.cwd})`,
-    `• 扫描范围: 文档 ${report.checkedDocs} 份 · 项目 Skill ${report.checkedSkills} 个 · 错误 ${errs.length} · 警告 ${warns.length} · 提示 ${infos.length}`,
+    `• 扫描范围: 文档 ${report.checkedDocs} 份 · 项目 Skill ${report.checkedSkills} 个 · 自定义 Agent ${report.checkedAgents} 个 · 错误 ${errs.length} · 警告 ${warns.length} · 提示 ${infos.length}`,
   ];
   if (report.findings.length === 0) {
-    lines.push("✓ 未发现 AGENTS.md 膨胀、文档死链、根目录文档散落或重复 Skill 堆积。");
+    lines.push("✓ 未发现 AGENTS.md 膨胀、文档死链、根目录文档散落或重复 Skill/Agent 堆积。");
     return lines.join("\n");
   }
   const icon = (s: KnowledgeAuditSeverity) => (s === "error" ? "✕" : s === "warn" ? "⚠" : "ℹ");
@@ -226,7 +268,7 @@ export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string
   if (report.findings.length > 20) {
     lines.push(`  … 其余 ${report.findings.length - 20} 条发现已省略`);
   }
-  lines.push("提示: 可按需运行 /coord skill doc-sync 发起带真人审批的最小 diff 治理提案（优先脚本与单一真源文档，不自动生成 Skill）。");
+  lines.push("提示: 可按需发起带真人确认的最小 diff 文档治理（优先脚本与单一真源文档，不自动生成 Skill 或 Agent）。");
   return lines.join("\n");
 }
 

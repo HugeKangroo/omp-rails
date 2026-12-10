@@ -136,8 +136,102 @@ export class StageLoopGuard {
     return { severity: stop ? "stop" : "escalate", kind, count, target, reason, notice };
   }
 
+  private handleEditFailure(toolName: string, input: unknown): LoopGuardDecision {
+    this.lastErrorConsecutive = null;
+    const target = extractTargetPath(input) || "(unknown target)";
+    const count = this.lastEditFail?.target === target ? this.lastEditFail.count + 1 : 1;
+    this.lastEditFail = { target, count };
+    const editKey = `edit:${target}`;
+    const totalOnTarget = (this.errorHistory.get(editKey) ?? 0) + 1;
+    this.errorHistory.set(editKey, totalOnTarget);
+    const effCount = Math.max(count, totalOnTarget);
+    if (effCount >= 3) {
+      return this.escalateOrStop(
+        "repeated_edit_failure", effCount, target, `persistent ${toolName} failure (${effCount}x) on ${target}`,
+        `${LOOP_GUARD_MARKER} Persistent ${toolName} failure (${effCount}x) on "${target}". Stop repeating the same edit; re-read the exact surrounding lines or rewrite the section cleanly.`,
+      );
+    }
+    if (effCount === 2) {
+      this.totalNudges += 1;
+      const notice = `${LOOP_GUARD_MARKER} Repeated ${toolName} failure (${effCount}x) on "${target}". Re-read the exact lines around your target before retrying.`;
+      if (this.totalNudges >= 3) {
+        return this.escalateOrStop("repeated_edit_failure", effCount, target, `repeated thrash across tools (${toolName} on ${target})`, notice);
+      }
+      return { severity: "nudge", kind: "repeated_edit_failure", count: effCount, target, notice };
+    }
+    return { severity: "none", count: effCount };
+  }
+
+  private handleCommandFailure(toolName: string, details: Record<string, unknown> | undefined, content: unknown, input: unknown): LoopGuardDecision {
+    this.lastEditFail = null;
+    const sig = buildErrorSignature(toolName, details, content, input);
+    const consec = this.lastErrorConsecutive?.sig === sig ? this.lastErrorConsecutive.count + 1 : 1;
+    const across = this.lastErrorAcrossEdits?.sig === sig ? this.lastErrorAcrossEdits.count + 1 : 1;
+    const seen = (this.errorHistory.get(sig) ?? 0) + 1;
+    this.errorHistory.set(sig, seen);
+    this.lastErrorConsecutive = { sig, count: consec };
+    this.lastErrorAcrossEdits = { sig, count: across };
+
+    const acrossNudgeAt = this.strict ? 2 : 3;
+    const acrossEscalateAt = this.strict ? 3 : 4;
+    const effAcross = Math.max(across, seen);
+    if (consec >= 3 || effAcross >= acrossEscalateAt) {
+      const count = Math.max(consec, effAcross);
+      return this.escalateOrStop(
+        "repeated_error_loop", count, toolName, `persistent identical ${toolName} error (${count}x): ${sig.split("|")[2] ?? sig}`,
+        `${LOOP_GUARD_MARKER} Persistent identical ${toolName} error (${count}x). Stop repeating the same failing approach; inspect the root cause or switch strategy.`,
+      );
+    }
+    if (consec === 2 || effAcross === acrossNudgeAt) {
+      this.totalNudges += 1;
+      const hint = effAcross === acrossNudgeAt && consec < 2
+        ? `Repeated identical ${toolName} error (${effAcross}x across edits). Your recent edits did not resolve the root cause; inspect the failing code/data directly before editing again.`
+        : `Repeated identical ${toolName} error (${consec}x). Do not re-run the same failing command unchanged; inspect the error output and change your approach.`;
+      if (this.totalNudges >= 3) {
+        return this.escalateOrStop("repeated_error_loop", Math.max(consec, effAcross), toolName, `repeated thrash across tools (${toolName})`, `${LOOP_GUARD_MARKER} ${hint}`);
+      }
+      return { severity: "nudge", kind: "repeated_error_loop", count: Math.max(consec, effAcross), target: toolName, notice: `${LOOP_GUARD_MARKER} ${hint}` };
+    }
+    return { severity: "none", count: Math.max(consec, effAcross) };
+  }
+
+  private handleReadRepeat(toolName: string, input: unknown): LoopGuardDecision {
+    const key = `${toolName}:${canonicalizeArgs(input)}`;
+    const consec = this.lastReadCall?.key === key ? this.lastReadCall.count + 1 : 1;
+    this.lastReadCall = { key, count: consec };
+    this.recentReadKeys.push(key);
+    if (this.recentReadKeys.length > 8) this.recentReadKeys.shift();
+    const len = this.recentReadKeys.length;
+    const alt4 = len >= 4
+      && this.recentReadKeys[len - 1] === this.recentReadKeys[len - 3]
+      && this.recentReadKeys[len - 2] === this.recentReadKeys[len - 4]
+      && this.recentReadKeys[len - 1] !== this.recentReadKeys[len - 2];
+    const alt6 = alt4 && len >= 6
+      && this.recentReadKeys[len - 3] === this.recentReadKeys[len - 5]
+      && this.recentReadKeys[len - 4] === this.recentReadKeys[len - 6];
+    const readNudgeAt = this.strict ? 2 : 3;
+    const readEscalateAt = this.strict ? 3 : 4;
+    const count = alt6 ? Math.max(consec, readEscalateAt) : alt4 ? Math.max(consec, readNudgeAt) : consec;
+    if (count >= readEscalateAt) {
+      return this.escalateOrStop(
+        "redundant_read_loop", count, toolName, `persistent identical ${toolName} read loop (${count}x)`,
+        `${LOOP_GUARD_MARKER} Persistent identical ${toolName} call (${count}x) with unchanged arguments. Stop re-reading the same result; proceed to action or finish your step cleanly.`,
+      );
+    }
+    if (count === readNudgeAt) {
+      this.totalNudges += 1;
+      const notice = `${LOOP_GUARD_MARKER} Repeated identical ${toolName} call (${count}x) with unchanged arguments.`
+        + " You already have this result in context; move to the next step or finish your step cleanly.";
+      if (this.totalNudges >= 3) {
+        return this.escalateOrStop("redundant_read_loop", count, toolName, `repeated thrash across tools (${toolName} spin)`, notice);
+      }
+      return { severity: "nudge", kind: "redundant_read_loop", count, target: toolName, notice };
+    }
+    return { severity: "none", count };
+  }
+
   observeToolResult(ev: ToolResultObservationInput): LoopGuardDecision {
-    if (!ev || typeof ev.toolName !== "string" || !ev.toolName || ev.toolName.startsWith("enhance_")) {
+    if (!ev || typeof ev.toolName !== "string" || !ev.toolName || ev.toolName === "need_decision" || ev.toolName.startsWith("dag_")) {
       return { severity: "none", count: 0 };
     }
     const details = asRecord(ev.details);
@@ -150,76 +244,10 @@ export class StageLoopGuard {
     if (isFailure) {
       this.lastReadCall = null;
       this.recentReadKeys = [];
-      if (MUTATE_FILE_TOOLS.has(toolName)) {
-        this.lastErrorConsecutive = null;
-        const target = extractTargetPath(ev.input) || "(unknown target)";
-        const count = this.lastEditFail?.target === target ? this.lastEditFail.count + 1 : 1;
-        this.lastEditFail = { target, count };
-        const editKey = `edit:${target}`;
-        const totalOnTarget = (this.errorHistory.get(editKey) ?? 0) + 1;
-        this.errorHistory.set(editKey, totalOnTarget);
-        const effCount = Math.max(count, totalOnTarget);
-        if (effCount >= 3) {
-          const reason = `persistent ${toolName} failure (${effCount}x) on ${target}`;
-          return this.escalateOrStop(
-            "repeated_edit_failure", effCount, target, reason,
-            `${LOOP_GUARD_MARKER} Persistent ${toolName} failure (${effCount}x) on "${target}". Stop repeating the same edit; re-read the exact surrounding lines or rewrite the section cleanly.`,
-          );
-        }
-        if (effCount === 2) {
-          this.totalNudges += 1;
-          if (this.totalNudges >= 3) {
-            return this.escalateOrStop(
-              "repeated_edit_failure", effCount, target,
-              `repeated thrash across tools (${toolName} on ${target})`,
-              `${LOOP_GUARD_MARKER} Repeated ${toolName} failure (${effCount}x) on "${target}". Re-read the exact lines around your target before retrying.`,
-            );
-          }
-          return {
-            severity: "nudge", kind: "repeated_edit_failure", count: effCount, target,
-            notice: `${LOOP_GUARD_MARKER} Repeated ${toolName} failure (${effCount}x) on "${target}". Re-read the exact lines around your target before retrying.`,
-          };
-        }
-        return { severity: "none", count: effCount };
-      }
-
-      this.lastEditFail = null;
-      const sig = buildErrorSignature(toolName, details, ev.content, ev.input);
-      const consec = this.lastErrorConsecutive?.sig === sig ? this.lastErrorConsecutive.count + 1 : 1;
-      const across = this.lastErrorAcrossEdits?.sig === sig ? this.lastErrorAcrossEdits.count + 1 : 1;
-      const seen = (this.errorHistory.get(sig) ?? 0) + 1;
-      this.errorHistory.set(sig, seen);
-      this.lastErrorConsecutive = { sig, count: consec };
-      this.lastErrorAcrossEdits = { sig, count: across };
-
-      const acrossNudgeAt = this.strict ? 2 : 3;
-      const acrossEscalateAt = this.strict ? 3 : 4;
-      const effAcross = Math.max(across, seen);
-      if (consec >= 3 || effAcross >= acrossEscalateAt) {
-        const count = Math.max(consec, effAcross);
-        const reason = `persistent identical ${toolName} error (${count}x): ${sig.split("|")[2] ?? sig}`;
-        return this.escalateOrStop(
-          "repeated_error_loop", count, toolName, reason,
-          `${LOOP_GUARD_MARKER} Persistent identical ${toolName} error (${count}x). Stop repeating the same failing approach; inspect the root cause or switch strategy.`,
-        );
-      }
-      if (consec === 2 || effAcross === acrossNudgeAt) {
-        this.totalNudges += 1;
-        const acrossHint = effAcross === acrossNudgeAt && consec < 2
-          ? `Repeated identical ${toolName} error (${effAcross}x across edits). Your recent edits did not resolve the root cause; inspect the failing code/data directly before editing again.`
-          : `Repeated identical ${toolName} error (${consec}x). Do not re-run the same failing command unchanged; inspect the error output and change your approach.`;
-        if (this.totalNudges >= 3) {
-          return this.escalateOrStop("repeated_error_loop", Math.max(consec, effAcross), toolName, `repeated thrash across tools (${toolName})`, `${LOOP_GUARD_MARKER} ${acrossHint}`);
-        }
-        return {
-          severity: "nudge", kind: "repeated_error_loop", count: Math.max(consec, effAcross), target: toolName,
-          notice: `${LOOP_GUARD_MARKER} ${acrossHint}`,
-        };
-      }
-      return { severity: "none", count: Math.max(consec, effAcross) };
+      return MUTATE_FILE_TOOLS.has(toolName)
+        ? this.handleEditFailure(toolName, ev.input)
+        : this.handleCommandFailure(toolName, details, ev.content, ev.input);
     }
-
-    // Successful tool execution:
     if (MUTATE_FILE_TOOLS.has(toolName)) {
       this.lastEditFail = null;
       this.lastErrorConsecutive = null;
@@ -227,46 +255,11 @@ export class StageLoopGuard {
       this.recentReadKeys = [];
       const target = extractTargetPath(ev.input);
       if (target) this.errorHistory.delete(`edit:${target}`);
-      // Preserve lastErrorAcrossEdits & non-edit errorHistory so repeated failed fix cycles are detected.
       return { severity: "none", count: 0 };
     }
     if (STATIC_READ_TOOLS.has(toolName) || isReadOnlyInspectionBash(toolName, ev.input)) {
-      const key = `${toolName}:${canonicalizeArgs(ev.input)}`;
-      const consec = this.lastReadCall?.key === key ? this.lastReadCall.count + 1 : 1;
-      this.lastReadCall = { key, count: consec };
-      this.recentReadKeys.push(key);
-      if (this.recentReadKeys.length > 8) this.recentReadKeys.shift();
-      // Detect strict 2-step read oscillation (A -> B -> A -> B -> A -> B) without false-triggering on distinct sweeps.
-      const len = this.recentReadKeys.length;
-      const alt4 = len >= 4
-        && this.recentReadKeys[len - 1] === this.recentReadKeys[len - 3]
-        && this.recentReadKeys[len - 2] === this.recentReadKeys[len - 4]
-        && this.recentReadKeys[len - 1] !== this.recentReadKeys[len - 2];
-      const alt6 = alt4 && len >= 6
-        && this.recentReadKeys[len - 3] === this.recentReadKeys[len - 5]
-        && this.recentReadKeys[len - 4] === this.recentReadKeys[len - 6];
-      const readNudgeAt = this.strict ? 2 : 3;
-      const readEscalateAt = this.strict ? 3 : 4;
-      const count = alt6 ? Math.max(consec, readEscalateAt) : alt4 ? Math.max(consec, readNudgeAt) : consec;
-      if (count >= readEscalateAt) {
-        return this.escalateOrStop(
-          "redundant_read_loop", count, toolName, `persistent identical ${toolName} read loop (${count}x)`,
-          `${LOOP_GUARD_MARKER} Persistent identical ${toolName} call (${count}x) with unchanged arguments. Stop re-reading the same result; proceed to action or call enhance_handoff.`,
-        );
-      }
-      if (count === readNudgeAt) {
-        this.totalNudges += 1;
-        const notice = `${LOOP_GUARD_MARKER} Repeated identical ${toolName} call (${count}x) with unchanged arguments.`
-          + " You already have this result in context; move to the next step or submit enhance_handoff.";
-        if (this.totalNudges >= 3) {
-          return this.escalateOrStop("redundant_read_loop", count, toolName, `repeated thrash across tools (${toolName} spin)`, notice);
-        }
-        return { severity: "nudge", kind: "redundant_read_loop", count, target: toolName, notice };
-      }
-      return { severity: "none", count };
+      return this.handleReadRepeat(toolName, ev.input);
     }
-
-    // Non-read tool succeeded (e.g. non-inspection bash/python/fetch passed): clear all error/spin streaks.
     this.lastEditFail = null;
     this.lastErrorConsecutive = null;
     this.lastErrorAcrossEdits = null;

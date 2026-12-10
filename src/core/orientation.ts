@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import type { SnapshotEntry } from "./fs.ts";
+import type { SnapshotEntry } from "./types.ts";
 
 const MAX_ORIENTATION_CHARS = 1_200;
 const MAX_TOP_ENTRIES = 14;
@@ -25,7 +25,7 @@ const KEY_ENTRY_FILES = [
 ] as const;
 
 function readSmallUtf8(absPath: string, entry: SnapshotEntry | undefined): string | null {
-  if (!entry || entry.byteSize > MAX_MANIFEST_READ_BYTES || entry.digestKind === "symlink") return null;
+  if (!entry || entry.byteSize > MAX_MANIFEST_READ_BYTES) return null;
   try {
     return readFileSync(absPath, "utf8");
   } catch {
@@ -161,4 +161,35 @@ export function buildWorkspaceOrientation(
   return joined.length <= MAX_ORIENTATION_CHARS
     ? joined
     : `${joined.slice(0, MAX_ORIENTATION_CHARS - 16)}\n... (truncated)`;
+}
+
+const SCAN_SKIP_DIRS = new Set([".git", "node_modules", ".omp-enhance", "dist", "build", ".next", "__pycache__", ".venv"]);
+
+export function buildProjectOrientation(cwd: string): string {
+  const entries = new Map<string, SnapshotEntry>();
+  const walk = (dir: string, relBase: string, depth: number): void => {
+    if (depth > 3 || entries.size >= 400) return;
+    let items;
+    try {
+      items = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      if (entries.size >= 400) break;
+      const rel = relBase ? `${relBase}/${item.name}` : item.name;
+      if (item.isDirectory()) {
+        if (!SCAN_SKIP_DIRS.has(item.name)) walk(path.join(dir, item.name), rel, depth + 1);
+      } else if (item.isFile()) {
+        try {
+          const st = statSync(path.join(dir, item.name));
+          entries.set(rel, { sha256: "", byteSize: st.size });
+        } catch {
+          entries.set(rel, { sha256: "", byteSize: 0 });
+        }
+      }
+    }
+  };
+  walk(cwd, "", 0);
+  return buildWorkspaceOrientation(cwd, entries);
 }

@@ -1,0 +1,104 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { inspectChangedGovernance, isGovernanceSensitivePath } from "../../src/core/doc-governance.ts";
+import { auditProjectKnowledge } from "../../src/core/knowledge-audit.ts";
+import { StageLoopGuard } from "../../src/core/loop-guard.ts";
+import { buildProjectOrientation } from "../../src/core/orientation.ts";
+import { DEFAULT_SETTINGS, getRigorPolicy, loadEnhanceSettings, resolveModelSpec } from "../../src/core/settings.ts";
+
+describe("core/settings, governance, knowledge-audit & loop-guard", () => {
+  test("defaults to assist mode + balanced rigor, respects trust boundary & legacy keys", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "enhance-v2-set-"));
+    try {
+      const lockFile = path.join(dir, "lock.json");
+      writeFileSync(lockFile, JSON.stringify({
+        settings: { "omp-enhance": { mode: "strict_coordinator", rigor: "strict", flowMaxCostUsd: 2.5 } },
+      }));
+      mkdirSync(path.join(dir, ".omp"), { recursive: true });
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-enhance": { mode: "off", workerModel: "@smol" } },
+      }));
+
+      const defaults = loadEnhanceSettings({ cwd: dir, pluginLockPath: path.join(dir, "missing.json"), isProjectTrusted: false });
+      expect(defaults).toEqual(DEFAULT_SETTINGS);
+      expect(defaults.mode).toBe("assist");
+
+      const untrusted = loadEnhanceSettings({ cwd: dir, pluginLockPath: lockFile, isProjectTrusted: false });
+      expect(untrusted.mode).toBe("strict_coordinator");
+      expect(untrusted.maxCostUsd).toBe(2.5);
+      expect(untrusted.workerModel).toBe("");
+
+      const trusted = loadEnhanceSettings({ cwd: dir, pluginLockPath: lockFile, isProjectTrusted: true });
+      expect(trusted.mode).toBe("off");
+      expect(trusted.workerModel).toBe("@smol");
+      expect(getRigorPolicy(trusted.rigor).blindReviewMode).toBe("always");
+
+      const resolved = resolveModelSpec("openai/gpt-5:high", {
+        model: { provider: "fallback", id: "default" },
+        modelRegistry: { getAvailable: () => [{ provider: "openai", id: "gpt-5" }] },
+      });
+      expect((resolved.model as { id: string }).id).toBe("gpt-5");
+      expect(resolved.thinking).toBe("high");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("flags AGENTS.md, .omp/agents, .omp/skills and detects doc drift", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "enhance-v2-gov-"));
+    try {
+      writeFileSync(path.join(dir, "README.md"), "# Demo\n");
+      expect(isGovernanceSensitivePath("AGENTS.md")).toBe(true);
+      expect(isGovernanceSensitivePath("nested/CLAUDE.md")).toBe(true);
+      expect(isGovernanceSensitivePath(".omp/agents/auditor.md")).toBe(true);
+      expect(isGovernanceSensitivePath(".omp/skills/foo/SKILL.md")).toBe(true);
+      expect(isGovernanceSensitivePath("src/index.ts")).toBe(false);
+
+      const res = inspectChangedGovernance({
+        cwd: dir,
+        changedFiles: ["package.json", "AGENTS.md", ".omp/agents/custom.md"],
+        isProjectTrusted: true,
+      });
+      expect(res.sensitiveFiles).toEqual([".omp/agents/custom.md", "AGENTS.md"]);
+      expect(res.suggestedDocs).toEqual(["README.md"]);
+      expect(res.docDriftSummary).toContain("README.md");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("audits AGENTS.md bloat, broken links, .omp/skills and .omp/agents overlap", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "enhance-v2-audit-"));
+    try {
+      writeFileSync(path.join(dir, "AGENTS.md"), "# Map\nSee [missing](docs/nope.md)\n");
+      mkdirSync(path.join(dir, ".omp", "agents"), { recursive: true });
+      writeFileSync(path.join(dir, ".omp", "agents", "bad.md"), "# Missing frontmatter\n");
+      writeFileSync(path.join(dir, ".omp", "agents", "a1.md"), "---\nname: sql-auditor\ndescription: Audits slow postgres query plans and missing indexes\n---\nBody\n");
+      writeFileSync(path.join(dir, ".omp", "agents", "a2.md"), "---\nname: pg-auditor\ndescription: Audits slow postgres query plans and missing indexes\n---\nBody\n");
+
+      const report = auditProjectKnowledge(dir);
+      const codes = report.findings.map((f) => f.code);
+      expect(report.checkedAgents).toBe(2);
+      expect(codes).toContain("broken_doc_link");
+      expect(codes).toContain("agent_missing_frontmatter");
+      expect(codes).toContain("duplicate_agent_overlap");
+
+      const orient = buildProjectOrientation(dir);
+      expect(orient).toContain("AGENTS.md");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("StageLoopGuard escalates repeated edit failures", () => {
+    const guard = new StageLoopGuard();
+    const d1 = guard.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, isError: true, content: "target not found" });
+    const d2 = guard.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, isError: true, content: "target not found" });
+    const d3 = guard.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, isError: true, content: "target not found" });
+    expect(d1.severity).toBe("none");
+    expect(d2.severity).toBe("nudge");
+    expect(d3.severity).toBe("escalate");
+  });
+});

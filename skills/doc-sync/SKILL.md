@@ -16,21 +16,21 @@ Keep unrelated working-tree changes outside the task. Never write unverified ass
 
 ## Mode A · Post-Delivery Docs Sync
 
-1. Start from the accepted Git diff or delivered/deleted artifacts for the specific Flow and revision (`enhance_flow_status`, or `enhance_mandate(action="read_transcript")` inside a specialist stage). Treat `docDrift` as a lead to verify.
+1. Start from the actual Git diff or `dag_apply(action="preview")` changed files and `docDrift` highlights. Treat drift hints as leads to verify.
 2. Read the relevant passages in `README.md` or `docs/**`. If the text already agrees with verified evidence, report that finding and finish.
-3. When dispatching a specialist, limit `writableScope` to the exact ordinary document paths and retain inherited protected paths. Exclude source, tests, root and nested `AGENTS.md` / `CLAUDE.md`, `.omp/skills/**`, and paths matching `approvalRequiredDocs`.
+3. Keep ordinary documentation edits scoped strictly to the affected docs; exclude unrelated source, tests, `AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, and `.omp/skills/**` unless the user explicitly approves them.
 4. Make the smallest factual edit. Verify changed examples and relative links, then report edited paths with supporting evidence.
 
-## Mode B · Protected Governance Proposal (`AGENTS.md`, `CLAUDE.md`, `.omp/skills/**`)
+## Mode B · Protected Governance Proposal (`AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, `.omp/skills/**`)
 
-Use proposal-only review for every `AGENTS.md`, `CLAUDE.md` (including copies under `docs/`), `.omp/skills/**`, and `approvalRequiredDocs` (`requireApproval: true`).
+Use proposal-only review for every `AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, and `.omp/skills/**`.
 - Propose an instruction only when it applies across future tasks and is backed by a verified file path, script, or command output.
 - Revise, merge, or prune existing instructions first; keep one-off findings in the task report.
-- Present the smallest unified diff in chat with file path, intended scope, and concrete evidence. Wait for explicit user approval before writing or dispatching a writer.
+- Present the smallest unified diff via `dag_apply(action="preview")` or in chat with concrete evidence. Wait for explicit user approval before applying.
 
 ## Mode C · Controlled Project Bootstrap & Health Remediation
 
-When initializing governance for a project or fixing `/coord audit` findings (missing/bloated `AGENTS.md`, broken links, root doc sprawl, duplicate skills):
-1. Inspect existing directory layout, scripts, docs, and `/coord audit` findings read-only.
+When initializing governance for a project or fixing `project_audit` findings (missing/bloated `AGENTS.md`, broken links, root doc sprawl, duplicate skills or project agents):
+1. Inspect existing directory layout, scripts, docs, and `project_audit` findings read-only.
 2. Ask at most 1 concise alignment question (with short options) if project boundaries, canonical doc folders, or verification commands are ambiguous.
 3. Propose a minimal, evidence-backed plan covering: (a) repeatable scripts / optional `fastVerifyCommands` & `docSyncRules`, (b) single-source doc consolidation or dead-link fixes, and (c) a lean `AGENTS.md` routing map. Present unified diffs for every protected target and wait for explicit user approval before applying.

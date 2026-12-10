@@ -18,4 +18,4 @@ Explicit opt-in specification workshop. Stay **read-only** until the user confir
    - **Invariants**: Rules that must never break (backward compatibility, security, LOC/perf budgets).
    - **Acceptance Criteria**: Observable checks with exact commands, inputs, and expected outputs.
    - **Edge Cases & Failure Modes**: Concrete boundary conditions to test.
-4. **Ready-to-Dispatch Handoff**: Once confirmed, map the contract directly into `enhance_flow_start(goal=..., constraints=[...], acceptance=[...], nonGoals=[...])`.
+4. **Ready-to-Dispatch Handoff**: Once confirmed, pass the sharpened goal, constraints, and verification commands directly into `dag_run`.

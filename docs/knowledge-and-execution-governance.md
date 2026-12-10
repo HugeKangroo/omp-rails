@@ -79,15 +79,15 @@
 
 ---
 
-## 5. 现状与已识别缺口（2026-12-09 动态 DAG 收口基线）
+## 5. 现状与已识别缺口（v2 Thin Harness 基线）
 
 ### 已落地能力
-- **后台防污染隔离**：受管专员会话强制 `advisor=false`、`memory=off`、`autolearn=off`（[session-pool.ts](../src/omp/session-pool.ts)），前台总控、只读角色及**默认后台可写专员**均已彻底屏蔽 `manage_skill`/`learn`/`memory_edit`/`retain`/`context_notes`/`new_context`（除非角色 YAML 显式授权，见 [capabilities.ts](../src/core/capabilities.ts) 与 [policy.ts](../src/core/policy.ts)）。
-- **指令文件与项目 Skill 分层审批边界**：[policy.ts](../src/core/policy.ts) 与 [fs.ts](../src/core/fs.ts) 在阶段模式下物理硬拦后台专员未经批准写入 `.omp/skills/**`（触发断点人工授权暂停）；[doc-approval.ts](../src/core/doc-approval.ts)、[doc-drift.ts](../src/core/doc-drift.ts) 与 [execution-tier.ts](../src/flow/execution-tier.ts) 将 `AGENTS.md`、`CLAUDE.md`（不区分大小写，含符号链接/花括号防绕过）与 `requireApproval: true` 文档统一路由至 `approvalRequiredDocs` 并自动升档至 `strict` 独立盲审（角色另配 `protected` 时同步触发断点人工授权），配套 [doc-sync](../skills/doc-sync/SKILL.md) 执行证据化同步与受控初始化提案（脚本与单一真源文档优先，默认不生成 Skill）。
-- **零成本项目知识库确定性体检（批次 B）**：[knowledge-audit.ts](../src/core/knowledge-audit.ts) 提供零 LLM 成本只读体检（`/coord audit`），检查 `AGENTS.md` 缺失/行数膨胀、Markdown 相对路径死链与越界链接、根目录散落野文档，并对已有 `.omp/skills/` 做纯防守只读卫生检查（缺 frontmatter、超长、近亲重复）。
+- **后台防污染隔离**：所有子步骤短命会话强制 `advisor=false`、`memory=off`、`autolearn=off`，并统一屏蔽 `manage_skill`/`learn`/`memory_edit`/`retain`/`context_notes`/`new_context`（见 [step-executor.ts](../src/runner/step-executor.ts)），彻底杜绝中途试错回流污染全局记忆或 Skill。
+- **规范文件与自定义 Agent/Skill 分层审批边界**：[doc-governance.ts](../src/core/doc-governance.ts) 识别 `AGENTS.md`、`CLAUDE.md`（不区分大小写，含符号链接解析）、`.omp/agents/**`、`.omp/skills/**` 与 `.omp/plugin-overrides.json` 以及 `docSyncRules` 漂移；在 `dag_apply(preview)` 自动高亮提醒真人确认，并默认触发零历史盲审（[blind-review.ts](../src/runner/blind-review.ts)），配套 [doc-sync](../skills/doc-sync/SKILL.md) 执行证据化同步。
+- **零成本项目知识库确定性体检**：[knowledge-audit.ts](../src/core/knowledge-audit.ts) 提供零 LLM 成本只读体检（`project_audit` 工具与 `/audit` 命令），检查 `AGENTS.md` 缺失/行数膨胀、Markdown 相对路径死链与越界链接、根目录散落野文档，以及 `.omp/skills/` 与 `.omp/agents/` 的纯防守只读卫生检查（缺 frontmatter、超长、近亲重复）。
 - **内置 SOP 克制原则**：`skills/` 下 6 个内置技能（`doc-sync`、`grill-me`、`interrogate`、`reframe`、`sharpen`、`unslop`）全部为无法脚本化的人机思考/交互 SOP，且均声明 `disable-model-invocation: true`。
-- **执行可靠性与跨领域 Harness 基准**：工具 Schema 完整字段说明（TypeBox 实盘验证）、通用冷启动 `<project-orientation>`（[orientation.ts](../src/core/orientation.ts)）、盲审新文件/非 Git 预览（[blind-critique.ts](../src/flow/blind-critique.ts)）、可恢复交接纠偏（[flow-payload.ts](../src/omp/flow-payload.ts)）、确定性空转检测与提前 `brainModel` 热升档（[loop-guard.ts](../src/core/loop-guard.ts)）、已信任项目按需 `fastVerifyCommands`（[fast-verify.ts](../src/flow/fast-verify.ts)）、统一动态 `SubgraphPatch` 扩图与 `join="any"` 结算、AST 质量棘轮门禁（[check-quality.ts](../scripts/check-quality.ts)）、9 场景实机 OMP RPC 门禁，以及 6 类日常跨领域确定性 Harness 基准套件（[phase102-s3-cross-domain-harness-benchmark.test.ts](../test/unit/phase102-s3-cross-domain-harness-benchmark.test.ts)）。
-- **极简意图设置与统一严格档位（批次 A）**：[package.json](../package.json) 面向用户仅暴露 5 项意图级全局设置（`defaultRole`、`rigor`、`brainModel`、`workerModel`、`flowMaxCostUsd`），`rigor`（`fast` / `balanced` / `strict`）统一派生盲审、返修、督导延迟、升档阈值与 `StageLoopGuard` 敏感度，历史细粒度工程键仍兼容底层 JSON 覆盖；[coordinator.yaml](../roles/coordinator.yaml) 提示词同步瘦身。
+- **极薄确定性 Harness 与原生复用**：4 主工具 TypeBox 契约（[tools.ts](../src/host/tools.ts)）、原生 `ctx.startAgent` 接入 Agent Hub（[subagent-bridge.ts](../src/host/subagent-bridge.ts)）、通用冷启动 `<project-orientation>`（[orientation.ts](../src/core/orientation.ts)）、确定性空转熔断（[loop-guard.ts](../src/core/loop-guard.ts)）、受信任项目 `fastVerifyCommands`（[fast-verify.ts](../src/runner/fast-verify.ts)）、统一只追加 DAG / Swarm 调度与真实 Git worktree 隔离合并（[dag-scheduler.ts](../src/runner/dag-scheduler.ts)、[worktree.ts](../src/runner/worktree.ts)）、v2 严格 AST 质量门禁（[check-quality.ts](../scripts/check-quality.ts)）与 7 场景实机 `omp/19.4.9` RPC 发布门禁（[verify-release-gate.ts](../scripts/verify-release-gate.ts)）。
+- **极简意图设置**：[package.json](../package.json) 面向用户仅暴露 5 项意图级全局设置（`mode`、`rigor`、`brainModel`、`workerModel`、`maxCostUsd`），`mode` 默认 `"assist"` 并支持 `"off"`（零侵入）与 `"strict_coordinator"`（严格只读总控），`rigor` 统一派生返修轮次、盲审策略与空转灵敏度。
 
 ### 明确缺口（后续按优先级补齐，当前不得宣称已具备）
-1. **真实云端多档模型实测尚缺**：现有全量单测、6 类跨领域 Harness 基准与 9 场景 `check:e2e` 均为确定性本地/RPC 门禁；不同档位真实云端模型（含纯 Flash 次级模型与强模型）在 `fast` / `balanced` / `strict` 档位下的实际交付率、返工次数与 Token 成本对比尚待用户授权计费后执行实盘对照评测。
+1. **真实云端多档模型实测尚缺**：现有全量单测与 7 场景 `check:e2e` 均为零 API 费用的确定性本地/RPC 门禁；不同档位真实云端模型（含纯 Flash 次级模型与强模型）在 `fast` / `balanced` / `strict` 档位下的实际交付率、返工次数与 Token 成本对比尚待用户授权计费后执行实盘对照评测。

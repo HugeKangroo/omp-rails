@@ -1,7 +1,7 @@
 {
   "name": "omp-enhance",
-  "version": "0.1.0",
-  "description": "First-principles YAML role conditioning, Markov handoff, and long-job orchestration extension for Oh My Pi",
+  "version": "0.2.0",
+  "description": "Thin code-driven DAG & verification harness for Oh My Pi — native Agent Hub integration, isolated Git worktrees, deterministic fast-verify, blind review, and project knowledge governance",
   "type": "module",
   "private": true,
   "engines": {
@@ -12,10 +12,15 @@
       "./src/entry.ts"
     ],
     "settings": {
-      "defaultRole": {
-        "type": "string",
-        "default": "off",
-        "description": "Start sessions in standard OMP ('off', default) or activate coordinator automatically ('on'/'coordinator' or a custom role id)"
+      "mode": {
+        "type": "enum",
+        "values": [
+          "off",
+          "assist",
+          "strict_coordinator"
+        ],
+        "default": "assist",
+        "description": "assist (default: native OMP + 4 harness tools & lean playbook), off (zero-intrusion native OMP), or strict_coordinator (read-only main session; all edits must go through isolated DAG + human apply)"
       },
       "rigor": {
         "type": "enum",
@@ -25,36 +30,32 @@
           "strict"
         ],
         "default": "balanced",
-        "description": "Execution rigor for any model: fast (lightweight, max 1 repair), balanced (default: risk-gated blind critique, max 2 repairs), or strict (always clean-context blind critique, tighter loop-guard, max 3 repairs)"
+        "description": "Verification rigor: fast (1 auto-repair), balanced (default: 2 repairs, risk-gated blind review), or strict (3 repairs, always zero-history blind review, tighter loop-guard)"
       },
       "brainModel": {
         "type": "string",
         "default": "",
-        "description": "Optional model override for planning, coordination, and review (e.g. '@slow' or 'provider/model-id'); leave empty to inherit your chosen OMP session model"
+        "description": "Optional model override for planning, read-only exploration, blind review, and escalated repairs (e.g. '@slow'); leave empty to inherit your OMP session model"
       },
       "workerModel": {
         "type": "string",
         "default": "",
-        "description": "Optional model override for execution specialists (e.g. '@smol' or 'provider/model-id'); leave empty to inherit your chosen OMP session model"
+        "description": "Optional model override for isolated write steps (e.g. '@smol'); leave empty to inherit your OMP session model"
       },
-      "flowMaxCostUsd": {
+      "maxCostUsd": {
         "type": "number",
         "default": 0,
         "min": 0,
         "max": 1000,
-        "description": "Optional per-Flow cost cap in USD across specialists and supervisor (0 disables limit; pauses for approval when reached)"
+        "description": "Optional per-plan cost cap in USD across DAG steps and blind reviews (0 disables limit; pauses for user approval when reached)"
       }
     }
   },
   "files": [
     "src",
-    "roles",
     "skills",
     "docs/architecture.md",
-    "docs/protocol-and-roles.md",
     "docs/knowledge-and-execution-governance.md",
-    "docs/algo-workflow-and-report.md",
-    "docs/development.md",
     "README.md"
   ],
   "scripts": {
@@ -63,13 +64,7 @@
     "check:loc": "bun run scripts/check-loc.ts",
     "check:quality": "bun run scripts/check-quality.ts",
     "check:e2e": "bun run scripts/verify-release-gate.ts",
-    "check": "bun run typecheck && bun run check:loc && bun run check:quality && bun run test",
-    "probe:phase0": "bun run scripts/phase0-probe.ts",
-    "verify:omp": "bun run scripts/verify-omp-e2e.ts",
-    "eval:ci-pilot": "bun run scripts/eval-ci-diagnosis.ts",
-    "eval:ambiguous-pilot": "bun run scripts/eval-ambiguous-intent.ts",
-    "eval:sim-pilot": "bun run scripts/eval-sim-ops.ts",
-    "eval:partial-pilot": "bun run scripts/eval-partial-data.ts"
+    "check": "bun run typecheck && bun run check:loc && bun run check:quality && bun run test"
   },
   "devDependencies": {
     "@types/bun": "^1.3.14",
