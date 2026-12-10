@@ -290,9 +290,21 @@ export function parsePatchObject(rawPatch: unknown): FlowGraphPatch {
     throw new Error("enhance_flow_control patch requires a patch object with addNodes, skipNodeIds, or rewireDeps.");
   }
   const r = rawPatch as Record<string, unknown>;
+  let rewireDeps: FlowGraphPatch["rewireDeps"];
+  if (r.rewireDeps !== undefined) {
+    if (!Array.isArray(r.rewireDeps)) throw new Error("patch.rewireDeps must be an array of { nodeId, dependsOn }.");
+    rewireDeps = r.rewireDeps.map((item, i) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`patch.rewireDeps[${i}] must be an object.`);
+      const row = item as Record<string, unknown>, nodeId = typeof row.nodeId === "string" ? row.nodeId.trim() : "";
+      const deps = Array.isArray(row.dependsOn) && row.dependsOn.every((d) => typeof d === "string" && d.trim())
+        ? row.dependsOn.map((d) => (d as string).trim()) : null;
+      if (!nodeId || !deps) throw new Error(`patch.rewireDeps[${i}] requires non-empty nodeId and string[] dependsOn.`);
+      return { nodeId, dependsOn: deps };
+    });
+  }
   return {
     ...(Array.isArray(r.addNodes) && r.addNodes.length > 0 ? { addNodes: parseNodeSpecs(r.addNodes) } : {}),
     ...(asStrArr(r.skipNodeIds) ? { skipNodeIds: asStrArr(r.skipNodeIds) } : {}),
-    ...(Array.isArray(r.rewireDeps) ? { rewireDeps: r.rewireDeps as FlowGraphPatch["rewireDeps"] } : {}),
+    ...(rewireDeps?.length ? { rewireDeps } : {}),
   };
 }

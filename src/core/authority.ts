@@ -178,10 +178,11 @@ export function compileDelegatedAuthority(
   target: RoleSpec | null | undefined,
   opts?: { allowSameRoleFork?: boolean; requestedWritableScope?: readonly string[] },
 ): DelegatedAuthorityResult {
-  const adm = canRoleDelegateTo(parent, target, { allowSameRoleFork: opts?.allowSameRoleFork });
+  const cleanParent = stripTemporaryAuthorizationGrants(parent);
+  const adm = canRoleDelegateTo(cleanParent, target, { allowSameRoleFork: opts?.allowSameRoleFork });
   if (!adm.allowed || !target) return { ok: false, reason: adm.reason ?? "Delegation target not allowed." };
 
-  const scoped = resolveDelegatedScope(parent, target, opts?.requestedWritableScope);
+  const scoped = resolveDelegatedScope(cleanParent, target, opts?.requestedWritableScope);
   if (!scoped.ok) return scoped;
 
   const materialized = resolveNodeEffectiveRole(target, {
@@ -199,7 +200,7 @@ export function compileDelegatedAuthority(
   if (!sat.ok) {
     return {
       ok: false,
-      reason: `Cannot delegate "${parent.id}" -> "${target.id}": intersected permissions cannot satisfy target exit contract (${sat.reasons.join("; ")}).`,
+      reason: `Cannot delegate "${cleanParent.id}" -> "${target.id}": intersected permissions cannot satisfy target exit contract (${sat.reasons.join("; ")}).`,
     };
   }
 
@@ -264,6 +265,17 @@ export { isConfigIntegrityPath };
  * Read-only roles receiving path/tool grants freeze their baseline tool list to DEFAULT_READONLY_TOOLS
  * plus the explicitly granted tool so adding a writable path never silently unlocks bash/eval/python.
  */
+const PRE_GRANT_ROLE = new WeakMap<RoleSpec, RoleSpec>();
+
+export function stripTemporaryAuthorizationGrants(role: RoleSpec): RoleSpec {
+  const base = PRE_GRANT_ROLE.get(role);
+  if (base) return base;
+  if (!role.permissions.grantedPaths?.length) return role;
+  const gp = new Set(role.permissions.grantedPaths.map(normalizeRelPath));
+  const writable = role.permissions.writable?.filter((w) => !gp.has(normalizeRelPath(w)));
+  return { ...role, permissions: { ...role.permissions, grantedPaths: undefined, ...(writable !== undefined ? { writable } : {}) } };
+}
+
 export function applyAuthorizationGrants(role: RoleSpec, grants: readonly AuthorizationGrant[] | undefined): RoleSpec {
   if (!grants?.length) return role;
   const p = role.permissions;
@@ -323,5 +335,7 @@ export function applyAuthorizationGrants(role: RoleSpec, grants: readonly Author
     ...(denyTools !== undefined ? { denyTools } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
   };
-  return { ...role, permissions: nextPerms };
+  const elevated: RoleSpec = { ...role, permissions: nextPerms };
+  PRE_GRANT_ROLE.set(elevated, PRE_GRANT_ROLE.get(role) ?? role);
+  return elevated;
 }

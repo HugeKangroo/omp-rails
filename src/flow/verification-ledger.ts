@@ -15,8 +15,7 @@ const baseRoleToken = (id?: string): string => (id ? id.split("__", 1)[0]!.toLow
 const isIndependentVerifierId = (id?: string, indep?: ReadonlySet<string>): boolean =>
   Boolean(id && (indep ? (indep.has(id) || indep.has(id.split("__", 1)[0]!)) : LEGACY_INDEP_ROLE_IDS.has(baseRoleToken(id))));
 const isIndependentEnv = (env: HandoffEnvelope, indep?: ReadonlySet<string>): boolean =>
-  isGateEnvelope(env) || Boolean(env.isIndependentVerifier) || isIndependentVerifierId(env.fromRole, indep)
-  || Boolean(env.verificationEvidence?.length && (env.artifacts ?? []).every((a) => a.role === "inspected"));
+  isGateEnvelope(env) || Boolean(env.isIndependentVerifier) || isIndependentVerifierId(env.fromRole, indep);
 const consultSourceSig = (c: ConsultationRecord): string =>
   (c.sourceArtifacts ?? []).map((s) => `${normArtPath(s.path)}:${s.sha256}`).sort().join("|");
 
@@ -281,8 +280,11 @@ class VerificationLedgerBuilder {
     const id = rawCheck.id.trim(); if (!id) return;
     const inferredPath = this.resolveInferredPath(id, normArtPath(rawCheck.artifactPath) || undefined);
     const baseKey = checkCompositeKey(id, inferredPath), rawVerifierId = rawCheck.verifierId?.trim();
+    const nodeTag = env.nodeId?.trim();
+    const scopedDefault = envIsIndep && nodeTag && env.fromRole && nodeTag !== env.fromRole && !nodeTag.startsWith(`${env.fromRole}__`)
+      ? `${env.fromRole}__${nodeTag}` : (nodeTag || env.fromRole || undefined);
     const effVerifierId = (!envIsIndep && rawVerifierId && isIndependentVerifierId(rawVerifierId, this.independentRoles))
-      ? (env.nodeId?.trim() || env.fromRole || undefined) : (rawVerifierId || env.nodeId?.trim() || env.fromRole || undefined);
+      ? (nodeTag || env.fromRole || undefined) : (rawVerifierId || scopedDefault);
     this.applySupersedes(rawCheck, inferredPath, baseKey, envIsIndep);
     const { targetKey, prev } = this.resolveTargetSlot(rawCheck, id, inferredPath, baseKey, checkObsTag({ scenario: rawCheck.scenario, verifierId: effVerifierId }), envIsIndep, mutated, writtenThisEnv, envCheckIdx);
     writtenThisEnv.add(targetKey);
@@ -300,14 +302,14 @@ class VerificationLedgerBuilder {
     }
   }
 
-  private applyLegacyScope(scope: VerificationScope): void {
+  private applyLegacyScope(scope: VerificationScope, envIsIndep: boolean): void {
     for (const raw of scope.checked ?? []) {
       const item = raw.trim(); if (!item) continue;
       const key = normScopeItem(item);
       if (!this.acc.legacyCheckedMap.has(key)) this.acc.legacyCheckedMap.set(key, item);
       this.acc.legacyPendingMap.delete(key);
       for (const [ck, existing] of this.acc.checksByKey.entries()) {
-        if (existing.source === "legacy" && existing.status === "pending" && !existing.detail?.startsWith("stale:") && normCheckId(existing.id) === normCheckId(item)) {
+        if (existing.source === "legacy" && existing.status === "pending" && !existing.detail?.startsWith("stale:") && normCheckId(existing.id) === normCheckId(item) && !this.isProtected(envIsIndep, ck, existing)) {
           this.acc.checksByKey.set(ck, { ...existing, status: "passed", detail: undefined });
         }
       }
@@ -330,7 +332,7 @@ class VerificationLedgerBuilder {
     const writtenThisEnv = new Set<string>(), envIsIndep = isIndependentEnv(env, this.independentRoles);
     let idx = 0;
     for (const rawCheck of env.verificationScope.checks ?? []) this.applyScopeCheck(env, rawCheck, envInspectedMap, envIsIndep, mutated, writtenThisEnv, ++idx);
-    this.applyLegacyScope(env.verificationScope);
+    this.applyLegacyScope(env.verificationScope, envIsIndep);
   }
 
   verifyLiveInputs(cwd: string, target?: PublishedTarget | null): void {

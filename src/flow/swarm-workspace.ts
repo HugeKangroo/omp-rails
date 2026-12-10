@@ -7,11 +7,14 @@ import { computeAncestorMap, validateFlowGraph } from "./graph.ts";
 
 type WorkspaceInput = Pick<ExecuteFlowGraphInput, "cwd" | "worktreeManager" | "validation">;
 
-function defaultWorkspaceMode(input: WorkspaceInput, state: FlowMachineState) {
+function defaultWorkspaceMode(input: WorkspaceInput, state: FlowMachineState, isReadOnly?: (role: string) => boolean) {
   const manager = input.worktreeManager;
-  if (!manager || state.spec.policies.workspaceStrategy !== "auto_worktree" || !input.validation.hasWritableNodes
+  const hasWritable = input.validation.hasWritableNodes
+    || Boolean(isReadOnly && state.spec.nodes.some((n) => n.kind === "role" && n.role && !isReadOnly(n.role)));
+  if (!manager || state.spec.policies.workspaceStrategy !== "auto_worktree" || !hasWritable
       || !(manager.hasGitHead?.(input.cwd) ?? manager.isGitRepo(input.cwd))) return null;
-  return !input.validation.usesWorktree && !state.spec.nodes.some(n => n.kind === "merge") && manager.prepareFlowSandbox ? "flow" : "shared";
+  const usesWt = input.validation.usesWorktree || state.nodeOrder.some((id) => state.nodes[id]?.effectiveWorkspace === "worktree");
+  return !usesWt && !state.spec.nodes.some(n => n.kind === "merge") && manager.prepareFlowSandbox ? "flow" : "shared";
 }
 
 export function inspectRecoveryWorkspace(
@@ -28,14 +31,30 @@ export function inspectRecoveryWorkspace(
 // An inherited writer can park in a tool and later continue in the *same* cwd.
 // Reserve that checkout before dispatch. Moving a live session after a batch joins
 // would leave its tools, evidence tracker and open files pointing at the main tree.
+export function hasFlowSandboxEdits(
+  input: Pick<ExecuteFlowGraphInput, "cwd" | "flowId" | "worktreeManager">,
+  state: FlowMachineState,
+  workspace: { kind: "flow" | "shared"; sandboxCwd: string; baseRef: string } | null,
+): boolean {
+  if (workspace?.kind !== "flow") return false;
+  if (input.worktreeManager?.listSandboxChanges?.({ cwd: input.cwd, sandboxCwd: workspace.sandboxCwd, baseRef: workspace.baseRef, flowId: input.flowId }).length) return true;
+  return state.nodeOrder.some((id) => {
+    const rt = state.nodes[id];
+    return rt?.effectiveWorkspace === "inherit" && Boolean(rt.lastHandoff?.artifacts.some((a) => a.role !== "inspected") || rt.lastHandoff?.deletedFiles?.length);
+  });
+}
+
 export async function prepareDefaultWorkspace(
   input: ExecuteFlowGraphInput,
   state: FlowMachineState,
   isReadOnly: (role: string) => boolean,
 ) {
-  const manager = input.worktreeManager, mode = defaultWorkspaceMode(input, state);
+  const manager = input.worktreeManager, mode = defaultWorkspaceMode(input, state, isReadOnly);
+  const hasWritable = input.validation.hasWritableNodes || state.spec.nodes.some((n) => n.kind === "role" && n.role && !isReadOnly(n.role));
   if (!manager || !mode) {
-    if (!state.startedAt && input.validation.hasWritableNodes) captureWorkspaceBaseline(input.store, state);
+    if (hasWritable && (!state.startedAt || !input.store.getWorkspaceBaseline(state.flowId, state.mandateId))) {
+      captureWorkspaceBaseline(input.store, state);
+    }
     return null;
   }
   const args = { cwd: input.cwd, flowId: input.flowId };

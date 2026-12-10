@@ -21,7 +21,7 @@ export { MAX_LOCAL_SWARM_FANOUT, MAX_LOCAL_SWARM_DEPTH } from "../core/solo-harn
 const TERMINAL_FLOW = new Set(["completed", "blocked", "stagnated", "rejected_max_rounds", "violation", "aborted_by_supervisor", "failed", "cancelled"]);
 const DEAD_END_NODE = new Set(["waiting_input", "blocked", "failed", "violation", "cancelled"]);
 const SETTLED_WP = new Set<WorkPackageStatus>(["completed", "blocked", "failed", "cancelled"]);
-const RUNNABLE_LOSER = new Set(["pending", "ready", "running"]);
+const RUNNABLE_LOSER = new Set(["pending", "ready", "running", "waiting_input"]);
 const STOP_TOKENS = new Set(["the", "and", "for", "with", "that", "this", "from", "into", "verify", "check", "confirm", "ensure", "must", "all"]);
 
 export const isNodeParked = (rt?: FlowNodeRuntime): boolean => Boolean(rt && ((rt.parkedWorkPackageIds?.length ?? 0) > 0 || rt.parkedForWorkPackage));

@@ -275,30 +275,18 @@ function runCommandAsync(
   });
 }
 
+const buildFastVerifyFailure = (rule: FastVerifyRule, exitCode: number, timedOut: boolean, tail: string): FastVerifyFailure => ({
+  id: rule.id, ...(rule.label ? { label: rule.label } : {}), command: rule.command, exitCode, timedOut, outputTail: tail || `(exit ${exitCode})`,
+});
+
 export async function runProjectFastVerifyChecksAsync(input: FastVerifyCheckInput): Promise<FastVerifyOutcome> {
   const resolved = resolveDueFastVerifyRules(input);
   if (!resolved) return { ok: true, ran: [] };
   const ran: FastVerifyRunEntry[] = [];
   for (const rule of resolved.dueRules) {
-    if (resolved.alreadyVerified.has(rule.id)) {
-      ran.push({ id: rule.id, command: rule.command, exitCode: 0, skippedAlreadyVerified: true });
-      continue;
-    }
+    if (resolved.alreadyVerified.has(rule.id)) { ran.push({ id: rule.id, command: rule.command, exitCode: 0, skippedAlreadyVerified: true }); continue; }
     const res = await runCommandAsync(input.cwd, rule, input.signal);
-    if (res.exitCode !== 0 || res.errorMessage) {
-      return {
-        ok: false,
-        ran,
-        failed: {
-          id: rule.id,
-          ...(rule.label ? { label: rule.label } : {}),
-          command: rule.command,
-          exitCode: res.exitCode,
-          timedOut: res.timedOut,
-          outputTail: res.outputTail || res.errorMessage || `(exit ${res.exitCode})`,
-        },
-      };
-    }
+    if (res.exitCode !== 0 || res.errorMessage) return { ok: false, ran, failed: buildFastVerifyFailure(rule, res.exitCode, res.timedOut, res.outputTail || res.errorMessage || "") };
     ran.push({ id: rule.id, command: rule.command, exitCode: 0, outputTail: res.outputTail });
   }
   return { ok: true, ran };
@@ -309,35 +297,15 @@ export function runProjectFastVerifyChecks(input: FastVerifyCheckInput): FastVer
   if (!resolved) return { ok: true, ran: [] };
   const ran: FastVerifyRunEntry[] = [];
   for (const rule of resolved.dueRules) {
-    if (resolved.alreadyVerified.has(rule.id)) {
-      ran.push({ id: rule.id, command: rule.command, exitCode: 0, skippedAlreadyVerified: true });
-      continue;
-    }
+    if (resolved.alreadyVerified.has(rule.id)) { ran.push({ id: rule.id, command: rule.command, exitCode: 0, skippedAlreadyVerified: true }); continue; }
     const res = spawnSync("sh", ["-c", rule.command], {
-      cwd: input.cwd,
-      timeout: rule.timeoutSec * 1000,
-      encoding: "utf8",
-      maxBuffer: 2 * 1024 * 1024,
+      cwd: input.cwd, timeout: rule.timeoutSec * 1000, encoding: "utf8", maxBuffer: 2 * 1024 * 1024,
       env: { ...process.env, CI: "1", OMP_ENHANCE_FAST_VERIFY: "1" },
     });
     const outputTail = trimFastVerifyTail([res.stdout ?? "", res.stderr ?? ""].filter(Boolean).join("\n"));
-    const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
-    const timedOut = errCode === "ETIMEDOUT";
+    const timedOut = (res.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
     const exitCode = typeof res.status === "number" ? res.status : (timedOut ? 124 : 1);
-    if (exitCode !== 0 || res.error) {
-      return {
-        ok: false,
-        ran,
-        failed: {
-          id: rule.id,
-          ...(rule.label ? { label: rule.label } : {}),
-          command: rule.command,
-          exitCode,
-          timedOut,
-          outputTail: outputTail || (res.error ? res.error.message : `(exit ${exitCode})`),
-        },
-      };
-    }
+    if (exitCode !== 0 || res.error) return { ok: false, ran, failed: buildFastVerifyFailure(rule, exitCode, timedOut, outputTail || res.error?.message || "") };
     ran.push({ id: rule.id, command: rule.command, exitCode: 0, outputTail });
   }
   return { ok: true, ran };

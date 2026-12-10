@@ -164,10 +164,10 @@ export class FlowActionDrawer {
       if (this.writing) return this.fail("上一次操作仍在处理，请稍后核对任务状态。");
       // The host also fences the actual mutation against the persisted target.
       const current = this.deps.current(true);
-      const stillRunningPause = action.id === "pause"
+      const stillRunningControl = (action.id === "pause" || action.id === "cancel")
         && sameTarget(this.item, current)
         && current.snap?.status === "running";
-      if (!stillRunningPause && (!sameTarget(this.item, current) || revision(current) !== this.version)) {
+      if (!stillRunningControl && (!sameTarget(this.item, current) || revision(current) !== this.version)) {
         return void this.load(current, "任务已变化，未执行。请重新选择并确认。");
       }
     }
@@ -218,7 +218,7 @@ export class FlowActionDrawer {
     const page = this.page!, inner = Math.max(8, width - 4);
     const actions = this.keys(page);
     const estFooter = hintRows([...hints(actions, page, true), "999–999/999"], inner);
-    const bodyHeight = Math.max(6, maxBodyRows - Math.max(0, estFooter.length - 1));
+    const bodyHeight = Math.max(1, maxBodyRows - Math.max(0, estFooter.length - 1));
     const target = this.item, goal = target.snap?.goal || target.snap?.flowId || "";
     const title = page.kind === "confirm" ? "确认操作"
       : page.kind === "output" ? page.action?.label ?? "操作提示" : "任务操作";
@@ -246,10 +246,10 @@ export class FlowActionDrawer {
       content = [page.text];
     }
     const lines = wrap(content, inner);
-    const rows = Math.max(2, bodyHeight - fixed.length);
-    this.maxScroll = Math.max(0, lines.length - rows);
+    const rows = Math.max(0, bodyHeight - fixed.length);
+    this.maxScroll = Math.max(0, lines.length - Math.max(1, rows));
     const start = Math.min(this.scroll, this.maxScroll);
-    const body = [...fixed, ...lines.slice(start, start + rows)];
+    const body = [...fixed, ...lines.slice(start, start + rows)].slice(0, bodyHeight);
     const position = this.maxScroll ? `${start + 1}–${start + rows}/${lines.length}` : "";
     const footer = hintRows([...hints(actions, page, this.maxScroll > 0), position], inner);
     const heading = plain(`${title} · [${target.projectLabel}] ${goal}`).replaceAll("\n", " ");

@@ -261,15 +261,17 @@ export function renderConditioningBlock(input: RenderConditioningBlockInput): st
     : (upstreamHandoff ? [upstreamHandoff] : []);
   lines.push("", allUpstreams.length > 1 ? "## Upstream Handoffs (fan-in branches)" : "## Upstream Handoff");
   if (allUpstreams.length > 0) {
+    const capText = (s: string, max: number) => (mode === "foreground" && s.length > max ? `${s.slice(0, max - 1)}…` : s);
+    const capList = (items: string[], max: number) => (mode === "foreground" && items.length > max ? [...items.slice(0, max), `... (+${items.length - max} more)`] : items);
     const renderSingleUpstream = (ho: HandoffEnvelope, prefix = ""): string[] => [
       `${prefix}fromRole: ${sanitizeConditioningText(ho.nodeId ? `${ho.fromRole} (node=${ho.nodeId})` : ho.fromRole)}`,
       `${prefix}verdict: ${ho.verdict}`,
-      `${prefix}summary: ${sanitizeConditioningText(ho.summary)}`,
-      ...bullets(`${prefix}artifacts:`, ho.artifacts.map((a) => `${a.path} [${a.role}] sha256=${a.sha256}`)),
-      ...(ho.deletedFiles?.length ? bullets(`${prefix}deletedFiles:`, ho.deletedFiles) : []),
-      ...bullets(`${prefix}upstreamClaimedFacts (evidenceRef existence checked; claim content is self-reported — inspect source before trusting completeness):`, ho.verifiedFacts.map((f) => `${f.basis === "executor_inference" ? "[executor_inference] " : ""}${f.claim} (evidence: ${f.evidenceRef}${f.impact ? `; impact: ${f.impact}` : ""})`)),
-      ...(ho.externalSources?.length ? bullets(`${prefix}externalSources (host-observed; re-open URL to audit primary text):`, ho.externalSources.map(formatExternalSource)) : []),
-      ...bullets(`${prefix}openRisks:`, ho.openRisks),
+      `${prefix}summary: ${sanitizeConditioningText(capText(ho.summary, 400))}`,
+      ...bullets(`${prefix}artifacts:`, capList(ho.artifacts.map((a) => `${a.path} [${a.role}] sha256=${a.sha256}`), 12)),
+      ...(ho.deletedFiles?.length ? bullets(`${prefix}deletedFiles:`, capList(ho.deletedFiles, 12)) : []),
+      ...bullets(`${prefix}upstreamClaimedFacts (evidenceRef existence checked; claim content is self-reported — inspect source before trusting completeness):`, capList(ho.verifiedFacts.map((f) => `${f.basis === "executor_inference" ? "[executor_inference] " : ""}${f.claim} (evidence: ${f.evidenceRef}${f.impact ? `; impact: ${f.impact}` : ""})`), 10)),
+      ...(ho.externalSources?.length ? bullets(`${prefix}externalSources (host-observed; re-open URL to audit primary text):`, capList(ho.externalSources.map(formatExternalSource), 10)) : []),
+      ...bullets(`${prefix}openRisks:`, capList(ho.openRisks, 8)),
       ...(ho.verificationScope ? [
         ...bullets(`${prefix}verificationScope.checked:`, ho.verificationScope.checked),
         ...(ho.verificationScope.unchecked?.length ? bullets(`${prefix}verificationScope.unchecked:`, ho.verificationScope.unchecked) : []),

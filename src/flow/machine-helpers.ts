@@ -381,11 +381,12 @@ export function evaluateFlowSettlement(
   next: FlowMachineState, commands: FlowCommand[], nowIso: string, allowActiveOnTargetedResume = false,
 ): void {
   if (next.status !== "running") return;
+  const ignoredAnyLosers = collectIgnorableJoinLosers(next);
   const active = next.nodeOrder.some((id) => {
     const rt = next.nodes[id]!;
     return rt.status === "running" ? !isNodeParked(rt) : rt.status === "ready" ? !hasUnsettledParkedWorkPackages(next, rt) : false;
   });
-  const waitingNodes = next.nodeOrder.filter((id) => next.nodes[id]!.status === "waiting_input");
+  const waitingNodes = next.nodeOrder.filter((id) => !ignoredAnyLosers.has(id) && next.nodes[id]!.status === "waiting_input");
   if (waitingNodes.length > 0 && (!active || (next.spec.policies.pauseOnWaitingInput === "whole_flow" && !allowActiveOnTargetedResume))) {
     suspendRunningNodes(next, commands, "Paused while flow awaits user input.");
     next.status = "waiting_input"; next.reason = formatWaitingNodesReason(next, waitingNodes);
@@ -393,7 +394,6 @@ export function evaluateFlowSettlement(
     return;
   }
   if (active) return;
-  const ignoredAnyLosers = collectIgnorableJoinLosers(next);
   const pick = (st: NodeStatus) => next.nodeOrder.find((id) => !ignoredAnyLosers.has(id) && next.nodes[id]!.status === st);
   const viol = pick("violation"), blocked = pick("blocked"), failed = pick("failed"), cancelled = pick("cancelled");
   if (viol) return settleTerminal(next, commands, nowIso, "violation", next.nodes[viol]!.lastError ?? `Node "${viol}" violated boundaries.`);

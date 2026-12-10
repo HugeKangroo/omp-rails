@@ -150,18 +150,23 @@ function handleFlowResume(ctx: TransitionCtx, event: ResumeEvent): TransitionRes
   const trimmedReply = event.replyText?.trim();
   const gate = validateResumeGates(ctx, event, waitingNodes, trimmedReply);
   if (gate.early) return gate.early;
+  const pause = next.pendingBudgetPause, authPause = next.pendingAuthorization;
+  if (event.revision) {
+    next.status = "running"; next.endedAt = null; next.reason = undefined; delete next.preparingWorktreeGroups;
+    if (pause) beginApprovedSegment(next, nowIso);
+    handleMandateRevised(next, event.revision, commands, nowIso);
+    return ctx.finish();
+  }
   const targetingEarly = validateResumeTargeting(ctx, event, waitingNodes, trimmedReply);
   if (targetingEarly) return targetingEarly;
   const targets = event.targetNodeId ? [event.targetNodeId]
     : next.status === "waiting_input" ? waitingNodes : next.nodeOrder.filter((id) => retryableNode(next.nodes[id]!.status));
   const humanCheck = evaluateResumeHumanNodes(ctx, targets, waitingNodes, trimmedReply);
   if (humanCheck.early) return humanCheck.early;
-  const pause = next.pendingBudgetPause, authPause = next.pendingAuthorization;
   next.status = "running"; next.endedAt = null; next.reason = undefined; delete next.preparingWorktreeGroups;
   if (pause) beginApprovedSegment(next, nowIso);
   const authReplyText = authPause && (gate.authDecision === "approve" || gate.authDecision === "decline_suggest")
     ? applyAuthorizationDecision(next, gate.authDecision, nowIso, commands) : undefined;
-  if (event.revision) { handleMandateRevised(next, event.revision, commands, nowIso); return ctx.finish(); }
   const replyByNode = applyResumeTargets(ctx, event, targets, humanCheck.decisions, trimmedReply, authReplyText ?? trimmedReply, authReplyText);
   syncWorkPackagesOnState(next, nowIso);
   if (event.deferDispatch || event.proxyAnswer) return ctx.finish();
@@ -346,7 +351,7 @@ function handleGraphPatch(ctx: TransitionCtx, event: Extract<FlowEvent, { type: 
     if (rt.status === "ready" && spec && !areNodeDependenciesSatisfied(next, spec)) rt.status = "pending";
   }
   commands.push({ type: "APPEND_BOARD", entry: { kind: "system", speaker: "coordinator", target: "all", text: `动态更新任务图 (+${addedCount} 节点, 跳过 ${patch.skipNodeIds?.length ?? 0} 节点)` } });
-  return settleAndFinish(ctx, true, false);
+  return settleAndFinish(ctx, true, Boolean(patch.skipNodeIds?.length));
 }
 
 const endNode = (next: FlowMachineState, nodeId: string, status: FlowMachineState["nodes"][string]["status"], nowIso: string, lastError: string | null) => {
@@ -433,10 +438,6 @@ export const FLOW_EVENT_HANDLERS: {
     if (ctx.isStale(event.nodeId, event.stageId)) return ctx.unchanged();
     consumeTemporaryGrants(ctx.next, ctx.nowIso, event.nodeId);
     endNode(ctx.next, event.nodeId, "failed", ctx.nowIso, `[supervisor] ${event.reason}`);
-    if (!ctx.next.nodeOrder.some((id) => id !== event.nodeId && ctx.next.nodes[id]!.status === "running")) {
-      ctx.next.status = "aborted_by_supervisor"; ctx.next.endedAt = ctx.nowIso; ctx.next.reason = event.reason;
-      emitTerminalCleanup(ctx.next, ctx.commands); return ctx.finish();
-    }
     return settleAndFinish(ctx);
   },
   NODE_HOST_ERROR: (ctx, event) => { if (ctx.isStale(event.nodeId, event.stageId)) return ctx.unchanged(); handleResilienceRecovery(ctx.next, event.nodeId, event.error, event.retryable, event.currentModel, ctx.commands, ctx.nowIso, Boolean(event.noProgress)); return ctx.finish(); },

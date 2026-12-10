@@ -381,7 +381,11 @@ export class FlowSessionPool implements RoleSessionPoolLike {
     if (!h) return null;
     this.checkedOut.add(k); h.lastUsedMs = Date.now(); return h;
   }
-  releaseWarm(flowId: string, nodeId: string): void { this.checkedOut.delete(poolKey(flowId, nodeId)); }
+  releaseWarm(flowId: string, nodeId: string, discard = false): void {
+    const k = poolKey(flowId, nodeId);
+    this.checkedOut.delete(k);
+    if (discard) { this.handles.delete(k); this.stopSweepTimerIfEmpty(); }
+  }
   putWarm(handle: WarmSessionHandle): void {
     this.checkedOut.delete(handle.key);
     const existing = this.handles.get(handle.key);
@@ -505,36 +509,33 @@ export function createChildSettingsProxy(rawSettings: any): any {
 
 export { extractSessionUsage } from "./session-usage.ts";
 
-export const lastAssistantErroredOrAborted = (session: any): boolean => {
-  const last = session?.getLastAssistantMessage?.();
-  return Boolean(last && (last.stopReason === "error" || last.stopReason === "aborted" || last.errorMessage))
-    || turnFailedOrAborted({ messages: session?.messages });
+export const lastAssistantErroredOrAborted = (session: any, startIndex = 0): boolean => {
+  const msgs: any[] = Array.isArray(session?.messages) ? session.messages : [];
+  if (startIndex === 0 && !msgs.some((m) => m?.role === "assistant")) {
+    const last = session?.getLastAssistantMessage?.();
+    if (last && (last.stopReason === "error" || last.stopReason === "aborted" || last.errorMessage)) return true;
+  }
+  return turnFailedOrAborted({ messages: msgs.slice(Math.max(0, startIndex)) });
 };
 
 export async function rebindWarmSession(input: {
   warmHandle: WarmSessionHandle; allowedTools: readonly string[]; model: any; fallbackLabel: string;
-  shouldHotSwitch: boolean; isBrainEscalation: boolean; cwd: string; disposeWarm: () => Promise<void>;
+  thinkingLevel?: string | null; shouldHotSwitch: boolean; isBrainEscalation: boolean; cwd: string; disposeWarm: () => Promise<void>;
 }): Promise<{ ok: true; modelLabel: string; visionCapable: boolean | null } | { ok: false }> {
-  const { warmHandle, allowedTools, model, fallbackLabel, shouldHotSwitch, isBrainEscalation, cwd, disposeWarm } = input;
+  const { warmHandle, allowedTools, model, fallbackLabel, thinkingLevel, shouldHotSwitch, isBrainEscalation, cwd, disposeWarm } = input;
   const session = warmHandle.session;
-  if (typeof session.setActiveTools === "function") {
-    try { await session.setActiveTools([...allowedTools]); }
-    catch (err) {
-      recordDiagnostic("session:warm_rebind", "Warm session setActiveTools failed; falling back to fresh session", { cwd, error: err });
-      await disposeWarm(); return { ok: false };
-    }
-  }
+  const tryOp = async (op: string, fn: () => Promise<unknown>): Promise<boolean> => {
+    try { await fn(); return true; }
+    catch (err) { recordDiagnostic("session:warm_rebind", `Warm session ${op} failed; falling back to fresh session`, { cwd, error: err }); await disposeWarm(); return false; }
+  };
+  if (typeof session.setActiveTools === "function" && !(await tryOp("setActiveTools", () => session.setActiveTools([...allowedTools])))) return { ok: false };
+  if (thinkingLevel && typeof session.setThinkingLevel === "function" && !(await tryOp("setThinkingLevel", () => session.setThinkingLevel(thinkingLevel)))) return { ok: false };
   let modelLabel = warmHandle.modelLabel;
   if (shouldHotSwitch && model && typeof session.setModel === "function") {
-    try {
-      await session.setModel(model);
-      modelLabel = formatResolvedModelLabel(model, fallbackLabel);
-      warmHandle.modelLabel = modelLabel; warmHandle.modelMeta = extractModelMeta(model);
-      warmHandle.visionCapable = modelSupportsVision(model); warmHandle.escalatedToBrain = isBrainEscalation;
-    } catch (err) {
-      recordDiagnostic("session:warm_rebind", "Warm session setModel failed; falling back to fresh session", { cwd, error: err });
-      await disposeWarm(); return { ok: false };
-    }
+    if (!(await tryOp("setModel", () => session.setModel(model)))) return { ok: false };
+    modelLabel = formatResolvedModelLabel(model, fallbackLabel);
+    warmHandle.modelLabel = modelLabel; warmHandle.modelMeta = extractModelMeta(model);
+    warmHandle.visionCapable = modelSupportsVision(model); warmHandle.escalatedToBrain = isBrainEscalation;
   }
   return { ok: true, modelLabel, visionCapable: warmHandle.visionCapable };
 }

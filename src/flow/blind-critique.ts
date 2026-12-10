@@ -159,7 +159,7 @@ export function evaluateBlindCritiqueTrigger(input: {
     };
   }
   const rt = input.state.nodes[input.nodeSpec.id];
-  const hadRealRetry = Boolean(rt?.lastError) || (rt?.triedModels.length ?? 0) > 1;
+  const hadRealRetry = Boolean(rt?.lastError) || (rt?.triedModels.length ?? 0) > 1 || (rt?.repairRound ?? 0) > 0;
   const mandate = input.store && !input.store.isClosed()
     ? input.store.getMandate(input.state.mandateId) : null;
   const hasNodeContract = Boolean(

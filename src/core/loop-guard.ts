@@ -15,13 +15,14 @@ export interface LoopGuardDecision {
 
 const MUTATE_FILE_TOOLS = new Set(["edit", "apply_patch", "multi_edit", "ast_edit", "write"]);
 const STATIC_READ_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir"]);
-const READONLY_BASH_RE = /^(?:git\s+(?:status|diff|log|show|branch|rev-parse)\b|ls\b|pwd\b|cat\b|head\b|tail\b|wc\b|find\b|rg\b|grep\b|stat\b|file\b|which\b|tree\b)/;
+const READONLY_BASH_RE = /^(?:git\s+(?:status|diff|log|show|branch|rev-parse)\b|ls\b|pwd\b|cat\b|head\b|tail\b|wc\b|find\b|rg\b|grep\b|sort\b|uniq\b|cut\b|tr\b|stat\b|file\b|which\b|tree\b|true\b|:)/;
 
 function isReadOnlyInspectionBash(toolName: string, input: unknown): boolean {
   if (toolName !== "bash") return false;
-  const cmd = String(asRecord(input)?.command ?? "").trim();
-  if (!cmd || /[><`]|&&|\|\||;|\$\(/.test(cmd)) return false;
-  return READONLY_BASH_RE.test(cmd);
+  const cmd = String(asRecord(input)?.command ?? "").replace(/(?:^|\s)2>\/dev\/null(?=\s|$)/g, " ").trim();
+  if (!cmd || /[><`;]|\$\(/.test(cmd)) return false;
+  const segs = cmd.split(/\s*(?:&&|\|\||\|)\s*/).map((s) => s.trim()).filter(Boolean);
+  return segs.length > 0 && segs.every((s) => READONLY_BASH_RE.test(s) && !(s.startsWith("find") && /\s-(?:delete|exec|execdir|ok|okdir)\b/.test(s)));
 }
 const ERROR_LINE_RE = new RegExp(
   "\\b(error|failed|failure|exception|traceback|syntaxerror|typeerror|referenceerror"

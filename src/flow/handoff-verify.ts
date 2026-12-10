@@ -64,7 +64,7 @@ export function collectWorkspaceChangeSets(
   input: CreateHandoffInput, after: ReadonlyMap<string, SnapshotEntry>, observedCalls: readonly ObservedToolCall[], externalConcurrentSet: Set<string>,
 ): WorkspaceChangeSets {
   const candidates = new Set<string>(), deletedSet = new Set<string>(), turnChangedSet = new Set<string>(), explicitRelPaths = new Set<string>();
-  const mutatingCallPaths = new Set(observedCalls.filter((c) => ["write", "edit", "apply_patch", "bash"].includes(c.toolName)).flatMap((c) => c.touchedPaths ?? []).map(normalizeRelPath));
+  const mutatingCallPaths = new Set(observedCalls.filter((c) => ["write", "edit", "apply_patch", "ast_edit", "multi_edit", "bash"].includes(c.toolName)).flatMap((c) => c.touchedPaths ?? []).map(normalizeRelPath));
   const writtenDigestPaths = new Set(observedCalls.flatMap((c) => Object.keys(c.writtenDigests ?? {})).map(normalizeRelPath));
   const readOnlyCallPaths = new Set(observedCalls.filter((c) => ["read", "grep", "glob"].includes(c.toolName)).flatMap((c) => c.touchedPaths ?? []).map(normalizeRelPath));
   const readDigestByPath = new Map<string, string>();
@@ -91,7 +91,7 @@ function mergeBaselineAndPriorChanges(
   input: CreateHandoffInput, after: ReadonlyMap<string, SnapshotEntry>, observedCalls: readonly ObservedToolCall[],
   externalConcurrentSet: Set<string>, writtenDigestPaths: ReadonlySet<string>, sets: WorkspaceChangeSets, absent: (rel: string) => boolean,
 ): void {
-  const hasShellCall = observedCalls.some((c) => !c.isError && ["bash", "eval", "python"].includes(c.toolName));
+  const hasShellCall = observedCalls.some((c) => !c.isError && ["bash", "eval", "python", "ast_edit"].includes(c.toolName));
   if (input.baselineSnapshot) {
     const diff = diffSnapshots(input.baselineSnapshot, after);
     for (const relPath of [...diff.added, ...diff.modified]) {
@@ -243,7 +243,10 @@ export function normalizeAndAssertVerificationScope(
   for (const a of artifacts) if (a.role === "inspected") inspectedDigestMap[a.path] = sets.readDigestByPath.get(a.path) ?? a.sha256;
   for (const [rp, dig] of sets.readDigestByPath) if (!sets.mutatingCallPaths.has(rp)) inspectedDigestMap[rp] = dig;
   for (const rp of sets.readOnlyCallPaths) if (!sets.mutatingCallPaths.has(rp) && !(rp in inspectedDigestMap)) { const dig = input.baselineSnapshot?.get(rp)?.sha256 ?? after.get(rp)?.sha256; if (dig) inspectedDigestMap[rp] = dig; }
-  const defaultVerifierId = input.nodeId?.trim() || input.role.id;
+  const nodeTag = input.nodeId?.trim();
+  const isIndepRole = Boolean(input.role.independentVerification || isRoleReadOnly(input.role) || input.role.exit.requireTestExecution || input.role.exit.requireCommandVerification);
+  const defaultVerifierId = isIndepRole && nodeTag && nodeTag !== input.role.id && !nodeTag.startsWith(`${input.role.id}__`)
+    ? `${input.role.id}__${nodeTag}` : (nodeTag || input.role.id);
   const effAcceptance = getEffectiveMandateAcceptance(mandate, { nodeAcceptance: input.nodeAcceptance });
   const negatedAccPaths = new Set(extractAcceptanceFileRefs(effAcceptance).negated.map((p) => p.toLowerCase()));
   const normalizedChecks = input.verificationScope?.checks
@@ -291,7 +294,7 @@ export function verifyReadyExitContracts(
     const c = consults[ci]!, srcSig = sigOf(c);
     if (consults.slice(ci + 1).some((l) => l.verdict === "ready" && !l.uncoveredItems?.length && !l.verificationChecks?.some((x) => x.status !== "passed") && (c.workPackageId ? l.replacesPackageId === c.workPackageId : (l.targetRole === c.targetRole && Boolean(srcSig) && sigOf(l) === srcSig)))) continue;
     const failedChecks = (c.verificationChecks ?? []).filter((x) => x.status === "failed");
-    if (c.verdict === "rejected" || failedChecks.length > 0) {
+    if (c.verdict === "rejected" || c.verdict === "blocked" || c.verdict === "needs_input" || failedChecks.length > 0) {
       const desc = failedChecks.length > 0 ? failedChecks.map((f) => `${f.id}${f.detail ? ` (${f.detail})` : ""}`).join(", ") : `verdict="${c.verdict}"`;
       throw new Error(`Role "${input.role.id}" cannot submit verdict="ready" while delegated consultation @${c.targetRole} reported unresolved failure(s): ${desc}. Fix and re-verify or submit verdict="blocked" / "rejected".`);
     }

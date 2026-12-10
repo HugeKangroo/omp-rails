@@ -102,24 +102,31 @@ function extractOrderedSemanticTokens(text: string): string[] {
 }
 const sameTokenSeq = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
 
+const NON_REUSABLE_STATUS = new Set(["failed", "blocked", "violation", "cancelled"]);
+const sameTokens = (a: string, b: string): boolean => sameTokenSeq(extractOrderedSemanticTokens(a), extractOrderedSemanticTokens(b));
+
 export function isNodeValidlyReused(state: FlowMachineState, nodeId: string, targetRev: number, verificationCwd?: string): boolean {
   const att = (state.reuseAttestations ?? []).find((a) => a.nodeId === nodeId && a.toRev === targetRev && a.reason.trim().length > 0);
-  if (!att) return false;
-  const rt = state.nodes[nodeId];
-  const ho = rt?.lastHandoff;
+  const rt = att ? state.nodes[nodeId] : undefined;
+  if (!att || !rt || NON_REUSABLE_STATUS.has(rt.status)) return false;
+  const ho = rt.lastHandoff;
+  if (ho && ho.verdict !== "ready") return false;
   const shaEntries = Object.entries(att.artifactShas);
   if (shaEntries.length === 0 && (ho?.externalSources?.length ?? 0) === 0) return false;
-  const checkDir = rt?.worktreePath ?? verificationCwd ?? state.cwd;
+  const checkDir = rt.worktreePath ?? verificationCwd ?? state.cwd;
   for (const [rel, expectedSha] of shaEntries) {
     const okDisk = verifyArtifactDigest(path.resolve(checkDir, rel), { sha256: expectedSha }).ok;
-    const okCommit = !okDisk && Boolean(rt?.commitSha)
-      && verifyCommitPath(state.cwd, rt!.commitSha!, rel, { sha256: expectedSha }) === undefined;
+    const okCommit = !okDisk && Boolean(rt.commitSha)
+      && verifyCommitPath(state.cwd, rt.commitSha!, rel, { sha256: expectedSha }) === undefined;
     if (!okDisk && !okCommit) return false;
   }
   if (att.fromGoal !== undefined && att.toGoal !== undefined) {
-    if (!sameTokenSeq(extractOrderedSemanticTokens(att.fromGoal), extractOrderedSemanticTokens(att.toGoal))) return false;
-    if (!sameTokenSeq(extractOrderedSemanticTokens((att.fromAcceptance ?? []).join("\n")), extractOrderedSemanticTokens((att.toAcceptance ?? []).join("\n")))) return false;
-    if (!sameTokenSeq(extractOrderedSemanticTokens((att.fromConstraints ?? []).join("\n")), extractOrderedSemanticTokens((att.toConstraints ?? []).join("\n")))) return false;
+    const pairs: [string, string][] = [
+      [att.fromGoal, att.toGoal],
+      [(att.fromAcceptance ?? []).join("\n"), (att.toAcceptance ?? []).join("\n")],
+      [(att.fromConstraints ?? []).join("\n"), (att.toConstraints ?? []).join("\n")],
+    ];
+    if (pairs.some(([a, b]) => !sameTokens(a, b))) return false;
   }
   return true;
 }

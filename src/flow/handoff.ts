@@ -73,6 +73,7 @@ export function evaluateRoleBoundaryViolations(input: {
   const isSelfReferenced = (rel: string): boolean =>
     claimedSet.has(rel) || calls.some((c) =>
       (c.touchedPaths ?? []).some((p) => normalizeRelPath(p) === rel)
+      || (!c.isError && c.toolName === "ast_edit" && (c.touchedPaths ?? []).length === 0)
       || (typeof c.command === "string" && (c.command.includes(rel) || c.command.includes(path.basename(rel)))),
     );
   const peerGlobs = input.concurrentPeerWritableGlobs ?? [];

@@ -49,7 +49,7 @@ function extractIndependentBaselineChecks(
       verifiedByPath.delete(rel);
     }
     if (env.verdict !== "ready") continue;
-    const isIndep = isGateEnvelope(env) || Boolean(env.isIndependentVerifier) || independentRoles.has(env.fromRole) || Boolean(env.verificationEvidence?.length && env.artifacts.every((a) => a.role === "inspected"));
+    const isIndep = isGateEnvelope(env) || Boolean(env.isIndependentVerifier) || independentRoles.has(env.fromRole);
     if (isIndep) {
       for (const a of env.artifacts ?? []) if (a.role === "inspected") verifiedByPath.set(normalizeRelPath(a.path), { sha256: a.sha256, verifierId: env.fromRole });
       if (isGateEnvelope(env) || (env.verificationEvidence?.length && env.artifacts.length === 0)) for (const [p, sha] of deliveredPaths) verifiedByPath.set(p, { sha256: sha, verifierId: env.fromRole });
@@ -70,7 +70,7 @@ function extractIndependentBaselineChecks(
       cleaned = Object.keys(filtered).length > 0 ? { ...rest, inputDigests: filtered } : rest;
     }
     seeds.push({ ...cleaned });
-    if (cPath && (!c.verifierId || independentRoles.has(c.verifierId))) hasExplicitCheckForPath.add(cPath);
+    if (cPath && (!c.verifierId || independentRoles.has(c.verifierId) || independentRoles.has(c.verifierId.split("__", 1)[0]!))) hasExplicitCheckForPath.add(cPath);
   }
   for (const [p, info] of verifiedByPath) {
     if (hasExplicitCheckForPath.has(p) || !snapshotSinglePathSync(path.resolve(cwd, p))) continue;

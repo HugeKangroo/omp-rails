@@ -196,11 +196,19 @@ export function applyLivePatchOnState(input: {
   authorizedRoles?: ReadonlyMap<string, RoleSpec>;
   baseRoles: ReadonlyMap<string, RoleSpec>; patchRoles?: ReadonlyMap<string, RoleSpec>;
   isGitRepo: boolean; isRoleReadOnly: (roleId: string) => boolean; nowIso: string;
+  workspaceKind?: "flow" | "shared" | null;
+  hasFlowSandboxEdits?: boolean;
   parkedNodeIds?: ReadonlySet<string>;
   onValidatedDraft?: (draft: FlowMachineState, addedNodeIds: string[], nextSpec: FlowGraphSpec) => void;
 }): { result: LivePatchResult; nextState?: FlowMachineState; commands?: FlowCommand[] } {
   if (isFlowTerminal(input.state.status)) {
     return { result: { patched: false, error: `Flow "${input.flowId}" is already ${input.state.status} and cannot be patched.` } };
+  }
+  if (input.workspaceKind === "flow" && input.hasFlowSandboxEdits && (input.patch.addNodes ?? []).some((n) => n.kind === "merge" && !isWorkPackageNodeSpec(n))) {
+    return { result: { patched: false, invalidGraph: true, error: "Cannot patch a top-level merge node into an active flow-sandbox with edits." } };
+  }
+  if (input.patch.rewireDeps?.some((rw) => !rw || typeof rw.nodeId !== "string" || !rw.nodeId.trim() || !Array.isArray(rw.dependsOn))) {
+    return { result: { patched: false, invalidGraph: true, error: "Invalid patch.rewireDeps entry: each entry requires nodeId and string[] dependsOn." } };
   }
   const liveRoles = input.authorizedRoles ?? input.patchRoles ?? input.baseRoles;
   const revokedAdd = (input.patch.addNodes ?? []).find((n) => (n.kind ?? "role") === "role" && n.role && !liveRoles.has(n.role));

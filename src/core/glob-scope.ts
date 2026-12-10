@@ -73,53 +73,23 @@ function hasBalancedDelimiters(pattern: string): boolean {
   return braceDepth === 0 && !inBracket;
 }
 
-export function validateScopePattern(raw: string): string | null {
-  const trimmed = raw.trim().replaceAll("\\", "/");
-  if (!trimmed) return "Writable scope pattern must be non-empty.";
-  if (trimmed.startsWith("/") || /^[a-zA-Z]:\//.test(trimmed)) {
-    return `Writable scope "${raw}" must be a workspace-relative path/glob.`;
-  }
-  const clean = trimmed.startsWith("!") ? trimmed.slice(1) : trimmed;
-  if (!clean) return `Writable scope "${raw}" cannot be bare negation.`;
-  if (normalizeRelPath(clean).split("/").includes("..")) {
-    return `Writable scope "${raw}" cannot escape workspace via "..".`;
-  }
-  if (!hasBalancedDelimiters(clean)) {
-    return `Writable scope "${raw}" has unbalanced glob braces or character classes.`;
-  }
-  try {
-    new Bun.Glob(clean);
-  } catch (err) {
-    return `Writable scope "${raw}" is not a valid glob (${err instanceof Error ? err.message : String(err)}).`;
-  }
-  return null;
-}
-
 export function validatePermissionGlob(
   raw: string,
-  fieldName: "permissions.writable" | "permissions.protected" = "permissions.writable",
+  fieldName: string = "permissions.writable",
 ): string | null {
   const trimmed = raw.trim().replaceAll("\\", "/");
   if (!trimmed) return `${fieldName} pattern must be non-empty.`;
-  if (trimmed.startsWith("/") || /^[a-zA-Z]:\//.test(trimmed)) {
-    return `${fieldName} "${raw}" must be a workspace-relative path/glob.`;
-  }
+  if (trimmed.startsWith("/") || /^[a-zA-Z]:\//.test(trimmed)) return `${fieldName} "${raw}" must be a workspace-relative path/glob.`;
   const clean = trimmed.startsWith("!") ? trimmed.slice(1) : trimmed;
   if (!clean) return `${fieldName} "${raw}" cannot be bare negation.`;
-  if (normalizeRelPath(clean).split("/").includes("..")) {
-    return `${fieldName} "${raw}" cannot escape workspace via "..".`;
-  }
-  if (!hasBalancedDelimiters(clean)) {
-    return `${fieldName} "${raw}" has unbalanced glob braces or character classes.`;
-  }
-  try {
-    // Compile eagerly so invalid patterns fail at load time instead of silently failing open at runtime.
-    new Bun.Glob(clean);
-  } catch (err) {
-    return `${fieldName} "${raw}" is not a valid glob (${err instanceof Error ? err.message : String(err)}).`;
-  }
+  if (normalizeRelPath(clean).split("/").includes("..")) return `${fieldName} "${raw}" cannot escape workspace via "..".`;
+  if (!hasBalancedDelimiters(clean)) return `${fieldName} "${raw}" has unbalanced glob braces or character classes.`;
+  try { new Bun.Glob(clean); }
+  catch (err) { return `${fieldName} "${raw}" is not a valid glob (${err instanceof Error ? err.message : String(err)}).`; }
   return null;
 }
+
+export const validateScopePattern = (raw: string): string | null => validatePermissionGlob(raw, "Writable scope");
 
 // Prove inclusion for equality, concrete paths and literal recursive subtrees.
 // Sample matches cannot establish that every alternative of a glob is safe.

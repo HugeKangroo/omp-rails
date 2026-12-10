@@ -509,6 +509,7 @@ export function registerEnhanceTools(pi: any, hub: WorkspaceHub, fgWorkflow?: Fo
           parentHandoffId: mandate ? ws.store.getLatestHandoff(mandate.id)?.id ?? null : null,
           verdict: verdict as HandoffVerdict, summary, artifactPaths: asStringArray(params.artifactPaths),
           baselineSnapshot: tracker.getBaselineSnapshot(ws.cwd), baselineConfigSnapshot: tracker.getBaselineConfigSnapshot(ws.cwd),
+          enforceConfigIntegrity: true,
           observedCalls: tracker.getObservedCalls(), verifiedFacts: asVerifiedFacts(params.verifiedFacts),
           verificationScope: parseVerificationScopeParam(params.verificationScope),
           reworkCategory: parseReworkCategoryParam(params.reworkCategory),

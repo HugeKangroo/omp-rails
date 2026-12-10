@@ -1,4 +1,5 @@
 import { recordDiagnostic } from "../core/diagnostics.ts";
+import { diffSnapshots, snapshotConfigIntegrity } from "../core/fs.ts";
 import { appendLoopGuardNotice } from "../core/loop-guard.ts";
 import { execReadOnlySandboxedBash } from "../core/sandbox.ts";
 import { appendObservationNotice, type ToolResultObservationInput } from "../core/tool-observation.ts";
@@ -18,6 +19,10 @@ export async function enforceStageFastVerify(input: {
 }): Promise<void> {
   const { cur } = input;
   if (cur.boundaryViolations.length > 0) return;
+  if (cur.baselineConfigSnap) {
+    const cfgDiff = diffSnapshots(cur.baselineConfigSnap, snapshotConfigIntegrity(cur.stepCtx.cwd));
+    if (cfgDiff.added.length || cfgDiff.modified.length || cfgDiff.deleted.length) return;
+  }
   const outcome = await runProjectFastVerifyChecksAsync({
     cwd: cur.stepCtx.cwd,
     configCwd: cur.stepCtx.projectCwd,
@@ -175,7 +180,7 @@ export function extractSessionHostError(session: any, startIndex = 0): string | 
   };
   const msgs: any[] = Array.isArray(session?.messages) ? session.messages : [];
   const floor = Math.max(0, Math.min(startIndex, msgs.length));
-  if (msgs.length > floor || (msgs.length === 0 && startIndex === 0)) {
+  if (startIndex === 0 && !msgs.some((m) => m?.role === "assistant")) {
     const fromLast = inspectMsg(session?.getLastAssistantMessage?.());
     if (fromLast) return fromLast;
   }

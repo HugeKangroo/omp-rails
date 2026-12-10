@@ -185,16 +185,37 @@ export function evaluateCheckAssertions(input: {
       }
     } else {
       const normCmd = (s: string) => s.toLowerCase().replace(/(^|\s)\.\//g, "$1").trim();
-      const wantCmd = a.command ? normCmd(extractUnderlyingTestCmd(a.command)) : null;
-      if (input.gateStdout !== undefined) {
-        const gKey = input.gateCommand ? normCmd(extractUnderlyingTestCmd(input.gateCommand)) : "";
-        if (!wantCmd || gKey.includes(wantCmd) || normCmd(input.gateCommand ?? "").includes(normCmd(a.command!))) {
-          addGateObservation();
+      const splitExecStmts = (raw: string): string[] => {
+        const out: string[] = []; let cur = "", q: "'" | '"' | null = null, esc = false;
+        for (let i = 0; i < raw.length; i += 1) {
+          const ch = raw[i]!;
+          if (esc) { cur += ch; esc = false; continue; }
+          if (ch === "\\" && q !== "'") { cur += ch; esc = true; continue; }
+          if (q) { if (ch === q) q = null; cur += ch; continue; }
+          if (ch === "'" || ch === '"') { q = ch; cur += ch; continue; }
+          if (ch === "#" && (i === 0 || /\s/.test(raw[i - 1]!))) { while (i < raw.length && raw[i] !== "\n") i += 1; out.push(cur); cur = ""; continue; }
+          if (ch === ";" || ch === "\n" || ch === "|" || (ch === "&" && raw[i + 1] === "&")) {
+            if ((ch === "&" || ch === "|") && raw[i + 1] === ch) i += 1;
+            out.push(cur); cur = ""; continue;
+          }
+          cur += ch;
         }
-      }
+        if (cur) out.push(cur);
+        return out.map((s) => s.trim()).filter((s) => s.length > 0 && !/^(?:echo|printf|true|:)(?:\s|$)/i.test(s));
+      };
+      const matchesCommand = (raw: string): boolean => {
+        if (!wantCmd) return true;
+        const wantRaw = normCmd(a.command!);
+        return splitExecStmts(raw).some((stmt) => {
+          const sKey = normCmd(extractUnderlyingTestCmd(stmt)), sNorm = normCmd(stmt);
+          return sKey.includes(wantCmd) || sNorm.includes(wantRaw);
+        });
+      };
+      const wantCmd = a.command ? normCmd(extractUnderlyingTestCmd(a.command)) : null;
+      if (input.gateStdout !== undefined && matchesCommand(input.gateCommand ?? "")) addGateObservation();
       for (const c of validCalls) {
-        const rawCmd = c.command ?? "", cKey = rawCmd ? normCmd(extractUnderlyingTestCmd(rawCmd)) : "";
-        if (wantCmd && !cKey.includes(wantCmd) && !normCmd(rawCmd).includes(normCmd(a.command!))) continue;
+        const rawCmd = c.command ?? "";
+        if (!matchesCommand(rawCmd)) continue;
         const text = c.outputTail ? `${c.outputSnippet ?? ""}\n${c.outputTail}` : (c.outputSnippet ?? "");
         add(text, c.toolCallId, rawCmd || c.toolName, c.metrics);
       }

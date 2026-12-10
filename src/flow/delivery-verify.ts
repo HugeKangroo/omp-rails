@@ -16,9 +16,9 @@ import { inspectCommitDiff, mismatchedPaths, verifyCommitPath, type CommitRange 
 export function heldDraftNodeId(state: FlowMachineState): string | undefined {
   const pause = getBudgetPause(state);
   if (pause) return pause.kind === "critique" ? pause.nodeId : undefined;
-  return state.pendingInputHeld
-    ? state.nodeOrder.find((id) => state.nodes[id]?.status === "ready" && state.nodes[id]?.lastHandoff)
-    : undefined;
+  if (!state.pendingInputHeld) return undefined;
+  const withFp = state.nodeOrder.find((id) => state.nodes[id]?.status === "ready" && state.nodes[id]?.lastHandoff && state.nodes[id]?.handoffWorkspaceFingerprint !== undefined);
+  return withFp ?? state.nodeOrder.find((id) => state.nodes[id]?.status === "ready" && state.nodes[id]?.lastHandoff);
 }
 
 interface Expectations {

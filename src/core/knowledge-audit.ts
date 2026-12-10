@@ -4,42 +4,13 @@ import { normalizeRelPath, resolveSafeTargetRealpath } from "./fs.ts";
 
 export type KnowledgeAuditSeverity = "error" | "warn" | "info";
 export type KnowledgeAuditCode =
-  | "missing_agents_md"
-  | "agents_md_bloated"
-  | "broken_doc_link"
-  | "root_doc_sprawl"
-  | "skill_missing_frontmatter"
-  | "skill_oversized"
-  | "duplicate_skill_overlap";
+  | "missing_agents_md" | "agents_md_bloated" | "broken_doc_link" | "root_doc_sprawl"
+  | "skill_missing_frontmatter" | "skill_oversized" | "duplicate_skill_overlap";
 
-export interface KnowledgeAuditFinding {
-  severity: KnowledgeAuditSeverity;
-  code: KnowledgeAuditCode;
-  path: string;
-  message: string;
-  suggestion?: string;
-}
-
-export interface ExternalSkillSummary {
-  name: string;
-  description: string;
-  source?: string;
-}
-
-export interface KnowledgeAuditOptions {
-  maxAgentsLines?: number;
-  maxAgentsChars?: number;
-  maxSkillLines?: number;
-  maxRootExtraDocs?: number;
-  compareSkills?: readonly ExternalSkillSummary[];
-}
-
-export interface KnowledgeAuditReport {
-  cwd: string;
-  checkedDocs: number;
-  checkedSkills: number;
-  findings: KnowledgeAuditFinding[];
-}
+export interface KnowledgeAuditFinding { severity: KnowledgeAuditSeverity; code: KnowledgeAuditCode; path: string; message: string; suggestion?: string }
+export interface ExternalSkillSummary { name: string; description: string; source?: string }
+export interface KnowledgeAuditOptions { maxAgentsLines?: number; maxAgentsChars?: number; maxSkillLines?: number; maxRootExtraDocs?: number; compareSkills?: readonly ExternalSkillSummary[] }
+export interface KnowledgeAuditReport { cwd: string; checkedDocs: number; checkedSkills: number; findings: KnowledgeAuditFinding[] }
 
 const STANDARD_ROOT_DOCS = new Set([
   "readme.md", "agents.md", "claude.md", "changelog.md", "changes.md",
@@ -138,185 +109,102 @@ function jaccardOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): { score
   return { score: union > 0 ? shared / union : 0, shared };
 }
 
-/**
- * Zero-LLM-cost deterministic knowledge health audit for any project workspace.
- * Checks AGENTS.md size, broken relative markdown links, root markdown sprawl,
- * and defensive read-only hygiene of any existing .omp/skills/ directory.
- */
-export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOptions = {}): KnowledgeAuditReport {
-  const maxAgentsLines = options.maxAgentsLines ?? 180;
-  const maxAgentsChars = options.maxAgentsChars ?? 14_000;
-  const maxSkillLines = options.maxSkillLines ?? 350;
-  const maxRootExtraDocs = options.maxRootExtraDocs ?? 4;
-  const findings: KnowledgeAuditFinding[] = [];
+type PushFindingFn = (severity: KnowledgeAuditSeverity, code: KnowledgeAuditCode, relPath: string, message: string, suggestion?: string) => void;
 
-  // 1. Check AGENTS.md / CLAUDE.md existence and bloat
-  const agentsAbs = path.join(cwd, "AGENTS.md");
-  const claudeAbs = path.join(cwd, "CLAUDE.md");
+function auditProjectSkills(cwd: string, maxSkillLines: number, compareSkills: readonly ExternalSkillSummary[] | undefined, push: PushFindingFn): number {
+  const skillsRoot = path.join(cwd, ".omp", "skills");
+  const parsed: Array<{ relPath: string; name: string; tokens: Set<string> }> = [];
+  if (!existsSync(skillsRoot)) return 0;
+  let entries: Dirent[] = [];
+  try { entries = readdirSync(skillsRoot, { withFileTypes: true }); } catch { entries = []; }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const e of entries) {
+    if (parsed.length >= MAX_SKILLS_SCAN) break;
+    const skillFile = e.isDirectory() ? path.join(skillsRoot, e.name, "SKILL.md") : null;
+    if (!skillFile || !existsSync(skillFile)) continue;
+    try { if (lstatSync(skillFile).isSymbolicLink()) continue; } catch { continue; }
+    const rel = normalizeRelPath(path.relative(cwd, skillFile)), data = safeReadUtf8(skillFile);
+    if (!data) continue;
+    const fm = parseSkillFrontmatter(data.text);
+    if (!fm) push("warn", "skill_missing_frontmatter", rel, `Project skill ${rel} is missing valid YAML frontmatter (name + description).`, "Add concise name and trigger-focused description, or replace with a deterministic script/doc.");
+    else parsed.push({ relPath: rel, name: fm.name, tokens: tokenizeSkill(fm.name, fm.description) });
+    const lines = data.text.split(/\r?\n/).length;
+    if (lines > maxSkillLines) push("warn", "skill_oversized", rel, `Project skill ${rel} has ${lines} lines (limit ${maxSkillLines}).`, "Extract repeatable logic into scripts/ and bulky details into REFERENCE.md.");
+  }
+  const checkOverlap = (a: { name: string; tokens: Set<string> }, b: { name: string; tokens: Set<string> }): string | null => {
+    const sameName = a.name.toLowerCase() === b.name.toLowerCase();
+    const { score, shared } = jaccardOverlap(a.tokens, b.tokens);
+    return sameName ? "duplicate name" : (shared >= 3 && score >= 0.55 ? `${Math.round(score * 100)}% token overlap` : null);
+  };
+  for (let i = 0; i < parsed.length; i += 1) {
+    for (let j = i + 1; j < parsed.length; j += 1) {
+      const hit = checkOverlap(parsed[i]!, parsed[j]!);
+      if (hit) push("warn", "duplicate_skill_overlap", parsed[j]!.relPath, `Project skill "${parsed[j]!.name}" overlaps heavily with "${parsed[i]!.name}" (${hit}).`, "Merge overlapping skills or replace deterministic steps with a single script.");
+    }
+  }
+  if (compareSkills?.length) {
+    const extParsed = compareSkills.map((s) => ({ ...s, tokens: tokenizeSkill(s.name, s.description) }));
+    for (const proj of parsed) {
+      for (const ext of extParsed) {
+        const hit = checkOverlap(proj, ext);
+        if (hit) { push("warn", "duplicate_skill_overlap", proj.relPath, `Project skill "${proj.name}" overlaps with ${ext.source ?? "external"} skill "${ext.name}" (${hit}).`, "Consolidate or remove duplicate global/project skill to prevent ambiguous triggering."); break; }
+      }
+    }
+  }
+  return parsed.length;
+}
+
+/** Zero-LLM-cost deterministic knowledge health audit for any project workspace. */
+export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOptions = {}): KnowledgeAuditReport {
+  const maxAgentsLines = options.maxAgentsLines ?? 180, maxAgentsChars = options.maxAgentsChars ?? 14_000;
+  const maxSkillLines = options.maxSkillLines ?? 350, maxRootExtraDocs = options.maxRootExtraDocs ?? 4;
+  const findings: KnowledgeAuditFinding[] = [];
+  const push: PushFindingFn = (severity, code, relPath, message, suggestion) => { findings.push({ severity, code, path: relPath, message, ...(suggestion ? { suggestion } : {}) }); };
+
+  const agentsAbs = path.join(cwd, "AGENTS.md"), claudeAbs = path.join(cwd, "CLAUDE.md");
   const agentsData = existsSync(agentsAbs) ? safeReadUtf8(agentsAbs, 1024 * 1024) : null;
   const claudeData = !agentsData && existsSync(claudeAbs) ? safeReadUtf8(claudeAbs, 1024 * 1024) : null;
   if (!agentsData && !claudeData) {
-    findings.push({
-      severity: "info",
-      code: "missing_agents_md",
-      path: "AGENTS.md",
-      message: "No root AGENTS.md found.",
-      suggestion: "Run /coord skill doc-sync to align project structure and propose a lean AGENTS.md map.",
-    });
+    push("info", "missing_agents_md", "AGENTS.md", "No root AGENTS.md found.", "Run /coord skill doc-sync to align project structure and propose a lean AGENTS.md map.");
   } else {
-    const label = agentsData ? "AGENTS.md" : "CLAUDE.md";
-    const data = (agentsData ?? claudeData)!;
-    const lineCount = data.text.split(/\r?\n/).length;
-    const charCount = data.text.length;
+    const label = agentsData ? "AGENTS.md" : "CLAUDE.md", data = (agentsData ?? claudeData)!;
+    const lineCount = data.text.split(/\r?\n/).length, charCount = data.text.length;
     if (lineCount > maxAgentsLines || charCount > maxAgentsChars) {
-      findings.push({
-        severity: "warn",
-        code: "agents_md_bloated",
-        path: label,
-        message: `${label} is ${lineCount} lines (${charCount} chars), exceeding lean budget (${maxAgentsLines} lines / ${maxAgentsChars} chars).`,
-        suggestion: "Trim prose that fails the No-Op Test and move details into single-source docs/ or scripts/.",
-      });
+      push("warn", "agents_md_bloated", label, `${label} is ${lineCount} lines (${charCount} chars), exceeding lean budget (${maxAgentsLines} lines / ${maxAgentsChars} chars).`, "Trim prose that fails the No-Op Test and move details into single-source docs/ or scripts/.");
     }
   }
 
-  // 2. Check root-level markdown sprawl
   try {
     const extraRootDocs = readdirSync(cwd, { withFileTypes: true })
-      .filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".md") && !STANDARD_ROOT_DOCS.has(e.name.toLowerCase()))
-      .map((e) => e.name)
-      .sort();
+      .filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".md") && !STANDARD_ROOT_DOCS.has(e.name.toLowerCase())).map((e) => e.name).sort();
     if (extraRootDocs.length >= maxRootExtraDocs) {
-      findings.push({
-        severity: "warn",
-        code: "root_doc_sprawl",
-        path: ".",
-        message: `${extraRootDocs.length} ad-hoc markdown files at workspace root (${extraRootDocs.slice(0, 6).join(", ")}${extraRootDocs.length > 6 ? ", …" : ""}).`,
-        suggestion: "Consolidate durable documentation into single-source files under docs/ and delete one-off notes.",
-      });
+      push("warn", "root_doc_sprawl", ".", `${extraRootDocs.length} ad-hoc markdown files at workspace root (${extraRootDocs.slice(0, 6).join(", ")}${extraRootDocs.length > 6 ? ", …" : ""}).`, "Consolidate durable documentation into single-source files under docs/ and delete one-off notes.");
     }
   } catch { /* unreadable root handled cleanly */ }
 
-  // 3. Check broken relative markdown links in root & docs/
   const docFiles = collectMarkdownFiles(cwd);
   let linkFindingCount = 0;
   for (const relDoc of docFiles) {
     const read = safeReadUtf8(path.join(cwd, relDoc));
     if (!read) continue;
-    const stripped = stripMarkdownCode(read.text);
-    const seenTargets = new Set<string>();
-    const docDir = path.dirname(path.join(cwd, relDoc));
+    const stripped = stripMarkdownCode(read.text), seenTargets = new Set<string>(), docDir = path.dirname(path.join(cwd, relDoc));
     for (const m of stripped.matchAll(/(?<!!)\[[^\]]+\]\(([^)\s]+)(?:\s+["'][^)]*["'])?\)/g)) {
       if (linkFindingCount >= MAX_LINK_FINDINGS) break;
       const raw = m[1]!.replace(/^<|>$/g, "");
-      if (!raw || raw.startsWith("#") || /^(?:https?:|mailto:|data:|file:|tel:|javascript:)/i.test(raw) || /[<>{}]/.test(raw)) {
-        continue;
-      }
+      if (!raw || raw.startsWith("#") || /^(?:https?:|mailto:|data:|file:|tel:|javascript:)/i.test(raw) || /[<>{}]/.test(raw)) continue;
       const cleanTarget = decodeURIComponent(raw.split("#")[0]!.split("?")[0]!);
       if (!cleanTarget || seenTargets.has(cleanTarget)) continue;
       seenTargets.add(cleanTarget);
       const absTarget = path.resolve(docDir, cleanTarget);
-      const safe = resolveSafeTargetRealpath(cwd, absTarget);
-      if (safe.escapesWorkspace || !existsSync(absTarget)) {
+      if (resolveSafeTargetRealpath(cwd, absTarget).escapesWorkspace || !existsSync(absTarget)) {
         linkFindingCount += 1;
-        findings.push({
-          severity: "error",
-          code: "broken_doc_link",
-          path: relDoc,
-          message: `Broken or out-of-workspace link "${raw}" in ${relDoc}.`,
-          suggestion: "Update or remove the stale reference so agents do not chase missing paths.",
-        });
+        push("error", "broken_doc_link", relDoc, `Broken or out-of-workspace link "${raw}" in ${relDoc}.`, "Update or remove the stale reference so agents do not chase missing paths.");
       }
     }
   }
 
-  // 4. Defensive read-only audit of any existing project .omp/skills/ directory
-  const skillsRoot = path.join(cwd, ".omp", "skills");
-  const parsedSkills: Array<{ relPath: string; name: string; description: string; tokens: Set<string> }> = [];
-  if (existsSync(skillsRoot)) {
-    let entries: Dirent[] = [];
-    try { entries = readdirSync(skillsRoot, { withFileTypes: true }); } catch { entries = []; }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const e of entries) {
-      if (parsedSkills.length >= MAX_SKILLS_SCAN) break;
-      const skillFile = e.isDirectory() ? path.join(skillsRoot, e.name, "SKILL.md") : null;
-      if (!skillFile || !existsSync(skillFile)) continue;
-      try { if (lstatSync(skillFile).isSymbolicLink()) continue; } catch { continue; }
-      const rel = normalizeRelPath(path.relative(cwd, skillFile));
-      const data = safeReadUtf8(skillFile);
-      if (!data) continue;
-      const fm = parseSkillFrontmatter(data.text);
-      if (!fm) {
-        findings.push({
-          severity: "warn",
-          code: "skill_missing_frontmatter",
-          path: rel,
-          message: `Project skill ${rel} is missing valid YAML frontmatter (name + description).`,
-          suggestion: "Add concise name and trigger-focused description, or replace with a deterministic script/doc.",
-        });
-      } else {
-        parsedSkills.push({ relPath: rel, name: fm.name, description: fm.description, tokens: tokenizeSkill(fm.name, fm.description) });
-      }
-      const lines = data.text.split(/\r?\n/).length;
-      if (lines > maxSkillLines) {
-        findings.push({
-          severity: "warn",
-          code: "skill_oversized",
-          path: rel,
-          message: `Project skill ${rel} has ${lines} lines (limit ${maxSkillLines}).`,
-          suggestion: "Extract repeatable logic into scripts/ and bulky details into REFERENCE.md.",
-        });
-      }
-    }
-
-    // Pairwise overlap among project skills
-    for (let i = 0; i < parsedSkills.length; i += 1) {
-      for (let j = i + 1; j < parsedSkills.length; j += 1) {
-        const a = parsedSkills[i]!, b = parsedSkills[j]!;
-        const sameName = a.name.toLowerCase() === b.name.toLowerCase();
-        const { score, shared } = jaccardOverlap(a.tokens, b.tokens);
-        if (sameName || (shared >= 3 && score >= 0.55)) {
-          findings.push({
-            severity: "warn",
-            code: "duplicate_skill_overlap",
-            path: b.relPath,
-            message: `Project skill "${b.name}" overlaps heavily with "${a.name}" (${sameName ? "duplicate name" : `${Math.round(score * 100)}% token overlap`}).`,
-            suggestion: "Merge overlapping skills or replace deterministic steps with a single script.",
-          });
-        }
-      }
-    }
-
-    // Optional overlap check against external/global managed skills
-    if (options.compareSkills?.length) {
-      const extParsed = options.compareSkills.map((s) => ({
-        ...s,
-        tokens: tokenizeSkill(s.name, s.description),
-      }));
-      for (const proj of parsedSkills) {
-        for (const ext of extParsed) {
-          const sameName = proj.name.toLowerCase() === ext.name.toLowerCase();
-          const { score, shared } = jaccardOverlap(proj.tokens, ext.tokens);
-          if (sameName || (shared >= 3 && score >= 0.55)) {
-            findings.push({
-              severity: "warn",
-              code: "duplicate_skill_overlap",
-              path: proj.relPath,
-              message: `Project skill "${proj.name}" overlaps with ${ext.source ?? "external"} skill "${ext.name}" (${sameName ? "duplicate name" : `${Math.round(score * 100)}% token overlap`}).`,
-              suggestion: "Consolidate or remove duplicate global/project skill to prevent ambiguous triggering.",
-            });
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  return {
-    cwd: path.resolve(cwd),
-    checkedDocs: docFiles.length,
-    checkedSkills: parsedSkills.length,
-    findings,
-  };
+  const checkedSkills = auditProjectSkills(cwd, maxSkillLines, options.compareSkills, push);
+  return { cwd: path.resolve(cwd), checkedDocs: docFiles.length, checkedSkills, findings };
 }
 
 export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string {

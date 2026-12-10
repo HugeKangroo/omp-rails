@@ -234,24 +234,37 @@ function validateWriteTarget(cwd: string, rawTarget: string, role: RoleSpec, mod
     return { block: false };
   }
   const subRoot = resolvedBase.relPath;
-  if (subRoot && (subRoot === ".omp" || isConfigIntegrityPath(subRoot))) {
+  if (subRoot && (subRoot.toLowerCase() === ".omp" || isConfigIntegrityPath(subRoot))) {
     return { block: true, reason: `Target "${rawTarget}" overlaps protected host configuration path "${subRoot}".` };
   }
-  if (mode === "stage" && subRoot && isProjectSkillPath(subRoot)) {
+  const skillProbe = (p: string) => (p.toLowerCase() === ".omp/skills" || !isProjectSkillPath(p) ? ".omp/skills/x/SKILL.md" : p);
+  if (mode === "stage" && subRoot && isProjectSkillPath(subRoot) && !hasExplicitSkillWriteGrant(role.permissions, skillProbe(subRoot))) {
     return { block: true, reason: `Target "${rawTarget}" overlaps protected path ".omp/skills/**" for role "${role.id}" (project skills require explicit user approval).` };
+  }
+  const tailSegs = restSegs.slice(staticSegs.length);
+  const fullTargetGlob = tailSegs.length > 0 ? (subRoot ? `${subRoot}/${tailSegs.join("/")}` : tailSegs.join("/")) : (subRoot ? `${subRoot}/**` : "**");
+  const expandedBranches = expandBraceAlternatives(fullTargetGlob);
+  if (!expandedBranches) {
+    return { block: true, reason: `Target "${rawTarget}" uses an unprovable or unbalanced glob pattern for role "${role.id}".` };
+  }
+  const cfgCanaries = [".omp/plugin-overrides.json", ".omp/enhance.yaml", ".omp/enhance.yml", ".omp/roles/x.yaml"];
+  for (const branch of expandedBranches) {
+    if (branch.split("/").includes("..") || (enforceWorkspaceEscape && (branch.startsWith("/") || /^[a-zA-Z]:\//.test(branch)))) {
+      return { block: true, reason: `Target "${rawTarget}" contains parent/root traversal in glob pattern.` };
+    }
+    const bPre = staticPrefixOfGlob(branch);
+    if (bPre.toLowerCase() === ".omp" || isConfigIntegrityPath(bPre) || cfgCanaries.some((c) => matchesGlobList(c, [branch]))) {
+      return { block: true, reason: `Target "${rawTarget}" overlaps protected host configuration path.` };
+    }
+    if (mode === "stage" && (isProjectSkillPath(bPre) || matchesGlobList(".omp/skills/x/SKILL.md", [branch])) && !hasExplicitSkillWriteGrant(role.permissions, skillProbe(bPre))) {
+      return { block: true, reason: `Target "${rawTarget}" overlaps protected path ".omp/skills/**" for role "${role.id}" (project skills require explicit user approval).` };
+    }
   }
   if (!subRoot) {
     if (!hasExplicitBoundary) return { block: false };
     return { block: true, reason: `Role "${role.id}" restricts write paths; "${rawTarget}" must target a bounded subdirectory or file.` };
   }
   if (!hasExplicitBoundary) return { block: false };
-
-  const tailSegs = restSegs.slice(staticSegs.length);
-  const fullTargetGlob = tailSegs.length > 0 ? `${subRoot}/${tailSegs.join("/")}` : `${subRoot}/**`;
-  const expandedBranches = expandBraceAlternatives(fullTargetGlob);
-  if (!expandedBranches) {
-    return { block: true, reason: `Target "${rawTarget}" uses an unprovable or unbalanced glob pattern for role "${role.id}".` };
-  }
   const toProbe = (branch: string): string =>
     branch.split("/").map((s) => (s === "**" ? "__sub__" : s.replace(/\*\*/g, "__sub__").replace(/[*?]/g, "x").replace(/\[[^\]]*\]/g, "x"))).join("/");
   const probes = [...new Set([...expandedBranches.map(toProbe), `${subRoot}/__probe__`])];
@@ -535,7 +548,8 @@ export class TurnTracker {
     const captureTree = event.toolName === "bash" && isCommandObservation({ toolName: event.toolName, ...meta });
     const base = this.snap.cursor?.snapshot ?? this.snap.baseline, edit = Object.hasOwn(WRITE_TOOLS, event.toolName);
     const jobAction = event.toolName === "enhance_job" && effArgs && typeof effArgs === "object" ? String((effArgs as Record<string, unknown>).action ?? "").trim().toLowerCase() : "";
-    const mutating = edit || event.toolName === "bash" || (event.toolName === "enhance_job" && jobAction !== "list" && (jobAction !== "tail" || meta.exitCode !== null));
+    const mutating = edit || event.toolName === "bash" || event.toolName === "eval" || event.toolName === "python"
+      || (event.toolName === "enhance_job" && jobAction !== "list" && (jobAction !== "tail" || meta.exitCode !== null));
     let current: ReadonlyMap<string, SnapshotEntry> | undefined, auditSnapshot: ReadonlyMap<string, SnapshotEntry> | undefined;
     if (mutating && (this.snap.cursor || captureTree || edit)) {
       if (this.snap.cursor) current = this.snap.cursor.refresh(cwd, (after) => { auditSnapshot = after; });

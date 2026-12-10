@@ -63,10 +63,14 @@ function getCompiledGlob(pattern: string): Bun.Glob | null {
   if (compiledGlobCache.size >= MAX_GLOB_CACHE_SIZE) { const old = compiledGlobCache.keys().next().value; if (old !== undefined) compiledGlobCache.delete(old); }
   try { const c = new Bun.Glob(pattern); compiledGlobCache.set(pattern, c); return c; } catch { compiledGlobCache.set(pattern, null); return null; }
 }
+const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 export function matchesGlobList(relPath: string, globs: readonly string[]): boolean {
   if (!globs.length) return false;
-  const norm = normalizeRelPath(relPath);
-  return globs.some((p) => Boolean(getCompiledGlob(p.endsWith("/") && p !== "/" ? `${p.replace(/\/+$/, "")}/**` : p)?.match(norm)));
+  const norm = CASE_INSENSITIVE_FS ? normalizeRelPath(relPath).toLowerCase() : normalizeRelPath(relPath);
+  return globs.some((p) => {
+    const raw = p.endsWith("/") && p !== "/" ? `${p.replace(/\/+$/, "")}/**` : p;
+    return Boolean(getCompiledGlob(CASE_INSENSITIVE_FS ? raw.toLowerCase() : raw)?.match(norm));
+  });
 }
 function expandGitignoreRule(rawRule: string): { globs: string[]; dirGlobs: string[] } {
   let rule = rawRule; const dirOnly = rule.endsWith("/"); if (dirOnly) rule = rule.replace(/\/+$/, "");
@@ -299,7 +303,7 @@ export const computeWorkspaceFingerprint = (cwd: string, options?: SnapshotWorks
 export const hashFileExactSync = (fullPath: string): SnapshotEntry | null => hashFileSync(fullPath, Number.POSITIVE_INFINITY);
 
 export function isConfigIntegrityPath(relPath: string): boolean {
-  const norm = normalizeRelPath(relPath).replace(/^\/+/, "");
+  const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
   return norm === ".omp/plugin-overrides.json"
     || norm === ".omp/enhance.yaml"
     || norm === ".omp/enhance.yml"
@@ -346,9 +350,30 @@ export function diffSnapshots(before: ReadonlyMap<string, SnapshotEntry>, after:
 }
 const tryRealpath = (target: string): string => { try { return realpathSync(target); } catch { return path.resolve(target); } };
 export const resolveWorkspaceRealpath = (cwd: string): string => tryRealpath(path.resolve(cwd));
+const MAX_SYMLINK_HOPS = 40;
 export function resolveSafeTargetRealpath(cwd: string, targetPath: string, preRealCwd?: string): { resolvedPath: string; relPath: string; escapesWorkspace: boolean } {
-  const realCwd = preRealCwd ?? tryRealpath(path.resolve(cwd)), missing: string[] = []; let probe = path.resolve(realCwd, targetPath);
-  while (!existsSync(probe)) { const parent = path.dirname(probe); if (parent === probe) break; missing.unshift(path.basename(probe)); probe = parent; }
+  const realCwd = preRealCwd ?? tryRealpath(path.resolve(cwd)), missing: string[] = [];
+  let probe = path.resolve(realCwd, targetPath), hops = 0;
+  for (;;) {
+    let st: Stats | null = null;
+    try { st = lstatSync(probe); } catch (err: any) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return { resolvedPath: probe, relPath: "", escapesWorkspace: true };
+    }
+    if (st?.isSymbolicLink()) {
+      if (++hops > MAX_SYMLINK_HOPS) return { resolvedPath: probe, relPath: "", escapesWorkspace: true };
+      try {
+        const target = path.resolve(tryRealpath(path.dirname(probe)), readlinkSync(probe));
+        probe = missing.length ? path.join(target, ...missing) : target;
+        missing.length = 0;
+      } catch { return { resolvedPath: probe, relPath: "", escapesWorkspace: true }; }
+      continue;
+    }
+    if (st) break;
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    missing.unshift(path.basename(probe));
+    probe = parent;
+  }
   const anchor = existsSync(probe) ? tryRealpath(probe) : probe, resolvedPath = missing.length ? path.join(anchor, ...missing) : anchor;
   const rawRel = path.relative(realCwd, resolvedPath).replaceAll("\\", "/");
   return { resolvedPath, relPath: normalizeRelPath(rawRel), escapesWorkspace: rawRel === ".." || rawRel.startsWith("../") || path.isAbsolute(rawRel) };

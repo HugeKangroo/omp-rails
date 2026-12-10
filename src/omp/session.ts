@@ -186,14 +186,7 @@ export function createOmpRoleSessionRunner(
                 throw new Error(`Maximum advisory consultations (${MAX_ADVISORY_CONSULTATIONS_PER_STAGE}) per stage reached.`);
               }
               const target = roles?.get(consultId);
-              const baseRole = roles?.get(cur.stepCtx.role.id.split("__", 1)[0]!);
-              const hasTempGrant = Boolean(cur.stepCtx.role.permissions.grantedPaths?.length);
-              const delegatorRole = hasTempGrant && baseRole && isRoleReadOnly(baseRole)
-                ? baseRole
-                : hasTempGrant
-                  ? { ...cur.stepCtx.role, permissions: { ...cur.stepCtx.role.permissions, grantedPaths: undefined } }
-                  : cur.stepCtx.role;
-              const compiled = compileDelegatedAuthority(delegatorRole, target, { allowSameRoleFork: isWp });
+              const compiled = compileDelegatedAuthority(cur.stepCtx.role, target, { allowSameRoleFork: isWp });
               if (!compiled.ok || !target) throw new Error(compiled.ok ? `Unknown delegation target role "${consultId}".` : compiled.reason);
               consultRole = isWp && cur.stepCtx.delegateWorkPackage && cur.stepCtx.nodeId ? target : compiled.effectiveRole;
             }
@@ -335,7 +328,7 @@ export function createOmpRoleSessionRunner(
         const shouldHotSwitch = Boolean(model && warmSwitchCheck?.safe && (!warmSwitchCheck.unchanged || warmHandle.escalatedToBrain || Boolean(overrideModel)));
         const rebound = await rebindWarmSession({
           warmHandle, allowedTools, model, fallbackLabel: stepCtx.modelOverride ?? stepCtx.role.model ?? "default",
-          shouldHotSwitch, isBrainEscalation: Boolean(overrideModel), cwd: stepCtx.cwd,
+          thinkingLevel: stepCtx.role.thinking, shouldHotSwitch, isBrainEscalation: Boolean(overrideModel), cwd: stepCtx.cwd,
           disposeWarm: async () => { await pool?.disposeNode(stepCtx.flowId!, nodeKeyId); await runAsyncWithDiagnostic("session:dispose", "Warm dispose", () => Promise.resolve(warmHandle?.session?.dispose?.()), stepCtx.cwd); },
         });
         if (rebound.ok) {
@@ -537,7 +530,7 @@ export function createOmpRoleSessionRunner(
                 roleId: stepCtx.role.id, ...(stepCtx.nodeId ? { nodeId: stepCtx.nodeId } : {}), stageId, phase: "mid_stage",
               });
             }
-            if (!control.aborted && !isCancelledNow() && !preemptedForRevision && !stalledInfo && !watchdog.wasStalled() && !turnRef.current.fatalViolationAbort && !turnRef.current.authorizationRequest && !turnRef.current.policyBlocked && !turnRef.current.submittedEnvelope && !lastAssistantErroredOrAborted(childSession)) {
+            if (!control.aborted && !isCancelledNow() && !preemptedForRevision && !stalledInfo && !watchdog.wasStalled() && !turnRef.current.fatalViolationAbort && !turnRef.current.authorizationRequest && !turnRef.current.policyBlocked && !turnRef.current.submittedEnvelope && !lastAssistantErroredOrAborted(childSession, turnRef.current.turnStartMessageIndex)) {
               await childSession.prompt(buildMissingHandoffNudge(collectObservedCalls()));
             }
           } catch (err) {
@@ -587,7 +580,7 @@ export function createOmpRoleSessionRunner(
         if ((supervisorAborted && !turnRef.current.submittedEnvelope) || isCancelledNow()) {
           await Promise.allSettled([...turnRef.current.stageStartedJobIds].map(id => cancelJobAsync(stepCtx.store, id)));
         }
-        if (shouldKeepWarm && pool && activeHandle) pool.putWarm(activeHandle); else { if (pool && stepCtx.flowId) pool.releaseWarm(stepCtx.flowId, nodeKeyId); if (activeHandle) activeHandle.disposed = true; await childSession?.dispose?.(); }
+        if (shouldKeepWarm && pool && activeHandle) pool.putWarm(activeHandle); else { if (pool && stepCtx.flowId) pool.releaseWarm(stepCtx.flowId, nodeKeyId, true); if (activeHandle) activeHandle.disposed = true; await childSession?.dispose?.(); }
         cleanupStageTempDir(stageTempDir);
       }
     },

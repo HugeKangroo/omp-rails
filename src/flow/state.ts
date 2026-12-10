@@ -419,7 +419,7 @@ export class FlowRoomManager {
     const actor = opts?.actor ?? "user", speaker = this.actorSpeaker(actor);
     const text = opts?.reason?.trim() || (actor === "user" ? "停止当前协作 Flow" : `由 ${speaker} 中止当前协作 Flow`);
     const controls = [...this.rt.controlStack].reverse();
-    this.exec.pauseRequestedReason = null; this.exec.cancelled = true; this.stopSteerPoll(); this.view.seq += 1;
+    this.exec.pauseRequestedReason = null; this.exec.cancelled = true; this.stopSteerPoll(true); this.view.seq += 1;
     this.insertBeforeRunning({ id: `${actor}-${this.view.seq}-cancel`, side: actor === "user" ? "right" : "left", speaker, badge: "中止", tone: "warning", text, timestamp: new Date().toISOString() });
     run.abort(); await this.abortControls(controls, "cancel");
     if (this.rt.flowAbortController === run) { this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); }
@@ -430,7 +430,7 @@ export class FlowRoomManager {
     const actor = opts?.actor ?? "user", speaker = this.actorSpeaker(actor);
     const prefix = actor === "user" ? "Paused by user" : `Paused by ${actor}`, label = reason?.trim() || prefix;
     this.exec.pauseRequestedReason = label.startsWith(prefix) ? label : `${prefix}: ${label}`;
-    this.stopSteerPoll(); this.rt.flowAbortController?.abort(); this.view.seq += 1;
+    this.stopSteerPoll(true); this.rt.flowAbortController?.abort(); this.view.seq += 1;
     this.insertBeforeRunning({ id: `${actor}-${this.view.seq}-pause`, side: actor === "user" ? "right" : "left", speaker, badge: "⏸ 暂停", tone: "warning", text: `暂停当前协作 Flow（保留现场）：${this.exec.pauseRequestedReason}`, timestamp: new Date().toISOString() });
     await this.abortControls([...this.rt.controlStack].reverse(), "pause");
     this.ui?.clearWidget?.(ctx); this.persist(); this.notify(); return true;

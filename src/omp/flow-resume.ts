@@ -99,7 +99,7 @@ function loadResumeCheckpoint(rc: ResumeCtx): LoadedResume | { early: unknown } 
   if (waitingNow && reqQuestionKey && cp?.waitingQuestionKey && reqQuestionKey !== cp.waitingQuestionKey) {
     return { early: failResume(rc, { staleQuestion: true, expectedQuestionKey: cp.waitingQuestionKey, receivedQuestionKey: reqQuestionKey, status: cp.status, error: `Flow "${targetFlowId}" is waiting on a different question (${cp.waitingQuestionKey}); stale answer for ${reqQuestionKey} rejected.` }) };
   }
-  if (direct && waitingNow) throw new Error("请在主会话对话中回复待答问题。");
+  if (direct && waitingNow && cp?.status !== "cancelled") throw new Error("请在主会话对话中回复待答问题。");
   return { cp, confirmed, persistedMachine, waitingNow, ...deriveWaitingTargets(persistedMachine, rawNodeId) };
 }
 
@@ -248,7 +248,7 @@ function validatePauseAndNodeGates(rc: ResumeCtx, loaded: LoadedResume, turn: Re
   if (authPause && !authSuperseded && (authorizationDecision(persistedMachine!, effectiveReplyText, reqNodeId) === "unclear" || (!rc.direct && !authorizeAuthorizationTool(rc.hub, rc.targetFlowId, rc.ctx, { action: "resume", reply: rc.msg ?? effectiveReplyText })))) {
     return rc.toolResult({ started: false, resumed: false, held: true, awaitingUserReply: true, flowId: rc.targetFlowId, status: "waiting_input", reason: "外部授权暂停中。请明确回复「放行本次操作」、「仅给建议不执行」或「取消任务」。未启动新阶段。" });
   }
-  if (waitingNow && !effectiveReplyText && !authSuperseded) {
+  if (waitingNow && !effectiveReplyText && !authSuperseded && !(rc.direct && cp?.status === "cancelled")) {
     return failResume(rc, { requiresReply: true, status: cp?.status ?? "waiting_input", error: `Flow "${rc.targetFlowId}" is waiting for user input; pass the user's explicit non-empty reply in message before resuming.` });
   }
   return validateMachineNodeResume(rc, loaded, effectiveReplyText, steer, replySteerIds, consumedKey);
@@ -296,6 +296,7 @@ async function commitAndDispatchResume(rc: ResumeCtx, loaded: LoadedResume, turn
       ...(!confirmed?.human && !isPartialBatch && waitingNow && consumedKey ? { waitingConsumedTurnKey: consumedKey } : {}),
       ...(isPartialBatch ? { preExistingWaitingIds: otherWaitingIds } : {}),
       ...(waitingNow && !proxyTurn && !humanDecision && replySteerIds.length ? { roleReplySteerIds: replySteerIds } : {}),
+      ...(!direct && !proxyTurn ? { onResumed: () => { hub.inputSync.resolveClarifyingInputs(sid, targetFlowId, "supplement"); } } : {}),
     });
     hub.syncGlobalUi(ctx, originWs);
     const dec = decorateFlowDeliveryPayload({ ...(res as object), ...(targetWs.trustNotice ? { trustNotice: targetWs.trustNotice } : {}) });
