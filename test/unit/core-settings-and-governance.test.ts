@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { findProjectSpecPath, inspectChangedGovernance, isGovernanceSensitivePath, isSpecDocPath } from "../../src/core/doc-governance.ts";
-import { auditProjectKnowledge } from "../../src/core/knowledge-audit.ts";
+import { auditProjectKnowledge, summarizeKnowledgeMaintenanceHint } from "../../src/core/knowledge-audit.ts";
 import { isReadOnlyInspectionBash, StageLoopGuard } from "../../src/core/loop-guard.ts";
 import { buildProjectOrientation } from "../../src/core/orientation.ts";
 import { DEFAULT_SETTINGS, getRigorPolicy, loadRailsSettings, resolveModelSpec } from "../../src/core/settings.ts";
@@ -266,6 +266,58 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       const onlySpec = inspectChangedGovernance({ cwd: dir, changedFiles: ["docs/SPEC.md"], isProjectTrusted: true });
       expect(onlySpec.sensitiveFiles).toEqual(["docs/SPEC.md"]);
       expect(onlySpec.specHint).toBeUndefined();
+
+      // Unified 2-layer living-doc audit: root SPEC.md is allowed (not sprawl), scanned for dead links,
+      // oversized living docs trigger doc_oversized + maintenance hint, while dated/archive snapshots are skipped:
+      writeFileSync(path.join(dir, "AGENTS.md"), "# Map\n");
+      writeFileSync(path.join(dir, "SPEC.md"), `# Spec\nSee [missing](docs/spec/missing.md)\n${"line\n".repeat(305)}`);
+      writeFileSync(path.join(dir, "README.md"), `# Readme\n${"line\n".repeat(405)}`);
+      mkdirSync(path.join(dir, "docs", "spec"), { recursive: true });
+      mkdirSync(path.join(dir, "docs", "archive"), { recursive: true });
+      writeFileSync(path.join(dir, "docs", "spec", "auth.md"), `# Auth\n${"line\n".repeat(405)}`);
+      writeFileSync(path.join(dir, "docs", "guide.md"), `# Guide\n${"line\n".repeat(505)}`);
+      writeFileSync(path.join(dir, "docs", "review-2026-12-04.md"), `# History\n${"line\n".repeat(520)}`);
+      writeFileSync(path.join(dir, "docs", "archive", "legacy.md"), `# Old\n${"line\n".repeat(520)}`);
+      writeFileSync(path.join(dir, "extra1.md"), "1\n");
+      writeFileSync(path.join(dir, "extra2.md"), "2\n");
+      writeFileSync(path.join(dir, "extra3.md"), "3\n");
+
+      const audit = auditProjectKnowledge(dir);
+      expect(audit.findings.some((f) => f.code === "root_doc_sprawl")).toBe(false);
+      expect(audit.findings.some((f) => f.code === "broken_doc_link" && f.path === "SPEC.md")).toBe(true);
+      const oversized = audit.findings.filter((f) => f.code === "doc_oversized").map((f) => f.path).sort();
+      expect(oversized).toEqual(["README.md", "SPEC.md", "docs/guide.md", "docs/spec/auth.md"]);
+      expect(summarizeKnowledgeMaintenanceHint(audit)).toContain("doc_oversized(4)");
+
+      // Regression fixes: (1) >256KB giant SPEC still flags doc_oversized; (2) 65 archived/dated docs cannot starve docs/SPEC.md;
+      // (3) lowercase spec.md returns real on-disk case & appears in orientation; (4) internal symlink SPEC.md -> docs/SPEC.md is not double-audited:
+      const edgeDir = mkdtempSync(path.join(tmpdir(), "rails-v2-spec-edge-"));
+      try {
+        mkdirSync(path.join(edgeDir, "docs", "archive"), { recursive: true });
+        for (let i = 0; i < 65; i += 1) {
+          writeFileSync(path.join(edgeDir, "docs", "archive", `old-${String(i).padStart(2, "0")}.md`), "[dead](nope.md)\n");
+        }
+        writeFileSync(path.join(edgeDir, "docs", "review-2026-12-01.md"), "[dead](old-v1.md)\n");
+        writeFileSync(path.join(edgeDir, "docs", "SPEC.md"), `${"x".repeat(270 * 1024)}\n`);
+        symlinkSync(path.join(edgeDir, "docs", "SPEC.md"), path.join(edgeDir, "SPEC.md"));
+        const edgeAudit = auditProjectKnowledge(edgeDir);
+        const hugeFindings = edgeAudit.findings.filter((f) => f.code === "doc_oversized");
+        expect(hugeFindings.length).toBe(1);
+        expect(hugeFindings[0]!.path).toBe("docs/SPEC.md");
+        expect(hugeFindings[0]!.message).toContain("KB");
+        expect(edgeAudit.findings.some((f) => f.code === "broken_doc_link")).toBe(false);
+
+        const lowerDir = mkdtempSync(path.join(tmpdir(), "rails-v2-spec-lower-"));
+        try {
+          writeFileSync(path.join(lowerDir, "spec.md"), "# Lowercase Spec\n");
+          expect(findProjectSpecPath(lowerDir)).toBe("spec.md");
+          expect(buildProjectOrientation(lowerDir)).toContain("spec.md");
+        } finally {
+          rmSync(lowerDir, { recursive: true, force: true });
+        }
+      } finally {
+        rmSync(edgeDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });

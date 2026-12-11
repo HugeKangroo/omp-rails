@@ -42,7 +42,7 @@ flowchart TB
 - **冲突与非 Git 降级**：
   - 并行写分支在汇合时执行真实 `git merge --no-ff`；遇冲突立即 `git merge --abort` 保留上游分支并回报冲突文件列表，绝不静默覆盖；当通过 `extend` 追加依赖冲突分支的写步骤时，自动启用 `allowConflictWorktree` 把带冲突标记的工作树交给专员显式解决并经 `fastVerify` 验证。
   - 非 Git 目录自动降级为写步骤顺序执行（读步骤仍可并行），并通过 [fs-diff.ts](../src/runner/fs-diff.ts) 轻量前后快照精确识别变更文件并保存写前快照，照常触发 `fastVerify`、零历史盲审、治理高亮与 `undo`/`discard` 还原。
-- **治理高亮、需求真源引导与防污染**：`dag_apply(action="preview")` 自动经 `inspectChangedGovernance` 检查是否触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 及 `docSyncRules` 漂移，要求人工明确同意后才写回；若项目存在 `SPEC.md` / `docs/SPEC.md`，前台每轮自动附带 1 行路径指针（零全文灌入）、零历史盲审自动对照该需求真源核查，代码改动未同步更新时预览自动提醒（尚无该文档且多文件改动时轻提示按需沉淀初稿）。
+- **治理高亮、两层活文档防膨胀、需求真源引导与防污染**：`dag_apply(action="preview")` 自动经 `inspectChangedGovernance` 检查是否触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 及 `docSyncRules` 漂移，要求人工明确同意后才写回；若项目存在 `SPEC.md` / `docs/SPEC.md`，前台每轮自动附带 1 行路径指针（零全文灌入、索引型文档按需只读相关 `docs/spec/*.md`）、零历史盲审自动对照该需求真源核查，代码改动未同步更新时预览自动提醒（尚无该文档且多文件改动时轻提示按需沉淀初稿）；`project_audit` 统一按两层渐进阈值监控 `AGENTS.md` / `SPEC.md` / 活文档膨胀（自动跳过归档与历史日期快照）。
 
 ---
 
@@ -62,4 +62,4 @@ flowchart TB
 ## 4. 明确边界与待验证项
 
 1. **安全与宿主信任边界**：Git worktree 隔离能防止模型误改主目录，但不构成对抗恶意 Shell 命令的 OS 沙箱；因后台写子会话在无 UI 下启用了 `autoApprove: true`，交互式 `--approval-mode` 弹窗不会拦停后台子步骤的工具调用，且实测 OMP `19.4.9` 宿主 `ctx.isProjectTrusted()` 目前恒返回 `true`。处理不可信代码时**必须**依赖 OMP `tools.approval.*` 显式拒绝策略或外部 OS 容器/沙箱。所有后台子会话均恒定禁用 MCP（`enableMCP: false`）；当宿主将 `isProjectTrusted` 设为 `false` 时，插件按 fail-closed 原则自动跳过 `.omp/plugin-overrides.json`、`fastVerifyCommands` 与项目级 `.omp/agents/*.md`。
-2. **实盘云端评测尚缺**：当前单测与 `check:e2e` 7 场景真实 OMP RPC 门禁均使用本地确定性回环模型（零 API 费用）；不同云端真实模型（含纯 Flash 次级模型）在 `fast`/`balanced`/`strict` 下的实际完成率与费用仍需用户授权计费后对照实测。
+2. **实盘云端评测尚缺**：当前单测与 `check:e2e` 8 场景真实 OMP RPC 门禁均使用本地确定性回环模型（零 API 费用）；不同云端真实模型（含纯 Flash 次级模型）在 `fast`/`balanced`/`strict` 下的实际完成率与费用仍需用户授权计费后对照实测。

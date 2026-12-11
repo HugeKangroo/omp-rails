@@ -100,7 +100,7 @@ function registerDiagnosticCommands(
   });
 
   pi.registerCommand("audit", {
-    description: "执行零成本项目知识库只读体检（AGENTS.md / 文档死链 / .omp/skills / .omp/agents）",
+    description: "执行零成本项目知识库只读体检（AGENTS.md / SPEC.md 与活文档膨胀 / 死链 / .omp/skills / .omp/agents）",
     handler: async (_args: string, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd();
       const text = formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd)));

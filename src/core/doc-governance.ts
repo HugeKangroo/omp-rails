@@ -39,7 +39,8 @@ export function findProjectSpecPath(cwd: string): string | null {
   for (const rel of SPEC_CANDIDATES) {
     const abs = path.join(cwd, rel);
     if (!pathStat(abs, true)?.isFile()) continue;
-    if (!resolveSafeTargetRealpath(cwd, abs).escapesWorkspace) return rel;
+    const safe = resolveSafeTargetRealpath(cwd, abs);
+    if (!safe.escapesWorkspace && safe.relPath) return safe.relPath;
   }
   return null;
 }

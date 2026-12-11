@@ -362,7 +362,7 @@ function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof mak
   return {
     name: "project_audit",
     label: "Project Knowledge Audit",
-    description: "Zero-LLM-cost read-only audit of AGENTS.md, markdown links, root doc sprawl, .omp/skills, and .omp/agents hygiene.",
+    description: "Zero-LLM-cost read-only audit of AGENTS.md, SPEC.md & 2-layer living-doc bloat, markdown links, root doc sprawl, .omp/skills, and .omp/agents hygiene.",
     parameters: kit.obj({}, []),
     execute: async (_id: string, _params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd();

@@ -38,7 +38,7 @@ omp
   子代理遇到必须由人决定的业务分歧时会停下并保留 worktree 现场，由总 Agent 在主对话用人话问你；你答复后在原 worktree 上干净续跑。
 - **项目知识库与需求真源（`SPEC.md` / `docs/SPEC.md`）主动引导**：
   > “帮我体检一下这个项目的文档和规范有没有漂移或堆积。” / “按我们刚聊的起草一份精简版 `docs/SPEC.md`。”
-  零模型费用扫描 `AGENTS.md` 膨胀、Markdown 死链、根目录野文档、`.omp/skills/` 与 `.omp/agents/` 卫生；若项目存在 `SPEC.md` / `docs/SPEC.md`（仅记目标、非目标、功能与可观察验收，版本交给 Git），总 Agent 每轮自动感知路径指针、在改功能前主动核对冲突并在交付预览时提醒同步，后台零历史盲审也会自动对照它把关；若项目尚无该文档，多文件功能交付预览时会轻提示一次是否沉淀初稿。任何触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`.omp/agents/**`、`.omp/skills/**` 或 `.omp/plugin-overrides.json` 的改动在写回预览时都会自动高亮提醒，杜绝私自篡改。
+  零模型费用扫描 `AGENTS.md` 与活文档两层渐进防膨胀（超行数预算提醒按「第 1 层薄索引 + 第 2 层 `docs/spec/*.md` / `docs/*.md`」拆分，自动跳过归档与带日期历史快照）、Markdown 死链、根目录野文档、`.omp/skills/` 与 `.omp/agents/` 卫生；若项目存在 `SPEC.md` / `docs/SPEC.md`（仅记目标、非目标、功能与可观察验收，版本交给 Git），总 Agent 每轮自动感知路径指针、在改功能前按需核对冲突并在交付预览时提醒同步，后台零历史盲审也会自动对照它把关；若项目尚无该文档，多文件功能交付预览时会轻提示一次是否沉淀初稿。任何触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**` 或 `.omp/plugin-overrides.json` 的改动在写回预览时都会自动高亮提醒，杜绝私自篡改。
 
 ### 日常沟通 5 个顺手习惯（少返工、让各类模型都更稳）
 
@@ -91,5 +91,5 @@ omp
 
 ```sh
 bun run check          # typecheck + check:loc（3 层单向/零循环）+ check:quality + test/unit
-bun run check:e2e      # 零 API 费用真实 omp/19.4.9 RPC 7 场景发布门禁（含 bun pm pack 洁净室验装）
+bun run check:e2e      # 零 API 费用真实 omp/19.4.9 RPC 8 场景发布门禁（含 bun pm pack 洁净室验装）
 ```

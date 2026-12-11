@@ -9,18 +9,14 @@ const MAX_DIRTY_LINES = 8;
 const MAX_MANIFEST_READ_BYTES = 64 * 1024;
 
 const KEY_ENTRY_FILES = [
-  "AGENTS.md", "CLAUDE.md", "SPEC.md", "docs/SPEC.md", "README.md",
+  "AGENTS.md", "CLAUDE.md", "SPEC.md", "spec.md", "docs/SPEC.md", "docs/spec.md", "README.md",
   "package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod",
   "Makefile", "CMakeLists.txt", "Dockerfile", "docker-compose.yml", "compose.yaml",
 ] as const;
 
 function readSmallUtf8(absPath: string, entry: SnapshotEntry | undefined): string | null {
   if (!entry || entry.byteSize > MAX_MANIFEST_READ_BYTES) return null;
-  try {
-    return readFileSync(absPath, "utf8");
-  } catch {
-    return null;
-  }
+  try { return readFileSync(absPath, "utf8"); } catch { return null; }
 }
 
 function detectPackageScripts(cwd: string, baseline: ReadonlyMap<string, SnapshotEntry>): string | null {
@@ -67,12 +63,7 @@ function detectPyprojectTools(cwd: string, baseline: ReadonlyMap<string, Snapsho
 function readGitQuickStatus(cwd: string): string | null {
   if (!existsSync(path.join(cwd, ".git"))) return null;
   try {
-    const out = execFileSync("git", ["status", "--short", "--branch"], {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 800,
-    }).trimEnd();
+    const out = execFileSync("git", ["status", "--short", "--branch"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 800 }).trimEnd();
     if (!out) return null;
     const lines = out.split("\n").filter(Boolean);
     const branch = (lines[0] ?? "").replace(/^##\s*/, "").trim();
@@ -81,15 +72,10 @@ function readGitQuickStatus(cwd: string): string | null {
     const shown = dirty.slice(0, MAX_DIRTY_LINES).map((l) => l.trim());
     const more = dirty.length > shown.length ? ` (+${dirty.length - shown.length} more)` : "";
     return `Git: ${branch || "repo"} (${dirty.length} dirty: ${shown.join(", ")}${more})`;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
-export function buildWorkspaceOrientation(
-  cwd: string,
-  baseline: ReadonlyMap<string, SnapshotEntry>,
-): string {
+export function buildWorkspaceOrientation(cwd: string, baseline: ReadonlyMap<string, SnapshotEntry>): string {
   if (baseline.size === 0) return "Workspace orientation: empty directory (0 files).";
 
   const dirCounts = new Map<string, number>();
@@ -116,9 +102,7 @@ export function buildWorkspaceOrientation(
   const sortedRootFiles = rootFiles.sort((a, b) => a.localeCompare(b));
   const combinedEntries = [...sortedDirs, ...sortedRootFiles];
   const shownEntries = combinedEntries.slice(0, MAX_TOP_ENTRIES);
-  const moreEntries = combinedEntries.length > shownEntries.length
-    ? `, +${combinedEntries.length - shownEntries.length} more`
-    : "";
+  const moreEntries = combinedEntries.length > shownEntries.length ? `, +${combinedEntries.length - shownEntries.length} more` : "";
 
   const topTypes = [...extCounts.entries()]
     .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
@@ -142,9 +126,7 @@ export function buildWorkspaceOrientation(
     ...(gitLine ? [`- ${gitLine}`] : []),
   ];
   const joined = lines.join("\n");
-  return joined.length <= MAX_ORIENTATION_CHARS
-    ? joined
-    : `${joined.slice(0, MAX_ORIENTATION_CHARS - 16)}\n... (truncated)`;
+  return joined.length <= MAX_ORIENTATION_CHARS ? joined : `${joined.slice(0, MAX_ORIENTATION_CHARS - 16)}\n... (truncated)`;
 }
 
 const SCAN_SKIP_DIRS = new Set([".git", "node_modules", ".omp-rails", "dist", "build", ".next", "__pycache__", ".venv"]);

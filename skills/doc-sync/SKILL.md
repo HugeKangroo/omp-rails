@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 Follow the first-principles knowledge hierarchy:
 1. **Reproducible scripts & config first** (`scripts/`, `.omp/plugin-overrides.json` `fastVerifyCommands` / `docSyncRules`) for any repeatable check or transformation.
-2. **Single-source docs second** (`docs/`), one canonical home per topic; separate design conventions from verified facts.
+2. **Two-layer single-source docs second** (`README.md`, `SPEC.md`/`docs/SPEC.md`, `docs/`): one canonical home per topic, current truth only; stay single-file when small, split into 2 layers (lean Layer-1 index + focused Layer-2 topic/domain docs, never 3+ layers) once oversized; separate conventions from verified facts.
 3. **Lean `AGENTS.md` map third** (strict line budget, hard boundaries + trigger pointers only; delete any sentence that fails the No-Op Test).
 4. **Do NOT auto-generate Skills by default.** Only propose a `.omp/skills/**` entry when the user explicitly requests a recurring, non-scriptable interactive SOP and after checking for overlap.
 
@@ -24,14 +24,14 @@ Keep unrelated working-tree changes outside the task. Never write unverified ass
 ## Mode B · Protected Governance & Spec Proposal (`AGENTS.md`, `CLAUDE.md`, `SPEC.md`, `docs/SPEC.md`, `docs/spec/**`, `.omp/agents/**`, `.omp/skills/**`, `.omp/plugin-overrides.json`)
 
 Use proposal-only review for every protected instruction, intent-spec, agent/skill, or override file.
-- For `SPEC.md` / `docs/SPEC.md`: keep only human-aligned goals, non-goals, observable behavior & acceptance criteria, global invariants, status (`verified` vs `planned`), and brief decision changelog (no implementation `How` details; rely on Git history for versioning, never `v1.md`/`v2.md` duplicates).
+- For `SPEC.md` / `docs/SPEC.md`: keep only human-aligned goals, non-goals, observable behavior & acceptance criteria, global invariants, status (`verified` vs `planned`), and brief decision changelog (no implementation `How` details; rely on Git history for versioning, never `v1.md`/`v2.md` duplicates; once > ~300 lines, keep the top `SPEC.md` as a thin goals/invariants/module index linking `docs/spec/<domain>.md`).
 - For `AGENTS.md` / `CLAUDE.md`: propose an instruction only when it applies across future tasks and is backed by a verified file path, script, or command output.
 - Revise, merge, or prune existing instructions first; keep one-off findings in the task report.
 - Present the smallest unified diff via `dag_apply(action="preview")` or in chat with concrete evidence. Wait for explicit user approval before applying.
 
 ## Mode C · Controlled Project Bootstrap & Health Remediation
 
-When initializing governance for a project or fixing `project_audit` findings (missing/bloated `AGENTS.md`, broken links, root doc sprawl, duplicate skills or project agents):
+When initializing governance for a project or fixing `project_audit` findings (missing/bloated `AGENTS.md`, `doc_oversized` monolith docs, broken links, root doc sprawl, duplicate skills or project agents):
 1. Inspect existing directory layout, scripts, docs, and `project_audit` findings read-only.
 2. Ask at most 1 concise alignment question (with short options) if project boundaries, canonical doc folders, or verification commands are ambiguous.
 3. Propose a minimal, evidence-backed plan covering: (a) repeatable scripts / optional `fastVerifyCommands` & `docSyncRules`, (b) single-source doc consolidation or dead-link fixes, and (c) a lean `AGENTS.md` routing map. Present unified diffs for every protected target and wait for explicit user approval before applying.

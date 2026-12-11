@@ -4,21 +4,21 @@ import { normalizeRelPath, resolveSafeTargetRealpath } from "./paths.ts";
 
 export type KnowledgeAuditSeverity = "error" | "warn" | "info";
 export type KnowledgeAuditCode =
-  | "missing_agents_md" | "agents_md_bloated" | "broken_doc_link" | "root_doc_sprawl"
+  | "missing_agents_md" | "agents_md_bloated" | "broken_doc_link" | "root_doc_sprawl" | "doc_oversized"
   | "skill_missing_frontmatter" | "skill_oversized" | "duplicate_skill_overlap"
   | "agent_missing_frontmatter" | "agent_oversized" | "duplicate_agent_overlap";
 
 export interface KnowledgeAuditFinding { severity: KnowledgeAuditSeverity; code: KnowledgeAuditCode; path: string; message: string; suggestion?: string }
 export interface ExternalSkillSummary { name: string; description: string; source?: string }
-export interface KnowledgeAuditOptions { maxAgentsLines?: number; maxAgentsChars?: number; maxSkillLines?: number; maxAgentDefLines?: number; maxRootExtraDocs?: number; compareSkills?: readonly ExternalSkillSummary[] }
+export interface KnowledgeAuditOptions { maxAgentsLines?: number; maxAgentsChars?: number; maxSpecLines?: number; maxEntryDocLines?: number; maxDocLines?: number; maxSkillLines?: number; maxAgentDefLines?: number; maxRootExtraDocs?: number; compareSkills?: readonly ExternalSkillSummary[] }
 export interface KnowledgeAuditReport { cwd: string; checkedDocs: number; checkedSkills: number; checkedAgents: number; findings: KnowledgeAuditFinding[] }
 
 const STANDARD_ROOT_DOCS = new Set([
-  "readme.md", "agents.md", "claude.md", "changelog.md", "changes.md",
+  "readme.md", "agents.md", "claude.md", "spec.md", "changelog.md", "changes.md",
   "history.md", "license.md", "contributing.md", "code_of_conduct.md",
   "security.md", "todo.md",
 ]);
-const SKIP_DOC_DIRS = new Set(["evidence", "node_modules", ".git", ".omp-rails", "dist", "build"]);
+const SKIP_DOC_DIRS = new Set(["archive", "adr", "adrs", "evidence", "node_modules", ".git", ".omp-rails", "dist", "build"]);
 const STOPWORDS = new Set([
   "the", "and", "for", "with", "from", "into", "that", "this", "when", "use", "using",
   "used", "your", "our", "all", "any", "not", "can", "will", "should", "must", "only",
@@ -29,54 +29,59 @@ const MAX_DOCS_SCAN = 60;
 const MAX_SKILLS_SCAN = 50;
 const MAX_LINK_FINDINGS = 40;
 
-function safeReadUtf8(filePath: string, maxBytes = MAX_DOC_BYTES): { text: string; byteSize: number } | null {
+function readFileCapped(filePath: string, maxBytes = MAX_DOC_BYTES): { text?: string; byteSize: number } | null {
   try {
     const st = statSync(filePath);
-    if (!st.isFile() || st.size > maxBytes) return null;
-    return { text: readFileSync(filePath, "utf8"), byteSize: st.size };
-  } catch {
-    return null;
-  }
+    if (!st.isFile()) return null;
+    return st.size > maxBytes ? { byteSize: st.size } : { text: readFileSync(filePath, "utf8"), byteSize: st.size };
+  } catch { return null; }
 }
 
+function safeReadUtf8(filePath: string, maxBytes = MAX_DOC_BYTES): { text: string; byteSize: number } | null {
+  const res = readFileCapped(filePath, maxBytes);
+  return res?.text !== undefined ? { text: res.text, byteSize: res.byteSize } : null;
+}
+
+const isArchivedSnapshotDoc = (lower: string): boolean =>
+  !lower.startsWith("docs/spec/")
+  && (/(?:^|\/)(?:archive|adr|adrs|changelog|history)(?:\/|\.md$)/.test(lower) || /(?:^|[-_/])\d{4}-\d{2}-\d{2}(?:[-_.]|\.md$)/.test(lower));
+
 function stripMarkdownCode(md: string): string {
-  return md
-    .replace(/```[\s\S]*?```/g, "")
-    .replace(/~~~[\s\S]*?~~~/g, "")
-    .replace(/`[^`\n]+`/g, "code");
+  return md.replace(/```[\s\S]*?```/g, "").replace(/~~~[\s\S]*?~~~/g, "").replace(/`[^`\n]+`/g, "code");
 }
 
 function collectMarkdownFiles(cwd: string): string[] {
   const out: string[] = [];
   const seenPhys = new Set<string>();
-  for (const rootName of ["AGENTS.md", "CLAUDE.md", "README.md"]) {
-    const abs = path.join(cwd, rootName);
-    if (!existsSync(abs)) continue;
+  const addIfNew = (abs: string, skipArchived: boolean): void => {
+    if (out.length >= MAX_DOCS_SCAN) return;
     const safe = resolveSafeTargetRealpath(cwd, abs);
-    if (safe.escapesWorkspace || seenPhys.has(safe.relPath)) continue;
+    if (safe.escapesWorkspace || !safe.relPath || seenPhys.has(safe.relPath)) return;
+    if (skipArchived && isArchivedSnapshotDoc(safe.relPath.toLowerCase())) return;
     seenPhys.add(safe.relPath);
-    out.push(rootName);
+    out.push(safe.relPath);
+  };
+  for (const rootName of ["AGENTS.md", "CLAUDE.md", "SPEC.md", "spec.md", "README.md"]) {
+    const abs = path.join(cwd, rootName);
+    if (existsSync(abs)) addIfNew(abs, false);
   }
   const docsDir = path.join(cwd, "docs");
   if (!existsSync(docsDir) || resolveSafeTargetRealpath(cwd, docsDir).escapesWorkspace) return out;
   const walk = (dir: string, depth: number): void => {
     if (depth > 2 || out.length >= MAX_DOCS_SCAN) return;
-    let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    let entries: Dirent[];
+    try { entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
+    const subdirs: string[] = [];
     for (const e of entries) {
-      if (out.length >= MAX_DOCS_SCAN) break;
-      const full = path.join(dir, e.name);
       if (e.isSymbolicLink()) continue;
-      if (e.isDirectory()) {
-        if (!SKIP_DOC_DIRS.has(e.name.toLowerCase())) walk(full, depth + 1);
-      } else if (e.isFile() && e.name.toLowerCase().endsWith(".md")) {
-        out.push(normalizeRelPath(path.relative(cwd, full)));
-      }
+      const full = path.join(dir, e.name);
+      if (e.isFile() && e.name.toLowerCase().endsWith(".md")) addIfNew(full, true);
+      else if (e.isDirectory() && !SKIP_DOC_DIRS.has(e.name.toLowerCase())) subdirs.push(full);
     }
+    for (const sub of subdirs) walk(sub, depth + 1);
   };
   walk(docsDir, 0);
-  return [...new Set(out)];
+  return out;
 }
 
 function parseSkillFrontmatter(text: string): { name: string; description: string } | null {
@@ -111,21 +116,14 @@ function parseSkillFrontmatter(text: string): { name: string; description: strin
 }
 
 function tryDecodeUriComponent(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+  try { return decodeURIComponent(raw); } catch { return raw; }
 }
 
 function tokenizeSkill(name: string, description: string): Set<string> {
   const raw = `${name} ${description}`.toLowerCase();
   const tokens = new Set<string>();
-  for (const m of raw.matchAll(/[a-z0-9]{3,}/g)) {
-    if (!STOPWORDS.has(m[0]!)) tokens.add(m[0]!);
-  }
-  const cjk = raw.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
-  for (const seq of cjk) {
+  for (const m of raw.matchAll(/[a-z0-9]{3,}/g)) if (!STOPWORDS.has(m[0]!)) tokens.add(m[0]!);
+  for (const seq of raw.match(/[\u4e00-\u9fff]{2,}/g) ?? []) {
     for (let i = 0; i < seq.length - 1; i += 1) tokens.add(seq.slice(i, i + 2));
   }
   return tokens;
@@ -227,12 +225,32 @@ function auditProjectAgents(cwd: string, maxAgentDefLines: number, push: PushFin
   return scanned;
 }
 
-function auditMarkdownLinks(cwd: string, docFiles: readonly string[], push: PushFindingFn): void {
+function checkLivingDocSize(relDoc: string, doc: { text?: string; byteSize: number }, limits: { spec: number; entry: number; doc: number }, push: PushFindingFn): void {
+  const lower = relDoc.toLowerCase();
+  if (lower === "agents.md" || lower === "claude.md") return;
+  const isSpecRoot = lower === "spec.md" || lower === "docs/spec.md";
+  const isEntryOrSubspec = lower === "readme.md" || lower.startsWith("docs/spec/");
+  const limit = isSpecRoot ? limits.spec : (isEntryOrSubspec ? limits.entry : (isArchivedSnapshotDoc(lower) ? 0 : limits.doc));
+  if (!limit) return;
+  const hint = isSpecRoot
+    ? "Keep top-level SPEC as a lean goals/invariants index and split module details into docs/spec/<domain>.md."
+    : "Use 2-layer progressive docs (lean Layer-1 index + focused Layer-2 topic docs, max 2 layers, current truth only).";
+  if (doc.text === undefined) {
+    push("warn", "doc_oversized", relDoc, `${relDoc} is ${Math.round(doc.byteSize / 1024)} KB (exceeds ${Math.round(MAX_DOC_BYTES / 1024)} KB cap; lean 2-layer budget ${limit} lines).`, hint);
+    return;
+  }
+  const lines = doc.text.split(/\r?\n/).length;
+  if (lines > limit) push("warn", "doc_oversized", relDoc, `${relDoc} has ${lines} lines (lean 2-layer budget ${limit}).`, hint);
+}
+
+function auditMarkdownDocs(cwd: string, docFiles: readonly string[], limits: { spec: number; entry: number; doc: number }, push: PushFindingFn): void {
   let linkFindingCount = 0;
   for (const relDoc of docFiles) {
-    const read = safeReadUtf8(path.join(cwd, relDoc));
-    if (!read) continue;
-    const stripped = stripMarkdownCode(read.text);
+    const doc = readFileCapped(path.join(cwd, relDoc));
+    if (!doc) continue;
+    checkLivingDocSize(relDoc, doc, limits, push);
+    if (doc.text === undefined) continue;
+    const stripped = stripMarkdownCode(doc.text);
     const seenTargets = new Set<string>();
     const docDir = path.dirname(path.join(cwd, relDoc));
     for (const m of stripped.matchAll(/(?<!!)\[[^\]]+\]\((<[^>]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+["'][^)]*["'])?\)/g)) {
@@ -280,8 +298,9 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
     push("warn", "root_doc_sprawl", ".", `${extraRootDocs.length} ad-hoc markdown files at workspace root (${extraRootDocs.slice(0, 6).join(", ")}${extraRootDocs.length > 6 ? ", …" : ""}).`, "Consolidate durable documentation into single-source files under docs/ and delete one-off notes.");
   }
 
+  const docLimits = { spec: options.maxSpecLines ?? 300, entry: options.maxEntryDocLines ?? 400, doc: options.maxDocLines ?? 500 };
   const docFiles = collectMarkdownFiles(cwd);
-  auditMarkdownLinks(cwd, docFiles, push);
+  auditMarkdownDocs(cwd, docFiles, docLimits, push);
   const checkedSkills = auditProjectSkills(cwd, maxSkillLines, options.compareSkills, push);
   const checkedAgents = auditProjectAgents(cwd, maxAgentDefLines, push);
   return { cwd: path.resolve(cwd), checkedDocs: docFiles.length, checkedSkills, checkedAgents, findings };
@@ -296,7 +315,7 @@ export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string
     `• 扫描范围: 文档 ${report.checkedDocs} 份 · 项目 Skill ${report.checkedSkills} 个 · 自定义 Agent ${report.checkedAgents} 个 · 错误 ${errs.length} · 警告 ${warns.length} · 提示 ${infos.length}`,
   ];
   if (report.findings.length === 0) {
-    lines.push("✓ 未发现 AGENTS.md 膨胀、文档死链、根目录文档散落或重复 Skill/Agent 堆积。");
+    lines.push("✓ 未发现文档膨胀、死链、根目录文档散落或重复 Skill/Agent 堆积。");
     return lines.join("\n");
   }
   const icon = (s: KnowledgeAuditSeverity) => (s === "error" ? "✕" : s === "warn" ? "⚠" : "ℹ");

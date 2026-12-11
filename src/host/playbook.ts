@@ -67,7 +67,7 @@ export function buildPlaybookBlock(mode: RailsMode, run: RunState | null, mainte
   const lines = [PLAYBOOK_OPEN_TAG, CORE_PLAYBOOK];
   if (mode === "strict_coordinator") lines.push(STRICT_ADDENDUM);
   if (specPath) {
-    lines.push("", `项目需求真源：${specPath}（涉及新功能、改对外行为或需求评审前，先 read 核对是否与目标/非目标冲突或漏项；若意图变化先起草最小 diff 经用户确认，绝不私自修改）。`);
+    lines.push("", `项目需求真源：${specPath}（涉及新功能、改对外行为或需求评审前，先 read 核对冲突/漏项；若为索引型总纲，仅按需再读本次相关的 docs/spec/*.md 子文档；若意图变化先起草最小 diff 经用户确认，绝不私自修改）。`);
   }
   const anchor = formatActiveRunAnchor(run);
   if (anchor) lines.push("", `当前状态：${anchor}`);

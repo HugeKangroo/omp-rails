@@ -97,7 +97,7 @@ export function buildBlindReviewGoal(input: {
   ];
   if (input.specPath) {
     sections.push(
-      `Project intent spec: ${input.specPath} — if this diff changes user-visible behavior or contracts, \`read\` it and verify against stated goals, non-goals, and acceptance criteria.`,
+      `Project intent spec: ${input.specPath} — if this diff changes user-visible behavior, \`read\` it (if indexed, only global invariants + relevant docs/spec/*.md) and verify goals/acceptance.`,
     );
   }
   if (input.step.acceptance?.length) {
