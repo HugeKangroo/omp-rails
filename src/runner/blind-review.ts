@@ -81,26 +81,43 @@ export interface RunBlindReviewInput {
   onMessage?: (msg: unknown) => void;
 }
 
-export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary }> {
+export function buildBlindReviewGoal(input: {
+  step: Pick<StepState, "goal" | "acceptance">;
+  diffStat: string;
+  diffPatch: string;
+  truncated?: boolean;
+  verifyRuns: readonly StepVerifyEntry[];
+}): string {
   const verifySummary = input.verifyRuns.length > 0
     ? input.verifyRuns.map((v) => `- ${v.id} [${v.command}] => exit ${v.exitCode}`).join("\n")
     : "- (no automated fastVerify commands configured)";
   const truncNote = input.truncated
     ? "\nNOTE: The inline diff patch was truncated. Use `read` to inspect any omitted changed files listed in Diff summary."
     : "";
+  const sections = [
+    "Independently review the diff below against the original step goal. You have NO prior worker conversation.",
+    `Original goal:\n${input.step.goal}`,
+  ];
+  if (input.step.acceptance?.length) {
+    sections.push(
+      `Acceptance criteria (check every item against the actual diff/files; FAIL if any required item is unmet):\n- ${input.step.acceptance.join("\n- ")}`,
+    );
+  }
+  sections.push(
+    `Automated checks:\n${verifySummary}`,
+    `Diff summary:\n${input.diffStat || "(no stat)"}${truncNote}`,
+    `Diff patch:\n~~~~diff\n${input.diffPatch}\n~~~~`,
+    "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n\nOR:\nVERDICT: FAIL\n- <concrete bug, regression, missing requirement, or security/data defect with file:line>",
+    "Do NOT block on minor style preferences.",
+  );
+  return sections.join("\n\n");
+}
 
+export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary }> {
   const reviewStep: StepState = {
     id: `${input.step.id}-review`,
     title: `${input.step.title} 独立复核`,
-    goal: [
-      `Independently review the diff below against the original step goal. You have NO prior worker conversation.`,
-      `Original goal:\n${input.step.goal}`,
-      `Automated checks:\n${verifySummary}`,
-      `Diff summary:\n${input.diffStat || "(no stat)"}${truncNote}`,
-      `Diff patch:\n~~~~diff\n${input.diffPatch}\n~~~~`,
-      `Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n\nOR:\nVERDICT: FAIL\n- <concrete bug, regression, missing requirement, or security/data defect with file:line>`,
-      `Do NOT block on minor style preferences.`,
-    ].join("\n\n"),
+    goal: buildBlindReviewGoal(input),
     mode: "read",
     dependsOn: [],
     join: "all",

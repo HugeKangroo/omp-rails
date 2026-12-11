@@ -8,7 +8,7 @@ import {
   buildNonGitDiffSummary, diffDirSnapshots, saveNonGitUndoFromSnapshot, snapshotDirLight,
   type DirDiffResult, type LightFileEntry,
 } from "./fs-diff.ts";
-import { trimSummary } from "./run-store.ts";
+import { offloadStepSummary } from "./run-store.ts";
 import { executeStepTurn, type ExecuteStepTurnResult } from "./step-executor.ts";
 import {
   buildCandidatePreview, commitStepChanges, createStepWorktree, listChangedFilesBetween,
@@ -288,7 +288,7 @@ export async function runStepPipeline(input: {
       flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap);
       step.status = "waiting_decision";
       step.decision = turn.decision;
-      step.summary = trimSummary(turn.assistantText || turn.decision.question);
+      step.summary = offloadStepSummary(run, step.id, turn.assistantText || turn.decision.question);
       persist();
       return;
     }
@@ -302,7 +302,7 @@ export async function runStepPipeline(input: {
     }
     if (step.mode === "read") {
       step.status = "passed";
-      step.summary = trimSummary(turn.assistantText || `${step.title} 已完成。`);
+      step.summary = offloadStepSummary(run, step.id, turn.assistantText || `${step.title} 已完成。`);
       step.finishedAt = Date.now();
       persist();
       return;
@@ -325,7 +325,7 @@ export async function runStepPipeline(input: {
     }
     if (gate.passed) {
       step.status = "passed";
-      step.summary = trimSummary(turn.assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);
+      step.summary = offloadStepSummary(run, step.id, turn.assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);
       step.finishedAt = Date.now();
       persist();
       return;

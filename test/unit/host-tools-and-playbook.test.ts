@@ -133,7 +133,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       mkdirSync(path.dirname(runStateFilePath(dir)), { recursive: true });
       writeFileSync(runStateFilePath(dir), JSON.stringify({
         runId: "run-keep", cwd: dir, goal: "g", isGitRepo: false, status: "ready_to_apply",
-        steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 }],
+        steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", acceptance: ["No breaking API change"], dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
       }));
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
@@ -156,6 +156,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const dagCtrl = registeredTools.get("dag_control")!;
       const detail = await dagCtrl.execute("3", { action: "status", stepId: "s1" }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
       expect(detail.content[0].text).toContain("step=s1 (S1)");
+      expect(detail.content[0].text).toContain("No breaking API change");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -192,6 +193,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(Array.isArray(res?.systemPrompt)).toBe(true);
       expect(res.systemPrompt.join("\n")).toContain("<omp-rails-playbook>");
       expect(res.systemPrompt.join("\n")).toContain("模糊需求先对齐");
+      expect(res.systemPrompt.join("\n")).toContain("acceptance");
+      expect(res.systemPrompt.join("\n")).toContain("关键取舍与未解风险");
       expect(activeTools).toContain("dag_run");
       expect(activeTools).toContain("project_audit");
 

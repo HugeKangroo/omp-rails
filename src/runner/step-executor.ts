@@ -4,8 +4,9 @@ import { getRigorPolicy, normalizeUsageSummary, resolveModelSpec } from "../core
 import type { RailsSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
 export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
-export const READ_ONLY_TOOLS = ["read", "grep", "find", "glob", "lsp", "ast_grep", "web_search"] as const;
-export const WRITE_TOOLS_DEFAULT = ["read", "edit", "write", "bash", "grep", "find", "glob", "lsp", "ast_grep", "web_search"] as const;
+export const READ_ONLY_TOOLS = ["read", "grep", "find", "web_search"] as const;
+const READ_OPT_IN_TOOLS = new Set<string>([...READ_ONLY_TOOLS, "lsp", "ast_grep"]);
+export const WRITE_TOOLS_DEFAULT = ["read", "edit", "write", "bash", "grep", "find"] as const;
 const FORBIDDEN_BACKGROUND_TOOLS = new Set([
   "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context",
   "task", "ask", "eval", "exit_plan_mode", "set_plan_mode",
@@ -150,8 +151,7 @@ function resolveStepTools(mode: "read" | "write", agentSpec: DiscoveredAgentSpec
   if (!agentSpec?.tools?.length) return base;
   const filtered = agentSpec.tools.filter((t) => !FORBIDDEN_BACKGROUND_TOOLS.has(t));
   if (mode === "read") {
-    const readSet = new Set<string>(READ_ONLY_TOOLS);
-    const inter = filtered.filter((t) => readSet.has(t));
+    const inter = filtered.filter((t) => READ_OPT_IN_TOOLS.has(t));
     return inter.length > 0 ? inter : [...READ_ONLY_TOOLS];
   }
   return filtered.length > 0 ? filtered : base;
@@ -193,6 +193,7 @@ function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Discovere
       ? "Stay strictly read-only. Separate verified facts (citing observed files/lines) from inferences; "
         + "explicitly flag unverified APIs, gaps, or uncovered scope instead of guessing to pad your answer. Finish with a concise factual report."
       : "You are working inside an isolated workspace. Make clean, minimal changes directly on disk and verify your work. "
+        + "In your final summary, state concrete changes made, exact verification commands/results, and any unverified scope or remaining risk — never claim unverified fixes. "
         + "Only call `need_decision` if you hit a genuine ambiguity that requires the human user's decision.",
     "Never invent file paths, APIs, test results, or external facts. Do not attempt to write global skills or memory.",
     `<project-orientation>\n${orient}\n</project-orientation>`,
@@ -202,8 +203,11 @@ function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Discovere
   return blocks.join("\n\n");
 }
 
-function buildStepUserPrompt(input: ExecuteStepTurnInput): string {
+export function buildStepUserPrompt(input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "repairFeedback">): string {
   const parts = [`Task goal:\n${input.step.goal}`];
+  if (input.step.acceptance?.length) {
+    parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
+  }
   if (input.upstreamSummaries.length > 0) {
     const lines = input.upstreamSummaries.map((u) => `- [${u.id}] ${u.title}:\n${u.summary}`).join("\n\n");
     parts.push(`Upstream completed steps:\n${lines}`);

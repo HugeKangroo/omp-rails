@@ -20,6 +20,7 @@ export interface FastVerifyFailure {
   command: string;
   exitCode: number;
   timedOut: boolean;
+  timeoutSec?: number;
   aborted?: boolean;
   outputTail: string;
 }
@@ -36,9 +37,9 @@ const MAX_EXTRA_RULES = 5;
 const MAX_COMMAND_CHARS = 500;
 const MAX_OUTPUT_TAIL_CHARS = 800;
 const MAX_CAPTURE_CHARS = 2 * 1024 * 1024;
-const DEFAULT_TIMEOUT_SEC = 45;
+const DEFAULT_TIMEOUT_SEC = 90;
 const MIN_TIMEOUT_SEC = 5;
-const MAX_TIMEOUT_SEC = 180;
+const MAX_TIMEOUT_SEC = 600;
 
 function pathStat(file: string, follow = false): Stats | undefined {
   try {
@@ -195,7 +196,11 @@ function runCommandAsync(
 
 export function formatFastVerifyFailure(failed: FastVerifyFailure): string {
   const title = failed.label ? `${failed.id} (${failed.label})` : failed.id;
-  const suffix = failed.aborted ? ", aborted" : (failed.timedOut ? ", timed out" : "");
+  if (failed.timedOut) {
+    const sec = failed.timeoutSec ? ` (${failed.timeoutSec}s)` : "";
+    return `校验命令 "${title}" [${failed.command}] 执行超时${sec}，并非代码断言失败（请先排查是否存在死循环/阻塞或构建过慢，切勿盲目改写逻辑）：\n${failed.outputTail}`;
+  }
+  const suffix = failed.aborted ? ", aborted" : "";
   return `校验命令 "${title}" [${failed.command}] 失败 (exit ${failed.exitCode}${suffix}):\n${failed.outputTail}`;
 }
 
@@ -258,6 +263,7 @@ export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<Fa
           command: rule.command,
           exitCode: res.exitCode,
           timedOut: res.timedOut,
+          timeoutSec: rule.timeoutSec,
           outputTail: res.outputTail || res.errorMessage || `(exit ${res.exitCode})`,
         },
       };

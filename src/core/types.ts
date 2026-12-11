@@ -55,6 +55,7 @@ export interface StepInput {
   agent?: string;
   instructions?: string;
   model?: string;
+  acceptance?: string[];
   verify?: string[];
   review?: boolean;
 }
@@ -88,6 +89,7 @@ export interface StepState {
   agent?: string;
   instructions?: string;
   model?: string;
+  acceptance?: string[];
   verify?: string[];
   review?: boolean;
   status: StepStatus;

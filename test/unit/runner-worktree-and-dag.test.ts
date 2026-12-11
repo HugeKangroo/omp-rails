@@ -4,9 +4,10 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
-import { parseBlindReviewVerdict } from "../../src/runner/blind-review.ts";
+import { buildBlindReviewGoal, parseBlindReviewVerdict } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
-import { buildIsolatedChildSettings, classifyTurnOutcome } from "../../src/runner/step-executor.ts";
+import { formatFastVerifyFailure } from "../../src/runner/fast-verify.ts";
+import { buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, READ_ONLY_TOOLS, WRITE_TOOLS_DEFAULT } from "../../src/runner/step-executor.ts";
 
 function initTempGitRepo(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -612,6 +613,61 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(scheduler.previewApply(true).preview?.changedFiles).toEqual(["a.txt", "b.txt"]);
     } finally {
       rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("offloads long step reports to .omp-rails/reports, trims default child tools & separates timeout messages", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-offload-"));
+    try {
+      const longReport = `HEADER\n${"x".repeat(1_500)}\nTAIL_SENTINEL`;
+      const s = new DagScheduler();
+      const rt = {
+        isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async () => ({ outcome: "done" as const, assistantText: longReport, usage: { inputTokens: 2, outputTokens: 2, costUsd: 0 } }),
+      };
+      s.startRun({ cwd: dir, goal: "Long read", steps: [{ id: "inv", title: "Inv", goal: "Read", mode: "read" }], runtime: rt });
+      await s.waitForIdle();
+      const r1 = s.getRun()!;
+      const relReport = `.omp-rails/reports/${r1.runId}/inv.md`;
+      expect(r1.steps[0]!.summary).toContain(`[完整报告: ${relReport}]`);
+      expect(readFileSync(path.join(dir, relReport), "utf8")).toContain("TAIL_SENTINEL");
+
+      // Starting a subsequent run cleans up the prior run's offloaded reports:
+      s.startRun({ cwd: dir, goal: "Short follow-up", steps: [{ id: "inv2", title: "Inv2", goal: "Read", mode: "read" }], runtime: {
+        ...rt,
+        executeTurn: async () => ({ outcome: "done" as const, assistantText: "short", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+      } });
+      await s.waitForIdle();
+      expect(existsSync(path.join(dir, relReport))).toBe(false);
+
+      // Minimal child tool surface excludes lsp & glob by default:
+      expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("lsp")).toBe(false);
+      expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("glob")).toBe(false);
+      expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("web_search")).toBe(false);
+      expect((READ_ONLY_TOOLS as readonly string[]).includes("lsp")).toBe(false);
+
+      // Timeout failure message explicitly distinguishes timeout from code assertion failure:
+      const timeoutMsg = formatFastVerifyFailure({ id: "v1", command: "bun test", exitCode: 124, timedOut: true, timeoutSec: 90, outputTail: "" });
+      expect(timeoutMsg).toContain("执行超时 (90s)");
+      expect(timeoutMsg).toContain("并非代码断言失败");
+
+      // Structured acceptance criteria flow into both worker prompt and zero-history blind review checklist:
+      const stepWithAcceptance: any = {
+        id: "impl", title: "Impl", goal: "Make retry idempotent", mode: "write",
+        acceptance: ["Duplicate request returns same orderId", "No duplicate DB row created"],
+        dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+      };
+      const workerPrompt = buildStepUserPrompt({ step: stepWithAcceptance, upstreamSummaries: [] });
+      expect(workerPrompt).toContain("Observable acceptance criteria");
+      expect(workerPrompt).toContain("Duplicate request returns same orderId");
+      const reviewGoal = buildBlindReviewGoal({
+        step: stepWithAcceptance, diffStat: "1 file changed", diffPatch: "+idempotent", verifyRuns: [],
+      });
+      expect(reviewGoal).toContain("Acceptance criteria");
+      expect(reviewGoal).toContain("No duplicate DB row created");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

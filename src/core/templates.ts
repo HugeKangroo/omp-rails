@@ -5,6 +5,7 @@ export interface ExpandTemplateInput {
   goal: string;
   context?: string;
   rigor: RigorMode;
+  acceptance?: string[];
   verify?: string[];
   branches?: string[];
 }
@@ -23,6 +24,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           goal: `围绕目标做只读调研，定位关键文件、根因与可行方案；区分已核查事实与推论，证据不足时如实说明缺口与未覆盖范围（不凑数猜测），给出清晰结论与建议下一步。\n\n目标：${fullGoal}`,
           mode: "read",
           agent: "scout",
+          acceptance: input.acceptance,
         },
       ];
 
@@ -33,6 +35,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           title: "实现与验证",
           goal: `在隔离工作区完成以下目标的改动，并确保相关检查与测试通过。\n\n目标：${fullGoal}`,
           mode: "write",
+          acceptance: input.acceptance,
           verify: input.verify,
           review: reviewFlag,
         },
@@ -46,6 +49,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           goal: `先只读分析受影响模块、调用方、边界与潜在回归点，输出简洁改动方案。\n\n目标：${fullGoal}`,
           mode: "read",
           agent: "scout",
+          acceptance: input.acceptance,
         },
         {
           id: "refactor",
@@ -53,6 +57,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           goal: `依据上游分析方案完成重构，保持行为与契约一致，补全必要测试。\n\n目标：${fullGoal}`,
           mode: "write",
           dependsOn: ["analyze"],
+          acceptance: input.acceptance,
           verify: input.verify,
           review: reviewFlag,
         },
@@ -76,6 +81,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           goal: branchGoal,
           mode: "read",
           agent: "scout",
+          acceptance: input.acceptance,
         };
       });
       steps.push({
@@ -86,6 +92,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
         mode: "read",
         dependsOn: branchIds,
         join: "all",
+        acceptance: input.acceptance,
       });
       return steps;
     }

@@ -51,6 +51,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     agent: kit.str("Optional native agent name (bundled or .omp/agents/<name>.md)."),
     instructions: kit.str("Optional ad-hoc specialist stance for this step only (never persisted to disk)."),
     model: kit.str("Optional model spec override (e.g. '@slow', '@smol')."),
+    acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
     verify: kit.arr(kit.str(), "Optional shell verification commands (trusted projects only)."),
     review: kit.bool("Force or skip zero-history independent blind review."),
   }, ["id", "title", "goal", "mode"]);
@@ -129,6 +130,7 @@ function formatStepDetail(run: RunState, step: StepState): string {
   const lines = [
     `runId=${run.runId} step=${step.id} (${step.title}) mode=${step.mode} status=${step.status} attempt=${step.attempt}`,
   ];
+  if (step.acceptance?.length) lines.push(`acceptance:\n- ${step.acceptance.join("\n- ")}`);
   if (step.changedFiles.length > 0) lines.push(`changedFiles (${step.changedFiles.length}): ${formatFileList(step.changedFiles, 25)}`);
   if (step.verifyRuns.length > 0) {
     lines.push("verifyRuns:");
@@ -161,6 +163,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       template: kit.en(TEMPLATE_NAMES, "Optional preset template: implement, investigate, refactor, or swarm_explore."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template when provided)."),
+      acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
       verify: kit.arr(kit.str(), "Optional shell verification commands for write steps."),
       branches: kit.arr(kit.str(), "Optional parallel branch goals for template='swarm_explore'."),
     }, ["goal"]),
@@ -177,12 +180,20 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       if (!parsedTemplate.ok) return textResult(`错误：${parsedTemplate.error}`);
 
       const template = parsedSteps.steps ? undefined : (parsedTemplate.value ?? "implement");
+      const acceptance = Array.isArray(params?.acceptance)
+        ? params.acceptance.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : undefined;
       const verify = Array.isArray(params?.verify) ? params.verify.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
       const branches = Array.isArray(params?.branches) ? params.branches.filter((x): x is string => typeof x === "string") : undefined;
       const context = typeof params?.context === "string" ? params.context : undefined;
+      const hasWriteCustom = Boolean(parsedSteps.steps?.some((s) => s.mode === "write"));
       const steps = parsedSteps.steps
-        ? parsedSteps.steps.map((s) => (s.mode === "write" && verify?.length && !s.verify?.length ? { ...s, verify } : s))
-        : expandTemplateSteps({ template: template!, goal, context, rigor: settings.rigor, verify, branches });
+        ? parsedSteps.steps.map((s) => ({
+            ...s,
+            ...(s.mode === "write" && verify?.length && !s.verify?.length ? { verify } : {}),
+            ...(acceptance?.length && !s.acceptance?.length && (!hasWriteCustom || s.mode === "write") ? { acceptance } : {}),
+          }))
+        : expandTemplateSteps({ template: template!, goal, context, rigor: settings.rigor, acceptance, verify, branches });
 
       try {
         const run = deps.getScheduler(cwd).startRun({

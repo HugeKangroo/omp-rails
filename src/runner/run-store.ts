@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   buildDagSteps, collectTerminalWriteSteps, findSupersededSiblings, isStepUnsatisfiable,
@@ -26,6 +26,26 @@ export interface ApplyPreviewResult {
 
 export const trimSummary = (text: string): string =>
   text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text;
+
+export function offloadStepSummary(run: RunState, stepId: string, text: string): string {
+  if (text.length <= MAX_SUMMARY_CHARS) return text;
+  const safeId = stepId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const relPath = `.omp-rails/reports/${run.runId}/${safeId}.md`;
+  try {
+    const abs = path.join(run.cwd, relPath);
+    mkdirSync(path.dirname(abs), { recursive: true });
+    writeFileSync(abs, text, "utf8");
+    return `${text.slice(0, MAX_SUMMARY_CHARS)}…\n[完整报告: ${relPath}]`;
+  } catch {
+    return trimSummary(text);
+  }
+}
+
+export function cleanupPriorRunArtifacts(prior: RunState | null): void {
+  if (!prior) return;
+  if (prior.isGitRepo) cleanupRunWorktrees(prior.cwd, prior.runId, collectRunBranches(prior));
+  rmSync(path.join(prior.cwd, ".omp-rails", "reports", prior.runId), { recursive: true, force: true });
+}
 
 export const runStateFilePath = (repoRoot: string): string => path.join(repoRoot, RUN_FILE_REL);
 

@@ -3,12 +3,12 @@ import type { RunState, StepInput, StepState, TemplateName } from "../core/types
 import { restoreLastApplyUndo } from "./fs-diff.ts";
 import {
   applyBudgetContinue, applyBudgetExceededPause, applyBudgetStop, assertRunMutable,
-  buildRunApplyPreview, clearRunCandidate, collectRunBranches, createInitialRunState,
-  executeRunApply, executeRunUndo, failRunningSteps, formatDeliveryReport, formatStepLaneDelivery,
-  integrateSettledRun, isRunActive, isRunTerminalOrStale, loadActiveRun, markConflictResolveSteps,
-  markFirstPassSuperseded, markUnsatisfiableRunSteps, normalizeHydratedRun,
-  reactivateStepsForResume, saveActiveRun, selectLaunchableSteps, STOP_ANSWER_RE,
-  type ApplyPreviewResult,
+  buildRunApplyPreview, cleanupPriorRunArtifacts, clearRunCandidate, collectRunBranches,
+  createInitialRunState, executeRunApply, executeRunUndo, failRunningSteps, formatDeliveryReport,
+  formatStepLaneDelivery, integrateSettledRun, isRunActive, isRunTerminalOrStale, loadActiveRun,
+  markConflictResolveSteps, markFirstPassSuperseded, markUnsatisfiableRunSteps,
+  normalizeHydratedRun, reactivateStepsForResume, saveActiveRun, selectLaunchableSteps,
+  STOP_ANSWER_RE, type ApplyPreviewResult,
 } from "./run-store.ts";
 import {
   prepareStepWorkDir, runStepPipeline,
@@ -65,7 +65,7 @@ export class DagScheduler {
     if (isRunActive(this.run)) {
       throw new Error(`当前项目已有进行中的任务计划 (${this.run!.runId})，请先查看、回答、恢复或取消后再启动新计划。`);
     }
-    if (this.run?.isGitRepo) cleanupRunWorktrees(this.run.cwd, this.run.runId, collectRunBranches(this.run));
+    cleanupPriorRunArtifacts(this.run);
     const repo = inspectGitRepo(input.cwd);
     if (repo.isGit) ensureWorktreeExcluded(repo.root);
     this.runtime = input.runtime;

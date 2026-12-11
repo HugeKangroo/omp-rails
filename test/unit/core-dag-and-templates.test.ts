@@ -22,9 +22,12 @@ describe("core/templates & dag-graph", () => {
       template: "swarm_explore",
       goal: "Compare caching designs",
       rigor: "strict",
+      acceptance: ["Same dataset benchmark", "  ", "Zero data loss on restart"],
       branches: ["In-memory LRU", "SQLite WAL", "Disk JSON"],
     }));
     expect(swarm.map((s) => s.id)).toEqual(["explore-1", "explore-2", "explore-3", "synthesize"]);
+    expect(swarm[0]!.acceptance).toEqual(["Same dataset benchmark", "Zero data loss on restart"]);
+    expect(swarm[3]!.acceptance).toEqual(["Same dataset benchmark", "Zero data loss on restart"]);
     expect(isLinearPlan(swarm)).toBe(false);
     expect(findReadySteps(swarm).map((s) => s.id)).toEqual(["explore-1", "explore-2", "explore-3"]);
   });

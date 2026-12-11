@@ -4,22 +4,31 @@ const MAX_STEPS_PER_RUN = 16;
 const MAX_FANOUT_PER_WAVE = 4;
 const STEP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 
+const cleanStringList = (raw: unknown): string[] | undefined => {
+  if (!Array.isArray(raw)) return undefined;
+  const out = raw.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean);
+  return out.length > 0 ? out : undefined;
+};
+
 export function toInitialStepState(input: StepInput): StepState {
   if (!input || typeof input !== "object") throw new Error("Each step must be an object.");
   const id = typeof input.id === "string" ? input.id.trim() : "";
   const title = typeof input.title === "string" && input.title.trim() ? input.title.trim() : id;
   const goal = typeof input.goal === "string" ? input.goal.trim() : "";
+  const acceptance = cleanStringList(input.acceptance);
+  const verify = cleanStringList(input.verify);
   return {
     id,
     title,
     goal,
     mode: input.mode,
-    dependsOn: [...new Set((Array.isArray(input.dependsOn) ? input.dependsOn : []).filter((d): d is string => typeof d === "string").map((d) => d.trim()).filter(Boolean))],
+    dependsOn: [...new Set(cleanStringList(input.dependsOn) ?? [])],
     join: input.join ?? "all",
     ...(typeof input.agent === "string" && input.agent.trim() ? { agent: input.agent.trim() } : {}),
     ...(typeof input.instructions === "string" && input.instructions.trim() ? { instructions: input.instructions.trim() } : {}),
     ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
-    ...(Array.isArray(input.verify) && input.verify.length ? { verify: input.verify.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean) } : {}),
+    ...(acceptance ? { acceptance } : {}),
+    ...(verify ? { verify } : {}),
     ...(input.review !== undefined ? { review: input.review } : {}),
     status: "pending",
     attempt: 0,
