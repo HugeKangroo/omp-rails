@@ -661,6 +661,12 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const workerPrompt = buildStepUserPrompt({ step: stepWithAcceptance, upstreamSummaries: [] });
       expect(workerPrompt).toContain("Observable acceptance criteria");
       expect(workerPrompt).toContain("Duplicate request returns same orderId");
+      const retryPrompt = buildStepUserPrompt({
+        step: { ...stepWithAcceptance, attempt: 3 },
+        upstreamSummaries: [],
+        repairFeedback: "test failed again",
+      });
+      expect(retryPrompt).toContain("falsify your root-cause premise");
       const reviewGoal = buildBlindReviewGoal({
         step: stepWithAcceptance, diffStat: "1 file changed", diffPatch: "+idempotent", verifyRuns: [],
       });

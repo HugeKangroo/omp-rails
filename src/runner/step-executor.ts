@@ -213,7 +213,12 @@ export function buildStepUserPrompt(input: Pick<ExecuteStepTurnInput, "step" | "
     parts.push(`Merge conflicts present in workspace — resolve conflict markers cleanly in:\n- ${input.step.conflictFiles.join("\n- ")}`);
   }
   if (input.step.answer) parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
-  if (input.repairFeedback) parts.push(`Previous check failed — fix the root cause and re-verify:\n${input.repairFeedback}`);
+  if (input.repairFeedback) {
+    const header = input.step.attempt >= 3
+      ? `Previous check failed repeatedly (attempt ${input.step.attempt}) — stop patching on the same assumption; explicitly state and falsify your root-cause premise before editing:`
+      : "Previous check failed — fix the root cause and re-verify:";
+    parts.push(`${header}\n${input.repairFeedback}`);
+  }
   return parts.join("\n\n");
 }
 

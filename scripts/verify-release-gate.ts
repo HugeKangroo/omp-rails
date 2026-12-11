@@ -171,7 +171,7 @@ async function runOmpScenario(input: {
 
       cmd = [
         ompBin, "--mode", "rpc", "--no-ui", "--model", "lab/primary", "--offline",
-        "--no-session", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title",
+        "--no-session", "--no-rules", "--no-context-files", "--no-lsp", "--no-title",
       ];
     } else {
       writeFileSync(lock, JSON.stringify({ settings: { "omp-rails": pluginSettings } }));
@@ -596,6 +596,7 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
   let sawPlaybook = false;
   let sawDagRunAdvertised = false;
   let sawAuditExecuted = false;
+  let capturedSysPrompt = "";
   let called = false;
   await runOmpScenario({
     name: "s7-tarball",
@@ -604,6 +605,8 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
+      const sysText = msgText(msgs[0] ?? {});
+      if (sysText.length > capturedSysPrompt.length) capturedSysPrompt = sysText;
       const allText = msgs.map(msgText).join("\n");
       if (allText.includes("<omp-rails-playbook>")) sawPlaybook = true;
       const tools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
@@ -626,7 +629,13 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
   assert.equal(sawPlaybook, true, "auto-discovered plugin in default assist mode must inject playbook");
   assert.equal(sawDagRunAdvertised, true, "auto-discovered plugin must expose dag_run to the model");
   assert.equal(sawAuditExecuted, true, "auto-discovered plugin must execute project_audit cleanly");
-  console.log("  ✓ Scenario 7: clean-room bun pm pack -> omp plugin link -> doctor 0 errors -> zero-flag auto-discovery");
+  for (const autoName of ["sharpen", "interrogate", "benchmark-check"]) {
+    assert.ok(capturedSysPrompt.includes(autoName), `auto-invocable bundled skill "${autoName}" must be visible in OMP system prompt`);
+  }
+  for (const manualName of ["skill-distill", "doc-sync", "unslop"]) {
+    assert.ok(!capturedSysPrompt.includes(`>${manualName}<`) && !capturedSysPrompt.includes(`name="${manualName}"`), `manual-only skill "${manualName}" must not leak into auto-invocable prompt list`);
+  }
+  console.log("  ✓ Scenario 7: clean-room bun pm pack -> omp plugin link -> doctor 0 errors -> zero-flag auto-discovery + skill visibility");
 }
 
 console.log(`Running v2 real OMP RPC release gate against ${ompBin}...`);

@@ -1,22 +1,37 @@
 ---
 name: sharpen
-description: Turn a vague idea or rough goal into a concrete, verifiable specification (goal, non-goals, invariants, acceptance criteria, and edge cases) ready for execution.
-disable-model-invocation: true
+description: Read-only pre-work alignment for vague goals, unfamiliar domains, or design trade-offs — reframes concepts, interviews one choice at a time, and emits a dag_run contract. Skip for clear small edits.
 ---
 
-# Sharpen (Intent-to-Contract Spec)
+# Sharpen (Unified Pre-Work Alignment Workshop)
 
-Explicit opt-in specification workshop. Stay **read-only** until the user confirms the contract.
+Stay **100% read-only** — zero file edits or `dag_run` dispatches until the user confirms the framing or contract. Make the request **deeper, not bigger**, and apply only the lenses the request actually needs:
 
-## Protocol
+## 1. Ground in Reality First
+Read relevant local files, schemas, or tests first; never ask what the repo already answers. When working in an unfamiliar or greenfield domain with little local context, use `web_search` to verify real tools, standards, or patterns instead of guessing from memory (flag anything unverified).
 
-1. **Ground in Repo Reality First**: Read the relevant files, schemas, or tests first. Never ask the user a question that the repository already answers.
-2. **Bridge Domain Concepts & Surface Hidden Boundaries**: When the user describes an unfamiliar domain in rough everyday words, briefly name the underlying concept in plain language (never unexplained jargon) and use it to expose hidden boundaries (e.g., idempotency keys, retry/timeout/concurrency edges, rollback semantics, compatibility guarantees).
-3. **Restate & Resolve Only High-Blast-Radius Ambiguities**: Briefly restate understanding separating **Confirmed Facts** vs **Tentative Assumptions** vs **Success Criteria**. If 1–2 genuine forks remain that change observable behavior, ask concisely with a `(Recommended)` default.
-4. **Emit a Crisp Executable Contract**:
-   - **Goal**: One measurable outcome sentence.
-   - **Non-Goals**: Explicit out-of-scope boundaries and rejected branches.
-   - **Invariants & Guardrails**: Rules that must never break (especially correctness/compatibility guardrails when pairing aggressive exploration like big speedups or rewrites).
-   - **Acceptance Criteria**: Observable checks (plus exact verification commands, inputs, and expected outputs where applicable).
-   - **Edge Cases & Failure Modes**: Concrete boundary conditions to test.
-5. **Ready-to-Dispatch Handoff**: Once confirmed, pass the sharpened `goal`, `context`, `acceptance` criteria, and `verify` commands directly into `dag_run`.
+## 2. Lens A · Concept Reframe (When Vocabulary or Framing Is Blurry)
+- If the rough description could point to 2–3 different underlying problems, list them with one concrete distinguishing sign for each and pick the likeliest before going deeper.
+- Compress the problem into one sentence and surface 3–5 load-bearing assumptions (mark which, if false, collapses the plan).
+- Offer 4–8 high-leverage expert terms (both in-domain and borrowed from 2–3 neighboring fields solving the same structural problem), explaining each in plain language, what hidden boundary it exposes (e.g., idempotency, retries/timeouts/concurrency, rollback), and **where each analogy breaks**.
+- Compare 2–3 distinct framings (Direct / Inversion-Subtraction / Upstream Root-Cause) and recommend one with a cheap discriminating probe + pivot rule.
+
+## 3. Lens B · Focused Decision Interview (When Design Trade-Offs Remain)
+- Ask **at most 1–2 focused product/preference questions per turn** (never dump a wall of questions).
+- Present 2–3 crisp options, put your pick first marked `(Recommended)`, and state the concrete trade-off in one line. Explain unfamiliar concepts in one plain sentence so the user never guesses blind.
+- Do NOT ask the user to settle choices that a quick experiment or prototype can answer empirically — keep those for the agent to measure.
+
+## 4. Lens C · Executable Contract ("Deeper, Not Bigger")
+Before locking a complex spec, check four probes:
+1. What would a top specialist verify or address that wasn't asked for?
+2. What is the rawest primary source material / ground truth to start from?
+3. What objective external proof — other than the agent's or user's opinion — proves success?
+4. Separate **Confirmed Facts** vs **Tentative Assumptions** vs **Success Criteria**.
+
+Emit a compact contract ready for handoff:
+- **Goal**: One measurable outcome sentence (describe *what*, avoid prescribing premature *how*).
+- **Non-Goals & Invariants**: Explicit out-of-scope boundaries and non-negotiable guardrails (especially correctness guardrails for aggressive speedups or rewrites).
+- **Acceptance Criteria**: Observable external checks + exact verification commands where applicable.
+- **Edge Cases & Failure Modes**: Concrete boundary conditions to test.
+
+Once confirmed, pass `goal`, `context`, `acceptance`, and `verify` directly into `dag_run`.

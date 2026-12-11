@@ -198,9 +198,10 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(Array.isArray(res?.systemPrompt)).toBe(true);
       expect(res.systemPrompt.join("\n")).toContain("<omp-rails-playbook>");
       expect(res.systemPrompt.join("\n")).toContain("模糊需求先对齐");
+      expect(res.systemPrompt.join("\n")).toContain("独立核查代码与日志");
       expect(res.systemPrompt.join("\n")).toContain("陌生领域");
       expect(res.systemPrompt.join("\n")).toContain("acceptance");
-      expect(res.systemPrompt.join("\n")).toContain("同条件验证");
+      expect(res.systemPrompt.join("\n")).toContain("先一句话点明有无待拍板事项");
       expect(res.systemPrompt.join("\n")).toContain("关键取舍与未解风险");
       expect(activeTools).toContain("dag_run");
       expect(activeTools).toContain("project_audit");

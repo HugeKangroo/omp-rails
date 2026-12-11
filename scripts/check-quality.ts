@@ -11,6 +11,7 @@ interface FunctionMetric {
 }
 
 const srcDir = path.resolve(import.meta.dir, "..", "src");
+const skillsDir = path.resolve(import.meta.dir, "..", "skills");
 
 // v2 Thin Harness strict ratchets (87%+ reduction from v1's 40,853 LOC).
 const MAX_TOTAL_SRC_LINES = 5_500;
@@ -19,6 +20,10 @@ const MAX_GIANT_FUNCTIONS = 0;       // functions > 120 lines
 const MAX_HIGH_BRANCH_FUNCTIONS = 5; // functions > 25 branches
 const MAX_EMPTY_CATCHES = 0;         // zero silent catch {} blocks
 const MAX_SRC_COMMENTS = 0;          // zero comments in src/ (encode WHY in names, types, tests)
+const MAX_BUNDLED_SKILLS = 8;        // keep bundled skills lean (no 35-skill bloat)
+const MAX_AUTO_SKILLS = 4;           // cap always-advertised auto-invocable skills
+const MAX_SKILL_LINES = 80;          // prevent monster SKILL.md files
+const MAX_AUTO_SKILL_DESC_CHARS = 220;
 
 function collectTsFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
@@ -110,6 +115,32 @@ function collectSourceComments(sf: ts.SourceFile, rel: string, text: string): Co
   return out;
 }
 
+interface SkillAuditMetric {
+  name: string;
+  lines: number;
+  autoInvocable: boolean;
+  descriptionChars: number;
+}
+
+function auditBundledSkills(dir: string): SkillAuditMetric[] {
+  if (!existsSync(dir)) return [];
+  const out: SkillAuditMetric[] = [];
+  for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!ent.isDirectory()) continue;
+    const skillPath = path.join(dir, ent.name, "SKILL.md");
+    if (!existsSync(skillPath)) continue;
+    const text = readFileSync(skillPath, "utf8");
+    const lines = text.split("\n").length;
+    const fmMatch = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    const fm = fmMatch?.[1] ?? "";
+    const disabled = /^\s*disable-model-invocation\s*:\s*true\s*$/m.test(fm);
+    const descMatch = fm.match(/^\s*description\s*:\s*(.*)$/m);
+    const desc = (descMatch?.[1] ?? "").trim().replace(/^["']|["']$/g, "");
+    out.push({ name: ent.name, lines, autoInvocable: !disabled, descriptionChars: desc.length });
+  }
+  return out;
+}
+
 const files = collectTsFiles(srcDir);
 let totalLines = 0;
 let emptyCatches = 0;
@@ -148,6 +179,10 @@ for (const rel of files) {
 
 const giantFunctions = allFunctions.filter((f) => f.lines > 120).sort((a, b) => b.lines - a.lines);
 const highBranchFunctions = allFunctions.filter((f) => f.branches > 25).sort((a, b) => b.branches - a.branches);
+const bundledSkills = auditBundledSkills(skillsDir);
+const autoSkills = bundledSkills.filter((s) => s.autoInvocable);
+const oversizedSkills = bundledSkills.filter((s) => s.lines > MAX_SKILL_LINES);
+const overlongAutoDesc = autoSkills.filter((s) => s.descriptionChars === 0 || s.descriptionChars > MAX_AUTO_SKILL_DESC_CHARS);
 
 console.log("=== v2 Code Quality & Taste Scorecard ===");
 console.log(`Total src/ LOC:              ${totalLines} / ${MAX_TOTAL_SRC_LINES} (${files.length} files)`);
@@ -156,6 +191,7 @@ console.log(`Giant functions (>120 LOC):  ${giantFunctions.length} / ${MAX_GIANT
 console.log(`High-branch fns (>25 br):    ${highBranchFunctions.length} / ${MAX_HIGH_BRANCH_FUNCTIONS}`);
 console.log(`Empty catch {} blocks:       ${emptyCatches} / ${MAX_EMPTY_CATCHES}`);
 console.log(`Comments in src/:            ${commentViolations.length} / ${MAX_SRC_COMMENTS}`);
+console.log(`Bundled skills:              ${bundledSkills.length} / ${MAX_BUNDLED_SKILLS} (auto: ${autoSkills.length} / ${MAX_AUTO_SKILLS})`);
 
 if (giantFunctions.length > 0) {
   for (const f of giantFunctions) console.log(`  giant: ${f.file}:${f.line} ${f.name} (${f.lines} LOC)`);
@@ -170,6 +206,8 @@ if (commentViolations.length > 0) {
   for (const c of commentViolations.slice(0, 20)) console.log(`  comment: ${c.file}:${c.line} ${c.preview}`);
   if (commentViolations.length > 20) console.log(`  ... and ${commentViolations.length - 20} more comments`);
 }
+for (const s of oversizedSkills) console.log(`  oversized skill: skills/${s.name}/SKILL.md (${s.lines} > ${MAX_SKILL_LINES} lines)`);
+for (const s of overlongAutoDesc) console.log(`  auto skill desc: skills/${s.name}/SKILL.md (${s.descriptionChars} chars; allowed 1..${MAX_AUTO_SKILL_DESC_CHARS})`);
 
 const failures: string[] = [];
 if (totalLines > MAX_TOTAL_SRC_LINES) failures.push(`Total src/ LOC ${totalLines} exceeds ${MAX_TOTAL_SRC_LINES}`);
@@ -178,6 +216,10 @@ if (giantFunctions.length > MAX_GIANT_FUNCTIONS) failures.push(`Giant functions 
 if (highBranchFunctions.length > MAX_HIGH_BRANCH_FUNCTIONS) failures.push(`High-branch functions ${highBranchFunctions.length} exceeds ${MAX_HIGH_BRANCH_FUNCTIONS}`);
 if (emptyCatches > MAX_EMPTY_CATCHES) failures.push(`Empty catch {} blocks ${emptyCatches} exceeds ${MAX_EMPTY_CATCHES}`);
 if (commentViolations.length > MAX_SRC_COMMENTS) failures.push(`Comments in src/ (${commentViolations.length}) exceed ${MAX_SRC_COMMENTS}`);
+if (bundledSkills.length > MAX_BUNDLED_SKILLS) failures.push(`Bundled skills (${bundledSkills.length}) exceed ${MAX_BUNDLED_SKILLS}`);
+if (autoSkills.length > MAX_AUTO_SKILLS) failures.push(`Auto-invocable bundled skills (${autoSkills.length}) exceed ${MAX_AUTO_SKILLS}`);
+if (oversizedSkills.length > 0) failures.push(`Bundled skills exceed ${MAX_SKILL_LINES} lines: ${oversizedSkills.map((s) => s.name).join(", ")}`);
+if (overlongAutoDesc.length > 0) failures.push(`Auto-invocable skill descriptions invalid (> ${MAX_AUTO_SKILL_DESC_CHARS} chars or empty): ${overlongAutoDesc.map((s) => s.name).join(", ")}`);
 
 if (failures.length > 0) {
   for (const f of failures) console.error(`ERROR: ${f}`);
