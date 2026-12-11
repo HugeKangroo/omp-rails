@@ -35,8 +35,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(specBlock).toContain("伴随模式快捷调用");
     expect(specBlock).toContain("dag_run -j");
     expect(specBlock).toContain("skill://interrogate");
-    expect(specBlock).toContain("原生 `eval`");
-    expect(specBlock).toContain("即便历史对话曾走后台任务也以本规则为准");
+    expect(specBlock).toContain("依赖主会话持久状态的连续交互");
+    expect(specBlock).toContain("即便历史对话曾拆进后台任务也以本规则为准");
     expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
     expect(specBlock).toContain("SPEC.md / docs/SPEC.md");
 
@@ -387,16 +387,15 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     }
   });
 
-  test("strict_coordinator delegates read-only filtering to host isReadOnlyAgent & dag_run emits non-blocking browser nudge when eval is active", async () => {
+  test("strict_coordinator delegates read-only filtering to host isReadOnlyAgent and restores full native tools in assist mode", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-host-ro-"));
     try {
       mkdirSync(path.join(dir, ".omp"), { recursive: true });
-      const tools = new Map<string, any>();
       const handlers = new Map<string, (...args: any[]) => any>();
       let activeTools = ["read", "edit", "write", "bash", "eval", "custom_ro_tool"];
       railsExtension({
         pi: { isReadOnlyAgent: (a: { tools: string[] }) => a.tools.every((t) => t === "read" || t === "custom_ro_tool") },
-        registerTool: (t: any) => tools.set(t.name, t),
+        registerTool: () => undefined,
         registerCommand: () => undefined,
         on: (ev: string, fn: any) => handlers.set(ev, fn),
         getActiveTools: () => activeTools,
@@ -409,18 +408,10 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(activeTools).not.toContain("eval");
       expect(activeTools).not.toContain("bash");
 
-      // Switch back to assist and launch a single-step Chrome check -> non-blocking browser nudge is emitted:
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "assist" } } }));
       await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
       expect(activeTools).toContain("eval");
-      const dagRun = tools.get("dag_run")!;
-      const dagCtrl = tools.get("dag_control")!;
-      const res = await dagRun.execute("b1", {
-        goal: "只读检查用户 Chrome 当前标签页状态",
-        steps: [{ id: "chk", title: "Check", goal: "Inspect Chrome tab", mode: "read" }],
-      }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
-      expect(res.content[0].text).toContain("当前主会话已直接提供原生 eval");
-      await dagCtrl.execute("b2", { action: "cancel" }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
+      expect(activeTools).toContain("bash");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

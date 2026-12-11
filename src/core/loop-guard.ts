@@ -1,7 +1,7 @@
 import { cleanToolResultText, isUnexecutedToolResult, type ToolResultObservationInput } from "./tool-observation.ts";
 
 export const LOOP_GUARD_MARKER = "[omp-rails loop-guard]";
-export type LoopGuardKind = "repeated_edit_failure" | "repeated_error_loop" | "redundant_read_loop";
+export type LoopGuardKind = "repeated_edit_failure" | "repeated_error_loop" | "redundant_read_loop" | "high_tool_churn";
 export type LoopGuardSeverity = "none" | "nudge" | "escalate" | "stop";
 
 export interface LoopGuardDecision {
@@ -145,21 +145,26 @@ export function appendLoopGuardNotice(content: unknown, notice: string): unknown
 export class StageLoopGuard {
   private readonly strict: boolean;
   private readonly repeatThreshold: number;
+  private readonly convergenceNudgeAt: number;
   private lastEditFail: { target: string; count: number } | null = null;
   private lastErrorConsecutive: { sig: string; count: number } | null = null;
   private lastErrorAcrossEdits: { sig: string; count: number } | null = null;
   private errorHistory = new Map<string, number>();
   private lastReadCall: { key: string; count: number } | null = null;
   private recentReadKeys: string[] = [];
+  private totalToolCalls = 0;
   private totalNudges = 0;
   private totalEscalations = 0;
 
-  constructor(options?: { strict?: boolean; repeatThreshold?: number }) {
+  constructor(options?: { strict?: boolean; repeatThreshold?: number; convergenceNudgeAt?: number }) {
     this.strict = options?.strict === true;
     const defaultThresh = this.strict ? 2 : 3;
     this.repeatThreshold = typeof options?.repeatThreshold === "number" && options.repeatThreshold >= 2
       ? Math.round(options.repeatThreshold)
       : defaultThresh;
+    this.convergenceNudgeAt = typeof options?.convergenceNudgeAt === "number" && options.convergenceNudgeAt >= 5
+      ? Math.round(options.convergenceNudgeAt)
+      : (this.strict ? 20 : 30);
   }
 
   reset(): void {
@@ -169,8 +174,25 @@ export class StageLoopGuard {
     this.errorHistory.clear();
     this.lastReadCall = null;
     this.recentReadKeys = [];
+    this.totalToolCalls = 0;
     this.totalNudges = 0;
     this.totalEscalations = 0;
+  }
+
+  private checkConvergenceBudget(toolName: string): LoopGuardDecision {
+    if (this.totalToolCalls === this.convergenceNudgeAt) {
+      return {
+        severity: "nudge", kind: "high_tool_churn", count: this.totalToolCalls, target: toolName,
+        notice: `${LOOP_GUARD_MARKER} This step has executed ${this.totalToolCalls} tool calls. Batch remaining actions where possible, verify results, and converge cleanly — or call need_decision if blocked.`,
+      };
+    }
+    if (this.totalToolCalls === this.convergenceNudgeAt + 20) {
+      return {
+        severity: "escalate", kind: "high_tool_churn", count: this.totalToolCalls, target: toolName,
+        notice: `${LOOP_GUARD_MARKER} High tool-call count (${this.totalToolCalls} calls in one step). Stop micro-stepping; summarize verified progress and finish now, or call need_decision to hand blockers back to the user.`,
+      };
+    }
+    return { severity: "none", count: 0 };
   }
 
   private escalateOrStop(kind: LoopGuardKind, count: number, target: string, reason: string, notice: string): LoopGuardDecision {
@@ -279,6 +301,7 @@ export class StageLoopGuard {
     }
     const details = asRecord(ev.details);
     if (isUnexecutedToolResult(details)) return { severity: "none", count: 0 };
+    this.totalToolCalls += 1;
     const isFailure = ev.isError === true
       || (typeof details?.exitCode === "number" && details.exitCode !== 0)
       || (typeof details?.code === "number" && details.code !== 0);
@@ -287,9 +310,10 @@ export class StageLoopGuard {
     if (isFailure) {
       this.lastReadCall = null;
       this.recentReadKeys = [];
-      return MUTATE_FILE_TOOLS.has(toolName)
+      const res = MUTATE_FILE_TOOLS.has(toolName)
         ? this.handleEditFailure(toolName, ev.input)
         : this.handleCommandFailure(toolName, details, ev.content, ev.input);
+      return res.severity !== "none" ? res : this.checkConvergenceBudget(toolName);
     }
     if (MUTATE_FILE_TOOLS.has(toolName)) {
       this.lastEditFail = null;
@@ -298,10 +322,11 @@ export class StageLoopGuard {
       this.recentReadKeys = [];
       const target = extractTargetPath(ev.input);
       if (target) this.errorHistory.delete(`edit:${target}`);
-      return { severity: "none", count: 0 };
+      return this.checkConvergenceBudget(toolName);
     }
     if (STATIC_READ_TOOLS.has(toolName) || isReadOnlyInspectionBash(toolName, ev.input)) {
-      return this.handleReadRepeat(toolName, ev.input);
+      const res = this.handleReadRepeat(toolName, ev.input);
+      return res.severity !== "none" ? res : this.checkConvergenceBudget(toolName);
     }
     this.lastEditFail = null;
     this.lastErrorConsecutive = null;
@@ -314,6 +339,6 @@ export class StageLoopGuard {
     for (const key of [...this.errorHistory.keys()]) {
       if (key.startsWith(clearPrefix)) this.errorHistory.delete(key);
     }
-    return { severity: "none", count: 0 };
+    return this.checkConvergenceBudget(toolName);
   }
 }

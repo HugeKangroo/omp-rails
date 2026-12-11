@@ -188,6 +188,20 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
     const g4 = new StageLoopGuard({ strict: true });
     expect(g4.observeToolResult({ toolName: "bash", input: { command: "bun test" }, details: { exitCode: 1 }, content: "AssertionError: auth failed\nerror: script \"test\" exited with code 1" }).severity).toBe("none");
     expect(g4.observeToolResult({ toolName: "bash", input: { command: "bun test" }, details: { exitCode: 1 }, content: "AssertionError: billing failed\nerror: script \"test\" exited with code 1" }).severity).toBe("none");
+
+    // Generic high-tool-churn convergence nudge & escalation (tool- and domain-agnostic, never falsely stops varied progress):
+    const g5 = new StageLoopGuard({ convergenceNudgeAt: 5 });
+    const results = Array.from({ length: 26 }, (_, idx) =>
+      g5.observeToolResult({ toolName: "eval", input: { code: `step_${idx}` }, isError: false, content: `ok_${idx}` }),
+    );
+    expect(results[3]!.severity).toBe("none");
+    expect(results[4]!.severity).toBe("nudge");
+    expect(results[4]!.kind).toBe("high_tool_churn");
+    expect(results[24]!.severity).toBe("escalate");
+    expect(results[24]!.kind).toBe("high_tool_churn");
+    expect(results.every((r) => r.severity !== "stop")).toBe(true);
+    g5.reset();
+    expect(g5.observeToolResult({ toolName: "eval", input: { code: "fresh" }, isError: false, content: "ok" }).severity).toBe("none");
   });
 
   test("resolves @role models via ompSettings.getModelRole without hostCtx.models.resolve, enforces direct docSyncRules requireApproval & catches inline-code broken links", async () => {

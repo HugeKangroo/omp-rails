@@ -385,19 +385,21 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       }
 
       // First turn tries preview + same-turn apply on AGENTS.md -> barrier must block apply until human confirms!
+      const previewSettled = waitFor((e) => e.type === "session_settled", "preview-blocked settled");
       await send({ type: "prompt", id: "p-preview", message: "预览并应用改动" });
-      await waitFor((e) => e.type === "session_settled", "preview-blocked settled");
+      await previewSettled;
       assert.equal(blockedSameTurnApply, true, "same-turn apply after preview on AGENTS.md must be blocked");
       assert.equal(existsSync(path.join(cwd, "result.txt")), false, "blocked same-turn apply must not touch workspace");
       assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes("AGENTS.md"), "preview must emit governance warning for AGENTS.md");
 
       // Next real human confirmation turn -> apply succeeds cleanly:
+      const confirmSettled = waitFor((e) => e.type === "session_settled", "confirm settled");
       await send({ type: "prompt", id: "p-confirm", message: "我确认同意写入 AGENTS.md，请落盘" });
       await waitForState(() => existsSync(path.join(cwd, "result.txt")), "result.txt applied");
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
       assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
       assert.equal(sawReview, true, "blind review must trigger on balanced rigor when AGENTS.md changes");
-      await waitFor((e) => e.type === "session_settled", "confirm settled");
+      await confirmSettled;
 
       // Verify one-click undo removes newly applied files cleanly via real OMP RPC:
       await send({ type: "prompt", id: "p-undo", message: "撤回刚才写回的改动" });

@@ -187,13 +187,8 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
         const nonGitNote = !run.isGitRepo && run.steps.some((s) => s.mode === "write")
           ? "\n提示：当前目录非 Git 仓库，写步骤按序落盘并自动留存还原快照（可预览确认或放弃撤回）。"
           : "";
-        const hostActive = typeof deps.pi?.getActiveTools === "function" ? deps.pi.getActiveTools() : [];
-        const browserNudge = settings.mode === "assist" && Array.isArray(hostActive) && hostActive.includes("eval")
-          && run.steps.length === 1 && /\b(?:chrome|cdp|browser[-_\s]?relay|playwright)\b|标签页|浏览器/i.test(`${run.goal}\n${run.steps[0]?.goal ?? ""}`)
-          ? "\n提示：当前主会话已直接提供原生 eval（browser.open / 持久 tab），后续连续页面查看、填表、点击或上传请直接在主会话调用 eval 复用标签页，避免冷启动开销。"
-          : "";
         return textResult(
-          `已启动后台计划 ${run.runId}（共 ${run.steps.length} 步，已在后台异步运行）。${nonGitNote}${browserNudge}\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。\n${formatCompactStatus(run)}`,
+          `已启动后台计划 ${run.runId}（共 ${run.steps.length} 步，已在后台异步运行）。${nonGitNote}\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) {
