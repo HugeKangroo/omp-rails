@@ -6,19 +6,16 @@ import {
   summarizeKnowledgeMaintenanceHint,
 } from "./core/knowledge-audit.ts";
 import { normalizeRelPath } from "./core/paths.ts";
-import { loadRailsSettings } from "./core/settings.ts";
+import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
 import type { RailsSettings } from "./core/types.ts";
-import {
-  buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce,
-  STRICT_COORDINATOR_ALLOWED_TOOLS,
-} from "./host/playbook.ts";
+import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
 import { formatReadOnlyDagSummary, syncHostStatusUi } from "./host/status-ui.ts";
 import { registerHarnessTools } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
 import { isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { inspectGitRepo } from "./runner/worktree.ts";
 
-const DIRECT_WRITE_TOOLS = new Set(["edit", "write", "ast_edit", "apply_patch"]);
+const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
 
 function resolveProjectTrust(ctx: any, cwd: string): boolean {
   const raw = ctx?.isProjectTrusted;
@@ -55,8 +52,9 @@ function extractDirectWritePaths(ev: any): string[] {
   return [...out];
 }
 
-function guardAssistSensitiveWrite(ev: any, cwd: string, repoRoot: string): { block: true; reason: string } | undefined {
-  if (!DIRECT_WRITE_TOOLS.has(String(ev?.toolName ?? ""))) return undefined;
+function guardAssistSensitiveWrite(pi: any, ev: any, cwd: string, repoRoot: string): { block: true; reason: string } | undefined {
+  const toolName = String(ev?.toolName ?? "");
+  if (!toolName || HARNESS_TOOL_SET.has(toolName) || isHostReadOnlyTool(pi, toolName)) return undefined;
   const blocked: string[] = [];
   for (const rawPath of extractDirectWritePaths(ev)) {
     const abs = path.resolve(cwd, rawPath);
@@ -76,9 +74,7 @@ function guardAssistSensitiveWrite(ev: any, cwd: string, repoRoot: string): { bl
 
 function createToolSurfaceManager(pi: any) {
   let strictBaselineTools: string[] | null = null;
-  const harnessSet = new Set<string>(HARNESS_TOOL_NAMES);
   const deliverySet = new Set<string>(DELIVERY_ONLY_TOOL_NAMES);
-  const strictAllowedSet = new Set<string>(STRICT_COORDINATOR_ALLOWED_TOOLS);
 
   const apply = async (mode: RailsSettings["mode"], keepDeliveryTools: boolean): Promise<boolean> => {
     if (typeof pi?.setActiveTools !== "function" || typeof pi?.getActiveTools !== "function") return false;
@@ -88,12 +84,12 @@ function createToolSurfaceManager(pi: any) {
       let clearBaseline = false;
 
       if (mode === "strict_coordinator") {
-        if (strictBaselineTools === null) strictBaselineTools = active.filter((t) => !harnessSet.has(t));
-        next = [...new Set([...active.filter((t) => strictAllowedSet.has(t)), ...HARNESS_TOOL_NAMES])];
+        if (strictBaselineTools === null) strictBaselineTools = active.filter((t) => !HARNESS_TOOL_SET.has(t));
+        next = [...new Set([...active.filter((t) => !HARNESS_TOOL_SET.has(t) && isHostReadOnlyTool(pi, t)), ...HARNESS_TOOL_NAMES])];
       } else {
         const baseNative = strictBaselineTools !== null
-          ? [...new Set([...strictBaselineTools, ...active.filter((t) => !harnessSet.has(t))])]
-          : active.filter((t) => !harnessSet.has(t));
+          ? [...new Set([...strictBaselineTools, ...active.filter((t) => !HARNESS_TOOL_SET.has(t))])]
+          : active.filter((t) => !HARNESS_TOOL_SET.has(t));
         clearBaseline = true;
         next = mode === "off"
           ? (keepDeliveryTools ? [...new Set([...baseNative, ...DELIVERY_ONLY_TOOL_NAMES])] : baseNative.filter((t) => !deliverySet.has(t)))
@@ -194,7 +190,7 @@ export default function railsExtension(pi: any): void {
     const cwd = ctx?.cwd ?? process.cwd();
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     if (settings.mode !== "assist") return undefined;
-    return guardAssistSensitiveWrite(ev, cwd, resolveRepoKey(cwd));
+    return guardAssistSensitiveWrite(pi, ev, cwd, resolveRepoKey(cwd));
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {

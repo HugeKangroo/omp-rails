@@ -1,17 +1,9 @@
 import { appendLoopGuardNotice, StageLoopGuard } from "../core/loop-guard.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
-import { getRigorPolicy, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
+import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
 import type { RailsSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
 export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
-export const READ_ONLY_TOOLS = ["read", "grep", "glob", "web_search"] as const;
-const READ_OPT_IN_TOOLS = new Set<string>([...READ_ONLY_TOOLS, "find", "lsp", "ast_grep"]);
-export const WRITE_TOOLS_DEFAULT = ["read", "edit", "write", "bash", "grep", "glob"] as const;
-const FORBIDDEN_BACKGROUND_TOOLS = new Set([
-  "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context",
-  "task", "ask", "eval", "exit_plan_mode", "set_plan_mode",
-  "dag_run", "dag_control", "dag_apply", "project_audit",
-]);
 
 let activeChildCreates = 0;
 let savedChildReentryEnv: string | undefined;
@@ -83,32 +75,18 @@ export async function resolveNativeAgentSpec(input: {
 export function buildIsolatedChildSettings(pi: any): unknown {
   const base = pi?.pi?.settings;
   if (!base || typeof base !== "object") return undefined;
-  const overrides = {
-    "memory.backend": "off",
-    "autolearn.enabled": false,
-    "advisor.enabled": false,
-  };
+  const overrides = { "memory.backend": "off", "autolearn.enabled": false, "advisor.enabled": false };
   if (typeof pi?.pi?.createSubagentSettings === "function") {
-    try {
-      return pi.pi.createSubagentSettings(base, overrides);
-    } catch (err) {
-      void err;
-    }
+    try { return pi.pi.createSubagentSettings(base, overrides); } catch (err) { void err; }
   }
   if (typeof base.overlay === "function") {
-    try {
-      return base.overlay(overrides, { derived: true });
-    } catch (err) {
-      void err;
-    }
+    try { return base.overlay(overrides, { derived: true }); } catch (err) { void err; }
   }
   return undefined;
 }
 
 function getLastAssistantMessage(messages: readonly any[]): any | undefined {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === "assistant") return messages[i];
-  }
+  for (let i = messages.length - 1; i >= 0; i -= 1) if (messages[i]?.role === "assistant") return messages[i];
   return undefined;
 }
 
@@ -118,11 +96,7 @@ function extractAssistantText(messages: readonly any[]): string {
     if (m?.role !== "assistant") continue;
     if (typeof m.content === "string" && m.content.trim()) return m.content.trim();
     if (Array.isArray(m.content)) {
-      const text = m.content
-        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-        .map((b: any) => b.text)
-        .join("\n")
-        .trim();
+      const text = m.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n").trim();
       if (text) return text;
     }
   }
@@ -144,15 +118,19 @@ function sumSessionUsage(messages: readonly any[]): UsageSummary {
   return { inputTokens, outputTokens, costUsd };
 }
 
-function resolveStepTools(mode: "read" | "write", agentSpec: DiscoveredAgentSpec | null): string[] {
-  const base = mode === "read" ? [...READ_ONLY_TOOLS] : [...WRITE_TOOLS_DEFAULT];
-  if (!agentSpec?.tools?.length) return base;
-  const filtered = agentSpec.tools.filter((t) => !FORBIDDEN_BACKGROUND_TOOLS.has(t));
-  if (mode === "read") {
-    const inter = filtered.filter((t) => READ_OPT_IN_TOOLS.has(t));
-    return inter.length > 0 ? inter : [...READ_ONLY_TOOLS];
-  }
-  return filtered.length > 0 ? filtered : base;
+export async function applyChildToolScope(
+  childSession: any, pi: any, mode: "read" | "write", agentSpec: DiscoveredAgentSpec | null,
+): Promise<string[] | null> {
+  if (typeof childSession?.getActiveToolNames !== "function" || typeof childSession?.setActiveToolsByName !== "function") return null;
+  const baseActive: string[] = childSession.getActiveToolNames();
+  const allMounted = new Set<string>(typeof childSession?.getAllToolNames === "function" ? childSession.getAllToolNames() : baseActive);
+  const filterRo = (list: readonly string[]): string[] => list.filter((t) => isHostReadOnlyTool(pi, t));
+  const declared = agentSpec?.tools?.length ? agentSpec.tools.filter((t) => allMounted.has(t)) : [];
+  const scoped = declared.length > 0 ? (mode === "read" ? filterRo(declared) : declared) : [];
+  let desired = scoped.length > 0 ? scoped : (mode === "read" ? filterRo(baseActive) : baseActive);
+  if (mode === "write" && allMounted.has("need_decision")) desired = [...new Set([...desired, "need_decision"])];
+  await childSession.setActiveToolsByName(desired);
+  return desired;
 }
 
 export interface ExecuteStepTurnInput {
@@ -194,7 +172,7 @@ function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Discovere
       : "You are working inside an isolated workspace. Make clean, minimal changes directly on disk and verify your work. "
         + "Do not add narrating or redundant code comments; express intent through clear names, types, and tests instead. "
         + "In your final summary, state concrete changes made, exact verification commands/results, and any unverified scope or remaining risk — never claim unverified fixes. "
-        + "Only call `need_decision` if you hit a genuine ambiguity that requires the human user's decision.",
+        + "Only call `need_decision` (or run `need_decision -j '{\"question\":\"...\"}'` via bash) if you hit a genuine ambiguity that requires the human user's decision.",
     "Never invent file paths, APIs, test results, or external facts. Do not attempt to write global skills or memory.",
     `<project-orientation>\n${orient}\n</project-orientation>`,
   ];
@@ -332,7 +310,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   if (input.signal?.aborted) {
     return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
   }
-  const allowedTools = resolveStepTools(input.step.mode, agentSpec);
+  const enableLsp = Boolean(agentSpec?.tools?.includes("lsp"));
   const selectedSpec = pickModelSpec(input, agentSpec);
   const { model, thinking } = resolveModelSpec(selectedSpec, input.hostCtx, input.pi?.pi?.settings);
   const usedAgentModel = Boolean(
@@ -360,7 +338,6 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   input.signal?.addEventListener("abort", onAbort, { once: true });
 
   const customTools = input.step.mode === "write" ? [needDecisionTool] : [];
-  const toolNames = input.step.mode === "write" ? [...allowedTools, "need_decision"] : allowedTools;
 
   try {
     const inMem = input.pi?.pi?.SessionManager?.inMemory?.(input.workDir);
@@ -375,17 +352,17 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
       ...(childSettings ? { settings: childSettings } : {}),
       hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false,
       disableExtensionDiscovery: true, noContextFiles: input.noContextFiles === true,
-      enableMCP: false, enableLsp: allowedTools.includes("lsp"),
+      enableMCP: false, enableLsp,
       skills: [], preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [],
       customSystemPrompt: buildStepSystemPrompt(input, agentSpec),
       customTools,
       preloadedPreparedExtensions: [{ path: "<omp-rails-guard>", resolvedPath: "<omp-rails-guard>", factory: guardExtension, error: null }],
-      restrictToolNames: true, toolNames, allowRestrictedCustomTools: true,
     }));
     childSession = created.session;
     if (input.signal?.aborted) {
       return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
     }
+    await applyChildToolScope(childSession, input.pi, input.step.mode, agentSpec);
 
     const unsubscribe = typeof childSession?.subscribe === "function"
       ? childSession.subscribe((ev: any) => {

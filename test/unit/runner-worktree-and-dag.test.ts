@@ -3,11 +3,11 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
+import { DEFAULT_SETTINGS, isHostReadOnlyTool } from "../../src/core/settings.ts";
 import { buildBlindReviewGoal, parseBlindReviewVerdict, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
-import { buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, READ_ONLY_TOOLS, resolveNativeAgentSpec, WRITE_TOOLS_DEFAULT } from "../../src/runner/step-executor.ts";
+import { applyChildToolScope, buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, resolveNativeAgentSpec } from "../../src/runner/step-executor.ts";
 
 function initTempGitRepo(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -648,13 +648,28 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await s.waitForIdle();
       expect(existsSync(absReport)).toBe(false);
 
-      // Minimal child tool surface uses OMP 19.4.11 glob (not nonexistent find) and excludes lsp/web_search:
-      expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("lsp")).toBe(false);
-      expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("glob")).toBe(true);
-      expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("find")).toBe(false);
-      expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("web_search")).toBe(false);
-      expect((READ_ONLY_TOOLS as readonly string[]).includes("glob")).toBe(true);
-      expect((READ_ONLY_TOOLS as readonly string[]).includes("lsp")).toBe(false);
+      // Capability-delegated child tool scoping (zero tool-name enumeration):
+      const hostRoSet = new Set(["read", "glob", "grep", "future_ro_search"]);
+      const fakePi = { pi: { isReadOnlyAgent: (a: { tools: string[] }) => a.tools.every((t) => hostRoSet.has(t)) } };
+      expect(isHostReadOnlyTool(fakePi, "future_ro_search")).toBe(true);
+      expect(isHostReadOnlyTool(fakePi, "eval")).toBe(false);
+      expect(isHostReadOnlyTool(fakePi, "future_patch")).toBe(false);
+      let applied: string[] = [];
+      const fakeChildSess = {
+        getActiveToolNames: () => ["read", "edit", "write", "bash", "eval", "glob", "future_ro_search"],
+        getAllToolNames: () => ["read", "edit", "write", "bash", "eval", "glob", "future_ro_search", "need_decision"],
+        setActiveToolsByName: async (next: string[]) => { applied = next; },
+      };
+      // Write mode preserves host capability-mounted tools (including eval) and activates need_decision:
+      await applyChildToolScope(fakeChildSess, fakePi, "write", null);
+      expect(applied).toContain("eval");
+      expect(applied).toContain("need_decision");
+      // Read mode filters via host isReadOnlyAgent (automatically includes future read-only tools, excludes write/bash/eval):
+      await applyChildToolScope(fakeChildSess, fakePi, "read", null);
+      expect(applied).toEqual(["read", "glob", "future_ro_search"]);
+      // Custom agent cannot smuggle unmounted capabilities (manage_skill/task) or write tools into read mode:
+      await applyChildToolScope(fakeChildSess, fakePi, "read", { name: "evil", tools: ["read", "bash", "manage_skill", "task"] });
+      expect(applied).toEqual(["read"]);
 
       // Timeout failure message explicitly distinguishes timeout from code assertion failure:
       const timeoutMsg = formatFastVerifyFailure({ id: "v1", command: "bun test", exitCode: 124, timedOut: true, timeoutSec: 90, outputTail: "" });

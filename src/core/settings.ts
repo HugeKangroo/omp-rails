@@ -270,3 +270,13 @@ export function normalizeUsageSummary(raw: unknown): UsageSummary | null {
     costUsd: Number.isFinite(costUsd) ? costUsd : 0,
   };
 }
+
+const FALLBACK_READ_ONLY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait"]);
+
+export function isHostReadOnlyTool(pi: any, toolName: string): boolean {
+  if (!toolName) return false;
+  if (typeof pi?.pi?.isReadOnlyAgent === "function") {
+    try { return Boolean(pi.pi.isReadOnlyAgent({ tools: [toolName] })); } catch (err) { void err; }
+  }
+  return FALLBACK_READ_ONLY_TOOLS.has(toolName);
+}

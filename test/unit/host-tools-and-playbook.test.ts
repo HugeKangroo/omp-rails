@@ -35,6 +35,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(specBlock).toContain("伴随模式快捷调用");
     expect(specBlock).toContain("dag_run -j");
     expect(specBlock).toContain("skill://interrogate");
+    expect(specBlock).toContain("原生 `eval`");
+    expect(specBlock).toContain("即便历史对话曾走后台任务也以本规则为准");
     expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
     expect(specBlock).toContain("SPEC.md / docs/SPEC.md");
 
@@ -310,6 +312,10 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(blockMultiPatch?.reason).toContain("skills/demo/SKILL.md");
       expect(onToolCall({ toolName: "edit", input: { input: "@@:open README.md\n@@:find\nx\n@@:rep\ny\n" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
       expect(onToolCall({ toolName: "edit", input: { path: "README.md" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
+      // Future unknown mutating tool targeting protected path is automatically blocked via !isHostReadOnlyTool:
+      expect(onToolCall({ toolName: "future_patch_tool", input: { path: "AGENTS.md" } }, { cwd: dir, isProjectTrusted: true })?.block).toBe(true);
+      // Read-only tool reading protected path is allowed:
+      expect(onToolCall({ toolName: "read", input: { path: "AGENTS.md" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
       expect(onToolCall({ toolName: "write", input: { path: "/tmp/external-scratch.md" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "off" } } }));
       expect(onToolCall({ toolName: "edit", input: { path: "AGENTS.md" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
@@ -376,6 +382,45 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       await dagApply.execute("5b", { action: "preview" }, undefined, undefined, ctx);
       const allowed = await dagApply.execute("6", { action: "apply" }, undefined, undefined, ctx);
       expect(allowed.content[0].text).toContain("已确认保留工作区改动");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("strict_coordinator delegates read-only filtering to host isReadOnlyAgent & dag_run emits non-blocking browser nudge when eval is active", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-host-ro-"));
+    try {
+      mkdirSync(path.join(dir, ".omp"), { recursive: true });
+      const tools = new Map<string, any>();
+      const handlers = new Map<string, (...args: any[]) => any>();
+      let activeTools = ["read", "edit", "write", "bash", "eval", "custom_ro_tool"];
+      railsExtension({
+        pi: { isReadOnlyAgent: (a: { tools: string[] }) => a.tools.every((t) => t === "read" || t === "custom_ro_tool") },
+        registerTool: (t: any) => tools.set(t.name, t),
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+        getActiveTools: () => activeTools,
+        setActiveTools: async (next: string[]) => { activeTools = next; },
+      });
+      const before = handlers.get("before_agent_start")!;
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "strict_coordinator" } } }));
+      await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+      expect(activeTools).toContain("custom_ro_tool");
+      expect(activeTools).not.toContain("eval");
+      expect(activeTools).not.toContain("bash");
+
+      // Switch back to assist and launch a single-step Chrome check -> non-blocking browser nudge is emitted:
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "assist" } } }));
+      await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+      expect(activeTools).toContain("eval");
+      const dagRun = tools.get("dag_run")!;
+      const dagCtrl = tools.get("dag_control")!;
+      const res = await dagRun.execute("b1", {
+        goal: "只读检查用户 Chrome 当前标签页状态",
+        steps: [{ id: "chk", title: "Check", goal: "Inspect Chrome tab", mode: "read" }],
+      }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
+      expect(res.content[0].text).toContain("当前主会话已直接提供原生 eval");
+      await dagCtrl.execute("b2", { action: "cancel" }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

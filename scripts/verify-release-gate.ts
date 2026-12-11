@@ -305,6 +305,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
   let previewText = "";
   let blockedSameTurnApply = false;
   let childToolNames: string[] = [];
+  let reviewToolNames: string[] = [];
   let mainPhase = 0;
 
   await runOmpScenario({
@@ -316,6 +317,9 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       const last = msgs.at(-1);
       if (isBlindReviewSession(msgs)) {
         sawReview = true;
+        if (reviewToolNames.length === 0) {
+          reviewToolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
+        }
         return sseText("VERDICT: PASS\nVerified result.txt and AGENTS.md cleanly.");
       }
       if (isChildSession(msgs)) {
@@ -373,8 +377,11 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       assert.equal(existsSync(path.join(cwd, "result.txt")), false, "worktree must isolate real workspace before apply");
       const readyState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
       assert.ok(readyState.steps[0]?.verifyRuns?.some((v: any) => v.exitCode === 0), "fastVerify must actually execute and pass");
-      for (const forbidden of ["manage_skill", "learn", "dag_run", "lsp"]) {
+      for (const forbidden of ["manage_skill", "learn", "dag_run", "lsp", "task", "memory_edit"]) {
         assert.ok(!childToolNames.includes(forbidden), `child write session must exclude ${forbidden}`);
+      }
+      for (const mut of ["bash", "edit", "write", "eval"]) {
+        assert.ok(!reviewToolNames.includes(mut), `read-only blind review must exclude ${mut}`);
       }
 
       // First turn tries preview + same-turn apply on AGENTS.md -> barrier must block apply until human confirms!
