@@ -7,7 +7,7 @@ import { DEFAULT_SETTINGS, isHostReadOnlyTool } from "../../src/core/settings.ts
 import { buildBlindReviewGoal, parseBlindReviewVerdict, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
-import { applyChildToolScope, buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, resolveNativeAgentSpec } from "../../src/runner/step-executor.ts";
+import { appendStepSystemPrompt, applyChildToolScope, buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, executeStepTurn, pickModelSpec, resolveNativeAgentSpec } from "../../src/runner/step-executor.ts";
 
 function initTempGitRepo(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -670,6 +670,35 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       // Custom agent cannot smuggle unmounted capabilities (manage_skill/task) or write tools into read mode:
       await applyChildToolScope(fakeChildSess, fakePi, "read", { name: "evil", tools: ["read", "bash", "manage_skill", "task"] });
       expect(applied).toEqual(["read"]);
+
+      // appendStepSystemPrompt preserves OMP string[] prompt blocks without mutating input, and executeStepTurn uses systemPrompt callback (not customSystemPrompt):
+      const baseBlocks = ["OMP Block 1", "OMP Block 2"];
+      const appendedArr = appendStepSystemPrompt(baseBlocks, "RAILS_STEP") as string[];
+      expect(appendedArr).toEqual(["OMP Block 1", "OMP Block 2", "RAILS_STEP"]);
+      expect(baseBlocks).toEqual(["OMP Block 1", "OMP Block 2"]);
+      expect(appendStepSystemPrompt("OMP Base\n", "RAILS_STEP")).toBe("OMP Base\n\nRAILS_STEP");
+      expect(appendStepSystemPrompt("", "RAILS_STEP")).toBe("RAILS_STEP");
+      let capturedCreateOpts: any = null;
+      await executeStepTurn({
+        pi: {
+          pi: {
+            createAgentSession: async (opts: any) => {
+              capturedCreateOpts = opts;
+              return { session: { prompt: async () => undefined, messages: [{ role: "assistant", content: "ok" }], dispose: async () => undefined } };
+            },
+          },
+        },
+        hostCtx: {},
+        settings: DEFAULT_SETTINGS,
+        step: { id: "s1", title: "Step 1", goal: "Do work", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        workDir: dir, repoRoot: dir, isProjectTrusted: true, upstreamSummaries: [],
+      });
+      expect(capturedCreateOpts.customSystemPrompt).toBeUndefined();
+      expect(typeof capturedCreateOpts.systemPrompt).toBe("function");
+      const merged = capturedCreateOpts.systemPrompt(["Native OMP"]);
+      expect(Array.isArray(merged)).toBe(true);
+      expect(merged[0]).toBe("Native OMP");
+      expect(merged[1]).toContain("explicitly instructs you to run relevant verification");
 
       // Timeout failure message explicitly distinguishes timeout from code assertion failure:
       const timeoutMsg = formatFastVerifyFailure({ id: "v1", command: "bun test", exitCode: 124, timedOut: true, timeoutSec: 90, outputTail: "" });

@@ -306,6 +306,8 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
   let blockedSameTurnApply = false;
   let childToolNames: string[] = [];
   let reviewToolNames: string[] = [];
+  let childSysPrompt = "";
+  let reviewSysPrompt = "";
   let mainPhase = 0;
 
   await runOmpScenario({
@@ -319,12 +321,14 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         sawReview = true;
         if (reviewToolNames.length === 0) {
           reviewToolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
+          reviewSysPrompt = msgText(msgs[0] ?? {});
         }
         return sseText("VERDICT: PASS\nVerified result.txt and AGENTS.md cleanly.");
       }
       if (isChildSession(msgs)) {
         if (childToolNames.length === 0) {
           childToolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
+          childSysPrompt = msgText(msgs[0] ?? {});
         }
         const toolCount = msgs.filter((m) => m.role === "tool").length;
         if (toolCount === 0) return sseToolCall("c-w1", "write", { path: "result.txt", content: "ok\n" });
@@ -382,6 +386,14 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       }
       for (const mut of ["bash", "edit", "write", "eval"]) {
         assert.ok(!reviewToolNames.includes(mut), `read-only blind review must exclude ${mut}`);
+      }
+      assert.ok(childSysPrompt.includes("Every turn costs seconds") && childSysPrompt.includes("# Tool Inventory"), "child write session must inherit OMP native system prompt");
+      assert.ok(childSysPrompt.includes("need_decision"), "child write system prompt must expose need_decision");
+      const reviewInv = reviewSysPrompt.match(/# Tool Inventory\n([^\n]+)/)?.[1] ?? "";
+      assert.ok(reviewSysPrompt.includes("Every turn costs seconds"), "blind review must inherit OMP native system prompt");
+      assert.ok(!reviewSysPrompt.includes("<repo-rules>"), "zero-history blind review (noContextFiles=true) must not inject AGENTS.md repo rules");
+      for (const mut of ["bash", "edit", "write", "eval"]) {
+        assert.ok(!reviewInv.split(/[,\s]+/).includes(mut), `blind review # Tool Inventory must exclude ${mut}`);
       }
 
       // First turn tries preview + same-turn apply on AGENTS.md -> barrier must block apply until human confirms!

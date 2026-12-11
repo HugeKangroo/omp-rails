@@ -161,6 +161,12 @@ export interface ExecuteStepTurnResult {
   usage: UsageSummary;
 }
 
+export function appendStepSystemPrompt(base: unknown, stepBlock: string): unknown {
+  if (Array.isArray(base)) return [...base, stepBlock];
+  if (typeof base === "string" && base.trim()) return `${base.trimEnd()}\n\n${stepBlock}`;
+  return stepBlock;
+}
+
 function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): string {
   const orient = buildProjectOrientation(input.workDir);
   const customBody = (agentSpec?.systemPrompt ?? agentSpec?.prompt ?? "").trim();
@@ -169,10 +175,10 @@ function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Discovere
     input.step.mode === "read"
       ? "Stay strictly read-only. Separate verified facts (citing observed files/lines) from inferences; "
         + "explicitly flag unverified APIs, gaps, or uncovered scope instead of guessing to pad your answer. Finish with a concise factual report."
-      : "You are working inside an isolated workspace. Make clean, minimal changes directly on disk and verify your work. "
+      : "You are working inside an isolated workspace. Make clean, minimal changes directly on disk; this assignment explicitly instructs you to run relevant verification checks/tests after editing. "
         + "Do not add narrating or redundant code comments; express intent through clear names, types, and tests instead. "
         + "In your final summary, state concrete changes made, exact verification commands/results, and any unverified scope or remaining risk — never claim unverified fixes. "
-        + "Only call `need_decision` (or run `need_decision -j '{\"question\":\"...\"}'` via bash) if you hit a genuine ambiguity that requires the human user's decision.",
+        + "Only call `need_decision` if you hit a genuine ambiguity that requires the human user's decision.",
     "Never invent file paths, APIs, test results, or external facts. Do not attempt to write global skills or memory.",
     `<project-orientation>\n${orient}\n</project-orientation>`,
   ];
@@ -343,6 +349,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     const inMem = input.pi?.pi?.SessionManager?.inMemory?.(input.workDir);
     const agentId = `rails-v2-${input.step.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
     const childSettings = buildIsolatedChildSettings(input.pi);
+    const stepPromptBlock = buildStepSystemPrompt(input, agentSpec);
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
       cwd: input.workDir, agentId, parentTaskPrefix: agentId, taskDepth: 1,
       modelRegistry: input.hostCtx?.modelRegistry,
@@ -354,7 +361,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
       disableExtensionDiscovery: true, noContextFiles: input.noContextFiles === true,
       enableMCP: false, enableLsp,
       skills: [], preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [],
-      customSystemPrompt: buildStepSystemPrompt(input, agentSpec),
+      systemPrompt: (base: unknown) => appendStepSystemPrompt(base, stepPromptBlock),
       customTools,
       preloadedPreparedExtensions: [{ path: "<omp-rails-guard>", resolvedPath: "<omp-rails-guard>", factory: guardExtension, error: null }],
     }));
