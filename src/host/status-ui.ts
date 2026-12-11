@@ -18,27 +18,16 @@ export function formatStatusLine(mode: RailsMode, run: RunState | null): string 
       ? `后台任务 ${running} 进行中 · ${waitLabel} · 请在对话中回复`
       : `后台任务待拍板 (${done}/${total}) · 请在对话中回复`;
   }
-  if (run.status === "paused") {
-    return `后台任务已暂停 (${done}/${total}) · 可随时继续`;
-  }
-  if (run.status === "ready_to_apply") {
-    return `后台改动已就绪 (${done}/${total}) · 待确认写回`;
-  }
-  if (run.status === "failed") {
-    return `后台任务有阻塞 (${done}/${total}) · 按 Alt+A 看详情`;
-  }
+  if (run.status === "paused") return `后台任务已暂停 (${done}/${total}) · 可随时继续`;
+  if (run.status === "ready_to_apply") return `后台改动已就绪 (${done}/${total}) · 请在对话中回复确认写回或放弃`;
+  if (run.status === "failed") return `后台任务有阻塞 (${done}/${total}) · 按 Alt+A 看详情`;
   return `后台任务 ${done}/${total} 完成 · ${running} 进行中 · Alt+A 看详情`;
 }
 
 export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null): void {
   const ui = hostCtx?.ui;
   if (!ui) return;
-  const line = formatStatusLine(mode, run);
-  try {
-    ui.setStatus?.(STATUS_KEY, line);
-  } catch (err) {
-    void err;
-  }
+  try { ui.setStatus?.(STATUS_KEY, formatStatusLine(mode, run)); } catch (err) { void err; }
 }
 
 export function formatReadOnlyDagSummary(run: RunState | null): string {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { invalidateKnowledgeAuditCache } from "../../src/core/knowledge-audit.ts";
@@ -29,8 +29,12 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
+    expect(strictBlock).not.toContain("伴随模式快捷调用");
     expect(strictBlock).not.toContain("项目需求真源：");
     const specBlock = buildPlaybookBlock("assist", null, null, "docs/SPEC.md")!;
+    expect(specBlock).toContain("伴随模式快捷调用");
+    expect(specBlock).toContain("dag_run -j");
+    expect(specBlock).toContain("skill://interrogate");
     expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
     expect(specBlock).toContain("SPEC.md / docs/SPEC.md");
 
@@ -86,6 +90,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(appended.length).toBe(1);
     expect(formatStatusLine("off", null)).toBeUndefined();
     expect(formatStatusLine("strict_coordinator", null)).toBe("总控模式");
+    expect(formatStatusLine("assist", {
+      runId: "r-ready", cwd: "/tmp", goal: "g", isGitRepo: false, status: "ready_to_apply",
+      steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 }],
+      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+    })).toContain("请在对话中回复确认写回或放弃");
     expect(formatReadOnlyDagSummary(null)).toContain("没有任务计划");
 
     const failingBridge = createSubagentBridge({
@@ -279,6 +288,94 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       writeFileSync(path.join(dir, "docs", "SPEC.md"), "# Spec\n");
       const resSpec = await before({ systemPrompt: ["Native OMP"] }, { cwd: dir, isProjectTrusted: true });
       expect(resSpec.systemPrompt.join("\n")).toContain("项目需求真源：docs/SPEC.md");
+
+      // 1A: assist mode blocks direct edit/write on protected files (including symlinked .omp/skills target) while allowing ordinary files & mode=off:
+      mkdirSync(path.join(dir, ".omp"), { recursive: true });
+      mkdirSync(path.join(dir, "skills", "demo"), { recursive: true });
+      symlinkSync("../skills", path.join(dir, ".omp", "skills"));
+      writeFileSync(path.join(dir, "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: demo\n---\n");
+      const onToolCall = handlers.get("tool_call")!;
+      const blockAgents = onToolCall({ toolName: "edit", input: { path: "AGENTS.md" } }, { cwd: dir, isProjectTrusted: true });
+      expect(blockAgents?.block).toBe(true);
+      expect(blockAgents?.reason).toContain("dag_run -j");
+      const blockSpec = onToolCall({ toolName: "write", input: { path: "docs/SPEC.md" } }, { cwd: dir, isProjectTrusted: true });
+      expect(blockSpec?.block).toBe(true);
+      const blockSymSkill = onToolCall({ toolName: "edit", input: { path: "skills/demo/SKILL.md" } }, { cwd: dir, isProjectTrusted: true });
+      expect(blockSymSkill?.block).toBe(true);
+      const blockMultiPatch = onToolCall({
+        toolName: "edit",
+        input: { input: "@@:open README.md\n@@:find\nx\n@@:rep\ny\n@@:open skills/demo/SKILL.md\n@@:find\na\n@@:rep\nb\n" },
+      }, { cwd: dir, isProjectTrusted: true });
+      expect(blockMultiPatch?.block).toBe(true);
+      expect(blockMultiPatch?.reason).toContain("skills/demo/SKILL.md");
+      expect(onToolCall({ toolName: "edit", input: { input: "@@:open README.md\n@@:find\nx\n@@:rep\ny\n" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
+      expect(onToolCall({ toolName: "edit", input: { path: "README.md" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
+      expect(onToolCall({ toolName: "write", input: { path: "/tmp/external-scratch.md" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "off" } } }));
+      expect(onToolCall({ toolName: "edit", input: { path: "AGENTS.md" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces cross-turn human approval barrier before dag_apply(apply) on sensitive governance files", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-apply-barrier-"));
+    try {
+      mkdirSync(path.join(dir, ".omp"), { recursive: true });
+      mkdirSync(path.join(dir, "skills", "demo"), { recursive: true });
+      symlinkSync("../skills", path.join(dir, ".omp", "skills"));
+      writeFileSync(path.join(dir, "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: demo\n---\n");
+      mkdirSync(path.dirname(runStateFilePath(dir)), { recursive: true });
+      writeFileSync(runStateFilePath(dir), JSON.stringify({
+        runId: "run-sens", cwd: dir, goal: "g", isGitRepo: false, status: "ready_to_apply",
+        steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["skills/demo/SKILL.md"], verifyRuns: [], spentUsd: 0 }],
+        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 100,
+      }));
+      const tools = new Map<string, any>();
+      const handlers = new Map<string, (...args: any[]) => any>();
+      railsExtension({
+        registerTool: (t: any) => tools.set(t.name, t),
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+        getActiveTools: () => ["read", "edit", "write", "bash"],
+        setActiveTools: async () => undefined,
+      });
+      const dagApply = tools.get("dag_apply")!;
+      const before = handlers.get("before_agent_start")!;
+      const onInput = handlers.get("input")!;
+      const onSwitch = handlers.get("session_switch")!;
+      const ctx = { cwd: dir, isProjectTrusted: true };
+
+      // 1. Direct apply without preview is blocked:
+      await before({ reason: "prompt", systemPrompt: ["Native"] }, ctx);
+      const directBlock = await dagApply.execute("1", { action: "apply" }, undefined, undefined, ctx);
+      expect(directBlock.content[0].text).toContain("写回已拦截");
+      expect(directBlock.content[0].text).toContain("必须先执行 preview");
+
+      // 2. Preview followed by same-turn apply is blocked (and non-human hooks do not unlock):
+      const prev1 = await dagApply.execute("2", { action: "preview" }, undefined, undefined, ctx);
+      expect(prev1.content[0].text).toContain("⚠️ 重要提示");
+      const sameTurnBlock = await dagApply.execute("3", { action: "apply" }, undefined, undefined, ctx);
+      expect(sameTurnBlock.content[0].text).toContain("不可与 preview 在同一轮连续写回");
+      onInput({ source: "extension", text: "synthetic" });
+      await before({ reason: "async", systemPrompt: ["Native"] }, ctx);
+      const stillBlocked = await dagApply.execute("3b", { action: "apply" }, undefined, undefined, ctx);
+      expect(stillBlocked.content[0].text).toContain("写回已拦截");
+
+      // 3. Session switch invalidates prior preview record:
+      await onSwitch({}, ctx);
+      onInput({ source: "interactive", text: "确认写回" });
+      await before({ reason: "prompt", systemPrompt: ["Native"] }, ctx);
+      const postSwitchBlock = await dagApply.execute("4", { action: "apply" }, undefined, undefined, ctx);
+      expect(postSwitchBlock.content[0].text).toContain("必须先执行 preview");
+
+      // 4. Fresh preview -> next real human turn (even if preview is re-called in turn 2) unlocks apply:
+      await dagApply.execute("5", { action: "preview" }, undefined, undefined, ctx);
+      onInput({ source: "interactive", text: "我确认同意，请写回" });
+      await before({ reason: "prompt", systemPrompt: ["Native"] }, ctx);
+      await dagApply.execute("5b", { action: "preview" }, undefined, undefined, ctx);
+      const allowed = await dagApply.execute("6", { action: "apply" }, undefined, undefined, ctx);
+      expect(allowed.content[0].text).toContain("已确认保留工作区改动");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

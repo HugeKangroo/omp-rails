@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { findProjectSpecPath } from "./core/doc-governance.ts";
+import { findProjectSpecPath, isPathSensitiveInDir } from "./core/doc-governance.ts";
 import {
   auditProjectKnowledge, auditProjectKnowledgeCached, formatKnowledgeAuditReport,
   summarizeKnowledgeMaintenanceHint,
 } from "./core/knowledge-audit.ts";
+import { normalizeRelPath } from "./core/paths.ts";
 import { loadRailsSettings } from "./core/settings.ts";
 import type { RailsSettings } from "./core/types.ts";
 import {
@@ -17,24 +18,60 @@ import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
 import { isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { inspectGitRepo } from "./runner/worktree.ts";
 
+const DIRECT_WRITE_TOOLS = new Set(["edit", "write", "ast_edit", "apply_patch"]);
+
 function resolveProjectTrust(ctx: any, cwd: string): boolean {
   const raw = ctx?.isProjectTrusted;
   if (typeof raw === "boolean") return raw;
-  if (typeof raw === "function") {
-    try {
-      return Boolean(raw(cwd));
-    } catch {
-      return false;
-    }
-  }
+  if (typeof raw === "function") { try { return Boolean(raw(cwd)); } catch { return false; } }
   return false;
 }
 
 function sameToolSet(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
   const setA = new Set(a);
-  if (setA.size !== b.length) return false;
-  return b.every((item) => setA.has(item));
+  return setA.size === b.length && b.every((item) => setA.has(item));
+}
+
+function extractDirectWritePaths(ev: any): string[] {
+  const inp = ev?.input;
+  if (!inp || typeof inp !== "object") return [];
+  const out = new Set<string>();
+  const add = (raw: unknown): void => {
+    if (typeof raw !== "string") return;
+    const cleaned = raw.trim().replace(/^["']|["']$/g, "");
+    if (cleaned && cleaned !== "/dev/null") out.add(cleaned);
+  };
+  add(inp.path);
+  add(inp.file_path);
+  for (const list of [inp.paths, inp.files]) if (Array.isArray(list)) for (const p of list) add(p);
+  for (const blob of [inp.input, inp.patch, inp.diff]) {
+    if (typeof blob !== "string") continue;
+    for (const m of blob.matchAll(/^@@:(?:open|create|delete|move|rename|write)\s+(.+)$/gm)) {
+      for (const seg of m[1]!.split(/\s*->\s*/)) add(seg);
+    }
+    for (const m of blob.matchAll(/^\*\*\*\s+(?:Update|Add|Delete|Move to)\s+File:\s+(.+)$/gm)) add(m[1]);
+  }
+  return [...out];
+}
+
+function guardAssistSensitiveWrite(ev: any, cwd: string, repoRoot: string): { block: true; reason: string } | undefined {
+  if (!DIRECT_WRITE_TOOLS.has(String(ev?.toolName ?? ""))) return undefined;
+  const blocked: string[] = [];
+  for (const rawPath of extractDirectWritePaths(ev)) {
+    const abs = path.resolve(cwd, rawPath);
+    const rel = normalizeRelPath(path.relative(repoRoot, abs));
+    if (!rel || rel === "." || rel === ".." || rel.startsWith("../")) continue;
+    const subRel = normalizeRelPath(path.relative(cwd, abs));
+    const hit = isPathSensitiveInDir(repoRoot, rel)
+      || (cwd !== repoRoot && Boolean(subRel) && !subRel.startsWith("../") && isPathSensitiveInDir(cwd, subRel));
+    if (hit) blocked.push(rel);
+  }
+  if (blocked.length === 0) return undefined;
+  return {
+    block: true,
+    reason: `受保护的规范/需求/技能文件 (${blocked.join(", ")}) 不能在主会话直接修改，必须经后台隔离流水线并预览确认（支持 Git 隔离与非 Git 写前快照，均保留既有未提交改动）。请改用 dag_run（bash 中可直接执行：dag_run -j '{"goal":"...","template":"implement"}'），完成后用 dag_apply -j '{"action":"preview"}' 给用户确认；切勿改用 bash 直接覆写文件。`,
+  };
 }
 
 function createToolSurfaceManager(pi: any) {
@@ -51,24 +88,17 @@ function createToolSurfaceManager(pi: any) {
       let clearBaseline = false;
 
       if (mode === "strict_coordinator") {
-        if (strictBaselineTools === null) {
-          strictBaselineTools = active.filter((t) => !harnessSet.has(t));
-        }
+        if (strictBaselineTools === null) strictBaselineTools = active.filter((t) => !harnessSet.has(t));
         next = [...new Set([...active.filter((t) => strictAllowedSet.has(t)), ...HARNESS_TOOL_NAMES])];
       } else {
         const baseNative = strictBaselineTools !== null
           ? [...new Set([...strictBaselineTools, ...active.filter((t) => !harnessSet.has(t))])]
           : active.filter((t) => !harnessSet.has(t));
         clearBaseline = true;
-        if (mode === "off") {
-          next = keepDeliveryTools
-            ? [...new Set([...baseNative, ...DELIVERY_ONLY_TOOL_NAMES])]
-            : baseNative.filter((t) => !deliverySet.has(t));
-        } else {
-          next = [...new Set([...baseNative, ...HARNESS_TOOL_NAMES])];
-        }
+        next = mode === "off"
+          ? (keepDeliveryTools ? [...new Set([...baseNative, ...DELIVERY_ONLY_TOOL_NAMES])] : baseNative.filter((t) => !deliverySet.has(t)))
+          : [...new Set([...baseNative, ...HARNESS_TOOL_NAMES])];
       }
-
       if (sameToolSet(active, next)) {
         if (clearBaseline) strictBaselineTools = null;
         return false;
@@ -117,6 +147,8 @@ export default function railsExtension(pi: any): void {
   const shownMaintenanceHints = new Map<string, string>();
   const gitRootCache = new Map<string, string>();
   const toolSurface = createToolSurfaceManager(pi);
+  let humanTurn = 0;
+  let sessionEpoch = 0;
 
   const resolveRepoKey = (cwd: string): string => {
     const abs = path.resolve(cwd);
@@ -130,10 +162,7 @@ export default function railsExtension(pi: any): void {
   const getScheduler = (cwd: string): DagScheduler => {
     const key = resolveRepoKey(cwd);
     let inst = schedulers.get(key);
-    if (!inst) {
-      inst = new DagScheduler();
-      schedulers.set(key, inst);
-    }
+    if (!inst) { inst = new DagScheduler(); schedulers.set(key, inst); }
     return inst;
   };
 
@@ -143,64 +172,48 @@ export default function railsExtension(pi: any): void {
   const syncSessionSurface = async (ctx: any, resetHint: boolean): Promise<void> => {
     const cwd = ctx?.cwd ?? process.cwd();
     const repoKey = resolveRepoKey(cwd);
-    if (resetHint) {
-      shownMaintenanceHints.delete(repoKey);
-      toolSurface.resetBaseline();
-    }
-    const isTrusted = resolveProjectTrust(ctx, cwd);
-    const settings = loadSettings(ctx, cwd, isTrusted);
+    if (resetHint) { shownMaintenanceHints.delete(repoKey); toolSurface.resetBaseline(); sessionEpoch += 1; }
+    const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     const run = getScheduler(cwd).hydrate(cwd);
     syncHostStatusUi(ctx, settings.mode, run);
     await toolSurface.apply(settings.mode, runNeedsDeliveryTools(run));
   };
 
   registerHarnessTools({
-    pi,
-    getScheduler,
-    resolveRepoRoot: resolveRepoKey,
-    resolveTrust: resolveProjectTrust,
-    loadSettings,
+    pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveTrust: resolveProjectTrust,
+    loadSettings, getTurnState: () => ({ epoch: sessionEpoch, turn: humanTurn }),
   });
   registerDiagnosticCommands(pi, getScheduler, resolveRepoKey);
 
-  pi.on("session_start", async (_ev: any, ctx: any) => {
-    await syncSessionSurface(ctx, false);
-  });
+  pi.on("session_start", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, false); });
+  pi.on("session_switch", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
+  pi.on("session_branch", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
+  pi.on("input", (ev: any) => { if (ev?.source !== "extension") humanTurn += 1; });
 
-  pi.on("session_switch", async (_ev: any, ctx: any) => {
-    await syncSessionSurface(ctx, true);
-  });
-
-  pi.on("session_branch", async (_ev: any, ctx: any) => {
-    await syncSessionSurface(ctx, true);
+  pi.on("tool_call", (ev: any, ctx: any) => {
+    const cwd = ctx?.cwd ?? process.cwd();
+    const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
+    if (settings.mode !== "assist") return undefined;
+    return guardAssistSensitiveWrite(ev, cwd, resolveRepoKey(cwd));
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
+    if (!ev?.reason || ev.reason === "prompt") humanTurn += 1;
     const cwd = ctx?.cwd ?? process.cwd();
-    const isTrusted = resolveProjectTrust(ctx, cwd);
-    const settings = loadSettings(ctx, cwd, isTrusted);
+    const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     const run = getScheduler(cwd).hydrate(cwd);
-    const needsDelivery = runNeedsDeliveryTools(run);
     syncHostStatusUi(ctx, settings.mode, run);
-
-    await toolSurface.apply(settings.mode, needsDelivery);
+    await toolSurface.apply(settings.mode, runNeedsDeliveryTools(run));
     if (settings.mode === "off") {
       const stripped = injectPlaybookOnce(ev?.systemPrompt, null);
       return stripped !== ev?.systemPrompt ? { systemPrompt: stripped } : undefined;
     }
-
     const repoKey = resolveRepoKey(cwd);
     let onceHint: string | null = null;
     try {
       const rawHint = summarizeKnowledgeMaintenanceHint(auditProjectKnowledgeCached(repoKey), { includeMissingAgents: false });
-      if (rawHint && shownMaintenanceHints.get(repoKey) !== rawHint) {
-        shownMaintenanceHints.set(repoKey, rawHint);
-        onceHint = rawHint;
-      }
-    } catch (err) {
-      void err;
-    }
-
+      if (rawHint && shownMaintenanceHints.get(repoKey) !== rawHint) { shownMaintenanceHints.set(repoKey, rawHint); onceHint = rawHint; }
+    } catch (err) { void err; }
     const block = buildPlaybookBlock(settings.mode, run, onceHint, findProjectSpecPath(repoKey));
     const nextPrompt = injectPlaybookOnce(ev?.systemPrompt, block);
     return nextPrompt !== ev?.systemPrompt ? { systemPrompt: nextPrompt } : undefined;
@@ -210,19 +223,13 @@ export default function railsExtension(pi: any): void {
     syncHostStatusUi(ctx, "off", null);
     const waitList: Promise<void>[] = [];
     for (const scheduler of schedulers.values()) {
-      const run = scheduler.getRun();
-      if (run && run.status === "running") {
-        try { scheduler.pauseRun(); } catch (err) { void err; }
-      }
+      if (scheduler.getRun()?.status === "running") { try { scheduler.pauseRun(); } catch (err) { void err; } }
       waitList.push(scheduler.waitForIdle());
     }
     if (waitList.length === 0) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([
-        Promise.allSettled(waitList),
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_500); }),
-      ]);
+      await Promise.race([Promise.allSettled(waitList), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_500); })]);
     } finally {
       if (timer) clearTimeout(timer);
     }

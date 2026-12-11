@@ -299,10 +299,11 @@ async function scenario1OffZeroIntrusion(): Promise<void> {
   console.log("  ✓ Scenario 1: mode=off preserves native OMP (zero playbook, harness tools hidden)");
 }
 
-// Scenario 2: Template implement -> ctx.startAgent -> isolated worktree -> fastVerify -> blind review -> preview(AGENTS.md) -> apply.
+// Scenario 2: Template implement -> ctx.startAgent -> isolated worktree -> fastVerify -> blind review -> preview(AGENTS.md) -> cross-turn barrier -> apply -> undo.
 async function scenario2TemplateImplementAndApply(): Promise<void> {
   let sawReview = false;
   let previewText = "";
+  let blockedSameTurnApply = false;
   let childToolNames: string[] = [];
   let mainPhase = 0;
 
@@ -329,12 +330,14 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       if (last?.role === "tool") {
         const txt = msgText(last);
         if (txt.includes("改动文件")) previewText = txt;
+        if (txt.includes("写回已拦截")) blockedSameTurnApply = true;
         if (mainPhase === 1) return sseText("已启动后台实现任务，完成后向你汇报。");
         if (mainPhase === 2) {
           mainPhase = 3;
-          return sseToolCall("m-apply", "dag_apply", { action: "apply" });
+          return sseToolCall("m-apply-blocked", "dag_apply", { action: "apply" });
         }
-        if (mainPhase === 4) return sseText("已撤回写回改动。");
+        if (mainPhase === 3) return sseText("本次改动包含 AGENTS.md，请确认是否同意写回。");
+        if (mainPhase === 5) return sseText("已撤回写回改动。");
         return sseText("改动已全部写回你的工作区。");
       }
       if (mainPhase === 0) {
@@ -351,6 +354,10 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       }
       if (mainPhase === 3) {
         mainPhase = 4;
+        return sseToolCall("m-apply-confirmed", "dag_apply", { action: "apply" });
+      }
+      if (mainPhase === 4) {
+        mainPhase = 5;
         return sseToolCall("m-undo", "dag_apply", { action: "undo" });
       }
       return sseText("完成。");
@@ -370,20 +377,27 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         assert.ok(!childToolNames.includes(forbidden), `child write session must exclude ${forbidden}`);
       }
 
-      await send({ type: "prompt", id: "p-apply", message: "预览并应用改动" });
+      // First turn tries preview + same-turn apply on AGENTS.md -> barrier must block apply until human confirms!
+      await send({ type: "prompt", id: "p-preview", message: "预览并应用改动" });
+      await waitFor((e) => e.type === "session_settled", "preview-blocked settled");
+      assert.equal(blockedSameTurnApply, true, "same-turn apply after preview on AGENTS.md must be blocked");
+      assert.equal(existsSync(path.join(cwd, "result.txt")), false, "blocked same-turn apply must not touch workspace");
+      assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes("AGENTS.md"), "preview must emit governance warning for AGENTS.md");
+
+      // Next real human confirmation turn -> apply succeeds cleanly:
+      await send({ type: "prompt", id: "p-confirm", message: "我确认同意写入 AGENTS.md，请落盘" });
       await waitForState(() => existsSync(path.join(cwd, "result.txt")), "result.txt applied");
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
       assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
       assert.equal(sawReview, true, "blind review must trigger on balanced rigor when AGENTS.md changes");
-      assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes("AGENTS.md"), "preview must emit governance warning for AGENTS.md");
-      await waitFor((e) => e.type === "session_settled", "settled");
+      await waitFor((e) => e.type === "session_settled", "confirm settled");
 
       // Verify one-click undo removes newly applied files cleanly via real OMP RPC:
       await send({ type: "prompt", id: "p-undo", message: "撤回刚才写回的改动" });
       await waitForState(() => !existsSync(path.join(cwd, "result.txt")) && !existsSync(path.join(cwd, "AGENTS.md")), "applied files undone");
     },
   });
-  console.log("  ✓ Scenario 2: template=implement via ctx.startAgent + worktree + fastVerify + blind review + apply + undo");
+  console.log("  ✓ Scenario 2: template=implement via ctx.startAgent + worktree + fastVerify + blind review + cross-turn barrier + apply + undo");
 }
 
 // Scenario 3: Parallel DAG worktree merge & clean apply.
