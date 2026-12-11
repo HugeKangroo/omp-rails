@@ -31,6 +31,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     const repo = initTempGitRepo("rails-v2-par-");
     try {
       const scheduler = new DagScheduler();
+      const reviewedSteps: string[] = [];
       scheduler.startRun({
         cwd: repo,
         goal: "Parallel module edits",
@@ -50,9 +51,14 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             }
             return { outcome: "done", assistantText: `Done ${step.id}`, usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.01 } };
           },
+          reviewStep: async ({ step }) => {
+            reviewedSteps.push(step.id);
+            return { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage: { inputTokens: 4, outputTokens: 2, costUsd: 0 } };
+          },
         },
       });
       await scheduler.waitForIdle();
+      expect(reviewedSteps).toEqual(["mod-b"]);
 
       const run = scheduler.getRun()!;
       expect(run.status).toBe("ready_to_apply");
@@ -642,10 +648,12 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await s.waitForIdle();
       expect(existsSync(absReport)).toBe(false);
 
-      // Minimal child tool surface excludes lsp & glob by default:
+      // Minimal child tool surface uses OMP 19.4.11 glob (not nonexistent find) and excludes lsp/web_search:
       expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("lsp")).toBe(false);
-      expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("glob")).toBe(false);
+      expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("glob")).toBe(true);
+      expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("find")).toBe(false);
       expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("web_search")).toBe(false);
+      expect((READ_ONLY_TOOLS as readonly string[]).includes("glob")).toBe(true);
       expect((READ_ONLY_TOOLS as readonly string[]).includes("lsp")).toBe(false);
 
       // Timeout failure message explicitly distinguishes timeout from code assertion failure:
@@ -833,12 +841,37 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const wStep: any = { id: "w", title: "W", goal: "G", mode: "write", model: "inherit", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
       expect(pickModelSpec({ step: wStep, settings: { ...DEFAULT_SETTINGS, workerModel: "@task" } }, { name: "dev", source: "project", model: "inherit" })).toBe("@task");
 
-      // SPEC.md / docs/SPEC.md triggers mandatory blind review even under fast rigor and injects specPath into review goal:
-      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, step: wStep, changedFiles: ["docs/SPEC.md"] })).toBe(true);
+      // SPEC.md / docs/SPEC.md & strict rigor enforce blind review even when step.review === false, and write->read steps inspect upstream worktree:
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, step: { ...wStep, review: false }, changedFiles: ["docs/SPEC.md"] })).toBe(true);
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "strict" }, step: { ...wStep, review: false }, changedFiles: ["src/a.ts"] })).toBe(true);
       const goalWithSpec = buildBlindReviewGoal({ step: { goal: "Add feature" }, diffStat: "1 file", diffPatch: "+x", verifyRuns: [], specPath: "docs/SPEC.md" });
       expect(goalWithSpec).toContain("Project intent spec: docs/SPEC.md");
       const goalWithoutSpec = buildBlindReviewGoal({ step: { goal: "Add feature" }, diffStat: "1 file", diffPatch: "+x", verifyRuns: [] });
       expect(goalWithoutSpec).not.toContain("Project intent spec:");
+
+      let auditSawDraftFile = false;
+      const sWriteRead = new DagScheduler();
+      sWriteRead.startRun({
+        cwd: repo,
+        goal: "Write then read audit",
+        steps: [
+          { id: "draft", title: "Draft", goal: "Create draft.txt", mode: "write", review: false },
+          { id: "audit", title: "Audit", goal: "Read draft.txt", mode: "read", dependsOn: ["draft"] },
+        ],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, workDir }) => {
+            if (step.id === "draft") writeFileSync(path.join(workDir, "draft.txt"), "hello-worktree\n");
+            if (step.id === "audit") auditSawDraftFile = existsSync(path.join(workDir, "draft.txt"));
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sWriteRead.waitForIdle();
+      expect(auditSawDraftFile).toBe(true);
+      expect(sWriteRead.getRun()!.status).toBe("ready_to_apply");
+      await sWriteRead.cancelRun();
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

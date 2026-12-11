@@ -54,11 +54,7 @@ export function isGovernanceSensitivePath(relPath: string): boolean {
 }
 
 function pathStat(file: string, follow = false): Stats | undefined {
-  try {
-    return (follow ? statSync : lstatSync)(file, { throwIfNoEntry: false });
-  } catch {
-    return undefined;
-  }
+  try { return (follow ? statSync : lstatSync)(file, { throwIfNoEntry: false }); } catch { return undefined; }
 }
 
 function normalizeRulePattern(raw: unknown, cwd: string): string | null {
@@ -123,6 +119,30 @@ function buildSpecSyncHint(inspectDir: string, changed: readonly string[], codeC
     : undefined;
 }
 
+export function collectGovernanceSymlinkRoots(inspectDir: string): string[] {
+  const roots: string[] = [];
+  for (const sub of [".omp/skills", ".omp/agents"]) {
+    const abs = path.join(inspectDir, sub);
+    if (!pathStat(abs)?.isSymbolicLink()) continue;
+    const safe = resolveSafeTargetRealpath(inspectDir, abs);
+    if (!safe.escapesWorkspace && safe.relPath && !isGovernanceSensitivePath(safe.relPath)) {
+      roots.push(safe.relPath.toLowerCase().replace(/\/+$/, ""));
+    }
+  }
+  return roots;
+}
+
+export function isPathSensitiveInDir(inspectDir: string, rel: string, symlinkRoots?: readonly string[]): boolean {
+  if (isGovernanceSensitivePath(rel)) return true;
+  const physical = resolveSafeTargetRealpath(inspectDir, rel);
+  if (physical.escapesWorkspace || isGovernanceSensitivePath(physical.relPath)) return true;
+  const roots = symlinkRoots ?? collectGovernanceSymlinkRoots(inspectDir);
+  if (roots.length === 0) return false;
+  const normRel = normalizeRelPath(rel).replace(/^\/+/, "").toLowerCase();
+  const normPhys = normalizeRelPath(physical.relPath).replace(/^\/+/, "").toLowerCase();
+  return roots.some((r) => normRel === r || normRel.startsWith(`${r}/`) || normPhys === r || normPhys.startsWith(`${r}/`));
+}
+
 export function inspectChangedGovernance(input: {
   cwd: string;
   inspectRoot?: string;
@@ -132,17 +152,8 @@ export function inspectChangedGovernance(input: {
 }): GovernanceHighlight {
   const changed = [...new Set(input.changedFiles.map(normalizeRelPath).filter(Boolean))].sort();
   const inspectDir = input.inspectRoot ?? input.cwd;
-  const sensitive = new Set<string>();
-  for (const rel of changed) {
-    if (isGovernanceSensitivePath(rel)) {
-      sensitive.add(rel);
-      continue;
-    }
-    const physical = resolveSafeTargetRealpath(inspectDir, rel);
-    if (physical.escapesWorkspace || isGovernanceSensitivePath(physical.relPath)) {
-      sensitive.add(rel);
-    }
-  }
+  const symlinkRoots = collectGovernanceSymlinkRoots(inspectDir);
+  const sensitive = new Set<string>(changed.filter((rel) => isPathSensitiveInDir(inspectDir, rel, symlinkRoots)));
 
   const rules = input.rules !== undefined ? input.rules : loadProjectDocSyncRules(input.cwd, input.isProjectTrusted);
   const defaultCandidates = changed.filter((f) => !matchesGlobList(f, NON_TRIGGERS) && !isInstructionBasename(f) && !isSpecDocPath(f));
@@ -178,19 +189,14 @@ export function inspectChangedGovernance(input: {
     }
   }
 
-  const suggestedDocs = [...suggested].sort();
-  const triggerList = [...triggers].sort();
+  const suggestedDocs = [...suggested].sort(), triggerList = [...triggers].sort();
   const labelNote = labels.size > 0 ? ` (${[...labels].sort().join(", ")})` : "";
   const docDriftSummary = suggestedDocs.length > 0
     ? `本次修改了 ${triggerList.slice(0, 3).join(", ")}${labelNote}，建议顺便检查文档：${suggestedDocs.join(", ")}`
     : undefined;
-
   const specHint = buildSpecSyncHint(inspectDir, changed, defaultCandidates);
-
   return {
-    sensitiveFiles: [...sensitive].sort(),
-    suggestedDocs,
-    ...(docDriftSummary ? { docDriftSummary } : {}),
-    ...(specHint ? { specHint } : {}),
+    sensitiveFiles: [...sensitive].sort(), suggestedDocs,
+    ...(docDriftSummary ? { docDriftSummary } : {}), ...(specHint ? { specHint } : {}),
   };
 }

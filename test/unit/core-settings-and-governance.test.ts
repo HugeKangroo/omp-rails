@@ -318,6 +318,27 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       } finally {
         rmSync(edgeDir, { recursive: true, force: true });
       }
+
+      // Symlinked .omp/skills -> ../skills flags skills/** as governance-sensitive & audits linked docs (chapters/ + skill links) without chapter bloat:
+      const symDir = mkdtempSync(path.join(tmpdir(), "rails-v2-sym-"));
+      try {
+        mkdirSync(path.join(symDir, ".omp"), { recursive: true });
+        mkdirSync(path.join(symDir, "chapters"), { recursive: true });
+        mkdirSync(path.join(symDir, "skills", "demo-skill", "references"), { recursive: true });
+        symlinkSync("../skills", path.join(symDir, ".omp", "skills"));
+        writeFileSync(path.join(symDir, "README.md"), "# Book\n[Ch1](chapters/01.md)\n[Skill](skills/demo-skill/SKILL.md)\n");
+        writeFileSync(path.join(symDir, "chapters", "01.md"), `# Ch1\n${"line\n".repeat(520)}[Broken](missing.md)\n`);
+        writeFileSync(path.join(symDir, "skills", "demo-skill", "SKILL.md"), "---\nname: demo-skill\ndescription: Demo skill\n---\n[Ref](references/missing-ref.md)\n");
+        const govSym = inspectChangedGovernance({ cwd: symDir, changedFiles: ["skills/demo-skill/SKILL.md", "README.md"], isProjectTrusted: true });
+        expect(govSym.sensitiveFiles).toEqual(["skills/demo-skill/SKILL.md"]);
+        const auditSym = auditProjectKnowledge(symDir);
+        expect(auditSym.checkedDocs).toBe(3);
+        expect(auditSym.findings.some((f) => f.code === "broken_doc_link" && f.path === "chapters/01.md")).toBe(true);
+        expect(auditSym.findings.some((f) => f.code === "broken_doc_link" && f.path === "skills/demo-skill/SKILL.md")).toBe(true);
+        expect(auditSym.findings.some((f) => f.code === "doc_oversized" && f.path === "chapters/01.md")).toBe(false);
+      } finally {
+        rmSync(symDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });

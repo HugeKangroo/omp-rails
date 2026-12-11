@@ -73,7 +73,12 @@ export function prepareStepWorkDir(
   run: RunState,
   step: StepState,
 ): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
-  if (step.mode === "read" || !run.isGitRepo || !run.baseCommit) return { ok: true, workDir: run.cwd };
+  if (!run.isGitRepo || !run.baseCommit) return { ok: true, workDir: run.cwd };
+  if (step.mode === "read") {
+    const up = collectUpstreamWriteSteps(step, run.steps);
+    const singleWt = up.length === 1 ? up[0]?.worktreePath : undefined;
+    return { ok: true, workDir: singleWt && existsSync(singleWt) ? singleWt : run.cwd };
+  }
   if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
     return { ok: true, workDir: step.worktreePath };
   }

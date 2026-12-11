@@ -1,5 +1,4 @@
-import { findProjectSpecPath, isGovernanceSensitivePath } from "../core/doc-governance.ts";
-import { resolveSafeTargetRealpath } from "../core/paths.ts";
+import { collectGovernanceSymlinkRoots, findProjectSpecPath, isGovernanceSensitivePath, isPathSensitiveInDir } from "../core/doc-governance.ts";
 import { getRigorPolicy } from "../core/settings.ts";
 import type { RailsSettings, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { executeStepTurn } from "./step-executor.ts";
@@ -11,18 +10,15 @@ export function shouldTriggerBlindReview(input: {
   workDir?: string;
 }): boolean {
   if (input.step.mode !== "write" || input.changedFiles.length === 0) return false;
-  if (input.step.review === false) return false;
   if (input.step.review === true) return true;
   const policy = getRigorPolicy(input.settings.rigor);
   if (policy.blindReviewMode === "always") return true;
-  if (input.changedFiles.some((f) => {
-    if (isGovernanceSensitivePath(f)) return true;
-    if (!input.workDir) return false;
-    const phys = resolveSafeTargetRealpath(input.workDir, f);
-    return phys.escapesWorkspace || isGovernanceSensitivePath(phys.relPath);
-  })) {
-    return true;
-  }
+  const roots = input.workDir ? collectGovernanceSymlinkRoots(input.workDir) : [];
+  const hasSensitive = input.changedFiles.some((f) =>
+    input.workDir ? isPathSensitiveInDir(input.workDir, f, roots) : isGovernanceSensitivePath(f),
+  );
+  if (hasSensitive) return true;
+  if (input.step.review === false) return false;
   return input.settings.rigor === "balanced" && input.changedFiles.length >= 3;
 }
 

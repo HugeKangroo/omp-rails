@@ -44,15 +44,15 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     id: kit.str("Unique short step id (alphanumeric, '-', '_')."),
     title: kit.str("Short plain-language step title."),
     goal: kit.str("Clear concrete goal for this step."),
-    mode: kit.en(["read", "write"], "'read' for read-only analysis; 'write' for isolated worktree edits."),
+    mode: kit.en(["read", "write"], "'read' for static read-only file analysis (read/grep/glob only, no bash); 'write' for isolated edits or running shell commands/tests."),
     dependsOn: kit.arr(kit.str(), "Upstream step ids that must finish first."),
     join: kit.en(["all", "first_pass"], "Join rule when dependsOn has multiple steps (default 'all')."),
     agent: kit.str("Optional native agent name (bundled or .omp/agents/<name>.md)."),
     instructions: kit.str("Optional ad-hoc specialist stance for this step only (never persisted to disk)."),
     model: kit.str("Optional model spec override (e.g. '@slow', '@smol')."),
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
-    verify: kit.arr(kit.str(), "Optional shell verification commands (trusted projects only)."),
-    review: kit.bool("Force or skip zero-history independent blind review."),
+    verify: kit.arr(kit.str(), "Optional shell checks run AFTER worktree edits are committed (tests/linters; avoid git status dirty checks)."),
+    review: kit.bool("Optional: true forces zero-history blind review; omit by default (strict rigor & sensitive files cannot skip)."),
   }, ["id", "title", "goal", "mode"]);
 }
 
@@ -62,37 +62,23 @@ const textResult = (text: string, details?: Record<string, unknown>) => ({
 });
 
 const formatFileList = (files: readonly string[], max = 15): string =>
-  files.length === 0
-    ? "(无)"
-    : files.length <= max
-      ? files.join(", ")
-      : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`;
+  files.length === 0 ? "(无)" : (files.length <= max ? files.join(", ") : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`);
 
 function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean): SchedulerRuntime {
   const cwd = ctx?.cwd ?? process.cwd();
   return {
-    pi: deps.pi,
-    hostCtx: ctx,
-    isProjectTrusted: isTrusted,
-    settings,
-    launcher: createSubagentBridge(ctx),
-    onStateChange: (run) => {
-      const liveMode = deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode;
-      syncHostStatusUi(ctx, liveMode, run);
-    },
+    pi: deps.pi, hostCtx: ctx, isProjectTrusted: isTrusted, settings, launcher: createSubagentBridge(ctx),
+    onStateChange: (run) => syncHostStatusUi(ctx, deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode, run),
   };
 }
 
 function parseTemplateParam(raw: unknown): { ok: true; value?: TemplateName } | { ok: false; error: string } {
   if (raw === undefined || raw === null || (typeof raw === "string" && !raw.trim())) return { ok: true };
-  if (typeof raw !== "string") {
-    return { ok: false, error: `未知模板参数，可选值：${TEMPLATE_NAMES.join(", ")}。` };
-  }
+  if (typeof raw !== "string") return { ok: false, error: `未知模板参数，可选值：${TEMPLATE_NAMES.join(", ")}。` };
   const trimmed = raw.trim().toLowerCase();
-  if ((TEMPLATE_NAMES as readonly string[]).includes(trimmed)) {
-    return { ok: true, value: trimmed as TemplateName };
-  }
-  return { ok: false, error: `未知模板 "${raw}"，可选值：${TEMPLATE_NAMES.join(", ")}。` };
+  return (TEMPLATE_NAMES as readonly string[]).includes(trimmed)
+    ? { ok: true, value: trimmed as TemplateName }
+    : { ok: false, error: `未知模板 "${raw}"，可选值：${TEMPLATE_NAMES.join(", ")}。` };
 }
 
 function parseStepsParam(raw: unknown): { provided: boolean; steps?: StepInput[]; error?: string } {
@@ -100,9 +86,7 @@ function parseStepsParam(raw: unknown): { provided: boolean; steps?: StepInput[]
   if (!Array.isArray(raw)) return { provided: true, error: "参数 steps 必须是步骤数组。" };
   if (raw.length === 0) return { provided: true, error: "参数 steps 不能为空数组，请至少提供 1 个步骤。" };
   const invalidIdx = raw.findIndex((item) => !item || typeof item !== "object" || Array.isArray(item));
-  if (invalidIdx >= 0) {
-    return { provided: true, error: `参数 steps[${invalidIdx}] 必须是步骤对象。` };
-  }
+  if (invalidIdx >= 0) return { provided: true, error: `参数 steps[${invalidIdx}] 必须是步骤对象。` };
   return { provided: true, steps: raw as StepInput[] };
 }
 
@@ -165,7 +149,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
   return {
     name: "dag_run",
     label: "Run Background Plan",
-    description: "Start a background isolated task plan (preset template or custom DAG/Swarm steps) visible in Agent Hub.",
+    description: "Start a background isolated task plan (Agent Hub) — required for multi-file edits (>=2 files), bugfixes, refactors, protected docs (AGENTS.md/SPEC.md/.omp), or parallel research (template='swarm_explore').",
     parameters: kit.obj({
       goal: kit.str("Clear overall task goal."),
       template: kit.en(TEMPLATE_NAMES, "Optional preset template: implement, investigate, refactor, or swarm_explore."),
@@ -211,10 +195,10 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
           runtime: buildRuntime(deps, ctx, settings, isTrusted),
         });
         const nonGitNote = !run.isGitRepo && run.steps.some((s) => s.mode === "write")
-          ? "\n提示：当前目录不是 Git 仓库，写步骤无法做并行 worktree 隔离，已按顺序执行。"
+          ? "\n提示：当前目录非 Git 仓库，写步骤按序落盘并自动留存还原快照（可预览确认或放弃撤回）。"
           : "";
         return textResult(
-          `已启动后台计划 ${run.runId}（共 ${run.steps.length} 步，已在后台运行并接入 Agent Hub）。${nonGitNote}\n${formatCompactStatus(run)}`,
+          `已启动后台计划 ${run.runId}（共 ${run.steps.length} 步，已在后台异步运行）。${nonGitNote}\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) {
@@ -248,11 +232,12 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
         if (action === "status") {
           const run = scheduler.getRun();
           if (!run) return textResult("当前项目没有任务计划。");
+          const waitHint = run.status === "running" ? "\n（后台仍在运行，请结束本轮等待自动唤醒，切勿反复轮询。）" : "";
           if (stepId) {
             const target = run.steps.find((s) => s.id === stepId);
-            return textResult(target ? formatStepDetail(run, target) : `未找到步骤 "${stepId}"。`);
+            return textResult(target ? `${formatStepDetail(run, target)}${waitHint}` : `未找到步骤 "${stepId}"。`);
           }
-          return textResult(formatCompactStatus(run));
+          return textResult(`${formatCompactStatus(run)}${waitHint}`);
         }
         if (action === "pause") {
           const run = scheduler.pauseRun(stepId);
@@ -262,14 +247,14 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
         if (action === "resume") {
           const run = await scheduler.resumeRun(buildRuntime(deps, ctx, settings, isTrusted), true);
           syncHostStatusUi(ctx, settings.mode, run);
-          return textResult(`已从保留现场恢复继续执行。\n${formatCompactStatus(run)}`);
+          return textResult(`已从保留现场恢复继续执行（请结束本轮等待自动唤醒，切勿轮询）。\n${formatCompactStatus(run)}`);
         }
         if (action === "extend") {
           const parsed = parseStepsParam(params?.steps);
           if (!parsed.steps) return textResult(`错误：${parsed.error ?? "action='extend' 必须提供至少 1 个新步骤 steps。"}`);
           const run = scheduler.extendRun(parsed.steps, buildRuntime(deps, ctx, settings, isTrusted));
           syncHostStatusUi(ctx, settings.mode, run);
-          return textResult(`已追加 ${parsed.steps.length} 个下游步骤并继续调度。\n${formatCompactStatus(run)}`);
+          return textResult(`已追加 ${parsed.steps.length} 个下游步骤并继续调度（请结束本轮等待自动唤醒，切勿轮询）。\n${formatCompactStatus(run)}`);
         }
         if (action === "answer") {
           const ans = typeof params?.answer === "string" ? params.answer.trim() : "";
@@ -277,7 +262,7 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
           const run = await scheduler.answerDecision(stepId ?? "", ans, buildRuntime(deps, ctx, settings, isTrusted));
           syncHostStatusUi(ctx, settings.mode, run);
           const heading = run.status === "running"
-            ? "已将用户拍板传回并在保留现场继续执行。"
+            ? "已将用户拍板传回并在保留现场继续执行（请结束本轮等待自动唤醒，切勿轮询）。"
             : "已按用户决定结束等待并更新当前计划状态。";
           return textResult(`${heading}\n${formatCompactStatus(run)}`);
         }
@@ -318,25 +303,24 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
           if (governance.docDriftSummary) lines.push(`文档同步提示：${governance.docDriftSummary}`);
           if (governance.specHint) lines.push(`需求真源提示：${governance.specHint}`);
           if (preview) {
+            if (!run.isGitRepo) lines.push("非 Git 目录说明：改动已按序写入磁盘并留存写前还原快照；确认保留请执行 apply，放弃并还原请执行 discard。");
             lines.push(`改动文件 (${preview.changedFiles.length}): ${formatFileList(preview.changedFiles, 15)}`);
             if (preview.diffStat) lines.push(`变更统计:\n${preview.diffStat}`);
             if (preview.diffPatch) lines.push(`改动详情:\n${preview.diffPatch}`);
           } else {
             lines.push(run.status === "completed" ? "当前计划为只读或零文件改动任务，无需写回工作区。" : "当前计划无待应用的候选改动。");
           }
-          return textResult(lines.join("\n\n"), {
-            sensitiveFiles: governance.sensitiveFiles,
-            changedFiles: preview?.changedFiles ?? [],
-          });
+          return textResult(lines.join("\n\n"), { sensitiveFiles: governance.sensitiveFiles, changedFiles: preview?.changedFiles ?? [] });
         }
         if (action === "apply") {
-          if (scheduler.getRun()?.status === "completed") {
-            return textResult("当前计划为只读或零文件改动任务，无需写回工作区。");
-          }
+          const cur = scheduler.getRun();
+          if (cur?.status === "completed") return textResult("当前计划为只读或零文件改动任务，无需写回工作区。");
+          const wasGit = cur?.isGitRepo !== false;
           const res = scheduler.applyChanges();
           if (!res.ok) return textResult(`写回失败：${res.error}`);
           syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
-          return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}；如需撤回可调用 dag_apply(action="undo")）。`);
+          const verb = wasGit ? "已成功写回工作区并清理临时现场" : "已确认保留工作区改动";
+          return textResult(`${verb}（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}；告知用户随时可说“撤回刚才的改动”一键还原，回复时勿提内部工具名）。`);
         }
         if (action === "undo") {
           const res = scheduler.undoLastApply(cwd);
@@ -365,13 +349,10 @@ function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof mak
     description: "Zero-LLM-cost read-only audit of AGENTS.md, SPEC.md & 2-layer living-doc bloat, markdown links, root doc sprawl, .omp/skills, and .omp/agents hygiene.",
     parameters: kit.obj({}, []),
     execute: async (_id: string, _params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
-      const cwd = ctx?.cwd ?? process.cwd();
-      const report = auditProjectKnowledge(deps.resolveRepoRoot(cwd));
+      const report = auditProjectKnowledge(deps.resolveRepoRoot(ctx?.cwd ?? process.cwd()));
       return textResult(formatKnowledgeAuditReport(report), {
-        checkedDocs: report.checkedDocs,
-        checkedSkills: report.checkedSkills,
-        checkedAgents: report.checkedAgents,
-        findingCount: report.findings.length,
+        checkedDocs: report.checkedDocs, checkedSkills: report.checkedSkills,
+        checkedAgents: report.checkedAgents, findingCount: report.findings.length,
       });
     },
   };

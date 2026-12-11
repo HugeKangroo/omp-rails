@@ -1,6 +1,6 @@
 ---
 name: interrogate
-description: Skeptical read-only audit for diffs, blast-radius safety proofs, git-history 'why' archaeology, and SPEC.md conflict/omission or code-vs-spec drift checks.
+description: Read-only audit for diffs, change impact or regression safety proofs ("will changing X break callers/tests?"), git-history 'why' archaeology, and SPEC.md conflict or code-vs-spec drift checks.
 ---
 
 # Interrogate (Empirical Audit, Blast-Radius Proof & History Archaeology)

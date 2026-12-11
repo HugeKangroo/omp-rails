@@ -4,9 +4,9 @@ import { getRigorPolicy, normalizeModelSpec, normalizeUsageSummary, resolveModel
 import type { RailsSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
 export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
-export const READ_ONLY_TOOLS = ["read", "grep", "find", "web_search"] as const;
-const READ_OPT_IN_TOOLS = new Set<string>([...READ_ONLY_TOOLS, "lsp", "ast_grep"]);
-export const WRITE_TOOLS_DEFAULT = ["read", "edit", "write", "bash", "grep", "find"] as const;
+export const READ_ONLY_TOOLS = ["read", "grep", "glob", "web_search"] as const;
+const READ_OPT_IN_TOOLS = new Set<string>([...READ_ONLY_TOOLS, "find", "lsp", "ast_grep"]);
+export const WRITE_TOOLS_DEFAULT = ["read", "edit", "write", "bash", "grep", "glob"] as const;
 const FORBIDDEN_BACKGROUND_TOOLS = new Set([
   "manage_skill", "learn", "memory_edit", "retain", "context_notes", "new_context",
   "task", "ask", "eval", "exit_plan_mode", "set_plan_mode",
