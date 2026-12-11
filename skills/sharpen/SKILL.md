@@ -26,7 +26,7 @@ Before locking a complex spec, check four probes:
 1. What would a top specialist verify or address that wasn't asked for?
 2. What is the rawest primary source material / ground truth to start from?
 3. What objective external proof — other than the agent's or user's opinion — proves success?
-4. Separate **Confirmed Facts** vs **Tentative Assumptions** vs **Success Criteria**.
+4. Restate the user's goal and underlying problem in your own words (never parroting), separating **Confirmed Facts** vs **Tentative Assumptions** vs **Success Criteria**.
 
 Emit a compact contract ready for handoff:
 - **Goal**: One measurable outcome sentence (describe *what*, avoid prescribing premature *how*).
