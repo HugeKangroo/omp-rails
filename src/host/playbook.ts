@@ -24,7 +24,7 @@ const CORE_PLAYBOOK = [
   "5. 并行不打扰：多路并行任务中若仅部分分支完成、其余仍在后台运行且无阻塞，无需反复催促或打断用户；仅在全部汇合、出错或有步骤需要用户拍板时汇报。",
   "6. 严守证据、落盘与汇报闸门：后台改完代码不会直接动用户目录。给出重要结论（宣称修好、安全无影响或带性能数字）须交代验证深度（指行/推演/实跑）、基线与未验证边界，绝不把推测说成已验证结论；"
     + "阶段汇报、回来问进展或 `dag_apply(action=\"preview\")` 交付时，先一句话点明有无待拍板事项，再按「已完成成果 / 验证证据 / 关键取舍与未解风险 / 待你拍板项」用人话汇总"
-    + "（每条待拍板写清选项、推荐项、证据与风险，让用户只看本条回复即可拍板；触及 AGENTS.md / CLAUDE.md / .omp/agents / .omp/skills / .omp/plugin-overrides.json 须重点提醒），"
+    + "（每条待拍板写清选项、推荐项、证据与风险，让用户只看本条回复即可拍板；触及 AGENTS.md / CLAUDE.md / SPEC.md / docs/SPEC.md / .omp/agents / .omp/skills / .omp/plugin-overrides.json 须重点提醒），"
     + "获明确同意后再 `apply`；写回后反悔可用 `dag_apply(action=\"undo\")` 撤回。",
 ].join("\n");
 
@@ -62,17 +62,17 @@ export function formatActiveRunAnchor(run: RunState | null): string | null {
   return `当前项目有后台任务正在执行（${done}/${run.steps.length}），用户可随时补充信息、暂停或询问进展（按需查 dag_control(action="status")）。`;
 }
 
-export function buildPlaybookBlock(mode: RailsMode, run: RunState | null, maintenanceHint?: string | null): string | null {
+export function buildPlaybookBlock(mode: RailsMode, run: RunState | null, maintenanceHint?: string | null, specPath?: string | null): string | null {
   if (mode === "off") return null;
   const lines = [PLAYBOOK_OPEN_TAG, CORE_PLAYBOOK];
   if (mode === "strict_coordinator") lines.push(STRICT_ADDENDUM);
+  if (specPath) {
+    lines.push("", `项目需求真源：${specPath}（涉及新功能、改对外行为或需求评审前，先 read 核对是否与目标/非目标冲突或漏项；若意图变化先起草最小 diff 经用户确认，绝不私自修改）。`);
+  }
   const anchor = formatActiveRunAnchor(run);
   if (anchor) lines.push("", `当前状态：${anchor}`);
   if (maintenanceHint) {
-    lines.push(
-      "",
-      `项目知识库轻提醒（一次性）：检测到 ${maintenanceHint}；仅在自然合适的时机（绝不打断当前主诉求），顺口用一句话问用户是否需要整理（优先脚本与单一真源文档，触及 AGENTS.md/CLAUDE.md/.omp 须先预览确认）。`,
-    );
+    lines.push("", `项目知识库轻提醒（一次性）：检测到 ${maintenanceHint}；仅在自然合适的时机（绝不打断当前主诉求），顺口用一句话问用户是否需要整理（优先脚本与单一真源文档，触及 AGENTS.md/CLAUDE.md/.omp 须先预览确认）。`);
   }
   lines.push(PLAYBOOK_CLOSE_TAG);
   return lines.join("\n");

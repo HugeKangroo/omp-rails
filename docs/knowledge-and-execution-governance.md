@@ -28,7 +28,7 @@
 | 优先级 | 沉淀载体 | 适用什么 | 核心约束 |
 | --- | --- | --- | --- |
 | **1（最高）** | **可复现脚本 / 配置 / 机械校验器**（如 `scripts/`、`.omp/plugin-overrides.json` 的 `fastVerifyCommands` 与 `docSyncRules`） | 一切能确定性执行、转换、核验或兜底的逻辑（格式检查、数据清洗、构建、静态门禁、样本断言等） | 必须有明确输入/输出与可失败反例；不依赖模型“自觉遵守”，Flash 类次级模型也能 100% 稳定复跑 |
-| **2** | **单一真源文档**（`docs/` 或项目约定的规范目录） | 架构/业务口径、术语表（Glossary）、关键决策记录（ADR）、接口契约、验证边界与已知缺口 | 每个主题只允许 1 份权威落位；区分「设计约定」与「实测事实」；严禁把单次排查过程日志堆进长期文档 |
+| **2** | **单一真源文档**（`SPEC.md` / `docs/SPEC.md` 意图与功能真源；`docs/` 架构与决策文档） | **需求真源**只记人机共识的「目标 / 非目标 / 可观察功能与验收标准 / 全局约束 / 状态标记（已验收 vs 计划中）+ 末尾 3–5 条关键变更决策」（绝不写实现 `How`、版本靠 Git 历史不建 `v1/v2` 多份副本）；**技术文档**记架构口径、术语表与验证边界 | 每个主题只允许 1 份权威落位；`SPEC.md` / `docs/SPEC.md` 属**人主权强审批文件**（Agent 可参与审冲突/漏项与提最小 diff，绝不可私自修改）；严禁把单次排查日志堆进长期文档 |
 | **3** | **极简 `AGENTS.md`（瘦地图 + 强指针）** | 跨任务通用硬边界、禁区、项目入口命令，以及**触发指针表**（“做 X 事之前必须先读 Y 文档 / 跑 Z 脚本”） | 每轮常驻上下文（高 Context Load），必须设行数预算；每句话须通过 **No-Op Test**（删掉不改变模型行为就删） |
 | **4（最谨慎，默认不建）** | **按需加载的交互/决策 SOP（Skill）** | **仅限**同时满足以下条件的流程：① 高频重复；② 无法脚本化（需要多步人机对齐、追问节奏或主观评审）；③ 写入 `AGENTS.md` 会严重污染常驻上下文 | 须带精准触发描述、受控体量（超长参考拆分）、写前去重与真人审批；单次任务结论与确定性逻辑一律不得写成 Skill |
 
@@ -83,7 +83,7 @@
 
 ### 已落地能力
 - **后台防污染隔离**：所有子步骤短命会话强制 `advisor=false`、`memory=off`、`autolearn=off`，并统一屏蔽 `manage_skill`/`learn`/`memory_edit`/`retain`/`context_notes`/`new_context`（见 [step-executor.ts](../src/runner/step-executor.ts)），彻底杜绝中途试错回流污染全局记忆或 Skill。
-- **规范文件与自定义 Agent/Skill 分层审批边界**：[doc-governance.ts](../src/core/doc-governance.ts) 识别 `AGENTS.md`、`CLAUDE.md`（不区分大小写，含符号链接解析）、`.omp/agents/**`、`.omp/skills/**` 与 `.omp/plugin-overrides.json` 以及 `docSyncRules` 漂移；在 `dag_apply(preview)` 自动高亮提醒真人确认，并默认触发零历史盲审（[blind-review.ts](../src/runner/blind-review.ts)），配套 [doc-sync](../skills/doc-sync/SKILL.md) 执行证据化同步。
+- **规范文件、需求真源与自定义 Agent/Skill 分层审批边界**：[doc-governance.ts](../src/core/doc-governance.ts) 识别 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`（不区分大小写，含符号链接解析）、`.omp/agents/**`、`.omp/skills/**` 与 `.omp/plugin-overrides.json` 以及 `docSyncRules` 漂移；在 `dag_apply(preview)` 自动高亮提醒真人确认并按需发出 `SPEC.md` 同步/沉淀轻提醒，前台每轮为已有 `SPEC.md` 的项目注入 1 行路径指针，且默认触发零历史盲审（[blind-review.ts](../src/runner/blind-review.ts) 亦自动对照 `SPEC.md` 核查），配套 [doc-sync](../skills/doc-sync/SKILL.md)、[sharpen](../skills/sharpen/SKILL.md) 与 [interrogate](../skills/interrogate/SKILL.md) 闭环执行。
 - **零成本项目知识库确定性体检**：[knowledge-audit.ts](../src/core/knowledge-audit.ts) 提供零 LLM 成本只读体检（`project_audit` 工具与 `/audit` 命令），检查 `AGENTS.md` 缺失/行数膨胀、Markdown 相对路径死链与越界链接、根目录散落野文档，以及 `.omp/skills/` 与 `.omp/agents/` 的纯防守只读卫生检查（缺 frontmatter、超长、近亲重复）。
 - **内置 SOP 克制原则与预算棘轮**：`skills/` 下严格收口为 **6 个**内置技能（由 [check-quality.ts](../scripts/check-quality.ts) 机械锁死上限：总数 `<= 8`、自动触发 `<= 4`、单文件 `<= 80` 行、自动描述 `<= 220` 字符）：
   - **3 个自动按需触发**（自然语言直达）：`sharpen`（只读：概念重构 + 逐题访谈 + 可执行契约 3 合 1）、`interrogate`（只读：对抗审计 + 影响面 5 级安全证明 + Git 历史 `why` 考古）、`benchmark-check`（评测只读：性能/算法指标 7 连拷问；迭代爬山优化须走隔离 `dag_run` 或人工确认）；

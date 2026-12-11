@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
-import { buildBlindReviewGoal, parseBlindReviewVerdict } from "../../src/runner/blind-review.ts";
+import { buildBlindReviewGoal, parseBlindReviewVerdict, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
 import { buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, READ_ONLY_TOOLS, resolveNativeAgentSpec, WRITE_TOOLS_DEFAULT } from "../../src/runner/step-executor.ts";
@@ -832,6 +832,13 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       // P1-10d: pickModelSpec normalizes "inherit" so workerModel / brainModel still applies:
       const wStep: any = { id: "w", title: "W", goal: "G", mode: "write", model: "inherit", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
       expect(pickModelSpec({ step: wStep, settings: { ...DEFAULT_SETTINGS, workerModel: "@task" } }, { name: "dev", source: "project", model: "inherit" })).toBe("@task");
+
+      // SPEC.md / docs/SPEC.md triggers mandatory blind review even under fast rigor and injects specPath into review goal:
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, step: wStep, changedFiles: ["docs/SPEC.md"] })).toBe(true);
+      const goalWithSpec = buildBlindReviewGoal({ step: { goal: "Add feature" }, diffStat: "1 file", diffPatch: "+x", verifyRuns: [], specPath: "docs/SPEC.md" });
+      expect(goalWithSpec).toContain("Project intent spec: docs/SPEC.md");
+      const goalWithoutSpec = buildBlindReviewGoal({ step: { goal: "Add feature" }, diffStat: "1 file", diffPatch: "+x", verifyRuns: [] });
+      expect(goalWithoutSpec).not.toContain("Project intent spec:");
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

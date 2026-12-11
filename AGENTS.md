@@ -16,7 +16,7 @@
 2. **在 OMP 上做极薄加法，绝不重造宿主。** 节点监控、日志与单点取消 100% 复用 `omp/19.4.9` 原生 `ctx.startAgent`（Agent Hub `Alt+A`）与 `pi.pi.discoverAgents`（`.omp/agents/*.md`）；不重造全屏 TUI、不建跨窗 SQLite Outbox、不恢复私有 `roles/*.yaml` 与 `.omp/enhance.yaml`。
 3. **控制流交给确定性代码，安全划清真实边界。** DAG 拓扑（单步 / 模板 / 自由 DAG / Swarm `join`）、Append-Only `extend`、独立 Git worktree 与 `git merge` 冲突拦截、`fastVerifyCommands` 真实 `exitCode`、防空转（`loop-guard`）与零历史盲审由确定性代码执行。不在 JS 层造假沙箱（防误改靠 worktree + 人工确认 `dag_apply`；因后台写子会话非交互且 `autoApprove=true`，OS 对抗安全须依赖 OMP `tools.approval.*` 拒绝策略或外部容器/沙箱）。
 4. **零热会话复用，主会话零污染。** 每个子步骤每次尝试都是干净短命 `createAgentSession`（通过原生 `createSubagentSettings` / `overlay` 强制 `memoryEnabled=false`、`memory.backend="off"`、`autolearn.enabled=false`、`advisor.enabled=false`，屏蔽 `manage_skill`/`learn`/`memory_edit`/`retain`），严禁递归加载自身；工具返回严守紧凑 L1 摘要，前台每轮最多注入 1 块 `<omp-rails-playbook>`。
-5. **项目知识治理优先脚本与单一真源文档。** `AGENTS.md` 保持瘦地图与触发指针（通过 No-Op Test）；任何触及 `AGENTS.md`、`CLAUDE.md`、`.omp/agents/**`、`.omp/skills/**` 或 `.omp/plugin-overrides.json` 的改动必须在 `dag_apply(preview)` 高亮提醒并经真人同意；禁止后台或主 Agent 未经同意偷偷持久化野 Skill 或野 Agent。
+5. **项目知识治理优先脚本与单一真源文档。** `AGENTS.md` 保持瘦地图与触发指针（通过 No-Op Test）；任何触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**` 或 `.omp/plugin-overrides.json` 的改动必须在 `dag_apply(preview)` 高亮提醒并经真人同意；禁止后台或主 Agent 未经同意偷偷持久化野 Skill 或野 Agent。
 6. **面向用户的设置只留极简 5 项意图控件。** 以 [package.json](package.json) 的 `omp.settings` 为准（`mode`、`rigor`、`brainModel`、`workerModel`、`maxCostUsd`），新增设置须过[知识与执行治理](docs/knowledge-and-execution-governance.md)三问闸门。
 
 ## 2. 工程约束与提交前门禁
@@ -28,5 +28,5 @@
   - 禁止在 `src/` 与 `skills/` 中重新引入已废弃的 v1 `enhance_*` 工具名或私有 `@oh-my-pi/*/*` 子路径。
 - **提交前必跑门禁**：
   1. `bun run check`（`typecheck` + `check:loc` + `check:quality` + `test/unit`）
-  2. `bun run check:e2e`（零 API 费用真实 `omp/19.4.9` RPC 7 场景门禁，含 `bun pm pack` 洁净室解包与无 `-e` 自动发现）
+  2. `bun run check:e2e`（零 API 费用真实 `omp/19.4.9` RPC 8 场景门禁，含 `bun pm pack` 洁净室解包与无 `-e` 自动发现）
 - **保护工作区**：严禁修改、删除或 `git add -A` 混入 `docs/` 下已有的未跟踪历史评审与证据文件；打包前用 `bun pm pack --dry-run --ignore-scripts` 核对文件清单；未经用户明确要求不推送、不执行破坏性 Git 操作。

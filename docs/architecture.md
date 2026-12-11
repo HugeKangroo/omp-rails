@@ -42,7 +42,7 @@ flowchart TB
 - **冲突与非 Git 降级**：
   - 并行写分支在汇合时执行真实 `git merge --no-ff`；遇冲突立即 `git merge --abort` 保留上游分支并回报冲突文件列表，绝不静默覆盖；当通过 `extend` 追加依赖冲突分支的写步骤时，自动启用 `allowConflictWorktree` 把带冲突标记的工作树交给专员显式解决并经 `fastVerify` 验证。
   - 非 Git 目录自动降级为写步骤顺序执行（读步骤仍可并行），并通过 [fs-diff.ts](../src/runner/fs-diff.ts) 轻量前后快照精确识别变更文件并保存写前快照，照常触发 `fastVerify`、零历史盲审、治理高亮与 `undo`/`discard` 还原。
-- **治理高亮与防污染**：`dag_apply(action="preview")` 自动经 `inspectChangedGovernance` 检查是否触及 `AGENTS.md`、`CLAUDE.md`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 及 `docSyncRules` 漂移，要求人工明确同意后才写回。
+- **治理高亮、需求真源引导与防污染**：`dag_apply(action="preview")` 自动经 `inspectChangedGovernance` 检查是否触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 及 `docSyncRules` 漂移，要求人工明确同意后才写回；若项目存在 `SPEC.md` / `docs/SPEC.md`，前台每轮自动附带 1 行路径指针（零全文灌入）、零历史盲审自动对照该需求真源核查，代码改动未同步更新时预览自动提醒（尚无该文档且多文件改动时轻提示按需沉淀初稿）。
 
 ---
 

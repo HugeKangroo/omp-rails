@@ -36,9 +36,9 @@ omp
   所有并行分支自动接入原生 **Agent Hub (`Alt+A`)**，随时可点开看实时日志或单独取消；合并出现真实 Git 冲突时会立刻保留分支并回报冲突文件，绝不静默覆盖。
 - **中途遇到拍板**：
   子代理遇到必须由人决定的业务分歧时会停下并保留 worktree 现场，由总 Agent 在主对话用人话问你；你答复后在原 worktree 上干净续跑。
-- **项目知识库体检与主动轻维护**：
-  > “帮我体检一下这个项目的文档和规范有没有漂移或堆积。”
-  零模型费用扫描 `AGENTS.md` 膨胀、Markdown 死链、根目录野文档、`.omp/skills/` 与 `.omp/agents/` 卫生（发现真实腐烂时总 Agent 也会一次性静默轻提醒，早期未建 `AGENTS.md` 的项目不强催）；任何触及 `AGENTS.md`、`CLAUDE.md`、`.omp/agents/**`、`.omp/skills/**` 或 `.omp/plugin-overrides.json` 的改动在写回预览时都会自动高亮提醒。
+- **项目知识库与需求真源（`SPEC.md` / `docs/SPEC.md`）主动引导**：
+  > “帮我体检一下这个项目的文档和规范有没有漂移或堆积。” / “按我们刚聊的起草一份精简版 `docs/SPEC.md`。”
+  零模型费用扫描 `AGENTS.md` 膨胀、Markdown 死链、根目录野文档、`.omp/skills/` 与 `.omp/agents/` 卫生；若项目存在 `SPEC.md` / `docs/SPEC.md`（仅记目标、非目标、功能与可观察验收，版本交给 Git），总 Agent 每轮自动感知路径指针、在改功能前主动核对冲突并在交付预览时提醒同步，后台零历史盲审也会自动对照它把关；若项目尚无该文档，多文件功能交付预览时会轻提示一次是否沉淀初稿。任何触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`.omp/agents/**`、`.omp/skills/**` 或 `.omp/plugin-overrides.json` 的改动在写回预览时都会自动高亮提醒，杜绝私自篡改。
 
 ### 日常沟通 5 个顺手习惯（少返工、让各类模型都更稳）
 

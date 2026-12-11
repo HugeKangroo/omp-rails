@@ -298,7 +298,7 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
   return {
     name: "dag_apply",
     label: "Preview, Apply, or Undo Changes",
-    description: "Preview isolated candidate changes (highlighting AGENTS.md, CLAUDE.md, .omp/agents, .omp/skills, .omp/plugin-overrides.json), apply after user confirmation, undo the last apply, or discard.",
+    description: "Preview isolated candidate changes (highlighting AGENTS.md, CLAUDE.md, SPEC.md, docs/SPEC.md, .omp/agents, .omp/skills, .omp/plugin-overrides.json), apply after user confirmation, undo the last apply, or discard.",
     parameters: kit.obj({ action: kit.en(["preview", "apply", "undo", "discard"]) }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd();
@@ -316,6 +316,7 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
             lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${formatFileList(governance.sensitiveFiles, 15)}]，写回前必须向用户逐项说明并获得明确同意。`);
           }
           if (governance.docDriftSummary) lines.push(`文档同步提示：${governance.docDriftSummary}`);
+          if (governance.specHint) lines.push(`需求真源提示：${governance.specHint}`);
           if (preview) {
             lines.push(`改动文件 (${preview.changedFiles.length}): ${formatFileList(preview.changedFiles, 15)}`);
             if (preview.diffStat) lines.push(`变更统计:\n${preview.diffStat}`);

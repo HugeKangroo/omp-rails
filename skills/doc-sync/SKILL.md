@@ -18,13 +18,14 @@ Keep unrelated working-tree changes outside the task. Never write unverified ass
 
 1. Start from the actual Git diff or `dag_apply(action="preview")` changed files and `文档同步提示` (`docDriftSummary`) highlights. Treat drift hints as leads to verify.
 2. Read the relevant passages in `README.md` or `docs/**`. If the text already agrees with verified evidence, report that finding and finish.
-3. Keep ordinary documentation edits scoped strictly to the affected docs; exclude unrelated source, tests, `AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, `.omp/skills/**`, and `.omp/plugin-overrides.json` unless the user explicitly approves them.
+3. Keep ordinary documentation edits scoped strictly to the affected docs; exclude unrelated source, tests, `AGENTS.md`, `CLAUDE.md`, `SPEC.md`, `docs/SPEC.md`, `docs/spec/**`, `.omp/agents/**`, `.omp/skills/**`, and `.omp/plugin-overrides.json` unless the user explicitly approves them.
 4. Make the smallest factual edit. Verify changed examples and relative links, then report edited paths with supporting evidence.
 
-## Mode B · Protected Governance Proposal (`AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, `.omp/skills/**`, `.omp/plugin-overrides.json`)
+## Mode B · Protected Governance & Spec Proposal (`AGENTS.md`, `CLAUDE.md`, `SPEC.md`, `docs/SPEC.md`, `docs/spec/**`, `.omp/agents/**`, `.omp/skills/**`, `.omp/plugin-overrides.json`)
 
-Use proposal-only review for every `AGENTS.md`, `CLAUDE.md`, `.omp/agents/**`, `.omp/skills/**`, and `.omp/plugin-overrides.json`.
-- Propose an instruction only when it applies across future tasks and is backed by a verified file path, script, or command output.
+Use proposal-only review for every protected instruction, intent-spec, agent/skill, or override file.
+- For `SPEC.md` / `docs/SPEC.md`: keep only human-aligned goals, non-goals, observable behavior & acceptance criteria, global invariants, status (`verified` vs `planned`), and brief decision changelog (no implementation `How` details; rely on Git history for versioning, never `v1.md`/`v2.md` duplicates).
+- For `AGENTS.md` / `CLAUDE.md`: propose an instruction only when it applies across future tasks and is backed by a verified file path, script, or command output.
 - Revise, merge, or prune existing instructions first; keep one-off findings in the task report.
 - Present the smallest unified diff via `dag_apply(action="preview")` or in chat with concrete evidence. Wait for explicit user approval before applying.
 

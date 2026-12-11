@@ -1,4 +1,4 @@
-import { isGovernanceSensitivePath } from "../core/doc-governance.ts";
+import { findProjectSpecPath, isGovernanceSensitivePath } from "../core/doc-governance.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { getRigorPolicy } from "../core/settings.ts";
 import type { RailsSettings, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
@@ -27,12 +27,7 @@ export function shouldTriggerBlindReview(input: {
 }
 
 function stripMarkdownDecorators(line: string): string {
-  return line
-    .trim()
-    .replace(/^[#>*\s`-]+/, "")
-    .replace(/\*\*/g, "")
-    .replace(/[*`]+$/g, "")
-    .trim();
+  return line.trim().replace(/^[#>*\s`-]+/, "").replace(/\*\*/g, "").replace(/[*`]+$/g, "").trim();
 }
 
 export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
@@ -56,9 +51,7 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
     .map((l) => l.replace(/^(?:[-*•]|\d+\.)\s+/, "").trim())
     .filter(Boolean);
 
-  if (isExactPass) {
-    return { passed: true, verdict: verdictLine, issues: [] };
-  }
+  if (isExactPass) return { passed: true, verdict: verdictLine, issues: [] };
   return {
     passed: false,
     verdict: verdictLine,
@@ -89,6 +82,7 @@ export function buildBlindReviewGoal(input: {
   diffStat: string;
   diffPatch: string;
   truncated?: boolean;
+  specPath?: string | null;
   verifyRuns: readonly StepVerifyEntry[];
 }): string {
   const verifySummary = input.verifyRuns.length > 0
@@ -101,6 +95,11 @@ export function buildBlindReviewGoal(input: {
     "Independently review the diff below against the original step goal. You have NO prior worker conversation.",
     `Original goal:\n${input.step.goal}`,
   ];
+  if (input.specPath) {
+    sections.push(
+      `Project intent spec: ${input.specPath} — if this diff changes user-visible behavior or contracts, \`read\` it and verify against stated goals, non-goals, and acceptance criteria.`,
+    );
+  }
   if (input.step.acceptance?.length) {
     sections.push(
       `Acceptance criteria (check every item against the actual diff/files; FAIL if any required item is unmet):\n- ${input.step.acceptance.join("\n- ")}`,
@@ -117,10 +116,11 @@ export function buildBlindReviewGoal(input: {
 }
 
 export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }> {
+  const specPath = findProjectSpecPath(input.workDir);
   const reviewStep: StepState = {
     id: `${input.step.id}-review`,
     title: `${input.step.title} 独立复核`,
-    goal: buildBlindReviewGoal(input),
+    goal: buildBlindReviewGoal({ ...input, specPath }),
     mode: "read",
     dependsOn: [],
     join: "all",

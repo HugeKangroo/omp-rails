@@ -1,6 +1,6 @@
 ---
 name: interrogate
-description: Skeptical read-only verification for diffs, blast-radius safety checks, and git-history 'why' archaeology — proves safety facts or defects empirically and drops speculative claims.
+description: Skeptical read-only audit for diffs, blast-radius safety proofs, git-history 'why' archaeology, and SPEC.md conflict/omission or code-vs-spec drift checks.
 ---
 
 # Interrogate (Empirical Audit, Blast-Radius Proof & History Archaeology)
@@ -24,6 +24,11 @@ Listing callers grep already finds is not enough. Find the **1–2 load-bearing 
 
 ## Mode C · Git-History "Why" Archaeology
 When asked *why* code or a threshold exists: answer from **the record** (`git log` in the main session when `bash` is available, plus repo PR/ADR/docs), not by guessing intent from code alone. If `bash` is unavailable, inspect docs/code only and explicitly state that Git history was not queried. Quote recorded rationale, label inferences explicitly, and state what the record does not answer.
+
+## Mode D · Spec Self-Audit & Code↔Spec Drift Check
+When asked to review `SPEC.md` / `docs/SPEC.md` or check whether code matches it:
+- **Spec Self-Audit**: Flag internal contradictions (between goals, non-goals, global invariants, and feature rules), vague adjectives lacking observable acceptance checks, missing failure/edge cases, or leaked implementation `How` details.
+- **Code↔Spec Drift**: Compare implemented behavior against `SPEC.md` and list verified gaps (`spec requires X, code lacks X` or `code does Y, spec omits/forbids Y`) with `file:line` pointers — never edit the spec or code silently; let the user decide whether to fix code or update the spec.
 
 ## Delivery Format
 - **Target & Intent**: One-line summary.

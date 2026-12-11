@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { findProjectSpecPath } from "./core/doc-governance.ts";
 import {
   auditProjectKnowledge, auditProjectKnowledgeCached, formatKnowledgeAuditReport,
   summarizeKnowledgeMaintenanceHint,
@@ -200,7 +201,7 @@ export default function railsExtension(pi: any): void {
       void err;
     }
 
-    const block = buildPlaybookBlock(settings.mode, run, onceHint);
+    const block = buildPlaybookBlock(settings.mode, run, onceHint, findProjectSpecPath(repoKey));
     const nextPrompt = injectPlaybookOnce(ev?.systemPrompt, block);
     return nextPrompt !== ev?.systemPrompt ? { systemPrompt: nextPrompt } : undefined;
   });

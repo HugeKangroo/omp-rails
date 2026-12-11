@@ -8,7 +8,7 @@ description: Read-only pre-work alignment for vague goals, unfamiliar domains, o
 Stay **100% read-only** — zero file edits or `dag_run` dispatches until the user confirms the framing or contract. Make the request **deeper, not bigger**, and apply only the lenses the request actually needs:
 
 ## 1. Ground in Reality First
-Read relevant local files, schemas, or tests first; never ask what the repo already answers. When working in an unfamiliar or greenfield domain with little local context, use `web_search` if available and online to verify real tools, standards, or patterns instead of guessing from memory (if offline or unavailable, explicitly mark external claims as unverified).
+Read relevant local files, schemas, or tests first — especially `SPEC.md` or `docs/SPEC.md` if present, checking whether the new request conflicts with stated goals, non-goals, or acceptance criteria. Never ask what the repo already answers. When working in an unfamiliar or greenfield domain with little local context, use `web_search` if available and online to verify real tools, standards, or patterns instead of guessing from memory (if offline or unavailable, explicitly mark external claims as unverified).
 
 ## 2. Lens A · Concept Reframe (When Vocabulary or Framing Is Blurry)
 - If the rough description could point to 2–3 different underlying problems, list them with one concrete distinguishing sign for each and pick the likeliest before going deeper.
@@ -34,4 +34,4 @@ Emit a compact contract ready for handoff:
 - **Acceptance Criteria**: Observable external checks + exact verification commands where applicable.
 - **Edge Cases & Failure Modes**: Concrete boundary conditions to test.
 
-Once confirmed, pass `goal`, `context`, `acceptance`, and `verify` directly into `dag_run` (or execute directly with native tools if `dag_run` is unavailable, e.g. `mode="off"`).
+Once confirmed, pass `goal`, `context`, `acceptance`, and `verify` directly into `dag_run` (or execute directly with native tools if `dag_run` is unavailable, e.g. `mode="off"`). If the project has `SPEC.md` / `docs/SPEC.md` and the confirmed intent changes behavior or scope (or the user wants a concise half-page starter spec), present a minimal diff proposal for explicit user approval — never mutate spec docs silently.

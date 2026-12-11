@@ -15,17 +15,13 @@ export interface DocSyncRule {
 export interface GovernanceHighlight {
   sensitiveFiles: string[];
   docDriftSummary?: string;
+  specHint?: string;
   suggestedDocs: string[];
 }
 
-const DEFAULT_CONTRACT_ENTRIES = [
-  "package.json",
-  "skills/**",
-  ".omp/agents/**",
-  "**/*schema*.ts",
-  "**/*tools*.ts",
-  "**/*cli*.ts",
-];
+const SPEC_CANDIDATES = ["SPEC.md", "docs/SPEC.md", "spec.md", "docs/spec.md"] as const;
+
+const DEFAULT_CONTRACT_ENTRIES = ["package.json", "skills/**", ".omp/agents/**", "**/*schema*.ts", "**/*tools*.ts", "**/*cli*.ts"];
 const ORDINARY_DOCS = ["README.md", "docs/**"];
 const NON_TRIGGERS = [...ORDINARY_DOCS, "test/**", "tests/**", "**/*.test.*", "**/*.spec.*"];
 
@@ -34,13 +30,26 @@ export function isInstructionBasename(relPath: string): boolean {
   return INSTRUCTION_BASENAMES.includes(base as (typeof INSTRUCTION_BASENAMES)[number]);
 }
 
+export function isSpecDocPath(relPath: string): boolean {
+  const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
+  return norm === "spec.md" || norm === "docs/spec.md" || norm.startsWith("docs/spec/");
+}
+
+export function findProjectSpecPath(cwd: string): string | null {
+  for (const rel of SPEC_CANDIDATES) {
+    const abs = path.join(cwd, rel);
+    if (!pathStat(abs, true)?.isFile()) continue;
+    if (!resolveSafeTargetRealpath(cwd, abs).escapesWorkspace) return rel;
+  }
+  return null;
+}
+
 export function isGovernanceSensitivePath(relPath: string): boolean {
   const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
   if (!norm) return false;
-  if (isInstructionBasename(norm)) return true;
-  if (/(?:^|\/)\.omp\/(?:skills|agents)(?:\/|$)/.test(norm)) return true;
-  if (/(?:^|\/)\.omp\/plugin-overrides\.json$/.test(norm)) return true;
-  return false;
+  return isInstructionBasename(norm) || isSpecDocPath(norm)
+    || /(?:^|\/)\.omp\/(?:skills|agents)(?:\/|$)/.test(norm)
+    || /(?:^|\/)\.omp\/plugin-overrides\.json$/.test(norm);
 }
 
 function pathStat(file: string, follow = false): Stats | undefined {
@@ -77,11 +86,7 @@ function parseRule(raw: unknown, cwd: string): DocSyncRule | null {
   };
 }
 
-export function loadProjectDocSyncRules(
-  cwd: string,
-  isProjectTrusted: boolean,
-  onWarning?: (msg: string) => void,
-): DocSyncRule[] | undefined {
+export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void): DocSyncRule[] | undefined {
   if (!isProjectTrusted) return undefined;
   let rules: DocSyncRule[] | undefined;
   for (const file of collectProjectOverrideFiles(cwd)) {
@@ -102,6 +107,19 @@ export function loadProjectDocSyncRules(
     rules = raw.map((item) => parseRule(item, root)).filter((r): r is DocSyncRule => r !== null);
   }
   return rules;
+}
+
+function buildSpecSyncHint(inspectDir: string, changed: readonly string[], codeChanges: readonly string[]): string | undefined {
+  if (codeChanges.length === 0) return undefined;
+  const specPath = findProjectSpecPath(inspectDir);
+  if (specPath) {
+    return changed.some(isSpecDocPath)
+      ? undefined
+      : `项目存在需求真源 ${specPath} 且本次未同步更新；若涉及新功能或对外行为变化，请顺口提醒用户核对是否需起草最小 diff 更新该文档。`;
+  }
+  return codeChanges.length >= 3
+    ? "本项目尚无 SPEC.md / docs/SPEC.md；若方向已渐成型，写回后可顺口问用户是否沉淀半页需求真源（仅记目标/不做/功能验收，由用户确认落盘）。"
+    : undefined;
 }
 
 export function inspectChangedGovernance(input: {
@@ -125,19 +143,15 @@ export function inspectChangedGovernance(input: {
     }
   }
 
-  const rules = input.rules !== undefined
-    ? input.rules
-    : loadProjectDocSyncRules(input.cwd, input.isProjectTrusted);
-  const defaultCandidates = changed.filter((f) => !matchesGlobList(f, NON_TRIGGERS) && !isInstructionBasename(f));
+  const rules = input.rules !== undefined ? input.rules : loadProjectDocSyncRules(input.cwd, input.isProjectTrusted);
+  const defaultCandidates = changed.filter((f) => !matchesGlobList(f, NON_TRIGGERS) && !isInstructionBasename(f) && !isSpecDocPath(f));
   const triggers = new Set<string>();
   const suggested = new Set<string>();
   const labels = new Set<string>();
 
   if (changed.length > 0) {
     if (!rules) {
-      for (const file of defaultCandidates) {
-        if (matchesGlobList(file, DEFAULT_CONTRACT_ENTRIES)) triggers.add(file);
-      }
+      for (const file of defaultCandidates) if (matchesGlobList(file, DEFAULT_CONTRACT_ENTRIES)) triggers.add(file);
       const docsTouched = changed.some((f) => matchesGlobList(f, ORDINARY_DOCS) && !isInstructionBasename(f));
       if (triggers.size > 0 && !docsTouched) {
         if (pathStat(path.join(inspectDir, "README.md"))?.isFile()) suggested.add("README.md");
@@ -170,9 +184,12 @@ export function inspectChangedGovernance(input: {
     ? `本次修改了 ${triggerList.slice(0, 3).join(", ")}${labelNote}，建议顺便检查文档：${suggestedDocs.join(", ")}`
     : undefined;
 
+  const specHint = buildSpecSyncHint(inspectDir, changed, defaultCandidates);
+
   return {
     sensitiveFiles: [...sensitive].sort(),
     suggestedDocs,
     ...(docDriftSummary ? { docDriftSummary } : {}),
+    ...(specHint ? { specHint } : {}),
   };
 }

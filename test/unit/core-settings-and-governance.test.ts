@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { inspectChangedGovernance, isGovernanceSensitivePath } from "../../src/core/doc-governance.ts";
+import { findProjectSpecPath, inspectChangedGovernance, isGovernanceSensitivePath, isSpecDocPath } from "../../src/core/doc-governance.ts";
 import { auditProjectKnowledge } from "../../src/core/knowledge-audit.ts";
 import { isReadOnlyInspectionBash, StageLoopGuard } from "../../src/core/loop-guard.ts";
 import { buildProjectOrientation } from "../../src/core/orientation.ts";
@@ -220,6 +220,55 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       expect(audit.findings.some((f) => f.code === "broken_doc_link" && f.message.includes("docs/missing.md"))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("protects SPEC.md / docs/SPEC.md, discovers safely, and emits proactive specHint only when appropriate", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-spec-"));
+    const outside = mkdtempSync(path.join(tmpdir(), "rails-v2-spec-out-"));
+    try {
+      expect(isSpecDocPath("SPEC.md")).toBe(true);
+      expect(isSpecDocPath("docs/SPEC.md")).toBe(true);
+      expect(isSpecDocPath("docs/spec/auth.md")).toBe(true);
+      expect(isSpecDocPath("README.md")).toBe(false);
+      expect(isSpecDocPath("src/spec.ts")).toBe(false);
+      expect(isGovernanceSensitivePath("SPEC.md")).toBe(true);
+      expect(isGovernanceSensitivePath("docs/SPEC.md")).toBe(true);
+      expect(isGovernanceSensitivePath("docs/spec/v1.md")).toBe(true);
+
+      // No SPEC yet: 2 code files stays quiet; >=3 code files gives gentle starter-spec nudge:
+      expect(findProjectSpecPath(dir)).toBeNull();
+      const small = inspectChangedGovernance({ cwd: dir, changedFiles: ["src/a.ts", "src/b.ts"], isProjectTrusted: true });
+      expect(small.specHint).toBeUndefined();
+      const bigger = inspectChangedGovernance({ cwd: dir, changedFiles: ["src/a.ts", "src/b.ts", "src/c.ts"], isProjectTrusted: true });
+      expect(bigger.specHint).toContain("尚无 SPEC.md / docs/SPEC.md");
+
+      // Symlink escaping workspace must be ignored by findProjectSpecPath:
+      const outsideSpec = path.join(outside, "SPEC.md");
+      writeFileSync(outsideSpec, "# Secret\n");
+      symlinkSync(outsideSpec, path.join(dir, "SPEC.md"));
+      expect(findProjectSpecPath(dir)).toBeNull();
+      rmSync(path.join(dir, "SPEC.md"));
+
+      // Real docs/SPEC.md is discovered, shown in orientation, protected on edit, and nudges on unsynced code change:
+      mkdirSync(path.join(dir, "docs"), { recursive: true });
+      writeFileSync(path.join(dir, "docs", "SPEC.md"), "# Spec\n");
+      expect(findProjectSpecPath(dir)).toBe("docs/SPEC.md");
+      expect(buildProjectOrientation(dir)).toContain("docs/SPEC.md");
+
+      const unsynced = inspectChangedGovernance({ cwd: dir, changedFiles: ["src/a.ts"], isProjectTrusted: true });
+      expect(unsynced.specHint).toContain("docs/SPEC.md");
+
+      const synced = inspectChangedGovernance({ cwd: dir, changedFiles: ["src/a.ts", "docs/SPEC.md"], isProjectTrusted: true });
+      expect(synced.sensitiveFiles).toEqual(["docs/SPEC.md"]);
+      expect(synced.specHint).toBeUndefined();
+
+      const onlySpec = inspectChangedGovernance({ cwd: dir, changedFiles: ["docs/SPEC.md"], isProjectTrusted: true });
+      expect(onlySpec.sensitiveFiles).toEqual(["docs/SPEC.md"]);
+      expect(onlySpec.specHint).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 });

@@ -9,19 +9,9 @@ const MAX_DIRTY_LINES = 8;
 const MAX_MANIFEST_READ_BYTES = 64 * 1024;
 
 const KEY_ENTRY_FILES = [
-  "AGENTS.md",
-  "CLAUDE.md",
-  "README.md",
-  "package.json",
-  "pyproject.toml",
-  "requirements.txt",
-  "Cargo.toml",
-  "go.mod",
-  "Makefile",
-  "CMakeLists.txt",
-  "Dockerfile",
-  "docker-compose.yml",
-  "compose.yaml",
+  "AGENTS.md", "CLAUDE.md", "SPEC.md", "docs/SPEC.md", "README.md",
+  "package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod",
+  "Makefile", "CMakeLists.txt", "Dockerfile", "docker-compose.yml", "compose.yaml",
 ] as const;
 
 function readSmallUtf8(absPath: string, entry: SnapshotEntry | undefined): string | null {

@@ -29,6 +29,10 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
+    expect(strictBlock).not.toContain("项目需求真源：");
+    const specBlock = buildPlaybookBlock("assist", null, null, "docs/SPEC.md")!;
+    expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
+    expect(specBlock).toContain("SPEC.md / docs/SPEC.md");
 
     // Multi-branch simultaneous waiting_decision anchor lists ALL pending decisions + status line reflects both:
     const multiWaitRun: any = {
@@ -165,6 +169,13 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(detail.content[0].text).toContain("step=s1 (S1)");
       expect(detail.content[0].text).toContain("No breaking API change");
 
+      // 5b. dag_apply(preview) surfaces specHint when docs/SPEC.md exists and code changed without updating it:
+      mkdirSync(path.join(dir, "docs"), { recursive: true });
+      writeFileSync(path.join(dir, "docs", "SPEC.md"), "# Spec\n");
+      const dagApply = registeredTools.get("dag_apply")!;
+      const previewRes = await dagApply.execute("3b", { action: "preview" }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
+      expect(previewRes.content[0].text).toContain("需求真源提示：项目存在需求真源 docs/SPEC.md");
+
       // 6. strict_coordinator preserves baseline when setActiveTools rejects once, and resets across session_switch:
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
         settings: { "omp-rails": { mode: "strict_coordinator" } },
@@ -261,6 +272,13 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(resRot1.systemPrompt.join("\n")).toContain("项目知识库轻提醒");
       const resRot2 = await before({ systemPrompt: ["Native OMP"] }, { cwd: dir, isProjectTrusted: true });
       expect(resRot2.systemPrompt.join("\n")).not.toContain("项目知识库轻提醒");
+
+      // Project SPEC.md / docs/SPEC.md automatically injects 1-line anchor into playbook:
+      expect(resRot2.systemPrompt.join("\n")).not.toContain("项目需求真源：");
+      mkdirSync(path.join(dir, "docs"), { recursive: true });
+      writeFileSync(path.join(dir, "docs", "SPEC.md"), "# Spec\n");
+      const resSpec = await before({ systemPrompt: ["Native OMP"] }, { cwd: dir, isProjectTrusted: true });
+      expect(resSpec.systemPrompt.join("\n")).toContain("项目需求真源：docs/SPEC.md");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
