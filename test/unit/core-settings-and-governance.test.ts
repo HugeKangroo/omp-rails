@@ -173,8 +173,53 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
     expect(d3.severity).toBe("escalate");
 
     expect(isReadOnlyInspectionBash("bash", { command: "git status" })).toBe(true);
+    expect(isReadOnlyInspectionBash("bash", { command: 'rg "foo|bar" src/' })).toBe(true);
+    expect(isReadOnlyInspectionBash("bash", { command: "git branch new-feature" })).toBe(false);
     expect(isReadOnlyInspectionBash("bash", { command: "git branch -D main" })).toBe(false);
     expect(isReadOnlyInspectionBash("bash", { command: "git status\nrm -rf /" })).toBe(false);
     expect(isReadOnlyInspectionBash("bash", { command: "git status & echo hi" })).toBe(false);
+
+    // Passing unrelated bash command must NOT wipe prior bash test failure streak,
+    // and distinct test failures sharing a generic footer must NOT false-trigger loop guard:
+    const g3 = new StageLoopGuard({ strict: true });
+    expect(g3.observeToolResult({ toolName: "bash", input: { command: "bun test" }, details: { exitCode: 1 }, content: "FAIL auth.test.ts\nerror: script \"test\" exited with code 1" }).severity).toBe("none");
+    expect(g3.observeToolResult({ toolName: "bash", input: { command: "bun run typecheck" }, details: { exitCode: 0 }, content: "ok" }).severity).toBe("none");
+    expect(g3.observeToolResult({ toolName: "bash", input: { command: "bun test" }, details: { exitCode: 1 }, content: "FAIL auth.test.ts\nerror: script \"test\" exited with code 1" }).severity).toBe("nudge");
+    const g4 = new StageLoopGuard({ strict: true });
+    expect(g4.observeToolResult({ toolName: "bash", input: { command: "bun test" }, details: { exitCode: 1 }, content: "AssertionError: auth failed\nerror: script \"test\" exited with code 1" }).severity).toBe("none");
+    expect(g4.observeToolResult({ toolName: "bash", input: { command: "bun test" }, details: { exitCode: 1 }, content: "AssertionError: billing failed\nerror: script \"test\" exited with code 1" }).severity).toBe("none");
+  });
+
+  test("resolves @role models via ompSettings.getModelRole without hostCtx.models.resolve, enforces direct docSyncRules requireApproval & catches inline-code broken links", async () => {
+    const { resolveModelSpec } = await import("../../src/core/settings.ts");
+    const fallback = { provider: "deepseek", id: "deepseek-flash" };
+    const opus = { provider: "anthropic", id: "claude-opus-4-6" };
+    const ctx = { model: fallback, modelRegistry: { getAvailable: () => [fallback, opus] } };
+    const ompSettings = {
+      getModelRole: (role: string) => (role === "slow" ? "anthropic/claude-opus-4-6:high" : (role === "plan" ? "@slow" : undefined)),
+    };
+    expect(resolveModelSpec("@slow", ctx, ompSettings)).toEqual({ model: opus, thinking: "high" });
+    expect(resolveModelSpec("@plan", ctx, ompSettings)).toEqual({ model: opus, thinking: "high" });
+    expect(resolveModelSpec("@slow:low", ctx, ompSettings)).toEqual({ model: opus, thinking: "low" });
+    expect(resolveModelSpec("@unknown", ctx, ompSettings)).toEqual({ model: fallback });
+
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-gov-p0-"));
+    try {
+      mkdirSync(path.join(dir, "docs"), { recursive: true });
+      writeFileSync(path.join(dir, "docs", "security.md"), "# Security\n");
+      const gov = inspectChangedGovernance({
+        cwd: dir,
+        changedFiles: ["docs/security.md"],
+        isProjectTrusted: true,
+        rules: [{ when: ["src/auth/**"], docs: ["docs/security.md"], requireApproval: true }],
+      });
+      expect(gov.sensitiveFiles).toEqual(["docs/security.md"]);
+
+      writeFileSync(path.join(dir, "AGENTS.md"), "# Map\nSee [`missing.ts`](docs/missing.md)\n");
+      const audit = auditProjectKnowledge(dir);
+      expect(audit.findings.some((f) => f.code === "broken_doc_link" && f.message.includes("docs/missing.md"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

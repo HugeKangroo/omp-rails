@@ -38,6 +38,8 @@ export function createSubagentBridge(hostCtx: any): AgentLaneLauncher {
         };
 
         let startedRunFn = false;
+        let cancelledBeforeStart = false;
+        const fallbackCtrl = new AbortController();
         const handle = await hostCtx.startAgent(
           {
             agent: opts.agent,
@@ -47,7 +49,10 @@ export function createSubagentBridge(hostCtx: any): AgentLaneLauncher {
           },
           async (agentCtx: StartAgentCtxLike) => {
             startedRunFn = true;
-            const fallbackCtrl = new AbortController();
+            if (cancelledBeforeStart) {
+              settleOk();
+              return "";
+            }
             const callbacks: AgentLaneCallbacks = {
               agentHubId: agentCtx?.id,
               signal: agentCtx?.signal ?? fallbackCtrl.signal,
@@ -69,9 +74,17 @@ export function createSubagentBridge(hostCtx: any): AgentLaneLauncher {
             }
           },
         );
-        const cancel = () => {
+        const handleDone = handle?.done ?? handle?.closed ?? handle?.wait;
+        if (handleDone && typeof handleDone.then === "function") {
+          Promise.resolve(handleDone).catch(() => undefined).finally(() => {
+            if (!startedRunFn) settleOk();
+          });
+        }
+        const cancel = async () => {
+          cancelledBeforeStart = !startedRunFn;
+          fallbackCtrl.abort();
           try {
-            Promise.resolve(handle?.close?.()).catch(() => undefined);
+            await Promise.resolve(handle?.close?.());
           } catch (err) {
             void err;
           }

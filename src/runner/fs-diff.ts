@@ -140,11 +140,15 @@ export function buildNonGitDiffSummary(cwd: string, diff: DirDiffResult): { diff
 }
 
 function parentEscapesWorkspace(cwd: string, relPath: string): boolean {
-  const norm = normalizeRelPath(relPath);
-  if (!norm || norm === ".." || norm.startsWith("../") || path.isAbsolute(norm)) return true;
-  const parent = path.posix.dirname(norm);
-  if (parent === ".") return false;
-  return resolveSafeTargetRealpath(cwd, parent).escapesWorkspace;
+  const raw = normalizeRelPath(relPath);
+  if (!raw || raw.startsWith("/") || /^[a-zA-Z]:/.test(raw) || raw.includes("\0")) return true;
+  const parts = raw.split("/");
+  if (parts.some((seg) => seg === "" || seg === "." || seg === "..")) return true;
+  if (parts[0] === ".git" || parts[0] === ".omp-rails") return true;
+  const target = resolveSafeTargetRealpath(cwd, raw);
+  if (target.escapesWorkspace || !target.relPath) return true;
+  const parent = path.posix.dirname(raw);
+  return parent !== "." && resolveSafeTargetRealpath(cwd, parent).escapesWorkspace;
 }
 
 function writeUndoRecord(cwd: string, record: ApplyUndoRecord): void {

@@ -180,10 +180,11 @@ export function splitModelThinkingSuffix(spec: string): { base: string; thinking
 
 export function normalizeModelSpec(spec: string | undefined): string | undefined {
   const trimmed = spec?.trim();
-  if (!trimmed || trimmed === "inherit") return undefined;
+  if (!trimmed || trimmed.toLowerCase() === "inherit") return undefined;
   const { base, thinking } = splitModelThinkingSuffix(trimmed);
-  if (!base || base === "inherit") return undefined;
-  const normBase = base.startsWith("@") || !MODEL_ROLE_SET.has(base) ? base : `@${base}`;
+  if (!base || base.toLowerCase() === "inherit") return undefined;
+  const lower = base.toLowerCase();
+  const normBase = base.startsWith("@") || !MODEL_ROLE_SET.has(lower) ? base : `@${lower}`;
   return thinking ? `${normBase}:${thinking}` : normBase;
 }
 
@@ -214,6 +215,10 @@ export function listHostModels(hostCtx: any): any[] {
   return out;
 }
 
+function findModelBySpec(models: readonly any[], spec: string): any | undefined {
+  return models.find((m) => m && (`${m.provider}/${m.id}` === spec || m.id === spec));
+}
+
 export function resolveModelSpec(
   spec: string | undefined,
   hostCtx: any,
@@ -221,19 +226,32 @@ export function resolveModelSpec(
 ): { model: unknown; thinking?: string } {
   const normalized = normalizeModelSpec(spec);
   if (!normalized) return { model: hostCtx?.model };
-  const { base, thinking: explicitThinking } = splitModelThinkingSuffix(normalized);
-  let thinking = explicitThinking;
-  if (!thinking && base.startsWith("@") && typeof ompSettings?.getModelRole === "function") {
-    const roleVal = ompSettings.getModelRole(base.slice(1));
-    if (typeof roleVal === "string" && roleVal.trim()) {
-      thinking = splitModelThinkingSuffix(roleVal).thinking;
-    }
-  }
   const models = listHostModels(hostCtx);
-  const direct = hostCtx?.models?.resolve?.(normalized) ?? hostCtx?.models?.resolve?.(base);
+  const exactFull = findModelBySpec(models, normalized);
+  if (exactFull) return { model: exactFull };
+  const { base, thinking: explicitThinking } = splitModelThinkingSuffix(normalized);
+  let targetSpec = base;
+  let thinking = explicitThinking;
+  const seenRoles = new Set<string>();
+  while (targetSpec.startsWith("@") && typeof ompSettings?.getModelRole === "function" && seenRoles.size < 4) {
+    const role = targetSpec.slice(1).toLowerCase();
+    if (seenRoles.has(role)) break;
+    seenRoles.add(role);
+    const roleVal = ompSettings.getModelRole(role);
+    if (typeof roleVal !== "string" || !roleVal.trim()) break;
+    const firstEntry = roleVal.split(",")[0]?.trim() ?? "";
+    if (!firstEntry) break;
+    const parsed = splitModelThinkingSuffix(firstEntry);
+    if (!thinking && parsed.thinking) thinking = parsed.thinking;
+    targetSpec = parsed.base;
+  }
+  const direct = hostCtx?.models?.resolve?.(normalized)
+    ?? hostCtx?.models?.resolve?.(base)
+    ?? (targetSpec !== base ? hostCtx?.models?.resolve?.(targetSpec) : undefined);
   if (direct !== undefined && direct !== null) return { model: direct, ...(thinking ? { thinking } : {}) };
-  const literal = models.find((m) => m && (`${m.provider}/${m.id}` === base || m.id === base));
-  return { model: literal ?? hostCtx?.model, ...(thinking ? { thinking } : {}) };
+  const literal = findModelBySpec(models, targetSpec) ?? (targetSpec !== base ? findModelBySpec(models, base) : undefined);
+  if (literal) return { model: literal, ...(thinking ? { thinking } : {}) };
+  return { model: hostCtx?.model, ...(explicitThinking ? { thinking: explicitThinking } : {}) };
 }
 
 export function normalizeUsageSummary(raw: unknown): UsageSummary | null {

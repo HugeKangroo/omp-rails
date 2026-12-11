@@ -66,7 +66,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
     case "swarm_explore": {
       const branchGoals = (input.branches ?? []).map((b) => b.trim()).filter(Boolean).slice(0, 3);
       const specs = branchGoals.length >= 2
-        ? branchGoals
+        ? branchGoals.map((b, idx) => `探索方向 ${idx + 1}：${b}\n\n目标：${fullGoal}`)
         : [
             `方向 A（稳妥最小改动）：围绕目标提出并验证最直接、低风险的方案。\n\n目标：${fullGoal}`,
             `方向 B（结构性根治）：围绕目标从第一性原理探索更干净或更彻底的方案。\n\n目标：${fullGoal}`,

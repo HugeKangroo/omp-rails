@@ -42,11 +42,12 @@ function createToolSurfaceManager(pi: any) {
   const deliverySet = new Set<string>(DELIVERY_ONLY_TOOL_NAMES);
   const strictAllowedSet = new Set<string>(STRICT_COORDINATOR_ALLOWED_TOOLS);
 
-  return async (mode: RailsSettings["mode"], keepDeliveryTools: boolean): Promise<boolean> => {
+  const apply = async (mode: RailsSettings["mode"], keepDeliveryTools: boolean): Promise<boolean> => {
     if (typeof pi?.setActiveTools !== "function" || typeof pi?.getActiveTools !== "function") return false;
     try {
       const active: string[] = Array.isArray(pi.getActiveTools()) ? pi.getActiveTools() : [];
       let next: string[];
+      let clearBaseline = false;
 
       if (mode === "strict_coordinator") {
         if (strictBaselineTools === null) {
@@ -57,8 +58,7 @@ function createToolSurfaceManager(pi: any) {
         const baseNative = strictBaselineTools !== null
           ? [...new Set([...strictBaselineTools, ...active.filter((t) => !harnessSet.has(t))])]
           : active.filter((t) => !harnessSet.has(t));
-        strictBaselineTools = null;
-
+        clearBaseline = true;
         if (mode === "off") {
           next = keepDeliveryTools
             ? [...new Set([...baseNative, ...DELIVERY_ONLY_TOOL_NAMES])]
@@ -68,14 +68,19 @@ function createToolSurfaceManager(pi: any) {
         }
       }
 
-      if (sameToolSet(active, next)) return false;
+      if (sameToolSet(active, next)) {
+        if (clearBaseline) strictBaselineTools = null;
+        return false;
+      }
       await pi.setActiveTools(next);
+      if (clearBaseline) strictBaselineTools = null;
       return true;
     } catch (err) {
       void err;
       return false;
     }
   };
+  return { apply, resetBaseline: () => { strictBaselineTools = null; } };
 }
 
 function registerDiagnosticCommands(
@@ -110,7 +115,7 @@ export default function railsExtension(pi: any): void {
   const schedulers = new Map<string, DagScheduler>();
   const shownMaintenanceHints = new Map<string, string>();
   const gitRootCache = new Map<string, string>();
-  const applyToolSurface = createToolSurfaceManager(pi);
+  const toolSurface = createToolSurfaceManager(pi);
 
   const resolveRepoKey = (cwd: string): string => {
     const abs = path.resolve(cwd);
@@ -137,12 +142,15 @@ export default function railsExtension(pi: any): void {
   const syncSessionSurface = async (ctx: any, resetHint: boolean): Promise<void> => {
     const cwd = ctx?.cwd ?? process.cwd();
     const repoKey = resolveRepoKey(cwd);
-    if (resetHint) shownMaintenanceHints.delete(repoKey);
+    if (resetHint) {
+      shownMaintenanceHints.delete(repoKey);
+      toolSurface.resetBaseline();
+    }
     const isTrusted = resolveProjectTrust(ctx, cwd);
     const settings = loadSettings(ctx, cwd, isTrusted);
     const run = getScheduler(cwd).hydrate(cwd);
     syncHostStatusUi(ctx, settings.mode, run);
-    await applyToolSurface(settings.mode, runNeedsDeliveryTools(run));
+    await toolSurface.apply(settings.mode, runNeedsDeliveryTools(run));
   };
 
   registerHarnessTools({
@@ -174,7 +182,7 @@ export default function railsExtension(pi: any): void {
     const needsDelivery = runNeedsDeliveryTools(run);
     syncHostStatusUi(ctx, settings.mode, run);
 
-    await applyToolSurface(settings.mode, needsDelivery);
+    await toolSurface.apply(settings.mode, needsDelivery);
     if (settings.mode === "off") {
       const stripped = injectPlaybookOnce(ev?.systemPrompt, null);
       return stripped !== ev?.systemPrompt ? { systemPrompt: stripped } : undefined;

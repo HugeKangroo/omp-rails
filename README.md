@@ -22,7 +22,7 @@ omp
 装上默认即处于 **`assist` 模式**：
 - 日常闲聊、查代码、一两行微调：**不介入**，直接走 OMP 原生体验；
 - 复杂修改、重构、并行调研、文档体检：总 Agent 自动调用后台确定性流水线，你**无需记 `/命令` 或任何内部术语**，全程用自然语言沟通即可。
-- 如需完全退回零介入原版 OMP，可在 OMP `/settings → Plugins → omp-rails` 将 `mode` 设为 `off`；若搭配次级/Flash 模型希望物理防止主会话偷懒绕过隔离流水线，可将 `mode` 设为 `strict_coordinator`（主会话保持只读）。
+- 如需退回原生 OMP 执行流，可在 OMP `/settings → Plugins → omp-rails` 将 `mode` 设为 `off`（隐藏所有后台工具与手册注入；注：OMP 静态发现的 3 个自动技能在插件启用期间仍可见，但会自动退回原生只读执行）；若搭配次级/Flash 模型希望物理防止主会话偷懒绕过隔离流水线，可将 `mode` 设为 `strict_coordinator`（主会话保持只读）。
 
 ---
 
@@ -72,10 +72,10 @@ omp
 | `maxCostUsd` | `0` | 单次计划可选费用上限（USD，`0` 表示不限制；超限时暂停询问） |
 
 可选诊断命令（日常无需记忆）：
-- **`Alt+A`**：OMP 原生 Agent Hub（看每个后台子代理实时输出、插话或单点中止）
+- **`Alt+A`**：OMP 原生 Agent Hub（查看每个后台子代理实时输出或单点中止）
 - **`/dag`**：打印当前项目后台任务计划的只读进度摘要
 - **`/audit`**：立即执行一次零费用项目知识库只读体检
-- **`/skill:doc-sync`** / **`/skill:unslop`** / **`/skill:skill-distill`**：3 个手动维护技能（0 常驻上下文；分别用于证据化文档同步与重复错转检查、文章去水润色、以及无损蒸馏 `~/.omp/agent/managed-skills/`）；另有 3 个只读自动按需技能（`sharpen` 动手前对齐、`interrogate` 影响面实证与历史考古、`benchmark-check` 指标 7 连拷问），自然对话即可命中。
+- **`/skill:doc-sync`** / **`/skill:unslop`** / **`/skill:skill-distill`**：3 个手动维护技能（0 常驻上下文；分别用于证据化文档同步与重复错转检查、文章去水润色、以及无损蒸馏 `~/.omp/agent/managed-skills/`）；另有 3 个自动按需技能（`sharpen` 动手前只读对齐、`interrogate` 只读影响面实证与历史考古、`benchmark-check` 指标 7 连拷问及隔离爬山纪律），自然对话即可命中。
 
 ---
 

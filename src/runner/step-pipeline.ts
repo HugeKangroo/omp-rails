@@ -42,6 +42,7 @@ export interface SchedulerRuntime {
     repoRoot: string;
     launchCwd?: string;
     upstreamSummaries: readonly { id: string; title: string; summary: string }[];
+    runContext?: string;
     repairFeedback?: string;
     escalateModel?: boolean;
     signal?: AbortSignal;
@@ -65,7 +66,7 @@ export interface SchedulerRuntime {
     signal?: AbortSignal;
     onActivity?: (label: string) => void;
     onMessage?: (msg: unknown) => void;
-  }) => Promise<{ result: StepReviewResult; usage: UsageSummary }>;
+  }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
 }
 
 export function prepareStepWorkDir(
@@ -83,6 +84,13 @@ export function prepareStepWorkDir(
   step.branchName = wt.branchName;
   step.baseCommit = wt.baseCommit;
   if (upstreamWrites.length > 1) {
+    if (step.allowConflictWorktree && upstreamWrites.length > 2) {
+      removeStepWorktree(run.cwd, wt.worktreePath, wt.branchName);
+      step.worktreePath = undefined;
+      step.branchName = undefined;
+      step.baseCommit = undefined;
+      return { ok: false, workDir: run.cwd, error: "冲突解决步骤一次最多合并 2 个冲突上游分支，请分步合并。" };
+    }
     const merged = mergeCommitsIntoWorktree(
       wt.worktreePath,
       upstreamWrites.slice(1).map((u) => u.commitSha!),
@@ -117,11 +125,12 @@ function flushNonGitPartialChanges(
   step: StepState,
   workDir: string,
   beforeNonGitSnap: ReadonlyMap<string, LightFileEntry> | null,
+  priorChangedFiles: readonly string[],
 ): DirDiffResult | null {
   if (run.isGitRepo || step.mode !== "write" || !beforeNonGitSnap) return null;
   const diff = diffDirSnapshots(beforeNonGitSnap, snapshotDirLight(workDir));
+  step.changedFiles = [...new Set([...priorChangedFiles, ...diff.allChanged])].sort();
   if (diff.allChanged.length > 0) {
-    step.changedFiles = [...new Set([...step.changedFiles, ...diff.allChanged])].sort();
     saveNonGitUndoFromSnapshot(workDir, run.runId, beforeNonGitSnap, diff.allChanged);
   }
   return diff;
@@ -145,13 +154,13 @@ async function invokeWorkerTurn(
   if (runtime.executeTurn) {
     return runtime.executeTurn({
       step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries,
-      repairFeedback, escalateModel, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
+      runContext: run.context, repairFeedback, escalateModel, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
     });
   }
   return executeStepTurn({
     pi: runtime.pi, hostCtx: runtime.hostCtx, settings: runtime.settings, step, workDir,
     repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted,
-    upstreamSummaries, repairFeedback, escalateModel, signal,
+    upstreamSummaries, runContext: run.context, repairFeedback, escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
   });
 }
@@ -163,21 +172,20 @@ async function verifyAndReviewWriteStep(
   workDir: string,
   signal: AbortSignal,
   beforeNonGitSnap: ReadonlyMap<string, LightFileEntry> | null,
+  priorChangedFiles: readonly string[],
   lane?: AgentLaneCallbacks,
-): Promise<{ passed: boolean; feedback: string; aborted?: boolean; budgetPaused?: boolean }> {
+): Promise<{ passed: boolean; feedback: string; aborted?: boolean; budgetPaused?: boolean; fatal?: boolean }> {
   let changedFiles: string[] = [];
   let nonGitDiff: DirDiffResult | null = null;
   if (run.isGitRepo) {
-    const committed = commitStepChanges(workDir, step.id, step.title);
+    const committed = commitStepChanges(workDir, step.id, step.title, step.baseCommit);
     if (committed.commitSha) step.commitSha = committed.commitSha;
-    changedFiles = step.baseCommit && step.commitSha
-      ? listChangedFilesBetween(workDir, step.baseCommit, step.commitSha)
-      : committed.changedFiles;
+    changedFiles = committed.changedFiles;
     step.changedFiles = changedFiles;
-    if (changedFiles.length === 0) step.commitSha = undefined;
+    if (changedFiles.length === 0 && !committed.commitSha) step.commitSha = undefined;
     step.conflictFiles = undefined;
   } else if (beforeNonGitSnap) {
-    nonGitDiff = flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap);
+    nonGitDiff = flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap, priorChangedFiles);
     changedFiles = step.changedFiles;
     if (nonGitDiff && changedFiles.length > nonGitDiff.allChanged.length) {
       nonGitDiff = {
@@ -232,7 +240,7 @@ async function verifyAndReviewWriteStep(
         return { passed: false, feedback: "", aborted: true };
       }
       if (!rev.result.passed) {
-        return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
+        return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, fatal: rev.infraError === true };
       }
     }
   }
@@ -259,6 +267,7 @@ export async function runStepPipeline(input: {
   const beforeNonGitSnap = !run.isGitRepo && step.mode === "write"
     ? snapshotDirLight(workDir, { captureBytes: true })
     : null;
+  const priorChangedFiles = [...step.changedFiles];
   let repairFeedback: string | undefined;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -276,7 +285,7 @@ export async function runStepPipeline(input: {
     run.spentUsd += turn.usage.costUsd;
 
     if (isStepAbortedOrStopped(step, signal) || turn.outcome === "aborted") {
-      flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap);
+      flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap, priorChangedFiles);
       if (step.status !== "skipped" && step.status !== "paused" && step.status !== "failed") {
         step.status = "cancelled";
         step.finishedAt = Date.now();
@@ -285,15 +294,15 @@ export async function runStepPipeline(input: {
       return;
     }
     if (turn.outcome === "needs_decision" && turn.decision) {
-      flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap);
+      flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap, priorChangedFiles);
       step.status = "waiting_decision";
       step.decision = turn.decision;
-      step.summary = offloadStepSummary(run, step.id, turn.assistantText || turn.decision.question);
+      step.summary = offloadStepSummary(run, step, turn.assistantText || turn.decision.question);
       persist();
       return;
     }
     if (turn.outcome !== "done") {
-      flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap);
+      flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap, priorChangedFiles);
       step.status = "failed";
       step.error = turn.error ?? `Step ended with ${turn.outcome}`;
       step.finishedAt = Date.now();
@@ -302,13 +311,13 @@ export async function runStepPipeline(input: {
     }
     if (step.mode === "read") {
       step.status = "passed";
-      step.summary = offloadStepSummary(run, step.id, turn.assistantText || `${step.title} 已完成。`);
+      step.summary = offloadStepSummary(run, step, turn.assistantText || `${step.title} 已完成。`);
       step.finishedAt = Date.now();
       persist();
       return;
     }
 
-    const gate = await verifyAndReviewWriteStep(run, runtime, step, workDir, signal, beforeNonGitSnap, lane);
+    const gate = await verifyAndReviewWriteStep(run, runtime, step, workDir, signal, beforeNonGitSnap, priorChangedFiles, lane);
     if (gate.aborted || isStepAbortedOrStopped(step, signal)) {
       if (step.status !== "skipped" && step.status !== "paused") {
         step.status = "cancelled";
@@ -325,12 +334,12 @@ export async function runStepPipeline(input: {
     }
     if (gate.passed) {
       step.status = "passed";
-      step.summary = offloadStepSummary(run, step.id, turn.assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);
+      step.summary = offloadStepSummary(run, step, turn.assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);
       step.finishedAt = Date.now();
       persist();
       return;
     }
-    if (attempt >= maxAttempts) {
+    if (gate.fatal || attempt >= maxAttempts) {
       step.status = "failed";
       step.error = gate.feedback;
       step.finishedAt = Date.now();

@@ -126,16 +126,37 @@ function auditBundledSkills(dir: string): SkillAuditMetric[] {
   if (!existsSync(dir)) return [];
   const out: SkillAuditMetric[] = [];
   for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    if (!ent.isDirectory()) continue;
+    if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
     const skillPath = path.join(dir, ent.name, "SKILL.md");
     if (!existsSync(skillPath)) continue;
-    const text = readFileSync(skillPath, "utf8");
-    const lines = text.split("\n").length;
+    const text = readFileSync(skillPath, "utf8").replace(/^\uFEFF/, "");
+    const lines = text ? text.replace(/\r?\n$/, "").split(/\r?\n/).length : 0;
     const fmMatch = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-    const fm = fmMatch?.[1] ?? "";
-    const disabled = /^\s*disable-model-invocation\s*:\s*true\s*$/m.test(fm);
-    const descMatch = fm.match(/^\s*description\s*:\s*(.*)$/m);
-    const desc = (descMatch?.[1] ?? "").trim().replace(/^["']|["']$/g, "");
+    const fmLines = (fmMatch?.[1] ?? "").split(/\r?\n/);
+    let disabled = false;
+    let desc = "";
+    for (let i = 0; i < fmLines.length; i += 1) {
+      const rawLine = fmLines[i]!;
+      if (/^\s/.test(rawLine)) continue;
+      const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(rawLine.trim());
+      if (!kv) continue;
+      const key = kv[1]!.toLowerCase();
+      const val = kv[2]!.trim();
+      if (key === "disable-model-invocation" && /^true(?:\s+#.*)?$/i.test(val)) disabled = true;
+      if (key === "description") {
+        if (val === "" || /^[|>][0-9]*[-+]?(?:\s+#.*)?$/.test(val)) {
+          const parts: string[] = [];
+          while (i + 1 < fmLines.length && (/^\s+\S/.test(fmLines[i + 1]!) || fmLines[i + 1]!.trim() === "")) {
+            i += 1;
+            const t = fmLines[i]!.trim();
+            if (t) parts.push(t);
+          }
+          desc = parts.join(" ");
+        } else {
+          desc = /^["']/.test(val) ? val.replace(/^["'](.*)["'](?:\s+#.*)?$/, "$1") : val.replace(/\s+#.*$/, "").trim();
+        }
+      }
+    }
     out.push({ name: ent.name, lines, autoInvocable: !disabled, descriptionChars: desc.length });
   }
   return out;
@@ -152,7 +173,7 @@ const commentViolations: CommentViolation[] = [];
 for (const rel of files) {
   const full = path.join(srcDir, rel);
   const text = readFileSync(full, "utf8");
-  const lines = text.split("\n").length;
+  const lines = text ? text.replace(/\r?\n$/, "").split(/\r?\n/).length : 0;
   totalLines += lines;
   if (lines >= 420) highPressureFiles.push({ file: rel, lines });
 
@@ -163,7 +184,7 @@ for (const rel of files) {
       emptyCatches += 1;
       emptyCatchByFile.set(rel, (emptyCatchByFile.get(rel) ?? 0) + 1);
     }
-    if (ts.isFunctionLike(node) && "body" in node && node.body && ts.isBlock(node.body)) {
+    if (ts.isFunctionLike(node) && "body" in node && node.body) {
       const startLine = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
       const endLine = sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
       const span = endLine - startLine + 1;

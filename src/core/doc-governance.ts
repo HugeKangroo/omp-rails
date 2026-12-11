@@ -99,7 +99,7 @@ export function loadProjectDocSyncRules(
       onWarning?.(`Ignored docSyncRules in ${file}: expected an array.`);
       continue;
     }
-    rules = raw.map((item) => parseRule(item, cwd)).filter((r): r is DocSyncRule => r !== null);
+    rules = raw.map((item) => parseRule(item, root)).filter((r): r is DocSyncRule => r !== null);
   }
   return rules;
 }
@@ -145,13 +145,16 @@ export function inspectChangedGovernance(input: {
       }
     } else {
       for (const rule of rules) {
-        const hits = changed.filter((f) => matchesGlobList(f, rule.when));
-        if (!hits.length) continue;
         if (rule.requireApproval) {
           for (const touched of changed) {
-            if (matchesGlobList(touched, rule.docs)) sensitive.add(touched);
+            const phys = resolveSafeTargetRealpath(inspectDir, touched);
+            if (matchesGlobList(touched, rule.docs) || (!phys.escapesWorkspace && matchesGlobList(phys.relPath, rule.docs))) {
+              sensitive.add(touched);
+            }
           }
         }
+        const hits = changed.filter((f) => matchesGlobList(f, rule.when));
+        if (!hits.length) continue;
         if (changed.some((f) => matchesGlobList(f, rule.docs))) continue;
         for (const h of hits) triggers.add(h);
         for (const d of rule.docs) suggested.add(d);

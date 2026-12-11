@@ -26,8 +26,24 @@ describe("core/templates & dag-graph", () => {
       branches: ["In-memory LRU", "SQLite WAL", "Disk JSON"],
     }));
     expect(swarm.map((s) => s.id)).toEqual(["explore-1", "explore-2", "explore-3", "synthesize"]);
+    expect(swarm[0]!.goal).toContain("Compare caching designs");
     expect(swarm[0]!.acceptance).toEqual(["Same dataset benchmark", "Zero data loss on restart"]);
     expect(swarm[3]!.acceptance).toEqual(["Same dataset benchmark", "Zero data loss on restart"]);
+
+    // extendDagSteps must enforce MAX_FANOUT_PER_WAVE across different passed-ancestor depths:
+    const chain = buildDagSteps([
+      { id: "p1", title: "P1", goal: "P1", mode: "read" },
+      { id: "p2", title: "P2", goal: "P2", mode: "read", dependsOn: ["p1"] },
+    ]);
+    chain[0]!.status = "passed";
+    chain[1]!.status = "passed";
+    expect(() => extendDagSteps(chain, [
+      { id: "a1", title: "A1", goal: "A1", mode: "read", dependsOn: ["p1"] },
+      { id: "a2", title: "A2", goal: "A2", mode: "read", dependsOn: ["p1"] },
+      { id: "a3", title: "A3", goal: "A3", mode: "read", dependsOn: ["p1"] },
+      { id: "b1", title: "B1", goal: "B1", mode: "read", dependsOn: ["p2"] },
+      { id: "b2", title: "B2", goal: "B2", mode: "read", dependsOn: ["p2"] },
+    ])).toThrow(/limit 4/i);
     expect(isLinearPlan(swarm)).toBe(false);
     expect(findReadySteps(swarm).map((s) => s.id)).toEqual(["explore-1", "explore-2", "explore-3"]);
   });

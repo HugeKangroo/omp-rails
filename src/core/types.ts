@@ -100,6 +100,7 @@ export interface StepState {
   commitSha?: string;
   changedFiles: string[];
   summary?: string;
+  reportPath?: string;
   error?: string;
   conflictFiles?: string[];
   decision?: StepDecisionRequest;

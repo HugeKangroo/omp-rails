@@ -142,20 +142,31 @@ export interface CommitStepResult {
   changedFiles: string[];
 }
 
-export function commitStepChanges(worktreePath: string, stepId: string, title: string): CommitStepResult {
+export function commitStepChanges(
+  worktreePath: string,
+  stepId: string,
+  title: string,
+  baseCommit?: string,
+): CommitStepResult {
   const add = runGit(worktreePath, ["add", "-A"]);
   if (!add.ok) {
     throw new Error(`Failed to stage step "${stepId}" changes: ${add.stderr.trim()}`);
   }
   const staged = runGit(worktreePath, ["diff", "--cached", "--name-only", "--no-renames"]);
-  const changedFiles = staged.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).sort();
-  if (changedFiles.length === 0) return { changedFiles: [] };
-  const commit = runGit(worktreePath, ["-c", "commit.gpgsign=false", "commit", "--no-verify", "-m", `omp-rails(${stepId}): ${title}`]);
-  if (!commit.ok) {
-    throw new Error(`Failed to commit step "${stepId}" changes: ${commit.stderr.trim()}`);
+  const stagedFiles = staged.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).sort();
+  const hasMergeHead = runGit(worktreePath, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).ok;
+  if (stagedFiles.length > 0 || hasMergeHead) {
+    const commit = runGit(worktreePath, ["-c", "commit.gpgsign=false", "commit", "--no-verify", "-m", `omp-rails(${stepId}): ${title}`]);
+    if (!commit.ok) {
+      throw new Error(`Failed to commit step "${stepId}" changes: ${commit.stderr.trim()}`);
+    }
   }
-  const head = runGit(worktreePath, ["rev-parse", "HEAD"]);
-  return { commitSha: head.stdout.trim(), changedFiles };
+  const headSha = runGit(worktreePath, ["rev-parse", "HEAD"]).stdout.trim();
+  if (baseCommit && headSha && headSha !== baseCommit) {
+    return { commitSha: headSha, changedFiles: listChangedFilesBetween(worktreePath, baseCommit, headSha) };
+  }
+  if (stagedFiles.length === 0 && !hasMergeHead) return { changedFiles: [] };
+  return { commitSha: headSha || undefined, changedFiles: stagedFiles };
 }
 
 export function listChangedFilesBetween(cwd: string, baseCommit: string, headCommit: string): string[] {

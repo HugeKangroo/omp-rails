@@ -1,5 +1,4 @@
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
-import { loadRailsSettings } from "../core/settings.ts";
 import { expandTemplateSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
@@ -70,13 +69,17 @@ const formatFileList = (files: readonly string[], max = 15): string =>
       : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`;
 
 function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean): SchedulerRuntime {
+  const cwd = ctx?.cwd ?? process.cwd();
   return {
     pi: deps.pi,
     hostCtx: ctx,
     isProjectTrusted: isTrusted,
     settings,
     launcher: createSubagentBridge(ctx),
-    onStateChange: (run) => syncHostStatusUi(ctx, settings.mode, run),
+    onStateChange: (run) => {
+      const liveMode = deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode;
+      syncHostStatusUi(ctx, liveMode, run);
+    },
   };
 }
 
@@ -95,9 +98,12 @@ function parseTemplateParam(raw: unknown): { ok: true; value?: TemplateName } | 
 function parseStepsParam(raw: unknown): { provided: boolean; steps?: StepInput[]; error?: string } {
   if (raw === undefined || raw === null) return { provided: false };
   if (!Array.isArray(raw)) return { provided: true, error: "参数 steps 必须是步骤数组。" };
-  const steps = raw.filter((item): item is StepInput => Boolean(item && typeof item === "object"));
-  if (steps.length === 0) return { provided: true, error: "参数 steps 不能为空数组，请至少提供 1 个步骤。" };
-  return { provided: true, steps };
+  if (raw.length === 0) return { provided: true, error: "参数 steps 不能为空数组，请至少提供 1 个步骤。" };
+  const invalidIdx = raw.findIndex((item) => !item || typeof item !== "object" || Array.isArray(item));
+  if (invalidIdx >= 0) {
+    return { provided: true, error: `参数 steps[${invalidIdx}] 必须是步骤对象。` };
+  }
+  return { provided: true, steps: raw as StepInput[] };
 }
 
 function formatCompactStatus(run: RunState): string {
@@ -116,6 +122,7 @@ function formatCompactStatus(run: RunState): string {
     }
     if (s.conflictFiles?.length) bits.push(`conflicts=[${s.conflictFiles.join(", ")}]`);
     if (s.error) bits.push(`error="${s.error.slice(0, 240)}"`);
+    if (s.reportPath) bits.push(`report="${s.reportPath}"`);
     if (s.summary && !s.decision && !s.error) bits.push(`summary="${s.summary.slice(0, 240)}"`);
     lines.push(`- ${bits.join(" | ")}`);
   }
@@ -148,6 +155,7 @@ function formatStepDetail(run: RunState, step: StepState): string {
     lines.push(`decision: ${step.decision.question}${opts}`);
   }
   if (step.conflictFiles?.length) lines.push(`conflicts: ${step.conflictFiles.join(", ")}`);
+  if (step.reportPath) lines.push(`reportPath: ${step.reportPath}`);
   if (step.error) lines.push(`error: ${step.error}`);
   if (step.summary) lines.push(`summary:\n${step.summary}`);
   return lines.join("\n");
@@ -180,18 +188,20 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       if (!parsedTemplate.ok) return textResult(`错误：${parsedTemplate.error}`);
 
       const template = parsedSteps.steps ? undefined : (parsedTemplate.value ?? "implement");
-      const acceptance = Array.isArray(params?.acceptance)
-        ? params.acceptance.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-        : undefined;
-      const verify = Array.isArray(params?.verify) ? params.verify.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
-      const branches = Array.isArray(params?.branches) ? params.branches.filter((x): x is string => typeof x === "string") : undefined;
+      const cleanArr = (raw: unknown): string[] | undefined => {
+        if (!Array.isArray(raw)) return undefined;
+        const out = raw.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean);
+        return out.length > 0 ? out : undefined;
+      };
+      const acceptance = cleanArr(params?.acceptance);
+      const verify = cleanArr(params?.verify);
+      const branches = cleanArr(params?.branches);
       const context = typeof params?.context === "string" ? params.context : undefined;
-      const hasWriteCustom = Boolean(parsedSteps.steps?.some((s) => s.mode === "write"));
       const steps = parsedSteps.steps
         ? parsedSteps.steps.map((s) => ({
             ...s,
-            ...(s.mode === "write" && verify?.length && !s.verify?.length ? { verify } : {}),
-            ...(acceptance?.length && !s.acceptance?.length && (!hasWriteCustom || s.mode === "write") ? { acceptance } : {}),
+            ...(s.mode === "write" && verify && !cleanArr(s.verify) ? { verify } : {}),
+            ...(acceptance && !cleanArr(s.acceptance) ? { acceptance } : {}),
           }))
         : expandTemplateSteps({ template: template!, goal, context, rigor: settings.rigor, acceptance, verify, branches });
 
@@ -373,8 +383,4 @@ export function registerHarnessTools(deps: ToolBindingDeps): void {
   deps.pi.registerTool(buildDagControlTool(deps, kit, stepSchema));
   deps.pi.registerTool(buildDagApplyTool(deps, kit));
   deps.pi.registerTool(buildProjectAuditTool(deps, kit));
-}
-
-export function defaultSettingsLoader(cwd: string, isTrusted: boolean): RailsSettings {
-  return loadRailsSettings({ cwd, isProjectTrusted: isTrusted });
 }

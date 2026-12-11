@@ -16,16 +16,41 @@ export interface LoopGuardDecision {
 const MUTATE_FILE_TOOLS = new Set(["edit", "apply_patch", "multi_edit", "ast_edit", "write"]);
 const STATIC_READ_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep", "web_search"]);
 const READONLY_BASH_RE = /^(?:git\s+(?:status|diff|log|show|branch|rev-parse)\b|ls\b|pwd\b|cat\b|head\b|tail\b|wc\b|find\b|rg\b|grep\b|sort\b|uniq\b|cut\b|tr\b|stat\b|file\b|which\b|tree\b|true\b|:)/;
-const MUTATING_GIT_BRANCH_RE = /^git\s+branch\b.*\s(?:-[dDmMcC]\b|--(?:delete|move|copy|force|set-upstream|unset-upstream)\b)/;
+const READONLY_GIT_BRANCH_RE = /^git\s+branch(?:\s+(?:-[arvl]+|--(?:all|remotes|list|verbose|show-current|contains|no-contains|merged|no-merged)))*\s*$/;
+const GENERIC_FOOTER_RE = /^(?:error:\s*script\b.*exited with code|found\s+\d+\s+errors?\b|ran\s+\d+\s+tests?\b|=+\s*\d+\s+failed\b|command failed\b|exit(?:ed)?\s+(?:with\s+)?code\s+\d+)/i;
+
+function splitUnquotedShellSegments(cmd: string): string[] {
+  const segs: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (quote) {
+      cur += ch;
+      if (ch === quote && cmd[i - 1] !== "\\") quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
+    if ((ch === "&" && cmd[i + 1] === "&") || (ch === "|" && cmd[i + 1] === "|")) {
+      segs.push(cur.trim()); cur = ""; i += 1; continue;
+    }
+    if (ch === "|") { segs.push(cur.trim()); cur = ""; continue; }
+    cur += ch;
+  }
+  if (cur.trim()) segs.push(cur.trim());
+  return segs.filter(Boolean);
+}
 
 export function isReadOnlyInspectionBash(toolName: string, input: unknown): boolean {
   if (toolName !== "bash") return false;
   const cmd = String(asRecord(input)?.command ?? "").replace(/(?:^|\s)2>\/dev\/null(?=\s|$)/g, " ").trim();
   if (!cmd || /[\n\r><`;]|\$\(|(?<!&)&(?!&)/.test(cmd)) return false;
-  const segs = cmd.split(/\s*(?:&&|\|\||\|)\s*/).map((s) => s.trim()).filter(Boolean);
+  const segs = splitUnquotedShellSegments(cmd);
   return segs.length > 0 && segs.every((s) =>
     READONLY_BASH_RE.test(s)
-    && !MUTATING_GIT_BRANCH_RE.test(s)
+    && (!s.startsWith("git branch") || READONLY_GIT_BRANCH_RE.test(s))
+    && !(s.startsWith("git diff") && /(?:^|\s)--output(?:=|\s)/.test(s))
+    && !(s.startsWith("sort") && /(?:^|\s)(?:-o|--output(?:=|\s))/.test(s))
     && !(s.startsWith("find") && /\s-(?:delete|exec|execdir|ok|okdir)\b/.test(s)));
 }
 const ERROR_LINE_RE = new RegExp(
@@ -74,17 +99,26 @@ function normalizeErrorLine(line: string): string {
     .slice(0, 120);
 }
 
+function normalizeBashKey(input: unknown): string {
+  const cmd = String(asRecord(input)?.command ?? "").trim().replace(/\s+/g, " ");
+  return cmd.slice(0, 80).toLowerCase();
+}
+
 function buildErrorSignature(toolName: string, details: Record<string, unknown> | undefined, content: unknown, input: unknown): string {
   const exitVal = typeof details?.exitCode === "number" ? details.exitCode
     : typeof details?.code === "number" ? details.code : "err";
   const text = extractResultText(content, details);
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const tail = lines.slice(-12);
-  const informative = [...tail].reverse().find((l) => ERROR_LINE_RE.test(l))
+  const tail = lines.slice(-24);
+  const specific = tail.filter((l) => !GENERIC_FOOTER_RE.test(l));
+  const informative = specific.find((l) => ERROR_LINE_RE.test(l))
+    || [...specific].reverse()[0]
+    || [...tail].reverse().find((l) => ERROR_LINE_RE.test(l))
     || tail.at(-1)
     || extractTargetPath(input)
-    || String(asRecord(input)?.command ?? "").slice(0, 80);
-  return `${toolName}|${exitVal}|${normalizeErrorLine(informative || "unknown")}`;
+    || normalizeBashKey(input);
+  const cmdScope = toolName === "bash" ? `:${normalizeBashKey(input)}` : "";
+  return `${toolName}${cmdScope}|${exitVal}|${normalizeErrorLine(informative || "unknown")}`;
 }
 
 function canonicalizeArgs(input: unknown): string {
@@ -273,11 +307,12 @@ export class StageLoopGuard {
     this.lastErrorConsecutive = null;
     this.lastReadCall = null;
     this.recentReadKeys = [];
-    if (this.lastErrorAcrossEdits?.sig.startsWith(`${toolName}|`)) {
+    const clearPrefix = toolName === "bash" ? `bash:${normalizeBashKey(ev.input)}|` : `${toolName}|`;
+    if (this.lastErrorAcrossEdits?.sig.startsWith(clearPrefix)) {
       this.lastErrorAcrossEdits = null;
     }
     for (const key of [...this.errorHistory.keys()]) {
-      if (key.startsWith(`${toolName}|`)) this.errorHistory.delete(key);
+      if (key.startsWith(clearPrefix)) this.errorHistory.delete(key);
     }
     return { severity: "none", count: 0 };
   }

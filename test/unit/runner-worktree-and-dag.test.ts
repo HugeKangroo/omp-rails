@@ -629,9 +629,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       s.startRun({ cwd: dir, goal: "Long read", steps: [{ id: "inv", title: "Inv", goal: "Read", mode: "read" }], runtime: rt });
       await s.waitForIdle();
       const r1 = s.getRun()!;
-      const relReport = `.omp-rails/reports/${r1.runId}/inv.md`;
-      expect(r1.steps[0]!.summary).toContain(`[完整报告: ${relReport}]`);
-      expect(readFileSync(path.join(dir, relReport), "utf8")).toContain("TAIL_SENTINEL");
+      const absReport = path.join(dir, ".omp-rails", "reports", r1.runId, "inv.md");
+      expect(r1.steps[0]!.reportPath).toBe(absReport);
+      expect(r1.steps[0]!.summary).toContain(`[完整报告: ${absReport}]`);
+      expect(readFileSync(absReport, "utf8")).toContain("TAIL_SENTINEL");
 
       // Starting a subsequent run cleans up the prior run's offloaded reports:
       s.startRun({ cwd: dir, goal: "Short follow-up", steps: [{ id: "inv2", title: "Inv2", goal: "Read", mode: "read" }], runtime: {
@@ -639,7 +640,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         executeTurn: async () => ({ outcome: "done" as const, assistantText: "short", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
       } });
       await s.waitForIdle();
-      expect(existsSync(path.join(dir, relReport))).toBe(false);
+      expect(existsSync(absReport)).toBe(false);
 
       // Minimal child tool surface excludes lsp & glob by default:
       expect((WRITE_TOOLS_DEFAULT as readonly string[]).includes("lsp")).toBe(false);
@@ -733,6 +734,106 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(baselineDir, { recursive: true, force: true });
       rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("captures worker self-commits, blocks undo/active-run path traversal, handles first_pass failures & verdict edge cases", async () => {
+    const repo = initTempGitRepo("rails-v2-p0-");
+    const env = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "test",
+      GIT_AUTHOR_EMAIL: "test@local",
+      GIT_COMMITTER_NAME: "test",
+      GIT_COMMITTER_EMAIL: "test@local",
+    };
+    try {
+      // P0-1: Worker running `git commit` inside worktree must still be captured & verified:
+      const sCommit = new DagScheduler();
+      sCommit.startRun({
+        cwd: repo,
+        goal: "Worker commits itself",
+        steps: [{ id: "self-c", title: "Self Commit", goal: "Write & commit", mode: "write", verify: ["test -f committed.txt"], review: false }],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "committed.txt"), "hello\n");
+            execFileSync("git", ["add", "-A"], { cwd: workDir, env });
+            execFileSync("git", ["commit", "-m", "worker commit"], { cwd: workDir, env });
+            return { outcome: "done", assistantText: "Committed", usage: { inputTokens: 2, outputTokens: 2, costUsd: 0 } };
+          },
+        },
+      });
+      await sCommit.waitForIdle();
+      expect(sCommit.getRun()!.status).toBe("ready_to_apply");
+      expect(sCommit.getRun()!.steps[0]!.changedFiles).toEqual(["committed.txt"]);
+      expect(sCommit.getRun()!.steps[0]!.verifyRuns.length).toBeGreaterThan(0);
+
+      // P1-4: cancelRun() on ready_to_apply transitions status to "cancelled" and removes worktrees:
+      await sCommit.cancelRun();
+      expect(sCommit.getRun()!.status).toBe("cancelled");
+      expect(sCommit.previewApply(true).preview).toBeNull();
+
+      // P0-3: parentEscapesWorkspace rejects ".", "a/..", "a/../..", ".git/config":
+      const { mkdirSync } = await import("node:fs");
+      const { restoreLastApplyUndo } = await import("../../src/runner/fs-diff.ts");
+      mkdirSync(path.join(repo, ".omp-rails"), { recursive: true });
+      writeFileSync(path.join(repo, ".omp-rails", "last-apply-undo.json"), JSON.stringify({
+        runId: "r-evil",
+        appliedAt: Date.now(),
+        files: [
+          { relPath: ".", existed: false },
+          { relPath: "a/..", existed: false },
+          { relPath: "a/../..", existed: false },
+          { relPath: ".git/HEAD", existed: false },
+        ],
+      }));
+      const undoRes = restoreLastApplyUndo(repo);
+      expect(undoRes.ok).toBe(true);
+      expect(undoRes.skippedFiles).toEqual([".", ".git/HEAD", "a/..", "a/../.."]);
+      expect(existsSync(repo)).toBe(true);
+      expect(existsSync(path.join(repo, ".git", "HEAD"))).toBe(true);
+
+      // P0-4: loadActiveRun rejects path-traversal runId or mismatched cwd:
+      writeFileSync(runStateFilePath(repo), JSON.stringify({ runId: "../../../victim", cwd: repo, steps: [] }));
+      expect(loadActiveRun(repo)).toBeNull();
+      writeFileSync(runStateFilePath(repo), JSON.stringify({ runId: "run-1234", cwd: "/tmp/other-dir", steps: [] }));
+      expect(loadActiveRun(repo)).toBeNull();
+
+      // P1-2: first_pass race still reaches ready_to_apply even when losing sibling failed:
+      const sRace = new DagScheduler();
+      sRace.startRun({
+        cwd: repo,
+        goal: "Race with loser failure",
+        steps: [
+          { id: "bad", title: "Bad", goal: "Fail", mode: "write", review: false },
+          { id: "good", title: "Good", goal: "Pass", mode: "write", review: false },
+          { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["bad", "good"], join: "first_pass" },
+        ],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, workDir }) => {
+            if (step.id === "bad") return { outcome: "error", assistantText: "", error: "boom", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            if (step.id === "good") writeFileSync(path.join(workDir, "good.txt"), "ok\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sRace.waitForIdle();
+      expect(sRace.getRun()!.status).toBe("ready_to_apply");
+      await sRace.cancelRun();
+
+      // P1-8: parseBlindReviewVerdict rejects quoted PASS followed by FAIL & accepts bold PASS:
+      expect(parseBlindReviewVerdict("Format: VERDICT: PASS\nActual:\nVERDICT: FAIL\n- Missing null check").passed).toBe(false);
+      expect(parseBlindReviewVerdict("**VERDICT**: PASS (no bug found)").passed).toBe(true);
+      expect(parseBlindReviewVerdict("VERDICT: PASS — clean diff").passed).toBe(true);
+
+      // P1-10d: pickModelSpec normalizes "inherit" so workerModel / brainModel still applies:
+      const wStep: any = { id: "w", title: "W", goal: "G", mode: "write", model: "inherit", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+      expect(pickModelSpec({ step: wStep, settings: { ...DEFAULT_SETTINGS, workerModel: "@task" } }, { name: "dev", source: "project", model: "inherit" })).toBe("@task");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 });

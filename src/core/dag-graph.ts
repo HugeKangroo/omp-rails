@@ -29,7 +29,7 @@ export function toInitialStepState(input: StepInput): StepState {
     ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
     ...(acceptance ? { acceptance } : {}),
     ...(verify ? { verify } : {}),
-    ...(input.review !== undefined ? { review: input.review } : {}),
+    ...(typeof input.review === "boolean" ? { review: input.review } : {}),
     status: "pending",
     attempt: 0,
     changedFiles: [],
@@ -56,11 +56,45 @@ function validateStepFields(step: StepState): void {
   }
 }
 
+function runKahnWaves(
+  nodes: readonly StepState[],
+  depsOf: (step: StepState) => readonly string[],
+  maxFanout?: number,
+): number {
+  const inDeg = new Map<string, number>();
+  const children = new Map<string, string[]>();
+  for (const s of nodes) {
+    const deps = depsOf(s);
+    inDeg.set(s.id, deps.length);
+    for (const d of deps) {
+      const list = children.get(d) ?? [];
+      list.push(s.id);
+      children.set(d, list);
+    }
+  }
+  let wave = nodes.filter((s) => (inDeg.get(s.id) ?? 0) === 0).map((s) => s.id);
+  let visited = 0;
+  while (wave.length > 0) {
+    if (maxFanout !== undefined && wave.length > maxFanout) {
+      throw new Error(`Parallel wave has ${wave.length} concurrent steps (limit ${maxFanout}).`);
+    }
+    const next: string[] = [];
+    for (const id of wave) {
+      visited += 1;
+      for (const ch of children.get(id) ?? []) {
+        const rem = (inDeg.get(ch) ?? 1) - 1;
+        inDeg.set(ch, rem);
+        if (rem === 0) next.push(ch);
+      }
+    }
+    wave = next;
+  }
+  return visited;
+}
+
 function assertAcyclicAndBounded(steps: readonly StepState[], checkActiveFanoutOnly = false): void {
   if (steps.length === 0) throw new Error("Plan must contain at least 1 step.");
-  if (steps.length > MAX_STEPS_PER_RUN) {
-    throw new Error(`Plan has ${steps.length} steps, exceeding max ${MAX_STEPS_PER_RUN}.`);
-  }
+  if (steps.length > MAX_STEPS_PER_RUN) throw new Error(`Plan has ${steps.length} steps, exceeding max ${MAX_STEPS_PER_RUN}.`);
   const byId = new Map<string, StepState>();
   for (const step of steps) {
     validateStepFields(step);
@@ -69,45 +103,16 @@ function assertAcyclicAndBounded(steps: readonly StepState[], checkActiveFanoutO
   }
   for (const step of steps) {
     for (const dep of step.dependsOn) {
-      if (!byId.has(dep)) {
-        throw new Error(`Step "${step.id}" depends on unknown step "${dep}".`);
-      }
+      if (!byId.has(dep)) throw new Error(`Step "${step.id}" depends on unknown step "${dep}".`);
     }
   }
-  const inDegree = new Map<string, number>();
-  const children = new Map<string, string[]>();
-  for (const step of steps) {
-    inDegree.set(step.id, step.dependsOn.length);
-    for (const dep of step.dependsOn) {
-      const list = children.get(dep) ?? [];
-      list.push(step.id);
-      children.set(dep, list);
-    }
-  }
-  let wave = steps.filter((s) => (inDegree.get(s.id) ?? 0) === 0).map((s) => s.id);
-  let visited = 0;
-  const isActiveWaveNode = (id: string) => {
-    const st = byId.get(id)?.status;
-    return st === "pending" || st === "running" || st === "paused" || st === "waiting_decision";
-  };
-  while (wave.length > 0) {
-    const fanout = checkActiveFanoutOnly ? wave.filter(isActiveWaveNode).length : wave.length;
-    if (fanout > MAX_FANOUT_PER_WAVE) {
-      throw new Error(`Parallel wave has ${fanout} concurrent steps (limit ${MAX_FANOUT_PER_WAVE}).`);
-    }
-    const nextWave: string[] = [];
-    for (const id of wave) {
-      visited += 1;
-      for (const child of children.get(id) ?? []) {
-        const rem = (inDegree.get(child) ?? 1) - 1;
-        inDegree.set(child, rem);
-        if (rem === 0) nextWave.push(child);
-      }
-    }
-    wave = nextWave;
-  }
-  if (visited !== steps.length) {
+  if (runKahnWaves(steps, (s) => s.dependsOn, checkActiveFanoutOnly ? undefined : MAX_FANOUT_PER_WAVE) !== steps.length) {
     throw new Error("Plan steps contain a dependency cycle.");
+  }
+  if (checkActiveFanoutOnly) {
+    const active = steps.filter((s) => s.status === "pending" || s.status === "running" || s.status === "paused" || s.status === "waiting_decision");
+    const activeSet = new Set(active.map((s) => s.id));
+    runKahnWaves(active, (s) => s.dependsOn.filter((d) => activeSet.has(d)), MAX_FANOUT_PER_WAVE);
   }
 }
 
@@ -184,7 +189,7 @@ export function findSupersededSiblings(readyStep: StepState, steps: readonly Ste
   return [...loserBranch]
     .filter((id) => !winnerAncestors.has(id))
     .map((id) => byId.get(id))
-    .filter((d): d is StepState => Boolean(d && d.status !== "skipped" && d.status !== "cancelled" && d.status !== "failed"));
+    .filter((d): d is StepState => Boolean(d && !d.supersededByFirstPass && d.status !== "skipped"));
 }
 
 export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepState[]): StepState[] {
@@ -216,11 +221,11 @@ export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepS
 
 export function collectTerminalWriteSteps(steps: readonly StepState[]): StepState[] {
   const passedWrites = steps.filter((s) => s.status === "passed" && Boolean(s.commitSha) && !s.supersededByFirstPass);
-  if (passedWrites.length <= 1) return passedWrites;
+  if (passedWrites.length === 0) return [];
   const byId = new Map(steps.map((s) => [s.id, s]));
   const covered = new Set<string>();
   for (const step of steps) {
-    if (step.status !== "passed") continue;
+    if (step.status !== "passed" || step.supersededByFirstPass) continue;
     if (step.join === "first_pass") {
       const winner = selectFirstPassWinner(step, steps);
       if (winner) {
@@ -229,7 +234,7 @@ export function collectTerminalWriteSteps(steps: readonly StepState[]): StepStat
         for (const id of loserAnc) if (!winnerAnc.has(id)) covered.add(id);
       }
     }
-    if (step.commitSha && !step.supersededByFirstPass) {
+    if (step.commitSha) {
       for (const anc of collectUpstreamWriteSteps(step, steps)) covered.add(anc.id);
     }
   }
@@ -269,8 +274,14 @@ export function projectRunStatus(steps: readonly StepState[], budgetPaused = fal
   if (budgetPaused || steps.some((s) => s.status === "waiting_decision")) return "waiting_decision";
   if (steps.some((s) => s.status === "paused")) return "paused";
   if (steps.some((s) => s.status === "pending")) return "running";
-  if (steps.some((s) => s.status === "failed")) return "failed";
-  if (steps.some((s) => s.status === "cancelled")) return "cancelled";
+  const recoveredIds = new Set<string>();
+  for (const s of steps) {
+    if (s.status === "passed" && !s.supersededByFirstPass) {
+      for (const dep of s.dependsOn) recoveredIds.add(dep);
+    }
+  }
+  if (steps.some((s) => s.status === "failed" && !s.supersededByFirstPass && !recoveredIds.has(s.id))) return "failed";
+  if (steps.some((s) => s.status === "cancelled" && !s.supersededByFirstPass && !recoveredIds.has(s.id))) return "cancelled";
   if (steps.every((s) => s.status === "skipped")) return "cancelled";
   const hasMutations = steps.some((s) => s.status === "passed" && !s.supersededByFirstPass && (Boolean(s.commitSha) || s.changedFiles.length > 0));
   return hasMutations ? "ready_to_apply" : "completed";

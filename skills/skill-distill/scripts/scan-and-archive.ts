@@ -14,7 +14,15 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } fr
 import { homedir } from "node:os";
 import path from "node:path";
 
-const AGENT_DIR = path.join(homedir(), ".omp", "agent");
+function resolveAgentDir(): string {
+  const explicit = process.env.OMP_CODING_AGENT_DIR?.trim() || process.env.PI_CODING_AGENT_DIR?.trim();
+  if (explicit) return path.resolve(explicit);
+  const profile = process.env.OMP_PROFILE?.trim() || process.env.PI_PROFILE?.trim();
+  const base = profile ? path.join(homedir(), ".omp", "profiles", profile) : path.join(homedir(), ".omp");
+  return path.join(base, "agent");
+}
+
+const AGENT_DIR = resolveAgentDir();
 const MANAGED_DIR = path.join(AGENT_DIR, "managed-skills");
 const ARCHIVE_ROOT = path.join(AGENT_DIR, "managed-skills-archive");
 
@@ -42,8 +50,8 @@ function tokenize(text: string): Set<string> {
   for (const raw of normalized.split(/\s+/)) {
     if (raw.length < 2 || STOPWORDS.has(raw)) continue;
     out.add(raw);
-    if (/[\u4e00-\u9fff]/.test(raw) && raw.length >= 4) {
-      for (let i = 0; i <= raw.length - 2; i += 2) out.add(raw.slice(i, i + 2));
+    if (/[\u4e00-\u9fff]/.test(raw) && raw.length >= 3) {
+      for (let i = 0; i <= raw.length - 2; i += 1) out.add(raw.slice(i, i + 2));
     }
   }
   return out;
@@ -59,31 +67,35 @@ function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
 function parseSkill(dirName: string): SkillMeta {
   const file = path.join(MANAGED_DIR, dirName, "SKILL.md");
   if (!existsSync(file)) {
-    return { dir: dirName, name: dirName, description: "", lines: 0, mtime: "?", tokens: tokenize(dirName), hasFrontmatter: false };
+    return { dir: dirName, name: "", description: "", lines: 0, mtime: "?", tokens: tokenize(dirName), hasFrontmatter: false };
   }
-  const raw = readFileSync(file, "utf8");
+  const raw = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
   const mtime = statSync(file).mtime.toISOString().slice(0, 10);
-  const lines = raw.split(/\r?\n/).length;
+  const lines = raw ? raw.replace(/\r?\n$/, "").split(/\r?\n/).length : 0;
   const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  let name = dirName;
+  let name = "";
   let description = "";
   if (fmMatch) {
-    const fm = fmMatch[1]!;
-    const nm = fm.match(/^name:\s*(.+)$/m);
-    if (nm) name = nm[1]!.trim().replace(/^["']|["']$/g, "");
-    const dm = fm.match(/^description:\s*([>|][-+]?)?\s*(.*)$/m);
-    if (dm) {
-      if (dm[1]) {
-        const start = (dm.index ?? 0) + dm[0].length;
-        const rest = fm.slice(start).split(/\r?\n/);
+    const fmLines = fmMatch[1]!.split(/\r?\n/);
+    for (let i = 0; i < fmLines.length; i += 1) {
+      const ln = fmLines[i]!;
+      if (/^\s/.test(ln)) continue;
+      const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(ln.trim());
+      if (!kv) continue;
+      const key = kv[1]!.toLowerCase();
+      const val = kv[2]!.trim();
+      if (key === "description" && (val === "" || /^[|>][0-9]*[-+]?(?:\s+#.*)?$/.test(val))) {
         const block: string[] = [];
-        for (const ln of rest) {
-          if (/^[ \t]+/.test(ln)) block.push(ln.trim());
-          else if (ln.trim()) break;
+        while (i + 1 < fmLines.length && (/^\s+\S/.test(fmLines[i + 1]!) || fmLines[i + 1]!.trim() === "")) {
+          i += 1;
+          const t = fmLines[i]!.trim();
+          if (t) block.push(t);
         }
         description = block.join(" ");
       } else {
-        description = dm[2]!.trim().replace(/^["']|["']$/g, "");
+        const cleaned = /^["']/.test(val) ? val.replace(/^["'](.*)["'](?:\s+#.*)?$/, "$1") : val.replace(/\s+#.*$/, "").trim();
+        if (key === "name") name = cleaned;
+        else if (key === "description") description = cleaned;
       }
     }
   }
@@ -94,14 +106,14 @@ function parseSkill(dirName: string): SkillMeta {
     lines,
     mtime,
     tokens: tokenize(`${dirName.replace(/-/g, " ")} ${description}`),
-    hasFrontmatter: Boolean(fmMatch && description),
+    hasFrontmatter: Boolean(fmMatch && name && description),
   };
 }
 
 function loadAllSkills(): SkillMeta[] {
   if (!existsSync(MANAGED_DIR)) return [];
   return readdirSync(MANAGED_DIR, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
+    .filter((d) => d.isDirectory() && !d.name.startsWith("."))
     .map((d) => parseSkill(d.name))
     .sort((a, b) => a.dir.localeCompare(b.dir));
 }
@@ -134,8 +146,13 @@ function runBackup(labelArg?: string): void {
     console.error(`Managed skills dir not found: ${MANAGED_DIR}`);
     process.exit(1);
   }
-  const stamp = labelArg?.trim() || new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
-  const dest = path.join(ARCHIVE_ROOT, `backup-${stamp}`);
+  const rawStamp = labelArg?.trim() || new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
+  const stamp = rawStamp.replace(/[^a-zA-Z0-9._-]/g, "-").replace(/^\.+/, "") || "snapshot";
+  const dest = path.resolve(ARCHIVE_ROOT, `backup-${stamp}`);
+  if (path.dirname(dest) !== path.resolve(ARCHIVE_ROOT)) {
+    console.error(`Invalid backup label: ${labelArg}`);
+    process.exit(1);
+  }
   if (existsSync(dest)) {
     console.log(`BACKUP_EXISTS: ${dest}`);
     return;

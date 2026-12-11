@@ -43,17 +43,22 @@ function stripMarkdownCode(md: string): string {
   return md
     .replace(/```[\s\S]*?```/g, "")
     .replace(/~~~[\s\S]*?~~~/g, "")
-    .replace(/`[^`\n]+`/g, "");
+    .replace(/`[^`\n]+`/g, "code");
 }
 
 function collectMarkdownFiles(cwd: string): string[] {
   const out: string[] = [];
+  const seenPhys = new Set<string>();
   for (const rootName of ["AGENTS.md", "CLAUDE.md", "README.md"]) {
     const abs = path.join(cwd, rootName);
-    if (existsSync(abs)) out.push(rootName);
+    if (!existsSync(abs)) continue;
+    const safe = resolveSafeTargetRealpath(cwd, abs);
+    if (safe.escapesWorkspace || seenPhys.has(safe.relPath)) continue;
+    seenPhys.add(safe.relPath);
+    out.push(rootName);
   }
   const docsDir = path.join(cwd, "docs");
-  if (!existsSync(docsDir)) return out;
+  if (!existsSync(docsDir) || resolveSafeTargetRealpath(cwd, docsDir).escapesWorkspace) return out;
   const walk = (dir: string, depth: number): void => {
     if (depth > 2 || out.length >= MAX_DOCS_SCAN) return;
     let entries;
@@ -75,7 +80,8 @@ function collectMarkdownFiles(cwd: string): string[] {
 }
 
 function parseSkillFrontmatter(text: string): { name: string; description: string } | null {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+  const cleaned = text.replace(/^\uFEFF/, "");
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(cleaned);
   if (!match) return null;
   let name = "";
   let description = "";
@@ -86,7 +92,7 @@ function parseSkillFrontmatter(text: string): { name: string; description: strin
     if (!kv || /^\s/.test(rawLine)) continue;
     const key = kv[1]!.toLowerCase();
     const rawVal = kv[2]!.trim();
-    const isBlockScalar = /^[|>][-+]?$/.test(rawVal) || rawVal === "";
+    const isBlockScalar = /^[|>][0-9]*[-+]?(?:\s+#.*)?$/.test(rawVal) || rawVal === "";
     if (key === "description" && isBlockScalar) {
       const parts: string[] = [];
       while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]!) || lines[i + 1]!.trim() === "")) {
@@ -97,9 +103,9 @@ function parseSkillFrontmatter(text: string): { name: string; description: strin
       description = parts.join(" ");
       continue;
     }
-    const val = rawVal.replace(/^["']|["']$/g, "");
-    if (key === "name") name = val;
-    else if (key === "description") description = val;
+    const stripped = /^["']/.test(rawVal) ? rawVal.replace(/^["'](.*)["'](?:\s+#.*)?$/, "$1") : rawVal.replace(/\s+#.*$/, "").trim();
+    if (key === "name") name = stripped;
+    else if (key === "description") description = stripped;
   }
   return name && description ? { name, description } : null;
 }

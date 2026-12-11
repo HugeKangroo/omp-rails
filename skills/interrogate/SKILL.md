@@ -9,21 +9,21 @@ Stay **strictly read-only** (zero code edits). Pick the mode matching the user's
 
 ## Mode A · Adversarial Diff / Module Audit
 1. **Lock Intent & Contract**: Identify the target diff, module, or workflow and its expected behavior.
-2. **Parallel Read-Only Inspection**: For multi-file or high-risk diffs, dispatch `dag_run` with 2–3 parallel read-only steps (`mode="read"`, distinct adversarial `instructions`) feeding one synthesis step (`mode="read"`).
-   - Inspect real code (`file:line`), never speculate.
+2. **Parallel Read-Only Inspection**: When `dag_run` is available for multi-file or high-risk diffs, dispatch 2–3 parallel read-only steps (`mode="read"`, distinct adversarial `instructions`) feeding one synthesis step (`mode="read"`); otherwise run read-only inspection directly in the main session.
+   - `mode="read"` subagents are static-only (no `bash`) and cite concrete `file:line` traces.
    - For retry, timeout, or concurrent flows, enumerate states/invariants first and search for concrete state-transition counterexamples.
    - Drop every speculative claim not backed by source code or an executed read-only verification command.
 
 ## Mode B · Blast-Radius Safety Proof (5-Level Evidence Ladder)
-Listing callers grep already finds is not enough. Find the **1–2 load-bearing facts** the change's safety depends on (and look where grep stops: wire JSON, DB columns, library internals, teardown/microtask order, feature flags, downstream consumers). Push each safety fact as far down this ladder as is cheap, and state explicitly where it stopped:
+Listing callers grep already finds is not enough. Find the **1–2 load-bearing facts** the change's safety depends on (and look where grep stops: wire JSON, DB columns, library internals, teardown/microtask order, feature flags, downstream consumers). Push each safety fact as far down this ladder as available read-only tools allow, and state explicitly where it stopped:
 1. **Asserted** — worthless on its own.
 2. **Line-cited** — concrete `file:line` in repo or dependency source.
 3. **Traced unreachable** — step-by-step path proof why the failure cannot trigger.
-4. **Script-proven** — ran a small script/test calling the real code that fails loud if wrong.
+4. **Script-proven** — run a read-only script/test in the main session when `bash` is available (if `bash` is disabled, e.g. `strict_coordinator`, stop at Level 3 and give the user the exact command to run).
 5. **Reproduced live** — verified in the actual running application or command.
 
 ## Mode C · Git-History "Why" Archaeology
-When asked *why* code or a threshold exists: answer from **the record** (`git log`, commit messages, PR/ADR/docs), not by guessing intent from code alone. Quote or summarize what authors recorded, label your own inferences explicitly, and state what the record does not answer.
+When asked *why* code or a threshold exists: answer from **the record** (`git log` in the main session when `bash` is available, plus repo PR/ADR/docs), not by guessing intent from code alone. If `bash` is unavailable, inspect docs/code only and explicitly state that Git history was not queried. Quote recorded rationale, label inferences explicitly, and state what the record does not answer.
 
 ## Delivery Format
 - **Target & Intent**: One-line summary.

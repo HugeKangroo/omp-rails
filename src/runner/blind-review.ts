@@ -30,6 +30,7 @@ function stripMarkdownDecorators(line: string): string {
   return line
     .trim()
     .replace(/^[#>*\s`-]+/, "")
+    .replace(/\*\*/g, "")
     .replace(/[*`]+$/g, "")
     .trim();
 }
@@ -41,12 +42,14 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   }
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const cleanedLines = lines.map(stripMarkdownDecorators);
-  const explicitVerdict = cleanedLines.find((l) => /^VERDICT\s*:\s*(?:PASS|FAIL)\b/i.test(l));
-  const standaloneVerdict = cleanedLines.find((l) => /^(?:PASS|FAIL)$/i.test(l));
-  const verdictLine = explicitVerdict ?? standaloneVerdict ?? cleanedLines[0]!;
+  const explicitMatches = cleanedLines.filter((l) => /^VERDICT\s*:\s*(?:PASS|FAIL)\b/i.test(l));
+  const standaloneMatches = cleanedLines.filter((l) => /^(?:PASS|FAIL)$/i.test(l));
+  const verdictLine = explicitMatches.at(-1) ?? standaloneMatches.at(-1) ?? cleanedLines[0]!;
+  const hasExplicitFail = explicitMatches.some((l) => /^VERDICT\s*:\s*FAIL\b/i.test(l));
 
-  const isExactPass = /^(?:VERDICT\s*:\s*)?PASS(?:\s*[.。!！]?|\s*\([^)]*\))$/i.test(verdictLine)
-    && !/\b(?:FAIL|ISSUE|BUG|ERROR|BLOCK)\b/i.test(verdictLine);
+  const isExactPass = !hasExplicitFail
+    && /^(?:VERDICT\s*:\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(verdictLine)
+    && !/\bFAIL\b/i.test(verdictLine);
 
   const issues = lines
     .filter((l) => /^[-*•]\s+/.test(l) || /^\d+\.\s+/.test(l))
@@ -113,7 +116,7 @@ export function buildBlindReviewGoal(input: {
   return sections.join("\n\n");
 }
 
-export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary }> {
+export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }> {
   const reviewStep: StepState = {
     id: `${input.step.id}-review`,
     title: `${input.step.title} 独立复核`,
@@ -155,6 +158,7 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
         issues: [turn.error ?? `Review ended with ${turn.outcome}`],
       },
       usage: turn.usage,
+      infraError: true,
     };
   }
   return { result: parseBlindReviewVerdict(turn.assistantText), usage: turn.usage };

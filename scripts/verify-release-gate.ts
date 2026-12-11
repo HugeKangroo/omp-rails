@@ -284,7 +284,9 @@ async function scenario1OffZeroIntrusion(): Promise<void> {
       const allText = msgs.map(msgText).join("\n");
       if (allText.includes("<omp-rails-playbook>")) sawPlaybook = true;
       const tools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
-      if (tools.includes("dag_run") || allText.includes("- `dag_run`")) sawHarnessTool = true;
+      for (const h of ["dag_run", "dag_control", "dag_apply", "project_audit"]) {
+        if (tools.includes(h) || allText.includes(`- \`${h}\``)) sawHarnessTool = true;
+      }
       return sseText("Native OK");
     },
     async drive({ send, waitFor }) {
@@ -301,6 +303,7 @@ async function scenario1OffZeroIntrusion(): Promise<void> {
 async function scenario2TemplateImplementAndApply(): Promise<void> {
   let sawReview = false;
   let previewText = "";
+  let childToolNames: string[] = [];
   let mainPhase = 0;
 
   await runOmpScenario({
@@ -315,6 +318,9 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         return sseText("VERDICT: PASS\nVerified result.txt and AGENTS.md cleanly.");
       }
       if (isChildSession(msgs)) {
+        if (childToolNames.length === 0) {
+          childToolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
+        }
         const toolCount = msgs.filter((m) => m.role === "tool").length;
         if (toolCount === 0) return sseToolCall("c-w1", "write", { path: "result.txt", content: "ok\n" });
         if (toolCount === 1) return sseToolCall("c-w2", "write", { path: "AGENTS.md", content: "# Project Map\n" });
@@ -358,6 +364,11 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         return st.status === "ready_to_apply";
       }, "run ready_to_apply");
       assert.equal(existsSync(path.join(cwd, "result.txt")), false, "worktree must isolate real workspace before apply");
+      const readyState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
+      assert.ok(readyState.steps[0]?.verifyRuns?.some((v: any) => v.exitCode === 0), "fastVerify must actually execute and pass");
+      for (const forbidden of ["manage_skill", "learn", "dag_run", "lsp"]) {
+        assert.ok(!childToolNames.includes(forbidden), `child write session must exclude ${forbidden}`);
+      }
 
       await send({ type: "prompt", id: "p-apply", message: "预览并应用改动" });
       await waitForState(() => existsSync(path.join(cwd, "result.txt")), "result.txt applied");
@@ -629,13 +640,41 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
   assert.equal(sawPlaybook, true, "auto-discovered plugin in default assist mode must inject playbook");
   assert.equal(sawDagRunAdvertised, true, "auto-discovered plugin must expose dag_run to the model");
   assert.equal(sawAuditExecuted, true, "auto-discovered plugin must execute project_audit cleanly");
+  const skillsBlockMatch = capturedSysPrompt.match(/<skills>([\s\S]*?)<\/skills>/i);
+  assert.ok(skillsBlockMatch, "OMP system prompt must contain a <skills>...</skills> catalog block");
+  const skillsBlock = skillsBlockMatch[1]!;
   for (const autoName of ["sharpen", "interrogate", "benchmark-check"]) {
-    assert.ok(capturedSysPrompt.includes(autoName), `auto-invocable bundled skill "${autoName}" must be visible in OMP system prompt`);
+    assert.ok(skillsBlock.includes(`- ${autoName}:`), `auto-invocable bundled skill "${autoName}" must be listed in <skills>`);
   }
   for (const manualName of ["skill-distill", "doc-sync", "unslop"]) {
-    assert.ok(!capturedSysPrompt.includes(`>${manualName}<`) && !capturedSysPrompt.includes(`name="${manualName}"`), `manual-only skill "${manualName}" must not leak into auto-invocable prompt list`);
+    assert.ok(!skillsBlock.includes(`- ${manualName}:`), `manual-only skill "${manualName}" must not leak into <skills>`);
   }
   console.log("  ✓ Scenario 7: clean-room bun pm pack -> omp plugin link -> doctor 0 errors -> zero-flag auto-discovery + skill visibility");
+}
+
+async function scenario8StrictCoordinator(): Promise<void> {
+  let mainTools: string[] = [];
+  let sawStrictPlaybook = false;
+  await runOmpScenario({
+    name: "s8-strict",
+    mode: "strict_coordinator",
+    onRequest(body) {
+      const msgs = body.messages ?? [];
+      if (msgs.map(msgText).join("\n").includes("严格总控模式")) sawStrictPlaybook = true;
+      mainTools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
+      return sseText("Strict coordinator OK");
+    },
+    async drive({ send, waitFor }) {
+      await send({ type: "prompt", id: "p-strict", message: "hello" });
+      await waitFor((e) => e.type === "session_settled", "strict settled");
+    },
+  });
+  assert.equal(sawStrictPlaybook, true, "strict_coordinator must inject strict addendum");
+  assert.ok(mainTools.includes("dag_run"), "strict_coordinator must keep dag_run");
+  for (const mut of ["edit", "write", "bash"]) {
+    assert.ok(!mainTools.includes(mut), `strict_coordinator must hide native ${mut} from main session`);
+  }
+  console.log("  ✓ Scenario 8: strict_coordinator hides edit/write/bash from real OMP main session while keeping dag_run");
 }
 
 console.log(`Running v2 real OMP RPC release gate against ${ompBin}...`);
@@ -646,4 +685,5 @@ await scenario4DynamicExtend();
 await scenario5NeedDecisionAndResume();
 await scenario6CustomAgentAndAudit();
 await scenario7CleanRoomPackaging();
-console.log("ALL 7 REAL OMP 19.4.9 RPC RELEASE GATES PASSED.");
+await scenario8StrictCoordinator();
+console.log("ALL 8 REAL OMP 19.4.9 RPC RELEASE GATES PASSED.");

@@ -21,7 +21,7 @@ Use whenever measuring or reporting a speedup, regression, throughput/latency de
 7. **Did the work actually happen?**: Confirm results were materialized, consumed, written, or served inside the timed window (beware lazy iterators, unawaited promises, dead-code elimination, or cached hits).
 
 ## 3. Hillclimb Loop Discipline (Iterative Optimization)
-When optimizing a metric over multiple rounds: freeze the evaluation script + baseline first; test **one hypothesis per iteration**; keep only changes that beat baseline cleanly across repeat runs with zero correctness regressions; revert everything else immediately.
+Measurement and vetting (Sections 1–2) stay read-only. When optimizing a metric over multiple rounds: freeze the evaluation script + baseline first; execute code iterations inside an isolated `dag_run` worktree (or get explicit user confirmation before editing/reverting workspace files); test **one hypothesis per iteration**; keep only changes that beat baseline cleanly across repeat runs with zero correctness regressions; discard or revert everything else cleanly.
 
 ## 4. Verdict Format
 Lead with one explicit verdict: **`FASTER / BETTER`**, **`SLOWER / WORSE`**, **`NO MEASURABLE DIFFERENCE`**, or **`INCONCLUSIVE`** (mandatory whenever #4/#7 were unchecked, a side was untuned, or the limiter is unknown). Report unit, trial count, median + range, limiter, and any gap.

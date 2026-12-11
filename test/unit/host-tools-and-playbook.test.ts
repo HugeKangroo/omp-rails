@@ -156,14 +156,62 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(badTpl.content[0].text).toContain("未知模板");
       const emptySteps = await dagRun.execute("2", { goal: "x", steps: [] }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
       expect(emptySteps.content[0].text).toContain("不能为空数组");
+      const badSteps = await dagRun.execute("2b", { goal: "x", steps: [null, { id: "a", title: "A", goal: "A", mode: "read" }] }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
+      expect(badSteps.content[0].text).toContain("steps[0]");
 
-      // 5. dag_control(status, stepId) returns detailed step info:
+      // 5. dag_control(status) surfaces reportPath even when summary > 240 chars & stepId detail shows acceptance:
       const dagCtrl = registeredTools.get("dag_control")!;
       const detail = await dagCtrl.execute("3", { action: "status", stepId: "s1" }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
       expect(detail.content[0].text).toContain("step=s1 (S1)");
       expect(detail.content[0].text).toContain("No breaking API change");
+
+      // 6. strict_coordinator preserves baseline when setActiveTools rejects once, and resets across session_switch:
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { mode: "strict_coordinator" } },
+      }));
+      activeTools = ["read", "edit", "write", "bash"];
+      await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+      expect(activeTools).not.toContain("edit");
+
+      let failOnce = true;
+      mockPi.setActiveTools = async (next: string[]) => {
+        setCalls += 1;
+        if (failOnce) { failOnce = false; throw new Error("transient host err"); }
+        activeTools = next;
+      };
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { mode: "assist" } },
+      }));
+      await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+      expect(activeTools).not.toContain("edit"); // failed once
+      await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+      expect(activeTools).toContain("edit"); // recovered on next turn because baseline was preserved!
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("verifies scan-and-archive catches missing name: and detects shifted CJK near-duplicates", async () => {
+    const tmpAgent = mkdtempSync(path.join(tmpdir(), "rails-v2-distill-"));
+    try {
+      const ms = path.join(tmpAgent, "managed-skills");
+      mkdirSync(path.join(ms, "missing-name"), { recursive: true });
+      writeFileSync(path.join(ms, "missing-name", "SKILL.md"), "---\ndescription: Has description but no name\n---\nBody\n");
+      mkdirSync(path.join(ms, "cjk-a"), { recursive: true });
+      writeFileSync(path.join(ms, "cjk-a", "SKILL.md"), "---\nname: cjk-a\ndescription: 数据库连接池超时排查手册\n---\nBody\n");
+      mkdirSync(path.join(ms, "cjk-b"), { recursive: true });
+      writeFileSync(path.join(ms, "cjk-b", "SKILL.md"), "---\nname: cjk-b\ndescription: 一数据库连接池超时排查手册\n---\nBody\n");
+      const { spawnSync } = await import("node:child_process");
+      const script = path.resolve(import.meta.dir, "../../skills/skill-distill/scripts/scan-and-archive.ts");
+      const res = spawnSync("bun", [script, "--verify"], {
+        env: { ...process.env, OMP_CODING_AGENT_DIR: tmpAgent },
+        encoding: "utf8",
+      });
+      expect(res.status).toBe(1);
+      expect(res.stdout).toContain("missing-name: missing YAML frontmatter");
+      expect(res.stdout).toContain("high-overlap cluster: [cjk-a, cjk-b]");
+    } finally {
+      rmSync(tmpAgent, { recursive: true, force: true });
     }
   });
 

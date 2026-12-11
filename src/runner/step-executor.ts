@@ -1,6 +1,6 @@
 import { appendLoopGuardNotice, StageLoopGuard } from "../core/loop-guard.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
-import { getRigorPolicy, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
+import { getRigorPolicy, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
 import type { RailsSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
 export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
@@ -14,6 +14,7 @@ const FORBIDDEN_BACKGROUND_TOOLS = new Set([
 ]);
 
 let activeChildCreates = 0;
+let savedChildReentryEnv: string | undefined;
 
 export function isRecursiveExtensionReentry(rawPi: any): boolean {
   if (activeChildCreates > 0 || process.env[CHILD_REENTRY_ENV] === "1") return true;
@@ -25,7 +26,7 @@ export function isRecursiveExtensionReentry(rawPi: any): boolean {
 }
 
 async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = activeChildCreates === 0 ? process.env[CHILD_REENTRY_ENV] : undefined;
+  if (activeChildCreates === 0) savedChildReentryEnv = process.env[CHILD_REENTRY_ENV];
   activeChildCreates += 1;
   process.env[CHILD_REENTRY_ENV] = "1";
   try {
@@ -33,8 +34,9 @@ async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
   } finally {
     activeChildCreates -= 1;
     if (activeChildCreates === 0) {
-      if (prev === undefined) delete process.env[CHILD_REENTRY_ENV];
-      else process.env[CHILD_REENTRY_ENV] = prev;
+      if (savedChildReentryEnv === undefined) delete process.env[CHILD_REENTRY_ENV];
+      else process.env[CHILD_REENTRY_ENV] = savedChildReentryEnv;
+      savedChildReentryEnv = undefined;
     }
   }
 }
@@ -165,6 +167,7 @@ export interface ExecuteStepTurnInput {
   noContextFiles?: boolean;
   projectAgentOnly?: boolean;
   upstreamSummaries: readonly { id: string; title: string; summary: string }[];
+  runContext?: string;
   repairFeedback?: string;
   escalateModel?: boolean;
   signal?: AbortSignal;
@@ -200,8 +203,11 @@ function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Discovere
   return blocks.join("\n\n");
 }
 
-export function buildStepUserPrompt(input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "repairFeedback">): string {
+export function buildStepUserPrompt(input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runContext" | "repairFeedback">): string {
   const parts = [`Task goal:\n${input.step.goal}`];
+  if (input.runContext?.trim() && !input.step.goal.includes(input.runContext.trim())) {
+    parts.push(`Background & constraints:\n${input.runContext.trim()}`);
+  }
   if (input.step.acceptance?.length) {
     parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
   }
@@ -226,15 +232,16 @@ export function pickModelSpec(
   input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel">,
   agentSpec: DiscoveredAgentSpec | null,
 ): string | undefined {
-  if (input.step.model) return input.step.model;
-  if (input.escalateModel && input.settings.brainModel) return input.settings.brainModel;
+  const stepModel = normalizeModelSpec(input.step.model);
+  if (stepModel) return stepModel;
+  const escalated = input.escalateModel ? normalizeModelSpec(input.settings.brainModel) : undefined;
+  if (escalated) return escalated;
   if (agentSpec && agentSpec.source !== "bundled") {
-    const customModel = Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model;
+    const rawCustom = Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model;
+    const customModel = normalizeModelSpec(rawCustom);
     if (customModel) return customModel;
   }
-  return input.step.mode === "read"
-    ? (input.settings.brainModel || undefined)
-    : (input.settings.workerModel || undefined);
+  return normalizeModelSpec(input.step.mode === "read" ? input.settings.brainModel : input.settings.workerModel);
 }
 
 function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
@@ -326,24 +333,30 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
   }
   const allowedTools = resolveStepTools(input.step.mode, agentSpec);
-  const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx, input.pi?.pi?.settings);
-  const thinkingLevel = thinking ?? (agentSpec?.source !== "bundled" ? agentSpec?.thinkingLevel : undefined);
+  const selectedSpec = pickModelSpec(input, agentSpec);
+  const { model, thinking } = resolveModelSpec(selectedSpec, input.hostCtx, input.pi?.pi?.settings);
+  const usedAgentModel = Boolean(
+    agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model)
+    && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)),
+  );
+  const thinkingLevel = thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined);
 
   let decision: StepDecisionRequest | undefined;
   let loopStopReason: string | undefined;
   let childSession: any = null;
+  const safeAbortChild = (): void => {
+    try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; }
+  };
 
   const needDecisionTool = buildNeedDecisionTool((req) => {
     decision = req;
-    childSession?.abort?.();
+    safeAbortChild();
   });
   const guardExtension = buildLoopGuardExtension(input.settings.rigor, (reason) => {
     loopStopReason = reason;
-    childSession?.abort?.();
+    safeAbortChild();
   });
-  const onAbort = () => {
-    try { childSession?.abort?.(); } catch { return; }
-  };
+  const onAbort = () => safeAbortChild();
   input.signal?.addEventListener("abort", onAbort, { once: true });
 
   const customTools = input.step.mode === "write" ? [needDecisionTool] : [];

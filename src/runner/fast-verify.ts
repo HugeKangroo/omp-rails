@@ -252,7 +252,9 @@ export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<Fa
         failed: { id: rule.id, command: rule.command, exitCode: 130, timedOut: false, aborted: true, outputTail: res.outputTail || "Aborted" },
       };
     }
-    if (res.exitCode !== 0 || res.errorMessage) {
+    if (res.timedOut || res.exitCode !== 0 || res.errorMessage) {
+      const code = res.timedOut && res.exitCode === 0 ? 124 : res.exitCode;
+      entry.exitCode = code;
       return {
         ok: false,
         ran,
@@ -260,10 +262,10 @@ export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<Fa
           id: rule.id,
           ...(rule.label ? { label: rule.label } : {}),
           command: rule.command,
-          exitCode: res.exitCode,
+          exitCode: code,
           timedOut: res.timedOut,
           timeoutSec: rule.timeoutSec,
-          outputTail: res.outputTail || res.errorMessage || `(exit ${res.exitCode})`,
+          outputTail: res.outputTail || res.errorMessage || `(exit ${code})`,
         },
       };
     }

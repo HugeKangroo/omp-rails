@@ -22,7 +22,7 @@ export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./
 export class DagScheduler {
   private run: RunState | null = null;
   private readonly controllers = new Map<string, { token: number; ctrl: AbortController }>();
-  private readonly laneCancels = new Set<() => Promise<void> | void>();
+  private readonly laneCancels = new Map<string, () => Promise<void> | void>();
   private readonly activeTasks = new Set<Promise<void>>();
   private readonly stepTasks = new Map<string, Set<Promise<void>>>();
   private runtime: SchedulerRuntime | null = null;
@@ -82,6 +82,7 @@ export class DagScheduler {
 
   extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime): RunState {
     const run = assertRunMutable(this.run, "追加步骤", false);
+    if (run.budgetPaused) throw new Error('当前计划因费用上限暂停，请先回答是否继续或停止后再追加步骤。');
     if (runtime) this.runtime = runtime;
     const hadConflictError = Boolean(run.error?.includes("冲突") || run.steps.some((s) => s.conflictFiles?.length));
     const prevCount = run.steps.length;
@@ -99,19 +100,14 @@ export class DagScheduler {
     const runRef = assertRunMutable(this.run, "回答拍板");
     if (runtime) this.runtime = runtime;
     const trimmed = answerText.trim();
+    const explicitTarget = stepId ? runRef.steps.find((s) => s.id === stepId && s.status === "waiting_decision") : undefined;
 
-    if (runRef.budgetPaused) {
+    if (runRef.budgetPaused && !explicitTarget) {
       if (STOP_ANSWER_RE.test(trimmed)) {
-        for (const s of runRef.steps) {
-          if (s.status === "running") {
-            s.status = "skipped";
-            s.finishedAt = Date.now();
-            this.controllers.get(s.id)?.ctrl.abort();
-          }
-        }
+        for (const s of runRef.steps) if (s.status === "running") { s.status = "skipped"; s.finishedAt = Date.now(); this.controllers.get(s.id)?.ctrl.abort(); }
         this.closeLaneHandles();
         await this.waitForIdle();
-        if (isRunTerminalOrStale(this.run, runRef)) throw new Error("等待期间计划状态已变更，回答已取消。");
+        if (isRunTerminalOrStale(this.run, runRef) || !runRef.budgetPaused) throw new Error("等待期间计划状态已变更，回答已取消。");
         runRef.budgetPaused = false;
         applyBudgetStop(runRef);
         this.persist();
@@ -125,14 +121,12 @@ export class DagScheduler {
       return runRef;
     }
 
-    const target = stepId
-      ? runRef.steps.find((s) => s.id === stepId)
-      : runRef.steps.find((s) => s.status === "waiting_decision");
+    const waiting = runRef.steps.filter((s) => s.status === "waiting_decision");
+    if (!stepId && waiting.length > 1) throw new Error(`当前有 ${waiting.length} 个步骤同时等待拍板（${waiting.map((s) => s.id).join(", ")}），请指定 stepId。`);
+    const target = explicitTarget ?? (stepId ? runRef.steps.find((s) => s.id === stepId) : waiting[0]);
     if (!target || target.status !== "waiting_decision") throw new Error(`未找到等待拍板的步骤 "${stepId || "(default)"}"。`);
     await this.waitForStepIdle(target.id);
-    if (isRunTerminalOrStale(this.run, runRef) || target.status !== "waiting_decision") {
-      throw new Error("等待期间计划状态已变更，无法应用该拍板。");
-    }
+    if (isRunTerminalOrStale(this.run, runRef) || target.status !== "waiting_decision") throw new Error("等待期间计划状态已变更，无法应用该拍板。");
     target.answer = trimmed;
     target.decision = undefined;
     target.status = "pending";
@@ -146,13 +140,8 @@ export class DagScheduler {
     const run = assertRunMutable(this.run, "暂停");
     const targets = stepId ? run.steps.filter((s) => s.id === stepId) : run.steps;
     if (stepId && targets.length === 0) throw new Error(`未找到步骤 "${stepId}"。`);
-    for (const step of targets) {
-      if (step.status === "running" || step.status === "pending") {
-        step.status = "paused";
-        this.controllers.get(step.id)?.ctrl.abort();
-      }
-    }
-    if (!stepId) this.closeLaneHandles();
+    for (const step of targets) if (step.status === "running" || step.status === "pending") { step.status = "paused"; this.controllers.get(step.id)?.ctrl.abort(); }
+    this.closeLaneHandles(stepId);
     run.status = projectRunStatus(run.steps, run.budgetPaused === true);
     this.persist();
     return run;
@@ -163,13 +152,9 @@ export class DagScheduler {
     if (run.budgetPaused) throw new Error('当前计划因费用上限暂停，请先征得用户确认并调用 dag_control(action="answer", answer=...) 决定继续或停止。');
     if (runtime) this.runtime = runtime;
     const toWait = run.steps.filter((s) => s.status === "paused" || (retryFailed && (s.status === "failed" || s.status === "skipped")));
-    if (run.steps.some((s) => s.status === "running")) {
-      for (const s of toWait) await this.waitForStepIdle(s.id);
-    } else {
-      await this.waitForIdle();
-    }
-    if (isRunTerminalOrStale(this.run, run)) throw new Error("等待期间计划状态已变更，无法恢复。");
-    const liveIds = new Set(this.controllers.keys());
+    if (run.steps.some((s) => s.status === "running")) { for (const s of toWait) await this.waitForStepIdle(s.id); } else await this.waitForIdle();
+    if (isRunTerminalOrStale(this.run, run) || run.budgetPaused) throw new Error("等待期间计划状态已变更，无法恢复。");
+    const liveIds = new Set([...this.controllers.keys(), ...this.stepTasks.keys()]);
     if (reactivateStepsForResume(run, retryFailed, liveIds) === 0) throw new Error("当前计划没有处于暂停或失败状态的步骤可恢复。");
     run.error = undefined;
     run.status = "running";
@@ -179,11 +164,10 @@ export class DagScheduler {
   }
 
   async cancelRun(stepId?: string): Promise<RunState> {
-    if (!this.run) throw new Error("当前项目没有可取消的任务计划。");
-    if (this.run.status === "applied" || this.run.status === "completed") {
-      throw new Error(`任务计划已结束 (${this.run.status})，无法取消。`);
-    }
-    const targets = stepId ? this.run.steps.filter((s) => s.id === stepId) : this.run.steps;
+    const runRef = this.run;
+    if (!runRef) throw new Error("当前项目没有可取消的任务计划。");
+    if (runRef.status === "applied" || runRef.status === "completed") throw new Error(`任务计划已结束 (${runRef.status})，无法取消。`);
+    const targets = stepId ? runRef.steps.filter((s) => s.id === stepId) : runRef.steps;
     if (stepId && targets.length === 0) throw new Error(`未找到步骤 "${stepId}"。`);
     for (const step of targets) {
       if (step.status === "running" || step.status === "pending" || step.status === "paused" || step.status === "waiting_decision") {
@@ -193,18 +177,26 @@ export class DagScheduler {
       }
     }
     if (!stepId) {
-      this.run.budgetPaused = false;
+      runRef.budgetPaused = false;
+      runRef.status = "cancelled";
       this.closeLaneHandles();
       await this.waitForIdle();
-      if (this.run.isGitRepo) {
-        cleanupRunWorktrees(this.run.cwd, this.run.runId, collectRunBranches(this.run));
-        clearRunCandidate(this.run);
-      }
+      if (this.run !== runRef) return runRef;
+      if (runRef.isGitRepo) { cleanupRunWorktrees(runRef.cwd, runRef.runId, collectRunBranches(runRef)); clearRunCandidate(runRef); }
+      else if (runRef.steps.some((s) => s.mode === "write" && s.changedFiles.length > 0)) restoreLastApplyUndo(runRef.cwd, runRef.runId);
+      markUnsatisfiableRunSteps(runRef);
+      runRef.status = "cancelled";
+      this.persist();
+      return runRef;
     }
-    markUnsatisfiableRunSteps(this.run);
-    this.run.status = projectRunStatus(this.run.steps, this.run.budgetPaused === true);
-    this.persist();
-    return this.run;
+    this.closeLaneHandles(stepId);
+    await this.waitForStepIdle(stepId);
+    if (this.run !== runRef) return runRef;
+    markUnsatisfiableRunSteps(runRef);
+    if (findReadySteps(runRef.steps).length > 0 && !this.checkBudgetExceeded()) this.kickSchedule();
+    else if (!runRef.steps.some((s) => s.status === "running")) this.finalizeIfSettled();
+    else { runRef.status = projectRunStatus(runRef.steps, runRef.budgetPaused === true); this.persist(); }
+    return runRef;
   }
 
   previewApply(isProjectTrusted?: boolean): ApplyPreviewResult {
@@ -229,17 +221,16 @@ export class DagScheduler {
     if (!this.run) throw new Error("当前项目没有可放弃的任务计划。");
     if (this.run.status === "applied") throw new Error('改动已写回工作区，如需回退请改用 dag_apply(action="undo")。');
     if (this.run.status === "completed") throw new Error("当前计划为只读或零改动任务，无待放弃的改动。");
-    await this.cancelRun();
-    if (!this.run.isGitRepo && this.run.steps.some((s) => s.mode === "write" && s.changedFiles.length > 0)) {
-      restoreLastApplyUndo(this.run.cwd, this.run.runId);
-    }
-    this.run.status = "cancelled";
-    this.persist();
-    return this.run;
+    return this.cancelRun();
   }
 
-  private closeLaneHandles(): void {
-    for (const close of [...this.laneCancels]) try { void close(); } catch (err) { void err; }
+  private closeLaneHandles(stepId?: string): void {
+    if (stepId) {
+      const fn = this.laneCancels.get(stepId);
+      if (fn) try { void fn(); } catch (err) { void err; }
+      return;
+    }
+    for (const close of [...this.laneCancels.values()]) try { void close(); } catch (err) { void err; }
   }
 
   private checkBudgetExceeded(): boolean {
@@ -296,7 +287,7 @@ export class DagScheduler {
       }
       return formatDeliveryReport(run);
     };
-    this.trackLaneTask(first.agent ?? (first.mode === "read" ? "scout" : "task"), run.goal, run.runId, laneWork);
+    this.trackLaneTask(first.agent ?? (first.mode === "read" ? "scout" : "task"), run.goal, run.runId, laneWork, run.steps.map((s) => s.id));
   }
 
   private launchSingleStepLane(step: StepState): void {
@@ -336,13 +327,14 @@ export class DagScheduler {
     const launcher = this.runtime?.launcher;
     const run = this.run;
     let task!: Promise<void>;
+    const laneKeys = targetStepIds?.length ? targetStepIds : [label];
     task = (async () => {
       let cancelFn: (() => Promise<void> | void) | undefined;
       try {
         if (launcher) {
           const started = await launcher.launch({ agent, assignment, label }, (lane) => work(lane));
           cancelFn = started.cancel;
-          if (cancelFn) this.laneCancels.add(cancelFn);
+          if (cancelFn) for (const k of laneKeys) this.laneCancels.set(k, cancelFn);
           if (run && (this.run !== run || run.status === "paused" || run.status === "cancelled")) {
             try { void cancelFn?.(); } catch (e) { void e; }
           }
@@ -357,7 +349,7 @@ export class DagScheduler {
           else this.persist();
         }
       } finally {
-        if (cancelFn) this.laneCancels.delete(cancelFn);
+        if (cancelFn) for (const k of laneKeys) if (this.laneCancels.get(k) === cancelFn) this.laneCancels.delete(k);
         this.activeTasks.delete(task);
         this.bindStepTasks(targetStepIds, task, false);
       }
