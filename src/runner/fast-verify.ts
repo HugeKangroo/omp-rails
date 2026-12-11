@@ -217,7 +217,6 @@ export interface RunFastVerifyInput {
 export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<FastVerifyOutcome> {
   if (!input.isProjectTrusted) return { ok: true, ran: [] };
 
-  // Always load project fastVerify rules from the trusted baseline configCwd (never mutable worker workDir).
   const baselineCwd = input.configCwd ?? input.cwd;
   const extraRules = (input.extraCommands ?? [])
     .slice(0, MAX_EXTRA_RULES)

@@ -96,12 +96,6 @@ function readGitQuickStatus(cwd: string): string | null {
   }
 }
 
-/**
- * Builds a compact, domain-agnostic cold-start workspace orientation block
- * strictly from the already-captured baseline snapshot plus a fast git status check.
- * Works identically for software repos, data/ML folders, writing/docs, creative media,
- * and non-Git directories. Never throws and never exceeds MAX_ORIENTATION_CHARS.
- */
 export function buildWorkspaceOrientation(
   cwd: string,
   baseline: ReadonlyMap<string, SnapshotEntry>,

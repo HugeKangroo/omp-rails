@@ -245,7 +245,6 @@ function auditMarkdownLinks(cwd: string, docFiles: readonly string[], push: Push
   }
 }
 
-/** Zero-LLM-cost deterministic knowledge health audit for any project workspace. */
 export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOptions = {}): KnowledgeAuditReport {
   const maxAgentsLines = options.maxAgentsLines ?? 180, maxAgentsChars = options.maxAgentsChars ?? 14_000;
   const maxSkillLines = options.maxSkillLines ?? 350, maxAgentDefLines = options.maxAgentDefLines ?? 250;
@@ -324,12 +323,6 @@ export function invalidateKnowledgeAuditCache(cwd?: string): void {
   knowledgeAuditCache.delete(path.resolve(cwd));
 }
 
-/**
- * Produces a concise 1-line maintenance signal for the coordinator when actionable
- * knowledge rot exists. Intentionally stays silent on early evolving projects that
- * simply do not have an AGENTS.md yet (unless multiple docs have already accumulated
- * and `includeMissingAgents` is enabled on task delivery).
- */
 export function summarizeKnowledgeMaintenanceHint(
   report: KnowledgeAuditReport,
   opts: { includeMissingAgents?: boolean } = {},

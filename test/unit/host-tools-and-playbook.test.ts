@@ -83,6 +83,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(formatStatusLine("off", null)).toBeUndefined();
     expect(formatStatusLine("strict_coordinator", null)).toBe("总控模式");
     expect(formatReadOnlyDagSummary(null)).toContain("没有任务计划");
+
+    const failingBridge = createSubagentBridge({
+      startAgent: async () => { throw new Error("sync launch failure"); },
+    });
+    await expect(failingBridge.launch({ agent: "scout", assignment: "x", label: "s2" }, async () => "ok")).rejects.toThrow("sync launch failure");
   });
 
   test("restores native tools when leaving strict_coordinator, preserves delivery tools in off mode & validates dag_run params", async () => {

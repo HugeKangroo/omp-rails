@@ -78,10 +78,6 @@ export async function resolveNativeAgentSpec(input: {
   }
 }
 
-/**
- * Builds an isolated OMP 19.4.9 Settings overlay disabling memory, autolearn, and advisor
- * using OMP's native createSubagentSettings / Settings.overlay API (never a broken Proxy).
- */
 export function buildIsolatedChildSettings(pi: any): unknown {
   const base = pi?.pi?.settings;
   if (!base || typeof base !== "object") return undefined;
@@ -193,6 +189,7 @@ function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Discovere
       ? "Stay strictly read-only. Separate verified facts (citing observed files/lines) from inferences; "
         + "explicitly flag unverified APIs, gaps, or uncovered scope instead of guessing to pad your answer. Finish with a concise factual report."
       : "You are working inside an isolated workspace. Make clean, minimal changes directly on disk and verify your work. "
+        + "Do not add narrating or redundant code comments; express intent through clear names, types, and tests instead. "
         + "In your final summary, state concrete changes made, exact verification commands/results, and any unverified scope or remaining risk — never claim unverified fixes. "
         + "Only call `need_decision` if you hit a genuine ambiguity that requires the human user's decision.",
     "Never invent file paths, APIs, test results, or external facts. Do not attempt to write global skills or memory.",
@@ -220,10 +217,12 @@ export function buildStepUserPrompt(input: Pick<ExecuteStepTurnInput, "step" | "
   return parts.join("\n\n");
 }
 
-function pickModelSpec(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): string | undefined {
+export function pickModelSpec(
+  input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel">,
+  agentSpec: DiscoveredAgentSpec | null,
+): string | undefined {
   if (input.step.model) return input.step.model;
   if (input.escalateModel && input.settings.brainModel) return input.settings.brainModel;
-  // User's brainModel / workerModel or session inheritance takes priority over bundled agent defaults (e.g. scout=@smol).
   if (agentSpec && agentSpec.source !== "bundled") {
     const customModel = Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model;
     if (customModel) return customModel;

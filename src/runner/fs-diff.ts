@@ -127,7 +127,7 @@ export function buildNonGitDiffSummary(cwd: string, diff: DirDiffResult): { diff
       const st = lstatSync(abs);
       if (st.isSymbolicLink() || !st.isFile() || st.size > 64 * 1024) continue;
       const buf = readFileSync(abs);
-      if (buf.includes(0)) continue; // skip binary files
+      if (buf.includes(0)) continue;
       const body = buf.toString("utf8").slice(0, Math.min(2_000, budget));
       snippets.push(`--- ${rel} ---\n${body}`);
       budget -= body.length;

@@ -24,7 +24,7 @@
 - **3 层单向依赖与零循环**：`src/core/` → `src/runner/` → `src/host/` → `src/entry.ts`（`src/` 禁止引入外部 npm 运行时依赖，保持插件包零依赖自包含）。
 - **静态与质量棘轮**：由 [check-loc.ts](scripts/check-loc.ts) 与 [check-quality.ts](scripts/check-quality.ts) 强制拦截：
   - 总行数 `<= 5,500` LOC、单文件 `<= 450` LOC、超长行（`> 200` 字符）`<= 40`；
-  - `0` 高压文件（`>= 420` 行）、`0` 巨型函数（`> 120` 行）、`0` 空 `catch {}`、`0` 运行时循环依赖（AST Tarjan SCC）；
+  - `0` 高压文件（`>= 420` 行）、`0` 巨型函数（`> 120` 行）、`0` 空 `catch {}`、`0` `src/` 注释（AST 强制拦截，意图靠命名/类型/回归测试表达）、`0` 运行时循环依赖（AST Tarjan SCC）；
   - 禁止在 `src/` 与 `skills/` 中重新引入已废弃的 v1 `enhance_*` 工具名或私有 `@oh-my-pi/*/*` 子路径。
 - **提交前必跑门禁**：
   1. `bun run check`（`typecheck` + `check:loc` + `check:quality` + `test/unit`）

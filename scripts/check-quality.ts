@@ -18,6 +18,7 @@ const MAX_HIGH_PRESSURE_FILES = 0;   // files >= 420 lines
 const MAX_GIANT_FUNCTIONS = 0;       // functions > 120 lines
 const MAX_HIGH_BRANCH_FUNCTIONS = 5; // functions > 25 branches
 const MAX_EMPTY_CATCHES = 0;         // zero silent catch {} blocks
+const MAX_SRC_COMMENTS = 0;          // zero comments in src/ (encode WHY in names, types, tests)
 
 function collectTsFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
@@ -83,12 +84,39 @@ function countOwnBranches(fnNode: ts.Node): number {
   return branches;
 }
 
+interface CommentViolation {
+  file: string;
+  line: number;
+  preview: string;
+}
+
+function collectSourceComments(sf: ts.SourceFile, rel: string, text: string): CommentViolation[] {
+  const seen = new Set<number>();
+  const out: CommentViolation[] = [];
+  const record = (ranges: ts.CommentRange[] | undefined): void => {
+    for (const r of ranges ?? []) {
+      if (seen.has(r.pos)) continue;
+      seen.add(r.pos);
+      const line = sf.getLineAndCharacterOfPosition(r.pos).line + 1;
+      out.push({ file: rel, line, preview: text.slice(r.pos, r.end).replace(/\s+/g, " ").slice(0, 72) });
+    }
+  };
+  const walk = (n: ts.Node): void => {
+    record(ts.getLeadingCommentRanges(text, n.pos));
+    record(ts.getTrailingCommentRanges(text, n.end));
+    for (const ch of n.getChildren(sf)) walk(ch);
+  };
+  walk(sf);
+  return out;
+}
+
 const files = collectTsFiles(srcDir);
 let totalLines = 0;
 let emptyCatches = 0;
 const highPressureFiles: Array<{ file: string; lines: number }> = [];
 const allFunctions: FunctionMetric[] = [];
 const emptyCatchByFile = new Map<string, number>();
+const commentViolations: CommentViolation[] = [];
 
 for (const rel of files) {
   const full = path.join(srcDir, rel);
@@ -98,6 +126,7 @@ for (const rel of files) {
   if (lines >= 420) highPressureFiles.push({ file: rel, lines });
 
   const sf = ts.createSourceFile(full, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  commentViolations.push(...collectSourceComments(sf, rel, text));
   const visit = (node: ts.Node): void => {
     if (ts.isCatchClause(node) && node.block.statements.length === 0) {
       emptyCatches += 1;
@@ -126,6 +155,7 @@ console.log(`High-pressure files (>=420): ${highPressureFiles.length} / ${MAX_HI
 console.log(`Giant functions (>120 LOC):  ${giantFunctions.length} / ${MAX_GIANT_FUNCTIONS}`);
 console.log(`High-branch fns (>25 br):    ${highBranchFunctions.length} / ${MAX_HIGH_BRANCH_FUNCTIONS}`);
 console.log(`Empty catch {} blocks:       ${emptyCatches} / ${MAX_EMPTY_CATCHES}`);
+console.log(`Comments in src/:            ${commentViolations.length} / ${MAX_SRC_COMMENTS}`);
 
 if (giantFunctions.length > 0) {
   for (const f of giantFunctions) console.log(`  giant: ${f.file}:${f.line} ${f.name} (${f.lines} LOC)`);
@@ -136,6 +166,10 @@ if (highBranchFunctions.length > 0) {
 if (emptyCatches > 0) {
   for (const [f, count] of emptyCatchByFile) console.log(`  empty catch: ${f} (${count})`);
 }
+if (commentViolations.length > 0) {
+  for (const c of commentViolations.slice(0, 20)) console.log(`  comment: ${c.file}:${c.line} ${c.preview}`);
+  if (commentViolations.length > 20) console.log(`  ... and ${commentViolations.length - 20} more comments`);
+}
 
 const failures: string[] = [];
 if (totalLines > MAX_TOTAL_SRC_LINES) failures.push(`Total src/ LOC ${totalLines} exceeds ${MAX_TOTAL_SRC_LINES}`);
@@ -143,6 +177,7 @@ if (highPressureFiles.length > MAX_HIGH_PRESSURE_FILES) failures.push(`High-pres
 if (giantFunctions.length > MAX_GIANT_FUNCTIONS) failures.push(`Giant functions ${giantFunctions.length} exceeds ${MAX_GIANT_FUNCTIONS}`);
 if (highBranchFunctions.length > MAX_HIGH_BRANCH_FUNCTIONS) failures.push(`High-branch functions ${highBranchFunctions.length} exceeds ${MAX_HIGH_BRANCH_FUNCTIONS}`);
 if (emptyCatches > MAX_EMPTY_CATCHES) failures.push(`Empty catch {} blocks ${emptyCatches} exceeds ${MAX_EMPTY_CATCHES}`);
+if (commentViolations.length > MAX_SRC_COMMENTS) failures.push(`Comments in src/ (${commentViolations.length}) exceed ${MAX_SRC_COMMENTS}`);
 
 if (failures.length > 0) {
   for (const f of failures) console.error(`ERROR: ${f}`);

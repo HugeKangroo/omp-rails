@@ -121,7 +121,6 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
     mode: "read",
     dependsOn: [],
     join: "all",
-    // Only pick up a project-authored `.omp/agents/reviewer.md` (never OMP's bundled `reviewer.md` which requires `yield`).
     agent: "reviewer",
     instructions: "You are a zero-history independent reviewer. Only flag real correctness defects, missing requirements, or unsafe changes grounded in the actual diff and repository files.",
     status: "running",

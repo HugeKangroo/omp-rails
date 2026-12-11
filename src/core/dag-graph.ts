@@ -117,10 +117,6 @@ export function buildDagSteps(inputs: readonly StepInput[]): StepState[] {
   return steps;
 }
 
-/**
- * Append-Only DAG expansion: only adds brand-new pending steps without mutating
- * any completed, running, or existing step.
- */
 export function extendDagSteps(existing: readonly StepState[], additions: readonly StepInput[]): StepState[] {
   if (additions.length === 0) throw new Error("extend requires at least 1 new step.");
   const existingIds = new Set(existing.map((s) => s.id));
@@ -178,10 +174,6 @@ function collectAncestorIds(startIds: readonly string[], byId: ReadonlyMap<strin
   return seen;
 }
 
-/**
- * For a `join: "first_pass"` step that just became ready, returns all losing sibling
- * branches (direct losing deps and their exclusive ancestors not shared with the winner).
- */
 export function findSupersededSiblings(readyStep: StepState, steps: readonly StepState[]): StepState[] {
   const winner = selectFirstPassWinner(readyStep, steps);
   if (!winner) return [];
@@ -195,10 +187,6 @@ export function findSupersededSiblings(readyStep: StepState, steps: readonly Ste
     .filter((d): d is StepState => Boolean(d && d.status !== "skipped" && d.status !== "cancelled" && d.status !== "failed"));
 }
 
-/**
- * Collects the nearest ancestor write commits feeding a step (walking through read-only
- * ancestors so a write step following a read step still inherits prior commits).
- */
 export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepState[]): StepState[] {
   const byId = new Map(steps.map((s) => [s.id, s]));
   const result: StepState[] = [];
@@ -226,10 +214,6 @@ export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepS
   return result;
 }
 
-/**
- * Collects terminal write steps (passed non-superseded write steps that no other
- * passed write step supersedes via dependency) for final candidate integration.
- */
 export function collectTerminalWriteSteps(steps: readonly StepState[]): StepState[] {
   const passedWrites = steps.filter((s) => s.status === "passed" && Boolean(s.commitSha) && !s.supersededByFirstPass);
   if (passedWrites.length <= 1) return passedWrites;

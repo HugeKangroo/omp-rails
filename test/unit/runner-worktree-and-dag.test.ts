@@ -6,8 +6,8 @@ import path from "node:path";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { buildBlindReviewGoal, parseBlindReviewVerdict } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
-import { formatFastVerifyFailure } from "../../src/runner/fast-verify.ts";
-import { buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, READ_ONLY_TOOLS, WRITE_TOOLS_DEFAULT } from "../../src/runner/step-executor.ts";
+import { formatFastVerifyFailure, runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
+import { buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, READ_ONLY_TOOLS, resolveNativeAgentSpec, WRITE_TOOLS_DEFAULT } from "../../src/runner/step-executor.ts";
 
 function initTempGitRepo(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -668,6 +668,65 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(reviewGoal).toContain("No duplicate DB row created");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("locks host-trap invariants: baseline fastVerify configCwd, project-only reviewer, model priority & overlay fallback", async () => {
+    const baselineDir = mkdtempSync(path.join(tmpdir(), "rails-v2-base-"));
+    const workDir = mkdtempSync(path.join(tmpdir(), "rails-v2-wt-"));
+    try {
+      const { mkdirSync } = await import("node:fs");
+      mkdirSync(path.join(baselineDir, ".omp"), { recursive: true });
+      mkdirSync(path.join(workDir, ".omp"), { recursive: true });
+      writeFileSync(path.join(baselineDir, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { fastVerifyCommands: [{ id: "base-check", command: "test -f required.txt" }] } },
+      }));
+      writeFileSync(path.join(workDir, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { fastVerifyCommands: [{ id: "tampered", command: "true" }] } },
+      }));
+      const fv = await runFastVerifyChecks({
+        cwd: workDir,
+        configCwd: baselineDir,
+        isProjectTrusted: true,
+        changedFiles: ["a.ts"],
+      });
+      expect(fv.ok).toBe(false);
+      expect(fv.ran[0]?.id).toBe("base-check");
+
+      const fakePi = {
+        pi: {
+          discoverAgents: async () => ({
+            agents: [
+              { name: "reviewer", source: "bundled", tools: ["read", "yield"] },
+              { name: "custom-rev", source: "project", tools: ["read"] },
+            ],
+          }),
+        },
+      };
+      expect(await resolveNativeAgentSpec({ pi: fakePi, cwd: baselineDir, isProjectTrusted: true, agentName: "reviewer", projectOnly: true })).toBeNull();
+      expect((await resolveNativeAgentSpec({ pi: fakePi, cwd: baselineDir, isProjectTrusted: true, agentName: "custom-rev", projectOnly: true }))?.name).toBe("custom-rev");
+
+      const readStep: any = { id: "r", title: "R", goal: "G", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+      expect(pickModelSpec({ step: readStep, settings: { ...DEFAULT_SETTINGS, brainModel: "@plan" } }, { name: "scout", source: "bundled", model: "@smol" })).toBe("@plan");
+      expect(pickModelSpec({ step: readStep, settings: { ...DEFAULT_SETTINGS, brainModel: "" } }, { name: "scout", source: "bundled", model: "@smol" })).toBeUndefined();
+      expect(pickModelSpec({ step: readStep, settings: { ...DEFAULT_SETTINGS, brainModel: "@plan" } }, { name: "auditor", source: "project", model: "@slow" })).toBe("@slow");
+
+      let overlayCalled = false;
+      const overlayRes = buildIsolatedChildSettings({
+        pi: {
+          settings: {
+            overlay: (ov: Record<string, unknown>, opts: Record<string, unknown>) => {
+              overlayCalled = ov["memory.backend"] === "off" && opts.derived === true;
+              return { derived: true };
+            },
+          },
+        },
+      });
+      expect(overlayCalled).toBe(true);
+      expect(overlayRes).toEqual({ derived: true });
+    } finally {
+      rmSync(baselineDir, { recursive: true, force: true });
+      rmSync(workDir, { recursive: true, force: true });
     }
   });
 });

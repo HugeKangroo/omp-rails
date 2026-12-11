@@ -108,11 +108,6 @@ export function appendLoopGuardNotice(content: unknown, notice: string): unknown
   return [...content, { type: "text", text: notice }];
 }
 
-/**
- * Domain-agnostic deterministic stall & thrash detector for specialist stage turns.
- * Catches repeated failing edits, repeated identical command/tool errors (both
- * consecutive and recurring across failed edits), and redundant identical read loops.
- */
 export class StageLoopGuard {
   private readonly strict: boolean;
   private readonly repeatThreshold: number;
@@ -278,7 +273,6 @@ export class StageLoopGuard {
     this.lastErrorConsecutive = null;
     this.lastReadCall = null;
     this.recentReadKeys = [];
-    // Clear matching tool error streaks when that tool succeeds, preserving unrelated errorHistory across edits.
     if (this.lastErrorAcrossEdits?.sig.startsWith(`${toolName}|`)) {
       this.lastErrorAcrossEdits = null;
     }

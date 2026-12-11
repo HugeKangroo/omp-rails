@@ -14,11 +14,6 @@ function isAppendableMessage(msg: unknown): boolean {
   return rec.role === "user" || rec.role === "toolResult";
 }
 
-/**
- * Bridges DAG lanes onto OMP 19.4.9's native `ctx.startAgent(...)` so every running
- * workflow / parallel branch appears directly in Agent Hub (Alt+A), Subagent HUD,
- * and `agent://` transcripts with native cancellation support.
- */
 export function createSubagentBridge(hostCtx: any): AgentLaneLauncher {
   return {
     async launch(opts, work) {
@@ -30,7 +25,7 @@ export function createSubagentBridge(hostCtx: any): AgentLaneLauncher {
           resolveDone = resolve;
           rejectDone = reject;
         });
-        done.catch(() => undefined); // prevent unhandled rejection if startAgent throws synchronously before caller awaits done
+        done.catch(() => undefined);
         const settleOk = () => {
           if (settled) return;
           settled = true;
