@@ -1,9 +1,10 @@
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync,
-  renameSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync,
+  renameSync, rmSync, symlinkSync, writeFileSync, type Stats,
 } from "node:fs";
 import path from "node:path";
 import { normalizeRelPath, resolveSafeTargetRealpath } from "../core/paths.ts";
+import { gitBlobExistsAtCommit, readGitBlobAtCommit } from "./worktree.ts";
 
 const MAX_UNDO_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_HASH_FILE_BYTES = 32 * 1024 * 1024;
@@ -21,10 +22,12 @@ export interface FileFingerprint {
 export interface UndoFileBackup {
   relPath: string;
   existed: boolean;
+  isDir?: boolean;
   isSymlink?: boolean;
   symlinkTarget?: string;
   mode?: number;
   contentBase64?: string;
+  restoreFromGitBase?: boolean;
   skippedTooLarge?: boolean;
   after?: FileFingerprint;
 }
@@ -46,8 +49,16 @@ export interface RestoreUndoResult {
   error?: string;
 }
 
+function safeLstat(absPath: string): Stats | undefined {
+  try { return lstatSync(absPath, { throwIfNoEntry: false }); }
+  catch (err: any) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return undefined;
+    throw err;
+  }
+}
+
 export function captureFileFingerprint(absPath: string): FileFingerprint {
-  const st = lstatSync(absPath, { throwIfNoEntry: false });
+  const st = safeLstat(absPath);
   if (!st) return { exists: false };
   if (st.isSymbolicLink()) {
     try { return { exists: true, kind: "symlink", symlinkTarget: readlinkSync(absPath) }; }
@@ -96,22 +107,47 @@ function writeUndoRecord(cwd: string, record: ApplyUndoRecord): void {
   renameSync(tmp, dest);
 }
 
-export function capturePreApplyBackups(cwd: string, targetFiles: readonly string[]): UndoFileBackup[] {
+export function listUnrestorableUndoFiles(cwd: string, targetFiles: readonly string[], baseCommit?: string): string[] {
+  const out: string[] = [];
+  for (const raw of targetFiles) {
+    const relPath = normalizeRelPath(raw);
+    if (parentEscapesWorkspace(cwd, relPath)) { out.push(relPath); continue; }
+    const st = safeLstat(path.join(cwd, relPath));
+    if (!st || st.isSymbolicLink() || st.isDirectory()) continue;
+    if (!st.isFile() || (st.size > MAX_UNDO_FILE_BYTES && !(baseCommit && gitBlobExistsAtCommit(cwd, baseCommit, relPath)))) {
+      out.push(relPath);
+    }
+  }
+  return out.sort();
+}
+
+export function capturePreApplyBackups(
+  cwd: string,
+  targetFiles: readonly string[],
+  options?: { baseCommit?: string },
+): UndoFileBackup[] {
   const backups: UndoFileBackup[] = [];
   for (const raw of targetFiles) {
     const relPath = normalizeRelPath(raw);
     if (parentEscapesWorkspace(cwd, relPath)) continue;
     const abs = path.join(cwd, relPath);
-    const st = lstatSync(abs, { throwIfNoEntry: false });
+    const st = safeLstat(abs);
     if (!st) { backups.push({ relPath, existed: false }); continue; }
+    if (st.isDirectory()) { backups.push({ relPath, existed: true, isDir: true }); continue; }
     if (st.isSymbolicLink()) {
       try { backups.push({ relPath, existed: true, isSymlink: true, symlinkTarget: readlinkSync(abs) }); }
       catch { backups.push({ relPath, existed: true, skippedTooLarge: true }); }
       continue;
     }
     const mode = st.mode & 0o777;
-    if (!st.isFile() || st.size > MAX_UNDO_FILE_BYTES) {
+    if (!st.isFile()) {
       backups.push({ relPath, existed: true, mode, skippedTooLarge: true });
+    } else if (st.size > MAX_UNDO_FILE_BYTES) {
+      if (options?.baseCommit && gitBlobExistsAtCommit(cwd, options.baseCommit, relPath)) {
+        backups.push({ relPath, existed: true, mode, restoreFromGitBase: true });
+      } else {
+        backups.push({ relPath, existed: true, mode, skippedTooLarge: true });
+      }
     } else {
       try { backups.push({ relPath, existed: true, mode, contentBase64: readFileSync(abs).toString("base64") }); }
       catch { backups.push({ relPath, existed: true, mode, skippedTooLarge: true }); }
@@ -145,6 +181,69 @@ function failUndo(error: string, skippedFiles: string[] = [], driftedFiles: stri
   return { ok: false, restoredFiles: [], skippedFiles: skippedFiles.sort(), driftedFiles: driftedFiles.sort(), error };
 }
 
+function hasUnexpectedDirChildren(cwd: string, dirRel: string, knownPaths: ReadonlySet<string>): boolean {
+  const prefix = `${dirRel}/`;
+  const walk = (absDir: string, relDir: string): boolean => {
+    for (const ent of readdirSync(absDir, { withFileTypes: true })) {
+      const childRel = `${relDir}/${ent.name}`;
+      if (ent.isDirectory()) {
+        if (walk(path.join(absDir, ent.name), childRel)) return true;
+      } else if (!knownPaths.has(childRel) && childRel.startsWith(prefix)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  try { return walk(path.join(cwd, dirRel), dirRel); }
+  catch { return true; }
+}
+
+function pruneEmptyParents(cwd: string, relPath: string): void {
+  let cur = path.posix.dirname(relPath);
+  while (cur && cur !== "." && cur !== "/") {
+    const abs = path.join(cwd, cur);
+    try {
+      if (readdirSync(abs).length > 0) break;
+      rmSync(abs, { recursive: true, force: true });
+    } catch { break; }
+    cur = path.posix.dirname(cur);
+  }
+}
+
+function precheckUndoEntries(cwd: string, record: ApplyUndoRecord): {
+  safeEntries: UndoFileBackup[]; skippedFiles: string[]; driftedFiles: string[]; missingFingerprint: boolean; gitBlobs: Map<string, Buffer>;
+} {
+  const entries = record.files ?? [];
+  const knownPaths = new Set(entries.map((e) => e.relPath));
+  const safeEntries: UndoFileBackup[] = [];
+  const skippedFiles: string[] = [];
+  const driftedFiles: string[] = [];
+  const gitBlobs = new Map<string, Buffer>();
+  let missingFingerprint = false;
+  for (const entry of entries) {
+    if (parentEscapesWorkspace(cwd, entry.relPath)) { skippedFiles.push(entry.relPath); continue; }
+    if (!entry.after) { missingFingerprint = true; driftedFiles.push(entry.relPath); continue; }
+    const currentFp = captureFileFingerprint(path.join(cwd, entry.relPath));
+    if (!fingerprintsEqual(currentFp, entry.after)) { driftedFiles.push(entry.relPath); continue; }
+    if (currentFp.kind === "dir" && !entry.isDir && hasUnexpectedDirChildren(cwd, entry.relPath, knownPaths)) {
+      driftedFiles.push(entry.relPath);
+      continue;
+    }
+    if (entry.existed && !entry.isDir && !entry.isSymlink) {
+      if (entry.restoreFromGitBase) {
+        const blob = record.baseCommit ? readGitBlobAtCommit(cwd, record.baseCommit, entry.relPath) : null;
+        if (!blob) { skippedFiles.push(entry.relPath); continue; }
+        gitBlobs.set(entry.relPath, blob);
+      } else if (entry.skippedTooLarge || typeof entry.contentBase64 !== "string") {
+        skippedFiles.push(entry.relPath);
+        continue;
+      }
+    }
+    safeEntries.push(entry);
+  }
+  return { safeEntries, skippedFiles, driftedFiles, missingFingerprint, gitBlobs };
+}
+
 export function restoreLastApplyUndo(cwd: string, expectedRunId?: string): RestoreUndoResult {
   const undoFile = path.join(cwd, UNDO_FILE_REL);
   if (!existsSync(undoFile)) return failUndo("当前项目没有可撤回的最近一次写回记录。");
@@ -153,50 +252,54 @@ export function restoreLastApplyUndo(cwd: string, expectedRunId?: string): Resto
   catch { return failUndo("撤回记录文件已损坏，无法自动撤回。"); }
   if (expectedRunId && record.runId !== expectedRunId) return failUndo("撤回记录不属于当前计划，已跳过恢复。");
 
-  const safeEntries: UndoFileBackup[] = [];
-  const skippedFiles: string[] = [];
-  const driftedFiles: string[] = [];
-  let missingFingerprint = false;
-  for (const entry of record.files ?? []) {
-    if (parentEscapesWorkspace(cwd, entry.relPath)) { skippedFiles.push(entry.relPath); continue; }
-    if (!entry.after) { missingFingerprint = true; driftedFiles.push(entry.relPath); continue; }
-    if (!fingerprintsEqual(captureFileFingerprint(path.join(cwd, entry.relPath)), entry.after)) {
-      driftedFiles.push(entry.relPath);
-      continue;
-    }
-    safeEntries.push(entry);
-  }
-  if (driftedFiles.length > 0) {
-    const list = [...driftedFiles].sort().join(", ");
-    const msg = missingFingerprint
+  const check = precheckUndoEntries(cwd, record);
+  if (check.driftedFiles.length > 0) {
+    const list = [...check.driftedFiles].sort().join(", ");
+    const msg = check.missingFingerprint
       ? `撤回已中止：撤回记录缺少写后指纹校验信息（${list}），为防覆盖人工改动未修改任何文件，记录已保留在 ${UNDO_FILE_REL}。`
       : `撤回已中止：以下文件在写回后已有后续改动（${list}），继续撤回会覆盖或误删人工编辑。未修改任何文件，恢复材料已保留在 ${UNDO_FILE_REL}。`;
-    return failUndo(msg, skippedFiles, driftedFiles);
+    return failUndo(msg, check.skippedFiles, check.driftedFiles);
+  }
+  if (check.skippedFiles.length > 0) {
+    const list = [...check.skippedFiles].sort().join(", ");
+    return failUndo(
+      `撤回已中止：以下文件缺少完整恢复副本（${list}），无法保证完整一键还原。未修改任何文件，恢复材料已保留在 ${UNDO_FILE_REL}。`,
+      check.skippedFiles,
+    );
   }
 
   const restoredFiles: string[] = [];
-  for (const entry of safeEntries) {
+  const removals = check.safeEntries.filter((e) => !e.existed).sort((a, b) => b.relPath.length - a.relPath.length);
+  for (const entry of removals) {
     const abs = path.join(cwd, entry.relPath);
-    const cur = lstatSync(abs, { throwIfNoEntry: false });
-    if (!entry.existed) {
-      if (cur) rmSync(abs, { force: true, recursive: cur.isDirectory() });
-      restoredFiles.push(entry.relPath);
-      continue;
-    }
-    if (entry.isSymlink && typeof entry.symlinkTarget === "string") {
-      if (cur) rmSync(abs, { force: true, recursive: cur.isDirectory() });
-      mkdirSync(path.dirname(abs), { recursive: true });
-      symlinkSync(entry.symlinkTarget, abs);
-      restoredFiles.push(entry.relPath);
-      continue;
-    }
-    if (entry.skippedTooLarge || typeof entry.contentBase64 !== "string") { skippedFiles.push(entry.relPath); continue; }
+    const cur = safeLstat(abs);
+    if (cur) rmSync(abs, { force: true, recursive: cur.isDirectory() });
+    pruneEmptyParents(cwd, entry.relPath);
+    restoredFiles.push(entry.relPath);
+  }
+  const dirRestores = check.safeEntries.filter((e) => e.existed && e.isDir).sort((a, b) => a.relPath.length - b.relPath.length);
+  for (const entry of dirRestores) {
+    const abs = path.join(cwd, entry.relPath);
+    const cur = safeLstat(abs);
+    if (cur && !cur.isDirectory()) rmSync(abs, { force: true });
+    mkdirSync(abs, { recursive: true });
+    restoredFiles.push(entry.relPath);
+  }
+  const contentRestores = check.safeEntries.filter((e) => e.existed && !e.isDir);
+  for (const entry of contentRestores) {
+    const abs = path.join(cwd, entry.relPath);
+    const cur = safeLstat(abs);
     if (cur?.isSymbolicLink() || cur?.isDirectory()) rmSync(abs, { force: true, recursive: cur.isDirectory() });
     mkdirSync(path.dirname(abs), { recursive: true });
-    writeFileSync(abs, Buffer.from(entry.contentBase64, "base64"));
-    if (typeof entry.mode === "number") { try { chmodSync(abs, entry.mode); } catch (err) { void err; } }
+    if (entry.isSymlink && typeof entry.symlinkTarget === "string") {
+      symlinkSync(entry.symlinkTarget, abs);
+    } else {
+      const data = entry.restoreFromGitBase ? check.gitBlobs.get(entry.relPath)! : Buffer.from(entry.contentBase64!, "base64");
+      writeFileSync(abs, data);
+      if (typeof entry.mode === "number") { try { chmodSync(abs, entry.mode); } catch (err) { void err; } }
+    }
     restoredFiles.push(entry.relPath);
   }
   rmSync(undoFile, { force: true });
-  return { ok: true, restoredFiles: restoredFiles.sort(), skippedFiles: skippedFiles.sort(), driftedFiles: [] };
+  return { ok: true, restoredFiles: restoredFiles.sort(), skippedFiles: [], driftedFiles: [] };
 }

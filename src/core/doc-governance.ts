@@ -1,4 +1,4 @@
-import { lstatSync, statSync, type Stats } from "node:fs";
+import { lstatSync, readdirSync, statSync, type Stats } from "node:fs";
 import path from "node:path";
 import { matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath, staticPrefixOfGlob } from "./paths.ts";
 import { collectProjectOverrideFiles, PLUGIN_NAME, readJsonRecord } from "./settings.ts";
@@ -21,8 +21,9 @@ const SPEC_CANDIDATES = ["SPEC.md", "docs/SPEC.md", "spec.md", "docs/spec.md"] a
 const PROTECTED_SYMLINK_CANDIDATES: readonly { rel: string; isDir: boolean }[] = [
   { rel: ".omp/skills", isDir: true }, { rel: ".omp/agents", isDir: true }, { rel: ".omp/plugin-overrides.json", isDir: false },
   { rel: "AGENTS.md", isDir: false }, { rel: "CLAUDE.md", isDir: false }, { rel: "SPEC.md", isDir: false },
-  { rel: "docs/SPEC.md", isDir: false }, { rel: "spec.md", isDir: false }, { rel: "docs/spec.md", isDir: false },
+  { rel: "docs/SPEC.md", isDir: false }, { rel: "docs/spec", isDir: true }, { rel: "spec.md", isDir: false }, { rel: "docs/spec.md", isDir: false },
 ];
+const SKIP_SCAN_DIRS = new Set([".git", "node_modules", ".omp-rails", "dist", "build", "coverage", ".next", "target", ".venv", "venv"]);
 
 const DEFAULT_CONTRACT_ENTRIES = ["package.json", "skills/**", ".omp/agents/**", "**/*schema*.ts", "**/*tools*.ts", "**/*cli*.ts"];
 const ORDINARY_DOCS = ["README.md", "docs/**"];
@@ -122,9 +123,34 @@ function buildSpecSyncHint(inspectDir: string, changed: readonly string[], codeC
     : undefined;
 }
 
+function scanNestedProtectedSymlinks(inspectDir: string): { rel: string; isDir: boolean }[] {
+  const found: { rel: string; isDir: boolean }[] = [];
+  let visited = 0;
+  const walk = (absDir: string, relDir: string, depth: number): void => {
+    if (depth > 4 || visited >= 1_500) return;
+    let ents;
+    try { ents = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
+    for (const ent of ents) {
+      if (++visited > 1_500) return;
+      const rel = relDir ? `${relDir}/${ent.name}` : ent.name;
+      if (ent.isSymbolicLink()) {
+        if (isGovernanceSensitivePath(rel)) {
+          const targetSt = pathStat(path.join(absDir, ent.name), true);
+          found.push({ rel, isDir: Boolean(targetSt?.isDirectory()) });
+        }
+      } else if (ent.isDirectory() && !SKIP_SCAN_DIRS.has(ent.name)) {
+        walk(path.join(absDir, ent.name), rel, depth + 1);
+      }
+    }
+  };
+  walk(inspectDir, "", 0);
+  return found;
+}
+
 export function collectGovernanceSymlinkLinks(inspectDir: string): GovernanceSymlinkEntry[] {
   const entries: GovernanceSymlinkEntry[] = [], seen = new Set<string>();
-  for (const item of PROTECTED_SYMLINK_CANDIDATES) {
+  const candidates = [...PROTECTED_SYMLINK_CANDIDATES, ...scanNestedProtectedSymlinks(inspectDir)];
+  for (const item of candidates) {
     const abs = path.join(inspectDir, item.rel);
     if (!pathStat(abs)?.isSymbolicLink()) continue;
     const safe = resolveSafeTargetRealpath(inspectDir, abs);

@@ -52,8 +52,14 @@ export function formatActiveRunAnchor(run: RunState | null): string | null {
   if (run.status === "paused") {
     return `当前项目后台任务已暂停（已完成 ${done}/${run.steps.length}，保留了全部现场）。用户说继续时调用 dag_control(action="resume")，说取消时调用 cancel。`;
   }
+  if (run.status === "verifying") {
+    return `当前项目后台改动正在执行集成校验（${done}/${run.steps.length}），暂时不可写回工作区，请等待校验完成后自动唤醒。`;
+  }
   if (run.status === "ready_to_apply") {
     return `当前项目后台任务已完成（${done}/${run.steps.length}），改动尚未写回工作区。请用 dag_apply(action="preview") 向用户确认后再 apply 或 discard。`;
+  }
+  if (run.status === "apply_failed") {
+    return `当前项目上次写回工作区过程中断，主目录部分文件可能已变更。请先向用户说明受影响文件并核对磁盘状态或撤回备份，严禁重复写回。`;
   }
   if (run.status === "failed") {
     return `当前项目后台任务已停止（${done}/${run.steps.length}）：${run.error ?? "部分步骤失败"}。可查 dag_control(action="status") 决定 resume 重试、extend 补修或放弃。`;

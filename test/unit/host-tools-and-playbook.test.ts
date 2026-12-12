@@ -366,8 +366,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       });
       mkdirSync(path.dirname(runStateFilePath(dir)), { recursive: true });
       writeFileSync(runStateFilePath(dir), JSON.stringify({
-        runId: "run-sens", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit, candidateCommit, status: "ready_to_apply",
-        steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["skills/demo/SKILL.md"], verifyRuns: [], spentUsd: 0 }],
+        schemaVersion: 2, runId: "run-sens", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit, candidateCommit, verifiedCandidateCommit: candidateCommit, status: "ready_to_apply",
+        steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, commitSha: candidateCommit, changedFiles: ["skills/demo/SKILL.md"], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 100,
       }));
       const tools = new Map<string, any>();
@@ -444,8 +444,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const ord = initGitCandidate(ordDir, { "note.txt": "plain\n" });
       mkdirSync(path.dirname(runStateFilePath(ordDir)), { recursive: true });
       writeFileSync(runStateFilePath(ordDir), JSON.stringify({
-        runId: "run-ord", cwd: ord.repoRoot, goal: "ordinary", isGitRepo: true, baseCommit: ord.baseCommit, candidateCommit: ord.candidateCommit, status: "ready_to_apply",
-        steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["note.txt"], verifyRuns: [], spentUsd: 0 }],
+        schemaVersion: 2, runId: "run-ord", cwd: ord.repoRoot, goal: "ordinary", isGitRepo: true, baseCommit: ord.baseCommit, candidateCommit: ord.candidateCommit, verifiedCandidateCommit: ord.candidateCommit, status: "ready_to_apply",
+        steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, commitSha: ord.candidateCommit, changedFiles: ["note.txt"], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 100,
       }));
       const ordNoUi = await dagApply.execute("7a", { action: "apply" }, undefined, undefined, { cwd: ordDir, isProjectTrusted: true, hasUI: false });
@@ -516,6 +516,58 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
       expect(activeTools).toContain("eval");
       expect(activeTools).toContain("bash");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("viewer session_shutdown does not overwrite another active/ready run on disk (N06) and HEAD drift blocks confirm (N04)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-viewer-shutdown-"));
+    try {
+      const { repoRoot, baseCommit, candidateCommit } = initGitCandidate(dir, { "ok.txt": "v1\n" });
+      mkdirSync(path.dirname(runStateFilePath(dir)), { recursive: true });
+      const livePid = process.pid;
+      const runRunning = {
+        schemaVersion: 2, revision: 3, ownerPid: livePid, runId: "run-other", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit,
+        status: "running",
+        steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+        spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 100,
+      };
+      writeFileSync(runStateFilePath(dir), JSON.stringify(runRunning));
+
+      const tools = new Map<string, any>();
+      const handlers = new Map<string, (...args: any[]) => any>();
+      railsExtension({
+        registerTool: (t: any) => tools.set(t.name, t),
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+        getActiveTools: () => ["read", "edit", "write", "bash"],
+        setActiveTools: async () => undefined,
+      });
+      await handlers.get("before_agent_start")!({ reason: "prompt", systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+
+      const readyDisk = {
+        ...runRunning, revision: 6, status: "ready_to_apply", candidateCommit, verifiedCandidateCommit: candidateCommit,
+        steps: [{ ...runRunning.steps[0], status: "passed", commitSha: candidateCommit, changedFiles: ["ok.txt"] }],
+      };
+      writeFileSync(runStateFilePath(dir), JSON.stringify(readyDisk));
+      await handlers.get("session_shutdown")!({}, { cwd: dir, isProjectTrusted: true });
+      const afterShutdown = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
+      expect(afterShutdown.status).toBe("ready_to_apply");
+      expect(afterShutdown.revision).toBe(6);
+      expect(afterShutdown.candidateCommit).toBe(candidateCommit);
+
+      // HEAD drift blocks confirm dialog before showing UI:
+      const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+      writeFileSync(path.join(dir, "other.txt"), "new-commit\n");
+      execFileSync("git", ["add", "other.txt"], { cwd: dir, env: gitEnv });
+      execFileSync("git", ["commit", "-m", "head advance"], { cwd: dir, env: gitEnv });
+      let confirmCalled = 0;
+      const res = await tools.get("dag_apply")!.execute("a1", { action: "apply" }, undefined, undefined, {
+        cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => { confirmCalled += 1; return true; } },
+      });
+      expect(confirmCalled).toBe(0);
+      expect(res.content[0].text).toContain("基线已相对任务启动时前进或切换");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

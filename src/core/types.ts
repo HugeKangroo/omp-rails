@@ -8,7 +8,7 @@ export type TemplateName = (typeof TEMPLATE_NAMES)[number];
 export type StepMode = "read" | "write";
 export type JoinPolicy = "all" | "first_pass";
 export type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
-export type RunStatus = "running" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "failed" | "cancelled";
+export type RunStatus = "running" | "verifying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
 
 export interface RailsSettings {
   mode: RailsMode;
@@ -71,6 +71,7 @@ export interface StepState {
   reportPath?: string;
   error?: string;
   conflictFiles?: string[];
+  baselineIgnoredFiles?: string[];
   decision?: StepDecisionRequest;
   answer?: string;
   decisionHistory?: StepDecisionRecord[];
@@ -99,6 +100,7 @@ export interface RunState {
   isGitRepo: boolean;
   baseCommit?: string;
   candidateCommit?: string;
+  verifiedCandidateCommit?: string;
   candidateWorktree?: string;
   candidateBranch?: string;
   status: RunStatus;

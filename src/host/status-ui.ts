@@ -19,7 +19,9 @@ export function formatStatusLine(mode: RailsMode, run: RunState | null): string 
       : `后台任务待拍板 (${done}/${total}) · 请在对话中回复`;
   }
   if (run.status === "paused") return `后台任务已暂停 (${done}/${total}) · 可随时继续`;
+  if (run.status === "verifying") return `后台改动集成校验中 (${done}/${total}) · 请稍候`;
   if (run.status === "ready_to_apply") return `后台改动已就绪 (${done}/${total}) · 请在对话中回复确认写回或放弃`;
+  if (run.status === "apply_failed") return `写回中断需人工核对 (${done}/${total}) · 请检查工作区`;
   if (run.status === "failed") return `后台任务有阻塞 (${done}/${total}) · 按 Alt+A 看详情`;
   return `后台任务 ${done}/${total} 完成 · ${running} 进行中 · Alt+A 看详情`;
 }

@@ -3,7 +3,10 @@ import { expandTemplateSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
-import { candidateApprovalSig, confirmCandidateApply, formatFileList, resolveVerifiedBudgetAnswer } from "./approval.ts";
+import {
+  checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview,
+  resolveVerifiedBudgetAnswer, type SensitivePreviewRecord,
+} from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
 
@@ -12,10 +15,6 @@ export interface ToolBindingDeps {
   resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
   getTurnState?: () => { epoch: number; turn: number };
 }
-
-interface SensitivePreviewRecord { epoch: number; runId: string; sig: string; turn: number; }
-const previewSig = (run: RunState, sensitive: readonly string[], changed: readonly string[]): string =>
-  `${candidateApprovalSig(run, sensitive, changed)}|${run.updatedAt}`;
 
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
@@ -274,42 +273,22 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
   };
 }
 
-function checkSensitiveApplyBarrier(
-  deps: ToolBindingDeps, repoKey: string, run: RunState,
-  sensitive: readonly string[], changed: readonly string[],
-  previewTurns: Map<string, SensitivePreviewRecord>,
-): string | null {
-  if (!deps.getTurnState || sensitive.length === 0) return null;
-  const { epoch, turn } = deps.getTurnState();
-  const sig = previewSig(run, sensitive, changed);
-  const rec = previewTurns.get(repoKey);
-  const files = formatFileList(sensitive, 15);
-  if (!rec || rec.epoch !== epoch || rec.runId !== run.runId || rec.sig !== sig) {
-    return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，必须先执行 preview 并向用户逐项说明后结束本轮，等待用户下一轮明确同意再 apply。`;
-  }
-  if (turn <= rec.turn) {
-    return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，不可与 preview 在同一轮连续写回。请先向用户展示预览与敏感文件清单并结束本轮，待用户下一轮明确同意后再执行 apply。`;
-  }
-  return null;
-}
-
 function handleApplyPreview(
   deps: ToolBindingDeps, repoKey: string, scheduler: DagScheduler, isTrusted: boolean,
   previewTurns: Map<string, SensitivePreviewRecord>,
 ) {
-  const { run, preview, governance } = scheduler.previewApply(isTrusted);
-  if (deps.getTurnState && run.status === "ready_to_apply" && governance.sensitiveFiles.length > 0) {
-    const { epoch, turn } = deps.getTurnState();
-    const sig = previewSig(run, governance.sensitiveFiles, preview?.changedFiles ?? []);
-    const prev = previewTurns.get(repoKey);
-    if (!prev || prev.epoch !== epoch || prev.runId !== run.runId || prev.sig !== sig) {
-      previewTurns.set(repoKey, { epoch, runId: run.runId, sig, turn });
-    }
-  }
+  const { run, preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
+  recordSensitivePreview(previewTurns, deps.getTurnState?.(), repoKey, run, governance.sensitiveFiles, preview?.changedFiles ?? []);
   const lines = [formatCompactStatus(run)];
+  if (run.status === "verifying") {
+    lines.push("提示：候选改动正在执行集成校验，当前为草稿预览，校验完成前不可写回工作区。");
+  }
   if (governance.sensitiveFiles.length > 0) {
     const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
-    lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${formatFileList(governance.sensitiveFiles, 15)}]${linkNote}，请向用户逐项说明后立即结束本轮，待用户下一轮明确同意后再 apply。`);
+    lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}，请向用户逐项说明后立即结束本轮，待用户下一轮明确同意后再 apply。`);
+  }
+  if (unrestorableFiles.length > 0) {
+    lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
   }
   if (governance.docDriftSummary) lines.push(`文档同步提示：${governance.docDriftSummary}`);
   if (governance.specHint) lines.push(`需求真源提示：${governance.specHint}`);
@@ -317,10 +296,12 @@ function handleApplyPreview(
     lines.push(`改动文件 (${preview.changedFiles.length}): ${formatFileList(preview.changedFiles, 15)}`);
     if (preview.diffStat) lines.push(`变更统计:\n${preview.diffStat}`);
     if (preview.diffPatch) lines.push(`改动详情:\n${preview.diffPatch}`);
+  } else if (run.status === "apply_failed") {
+    lines.push(run.error ?? "上次写回工作区过程中断，请先核对主目录文件与 .omp-rails/last-apply-undo.json。");
   } else {
     lines.push(run.status === "completed" ? "当前计划为只读或零文件改动任务，无需写回工作区。" : "当前计划无待应用的候选改动。");
   }
-  return textResult(lines.join("\n\n"), { sensitiveFiles: governance.sensitiveFiles, changedFiles: preview?.changedFiles ?? [] });
+  return textResult(lines.join("\n\n"), { sensitiveFiles: governance.sensitiveFiles, changedFiles: preview?.changedFiles ?? [], unrestorableFiles });
 }
 
 function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>) {
@@ -343,14 +324,16 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
         if (action === "apply") {
           const cur = scheduler.getRun();
           if (cur?.status === "completed") return textResult("当前计划为只读或零文件改动任务，无需写回工作区。");
+          if (cur?.status === "verifying") return textResult("写回已拦截：候选改动仍在集成校验中，校验完成前不可写回，请等待自动唤醒。", { blocked: true });
+          if (cur?.status === "apply_failed") return textResult(`写回已拦截：${cur.error ?? "上次写回中断，主目录可能已变更，禁止重复写回。"}`, { blocked: true });
           if (cur?.status === "ready_to_apply") {
-            const { preview, governance } = scheduler.previewApply(isTrusted);
+            const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
             const changedFiles = preview?.changedFiles ?? [];
-            const blocked = checkSensitiveApplyBarrier(deps, repoKey, cur, governance.sensitiveFiles, changedFiles, previewTurns);
+            const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), repoKey, cur, governance.sensitiveFiles, changedFiles, previewTurns);
             if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
             if (changedFiles.length > 0) {
               const gate = await confirmCandidateApply({
-                ctx, repoKey, scheduler, cur, isTrusted, changedFiles,
+                ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles,
                 sensitiveFiles: governance.sensitiveFiles, sensitiveLinks: governance.sensitiveLinks, docDriftSummary: governance.docDriftSummary,
               });
               if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
@@ -360,7 +343,10 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
           if (!res.ok) return textResult(`写回失败：${res.error}`);
           previewTurns.delete(repoKey);
           syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
-          return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}；告知用户随时可说“撤回刚才的改动”一键还原，回复时勿提内部工具名）。`);
+          const undoHint = res.unrestorableFiles?.length
+            ? `；注意：${formatFileList(res.unrestorableFiles, 10)} 无法一键自动撤回`
+            : "；告知用户随时可说“撤回刚才的改动”一键还原";
+          return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}${undoHint}，回复时勿提内部工具名）。`);
         }
         if (action === "undo") {
           const res = scheduler.undoLastApply(cwd);
@@ -374,7 +360,10 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
           const run = await scheduler.discardRun();
           previewTurns.delete(repoKey);
           syncHostStatusUi(ctx, settings.mode, run);
-          return textResult(`已放弃候选改动并清理临时现场（runId=${run.runId}）。`);
+          const legacyNote = !run.isGitRepo && run.steps.some((s) => s.mode === "write")
+            ? " 注意：该记录来自旧版非 Git 模式，主目录中可能已有先前直接写入的文件未自动回退，请人工核对文件或 .omp-rails/last-apply-undo.json。"
+            : "";
+          return textResult(`已放弃候选改动并清理临时现场（runId=${run.runId}）。${legacyNote}`);
         }
         return textResult(`未知 action "${action}"。`);
       } catch (err) {

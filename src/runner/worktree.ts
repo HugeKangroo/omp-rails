@@ -101,7 +101,22 @@ export function mergeCommitsIntoWorktree(
   return { ok: true, headSha: head.stdout.trim(), conflictFiles: [] };
 }
 
-export interface CommitStepResult { commitSha?: string; changedFiles: string[]; }
+export interface CommitStepResult { commitSha?: string; changedFiles: string[]; isMergeCommit?: boolean; }
+
+function parseNullPaths(buf: Buffer): string[] {
+  return buf.toString("utf8").split("\0").filter(Boolean).sort();
+}
+
+export function gitBlobExistsAtCommit(repoRoot: string, commitSha: string, relPath: string): boolean {
+  if (!commitSha || !relPath) return false;
+  return runGit(repoRoot, ["cat-file", "-e", `${commitSha}:${relPath}`]).ok;
+}
+
+export function readGitBlobAtCommit(repoRoot: string, commitSha: string, relPath: string): Buffer | null {
+  if (!commitSha || !relPath) return null;
+  const res = runGitBuffer(repoRoot, ["show", `${commitSha}:${relPath}`]);
+  return res.ok ? res.stdout : null;
+}
 
 export function commitStepChanges(
   worktreePath: string,
@@ -113,8 +128,8 @@ export function commitStepChanges(
   if (!add.ok) {
     throw new Error(`Failed to stage step "${stepId}" changes: ${add.stderr.trim()}`);
   }
-  const staged = runGit(worktreePath, ["diff", "--cached", "--name-only", "--no-renames"]);
-  const stagedFiles = staged.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).sort();
+  const staged = runGitBuffer(worktreePath, ["diff", "--cached", "-z", "--name-only", "--no-renames"]);
+  const stagedFiles = staged.ok ? parseNullPaths(staged.stdout) : [];
   const hasMergeHead = runGit(worktreePath, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).ok;
   if (stagedFiles.length > 0 || hasMergeHead) {
     const commit = runGit(worktreePath, ["-c", "commit.gpgsign=false", "commit", "--no-verify", "-m", `omp-rails(${stepId}): ${title}`]);
@@ -124,19 +139,24 @@ export function commitStepChanges(
   }
   const headSha = runGit(worktreePath, ["rev-parse", "HEAD"]).stdout.trim();
   if (baseCommit && headSha && headSha !== baseCommit) {
-    return { commitSha: headSha, changedFiles: listChangedFilesBetween(worktreePath, baseCommit, headSha) };
+    return { commitSha: headSha, changedFiles: listChangedFilesBetween(worktreePath, baseCommit, headSha), ...(hasMergeHead ? { isMergeCommit: true } : {}) };
   }
   if (stagedFiles.length === 0 && !hasMergeHead) return { changedFiles: [] };
-  return { commitSha: headSha || undefined, changedFiles: stagedFiles };
+  return { commitSha: headSha || undefined, changedFiles: stagedFiles, ...(hasMergeHead ? { isMergeCommit: true } : {}) };
 }
 
 const IGNORED_CACHE_PREFIXES = ["node_modules/", ".omp-rails/", ".cache/", "__pycache__/", ".pytest_cache/"];
+const CODE_CONFLICT_MARKER_RE = /^(?:<{7}(?:\s|$)|={7}$|>{7}(?:\s|$)|\|{7}(?:\s|$))/m;
+const MD_CONFLICT_MARKER_RE = /^(?:<{7}(?:\s|$)|>{7}(?:\s|$)|\|{7}(?:\s|$))/m;
 
 export function findUnresolvedConflictFiles(worktreePath: string, files: readonly string[]): string[] {
   const candidates = new Set<string>(files);
-  const unmerged = runGit(worktreePath, ["diff", "--name-only", "--diff-filter=U"]);
+  const unmerged = runGitBuffer(worktreePath, ["diff", "-z", "--name-only", "--diff-filter=U"]);
   if (unmerged.ok) {
-    for (const line of unmerged.stdout.split(/\r?\n/)) if (line.trim()) candidates.add(line.trim());
+    for (const rel of parseNullPaths(unmerged.stdout)) candidates.add(rel);
+  }
+  if (runGit(worktreePath, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).ok) {
+    for (const rel of listDirtyWorkspacePaths(worktreePath)) candidates.add(rel);
   }
   const unresolved: string[] = [];
   for (const rel of candidates) {
@@ -144,7 +164,8 @@ export function findUnresolvedConflictFiles(worktreePath: string, files: readonl
     if (!existsSync(abs)) continue;
     try {
       const body = readFileSync(abs, "utf8");
-      if (/^<{7}(?:\s|$)/m.test(body) && /^={7}$/m.test(body) && /^>{7}(?:\s|$)/m.test(body)) unresolved.push(rel);
+      const re = /\.mdx?$/i.test(rel) ? MD_CONFLICT_MARKER_RE : CODE_CONFLICT_MARKER_RE;
+      if (re.test(body)) unresolved.push(rel);
     } catch (err) { void err; }
   }
   return unresolved.sort();
@@ -160,13 +181,10 @@ export function isWorktreeCleanAt(worktreePath: string, expectedHeadSha?: string
 }
 
 export function listIgnoredUntrackedFiles(worktreePath: string): string[] {
-  const res = runGit(worktreePath, ["ls-files", "--others", "--ignored", "--exclude-standard"]);
+  const res = runGitBuffer(worktreePath, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]);
   if (!res.ok) return [];
-  return res.stdout
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((f) => Boolean(f) && !IGNORED_CACHE_PREFIXES.some((p) => f === p.slice(0, -1) || f.startsWith(p)))
-    .sort();
+  return parseNullPaths(res.stdout)
+    .filter((f) => !IGNORED_CACHE_PREFIXES.some((p) => f === p.slice(0, -1) || f.startsWith(p)));
 }
 
 export function commitExists(repoRoot: string, sha: string): boolean {
@@ -174,9 +192,9 @@ export function commitExists(repoRoot: string, sha: string): boolean {
 }
 
 export function listChangedFilesBetween(cwd: string, baseCommit: string, headCommit: string): string[] {
-  const names = runGit(cwd, ["diff", "--name-only", "--no-renames", baseCommit, headCommit]);
+  const names = runGitBuffer(cwd, ["diff", "-z", "--name-only", "--no-renames", baseCommit, headCommit]);
   if (!names.ok) return [];
-  return names.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).sort();
+  return parseNullPaths(names.stdout);
 }
 
 export interface CandidatePreview { changedFiles: string[]; diffStat: string; diffPatch: string; truncated: boolean; }
@@ -212,6 +230,15 @@ function listDirtyWorkspacePaths(repoRoot: string): Set<string> {
 export interface PreparedApplyCandidate { ok: boolean; appliedFiles: string[]; patch?: Buffer; error?: string; }
 
 export function prepareApplyCandidate(repoRoot: string, baseCommit: string, candidateCommit: string): PreparedApplyCandidate {
+  const headRes = runGit(repoRoot, ["rev-parse", "HEAD"]);
+  const currentHead = headRes.ok ? headRes.stdout.trim() : "";
+  if (!currentHead || currentHead !== baseCommit) {
+    return {
+      ok: false,
+      appliedFiles: [],
+      error: `当前仓库基线已变更（任务基线 ${baseCommit.slice(0, 8)}，当前 HEAD ${currentHead ? currentHead.slice(0, 8) : "未知"}），候选改动仅在旧基线上校验过，已阻止直接写回。请基于最新代码重新验证或先放弃。`,
+    };
+  }
   const appliedFiles = listChangedFilesBetween(repoRoot, baseCommit, candidateCommit);
   if (appliedFiles.length === 0) return { ok: true, appliedFiles: [], patch: Buffer.alloc(0) };
 

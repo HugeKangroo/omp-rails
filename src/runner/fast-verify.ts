@@ -67,13 +67,14 @@ function parseRule(raw: unknown, index: number, cwd: string): FastVerifyRule | n
   return { id, command, timeoutSec, ...(when ? { when } : {}), ...(label ? { label } : {}) };
 }
 
-export function loadProjectFastVerifyRules(
+export function loadProjectFastVerifyRulesStrict(
   cwd: string,
   isProjectTrusted: boolean,
   onWarning?: (msg: string) => void,
-): FastVerifyRule[] {
-  if (!isProjectTrusted) return [];
+): { rules: FastVerifyRule[]; error?: string } {
+  if (!isProjectTrusted) return { rules: [] };
   let rules: FastVerifyRule[] | undefined;
+  let configError: string | undefined;
   for (const file of collectProjectOverrideFiles(cwd)) {
     if (!pathStat(file)) continue;
     const root = path.dirname(path.dirname(file));
@@ -86,13 +87,37 @@ export function loadProjectFastVerifyRules(
     const raw = settings?.[PLUGIN_NAME]?.fastVerifyCommands;
     if (raw === undefined) continue;
     if (!Array.isArray(raw)) {
-      onWarning?.(`Ignored fastVerifyCommands in ${file}: expected array.`);
+      configError = `项目配置 ${file} 中的 fastVerifyCommands 格式无效（须为数组）。`;
+      rules = [];
       continue;
     }
-    const valid = raw.map((item, idx) => parseRule(item, idx, root)).filter((r): r is FastVerifyRule => r !== null);
-    rules = valid.slice(0, MAX_PROJECT_RULES);
+    if (raw.length > MAX_PROJECT_RULES) {
+      configError = `项目配置 fastVerifyCommands 数量 (${raw.length}) 超过上限 (${MAX_PROJECT_RULES})，已拒绝静默跳过多余校验。`;
+      rules = [];
+      continue;
+    }
+    const parsed: FastVerifyRule[] = [];
+    configError = undefined;
+    for (let idx = 0; idx < raw.length; idx += 1) {
+      const item = parseRule(raw[idx], idx, root);
+      if (!item) {
+        configError = `项目配置 fastVerifyCommands 第 ${idx + 1} 条规则格式无效，已拒绝静默跳过。`;
+        parsed.length = 0;
+        break;
+      }
+      parsed.push(item);
+    }
+    rules = parsed;
   }
-  return rules ?? [];
+  return { rules: rules ?? [], ...(configError ? { error: configError } : {}) };
+}
+
+export function loadProjectFastVerifyRules(
+  cwd: string,
+  isProjectTrusted: boolean,
+  onWarning?: (msg: string) => void,
+): FastVerifyRule[] {
+  return loadProjectFastVerifyRulesStrict(cwd, isProjectTrusted, onWarning).rules;
 }
 
 function trimTail(raw: string): string {
@@ -186,18 +211,19 @@ export function formatFastVerifyFailure(failed: FastVerifyFailure): string {
 
 export interface RunFastVerifyInput {
   cwd: string; configCwd?: string; isProjectTrusted: boolean; changedFiles: readonly string[];
-  extraCommands?: readonly string[]; rules?: readonly FastVerifyRule[]; signal?: AbortSignal;
+  extraCommands?: readonly string[]; maxExtraRules?: number; rules?: readonly FastVerifyRule[]; signal?: AbortSignal;
 }
 
 export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<FastVerifyOutcome> {
   if (!input.isProjectTrusted) return { ok: true, ran: [] };
 
   const baselineCwd = input.configCwd ?? input.cwd;
+  const maxExtra = input.maxExtraRules ?? MAX_EXTRA_RULES;
   const rawExtra = (input.extraCommands ?? []).map((cmd) => (typeof cmd === "string" ? cmd.trim() : "")).filter(Boolean);
-  if (rawExtra.length > MAX_EXTRA_RULES) {
+  if (rawExtra.length > maxExtra) {
     return {
       ok: false, ran: [],
-      failed: { id: "verify-limit", command: rawExtra[MAX_EXTRA_RULES]!, exitCode: 1, timedOut: false, outputTail: `附加校验命令数量 (${rawExtra.length}) 超过上限 (${MAX_EXTRA_RULES})，已拒绝静默跳过多余校验。` },
+      failed: { id: "verify-limit", command: rawExtra[maxExtra]!, exitCode: 1, timedOut: false, outputTail: `附加校验命令数量 (${rawExtra.length}) 超过上限 (${maxExtra})，已拒绝静默跳过多余校验。` },
     };
   }
   const extraRules: FastVerifyRule[] = [];
@@ -211,7 +237,18 @@ export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<Fa
 
   const changed = input.changedFiles.map(normalizeRelPath).filter(Boolean);
   if (changed.length === 0 && extraRules.length === 0) return { ok: true, ran: [] };
-  const projectRules = changed.length > 0 ? (input.rules ?? loadProjectFastVerifyRules(baselineCwd, true)) : [];
+  let projectRules: readonly FastVerifyRule[] = [];
+  if (changed.length > 0) {
+    if (input.rules) {
+      projectRules = input.rules;
+    } else {
+      const loaded = loadProjectFastVerifyRulesStrict(baselineCwd, true);
+      if (loaded.error) {
+        return { ok: false, ran: [], failed: { id: "verify-config", command: "fastVerifyCommands", exitCode: 1, timedOut: false, outputTail: loaded.error } };
+      }
+      projectRules = loaded.rules;
+    }
+  }
   const dueRules = [...extraRules, ...projectRules.filter((r) => !r.when || changed.some((f) => matchesGlobList(f, r.when!)))];
   if (dueRules.length === 0) return { ok: true, ran: [] };
 

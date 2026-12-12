@@ -143,8 +143,8 @@ async function verifyAndReviewWriteStep(
 ): Promise<{ passed: boolean; feedback: string; aborted?: boolean; budgetPaused?: boolean; fatal?: boolean }> {
   step.reviewResult = undefined;
   step.verifyRuns = [];
-  if (step.conflictFiles?.length) {
-    const unresolved = findUnresolvedConflictFiles(workDir, step.conflictFiles);
+  if (step.conflictFiles?.length || step.allowConflictWorktree) {
+    const unresolved = findUnresolvedConflictFiles(workDir, step.conflictFiles ?? []);
     if (unresolved.length > 0) {
       return {
         passed: false,
@@ -155,7 +155,7 @@ async function verifyAndReviewWriteStep(
   const committed = commitStepChanges(workDir, step.id, step.title, step.baseCommit);
   const changedFiles = committed.changedFiles;
   step.changedFiles = changedFiles;
-  step.commitSha = changedFiles.length > 0 ? committed.commitSha : undefined;
+  step.commitSha = (changedFiles.length > 0 || committed.isMergeCommit) ? committed.commitSha : undefined;
   step.conflictFiles = undefined;
 
   if (changedFiles.length === 0) {
@@ -194,27 +194,25 @@ async function verifyAndReviewWriteStep(
     if (isBudgetExceeded(run)) return { passed: false, feedback: "", budgetPaused: true };
     const reviewDiff = step.baseCommit && step.commitSha
       ? buildCandidatePreview(workDir, step.baseCommit, step.commitSha)
-      : null;
-    if (reviewDiff) {
-      lane?.setActivity(`${step.title}: 独立盲审中`);
-      const rev = runtime.reviewStep
-        ? await runtime.reviewStep({
-            step, workDir, repoRoot: run.cwd, diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch,
-            truncated: reviewDiff.truncated, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
-          })
-        : await runBlindReview({
-            pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, step, workDir,
-            repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted,
-            diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch, truncated: reviewDiff.truncated,
-            verifyRuns: step.verifyRuns, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
-          });
-      step.reviewResult = rev.result;
-      step.spentUsd += rev.usage.costUsd;
-      run.spentUsd += rev.usage.costUsd;
-      if (isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
-      if (!rev.result.passed) {
-        return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, fatal: rev.infraError === true };
-      }
+      : { diffStat: "(no tracked file changes)", diffPatch: "(empty diff — zero tracked file modifications)", truncated: false };
+    lane?.setActivity(`${step.title}: 独立盲审中`);
+    const rev = runtime.reviewStep
+      ? await runtime.reviewStep({
+          step, workDir, repoRoot: run.cwd, diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch,
+          truncated: reviewDiff.truncated, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
+        })
+      : await runBlindReview({
+          pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, step, workDir,
+          repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted,
+          diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch, truncated: reviewDiff.truncated,
+          verifyRuns: step.verifyRuns, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
+        });
+    step.reviewResult = rev.result;
+    step.spentUsd += rev.usage.costUsd;
+    run.spentUsd += rev.usage.costUsd;
+    if (isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
+    if (!rev.result.passed) {
+      return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, fatal: rev.infraError === true };
     }
   }
   return { passed: true, feedback: "" };
@@ -237,7 +235,10 @@ export async function runStepPipeline(input: {
     .map((id) => run.steps.find((s) => s.id === id))
     .filter((s): s is StepState => Boolean(s && s.status === "passed" && !s.supersededByFirstPass && s.summary))
     .map((s) => ({ id: s.id, title: s.title, summary: s.summary! }));
-  const baselineIgnored = step.mode === "write" ? new Set(listIgnoredUntrackedFiles(workDir)) : new Set<string>();
+  if (step.mode === "write" && step.baselineIgnoredFiles === undefined) {
+    step.baselineIgnoredFiles = listIgnoredUntrackedFiles(workDir);
+  }
+  const baselineIgnored = new Set<string>(step.baselineIgnoredFiles ?? []);
 
   let repairFeedback: string | undefined;
 
@@ -279,8 +280,15 @@ export async function runStepPipeline(input: {
       return;
     }
     if (step.mode === "read") {
+      if (!turn.assistantText.trim()) {
+        step.status = "failed";
+        step.error = "只读步骤返回了空内容，未产出有效结论。";
+        step.finishedAt = Date.now();
+        persist();
+        return;
+      }
       step.status = "passed";
-      step.summary = offloadStepSummary(run, step, turn.assistantText || `${step.title} 已完成。`);
+      step.summary = offloadStepSummary(run, step, turn.assistantText);
       step.finishedAt = Date.now();
       persist();
       return;

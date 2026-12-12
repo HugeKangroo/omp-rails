@@ -9,9 +9,12 @@ export function shouldTriggerBlindReview(input: {
   changedFiles: readonly string[];
   workDir?: string;
 }): boolean {
-  if (input.step.mode !== "write" || input.changedFiles.length === 0) return false;
-  if (input.step.review === true) return true;
+  if (input.step.mode !== "write") return false;
   const policy = getRigorPolicy(input.settings.rigor);
+  if (input.changedFiles.length === 0) {
+    return input.step.review === true || policy.blindReviewMode === "always" || Boolean(input.step.acceptance?.length);
+  }
+  if (input.step.review === true) return true;
   if (policy.blindReviewMode === "always") return true;
   const roots = input.workDir ? collectGovernanceSymlinkRoots(input.workDir) : [];
   const hasSensitive = input.changedFiles.some((f) =>
@@ -35,10 +38,14 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   const cleanedLines = lines.map(stripMarkdownDecorators);
   const explicitMatches = cleanedLines.filter((l) => /^VERDICT\s*:\s*(?:PASS|FAIL)\b/i.test(l));
   const standaloneMatches = cleanedLines.filter((l) => /^(?:PASS|FAIL)$/i.test(l));
-  const verdictLine = explicitMatches.at(-1) ?? standaloneMatches.at(-1) ?? cleanedLines[0]!;
-  const hasExplicitFail = explicitMatches.some((l) => /^VERDICT\s*:\s*FAIL\b/i.test(l));
+  const allVerdicts = [...explicitMatches, ...standaloneMatches];
+  const hasAnyFail = allVerdicts.some((l) => /^(?:VERDICT\s*:\s*)?FAIL\b/i.test(l));
+  const hasAnyPass = allVerdicts.some((l) => /^(?:VERDICT\s*:\s*)?PASS\b/i.test(l));
+  const verdictLine = (hasAnyFail && hasAnyPass)
+    ? "盲审结论存在矛盾 (PASS/FAIL)"
+    : (explicitMatches.at(-1) ?? standaloneMatches.at(-1) ?? cleanedLines[0]!);
 
-  const isExactPass = !hasExplicitFail
+  const isExactPass = !hasAnyFail
     && /^(?:VERDICT\s*:\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(verdictLine)
     && !/\bFAIL\b/i.test(verdictLine);
 

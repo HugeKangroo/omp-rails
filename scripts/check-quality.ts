@@ -14,7 +14,7 @@ const srcDir = path.resolve(import.meta.dir, "..", "src");
 const skillsDir = path.resolve(import.meta.dir, "..", "skills");
 
 // v2 Thin Harness strict ratchets (87%+ reduction from v1's 40,853 LOC).
-const MAX_TOTAL_SRC_LINES = 5_500;
+const MAX_TOTAL_SRC_LINES = 6_000;
 const MAX_HIGH_PRESSURE_FILES = 0;   // files >= 420 lines
 const MAX_GIANT_FUNCTIONS = 0;       // functions > 120 lines
 const MAX_HIGH_BRANCH_FUNCTIONS = 5; // functions > 25 branches

@@ -192,7 +192,7 @@ function collectNeededByOthers(
   byId: ReadonlyMap<string, StepState>,
 ): Set<string> {
   const roots = steps
-    .filter((s) => s.id !== readyStepId && !loserBranch.has(s.id) && !s.supersededByFirstPass && s.status !== "cancelled" && s.status !== "skipped")
+    .filter((s) => s.id !== readyStepId && !loserBranch.has(s.id) && !s.supersededByFirstPass && s.status !== "cancelled")
     .map((s) => s.id);
   const seen = new Set<string>();
   const stack = [...roots];
@@ -300,8 +300,8 @@ export function projectRunStatus(steps: readonly StepState[], budgetPaused = fal
   if (steps.some((s) => s.status === "pending")) return "running";
   const recoveredIds = new Set<string>();
   for (const s of steps) {
-    if (s.status === "passed" && !s.supersededByFirstPass) {
-      for (const dep of s.dependsOn) recoveredIds.add(dep);
+    if (s.status === "passed" && !s.supersededByFirstPass && s.join === "first_pass") {
+      for (const sup of findSupersededSiblings(s, steps)) recoveredIds.add(sup.id);
     }
   }
   if (steps.some((s) => s.status === "failed" && !s.supersededByFirstPass && !recoveredIds.has(s.id))) return "failed";

@@ -366,4 +366,32 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       rmSync(outside, { recursive: true, force: true });
     }
   });
+
+  test("detects docs/spec dir symlink and nested sub/AGENTS.md symlink targets (N05)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-n05-"));
+    try {
+      const { shouldTriggerBlindReview } = await import("../../src/runner/blind-review.ts");
+      mkdirSync(path.join(dir, "docs"), { recursive: true });
+      mkdirSync(path.join(dir, "reqs"), { recursive: true });
+      mkdirSync(path.join(dir, "sub"), { recursive: true });
+      writeFileSync(path.join(dir, "reqs", "r1.md"), "# Req 1\n");
+      writeFileSync(path.join(dir, "nested-rules.md"), "# Sub rules\n");
+      symlinkSync("../reqs", path.join(dir, "docs", "spec"));
+      symlinkSync("../nested-rules.md", path.join(dir, "sub", "AGENTS.md"));
+
+      const gov1 = inspectChangedGovernance({ cwd: dir, changedFiles: ["reqs/r1.md"], isProjectTrusted: true });
+      expect(gov1.sensitiveFiles).toContain("reqs/r1.md");
+      expect(gov1.sensitiveLinks).toContain("docs/spec -> reqs/r1.md");
+
+      const gov2 = inspectChangedGovernance({ cwd: dir, changedFiles: ["nested-rules.md"], isProjectTrusted: true });
+      expect(gov2.sensitiveFiles).toContain("nested-rules.md");
+      expect(gov2.sensitiveLinks).toContain("sub/AGENTS.md -> nested-rules.md");
+
+      const step: any = { id: "w", title: "W", goal: "G", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step, changedFiles: ["reqs/r1.md"], workDir: dir })).toBe(true);
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step, changedFiles: ["nested-rules.md"], workDir: dir })).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

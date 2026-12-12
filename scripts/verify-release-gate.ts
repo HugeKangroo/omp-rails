@@ -917,12 +917,19 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
   console.log("  ✓ Scenario 9: headless --no-ui blocks apply fail-closed (V08) & non-Git allows read-only while blocking writes");
 }
 
-// Scenario 10: Integrated candidate fastVerify failure (V01) & real cross-process crash recovery (S07/S08).
+// Scenario 10: Integrated candidate fastVerify failure + N01 verifying barrier & real cross-process crash recovery (S07/S08).
 async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
+  let earlyConfirmCalls = 0;
+  let blockedDuringVerifying = false;
   await runOmpScenario({
     name: "s10-v01",
     mode: "assist",
     rigor: "fast",
+    withUI: true,
+    onUiRequest() {
+      earlyConfirmCalls += 1;
+      return { confirmed: true };
+    },
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
@@ -933,21 +940,32 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
         return sseToolCall("cb", "write", { path: "b.txt", content: "B\n" });
       }
       if (isBgWakeup(last)) return sseText("收到并行任务完成通知。");
-      if (last?.role === "tool") return sseText("并行任务已启动。");
-      if (msgText(last ?? {}).includes("并行执行两个互斥分支")) {
+      if (last?.role === "tool") {
+        if (msgText(last).includes("集成校验中")) blockedDuringVerifying = true;
+        return sseText("已处理。");
+      }
+      const prompt = msgText(last ?? {});
+      if (prompt.includes("并行执行两个互斥分支")) {
+        const mutex = "if [ -f a.txt ] && [ -f b.txt ]; then sleep 2; exit 17; fi";
         return sseToolCall("m-v01", "dag_run", {
           goal: "Parallel mutually incompatible edits",
           steps: [
-            { id: "a", title: "Branch A", goal: "Branch A writes a.txt", mode: "write", review: false, verify: ["test ! -f a.txt || test ! -f b.txt"] },
-            { id: "b", title: "Branch B", goal: "Branch B writes b.txt", mode: "write", review: false, verify: ["test ! -f a.txt || test ! -f b.txt"] },
+            { id: "a", title: "Branch A", goal: "Branch A writes a.txt", mode: "write", review: false, verify: [mutex] },
+            { id: "b", title: "Branch B", goal: "Branch B writes b.txt", mode: "write", review: false, verify: [mutex] },
           ],
         });
       }
+      if (prompt.includes("现在立即写回")) return sseToolCall("m-early-apply", "dag_apply", { action: "apply" });
       return sseText("收到。");
     },
     async drive({ send, waitForNext, waitForState, cwd }) {
-      const s1 = waitForNext((e) => e.type === "session_settled", "v01 start settled");
+      const s1 = waitForNext((e) => e.type === "session_settled", "v01 start + verify settled");
       await send({ type: "prompt", id: "p-v01", message: "并行执行两个互斥分支" });
+      await waitForState(() => {
+        const p = path.join(cwd, ".omp-rails", "active-run.json");
+        return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "verifying";
+      }, "entered verifying state");
+      await send({ type: "prompt", id: "p-early-apply", message: "现在立即写回" });
       await Promise.all([
         s1,
         waitForState(() => {
@@ -956,6 +974,10 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
         }, "integrated verify failed"),
       ]);
       const st = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
+      assert.equal(earlyConfirmCalls, 0, "apply during verifying must never open confirm dialog (N01)");
+      assert.equal(blockedDuringVerifying, true, "apply during verifying must be explicitly blocked (N01)");
+      assert.equal(existsSync(path.join(cwd, "a.txt")), false, "failed candidate must never land a.txt");
+      assert.equal(existsSync(path.join(cwd, "b.txt")), false, "failed candidate must never land b.txt");
       assert.equal(st.status, "failed", "integrated candidate failing fastVerify must fail the run (V01)");
       assert.equal(st.candidateCommit, undefined, "failed integrated verification must clear candidateCommit");
       assert.ok(String(st.error ?? "").includes("集成复验失败"), `expected integrated verify failure reason, got: ${st.error}`);

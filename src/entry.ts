@@ -219,7 +219,7 @@ export default function railsExtension(pi: any): void {
     syncHostStatusUi(ctx, "off", null);
     const waitList: Promise<void>[] = [];
     for (const scheduler of schedulers.values()) {
-      if (scheduler.getRun()?.status === "running") { try { scheduler.pauseRun(); } catch (err) { void err; } }
+      if (scheduler.hasOwnedActiveRun()) { try { scheduler.pauseRun(); } catch (err) { void err; } }
       waitList.push(scheduler.waitForIdle());
     }
     if (waitList.length === 0) return;

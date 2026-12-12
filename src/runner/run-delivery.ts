@@ -1,0 +1,249 @@
+import { existsSync } from "node:fs";
+import { collectTerminalWriteSteps, projectRunStatus } from "../core/dag-graph.ts";
+import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
+import { invalidateKnowledgeAuditCache } from "../core/knowledge-audit.ts";
+import type { RunState } from "../core/types.ts";
+import { formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
+import {
+  capturePreApplyBackups, listUnrestorableUndoFiles, removeUndoRecord, restoreLastApplyUndo,
+  saveApplyUndoRecord, type RestoreUndoResult,
+} from "./fs-diff.ts";
+import {
+  clearRunCandidate, collectRunBranches, formatDeliveryReport, isRunActive, RUN_SCHEMA_VERSION,
+} from "./run-store.ts";
+import {
+  applyPreparedPatch, buildCandidatePreview, cleanupRunWorktrees, commitExists, createStepWorktree,
+  inspectGitRepo, isWorktreeCleanAt, listChangedFilesBetween, mergeCommitsIntoWorktree,
+  prepareApplyCandidate, removeStepWorktree, type CandidatePreview,
+} from "./worktree.ts";
+
+export interface ApplyPreviewResult {
+  run: RunState;
+  preview: CandidatePreview | null;
+  governance: GovernanceHighlight;
+  unrestorableFiles: string[];
+}
+
+export interface IntegratedVerifyResult {
+  ok: boolean;
+  reason?: string;
+}
+
+function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string, fullChanged: readonly string[]): boolean {
+  if (run.schemaVersion !== RUN_SCHEMA_VERSION || !run.baseCommit) return false;
+  const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
+  if (passedWrites.length !== 1) return false;
+  const only = passedWrites[0]!;
+  if (only.commitSha !== candidateCommit || only.baseCommit !== run.baseCommit) return false;
+  return only.changedFiles.length === fullChanged.length && only.changedFiles.every((f, i) => f === fullChanged[i]);
+}
+
+export function integrateSettledRun(run: RunState): void {
+  const projected = projectRunStatus(run.steps, run.budgetPaused === true);
+  run.status = projected;
+  if (projected === "ready_to_apply" && run.isGitRepo) {
+    const terminalWrites = collectTerminalWriteSteps(run.steps);
+    if (terminalWrites.length === 0) {
+      run.status = "completed";
+    } else if (terminalWrites.some((t) => !t.commitSha || !commitExists(run.cwd, t.commitSha))) {
+      clearRunCandidate(run);
+      run.status = "failed";
+      run.error = "候选提交重建失败：部分已完成写步骤的 Git 提交已缺失，已阻断写回并保留现场供排查。";
+    } else {
+      let candidateCommit: string | undefined;
+      let candidateBranch: string | undefined;
+      let candidateWorktree: string | undefined;
+      if (terminalWrites.length === 1) {
+        const only = terminalWrites[0]!;
+        candidateCommit = only.commitSha;
+        candidateBranch = only.branchName;
+        candidateWorktree = only.worktreePath;
+      } else {
+        const wt = createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId: "_integrate", baseCommit: terminalWrites[0]!.commitSha! });
+        const merged = mergeCommitsIntoWorktree(wt.worktreePath, terminalWrites.slice(1).map((t) => t.commitSha!));
+        if (!merged.ok) {
+          removeStepWorktree(run.cwd, wt.worktreePath, wt.branchName);
+          clearRunCandidate(run);
+          run.status = "failed";
+          run.error = `并行改动合并发生冲突（${merged.conflictFiles.join(", ")}），可追加依赖这两个分支的写步骤解决冲突，或请用户裁定。`;
+        } else {
+          candidateCommit = merged.headSha;
+          candidateBranch = wt.branchName;
+          candidateWorktree = wt.worktreePath;
+        }
+      }
+      if (candidateCommit && run.status !== "failed") {
+        const fullChanged = run.baseCommit ? listChangedFilesBetween(run.cwd, run.baseCommit, candidateCommit) : [];
+        if (run.baseCommit && fullChanged.length === 0) {
+          if (candidateBranch?.endsWith("/_integrate")) removeStepWorktree(run.cwd, candidateWorktree, candidateBranch);
+          clearRunCandidate(run);
+          run.status = "completed";
+        } else {
+          run.candidateCommit = candidateCommit;
+          run.candidateBranch = candidateBranch;
+          run.candidateWorktree = candidateWorktree;
+          if (isAlreadyFullyVerifiedSingleStep(run, candidateCommit, fullChanged)) {
+            run.verifiedCandidateCommit = candidateCommit;
+            run.status = "ready_to_apply";
+          } else {
+            run.verifiedCandidateCommit = undefined;
+            run.status = "verifying";
+          }
+        }
+      }
+    }
+  }
+  if (run.isGitRepo && (run.status === "completed" || run.status === "cancelled")) {
+    cleanupRunWorktrees(run.cwd, run.runId, collectRunBranches(run));
+    clearRunCandidate(run);
+  }
+  run.summary = formatDeliveryReport(run);
+}
+
+export async function verifyIntegratedCandidate(
+  run: RunState,
+  options: {
+    isProjectTrusted: boolean;
+    signal?: AbortSignal;
+    verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
+  },
+): Promise<IntegratedVerifyResult> {
+  if (run.status !== "verifying" || !run.isGitRepo || !run.baseCommit || !run.candidateCommit) {
+    return { ok: false, reason: "候选提交缺少集成校验所需的基线或提交信息。" };
+  }
+  const changedFiles = listChangedFilesBetween(run.cwd, run.baseCommit, run.candidateCommit);
+  const extraCommands = [...new Set(
+    run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass).flatMap((s) => s.verify ?? []),
+  )];
+  const configCwd = run.launchCwd ?? run.cwd;
+  let verifyDir = run.candidateWorktree && existsSync(run.candidateWorktree) ? run.candidateWorktree : "";
+  let tempWt: { worktreePath: string; branchName: string } | null = null;
+  if (!verifyDir) {
+    const wt = createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId: "_verify", baseCommit: run.candidateCommit });
+    verifyDir = wt.worktreePath;
+    tempWt = { worktreePath: wt.worktreePath, branchName: wt.branchName };
+  }
+  try {
+    const res = options.verifyStep
+      ? await options.verifyStep({ cwd: verifyDir, configCwd, changedFiles, extraCommands, signal: options.signal })
+      : await runFastVerifyChecks({ cwd: verifyDir, configCwd, isProjectTrusted: options.isProjectTrusted, changedFiles, extraCommands, maxExtraRules: 25, signal: options.signal });
+    const dirtyAfterVerify = res.ok && !isWorktreeCleanAt(verifyDir, run.candidateCommit);
+    if (res.ok && !dirtyAfterVerify) return { ok: true };
+    const reason = dirtyAfterVerify
+      ? "集成复验期间修改了工作树文件，验证内容与交付快照不一致，已阻止写回。"
+      : `候选合并后的集成复验失败：${res.failed ? formatFastVerifyFailure(res.failed) : "验证未通过"}`;
+    return { ok: false, reason };
+  } finally {
+    if (tempWt) removeStepWorktree(run.cwd, tempWt.worktreePath, tempWt.branchName);
+  }
+}
+
+export function cleanupCancelledRunArtifacts(run: RunState): void {
+  if (!run.isGitRepo) return;
+  cleanupRunWorktrees(run.cwd, run.runId, collectRunBranches(run));
+  clearRunCandidate(run);
+}
+
+export function cleanupCancelledStepWorktrees(run: RunState, targets: readonly RunState["steps"][number][]): void {
+  if (!run.isGitRepo) return;
+  for (const step of targets) {
+    if (step.status !== "cancelled" || !step.worktreePath) continue;
+    removeStepWorktree(run.cwd, step.worktreePath, step.branchName);
+    step.worktreePath = undefined;
+    step.branchName = undefined;
+    step.commitSha = undefined;
+  }
+}
+
+export function applyIntegratedVerifyOutcome(run: RunState, expectedCandidate: string, check: IntegratedVerifyResult): void {
+  if (check.ok) {
+    run.verifiedCandidateCommit = expectedCandidate;
+    run.status = "ready_to_apply";
+    run.error = undefined;
+  } else {
+    if (run.candidateBranch?.endsWith("/_integrate")) removeStepWorktree(run.cwd, run.candidateWorktree, run.candidateBranch);
+    clearRunCandidate(run);
+    run.status = "failed";
+    run.error = check.reason ?? "集成复验失败。";
+  }
+  run.summary = formatDeliveryReport(run);
+}
+
+export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean): ApplyPreviewResult {
+  const canPreview = run.status !== "applied" && run.status !== "cancelled" && run.status !== "apply_failed"
+    && run.isGitRepo && Boolean(run.baseCommit) && Boolean(run.candidateCommit);
+  const preview = canPreview ? buildCandidatePreview(run.cwd, run.baseCommit!, run.candidateCommit!) : null;
+  const governance = inspectChangedGovernance({
+    cwd: run.launchCwd ?? run.cwd,
+    inspectRoot: run.candidateWorktree && existsSync(run.candidateWorktree) ? run.candidateWorktree : run.cwd,
+    changedFiles: preview?.changedFiles ?? [],
+    isProjectTrusted,
+  });
+  const unrestorableFiles = preview?.changedFiles.length
+    ? listUnrestorableUndoFiles(run.cwd, preview.changedFiles, run.baseCommit)
+    : [];
+  return { run, preview, governance, unrestorableFiles };
+}
+
+export function executeRunApply(run: RunState): { ok: boolean; appliedFiles: string[]; unrestorableFiles?: string[]; error?: string } {
+  if (run.status === "completed") return { ok: true, appliedFiles: [] };
+  if (run.status === "verifying") return { ok: false, appliedFiles: [], error: "候选改动仍在集成校验中，校验完成前不可写回。" };
+  if (run.status === "apply_failed") {
+    return { ok: false, appliedFiles: [], error: "上次写回过程中断，主目录可能已部分变更，请先核对文件状态，禁止重复写回。" };
+  }
+  if (run.status !== "ready_to_apply") return { ok: false, appliedFiles: [], error: `当前计划状态为 ${run.status}，尚未达到可应用状态。` };
+  if (!run.isGitRepo) return { ok: false, appliedFiles: [], error: "非 Git 目录不支持后台候选写回。" };
+  if (!run.baseCommit || !run.candidateCommit) {
+    if (collectTerminalWriteSteps(run.steps).length > 0) {
+      return { ok: false, appliedFiles: [], error: "候选提交尚未完成集成重建，请先执行 resume 恢复并复验后再写回。" };
+    }
+    cleanupRunWorktrees(run.cwd, run.runId, collectRunBranches(run));
+    clearRunCandidate(run);
+    run.status = "applied";
+    run.appliedFiles = [];
+    invalidateKnowledgeAuditCache(run.cwd);
+    return { ok: true, appliedFiles: [] };
+  }
+  if (run.schemaVersion !== RUN_SCHEMA_VERSION || run.verifiedCandidateCommit !== run.candidateCommit) {
+    return { ok: false, appliedFiles: [], error: "候选提交尚未完成现行版本的集成复验，请先执行 resume 复验后再确认写回。" };
+  }
+  const prepared = prepareApplyCandidate(run.cwd, run.baseCommit, run.candidateCommit);
+  if (!prepared.ok) return { ok: false, appliedFiles: [], error: prepared.error };
+  const unrestorableFiles = listUnrestorableUndoFiles(run.cwd, prepared.appliedFiles, run.baseCommit);
+  const preBackups = capturePreApplyBackups(run.cwd, prepared.appliedFiles, { baseCommit: run.baseCommit });
+  const meta = { runId: run.runId, baseCommit: run.baseCommit, candidateCommit: run.candidateCommit };
+  saveApplyUndoRecord(run.cwd, meta, preBackups, false);
+  const applied = applyPreparedPatch(run.cwd, prepared.patch!);
+  if (!applied.ok) { removeUndoRecord(run.cwd); return { ok: false, appliedFiles: [], error: applied.error }; }
+  try {
+    saveApplyUndoRecord(run.cwd, meta, preBackups, true);
+    cleanupRunWorktrees(run.cwd, run.runId, collectRunBranches(run));
+    clearRunCandidate(run);
+    run.status = "applied";
+    run.appliedFiles = prepared.appliedFiles;
+    invalidateKnowledgeAuditCache(run.cwd);
+    return { ok: true, appliedFiles: prepared.appliedFiles, ...(unrestorableFiles.length > 0 ? { unrestorableFiles } : {}) };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    clearRunCandidate(run);
+    run.status = "apply_failed";
+    run.appliedFiles = prepared.appliedFiles;
+    run.error = `补丁已写入工作区（涉及 ${prepared.appliedFiles.join(", ")}），但写后指纹或清理发生异常（${detail}）。主目录已实际变更，请核对文件与 .omp-rails/last-apply-undo.json，切勿重复写回。`;
+    run.summary = formatDeliveryReport(run);
+    invalidateKnowledgeAuditCache(run.cwd);
+    return { ok: false, appliedFiles: prepared.appliedFiles, error: run.error };
+  }
+}
+
+export function executeRunUndo(run: RunState | null, cwd?: string): RestoreUndoResult {
+  if (isRunActive(run)) {
+    return { ok: false, restoredFiles: [], skippedFiles: [], driftedFiles: [], error: "当前仍有进行中或暂停的任务计划，请先取消或放弃后再撤回。" };
+  }
+  const targetRoot = run?.cwd ?? inspectGitRepo(cwd ?? process.cwd()).root;
+  const res = restoreLastApplyUndo(targetRoot);
+  if (res.ok) {
+    invalidateKnowledgeAuditCache(targetRoot);
+    if (run && run.status === "applied") run.summary = `已撤回本次写回（恢复 ${res.restoredFiles.length} 个文件）。`;
+  }
+  return res;
+}
