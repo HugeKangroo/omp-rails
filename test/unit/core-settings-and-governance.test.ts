@@ -390,6 +390,31 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       const step: any = { id: "w", title: "W", goal: "G", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
       expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step, changedFiles: ["reqs/r1.md"], workDir: dir })).toBe(true);
       expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step, changedFiles: ["nested-rules.md"], workDir: dir })).toBe(true);
+
+      // F7a: Deleting docs/spec symlink itself triggers sensitive governance & blind review:
+      expect(inspectChangedGovernance({ cwd: dir, changedFiles: ["docs/spec"], isProjectTrusted: true }).sensitiveFiles).toContain("docs/spec");
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step, changedFiles: ["docs/spec"], workDir: dir })).toBe(true);
+
+      // F7b & F7c: Intermediate directory symlinks (docs -> real-docs, .omp -> real-omp) & depth-5 nested symlink:
+      const interDir = mkdtempSync(path.join(tmpdir(), "rails-v2-f7-"));
+      try {
+        mkdirSync(path.join(interDir, "real-docs", "spec"), { recursive: true });
+        mkdirSync(path.join(interDir, "real-omp", "skills", "s1"), { recursive: true });
+        mkdirSync(path.join(interDir, "d1", "d2", "d3", "d4", "d5"), { recursive: true });
+        writeFileSync(path.join(interDir, "real-docs", "SPEC.md"), "# Spec\n");
+        writeFileSync(path.join(interDir, "real-omp", "plugin-overrides.json"), "{}\n");
+        writeFileSync(path.join(interDir, "deep-policy.md"), "# Deep\n");
+        symlinkSync("real-docs", path.join(interDir, "docs"));
+        symlinkSync("real-omp", path.join(interDir, ".omp"));
+        symlinkSync("../../../../../deep-policy.md", path.join(interDir, "d1", "d2", "d3", "d4", "d5", "AGENTS.md"));
+
+        expect(inspectChangedGovernance({ cwd: interDir, changedFiles: ["real-docs/SPEC.md"], isProjectTrusted: true }).sensitiveFiles).toContain("real-docs/SPEC.md");
+        expect(inspectChangedGovernance({ cwd: interDir, changedFiles: ["real-omp/plugin-overrides.json"], isProjectTrusted: true }).sensitiveFiles).toContain("real-omp/plugin-overrides.json");
+        expect(inspectChangedGovernance({ cwd: interDir, changedFiles: ["deep-policy.md"], isProjectTrusted: true }).sensitiveFiles).toContain("deep-policy.md");
+        expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step, changedFiles: ["real-docs/SPEC.md"], workDir: interDir })).toBe(true);
+      } finally {
+        rmSync(interDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -293,50 +293,27 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
   }
   const agentSpec = await resolveNativeAgentSpec({
-    pi: input.pi,
-    cwd: input.launchCwd ?? input.repoRoot,
-    isProjectTrusted: input.isProjectTrusted,
-    agentName: input.step.agent,
-    projectOnly: input.projectAgentOnly,
+    pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted,
+    agentName: input.step.agent, projectOnly: input.projectAgentOnly,
   });
-  if (input.signal?.aborted) {
-    return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
-  }
+  if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
   if (!input.projectAgentOnly && input.step.agent?.trim() && typeof input.pi?.pi?.discoverAgents === "function" && !agentSpec) {
     return {
-      outcome: "error",
-      assistantText: "",
+      outcome: "error", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
       error: `未找到指定的专员定义 "${input.step.agent.trim()}"（请确认 .omp/agents/${input.step.agent.trim()}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`,
-      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
     };
   }
   const enableLsp = Boolean(agentSpec?.tools?.includes("lsp"));
-  const selectedSpec = pickModelSpec(input, agentSpec);
-  const { model, thinking } = resolveModelSpec(selectedSpec, input.hostCtx, input.pi?.pi?.settings);
-  const usedAgentModel = Boolean(
-    agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model)
-    && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)),
-  );
+  const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx, input.pi?.pi?.settings);
+  const usedAgentModel = Boolean(agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model) && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)));
   const thinkingLevel = thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined);
 
-  let decision: StepDecisionRequest | undefined;
-  let loopStopReason: string | undefined;
-  let childSession: any = null;
-  const safeAbortChild = (): void => {
-    try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; }
-  };
-
-  const needDecisionTool = buildNeedDecisionTool((req) => {
-    decision = req;
-    safeAbortChild();
-  });
-  const guardExtension = buildLoopGuardExtension(input.settings.rigor, (reason) => {
-    loopStopReason = reason;
-    safeAbortChild();
-  });
+  let decision: StepDecisionRequest | undefined, loopStopReason: string | undefined, childSession: any = null;
+  const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
+  const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
+  const guardExtension = buildLoopGuardExtension(input.settings.rigor, (reason) => { loopStopReason = reason; safeAbortChild(); });
   const onAbort = () => safeAbortChild();
   input.signal?.addEventListener("abort", onAbort, { once: true });
-
   const customTools = input.step.mode === "write" ? [needDecisionTool] : [];
 
   try {

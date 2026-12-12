@@ -63,30 +63,14 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
 }
 
 export interface RunBlindReviewInput {
-  pi: any;
-  hostCtx: any;
-  settings: RailsSettings;
-  step: StepState;
-  workDir: string;
-  repoRoot: string;
-  launchCwd?: string;
-  isProjectTrusted: boolean;
-  diffStat: string;
-  diffPatch: string;
-  truncated?: boolean;
-  verifyRuns: readonly StepVerifyEntry[];
-  signal?: AbortSignal;
-  onActivity?: (label: string) => void;
-  onMessage?: (msg: unknown) => void;
+  pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
+  isProjectTrusted: boolean; diffStat: string; diffPatch: string; truncated?: boolean; verifyRuns: readonly StepVerifyEntry[];
+  signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }
 
 export function buildBlindReviewGoal(input: {
-  step: Pick<StepState, "goal" | "acceptance" | "decisionHistory">;
-  diffStat: string;
-  diffPatch: string;
-  truncated?: boolean;
-  specPath?: string | null;
-  verifyRuns: readonly StepVerifyEntry[];
+  step: Pick<StepState, "goal" | "acceptance" | "decisionHistory">; diffStat: string; diffPatch: string;
+  truncated?: boolean; specPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
 }): string {
   const verifySummary = input.verifyRuns.length > 0
     ? input.verifyRuns.map((v) => `- ${v.id} [${v.command}] => exit ${v.exitCode}`).join("\n")
@@ -125,47 +109,21 @@ export function buildBlindReviewGoal(input: {
 export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }> {
   const specPath = findProjectSpecPath(input.workDir);
   const reviewStep: StepState = {
-    id: `${input.step.id}-review`,
-    title: `${input.step.title} 独立复核`,
-    goal: buildBlindReviewGoal({ ...input, specPath }),
-    mode: "read",
-    dependsOn: [],
-    join: "all",
-    agent: "reviewer",
+    id: `${input.step.id}-review`, title: `${input.step.title} 独立复核`, goal: buildBlindReviewGoal({ ...input, specPath }),
+    mode: "read", dependsOn: [], join: "all", agent: "reviewer",
     instructions: "You are a zero-history independent reviewer. Only flag real correctness defects, missing requirements, or unsafe changes grounded in the actual diff and repository files.",
-    status: "running",
-    attempt: 1,
-    changedFiles: [],
-    verifyRuns: [],
-    spentUsd: 0,
+    status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
-
   const turn = await executeStepTurn({
-    pi: input.pi,
-    hostCtx: input.hostCtx,
-    settings: input.settings,
-    step: reviewStep,
-    workDir: input.workDir,
-    repoRoot: input.repoRoot,
-    launchCwd: input.launchCwd,
-    isProjectTrusted: input.isProjectTrusted,
-    noContextFiles: true,
-    projectAgentOnly: true,
-    upstreamSummaries: [],
-    signal: input.signal,
-    onActivity: input.onActivity,
-    onMessage: input.onMessage,
+    pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step: reviewStep, workDir: input.workDir,
+    repoRoot: input.repoRoot, launchCwd: input.launchCwd, isProjectTrusted: input.isProjectTrusted,
+    noContextFiles: true, projectAgentOnly: true, upstreamSummaries: [],
+    signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
   });
-
   if (turn.outcome !== "done") {
     return {
-      result: {
-        passed: false,
-        verdict: `独立复核未完成 (${turn.outcome})`,
-        issues: [turn.error ?? `Review ended with ${turn.outcome}`],
-      },
-      usage: turn.usage,
-      infraError: true,
+      result: { passed: false, verdict: `独立复核未完成 (${turn.outcome})`, issues: [turn.error ?? `Review ended with ${turn.outcome}`] },
+      usage: turn.usage, infraError: true,
     };
   }
   return { result: parseBlindReviewVerdict(turn.assistantText), usage: turn.usage };

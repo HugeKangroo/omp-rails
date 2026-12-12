@@ -36,7 +36,7 @@ export function isInstructionBasename(relPath: string): boolean {
 
 export function isSpecDocPath(relPath: string): boolean {
   const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
-  return norm === "spec.md" || norm === "docs/spec.md" || norm.startsWith("docs/spec/");
+  return norm === "spec.md" || norm === "docs/spec.md" || norm === "docs/spec" || norm.startsWith("docs/spec/");
 }
 
 export function findProjectSpecPath(cwd: string): string | null {
@@ -127,11 +127,11 @@ function scanNestedProtectedSymlinks(inspectDir: string): { rel: string; isDir: 
   const found: { rel: string; isDir: boolean }[] = [];
   let visited = 0;
   const walk = (absDir: string, relDir: string, depth: number): void => {
-    if (depth > 4 || visited >= 1_500) return;
+    if (depth > 8 || visited >= 3_000) return;
     let ents;
     try { ents = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
     for (const ent of ents) {
-      if (++visited > 1_500) return;
+      if (++visited > 3_000) return;
       const rel = relDir ? `${relDir}/${ent.name}` : ent.name;
       if (ent.isSymbolicLink()) {
         if (isGovernanceSensitivePath(rel)) {
@@ -152,10 +152,13 @@ export function collectGovernanceSymlinkLinks(inspectDir: string): GovernanceSym
   const candidates = [...PROTECTED_SYMLINK_CANDIDATES, ...scanNestedProtectedSymlinks(inspectDir)];
   for (const item of candidates) {
     const abs = path.join(inspectDir, item.rel);
-    if (!pathStat(abs)?.isSymbolicLink()) continue;
     const safe = resolveSafeTargetRealpath(inspectDir, abs);
     if (safe.escapesWorkspace || !safe.relPath) continue;
-    const targetRel = safe.relPath.replace(/\/+$/, ""), key = `${item.rel.toLowerCase()}->${targetRel.toLowerCase()}`;
+    const targetRel = safe.relPath.replace(/\/+$/, "");
+    const isDirectLink = Boolean(pathStat(abs)?.isSymbolicLink());
+    const isIntermediateLink = targetRel.toLowerCase() !== item.rel.toLowerCase();
+    if (!isDirectLink && !isIntermediateLink) continue;
+    const key = `${item.rel.toLowerCase()}->${targetRel.toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
     entries.push({ linkRel: item.rel, targetRel, isDir: item.isDir });
@@ -169,7 +172,10 @@ export function collectGovernanceSymlinkRoots(inspectDir: string): string[] {
 
 const matchGovernanceLink = (normPath: string, e: GovernanceSymlinkEntry): boolean => {
   const t = e.targetRel.toLowerCase();
-  return e.isDir ? (normPath === t || normPath.startsWith(`${t}/`)) : normPath === t;
+  const l = e.linkRel.toLowerCase();
+  return e.isDir
+    ? (normPath === t || normPath.startsWith(`${t}/`) || normPath === l || normPath.startsWith(`${l}/`))
+    : (normPath === t || normPath === l);
 };
 
 export function isPathSensitiveInDir(inspectDir: string, rel: string, symlinkRoots?: readonly string[]): boolean {

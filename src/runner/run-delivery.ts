@@ -2,14 +2,15 @@ import { existsSync } from "node:fs";
 import { collectTerminalWriteSteps, projectRunStatus } from "../core/dag-graph.ts";
 import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { invalidateKnowledgeAuditCache } from "../core/knowledge-audit.ts";
-import type { RunState } from "../core/types.ts";
+import type { RailsSettings, RunState, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
+import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
 import {
-  capturePreApplyBackups, listUnrestorableUndoFiles, removeUndoRecord, restoreLastApplyUndo,
-  saveApplyUndoRecord, type RestoreUndoResult,
+  capturePreApplyBackups, listUnrestorableUndoFiles, parentEscapesWorkspace, removeUndoRecord,
+  restoreLastApplyUndo, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
 import {
-  clearRunCandidate, collectRunBranches, formatDeliveryReport, isRunActive, RUN_SCHEMA_VERSION,
+  clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, isRunActive,
 } from "./run-store.ts";
 import {
   applyPreparedPatch, buildCandidatePreview, cleanupRunWorktrees, commitExists, createStepWorktree,
@@ -30,11 +31,11 @@ export interface IntegratedVerifyResult {
 }
 
 function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string, fullChanged: readonly string[]): boolean {
-  if (run.schemaVersion !== RUN_SCHEMA_VERSION || !run.baseCommit) return false;
+  if (!run.baseCommit) return false;
   const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
   if (passedWrites.length !== 1) return false;
   const only = passedWrites[0]!;
-  if (only.commitSha !== candidateCommit || only.baseCommit !== run.baseCommit) return false;
+  if (only.commitSha !== candidateCommit || only.verifiedCommitSha !== candidateCommit || only.baseCommit !== run.baseCommit) return false;
   return only.changedFiles.length === fullChanged.length && only.changedFiles.every((f, i) => f === fullChanged[i]);
 }
 
@@ -100,21 +101,52 @@ export function integrateSettledRun(run: RunState): void {
   run.summary = formatDeliveryReport(run);
 }
 
-export async function verifyIntegratedCandidate(
-  run: RunState,
-  options: {
-    isProjectTrusted: boolean;
-    signal?: AbortSignal;
-    verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
-  },
+export interface IntegratedVerifyOptions {
+  pi?: any; hostCtx?: any; settings?: RailsSettings; isProjectTrusted: boolean; signal?: AbortSignal;
+  verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
+  reviewStep?: (input: {
+    step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string; truncated?: boolean; signal?: AbortSignal;
+  }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
+}
+
+async function maybeReviewIntegratedCandidate(
+  run: RunState, passedWrites: readonly StepState[], verifyDir: string, changedFiles: readonly string[],
+  verifyRuns: FastVerifyOutcome["ran"], options: IntegratedVerifyOptions,
 ): Promise<IntegratedVerifyResult> {
+  const effectiveSettings = options.settings ? { ...options.settings, rigor: run.rigor } : undefined;
+  if ((!options.reviewStep && !options.pi) || !effectiveSettings || changedFiles.length === 0) return { ok: true };
+  const allOptedOut = passedWrites.length > 0 && passedWrites.every((s) => s.review === false);
+  const reviewedFiles = new Set(passedWrites.filter((s) => s.reviewResult?.passed).flatMap((s) => s.changedFiles));
+  const unreviewedFiles = changedFiles.filter((f) => !reviewedFiles.has(f));
+  const synthStep: StepState = {
+    id: "_integrate", title: "集成复核", goal: run.goal, mode: "write", dependsOn: [], join: "all",
+    ...(allOptedOut ? { review: false } : {}),
+    status: "running", attempt: 1, changedFiles: [...changedFiles], verifyRuns, spentUsd: 0,
+  };
+  const trigger = run.rigor === "strict"
+    || (!allOptedOut && run.rigor === "balanced" && changedFiles.length >= 3)
+    || (unreviewedFiles.length > 0 && shouldTriggerBlindReview({ settings: effectiveSettings, step: synthStep, changedFiles: unreviewedFiles, workDir: verifyDir }));
+  if (!trigger) return { ok: true };
+  const diff = buildCandidatePreview(run.cwd, run.baseCommit!, run.candidateCommit!);
+  const rev = options.reviewStep
+    ? await options.reviewStep({ step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated, signal: options.signal })
+    : await runBlindReview({
+        pi: options.pi, hostCtx: options.hostCtx, settings: effectiveSettings, step: synthStep, workDir: verifyDir,
+        repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted,
+        diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated, verifyRuns, signal: options.signal,
+      });
+  run.spentUsd += rev.usage.costUsd;
+  return rev.result.passed ? { ok: true } : { ok: false, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
+}
+
+export async function verifyIntegratedCandidate(run: RunState, options: IntegratedVerifyOptions): Promise<IntegratedVerifyResult> {
   if (run.status !== "verifying" || !run.isGitRepo || !run.baseCommit || !run.candidateCommit) {
     return { ok: false, reason: "候选提交缺少集成校验所需的基线或提交信息。" };
   }
+  const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
   const changedFiles = listChangedFilesBetween(run.cwd, run.baseCommit, run.candidateCommit);
-  const extraCommands = [...new Set(
-    run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass).flatMap((s) => s.verify ?? []),
-  )];
+  const extraCommands = [...new Set(passedWrites.flatMap((s) => s.verify ?? []))];
+  const maxExtraRules = Math.max(25, passedWrites.length * 5);
   const configCwd = run.launchCwd ?? run.cwd;
   let verifyDir = run.candidateWorktree && existsSync(run.candidateWorktree) ? run.candidateWorktree : "";
   let tempWt: { worktreePath: string; branchName: string } | null = null;
@@ -126,13 +158,17 @@ export async function verifyIntegratedCandidate(
   try {
     const res = options.verifyStep
       ? await options.verifyStep({ cwd: verifyDir, configCwd, changedFiles, extraCommands, signal: options.signal })
-      : await runFastVerifyChecks({ cwd: verifyDir, configCwd, isProjectTrusted: options.isProjectTrusted, changedFiles, extraCommands, maxExtraRules: 25, signal: options.signal });
+      : await runFastVerifyChecks({ cwd: verifyDir, configCwd, isProjectTrusted: options.isProjectTrusted, changedFiles, extraCommands, maxExtraRules, signal: options.signal });
     const dirtyAfterVerify = res.ok && !isWorktreeCleanAt(verifyDir, run.candidateCommit);
-    if (res.ok && !dirtyAfterVerify) return { ok: true };
-    const reason = dirtyAfterVerify
-      ? "集成复验期间修改了工作树文件，验证内容与交付快照不一致，已阻止写回。"
-      : `候选合并后的集成复验失败：${res.failed ? formatFastVerifyFailure(res.failed) : "验证未通过"}`;
-    return { ok: false, reason };
+    if (!res.ok || dirtyAfterVerify) {
+      return {
+        ok: false,
+        reason: dirtyAfterVerify
+          ? "集成复验期间修改了工作树文件，验证内容与交付快照不一致，已阻止写回。"
+          : `候选合并后的集成复验失败：${res.failed ? formatFastVerifyFailure(res.failed) : "验证未通过"}`,
+      };
+    }
+    return await maybeReviewIntegratedCandidate(run, passedWrites, verifyDir, changedFiles, res.ran, options);
   } finally {
     if (tempWt) removeStepWorktree(run.cwd, tempWt.worktreePath, tempWt.branchName);
   }
@@ -204,11 +240,15 @@ export function executeRunApply(run: RunState): { ok: boolean; appliedFiles: str
     invalidateKnowledgeAuditCache(run.cwd);
     return { ok: true, appliedFiles: [] };
   }
-  if (run.schemaVersion !== RUN_SCHEMA_VERSION || run.verifiedCandidateCommit !== run.candidateCommit) {
+  if (!isCandidateVerified(run)) {
     return { ok: false, appliedFiles: [], error: "候选提交尚未完成现行版本的集成复验，请先执行 resume 复验后再确认写回。" };
   }
   const prepared = prepareApplyCandidate(run.cwd, run.baseCommit, run.candidateCommit);
   if (!prepared.ok) return { ok: false, appliedFiles: [], error: prepared.error };
+  const escapingPaths = prepared.appliedFiles.filter((f) => parentEscapesWorkspace(run.cwd, f));
+  if (escapingPaths.length > 0) {
+    return { ok: false, appliedFiles: [], error: `候选改动包含越界或受保护内部路径（${escapingPaths.join(", ")}），已阻止写回工作区。` };
+  }
   const unrestorableFiles = listUnrestorableUndoFiles(run.cwd, prepared.appliedFiles, run.baseCommit);
   const preBackups = capturePreApplyBackups(run.cwd, prepared.appliedFiles, { baseCommit: run.baseCommit });
   const meta = { runId: run.runId, baseCommit: run.baseCommit, candidateCommit: run.candidateCommit };
@@ -244,6 +284,11 @@ export function executeRunUndo(run: RunState | null, cwd?: string): RestoreUndoR
   if (res.ok) {
     invalidateKnowledgeAuditCache(targetRoot);
     if (run && run.status === "applied") run.summary = `已撤回本次写回（恢复 ${res.restoredFiles.length} 个文件）。`;
+    else if (run && run.status === "apply_failed") {
+      run.status = "cancelled";
+      run.error = undefined;
+      run.summary = `已撤回中断写回的变更（恢复 ${res.restoredFiles.length} 个文件），可重新开始任务。`;
+    }
   }
   return res;
 }

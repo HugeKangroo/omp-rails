@@ -1,6 +1,6 @@
 import type { RunState } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { computeSuggestedBudgetCap, MAX_BUDGET_CAP_USD, STOP_ANSWER_RE } from "../runner/run-store.ts";
+import { computeSuggestedBudgetCap, isStopAnswer, MAX_BUDGET_CAP_USD } from "../runner/run-store.ts";
 import { inspectGitRepo } from "../runner/worktree.ts";
 
 export interface HostApplyApprovalInput {
@@ -113,7 +113,7 @@ export async function resolveVerifiedBudgetAnswer(input: {
   ctx: any; scheduler: DagScheduler; run: RunState; answer: string; rawNewCap: unknown; runtime: SchedulerRuntime;
 }): Promise<{ run: RunState; heading: string; blocked?: boolean }> {
   const { ctx, scheduler, run, answer, rawNewCap, runtime } = input;
-  if (STOP_ANSWER_RE.test(answer)) {
+  if (isStopAnswer(answer)) {
     const stopped = await scheduler.answerDecision("", answer, runtime, { budgetDecision: "stop" });
     return { run: stopped, heading: "已停止继续消耗预算并保留已完成结果。" };
   }

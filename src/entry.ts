@@ -194,7 +194,7 @@ export default function railsExtension(pi: any): void {
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
-    if (!ev?.reason || ev.reason === "prompt") humanTurn += 1;
+    if (ev?.reason === "prompt") humanTurn += 1;
     const cwd = ctx?.cwd ?? process.cwd();
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     const run = getScheduler(cwd).hydrate(cwd);

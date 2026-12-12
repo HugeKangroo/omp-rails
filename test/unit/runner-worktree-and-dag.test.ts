@@ -1913,4 +1913,259 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       rmSync(nonGitDir, { recursive: true, force: true });
     }
   });
+
+  test("enforces independent-review root invariants (F1 P0, F2-F10, F12)", async () => {
+    const repo = initTempGitRepo("rails-v2-root-inv-");
+    const outsideDir = mkdtempSync(path.join(tmpdir(), "rails-v2-out-"));
+    try {
+      const { lstatSync, mkdirSync, symlinkSync } = await import("node:fs");
+      const { isStopAnswer, saveActiveRun } = await import("../../src/runner/run-store.ts");
+      const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+
+      // F1 (P0): Replacing symlink a -> realdir with real dir a/a_file.txt then undoing NEVER overwrites human edits in realdir/file.txt:
+      mkdirSync(path.join(repo, "realdir"), { recursive: true });
+      writeFileSync(path.join(repo, "realdir", "file.txt"), "ORIGINAL_REALDIR\n");
+      symlinkSync("realdir", path.join(repo, "a"));
+      writeFileSync(path.join(repo, "a:b.txt"), "colon-orig\n");
+      writeFileSync(path.join(outsideDir, "secret.txt"), "outside\n");
+      execFileSync("git", ["add", "-A"], { cwd: repo, env: gitEnv });
+      execFileSync("git", ["commit", "-m", "setup symlink and colon file"], { cwd: repo, env: gitEnv });
+
+      const sF1 = new DagScheduler();
+      sF1.startRun({
+        cwd: repo, goal: "F1 symlink->dir swap & F6 colon/external symlink undo",
+        steps: [{ id: "f1", title: "F1", goal: "Swap symlink", mode: "write", review: false }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            rmSync(path.join(workDir, "a"), { force: true });
+            mkdirSync(path.join(workDir, "a"), { recursive: true });
+            writeFileSync(path.join(workDir, "a", "file.txt"), "NEW_IN_REAL_A\n");
+            writeFileSync(path.join(workDir, "a:b.txt"), "colon-new\n");
+            symlinkSync(path.join(outsideDir, "secret.txt"), path.join(workDir, "ext_link"));
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async () => ({ result: parseBlindReviewVerdict("VERDICT: PASS\nVerified swap & symlink."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+        },
+      });
+      await sF1.waitForIdle();
+      expect(sF1.applyChanges().ok).toBe(true);
+      expect(readFileSync(path.join(repo, "a:b.txt"), "utf8")).toBe("colon-new\n");
+      expect(lstatSync(path.join(repo, "ext_link")).isSymbolicLink()).toBe(true);
+
+      // Human edits untouched realdir/file.txt AFTER apply:
+      writeFileSync(path.join(repo, "realdir", "file.txt"), "IMPORTANT_HUMAN_EDIT\n");
+      const undoF1 = sF1.undoLastApply(repo);
+      expect(undoF1.ok).toBe(true);
+      expect(lstatSync(path.join(repo, "a")).isSymbolicLink()).toBe(true);
+      expect(readFileSync(path.join(repo, "realdir", "file.txt"), "utf8")).toBe("IMPORTANT_HUMAN_EDIT\n");
+      expect(readFileSync(path.join(repo, "a:b.txt"), "utf8")).toBe("colon-orig\n");
+      expect(existsSync(path.join(repo, "ext_link"))).toBe(false);
+
+      // F2: Legacy single-write run without step.verifiedCommitSha cannot bypass fastVerify even after saveActiveRun stamps schemaVersion=2:
+      const sF2Seed = new DagScheduler();
+      sF2Seed.startRun({
+        cwd: repo, goal: "Seed legacy write",
+        steps: [{ id: "w", title: "W", goal: "Write f2.txt", mode: "write", review: false }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "f2.txt"), "x\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sF2Seed.waitForIdle();
+      const f2Disk = JSON.parse(readFileSync(runStateFilePath(repo), "utf8"));
+      delete f2Disk.schemaVersion;
+      delete f2Disk.verifiedCandidateCommit;
+      delete f2Disk.ownerPid;
+      delete f2Disk.steps[0].verifiedCommitSha;
+      f2Disk.status = "paused";
+      f2Disk.steps.push({ id: "r", title: "R", goal: "Read", mode: "read", dependsOn: ["w"], join: "all", status: "paused", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 });
+      writeFileSync(runStateFilePath(repo), JSON.stringify(f2Disk, null, 2));
+      mkdirSync(path.join(repo, ".omp"), { recursive: true });
+      writeFileSync(path.join(repo, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { fastVerifyCommands: ["exit 42"] } } }));
+      const sF2 = new DagScheduler();
+      sF2.hydrate(repo);
+      await sF2.resumeRun({
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+        executeTurn: async () => ({ outcome: "done", assistantText: "read done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+      });
+      await sF2.waitForIdle();
+      expect(sF2.getRun()!.status).toBe("failed");
+      expect(sF2.getRun()!.error).toContain("42");
+      rmSync(path.join(repo, ".omp", "plugin-overrides.json"), { force: true });
+      await sF2.cancelRun();
+
+      // F3 & F8: extendRun during verifying aborts stale verify and integrates new step cleanly; pauseRun(stepId) during verifying and pauseRun() on failed throw cleanly:
+      const sF3 = new DagScheduler();
+      let extendedDuringVerify = false;
+      let pauseStepBlocked = false;
+      const slowPass = "if [ -f x1.txt ] && [ -f x2.txt ]; then sleep 0.3; fi";
+      const f3Runtime = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          writeFileSync(path.join(workDir, `${step.id}.txt`), "ok\n");
+          return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        onStateChange: (r: any) => {
+          if (r.status === "verifying" && !extendedDuringVerify) {
+            try { sF3.pauseRun("x1"); } catch { pauseStepBlocked = true; }
+            extendedDuringVerify = true;
+            sF3.extendRun([{ id: "x3", title: "X3", goal: "Write x3", mode: "write", dependsOn: ["x1", "x2"], review: false }], f3Runtime);
+          }
+        },
+      };
+      sF3.startRun({
+        cwd: repo, goal: "F3 extend during verifying",
+        steps: [
+          { id: "x1", title: "X1", goal: "Write x1", mode: "write", verify: [slowPass], review: false },
+          { id: "x2", title: "X2", goal: "Write x2", mode: "write", verify: [slowPass], review: false },
+        ],
+        runtime: f3Runtime,
+      });
+      await sF3.waitForIdle();
+      expect(pauseStepBlocked).toBe(true);
+      expect(sF3.getRun()!.status).toBe("ready_to_apply");
+      expect(sF3.getRun()!.candidateCommit).toBeTruthy();
+      expect(sF3.previewApply(true).preview!.changedFiles).toContain("x3.txt");
+      await sF3.discardRun();
+
+      // F4a/4b/4c: Delete/modify conflict blocks no-op; retry after branch-1 merge preserves HEAD^2 commitSha; .rst ======= passes cleanly:
+      writeFileSync(path.join(repo, "guide.rst"), "Title\n=======\nold\n");
+      writeFileSync(path.join(repo, "du.txt"), "orig-du\n");
+      execFileSync("git", ["add", "-A"], { cwd: repo, env: gitEnv });
+      execFileSync("git", ["commit", "-m", "add rst and du"], { cwd: repo, env: gitEnv });
+
+      const sF4Du = new DagScheduler();
+      let duAction: "noop" | "resolve" = "noop";
+      const duRuntime = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.id === "d1") rmSync(path.join(workDir, "du.txt"), { force: true });
+          else if (step.id === "d2") writeFileSync(path.join(workDir, "du.txt"), "mod-du\n");
+          else if (step.id === "dres" && duAction === "resolve") writeFileSync(path.join(workDir, "du.txt"), "resolved-du\n");
+          return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sF4Du.startRun({
+        cwd: repo, goal: "DU conflict",
+        steps: [
+          { id: "d1", title: "D1", goal: "Delete du", mode: "write", review: false },
+          { id: "d2", title: "D2", goal: "Mod du", mode: "write", review: false },
+        ],
+        runtime: duRuntime,
+      });
+      await sF4Du.waitForIdle();
+      expect(sF4Du.getRun()!.status).toBe("failed");
+      expect(() => sF4Du.pauseRun()).toThrow(/已处于失败状态/);
+      sF4Du.extendRun([{ id: "dres", title: "Resolve DU", goal: "Resolve", mode: "write", dependsOn: ["d1", "d2"], review: false }], duRuntime);
+      await sF4Du.waitForIdle();
+      expect(sF4Du.getRun()!.status).toBe("failed");
+      duAction = "resolve";
+      await sF4Du.resumeRun(duRuntime);
+      await sF4Du.waitForIdle();
+      expect(sF4Du.getRun()!.status).toBe("ready_to_apply");
+      await sF4Du.discardRun();
+
+      // F4b & F4c: Retry after transient verify failure preserves branch-1 2-parent merge commitSha & allows .rst =======:
+      const sF4Retry = new DagScheduler();
+      let verifyCalls = 0;
+      const retryRuntime = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.id === "r1") writeFileSync(path.join(workDir, "guide.rst"), "Title\n=======\nfrom-r1\n");
+          else if (step.id === "r2") writeFileSync(path.join(workDir, "guide.rst"), "Title\n=======\nfrom-r2\n");
+          else if (step.id === "rres") writeFileSync(path.join(workDir, "guide.rst"), "Title\n=======\nfrom-r1\n");
+          return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        verifyStep: async ({ cwd }: any) => {
+          if (existsSync(path.join(cwd, "guide.rst")) && readFileSync(path.join(cwd, "guide.rst"), "utf8").includes("from-r1")) {
+            verifyCalls += 1;
+            if (verifyCalls === 2) return { ok: false, ran: [], failed: { id: "v", command: "test", exitCode: 1, timedOut: false, outputTail: "transient" } };
+          }
+          return { ok: true, ran: [] };
+        },
+      };
+      sF4Retry.startRun({
+        cwd: repo, goal: "F4b/c rst retry",
+        steps: [
+          { id: "r1", title: "R1", goal: "R1", mode: "write", review: false },
+          { id: "r2", title: "R2", goal: "R2", mode: "write", review: false },
+        ],
+        runtime: retryRuntime,
+      });
+      await sF4Retry.waitForIdle();
+      sF4Retry.extendRun([{ id: "rres", title: "RRes", goal: "Pick r1", mode: "write", dependsOn: ["r1", "r2"], review: false }], retryRuntime);
+      await sF4Retry.waitForIdle();
+      expect(sF4Retry.getRun()!.status).toBe("ready_to_apply");
+      expect(sF4Retry.getRun()!.steps.find((s) => s.id === "rres")!.commitSha).toBeTruthy();
+      await sF4Retry.discardRun();
+
+      // F7d: Multi-branch balanced run (2+2=4 files) triggers integrated blind review once:
+      const reviewedIds: string[] = [];
+      const sF7d = new DagScheduler();
+      sF7d.startRun({
+        cwd: repo, goal: "F7d integrated review",
+        steps: [
+          { id: "m1", title: "M1", goal: "Write 2 files", mode: "write" },
+          { id: "m2", title: "M2", goal: "Write 2 files", mode: "write" },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async ({ step, workDir }) => {
+            writeFileSync(path.join(workDir, `${step.id}_1.ts`), "1\n");
+            writeFileSync(path.join(workDir, `${step.id}_2.ts`), "2\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async ({ step }) => {
+            reviewedIds.push(step.id);
+            return { result: parseBlindReviewVerdict("VERDICT: PASS\nAll 4 files look good."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sF7d.waitForIdle();
+      expect(reviewedIds).toEqual(["_integrate"]);
+      await sF7d.discardRun();
+
+      // F5: saveActiveRun(replaceExisting: true) refuses to clobber ready_to_apply; F9: malformed JSON & empty-diff unconditional verify fail explicitly:
+      const sF5 = new DagScheduler();
+      sF5.startRun({
+        cwd: repo, goal: "F5 protect",
+        steps: [{ id: "p", title: "P", goal: "Write p.txt", mode: "write", review: false }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "p.txt"), "p\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sF5.waitForIdle();
+      expect(() => saveActiveRun({ ...sF5.getRun()!, runId: "run-other", revision: 0, status: "running" }, { replaceExisting: true })).toThrow(/已阻止并发覆盖/);
+      await sF5.discardRun();
+
+      mkdirSync(path.join(repo, ".omp"), { recursive: true });
+      writeFileSync(path.join(repo, ".omp", "plugin-overrides.json"), "{ invalid json");
+      const badJsonRes = await runFastVerifyChecks({ cwd: repo, configCwd: repo, isProjectTrusted: true, changedFiles: [] });
+      expect(badJsonRes.ok).toBe(false);
+      expect(badJsonRes.failed?.id).toBe("verify-config");
+      writeFileSync(path.join(repo, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { fastVerifyCommands: ["exit 9"] } } }));
+      const emptyDiffRes = await runFastVerifyChecks({ cwd: repo, configCwd: repo, isProjectTrusted: true, changedFiles: [] });
+      expect(emptyDiffRes.ok).toBe(false);
+      expect(emptyDiffRes.failed?.exitCode).toBe(9);
+      rmSync(path.join(repo, ".omp", "plugin-overrides.json"), { force: true });
+
+      // F12a: Negated stop phrases do NOT trigger stop:
+      expect(isStopAnswer("不要停止，继续")).toBe(false);
+      expect(isStopAnswer("别取消，继续执行")).toBe(false);
+      expect(isStopAnswer("No problem, continue")).toBe(false);
+      expect(isStopAnswer("不要加钱")).toBe(true);
+      expect(isStopAnswer("stop")).toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
 });

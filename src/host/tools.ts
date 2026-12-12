@@ -2,7 +2,7 @@ import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowl
 import { expandTemplateSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
+import { formatBudgetPauseQuestion, isCandidateVerified } from "../runner/run-store.ts";
 import {
   checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview,
   resolveVerifiedBudgetAnswer, type SensitivePreviewRecord,
@@ -327,6 +327,9 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
           if (cur?.status === "verifying") return textResult("写回已拦截：候选改动仍在集成校验中，校验完成前不可写回，请等待自动唤醒。", { blocked: true });
           if (cur?.status === "apply_failed") return textResult(`写回已拦截：${cur.error ?? "上次写回中断，主目录可能已变更，禁止重复写回。"}`, { blocked: true });
           if (cur?.status === "ready_to_apply") {
+            if (cur.isGitRepo && cur.candidateCommit && !isCandidateVerified(cur)) {
+              return textResult("写回已拦截：候选提交尚未完成现行版本的集成复验，请先执行 resume 复验后再确认写回。", { blocked: true });
+            }
             const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
             const changedFiles = preview?.changedFiles ?? [];
             const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), repoKey, cur, governance.sensitiveFiles, changedFiles, previewTurns);
@@ -357,13 +360,16 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
           return textResult(`已撤回最近一次写回，恢复 ${res.restoredFiles.length} 个文件：${formatFileList(res.restoredFiles, 15)}${skipNote}。`);
         }
         if (action === "discard") {
+          const wasApplyFailed = scheduler.getRun()?.status === "apply_failed";
           const run = await scheduler.discardRun();
           previewTurns.delete(repoKey);
           syncHostStatusUi(ctx, settings.mode, run);
-          const legacyNote = !run.isGitRepo && run.steps.some((s) => s.mode === "write")
-            ? " 注意：该记录来自旧版非 Git 模式，主目录中可能已有先前直接写入的文件未自动回退，请人工核对文件或 .omp-rails/last-apply-undo.json。"
-            : "";
-          return textResult(`已放弃候选改动并清理临时现场（runId=${run.runId}）。${legacyNote}`);
+          const extraNote = wasApplyFailed
+            ? " 注意：上次写回曾发生中断，主目录部分文件可能已变更，请核对工作区或 .omp-rails/last-apply-undo.json。"
+            : (!run.isGitRepo && run.steps.some((s) => s.mode === "write")
+                ? " 注意：该记录来自旧版非 Git 模式，主目录中可能已有先前直接写入的文件未自动回退，请人工核对文件或 .omp-rails/last-apply-undo.json。"
+                : "");
+          return textResult(`已放弃候选改动并清理临时现场（runId=${run.runId}）。${extraNote}`);
         }
         return textResult(`未知 action "${action}"。`);
       } catch (err) {

@@ -10,44 +10,13 @@ const MAX_UNDO_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_HASH_FILE_BYTES = 32 * 1024 * 1024;
 const UNDO_FILE_REL = ".omp-rails/last-apply-undo.json";
 
-export interface FileFingerprint {
-  exists: boolean;
-  kind?: "file" | "symlink" | "dir" | "other";
-  sha256?: string;
-  size?: number;
-  mode?: number;
-  symlinkTarget?: string;
-}
-
+export interface FileFingerprint { exists: boolean; kind?: "file" | "symlink" | "dir" | "other"; sha256?: string; size?: number; mode?: number; symlinkTarget?: string; }
 export interface UndoFileBackup {
-  relPath: string;
-  existed: boolean;
-  isDir?: boolean;
-  isSymlink?: boolean;
-  symlinkTarget?: string;
-  mode?: number;
-  contentBase64?: string;
-  restoreFromGitBase?: boolean;
-  skippedTooLarge?: boolean;
-  after?: FileFingerprint;
+  relPath: string; existed: boolean; isDir?: boolean; isSymlink?: boolean; symlinkTarget?: string;
+  mode?: number; contentBase64?: string; restoreFromGitBase?: boolean; skippedTooLarge?: boolean; after?: FileFingerprint;
 }
-
-export interface ApplyUndoRecord {
-  version: 2;
-  runId: string;
-  baseCommit?: string;
-  candidateCommit?: string;
-  appliedAt: number;
-  files: UndoFileBackup[];
-}
-
-export interface RestoreUndoResult {
-  ok: boolean;
-  restoredFiles: string[];
-  skippedFiles: string[];
-  driftedFiles: string[];
-  error?: string;
-}
+export interface ApplyUndoRecord { version: 2; runId: string; baseCommit?: string; candidateCommit?: string; appliedAt: number; files: UndoFileBackup[]; }
+export interface RestoreUndoResult { ok: boolean; restoredFiles: string[]; skippedFiles: string[]; driftedFiles: string[]; error?: string; }
 
 function safeLstat(absPath: string): Stats | undefined {
   try { return lstatSync(absPath, { throwIfNoEntry: false }); }
@@ -87,14 +56,29 @@ export function fingerprintsEqual(a: FileFingerprint, b: FileFingerprint): boole
   return a.kind === "dir";
 }
 
-function parentEscapesWorkspace(cwd: string, relPath: string): boolean {
+function hasSymlinkAncestor(cwd: string, relPath: string): boolean {
+  const parts = normalizeRelPath(relPath).split("/").filter(Boolean);
+  let cur = cwd;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    cur = path.join(cur, parts[i]!);
+    const st = safeLstat(cur);
+    if (!st) return false;
+    if (st.isSymbolicLink()) return true;
+  }
+  return false;
+}
+
+export function captureWorkspaceFingerprint(cwd: string, relPath: string): FileFingerprint {
+  if (hasSymlinkAncestor(cwd, relPath)) return { exists: false };
+  return captureFileFingerprint(path.join(cwd, relPath));
+}
+
+export function parentEscapesWorkspace(cwd: string, relPath: string): boolean {
   const raw = normalizeRelPath(relPath);
-  if (!raw || raw.startsWith("/") || /^[a-zA-Z]:/.test(raw) || raw.includes("\0")) return true;
+  if (!raw || raw.startsWith("/") || /^[a-zA-Z]:\//.test(raw) || raw.includes("\0")) return true;
   const parts = raw.split("/");
   if (parts.some((seg) => seg === "" || seg === "." || seg === "..")) return true;
   if (parts[0] === ".git" || parts[0] === ".omp-rails") return true;
-  const target = resolveSafeTargetRealpath(cwd, raw);
-  if (target.escapesWorkspace || !target.relPath) return true;
   const parent = path.posix.dirname(raw);
   return parent !== "." && resolveSafeTargetRealpath(cwd, parent).escapesWorkspace;
 }
@@ -112,6 +96,7 @@ export function listUnrestorableUndoFiles(cwd: string, targetFiles: readonly str
   for (const raw of targetFiles) {
     const relPath = normalizeRelPath(raw);
     if (parentEscapesWorkspace(cwd, relPath)) { out.push(relPath); continue; }
+    if (hasSymlinkAncestor(cwd, relPath)) continue;
     const st = safeLstat(path.join(cwd, relPath));
     if (!st || st.isSymbolicLink() || st.isDirectory()) continue;
     if (!st.isFile() || (st.size > MAX_UNDO_FILE_BYTES && !(baseCommit && gitBlobExistsAtCommit(cwd, baseCommit, relPath)))) {
@@ -129,7 +114,8 @@ export function capturePreApplyBackups(
   const backups: UndoFileBackup[] = [];
   for (const raw of targetFiles) {
     const relPath = normalizeRelPath(raw);
-    if (parentEscapesWorkspace(cwd, relPath)) continue;
+    if (parentEscapesWorkspace(cwd, relPath)) { backups.push({ relPath, existed: true, skippedTooLarge: true }); continue; }
+    if (hasSymlinkAncestor(cwd, relPath)) { backups.push({ relPath, existed: false }); continue; }
     const abs = path.join(cwd, relPath);
     const st = safeLstat(abs);
     if (!st) { backups.push({ relPath, existed: false }); continue; }
@@ -163,7 +149,7 @@ export function saveApplyUndoRecord(
   captureAfter: boolean,
 ): void {
   const files = captureAfter
-    ? preBackups.map((b) => ({ ...b, after: captureFileFingerprint(path.join(cwd, b.relPath)) }))
+    ? preBackups.map((b) => ({ ...b, after: captureWorkspaceFingerprint(cwd, b.relPath) }))
     : [...preBackups];
   writeUndoRecord(cwd, {
     version: 2, runId: meta.runId, appliedAt: Date.now(), files,
@@ -223,7 +209,7 @@ function precheckUndoEntries(cwd: string, record: ApplyUndoRecord): {
   for (const entry of entries) {
     if (parentEscapesWorkspace(cwd, entry.relPath)) { skippedFiles.push(entry.relPath); continue; }
     if (!entry.after) { missingFingerprint = true; driftedFiles.push(entry.relPath); continue; }
-    const currentFp = captureFileFingerprint(path.join(cwd, entry.relPath));
+    const currentFp = captureWorkspaceFingerprint(cwd, entry.relPath);
     if (!fingerprintsEqual(currentFp, entry.after)) { driftedFiles.push(entry.relPath); continue; }
     if (currentFp.kind === "dir" && !entry.isDir && hasUnexpectedDirChildren(cwd, entry.relPath, knownPaths)) {
       driftedFiles.push(entry.relPath);
@@ -287,6 +273,7 @@ export function restoreLastApplyUndo(cwd: string, expectedRunId?: string): Resto
   }
   const contentRestores = check.safeEntries.filter((e) => e.existed && !e.isDir);
   for (const entry of contentRestores) {
+    if (hasSymlinkAncestor(cwd, entry.relPath)) continue;
     const abs = path.join(cwd, entry.relPath);
     const cur = safeLstat(abs);
     if (cur?.isSymbolicLink() || cur?.isDirectory()) rmSync(abs, { force: true, recursive: cur.isDirectory() });

@@ -4,11 +4,13 @@ import { getRigorPolicy } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
 import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
+import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
 import { offloadStepSummary } from "./run-store.ts";
 import { executeStepTurn, type ExecuteStepTurnResult } from "./step-executor.ts";
 import {
   buildCandidatePreview, commitStepChanges, createStepWorktree, findUnresolvedConflictFiles,
-  isWorktreeCleanAt, listIgnoredUntrackedFiles, mergeCommitsIntoWorktree, removeStepWorktree,
+  isWorktreeCleanAt, listIgnoredUntrackedFiles, listUnmergedConflictPaths,
+  mergeCommitsIntoWorktree, removeStepWorktree,
 } from "./worktree.ts";
 
 export interface AgentLaneCallbacks { setActivity: (label: string) => void; appendMessage: (msg: unknown) => void; signal: AbortSignal; agentHubId?: string; }
@@ -137,26 +139,34 @@ async function invokeWorkerTurn(
   });
 }
 
+function checkWriteStepConflicts(step: StepState, workDir: string, preConflictFps: ReadonlyMap<string, FileFingerprint>): string | null {
+  if (!step.conflictFiles?.length && !step.allowConflictWorktree && preConflictFps.size === 0) return null;
+  const unresolved = findUnresolvedConflictFiles(workDir, step.conflictFiles ?? [], step.baseCommit);
+  if (unresolved.length > 0) {
+    return `冲突文件仍包含未解决的 Git 冲突标记（${unresolved.join(", ")}），请彻底清理冲突标记并保留正确合并代码后再完成。`;
+  }
+  const untouched = listUnmergedConflictPaths(workDir).filter((rel) => {
+    const prev = preConflictFps.get(rel);
+    return Boolean(prev && fingerprintsEqual(captureWorkspaceFingerprint(workDir, rel), prev));
+  });
+  if (untouched.length > 0) {
+    return `冲突文件仍处于未处理的合并冲突状态（${untouched.join(", ")}，可能是删除/修改或二进制冲突），请明确编辑、删除或执行 git add/git rm 确认保留方案后再完成。`;
+  }
+  return null;
+}
+
 async function verifyAndReviewWriteStep(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState,
-  workDir: string, baselineIgnored: ReadonlySet<string>, signal: AbortSignal, lane?: AgentLaneCallbacks,
+  workDir: string, baselineIgnored: ReadonlySet<string>, preConflictFps: ReadonlyMap<string, FileFingerprint>,
+  signal: AbortSignal, lane?: AgentLaneCallbacks,
 ): Promise<{ passed: boolean; feedback: string; aborted?: boolean; budgetPaused?: boolean; fatal?: boolean }> {
-  step.reviewResult = undefined;
-  step.verifyRuns = [];
-  if (step.conflictFiles?.length || step.allowConflictWorktree) {
-    const unresolved = findUnresolvedConflictFiles(workDir, step.conflictFiles ?? []);
-    if (unresolved.length > 0) {
-      return {
-        passed: false,
-        feedback: `冲突文件仍包含未解决的 Git 冲突标记（${unresolved.join(", ")}），请彻底清理冲突标记并保留正确合并代码后再完成。`,
-      };
-    }
-  }
+  step.reviewResult = undefined; step.verifyRuns = []; step.verifiedCommitSha = undefined;
+  const conflictFeedback = checkWriteStepConflicts(step, workDir, preConflictFps);
+  if (conflictFeedback) return { passed: false, feedback: conflictFeedback };
   const committed = commitStepChanges(workDir, step.id, step.title, step.baseCommit);
   const changedFiles = committed.changedFiles;
   step.changedFiles = changedFiles;
   step.commitSha = (changedFiles.length > 0 || committed.isMergeCommit) ? committed.commitSha : undefined;
-  step.conflictFiles = undefined;
 
   if (changedFiles.length === 0) {
     const newIgnored = listIgnoredUntrackedFiles(workDir).filter((f) => !baselineIgnored.has(f));
@@ -215,6 +225,8 @@ async function verifyAndReviewWriteStep(
       return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, fatal: rev.infraError === true };
     }
   }
+  step.verifiedCommitSha = step.commitSha;
+  step.conflictFiles = undefined;
   return { passed: true, feedback: "" };
 }
 
@@ -251,6 +263,10 @@ export async function runStepPipeline(input: {
       return;
     }
     step.attempt += 1;
+    const preConflictFps = new Map<string, FileFingerprint>();
+    if (step.mode === "write") {
+      for (const rel of listUnmergedConflictPaths(workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
+    }
     const turn = await invokeWorkerTurn(
       run, runtime, effectiveSettings, step, workDir, upstreamSummaries, repairFeedback, attempt > policy.escalateAfterFailures, signal, lane,
     );
@@ -294,7 +310,7 @@ export async function runStepPipeline(input: {
       return;
     }
 
-    const gate = await verifyAndReviewWriteStep(run, runtime, effectiveSettings, step, workDir, baselineIgnored, signal, lane);
+    const gate = await verifyAndReviewWriteStep(run, runtime, effectiveSettings, step, workDir, baselineIgnored, preConflictFps, signal, lane);
     if (gate.aborted || isStepAbortedOrStopped(step, signal)) {
       if (step.status !== "skipped" && step.status !== "paused") {
         step.status = "cancelled";

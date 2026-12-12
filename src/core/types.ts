@@ -66,6 +66,7 @@ export interface StepState {
   branchName?: string;
   baseCommit?: string;
   commitSha?: string;
+  verifiedCommitSha?: string;
   changedFiles: string[];
   summary?: string;
   reportPath?: string;

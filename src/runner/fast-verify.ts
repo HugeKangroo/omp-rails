@@ -83,7 +83,12 @@ export function loadProjectFastVerifyRulesStrict(
       continue;
     }
     const json = readJsonRecord(file, onWarning);
-    const settings = json?.settings as Record<string, { fastVerifyCommands?: unknown } | undefined> | undefined;
+    if (!json) {
+      configError = `项目配置 ${file} JSON 语法无效，已拒绝静默跳过 fastVerifyCommands。`;
+      rules = [];
+      continue;
+    }
+    const settings = json.settings as Record<string, { fastVerifyCommands?: unknown } | undefined> | undefined;
     const raw = settings?.[PLUGIN_NAME]?.fastVerifyCommands;
     if (raw === undefined) continue;
     if (!Array.isArray(raw)) {
@@ -110,14 +115,6 @@ export function loadProjectFastVerifyRulesStrict(
     rules = parsed;
   }
   return { rules: rules ?? [], ...(configError ? { error: configError } : {}) };
-}
-
-export function loadProjectFastVerifyRules(
-  cwd: string,
-  isProjectTrusted: boolean,
-  onWarning?: (msg: string) => void,
-): FastVerifyRule[] {
-  return loadProjectFastVerifyRulesStrict(cwd, isProjectTrusted, onWarning).rules;
 }
 
 function trimTail(raw: string): string {
@@ -236,20 +233,20 @@ export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<Fa
   }
 
   const changed = input.changedFiles.map(normalizeRelPath).filter(Boolean);
-  if (changed.length === 0 && extraRules.length === 0) return { ok: true, ran: [] };
   let projectRules: readonly FastVerifyRule[] = [];
-  if (changed.length > 0) {
-    if (input.rules) {
-      projectRules = input.rules;
-    } else {
-      const loaded = loadProjectFastVerifyRulesStrict(baselineCwd, true);
-      if (loaded.error) {
-        return { ok: false, ran: [], failed: { id: "verify-config", command: "fastVerifyCommands", exitCode: 1, timedOut: false, outputTail: loaded.error } };
-      }
-      projectRules = loaded.rules;
+  if (input.rules) {
+    projectRules = input.rules;
+  } else {
+    const loaded = loadProjectFastVerifyRulesStrict(baselineCwd, true);
+    if (loaded.error) {
+      return { ok: false, ran: [], failed: { id: "verify-config", command: "fastVerifyCommands", exitCode: 1, timedOut: false, outputTail: loaded.error } };
     }
+    projectRules = loaded.rules;
   }
-  const dueRules = [...extraRules, ...projectRules.filter((r) => !r.when || changed.some((f) => matchesGlobList(f, r.when!)))];
+  const dueRules = [
+    ...extraRules,
+    ...projectRules.filter((r) => !r.when || (changed.length > 0 && changed.some((f) => matchesGlobList(f, r.when!)))),
+  ];
   if (dueRules.length === 0) return { ok: true, ran: [] };
 
   const ran: StepVerifyEntry[] = [];

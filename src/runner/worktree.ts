@@ -83,8 +83,7 @@ export function mergeCommitsIntoWorktree(
   for (const sha of commits) {
     const res = runGit(worktreePath, ["-c", "commit.gpgsign=false", "merge", "--no-edit", "--no-ff", sha]);
     if (!res.ok) {
-      const conflicts = runGit(worktreePath, ["diff", "--name-only", "--diff-filter=U"]);
-      const conflictFiles = conflicts.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).sort();
+      const conflictFiles = listUnmergedConflictPaths(worktreePath);
       if (!options.keepConflicts || conflictFiles.length === 0) {
         runGit(worktreePath, ["merge", "--abort"]);
       }
@@ -118,6 +117,11 @@ export function readGitBlobAtCommit(repoRoot: string, commitSha: string, relPath
   return res.ok ? res.stdout : null;
 }
 
+export function listUnmergedConflictPaths(worktreePath: string): string[] {
+  const unmerged = runGitBuffer(worktreePath, ["diff", "-z", "--name-only", "--diff-filter=U"]);
+  return unmerged.ok ? parseNullPaths(unmerged.stdout) : [];
+}
+
 export function commitStepChanges(
   worktreePath: string,
   stepId: string,
@@ -138,23 +142,21 @@ export function commitStepChanges(
     }
   }
   const headSha = runGit(worktreePath, ["rev-parse", "HEAD"]).stdout.trim();
+  const isMergeCommit = Boolean(headSha) && runGit(worktreePath, ["rev-parse", "-q", "--verify", "HEAD^2"]).ok;
   if (baseCommit && headSha && headSha !== baseCommit) {
-    return { commitSha: headSha, changedFiles: listChangedFilesBetween(worktreePath, baseCommit, headSha), ...(hasMergeHead ? { isMergeCommit: true } : {}) };
+    return { commitSha: headSha, changedFiles: listChangedFilesBetween(worktreePath, baseCommit, headSha), ...(isMergeCommit ? { isMergeCommit: true } : {}) };
   }
-  if (stagedFiles.length === 0 && !hasMergeHead) return { changedFiles: [] };
-  return { commitSha: headSha || undefined, changedFiles: stagedFiles, ...(hasMergeHead ? { isMergeCommit: true } : {}) };
+  if (stagedFiles.length === 0 && !hasMergeHead && !isMergeCommit) return { changedFiles: [] };
+  return { commitSha: headSha || undefined, changedFiles: stagedFiles, ...(isMergeCommit ? { isMergeCommit: true } : {}) };
 }
 
 const IGNORED_CACHE_PREFIXES = ["node_modules/", ".omp-rails/", ".cache/", "__pycache__/", ".pytest_cache/"];
-const CODE_CONFLICT_MARKER_RE = /^(?:<{7}(?:\s|$)|={7}$|>{7}(?:\s|$)|\|{7}(?:\s|$))/m;
-const MD_CONFLICT_MARKER_RE = /^(?:<{7}(?:\s|$)|>{7}(?:\s|$)|\|{7}(?:\s|$))/m;
+const STRICT_CONFLICT_MARKER_RE = /^(?:<{7}(?:\s|$)|>{7}(?:\s|$)|\|{7}(?:\s|$))/m;
+const SEP_CONFLICT_MARKER_RE = /^={7}$/m;
+const PROSE_EXT_RE = /\.(?:md|mdx|rst|txt|adoc)$/i;
 
-export function findUnresolvedConflictFiles(worktreePath: string, files: readonly string[]): string[] {
-  const candidates = new Set<string>(files);
-  const unmerged = runGitBuffer(worktreePath, ["diff", "-z", "--name-only", "--diff-filter=U"]);
-  if (unmerged.ok) {
-    for (const rel of parseNullPaths(unmerged.stdout)) candidates.add(rel);
-  }
+export function findUnresolvedConflictFiles(worktreePath: string, files: readonly string[], baseCommit?: string): string[] {
+  const candidates = new Set<string>([...files, ...listUnmergedConflictPaths(worktreePath)]);
   if (runGit(worktreePath, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).ok) {
     for (const rel of listDirtyWorkspacePaths(worktreePath)) candidates.add(rel);
   }
@@ -164,8 +166,11 @@ export function findUnresolvedConflictFiles(worktreePath: string, files: readonl
     if (!existsSync(abs)) continue;
     try {
       const body = readFileSync(abs, "utf8");
-      const re = /\.mdx?$/i.test(rel) ? MD_CONFLICT_MARKER_RE : CODE_CONFLICT_MARKER_RE;
-      if (re.test(body)) unresolved.push(rel);
+      if (STRICT_CONFLICT_MARKER_RE.test(body)) { unresolved.push(rel); continue; }
+      if (!PROSE_EXT_RE.test(rel) && SEP_CONFLICT_MARKER_RE.test(body)) {
+        const baseBlob = baseCommit ? readGitBlobAtCommit(worktreePath, baseCommit, rel)?.toString("utf8") : undefined;
+        if (!baseBlob || !SEP_CONFLICT_MARKER_RE.test(baseBlob)) unresolved.push(rel);
+      }
     } catch (err) { void err; }
   }
   return unresolved.sort();
