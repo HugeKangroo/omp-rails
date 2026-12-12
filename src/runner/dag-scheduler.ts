@@ -10,7 +10,7 @@ export type { ApplyPreviewResult } from "./run-delivery.ts";
 export { formatNonGitWriteBlockMsg, isRunActive, loadActiveRun, NON_GIT_WRITE_BLOCK_MSG, runNeedsDeliveryTools, runStateFilePath } from "./run-store.ts";
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./step-pipeline.ts";
 
-export interface BudgetAnswerOptions { budgetDecision?: "stop" | "continue" | "keep_paused"; newMaxCostUsd?: number; }
+export interface BudgetAnswerOptions { budgetDecision?: "stop" | "continue" | "keep_paused"; newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; }
 
 export class DagScheduler {
   private run: RunState | null = null;
@@ -25,7 +25,7 @@ export class DagScheduler {
   private tokenSeq = 0;
 
   getRun(): RunState | null { return this.run; }
-  hasOwnedActiveRun(): boolean { return this.activeTasks.size > 0 && Boolean(this.run && (this.run.status === "running" || this.run.status === "verifying")); }
+  hasOwnedActiveRun(): boolean { return this.activeTasks.size > 0 && Boolean(this.run && (this.run.status === "running" || this.run.status === "verifying" || this.run.status === "applying")); }
 
   hydrate(cwd: string): RunState | null {
     if (this.activeTasks.size > 0 && this.run) return this.run;
@@ -99,9 +99,8 @@ export class DagScheduler {
     if (run.budgetPaused) throw new Error('当前计划因费用上限暂停，请先回答是否继续或停止后再追加步骤。');
     if ((!run.isGitRepo || !run.baseCommit) && additions.some((s) => s.mode === "write")) throw new Error(store.formatNonGitWriteBlockMsg(runtime?.settings.mode ?? this.runtime?.settings.mode));
     if (runtime) this.runtime = runtime;
-    this.verifyAbort?.abort();
     store.appendExtendedSteps(run, additions);
-    this.persist(); this.kickSchedule();
+    this.persist(); this.verifyAbort?.abort(); this.kickSchedule();
     return run;
   }
 
@@ -111,7 +110,7 @@ export class DagScheduler {
       for (const s of runRef.steps) if (s.status === "running") { s.status = "skipped"; s.finishedAt = Date.now(); this.controllers.get(s.id)?.ctrl.abort(); }
       this.closeLaneHandles(); await this.waitForIdle();
       if (store.isRunTerminalOrStale(this.run, runRef) || !runRef.budgetPaused) throw new Error("等待期间计划状态已变更，回答已取消。");
-      runRef.budgetPaused = false; store.markBudgetStoppedSteps(runRef); runRef.ownerPid = process.pid;
+      runRef.budgetPaused = false; runRef.budgetStopped = true; store.markBudgetStoppedSteps(runRef); runRef.ownerPid = process.pid;
       await this.finalizeIfSettled();
       return runRef;
     }
@@ -129,6 +128,9 @@ export class DagScheduler {
   async answerDecision(stepId: string, answerText: string, runtime?: SchedulerRuntime, options?: BudgetAnswerOptions): Promise<RunState> {
     this.refreshIdleRun();
     const runRef = store.assertRunMutable(this.run, "回答拍板");
+    if (options?.expectedRunId && (runRef.runId !== options.expectedRunId || (options.expectedRevision !== undefined && (runRef.revision ?? 0) !== options.expectedRevision))) {
+      throw new Error("确认期间任务状态或修订已变更，请先查看最新状态。");
+    }
     this.assertNotOwnedElsewhere(runRef, "回答拍板");
     if (runtime) this.runtime = runtime;
     const trimmed = answerText.trim();
@@ -171,8 +173,8 @@ export class DagScheduler {
     const hasReadyPending = findReadySteps(run.steps).length > 0;
     const needsCandidateRebuild = store.needsCandidateVerificationOrRebuild(run);
     if (reactivated === 0 && !hasReadyPending && !needsCandidateRebuild) throw new Error("当前计划没有处于暂停或失败状态的步骤可恢复。");
-    run.ownerPid = process.pid; run.error = undefined;
-    if (reactivated === 0 && !hasReadyPending && needsCandidateRebuild) { await this.finalizeIfSettled(); return run; }
+    run.ownerPid = process.pid; run.error = undefined; run.budgetStopped = false;
+    if (reactivated === 0 && !hasReadyPending && needsCandidateRebuild) { run.status = "paused"; await this.finalizeIfSettled(); return run; }
     run.status = "running"; this.persist(); this.kickSchedule();
     return run;
   }
@@ -189,17 +191,18 @@ export class DagScheduler {
       runRef.budgetPaused = false; runRef.status = "cancelled";
       this.verifyAbort?.abort(); this.closeLaneHandles(); await this.waitForIdle();
       if (this.run !== runRef) return runRef;
-      delivery.cleanupCancelledRunArtifacts(runRef);
-      store.markUnsatisfiableRunSteps(runRef); runRef.status = "cancelled"; this.persist();
+      const branches = store.collectRunBranches(runRef);
+      store.clearRunCandidate(runRef); store.markUnsatisfiableRunSteps(runRef); runRef.status = "cancelled";
+      this.persist(); delivery.cleanupCancelledRunArtifacts(runRef, branches);
       return runRef;
     }
     this.closeLaneHandles(stepId); await this.waitForStepIdle(stepId);
     if (this.run !== runRef) return runRef;
-    delivery.cleanupCancelledStepWorktrees(runRef, targets);
-    store.markUnsatisfiableRunSteps(runRef);
+    const staleWts = delivery.detachCancelledStepWorktrees(targets);
+    store.markUnsatisfiableRunSteps(runRef); runRef.status = store.projectSafeRunStatus(runRef);
+    this.persist(); delivery.cleanupStepWorktreeHandles(runRef, staleWts);
     if (findReadySteps(runRef.steps).length > 0 && !this.checkBudgetExceeded()) this.kickSchedule();
     else if (!runRef.steps.some((s) => s.status === "running")) await this.finalizeIfSettled();
-    else { runRef.status = store.projectSafeRunStatus(runRef); this.persist(); }
     return runRef;
   }
 
@@ -219,14 +222,14 @@ export class DagScheduler {
       if (this.activeTasks.size === 0 && store.isActivelyOwnedElsewhere(cur)) {
         return { ok: false, appliedFiles: [], error: `当前计划 (${cur.runId}) 正由另一会话运行或校验中，请稍后再试。` };
       }
-      const res = delivery.executeRunApply(cur);
+      const res = delivery.executeRunApply(cur, () => { this.persist(); });
       if (res.ok || cur.status === "apply_failed") this.persist();
       return res;
     });
   }
 
   undoLastApply(cwd?: string): RestoreUndoResult {
-    this.refreshIdleRun();
+    if (this.activeTasks.size === 0 && !this.run && cwd) this.hydrate(cwd); else this.refreshIdleRun();
     const res = delivery.executeRunUndo(this.run, cwd);
     if (res.ok && this.run) this.persist();
     return res;

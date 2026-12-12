@@ -113,8 +113,9 @@ export async function resolveVerifiedBudgetAnswer(input: {
   ctx: any; scheduler: DagScheduler; run: RunState; answer: string; rawNewCap: unknown; runtime: SchedulerRuntime;
 }): Promise<{ run: RunState; heading: string; blocked?: boolean }> {
   const { ctx, scheduler, run, answer, rawNewCap, runtime } = input;
+  const guard = { expectedRunId: run.runId, expectedRevision: run.revision ?? 0 };
   if (isStopAnswer(answer)) {
-    const stopped = await scheduler.answerDecision("", answer, runtime, { budgetDecision: "stop" });
+    const stopped = await scheduler.answerDecision("", answer, runtime, { budgetDecision: "stop", ...guard });
     return { run: stopped, heading: "已停止继续消耗预算并保留已完成结果。" };
   }
   const targetCap = rawNewCap !== undefined ? Number(rawNewCap) : computeSuggestedBudgetCap(run);
@@ -123,9 +124,11 @@ export async function resolveVerifiedBudgetAnswer(input: {
   }
   const approval = await verifyHostBudgetApproval(ctx, run, targetCap);
   if (approval.decision === "keep_paused") return { run, heading: approval.reason ?? "已保持预算暂停。", blocked: true };
-  const latest = scheduler.getRun();
-  if (!latest || latest.runId !== run.runId || !latest.budgetPaused) throw new Error("确认期间任务状态已变更，请先查看最新状态。");
-  const updated = await scheduler.answerDecision("", answer, runtime, { budgetDecision: approval.decision, newMaxCostUsd: approval.newMaxCostUsd });
+  const latest = scheduler.hydrate(run.cwd);
+  if (!latest || latest.runId !== guard.expectedRunId || !latest.budgetPaused || (latest.revision ?? 0) !== guard.expectedRevision) {
+    throw new Error("确认期间任务状态或修订已变更，请先查看最新状态。");
+  }
+  const updated = await scheduler.answerDecision("", answer, runtime, { budgetDecision: approval.decision, newMaxCostUsd: approval.newMaxCostUsd, ...guard });
   const heading = updated.status === "running"
     ? `已将本次总预算上限提高至 $${updated.maxCostUsd.toFixed(2)} 并继续执行（请结束本轮等待自动唤醒，切勿轮询）。`
     : "已按用户决定停止预算续批并更新当前计划状态。";

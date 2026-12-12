@@ -99,7 +99,7 @@ export function listUnrestorableUndoFiles(cwd: string, targetFiles: readonly str
     if (hasSymlinkAncestor(cwd, relPath)) continue;
     const st = safeLstat(path.join(cwd, relPath));
     if (!st || st.isSymbolicLink() || st.isDirectory()) continue;
-    if (!st.isFile() || (st.size > MAX_UNDO_FILE_BYTES && !(baseCommit && gitBlobExistsAtCommit(cwd, baseCommit, relPath)))) {
+    if (!st.isFile() || (st.size > MAX_UNDO_FILE_BYTES && !(st.size <= MAX_HASH_FILE_BYTES && baseCommit && gitBlobExistsAtCommit(cwd, baseCommit, relPath)))) {
       out.push(relPath);
     }
   }
@@ -129,7 +129,7 @@ export function capturePreApplyBackups(
     if (!st.isFile()) {
       backups.push({ relPath, existed: true, mode, skippedTooLarge: true });
     } else if (st.size > MAX_UNDO_FILE_BYTES) {
-      if (options?.baseCommit && gitBlobExistsAtCommit(cwd, options.baseCommit, relPath)) {
+      if (st.size <= MAX_HASH_FILE_BYTES && options?.baseCommit && gitBlobExistsAtCommit(cwd, options.baseCommit, relPath)) {
         backups.push({ relPath, existed: true, mode, restoreFromGitBase: true });
       } else {
         backups.push({ relPath, existed: true, mode, skippedTooLarge: true });
@@ -276,7 +276,7 @@ export function restoreLastApplyUndo(cwd: string, expectedRunId?: string): Resto
     if (hasSymlinkAncestor(cwd, entry.relPath)) continue;
     const abs = path.join(cwd, entry.relPath);
     const cur = safeLstat(abs);
-    if (cur?.isSymbolicLink() || cur?.isDirectory()) rmSync(abs, { force: true, recursive: cur.isDirectory() });
+    if (cur && (entry.isSymlink || cur.isSymbolicLink() || cur.isDirectory())) rmSync(abs, { force: true, recursive: cur.isDirectory() });
     mkdirSync(path.dirname(abs), { recursive: true });
     if (entry.isSymlink && typeof entry.symlinkTarget === "string") {
       symlinkSync(entry.symlinkTarget, abs);

@@ -18,17 +18,8 @@ import {
   prepareApplyCandidate, removeStepWorktree, type CandidatePreview,
 } from "./worktree.ts";
 
-export interface ApplyPreviewResult {
-  run: RunState;
-  preview: CandidatePreview | null;
-  governance: GovernanceHighlight;
-  unrestorableFiles: string[];
-}
-
-export interface IntegratedVerifyResult {
-  ok: boolean;
-  reason?: string;
-}
+export interface ApplyPreviewResult { run: RunState; preview: CandidatePreview | null; governance: GovernanceHighlight; unrestorableFiles: string[]; }
+export interface IntegratedVerifyResult { ok: boolean; reason?: string; budgetPaused?: boolean; }
 
 function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string, fullChanged: readonly string[]): boolean {
   if (!run.baseCommit) return false;
@@ -118,15 +109,23 @@ async function maybeReviewIntegratedCandidate(
   const allOptedOut = passedWrites.length > 0 && passedWrites.every((s) => s.review === false);
   const reviewedFiles = new Set(passedWrites.filter((s) => s.reviewResult?.passed).flatMap((s) => s.changedFiles));
   const unreviewedFiles = changedFiles.filter((f) => !reviewedFiles.has(f));
+  const acceptance = [...new Set(passedWrites.flatMap((s) => s.acceptance ?? []))];
+  const decisionHistory = passedWrites.flatMap((s) => s.decisionHistory ?? []);
   const synthStep: StepState = {
     id: "_integrate", title: "集成复核", goal: run.goal, mode: "write", dependsOn: [], join: "all",
     ...(allOptedOut ? { review: false } : {}),
+    ...(acceptance.length > 0 ? { acceptance } : {}),
+    ...(decisionHistory.length > 0 ? { decisionHistory } : {}),
     status: "running", attempt: 1, changedFiles: [...changedFiles], verifyRuns, spentUsd: 0,
   };
   const trigger = run.rigor === "strict"
     || (!allOptedOut && run.rigor === "balanced" && changedFiles.length >= 3)
     || (unreviewedFiles.length > 0 && shouldTriggerBlindReview({ settings: effectiveSettings, step: synthStep, changedFiles: unreviewedFiles, workDir: verifyDir }));
   if (!trigger) return { ok: true };
+  if (run.budgetStopped) {
+    return { ok: false, reason: "已停止继续消耗预算，未发起付费集成盲审；候选改动缺少最终独立复核，暂不可直接写回（可放弃本次改动，或提高预算上限后恢复复核）。" };
+  }
+  if (run.maxCostUsd > 0 && run.spentUsd >= run.maxCostUsd) return { ok: false, budgetPaused: true };
   const diff = buildCandidatePreview(run.cwd, run.baseCommit!, run.candidateCommit!);
   const rev = options.reviewStep
     ? await options.reviewStep({ step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated, signal: options.signal })
@@ -174,39 +173,36 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   }
 }
 
-export function cleanupCancelledRunArtifacts(run: RunState): void {
-  if (!run.isGitRepo) return;
-  cleanupRunWorktrees(run.cwd, run.runId, collectRunBranches(run));
-  clearRunCandidate(run);
+export function cleanupCancelledRunArtifacts(run: RunState, branches?: readonly string[]): void {
+  if (run.isGitRepo) cleanupRunWorktrees(run.cwd, run.runId, branches ?? collectRunBranches(run));
 }
 
-export function cleanupCancelledStepWorktrees(run: RunState, targets: readonly RunState["steps"][number][]): void {
-  if (!run.isGitRepo) return;
-  for (const step of targets) {
-    if (step.status !== "cancelled" || !step.worktreePath) continue;
-    removeStepWorktree(run.cwd, step.worktreePath, step.branchName);
-    step.worktreePath = undefined;
-    step.branchName = undefined;
-    step.commitSha = undefined;
+export function detachCancelledStepWorktrees(targets: readonly StepState[]): { worktreePath: string; branchName?: string }[] {
+  const handles: { worktreePath: string; branchName?: string }[] = [];
+  for (const s of targets) {
+    if (s.status !== "cancelled") continue;
+    if (s.worktreePath) handles.push({ worktreePath: s.worktreePath, branchName: s.branchName });
+    s.worktreePath = undefined; s.branchName = undefined; s.commitSha = undefined;
   }
+  return handles;
+}
+
+export function cleanupStepWorktreeHandles(run: RunState, handles: readonly { worktreePath: string; branchName?: string }[]): void {
+  if (run.isGitRepo) for (const h of handles) removeStepWorktree(run.cwd, h.worktreePath, h.branchName);
 }
 
 export function applyIntegratedVerifyOutcome(run: RunState, expectedCandidate: string, check: IntegratedVerifyResult): void {
-  if (check.ok) {
-    run.verifiedCandidateCommit = expectedCandidate;
-    run.status = "ready_to_apply";
-    run.error = undefined;
-  } else {
+  if (check.ok) { run.verifiedCandidateCommit = expectedCandidate; run.status = "ready_to_apply"; run.error = undefined; }
+  else if (check.budgetPaused) { run.budgetPaused = true; run.status = "waiting_decision"; run.error = undefined; }
+  else {
     if (run.candidateBranch?.endsWith("/_integrate")) removeStepWorktree(run.cwd, run.candidateWorktree, run.candidateBranch);
-    clearRunCandidate(run);
-    run.status = "failed";
-    run.error = check.reason ?? "集成复验失败。";
+    clearRunCandidate(run); run.status = "failed"; run.error = check.reason ?? "集成复验失败。";
   }
   run.summary = formatDeliveryReport(run);
 }
 
 export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean): ApplyPreviewResult {
-  const canPreview = run.status !== "applied" && run.status !== "cancelled" && run.status !== "apply_failed"
+  const canPreview = run.status !== "applied" && run.status !== "applying" && run.status !== "cancelled" && run.status !== "apply_failed"
     && run.isGitRepo && Boolean(run.baseCommit) && Boolean(run.candidateCommit);
   const preview = canPreview ? buildCandidatePreview(run.cwd, run.baseCommit!, run.candidateCommit!) : null;
   const governance = inspectChangedGovernance({
@@ -221,7 +217,7 @@ export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean): 
   return { run, preview, governance, unrestorableFiles };
 }
 
-export function executeRunApply(run: RunState): { ok: boolean; appliedFiles: string[]; unrestorableFiles?: string[]; error?: string } {
+export function executeRunApply(run: RunState, onBeforePatch?: () => void): { ok: boolean; appliedFiles: string[]; unrestorableFiles?: string[]; error?: string } {
   if (run.status === "completed") return { ok: true, appliedFiles: [] };
   if (run.status === "verifying") return { ok: false, appliedFiles: [], error: "候选改动仍在集成校验中，校验完成前不可写回。" };
   if (run.status === "apply_failed") {
@@ -253,24 +249,20 @@ export function executeRunApply(run: RunState): { ok: boolean; appliedFiles: str
   const preBackups = capturePreApplyBackups(run.cwd, prepared.appliedFiles, { baseCommit: run.baseCommit });
   const meta = { runId: run.runId, baseCommit: run.baseCommit, candidateCommit: run.candidateCommit };
   saveApplyUndoRecord(run.cwd, meta, preBackups, false);
+  run.status = "applying"; run.ownerPid = process.pid; onBeforePatch?.();
   const applied = applyPreparedPatch(run.cwd, prepared.patch!);
-  if (!applied.ok) { removeUndoRecord(run.cwd); return { ok: false, appliedFiles: [], error: applied.error }; }
+  if (!applied.ok) { removeUndoRecord(run.cwd); run.status = "ready_to_apply"; onBeforePatch?.(); return { ok: false, appliedFiles: [], error: applied.error }; }
   try {
     saveApplyUndoRecord(run.cwd, meta, preBackups, true);
     cleanupRunWorktrees(run.cwd, run.runId, collectRunBranches(run));
-    clearRunCandidate(run);
-    run.status = "applied";
-    run.appliedFiles = prepared.appliedFiles;
+    clearRunCandidate(run); run.status = "applied"; run.appliedFiles = prepared.appliedFiles;
     invalidateKnowledgeAuditCache(run.cwd);
     return { ok: true, appliedFiles: prepared.appliedFiles, ...(unrestorableFiles.length > 0 ? { unrestorableFiles } : {}) };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    clearRunCandidate(run);
-    run.status = "apply_failed";
-    run.appliedFiles = prepared.appliedFiles;
+    clearRunCandidate(run); run.status = "apply_failed"; run.appliedFiles = prepared.appliedFiles;
     run.error = `补丁已写入工作区（涉及 ${prepared.appliedFiles.join(", ")}），但写后指纹或清理发生异常（${detail}）。主目录已实际变更，请核对文件与 .omp-rails/last-apply-undo.json，切勿重复写回。`;
-    run.summary = formatDeliveryReport(run);
-    invalidateKnowledgeAuditCache(run.cwd);
+    run.summary = formatDeliveryReport(run); invalidateKnowledgeAuditCache(run.cwd);
     return { ok: false, appliedFiles: prepared.appliedFiles, error: run.error };
   }
 }

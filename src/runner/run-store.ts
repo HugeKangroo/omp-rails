@@ -72,6 +72,11 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
     loaded.verifiedCandidateCommit = undefined; loaded.status = "paused"; return loaded;
   }
   if (isRunOwnerAlive(loaded)) return loaded;
+  if (loaded.status === "applying") {
+    clearRunCandidate(loaded); loaded.status = "apply_failed";
+    loaded.error = "上次写回过程中断，主目录可能已部分变更，请先核对文件状态或尝试安全撤回，禁止重复写回。";
+    return loaded;
+  }
   let dirty = false;
   for (const s of loaded.steps) if (s.status === "running") { s.status = "paused"; dirty = true; }
   if (loaded.status === "verifying") { loaded.verifiedCandidateCommit = undefined; loaded.status = "paused"; return loaded; }
@@ -228,7 +233,7 @@ export const needsCandidateVerificationOrRebuild = (run: RunState): boolean =>
 
 export function assertRunMutable(run: RunState | null, verb: string, blockCompleted = true): RunState {
   if (!run) throw new Error(`当前项目没有可${verb}的任务计划。`);
-  if (run.status === "applied" || run.status === "apply_failed" || run.status === "cancelled" || (blockCompleted && run.status === "completed")) {
+  if (run.status === "applied" || run.status === "applying" || run.status === "apply_failed" || run.status === "cancelled" || (blockCompleted && run.status === "completed")) {
     throw new Error(`任务计划已处于终态 (${run.status})，无法${verb}。`);
   }
   return run;
@@ -238,13 +243,13 @@ export function applyBudgetContinue(run: RunState, newMaxCostUsd: number): void 
   if (!Number.isFinite(newMaxCostUsd) || newMaxCostUsd <= run.spentUsd || newMaxCostUsd > MAX_BUDGET_CAP_USD) {
     throw new Error(`新的总预算上限无效（须大于已用 $${run.spentUsd.toFixed(3)} 且不超过 $${MAX_BUDGET_CAP_USD}）。`);
   }
-  run.budgetPaused = false; run.maxCostUsd = newMaxCostUsd;
+  run.budgetPaused = false; run.budgetStopped = false; run.maxCostUsd = newMaxCostUsd;
   for (const s of run.steps) if (s.status === "paused" && s.pausedByBudget !== false) { s.status = "pending"; s.pausedByBudget = undefined; }
   run.status = "running";
 }
 
 export const isRunTerminalOrStale = (current: RunState | null, expected: RunState): boolean =>
-  current !== expected || expected.status === "cancelled" || expected.status === "applied" || expected.status === "apply_failed" || expected.status === "completed";
+  current !== expected || expected.status === "cancelled" || expected.status === "applied" || expected.status === "applying" || expected.status === "apply_failed" || expected.status === "completed";
 
 export function formatNonGitWriteBlockMsg(mode?: string): string {
   const base = "当前目录不是已初始化首个提交的 Git 仓库，为防误删或无法可靠撤回，隔离写流水线暂不支持直接写入（只读调研与审计可正常使用）。";

@@ -38,7 +38,8 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   const cleanedLines = lines.map(stripMarkdownDecorators);
   const explicitMatches = cleanedLines.filter((l) => /^VERDICT\s*:\s*(?:PASS|FAIL)\b/i.test(l));
   const standaloneMatches = cleanedLines.filter((l) => /^(?:PASS|FAIL)$/i.test(l));
-  const allVerdicts = [...explicitMatches, ...standaloneMatches];
+  const failLineMatches = cleanedLines.filter((l) => /^FAIL(?:\s*$|\s*[:：—–-]\s+)/i.test(l));
+  const allVerdicts = [...explicitMatches, ...standaloneMatches, ...failLineMatches];
   const hasAnyFail = allVerdicts.some((l) => /^(?:VERDICT\s*:\s*)?FAIL\b/i.test(l));
   const hasAnyPass = allVerdicts.some((l) => /^(?:VERDICT\s*:\s*)?PASS\b/i.test(l));
   const verdictLine = (hasAnyFail && hasAnyPass)

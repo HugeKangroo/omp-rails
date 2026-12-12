@@ -8,7 +8,7 @@ export type TemplateName = (typeof TEMPLATE_NAMES)[number];
 export type StepMode = "read" | "write";
 export type JoinPolicy = "all" | "first_pass";
 export type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
-export type RunStatus = "running" | "verifying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
+export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
 
 export interface RailsSettings {
   mode: RailsMode;
@@ -106,6 +106,7 @@ export interface RunState {
   candidateBranch?: string;
   status: RunStatus;
   budgetPaused?: boolean;
+  budgetStopped?: boolean;
   steps: StepState[];
   spentUsd: number;
   maxCostUsd: number;

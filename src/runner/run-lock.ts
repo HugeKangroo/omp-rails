@@ -32,11 +32,11 @@ export function isRunOwnerAlive(run: RunState): boolean {
 }
 
 export function isRunActive(run: RunState | null): boolean {
-  return Boolean(run && (run.status === "running" || run.status === "verifying" || run.status === "waiting_decision" || run.status === "paused"));
+  return Boolean(run && (run.status === "running" || run.status === "verifying" || run.status === "applying" || run.status === "waiting_decision" || run.status === "paused"));
 }
 
 export function isActivelyOwnedElsewhere(run: RunState): boolean {
-  return (run.status === "running" || run.status === "verifying") && isRunOwnerAlive(run);
+  return (run.status === "running" || run.status === "verifying" || run.status === "applying") && isRunOwnerAlive(run);
 }
 
 export const runStateFilePath = (repoRoot: string): string => path.join(repoRoot, RUN_FILE_REL);
@@ -107,7 +107,7 @@ export function saveActiveRun(run: RunState, options?: { replaceExisting?: boole
             throw new StaleRunStateError(`当前项目已切换为任务 ${disk.runId}，已阻止旧会话覆盖磁盘记录。`);
           }
           const diskRun = disk as RunState;
-          if ((isRunActive(diskRun) && isRunOwnerAlive(diskRun)) || diskRun.status === "ready_to_apply" || diskRun.status === "apply_failed") {
+          if ((isRunActive(diskRun) && isRunOwnerAlive(diskRun)) || diskRun.status === "ready_to_apply" || diskRun.status === "applying" || diskRun.status === "apply_failed") {
             throw new StaleRunStateError(`当前项目已由另一会话启动任务 ${disk.runId} (${diskRun.status})，已阻止并发覆盖。`);
           }
         }

@@ -8,7 +8,7 @@ import type { StepVerifyEntry } from "../core/types.ts";
 
 export interface FastVerifyRule { id: string; command: string; when?: readonly string[]; label?: string; timeoutSec: number; }
 export interface FastVerifyFailure {
-  id: string; label?: string; command: string; exitCode: number; timedOut: boolean; timeoutSec?: number; aborted?: boolean; outputTail: string;
+  id: string; label?: string; command: string; exitCode: number; timedOut: boolean; timeoutSec?: number; aborted?: boolean; configError?: boolean; outputTail: string;
 }
 export interface FastVerifyOutcome { ok: boolean; aborted?: boolean; ran: StepVerifyEntry[]; failed?: FastVerifyFailure; }
 
@@ -220,14 +220,14 @@ export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<Fa
   if (rawExtra.length > maxExtra) {
     return {
       ok: false, ran: [],
-      failed: { id: "verify-limit", command: rawExtra[maxExtra]!, exitCode: 1, timedOut: false, outputTail: `附加校验命令数量 (${rawExtra.length}) 超过上限 (${maxExtra})，已拒绝静默跳过多余校验。` },
+      failed: { id: "verify-limit", command: rawExtra[maxExtra]!, exitCode: 1, timedOut: false, configError: true, outputTail: `附加校验命令数量 (${rawExtra.length}) 超过上限 (${maxExtra})，已拒绝静默跳过多余校验。` },
     };
   }
   const extraRules: FastVerifyRule[] = [];
   for (let idx = 0; idx < rawExtra.length; idx += 1) {
     const parsed = parseRule(rawExtra[idx], idx, baselineCwd);
     if (!parsed) {
-      return { ok: false, ran: [], failed: { id: `verify-${idx + 1}`, command: rawExtra[idx]!.slice(0, 120), exitCode: 1, timedOut: false, outputTail: "附加校验命令格式无效（包含换行或超出长度上限）。" } };
+      return { ok: false, ran: [], failed: { id: `verify-${idx + 1}`, command: rawExtra[idx]!.slice(0, 120), exitCode: 1, timedOut: false, configError: true, outputTail: "附加校验命令格式无效（包含换行或超出长度上限）。" } };
     }
     extraRules.push(parsed);
   }
@@ -239,7 +239,7 @@ export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<Fa
   } else {
     const loaded = loadProjectFastVerifyRulesStrict(baselineCwd, true);
     if (loaded.error) {
-      return { ok: false, ran: [], failed: { id: "verify-config", command: "fastVerifyCommands", exitCode: 1, timedOut: false, outputTail: loaded.error } };
+      return { ok: false, ran: [], failed: { id: "verify-config", command: "fastVerifyCommands", exitCode: 1, timedOut: false, configError: true, outputTail: loaded.error } };
     }
     projectRules = loaded.rules;
   }

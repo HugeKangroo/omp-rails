@@ -191,7 +191,7 @@ async function verifyAndReviewWriteStep(
     return { passed: false, feedback: "", aborted: true };
   }
   if (!verifyRes.ok && verifyRes.failed) {
-    return { passed: false, feedback: formatFastVerifyFailure(verifyRes.failed) };
+    return { passed: false, feedback: formatFastVerifyFailure(verifyRes.failed), ...(verifyRes.failed.configError ? { fatal: true } : {}) };
   }
   if (!isWorktreeCleanAt(workDir, committed.commitSha ?? step.baseCommit)) {
     return {

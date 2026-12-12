@@ -2168,4 +2168,321 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       rmSync(outsideDir, { recursive: true, force: true });
     }
   });
+
+  test("enforces Tier 1 polish invariants: G01 budget-stop/exceeded integrated review, G04 applying WAL, G05a/c undo, G06b cancel CAS, G07a/c resume/extend, G08c/G09b/G10b", async () => {
+    const repo = initTempGitRepo("rails-v2-tier1-");
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+    try {
+      const { lstatSync, mkdirSync, readlinkSync, symlinkSync, truncateSync } = await import("node:fs");
+      const { listUnrestorableUndoFiles } = await import("../../src/runner/fs-diff.ts");
+      const { saveActiveRun } = await import("../../src/runner/run-store.ts");
+
+      // G01a: Budget stop NEVER launches a new paid integrated blind review, nor bypasses strict review:
+      let g01StopReviews = 0;
+      const sG01Stop = new DagScheduler();
+      sG01Stop.startRun({
+        cwd: repo, goal: "G01 stop no paid review",
+        steps: [
+          { id: "a", title: "A", goal: "Write a.txt", mode: "write" },
+          { id: "b", title: "B", goal: "Write b.txt", mode: "write" },
+          { id: "c", title: "C", goal: "Write c.txt", mode: "write", dependsOn: ["a", "b"] },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict", maxCostUsd: 0.05 },
+          executeTurn: async ({ step, workDir }) => {
+            writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.015 } };
+          },
+          reviewStep: async ({ step }) => {
+            g01StopReviews += 1;
+            return { result: parseBlindReviewVerdict(`VERDICT: PASS\n${step.id} ok.`), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.012 } };
+          },
+        },
+      });
+      await sG01Stop.waitForIdle();
+      expect(sG01Stop.getRun()!.budgetPaused).toBe(true);
+      expect(sG01Stop.getRun()!.steps.filter((s) => s.status === "passed").length).toBe(2);
+      const reviewsBeforeStop = g01StopReviews;
+      const spentBeforeStop = sG01Stop.getRun()!.spentUsd;
+      await sG01Stop.answerDecision("", "stop", undefined, { budgetDecision: "stop" });
+      await sG01Stop.waitForIdle();
+      expect(g01StopReviews).toBe(reviewsBeforeStop);
+      expect(sG01Stop.getRun()!.spentUsd).toBe(spentBeforeStop);
+      expect(sG01Stop.getRun()!.status).toBe("failed");
+      expect(sG01Stop.getRun()!.error).toContain("未发起付费集成盲审");
+      await sG01Stop.discardRun();
+
+      // G01b: Naturally crossing maxCostUsd before integrated blind review pauses for approval instead of spending; continuing completes:
+      let g01AutoReviews = 0;
+      const sG01Auto = new DagScheduler();
+      const g01AutoRuntime = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        executeTurn: async ({ step, workDir }: any) => {
+          writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
+          return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.015 } };
+        },
+        reviewStep: async ({ step }: any) => {
+          g01AutoReviews += 1;
+          return { result: parseBlindReviewVerdict(`VERDICT: PASS\n${step.id} ok.`), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.012 } };
+        },
+      };
+      sG01Auto.startRun({
+        cwd: repo, goal: "G01 integrated budget pause",
+        steps: [
+          { id: "p1", title: "P1", goal: "Write p1.txt", mode: "write" },
+          { id: "p2", title: "P2", goal: "Write p2.txt", mode: "write" },
+        ],
+        runtime: g01AutoRuntime,
+      });
+      await sG01Auto.waitForIdle();
+      expect(g01AutoReviews).toBe(2);
+      expect(sG01Auto.getRun()!.budgetPaused).toBe(true);
+      expect(sG01Auto.getRun()!.status).toBe("waiting_decision");
+      await sG01Auto.answerDecision("", "继续", g01AutoRuntime, { budgetDecision: "continue", newMaxCostUsd: 0.2 });
+      await sG01Auto.waitForIdle();
+      expect(g01AutoReviews).toBe(3);
+      expect(sG01Auto.getRun()!.status).toBe("ready_to_apply");
+      await sG01Auto.discardRun();
+
+      // G08c: Integrated blind review receives aggregated acceptance & decisionHistory from passed write steps:
+      let capturedIntegrateStep: any = null;
+      const sG08c = new DagScheduler();
+      const g08cRuntime = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.id === "d1" && !step.answer) {
+            return { outcome: "needs_decision" as const, assistantText: "", decision: { question: "Use strict format?", options: ["Yes", "No"], askedAt: Date.now() }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
+          return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        reviewStep: async ({ step }: any) => {
+          if (step.id === "_integrate") capturedIntegrateStep = step;
+          return { result: parseBlindReviewVerdict("VERDICT: PASS\nok."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sG08c.startRun({
+        cwd: repo, goal: "G08c aggregate acceptance and decisions",
+        steps: [
+          { id: "d1", title: "D1", goal: "Write d1", mode: "write", acceptance: ["Keep d1 strict"] },
+          { id: "d2", title: "D2", goal: "Write d2", mode: "write", acceptance: ["Keep d2 fast"] },
+        ],
+        runtime: g08cRuntime,
+      });
+      await sG08c.waitForIdle();
+      await sG08c.answerDecision("d1", "Yes", g08cRuntime);
+      await sG08c.waitForIdle();
+      expect(sG08c.getRun()!.status).toBe("ready_to_apply");
+      expect(capturedIntegrateStep?.acceptance).toEqual(["Keep d1 strict", "Keep d2 fast"]);
+      expect(capturedIntegrateStep?.decisionHistory?.length).toBe(1);
+      expect(capturedIntegrateStep?.decisionHistory?.[0]?.answer).toBe("Yes");
+      await sG08c.discardRun();
+
+      // G07a: resumeRun after failed integrated verify actually re-runs verification & reaches ready_to_apply:
+      let g07aCalls = 0;
+      const sG07a = new DagScheduler();
+      const g07aRuntime = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
+          return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        verifyStep: async ({ changedFiles }: any) => {
+          if (changedFiles.length === 2) {
+            g07aCalls += 1;
+            if (g07aCalls === 1) return { ok: false, ran: [], failed: { id: "v", command: "test", exitCode: 1, timedOut: false, outputTail: "transient fail" } };
+          }
+          return { ok: true, ran: [{ id: "v", command: "test", exitCode: 0 }] };
+        },
+      };
+      sG07a.startRun({
+        cwd: repo, goal: "G07a resume integrated verify",
+        steps: [
+          { id: "r1", title: "R1", goal: "Write r1", mode: "write", review: false },
+          { id: "r2", title: "R2", goal: "Write r2", mode: "write", review: false },
+        ],
+        runtime: g07aRuntime,
+      });
+      await sG07a.waitForIdle();
+      expect(sG07a.getRun()!.status).toBe("failed");
+      await sG07a.resumeRun(g07aRuntime, true);
+      await sG07a.waitForIdle();
+      expect(g07aCalls).toBe(2);
+      expect(sG07a.getRun()!.status).toBe("ready_to_apply");
+      await sG07a.discardRun();
+
+      // G07c: Invalid extendRun during verifying does NOT abort in-flight verification:
+      let releaseVerify!: () => void;
+      let verifyAborted = false;
+      const sG07c = new DagScheduler();
+      const verifyEntered = new Promise<void>((resolve) => {
+        sG07c.startRun({
+          cwd: repo, goal: "G07c invalid extend preserves verify",
+          steps: [
+            { id: "v1", title: "V1", goal: "Write v1", mode: "write", review: false },
+            { id: "v2", title: "V2", goal: "Write v2", mode: "write", review: false },
+          ],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ step, workDir }) => {
+              writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
+              return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+            verifyStep: async ({ changedFiles, signal }) => {
+              if (changedFiles.length === 2) {
+                signal?.addEventListener("abort", () => { verifyAborted = true; });
+                resolve();
+                await new Promise<void>((r) => { releaseVerify = r; });
+              }
+              return { ok: true, ran: [{ id: "v", command: "true", exitCode: 0 }] };
+            },
+          },
+        });
+      });
+      await verifyEntered;
+      expect(() => sG07c.extendRun([{ id: "v1", title: "Dup", goal: "dup", mode: "read" }])).toThrow(/overwrite or case-collide/);
+      expect(verifyAborted).toBe(false);
+      releaseVerify();
+      await sG07c.waitForIdle();
+      expect(sG07c.getRun()!.status).toBe("ready_to_apply");
+      await sG07c.discardRun();
+
+      // G05a: Undo restores symlink that was replaced by a regular file without EEXIST half-restore:
+      symlinkSync("README.md", path.join(repo, "sym_item"));
+      execFileSync("git", ["add", "sym_item"], { cwd: repo, env: gitEnv });
+      execFileSync("git", ["commit", "-m", "add symlink"], { cwd: repo, env: gitEnv });
+      const sG05a = new DagScheduler();
+      sG05a.startRun({
+        cwd: repo, goal: "G05a symlink replaced by regular file",
+        steps: [{ id: "sf", title: "SF", goal: "Replace symlink with file", mode: "write", review: false }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            rmSync(path.join(workDir, "sym_item"), { force: true });
+            writeFileSync(path.join(workDir, "sym_item"), "plain-file\n");
+            writeFileSync(path.join(workDir, "extra_added.txt"), "extra\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sG05a.waitForIdle();
+      expect(sG05a.applyChanges().ok).toBe(true);
+      expect(lstatSync(path.join(repo, "sym_item")).isFile()).toBe(true);
+      expect(existsSync(path.join(repo, "extra_added.txt"))).toBe(true);
+      const undoG05a = sG05a.undoLastApply(repo);
+      expect(undoG05a.ok).toBe(true);
+      expect(existsSync(path.join(repo, "extra_added.txt"))).toBe(false);
+      expect(lstatSync(path.join(repo, "sym_item")).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(path.join(repo, "sym_item"))).toBe("README.md");
+
+      // G05c: Files > 32 MiB are disclosed as unrestorable pre-confirm even when tracked in git base:
+      const bigPath = path.join(repo, "big33.bin");
+      writeFileSync(bigPath, "");
+      truncateSync(bigPath, 33 * 1024 * 1024);
+      execFileSync("git", ["add", "big33.bin"], { cwd: repo, env: gitEnv });
+      execFileSync("git", ["commit", "-m", "add 33MB sparse"], { cwd: repo, env: gitEnv });
+      const head33 = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+      expect(listUnrestorableUndoFiles(repo, ["big33.bin"], head33)).toEqual(["big33.bin"]);
+      execFileSync("git", ["rm", "-f", "big33.bin"], { cwd: repo, env: gitEnv });
+      execFileSync("git", ["commit", "-m", "rm 33MB"], { cwd: repo, env: gitEnv });
+
+      // G04: Crash mid-apply leaves status='applying' on disk -> blocks replaceExisting, hydrates to apply_failed, and fresh undo cleans to cancelled:
+      const sG04 = new DagScheduler();
+      sG04.startRun({
+        cwd: repo, goal: "G04 WAL applying crash",
+        steps: [{ id: "w", title: "W", goal: "Write wal.txt", mode: "write", review: false }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "wal.txt"), "wal\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sG04.waitForIdle();
+      expect(sG04.applyChanges().ok).toBe(true);
+      const crashedState = { ...sG04.getRun()!, status: "applying" as const, ownerPid: 999999 };
+      writeFileSync(runStateFilePath(repo), JSON.stringify(crashedState));
+      expect(() => saveActiveRun({ ...crashedState, runId: "run-new", revision: 0, status: "running" }, { replaceExisting: true })).toThrow(/已阻止并发覆盖/);
+      const sG04Crash = new DagScheduler();
+      const hydratedCrash = sG04Crash.hydrate(repo)!;
+      expect(hydratedCrash.status).toBe("apply_failed");
+      expect(sG04Crash.applyChanges().ok).toBe(false);
+      const sG04FreshUndo = new DagScheduler();
+      expect(sG04FreshUndo.undoLastApply(repo).ok).toBe(true);
+      expect(existsSync(path.join(repo, "wal.txt"))).toBe(false);
+      expect(loadActiveRun(repo)?.status).toBe("cancelled");
+
+      // G06b: cancelRun failing revision CAS during verifying throws StaleRunStateError & does NOT delete worktree on disk:
+      let releaseG06bVerify!: () => void;
+      const sG06b = new DagScheduler();
+      const g06bVerifying = new Promise<void>((resolve) => {
+        sG06b.startRun({
+          cwd: repo, goal: "G06b cancel CAS before cleanup",
+          steps: [
+            { id: "k1", title: "K1", goal: "Write k1.txt", mode: "write", review: false },
+            { id: "k2", title: "K2", goal: "Write k2.txt", mode: "write", review: false },
+          ],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ step, workDir }) => {
+              writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
+              return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+            verifyStep: async ({ changedFiles }) => {
+              if (changedFiles.length === 2) {
+                resolve();
+                await new Promise<void>((r) => { releaseG06bVerify = r; });
+              }
+              return { ok: true, ran: [{ id: "v", command: "true", exitCode: 0 }] };
+            },
+          },
+        });
+      });
+      await g06bVerifying;
+      const g06bWtPath = sG06b.getRun()!.steps[0]!.worktreePath!;
+      expect(existsSync(g06bWtPath)).toBe(true);
+      const cancelPromise = sG06b.cancelRun();
+      const diskRun = loadActiveRun(repo)!;
+      writeFileSync(runStateFilePath(repo), JSON.stringify({ ...diskRun, revision: (diskRun.revision ?? 0) + 5, ownerPid: 999999 }));
+      releaseG06bVerify();
+      let cancelThrew = false;
+      try { await cancelPromise; } catch { cancelThrew = true; }
+      expect(cancelThrew).toBe(true);
+      expect(existsSync(g06bWtPath)).toBe(true);
+      const sG06bClean = new DagScheduler();
+      sG06bClean.hydrate(repo);
+      await sG06bClean.cancelRun();
+
+      // G09b: verify-config error is immediately fatal in strict mode (does not waste 4 LLM turns):
+      mkdirSync(path.join(repo, ".omp"), { recursive: true });
+      writeFileSync(path.join(repo, ".omp", "plugin-overrides.json"), "{ invalid json");
+      let g09bTurns = 0;
+      const sG09b = new DagScheduler();
+      sG09b.startRun({
+        cwd: repo, goal: "G09b verify-config fatal",
+        steps: [{ id: "cfg", title: "CFG", goal: "Write cfg.txt", mode: "write", review: false }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" },
+          executeTurn: async ({ workDir }) => {
+            g09bTurns += 1;
+            writeFileSync(path.join(workDir, "cfg.txt"), "x\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sG09b.waitForIdle();
+      expect(g09bTurns).toBe(1);
+      expect(sG09b.getRun()!.status).toBe("failed");
+      rmSync(path.join(repo, ".omp", "plugin-overrides.json"), { force: true });
+      await sG09b.discardRun();
+
+      // G10b: Blind review verdict catches FAIL: / - FAIL — contradictions without false-positiving FAIL-safe:
+      expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL: missing file").passed).toBe(false);
+      expect(parseBlindReviewVerdict("VERDICT: PASS\n- FAIL — missing check").passed).toBe(false);
+      expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL-safe behavior preserved.").passed).toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

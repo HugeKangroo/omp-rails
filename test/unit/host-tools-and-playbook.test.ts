@@ -568,6 +568,30 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       });
       expect(confirmCalled).toBe(0);
       expect(res.content[0].text).toContain("基线已相对任务启动时前进或切换");
+
+      // G02: Stale budget approval dialog for Run A is rejected if disk switched to Run B while dialog was open:
+      const runA = {
+        schemaVersion: 2, revision: 2, ownerPid: 999999, runId: "run-A", cwd: repoRoot, goal: "Run A", isGitRepo: true, baseCommit,
+        status: "waiting_decision", budgetPaused: true,
+        steps: [{ id: "a1", title: "A1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "paused", pausedByBudget: true, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0.06 }],
+        spentUsd: 0.06, maxCostUsd: 0.05, rigor: "fast", createdAt: 1, updatedAt: 100,
+      };
+      const runB = { ...runA, runId: "run-B", revision: 1, goal: "Run B", steps: [{ ...runA.steps[0], id: "b1", title: "B1" }] };
+      writeFileSync(runStateFilePath(dir), JSON.stringify(runA));
+      const budgetRes = await tools.get("dag_control")!.execute("c1", { action: "answer", answer: "继续" }, undefined, undefined, {
+        cwd: dir, isProjectTrusted: true, hasUI: true,
+        ui: {
+          select: async (_title: string, opts: string[]) => {
+            writeFileSync(runStateFilePath(dir), JSON.stringify(runB));
+            return opts[0];
+          },
+        },
+      });
+      expect(budgetRes.content[0].text).toContain("确认期间任务状态或修订已变更");
+      const diskB = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
+      expect(diskB.runId).toBe("run-B");
+      expect(diskB.maxCostUsd).toBe(0.05);
+      expect(diskB.budgetPaused).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
