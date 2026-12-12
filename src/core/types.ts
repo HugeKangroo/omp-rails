@@ -1,34 +1,14 @@
 export const RAILS_MODES = ["off", "assist", "strict_coordinator"] as const;
 export type RailsMode = (typeof RAILS_MODES)[number];
-
 export const RIGOR_MODES = ["fast", "balanced", "strict"] as const;
 export type RigorMode = (typeof RIGOR_MODES)[number];
-
 export const TEMPLATE_NAMES = ["implement", "investigate", "refactor", "swarm_explore"] as const;
 export type TemplateName = (typeof TEMPLATE_NAMES)[number];
 
 export type StepMode = "read" | "write";
 export type JoinPolicy = "all" | "first_pass";
-
-export type StepStatus =
-  | "pending"
-  | "running"
-  | "paused"
-  | "passed"
-  | "failed"
-  | "waiting_decision"
-  | "cancelled"
-  | "skipped";
-
-export type RunStatus =
-  | "running"
-  | "paused"
-  | "waiting_decision"
-  | "ready_to_apply"
-  | "completed"
-  | "applied"
-  | "failed"
-  | "cancelled";
+export type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
+export type RunStatus = "running" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "failed" | "cancelled";
 
 export interface RailsSettings {
   mode: RailsMode;
@@ -60,24 +40,12 @@ export interface StepInput {
   review?: boolean;
 }
 
-export interface StepDecisionRequest {
-  question: string;
-  options?: string[];
-  askedAt: number;
-}
-
-export interface StepVerifyEntry {
-  id: string;
-  command: string;
-  exitCode: number;
-  outputTail?: string;
-}
-
-export interface StepReviewResult {
-  passed: boolean;
-  verdict: string;
-  issues: string[];
-}
+export interface StepDecisionRequest { question: string; options?: string[]; askedAt: number; }
+export interface StepDecisionRecord { question: string; options?: string[]; answer: string; answeredAt: number; }
+export interface StepVerifyEntry { id: string; command: string; exitCode: number; outputTail?: string; }
+export interface StepReviewResult { passed: boolean; verdict: string; issues: string[]; }
+export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
+export interface SnapshotEntry { sha256: string; byteSize: number; }
 
 export interface StepState {
   id: string;
@@ -105,18 +73,23 @@ export interface StepState {
   conflictFiles?: string[];
   decision?: StepDecisionRequest;
   answer?: string;
+  decisionHistory?: StepDecisionRecord[];
   agentHubId?: string;
   verifyRuns: StepVerifyEntry[];
   reviewResult?: StepReviewResult;
   supersededByFirstPass?: boolean;
   winnerStepId?: string;
   allowConflictWorktree?: boolean;
+  pausedByBudget?: boolean;
   spentUsd: number;
   startedAt?: number;
   finishedAt?: number;
 }
 
 export interface RunState {
+  schemaVersion?: number;
+  revision?: number;
+  ownerPid?: number;
   runId: string;
   cwd: string;
   launchCwd?: string;
@@ -139,15 +112,4 @@ export interface RunState {
   summary?: string;
   error?: string;
   appliedFiles?: string[];
-}
-
-export interface UsageSummary {
-  inputTokens: number;
-  outputTokens: number;
-  costUsd: number;
-}
-
-export interface SnapshotEntry {
-  sha256: string;
-  byteSize: number;
 }

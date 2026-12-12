@@ -9,33 +9,12 @@ import {
 
 export const PLUGIN_NAME = "omp-rails";
 
-export const DEFAULT_SETTINGS: RailsSettings = {
-  mode: "assist",
-  rigor: "balanced",
-  brainModel: "",
-  workerModel: "",
-  maxCostUsd: 0,
-};
+export const DEFAULT_SETTINGS: RailsSettings = { mode: "assist", rigor: "balanced", brainModel: "", workerModel: "", maxCostUsd: 0 };
 
 export const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
-  fast: {
-    maxRepairRounds: 1,
-    blindReviewMode: "auto",
-    escalateAfterFailures: 2,
-    loopGuardRepeatThreshold: 3,
-  },
-  balanced: {
-    maxRepairRounds: 2,
-    blindReviewMode: "auto",
-    escalateAfterFailures: 2,
-    loopGuardRepeatThreshold: 3,
-  },
-  strict: {
-    maxRepairRounds: 3,
-    blindReviewMode: "always",
-    escalateAfterFailures: 1,
-    loopGuardRepeatThreshold: 2,
-  },
+  fast: { maxRepairRounds: 1, blindReviewMode: "auto", escalateAfterFailures: 2, loopGuardRepeatThreshold: 3 },
+  balanced: { maxRepairRounds: 2, blindReviewMode: "auto", escalateAfterFailures: 2, loopGuardRepeatThreshold: 3 },
+  strict: { maxRepairRounds: 3, blindReviewMode: "always", escalateAfterFailures: 1, loopGuardRepeatThreshold: 2 },
 };
 
 export const getRigorPolicy = (rigor: RigorMode): RigorPolicy => RIGOR_POLICIES[rigor];
@@ -144,13 +123,7 @@ function applyRawSettings(target: RailsSettings, raw: unknown): void {
   if (costVal !== undefined) target.maxCostUsd = costVal;
 }
 
-export interface LoadSettingsOptions {
-  cwd: string;
-  isProjectTrusted?: boolean;
-  pluginLockPath?: string;
-  profile?: string;
-  onWarning?: (msg: string) => void;
-}
+export interface LoadSettingsOptions { cwd: string; isProjectTrusted?: boolean; pluginLockPath?: string; profile?: string; onWarning?: (msg: string) => void; }
 
 export function loadRailsSettings(options: LoadSettingsOptions): RailsSettings {
   const effective: RailsSettings = { ...DEFAULT_SETTINGS };

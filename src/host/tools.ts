@@ -3,41 +3,38 @@ import { expandTemplateSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
+import { candidateApprovalSig, confirmCandidateApply, formatFileList, resolveVerifiedBudgetAnswer } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
 
 export interface ToolBindingDeps {
-  pi: any;
-  getScheduler: (cwd: string) => DagScheduler;
-  resolveRepoRoot: (cwd: string) => string;
-  resolveTrust: (ctx: any, cwd: string) => boolean;
-  loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
+  pi: any; getScheduler: (cwd: string) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
+  resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
   getTurnState?: () => { epoch: number; turn: number };
 }
 
 interface SensitivePreviewRecord { epoch: number; runId: string; sig: string; turn: number; }
 const previewSig = (run: RunState, sensitive: readonly string[], changed: readonly string[]): string =>
-  `${run.candidateCommit ?? ""}|${run.updatedAt}|${sensitive.join(",")}|${changed.join(",")}`;
+  `${candidateApprovalSig(run, sensitive, changed)}|${run.updatedAt}`;
 
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
   if (!T) {
+    const desc = (d?: string) => (d ? { description: d } : {});
     return {
-      str: (description?: string) => ({ type: "string", ...(description ? { description } : {}) }),
-      bool: (description?: string) => ({ type: "boolean", ...(description ? { description } : {}) }),
-      arr: (items: unknown, description?: string) => ({ type: "array", items, ...(description ? { description } : {}) }),
-      en: (vals: readonly string[], description?: string) => ({ type: "string", enum: [...vals], ...(description ? { description } : {}) }),
+      str: (d?: string) => ({ type: "string", ...desc(d) }), num: (d?: string) => ({ type: "number", ...desc(d) }),
+      bool: (d?: string) => ({ type: "boolean", ...desc(d) }), arr: (items: unknown, d?: string) => ({ type: "array", items, ...desc(d) }),
+      en: (vals: readonly string[], d?: string) => ({ type: "string", enum: [...vals], ...desc(d) }),
       obj: (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, ...(required.length ? { required } : {}) }),
     };
   }
+  const opt = (d?: string) => (d ? { description: d } : undefined);
   return {
-    str: (description?: string) => T.String(description ? { description } : undefined),
-    bool: (description?: string) => T.Boolean(description ? { description } : undefined),
-    arr: (items: any, description?: string) => T.Array(items, description ? { description } : undefined),
-    en: (vals: readonly string[], description?: string) => T.Union(vals.map((v) => T.Literal(v)), description ? { description } : undefined),
+    str: (d?: string) => T.String(opt(d)), num: (d?: string) => T.Number(opt(d)), bool: (d?: string) => T.Boolean(opt(d)),
+    arr: (items: any, d?: string) => T.Array(items, opt(d)),
+    en: (vals: readonly string[], d?: string) => T.Union(vals.map((v) => T.Literal(v)), opt(d)),
     obj: (props: Record<string, any>, required: string[]) => {
-      const req = new Set(required);
-      const shaped: Record<string, any> = {};
+      const req = new Set(required), shaped: Record<string, any> = {};
       for (const [k, v] of Object.entries(props)) shaped[k] = req.has(k) ? v : T.Optional(v);
       return T.Object(shaped);
     },
@@ -62,9 +59,6 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
 }
 
 const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
-
-const formatFileList = (files: readonly string[], max = 15): string =>
-  files.length === 0 ? "(无)" : (files.length <= max ? files.join(", ") : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`);
 
 function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean): SchedulerRuntime {
   const cwd = ctx?.cwd ?? process.cwd();
@@ -184,11 +178,8 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
           cwd, launchCwd: cwd, goal, context, template, steps,
           runtime: buildRuntime(deps, ctx, settings, isTrusted),
         });
-        const nonGitNote = !run.isGitRepo && run.steps.some((s) => s.mode === "write")
-          ? "\n提示：当前目录非 Git 仓库，写步骤按序落盘并自动留存还原快照（可预览确认或放弃撤回）。"
-          : "";
         return textResult(
-          `已启动后台计划 ${run.runId}（共 ${run.steps.length} 步，已在后台异步运行）。${nonGitNote}\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。\n${formatCompactStatus(run)}`,
+          `已启动后台计划 ${run.runId}（共 ${run.steps.length} 步，已在后台异步运行）。\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) {
@@ -196,6 +187,28 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       }
     },
   };
+}
+
+async function handleControlAnswer(
+  deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean,
+  scheduler: DagScheduler, stepId: string | undefined, params: Record<string, unknown>,
+) {
+  const ans = typeof params?.answer === "string" ? params.answer.trim() : "";
+  if (!ans) return textResult("错误：action='answer' 必须提供用户的明确回复 answer。");
+  const runtime = buildRuntime(deps, ctx, settings, isTrusted);
+  const curRun = scheduler.getRun();
+  const explicitWaitStep = stepId ? curRun?.steps.find((s) => s.id === stepId && s.status === "waiting_decision") : undefined;
+  if (curRun?.budgetPaused && !explicitWaitStep) {
+    const res = await resolveVerifiedBudgetAnswer({ ctx, scheduler, run: curRun, answer: ans, rawNewCap: params?.newMaxCostUsd, runtime });
+    syncHostStatusUi(ctx, settings.mode, res.run);
+    return textResult(`${res.heading}\n${formatCompactStatus(res.run)}`, res.blocked ? { blocked: true } : undefined);
+  }
+  const run = await scheduler.answerDecision(stepId ?? "", ans, runtime);
+  syncHostStatusUi(ctx, settings.mode, run);
+  const heading = run.status === "running"
+    ? "已将用户拍板传回并在保留现场继续执行（请结束本轮等待自动唤醒，切勿轮询）。"
+    : "已按用户决定结束等待并更新当前计划状态。";
+  return textResult(`${heading}\n${formatCompactStatus(run)}`);
 }
 
 function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown) {
@@ -207,6 +220,7 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
       action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel"]),
       stepId: kit.str("Target step id for 'status' detail, 'answer', single-step 'pause', or single-step 'cancel'."),
       answer: kit.str("User's plain-language decision when action='answer'."),
+      newMaxCostUsd: kit.num("Optional new total USD budget cap (> current spentUsd) when approving a budget-paused run."),
       steps: kit.arr(stepSchema, "New downstream steps to append when action='extend'."),
     }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
@@ -246,16 +260,7 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
           syncHostStatusUi(ctx, settings.mode, run);
           return textResult(`已追加 ${parsed.steps.length} 个下游步骤并继续调度（请结束本轮等待自动唤醒，切勿轮询）。\n${formatCompactStatus(run)}`);
         }
-        if (action === "answer") {
-          const ans = typeof params?.answer === "string" ? params.answer.trim() : "";
-          if (!ans) return textResult("错误：action='answer' 必须提供用户的明确回复 answer。");
-          const run = await scheduler.answerDecision(stepId ?? "", ans, buildRuntime(deps, ctx, settings, isTrusted));
-          syncHostStatusUi(ctx, settings.mode, run);
-          const heading = run.status === "running"
-            ? "已将用户拍板传回并在保留现场继续执行（请结束本轮等待自动唤醒，切勿轮询）。"
-            : "已按用户决定结束等待并更新当前计划状态。";
-          return textResult(`${heading}\n${formatCompactStatus(run)}`);
-        }
+        if (action === "answer") return await handleControlAnswer(deps, ctx, settings, isTrusted, scheduler, stepId, params);
         if (action === "cancel") {
           const run = await scheduler.cancelRun(stepId);
           syncHostStatusUi(ctx, settings.mode, run);
@@ -303,12 +308,12 @@ function handleApplyPreview(
   }
   const lines = [formatCompactStatus(run)];
   if (governance.sensitiveFiles.length > 0) {
-    lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${formatFileList(governance.sensitiveFiles, 15)}]，请向用户逐项说明后立即结束本轮，待用户下一轮明确同意后再 apply。`);
+    const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
+    lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${formatFileList(governance.sensitiveFiles, 15)}]${linkNote}，请向用户逐项说明后立即结束本轮，待用户下一轮明确同意后再 apply。`);
   }
   if (governance.docDriftSummary) lines.push(`文档同步提示：${governance.docDriftSummary}`);
   if (governance.specHint) lines.push(`需求真源提示：${governance.specHint}`);
   if (preview) {
-    if (!run.isGitRepo) lines.push("非 Git 目录说明：改动已写入磁盘并留存写前还原快照；请明确询问用户确认保留（apply）或放弃还原（discard），勿让待确认状态悬空。");
     lines.push(`改动文件 (${preview.changedFiles.length}): ${formatFileList(preview.changedFiles, 15)}`);
     if (preview.diffStat) lines.push(`变更统计:\n${preview.diffStat}`);
     if (preview.diffPatch) lines.push(`改动详情:\n${preview.diffPatch}`);
@@ -338,22 +343,28 @@ function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSch
         if (action === "apply") {
           const cur = scheduler.getRun();
           if (cur?.status === "completed") return textResult("当前计划为只读或零文件改动任务，无需写回工作区。");
-          if (deps.getTurnState && cur?.status === "ready_to_apply") {
+          if (cur?.status === "ready_to_apply") {
             const { preview, governance } = scheduler.previewApply(isTrusted);
-            const blocked = checkSensitiveApplyBarrier(deps, repoKey, cur, governance.sensitiveFiles, preview?.changedFiles ?? [], previewTurns);
+            const changedFiles = preview?.changedFiles ?? [];
+            const blocked = checkSensitiveApplyBarrier(deps, repoKey, cur, governance.sensitiveFiles, changedFiles, previewTurns);
             if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
+            if (changedFiles.length > 0) {
+              const gate = await confirmCandidateApply({
+                ctx, repoKey, scheduler, cur, isTrusted, changedFiles,
+                sensitiveFiles: governance.sensitiveFiles, sensitiveLinks: governance.sensitiveLinks, docDriftSummary: governance.docDriftSummary,
+              });
+              if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
+            }
           }
-          const wasGit = cur?.isGitRepo !== false;
           const res = scheduler.applyChanges();
           if (!res.ok) return textResult(`写回失败：${res.error}`);
           previewTurns.delete(repoKey);
           syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
-          const verb = wasGit ? "已成功写回工作区并清理临时现场" : "已确认保留工作区改动";
-          return textResult(`${verb}（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}；告知用户随时可说“撤回刚才的改动”一键还原，回复时勿提内部工具名）。`);
+          return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}；告知用户随时可说“撤回刚才的改动”一键还原，回复时勿提内部工具名）。`);
         }
         if (action === "undo") {
           const res = scheduler.undoLastApply(cwd);
-          if (!res.ok) return textResult(`撤回失败：${res.error}`);
+          if (!res.ok) return textResult(`撤回失败：${res.error}`, { driftedFiles: res.driftedFiles, skippedFiles: res.skippedFiles });
           previewTurns.delete(repoKey);
           syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
           const skipNote = res.skippedFiles.length > 0 ? `（跳过超大或越界文件：${formatFileList(res.skippedFiles, 10)}）` : "";

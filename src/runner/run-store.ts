@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   buildDagSteps, collectTerminalWriteSteps, findSupersededSiblings, isStepUnsatisfiable,
@@ -8,25 +8,34 @@ import {
 import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { invalidateKnowledgeAuditCache } from "../core/knowledge-audit.ts";
 import type { RailsSettings, RunState, StepInput, StepState, TemplateName } from "../core/types.ts";
-import { buildNonGitDiffSummary, removeUndoRecord, restoreLastApplyUndo, saveApplyUndoSnapshot } from "./fs-diff.ts";
+import { formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
 import {
-  applyPreparedPatch, buildCandidatePreview, cleanupRunWorktrees, createStepWorktree,
-  inspectGitRepo, mergeCommitsIntoWorktree, prepareApplyCandidate, removeStepWorktree,
-  type CandidatePreview,
+  capturePreApplyBackups, removeUndoRecord, restoreLastApplyUndo, saveApplyUndoRecord, type RestoreUndoResult,
+} from "./fs-diff.ts";
+import {
+  applyPreparedPatch, buildCandidatePreview, cleanupRunWorktrees, commitExists, createStepWorktree,
+  inspectGitRepo, isWorktreeCleanAt, listChangedFilesBetween, mergeCommitsIntoWorktree,
+  prepareApplyCandidate, removeStepWorktree, type CandidatePreview,
 } from "./worktree.ts";
 
 const RUN_FILE_REL = ".omp-rails/active-run.json";
 const MAX_SUMMARY_CHARS = 1_200;
 const SAFE_RUN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const RUN_SCHEMA_VERSION = 2;
 
-export interface ApplyPreviewResult {
-  run: RunState;
-  preview: CandidatePreview | null;
-  governance: GovernanceHighlight;
+export const LIVE_RUN_OWNERS = new Set<string>();
+
+export function isRunOwnerAlive(run: RunState): boolean {
+  if (LIVE_RUN_OWNERS.has(run.runId)) return true;
+  const pid = run.ownerPid;
+  if (!pid || pid <= 0 || pid === process.pid) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (err: any) { return err?.code === "EPERM"; }
 }
 
-export const trimSummary = (text: string): string =>
-  text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text;
+export interface ApplyPreviewResult { run: RunState; preview: CandidatePreview | null; governance: GovernanceHighlight; }
+
+export const trimSummary = (text: string): string => (text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text);
 
 export function offloadStepSummary(run: RunState, step: StepState, text: string): string {
   step.reportPath = undefined;
@@ -67,6 +76,8 @@ export function loadActiveRun(cwd: string): RunState | null {
 }
 
 export function saveActiveRun(run: RunState): void {
+  run.schemaVersion = RUN_SCHEMA_VERSION;
+  run.revision = (run.revision ?? 0) + 1;
   const file = runStateFilePath(run.cwd);
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -89,66 +100,51 @@ export function runNeedsDeliveryTools(run: RunState | null): boolean {
   return Boolean(run && (isRunActive(run) || run.status === "ready_to_apply" || run.status === "failed"));
 }
 
-export const STOP_ANSWER_RE = /(?:停止|停下|不继续|不用继续|取消|算了|保留已完成|stop|cancel|abort|decline|don'?t\s+continue)/i;
+export const STOP_ANSWER_RE = /(?:停止|停下|不继续|不用继续|不要加钱|不加钱|别加钱|不提高|不同意|拒绝|取消|算了|保留已完成|stop|cancel|abort|decline|reject|don'?t\s+continue|\bno\b)/i;
+export const MAX_BUDGET_CAP_USD = 1_000;
+
+export function computeSuggestedBudgetCap(run: RunState): number {
+  const base = Math.max(run.spentUsd, run.maxCostUsd);
+  const bump = Math.max(run.maxCostUsd, 0.05);
+  const raw = Math.max(base + bump, run.spentUsd + 0.01);
+  return Math.min(MAX_BUDGET_CAP_USD, Math.ceil(raw * 100) / 100);
+}
 
 export function normalizeHydratedRun(loaded: RunState): RunState {
+  if (isRunOwnerAlive(loaded)) return loaded;
   let dirty = false;
   for (const s of loaded.steps) if (s.status === "running") { s.status = "paused"; dirty = true; }
   if (dirty || loaded.status === "running") {
-    loaded.status = projectRunStatus(loaded.steps, loaded.budgetPaused === true);
-    saveActiveRun(loaded);
+    const projected = projectRunStatus(loaded.steps, loaded.budgetPaused === true);
+    const needsIntegration = loaded.isGitRepo && collectTerminalWriteSteps(loaded.steps).length > 0 && !loaded.candidateCommit;
+    loaded.status = (projected === "running" || (projected === "ready_to_apply" && needsIntegration)) ? "paused" : projected;
   }
   return loaded;
 }
 
 export function createInitialRunState(params: {
-  repoRoot: string;
-  launchCwd: string;
-  isGitRepo: boolean;
-  baseCommit?: string;
-  goal: string;
-  context?: string;
-  template?: TemplateName;
-  steps: readonly StepInput[];
-  settings: RailsSettings;
+  repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
+  goal: string; context?: string; template?: TemplateName; steps: readonly StepInput[]; settings: RailsSettings;
 }): RunState {
   const now = Date.now();
   return {
-    runId: `run-${randomUUID().slice(0, 8)}`,
-    cwd: params.repoRoot,
-    launchCwd: params.launchCwd,
-    goal: params.goal.trim(),
+    schemaVersion: RUN_SCHEMA_VERSION, revision: 0, ownerPid: process.pid,
+    runId: `run-${randomUUID().slice(0, 8)}`, cwd: params.repoRoot, launchCwd: params.launchCwd, goal: params.goal.trim(),
     ...(params.context?.trim() ? { context: params.context.trim() } : {}),
     ...(params.template ? { template: params.template } : {}),
-    isGitRepo: params.isGitRepo,
-    ...(params.baseCommit ? { baseCommit: params.baseCommit } : {}),
-    status: "running",
-    steps: buildDagSteps(params.steps),
-    spentUsd: 0,
-    maxCostUsd: params.settings.maxCostUsd,
-    rigor: params.settings.rigor,
-    createdAt: now,
-    updatedAt: now,
+    isGitRepo: params.isGitRepo, ...(params.baseCommit ? { baseCommit: params.baseCommit } : {}),
+    status: "running", steps: buildDagSteps(params.steps), spentUsd: 0, maxCostUsd: params.settings.maxCostUsd,
+    rigor: params.settings.rigor, createdAt: now, updatedAt: now,
   };
 }
 
-export function reactivateStepsForResume(
-  run: RunState,
-  retryFailed: boolean,
-  liveStepIds?: ReadonlySet<string>,
-): number {
+export function reactivateStepsForResume(run: RunState, retryFailed: boolean, liveStepIds?: ReadonlySet<string>): number {
   let reactivated = 0;
   for (const step of run.steps) {
     if (step.supersededByFirstPass || liveStepIds?.has(step.id)) continue;
-    if (step.status === "paused" || step.status === "running") {
-      step.status = "pending";
-      step.error = undefined;
-      reactivated += 1;
-    } else if (retryFailed && (step.status === "failed" || step.status === "skipped")) {
-      step.status = "pending";
-      step.error = undefined;
-      step.conflictFiles = undefined;
-      reactivated += 1;
+    if (step.status === "paused" || step.status === "running") { step.status = "pending"; step.error = undefined; reactivated += 1; }
+    else if (retryFailed && (step.status === "failed" || step.status === "skipped")) {
+      step.status = "pending"; step.error = undefined; step.conflictFiles = undefined; reactivated += 1;
     }
   }
   return reactivated;
@@ -159,35 +155,18 @@ export function markUnsatisfiableRunSteps(run: RunState): void {
   let changed = true;
   while (changed) {
     changed = false;
-    for (const step of run.steps) {
-      if (isStepUnsatisfiable(step, byId)) {
-        step.status = "skipped";
-        step.finishedAt = Date.now();
-        changed = true;
-      }
-    }
+    for (const step of run.steps) if (isStepUnsatisfiable(step, byId)) { step.status = "skipped"; step.finishedAt = Date.now(); changed = true; }
   }
 }
 
-export function selectLaunchableSteps(run: RunState, ready: readonly StepState[]): StepState[] {
-  if (run.isGitRepo) return [...ready];
-  const hasRunningWrite = run.steps.some((s) => s.status === "running" && s.mode === "write");
-  const picked: StepState[] = [];
-  let pickedWrite = hasRunningWrite;
-  for (const step of ready) {
-    if (step.mode === "write") {
-      if (pickedWrite) continue;
-      pickedWrite = true;
-    }
-    picked.push(step);
-  }
-  return picked;
+export function selectLaunchableSteps(_run: RunState, ready: readonly StepState[]): StepState[] {
+  return [...ready];
 }
 
 export function applyBudgetExceededPause(run: RunState): boolean {
   if (run.maxCostUsd <= 0 || run.spentUsd < run.maxCostUsd) return false;
   run.budgetPaused = true;
-  for (const s of run.steps) if (s.status === "pending") s.status = "paused";
+  for (const s of run.steps) if (s.status === "pending") { s.status = "paused"; s.pausedByBudget = true; }
   run.status = projectRunStatus(run.steps, true);
   return true;
 }
@@ -210,7 +189,9 @@ export function markFirstPassSuperseded(run: RunState, readyStep: StepState): st
 }
 
 export function applyBudgetStop(run: RunState): void {
-  for (const s of run.steps) if (s.status === "paused" || s.status === "pending") { s.status = "skipped"; s.finishedAt = Date.now(); }
+  for (const s of run.steps) {
+    if (s.status === "paused" || s.status === "pending") { s.status = "skipped"; s.pausedByBudget = undefined; s.finishedAt = Date.now(); }
+  }
   integrateSettledRun(run);
 }
 
@@ -242,10 +223,13 @@ export function assertRunMutable(run: RunState | null, verb: string, blockComple
   return run;
 }
 
-export function applyBudgetContinue(run: RunState): void {
+export function applyBudgetContinue(run: RunState, newMaxCostUsd: number): void {
+  if (!Number.isFinite(newMaxCostUsd) || newMaxCostUsd <= run.spentUsd || newMaxCostUsd > MAX_BUDGET_CAP_USD) {
+    throw new Error(`新的总预算上限无效（须大于已用 $${run.spentUsd.toFixed(3)} 且不超过 $${MAX_BUDGET_CAP_USD}）。`);
+  }
   run.budgetPaused = false;
-  run.maxCostUsd = run.spentUsd + Math.max(run.maxCostUsd, 1);
-  for (const s of run.steps) if (s.status === "paused") s.status = "pending";
+  run.maxCostUsd = newMaxCostUsd;
+  for (const s of run.steps) if (s.status === "paused" && s.pausedByBudget !== false) { s.status = "pending"; s.pausedByBudget = undefined; }
   run.status = "running";
 }
 
@@ -254,7 +238,8 @@ export function isRunTerminalOrStale(current: RunState | null, expected: RunStat
 }
 
 export function formatBudgetPauseQuestion(run: RunState): string {
-  return `本次任务累计费用已达约 $${run.spentUsd.toFixed(3)}（上限 $${run.maxCostUsd.toFixed(2)}），是否提高预算继续？`;
+  const nextCap = computeSuggestedBudgetCap(run);
+  return `本次任务累计费用已达约 $${run.spentUsd.toFixed(3)}（原上限 $${run.maxCostUsd.toFixed(2)}），是否将本次总预算上限提高到 $${nextCap.toFixed(2)} 继续（已在途调用仍可能产生费用）？`;
 }
 
 export function formatDeliveryReport(run: RunState): string {
@@ -265,15 +250,20 @@ export function formatDeliveryReport(run: RunState): string {
     const rep = s.reportPath ? `，完整报告：${s.reportPath}` : "";
     const note = s.decision ? ` — 待拍板：${s.decision.question}` : (s.error ? ` — 失败：${s.error}` : "");
     lines.push(`- ${s.title} [${s.status}${files}${rep}]${note}`);
+    if (s.status === "passed" && !s.supersededByFirstPass && s.summary) {
+      const clean = s.summary.trim();
+      const excerpt = s.reportPath ? `${clean.slice(0, 280)}…（汇报前请先读取 ${s.reportPath}）` : clean.slice(0, 600);
+      if (excerpt) lines.push(`  结论摘要：${excerpt}`);
+    }
   }
   if (run.budgetPaused) {
     lines.push(`待拍板（预算上限）：${formatBudgetPauseQuestion(run)} 选项：继续执行 / 停止并保留已完成结果`);
   }
   if (run.error) lines.push(`注意：${run.error}`);
-  if (run.status === "ready_to_apply" && (run.candidateCommit || !run.isGitRepo)) {
+  if (run.status === "ready_to_apply" && run.candidateCommit) {
     lines.push('下一步：请调用 dag_apply(action="preview") 查看改动摘要并征得用户确认后再写回工作区。');
   } else if (run.status === "completed") {
-    lines.push("本次为只读或零文件改动任务，无需写回工作区，请用人话整理结论汇报给用户。");
+    lines.push("本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。");
   }
   return lines.join("\n");
 }
@@ -303,6 +293,10 @@ export function integrateSettledRun(run: RunState): void {
     const terminalWrites = collectTerminalWriteSteps(run.steps);
     if (terminalWrites.length === 0) {
       run.status = "completed";
+    } else if (terminalWrites.some((t) => !t.commitSha || !commitExists(run.cwd, t.commitSha))) {
+      clearRunCandidate(run);
+      run.status = "failed";
+      run.error = "候选提交重建失败：部分已完成写步骤的 Git 提交已缺失，已阻断写回并保留现场供排查。";
     } else if (terminalWrites.length === 1) {
       const only = terminalWrites[0]!;
       run.candidateCommit = only.commitSha;
@@ -330,24 +324,43 @@ export function integrateSettledRun(run: RunState): void {
   run.summary = formatDeliveryReport(run);
 }
 
+export async function verifyIntegratedCandidate(
+  run: RunState,
+  options: {
+    isProjectTrusted: boolean;
+    verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[] }) => Promise<FastVerifyOutcome>;
+  },
+): Promise<void> {
+  if (run.status !== "ready_to_apply" || !run.isGitRepo || !run.baseCommit || !run.candidateCommit || !run.candidateWorktree) return;
+  if (collectTerminalWriteSteps(run.steps).length <= 1) return;
+  const changedFiles = listChangedFilesBetween(run.cwd, run.baseCommit, run.candidateCommit);
+  const extraCommands = [...new Set(
+    run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass).flatMap((s) => s.verify ?? []),
+  )];
+  const configCwd = run.launchCwd ?? run.cwd;
+  const res = options.verifyStep
+    ? await options.verifyStep({ cwd: run.candidateWorktree, configCwd, changedFiles, extraCommands })
+    : await runFastVerifyChecks({ cwd: run.candidateWorktree, configCwd, isProjectTrusted: options.isProjectTrusted, changedFiles, extraCommands });
+  const dirtyAfterVerify = res.ok && !isWorktreeCleanAt(run.candidateWorktree, run.candidateCommit);
+  if (res.ok && !dirtyAfterVerify) return;
+  const reason = dirtyAfterVerify
+    ? "并行分支集成复验期间修改了工作树文件，验证内容与交付快照不一致，已阻止写回。"
+    : `并行分支合并后的集成复验失败：${res.failed ? formatFastVerifyFailure(res.failed) : "验证未通过"}`;
+  removeStepWorktree(run.cwd, run.candidateWorktree, run.candidateBranch);
+  clearRunCandidate(run);
+  run.status = "failed";
+  run.error = reason;
+  run.summary = formatDeliveryReport(run);
+}
+
 export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean): ApplyPreviewResult {
-  const changedFromSteps = [...new Set(run.steps.filter((s) => !s.supersededByFirstPass).flatMap((s) => s.changedFiles))].sort();
-  let preview: CandidatePreview | null = null;
-  if (run.status === "applied" || run.status === "cancelled") {
-    preview = null;
-  } else if (run.isGitRepo && run.baseCommit && run.candidateCommit) {
-    preview = buildCandidatePreview(run.cwd, run.baseCommit, run.candidateCommit);
-  } else if (!run.isGitRepo && changedFromSteps.length > 0) {
-    const existing = changedFromSteps.filter((f) => Boolean(lstatSync(path.join(run.cwd, f), { throwIfNoEntry: false })));
-    const deleted = changedFromSteps.filter((f) => !lstatSync(path.join(run.cwd, f), { throwIfNoEntry: false }));
-    const nonGit = buildNonGitDiffSummary(run.cwd, { added: [], modified: existing, deleted, allChanged: changedFromSteps });
-    preview = { changedFiles: changedFromSteps, diffStat: nonGit.diffStat, diffPatch: nonGit.diffPatch, truncated: false };
-  }
-  const changedFiles = preview?.changedFiles ?? [];
+  const preview = (run.status !== "applied" && run.status !== "cancelled" && run.isGitRepo && run.baseCommit && run.candidateCommit)
+    ? buildCandidatePreview(run.cwd, run.baseCommit, run.candidateCommit)
+    : null;
   const governance = inspectChangedGovernance({
     cwd: run.launchCwd ?? run.cwd,
     inspectRoot: run.candidateWorktree && existsSync(run.candidateWorktree) ? run.candidateWorktree : run.cwd,
-    changedFiles,
+    changedFiles: preview?.changedFiles ?? [],
     isProjectTrusted,
   });
   return { run, preview, governance };
@@ -357,12 +370,12 @@ export function executeRunApply(run: RunState): { ok: boolean; appliedFiles: str
   if (run.status === "completed") return { ok: true, appliedFiles: [] };
   if (run.status !== "ready_to_apply") return { ok: false, appliedFiles: [], error: `当前计划状态为 ${run.status}，尚未达到可应用状态。` };
   if (!run.isGitRepo) {
-    run.status = "applied";
-    run.appliedFiles = [...new Set(run.steps.filter((s) => !s.supersededByFirstPass).flatMap((s) => s.changedFiles))].sort();
-    invalidateKnowledgeAuditCache(run.cwd);
-    return { ok: true, appliedFiles: run.appliedFiles };
+    return { ok: false, appliedFiles: [], error: "非 Git 目录不支持后台候选写回。" };
   }
   if (!run.baseCommit || !run.candidateCommit) {
+    if (collectTerminalWriteSteps(run.steps).length > 0) {
+      return { ok: false, appliedFiles: [], error: "候选提交尚未完成集成重建，请先执行 resume 恢复并复验后再写回。" };
+    }
     cleanupRunWorktrees(run.cwd, run.runId, collectRunBranches(run));
     clearRunCandidate(run);
     run.status = "applied";
@@ -372,12 +385,12 @@ export function executeRunApply(run: RunState): { ok: boolean; appliedFiles: str
   }
   const prepared = prepareApplyCandidate(run.cwd, run.baseCommit, run.candidateCommit);
   if (!prepared.ok) return { ok: false, appliedFiles: [], error: prepared.error };
-  saveApplyUndoSnapshot(run.cwd, run.runId, prepared.appliedFiles);
+  const preBackups = capturePreApplyBackups(run.cwd, prepared.appliedFiles);
+  const meta = { runId: run.runId, baseCommit: run.baseCommit, candidateCommit: run.candidateCommit };
+  saveApplyUndoRecord(run.cwd, meta, preBackups, false);
   const applied = applyPreparedPatch(run.cwd, prepared.patch!);
-  if (!applied.ok) {
-    removeUndoRecord(run.cwd);
-    return { ok: false, appliedFiles: [], error: applied.error };
-  }
+  if (!applied.ok) { removeUndoRecord(run.cwd); return { ok: false, appliedFiles: [], error: applied.error }; }
+  saveApplyUndoRecord(run.cwd, meta, preBackups, true);
   cleanupRunWorktrees(run.cwd, run.runId, collectRunBranches(run));
   clearRunCandidate(run);
   run.status = "applied";
@@ -386,16 +399,15 @@ export function executeRunApply(run: RunState): { ok: boolean; appliedFiles: str
   return { ok: true, appliedFiles: prepared.appliedFiles };
 }
 
-export function executeRunUndo(run: RunState | null, cwd?: string): { ok: boolean; restoredFiles: string[]; skippedFiles: string[]; error?: string } {
-  if (isRunActive(run)) return { ok: false, restoredFiles: [], skippedFiles: [], error: "当前仍有进行中或暂停的任务计划，请先取消或放弃后再撤回。" };
+export function executeRunUndo(run: RunState | null, cwd?: string): RestoreUndoResult {
+  if (isRunActive(run)) {
+    return { ok: false, restoredFiles: [], skippedFiles: [], driftedFiles: [], error: "当前仍有进行中或暂停的任务计划，请先取消或放弃后再撤回。" };
+  }
   const targetRoot = run?.cwd ?? inspectGitRepo(cwd ?? process.cwd()).root;
   const res = restoreLastApplyUndo(targetRoot);
   if (res.ok) {
     invalidateKnowledgeAuditCache(targetRoot);
-    if (run) {
-      if (!run.isGitRepo && run.status === "ready_to_apply") run.status = "cancelled";
-      if (run.status === "applied" || !run.isGitRepo) run.summary = `已撤回本次写回（恢复 ${res.restoredFiles.length} 个文件）。`;
-    }
+    if (run && run.status === "applied") run.summary = `已撤回本次写回（恢复 ${res.restoredFiles.length} 个文件）。`;
   }
   return res;
 }

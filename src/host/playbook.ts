@@ -53,7 +53,7 @@ export function formatActiveRunAnchor(run: RunState | null): string | null {
     return `当前项目后台任务已暂停（已完成 ${done}/${run.steps.length}，保留了全部现场）。用户说继续时调用 dag_control(action="resume")，说取消时调用 cancel。`;
   }
   if (run.status === "ready_to_apply") {
-    return `当前项目后台任务已完成（${done}/${run.steps.length}），${run.isGitRepo ? "改动尚未写回工作区" : "改动已暂存并留有还原快照"}。请用 dag_apply(action="preview") 向用户确认后再 apply 或 discard。`;
+    return `当前项目后台任务已完成（${done}/${run.steps.length}），改动尚未写回工作区。请用 dag_apply(action="preview") 向用户确认后再 apply 或 discard。`;
   }
   if (run.status === "failed") {
     return `当前项目后台任务已停止（${done}/${run.steps.length}）：${run.error ?? "部分步骤失败"}。可查 dag_control(action="status") 决定 resume 重试、extend 补修或放弃。`;

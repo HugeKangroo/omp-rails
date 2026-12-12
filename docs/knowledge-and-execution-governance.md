@@ -38,7 +38,7 @@
 
 ## 3. 对 OMP 原生 `manage_skill` / `memory` 的审慎态度与职责拆分
 
-实测 OMP `19.4.9` 已内置 `manage_skill`、`learn`、`retain`、`recall`、`reflect`、`memory_edit`、`context_notes`、`autolearn.enabled` 与 `~/.omp/agent/managed-skills/`。这套机制方便，但**缺乏治理时本身就是熵增陷阱**：
+实测 OMP（`>= 19.4.9`）已内置 `manage_skill`、`learn`、`retain`、`recall`、`reflect`、`memory_edit`、`context_notes`、`autolearn.enabled` 与 `~/.omp/agent/managed-skills/`。这套机制方便，但**缺乏治理时本身就是熵增陷阱**：
 
 1. **全局命名空间污染与近亲复制**：模型完成相似任务时倾向于随手新建略微改名的全局 Skill（例如同一类主题出现多个名称近似、内容重叠的副本），无合并、无淘汰。
 2. **自然语言配方无失效检测**：CLI 参数、接口或目录结构变化后，脚本会立刻报错暴露，而散文式 Skill 会静默继续误导后续会话。
@@ -66,7 +66,7 @@
      - **先访谈对齐再落盘（`grill-with-docs`）**：先通过聚焦问答对齐目标、边界、术语表（Glossary）与关键决策（ADR），经人确认后再生成文档。
    - **明确拒绝**：不给普通项目默认铺装大量通用 Skill；不允许模型跳过真人 diff 审批直接修改 `AGENTS.md` / `CLAUDE.md`。
 
-2. **Lauren Tan (`@poteto`) — `pstack`**（`cursor/plugins/tree/main/pstack`，衔接 [2026-12-01 笔记](pstack-tools-harness2-architecture-2026-12-01.md)）
+2. **Lauren Tan (`@poteto`) — `pstack`**（`cursor/plugins/tree/main/pstack`，衔接仓库历史笔记 `docs/pstack-tools-harness2-architecture-2026-12-01.md`）
    - **吸收**：
      - **`/correct` 沉淀阶梯**：消除重复错误时按「结构/边界 → 类型/配置 → 确定性静态检查/脚本 → 最小反例测试 → 文档最后」逐级固化，并要求新校验能实际拦截历史反例；
      - **`principle-build-the-lever`**：先在真实样本上跑通小样，再提炼最小可复跑脚本并验证其能区分正反例；
@@ -74,7 +74,7 @@
      - **反 AI Slop**：拒绝无依据的过度抽象、空洞套话和未实测的“看起来正确”。
    - **明确拒绝**：不靠纯提示词软约定替代宿主权限与交接证据校验；不默认把简单单域任务强制升级为重型多 Agent 编排。
 
-3. **Harness² 历史对照实证**（见 [pstack-tools-harness2-architecture-2026-12-01.md](pstack-tools-harness2-architecture-2026-12-01.md)）
+3. **Harness² 历史对照实证**（见仓库历史笔记 `docs/pstack-tools-harness2-architecture-2026-12-01.md`）
    - **吸收**：区分“本次获选继续”“本次已验收”与“跨任务值得复用”；只在对照实测证明净收益（含时间与费用、不掩盖逐题倒退）时才升级为默认行为；目录检索优先于长列表截断。
 
 ---
@@ -85,11 +85,11 @@
 - **后台防污染隔离**：所有子步骤短命会话强制 `advisor=false`、`memory=off`、`autolearn=off`，并统一屏蔽 `manage_skill`/`learn`/`memory_edit`/`retain`/`context_notes`/`new_context`（见 [step-executor.ts](../src/runner/step-executor.ts)），彻底杜绝中途试错回流污染全局记忆或 Skill。
 - **规范文件、需求真源与自定义 Agent/Skill 分层审批边界**：[doc-governance.ts](../src/core/doc-governance.ts) 识别 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`（不区分大小写，含符号链接解析）、`.omp/agents/**`、`.omp/skills/**` 与 `.omp/plugin-overrides.json` 以及 `docSyncRules` 漂移；在 `dag_apply(preview)` 自动高亮提醒真人确认并按需发出 `SPEC.md` 同步/沉淀轻提醒，前台每轮为已有 `SPEC.md` 的项目注入 1 行路径指针，且默认触发零历史盲审（[blind-review.ts](../src/runner/blind-review.ts) 亦自动对照 `SPEC.md` 核查），配套 [doc-sync](../skills/doc-sync/SKILL.md)、[sharpen](../skills/sharpen/SKILL.md) 与 [interrogate](../skills/interrogate/SKILL.md) 闭环执行。
 - **零成本项目知识库确定性体检**：[knowledge-audit.ts](../src/core/knowledge-audit.ts) 提供零 LLM 成本只读体检（`project_audit` 工具与 `/audit` 命令），检查 `AGENTS.md` 缺失/行数膨胀、统一的活文档两层渐进防膨胀（`doc_oversized`：`SPEC.md`/`docs/SPEC.md > 300` 行、`README.md`/`docs/spec/** > 400` 行、其余非归档活文档 `> 500` 行，自动跳过 `archive/`、`adr/` 与带日期历史快照）、Markdown 相对路径死链与越界链接（含根目录 `SPEC.md`）、根目录散落野文档，以及 `.omp/skills/` 与 `.omp/agents/` 的纯防守只读卫生检查（缺 frontmatter、超长、近亲重复）。
-- **内置 SOP 克制原则与预算棘轮**：`skills/` 下严格收口为 **6 个**内置技能（由 [check-quality.ts](../scripts/check-quality.ts) 机械锁死上限：总数 `<= 8`、自动触发 `<= 4`、单文件 `<= 80` 行、自动描述 `<= 220` 字符）：
+- **内置 SOP 克制原则与预算棘轮**：`skills/` 下严格收口为 **6 个**内置技能（由仓库门禁 `scripts/check-quality.ts` 机械锁死上限：总数 `<= 8`、自动触发 `<= 4`、单文件 `<= 80` 行、自动描述 `<= 220` 字符）：
   - **3 个自动按需触发**（自然语言直达）：`sharpen`（只读：概念重构 + 逐题访谈 + 可执行契约 3 合 1）、`interrogate`（只读：对抗审计 + 影响面 5 级安全证明 + Git 历史 `why` 考古）、`benchmark-check`（评测只读：性能/算法指标 7 连拷问；迭代爬山优化须走隔离 `dag_run` 或人工确认）；
   - **3 个低频手动触发**（`disable-model-invocation: true`，0 常驻上下文）：`doc-sync`（含重复错归类与红灯证伪转检查）、`skill-distill`、`unslop`。
-- **极薄确定性 Harness 与原生复用**：4 主工具 TypeBox 契约（[tools.ts](../src/host/tools.ts)）、原生 `ctx.startAgent` 接入 Agent Hub（[subagent-bridge.ts](../src/host/subagent-bridge.ts)）、通用冷启动 `<project-orientation>`（[orientation.ts](../src/core/orientation.ts)）、结构化 `acceptance` 与超长报告磁盘外置（[run-store.ts](../src/runner/run-store.ts)）、极简子工具面（读 4 / 写 6）、确定性空转熔断（[loop-guard.ts](../src/core/loop-guard.ts)）、受信任项目 `fastVerifyCommands`（[fast-verify.ts](../src/runner/fast-verify.ts)）、统一只追加 DAG / Swarm 调度与真实 Git worktree 隔离合并（[dag-scheduler.ts](../src/runner/dag-scheduler.ts)、[worktree.ts](../src/runner/worktree.ts)）、v2 严格 AST 质量门禁（含 0 `src/` 注释与 Skill 预算棘轮，[check-quality.ts](../scripts/check-quality.ts)）与实机 OMP RPC 发布门禁（[verify-release-gate.ts](../scripts/verify-release-gate.ts)）。
+- **极薄确定性 Harness 与原生复用**：4 主工具 TypeBox 契约（[tools.ts](../src/host/tools.ts)）、宿主可核实确认写回与显式预算续批（[approval.ts](../src/host/approval.ts)）、原生 `ctx.startAgent` 接入 Agent Hub（[subagent-bridge.ts](../src/host/subagent-bridge.ts)）、通用冷启动 `<project-orientation>`（[orientation.ts](../src/core/orientation.ts)）、结构化 `acceptance` 与超长报告磁盘外置（[run-store.ts](../src/runner/run-store.ts)）、同构子工具边界（只读按 `isHostReadOnlyTool` 白名单收口，写步骤继承完整 OMP 原生工具并屏蔽全局状态污染与递归工具）、确定性空转熔断（[loop-guard.ts](../src/core/loop-guard.ts)）、受信任项目 `fastVerifyCommands`（[fast-verify.ts](../src/runner/fast-verify.ts)）、统一只追加 DAG / Swarm 调度与真实 Git worktree 隔离合并（[dag-scheduler.ts](../src/runner/dag-scheduler.ts)、[worktree.ts](../src/runner/worktree.ts)）、v2 严格 AST 质量门禁（含 0 `src/` 注释与 Skill 预算棘轮，`scripts/check-quality.ts`）与实机 OMP RPC 发布门禁（`scripts/verify-release-gate.ts`）。
 - **极简意图设置**：[package.json](../package.json) 面向用户仅暴露 5 项意图级全局设置（`mode`、`rigor`、`brainModel`、`workerModel`、`maxCostUsd`），`mode` 默认 `"assist"` 并支持 `"off"`（零侵入）与 `"strict_coordinator"`（严格只读总控），`rigor` 统一派生返修轮次、盲审策略与空转灵敏度。
 
 ### 明确缺口（后续按优先级补齐，当前不得宣称已具备）
-1. **真实云端多档模型实测尚缺**：现有全量单测与 8 场景 `check:e2e` 均为零 API 费用的确定性本地/RPC 门禁；不同档位真实云端模型（含纯 Flash 次级模型与强模型）在 `fast` / `balanced` / `strict` 档位下的实际交付率、返工次数与 Token 成本对比尚待用户授权计费后执行实盘对照评测。
+1. **真实云端多档模型实测尚缺**：现有全量单测与 10 场景 `check:e2e` 均为零 API 费用的确定性本地/RPC 门禁；不同档位真实云端模型（含纯 Flash 次级模型与强模型）在 `fast` / `balanced` / `strict` 档位下的实际交付率、返工次数与 Token 成本对比尚待用户授权计费后执行实盘对照评测。

@@ -68,7 +68,7 @@ function guardAssistSensitiveWrite(pi: any, ev: any, cwd: string, repoRoot: stri
   if (blocked.length === 0) return undefined;
   return {
     block: true,
-    reason: `受保护的规范/需求/技能文件 (${blocked.join(", ")}) 不能在主会话直接修改，必须经后台隔离流水线并预览确认（支持 Git 隔离与非 Git 写前快照，均保留既有未提交改动）。请改用 dag_run（bash 中可直接执行：dag_run -j '{"goal":"...","template":"implement"}'），完成后用 dag_apply -j '{"action":"preview"}' 给用户确认；切勿改用 bash 直接覆写文件。`,
+    reason: `受保护的规范/需求/技能文件 (${blocked.join(", ")}) 不能在主会话直接修改，必须经后台隔离流水线并预览确认（独立 Git worktree 隔离执行，保留既有未提交改动）。请改用 dag_run（bash 中可直接执行：dag_run -j '{"goal":"...","template":"implement"}'），完成后用 dag_apply -j '{"action":"preview"}' 给用户确认；切勿改用 bash 直接覆写文件。`,
   };
 }
 

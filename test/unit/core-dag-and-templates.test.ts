@@ -186,5 +186,28 @@ describe("core/templates & dag-graph", () => {
     multiHop[3]!.status = "skipped";
     multiHop[4]!.status = "passed"; multiHop[4]!.winnerStepId = "a2";
     expect(collectTerminalWriteSteps(multiHop).map((s) => s.id)).toEqual(["a1"]);
+
+    // S01: first_pass winner MUST NOT supersede a sibling still required by another active consumer:
+    const shared = buildDagSteps([
+      { id: "fast", title: "Fast", goal: "Fast read", mode: "read" },
+      { id: "slow", title: "Slow", goal: "Slow read", mode: "read" },
+      { id: "pick", title: "Pick", goal: "First pass", mode: "read", dependsOn: ["fast", "slow"], join: "first_pass" },
+      { id: "required", title: "Required", goal: "Needs slow", mode: "write", dependsOn: ["slow"] },
+    ]);
+    shared[0]!.status = "passed"; shared[0]!.finishedAt = 10;
+    shared[1]!.status = "running";
+    expect(findSupersededSiblings(shared[2]!, shared)).toEqual([]);
+
+    // D07 & V05: Reject case-colliding step IDs (on case-insensitive volumes) & >5 verify commands:
+    expect(() => buildDagSteps([
+      { id: "A", title: "Upper", goal: "g1", mode: "write" },
+      { id: "a", title: "Lower", goal: "g2", mode: "write" },
+    ])).toThrow(/case-colliding/i);
+    const single = buildDagSteps([{ id: "Alpha", title: "Alpha", goal: "g", mode: "read" }]);
+    expect(() => extendDagSteps(single, [{ id: "alpha", title: "Lower", goal: "g2", mode: "write" }])).toThrow(/case-collide/i);
+    expect(() => buildDagSteps([{
+      id: "too-many", title: "Too many", goal: "g", mode: "write",
+      verify: ["true", "true", "true", "true", "true", "false"],
+    }])).toThrow(/max 5/);
   });
 });

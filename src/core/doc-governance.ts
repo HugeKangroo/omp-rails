@@ -13,13 +13,16 @@ export interface DocSyncRule {
 }
 
 export interface GovernanceHighlight {
-  sensitiveFiles: string[];
-  docDriftSummary?: string;
-  specHint?: string;
-  suggestedDocs: string[];
+  sensitiveFiles: string[]; sensitiveLinks?: string[]; docDriftSummary?: string; specHint?: string; suggestedDocs: string[];
 }
+export interface GovernanceSymlinkEntry { linkRel: string; targetRel: string; isDir: boolean; }
 
 const SPEC_CANDIDATES = ["SPEC.md", "docs/SPEC.md", "spec.md", "docs/spec.md"] as const;
+const PROTECTED_SYMLINK_CANDIDATES: readonly { rel: string; isDir: boolean }[] = [
+  { rel: ".omp/skills", isDir: true }, { rel: ".omp/agents", isDir: true }, { rel: ".omp/plugin-overrides.json", isDir: false },
+  { rel: "AGENTS.md", isDir: false }, { rel: "CLAUDE.md", isDir: false }, { rel: "SPEC.md", isDir: false },
+  { rel: "docs/SPEC.md", isDir: false }, { rel: "spec.md", isDir: false }, { rel: "docs/spec.md", isDir: false },
+];
 
 const DEFAULT_CONTRACT_ENTRIES = ["package.json", "skills/**", ".omp/agents/**", "**/*schema*.ts", "**/*tools*.ts", "**/*cli*.ts"];
 const ORDINARY_DOCS = ["README.md", "docs/**"];
@@ -119,41 +122,58 @@ function buildSpecSyncHint(inspectDir: string, changed: readonly string[], codeC
     : undefined;
 }
 
-export function collectGovernanceSymlinkRoots(inspectDir: string): string[] {
-  const roots: string[] = [];
-  for (const sub of [".omp/skills", ".omp/agents"]) {
-    const abs = path.join(inspectDir, sub);
+export function collectGovernanceSymlinkLinks(inspectDir: string): GovernanceSymlinkEntry[] {
+  const entries: GovernanceSymlinkEntry[] = [], seen = new Set<string>();
+  for (const item of PROTECTED_SYMLINK_CANDIDATES) {
+    const abs = path.join(inspectDir, item.rel);
     if (!pathStat(abs)?.isSymbolicLink()) continue;
     const safe = resolveSafeTargetRealpath(inspectDir, abs);
-    if (!safe.escapesWorkspace && safe.relPath && !isGovernanceSensitivePath(safe.relPath)) {
-      roots.push(safe.relPath.toLowerCase().replace(/\/+$/, ""));
-    }
+    if (safe.escapesWorkspace || !safe.relPath) continue;
+    const targetRel = safe.relPath.replace(/\/+$/, ""), key = `${item.rel.toLowerCase()}->${targetRel.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push({ linkRel: item.rel, targetRel, isDir: item.isDir });
   }
-  return roots;
+  return entries;
 }
+
+export function collectGovernanceSymlinkRoots(inspectDir: string): string[] {
+  return collectGovernanceSymlinkLinks(inspectDir).filter((e) => !isGovernanceSensitivePath(e.targetRel)).map((e) => e.targetRel.toLowerCase());
+}
+
+const matchGovernanceLink = (normPath: string, e: GovernanceSymlinkEntry): boolean => {
+  const t = e.targetRel.toLowerCase();
+  return e.isDir ? (normPath === t || normPath.startsWith(`${t}/`)) : normPath === t;
+};
 
 export function isPathSensitiveInDir(inspectDir: string, rel: string, symlinkRoots?: readonly string[]): boolean {
   if (isGovernanceSensitivePath(rel)) return true;
   const physical = resolveSafeTargetRealpath(inspectDir, rel);
   if (physical.escapesWorkspace || isGovernanceSensitivePath(physical.relPath)) return true;
-  const roots = symlinkRoots ?? collectGovernanceSymlinkRoots(inspectDir);
-  if (roots.length === 0) return false;
   const normRel = normalizeRelPath(rel).replace(/^\/+/, "").toLowerCase();
   const normPhys = normalizeRelPath(physical.relPath).replace(/^\/+/, "").toLowerCase();
-  return roots.some((r) => normRel === r || normRel.startsWith(`${r}/`) || normPhys === r || normPhys.startsWith(`${r}/`));
+  if (symlinkRoots) return symlinkRoots.some((r) => normRel === r || normRel.startsWith(`${r}/`) || normPhys === r || normPhys.startsWith(`${r}/`));
+  return collectGovernanceSymlinkLinks(inspectDir).some((e) => matchGovernanceLink(normRel, e) || matchGovernanceLink(normPhys, e));
+}
+
+function collectSensitiveGovernance(inspectDir: string, cwd: string, changed: readonly string[]): { sensitive: Set<string>; sensitiveLinks: string[] } {
+  const links = [...collectGovernanceSymlinkLinks(inspectDir), ...(inspectDir !== cwd ? collectGovernanceSymlinkLinks(cwd) : [])];
+  const roots = [...new Set(links.filter((e) => !isGovernanceSensitivePath(e.targetRel)).map((e) => e.targetRel.toLowerCase()))];
+  const sensitive = new Set<string>(changed.filter((rel) => isPathSensitiveInDir(inspectDir, rel, roots)));
+  const linkHits = new Set<string>();
+  for (const rel of changed) {
+    const normRel = rel.replace(/^\/+/, "").toLowerCase();
+    for (const e of links) if (matchGovernanceLink(normRel, e)) { sensitive.add(rel); linkHits.add(`${e.linkRel} -> ${rel}`); }
+  }
+  return { sensitive, sensitiveLinks: [...linkHits].sort() };
 }
 
 export function inspectChangedGovernance(input: {
-  cwd: string;
-  inspectRoot?: string;
-  changedFiles: readonly string[];
-  isProjectTrusted: boolean;
-  rules?: readonly DocSyncRule[] | null;
+  cwd: string; inspectRoot?: string; changedFiles: readonly string[]; isProjectTrusted: boolean; rules?: readonly DocSyncRule[] | null;
 }): GovernanceHighlight {
   const changed = [...new Set(input.changedFiles.map(normalizeRelPath).filter(Boolean))].sort();
   const inspectDir = input.inspectRoot ?? input.cwd;
-  const symlinkRoots = collectGovernanceSymlinkRoots(inspectDir);
-  const sensitive = new Set<string>(changed.filter((rel) => isPathSensitiveInDir(inspectDir, rel, symlinkRoots)));
+  const { sensitive, sensitiveLinks } = collectSensitiveGovernance(inspectDir, input.cwd, changed);
 
   const rules = input.rules !== undefined ? input.rules : loadProjectDocSyncRules(input.cwd, input.isProjectTrusted);
   const defaultCandidates = changed.filter((f) => !matchesGlobList(f, NON_TRIGGERS) && !isInstructionBasename(f) && !isSpecDocPath(f));
@@ -196,7 +216,8 @@ export function inspectChangedGovernance(input: {
     : undefined;
   const specHint = buildSpecSyncHint(inspectDir, changed, defaultCandidates);
   return {
-    sensitiveFiles: [...sensitive].sort(), suggestedDocs,
-    ...(docDriftSummary ? { docDriftSummary } : {}), ...(specHint ? { specHint } : {}),
+    sensitiveFiles: [...sensitive].sort(),
+    ...(sensitiveLinks.length > 0 ? { sensitiveLinks } : {}),
+    suggestedDocs, ...(docDriftSummary ? { docDriftSummary } : {}), ...(specHint ? { specHint } : {}),
   };
 }

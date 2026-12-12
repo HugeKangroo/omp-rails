@@ -286,45 +286,98 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("detects changed files, runs fastVerify repair loop & blind review in non-Git folders", async () => {
+  test("blocks non-Git and zero-commit Git write plans while allowing read-only plans, and enforces fingerprint-safe undo (D01/D02/D05)", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-nongit-"));
+    const emptyGit = mkdtempSync(path.join(tmpdir(), "rails-v2-empty-git-"));
+    const repo = initTempGitRepo("rails-v2-safe-undo-");
     try {
       writeFileSync(path.join(dir, "notes.md"), "initial\n");
-      const scheduler = new DagScheduler();
-      let reviewSeenDiff = "";
-      scheduler.startRun({
-        cwd: dir,
-        goal: "Update non-git notes",
-        steps: [{
-          id: "edit-doc",
-          title: "Edit notes",
-          goal: "Write validated notes.md",
-          mode: "write",
-          verify: ["grep -q '^verified$' notes.md"],
-          review: true,
-        }],
+      execFileSync("git", ["init", "-b", "main"], { cwd: emptyGit });
+
+      const roRuntime = {
+        isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async () => ({ outcome: "done" as const, assistantText: "Read-only ok", usage: { inputTokens: 3, outputTokens: 3, costUsd: 0 } }),
+      };
+
+      const sWriteNg = new DagScheduler();
+      expect(() => sWriteNg.startRun({
+        cwd: dir, goal: "Write in non-git",
+        steps: [{ id: "edit", title: "Edit", goal: "Edit notes", mode: "write" }],
+        runtime: roRuntime,
+      })).toThrow(/不是已初始化首个提交的 Git 仓库/);
+      expect(readFileSync(path.join(dir, "notes.md"), "utf8")).toBe("initial\n");
+
+      const sEmptyGit = new DagScheduler();
+      expect(() => sEmptyGit.startRun({
+        cwd: emptyGit, goal: "Write in zero-commit git",
+        steps: [{ id: "edit", title: "Edit", goal: "Edit", mode: "write" }],
+        runtime: roRuntime,
+      })).toThrow(/不是已初始化首个提交的 Git 仓库/);
+
+      const sReadNg = new DagScheduler();
+      sReadNg.startRun({
+        cwd: dir, goal: "Read-only survey in non-git",
+        steps: [{ id: "inv", title: "Survey", goal: "Inspect notes.md", mode: "read" }],
+        runtime: roRuntime,
+      });
+      await sReadNg.waitForIdle();
+      expect(sReadNg.getRun()!.isGitRepo).toBe(false);
+      expect(sReadNg.getRun()!.status).toBe("completed");
+      expect(() => sReadNg.extendRun([{ id: "w", title: "Write", goal: "Edit", mode: "write", dependsOn: ["inv"] }], roRuntime))
+        .toThrow(/不是已初始化首个提交的 Git 仓库/);
+
+      // D02: Fingerprint-safe undo blocks overwriting human post-apply edits (both modified & newly added files):
+      const sUndo = new DagScheduler();
+      sUndo.startRun({
+        cwd: repo, goal: "Modify shared.txt and add created.txt",
+        steps: [{ id: "w", title: "Write", goal: "Update files", mode: "write", review: false }],
         runtime: {
           isProjectTrusted: true,
-          settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
-          executeTurn: async ({ workDir, repairFeedback }) => {
-            writeFileSync(path.join(workDir, "notes.md"), repairFeedback ? "verified\n" : "draft\n");
-            return { outcome: "done", assistantText: "Edited", usage: { inputTokens: 5, outputTokens: 5, costUsd: 0.01 } };
-          },
-          reviewStep: async ({ diffStat }) => {
-            reviewSeenDiff = diffStat;
-            return { result: parseBlindReviewVerdict("VERDICT: PASS\nClean update."), usage: { inputTokens: 5, outputTokens: 5, costUsd: 0.005 } };
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "shared.txt"), "applied-v1\n");
+            writeFileSync(path.join(workDir, "created.txt"), "new-v1\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 2, outputTokens: 2, costUsd: 0 } };
           },
         },
       });
-      await scheduler.waitForIdle();
-      const run = scheduler.getRun()!;
-      expect(run.isGitRepo).toBe(false);
-      expect(run.status).toBe("ready_to_apply");
-      expect(run.steps[0]!.changedFiles).toEqual(["notes.md"]);
-      expect(run.steps[0]!.attempt).toBe(2); // 1 fail fastVerify + 1 repair pass!
-      expect(reviewSeenDiff).toContain("M notes.md");
+      await sUndo.waitForIdle();
+      expect(sUndo.applyChanges().ok).toBe(true);
+      expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("applied-v1\n");
+      expect(readFileSync(path.join(repo, "created.txt"), "utf8")).toBe("new-v1\n");
+
+      writeFileSync(path.join(repo, "shared.txt"), "human edit\n");
+      writeFileSync(path.join(repo, "created.txt"), "more human edits\n");
+      const driftRes = sUndo.undoLastApply(repo);
+      expect(driftRes.ok).toBe(false);
+      expect(driftRes.driftedFiles).toEqual(["created.txt", "shared.txt"]);
+      expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("human edit\n");
+      expect(readFileSync(path.join(repo, "created.txt"), "utf8")).toBe("more human edits\n");
+      expect(existsSync(path.join(repo, ".omp-rails", "last-apply-undo.json"))).toBe(true);
+
+      // Once human restores files back to post-apply state, undo succeeds cleanly:
+      writeFileSync(path.join(repo, "shared.txt"), "applied-v1\n");
+      writeFileSync(path.join(repo, "created.txt"), "new-v1\n");
+      const cleanUndo = sUndo.undoLastApply(repo);
+      expect(cleanUndo.ok).toBe(true);
+      expect(cleanUndo.driftedFiles).toEqual([]);
+      expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("line1\n");
+      expect(existsSync(path.join(repo, "created.txt"))).toBe(false);
+
+      // Legacy undo record missing post-apply fingerprint fails closed:
+      const { restoreLastApplyUndo } = await import("../../src/runner/fs-diff.ts");
+      writeFileSync(path.join(repo, ".omp-rails", "last-apply-undo.json"), JSON.stringify({
+        runId: "legacy", appliedAt: 1, files: [{ relPath: "shared.txt", existed: true, contentBase64: Buffer.from("x").toString("base64") }],
+      }));
+      const legacyRes = restoreLastApplyUndo(repo);
+      expect(legacyRes.ok).toBe(false);
+      expect(legacyRes.error).toContain("缺少写后指纹");
+      expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("line1\n");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+      rmSync(emptyGit, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 
@@ -435,40 +488,79 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("serializes non-Git writes, merges undo across steps, and verifies verdict + child settings isolation", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-nongit-ser-"));
+  test("enforces explicit budget approval (S02), verifies verdict + child settings isolation & explicit step.verify on zero diff", async () => {
+    const repo = initTempGitRepo("rails-v2-budget-s02-");
     try {
-      writeFileSync(path.join(dir, "a.txt"), "orig-a\n");
-      writeFileSync(path.join(dir, "b.txt"), "orig-b\n");
-      let activeWrites = 0;
-      let maxConcurrentWrites = 0;
-      const scheduler = new DagScheduler();
-      scheduler.startRun({
-        cwd: dir,
-        goal: "Non-git parallel writes serialize",
+      let dispatchedSteps: string[] = [];
+      const budgetRuntime = {
+        isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const, maxCostUsd: 0.05 },
+        executeTurn: async ({ step, workDir }: any) => {
+          dispatchedSteps.push(step.id);
+          writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
+          return { outcome: "done" as const, assistantText: step.id, usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.06 } };
+        },
+      };
+
+      // S02-1: "不要加钱" stops cleanly without raising maxCostUsd or dispatching step 2:
+      const sRefuse = new DagScheduler();
+      sRefuse.startRun({
+        cwd: repo, goal: "Budget refuse",
         steps: [
-          { id: "w1", title: "W1", goal: "Edit a", mode: "write", review: false },
-          { id: "w2", title: "W2", goal: "Edit b", mode: "write", review: false },
+          { id: "s1", title: "S1", goal: "Write s1", mode: "write", review: false },
+          { id: "s2", title: "S2", goal: "Write s2", mode: "write", dependsOn: ["s1"], review: false },
         ],
+        runtime: budgetRuntime,
+      });
+      await sRefuse.waitForIdle();
+      expect(sRefuse.getRun()!.budgetPaused).toBe(true);
+      await sRefuse.answerDecision("", "不要加钱", budgetRuntime);
+      await sRefuse.waitForIdle();
+      expect(sRefuse.getRun()!.maxCostUsd).toBe(0.05);
+      expect(sRefuse.getRun()!.steps[1]!.status).toBe("skipped");
+      expect(dispatchedSteps).toEqual(["s1"]);
+      await sRefuse.discardRun();
+
+      // S02-2: Unverified "继续" without explicit newMaxCostUsd fails closed; explicit approved cap resumes:
+      dispatchedSteps = [];
+      const sApprove = new DagScheduler();
+      sApprove.startRun({
+        cwd: repo, goal: "Budget explicit approve",
+        steps: [
+          { id: "s1", title: "S1", goal: "Write s1", mode: "write", review: false },
+          { id: "s2", title: "S2", goal: "Write s2", mode: "write", dependsOn: ["s1"], review: false },
+        ],
+        runtime: budgetRuntime,
+      });
+      await sApprove.waitForIdle();
+      await expect(sApprove.answerDecision("", "继续", budgetRuntime)).rejects.toThrow(/未收到经核实的加额批准/);
+      expect(sApprove.getRun()!.budgetPaused).toBe(true);
+      expect(sApprove.getRun()!.maxCostUsd).toBe(0.05);
+      expect(dispatchedSteps).toEqual(["s1"]);
+
+      await expect(sApprove.answerDecision("", "继续", budgetRuntime, { budgetDecision: "continue", newMaxCostUsd: 0.05 })).rejects.toThrow(/新的总预算上限无效/);
+      await sApprove.answerDecision("", "同意提高到 0.20", budgetRuntime, { budgetDecision: "continue", newMaxCostUsd: 0.2 });
+      await sApprove.waitForIdle();
+      expect(sApprove.getRun()!.maxCostUsd).toBe(0.2);
+      expect(sApprove.getRun()!.status).toBe("ready_to_apply");
+      expect(dispatchedSteps).toEqual(["s1", "s2"]);
+      await sApprove.discardRun();
+
+      // Explicit step.verify MUST run even if write step produced 0 file changes:
+      const sZero = new DagScheduler();
+      sZero.startRun({
+        cwd: repo, goal: "Verify on zero diff",
+        steps: [{ id: "noop", title: "Noop", goal: "Must produce out.txt", mode: "write", verify: ["test -f out.txt"], review: false }],
         runtime: {
           isProjectTrusted: true,
           settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
-          executeTurn: async ({ step, workDir }) => {
-            activeWrites += 1;
-            maxConcurrentWrites = Math.max(maxConcurrentWrites, activeWrites);
-            await new Promise((r) => setTimeout(r, 30));
-            writeFileSync(path.join(workDir, step.id === "w1" ? "a.txt" : "b.txt"), `new-${step.id}\n`);
-            activeWrites -= 1;
-            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 2, outputTokens: 2, costUsd: 0 } };
-          },
+          executeTurn: async () => ({ outcome: "done", assistantText: "did nothing", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
         },
       });
-      await scheduler.waitForIdle();
-      expect(maxConcurrentWrites).toBe(1);
-      expect(scheduler.previewApply(true).preview?.changedFiles).toEqual(["a.txt", "b.txt"]);
-      await scheduler.discardRun();
-      expect(readFileSync(path.join(dir, "a.txt"), "utf8")).toBe("orig-a\n");
-      expect(readFileSync(path.join(dir, "b.txt"), "utf8")).toBe("orig-b\n");
+      await sZero.waitForIdle();
+      expect(sZero.getRun()!.status).toBe("failed");
+      expect(sZero.getRun()!.steps[0]!.verifyRuns.length).toBeGreaterThan(0);
+      await sZero.cancelRun();
 
       // Blind review verdict hardening:
       expect(parseBlindReviewVerdict("Pass 1 found a bug in auth.ts").passed).toBe(false);
@@ -500,60 +592,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(errRes.outcome).toBe("error");
       expect(errRes.error).toBe("rate limit");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("preserves non-Git partial undo on need_decision/discard & runs explicit step.verify on zero file changes", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-nongit-part-"));
-    try {
-      writeFileSync(path.join(dir, "doc.txt"), "original\n");
-      const s = new DagScheduler();
-      s.startRun({
-        cwd: dir,
-        goal: "Non-git partial rollback + explicit verify",
-        steps: [{ id: "edit", title: "Edit", goal: "Edit doc", mode: "write", review: false }],
-        runtime: {
-          isProjectTrusted: true,
-          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
-          executeTurn: async ({ workDir }) => {
-            writeFileSync(path.join(workDir, "doc.txt"), "half-edited\n");
-            writeFileSync(path.join(workDir, "temp.txt"), "partial\n");
-            return {
-              outcome: "needs_decision",
-              assistantText: "Need input",
-              decision: { question: "Proceed?", askedAt: Date.now() },
-              usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
-            };
-          },
-        },
-      });
-      await s.waitForIdle();
-      expect(s.getRun()!.status).toBe("waiting_decision");
-      expect(s.getRun()!.steps[0]!.changedFiles).toEqual(["doc.txt", "temp.txt"]);
-
-      // Discarding while waiting_decision cleanly rolls back ALL partial non-Git edits!
-      await s.discardRun();
-      expect(readFileSync(path.join(dir, "doc.txt"), "utf8")).toBe("original\n");
-      expect(existsSync(path.join(dir, "temp.txt"))).toBe(false);
-
-      // Explicit step.verify MUST run even if write step produced 0 file changes:
-      const s2 = new DagScheduler();
-      s2.startRun({
-        cwd: dir,
-        goal: "Verify on zero diff",
-        steps: [{ id: "noop", title: "Noop", goal: "Must produce out.txt", mode: "write", verify: ["test -f out.txt"], review: false }],
-        runtime: {
-          isProjectTrusted: true,
-          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
-          executeTurn: async () => ({ outcome: "done", assistantText: "did nothing", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
-        },
-      });
-      await s2.waitForIdle();
-      expect(s2.getRun()!.status).toBe("failed");
-      expect(s2.getRun()!.steps[0]!.verifyRuns.length).toBeGreaterThan(0);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 
@@ -916,6 +955,439 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(auditSawDraftFile).toBe(true);
       expect(sWriteRead.getRun()!.status).toBe("ready_to_apply");
       await sWriteRead.cancelRun();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces Phase 2 P1 invariants: integration re-verify (V01), multi-upstream read view (V02), conflict marker gate (V03), dirty-verify guard (V04), verify cap (V05), ignored artifact (V06), stale review reset (V07), pinned rigor (V10) & truncation block (H01/H02)", async () => {
+    const repo = initTempGitRepo("rails-v2-p2-invariants-");
+    const env = { ...process.env, GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "test@local", GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "test@local" };
+    try {
+      // H01/H02: stopReason="length" is rejected as incomplete error (never passed, even if prefix says VERDICT: PASS):
+      const truncRes = classifyTurnOutcome(
+        [{ role: "assistant", stopReason: "length", content: "VERDICT: PASS\nI have not yet checked" }],
+        { externalAborted: false },
+      );
+      expect(truncRes.outcome).toBe("error");
+      expect(truncRes.error).toContain("stopReason=length");
+
+      // V05: runFastVerifyChecks rejects >5 extra commands explicitly instead of silently skipping #6:
+      const overCap = await runFastVerifyChecks({
+        cwd: repo, isProjectTrusted: true, changedFiles: ["README.md"],
+        extraCommands: ["true", "true", "true", "true", "true", "exit 17"],
+      });
+      expect(overCap.ok).toBe(false);
+      expect(overCap.failed?.id).toBe("verify-limit");
+
+      // V01: Two parallel branches pass individually on mutual-exclusion rule, then fail on integrated candidate re-verify:
+      const sV01 = new DagScheduler();
+      const mutexCmd = "test ! -f a.txt || test ! -f b.txt";
+      sV01.startRun({
+        cwd: repo, goal: "Mutual exclusion check after merge",
+        steps: [
+          { id: "a", title: "A", goal: "Write a.txt", mode: "write", verify: [mutexCmd], review: false },
+          { id: "b", title: "B", goal: "Write b.txt", mode: "write", verify: [mutexCmd], review: false },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, workDir }) => {
+            writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sV01.waitForIdle();
+      expect(sV01.getRun()!.status).toBe("failed");
+      expect(sV01.getRun()!.candidateCommit).toBeUndefined();
+      expect(sV01.getRun()!.error).toContain("集成复验失败");
+      await sV01.cancelRun();
+
+      // V02: Read-only step depending on two parallel write branches sees BOTH merged files while main workspace stays clean:
+      let readSawBoth = false;
+      const sV02 = new DagScheduler();
+      sV02.startRun({
+        cwd: repo, goal: "Read-only synthesis over 2 parallel writes",
+        steps: [
+          { id: "wa", title: "WA", goal: "Write a.txt", mode: "write", review: false },
+          { id: "wb", title: "WB", goal: "Write b.txt", mode: "write", review: false },
+          { id: "syn", title: "Syn", goal: "Read both", mode: "read", dependsOn: ["wa", "wb"] },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, workDir }) => {
+            if (step.id === "wa") writeFileSync(path.join(workDir, "a.txt"), "A\n");
+            if (step.id === "wb") writeFileSync(path.join(workDir, "b.txt"), "B\n");
+            if (step.id === "syn") readSawBoth = existsSync(path.join(workDir, "a.txt")) && existsSync(path.join(workDir, "b.txt"));
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sV02.waitForIdle();
+      expect(readSawBoth).toBe(true);
+      expect(existsSync(path.join(repo, "a.txt"))).toBe(false);
+      expect(existsSync(path.join(repo, "b.txt"))).toBe(false);
+      await sV02.cancelRun();
+
+      // V03: Conflict-resolve step that leaves <<<<<<< conflict markers untouched is blocked from committing:
+      const sV03 = new DagScheduler();
+      const rtV03 = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.id === "c1" || step.id === "c2") writeFileSync(path.join(workDir, "shared.txt"), `${step.id}\n`);
+          return { outcome: "done" as const, assistantText: "done without fixing conflict", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sV03.startRun({
+        cwd: repo, goal: "Unresolved conflict markers blocked",
+        steps: [
+          { id: "c1", title: "C1", goal: "Edit shared", mode: "write", review: false },
+          { id: "c2", title: "C2", goal: "Edit shared", mode: "write", review: false },
+        ],
+        runtime: rtV03,
+      });
+      await sV03.waitForIdle();
+      expect(sV03.getRun()!.status).toBe("failed");
+      sV03.extendRun([{ id: "fix", title: "Fix", goal: "Resolve", mode: "write", dependsOn: ["c1", "c2"], review: false }], rtV03);
+      await sV03.waitForIdle();
+      expect(sV03.getRun()!.status).toBe("failed");
+      expect(sV03.getRun()!.steps.find((s) => s.id === "fix")?.error).toContain("未解决的 Git 冲突标记");
+      await sV03.cancelRun();
+
+      // V04: Verify command that mutates worktree files and exits 0 is caught & blocked:
+      const sV04 = new DagScheduler();
+      sV04.startRun({
+        cwd: repo, goal: "Mutating verify command blocked",
+        steps: [{ id: "mutv", title: "MutV", goal: "Write wrong", mode: "write", verify: ["echo fixed > shared.txt && grep -q fixed shared.txt"], review: false }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "shared.txt"), "wrong\n");
+            return { outcome: "done", assistantText: "wrote wrong", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sV04.waitForIdle();
+      expect(sV04.getRun()!.status).toBe("failed");
+      expect(sV04.getRun()!.steps[0]!.error).toContain("校验命令执行期间修改了工作树文件");
+      await sV04.cancelRun();
+
+      // V06: Worker creating only a .gitignore-ignored file fails explicitly instead of empty "completed":
+      writeFileSync(path.join(repo, ".gitignore"), "secret.env\n");
+      execFileSync("git", ["add", ".gitignore"], { cwd: repo, env });
+      execFileSync("git", ["commit", "-m", "add gitignore"], { cwd: repo, env });
+      const sV06 = new DagScheduler();
+      sV06.startRun({
+        cwd: repo, goal: "Create secret.env",
+        steps: [{ id: "ign", title: "Ign", goal: "Write secret.env", mode: "write", review: false }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "secret.env"), "TOKEN=1\n");
+            return { outcome: "done", assistantText: "wrote secret.env", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sV06.waitForIdle();
+      expect(sV06.getRun()!.status).toBe("failed");
+      expect(sV06.getRun()!.steps[0]!.error).toContain(".gitignore 忽略的文件");
+      expect(sV06.getRun()!.steps[0]!.error).toContain("secret.env");
+      await sV06.cancelRun();
+
+      // V07: Repair reverting all changes clears stale FAIL reviewResult and completes cleanly (not ready_to_apply):
+      let v07Attempt = 0;
+      const sV07 = new DagScheduler();
+      sV07.startRun({
+        cwd: repo, goal: "Revert on repair clears stale review",
+        steps: [{ id: "rev", title: "Rev", goal: "Try edit", mode: "write", review: true }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            v07Attempt += 1;
+            writeFileSync(path.join(workDir, "shared.txt"), v07Attempt === 1 ? "bad-change\n" : "line1\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async () => ({ result: parseBlindReviewVerdict("VERDICT: FAIL\n- bad change"), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+        },
+      });
+      await sV07.waitForIdle();
+      expect(sV07.getRun()!.status).toBe("completed");
+      expect(sV07.getRun()!.steps[0]!.reviewResult).toBeUndefined();
+      expect(sV07.getRun()!.candidateCommit).toBeUndefined();
+
+      // V10: Strict run resumed after global rigor changed to "fast" still enforces pinned strict blind review:
+      let v10Calls = 0;
+      let v10Reviewed = false;
+      const sV10 = new DagScheduler();
+      const makeV10Runtime = (rigor: "strict" | "fast") => ({
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor },
+        executeTurn: async ({ workDir }: any) => {
+          v10Calls += 1;
+          if (v10Calls === 1) {
+            return { outcome: "needs_decision" as const, assistantText: "ask", decision: { question: "Go?", askedAt: Date.now() }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          writeFileSync(path.join(workDir, "pinned.txt"), "strict-checked\n");
+          return { outcome: "done" as const, assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        reviewStep: async () => {
+          v10Reviewed = true;
+          return { result: parseBlindReviewVerdict("VERDICT: PASS\nVerified."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      });
+      sV10.startRun({
+        cwd: repo, goal: "Pinned strict rigor across resume",
+        steps: [{ id: "pin", title: "Pin", goal: "Edit", mode: "write", review: false }],
+        runtime: makeV10Runtime("strict"),
+      });
+      await sV10.waitForIdle();
+      expect(sV10.getRun()!.status).toBe("waiting_decision");
+      await sV10.answerDecision("pin", "yes", makeV10Runtime("fast"));
+      await sV10.waitForIdle();
+      expect(v10Reviewed).toBe(true);
+      expect(sV10.getRun()!.rigor).toBe("strict");
+      await sV10.cancelRun();
+
+      // D03 in blind-review: AGENTS.md -> policy.md triggers blind review on balanced rigor when policy.md changes:
+      const { symlinkSync } = await import("node:fs");
+      writeFileSync(path.join(repo, "policy.md"), "# Policy\n");
+      symlinkSync("policy.md", path.join(repo, "AGENTS.md"));
+      const wStep: any = { id: "d3", title: "D3", goal: "G", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step: wStep, changedFiles: ["policy.md"], workDir: repo })).toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces Phase 3 concurrency, crash recovery & handoff invariants (S01/S03-S08/V09/H03/H05/H06)", async () => {
+    const repo = initTempGitRepo("rails-v2-p3-");
+    try {
+      // S01: fast wins first_pass pick, slow is STILL required by independent write step -> slow & required complete cleanly:
+      const s01 = new DagScheduler();
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((r) => { releaseSlow = r; });
+      s01.startRun({
+        cwd: repo, goal: "Shared sibling preserved across first_pass",
+        steps: [
+          { id: "fast", title: "Fast", goal: "Fast", mode: "read" },
+          { id: "slow", title: "Slow", goal: "Slow", mode: "read" },
+          { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["fast", "slow"], join: "first_pass" },
+          { id: "req", title: "Req", goal: "Needs slow", mode: "write", dependsOn: ["slow"], review: false },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, workDir }) => {
+            if (step.id === "slow") await slowGate;
+            if (step.id === "pick") releaseSlow();
+            if (step.id === "req") writeFileSync(path.join(workDir, "req.txt"), "from-slow\n");
+            return { outcome: "done", assistantText: `done-${step.id}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await s01.waitForIdle();
+      expect(s01.getRun()!.status).toBe("ready_to_apply");
+      expect(s01.getRun()!.steps.find((s) => s.id === "req")?.status).toBe("passed");
+      expect(s01.previewApply(true).preview?.changedFiles).toEqual(["req.txt"]);
+
+      // S05: Starting a new read-only run while previous run is ready_to_apply is rejected without losing prior worktree:
+      expect(() => s01.startRun({
+        cwd: repo, goal: "Unrelated read",
+        steps: [{ id: "r", title: "R", goal: "R", mode: "read" }],
+        runtime: { isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, executeTurn: async () => ({ outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }) },
+      })).toThrow(/待确认写回的成果/);
+      expect(s01.previewApply(true).preview?.changedFiles).toEqual(["req.txt"]);
+      await s01.discardRun();
+
+      // S03: Single-step cancel of a waiting branch preserves independent passed write branch as ready_to_apply:
+      let bWaiting!: () => void;
+      const bWaitP = new Promise<void>((r) => { bWaiting = r; });
+      const s03 = new DagScheduler();
+      s03.startRun({
+        cwd: repo, goal: "Single step cancel preserves sibling",
+        steps: [
+          { id: "keep", title: "Keep", goal: "Write keep.txt", mode: "write", review: false },
+          { id: "wait-b", title: "Wait B", goal: "Ask decision", mode: "write", review: false },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, workDir }) => {
+            if (step.id === "keep") {
+              writeFileSync(path.join(workDir, "keep.txt"), "kept\n");
+              return { outcome: "done", assistantText: "kept", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            }
+            setTimeout(bWaiting, 10);
+            return { outcome: "needs_decision", assistantText: "q", decision: { question: "Continue?", askedAt: Date.now() }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await bWaitP;
+      await s03.waitForIdle();
+      await s03.cancelRun("wait-b");
+      expect(s03.getRun()!.status).toBe("ready_to_apply");
+      expect(s03.previewApply(true).preview?.changedFiles).toEqual(["keep.txt"]);
+      await s03.discardRun();
+
+      // S04 + S06: Pausing upcoming linear step s2 does NOT abort running s1, AND second scheduler hydrate does NOT overwrite live disk state:
+      let s1Running!: () => void;
+      const s1RunningP = new Promise<void>((r) => { s1Running = r; });
+      let releaseS1!: () => void;
+      const releaseS1P = new Promise<void>((r) => { releaseS1 = r; });
+      const s04 = new DagScheduler();
+      let sharedLaneCancelled = false;
+      const s04Runtime = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        launcher: {
+          async launch(_opts: any, work: any) {
+            const ctrl = new AbortController();
+            const done = work({ signal: ctrl.signal, setActivity: () => undefined, appendMessage: () => undefined }).then(() => undefined);
+            return { id: "linear-lane", done, cancel: () => { sharedLaneCancelled = true; ctrl.abort(); } };
+          },
+        },
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.id === "s1") {
+            s1Running();
+            await releaseS1P;
+            writeFileSync(path.join(workDir, "s1.txt"), "from-s1\n");
+          }
+          return { outcome: "done" as const, assistantText: `SHORT_FINDING_${step.id}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      s04.startRun({
+        cwd: repo, goal: "Linear single-step pause + read-only hydrate",
+        steps: [
+          { id: "s1", title: "S1", goal: "Step 1", mode: "write", review: false },
+          { id: "s2", title: "S2", goal: "Step 2", mode: "read", dependsOn: ["s1"] },
+        ],
+        runtime: s04Runtime,
+      });
+      await s1RunningP;
+
+      // S06: Second scheduler reading state while s04 is running does NOT mutate active-run.json on disk:
+      const beforeDisk = readFileSync(runStateFilePath(repo), "utf8");
+      const observer = new DagScheduler();
+      const observed = observer.hydrate(repo)!;
+      expect(observed.status).toBe("running");
+      expect(readFileSync(runStateFilePath(repo), "utf8")).toBe(beforeDisk);
+      await expect(observer.resumeRun(s04Runtime)).rejects.toThrow(/正由另一执行者运行中/);
+
+      // S04: Pause only upcoming s2 while s1 is running -> shared lane NOT cancelled, s1 completes cleanly, s2 stays paused!
+      s04.pauseRun("s2");
+      expect(sharedLaneCancelled).toBe(false);
+      releaseS1();
+      await s04.waitForIdle();
+      expect(s04.getRun()!.steps[0]!.status).toBe("passed");
+      expect(s04.getRun()!.steps[1]!.status).toBe("paused");
+      expect(s04.getRun()!.status).toBe("paused");
+
+      // H03: Delivery summary includes short report conclusion directly:
+      await s04.resumeRun(s04Runtime);
+      await s04.waitForIdle();
+      expect(s04.getRun()!.summary).toContain("SHORT_FINDING_s2");
+      await s04.discardRun();
+
+      // S07 & S08: Crash recovery after step saved (dead ownerPid) -> S07 dispatches ready pending s2; S08 rebuilds missing candidateCommit:
+      const sCrashSeed = new DagScheduler();
+      sCrashSeed.startRun({
+        cwd: repo, goal: "Seed real commit for crash recovery",
+        steps: [{ id: "w1", title: "W1", goal: "Write draft.txt", mode: "write", review: false }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "draft.txt"), "recovered-content\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sCrashSeed.waitForIdle();
+      const seeded = JSON.parse(readFileSync(runStateFilePath(repo), "utf8"));
+
+      // S08: Simulate crash right before integrateSettledRun (final write passed, status="running", no candidateCommit, dead ownerPid):
+      const s08State = { ...seeded, ownerPid: 99999999, status: "running", candidateCommit: undefined, candidateBranch: undefined, candidateWorktree: undefined };
+      writeFileSync(runStateFilePath(repo), JSON.stringify(s08State, null, 2));
+      const s08 = new DagScheduler();
+      expect(s08.hydrate(repo)!.status).toBe("paused");
+      expect(s08.applyChanges().ok).toBe(false);
+      await s08.resumeRun({ isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } });
+      await s08.waitForIdle();
+      expect(s08.getRun()!.status).toBe("ready_to_apply");
+      expect(s08.getRun()!.candidateCommit).toBe(seeded.steps[0].commitSha);
+      expect(s08.applyChanges().ok).toBe(true);
+      expect(readFileSync(path.join(repo, "draft.txt"), "utf8")).toBe("recovered-content\n");
+      expect(s08.undoLastApply(repo).ok).toBe(true);
+
+      // S07: Simulate crash after w1 passed while downstream r2 is still "pending":
+      let r2Ran = 0;
+      const s07State = {
+        ...seeded, ownerPid: 99999999, status: "running", candidateCommit: undefined,
+        steps: [
+          seeded.steps[0],
+          { id: "r2", title: "R2", goal: "Downstream read", mode: "read", dependsOn: ["w1"], join: "all", status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        ],
+      };
+      writeFileSync(runStateFilePath(repo), JSON.stringify(s07State, null, 2));
+      const s07 = new DagScheduler();
+      expect(s07.hydrate(repo)!.status).toBe("paused");
+      await s07.resumeRun({
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+        executeTurn: async ({ step }) => {
+          if (step.id === "r2") r2Ran += 1;
+          return { outcome: "done", assistantText: "r2-ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      });
+      await s07.waitForIdle();
+      expect(r2Ran).toBe(1);
+      expect(s07.getRun()!.status).toBe("ready_to_apply");
+      await s07.discardRun();
+
+      // V09: Sequential multi-round decisions preserve FULL Q&A history in both user prompt & blind review prompt:
+      const sV09 = new DagScheduler();
+      let v09Turn = 0;
+      let thirdTurnPrompt = "";
+      let reviewStepSnap: any = null;
+      const v09Runtime = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          v09Turn += 1;
+          if (v09Turn === 1) return { outcome: "needs_decision" as const, assistantText: "q1", decision: { question: "JSON or CSV?", options: ["JSON", "CSV"], askedAt: 1 }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          if (v09Turn === 2) return { outcome: "needs_decision" as const, assistantText: "q2", decision: { question: "Include header?", options: ["Yes", "No"], askedAt: 2 }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          thirdTurnPrompt = buildStepUserPrompt({ step, upstreamSummaries: [] });
+          writeFileSync(path.join(workDir, "out.csv"), "a,b\n1,2\n");
+          return { outcome: "done" as const, assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        reviewStep: async ({ step }: any) => {
+          reviewStepSnap = step;
+          return { result: parseBlindReviewVerdict("VERDICT: PASS\nMatches CSV + header."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sV09.startRun({ cwd: repo, goal: "Export data", steps: [{ id: "exp", title: "Export", goal: "Export", mode: "write", review: true }], runtime: v09Runtime });
+      await sV09.waitForIdle();
+      await sV09.answerDecision("exp", "选第二个", v09Runtime);
+      await sV09.waitForIdle();
+      await sV09.answerDecision("exp", "选第一个", v09Runtime);
+      await sV09.waitForIdle();
+      expect(thirdTurnPrompt).toContain("JSON or CSV?");
+      expect(thirdTurnPrompt).toContain("选第二个");
+      expect(thirdTurnPrompt).toContain("Include header?");
+      expect(thirdTurnPrompt).toContain("选第一个");
+      const revGoal = buildBlindReviewGoal({ step: reviewStepSnap, diffStat: "1 file", diffPatch: "+a,b", verifyRuns: [] });
+      expect(revGoal).toContain("JSON or CSV?");
+      expect(revGoal).toContain("Include header?");
+      await sV09.discardRun();
+
+      // H05: brainModel="inherit" ("") escalates back to main session model (undefined) instead of staying on workerModel:
+      const wStep: any = { id: "e", title: "E", goal: "G", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+      expect(pickModelSpec({ step: wStep, settings: { ...DEFAULT_SETTINGS, brainModel: "", workerModel: "@task" }, escalateModel: false }, null)).toBe("@task");
+      expect(pickModelSpec({ step: wStep, settings: { ...DEFAULT_SETTINGS, brainModel: "", workerModel: "@task" }, escalateModel: true }, null)).toBeUndefined();
+      expect(pickModelSpec({ step: wStep, settings: { ...DEFAULT_SETTINGS, brainModel: "@slow", workerModel: "@task" }, escalateModel: true }, null)).toBe("@slow");
+
+      // H06: Explicit nonexistent step.agent fails visibly instead of silently falling back when discoverAgents is available:
+      const missingAgentRes = await executeStepTurn({
+        pi: { pi: { discoverAgents: async () => ({ agents: [{ name: "scout", source: "bundled" }] }) } },
+        hostCtx: {}, settings: DEFAULT_SETTINGS,
+        step: { ...wStep, mode: "read", agent: "nonexistent-checker" },
+        workDir: repo, repoRoot: repo, isProjectTrusted: true, upstreamSummaries: [],
+      });
+      expect(missingAgentRes.outcome).toBe("error");
+      expect(missingAgentRes.error).toContain("nonexistent-checker");
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

@@ -74,7 +74,7 @@ export interface RunBlindReviewInput {
 }
 
 export function buildBlindReviewGoal(input: {
-  step: Pick<StepState, "goal" | "acceptance">;
+  step: Pick<StepState, "goal" | "acceptance" | "decisionHistory">;
   diffStat: string;
   diffPatch: string;
   truncated?: boolean;
@@ -100,6 +100,10 @@ export function buildBlindReviewGoal(input: {
     sections.push(
       `Acceptance criteria (check every item against the actual diff/files; FAIL if any required item is unmet):\n- ${input.step.acceptance.join("\n- ")}`,
     );
+  }
+  if (input.step.decisionHistory?.length) {
+    const qa = input.step.decisionHistory.map((d, i) => `${i + 1}. Q: ${d.question}${d.options?.length ? ` [${d.options.join(" | ")}]` : ""} -> Answer: ${d.answer}`).join("\n");
+    sections.push(`Confirmed human decisions during this step (verify the diff honors them):\n${qa}`);
   }
   sections.push(
     `Automated checks:\n${verifySummary}`,

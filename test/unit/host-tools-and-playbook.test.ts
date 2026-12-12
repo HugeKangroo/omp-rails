@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { invalidateKnowledgeAuditCache } from "../../src/core/knowledge-audit.ts";
@@ -8,6 +9,34 @@ import { buildPlaybookBlock, injectPlaybookOnce, PLAYBOOK_OPEN_TAG } from "../..
 import { formatReadOnlyDagSummary, formatStatusLine } from "../../src/host/status-ui.ts";
 import { createSubagentBridge } from "../../src/host/subagent-bridge.ts";
 import { runStateFilePath } from "../../src/runner/dag-scheduler.ts";
+
+const GIT_ENV = {
+  ...process.env,
+  GIT_AUTHOR_NAME: "test",
+  GIT_AUTHOR_EMAIL: "test@local",
+  GIT_COMMITTER_NAME: "test",
+  GIT_COMMITTER_EMAIL: "test@local",
+};
+
+function initGitCandidate(dir: string, files: Record<string, string>): { repoRoot: string; baseCommit: string; candidateCommit: string } {
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, env: GIT_ENV });
+  writeFileSync(path.join(dir, "README.md"), "# Demo\n");
+  execFileSync("git", ["add", "-A"], { cwd: dir, env: GIT_ENV });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env: GIT_ENV });
+  const repoRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: dir, env: GIT_ENV, encoding: "utf8" }).trim();
+  const baseCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, env: GIT_ENV, encoding: "utf8" }).trim();
+  execFileSync("git", ["checkout", "-b", "omp-rails/test/cand"], { cwd: dir, env: GIT_ENV });
+  for (const [rel, body] of Object.entries(files)) {
+    const abs = path.join(dir, rel);
+    mkdirSync(path.dirname(abs), { recursive: true });
+    writeFileSync(abs, body);
+  }
+  execFileSync("git", ["add", "-A"], { cwd: dir, env: GIT_ENV });
+  execFileSync("git", ["commit", "-m", "candidate"], { cwd: dir, env: GIT_ENV });
+  const candidateCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, env: GIT_ENV, encoding: "utf8" }).trim();
+  execFileSync("git", ["checkout", "main"], { cwd: dir, env: GIT_ENV });
+  return { repoRoot, baseCommit, candidateCommit };
+}
 
 describe("host/playbook, status-ui, subagent-bridge & entry", () => {
   test("injects playbook at most once and stays silent in off mode", () => {
@@ -149,10 +178,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(activeTools).toContain("bash");
       expect(activeTools).toContain("dag_run");
 
-      // 3. Switch to off WITH a ready_to_apply run -> keeps only dag_control + dag_apply:
+      // 3. Switch to off WITH a ready_to_apply Git run -> keeps only dag_control + dag_apply:
+      const { repoRoot, baseCommit, candidateCommit } = initGitCandidate(dir, { "a.txt": "new-a\n" });
       mkdirSync(path.dirname(runStateFilePath(dir)), { recursive: true });
       writeFileSync(runStateFilePath(dir), JSON.stringify({
-        runId: "run-keep", cwd: dir, goal: "g", isGitRepo: false, status: "ready_to_apply",
+        runId: "run-keep", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit, candidateCommit, status: "ready_to_apply",
         steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", acceptance: ["No breaking API change"], dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
       }));
@@ -324,16 +354,19 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     }
   });
 
-  test("enforces cross-turn human approval barrier before dag_apply(apply) on sensitive governance files", async () => {
+  test("enforces verifiable host UI confirmation on all applies (A01/V08) & explicit budget approval via host select (S02)", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-apply-barrier-"));
+    const ordDir = mkdtempSync(path.join(tmpdir(), "rails-v2-apply-ord-"));
     try {
       mkdirSync(path.join(dir, ".omp"), { recursive: true });
       mkdirSync(path.join(dir, "skills", "demo"), { recursive: true });
       symlinkSync("../skills", path.join(dir, ".omp", "skills"));
-      writeFileSync(path.join(dir, "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: demo\n---\n");
+      const { repoRoot, baseCommit, candidateCommit } = initGitCandidate(dir, {
+        "skills/demo/SKILL.md": "---\nname: demo\ndescription: demo\n---\n",
+      });
       mkdirSync(path.dirname(runStateFilePath(dir)), { recursive: true });
       writeFileSync(runStateFilePath(dir), JSON.stringify({
-        runId: "run-sens", cwd: dir, goal: "g", isGitRepo: false, status: "ready_to_apply",
+        runId: "run-sens", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit, candidateCommit, status: "ready_to_apply",
         steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["skills/demo/SKILL.md"], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 100,
       }));
@@ -347,43 +380,114 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         setActiveTools: async () => undefined,
       });
       const dagApply = tools.get("dag_apply")!;
+      const dagCtrl = tools.get("dag_control")!;
       const before = handlers.get("before_agent_start")!;
       const onInput = handlers.get("input")!;
       const onSwitch = handlers.get("session_switch")!;
-      const ctx = { cwd: dir, isProjectTrusted: true };
+      let confirmAnswer = false;
+      let confirmCalls = 0;
+      let lastConfirmMessage = "";
+      const interactiveCtx = {
+        cwd: dir, isProjectTrusted: true, hasUI: true,
+        ui: {
+          confirm: async (_title: string, msg: string) => { confirmCalls += 1; lastConfirmMessage = msg; return confirmAnswer; },
+        },
+      };
+      const headlessCtx = { cwd: dir, isProjectTrusted: true, hasUI: false };
 
-      // 1. Direct apply without preview is blocked:
-      await before({ reason: "prompt", systemPrompt: ["Native"] }, ctx);
-      const directBlock = await dagApply.execute("1", { action: "apply" }, undefined, undefined, ctx);
+      // 1. Direct apply without preview on sensitive file is blocked before confirm dialog:
+      await before({ reason: "prompt", systemPrompt: ["Native"] }, interactiveCtx);
+      const directBlock = await dagApply.execute("1", { action: "apply" }, undefined, undefined, interactiveCtx);
       expect(directBlock.content[0].text).toContain("写回已拦截");
       expect(directBlock.content[0].text).toContain("必须先执行 preview");
+      expect(confirmCalls).toBe(0);
 
-      // 2. Preview followed by same-turn apply is blocked (and non-human hooks do not unlock):
-      const prev1 = await dagApply.execute("2", { action: "preview" }, undefined, undefined, ctx);
+      // 2. Preview followed by same-turn apply is blocked:
+      const prev1 = await dagApply.execute("2", { action: "preview" }, undefined, undefined, interactiveCtx);
       expect(prev1.content[0].text).toContain("⚠️ 重要提示");
-      const sameTurnBlock = await dagApply.execute("3", { action: "apply" }, undefined, undefined, ctx);
+      const sameTurnBlock = await dagApply.execute("3", { action: "apply" }, undefined, undefined, interactiveCtx);
       expect(sameTurnBlock.content[0].text).toContain("不可与 preview 在同一轮连续写回");
       onInput({ source: "extension", text: "synthetic" });
-      await before({ reason: "async", systemPrompt: ["Native"] }, ctx);
-      const stillBlocked = await dagApply.execute("3b", { action: "apply" }, undefined, undefined, ctx);
-      expect(stillBlocked.content[0].text).toContain("写回已拦截");
+      await before({ reason: "async", systemPrompt: ["Native"] }, interactiveCtx);
+      expect((await dagApply.execute("3b", { action: "apply" }, undefined, undefined, interactiveCtx)).content[0].text).toContain("写回已拦截");
 
       // 3. Session switch invalidates prior preview record:
-      await onSwitch({}, ctx);
+      await onSwitch({}, interactiveCtx);
       onInput({ source: "interactive", text: "确认写回" });
-      await before({ reason: "prompt", systemPrompt: ["Native"] }, ctx);
-      const postSwitchBlock = await dagApply.execute("4", { action: "apply" }, undefined, undefined, ctx);
-      expect(postSwitchBlock.content[0].text).toContain("必须先执行 preview");
+      await before({ reason: "prompt", systemPrompt: ["Native"] }, interactiveCtx);
+      expect((await dagApply.execute("4", { action: "apply" }, undefined, undefined, interactiveCtx)).content[0].text).toContain("必须先执行 preview");
 
-      // 4. Fresh preview -> next real human turn (even if preview is re-called in turn 2) unlocks apply:
-      await dagApply.execute("5", { action: "preview" }, undefined, undefined, ctx);
-      onInput({ source: "interactive", text: "我确认同意，请写回" });
-      await before({ reason: "prompt", systemPrompt: ["Native"] }, ctx);
-      await dagApply.execute("5b", { action: "preview" }, undefined, undefined, ctx);
-      const allowed = await dagApply.execute("6", { action: "apply" }, undefined, undefined, ctx);
-      expect(allowed.content[0].text).toContain("已确认保留工作区改动");
+      // 4. A01: Next human turn after preview, user DECLINES in host confirm -> ZERO files written!
+      await dagApply.execute("5", { action: "preview" }, undefined, undefined, interactiveCtx);
+      onInput({ source: "interactive", text: "不同意，先别写" });
+      await before({ reason: "prompt", systemPrompt: ["Native"] }, interactiveCtx);
+      confirmAnswer = false;
+      const declined = await dagApply.execute("5a", { action: "apply" }, undefined, undefined, interactiveCtx);
+      expect(declined.content[0].text).toContain("写回已取消");
+      expect(lastConfirmMessage).toContain("⚠️ 受保护规范/配置文件");
+      expect(existsSync(path.join(dir, "skills", "demo", "SKILL.md"))).toBe(false);
+
+      // 5. Headless --no-ui fails closed even after next human turn:
+      const headlessBlocked = await dagApply.execute("5b", { action: "apply" }, undefined, undefined, headlessCtx);
+      expect(headlessBlocked.content[0].text).toContain("无宿主交互确认界面");
+      expect(existsSync(path.join(dir, "skills", "demo", "SKILL.md"))).toBe(false);
+
+      // 6. Interactive confirm returns true -> applies cleanly; replay is rejected:
+      confirmAnswer = true;
+      const allowed = await dagApply.execute("6", { action: "apply" }, undefined, undefined, interactiveCtx);
+      expect(allowed.content[0].text).toContain("已成功写回工作区");
+      expect(existsSync(path.join(dir, "skills", "demo", "SKILL.md"))).toBe(true);
+      const replay = await dagApply.execute("6b", { action: "apply" }, undefined, undefined, interactiveCtx);
+      expect(replay.content[0].text).toContain("写回失败");
+
+      // 7. V08: Ordinary non-sensitive files ALSO fail closed without UI or on decline, and succeed on confirm:
+      const ord = initGitCandidate(ordDir, { "note.txt": "plain\n" });
+      mkdirSync(path.dirname(runStateFilePath(ordDir)), { recursive: true });
+      writeFileSync(runStateFilePath(ordDir), JSON.stringify({
+        runId: "run-ord", cwd: ord.repoRoot, goal: "ordinary", isGitRepo: true, baseCommit: ord.baseCommit, candidateCommit: ord.candidateCommit, status: "ready_to_apply",
+        steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["note.txt"], verifyRuns: [], spentUsd: 0 }],
+        spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 100,
+      }));
+      const ordNoUi = await dagApply.execute("7a", { action: "apply" }, undefined, undefined, { cwd: ordDir, isProjectTrusted: true, hasUI: false });
+      expect(ordNoUi.content[0].text).toContain("无宿主交互确认界面");
+      expect(existsSync(path.join(ordDir, "note.txt"))).toBe(false);
+
+      const ordDecline = await dagApply.execute("7b", { action: "apply" }, undefined, undefined, {
+        cwd: ordDir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => false },
+      });
+      expect(ordDecline.content[0].text).toContain("写回已取消");
+      expect(existsSync(path.join(ordDir, "note.txt"))).toBe(false);
+
+      const ordApprove = await dagApply.execute("7c", { action: "apply" }, undefined, undefined, {
+        cwd: ordDir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true },
+      });
+      expect(ordApprove.content[0].text).toContain("已成功写回工作区");
+      expect(readFileSync(path.join(ordDir, "note.txt"), "utf8")).toBe("plain\n");
+
+      // 8. S02 host tool layer: budgetPaused fails closed without UI, keeps paused on "保持暂停", stops on "不要加钱":
+      writeFileSync(runStateFilePath(ordDir), JSON.stringify({
+        runId: "run-bgt", cwd: ord.repoRoot, goal: "budget", isGitRepo: true, baseCommit: ord.baseCommit, status: "waiting_decision", budgetPaused: true,
+        steps: [
+          { id: "s1", title: "S1", goal: "G1", mode: "read", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0.06 },
+          { id: "s2", title: "S2", goal: "G2", mode: "read", dependsOn: ["s1"], join: "all", status: "paused", pausedByBudget: true, attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        ],
+        spentUsd: 0.06, maxCostUsd: 0.05, rigor: "fast", createdAt: 1, updatedAt: 101,
+      }));
+      const bgtTools = new Map<string, any>();
+      railsExtension({ registerTool: (t: any) => bgtTools.set(t.name, t), registerCommand: () => undefined, on: () => undefined });
+      const bgtCtrl = bgtTools.get("dag_control")!;
+      const bgtNoUi = await bgtCtrl.execute("8a", { action: "answer", answer: "继续" }, undefined, undefined, { cwd: ordDir, isProjectTrusted: true, hasUI: false });
+      expect(bgtNoUi.content[0].text).toContain("预算续批已拦截");
+      const bgtKeep = await bgtCtrl.execute("8b", { action: "answer", answer: "继续" }, undefined, undefined, {
+        cwd: ordDir, isProjectTrusted: true, hasUI: true, ui: { select: async (_t: string, opts: string[]) => opts[1] },
+      });
+      expect(bgtKeep.content[0].text).toContain("已保持预算暂停");
+      const bgtStop = await bgtCtrl.execute("8c", { action: "answer", answer: "不要加钱" }, undefined, undefined, { cwd: ordDir, isProjectTrusted: true, hasUI: false });
+      expect(bgtStop.content[0].text).toContain("已停止继续消耗预算");
+      expect(dagCtrl).toBeTruthy();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+      rmSync(ordDir, { recursive: true, force: true });
     }
   });
 

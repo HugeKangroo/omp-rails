@@ -6,31 +6,11 @@ import { collectProjectOverrideFiles, PLUGIN_NAME, readJsonRecord } from "../cor
 import { cleanToolResultText } from "../core/tool-observation.ts";
 import type { StepVerifyEntry } from "../core/types.ts";
 
-export interface FastVerifyRule {
-  id: string;
-  command: string;
-  when?: readonly string[];
-  label?: string;
-  timeoutSec: number;
-}
-
+export interface FastVerifyRule { id: string; command: string; when?: readonly string[]; label?: string; timeoutSec: number; }
 export interface FastVerifyFailure {
-  id: string;
-  label?: string;
-  command: string;
-  exitCode: number;
-  timedOut: boolean;
-  timeoutSec?: number;
-  aborted?: boolean;
-  outputTail: string;
+  id: string; label?: string; command: string; exitCode: number; timedOut: boolean; timeoutSec?: number; aborted?: boolean; outputTail: string;
 }
-
-export interface FastVerifyOutcome {
-  ok: boolean;
-  aborted?: boolean;
-  ran: StepVerifyEntry[];
-  failed?: FastVerifyFailure;
-}
+export interface FastVerifyOutcome { ok: boolean; aborted?: boolean; ran: StepVerifyEntry[]; failed?: FastVerifyFailure; }
 
 const MAX_PROJECT_RULES = 5;
 const MAX_EXTRA_RULES = 5;
@@ -205,67 +185,55 @@ export function formatFastVerifyFailure(failed: FastVerifyFailure): string {
 }
 
 export interface RunFastVerifyInput {
-  cwd: string;
-  configCwd?: string;
-  isProjectTrusted: boolean;
-  changedFiles: readonly string[];
-  extraCommands?: readonly string[];
-  rules?: readonly FastVerifyRule[];
-  signal?: AbortSignal;
+  cwd: string; configCwd?: string; isProjectTrusted: boolean; changedFiles: readonly string[];
+  extraCommands?: readonly string[]; rules?: readonly FastVerifyRule[]; signal?: AbortSignal;
 }
 
 export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<FastVerifyOutcome> {
   if (!input.isProjectTrusted) return { ok: true, ran: [] };
 
   const baselineCwd = input.configCwd ?? input.cwd;
-  const extraRules = (input.extraCommands ?? [])
-    .slice(0, MAX_EXTRA_RULES)
-    .map((cmd, idx) => parseRule(cmd, idx, baselineCwd))
-    .filter((r): r is FastVerifyRule => r !== null);
+  const rawExtra = (input.extraCommands ?? []).map((cmd) => (typeof cmd === "string" ? cmd.trim() : "")).filter(Boolean);
+  if (rawExtra.length > MAX_EXTRA_RULES) {
+    return {
+      ok: false, ran: [],
+      failed: { id: "verify-limit", command: rawExtra[MAX_EXTRA_RULES]!, exitCode: 1, timedOut: false, outputTail: `附加校验命令数量 (${rawExtra.length}) 超过上限 (${MAX_EXTRA_RULES})，已拒绝静默跳过多余校验。` },
+    };
+  }
+  const extraRules: FastVerifyRule[] = [];
+  for (let idx = 0; idx < rawExtra.length; idx += 1) {
+    const parsed = parseRule(rawExtra[idx], idx, baselineCwd);
+    if (!parsed) {
+      return { ok: false, ran: [], failed: { id: `verify-${idx + 1}`, command: rawExtra[idx]!.slice(0, 120), exitCode: 1, timedOut: false, outputTail: "附加校验命令格式无效（包含换行或超出长度上限）。" } };
+    }
+    extraRules.push(parsed);
+  }
 
   const changed = input.changedFiles.map(normalizeRelPath).filter(Boolean);
   if (changed.length === 0 && extraRules.length === 0) return { ok: true, ran: [] };
-
   const projectRules = changed.length > 0 ? (input.rules ?? loadProjectFastVerifyRules(baselineCwd, true)) : [];
-  const matchingProject = projectRules.filter((r) => !r.when || changed.some((f) => matchesGlobList(f, r.when!)));
-  const dueRules = [...extraRules, ...matchingProject];
+  const dueRules = [...extraRules, ...projectRules.filter((r) => !r.when || changed.some((f) => matchesGlobList(f, r.when!)))];
   if (dueRules.length === 0) return { ok: true, ran: [] };
 
   const ran: StepVerifyEntry[] = [];
   for (const rule of dueRules) {
     if (input.signal?.aborted) {
-      return {
-        ok: false,
-        aborted: true,
-        ran,
-        failed: { id: rule.id, command: rule.command, exitCode: 130, timedOut: false, aborted: true, outputTail: "Aborted" },
-      };
+      return { ok: false, aborted: true, ran, failed: { id: rule.id, command: rule.command, exitCode: 130, timedOut: false, aborted: true, outputTail: "Aborted" } };
     }
     const res = await runCommandAsync(input.cwd, rule, input.signal);
     const entry: StepVerifyEntry = { id: rule.id, command: rule.command, exitCode: res.exitCode, outputTail: res.outputTail };
     ran.push(entry);
     if (res.aborted || input.signal?.aborted) {
-      return {
-        ok: false,
-        aborted: true,
-        ran,
-        failed: { id: rule.id, command: rule.command, exitCode: 130, timedOut: false, aborted: true, outputTail: res.outputTail || "Aborted" },
-      };
+      return { ok: false, aborted: true, ran, failed: { id: rule.id, command: rule.command, exitCode: 130, timedOut: false, aborted: true, outputTail: res.outputTail || "Aborted" } };
     }
     if (res.timedOut || res.exitCode !== 0 || res.errorMessage) {
       const code = res.timedOut && res.exitCode === 0 ? 124 : res.exitCode;
       entry.exitCode = code;
       return {
-        ok: false,
-        ran,
+        ok: false, ran,
         failed: {
-          id: rule.id,
-          ...(rule.label ? { label: rule.label } : {}),
-          command: rule.command,
-          exitCode: code,
-          timedOut: res.timedOut,
-          timeoutSec: rule.timeoutSec,
-          outputTail: res.outputTail || res.errorMessage || `(exit ${code})`,
+          id: rule.id, ...(rule.label ? { label: rule.label } : {}), command: rule.command, exitCode: code,
+          timedOut: res.timedOut, timeoutSec: rule.timeoutSec, outputTail: res.outputTail || res.errorMessage || `(exit ${code})`,
         },
       };
     }

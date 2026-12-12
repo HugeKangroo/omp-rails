@@ -1,17 +1,21 @@
 /**
  * Zero-API-cost v2 release smoke gate against the REAL installed `omp` binary
- * (--mode rpc --no-ui --offline) using a deterministic local loopback OpenAI-compatible SSE server.
+ * (--mode rpc --offline) using a deterministic local loopback OpenAI-compatible SSE server.
  *
- * Scenarios verified against real OMP 19.4.9:
+ * Scenarios verified against real OMP (version detected dynamically):
  *   1. mode="off" zero intrusion (no <omp-rails-playbook> injection, harness tools hidden).
  *   2. Template `implement`: real ctx.startAgent -> isolated git worktree -> real fastVerify ->
- *      zero-history blind-review -> dag_apply(preview highlights AGENTS.md) -> dag_apply(apply).
+ *      zero-history blind-review -> preview(AGENTS.md) -> same-turn barrier -> declined confirm (A01) ->
+ *      approved confirm -> drift-safe undo (D02) -> clean undo.
  *   3. Parallel DAG write branches -> real git merge & clean apply.
  *   4. Dynamic Append-Only `dag_control(action="extend")` appending a write step after read step.
  *   5. Child `need_decision` -> preserved worktree -> user reply -> `dag_control(action="answer")` resume.
  *   6. Native persistent `.omp/agents/custom-checker.md` loading + `project_audit` tool.
- *   7. Clean-room `bun pm pack` tarball -> `omp plugin link` -> `omp plugin doctor` (0 errors) ->
- *      real OMP boot WITHOUT `-e` auto-discovery.
+ *   7. Clean-room `bun pm pack` tarball -> 0 broken relative Markdown links -> `omp plugin link` ->
+ *      `omp plugin doctor` (0 errors) -> real OMP boot WITHOUT `-e` auto-discovery + skill visibility.
+ *   8. mode="strict_coordinator" hides edit/write/bash in main session while keeping dag_run.
+ *   9. Headless `--no-ui` fail-closed apply (V08) + non-Git read-only allowed / write fail-closed.
+ *  10. Integrated multi-branch fastVerify failure (V01) + real cross-process crash recovery (S07/S08).
  *
  * Run: `bun run check:e2e`
  */
@@ -20,11 +24,16 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { auditProjectKnowledge } from "../src/core/knowledge-audit.ts";
 
 type ChatMsg = { role?: string; content?: unknown; tool_calls?: unknown[]; tool_call_id?: string };
 
 const root = path.resolve(import.meta.dir, "..");
 const ompBin = process.env.OMP_COMMAND ?? "omp";
+const detectedOmpVersion = (() => {
+  const ver = spawnSync(ompBin, ["--version"], { encoding: "utf8" });
+  return (ver.stdout || ver.stderr || "unknown").trim().split(/\r?\n/)[0] || "unknown";
+})();
 const GIT_ENV = {
   ...process.env,
   GIT_AUTHOR_NAME: "gate",
@@ -80,7 +89,8 @@ function initGitProject(cwd: string): void {
 
 interface ScenarioDriver {
   send: (cmd: object) => Promise<void>;
-  waitFor: (pred: (ev: any) => boolean, label: string, timeoutMs?: number) => Promise<any>;
+  waitFor: (pred: (ev: any) => boolean, label: string, timeoutMs?: number, fromIndex?: number) => Promise<any>;
+  waitForNext: (pred: (ev: any) => boolean, label: string, timeoutMs?: number) => Promise<any>;
   waitForState: (pred: () => boolean, label: string, timeoutMs?: number) => Promise<void>;
   events: any[];
   cwd: string;
@@ -92,13 +102,16 @@ async function runOmpScenario(input: {
   mode: "off" | "assist" | "strict_coordinator";
   rigor?: "fast" | "balanced" | "strict";
   extensionMode?: "repo" | "tarball-link";
+  withUI?: boolean;
   initGit?: boolean;
+  existingCwd?: string;
   setupProject?: (cwd: string) => void;
+  onUiRequest?: (ev: any) => { confirmed?: boolean; value?: string; cancelled?: boolean } | null;
   onRequest: (body: { messages?: ChatMsg[]; tools?: any[] }) => Response | Promise<Response>;
   drive: (ctx: ScenarioDriver) => Promise<void>;
 }): Promise<void> {
   const home = mkdtempSync(path.join(tmpdir(), `omp-v2-gate-${input.name}-`));
-  const cwd = path.join(home, "project");
+  const cwd = input.existingCwd ?? path.join(home, "project");
   const config = path.join(home, ".omp/agent");
   const lock = path.join(home, "plugins.json");
   const reqTrace: string[] = [];
@@ -157,6 +170,19 @@ async function runOmpScenario(input: {
       const tarRes = spawnSync("tar", ["-xzf", tarball, "-C", unpackedDir], { encoding: "utf8" });
       assert.equal(tarRes.status, 0, `tar extract failed: ${tarRes.stderr}`);
       const pkgDir = path.join(unpackedDir, "package");
+      const pkgAudit = auditProjectKnowledge(pkgDir);
+      const brokenLinks = pkgAudit.findings.filter((f) => f.code === "broken_doc_link");
+      assert.equal(
+        brokenLinks.length,
+        0,
+        `unpacked tarball must have 0 broken relative Markdown links:\n${brokenLinks.map((f) => `  - ${f.path}: ${f.message}`).join("\n")}`,
+      );
+      const auditErrors = pkgAudit.findings.filter((f) => f.severity === "error");
+      assert.equal(
+        auditErrors.length,
+        0,
+        `unpacked tarball must have 0 project_audit errors:\n${auditErrors.map((f) => `  - ${f.path}: ${f.message}`).join("\n")}`,
+      );
 
       const linkRes = spawnSync(ompBin, ["plugin", "link", pkgDir], { cwd, env, encoding: "utf8" });
       assert.equal(linkRes.status, 0, `omp plugin link failed: ${linkRes.stdout}\n${linkRes.stderr}`);
@@ -170,14 +196,14 @@ async function runOmpScenario(input: {
       writeFileSync(realLock, JSON.stringify(lockObj, null, 2));
 
       cmd = [
-        ompBin, "--mode", "rpc", "--no-ui", "--model", "lab/primary", "--offline",
+        ompBin, "--mode", "rpc", ...(input.withUI ? [] : ["--no-ui"]), "--model", "lab/primary", "--offline",
         "--no-session", "--no-rules", "--no-context-files", "--no-lsp", "--no-title",
       ];
     } else {
       writeFileSync(lock, JSON.stringify({ settings: { "omp-rails": pluginSettings } }));
       env.OMP_RAILS_PLUGIN_LOCK_PATH = lock;
       cmd = [
-        ompBin, "--mode", "rpc", "--no-ui", "--model", "lab/primary", "--offline",
+        ompBin, "--mode", "rpc", ...(input.withUI ? [] : ["--no-ui"]), "--model", "lab/primary", "--offline",
         "--no-session", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title",
         "--no-extensions", "-e", root,
       ];
@@ -207,6 +233,13 @@ async function runOmpScenario(input: {
           if (ev?.type === "extension_error") {
             reqTrace.push(`EXTENSION_ERROR: ${JSON.stringify(ev)}`);
           }
+          if (ev?.type === "extension_ui_request" && (ev.method === "confirm" || ev.method === "select")) {
+            const reply = input.onUiRequest ? input.onUiRequest(ev) : { confirmed: true };
+            if (reply) {
+              child.stdin.write(JSON.stringify({ type: "extension_ui_response", id: ev.id, ...reply }) + "\n");
+              await child.stdin.flush();
+            }
+          }
           for (let i = waiters.length - 1; i >= 0; i -= 1) {
             if (waiters[i]!.pred(ev)) {
               const w = waiters.splice(i, 1)[0]!;
@@ -221,8 +254,8 @@ async function runOmpScenario(input: {
       child.stdin.write(JSON.stringify(payload) + "\n");
       await child.stdin.flush();
     };
-    const waitFor = (pred: (ev: any) => boolean, label: string, timeoutMs = 25_000): Promise<any> => {
-      const existing = events.find(pred);
+    const waitFor = (pred: (ev: any) => boolean, label: string, timeoutMs = 25_000, fromIndex = 0): Promise<any> => {
+      const existing = events.slice(fromIndex).find(pred);
       if (existing) return Promise.resolve(existing);
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -231,6 +264,8 @@ async function runOmpScenario(input: {
         waiters.push({ pred, resolve: (ev) => { clearTimeout(timer); resolve(ev); } });
       });
     };
+    const waitForNext = (pred: (ev: any) => boolean, label: string, timeoutMs = 25_000): Promise<any> =>
+      waitFor(pred, label, timeoutMs, events.length);
 
     const waitForState = async (pred: () => boolean, label: string, timeoutMs = 15_000): Promise<void> => {
       const deadline = Date.now() + timeoutMs;
@@ -244,7 +279,7 @@ async function runOmpScenario(input: {
     };
 
     try {
-      await input.drive({ send, waitFor, waitForState, events, cwd, home });
+      await input.drive({ send, waitFor, waitForNext, waitForState, events, cwd, home });
       const extErrors = events.filter((e) => e?.type === "extension_error");
       assert.equal(extErrors.length, 0, `[${input.name}] Unexpected extension_error events: ${JSON.stringify(extErrors)}`);
     } finally {
@@ -257,20 +292,14 @@ async function runOmpScenario(input: {
   }
 }
 
-async function waitForFileState(pred: () => boolean, label: string, timeoutMs = 20_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 80));
-  }
-  throw new Error(`Timed out waiting for file state: ${label}`);
-}
-
 const isChildSession = (msgs: readonly ChatMsg[]) =>
   msgText(msgs[0] ?? {}).includes("inside a clean, isolated session");
 
 const isBlindReviewSession = (msgs: readonly ChatMsg[]) =>
   msgText(msgs[0] ?? {}).includes("zero-history independent reviewer");
+
+const isBgWakeup = (m?: ChatMsg): boolean =>
+  m?.role === "user" && msgText(m).includes("<system-notice>");
 
 // Scenario 1: mode="off" preserves native OMP cleanly.
 async function scenario1OffZeroIntrusion(): Promise<void> {
@@ -289,9 +318,10 @@ async function scenario1OffZeroIntrusion(): Promise<void> {
       }
       return sseText("Native OK");
     },
-    async drive({ send, waitFor }) {
+    async drive({ send, waitForNext }) {
+      const settled = waitForNext((e) => e.type === "session_settled", "off settled");
       await send({ type: "prompt", id: "p1", message: "hello" });
-      await waitFor((e) => e.type === "session_settled", "session_settled");
+      await settled;
     },
   });
   assert.equal(sawPlaybook, false, "mode=off must not inject playbook");
@@ -299,21 +329,34 @@ async function scenario1OffZeroIntrusion(): Promise<void> {
   console.log("  ✓ Scenario 1: mode=off preserves native OMP (zero playbook, harness tools hidden)");
 }
 
-// Scenario 2: Template implement -> ctx.startAgent -> isolated worktree -> fastVerify -> blind review -> preview(AGENTS.md) -> cross-turn barrier -> apply -> undo.
+// Scenario 2: Template implement -> ctx.startAgent -> worktree -> fastVerify -> blind review -> preview(AGENTS.md) -> same-turn barrier -> declined confirm (A01) -> approved confirm -> drift-safe undo (D02) -> clean undo.
 async function scenario2TemplateImplementAndApply(): Promise<void> {
   let sawReview = false;
+  let sawWakeupExcerpt = false;
   let previewText = "";
   let blockedSameTurnApply = false;
+  let blockedDeclinedApply = false;
+  let blockedDriftUndo = false;
+  let allowConfirm = false;
+  let confirmCalls = 0;
   let childToolNames: string[] = [];
   let reviewToolNames: string[] = [];
   let childSysPrompt = "";
   let reviewSysPrompt = "";
-  let mainPhase = 0;
+  let previewTurnNeedsSameTurnApply = false;
 
   await runOmpScenario({
     name: "s2-implement",
     mode: "assist",
     rigor: "balanced",
+    withUI: true,
+    onUiRequest(ev) {
+      if (ev.method === "confirm") {
+        confirmCalls += 1;
+        return { confirmed: allowConfirm };
+      }
+      return null;
+    },
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
@@ -335,50 +378,62 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         if (toolCount === 1) return sseToolCall("c-w2", "write", { path: "AGENTS.md", content: "# Project Map\n" });
         return sseText("Wrote result.txt and AGENTS.md.");
       }
+      if (isBgWakeup(last)) {
+        if (msgText(last ?? {}).includes("结论摘要：")) sawWakeupExcerpt = true;
+        return sseText("后台实现与复核已完成，等待你的预览与确认指令。");
+      }
       if (last?.role === "tool") {
         const txt = msgText(last);
         if (txt.includes("改动文件")) previewText = txt;
         if (txt.includes("写回已拦截")) blockedSameTurnApply = true;
-        if (mainPhase === 1) return sseText("已启动后台实现任务，完成后向你汇报。");
-        if (mainPhase === 2) {
-          mainPhase = 3;
+        if (txt.includes("写回已取消")) blockedDeclinedApply = true;
+        if (txt.includes("撤回已中止")) blockedDriftUndo = true;
+        if (previewTurnNeedsSameTurnApply) {
+          previewTurnNeedsSameTurnApply = false;
           return sseToolCall("m-apply-blocked", "dag_apply", { action: "apply" });
         }
-        if (mainPhase === 3) return sseText("本次改动包含 AGENTS.md，请确认是否同意写回。");
-        if (mainPhase === 5) return sseText("已撤回写回改动。");
-        return sseText("改动已全部写回你的工作区。");
+        return sseText("已处理。");
       }
-      if (mainPhase === 0) {
-        mainPhase = 1;
+      const prompt = msgText(last ?? {});
+      if (prompt.includes("帮我生成 result.txt")) {
         return sseToolCall("m-run", "dag_run", {
           template: "implement",
           goal: "Write result.txt and update AGENTS.md",
           verify: ["grep -q '^ok$' result.txt"],
         });
       }
-      if (mainPhase === 1) {
-        mainPhase = 2;
+      if (prompt.includes("预览并应用改动")) {
+        previewTurnNeedsSameTurnApply = true;
         return sseToolCall("m-prev", "dag_apply", { action: "preview" });
       }
-      if (mainPhase === 3) {
-        mainPhase = 4;
+      if (prompt.includes("不同意，先别写入")) {
+        return sseToolCall("m-apply-declined", "dag_apply", { action: "apply" });
+      }
+      if (prompt.includes("我确认同意写入")) {
         return sseToolCall("m-apply-confirmed", "dag_apply", { action: "apply" });
       }
-      if (mainPhase === 4) {
-        mainPhase = 5;
-        return sseToolCall("m-undo", "dag_apply", { action: "undo" });
+      if (prompt.includes("撤回刚才写回的改动")) {
+        return sseToolCall("m-undo-drift", "dag_apply", { action: "undo" });
+      }
+      if (prompt.includes("我已还原手工编辑")) {
+        return sseToolCall("m-undo-clean", "dag_apply", { action: "undo" });
       }
       return sseText("完成。");
     },
-    async drive({ send, waitFor, waitForState, cwd }) {
+    async drive({ send, waitForNext, waitForState, cwd }) {
+      const startSettled = waitForNext((e) => e.type === "session_settled", "start settled");
       await send({ type: "prompt", id: "p-start", message: "帮我生成 result.txt 并补充 AGENTS.md" });
-      await waitForState(() => {
-        const p = path.join(cwd, ".omp-rails", "active-run.json");
-        if (!existsSync(p)) return false;
-        const st = JSON.parse(readFileSync(p, "utf8"));
-        return st.status === "ready_to_apply";
-      }, "run ready_to_apply");
+      await Promise.all([
+        startSettled,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          if (!existsSync(p)) return false;
+          const st = JSON.parse(readFileSync(p, "utf8"));
+          return st.status === "ready_to_apply";
+        }, "run ready_to_apply"),
+      ]);
       assert.equal(existsSync(path.join(cwd, "result.txt")), false, "worktree must isolate real workspace before apply");
+      assert.equal(sawWakeupExcerpt, true, "background wakeup must carry inline conclusion excerpt (H03)");
       const readyState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
       assert.ok(readyState.steps[0]?.verifyRuns?.some((v: any) => v.exitCode === 0), "fastVerify must actually execute and pass");
       for (const forbidden of ["manage_skill", "learn", "dag_run", "lsp", "task", "memory_edit"]) {
@@ -396,38 +451,62 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         assert.ok(!reviewInv.split(/[,\s]+/).includes(mut), `blind review # Tool Inventory must exclude ${mut}`);
       }
 
-      // First turn tries preview + same-turn apply on AGENTS.md -> barrier must block apply until human confirms!
-      const previewSettled = waitFor((e) => e.type === "session_settled", "preview-blocked settled");
+      const previewSettled = waitForNext((e) => e.type === "session_settled", "preview-blocked settled");
       await send({ type: "prompt", id: "p-preview", message: "预览并应用改动" });
       await previewSettled;
       assert.equal(blockedSameTurnApply, true, "same-turn apply after preview on AGENTS.md must be blocked");
       assert.equal(existsSync(path.join(cwd, "result.txt")), false, "blocked same-turn apply must not touch workspace");
       assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes("AGENTS.md"), "preview must emit governance warning for AGENTS.md");
 
-      // Next real human confirmation turn -> apply succeeds cleanly:
-      const confirmSettled = waitFor((e) => e.type === "session_settled", "confirm settled");
+      allowConfirm = false;
+      const declineSettled = waitForNext((e) => e.type === "session_settled", "decline-apply settled");
+      await send({ type: "prompt", id: "p-decline", message: "不同意，先别写入，请解释 AGENTS.md 的内容" });
+      await declineSettled;
+      assert.equal(confirmCalls, 1, "declined apply must trigger host UI confirm dialog");
+      assert.equal(blockedDeclinedApply, true, "declined host confirm must block apply even if model calls dag_apply(apply)");
+      assert.equal(existsSync(path.join(cwd, "result.txt")), false, "declined apply must not write result.txt");
+      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false, "declined apply must not write AGENTS.md");
+
+      allowConfirm = true;
+      const confirmSettled = waitForNext((e) => e.type === "session_settled", "confirm settled");
       await send({ type: "prompt", id: "p-confirm", message: "我确认同意写入 AGENTS.md，请落盘" });
-      await waitForState(() => existsSync(path.join(cwd, "result.txt")), "result.txt applied");
+      await Promise.all([
+        confirmSettled,
+        waitForState(() => existsSync(path.join(cwd, "result.txt")), "result.txt applied"),
+      ]);
+      assert.equal(confirmCalls, 2, "approved apply must trigger host UI confirm dialog");
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
       assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
       assert.equal(sawReview, true, "blind review must trigger on balanced rigor when AGENTS.md changes");
-      await confirmSettled;
 
-      // Verify one-click undo removes newly applied files cleanly via real OMP RPC:
-      await send({ type: "prompt", id: "p-undo", message: "撤回刚才写回的改动" });
-      await waitForState(() => !existsSync(path.join(cwd, "result.txt")) && !existsSync(path.join(cwd, "AGENTS.md")), "applied files undone");
+      writeFileSync(path.join(cwd, "result.txt"), "human edit\n");
+      const driftUndoSettled = waitForNext((e) => e.type === "session_settled", "drift-undo settled");
+      await send({ type: "prompt", id: "p-undo-drift", message: "撤回刚才写回的改动" });
+      await driftUndoSettled;
+      assert.equal(blockedDriftUndo, true, "undo must abort when user edited applied file after apply");
+      assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "human edit\n", "drift-aborted undo must preserve human edit");
+      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), true, "drift-aborted undo must not touch other applied files");
+
+      writeFileSync(path.join(cwd, "result.txt"), "ok\n");
+      const cleanUndoSettled = waitForNext((e) => e.type === "session_settled", "clean-undo settled");
+      await send({ type: "prompt", id: "p-undo-clean", message: "我已还原手工编辑，请再次撤回" });
+      await Promise.all([
+        cleanUndoSettled,
+        waitForState(() => !existsSync(path.join(cwd, "result.txt")) && !existsSync(path.join(cwd, "AGENTS.md")), "applied files undone"),
+      ]);
     },
   });
-  console.log("  ✓ Scenario 2: template=implement via ctx.startAgent + worktree + fastVerify + blind review + cross-turn barrier + apply + undo");
+  console.log("  ✓ Scenario 2: template=implement + fastVerify + blind review + same-turn barrier + host confirm/decline (A01) + drift-safe undo (D02)");
 }
 
-// Scenario 3: Parallel DAG worktree merge & clean apply.
+// Scenario 3: Parallel DAG worktree merge & clean apply (with interactive host confirm).
 async function scenario3ParallelMerge(): Promise<void> {
-  let phase = 0;
   await runOmpScenario({
     name: "s3-parallel",
     mode: "assist",
     rigor: "fast",
+    withUI: true,
+    onUiRequest: () => ({ confirmed: true }),
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
@@ -437,11 +516,10 @@ async function scenario3ParallelMerge(): Promise<void> {
         if (prompt.includes("Branch A")) return sseToolCall("ca", "write", { path: "branch_a.txt", content: "A\n" });
         return sseToolCall("cb", "write", { path: "branch_b.txt", content: "B\n" });
       }
-      if (last?.role === "tool") {
-        return sseText(phase === 1 ? "并行分支已启动。" : "并行合并结果已应用。");
-      }
-      if (phase === 0) {
-        phase = 1;
+      if (isBgWakeup(last)) return sseText("并行分支已完成。");
+      if (last?.role === "tool") return sseText("已处理。");
+      const prompt = msgText(last ?? {});
+      if (prompt.includes("并行改两个文件")) {
         return sseToolCall("m-par", "dag_run", {
           goal: "Parallel edits",
           steps: [
@@ -450,17 +528,25 @@ async function scenario3ParallelMerge(): Promise<void> {
           ],
         });
       }
-      phase = 2;
-      return sseToolCall("m-app", "dag_apply", { action: "apply" });
+      if (prompt.includes("应用改动")) return sseToolCall("m-app", "dag_apply", { action: "apply" });
+      return sseText("收到。");
     },
-    async drive({ send, cwd }) {
+    async drive({ send, waitForNext, waitForState, cwd }) {
+      const s1 = waitForNext((e) => e.type === "session_settled", "parallel start settled");
       await send({ type: "prompt", id: "p-par", message: "并行改两个文件" });
-      await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-rails", "active-run.json");
-        return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
-      }, "parallel ready_to_apply");
+      await Promise.all([
+        s1,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
+        }, "parallel ready_to_apply"),
+      ]);
+      const s2 = waitForNext((e) => e.type === "session_settled", "parallel apply settled");
       await send({ type: "prompt", id: "p-app", message: "应用改动" });
-      await waitForFileState(() => existsSync(path.join(cwd, "branch_a.txt")) && existsSync(path.join(cwd, "branch_b.txt")), "both parallel files applied");
+      await Promise.all([
+        s2,
+        waitForState(() => existsSync(path.join(cwd, "branch_a.txt")) && existsSync(path.join(cwd, "branch_b.txt")), "both parallel files applied"),
+      ]);
     },
   });
   console.log("  ✓ Scenario 3: parallel DAG worktree lanes merge cleanly and apply via real OMP RPC");
@@ -468,11 +554,12 @@ async function scenario3ParallelMerge(): Promise<void> {
 
 // Scenario 4: Dynamic append-only extend after read-only investigate step.
 async function scenario4DynamicExtend(): Promise<void> {
-  let phase = 0;
   await runOmpScenario({
     name: "s4-extend",
     mode: "assist",
     rigor: "fast",
+    withUI: true,
+    onUiRequest: () => ({ confirmed: true }),
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
@@ -481,37 +568,49 @@ async function scenario4DynamicExtend(): Promise<void> {
         if (msgText(msgs[0] ?? {}).includes("mode: read")) return sseText("Found target file README.md.");
         return sseToolCall("ce", "write", { path: "extended.txt", content: "from-extend\n" });
       }
+      if (isBgWakeup(last)) return sseText("收到后台进度通知。");
       if (last?.role === "tool") return sseText("收到。");
-      if (phase === 0) {
-        phase = 1;
+      const prompt = msgText(last ?? {});
+      if (prompt.includes("先调研")) {
         return sseToolCall("m-inv", "dag_run", { template: "investigate", goal: "Explore repo" });
       }
-      if (phase === 1) {
-        phase = 2;
+      if (prompt.includes("追加实现步骤")) {
         return sseToolCall("m-ext", "dag_control", {
           action: "extend",
           steps: [{ id: "impl-ext", title: "Follow-up", goal: "Write extended.txt", mode: "write", dependsOn: ["investigate"], review: false }],
         });
       }
-      phase = 3;
-      return sseToolCall("m-apply", "dag_apply", { action: "apply" });
+      if (prompt.includes("应用")) return sseToolCall("m-apply", "dag_apply", { action: "apply" });
+      return sseText("收到。");
     },
-    async drive({ send, cwd }) {
+    async drive({ send, waitForNext, waitForState, cwd }) {
+      const s1 = waitForNext((e) => e.type === "session_settled", "investigate turn settled");
       await send({ type: "prompt", id: "p1", message: "先调研" });
-      await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-rails", "active-run.json");
-        return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "completed";
-      }, "investigate settled");
+      await Promise.all([
+        s1,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "completed";
+        }, "investigate settled"),
+      ]);
 
+      const s2 = waitForNext((e) => e.type === "session_settled", "extend turn settled");
       await send({ type: "prompt", id: "p2", message: "追加实现步骤" });
-      await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-rails", "active-run.json");
-        const st = existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null;
-        return st && st.steps.length === 2 && st.status === "ready_to_apply";
-      }, "extended step settled");
+      await Promise.all([
+        s2,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          const st = existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null;
+          return st && st.steps.length === 2 && st.status === "ready_to_apply";
+        }, "extended step settled"),
+      ]);
 
+      const s3 = waitForNext((e) => e.type === "session_settled", "extend apply settled");
       await send({ type: "prompt", id: "p3", message: "应用" });
-      await waitForFileState(() => existsSync(path.join(cwd, "extended.txt")), "extended.txt applied");
+      await Promise.all([
+        s3,
+        waitForState(() => existsSync(path.join(cwd, "extended.txt")), "extended.txt applied"),
+      ]);
     },
   });
   console.log("  ✓ Scenario 4: dynamic append-only dag_control(extend) adds & executes downstream write step");
@@ -520,11 +619,12 @@ async function scenario4DynamicExtend(): Promise<void> {
 // Scenario 5: Child need_decision -> preserved worktree -> user answer -> resume -> apply.
 async function scenario5NeedDecisionAndResume(): Promise<void> {
   let childTurn = 0;
-  let mainPhase = 0;
   await runOmpScenario({
     name: "s5-decision",
     mode: "assist",
     rigor: "fast",
+    withUI: true,
+    onUiRequest: () => ({ confirmed: true }),
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
@@ -545,36 +645,48 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
         }
         return sseToolCall("c-final", "write", { path: "config.json", content: "{\"ok\":true}\n" });
       }
+      if (isBgWakeup(last)) return sseText("收到后台任务状态更新。");
       if (last?.role === "tool") return sseText("好的。");
-      if (mainPhase === 0) {
-        mainPhase = 1;
+      const prompt = msgText(last ?? {});
+      if (prompt.includes("帮我生成配置")) {
         return sseToolCall("m-run", "dag_run", {
           goal: "Write config",
           steps: [{ id: "cfg", title: "Write config", goal: "Create config", mode: "write", review: false }],
         });
       }
-      if (mainPhase === 1) {
-        mainPhase = 2;
+      if (prompt.includes("用 JSON 吧")) {
         return sseToolCall("m-ans", "dag_control", { action: "answer", stepId: "cfg", answer: "Use JSON" });
       }
-      mainPhase = 3;
-      return sseToolCall("m-apply", "dag_apply", { action: "apply" });
+      if (prompt.includes("应用")) return sseToolCall("m-apply", "dag_apply", { action: "apply" });
+      return sseText("好的。");
     },
-    async drive({ send, cwd }) {
+    async drive({ send, waitForNext, waitForState, cwd }) {
+      const s1 = waitForNext((e) => e.type === "session_settled", "decision start settled");
       await send({ type: "prompt", id: "p1", message: "帮我生成配置" });
-      await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-rails", "active-run.json");
-        return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "waiting_decision";
-      }, "waiting_decision");
+      await Promise.all([
+        s1,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "waiting_decision";
+        }, "waiting_decision"),
+      ]);
 
+      const s2 = waitForNext((e) => e.type === "session_settled", "decision answer settled");
       await send({ type: "prompt", id: "p2", message: "用 JSON 吧" });
-      await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-rails", "active-run.json");
-        return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
-      }, "resumed ready_to_apply");
+      await Promise.all([
+        s2,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
+        }, "resumed ready_to_apply"),
+      ]);
 
+      const s3 = waitForNext((e) => e.type === "session_settled", "decision apply settled");
       await send({ type: "prompt", id: "p3", message: "应用" });
-      await waitForFileState(() => existsSync(path.join(cwd, "draft.txt")) && existsSync(path.join(cwd, "config.json")), "both preserved draft & final applied");
+      await Promise.all([
+        s3,
+        waitForState(() => existsSync(path.join(cwd, "draft.txt")) && existsSync(path.join(cwd, "config.json")), "both preserved draft & final applied"),
+      ]);
       assert.ok(childTurn >= 2, "child must resume on a fresh second turn");
     },
   });
@@ -585,7 +697,6 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
 async function scenario6CustomAgentAndAudit(): Promise<void> {
   let sawCustomAgentProfile = false;
   let sawAuditOutput = false;
-  let phase = 0;
 
   await runOmpScenario({
     name: "s6-agent-audit",
@@ -607,30 +718,36 @@ async function scenario6CustomAgentAndAudit(): Promise<void> {
         if (msgText(msgs[0] ?? {}).includes("CUSTOM_CHECKER_SENTINEL_V2")) sawCustomAgentProfile = true;
         return sseText("Custom agent audit passed.");
       }
+      if (isBgWakeup(last)) return sseText("后台自定义检查已完成。");
       if (last?.role === "tool") {
         if (msgText(last).includes("自定义 Agent 1 个")) sawAuditOutput = true;
         return sseText("体检完成。");
       }
-      if (phase === 0) {
-        phase = 1;
-        return sseToolCall("m-aud", "project_audit", {});
+      const prompt = msgText(last ?? {});
+      if (prompt.includes("体检项目知识库")) return sseToolCall("m-aud", "project_audit", {});
+      if (prompt.includes("custom-checker")) {
+        return sseToolCall("m-ag", "dag_run", {
+          goal: "Run custom agent",
+          steps: [{ id: "chk", title: "Custom check", goal: "Check repo", mode: "read", agent: "custom-checker" }],
+        });
       }
-      phase = 2;
-      return sseToolCall("m-ag", "dag_run", {
-        goal: "Run custom agent",
-        steps: [{ id: "chk", title: "Custom check", goal: "Check repo", mode: "read", agent: "custom-checker" }],
-      });
+      return sseText("完成。");
     },
-    async drive({ send, waitFor, cwd }) {
+    async drive({ send, waitForNext, waitForState, cwd }) {
+      const s1 = waitForNext((e) => e.type === "session_settled", "audit settled");
       await send({ type: "prompt", id: "p-aud", message: "体检项目知识库" });
-      await waitFor((e) => e.type === "session_settled", "audit settled");
+      await s1;
       assert.equal(sawAuditOutput, true, "project_audit must report .omp/agents count");
 
+      const s2 = waitForNext((e) => e.type === "session_settled", "custom agent turn settled");
       await send({ type: "prompt", id: "p-ag", message: "用 custom-checker 跑一次检查" });
-      await waitForFileState(() => {
-        const p = path.join(cwd, ".omp-rails", "active-run.json");
-        return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "completed";
-      }, "custom agent settled");
+      await Promise.all([
+        s2,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "completed";
+        }, "custom agent settled"),
+      ]);
       assert.equal(sawCustomAgentProfile, true, "custom-checker.md body must be injected into child prompt");
     },
   });
@@ -667,9 +784,10 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
       }
       return sseText("Done.");
     },
-    async drive({ send, waitFor }) {
+    async drive({ send, waitForNext }) {
+      const settled = waitForNext((e) => e.type === "session_settled", "tarball settled");
       await send({ type: "prompt", id: "p-tar", message: "帮我检查项目文档" });
-      await waitFor((e) => e.type === "session_settled", "tarball settled");
+      await settled;
     },
   });
   assert.equal(sawPlaybook, true, "auto-discovered plugin in default assist mode must inject playbook");
@@ -684,7 +802,7 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
   for (const manualName of ["skill-distill", "doc-sync", "unslop"]) {
     assert.ok(!skillsBlock.includes(`- ${manualName}:`), `manual-only skill "${manualName}" must not leak into <skills>`);
   }
-  console.log("  ✓ Scenario 7: clean-room bun pm pack -> omp plugin link -> doctor 0 errors -> zero-flag auto-discovery + skill visibility");
+  console.log("  ✓ Scenario 7: clean-room bun pm pack (0 broken links) -> omp plugin link -> doctor 0 errors -> zero-flag auto-discovery + skill visibility");
 }
 
 async function scenario8StrictCoordinator(): Promise<void> {
@@ -699,9 +817,10 @@ async function scenario8StrictCoordinator(): Promise<void> {
       mainTools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
       return sseText("Strict coordinator OK");
     },
-    async drive({ send, waitFor }) {
+    async drive({ send, waitForNext }) {
+      const settled = waitForNext((e) => e.type === "session_settled", "strict settled");
       await send({ type: "prompt", id: "p-strict", message: "hello" });
-      await waitFor((e) => e.type === "session_settled", "strict settled");
+      await settled;
     },
   });
   assert.equal(sawStrictPlaybook, true, "strict_coordinator must inject strict addendum");
@@ -712,7 +831,290 @@ async function scenario8StrictCoordinator(): Promise<void> {
   console.log("  ✓ Scenario 8: strict_coordinator hides edit/write/bash from real OMP main session while keeping dag_run");
 }
 
-console.log(`Running v2 real OMP RPC release gate against ${ompBin}...`);
+async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
+  let headlessBlocked = false;
+  await runOmpScenario({
+    name: "s9-headless-apply",
+    mode: "assist",
+    rigor: "fast",
+    withUI: false,
+    onRequest(body) {
+      const msgs = body.messages ?? [];
+      const last = msgs.at(-1);
+      if (isChildSession(msgs)) {
+        if (last?.role === "tool") return sseText("Wrote note.txt.");
+        return sseToolCall("c-note", "write", { path: "note.txt", content: "draft\n" });
+      }
+      if (isBgWakeup(last)) return sseText("后台写入已完成。");
+      if (last?.role === "tool") {
+        if (msgText(last).includes("无宿主交互确认界面")) headlessBlocked = true;
+        return sseText("OK");
+      }
+      const prompt = msgText(last ?? {});
+      if (prompt.includes("写 note.txt")) {
+        return sseToolCall("m-run", "dag_run", {
+          goal: "Write note",
+          steps: [{ id: "w", title: "Write", goal: "Write note.txt", mode: "write", review: false }],
+        });
+      }
+      if (prompt.includes("直接写回")) return sseToolCall("m-apply", "dag_apply", { action: "apply" });
+      return sseText("OK");
+    },
+    async drive({ send, waitForNext, waitForState, cwd }) {
+      const s1 = waitForNext((e) => e.type === "session_settled", "headless start settled");
+      await send({ type: "prompt", id: "p1", message: "写 note.txt" });
+      await Promise.all([
+        s1,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
+        }, "headless ready_to_apply"),
+      ]);
+      const settled = waitForNext((e) => e.type === "session_settled", "headless apply blocked settled");
+      await send({ type: "prompt", id: "p2", message: "直接写回" });
+      await settled;
+      assert.equal(headlessBlocked, true, "headless --no-ui must block dag_apply(apply) fail-closed");
+      assert.equal(existsSync(path.join(cwd, "note.txt")), false, "headless blocked apply must not touch workspace");
+    },
+  });
+
+  let nonGitWriteBlocked = false;
+  await runOmpScenario({
+    name: "s9-nongit",
+    mode: "assist",
+    rigor: "fast",
+    initGit: false,
+    onRequest(body) {
+      const msgs = body.messages ?? [];
+      const last = msgs.at(-1);
+      if (isChildSession(msgs)) return sseText("Read-only non-Git survey complete.");
+      if (isBgWakeup(last)) return sseText("非 Git 只读调研已完成。");
+      if (last?.role === "tool") {
+        if (msgText(last).includes("不是已初始化首个提交的 Git 仓库")) nonGitWriteBlocked = true;
+        return sseText("收到。");
+      }
+      const prompt = msgText(last ?? {});
+      if (prompt.includes("改一下代码")) return sseToolCall("m-ng-w", "dag_run", { template: "implement", goal: "Edit non-git" });
+      if (prompt.includes("只读调研一下")) return sseToolCall("m-ng-r", "dag_run", { template: "investigate", goal: "Read-only non-git survey" });
+      return sseText("收到。");
+    },
+    async drive({ send, waitForNext, waitForState, cwd }) {
+      const s1 = waitForNext((e) => e.type === "session_settled", "non-git write blocked");
+      await send({ type: "prompt", id: "p-ng-w", message: "改一下代码" });
+      await s1;
+      assert.equal(nonGitWriteBlocked, true, "non-Git write dag_run must fail closed");
+      const s2 = waitForNext((e) => e.type === "session_settled", "non-git read turn settled");
+      await send({ type: "prompt", id: "p-ng-r", message: "只读调研一下" });
+      await Promise.all([
+        s2,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "completed";
+        }, "non-git read-only completed"),
+      ]);
+    },
+  });
+  console.log("  ✓ Scenario 9: headless --no-ui blocks apply fail-closed (V08) & non-Git allows read-only while blocking writes");
+}
+
+// Scenario 10: Integrated candidate fastVerify failure (V01) & real cross-process crash recovery (S07/S08).
+async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
+  await runOmpScenario({
+    name: "s10-v01",
+    mode: "assist",
+    rigor: "fast",
+    onRequest(body) {
+      const msgs = body.messages ?? [];
+      const last = msgs.at(-1);
+      if (isChildSession(msgs)) {
+        if (last?.role === "tool") return sseText("Branch edit done.");
+        const prompt = msgs.map(msgText).join("\n");
+        if (prompt.includes("Branch A")) return sseToolCall("ca", "write", { path: "a.txt", content: "A\n" });
+        return sseToolCall("cb", "write", { path: "b.txt", content: "B\n" });
+      }
+      if (isBgWakeup(last)) return sseText("收到并行任务完成通知。");
+      if (last?.role === "tool") return sseText("并行任务已启动。");
+      if (msgText(last ?? {}).includes("并行执行两个互斥分支")) {
+        return sseToolCall("m-v01", "dag_run", {
+          goal: "Parallel mutually incompatible edits",
+          steps: [
+            { id: "a", title: "Branch A", goal: "Branch A writes a.txt", mode: "write", review: false, verify: ["test ! -f a.txt || test ! -f b.txt"] },
+            { id: "b", title: "Branch B", goal: "Branch B writes b.txt", mode: "write", review: false, verify: ["test ! -f a.txt || test ! -f b.txt"] },
+          ],
+        });
+      }
+      return sseText("收到。");
+    },
+    async drive({ send, waitForNext, waitForState, cwd }) {
+      const s1 = waitForNext((e) => e.type === "session_settled", "v01 start settled");
+      await send({ type: "prompt", id: "p-v01", message: "并行执行两个互斥分支" });
+      await Promise.all([
+        s1,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "failed";
+        }, "integrated verify failed"),
+      ]);
+      const st = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
+      assert.equal(st.status, "failed", "integrated candidate failing fastVerify must fail the run (V01)");
+      assert.equal(st.candidateCommit, undefined, "failed integrated verification must clear candidateCommit");
+      assert.ok(String(st.error ?? "").includes("集成复验失败"), `expected integrated verify failure reason, got: ${st.error}`);
+      assert.equal(st.steps.every((s: any) => s.status === "passed"), true, "both individual branches passed before merge");
+    },
+  });
+
+  const sharedDir = mkdtempSync(path.join(tmpdir(), "omp-v2-gate-s10-crash-"));
+  try {
+    initGitProject(sharedDir);
+    await runOmpScenario({
+      name: "s10-proc1",
+      mode: "assist",
+      rigor: "fast",
+      existingCwd: sharedDir,
+      initGit: false,
+      onRequest(body) {
+        const msgs = body.messages ?? [];
+        const last = msgs.at(-1);
+        if (isChildSession(msgs)) {
+          if (last?.role === "tool") return sseText("Part 1 written.");
+          return sseToolCall("c-p1", "write", { path: "part1.txt", content: "part1\n" });
+        }
+        if (isBgWakeup(last)) return sseText("收到第一阶段完成通知。");
+        if (last?.role === "tool") return sseText("已启动第一阶段。");
+        if (msgText(last ?? {}).includes("执行第一阶段")) {
+          return sseToolCall("m-p1", "dag_run", {
+            goal: "Two-phase recovery test",
+            steps: [{ id: "s1", title: "Part 1", goal: "Write part1.txt", mode: "write", review: false }],
+          });
+        }
+        return sseText("收到。");
+      },
+      async drive({ send, waitForNext, waitForState, cwd }) {
+        const s1 = waitForNext((e) => e.type === "session_settled", "proc1 start settled");
+        await send({ type: "prompt", id: "p-proc1", message: "执行第一阶段" });
+        await Promise.all([
+          s1,
+          waitForState(() => {
+            const p = path.join(cwd, ".omp-rails", "active-run.json");
+            return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
+          }, "proc1 s1 ready_to_apply"),
+        ]);
+      },
+    });
+
+    const runFile = path.join(sharedDir, ".omp-rails", "active-run.json");
+    const crashedS07 = JSON.parse(readFileSync(runFile, "utf8"));
+    assert.ok(crashedS07.steps[0]?.commitSha, "proc1 s1 must have a real git commitSha");
+    crashedS07.status = "running";
+    delete crashedS07.candidateCommit;
+    delete crashedS07.candidateBranch;
+    delete crashedS07.candidateWorktree;
+    crashedS07.steps.push({
+      id: "s2",
+      title: "Part 2",
+      goal: "Write part2.txt on top of part1.txt",
+      mode: "write",
+      dependsOn: ["s1"],
+      review: false,
+      status: "pending",
+      attempts: 0,
+      changedFiles: [],
+      verifyRuns: [],
+    });
+    writeFileSync(runFile, JSON.stringify(crashedS07, null, 2));
+
+    await runOmpScenario({
+      name: "s10-proc2-s07",
+      mode: "assist",
+      rigor: "fast",
+      existingCwd: sharedDir,
+      initGit: false,
+      onRequest(body) {
+        const msgs = body.messages ?? [];
+        const last = msgs.at(-1);
+        if (isChildSession(msgs)) {
+          if (last?.role === "tool") return sseText("Part 2 written.");
+          return sseToolCall("c-p2", "write", { path: "part2.txt", content: "part2\n" });
+        }
+        if (isBgWakeup(last)) return sseText("收到第二阶段完成通知。");
+        if (last?.role === "tool") return sseText("已从崩溃点恢复并派发第二阶段。");
+        if (msgText(last ?? {}).includes("恢复未完成的后台计划")) {
+          return sseToolCall("m-res-s07", "dag_control", { action: "resume" });
+        }
+        return sseText("收到。");
+      },
+      async drive({ send, waitForNext, waitForState, cwd }) {
+        const s1 = waitForNext((e) => e.type === "session_settled", "proc2 resume settled");
+        await send({ type: "prompt", id: "p-res-s07", message: "恢复未完成的后台计划" });
+        await Promise.all([
+          s1,
+          waitForState(() => {
+            const st = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
+            return st.steps.length === 2 && st.steps[1]?.status === "passed" && st.status === "ready_to_apply";
+          }, "proc2 s2 completed and integrated"),
+        ]);
+      },
+    });
+
+    const crashedS08 = JSON.parse(readFileSync(runFile, "utf8"));
+    crashedS08.status = "running";
+    delete crashedS08.candidateCommit;
+    delete crashedS08.candidateBranch;
+    delete crashedS08.candidateWorktree;
+    writeFileSync(runFile, JSON.stringify(crashedS08, null, 2));
+
+    let proc3ChildCalls = 0;
+    await runOmpScenario({
+      name: "s10-proc3-s08",
+      mode: "assist",
+      rigor: "fast",
+      existingCwd: sharedDir,
+      initGit: false,
+      withUI: true,
+      onUiRequest: () => ({ confirmed: true }),
+      onRequest(body) {
+        const msgs = body.messages ?? [];
+        const last = msgs.at(-1);
+        if (isChildSession(msgs)) {
+          proc3ChildCalls += 1;
+          return sseText("Unexpected child call");
+        }
+        if (isBgWakeup(last)) return sseText("收到恢复通知。");
+        if (last?.role === "tool") return sseText("已处理。");
+        const prompt = msgText(last ?? {});
+        if (prompt.includes("重建候选提交")) return sseToolCall("m-res-s08", "dag_control", { action: "resume" });
+        if (prompt.includes("应用恢复后的改动")) return sseToolCall("m-app-s08", "dag_apply", { action: "apply" });
+        return sseText("收到。");
+      },
+      async drive({ send, waitForNext, waitForState, cwd }) {
+        const s1 = waitForNext((e) => e.type === "session_settled", "proc3 rebuild settled");
+        await send({ type: "prompt", id: "p-res-s08", message: "重建候选提交" });
+        await Promise.all([
+          s1,
+          waitForState(() => {
+            const st = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
+            return st.status === "ready_to_apply" && Boolean(st.candidateCommit);
+          }, "proc3 rebuilt missing candidateCommit"),
+        ]);
+        assert.equal(proc3ChildCalls, 0, "S08 candidate rebuild must not re-run already passed child steps");
+
+        const s2 = waitForNext((e) => e.type === "session_settled", "proc3 apply settled");
+        await send({ type: "prompt", id: "p-app-s08", message: "应用恢复后的改动" });
+        await Promise.all([
+          s2,
+          waitForState(() => existsSync(path.join(cwd, "part1.txt")) && existsSync(path.join(cwd, "part2.txt")), "recovered part1 & part2 applied"),
+        ]);
+        assert.equal(readFileSync(path.join(cwd, "part1.txt"), "utf8"), "part1\n");
+        assert.equal(readFileSync(path.join(cwd, "part2.txt"), "utf8"), "part2\n");
+      },
+    });
+  } finally {
+    rmSync(sharedDir, { recursive: true, force: true });
+  }
+  console.log("  ✓ Scenario 10: integrated fastVerify blocks incompatible merge (V01) & cross-process crash recovery resumes S07/S08 cleanly");
+}
+
+console.log(`Running v2 real OMP RPC release gate against ${ompBin} (${detectedOmpVersion})...`);
 await scenario1OffZeroIntrusion();
 await scenario2TemplateImplementAndApply();
 await scenario3ParallelMerge();
@@ -721,4 +1123,6 @@ await scenario5NeedDecisionAndResume();
 await scenario6CustomAgentAndAudit();
 await scenario7CleanRoomPackaging();
 await scenario8StrictCoordinator();
-console.log("ALL 8 REAL OMP 19.4.9 RPC RELEASE GATES PASSED.");
+await scenario9HeadlessAndNonGitFailClosed();
+await scenario10IntegrationVerifyAndCrashRecovery();
+console.log(`ALL 10 REAL OMP (${detectedOmpVersion}) RPC RELEASE GATES PASSED.`);

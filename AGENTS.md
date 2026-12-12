@@ -13,8 +13,8 @@
 ## 1. 产品原则与不可逾越的红线
 
 1. **自然对话优先，拒绝黑话自造词。** 用户只需在 OMP 主会话说自然语言，不强迫背 `/命令`；前台总 Agent 对用户禁吐 DAG / worktree / commit hash / rigor 等内部术语。
-2. **在 OMP 上做极薄加法，绝不重造宿主。** 节点监控、日志与单点取消 100% 复用 `omp/19.4.9` 原生 `ctx.startAgent`（Agent Hub `Alt+A`）与 `pi.pi.discoverAgents`（`.omp/agents/*.md`）；不重造全屏 TUI、不建跨窗 SQLite Outbox、不恢复私有 `roles/*.yaml` 与 `.omp/enhance.yaml`。
-3. **控制流交给确定性代码，安全划清真实边界。** DAG 拓扑（单步 / 模板 / 自由 DAG / Swarm `join`）、Append-Only `extend`、独立 Git worktree 与 `git merge` 冲突拦截、`fastVerifyCommands` 真实 `exitCode`、防空转（`loop-guard`）与零历史盲审由确定性代码执行。不在 JS 层造假沙箱（防误改靠 worktree + 人工确认 `dag_apply`；因后台写子会话非交互且 `autoApprove=true`，OS 对抗安全须依赖 OMP `tools.approval.*` 拒绝策略或外部容器/沙箱）。
+2. **在 OMP 上做极薄加法，绝不重造宿主。** 节点监控、日志与单点取消 100% 复用 `omp`（`>= 19.4.9`）原生 `ctx.startAgent`（Agent Hub `Alt+A`）与 `pi.pi.discoverAgents`（`.omp/agents/*.md`）；不重造全屏 TUI、不建跨窗 SQLite Outbox、不恢复私有 `roles/*.yaml` 与 `.omp/enhance.yaml`。
+3. **控制流交给确定性代码，安全划清真实边界。** DAG 拓扑（单步 / 模板 / 自由 DAG / Swarm `join`）、Append-Only `extend`、独立 Git worktree 与 `git merge` 冲突拦截、`fastVerifyCommands` 真实 `exitCode`、防空转（`loop-guard`）与零历史盲审由确定性代码执行。不在 JS 层造假沙箱（防误改靠 worktree + 宿主交互确认 `dag_apply` + 指纹安全撤回；非 Git 目录放行只读、写计划 fail-closed；因后台写子会话非交互且 `autoApprove=true`，OS 对抗安全须依赖 OMP `tools.approval.*` 拒绝策略或外部容器/沙箱）。
 4. **零热会话复用，主会话零污染。** 每个子步骤每次尝试都是干净短命 `createAgentSession`（通过原生 `createSubagentSettings` / `overlay` 强制 `memoryEnabled=false`、`memory.backend="off"`、`autolearn.enabled=false`、`advisor.enabled=false`，屏蔽 `manage_skill`/`learn`/`memory_edit`/`retain`），严禁递归加载自身；工具返回严守紧凑 L1 摘要，前台每轮最多注入 1 块 `<omp-rails-playbook>`。
 5. **项目知识治理优先脚本与单一真源文档。** `AGENTS.md` 保持瘦地图与触发指针（通过 No-Op Test）；任何触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**` 或 `.omp/plugin-overrides.json` 的改动必须在 `dag_apply(preview)` 高亮提醒并经真人同意；禁止后台或主 Agent 未经同意偷偷持久化野 Skill 或野 Agent。
 6. **面向用户的设置只留极简 5 项意图控件。** 以 [package.json](package.json) 的 `omp.settings` 为准（`mode`、`rigor`、`brainModel`、`workerModel`、`maxCostUsd`），新增设置须过[知识与执行治理](docs/knowledge-and-execution-governance.md)三问闸门。
@@ -22,11 +22,11 @@
 ## 2. 工程约束与提交前门禁
 
 - **3 层单向依赖与零循环**：`src/core/` → `src/runner/` → `src/host/` → `src/entry.ts`（`src/` 禁止引入外部 npm 运行时依赖，保持插件包零依赖自包含）。
-- **静态与质量棘轮**：由 [check-loc.ts](scripts/check-loc.ts) 与 [check-quality.ts](scripts/check-quality.ts) 强制拦截：
+- **静态与质量棘轮**：由 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 强制拦截：
   - 总行数 `<= 5,500` LOC、单文件 `<= 450` LOC、超长行（`> 200` 字符）`<= 40`；
   - `0` 高压文件（`>= 420` 行）、`0` 巨型函数（`> 120` 行）、高分支函数（`> 25` 分支）`<= 5`、`0` 空 `catch {}`、`0` `src/` 注释（AST 强制拦截，意图靠命名/类型/回归测试表达）、`0` 运行时循环依赖（AST Tarjan SCC）、内置 Skill 总数 `<= 8`（自动触发 `<= 4`、单文件 `<= 80` 行、自动描述 `<= 220` 字符）；
   - 禁止在 `src/` 与 `skills/` 中重新引入已废弃的 v1 `enhance_*` 工具名或私有 `@oh-my-pi/*/*` 子路径。
 - **提交前必跑门禁**：
   1. `bun run check`（`typecheck` + `check:loc` + `check:quality` + `test/unit`）
-  2. `bun run check:e2e`（零 API 费用真实 `omp/19.4.9` RPC 8 场景门禁，含 `bun pm pack` 洁净室解包与无 `-e` 自动发现）
+  2. `bun run check:e2e`（零 API 费用真实 `omp` RPC 10 场景门禁，含宿主确认/防漂移撤回、集成复验、跨进程崩溃续跑与 `bun pm pack` 洁净室零断链自动发现）
 - **保护工作区**：严禁修改、删除或 `git add -A` 混入 `docs/` 下已有的未跟踪历史评审与证据文件；打包前用 `bun pm pack --dry-run --ignore-scripts` 核对文件清单；未经用户明确要求不推送、不执行破坏性 Git 操作。

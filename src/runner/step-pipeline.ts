@@ -4,68 +4,32 @@ import { getRigorPolicy } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
 import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
-import {
-  buildNonGitDiffSummary, diffDirSnapshots, saveNonGitUndoFromSnapshot, snapshotDirLight,
-  type DirDiffResult, type LightFileEntry,
-} from "./fs-diff.ts";
 import { offloadStepSummary } from "./run-store.ts";
 import { executeStepTurn, type ExecuteStepTurnResult } from "./step-executor.ts";
 import {
-  buildCandidatePreview, commitStepChanges, createStepWorktree, listChangedFilesBetween,
-  mergeCommitsIntoWorktree, removeStepWorktree,
+  buildCandidatePreview, commitStepChanges, createStepWorktree, findUnresolvedConflictFiles,
+  isWorktreeCleanAt, listIgnoredUntrackedFiles, mergeCommitsIntoWorktree, removeStepWorktree,
 } from "./worktree.ts";
 
-export interface AgentLaneCallbacks {
-  setActivity: (label: string) => void;
-  appendMessage: (msg: unknown) => void;
-  signal: AbortSignal;
-  agentHubId?: string;
-}
+export interface AgentLaneCallbacks { setActivity: (label: string) => void; appendMessage: (msg: unknown) => void; signal: AbortSignal; agentHubId?: string; }
 
 export interface AgentLaneLauncher {
-  launch(
-    opts: { agent: string; assignment: string; label: string },
-    work: (lane: AgentLaneCallbacks) => Promise<string>,
-  ): Promise<{ id: string; done: Promise<void>; cancel?: () => Promise<void> | void }>;
+  launch(opts: { agent: string; assignment: string; label: string }, work: (lane: AgentLaneCallbacks) => Promise<string>): Promise<{ id: string; done: Promise<void>; cancel?: () => Promise<void> | void }>;
 }
 
 export interface SchedulerRuntime {
-  pi?: any;
-  hostCtx?: any;
-  isProjectTrusted: boolean;
-  settings: RailsSettings;
-  launcher?: AgentLaneLauncher;
-  onStateChange?: (run: RunState) => void;
+  pi?: any; hostCtx?: any; isProjectTrusted: boolean; settings: RailsSettings;
+  launcher?: AgentLaneLauncher; onStateChange?: (run: RunState) => void;
   executeTurn?: (input: {
-    step: StepState;
-    workDir: string;
-    repoRoot: string;
-    launchCwd?: string;
+    step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
     upstreamSummaries: readonly { id: string; title: string; summary: string }[];
-    runContext?: string;
-    repairFeedback?: string;
-    escalateModel?: boolean;
-    signal?: AbortSignal;
-    onActivity?: (label: string) => void;
-    onMessage?: (msg: unknown) => void;
+    runContext?: string; repairFeedback?: string; escalateModel?: boolean;
+    signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   }) => Promise<ExecuteStepTurnResult>;
-  verifyStep?: (input: {
-    cwd: string;
-    configCwd: string;
-    changedFiles: readonly string[];
-    extraCommands?: readonly string[];
-    signal?: AbortSignal;
-  }) => Promise<FastVerifyOutcome>;
+  verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
   reviewStep?: (input: {
-    step: StepState;
-    workDir: string;
-    repoRoot: string;
-    diffStat: string;
-    diffPatch: string;
-    truncated?: boolean;
-    signal?: AbortSignal;
-    onActivity?: (label: string) => void;
-    onMessage?: (msg: unknown) => void;
+    step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string;
+    truncated?: boolean; signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
 }
 
@@ -73,11 +37,36 @@ export function prepareStepWorkDir(
   run: RunState,
   step: StepState,
 ): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
-  if (!run.isGitRepo || !run.baseCommit) return { ok: true, workDir: run.cwd };
+  if (!run.isGitRepo || !run.baseCommit) {
+    if (step.mode === "read") return { ok: true, workDir: run.cwd };
+    return {
+      ok: false,
+      workDir: run.cwd,
+      error: "当前目录不是已初始化首个提交的 Git 仓库，隔离写步骤已阻断（只读步骤不受影响）。",
+    };
+  }
   if (step.mode === "read") {
     const up = collectUpstreamWriteSteps(step, run.steps);
-    const singleWt = up.length === 1 ? up[0]?.worktreePath : undefined;
-    return { ok: true, workDir: singleWt && existsSync(singleWt) ? singleWt : run.cwd };
+    if (up.length === 0) return { ok: true, workDir: run.cwd };
+    if (up.length === 1) {
+      const singleWt = up[0]?.worktreePath;
+      if (singleWt && existsSync(singleWt)) return { ok: true, workDir: singleWt };
+    }
+    if (step.worktreePath && existsSync(step.worktreePath)) return { ok: true, workDir: step.worktreePath };
+    const wt = createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId: step.id, baseCommit: up[0]!.commitSha! });
+    if (up.length > 1) {
+      const merged = mergeCommitsIntoWorktree(wt.worktreePath, up.slice(1).map((u) => u.commitSha!));
+      if (!merged.ok) {
+        removeStepWorktree(run.cwd, wt.worktreePath, wt.branchName);
+        return { ok: false, workDir: run.cwd, error: merged.error, conflictFiles: merged.conflictFiles };
+      }
+      step.baseCommit = merged.headSha ?? wt.baseCommit;
+    } else {
+      step.baseCommit = wt.baseCommit;
+    }
+    step.worktreePath = wt.worktreePath;
+    step.branchName = wt.branchName;
+    return { ok: true, workDir: wt.worktreePath };
   }
   if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
     return { ok: true, workDir: step.worktreePath };
@@ -125,36 +114,14 @@ function isStepAbortedOrStopped(step: StepState, signal: AbortSignal): boolean {
     || step.status === "failed";
 }
 
-function flushNonGitPartialChanges(
-  run: RunState,
-  step: StepState,
-  workDir: string,
-  beforeNonGitSnap: ReadonlyMap<string, LightFileEntry> | null,
-  priorChangedFiles: readonly string[],
-): DirDiffResult | null {
-  if (run.isGitRepo || step.mode !== "write" || !beforeNonGitSnap) return null;
-  const diff = diffDirSnapshots(beforeNonGitSnap, snapshotDirLight(workDir));
-  step.changedFiles = [...new Set([...priorChangedFiles, ...diff.allChanged])].sort();
-  if (diff.allChanged.length > 0) {
-    saveNonGitUndoFromSnapshot(workDir, run.runId, beforeNonGitSnap, diff.allChanged);
-  }
-  return diff;
-}
-
 function isBudgetExceeded(run: RunState): boolean {
   return run.maxCostUsd > 0 && run.spentUsd >= run.maxCostUsd;
 }
 
 async function invokeWorkerTurn(
-  run: RunState,
-  runtime: SchedulerRuntime,
-  step: StepState,
-  workDir: string,
+  run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState, workDir: string,
   upstreamSummaries: readonly { id: string; title: string; summary: string }[],
-  repairFeedback: string | undefined,
-  escalateModel: boolean,
-  signal: AbortSignal,
-  lane?: AgentLaneCallbacks,
+  repairFeedback: string | undefined, escalateModel: boolean, signal: AbortSignal, lane?: AgentLaneCallbacks,
 ): Promise<ExecuteStepTurnResult> {
   if (runtime.executeTurn) {
     return runtime.executeTurn({
@@ -163,7 +130,7 @@ async function invokeWorkerTurn(
     });
   }
   return executeStepTurn({
-    pi: runtime.pi, hostCtx: runtime.hostCtx, settings: runtime.settings, step, workDir,
+    pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, step, workDir,
     repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted,
     upstreamSummaries, runContext: run.context, repairFeedback, escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
@@ -171,33 +138,32 @@ async function invokeWorkerTurn(
 }
 
 async function verifyAndReviewWriteStep(
-  run: RunState,
-  runtime: SchedulerRuntime,
-  step: StepState,
-  workDir: string,
-  signal: AbortSignal,
-  beforeNonGitSnap: ReadonlyMap<string, LightFileEntry> | null,
-  priorChangedFiles: readonly string[],
-  lane?: AgentLaneCallbacks,
+  run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState,
+  workDir: string, baselineIgnored: ReadonlySet<string>, signal: AbortSignal, lane?: AgentLaneCallbacks,
 ): Promise<{ passed: boolean; feedback: string; aborted?: boolean; budgetPaused?: boolean; fatal?: boolean }> {
-  let changedFiles: string[] = [];
-  let nonGitDiff: DirDiffResult | null = null;
-  if (run.isGitRepo) {
-    const committed = commitStepChanges(workDir, step.id, step.title, step.baseCommit);
-    if (committed.commitSha) step.commitSha = committed.commitSha;
-    changedFiles = committed.changedFiles;
-    step.changedFiles = changedFiles;
-    if (changedFiles.length === 0 && !committed.commitSha) step.commitSha = undefined;
-    step.conflictFiles = undefined;
-  } else if (beforeNonGitSnap) {
-    nonGitDiff = flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap, priorChangedFiles);
-    changedFiles = step.changedFiles;
-    if (nonGitDiff && changedFiles.length > nonGitDiff.allChanged.length) {
-      nonGitDiff = {
-        added: nonGitDiff.added,
-        modified: [...new Set([...nonGitDiff.modified, ...changedFiles.filter((f) => !nonGitDiff!.added.includes(f) && !nonGitDiff!.deleted.includes(f))])].sort(),
-        deleted: nonGitDiff.deleted,
-        allChanged: changedFiles,
+  step.reviewResult = undefined;
+  step.verifyRuns = [];
+  if (step.conflictFiles?.length) {
+    const unresolved = findUnresolvedConflictFiles(workDir, step.conflictFiles);
+    if (unresolved.length > 0) {
+      return {
+        passed: false,
+        feedback: `冲突文件仍包含未解决的 Git 冲突标记（${unresolved.join(", ")}），请彻底清理冲突标记并保留正确合并代码后再完成。`,
+      };
+    }
+  }
+  const committed = commitStepChanges(workDir, step.id, step.title, step.baseCommit);
+  const changedFiles = committed.changedFiles;
+  step.changedFiles = changedFiles;
+  step.commitSha = changedFiles.length > 0 ? committed.commitSha : undefined;
+  step.conflictFiles = undefined;
+
+  if (changedFiles.length === 0) {
+    const newIgnored = listIgnoredUntrackedFiles(workDir).filter((f) => !baselineIgnored.has(f));
+    if (newIgnored.length > 0) {
+      return {
+        passed: false,
+        feedback: `工作树中产生了被 .gitignore 忽略的文件（${newIgnored.join(", ")}），但未产生任何可提交的 Git 变更，无法纳入隔离交付。请检查目标路径或向用户说明忽略规则冲突，切勿强制跟踪敏感文件。`,
       };
     }
   }
@@ -217,14 +183,18 @@ async function verifyAndReviewWriteStep(
   if (!verifyRes.ok && verifyRes.failed) {
     return { passed: false, feedback: formatFastVerifyFailure(verifyRes.failed) };
   }
+  if (!isWorktreeCleanAt(workDir, committed.commitSha ?? step.baseCommit)) {
+    return {
+      passed: false,
+      feedback: "校验命令执行期间修改了工作树文件或提交，导致已校验版本与待交付快照不一致。请修复源码使校验在不改写文件的前提下通过，并重新验证。",
+    };
+  }
 
-  if (shouldTriggerBlindReview({ settings: runtime.settings, step, changedFiles, workDir })) {
-    if (isBudgetExceeded(run)) {
-      return { passed: false, feedback: "", budgetPaused: true };
-    }
-    const reviewDiff = run.isGitRepo && step.baseCommit && step.commitSha
+  if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles, workDir })) {
+    if (isBudgetExceeded(run)) return { passed: false, feedback: "", budgetPaused: true };
+    const reviewDiff = step.baseCommit && step.commitSha
       ? buildCandidatePreview(workDir, step.baseCommit, step.commitSha)
-      : (nonGitDiff ? { ...buildNonGitDiffSummary(workDir, nonGitDiff), truncated: false } : null);
+      : null;
     if (reviewDiff) {
       lane?.setActivity(`${step.title}: 独立盲审中`);
       const rev = runtime.reviewStep
@@ -233,7 +203,7 @@ async function verifyAndReviewWriteStep(
             truncated: reviewDiff.truncated, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
           })
         : await runBlindReview({
-            pi: runtime.pi, hostCtx: runtime.hostCtx, settings: runtime.settings, step, workDir,
+            pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, step, workDir,
             repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted,
             diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch, truncated: reviewDiff.truncated,
             verifyRuns: step.verifyRuns, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
@@ -241,9 +211,7 @@ async function verifyAndReviewWriteStep(
       step.reviewResult = rev.result;
       step.spentUsd += rev.usage.costUsd;
       run.spentUsd += rev.usage.costUsd;
-      if (isStepAbortedOrStopped(step, signal)) {
-        return { passed: false, feedback: "", aborted: true };
-      }
+      if (isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
       if (!rev.result.passed) {
         return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, fatal: rev.infraError === true };
       }
@@ -262,35 +230,33 @@ export async function runStepPipeline(input: {
   persist: () => void;
 }): Promise<void> {
   const { run, runtime, step, workDir, signal, lane, persist } = input;
+  const effectiveSettings: RailsSettings = { ...runtime.settings, rigor: run.rigor };
   const policy = getRigorPolicy(run.rigor);
   const maxAttempts = step.mode === "write" ? policy.maxRepairRounds + 1 : 1;
   const upstreamSummaries = step.dependsOn
     .map((id) => run.steps.find((s) => s.id === id))
     .filter((s): s is StepState => Boolean(s && s.status === "passed" && !s.supersededByFirstPass && s.summary))
     .map((s) => ({ id: s.id, title: s.title, summary: s.summary! }));
+  const baselineIgnored = step.mode === "write" ? new Set(listIgnoredUntrackedFiles(workDir)) : new Set<string>();
 
-  const beforeNonGitSnap = !run.isGitRepo && step.mode === "write"
-    ? snapshotDirLight(workDir, { captureBytes: true })
-    : null;
-  const priorChangedFiles = [...step.changedFiles];
   let repairFeedback: string | undefined;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     if (attempt > 1 && isBudgetExceeded(run)) {
       run.budgetPaused = true;
       step.status = "paused";
+      step.pausedByBudget = true;
       persist();
       return;
     }
     step.attempt += 1;
     const turn = await invokeWorkerTurn(
-      run, runtime, step, workDir, upstreamSummaries, repairFeedback, attempt > policy.escalateAfterFailures, signal, lane,
+      run, runtime, effectiveSettings, step, workDir, upstreamSummaries, repairFeedback, attempt > policy.escalateAfterFailures, signal, lane,
     );
     step.spentUsd += turn.usage.costUsd;
     run.spentUsd += turn.usage.costUsd;
 
     if (isStepAbortedOrStopped(step, signal) || turn.outcome === "aborted") {
-      flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap, priorChangedFiles);
       if (step.status !== "skipped" && step.status !== "paused" && step.status !== "failed") {
         step.status = "cancelled";
         step.finishedAt = Date.now();
@@ -299,7 +265,6 @@ export async function runStepPipeline(input: {
       return;
     }
     if (turn.outcome === "needs_decision" && turn.decision) {
-      flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap, priorChangedFiles);
       step.status = "waiting_decision";
       step.decision = turn.decision;
       step.summary = offloadStepSummary(run, step, turn.assistantText || turn.decision.question);
@@ -307,7 +272,6 @@ export async function runStepPipeline(input: {
       return;
     }
     if (turn.outcome !== "done") {
-      flushNonGitPartialChanges(run, step, workDir, beforeNonGitSnap, priorChangedFiles);
       step.status = "failed";
       step.error = turn.error ?? `Step ended with ${turn.outcome}`;
       step.finishedAt = Date.now();
@@ -322,7 +286,7 @@ export async function runStepPipeline(input: {
       return;
     }
 
-    const gate = await verifyAndReviewWriteStep(run, runtime, step, workDir, signal, beforeNonGitSnap, priorChangedFiles, lane);
+    const gate = await verifyAndReviewWriteStep(run, runtime, effectiveSettings, step, workDir, baselineIgnored, signal, lane);
     if (gate.aborted || isStepAbortedOrStopped(step, signal)) {
       if (step.status !== "skipped" && step.status !== "paused") {
         step.status = "cancelled";
@@ -334,6 +298,7 @@ export async function runStepPipeline(input: {
     if (gate.budgetPaused) {
       run.budgetPaused = true;
       step.status = "paused";
+      step.pausedByBudget = true;
       persist();
       return;
     }

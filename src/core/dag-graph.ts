@@ -54,6 +54,9 @@ function validateStepFields(step: StepState): void {
   if (step.dependsOn.includes(step.id)) {
     throw new Error(`Step "${step.id}" cannot depend on itself.`);
   }
+  if (step.verify && step.verify.length > 5) {
+    throw new Error(`Step "${step.id}" has ${step.verify.length} verify commands (max 5).`);
+  }
 }
 
 function runKahnWaves(
@@ -96,10 +99,13 @@ function assertAcyclicAndBounded(steps: readonly StepState[], checkActiveFanoutO
   if (steps.length === 0) throw new Error("Plan must contain at least 1 step.");
   if (steps.length > MAX_STEPS_PER_RUN) throw new Error(`Plan has ${steps.length} steps, exceeding max ${MAX_STEPS_PER_RUN}.`);
   const byId = new Map<string, StepState>();
+  const byLower = new Set<string>();
   for (const step of steps) {
     validateStepFields(step);
-    if (byId.has(step.id)) throw new Error(`Duplicate step id "${step.id}".`);
+    const lower = step.id.toLowerCase();
+    if (byId.has(step.id) || byLower.has(lower)) throw new Error(`Duplicate or case-colliding step id "${step.id}".`);
     byId.set(step.id, step);
+    byLower.add(lower);
   }
   for (const step of steps) {
     for (const dep of step.dependsOn) {
@@ -124,11 +130,11 @@ export function buildDagSteps(inputs: readonly StepInput[]): StepState[] {
 
 export function extendDagSteps(existing: readonly StepState[], additions: readonly StepInput[]): StepState[] {
   if (additions.length === 0) throw new Error("extend requires at least 1 new step.");
-  const existingIds = new Set(existing.map((s) => s.id));
+  const existingLowerIds = new Set(existing.map((s) => s.id.toLowerCase()));
   const added = additions.map(toInitialStepState);
   for (const step of added) {
-    if (existingIds.has(step.id)) {
-      throw new Error(`Cannot overwrite existing step "${step.id}"; extend is append-only.`);
+    if (existingLowerIds.has(step.id.toLowerCase())) {
+      throw new Error(`Cannot overwrite or case-collide with existing step "${step.id}"; extend is append-only.`);
     }
   }
   const merged = [...existing, ...added];
@@ -179,15 +185,38 @@ function collectAncestorIds(startIds: readonly string[], byId: ReadonlyMap<strin
   return seen;
 }
 
+function collectNeededByOthers(
+  readyStepId: string,
+  loserBranch: ReadonlySet<string>,
+  steps: readonly StepState[],
+  byId: ReadonlyMap<string, StepState>,
+): Set<string> {
+  const roots = steps
+    .filter((s) => s.id !== readyStepId && !loserBranch.has(s.id) && !s.supersededByFirstPass && s.status !== "cancelled" && s.status !== "skipped")
+    .map((s) => s.id);
+  const seen = new Set<string>();
+  const stack = [...roots];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (seen.has(id) || id === readyStepId) continue;
+    seen.add(id);
+    const node = byId.get(id);
+    if (!node) continue;
+    const deps = node.join === "first_pass" && node.winnerStepId ? [node.winnerStepId] : node.dependsOn;
+    for (const d of deps) if (d !== readyStepId) stack.push(d);
+  }
+  return seen;
+}
+
 export function findSupersededSiblings(readyStep: StepState, steps: readonly StepState[]): StepState[] {
   const winner = selectFirstPassWinner(readyStep, steps);
   if (!winner) return [];
   const byId = new Map(steps.map((s) => [s.id, s]));
   const winnerAncestors = collectAncestorIds([winner.id], byId);
-  const loserRoots = readyStep.dependsOn.filter((id) => id !== winner.id);
-  const loserBranch = collectAncestorIds(loserRoots, byId);
+  const loserBranch = collectAncestorIds(readyStep.dependsOn.filter((id) => id !== winner.id), byId);
+  const neededByOthers = collectNeededByOthers(readyStep.id, loserBranch, steps, byId);
   return [...loserBranch]
-    .filter((id) => !winnerAncestors.has(id))
+    .filter((id) => !winnerAncestors.has(id) && !neededByOthers.has(id))
     .map((id) => byId.get(id))
     .filter((d): d is StepState => Boolean(d && !d.supersededByFirstPass && d.status !== "skipped"));
 }
@@ -227,12 +256,7 @@ export function collectTerminalWriteSteps(steps: readonly StepState[]): StepStat
   for (const step of steps) {
     if (step.status !== "passed" || step.supersededByFirstPass) continue;
     if (step.join === "first_pass") {
-      const winner = selectFirstPassWinner(step, steps);
-      if (winner) {
-        const winnerAnc = collectAncestorIds([winner.id], byId);
-        const loserAnc = collectAncestorIds(step.dependsOn.filter((id) => id !== winner.id), byId);
-        for (const id of loserAnc) if (!winnerAnc.has(id)) covered.add(id);
-      }
+      for (const sup of findSupersededSiblings(step, steps)) covered.add(sup.id);
     }
     if (step.commitSha) {
       for (const anc of collectUpstreamWriteSteps(step, steps)) covered.add(anc.id);
@@ -281,8 +305,9 @@ export function projectRunStatus(steps: readonly StepState[], budgetPaused = fal
     }
   }
   if (steps.some((s) => s.status === "failed" && !s.supersededByFirstPass && !recoveredIds.has(s.id))) return "failed";
+  const hasMutations = steps.some((s) => s.status === "passed" && !s.supersededByFirstPass && (Boolean(s.commitSha) || s.changedFiles.length > 0));
+  if (hasMutations) return "ready_to_apply";
   if (steps.some((s) => s.status === "cancelled" && !s.supersededByFirstPass && !recoveredIds.has(s.id))) return "cancelled";
   if (steps.every((s) => s.status === "skipped")) return "cancelled";
-  const hasMutations = steps.some((s) => s.status === "passed" && !s.supersededByFirstPass && (Boolean(s.commitSha) || s.changedFiles.length > 0));
-  return hasMutations ? "ready_to_apply" : "completed";
+  return "completed";
 }

@@ -345,11 +345,19 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
         writeFileSync(path.join(symDir, "skills", "demo-skill", "SKILL.md"), "---\nname: demo-skill\ndescription: Demo skill\n---\n[Ref](references/missing-ref.md)\n");
         const govSym = inspectChangedGovernance({ cwd: symDir, changedFiles: ["skills/demo-skill/SKILL.md", "README.md"], isProjectTrusted: true });
         expect(govSym.sensitiveFiles).toEqual(["skills/demo-skill/SKILL.md"]);
+        expect(govSym.sensitiveLinks).toEqual([".omp/skills -> skills/demo-skill/SKILL.md"]);
         const auditSym = auditProjectKnowledge(symDir);
         expect(auditSym.checkedDocs).toBe(3);
         expect(auditSym.findings.some((f) => f.code === "broken_doc_link" && f.path === "chapters/01.md")).toBe(true);
         expect(auditSym.findings.some((f) => f.code === "broken_doc_link" && f.path === "skills/demo-skill/SKILL.md")).toBe(true);
         expect(auditSym.findings.some((f) => f.code === "doc_oversized" && f.path === "chapters/01.md")).toBe(false);
+
+        // D03: Protected file symlink (AGENTS.md -> policy.md) flags policy.md as sensitive and maps AGENTS.md -> policy.md:
+        writeFileSync(path.join(symDir, "policy.md"), "# Policy\n");
+        symlinkSync("policy.md", path.join(symDir, "AGENTS.md"));
+        const govFileSym = inspectChangedGovernance({ cwd: symDir, changedFiles: ["policy.md"], isProjectTrusted: true });
+        expect(govFileSym.sensitiveFiles).toEqual(["policy.md"]);
+        expect(govFileSym.sensitiveLinks).toEqual(["AGENTS.md -> policy.md"]);
       } finally {
         rmSync(symDir, { recursive: true, force: true });
       }

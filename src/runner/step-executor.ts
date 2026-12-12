@@ -34,21 +34,12 @@ async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export interface DiscoveredAgentSpec {
-  name: string;
-  source?: string;
-  tools?: string[];
-  model?: string | string[];
-  thinkingLevel?: string;
-  systemPrompt?: string;
-  prompt?: string;
+  name: string; source?: string; tools?: string[]; model?: string | string[];
+  thinkingLevel?: string; systemPrompt?: string; prompt?: string;
 }
 
 export async function resolveNativeAgentSpec(input: {
-  pi: any;
-  cwd: string;
-  isProjectTrusted: boolean;
-  agentName?: string;
-  projectOnly?: boolean;
+  pi: any; cwd: string; isProjectTrusted: boolean; agentName?: string; projectOnly?: boolean;
 }): Promise<DiscoveredAgentSpec | null> {
   if (!input.agentName?.trim() || typeof input.pi?.pi?.discoverAgents !== "function") return null;
   try {
@@ -134,31 +125,16 @@ export async function applyChildToolScope(
 }
 
 export interface ExecuteStepTurnInput {
-  pi: any;
-  hostCtx: any;
-  settings: RailsSettings;
-  step: StepState;
-  workDir: string;
-  repoRoot: string;
-  launchCwd?: string;
-  isProjectTrusted: boolean;
-  noContextFiles?: boolean;
-  projectAgentOnly?: boolean;
+  pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string;
+  launchCwd?: string; isProjectTrusted: boolean; noContextFiles?: boolean; projectAgentOnly?: boolean;
   upstreamSummaries: readonly { id: string; title: string; summary: string }[];
-  runContext?: string;
-  repairFeedback?: string;
-  escalateModel?: boolean;
-  signal?: AbortSignal;
-  onActivity?: (label: string) => void;
-  onMessage?: (msg: unknown) => void;
+  runContext?: string; repairFeedback?: string; escalateModel?: boolean;
+  signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }
 
 export interface ExecuteStepTurnResult {
   outcome: "done" | "needs_decision" | "loop_stopped" | "aborted" | "error";
-  assistantText: string;
-  decision?: StepDecisionRequest;
-  error?: string;
-  usage: UsageSummary;
+  assistantText: string; decision?: StepDecisionRequest; error?: string; usage: UsageSummary;
 }
 
 export function appendStepSystemPrompt(base: unknown, stepBlock: string): unknown {
@@ -202,7 +178,15 @@ export function buildStepUserPrompt(input: Pick<ExecuteStepTurnInput, "step" | "
   if (input.step.conflictFiles?.length) {
     parts.push(`Merge conflicts present in workspace — resolve conflict markers cleanly in:\n- ${input.step.conflictFiles.join("\n- ")}`);
   }
-  if (input.step.answer) parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
+  if (input.step.decisionHistory?.length) {
+    const qa = input.step.decisionHistory.map((d, i) => {
+      const opts = d.options?.length ? ` [Options: ${d.options.join(" | ")}]` : "";
+      return `${i + 1}. Q: ${d.question}${opts}\n   Human answer: ${d.answer}`;
+    }).join("\n");
+    parts.push(`Human user decisions for this step (satisfy all confirmed choices; later corrections supersede earlier ones):\n${qa}`);
+  } else if (input.step.answer) {
+    parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
+  }
   if (input.repairFeedback) {
     const header = input.step.attempt >= 3
       ? `Previous check failed repeatedly (attempt ${input.step.attempt}) — stop patching on the same assumption; explicitly state and falsify your root-cause premise before editing:`
@@ -218,8 +202,7 @@ export function pickModelSpec(
 ): string | undefined {
   const stepModel = normalizeModelSpec(input.step.model);
   if (stepModel) return stepModel;
-  const escalated = input.escalateModel ? normalizeModelSpec(input.settings.brainModel) : undefined;
-  if (escalated) return escalated;
+  if (input.escalateModel) return normalizeModelSpec(input.settings.brainModel);
   if (agentSpec && agentSpec.source !== "bundled") {
     const rawCustom = Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model;
     const customModel = normalizeModelSpec(rawCustom);
@@ -296,6 +279,9 @@ export function classifyTurnOutcome(
       : "Model request failed (stopReason=error)";
     return { outcome: "error", assistantText, error: errMsg, usage };
   }
+  if (lastAssistant?.stopReason === "length") {
+    return { outcome: "error", assistantText, error: "模型输出因达到长度上限截断 (stopReason=length)，结果不完整，已拒绝判定通过。", usage };
+  }
   if (lastAssistant?.stopReason === "aborted") {
     return { outcome: "aborted", assistantText, usage };
   }
@@ -315,6 +301,14 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   });
   if (input.signal?.aborted) {
     return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
+  }
+  if (!input.projectAgentOnly && input.step.agent?.trim() && typeof input.pi?.pi?.discoverAgents === "function" && !agentSpec) {
+    return {
+      outcome: "error",
+      assistantText: "",
+      error: `未找到指定的专员定义 "${input.step.agent.trim()}"（请确认 .omp/agents/${input.step.agent.trim()}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`,
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+    };
   }
   const enableLsp = Boolean(agentSpec?.tools?.includes("lsp"));
   const selectedSpec = pickModelSpec(input, agentSpec);
