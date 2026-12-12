@@ -96,7 +96,7 @@ export interface IntegratedVerifyOptions {
   pi?: any; hostCtx?: any; settings?: RailsSettings; isProjectTrusted: boolean; signal?: AbortSignal;
   verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
   reviewStep?: (input: {
-    step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string; truncated?: boolean; signal?: AbortSignal;
+    step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string; truncated?: boolean; workerOutput?: string; signal?: AbortSignal;
   }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
 }
 
@@ -126,13 +126,18 @@ async function maybeReviewIntegratedCandidate(
     return { ok: false, reason: "已停止继续消耗预算，未发起付费集成盲审；候选改动缺少最终独立复核，暂不可直接写回（可放弃本次改动，或提高预算上限后恢复复核）。" };
   }
   if (run.maxCostUsd > 0 && run.spentUsd >= run.maxCostUsd) return { ok: false, budgetPaused: true };
+  const workerOutput = passedWrites
+    .filter((s) => s.summary?.trim())
+    .map((s) => `[${s.id}] ${s.title}:\n${s.summary!.trim()}`)
+    .join("\n\n");
   const diff = buildCandidatePreview(run.cwd, run.baseCommit!, run.candidateCommit!);
   const rev = options.reviewStep
-    ? await options.reviewStep({ step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated, signal: options.signal })
+    ? await options.reviewStep({ step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated, ...(workerOutput ? { workerOutput } : {}), signal: options.signal })
     : await runBlindReview({
         pi: options.pi, hostCtx: options.hostCtx, settings: effectiveSettings, step: synthStep, workDir: verifyDir,
         repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted,
-        diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated, verifyRuns, signal: options.signal,
+        diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated,
+        ...(workerOutput ? { workerOutput } : {}), verifyRuns, signal: options.signal,
       });
   run.spentUsd += rev.usage.costUsd;
   return rev.result.passed ? { ok: true } : { ok: false, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };

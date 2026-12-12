@@ -879,30 +879,60 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
   });
 
   let nonGitWriteBlocked = false;
+  let actionChildToolNames: string[] = [];
+  let actionReviewCount = 0;
   await runOmpScenario({
     name: "s9-nongit",
     mode: "assist",
-    rigor: "fast",
+    rigor: "balanced",
     initGit: false,
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
-      if (isChildSession(msgs)) return sseText("Read-only non-Git survey complete.");
-      if (isBgWakeup(last)) return sseText("非 Git 只读调研已完成。");
+      if (isChildSession(msgs)) {
+        const allText = msgs.map(msgText).join("\n");
+        if (allText.includes("zero-history independent reviewer")) {
+          actionReviewCount += 1;
+          if (allText.includes("中文地址")) {
+            return sseText("VERDICT: FAIL\n- Address must be English/Pinyin per acceptance.");
+          }
+          return sseText("VERDICT: PASS\nDeliverable matches English/Pinyin acceptance.");
+        }
+        if (allText.includes("mode: action")) {
+          actionChildToolNames = (body.tools ?? []).map((t: any) => String(t?.function?.name ?? t?.name ?? "")).filter(Boolean);
+          if (!allText.includes("确认继续查")) {
+            return sseToolCall("c-act-ask", "need_decision", { question: "需要确认网页选项？", options: ["继续", "跳过"] });
+          }
+          if (!allText.includes("Address must be English/Pinyin")) {
+            return sseText("已填写中文地址：上海市浦东新区。");
+          }
+          return sseText("Updated address to English/Pinyin: Pudong New Area, Shanghai.");
+        }
+        return sseText("Read-only non-Git survey complete.");
+      }
+      if (isBgWakeup(last)) return sseText("非 Git 后台任务状态已更新。");
       if (last?.role === "tool") {
-        if (msgText(last).includes("不是已初始化首个提交的 Git 仓库")) nonGitWriteBlocked = true;
+        if (msgText(last).includes("不是已初始化首个提交的 Git 仓库") && msgText(last).includes("mode='action'")) nonGitWriteBlocked = true;
         return sseText("收到。");
       }
       const prompt = msgText(last ?? {});
       if (prompt.includes("改一下代码")) return sseToolCall("m-ng-w", "dag_run", { template: "implement", goal: "Edit non-git" });
       if (prompt.includes("只读调研一下")) return sseToolCall("m-ng-r", "dag_run", { template: "investigate", goal: "Read-only non-git survey" });
+      if (prompt.includes("外部检查一下")) {
+        return sseToolCall("m-ng-a", "dag_run", {
+          template: "action",
+          goal: "External non-git check",
+          acceptance: ["Use English/Pinyin format"],
+        });
+      }
+      if (prompt.includes("确认继续查")) return sseToolCall("m-ng-ans", "dag_control", { action: "answer", stepId: "action", answer: "确认继续查" });
       return sseText("收到。");
     },
     async drive({ send, waitForNext, waitForState, cwd }) {
       const s1 = waitForNext((e) => e.type === "session_settled", "non-git write blocked");
       await send({ type: "prompt", id: "p-ng-w", message: "改一下代码" });
       await s1;
-      assert.equal(nonGitWriteBlocked, true, "non-Git write dag_run must fail closed");
+      assert.equal(nonGitWriteBlocked, true, "non-Git write dag_run must fail closed with mode='action' hint");
       const s2 = waitForNext((e) => e.type === "session_settled", "non-git read turn settled");
       await send({ type: "prompt", id: "p-ng-r", message: "只读调研一下" });
       await Promise.all([
@@ -912,9 +942,39 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "completed";
         }, "non-git read-only completed"),
       ]);
+      const s3 = waitForNext((e) => e.type === "session_settled", "non-git action waiting_decision settled");
+      await send({ type: "prompt", id: "p-ng-a", message: "外部检查一下" });
+      await Promise.all([
+        s3,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          if (!existsSync(p)) return false;
+          const st = JSON.parse(readFileSync(p, "utf8"));
+          return st.status === "waiting_decision" && st.steps?.[0]?.id === "action";
+        }, "non-git action waiting_decision"),
+      ]);
+      const s4 = waitForNext((e) => e.type === "session_settled", "non-git action reviewed & repaired completed");
+      await send({ type: "prompt", id: "p-ng-ans", message: "确认继续查" });
+      await Promise.all([
+        s4,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          if (!existsSync(p)) return false;
+          const st = JSON.parse(readFileSync(p, "utf8"));
+          return st.status === "completed" && st.steps?.[0]?.id === "action";
+        }, "non-git action completed after blind-review repair"),
+      ]);
+      const finalActionState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
+      assert.equal(actionReviewCount, 2, `action deliverable blind review must catch attempt 1 and pass attempt 2, got ${actionReviewCount}`);
+      assert.equal(finalActionState.steps?.[0]?.reviewResult?.passed, true, "action step must persist passed reviewResult");
+      assert.equal(actionChildToolNames.includes("bash"), true, `action child must keep bash, got: ${actionChildToolNames.join(",")}`);
+      assert.equal(actionChildToolNames.includes("eval"), true, `action child must keep eval/browser, got: ${actionChildToolNames.join(",")}`);
+      assert.equal(actionChildToolNames.includes("write"), false, `action child must hide write, got: ${actionChildToolNames.join(",")}`);
+      assert.equal(actionChildToolNames.includes("edit"), false, `action child must hide edit, got: ${actionChildToolNames.join(",")}`);
+      assert.equal(actionChildToolNames.includes("dag_run"), false, `action child must NEVER re-enter omp-rails, got: ${actionChildToolNames.join(",")}`);
     },
   });
-  console.log("  ✓ Scenario 9: headless --no-ui blocks apply fail-closed (V08) & non-Git allows read-only while blocking writes");
+  console.log("  ✓ Scenario 9: headless --no-ui blocks apply fail-closed (V08) & non-Git allows read/action (eval/bash/need_decision + deliverable blind review auto-repair, no write/edit/reentry) while blocking writes");
 }
 
 // Scenario 10: Integrated candidate fastVerify failure + N01 verifying barrier & real cross-process crash recovery (S07/S08).

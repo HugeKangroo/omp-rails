@@ -18,6 +18,11 @@ const STANDARD_ROOT_DOCS = new Set([
   "history.md", "license.md", "contributing.md", "code_of_conduct.md",
   "security.md", "todo.md",
 ]);
+const ENGINEERING_MARKERS = new Set([
+  ".git", "agents.md", "claude.md", "spec.md", "docs", "package.json", "pyproject.toml",
+  "requirements.txt", "cargo.toml", "go.mod", "makefile", "cmakelists.txt", "pom.xml",
+  "build.gradle", "composer.json", "gemfile",
+]);
 const SKIP_DOC_DIRS = new Set(["archive", "adr", "adrs", "evidence", "node_modules", ".git", ".omp-rails", "dist", "build"]);
 const STOPWORDS = new Set([
   "the", "and", "for", "with", "from", "into", "that", "this", "when", "use", "using",
@@ -315,9 +320,10 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
 
   let rootEntries: Dirent[] = [];
   try { rootEntries = readdirSync(cwd, { withFileTypes: true }); } catch { rootEntries = []; }
+  const isEngineeringWorkspace = rootEntries.some((e) => ENGINEERING_MARKERS.has(e.name.toLowerCase()));
   const extraRootDocs = rootEntries
     .filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".md") && !STANDARD_ROOT_DOCS.has(e.name.toLowerCase())).map((e) => e.name).sort();
-  if (extraRootDocs.length >= maxRootExtraDocs) {
+  if (isEngineeringWorkspace && extraRootDocs.length >= maxRootExtraDocs) {
     push("warn", "root_doc_sprawl", ".", `${extraRootDocs.length} ad-hoc markdown files at workspace root (${extraRootDocs.slice(0, 6).join(", ")}${extraRootDocs.length > 6 ? ", …" : ""}).`, "Consolidate durable documentation into single-source files under docs/ and delete one-off notes.");
   }
 

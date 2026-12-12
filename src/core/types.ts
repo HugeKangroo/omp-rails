@@ -2,10 +2,10 @@ export const RAILS_MODES = ["off", "assist", "strict_coordinator"] as const;
 export type RailsMode = (typeof RAILS_MODES)[number];
 export const RIGOR_MODES = ["fast", "balanced", "strict"] as const;
 export type RigorMode = (typeof RIGOR_MODES)[number];
-export const TEMPLATE_NAMES = ["implement", "investigate", "refactor", "swarm_explore"] as const;
+export const TEMPLATE_NAMES = ["implement", "action", "investigate", "refactor", "swarm_explore"] as const;
 export type TemplateName = (typeof TEMPLATE_NAMES)[number];
 
-export type StepMode = "read" | "write";
+export type StepMode = "read" | "action" | "write";
 export type JoinPolicy = "all" | "first_pass";
 export type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
 export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";

@@ -15,8 +15,11 @@ const CORE_PLAYBOOK = [
     + "若用户用模糊口语描述陌生领域，用大白话点出关键概念（如幂等、竞态）借此照出隐含边界；"
     + "面对复杂、长对话或较大改动，先用自己的话重述目标与要解决的真正问题（不照抄原话，区分已确定事实、暂定假设、成功标准）并用 1–2 个附推荐项的聚焦问题对齐后再派工；"
     + "激进探索（如大提速/大幅删改）须成对锁清不可牺牲的正确性底线，并把可观察完成标准与底线写入 `acceptance`。",
-  "3. 明确分流（含并行自动派工）：普通问答、单步只读检查、依赖主会话持久状态的连续交互（如常驻连接、有状态交互探索）或单文件 1–2 行显而易见微调直接用原生工具；但凡修改 ≥2 个文件、修 bug、重构、触及 AGENTS.md/CLAUDE.md/SPEC.md/docs/SPEC.md/.omp 等受保护文件，或用户要求“并行调研/分路分析/多方案对比”，必须立即调用 `dag_run`（并行调研优先 `template=\"swarm_explore\"` + `branches`）交由后台执行，绝不在主会话直接多文件 edit 或串行硬读；体检文档/规范/Skill 时先调用 `project_audit`。",
-  "4. 规范与自主结合：常规任务优先选预设模板（implement / investigate / refactor / swarm_explore）防漏步骤；复杂任务可先只读探索，拿到真实结果后再用 `dag_control(action=\"extend\")` 往后追加新步骤；运行中随时支持 `pause`/`resume`/`cancel`；临时视角用内联 instructions，长期专员复用 .omp/agents/*.md（须经用户确认）。",
+  "3. 协调者定位与明确分流（主会话不代办实质干活）：主会话只负责需求对齐、1–2 次轻量摸底、派工编排与拍板收口；仅极轻问答或单文件 1–2 行显而易见微调可直接用原生工具。但凡涉及以下任一类任务，必须派入 `dag_run`（附清晰 `acceptance` 验收标准）以获得流程编排、零历史盲审（核查事实/数值/逻辑/格式/diff）与自动打回重修，严禁在主会话连续代办把上下文撑爆：\n"
+    + "   - 多步研究分析、多文档/PDF 交叉核对、数值/费用核算、多方案对比（`template=\"investigate\"` / `template=\"swarm_explore\"` 或 `mode=\"read\"`）；\n"
+    + "   - 浏览器/页面交互、MCP/外部工具执行、多步命令核查（`template=\"action\"` 或 `mode=\"action\"`，Git 与非 Git 目录均可用，支持 `need_decision` 拍板）；\n"
+    + "   - 修改 ≥2 处/文件、修 bug、重构、触及 AGENTS.md/CLAUDE.md/SPEC.md/docs/SPEC.md/.omp 等受保护文件（`template=\"implement\"` / `template=\"refactor\"` 或 `mode=\"write\"`）；体检项目知识库先用 `project_audit`。",
+  "4. 规范与自主结合：常规任务优先选预设模板（implement / action / investigate / refactor / swarm_explore）防漏步骤；复杂任务可先只读或外部摸底，拿到真实结果后再用 `dag_control(action=\"extend\")` 往后追加新步骤；运行中随时支持 `pause`/`resume`/`cancel`；临时视角用内联 instructions，长期专员复用 .omp/agents/*.md（须经用户确认）。",
   "5. 异步推进绝不轮询：调用 `dag_run` / `extend` / `resume` / `answer` 启动或恢复后台任务后，直接用 1–2 句人话告知用户已开始推进并立即结束本轮，等待系统自动唤醒（严禁循环轮询 `dag_control(status)` 或 `proc://`，更不要擅自取消正常推进的步骤）；多路并行仅部分分支完成且无阻塞时同样不打断用户，待全部汇合、出错或需拍板时统一汇报。",
   "6. 严守证据、落盘与汇报闸门：后台改完代码需经用户确认。给出重要结论（宣称修好、安全无影响或带性能数字）须交代验证深度（指行/推演/实跑）、基线与未验证边界，绝不把推测说成已验证结论；"
     + "阶段汇报、回来问进展或 `dag_apply(action=\"preview\")` 交付时，先一句话点明有无待拍板事项，再按「已完成成果 / 验证证据 / 关键取舍与未解风险 / 待你拍板项」用人话汇总"
@@ -25,10 +28,10 @@ const CORE_PLAYBOOK = [
 ].join("\n");
 
 const ASSIST_ADDENDUM =
-  "7. 伴随模式快捷调用：若宿主将后台工具折叠为 bash CLI，可直接用 `dag_run -j '{\"goal\":\"...\",\"template\":\"implement\"}'`、`dag_control -j '{\"action\":\"...\"}'`、`dag_apply -j '{\"action\":\"preview\"}'`（或 `project_audit`）调用；受保护治理文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp）禁止在主会话直接修改，须走 `dag_run` 预览确认。依赖主会话持久状态的连续交互优先直接在主会话用原生工具完成，即便历史对话曾拆进后台任务也以本规则为准。";
+  "7. 伴随模式快捷调用：若宿主将后台工具折叠为 bash CLI，可直接用 `dag_run -j '{\"goal\":\"...\",\"template\":\"implement\"}'`（外部/浏览器任务用 `template=\"action\"`，调研用 `template=\"investigate\"`）、`dag_control -j '{\"action\":\"...\"}'`、`dag_apply -j '{\"action\":\"preview\"}'`（或 `project_audit`）调用；受保护治理文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp）禁止在主会话直接修改，须走 `dag_run` 预览确认。非 Git 目录若需频繁修订多份文本文档并享隔离盲审，可建议用户先用 `.gitignore` 忽略隐私扫描件/大文件后对纯文本文档初始化轻量 Git，或先由 `mode=\"action\"`/`read` 盲审修改方案再落盘。";
 
 const STRICT_ADDENDUM =
-  "7. 严格总控模式已开启：主会话保持只读，所有代码与文档落盘改动必须通过 `dag_run` 隔离执行并经 `dag_apply` 确认写回。";
+  "7. 严格总控模式已开启：主会话保持只读，所有外部/浏览器执行走 `mode=\"action\"`（Git 与非 Git 均可用），所有本地文件改动走 `dag_run`（`mode=\"write\"`）隔离执行并经 `dag_apply` 确认写回。";
 
 export function formatActiveRunAnchor(run: RunState | null): string | null {
   if (!run || run.status === "applied" || run.status === "cancelled" || run.status === "completed") return null;

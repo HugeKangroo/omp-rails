@@ -10,7 +10,7 @@ Stay **strictly read-only** (zero code edits). Pick the mode matching the user's
 ## Mode A · Adversarial Diff / Module Audit
 1. **Lock Intent & Contract**: Identify the target diff, module, or workflow and its expected behavior.
 2. **Parallel Read-Only Inspection**: When `dag_run` is available for multi-file or high-risk diffs, dispatch 2–3 parallel read-only steps (`mode="read"`, distinct adversarial `instructions`) feeding one synthesis step (`mode="read"`); otherwise run read-only inspection directly in the main session.
-   - `mode="read"` subagents are static-only (no `bash`) and cite concrete `file:line` traces.
+   - `mode="read"` subagents are static-only (no `bash`) and cite concrete `file:line` traces; when live command or browser checks are needed without editing local files, use `mode="action"`.
    - For retry, timeout, or concurrent flows, enumerate states/invariants first and search for concrete state-transition counterexamples.
    - Drop every speculative claim not backed by source code or an executed read-only verification command.
 

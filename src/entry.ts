@@ -16,6 +16,48 @@ import { isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { inspectGitRepo } from "./runner/worktree.ts";
 
 const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
+const DIRECT_EDIT_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "notebook_edit"]);
+const HARNESS_CLI_RE = /^\s*(?:dag_run|dag_control|dag_apply|project_audit)\b/;
+const COORD_NUDGE_TAG = "[omp-rails coordinator]";
+
+function appendCoordinatorNotice(content: unknown, notice: string): unknown[] | undefined {
+  if (typeof content === "string") {
+    return content.includes(COORD_NUDGE_TAG) ? undefined : [{ type: "text", text: content }, { type: "text", text: notice }];
+  }
+  if (!Array.isArray(content)) return undefined;
+  const last = content.at(-1) as { text?: unknown } | undefined;
+  if (typeof last?.text === "string" && last.text.includes(COORD_NUDGE_TAG)) return undefined;
+  return [...content, { type: "text", text: notice }];
+}
+
+function createAssistDelegationTracker(pi: any) {
+  let turnKey = "";
+  let usedHarness = false;
+  let nudged = false;
+  let substantiveCalls = 0;
+  const editedPaths = new Set<string>();
+  return (currentTurnKey: string, ev: any, cwd: string): { content: unknown[] } | undefined => {
+    if (turnKey !== currentTurnKey) { turnKey = currentTurnKey; usedHarness = false; nudged = false; substantiveCalls = 0; editedPaths.clear(); }
+    const toolName = String(ev?.toolName ?? "");
+    if (!toolName) return undefined;
+    const bashCmd = toolName === "bash" && typeof ev?.input?.command === "string" ? ev.input.command : "";
+    if (HARNESS_TOOL_SET.has(toolName) || (bashCmd && HARNESS_CLI_RE.test(bashCmd))) { usedHarness = true; return undefined; }
+    if (usedHarness || nudged) return undefined;
+    const low = toolName.toLowerCase();
+    if (DIRECT_EDIT_TOOLS.has(low)) {
+      for (const p of extractDirectWritePaths(ev)) editedPaths.add(path.resolve(cwd, p));
+      substantiveCalls += 1;
+    } else if (!isHostReadOnlyTool(pi, toolName) || low === "web_search") {
+      substantiveCalls += 1;
+    }
+    if (editedPaths.size < 2 && substantiveCalls < 6) return undefined;
+    nudged = true;
+    const reason = editedPaths.size >= 2 ? `直接修改了 ${editedPaths.size} 个本地文件` : `连续执行了 ${substantiveCalls} 次实质工具调用`;
+    const notice = `${COORD_NUDGE_TAG} 你正在主会话${reason}（无流程编排与零历史盲审，且会快速膨胀主上下文）；后续研究核验、外部/浏览器操作或改多处文件请优先派入 dag_run（template="investigate" / "action" / "implement"）并附 acceptance 验收标准。`;
+    const next = appendCoordinatorNotice(ev?.content, notice);
+    return next ? { content: next } : undefined;
+  };
+}
 
 function resolveProjectTrust(ctx: any, cwd: string): boolean {
   const raw = ctx?.isProjectTrusted;
@@ -143,6 +185,7 @@ export default function railsExtension(pi: any): void {
   const shownMaintenanceHints = new Map<string, string>();
   const gitRootCache = new Map<string, string>();
   const toolSurface = createToolSurfaceManager(pi);
+  const trackAssistDelegation = createAssistDelegationTracker(pi);
   let humanTurn = 0;
   let sessionEpoch = 0;
 
@@ -191,6 +234,13 @@ export default function railsExtension(pi: any): void {
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     if (settings.mode !== "assist") return undefined;
     return guardAssistSensitiveWrite(pi, ev, cwd, resolveRepoKey(cwd));
+  });
+
+  pi.on("tool_result", (ev: any, ctx: any) => {
+    const cwd = ctx?.cwd ?? process.cwd();
+    const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
+    if (settings.mode !== "assist") return undefined;
+    return trackAssistDelegation(`${sessionEpoch}:${humanTurn}`, ev, cwd);
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {

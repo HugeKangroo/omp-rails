@@ -45,8 +45,8 @@ function validateStepFields(step: StepState): void {
   if (!step.goal) {
     throw new Error(`Step "${step.id}" must provide a non-empty goal.`);
   }
-  if (step.mode !== "read" && step.mode !== "write") {
-    throw new Error(`Step "${step.id}" has invalid mode "${String(step.mode)}"; expected "read" or "write".`);
+  if (step.mode !== "read" && step.mode !== "action" && step.mode !== "write") {
+    throw new Error(`Step "${step.id}" has invalid mode "${String(step.mode)}"; expected "read", "action", or "write".`);
   }
   if (step.join !== "all" && step.join !== "first_pass") {
     throw new Error(`Step "${step.id}" has invalid join "${String(step.join)}"; expected "all" or "first_pass".`);

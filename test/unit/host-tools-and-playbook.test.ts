@@ -64,8 +64,9 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(specBlock).toContain("伴随模式快捷调用");
     expect(specBlock).toContain("dag_run -j");
     expect(specBlock).toContain("skill://interrogate");
-    expect(specBlock).toContain("依赖主会话持久状态的连续交互");
-    expect(specBlock).toContain("即便历史对话曾拆进后台任务也以本规则为准");
+    expect(specBlock).toContain("主会话不代办实质干活");
+    expect(specBlock).toContain('template="action"');
+    expect(specBlock).toContain("零历史盲审");
     expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
     expect(specBlock).toContain("SPEC.md / docs/SPEC.md");
 
@@ -594,6 +595,53 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(diskB.budgetPaused).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("assist mode emits one-shot coordinator nudge on multi-file direct edits or >=6 substantive calls, suppressed by dag_run, and defaults non-Git dag_run to action", async () => {
+    const nonGit = mkdtempSync(path.join(tmpdir(), "rails-v2-assist-nudge-"));
+    try {
+      const tools = new Map<string, any>();
+      const handlers = new Map<string, (...args: any[]) => any>();
+      railsExtension({
+        registerTool: (t: any) => tools.set(t.name, t),
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+        getActiveTools: () => ["read", "edit", "write", "bash", "web_search"],
+        setActiveTools: async () => undefined,
+      });
+      const inputHook = handlers.get("input")!;
+      const toolResultHook = handlers.get("tool_result")!;
+      const ctx = { cwd: nonGit, isProjectTrusted: true };
+
+      // Turn 1: editing 2 distinct files directly triggers a single non-blocking coordinator nudge:
+      inputHook({ source: "user" }, ctx);
+      expect(toolResultHook({ toolName: "edit", input: { path: "a.md" }, content: "ok" }, ctx)).toBeUndefined();
+      const nudge2 = toolResultHook({ toolName: "edit", input: { path: "b.md" }, content: "ok" }, ctx);
+      expect(nudge2?.content?.[1]?.text).toContain("[omp-rails coordinator]");
+      expect(toolResultHook({ toolName: "edit", input: { path: "c.md" }, content: "ok" }, ctx)).toBeUndefined();
+
+      // Turn 2: 6 substantive direct calls (web_search/bash) trigger once on the 6th call:
+      inputHook({ source: "user" }, ctx);
+      for (let i = 0; i < 5; i += 1) {
+        expect(toolResultHook({ toolName: "web_search", input: { q: `q${i}` }, content: [{ type: "text", text: "res" }] }, ctx)).toBeUndefined();
+      }
+      const nudge6 = toolResultHook({ toolName: "bash", input: { command: "curl https://example.com" }, content: [{ type: "text", text: "ok" }] }, ctx);
+      expect(nudge6?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
+
+      // Turn 3: invoking dag_run via bash CLI suppresses coordinator nudge for the turn:
+      inputHook({ source: "user" }, ctx);
+      expect(toolResultHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' }, content: "started" }, ctx)).toBeUndefined();
+      expect(toolResultHook({ toolName: "edit", input: { path: "a.md" }, content: "ok" }, ctx)).toBeUndefined();
+      expect(toolResultHook({ toolName: "edit", input: { path: "b.md" }, content: "ok" }, ctx)).toBeUndefined();
+
+      // Non-Git dag_run without template/steps automatically defaults to template='action' (does NOT fail with Git write block):
+      const res = await tools.get("dag_run")!.execute("d1", { goal: "Inspect live page without editing local files" }, undefined, undefined, ctx);
+      expect(res.content[0].text).toContain("已启动后台计划");
+      expect(res.content[0].text).not.toContain("不是已初始化首个提交的 Git 仓库");
+      await tools.get("dag_control")!.execute("c1", { action: "cancel" }, undefined, undefined, ctx);
+    } finally {
+      rmSync(nonGit, { recursive: true, force: true });
     }
   });
 });

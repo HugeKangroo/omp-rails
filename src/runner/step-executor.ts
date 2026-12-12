@@ -1,7 +1,9 @@
 import { appendLoopGuardNotice, StageLoopGuard } from "../core/loop-guard.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
 import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
-import type { RailsSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
+import type { RailsSettings, StepDecisionRequest, StepMode, StepState, UsageSummary } from "../core/types.ts";
+
+const LOCAL_FILE_WRITE_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "notebook_edit"]);
 
 export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
 
@@ -110,16 +112,19 @@ function sumSessionUsage(messages: readonly any[]): UsageSummary {
 }
 
 export async function applyChildToolScope(
-  childSession: any, pi: any, mode: "read" | "write", agentSpec: DiscoveredAgentSpec | null,
+  childSession: any, pi: any, mode: StepMode, agentSpec: DiscoveredAgentSpec | null,
 ): Promise<string[] | null> {
   if (typeof childSession?.getActiveToolNames !== "function" || typeof childSession?.setActiveToolsByName !== "function") return null;
   const baseActive: string[] = childSession.getActiveToolNames();
   const allMounted = new Set<string>(typeof childSession?.getAllToolNames === "function" ? childSession.getAllToolNames() : baseActive);
-  const filterRo = (list: readonly string[]): string[] => list.filter((t) => isHostReadOnlyTool(pi, t));
+  const filterMode = (list: readonly string[]): string[] =>
+    mode === "read"
+      ? list.filter((t) => isHostReadOnlyTool(pi, t))
+      : (mode === "action" ? list.filter((t) => !LOCAL_FILE_WRITE_TOOLS.has(t.toLowerCase())) : [...list]);
   const declared = agentSpec?.tools?.length ? agentSpec.tools.filter((t) => allMounted.has(t)) : [];
-  const scoped = declared.length > 0 ? (mode === "read" ? filterRo(declared) : declared) : [];
-  let desired = scoped.length > 0 ? scoped : (mode === "read" ? filterRo(baseActive) : baseActive);
-  if (mode === "write" && allMounted.has("need_decision")) desired = [...new Set([...desired, "need_decision"])];
+  const scoped = declared.length > 0 ? filterMode(declared) : [];
+  let desired = scoped.length > 0 ? scoped : filterMode(baseActive);
+  if (mode !== "read" && allMounted.has("need_decision")) desired = [...new Set([...desired, "need_decision"])];
   await childSession.setActiveToolsByName(desired);
   return desired;
 }
@@ -151,10 +156,13 @@ function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Discovere
     input.step.mode === "read"
       ? "Stay strictly read-only. Separate verified facts (citing observed files/lines) from inferences; "
         + "explicitly flag unverified APIs, gaps, or uncovered scope instead of guessing to pad your answer. Finish with a concise factual report."
-      : "You are working inside an isolated workspace. Make clean, minimal changes directly on disk; this assignment explicitly instructs you to run relevant verification checks/tests after editing. "
-        + "Do not add narrating or redundant code comments; express intent through clear names, types, and tests instead. "
-        + "In your final summary, state concrete changes made, exact verification commands/results, and any unverified scope or remaining risk — never claim unverified fixes. "
-        + "Only call `need_decision` if you hit a genuine ambiguity that requires the human user's decision.",
+      : (input.step.mode === "action"
+        ? "You have full OMP external/interactive capabilities (browser/eval, MCP, LSP, commands) inside a clean session, but MUST NOT modify local workspace files. "
+          + "Only call `need_decision` if you hit a genuine ambiguity or action requiring the human user's decision. Finish with a concise factual report."
+        : "You are working inside an isolated workspace. Make clean, minimal changes directly on disk; this assignment explicitly instructs you to run relevant verification checks/tests after editing. "
+          + "Do not add narrating or redundant code comments; express intent through clear names, types, and tests instead. "
+          + "In your final summary, state concrete changes made, exact verification commands/results, and any unverified scope or remaining risk — never claim unverified fixes. "
+          + "Only call `need_decision` if you hit a genuine ambiguity that requires the human user's decision."),
     "Never invent file paths, APIs, test results, or external facts. Do not attempt to write global skills or memory.",
     `<project-orientation>\n${orient}\n</project-orientation>`,
   ];
@@ -235,10 +243,17 @@ function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
   };
 }
 
-function buildLoopGuardExtension(rigor: RailsSettings["rigor"], onStop: (reason: string) => void) {
+function buildLoopGuardExtension(rigor: RailsSettings["rigor"], mode: StepMode, onStop: (reason: string) => void) {
   const policy = getRigorPolicy(rigor);
   const loopGuard = new StageLoopGuard({ strict: rigor === "strict", repeatThreshold: policy.loopGuardRepeatThreshold });
   return (childPi: any) => {
+    if (mode === "action") {
+      childPi.on("tool_call", (ev: any) => {
+        const name = String(ev?.toolName ?? "").toLowerCase();
+        if (!LOCAL_FILE_WRITE_TOOLS.has(name)) return undefined;
+        return { block: true, reason: `当前步骤为 mode="action"（不改本地文件），已阻止 ${ev.toolName}；如需改本地文件请改用 mode="write" 或在主会话修改。` };
+      });
+    }
     childPi.on("tool_result", (ev: any) => {
       const res = loopGuard.observeToolResult({
         toolName: ev?.toolName ?? "",
@@ -303,7 +318,8 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
       error: `未找到指定的专员定义 "${input.step.agent.trim()}"（请确认 .omp/agents/${input.step.agent.trim()}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`,
     };
   }
-  const enableLsp = Boolean(agentSpec?.tools?.includes("lsp"));
+  const fullOmp = input.isProjectTrusted && input.noContextFiles !== true;
+  const enableLsp = fullOmp || Boolean(agentSpec?.tools?.includes("lsp"));
   const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx, input.pi?.pi?.settings);
   const usedAgentModel = Boolean(agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model) && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)));
   const thinkingLevel = thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined);
@@ -311,10 +327,10 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   let decision: StepDecisionRequest | undefined, loopStopReason: string | undefined, childSession: any = null;
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
-  const guardExtension = buildLoopGuardExtension(input.settings.rigor, (reason) => { loopStopReason = reason; safeAbortChild(); });
+  const guardExtension = buildLoopGuardExtension(input.settings.rigor, input.step.mode, (reason) => { loopStopReason = reason; safeAbortChild(); });
   const onAbort = () => safeAbortChild();
   input.signal?.addEventListener("abort", onAbort, { once: true });
-  const customTools = input.step.mode === "write" ? [needDecisionTool] : [];
+  const customTools = input.step.mode !== "read" ? [needDecisionTool] : [];
 
   try {
     const inMem = input.pi?.pi?.SessionManager?.inMemory?.(input.workDir);
@@ -329,9 +345,9 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
       ...(thinkingLevel ? { thinkingLevel } : {}),
       ...(childSettings ? { settings: childSettings } : {}),
       hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false,
-      disableExtensionDiscovery: true, noContextFiles: input.noContextFiles === true,
-      enableMCP: false, enableLsp,
-      skills: [], preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [],
+      noContextFiles: input.noContextFiles === true,
+      enableMCP: fullOmp, enableLsp,
+      ...(fullOmp ? {} : { disableExtensionDiscovery: true, skills: [], preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [] }),
       systemPrompt: (base: unknown) => appendStepSystemPrompt(base, stepPromptBlock),
       customTools,
       preloadedPreparedExtensions: [{ path: "<omp-rails-guard>", resolvedPath: "<omp-rails-guard>", factory: guardExtension, error: null }],

@@ -12,12 +12,24 @@ import {
 import { expandTemplateSteps } from "../../src/core/templates.ts";
 
 describe("core/templates & dag-graph", () => {
-  test("expands all 4 built-in templates into valid acyclic DAGs", () => {
-    for (const template of ["investigate", "implement", "refactor", "swarm_explore"] as const) {
+  test("expands all 5 built-in templates into valid acyclic DAGs", () => {
+    for (const template of ["investigate", "action", "implement", "refactor", "swarm_explore"] as const) {
       const inputs = expandTemplateSteps({ template, goal: "Fix reconnect timeout", rigor: "balanced" });
       const steps = buildDagSteps(inputs);
       expect(steps.length).toBeGreaterThanOrEqual(1);
     }
+    const actSteps = expandTemplateSteps({ template: "action", goal: "Fill visa form", rigor: "strict", acceptance: ["English only"], verify: ["true"] });
+    expect(actSteps.length).toBe(1);
+    expect(actSteps[0]!.mode).toBe("action");
+    expect(actSteps[0]!.review).toBe(true);
+    expect(actSteps[0]!.acceptance).toEqual(["English only"]);
+    expect(actSteps[0]!.verify).toEqual(["true"]);
+
+    const swarmBalanced = expandTemplateSteps({ template: "swarm_explore", goal: "Compare destinations", rigor: "balanced" });
+    expect(swarmBalanced.at(-1)!.id).toBe("synthesize");
+    expect(swarmBalanced.at(-1)!.review).toBe(true);
+    const swarmFast = expandTemplateSteps({ template: "swarm_explore", goal: "Compare destinations", rigor: "fast" });
+    expect(swarmFast.at(-1)!.review).toBeUndefined();
     const swarm = buildDagSteps(expandTemplateSteps({
       template: "swarm_explore",
       goal: "Compare caching designs",

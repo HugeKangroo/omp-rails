@@ -3,6 +3,7 @@ import { expandTemplateSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { formatBudgetPauseQuestion, isCandidateVerified } from "../runner/run-store.ts";
+import { inspectGitRepo } from "../runner/worktree.ts";
 import {
   checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview,
   resolveVerifiedBudgetAnswer, type SensitivePreviewRecord,
@@ -45,7 +46,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     id: kit.str("Unique short step id (alphanumeric, '-', '_')."),
     title: kit.str("Short plain-language step title."),
     goal: kit.str("Clear concrete goal for this step."),
-    mode: kit.en(["read", "write"], "'read' for static read-only file analysis (read/grep/glob only, no bash); 'write' for isolated edits or running shell commands/tests."),
+    mode: kit.en(["read", "action", "write"], "'read' for static read-only file analysis (no bash/eval); 'action' for full OMP native tools (browser/eval, MCP, LSP, bash, skills) without modifying local workspace files (works in non-Git dirs & supports need_decision); 'write' for isolated local file edits (requires Git worktree)."),
     dependsOn: kit.arr(kit.str(), "Upstream step ids that must finish first."),
     join: kit.en(["all", "first_pass"], "Join rule when dependsOn has multiple steps (default 'all')."),
     agent: kit.str("Optional native agent name (bundled or .omp/agents/<name>.md)."),
@@ -132,14 +133,14 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
   return {
     name: "dag_run",
     label: "Run Background Plan",
-    description: "Start a background isolated task plan (Agent Hub) — required for multi-file edits (>=2 files), bugfixes, refactors, protected docs (AGENTS.md/SPEC.md/.omp), or parallel research (template='swarm_explore').",
+    description: "Start a background isolated task plan (Agent Hub) with deterministic verification & blind review — required for multi-step research/cross-checks (investigate/swarm_explore), external/browser/MCP work (action), multi-file edits, bugfixes, refactors, or protected docs (implement/refactor).",
     parameters: kit.obj({
       goal: kit.str("Clear overall task goal."),
-      template: kit.en(TEMPLATE_NAMES, "Optional preset template: implement, investigate, refactor, or swarm_explore."),
+      template: kit.en(TEMPLATE_NAMES, "Optional preset template: implement, action, investigate, refactor, or swarm_explore (defaults to implement in Git repos, action in non-Git dirs)."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template when provided)."),
-      acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
-      verify: kit.arr(kit.str(), "Optional shell verification commands for write steps."),
+      acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints (triggers zero-history blind review on deliverables)."),
+      verify: kit.arr(kit.str(), "Optional shell verification commands for write or action steps."),
       branches: kit.arr(kit.str(), "Optional parallel branch goals for template='swarm_explore'."),
     }, ["goal"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
@@ -154,7 +155,9 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       const parsedTemplate = parseTemplateParam(params?.template);
       if (!parsedTemplate.ok) return textResult(`错误：${parsedTemplate.error}`);
 
-      const template = parsedSteps.steps ? undefined : (parsedTemplate.value ?? "implement");
+      const repoInfo = inspectGitRepo(cwd);
+      const defaultTemplate: TemplateName = repoInfo.isGit && repoInfo.headSha ? "implement" : "action";
+      const template = parsedSteps.steps ? undefined : (parsedTemplate.value ?? defaultTemplate);
       const cleanArr = (raw: unknown): string[] | undefined => {
         if (!Array.isArray(raw)) return undefined;
         const out = raw.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean);
@@ -167,7 +170,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       const steps = parsedSteps.steps
         ? parsedSteps.steps.map((s) => ({
             ...s,
-            ...(s.mode === "write" && verify && !cleanArr(s.verify) ? { verify } : {}),
+            ...(s.mode !== "read" && verify && !cleanArr(s.verify) ? { verify } : {}),
             ...(acceptance && !cleanArr(s.acceptance) ? { acceptance } : {}),
           }))
         : expandTemplateSteps({ template: template!, goal, context, rigor: settings.rigor, acceptance, verify, branches });

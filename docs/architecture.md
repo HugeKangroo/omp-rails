@@ -25,30 +25,32 @@ flowchart TB
     User["用户（自然语言）"] <--> Main["OMP 主会话（总 Agent + 精简无黑话手册）"]
     Main -->|"dag_run / dag_control / dag_apply / project_audit"| Sched["DagScheduler（Append-Only DAG + 原子 JSON）"]
     Sched -->|"ctx.startAgent"| Hub["OMP 原生 Agent Hub / HUD / agent://"]
-    Sched -->|"mode=read"| Read["短命只读会话（同构 OMP · isReadOnlyAgent 过滤）"]
+    Sched -->|"mode=read / action"| Read["短命非写会话（read: 静态只读 / action: 完整 OMP 外部工具 + 禁本地写，支持非 Git 与 need_decision）"]
     Sched -->|"mode=write"| Wt["独立 Git Worktree + 短命同构写会话（全套 OMP 原生工具含 eval/browser + loop-guard + need_decision）"]
-    Wt --> Gate["确定性门禁：git commit → fastVerify(exitCode, 90s/600s) → 按 rigor 零历史盲审(含 acceptance)"]
+    Read --> DGate["通用交付物门禁：显式 verify + 按 rigor/acceptance/review 零历史盲审（报告全文+事实/数值/逻辑+自动打回）"]
+    Wt --> Gate["确定性门禁：git commit → fastVerify(exitCode, 90s/600s) → 零历史交付物盲审(diff+报告+acceptance)"]
     Gate -->|"单/多分支确定性 git merge"| Cand["唯一候选 Commit"]
     Cand -->|"dag_apply(preview → 宿主交互确认 → apply / 安全 undo)"| Repo["项目真实工作区"]
 ```
 
 ### 关键执行规则
 
-- **统一图抽象**：单 Agent（1 step）、预设模板（`implement` / `investigate` / `refactor` / `swarm_explore`）、自主 DAG 与 Swarm（多路并行 + `join: "all" | "first_pass"`）共用同一 `DagScheduler`。
+- **统一图抽象**：单 Agent（1 step）、预设模板（`implement` / `action` / `investigate` / `refactor` / `swarm_explore`，其中 `swarm_explore` 汇合节点在 `balanced`/`strict` 下自动盲审，非 Git 目录缺省模板自动落到 `action`）、自主 DAG 与 Swarm（多路并行 + `join: "all" | "first_pass"`）共用同一 `DagScheduler`。
+- **主会话协调定位与通用交付物盲审**：主会话聚焦需求对齐、轻摸底、派工编排与拍板收口（`assist` 模式单轮直改 `>= 2` 文件或连调 `>= 6` 次实质工具时触发一次性轻提醒，不强拦；硬限制请切 `strict_coordinator`）；零历史盲审统一审查 worker 交付报告、原始材料事实/数值、观点与逻辑一致性、`acceptance`/拍板覆盖及（如有）文件 diff，支持 `read` / `action` / `write` 全链路自动打回修复。
 - **只追加动态规划（Append-Only `extend`）**：禁止篡改已完成或运行中节点；允许在探索/上游步骤完成后通过 `dag_control(action="extend")` 向图尾追加新的下游节点。
 - **智能 Agent Hub 粒度**：纯线性计划（如 `implement`、`refactor`）折叠为 **1 个 `ctx.startAgent`**（阶段变化通过 `setActivity` 实时呈现，结束或阻塞时精确唤醒主会话 1 次）；并行波次每路分支独立上 Agent Hub，方便单看单杀。
 - **软暂停、重启续跑、报告外置、宿主可核实确认与指纹安全撤回**：`dag_control` 支持 `pause` / `resume`（关闭会话 `session_shutdown` 也会软暂停并保留 `.omp-rails/active-run.json` 与 worktree，重开即可原地续跑）；超长步骤输出（`> 600` 字符）自动落盘至 `.omp-rails/reports/<runId>/<stepId>.md` 并在状态与交付摘要中保留绝对 `reportPath` 指针（下次新计划启动时自动清理）；步骤可选 `acceptance` 验收清单同时透传给 worker 与零历史盲审，跨轮反复失败（`attempt >= 3`）自动注入前提证伪提醒；`dag_apply(action="apply")` 经 OMP 宿主可核实交互确认（`ctx.ui.confirm`）强绑定当次候选指纹后才写回（无 UI 或拒绝均 fail-closed），预算超限时亦须经显式交互确认新的总上限才续跑；写回前先落盘 `applying` 状态并记录写前备份（进程硬中断重启时自动归一为 `apply_failed` 阻止重复写回），写回成功后落盘写后内容/权限/链接指纹至 `.omp-rails/last-apply-undo.json`，`dag_apply(action="undo")` 撤回前先核验所有路径均无人工二次改动，若检测到漂移立即中止并保留恢复材料。
 - **只读完结与写回分离**：纯只读或零文件改动计划完结时落入 `completed` 终态（自动清空状态栏，不再催促 `dag_apply(preview)`，仍支持 `extend` 追加写步骤）；产生文件改动的计划落入 `ready_to_apply`，等待人工预览并在宿主交互确认后落盘。
 - **冲突与非 Git 目录边界**：
   - 并行写分支在汇合时执行真实 `git merge --no-ff`；遇冲突立即 `git merge --abort` 保留上游分支并回报冲突文件列表，绝不静默覆盖；当通过 `extend` 追加依赖冲突分支的写步骤时，自动启用 `allowConflictWorktree` 把带冲突标记的工作树交给专员显式解决并经 `fastVerify` 验证。
-  - 非 Git（或尚无首个提交的 Git）目录完整支持只读调研、并行分析与知识库体检；涉及文件写入的后台计划会明确阻断，绝不静默 `git init` 也不在原目录无隔离写入，而是提示先征得用户同意（体检大文件/`.env`/嵌套 `.git` 后初始化首个提交，或在主会话直接用原生工具修改）。
+  - 非 Git（或尚无首个提交的 Git）目录完整支持静态只读调研（`mode: "read"`）、不改本地文件的完整 OMP 外部/浏览器/MCP 任务（`mode: "action"`，支持 `need_decision` 与报告外置）与知识库体检；涉及修改本地文件的后台计划（`mode: "write"`）会明确阻断，绝不静默 `git init` 也不在原目录无隔离写入，而是提示先征得用户同意（体检大文件/`.env`/嵌套 `.git` 后初始化首个提交，或在主会话直接用原生工具修改）。
 - **治理高亮、两层活文档防膨胀、需求真源引导与防污染**：`dag_apply(action="preview")` 自动经 `inspectChangedGovernance` 检查是否触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 及 `docSyncRules` 漂移，要求人工明确同意后才写回；若项目存在 `SPEC.md` / `docs/SPEC.md`，前台每轮自动附带 1 行路径指针（零全文灌入、索引型文档按需只读相关 `docs/spec/*.md`）、零历史盲审自动对照该需求真源核查，代码改动未同步更新时预览自动提醒（尚无该文档且多文件改动时轻提示按需沉淀初稿）；`project_audit` 统一按两层渐进阈值监控 `AGENTS.md` / `SPEC.md` / 活文档膨胀（自动跳过归档与历史日期快照）。
 
 ---
 
 ## 3. 源码分层与静态边界（3 层单向，零循环）
 
-全仓由仓库门禁脚本 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 强制守护（总行数上限 `<= 6,000`、单文件上限 `<= 450`、超长行 `<= 40`、0 高压文件 `>= 420`、0 巨型函数 `> 120`、高分支函数 `<= 5`、0 空 `catch {}`、0 `src/` 注释、AST Tarjan SCC 0 运行时循环依赖、零外部 npm 运行时依赖，以及内置 Skill 总数 `<= 8` / 自动触发 `<= 4` / 单文件 `<= 80` 行 / 自动描述 `<= 220` 字符）：
+全仓由仓库门禁脚本 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 强制守护（总行数上限 `<= 6,300`、单文件上限 `<= 450`、超长行 `<= 40`、0 高压文件 `>= 420`、0 巨型函数 `> 120`、高分支函数 `<= 5`、0 空 `catch {}`、0 `src/` 注释、AST Tarjan SCC 0 运行时循环依赖、零外部 npm 运行时依赖，以及内置 Skill 总数 `<= 8` / 自动触发 `<= 4` / 单文件 `<= 80` 行 / 自动描述 `<= 220` 字符）：
 
 | 层级 | 允许导入 | 模块与职责 |
 | --- | --- | --- |
@@ -61,5 +63,5 @@ flowchart TB
 
 ## 4. 明确边界与待验证项
 
-1. **安全与宿主信任边界**：Git worktree 隔离能防止模型误改主目录，但不构成对抗恶意 Shell 命令的 OS 沙箱；因后台写子会话在无 UI 下启用了 `autoApprove: true`，交互式 `--approval-mode` 弹窗不会拦停后台子步骤的工具调用，且实测 OMP `19.4.9` / `19.5.0` 宿主 `ctx.isProjectTrusted()` 目前恒返回 `true`。处理不可信代码时**必须**依赖 OMP `tools.approval.*` 显式拒绝策略或外部 OS 容器/沙箱。所有后台子会话均恒定禁用 MCP（`enableMCP: false`）；当宿主将 `isProjectTrusted` 设为 `false` 时，插件按 fail-closed 原则自动跳过 `.omp/plugin-overrides.json`、`fastVerifyCommands` 与项目级 `.omp/agents/*.md`。
+1. **安全与宿主信任边界**：Git worktree 隔离与 `mode: "action"` 移除/拦截本地 `write`/`edit` 工具能防止模型误改主目录，但不构成对抗恶意 Shell/`eval` 命令的 OS 沙箱；因后台子会话在无 UI 下启用了 `autoApprove: true`，交互式 `--approval-mode` 弹窗不会拦停后台子步骤的工具调用，且实测 OMP `19.4.9`–`19.5.1` 宿主 `ctx.isProjectTrusted()` 目前恒返回 `true`。处理不可信代码时**必须**依赖 OMP `tools.approval.*` 显式拒绝策略或外部 OS 容器/沙箱。受信任项目下的普通执行子步骤默认继承 OMP 原生执行能力（`eval`/浏览器、MCP、LSP、Skills 与其他已启用扩展，仅保留关闭 `memory`/`autolearn`/`advisor` 与 `omp-rails` 自身防重入）；零历史盲审（`blind-review`）以及 `isProjectTrusted === false` 时按 fail-closed 原则保持精简隔离（关闭 MCP、扩展发现与 Skills，并跳过 `.omp/plugin-overrides.json`、`fastVerifyCommands` 与项目级 `.omp/agents/*.md`）。
 2. **实盘云端评测尚缺**：当前单测与 `check:e2e` 10 场景真实 OMP RPC 门禁均使用本地确定性回环模型（零 API 费用）；不同云端真实模型（含纯 Flash 次级模型）在 `fast`/`balanced`/`strict` 下的实际完成率与费用仍需用户授权计费后对照实测。

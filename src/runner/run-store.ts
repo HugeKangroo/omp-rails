@@ -252,11 +252,11 @@ export const isRunTerminalOrStale = (current: RunState | null, expected: RunStat
   current !== expected || expected.status === "cancelled" || expected.status === "applied" || expected.status === "applying" || expected.status === "apply_failed" || expected.status === "completed";
 
 export function formatNonGitWriteBlockMsg(mode?: string): string {
-  const base = "当前目录不是已初始化首个提交的 Git 仓库，为防误删或无法可靠撤回，隔离写流水线暂不支持直接写入（只读调研与审计可正常使用）。";
+  const base = "当前目录不是已初始化首个提交的 Git 仓库，为防误删或无法可靠撤回，隔离写流水线暂不支持直接写入（若仅需浏览器/MCP/外部工具执行而不改本地文件，请改用 mode='action'；纯只读调研用 mode='read'，均不受非 Git 限制）。";
   if (mode === "strict_coordinator") {
-    return `${base}当前处于严格总控模式（主会话只读），请先询问用户：① 是否先检查大文件/.env/嵌套 .git 后初始化 Git 并做首个提交再重新派工；② 或在 /settings 中切换为 assist/off 模式后再直接修改。`;
+    return `${base}当前处于严格总控模式（主会话只读），如需改本地文件请先询问用户：① 是否先检查大文件/.env/嵌套 .git 后初始化 Git 并做首个提交再重新派工；② 或在 /settings 中切换为 assist/off 模式后再直接修改。`;
   }
-  return `${base}请先询问用户：① 是否先检查大文件/.env/嵌套 .git 后初始化 Git 并做首个提交，再重新派工；② 或不建 Git、直接在主会话用原生工具修改（受保护规范文件除外）。`;
+  return `${base}如需改本地文件请先询问用户：① 是否先检查大文件/.env/嵌套 .git 后初始化 Git 并做首个提交，再重新派工；② 或不建 Git、直接在主会话用原生工具修改（受保护规范文件除外）。`;
 }
 export const NON_GIT_WRITE_BLOCK_MSG = formatNonGitWriteBlockMsg("assist");
 

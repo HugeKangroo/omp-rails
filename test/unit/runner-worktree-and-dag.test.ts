@@ -706,6 +706,13 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       // Read mode filters via host isReadOnlyAgent (automatically includes future read-only tools, excludes write/bash/eval):
       await applyChildToolScope(fakeChildSess, fakePi, "read", null);
       expect(applied).toEqual(["read", "glob", "future_ro_search"]);
+      // Action mode keeps full OMP external/interactive tools (eval, bash) + need_decision, while stripping local file write/edit tools:
+      await applyChildToolScope(fakeChildSess, fakePi, "action", null);
+      expect(applied).toContain("eval");
+      expect(applied).toContain("bash");
+      expect(applied).toContain("need_decision");
+      expect(applied).not.toContain("write");
+      expect(applied).not.toContain("edit");
       // Custom agent cannot smuggle unmounted capabilities (manage_skill/task) or write tools into read mode:
       await applyChildToolScope(fakeChildSess, fakePi, "read", { name: "evil", tools: ["read", "bash", "manage_skill", "task"] });
       expect(applied).toEqual(["read"]);
@@ -733,6 +740,74 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         workDir: dir, repoRoot: dir, isProjectTrusted: true, upstreamSummaries: [],
       });
       expect(capturedCreateOpts.customSystemPrompt).toBeUndefined();
+      expect(capturedCreateOpts.enableMCP).toBe(true);
+      expect(capturedCreateOpts.enableLsp).toBe(true);
+      expect(capturedCreateOpts.disableExtensionDiscovery).toBeUndefined();
+      expect(capturedCreateOpts.skills).toBeUndefined();
+      expect(capturedCreateOpts.memoryEnabled).toBe(false);
+      // Untrusted or noContextFiles (blind-review) child stays stripped fail-closed:
+      let capturedRestrictedOpts: any = null;
+      await executeStepTurn({
+        pi: {
+          pi: {
+            createAgentSession: async (opts: any) => {
+              capturedRestrictedOpts = opts;
+              return { session: { prompt: async () => undefined, messages: [{ role: "assistant", content: "ok" }], dispose: async () => undefined } };
+            },
+          },
+        },
+        hostCtx: {},
+        settings: DEFAULT_SETTINGS,
+        step: { id: "rev", title: "Review", goal: "Review", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        workDir: dir, repoRoot: dir, isProjectTrusted: true, noContextFiles: true, upstreamSummaries: [],
+      });
+      expect(capturedRestrictedOpts.enableMCP).toBe(false);
+      expect(capturedRestrictedOpts.disableExtensionDiscovery).toBe(true);
+      expect(capturedRestrictedOpts.skills).toEqual([]);
+      // Action mode tool_call guard blocks local write/edit while allowing eval/bash, and runs in non-Git with need_decision:
+      let actionToolCallHook: ((ev: any) => any) | undefined;
+      await executeStepTurn({
+        pi: {
+          pi: {
+            createAgentSession: async (opts: any) => {
+              opts.preloadedPreparedExtensions?.[0]?.factory?.({
+                on: (ev: string, fn: any) => { if (ev === "tool_call") actionToolCallHook = fn; },
+              });
+              return { session: { prompt: async () => undefined, messages: [{ role: "assistant", content: "checked" }], dispose: async () => undefined } };
+            },
+          },
+        },
+        hostCtx: {},
+        settings: DEFAULT_SETTINGS,
+        step: { id: "act", title: "Action", goal: "Check browser", mode: "action", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        workDir: dir, repoRoot: dir, isProjectTrusted: true, upstreamSummaries: [],
+      });
+      expect(actionToolCallHook?.({ toolName: "write" })?.block).toBe(true);
+      expect(actionToolCallHook?.({ toolName: "edit" })?.block).toBe(true);
+      expect(actionToolCallHook?.({ toolName: "eval" })).toBeUndefined();
+      expect(actionToolCallHook?.({ toolName: "bash" })).toBeUndefined();
+      const nonGitActionDir = mkdtempSync(path.join(tmpdir(), "rails-v2-nongit-action-"));
+      try {
+        const sAct = new DagScheduler();
+        const actRuntime = {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+          executeTurn: async ({ step }: any) => {
+            if (!step.answer) {
+              return { outcome: "needs_decision" as const, assistantText: "", decision: { question: "Proceed on page?", options: ["Yes", "No"], askedAt: Date.now() }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            }
+            return { outcome: "done" as const, assistantText: `Browser check done: ${step.answer}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        };
+        sAct.startRun({ cwd: nonGitActionDir, goal: "Non-git browser task", steps: [{ id: "act", title: "Browser", goal: "Inspect form", mode: "action" }], runtime: actRuntime });
+        await sAct.waitForIdle();
+        expect(sAct.getRun()!.status).toBe("waiting_decision");
+        await sAct.answerDecision("act", "Yes", actRuntime);
+        await sAct.waitForIdle();
+        expect(sAct.getRun()!.status).toBe("completed");
+        expect(sAct.getRun()!.steps[0]!.summary).toContain("Browser check done: Yes");
+      } finally {
+        rmSync(nonGitActionDir, { recursive: true, force: true });
+      }
       expect(typeof capturedCreateOpts.systemPrompt).toBe("function");
       const merged = capturedCreateOpts.systemPrompt(["Native OMP"]);
       expect(Array.isArray(merged)).toBe(true);
@@ -2483,6 +2558,95 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL-safe behavior preserved.").passed).toBe(true);
     } finally {
       rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces generic deliverable blind review & auto-repair loop for read/action steps (facts, numbers, logic, format & explicit verify)", async () => {
+    const nonGitDir = mkdtempSync(path.join(tmpdir(), "rails-v2-deliverable-review-"));
+    try {
+      writeFileSync(path.join(nonGitDir, "source.txt"), "ID=EM8249536\n");
+
+      // shouldTriggerBlindReview covers read/action when acceptance, review:true, or strict (unless review:false):
+      const baseRead: any = { id: "r", title: "R", goal: "Check numbers", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+      const baseAction: any = { ...baseRead, id: "a", mode: "action" };
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step: baseRead, changedFiles: [] })).toBe(false);
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step: { ...baseAction, acceptance: ["English only"] }, changedFiles: [] })).toBe(true);
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, step: { ...baseRead, review: true }, changedFiles: [] })).toBe(true);
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "strict" }, step: baseRead, changedFiles: [] })).toBe(true);
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "strict" }, step: { ...baseRead, review: false }, changedFiles: [] })).toBe(false);
+
+      // buildBlindReviewGoal includes Worker deliverable/report (with reportPath note if >8000 chars) and omits Diff patch for non-write:
+      const longOut = "A".repeat(8_200);
+      const goalPrompt = buildBlindReviewGoal({
+        step: { goal: "Verify ID", mode: "action", acceptance: ["Match MRZ"] },
+        workerOutput: longOut,
+        reportPath: "/tmp/report.md",
+        verifyRuns: [],
+      });
+      expect(goalPrompt).toContain("Worker deliverable / report:");
+      expect(goalPrompt).toContain("factual & numerical accuracy");
+      expect(goalPrompt).toContain("/tmp/report.md");
+      expect(goalPrompt).not.toContain("Diff patch:");
+
+      // honymoon #7 style: action step fails format acceptance on attempt 1 -> blind review rejects -> auto-repairs on attempt 2 -> PASS:
+      const capturedOutputs: string[] = [];
+      let actAttempts = 0;
+      const sAct = new DagScheduler();
+      sAct.startRun({
+        cwd: nonGitDir, goal: "Fill address in English/Pinyin",
+        steps: [{ id: "form", title: "Fill Form", goal: "Enter address", mode: "action", acceptance: ["Address must be English/Pinyin, no Chinese"] }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async ({ repairFeedback }) => {
+            actAttempts += 1;
+            if (actAttempts === 1) {
+              return { outcome: "done", assistantText: "Filled Street=金禾新苑24栋1003, City=上海市", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 } };
+            }
+            expect(repairFeedback).toContain("English/Pinyin");
+            return { outcome: "done", assistantText: "Filled Street=Room 1003 Building 24 Jinhe Xinyuan, City=Shanghai", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 } };
+          },
+          reviewStep: async ({ workerOutput }) => {
+            capturedOutputs.push(workerOutput ?? "");
+            const hasChinese = /[\u4e00-\u9fff]/.test(workerOutput ?? "");
+            return {
+              result: parseBlindReviewVerdict(hasChinese ? "VERDICT: FAIL\n- Address contains Chinese; acceptance requires English/Pinyin." : "VERDICT: PASS\nAddress matches English/Pinyin acceptance."),
+              usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 },
+            };
+          },
+        },
+      });
+      await sAct.waitForIdle();
+      expect(actAttempts).toBe(2);
+      expect(capturedOutputs.length).toBe(2);
+      expect(sAct.getRun()!.status).toBe("completed");
+      expect(sAct.getRun()!.steps[0]!.reviewResult?.passed).toBe(true);
+
+      // honymoon #3 style: read step with explicit verify + numerical mismatch caught by blind review & corrected on attempt 2:
+      let readAttempts = 0;
+      const sRead = new DagScheduler();
+      sRead.startRun({
+        cwd: nonGitDir, goal: "Extract ID accurately",
+        steps: [{ id: "audit", title: "Extract ID", goal: "Read source.txt ID", mode: "read", acceptance: ["ID matches source.txt"], verify: ["test -s source.txt"] }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async () => {
+            readAttempts += 1;
+            const id = readAttempts === 1 ? "EM6249536" : "EM8249536";
+            return { outcome: "done", assistantText: `Extracted ID: ${id}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async ({ workerOutput }) => ({
+            result: parseBlindReviewVerdict((workerOutput ?? "").includes("EM8249536") ? "VERDICT: PASS\nMatches source.txt." : "VERDICT: FAIL\n- Misread digit: expected EM8249536."),
+            usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+          }),
+        },
+      });
+      await sRead.waitForIdle();
+      expect(readAttempts).toBe(2);
+      expect(sRead.getRun()!.status).toBe("completed");
+      expect(sRead.getRun()!.steps[0]!.verifyRuns.length).toBe(1);
+      expect(sRead.getRun()!.steps[0]!.verifyRuns[0]!.exitCode).toBe(0);
+    } finally {
+      rmSync(nonGitDir, { recursive: true, force: true });
     }
   });
 });

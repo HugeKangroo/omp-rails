@@ -20,7 +20,7 @@
           "strict_coordinator"
         ],
         "default": "assist",
-        "description": "assist (default: native OMP + 4 harness tools & lean playbook), off (zero-intrusion native OMP), or strict_coordinator (read-only main session; all edits must go through isolated DAG + human apply)"
+        "description": "assist (default: native OMP + 4 harness tools, coordinator nudge & lean playbook), off (zero-intrusion native OMP), or strict_coordinator (read-only main session; external/browser work via mode='action', file edits via isolated DAG + human apply)"
       },
       "rigor": {
         "type": "enum",
@@ -30,7 +30,7 @@
           "strict"
         ],
         "default": "balanced",
-        "description": "Verification rigor: fast (1 auto-repair), balanced (default: 2 repairs, risk-gated blind review), or strict (3 repairs, always zero-history blind review, tighter loop-guard)"
+        "description": "Verification rigor: fast (1 auto-repair), balanced (default: 2 repairs, risk- & acceptance-gated deliverable blind review), or strict (3 repairs, always zero-history deliverable blind review, tighter loop-guard)"
       },
       "brainModel": {
         "type": "enum",
@@ -60,7 +60,7 @@
           "@advisor"
         ],
         "default": "inherit",
-        "description": "OMP model role for isolated write steps (inherit = current session model; map roles via /model; custom @role or provider/model also supported in .omp/plugin-overrides.json)"
+        "description": "OMP model role for isolated write and external action steps (inherit = current session model; map roles via /model; custom @role or provider/model also supported in .omp/plugin-overrides.json)"
       },
       "maxCostUsd": {
         "type": "number",

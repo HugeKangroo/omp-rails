@@ -20,11 +20,26 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
       return [
         {
           id: "investigate",
-          title: "只读调研分析",
-          goal: `围绕目标做只读调研，定位关键文件、根因与可行方案；区分已核查事实与推论，证据不足时如实说明缺口与未覆盖范围（不凑数猜测），给出清晰结论与建议下一步。\n\n目标：${fullGoal}`,
+          title: "深度调研与事实核验",
+          goal: `围绕目标做只读调研与交叉核验，核对原始文档/源码/数据与关键数值；区分已核查事实与推论，证据不足时如实说明缺口与未覆盖范围（不凑数猜测），给出清晰结论与建议下一步。\n\n目标：${fullGoal}`,
           mode: "read",
           agent: "scout",
           acceptance: input.acceptance,
+          verify: input.verify,
+          review: reviewFlag,
+        },
+      ];
+
+    case "action":
+      return [
+        {
+          id: "action",
+          title: "外部工具执行与核查",
+          goal: `使用完整 OMP 原生外部/交互能力（浏览器/eval、MCP、LSP、命令等）完成以下目标，不修改本地项目文件；完成后逐项核对验收标准并汇报事实结果与未核实边界。\n\n目标：${fullGoal}`,
+          mode: "action",
+          acceptance: input.acceptance,
+          verify: input.verify,
+          review: reviewFlag,
         },
       ];
 
@@ -68,8 +83,8 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
       const specs = branchGoals.length >= 2
         ? branchGoals.map((b, idx) => `探索方向 ${idx + 1}：${b}\n\n目标：${fullGoal}`)
         : [
-            `方向 A（稳妥最小改动）：围绕目标提出并验证最直接、低风险的方案。\n\n目标：${fullGoal}`,
-            `方向 B（结构性根治）：围绕目标从第一性原理探索更干净或更彻底的方案。\n\n目标：${fullGoal}`,
+            `方向 A（稳妥务实方案）：围绕目标提出并验证最直接、低风险的可行路径。\n\n目标：${fullGoal}`,
+            `方向 B（系统或替代方案）：围绕目标从第一性原理探索更彻底或更优的替代路径。\n\n目标：${fullGoal}`,
           ];
       const branchIds: string[] = [];
       const steps: StepInput[] = specs.map((branchGoal, idx) => {
@@ -87,12 +102,13 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
       steps.push({
         id: "synthesize",
         title: "多路汇合裁决",
-        goal: "综合所有并行探索分支的事实与依据：按核心根因与机制去重，标出未覆盖盲区与关键取舍（可靠性/成本/复杂度），"
+        goal: "综合所有并行探索分支的事实、数据与依据：按核心机制与关键差异去重，标出未覆盖盲区与关键取舍（可靠性/成本/复杂度），"
           + `给出唯一推荐方案、落地步骤及放弃或转向的判定条件。\n\n目标：${fullGoal}`,
         mode: "read",
         dependsOn: branchIds,
         join: "all",
         acceptance: input.acceptance,
+        review: input.rigor === "fast" ? undefined : true,
       });
       return steps;
     }

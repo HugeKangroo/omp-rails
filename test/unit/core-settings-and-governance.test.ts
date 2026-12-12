@@ -419,4 +419,23 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("skips root_doc_sprawl in pure personal doc folders while enforcing it in engineering repos", () => {
+    const personalDir = mkdtempSync(path.join(tmpdir(), "rails-v2-personal-docs-"));
+    const engDir = mkdtempSync(path.join(tmpdir(), "rails-v2-eng-docs-"));
+    try {
+      for (let i = 1; i <= 6; i += 1) {
+        writeFileSync(path.join(personalDir, `trip-note-${i}.md`), `# Note ${i}\n`);
+        writeFileSync(path.join(engDir, `note-${i}.md`), `# Note ${i}\n`);
+      }
+      writeFileSync(path.join(engDir, "package.json"), JSON.stringify({ name: "demo" }));
+      const personalAudit = auditProjectKnowledge(personalDir);
+      expect(personalAudit.findings.some((f) => f.code === "root_doc_sprawl")).toBe(false);
+      const engAudit = auditProjectKnowledge(engDir);
+      expect(engAudit.findings.some((f) => f.code === "root_doc_sprawl")).toBe(true);
+    } finally {
+      rmSync(personalDir, { recursive: true, force: true });
+      rmSync(engDir, { recursive: true, force: true });
+    }
+  });
 });
