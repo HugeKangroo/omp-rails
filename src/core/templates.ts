@@ -56,14 +56,16 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
         },
       ];
 
-    case "refactor":
+    case "refactor": {
+      const refNote = input.acceptance?.length
+        ? `\n\n最终验收标准参考（供制定改动方案覆盖，非本只读分析步的落地验收项）：\n- ${input.acceptance.join("\n- ")}`
+        : "";
       return [
         {
           id: "analyze",
           title: "影响面分析",
-          goal: `先只读分析受影响模块、调用方、边界与潜在回归点，输出简洁改动方案。\n\n目标：${fullGoal}`,
+          goal: `先只读分析受影响模块、调用方、边界与潜在回归点，输出简洁改动方案。\n\n目标：${fullGoal}${refNote}`,
           mode: "read",
-          acceptance: input.acceptance,
         },
         {
           id: "refactor",
@@ -76,14 +78,18 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           review: reviewFlag,
         },
       ];
+    }
 
     case "swarm_explore": {
       const branchGoals = (input.branches ?? []).map((b) => b.trim()).filter(Boolean).slice(0, 3);
+      const refNote = input.acceptance?.length
+        ? `\n\n最终综合标准参考（供本分支收集对应证据）：\n- ${input.acceptance.join("\n- ")}`
+        : "";
       const specs = branchGoals.length >= 2
-        ? branchGoals.map((b, idx) => `探索方向 ${idx + 1}：${b}\n\n目标：${fullGoal}`)
+        ? branchGoals.map((b, idx) => `探索方向 ${idx + 1}：${b}\n\n目标：${fullGoal}${refNote}`)
         : [
-            `方向 A（稳妥务实方案）：围绕目标提出并验证最直接、低风险的可行路径。\n\n目标：${fullGoal}`,
-            `方向 B（系统或替代方案）：围绕目标从第一性原理探索更彻底或更优的替代路径。\n\n目标：${fullGoal}`,
+            `方向 A（稳妥务实方案）：围绕目标提出并验证最直接、低风险的可行路径。\n\n目标：${fullGoal}${refNote}`,
+            `方向 B（系统或替代方案）：围绕目标从第一性原理探索更彻底或更优的替代路径。\n\n目标：${fullGoal}${refNote}`,
           ];
       const branchIds: string[] = [];
       const bMode = input.branchMode === "action" ? "action" : "read";
@@ -95,7 +101,6 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           title: `并行探索 ${idx + 1}`,
           goal: branchGoal,
           mode: bMode,
-          acceptance: input.acceptance,
         };
       });
       steps.push({

@@ -614,12 +614,14 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const toolResultHook = handlers.get("tool_result")!;
       const ctx = { cwd: nonGit, isProjectTrusted: true };
 
-      // Turn 1: editing 2 distinct files directly triggers a single non-blocking coordinator nudge:
+      // Turn 1: blocked/error edits (P2-3) are ignored; 2 real edits (including ast_edit, P1-6) trigger one-shot nudge:
       inputHook({ source: "user" }, ctx);
+      expect(toolResultHook({ toolName: "edit", input: { path: "AGENTS.md" }, isError: true, content: "blocked" }, ctx)).toBeUndefined();
+      expect(toolResultHook({ toolName: "edit", input: { path: "c.md" }, details: { __synthetic: true }, content: "skipped" }, ctx)).toBeUndefined();
       expect(toolResultHook({ toolName: "edit", input: { path: "a.md" }, content: "ok" }, ctx)).toBeUndefined();
-      const nudge2 = toolResultHook({ toolName: "edit", input: { path: "b.md" }, content: "ok" }, ctx);
+      const nudge2 = toolResultHook({ toolName: "ast_edit", input: { path: "b.md" }, content: "ok" }, ctx);
       expect(nudge2?.content?.[1]?.text).toContain("[omp-rails coordinator]");
-      expect(toolResultHook({ toolName: "edit", input: { path: "c.md" }, content: "ok" }, ctx)).toBeUndefined();
+      expect(toolResultHook({ toolName: "edit", input: { path: "d.md" }, content: "ok" }, ctx)).toBeUndefined();
 
       // Turn 2: 6 substantive direct calls (web_search/bash) trigger once on the 6th call:
       inputHook({ source: "user" }, ctx);
@@ -687,6 +689,49 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const detailRes = await tools.get("dag_control")!.execute("c-det", { action: "status", stepId: "render" }, undefined, undefined, ctx);
       expect(detailRes.content[0].text).toContain("reviewUnverified: Color mood needs human check");
       expect(detailRes.content[0].text).toContain("L1-L10 # Overview");
+
+      // P0-1: Custom multi-step DAG propagates top-level acceptance ONLY to terminal steps:
+      await tools.get("dag_run")!.execute("d-custom", {
+        goal: "Custom two-step",
+        acceptance: ["Final report verified"],
+        steps: [
+          { id: "prep", title: "Prep", goal: "Gather", mode: "read" },
+          { id: "final", title: "Final", goal: "Synthesize", mode: "read", dependsOn: ["prep"] },
+        ],
+      }, undefined, undefined, ctx);
+      const customDisk = JSON.parse(readFileSync(runStateFilePath(nonGit), "utf8"));
+      expect(customDisk.steps[0].acceptance).toBeUndefined();
+      expect(customDisk.steps[1].acceptance).toEqual(["Final report verified"]);
+      await tools.get("dag_control")!.execute("c-custom", { action: "cancel" }, undefined, undefined, ctx);
+
+      // P0-3: Host confirm dialog (ctx.ui.confirm) surfaces UNVERIFIED items from both step & integratedReview:
+      const gitDir = mkdtempSync(path.join(tmpdir(), "rails-v2-confirm-unv-"));
+      try {
+        const { repoRoot, baseCommit, candidateCommit } = initGitCandidate(gitDir, { "renders/shot.png": "png" });
+        mkdirSync(path.join(repoRoot, ".omp-rails"), { recursive: true });
+        writeFileSync(runStateFilePath(repoRoot), JSON.stringify({
+          schemaVersion: 2, revision: 1, runId: "r-unv-git", cwd: repoRoot, goal: "Visual delivery", isGitRepo: true,
+          baseCommit, candidateCommit, verifiedCandidateCommit: candidateCommit, status: "ready_to_apply",
+          integratedReview: { passed: true, verdict: "PASS", issues: [], unverified: ["Integrated visual check needed"] },
+          steps: [{
+            id: "w", title: "Render", goal: "Render", mode: "write", dependsOn: [], join: "all", status: "passed",
+            attempt: 1, commitSha: candidateCommit, changedFiles: ["renders/shot.png"], verifyRuns: [], spentUsd: 0,
+            reviewResult: { passed: true, verdict: "PASS", issues: [], unverified: ["Step lighting check needed"] },
+          }],
+          spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+        }));
+        let confirmBody = "";
+        const applyRes = await tools.get("dag_apply")!.execute("a-unv", { action: "apply" }, undefined, undefined, {
+          cwd: repoRoot, isProjectTrusted: true, hasUI: true,
+          ui: { confirm: async (_t: string, body: string) => { confirmBody = body; return false; } },
+        });
+        expect(applyRes.details?.blocked).toBe(true);
+        expect(confirmBody).toContain("待人工目检/未核验项");
+        expect(confirmBody).toContain("Step lighting check needed");
+        expect(confirmBody).toContain("Integrated visual check needed");
+      } finally {
+        rmSync(gitDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(nonGit, { recursive: true, force: true });
     }

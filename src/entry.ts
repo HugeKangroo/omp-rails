@@ -7,6 +7,7 @@ import {
 } from "./core/knowledge-audit.ts";
 import { normalizeRelPath } from "./core/paths.ts";
 import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
+import { isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "./core/tool-observation.ts";
 import type { RailsSettings } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
 import { formatReadOnlyDagSummary, syncHostStatusUi } from "./host/status-ui.ts";
@@ -16,7 +17,6 @@ import { isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { inspectGitRepo } from "./runner/worktree.ts";
 
 const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
-const DIRECT_EDIT_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "notebook_edit"]);
 const HARNESS_CLI_RE = /^\s*(?:dag_run|dag_control|dag_apply|project_audit)\b/;
 const COORD_NUDGE_TAG = "[omp-rails coordinator]";
 
@@ -44,7 +44,9 @@ function createAssistDelegationTracker(pi: any) {
     if (HARNESS_TOOL_SET.has(toolName) || (bashCmd && HARNESS_CLI_RE.test(bashCmd))) { usedHarness = true; return undefined; }
     if (usedHarness || nudged) return undefined;
     const low = toolName.toLowerCase();
-    if (DIRECT_EDIT_TOOLS.has(low)) {
+    const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
+    if (ev?.isError === true || isUnexecutedToolResult(details)) return undefined;
+    if (LOCAL_FILE_MUTATE_TOOLS.has(low)) {
       for (const p of extractDirectWritePaths(ev)) editedPaths.add(path.resolve(cwd, p));
       substantiveCalls += 1;
     } else if (!isHostReadOnlyTool(pi, toolName) || low === "web_search") {

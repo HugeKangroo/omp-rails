@@ -344,8 +344,8 @@ export class DagScheduler {
         if (err instanceof store.StaleRunStateError) { this.yieldStaleOwnership(); return; }
         if (run && this.run === run) {
           store.failRunningSteps(run, err instanceof Error ? err.message : String(err), targetStepIds);
-          if (!run.steps.some((s) => s.status === "running")) await this.finalizeIfSettled();
-          else this.persist({ background: true });
+          this.persist({ background: true });
+          await this.advanceAfterStep(run);
         }
       } finally {
         if (cancelFn) for (const k of laneKeys) if (this.laneCancels.get(k) === cancelFn) this.laneCancels.delete(k);

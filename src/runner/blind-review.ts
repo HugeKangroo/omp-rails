@@ -1,9 +1,11 @@
 import { collectGovernanceSymlinkRoots, findProjectSpecPath, isGovernanceSensitivePath, isPathSensitiveInDir } from "../core/doc-governance.ts";
-import { getRigorPolicy, modelSupportsImage, resolveModelSpec } from "../core/settings.ts";
+import { getRigorPolicy, modelSupportsImage, normalizeModelSpec, resolveExplicitModelSpec, resolveModelSpec } from "../core/settings.ts";
 import type { RailsSettings, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
-import { executeStepTurn } from "./step-executor.ts";
+import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
 
 const MAX_INLINE_WORKER_OUTPUT_CHARS = 8_000;
+const UNVERIFIED_NONE_RE = /^(?:none|n\/a|nil|nothing|无|没有|暂无|\(none\)|（无）)\.?$/i;
+const SECTION_RESET_RE = /^(?:VERDICT|ISSUES?|DEFECTS?|FINDINGS?|SUMMARY|NOTES?|PASS|FAIL)\s*[:：]/i;
 
 export function shouldTriggerBlindReview(input: {
   settings: RailsSettings;
@@ -12,23 +14,17 @@ export function shouldTriggerBlindReview(input: {
   workDir?: string;
 }): boolean {
   const policy = getRigorPolicy(input.settings.rigor);
-  if (input.step.mode !== "write") {
-    if (input.step.review === true) return true;
-    if (input.step.review === false) return false;
-    return policy.blindReviewMode === "always" || Boolean(input.step.acceptance?.length);
+  if (input.step.review === true || policy.blindReviewMode === "always") return true;
+  if (input.step.mode === "write" && input.changedFiles.length > 0) {
+    const roots = input.workDir ? collectGovernanceSymlinkRoots(input.workDir) : [];
+    const hasSensitive = input.changedFiles.some((f) =>
+      input.workDir ? isPathSensitiveInDir(input.workDir, f, roots) : isGovernanceSensitivePath(f),
+    );
+    if (hasSensitive) return true;
   }
-  if (input.changedFiles.length === 0) {
-    return input.step.review === true || policy.blindReviewMode === "always" || Boolean(input.step.acceptance?.length);
-  }
-  if (input.step.review === true) return true;
-  if (policy.blindReviewMode === "always") return true;
-  const roots = input.workDir ? collectGovernanceSymlinkRoots(input.workDir) : [];
-  const hasSensitive = input.changedFiles.some((f) =>
-    input.workDir ? isPathSensitiveInDir(input.workDir, f, roots) : isGovernanceSensitivePath(f),
-  );
-  if (hasSensitive) return true;
   if (input.step.review === false) return false;
-  return input.settings.rigor === "balanced" && input.changedFiles.length >= 3;
+  if (input.step.acceptance?.length) return true;
+  return input.step.mode === "write" && input.settings.rigor === "balanced" && input.changedFiles.length >= 3;
 }
 
 function stripMarkdownDecorators(line: string): string {
@@ -42,48 +38,37 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   }
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const cleanedLines = lines.map(stripMarkdownDecorators);
-  const explicitMatches = cleanedLines.filter((l) => /^VERDICT\s*:\s*(?:PASS|FAIL)\b/i.test(l));
+  const explicitMatches = cleanedLines.filter((l) => /^VERDICT\s*[:：]\s*(?:PASS|FAIL)\b/i.test(l));
   const standaloneMatches = cleanedLines.filter((l) => /^(?:PASS|FAIL)$/i.test(l));
   const failLineMatches = cleanedLines.filter((l) => /^FAIL(?:\s*$|\s*[:：—–-]\s+)/i.test(l));
   const allVerdicts = [...explicitMatches, ...standaloneMatches, ...failLineMatches];
-  const hasAnyFail = allVerdicts.some((l) => /^(?:VERDICT\s*:\s*)?FAIL\b/i.test(l));
-  const hasAnyPass = allVerdicts.some((l) => /^(?:VERDICT\s*:\s*)?PASS\b/i.test(l));
+  const hasAnyFail = allVerdicts.some((l) => /^(?:VERDICT\s*[:：]\s*)?FAIL\b/i.test(l));
+  const hasAnyPass = allVerdicts.some((l) => /^(?:VERDICT\s*[:：]\s*)?PASS\b/i.test(l));
   const verdictLine = (hasAnyFail && hasAnyPass)
     ? "盲审结论存在矛盾 (PASS/FAIL)"
     : (explicitMatches.at(-1) ?? standaloneMatches.at(-1) ?? cleanedLines[0]!);
 
   const isExactPass = !hasAnyFail
-    && /^(?:VERDICT\s*:\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(verdictLine)
+    && /^(?:VERDICT\s*[:：]\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(verdictLine)
     && !/\bFAIL\b/i.test(verdictLine);
 
   const issues: string[] = [];
   const unverified: string[] = [];
   let inUnverified = false;
+  const pushUnv = (raw: string): void => { const v = raw.trim(); if (v && !UNVERIFIED_NONE_RE.test(v)) unverified.push(v); };
   for (const rawLine of lines) {
     const cleaned = stripMarkdownDecorators(rawLine);
     const unvMatch = /^UNVERIFIED\s*[:：]\s*(.*)$/i.exec(cleaned);
-    if (unvMatch) {
-      inUnverified = true;
-      if (unvMatch[1]?.trim()) unverified.push(unvMatch[1].trim());
-      continue;
-    }
-    if (/^VERDICT\s*:/i.test(cleaned)) { inUnverified = false; continue; }
+    if (unvMatch) { inUnverified = true; pushUnv(unvMatch[1] ?? ""); continue; }
+    if (/^#{1,4}\s+/.test(rawLine) || SECTION_RESET_RE.test(cleaned)) { inUnverified = false; continue; }
     if (/^[-*•]\s+/.test(rawLine) || /^\d+\.\s+/.test(rawLine)) {
       const item = rawLine.replace(/^(?:[-*•]|\d+\.)\s+/, "").trim();
-      if (!item) continue;
-      if (inUnverified) unverified.push(item);
-      else issues.push(item);
-    }
+      if (item) { if (inUnverified) pushUnv(item); else issues.push(item); }
+    } else if (inUnverified) pushUnv(cleaned);
   }
-
   const unvField = unverified.length > 0 ? { unverified } : {};
   if (isExactPass) return { passed: true, verdict: verdictLine, issues: [], ...unvField };
-  return {
-    passed: false,
-    verdict: verdictLine,
-    issues: issues.length > 0 ? issues : [text.slice(0, 400)],
-    ...unvField,
-  };
+  return { passed: false, verdict: verdictLine, issues: issues.length > 0 ? issues : [text.slice(0, 400)], ...unvField };
 }
 
 export function selectBlindReviewModelSpec(input: {
@@ -91,13 +76,14 @@ export function selectBlindReviewModelSpec(input: {
   settings: RailsSettings;
   hostCtx: any;
   ompSettings?: { getModelRole?: (role: string) => string | undefined };
+  primaryModelSpec?: string;
 }): { modelSpec?: string; visionCapable?: boolean } {
   if (!input.hasVisualArtifacts) return {};
-  const primary = resolveModelSpec(input.settings.brainModel, input.hostCtx, input.ompSettings);
+  const primary = resolveModelSpec(input.primaryModelSpec ?? input.settings.brainModel, input.hostCtx, input.ompSettings);
   const primaryCap = modelSupportsImage(primary.model);
   if (primaryCap !== false) return { visionCapable: primaryCap };
-  const vision = resolveModelSpec("@vision", input.hostCtx, input.ompSettings);
-  if (modelSupportsImage(vision.model) === true) return { modelSpec: "@vision", visionCapable: true };
+  const vision = resolveExplicitModelSpec("@vision", input.hostCtx, input.ompSettings);
+  if (vision && modelSupportsImage(vision.model) === true) return { modelSpec: "@vision", visionCapable: true };
   return { visionCapable: false };
 }
 
@@ -182,11 +168,11 @@ export function buildBlindReviewGoal(input: {
 
 export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }> {
   const specPath = findProjectSpecPath(input.workDir);
+  const reviewerSpec = await resolveNativeAgentSpec({ pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: "reviewer", projectOnly: true });
+  const rawCustomModel = reviewerSpec && reviewerSpec.source !== "bundled" ? (Array.isArray(reviewerSpec.model) ? reviewerSpec.model[0] : reviewerSpec.model) : undefined;
   const routing = selectBlindReviewModelSpec({
-    hasVisualArtifacts: Boolean(input.artifacts?.visual?.length),
-    settings: input.settings,
-    hostCtx: input.hostCtx,
-    ompSettings: input.pi?.pi?.settings,
+    hasVisualArtifacts: Boolean(input.artifacts?.visual?.length), settings: input.settings,
+    hostCtx: input.hostCtx, ompSettings: input.pi?.pi?.settings, primaryModelSpec: normalizeModelSpec(rawCustomModel) ?? input.settings.brainModel,
   });
   const reviewStep: StepState = {
     id: `${input.step.id}-review`, title: `${input.step.title} 独立复核`,
@@ -208,5 +194,13 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
       usage: turn.usage, infraError: true,
     };
   }
-  return { result: parseBlindReviewVerdict(turn.assistantText), usage: turn.usage };
+  const result = parseBlindReviewVerdict(turn.assistantText);
+  if (routing.visionCapable === false && input.artifacts?.visual?.length) {
+    const merged = [...(result.unverified ?? [])];
+    for (const p of input.artifacts.visual) {
+      if (!merged.some((item) => item.includes(p))) merged.push(`视觉产物 ${p} 未经多模态视觉模型目检，需人工核验`);
+    }
+    if (merged.length > 0) result.unverified = merged;
+  }
+  return { result, usage: turn.usage };
 }

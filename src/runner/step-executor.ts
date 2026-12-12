@@ -1,5 +1,6 @@
 import { appendLoopGuardNotice, StageLoopGuard } from "../core/loop-guard.ts";
 import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
+import { LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
 import type { RailsSettings, StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
   appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
@@ -10,8 +11,6 @@ export {
   appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
   type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult,
 };
-
-const LOCAL_FILE_WRITE_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "notebook_edit"]);
 
 export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
 
@@ -123,7 +122,7 @@ export async function applyChildToolScope(
   const filterMode = (list: readonly string[]): string[] =>
     mode === "read"
       ? list.filter((t) => isHostReadOnlyTool(pi, t))
-      : (mode === "action" ? list.filter((t) => !LOCAL_FILE_WRITE_TOOLS.has(t.toLowerCase())) : [...list]);
+      : (mode === "action" ? list.filter((t) => !LOCAL_FILE_MUTATE_TOOLS.has(t.toLowerCase())) : [...list]);
   const declared = agentSpec?.tools?.length ? agentSpec.tools.filter((t) => allMounted.has(t)) : [];
   const scoped = declared.length > 0 ? filterMode(declared) : [];
   let desired = scoped.length > 0 ? scoped : filterMode(baseActive);
@@ -163,7 +162,7 @@ function buildLoopGuardExtension(rigor: RailsSettings["rigor"], mode: StepMode, 
     if (mode === "action") {
       childPi.on("tool_call", (ev: any) => {
         const name = String(ev?.toolName ?? "").toLowerCase();
-        if (!LOCAL_FILE_WRITE_TOOLS.has(name)) return undefined;
+        if (!LOCAL_FILE_MUTATE_TOOLS.has(name)) return undefined;
         return { block: true, reason: `当前步骤为 mode="action"（不改本地文件），已阻止 ${ev.toolName}；如需改本地文件请改用 mode="write" 或在主会话修改。` };
       });
     }

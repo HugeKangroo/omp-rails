@@ -2,7 +2,7 @@ import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowl
 import { expandTemplateSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
+import { formatBudgetPauseQuestion, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 import { inspectGitRepo } from "../runner/worktree.ts";
 import { formatFileList, resolveVerifiedBudgetAnswer } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
@@ -118,6 +118,10 @@ function formatCompactStatus(run: RunState): string {
     if (s.summary && !s.decision && !s.error) bits.push(`summary="${s.summary.slice(0, 240)}"`);
     lines.push(`- ${bits.join(" | ")}`);
   }
+  if (run.integratedReview) {
+    const unv = run.integratedReview.unverified?.length ? `(+${run.integratedReview.unverified.length} unverified)` : "";
+    lines.push(`integratedReview=${run.integratedReview.passed ? "PASS" : "FAIL"}${unv}`);
+  }
   if (run.budgetPaused) lines.push(`budgetPaused: ${formatBudgetPauseQuestion(run)} [选项: 继续执行 / 停止并保留已完成结果]`);
   if (run.error) lines.push(`runError: ${run.error}`);
   return lines.join("\n");
@@ -139,8 +143,8 @@ function formatStepDetail(run: RunState, step: StepState): string {
     if (step.reviewResult.issues.length > 0) lines.push(`reviewIssues: ${step.reviewResult.issues.join("; ")}`);
     if (step.reviewResult.unverified?.length) lines.push(`reviewUnverified: ${step.reviewResult.unverified.join("; ")}`);
   }
-  if (step.artifacts?.visual?.length) lines.push(`visualArtifacts: ${formatFileList(step.artifacts.visual, 12)}`);
-  if (step.artifacts?.media3d?.length) lines.push(`media3dArtifacts: ${formatFileList(step.artifacts.media3d, 12)}`);
+  if (step.artifacts?.visual?.length) lines.push(`visualArtifacts: ${formatFileList(resolveDisplayArtifactPaths(run, step, step.artifacts.visual), 12)}`);
+  if (step.artifacts?.media3d?.length) lines.push(`media3dArtifacts: ${formatFileList(resolveDisplayArtifactPaths(run, step, step.artifacts.media3d), 12)}`);
   if (step.decision) lines.push(`decision: ${step.decision.question}${step.decision.options?.length ? ` | options=[${step.decision.options.join(" | ")}]` : ""}`);
   if (step.conflictFiles?.length) lines.push(`conflicts: ${step.conflictFiles.join(", ")}`);
   if (step.reportPath) lines.push(`reportPath: ${step.reportPath}`);
@@ -195,11 +199,14 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       const branches = cleanArr(params?.branches);
       const context = typeof params?.context === "string" ? params.context : undefined;
       const steps = parsedSteps.steps
-        ? parsedSteps.steps.map((s) => ({
-            ...s,
-            ...(s.mode !== "read" && verify && !cleanArr(s.verify) ? { verify } : {}),
-            ...(acceptance && !cleanArr(s.acceptance) ? { acceptance } : {}),
-          }))
+        ? (() => {
+            const referenced = new Set(parsedSteps.steps.flatMap((s) => s.dependsOn ?? []));
+            return parsedSteps.steps.map((s) => ({
+              ...s,
+              ...(s.mode !== "read" && verify && !cleanArr(s.verify) ? { verify } : {}),
+              ...(!referenced.has(s.id) && acceptance && !cleanArr(s.acceptance) ? { acceptance } : {}),
+            }));
+          })()
         : expandTemplateSteps({
             template: template!, goal, context, rigor: settings.rigor, acceptance, verify, branches,
             branchMode: parsedBranchMode.value,

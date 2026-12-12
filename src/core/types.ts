@@ -117,6 +117,7 @@ export interface RunState {
   createdAt: number;
   updatedAt: number;
   summary?: string;
+  integratedReview?: StepReviewResult;
   error?: string;
   appliedFiles?: string[];
 }

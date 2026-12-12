@@ -4,9 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_SETTINGS, isHostReadOnlyTool } from "../../src/core/settings.ts";
-import { buildBlindReviewGoal, parseBlindReviewVerdict, selectBlindReviewModelSpec, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
+import { buildBlindReviewGoal, parseBlindReviewVerdict, runBlindReview, selectBlindReviewModelSpec, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
+import { formatDeliveryReport, formatStepLaneDelivery, needsCandidateVerificationOrRebuild, resolveDisplayArtifactPaths } from "../../src/runner/run-store.ts";
 import { appendStepSystemPrompt, applyChildToolScope, buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, executeStepTurn, pickModelSpec, resolveNativeAgentSpec } from "../../src/runner/step-executor.ts";
 
 function initTempGitRepo(prefix: string): string {
@@ -2573,7 +2574,11 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step: { ...baseAction, acceptance: ["English only"] }, changedFiles: [] })).toBe(true);
       expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, step: { ...baseRead, review: true }, changedFiles: [] })).toBe(true);
       expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "strict" }, step: baseRead, changedFiles: [] })).toBe(true);
-      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "strict" }, step: { ...baseRead, review: false }, changedFiles: [] })).toBe(false);
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "strict" }, step: { ...baseRead, review: false }, changedFiles: [] })).toBe(true);
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step: { ...baseRead, acceptance: ["Must cite"], review: false }, changedFiles: [] })).toBe(false);
+      const baseWrite: any = { ...baseRead, id: "w", mode: "write", acceptance: ["Export refreshToken()"] };
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step: baseWrite, changedFiles: ["src/a.ts"] })).toBe(true);
+      expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, step: baseWrite, changedFiles: ["src/a.ts", "src/b.ts"] })).toBe(true);
 
       // buildBlindReviewGoal includes Worker deliverable/report (with reportPath note if >8000 chars) and omits Diff patch for non-write:
       const longOut = "A".repeat(8_200);
@@ -2826,6 +2831,262 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(reloaded.steps[1]!.reviewResult?.unverified).toEqual(["Aesthetic warmth requires human visual check"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces 3597ee3 audit fixes: P0-3 deterministic vision UNVERIFIED & integrated unverified, P1-1..P1-10 & P2-1/P2-4/P2-5", async () => {
+    // P1-9: parseBlindReviewVerdict handles full-width VERDICT：PASS, UNVERIFIED: None/无, plain prose, and section resets:
+    expect(parseBlindReviewVerdict("VERDICT：PASS\n一切正常。\nUNVERIFIED：无").passed).toBe(true);
+    expect(parseBlindReviewVerdict("VERDICT：PASS\n一切正常。\nUNVERIFIED：无").unverified).toBeUndefined();
+    expect(parseBlindReviewVerdict("VERDICT: PASS\nOK.\nUNVERIFIED: None").unverified).toBeUndefined();
+    const proseUnv = parseBlindReviewVerdict("VERDICT: PASS\nOK.\nUNVERIFIED:\nVisual lighting needs human check");
+    expect(proseUnv.unverified).toEqual(["Visual lighting needs human check"]);
+    const resetAfterUnv = parseBlindReviewVerdict(
+      "VERDICT: FAIL\nUNVERIFIED:\n- Aesthetic look\nIssues:\n- Broken link in README.md",
+    );
+    expect(resetAfterUnv.passed).toBe(false);
+    expect(resetAfterUnv.unverified).toEqual(["Aesthetic look"]);
+    expect(resetAfterUnv.issues).toEqual(["Broken link in README.md"]);
+
+    // P1-6: action mode strips & blocks ast_edit:
+    let actionTools: string[] = [];
+    await applyChildToolScope(
+      {
+        getActiveToolNames: () => ["read", "bash", "eval", "ast_edit", "write", "need_decision"],
+        setActiveToolsByName: async (names: string[]) => { actionTools = names; },
+      },
+      {},
+      "action",
+      null,
+      true,
+    );
+    expect(actionTools).not.toContain("ast_edit");
+    expect(actionTools).not.toContain("write");
+    expect(actionTools).toContain("eval");
+
+    // P0-3 & P1-10: runBlindReview deterministically enforces UNVERIFIED when text-only reviewer.md has no @vision fallback:
+    const revDir = mkdtempSync(path.join(tmpdir(), "rails-v2-vision-enforced-"));
+    try {
+      const textOnlyModel = { provider: "p", id: "text-only", input: ["text"] };
+      const multiModel = { provider: "p", id: "multi", input: ["text", "image"] };
+      let capturedReviewModel: any;
+      const fakePi = {
+        pi: {
+          discoverAgents: async () => ({ agents: [{ name: "reviewer", source: "project", model: "p/text-only" }] }),
+          settings: { getModelRole: () => undefined },
+          createAgentSession: async (opts: any) => {
+            capturedReviewModel = opts.model;
+            return {
+              session: {
+                messages: [{ role: "assistant", content: "VERDICT: PASS\nText checks passed." }],
+                subscribe: () => () => undefined,
+                prompt: async () => undefined,
+                abort: async () => undefined,
+                dispose: async () => undefined,
+              },
+            };
+          },
+        },
+      };
+      const stepObj: any = { id: "r", title: "Render", goal: "Render shot", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+      const br = await runBlindReview({
+        pi: fakePi,
+        hostCtx: { model: multiModel, modelRegistry: { getAll: () => [multiModel, textOnlyModel] } },
+        settings: DEFAULT_SETTINGS,
+        step: stepObj,
+        workDir: revDir,
+        repoRoot: revDir,
+        isProjectTrusted: true,
+        artifacts: { visual: ["renders/shot.png"] },
+        verifyRuns: [],
+      });
+      expect(capturedReviewModel).toEqual(textOnlyModel);
+      expect(br.result.passed).toBe(true);
+      expect(br.result.unverified?.some((u) => u.includes("renders/shot.png"))).toBe(true);
+    } finally {
+      rmSync(revDir, { recursive: true, force: true });
+    }
+
+    // P1-2: launcher.launch failure in multi-step DAG fails cleanly instead of deadlocking in running:
+    const deadDir = mkdtempSync(path.join(tmpdir(), "rails-v2-p12-"));
+    try {
+      const sDead = new DagScheduler();
+      sDead.startRun({
+        cwd: deadDir,
+        goal: "Launch failure",
+        steps: [
+          { id: "a", title: "A", goal: "A", mode: "read" },
+          { id: "b", title: "B", goal: "B", mode: "read", dependsOn: ["a"] },
+        ],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          launcher: { launch: async () => { throw new Error("Agent Hub unavailable"); } },
+        },
+      });
+      await sDead.waitForIdle();
+      expect(sDead.getRun()!.status).toBe("failed");
+      expect(sDead.getRun()!.steps[0]!.status).toBe("failed");
+      expect(sDead.getRun()!.steps[1]!.status).toBe("skipped");
+    } finally {
+      rmSync(deadDir, { recursive: true, force: true });
+    }
+
+    // P1-3 & P2-1 (needsCandidateVerificationOrRebuild): parallel waiting_decision + passed sibling does NOT report still running:
+    const mockWaitRun: any = {
+      runId: "r-p13", cwd: "/tmp", goal: "Parallel", isGitRepo: true, status: "waiting_decision",
+      steps: [
+        { id: "p1", title: "P1", goal: "P1", mode: "read", dependsOn: [], join: "all", status: "waiting_decision", decision: { question: "Pick style?", askedAt: 1 }, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        { id: "p2", title: "P2", goal: "P2", mode: "write", dependsOn: [], join: "all", status: "passed", commitSha: "abc123", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 },
+        { id: "join", title: "Join", goal: "Join", mode: "read", dependsOn: ["p1", "p2"], join: "all", status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+      ],
+      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+    };
+    const laneMsg = formatStepLaneDelivery(mockWaitRun, mockWaitRun.steps[1]);
+    expect(laneMsg).not.toContain("其余分支仍在后台运行");
+    expect(laneMsg).toContain("Pick style?");
+    expect(needsCandidateVerificationOrRebuild(mockWaitRun)).toBe(false);
+
+    // P1-4: Stale reportPath/reportToc/artifacts from failed attempt 1 do NOT leak into attempt 2:
+    const retryDir = mkdtempSync(path.join(tmpdir(), "rails-v2-p14-"));
+    try {
+      mkdirSync(path.join(retryDir, "renders"), { recursive: true });
+      writeFileSync(path.join(retryDir, "renders", "old.png"), "png");
+      let attemptN = 0;
+      const seenReviewMeta: Array<{ reportPath?: string; artifacts?: any }> = [];
+      const sRetry = new DagScheduler();
+      sRetry.startRun({
+        cwd: retryDir,
+        goal: "Retry clean state",
+        steps: [{ id: "step", title: "Step", goal: "Produce clean answer", mode: "read", review: true }],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async () => {
+            attemptN += 1;
+            if (attemptN === 1) {
+              return { outcome: "done", assistantText: `# Bad Attempt\nSee \`renders/old.png\`.\n${"x".repeat(8_200)}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            }
+            return { outcome: "done", assistantText: "Clean concise text answer.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async ({ reportPath, artifacts }) => {
+            seenReviewMeta.push({ reportPath, artifacts });
+            return {
+              result: parseBlindReviewVerdict(attemptN === 1 ? "VERDICT: FAIL\n- Too noisy" : "VERDICT: PASS\nClean."),
+              usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+            };
+          },
+        },
+      });
+      await sRetry.waitForIdle();
+      expect(seenReviewMeta[0]!.reportPath).toBeTruthy();
+      expect(seenReviewMeta[0]!.artifacts?.visual).toEqual(["renders/old.png"]);
+      expect(seenReviewMeta[1]!.reportPath).toBeUndefined();
+      expect(seenReviewMeta[1]!.artifacts).toBeUndefined();
+      expect(sRetry.getRun()!.steps[0]!.reportPath).toBeUndefined();
+      expect(sRetry.getRun()!.steps[0]!.artifacts).toBeUndefined();
+    } finally {
+      rmSync(retryDir, { recursive: true, force: true });
+    }
+
+    // P1-1, P0-3 (integrated unverified), P1-8 (worktree preview path), P2-1 (extend on failed) & P2-4 (first_pass shared sibling) in real Git repo:
+    const repo = initTempGitRepo("rails-v2-p11-git-");
+    try {
+      const sGit = new DagScheduler();
+      let actionWorkDir = "";
+      let write2WorkDir = "";
+      sGit.startRun({
+        cwd: repo,
+        goal: "Write then action preview then integrated review",
+        steps: [
+          { id: "w1", title: "W1", goal: "Write f1", mode: "write", review: false },
+          { id: "w2", title: "W2", goal: "Write preview", mode: "write", dependsOn: ["w1"], review: false },
+          { id: "act", title: "Preview Action", goal: "Run browser cache", mode: "action", dependsOn: ["w2"], review: false },
+        ],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "strict" },
+          executeTurn: async ({ step, workDir }) => {
+            if (step.id === "w1") {
+              writeFileSync(path.join(workDir, "f1.txt"), "one\n");
+              return { outcome: "done", assistantText: "Wrote f1.txt", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            }
+            if (step.id === "w2") {
+              write2WorkDir = workDir;
+              mkdirSync(path.join(workDir, "renders"), { recursive: true });
+              writeFileSync(path.join(workDir, "renders", "shot.png"), "png");
+              return { outcome: "done", assistantText: "Wrote renders/shot.png", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            }
+            actionWorkDir = workDir;
+            writeFileSync(path.join(workDir, "runtime-cache.tmp"), "dirty-cache");
+            return { outcome: "done", assistantText: "Preview inspected.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async ({ step }) => ({
+            result: parseBlindReviewVerdict(
+              step.id === "_integrate"
+                ? "VERDICT: PASS\nIntegrated ok.\nUNVERIFIED:\n- Visual framing of renders/shot.png needs human check"
+                : "VERDICT: PASS\nStep ok.",
+            ),
+            usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+          }),
+        },
+      });
+      await sGit.waitForIdle();
+      const ready = sGit.getRun()!;
+      expect(ready.status).toBe("ready_to_apply");
+      expect(actionWorkDir).not.toBe(write2WorkDir);
+      expect(ready.integratedReview?.unverified).toEqual(["Visual framing of renders/shot.png needs human check"]);
+      const delivery = formatDeliveryReport(ready);
+      expect(delivery).toContain("集成复核待人工目检/未核验项：Visual framing of renders/shot.png needs human check");
+      const disp = resolveDisplayArtifactPaths(ready, ready.steps[1]!, ["renders/shot.png"]);
+      expect(disp[0]).toContain(path.join(ready.candidateWorktree!, "renders/shot.png"));
+      await sGit.discardRun();
+
+      // P2-1: extendRun on non-conflict failed run reaches ready_to_apply once recovery step passes:
+      const sExtFail = new DagScheduler();
+      const extRt = {
+        isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.id === "bad") return { outcome: "error" as const, assistantText: "", error: "boom", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          writeFileSync(path.join(workDir, "recovered.txt"), "ok\n");
+          return { outcome: "done" as const, assistantText: "Recovered.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sExtFail.startRun({ cwd: repo, goal: "Fail then recover", steps: [{ id: "bad", title: "Bad", goal: "Fail", mode: "read" }], runtime: extRt });
+      await sExtFail.waitForIdle();
+      expect(sExtFail.getRun()!.status).toBe("failed");
+      sExtFail.extendRun([{ id: "recover", title: "Recover", goal: "Write recovered.txt", mode: "write", review: false }], extRt);
+      await sExtFail.waitForIdle();
+      expect(sExtFail.getRun()!.status).toBe("ready_to_apply");
+      await sExtFail.discardRun();
+
+      // P2-4: first_pass with shared sibling feeds ONLY winnerStepId into upstreamSummaries:
+      let pickUpstreamIds: string[] = [];
+      const sFp = new DagScheduler();
+      sFp.startRun({
+        cwd: repo,
+        goal: "Shared first_pass",
+        steps: [
+          { id: "fast", title: "Fast", goal: "Fast", mode: "read" },
+          { id: "slow", title: "Slow", goal: "Slow", mode: "read" },
+          { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["fast", "slow"], join: "first_pass" },
+          { id: "keepSlow", title: "KeepSlow", goal: "Needs slow", mode: "read", dependsOn: ["slow"] },
+        ],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, upstreamSummaries }) => {
+            if (step.id === "slow") await new Promise((r) => setTimeout(r, 30));
+            if (step.id === "pick") pickUpstreamIds = upstreamSummaries.map((u) => u.id);
+            return { outcome: "done", assistantText: `${step.id} done`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sFp.waitForIdle();
+      expect(pickUpstreamIds).toEqual(["fast"]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 });

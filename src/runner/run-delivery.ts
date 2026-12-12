@@ -1,6 +1,7 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { collectTerminalWriteSteps, projectRunStatus } from "../core/dag-graph.ts";
-import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
+import { classifyDeliverableArtifacts, extractMarkdownToc } from "../core/deliverable.ts";
 import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { invalidateKnowledgeAuditCache } from "../core/knowledge-audit.ts";
 import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
@@ -10,6 +11,7 @@ import {
   capturePreApplyBackups, listUnrestorableUndoFiles, parentEscapesWorkspace, removeUndoRecord,
   restoreLastApplyUndo, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
+import { SAFE_RUN_ID_RE } from "./run-lock.ts";
 import {
   clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, isRunActive,
 } from "./run-store.ts";
@@ -20,7 +22,7 @@ import {
 } from "./worktree.ts";
 
 export interface ApplyPreviewResult { run: RunState; preview: CandidatePreview | null; governance: GovernanceHighlight; unrestorableFiles: string[]; }
-export interface IntegratedVerifyResult { ok: boolean; reason?: string; budgetPaused?: boolean; }
+export interface IntegratedVerifyResult { ok: boolean; reason?: string; budgetPaused?: boolean; reviewResult?: StepReviewResult; }
 
 function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string, fullChanged: readonly string[]): boolean {
   if (!run.baseCommit) return false;
@@ -98,8 +100,19 @@ export interface IntegratedVerifyOptions {
   verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
   reviewStep?: (input: {
     step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string; truncated?: boolean;
-    workerOutput?: string; artifacts?: StepArtifacts; signal?: AbortSignal;
+    workerOutput?: string; reportPath?: string; reportToc?: readonly string[]; artifacts?: StepArtifacts; signal?: AbortSignal;
   }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
+}
+
+function offloadIntegratedOutput(runId: string, cwd: string, text: string): { reportPath?: string; reportToc?: string[] } {
+  if (text.length <= 8_000 || !SAFE_RUN_ID_RE.test(runId)) return {};
+  const abs = path.join(cwd, ".omp-rails", "reports", runId, "_integrate.md");
+  try {
+    mkdirSync(path.dirname(abs), { recursive: true });
+    writeFileSync(abs, text, "utf8");
+    const toc = extractMarkdownToc(text);
+    return { reportPath: abs, ...(toc.length > 0 ? { reportToc: toc } : {}) };
+  } catch (err) { void err; return {}; }
 }
 
 async function maybeReviewIntegratedCandidate(
@@ -130,23 +143,26 @@ async function maybeReviewIntegratedCandidate(
   if (run.maxCostUsd > 0 && run.spentUsd >= run.maxCostUsd) return { ok: false, budgetPaused: true };
   const workerOutput = passedWrites
     .filter((s) => s.summary?.trim())
-    .map((s) => `[${s.id}] ${s.title}:\n${s.summary!.trim()}`)
+    .map((s) => `[${s.id}] ${s.title}:\n${s.summary!.trim()}${s.reportToc?.length ? `\nOutline (TOC): ${s.reportToc.join(" | ")}` : ""}`)
     .join("\n\n");
+  const offloaded = offloadIntegratedOutput(run.runId, run.cwd, workerOutput);
   const artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
   const diff = buildCandidatePreview(run.cwd, run.baseCommit!, run.candidateCommit!);
+  const common = {
+    step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch,
+    truncated: diff.truncated, ...(workerOutput ? { workerOutput } : {}), ...offloaded,
+    ...(artifacts ? { artifacts } : {}), signal: options.signal,
+  };
   const rev = options.reviewStep
-    ? await options.reviewStep({
-        step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch,
-        truncated: diff.truncated, ...(workerOutput ? { workerOutput } : {}), ...(artifacts ? { artifacts } : {}), signal: options.signal,
-      })
+    ? await options.reviewStep(common)
     : await runBlindReview({
-        pi: options.pi, hostCtx: options.hostCtx, settings: effectiveSettings, step: synthStep, workDir: verifyDir,
-        repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted,
-        diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated,
-        ...(workerOutput ? { workerOutput } : {}), ...(artifacts ? { artifacts } : {}), verifyRuns, signal: options.signal,
+        ...common, pi: options.pi, hostCtx: options.hostCtx, settings: effectiveSettings,
+        launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted, verifyRuns,
       });
   run.spentUsd += rev.usage.costUsd;
-  return rev.result.passed ? { ok: true } : { ok: false, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
+  return rev.result.passed
+    ? { ok: true, reviewResult: rev.result }
+    : { ok: false, reviewResult: rev.result, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
 }
 
 export async function verifyIntegratedCandidate(run: RunState, options: IntegratedVerifyOptions): Promise<IntegratedVerifyResult> {
@@ -158,7 +174,9 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   const extraCommands = [...new Set(passedWrites.flatMap((s) => s.verify ?? []))];
   const maxExtraRules = Math.max(25, passedWrites.length * 5);
   const configCwd = run.launchCwd ?? run.cwd;
-  let verifyDir = run.candidateWorktree && existsSync(run.candidateWorktree) ? run.candidateWorktree : "";
+  let verifyDir = run.candidateWorktree && existsSync(run.candidateWorktree) && isWorktreeCleanAt(run.candidateWorktree, run.candidateCommit)
+    ? run.candidateWorktree
+    : "";
   let tempWt: { worktreePath: string; branchName: string } | null = null;
   if (!verifyDir) {
     const wt = createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId: "_verify", baseCommit: run.candidateCommit });
@@ -203,11 +221,11 @@ export function cleanupStepWorktreeHandles(run: RunState, handles: readonly { wo
 }
 
 export function applyIntegratedVerifyOutcome(run: RunState, expectedCandidate: string, check: IntegratedVerifyResult): void {
-  if (check.ok) { run.verifiedCandidateCommit = expectedCandidate; run.status = "ready_to_apply"; run.error = undefined; }
+  if (check.ok) { run.verifiedCandidateCommit = expectedCandidate; run.integratedReview = check.reviewResult; run.status = "ready_to_apply"; run.error = undefined; }
   else if (check.budgetPaused) { run.budgetPaused = true; run.status = "waiting_decision"; run.error = undefined; }
   else {
     if (run.candidateBranch?.endsWith("/_integrate")) removeStepWorktree(run.cwd, run.candidateWorktree, run.candidateBranch);
-    clearRunCandidate(run); run.status = "failed"; run.error = check.reason ?? "集成复验失败。";
+    clearRunCandidate(run); run.integratedReview = check.reviewResult; run.status = "failed"; run.error = check.reason ?? "集成复验失败。";
   }
   run.summary = formatDeliveryReport(run);
 }

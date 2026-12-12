@@ -490,5 +490,30 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
     const mcpNudge = mcpGuard.observeToolResult({ toolName: "mcp_blender_scene", input: { id: "main" }, content: "{}" });
     expect(mcpNudge.severity).toBe("nudge");
     expect(mcpNudge.kind).toBe("redundant_read_loop");
+
+    // P1-5: Long scripts sharing >=160-char preamble do NOT collide, stateful pagination with changing output does NOT false-trip, and patch/notebook_edit reset read loops:
+    const longGuard = new StageLoopGuard({ repeatThreshold: 3 });
+    const preamble = "import bpy\n" + "# setup camera lighting scene material pipeline ".repeat(4);
+    for (let i = 0; i < 4; i += 1) {
+      expect(longGuard.observeToolResult({ toolName: "eval", input: { code: `${preamble}\nrender(${i})` }, content: "ok" }).severity).toBe("none");
+    }
+    const pageGuard = new StageLoopGuard({ repeatThreshold: 3 });
+    for (let p = 1; p <= 5; p += 1) {
+      expect(pageGuard.observeToolResult({ toolName: "browser_click", input: { selector: ".next" }, content: `navigated page ${p}` }).severity).toBe("none");
+      expect(pageGuard.observeToolResult({ toolName: "browser_screenshot", input: {}, content: `shot-${p}.png` }).severity).toBe("none");
+    }
+    const patchGuard = new StageLoopGuard({ repeatThreshold: 3 });
+    for (let i = 0; i < 4; i += 1) {
+      expect(patchGuard.observeToolResult({ toolName: "patch", input: { path: "a.ts", patch: "@@..." }, content: "patched" }).severity).toBe("none");
+    }
+
+    // P1-10: Comma-separated role fallback lists try subsequent available entries:
+    const fallbackModel = { provider: "google", id: "gemini-2.5-pro", input: ["text", "image"] };
+    const resolvedFallback = resolveModelSpec(
+      "@vision",
+      { model: { provider: "p", id: "text-only", input: ["text"] }, modelRegistry: { getAvailable: () => [fallbackModel] } },
+      { getModelRole: (r) => (r === "vision" ? "openai/unavailable-gpt-4o, google/gemini-2.5-pro" : undefined) },
+    );
+    expect(resolvedFallback.model).toEqual(fallbackModel);
   });
 });

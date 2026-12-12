@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { extractMarkdownToc } from "../core/deliverable.ts";
 import {
@@ -170,10 +170,14 @@ export function failRunningSteps(run: RunState, message: string, targetStepIds?:
 }
 
 export function appendExtendedSteps(run: RunState, additions: readonly StepInput[]): void {
+  const wasFailed = run.status === "failed", prevCount = run.steps.length;
   const hadConflictError = Boolean(run.error?.includes("冲突") || run.steps.some((s) => s.conflictFiles?.length));
-  const prevCount = run.steps.length;
   run.steps = extendDagSteps(run.steps, additions);
   if (hadConflictError) markConflictResolveSteps(run, prevCount);
+  if (wasFailed) {
+    const addedDeps = new Set(additions.flatMap((a) => a.dependsOn ?? []));
+    for (const p of run.steps.slice(0, prevCount)) if (p.status === "failed" && !addedDeps.has(p.id)) p.supersededByFirstPass = true;
+  }
   clearRunCandidate(run); run.error = undefined; run.ownerPid = process.pid; run.status = "running";
 }
 
@@ -204,7 +208,8 @@ export function markConflictResolveSteps(run: RunState, fromIndex: number): void
 }
 
 export function clearRunCandidate(run: RunState): void {
-  run.candidateCommit = undefined; run.verifiedCandidateCommit = undefined; run.candidateBranch = undefined; run.candidateWorktree = undefined;
+  run.candidateCommit = undefined; run.verifiedCandidateCommit = undefined;
+  run.candidateBranch = undefined; run.candidateWorktree = undefined; run.integratedReview = undefined;
 }
 
 export function assertCanStartNewRun(existing: RunState | null): void {
@@ -233,7 +238,26 @@ export function applyStepDecisionAnswer(run: RunState, target: StepState, answer
 }
 
 export const needsCandidateVerificationOrRebuild = (run: RunState): boolean =>
-  run.isGitRepo && collectTerminalWriteSteps(run.steps).length > 0 && !isCandidateVerified(run);
+  run.isGitRepo && !run.steps.some((s) => s.status === "running" || s.status === "pending" || s.status === "paused" || s.status === "waiting_decision")
+  && collectTerminalWriteSteps(run.steps).length > 0 && !isCandidateVerified(run);
+
+export function collectRunUnverifiedNotes(run: RunState): string[] {
+  const out: string[] = [];
+  for (const s of run.steps) {
+    if (s.status === "passed" && !s.supersededByFirstPass && s.reviewResult?.unverified?.length) {
+      for (const item of s.reviewResult.unverified) out.push(`[${s.title}] ${item}`);
+    }
+  }
+  for (const item of run.integratedReview?.unverified ?? []) out.push(`[集成复核] ${item}`);
+  return out;
+}
+
+export function resolveDisplayArtifactPaths(run: RunState, step: StepState, paths: readonly string[]): string[] {
+  if (!run.isGitRepo || run.status === "applied" || run.status === "completed") return [...paths];
+  const base = (run.candidateWorktree && existsSync(run.candidateWorktree)) ? run.candidateWorktree : (step.worktreePath && existsSync(step.worktreePath) ? step.worktreePath : "");
+  if (!base) return [...paths];
+  return paths.map((p) => { const abs = path.join(base, p); return existsSync(abs) ? `${p} (${abs})` : p; });
+}
 
 export function assertRunMutable(run: RunState | null, verb: string, blockCompleted = true): RunState {
   if (!run) throw new Error(`当前项目没有可${verb}的任务计划。`);
@@ -282,10 +306,13 @@ export function formatDeliveryReport(run: RunState): string {
       const excerpt = s.reportPath ? `${clean.slice(0, 280)}…（汇报前请先读取 ${s.reportPath}）` : clean.slice(0, 600);
       if (excerpt) lines.push(`  结论摘要：${excerpt}`);
       if (s.reportToc?.length) lines.push(`  报告目录：${s.reportToc.slice(0, 6).join(" | ")}`);
-      if (s.artifacts?.visual?.length) lines.push(`  视觉/预览产物：${s.artifacts.visual.join(", ")}`);
-      if (s.artifacts?.media3d?.length) lines.push(`  3D/音视频/游戏资产：${s.artifacts.media3d.join(", ")}`);
+      if (s.artifacts?.visual?.length) lines.push(`  视觉/预览产物：${resolveDisplayArtifactPaths(run, s, s.artifacts.visual).join(", ")}`);
+      if (s.artifacts?.media3d?.length) lines.push(`  3D/音视频/游戏资产：${resolveDisplayArtifactPaths(run, s, s.artifacts.media3d).join(", ")}`);
       if (s.reviewResult?.unverified?.length) lines.push(`  待人工目检/未核验项：${s.reviewResult.unverified.join("；")}`);
     }
+  }
+  if (run.integratedReview?.unverified?.length) {
+    lines.push(`集成复核待人工目检/未核验项：${run.integratedReview.unverified.join("；")}`);
   }
   if (run.budgetPaused) lines.push(`待拍板（预算上限）：${formatBudgetPauseQuestion(run)} 选项：继续执行 / 停止并保留已完成结果`);
   if (run.error) lines.push(`注意：${run.error}`);
@@ -297,13 +324,13 @@ export function formatDeliveryReport(run: RunState): string {
 
 export function formatStepLaneDelivery(run: RunState, step: StepState): string {
   const done = run.steps.filter((s) => s.status === "passed").length;
-  const remaining = run.steps.filter((s) => s.status === "running" || s.status === "pending").length;
+  const running = run.steps.filter((s) => s.status === "running").length;
   if (run.budgetPaused) return `计划已因费用上限暂停：${formatBudgetPauseQuestion(run)}（选项：继续执行 / 停止并保留已完成结果）`;
   if (step.status === "waiting_decision" && step.decision) {
     const opts = step.decision.options?.length ? `（选项：${step.decision.options.join(" / ")}）` : "";
     return `步骤「${step.title}」需要用户拍板：${step.decision.question}${opts}`;
   }
   if (step.status === "paused" || run.status === "paused") return `任务计划已暂停（已完成 ${done}/${run.steps.length}），保留了全部现场，随时可恢复继续。`;
-  if (remaining > 0) return `步骤「${step.title}」已完成（状态：${step.status}，总进度 ${done}/${run.steps.length}，其余分支仍在后台运行，请等待汇合）。`;
+  if (running > 0) return `步骤「${step.title}」已完成（状态：${step.status}，总进度 ${done}/${run.steps.length}，其余分支仍在后台运行，请等待汇合）。`;
   return formatDeliveryReport(run);
 }

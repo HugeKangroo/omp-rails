@@ -53,7 +53,7 @@ export function prepareStepWorkDir(
   if (step.mode !== "write") {
     const up = collectUpstreamWriteSteps(step, run.steps);
     if (up.length === 0) return { ok: true, workDir: run.cwd };
-    if (up.length === 1) {
+    if (up.length === 1 && step.mode === "read") {
       const singleWt = up[0]?.worktreePath;
       if (singleWt && existsSync(singleWt)) return { ok: true, workDir: singleWt };
     }
@@ -295,7 +295,8 @@ export async function runStepPipeline(input: {
     || Boolean(step.verify?.length)
     || shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir });
   const maxAttempts = hasGate ? policy.maxRepairRounds + 1 : 1;
-  const upstreamSummaries: UpstreamDeliverable[] = step.dependsOn
+  const upstreamIds = step.join === "first_pass" && step.winnerStepId ? [step.winnerStepId] : step.dependsOn;
+  const upstreamSummaries: UpstreamDeliverable[] = upstreamIds
     .map((id) => run.steps.find((s) => s.id === id))
     .filter((s): s is StepState => Boolean(s && s.status === "passed" && !s.supersededByFirstPass && s.summary))
     .map((s) => ({
@@ -320,6 +321,9 @@ export async function runStepPipeline(input: {
       return;
     }
     step.attempt += 1;
+    step.reportPath = undefined; step.reportToc = undefined; step.artifacts = undefined;
+    step.reviewResult = undefined; step.verifyRuns = []; step.error = undefined;
+    if (step.mode === "write") step.verifiedCommitSha = undefined;
     const preConflictFps = new Map<string, FileFingerprint>();
     if (step.mode === "write") {
       for (const rel of listUnmergedConflictPaths(workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));

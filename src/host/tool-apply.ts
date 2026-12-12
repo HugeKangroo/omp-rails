@@ -1,6 +1,6 @@
 import type { RailsSettings, RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
-import { isCandidateVerified } from "../runner/run-store.ts";
+import { collectRunUnverifiedNotes, isCandidateVerified, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 import {
   checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview,
   type SensitivePreviewRecord,
@@ -26,13 +26,13 @@ const textResult = (text: string, details?: Record<string, unknown>) => ({
   ...(details ? { details } : {}),
 });
 
-function collectUnverifiedNotes(run: RunState): string[] {
-  const out: string[] = [];
+function collectPreviewVisualPaths(run: RunState): string[] {
+  const out = new Set<string>();
   for (const s of run.steps) {
-    if (s.status !== "passed" || s.supersededByFirstPass || !s.reviewResult?.unverified?.length) continue;
-    for (const item of s.reviewResult.unverified) out.push(`[${s.title}] ${item}`);
+    if (s.status !== "passed" || s.supersededByFirstPass || !s.artifacts?.visual?.length) continue;
+    for (const p of resolveDisplayArtifactPaths(run, s, s.artifacts.visual)) out.add(p);
   }
-  return out;
+  return [...out];
 }
 
 function handleApplyPreview(
@@ -57,10 +57,10 @@ function handleApplyPreview(
   if (unrestorableFiles.length > 0) {
     lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
   }
-  const unverified = collectUnverifiedNotes(run);
-  if (unverified.length > 0) {
-    lines.push(`⚠️ 待人工目检/未核验项（请如实转告用户，勿称已自动通过）：\n- ${unverified.join("\n- ")}`);
-  }
+  const unverified = collectRunUnverifiedNotes(run);
+  if (unverified.length > 0) lines.push(`⚠️ 待人工目检/未核验项（请如实转告用户，勿称已自动通过）：\n- ${unverified.join("\n- ")}`);
+  const visualPreviews = collectPreviewVisualPaths(run);
+  if (visualPreviews.length > 0) lines.push(`视觉预览路径（写回前可直接 read 查看）：${formatFileList(visualPreviews, 10)}`);
   if (governance.docDriftSummary) lines.push(`文档同步提示：${governance.docDriftSummary}`);
   if (governance.specHint) lines.push(`需求真源提示：${governance.specHint}`);
   if (preview) {
@@ -103,7 +103,7 @@ async function handleApplyCommit(
       const gate = await confirmCandidateApply({
         ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles,
         sensitiveFiles: governance.sensitiveFiles, sensitiveLinks: governance.sensitiveLinks,
-        docDriftSummary: governance.docDriftSummary,
+        docDriftSummary: governance.docDriftSummary, unverified: collectRunUnverifiedNotes(cur),
       });
       if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
     }

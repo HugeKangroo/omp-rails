@@ -43,7 +43,8 @@ describe("core/templates & dag-graph", () => {
     }));
     expect(swarm.map((s) => s.id)).toEqual(["explore-1", "explore-2", "explore-3", "synthesize"]);
     expect(swarm[0]!.goal).toContain("Compare caching designs");
-    expect(swarm[0]!.acceptance).toEqual(["Same dataset benchmark", "Zero data loss on restart"]);
+    expect(swarm[0]!.acceptance).toBeUndefined();
+    expect(swarm[3]!.acceptance).toEqual(["Same dataset benchmark", "Zero data loss on restart"]);
     expect(swarm[3]!.acceptance).toEqual(["Same dataset benchmark", "Zero data loss on restart"]);
 
     // extendDagSteps must enforce MAX_FANOUT_PER_WAVE across different passed-ancestor depths:
@@ -231,18 +232,19 @@ describe("core/templates & dag-graph", () => {
     const md = [
       "# Scene Overview",
       "Intro paragraph.",
-      "```md",
+      "````md",
+      "~~~",
       "# Fake Fenced Heading",
-      "```",
-      "## Lighting Pass",
+      "````",
+      "## C# Lighting Pass ##",
       "Key light at 45 deg.",
       "### Notes",
       "Check skin tones.",
     ].join("\n");
     expect(extractMarkdownToc(md)).toEqual([
-      "L1-L5 # Scene Overview",
-      "L6-L7 ## Lighting Pass",
-      "L8-L9 ### Notes",
+      "L1-L6 # Scene Overview",
+      "L7-L8 ## C# Lighting Pass",
+      "L9-L10 ### Notes",
     ]);
     expect(extractMarkdownToc("plain text without headings")).toEqual([]);
 
@@ -252,18 +254,20 @@ describe("core/templates & dag-graph", () => {
       mkdirSync(path.join(dir, "assets"), { recursive: true });
       mkdirSync(path.join(dir, "clips"), { recursive: true });
       writeFileSync(path.join(dir, "renders", "shot.png"), "png");
-      writeFileSync(path.join(dir, "renders", "board.pdf"), "pdf");
+      writeFileSync(path.join(dir, "renders", "Final Render 01.png"), "png2");
+      writeFileSync(path.join(dir, "renders", "Bank Statement.pdf"), "pdf");
       writeFileSync(path.join(dir, "assets", "hero.glb"), "glb");
-      writeFileSync(path.join(dir, "clips", "cut.mp4"), "mp4");
+      writeFileSync(path.join(dir, "assets", "Prop.uasset"), "uasset");
+      writeFileSync(path.join(dir, "clips", "cut.avi"), "avi");
 
       const artifacts = classifyDeliverableArtifacts(
         dir,
-        ["renders/shot.png", "../outside.png", "README.md"],
-        "Preview at `renders/board.pdf`, mesh `assets/hero.glb`, clip clips/cut.mp4, missing `renders/ghost.png`, escape `../evil.png`.",
+        ["renders/shot.png", "renders/deleted.png", "../outside.png", "README.md"],
+        "Preview `renders/Final Render 01.png`, [Statement](renders/Bank%20Statement.pdf), mesh `assets/hero.glb`, asset assets/Prop.uasset, clip clips/cut.avi, missing `renders/ghost.png`, escape `../evil.png`.",
       );
       expect(artifacts).toEqual({
-        visual: ["renders/board.pdf", "renders/shot.png"],
-        media3d: ["assets/hero.glb", "clips/cut.mp4"],
+        visual: ["renders/Bank Statement.pdf", "renders/Final Render 01.png", "renders/shot.png"],
+        media3d: ["assets/Prop.uasset", "assets/hero.glb", "clips/cut.avi"],
       });
       expect(classifyDeliverableArtifacts(dir, ["README.md"], "No assets.")).toBeUndefined();
 
@@ -272,26 +276,40 @@ describe("core/templates & dag-graph", () => {
         title: "Render Pass",
         summary: "Preview ready.",
         reportPath: "/tmp/render.md",
-        reportToc: ["L1-L5 # Scene Overview"],
+        reportToc: ["L1-L6 # Scene Overview"],
         artifacts,
       });
       expect(formatted).toContain("Full report: /tmp/render.md");
-      expect(formatted).toContain("Outline (TOC): L1-L5 # Scene Overview");
-      expect(formatted).toContain("Visual artifacts (inspect directly via `read`): renders/board.pdf, renders/shot.png");
-      expect(formatted).toContain("3D/Media/Game binary artifacts: assets/hero.glb, clips/cut.mp4");
+      expect(formatted).toContain("Outline (TOC): L1-L6 # Scene Overview");
+      expect(formatted).toContain("Visual artifacts (inspect directly via `read`): renders/Bank Statement.pdf, renders/Final Render 01.png, renders/shot.png");
+      expect(formatted).toContain("3D/Media/Game binary artifacts: assets/Prop.uasset, assets/hero.glb, clips/cut.avi");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
 
-    // Domain-neutral templates: no hardcoded software-engineer agent='scout', and swarm_explore supports branchMode='action':
+    // Domain-neutral templates & P0-1: top-level acceptance attaches only to terminal deliverable steps, NOT read-only intermediate prep steps:
     for (const tpl of ["investigate", "refactor", "swarm_explore"] as const) {
       const steps = expandTemplateSteps({ template: tpl, goal: "Compare options", rigor: "balanced" });
       expect(steps.every((s) => s.agent === undefined)).toBe(true);
     }
-    const defaultSwarm = expandTemplateSteps({ template: "swarm_explore", goal: "Compare", rigor: "balanced", branches: ["A", "B"] });
+    const refactorSteps = expandTemplateSteps({
+      template: "refactor", goal: "Refactor auth", rigor: "balanced", acceptance: ["Export refreshToken()"],
+    });
+    expect(refactorSteps[0]!.id).toBe("analyze");
+    expect(refactorSteps[0]!.acceptance).toBeUndefined();
+    expect(refactorSteps[0]!.goal).toContain("Export refreshToken()");
+    expect(refactorSteps[1]!.id).toBe("refactor");
+    expect(refactorSteps[1]!.acceptance).toEqual(["Export refreshToken()"]);
+
+    const defaultSwarm = expandTemplateSteps({
+      template: "swarm_explore", goal: "Compare", rigor: "balanced", branches: ["A", "B"], acceptance: ["Pick 1 winner"],
+    });
     expect(defaultSwarm[0]!.mode).toBe("read");
+    expect(defaultSwarm[0]!.acceptance).toBeUndefined();
     expect(defaultSwarm[1]!.mode).toBe("read");
+    expect(defaultSwarm[1]!.acceptance).toBeUndefined();
     expect(defaultSwarm[2]!.mode).toBe("read");
+    expect(defaultSwarm[2]!.acceptance).toEqual(["Pick 1 winner"]);
     const actionSwarm = expandTemplateSteps({
       template: "swarm_explore", goal: "Live browser compare", rigor: "balanced", branches: ["Check site A", "Check site B"], branchMode: "action",
     });

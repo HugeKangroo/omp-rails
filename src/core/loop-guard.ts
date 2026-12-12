@@ -1,4 +1,5 @@
-import { cleanToolResultText, isUnexecutedToolResult, type ToolResultObservationInput } from "./tool-observation.ts";
+import { createHash } from "node:crypto";
+import { cleanToolResultText, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS, type ToolResultObservationInput } from "./tool-observation.ts";
 
 export const LOOP_GUARD_MARKER = "[omp-rails loop-guard]";
 export type LoopGuardKind = "repeated_edit_failure" | "repeated_error_loop" | "redundant_read_loop" | "high_tool_churn";
@@ -13,7 +14,6 @@ export interface LoopGuardDecision {
   reason?: string;
 }
 
-const MUTATE_FILE_TOOLS = new Set(["edit", "apply_patch", "multi_edit", "ast_edit", "write"]);
 const STATIC_READ_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep", "web_search"]);
 const READONLY_BASH_RE = /^(?:git\s+(?:status|diff|log|show|branch|rev-parse)\b|ls\b|pwd\b|cat\b|head\b|tail\b|wc\b|find\b|rg\b|grep\b|sort\b|uniq\b|cut\b|tr\b|stat\b|file\b|which\b|tree\b|true\b|:)/;
 const READONLY_GIT_BRANCH_RE = /^git\s+branch(?:\s+(?:-[arvl]+|--(?:all|remotes|list|verbose|show-current|contains|no-contains|merged|no-merged)))*\s*$/;
@@ -121,9 +121,16 @@ function buildErrorSignature(toolName: string, details: Record<string, unknown> 
   return `${toolName}${cmdScope}|${exitVal}|${normalizeErrorLine(informative || "unknown")}`;
 }
 
+function shortHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
 function canonicalizeArgs(input: unknown): string {
   if (input === null || input === undefined) return "";
-  if (typeof input !== "object") return String(input).slice(0, 160);
+  if (typeof input !== "object") {
+    const s = String(input);
+    return s.length <= 160 ? s : `${s.slice(0, 120)}#${shortHash(s)}`;
+  }
   if (Array.isArray(input)) return `[${input.slice(0, 12).map(canonicalizeArgs).join(",")}]`;
   const rec = input as Record<string, unknown>;
   const keys = Object.keys(rec).sort().slice(0, 16);
@@ -260,8 +267,8 @@ export class StageLoopGuard {
     return { severity: "none", count: Math.max(consec, effAcross) };
   }
 
-  private handleReadRepeat(toolName: string, input: unknown): LoopGuardDecision {
-    const key = `${toolName}:${canonicalizeArgs(input)}`;
+  private handleReadRepeat(toolName: string, input: unknown, resultSig?: string): LoopGuardDecision {
+    const key = `${toolName}:${canonicalizeArgs(input)}${resultSig ? `|out:${resultSig}` : ""}`;
     const consec = this.lastReadCall?.key === key ? this.lastReadCall.count + 1 : 1;
     this.lastReadCall = { key, count: consec };
     this.recentReadKeys.push(key);
@@ -310,12 +317,12 @@ export class StageLoopGuard {
     if (isFailure) {
       this.lastReadCall = null;
       this.recentReadKeys = [];
-      const res = MUTATE_FILE_TOOLS.has(toolName)
+      const res = LOCAL_FILE_MUTATE_TOOLS.has(toolName)
         ? this.handleEditFailure(toolName, ev.input)
         : this.handleCommandFailure(toolName, details, ev.content, ev.input);
       return res.severity !== "none" ? res : this.checkConvergenceBudget(toolName);
     }
-    if (MUTATE_FILE_TOOLS.has(toolName)) {
+    if (LOCAL_FILE_MUTATE_TOOLS.has(toolName)) {
       this.lastEditFail = null;
       this.lastErrorConsecutive = null;
       this.lastReadCall = null;
@@ -338,7 +345,8 @@ export class StageLoopGuard {
       if (key.startsWith(clearPrefix)) this.errorHistory.delete(key);
     }
     if (toolName !== "bash" && toolName !== "wait") {
-      const res = this.handleReadRepeat(toolName, ev.input);
+      const outSig = shortHash(extractResultText(ev.content, details).slice(0, 4_000));
+      const res = this.handleReadRepeat(toolName, ev.input, outSig);
       if (res.severity !== "none") return res;
     } else {
       this.lastReadCall = null;

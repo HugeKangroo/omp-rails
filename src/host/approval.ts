@@ -6,6 +6,7 @@ import { inspectGitRepo } from "../runner/worktree.ts";
 export interface HostApplyApprovalInput {
   repoKey: string; run: RunState; changedFiles: readonly string[]; sensitiveFiles: readonly string[];
   sensitiveLinks?: readonly string[]; docDriftSummary?: string; unrestorableFiles?: readonly string[];
+  unverified?: readonly string[];
 }
 export interface HostApplyApprovalResult { approved: boolean; reason?: string; }
 export interface HostBudgetApprovalResult { decision: "continue" | "stop" | "keep_paused"; newMaxCostUsd?: number; reason?: string; }
@@ -72,6 +73,7 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
     lines.push(`⚠️ 受保护规范/配置文件（全部 ${input.sensitiveFiles.length} 个）：${input.sensitiveFiles.join(", ")}${linkNote}`);
   }
   if (input.docDriftSummary) lines.push(`文档同步提醒：${input.docDriftSummary}`);
+  if (input.unverified?.length) lines.push(`⚠️ 待人工目检/未核验项（共 ${input.unverified.length} 项）：${formatFileList(input.unverified, 5)}`);
   const undoNote = input.unrestorableFiles?.length
     ? `⚠️ 注意：以下文件无法支持一键自动撤回（${input.unrestorableFiles.join(", ")}），请确认前自行保留备份。`
     : "确认将这些改动写回当前工作区吗？（写回后如未二次编辑可一键撤回）";
@@ -138,9 +140,9 @@ export async function resolveVerifiedBudgetAnswer(input: {
 export async function confirmCandidateApply(input: {
   ctx: any; repoKey: string; scheduler: DagScheduler; cur: RunState; isTrusted: boolean;
   changedFiles: readonly string[]; sensitiveFiles: readonly string[]; sensitiveLinks?: readonly string[];
-  docDriftSummary?: string; unrestorableFiles?: readonly string[];
+  docDriftSummary?: string; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
 }): Promise<{ ok: true } | { ok: false; message: string }> {
-  const { ctx, repoKey, scheduler, cur, isTrusted, changedFiles, sensitiveFiles, sensitiveLinks, docDriftSummary, unrestorableFiles } = input;
+  const { ctx, repoKey, scheduler, cur, isTrusted, changedFiles, sensitiveFiles, sensitiveLinks, docDriftSummary, unrestorableFiles, unverified } = input;
   if (cur.isGitRepo && cur.baseCommit) {
     const headBefore = inspectGitRepo(cur.cwd).headSha;
     if (headBefore !== cur.baseCommit) {
@@ -149,7 +151,9 @@ export async function confirmCandidateApply(input: {
   }
   const expectedSig = candidateApprovalSig(cur, sensitiveFiles, changedFiles);
   const expectedRev = cur.revision ?? 0;
-  const approval = await verifyHostApplyApproval(ctx, { repoKey, run: cur, changedFiles, sensitiveFiles, sensitiveLinks, docDriftSummary, unrestorableFiles });
+  const approval = await verifyHostApplyApproval(ctx, {
+    repoKey, run: cur, changedFiles, sensitiveFiles, sensitiveLinks, docDriftSummary, unrestorableFiles, unverified,
+  });
   if (!approval.approved) return { ok: false, message: approval.reason ?? "写回已取消。" };
   const latest = scheduler.hydrate(cur.cwd);
   if (!latest || latest.runId !== cur.runId || latest.status !== "ready_to_apply" || (latest.revision ?? 0) !== expectedRev) {
