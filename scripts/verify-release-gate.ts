@@ -896,7 +896,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           if (allText.includes("中文地址")) {
             return sseText("VERDICT: FAIL\n- Address must be English/Pinyin per acceptance.");
           }
-          return sseText("VERDICT: PASS\nDeliverable matches English/Pinyin acceptance.");
+          return sseText("VERDICT: PASS\nDeliverable matches English/Pinyin acceptance.\nUNVERIFIED:\n- Visual page layout requires human visual confirmation");
         }
         if (allText.includes("mode: action")) {
           actionChildToolNames = (body.tools ?? []).map((t: any) => String(t?.function?.name ?? t?.name ?? "")).filter(Boolean);
@@ -906,7 +906,17 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           if (!allText.includes("Address must be English/Pinyin")) {
             return sseText("已填写中文地址：上海市浦东新区。");
           }
-          return sseText("Updated address to English/Pinyin: Pudong New Area, Shanghai.");
+          return sseText([
+            "# Delivery Summary",
+            "Updated the online form address to standard English and Pinyin formatting as required by the acceptance criteria.",
+            "All mandatory contact, postal code, district, and municipality inputs passed client-side validation with zero warnings.",
+            "Cross-checked the transliteration against the traveler passport record and confirmed exact spelling alignment across all fields.",
+            "## Verified Fields",
+            "- Street Address: Room 1003, Building 24, Jinhe Xinyuan Residential Quarter, Century Avenue Corridor.",
+            "- District and Municipality: Pudong New Area, Shanghai Municipality, Postal Code 200120, People's Republic of China.",
+            "- Submission Status: Draft saved cleanly on the remote portal without touching any local workspace files.",
+            "- Remaining Scope: Subjective visual layout, button spacing, and print preview alignment still require human visual confirmation.",
+          ].join("\n"));
         }
         return sseText("Read-only non-Git survey complete.");
       }
@@ -967,6 +977,21 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
       const finalActionState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
       assert.equal(actionReviewCount, 2, `action deliverable blind review must catch attempt 1 and pass attempt 2, got ${actionReviewCount}`);
       assert.equal(finalActionState.steps?.[0]?.reviewResult?.passed, true, "action step must persist passed reviewResult");
+      assert.ok(
+        Array.isArray(finalActionState.steps?.[0]?.reviewResult?.unverified)
+          && finalActionState.steps[0].reviewResult.unverified.some((u: string) => u.includes("Visual page layout")),
+        `action step must persist UNVERIFIED items, got: ${JSON.stringify(finalActionState.steps?.[0]?.reviewResult)}`,
+      );
+      assert.ok(
+        typeof finalActionState.steps?.[0]?.reportPath === "string" && existsSync(finalActionState.steps[0].reportPath),
+        "long action deliverable must offload reportPath to disk",
+      );
+      assert.ok(
+        Array.isArray(finalActionState.steps?.[0]?.reportToc)
+          && finalActionState.steps[0].reportToc.some((h: string) => h.includes("# Delivery Summary"))
+          && finalActionState.steps[0].reportToc.some((h: string) => h.includes("## Verified Fields")),
+        `long action deliverable must persist reportToc, got: ${JSON.stringify(finalActionState.steps?.[0]?.reportToc)}`,
+      );
       assert.equal(actionChildToolNames.includes("bash"), true, `action child must keep bash, got: ${actionChildToolNames.join(",")}`);
       assert.equal(actionChildToolNames.includes("eval"), true, `action child must keep eval/browser, got: ${actionChildToolNames.join(",")}`);
       assert.equal(actionChildToolNames.includes("write"), false, `action child must hide write, got: ${actionChildToolNames.join(",")}`);

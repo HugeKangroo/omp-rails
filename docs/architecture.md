@@ -35,8 +35,8 @@ flowchart TB
 
 ### 关键执行规则
 
-- **统一图抽象**：单 Agent（1 step）、预设模板（`implement` / `action` / `investigate` / `refactor` / `swarm_explore`，其中 `swarm_explore` 汇合节点在 `balanced`/`strict` 下自动盲审，非 Git 目录缺省模板自动落到 `action`）、自主 DAG 与 Swarm（多路并行 + `join: "all" | "first_pass"`）共用同一 `DagScheduler`。
-- **主会话协调定位与通用交付物盲审**：主会话聚焦需求对齐、轻摸底、派工编排与拍板收口（`assist` 模式单轮直改 `>= 2` 文件或连调 `>= 6` 次实质工具时触发一次性轻提醒，不强拦；硬限制请切 `strict_coordinator`）；零历史盲审统一审查 worker 交付报告、原始材料事实/数值、观点与逻辑一致性、`acceptance`/拍板覆盖及（如有）文件 diff，支持 `read` / `action` / `write` 全链路自动打回修复。
+- **统一图抽象**：单 Agent（1 step）、预设模板（`implement` / `action` / `investigate` / `refactor` / `swarm_explore`，其中 `swarm_explore` 支持 `branchMode: "read" | "action"` 且汇合节点在 `balanced`/`strict` 下自动盲审，模板均不再硬编码软件工程专属 `agent: "scout"`，非 Git 目录缺省模板自动落到 `action`）、自主 DAG 与 Swarm（多路并行 + `join: "all" | "first_pass"`）共用同一 `DagScheduler`。
+- **主会话协调定位、渐进交付物信封与多模态三态盲审**：主会话聚焦需求对齐、验收标准（Rubric）共创（清晰任务自主推导、主观/视觉/高成本任务先 1 轮对齐草案与低成本原型）、轻摸底、派工编排与拍板收口（`assist` 模式单轮直改 `>= 2` 文件或连调 `>= 6` 次实质工具时触发一次性轻提醒，不强拦；硬限制请切 `strict_coordinator`）。超长步骤输出（`> 600` 字符）自动落盘为 L2 全文并生成确定性 L1 Markdown 目录（精确行号 `Lstart-Lend`）与分类产物清单（`visual` 预览图/PDF vs `media3d` 3D/音视频/游戏工程资产），下游步骤、盲审器与总协调者均可按需 `read` 原文段落或图片而不丢上下文；零历史盲审支持无 `acceptance` 时自主推导审核维度、三态结论（`PASS` / `FAIL` + 可选 `UNVERIFIED` 诚实披露未目检/主观项，绝不伪造通过），当存在 `visual` 产物且默认 `brainModel` 无图像输入能力时自动路由至 OMP `@vision`（无视觉模型则强制标注 `UNVERIFIED` 交由真人目检），并支持 `read` / `action` / `write` 全链路自动打回与 `need_decision` 拍板。
 - **只追加动态规划（Append-Only `extend`）**：禁止篡改已完成或运行中节点；允许在探索/上游步骤完成后通过 `dag_control(action="extend")` 向图尾追加新的下游节点。
 - **智能 Agent Hub 粒度**：纯线性计划（如 `implement`、`refactor`）折叠为 **1 个 `ctx.startAgent`**（阶段变化通过 `setActivity` 实时呈现，结束或阻塞时精确唤醒主会话 1 次）；并行波次每路分支独立上 Agent Hub，方便单看单杀。
 - **软暂停、重启续跑、报告外置、宿主可核实确认与指纹安全撤回**：`dag_control` 支持 `pause` / `resume`（关闭会话 `session_shutdown` 也会软暂停并保留 `.omp-rails/active-run.json` 与 worktree，重开即可原地续跑）；超长步骤输出（`> 600` 字符）自动落盘至 `.omp-rails/reports/<runId>/<stepId>.md` 并在状态与交付摘要中保留绝对 `reportPath` 指针（下次新计划启动时自动清理）；步骤可选 `acceptance` 验收清单同时透传给 worker 与零历史盲审，跨轮反复失败（`attempt >= 3`）自动注入前提证伪提醒；`dag_apply(action="apply")` 经 OMP 宿主可核实交互确认（`ctx.ui.confirm`）强绑定当次候选指纹后才写回（无 UI 或拒绝均 fail-closed），预算超限时亦须经显式交互确认新的总上限才续跑；写回前先落盘 `applying` 状态并记录写前备份（进程硬中断重启时自动归一为 `apply_failed` 阻止重复写回），写回成功后落盘写后内容/权限/链接指纹至 `.omp-rails/last-apply-undo.json`，`dag_apply(action="undo")` 撤回前先核验所有路径均无人工二次改动，若检测到漂移立即中止并保留恢复材料。
@@ -50,13 +50,13 @@ flowchart TB
 
 ## 3. 源码分层与静态边界（3 层单向，零循环）
 
-全仓由仓库门禁脚本 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 强制守护（总行数上限 `<= 6,300`、单文件上限 `<= 450`、超长行 `<= 40`、0 高压文件 `>= 420`、0 巨型函数 `> 120`、高分支函数 `<= 5`、0 空 `catch {}`、0 `src/` 注释、AST Tarjan SCC 0 运行时循环依赖、零外部 npm 运行时依赖，以及内置 Skill 总数 `<= 8` / 自动触发 `<= 4` / 单文件 `<= 80` 行 / 自动描述 `<= 220` 字符）：
+全仓由仓库门禁脚本 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 强制守护（总行数上限 `<= 6,600`、单文件上限 `<= 450`、超长行 `<= 40`、0 高压文件 `>= 420`、0 巨型函数 `> 120`、高分支函数 `<= 5`、0 空 `catch {}`、0 `src/` 注释、AST Tarjan SCC 0 运行时循环依赖、零外部 npm 运行时依赖，以及内置 Skill 总数 `<= 8` / 自动触发 `<= 4` / 单文件 `<= 80` 行 / 自动描述 `<= 220` 字符）：
 
 | 层级 | 允许导入 | 模块与职责 |
 | --- | --- | --- |
-| `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath 与 glob）、`settings`（5 项意图设置 + `rigor` 策略）、`templates`（4 套模板）、`dag-graph`（拓扑/防环/Append-Only/join）、`tool-observation`、`loop-guard`（防空转熔断）、`orientation`（冷启动定向）、`doc-governance`（规范敏感文件与漂移）、`knowledge-audit`（零成本知识库体检，含 `.omp/agents/`） |
-| `src/runner/` | `core`, `runner` | `worktree`（Git worktree 隔离/合并/预览/应用/清理）、`fs-diff`（写前备份 + 写后指纹校验与防漂移 `last-apply-undo.json` 安全撤回）、`fast-verify`（真实脚本验证）、`step-executor`（短命同构子会话 + 原生 `.omp/agents/*.md` 加载 + `need_decision` + 防递归）、`blind-review`（零历史独立复核）、`step-pipeline`（单步重试/校验/复核闭环）、`run-lock`（文件锁、修订 CAS 与活体归属判定）、`run-store`（状态归一化、投影与摘要外置）、`run-delivery`（候选集成复验、集成盲审、`applying` 落盘与安全撤回）、`dag-scheduler`（确定性并行/线性 DAG 调度、非 Git 写阻断与软暂停/续跑） |
-| `src/host/` | `core`, `runner`, `host` | `approval`（宿主可核实 `ctx.ui.confirm`/`select` 写回与预算授权）、`subagent-bridge`（桥接 `ctx.startAgent`）、`playbook`（精简无黑话手册 + `strict_coordinator` 工具集）、`status-ui`（原生状态栏进度 + `/dag` 摘要）、`tools`（4 主工具 TypeBox 注册与 L1 返回） |
+| `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath 与 glob）、`settings`（5 项意图设置 + `rigor` + 模型多模态能力探测）、`deliverable`（L1/L2 渐进交付物 TOC 与多模态产物清单）、`templates`（5 套领域中立模板）、`dag-graph`（拓扑/防环/Append-Only/join）、`tool-observation`、`loop-guard`（防空转熔断含 `eval`/MCP 重复调用）、`orientation`（冷启动定向）、`doc-governance`（规范敏感文件、漂移与代码仓 `SPEC` 轻提示）、`knowledge-audit`（零成本知识库体检，含 `.omp/agents/`） |
+| `src/runner/` | `core`, `runner` | `worktree`（Git worktree 隔离/合并/预览/应用/清理）、`fs-diff`（写前备份 + 写后指纹校验与防漂移 `last-apply-undo.json` 安全撤回）、`fast-verify`（真实脚本验证）、`step-prompt`（领域中立系统/用户提示词与 L1 渐进回读渲染）、`step-executor`（短命同构子会话 + 原生 `.omp/agents/*.md` 加载 + `need_decision` + 防递归）、`blind-review`（零历史独立多模态复核 + `@vision` 自动路由 + 三态结论）、`step-pipeline`（单步重试/产物分类/校验/复核闭环）、`run-lock`（文件锁、修订 CAS 与活体归属判定）、`run-store`（状态归一化、投影与 L2 摘要外置/TOC 生成）、`run-delivery`（候选集成复验、集成盲审、`applying` 落盘与安全撤回）、`dag-scheduler`（确定性并行/线性 DAG 调度、非 Git 写阻断与软暂停/续跑） |
+| `src/host/` | `core`, `runner`, `host` | `approval`（宿主可核实 `ctx.ui.confirm`/`select` 写回与预算授权）、`subagent-bridge`（桥接 `ctx.startAgent`）、`playbook`（精简无黑话手册 + Rubric 共创 + `strict_coordinator` 工具集）、`status-ui`（原生状态栏进度 + `/dag` 摘要）、`tool-apply`（`dag_apply` 预览/确认写回/撤回/放弃）、`tools`（`dag_run` / `dag_control` / `project_audit` 注册与 L1 状态格式化） |
 | `src/entry.ts` | 装配以上三层 | 防子会话递归加载、注册 4 工具与 `/dag` `/audit`、同步工具可见性与单块 `<omp-rails-playbook>` |
 
 ---

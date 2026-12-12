@@ -387,9 +387,14 @@ export class DagScheduler {
   private async finalizeIfSettled(): Promise<void> {
     while (this.finalizing) await this.finalizing;
     const run = this.run;
-    if (!run || run.steps.some((s) => s.status === "running" || s.status === "pending")) return;
-    if (run.status === "ready_to_apply" && store.isCandidateVerified(run)) return;
+    if (!run || run.steps.some((s) => s.status === "running")) return;
     if (run.status === "applied" || run.status === "apply_failed" || run.status === "cancelled" || run.status === "completed" || run.status === "failed") return;
+    if (run.steps.some((s) => s.status === "pending")) {
+      const next = store.projectSafeRunStatus(run);
+      if ((next === "waiting_decision" || next === "paused") && run.status !== next) { run.status = next; this.persist({ background: true }); }
+      return;
+    }
+    if (run.status === "ready_to_apply" && store.isCandidateVerified(run)) return;
     const task = (async () => {
       delivery.integrateSettledRun(run);
       if (!this.persist({ background: true })) return;

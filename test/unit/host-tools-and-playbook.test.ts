@@ -640,6 +640,53 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(res.content[0].text).toContain("已启动后台计划");
       expect(res.content[0].text).not.toContain("不是已初始化首个提交的 Git 仓库");
       await tools.get("dag_control")!.execute("c1", { action: "cancel" }, undefined, undefined, ctx);
+
+      // Playbook exposes Rubric co-design, branchMode='action', and UNVERIFIED disclosure guidance:
+      const pb = buildPlaybookBlock("assist", null)!;
+      expect(pb).toContain("3–5 条验收标准草案");
+      expect(pb).toContain('branchMode="action"');
+      expect(pb).toContain("待人工目检/未核验项");
+
+      // dag_run supports template='swarm_explore' with branchMode='action' in non-Git dirs and validates invalid branchMode:
+      const badBranchMode = await tools.get("dag_run")!.execute("d-bad", {
+        goal: "Invalid mode", template: "swarm_explore", branchMode: "write",
+      }, undefined, undefined, ctx);
+      expect(badBranchMode.content[0].text).toContain("未知 branchMode");
+
+      const swarmActRes = await tools.get("dag_run")!.execute("d-swarm", {
+        goal: "Compare two live booking sites",
+        template: "swarm_explore",
+        branchMode: "action",
+        branches: ["Check site A", "Check site B"],
+      }, undefined, undefined, ctx);
+      expect(swarmActRes.content[0].text).toContain("已启动后台计划");
+      expect(swarmActRes.content[0].text).toContain("共 3 步");
+      const swarmDisk = JSON.parse(readFileSync(runStateFilePath(nonGit), "utf8"));
+      expect(swarmDisk.steps[0].mode).toBe("action");
+      expect(swarmDisk.steps[1].mode).toBe("action");
+      expect(swarmDisk.steps[2].mode).toBe("read");
+      await tools.get("dag_control")!.execute("c2", { action: "cancel" }, undefined, undefined, ctx);
+
+      // dag_apply(preview) surfaces UNVERIFIED blind-review items clearly:
+      const unvRun = {
+        runId: "r-unv", cwd: nonGit, goal: "Render preview", isGitRepo: false, status: "completed",
+        steps: [{
+          id: "render", title: "Render Shot", goal: "Render", mode: "action", dependsOn: [], join: "all", status: "passed",
+          attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+          reportPath: path.join(nonGit, "r.md"), reportToc: ["L1-L10 # Overview"],
+          artifacts: { visual: ["renders/shot.png"] },
+          reviewResult: { passed: true, verdict: "Objective ok", issues: [], unverified: ["Color mood needs human check"] },
+        }],
+        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      };
+      writeFileSync(runStateFilePath(nonGit), JSON.stringify(unvRun));
+      const previewRes = await tools.get("dag_apply")!.execute("a-prev", { action: "preview" }, undefined, undefined, ctx);
+      expect(previewRes.content[0].text).toContain("待人工目检/未核验项");
+      expect(previewRes.content[0].text).toContain("Color mood needs human check");
+      expect(previewRes.content[0].text).toContain("visual=[renders/shot.png]");
+      const detailRes = await tools.get("dag_control")!.execute("c-det", { action: "status", stepId: "render" }, undefined, undefined, ctx);
+      expect(detailRes.content[0].text).toContain("reviewUnverified: Color mood needs human check");
+      expect(detailRes.content[0].text).toContain("L1-L10 # Overview");
     } finally {
       rmSync(nonGit, { recursive: true, force: true });
     }

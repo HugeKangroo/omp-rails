@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import { collectUpstreamWriteSteps } from "../core/dag-graph.ts";
+import { classifyDeliverableArtifacts, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { getRigorPolicy } from "../core/settings.ts";
-import type { RailsSettings, RunState, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
+import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
 import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
@@ -24,14 +25,15 @@ export interface SchedulerRuntime {
   launcher?: AgentLaneLauncher; onStateChange?: (run: RunState) => void;
   executeTurn?: (input: {
     step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
-    upstreamSummaries: readonly { id: string; title: string; summary: string }[];
+    upstreamSummaries: readonly UpstreamDeliverable[];
     runContext?: string; repairFeedback?: string; escalateModel?: boolean;
     signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   }) => Promise<ExecuteStepTurnResult>;
   verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
   reviewStep?: (input: {
     step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string;
-    truncated?: boolean; workerOutput?: string; reportPath?: string; signal?: AbortSignal;
+    truncated?: boolean; workerOutput?: string; reportPath?: string; reportToc?: readonly string[];
+    artifacts?: StepArtifacts; signal?: AbortSignal;
     onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
 }
@@ -123,7 +125,7 @@ function isBudgetExceeded(run: RunState): boolean {
 
 async function invokeWorkerTurn(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState, workDir: string,
-  upstreamSummaries: readonly { id: string; title: string; summary: string }[],
+  upstreamSummaries: readonly UpstreamDeliverable[],
   repairFeedback: string | undefined, escalateModel: boolean, signal: AbortSignal, lane?: AgentLaneCallbacks,
 ): Promise<ExecuteStepTurnResult> {
   if (runtime.executeTurn) {
@@ -168,14 +170,15 @@ async function runStepBlindReviewGate(input: {
   lane?.setActivity(`${step.title}: 独立盲审中`);
   const rev = runtime.reviewStep
     ? await runtime.reviewStep({
-        step, workDir, repoRoot: run.cwd, diffStat, diffPatch, truncated, workerOutput, reportPath: step.reportPath,
+        step, workDir, repoRoot: run.cwd, diffStat, diffPatch, truncated, workerOutput,
+        reportPath: step.reportPath, reportToc: step.reportToc, artifacts: step.artifacts,
         signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
       })
     : await runBlindReview({
         pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, step, workDir,
         repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted,
-        diffStat, diffPatch, truncated, workerOutput, reportPath: step.reportPath,
-        verifyRuns: step.verifyRuns, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
+        diffStat, diffPatch, truncated, workerOutput, reportPath: step.reportPath, reportToc: step.reportToc,
+        artifacts: step.artifacts, verifyRuns: step.verifyRuns, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
       });
   step.reviewResult = rev.result;
   step.spentUsd += rev.usage.costUsd;
@@ -208,6 +211,7 @@ async function verifyAndReviewDeliverableStep(
       return { passed: false, feedback: formatFastVerifyFailure(verifyRes.failed), ...(verifyRes.failed.configError ? { fatal: true } : {}) };
     }
   }
+  step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
   if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir })) {
     return runStepBlindReviewGate({ run, runtime, effectiveSettings, step, workDir, diffStat: "", diffPatch: "", workerOutput, signal, lane });
   }
@@ -259,6 +263,7 @@ async function verifyAndReviewWriteStep(
     };
   }
 
+  step.artifacts = classifyDeliverableArtifacts(workDir, changedFiles, workerOutput);
   if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles, workDir })) {
     const reviewDiff = step.baseCommit && step.commitSha
       ? buildCandidatePreview(workDir, step.baseCommit, step.commitSha)
@@ -290,10 +295,15 @@ export async function runStepPipeline(input: {
     || Boolean(step.verify?.length)
     || shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir });
   const maxAttempts = hasGate ? policy.maxRepairRounds + 1 : 1;
-  const upstreamSummaries = step.dependsOn
+  const upstreamSummaries: UpstreamDeliverable[] = step.dependsOn
     .map((id) => run.steps.find((s) => s.id === id))
     .filter((s): s is StepState => Boolean(s && s.status === "passed" && !s.supersededByFirstPass && s.summary))
-    .map((s) => ({ id: s.id, title: s.title, summary: s.summary! }));
+    .map((s) => ({
+      id: s.id, title: s.title, summary: s.summary!,
+      ...(s.reportPath ? { reportPath: s.reportPath } : {}),
+      ...(s.reportToc?.length ? { reportToc: s.reportToc } : {}),
+      ...(s.artifacts ? { artifacts: s.artifacts } : {}),
+    }));
   if (step.mode === "write" && step.baselineIgnoredFiles === undefined) {
     step.baselineIgnoredFiles = listIgnoredUntrackedFiles(workDir);
   }

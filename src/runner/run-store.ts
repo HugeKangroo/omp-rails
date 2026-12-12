@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { extractMarkdownToc } from "../core/deliverable.ts";
 import {
   buildDagSteps, collectTerminalWriteSteps, extendDagSteps, findSupersededSiblings,
   isStepUnsatisfiable, projectRunStatus, selectFirstPassWinner,
@@ -33,6 +34,7 @@ export function projectSafeRunStatus(run: RunState): RunStatus {
 
 export function offloadStepSummary(run: RunState, step: StepState, text: string): string {
   step.reportPath = undefined;
+  step.reportToc = undefined;
   if (text.length <= MAX_SUMMARY_CHARS || !SAFE_RUN_ID_RE.test(run.runId)) return trimSummary(text);
   const safeId = step.id.replace(/[^a-zA-Z0-9_-]/g, "_");
   const abs = path.join(run.cwd, ".omp-rails", "reports", run.runId, `${safeId}.md`);
@@ -40,6 +42,8 @@ export function offloadStepSummary(run: RunState, step: StepState, text: string)
     mkdirSync(path.dirname(abs), { recursive: true });
     writeFileSync(abs, text, "utf8");
     step.reportPath = abs;
+    const toc = extractMarkdownToc(text);
+    if (toc.length > 0) step.reportToc = toc;
     return `${text.slice(0, MAX_SUMMARY_CHARS)}…\n[完整报告: ${abs}]`;
   } catch { return trimSummary(text); }
 }
@@ -277,6 +281,10 @@ export function formatDeliveryReport(run: RunState): string {
       const clean = s.summary.trim();
       const excerpt = s.reportPath ? `${clean.slice(0, 280)}…（汇报前请先读取 ${s.reportPath}）` : clean.slice(0, 600);
       if (excerpt) lines.push(`  结论摘要：${excerpt}`);
+      if (s.reportToc?.length) lines.push(`  报告目录：${s.reportToc.slice(0, 6).join(" | ")}`);
+      if (s.artifacts?.visual?.length) lines.push(`  视觉/预览产物：${s.artifacts.visual.join(", ")}`);
+      if (s.artifacts?.media3d?.length) lines.push(`  3D/音视频/游戏资产：${s.artifacts.media3d.join(", ")}`);
+      if (s.reviewResult?.unverified?.length) lines.push(`  待人工目检/未核验项：${s.reviewResult.unverified.join("；")}`);
     }
   }
   if (run.budgetPaused) lines.push(`待拍板（预算上限）：${formatBudgetPauseQuestion(run)} 选项：继续执行 / 停止并保留已完成结果`);

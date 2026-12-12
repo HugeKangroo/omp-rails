@@ -110,6 +110,8 @@ export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, 
   return rules;
 }
 
+const CODE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|java|kt|scala|c|cc|cpp|h|hpp|cs|rb|php|swift|lua|gd|glsl|hlsl|wgsl|sh|bash|zsh|sql|vue|svelte|astro)$/i;
+
 function buildSpecSyncHint(inspectDir: string, changed: readonly string[], codeChanges: readonly string[]): string | undefined {
   if (codeChanges.length === 0) return undefined;
   const specPath = findProjectSpecPath(inspectDir);
@@ -118,7 +120,8 @@ function buildSpecSyncHint(inspectDir: string, changed: readonly string[], codeC
       ? undefined
       : `项目存在需求真源 ${specPath} 且本次未同步更新；若涉及新功能或对外行为变化，请顺口提醒用户核对是否需起草最小 diff 更新该文档。`;
   }
-  return codeChanges.length >= 3
+  const sourceCodeCount = codeChanges.filter((f) => CODE_EXT_RE.test(f)).length;
+  return sourceCodeCount >= 3
     ? "本项目尚无 SPEC.md / docs/SPEC.md；若方向已渐成型，写回后可顺口问用户是否沉淀半页需求真源（仅记目标/不做/功能验收，由用户确认落盘）。"
     : undefined;
 }

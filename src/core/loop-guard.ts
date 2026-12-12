@@ -330,14 +330,19 @@ export class StageLoopGuard {
     }
     this.lastEditFail = null;
     this.lastErrorConsecutive = null;
-    this.lastReadCall = null;
-    this.recentReadKeys = [];
     const clearPrefix = toolName === "bash" ? `bash:${normalizeBashKey(ev.input)}|` : `${toolName}|`;
     if (this.lastErrorAcrossEdits?.sig.startsWith(clearPrefix)) {
       this.lastErrorAcrossEdits = null;
     }
     for (const key of [...this.errorHistory.keys()]) {
       if (key.startsWith(clearPrefix)) this.errorHistory.delete(key);
+    }
+    if (toolName !== "bash" && toolName !== "wait") {
+      const res = this.handleReadRepeat(toolName, ev.input);
+      if (res.severity !== "none") return res;
+    } else {
+      this.lastReadCall = null;
+      this.recentReadKeys = [];
     }
     return this.checkConvergenceBudget(toolName);
   }

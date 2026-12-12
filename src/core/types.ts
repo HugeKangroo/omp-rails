@@ -43,7 +43,8 @@ export interface StepInput {
 export interface StepDecisionRequest { question: string; options?: string[]; askedAt: number; }
 export interface StepDecisionRecord { question: string; options?: string[]; answer: string; answeredAt: number; }
 export interface StepVerifyEntry { id: string; command: string; exitCode: number; outputTail?: string; }
-export interface StepReviewResult { passed: boolean; verdict: string; issues: string[]; }
+export interface StepReviewResult { passed: boolean; verdict: string; issues: string[]; unverified?: string[]; }
+export interface StepArtifacts { visual?: string[]; media3d?: string[]; }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
 export interface SnapshotEntry { sha256: string; byteSize: number; }
 
@@ -70,6 +71,8 @@ export interface StepState {
   changedFiles: string[];
   summary?: string;
   reportPath?: string;
+  reportToc?: string[];
+  artifacts?: StepArtifacts;
   error?: string;
   conflictFiles?: string[];
   baselineIgnoredFiles?: string[];

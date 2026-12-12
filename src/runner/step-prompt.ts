@@ -1,0 +1,123 @@
+import { formatUpstreamDeliverable, type UpstreamDeliverable } from "../core/deliverable.ts";
+import { buildProjectOrientation } from "../core/orientation.ts";
+import { normalizeModelSpec } from "../core/settings.ts";
+import type { RailsSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
+
+export interface DiscoveredAgentSpec {
+  name: string;
+  source?: string;
+  tools?: string[];
+  model?: string | string[];
+  thinkingLevel?: string;
+  systemPrompt?: string;
+  prompt?: string;
+}
+
+export interface ExecuteStepTurnInput {
+  pi: any;
+  hostCtx: any;
+  settings: RailsSettings;
+  step: StepState;
+  workDir: string;
+  repoRoot: string;
+  launchCwd?: string;
+  isProjectTrusted: boolean;
+  noContextFiles?: boolean;
+  projectAgentOnly?: boolean;
+  upstreamSummaries: readonly UpstreamDeliverable[];
+  runContext?: string;
+  repairFeedback?: string;
+  escalateModel?: boolean;
+  signal?: AbortSignal;
+  onActivity?: (label: string) => void;
+  onMessage?: (msg: unknown) => void;
+}
+
+export interface ExecuteStepTurnResult {
+  outcome: "done" | "needs_decision" | "loop_stopped" | "aborted" | "error";
+  assistantText: string;
+  decision?: StepDecisionRequest;
+  error?: string;
+  usage: UsageSummary;
+}
+
+export function appendStepSystemPrompt(base: unknown, stepBlock: string): unknown {
+  if (Array.isArray(base)) return [...base, stepBlock];
+  if (typeof base === "string" && base.trim()) return `${base.trimEnd()}\n\n${stepBlock}`;
+  return stepBlock;
+}
+
+export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): string {
+  const orient = buildProjectOrientation(input.workDir);
+  const customBody = (agentSpec?.systemPrompt ?? agentSpec?.prompt ?? "").trim();
+  const decisionRule = input.noContextFiles === true
+    ? ""
+    : " Only call `need_decision` if you hit a genuine ambiguity, missing preference, or creative/direction trade-off requiring the human user's decision.";
+  const modeGuidance = input.step.mode === "read"
+    ? `Stay strictly read-only. Separate verified facts (citing observed files/lines/sources) from inferences; explicitly flag unverified facts, gaps, or uncovered scope instead of guessing to pad your answer.${decisionRule} Finish with a concise, well-structured factual report.`
+    : (input.step.mode === "action"
+      ? `You have full OMP external/interactive capabilities (browser/eval, MCP, LSP, commands) inside a clean session, but MUST NOT modify local workspace files.${decisionRule} Finish with a concise factual report noting any generated preview/media paths and unverified boundaries.`
+      : `You are working inside an isolated workspace. Produce clean, minimal deliverables directly on disk; this assignment explicitly instructs you to run relevant verification checks where applicable. Keep source code free of redundant narrating comments (express code intent via names, types, and tests) and keep prose/docs accurate and concise. In your final summary, state concrete deliverables/changes, exact verification results, any visual/media preview paths produced, and any unverified scope or remaining risk — never claim unverified results.${decisionRule}`);
+  const blocks = [
+    `You are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.`,
+    modeGuidance,
+    "Never invent file paths, figures, APIs, test results, or external facts. Do not attempt to write global skills or memory.",
+    `<project-orientation>\n${orient}\n</project-orientation>`,
+  ];
+  if (customBody) blocks.push(`<agent-profile name="${agentSpec!.name}">\n${customBody}\n</agent-profile>`);
+  if (input.step.instructions) blocks.push(`<step-instructions>\n${input.step.instructions}\n</step-instructions>`);
+  return blocks.join("\n\n");
+}
+
+export function buildStepUserPrompt(
+  input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runContext" | "repairFeedback">,
+): string {
+  const parts = [`Task goal:\n${input.step.goal}`];
+  if (input.runContext?.trim() && !input.step.goal.includes(input.runContext.trim())) {
+    parts.push(`Background & constraints:\n${input.runContext.trim()}`);
+  }
+  if (input.step.acceptance?.length) {
+    parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
+  }
+  if (input.upstreamSummaries.length > 0) {
+    const hasProgressiveReport = input.upstreamSummaries.some((u) => Boolean(u.reportPath || u.artifacts?.visual?.length));
+    const header = hasProgressiveReport
+      ? "Upstream completed deliverables (L1 index below — progressively `read` cited full reports/sections or visual artifacts before synthesizing or relying on exact details):"
+      : "Upstream completed steps:";
+    parts.push(`${header}\n${input.upstreamSummaries.map(formatUpstreamDeliverable).join("\n\n")}`);
+  }
+  if (input.step.conflictFiles?.length) {
+    parts.push(`Merge conflicts present in workspace — resolve conflict markers cleanly in:\n- ${input.step.conflictFiles.join("\n- ")}`);
+  }
+  if (input.step.decisionHistory?.length) {
+    const qa = input.step.decisionHistory.map((d, i) => {
+      const opts = d.options?.length ? ` [Options: ${d.options.join(" | ")}]` : "";
+      return `${i + 1}. Q: ${d.question}${opts}\n   Human answer: ${d.answer}`;
+    }).join("\n");
+    parts.push(`Human user decisions for this step (satisfy all confirmed choices; later corrections supersede earlier ones):\n${qa}`);
+  } else if (input.step.answer) {
+    parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
+  }
+  if (input.repairFeedback) {
+    const header = input.step.attempt >= 3
+      ? `Previous check failed repeatedly (attempt ${input.step.attempt}) — stop patching on the same assumption; explicitly state and falsify your root-cause premise before retrying:`
+      : "Previous check failed — fix the root cause and re-verify:";
+    parts.push(`${header}\n${input.repairFeedback}`);
+  }
+  return parts.join("\n\n");
+}
+
+export function pickModelSpec(
+  input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel">,
+  agentSpec: DiscoveredAgentSpec | null,
+): string | undefined {
+  const stepModel = normalizeModelSpec(input.step.model);
+  if (stepModel) return stepModel;
+  if (input.escalateModel) return normalizeModelSpec(input.settings.brainModel);
+  if (agentSpec && agentSpec.source !== "bundled") {
+    const rawCustom = Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model;
+    const customModel = normalizeModelSpec(rawCustom);
+    if (customModel) return customModel;
+  }
+  return normalizeModelSpec(input.step.mode === "read" ? input.settings.brainModel : input.settings.workerModel);
+}

@@ -2,14 +2,12 @@ import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowl
 import { expandTemplateSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { formatBudgetPauseQuestion, isCandidateVerified } from "../runner/run-store.ts";
+import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
 import { inspectGitRepo } from "../runner/worktree.ts";
-import {
-  checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview,
-  resolveVerifiedBudgetAnswer, type SensitivePreviewRecord,
-} from "./approval.ts";
+import { formatFileList, resolveVerifiedBudgetAnswer } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
+import { buildDagApplyTool } from "./tool-apply.ts";
 
 export interface ToolBindingDeps {
   pi: any; getScheduler: (cwd: string) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
@@ -46,7 +44,12 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     id: kit.str("Unique short step id (alphanumeric, '-', '_')."),
     title: kit.str("Short plain-language step title."),
     goal: kit.str("Clear concrete goal for this step."),
-    mode: kit.en(["read", "action", "write"], "'read' for static read-only file analysis (no bash/eval); 'action' for full OMP native tools (browser/eval, MCP, LSP, bash, skills) without modifying local workspace files (works in non-Git dirs & supports need_decision); 'write' for isolated local file edits (requires Git worktree)."),
+    mode: kit.en(
+      ["read", "action", "write"],
+      "'read' for static read-only analysis (no bash/eval; supports need_decision); "
+      + "'action' for full OMP native tools (browser/eval, MCP, LSP, bash, skills) without local file edits (non-Git ok & need_decision); "
+      + "'write' for isolated local file edits (requires Git worktree).",
+    ),
     dependsOn: kit.arr(kit.str(), "Upstream step ids that must finish first."),
     join: kit.en(["all", "first_pass"], "Join rule when dependsOn has multiple steps (default 'all')."),
     agent: kit.str("Optional native agent name (bundled or .omp/agents/<name>.md)."),
@@ -77,6 +80,15 @@ function parseTemplateParam(raw: unknown): { ok: true; value?: TemplateName } | 
     : { ok: false, error: `未知模板 "${raw}"，可选值：${TEMPLATE_NAMES.join(", ")}。` };
 }
 
+function parseBranchModeParam(raw: unknown): { ok: true; value?: "read" | "action" } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || (typeof raw === "string" && !raw.trim())) return { ok: true };
+  if (typeof raw !== "string") return { ok: false, error: "未知 branchMode 参数，可选值：read, action。" };
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed === "read" || trimmed === "action"
+    ? { ok: true, value: trimmed }
+    : { ok: false, error: `未知 branchMode "${raw}"，可选值：read, action。` };
+}
+
 function parseStepsParam(raw: unknown): { provided: boolean; steps?: StepInput[]; error?: string } {
   if (raw === undefined || raw === null) return { provided: false };
   if (!Array.isArray(raw)) return { provided: true, error: "参数 steps 必须是步骤数组。" };
@@ -93,11 +105,16 @@ function formatCompactStatus(run: RunState): string {
     const bits = [`${s.id} (${s.title}): ${s.status}`];
     if (s.changedFiles.length > 0) bits.push(`files=[${formatFileList(s.changedFiles, 6)}]`);
     if (s.verifyRuns.length > 0) bits.push(`verify=${s.verifyRuns.map((v) => `${v.id}:${v.exitCode}`).join(",")}`);
-    if (s.reviewResult) bits.push(`review=${s.reviewResult.passed ? "PASS" : "FAIL"}`);
+    if (s.reviewResult) {
+      const unv = s.reviewResult.unverified?.length ? `(+${s.reviewResult.unverified.length} unverified)` : "";
+      bits.push(`review=${s.reviewResult.passed ? "PASS" : "FAIL"}${unv}`);
+    }
+    if (s.artifacts?.visual?.length) bits.push(`visual=[${formatFileList(s.artifacts.visual, 4)}]`);
+    if (s.artifacts?.media3d?.length) bits.push(`media3d=[${formatFileList(s.artifacts.media3d, 4)}]`);
     if (s.decision) bits.push(`question="${s.decision.question}"${s.decision.options?.length ? ` options=[${s.decision.options.join(" | ")}]` : ""}`);
     if (s.conflictFiles?.length) bits.push(`conflicts=[${s.conflictFiles.join(", ")}]`);
     if (s.error) bits.push(`error="${s.error.slice(0, 240)}"`);
-    if (s.reportPath) bits.push(`report="${s.reportPath}"`);
+    if (s.reportPath) bits.push(`report="${s.reportPath}"${s.reportToc?.length ? ` toc=${s.reportToc.length}` : ""}`);
     if (s.summary && !s.decision && !s.error) bits.push(`summary="${s.summary.slice(0, 240)}"`);
     lines.push(`- ${bits.join(" | ")}`);
   }
@@ -120,10 +137,14 @@ function formatStepDetail(run: RunState, step: StepState): string {
   if (step.reviewResult) {
     lines.push(`review: ${step.reviewResult.passed ? "PASS" : "FAIL"} — ${step.reviewResult.verdict}`);
     if (step.reviewResult.issues.length > 0) lines.push(`reviewIssues: ${step.reviewResult.issues.join("; ")}`);
+    if (step.reviewResult.unverified?.length) lines.push(`reviewUnverified: ${step.reviewResult.unverified.join("; ")}`);
   }
+  if (step.artifacts?.visual?.length) lines.push(`visualArtifacts: ${formatFileList(step.artifacts.visual, 12)}`);
+  if (step.artifacts?.media3d?.length) lines.push(`media3dArtifacts: ${formatFileList(step.artifacts.media3d, 12)}`);
   if (step.decision) lines.push(`decision: ${step.decision.question}${step.decision.options?.length ? ` | options=[${step.decision.options.join(" | ")}]` : ""}`);
   if (step.conflictFiles?.length) lines.push(`conflicts: ${step.conflictFiles.join(", ")}`);
   if (step.reportPath) lines.push(`reportPath: ${step.reportPath}`);
+  if (step.reportToc?.length) lines.push(`reportToc:\n- ${step.reportToc.join("\n- ")}`);
   if (step.error) lines.push(`error: ${step.error}`);
   if (step.summary) lines.push(`summary:\n${step.summary}`);
   return lines.join("\n");
@@ -142,6 +163,10 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints (triggers zero-history blind review on deliverables)."),
       verify: kit.arr(kit.str(), "Optional shell verification commands for write or action steps."),
       branches: kit.arr(kit.str(), "Optional parallel branch goals for template='swarm_explore'."),
+      branchMode: kit.en(
+        ["read", "action"],
+        "Optional branch mode for template='swarm_explore' ('read' default; 'action' for browser/MCP/command parallel exploration).",
+      ),
     }, ["goal"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd();
@@ -154,6 +179,8 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       if (parsedSteps.error) return textResult(`错误：${parsedSteps.error}`);
       const parsedTemplate = parseTemplateParam(params?.template);
       if (!parsedTemplate.ok) return textResult(`错误：${parsedTemplate.error}`);
+      const parsedBranchMode = parseBranchModeParam(params?.branchMode);
+      if (!parsedBranchMode.ok) return textResult(`错误：${parsedBranchMode.error}`);
 
       const repoInfo = inspectGitRepo(cwd);
       const defaultTemplate: TemplateName = repoInfo.isGit && repoInfo.headSha ? "implement" : "action";
@@ -173,7 +200,10 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
             ...(s.mode !== "read" && verify && !cleanArr(s.verify) ? { verify } : {}),
             ...(acceptance && !cleanArr(s.acceptance) ? { acceptance } : {}),
           }))
-        : expandTemplateSteps({ template: template!, goal, context, rigor: settings.rigor, acceptance, verify, branches });
+        : expandTemplateSteps({
+            template: template!, goal, context, rigor: settings.rigor, acceptance, verify, branches,
+            branchMode: parsedBranchMode.value,
+          });
 
       try {
         const run = deps.getScheduler(cwd).startRun({
@@ -276,112 +306,6 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
   };
 }
 
-function handleApplyPreview(
-  deps: ToolBindingDeps, repoKey: string, scheduler: DagScheduler, isTrusted: boolean,
-  previewTurns: Map<string, SensitivePreviewRecord>,
-) {
-  const { run, preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
-  recordSensitivePreview(previewTurns, deps.getTurnState?.(), repoKey, run, governance.sensitiveFiles, preview?.changedFiles ?? []);
-  const lines = [formatCompactStatus(run)];
-  if (run.status === "verifying") {
-    lines.push("提示：候选改动正在执行集成校验，当前为草稿预览，校验完成前不可写回工作区。");
-  }
-  if (governance.sensitiveFiles.length > 0) {
-    const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
-    lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}，请向用户逐项说明后立即结束本轮，待用户下一轮明确同意后再 apply。`);
-  }
-  if (unrestorableFiles.length > 0) {
-    lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
-  }
-  if (governance.docDriftSummary) lines.push(`文档同步提示：${governance.docDriftSummary}`);
-  if (governance.specHint) lines.push(`需求真源提示：${governance.specHint}`);
-  if (preview) {
-    lines.push(`改动文件 (${preview.changedFiles.length}): ${formatFileList(preview.changedFiles, 15)}`);
-    if (preview.diffStat) lines.push(`变更统计:\n${preview.diffStat}`);
-    if (preview.diffPatch) lines.push(`改动详情:\n${preview.diffPatch}`);
-  } else if (run.status === "apply_failed") {
-    lines.push(run.error ?? "上次写回工作区过程中断，请先核对主目录文件与 .omp-rails/last-apply-undo.json。");
-  } else {
-    lines.push(run.status === "completed" ? "当前计划为只读或零文件改动任务，无需写回工作区。" : "当前计划无待应用的候选改动。");
-  }
-  return textResult(lines.join("\n\n"), { sensitiveFiles: governance.sensitiveFiles, changedFiles: preview?.changedFiles ?? [], unrestorableFiles });
-}
-
-function buildDagApplyTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>) {
-  const previewTurns = new Map<string, SensitivePreviewRecord>();
-  return {
-    name: "dag_apply",
-    label: "Preview, Apply, or Undo Changes",
-    description: "Preview isolated candidate changes (highlighting AGENTS.md, CLAUDE.md, SPEC.md, docs/SPEC.md, .omp/agents, .omp/skills, .omp/plugin-overrides.json), apply after user confirmation, undo the last apply, or discard.",
-    parameters: kit.obj({ action: kit.en(["preview", "apply", "undo", "discard"]) }, ["action"]),
-    execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
-      const cwd = ctx?.cwd ?? process.cwd();
-      const repoKey = deps.resolveRepoRoot(cwd);
-      const isTrusted = deps.resolveTrust(ctx, cwd);
-      const settings = deps.loadSettings(ctx, cwd, isTrusted);
-      const scheduler = deps.getScheduler(cwd);
-      scheduler.hydrate(cwd);
-      const action = typeof params?.action === "string" ? params.action : "";
-      try {
-        if (action === "preview") return handleApplyPreview(deps, repoKey, scheduler, isTrusted, previewTurns);
-        if (action === "apply") {
-          const cur = scheduler.getRun();
-          if (cur?.status === "completed") return textResult("当前计划为只读或零文件改动任务，无需写回工作区。");
-          if (cur?.status === "verifying") return textResult("写回已拦截：候选改动仍在集成校验中，校验完成前不可写回，请等待自动唤醒。", { blocked: true });
-          if (cur?.status === "apply_failed") return textResult(`写回已拦截：${cur.error ?? "上次写回中断，主目录可能已变更，禁止重复写回。"}`, { blocked: true });
-          if (cur?.status === "ready_to_apply") {
-            if (cur.isGitRepo && cur.candidateCommit && !isCandidateVerified(cur)) {
-              return textResult("写回已拦截：候选提交尚未完成现行版本的集成复验，请先执行 resume 复验后再确认写回。", { blocked: true });
-            }
-            const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
-            const changedFiles = preview?.changedFiles ?? [];
-            const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), repoKey, cur, governance.sensitiveFiles, changedFiles, previewTurns);
-            if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
-            if (changedFiles.length > 0) {
-              const gate = await confirmCandidateApply({
-                ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles,
-                sensitiveFiles: governance.sensitiveFiles, sensitiveLinks: governance.sensitiveLinks, docDriftSummary: governance.docDriftSummary,
-              });
-              if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
-            }
-          }
-          const res = scheduler.applyChanges();
-          if (!res.ok) return textResult(`写回失败：${res.error}`);
-          previewTurns.delete(repoKey);
-          syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
-          const undoHint = res.unrestorableFiles?.length
-            ? `；注意：${formatFileList(res.unrestorableFiles, 10)} 无法一键自动撤回`
-            : "；告知用户随时可说“撤回刚才的改动”一键还原";
-          return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}${undoHint}，回复时勿提内部工具名）。`);
-        }
-        if (action === "undo") {
-          const res = scheduler.undoLastApply(cwd);
-          if (!res.ok) return textResult(`撤回失败：${res.error}`, { driftedFiles: res.driftedFiles, skippedFiles: res.skippedFiles });
-          previewTurns.delete(repoKey);
-          syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
-          const skipNote = res.skippedFiles.length > 0 ? `（跳过超大或越界文件：${formatFileList(res.skippedFiles, 10)}）` : "";
-          return textResult(`已撤回最近一次写回，恢复 ${res.restoredFiles.length} 个文件：${formatFileList(res.restoredFiles, 15)}${skipNote}。`);
-        }
-        if (action === "discard") {
-          const wasApplyFailed = scheduler.getRun()?.status === "apply_failed";
-          const run = await scheduler.discardRun();
-          previewTurns.delete(repoKey);
-          syncHostStatusUi(ctx, settings.mode, run);
-          const extraNote = wasApplyFailed
-            ? " 注意：上次写回曾发生中断，主目录部分文件可能已变更，请核对工作区或 .omp-rails/last-apply-undo.json。"
-            : (!run.isGitRepo && run.steps.some((s) => s.mode === "write")
-                ? " 注意：该记录来自旧版非 Git 模式，主目录中可能已有先前直接写入的文件未自动回退，请人工核对文件或 .omp-rails/last-apply-undo.json。"
-                : "");
-          return textResult(`已放弃候选改动并清理临时现场（runId=${run.runId}）。${extraNote}`);
-        }
-        return textResult(`未知 action "${action}"。`);
-      } catch (err) {
-        return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`);
-      }
-    },
-  };
-}
-
 function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>) {
   return {
     name: "project_audit",
@@ -403,6 +327,6 @@ export function registerHarnessTools(deps: ToolBindingDeps): void {
   const stepSchema = buildStepSchema(kit);
   deps.pi.registerTool(buildDagRunTool(deps, kit, stepSchema));
   deps.pi.registerTool(buildDagControlTool(deps, kit, stepSchema));
-  deps.pi.registerTool(buildDagApplyTool(deps, kit));
+  deps.pi.registerTool(buildDagApplyTool({ ...deps, formatCompactStatus }, kit));
   deps.pi.registerTool(buildProjectAuditTool(deps, kit));
 }

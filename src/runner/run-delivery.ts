@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
 import { collectTerminalWriteSteps, projectRunStatus } from "../core/dag-graph.ts";
+import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
 import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { invalidateKnowledgeAuditCache } from "../core/knowledge-audit.ts";
-import type { RailsSettings, RunState, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
+import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
 import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
 import {
@@ -96,7 +97,8 @@ export interface IntegratedVerifyOptions {
   pi?: any; hostCtx?: any; settings?: RailsSettings; isProjectTrusted: boolean; signal?: AbortSignal;
   verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
   reviewStep?: (input: {
-    step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string; truncated?: boolean; workerOutput?: string; signal?: AbortSignal;
+    step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string; truncated?: boolean;
+    workerOutput?: string; artifacts?: StepArtifacts; signal?: AbortSignal;
   }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
 }
 
@@ -130,14 +132,18 @@ async function maybeReviewIntegratedCandidate(
     .filter((s) => s.summary?.trim())
     .map((s) => `[${s.id}] ${s.title}:\n${s.summary!.trim()}`)
     .join("\n\n");
+  const artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
   const diff = buildCandidatePreview(run.cwd, run.baseCommit!, run.candidateCommit!);
   const rev = options.reviewStep
-    ? await options.reviewStep({ step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated, ...(workerOutput ? { workerOutput } : {}), signal: options.signal })
+    ? await options.reviewStep({
+        step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch,
+        truncated: diff.truncated, ...(workerOutput ? { workerOutput } : {}), ...(artifacts ? { artifacts } : {}), signal: options.signal,
+      })
     : await runBlindReview({
         pi: options.pi, hostCtx: options.hostCtx, settings: effectiveSettings, step: synthStep, workDir: verifyDir,
         repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted,
         diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated,
-        ...(workerOutput ? { workerOutput } : {}), verifyRuns, signal: options.signal,
+        ...(workerOutput ? { workerOutput } : {}), ...(artifacts ? { artifacts } : {}), verifyRuns, signal: options.signal,
       });
   run.spentUsd += rev.usage.costUsd;
   return rev.result.passed ? { ok: true } : { ok: false, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };

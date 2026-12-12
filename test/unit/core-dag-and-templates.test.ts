@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import {
   buildDagSteps,
   collectTerminalWriteSteps,
@@ -9,6 +12,7 @@ import {
   isLinearPlan,
   projectRunStatus,
 } from "../../src/core/dag-graph.ts";
+import { classifyDeliverableArtifacts, extractMarkdownToc, formatUpstreamDeliverable } from "../../src/core/deliverable.ts";
 import { expandTemplateSteps } from "../../src/core/templates.ts";
 
 describe("core/templates & dag-graph", () => {
@@ -221,5 +225,78 @@ describe("core/templates & dag-graph", () => {
       id: "too-many", title: "Too many", goal: "g", mode: "write",
       verify: ["true", "true", "true", "true", "true", "false"],
     }])).toThrow(/max 5/);
+  });
+
+  test("extracts deterministic Markdown TOC, classifies multimodal artifacts safely & supports domain-neutral swarm_explore branchMode", () => {
+    const md = [
+      "# Scene Overview",
+      "Intro paragraph.",
+      "```md",
+      "# Fake Fenced Heading",
+      "```",
+      "## Lighting Pass",
+      "Key light at 45 deg.",
+      "### Notes",
+      "Check skin tones.",
+    ].join("\n");
+    expect(extractMarkdownToc(md)).toEqual([
+      "L1-L5 # Scene Overview",
+      "L6-L7 ## Lighting Pass",
+      "L8-L9 ### Notes",
+    ]);
+    expect(extractMarkdownToc("plain text without headings")).toEqual([]);
+
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-deliv-"));
+    try {
+      mkdirSync(path.join(dir, "renders"), { recursive: true });
+      mkdirSync(path.join(dir, "assets"), { recursive: true });
+      mkdirSync(path.join(dir, "clips"), { recursive: true });
+      writeFileSync(path.join(dir, "renders", "shot.png"), "png");
+      writeFileSync(path.join(dir, "renders", "board.pdf"), "pdf");
+      writeFileSync(path.join(dir, "assets", "hero.glb"), "glb");
+      writeFileSync(path.join(dir, "clips", "cut.mp4"), "mp4");
+
+      const artifacts = classifyDeliverableArtifacts(
+        dir,
+        ["renders/shot.png", "../outside.png", "README.md"],
+        "Preview at `renders/board.pdf`, mesh `assets/hero.glb`, clip clips/cut.mp4, missing `renders/ghost.png`, escape `../evil.png`.",
+      );
+      expect(artifacts).toEqual({
+        visual: ["renders/board.pdf", "renders/shot.png"],
+        media3d: ["assets/hero.glb", "clips/cut.mp4"],
+      });
+      expect(classifyDeliverableArtifacts(dir, ["README.md"], "No assets.")).toBeUndefined();
+
+      const formatted = formatUpstreamDeliverable({
+        id: "render",
+        title: "Render Pass",
+        summary: "Preview ready.",
+        reportPath: "/tmp/render.md",
+        reportToc: ["L1-L5 # Scene Overview"],
+        artifacts,
+      });
+      expect(formatted).toContain("Full report: /tmp/render.md");
+      expect(formatted).toContain("Outline (TOC): L1-L5 # Scene Overview");
+      expect(formatted).toContain("Visual artifacts (inspect directly via `read`): renders/board.pdf, renders/shot.png");
+      expect(formatted).toContain("3D/Media/Game binary artifacts: assets/hero.glb, clips/cut.mp4");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Domain-neutral templates: no hardcoded software-engineer agent='scout', and swarm_explore supports branchMode='action':
+    for (const tpl of ["investigate", "refactor", "swarm_explore"] as const) {
+      const steps = expandTemplateSteps({ template: tpl, goal: "Compare options", rigor: "balanced" });
+      expect(steps.every((s) => s.agent === undefined)).toBe(true);
+    }
+    const defaultSwarm = expandTemplateSteps({ template: "swarm_explore", goal: "Compare", rigor: "balanced", branches: ["A", "B"] });
+    expect(defaultSwarm[0]!.mode).toBe("read");
+    expect(defaultSwarm[1]!.mode).toBe("read");
+    expect(defaultSwarm[2]!.mode).toBe("read");
+    const actionSwarm = expandTemplateSteps({
+      template: "swarm_explore", goal: "Live browser compare", rigor: "balanced", branches: ["Check site A", "Check site B"], branchMode: "action",
+    });
+    expect(actionSwarm[0]!.mode).toBe("action");
+    expect(actionSwarm[1]!.mode).toBe("action");
+    expect(actionSwarm[2]!.mode).toBe("read");
   });
 });

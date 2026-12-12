@@ -1,6 +1,6 @@
 import { collectGovernanceSymlinkRoots, findProjectSpecPath, isGovernanceSensitivePath, isPathSensitiveInDir } from "../core/doc-governance.ts";
-import { getRigorPolicy } from "../core/settings.ts";
-import type { RailsSettings, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
+import { getRigorPolicy, modelSupportsImage, resolveModelSpec } from "../core/settings.ts";
+import type { RailsSettings, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { executeStepTurn } from "./step-executor.ts";
 
 const MAX_INLINE_WORKER_OUTPUT_CHARS = 8_000;
@@ -56,29 +56,63 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
     && /^(?:VERDICT\s*:\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(verdictLine)
     && !/\bFAIL\b/i.test(verdictLine);
 
-  const issues = lines
-    .filter((l) => /^[-*•]\s+/.test(l) || /^\d+\.\s+/.test(l))
-    .map((l) => l.replace(/^(?:[-*•]|\d+\.)\s+/, "").trim())
-    .filter(Boolean);
+  const issues: string[] = [];
+  const unverified: string[] = [];
+  let inUnverified = false;
+  for (const rawLine of lines) {
+    const cleaned = stripMarkdownDecorators(rawLine);
+    const unvMatch = /^UNVERIFIED\s*[:：]\s*(.*)$/i.exec(cleaned);
+    if (unvMatch) {
+      inUnverified = true;
+      if (unvMatch[1]?.trim()) unverified.push(unvMatch[1].trim());
+      continue;
+    }
+    if (/^VERDICT\s*:/i.test(cleaned)) { inUnverified = false; continue; }
+    if (/^[-*•]\s+/.test(rawLine) || /^\d+\.\s+/.test(rawLine)) {
+      const item = rawLine.replace(/^(?:[-*•]|\d+\.)\s+/, "").trim();
+      if (!item) continue;
+      if (inUnverified) unverified.push(item);
+      else issues.push(item);
+    }
+  }
 
-  if (isExactPass) return { passed: true, verdict: verdictLine, issues: [] };
+  const unvField = unverified.length > 0 ? { unverified } : {};
+  if (isExactPass) return { passed: true, verdict: verdictLine, issues: [], ...unvField };
   return {
     passed: false,
     verdict: verdictLine,
     issues: issues.length > 0 ? issues : [text.slice(0, 400)],
+    ...unvField,
   };
+}
+
+export function selectBlindReviewModelSpec(input: {
+  hasVisualArtifacts: boolean;
+  settings: RailsSettings;
+  hostCtx: any;
+  ompSettings?: { getModelRole?: (role: string) => string | undefined };
+}): { modelSpec?: string; visionCapable?: boolean } {
+  if (!input.hasVisualArtifacts) return {};
+  const primary = resolveModelSpec(input.settings.brainModel, input.hostCtx, input.ompSettings);
+  const primaryCap = modelSupportsImage(primary.model);
+  if (primaryCap !== false) return { visionCapable: primaryCap };
+  const vision = resolveModelSpec("@vision", input.hostCtx, input.ompSettings);
+  if (modelSupportsImage(vision.model) === true) return { modelSpec: "@vision", visionCapable: true };
+  return { visionCapable: false };
 }
 
 export interface RunBlindReviewInput {
   pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
   isProjectTrusted: boolean; diffStat?: string; diffPatch?: string; truncated?: boolean;
-  workerOutput?: string; reportPath?: string; verifyRuns: readonly StepVerifyEntry[];
+  workerOutput?: string; reportPath?: string; reportToc?: readonly string[]; artifacts?: StepArtifacts;
+  verifyRuns: readonly StepVerifyEntry[];
   signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }
 
 export function buildBlindReviewGoal(input: {
   step: Pick<StepState, "goal" | "acceptance" | "decisionHistory"> & Partial<Pick<StepState, "mode">>;
   diffStat?: string; diffPatch?: string; truncated?: boolean; workerOutput?: string; reportPath?: string;
+  reportToc?: readonly string[]; artifacts?: StepArtifacts; visionCapable?: boolean;
   specPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
 }): string {
   const verifySummary = input.verifyRuns.length > 0
@@ -87,7 +121,7 @@ export function buildBlindReviewGoal(input: {
   const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
   const sections = [
     "Independently audit the deliverable below against the original goal and workspace source material. You have NO prior worker conversation.",
-    "Check all four dimensions as applicable: (1) factual & numerical accuracy (cross-check numbers, dates, amounts, IDs, citations against workspace files via `read`), (2) claims, reasoning & internal consistency (flag unsupported leaps, speculation stated as fact, or self-contradictions), (3) full coverage of acceptance criteria & confirmed human decisions (including format/language/scope rules), and (4) file diff correctness & safety when changes exist.",
+    "Check all applicable dimensions: (1) factual & numerical accuracy (cross-check numbers, dates, amounts, IDs, citations against workspace files via `read`), (2) claims, reasoning & internal consistency (flag unsupported leaps, speculation stated as fact, or self-contradictions), (3) full coverage of acceptance criteria & confirmed human decisions (including format/language/scope rules), and (4) file diff, structural, or visual/media artifact quality.",
     `Original goal:\n${input.step.goal}`,
   ];
   if (input.specPath) {
@@ -99,16 +133,34 @@ export function buildBlindReviewGoal(input: {
     sections.push(
       `Acceptance criteria (verify every item against the deliverable and workspace files; FAIL if any required item is unmet):\n- ${input.step.acceptance.join("\n- ")}`,
     );
+  } else {
+    sections.push(
+      "Autonomous rubric derivation: No explicit acceptance checklist was supplied. First derive 3–5 concrete, domain-appropriate verification criteria from the goal and deliverable modality (accuracy, logic/consistency, completeness, failure modes, and visual/structural quality where relevant), then audit every criterion against primary evidence.",
+    );
   }
   if (input.step.decisionHistory?.length) {
     const qa = input.step.decisionHistory.map((d, i) => `${i + 1}. Q: ${d.question}${d.options?.length ? ` [${d.options.join(" | ")}]` : ""} -> Answer: ${d.answer}`).join("\n");
     sections.push(`Confirmed human decisions during this step (verify the deliverable honors them):\n${qa}`);
   }
+  if (input.artifacts?.visual?.length) {
+    const list = input.artifacts.visual.join(", ");
+    sections.push(
+      input.visionCapable === false
+        ? `Visual artifacts present (${list}), but the current review model lacks image input capability. Do NOT claim visual inspection passed; verify all text/structural/data criteria and list every visual artifact under UNVERIFIED: for human visual sign-off.`
+        : `Visual artifacts to inspect directly via \`read\`: ${list} — inspect images/renders/keyframes/PDFs directly for visual defects, clipping, readability, continuity, and alignment with the goal. List subjective aesthetic sign-off items under UNVERIFIED:.`,
+    );
+  }
+  if (input.artifacts?.media3d?.length) {
+    sections.push(
+      `3D/Media/Game binary artifacts: ${input.artifacts.media3d.join(", ")} — inspect scripts, metadata, and any rendered previews above; list unrendered binary or interactive playback qualities you cannot directly observe under UNVERIFIED: (or FAIL if acceptance explicitly required rendered visual proof).`,
+    );
+  }
   if (input.workerOutput?.trim()) {
     const trimmed = input.workerOutput.trim();
     const cut = trimmed.length > MAX_INLINE_WORKER_OUTPUT_CHARS;
     const body = cut ? `${trimmed.slice(0, MAX_INLINE_WORKER_OUTPUT_CHARS)}\n…(truncated)` : trimmed;
-    const pathHint = cut && input.reportPath ? `\nNOTE: Full worker report saved at ${input.reportPath}; use \`read\` to inspect omitted details.` : "";
+    const tocHint = cut && input.reportToc?.length ? `\nOutline (TOC): ${input.reportToc.join(" | ")}` : "";
+    const pathHint = cut && input.reportPath ? `\nNOTE: Full worker report saved at ${input.reportPath}; use \`read\` with Outline line ranges to inspect omitted sections.${tocHint}` : "";
     sections.push(`Worker deliverable / report:${pathHint}\n~~~~\n${body}\n~~~~`);
   }
   if (input.verifyRuns.length > 0 || hasDiff) sections.push(`Automated checks:\n${verifySummary}`);
@@ -122,18 +174,26 @@ export function buildBlindReviewGoal(input: {
     );
   }
   sections.push(
-    "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n\nOR:\nVERDICT: FAIL\n- <concrete factual/numerical error, logic contradiction, unmet acceptance item, or code/data defect with exact evidence or file:line>",
-    "Do NOT block on minor phrasing or style preferences.",
+    "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Optional — only if subjective taste or unobservable visual/runtime items remain:\nUNVERIFIED:\n- <item requiring human visual/aesthetic sign-off with path>]\n\nOR:\nVERDICT: FAIL\n- <concrete factual/numerical error, logic contradiction, visual/structural defect, or unmet acceptance item with exact evidence or file:line>",
+    "Never claim an uninspected visual or runtime quality passed. Do NOT block on minor phrasing or style preferences.",
   );
   return sections.join("\n\n");
 }
 
 export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }> {
   const specPath = findProjectSpecPath(input.workDir);
+  const routing = selectBlindReviewModelSpec({
+    hasVisualArtifacts: Boolean(input.artifacts?.visual?.length),
+    settings: input.settings,
+    hostCtx: input.hostCtx,
+    ompSettings: input.pi?.pi?.settings,
+  });
   const reviewStep: StepState = {
-    id: `${input.step.id}-review`, title: `${input.step.title} 独立复核`, goal: buildBlindReviewGoal({ ...input, specPath }),
+    id: `${input.step.id}-review`, title: `${input.step.title} 独立复核`,
+    goal: buildBlindReviewGoal({ ...input, specPath, visionCapable: routing.visionCapable }),
     mode: "read", dependsOn: [], join: "all", agent: "reviewer",
-    instructions: "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, and any file diffs directly against the deliverable and workspace files. Only flag concrete defects grounded in evidence.",
+    ...(routing.modelSpec ? { model: routing.modelSpec } : {}),
+    instructions: "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, visual artifacts, and any file diffs directly against the deliverable and workspace files. Never fake-PASS uninspected visual/media qualities; list them under UNVERIFIED:.",
     status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
   const turn = await executeStepTurn({

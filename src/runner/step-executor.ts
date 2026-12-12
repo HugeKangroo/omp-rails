@@ -1,7 +1,15 @@
 import { appendLoopGuardNotice, StageLoopGuard } from "../core/loop-guard.ts";
-import { buildProjectOrientation } from "../core/orientation.ts";
 import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
-import type { RailsSettings, StepDecisionRequest, StepMode, StepState, UsageSummary } from "../core/types.ts";
+import type { RailsSettings, StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
+import {
+  appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
+  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult,
+} from "./step-prompt.ts";
+
+export {
+  appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
+  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult,
+};
 
 const LOCAL_FILE_WRITE_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "notebook_edit"]);
 
@@ -33,11 +41,6 @@ async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
       savedChildReentryEnv = undefined;
     }
   }
-}
-
-export interface DiscoveredAgentSpec {
-  name: string; source?: string; tools?: string[]; model?: string | string[];
-  thinkingLevel?: string; systemPrompt?: string; prompt?: string;
 }
 
 export async function resolveNativeAgentSpec(input: {
@@ -112,7 +115,7 @@ function sumSessionUsage(messages: readonly any[]): UsageSummary {
 }
 
 export async function applyChildToolScope(
-  childSession: any, pi: any, mode: StepMode, agentSpec: DiscoveredAgentSpec | null,
+  childSession: any, pi: any, mode: StepMode, agentSpec: DiscoveredAgentSpec | null, allowDecision = mode !== "read",
 ): Promise<string[] | null> {
   if (typeof childSession?.getActiveToolNames !== "function" || typeof childSession?.setActiveToolsByName !== "function") return null;
   const baseActive: string[] = childSession.getActiveToolNames();
@@ -124,106 +127,16 @@ export async function applyChildToolScope(
   const declared = agentSpec?.tools?.length ? agentSpec.tools.filter((t) => allMounted.has(t)) : [];
   const scoped = declared.length > 0 ? filterMode(declared) : [];
   let desired = scoped.length > 0 ? scoped : filterMode(baseActive);
-  if (mode !== "read" && allMounted.has("need_decision")) desired = [...new Set([...desired, "need_decision"])];
+  if (allowDecision && allMounted.has("need_decision")) desired = [...new Set([...desired, "need_decision"])];
   await childSession.setActiveToolsByName(desired);
   return desired;
-}
-
-export interface ExecuteStepTurnInput {
-  pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string;
-  launchCwd?: string; isProjectTrusted: boolean; noContextFiles?: boolean; projectAgentOnly?: boolean;
-  upstreamSummaries: readonly { id: string; title: string; summary: string }[];
-  runContext?: string; repairFeedback?: string; escalateModel?: boolean;
-  signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
-}
-
-export interface ExecuteStepTurnResult {
-  outcome: "done" | "needs_decision" | "loop_stopped" | "aborted" | "error";
-  assistantText: string; decision?: StepDecisionRequest; error?: string; usage: UsageSummary;
-}
-
-export function appendStepSystemPrompt(base: unknown, stepBlock: string): unknown {
-  if (Array.isArray(base)) return [...base, stepBlock];
-  if (typeof base === "string" && base.trim()) return `${base.trimEnd()}\n\n${stepBlock}`;
-  return stepBlock;
-}
-
-function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): string {
-  const orient = buildProjectOrientation(input.workDir);
-  const customBody = (agentSpec?.systemPrompt ?? agentSpec?.prompt ?? "").trim();
-  const blocks = [
-    `You are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.`,
-    input.step.mode === "read"
-      ? "Stay strictly read-only. Separate verified facts (citing observed files/lines) from inferences; "
-        + "explicitly flag unverified APIs, gaps, or uncovered scope instead of guessing to pad your answer. Finish with a concise factual report."
-      : (input.step.mode === "action"
-        ? "You have full OMP external/interactive capabilities (browser/eval, MCP, LSP, commands) inside a clean session, but MUST NOT modify local workspace files. "
-          + "Only call `need_decision` if you hit a genuine ambiguity or action requiring the human user's decision. Finish with a concise factual report."
-        : "You are working inside an isolated workspace. Make clean, minimal changes directly on disk; this assignment explicitly instructs you to run relevant verification checks/tests after editing. "
-          + "Do not add narrating or redundant code comments; express intent through clear names, types, and tests instead. "
-          + "In your final summary, state concrete changes made, exact verification commands/results, and any unverified scope or remaining risk — never claim unverified fixes. "
-          + "Only call `need_decision` if you hit a genuine ambiguity that requires the human user's decision."),
-    "Never invent file paths, APIs, test results, or external facts. Do not attempt to write global skills or memory.",
-    `<project-orientation>\n${orient}\n</project-orientation>`,
-  ];
-  if (customBody) blocks.push(`<agent-profile name="${agentSpec!.name}">\n${customBody}\n</agent-profile>`);
-  if (input.step.instructions) blocks.push(`<step-instructions>\n${input.step.instructions}\n</step-instructions>`);
-  return blocks.join("\n\n");
-}
-
-export function buildStepUserPrompt(input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runContext" | "repairFeedback">): string {
-  const parts = [`Task goal:\n${input.step.goal}`];
-  if (input.runContext?.trim() && !input.step.goal.includes(input.runContext.trim())) {
-    parts.push(`Background & constraints:\n${input.runContext.trim()}`);
-  }
-  if (input.step.acceptance?.length) {
-    parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
-  }
-  if (input.upstreamSummaries.length > 0) {
-    const lines = input.upstreamSummaries.map((u) => `- [${u.id}] ${u.title}:\n${u.summary}`).join("\n\n");
-    parts.push(`Upstream completed steps:\n${lines}`);
-  }
-  if (input.step.conflictFiles?.length) {
-    parts.push(`Merge conflicts present in workspace — resolve conflict markers cleanly in:\n- ${input.step.conflictFiles.join("\n- ")}`);
-  }
-  if (input.step.decisionHistory?.length) {
-    const qa = input.step.decisionHistory.map((d, i) => {
-      const opts = d.options?.length ? ` [Options: ${d.options.join(" | ")}]` : "";
-      return `${i + 1}. Q: ${d.question}${opts}\n   Human answer: ${d.answer}`;
-    }).join("\n");
-    parts.push(`Human user decisions for this step (satisfy all confirmed choices; later corrections supersede earlier ones):\n${qa}`);
-  } else if (input.step.answer) {
-    parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
-  }
-  if (input.repairFeedback) {
-    const header = input.step.attempt >= 3
-      ? `Previous check failed repeatedly (attempt ${input.step.attempt}) — stop patching on the same assumption; explicitly state and falsify your root-cause premise before editing:`
-      : "Previous check failed — fix the root cause and re-verify:";
-    parts.push(`${header}\n${input.repairFeedback}`);
-  }
-  return parts.join("\n\n");
-}
-
-export function pickModelSpec(
-  input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel">,
-  agentSpec: DiscoveredAgentSpec | null,
-): string | undefined {
-  const stepModel = normalizeModelSpec(input.step.model);
-  if (stepModel) return stepModel;
-  if (input.escalateModel) return normalizeModelSpec(input.settings.brainModel);
-  if (agentSpec && agentSpec.source !== "bundled") {
-    const rawCustom = Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model;
-    const customModel = normalizeModelSpec(rawCustom);
-    if (customModel) return customModel;
-  }
-  return normalizeModelSpec(input.step.mode === "read" ? input.settings.brainModel : input.settings.workerModel);
 }
 
 function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
   return {
     name: "need_decision",
     label: "Need Decision",
-    description: "Pause this step and ask the human user to resolve a genuine ambiguity or product trade-off.",
+    description: "Pause this step and ask the human user to resolve a genuine ambiguity or creative/product trade-off.",
     parameters: {
       type: "object",
       properties: {
@@ -330,7 +243,8 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   const guardExtension = buildLoopGuardExtension(input.settings.rigor, input.step.mode, (reason) => { loopStopReason = reason; safeAbortChild(); });
   const onAbort = () => safeAbortChild();
   input.signal?.addEventListener("abort", onAbort, { once: true });
-  const customTools = input.step.mode !== "read" ? [needDecisionTool] : [];
+  const allowDecision = input.noContextFiles !== true;
+  const customTools = allowDecision ? [needDecisionTool] : [];
 
   try {
     const inMem = input.pi?.pi?.SessionManager?.inMemory?.(input.workDir);
@@ -356,7 +270,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     if (input.signal?.aborted) {
       return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
     }
-    await applyChildToolScope(childSession, input.pi, input.step.mode, agentSpec);
+    await applyChildToolScope(childSession, input.pi, input.step.mode, agentSpec, allowDecision);
 
     const unsubscribe = typeof childSession?.subscribe === "function"
       ? childSession.subscribe((ev: any) => {

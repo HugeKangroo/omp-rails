@@ -8,6 +8,7 @@ export interface ExpandTemplateInput {
   acceptance?: string[];
   verify?: string[];
   branches?: string[];
+  branchMode?: "read" | "action";
 }
 
 export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
@@ -23,7 +24,6 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           title: "深度调研与事实核验",
           goal: `围绕目标做只读调研与交叉核验，核对原始文档/源码/数据与关键数值；区分已核查事实与推论，证据不足时如实说明缺口与未覆盖范围（不凑数猜测），给出清晰结论与建议下一步。\n\n目标：${fullGoal}`,
           mode: "read",
-          agent: "scout",
           acceptance: input.acceptance,
           verify: input.verify,
           review: reviewFlag,
@@ -63,7 +63,6 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           title: "影响面分析",
           goal: `先只读分析受影响模块、调用方、边界与潜在回归点，输出简洁改动方案。\n\n目标：${fullGoal}`,
           mode: "read",
-          agent: "scout",
           acceptance: input.acceptance,
         },
         {
@@ -87,6 +86,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
             `方向 B（系统或替代方案）：围绕目标从第一性原理探索更彻底或更优的替代路径。\n\n目标：${fullGoal}`,
           ];
       const branchIds: string[] = [];
+      const bMode = input.branchMode === "action" ? "action" : "read";
       const steps: StepInput[] = specs.map((branchGoal, idx) => {
         const id = `explore-${idx + 1}`;
         branchIds.push(id);
@@ -94,8 +94,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
           id,
           title: `并行探索 ${idx + 1}`,
           goal: branchGoal,
-          mode: "read",
-          agent: "scout",
+          mode: bMode,
           acceptance: input.acceptance,
         };
       });

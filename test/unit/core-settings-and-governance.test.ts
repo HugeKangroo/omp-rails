@@ -6,7 +6,7 @@ import { findProjectSpecPath, inspectChangedGovernance, isGovernanceSensitivePat
 import { auditProjectKnowledge, summarizeKnowledgeMaintenanceHint } from "../../src/core/knowledge-audit.ts";
 import { isReadOnlyInspectionBash, StageLoopGuard } from "../../src/core/loop-guard.ts";
 import { buildProjectOrientation } from "../../src/core/orientation.ts";
-import { DEFAULT_SETTINGS, getRigorPolicy, loadRailsSettings, resolveModelSpec } from "../../src/core/settings.ts";
+import { DEFAULT_SETTINGS, getRigorPolicy, loadRailsSettings, modelSupportsImage, resolveModelSpec } from "../../src/core/settings.ts";
 
 describe("core/settings, governance, knowledge-audit & loop-guard", () => {
   test("defaults to assist mode + balanced rigor, respects trust boundary & legacy keys", () => {
@@ -437,5 +437,58 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       rmSync(personalDir, { recursive: true, force: true });
       rmSync(engDir, { recursive: true, force: true });
     }
+  });
+
+  test("detects model image capability, scopes starter specHint to source-code files & guards identical eval/MCP loops", () => {
+    expect(modelSupportsImage({ id: "v", input: ["text", "image"] })).toBe(true);
+    expect(modelSupportsImage({ id: "t", input: ["text"] })).toBe(false);
+    expect(modelSupportsImage({ id: "u" })).toBeUndefined();
+    expect(modelSupportsImage(undefined)).toBeUndefined();
+
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-noncode-spec-"));
+    try {
+      const nonCodeGov = inspectChangedGovernance({
+        cwd: dir,
+        changedFiles: ["notes/plan.md", "sheets/budget.csv", "renders/preview.png"],
+        isProjectTrusted: true,
+      });
+      expect(nonCodeGov.specHint).toBeUndefined();
+
+      const codeGov = inspectChangedGovernance({
+        cwd: dir,
+        changedFiles: ["src/a.ts", "src/b.ts", "src/c.ts"],
+        isProjectTrusted: true,
+      });
+      expect(codeGov.specHint).toBeDefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const evalGuard = new StageLoopGuard({ repeatThreshold: 3 });
+    expect(evalGuard.observeToolResult({ toolName: "eval", input: { code: "1+1" }, content: "2" }).severity).toBe("none");
+    expect(evalGuard.observeToolResult({ toolName: "eval", input: { code: "1+1" }, content: "2" }).severity).toBe("none");
+    const evalNudge = evalGuard.observeToolResult({ toolName: "eval", input: { code: "1+1" }, content: "2" });
+    expect(evalNudge.severity).toBe("nudge");
+    expect(evalNudge.kind).toBe("redundant_read_loop");
+    const evalEsc = evalGuard.observeToolResult({ toolName: "eval", input: { code: "1+1" }, content: "2" });
+    expect(evalEsc.severity).toBe("escalate");
+    expect(evalEsc.kind).toBe("redundant_read_loop");
+
+    // Varied args on eval and repeated wait calls do NOT trip redundant_read_loop:
+    const variedGuard = new StageLoopGuard({ repeatThreshold: 3 });
+    for (let i = 0; i < 4; i += 1) {
+      expect(variedGuard.observeToolResult({ toolName: "eval", input: { code: `step(${i})` }, content: "ok" }).severity).toBe("none");
+    }
+    for (let i = 0; i < 5; i += 1) {
+      expect(variedGuard.observeToolResult({ toolName: "wait", input: { ms: 1000 }, content: "ok" }).severity).toBe("none");
+    }
+
+    // Identical MCP tool calls also trigger redundant_read_loop:
+    const mcpGuard = new StageLoopGuard({ repeatThreshold: 3 });
+    expect(mcpGuard.observeToolResult({ toolName: "mcp_blender_scene", input: { id: "main" }, content: "{}" }).severity).toBe("none");
+    expect(mcpGuard.observeToolResult({ toolName: "mcp_blender_scene", input: { id: "main" }, content: "{}" }).severity).toBe("none");
+    const mcpNudge = mcpGuard.observeToolResult({ toolName: "mcp_blender_scene", input: { id: "main" }, content: "{}" });
+    expect(mcpNudge.severity).toBe("nudge");
+    expect(mcpNudge.kind).toBe("redundant_read_loop");
   });
 });

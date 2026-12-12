@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_SETTINGS, isHostReadOnlyTool } from "../../src/core/settings.ts";
-import { buildBlindReviewGoal, parseBlindReviewVerdict, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
+import { buildBlindReviewGoal, parseBlindReviewVerdict, selectBlindReviewModelSpec, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
 import { appendStepSystemPrompt, applyChildToolScope, buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, executeStepTurn, pickModelSpec, resolveNativeAgentSpec } from "../../src/runner/step-executor.ts";
@@ -2647,6 +2647,185 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sRead.getRun()!.steps[0]!.verifyRuns[0]!.exitCode).toBe(0);
     } finally {
       rmSync(nonGitDir, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces progressive L1/L2 deliverable handoff, read need_decision, @vision routing & three-state blind review", async () => {
+    // 1. Three-state verdict parsing (PASS/FAIL + optional UNVERIFIED):
+    const passWithUnv = parseBlindReviewVerdict(
+      "VERDICT: PASS\nObjective checks pass.\nUNVERIFIED:\n- Lighting mood requires human visual sign-off\n- Color grading subjective",
+    );
+    expect(passWithUnv.passed).toBe(true);
+    expect(passWithUnv.issues).toEqual([]);
+    expect(passWithUnv.unverified).toEqual([
+      "Lighting mood requires human visual sign-off",
+      "Color grading subjective",
+    ]);
+
+    const failWithInlineUnv = parseBlindReviewVerdict(
+      "VERDICT: FAIL\n- Missing citation\nUNVERIFIED: Camera framing needs human check",
+    );
+    expect(failWithInlineUnv.passed).toBe(false);
+    expect(failWithInlineUnv.issues).toEqual(["Missing citation"]);
+    expect(failWithInlineUnv.unverified).toEqual(["Camera framing needs human check"]);
+
+    // 2. Multimodal @vision auto-routing using OMP model.input schema:
+    const textOnlyModel = { provider: "p", id: "text-only", input: ["text"] };
+    const visionModel = { provider: "p", id: "vision-pro", input: ["text", "image"] };
+    const routed = selectBlindReviewModelSpec({
+      ompSettings: {
+        getModelRole: (role: string) => (role === "vision" ? "p/vision-pro" : "p/text-only"),
+      },
+      hostCtx: {
+        model: textOnlyModel,
+        modelRegistry: { getAll: () => [textOnlyModel, visionModel] },
+      },
+      settings: { ...DEFAULT_SETTINGS, brainModel: "@slow" },
+      hasVisualArtifacts: true,
+    });
+    expect(routed).toEqual({ modelSpec: "@vision", visionCapable: true });
+
+    const noVisionAvailable = selectBlindReviewModelSpec({
+      ompSettings: { getModelRole: () => undefined },
+      hostCtx: {
+        model: textOnlyModel,
+        modelRegistry: { getAll: () => [textOnlyModel] },
+      },
+      settings: DEFAULT_SETTINGS,
+      hasVisualArtifacts: true,
+    });
+    expect(noVisionAvailable).toEqual({ visionCapable: false });
+
+    const alreadyMultimodal = selectBlindReviewModelSpec({
+      hostCtx: {
+        model: visionModel,
+        modelRegistry: { getAll: () => [visionModel] },
+      },
+      settings: DEFAULT_SETTINGS,
+      hasVisualArtifacts: true,
+    });
+    expect(alreadyMultimodal).toEqual({ visionCapable: true });
+
+    // 3. Blind review prompt: autonomous rubric derivation, TOC progressive read hint & visual capability branch:
+    const noVisionGoal = buildBlindReviewGoal({
+      step: { goal: "Render hero preview", mode: "write" },
+      workerOutput: "X".repeat(8_200),
+      reportPath: "/tmp/hero.md",
+      reportToc: ["L1-L20 # Overview", "L21-L50 ## Lighting"],
+      artifacts: { visual: ["renders/preview.png"], media3d: ["assets/hero.glb"] },
+      verifyRuns: [],
+      visionCapable: false,
+    });
+    expect(noVisionGoal).toContain("Autonomous rubric derivation");
+    expect(noVisionGoal).toContain("Outline (TOC): L1-L20 # Overview");
+    expect(noVisionGoal).toContain("lacks image input capability");
+    expect(noVisionGoal).toContain("assets/hero.glb");
+
+    const visionGoal = buildBlindReviewGoal({
+      step: { goal: "Render hero preview", mode: "write" },
+      workerOutput: "Preview rendered.",
+      artifacts: { visual: ["renders/preview.png"] },
+      verifyRuns: [],
+      visionCapable: true,
+    });
+    expect(visionGoal).toContain("Visual artifacts to inspect directly via `read`");
+    expect(visionGoal).not.toContain("lacks image input capability");
+
+    // 4. Read step allows need_decision when allowDecision=true:
+    let activeReadTools: string[] = [];
+    await applyChildToolScope(
+      {
+        getActiveToolNames: () => ["read", "grep", "bash", "need_decision"],
+        setActiveToolsByName: async (names: string[]) => { activeReadTools = names; },
+      },
+      { pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read" || t === "grep") } },
+      "read",
+      null,
+      true,
+    );
+    expect(activeReadTools).toEqual(["read", "grep", "need_decision"]);
+
+    // 5. End-to-end DagScheduler: read need_decision -> long Markdown report with TOC + visual/3D artifacts -> L1 upstream handoff -> three-state review persisted:
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-prog-handoff-"));
+    try {
+      mkdirSync(path.join(dir, "renders"), { recursive: true });
+      mkdirSync(path.join(dir, "assets"), { recursive: true });
+      writeFileSync(path.join(dir, "renders", "preview.png"), "png-bytes");
+      writeFileSync(path.join(dir, "assets", "chair.glb"), "glb-bytes");
+
+      let capturedUpstreamPrompt = "";
+      let capturedReviewArtifacts: any;
+      let capturedReviewToc: string[] | undefined;
+      const scheduler = new DagScheduler();
+      const runtime = {
+        isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+        executeTurn: async ({ step, upstreamSummaries }: any) => {
+          if (step.id === "s1") {
+            if (!step.answer) {
+              return {
+                outcome: "needs_decision" as const,
+                assistantText: "",
+                decision: { question: "Warm or cool palette?", options: ["Warm", "Cool"], askedAt: Date.now() },
+                usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+              };
+            }
+            const longReport = [
+              "# Scene Summary",
+              `Applied ${step.answer} lighting palette across all foreground props. ${"Details ".repeat(65)}`,
+              "## Visual Preview",
+              `Preview image at \`renders/preview.png\` and source mesh \`assets/chair.glb\`. ${"More notes ".repeat(45)}`,
+            ].join("\n");
+            return { outcome: "done" as const, assistantText: longReport, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          capturedUpstreamPrompt = buildStepUserPrompt({ step, upstreamSummaries });
+          return { outcome: "done" as const, assistantText: "Synthesized preview report.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        reviewStep: async ({ reportToc, artifacts }: any) => {
+          capturedReviewToc = reportToc;
+          capturedReviewArtifacts = artifacts;
+          return {
+            result: parseBlindReviewVerdict("VERDICT: PASS\nObjective checks pass.\nUNVERIFIED:\n- Aesthetic warmth requires human visual check"),
+            usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+          };
+        },
+      };
+
+      scheduler.startRun({
+        cwd: dir,
+        goal: "Review 3D preview",
+        steps: [
+          { id: "s1", title: "Inspect Assets", goal: "Audit scene assets", mode: "read" },
+          { id: "s2", title: "Synthesize", goal: "Summarize scene", mode: "read", dependsOn: ["s1"], review: true },
+        ],
+        runtime,
+      });
+      await scheduler.waitForIdle();
+      expect(scheduler.getRun()!.status).toBe("waiting_decision");
+      expect(scheduler.getRun()!.steps[0]!.decision?.question).toBe("Warm or cool palette?");
+
+      await scheduler.answerDecision("s1", "Warm", runtime);
+      await scheduler.waitForIdle();
+      const finished = scheduler.getRun()!;
+      expect(finished.status).toBe("completed");
+      expect(finished.steps[0]!.reportPath).toBeTruthy();
+      expect(finished.steps[0]!.reportToc).toEqual(["L1-L2 # Scene Summary", "L3-L4 ## Visual Preview"]);
+      expect(finished.steps[0]!.artifacts).toEqual({ visual: ["renders/preview.png"], media3d: ["assets/chair.glb"] });
+      expect(capturedUpstreamPrompt).toContain("progressively `read` cited full reports/sections or visual artifacts");
+      expect(capturedUpstreamPrompt).toContain("L1-L2 # Scene Summary");
+      expect(capturedUpstreamPrompt).toContain("renders/preview.png");
+      expect(capturedUpstreamPrompt).toContain("assets/chair.glb");
+      expect(finished.steps[1]!.reviewResult?.passed).toBe(true);
+      expect(finished.steps[1]!.reviewResult?.unverified).toEqual(["Aesthetic warmth requires human visual check"]);
+      expect(capturedReviewToc).toBeUndefined();
+      expect(capturedReviewArtifacts).toBeUndefined();
+
+      const reloaded = loadActiveRun(dir)!;
+      expect(reloaded.steps[0]!.reportToc).toEqual(["L1-L2 # Scene Summary", "L3-L4 ## Visual Preview"]);
+      expect(reloaded.steps[0]!.artifacts?.visual).toEqual(["renders/preview.png"]);
+      expect(reloaded.steps[1]!.reviewResult?.unverified).toEqual(["Aesthetic warmth requires human visual check"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

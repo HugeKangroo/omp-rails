@@ -244,6 +244,13 @@ export function normalizeUsageSummary(raw: unknown): UsageSummary | null {
   };
 }
 
+export function modelSupportsImage(model: unknown): boolean | undefined {
+  if (!model || typeof model !== "object") return undefined;
+  const input = (model as { input?: unknown }).input;
+  if (!Array.isArray(input)) return undefined;
+  return input.some((m) => typeof m === "string" && m.toLowerCase() === "image");
+}
+
 const FALLBACK_READ_ONLY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait"]);
 
 export function isHostReadOnlyTool(pi: any, toolName: string): boolean {
