@@ -21,42 +21,26 @@ const BARE_MEDIA_PATH_RE = new RegExp(
 );
 
 export interface UpstreamDeliverable {
-  id: string;
-  title: string;
-  summary: string;
-  reportPath?: string;
-  reportToc?: string[];
-  artifacts?: StepArtifacts;
-  unverified?: string[];
-  decisionHistory?: StepDecisionRecord[];
+  id: string; title: string; summary: string; reportPath?: string; reportToc?: string[];
+  artifacts?: StepArtifacts; unverified?: string[]; decisionHistory?: StepDecisionRecord[];
 }
 
 export function extractMarkdownToc(text: string, maxEntries = 10): string[] {
-  const lines = text.split(/\r?\n/);
-  const raw: Array<{ line: number; level: number; title: string }> = [];
+  const lines = text.split(/\r?\n/), raw: Array<{ line: number; level: number; title: string }> = [];
   let openFence: { ch: "`" | "~"; len: number } | null = null;
   for (let i = 0; i < lines.length; i += 1) {
     const trimmed = lines[i]!.trim();
-    if (openFence) {
-      if ((openFence.ch === "`" ? /^`+$/ : /^~+$/).test(trimmed) && trimmed.length >= openFence.len) openFence = null;
-      continue;
-    }
+    if (openFence) { if ((openFence.ch === "`" ? /^`+$/ : /^~+$/).test(trimmed) && trimmed.length >= openFence.len) openFence = null; continue; }
     const fm = OPEN_FENCE_RE.exec(trimmed);
     if (fm) { openFence = { ch: fm[1]![0] as "`" | "~", len: fm[1]!.length }; continue; }
     const m = HEADING_RE.exec(trimmed);
-    if (!m) continue;
-    const title = m[2]!.replace(/\s+/g, " ").trim().slice(0, 72);
-    if (title) raw.push({ line: i + 1, level: m[1]!.length, title });
+    const title = m ? m[2]!.replace(/\s+/g, " ").trim().slice(0, 72) : "";
+    if (m && title) raw.push({ line: i + 1, level: m[1]!.length, title });
   }
-  if (raw.length === 0) return [];
-  const totalLines = lines.length;
-  const out: string[] = [];
-  for (let i = 0; i < raw.length && out.length < maxEntries; i += 1) {
-    const cur = raw[i]!;
-    const endLine = i + 1 < raw.length ? Math.max(cur.line, raw[i + 1]!.line - 1) : totalLines;
-    out.push(`L${cur.line}-L${endLine} ${"#".repeat(cur.level)} ${cur.title}`);
-  }
-  return out;
+  return raw.slice(0, maxEntries).map((cur, i) => {
+    const endLine = i + 1 < raw.length ? Math.max(cur.line, raw[i + 1]!.line - 1) : lines.length;
+    return `L${cur.line}-L${endLine} ${"#".repeat(cur.level)} ${cur.title}`;
+  });
 }
 
 function cleanCandidatePath(raw: string, decodePercent = false): string {
@@ -87,32 +71,19 @@ function classifyByExt(relPath: string): "visual" | "media3d" | null {
   return null;
 }
 
-export function classifyDeliverableArtifacts(
-  cwd: string,
-  changedFiles: readonly string[],
-  reportText?: string,
-): StepArtifacts | undefined {
-  const visual = new Set<string>();
-  const media3d = new Set<string>();
+export function classifyDeliverableArtifacts(cwd: string, changedFiles: readonly string[], reportText?: string): StepArtifacts | undefined {
+  const visual = new Set<string>(), media3d = new Set<string>();
   const add = (raw: string): void => {
-    const norm = cleanCandidatePath(raw);
-    if (!norm) return;
-    const kind = classifyByExt(norm);
-    if (!kind) return;
-    const abs = path.isAbsolute(norm) ? norm : path.resolve(cwd, norm);
-    const safe = resolveSafeTargetRealpath(cwd, abs);
-    if (safe.escapesWorkspace || !safe.relPath) return;
-    if (!existsSync(abs)) return;
-    if (kind === "visual") visual.add(safe.relPath);
-    else media3d.add(safe.relPath);
+    const norm = cleanCandidatePath(raw), kind = norm ? classifyByExt(norm) : null;
+    if (!norm || !kind) return;
+    const abs = path.isAbsolute(norm) ? norm : path.resolve(cwd, norm), safe = resolveSafeTargetRealpath(cwd, abs);
+    if (safe.escapesWorkspace || !safe.relPath || !existsSync(abs)) return;
+    (kind === "visual" ? visual : media3d).add(safe.relPath);
   };
   for (const f of changedFiles) add(f);
   if (reportText) for (const f of extractMentionedPaths(reportText)) add(f);
   if (visual.size === 0 && media3d.size === 0) return undefined;
-  return {
-    ...(visual.size > 0 ? { visual: [...visual].sort() } : {}),
-    ...(media3d.size > 0 ? { media3d: [...media3d].sort() } : {}),
-  };
+  return { ...(visual.size > 0 ? { visual: [...visual].sort() } : {}), ...(media3d.size > 0 ? { media3d: [...media3d].sort() } : {}) };
 }
 
 export function formatArtifactManifestLines(artifacts?: StepArtifacts): string[] {

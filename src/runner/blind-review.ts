@@ -14,12 +14,13 @@ export function shouldTriggerBlindReview(input: {
   changedFiles: readonly string[];
   workDir?: string;
   repoRoot?: string;
+  scopeDir?: string;
 }): boolean {
   const policy = getRigorPolicy(input.settings.rigor);
   if (input.step.review === true || policy.blindReviewMode === "always") return true;
   if (input.step.mode === "write" && input.changedFiles.length > 0) {
     const hasSensitive = input.workDir
-      ? collectSensitiveGovernance(input.workDir, input.repoRoot ?? input.workDir, input.changedFiles).sensitive.size > 0
+      ? collectSensitiveGovernance(input.workDir, input.repoRoot ?? input.workDir, input.changedFiles, input.scopeDir).sensitive.size > 0
       : input.changedFiles.some((f) => isGovernanceSensitivePath(f));
     if (hasSensitive) return true;
   }
@@ -226,50 +227,33 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
     status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
   const totalUsage: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
-  let turn = await executeStepTurn({
-    pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step: reviewStep, workDir: input.workDir,
-    repoRoot: input.repoRoot, launchCwd: input.launchCwd, isProjectTrusted: input.isProjectTrusted,
-    noContextFiles: true, projectAgentOnly: true, upstreamSummaries: [],
-    signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
-  });
-  totalUsage.inputTokens += turn.usage.inputTokens;
-  totalUsage.outputTokens += turn.usage.outputTokens;
-  totalUsage.costUsd += turn.usage.costUsd;
-  if (turn.outcome !== "done") {
-    return {
-      result: { passed: false, verdict: `独立复核未完成 (${turn.outcome})`, issues: [turn.error ?? `Review ended with ${turn.outcome}`] },
-      usage: totalUsage, infraError: true,
-    };
-  }
-  let result = parseBlindReviewVerdict(turn.assistantText);
-  if (isMalformedReviewVerdict(result) && !input.signal?.aborted) {
-    if (input.remainingBudgetUsd !== undefined && totalUsage.costUsd >= input.remainingBudgetUsd) {
-      return { result, usage: totalUsage, budgetPaused: true };
-    }
-    const retryStep: StepState = {
-      ...reviewStep,
-      goal: `${reviewStep.goal}\n\nIMPORTANT: Your previous review response was empty or contained contradictory PASS/FAIL lines. Output exactly one clean verdict starting with "VERDICT: PASS" or "VERDICT: FAIL".`,
-    };
-    const retry = await executeStepTurn({
-      pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step: retryStep, workDir: input.workDir,
+  const execReview = async (step: StepState) => {
+    const out = await executeStepTurn({
+      pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step, workDir: input.workDir,
       repoRoot: input.repoRoot, launchCwd: input.launchCwd, isProjectTrusted: input.isProjectTrusted,
       noContextFiles: true, projectAgentOnly: true, upstreamSummaries: [],
       signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
     });
-    totalUsage.inputTokens += retry.usage.inputTokens;
-    totalUsage.outputTokens += retry.usage.outputTokens;
-    totalUsage.costUsd += retry.usage.costUsd;
+    totalUsage.inputTokens += out.usage.inputTokens; totalUsage.outputTokens += out.usage.outputTokens; totalUsage.costUsd += out.usage.costUsd;
+    return out;
+  };
+  let turn = await execReview(reviewStep);
+  if (turn.outcome !== "done") {
+    return { result: { passed: false, verdict: `独立复核未完成 (${turn.outcome})`, issues: [turn.error ?? `Review ended with ${turn.outcome}`] }, usage: totalUsage, infraError: true };
+  }
+  let result = parseBlindReviewVerdict(turn.assistantText);
+  if (isMalformedReviewVerdict(result) && !input.signal?.aborted) {
+    if (input.remainingBudgetUsd !== undefined && totalUsage.costUsd >= input.remainingBudgetUsd) return { result, usage: totalUsage, budgetPaused: true };
+    const retry = await execReview({
+      ...reviewStep,
+      goal: `${reviewStep.goal}\n\nIMPORTANT: Your previous review response was empty or contained contradictory PASS/FAIL lines. Output exactly one clean verdict starting with "VERDICT: PASS" or "VERDICT: FAIL".`,
+    });
     if (retry.outcome !== "done") {
-      return {
-        result: { passed: false, verdict: `独立复核重试未完成 (${retry.outcome})`, issues: [retry.error ?? `Review retry ended with ${retry.outcome}`] },
-        usage: totalUsage, infraError: true,
-      };
+      return { result: { passed: false, verdict: `独立复核重试未完成 (${retry.outcome})`, issues: [retry.error ?? `Review retry ended with ${retry.outcome}`] }, usage: totalUsage, infraError: true };
     }
     turn = retry;
     result = parseBlindReviewVerdict(retry.assistantText);
-    if (isMalformedReviewVerdict(result)) {
-      return { result, usage: totalUsage, infraError: true };
-    }
+    if (isMalformedReviewVerdict(result)) return { result, usage: totalUsage, infraError: true };
   }
   appendUninspectedArtifactNotes(result, input.artifacts, routing.visionCapable, turn.readPaths);
   return { result, usage: totalUsage };

@@ -191,14 +191,27 @@ export function isPathSensitiveInDir(inspectDir: string, rel: string, symlinkRoo
   return collectGovernanceSymlinkLinks(inspectDir).some((e) => matchGovernanceLink(normRel, e) || matchGovernanceLink(normPhys, e));
 }
 
+function isScopedPathSensitiveInWorkDir(inspectDir: string, normScope: string, rel: string, roots: readonly string[]): boolean {
+  const pfx = `${normScope}/`;
+  if (!rel.startsWith(pfx)) return false;
+  const phys = resolveSafeTargetRealpath(inspectDir, rel.slice(pfx.length));
+  if (phys.escapesWorkspace || isGovernanceSensitivePath(phys.relPath)) return true;
+  const scopedPhys = `${normScope}/${normalizeRelPath(phys.relPath).replace(/^\/+/, "")}`;
+  if (isGovernanceSensitivePath(scopedPhys)) return true;
+  const low = scopedPhys.toLowerCase();
+  return roots.some((r) => low === r || low.startsWith(`${r}/`));
+}
+
 export function collectSensitiveGovernance(inspectDir: string, cwd: string, changed: readonly string[], scopeDir?: string): { sensitive: Set<string>; sensitiveLinks: string[] } {
   const normScope = scopeDir ? normalizeRelPath(scopeDir).replace(/\/+$/, "") : "";
-  const localLinks = collectGovernanceSymlinkLinks(inspectDir).map((e) => normScope && inspectDir !== cwd
+  const scopedWork = Boolean(normScope && inspectDir !== cwd);
+  const localLinks = collectGovernanceSymlinkLinks(inspectDir).map((e) => scopedWork
     ? { ...e, linkRel: `${normScope}/${e.linkRel}`, targetRel: `${normScope}/${e.targetRel}` } : e);
   const links = [...localLinks, ...(inspectDir !== cwd ? collectGovernanceSymlinkLinks(cwd) : [])];
   const roots = [...new Set(links.filter((e) => !isGovernanceSensitivePath(e.targetRel)).map((e) => e.targetRel.toLowerCase()))];
-  const resolveDir = normScope && inspectDir !== cwd ? cwd : inspectDir;
-  const sensitive = new Set<string>(changed.filter((rel) => isPathSensitiveInDir(resolveDir, rel, roots)));
+  const resolveDir = scopedWork ? cwd : inspectDir;
+  const sensitive = new Set<string>(changed.filter((rel) =>
+    isPathSensitiveInDir(resolveDir, rel, roots) || (scopedWork && isScopedPathSensitiveInWorkDir(inspectDir, normScope, rel, roots))));
   const linkHits = new Set<string>();
   for (const rel of changed) {
     const normRel = rel.replace(/^\/+/, "").toLowerCase();

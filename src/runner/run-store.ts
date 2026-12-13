@@ -25,10 +25,8 @@ const NEGATED_STOP_RE = /(?:不要|别|不用|不必|无须|切勿|do\s*not|don'
 export const isStopAnswer = (text: string): boolean => !NEGATED_STOP_RE.test(text) && STOP_ANSWER_RE.test(text);
 export const trimSummary = (text: string): string => (text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text);
 export const isCandidateVerified = (run: RunState, expectedConfigHash?: string): boolean =>
-  run.schemaVersion === RUN_SCHEMA_VERSION
-  && Boolean(run.candidateCommit)
-  && run.verifiedCandidateCommit === run.candidateCommit
-  && Boolean(run.verifiedConfigHash)
+  run.schemaVersion === RUN_SCHEMA_VERSION && Boolean(run.candidateCommit)
+  && run.verifiedCandidateCommit === run.candidateCommit && Boolean(run.verifiedConfigHash)
   && (!expectedConfigHash || run.verifiedConfigHash === expectedConfigHash);
 
 export function projectSafeRunStatus(run: RunState): RunStatus {
@@ -37,14 +35,10 @@ export function projectSafeRunStatus(run: RunState): RunStatus {
 }
 
 export function offloadStepSummary(run: RunState, step: StepState, text: string): { summary: string; offloadError?: string } {
-  step.reportPath = undefined;
-  step.reportToc = undefined;
+  step.reportPath = undefined; step.reportToc = undefined;
   if (text.length <= MAX_SUMMARY_CHARS) return { summary: trimSummary(text) };
-  if (!SAFE_RUN_ID_RE.test(run.runId)) {
-    return { summary: trimSummary(text), offloadError: `runId "${run.runId}" 非法，无法写入完整报告。` };
-  }
-  const safeId = step.id.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const abs = path.join(run.cwd, ".omp-rails", "reports", run.runId, `${safeId}.md`);
+  if (!SAFE_RUN_ID_RE.test(run.runId)) return { summary: trimSummary(text), offloadError: `runId "${run.runId}" 非法，无法写入完整报告。` };
+  const abs = path.join(run.cwd, ".omp-rails", "reports", run.runId, `${step.id.replace(/[^a-zA-Z0-9_-]/g, "_")}.md`);
   try {
     mkdirSync(path.dirname(abs), { recursive: true });
     writeFileSync(abs, text, "utf8");
@@ -191,20 +185,15 @@ export function appendExtendedSteps(run: RunState, additions: readonly StepInput
   const hadConflictError = Boolean(run.error?.includes("冲突") || run.steps.some((s) => s.conflictFiles?.length));
   run.steps = extendDagSteps(run.steps, additions);
   if (run.acceptance?.length) {
-    const appended = run.steps.slice(prevCount);
-    const depended = new Set(appended.flatMap((s) => s.dependsOn));
+    const appended = run.steps.slice(prevCount), depended = new Set(appended.flatMap((s) => s.dependsOn));
     const writeDepended = new Set(appended.filter((s) => s.mode === "write").flatMap((s) => s.dependsOn));
     for (const s of appended) {
-      const isTerminal = !depended.has(s.id);
-      const isTerminalWrite = s.mode === "write" && !writeDepended.has(s.id);
-      if (!isTerminal && !isTerminalWrite) continue;
+      if (depended.has(s.id) && !(s.mode === "write" && !writeDepended.has(s.id))) continue;
       s.acceptance = [...new Set([...run.acceptance, ...(s.acceptance ?? [])])];
     }
   }
   if (hadConflictError) markConflictResolveSteps(run, prevCount);
-  if (run.status !== "verifying" && run.candidateBranch?.includes("_internal/")) {
-    removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
-  }
+  if (run.status !== "verifying" && run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
   clearRunCandidate(run); run.error = undefined; run.ownerPid = process.pid; run.status = "running";
 }
 
@@ -219,9 +208,7 @@ export function markTargetStepsPaused(run: RunState, stepId?: string): StepState
 export function assertCancellableRun(run: RunState | null, stepId?: string): RunState {
   if (!run) throw new Error("当前项目没有可取消的任务计划。");
   const s = run.status;
-  if (s === "applied" || s === "applying" || s === "completed" || s === "cancelled" || (stepId && s === "apply_failed")) {
-    throw new Error(`任务计划已处于终态 (${s})，无法取消。`);
-  }
+  if (s === "applied" || s === "applying" || s === "completed" || s === "cancelled" || (stepId && s === "apply_failed")) throw new Error(`任务计划已处于终态 (${s})，无法取消。`);
   return run;
 }
 
@@ -234,9 +221,7 @@ export function markTargetStepsCancelled(run: RunState, stepId?: string): StepSt
       step.status = "cancelled"; step.finishedAt = now; changed.push(step);
     }
   }
-  if (stepId && changed.length === 0) {
-    throw new Error(`步骤 "${stepId}" 已处于终态 (${targets[0]!.status})，无法取消，也不会改动既有候选成果。`);
-  }
+  if (stepId && changed.length === 0) throw new Error(`步骤 "${stepId}" 已处于终态 (${targets[0]!.status})，无法取消，也不会改动既有候选成果。`);
   return changed;
 }
 
@@ -266,12 +251,8 @@ export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepS
 }
 
 export function applyStepDecisionAnswer(run: RunState, target: StepState, answer: string, allowActionRetry?: boolean): void {
-  const rec = {
-    question: target.decision!.question,
-    ...(target.decision!.options?.length ? { options: target.decision!.options } : {}),
-    answer, answeredAt: Date.now(),
-  };
-  target.decisionHistory = [...(target.decisionHistory ?? []), rec];
+  const opts = target.decision!.options;
+  target.decisionHistory = [...(target.decisionHistory ?? []), { question: target.decision!.question, ...(opts?.length ? { options: opts } : {}), answer, answeredAt: Date.now() }];
   target.answer = answer; target.decision = undefined; target.externalOutcomeUnconfirmed = false; target.status = "pending";
   if (allowActionRetry) target.hadExternalSideEffect = false;
   run.ownerPid = process.pid; run.status = "running";
@@ -283,11 +264,7 @@ export const needsCandidateVerificationOrRebuild = (run: RunState, expectedConfi
 
 export function collectRunUnverifiedNotes(run: RunState): string[] {
   const out: string[] = [];
-  for (const s of run.steps) {
-    if (s.status === "passed" && !s.supersededByFirstPass && s.reviewResult?.unverified?.length) {
-      for (const item of s.reviewResult.unverified) out.push(`[${s.title}] ${item}`);
-    }
-  }
+  for (const s of run.steps) if (s.status === "passed" && !s.supersededByFirstPass && s.reviewResult?.unverified?.length) for (const item of s.reviewResult.unverified) out.push(`[${s.title}] ${item}`);
   for (const item of run.integratedReview?.unverified ?? []) out.push(`[集成复核] ${item}`);
   return out;
 }

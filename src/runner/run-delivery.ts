@@ -9,8 +9,8 @@ import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
 import { computeVerifyConfigHash, formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
 import { COPY_MAX_BYTES, MAX_STREAM_HASH_BYTES } from "./cow-manifest.ts";
 import {
-  capturePreApplyBackups, listUnrestorableUndoFiles, parentEscapesWorkspace, removeUndoRecord,
-  restoreLastApplyUndo, saveApplyUndoRecord, type RestoreUndoResult,
+  capturePreApplyBackups, listUnrestorableUndoFiles, parentEscapesWorkspace, readUndoRecordRaw,
+  restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
 import { SAFE_RUN_ID_RE } from "./run-lock.ts";
 import {
@@ -69,13 +69,15 @@ export function integrateSettledRun(run: RunState, isProjectTrusted = false): vo
       } else {
         if (run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
         const wt = createInternalWorkspace(run, "integrate", terminalWrites[0]!.commitSha!);
+        const mergedSteps: StepState[] = [terminalWrites[0]!];
         let mergedHead: string | undefined = terminalWrites[0]!.commitSha;
         let conflictFiles: string[] = [];
         for (const nextStep of terminalWrites.slice(1)) {
-          const lca = findCommonWriteAncestorRef(run.steps, terminalWrites[0]!, nextStep) ?? run.baseCommit!;
+          const lca = findCommonWriteAncestorRef(run.steps, mergedSteps, nextStep) ?? run.baseCommit!;
           const merged = mergeWorkspaceSnapshots(run, wt.worktreePath, lca, [nextStep.commitSha!]);
           if (!merged.ok) { conflictFiles = merged.conflictFiles; mergedHead = undefined; break; }
           if (merged.headSha) mergedHead = merged.headSha;
+          mergedSteps.push(nextStep);
         }
         if (!mergedHead) {
           removeWorkspaceHandle(run, wt.worktreePath, wt.branchName);
@@ -168,7 +170,9 @@ async function maybeReviewIntegratedCandidate(
   };
   const trigger = run.rigor === "strict"
     || (!allOptedOut && run.rigor === "balanced" && changedFiles.length >= 3)
-    || (projectUnreviewed.length > 0 && shouldTriggerBlindReview({ settings: effectiveSettings, step: synthStep, changedFiles: projectUnreviewed, workDir: verifyDir, repoRoot: run.cwd }));
+    || (projectUnreviewed.length > 0 && shouldTriggerBlindReview({
+      settings: effectiveSettings, step: synthStep, changedFiles: projectUnreviewed, workDir: verifyDir, repoRoot: run.cwd, scopeDir: run.scopeDir,
+    }));
   if (!trigger) return { ok: true };
   if (run.budgetStopped) {
     return { ok: false, reason: "已停止继续消耗预算，未发起付费集成盲审；候选改动缺少最终独立复核，暂不可直接写回（可放弃本次改动，或提高预算上限后恢复复核）。" };
@@ -338,6 +342,7 @@ export function executeRunApply(
   const cowCap = cowUndoCapForRun(run);
   const gitBase = run.isGitRepo ? run.baseCommit : undefined;
   const unrestorableFiles = listUnrestorableUndoFiles(targetDir, prepared.appliedFiles, gitBase, { cowUndoCapBytes: cowCap });
+  const prevUndoRaw = readUndoRecordRaw(run.cwd);
   const preBackups = capturePreApplyBackups(targetDir, prepared.appliedFiles, { baseCommit: gitBase, runId: run.runId, cowUndoCapBytes: cowCap });
   const meta = { runId: run.runId, baseCommit: run.baseCommit, candidateCommit: run.candidateCommit, targetRoot: targetDir };
   saveApplyUndoRecord(run.cwd, meta, preBackups, false);
@@ -345,9 +350,11 @@ export function executeRunApply(
   const applied = applyPreparedWorkspace(run, prepared);
   if (!applied.ok) {
     if (!applied.touchedAny) {
-      removeUndoRecord(run.cwd); run.status = "ready_to_apply"; onBeforePatch?.();
+      rollbackPreApplyUndoRecord(run.cwd, prevUndoRaw, preBackups, targetDir);
+      run.status = "ready_to_apply"; onBeforePatch?.();
       return { ok: false, appliedFiles: [], error: applied.error };
     }
+    try { saveApplyUndoRecord(run.cwd, meta, preBackups, true); } catch (err) { void err; }
     clearRunCandidate(run); run.status = "apply_failed"; run.appliedFiles = toProjectRelPaths(run, prepared.appliedFiles);
     run.error = `写回工作区中途失败（${applied.error ?? "未知错误"}），主目录可能已部分变更；已保留 .omp-rails/last-apply-undo.json 备份并禁止重复写回，请核对磁盘或撤回。`;
     run.summary = formatDeliveryReport(run); invalidateKnowledgeAuditCache(run.cwd);

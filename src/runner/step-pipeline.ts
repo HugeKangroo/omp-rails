@@ -21,13 +21,14 @@ export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime };
 function mergeUpstreamIntoWorkDir(
   run: RunState, workDir: string, upstreamWrites: readonly StepState[], keepConflicts: boolean,
 ): { ok: boolean; headSha?: string; conflictFiles: string[]; error?: string } {
-  const baseStep = upstreamWrites[0]!;
-  let headSha = baseStep.commitSha;
+  const mergedSteps: StepState[] = [upstreamWrites[0]!];
+  let headSha = upstreamWrites[0]!.commitSha;
   for (const nextStep of upstreamWrites.slice(1)) {
-    const lca = findCommonWriteAncestorRef(run.steps, baseStep, nextStep) ?? run.baseCommit!;
+    const lca = findCommonWriteAncestorRef(run.steps, mergedSteps, nextStep) ?? run.baseCommit!;
     const merged = mergeWorkspaceSnapshots(run, workDir, lca, [nextStep.commitSha!], { keepConflicts });
     if (!merged.ok) return merged;
     if (merged.headSha) headSha = merged.headSha;
+    mergedSteps.push(nextStep);
   }
   return { ok: true, headSha, conflictFiles: [] };
 }

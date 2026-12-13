@@ -29,7 +29,7 @@ function isDelegatingHarnessCall(toolName: string, ev: any): boolean {
 
 const isFailedHarnessResultText = (content: unknown): boolean => {
   const first = typeof content === "string" ? content : (Array.isArray(content) ? String((content[0] as { text?: unknown } | undefined)?.text ?? "") : "");
-  return /^(?:错误：|启动失败：|拍板回复已拦截：|操作失败：)/.test(first.trim());
+  return /^(?:错误：|启动失败：|拍板回复已拦截：|预算续批已拦截：|已保持预算暂停|操作失败：)/.test(first.trim());
 };
 
 export function extractDirectWritePaths(ev: any): string[] {
@@ -82,20 +82,23 @@ const isReadOnlyAssistCall = (pi: any, toolName: string, ev: any): boolean =>
   !LOCAL_FILE_MUTATE_TOOLS.has(toolName.toLowerCase()) && (isHostReadOnlyTool(pi, toolName) || isReadOnlyInspectionBash(toolName.toLowerCase(), ev?.input));
 
 export function createAssistDelegationGuard(pi: any) {
-  let turnKey = "", usedHarness = false, nudgeCount = 0, substantiveCalls = 0, inFlightSub = 0, webSearchCalls = 0;
-  const editedPaths = new Set<string>(), inFlightEdits = new Map<string, string[]>(), anonInFlight: string[][] = [];
+  let turnKey = "", usedHarness = false, nudgeCount = 0, substantiveCalls = 0, anonInFlightSub = 0, webSearchCalls = 0;
+  const inFlightSubIds = new Set<string>(), editedPaths = new Set<string>(), inFlightEdits = new Map<string, string[]>(), anonInFlight: string[][] = [];
   const callIdOf = (ev: any): string => (typeof ev?.toolCallId === "string" ? ev.toolCallId : (typeof ev?.id === "string" ? ev.id : ""));
   const reset = (k: string): void => {
     if (turnKey === k) return;
-    turnKey = k; usedHarness = false; nudgeCount = 0; substantiveCalls = 0; inFlightSub = 0; webSearchCalls = 0;
-    editedPaths.clear(); inFlightEdits.clear(); anonInFlight.length = 0;
+    turnKey = k; usedHarness = false; nudgeCount = 0; substantiveCalls = 0; anonInFlightSub = 0; webSearchCalls = 0;
+    inFlightSubIds.clear(); editedPaths.clear(); inFlightEdits.clear(); anonInFlight.length = 0;
   };
-  const release = (ev: any, isMut: boolean): void => {
-    if (inFlightSub > 0) inFlightSub -= 1;
-    if (!isMut) return;
+  const release = (ev: any, isMut: boolean, unexecuted: boolean): void => {
     const id = callIdOf(ev);
-    if (id && inFlightEdits.has(id)) inFlightEdits.delete(id);
-    else if (anonInFlight.length > 0) anonInFlight.shift();
+    if (id) {
+      if (inFlightSubIds.delete(id) && isMut) inFlightEdits.delete(id);
+      return;
+    }
+    if (unexecuted) return;
+    if (anonInFlightSub > 0) anonInFlightSub -= 1;
+    if (isMut && anonInFlight.length > 0) anonInFlight.shift();
   };
 
   const beforeToolCall = (k: string, ev: any, cwd: string, getCanWrite: () => boolean): { block: true; reason: string } | undefined => {
@@ -108,9 +111,11 @@ export function createAssistDelegationGuard(pi: any) {
       const union = new Set<string>([...editedPaths, ...[...inFlightEdits.values()].flat(), ...anonInFlight.flat(), ...incoming]);
       if (union.size > 1) return { block: true, reason: formatHardCutReason("multi_file", union.size) };
     }
-    if (substantiveCalls + inFlightSub >= ROUTE_A_HARD_CALLS - 1) return { block: true, reason: formatHardCutReason("substantive_cap", substantiveCalls + inFlightSub + 1) };
-    inFlightSub += 1;
-    if (isMut) { const id = callIdOf(ev); if (id) inFlightEdits.set(id, incoming); else anonInFlight.push(incoming); }
+    const activeSub = substantiveCalls + inFlightSubIds.size + anonInFlightSub;
+    if (activeSub >= ROUTE_A_HARD_CALLS - 1) return { block: true, reason: formatHardCutReason("substantive_cap", activeSub + 1) };
+    const id = callIdOf(ev);
+    if (id) inFlightSubIds.add(id); else anonInFlightSub += 1;
+    if (isMut) { if (id) inFlightEdits.set(id, incoming); else anonInFlight.push(incoming); }
     return undefined;
   };
 
@@ -119,13 +124,14 @@ export function createAssistDelegationGuard(pi: any) {
     const toolName = String(ev?.toolName ?? "");
     if (!toolName) return undefined;
     const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
-    const failed = ev?.isError === true || isUnexecutedToolResult(details);
+    const unexecuted = isUnexecutedToolResult(details);
+    const failed = ev?.isError === true || unexecuted;
     if (isHarnessToolCall(toolName, ev)) {
-      if (!failed && isDelegatingHarnessCall(toolName, ev) && !isFailedHarnessResultText(ev?.content)) usedHarness = true;
+      if (!failed && details?.blocked !== true && isDelegatingHarnessCall(toolName, ev) && !isFailedHarnessResultText(ev?.content)) usedHarness = true;
       return undefined;
     }
     const low = toolName.toLowerCase(), isMut = LOCAL_FILE_MUTATE_TOOLS.has(low), isRo = isReadOnlyAssistCall(pi, toolName, ev);
-    if (!isRo) release(ev, isMut);
+    if (!isRo) release(ev, isMut, unexecuted);
     if (usedHarness || failed) return undefined;
     if (low === "web_search") {
       if (++webSearchCalls !== 6 || nudgeCount > 0) return undefined;

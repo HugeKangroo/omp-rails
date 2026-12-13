@@ -205,7 +205,7 @@ export async function verifyAndReviewWriteStep(
     }
     step.artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
     let reviewPassed = false;
-    if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: projectChangedFiles, workDir: verifyDir, repoRoot: run.cwd })) {
+    if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: projectChangedFiles, workDir: verifyDir, repoRoot: run.cwd, scopeDir: run.scopeDir })) {
       const reviewDiff = step.baseCommit && step.commitSha
         ? buildWorkspacePreview(run, step.baseCommit, step.commitSha)
         : { diffStat: "(no tracked file changes)", diffPatch: "(empty diff — zero tracked file modifications)", truncated: false };

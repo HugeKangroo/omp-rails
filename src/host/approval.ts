@@ -57,18 +57,11 @@ export function candidateApprovalSig(run: RunState, sensitive: readonly string[]
 
 export async function verifyHostApplyApproval(ctx: any, input: HostApplyApprovalInput): Promise<HostApplyApprovalResult> {
   if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
-    return {
-      approved: false,
-      reason: "写回已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。候选改动已保留在隔离区，工作区未作修改；请在交互式 OMP 终端中确认写回。",
-    };
+    return { approved: false, reason: "写回已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。候选改动已保留在隔离区，工作区未作修改；请在交互式 OMP 终端中确认写回。" };
   }
   const hasSensitive = input.sensitiveFiles.length > 0;
   const title = hasSensitive ? "确认写回改动（含受保护规范/配置文件）" : "确认写回后台任务改动";
-  const lines = [
-    `项目：${input.repoKey}`,
-    `任务：${input.run.goal}`,
-    `改动文件（${input.changedFiles.length} 个）：${formatFileList(input.changedFiles, 15)}`,
-  ];
+  const lines = [`项目：${input.repoKey}`, `任务：${input.run.goal}`, `改动文件（${input.changedFiles.length} 个）：${formatFileList(input.changedFiles, 15)}`];
   if (hasSensitive) {
     const linkNote = input.sensitiveLinks?.length ? `（符号链接映射：${input.sensitiveLinks.join(", ")}）` : "";
     lines.push(`⚠️ 受保护规范/配置文件（全部 ${input.sensitiveFiles.length} 个）：${input.sensitiveFiles.join(", ")}${linkNote}`);
@@ -87,14 +80,9 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
 
 export async function verifyHostBudgetApproval(ctx: any, run: RunState, targetCapUsd: number): Promise<HostBudgetApprovalResult> {
   if (ctx?.hasUI !== true) {
-    return {
-      decision: "keep_paused",
-      reason: `预算续批已拦截：当前会话无宿主交互确认界面，无法核实将总预算上限提高至 $${targetCapUsd.toFixed(2)}。计划保持暂停，可回答“停止并保留已完成结果”结束任务。`,
-    };
+    return { decision: "keep_paused", reason: `预算续批已拦截：当前会话无宿主交互确认界面，无法核实将总预算上限提高至 $${targetCapUsd.toFixed(2)}。计划保持暂停，可回答“停止并保留已完成结果”结束任务。` };
   }
-  const optContinue = `提高总上限至 $${targetCapUsd.toFixed(2)} 并继续`;
-  const optKeep = "保持暂停";
-  const optStop = "停止并保留已完成结果";
+  const optContinue = `提高总上限至 $${targetCapUsd.toFixed(2)} 并继续`, optKeep = "保持暂停", optStop = "停止并保留已完成结果";
   const kept = (msg?: string): HostBudgetApprovalResult => ({ decision: "keep_paused", reason: msg ?? `已保持预算暂停（上限维持 $${run.maxCostUsd.toFixed(2)}），未派发新步骤。` });
   const title = `预算已达上限（已用 $${run.spentUsd.toFixed(3)} / 原上限 $${run.maxCostUsd.toFixed(2)}；已在途调用仍可能产生费用）`;
   try {

@@ -5,6 +5,7 @@ const MAX_GLOB_CACHE_SIZE = 1_024;
 const MAX_SYMLINK_HOPS = 40;
 const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 const compiledGlobCache = new Map<string, Bun.Glob | null>();
+export const SAFE_RUN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
 export const normalizeRelPath = (value: string): string =>
   value.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
@@ -55,21 +56,46 @@ export const safeRealpath = (target: string): string => {
   }
 };
 
+export function safeLstat(absPath: string): Stats | undefined {
+  try { return lstatSync(absPath, { throwIfNoEntry: false }); }
+  catch (err: any) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return undefined;
+    throw err;
+  }
+}
+
+export function isProtectedRepoRelPath(relPath: string): boolean {
+  const norm = normalizeRelPath(relPath);
+  if (!norm || norm.startsWith("/") || /^[a-zA-Z]:\//.test(norm) || norm.includes("\0")) return true;
+  const parts = norm.split("/"), head = parts[0]?.toLowerCase();
+  return parts.some((s) => s === "" || s === "." || s === "..") || head === ".git" || head === ".omp-rails";
+}
+
 export function hasSymlinkAncestor(rootDir: string, relPath: string): boolean {
   const parts = normalizeRelPath(relPath).split("/").filter(Boolean);
   let cur = rootDir;
   for (let i = 0; i < parts.length - 1; i += 1) {
     cur = path.join(cur, parts[i]!);
-    try {
-      const st = lstatSync(cur, { throwIfNoEntry: false });
-      if (!st) return false;
-      if (st.isSymbolicLink()) return true;
-    } catch (err) {
-      void err;
-      return true;
-    }
+    let st: Stats | undefined;
+    try { st = lstatSync(cur, { throwIfNoEntry: false }); }
+    catch (err: any) { return err?.code !== "ENOTDIR"; }
+    if (!st) return false;
+    if (st.isSymbolicLink()) return true;
+    if (!st.isDirectory()) return false;
   }
   return false;
+}
+
+export function findBlockingNonDirAncestor(rootDir: string, relPath: string): string | null {
+  const parts = normalizeRelPath(relPath).split("/").filter(Boolean);
+  let cur = rootDir;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    cur = path.join(cur, parts[i]!);
+    const st = safeLstat(cur);
+    if (!st) return null;
+    if (!st.isDirectory()) return parts.slice(0, i + 1).join("/");
+  }
+  return null;
 }
 
 export function pruneEmptyParents(rootDir: string, relPath: string): void {

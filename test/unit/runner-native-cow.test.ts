@@ -1,11 +1,23 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
+import { collectUpstreamWriteSteps } from "../../src/core/dag-graph.ts";
+import { inspectChangedGovernance } from "../../src/core/doc-governance.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
+import { shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
-import { captureCowManifest, COW_MAX_FILES, resolveCowTargetRoot } from "../../src/runner/cow-manifest.ts";
-import { cowCaptureBaseline } from "../../src/runner/native-cow.ts";
+import {
+  captureCowManifest, COW_MAX_FILES, cowCheckBaselineDrift, cowFindUnresolvedConflicts,
+  loadCowIgnoreGlobs, resolveCowTargetRoot,
+} from "../../src/runner/cow-manifest.ts";
+import { capturePreApplyBackups, readUndoRecordRaw, restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
+import {
+  cowCaptureBaseline, cowCreateWorkspace, cowListPendingConflictMarkers, cowRemoveWorkspace,
+  resolveCowProjectCacheBase,
+} from "../../src/runner/native-cow.ts";
+import { loadActiveRun, RUN_SCHEMA_VERSION, runStateFilePath } from "../../src/runner/run-lock.ts";
 import { probeWorkspace } from "../../src/runner/workspace-driver.ts";
 
 describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
@@ -519,6 +531,325 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       await sExtBad.waitForIdle();
       expect(() => sExtBad.extendRun([{ id: "r1", title: "Dup", goal: "Dup", mode: "write" }])).toThrow();
       expect(sExtBad.getRun()!.workspaceCacheDir).toBeUndefined();
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(victim, { recursive: true, force: true });
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("closes re-review P0/P1/P2 findings: cacheDir/undo bounds, 3-way LCA, apply_failed undo, F->D, D/F conflict, dangling symlink, scopeDir & mtime", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-proj-"));
+    const victim = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-victim-"));
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    try {
+      writeFileSync(path.join(victim, "keep.txt"), "safe");
+
+      // P0-1: cowRemoveWorkspace & cowCreateWorkspace refuse out-of-cache cacheDir; loadActiveRun rejects forged active-run.json:
+      const victimChild = path.join(victim, "child");
+      mkdirSync(victimChild, { recursive: true });
+      writeFileSync(path.join(victimChild, "data.txt"), "do-not-delete");
+      cowRemoveWorkspace(victim, victimChild);
+      expect(existsSync(path.join(victimChild, "data.txt"))).toBe(true);
+      expect(() => cowCreateWorkspace({ cacheDir: victim, kind: "step", id: "s1", baseRef: "cow-base" })).toThrow("越界隔离缓存目录");
+      mkdirSync(path.join(dir, ".omp-rails"), { recursive: true });
+      writeFileSync(runStateFilePath(dir), JSON.stringify({
+        schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "run-forged", cwd: dir, goal: "g", isGitRepo: false,
+        workspaceDriver: "native_cow", workspaceCacheDir: victim, candidateWorktree: victimChild, status: "paused",
+        steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "paused", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+        spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 1,
+      }));
+      expect(loadActiveRun(dir)).toBeNull();
+      rmSync(runStateFilePath(dir), { force: true });
+
+      // P0-2: targetRoot=".git" / ".GIT" / ".omp-rails" cannot write .git/hooks/pre-commit via undo:
+      mkdirSync(path.join(dir, ".git", "hooks"), { recursive: true });
+      for (const badRoot of [".git", ".GIT", ".omp-rails"]) {
+        writeFileSync(path.join(dir, ".omp-rails", "last-apply-undo.json"), JSON.stringify({
+          version: 2, runId: "run-hook", appliedAt: Date.now(), targetRoot: badRoot,
+          files: [{ relPath: "hooks/pre-commit", existed: true, mode: 0o755, contentBase64: Buffer.from("#!/bin/sh\necho pwn\n").toString("base64"), after: { exists: false } }],
+        }));
+        const hookUndo = restoreLastApplyUndo(dir);
+        expect(hookUndo.ok).toBe(false);
+        expect(existsSync(path.join(dir, ".git", "hooks", "pre-commit"))).toBe(false);
+      }
+      rmSync(path.join(dir, ".git"), { recursive: true, force: true });
+      rmSync(path.join(dir, ".omp-rails", "last-apply-undo.json"), { force: true });
+
+      // P0-3: Asymmetric 3-way diamond A -> B -> [C, D] + A -> E (order [E, C, D]) preserves C's deletion of B's file (no resurrection) & prunes transitive deps:
+      const triDir = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-tri-"));
+      try {
+        writeFileSync(path.join(triDir, "base.txt"), "v0\n");
+        const sTri = new DagScheduler();
+        sTri.startRun({
+          cwd: triDir, goal: "Asymmetric 3-way diamond",
+          steps: [
+            { id: "a", title: "A", goal: "A", mode: "write", review: false },
+            { id: "e", title: "E", goal: "E", mode: "write", dependsOn: ["a"], review: false },
+            { id: "b", title: "B", goal: "B", mode: "write", dependsOn: ["a"], review: false },
+            { id: "c", title: "C", goal: "C", mode: "write", dependsOn: ["b"], review: false },
+            { id: "d", title: "D", goal: "D", mode: "write", dependsOn: ["b"], review: false },
+          ],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ step, workDir }) => {
+              if (step.id === "a") writeFileSync(path.join(workDir, "a.txt"), "from-a\n");
+              if (step.id === "b") writeFileSync(path.join(workDir, "f.txt"), "from-b\n");
+              if (step.id === "c") rmSync(path.join(workDir, "f.txt"), { force: true });
+              if (step.id === "d") writeFileSync(path.join(workDir, "d.txt"), "from-d\n");
+              if (step.id === "e") writeFileSync(path.join(workDir, "e.txt"), "from-e\n");
+              return { outcome: "done" as const, assistantText: step.id, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sTri.waitForIdle();
+        expect(sTri.getRun()!.status).toBe("ready_to_apply");
+        expect(sTri.applyChanges(true).ok).toBe(true);
+        expect(existsSync(path.join(triDir, "f.txt"))).toBe(false);
+        expect(readFileSync(path.join(triDir, "d.txt"), "utf8")).toBe("from-d\n");
+        expect(readFileSync(path.join(triDir, "e.txt"), "utf8")).toBe("from-e\n");
+        const fakeTransitive = { id: "t", title: "T", goal: "T", mode: "write" as const, dependsOn: ["a", "b"], join: "all" as const, status: "pending" as const, attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+        const up = collectUpstreamWriteSteps(fakeTransitive, sTri.getRun()!.steps);
+        expect(up.map((s) => s.id)).toEqual(["b"]);
+      } finally { rmSync(triDir, { recursive: true, force: true }); }
+
+      // P1-1 + P2-5: Partial apply_failed captures after-fingerprints so dag_apply(undo) recovers cleanly; !touchedAny failure restores prior valid undo record + blob:
+      const walDir = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-wal-"));
+      try {
+        const big1 = Buffer.alloc(3 * 1024 * 1024 + 7, 0x41);
+        const big2 = Buffer.alloc(3 * 1024 * 1024 + 11, 0x42);
+        writeFileSync(path.join(walDir, "big.bin"), big1);
+        writeFileSync(path.join(walDir, "old.txt"), "keep-me\n");
+        mkdirSync(path.join(walDir, "locked"), { recursive: true });
+        const sR1 = new DagScheduler();
+        sR1.startRun({
+          cwd: walDir, goal: "Run 1 big apply", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+          runtime: { isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "big.bin"), big2); return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+        });
+        await sR1.waitForIdle();
+        const r1BlobDir = path.join(resolveCowProjectCacheBase(walDir), "undo-blobs", sR1.getRun()!.runId);
+        expect(sR1.applyChanges(true).ok).toBe(true);
+        expect(existsSync(r1BlobDir)).toBe(true);
+
+        // !touchedAny rollback restores Run 1's valid last-apply-undo.json & r1BlobDir while deleting Run 2's unused blob:
+        const prevRaw = readUndoRecordRaw(walDir);
+        const r2Backups = capturePreApplyBackups(walDir, ["big.bin"], { runId: "run-r2-noop", cowUndoCapBytes: 512 * 1024 * 1024 });
+        const r2BlobDir = path.join(resolveCowProjectCacheBase(walDir), "undo-blobs", "run-r2-noop");
+        saveApplyUndoRecord(walDir, { runId: "run-r2-noop", targetRoot: walDir }, r2Backups, false);
+        expect(existsSync(r2BlobDir)).toBe(true);
+        rollbackPreApplyUndoRecord(walDir, prevRaw, r2Backups, walDir);
+        expect(existsSync(r2BlobDir)).toBe(false);
+        expect(existsSync(r1BlobDir)).toBe(true);
+        expect(JSON.parse(readUndoRecordRaw(walDir)!).runId).toBe(sR1.getRun()!.runId);
+
+        // Partial failure (deletes old.txt -> fails on locked/new.txt) -> apply_failed -> undo restores old.txt & transitions to cancelled:
+        const sPart = new DagScheduler();
+        sPart.startRun({
+          cwd: walDir, goal: "Partial fail then undo", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ workDir }) => {
+              rmSync(path.join(workDir, "old.txt"), { force: true });
+              writeFileSync(path.join(workDir, "locked", "new.txt"), "fail-write\n");
+              return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sPart.waitForIdle();
+        chmodSync(path.join(walDir, "locked"), 0o555);
+        try {
+          const partRes = sPart.applyChanges(true);
+          expect(partRes.ok).toBe(false);
+          expect(sPart.getRun()!.status).toBe("apply_failed");
+          expect(existsSync(path.join(walDir, "old.txt"))).toBe(false);
+        } finally { chmodSync(path.join(walDir, "locked"), 0o755); }
+        const recov = sPart.undoLastApply(walDir);
+        expect(recov.ok).toBe(true);
+        expect(readFileSync(path.join(walDir, "old.txt"), "utf8")).toBe("keep-me\n");
+        expect(sPart.getRun()!.status).toBe("cancelled");
+        expect(existsSync(r1BlobDir)).toBe(false);
+      } finally { if (existsSync(path.join(walDir, "locked"))) chmodSync(path.join(walDir, "locked"), 0o755); rmSync(walDir, { recursive: true, force: true }); }
+
+      // P1-2: File replaced by nested directory (F -> D) passes baseline drift, applies, and undoes cleanly without ENOTDIR:
+      const fdDir = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-fd-"));
+      try {
+        writeFileSync(path.join(fdDir, "pkg"), "single-file\n");
+        const sFd = new DagScheduler();
+        sFd.startRun({
+          cwd: fdDir, goal: "F to D refactor", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ workDir }) => {
+              rmSync(path.join(workDir, "pkg"), { force: true });
+              mkdirSync(path.join(workDir, "pkg", "sub"), { recursive: true });
+              writeFileSync(path.join(workDir, "pkg", "sub", "bar.txt"), "split\n");
+              return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sFd.waitForIdle();
+        expect(sFd.applyChanges(true).ok).toBe(true);
+        expect(readFileSync(path.join(fdDir, "pkg", "sub", "bar.txt"), "utf8")).toBe("split\n");
+        expect(sFd.undoLastApply(fdDir).ok).toBe(true);
+        expect(readFileSync(path.join(fdDir, "pkg"), "utf8")).toBe("single-file\n");
+      } finally { rmSync(fdDir, { recursive: true, force: true }); }
+
+      // P1-3: Single-branch F->D auto-merges cleanly; ours=file vs theirs=dir/file conflict stages in .omp-conflicts/ without ENOTDIR; dangling symlink sidecar blocks gate:
+      const dfMergeDir = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-dfm-"));
+      try {
+        writeFileSync(path.join(dfMergeDir, "pkg"), "orig\n");
+        const sCleanDf = new DagScheduler();
+        sCleanDf.startRun({
+          cwd: dfMergeDir, goal: "One-sided F->D merge",
+          steps: [
+            { id: "b1", title: "B1", goal: "B1", mode: "write", review: false },
+            { id: "b2", title: "B2", goal: "B2", mode: "write", review: false },
+          ],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ step, workDir }) => {
+              if (step.id === "b1") writeFileSync(path.join(workDir, "a.txt"), "ok\n");
+              else { rmSync(path.join(workDir, "pkg"), { force: true }); mkdirSync(path.join(workDir, "pkg"), { recursive: true }); writeFileSync(path.join(workDir, "pkg", "new.txt"), "new\n"); }
+              return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sCleanDf.waitForIdle();
+        expect(sCleanDf.getRun()!.status).toBe("ready_to_apply");
+        expect(sCleanDf.applyChanges(true).ok).toBe(true);
+        expect(readFileSync(path.join(dfMergeDir, "pkg", "new.txt"), "utf8")).toBe("new\n");
+
+        // Real ours=file sub vs theirs=sub/file.txt conflict + dangling symlink sidecar check:
+        const sDfConf = new DagScheduler();
+        let resolveAttempts = 0;
+        sDfConf.startRun({
+          cwd: dfMergeDir, goal: "Real D/F + dangling symlink conflict",
+          steps: [
+            { id: "b1", title: "B1", goal: "B1", mode: "write", review: false },
+            { id: "b2", title: "B2", goal: "B2", mode: "write", review: false },
+          ],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ step, workDir }) => {
+              if (step.id === "b1") { writeFileSync(path.join(workDir, "sub"), "as-file\n"); symlinkSync("./missing-a", path.join(workDir, "sym")); }
+              else if (step.id === "b2") { mkdirSync(path.join(workDir, "sub"), { recursive: true }); writeFileSync(path.join(workDir, "sub", "file.txt"), "as-dir\n"); symlinkSync("./missing-b", path.join(workDir, "sym")); }
+              else {
+                resolveAttempts += 1;
+                if (resolveAttempts === 1) {
+                  // Must detect BOTH .omp-conflicts/sub__file.txt.omp-conflict-theirs AND dangling sym.omp-conflict-theirs:
+                  const pending = cowListPendingConflictMarkers(workDir);
+                  expect(pending).toContain("sub/file.txt");
+                  expect(pending).toContain("sym");
+                  rmSync(path.join(workDir, ".omp-conflicts"), { recursive: true, force: true });
+                } else {
+                  rmSync(path.join(workDir, "sym.omp-conflict-theirs"), { force: true });
+                }
+              }
+              return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sDfConf.waitForIdle();
+        expect(sDfConf.getRun()!.status).toBe("failed");
+        sDfConf.extendRun([{ id: "res", title: "Resolve D/F", goal: "Resolve", mode: "write", dependsOn: ["b1", "b2"], review: false }]);
+        await sDfConf.waitForIdle();
+        expect(sDfConf.getRun()!.status).toBe("ready_to_apply");
+        expect(resolveAttempts).toBe(2);
+      } finally { rmSync(dfMergeDir, { recursive: true, force: true }); }
+
+      // P1-4: scopeDir blind-review trigger + newly-created workspace-only sensitive symlink in inspectChangedGovernance:
+      const govDir = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-gov-"));
+      const workScope = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-workscope-"));
+      try {
+        mkdirSync(path.join(govDir, "sub"), { recursive: true });
+        writeFileSync(path.join(workScope, "notes.md"), "n\n");
+        writeFileSync(path.join(workScope, "AGENTS.md"), "# rules\n");
+        symlinkSync("notes.md", path.join(workScope, "AGENTS-link-ignore"));
+        symlinkSync("AGENTS.md", path.join(workScope, "helper.md"));
+        symlinkSync("../outside.md", path.join(workScope, "escape.md"));
+        const dummyStep = { id: "s1", title: "S", goal: "G", mode: "write" as const, review: false, dependsOn: [], join: "all" as const, status: "running" as const, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+        expect(shouldTriggerBlindReview({
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, step: dummyStep,
+          changedFiles: ["sub/helper.md"], workDir: workScope, repoRoot: govDir, scopeDir: "sub",
+        })).toBe(true);
+        const govRes = inspectChangedGovernance({
+          cwd: govDir, inspectRoot: workScope, scopeDir: "sub", changedFiles: ["sub/helper.md", "sub/escape.md", "sub/notes.md"], isProjectTrusted: true,
+        });
+        expect(govRes.sensitiveFiles).toContain("sub/helper.md");
+        expect(govRes.sensitiveFiles).toContain("sub/escape.md");
+        expect(govRes.sensitiveFiles).not.toContain("sub/notes.md");
+      } finally { rmSync(govDir, { recursive: true, force: true }); rmSync(workScope, { recursive: true, force: true }); }
+
+      // P1-5: Unborn Git repo from subdir probes git.root and rejects scopeDir=".git":
+      const unbornDir = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-unborn-"));
+      try {
+        execFileSync("git", ["init", "-b", "main"], { cwd: unbornDir });
+        mkdirSync(path.join(unbornDir, "nested"), { recursive: true });
+        expect(probeWorkspace(path.join(unbornDir, "nested"), ".git").canWrite).toBe(false);
+        const pUnborn = probeWorkspace(path.join(unbornDir, "nested"));
+        expect(pUnborn.driver).toBe("native_cow");
+        expect(pUnborn.root).toBe(probeWorkspace(unbornDir).root);
+      } finally { rmSync(unbornDir, { recursive: true, force: true }); }
+
+      // P1-7: In-workspace symlink ancestor created after apply aborts undo in precheck BEFORE deleting new files or modifying symlink target:
+      const symUndoDir = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-symundo-"));
+      try {
+        mkdirSync(path.join(symUndoDir, "dir"), { recursive: true });
+        mkdirSync(path.join(symUndoDir, "other"), { recursive: true });
+        writeFileSync(path.join(symUndoDir, "dir", "file.txt"), "orig\n");
+        const sSu = new DagScheduler();
+        sSu.startRun({
+          cwd: symUndoDir, goal: "Delete dir/file and add new.txt", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ workDir }) => {
+              rmSync(path.join(workDir, "dir", "file.txt"), { force: true });
+              writeFileSync(path.join(workDir, "new.txt"), "added\n");
+              return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sSu.waitForIdle();
+        expect(sSu.applyChanges(true).ok).toBe(true);
+        symlinkSync("./other", path.join(symUndoDir, "dir"));
+        const symUndoRes = sSu.undoLastApply(symUndoDir);
+        expect(symUndoRes.ok).toBe(false);
+        expect(symUndoRes.driftedFiles).toContain("dir/file.txt");
+        expect(existsSync(path.join(symUndoDir, "new.txt"))).toBe(true);
+        expect(existsSync(path.join(symUndoDir, "other", "file.txt"))).toBe(false);
+      } finally { rmSync(symUndoDir, { recursive: true, force: true }); }
+
+      // P2-3 + P2-4 + P2-6: Root-anchored .gitignore (/config.json), cowFindUnresolvedConflicts symlink skip, and >2MB same-size same-mtime drift detection:
+      const p2Dir = mkdtempSync(path.join(tmpdir(), "rails-v2-rerev-p2-"));
+      try {
+        writeFileSync(path.join(p2Dir, ".gitignore"), "/config.json\n");
+        writeFileSync(path.join(p2Dir, "config.json"), "root-ignored\n");
+        mkdirSync(path.join(p2Dir, "src"), { recursive: true });
+        writeFileSync(path.join(p2Dir, "src", "config.json"), "keep-nested\n");
+        const globs = loadCowIgnoreGlobs(p2Dir);
+        const man = captureCowManifest(p2Dir, { ignoreGlobs: globs });
+        expect(man.entries["config.json"]).toBeUndefined();
+        expect(man.entries["src/config.json"]).toBeDefined();
+
+        // P2-4: cowFindUnresolvedConflicts does not follow symlink outside workDir:
+        writeFileSync(path.join(victim, "conflict-outside.txt"), "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n");
+        symlinkSync(path.join(victim, "conflict-outside.txt"), path.join(p2Dir, "sneaky.txt"));
+        const snap = cowCaptureBaseline(p2Dir, "run-p2-test");
+        expect(cowFindUnresolvedConflicts(snap.cacheDir, p2Dir, ["sneaky.txt"], snap.baseCommit)).toEqual([]);
+
+        // P2-6: >2MB file overwritten with same size & preserved mtime still triggers cowCheckBaselineDrift:
+        const bigPath = path.join(p2Dir, "fixed.bin");
+        writeFileSync(bigPath, Buffer.alloc(3 * 1024 * 1024, 0x11));
+        const stBefore = statSync(bigPath);
+        const snapBig = cowCaptureBaseline(p2Dir, "run-p2-big");
+        writeFileSync(bigPath, Buffer.alloc(3 * 1024 * 1024, 0x22));
+        utimesSync(bigPath, stBefore.atime, stBefore.mtime);
+        expect(cowCheckBaselineDrift(p2Dir, snapBig.cacheDir, snapBig.baseCommit, ["fixed.bin"])).toEqual(["fixed.bin"]);
+      } finally { rmSync(p2Dir, { recursive: true, force: true }); }
     } finally {
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;

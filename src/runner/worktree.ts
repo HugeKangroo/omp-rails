@@ -287,11 +287,12 @@ export function applyPreparedPatch(repoRoot: string, patch: Buffer): { ok: boole
 }
 
 export function removeStepWorktree(repoRoot: string, worktreePath?: string, branchName?: string): void {
-  if (worktreePath && existsSync(worktreePath)) {
+  const wtRoot = safeRealpath(path.resolve(repoRoot, ".omp-rails", "worktrees"));
+  if (worktreePath && existsSync(worktreePath) && safeRealpath(worktreePath).startsWith(wtRoot + path.sep)) {
     runGit(repoRoot, ["worktree", "remove", "--force", worktreePath]);
     rmSync(worktreePath, { recursive: true, force: true });
   }
-  if (branchName) runGit(repoRoot, ["branch", "-D", branchName]);
+  if (branchName && branchName.startsWith("omp-rails/")) runGit(repoRoot, ["branch", "-D", branchName]);
 }
 
 export function cleanupRunWorktrees(repoRoot: string, runId: string, branches: readonly string[]): void {

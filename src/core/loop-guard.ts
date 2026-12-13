@@ -15,30 +15,64 @@ export interface LoopGuardDecision {
 }
 
 const STATIC_READ_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep", "web_search"]);
-const READONLY_BASH_RE = /^(?:git\s+(?:status|diff|log|show|branch|rev-parse)\b|ls\b|pwd\b|cat\b|head\b|tail\b|wc\b|find\b|rg\b|grep\b|sort\b|uniq\b|cut\b|tr\b|stat\b|file\b|which\b|tree\b|true\b|:)/;
-const READONLY_GIT_BRANCH_RE = /^git\s+branch(?:\s+(?:-[arvl]+|--(?:all|remotes|list|verbose|show-current|contains|no-contains|merged|no-merged)))*\s*$/;
+const READONLY_CMD_SET = new Set(["ls", "pwd", "cat", "head", "tail", "wc", "find", "rg", "grep", "sort", "uniq", "cut", "tr", "stat", "file", "which", "tree", "true", ":"]);
+const READONLY_GIT_SUBCMDS = new Set(["status", "diff", "log", "show", "branch", "rev-parse"]);
+const READONLY_GIT_BRANCH_FLAG_RE = /^(?:-[arvl]+|--(?:all|remotes|list|verbose|show-current|contains|no-contains|merged|no-merged))$/;
+const FIND_WRITE_FLAG_RE = /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)(?:=|$)/;
 const GENERIC_FOOTER_RE = /^(?:error:\s*script\b.*exited with code|found\s+\d+\s+errors?\b|ran\s+\d+\s+tests?\b|=+\s*\d+\s+failed\b|command failed\b|exit(?:ed)?\s+(?:with\s+)?code\s+\d+)/i;
 
 function splitUnquotedShellSegments(cmd: string): string[] {
   const segs: string[] = [];
-  let cur = "";
-  let quote: "'" | '"' | null = null;
+  let cur = "", quote: "'" | '"' | null = null, esc = false;
   for (let i = 0; i < cmd.length; i += 1) {
     const ch = cmd[i]!;
-    if (quote) {
-      cur += ch;
-      if (ch === quote && cmd[i - 1] !== "\\") quote = null;
-      continue;
-    }
+    if (esc) { cur += ch; esc = false; continue; }
+    if (quote === "'") { cur += ch; if (ch === "'") quote = null; continue; }
+    if (quote === '"') { cur += ch; if (ch === "\\") esc = true; else if (ch === '"') quote = null; continue; }
+    if (ch === "\\") { cur += ch; esc = true; continue; }
     if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
-    if ((ch === "&" && cmd[i + 1] === "&") || (ch === "|" && cmd[i + 1] === "|")) {
-      segs.push(cur.trim()); cur = ""; i += 1; continue;
-    }
+    if ((ch === "&" && cmd[i + 1] === "&") || (ch === "|" && cmd[i + 1] === "|")) { segs.push(cur.trim()); cur = ""; i += 1; continue; }
     if (ch === "|") { segs.push(cur.trim()); cur = ""; continue; }
     cur += ch;
   }
+  if (quote || esc) return [];
   if (cur.trim()) segs.push(cur.trim());
   return segs.filter(Boolean);
+}
+
+function unquoteShellTokens(seg: string): string[] | null {
+  const toks: string[] = [];
+  let cur = "", hasTok = false, quote: "'" | '"' | null = null, esc = false;
+  for (let i = 0; i < seg.length; i += 1) {
+    const ch = seg[i]!;
+    if (esc) { cur += ch; hasTok = true; esc = false; continue; }
+    if (quote === "'") { if (ch === "'") quote = null; else cur += ch; hasTok = true; continue; }
+    if (quote === '"') { if (ch === "\\") esc = true; else if (ch === '"') quote = null; else cur += ch; hasTok = true; continue; }
+    if (ch === "\\") { esc = true; hasTok = true; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; hasTok = true; continue; }
+    if (/\s/.test(ch)) { if (hasTok) { toks.push(cur); cur = ""; hasTok = false; } continue; }
+    cur += ch; hasTok = true;
+  }
+  if (quote || esc) return null;
+  if (hasTok) toks.push(cur);
+  return toks;
+}
+
+function isSafeReadOnlySegment(seg: string): boolean {
+  const toks = unquoteShellTokens(seg);
+  if (!toks || toks.length === 0) return false;
+  const [cmd, sub] = toks;
+  if (cmd === "git") {
+    if (!sub || !READONLY_GIT_SUBCMDS.has(sub)) return false;
+    if (sub === "branch") return toks.slice(2).every((t) => READONLY_GIT_BRANCH_FLAG_RE.test(t));
+    if (sub === "diff" || sub === "log" || sub === "show") return !toks.slice(2).some((t) => /^--output(?:=|$)/.test(t));
+    return true;
+  }
+  if (!READONLY_CMD_SET.has(cmd!)) return false;
+  if (cmd === "sort") return !toks.slice(1).some((t) => /^-[a-zA-Z]*o/.test(t) || /^--output(?:=|$)/.test(t));
+  if (cmd === "find") return !toks.slice(1).some((t) => FIND_WRITE_FLAG_RE.test(t));
+  if (cmd === "uniq") return toks.slice(1).filter((t) => !t.startsWith("-")).length < 2;
+  return true;
 }
 
 export function isReadOnlyInspectionBash(toolName: string, input: unknown): boolean {
@@ -46,12 +80,7 @@ export function isReadOnlyInspectionBash(toolName: string, input: unknown): bool
   const cmd = String(asRecord(input)?.command ?? "").replace(/(?:^|\s)2>\/dev\/null(?=\s|$)/g, " ").trim();
   if (!cmd || /[\n\r><`;]|\$\(|(?<!&)&(?!&)/.test(cmd)) return false;
   const segs = splitUnquotedShellSegments(cmd);
-  return segs.length > 0 && segs.every((s) =>
-    READONLY_BASH_RE.test(s)
-    && (!s.startsWith("git branch") || READONLY_GIT_BRANCH_RE.test(s))
-    && !(s.startsWith("git diff") && /(?:^|\s)--output(?:=|\s)/.test(s))
-    && !(s.startsWith("sort") && /(?:^|\s)(?:-o|--output(?:=|\s))/.test(s))
-    && !(s.startsWith("find") && /\s-(?:delete|exec|execdir|ok|okdir)\b/.test(s)));
+  return segs.length > 0 && segs.every(isSafeReadOnlySegment);
 }
 const ERROR_LINE_RE = new RegExp(
   "\\b(error|failed|failure|exception|traceback|syntaxerror|typeerror|referenceerror"
@@ -91,38 +120,21 @@ function normalizeErrorLine(line: string): string {
   return line
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<uuid>")
-    .replace(/\b0x[0-9a-f]+\b/gi, "<hex>")
-    .replace(/\b\d+(?:\.\d+)?(?:ms|s|us|ns)?\b/g, "#")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase()
-    .slice(0, 120);
+    .replace(/\b0x[0-9a-f]+\b/gi, "<hex>").replace(/\b\d+(?:\.\d+)?(?:ms|s|us|ns)?\b/g, "#")
+    .replace(/\s+/g, " ").trim().toLowerCase().slice(0, 120);
 }
 
-function normalizeBashKey(input: unknown): string {
-  const cmd = String(asRecord(input)?.command ?? "").trim().replace(/\s+/g, " ");
-  return cmd.slice(0, 80).toLowerCase();
-}
+const normalizeBashKey = (input: unknown): string => String(asRecord(input)?.command ?? "").trim().replace(/\s+/g, " ").slice(0, 80).toLowerCase();
+const shortHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
 
 function buildErrorSignature(toolName: string, details: Record<string, unknown> | undefined, content: unknown, input: unknown): string {
-  const exitVal = typeof details?.exitCode === "number" ? details.exitCode
-    : typeof details?.code === "number" ? details.code : "err";
-  const text = extractResultText(content, details);
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const tail = lines.slice(-24);
+  const exitVal = typeof details?.exitCode === "number" ? details.exitCode : (typeof details?.code === "number" ? details.code : "err");
+  const tail = extractResultText(content, details).split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-24);
   const specific = tail.filter((l) => !GENERIC_FOOTER_RE.test(l));
   const informative = specific.find((l) => ERROR_LINE_RE.test(l))
-    || [...specific].reverse()[0]
-    || [...tail].reverse().find((l) => ERROR_LINE_RE.test(l))
-    || tail.at(-1)
-    || extractTargetPath(input)
-    || normalizeBashKey(input);
-  const cmdScope = toolName === "bash" ? `:${normalizeBashKey(input)}` : "";
-  return `${toolName}${cmdScope}|${exitVal}|${normalizeErrorLine(informative || "unknown")}`;
-}
-
-function shortHash(text: string): string {
-  return createHash("sha256").update(text).digest("hex").slice(0, 16);
+    || specific.at(-1) || [...tail].reverse().find((l) => ERROR_LINE_RE.test(l))
+    || tail.at(-1) || extractTargetPath(input) || normalizeBashKey(input);
+  return `${toolName}${toolName === "bash" ? `:${normalizeBashKey(input)}` : ""}|${exitVal}|${normalizeErrorLine(informative || "unknown")}`;
 }
 
 function canonicalizeArgs(input: unknown): string {
@@ -165,25 +177,14 @@ export class StageLoopGuard {
 
   constructor(options?: { strict?: boolean; repeatThreshold?: number; convergenceNudgeAt?: number }) {
     this.strict = options?.strict === true;
-    const defaultThresh = this.strict ? 2 : 3;
-    this.repeatThreshold = typeof options?.repeatThreshold === "number" && options.repeatThreshold >= 2
-      ? Math.round(options.repeatThreshold)
-      : defaultThresh;
-    this.convergenceNudgeAt = typeof options?.convergenceNudgeAt === "number" && options.convergenceNudgeAt >= 5
-      ? Math.round(options.convergenceNudgeAt)
-      : (this.strict ? 20 : 30);
+    this.repeatThreshold = typeof options?.repeatThreshold === "number" && options.repeatThreshold >= 2 ? Math.round(options.repeatThreshold) : (this.strict ? 2 : 3);
+    this.convergenceNudgeAt = typeof options?.convergenceNudgeAt === "number" && options.convergenceNudgeAt >= 5 ? Math.round(options.convergenceNudgeAt) : (this.strict ? 20 : 30);
   }
 
   reset(): void {
-    this.lastEditFail = null;
-    this.lastErrorConsecutive = null;
-    this.lastErrorAcrossEdits = null;
-    this.errorHistory.clear();
-    this.lastReadCall = null;
-    this.recentReadKeys = [];
-    this.totalToolCalls = 0;
-    this.totalNudges = 0;
-    this.totalEscalations = 0;
+    this.lastEditFail = null; this.lastErrorConsecutive = null; this.lastErrorAcrossEdits = null;
+    this.errorHistory.clear(); this.lastReadCall = null; this.recentReadKeys = [];
+    this.totalToolCalls = 0; this.totalNudges = 0; this.totalEscalations = 0;
   }
 
   private checkConvergenceBudget(toolName: string): LoopGuardDecision {
@@ -204,8 +205,12 @@ export class StageLoopGuard {
 
   private escalateOrStop(kind: LoopGuardKind, count: number, target: string, reason: string, notice: string): LoopGuardDecision {
     this.totalEscalations += 1;
-    const stop = this.totalEscalations >= 3;
-    return { severity: stop ? "stop" : "escalate", kind, count, target, reason, notice };
+    return { severity: this.totalEscalations >= 3 ? "stop" : "escalate", kind, count, target, reason, notice };
+  }
+
+  private nudgeOrEscalate(kind: LoopGuardKind, count: number, target: string, reason: string, notice: string): LoopGuardDecision {
+    this.totalNudges += 1;
+    return this.totalNudges >= 3 ? this.escalateOrStop(kind, count, target, reason, notice) : { severity: "nudge", kind, count, target, notice };
   }
 
   private handleEditFailure(toolName: string, input: unknown): LoopGuardDecision {
@@ -213,9 +218,8 @@ export class StageLoopGuard {
     const target = extractTargetPath(input) || "(unknown target)";
     const count = this.lastEditFail?.target === target ? this.lastEditFail.count + 1 : 1;
     this.lastEditFail = { target, count };
-    const editKey = `edit:${target}`;
-    const totalOnTarget = (this.errorHistory.get(editKey) ?? 0) + 1;
-    this.errorHistory.set(editKey, totalOnTarget);
+    const totalOnTarget = (this.errorHistory.get(`edit:${target}`) ?? 0) + 1;
+    this.errorHistory.set(`edit:${target}`, totalOnTarget);
     const effCount = Math.max(count, totalOnTarget);
     if (effCount >= 3) {
       return this.escalateOrStop(
@@ -224,12 +228,8 @@ export class StageLoopGuard {
       );
     }
     if (effCount === 2) {
-      this.totalNudges += 1;
       const notice = `${LOOP_GUARD_MARKER} Repeated ${toolName} failure (${effCount}x) on "${target}". Re-read the exact lines around your target before retrying.`;
-      if (this.totalNudges >= 3) {
-        return this.escalateOrStop("repeated_edit_failure", effCount, target, `repeated thrash across tools (${toolName} on ${target})`, notice);
-      }
-      return { severity: "nudge", kind: "repeated_edit_failure", count: effCount, target, notice };
+      return this.nudgeOrEscalate("repeated_edit_failure", effCount, target, `repeated thrash across tools (${toolName} on ${target})`, notice);
     }
     return { severity: "none", count: effCount };
   }
@@ -243,28 +243,20 @@ export class StageLoopGuard {
     this.errorHistory.set(sig, seen);
     this.lastErrorConsecutive = { sig, count: consec };
     this.lastErrorAcrossEdits = { sig, count: across };
-
-    const acrossNudgeAt = this.repeatThreshold;
-    const acrossEscalateAt = this.repeatThreshold + 1;
-    const effAcross = Math.max(across, seen);
-    if (consec >= 3 || effAcross >= acrossEscalateAt) {
-      const count = Math.max(consec, effAcross);
+    const effAcross = Math.max(across, seen), count = Math.max(consec, effAcross);
+    if (consec >= 3 || effAcross >= this.repeatThreshold + 1) {
       return this.escalateOrStop(
         "repeated_error_loop", count, toolName, `persistent identical ${toolName} error (${count}x): ${sig.split("|")[2] ?? sig}`,
         `${LOOP_GUARD_MARKER} Persistent identical ${toolName} error (${count}x). Stop repeating the same failing approach; inspect the root cause or switch strategy.`,
       );
     }
-    if (consec === 2 || effAcross === acrossNudgeAt) {
-      this.totalNudges += 1;
-      const hint = effAcross === acrossNudgeAt && consec < 2
+    if (consec === 2 || effAcross === this.repeatThreshold) {
+      const hint = effAcross === this.repeatThreshold && consec < 2
         ? `Repeated identical ${toolName} error (${effAcross}x across edits). Your recent edits did not resolve the root cause; inspect the failing code/data directly before editing again.`
         : `Repeated identical ${toolName} error (${consec}x). Do not re-run the same failing command unchanged; inspect the error output and change your approach.`;
-      if (this.totalNudges >= 3) {
-        return this.escalateOrStop("repeated_error_loop", Math.max(consec, effAcross), toolName, `repeated thrash across tools (${toolName})`, `${LOOP_GUARD_MARKER} ${hint}`);
-      }
-      return { severity: "nudge", kind: "repeated_error_loop", count: Math.max(consec, effAcross), target: toolName, notice: `${LOOP_GUARD_MARKER} ${hint}` };
+      return this.nudgeOrEscalate("repeated_error_loop", count, toolName, `repeated thrash across tools (${toolName})`, `${LOOP_GUARD_MARKER} ${hint}`);
     }
-    return { severity: "none", count: Math.max(consec, effAcross) };
+    return { severity: "none", count };
   }
 
   private handleReadRepeat(toolName: string, input: unknown, resultSig?: string): LoopGuardDecision {
@@ -273,31 +265,20 @@ export class StageLoopGuard {
     this.lastReadCall = { key, count: consec };
     this.recentReadKeys.push(key);
     if (this.recentReadKeys.length > 8) this.recentReadKeys.shift();
-    const len = this.recentReadKeys.length;
-    const alt4 = len >= 4
-      && this.recentReadKeys[len - 1] === this.recentReadKeys[len - 3]
-      && this.recentReadKeys[len - 2] === this.recentReadKeys[len - 4]
-      && this.recentReadKeys[len - 1] !== this.recentReadKeys[len - 2];
-    const alt6 = alt4 && len >= 6
-      && this.recentReadKeys[len - 3] === this.recentReadKeys[len - 5]
-      && this.recentReadKeys[len - 4] === this.recentReadKeys[len - 6];
-    const readNudgeAt = this.repeatThreshold;
-    const readEscalateAt = this.repeatThreshold + 1;
-    const count = alt6 ? Math.max(consec, readEscalateAt) : alt4 ? Math.max(consec, readNudgeAt) : consec;
-    if (count >= readEscalateAt) {
+    const r = this.recentReadKeys, len = r.length;
+    const alt4 = len >= 4 && r[len - 1] === r[len - 3] && r[len - 2] === r[len - 4] && r[len - 1] !== r[len - 2];
+    const alt6 = alt4 && len >= 6 && r[len - 3] === r[len - 5] && r[len - 4] === r[len - 6];
+    const count = alt6 ? Math.max(consec, this.repeatThreshold + 1) : (alt4 ? Math.max(consec, this.repeatThreshold) : consec);
+    if (count >= this.repeatThreshold + 1) {
       return this.escalateOrStop(
         "redundant_read_loop", count, toolName, `persistent identical ${toolName} read loop (${count}x)`,
         `${LOOP_GUARD_MARKER} Persistent identical ${toolName} call (${count}x) with unchanged arguments. Stop re-reading the same result; proceed to action or finish your step cleanly.`,
       );
     }
-    if (count === readNudgeAt) {
-      this.totalNudges += 1;
+    if (count === this.repeatThreshold) {
       const notice = `${LOOP_GUARD_MARKER} Repeated identical ${toolName} call (${count}x) with unchanged arguments.`
         + " You already have this result in context; move to the next step or finish your step cleanly.";
-      if (this.totalNudges >= 3) {
-        return this.escalateOrStop("redundant_read_loop", count, toolName, `repeated thrash across tools (${toolName} spin)`, notice);
-      }
-      return { severity: "nudge", kind: "redundant_read_loop", count, target: toolName, notice };
+      return this.nudgeOrEscalate("redundant_read_loop", count, toolName, `repeated thrash across tools (${toolName} spin)`, notice);
     }
     return { severity: "none", count };
   }

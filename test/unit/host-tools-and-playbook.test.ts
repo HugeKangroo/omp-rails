@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { invalidateKnowledgeAuditCache } from "../../src/core/knowledge-audit.ts";
+import { isReadOnlyInspectionBash } from "../../src/core/loop-guard.ts";
 import railsExtension from "../../src/entry.ts";
 import { buildPlaybookBlock, injectPlaybookOnce, PLAYBOOK_OPEN_TAG } from "../../src/host/playbook.ts";
 import { formatReadOnlyDagSummary, formatStatusLine } from "../../src/host/status-ui.ts";
@@ -930,20 +931,46 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             expect(toolResultHook({ toolCallId: "e2", toolName: "edit", input: { path: "real.ts" }, content: "ok" }, roCtx)).toBeUndefined();
             expect(toolCallHook({ toolCallId: "e3", toolName: "edit", input: { path: "second.ts" } }, roCtx)?.block).toBe(true);
 
-            // Parallel wave of 6 mutating bash calls blocks the 6th BEFORE any tool_result arrives:
+            // Parallel wave of 6 mutating bash calls blocks the 6th BEFORE any tool_result arrives, and blocked pb6 result does NOT leak a slot for pb7 (P1-6):
             inputHook({ source: "user" }, roCtx);
             for (let i = 1; i <= 5; i += 1) expect(toolCallHook({ toolCallId: `pb${i}`, toolName: "bash", input: { command: `echo ${i} > f${i}` } }, roCtx)).toBeUndefined();
             expect(toolCallHook({ toolCallId: "pb6", toolName: "bash", input: { command: "echo 6 > f6" } }, roCtx)?.block).toBe(true);
+            expect(toolResultHook({ toolCallId: "pb6", toolName: "bash", input: { command: "echo 6 > f6" }, isError: true, details: { __synthetic: true }, content: "blocked" }, roCtx)).toBeUndefined();
+            expect(toolCallHook({ toolCallId: "pb7", toolName: "bash", input: { command: "echo 7 > f7" } }, roCtx)?.block).toBe(true);
 
-            // project_audit, dag_control(status), failed dag_run, and chained bash do NOT lift Route A cut-off:
+            // Blocked sensitive write (AGENTS.md) result does NOT free anonymous in-flight edit slot (P1-6):
+            inputHook({ source: "user" }, roCtx);
+            expect(toolCallHook({ toolName: "edit", input: { path: "a.ts" } }, roCtx)).toBeUndefined();
+            expect(toolCallHook({ toolName: "edit", input: { path: "AGENTS.md" } }, roCtx)?.block).toBe(true);
+            expect(toolResultHook({ toolName: "edit", input: { path: "AGENTS.md" }, isError: true, details: { __synthetic: true }, content: "blocked" }, roCtx)).toBeUndefined();
+            expect(toolCallHook({ toolName: "edit", input: { path: "b.ts" } }, roCtx)?.block).toBe(true);
+
+            // project_audit, dag_control(status), blocked budget answer (P2-2), failed dag_run, and chained bash do NOT lift Route A cut-off:
             inputHook({ source: "user" }, roCtx);
             expect(toolResultHook({ toolName: "project_audit", input: {}, content: "ok" }, roCtx)).toBeUndefined();
             expect(toolResultHook({ toolName: "dag_control", input: { action: "status" }, content: "ok" }, roCtx)).toBeUndefined();
+            expect(toolResultHook({ toolName: "dag_control", input: { action: "answer", answer: "继续" }, details: { blocked: true }, content: [{ type: "text", text: "预算续批已拦截：无 UI" }] }, roCtx)).toBeUndefined();
             expect(toolResultHook({ toolName: "dag_run", input: { goal: "" }, content: [{ type: "text", text: "错误：请提供清晰的 goal。" }] }, roCtx)).toBeUndefined();
             expect(toolResultHook({ toolName: "bash", input: { command: "dag_control -j '{\"action\":\"status\"}'; echo hi > a" }, content: "ok" }, roCtx)).toBeUndefined();
             expect(toolCallHook({ toolCallId: "m1", toolName: "edit", input: { path: "x1.ts" } }, roCtx)).toBeUndefined();
             expect(toolResultHook({ toolCallId: "m1", toolName: "edit", input: { path: "x1.ts" }, content: "ok" }, roCtx)).toBeUndefined();
             expect(toolCallHook({ toolCallId: "m2", toolName: "edit", input: { path: "x2.ts" } }, roCtx)?.block).toBe(true);
+
+            // P2-1: isReadOnlyInspectionBash blocks quoting/whitespace/flag bypasses while allowing genuine read-only inspection:
+            for (const bad of [
+              "ls 'a\\' && rm -rf /tmp/foo", "ls \"a\\\\\" && rm -rf /tmp/foo", "git  branch -D main",
+              "git branch \"--all --list\"", "git  diff --output=out.patch", "git log --output=out.txt",
+              "find . '-delete'", "find . \"-d\"\"elete\"", "find . -fprint evil.txt",
+              "sort -uo out.txt in.txt", "uniq in.txt out.txt", "ls 'unclosed",
+            ]) {
+              expect(isReadOnlyInspectionBash("bash", { command: bad })).toBe(false);
+            }
+            for (const good of [
+              "git status && git branch --show-current", "find . -name '*.ts' -type f",
+              "rg -n \"foo|bar\" src/ | head -n 20", "sort -u in.txt | uniq -c",
+            ]) {
+              expect(isReadOnlyInspectionBash("bash", { command: good })).toBe(true);
+            }
           } finally { rmSync(freshDir, { recursive: true, force: true }); }
         } finally {
           if (prevCacheEnv === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;

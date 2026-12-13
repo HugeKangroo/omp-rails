@@ -3,7 +3,10 @@ import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { hasSymlinkAncestor, matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "../core/paths.ts";
+import {
+  findBlockingNonDirAncestor, hasSymlinkAncestor, matchesGlobList, normalizeRelPath,
+  resolveSafeTargetRealpath, safeLstat, safeRealpath,
+} from "../core/paths.ts";
 import type { CandidatePreview } from "./worktree.ts";
 
 export const COW_MAX_FILES = 50_000;
@@ -62,10 +65,11 @@ export function loadCowIgnoreGlobs(rootDir: string): string[] {
       for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("!")) continue;
+        const anchored = trimmed.startsWith("/");
         const clean = trimmed.replace(/^\/+/, ""), core = clean.replace(/\/+$/, "");
         if (!core) continue;
         globs.push(clean);
-        if (!core.includes("/")) globs.push(`**/${clean}`);
+        if (!anchored && !core.includes("/")) globs.push(`**/${clean}`);
       }
     } catch (err) { void err; }
   }
@@ -73,15 +77,16 @@ export function loadCowIgnoreGlobs(rootDir: string): string[] {
 }
 
 export function isIgnoredCowPath(relPath: string, name: string, isDir: boolean, ignoreGlobs: readonly string[]): boolean {
-  if (name === ".git" || name === ".omp-rails" || (isDir && DEFAULT_COW_IGNORED_DIRS.has(name))) return true;
+  const low = name.toLowerCase();
+  if (low === ".git" || low === ".omp-rails" || (isDir && DEFAULT_COW_IGNORED_DIRS.has(name))) return true;
   if (!ignoreGlobs.length) return false;
   return matchesGlobList(relPath, ignoreGlobs) || (isDir && matchesGlobList(`${relPath}/`, ignoreGlobs));
 }
 
 export function hashFileStreaming(absPath: string, maxBytes = MAX_STREAM_HASH_BYTES): string | undefined {
-  const st = lstatSync(absPath, { throwIfNoEntry: false });
+  const st = safeLstat(absPath);
   if (!st || !st.isFile()) return undefined;
-  if (st.size > maxBytes) return `stat:${st.size}:${Math.trunc(st.mtimeMs)}`;
+  if (st.size > maxBytes) return `stat:${st.size}:${st.mtimeMs}`;
   let fd: number | undefined;
   try {
     fd = openSync(absPath, "r");
@@ -131,7 +136,7 @@ export function captureCowManifest(rootDir: string, options: { limits?: CowLimit
         const mb = Math.round(limits.maxBytes / (1024 * 1024));
         throw new Error(`当前磁盘卷不支持零拷贝 CoW，目录总复制体积已超过安全上限（>${mb} MB）；请迁至 CoW 卷或通过 scopeDir 缩小范围。`);
       }
-      entries[rel] = { kind: "file", size: st.size, mtimeMs: Math.trunc(st.mtimeMs), mode: st.mode & 0o777 };
+      entries[rel] = { kind: "file", size: st.size, mtimeMs: st.mtimeMs, mode: st.mode & 0o777 };
     }
   };
   if (existsSync(rootDir)) walk(rootDir, "");
@@ -144,11 +149,14 @@ function ensureManifestEntryHash(rootDir: string, relPath: string, entry: CowMan
   return entry.sha256;
 }
 
-export function cowEntriesEqual(baseRoot: string, base: CowManifestEntry, headRoot: string, head: CowManifestEntry, relPath: string): boolean {
+export function cowEntriesEqual(
+  baseRoot: string, base: CowManifestEntry, headRoot: string, head: CowManifestEntry, relPath: string, strictHash = false,
+): boolean {
   if (base.kind !== head.kind) return false;
   if (base.kind === "symlink") return base.symlinkTarget === head.symlinkTarget;
   if (base.size !== head.size || base.mode !== head.mode) return false;
-  if ((base.size ?? 0) > SMALL_EAGER_HASH_BYTES && base.mtimeMs === head.mtimeMs && !base.sha256 && !head.sha256) return true;
+  const staleMtime = typeof head.mtimeMs === "number" && Date.now() - head.mtimeMs >= 1_500;
+  if (!strictHash && staleMtime && (base.size ?? 0) > SMALL_EAGER_HASH_BYTES && base.mtimeMs === head.mtimeMs && !base.sha256 && !head.sha256) return true;
   const bh = ensureManifestEntryHash(baseRoot, relPath, base), hh = ensureManifestEntryHash(headRoot, relPath, head);
   return Boolean(bh && hh && bh === hh);
 }
@@ -183,12 +191,14 @@ export function cowListChangedFilesBetween(cacheDir: string, baseRef: string, he
 export function cowFindUnresolvedConflicts(cacheDir: string, workDir: string, files: readonly string[], baseRef?: string): string[] {
   const baseTree = baseRef ? cowSnapshotTreePath(cacheDir, baseRef) : undefined, unresolved: string[] = [];
   for (const rel of new Set(files)) {
-    const abs = path.join(workDir, rel);
-    if (!existsSync(abs) || isBinaryFile(abs)) continue;
+    if (hasSymlinkAncestor(workDir, rel)) continue;
+    const abs = path.join(workDir, rel), st = safeLstat(abs);
+    if (!st || !st.isFile() || isBinaryFile(abs)) continue;
     try {
       const body = readFileSync(abs, "utf8");
-      const baseAbs = baseTree ? path.join(baseTree, rel) : undefined;
-      const baseText = baseAbs && existsSync(baseAbs) && !isBinaryFile(baseAbs) ? readFileSync(baseAbs, "utf8") : undefined;
+      const baseAbs = baseTree && !hasSymlinkAncestor(baseTree, rel) ? path.join(baseTree, rel) : undefined;
+      const baseSt = baseAbs ? safeLstat(baseAbs) : undefined;
+      const baseText = baseAbs && baseSt?.isFile() && !isBinaryFile(baseAbs) ? readFileSync(baseAbs, "utf8") : undefined;
       if (STRICT_CONFLICT_RE.test(body)) { if (!baseText || !STRICT_CONFLICT_RE.test(baseText) || body !== baseText) unresolved.push(rel); continue; }
       if (!PROSE_EXT_RE.test(rel) && SEP_CONFLICT_RE.test(body) && (!baseText || !SEP_CONFLICT_RE.test(baseText))) unresolved.push(rel);
     } catch (err) { void err; }
@@ -252,7 +262,9 @@ export function cowCheckBaselineDrift(targetRoot: string, cacheDir: string, base
   const planned = new Set(files), drifted: string[] = [];
   for (const rel of files) {
     if (hasSymlinkAncestor(targetRoot, rel)) { drifted.push(rel); continue; }
-    const bEnt = baseManifest.entries[rel], liveAbs = path.join(targetRoot, rel), st = lstatSync(liveAbs, { throwIfNoEntry: false });
+    const blocker = findBlockingNonDirAncestor(targetRoot, rel);
+    if (blocker && !(baseManifest.entries[blocker] && planned.has(blocker))) { drifted.push(rel); continue; }
+    const bEnt = baseManifest.entries[rel], liveAbs = path.join(targetRoot, rel), st = safeLstat(liveAbs);
     if (!bEnt) { if (st && !(st.isDirectory() && isBaselineDirSafeToReplace(targetRoot, rel, baseManifest.entries, planned))) drifted.push(rel); continue; }
     if (!st) { drifted.push(rel); continue; }
     if (st.isSymbolicLink()) {
@@ -261,8 +273,8 @@ export function cowCheckBaselineDrift(targetRoot: string, cacheDir: string, base
       continue;
     }
     if (!st.isFile() || bEnt.kind !== "file") { drifted.push(rel); continue; }
-    const liveEnt: CowManifestEntry = { kind: "file", size: st.size, mtimeMs: Math.trunc(st.mtimeMs), mode: st.mode & 0o777 };
-    if (!cowEntriesEqual(baseTree, bEnt, targetRoot, liveEnt, rel)) drifted.push(rel);
+    const liveEnt: CowManifestEntry = { kind: "file", size: st.size, mtimeMs: st.mtimeMs, mode: st.mode & 0o777 };
+    if (!cowEntriesEqual(baseTree, bEnt, targetRoot, liveEnt, rel, true)) drifted.push(rel);
   }
   return drifted.sort();
 }

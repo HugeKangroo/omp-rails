@@ -110,7 +110,7 @@ export function buildStepUserPrompt(
     parts.push(`${header}\n${input.upstreamSummaries.map(formatUpstreamDeliverable).join("\n\n")}`);
   }
   if (input.step.conflictFiles?.length) {
-    const note = "Merge conflicts present — resolve conflict markers (and delete *.omp-conflict-theirs / *.omp-conflict-theirs-deleted sidecars) in:";
+    const note = "Merge conflicts present — resolve conflict markers (and delete *.omp-conflict-theirs / *.omp-conflict-theirs-deleted / .omp-conflicts/* sidecars) in:";
     parts.push(`${note}\n- ${input.step.conflictFiles.join("\n- ")}`);
   }
   if (input.step.decisionHistory?.length) {

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { normalizeRelPath, safeRealpath } from "../core/paths.ts";
+import { isProtectedRepoRelPath, normalizeRelPath, safeRealpath } from "../core/paths.ts";
 import type { RunState, WorkspaceDriverKind } from "../core/types.ts";
 import {
   cowApplyPrepared, cowBuildPreview, cowCaptureBaseline, cowCheckBaselineDrift, cowCleanupRun,
@@ -34,13 +34,13 @@ export function probeWorkspace(cwd: string, scopeDir?: string): WorkspaceProbeRe
   const hasScope = Boolean(typeof scopeDir === "string" && scopeDir.trim());
   const git = inspectGitRepo(cwd);
   if (!hasScope && git.isGit && git.headSha) return { canWrite: true, driver: "git", root: git.root, isGitRepo: true, headSha: git.headSha };
-  const cow = probeCowWorkspace(cwd, scopeDir);
+  const cow = probeCowWorkspace(hasScope ? cwd : git.root, scopeDir);
   if (!cow.ok) return { canWrite: false, driver: "none", root: git.root, isGitRepo: false, blockReason: cow.error };
   let scopeRel: string | undefined;
   if (hasScope) {
     const rel = normalizeRelPath(path.relative(safeRealpath(git.root), cow.root));
-    if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
-      return { canWrite: false, driver: "none", root: git.root, isGitRepo: false, blockReason: `scopeDir "${scopeDir}" 越界项目根目录。` };
+    if (!rel || rel === "." || isProtectedRepoRelPath(rel)) {
+      return { canWrite: false, driver: "none", root: git.root, isGitRepo: false, blockReason: `scopeDir "${scopeDir}" 越界或指向受保护目录。` };
     }
     scopeRel = rel;
   }

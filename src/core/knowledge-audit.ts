@@ -29,31 +29,26 @@ const STOPWORDS = new Set([
   "used", "your", "our", "all", "any", "not", "can", "will", "should", "must", "only",
   "skill", "skills", "project", "guide", "workflow", "tool", "tools", "file", "files",
 ]);
-const MAX_DOC_BYTES = 256 * 1024;
-const MAX_DOCS_SCAN = 60;
-const MAX_SKILLS_SCAN = 50;
-const MAX_LINK_FINDINGS = 40;
+const MAX_DOC_BYTES = 256 * 1024, MAX_DOCS_SCAN = 60, MAX_SKILLS_SCAN = 50, MAX_LINK_FINDINGS = 40;
 
 function readFileCapped(filePath: string, maxBytes = MAX_DOC_BYTES): { text?: string; byteSize: number } | null {
   try {
     const st = statSync(filePath);
-    if (!st.isFile()) return null;
-    return st.size > maxBytes ? { byteSize: st.size } : { text: readFileSync(filePath, "utf8"), byteSize: st.size };
+    return !st.isFile() ? null : (st.size > maxBytes ? { byteSize: st.size } : { text: readFileSync(filePath, "utf8"), byteSize: st.size });
   } catch { return null; }
 }
 
-function safeReadUtf8(filePath: string, maxBytes = MAX_DOC_BYTES): { text: string; byteSize: number } | null {
+const safeReadUtf8 = (filePath: string, maxBytes = MAX_DOC_BYTES): { text: string; byteSize: number } | null => {
   const res = readFileCapped(filePath, maxBytes);
   return res?.text !== undefined ? { text: res.text, byteSize: res.byteSize } : null;
-}
+};
 
 const isArchivedSnapshotDoc = (lower: string): boolean =>
   !lower.startsWith("docs/spec/")
   && (/(?:^|\/)(?:archive|adr|adrs|changelog|history)(?:\/|\.md$)/.test(lower) || /(?:^|[-_/])\d{4}-\d{2}-\d{2}(?:[-_.]|\.md$)/.test(lower));
 
-function stripMarkdownCode(md: string): string {
-  return md.replace(/```[\s\S]*?```/g, "").replace(/~~~[\s\S]*?~~~/g, "").replace(/`[^`\n]+`/g, "code");
-}
+const stripMarkdownCode = (md: string): string => md.replace(/```[\s\S]*?```/g, "").replace(/~~~[\s\S]*?~~~/g, "").replace(/`[^`\n]+`/g, "code");
+const tryDecodeUriComponent = (raw: string): string => { try { return decodeURIComponent(raw); } catch { return raw; } };
 
 function extractRelativeTargets(md: string): string[] {
   const out: string[] = [];
@@ -119,47 +114,30 @@ function collectMarkdownFiles(cwd: string): { living: string[]; linked: string[]
 }
 
 function parseSkillFrontmatter(text: string): { name: string; description: string } | null {
-  const cleaned = text.replace(/^\uFEFF/, "");
-  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(cleaned);
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text.replace(/^\uFEFF/, ""));
   if (!match) return null;
-  let name = "";
-  let description = "";
+  let name = "", description = "";
   const lines = match[1]!.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
-    const rawLine = lines[i]!;
-    const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(rawLine.trim());
+    const rawLine = lines[i]!, kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(rawLine.trim());
     if (!kv || /^\s/.test(rawLine)) continue;
-    const key = kv[1]!.toLowerCase();
-    const rawVal = kv[2]!.trim();
-    const isBlockScalar = /^[|>][0-9]*[-+]?(?:\s+#.*)?$/.test(rawVal) || rawVal === "";
-    if (key === "description" && isBlockScalar) {
+    const key = kv[1]!.toLowerCase(), rawVal = kv[2]!.trim();
+    if (key === "description" && (/^[|>][0-9]*[-+]?(?:\s+#.*)?$/.test(rawVal) || rawVal === "")) {
       const parts: string[] = [];
-      while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]!) || lines[i + 1]!.trim() === "")) {
-        i += 1;
-        const t = lines[i]!.trim();
-        if (t) parts.push(t);
-      }
+      while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]!) || lines[i + 1]!.trim() === "")) { const t = lines[++i]!.trim(); if (t) parts.push(t); }
       description = parts.join(" ");
       continue;
     }
     const stripped = /^["']/.test(rawVal) ? rawVal.replace(/^["'](.*)["'](?:\s+#.*)?$/, "$1") : rawVal.replace(/\s+#.*$/, "").trim();
-    if (key === "name") name = stripped;
-    else if (key === "description") description = stripped;
+    if (key === "name") name = stripped; else if (key === "description") description = stripped;
   }
   return name && description ? { name, description } : null;
 }
 
-function tryDecodeUriComponent(raw: string): string {
-  try { return decodeURIComponent(raw); } catch { return raw; }
-}
-
 function tokenizeSkill(name: string, description: string): Set<string> {
-  const raw = `${name} ${description}`.toLowerCase();
-  const tokens = new Set<string>();
+  const raw = `${name} ${description}`.toLowerCase(), tokens = new Set<string>();
   for (const m of raw.matchAll(/[a-z0-9]{3,}/g)) if (!STOPWORDS.has(m[0]!)) tokens.add(m[0]!);
-  for (const seq of raw.match(/[\u4e00-\u9fff]{2,}/g) ?? []) {
-    for (let i = 0; i < seq.length - 1; i += 1) tokens.add(seq.slice(i, i + 2));
-  }
+  for (const seq of raw.match(/[\u4e00-\u9fff]{2,}/g) ?? []) for (let i = 0; i < seq.length - 1; i += 1) tokens.add(seq.slice(i, i + 2));
   return tokens;
 }
 
@@ -340,35 +318,25 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
 }
 
 export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string {
-  const errs = report.findings.filter((f) => f.severity === "error");
-  const warns = report.findings.filter((f) => f.severity === "warn");
-  const infos = report.findings.filter((f) => f.severity === "info");
+  const errs = report.findings.filter((f) => f.severity === "error").length;
+  const warns = report.findings.filter((f) => f.severity === "warn").length;
+  const infos = report.findings.filter((f) => f.severity === "info").length;
   const lines = [
     `项目知识库只读体检 (${report.cwd})`,
-    `• 扫描范围: 文档 ${report.checkedDocs} 份 · 项目 Skill ${report.checkedSkills} 个 · 自定义 Agent ${report.checkedAgents} 个 · 错误 ${errs.length} · 警告 ${warns.length} · 提示 ${infos.length}`,
+    `• 扫描范围: 文档 ${report.checkedDocs} 份 · 项目 Skill ${report.checkedSkills} 个 · 自定义 Agent ${report.checkedAgents} 个 · 错误 ${errs} · 警告 ${warns} · 提示 ${infos}`,
   ];
-  if (report.findings.length === 0) {
-    lines.push("✓ 未发现文档膨胀、死链、根目录文档散落或重复 Skill/Agent 堆积。");
-    return lines.join("\n");
-  }
+  if (report.findings.length === 0) return [...lines, "✓ 未发现文档膨胀、死链、根目录文档散落或重复 Skill/Agent 堆积。"].join("\n");
   const icon = (s: KnowledgeAuditSeverity) => (s === "error" ? "✕" : s === "warn" ? "⚠" : "ℹ");
-  for (const f of report.findings.slice(0, 20)) {
-    lines.push(`  ${icon(f.severity)} [${f.code}] ${f.path}: ${f.message}${f.suggestion ? ` → ${f.suggestion}` : ""}`);
-  }
-  if (report.findings.length > 20) {
-    lines.push(`  … 其余 ${report.findings.length - 20} 条发现已省略`);
-  }
+  for (const f of report.findings.slice(0, 20)) lines.push(`  ${icon(f.severity)} [${f.code}] ${f.path}: ${f.message}${f.suggestion ? ` → ${f.suggestion}` : ""}`);
+  if (report.findings.length > 20) lines.push(`  … 其余 ${report.findings.length - 20} 条发现已省略`);
   lines.push("提示: 可按需发起带真人确认的最小 diff 文档治理（优先脚本与单一真源文档，不自动生成 Skill 或 Agent）。");
   return lines.join("\n");
 }
 
 const knowledgeAuditCache = new Map<string, { atMs: number; report: KnowledgeAuditReport }>();
-const DEFAULT_AUDIT_CACHE_TTL_MS = 30_000;
 
-export function auditProjectKnowledgeCached(cwd: string, ttlMs = DEFAULT_AUDIT_CACHE_TTL_MS): KnowledgeAuditReport {
-  const key = path.resolve(cwd);
-  const now = Date.now();
-  const hit = knowledgeAuditCache.get(key);
+export function auditProjectKnowledgeCached(cwd: string, ttlMs = 30_000): KnowledgeAuditReport {
+  const key = path.resolve(cwd), now = Date.now(), hit = knowledgeAuditCache.get(key);
   if (hit && now - hit.atMs < ttlMs) return hit.report;
   const report = auditProjectKnowledge(key);
   if (knowledgeAuditCache.size >= 32) knowledgeAuditCache.clear();
@@ -377,23 +345,14 @@ export function auditProjectKnowledgeCached(cwd: string, ttlMs = DEFAULT_AUDIT_C
 }
 
 export function invalidateKnowledgeAuditCache(cwd?: string): void {
-  if (!cwd) { knowledgeAuditCache.clear(); return; }
-  knowledgeAuditCache.delete(path.resolve(cwd));
+  if (!cwd) knowledgeAuditCache.clear(); else knowledgeAuditCache.delete(path.resolve(cwd));
 }
 
-export function summarizeKnowledgeMaintenanceHint(
-  report: KnowledgeAuditReport,
-  opts: { includeMissingAgents?: boolean } = {},
-): string | null {
-  const actionable = report.findings.filter((f) => {
-    if (f.severity === "error" || f.severity === "warn") return true;
-    return opts.includeMissingAgents === true && f.code === "missing_agents_md" && report.checkedDocs >= 2;
-  });
+export function summarizeKnowledgeMaintenanceHint(report: KnowledgeAuditReport, opts: { includeMissingAgents?: boolean } = {}): string | null {
+  const actionable = report.findings.filter((f) => f.severity === "error" || f.severity === "warn" || (opts.includeMissingAgents === true && f.code === "missing_agents_md" && report.checkedDocs >= 2));
   if (actionable.length === 0) return null;
   const counts = new Map<KnowledgeAuditCode, number>();
   for (const f of actionable) counts.set(f.code, (counts.get(f.code) ?? 0) + 1);
-  const summary = [...counts.entries()].map(([code, n]) => `${code}(${n})`).join(", ");
   const sample = actionable[0]!;
-  const detail = `${sample.path}: ${sample.message}`.slice(0, 140);
-  return `${summary} [e.g. ${detail}]`;
+  return `${[...counts.entries()].map(([code, n]) => `${code}(${n})`).join(", ")} [e.g. ${`${sample.path}: ${sample.message}`.slice(0, 140)}]`;
 }

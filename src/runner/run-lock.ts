@@ -1,13 +1,15 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { isProtectedRepoRelPath, SAFE_RUN_ID_RE, safeRealpath } from "../core/paths.ts";
 import type { RunState } from "../core/types.ts";
+import { isAllowedCowCacheDir } from "./native-cow.ts";
 import { inspectGitRepo } from "./worktree.ts";
 
 const RUN_FILE_REL = ".omp-rails/active-run.json";
 const LOCK_FILE_REL = ".omp-rails/active-run.lock";
 const LOCK_STALE_MS = 10_000;
 const LOCK_WAIT_MS = 1_500;
-export const SAFE_RUN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+export { SAFE_RUN_ID_RE };
 export const RUN_SCHEMA_VERSION = 4;
 
 export const LIVE_RUN_OWNERS = new Set<string>();
@@ -77,6 +79,19 @@ export function withRunLock<T>(repoRoot: string, fn: () => T): T {
   try { return fn(); } finally { HELD_LOCKS.delete(key); rmSync(lockFile, { force: true }); }
 }
 
+function hasValidPersistedWorkspace(parsed: RunState): boolean {
+  if (parsed.scopeDir !== undefined && (typeof parsed.scopeDir !== "string" || isProtectedRepoRelPath(parsed.scopeDir))) return false;
+  if (parsed.workspaceCacheDir !== undefined) {
+    if (typeof parsed.workspaceCacheDir !== "string" || !isAllowedCowCacheDir(parsed.workspaceCacheDir)) return false;
+    const prefix = safeRealpath(parsed.workspaceCacheDir) + path.sep;
+    if (parsed.candidateWorktree && !safeRealpath(parsed.candidateWorktree).startsWith(prefix)) return false;
+    if (parsed.steps.some((s) => s.worktreePath && !safeRealpath(s.worktreePath).startsWith(prefix))) return false;
+  } else if (parsed.workspaceDriver === "native_cow" && (parsed.candidateWorktree || parsed.steps.some((s) => Boolean(s.worktreePath)))) {
+    return false;
+  }
+  return true;
+}
+
 export function loadActiveRun(cwd: string): RunState | null {
   const repo = inspectGitRepo(cwd);
   const file = runStateFilePath(repo.root);
@@ -84,7 +99,7 @@ export function loadActiveRun(cwd: string): RunState | null {
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as RunState;
     if (!parsed || typeof parsed.runId !== "string" || !SAFE_RUN_ID_RE.test(parsed.runId) || !Array.isArray(parsed.steps)) return null;
-    if (typeof parsed.cwd !== "string" || path.resolve(parsed.cwd) !== path.resolve(repo.root)) return null;
+    if (typeof parsed.cwd !== "string" || path.resolve(parsed.cwd) !== path.resolve(repo.root) || !hasValidPersistedWorkspace(parsed)) return null;
     parsed.cwd = repo.root;
     return parsed;
   } catch {
