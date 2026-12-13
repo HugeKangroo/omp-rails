@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { extendDagSteps, findReadySteps, isLinearPlan } from "../core/dag-graph.ts";
+import { buildDagSteps, extendDagSteps, findReadySteps, isLinearPlan } from "../core/dag-graph.ts";
 import type { RunState, StepInput, StepState, TemplateName } from "../core/types.ts";
 import type { RestoreUndoResult } from "./fs-diff.ts";
 import * as delivery from "./run-delivery.ts";
 import * as store from "./run-store.ts";
 import { prepareStepWorkDir, runStepPipeline, type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime } from "./step-pipeline.ts";
-import { ensureRunWorkspaceBaseline, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
+import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
 
 export type { ApplyPreviewResult } from "./run-delivery.ts";
 export { isRunActive, loadActiveRun, runNeedsDeliveryTools, runStateFilePath } from "./run-store.ts";
@@ -75,6 +75,7 @@ export class DagScheduler {
 
   startRun(input: { cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string; acceptance?: readonly string[]; template?: TemplateName; steps: StepInput[]; runtime: SchedulerRuntime }): RunState {
     const needsWrite = input.steps.some((s) => s.mode === "write");
+    buildDagSteps(input.steps);
     const probe = probeWorkspace(input.cwd, input.scopeDir);
     if (needsWrite && !probe.canWrite) throw new Error(probe.blockReason ?? "当前目录暂不可启用本地隔离写，请切入具体任务子目录或传入 scopeDir。");
     if (input.scopeDir?.trim() && !probe.scopeRel) throw new Error(probe.blockReason ?? `scopeDir "${input.scopeDir}" 无效。`);
@@ -88,7 +89,8 @@ export class DagScheduler {
         scopeDir: probe.scopeRel, ...ws,
         goal: input.goal, context: input.context, acceptance: input.acceptance, template: input.template, steps: input.steps, settings: input.runtime.settings,
       });
-      this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true });
+      try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true }); }
+      catch (err) { this.run = prior; cleanupRunWorkspaces(created, []); throw err; }
       return created;
     });
     store.cleanupPriorRunArtifacts(prior);
@@ -144,8 +146,10 @@ export class DagScheduler {
     const target = explicitTarget ?? store.resolveWaitingDecisionStep(runRef, stepId);
     await this.waitForStepIdle(target.id);
     if (store.isRunTerminalOrStale(this.run, runRef) || target.status !== "waiting_decision") throw new Error("等待期间计划状态已变更，无法应用该拍板。");
-    store.applyStepDecisionAnswer(runRef, target, trimmed, options?.allowActionRetry);
-    this.persist(); this.kickSchedule();
+    const outcome = store.applyStepDecisionAnswer(runRef, target, trimmed, options?.allowActionRetry);
+    this.persist();
+    if (outcome === "resumed") this.kickSchedule();
+    else if (outcome === "cancelled") await this.finalizeIfSettled();
     return runRef;
   }
 

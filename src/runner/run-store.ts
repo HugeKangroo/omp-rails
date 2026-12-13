@@ -4,13 +4,13 @@ import path from "node:path";
 import { extractMarkdownToc } from "../core/deliverable.ts";
 import {
   buildDagSteps, collectTerminalWriteSteps, extendDagSteps, findSupersededSiblings,
-  isStepUnsatisfiable, projectRunStatus, selectFirstPassWinner,
+  findTerminalModeIds, isStepUnsatisfiable, projectRunStatus, selectFirstPassWinner,
 } from "../core/dag-graph.ts";
 import type { RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import {
   isRunActive, isRunOwnerAlive, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE,
 } from "./run-lock.ts";
-import { cleanupRunWorkspaces, removeWorkspaceHandle, toProjectRelPaths } from "./workspace-driver.ts";
+import { cleanupRunWorkspaces, removeWorkspaceHandle, resolveSealedArtifactPath, toProjectRelPaths } from "./workspace-driver.ts";
 
 export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun,
@@ -21,6 +21,8 @@ const MAX_SUMMARY_CHARS = 600;
 export const MAX_BUDGET_CAP_USD = 1_000;
 export const STOP_ANSWER_RE = /(?:停止|停下|不继续|不用继续|不要加钱|不加钱|别加钱|不提高|不同意|拒绝|取消|算了|保留已完成|stop|cancel|abort|decline|reject|don'?t\s+continue|\bno\b)/i;
 const NEGATED_STOP_RE = /(?:不要|别|不用|不必|无须|切勿|do\s*not|don'?t)\s*(?:停止|停下|取消|放弃|中止|stop|cancel|abort)|\bno\s+problem\b/i;
+const STILL_UNCONFIRMED_RE = /(?:无法核实|尚未核实|仍未确认|未确认|不知道|不确定|无法确认|still\s+unconfirmed|cannot\s+verify|can'?t\s+verify|unable\s+to\s+verify|\bunknown\b|\bunsure\b)/i;
+const WRITE_MODE_SET = new Set(["write"]);
 
 export const isStopAnswer = (text: string): boolean => !NEGATED_STOP_RE.test(text) && STOP_ANSWER_RE.test(text);
 export const trimSummary = (text: string): string => (text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text);
@@ -186,9 +188,9 @@ export function appendExtendedSteps(run: RunState, additions: readonly StepInput
   run.steps = extendDagSteps(run.steps, additions);
   if (run.acceptance?.length) {
     const appended = run.steps.slice(prevCount), depended = new Set(appended.flatMap((s) => s.dependsOn));
-    const writeDepended = new Set(appended.filter((s) => s.mode === "write").flatMap((s) => s.dependsOn));
+    const terminalWrites = findTerminalModeIds(appended, WRITE_MODE_SET);
     for (const s of appended) {
-      if (depended.has(s.id) && !(s.mode === "write" && !writeDepended.has(s.id))) continue;
+      if (depended.has(s.id) && !terminalWrites.has(s.id)) continue;
       s.acceptance = [...new Set([...run.acceptance, ...(s.acceptance ?? [])])];
     }
   }
@@ -250,12 +252,25 @@ export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepS
   return target;
 }
 
-export function applyStepDecisionAnswer(run: RunState, target: StepState, answer: string, allowActionRetry?: boolean): void {
+export function applyStepDecisionAnswer(
+  run: RunState, target: StepState, answer: string, allowActionRetry?: boolean,
+): "resumed" | "cancelled" | "still_waiting" {
   const opts = target.decision!.options;
+  const isUnconfirmed = target.decision?.kind === "unconfirmed_action" || target.externalOutcomeUnconfirmed === true;
+  if (isUnconfirmed && !allowActionRetry) {
+    if (isStopAnswer(answer)) {
+      target.decisionHistory = [...(target.decisionHistory ?? []), { question: target.decision!.question, ...(opts?.length ? { options: opts } : {}), answer, answeredAt: Date.now() }];
+      target.decision = undefined; target.status = "cancelled"; target.finishedAt = Date.now();
+      markUnsatisfiableRunSteps(run); run.status = projectSafeRunStatus(run);
+      return "cancelled";
+    }
+    if (STILL_UNCONFIRMED_RE.test(answer)) return "still_waiting";
+  }
   target.decisionHistory = [...(target.decisionHistory ?? []), { question: target.decision!.question, ...(opts?.length ? { options: opts } : {}), answer, answeredAt: Date.now() }];
   target.answer = answer; target.decision = undefined; target.externalOutcomeUnconfirmed = false; target.status = "pending";
   if (allowActionRetry) target.hadExternalSideEffect = false;
   run.ownerPid = process.pid; run.status = "running";
+  return "resumed";
 }
 
 export const needsCandidateVerificationOrRebuild = (run: RunState, expectedConfigHash?: string): boolean =>
@@ -272,9 +287,13 @@ export function collectRunUnverifiedNotes(run: RunState): string[] {
 export function resolveDisplayArtifactPaths(run: RunState, step: StepState, paths: readonly string[]): string[] {
   const display = toProjectRelPaths(run, paths);
   if (!run.baseCommit || run.status === "applied" || run.status === "completed") return display;
-  const base = (run.candidateWorktree && existsSync(run.candidateWorktree)) ? run.candidateWorktree : (step.worktreePath && existsSync(step.worktreePath) ? step.worktreePath : "");
-  if (!base) return display;
-  return paths.map((p, i) => { const abs = path.join(base, p); return existsSync(abs) ? `${display[i]} (${abs})` : display[i]!; });
+  const fallbackBase = (run.candidateWorktree && existsSync(run.candidateWorktree)) ? run.candidateWorktree : (step.worktreePath && existsSync(step.worktreePath) ? step.worktreePath : "");
+  return paths.map((p, i) => {
+    const sealed = resolveSealedArtifactPath(run, step, p);
+    if (sealed) return `${display[i]} (${sealed})`;
+    const abs = fallbackBase ? path.join(fallbackBase, p) : "";
+    return abs && existsSync(abs) ? `${display[i]} (${abs})` : display[i]!;
+  });
 }
 
 export function assertRunMutable(run: RunState | null, verb: string, blockCompleted = true): RunState {

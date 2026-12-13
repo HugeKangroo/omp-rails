@@ -13,7 +13,9 @@ export const COW_MAX_FILES = 50_000;
 export const COPY_MAX_FILES = 10_000;
 export const COPY_MAX_BYTES = 512 * 1024 * 1024;
 export const MAX_STREAM_HASH_BYTES = 512 * 1024 * 1024;
-const SMALL_EAGER_HASH_BYTES = 2 * 1024 * 1024;
+export const SMALL_EAGER_HASH_BYTES = 2 * 1024 * 1024;
+const VALID_COW_SNAP_RE = /^cow-[a-f0-9]{8}$/;
+export const isValidCowSnapRef = (ref?: string): boolean => Boolean(ref && (ref === "cow-base" || VALID_COW_SNAP_RE.test(ref)));
 const MAX_DIFF_PREVIEW_CHARS = 12_000;
 const PROSE_EXT_RE = /\.(?:md|mdx|rst|txt|adoc)$/i;
 const STRICT_CONFLICT_RE = /^(?:<{7}(?:\s|$)|>{7}(?:\s|$)|\|{7}(?:\s|$))/m;
@@ -115,6 +117,14 @@ export function isBinaryFile(absPath: string): boolean {
   finally { if (fd !== undefined) { try { closeSync(fd); } catch (err) { void err; } } }
 }
 
+export function normalizeInRootSymlink(rootDir: string, rel: string, rawTarget: string): string {
+  if (!path.isAbsolute(rawTarget)) return rawTarget;
+  const realRoot = safeRealpath(rootDir);
+  const safe = resolveSafeTargetRealpath(realRoot, rawTarget, realRoot);
+  if (safe.escapesWorkspace || !safe.relPath) return rawTarget;
+  return normalizeRelPath(path.relative(path.dirname(path.join(realRoot, rel)), safe.resolvedPath)) || ".";
+}
+
 export function captureCowManifest(rootDir: string, options: { limits?: CowLimits; ignoreGlobs?: readonly string[] } = {}): CowManifest {
   const ignoreGlobs = options.ignoreGlobs ?? [], limits = options.limits, entries: Record<string, CowManifestEntry> = {};
   let fileCount = 0, totalBytes = 0;
@@ -127,7 +137,7 @@ export function captureCowManifest(rootDir: string, options: { limits?: CowLimit
       if (limits && fileCount > limits.maxFiles) {
         throw new Error(`目录受管文件数已超过隔离上限（>${limits.maxFiles} 个文件），请在目标子目录运行或通过 dag_run(scopeDir=...) 缩小隔离范围。`);
       }
-      if (ent.isSymbolicLink()) { try { entries[rel] = { kind: "symlink", symlinkTarget: readlinkSync(abs) }; } catch (err) { void err; } continue; }
+      if (ent.isSymbolicLink()) { try { entries[rel] = { kind: "symlink", symlinkTarget: normalizeInRootSymlink(rootDir, rel, readlinkSync(abs)) }; } catch (err) { void err; } continue; }
       if (!ent.isFile()) continue;
       const st = lstatSync(abs, { throwIfNoEntry: false });
       if (!st) continue;
@@ -161,26 +171,30 @@ export function cowEntriesEqual(
   return Boolean(bh && hh && bh === hh);
 }
 
-export function diffCowManifests(baseRoot: string, base: CowManifest, headRoot: string, head: CowManifest): CowManifestDiff {
+export function diffCowManifests(
+  baseRoot: string, base: CowManifest, headRoot: string, head: CowManifest, forceHashSet?: ReadonlySet<string>,
+): CowManifestDiff {
   const added: string[] = [], modified: string[] = [], deleted: string[] = [];
   for (const [rel, hEntry] of Object.entries(head.entries)) {
     const bEntry = base.entries[rel];
     if (!bEntry) added.push(rel);
-    else if (!cowEntriesEqual(baseRoot, bEntry, headRoot, hEntry, rel)) modified.push(rel);
+    else if (!cowEntriesEqual(baseRoot, bEntry, headRoot, hEntry, rel, forceHashSet?.has(rel) === true)) modified.push(rel);
   }
   for (const rel of Object.keys(base.entries)) if (!head.entries[rel]) deleted.push(rel);
   added.sort(); modified.sort(); deleted.sort();
   return { added, modified, deleted, changedFiles: [...added, ...modified, ...deleted].sort() };
 }
 
-const cowSnapshotDir = (cacheDir: string, snapRef: string): string =>
-  snapRef === "cow-base" ? path.join(cacheDir, "baseline") : path.join(cacheDir, "snapshots", snapRef);
+const cowSnapshotDir = (cacheDir: string, snapRef: string): string => {
+  if (!isValidCowSnapRef(snapRef)) throw new Error(`非法 CoW 快照标识：${snapRef}`);
+  return snapRef === "cow-base" ? path.join(cacheDir, "baseline") : path.join(cacheDir, "snapshots", snapRef);
+};
 export const cowSnapshotTreePath = (cacheDir: string, snapRef: string): string => path.join(cowSnapshotDir(cacheDir, snapRef), "tree");
 export const cowSnapshotManifestPath = (cacheDir: string, snapRef: string): string => path.join(cowSnapshotDir(cacheDir, snapRef), "manifest.json");
 export const readCowSnapshotManifest = (cacheDir: string, snapRef: string): CowManifest =>
   JSON.parse(readFileSync(cowSnapshotManifestPath(cacheDir, snapRef), "utf8")) as CowManifest;
 export const cowSnapshotExists = (cacheDir: string, snapRef: string): boolean =>
-  Boolean(cacheDir && snapRef && existsSync(cowSnapshotManifestPath(cacheDir, snapRef)) && existsSync(cowSnapshotTreePath(cacheDir, snapRef)));
+  Boolean(cacheDir && isValidCowSnapRef(snapRef) && existsSync(cowSnapshotManifestPath(cacheDir, snapRef)) && existsSync(cowSnapshotTreePath(cacheDir, snapRef)));
 
 export function cowListChangedFilesBetween(cacheDir: string, baseRef: string, headRef: string): string[] {
   if (!cowSnapshotExists(cacheDir, baseRef) || !cowSnapshotExists(cacheDir, headRef)) return [];
@@ -256,6 +270,36 @@ function isBaselineDirSafeToReplace(targetRoot: string, dirRel: string, baseEntr
   catch (err) { void err; return false; }
 }
 
+export function cowListIgnoredFiles(workDir: string, ignoreGlobs: readonly string[], maxFiles = 64): string[] {
+  const out: string[] = [];
+  const collectSub = (absDir: string, relDir: string): void => {
+    if (out.length >= maxFiles) return;
+    let ents;
+    try { ents = readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
+    for (const ent of ents) {
+      if (out.length >= maxFiles) return;
+      const rel = normalizeRelPath(`${relDir}/${ent.name}`), abs = path.join(absDir, ent.name);
+      if (ent.isDirectory()) collectSub(abs, rel); else out.push(rel);
+    }
+  };
+  const walk = (absDir: string, relDir: string): void => {
+    if (out.length >= maxFiles) return;
+    let ents;
+    try { ents = readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
+    for (const ent of ents) {
+      if (out.length >= maxFiles) return;
+      const low = ent.name.toLowerCase();
+      if (low === ".git" || low === ".omp-rails" || low === "node_modules") continue;
+      const rel = normalizeRelPath(relDir ? `${relDir}/${ent.name}` : ent.name), abs = path.join(absDir, ent.name);
+      if (isIgnoredCowPath(rel, ent.name, ent.isDirectory(), ignoreGlobs)) {
+        if (ent.isDirectory()) collectSub(abs, rel); else out.push(rel);
+      } else if (ent.isDirectory()) walk(abs, rel);
+    }
+  };
+  if (existsSync(workDir)) walk(workDir, "");
+  return out.sort();
+}
+
 export function cowCheckBaselineDrift(targetRoot: string, cacheDir: string, baseRef: string, files: readonly string[]): string[] {
   if (!cowSnapshotExists(cacheDir, baseRef)) return [...files];
   const baseTree = cowSnapshotTreePath(cacheDir, baseRef), baseManifest = readCowSnapshotManifest(cacheDir, baseRef);
@@ -268,7 +312,7 @@ export function cowCheckBaselineDrift(targetRoot: string, cacheDir: string, base
     if (!bEnt) { if (st && !(st.isDirectory() && isBaselineDirSafeToReplace(targetRoot, rel, baseManifest.entries, planned))) drifted.push(rel); continue; }
     if (!st) { drifted.push(rel); continue; }
     if (st.isSymbolicLink()) {
-      const target = (() => { try { return readlinkSync(liveAbs); } catch (err) { void err; return undefined; } })();
+      const target = (() => { try { return normalizeInRootSymlink(targetRoot, rel, readlinkSync(liveAbs)); } catch (err) { void err; return undefined; } })();
       if (bEnt.kind !== "symlink" || bEnt.symlinkTarget !== target) drifted.push(rel);
       continue;
     }

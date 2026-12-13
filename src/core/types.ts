@@ -11,38 +11,14 @@ export type JoinPolicy = "all" | "first_pass";
 export type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
 export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
 
-export interface RailsSettings {
-  mode: RailsMode;
-  rigor: RigorMode;
-  brainModel: string;
-  workerModel: string;
-  maxCostUsd: number;
-}
-
-export interface RigorPolicy {
-  maxRepairRounds: number;
-  blindReviewMode: "auto" | "always";
-  escalateAfterFailures: number;
-  loopGuardRepeatThreshold: number;
-}
-
+export interface RailsSettings { mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string; maxCostUsd: number; }
+export interface RigorPolicy { maxRepairRounds: number; blindReviewMode: "auto" | "always"; escalateAfterFailures: number; loopGuardRepeatThreshold: number; }
 export interface StepInput {
-  id: string;
-  title: string;
-  goal: string;
-  mode: StepMode;
-  dependsOn?: string[];
-  join?: JoinPolicy;
-  agent?: string;
-  instructions?: string;
-  model?: string;
-  acceptance?: string[];
-  verify?: string[];
-  review?: boolean;
-  retryable?: boolean;
+  id: string; title: string; goal: string; mode: StepMode; dependsOn?: string[]; join?: JoinPolicy;
+  agent?: string; instructions?: string; model?: string; acceptance?: string[]; verify?: string[];
+  review?: boolean; retryable?: boolean;
 }
-
-export interface StepDecisionRequest { question: string; options?: string[]; askedAt: number; }
+export interface StepDecisionRequest { question: string; options?: string[]; askedAt: number; kind?: "unconfirmed_action"; }
 export interface StepDecisionRecord { question: string; options?: string[]; answer: string; answeredAt: number; }
 export interface StepVerifyEntry { id: string; command: string; exitCode: number; outputTail?: string; }
 export interface StepReviewResult { passed: boolean; verdict: string; issues: string[]; unverified?: string[]; }
@@ -51,86 +27,29 @@ export interface UsageSummary { inputTokens: number; outputTokens: number; costU
 export interface SnapshotEntry { sha256: string; byteSize: number; }
 
 export interface StepState {
-  id: string;
-  title: string;
-  goal: string;
-  mode: StepMode;
-  dependsOn: string[];
-  join: JoinPolicy;
-  agent?: string;
-  instructions?: string;
-  model?: string;
-  acceptance?: string[];
-  verify?: string[];
-  review?: boolean;
-  retryable?: boolean;
-  status: StepStatus;
-  attempt: number;
-  worktreePath?: string;
-  branchName?: string;
-  baseCommit?: string;
-  commitSha?: string;
-  verifiedCommitSha?: string;
-  verifiedConfigHash?: string;
-  changedFiles: string[];
-  summary?: string;
-  reportPath?: string;
-  reportToc?: string[];
-  artifacts?: StepArtifacts;
-  error?: string;
-  conflictFiles?: string[];
-  baselineIgnoredFiles?: string[];
-  decision?: StepDecisionRequest;
-  answer?: string;
-  decisionHistory?: StepDecisionRecord[];
-  agentHubId?: string;
-  verifyRuns: StepVerifyEntry[];
-  reviewResult?: StepReviewResult;
-  supersededByFirstPass?: boolean;
-  winnerStepId?: string;
-  allowConflictWorktree?: boolean;
-  pausedByBudget?: boolean;
-  priorReceipt?: string;
-  hadExternalSideEffect?: boolean;
-  externalOutcomeUnconfirmed?: boolean;
-  spentUsd: number;
-  startedAt?: number;
-  finishedAt?: number;
+  id: string; title: string; goal: string; mode: StepMode; dependsOn: string[]; join: JoinPolicy;
+  agent?: string; instructions?: string; model?: string; acceptance?: string[]; verify?: string[];
+  review?: boolean; retryable?: boolean; status: StepStatus; attempt: number;
+  worktreePath?: string; branchName?: string; baseCommit?: string; commitSha?: string;
+  verifiedCommitSha?: string; verifiedConfigHash?: string; changedFiles: string[];
+  summary?: string; reportPath?: string; reportToc?: string[]; artifacts?: StepArtifacts;
+  error?: string; conflictFiles?: string[]; baselineIgnoredFiles?: string[];
+  decision?: StepDecisionRequest; answer?: string; decisionHistory?: StepDecisionRecord[];
+  agentHubId?: string; verifyRuns: StepVerifyEntry[]; reviewResult?: StepReviewResult;
+  supersededByFirstPass?: boolean; winnerStepId?: string; allowConflictWorktree?: boolean;
+  pausedByBudget?: boolean; pendingReviewOutput?: string; priorReceipt?: string;
+  hadExternalSideEffect?: boolean; externalOutcomeUnconfirmed?: boolean;
+  spentUsd: number; startedAt?: number; finishedAt?: number;
 }
 
 export interface RunState {
-  schemaVersion?: number;
-  revision?: number;
-  ownerPid?: number;
-  runId: string;
-  cwd: string;
-  launchCwd?: string;
-  goal: string;
-  context?: string;
-  acceptance?: string[];
-  template?: TemplateName;
-  isGitRepo: boolean;
-  workspaceDriver?: WorkspaceDriverKind;
-  workspaceCacheDir?: string;
-  scopeDir?: string;
-  isCowVolume?: boolean;
-  baseCommit?: string;
-  candidateCommit?: string;
-  verifiedCandidateCommit?: string;
-  verifiedConfigHash?: string;
-  candidateWorktree?: string;
-  candidateBranch?: string;
-  status: RunStatus;
-  budgetPaused?: boolean;
-  budgetStopped?: boolean;
-  steps: StepState[];
-  spentUsd: number;
-  maxCostUsd: number;
-  rigor: RigorMode;
-  createdAt: number;
-  updatedAt: number;
-  summary?: string;
-  integratedReview?: StepReviewResult;
-  error?: string;
-  appliedFiles?: string[];
+  schemaVersion?: number; revision?: number; ownerPid?: number;
+  runId: string; cwd: string; launchCwd?: string; goal: string; context?: string;
+  acceptance?: string[]; template?: TemplateName; isGitRepo: boolean;
+  workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
+  baseCommit?: string; candidateCommit?: string; verifiedCandidateCommit?: string; verifiedConfigHash?: string;
+  candidateWorktree?: string; candidateBranch?: string; status: RunStatus;
+  budgetPaused?: boolean; budgetStopped?: boolean; steps: StepState[];
+  spentUsd: number; maxCostUsd: number; rigor: RigorMode; createdAt: number; updatedAt: number;
+  summary?: string; integratedReview?: StepReviewResult; error?: string; appliedFiles?: string[];
 }

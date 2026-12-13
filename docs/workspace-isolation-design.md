@@ -158,7 +158,7 @@ flowchart TB
    - **前提**：必须与 `NativeCowDriver` 同步或在其之后启用（否则非 Git 目录硬拦主会话直改会与非 Git 写阻断形成死锁）。
    - **轻操作放行**：纯只读（`read`/`grep`/`glob` 等）永不拦截；单轮修改第 1 个普通文件与前 3–4 次轻探测 `bash` 放行，保留日常 80% 轻交互的零延迟体感。
    - **超阈确定性拦截**：单轮企图直接修改第 2 个本地文件，或连续非只读实质调用（含 `bash` / 外部写入，防止绕过 `edit`/`write`）越过硬阈时，在 `tool_call` 层返回 `{ block: true }` 强制转入 `dag_run`，用代码护栏取代不断加码的提示词提醒，并反向给 `<omp-rails-playbook>` 减脂。
-   - **三档定位收敛**：`off`（零介入）/ `assist`（默认：轻放行 + 重活硬切）/ `strict_coordinator`（从第 1 处写起 100% 强制隔离与盲审）。
+   - **三档定位收敛**：`off`（零介入）/ `assist`（默认：轻放行 + 重活硬切）/ `strict_coordinator`（前台仅保留只读工具与调度工具，从第 1 处写起 100% 强制隔离；盲审强度仍独立由 `rigor`、`acceptance` 与受保护敏感文件规则决定）。
 2. **超大素材目录的隔离范围控制（零写穿透风险）**：
    - **P0**：内置重型可再生缓存排除表（`.git`、`.omp-rails`、`node_modules`、`Library/`、`Intermediate/`、`Saved/`、`DerivedData/`、`target/`、`dist/`、`__pycache__`、`.venv` 等，并尊重已有 `.gitignore`/`.ompignore`）过滤无关小文件；
    - **超限逃生口**：绝不用指向工作区外的符号链接拼装“半隔离”目录（防子脚本写穿透原目录）；当受管文件仍超 `50,000` 上限时，fail-closed 提示并支持 `dag_run` 传入可选 `scopeDir`，将整个隔离工作区收敛到目标子目录本身。

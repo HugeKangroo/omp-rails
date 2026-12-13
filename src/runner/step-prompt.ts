@@ -4,52 +4,21 @@ import { normalizeModelSpec } from "../core/settings.ts";
 import type { RailsSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
 export interface DiscoveredAgentSpec {
-  name: string;
-  source?: string;
-  tools?: string[];
-  model?: string | string[];
-  thinkingLevel?: string;
-  systemPrompt?: string;
-  prompt?: string;
+  name: string; source?: string; tools?: string[]; model?: string | string[];
+  thinkingLevel?: string; systemPrompt?: string; prompt?: string;
 }
-
-export interface ExternalSideEffectEvent {
-  toolName: string;
-  phase: "start" | "result";
-  receipt?: string;
-}
-
+export interface ExternalSideEffectEvent { toolName: string; phase: "start" | "result"; receipt?: string; }
 export interface ExecuteStepTurnInput {
-  pi: any;
-  hostCtx: any;
-  settings: RailsSettings;
-  step: StepState;
-  workDir: string;
-  repoRoot: string;
-  launchCwd?: string;
-  isProjectTrusted: boolean;
-  noContextFiles?: boolean;
-  projectAgentOnly?: boolean;
-  upstreamSummaries: readonly UpstreamDeliverable[];
-  runGoal?: string;
-  runContext?: string;
-  repairFeedback?: string;
-  readOnlyRepair?: boolean;
-  escalateModel?: boolean;
-  signal?: AbortSignal;
-  onActivity?: (label: string) => void;
-  onMessage?: (msg: unknown) => void;
+  pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
+  isProjectTrusted: boolean; noContextFiles?: boolean; projectAgentOnly?: boolean;
+  upstreamSummaries: readonly UpstreamDeliverable[]; runGoal?: string; runContext?: string;
+  repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; signal?: AbortSignal;
+  onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
 }
-
 export interface ExecuteStepTurnResult {
-  outcome: "done" | "needs_decision" | "loop_stopped" | "aborted" | "error";
-  assistantText: string;
-  decision?: StepDecisionRequest;
-  error?: string;
-  readPaths?: string[];
-  hadExternalSideEffect?: boolean;
-  usage: UsageSummary;
+  outcome: "done" | "needs_decision" | "loop_stopped" | "aborted" | "error"; assistantText: string;
+  decision?: StepDecisionRequest; error?: string; readPaths?: string[]; hadExternalSideEffect?: boolean; usage: UsageSummary;
 }
 
 export function appendStepSystemPrompt(base: unknown, stepBlock: string): unknown {

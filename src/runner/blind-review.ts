@@ -96,8 +96,8 @@ export interface RunBlindReviewInput {
   isProjectTrusted: boolean; diffStat?: string; diffPatch?: string; truncated?: boolean;
   workerOutput?: string; reportPath?: string; reportToc?: readonly string[]; artifacts?: StepArtifacts;
   runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
-  verifyRuns: readonly StepVerifyEntry[]; remainingBudgetUsd?: number;
-  signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
+  verifyRuns: readonly StepVerifyEntry[]; remainingBudgetUsd?: number; isBudgetExhausted?: () => boolean;
+  onUsage?: (usage: UsageSummary) => void; signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }
 
 function appendDeliverableReviewSections(
@@ -170,7 +170,7 @@ export function buildBlindReviewGoal(input: {
     sections.push(`Confirmed human decisions during this step (verify the deliverable honors them):\n${qa}`);
   }
   if (input.step.priorReceipt?.trim()) {
-    sections.push(`Captured external execution receipt (cross-check worker claims against this primary receipt; FAIL if the worker claims changes not backed by evidence):\n~~~~\n${input.step.priorReceipt.trim().slice(0, 4_000)}\n~~~~`);
+    sections.push(`Captured external execution receipt & prior step output (entries prefixed [assistant-summary] are worker prose, NOT raw tool receipts; FAIL if claims lack real tool evidence):\n~~~~\n${input.step.priorReceipt.trim().slice(0, 4_000)}\n~~~~`);
   }
   appendDeliverableReviewSections(sections, { ...input, hasDiff });
   sections.push(
@@ -211,7 +211,7 @@ function appendUninspectedArtifactNotes(
 }
 
 export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean }> {
-  const specPath = findProjectSpecPath(input.workDir);
+  const specPath = findProjectSpecPath(input.workDir) ?? (input.repoRoot !== input.workDir ? findProjectSpecPath(input.repoRoot) : null);
   const reviewerSpec = await resolveNativeAgentSpec({ pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: "reviewer", projectOnly: true });
   const rawCustomModel = reviewerSpec && reviewerSpec.source !== "bundled" ? (Array.isArray(reviewerSpec.model) ? reviewerSpec.model[0] : reviewerSpec.model) : undefined;
   const routing = selectBlindReviewModelSpec({
@@ -235,6 +235,7 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
       signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
     });
     totalUsage.inputTokens += out.usage.inputTokens; totalUsage.outputTokens += out.usage.outputTokens; totalUsage.costUsd += out.usage.costUsd;
+    input.onUsage?.(out.usage);
     return out;
   };
   let turn = await execReview(reviewStep);
@@ -243,7 +244,8 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
   }
   let result = parseBlindReviewVerdict(turn.assistantText);
   if (isMalformedReviewVerdict(result) && !input.signal?.aborted) {
-    if (input.remainingBudgetUsd !== undefined && totalUsage.costUsd >= input.remainingBudgetUsd) return { result, usage: totalUsage, budgetPaused: true };
+    const exhausted = input.isBudgetExhausted ? input.isBudgetExhausted() : (input.remainingBudgetUsd !== undefined && totalUsage.costUsd >= input.remainingBudgetUsd);
+    if (exhausted) return { result, usage: totalUsage, budgetPaused: true };
     const retry = await execReview({
       ...reviewStep,
       goal: `${reviewStep.goal}\n\nIMPORTANT: Your previous review response was empty or contained contradictory PASS/FAIL lines. Output exactly one clean verdict starting with "VERDICT: PASS" or "VERDICT: FAIL".`,

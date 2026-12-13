@@ -33,16 +33,13 @@ export function resolveActiveOmpProfile(explicitProfile?: string): string | unde
 }
 
 export function resolveDefaultPluginLockPath(explicitProfile?: string): string {
-  if (process.env.OMP_RAILS_PLUGIN_LOCK_PATH?.trim()) {
-    return process.env.OMP_RAILS_PLUGIN_LOCK_PATH.trim();
-  }
+  const envLock = process.env.OMP_RAILS_PLUGIN_LOCK_PATH?.trim();
+  if (envLock) return envLock;
   const profile = resolveActiveOmpProfile(explicitProfile);
-  if (profile) {
-    return path.join(homedir(), ".omp", "profiles", profile, "plugins", "omp-plugins.lock.json");
-  }
-  const agentDir = process.env.OMP_CODING_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR;
-  if (agentDir?.trim()) {
-    const candidate = path.join(path.resolve(agentDir.trim(), ".."), "plugins", "omp-plugins.lock.json");
+  if (profile) return path.join(homedir(), ".omp", "profiles", profile, "plugins", "omp-plugins.lock.json");
+  const agentDir = (process.env.OMP_CODING_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR)?.trim();
+  if (agentDir) {
+    const candidate = path.join(path.resolve(agentDir, ".."), "plugins", "omp-plugins.lock.json");
     if (existsSync(candidate)) return candidate;
   }
   const xdgData = process.env.XDG_DATA_HOME?.trim();
@@ -57,9 +54,7 @@ export function readJsonRecord(filePath: string, onWarning?: (msg: string) => vo
   if (!existsSync(filePath)) return null;
   try {
     const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
   } catch (err) {
     onWarning?.(`Ignored malformed JSON file ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
     return null;
@@ -67,8 +62,7 @@ export function readJsonRecord(filePath: string, onWarning?: (msg: string) => vo
 }
 
 export function collectProjectOverrideFiles(cwd: string): string[] {
-  const start = path.resolve(cwd);
-  const stopRoots = new Set([path.resolve(homedir()), path.resolve(tmpdir()), path.parse(start).root]);
+  const start = path.resolve(cwd), stopRoots = new Set([path.resolve(homedir()), path.resolve(tmpdir()), path.parse(start).root]);
   const dirs: string[] = [];
   for (let current = start; ; ) {
     dirs.unshift(current);
@@ -88,16 +82,12 @@ function parseModeValue(raw: unknown): RailsMode | undefined {
   if (MODE_SET.has(low)) return low as RailsMode;
   if (low === "coordinator" || low === "strict") return "strict_coordinator";
   if (low === "on" || low === "true" || low === "enabled") return "assist";
-  if (low === "false" || low === "none" || low === "disabled") return "off";
-  return undefined;
+  return low === "false" || low === "none" || low === "disabled" ? "off" : undefined;
 }
 
 function parseNonNegNumber(raw: unknown, max: number): number | undefined {
-  const num = typeof raw === "number"
-    ? raw
-    : (typeof raw === "string" && /^\d+(?:\.\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : NaN);
-  if (!Number.isFinite(num) || num < 0) return undefined;
-  return Math.min(max, num);
+  const num = typeof raw === "number" ? raw : (typeof raw === "string" && /^\d+(?:\.\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : NaN);
+  return Number.isFinite(num) && num >= 0 ? Math.min(max, num) : undefined;
 }
 
 function parseModelSetting(raw: unknown): string | undefined {
@@ -112,12 +102,9 @@ function applyRawSettings(target: RailsSettings, raw: unknown): void {
   const rec = raw as Record<string, unknown>;
   const modeVal = parseModeValue(rec.mode !== undefined ? rec.mode : rec.defaultRole);
   if (modeVal !== undefined) target.mode = modeVal;
-  if (typeof rec.rigor === "string" && RIGOR_SET.has(rec.rigor.trim().toLowerCase())) {
-    target.rigor = rec.rigor.trim().toLowerCase() as RigorMode;
-  }
-  const brainVal = parseModelSetting(rec.brainModel);
+  if (typeof rec.rigor === "string" && RIGOR_SET.has(rec.rigor.trim().toLowerCase())) target.rigor = rec.rigor.trim().toLowerCase() as RigorMode;
+  const brainVal = parseModelSetting(rec.brainModel), workerVal = parseModelSetting(rec.workerModel);
   if (brainVal !== undefined) target.brainModel = brainVal;
-  const workerVal = parseModelSetting(rec.workerModel);
   if (workerVal !== undefined) target.workerModel = workerVal;
   const costVal = parseNonNegNumber(rec.maxCostUsd !== undefined ? rec.maxCostUsd : rec.flowMaxCostUsd, 1_000);
   if (costVal !== undefined) target.maxCostUsd = costVal;
@@ -168,29 +155,20 @@ export function listHostModels(hostCtx: any): any[] {
   if (reg) {
     try {
       const avail = typeof reg.getAvailable === "function" ? reg.getAvailable() : null;
-      const all = !Array.isArray(avail) || avail.length === 0
-        ? (typeof reg.getAll === "function" ? reg.getAll() : null)
-        : avail;
+      const all = !Array.isArray(avail) || avail.length === 0 ? (typeof reg.getAll === "function" ? reg.getAll() : null) : avail;
       if (Array.isArray(all)) fromReg = all;
-    } catch {
-      fromReg = [];
-    }
+    } catch { fromReg = []; }
   }
-  const seen = new Set<string>();
-  const out: any[] = [];
+  const seen = new Set<string>(), out: any[] = [];
   for (const m of [...fromLegacy, ...fromReg]) {
     if (!m || typeof m !== "object") continue;
     const key = m.provider && m.id ? `${m.provider}/${m.id}` : String(m.id ?? "");
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push(m);
+    if (key && !seen.has(key)) { seen.add(key); out.push(m); }
   }
   return out;
 }
 
-function findModelBySpec(models: readonly any[], spec: string): any | undefined {
-  return models.find((m) => m && (`${m.provider}/${m.id}` === spec || m.id === spec));
-}
+const findModelBySpec = (models: readonly any[], spec: string): any | undefined => models.find((m) => m && (`${m.provider}/${m.id}` === spec || m.id === spec));
 
 function resolveSingleModelEntry(
   rawEntry: string, inheritedThinking: string | undefined, hostCtx: any, models: readonly any[],
@@ -244,30 +222,20 @@ export function normalizeUsageSummary(raw: unknown): UsageSummary | null {
   const inputTokens = typeof u.inputTokens === "number" ? u.inputTokens : (typeof u.input === "number" ? u.input : undefined);
   const outputTokens = typeof u.outputTokens === "number" ? u.outputTokens : (typeof u.output === "number" ? u.output : undefined);
   const costObj = u.cost && typeof u.cost === "object" ? (u.cost as Record<string, unknown>) : null;
-  const costUsd = typeof u.costUsd === "number"
-    ? u.costUsd
-    : (typeof costObj?.total === "number" ? costObj.total : (typeof u.cost === "number" ? u.cost : 0));
+  const costUsd = typeof u.costUsd === "number" ? u.costUsd : (typeof costObj?.total === "number" ? costObj.total : (typeof u.cost === "number" ? u.cost : 0));
   if (inputTokens === undefined && outputTokens === undefined) return null;
-  return {
-    inputTokens: Number.isFinite(inputTokens) ? inputTokens! : 0,
-    outputTokens: Number.isFinite(outputTokens) ? outputTokens! : 0,
-    costUsd: Number.isFinite(costUsd) ? costUsd : 0,
-  };
+  return { inputTokens: Number.isFinite(inputTokens) ? inputTokens! : 0, outputTokens: Number.isFinite(outputTokens) ? outputTokens! : 0, costUsd: Number.isFinite(costUsd) ? costUsd : 0 };
 }
 
 export function modelSupportsImage(model: unknown): boolean | undefined {
-  if (!model || typeof model !== "object") return undefined;
-  const input = (model as { input?: unknown }).input;
-  if (!Array.isArray(input)) return undefined;
-  return input.some((m) => typeof m === "string" && m.toLowerCase() === "image");
+  const input = model && typeof model === "object" ? (model as { input?: unknown }).input : undefined;
+  return Array.isArray(input) ? input.some((m) => typeof m === "string" && m.toLowerCase() === "image") : undefined;
 }
 
 const FALLBACK_READ_ONLY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait"]);
 
 export function isHostReadOnlyTool(pi: any, toolName: string): boolean {
   if (!toolName) return false;
-  if (typeof pi?.pi?.isReadOnlyAgent === "function") {
-    try { return Boolean(pi.pi.isReadOnlyAgent({ tools: [toolName] })); } catch (err) { void err; }
-  }
+  if (typeof pi?.pi?.isReadOnlyAgent === "function") { try { return Boolean(pi.pi.isReadOnlyAgent({ tools: [toolName] })); } catch (err) { void err; } }
   return FALLBACK_READ_ONLY_TOOLS.has(toolName);
 }

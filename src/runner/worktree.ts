@@ -52,7 +52,7 @@ export function ensureWorktreeExcluded(repoRoot: string): void {
   }
 }
 
-export interface WorktreeHandle { worktreePath: string; branchName: string; baseCommit: string; }
+export interface WorktreeHandle { worktreePath: string; branchName: string; baseCommit: string; stageRoot?: string; }
 
 export function createStepWorktree(input: { repoRoot: string; runId: string; stepId: string; baseCommit: string }): WorktreeHandle {
   ensureWorktreeExcluded(input.repoRoot);
@@ -69,9 +69,7 @@ export function createStepWorktree(input: { repoRoot: string; runId: string; ste
   runGit(input.repoRoot, ["branch", "-D", branchName]);
 
   const add = runGit(input.repoRoot, ["worktree", "add", "-b", branchName, worktreePath, input.baseCommit]);
-  if (!add.ok) {
-    throw new Error(`Failed to create git worktree for step "${input.stepId}": ${add.stderr.trim()}`);
-  }
+  if (!add.ok) throw new Error(`Failed to create git worktree for step "${input.stepId}": ${add.stderr.trim()}`);
   return { worktreePath, branchName, baseCommit: input.baseCommit };
 }
 
@@ -83,50 +81,30 @@ export function createInternalWorktree(input: {
   const leaf = `${input.kind}${safeTag}-${randomUUID().slice(0, 8)}`;
   const worktreePath = path.join(input.repoRoot, ".omp-rails", "worktrees", input.runId, "_internal", leaf);
   const branchName = `omp-rails/${input.runId}/_internal/${leaf}`;
-  if (existsSync(worktreePath)) {
-    throw new Error(`Internal worktree path collision at "${worktreePath}"; refusing to overwrite existing directory.`);
-  }
+  if (existsSync(worktreePath)) throw new Error(`Internal worktree path collision at "${worktreePath}"; refusing to overwrite existing directory.`);
   mkdirSync(path.dirname(worktreePath), { recursive: true });
   runGit(input.repoRoot, ["worktree", "prune"]);
   const add = runGit(input.repoRoot, ["worktree", "add", "-b", branchName, worktreePath, input.baseCommit]);
-  if (!add.ok) {
-    throw new Error(`Failed to create internal ${input.kind} worktree: ${add.stderr.trim()}`);
-  }
+  if (!add.ok) throw new Error(`Failed to create internal ${input.kind} worktree: ${add.stderr.trim()}`);
   return { worktreePath, branchName, baseCommit: input.baseCommit };
 }
 
 export interface MergeResult { ok: boolean; headSha?: string; conflictFiles: string[]; error?: string; }
 
-export function mergeCommitsIntoWorktree(
-  worktreePath: string,
-  commits: readonly string[],
-  options: { keepConflicts?: boolean } = {},
-): MergeResult {
+export function mergeCommitsIntoWorktree(worktreePath: string, commits: readonly string[], options: { keepConflicts?: boolean } = {}): MergeResult {
   for (const sha of commits) {
     const res = runGit(worktreePath, ["-c", "commit.gpgsign=false", "merge", "--no-edit", "--no-ff", sha]);
     if (!res.ok) {
       const conflictFiles = listUnmergedConflictPaths(worktreePath);
-      if (!options.keepConflicts || conflictFiles.length === 0) {
-        runGit(worktreePath, ["merge", "--abort"]);
-      }
-      return {
-        ok: false,
-        conflictFiles,
-        error: conflictFiles.length > 0
-          ? `Merge conflict on ${conflictFiles.join(", ")}`
-          : (res.stderr.trim() || `git merge failed for ${sha}`),
-      };
+      if (!options.keepConflicts || conflictFiles.length === 0) runGit(worktreePath, ["merge", "--abort"]);
+      return { ok: false, conflictFiles, error: conflictFiles.length > 0 ? `Merge conflict on ${conflictFiles.join(", ")}` : (res.stderr.trim() || `git merge failed for ${sha}`) };
     }
   }
-  const head = runGit(worktreePath, ["rev-parse", "HEAD"]);
-  return { ok: true, headSha: head.stdout.trim(), conflictFiles: [] };
+  return { ok: true, headSha: runGit(worktreePath, ["rev-parse", "HEAD"]).stdout.trim(), conflictFiles: [] };
 }
 
 export interface CommitStepResult { commitSha?: string; changedFiles: string[]; isMergeCommit?: boolean; }
-
-function parseNullPaths(buf: Buffer): string[] {
-  return buf.toString("utf8").split("\0").filter(Boolean).sort();
-}
+const parseNullPaths = (buf: Buffer): string[] => buf.toString("utf8").split("\0").filter(Boolean).sort();
 
 export function readGitBlobAtCommit(repoRoot: string, commitSha: string, relPath: string): Buffer | null {
   if (!commitSha || !relPath) return null;
@@ -139,24 +117,15 @@ export function listUnmergedConflictPaths(worktreePath: string): string[] {
   return unmerged.ok ? parseNullPaths(unmerged.stdout) : [];
 }
 
-export function commitStepChanges(
-  worktreePath: string,
-  stepId: string,
-  title: string,
-  baseCommit?: string,
-): CommitStepResult {
+export function commitStepChanges(worktreePath: string, stepId: string, title: string, baseCommit?: string): CommitStepResult {
   const add = runGit(worktreePath, ["add", "-A"]);
-  if (!add.ok) {
-    throw new Error(`Failed to stage step "${stepId}" changes: ${add.stderr.trim()}`);
-  }
+  if (!add.ok) throw new Error(`Failed to stage step "${stepId}" changes: ${add.stderr.trim()}`);
   const staged = runGitBuffer(worktreePath, ["diff", "--cached", "-z", "--name-only", "--no-renames"]);
   const stagedFiles = staged.ok ? parseNullPaths(staged.stdout) : [];
   const hasMergeHead = runGit(worktreePath, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).ok;
   if (stagedFiles.length > 0 || hasMergeHead) {
     const commit = runGit(worktreePath, ["-c", "commit.gpgsign=false", "commit", "--no-verify", "-m", `omp-rails(${stepId}): ${title}`]);
-    if (!commit.ok) {
-      throw new Error(`Failed to commit step "${stepId}" changes: ${commit.stderr.trim()}`);
-    }
+    if (!commit.ok) throw new Error(`Failed to commit step "${stepId}" changes: ${commit.stderr.trim()}`);
   }
   const headSha = runGit(worktreePath, ["rev-parse", "HEAD"]).stdout.trim();
   const isMergeCommit = Boolean(headSha) && runGit(worktreePath, ["rev-parse", "-q", "--verify", "HEAD^2"]).ok;

@@ -1511,12 +1511,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("enforces Batch 1 invariants: N01 verifying gate, N02/N07 all delivery entries, N03 type swaps, N04 undo/-z/HEAD, N06 multi-window safety", async () => {
-    const repo = initTempGitRepo("rails-v2-batch1-");
+  test("enforces Batch 1a invariants: N01 verifying gate, N02/N07 all delivery entries", async () => {
+    const repo = initTempGitRepo("rails-v2-batch1a-");
     try {
-      const { saveActiveRun } = await import("../../src/runner/run-store.ts");
-      const { mkdirSync, statSync } = await import("node:fs");
-      const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
 
       // N01: Slow failing integrated verification NEVER emits ready_to_apply and blocks apply during verifying:
       const earlyReadyRevs: number[] = [];
@@ -1634,6 +1631,17 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sLegNew.getRun()!.status).toBe("ready_to_apply");
       expect(sLegNew.getRun()!.verifiedCandidateCommit).toBe(legDisk.candidateCommit);
       await sLegNew.discardRun();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces Batch 1b invariants: N03 type swaps, N04 undo/-z/HEAD, N06 multi-window safety", async () => {
+    const repo = initTempGitRepo("rails-v2-batch1b-");
+    try {
+      const { saveActiveRun } = await import("../../src/runner/run-store.ts");
+      const { mkdirSync, statSync } = await import("node:fs");
+      const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
 
       // N03: Directory <-> File type swaps in both directions apply and undo cleanly without ENOTDIR:
       mkdirSync(path.join(repo, "config"), { recursive: true });
@@ -3094,7 +3102,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const delivery = formatDeliveryReport(ready);
       expect(delivery).toContain("集成复核待人工目检/未核验项：Visual framing of renders/shot.png needs human check");
       const disp = resolveDisplayArtifactPaths(ready, ready.steps[1]!, ["renders/shot.png"]);
-      expect(disp[0]).toContain(path.join(ready.candidateWorktree!, "renders/shot.png"));
+      expect(disp[0]).toContain(path.join(".omp-rails", "reports", ready.runId, `preview-${ready.candidateCommit!.slice(0, 12)}`, "renders", "shot.png"));
       await sGit.discardRun();
 
       // R1: Unrelated extendRun on a failed run MUST NOT erase the required failed step into ready_to_apply:
@@ -4051,9 +4059,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
   test("supports retryable action steps without readOnlyRepair lock and explicit allowActionRetry unlock after need_decision", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-action-retry-"));
     try {
-      // 1. retryable=true on mode='action' allows full-tool repair after blind-review rejection:
+      // 1. retryable=true on mode='action' allows full-tool repair after blind-review rejection AND preserves raw tool receipt (GPT R4):
       const sRetry = new DagScheduler();
       const retryFlags: Array<boolean | undefined> = [];
+      const retryReceipts: string[] = [];
       let retryRev = 0;
       const retryRt = {
         isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
@@ -4062,7 +4071,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           inp.onExternalSideEffect?.({ toolName: "bash", phase: "result", receipt: "python3 harness.py" });
           return { outcome: "done" as const, assistantText: `attempt-${inp.step.attempt}`, hadExternalSideEffect: true, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
-        reviewStep: async () => {
+        reviewStep: async ({ step }: any) => {
+          retryReceipts.push(String(step.priorReceipt ?? ""));
           retryRev += 1;
           return { result: { passed: retryRev >= 2, verdict: retryRev >= 2 ? "PASS" : "FAIL", issues: retryRev >= 2 ? [] : ["fix calc"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
@@ -4075,7 +4085,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await sRetry.waitForIdle();
       expect(sRetry.getRun()!.status).toBe("completed");
       expect(retryFlags).toEqual([undefined, undefined]);
-      expect(sRetry.getRun()!.steps[0]!.hadExternalSideEffect).toBeUndefined();
+      expect(retryReceipts[0]).toContain("[bash] python3 harness.py");
 
       // 2. Non-retryable action step stays locked on repair, but explicit allowActionRetry=true in answerDecision unlocks next attempt:
       const sUnlock = new DagScheduler();
@@ -4111,6 +4121,138 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await sUnlock.waitForIdle();
       expect(sUnlock.getRun()!.status).toBe("completed");
       expect(unlockFlags).toEqual([undefined, true, undefined]);
+
+      // 3. GPT R4: Unconfirmed external action answered with "仍然无法核实" stays waiting; answered with "取消本次任务" cancels step & skips downstream y:
+      const sUnconf = new DagScheduler();
+      let yRuns = 0;
+      const unconfRt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step }: any) => {
+          if (step.id === "y") yRuns += 1;
+          return { outcome: "done" as const, assistantText: "outcome unknown", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sUnconf.startRun({
+        cwd: dir, goal: "Unconfirmed action safety",
+        steps: [
+          { id: "x", title: "X", goal: "Register", mode: "action", review: false },
+          { id: "y", title: "Y", goal: "Follow-up", mode: "action", dependsOn: ["x"], review: false },
+        ],
+        runtime: {
+          ...unconfRt,
+          executeTurn: async ({ step, onExternalSideEffect }: any) => {
+            if (step.id === "x") {
+              onExternalSideEffect?.({ toolName: "bash", phase: "start" });
+              return { outcome: "error" as const, assistantText: "", error: "crash mid-call", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            }
+            yRuns += 1;
+            return { outcome: "done" as const, assistantText: "y", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sUnconf.waitForIdle();
+      await sUnconf.resumeRun(unconfRt);
+      await sUnconf.waitForIdle();
+      expect(sUnconf.getRun()!.status).toBe("waiting_decision");
+      expect(sUnconf.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+      expect(yRuns).toBe(0);
+      // "仍然无法核实" keeps waiting_decision and does NOT run y:
+      await sUnconf.answerDecision("x", "仍然无法核实", unconfRt);
+      await sUnconf.waitForIdle();
+      expect(sUnconf.getRun()!.status).toBe("waiting_decision");
+      expect(sUnconf.getRun()!.steps[0]!.externalOutcomeUnconfirmed).toBe(true);
+      expect(yRuns).toBe(0);
+      // "取消本次任务" via answer cancels x and skips downstream y:
+      await sUnconf.answerDecision("x", "取消本次任务", unconfRt);
+      await sUnconf.waitForIdle();
+      expect(sUnconf.getRun()!.steps[0]!.status).toBe("cancelled");
+      expect(sUnconf.getRun()!.steps[1]!.status).toBe("skipped");
+      expect(yRuns).toBe(0);
+
+      // 4. GPT R6: Review-stage budget pause resumes ONLY missing review without re-invoking worker, and parallel review retry reads LIVE run.spentUsd:
+      let workerInvocations = 0, reviewInvocations = 0;
+      const sBgtRev = new DagScheduler();
+      const bgtRevRt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        executeTurn: async () => {
+          workerInvocations += 1;
+          return { outcome: "done" as const, assistantText: `OK${workerInvocations}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 } };
+        },
+        reviewStep: async () => {
+          reviewInvocations += 1;
+          if (reviewInvocations === 1) return { result: { passed: false, verdict: "盲审未输出明确结论", issues: ["empty"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 }, budgetPaused: true };
+          return { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 } };
+        },
+      };
+      sBgtRev.startRun({ cwd: dir, goal: "Budget review resume", steps: [{ id: "s1", title: "S1", goal: "Draft", mode: "read", review: true }], runtime: bgtRevRt });
+      await sBgtRev.waitForIdle();
+      expect(sBgtRev.getRun()!.budgetPaused).toBe(true);
+      expect(workerInvocations).toBe(1);
+      await sBgtRev.answerDecision("", "继续", bgtRevRt, { budgetDecision: "continue", newMaxCostUsd: 0.20 });
+      await sBgtRev.waitForIdle();
+      expect(sBgtRev.getRun()!.status).toBe("completed");
+      expect(workerInvocations).toBe(1);
+      expect(sBgtRev.getRun()!.steps[0]!.summary).toBe("OK1");
+
+      // 5. GPT R7: extendRun [draft(write) -> check(read) -> final(write)] does NOT stamp plan acceptance onto draft, and 2-step cross-file plan acceptance triggers integrated blind review:
+      const repoR7 = initTempGitRepo("rails-v2-gpt-r7-");
+      try {
+        const seenAcc = new Map<string, string[] | undefined>();
+        const sExtR7 = new DagScheduler();
+        const r7Rt = {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+          executeTurn: async ({ step, workDir }: any) => {
+            seenAcc.set(step.id, step.acceptance);
+            if (step.id === "draft") writeFileSync(path.join(workDir, "report.md"), "DRAFT\n");
+            if (step.id === "final") writeFileSync(path.join(workDir, "report.md"), "TOTAL=100\n");
+            return { outcome: "done" as const, assistantText: step.id, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async ({ step, diffPatch }: any) => {
+            const ok = !step.acceptance?.includes("MUST_HAVE_TOTAL") || diffPatch.includes("TOTAL=100");
+            return { result: { passed: ok, verdict: ok ? "PASS" : "FAIL", issues: ok ? [] : ["missing TOTAL"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        };
+        sExtR7.startRun({ cwd: repoR7, goal: "Phased report", acceptance: ["MUST_HAVE_TOTAL"], steps: [{ id: "res", title: "Res", goal: "Research", mode: "read", review: false }], runtime: r7Rt });
+        await sExtR7.waitForIdle();
+        sExtR7.extendRun([
+          { id: "draft", title: "Draft", goal: "Draft", mode: "write", dependsOn: ["res"], review: false },
+          { id: "chk", title: "Check", goal: "Check", mode: "read", dependsOn: ["draft"], review: false },
+          { id: "final", title: "Final", goal: "Final", mode: "write", dependsOn: ["chk"] },
+        ], r7Rt);
+        await sExtR7.waitForIdle();
+        expect(seenAcc.get("draft")).toBeUndefined();
+        expect(seenAcc.get("final")).toEqual(["MUST_HAVE_TOTAL"]);
+        expect(sExtR7.getRun()!.status).toBe("ready_to_apply");
+        await sExtR7.discardRun();
+
+        // Cross-file 2-write plan acceptance triggers integrated blind review even with only 2 changed files:
+        let integratedSawBoth = false;
+        const sCross = new DagScheduler();
+        sCross.startRun({
+          cwd: repoR7, goal: "Cross-file total consistency", acceptance: ["QUOTE_EQUALS_SUMMARY"],
+          steps: [
+            { id: "q", title: "Quote", goal: "Write quote", mode: "write" },
+            { id: "s", title: "Summary", goal: "Write summary", mode: "write" },
+          ],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+            executeTurn: async ({ step, workDir }) => {
+              writeFileSync(path.join(workDir, step.id === "q" ? "quote.md" : "summary.md"), step.id === "q" ? "total=31\n" : "total=37\n");
+              return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+            reviewStep: async ({ step, diffPatch }) => {
+              if (step.id === "_integrate") {
+                integratedSawBoth = diffPatch.includes("total=31") && diffPatch.includes("total=37");
+                return { result: { passed: false, verdict: "FAIL", issues: ["31 != 37"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+              }
+              return { result: { passed: true, verdict: "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sCross.waitForIdle();
+        expect(integratedSawBoth).toBe(true);
+        expect(sCross.getRun()!.status).toBe("failed");
+      } finally { rmSync(repoR7, { recursive: true, force: true }); }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

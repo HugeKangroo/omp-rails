@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { collectEffectiveAncestorIds, collectUpstreamWriteSteps, findCommonWriteAncestorRef } from "../core/dag-graph.ts";
+import { collectEffectiveAncestorIds, collectUpstreamWriteSteps } from "../core/dag-graph.ts";
 import type { UpstreamDeliverable } from "../core/deliverable.ts";
 import { getRigorPolicy } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepState } from "../core/types.ts";
@@ -13,25 +13,10 @@ import {
 } from "./step-verify.ts";
 import {
   createStepWorkspace, listWorkspaceIgnoredFiles, listWorkspaceUnmergedPaths,
-  mergeWorkspaceSnapshots, removeWorkspaceHandle, resolveRunTargetDir,
+  mergeStepsIntoWorkDir, removeWorkspaceHandle, resolveRunTargetDir,
 } from "./workspace-driver.ts";
 
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime };
-
-function mergeUpstreamIntoWorkDir(
-  run: RunState, workDir: string, upstreamWrites: readonly StepState[], keepConflicts: boolean,
-): { ok: boolean; headSha?: string; conflictFiles: string[]; error?: string } {
-  const mergedSteps: StepState[] = [upstreamWrites[0]!];
-  let headSha = upstreamWrites[0]!.commitSha;
-  for (const nextStep of upstreamWrites.slice(1)) {
-    const lca = findCommonWriteAncestorRef(run.steps, mergedSteps, nextStep) ?? run.baseCommit!;
-    const merged = mergeWorkspaceSnapshots(run, workDir, lca, [nextStep.commitSha!], { keepConflicts });
-    if (!merged.ok) return merged;
-    if (merged.headSha) headSha = merged.headSha;
-    mergedSteps.push(nextStep);
-  }
-  return { ok: true, headSha, conflictFiles: [] };
-}
 
 function prepareNonWriteWorkDir(run: RunState, step: StepState): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
   const up = collectUpstreamWriteSteps(step, run.steps);
@@ -40,7 +25,7 @@ function prepareNonWriteWorkDir(run: RunState, step: StepState): { ok: boolean; 
   if (step.worktreePath && existsSync(step.worktreePath)) return { ok: true, workDir: step.worktreePath };
   const wt = createStepWorkspace(run, step.id, up[0]!.commitSha!);
   if (up.length > 1) {
-    const merged = mergeUpstreamIntoWorkDir(run, wt.worktreePath, up, false);
+    const merged = mergeStepsIntoWorkDir(run, wt.worktreePath, up, false);
     if (!merged.ok) { removeWorkspaceHandle(run, wt.worktreePath, wt.branchName); return { ok: false, workDir: run.cwd, error: merged.error, conflictFiles: merged.conflictFiles }; }
     step.baseCommit = merged.headSha ?? wt.baseCommit;
   } else step.baseCommit = wt.baseCommit;
@@ -72,7 +57,7 @@ export function prepareStepWorkDir(
       step.worktreePath = undefined; step.branchName = undefined; step.baseCommit = undefined;
       return { ok: false, workDir: run.cwd, error: "冲突解决步骤一次最多合并 2 个冲突上游分支，请分步合并。" };
     }
-    const merged = mergeUpstreamIntoWorkDir(run, wt.worktreePath, upstreamWrites, step.allowConflictWorktree === true);
+    const merged = mergeStepsIntoWorkDir(run, wt.worktreePath, upstreamWrites, step.allowConflictWorktree === true);
     if (!merged.ok) {
       if (step.allowConflictWorktree && merged.conflictFiles.length > 0) {
         step.conflictFiles = merged.conflictFiles;
@@ -108,8 +93,9 @@ function recordExternalSideEffect(step: StepState, ev: ExternalSideEffectEvent, 
 function preserveActionReceipt(step: StepState, assistantText: string, readOnlyRepair: boolean): void {
   const cleaned = sanitizeReceiptText(assistantText, 8_000);
   if (!cleaned || readOnlyRepair) return;
-  if (!step.priorReceipt) { step.priorReceipt = cleaned; return; }
-  if (!step.priorReceipt.includes(cleaned)) step.priorReceipt = `${step.priorReceipt}\n[assistant] ${cleaned}`.slice(0, 8_000);
+  const line = `[assistant-summary] ${cleaned}`;
+  if (!step.priorReceipt) { step.priorReceipt = line; return; }
+  if (!step.priorReceipt.includes(cleaned)) step.priorReceipt = `${step.priorReceipt}\n${line}`.slice(0, 8_000);
 }
 
 async function invokeWorkerTurn(
@@ -118,7 +104,7 @@ async function invokeWorkerTurn(
   repairFeedback: string | undefined, readOnlyRepair: boolean, escalateModel: boolean, signal: AbortSignal,
   persist: () => void, lane?: AgentLaneCallbacks,
 ): Promise<ExecuteStepTurnResult> {
-  const onExternalSideEffect = step.retryable === true ? undefined : (ev: ExternalSideEffectEvent) => recordExternalSideEffect(step, ev, persist);
+  const onExternalSideEffect = step.mode === "action" ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(step, ev, persist) : undefined;
   if (runtime.executeTurn) {
     return runtime.executeTurn({
       step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries,
@@ -199,7 +185,11 @@ function settleGateOutcome(
     if (step.status !== "skipped" && step.status !== "paused") { step.status = "cancelled"; step.finishedAt = Date.now(); }
     persist(); return true;
   }
-  if (gate.budgetPaused) { run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; persist(); return true; }
+  if (gate.budgetPaused) {
+    run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; step.pendingReviewOutput = assistantText;
+    persist(); return true;
+  }
+  step.pendingReviewOutput = undefined;
   if (gate.needsDecision) {
     step.status = "waiting_decision"; step.decision = gate.needsDecision;
     step.summary = offloadStepSummary(run, step, assistantText || gate.needsDecision.question).summary;
@@ -240,30 +230,37 @@ export async function runStepPipeline(input: {
     if (attempt > 1 && isBudgetExceeded(run)) {
       run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; persist(); return;
     }
-    step.attempt += 1;
-    step.reportPath = undefined; step.reportToc = undefined; step.artifacts = undefined;
-    step.reviewResult = undefined; step.verifyRuns = []; step.error = undefined;
-    if (step.mode === "write") step.verifiedCommitSha = undefined;
+    let assistantText: string;
+    let readOnlyRepair = step.mode === "action" && step.hadExternalSideEffect === true && step.retryable !== true;
     const preConflictFps = new Map<string, FileFingerprint>();
-    if (step.mode === "write") {
-      for (const rel of listWorkspaceUnmergedPaths(run, workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
+    if (attempt === 1 && step.pendingReviewOutput !== undefined) {
+      assistantText = step.pendingReviewOutput;
+      step.pendingReviewOutput = undefined;
+      step.reviewResult = undefined; step.error = undefined;
+    } else {
+      step.attempt += 1;
+      step.reportPath = undefined; step.reportToc = undefined; step.artifacts = undefined;
+      step.reviewResult = undefined; step.verifyRuns = []; step.error = undefined;
+      if (step.mode === "write") {
+        step.verifiedCommitSha = undefined;
+        for (const rel of listWorkspaceUnmergedPaths(run, workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
+      }
+      if (step.mode === "action") persist();
+      const turn = await invokeWorkerTurn(
+        run, runtime, effectiveSettings, step, workDir, upstreamSummaries, repairFeedback,
+        readOnlyRepair, attempt > policy.escalateAfterFailures, signal, persist, lane,
+      );
+      step.spentUsd += turn.usage.costUsd;
+      run.spentUsd += turn.usage.costUsd;
+      if (turn.hadExternalSideEffect && step.retryable !== true) step.hadExternalSideEffect = true;
+      if (step.mode === "action") { preserveActionReceipt(step, turn.assistantText, readOnlyRepair); persist(); }
+      if (settleNonDoneTurn(run, step, turn, signal, persist)) return;
+      assistantText = turn.assistantText;
     }
-    const readOnlyRepair = step.mode === "action" && step.hadExternalSideEffect === true && step.retryable !== true;
-    if (step.mode === "action") persist();
-    const turn = await invokeWorkerTurn(
-      run, runtime, effectiveSettings, step, workDir, upstreamSummaries, repairFeedback,
-      readOnlyRepair, attempt > policy.escalateAfterFailures, signal, persist, lane,
-    );
-    step.spentUsd += turn.usage.costUsd;
-    run.spentUsd += turn.usage.costUsd;
-    if (turn.hadExternalSideEffect && step.retryable !== true) step.hadExternalSideEffect = true;
-    if (step.mode === "action") { preserveActionReceipt(step, turn.assistantText, readOnlyRepair); persist(); }
-    if (settleNonDoneTurn(run, step, turn, signal, persist)) return;
-
     const gate = step.mode === "write"
-      ? await verifyAndReviewWriteStep(run, runtime, effectiveSettings, step, workDir, baselineIgnored, preConflictFps, turn.assistantText, upstreamSummaries, signal, lane)
-      : await verifyAndReviewDeliverableStep(run, runtime, effectiveSettings, step, workDir, turn.assistantText, upstreamSummaries, readOnlyRepair, signal, lane);
-    if (settleGateOutcome(run, step, gate, turn.assistantText, attempt, maxAttempts, signal, persist)) return;
+      ? await verifyAndReviewWriteStep(run, runtime, effectiveSettings, step, workDir, baselineIgnored, preConflictFps, assistantText, upstreamSummaries, signal, lane)
+      : await verifyAndReviewDeliverableStep(run, runtime, effectiveSettings, step, workDir, assistantText, upstreamSummaries, readOnlyRepair, signal, lane);
+    if (settleGateOutcome(run, step, gate, assistantText, attempt, maxAttempts, signal, persist)) return;
     repairFeedback = gate.feedback;
     lane?.setActivity(`${step.title}: 自动修复第 ${attempt}/${policy.maxRepairRounds} 轮`);
     persist();

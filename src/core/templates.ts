@@ -1,4 +1,4 @@
-import { cleanStringList } from "./dag-graph.ts";
+import { cleanStringList, findTerminalModeIds } from "./dag-graph.ts";
 import type { RigorMode, StepInput, TemplateName } from "./types.ts";
 
 const mergeLists = (a?: readonly string[], b?: readonly string[]): string[] | undefined => {
@@ -6,31 +6,14 @@ const mergeLists = (a?: readonly string[], b?: readonly string[]): string[] | un
   return out.length > 0 ? out : undefined;
 };
 
-function findTerminalExecutableIds(steps: readonly StepInput[]): Set<string> {
-  const byId = new Map(steps.map((s) => [s.id, s]));
-  const hasExecDescendant = new Set<string>();
-  for (const s of steps) {
-    if (s.mode === "read") continue;
-    const seen = new Set<string>();
-    const stack = [...(s.dependsOn ?? [])];
-    while (stack.length > 0) {
-      const id = stack.pop()!;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      hasExecDescendant.add(id);
-      const node = byId.get(id);
-      if (node?.dependsOn?.length) stack.push(...node.dependsOn);
-    }
-  }
-  return new Set(steps.filter((s) => s.mode !== "read" && !hasExecDescendant.has(s.id)).map((s) => s.id));
-}
+const EXEC_MODES = new Set(["action", "write"]);
 
 export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance?: readonly string[], verify?: readonly string[]): StepInput[] {
   if (verify?.length && !steps.some((s) => s.mode !== "read")) {
     throw new Error('顶层 verify 命令无法挂到纯只读 (mode="read") 计划；如需命令校验请至少包含 mode="action" 或 "write" 步骤。');
   }
   const referenced = new Set(steps.flatMap((s) => s.dependsOn ?? []));
-  const terminalExec = findTerminalExecutableIds(steps);
+  const terminalExec = findTerminalModeIds(steps, EXEC_MODES);
   return steps.map((s) => {
     const mergedVerify = terminalExec.has(s.id) ? mergeLists(verify, cleanStringList(s.verify)) : cleanStringList(s.verify);
     const mergedAcc = !referenced.has(s.id) ? mergeLists(acceptance, cleanStringList(s.acceptance)) : cleanStringList(s.acceptance);
@@ -99,7 +82,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
   const branchIds = specs.map((_, idx) => `explore-${idx + 1}`);
   const steps: StepInput[] = specs.map((goal, idx) => ({
     id: branchIds[idx]!, title: `并行探索 ${idx + 1}`, goal, mode: bMode,
-    ...(bMode === "action" ? { retryable: input.retryable !== false } : {}),
+    ...(bMode === "action" && input.retryable === true ? { retryable: true } : {}),
     ...(bMode === "action" && input.verify?.length ? { verify: input.verify } : {}),
   }));
   steps.push({

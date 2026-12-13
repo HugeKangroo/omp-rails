@@ -5,7 +5,7 @@ import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { formatBudgetPauseQuestion, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 import { probeWorkspace } from "../runner/workspace-driver.ts";
-import { formatFileList, resolveVerifiedBudgetAnswer } from "./approval.ts";
+import { formatFileList, resolveVerifiedBudgetAnswer, verifyHostActionRetryApproval } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
 import { buildDagApplyTool } from "./tool-apply.ts";
@@ -264,13 +264,24 @@ async function handleControlAnswer(
     return textResult(`${res.heading}\n${formatCompactStatus(res.run)}`, res.blocked ? { blocked: true } : undefined);
   }
   const waitingSteps = curRun?.steps.filter((s) => s.status === "waiting_decision") ?? [];
-  const blocked = checkDecisionTurnBarrier(curRun, explicitWaitStep ?? (waitingSteps.length === 1 ? waitingSteps[0] : undefined), deps.getTurnState?.(), decisionTurns);
+  const waitTarget = explicitWaitStep ?? (waitingSteps.length === 1 ? waitingSteps[0] : undefined);
+  const blocked = checkDecisionTurnBarrier(curRun, waitTarget, deps.getTurnState?.(), decisionTurns);
   if (blocked) return textResult(blocked, { blocked: true });
-  const run = await scheduler.answerDecision(stepId ?? "", ans, runtime, params?.allowActionRetry === true ? { allowActionRetry: true } : undefined);
+  let answerOpts: { allowActionRetry?: boolean; expectedRunId?: string; expectedRevision?: number } | undefined;
+  if (params?.allowActionRetry === true) {
+    if (curRun && waitTarget?.mode === "action" && waitTarget.hadExternalSideEffect === true && waitTarget.retryable !== true) {
+      const approval = await verifyHostActionRetryApproval(ctx, curRun, waitTarget, ans);
+      if (!approval.approved) return textResult(approval.reason ?? "重新开放外部操作已取消。", { blocked: true });
+      answerOpts = { allowActionRetry: true, expectedRunId: curRun.runId, expectedRevision: curRun.revision ?? 0 };
+    } else answerOpts = { allowActionRetry: true };
+  }
+  const run = await scheduler.answerDecision(stepId ?? "", ans, runtime, answerOpts);
   syncHostStatusUi(ctx, settings.mode, run);
   const heading = run.status === "running"
     ? "已将用户拍板传回并在保留现场继续执行（请结束本轮等待自动唤醒，切勿轮询）。"
-    : "已按用户决定结束等待并更新当前计划状态。";
+    : (run.status === "waiting_decision"
+      ? "步骤仍处于待核实状态，未放行后续依赖步骤；请核实外部结果后回复确认完成，或选择取消本次任务。"
+      : "已按用户决定结束等待并更新当前计划状态。");
   return textResult(`${heading}\n${formatCompactStatus(run)}`);
 }
 

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { collectTerminalWriteSteps, findCommonWriteAncestorRef, projectRunStatus } from "../core/dag-graph.ts";
+import { collectTerminalWriteSteps, projectRunStatus } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts, extractMarkdownToc } from "../core/deliverable.ts";
 import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { invalidateKnowledgeAuditCache } from "../core/knowledge-audit.ts";
@@ -18,7 +18,7 @@ import {
 } from "./run-store.ts";
 import {
   applyPreparedWorkspace, buildWorkspacePreview, cleanupRunWorkspaces, createInternalWorkspace,
-  isCowRun, isWorkspaceClean, listWorkspaceChangedFiles, mergeWorkspaceSnapshots, prepareWorkspaceApply,
+  isCowRun, isWorkspaceClean, listWorkspaceChangedFiles, mergeStepsIntoWorkDir, prepareWorkspaceApply,
   removeWorkspaceHandle, resolveRunTargetDir, toProjectRelPaths, workspaceSnapshotExists,
 } from "./workspace-driver.ts";
 import { inspectGitRepo, type CandidatePreview } from "./worktree.ts";
@@ -69,23 +69,16 @@ export function integrateSettledRun(run: RunState, isProjectTrusted = false): vo
       } else {
         if (run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
         const wt = createInternalWorkspace(run, "integrate", terminalWrites[0]!.commitSha!);
-        const mergedSteps: StepState[] = [terminalWrites[0]!];
-        let mergedHead: string | undefined = terminalWrites[0]!.commitSha;
-        let conflictFiles: string[] = [];
-        for (const nextStep of terminalWrites.slice(1)) {
-          const lca = findCommonWriteAncestorRef(run.steps, mergedSteps, nextStep) ?? run.baseCommit!;
-          const merged = mergeWorkspaceSnapshots(run, wt.worktreePath, lca, [nextStep.commitSha!]);
-          if (!merged.ok) { conflictFiles = merged.conflictFiles; mergedHead = undefined; break; }
-          if (merged.headSha) mergedHead = merged.headSha;
-          mergedSteps.push(nextStep);
-        }
-        if (!mergedHead) {
+        const merged = mergeStepsIntoWorkDir(run, wt.worktreePath, terminalWrites, false);
+        if (!merged.ok || !merged.headSha) {
           removeWorkspaceHandle(run, wt.worktreePath, wt.branchName);
           clearRunCandidate(run);
           run.status = "failed";
-          run.error = `并行改动合并发生冲突（${conflictFiles.join(", ")}），可追加依赖这两个分支的写步骤解决冲突，或请用户裁定。`;
+          run.error = merged.conflictFiles.length > 0
+            ? `并行改动合并发生冲突（${merged.conflictFiles.join(", ")}），可追加依赖这两个分支的写步骤解决冲突，或请用户裁定。`
+            : (merged.error ?? "并行改动合并失败，可追加显式合并写步骤解决或请用户裁定。");
         } else {
-          candidateCommit = mergedHead;
+          candidateCommit = merged.headSha;
           candidateBranch = wt.branchName;
           candidateWorktree = wt.worktreePath;
         }
@@ -168,7 +161,9 @@ async function maybeReviewIntegratedCandidate(
     ...(decisionHistory.length > 0 ? { decisionHistory } : {}),
     status: "running", attempt: 1, changedFiles: [...changedFiles], verifyRuns, spentUsd: 0,
   };
+  const crossStepPlanAcc = Boolean(run.acceptance?.length && passedWrites.length >= 2 && !allOptedOut);
   const trigger = run.rigor === "strict"
+    || crossStepPlanAcc
     || (!allOptedOut && run.rigor === "balanced" && changedFiles.length >= 3)
     || (projectUnreviewed.length > 0 && shouldTriggerBlindReview({
       settings: effectiveSettings, step: synthStep, changedFiles: projectUnreviewed, workDir: verifyDir, repoRoot: run.cwd, scopeDir: run.scopeDir,
@@ -192,14 +187,16 @@ async function maybeReviewIntegratedCandidate(
     ...(run.context ? { runContext: run.context } : {}),
     ...(artifacts ? { artifacts } : {}), signal: options.signal,
   };
-  const remainingBudgetUsd = run.maxCostUsd > 0 ? Math.max(0, run.maxCostUsd - run.spentUsd) : undefined;
+  let billed = false;
+  const onUsage = (u: UsageSummary): void => { billed = true; run.spentUsd += u.costUsd; };
   const rev = options.reviewStep
     ? await options.reviewStep(common)
     : await runBlindReview({
         ...common, pi: options.pi, hostCtx: options.hostCtx, settings: effectiveSettings,
-        launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted, verifyRuns, remainingBudgetUsd,
+        launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted, verifyRuns,
+        isBudgetExhausted: () => run.maxCostUsd > 0 && run.spentUsd >= run.maxCostUsd, onUsage,
       });
-  run.spentUsd += rev.usage.costUsd;
+  if (!billed) run.spentUsd += rev.usage.costUsd;
   if (rev.budgetPaused) return { ok: false, budgetPaused: true };
   return rev.result.passed
     ? { ok: true, reviewResult: rev.result }
@@ -223,7 +220,8 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
     const res = options.verifyStep
       ? await options.verifyStep({ cwd: verifyDir, configCwd, changedFiles: projectChangedFiles, extraCommands, signal: options.signal })
       : await runFastVerifyChecks({
-          cwd: verifyDir, configCwd, isProjectTrusted: options.isProjectTrusted, changedFiles: projectChangedFiles, extraCommands, maxExtraRules,
+          cwd: verifyDir, ...(tempWt.stageRoot ? { projectCwd: tempWt.stageRoot } : {}), configCwd,
+          isProjectTrusted: options.isProjectTrusted, changedFiles: projectChangedFiles, extraCommands, maxExtraRules,
           rules: verifySnap.rules, configError: verifySnap.error, signal: options.signal,
         });
     const dirtyAfterVerify = res.ok && !isWorkspaceClean(run, verifyDir, run.candidateCommit);
@@ -238,7 +236,7 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
     const reviewOut = await maybeReviewIntegratedCandidate(run, passedWrites, verifyDir, changedFiles, res.ran, options);
     return reviewOut.ok ? { ...reviewOut, configHash: verifySnap.hash } : reviewOut;
   } finally {
-    removeWorkspaceHandle(run, tempWt.worktreePath, tempWt.branchName);
+    removeWorkspaceHandle(run, tempWt.stageRoot ?? tempWt.worktreePath, tempWt.branchName);
   }
 }
 

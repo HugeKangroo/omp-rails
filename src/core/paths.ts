@@ -98,9 +98,10 @@ export function findBlockingNonDirAncestor(rootDir: string, relPath: string): st
   return null;
 }
 
-export function pruneEmptyParents(rootDir: string, relPath: string): void {
+export function pruneEmptyParents(rootDir: string, relPath: string, stopAtRel?: string): void {
+  const stop = stopAtRel ? normalizeRelPath(stopAtRel).replace(/\/+$/, "") : "";
   let cur = path.posix.dirname(normalizeRelPath(relPath));
-  while (cur && cur !== "." && cur !== "/") {
+  while (cur && cur !== "." && cur !== "/" && cur !== stop) {
     const abs = path.join(rootDir, cur);
     try {
       if (readdirSync(abs).length > 0) break;

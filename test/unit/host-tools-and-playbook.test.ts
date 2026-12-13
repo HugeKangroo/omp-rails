@@ -646,12 +646,19 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(hardBlock6?.block).toBe(true);
       expect(hardBlock6?.reason).toContain("dag_run");
 
-      // Turn 3: invoking dag_run via bash CLI suppresses hard cut-off for the turn:
+      // Turn 3 (GPT R5): invoking dag_run lifts substantive cap, but STILL blocks editing a 2nd local file directly in assist mode:
       inputHook({ source: "user" }, ctx);
       expect(toolCallHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' } }, ctx)).toBeUndefined();
       expect(toolResultHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' }, content: "started" }, ctx)).toBeUndefined();
-      expect(toolCallHook({ toolName: "edit", input: { path: "a.md" } }, ctx)).toBeUndefined();
-      expect(toolCallHook({ toolName: "edit", input: { path: "b.md" } }, ctx)).toBeUndefined();
+      for (let i = 1; i <= 7; i += 1) {
+        expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
+        expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: "ok" }, ctx)).toBeUndefined();
+      }
+      expect(toolCallHook({ toolName: "edit", input: { path: "a.md", input: "*** Add File: fake.md" } }, ctx)).toBeUndefined();
+      expect(toolResultHook({ toolName: "edit", input: { path: "a.md", input: "*** Add File: fake.md" }, content: "ok" }, ctx)).toBeUndefined();
+      const postInvestigateBlock = toolCallHook({ toolName: "edit", input: { path: "b.md" } }, ctx);
+      expect(postInvestigateBlock?.block).toBe(true);
+      expect(postInvestigateBlock?.reason).toContain("尚未启动后台计划");
 
       // Non-Git dag_run without template/steps now defaults to template='implement' via NativeCowDriver:
       const res = await tools.get("dag_run")!.execute("d1", { goal: "Update local notes safely in non-Git dir" }, undefined, undefined, ctx);
@@ -830,15 +837,22 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         const webNudge = toolResultHook({ toolName: "web_search", input: { q: "q6" }, content: [{ type: "text", text: "ok" }] }, ctx);
         expect(webNudge?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
 
-        // 2. swarm_explore with branchMode='action' marks action branches retryable=true by default:
+        // 2. GPT R4: swarm_explore with branchMode='action' defaults retryable to false (undefined) unless explicitly opted in:
         await tools.get("dag_run")!.execute("d-sw", {
           goal: "Compare two filings", template: "swarm_explore", branchMode: "action",
           branches: ["Branch A", "Branch B"],
         }, undefined, undefined, ctx);
         const swDisk = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
-        expect(swDisk.steps[0].retryable).toBe(true);
-        expect(swDisk.steps[1].retryable).toBe(true);
+        expect(swDisk.steps[0].retryable).toBeUndefined();
+        expect(swDisk.steps[1].retryable).toBeUndefined();
         await tools.get("dag_control")!.execute("c-sw", { action: "cancel" }, undefined, undefined, ctx);
+        await tools.get("dag_run")!.execute("d-sw-retry", {
+          goal: "Idempotent compare", template: "swarm_explore", branchMode: "action", retryable: true,
+          branches: ["Branch A", "Branch B"],
+        }, undefined, undefined, ctx);
+        const swRetryDisk = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
+        expect(swRetryDisk.steps[0].retryable).toBe(true);
+        await tools.get("dag_control")!.execute("c-sw-retry", { action: "cancel" }, undefined, undefined, ctx);
 
         // 3. Same-turn waiting_decision -> answer is blocked until a new human turn arrives:
         inputHook({ source: "user" }, ctx);
@@ -860,8 +874,20 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         expect(sameTurnAns.content[0].text).toContain("拍板回复已拦截");
         await new Promise((r) => setTimeout(r, 70));
         inputHook({ source: "user" }, ctx);
+        // GPT R4: allowActionRetry=true blocked without host UI confirm, allowed only when host confirm returns true:
+        const headlessRetry = await tools.get("dag_control")!.execute(
+          "c-ans-headless", { action: "answer", stepId: "collect", answer: "Allow", allowActionRetry: true }, undefined, undefined, ctx,
+        );
+        expect(headlessRetry.details?.blocked).toBe(true);
+        expect(headlessRetry.content[0].text).toContain("重新开放外部操作已拦截");
+        const declinedRetry = await tools.get("dag_control")!.execute(
+          "c-ans-decline", { action: "answer", stepId: "collect", answer: "Allow", allowActionRetry: true }, undefined, undefined,
+          { ...ctx, hasUI: true, ui: { confirm: async () => false } },
+        );
+        expect(declinedRetry.details?.blocked).toBe(true);
         const nextTurnAns = await tools.get("dag_control")!.execute(
-          "c-ans-ok", { action: "answer", stepId: "collect", answer: "Allow", allowActionRetry: true }, undefined, undefined, ctx,
+          "c-ans-ok", { action: "answer", stepId: "collect", answer: "Allow", allowActionRetry: true }, undefined, undefined,
+          { ...ctx, hasUI: true, ui: { confirm: async () => true } },
         );
         expect(nextTurnAns.details?.blocked).toBeUndefined();
         expect(nextTurnAns.content[0].text).toContain("已将用户拍板传回");
@@ -956,12 +982,23 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             expect(toolResultHook({ toolCallId: "m1", toolName: "edit", input: { path: "x1.ts" }, content: "ok" }, roCtx)).toBeUndefined();
             expect(toolCallHook({ toolCallId: "m2", toolName: "edit", input: { path: "x2.ts" } }, roCtx)?.block).toBe(true);
 
-            // P2-1: isReadOnlyInspectionBash blocks quoting/whitespace/flag bypasses while allowing genuine read-only inspection:
+            // GPT R5: executed-but-failed non-read-only bash calls DO count toward the 4th soft warning & 6-call hard cap:
+            inputHook({ source: "user" }, roCtx);
+            for (let i = 1; i <= 5; i += 1) {
+              expect(toolCallHook({ toolCallId: `fb${i}`, toolName: "bash", input: { command: `echo ${i} >> log && exit 1` } }, roCtx)).toBeUndefined();
+              const fbRes = toolResultHook({ toolCallId: `fb${i}`, toolName: "bash", input: { command: `echo ${i} >> log && exit 1` }, isError: true, content: "exit 1" }, roCtx);
+              if (i === 4) expect(fbRes?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
+              else expect(fbRes).toBeUndefined();
+            }
+            expect(toolCallHook({ toolCallId: "fb6", toolName: "bash", input: { command: "echo 6 >> log && exit 1" } }, roCtx)?.block).toBe(true);
+
+            // P2-1: isReadOnlyInspectionBash blocks quoting/whitespace/flag/escaped-&/rg--pre bypasses while allowing genuine read-only inspection:
             for (const bad of [
               "ls 'a\\' && rm -rf /tmp/foo", "ls \"a\\\\\" && rm -rf /tmp/foo", "git  branch -D main",
               "git branch \"--all --list\"", "git  diff --output=out.patch", "git log --output=out.txt",
               "find . '-delete'", "find . \"-d\"\"elete\"", "find . -fprint evil.txt",
-              "sort -uo out.txt in.txt", "uniq in.txt out.txt", "ls 'unclosed",
+              "sort -uo out.txt in.txt", "sort --compress-program=sh in.txt", "uniq in.txt out.txt",
+              "true a\\&& echo PWNED", "rg --pre ./evil.sh foo", "ls 'unclosed",
             ]) {
               expect(isReadOnlyInspectionBash("bash", { command: bad })).toBe(false);
             }

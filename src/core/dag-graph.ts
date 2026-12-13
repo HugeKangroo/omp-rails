@@ -245,14 +245,34 @@ export function findSupersededSiblings(readyStep: StepState, steps: readonly Ste
     .filter((d): d is StepState => Boolean(d && !d.supersededByFirstPass && d.status !== "skipped"));
 }
 
+const effectiveDepsOf = (s: StepState): readonly string[] =>
+  s.join === "first_pass" && s.winnerStepId ? [s.winnerStepId] : s.dependsOn;
+
 function pruneDominatedSteps(candidates: readonly StepState[], byId: ReadonlyMap<string, StepState>): StepState[] {
   if (candidates.length <= 1) return [...candidates];
   const covered = new Set<string>();
   for (const s of candidates) {
-    const anc = collectEffectiveAncestorIds(s.dependsOn, byId);
+    const anc = collectEffectiveAncestorIds(effectiveDepsOf(s), byId);
     for (const other of candidates) if (other.id !== s.id && anc.has(other.id)) covered.add(other.id);
   }
   return candidates.filter((s) => !covered.has(s.id));
+}
+
+export function findTerminalModeIds(steps: ReadonlyArray<{ id: string; mode: string; dependsOn?: readonly string[] }>, modes: ReadonlySet<string>): Set<string> {
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const hasDesc = new Set<string>();
+  for (const s of steps) {
+    if (!modes.has(s.mode)) continue;
+    const seen = new Set<string>(), stack = [...(s.dependsOn ?? [])];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (seen.has(id)) continue;
+      seen.add(id); hasDesc.add(id);
+      const node = byId.get(id);
+      if (node?.dependsOn?.length) stack.push(...node.dependsOn);
+    }
+  }
+  return new Set(steps.filter((s) => modes.has(s.mode) && !hasDesc.has(s.id)).map((s) => s.id));
 }
 
 export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepState[]): StepState[] {
@@ -279,25 +299,33 @@ export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepS
   return pruneDominatedSteps(result, byId);
 }
 
-export function findCommonWriteAncestorRef(
+export function resolveCommonWriteAncestor(
   steps: readonly StepState[], leftSteps: StepState | readonly StepState[], rightStep: StepState,
-): string | undefined {
+): { ref?: string; ambiguous?: boolean } {
   const byId = new Map(steps.map((s) => [s.id, s]));
   const leftList = Array.isArray(leftSteps) ? leftSteps : [leftSteps];
   const ancL = new Map<string, number>();
   for (const s of leftList) {
     ancL.set(s.id, 0);
-    for (const [id, d] of collectEffectiveAncestorIds(s.dependsOn, byId)) {
+    for (const [id, d] of collectEffectiveAncestorIds(effectiveDepsOf(s), byId)) {
       if (!ancL.has(id) || d < ancL.get(id)!) ancL.set(id, d);
     }
   }
-  const ancR = collectEffectiveAncestorIds(rightStep.dependsOn, byId);
+  const ancR = collectEffectiveAncestorIds(effectiveDepsOf(rightStep), byId);
   ancR.set(rightStep.id, 0);
   const common = steps.filter((s) => ancL.has(s.id) && ancR.has(s.id) && s.status === "passed" && Boolean(s.commitSha) && !s.supersededByFirstPass);
-  if (common.length === 0) return undefined;
+  if (common.length === 0) return {};
   const top = pruneDominatedSteps(common, byId)
     .sort((a, b) => ((ancL.get(a.id)! + ancR.get(a.id)!) - (ancL.get(b.id)! + ancR.get(b.id)!)) || a.id.localeCompare(b.id));
-  return top[0]?.commitSha;
+  if (top.length > 1) return { ambiguous: true };
+  return { ref: top[0]?.commitSha };
+}
+
+export function findCommonWriteAncestorRef(
+  steps: readonly StepState[], leftSteps: StepState | readonly StepState[], rightStep: StepState,
+): string | undefined {
+  const res = resolveCommonWriteAncestor(steps, leftSteps, rightStep);
+  return res.ambiguous ? undefined : res.ref;
 }
 
 export function collectTerminalWriteSteps(steps: readonly StepState[]): StepState[] {

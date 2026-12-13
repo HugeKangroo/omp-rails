@@ -3,21 +3,22 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { collectUpstreamWriteSteps } from "../../src/core/dag-graph.ts";
+import { collectUpstreamWriteSteps, findCommonWriteAncestorRef, resolveCommonWriteAncestor } from "../../src/core/dag-graph.ts";
 import { inspectChangedGovernance } from "../../src/core/doc-governance.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
 import {
   captureCowManifest, COW_MAX_FILES, cowCheckBaselineDrift, cowFindUnresolvedConflicts,
-  loadCowIgnoreGlobs, resolveCowTargetRoot,
+  cowSnapshotExists, isValidCowSnapRef, loadCowIgnoreGlobs, resolveCowTargetRoot,
 } from "../../src/runner/cow-manifest.ts";
 import { capturePreApplyBackups, readUndoRecordRaw, restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
 import {
   cowCaptureBaseline, cowCreateWorkspace, cowListPendingConflictMarkers, cowRemoveWorkspace,
-  resolveCowProjectCacheBase,
+  isAllowedCowCacheDir, resolveCowProjectCacheBase,
 } from "../../src/runner/native-cow.ts";
 import { loadActiveRun, RUN_SCHEMA_VERSION, runStateFilePath } from "../../src/runner/run-lock.ts";
+import { resolveDisplayArtifactPaths } from "../../src/runner/run-store.ts";
 import { probeWorkspace } from "../../src/runner/workspace-driver.ts";
 
 describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
@@ -440,7 +441,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         writeFileSync(path.join(gitSubRepo, "apps", "web", "public", "guide.md"), "v1\n");
         symlinkSync("apps/web/public/guide.md", path.join(gitSubRepo, "AGENTS.md"));
         writeFileSync(path.join(gitSubRepo, ".omp", "plugin-overrides.json"), JSON.stringify({
-          settings: { "omp-rails": { fastVerifyCommands: [{ id: "scope-check", command: "grep -q v2 guide.md", when: ["apps/web/public/**/*.md"] }] } },
+          settings: { "omp-rails": { fastVerifyCommands: [{ id: "scope-check", command: "grep -q v2 apps/web/public/guide.md", when: ["apps/web/public/**/*.md"] }] } },
         }));
         execFileSync("git", ["add", "-A"], { cwd: gitSubRepo, env: gEnv });
         execFileSync("git", ["commit", "-m", "init"], { cwd: gitSubRepo, env: gEnv });
@@ -855,6 +856,184 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
       rmSync(dir, { recursive: true, force: true });
       rmSync(victim, { recursive: true, force: true });
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("closes 65ee57b re-review 7 gaps + GPT R1/R2/R3/R8: relative cacheDir, snapRef, first_pass LCA, live targetRoot symlink, mode merge, >2MB mtime edit, abs symlink, sealed preview, scopeDir verify/ignored & zero-diff extend", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-gptr-proj-"));
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-gptr-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    try {
+      // 65ee57b P0 + P1-1: relative cacheDir rejected; CoW snapRef traversal rejected; Git external worktreePath rejected:
+      expect(isAllowedCowCacheDir("0123456789ab/run-1")).toBe(false);
+      expect(isAllowedCowCacheDir("./0123456789ab/run-1")).toBe(false);
+      expect(isValidCowSnapRef("cow-base")).toBe(true);
+      expect(isValidCowSnapRef("cow-1234abcd")).toBe(true);
+      expect(isValidCowSnapRef("../../evil")).toBe(false);
+      expect(cowSnapshotExists(cacheRoot, "../../evil")).toBe(false);
+      mkdirSync(path.join(dir, ".omp-rails"), { recursive: true });
+      writeFileSync(runStateFilePath(dir), JSON.stringify({
+        schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "run-git-ext", cwd: dir, goal: "g", isGitRepo: true,
+        status: "paused", steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "paused", worktreePath: tmpdir(), attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+        spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 1,
+      }));
+      expect(loadActiveRun(dir)).toBeNull();
+      rmSync(runStateFilePath(dir), { force: true });
+
+      // 65ee57b P1-2 + P2-2: first_pass winnerStepId respected in upstream/LCA pruning; multi-LCA reports ambiguous:
+      const mkStep = (id: string, deps: string[], extra: Record<string, unknown> = {}) => ({
+        id, title: id, goal: id, mode: "write" as const, dependsOn: deps, join: "all" as const, status: "passed" as const,
+        attempt: 1, commitSha: `cow-0000000${id.slice(-1)}`, changedFiles: [], verifyRuns: [], spentUsd: 0, ...extra,
+      });
+      const fpSteps = [
+        mkStep("s1", [], { commitSha: "cow-00000001" }),
+        mkStep("s2", [], { commitSha: "cow-00000002" }),
+        mkStep("s3", ["s1", "s2"], { join: "first_pass", winnerStepId: "s1", commitSha: "cow-00000003" }),
+        mkStep("s4", ["s2", "s3"], { status: "pending", commitSha: undefined }),
+        mkStep("s5", ["s2"], { commitSha: "cow-00000005" }),
+      ];
+      expect(collectUpstreamWriteSteps(fpSteps[3]!, fpSteps).map((s) => s.id).sort()).toEqual(["s2", "s3"]);
+      expect(findCommonWriteAncestorRef(fpSteps, [fpSteps[2]!], fpSteps[4]!)).toBeUndefined();
+      const ccSteps = [
+        mkStep("a", [], { commitSha: "cow-aaaa0001" }),
+        mkStep("b", [], { commitSha: "cow-bbbb0002" }),
+        mkStep("c", ["a", "b"], { commitSha: "cow-cccc0003" }),
+        mkStep("d", ["a"], { commitSha: "cow-dddd0004" }),
+        mkStep("e", ["b"], { commitSha: "cow-eeee0005" }),
+      ];
+      expect(resolveCommonWriteAncestor(ccSteps, [ccSteps[3]!, ccSteps[4]!], ccSteps[2]!).ambiguous).toBe(true);
+
+      // 65ee57b P1-3: live in-workspace symlink targetRoot (sub -> other or sub -> .) rejected by restoreLastApplyUndo:
+      mkdirSync(path.join(dir, "other"), { recursive: true });
+      symlinkSync("./other", path.join(dir, "sub-link"));
+      writeFileSync(path.join(dir, ".omp-rails", "last-apply-undo.json"), JSON.stringify({
+        version: 2, runId: "run-live-link", appliedAt: Date.now(), targetRoot: path.join(dir, "sub-link"),
+        files: [{ relPath: "x.txt", existed: true, contentBase64: Buffer.from("pwn").toString("base64"), after: { exists: false } }],
+      }));
+      expect(restoreLastApplyUndo(dir).ok).toBe(false);
+      expect(existsSync(path.join(dir, "other", "x.txt"))).toBe(false);
+      rmSync(path.join(dir, ".omp-rails", "last-apply-undo.json"), { force: true });
+
+      // GPT R1 + R2: 2 MiB + 1 same-mtime edit inside step detected; absolute in-root symlink isolated to clone; 3-way mode merge keeps 0o755; sealed SVG preview stays early; pre-existing empty dir preserved on undo:
+      const bigFile = path.join(dir, "asset.bin");
+      const oldDate = new Date(Date.now() - 120_000);
+      writeFileSync(bigFile, Buffer.alloc(2 * 1024 * 1024 + 1, 0x41));
+      utimesSync(bigFile, oldDate, oldDate);
+      writeFileSync(path.join(dir, "doc.txt"), "host-v1\n");
+      symlinkSync(path.join(dir, "doc.txt"), path.join(dir, "alias.txt"));
+      writeFileSync(path.join(dir, "run.sh"), "line1\nline2\n");
+      chmodSync(path.join(dir, "run.sh"), 0o644);
+      mkdirSync(path.join(dir, "keep-empty"), { recursive: true });
+      const sIso = new DagScheduler();
+      sIso.startRun({
+        cwd: dir, goal: "R1/R2 combined invariants",
+        steps: [
+          { id: "m1", title: "M1", goal: "Edit big+alias+svg+empty+script", mode: "write", review: false },
+          { id: "m2", title: "M2", goal: "Chmod script", mode: "write", review: false },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, workDir }) => {
+            if (step.id === "m1") {
+              const p = path.join(workDir, "asset.bin");
+              writeFileSync(p, Buffer.alloc(2 * 1024 * 1024 + 1, 0x42));
+              utimesSync(p, oldDate, oldDate);
+              writeFileSync(path.join(workDir, "alias.txt"), "cloned-v2\n");
+              expect(readFileSync(path.join(dir, "doc.txt"), "utf8")).toBe("host-v1\n");
+              writeFileSync(path.join(workDir, "preview.svg"), "<svg>early</svg>");
+              writeFileSync(path.join(workDir, "keep-empty", "temp.txt"), "x\n");
+              writeFileSync(path.join(workDir, "run.sh"), "line1-mod\nline2\n");
+              return { outcome: "done" as const, assistantText: "created `preview.svg`", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            }
+            chmodSync(path.join(workDir, "run.sh"), 0o755);
+            return { outcome: "done" as const, assistantText: "chmod", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sIso.waitForIdle();
+      expect(sIso.getRun()!.status).toBe("ready_to_apply");
+      // Mutate step worktree SVG after sealing; sealed display artifact path must still read "early":
+      writeFileSync(path.join(sIso.getRun()!.steps[0]!.worktreePath!, "preview.svg"), "<svg>later</svg>");
+      const sealedPaths = resolveDisplayArtifactPaths(sIso.getRun()!, sIso.getRun()!.steps[0]!, ["preview.svg"]);
+      const absMatch = /\((.+)\)$/.exec(sealedPaths[0] ?? "");
+      expect(absMatch && readFileSync(absMatch[1]!, "utf8")).toBe("<svg>early</svg>");
+      expect(sIso.applyChanges(true).ok).toBe(true);
+      expect(readFileSync(bigFile)[0]).toBe(0x42);
+      expect(readFileSync(path.join(dir, "doc.txt"), "utf8")).toBe("cloned-v2\n");
+      expect(statSync(path.join(dir, "run.sh")).mode & 0o777).toBe(0o755);
+      expect(sIso.undoLastApply(dir).ok).toBe(true);
+      expect(existsSync(path.join(dir, "keep-empty"))).toBe(true);
+      expect(existsSync(path.join(dir, "keep-empty", "temp.txt"))).toBe(false);
+
+      // GPT R3: scopeDir project-root fastVerify rejects missing HEADER (instead of silently passing), and ignored-dir-only write (dist/doc.txt) fails instead of completing empty:
+      const r3Dir = mkdtempSync(path.join(tmpdir(), "rails-v2-gptr3-"));
+      try {
+        mkdirSync(path.join(r3Dir, "assets"), { recursive: true });
+        mkdirSync(path.join(r3Dir, ".omp"), { recursive: true });
+        writeFileSync(path.join(r3Dir, ".omp", "plugin-overrides.json"), JSON.stringify({
+          settings: { "omp-rails": { fastVerifyCommands: [{ id: "hdr", command: "test ! -f assets/guide.txt || grep -q HEADER assets/guide.txt", when: ["assets/**"] }] } },
+        }));
+        const sR3Fail = new DagScheduler();
+        sR3Fail.startRun({
+          cwd: r3Dir, scopeDir: "assets", goal: "Missing header", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+          runtime: { isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "guide.txt"), "no-hdr\n"); return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+        });
+        await sR3Fail.waitForIdle();
+        expect(sR3Fail.getRun()!.status).toBe("failed");
+        await sR3Fail.discardRun();
+
+        const sIgn = new DagScheduler();
+        sIgn.startRun({
+          cwd: r3Dir, goal: "Ignored dist only", steps: [{ id: "w", title: "W", goal: "W", mode: "write", verify: ["test -s dist/doc.txt"], review: false }],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ workDir }) => {
+              mkdirSync(path.join(workDir, "dist"), { recursive: true });
+              writeFileSync(path.join(workDir, "dist", "doc.txt"), "hidden\n");
+              return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sIgn.waitForIdle();
+        expect(sIgn.getRun()!.status).toBe("failed");
+        expect(sIgn.getRun()!.steps[0]!.error).toContain("被忽略规则排除");
+      } finally { rmSync(r3Dir, { recursive: true, force: true }); }
+
+      // GPT R8: duplicate step ID does NOT leak CoW baseline; zero-diff completed CoW run cleanly rebuilds baseline on extendRun:
+      const r8Dir = mkdtempSync(path.join(tmpdir(), "rails-v2-gptr8-"));
+      try {
+        writeFileSync(path.join(r8Dir, "a.txt"), "v1\n");
+        const sDup = new DagScheduler();
+        expect(() => sDup.startRun({
+          cwd: r8Dir, goal: "Dup IDs",
+          steps: [{ id: "x", title: "X1", goal: "X1", mode: "write" }, { id: "x", title: "X2", goal: "X2", mode: "write" }],
+          runtime: { isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } },
+        })).toThrow();
+        expect(existsSync(resolveCowProjectCacheBase(r8Dir))).toBe(false);
+
+        const sZero = new DagScheduler();
+        const zRt = {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+          executeTurn: async ({ step, workDir }: any) => {
+            if (step.id === "w2") writeFileSync(path.join(workDir, "b.txt"), "added\n");
+            return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        };
+        sZero.startRun({ cwd: r8Dir, goal: "Zero diff then extend", steps: [{ id: "w1", title: "W1", goal: "No edit", mode: "write", review: false }], runtime: zRt });
+        await sZero.waitForIdle();
+        expect(sZero.getRun()!.status).toBe("completed");
+        sZero.extendRun([{ id: "w2", title: "W2", goal: "Add b.txt", mode: "write", dependsOn: ["w1"], review: false }], zRt);
+        await sZero.waitForIdle();
+        expect(sZero.getRun()!.status).toBe("ready_to_apply");
+        expect(sZero.applyChanges(true).ok).toBe(true);
+        expect(readFileSync(path.join(r8Dir, "b.txt"), "utf8")).toBe("added\n");
+      } finally { rmSync(r8Dir, { recursive: true, force: true }); }
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(dir, { recursive: true, force: true });
       rmSync(cacheRoot, { recursive: true, force: true });
     }
   });

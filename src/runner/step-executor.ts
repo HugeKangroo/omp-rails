@@ -20,99 +20,69 @@ let activeChildCreates = 0;
 let savedChildReentryEnv: string | undefined;
 
 export function isRecursiveExtensionReentry(rawPi: any): boolean {
-  if (activeChildCreates > 0 || process.env[CHILD_REENTRY_ENV] === "1") return true;
-  if (typeof rawPi?.taskDepth === "number" && rawPi.taskDepth > 0) return true;
-  const agentId = typeof rawPi?.agentId === "string"
-    ? rawPi.agentId
-    : (typeof rawPi?.pi?.agentId === "string" ? rawPi.pi.agentId : "");
+  if (activeChildCreates > 0 || process.env[CHILD_REENTRY_ENV] === "1" || (typeof rawPi?.taskDepth === "number" && rawPi.taskDepth > 0)) return true;
+  const agentId = typeof rawPi?.agentId === "string" ? rawPi.agentId : (typeof rawPi?.pi?.agentId === "string" ? rawPi.pi.agentId : "");
   return agentId.startsWith("rails-v2-");
 }
 
 async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
   if (activeChildCreates === 0) savedChildReentryEnv = process.env[CHILD_REENTRY_ENV];
-  activeChildCreates += 1;
-  process.env[CHILD_REENTRY_ENV] = "1";
-  try {
-    return await fn();
-  } finally {
+  activeChildCreates += 1; process.env[CHILD_REENTRY_ENV] = "1";
+  try { return await fn(); } finally {
     activeChildCreates -= 1;
     if (activeChildCreates === 0) {
-      if (savedChildReentryEnv === undefined) delete process.env[CHILD_REENTRY_ENV];
-      else process.env[CHILD_REENTRY_ENV] = savedChildReentryEnv;
+      if (savedChildReentryEnv === undefined) delete process.env[CHILD_REENTRY_ENV]; else process.env[CHILD_REENTRY_ENV] = savedChildReentryEnv;
       savedChildReentryEnv = undefined;
     }
   }
 }
 
-export async function resolveNativeAgentSpec(input: {
-  pi: any; cwd: string; isProjectTrusted: boolean; agentName?: string; projectOnly?: boolean;
-}): Promise<DiscoveredAgentSpec | null> {
+export async function resolveNativeAgentSpec(input: { pi: any; cwd: string; isProjectTrusted: boolean; agentName?: string; projectOnly?: boolean }): Promise<DiscoveredAgentSpec | null> {
   if (!input.agentName?.trim() || typeof input.pi?.pi?.discoverAgents !== "function") return null;
   try {
     const discovered = await input.pi.pi.discoverAgents(input.cwd);
     const list: DiscoveredAgentSpec[] = Array.isArray(discovered?.agents) ? discovered.agents : [];
-    const target = input.agentName.trim().toLowerCase();
-    const match = list.find((a) => a?.name?.toLowerCase() === target);
-    if (input.projectOnly) {
-      return match && match.source === "project" && input.isProjectTrusted ? match : null;
-    }
+    const target = input.agentName.trim().toLowerCase(), match = list.find((a) => a?.name?.toLowerCase() === target);
+    if (input.projectOnly) return match && match.source === "project" && input.isProjectTrusted ? match : null;
     if (!match) return null;
     if (!input.isProjectTrusted && match.source === "project") {
       const rawBundled = input.pi?.pi?.BUNDLED_AGENTS;
-      const resolvedBundled = typeof rawBundled === "function" ? rawBundled() : rawBundled;
-      const bundled: DiscoveredAgentSpec[] = Array.isArray(resolvedBundled) ? resolvedBundled : [];
-      return bundled.find((a) => a?.name?.toLowerCase() === target) ?? null;
+      const bundled = typeof rawBundled === "function" ? rawBundled() : rawBundled;
+      return Array.isArray(bundled) ? (bundled as DiscoveredAgentSpec[]).find((a) => a?.name?.toLowerCase() === target) ?? null : null;
     }
     return match;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 export function buildIsolatedChildSettings(pi: any): unknown {
   const base = pi?.pi?.settings;
   if (!base || typeof base !== "object") return undefined;
   const overrides = { "memory.backend": "off", "autolearn.enabled": false, "advisor.enabled": false };
-  if (typeof pi?.pi?.createSubagentSettings === "function") {
-    try { return pi.pi.createSubagentSettings(base, overrides); } catch (err) { void err; }
-  }
-  if (typeof base.overlay === "function") {
-    try { return base.overlay(overrides, { derived: true }); } catch (err) { void err; }
-  }
+  if (typeof pi?.pi?.createSubagentSettings === "function") { try { return pi.pi.createSubagentSettings(base, overrides); } catch (err) { void err; } }
+  if (typeof base.overlay === "function") { try { return base.overlay(overrides, { derived: true }); } catch (err) { void err; } }
   return undefined;
 }
 
 function extractMessageText(m: any): string {
   if (!m) return "";
   if (typeof m.content === "string") return m.content.trim();
-  if (Array.isArray(m.content)) {
-    return m.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n").trim();
-  }
-  return "";
+  return Array.isArray(m.content) ? m.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n").trim() : "";
 }
 
 function getLastMessageIndices(messages: readonly any[]): { lastAssistantIdx: number; lastToolResultIdx: number } {
-  let lastAssistantIdx = -1;
-  let lastToolResultIdx = -1;
+  let lastAssistantIdx = -1, lastToolResultIdx = -1;
   for (let i = 0; i < messages.length; i += 1) {
     const role = messages[i]?.role;
-    if (role === "assistant") lastAssistantIdx = i;
-    else if (role === "toolResult" || role === "tool") lastToolResultIdx = i;
+    if (role === "assistant") lastAssistantIdx = i; else if (role === "toolResult" || role === "tool") lastToolResultIdx = i;
   }
   return { lastAssistantIdx, lastToolResultIdx };
 }
 
 function sumSessionUsage(messages: readonly any[]): UsageSummary {
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let costUsd = 0;
+  let inputTokens = 0, outputTokens = 0, costUsd = 0;
   for (const m of messages) {
-    if (m?.role !== "assistant") continue;
-    const u = normalizeUsageSummary(m.usage);
-    if (!u) continue;
-    inputTokens += u.inputTokens;
-    outputTokens += u.outputTokens;
-    costUsd += u.costUsd;
+    const u = m?.role === "assistant" ? normalizeUsageSummary(m.usage) : null;
+    if (u) { inputTokens += u.inputTokens; outputTokens += u.outputTokens; costUsd += u.costUsd; }
   }
   return { inputTokens, outputTokens, costUsd };
 }
@@ -169,22 +139,12 @@ const ELIDED_READ_RE = /\b\d+\s*ln\s+elided\b|\[\s*\d+\s+lines?\s+(?:omitted|eli
 
 function extractRawContentText(content: unknown): string {
   if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
-  }
-  return "";
+  return Array.isArray(content) ? content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n") : "";
 }
 
 export function sanitizeReceiptText(raw: string, maxChars = 600): string {
-  const cleaned = cleanToolResultText(raw)
-    .replace(RECEIPT_JSON_SECRET_RE, "$1[REDACTED]$2")
-    .replace(RECEIPT_SECRET_RE, "$1[REDACTED]")
-    .trim();
+  const cleaned = cleanToolResultText(raw).replace(RECEIPT_JSON_SECRET_RE, "$1[REDACTED]$2").replace(RECEIPT_SECRET_RE, "$1[REDACTED]").trim();
   return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned;
-}
-
-function sanitizeReceiptSnippet(content: unknown): string {
-  return sanitizeReceiptText(extractRawContentText(content), 600);
 }
 
 function isFullCurrentRead(ev: any): boolean {
@@ -212,7 +172,7 @@ function observeChildToolSideEffects(
     }
   }
   if (onExternalSideEffect && mode === "action" && isExternalSideEffectTool(pi, rawName, ev?.input)) {
-    const snippet = sanitizeReceiptSnippet(ev?.content);
+    const snippet = sanitizeReceiptText(extractRawContentText(ev?.content), 600);
     onExternalSideEffect({ toolName: rawName, phase: "result", ...(snippet ? { receipt: snippet } : {}) });
   }
 }
@@ -363,15 +323,12 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     try {
       input.onActivity?.(`${input.step.title}: 运行中`);
       await childSession.prompt(buildStepUserPrompt(input));
-    } finally {
-      unsubscribe?.();
-    }
-
-    const messages: any[] = Array.isArray(childSession?.messages) ? childSession.messages : [];
-    return classifyTurnOutcome(messages, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), readPaths: [...readPaths], hadExternalSideEffect });
+    } finally { unsubscribe?.(); }
+    const msgs = Array.isArray(childSession?.messages) ? childSession.messages : [];
+    return classifyTurnOutcome(msgs, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), readPaths: [...readPaths], hadExternalSideEffect });
   } catch (err) {
-    const messages: any[] = Array.isArray(childSession?.messages) ? childSession.messages : [];
-    return classifyTurnOutcome(messages, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), thrownErr: err, readPaths: [...readPaths], hadExternalSideEffect });
+    const msgs = Array.isArray(childSession?.messages) ? childSession.messages : [];
+    return classifyTurnOutcome(msgs, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), thrownErr: err, readPaths: [...readPaths], hadExternalSideEffect });
   } finally {
     input.signal?.removeEventListener("abort", onAbort);
     try { await childSession?.dispose?.(); } catch (disposeErr) { void disposeErr; }

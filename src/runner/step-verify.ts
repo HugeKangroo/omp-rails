@@ -90,16 +90,17 @@ async function runStepBlindReviewGate(input: {
     runGoal: run.goal, runContext: run.context, upstreamDeliverables,
     signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
   };
-  const remainingBudgetUsd = run.maxCostUsd > 0 ? Math.max(0, run.maxCostUsd - run.spentUsd) : undefined;
+  let billed = false;
+  const onUsage = (u: UsageSummary): void => { billed = true; step.spentUsd += u.costUsd; run.spentUsd += u.costUsd; };
   const rev = runtime.reviewStep
     ? await runtime.reviewStep(common)
     : await runBlindReview({
         ...common, pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings,
-        launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted, verifyRuns: step.verifyRuns, remainingBudgetUsd,
+        launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted, verifyRuns: step.verifyRuns,
+        isBudgetExhausted: () => isBudgetExceeded(run), onUsage,
       });
   step.reviewResult = rev.result;
-  step.spentUsd += rev.usage.costUsd;
-  run.spentUsd += rev.usage.costUsd;
+  if (!billed) { step.spentUsd += rev.usage.costUsd; run.spentUsd += rev.usage.costUsd; }
   if (isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
   if (rev.budgetPaused) return { passed: false, feedback: "", budgetPaused: true };
   if (!rev.result.passed) {
@@ -111,14 +112,14 @@ async function runStepBlindReviewGate(input: {
 async function runStepVerifyPhase(
   run: RunState, runtime: SchedulerRuntime, step: StepState, workDir: string,
   changedFiles: readonly string[], projectRules: boolean, signal: AbortSignal, lane?: AgentLaneCallbacks,
-  verifySnap?: VerifyConfigSnapshot,
+  verifySnap?: VerifyConfigSnapshot, projectCwd?: string,
 ): Promise<StepGateOutcome | null> {
   lane?.setActivity(`${step.title}: ${projectRules ? "机械校验中" : "校验中"}`);
   const configCwd = run.launchCwd ?? run.cwd;
   const verifyRes = runtime.verifyStep
     ? await runtime.verifyStep({ cwd: workDir, configCwd, changedFiles, extraCommands: step.verify, signal })
     : await runFastVerifyChecks({
-        cwd: workDir, configCwd, isProjectTrusted: runtime.isProjectTrusted,
+        cwd: workDir, ...(projectCwd ? { projectCwd } : {}), configCwd, isProjectTrusted: runtime.isProjectTrusted,
         changedFiles, ...(projectRules ? (verifySnap ? { rules: verifySnap.rules, configError: verifySnap.error } : {}) : { rules: [] }),
         extraCommands: step.verify, signal,
       });
@@ -148,14 +149,16 @@ export async function verifyAndReviewDeliverableStep(
   }
   step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
   if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir, repoRoot: run.cwd })) {
-    return runStepBlindReviewGate({ run, runtime, effectiveSettings, step, workDir, diffStat: "", diffPatch: "", workerOutput, upstreamDeliverables, signal, lane });
+    const revGate = await runStepBlindReviewGate({ run, runtime, effectiveSettings, step, workDir, diffStat: "", diffPatch: "", workerOutput, upstreamDeliverables, signal, lane });
+    if (!revGate.passed) return revGate;
   }
   if (!verifiedOutcome && step.mode === "action" && step.externalOutcomeUnconfirmed === true) {
     return {
       passed: false, feedback: "",
       needsDecision: {
+        kind: "unconfirmed_action",
         question: "上一次外部操作在中途中断且结果尚未经自动校验确认，请先核对外部系统实际状态后再决定如何收尾。",
-        options: ["已人工核实完成", "取消本次任务"], askedAt: Date.now(),
+        options: ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"], askedAt: Date.now(),
       },
     };
   }
@@ -180,20 +183,19 @@ export async function verifyAndReviewWriteStep(
   if (changedFiles.length === 0 && newIgnored.length > 0) {
     return {
       passed: false,
-      feedback: `工作树中产生了被 .gitignore 忽略的文件（${newIgnored.join(", ")}），但未产生任何可提交的 Git 变更，无法纳入隔离交付。请检查目标路径或向用户说明忽略规则冲突，切勿强制跟踪敏感文件。`,
+      feedback: `工作区中产生了被 .gitignore 忽略的文件或被忽略规则排除的文件（${newIgnored.join(", ")}），未产生任何可纳入隔离交付的改动。请将交付物输出到非忽略目录或向用户说明忽略规则冲突，切勿静默交付空结果。`,
     };
   }
-  let cleanWt: { worktreePath: string; branchName: string } | null = null;
+  let cleanWt: { worktreePath: string; branchName: string; stageRoot?: string } | null = null;
   let verifyDir = workDir;
   if (changedFiles.length > 0 && step.commitSha) {
-    const wt = createInternalWorkspace(run, "clean", step.commitSha, step.id);
-    cleanWt = { worktreePath: wt.worktreePath, branchName: wt.branchName };
-    verifyDir = wt.worktreePath;
+    cleanWt = createInternalWorkspace(run, "clean", step.commitSha, step.id);
+    verifyDir = cleanWt.worktreePath;
   }
   const projectChangedFiles = toProjectRelPaths(run, changedFiles);
   const verifySnap = snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, step.verify);
   try {
-    const failed = await runStepVerifyPhase(run, runtime, step, verifyDir, projectChangedFiles, true, signal, lane, verifySnap);
+    const failed = await runStepVerifyPhase(run, runtime, step, verifyDir, projectChangedFiles, true, signal, lane, verifySnap, cleanWt?.stageRoot);
     if (failed) {
       if (cleanWt && newIgnored.length > 0 && !failed.aborted && failed.feedback) {
         failed.feedback += `\n（注意：工作树新增了被 .gitignore 忽略且不会随写回交付的文件：${newIgnored.join(", ")}，校验已在干净候选树中执行）`;
@@ -224,6 +226,6 @@ export async function verifyAndReviewWriteStep(
     step.conflictFiles = undefined;
     return { passed: true, feedback: "" };
   } finally {
-    if (cleanWt) removeWorkspaceHandle(run, cleanWt.worktreePath, cleanWt.branchName);
+    if (cleanWt) removeWorkspaceHandle(run, cleanWt.stageRoot ?? cleanWt.worktreePath, cleanWt.branchName);
   }
 }

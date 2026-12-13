@@ -43,6 +43,7 @@ export function extractDirectWritePaths(ev: any): string[] {
   };
   add(inp.path); add(inp.file_path);
   for (const list of [inp.paths, inp.files]) if (Array.isArray(list)) for (const p of list) add(p);
+  if (out.size > 0) return [...out];
   for (const blob of [inp.input, inp.patch, inp.diff]) {
     if (typeof blob !== "string") continue;
     for (const m of blob.matchAll(/^@@:(?:open|create|delete|move|rename|write)\s+(.+)$/gm)) for (const seg of m[1]!.split(/\s*->\s*/)) add(seg);
@@ -58,9 +59,12 @@ function appendCoordinatorNotice(content: unknown, notice: string): unknown[] | 
   return typeof last?.text === "string" && last.text.includes(COORD_NUDGE_TAG) ? undefined : [...content, { type: "text", text: notice }];
 }
 
-function formatHardCutReason(kind: "multi_file" | "substantive_cap", count: number): string {
+function formatHardCutReason(kind: "multi_file" | "substantive_cap", count: number, editedCount: number): string {
   const detail = kind === "multi_file" ? `已超过伴随模式单文件直改上限（涉及 ${count} 个本地文件）` : `已在主会话连续执行 ${count} 次非只读实质操作`;
-  return `${COORD_NUDGE_TAG} ${detail}，已自动硬切至后台隔离流水线（Git 与非 Git 目录均完整支持隔离写、联网、浏览器、MCP 与零历史盲审）。`
+  const handoff = editedCount > 0
+    ? `本次操作已拦截且尚未启动后台计划；此前已直接修改的 ${editedCount} 个本地文件仍保留在当前目录（不在后续后台撤回范围内；Git 仓后台从已提交基线起步看不到未提交改动）。`
+    : "本次操作已拦截且尚未启动后台计划（Git 与非 Git 目录均支持隔离写、联网、浏览器、MCP 与零历史盲审）。";
+  return `${COORD_NUDGE_TAG} ${detail}。${handoff}`
     + '请改用 dag_run（改文件用 template="implement"，外部/浏览器/本地复算用 template="action"，并附清晰 acceptance）；切勿继续在主会话拆步代办。';
 }
 
@@ -104,19 +108,37 @@ export function createAssistDelegationGuard(pi: any) {
   const beforeToolCall = (k: string, ev: any, cwd: string, getCanWrite: () => boolean): { block: true; reason: string } | undefined => {
     reset(k);
     const toolName = String(ev?.toolName ?? "");
-    if (!toolName || isHarnessToolCall(toolName, ev) || usedHarness || isReadOnlyAssistCall(pi, toolName, ev) || !getCanWrite()) return undefined;
+    if (!toolName || isHarnessToolCall(toolName, ev) || isReadOnlyAssistCall(pi, toolName, ev) || !getCanWrite()) return undefined;
     const isMut = LOCAL_FILE_MUTATE_TOOLS.has(toolName.toLowerCase());
+    if (!isMut && usedHarness) return undefined;
     const incoming = isMut ? extractDirectWritePaths(ev).map((p) => path.resolve(cwd, p)) : [];
     if (isMut) {
       const union = new Set<string>([...editedPaths, ...[...inFlightEdits.values()].flat(), ...anonInFlight.flat(), ...incoming]);
-      if (union.size > 1) return { block: true, reason: formatHardCutReason("multi_file", union.size) };
+      if (union.size > 1) return { block: true, reason: formatHardCutReason("multi_file", union.size, editedPaths.size) };
     }
     const activeSub = substantiveCalls + inFlightSubIds.size + anonInFlightSub;
-    if (activeSub >= ROUTE_A_HARD_CALLS - 1) return { block: true, reason: formatHardCutReason("substantive_cap", activeSub + 1) };
+    if (!usedHarness && activeSub >= ROUTE_A_HARD_CALLS - 1) return { block: true, reason: formatHardCutReason("substantive_cap", activeSub + 1, editedPaths.size) };
     const id = callIdOf(ev);
     if (id) inFlightSubIds.add(id); else anonInFlightSub += 1;
     if (isMut) { if (id) inFlightEdits.set(id, incoming); else anonInFlight.push(incoming); }
     return undefined;
+  };
+
+  const recordResult = (low: string, isMut: boolean, isRo: boolean, failed: boolean, ev: any, cwd: string, getCanWrite: () => boolean): { content: unknown[] } | undefined => {
+    if (isMut && !failed) for (const p of extractDirectWritePaths(ev)) editedPaths.add(path.resolve(cwd, p));
+    if (usedHarness || (isMut && failed)) return undefined;
+    if (low === "web_search") {
+      if (failed || ++webSearchCalls !== 6 || nudgeCount > 0) return undefined;
+      nudgeCount += 1;
+      const next = appendCoordinatorNotice(ev?.content, `${COORD_NUDGE_TAG} 你已连续联网调研 ${webSearchCalls} 次；复杂多源核查请优先派入 dag_run(template="investigate" 或 "swarm_explore") 并附 acceptance。`);
+      return next ? { content: next } : undefined;
+    }
+    if (isRo) return undefined;
+    const notice = pickSoftNotice(getCanWrite(), nudgeCount, editedPaths.size, ++substantiveCalls);
+    if (!notice) return undefined;
+    nudgeCount += 1;
+    const next = appendCoordinatorNotice(ev?.content, notice);
+    return next ? { content: next } : undefined;
   };
 
   const afterToolResult = (k: string, ev: any, cwd: string, getCanWrite: () => boolean): { content: unknown[] } | undefined => {
@@ -124,28 +146,14 @@ export function createAssistDelegationGuard(pi: any) {
     const toolName = String(ev?.toolName ?? "");
     if (!toolName) return undefined;
     const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
-    const unexecuted = isUnexecutedToolResult(details);
-    const failed = ev?.isError === true || unexecuted;
+    const unexecuted = isUnexecutedToolResult(details), failed = ev?.isError === true || unexecuted;
     if (isHarnessToolCall(toolName, ev)) {
       if (!failed && details?.blocked !== true && isDelegatingHarnessCall(toolName, ev) && !isFailedHarnessResultText(ev?.content)) usedHarness = true;
       return undefined;
     }
     const low = toolName.toLowerCase(), isMut = LOCAL_FILE_MUTATE_TOOLS.has(low), isRo = isReadOnlyAssistCall(pi, toolName, ev);
     if (!isRo) release(ev, isMut, unexecuted);
-    if (usedHarness || failed) return undefined;
-    if (low === "web_search") {
-      if (++webSearchCalls !== 6 || nudgeCount > 0) return undefined;
-      nudgeCount += 1;
-      const next = appendCoordinatorNotice(ev?.content, `${COORD_NUDGE_TAG} 你已连续联网调研 ${webSearchCalls} 次；复杂多源核查请优先派入 dag_run(template="investigate" 或 "swarm_explore") 并附 acceptance。`);
-      return next ? { content: next } : undefined;
-    }
-    if (isRo) return undefined;
-    if (isMut) for (const p of extractDirectWritePaths(ev)) editedPaths.add(path.resolve(cwd, p));
-    const notice = pickSoftNotice(getCanWrite(), nudgeCount, editedPaths.size, ++substantiveCalls);
-    if (!notice) return undefined;
-    nudgeCount += 1;
-    const next = appendCoordinatorNotice(ev?.content, notice);
-    return next ? { content: next } : undefined;
+    return unexecuted ? undefined : recordResult(low, isMut, isRo, failed, ev, cwd, getCanWrite);
   };
 
   return { beforeToolCall, afterToolResult };

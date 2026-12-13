@@ -22,7 +22,7 @@ export interface FileFingerprint { exists: boolean; kind?: "file" | "symlink" | 
 export interface UndoFileBackup {
   relPath: string; existed: boolean; isDir?: boolean; isSymlink?: boolean; symlinkTarget?: string;
   mode?: number; contentBase64?: string; blobPath?: string; restoreFromGitBase?: boolean; skippedTooLarge?: boolean;
-  pre?: FileFingerprint; after?: FileFingerprint;
+  keepParentDir?: string; pre?: FileFingerprint; after?: FileFingerprint;
 }
 export interface StaleUndoBlobRef { dir: string; targetRoot?: string; }
 export interface ApplyUndoRecord {
@@ -79,15 +79,15 @@ function isSafeUndoBlobFile(undoBlobDir: string | undefined, blobPath: string): 
 }
 
 function resolveSafeUndoTargetRoot(cwd: string, rawTargetRoot?: string): string | null {
-  const realCwd = safeRealpath(path.resolve(cwd));
+  const absCwd = path.resolve(cwd), realCwd = safeRealpath(absCwd);
   if (!rawTargetRoot) return realCwd;
-  const abs = path.isAbsolute(rawTargetRoot) ? rawTargetRoot : path.resolve(realCwd, rawTargetRoot);
-  const realTarget = safeRealpath(abs);
-  if (realTarget === realCwd) return realCwd;
-  const rel = normalizeRelPath(path.relative(realCwd, realTarget));
-  if (!rel || isProtectedRepoRelPath(rel) || hasSymlinkAncestor(realCwd, rel)) return null;
-  if (safeLstat(path.join(realCwd, rel))?.isSymbolicLink()) return null;
-  const resolved = resolveSafeTargetRealpath(realCwd, rel, realCwd);
+  const abs = path.isAbsolute(rawTargetRoot) ? path.resolve(rawTargetRoot) : path.resolve(realCwd, rawTargetRoot);
+  if (abs === absCwd || abs === realCwd) return realCwd;
+  const relFromReal = normalizeRelPath(path.relative(realCwd, abs)), relFromAbs = normalizeRelPath(path.relative(absCwd, abs));
+  const rawRel = (!relFromReal.startsWith("..") && !path.isAbsolute(relFromReal)) ? relFromReal : relFromAbs;
+  if (!rawRel || rawRel === "." || isProtectedRepoRelPath(rawRel) || hasSymlinkAncestor(realCwd, rawRel)) return null;
+  if (safeLstat(path.join(realCwd, rawRel))?.isSymbolicLink()) return null;
+  const resolved = resolveSafeTargetRealpath(realCwd, rawRel, realCwd);
   return resolved.escapesWorkspace || isProtectedRepoRelPath(resolved.relPath) ? null : resolved.resolvedPath;
 }
 
@@ -159,6 +159,15 @@ function backupLargeFileEntry(
   return { relPath, existed: true, mode, skippedTooLarge: true, pre };
 }
 
+function findDeepestExistingParentDir(cwd: string, relPath: string): string | undefined {
+  let cur = path.posix.dirname(normalizeRelPath(relPath));
+  while (cur && cur !== "." && cur !== "/") {
+    if (safeLstat(path.join(cwd, cur))?.isDirectory()) return cur;
+    cur = path.posix.dirname(cur);
+  }
+  return undefined;
+}
+
 export function capturePreApplyBackups(
   cwd: string, targetFiles: readonly string[], options?: { baseCommit?: string; runId?: string; cowUndoCapBytes?: number },
 ): UndoFileBackup[] {
@@ -169,7 +178,11 @@ export function capturePreApplyBackups(
     if (parentEscapesWorkspace(cwd, relPath)) { backups.push({ relPath, existed: true, skippedTooLarge: true }); continue; }
     if (hasSymlinkAncestor(cwd, relPath)) { backups.push({ relPath, existed: false, pre: { exists: false } }); continue; }
     const abs = path.join(cwd, relPath), st = safeLstat(abs), pre = captureFileFingerprint(abs);
-    if (!st) { backups.push({ relPath, existed: false, pre }); continue; }
+    if (!st) {
+      const keepParentDir = findDeepestExistingParentDir(cwd, relPath);
+      backups.push({ relPath, existed: false, ...(keepParentDir ? { keepParentDir } : {}), pre });
+      continue;
+    }
     if (st.isDirectory()) { backups.push({ relPath, existed: true, isDir: true, pre }); continue; }
     if (st.isSymbolicLink()) {
       try { backups.push({ relPath, existed: true, isSymlink: true, symlinkTarget: readlinkSync(abs), pre }); }
@@ -352,7 +365,7 @@ export function restoreLastApplyUndo(cwd: string, expectedRunId?: string): Resto
     if (hasSymlinkAncestor(targetRoot, entry.relPath)) continue;
     const abs = path.join(targetRoot, entry.relPath), cur = safeLstat(abs);
     if (cur) rmSync(abs, { force: true, recursive: cur.isDirectory() });
-    pruneEmptyParents(targetRoot, entry.relPath);
+    pruneEmptyParents(targetRoot, entry.relPath, entry.keepParentDir);
     restoredFiles.push(entry.relPath);
   }
   for (const entry of check.safeEntries.filter((e) => e.existed && e.isDir).sort((a, b) => a.relPath.length - b.relPath.length)) {

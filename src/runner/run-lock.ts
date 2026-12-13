@@ -2,6 +2,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, r
 import path from "node:path";
 import { isProtectedRepoRelPath, SAFE_RUN_ID_RE, safeRealpath } from "../core/paths.ts";
 import type { RunState } from "../core/types.ts";
+import { isValidCowSnapRef } from "./cow-manifest.ts";
 import { isAllowedCowCacheDir } from "./native-cow.ts";
 import { inspectGitRepo } from "./worktree.ts";
 
@@ -81,15 +82,18 @@ export function withRunLock<T>(repoRoot: string, fn: () => T): T {
 
 function hasValidPersistedWorkspace(parsed: RunState): boolean {
   if (parsed.scopeDir !== undefined && (typeof parsed.scopeDir !== "string" || isProtectedRepoRelPath(parsed.scopeDir))) return false;
+  const checkPathIn = (raw: string | undefined, prefix: string): boolean => !raw || (path.isAbsolute(raw) && safeRealpath(raw).startsWith(prefix));
   if (parsed.workspaceCacheDir !== undefined) {
     if (typeof parsed.workspaceCacheDir !== "string" || !isAllowedCowCacheDir(parsed.workspaceCacheDir)) return false;
     const prefix = safeRealpath(parsed.workspaceCacheDir) + path.sep;
-    if (parsed.candidateWorktree && !safeRealpath(parsed.candidateWorktree).startsWith(prefix)) return false;
-    if (parsed.steps.some((s) => s.worktreePath && !safeRealpath(s.worktreePath).startsWith(prefix))) return false;
-  } else if (parsed.workspaceDriver === "native_cow" && (parsed.candidateWorktree || parsed.steps.some((s) => Boolean(s.worktreePath)))) {
-    return false;
+    if (!checkPathIn(parsed.candidateWorktree, prefix) || parsed.steps.some((s) => !checkPathIn(s.worktreePath, prefix))) return false;
+    const refs = [parsed.baseCommit, parsed.candidateCommit, ...parsed.steps.flatMap((s) => [s.baseCommit, s.commitSha])];
+    if (refs.some((r) => r !== undefined && !isValidCowSnapRef(r))) return false;
+    return true;
   }
-  return true;
+  if (parsed.workspaceDriver === "native_cow") return !(parsed.candidateWorktree || parsed.steps.some((s) => Boolean(s.worktreePath)));
+  const gitWtPrefix = safeRealpath(path.resolve(parsed.cwd, ".omp-rails", "worktrees", parsed.runId)) + path.sep;
+  return checkPathIn(parsed.candidateWorktree, gitWtPrefix) && parsed.steps.every((s) => checkPathIn(s.worktreePath, gitWtPrefix));
 }
 
 export function loadActiveRun(cwd: string): RunState | null {

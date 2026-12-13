@@ -1,4 +1,4 @@
-import type { RunState } from "../core/types.ts";
+import type { RunState, StepState } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
 import { computeSuggestedBudgetCap, isCandidateVerified, isStopAnswer, MAX_BUDGET_CAP_USD } from "../runner/run-store.ts";
@@ -76,6 +76,23 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
     const ok = (await ctx.ui.confirm(title, lines.join("\n"))) === true;
     return ok ? { approved: true } : { approved: false, reason: "写回已取消：用户未确认本次写回，候选改动保留在隔离区，工作区未作任何修改。" };
   } catch { return { approved: false, reason: "写回已中止：宿主确认交互失败，工作区未作任何修改。" }; }
+}
+
+export async function verifyHostActionRetryApproval(
+  ctx: any, run: RunState, step: StepState, answer: string,
+): Promise<HostApplyApprovalResult> {
+  if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
+    return {
+      approved: false,
+      reason: "重新开放外部操作已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实允许重做具有外部副作用的步骤；如需仅基于已有回执补证，请去掉 allowActionRetry 后重试。",
+    };
+  }
+  const receipt = step.priorReceipt?.trim() ? `\n已有回执摘要：${step.priorReceipt.trim().slice(0, 240)}` : "";
+  const body = `任务：${run.goal}\n步骤：${step.title} (${step.id})\n用户答复：${answer}${receipt}\n\n确认重新开放外部/命令工具执行权限吗？（可能导致外部系统被再次操作）`;
+  try {
+    const ok = (await ctx.ui.confirm("确认重新开放外部操作权限", body)) === true;
+    return ok ? { approved: true } : { approved: false, reason: "重新开放外部操作已取消：用户未确认再次执行，步骤保持等待拍板状态。" };
+  } catch { return { approved: false, reason: "重新开放外部操作已中止：宿主确认交互失败，步骤保持等待拍板状态。" }; }
 }
 
 export async function verifyHostBudgetApproval(ctx: any, run: RunState, targetCapUsd: number): Promise<HostBudgetApprovalResult> {

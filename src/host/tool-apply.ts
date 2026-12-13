@@ -8,24 +8,13 @@ import {
 } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 
-export interface ApplySchemaKit {
-  en: (vals: readonly string[], d?: string) => any;
-  obj: (props: Record<string, any>, required: string[]) => any;
-}
-
+export interface ApplySchemaKit { en: (vals: readonly string[], d?: string) => any; obj: (props: Record<string, any>, required: string[]) => any; }
 export interface ApplyToolDeps {
-  getScheduler: (cwd: string) => DagScheduler;
-  resolveRepoRoot: (cwd: string) => string;
-  resolveTrust: (ctx: any, cwd: string) => boolean;
-  loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
-  getTurnState?: () => { epoch: number; turn: number };
-  formatCompactStatus: (run: RunState) => string;
+  getScheduler: (cwd: string) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
+  resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
+  getTurnState?: () => { epoch: number; turn: number }; formatCompactStatus: (run: RunState) => string;
 }
-
-const textResult = (text: string, details?: Record<string, unknown>) => ({
-  content: [{ type: "text", text }],
-  ...(details ? { details } : {}),
-});
+const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
 
 function collectPreviewVisualPaths(run: RunState): string[] {
   const out = new Set<string>();

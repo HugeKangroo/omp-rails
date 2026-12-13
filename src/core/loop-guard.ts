@@ -31,7 +31,8 @@ function splitUnquotedShellSegments(cmd: string): string[] {
     if (quote === '"') { cur += ch; if (ch === "\\") esc = true; else if (ch === '"') quote = null; continue; }
     if (ch === "\\") { cur += ch; esc = true; continue; }
     if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
-    if ((ch === "&" && cmd[i + 1] === "&") || (ch === "|" && cmd[i + 1] === "|")) { segs.push(cur.trim()); cur = ""; i += 1; continue; }
+    if (ch === "&") { if (cmd[i + 1] !== "&") return []; segs.push(cur.trim()); cur = ""; i += 1; continue; }
+    if (ch === "|" && cmd[i + 1] === "|") { segs.push(cur.trim()); cur = ""; i += 1; continue; }
     if (ch === "|") { segs.push(cur.trim()); cur = ""; continue; }
     cur += ch;
   }
@@ -69,7 +70,8 @@ function isSafeReadOnlySegment(seg: string): boolean {
     return true;
   }
   if (!READONLY_CMD_SET.has(cmd!)) return false;
-  if (cmd === "sort") return !toks.slice(1).some((t) => /^-[a-zA-Z]*o/.test(t) || /^--output(?:=|$)/.test(t));
+  if (cmd === "sort") return !toks.slice(1).some((t) => /^-[a-zA-Z]*o/.test(t) || /^--(?:output|compress-program)(?:=|$)/.test(t));
+  if (cmd === "rg") return !toks.slice(1).some((t) => /^--pre(?:=|$)/.test(t));
   if (cmd === "find") return !toks.slice(1).some((t) => FIND_WRITE_FLAG_RE.test(t));
   if (cmd === "uniq") return toks.slice(1).filter((t) => !t.startsWith("-")).length < 2;
   return true;
