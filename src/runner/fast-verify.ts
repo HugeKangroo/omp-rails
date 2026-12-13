@@ -159,12 +159,14 @@ export interface RunFastVerifyInput {
 
 export interface VerifyConfigSnapshot { hash: string; rules: FastVerifyRule[]; error?: string; }
 
+const VERIFY_ENGINE_VERSION = 2;
+
 export function snapshotVerifyConfig(
   configCwd: string, isProjectTrusted: boolean, rigor: string, extraCommands?: readonly string[],
 ): VerifyConfigSnapshot {
   const loaded = loadProjectFastVerifyRulesStrict(configCwd, isProjectTrusted);
   const payload = JSON.stringify({
-    trusted: isProjectTrusted, rigor, error: loaded.error ?? null,
+    v: VERIFY_ENGINE_VERSION, trusted: isProjectTrusted, rigor, error: loaded.error ?? null,
     rules: loaded.rules.map((r) => ({ id: r.id, c: r.command, w: r.when ?? null, t: r.timeoutSec })),
     extra: [...new Set((extraCommands ?? []).map((c) => c.trim()).filter(Boolean))].sort(),
   });

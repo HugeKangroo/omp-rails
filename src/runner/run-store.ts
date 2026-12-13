@@ -10,7 +10,7 @@ import type { RailsSettings, RunState, RunStatus, StepInput, StepState, Template
 import {
   isRunActive, isRunOwnerAlive, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE,
 } from "./run-lock.ts";
-import { cleanupRunWorktrees } from "./worktree.ts";
+import { cleanupRunWorktrees, removeStepWorktree } from "./worktree.ts";
 
 export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun,
@@ -187,13 +187,18 @@ export function appendExtendedSteps(run: RunState, additions: readonly StepInput
   if (run.acceptance?.length) {
     const appended = run.steps.slice(prevCount);
     const depended = new Set(appended.flatMap((s) => s.dependsOn));
-    const hasWrites = run.steps.some((s) => s.mode === "write");
+    const writeDepended = new Set(appended.filter((s) => s.mode === "write").flatMap((s) => s.dependsOn));
     for (const s of appended) {
-      if (depended.has(s.id) || (hasWrites && s.mode !== "write")) continue;
+      const isTerminal = !depended.has(s.id);
+      const isTerminalWrite = s.mode === "write" && !writeDepended.has(s.id);
+      if (!isTerminal && !isTerminalWrite) continue;
       s.acceptance = [...new Set([...run.acceptance, ...(s.acceptance ?? [])])];
     }
   }
   if (hadConflictError) markConflictResolveSteps(run, prevCount);
+  if (run.isGitRepo && run.status !== "verifying" && run.candidateBranch?.includes("/_internal/")) {
+    removeStepWorktree(run.cwd, run.candidateWorktree, run.candidateBranch);
+  }
   clearRunCandidate(run); run.error = undefined; run.ownerPid = process.pid; run.status = "running";
 }
 
@@ -261,7 +266,7 @@ export function applyStepDecisionAnswer(run: RunState, target: StepState, answer
     answer, answeredAt: Date.now(),
   };
   target.decisionHistory = [...(target.decisionHistory ?? []), rec];
-  target.answer = answer; target.decision = undefined; target.status = "pending";
+  target.answer = answer; target.decision = undefined; target.externalOutcomeUnconfirmed = false; target.status = "pending";
   run.ownerPid = process.pid; run.status = "running";
 }
 

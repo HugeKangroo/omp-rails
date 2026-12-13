@@ -883,6 +883,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
   let actionRepairToolNames: string[] = [];
   let actionRepairSawReceipt = false;
   let actionReviewSawGoal = false;
+  let actionReviewSawReceipt = false;
   let actionReviewCount = 0;
   const sideEffectCounterPath = path.join(tmpdir(), `omp-rails-s9-r2-${process.pid}-${Date.now()}.txt`);
   writeFileSync(sideEffectCounterPath, "", "utf8");
@@ -900,7 +901,9 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
         if (allText.includes("zero-history independent reviewer")) {
           actionReviewCount += 1;
           if (allText.includes("External non-git check")) actionReviewSawGoal = true;
-          if (allText.includes("中文地址")) {
+          if (actionReviewCount >= 2 && allText.includes("Captured external execution receipt") && allText.includes("EXT-42")) actionReviewSawReceipt = true;
+          const deliverablePart = allText.split("Worker deliverable / report:")[1] ?? allText;
+          if (deliverablePart.includes("中文地址")) {
             return sseText("VERDICT: FAIL\n- Address must be English/Pinyin per acceptance.");
           }
           return sseText("VERDICT: PASS\nDeliverable matches English/Pinyin acceptance.\nUNVERIFIED:\n- Visual page layout requires human visual confirmation");
@@ -1013,6 +1016,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
       assert.equal(actionRepairToolNames.includes("eval"), false, `R2: post-side-effect repair must strip eval, got: ${actionRepairToolNames.join(",")}`);
       assert.equal(actionRepairSawReceipt, true, "R2: post-side-effect repair must receive attempt 1 receipt (EXT-42)");
       assert.equal(actionReviewSawGoal, true, "R6: blind review must receive overall plan goal");
+      assert.equal(actionReviewSawReceipt, true, "D3: blind review 2 must receive captured external receipt (EXT-42)");
     },
   });
   } finally {

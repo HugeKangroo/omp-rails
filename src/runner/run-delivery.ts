@@ -36,6 +36,7 @@ function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string
   const only = passedWrites[0]!;
   if (only.commitSha !== candidateCommit || only.verifiedCommitSha !== candidateCommit || only.baseCommit !== run.baseCommit) return false;
   if (!only.verifiedConfigHash || only.verifiedConfigHash !== currentHash) return false;
+  if (run.acceptance?.length && (!only.reviewResult?.passed || !run.acceptance.every((a) => only.acceptance?.includes(a)))) return false;
   return only.changedFiles.length === fullChanged.length && only.changedFiles.every((f, i) => f === fullChanged[i]);
 }
 
@@ -60,6 +61,7 @@ export function integrateSettledRun(run: RunState, isProjectTrusted = false): vo
         candidateBranch = only.branchName;
         candidateWorktree = only.worktreePath;
       } else {
+        if (run.candidateBranch?.includes("/_internal/")) removeStepWorktree(run.cwd, run.candidateWorktree, run.candidateBranch);
         const wt = createInternalWorktree({ repoRoot: run.cwd, runId: run.runId, kind: "integrate", baseCommit: terminalWrites[0]!.commitSha! });
         const merged = mergeCommitsIntoWorktree(wt.worktreePath, terminalWrites.slice(1).map((t) => t.commitSha!));
         if (!merged.ok) {
@@ -110,7 +112,7 @@ export interface IntegratedVerifyOptions {
   reviewStep?: (input: {
     step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string; truncated?: boolean;
     workerOutput?: string; reportPath?: string; reportToc?: readonly string[]; artifacts?: StepArtifacts; signal?: AbortSignal;
-  }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
+  }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean }>;
 }
 
 function offloadIntegratedOutput(runId: string, cwd: string, text: string): { reportPath?: string; reportToc?: string[]; offloadError?: string } {
@@ -135,7 +137,8 @@ async function maybeReviewIntegratedCandidate(
   if ((!options.reviewStep && !options.pi) || !effectiveSettings || changedFiles.length === 0) return { ok: true };
   const allOptedOut = passedWrites.length > 0 && passedWrites.every((s) => s.review === false);
   const reviewedFiles = new Set(passedWrites.filter((s) => s.reviewResult?.passed).flatMap((s) => s.changedFiles));
-  const unreviewedFiles = changedFiles.filter((f) => {
+  const missingPlanAcc = Boolean(run.acceptance?.length && passedWrites.some((s) => !s.reviewResult?.passed || !run.acceptance!.every((a) => s.acceptance?.includes(a))));
+  const unreviewedFiles = missingPlanAcc ? [...changedFiles] : changedFiles.filter((f) => {
     if (!reviewedFiles.has(f)) return true;
     const touchers = passedWrites.filter((s) => s.changedFiles.includes(f));
     return touchers.length > 1 || touchers.some((s) => !s.reviewResult?.passed);
@@ -171,13 +174,15 @@ async function maybeReviewIntegratedCandidate(
     ...(run.context ? { runContext: run.context } : {}),
     ...(artifacts ? { artifacts } : {}), signal: options.signal,
   };
+  const remainingBudgetUsd = run.maxCostUsd > 0 ? Math.max(0, run.maxCostUsd - run.spentUsd) : undefined;
   const rev = options.reviewStep
     ? await options.reviewStep(common)
     : await runBlindReview({
         ...common, pi: options.pi, hostCtx: options.hostCtx, settings: effectiveSettings,
-        launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted, verifyRuns,
+        launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted, verifyRuns, remainingBudgetUsd,
       });
   run.spentUsd += rev.usage.costUsd;
+  if (rev.budgetPaused) return { ok: false, budgetPaused: true };
   return rev.result.passed
     ? { ok: true, reviewResult: rev.result }
     : { ok: false, reviewResult: rev.result, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };

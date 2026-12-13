@@ -1,12 +1,12 @@
 import { existsSync } from "node:fs";
-import { collectAncestorIds, collectUpstreamWriteSteps } from "../core/dag-graph.ts";
+import { collectEffectiveAncestorIds, collectUpstreamWriteSteps } from "../core/dag-graph.ts";
 import type { UpstreamDeliverable } from "../core/deliverable.ts";
 import { getRigorPolicy } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepState } from "../core/types.ts";
 import { shouldTriggerBlindReview } from "./blind-review.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
 import { offloadStepSummary } from "./run-store.ts";
-import { executeStepTurn, type ExecuteStepTurnResult, type ExternalSideEffectEvent } from "./step-executor.ts";
+import { executeStepTurn, sanitizeReceiptText, type ExecuteStepTurnResult, type ExternalSideEffectEvent } from "./step-executor.ts";
 import {
   isBudgetExceeded, isStepAbortedOrStopped, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
   type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime, type StepGateOutcome,
@@ -78,26 +78,27 @@ export function prepareStepWorkDir(
 
 function recordExternalSideEffect(step: StepState, ev: ExternalSideEffectEvent, persist: () => void): void {
   step.hadExternalSideEffect = true;
+  const pendingLine = `[${ev.toolName}] started (outcome unconfirmed)`;
   if (ev.phase === "start") {
-    if (!step.priorReceipt) step.priorReceipt = `[${ev.toolName}] started (outcome unconfirmed)`;
+    step.externalOutcomeUnconfirmed = true;
+    if (!step.priorReceipt) step.priorReceipt = pendingLine;
+    else if (!step.priorReceipt.endsWith(pendingLine)) step.priorReceipt = `${step.priorReceipt}\n${pendingLine}`.slice(0, 6_000);
   } else {
+    step.externalOutcomeUnconfirmed = false;
     const line = ev.receipt ? `[${ev.toolName}] ${ev.receipt}` : `[${ev.toolName}] completed`;
-    if (!step.priorReceipt || step.priorReceipt.includes("(outcome unconfirmed)")) step.priorReceipt = line.slice(0, 6_000);
-    else if (!step.priorReceipt.includes(line)) step.priorReceipt = `${step.priorReceipt}\n${line}`.slice(0, 6_000);
+    const lines = (step.priorReceipt ?? "").split("\n").filter(Boolean);
+    if (lines.at(-1) === pendingLine) lines[lines.length - 1] = line;
+    else if (!lines.includes(line)) lines.push(line);
+    step.priorReceipt = lines.join("\n").slice(0, 6_000);
   }
   persist();
 }
 
 function preserveActionReceipt(step: StepState, assistantText: string, readOnlyRepair: boolean): void {
-  const trimmed = assistantText.trim();
-  if (!trimmed || readOnlyRepair) return;
-  if (!step.priorReceipt || step.priorReceipt.includes("(outcome unconfirmed)")) {
-    step.priorReceipt = trimmed.slice(0, 8_000);
-    return;
-  }
-  if (!step.priorReceipt.includes(trimmed)) {
-    step.priorReceipt = `${step.priorReceipt}\n[assistant] ${trimmed}`.slice(0, 8_000);
-  }
+  const cleaned = sanitizeReceiptText(assistantText, 8_000);
+  if (!cleaned || readOnlyRepair) return;
+  if (!step.priorReceipt) { step.priorReceipt = cleaned; return; }
+  if (!step.priorReceipt.includes(cleaned)) step.priorReceipt = `${step.priorReceipt}\n[assistant] ${cleaned}`.slice(0, 8_000);
 }
 
 async function invokeWorkerTurn(
@@ -123,10 +124,8 @@ async function invokeWorkerTurn(
 }
 
 function toUpstreamDeliverable(s: StepState, indirect: boolean): UpstreamDeliverable {
-  const raw = s.summary ?? "";
-  const summary = indirect && raw.length > 300 ? `${raw.slice(0, 300)}…` : raw;
   return {
-    id: s.id, title: indirect ? `${s.title} (ancestor)` : s.title, summary,
+    id: s.id, title: indirect ? `${s.title} (ancestor)` : s.title, summary: s.summary ?? "",
     ...(s.reportPath ? { reportPath: s.reportPath } : {}),
     ...(s.reportToc?.length ? { reportToc: s.reportToc } : {}),
     ...(s.artifacts ? { artifacts: s.artifacts } : {}),
@@ -143,11 +142,20 @@ function collectUpstreamDeliverables(run: RunState, step: StepState): UpstreamDe
     .map((id) => byId.get(id))
     .filter((s): s is StepState => Boolean(s && s.status === "passed" && !s.supersededByFirstPass && s.summary))
     .map((s) => toUpstreamDeliverable(s, false));
-  const ancestorIds = collectAncestorIds(directIds, byId);
-  const indirect = run.steps
-    .filter((s) => ancestorIds.has(s.id) && !directSet.has(s.id) && s.id !== step.id && s.status === "passed" && !s.supersededByFirstPass && Boolean(s.summary))
-    .slice(-4)
-    .map((s) => toUpstreamDeliverable(s, true));
+  const distMap = collectEffectiveAncestorIds(directIds, byId);
+  const eligible = run.steps
+    .filter((s) => distMap.has(s.id) && !directSet.has(s.id) && s.id !== step.id && s.status === "passed" && !s.supersededByFirstPass && Boolean(s.summary))
+    .sort((a, b) => (distMap.get(a.id)! - distMap.get(b.id)!) || a.id.localeCompare(b.id));
+  const selectedIds = new Set<string>();
+  let plainCount = 0;
+  for (const s of eligible) {
+    const carriesCritical = Boolean(s.reviewResult?.unverified?.length || s.decisionHistory?.length || s.reportPath);
+    if (carriesCritical || plainCount < 4) {
+      selectedIds.add(s.id);
+      if (!carriesCritical) plainCount += 1;
+    }
+  }
+  const indirect = eligible.filter((s) => selectedIds.has(s.id)).reverse().map((s) => toUpstreamDeliverable(s, true));
   return [...indirect, ...direct];
 }
 
@@ -181,11 +189,16 @@ function settleGateOutcome(
     persist(); return true;
   }
   if (gate.budgetPaused) { run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; persist(); return true; }
+  if (gate.needsDecision) {
+    step.status = "waiting_decision"; step.decision = gate.needsDecision;
+    step.summary = offloadStepSummary(run, step, assistantText || gate.needsDecision.question).summary;
+    persist(); return true;
+  }
   if (gate.passed) {
     const off = offloadStepSummary(run, step, assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);
     step.summary = off.summary;
     if (off.offloadError) { step.status = "failed"; step.error = `完整报告持久化失败，拒绝按截断摘要交付：${off.offloadError}`; }
-    else { step.status = "passed"; step.priorReceipt = undefined; }
+    else { step.status = "passed"; step.priorReceipt = undefined; step.externalOutcomeUnconfirmed = undefined; }
     step.finishedAt = Date.now(); persist(); return true;
   }
   if (gate.fatal || attempt >= maxAttempts) {

@@ -134,8 +134,19 @@ export function extendDagSteps(existing: readonly StepState[], additions: readon
       throw new Error(`Extended step "${step.id}" with join="first_pass" cannot retroactively race pre-existing step(s) (${ids}); declare competing branches together upfront or as new steps.`);
     }
   }
+  const existingIds = new Set(existing.map((s) => s.id));
   const merged = [...existing, ...added];
   assertAcyclicAndBounded(merged, true);
+  const mergedById = new Map(merged.map((s) => [s.id, s]));
+  for (const step of added) {
+    if (step.join !== "first_pass" || step.dependsOn.length < 2) continue;
+    const branchAncestors = step.dependsOn.map((id) => collectAncestorIds([id], mergedById));
+    const shared = new Set([...branchAncestors[0]!].filter((id) => branchAncestors.every((set) => set.has(id))));
+    const atRiskExisting = [...new Set(branchAncestors.flatMap((set) => [...set].filter((id) => !shared.has(id) && existingIds.has(id))))];
+    if (atRiskExisting.length > 0) {
+      throw new Error(`Extended step "${step.id}" with join="first_pass" cannot indirectly supersede pre-existing step(s) (${atRiskExisting.join(", ")}); use join="all" or race only newly added branches.`);
+    }
+  }
   return merged;
 }
 
@@ -180,6 +191,21 @@ export function collectAncestorIds(startIds: readonly string[], byId: ReadonlyMa
     if (node) stack.push(...node.dependsOn);
   }
   return seen;
+}
+
+export function collectEffectiveAncestorIds(startIds: readonly string[], byId: ReadonlyMap<string, StepState>): Map<string, number> {
+  const dist = new Map<string, number>();
+  const queue: { id: string; depth: number }[] = startIds.map((id) => ({ id, depth: 0 }));
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (dist.has(cur.id)) continue;
+    dist.set(cur.id, cur.depth);
+    const node = byId.get(cur.id);
+    if (!node) continue;
+    const deps = node.join === "first_pass" && node.winnerStepId ? [node.winnerStepId] : node.dependsOn;
+    for (const d of deps) if (!dist.has(d)) queue.push({ id: d, depth: cur.depth + 1 });
+  }
+  return dist;
 }
 
 function collectNeededByOthers(

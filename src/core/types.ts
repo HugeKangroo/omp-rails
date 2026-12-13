@@ -89,6 +89,7 @@ export interface StepState {
   pausedByBudget?: boolean;
   priorReceipt?: string;
   hadExternalSideEffect?: boolean;
+  externalOutcomeUnconfirmed?: boolean;
   spentUsd: number;
   startedAt?: number;
   finishedAt?: number;

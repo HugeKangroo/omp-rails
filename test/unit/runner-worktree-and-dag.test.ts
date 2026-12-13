@@ -1992,12 +1992,11 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("enforces independent-review root invariants (F1 P0, F2-F10, F12)", async () => {
-    const repo = initTempGitRepo("rails-v2-root-inv-");
+  test("enforces independent-review root invariants (F1 P0, F2-F3, F6)", async () => {
+    const repo = initTempGitRepo("rails-v2-root-inv-a-");
     const outsideDir = mkdtempSync(path.join(tmpdir(), "rails-v2-out-"));
     try {
       const { lstatSync, mkdirSync, symlinkSync } = await import("node:fs");
-      const { isStopAnswer, saveActiveRun } = await import("../../src/runner/run-store.ts");
       const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
 
       // F1 (P0): Replacing symlink a -> realdir with real dir a/a_file.txt then undoing NEVER overwrites human edits in realdir/file.txt:
@@ -2109,6 +2108,18 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sF3.getRun()!.candidateCommit).toBeTruthy();
       expect(sF3.previewApply(true).preview!.changedFiles).toContain("x3.txt");
       await sF3.discardRun();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces independent-review root invariants (F4-F5, F7-F10, F12)", async () => {
+    const repo = initTempGitRepo("rails-v2-root-inv-b-");
+    try {
+      const { mkdirSync } = await import("node:fs");
+      const { isStopAnswer, saveActiveRun } = await import("../../src/runner/run-store.ts");
+      const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
 
       // F4a/4b/4c: Delete/modify conflict blocks no-op; retry after branch-1 merge preserves HEAD^2 commitSha; .rst ======= passes cleanly:
       writeFileSync(path.join(repo, "guide.rst"), "Title\n=======\nold\n");
@@ -2221,6 +2232,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       });
       await sF5.waitForIdle();
+      expect(loadActiveRun(repo)?.status).toBe("ready_to_apply");
       expect(() => saveActiveRun({ ...sF5.getRun()!, runId: "run-other", revision: 0, status: "running" }, { replaceExisting: true })).toThrow(/已阻止并发覆盖/);
       await sF5.discardRun();
 
@@ -2243,7 +2255,6 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(isStopAnswer("stop")).toBe(true);
     } finally {
       rmSync(repo, { recursive: true, force: true });
-      rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 
@@ -3763,6 +3774,243 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       })).toBe(true);
     } finally {
       rmSync(n8Repo, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces final sealing invariants: D1 indirect first_pass & extend acceptance, D2 clean single-step eol/.cache, D3 unconfirmed/JSON redaction, D4 review retry budget, D5 scoped cleanup, D6 effective ancestors & D7 exact dedup/parsing", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const { runBlindReview } = await import("../../src/runner/blind-review.ts");
+    const { sanitizeReceiptText } = await import("../../src/runner/step-executor.ts");
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+
+    // D3 JSON secret redaction + D7 verdict edge cases:
+    const redacted = sanitizeReceiptText('token=SYNTH_FLAT {"token":"SYNTH_JSON","api_key":"K123"}');
+    expect(redacted).not.toContain("SYNTH_FLAT");
+    expect(redacted).not.toContain("SYNTH_JSON");
+    expect(redacted).not.toContain("K123");
+    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL- 缺报价").passed).toBe(false);
+    expect(parseBlindReviewVerdict("VERDICT: PASS\n1. FAIL: 缺报价").passed).toBe(false);
+    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL-safe enabled").passed).toBe(true);
+    expect(parseBlindReviewVerdict("VERDICT: UNKNOWN").verdict).toBe("盲审未输出明确结论");
+
+    // D4 budget guard stops review retry before exceeding maxCostUsd & D7 exact path dedup (a-b.svg vs b.svg) + single-line char truncation:
+    const d4Dir = mkdtempSync(path.join(tmpdir(), "rails-v2-d4d7-"));
+    try {
+      writeFileSync(path.join(d4Dir, "a-b.svg"), "<svg/>");
+      writeFileSync(path.join(d4Dir, "b.svg"), "<svg/>");
+      writeFileSync(path.join(d4Dir, "a-b.mp4"), "mp4");
+      writeFileSync(path.join(d4Dir, "b.mp4"), "mp4");
+      let revCalls = 0;
+      const budgetPi = {
+        pi: {
+          createAgentSession: async () => ({
+            session: {
+              messages: [],
+              getActiveToolNames: () => ["read"],
+              getAllToolNames: () => ["read"],
+              setActiveToolsByName: async () => undefined,
+              prompt: async function (this: any) {
+                revCalls += 1;
+                this.messages.push({ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nFAIL: conflict", usage: { inputTokens: 1000, outputTokens: 500, costUsd: 0.03 } });
+              },
+              dispose: async () => undefined,
+            },
+          }),
+        },
+      };
+      const budRev = await runBlindReview({
+        pi: budgetPi, hostCtx: {}, settings: DEFAULT_SETTINGS, workDir: d4Dir, repoRoot: d4Dir, isProjectTrusted: true,
+        step: { id: "s", title: "S", goal: "Check", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        verifyRuns: [], remainingBudgetUsd: 0.02,
+      });
+      expect(revCalls).toBe(1);
+      expect(budRev.budgetPaused).toBe(true);
+
+      const dedupPi = {
+        pi: {
+          createAgentSession: async (opts: any) => {
+            const handlers: Record<string, any> = {};
+            for (const ext of opts.preloadedPreparedExtensions ?? []) ext.factory({ on: (ev: string, fn: any) => { handlers[ev] = fn; } });
+            const session: any = {
+              messages: [],
+              getActiveToolNames: () => ["read"],
+              getAllToolNames: () => ["read"],
+              setActiveToolsByName: async () => undefined,
+              prompt: async () => {
+                handlers.tool_result?.({ toolName: "read", input: { path: "b.svg" }, content: "Some lines truncated to 768 chars\n<svg/>", isError: false });
+                session.messages.push({ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nOK." });
+              },
+              dispose: async () => undefined,
+            };
+            return { session };
+          },
+        },
+      };
+      const dedupRev = await runBlindReview({
+        pi: dedupPi, hostCtx: {}, settings: DEFAULT_SETTINGS, workDir: d4Dir, repoRoot: d4Dir, isProjectTrusted: true,
+        step: { id: "s", title: "S", goal: "Check", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        artifacts: { visual: ["a-b.svg", "b.svg"], media3d: ["a-b.mp4", "b.mp4"] }, verifyRuns: [],
+      });
+      expect(dedupRev.result.unverified?.length).toBe(4);
+
+      // D3: Unconfirmed external side-effect pauses into waiting_decision instead of completing:
+      const sD3 = new DagScheduler();
+      sD3.startRun({
+        cwd: d4Dir, goal: "D3 unconfirmed",
+        steps: [{ id: "act", title: "Act", goal: "Run once", mode: "action" }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async (input) => {
+            input.onExternalSideEffect?.({ toolName: "bash", phase: "start" });
+            input.onExternalSideEffect?.({ toolName: "bash", phase: "result", receipt: "NOTE_A" });
+            input.onExternalSideEffect?.({ toolName: "bash", phase: "start" });
+            return { outcome: "done", assistantText: "结果未知，请人工核对。", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sD3.waitForIdle();
+      expect(sD3.getRun()!.status).toBe("waiting_decision");
+      expect(sD3.getRun()!.steps[0]!.priorReceipt).toContain("NOTE_A");
+      expect(sD3.getRun()!.steps[0]!.priorReceipt).toContain("outcome unconfirmed");
+      await sD3.cancelRun();
+
+      // D6: Effective ancestor traversal excludes losing first_pass branch B even when another branch depends on B:
+      const sD6 = new DagScheduler();
+      let lastUpstreamIds: string[] = [];
+      sD6.startRun({
+        cwd: d4Dir, goal: "D6 effective ancestors",
+        steps: [
+          { id: "a", title: "A", goal: "A", mode: "read" },
+          { id: "b", title: "B", goal: "B", mode: "read" },
+          { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["a", "b"], join: "first_pass" },
+          { id: "other", title: "Other", goal: "Other", mode: "read", dependsOn: ["b"] },
+          { id: "last", title: "Last", goal: "Last", mode: "read", dependsOn: ["pick"] },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, upstreamSummaries }) => {
+            if (step.id === "b") await Bun.sleep(40);
+            if (step.id === "pick") await Bun.sleep(80);
+            if (step.id === "last") lastUpstreamIds = upstreamSummaries.map((u) => u.id);
+            return { outcome: "done", assistantText: `out-${step.id}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sD6.waitForIdle();
+      expect(lastUpstreamIds).toContain("a");
+      expect(lastUpstreamIds).not.toContain("b");
+    } finally {
+      rmSync(d4Dir, { recursive: true, force: true });
+    }
+
+    // D1 (indirect first_pass + R -> extend([B, C]) acceptance), D2 (eol=lf & .cache/x.txt), D5 (preserve foreign branch & clean stale _internal/integrate):
+    const d1Repo = initTempGitRepo("rails-v2-d1d2d5-");
+    try {
+      writeFileSync(path.join(d1Repo, ".gitignore"), ".cache/\n");
+      writeFileSync(path.join(d1Repo, ".gitattributes"), "*.txt text eol=lf\n");
+      execFileSync("git", ["add", ".gitignore", ".gitattributes"], { cwd: d1Repo, env: gitEnv });
+      execFileSync("git", ["commit", "-m", "attrs"], { cwd: d1Repo, env: gitEnv });
+
+      // D2a: eol=lf 4-byte CRLF vs 3-byte LF caught before confirm:
+      const sD2 = new DagScheduler();
+      sD2.startRun({
+        cwd: d1Repo, goal: "D2 eol",
+        steps: [{ id: "a", title: "A", goal: "A", mode: "write", review: false, verify: ['test "$(wc -c < a.txt)" -eq 4'] }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "a.txt"), "ok\r\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sD2.waitForIdle();
+      expect(sD2.getRun()!.status).toBe("failed");
+      await sD2.discardRun();
+
+      // D2b: .cache/x.txt fails single-step clean checkout:
+      const sCache = new DagScheduler();
+      sCache.startRun({
+        cwd: d1Repo, goal: "D2 cache",
+        steps: [{ id: "a", title: "A", goal: "A", mode: "write", review: false, verify: ["test -s .cache/x.txt"] }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "a.txt"), "ok\n");
+            mkdirSync(path.join(workDir, ".cache"), { recursive: true });
+            writeFileSync(path.join(workDir, ".cache", "x.txt"), "x");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sCache.waitForIdle();
+      expect(sCache.getRun()!.status).toBe("failed");
+      await sCache.discardRun();
+
+      // D1a + D5: Indirect first_pass rejected; foreign branch under omp-rails/<runId>/ preserved; repeated read extends don't pile up _internal worktrees:
+      const sD5 = new DagScheduler();
+      const d5Rt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.mode === "write") writeFileSync(path.join(workDir, `${step.id}.txt`), "ok\n");
+          return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sD5.startRun({
+        cwd: d1Repo, goal: "D1/D5",
+        steps: [
+          { id: "a", title: "A", goal: "A", mode: "write", review: false },
+          { id: "b", title: "B", goal: "B", mode: "write", review: false },
+        ],
+        runtime: d5Rt,
+      });
+      await sD5.waitForIdle();
+      expect(() => sD5.extendRun([
+        { id: "ra", title: "RA", goal: "RA", mode: "read", dependsOn: ["a"] },
+        { id: "rb", title: "RB", goal: "RB", mode: "read", dependsOn: ["b"] },
+        { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["ra", "rb"], join: "first_pass" },
+      ], d5Rt)).toThrow(/indirectly supersede/);
+      const wtCount = () => execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: d1Repo, encoding: "utf8" }).match(/^worktree /gm)!.length;
+      const beforeWt = wtCount();
+      sD5.extendRun([{ id: "r1", title: "R1", goal: "R1", mode: "read" }], d5Rt);
+      await sD5.waitForIdle();
+      sD5.extendRun([{ id: "r2", title: "R2", goal: "R2", mode: "read" }], d5Rt);
+      await sD5.waitForIdle();
+      expect(wtCount()).toBe(beforeWt);
+      const foreignRef = `omp-rails/${sD5.getRun()!.runId}/copied-by-user`;
+      const foreignSha = execFileSync("git", ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "foreign"], { cwd: d1Repo, env: gitEnv, encoding: "utf8" }).trim();
+      execFileSync("git", ["branch", foreignRef, foreignSha], { cwd: d1Repo, env: gitEnv });
+      expect(sD5.applyChanges(true).ok).toBe(true);
+      expect(execFileSync("git", ["branch", "--list", foreignRef], { cwd: d1Repo, encoding: "utf8" }).trim()).toContain(foreignRef);
+
+      // D1b: R(read) -> extend([B(write), C(read)]) inherits run.acceptance onto BOTH B and C:
+      const sD1b = new DagScheduler();
+      const d1bRt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.mode === "write") writeFileSync(path.join(workDir, "rep.txt"), "MISSING_TOTAL\n");
+          return { outcome: "done" as const, assistantText: "MISSING_TOTAL", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        reviewStep: async ({ step, workerOutput, diffPatch }: any) => {
+          const hasRule = Boolean(step.acceptance?.includes("MUST_HAVE_TOTAL"));
+          const bad = `${workerOutput ?? ""}${diffPatch ?? ""}`.includes("MISSING_TOTAL");
+          const passed = !(hasRule && bad);
+          return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["missing total"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sD1b.startRun({ cwd: d1Repo, goal: "Report", acceptance: ["MUST_HAVE_TOTAL"], steps: [{ id: "r", title: "R", goal: "R", mode: "read" }], runtime: d1bRt });
+      await sD1b.waitForIdle();
+      sD1b.extendRun([
+        { id: "b", title: "B", goal: "B", mode: "write", dependsOn: ["r"] },
+        { id: "c", title: "C", goal: "C", mode: "read", dependsOn: ["b"] },
+      ], d1bRt);
+      await sD1b.waitForIdle();
+      expect(sD1b.getRun()!.status).toBe("failed");
+      expect(sD1b.getRun()!.steps.find((s) => s.id === "b")!.acceptance).toContain("MUST_HAVE_TOTAL");
+      expect(sD1b.getRun()!.steps.find((s) => s.id === "c")!.acceptance).toContain("MUST_HAVE_TOTAL");
+      await sD1b.discardRun();
+    } finally {
+      rmSync(d1Repo, { recursive: true, force: true });
     }
   });
 });

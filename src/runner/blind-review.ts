@@ -29,7 +29,7 @@ export function shouldTriggerBlindReview(input: {
 }
 
 function stripMarkdownDecorators(line: string): string {
-  return line.trim().replace(/^[#>*\s`-]+/, "").replace(/\*\*/g, "").replace(/[*`]+$/g, "").trim();
+  return line.trim().replace(/^(?:[#>*\s`-]+|\d+[.)]\s+)+/, "").replace(/\*\*/g, "").replace(/[*`]+$/g, "").trim();
 }
 
 export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
@@ -41,13 +41,15 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   const cleanedLines = lines.map(stripMarkdownDecorators);
   const explicitMatches = cleanedLines.filter((l) => /^VERDICT\s*[:：]\s*(?:PASS|FAIL)\b/i.test(l));
   const standaloneMatches = cleanedLines.filter((l) => /^(?:PASS|FAIL)$/i.test(l));
-  const failLineMatches = cleanedLines.filter((l) => /^FAIL(?:\s*$|\s*[:：]\s*|\s*[—–]\s*|\s+-\s+)/i.test(l));
+  const failLineMatches = cleanedLines.filter((l) => /^FAIL(?:\s*$|\s*[:：]\s*|\s*[—–]\s*|\s*-\s+)/i.test(l));
   const allVerdicts = [...explicitMatches, ...standaloneMatches, ...failLineMatches];
   const hasAnyFail = allVerdicts.some((l) => /^(?:VERDICT\s*[:：]\s*)?FAIL\b/i.test(l));
   const hasAnyPass = allVerdicts.some((l) => /^(?:VERDICT\s*[:：]\s*)?PASS\b/i.test(l));
   const verdictLine = (hasAnyFail && hasAnyPass)
     ? "盲审结论存在矛盾 (PASS/FAIL)"
-    : (explicitMatches.at(-1) ?? standaloneMatches.at(-1) ?? cleanedLines[0]!);
+    : (!hasAnyFail && !hasAnyPass
+      ? "盲审未输出明确结论"
+      : (explicitMatches.at(-1) ?? standaloneMatches.at(-1) ?? cleanedLines[0]!));
 
   const isExactPass = !hasAnyFail
     && /^(?:VERDICT\s*[:：]\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(verdictLine)
@@ -93,7 +95,7 @@ export interface RunBlindReviewInput {
   isProjectTrusted: boolean; diffStat?: string; diffPatch?: string; truncated?: boolean;
   workerOutput?: string; reportPath?: string; reportToc?: readonly string[]; artifacts?: StepArtifacts;
   runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
-  verifyRuns: readonly StepVerifyEntry[];
+  verifyRuns: readonly StepVerifyEntry[]; remainingBudgetUsd?: number;
   signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }
 
@@ -137,7 +139,7 @@ function appendDeliverableReviewSections(
 }
 
 export function buildBlindReviewGoal(input: {
-  step: Pick<StepState, "goal" | "acceptance" | "decisionHistory"> & Partial<Pick<StepState, "mode">>;
+  step: Pick<StepState, "goal" | "acceptance" | "decisionHistory"> & Partial<Pick<StepState, "mode" | "priorReceipt">>;
   diffStat?: string; diffPatch?: string; truncated?: boolean; workerOutput?: string; reportPath?: string;
   reportToc?: readonly string[]; artifacts?: StepArtifacts; visionCapable?: boolean;
   runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
@@ -166,6 +168,9 @@ export function buildBlindReviewGoal(input: {
     const qa = input.step.decisionHistory.map((d, i) => `${i + 1}. Q: ${d.question}${d.options?.length ? ` [${d.options.join(" | ")}]` : ""} -> Answer: ${d.answer}`).join("\n");
     sections.push(`Confirmed human decisions during this step (verify the deliverable honors them):\n${qa}`);
   }
+  if (input.step.priorReceipt?.trim()) {
+    sections.push(`Captured external execution receipt (cross-check worker claims against this primary receipt; FAIL if the worker claims changes not backed by evidence):\n~~~~\n${input.step.priorReceipt.trim().slice(0, 4_000)}\n~~~~`);
+  }
   appendDeliverableReviewSections(sections, { ...input, hasDiff });
   sections.push(
     "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Optional — include any unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items:\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <concrete factual/numerical error, logic contradiction, visual/structural defect, or unmet acceptance item with exact evidence or file:line>",
@@ -178,6 +183,11 @@ function isMalformedReviewVerdict(result: StepReviewResult): boolean {
   return !result.passed && (result.verdict === "盲审未输出明确结论" || result.verdict === "盲审结论存在矛盾 (PASS/FAIL)");
 }
 
+function hasExactPathMention(text: string, relPath: string): boolean {
+  const esc = relPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[\\s\`"'(\\[（:：，,])${esc}(?=$|[\\s\`"')\\]）,:：。，])`).test(text);
+}
+
 function appendUninspectedArtifactNotes(
   result: StepReviewResult, artifacts: StepArtifacts | undefined, visionCapable: boolean | undefined, readPaths: readonly string[] | undefined,
 ): void {
@@ -185,21 +195,21 @@ function appendUninspectedArtifactNotes(
   if (artifacts?.visual?.length) {
     const readSet = readPaths !== undefined ? new Set(readPaths) : null;
     for (const p of artifacts.visual) {
-      if (merged.some((item) => item.includes(p))) continue;
+      if (merged.some((item) => hasExactPathMention(item, p))) continue;
       if (visionCapable === false) merged.push(`视觉产物 ${p} 未经多模态视觉模型目检，需人工核验`);
       else if (readSet && !readSet.has(p)) merged.push(`视觉产物 ${p} 盲审未实际 read 完整当前版本目检，需人工核验`);
     }
   }
   if (artifacts?.media3d?.length) {
     for (const p of artifacts.media3d) {
-      if (merged.some((item) => item.includes(p))) continue;
+      if (merged.some((item) => hasExactPathMention(item, p))) continue;
       merged.push(`3D/音视频资产 ${p} 无法在文本盲审中直接播放或渲染核验，需人工查验`);
     }
   }
   if (merged.length > 0) result.unverified = merged;
 }
 
-export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }> {
+export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean }> {
   const specPath = findProjectSpecPath(input.workDir);
   const reviewerSpec = await resolveNativeAgentSpec({ pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: "reviewer", projectOnly: true });
   const rawCustomModel = reviewerSpec && reviewerSpec.source !== "bundled" ? (Array.isArray(reviewerSpec.model) ? reviewerSpec.model[0] : reviewerSpec.model) : undefined;
@@ -233,6 +243,9 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
   }
   let result = parseBlindReviewVerdict(turn.assistantText);
   if (isMalformedReviewVerdict(result) && !input.signal?.aborted) {
+    if (input.remainingBudgetUsd !== undefined && totalUsage.costUsd >= input.remainingBudgetUsd) {
+      return { result, usage: totalUsage, budgetPaused: true };
+    }
     const retryStep: StepState = {
       ...reviewStep,
       goal: `${reviewStep.goal}\n\nIMPORTANT: Your previous review response was empty or contained contradictory PASS/FAIL lines. Output exactly one clean verdict starting with "VERDICT: PASS" or "VERDICT: FAIL".`,

@@ -83,9 +83,13 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
 }
 
 export function buildStepUserPrompt(
-  input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runGoal" | "runContext" | "repairFeedback">,
+  input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runGoal" | "runContext" | "repairFeedback" | "readOnlyRepair">,
 ): string {
-  const parts = [`Task goal:\n${input.step.goal}`];
+  const parts: string[] = [];
+  if (input.readOnlyRepair) {
+    parts.push("[READ-ONLY REPAIR MODE: External tools already ran in an earlier attempt. Ignore any phrasing below requesting bash/eval/browser mutations; do not repeat external actions.]");
+  }
+  parts.push(`Task goal:\n${input.step.goal}`);
   if (input.runGoal?.trim() && !input.step.goal.includes(input.runGoal.trim())) {
     parts.push(`Overall plan goal:\n${input.runGoal.trim()}`);
   }

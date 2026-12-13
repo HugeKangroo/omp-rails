@@ -317,7 +317,7 @@ export function cleanupRunWorktrees(repoRoot: string, runId: string, branches: r
   }
   runGit(repoRoot, ["worktree", "prune"]);
   const allBranches = new Set<string>(branches);
-  const listed = runGit(repoRoot, ["for-each-ref", "--format=%(refname:short)", `refs/heads/omp-rails/${runId}/`]);
+  const listed = runGit(repoRoot, ["for-each-ref", "--format=%(refname:short)", `refs/heads/omp-rails/${runId}/_internal/`]);
   if (listed.ok) {
     for (const line of listed.stdout.split(/\r?\n/)) {
       const b = line.trim();

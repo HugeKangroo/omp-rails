@@ -1,6 +1,6 @@
 {
   "name": "omp-rails",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Thin code-driven DAG & verification harness for Oh My Pi — native Agent Hub integration, isolated Git worktrees, deterministic fast-verify, blind review, and project knowledge governance",
   "type": "module",
   "private": true,

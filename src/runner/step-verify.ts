@@ -1,5 +1,5 @@
 import { classifyDeliverableArtifacts, type UpstreamDeliverable } from "../core/deliverable.ts";
-import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
+import type { RailsSettings, RunState, StepArtifacts, StepDecisionRequest, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
 import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
@@ -32,10 +32,10 @@ export interface SchedulerRuntime {
     truncated?: boolean; workerOutput?: string; reportPath?: string; reportToc?: readonly string[];
     artifacts?: StepArtifacts; runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
     signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
-  }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
+  }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean }>;
 }
 
-export interface StepGateOutcome { passed: boolean; feedback: string; aborted?: boolean; budgetPaused?: boolean; fatal?: boolean; }
+export interface StepGateOutcome { passed: boolean; feedback: string; aborted?: boolean; budgetPaused?: boolean; fatal?: boolean; needsDecision?: StepDecisionRequest; }
 
 export function isStepAbortedOrStopped(step: StepState, signal: AbortSignal): boolean {
   return signal.aborted
@@ -83,16 +83,18 @@ async function runStepBlindReviewGate(input: {
     runGoal: run.goal, runContext: run.context, upstreamDeliverables,
     signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
   };
+  const remainingBudgetUsd = run.maxCostUsd > 0 ? Math.max(0, run.maxCostUsd - run.spentUsd) : undefined;
   const rev = runtime.reviewStep
     ? await runtime.reviewStep(common)
     : await runBlindReview({
         ...common, pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings,
-        launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted, verifyRuns: step.verifyRuns,
+        launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted, verifyRuns: step.verifyRuns, remainingBudgetUsd,
       });
   step.reviewResult = rev.result;
   step.spentUsd += rev.usage.costUsd;
   run.spentUsd += rev.usage.costUsd;
   if (isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
+  if (rev.budgetPaused) return { passed: false, feedback: "", budgetPaused: true };
   if (!rev.result.passed) {
     return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, fatal: rev.infraError === true };
   }
@@ -131,13 +133,24 @@ export async function verifyAndReviewDeliverableStep(
     return { passed: false, feedback: '只读步骤 (mode="read") 禁止执行 Shell verify 命令；请改用 mode="action" 或 "write"。', fatal: true };
   }
   if (!workerOutput.trim()) return { passed: false, feedback: "步骤返回了空内容，未产出有效结论。", fatal: true };
+  let verifiedOutcome = false;
   if (step.verify?.length) {
     const failed = await runStepVerifyPhase(run, runtime, step, workDir, [], false, signal, lane);
     if (failed) return readOnlyRepair ? { ...failed, fatal: true } : failed;
+    verifiedOutcome = true;
   }
   step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
   if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir, repoRoot: run.cwd })) {
     return runStepBlindReviewGate({ run, runtime, effectiveSettings, step, workDir, diffStat: "", diffPatch: "", workerOutput, upstreamDeliverables, signal, lane });
+  }
+  if (!verifiedOutcome && step.mode === "action" && step.externalOutcomeUnconfirmed === true) {
+    return {
+      passed: false, feedback: "",
+      needsDecision: {
+        question: "上一次外部操作在中途中断且结果尚未经自动校验确认，请先核对外部系统实际状态后再决定如何收尾。",
+        options: ["已人工核实完成", "取消本次任务"], askedAt: Date.now(),
+      },
+    };
   }
   return { passed: true, feedback: "" };
 }
@@ -164,7 +177,7 @@ export async function verifyAndReviewWriteStep(
   }
   let cleanWt: { worktreePath: string; branchName: string } | null = null;
   let verifyDir = workDir;
-  if (changedFiles.length > 0 && newIgnored.length > 0 && step.commitSha) {
+  if (changedFiles.length > 0 && step.commitSha) {
     const wt = createInternalWorktree({ repoRoot: run.cwd, runId: run.runId, kind: "clean", tag: step.id, baseCommit: step.commitSha });
     cleanWt = { worktreePath: wt.worktreePath, branchName: wt.branchName };
     verifyDir = wt.worktreePath;
@@ -173,7 +186,7 @@ export async function verifyAndReviewWriteStep(
   try {
     const failed = await runStepVerifyPhase(run, runtime, step, verifyDir, changedFiles, true, signal, lane, verifySnap);
     if (failed) {
-      if (cleanWt && !failed.aborted && failed.feedback) {
+      if (cleanWt && newIgnored.length > 0 && !failed.aborted && failed.feedback) {
         failed.feedback += `\n（注意：工作树新增了被 .gitignore 忽略且不会随写回交付的文件：${newIgnored.join(", ")}，校验已在干净候选树中执行）`;
       }
       return failed;

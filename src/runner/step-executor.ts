@@ -164,7 +164,8 @@ function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
 }
 
 const RECEIPT_SECRET_RE = /((?:authorization\s*:\s*bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|token)\s*[:=]\s*["']?))[^\s"',;}{]+/gi;
-const ELIDED_READ_RE = /\b\d+\s*ln\s+elided\b|\[\s*\d+\s+lines?\s+(?:omitted|elided|truncated)\s*\]|\.\.\.\s*\(truncated\)/i;
+const RECEIPT_JSON_SECRET_RE = /("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|token)"\s*:\s*")[^"]*(")/gi;
+const ELIDED_READ_RE = /\b\d+\s*ln\s+elided\b|\[\s*\d+\s+lines?\s+(?:omitted|elided|truncated)\s*\]|\.\.\.\s*\(truncated\)|\btruncated\s+to\s+\d+\s+chars?\b/i;
 
 function extractRawContentText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -174,9 +175,16 @@ function extractRawContentText(content: unknown): string {
   return "";
 }
 
+export function sanitizeReceiptText(raw: string, maxChars = 600): string {
+  const cleaned = cleanToolResultText(raw)
+    .replace(RECEIPT_JSON_SECRET_RE, "$1[REDACTED]$2")
+    .replace(RECEIPT_SECRET_RE, "$1[REDACTED]")
+    .trim();
+  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned;
+}
+
 function sanitizeReceiptSnippet(content: unknown): string {
-  const cleaned = cleanToolResultText(extractRawContentText(content)).replace(RECEIPT_SECRET_RE, "$1[REDACTED]").trim();
-  return cleaned.length > 600 ? `${cleaned.slice(0, 600)}…` : cleaned;
+  return sanitizeReceiptText(extractRawContentText(content), 600);
 }
 
 function isFullCurrentRead(ev: any): boolean {
