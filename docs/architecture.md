@@ -65,4 +65,4 @@ flowchart TB
 
 1. **安全与宿主信任边界**：Git worktree 隔离与 `mode: "action"` 移除/拦截本地 `write`/`edit` 工具能防止模型误改主目录，但不构成对抗恶意 Shell/`eval` 命令的 OS 沙箱；因后台子会话在无 UI 下启用了 `autoApprove: true`，交互式 `--approval-mode` 弹窗不会拦停后台子步骤的工具调用，且实测 OMP `19.4.9`–`19.5.1` 宿主 `ctx.isProjectTrusted()` 目前恒返回 `true`。处理不可信代码时**必须**依赖 OMP `tools.approval.*` 显式拒绝策略或外部 OS 容器/沙箱。受信任项目下的普通执行子步骤默认继承 OMP 原生执行能力（`eval`/浏览器、MCP、LSP、Skills 与其他已启用扩展，仅保留关闭 `memory`/`autolearn`/`advisor` 与 `omp-rails` 自身防重入）；零历史盲审（`blind-review`）以及 `isProjectTrusted === false` 时按 fail-closed 原则保持精简隔离（关闭 MCP、扩展发现与 Skills，并跳过 `.omp/plugin-overrides.json`、`fastVerifyCommands` 与项目级 `.omp/agents/*.md`）。
 2. **暂停复用 worktree 的极窄跨进程迟滞写入窗口**：当单步因 `pause` / `need_decision` 保留原 worktree，且旧进程中存在未响应终止信号的孤儿异步子进程延迟写盘时，重开续跑复用该 worktree 仍可能看到该迟滞改动；可通过先 `discard` 再重启新计划避免。
-3. **实盘云端评测尚缺**：当前单测与 `check:e2e` 10 场景真实 OMP RPC 门禁均使用本地确定性回环模型（零 API 费用）；不同云端真实模型（含纯 Flash 次级模型）在 `fast`/`balanced`/`strict` 下的实际完成率与费用仍需用户授权计费后对照实测。
+3. **实盘云端评测尚缺**：当前单测与 `check:e2e` 11 场景真实 OMP RPC 门禁均使用本地确定性回环模型（零 API 费用）；不同云端真实模型（含纯 Flash 次级模型）在 `fast`/`balanced`/`strict` 下的实际完成率与费用仍需用户授权计费后对照实测。

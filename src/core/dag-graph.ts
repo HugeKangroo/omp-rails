@@ -272,6 +272,22 @@ export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepS
   return result;
 }
 
+export function findCommonWriteAncestorRef(steps: readonly StepState[], stepA: StepState, stepB: StepState): string | undefined {
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const ancA = collectEffectiveAncestorIds(stepA.dependsOn, byId);
+  const ancB = collectEffectiveAncestorIds(stepB.dependsOn, byId);
+  const common = steps.filter((s) => ancA.has(s.id) && ancB.has(s.id) && s.status === "passed" && Boolean(s.commitSha) && !s.supersededByFirstPass);
+  if (common.length === 0) return undefined;
+  const dominated = new Set<string>();
+  for (const c of common) {
+    const sub = collectEffectiveAncestorIds(c.dependsOn, byId);
+    for (const other of common) if (other.id !== c.id && sub.has(other.id)) dominated.add(other.id);
+  }
+  const top = common.filter((c) => !dominated.has(c.id))
+    .sort((a, b) => ((ancA.get(a.id)! + ancB.get(a.id)!) - (ancA.get(b.id)! + ancB.get(b.id)!)) || a.id.localeCompare(b.id));
+  return top[0]?.commitSha;
+}
+
 export function collectTerminalWriteSteps(steps: readonly StepState[]): StepState[] {
   const passedWrites = steps.filter((s) => s.status === "passed" && Boolean(s.commitSha) && !s.supersededByFirstPass);
   if (passedWrites.length === 0) return [];

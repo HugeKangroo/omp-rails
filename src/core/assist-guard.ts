@@ -1,19 +1,36 @@
 import path from "node:path";
+import { isReadOnlyInspectionBash } from "./loop-guard.ts";
 import { isHostReadOnlyTool } from "./settings.ts";
 import { isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "./tool-observation.ts";
 
-export const COORD_NUDGE_TAG = "[omp-rails coordinator]";
+const COORD_NUDGE_TAG = "[omp-rails coordinator]";
 const HARNESS_TOOL_SET = new Set(["dag_run", "dag_control", "dag_apply", "project_audit"]);
 const HARNESS_CLI_RE = /^\s*(?:dag_run|dag_control|dag_apply|project_audit)\b/;
+const DELEGATE_CLI_RE = /^\s*(?:dag_run\b|dag_control\b.*(?:"action"\s*:\s*"(?:extend|resume|answer)"|--action(?:=|\s+)(?:extend|resume|answer)))/;
+const SHELL_CHAIN_RE = /[\n\r;&|><`$]/;
+const DELEGATE_CONTROL_ACTIONS = new Set(["extend", "resume", "answer"]);
+const ROUTE_A_SOFT_CALLS = 4;
+const ROUTE_A_HARD_CALLS = 6;
 
-export const ROUTE_A_SOFT_CALLS = 4;
-export const ROUTE_A_HARD_CALLS = 6;
-export const ROUTE_A_MAX_DIRECT_FILES = 1;
-
-export function isHarnessToolCall(toolName: string, ev: any): boolean {
+function isHarnessToolCall(toolName: string, ev: any): boolean {
   if (HARNESS_TOOL_SET.has(toolName)) return true;
-  return toolName === "bash" && typeof ev?.input?.command === "string" && HARNESS_CLI_RE.test(ev.input.command);
+  if (toolName !== "bash" || typeof ev?.input?.command !== "string") return false;
+  const cmd = ev.input.command.trim();
+  return !SHELL_CHAIN_RE.test(cmd) && HARNESS_CLI_RE.test(cmd);
 }
+
+function isDelegatingHarnessCall(toolName: string, ev: any): boolean {
+  if (toolName === "dag_run") return true;
+  if (toolName === "dag_control") return DELEGATE_CONTROL_ACTIONS.has(String(ev?.input?.action ?? ""));
+  if (toolName !== "bash" || typeof ev?.input?.command !== "string") return false;
+  const cmd = ev.input.command.trim();
+  return !SHELL_CHAIN_RE.test(cmd) && DELEGATE_CLI_RE.test(cmd);
+}
+
+const isFailedHarnessResultText = (content: unknown): boolean => {
+  const first = typeof content === "string" ? content : (Array.isArray(content) ? String((content[0] as { text?: unknown } | undefined)?.text ?? "") : "");
+  return /^(?:错误：|启动失败：|拍板回复已拦截：|操作失败：)/.test(first.trim());
+};
 
 export function extractDirectWritePaths(ev: any): string[] {
   const inp = ev?.input;
@@ -24,103 +41,101 @@ export function extractDirectWritePaths(ev: any): string[] {
     const cleaned = raw.trim().replace(/^["']|["']$/g, "");
     if (cleaned && cleaned !== "/dev/null") out.add(cleaned);
   };
-  add(inp.path);
-  add(inp.file_path);
+  add(inp.path); add(inp.file_path);
   for (const list of [inp.paths, inp.files]) if (Array.isArray(list)) for (const p of list) add(p);
   for (const blob of [inp.input, inp.patch, inp.diff]) {
     if (typeof blob !== "string") continue;
-    for (const m of blob.matchAll(/^@@:(?:open|create|delete|move|rename|write)\s+(.+)$/gm)) {
-      for (const seg of m[1]!.split(/\s*->\s*/)) add(seg);
-    }
+    for (const m of blob.matchAll(/^@@:(?:open|create|delete|move|rename|write)\s+(.+)$/gm)) for (const seg of m[1]!.split(/\s*->\s*/)) add(seg);
     for (const m of blob.matchAll(/^\*\*\*\s+(?:Update|Add|Delete|Move to)\s+File:\s+(.+)$/gm)) add(m[1]);
   }
   return [...out];
 }
 
 function appendCoordinatorNotice(content: unknown, notice: string): unknown[] | undefined {
-  if (typeof content === "string") {
-    return content.includes(COORD_NUDGE_TAG) ? undefined : [{ type: "text", text: content }, { type: "text", text: notice }];
-  }
+  if (typeof content === "string") return content.includes(COORD_NUDGE_TAG) ? undefined : [{ type: "text", text: content }, { type: "text", text: notice }];
   if (!Array.isArray(content)) return undefined;
   const last = content.at(-1) as { text?: unknown } | undefined;
-  if (typeof last?.text === "string" && last.text.includes(COORD_NUDGE_TAG)) return undefined;
-  return [...content, { type: "text", text: notice }];
+  return typeof last?.text === "string" && last.text.includes(COORD_NUDGE_TAG) ? undefined : [...content, { type: "text", text: notice }];
 }
 
 function formatHardCutReason(kind: "multi_file" | "substantive_cap", count: number): string {
-  const detail = kind === "multi_file"
-    ? `已超过伴随模式单文件直改上限（涉及 ${count} 个本地文件）`
-    : `已在主会话连续执行 ${count} 次非只读实质操作`;
+  const detail = kind === "multi_file" ? `已超过伴随模式单文件直改上限（涉及 ${count} 个本地文件）` : `已在主会话连续执行 ${count} 次非只读实质操作`;
   return `${COORD_NUDGE_TAG} ${detail}，已自动硬切至后台隔离流水线（Git 与非 Git 目录均完整支持隔离写、联网、浏览器、MCP 与零历史盲审）。`
     + '请改用 dag_run（改文件用 template="implement"，外部/浏览器/本地复算用 template="action"，并附清晰 acceptance）；切勿继续在主会话拆步代办。';
 }
 
-function formatSoftNotice(hardEnabled: boolean, escalate: boolean, editedCount: number, subCalls: number): string {
-  if (hardEnabled) {
-    return `${COORD_NUDGE_TAG} 你已在主会话连续执行 ${subCalls} 次实质操作（无隔离与零历史盲审）；`
-      + `修改第 2 个本地文件或第 ${ROUTE_A_HARD_CALLS} 次实质操作将硬切至 dag_run，请优先把剩余工作派入 dag_run 并附 acceptance。`;
+function pickSoftNotice(canWrite: boolean, nudgeCount: number, editedCount: number, subCalls: number): string | null {
+  if (canWrite) {
+    return nudgeCount === 0 && subCalls === ROUTE_A_SOFT_CALLS
+      ? `${COORD_NUDGE_TAG} 你已在主会话连续执行 ${subCalls} 次实质操作（无隔离与零历史盲审）；修改第 2 个本地文件或第 ${ROUTE_A_HARD_CALLS} 次实质操作将硬切至 dag_run，请优先派入 dag_run 并附 acceptance。`
+      : null;
   }
-  const reason = editedCount >= 2 && !escalate ? `直接修改了 ${editedCount} 个本地文件` : `连续执行了 ${subCalls} 次实质工具调用`;
-  const prefix = escalate ? `⚠️ ${COORD_NUDGE_TAG} 再次提醒：你仍在主会话${reason}！` : `${COORD_NUDGE_TAG} 你正在主会话${reason}（无流程编排与零历史盲审）；`;
+  const first = nudgeCount === 0 && (editedCount >= 2 || subCalls >= ROUTE_A_HARD_CALLS);
+  const esc = nudgeCount >= 1 && subCalls >= ROUTE_A_HARD_CALLS * 2 && subCalls % ROUTE_A_HARD_CALLS === 0;
+  if (!first && !esc) return null;
+  const reason = editedCount >= 2 && !esc ? `直接修改了 ${editedCount} 个本地文件` : `连续执行了 ${subCalls} 次实质工具调用`;
+  const prefix = esc ? `⚠️ ${COORD_NUDGE_TAG} 再次提醒：你仍在主会话${reason}！` : `${COORD_NUDGE_TAG} 你正在主会话${reason}（无流程编排与零历史盲审）；`;
   return `${prefix}请优先派入 dag_run（研究/外部/复算可用 mode="action", retryable=true）并附 acceptance。`;
 }
 
-function pickSoftNotice(canWriteWorkspace: boolean, nudgeCount: number, editedCount: number, subCalls: number): string | null {
-  if (canWriteWorkspace) {
-    return nudgeCount === 0 && subCalls === ROUTE_A_SOFT_CALLS ? formatSoftNotice(true, false, editedCount, subCalls) : null;
-  }
-  const firstFallback = nudgeCount === 0 && (editedCount >= 2 || subCalls >= ROUTE_A_HARD_CALLS);
-  const escalateFallback = nudgeCount >= 1 && subCalls >= ROUTE_A_HARD_CALLS * 2 && subCalls % ROUTE_A_HARD_CALLS === 0;
-  return firstFallback || escalateFallback ? formatSoftNotice(false, escalateFallback, editedCount, subCalls) : null;
-}
+const isReadOnlyAssistCall = (pi: any, toolName: string, ev: any): boolean =>
+  !LOCAL_FILE_MUTATE_TOOLS.has(toolName.toLowerCase()) && (isHostReadOnlyTool(pi, toolName) || isReadOnlyInspectionBash(toolName.toLowerCase(), ev?.input));
 
 export function createAssistDelegationGuard(pi: any) {
-  let turnKey = "", usedHarness = false, nudgeCount = 0, substantiveCalls = 0, webSearchCalls = 0;
-  const editedPaths = new Set<string>();
-
-  const resetIfNeeded = (currentTurnKey: string): void => {
-    if (turnKey === currentTurnKey) return;
-    turnKey = currentTurnKey;
-    usedHarness = false; nudgeCount = 0; substantiveCalls = 0; webSearchCalls = 0;
-    editedPaths.clear();
+  let turnKey = "", usedHarness = false, nudgeCount = 0, substantiveCalls = 0, inFlightSub = 0, webSearchCalls = 0;
+  const editedPaths = new Set<string>(), inFlightEdits = new Map<string, string[]>(), anonInFlight: string[][] = [];
+  const callIdOf = (ev: any): string => (typeof ev?.toolCallId === "string" ? ev.toolCallId : (typeof ev?.id === "string" ? ev.id : ""));
+  const reset = (k: string): void => {
+    if (turnKey === k) return;
+    turnKey = k; usedHarness = false; nudgeCount = 0; substantiveCalls = 0; inFlightSub = 0; webSearchCalls = 0;
+    editedPaths.clear(); inFlightEdits.clear(); anonInFlight.length = 0;
+  };
+  const release = (ev: any, isMut: boolean): void => {
+    if (inFlightSub > 0) inFlightSub -= 1;
+    if (!isMut) return;
+    const id = callIdOf(ev);
+    if (id && inFlightEdits.has(id)) inFlightEdits.delete(id);
+    else if (anonInFlight.length > 0) anonInFlight.shift();
   };
 
-  const beforeToolCall = (currentTurnKey: string, ev: any, cwd: string, canWriteWorkspace: boolean): { block: true; reason: string } | undefined => {
-    resetIfNeeded(currentTurnKey);
+  const beforeToolCall = (k: string, ev: any, cwd: string, getCanWrite: () => boolean): { block: true; reason: string } | undefined => {
+    reset(k);
     const toolName = String(ev?.toolName ?? "");
-    if (!toolName || isHarnessToolCall(toolName, ev)) { if (toolName) usedHarness = true; return undefined; }
-    if (usedHarness || !canWriteWorkspace) return undefined;
+    if (!toolName || isHarnessToolCall(toolName, ev) || usedHarness || isReadOnlyAssistCall(pi, toolName, ev) || !getCanWrite()) return undefined;
     const isMut = LOCAL_FILE_MUTATE_TOOLS.has(toolName.toLowerCase());
-    if (!isMut && isHostReadOnlyTool(pi, toolName)) return undefined;
+    const incoming = isMut ? extractDirectWritePaths(ev).map((p) => path.resolve(cwd, p)) : [];
     if (isMut) {
-      const incoming = extractDirectWritePaths(ev).map((p) => path.resolve(cwd, p));
-      const union = new Set([...editedPaths, ...incoming]);
-      if (union.size > ROUTE_A_MAX_DIRECT_FILES) return { block: true, reason: formatHardCutReason("multi_file", union.size) };
-      for (const p of incoming) editedPaths.add(p);
+      const union = new Set<string>([...editedPaths, ...[...inFlightEdits.values()].flat(), ...anonInFlight.flat(), ...incoming]);
+      if (union.size > 1) return { block: true, reason: formatHardCutReason("multi_file", union.size) };
     }
-    if (substantiveCalls >= ROUTE_A_HARD_CALLS - 1) return { block: true, reason: formatHardCutReason("substantive_cap", substantiveCalls + 1) };
+    if (substantiveCalls + inFlightSub >= ROUTE_A_HARD_CALLS - 1) return { block: true, reason: formatHardCutReason("substantive_cap", substantiveCalls + inFlightSub + 1) };
+    inFlightSub += 1;
+    if (isMut) { const id = callIdOf(ev); if (id) inFlightEdits.set(id, incoming); else anonInFlight.push(incoming); }
     return undefined;
   };
 
-  const afterToolResult = (currentTurnKey: string, ev: any, cwd: string, canWriteWorkspace: boolean): { content: unknown[] } | undefined => {
-    resetIfNeeded(currentTurnKey);
+  const afterToolResult = (k: string, ev: any, cwd: string, getCanWrite: () => boolean): { content: unknown[] } | undefined => {
+    reset(k);
     const toolName = String(ev?.toolName ?? "");
-    if (!toolName || isHarnessToolCall(toolName, ev)) { if (toolName) usedHarness = true; return undefined; }
+    if (!toolName) return undefined;
     const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
-    if (usedHarness || ev?.isError === true || isUnexecutedToolResult(details)) return undefined;
-    const low = toolName.toLowerCase();
+    const failed = ev?.isError === true || isUnexecutedToolResult(details);
+    if (isHarnessToolCall(toolName, ev)) {
+      if (!failed && isDelegatingHarnessCall(toolName, ev) && !isFailedHarnessResultText(ev?.content)) usedHarness = true;
+      return undefined;
+    }
+    const low = toolName.toLowerCase(), isMut = LOCAL_FILE_MUTATE_TOOLS.has(low), isRo = isReadOnlyAssistCall(pi, toolName, ev);
+    if (!isRo) release(ev, isMut);
+    if (usedHarness || failed) return undefined;
     if (low === "web_search") {
-      webSearchCalls += 1;
-      if (webSearchCalls !== 6 || nudgeCount > 0) return undefined;
+      if (++webSearchCalls !== 6 || nudgeCount > 0) return undefined;
       nudgeCount += 1;
       const next = appendCoordinatorNotice(ev?.content, `${COORD_NUDGE_TAG} 你已连续联网调研 ${webSearchCalls} 次；复杂多源核查请优先派入 dag_run(template="investigate" 或 "swarm_explore") 并附 acceptance。`);
       return next ? { content: next } : undefined;
     }
-    const isMut = LOCAL_FILE_MUTATE_TOOLS.has(low);
-    if (!isMut && isHostReadOnlyTool(pi, toolName)) return undefined;
+    if (isRo) return undefined;
     if (isMut) for (const p of extractDirectWritePaths(ev)) editedPaths.add(path.resolve(cwd, p));
-    substantiveCalls += 1;
-    const notice = pickSoftNotice(canWriteWorkspace, nudgeCount, editedPaths.size, substantiveCalls);
+    const notice = pickSoftNotice(getCanWrite(), nudgeCount, editedPaths.size, ++substantiveCalls);
     if (!notice) return undefined;
     nudgeCount += 1;
     const next = appendCoordinatorNotice(ev?.content, notice);

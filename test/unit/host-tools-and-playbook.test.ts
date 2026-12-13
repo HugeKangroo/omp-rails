@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { invalidateKnowledgeAuditCache } from "../../src/core/knowledge-audit.ts";
@@ -905,6 +905,51 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         expect(toolCallHook({ toolName: "wait", input: { ids: ["par-hub-2"] } }, ctx)?.block).toBe(true);
         expect(toolCallHook({ toolName: "wait", input: { ids: ["unrelated-job-9"] } }, ctx)).toBeUndefined();
         await tools.get("dag_control")!.execute("c-wait-par-cancel", { action: "cancel" }, undefined, undefined, ctx);
+
+        // 5. P1-4 Route A edge cases: failed 1st edit rollback, parallel bash cap, read-only bash pass, non-delegating harness & lazy cache probe:
+        const isolatedCache = mkdtempSync(path.join(tmpdir(), "rails-v2-lazy-cache-"));
+        const prevCacheEnv = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+        process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = isolatedCache;
+        try {
+          const freshDir = mkdtempSync(path.join(tmpdir(), "rails-v2-ro-lazy-"));
+          try {
+            const roCtx = { cwd: freshDir, isProjectTrusted: true };
+            inputHook({ source: "user" }, roCtx);
+            // Pure read + 10 read-only inspection bash calls never block AND never eagerly create workspace cache dir:
+            for (let i = 1; i <= 10; i += 1) {
+              expect(toolCallHook({ toolName: "bash", input: { command: "git status && git log -n 1" } }, roCtx)).toBeUndefined();
+              expect(toolResultHook({ toolName: "bash", input: { command: "git status && git log -n 1" }, content: [{ type: "text", text: "ok" }] }, roCtx)).toBeUndefined();
+            }
+            expect(readdirSync(isolatedCache).length).toBe(0);
+
+            // Failed 1st edit rolls back inFlightEdits so editing the 1st real file is NOT falsely blocked:
+            inputHook({ source: "user" }, roCtx);
+            expect(toolCallHook({ toolCallId: "e1", toolName: "edit", input: { path: "typo.ts" } }, roCtx)).toBeUndefined();
+            expect(toolResultHook({ toolCallId: "e1", toolName: "edit", input: { path: "typo.ts" }, isError: true, content: "ENOENT" }, roCtx)).toBeUndefined();
+            expect(toolCallHook({ toolCallId: "e2", toolName: "edit", input: { path: "real.ts" } }, roCtx)).toBeUndefined();
+            expect(toolResultHook({ toolCallId: "e2", toolName: "edit", input: { path: "real.ts" }, content: "ok" }, roCtx)).toBeUndefined();
+            expect(toolCallHook({ toolCallId: "e3", toolName: "edit", input: { path: "second.ts" } }, roCtx)?.block).toBe(true);
+
+            // Parallel wave of 6 mutating bash calls blocks the 6th BEFORE any tool_result arrives:
+            inputHook({ source: "user" }, roCtx);
+            for (let i = 1; i <= 5; i += 1) expect(toolCallHook({ toolCallId: `pb${i}`, toolName: "bash", input: { command: `echo ${i} > f${i}` } }, roCtx)).toBeUndefined();
+            expect(toolCallHook({ toolCallId: "pb6", toolName: "bash", input: { command: "echo 6 > f6" } }, roCtx)?.block).toBe(true);
+
+            // project_audit, dag_control(status), failed dag_run, and chained bash do NOT lift Route A cut-off:
+            inputHook({ source: "user" }, roCtx);
+            expect(toolResultHook({ toolName: "project_audit", input: {}, content: "ok" }, roCtx)).toBeUndefined();
+            expect(toolResultHook({ toolName: "dag_control", input: { action: "status" }, content: "ok" }, roCtx)).toBeUndefined();
+            expect(toolResultHook({ toolName: "dag_run", input: { goal: "" }, content: [{ type: "text", text: "错误：请提供清晰的 goal。" }] }, roCtx)).toBeUndefined();
+            expect(toolResultHook({ toolName: "bash", input: { command: "dag_control -j '{\"action\":\"status\"}'; echo hi > a" }, content: "ok" }, roCtx)).toBeUndefined();
+            expect(toolCallHook({ toolCallId: "m1", toolName: "edit", input: { path: "x1.ts" } }, roCtx)).toBeUndefined();
+            expect(toolResultHook({ toolCallId: "m1", toolName: "edit", input: { path: "x1.ts" }, content: "ok" }, roCtx)).toBeUndefined();
+            expect(toolCallHook({ toolCallId: "m2", toolName: "edit", input: { path: "x2.ts" } }, roCtx)?.block).toBe(true);
+          } finally { rmSync(freshDir, { recursive: true, force: true }); }
+        } finally {
+          if (prevCacheEnv === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+          else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCacheEnv;
+          rmSync(isolatedCache, { recursive: true, force: true });
+        }
       } finally {
         if (prevLock === undefined) delete process.env.OMP_RAILS_PLUGIN_LOCK_PATH;
         else process.env.OMP_RAILS_PLUGIN_LOCK_PATH = prevLock;

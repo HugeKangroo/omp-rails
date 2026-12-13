@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readlinkSync, realpathSync, type Stats } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmSync, type Stats } from "node:fs";
 import path from "node:path";
 
 const MAX_GLOB_CACHE_SIZE = 1_024;
@@ -46,13 +46,46 @@ export function staticPrefixOfGlob(pattern: string): string {
   return prefix.join("/");
 }
 
-const tryRealpath = (target: string): string => {
+export const safeRealpath = (target: string): string => {
   try {
     return realpathSync(target);
-  } catch {
+  } catch (err) {
+    void err;
     return path.resolve(target);
   }
 };
+
+export function hasSymlinkAncestor(rootDir: string, relPath: string): boolean {
+  const parts = normalizeRelPath(relPath).split("/").filter(Boolean);
+  let cur = rootDir;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    cur = path.join(cur, parts[i]!);
+    try {
+      const st = lstatSync(cur, { throwIfNoEntry: false });
+      if (!st) return false;
+      if (st.isSymbolicLink()) return true;
+    } catch (err) {
+      void err;
+      return true;
+    }
+  }
+  return false;
+}
+
+export function pruneEmptyParents(rootDir: string, relPath: string): void {
+  let cur = path.posix.dirname(normalizeRelPath(relPath));
+  while (cur && cur !== "." && cur !== "/") {
+    const abs = path.join(rootDir, cur);
+    try {
+      if (readdirSync(abs).length > 0) break;
+      rmSync(abs, { recursive: true, force: true });
+    } catch (err) {
+      void err;
+      break;
+    }
+    cur = path.posix.dirname(cur);
+  }
+}
 
 export interface SafeRealpathResult {
   resolvedPath: string;
@@ -65,7 +98,7 @@ export function resolveSafeTargetRealpath(
   targetPath: string,
   preRealCwd?: string,
 ): SafeRealpathResult {
-  const realCwd = preRealCwd ?? tryRealpath(path.resolve(cwd));
+  const realCwd = preRealCwd ?? safeRealpath(path.resolve(cwd));
   const missing: string[] = [];
   let probe = path.resolve(realCwd, targetPath);
   let hops = 0;
@@ -85,7 +118,7 @@ export function resolveSafeTargetRealpath(
         return { resolvedPath: probe, relPath: "", escapesWorkspace: true };
       }
       try {
-        const target = path.resolve(tryRealpath(path.dirname(probe)), readlinkSync(probe));
+        const target = path.resolve(safeRealpath(path.dirname(probe)), readlinkSync(probe));
         probe = missing.length ? path.join(target, ...missing) : target;
         missing.length = 0;
       } catch {
@@ -100,7 +133,7 @@ export function resolveSafeTargetRealpath(
     probe = parent;
   }
 
-  const anchor = existsSync(probe) ? tryRealpath(probe) : probe;
+  const anchor = existsSync(probe) ? safeRealpath(probe) : probe;
   const resolvedPath = missing.length ? path.join(anchor, ...missing) : anchor;
   const rawRel = path.relative(realCwd, resolvedPath).replaceAll("\\", "/");
   const escapesWorkspace = rawRel === ".." || rawRel.startsWith("../") || path.isAbsolute(rawRel);

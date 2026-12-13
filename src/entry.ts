@@ -128,6 +128,18 @@ function guardActiveRunWaitPoll(ev: any, scheduler: DagScheduler): { block: true
   };
 }
 
+async function shutdownSchedulers(schedulers: Iterable<DagScheduler>): Promise<void> {
+  const waitList: Promise<void>[] = [];
+  for (const scheduler of schedulers) {
+    if (scheduler.hasOwnedActiveRun()) { try { scheduler.pauseRun(); } catch (err) { void err; } }
+    waitList.push(scheduler.waitForIdle());
+  }
+  if (waitList.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { await Promise.race([Promise.allSettled(waitList), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_500); })]); }
+  finally { if (timer) clearTimeout(timer); }
+}
+
 export default function railsExtension(pi: any): void {
   if (isRecursiveExtensionReentry(pi)) return;
 
@@ -146,9 +158,11 @@ export default function railsExtension(pi: any): void {
     return ok;
   };
   let humanTurn = 0;
+  let wakeupTurn = 0;
   let lastHumanPromptAt = 0;
   let sessionEpoch = 0;
   const markHumanTurn = (): void => { humanTurn += 1; lastHumanPromptAt = Date.now(); };
+  const assistTurnKey = (): string => `${sessionEpoch}:${humanTurn}:${wakeupTurn}`;
 
   const resolveRepoKey = (cwd: string): string => {
     const abs = path.resolve(cwd);
@@ -199,18 +213,19 @@ export default function railsExtension(pi: any): void {
     if (settings.mode !== "assist") return undefined;
     const sensBlock = guardAssistSensitiveWrite(pi, ev, cwd, resolveRepoKey(cwd));
     if (sensBlock) return sensBlock;
-    return assistGuard.beforeToolCall(`${sessionEpoch}:${humanTurn}`, ev, cwd, canWriteInDir(cwd));
+    return assistGuard.beforeToolCall(assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
   });
 
   pi.on("tool_result", (ev: any, ctx: any) => {
     const cwd = ctx?.cwd ?? process.cwd();
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     if (settings.mode !== "assist") return undefined;
-    return assistGuard.afterToolResult(`${sessionEpoch}:${humanTurn}`, ev, cwd, canWriteInDir(cwd));
+    return assistGuard.afterToolResult(assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
     if (ev?.reason === "prompt") markHumanTurn();
+    else wakeupTurn += 1;
     const cwd = ctx?.cwd ?? process.cwd();
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     const run = getScheduler(cwd).hydrate(cwd);
@@ -233,17 +248,6 @@ export default function railsExtension(pi: any): void {
 
   pi.on("session_shutdown", async (_ev: any, ctx: any) => {
     syncHostStatusUi(ctx, "off", null);
-    const waitList: Promise<void>[] = [];
-    for (const scheduler of schedulers.values()) {
-      if (scheduler.hasOwnedActiveRun()) { try { scheduler.pauseRun(); } catch (err) { void err; } }
-      waitList.push(scheduler.waitForIdle());
-    }
-    if (waitList.length === 0) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([Promise.allSettled(waitList), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_500); })]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    await shutdownSchedulers(schedulers.values());
   });
 }

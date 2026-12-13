@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { collectEffectiveAncestorIds, collectUpstreamWriteSteps } from "../core/dag-graph.ts";
+import { collectEffectiveAncestorIds, collectUpstreamWriteSteps, findCommonWriteAncestorRef } from "../core/dag-graph.ts";
 import type { UpstreamDeliverable } from "../core/deliverable.ts";
 import { getRigorPolicy } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepState } from "../core/types.ts";
@@ -18,6 +18,20 @@ import {
 
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime };
 
+function mergeUpstreamIntoWorkDir(
+  run: RunState, workDir: string, upstreamWrites: readonly StepState[], keepConflicts: boolean,
+): { ok: boolean; headSha?: string; conflictFiles: string[]; error?: string } {
+  const baseStep = upstreamWrites[0]!;
+  let headSha = baseStep.commitSha;
+  for (const nextStep of upstreamWrites.slice(1)) {
+    const lca = findCommonWriteAncestorRef(run.steps, baseStep, nextStep) ?? run.baseCommit!;
+    const merged = mergeWorkspaceSnapshots(run, workDir, lca, [nextStep.commitSha!], { keepConflicts });
+    if (!merged.ok) return merged;
+    if (merged.headSha) headSha = merged.headSha;
+  }
+  return { ok: true, headSha, conflictFiles: [] };
+}
+
 function prepareNonWriteWorkDir(run: RunState, step: StepState): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
   const up = collectUpstreamWriteSteps(step, run.steps);
   if (up.length === 0) return { ok: true, workDir: resolveRunTargetDir(run) };
@@ -25,7 +39,7 @@ function prepareNonWriteWorkDir(run: RunState, step: StepState): { ok: boolean; 
   if (step.worktreePath && existsSync(step.worktreePath)) return { ok: true, workDir: step.worktreePath };
   const wt = createStepWorkspace(run, step.id, up[0]!.commitSha!);
   if (up.length > 1) {
-    const merged = mergeWorkspaceSnapshots(run, wt.worktreePath, run.baseCommit!, up.slice(1).map((u) => u.commitSha!));
+    const merged = mergeUpstreamIntoWorkDir(run, wt.worktreePath, up, false);
     if (!merged.ok) { removeWorkspaceHandle(run, wt.worktreePath, wt.branchName); return { ok: false, workDir: run.cwd, error: merged.error, conflictFiles: merged.conflictFiles }; }
     step.baseCommit = merged.headSha ?? wt.baseCommit;
   } else step.baseCommit = wt.baseCommit;
@@ -57,13 +71,7 @@ export function prepareStepWorkDir(
       step.worktreePath = undefined; step.branchName = undefined; step.baseCommit = undefined;
       return { ok: false, workDir: run.cwd, error: "冲突解决步骤一次最多合并 2 个冲突上游分支，请分步合并。" };
     }
-    const merged = mergeWorkspaceSnapshots(
-      run,
-      wt.worktreePath,
-      run.baseCommit,
-      upstreamWrites.slice(1).map((u) => u.commitSha!),
-      { keepConflicts: step.allowConflictWorktree === true },
-    );
+    const merged = mergeUpstreamIntoWorkDir(run, wt.worktreePath, upstreamWrites, step.allowConflictWorktree === true);
     if (!merged.ok) {
       if (step.allowConflictWorktree && merged.conflictFiles.length > 0) {
         step.conflictFiles = merged.conflictFiles;

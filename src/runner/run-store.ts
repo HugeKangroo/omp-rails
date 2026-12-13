@@ -10,7 +10,7 @@ import type { RailsSettings, RunState, RunStatus, StepInput, StepState, Template
 import {
   isRunActive, isRunOwnerAlive, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE,
 } from "./run-lock.ts";
-import { cleanupRunWorkspaces, removeWorkspaceHandle } from "./workspace-driver.ts";
+import { cleanupRunWorkspaces, removeWorkspaceHandle, toProjectRelPaths } from "./workspace-driver.ts";
 
 export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun,
@@ -293,10 +293,11 @@ export function collectRunUnverifiedNotes(run: RunState): string[] {
 }
 
 export function resolveDisplayArtifactPaths(run: RunState, step: StepState, paths: readonly string[]): string[] {
-  if (!run.baseCommit || run.status === "applied" || run.status === "completed") return [...paths];
+  const display = toProjectRelPaths(run, paths);
+  if (!run.baseCommit || run.status === "applied" || run.status === "completed") return display;
   const base = (run.candidateWorktree && existsSync(run.candidateWorktree)) ? run.candidateWorktree : (step.worktreePath && existsSync(step.worktreePath) ? step.worktreePath : "");
-  if (!base) return [...paths];
-  return paths.map((p) => { const abs = path.join(base, p); return existsSync(abs) ? `${p} (${abs})` : p; });
+  if (!base) return display;
+  return paths.map((p, i) => { const abs = path.join(base, p); return existsSync(abs) ? `${display[i]} (${abs})` : display[i]!; });
 }
 
 export function assertRunMutable(run: RunState | null, verb: string, blockCompleted = true): RunState {
@@ -318,14 +319,6 @@ export function applyBudgetContinue(run: RunState, newMaxCostUsd: number): void 
 
 export const isRunTerminalOrStale = (current: RunState | null, expected: RunState): boolean =>
   current !== expected || expected.status === "cancelled" || expected.status === "applied" || expected.status === "applying" || expected.status === "apply_failed" || expected.status === "completed";
-
-export function formatNonGitWriteBlockMsg(mode?: string): string {
-  const base = "当前目录受隔离护栏限制，暂不可启用本地隔离写（如根目录/家目录/超限大目录；mode='read' 与 mode='action' 不受影响）。";
-  return mode === "strict_coordinator"
-    ? `${base}请切入具体任务子目录或通过 dag_run(scopeDir=...) 缩小隔离范围。`
-    : `${base}请切入具体任务子目录、传 scopeDir 缩小隔离范围，或按需直接在主会话操作。`;
-}
-export const NON_GIT_WRITE_BLOCK_MSG = formatNonGitWriteBlockMsg("assist");
 
 export function formatBudgetPauseQuestion(run: RunState): string {
   const nextCap = computeSuggestedBudgetCap(run);

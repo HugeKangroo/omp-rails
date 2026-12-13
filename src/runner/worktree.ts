@@ -1,7 +1,8 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
+import { safeRealpath } from "../core/paths.ts";
 
 const GIT_ENV = {
   ...process.env,
@@ -125,11 +126,6 @@ export interface CommitStepResult { commitSha?: string; changedFiles: string[]; 
 
 function parseNullPaths(buf: Buffer): string[] {
   return buf.toString("utf8").split("\0").filter(Boolean).sort();
-}
-
-export function gitBlobExistsAtCommit(repoRoot: string, commitSha: string, relPath: string): boolean {
-  if (!commitSha || !relPath) return false;
-  return runGit(repoRoot, ["cat-file", "-e", `${commitSha}:${relPath}`]).ok;
 }
 
 export function readGitBlobAtCommit(repoRoot: string, commitSha: string, relPath: string): Buffer | null {
@@ -297,8 +293,6 @@ export function removeStepWorktree(repoRoot: string, worktreePath?: string, bran
   }
   if (branchName) runGit(repoRoot, ["branch", "-D", branchName]);
 }
-
-function safeRealpath(p: string): string { try { return realpathSync(p); } catch { return path.resolve(p); } }
 
 export function cleanupRunWorktrees(repoRoot: string, runId: string, branches: readonly string[]): void {
   const runDir = path.resolve(repoRoot, ".omp-rails", "worktrees", runId), runDirReal = safeRealpath(runDir);

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { findReadySteps, isLinearPlan } from "../core/dag-graph.ts";
+import { extendDagSteps, findReadySteps, isLinearPlan } from "../core/dag-graph.ts";
 import type { RunState, StepInput, StepState, TemplateName } from "../core/types.ts";
 import type { RestoreUndoResult } from "./fs-diff.ts";
 import * as delivery from "./run-delivery.ts";
@@ -8,7 +8,7 @@ import { prepareStepWorkDir, runStepPipeline, type AgentLaneCallbacks, type Agen
 import { ensureRunWorkspaceBaseline, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
 
 export type { ApplyPreviewResult } from "./run-delivery.ts";
-export { formatNonGitWriteBlockMsg, isRunActive, loadActiveRun, NON_GIT_WRITE_BLOCK_MSG, runNeedsDeliveryTools, runStateFilePath } from "./run-store.ts";
+export { isRunActive, loadActiveRun, runNeedsDeliveryTools, runStateFilePath } from "./run-store.ts";
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./step-pipeline.ts";
 
 export interface BudgetAnswerOptions { budgetDecision?: "stop" | "continue" | "keep_paused"; newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; allowActionRetry?: boolean; }
@@ -76,7 +76,7 @@ export class DagScheduler {
   startRun(input: { cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string; acceptance?: readonly string[]; template?: TemplateName; steps: StepInput[]; runtime: SchedulerRuntime }): RunState {
     const needsWrite = input.steps.some((s) => s.mode === "write");
     const probe = probeWorkspace(input.cwd, input.scopeDir);
-    if (needsWrite && !probe.canWrite) throw new Error(probe.blockReason ?? store.formatNonGitWriteBlockMsg(input.runtime.settings.mode));
+    if (needsWrite && !probe.canWrite) throw new Error(probe.blockReason ?? "当前目录暂不可启用本地隔离写，请切入具体任务子目录或传入 scopeDir。");
     if (input.scopeDir?.trim() && !probe.scopeRel) throw new Error(probe.blockReason ?? `scopeDir "${input.scopeDir}" 无效。`);
     let prior: RunState | null = null;
     const nextRun = store.withRunLock(probe.root, () => {
@@ -101,6 +101,7 @@ export class DagScheduler {
     const run = store.assertRunMutable(this.run, "追加步骤", false);
     this.assertNotOwnedElsewhere(run, "追加步骤");
     if (run.budgetPaused) throw new Error('当前计划因费用上限暂停，请先回答是否继续或停止后再追加步骤。');
+    extendDagSteps(run.steps, additions);
     if (additions.some((s) => s.mode === "write")) ensureRunWorkspaceBaseline(run);
     if (runtime) this.runtime = runtime;
     store.appendExtendedSteps(run, additions);

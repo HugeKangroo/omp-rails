@@ -191,10 +191,14 @@ export function isPathSensitiveInDir(inspectDir: string, rel: string, symlinkRoo
   return collectGovernanceSymlinkLinks(inspectDir).some((e) => matchGovernanceLink(normRel, e) || matchGovernanceLink(normPhys, e));
 }
 
-export function collectSensitiveGovernance(inspectDir: string, cwd: string, changed: readonly string[]): { sensitive: Set<string>; sensitiveLinks: string[] } {
-  const links = [...collectGovernanceSymlinkLinks(inspectDir), ...(inspectDir !== cwd ? collectGovernanceSymlinkLinks(cwd) : [])];
+export function collectSensitiveGovernance(inspectDir: string, cwd: string, changed: readonly string[], scopeDir?: string): { sensitive: Set<string>; sensitiveLinks: string[] } {
+  const normScope = scopeDir ? normalizeRelPath(scopeDir).replace(/\/+$/, "") : "";
+  const localLinks = collectGovernanceSymlinkLinks(inspectDir).map((e) => normScope && inspectDir !== cwd
+    ? { ...e, linkRel: `${normScope}/${e.linkRel}`, targetRel: `${normScope}/${e.targetRel}` } : e);
+  const links = [...localLinks, ...(inspectDir !== cwd ? collectGovernanceSymlinkLinks(cwd) : [])];
   const roots = [...new Set(links.filter((e) => !isGovernanceSensitivePath(e.targetRel)).map((e) => e.targetRel.toLowerCase()))];
-  const sensitive = new Set<string>(changed.filter((rel) => isPathSensitiveInDir(inspectDir, rel, roots)));
+  const resolveDir = normScope && inspectDir !== cwd ? cwd : inspectDir;
+  const sensitive = new Set<string>(changed.filter((rel) => isPathSensitiveInDir(resolveDir, rel, roots)));
   const linkHits = new Set<string>();
   for (const rel of changed) {
     const normRel = rel.replace(/^\/+/, "").toLowerCase();
@@ -204,13 +208,14 @@ export function collectSensitiveGovernance(inspectDir: string, cwd: string, chan
 }
 
 export function inspectChangedGovernance(input: {
-  cwd: string; inspectRoot?: string; changedFiles: readonly string[]; isProjectTrusted: boolean; rules?: readonly DocSyncRule[] | null;
+  cwd: string; configCwd?: string; inspectRoot?: string; scopeDir?: string; changedFiles: readonly string[]; isProjectTrusted: boolean; rules?: readonly DocSyncRule[] | null;
 }): GovernanceHighlight {
   const changed = [...new Set(input.changedFiles.map(normalizeRelPath).filter(Boolean))].sort();
   const inspectDir = input.inspectRoot ?? input.cwd;
-  const { sensitive, sensitiveLinks } = collectSensitiveGovernance(inspectDir, input.cwd, changed);
+  const projectDir = input.scopeDir && inspectDir !== input.cwd ? input.cwd : inspectDir;
+  const { sensitive, sensitiveLinks } = collectSensitiveGovernance(inspectDir, input.cwd, changed, input.scopeDir);
 
-  const rules = input.rules !== undefined ? input.rules : loadProjectDocSyncRules(input.cwd, input.isProjectTrusted);
+  const rules = input.rules !== undefined ? input.rules : loadProjectDocSyncRules(input.configCwd ?? input.cwd, input.isProjectTrusted);
   const defaultCandidates = changed.filter((f) => !matchesGlobList(f, NON_TRIGGERS) && !isInstructionBasename(f) && !isSpecDocPath(f));
   const triggers = new Set<string>();
   const suggested = new Set<string>();
@@ -221,14 +226,14 @@ export function inspectChangedGovernance(input: {
       for (const file of defaultCandidates) if (matchesGlobList(file, DEFAULT_CONTRACT_ENTRIES)) triggers.add(file);
       const docsTouched = changed.some((f) => matchesGlobList(f, ORDINARY_DOCS) && !isInstructionBasename(f));
       if (triggers.size > 0 && !docsTouched) {
-        if (pathStat(path.join(inspectDir, "README.md"))?.isFile()) suggested.add("README.md");
-        if (pathStat(path.join(inspectDir, "docs"))?.isDirectory()) suggested.add("docs/");
+        if (pathStat(path.join(projectDir, "README.md"))?.isFile()) suggested.add("README.md");
+        if (pathStat(path.join(projectDir, "docs"))?.isDirectory()) suggested.add("docs/");
       }
     } else {
       for (const rule of rules) {
         if (rule.requireApproval) {
           for (const touched of changed) {
-            const phys = resolveSafeTargetRealpath(inspectDir, touched);
+            const phys = resolveSafeTargetRealpath(projectDir, touched);
             if (matchesGlobList(touched, rule.docs) || (!phys.escapesWorkspace && matchesGlobList(phys.relPath, rule.docs))) {
               sensitive.add(touched);
             }
@@ -249,7 +254,7 @@ export function inspectChangedGovernance(input: {
   const docDriftSummary = suggestedDocs.length > 0
     ? `本次修改了 ${triggerList.slice(0, 3).join(", ")}${labelNote}，建议顺便检查文档：${suggestedDocs.join(", ")}`
     : undefined;
-  const specHint = buildSpecSyncHint(inspectDir, changed, defaultCandidates);
+  const specHint = buildSpecSyncHint(projectDir, changed, defaultCandidates);
   return {
     sensitiveFiles: [...sensitive].sort(),
     ...(sensitiveLinks.length > 0 ? { sensitiveLinks } : {}),

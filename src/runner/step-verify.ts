@@ -6,8 +6,8 @@ import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } 
 import { offloadStepSummary } from "./run-store.ts";
 import type { ExecuteStepTurnResult, ExternalSideEffectEvent } from "./step-executor.ts";
 import {
-  buildWorkspacePreview, createInternalWorkspace, findWorkspaceConflicts, isWorkspaceClean,
-  listWorkspaceIgnoredFiles, listWorkspaceUnmergedPaths, removeWorkspaceHandle, sealWorkspaceStep,
+  buildWorkspacePreview, createInternalWorkspace, findWorkspaceConflicts, isCowRun, isWorkspaceClean,
+  listWorkspaceIgnoredFiles, listWorkspaceUnmergedPaths, removeWorkspaceHandle, sealWorkspaceStep, toProjectRelPaths,
 } from "./workspace-driver.ts";
 
 export interface AgentLaneCallbacks { setActivity: (label: string) => void; appendMessage: (msg: unknown) => void; signal: AbortSignal; agentHubId?: string; }
@@ -55,7 +55,14 @@ function checkWriteStepConflicts(run: RunState, step: StepState, workDir: string
   if (unresolved.length > 0) {
     return `冲突文件仍包含未解决的冲突标记（${unresolved.join(", ")}），请彻底清理冲突标记并保留正确合并内容后再完成。`;
   }
-  const untouched = listWorkspaceUnmergedPaths(run, workDir).filter((rel) => {
+  const unmerged = listWorkspaceUnmergedPaths(run, workDir);
+  if (isCowRun(run)) {
+    if (unmerged.length > 0) {
+      return `冲突文件仍存在未处理的冲突副本标记（${unmerged.join(", ")}），请核对 *.omp-conflict-theirs / *.omp-conflict-theirs-deleted 后保留正确版本并删除冲突标记文件后再完成。`;
+    }
+    return null;
+  }
+  const untouched = unmerged.filter((rel) => {
     const prev = preConflictFps.get(rel);
     return Boolean(prev && fingerprintsEqual(captureWorkspaceFingerprint(workDir, rel), prev));
   });
@@ -183,9 +190,10 @@ export async function verifyAndReviewWriteStep(
     cleanWt = { worktreePath: wt.worktreePath, branchName: wt.branchName };
     verifyDir = wt.worktreePath;
   }
+  const projectChangedFiles = toProjectRelPaths(run, changedFiles);
   const verifySnap = snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, step.verify);
   try {
-    const failed = await runStepVerifyPhase(run, runtime, step, verifyDir, changedFiles, true, signal, lane, verifySnap);
+    const failed = await runStepVerifyPhase(run, runtime, step, verifyDir, projectChangedFiles, true, signal, lane, verifySnap);
     if (failed) {
       if (cleanWt && newIgnored.length > 0 && !failed.aborted && failed.feedback) {
         failed.feedback += `\n（注意：工作树新增了被 .gitignore 忽略且不会随写回交付的文件：${newIgnored.join(", ")}，校验已在干净候选树中执行）`;
@@ -197,7 +205,7 @@ export async function verifyAndReviewWriteStep(
     }
     step.artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
     let reviewPassed = false;
-    if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles, workDir: verifyDir, repoRoot: run.cwd })) {
+    if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: projectChangedFiles, workDir: verifyDir, repoRoot: run.cwd })) {
       const reviewDiff = step.baseCommit && step.commitSha
         ? buildWorkspacePreview(run, step.baseCommit, step.commitSha)
         : { diffStat: "(no tracked file changes)", diffPatch: "(empty diff — zero tracked file modifications)", truncated: false };
