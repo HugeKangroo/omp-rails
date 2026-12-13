@@ -28,7 +28,8 @@ export const isCandidateVerified = (run: RunState, expectedConfigHash?: string):
   run.schemaVersion === RUN_SCHEMA_VERSION
   && Boolean(run.candidateCommit)
   && run.verifiedCandidateCommit === run.candidateCommit
-  && (!expectedConfigHash || !run.verifiedConfigHash || run.verifiedConfigHash === expectedConfigHash);
+  && Boolean(run.verifiedConfigHash)
+  && (!expectedConfigHash || run.verifiedConfigHash === expectedConfigHash);
 
 export function projectSafeRunStatus(run: RunState): RunStatus {
   const projected = projectRunStatus(run.steps, run.budgetPaused === true);
@@ -101,13 +102,15 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
 
 export function createInitialRunState(params: {
   repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
-  goal: string; context?: string; template?: TemplateName; steps: readonly StepInput[]; settings: RailsSettings;
+  goal: string; context?: string; acceptance?: readonly string[]; template?: TemplateName; steps: readonly StepInput[]; settings: RailsSettings;
 }): RunState {
   const now = Date.now();
+  const planAcceptance = params.acceptance?.map((a) => a.trim()).filter(Boolean);
   return {
     schemaVersion: RUN_SCHEMA_VERSION, revision: 0, ownerPid: process.pid,
     runId: `run-${randomUUID().slice(0, 8)}`, cwd: params.repoRoot, launchCwd: params.launchCwd, goal: params.goal.trim(),
     ...(params.context?.trim() ? { context: params.context.trim() } : {}),
+    ...(planAcceptance?.length ? { acceptance: [...new Set(planAcceptance)] } : {}),
     ...(params.template ? { template: params.template } : {}),
     isGitRepo: params.isGitRepo, ...(params.baseCommit ? { baseCommit: params.baseCommit } : {}),
     status: "running", steps: buildDagSteps(params.steps), spentUsd: 0, maxCostUsd: params.settings.maxCostUsd,
@@ -181,6 +184,15 @@ export function appendExtendedSteps(run: RunState, additions: readonly StepInput
   const prevCount = run.steps.length;
   const hadConflictError = Boolean(run.error?.includes("冲突") || run.steps.some((s) => s.conflictFiles?.length));
   run.steps = extendDagSteps(run.steps, additions);
+  if (run.acceptance?.length) {
+    const appended = run.steps.slice(prevCount);
+    const depended = new Set(appended.flatMap((s) => s.dependsOn));
+    const hasWrites = run.steps.some((s) => s.mode === "write");
+    for (const s of appended) {
+      if (depended.has(s.id) || (hasWrites && s.mode !== "write")) continue;
+      s.acceptance = [...new Set([...run.acceptance, ...(s.acceptance ?? [])])];
+    }
+  }
   if (hadConflictError) markConflictResolveSteps(run, prevCount);
   clearRunCandidate(run); run.error = undefined; run.ownerPid = process.pid; run.status = "running";
 }

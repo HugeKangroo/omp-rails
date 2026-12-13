@@ -9,6 +9,7 @@ import { buildPlaybookBlock, injectPlaybookOnce, PLAYBOOK_OPEN_TAG } from "../..
 import { formatReadOnlyDagSummary, formatStatusLine } from "../../src/host/status-ui.ts";
 import { createSubagentBridge } from "../../src/host/subagent-bridge.ts";
 import { runStateFilePath } from "../../src/runner/dag-scheduler.ts";
+import { computeVerifyConfigHash } from "../../src/runner/fast-verify.ts";
 import { RUN_SCHEMA_VERSION } from "../../src/runner/run-lock.ts";
 
 const GIT_ENV = {
@@ -368,7 +369,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       });
       mkdirSync(path.dirname(runStateFilePath(dir)), { recursive: true });
       writeFileSync(runStateFilePath(dir), JSON.stringify({
-        schemaVersion: RUN_SCHEMA_VERSION, runId: "run-sens", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit, candidateCommit, verifiedCandidateCommit: candidateCommit, status: "ready_to_apply",
+        schemaVersion: RUN_SCHEMA_VERSION, runId: "run-sens", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit, candidateCommit, verifiedCandidateCommit: candidateCommit, verifiedConfigHash: computeVerifyConfigHash(repoRoot, true, "balanced"), status: "ready_to_apply",
         steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, commitSha: candidateCommit, changedFiles: ["skills/demo/SKILL.md"], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 100,
       }));
@@ -446,7 +447,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const ord = initGitCandidate(ordDir, { "note.txt": "plain\n" });
       mkdirSync(path.dirname(runStateFilePath(ordDir)), { recursive: true });
       writeFileSync(runStateFilePath(ordDir), JSON.stringify({
-        schemaVersion: RUN_SCHEMA_VERSION, runId: "run-ord", cwd: ord.repoRoot, goal: "ordinary", isGitRepo: true, baseCommit: ord.baseCommit, candidateCommit: ord.candidateCommit, verifiedCandidateCommit: ord.candidateCommit, status: "ready_to_apply",
+        schemaVersion: RUN_SCHEMA_VERSION, runId: "run-ord", cwd: ord.repoRoot, goal: "ordinary", isGitRepo: true, baseCommit: ord.baseCommit, candidateCommit: ord.candidateCommit, verifiedCandidateCommit: ord.candidateCommit, verifiedConfigHash: computeVerifyConfigHash(ord.repoRoot, true, "fast"), status: "ready_to_apply",
         steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, commitSha: ord.candidateCommit, changedFiles: ["note.txt"], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 100,
       }));
@@ -549,7 +550,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       await handlers.get("before_agent_start")!({ reason: "prompt", systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
 
       const readyDisk = {
-        ...runRunning, revision: 6, status: "ready_to_apply", candidateCommit, verifiedCandidateCommit: candidateCommit,
+        ...runRunning, revision: 6, status: "ready_to_apply", candidateCommit, verifiedCandidateCommit: candidateCommit, verifiedConfigHash: computeVerifyConfigHash(repoRoot, true, "fast"),
         steps: [{ ...runRunning.steps[0], status: "passed", commitSha: candidateCommit, changedFiles: ["ok.txt"] }],
       };
       writeFileSync(runStateFilePath(dir), JSON.stringify(readyDisk));
@@ -737,7 +738,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         mkdirSync(path.join(repoRoot, ".omp-rails"), { recursive: true });
         writeFileSync(runStateFilePath(repoRoot), JSON.stringify({
           schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "r-unv-git", cwd: repoRoot, goal: "Visual delivery", isGitRepo: true,
-          baseCommit, candidateCommit, verifiedCandidateCommit: candidateCommit, status: "ready_to_apply",
+          baseCommit, candidateCommit, verifiedCandidateCommit: candidateCommit, verifiedConfigHash: computeVerifyConfigHash(repoRoot, true, "balanced"), status: "ready_to_apply",
           integratedReview: { passed: true, verdict: "PASS", issues: [], unverified: ["Integrated visual check needed"] },
           steps: [{
             id: "w", title: "Render", goal: "Render", mode: "write", dependsOn: [], join: "all", status: "passed",

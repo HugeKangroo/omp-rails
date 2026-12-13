@@ -13,6 +13,12 @@ export interface DiscoveredAgentSpec {
   prompt?: string;
 }
 
+export interface ExternalSideEffectEvent {
+  toolName: string;
+  phase: "start" | "result";
+  receipt?: string;
+}
+
 export interface ExecuteStepTurnInput {
   pi: any;
   hostCtx: any;
@@ -33,6 +39,7 @@ export interface ExecuteStepTurnInput {
   signal?: AbortSignal;
   onActivity?: (label: string) => void;
   onMessage?: (msg: unknown) => void;
+  onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
 }
 
 export interface ExecuteStepTurnResult {
@@ -57,11 +64,13 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
   const decisionRule = input.noContextFiles === true
     ? ""
     : " Only call `need_decision` if you hit a genuine ambiguity, missing preference, or creative/direction trade-off requiring the human user's decision.";
-  const modeGuidance = input.step.mode === "read"
-    ? `Stay strictly read-only. Separate verified facts (citing observed files/lines/sources) from inferences; explicitly flag unverified facts, gaps, or uncovered scope instead of guessing to pad your answer.${decisionRule} Finish with a concise, well-structured factual report.`
-    : (input.step.mode === "action"
-      ? `You have full OMP external/interactive capabilities (browser/eval, MCP, LSP, commands) inside a clean session, but MUST NOT modify local workspace files.${decisionRule} Finish with a concise factual report noting any generated preview/media paths and unverified boundaries.`
-      : `You are working inside an isolated workspace. Produce clean, minimal deliverables directly on disk; this assignment explicitly instructs you to run relevant verification checks where applicable. Keep source code free of redundant narrating comments (express code intent via names, types, and tests) and keep prose/docs accurate and concise. In your final summary, state concrete deliverables/changes, exact verification results, any visual/media preview paths produced, and any unverified scope or remaining risk — never claim unverified results.${decisionRule}`);
+  const modeGuidance = input.readOnlyRepair
+    ? `You are in READ-ONLY repair/reconciliation mode because an external side-effecting tool ALREADY ran in an earlier attempt. Non-read-only external tools (bash, eval, mutating calls) have been removed from your active tool list. Do NOT fabricate or claim a new external mutation — only revise the report/explanation based on the captured receipt, run read-only verification if available, or call \`need_decision\` if human reconciliation or explicit re-authorization is needed.`
+    : (input.step.mode === "read"
+      ? `Stay strictly read-only. Separate verified facts (citing observed files/lines/sources) from inferences; explicitly flag unverified facts, gaps, or uncovered scope instead of guessing to pad your answer.${decisionRule} Finish with a concise, well-structured factual report.`
+      : (input.step.mode === "action"
+        ? `You have full OMP external/interactive capabilities (browser/eval, MCP, LSP, commands) inside a clean session, but MUST NOT modify local workspace files.${decisionRule} Finish with a concise factual report noting any generated preview/media paths and unverified boundaries.`
+        : `You are working inside an isolated workspace. Produce clean, minimal deliverables directly on disk; this assignment explicitly instructs you to run relevant verification checks where applicable. Keep source code free of redundant narrating comments (express code intent via names, types, and tests) and keep prose/docs accurate and concise. In your final summary, state concrete deliverables/changes, exact verification results, any visual/media preview paths produced, and any unverified scope or remaining risk — never claim unverified results.${decisionRule}`));
   const blocks = [
     `You are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.`,
     modeGuidance,

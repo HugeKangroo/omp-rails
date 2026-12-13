@@ -919,7 +919,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           if (allText.includes("EXT-42")) actionRepairSawReceipt = true;
           return sseText([
             "# Delivery Summary",
-            "Updated the online form address to standard English and Pinyin formatting based on receipt EXT-42 without repeating external submission.",
+            "Corrected the delivery report formatting to standard English and Pinyin based on captured receipt EXT-42 without repeating any external submission.",
             "All mandatory contact, postal code, district, and municipality inputs passed client-side validation with zero warnings.",
             "Cross-checked the transliteration against the traveler passport record and confirmed exact spelling alignment across all fields.",
             "## Verified Fields",

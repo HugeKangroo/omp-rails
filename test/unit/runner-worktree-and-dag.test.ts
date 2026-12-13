@@ -2247,13 +2247,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("enforces Tier 1 polish invariants: G01 budget-stop/exceeded integrated review, G04 applying WAL, G05a/c undo, G06b cancel CAS, G07a/c resume/extend, G08c/G09b/G10b", async () => {
-    const repo = initTempGitRepo("rails-v2-tier1-");
-    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+  test("enforces Tier 1a polish invariants: G01 budget-stop/exceeded integrated review, G07a/c resume/extend & G08c", async () => {
+    const repo = initTempGitRepo("rails-v2-tier1a-");
     try {
-      const { lstatSync, mkdirSync, readlinkSync, symlinkSync, truncateSync } = await import("node:fs");
-      const { listUnrestorableUndoFiles } = await import("../../src/runner/fs-diff.ts");
-      const { saveActiveRun } = await import("../../src/runner/run-store.ts");
 
       // G01a: Budget stop NEVER launches a new paid integrated blind review, nor bypasses strict review:
       let g01StopReviews = 0;
@@ -2424,6 +2420,18 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await sG07c.waitForIdle();
       expect(sG07c.getRun()!.status).toBe("ready_to_apply");
       await sG07c.discardRun();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces Tier 1b polish invariants: G04 applying WAL, G05a/c undo, G06b cancel CAS, G09b & G10b", async () => {
+    const repo = initTempGitRepo("rails-v2-tier1b-");
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+    try {
+      const { lstatSync, mkdirSync, readlinkSync, symlinkSync, truncateSync } = await import("node:fs");
+      const { listUnrestorableUndoFiles } = await import("../../src/runner/fs-diff.ts");
+      const { saveActiveRun } = await import("../../src/runner/run-store.ts");
 
       // G05a: Undo restores symlink that was replaced by a regular file without EEXIST half-restore:
       symlinkSync("README.md", path.join(repo, "sym_item"));
@@ -3335,6 +3343,426 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       }
     } finally {
       rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces N1 internal worktree isolation, N2 durable side-effect receipt & N3 obligation preservation", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+
+    // N1: Parallel steps 'a' and 'a-clean' NEVER collide when 'a' spawns an internal clean-verify worktree:
+    const n1Repo = initTempGitRepo("rails-v2-n1-");
+    try {
+      writeFileSync(path.join(n1Repo, ".gitignore"), "*.tmp\n");
+      execFileSync("git", ["add", ".gitignore"], { cwd: n1Repo, env: gitEnv });
+      execFileSync("git", ["commit", "-m", "ignore tmp"], { cwd: n1Repo, env: gitEnv });
+      const sN1 = new DagScheduler();
+      let resolveWait!: () => void;
+      const waiting = new Promise<void>((r) => { resolveWait = r; });
+      let originalPath = "";
+      const n1Rt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        onStateChange: (r: any) => { if (r.steps[1]?.status === "waiting_decision") resolveWait(); },
+        executeTurn: async ({ step, workDir }: any) => {
+          const done = { outcome: "done" as const, assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          if (step.id === "a") {
+            await waiting;
+            writeFileSync(path.join(workDir, "a.txt"), "a\n");
+            writeFileSync(path.join(workDir, "foo.tmp"), "cache\n");
+          } else if (!step.answer) {
+            originalPath = path.join(workDir, "original.txt");
+            writeFileSync(originalPath, "original\n");
+            return { ...done, outcome: "needs_decision" as const, decision: { question: "continue?", askedAt: Date.now() } };
+          } else {
+            writeFileSync(path.join(workDir, "final.txt"), "final\n");
+          }
+          return done;
+        },
+      };
+      sN1.startRun({
+        cwd: n1Repo, goal: "N1 collision test",
+        steps: [
+          { id: "a", title: "A", goal: "Write a", mode: "write", review: false },
+          { id: "a-clean", title: "A-clean", goal: "Write draft", mode: "write", review: false },
+        ],
+        runtime: n1Rt,
+      });
+      await sN1.waitForIdle();
+      expect(existsSync(originalPath)).toBe(true);
+      await sN1.answerDecision("a-clean", "yes", n1Rt);
+      await sN1.waitForIdle();
+      expect(sN1.getRun()!.status).toBe("ready_to_apply");
+      expect(sN1.previewApply(true).preview?.changedFiles).toEqual(["a.txt", "final.txt", "original.txt"]);
+      await sN1.discardRun();
+    } finally {
+      rmSync(n1Repo, { recursive: true, force: true });
+    }
+
+    // N2: Side-effect & tool receipt are persisted BEFORE review/need_decision and preserved across multiple rejections:
+    const n2Dir = mkdtempSync(path.join(tmpdir(), "rails-v2-n2-"));
+    try {
+      const sN2 = new DagScheduler();
+      let diskDuringReview: any = null;
+      const seenReceipts: string[] = [];
+      let revCalls = 0;
+      const n2Rt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+        executeTurn: async (input: any) => {
+          seenReceipts.push(input.step.priorReceipt ?? "");
+          if (input.step.attempt === 1) {
+            input.onExternalSideEffect?.({ toolName: "bash", phase: "start" });
+            input.onExternalSideEffect?.({ toolName: "bash", phase: "result", receipt: "REC-01 token=secret123" });
+            return { outcome: "needs_decision" as const, assistantText: "", decision: { question: "Confirm format?", askedAt: Date.now() }, hadExternalSideEffect: true, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          expect(input.readOnlyRepair).toBe(true);
+          return { outcome: "done" as const, assistantText: `revision-${input.step.attempt}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        reviewStep: async () => {
+          revCalls += 1;
+          diskDuringReview = loadActiveRun(n2Dir);
+          const passed = revCalls >= 3;
+          return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["polish text"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sN2.startRun({ cwd: n2Dir, goal: "N2 durability", steps: [{ id: "act", title: "Act", goal: "Do once", mode: "action", review: true }], runtime: n2Rt });
+      await sN2.waitForIdle();
+      expect(sN2.getRun()!.status).toBe("waiting_decision");
+      const diskAtDecision = loadActiveRun(n2Dir)!;
+      expect(diskAtDecision.steps[0]!.hadExternalSideEffect).toBe(true);
+      expect(diskAtDecision.steps[0]!.priorReceipt).toContain("REC-01");
+      await sN2.answerDecision("act", "English", n2Rt);
+      await sN2.waitForIdle();
+      expect(sN2.getRun()!.status).toBe("completed");
+      expect(diskDuringReview?.steps?.[0]?.hadExternalSideEffect).toBe(true);
+      expect(seenReceipts[1]).toContain("REC-01");
+      expect(seenReceipts[2]).toContain("REC-01");
+      expect(seenReceipts[2]).not.toContain("revision-2");
+    } finally {
+      rmSync(n2Dir, { recursive: true, force: true });
+    }
+
+    // N3: Retroactive first_pass on existing steps is rejected; overwriting a previously reviewed file triggers integrated review:
+    const n3Repo = initTempGitRepo("rails-v2-n3-");
+    try {
+      const sN3 = new DagScheduler();
+      const reviewedIds: string[] = [];
+      const n3Rt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.mode === "write") writeFileSync(path.join(workDir, "a.txt"), step.id === "edit" ? "new\n" : "old\n");
+          return { outcome: "done" as const, assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        reviewStep: async ({ step, workDir }: any) => {
+          reviewedIds.push(step.id);
+          const passed = step.id !== "qa" && readFileSync(path.join(workDir, "a.txt"), "utf8").trim() === "old";
+          return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["changed old"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sN3.startRun({
+        cwd: n3Repo, goal: "N3 race",
+        steps: [
+          { id: "a", title: "A", goal: "Write a", mode: "write" },
+          { id: "qa", title: "QA", goal: "Check a", mode: "read", dependsOn: ["a"], review: true },
+        ],
+        runtime: n3Rt,
+      });
+      await sN3.waitForIdle();
+      expect(sN3.getRun()!.status).toBe("failed");
+      expect(() => sN3.extendRun([{ id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["a", "qa"], join: "first_pass" }], n3Rt)).toThrow(/unsatisfied\/superseded/);
+      await sN3.discardRun();
+
+      reviewedIds.length = 0;
+      sN3.startRun({
+        cwd: n3Repo, goal: "N3 same-file overwrite",
+        steps: [{ id: "a", title: "A", goal: "Write a", mode: "write", acceptance: ["keep old"] }],
+        runtime: n3Rt,
+      });
+      await sN3.waitForIdle();
+      expect(sN3.getRun()!.status).toBe("ready_to_apply");
+      expect(() => sN3.extendRun([{ id: "race", title: "Race", goal: "Race", mode: "read", dependsOn: ["a"], join: "first_pass" }], n3Rt)).toThrow(/cannot retroactively race/);
+      sN3.extendRun([{ id: "edit", title: "Edit", goal: "Overwrite a", mode: "write", dependsOn: ["a"] }], n3Rt);
+      await sN3.waitForIdle();
+      expect(sN3.getRun()!.status).toBe("failed");
+      expect(reviewedIds).toContain("_integrate");
+      await sN3.discardRun();
+    } finally {
+      rmSync(n3Repo, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces N4 clean integrated verify & N5 pre-verify snapshot, confirm/lock config re-check & legacy migration", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const { registerHarnessTools } = await import("../../src/host/tools.ts");
+    const { restoreLastApplyUndo, captureWorkspaceFingerprint } = await import("../../src/runner/fs-diff.ts");
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+
+    // N4: 2-step chain where step B creates .gitignore'd foo.tmp still fails integrated verify in clean checkout:
+    const n4Repo = initTempGitRepo("rails-v2-n4-");
+    try {
+      writeFileSync(path.join(n4Repo, ".gitignore"), "foo.tmp\n.omp/plugin-overrides.json\n");
+      execFileSync("git", ["add", ".gitignore"], { cwd: n4Repo, env: gitEnv });
+      execFileSync("git", ["commit", "-m", "ignore"], { cwd: n4Repo, env: gitEnv });
+      const sN4 = new DagScheduler();
+      sN4.startRun({
+        cwd: n4Repo, goal: "N4 chain",
+        steps: [
+          { id: "a", title: "A", goal: "A", mode: "write", review: false, verify: ["test ! -e b.txt || test -s foo.tmp"] },
+          { id: "b", title: "B", goal: "B", mode: "write", review: false, dependsOn: ["a"] },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, workDir }) => {
+            writeFileSync(path.join(workDir, `${step.id}.txt`), "ok\n");
+            if (step.id === "b") writeFileSync(path.join(workDir, "foo.tmp"), "temp\n");
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sN4.waitForIdle();
+      expect(sN4.getRun()!.status).toBe("failed");
+      await sN4.discardRun();
+
+      // N5a & N5b: Config changed during blind review OR during confirm dialog MUST block apply:
+      mkdirSync(path.join(n4Repo, ".omp"), { recursive: true });
+      const writeCfg = (cmd: string) => writeFileSync(path.join(n4Repo, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { fastVerifyCommands: [cmd] } } }));
+      for (const timing of ["review", "confirm"] as const) {
+        writeCfg("true");
+        const sN5 = new DagScheduler();
+        const tools = new Map<string, any>();
+        const st = { ...DEFAULT_SETTINGS, rigor: "fast" as const };
+        const rt = {
+          isProjectTrusted: true, settings: st,
+          executeTurn: async ({ workDir }: any) => {
+            writeFileSync(path.join(workDir, "n5.txt"), `${timing}\n`);
+            return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async () => {
+            if (timing === "review") writeCfg("exit 14");
+            return { result: { passed: true, verdict: "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        };
+        registerHarnessTools({
+          pi: { registerTool: (t: any) => tools.set(t.name, t) },
+          getScheduler: () => sN5, resolveRepoRoot: () => n4Repo, resolveTrust: () => true, loadSettings: () => st,
+        });
+        sN5.startRun({ cwd: n4Repo, goal: `N5-${timing}`, steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: true }], runtime: rt });
+        await sN5.waitForIdle();
+        if (timing === "review") {
+          expect(sN5.getRun()!.status).toBe("failed");
+          await sN5.discardRun();
+        } else {
+          expect(sN5.getRun()!.status).toBe("ready_to_apply");
+          const ctx = { cwd: n4Repo, hasUI: true, ui: { confirm: async () => { writeCfg("exit 14"); return true; } } };
+          const res = await tools.get("dag_apply")!.execute("x", { action: "apply" }, undefined, undefined, ctx);
+          expect(res.content[0].text).toContain("校验规则已变更");
+          expect(sN5.applyChanges(true).ok).toBe(false);
+          await sN5.discardRun();
+        }
+      }
+
+      // N5c: Legacy v2 run without verifiedConfigHash cannot bypass new exit 14 rule on resume:
+      writeCfg("true");
+      const sLeg = new DagScheduler();
+      const legRt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ workDir }: any) => {
+          writeFileSync(path.join(workDir, "leg.txt"), "leg\n");
+          return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sLeg.startRun({ cwd: n4Repo, goal: "N5c legacy", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }], runtime: legRt });
+      await sLeg.waitForIdle();
+      const rawLeg = loadActiveRun(n4Repo)!;
+      delete (rawLeg as any).verifiedConfigHash;
+      delete (rawLeg.steps[0] as any).verifiedConfigHash;
+      rawLeg.schemaVersion = 2;
+      writeFileSync(runStateFilePath(n4Repo), JSON.stringify(rawLeg));
+      writeCfg("exit 14");
+      const sLeg2 = new DagScheduler();
+      expect(sLeg2.hydrate(n4Repo)!.status).toBe("paused");
+      await sLeg2.resumeRun(legRt, true);
+      await sLeg2.waitForIdle();
+      expect(sLeg2.getRun()!.status).toBe("failed");
+      await sLeg2.discardRun();
+
+      // N5d: Legacy v2 undo record with restoreFromGitBase lacking pre fingerprint refuses destructive auto-undo & keeps backup:
+      writeFileSync(path.join(n4Repo, "big.txt"), "old-crlf\r\n");
+      execFileSync("git", ["add", "big.txt"], { cwd: n4Repo, env: gitEnv });
+      execFileSync("git", ["commit", "-m", "big"], { cwd: n4Repo, env: gitEnv });
+      const bigBase = execFileSync("git", ["rev-parse", "HEAD"], { cwd: n4Repo, env: gitEnv, encoding: "utf8" }).trim();
+      writeFileSync(path.join(n4Repo, "big.txt"), "after-apply\n");
+      const afterFp = captureWorkspaceFingerprint(n4Repo, "big.txt");
+      mkdirSync(path.join(n4Repo, ".omp-rails"), { recursive: true });
+      const undoFile = path.join(n4Repo, ".omp-rails", "last-apply-undo.json");
+      writeFileSync(undoFile, JSON.stringify({
+        version: 2, runId: "legacy-undo", createdAt: 1, baseCommit: bigBase,
+        files: [{ relPath: "big.txt", existed: true, restoreFromGitBase: true, after: afterFp }],
+      }));
+      const undoRes = restoreLastApplyUndo(n4Repo, "legacy-undo");
+      expect(undoRes.ok).toBe(false);
+      expect(undoRes.skippedFiles).toEqual(["big.txt"]);
+      expect(existsSync(undoFile)).toBe(true);
+      expect(readFileSync(path.join(n4Repo, "big.txt"), "utf8")).toBe("after-apply\n");
+    } finally {
+      rmSync(n4Repo, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces Batch 2 P1 & edge invariants: N6b multi-hop handoff, N7 elided/rev read & media3d, N8 em-dash/empty-write/review-retry, N9 readOnlyRepair prompt, G09 & G10", async () => {
+    const { mkdirSync, symlinkSync } = await import("node:fs");
+    const { runBlindReview, shouldTriggerBlindReview } = await import("../../src/runner/blind-review.ts");
+    const { buildStepSystemPrompt } = await import("../../src/runner/step-prompt.ts");
+    const { executeStepTurn } = await import("../../src/runner/step-executor.ts");
+    const { findUnresolvedConflictFiles } = await import("../../src/runner/worktree.ts");
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+
+    // N8a: Em-dash contradiction FAIL— is rejected while FAIL-safe stays allowed:
+    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL— 缺少报价").passed).toBe(false);
+    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL– 缺少报价").passed).toBe(false);
+    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL — 缺少报价").passed).toBe(false);
+    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL：缺少报价").passed).toBe(false);
+    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL-safe defaults kept").passed).toBe(true);
+
+    // N9: buildStepSystemPrompt reflects READ-ONLY repair mode when readOnlyRepair=true:
+    const roSys = buildStepSystemPrompt({
+      pi: {}, hostCtx: {}, settings: DEFAULT_SETTINGS, workDir: process.cwd(), repoRoot: process.cwd(),
+      isProjectTrusted: true, upstreamSummaries: [], readOnlyRepair: true,
+      step: { id: "a", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all", status: "running", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+    }, null);
+    expect(roSys).toContain("READ-ONLY repair");
+    expect(roSys).not.toContain("full OMP external/interactive capabilities");
+
+    // N6b: Multi-hop A -> B -> C forwards ancestor A summary & UNVERIFIED caveat to C and C's blind review:
+    const n6Dir = mkdtempSync(path.join(tmpdir(), "rails-v2-n6b-"));
+    try {
+      const sN6 = new DagScheduler();
+      let cWorkerUpstream = "";
+      let cReviewUpstream = "";
+      sN6.startRun({
+        cwd: n6Dir, goal: "N6b multi-hop",
+        steps: [
+          { id: "a", title: "A", goal: "Extract", mode: "read", review: true },
+          { id: "b", title: "B", goal: "Summarize", mode: "read", dependsOn: ["a"] },
+          { id: "c", title: "C", goal: "Final", mode: "read", dependsOn: ["b"], review: true },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async (input) => {
+            if (input.step.id === "c") cWorkerUpstream = JSON.stringify(input.upstreamSummaries);
+            return { outcome: "done", assistantText: input.step.id === "a" ? "FACT_X=25" : "short summary", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async (input) => {
+            if (input.step.id === "c") cReviewUpstream = JSON.stringify(input.upstreamDeliverables);
+            return {
+              result: { passed: true, verdict: "PASS", issues: [], ...(input.step.id === "a" ? { unverified: ["PENDING_X"] } : {}) },
+              usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+            };
+          },
+        },
+      });
+      await sN6.waitForIdle();
+      expect(sN6.getRun()!.status).toBe("completed");
+      expect(cWorkerUpstream).toContain("FACT_X=25");
+      expect(cWorkerUpstream).toContain("PENDING_X");
+      expect(cReviewUpstream).toContain("FACT_X=25");
+      expect(cReviewUpstream).toContain("PENDING_X");
+    } finally {
+      rmSync(n6Dir, { recursive: true, force: true });
+    }
+
+    // N7 & N8b: Elided/rev read is excluded from readPaths, media3d gets deterministic UNVERIFIED, and malformed review retries once then infraError:
+    const n7Dir = mkdtempSync(path.join(tmpdir(), "rails-v2-n7-"));
+    try {
+      writeFileSync(path.join(n7Dir, "chart.svg"), "<svg/>\n");
+      writeFileSync(path.join(n7Dir, "out.mp4"), "mp4");
+      let reviewSessionCalls = 0;
+      const makeMockPi = (mode: "elided" | "malformed") => ({
+        pi: {
+          createAgentSession: async (opts: any) => {
+            reviewSessionCalls += 1;
+            const handlers: Record<string, any> = {};
+            for (const ext of opts.preloadedPreparedExtensions ?? []) ext.factory({ on: (ev: string, fn: any) => { handlers[ev] = fn; } });
+            const session: any = {
+              messages: [],
+              getActiveToolNames: () => ["read"],
+              getAllToolNames: () => ["read"],
+              setActiveToolsByName: async () => undefined,
+              prompt: async () => {
+                if (mode === "elided") {
+                  handlers.tool_result?.({ toolName: "read", input: { path: "chart.svg" }, content: "line1\n1201ln elided\n</svg>", isError: false });
+                  handlers.tool_result?.({ toolName: "read", input: { path: "chart.svg", rev: "HEAD~1" }, content: "<svg/>", isError: false });
+                  session.messages.push({ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nLooks ok." });
+                } else {
+                  session.messages.push({ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nFAIL— contradiction" });
+                }
+              },
+              dispose: async () => undefined,
+            };
+            return { session };
+          },
+        },
+      });
+      const elidedRev = await runBlindReview({
+        pi: makeMockPi("elided"), hostCtx: {}, settings: DEFAULT_SETTINGS, workDir: n7Dir, repoRoot: n7Dir, isProjectTrusted: true,
+        step: { id: "s", title: "S", goal: "Render", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        artifacts: { visual: ["chart.svg"], media3d: ["out.mp4"] }, verifyRuns: [],
+      });
+      expect(elidedRev.result.passed).toBe(true);
+      expect(elidedRev.result.unverified?.some((u) => u.includes("chart.svg"))).toBe(true);
+      expect(elidedRev.result.unverified?.some((u) => u.includes("out.mp4"))).toBe(true);
+
+      reviewSessionCalls = 0;
+      const malRev = await runBlindReview({
+        pi: makeMockPi("malformed"), hostCtx: {}, settings: DEFAULT_SETTINGS, workDir: n7Dir, repoRoot: n7Dir, isProjectTrusted: true,
+        step: { id: "s", title: "S", goal: "Check", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        verifyRuns: [],
+      });
+      expect(reviewSessionCalls).toBe(2);
+      expect(malRev.result.passed).toBe(false);
+      expect(malRev.infraError).toBe(true);
+      void executeStepTurn;
+    } finally {
+      rmSync(n7Dir, { recursive: true, force: true });
+    }
+
+    // N8c, G09 (width 5 & 65) & G10 (swapped docs parent symlink triggers blind review):
+    const n8Repo = initTempGitRepo("rails-v2-n8g09g10-");
+    try {
+      // N8c: Empty write step (0 changes, empty output, no verify/review) MUST fail instead of reporting completed:
+      const sEmpty = new DagScheduler();
+      sEmpty.startRun({
+        cwd: n8Repo, goal: "N8c empty write",
+        steps: [{ id: "w", title: "W", goal: "Create draft.txt", mode: "write", review: false }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async () => ({ outcome: "done", assistantText: "", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+        },
+      });
+      await sEmpty.waitForIdle();
+      expect(sEmpty.getRun()!.status).toBe("failed");
+      expect(sEmpty.getRun()!.steps[0]!.error).toContain("未产生任何文件改动");
+      await sEmpty.discardRun();
+
+      // G09: conflict-marker-size=5 and 65 are both detected:
+      writeFileSync(path.join(n8Repo, ".gitattributes"), "c5.txt conflict-marker-size=5\nc65.txt conflict-marker-size=65\n");
+      execFileSync("git", ["add", ".gitattributes"], { cwd: n8Repo, env: gitEnv });
+      execFileSync("git", ["commit", "-m", "attrs5-65"], { cwd: n8Repo, env: gitEnv });
+      const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: n8Repo, env: gitEnv, encoding: "utf8" }).trim();
+      writeFileSync(path.join(n8Repo, "c5.txt"), "<<<<< HEAD\na\n=====\nb\n>>>>> br\n");
+      writeFileSync(path.join(n8Repo, "c65.txt"), `${"<".repeat(65)} HEAD\na\n${"=".repeat(65)}\nb\n${">".repeat(65)} br\n`);
+      expect(findUnresolvedConflictFiles(n8Repo, ["c5.txt", "c65.txt"], baseSha)).toEqual(["c5.txt", "c65.txt"]);
+
+      // G10: Swapped docs directory symlink triggers shouldTriggerBlindReview even with review=false:
+      mkdirSync(path.join(n8Repo, "real-docs", "spec"), { recursive: true });
+      writeFileSync(path.join(n8Repo, "real-docs", "spec", "core.md"), "# Core\n");
+      symlinkSync("real-docs", path.join(n8Repo, "docs"));
+      expect(shouldTriggerBlindReview({
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, workDir: n8Repo, repoRoot: n8Repo,
+        step: { id: "w", title: "W", goal: "Edit", mode: "write", review: false, dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: ["real-docs/spec/core.md"], verifyRuns: [], spentUsd: 0 },
+        changedFiles: ["real-docs/spec/core.md"],
+      })).toBe(true);
+    } finally {
+      rmSync(n8Repo, { recursive: true, force: true });
     }
   });
 });

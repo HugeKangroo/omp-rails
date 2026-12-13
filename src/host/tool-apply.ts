@@ -109,7 +109,7 @@ async function handleApplyCommit(
       if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
     }
   }
-  const res = scheduler.applyChanges();
+  const res = scheduler.applyChanges(isTrusted);
   if (!res.ok) return textResult(`写回失败：${res.error}`);
   previewTurns.delete(repoKey);
   syncHostStatusUi(ctx, settings.mode, scheduler.getRun());

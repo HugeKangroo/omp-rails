@@ -2,16 +2,16 @@ import path from "node:path";
 import { appendLoopGuardNotice, isReadOnlyInspectionBash, StageLoopGuard } from "../core/loop-guard.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
-import { isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
+import { cleanToolResultText, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
 import type { RailsSettings, StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
   appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
-  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult,
+  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type ExternalSideEffectEvent,
 } from "./step-prompt.ts";
 
 export {
   appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
-  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult,
+  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type ExternalSideEffectEvent,
 };
 
 export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
@@ -163,6 +163,28 @@ function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
   };
 }
 
+const RECEIPT_SECRET_RE = /((?:authorization\s*:\s*bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|token)\s*[:=]\s*["']?))[^\s"',;}{]+/gi;
+const ELIDED_READ_RE = /\b\d+\s*ln\s+elided\b|\[\s*\d+\s+lines?\s+(?:omitted|elided|truncated)\s*\]|\.\.\.\s*\(truncated\)/i;
+
+function extractRawContentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
+  }
+  return "";
+}
+
+function sanitizeReceiptSnippet(content: unknown): string {
+  const cleaned = cleanToolResultText(extractRawContentText(content)).replace(RECEIPT_SECRET_RE, "$1[REDACTED]").trim();
+  return cleaned.length > 600 ? `${cleaned.slice(0, 600)}…` : cleaned;
+}
+
+function isFullCurrentRead(ev: any): boolean {
+  const inp = ev?.input;
+  if (inp && (inp.rev !== undefined || inp.offset !== undefined || inp.limit !== undefined)) return false;
+  return !ELIDED_READ_RE.test(extractRawContentText(ev?.content));
+}
+
 function isExternalSideEffectTool(pi: any, rawName: string, args: unknown): boolean {
   const low = rawName.toLowerCase();
   return low !== "need_decision" && !isHostReadOnlyTool(pi, rawName) && !(low === "bash" && isReadOnlyInspectionBash("bash", args));
@@ -170,23 +192,26 @@ function isExternalSideEffectTool(pi: any, rawName: string, args: unknown): bool
 
 function observeChildToolSideEffects(
   pi: any, mode: StepMode, workDir: string, ev: any, details: Record<string, unknown> | undefined,
-  onReadPath?: (rel: string) => void, onExternalSideEffect?: () => void,
+  onReadPath?: (rel: string) => void, onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void,
 ): void {
   if (isUnexecutedToolResult(details)) return;
   const rawName = String(ev?.toolName ?? ""), low = rawName.toLowerCase();
-  if (onReadPath && ev?.isError !== true && low === "read") {
+  if (onReadPath && ev?.isError !== true && low === "read" && isFullCurrentRead(ev)) {
     const rawPath = typeof ev?.input?.path === "string" ? ev.input.path : (typeof ev?.input?.file_path === "string" ? ev.input.file_path : "");
     if (rawPath.trim()) {
       const safe = resolveSafeTargetRealpath(workDir, path.resolve(workDir, rawPath.trim()));
       if (!safe.escapesWorkspace && safe.relPath) onReadPath(safe.relPath);
     }
   }
-  if (onExternalSideEffect && mode === "action" && isExternalSideEffectTool(pi, rawName, ev?.input)) onExternalSideEffect();
+  if (onExternalSideEffect && mode === "action" && isExternalSideEffectTool(pi, rawName, ev?.input)) {
+    const snippet = sanitizeReceiptSnippet(ev?.content);
+    onExternalSideEffect({ toolName: rawName, phase: "result", ...(snippet ? { receipt: snippet } : {}) });
+  }
 }
 
 function buildLoopGuardExtension(
   pi: any, rigor: RailsSettings["rigor"], mode: StepMode, workDir: string, readOnlyRepair: boolean,
-  onStop: (reason: string) => void, onReadPath?: (rel: string) => void, onExternalSideEffect?: () => void,
+  onStop: (reason: string) => void, onReadPath?: (rel: string) => void, onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void,
 ) {
   const policy = getRigorPolicy(rigor);
   const loopGuard = new StageLoopGuard({ strict: rigor === "strict", repeatThreshold: policy.loopGuardRepeatThreshold });
@@ -272,11 +297,15 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
 
   let decision: StepDecisionRequest | undefined, loopStopReason: string | undefined, childSession: any = null, hadExternalSideEffect = false;
   const readPaths = new Set<string>();
+  const recordSideEffect = (ev: ExternalSideEffectEvent): void => {
+    hadExternalSideEffect = true;
+    input.onExternalSideEffect?.(ev);
+  };
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
   const guardExtension = buildLoopGuardExtension(
     input.pi, input.settings.rigor, input.step.mode, input.workDir, input.readOnlyRepair === true,
-    (reason) => { loopStopReason = reason; safeAbortChild(); }, (rel) => readPaths.add(rel), () => { hadExternalSideEffect = true; },
+    (reason) => { loopStopReason = reason; safeAbortChild(); }, (rel) => readPaths.add(rel), recordSideEffect,
   );
   const onAbort = () => safeAbortChild();
   input.signal?.addEventListener("abort", onAbort, { once: true });
@@ -313,7 +342,9 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
       ? childSession.subscribe((ev: any) => {
           if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
             input.onActivity?.(`${input.step.title}: ${ev.toolName}`);
-            if (input.step.mode === "action" && isExternalSideEffectTool(input.pi, ev.toolName, ev.args ?? ev.input)) hadExternalSideEffect = true;
+            if (input.step.mode === "action" && isExternalSideEffectTool(input.pi, ev.toolName, ev.args ?? ev.input)) {
+              recordSideEffect({ toolName: ev.toolName, phase: "start" });
+            }
           } else if (ev?.type === "message_end" && ev.message) {
             const role = ev.message.role;
             if (role === "user" || role === "assistant" || role === "toolResult") input.onMessage?.(ev.message);

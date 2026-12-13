@@ -72,7 +72,7 @@ export class DagScheduler {
     if (stale) store.LIVE_RUN_OWNERS.delete(stale.runId);
   }
 
-  startRun(input: { cwd: string; launchCwd?: string; goal: string; context?: string; template?: TemplateName; steps: StepInput[]; runtime: SchedulerRuntime }): RunState {
+  startRun(input: { cwd: string; launchCwd?: string; goal: string; context?: string; acceptance?: readonly string[]; template?: TemplateName; steps: StepInput[]; runtime: SchedulerRuntime }): RunState {
     const repo = inspectGitRepo(input.cwd);
     const hasGitHead = Boolean(repo.isGit && repo.headSha);
     if (!hasGitHead && input.steps.some((s) => s.mode === "write")) throw new Error(store.formatNonGitWriteBlockMsg(input.runtime.settings.mode));
@@ -81,7 +81,7 @@ export class DagScheduler {
       this.hydrate(input.cwd); store.assertCanStartNewRun(this.run); prior = this.run;
       const created = store.createInitialRunState({
         repoRoot: repo.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: hasGitHead, baseCommit: repo.headSha,
-        goal: input.goal, context: input.context, template: input.template, steps: input.steps, settings: input.runtime.settings,
+        goal: input.goal, context: input.context, acceptance: input.acceptance, template: input.template, steps: input.steps, settings: input.runtime.settings,
       });
       this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true });
       return created;
@@ -211,17 +211,15 @@ export class DagScheduler {
     return delivery.buildRunApplyPreview(this.run, isProjectTrusted ?? this.runtime?.isProjectTrusted ?? false);
   }
 
-  applyChanges(): { ok: boolean; appliedFiles: string[]; unrestorableFiles?: string[]; error?: string } {
+  applyChanges(isProjectTrusted?: boolean): { ok: boolean; appliedFiles: string[]; unrestorableFiles?: string[]; error?: string } {
     this.refreshIdleRun();
     if (!this.run) return { ok: false, appliedFiles: [], error: "当前项目没有可应用的任务计划。" };
     return store.withRunLock(this.run.cwd, () => {
       this.refreshIdleRun();
       const cur = this.run;
       if (!cur) return { ok: false, appliedFiles: [], error: "当前项目没有可应用的任务计划。" };
-      if (this.activeTasks.size === 0 && store.isActivelyOwnedElsewhere(cur)) {
-        return { ok: false, appliedFiles: [], error: `当前计划 (${cur.runId}) 正由另一会话运行或校验中，请稍后再试。` };
-      }
-      const res = delivery.executeRunApply(cur, () => { this.persist(); });
+      if (this.activeTasks.size === 0 && store.isActivelyOwnedElsewhere(cur)) return { ok: false, appliedFiles: [], error: `当前计划 (${cur.runId}) 正由另一会话运行或校验中，请稍后再试。` };
+      const res = delivery.executeRunApply(cur, isProjectTrusted ?? this.runtime?.isProjectTrusted ?? false, () => { this.persist(); });
       if (res.ok || cur.status === "apply_failed") this.persist();
       return res;
     });
@@ -408,7 +406,7 @@ export class DagScheduler {
           reviewStep: this.runtime.reviewStep, signal: ctrl.signal,
         });
         if (ctrl.signal.aborted || this.run !== run || run.status !== "verifying" || run.candidateCommit !== expectedCandidate || run.revision !== expectedRev) return;
-        delivery.applyIntegratedVerifyOutcome(run, expectedCandidate, check);
+        delivery.applyIntegratedVerifyOutcome(run, expectedCandidate, check, this.runtime.isProjectTrusted);
         this.persist({ background: true });
       } finally { if (this.verifyAbort === ctrl) this.verifyAbort = null; }
     })();

@@ -50,12 +50,12 @@ flowchart TB
 
 ## 3. 源码分层与静态边界（3 层单向，零循环）
 
-全仓由仓库门禁脚本 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 强制守护（总行数上限 `<= 6,600`、单文件上限 `<= 450`、超长行 `<= 40`、0 高压文件 `>= 420`、0 巨型函数 `> 120`、高分支函数 `<= 5`、0 空 `catch {}`、0 `src/` 注释、AST Tarjan SCC 0 运行时循环依赖、零外部 npm 运行时依赖，以及内置 Skill 总数 `<= 8` / 自动触发 `<= 4` / 单文件 `<= 80` 行 / 自动描述 `<= 220` 字符）：
+全仓由仓库门禁脚本 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 强制守护（总行数上限 `<= 7,000`、单文件上限 `<= 450`、超长行 `<= 40`、0 高压文件 `>= 420`、0 巨型函数 `> 120`、高分支函数 `<= 5`、0 空 `catch {}`、0 `src/` 注释、AST Tarjan SCC 0 运行时循环依赖、零外部 npm 运行时依赖，以及内置 Skill 总数 `<= 8` / 自动触发 `<= 4` / 单文件 `<= 80` 行 / 自动描述 `<= 220` 字符）：
 
 | 层级 | 允许导入 | 模块与职责 |
 | --- | --- | --- |
 | `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath 与 glob）、`settings`（5 项意图设置 + `rigor` + 模型多模态能力探测）、`deliverable`（L1/L2 渐进交付物 TOC 与多模态产物清单）、`templates`（5 套领域中立模板）、`dag-graph`（拓扑/防环/Append-Only/join）、`tool-observation`、`loop-guard`（防空转熔断含 `eval`/MCP 重复调用）、`orientation`（冷启动定向）、`doc-governance`（规范敏感文件、漂移与代码仓 `SPEC` 轻提示）、`knowledge-audit`（零成本知识库体检，含 `.omp/agents/`） |
-| `src/runner/` | `core`, `runner` | `worktree`（Git worktree 隔离/合并/预览/应用/清理）、`fs-diff`（写前备份 + 写后指纹校验与防漂移 `last-apply-undo.json` 安全撤回）、`fast-verify`（真实脚本验证）、`step-prompt`（领域中立系统/用户提示词与 L1 渐进回读渲染）、`step-executor`（短命同构子会话 + 原生 `.omp/agents/*.md` 加载 + `need_decision` + 防递归）、`blind-review`（零历史独立多模态复核 + `@vision` 自动路由 + 三态结论）、`step-pipeline`（单步重试/产物分类/校验/复核闭环）、`run-lock`（文件锁、修订 CAS 与活体归属判定）、`run-store`（状态归一化、投影与 L2 摘要外置/TOC 生成）、`run-delivery`（候选集成复验、集成盲审、`applying` 落盘与安全撤回）、`dag-scheduler`（确定性并行/线性 DAG 调度、非 Git 写阻断与软暂停/续跑） |
+| `src/runner/` | `core`, `runner` | `worktree`（Git worktree 与独立内部校验副本隔离/合并/预览/应用/清理）、`fs-diff`（写前备份 + 写后指纹校验与防漂移 `last-apply-undo.json` 安全撤回）、`fast-verify`（真实脚本验证与不可变规则快照）、`step-prompt`（领域中立系统/用户提示词、只读补救提示与 L1 渐进回读渲染）、`step-executor`（短命同构子会话 + 原生 `.omp/agents/*.md` 加载 + `need_decision` + 外部副作用回执捕获 + 防递归）、`blind-review`（零历史独立多模态复核 + `@vision` 自动路由 + 三态结论与格式独立重试）、`step-verify`（单步冲突/校验/盲审门禁）、`step-pipeline`（单步工作树/重试/多跳上游交接/副作用持久化闭环）、`run-lock`（文件锁、修订 CAS 与活体归属判定）、`run-store`（状态归一化、投影与 L2 摘要外置/TOC 生成）、`run-delivery`（干净候选集成复验、集成盲审、`applying` 落盘与安全撤回）、`dag-scheduler`（确定性并行/线性 DAG 调度、非 Git 写阻断与软暂停/续跑） |
 | `src/host/` | `core`, `runner`, `host` | `approval`（宿主可核实 `ctx.ui.confirm`/`select` 写回与预算授权）、`subagent-bridge`（桥接 `ctx.startAgent`）、`playbook`（精简无黑话手册 + Rubric 共创 + `strict_coordinator` 工具集）、`status-ui`（原生状态栏进度 + `/dag` 摘要）、`tool-apply`（`dag_apply` 预览/确认写回/撤回/放弃）、`tools`（`dag_run` / `dag_control` / `project_audit` 注册与 L1 状态格式化） |
 | `src/entry.ts` | 装配以上三层 | 防子会话递归加载、注册 4 工具与 `/dag` `/audit`、同步工具可见性与单块 `<omp-rails-playbook>` |
 

@@ -206,6 +206,7 @@ function precheckUndoEntries(cwd: string, record: ApplyUndoRecord): {
     }
     if (entry.existed && !entry.isDir && !entry.isSymlink) {
       if (entry.restoreFromGitBase) {
+        if (!entry.pre) { skippedFiles.push(entry.relPath); continue; }
         const blob = record.baseCommit ? readGitBlobAtCommit(cwd, record.baseCommit, entry.relPath) : null;
         if (!blob) { skippedFiles.push(entry.relPath); continue; }
         gitBlobs.set(entry.relPath, blob);

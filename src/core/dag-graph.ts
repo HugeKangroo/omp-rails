@@ -125,13 +125,13 @@ export function extendDagSteps(existing: readonly StepState[], additions: readon
     }
     const existingDeps = step.dependsOn.map((id) => existingById.get(id)).filter((s): s is StepState => Boolean(s));
     const deadDeps = existingDeps.filter(isDeadDep);
-    const hasLiveOrNewDep = step.dependsOn.some((id) => {
-      const ex = existingById.get(id);
-      return !ex || !isDeadDep(ex);
-    });
-    if ((step.join === "all" && deadDeps.length > 0) || (step.join === "first_pass" && deadDeps.length > 0 && !hasLiveOrNewDep)) {
+    if (deadDeps.length > 0) {
       const detail = deadDeps.map((d) => `${d.id}(${d.supersededByFirstPass ? "superseded" : d.status})`).join(", ");
       throw new Error(`Step "${step.id}" cannot depend on unsatisfied/superseded step(s): ${detail}.`);
+    }
+    if (step.join === "first_pass" && existingDeps.length > 0) {
+      const ids = existingDeps.map((d) => d.id).join(", ");
+      throw new Error(`Extended step "${step.id}" with join="first_pass" cannot retroactively race pre-existing step(s) (${ids}); declare competing branches together upfront or as new steps.`);
     }
   }
   const merged = [...existing, ...added];
@@ -169,7 +169,7 @@ export function selectFirstPassWinner(readyStep: StepState, steps: readonly Step
   return passed[0] ?? null;
 }
 
-function collectAncestorIds(startIds: readonly string[], byId: ReadonlyMap<string, StepState>): Set<string> {
+export function collectAncestorIds(startIds: readonly string[], byId: ReadonlyMap<string, StepState>): Set<string> {
   const seen = new Set<string>();
   const stack = [...startIds];
   while (stack.length > 0) {

@@ -1,6 +1,7 @@
 import type { RunState } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { computeSuggestedBudgetCap, isStopAnswer, MAX_BUDGET_CAP_USD } from "../runner/run-store.ts";
+import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
+import { computeSuggestedBudgetCap, isCandidateVerified, isStopAnswer, MAX_BUDGET_CAP_USD } from "../runner/run-store.ts";
 import { inspectGitRepo } from "../runner/worktree.ts";
 
 export interface HostApplyApprovalInput {
@@ -161,6 +162,9 @@ export async function confirmCandidateApply(input: {
   }
   if (latest.isGitRepo && latest.baseCommit && inspectGitRepo(latest.cwd).headSha !== latest.baseCommit) {
     return { ok: false, message: "写回已中止：确认期间仓库 HEAD 基线已变更，请基于最新基线重新验证后再确认。" };
+  }
+  if (latest.isGitRepo && latest.candidateCommit && !isCandidateVerified(latest, computeRunVerifyConfigHash(latest, isTrusted))) {
+    return { ok: false, message: "写回已中止：确认期间项目校验规则已变更，请先执行 resume 按最新规则复验后再确认。" };
   }
   const recheck = scheduler.previewApply(isTrusted);
   if (candidateApprovalSig(latest, recheck.governance.sensitiveFiles, recheck.preview?.changedFiles ?? []) !== expectedSig) {

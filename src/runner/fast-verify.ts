@@ -154,19 +154,28 @@ export function formatFastVerifyFailure(failed: FastVerifyFailure): string {
 
 export interface RunFastVerifyInput {
   cwd: string; configCwd?: string; isProjectTrusted: boolean; changedFiles: readonly string[];
-  extraCommands?: readonly string[]; maxExtraRules?: number; rules?: readonly FastVerifyRule[]; signal?: AbortSignal;
+  extraCommands?: readonly string[]; maxExtraRules?: number; rules?: readonly FastVerifyRule[]; configError?: string; signal?: AbortSignal;
 }
 
-export function computeVerifyConfigHash(
+export interface VerifyConfigSnapshot { hash: string; rules: FastVerifyRule[]; error?: string; }
+
+export function snapshotVerifyConfig(
   configCwd: string, isProjectTrusted: boolean, rigor: string, extraCommands?: readonly string[],
-): string {
+): VerifyConfigSnapshot {
   const loaded = loadProjectFastVerifyRulesStrict(configCwd, isProjectTrusted);
   const payload = JSON.stringify({
     trusted: isProjectTrusted, rigor, error: loaded.error ?? null,
     rules: loaded.rules.map((r) => ({ id: r.id, c: r.command, w: r.when ?? null, t: r.timeoutSec })),
     extra: [...new Set((extraCommands ?? []).map((c) => c.trim()).filter(Boolean))].sort(),
   });
-  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+  const hash = createHash("sha256").update(payload).digest("hex").slice(0, 16);
+  return { hash, rules: loaded.rules, ...(loaded.error ? { error: loaded.error } : {}) };
+}
+
+export function computeVerifyConfigHash(
+  configCwd: string, isProjectTrusted: boolean, rigor: string, extraCommands?: readonly string[],
+): string {
+  return snapshotVerifyConfig(configCwd, isProjectTrusted, rigor, extraCommands).hash;
 }
 
 export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<FastVerifyOutcome> {
@@ -192,6 +201,9 @@ export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<Fa
 
   const changed = input.changedFiles.map(normalizeRelPath).filter(Boolean);
   let projectRules: readonly FastVerifyRule[] = [];
+  if (input.configError) {
+    return { ok: false, ran: [], failed: { id: "verify-config", command: "fastVerifyCommands", exitCode: 1, timedOut: false, configError: true, outputTail: input.configError } };
+  }
   if (input.rules) {
     projectRules = input.rules;
   } else {

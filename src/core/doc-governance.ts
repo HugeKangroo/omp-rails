@@ -191,7 +191,7 @@ export function isPathSensitiveInDir(inspectDir: string, rel: string, symlinkRoo
   return collectGovernanceSymlinkLinks(inspectDir).some((e) => matchGovernanceLink(normRel, e) || matchGovernanceLink(normPhys, e));
 }
 
-function collectSensitiveGovernance(inspectDir: string, cwd: string, changed: readonly string[]): { sensitive: Set<string>; sensitiveLinks: string[] } {
+export function collectSensitiveGovernance(inspectDir: string, cwd: string, changed: readonly string[]): { sensitive: Set<string>; sensitiveLinks: string[] } {
   const links = [...collectGovernanceSymlinkLinks(inspectDir), ...(inspectDir !== cwd ? collectGovernanceSymlinkLinks(cwd) : [])];
   const roots = [...new Set(links.filter((e) => !isGovernanceSensitivePath(e.targetRel)).map((e) => e.targetRel.toLowerCase()))];
   const sensitive = new Set<string>(changed.filter((rel) => isPathSensitiveInDir(inspectDir, rel, roots)));

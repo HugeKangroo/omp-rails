@@ -1,5 +1,5 @@
 import { formatUpstreamDeliverable, type UpstreamDeliverable } from "../core/deliverable.ts";
-import { collectGovernanceSymlinkRoots, findProjectSpecPath, isGovernanceSensitivePath, isPathSensitiveInDir } from "../core/doc-governance.ts";
+import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath } from "../core/doc-governance.ts";
 import { getRigorPolicy, modelSupportsImage, normalizeModelSpec, resolveExplicitModelSpec, resolveModelSpec } from "../core/settings.ts";
 import type { RailsSettings, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
@@ -13,14 +13,14 @@ export function shouldTriggerBlindReview(input: {
   step: StepState;
   changedFiles: readonly string[];
   workDir?: string;
+  repoRoot?: string;
 }): boolean {
   const policy = getRigorPolicy(input.settings.rigor);
   if (input.step.review === true || policy.blindReviewMode === "always") return true;
   if (input.step.mode === "write" && input.changedFiles.length > 0) {
-    const roots = input.workDir ? collectGovernanceSymlinkRoots(input.workDir) : [];
-    const hasSensitive = input.changedFiles.some((f) =>
-      input.workDir ? isPathSensitiveInDir(input.workDir, f, roots) : isGovernanceSensitivePath(f),
-    );
+    const hasSensitive = input.workDir
+      ? collectSensitiveGovernance(input.workDir, input.repoRoot ?? input.workDir, input.changedFiles).sensitive.size > 0
+      : input.changedFiles.some((f) => isGovernanceSensitivePath(f));
     if (hasSensitive) return true;
   }
   if (input.step.review === false) return false;
@@ -41,7 +41,7 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   const cleanedLines = lines.map(stripMarkdownDecorators);
   const explicitMatches = cleanedLines.filter((l) => /^VERDICT\s*[:：]\s*(?:PASS|FAIL)\b/i.test(l));
   const standaloneMatches = cleanedLines.filter((l) => /^(?:PASS|FAIL)$/i.test(l));
-  const failLineMatches = cleanedLines.filter((l) => /^FAIL(?:\s*$|\s*[:：]\s*|\s+[—–-]\s+)/i.test(l));
+  const failLineMatches = cleanedLines.filter((l) => /^FAIL(?:\s*$|\s*[:：]\s*|\s*[—–]\s*|\s+-\s+)/i.test(l));
   const allVerdicts = [...explicitMatches, ...standaloneMatches, ...failLineMatches];
   const hasAnyFail = allVerdicts.some((l) => /^(?:VERDICT\s*[:：]\s*)?FAIL\b/i.test(l));
   const hasAnyPass = allVerdicts.some((l) => /^(?:VERDICT\s*[:：]\s*)?PASS\b/i.test(l));
@@ -168,10 +168,35 @@ export function buildBlindReviewGoal(input: {
   }
   appendDeliverableReviewSections(sections, { ...input, hasDiff });
   sections.push(
-    "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Optional — only if subjective taste or unobservable visual/runtime items remain:\nUNVERIFIED:\n- <item requiring human visual/aesthetic sign-off with path>]\n\nOR:\nVERDICT: FAIL\n- <concrete factual/numerical error, logic contradiction, visual/structural defect, or unmet acceptance item with exact evidence or file:line>",
-    "Never claim an uninspected visual or runtime quality passed. Do NOT block on minor phrasing or style preferences.",
+    "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Optional — include any unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items:\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <concrete factual/numerical error, logic contradiction, visual/structural defect, or unmet acceptance item with exact evidence or file:line>",
+    "Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing or style preferences.",
   );
   return sections.join("\n\n");
+}
+
+function isMalformedReviewVerdict(result: StepReviewResult): boolean {
+  return !result.passed && (result.verdict === "盲审未输出明确结论" || result.verdict === "盲审结论存在矛盾 (PASS/FAIL)");
+}
+
+function appendUninspectedArtifactNotes(
+  result: StepReviewResult, artifacts: StepArtifacts | undefined, visionCapable: boolean | undefined, readPaths: readonly string[] | undefined,
+): void {
+  const merged = [...(result.unverified ?? [])];
+  if (artifacts?.visual?.length) {
+    const readSet = readPaths !== undefined ? new Set(readPaths) : null;
+    for (const p of artifacts.visual) {
+      if (merged.some((item) => item.includes(p))) continue;
+      if (visionCapable === false) merged.push(`视觉产物 ${p} 未经多模态视觉模型目检，需人工核验`);
+      else if (readSet && !readSet.has(p)) merged.push(`视觉产物 ${p} 盲审未实际 read 完整当前版本目检，需人工核验`);
+    }
+  }
+  if (artifacts?.media3d?.length) {
+    for (const p of artifacts.media3d) {
+      if (merged.some((item) => item.includes(p))) continue;
+      merged.push(`3D/音视频资产 ${p} 无法在文本盲审中直接播放或渲染核验，需人工查验`);
+    }
+  }
+  if (merged.length > 0) result.unverified = merged;
 }
 
 export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }> {
@@ -190,28 +215,49 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
     instructions: "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, visual artifacts, and any file diffs directly against the deliverable and workspace files. Never fake-PASS uninspected visual/media qualities; list them under UNVERIFIED:.",
     status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
-  const turn = await executeStepTurn({
+  const totalUsage: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+  let turn = await executeStepTurn({
     pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step: reviewStep, workDir: input.workDir,
     repoRoot: input.repoRoot, launchCwd: input.launchCwd, isProjectTrusted: input.isProjectTrusted,
     noContextFiles: true, projectAgentOnly: true, upstreamSummaries: [],
     signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
   });
+  totalUsage.inputTokens += turn.usage.inputTokens;
+  totalUsage.outputTokens += turn.usage.outputTokens;
+  totalUsage.costUsd += turn.usage.costUsd;
   if (turn.outcome !== "done") {
     return {
       result: { passed: false, verdict: `独立复核未完成 (${turn.outcome})`, issues: [turn.error ?? `Review ended with ${turn.outcome}`] },
-      usage: turn.usage, infraError: true,
+      usage: totalUsage, infraError: true,
     };
   }
-  const result = parseBlindReviewVerdict(turn.assistantText);
-  if (input.artifacts?.visual?.length) {
-    const merged = [...(result.unverified ?? [])];
-    const readSet = turn.readPaths !== undefined ? new Set(turn.readPaths) : null;
-    for (const p of input.artifacts.visual) {
-      if (merged.some((item) => item.includes(p))) continue;
-      if (routing.visionCapable === false) merged.push(`视觉产物 ${p} 未经多模态视觉模型目检，需人工核验`);
-      else if (readSet && !readSet.has(p)) merged.push(`视觉产物 ${p} 盲审未实际 read 目检，需人工核验`);
+  let result = parseBlindReviewVerdict(turn.assistantText);
+  if (isMalformedReviewVerdict(result) && !input.signal?.aborted) {
+    const retryStep: StepState = {
+      ...reviewStep,
+      goal: `${reviewStep.goal}\n\nIMPORTANT: Your previous review response was empty or contained contradictory PASS/FAIL lines. Output exactly one clean verdict starting with "VERDICT: PASS" or "VERDICT: FAIL".`,
+    };
+    const retry = await executeStepTurn({
+      pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step: retryStep, workDir: input.workDir,
+      repoRoot: input.repoRoot, launchCwd: input.launchCwd, isProjectTrusted: input.isProjectTrusted,
+      noContextFiles: true, projectAgentOnly: true, upstreamSummaries: [],
+      signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
+    });
+    totalUsage.inputTokens += retry.usage.inputTokens;
+    totalUsage.outputTokens += retry.usage.outputTokens;
+    totalUsage.costUsd += retry.usage.costUsd;
+    if (retry.outcome !== "done") {
+      return {
+        result: { passed: false, verdict: `独立复核重试未完成 (${retry.outcome})`, issues: [retry.error ?? `Review retry ended with ${retry.outcome}`] },
+        usage: totalUsage, infraError: true,
+      };
     }
-    if (merged.length > 0) result.unverified = merged;
+    turn = retry;
+    result = parseBlindReviewVerdict(retry.assistantText);
+    if (isMalformedReviewVerdict(result)) {
+      return { result, usage: totalUsage, infraError: true };
+    }
   }
-  return { result, usage: turn.usage };
+  appendUninspectedArtifactNotes(result, input.artifacts, routing.visionCapable, turn.readPaths);
+  return { result, usage: totalUsage };
 }

@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import path from "node:path";
 
@@ -69,6 +70,26 @@ export function createStepWorktree(input: { repoRoot: string; runId: string; ste
   const add = runGit(input.repoRoot, ["worktree", "add", "-b", branchName, worktreePath, input.baseCommit]);
   if (!add.ok) {
     throw new Error(`Failed to create git worktree for step "${input.stepId}": ${add.stderr.trim()}`);
+  }
+  return { worktreePath, branchName, baseCommit: input.baseCommit };
+}
+
+export function createInternalWorktree(input: {
+  repoRoot: string; runId: string; kind: "clean" | "verify" | "integrate"; tag?: string; baseCommit: string;
+}): WorktreeHandle {
+  ensureWorktreeExcluded(input.repoRoot);
+  const safeTag = input.tag ? `-${input.tag.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 32)}` : "";
+  const leaf = `${input.kind}${safeTag}-${randomUUID().slice(0, 8)}`;
+  const worktreePath = path.join(input.repoRoot, ".omp-rails", "worktrees", input.runId, "_internal", leaf);
+  const branchName = `omp-rails/${input.runId}/_internal/${leaf}`;
+  if (existsSync(worktreePath)) {
+    throw new Error(`Internal worktree path collision at "${worktreePath}"; refusing to overwrite existing directory.`);
+  }
+  mkdirSync(path.dirname(worktreePath), { recursive: true });
+  runGit(input.repoRoot, ["worktree", "prune"]);
+  const add = runGit(input.repoRoot, ["worktree", "add", "-b", branchName, worktreePath, input.baseCommit]);
+  if (!add.ok) {
+    throw new Error(`Failed to create internal ${input.kind} worktree: ${add.stderr.trim()}`);
   }
   return { worktreePath, branchName, baseCommit: input.baseCommit };
 }
@@ -157,7 +178,7 @@ function resolveConflictMarkerSize(worktreePath: string, rel: string): number {
   const res = runGit(worktreePath, ["check-attr", "conflict-marker-size", "--", rel]);
   const m = /conflict-marker-size:\s*(\d+)/.exec(res.stdout);
   const n = m ? Number(m[1]) : 7;
-  return Number.isInteger(n) && n >= 7 && n <= 64 ? n : 7;
+  return Number.isInteger(n) && n >= 2 && n <= 256 ? n : 7;
 }
 
 export function findUnresolvedConflictFiles(worktreePath: string, files: readonly string[], baseCommit?: string): string[] {
@@ -295,7 +316,15 @@ export function cleanupRunWorktrees(repoRoot: string, runId: string, branches: r
     rmSync(runDir, { recursive: true, force: true });
   }
   runGit(repoRoot, ["worktree", "prune"]);
-  for (const branch of branches) {
+  const allBranches = new Set<string>(branches);
+  const listed = runGit(repoRoot, ["for-each-ref", "--format=%(refname:short)", `refs/heads/omp-rails/${runId}/`]);
+  if (listed.ok) {
+    for (const line of listed.stdout.split(/\r?\n/)) {
+      const b = line.trim();
+      if (b) allBranches.add(b);
+    }
+  }
+  for (const branch of allBranches) {
     if (branch.startsWith(`omp-rails/${runId}/`)) runGit(repoRoot, ["branch", "-D", branch]);
   }
 }

@@ -57,8 +57,8 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     instructions: kit.str("Optional ad-hoc specialist stance for this step (persisted in active-run.json for this run only; do not include secrets)."),
     model: kit.str("Optional model spec override (e.g. '@slow', '@smol')."),
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
-    verify: kit.arr(kit.str(), "Optional shell checks run AFTER worktree edits are committed (tests/linters; avoid git status dirty checks)."),
-    review: kit.bool("Optional: true forces zero-history blind review; omit by default (strict rigor & sensitive files cannot skip)."),
+    verify: kit.arr(kit.str(), "Optional step-local shell checks run AFTER write/action completes (forbidden on mode='read'; avoid git status dirty checks)."),
+    review: kit.bool("Optional: true forces zero-history blind review; false skips automatic review in fast/balanced except on protected governance files; strict always reviews."),
   }, ["id", "title", "goal", "mode"]);
 }
 
@@ -158,9 +158,9 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       template: kit.en(TEMPLATE_NAMES, "Optional preset template: implement, action, investigate, refactor, or swarm_explore (defaults to implement in Git repos, action in non-Git dirs)."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template when provided)."),
-      acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints (triggers zero-history blind review on deliverables)."),
-      verify: kit.arr(kit.str(), "Optional shell verification commands for write or action steps."),
-      branches: kit.arr(kit.str(), "Optional parallel branch goals for template='swarm_explore'."),
+      acceptance: kit.arr(kit.str(), "Optional plan-level acceptance criteria & non-negotiable constraints (attached to terminal deliverables, inherited by extended deliverables, and triggers blind review)."),
+      verify: kit.arr(kit.str(), "Optional plan-level shell checks attached to terminal write/action steps (forbidden on pure read plans; put intermediate checks in step.verify)."),
+      branches: kit.arr(kit.str(), "Optional 2–4 parallel branch goals for template='swarm_explore' (omit for default 2-branch comparison; 1 or >4 rejected)."),
       branchMode: kit.en(
         ["read", "action"],
         "Optional branch mode for template='swarm_explore' ('read' default; 'action' for browser/MCP/command parallel exploration).",
@@ -195,7 +195,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
               branchMode: parsedBranchMode.value,
             });
         const run = deps.getScheduler(cwd).startRun({
-          cwd, launchCwd: cwd, goal, context, template, steps,
+          cwd, launchCwd: cwd, goal, context, acceptance, template, steps,
           runtime: buildRuntime(deps, ctx, settings, isTrusted),
         });
         const asyncHint = run.status === "running" || run.status === "verifying"

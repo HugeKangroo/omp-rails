@@ -353,5 +353,30 @@ describe("core/templates & dag-graph", () => {
     fpDone[1]!.status = "failed";
     fpDone[1]!.supersededByFirstPass = false;
     expect(() => extendDagSteps(fpDone, [{ id: "bad-fail", title: "Bad", goal: "B", mode: "read", dependsOn: ["lose"] }])).toThrow(/unsatisfied\/superseded/);
+
+    // N6a: normalizeCustomPlanSteps attaches top-level verify ONLY to terminal executable frontier steps:
+    const { normalizeCustomPlanSteps } = require("../../src/core/templates.ts");
+    const chainNorm = normalizeCustomPlanSteps(
+      [
+        { id: "a", title: "A", goal: "Write a.txt", mode: "write", verify: ["test -s a.txt"] },
+        { id: "b", title: "B", goal: "Write b.txt", mode: "write", dependsOn: ["a"], verify: ["test -s b.local"] },
+      ],
+      ["global acc"],
+      ["test -s b.txt"],
+    );
+    expect(chainNorm[0].verify).toEqual(["test -s a.txt"]);
+    expect(chainNorm[0].acceptance).toBeUndefined();
+    expect(chainNorm[1].verify).toEqual(["test -s b.txt", "test -s b.local"]);
+    expect(chainNorm[1].acceptance).toEqual(["global acc"]);
+    const tailReadNorm = normalizeCustomPlanSteps(
+      [
+        { id: "a", title: "A", goal: "Write a.txt", mode: "write" },
+        { id: "qa", title: "QA", goal: "Read a.txt", mode: "read", dependsOn: ["a"] },
+      ],
+      undefined,
+      ["test -s a.txt"],
+    );
+    expect(tailReadNorm[0].verify).toEqual(["test -s a.txt"]);
+    expect(tailReadNorm[1].verify).toBeUndefined();
   });
 });

@@ -103,6 +103,7 @@ export interface RunState {
   launchCwd?: string;
   goal: string;
   context?: string;
+  acceptance?: string[];
   template?: TemplateName;
   isGitRepo: boolean;
   baseCommit?: string;

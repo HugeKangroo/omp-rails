@@ -1,0 +1,207 @@
+import { classifyDeliverableArtifacts, type UpstreamDeliverable } from "../core/deliverable.ts";
+import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
+import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
+import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
+import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
+import { offloadStepSummary } from "./run-store.ts";
+import type { ExecuteStepTurnResult, ExternalSideEffectEvent } from "./step-executor.ts";
+import {
+  buildCandidatePreview, commitStepChanges, createInternalWorktree, findUnresolvedConflictFiles,
+  isWorktreeCleanAt, listIgnoredUntrackedFiles, listUnmergedConflictPaths, removeStepWorktree,
+} from "./worktree.ts";
+
+export interface AgentLaneCallbacks { setActivity: (label: string) => void; appendMessage: (msg: unknown) => void; signal: AbortSignal; agentHubId?: string; }
+
+export interface AgentLaneLauncher {
+  launch(opts: { agent: string; assignment: string; label: string }, work: (lane: AgentLaneCallbacks) => Promise<string>): Promise<{ id: string; done: Promise<void>; cancel?: () => Promise<void> | void }>;
+}
+
+export interface SchedulerRuntime {
+  pi?: any; hostCtx?: any; isProjectTrusted: boolean; settings: RailsSettings;
+  launcher?: AgentLaneLauncher; onStateChange?: (run: RunState) => void;
+  executeTurn?: (input: {
+    step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
+    upstreamSummaries: readonly UpstreamDeliverable[];
+    runGoal?: string; runContext?: string; repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean;
+    signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
+    onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
+  }) => Promise<ExecuteStepTurnResult>;
+  verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
+  reviewStep?: (input: {
+    step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string;
+    truncated?: boolean; workerOutput?: string; reportPath?: string; reportToc?: readonly string[];
+    artifacts?: StepArtifacts; runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
+    signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
+  }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
+}
+
+export interface StepGateOutcome { passed: boolean; feedback: string; aborted?: boolean; budgetPaused?: boolean; fatal?: boolean; }
+
+export function isStepAbortedOrStopped(step: StepState, signal: AbortSignal): boolean {
+  return signal.aborted
+    || step.status === "paused"
+    || step.status === "cancelled"
+    || step.status === "skipped"
+    || step.status === "failed";
+}
+
+export function isBudgetExceeded(run: RunState): boolean {
+  return run.maxCostUsd > 0 && run.spentUsd >= run.maxCostUsd;
+}
+
+function checkWriteStepConflicts(step: StepState, workDir: string, preConflictFps: ReadonlyMap<string, FileFingerprint>): string | null {
+  if (!step.conflictFiles?.length && !step.allowConflictWorktree && preConflictFps.size === 0) return null;
+  const unresolved = findUnresolvedConflictFiles(workDir, step.conflictFiles ?? [], step.baseCommit);
+  if (unresolved.length > 0) {
+    return `冲突文件仍包含未解决的 Git 冲突标记（${unresolved.join(", ")}），请彻底清理冲突标记并保留正确合并代码后再完成。`;
+  }
+  const untouched = listUnmergedConflictPaths(workDir).filter((rel) => {
+    const prev = preConflictFps.get(rel);
+    return Boolean(prev && fingerprintsEqual(captureWorkspaceFingerprint(workDir, rel), prev));
+  });
+  if (untouched.length > 0) {
+    return `冲突文件仍处于未处理的合并冲突状态（${untouched.join(", ")}，可能是删除/修改或二进制冲突），请明确编辑、删除或执行 git add/git rm 确认保留方案后再完成。`;
+  }
+  return null;
+}
+
+async function runStepBlindReviewGate(input: {
+  run: RunState; runtime: SchedulerRuntime; effectiveSettings: RailsSettings; step: StepState; workDir: string;
+  diffStat: string; diffPatch: string; truncated?: boolean; workerOutput?: string;
+  upstreamDeliverables: readonly UpstreamDeliverable[]; signal: AbortSignal; lane?: AgentLaneCallbacks;
+}): Promise<StepGateOutcome> {
+  const { run, runtime, effectiveSettings, step, workDir, diffStat, diffPatch, truncated, workerOutput, upstreamDeliverables, signal, lane } = input;
+  if (isBudgetExceeded(run)) return { passed: false, feedback: "", budgetPaused: true };
+  if (workerOutput && workerOutput.trim().length > 8_000) {
+    const off = offloadStepSummary(run, step, workerOutput);
+    if (off.offloadError) return { passed: false, feedback: `完整报告落盘失败，盲审无法核对截断内容：${off.offloadError}`, fatal: true };
+  }
+  lane?.setActivity(`${step.title}: 独立盲审中`);
+  const common = {
+    step, workDir, repoRoot: run.cwd, diffStat, diffPatch, truncated, workerOutput,
+    reportPath: step.reportPath, reportToc: step.reportToc, artifacts: step.artifacts,
+    runGoal: run.goal, runContext: run.context, upstreamDeliverables,
+    signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
+  };
+  const rev = runtime.reviewStep
+    ? await runtime.reviewStep(common)
+    : await runBlindReview({
+        ...common, pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings,
+        launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted, verifyRuns: step.verifyRuns,
+      });
+  step.reviewResult = rev.result;
+  step.spentUsd += rev.usage.costUsd;
+  run.spentUsd += rev.usage.costUsd;
+  if (isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
+  if (!rev.result.passed) {
+    return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, fatal: rev.infraError === true };
+  }
+  return { passed: true, feedback: "" };
+}
+
+async function runStepVerifyPhase(
+  run: RunState, runtime: SchedulerRuntime, step: StepState, workDir: string,
+  changedFiles: readonly string[], projectRules: boolean, signal: AbortSignal, lane?: AgentLaneCallbacks,
+  verifySnap?: VerifyConfigSnapshot,
+): Promise<StepGateOutcome | null> {
+  lane?.setActivity(`${step.title}: ${projectRules ? "机械校验中" : "校验中"}`);
+  const configCwd = run.launchCwd ?? run.cwd;
+  const verifyRes = runtime.verifyStep
+    ? await runtime.verifyStep({ cwd: workDir, configCwd, changedFiles, extraCommands: step.verify, signal })
+    : await runFastVerifyChecks({
+        cwd: workDir, configCwd, isProjectTrusted: runtime.isProjectTrusted,
+        changedFiles, ...(projectRules ? (verifySnap ? { rules: verifySnap.rules, configError: verifySnap.error } : {}) : { rules: [] }),
+        extraCommands: step.verify, signal,
+      });
+  step.verifyRuns = verifyRes.ran;
+  if (verifyRes.aborted || isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
+  if (!verifyRes.ok && verifyRes.failed) {
+    return { passed: false, feedback: formatFastVerifyFailure(verifyRes.failed), ...(verifyRes.failed.configError ? { fatal: true } : {}) };
+  }
+  return null;
+}
+
+export async function verifyAndReviewDeliverableStep(
+  run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState,
+  workDir: string, workerOutput: string, upstreamDeliverables: readonly UpstreamDeliverable[],
+  readOnlyRepair: boolean, signal: AbortSignal, lane?: AgentLaneCallbacks,
+): Promise<StepGateOutcome> {
+  step.reviewResult = undefined; step.verifyRuns = [];
+  if (step.mode === "read" && step.verify?.length) {
+    return { passed: false, feedback: '只读步骤 (mode="read") 禁止执行 Shell verify 命令；请改用 mode="action" 或 "write"。', fatal: true };
+  }
+  if (!workerOutput.trim()) return { passed: false, feedback: "步骤返回了空内容，未产出有效结论。", fatal: true };
+  if (step.verify?.length) {
+    const failed = await runStepVerifyPhase(run, runtime, step, workDir, [], false, signal, lane);
+    if (failed) return readOnlyRepair ? { ...failed, fatal: true } : failed;
+  }
+  step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
+  if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir, repoRoot: run.cwd })) {
+    return runStepBlindReviewGate({ run, runtime, effectiveSettings, step, workDir, diffStat: "", diffPatch: "", workerOutput, upstreamDeliverables, signal, lane });
+  }
+  return { passed: true, feedback: "" };
+}
+
+export async function verifyAndReviewWriteStep(
+  run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState,
+  workDir: string, baselineIgnored: ReadonlySet<string>, preConflictFps: ReadonlyMap<string, FileFingerprint>,
+  workerOutput: string, upstreamDeliverables: readonly UpstreamDeliverable[], signal: AbortSignal, lane?: AgentLaneCallbacks,
+): Promise<StepGateOutcome> {
+  step.reviewResult = undefined; step.verifyRuns = []; step.verifiedCommitSha = undefined;
+  const conflictFeedback = checkWriteStepConflicts(step, workDir, preConflictFps);
+  if (conflictFeedback) return { passed: false, feedback: conflictFeedback };
+  const committed = commitStepChanges(workDir, step.id, step.title, step.baseCommit);
+  const changedFiles = committed.changedFiles;
+  step.changedFiles = changedFiles;
+  step.commitSha = (changedFiles.length > 0 || committed.isMergeCommit) ? committed.commitSha : undefined;
+
+  const newIgnored = listIgnoredUntrackedFiles(workDir).filter((f) => !baselineIgnored.has(f));
+  if (changedFiles.length === 0 && newIgnored.length > 0) {
+    return {
+      passed: false,
+      feedback: `工作树中产生了被 .gitignore 忽略的文件（${newIgnored.join(", ")}），但未产生任何可提交的 Git 变更，无法纳入隔离交付。请检查目标路径或向用户说明忽略规则冲突，切勿强制跟踪敏感文件。`,
+    };
+  }
+  let cleanWt: { worktreePath: string; branchName: string } | null = null;
+  let verifyDir = workDir;
+  if (changedFiles.length > 0 && newIgnored.length > 0 && step.commitSha) {
+    const wt = createInternalWorktree({ repoRoot: run.cwd, runId: run.runId, kind: "clean", tag: step.id, baseCommit: step.commitSha });
+    cleanWt = { worktreePath: wt.worktreePath, branchName: wt.branchName };
+    verifyDir = wt.worktreePath;
+  }
+  const verifySnap = snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, step.verify);
+  try {
+    const failed = await runStepVerifyPhase(run, runtime, step, verifyDir, changedFiles, true, signal, lane, verifySnap);
+    if (failed) {
+      if (cleanWt && !failed.aborted && failed.feedback) {
+        failed.feedback += `\n（注意：工作树新增了被 .gitignore 忽略且不会随写回交付的文件：${newIgnored.join(", ")}，校验已在干净候选树中执行）`;
+      }
+      return failed;
+    }
+    if (!isWorktreeCleanAt(verifyDir, committed.commitSha ?? step.baseCommit)) {
+      return { passed: false, feedback: "校验命令执行期间修改了工作树文件或提交，导致已校验版本与待交付快照不一致。请修复源码使校验在不改写文件的前提下通过，并重新验证。" };
+    }
+    step.artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
+    let reviewPassed = false;
+    if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles, workDir: verifyDir, repoRoot: run.cwd })) {
+      const reviewDiff = step.baseCommit && step.commitSha
+        ? buildCandidatePreview(verifyDir, step.baseCommit, step.commitSha)
+        : { diffStat: "(no tracked file changes)", diffPatch: "(empty diff — zero tracked file modifications)", truncated: false };
+      const revGate = await runStepBlindReviewGate({
+        run, runtime, effectiveSettings, step, workDir: verifyDir, diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch,
+        truncated: reviewDiff.truncated, workerOutput, upstreamDeliverables, signal, lane,
+      });
+      if (!revGate.passed) return revGate;
+      reviewPassed = true;
+    }
+    if (changedFiles.length === 0 && !committed.isMergeCommit && !workerOutput.trim() && step.verifyRuns.length === 0 && !reviewPassed) {
+      return { passed: false, feedback: "写步骤未产生任何文件改动，且未返回有效说明或通过自动校验/复核，无法判定已完成。" };
+    }
+    step.verifiedCommitSha = step.commitSha;
+    step.verifiedConfigHash = verifySnap.hash;
+    step.conflictFiles = undefined;
+    return { passed: true, feedback: "" };
+  } finally {
+    if (cleanWt) removeStepWorktree(run.cwd, cleanWt.worktreePath, cleanWt.branchName);
+  }
+}
