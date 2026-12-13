@@ -9,6 +9,7 @@ import { buildPlaybookBlock, injectPlaybookOnce, PLAYBOOK_OPEN_TAG } from "../..
 import { formatReadOnlyDagSummary, formatStatusLine } from "../../src/host/status-ui.ts";
 import { createSubagentBridge } from "../../src/host/subagent-bridge.ts";
 import { runStateFilePath } from "../../src/runner/dag-scheduler.ts";
+import { RUN_SCHEMA_VERSION } from "../../src/runner/run-lock.ts";
 
 const GIT_ENV = {
   ...process.env,
@@ -367,7 +368,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       });
       mkdirSync(path.dirname(runStateFilePath(dir)), { recursive: true });
       writeFileSync(runStateFilePath(dir), JSON.stringify({
-        schemaVersion: 2, runId: "run-sens", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit, candidateCommit, verifiedCandidateCommit: candidateCommit, status: "ready_to_apply",
+        schemaVersion: RUN_SCHEMA_VERSION, runId: "run-sens", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit, candidateCommit, verifiedCandidateCommit: candidateCommit, status: "ready_to_apply",
         steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, commitSha: candidateCommit, changedFiles: ["skills/demo/SKILL.md"], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 100,
       }));
@@ -445,7 +446,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const ord = initGitCandidate(ordDir, { "note.txt": "plain\n" });
       mkdirSync(path.dirname(runStateFilePath(ordDir)), { recursive: true });
       writeFileSync(runStateFilePath(ordDir), JSON.stringify({
-        schemaVersion: 2, runId: "run-ord", cwd: ord.repoRoot, goal: "ordinary", isGitRepo: true, baseCommit: ord.baseCommit, candidateCommit: ord.candidateCommit, verifiedCandidateCommit: ord.candidateCommit, status: "ready_to_apply",
+        schemaVersion: RUN_SCHEMA_VERSION, runId: "run-ord", cwd: ord.repoRoot, goal: "ordinary", isGitRepo: true, baseCommit: ord.baseCommit, candidateCommit: ord.candidateCommit, verifiedCandidateCommit: ord.candidateCommit, status: "ready_to_apply",
         steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, commitSha: ord.candidateCommit, changedFiles: ["note.txt"], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 100,
       }));
@@ -529,7 +530,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       mkdirSync(path.dirname(runStateFilePath(dir)), { recursive: true });
       const livePid = process.pid;
       const runRunning = {
-        schemaVersion: 2, revision: 3, ownerPid: livePid, runId: "run-other", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit,
+        schemaVersion: RUN_SCHEMA_VERSION, revision: 3, ownerPid: livePid, runId: "run-other", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit,
         status: "running",
         steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 100,
@@ -572,7 +573,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
       // G02: Stale budget approval dialog for Run A is rejected if disk switched to Run B while dialog was open:
       const runA = {
-        schemaVersion: 2, revision: 2, ownerPid: 999999, runId: "run-A", cwd: repoRoot, goal: "Run A", isGitRepo: true, baseCommit,
+        schemaVersion: RUN_SCHEMA_VERSION, revision: 2, ownerPid: 999999, runId: "run-A", cwd: repoRoot, goal: "Run A", isGitRepo: true, baseCommit,
         status: "waiting_decision", budgetPaused: true,
         steps: [{ id: "a1", title: "A1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "paused", pausedByBudget: true, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0.06 }],
         spentUsd: 0.06, maxCostUsd: 0.05, rigor: "fast", createdAt: 1, updatedAt: 100,
@@ -643,11 +644,36 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(res.content[0].text).not.toContain("不是已初始化首个提交的 Git 仓库");
       await tools.get("dag_control")!.execute("c1", { action: "cancel" }, undefined, undefined, ctx);
 
-      // Playbook exposes Rubric co-design, branchMode='action', and UNVERIFIED disclosure guidance:
+      // Playbook exposes Rubric co-design, Pre-Mortem (事前验尸), branchMode='action', and UNVERIFIED disclosure guidance:
       const pb = buildPlaybookBlock("assist", null)!;
       expect(pb).toContain("3–5 条验收标准草案");
+      expect(pb).toContain("事前验尸");
       expect(pb).toContain('branchMode="action"');
       expect(pb).toContain("待人工目检/未核验项");
+
+      // P0-1 & R6: Custom multi-step DAG merges top-level + local acceptance & verify on terminal/non-read steps instead of dropping top-level:
+      const mergeRes = await tools.get("dag_run")!.execute("d-merge", {
+        goal: "Custom merge",
+        acceptance: ["GLOBAL_RULE"],
+        verify: ["echo global"],
+        steps: [
+          { id: "prep", title: "Prep", goal: "Gather", mode: "read" },
+          { id: "act", title: "Act", goal: "Check", mode: "action", dependsOn: ["prep"], acceptance: ["LOCAL_RULE"], verify: ["echo local"] },
+        ],
+      }, undefined, undefined, ctx);
+      expect(mergeRes.content[0].text).toContain("已启动后台计划");
+      const mergeDisk = JSON.parse(readFileSync(runStateFilePath(nonGit), "utf8"));
+      expect(mergeDisk.steps[0].acceptance).toBeUndefined();
+      expect(mergeDisk.steps[1].acceptance).toEqual(["GLOBAL_RULE", "LOCAL_RULE"]);
+      expect(mergeDisk.steps[1].verify).toEqual(["echo global", "echo local"]);
+      await tools.get("dag_control")!.execute("c-merge", { action: "cancel" }, undefined, undefined, ctx);
+
+      // R7: Custom read-only DAG with top-level verify fails cleanly before launch:
+      const badRoVerify = await tools.get("dag_run")!.execute("d-ro-v", {
+        goal: "Read with verify", verify: ["true"],
+        steps: [{ id: "ro", title: "RO", goal: "Inspect", mode: "read" }],
+      }, undefined, undefined, ctx);
+      expect(badRoVerify.content[0].text).toContain("启动失败");
 
       // dag_run supports template='swarm_explore' with branchMode='action' in non-Git dirs and validates invalid branchMode:
       const badBranchMode = await tools.get("dag_run")!.execute("d-bad", {
@@ -710,7 +736,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         const { repoRoot, baseCommit, candidateCommit } = initGitCandidate(gitDir, { "renders/shot.png": "png" });
         mkdirSync(path.join(repoRoot, ".omp-rails"), { recursive: true });
         writeFileSync(runStateFilePath(repoRoot), JSON.stringify({
-          schemaVersion: 2, revision: 1, runId: "r-unv-git", cwd: repoRoot, goal: "Visual delivery", isGitRepo: true,
+          schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "r-unv-git", cwd: repoRoot, goal: "Visual delivery", isGitRepo: true,
           baseCommit, candidateCommit, verifiedCandidateCommit: candidateCommit, status: "ready_to_apply",
           integratedReview: { passed: true, verdict: "PASS", issues: [], unverified: ["Integrated visual check needed"] },
           steps: [{

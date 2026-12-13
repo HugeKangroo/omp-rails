@@ -4,7 +4,7 @@ const MAX_STEPS_PER_RUN = 16;
 const MAX_FANOUT_PER_WAVE = 4;
 const STEP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 
-const cleanStringList = (raw: unknown): string[] | undefined => {
+export const cleanStringList = (raw: unknown): string[] | undefined => {
   if (!Array.isArray(raw)) return undefined;
   const out = raw.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean);
   return out.length > 0 ? out : undefined;
@@ -15,47 +15,31 @@ export function toInitialStepState(input: StepInput): StepState {
   const id = typeof input.id === "string" ? input.id.trim() : "";
   const title = typeof input.title === "string" && input.title.trim() ? input.title.trim() : id;
   const goal = typeof input.goal === "string" ? input.goal.trim() : "";
-  const acceptance = cleanStringList(input.acceptance);
-  const verify = cleanStringList(input.verify);
+  const acceptance = cleanStringList(input.acceptance), verify = cleanStringList(input.verify);
   return {
-    id,
-    title,
-    goal,
-    mode: input.mode,
-    dependsOn: [...new Set(cleanStringList(input.dependsOn) ?? [])],
-    join: input.join ?? "all",
+    id, title, goal, mode: input.mode, dependsOn: [...new Set(cleanStringList(input.dependsOn) ?? [])], join: input.join ?? "all",
     ...(typeof input.agent === "string" && input.agent.trim() ? { agent: input.agent.trim() } : {}),
     ...(typeof input.instructions === "string" && input.instructions.trim() ? { instructions: input.instructions.trim() } : {}),
     ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
-    ...(acceptance ? { acceptance } : {}),
-    ...(verify ? { verify } : {}),
+    ...(acceptance ? { acceptance } : {}), ...(verify ? { verify } : {}),
     ...(typeof input.review === "boolean" ? { review: input.review } : {}),
-    status: "pending",
-    attempt: 0,
-    changedFiles: [],
-    verifyRuns: [],
-    spentUsd: 0,
+    status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
 }
 
 function validateStepFields(step: StepState): void {
-  if (!STEP_ID_RE.test(step.id)) {
-    throw new Error(`Invalid step id "${step.id}": use 1-48 alphanumeric, "-" or "_" characters.`);
-  }
-  if (!step.goal) {
-    throw new Error(`Step "${step.id}" must provide a non-empty goal.`);
-  }
+  if (!STEP_ID_RE.test(step.id)) throw new Error(`Invalid step id "${step.id}": use 1-48 alphanumeric, "-" or "_" characters.`);
+  if (!step.goal) throw new Error(`Step "${step.id}" must provide a non-empty goal.`);
   if (step.mode !== "read" && step.mode !== "action" && step.mode !== "write") {
     throw new Error(`Step "${step.id}" has invalid mode "${String(step.mode)}"; expected "read", "action", or "write".`);
   }
   if (step.join !== "all" && step.join !== "first_pass") {
     throw new Error(`Step "${step.id}" has invalid join "${String(step.join)}"; expected "all" or "first_pass".`);
   }
-  if (step.dependsOn.includes(step.id)) {
-    throw new Error(`Step "${step.id}" cannot depend on itself.`);
-  }
-  if (step.verify && step.verify.length > 5) {
-    throw new Error(`Step "${step.id}" has ${step.verify.length} verify commands (max 5).`);
+  if (step.dependsOn.includes(step.id)) throw new Error(`Step "${step.id}" cannot depend on itself.`);
+  if (step.verify && step.verify.length > 5) throw new Error(`Step "${step.id}" has ${step.verify.length} verify commands (max 5).`);
+  if (step.mode === "read" && step.verify?.length) {
+    throw new Error(`Read-only step "${step.id}" cannot run shell verify commands; use mode="action" or "write" instead.`);
   }
 }
 
@@ -130,11 +114,24 @@ export function buildDagSteps(inputs: readonly StepInput[]): StepState[] {
 
 export function extendDagSteps(existing: readonly StepState[], additions: readonly StepInput[]): StepState[] {
   if (additions.length === 0) throw new Error("extend requires at least 1 new step.");
+  const existingById = new Map(existing.map((s) => [s.id, s]));
   const existingLowerIds = new Set(existing.map((s) => s.id.toLowerCase()));
   const added = additions.map(toInitialStepState);
+  const isDeadDep = (s: StepState): boolean =>
+    s.status === "failed" || s.status === "cancelled" || s.status === "skipped" || s.supersededByFirstPass === true;
   for (const step of added) {
     if (existingLowerIds.has(step.id.toLowerCase())) {
       throw new Error(`Cannot overwrite or case-collide with existing step "${step.id}"; extend is append-only.`);
+    }
+    const existingDeps = step.dependsOn.map((id) => existingById.get(id)).filter((s): s is StepState => Boolean(s));
+    const deadDeps = existingDeps.filter(isDeadDep);
+    const hasLiveOrNewDep = step.dependsOn.some((id) => {
+      const ex = existingById.get(id);
+      return !ex || !isDeadDep(ex);
+    });
+    if ((step.join === "all" && deadDeps.length > 0) || (step.join === "first_pass" && deadDeps.length > 0 && !hasLiveOrNewDep)) {
+      const detail = deadDeps.map((d) => `${d.id}(${d.supersededByFirstPass ? "superseded" : d.status})`).join(", ");
+      throw new Error(`Step "${step.id}" cannot depend on unsatisfied/superseded step(s): ${detail}.`);
     }
   }
   const merged = [...existing, ...added];

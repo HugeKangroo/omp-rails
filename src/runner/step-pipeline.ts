@@ -4,7 +4,7 @@ import { classifyDeliverableArtifacts, type UpstreamDeliverable } from "../core/
 import { getRigorPolicy } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
 import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
-import { formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
+import { computeVerifyConfigHash, formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
 import { offloadStepSummary } from "./run-store.ts";
 import { executeStepTurn, type ExecuteStepTurnResult } from "./step-executor.ts";
@@ -26,16 +26,31 @@ export interface SchedulerRuntime {
   executeTurn?: (input: {
     step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
     upstreamSummaries: readonly UpstreamDeliverable[];
-    runContext?: string; repairFeedback?: string; escalateModel?: boolean;
+    runGoal?: string; runContext?: string; repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean;
     signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   }) => Promise<ExecuteStepTurnResult>;
   verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
   reviewStep?: (input: {
     step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string;
     truncated?: boolean; workerOutput?: string; reportPath?: string; reportToc?: readonly string[];
-    artifacts?: StepArtifacts; signal?: AbortSignal;
-    onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
+    artifacts?: StepArtifacts; runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
+    signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
+}
+
+function prepareNonWriteWorkDir(run: RunState, step: StepState): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
+  const up = collectUpstreamWriteSteps(step, run.steps);
+  if (up.length === 0) return { ok: true, workDir: run.cwd };
+  if (up.length === 1 && step.mode === "read" && up[0]?.worktreePath && existsSync(up[0].worktreePath)) return { ok: true, workDir: up[0].worktreePath };
+  if (step.worktreePath && existsSync(step.worktreePath)) return { ok: true, workDir: step.worktreePath };
+  const wt = createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId: step.id, baseCommit: up[0]!.commitSha! });
+  if (up.length > 1) {
+    const merged = mergeCommitsIntoWorktree(wt.worktreePath, up.slice(1).map((u) => u.commitSha!));
+    if (!merged.ok) { removeStepWorktree(run.cwd, wt.worktreePath, wt.branchName); return { ok: false, workDir: run.cwd, error: merged.error, conflictFiles: merged.conflictFiles }; }
+    step.baseCommit = merged.headSha ?? wt.baseCommit;
+  } else step.baseCommit = wt.baseCommit;
+  step.worktreePath = wt.worktreePath; step.branchName = wt.branchName;
+  return { ok: true, workDir: wt.worktreePath };
 }
 
 export function prepareStepWorkDir(
@@ -44,35 +59,9 @@ export function prepareStepWorkDir(
 ): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
   if (!run.isGitRepo || !run.baseCommit) {
     if (step.mode !== "write") return { ok: true, workDir: run.cwd };
-    return {
-      ok: false,
-      workDir: run.cwd,
-      error: "当前目录不是已初始化首个提交的 Git 仓库，隔离写步骤已阻断（mode='read' 只读调研与 mode='action' 外部工具执行不受影响）。",
-    };
+    return { ok: false, workDir: run.cwd, error: "当前目录不是已初始化首个提交的 Git 仓库，隔离写步骤已阻断（mode='read' 只读调研与 mode='action' 外部工具执行不受影响）。" };
   }
-  if (step.mode !== "write") {
-    const up = collectUpstreamWriteSteps(step, run.steps);
-    if (up.length === 0) return { ok: true, workDir: run.cwd };
-    if (up.length === 1 && step.mode === "read") {
-      const singleWt = up[0]?.worktreePath;
-      if (singleWt && existsSync(singleWt)) return { ok: true, workDir: singleWt };
-    }
-    if (step.worktreePath && existsSync(step.worktreePath)) return { ok: true, workDir: step.worktreePath };
-    const wt = createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId: step.id, baseCommit: up[0]!.commitSha! });
-    if (up.length > 1) {
-      const merged = mergeCommitsIntoWorktree(wt.worktreePath, up.slice(1).map((u) => u.commitSha!));
-      if (!merged.ok) {
-        removeStepWorktree(run.cwd, wt.worktreePath, wt.branchName);
-        return { ok: false, workDir: run.cwd, error: merged.error, conflictFiles: merged.conflictFiles };
-      }
-      step.baseCommit = merged.headSha ?? wt.baseCommit;
-    } else {
-      step.baseCommit = wt.baseCommit;
-    }
-    step.worktreePath = wt.worktreePath;
-    step.branchName = wt.branchName;
-    return { ok: true, workDir: wt.worktreePath };
-  }
+  if (step.mode !== "write") return prepareNonWriteWorkDir(run, step);
   if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
     return { ok: true, workDir: step.worktreePath };
   }
@@ -126,19 +115,20 @@ function isBudgetExceeded(run: RunState): boolean {
 async function invokeWorkerTurn(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState, workDir: string,
   upstreamSummaries: readonly UpstreamDeliverable[],
-  repairFeedback: string | undefined, escalateModel: boolean, signal: AbortSignal, lane?: AgentLaneCallbacks,
+  repairFeedback: string | undefined, readOnlyRepair: boolean, escalateModel: boolean, signal: AbortSignal, lane?: AgentLaneCallbacks,
 ): Promise<ExecuteStepTurnResult> {
   if (runtime.executeTurn) {
     return runtime.executeTurn({
       step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries,
-      runContext: run.context, repairFeedback, escalateModel, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
+      runGoal: run.goal, runContext: run.context, repairFeedback, ...(readOnlyRepair ? { readOnlyRepair: true } : {}),
+      escalateModel, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
     });
   }
   return executeStepTurn({
     pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, step, workDir,
     repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted,
-    upstreamSummaries, runContext: run.context, repairFeedback, escalateModel, signal,
-    onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
+    upstreamSummaries, runGoal: run.goal, runContext: run.context, repairFeedback, readOnlyRepair,
+    escalateModel, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
   });
 }
 
@@ -162,23 +152,27 @@ interface StepGateOutcome { passed: boolean; feedback: string; aborted?: boolean
 
 async function runStepBlindReviewGate(input: {
   run: RunState; runtime: SchedulerRuntime; effectiveSettings: RailsSettings; step: StepState; workDir: string;
-  diffStat: string; diffPatch: string; truncated?: boolean; workerOutput?: string; signal: AbortSignal; lane?: AgentLaneCallbacks;
+  diffStat: string; diffPatch: string; truncated?: boolean; workerOutput?: string;
+  upstreamDeliverables: readonly UpstreamDeliverable[]; signal: AbortSignal; lane?: AgentLaneCallbacks;
 }): Promise<StepGateOutcome> {
-  const { run, runtime, effectiveSettings, step, workDir, diffStat, diffPatch, truncated, workerOutput, signal, lane } = input;
+  const { run, runtime, effectiveSettings, step, workDir, diffStat, diffPatch, truncated, workerOutput, upstreamDeliverables, signal, lane } = input;
   if (isBudgetExceeded(run)) return { passed: false, feedback: "", budgetPaused: true };
-  if (workerOutput && workerOutput.trim().length > 8_000) offloadStepSummary(run, step, workerOutput);
+  if (workerOutput && workerOutput.trim().length > 8_000) {
+    const off = offloadStepSummary(run, step, workerOutput);
+    if (off.offloadError) return { passed: false, feedback: `完整报告落盘失败，盲审无法核对截断内容：${off.offloadError}`, fatal: true };
+  }
   lane?.setActivity(`${step.title}: 独立盲审中`);
+  const common = {
+    step, workDir, repoRoot: run.cwd, diffStat, diffPatch, truncated, workerOutput,
+    reportPath: step.reportPath, reportToc: step.reportToc, artifacts: step.artifacts,
+    runGoal: run.goal, runContext: run.context, upstreamDeliverables,
+    signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
+  };
   const rev = runtime.reviewStep
-    ? await runtime.reviewStep({
-        step, workDir, repoRoot: run.cwd, diffStat, diffPatch, truncated, workerOutput,
-        reportPath: step.reportPath, reportToc: step.reportToc, artifacts: step.artifacts,
-        signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
-      })
+    ? await runtime.reviewStep(common)
     : await runBlindReview({
-        pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, step, workDir,
-        repoRoot: run.cwd, launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted,
-        diffStat, diffPatch, truncated, workerOutput, reportPath: step.reportPath, reportToc: step.reportToc,
-        artifacts: step.artifacts, verifyRuns: step.verifyRuns, signal, onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
+        ...common, pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings,
+        launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted, verifyRuns: step.verifyRuns,
       });
   step.reviewResult = rev.result;
   step.spentUsd += rev.usage.costUsd;
@@ -190,30 +184,43 @@ async function runStepBlindReviewGate(input: {
   return { passed: true, feedback: "" };
 }
 
+async function runStepVerifyPhase(
+  run: RunState, runtime: SchedulerRuntime, step: StepState, workDir: string,
+  changedFiles: readonly string[], projectRules: boolean, signal: AbortSignal, lane?: AgentLaneCallbacks,
+): Promise<StepGateOutcome | null> {
+  lane?.setActivity(`${step.title}: ${projectRules ? "机械校验中" : "校验中"}`);
+  const configCwd = run.launchCwd ?? run.cwd;
+  const verifyRes = runtime.verifyStep
+    ? await runtime.verifyStep({ cwd: workDir, configCwd, changedFiles, extraCommands: step.verify, signal })
+    : await runFastVerifyChecks({
+        cwd: workDir, configCwd, isProjectTrusted: runtime.isProjectTrusted,
+        changedFiles, ...(projectRules ? {} : { rules: [] }), extraCommands: step.verify, signal,
+      });
+  step.verifyRuns = verifyRes.ran;
+  if (verifyRes.aborted || isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
+  if (!verifyRes.ok && verifyRes.failed) {
+    return { passed: false, feedback: formatFastVerifyFailure(verifyRes.failed), ...(verifyRes.failed.configError ? { fatal: true } : {}) };
+  }
+  return null;
+}
+
 async function verifyAndReviewDeliverableStep(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState,
-  workDir: string, workerOutput: string, signal: AbortSignal, lane?: AgentLaneCallbacks,
+  workDir: string, workerOutput: string, upstreamDeliverables: readonly UpstreamDeliverable[],
+  signal: AbortSignal, lane?: AgentLaneCallbacks,
 ): Promise<StepGateOutcome> {
   step.reviewResult = undefined; step.verifyRuns = [];
+  if (step.mode === "read" && step.verify?.length) {
+    return { passed: false, feedback: '只读步骤 (mode="read") 禁止执行 Shell verify 命令；请改用 mode="action" 或 "write"。', fatal: true };
+  }
   if (!workerOutput.trim()) return { passed: false, feedback: "步骤返回了空内容，未产出有效结论。", fatal: true };
   if (step.verify?.length) {
-    lane?.setActivity(`${step.title}: 校验中`);
-    const configCwd = run.launchCwd ?? run.cwd;
-    const verifyRes = runtime.verifyStep
-      ? await runtime.verifyStep({ cwd: workDir, configCwd, changedFiles: [], extraCommands: step.verify, signal })
-      : await runFastVerifyChecks({
-          cwd: workDir, configCwd, isProjectTrusted: runtime.isProjectTrusted,
-          changedFiles: [], rules: [], extraCommands: step.verify, signal,
-        });
-    step.verifyRuns = verifyRes.ran;
-    if (verifyRes.aborted || isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
-    if (!verifyRes.ok && verifyRes.failed) {
-      return { passed: false, feedback: formatFastVerifyFailure(verifyRes.failed), ...(verifyRes.failed.configError ? { fatal: true } : {}) };
-    }
+    const failed = await runStepVerifyPhase(run, runtime, step, workDir, [], false, signal, lane);
+    if (failed) return failed;
   }
   step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
   if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir })) {
-    return runStepBlindReviewGate({ run, runtime, effectiveSettings, step, workDir, diffStat: "", diffPatch: "", workerOutput, signal, lane });
+    return runStepBlindReviewGate({ run, runtime, effectiveSettings, step, workDir, diffStat: "", diffPatch: "", workerOutput, upstreamDeliverables, signal, lane });
   }
   return { passed: true, feedback: "" };
 }
@@ -221,7 +228,7 @@ async function verifyAndReviewDeliverableStep(
 async function verifyAndReviewWriteStep(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState,
   workDir: string, baselineIgnored: ReadonlySet<string>, preConflictFps: ReadonlyMap<string, FileFingerprint>,
-  workerOutput: string, signal: AbortSignal, lane?: AgentLaneCallbacks,
+  workerOutput: string, upstreamDeliverables: readonly UpstreamDeliverable[], signal: AbortSignal, lane?: AgentLaneCallbacks,
 ): Promise<StepGateOutcome> {
   step.reviewResult = undefined; step.verifyRuns = []; step.verifiedCommitSha = undefined;
   const conflictFeedback = checkWriteStepConflicts(step, workDir, preConflictFps);
@@ -231,52 +238,49 @@ async function verifyAndReviewWriteStep(
   step.changedFiles = changedFiles;
   step.commitSha = (changedFiles.length > 0 || committed.isMergeCommit) ? committed.commitSha : undefined;
 
-  if (changedFiles.length === 0) {
-    const newIgnored = listIgnoredUntrackedFiles(workDir).filter((f) => !baselineIgnored.has(f));
-    if (newIgnored.length > 0) {
-      return {
-        passed: false,
-        feedback: `工作树中产生了被 .gitignore 忽略的文件（${newIgnored.join(", ")}），但未产生任何可提交的 Git 变更，无法纳入隔离交付。请检查目标路径或向用户说明忽略规则冲突，切勿强制跟踪敏感文件。`,
-      };
-    }
-  }
-
-  lane?.setActivity(`${step.title}: 机械校验中`);
-  const configCwd = run.launchCwd ?? run.cwd;
-  const verifyRes = runtime.verifyStep
-    ? await runtime.verifyStep({ cwd: workDir, configCwd, changedFiles, extraCommands: step.verify, signal })
-    : await runFastVerifyChecks({
-        cwd: workDir, configCwd, isProjectTrusted: runtime.isProjectTrusted,
-        changedFiles, extraCommands: step.verify, signal,
-      });
-  step.verifyRuns = verifyRes.ran;
-  if (verifyRes.aborted || isStepAbortedOrStopped(step, signal)) {
-    return { passed: false, feedback: "", aborted: true };
-  }
-  if (!verifyRes.ok && verifyRes.failed) {
-    return { passed: false, feedback: formatFastVerifyFailure(verifyRes.failed), ...(verifyRes.failed.configError ? { fatal: true } : {}) };
-  }
-  if (!isWorktreeCleanAt(workDir, committed.commitSha ?? step.baseCommit)) {
+  const newIgnored = listIgnoredUntrackedFiles(workDir).filter((f) => !baselineIgnored.has(f));
+  if (changedFiles.length === 0 && newIgnored.length > 0) {
     return {
       passed: false,
-      feedback: "校验命令执行期间修改了工作树文件或提交，导致已校验版本与待交付快照不一致。请修复源码使校验在不改写文件的前提下通过，并重新验证。",
+      feedback: `工作树中产生了被 .gitignore 忽略的文件（${newIgnored.join(", ")}），但未产生任何可提交的 Git 变更，无法纳入隔离交付。请检查目标路径或向用户说明忽略规则冲突，切勿强制跟踪敏感文件。`,
     };
   }
-
-  step.artifacts = classifyDeliverableArtifacts(workDir, changedFiles, workerOutput);
-  if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles, workDir })) {
-    const reviewDiff = step.baseCommit && step.commitSha
-      ? buildCandidatePreview(workDir, step.baseCommit, step.commitSha)
-      : { diffStat: "(no tracked file changes)", diffPatch: "(empty diff — zero tracked file modifications)", truncated: false };
-    const revGate = await runStepBlindReviewGate({
-      run, runtime, effectiveSettings, step, workDir, diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch,
-      truncated: reviewDiff.truncated, workerOutput, signal, lane,
-    });
-    if (!revGate.passed) return revGate;
+  let cleanWt: { worktreePath: string; branchName: string } | null = null;
+  let verifyDir = workDir;
+  if (changedFiles.length > 0 && newIgnored.length > 0 && step.commitSha) {
+    const wt = createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId: `${step.id}-clean`, baseCommit: step.commitSha });
+    cleanWt = { worktreePath: wt.worktreePath, branchName: wt.branchName };
+    verifyDir = wt.worktreePath;
   }
-  step.verifiedCommitSha = step.commitSha;
-  step.conflictFiles = undefined;
-  return { passed: true, feedback: "" };
+  try {
+    const failed = await runStepVerifyPhase(run, runtime, step, verifyDir, changedFiles, true, signal, lane);
+    if (failed) {
+      if (cleanWt && !failed.aborted && failed.feedback) {
+        failed.feedback += `\n（注意：工作树新增了被 .gitignore 忽略且不会随写回交付的文件：${newIgnored.join(", ")}，校验已在干净候选树中执行）`;
+      }
+      return failed;
+    }
+    if (!isWorktreeCleanAt(verifyDir, committed.commitSha ?? step.baseCommit)) {
+      return { passed: false, feedback: "校验命令执行期间修改了工作树文件或提交，导致已校验版本与待交付快照不一致。请修复源码使校验在不改写文件的前提下通过，并重新验证。" };
+    }
+    step.artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
+    if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles, workDir: verifyDir })) {
+      const reviewDiff = step.baseCommit && step.commitSha
+        ? buildCandidatePreview(verifyDir, step.baseCommit, step.commitSha)
+        : { diffStat: "(no tracked file changes)", diffPatch: "(empty diff — zero tracked file modifications)", truncated: false };
+      const revGate = await runStepBlindReviewGate({
+        run, runtime, effectiveSettings, step, workDir: verifyDir, diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch,
+        truncated: reviewDiff.truncated, workerOutput, upstreamDeliverables, signal, lane,
+      });
+      if (!revGate.passed) return revGate;
+    }
+    step.verifiedCommitSha = step.commitSha;
+    step.verifiedConfigHash = computeVerifyConfigHash(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, step.verify);
+    step.conflictFiles = undefined;
+    return { passed: true, feedback: "" };
+  } finally {
+    if (cleanWt) removeStepWorktree(run.cwd, cleanWt.worktreePath, cleanWt.branchName);
+  }
 }
 
 export async function runStepPipeline(input: {
@@ -304,6 +308,8 @@ export async function runStepPipeline(input: {
       ...(s.reportPath ? { reportPath: s.reportPath } : {}),
       ...(s.reportToc?.length ? { reportToc: s.reportToc } : {}),
       ...(s.artifacts ? { artifacts: s.artifacts } : {}),
+      ...(s.reviewResult?.unverified?.length ? { unverified: s.reviewResult.unverified } : {}),
+      ...(s.decisionHistory?.length ? { decisionHistory: s.decisionHistory } : {}),
     }));
   if (step.mode === "write" && step.baselineIgnoredFiles === undefined) {
     step.baselineIgnoredFiles = listIgnoredUntrackedFiles(workDir);
@@ -328,11 +334,14 @@ export async function runStepPipeline(input: {
     if (step.mode === "write") {
       for (const rel of listUnmergedConflictPaths(workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
     }
+    const readOnlyRepair = step.mode === "action" && step.hadExternalSideEffect === true;
     const turn = await invokeWorkerTurn(
-      run, runtime, effectiveSettings, step, workDir, upstreamSummaries, repairFeedback, attempt > policy.escalateAfterFailures, signal, lane,
+      run, runtime, effectiveSettings, step, workDir, upstreamSummaries, repairFeedback, readOnlyRepair, attempt > policy.escalateAfterFailures, signal, lane,
     );
     step.spentUsd += turn.usage.costUsd;
     run.spentUsd += turn.usage.costUsd;
+    if (turn.hadExternalSideEffect) step.hadExternalSideEffect = true;
+    if (step.mode === "action" && turn.assistantText.trim()) step.priorReceipt = turn.assistantText.trim().slice(0, 8_000);
 
     if (isStepAbortedOrStopped(step, signal) || turn.outcome === "aborted") {
       if (step.status !== "skipped" && step.status !== "paused" && step.status !== "failed") {
@@ -343,43 +352,28 @@ export async function runStepPipeline(input: {
       return;
     }
     if (turn.outcome === "needs_decision" && turn.decision) {
-      step.status = "waiting_decision";
-      step.decision = turn.decision;
-      step.summary = offloadStepSummary(run, step, turn.assistantText || turn.decision.question);
-      persist();
-      return;
+      step.status = "waiting_decision"; step.decision = turn.decision;
+      step.summary = offloadStepSummary(run, step, turn.assistantText || turn.decision.question).summary;
+      persist(); return;
     }
     if (turn.outcome !== "done") {
-      step.status = "failed";
-      step.error = turn.error ?? `Step ended with ${turn.outcome}`;
-      step.finishedAt = Date.now();
-      persist();
-      return;
+      step.status = "failed"; step.error = turn.error ?? `Step ended with ${turn.outcome}`; step.finishedAt = Date.now();
+      persist(); return;
     }
     const gate = step.mode === "write"
-      ? await verifyAndReviewWriteStep(run, runtime, effectiveSettings, step, workDir, baselineIgnored, preConflictFps, turn.assistantText, signal, lane)
-      : await verifyAndReviewDeliverableStep(run, runtime, effectiveSettings, step, workDir, turn.assistantText, signal, lane);
+      ? await verifyAndReviewWriteStep(run, runtime, effectiveSettings, step, workDir, baselineIgnored, preConflictFps, turn.assistantText, upstreamSummaries, signal, lane)
+      : await verifyAndReviewDeliverableStep(run, runtime, effectiveSettings, step, workDir, turn.assistantText, upstreamSummaries, signal, lane);
     if (gate.aborted || isStepAbortedOrStopped(step, signal)) {
-      if (step.status !== "skipped" && step.status !== "paused") {
-        step.status = "cancelled";
-        step.finishedAt = Date.now();
-      }
-      persist();
-      return;
+      if (step.status !== "skipped" && step.status !== "paused") { step.status = "cancelled"; step.finishedAt = Date.now(); }
+      persist(); return;
     }
-    if (gate.budgetPaused) {
-      run.budgetPaused = true;
-      step.status = "paused";
-      step.pausedByBudget = true;
-      persist();
-      return;
-    }
+    if (gate.budgetPaused) { run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; persist(); return; }
     if (gate.passed) {
-      step.status = "passed";
-      step.summary = offloadStepSummary(run, step, turn.assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);
-      step.finishedAt = Date.now();
-      persist();
-      return;
+      const off = offloadStepSummary(run, step, turn.assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);
+      step.summary = off.summary;
+      if (off.offloadError) { step.status = "failed"; step.error = `完整报告持久化失败，拒绝按截断摘要交付：${off.offloadError}`; }
+      else { step.status = "passed"; step.priorReceipt = undefined; }
+      step.finishedAt = Date.now(); persist(); return;
     }
     if (gate.fatal || attempt >= maxAttempts) {
       step.status = "failed";

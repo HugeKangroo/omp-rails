@@ -24,18 +24,24 @@ const NEGATED_STOP_RE = /(?:不要|别|不用|不必|无须|切勿|do\s*not|don'
 
 export const isStopAnswer = (text: string): boolean => !NEGATED_STOP_RE.test(text) && STOP_ANSWER_RE.test(text);
 export const trimSummary = (text: string): string => (text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text);
-export const isCandidateVerified = (run: RunState): boolean =>
-  run.schemaVersion === RUN_SCHEMA_VERSION && Boolean(run.candidateCommit) && run.verifiedCandidateCommit === run.candidateCommit;
+export const isCandidateVerified = (run: RunState, expectedConfigHash?: string): boolean =>
+  run.schemaVersion === RUN_SCHEMA_VERSION
+  && Boolean(run.candidateCommit)
+  && run.verifiedCandidateCommit === run.candidateCommit
+  && (!expectedConfigHash || !run.verifiedConfigHash || run.verifiedConfigHash === expectedConfigHash);
 
 export function projectSafeRunStatus(run: RunState): RunStatus {
   const projected = projectRunStatus(run.steps, run.budgetPaused === true);
   return projected === "ready_to_apply" && !isCandidateVerified(run) ? "paused" : projected;
 }
 
-export function offloadStepSummary(run: RunState, step: StepState, text: string): string {
+export function offloadStepSummary(run: RunState, step: StepState, text: string): { summary: string; offloadError?: string } {
   step.reportPath = undefined;
   step.reportToc = undefined;
-  if (text.length <= MAX_SUMMARY_CHARS || !SAFE_RUN_ID_RE.test(run.runId)) return trimSummary(text);
+  if (text.length <= MAX_SUMMARY_CHARS) return { summary: trimSummary(text) };
+  if (!SAFE_RUN_ID_RE.test(run.runId)) {
+    return { summary: trimSummary(text), offloadError: `runId "${run.runId}" 非法，无法写入完整报告。` };
+  }
   const safeId = step.id.replace(/[^a-zA-Z0-9_-]/g, "_");
   const abs = path.join(run.cwd, ".omp-rails", "reports", run.runId, `${safeId}.md`);
   try {
@@ -44,8 +50,10 @@ export function offloadStepSummary(run: RunState, step: StepState, text: string)
     step.reportPath = abs;
     const toc = extractMarkdownToc(text);
     if (toc.length > 0) step.reportToc = toc;
-    return `${text.slice(0, MAX_SUMMARY_CHARS)}…\n[完整报告: ${abs}]`;
-  } catch { return trimSummary(text); }
+    return { summary: `${text.slice(0, MAX_SUMMARY_CHARS)}…\n[完整报告: ${abs}]` };
+  } catch (err) {
+    return { summary: trimSummary(text), offloadError: `无法写入完整报告 (${abs}): ${err instanceof Error ? err.message : String(err)}` };
+  }
 }
 
 export function cleanupPriorRunArtifacts(prior: RunState | null): void {
@@ -170,14 +178,10 @@ export function failRunningSteps(run: RunState, message: string, targetStepIds?:
 }
 
 export function appendExtendedSteps(run: RunState, additions: readonly StepInput[]): void {
-  const wasFailed = run.status === "failed", prevCount = run.steps.length;
+  const prevCount = run.steps.length;
   const hadConflictError = Boolean(run.error?.includes("冲突") || run.steps.some((s) => s.conflictFiles?.length));
   run.steps = extendDagSteps(run.steps, additions);
   if (hadConflictError) markConflictResolveSteps(run, prevCount);
-  if (wasFailed) {
-    const addedDeps = new Set(additions.flatMap((a) => a.dependsOn ?? []));
-    for (const p of run.steps.slice(0, prevCount)) if (p.status === "failed" && !addedDeps.has(p.id)) p.supersededByFirstPass = true;
-  }
   clearRunCandidate(run); run.error = undefined; run.ownerPid = process.pid; run.status = "running";
 }
 
@@ -189,16 +193,28 @@ export function markTargetStepsPaused(run: RunState, stepId?: string): StepState
   return paused;
 }
 
+export function assertCancellableRun(run: RunState | null, stepId?: string): RunState {
+  if (!run) throw new Error("当前项目没有可取消的任务计划。");
+  const s = run.status;
+  if (s === "applied" || s === "applying" || s === "completed" || s === "cancelled" || (stepId && s === "apply_failed")) {
+    throw new Error(`任务计划已处于终态 (${s})，无法取消。`);
+  }
+  return run;
+}
+
 export function markTargetStepsCancelled(run: RunState, stepId?: string): StepState[] {
   const targets = stepId ? run.steps.filter((s) => s.id === stepId) : run.steps;
   if (stepId && targets.length === 0) throw new Error(`未找到步骤 "${stepId}"。`);
-  const now = Date.now();
+  const now = Date.now(), changed: StepState[] = [];
   for (const step of targets) {
     if (step.status === "running" || step.status === "pending" || step.status === "paused" || step.status === "waiting_decision") {
-      step.status = "cancelled"; step.finishedAt = now;
+      step.status = "cancelled"; step.finishedAt = now; changed.push(step);
     }
   }
-  return targets;
+  if (stepId && changed.length === 0) {
+    throw new Error(`步骤 "${stepId}" 已处于终态 (${targets[0]!.status})，无法取消，也不会改动既有候选成果。`);
+  }
+  return changed;
 }
 
 export function markConflictResolveSteps(run: RunState, fromIndex: number): void {
@@ -208,7 +224,7 @@ export function markConflictResolveSteps(run: RunState, fromIndex: number): void
 }
 
 export function clearRunCandidate(run: RunState): void {
-  run.candidateCommit = undefined; run.verifiedCandidateCommit = undefined;
+  run.candidateCommit = undefined; run.verifiedCandidateCommit = undefined; run.verifiedConfigHash = undefined;
   run.candidateBranch = undefined; run.candidateWorktree = undefined; run.integratedReview = undefined;
 }
 
@@ -237,9 +253,9 @@ export function applyStepDecisionAnswer(run: RunState, target: StepState, answer
   run.ownerPid = process.pid; run.status = "running";
 }
 
-export const needsCandidateVerificationOrRebuild = (run: RunState): boolean =>
+export const needsCandidateVerificationOrRebuild = (run: RunState, expectedConfigHash?: string): boolean =>
   run.isGitRepo && !run.steps.some((s) => s.status === "running" || s.status === "pending" || s.status === "paused" || s.status === "waiting_decision")
-  && collectTerminalWriteSteps(run.steps).length > 0 && !isCandidateVerified(run);
+  && collectTerminalWriteSteps(run.steps).length > 0 && !isCandidateVerified(run, expectedConfigHash);
 
 export function collectRunUnverifiedNotes(run: RunState): string[] {
   const out: string[] = [];

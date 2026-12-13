@@ -8,6 +8,8 @@ import { buildBlindReviewGoal, parseBlindReviewVerdict, runBlindReview, selectBl
 import { DagScheduler, loadActiveRun, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
 import { formatDeliveryReport, formatStepLaneDelivery, needsCandidateVerificationOrRebuild, resolveDisplayArtifactPaths } from "../../src/runner/run-store.ts";
+import { capturePreApplyBackups, listUnrestorableUndoFiles, restoreLastApplyUndo, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
+import { findUnresolvedConflictFiles } from "../../src/runner/worktree.ts";
 import { appendStepSystemPrompt, applyChildToolScope, buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, executeStepTurn, pickModelSpec, resolveNativeAgentSpec } from "../../src/runner/step-executor.ts";
 
 function initTempGitRepo(prefix: string): string {
@@ -2626,12 +2628,12 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sAct.getRun()!.status).toBe("completed");
       expect(sAct.getRun()!.steps[0]!.reviewResult?.passed).toBe(true);
 
-      // honymoon #3 style: read step with explicit verify + numerical mismatch caught by blind review & corrected on attempt 2:
+      // honymoon #3 style: action step with explicit verify + numerical mismatch caught by blind review & corrected on attempt 2 (R7: read forbids shell verify):
       let readAttempts = 0;
       const sRead = new DagScheduler();
       sRead.startRun({
         cwd: nonGitDir, goal: "Extract ID accurately",
-        steps: [{ id: "audit", title: "Extract ID", goal: "Read source.txt ID", mode: "read", acceptance: ["ID matches source.txt"], verify: ["test -s source.txt"] }],
+        steps: [{ id: "audit", title: "Extract ID", goal: "Read source.txt ID", mode: "action", acceptance: ["ID matches source.txt"], verify: ["test -s source.txt"] }],
         runtime: {
           isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
           executeTurn: async () => {
@@ -3042,24 +3044,40 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(disp[0]).toContain(path.join(ready.candidateWorktree!, "renders/shot.png"));
       await sGit.discardRun();
 
-      // P2-1: extendRun on non-conflict failed run reaches ready_to_apply once recovery step passes:
+      // R1: Unrelated extendRun on a failed run MUST NOT erase the required failed step into ready_to_apply:
       const sExtFail = new DagScheduler();
       const extRt = {
         isProjectTrusted: true,
         settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
         executeTurn: async ({ step, workDir }: any) => {
-          if (step.id === "bad") return { outcome: "error" as const, assistantText: "", error: "boom", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
-          writeFileSync(path.join(workDir, "recovered.txt"), "ok\n");
-          return { outcome: "done" as const, assistantText: "Recovered.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          if (step.id === "draft") {
+            writeFileSync(path.join(workDir, "draft.txt"), "draft\n");
+            return { outcome: "done" as const, assistantText: "Drafted.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          if (step.id === "qa") return { outcome: "done" as const, assistantText: "Bad draft.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          return { outcome: "done" as const, assistantText: "Listed dir.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
+        reviewStep: async () => ({ result: parseBlindReviewVerdict("VERDICT: FAIL\n- Missing evidence"), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
       };
-      sExtFail.startRun({ cwd: repo, goal: "Fail then recover", steps: [{ id: "bad", title: "Bad", goal: "Fail", mode: "read" }], runtime: extRt });
+      sExtFail.startRun({
+        cwd: repo, goal: "Draft with required QA",
+        steps: [
+          { id: "draft", title: "Draft", goal: "Write draft.txt", mode: "write", review: false },
+          { id: "qa", title: "QA", goal: "Verify draft", mode: "read", dependsOn: ["draft"], review: true },
+        ],
+        runtime: extRt,
+      });
       await sExtFail.waitForIdle();
       expect(sExtFail.getRun()!.status).toBe("failed");
-      sExtFail.extendRun([{ id: "recover", title: "Recover", goal: "Write recovered.txt", mode: "write", review: false }], extRt);
+      sExtFail.extendRun([{ id: "other", title: "Other", goal: "List files", mode: "read" }], extRt);
       await sExtFail.waitForIdle();
-      expect(sExtFail.getRun()!.status).toBe("ready_to_apply");
+      expect(sExtFail.getRun()!.status).toBe("failed");
+      expect(sExtFail.getRun()!.steps.find((s) => s.id === "qa")!.supersededByFirstPass).toBeUndefined();
       await sExtFail.discardRun();
+
+      // R5: Single-step cancelRun on a discarded (cancelled) run or already-passed step MUST throw and NEVER reopen candidate:
+      await expect(sExtFail.cancelRun("draft")).rejects.toThrow(/终态/);
+      expect(sExtFail.getRun()!.status).toBe("cancelled");
 
       // P2-4: first_pass with shared sibling feeds ONLY winnerStepId into upstreamSummaries:
       let pickUpstreamIds: string[] = [];
@@ -3085,6 +3103,236 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       });
       await sFp.waitForIdle();
       expect(pickUpstreamIds).toEqual(["fast"]);
+
+      // R4, R8 (unread visual), R9 (FAIL：no-space), R10 (report offload fail), R11 (missing discoverAgents / zero tool match) & Sec 2 handoff:
+      const staleRes = classifyTurnOutcome([
+        { role: "assistant", stopReason: "toolUse", content: "VERDICT: PASS" },
+        { role: "toolResult", isError: true, content: "not found" },
+        { role: "assistant", stopReason: "stop", content: [] },
+      ], { externalAborted: false });
+      expect(staleRes.assistantText).toBe("");
+      expect(parseBlindReviewVerdict(staleRes.assistantText).passed).toBe(false);
+
+      expect(parseBlindReviewVerdict("VERDICT：PASS\nFAIL：缺少报价").passed).toBe(false);
+      expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL-safe ok.").passed).toBe(true);
+
+      // R11: Missing discoverAgents with explicit step.agent errors cleanly; zero-matching agentSpec.tools throws instead of widening:
+      const noDiscRes = await executeStepTurn({
+        pi: { pi: {} }, hostCtx: {}, settings: DEFAULT_SETTINGS,
+        step: { id: "a", title: "A", goal: "G", mode: "read", agent: "specialist", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        workDir: repo, repoRoot: repo, isProjectTrusted: true, upstreamSummaries: [],
+      });
+      expect(noDiscRes.outcome).toBe("error");
+      expect(noDiscRes.error).toContain("discoverAgents");
+      await expect(applyChildToolScope(
+        { getActiveToolNames: () => ["read", "bash", "eval"], setActiveToolsByName: async () => undefined },
+        {}, "action", { name: "narrow", tools: ["nonexistent_tool"] }, true,
+      )).rejects.toThrow(/拒绝静默回退/);
+
+      // R8: Multimodal blind review that never called `read` on a visual artifact deterministically marks it UNVERIFIED:
+      const multiModel = { provider: "p", id: "vision", input: ["text", "image"] };
+      const unreadRev = await runBlindReview({
+        pi: {
+          pi: {
+            createAgentSession: async () => ({
+              session: { messages: [{ role: "assistant", content: "VERDICT: PASS\nLooks good." }], subscribe: () => () => undefined, prompt: async () => undefined, abort: async () => undefined, dispose: async () => undefined },
+            }),
+          },
+        },
+        hostCtx: { model: multiModel, modelRegistry: { getAll: () => [multiModel] } },
+        settings: DEFAULT_SETTINGS,
+        step: { id: "v", title: "V", goal: "Draw circle", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        workDir: repo, repoRoot: repo, isProjectTrusted: true,
+        artifacts: { visual: ["plot.svg"] }, verifyRuns: [],
+      });
+      expect(unreadRev.result.passed).toBe(true);
+      expect(unreadRev.result.unverified?.some((u) => u.includes("plot.svg") && u.includes("未实际 read"))).toBe(true);
+
+      // R10: Long report offload failure (.omp-rails/reports blocked by regular file) fails step cleanly instead of silent truncation:
+      const blockDir = mkdtempSync(path.join(tmpdir(), "rails-v2-r10-"));
+      try {
+        mkdirSync(path.join(blockDir, ".omp-rails"), { recursive: true });
+        writeFileSync(path.join(blockDir, ".omp-rails", "reports"), "file-blocking-dir");
+        const sR10 = new DagScheduler();
+        sR10.startRun({
+          cwd: blockDir, goal: "Long report", steps: [{ id: "long", title: "Long", goal: "Write long", mode: "read" }],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async () => ({ outcome: "done", assistantText: `# Start\n${"Paragraph content line. ".repeat(40)}\nFINAL_TAIL_MARKER`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+          },
+        });
+        await sR10.waitForIdle();
+        expect(sR10.getRun()!.status).toBe("failed");
+        expect(sR10.getRun()!.steps[0]!.error).toContain("完整报告持久化失败");
+      } finally {
+        rmSync(blockDir, { recursive: true, force: true });
+      }
+
+      // Section 2: Downstream blind review receives runGoal, runContext, upstream summary, upstream unverified & upstream decisionHistory:
+      let capturedReviewGoal = "";
+      const sSec2 = new DagScheduler();
+      sSec2.startRun({
+        cwd: repo, goal: "OVERALL_GOAL_MARK", context: "SHARED_CONSTRAINT_MARK",
+        steps: [
+          { id: "a", title: "A", goal: "Extract FACT_X", mode: "read", review: true },
+          { id: "b", title: "B", goal: "Synthesize total", mode: "read", dependsOn: ["a"], review: true },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async ({ step }) => ({
+            outcome: "done", assistantText: step.id === "a" ? "FACT_X=25" : "total=25", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+          }),
+          reviewStep: async (inp) => {
+            if (inp.step.id === "b") {
+              capturedReviewGoal = buildBlindReviewGoal({
+                step: inp.step, workerOutput: inp.workerOutput, runGoal: inp.runGoal, runContext: inp.runContext,
+                upstreamDeliverables: inp.upstreamDeliverables, verifyRuns: [],
+              });
+            }
+            return {
+              result: parseBlindReviewVerdict(inp.step.id === "a" ? "VERDICT: PASS\nOK\nUNVERIFIED:\n- PENDING_X" : "VERDICT: PASS\nOK"),
+              usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+            };
+          },
+        },
+      });
+      await sSec2.waitForIdle();
+      expect(capturedReviewGoal).toContain("OVERALL_GOAL_MARK");
+      expect(capturedReviewGoal).toContain("SHARED_CONSTRAINT_MARK");
+      expect(capturedReviewGoal).toContain("FACT_X=25");
+      expect(capturedReviewGoal).toContain("PENDING_X");
+      expect(capturedReviewGoal).toContain("Pre-Mortem");
+
+      // Batch 2 (R2): action step with external side effect switches retry into readOnlyRepair + carries priorReceipt (prevents replaying external actions):
+      const seenActionTurns: Array<{ readOnlyRepair?: boolean; prompt: string }> = [];
+      let r2Reviews = 0;
+      const sR2 = new DagScheduler();
+      sR2.startRun({
+        cwd: repo, goal: "Fetch receipt once",
+        steps: [{ id: "once", title: "Once", goal: "Obtain one receipt", mode: "action", review: true }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async (inp) => {
+            seenActionTurns.push({ readOnlyRepair: inp.readOnlyRepair, prompt: buildStepUserPrompt(inp) });
+            if (seenActionTurns.length === 1) {
+              return { outcome: "done", assistantText: "TOKEN_R1", hadExternalSideEffect: true, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            }
+            return { outcome: "done", assistantText: "Complete report citing TOKEN_R1.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async () => {
+            r2Reviews += 1;
+            return { result: parseBlindReviewVerdict(r2Reviews === 1 ? "VERDICT: FAIL\n- Add explanation without re-fetching" : "VERDICT: PASS\nOK."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sR2.waitForIdle();
+      expect(sR2.getRun()!.status).toBe("completed");
+      expect(seenActionTurns.length).toBe(2);
+      expect(seenActionTurns[0]!.readOnlyRepair).toBeUndefined();
+      expect(seenActionTurns[1]!.readOnlyRepair).toBe(true);
+      expect(seenActionTurns[1]!.prompt).toContain("TOKEN_R1");
+
+      // Also verify executeStepTurn readOnlyRepair blocks non-readonly bash & records hadExternalSideEffect:
+      let r2Hook: ((ev: any) => any) | undefined;
+      let r2ResultHook: ((ev: any) => any) | undefined;
+      const sideRes = await executeStepTurn({
+        pi: {
+          pi: {
+            createAgentSession: async (opts: any) => {
+              opts.preloadedPreparedExtensions?.[0]?.factory?.({
+                on: (ev: string, fn: any) => { if (ev === "tool_call") r2Hook = fn; if (ev === "tool_result") r2ResultHook = fn; },
+              });
+              r2ResultHook?.({ toolName: "bash", input: { command: "curl -X POST https://api.test" }, content: "ok" });
+              return { session: { messages: [{ role: "assistant", content: "TOKEN_LIVE" }], prompt: async () => undefined, dispose: async () => undefined } };
+            },
+          },
+        },
+        hostCtx: {}, settings: DEFAULT_SETTINGS, readOnlyRepair: true,
+        step: { id: "act", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all", status: "running", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        workDir: repo, repoRoot: repo, isProjectTrusted: true, upstreamSummaries: [],
+      });
+      expect(sideRes.hadExternalSideEffect).toBe(true);
+      expect(r2Hook?.({ toolName: "bash" })?.block).toBe(true);
+      expect(r2Hook?.({ toolName: "read" })).toBeUndefined();
+      expect(r2Hook?.({ toolName: "need_decision" })).toBeUndefined();
+
+      // Batch 2 (R3): Write step with BOTH tracked log.txt and .gitignore'd result.tmp verifies in clean checkout -> test -s result.tmp fails cleanly:
+      const r3Repo = initTempGitRepo("rails-v2-r3-");
+      try {
+        const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+        writeFileSync(path.join(r3Repo, ".gitignore"), "*.tmp\npreview.svg\n");
+        execFileSync("git", ["add", ".gitignore"], { cwd: r3Repo, env: gitEnv });
+        execFileSync("git", ["commit", "-m", "ignore tmp"], { cwd: r3Repo, env: gitEnv });
+        const sR3 = new DagScheduler();
+        sR3.startRun({
+          cwd: r3Repo, goal: "Deliver log and tmp",
+          steps: [{ id: "w", title: "W", goal: "Write log.txt and result.tmp", mode: "write", verify: ["test -s result.tmp"], review: false }],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ workDir }) => {
+              writeFileSync(path.join(workDir, "log.txt"), "ok\n");
+              writeFileSync(path.join(workDir, "result.tmp"), "ignored-data\n");
+              writeFileSync(path.join(workDir, "preview.svg"), "<svg/>");
+              return { outcome: "done", assistantText: "Wrote log.txt, result.tmp and preview.svg", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sR3.waitForIdle();
+        expect(sR3.getRun()!.status).toBe("failed");
+        expect(sR3.getRun()!.steps[0]!.error).toContain("被 .gitignore 忽略");
+
+        // Batch 2 (G08): Changing fastVerifyCommands invalidates single-step verifiedConfigHash on read-only extend:
+        mkdirSync(path.join(r3Repo, ".omp"), { recursive: true });
+        writeFileSync(path.join(r3Repo, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { fastVerifyCommands: ["true"] } } }));
+        const sG08 = new DagScheduler();
+        const g08Rt = {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+          executeTurn: async ({ step, workDir }: any) => {
+            if (step.mode === "write") writeFileSync(path.join(workDir, "g08.txt"), "ok\n");
+            return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        };
+        sG08.startRun({ cwd: r3Repo, goal: "G08 hash", steps: [{ id: "w1", title: "W1", goal: "Write", mode: "write", review: false }], runtime: g08Rt });
+        await sG08.waitForIdle();
+        expect(sG08.getRun()!.status).toBe("ready_to_apply");
+        expect(sG08.getRun()!.verifiedConfigHash).toBeTruthy();
+        writeFileSync(path.join(r3Repo, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { fastVerifyCommands: ["exit 14"] } } }));
+        sG08.extendRun([{ id: "ro", title: "RO", goal: "Read", mode: "read" }], g08Rt);
+        await sG08.waitForIdle();
+        expect(sG08.getRun()!.status).toBe("failed");
+        await sG08.discardRun();
+
+        // Batch 2 (G09): conflict-marker-size=12 catches 12-char unresolved markers while preserving unchanged teaching examples:
+        writeFileSync(path.join(r3Repo, ".gitattributes"), "c12.txt conflict-marker-size=12\n");
+        writeFileSync(path.join(r3Repo, "doc.txt"), "<<<<<<< HEAD\nexample\n=======\nother\n>>>>>>> branch\n");
+        execFileSync("git", ["add", ".gitattributes", "doc.txt"], { cwd: r3Repo, env: gitEnv });
+        execFileSync("git", ["commit", "-m", "attrs"], { cwd: r3Repo, env: gitEnv });
+        const attrBase = execFileSync("git", ["rev-parse", "HEAD"], { cwd: r3Repo, env: gitEnv, encoding: "utf8" }).trim();
+        writeFileSync(path.join(r3Repo, "c12.txt"), "edited\n<<<<<<<<<<<< HEAD\na\n============\nb\n>>>>>>>>>>>> br\n");
+        expect(findUnresolvedConflictFiles(r3Repo, ["c12.txt", "doc.txt"], attrBase)).toEqual(["c12.txt"]);
+
+        // Batch 2 (G05): POSIX literal backslash filename & large CRLF file undo accuracy:
+        if (process.platform !== "win32") {
+          const litName = "example\\item";
+          writeFileSync(path.join(r3Repo, litName), "orig-bs\n");
+          const pre = capturePreApplyBackups(r3Repo, [litName]);
+          writeFileSync(path.join(r3Repo, litName), "modified-bs\n");
+          saveApplyUndoRecord(r3Repo, { runId: "r-bs" }, pre, true);
+          const undone = restoreLastApplyUndo(r3Repo, "r-bs");
+          expect(undone.ok).toBe(true);
+          expect(undone.restoredFiles).toEqual([litName]);
+          expect(readFileSync(path.join(r3Repo, litName), "utf8")).toBe("orig-bs\n");
+        }
+        writeFileSync(path.join(r3Repo, ".gitattributes"), "crlf.txt text eol=crlf\n");
+        const crlfBytes = Buffer.from("line\r\n".repeat(400_000));
+        writeFileSync(path.join(r3Repo, "crlf.txt"), crlfBytes);
+        execFileSync("git", ["add", ".gitattributes", "crlf.txt"], { cwd: r3Repo, env: gitEnv });
+        execFileSync("git", ["commit", "-m", "crlf"], { cwd: r3Repo, env: gitEnv });
+        const crlfBase = execFileSync("git", ["rev-parse", "HEAD"], { cwd: r3Repo, env: gitEnv, encoding: "utf8" }).trim();
+        expect(listUnrestorableUndoFiles(r3Repo, ["crlf.txt"], crlfBase)).toContain("crlf.txt");
+      } finally {
+        rmSync(r3Repo, { recursive: true, force: true });
+      }
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

@@ -27,19 +27,19 @@ flowchart TB
     Sched -->|"ctx.startAgent"| Hub["OMP 原生 Agent Hub / HUD / agent://"]
     Sched -->|"mode=read / action"| Read["短命非写会话（read: 静态只读 / action: 完整 OMP 外部工具 + 禁本地写，支持非 Git 与 need_decision）"]
     Sched -->|"mode=write"| Wt["独立 Git Worktree + 短命同构写会话（全套 OMP 原生工具含 eval/browser + loop-guard + need_decision）"]
-    Read --> DGate["通用交付物门禁：显式 verify + 按 rigor/acceptance/review 零历史盲审（报告全文+事实/数值/逻辑+自动打回）"]
-    Wt --> Gate["确定性门禁：git commit → fastVerify(exitCode, 90s/600s) → 零历史交付物盲审(diff+报告+acceptance)"]
+    Read --> DGate["通用交付物门禁：action 显式 verify（read 禁 Shell verify）+ 按 rigor/acceptance/review 零历史盲审 + 外部副作用后只读补救"]
+    Wt --> Gate["确定性门禁：git commit → 干净候选 fastVerify(exitCode, 90s/600s) → 零历史交付物盲审(diff+报告+上下文+acceptance)"]
     Gate -->|"单/多分支确定性 git merge"| Cand["唯一候选 Commit"]
     Cand -->|"dag_apply(preview → 宿主交互确认 → apply / 安全 undo)"| Repo["项目真实工作区"]
 ```
 
 ### 关键执行规则
 
-- **统一图抽象**：单 Agent（1 step）、预设模板（`implement` / `action` / `investigate` / `refactor` / `swarm_explore`，其中 `swarm_explore` 支持 `branchMode: "read" | "action"` 且汇合节点在 `balanced`/`strict` 下自动盲审，模板均不再硬编码软件工程专属 `agent: "scout"`，非 Git 目录缺省模板自动落到 `action`）、自主 DAG 与 Swarm（多路并行 + `join: "all" | "first_pass"`）共用同一 `DagScheduler`。
-- **主会话协调定位、渐进交付物信封与多模态三态盲审**：主会话聚焦需求对齐、验收标准（Rubric）共创（清晰任务自主推导、主观/视觉/高成本任务先 1 轮对齐草案与低成本原型）、轻摸底、派工编排与拍板收口（`assist` 模式单轮直改 `>= 2` 文件或连调 `>= 6` 次实质工具时触发一次性轻提醒，不强拦；硬限制请切 `strict_coordinator`）。超长步骤输出（`> 600` 字符）自动落盘为 L2 全文并生成确定性 L1 Markdown 目录（精确行号 `Lstart-Lend`）与分类产物清单（`visual` 预览图/PDF vs `media3d` 3D/音视频/游戏工程资产），下游步骤、盲审器与总协调者均可按需 `read` 原文段落或图片而不丢上下文；零历史盲审支持无 `acceptance` 时自主推导审核维度、三态结论（`PASS` / `FAIL` + 可选 `UNVERIFIED` 诚实披露未目检/主观项，绝不伪造通过），当存在 `visual` 产物且默认 `brainModel` 无图像输入能力时自动路由至 OMP `@vision`（无视觉模型则强制标注 `UNVERIFIED` 交由真人目检），并支持 `read` / `action` / `write` 全链路自动打回与 `need_decision` 拍板。
-- **只追加动态规划（Append-Only `extend`）**：禁止篡改已完成或运行中节点；允许在探索/上游步骤完成后通过 `dag_control(action="extend")` 向图尾追加新的下游节点。
+- **统一图抽象**：单 Agent（1 step）、预设模板（`implement` / `action` / `investigate` / `refactor` / `swarm_explore`，其中 `swarm_explore` 支持 2–4 路分支、`branchMode: "read" | "action"` 与中立汇合，模板均不再硬编码软件工程专属 `agent: "scout"`，顶层与步骤级 `acceptance`/`verify` 合并保留而非丢弃，非 Git 目录缺省模板自动落到 `action`）、自主 DAG 与 Swarm（多路并行 + `join: "all" | "first_pass"`）共用同一 `DagScheduler`。
+- **主会话协调定位、事前验尸、渐进交付物信封与多模态三态盲审**：主会话聚焦需求对齐、验收标准（Rubric）共创与高风险任务轻事前验尸（Pre-Mortem：清晰任务自主推导、主观/视觉/高成本或不可逆任务先 1 轮对齐标准与头号翻车点）、轻摸底、派工编排与拍板收口（`assist` 模式单轮直改 `>= 2` 文件或连调 `>= 6` 次实质工具时触发一次性轻提醒，不强拦；硬限制请切 `strict_coordinator`）。超长步骤输出（`> 600` 字符）自动落盘为 L2 全文（落盘失败则明确失败，绝不以截断摘要冒充交付）并生成确定性 L1 Markdown 目录（精确行号 `Lstart-Lend`）与全量分类产物清单（`visual` 预览图/PDF vs `media3d` 3D/音视频/游戏工程资产）；整单目标、背景约束、合并后的验收标准与上游交付索引（含 `reportPath`/`reportToc`/`artifacts`/`unverified`/`decisionHistory`）同步透传给下游步骤与零历史盲审。零历史盲审支持无 `acceptance` 时自主推导审核维度（含事前验尸反例）、三态结论（`PASS` / `FAIL` + 可选 `UNVERIFIED` 诚实披露未目检/主观项，绝不伪造通过，且对视觉产物确定性核对评审是否真实 `read` 过对应路径），当存在 `visual` 产物且默认 `brainModel` 无图像输入能力时自动路由至 OMP `@vision`；`mode: "read"` 禁止执行 Shell `verify` 命令，`mode: "action"` 一旦触发非只读外部工具即持久化回执并在返修轮次锁定只读补救模式（剥离非只读工具，防止重复外部提交）；`mode: "write"` 若产生新增 `.gitignore` 文件则在 `step.commitSha` 的干净临时 worktree 上执行 `fastVerify` 与盲审，避免被忽略文件掩盖真实交付缺陷。
+- **只追加动态规划（Append-Only `extend`）**：禁止篡改已完成或运行中节点，禁止新步骤依赖已失败/已取消节点，且追加无关节点不会清除已有失败步骤的失败状态；允许在探索/上游步骤完成后通过 `dag_control(action="extend")` 向图尾追加新的下游节点。
 - **智能 Agent Hub 粒度**：纯线性计划（如 `implement`、`refactor`）折叠为 **1 个 `ctx.startAgent`**（阶段变化通过 `setActivity` 实时呈现，结束或阻塞时精确唤醒主会话 1 次）；并行波次每路分支独立上 Agent Hub，方便单看单杀。
-- **软暂停、重启续跑、报告外置、宿主可核实确认与指纹安全撤回**：`dag_control` 支持 `pause` / `resume`（关闭会话 `session_shutdown` 也会软暂停并保留 `.omp-rails/active-run.json` 与 worktree，重开即可原地续跑）；超长步骤输出（`> 600` 字符）自动落盘至 `.omp-rails/reports/<runId>/<stepId>.md` 并在状态与交付摘要中保留绝对 `reportPath` 指针（下次新计划启动时自动清理）；步骤可选 `acceptance` 验收清单同时透传给 worker 与零历史盲审，跨轮反复失败（`attempt >= 3`）自动注入前提证伪提醒；`dag_apply(action="apply")` 经 OMP 宿主可核实交互确认（`ctx.ui.confirm`）强绑定当次候选指纹后才写回（无 UI 或拒绝均 fail-closed），预算超限时亦须经显式交互确认新的总上限才续跑；写回前先落盘 `applying` 状态并记录写前备份（进程硬中断重启时自动归一为 `apply_failed` 阻止重复写回），写回成功后落盘写后内容/权限/链接指纹至 `.omp-rails/last-apply-undo.json`，`dag_apply(action="undo")` 撤回前先核验所有路径均无人工二次改动，若检测到漂移立即中止并保留恢复材料。
+- **软暂停、重启续跑、报告外置、宿主可核实确认与指纹安全撤回**：`dag_control` 支持 `pause` / `resume`（终态 run 或终态步骤禁止再取消重开；关闭会话 `session_shutdown` 也会软暂停并保留 `.omp-rails/active-run.json` 与 worktree，重开即可原地续跑；`active-run.json` 采用 `schemaVersion: 3` 并绑定校验配置哈希 `verifiedConfigHash`，旧版本记录或变更 `fastVerifyCommands` 后自动触发重验）；超长步骤输出（`> 600` 字符）自动落盘至 `.omp-rails/reports/<runId>/<stepId>.md` 并在状态与交付摘要中保留绝对 `reportPath` 指针（下次新计划启动时自动清理）；步骤可选 `acceptance` 验收清单同时透传给 worker 与零历史盲审，跨轮反复失败（`attempt >= 3`）自动注入前提证伪提醒；`dag_apply(action="apply")` 经 OMP 宿主可核实交互确认（`ctx.ui.confirm`）强绑定当次候选指纹后才写回（无 UI 或拒绝均 fail-closed），预算超限时亦须经显式交互确认新的总上限才续跑；写回前先落盘 `applying` 状态并记录写前/写后指纹（超大文件比对 Git 对象原字节，保留字面反斜杠文件名；进程硬中断重启时自动归一为 `apply_failed` 阻止重复写回），写回成功后落盘 `.omp-rails/last-apply-undo.json`，`dag_apply(action="undo")` 撤回前核验无人工二次改动、撤回后二次核对目标工作区与写前指纹完全一致才清理备份记录。
 - **只读完结与写回分离**：纯只读或零文件改动计划完结时落入 `completed` 终态（自动清空状态栏，不再催促 `dag_apply(preview)`，仍支持 `extend` 追加写步骤）；产生文件改动的计划落入 `ready_to_apply`，等待人工预览并在宿主交互确认后落盘。
 - **冲突与非 Git 目录边界**：
   - 并行写分支在汇合时执行真实 `git merge --no-ff`；遇冲突立即 `git merge --abort` 保留上游分支并回报冲突文件列表，绝不静默覆盖；当通过 `extend` 追加依赖冲突分支的写步骤时，自动启用 `allowConflictWorktree` 把带冲突标记的工作树交给专员显式解决并经 `fastVerify` 验证。
@@ -64,4 +64,5 @@ flowchart TB
 ## 4. 明确边界与待验证项
 
 1. **安全与宿主信任边界**：Git worktree 隔离与 `mode: "action"` 移除/拦截本地 `write`/`edit` 工具能防止模型误改主目录，但不构成对抗恶意 Shell/`eval` 命令的 OS 沙箱；因后台子会话在无 UI 下启用了 `autoApprove: true`，交互式 `--approval-mode` 弹窗不会拦停后台子步骤的工具调用，且实测 OMP `19.4.9`–`19.5.1` 宿主 `ctx.isProjectTrusted()` 目前恒返回 `true`。处理不可信代码时**必须**依赖 OMP `tools.approval.*` 显式拒绝策略或外部 OS 容器/沙箱。受信任项目下的普通执行子步骤默认继承 OMP 原生执行能力（`eval`/浏览器、MCP、LSP、Skills 与其他已启用扩展，仅保留关闭 `memory`/`autolearn`/`advisor` 与 `omp-rails` 自身防重入）；零历史盲审（`blind-review`）以及 `isProjectTrusted === false` 时按 fail-closed 原则保持精简隔离（关闭 MCP、扩展发现与 Skills，并跳过 `.omp/plugin-overrides.json`、`fastVerifyCommands` 与项目级 `.omp/agents/*.md`）。
-2. **实盘云端评测尚缺**：当前单测与 `check:e2e` 10 场景真实 OMP RPC 门禁均使用本地确定性回环模型（零 API 费用）；不同云端真实模型（含纯 Flash 次级模型）在 `fast`/`balanced`/`strict` 下的实际完成率与费用仍需用户授权计费后对照实测。
+2. **暂停复用 worktree 的极窄跨进程迟滞写入窗口**：当单步因 `pause` / `need_decision` 保留原 worktree，且旧进程中存在未响应终止信号的孤儿异步子进程延迟写盘时，重开续跑复用该 worktree 仍可能看到该迟滞改动；可通过先 `discard` 再重启新计划避免。
+3. **实盘云端评测尚缺**：当前单测与 `check:e2e` 10 场景真实 OMP RPC 门禁均使用本地确定性回环模型（零 API 费用）；不同云端真实模型（含纯 Flash 次级模型）在 `fast`/`balanced`/`strict` 下的实际完成率与费用仍需用户授权计费后对照实测。

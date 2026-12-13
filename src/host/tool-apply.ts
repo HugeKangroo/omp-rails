@@ -1,5 +1,6 @@
 import type { RailsSettings, RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
+import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
 import { collectRunUnverifiedNotes, isCandidateVerified, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 import {
   checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview,
@@ -90,8 +91,8 @@ async function handleApplyCommit(
     return textResult(`写回已拦截：${cur.error ?? "上次写回中断，主目录可能已变更，禁止重复写回。"}`, { blocked: true });
   }
   if (cur?.status === "ready_to_apply") {
-    if (cur.isGitRepo && cur.candidateCommit && !isCandidateVerified(cur)) {
-      return textResult("写回已拦截：候选提交尚未完成现行版本的集成复验，请先执行 resume 复验后再确认写回。", { blocked: true });
+    if (cur.isGitRepo && cur.candidateCommit && !isCandidateVerified(cur, computeRunVerifyConfigHash(cur, isTrusted))) {
+      return textResult("写回已拦截：候选提交尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。", { blocked: true });
     }
     const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
     const changedFiles = preview?.changedFiles ?? [];

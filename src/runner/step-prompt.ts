@@ -25,8 +25,10 @@ export interface ExecuteStepTurnInput {
   noContextFiles?: boolean;
   projectAgentOnly?: boolean;
   upstreamSummaries: readonly UpstreamDeliverable[];
+  runGoal?: string;
   runContext?: string;
   repairFeedback?: string;
+  readOnlyRepair?: boolean;
   escalateModel?: boolean;
   signal?: AbortSignal;
   onActivity?: (label: string) => void;
@@ -38,6 +40,8 @@ export interface ExecuteStepTurnResult {
   assistantText: string;
   decision?: StepDecisionRequest;
   error?: string;
+  readPaths?: string[];
+  hadExternalSideEffect?: boolean;
   usage: UsageSummary;
 }
 
@@ -70,14 +74,20 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
 }
 
 export function buildStepUserPrompt(
-  input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runContext" | "repairFeedback">,
+  input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runGoal" | "runContext" | "repairFeedback">,
 ): string {
   const parts = [`Task goal:\n${input.step.goal}`];
+  if (input.runGoal?.trim() && !input.step.goal.includes(input.runGoal.trim())) {
+    parts.push(`Overall plan goal:\n${input.runGoal.trim()}`);
+  }
   if (input.runContext?.trim() && !input.step.goal.includes(input.runContext.trim())) {
     parts.push(`Background & constraints:\n${input.runContext.trim()}`);
   }
   if (input.step.acceptance?.length) {
     parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
+  }
+  if (input.step.verify?.length) {
+    parts.push(`Automated checks that will run after this step:\n- ${input.step.verify.join("\n- ")}`);
   }
   if (input.upstreamSummaries.length > 0) {
     const hasProgressiveReport = input.upstreamSummaries.some((u) => Boolean(u.reportPath || u.artifacts?.visual?.length));
@@ -97,6 +107,13 @@ export function buildStepUserPrompt(
     parts.push(`Human user decisions for this step (satisfy all confirmed choices; later corrections supersede earlier ones):\n${qa}`);
   } else if (input.step.answer) {
     parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
+  }
+  if (input.step.priorReceipt?.trim() || input.step.hadExternalSideEffect) {
+    const head = input.step.hadExternalSideEffect
+      ? "Previous execution output / receipt (external tools ALREADY ran; do NOT repeat external submissions, sends, or creates — revise the report or verify read-only, or call need_decision if human reconciliation is required):"
+      : "Previous attempt output / receipt (avoid repeating already-completed external actions; revise or fill missing evidence based on this output):";
+    const body = input.step.priorReceipt?.trim() ? `~~~~\n${input.step.priorReceipt.trim().slice(0, 6_000)}\n~~~~` : "(no text receipt captured before the earlier attempt ended)";
+    parts.push(`${head}\n${body}`);
   }
   if (input.repairFeedback) {
     const header = input.step.attempt >= 3

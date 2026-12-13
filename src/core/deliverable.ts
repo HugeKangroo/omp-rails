@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { normalizeRelPath, resolveSafeTargetRealpath } from "./paths.ts";
-import type { StepArtifacts } from "./types.ts";
+import type { StepArtifacts, StepDecisionRecord } from "./types.ts";
 
 const VISUAL_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".pdf"]);
 const MEDIA_3D_EXTS = new Set([
@@ -27,6 +27,8 @@ export interface UpstreamDeliverable {
   reportPath?: string;
   reportToc?: string[];
   artifacts?: StepArtifacts;
+  unverified?: string[];
+  decisionHistory?: StepDecisionRecord[];
 }
 
 export function extractMarkdownToc(text: string, maxEntries = 10): string[] {
@@ -57,12 +59,12 @@ export function extractMarkdownToc(text: string, maxEntries = 10): string[] {
   return out;
 }
 
-function cleanCandidatePath(raw: string): string {
+function cleanCandidatePath(raw: string, decodePercent = false): string {
   const trimmed = raw.trim().replace(/^["'<(]+|[>"'),.;:!?]+$/g, "");
   if (!trimmed || /^(?:https?|mailto|data|file|agent|local|skill|proc):/i.test(trimmed)) return "";
-  let decoded = trimmed;
-  try { decoded = decodeURIComponent(trimmed); } catch { decoded = trimmed; }
-  return normalizeRelPath(decoded);
+  let target = trimmed;
+  if (decodePercent) { try { target = decodeURIComponent(trimmed); } catch { target = trimmed; } }
+  return normalizeRelPath(target);
 }
 
 function extractMentionedPaths(text: string): string[] {
@@ -70,7 +72,8 @@ function extractMentionedPaths(text: string): string[] {
   for (const m of text.matchAll(BACKTICK_PATH_RE)) { const p = cleanCandidatePath(m[1]!); if (p && p.includes(".")) out.add(p); }
   for (const m of text.matchAll(MD_LINK_PATH_RE)) {
     const raw = m[1]!.trim();
-    const p = cleanCandidatePath(/^<([^>\n]+)>$/.exec(raw)?.[1] ?? raw.replace(/\s+["'][^"']*["']\s*$/, ""));
+    const linkTarget = /^<([^>\n]+)>$/.exec(raw)?.[1] ?? raw.replace(/\s+["'][^"']*["']\s*$/, "");
+    const p = cleanCandidatePath(linkTarget, true);
     if (p && p.includes(".")) out.add(p);
   }
   for (const m of text.matchAll(BARE_MEDIA_PATH_RE)) { const p = cleanCandidatePath(m[1]!); if (p) out.add(p); }
@@ -107,8 +110,8 @@ export function classifyDeliverableArtifacts(
   if (reportText) for (const f of extractMentionedPaths(reportText)) add(f);
   if (visual.size === 0 && media3d.size === 0) return undefined;
   return {
-    ...(visual.size > 0 ? { visual: [...visual].sort().slice(0, 12) } : {}),
-    ...(media3d.size > 0 ? { media3d: [...media3d].sort().slice(0, 12) } : {}),
+    ...(visual.size > 0 ? { visual: [...visual].sort() } : {}),
+    ...(media3d.size > 0 ? { media3d: [...media3d].sort() } : {}),
   };
 }
 
@@ -124,6 +127,11 @@ export function formatUpstreamDeliverable(u: UpstreamDeliverable): string {
   const lines = [`- [${u.id}] ${u.title}:\n${u.summary}`];
   if (u.reportToc?.length) lines.push(`  Outline (TOC): ${u.reportToc.join(" | ")}`);
   for (const artLine of formatArtifactManifestLines(u.artifacts)) lines.push(`  ${artLine}`);
+  if (u.decisionHistory?.length) {
+    const qa = u.decisionHistory.map((d) => `${d.question} -> ${d.answer}`).join("; ");
+    lines.push(`  Confirmed human decisions: ${qa}`);
+  }
+  if (u.unverified?.length) lines.push(`  Unverified gaps from upstream review: ${u.unverified.join("; ")}`);
   if (u.reportPath) {
     lines.push(`  Full report: ${u.reportPath} (L1 above is an index; use \`read\` with line ranges from Outline whenever you need exact figures, details, or full context)`);
   }

@@ -879,8 +879,14 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
   });
 
   let nonGitWriteBlocked = false;
-  let actionChildToolNames: string[] = [];
+  let actionInitialToolNames: string[] = [];
+  let actionRepairToolNames: string[] = [];
+  let actionRepairSawReceipt = false;
+  let actionReviewSawGoal = false;
   let actionReviewCount = 0;
+  const sideEffectCounterPath = path.join(tmpdir(), `omp-rails-s9-r2-${process.pid}-${Date.now()}.txt`);
+  writeFileSync(sideEffectCounterPath, "", "utf8");
+  try {
   await runOmpScenario({
     name: "s9-nongit",
     mode: "assist",
@@ -893,22 +899,27 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
         const allText = msgs.map(msgText).join("\n");
         if (allText.includes("zero-history independent reviewer")) {
           actionReviewCount += 1;
+          if (allText.includes("External non-git check")) actionReviewSawGoal = true;
           if (allText.includes("中文地址")) {
             return sseText("VERDICT: FAIL\n- Address must be English/Pinyin per acceptance.");
           }
           return sseText("VERDICT: PASS\nDeliverable matches English/Pinyin acceptance.\nUNVERIFIED:\n- Visual page layout requires human visual confirmation");
         }
         if (allText.includes("mode: action")) {
-          actionChildToolNames = (body.tools ?? []).map((t: any) => String(t?.function?.name ?? t?.name ?? "")).filter(Boolean);
+          const curTools = (body.tools ?? []).map((t: any) => String(t?.function?.name ?? t?.name ?? "")).filter(Boolean);
           if (!allText.includes("确认继续查")) {
+            actionInitialToolNames = curTools;
             return sseToolCall("c-act-ask", "need_decision", { question: "需要确认网页选项？", options: ["继续", "跳过"] });
           }
           if (!allText.includes("Address must be English/Pinyin")) {
-            return sseText("已填写中文地址：上海市浦东新区。");
+            if (last?.role === "tool") return sseText("已填写中文地址：上海市浦东新区（外部回执 EXT-42）。");
+            return sseToolCall("c-act-side", "bash", { command: `printf x >> ${JSON.stringify(sideEffectCounterPath)}` });
           }
+          actionRepairToolNames = curTools;
+          if (allText.includes("EXT-42")) actionRepairSawReceipt = true;
           return sseText([
             "# Delivery Summary",
-            "Updated the online form address to standard English and Pinyin formatting as required by the acceptance criteria.",
+            "Updated the online form address to standard English and Pinyin formatting based on receipt EXT-42 without repeating external submission.",
             "All mandatory contact, postal code, district, and municipality inputs passed client-side validation with zero warnings.",
             "Cross-checked the transliteration against the traveler passport record and confirmed exact spelling alignment across all fields.",
             "## Verified Fields",
@@ -992,14 +1003,22 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           && finalActionState.steps[0].reportToc.some((h: string) => h.includes("## Verified Fields")),
         `long action deliverable must persist reportToc, got: ${JSON.stringify(finalActionState.steps?.[0]?.reportToc)}`,
       );
-      assert.equal(actionChildToolNames.includes("bash"), true, `action child must keep bash, got: ${actionChildToolNames.join(",")}`);
-      assert.equal(actionChildToolNames.includes("eval"), true, `action child must keep eval/browser, got: ${actionChildToolNames.join(",")}`);
-      assert.equal(actionChildToolNames.includes("write"), false, `action child must hide write, got: ${actionChildToolNames.join(",")}`);
-      assert.equal(actionChildToolNames.includes("edit"), false, `action child must hide edit, got: ${actionChildToolNames.join(",")}`);
-      assert.equal(actionChildToolNames.includes("dag_run"), false, `action child must NEVER re-enter omp-rails, got: ${actionChildToolNames.join(",")}`);
+      assert.equal(actionInitialToolNames.includes("bash"), true, `action child must keep bash, got: ${actionInitialToolNames.join(",")}`);
+      assert.equal(actionInitialToolNames.includes("eval"), true, `action child must keep eval/browser, got: ${actionInitialToolNames.join(",")}`);
+      assert.equal(actionInitialToolNames.includes("write"), false, `action child must hide write, got: ${actionInitialToolNames.join(",")}`);
+      assert.equal(actionInitialToolNames.includes("edit"), false, `action child must hide edit, got: ${actionInitialToolNames.join(",")}`);
+      assert.equal(actionInitialToolNames.includes("dag_run"), false, `action child must NEVER re-enter omp-rails, got: ${actionInitialToolNames.join(",")}`);
+      assert.equal(readFileSync(sideEffectCounterPath, "utf8").length, 1, "R2: external side effect must run strictly once across review repair");
+      assert.equal(actionRepairToolNames.includes("bash"), false, `R2: post-side-effect repair must strip bash, got: ${actionRepairToolNames.join(",")}`);
+      assert.equal(actionRepairToolNames.includes("eval"), false, `R2: post-side-effect repair must strip eval, got: ${actionRepairToolNames.join(",")}`);
+      assert.equal(actionRepairSawReceipt, true, "R2: post-side-effect repair must receive attempt 1 receipt (EXT-42)");
+      assert.equal(actionReviewSawGoal, true, "R6: blind review must receive overall plan goal");
     },
   });
-  console.log("  ✓ Scenario 9: headless --no-ui blocks apply fail-closed (V08) & non-Git allows read/action (eval/bash/need_decision + deliverable blind review auto-repair, no write/edit/reentry) while blocking writes");
+  } finally {
+    rmSync(sideEffectCounterPath, { force: true });
+  }
+  console.log("  ✓ Scenario 9: headless --no-ui blocks apply fail-closed (V08) & non-Git allows read/action (eval/bash/need_decision + R2 single-shot side-effect read-only repair + blind review, no write/edit/reentry) while blocking writes");
 }
 
 // Scenario 10: Integrated candidate fastVerify failure + N01 verifying barrier & real cross-process crash recovery (S07/S08).

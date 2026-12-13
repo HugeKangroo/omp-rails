@@ -311,10 +311,47 @@ describe("core/templates & dag-graph", () => {
     expect(defaultSwarm[2]!.mode).toBe("read");
     expect(defaultSwarm[2]!.acceptance).toEqual(["Pick 1 winner"]);
     const actionSwarm = expandTemplateSteps({
-      template: "swarm_explore", goal: "Live browser compare", rigor: "balanced", branches: ["Check site A", "Check site B"], branchMode: "action",
+      template: "swarm_explore", goal: "Live browser compare", rigor: "balanced",
+      branches: ["A", "B", "C", "D"], branchMode: "action", verify: ["exit 0"],
     });
-    expect(actionSwarm[0]!.mode).toBe("action");
-    expect(actionSwarm[1]!.mode).toBe("action");
-    expect(actionSwarm[2]!.mode).toBe("read");
+    expect(actionSwarm.filter((s) => s.mode === "action").length).toBe(4);
+    expect(actionSwarm[0]!.verify).toEqual(["exit 0"]);
+    expect(actionSwarm[4]!.id).toBe("synthesize");
+    expect(actionSwarm[4]!.goal).toContain("中立对照");
+    expect(actionSwarm[4]!.goal).toContain("事前验尸");
+
+    // R6 & R7: Reject 1 or >4 branches, reject verify on read-only templates/steps, preserve literal %20 filenames & 13+ visual artifacts (R8):
+    expect(() => expandTemplateSteps({ template: "swarm_explore", goal: "One", rigor: "balanced", branches: ["Only one"] })).toThrow(/至少需提供 2 路/);
+    expect(() => expandTemplateSteps({ template: "swarm_explore", goal: "Five", rigor: "balanced", branches: ["1", "2", "3", "4", "5"] })).toThrow(/最多支持 4 路/);
+    expect(() => expandTemplateSteps({ template: "investigate", goal: "Read", rigor: "balanced", verify: ["true"] })).toThrow(/不支持 verify/);
+    expect(() => expandTemplateSteps({ template: "swarm_explore", goal: "Read", rigor: "balanced", verify: ["true"] })).toThrow(/branchMode="action"/);
+    expect(() => buildDagSteps([{ id: "ro", title: "RO", goal: "Read", mode: "read", verify: ["true"] }])).toThrow(/Read-only step/);
+
+    const litDir = mkdtempSync(path.join(tmpdir(), "rails-v2-r8-lit-"));
+    try {
+      for (let i = 1; i <= 13; i += 1) writeFileSync(path.join(litDir, `img-${String(i).padStart(2, "0")}.svg`), "<svg/>");
+      writeFileSync(path.join(litDir, "plot%20A.svg"), "<svg/>");
+      const all14 = classifyDeliverableArtifacts(
+        litDir,
+        [...Array.from({ length: 13 }, (_, i) => `img-${String(i + 1).padStart(2, "0")}.svg`), "plot%20A.svg"],
+      );
+      expect(all14?.visual?.length).toBe(14);
+      expect(all14?.visual).toContain("plot%20A.svg");
+    } finally {
+      rmSync(litDir, { recursive: true, force: true });
+    }
+
+    // G07 & R1: extendDagSteps rejects depending on failed, cancelled, skipped, or first_pass-superseded steps:
+    const fpDone = buildDagSteps([
+      { id: "win", title: "Win", goal: "W", mode: "read" },
+      { id: "lose", title: "Lose", goal: "L", mode: "read" },
+    ]);
+    fpDone[0]!.status = "passed";
+    fpDone[1]!.status = "skipped";
+    fpDone[1]!.supersededByFirstPass = true;
+    expect(() => extendDagSteps(fpDone, [{ id: "bad-dep", title: "Bad", goal: "B", mode: "read", dependsOn: ["lose"] }])).toThrow(/unsatisfied\/superseded/);
+    fpDone[1]!.status = "failed";
+    fpDone[1]!.supersededByFirstPass = false;
+    expect(() => extendDagSteps(fpDone, [{ id: "bad-fail", title: "Bad", goal: "B", mode: "read", dependsOn: ["lose"] }])).toThrow(/unsatisfied\/superseded/);
   });
 });

@@ -1,5 +1,6 @@
+import { cleanStringList } from "../core/dag-graph.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
-import { expandTemplateSteps } from "../core/templates.ts";
+import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { formatBudgetPauseQuestion, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
@@ -53,7 +54,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     dependsOn: kit.arr(kit.str(), "Upstream step ids that must finish first."),
     join: kit.en(["all", "first_pass"], "Join rule when dependsOn has multiple steps (default 'all')."),
     agent: kit.str("Optional native agent name (bundled or .omp/agents/<name>.md)."),
-    instructions: kit.str("Optional ad-hoc specialist stance for this step only (never persisted to disk)."),
+    instructions: kit.str("Optional ad-hoc specialist stance for this step (persisted in active-run.json for this run only; do not include secrets)."),
     model: kit.str("Optional model spec override (e.g. '@slow', '@smol')."),
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
     verify: kit.arr(kit.str(), "Optional shell checks run AFTER worktree edits are committed (tests/linters; avoid git status dirty checks)."),
@@ -71,22 +72,15 @@ function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, 
   };
 }
 
-function parseTemplateParam(raw: unknown): { ok: true; value?: TemplateName } | { ok: false; error: string } {
+function parseEnumParam<T extends string>(
+  raw: unknown, allowed: readonly T[], label: string,
+): { ok: true; value?: T } | { ok: false; error: string } {
   if (raw === undefined || raw === null || (typeof raw === "string" && !raw.trim())) return { ok: true };
-  if (typeof raw !== "string") return { ok: false, error: `未知模板参数，可选值：${TEMPLATE_NAMES.join(", ")}。` };
+  if (typeof raw !== "string") return { ok: false, error: `未知${label}参数，可选值：${allowed.join(", ")}。` };
   const trimmed = raw.trim().toLowerCase();
-  return (TEMPLATE_NAMES as readonly string[]).includes(trimmed)
-    ? { ok: true, value: trimmed as TemplateName }
-    : { ok: false, error: `未知模板 "${raw}"，可选值：${TEMPLATE_NAMES.join(", ")}。` };
-}
-
-function parseBranchModeParam(raw: unknown): { ok: true; value?: "read" | "action" } | { ok: false; error: string } {
-  if (raw === undefined || raw === null || (typeof raw === "string" && !raw.trim())) return { ok: true };
-  if (typeof raw !== "string") return { ok: false, error: "未知 branchMode 参数，可选值：read, action。" };
-  const trimmed = raw.trim().toLowerCase();
-  return trimmed === "read" || trimmed === "action"
-    ? { ok: true, value: trimmed }
-    : { ok: false, error: `未知 branchMode "${raw}"，可选值：read, action。` };
+  return (allowed as readonly string[]).includes(trimmed)
+    ? { ok: true, value: trimmed as T }
+    : { ok: false, error: `未知${label} "${raw}"，可选值：${allowed.join(", ")}。` };
 }
 
 function parseStepsParam(raw: unknown): { provided: boolean; steps?: StepInput[]; error?: string } {
@@ -181,44 +175,34 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
 
       const parsedSteps = parseStepsParam(params?.steps);
       if (parsedSteps.error) return textResult(`错误：${parsedSteps.error}`);
-      const parsedTemplate = parseTemplateParam(params?.template);
+      const parsedTemplate = parseEnumParam(params?.template, TEMPLATE_NAMES, "模板");
       if (!parsedTemplate.ok) return textResult(`错误：${parsedTemplate.error}`);
-      const parsedBranchMode = parseBranchModeParam(params?.branchMode);
+      const parsedBranchMode = parseEnumParam(params?.branchMode, ["read", "action"] as const, " branchMode");
       if (!parsedBranchMode.ok) return textResult(`错误：${parsedBranchMode.error}`);
 
       const repoInfo = inspectGitRepo(cwd);
       const defaultTemplate: TemplateName = repoInfo.isGit && repoInfo.headSha ? "implement" : "action";
       const template = parsedSteps.steps ? undefined : (parsedTemplate.value ?? defaultTemplate);
-      const cleanArr = (raw: unknown): string[] | undefined => {
-        if (!Array.isArray(raw)) return undefined;
-        const out = raw.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean);
-        return out.length > 0 ? out : undefined;
-      };
-      const acceptance = cleanArr(params?.acceptance);
-      const verify = cleanArr(params?.verify);
-      const branches = cleanArr(params?.branches);
+      const acceptance = cleanStringList(params?.acceptance);
+      const verify = cleanStringList(params?.verify);
+      const branches = cleanStringList(params?.branches);
       const context = typeof params?.context === "string" ? params.context : undefined;
-      const steps = parsedSteps.steps
-        ? (() => {
-            const referenced = new Set(parsedSteps.steps.flatMap((s) => s.dependsOn ?? []));
-            return parsedSteps.steps.map((s) => ({
-              ...s,
-              ...(s.mode !== "read" && verify && !cleanArr(s.verify) ? { verify } : {}),
-              ...(!referenced.has(s.id) && acceptance && !cleanArr(s.acceptance) ? { acceptance } : {}),
-            }));
-          })()
-        : expandTemplateSteps({
-            template: template!, goal, context, rigor: settings.rigor, acceptance, verify, branches,
-            branchMode: parsedBranchMode.value,
-          });
-
       try {
+        const steps = parsedSteps.steps
+          ? normalizeCustomPlanSteps(parsedSteps.steps, acceptance, verify)
+          : expandTemplateSteps({
+              template: template!, goal, context, rigor: settings.rigor, acceptance, verify, branches,
+              branchMode: parsedBranchMode.value,
+            });
         const run = deps.getScheduler(cwd).startRun({
           cwd, launchCwd: cwd, goal, context, template, steps,
           runtime: buildRuntime(deps, ctx, settings, isTrusted),
         });
+        const asyncHint = run.status === "running" || run.status === "verifying"
+          ? "\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。"
+          : "";
         return textResult(
-          `已启动后台计划 ${run.runId}（共 ${run.steps.length} 步，已在后台异步运行）。\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。\n${formatCompactStatus(run)}`,
+          `已启动后台计划 ${run.runId}（共 ${run.steps.length} 步，状态：${run.status}）。${asyncHint}\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) {
@@ -290,14 +274,16 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
         if (action === "resume") {
           const run = await scheduler.resumeRun(buildRuntime(deps, ctx, settings, isTrusted), true);
           syncHostStatusUi(ctx, settings.mode, run);
-          return textResult(`已从保留现场恢复继续执行（请结束本轮等待自动唤醒，切勿轮询）。\n${formatCompactStatus(run)}`);
+          const wait = run.status === "running" || run.status === "verifying" ? "（请结束本轮等待自动唤醒，切勿轮询）" : `（当前状态：${run.status}）`;
+          return textResult(`已从保留现场恢复${wait}。\n${formatCompactStatus(run)}`);
         }
         if (action === "extend") {
           const parsed = parseStepsParam(params?.steps);
           if (!parsed.steps) return textResult(`错误：${parsed.error ?? "action='extend' 必须提供至少 1 个新步骤 steps。"}`);
           const run = scheduler.extendRun(parsed.steps, buildRuntime(deps, ctx, settings, isTrusted));
           syncHostStatusUi(ctx, settings.mode, run);
-          return textResult(`已追加 ${parsed.steps.length} 个下游步骤并继续调度（请结束本轮等待自动唤醒，切勿轮询）。\n${formatCompactStatus(run)}`);
+          const wait = run.status === "running" || run.status === "verifying" ? "并继续调度（请结束本轮等待自动唤醒，切勿轮询）" : `（当前状态：${run.status}）`;
+          return textResult(`已追加 ${parsed.steps.length} 个下游步骤${wait}。\n${formatCompactStatus(run)}`);
         }
         if (action === "answer") return await handleControlAnswer(deps, ctx, settings, isTrusted, scheduler, stepId, params);
         if (action === "cancel") {

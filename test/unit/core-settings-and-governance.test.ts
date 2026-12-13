@@ -412,6 +412,14 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
         expect(inspectChangedGovernance({ cwd: interDir, changedFiles: ["real-omp/plugin-overrides.json"], isProjectTrusted: true }).sensitiveFiles).toContain("real-omp/plugin-overrides.json");
         expect(inspectChangedGovernance({ cwd: interDir, changedFiles: ["deep-policy.md"], isProjectTrusted: true }).sensitiveFiles).toContain("deep-policy.md");
         expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step, changedFiles: ["real-docs/SPEC.md"], workDir: interDir })).toBe(true);
+
+        // G10: Swapping docs directory symlink itself & depth-10 nested AGENTS.md symlink are both flagged as sensitive:
+        expect(inspectChangedGovernance({ cwd: interDir, changedFiles: ["docs"], isProjectTrusted: true }).sensitiveFiles).toContain("docs");
+        const deep10 = path.join(interDir, "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10");
+        mkdirSync(deep10, { recursive: true });
+        writeFileSync(path.join(interDir, "ultra-deep-policy.md"), "# Deep10\n");
+        symlinkSync("../../../../../../../../../../ultra-deep-policy.md", path.join(deep10, "AGENTS.md"));
+        expect(inspectChangedGovernance({ cwd: interDir, changedFiles: ["ultra-deep-policy.md"], isProjectTrusted: true }).sensitiveFiles).toContain("ultra-deep-policy.md");
       } finally {
         rmSync(interDir, { recursive: true, force: true });
       }

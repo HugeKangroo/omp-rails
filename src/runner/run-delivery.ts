@@ -6,7 +6,7 @@ import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-
 import { invalidateKnowledgeAuditCache } from "../core/knowledge-audit.ts";
 import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
 import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
-import { formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
+import { computeVerifyConfigHash, formatFastVerifyFailure, runFastVerifyChecks, type FastVerifyOutcome } from "./fast-verify.ts";
 import {
   capturePreApplyBackups, listUnrestorableUndoFiles, parentEscapesWorkspace, removeUndoRecord,
   restoreLastApplyUndo, saveApplyUndoRecord, type RestoreUndoResult,
@@ -22,18 +22,24 @@ import {
 } from "./worktree.ts";
 
 export interface ApplyPreviewResult { run: RunState; preview: CandidatePreview | null; governance: GovernanceHighlight; unrestorableFiles: string[]; }
-export interface IntegratedVerifyResult { ok: boolean; reason?: string; budgetPaused?: boolean; reviewResult?: StepReviewResult; }
+export interface IntegratedVerifyResult { ok: boolean; reason?: string; budgetPaused?: boolean; reviewResult?: StepReviewResult; configHash?: string; }
 
-function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string, fullChanged: readonly string[]): boolean {
+export function computeRunVerifyConfigHash(run: RunState, isProjectTrusted: boolean): string {
+  const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
+  return computeVerifyConfigHash(run.launchCwd ?? run.cwd, isProjectTrusted, run.rigor, passedWrites.flatMap((s) => s.verify ?? []));
+}
+
+function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string, fullChanged: readonly string[], currentHash: string): boolean {
   if (!run.baseCommit) return false;
   const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
   if (passedWrites.length !== 1) return false;
   const only = passedWrites[0]!;
   if (only.commitSha !== candidateCommit || only.verifiedCommitSha !== candidateCommit || only.baseCommit !== run.baseCommit) return false;
+  if (only.verifiedConfigHash && only.verifiedConfigHash !== currentHash) return false;
   return only.changedFiles.length === fullChanged.length && only.changedFiles.every((f, i) => f === fullChanged[i]);
 }
 
-export function integrateSettledRun(run: RunState): void {
+export function integrateSettledRun(run: RunState, isProjectTrusted = false): void {
   const projected = projectRunStatus(run.steps, run.budgetPaused === true);
   run.status = projected;
   if (projected === "ready_to_apply" && run.isGitRepo) {
@@ -77,11 +83,14 @@ export function integrateSettledRun(run: RunState): void {
           run.candidateCommit = candidateCommit;
           run.candidateBranch = candidateBranch;
           run.candidateWorktree = candidateWorktree;
-          if (isAlreadyFullyVerifiedSingleStep(run, candidateCommit, fullChanged)) {
+          const currentHash = computeRunVerifyConfigHash(run, isProjectTrusted);
+          if (isAlreadyFullyVerifiedSingleStep(run, candidateCommit, fullChanged, currentHash)) {
             run.verifiedCandidateCommit = candidateCommit;
+            run.verifiedConfigHash = currentHash;
             run.status = "ready_to_apply";
           } else {
             run.verifiedCandidateCommit = undefined;
+            run.verifiedConfigHash = undefined;
             run.status = "verifying";
           }
         }
@@ -104,15 +113,18 @@ export interface IntegratedVerifyOptions {
   }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean }>;
 }
 
-function offloadIntegratedOutput(runId: string, cwd: string, text: string): { reportPath?: string; reportToc?: string[] } {
-  if (text.length <= 8_000 || !SAFE_RUN_ID_RE.test(runId)) return {};
+function offloadIntegratedOutput(runId: string, cwd: string, text: string): { reportPath?: string; reportToc?: string[]; offloadError?: string } {
+  if (text.length <= 8_000) return {};
+  if (!SAFE_RUN_ID_RE.test(runId)) return { offloadError: `runId "${runId}" 非法，无法写入集成摘要。` };
   const abs = path.join(cwd, ".omp-rails", "reports", runId, "_integrate.md");
   try {
     mkdirSync(path.dirname(abs), { recursive: true });
     writeFileSync(abs, text, "utf8");
     const toc = extractMarkdownToc(text);
     return { reportPath: abs, ...(toc.length > 0 ? { reportToc: toc } : {}) };
-  } catch (err) { void err; return {}; }
+  } catch (err) {
+    return { offloadError: `无法写入集成摘要 (${abs}): ${err instanceof Error ? err.message : String(err)}` };
+  }
 }
 
 async function maybeReviewIntegratedCandidate(
@@ -146,11 +158,13 @@ async function maybeReviewIntegratedCandidate(
     .map((s) => `[${s.id}] ${s.title}:\n${s.summary!.trim()}${s.reportToc?.length ? `\nOutline (TOC): ${s.reportToc.join(" | ")}` : ""}`)
     .join("\n\n");
   const offloaded = offloadIntegratedOutput(run.runId, run.cwd, workerOutput);
+  if (offloaded.offloadError) return { ok: false, reason: `集成复核完整报告落盘失败：${offloaded.offloadError}` };
   const artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
   const diff = buildCandidatePreview(run.cwd, run.baseCommit!, run.candidateCommit!);
   const common = {
     step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch,
     truncated: diff.truncated, ...(workerOutput ? { workerOutput } : {}), ...offloaded,
+    ...(run.context ? { runContext: run.context } : {}),
     ...(artifacts ? { artifacts } : {}), signal: options.signal,
   };
   const rev = options.reviewStep
@@ -196,7 +210,8 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
           : `候选合并后的集成复验失败：${res.failed ? formatFastVerifyFailure(res.failed) : "验证未通过"}`,
       };
     }
-    return await maybeReviewIntegratedCandidate(run, passedWrites, verifyDir, changedFiles, res.ran, options);
+    const reviewOut = await maybeReviewIntegratedCandidate(run, passedWrites, verifyDir, changedFiles, res.ran, options);
+    return reviewOut.ok ? { ...reviewOut, configHash: computeRunVerifyConfigHash(run, options.isProjectTrusted) } : reviewOut;
   } finally {
     if (tempWt) removeStepWorktree(run.cwd, tempWt.worktreePath, tempWt.branchName);
   }
@@ -221,7 +236,13 @@ export function cleanupStepWorktreeHandles(run: RunState, handles: readonly { wo
 }
 
 export function applyIntegratedVerifyOutcome(run: RunState, expectedCandidate: string, check: IntegratedVerifyResult): void {
-  if (check.ok) { run.verifiedCandidateCommit = expectedCandidate; run.integratedReview = check.reviewResult; run.status = "ready_to_apply"; run.error = undefined; }
+  if (check.ok) {
+    run.verifiedCandidateCommit = expectedCandidate;
+    run.verifiedConfigHash = check.configHash;
+    run.integratedReview = check.reviewResult;
+    run.status = "ready_to_apply";
+    run.error = undefined;
+  }
   else if (check.budgetPaused) { run.budgetPaused = true; run.status = "waiting_decision"; run.error = undefined; }
   else {
     if (run.candidateBranch?.endsWith("/_integrate")) removeStepWorktree(run.cwd, run.candidateWorktree, run.candidateBranch);

@@ -68,6 +68,7 @@ export interface StepState {
   baseCommit?: string;
   commitSha?: string;
   verifiedCommitSha?: string;
+  verifiedConfigHash?: string;
   changedFiles: string[];
   summary?: string;
   reportPath?: string;
@@ -86,6 +87,8 @@ export interface StepState {
   winnerStepId?: string;
   allowConflictWorktree?: boolean;
   pausedByBudget?: boolean;
+  priorReceipt?: string;
+  hadExternalSideEffect?: boolean;
   spentUsd: number;
   startedAt?: number;
   finishedAt?: number;
@@ -105,6 +108,7 @@ export interface RunState {
   baseCommit?: string;
   candidateCommit?: string;
   verifiedCandidateCommit?: string;
+  verifiedConfigHash?: string;
   candidateWorktree?: string;
   candidateBranch?: string;
   status: RunStatus;

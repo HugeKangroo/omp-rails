@@ -130,7 +130,7 @@ function scanNestedProtectedSymlinks(inspectDir: string): { rel: string; isDir: 
   const found: { rel: string; isDir: boolean }[] = [];
   let visited = 0;
   const walk = (absDir: string, relDir: string, depth: number): void => {
-    if (depth > 8 || visited >= 3_000) return;
+    if (depth > 16 || visited >= 3_000) return;
     let ents;
     try { ents = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
     for (const ent of ents) {
@@ -174,8 +174,8 @@ export function collectGovernanceSymlinkRoots(inspectDir: string): string[] {
 }
 
 const matchGovernanceLink = (normPath: string, e: GovernanceSymlinkEntry): boolean => {
-  const t = e.targetRel.toLowerCase();
-  const l = e.linkRel.toLowerCase();
+  const t = e.targetRel.toLowerCase(), l = e.linkRel.toLowerCase();
+  if (l.startsWith(`${normPath}/`)) return true;
   return e.isDir
     ? (normPath === t || normPath.startsWith(`${t}/`) || normPath === l || normPath.startsWith(`${l}/`))
     : (normPath === t || normPath === l);

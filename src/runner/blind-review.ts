@@ -1,3 +1,4 @@
+import { formatUpstreamDeliverable, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { collectGovernanceSymlinkRoots, findProjectSpecPath, isGovernanceSensitivePath, isPathSensitiveInDir } from "../core/doc-governance.ts";
 import { getRigorPolicy, modelSupportsImage, normalizeModelSpec, resolveExplicitModelSpec, resolveModelSpec } from "../core/settings.ts";
 import type { RailsSettings, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
@@ -40,7 +41,7 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   const cleanedLines = lines.map(stripMarkdownDecorators);
   const explicitMatches = cleanedLines.filter((l) => /^VERDICT\s*[:：]\s*(?:PASS|FAIL)\b/i.test(l));
   const standaloneMatches = cleanedLines.filter((l) => /^(?:PASS|FAIL)$/i.test(l));
-  const failLineMatches = cleanedLines.filter((l) => /^FAIL(?:\s*$|\s*[:：—–-]\s+)/i.test(l));
+  const failLineMatches = cleanedLines.filter((l) => /^FAIL(?:\s*$|\s*[:：]\s*|\s+[—–-]\s+)/i.test(l));
   const allVerdicts = [...explicitMatches, ...standaloneMatches, ...failLineMatches];
   const hasAnyFail = allVerdicts.some((l) => /^(?:VERDICT\s*[:：]\s*)?FAIL\b/i.test(l));
   const hasAnyPass = allVerdicts.some((l) => /^(?:VERDICT\s*[:：]\s*)?PASS\b/i.test(l));
@@ -91,43 +92,19 @@ export interface RunBlindReviewInput {
   pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
   isProjectTrusted: boolean; diffStat?: string; diffPatch?: string; truncated?: boolean;
   workerOutput?: string; reportPath?: string; reportToc?: readonly string[]; artifacts?: StepArtifacts;
+  runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
   verifyRuns: readonly StepVerifyEntry[];
   signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }
 
-export function buildBlindReviewGoal(input: {
-  step: Pick<StepState, "goal" | "acceptance" | "decisionHistory"> & Partial<Pick<StepState, "mode">>;
-  diffStat?: string; diffPatch?: string; truncated?: boolean; workerOutput?: string; reportPath?: string;
-  reportToc?: readonly string[]; artifacts?: StepArtifacts; visionCapable?: boolean;
-  specPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
-}): string {
-  const verifySummary = input.verifyRuns.length > 0
-    ? input.verifyRuns.map((v) => `- ${v.id} [${v.command}] => exit ${v.exitCode}`).join("\n")
-    : "- (no automated fastVerify commands configured)";
-  const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
-  const sections = [
-    "Independently audit the deliverable below against the original goal and workspace source material. You have NO prior worker conversation.",
-    "Check all applicable dimensions: (1) factual & numerical accuracy (cross-check numbers, dates, amounts, IDs, citations against workspace files via `read`), (2) claims, reasoning & internal consistency (flag unsupported leaps, speculation stated as fact, or self-contradictions), (3) full coverage of acceptance criteria & confirmed human decisions (including format/language/scope rules), and (4) file diff, structural, or visual/media artifact quality.",
-    `Original goal:\n${input.step.goal}`,
-  ];
-  if (input.specPath) {
-    sections.push(
-      `Project intent spec: ${input.specPath} — if this deliverable affects project goals or user-visible behavior, \`read\` it (if indexed, only global invariants + relevant docs/spec/*.md) and verify alignment.`,
-    );
-  }
-  if (input.step.acceptance?.length) {
-    sections.push(
-      `Acceptance criteria (verify every item against the deliverable and workspace files; FAIL if any required item is unmet):\n- ${input.step.acceptance.join("\n- ")}`,
-    );
-  } else {
-    sections.push(
-      "Autonomous rubric derivation: No explicit acceptance checklist was supplied. First derive 3–5 concrete, domain-appropriate verification criteria from the goal and deliverable modality (accuracy, logic/consistency, completeness, failure modes, and visual/structural quality where relevant), then audit every criterion against primary evidence.",
-    );
-  }
-  if (input.step.decisionHistory?.length) {
-    const qa = input.step.decisionHistory.map((d, i) => `${i + 1}. Q: ${d.question}${d.options?.length ? ` [${d.options.join(" | ")}]` : ""} -> Answer: ${d.answer}`).join("\n");
-    sections.push(`Confirmed human decisions during this step (verify the deliverable honors them):\n${qa}`);
-  }
+function appendDeliverableReviewSections(
+  sections: string[],
+  input: {
+    artifacts?: StepArtifacts; visionCapable?: boolean; workerOutput?: string; reportPath?: string;
+    reportToc?: readonly string[]; diffStat?: string; diffPatch?: string; truncated?: boolean;
+    verifyRuns: readonly StepVerifyEntry[]; hasDiff: boolean;
+  },
+): void {
   if (input.artifacts?.visual?.length) {
     const list = input.artifacts.visual.join(", ");
     sections.push(
@@ -149,16 +126,47 @@ export function buildBlindReviewGoal(input: {
     const pathHint = cut && input.reportPath ? `\nNOTE: Full worker report saved at ${input.reportPath}; use \`read\` with Outline line ranges to inspect omitted sections.${tocHint}` : "";
     sections.push(`Worker deliverable / report:${pathHint}\n~~~~\n${body}\n~~~~`);
   }
-  if (input.verifyRuns.length > 0 || hasDiff) sections.push(`Automated checks:\n${verifySummary}`);
-  if (hasDiff) {
-    const truncNote = input.truncated
-      ? "\nNOTE: The inline diff patch was truncated. Use `read` to inspect any omitted changed files listed in Diff summary."
-      : "";
+  const verifySummary = input.verifyRuns.length > 0
+    ? input.verifyRuns.map((v) => `- ${v.id} [${v.command}] => exit ${v.exitCode}`).join("\n")
+    : "- (no automated fastVerify commands configured)";
+  if (input.verifyRuns.length > 0 || input.hasDiff) sections.push(`Automated checks:\n${verifySummary}`);
+  if (input.hasDiff) {
+    const truncNote = input.truncated ? "\nNOTE: The inline diff patch was truncated. Use `read` to inspect any omitted changed files listed in Diff summary." : "";
+    sections.push(`Diff summary:\n${input.diffStat || "(no stat)"}${truncNote}`, `Diff patch:\n~~~~diff\n${input.diffPatch ?? ""}\n~~~~`);
+  }
+}
+
+export function buildBlindReviewGoal(input: {
+  step: Pick<StepState, "goal" | "acceptance" | "decisionHistory"> & Partial<Pick<StepState, "mode">>;
+  diffStat?: string; diffPatch?: string; truncated?: boolean; workerOutput?: string; reportPath?: string;
+  reportToc?: readonly string[]; artifacts?: StepArtifacts; visionCapable?: boolean;
+  runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
+  specPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
+}): string {
+  const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
+  const sections = [
+    "Independently audit the deliverable below against the original goal and workspace source material. You have NO prior worker conversation.",
+    "Check all applicable dimensions: (1) factual & numerical accuracy (cross-check numbers, dates, amounts, IDs, citations against workspace files via `read`), (2) claims, reasoning & internal consistency (flag unsupported leaps, speculation stated as fact, or self-contradictions), (3) full coverage of acceptance criteria, shared constraints & confirmed human decisions (including format/language/scope rules), and (4) file diff, structural, or visual/media artifact quality.",
+    `Original goal:\n${input.step.goal}`,
+  ];
+  if (input.runGoal?.trim() && !input.step.goal.includes(input.runGoal.trim())) sections.push(`Overall plan goal:\n${input.runGoal.trim()}`);
+  if (input.runContext?.trim() && !input.step.goal.includes(input.runContext.trim())) sections.push(`Shared constraints & context (must be honored by this deliverable):\n${input.runContext.trim()}`);
+  if (input.upstreamDeliverables?.length) {
     sections.push(
-      `Diff summary:\n${input.diffStat || "(no stat)"}${truncNote}`,
-      `Diff patch:\n~~~~diff\n${input.diffPatch ?? ""}\n~~~~`,
+      `Upstream completed deliverables & open gaps (cross-check consistency; read cited full reports when verifying numbers/claims, and preserve unresolved upstream gaps under UNVERIFIED:):\n${input.upstreamDeliverables.map(formatUpstreamDeliverable).join("\n\n")}`,
     );
   }
+  if (input.specPath) sections.push(`Project intent spec: ${input.specPath} — if this deliverable affects project goals or user-visible behavior, \`read\` it (if indexed, only global invariants + relevant docs/spec/*.md) and verify alignment.`);
+  if (input.step.acceptance?.length) {
+    sections.push(`Acceptance criteria (verify every item against the deliverable and workspace files; FAIL if any required item is unmet):\n- ${input.step.acceptance.join("\n- ")}`);
+  } else {
+    sections.push('Autonomous rubric derivation (with Pre-Mortem lens): No explicit acceptance checklist was supplied. First derive 3–5 concrete, domain-appropriate criteria from the goal and deliverable modality, asking "if this deliverable later causes a serious mistake for the user, what is the #1 hidden flaw?", then audit every criterion against primary evidence.');
+  }
+  if (input.step.decisionHistory?.length) {
+    const qa = input.step.decisionHistory.map((d, i) => `${i + 1}. Q: ${d.question}${d.options?.length ? ` [${d.options.join(" | ")}]` : ""} -> Answer: ${d.answer}`).join("\n");
+    sections.push(`Confirmed human decisions during this step (verify the deliverable honors them):\n${qa}`);
+  }
+  appendDeliverableReviewSections(sections, { ...input, hasDiff });
   sections.push(
     "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Optional — only if subjective taste or unobservable visual/runtime items remain:\nUNVERIFIED:\n- <item requiring human visual/aesthetic sign-off with path>]\n\nOR:\nVERDICT: FAIL\n- <concrete factual/numerical error, logic contradiction, visual/structural defect, or unmet acceptance item with exact evidence or file:line>",
     "Never claim an uninspected visual or runtime quality passed. Do NOT block on minor phrasing or style preferences.",
@@ -195,10 +203,13 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
     };
   }
   const result = parseBlindReviewVerdict(turn.assistantText);
-  if (routing.visionCapable === false && input.artifacts?.visual?.length) {
+  if (input.artifacts?.visual?.length) {
     const merged = [...(result.unverified ?? [])];
+    const readSet = turn.readPaths !== undefined ? new Set(turn.readPaths) : null;
     for (const p of input.artifacts.visual) {
-      if (!merged.some((item) => item.includes(p))) merged.push(`视觉产物 ${p} 未经多模态视觉模型目检，需人工核验`);
+      if (merged.some((item) => item.includes(p))) continue;
+      if (routing.visionCapable === false) merged.push(`视觉产物 ${p} 未经多模态视觉模型目检，需人工核验`);
+      else if (readSet && !readSet.has(p)) merged.push(`视觉产物 ${p} 盲审未实际 read 目检，需人工核验`);
     }
     if (merged.length > 0) result.unverified = merged;
   }

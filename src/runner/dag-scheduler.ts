@@ -171,7 +171,8 @@ export class DagScheduler {
     if (store.isRunTerminalOrStale(this.run, run) || run.budgetPaused) throw new Error("等待期间计划状态已变更，无法恢复。");
     const reactivated = store.reactivateStepsForResume(run, retryFailed, new Set([...this.controllers.keys(), ...this.stepTasks.keys()]));
     const hasReadyPending = findReadySteps(run.steps).length > 0;
-    const needsCandidateRebuild = store.needsCandidateVerificationOrRebuild(run);
+    const expectedHash = delivery.computeRunVerifyConfigHash(run, this.runtime?.isProjectTrusted ?? false);
+    const needsCandidateRebuild = store.needsCandidateVerificationOrRebuild(run, expectedHash);
     if (reactivated === 0 && !hasReadyPending && !needsCandidateRebuild) throw new Error("当前计划没有处于暂停或失败状态的步骤可恢复。");
     run.ownerPid = process.pid; run.error = undefined; run.budgetStopped = false;
     if (reactivated === 0 && !hasReadyPending && needsCandidateRebuild) { run.status = "paused"; await this.finalizeIfSettled(); return run; }
@@ -181,12 +182,10 @@ export class DagScheduler {
 
   async cancelRun(stepId?: string): Promise<RunState> {
     this.refreshIdleRun();
-    const runRef = this.run;
-    if (!runRef) throw new Error("当前项目没有可取消的任务计划。");
-    if (runRef.status === "applied" || runRef.status === "completed") throw new Error(`任务计划已结束 (${runRef.status})，无法取消。`);
+    const runRef = store.assertCancellableRun(this.run, stepId);
     this.assertNotOwnedElsewhere(runRef, "取消");
-    const targets = store.markTargetStepsCancelled(runRef, stepId);
-    for (const step of targets) if (step.status === "cancelled") this.controllers.get(step.id)?.ctrl.abort();
+    const changed = store.markTargetStepsCancelled(runRef, stepId);
+    for (const step of changed) this.controllers.get(step.id)?.ctrl.abort();
     if (!stepId) {
       runRef.budgetPaused = false; runRef.status = "cancelled";
       this.verifyAbort?.abort(); this.closeLaneHandles(); await this.waitForIdle();
@@ -198,11 +197,11 @@ export class DagScheduler {
     }
     this.closeLaneHandles(stepId); await this.waitForStepIdle(stepId);
     if (this.run !== runRef) return runRef;
-    const staleWts = delivery.detachCancelledStepWorktrees(targets);
+    const staleWts = delivery.detachCancelledStepWorktrees(changed);
     store.markUnsatisfiableRunSteps(runRef); runRef.status = store.projectSafeRunStatus(runRef);
     this.persist(); delivery.cleanupStepWorktreeHandles(runRef, staleWts);
     if (findReadySteps(runRef.steps).length > 0 && !this.checkBudgetExceeded()) this.kickSchedule();
-    else if (!runRef.steps.some((s) => s.status === "running")) await this.finalizeIfSettled();
+    else if (!runRef.steps.some((st) => st.status === "running")) await this.finalizeIfSettled();
     return runRef;
   }
 
@@ -394,9 +393,10 @@ export class DagScheduler {
       if ((next === "waiting_decision" || next === "paused") && run.status !== next) { run.status = next; this.persist({ background: true }); }
       return;
     }
-    if (run.status === "ready_to_apply" && store.isCandidateVerified(run)) return;
+    const expectedHash = delivery.computeRunVerifyConfigHash(run, this.runtime?.isProjectTrusted ?? false);
+    if (run.status === "ready_to_apply" && store.isCandidateVerified(run, expectedHash)) return;
     const task = (async () => {
-      delivery.integrateSettledRun(run);
+      delivery.integrateSettledRun(run, this.runtime?.isProjectTrusted ?? false);
       if (!this.persist({ background: true })) return;
       if (this.run !== run || run.status !== "verifying" || !run.candidateCommit || !this.runtime) return;
       const expectedCandidate = run.candidateCommit, expectedRev = run.revision, ctrl = new AbortController();

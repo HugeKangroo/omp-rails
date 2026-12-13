@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstatSync, statSync, type Stats } from "node:fs";
 import path from "node:path";
 import { matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath, staticPrefixOfGlob } from "../core/paths.ts";
@@ -83,33 +84,16 @@ export function loadProjectFastVerifyRulesStrict(
       continue;
     }
     const json = readJsonRecord(file, onWarning);
-    if (!json) {
-      configError = `项目配置 ${file} JSON 语法无效，已拒绝静默跳过 fastVerifyCommands。`;
-      rules = [];
-      continue;
-    }
-    const settings = json.settings as Record<string, { fastVerifyCommands?: unknown } | undefined> | undefined;
-    const raw = settings?.[PLUGIN_NAME]?.fastVerifyCommands;
+    if (!json) { configError = `项目配置 ${file} JSON 语法无效，已拒绝静默跳过 fastVerifyCommands。`; rules = []; continue; }
+    const raw = (json.settings as Record<string, { fastVerifyCommands?: unknown } | undefined> | undefined)?.[PLUGIN_NAME]?.fastVerifyCommands;
     if (raw === undefined) continue;
-    if (!Array.isArray(raw)) {
-      configError = `项目配置 ${file} 中的 fastVerifyCommands 格式无效（须为数组）。`;
-      rules = [];
-      continue;
-    }
-    if (raw.length > MAX_PROJECT_RULES) {
-      configError = `项目配置 fastVerifyCommands 数量 (${raw.length}) 超过上限 (${MAX_PROJECT_RULES})，已拒绝静默跳过多余校验。`;
-      rules = [];
-      continue;
-    }
+    if (!Array.isArray(raw)) { configError = `项目配置 ${file} 中的 fastVerifyCommands 格式无效（须为数组）。`; rules = []; continue; }
+    if (raw.length > MAX_PROJECT_RULES) { configError = `项目配置 fastVerifyCommands 数量 (${raw.length}) 超过上限 (${MAX_PROJECT_RULES})，已拒绝静默跳过多余校验。`; rules = []; continue; }
     const parsed: FastVerifyRule[] = [];
     configError = undefined;
     for (let idx = 0; idx < raw.length; idx += 1) {
       const item = parseRule(raw[idx], idx, root);
-      if (!item) {
-        configError = `项目配置 fastVerifyCommands 第 ${idx + 1} 条规则格式无效，已拒绝静默跳过。`;
-        parsed.length = 0;
-        break;
-      }
+      if (!item) { configError = `项目配置 fastVerifyCommands 第 ${idx + 1} 条规则格式无效，已拒绝静默跳过。`; parsed.length = 0; break; }
       parsed.push(item);
     }
     rules = parsed;
@@ -124,71 +108,33 @@ function trimTail(raw: string): string {
 
 function killProcessGroup(pid: number | undefined, sig: "SIGTERM" | "SIGKILL"): void {
   if (!pid || pid <= 0) return;
-  try {
-    process.kill(-pid, sig);
-  } catch {
-    try { process.kill(pid, sig); } catch (err) { void err; }
-  }
+  try { process.kill(-pid, sig); } catch { try { process.kill(pid, sig); } catch (err) { void err; } }
 }
 
 function runCommandAsync(
-  cwd: string,
-  rule: FastVerifyRule,
-  signal?: AbortSignal,
+  cwd: string, rule: FastVerifyRule, signal?: AbortSignal,
 ): Promise<{ exitCode: number; timedOut: boolean; aborted: boolean; outputTail: string; errorMessage?: string }> {
   return new Promise((resolve) => {
     const child = spawn("sh", ["-c", rule.command], {
-      cwd,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, CI: "1", OMP_RAILS_FAST_VERIFY: "1" },
+      cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CI: "1", OMP_RAILS_FAST_VERIFY: "1" },
     });
-    const outDec = new TextDecoder("utf-8");
-    const errDec = new TextDecoder("utf-8");
-    let out = "";
-    let settled = false;
-    let timedOut = false;
-    let aborted = false;
-    let hardTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const appendText = (text: string) => {
-      if (!text) return;
-      out += text;
-      if (out.length > MAX_CAPTURE_CHARS) {
-        out = out.slice(-MAX_CAPTURE_CHARS);
-      }
-    };
+    const outDec = new TextDecoder("utf-8"), errDec = new TextDecoder("utf-8");
+    let out = "", settled = false, timedOut = false, aborted = false, hardTimer: ReturnType<typeof setTimeout> | null = null;
+    const appendText = (text: string) => { if (!text) return; out += text; if (out.length > MAX_CAPTURE_CHARS) out = out.slice(-MAX_CAPTURE_CHARS); };
     child.stdout?.on("data", (chunk: Buffer) => appendText(outDec.decode(chunk, { stream: true })));
     child.stderr?.on("data", (chunk: Buffer) => appendText(errDec.decode(chunk, { stream: true })));
-
     const killChild = () => {
       killProcessGroup(child.pid, "SIGTERM");
-      if (!hardTimer) {
-        hardTimer = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 1_000);
-        hardTimer.unref?.();
-      }
+      if (!hardTimer) { hardTimer = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 1_000); hardTimer.unref?.(); }
     };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killChild();
-    }, rule.timeoutSec * 1_000);
+    const timer = setTimeout(() => { timedOut = true; killChild(); }, rule.timeoutSec * 1_000);
     timer.unref?.();
-
-    const onAbort = () => {
-      aborted = true;
-      killChild();
-    };
+    const onAbort = () => { aborted = true; killChild(); };
     signal?.addEventListener("abort", onAbort, { once: true });
-
     const finish = (exitCode: number, errorMessage?: string) => {
       if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (hardTimer) clearTimeout(hardTimer);
-      signal?.removeEventListener("abort", onAbort);
-      appendText(outDec.decode());
-      appendText(errDec.decode());
+      settled = true; clearTimeout(timer); if (hardTimer) clearTimeout(hardTimer); signal?.removeEventListener("abort", onAbort);
+      appendText(outDec.decode()); appendText(errDec.decode());
       resolve({ exitCode, timedOut, aborted, outputTail: trimTail(out), ...(errorMessage ? { errorMessage } : {}) });
     };
     child.on("error", (err) => finish(1, err.message));
@@ -209,6 +155,18 @@ export function formatFastVerifyFailure(failed: FastVerifyFailure): string {
 export interface RunFastVerifyInput {
   cwd: string; configCwd?: string; isProjectTrusted: boolean; changedFiles: readonly string[];
   extraCommands?: readonly string[]; maxExtraRules?: number; rules?: readonly FastVerifyRule[]; signal?: AbortSignal;
+}
+
+export function computeVerifyConfigHash(
+  configCwd: string, isProjectTrusted: boolean, rigor: string, extraCommands?: readonly string[],
+): string {
+  const loaded = loadProjectFastVerifyRulesStrict(configCwd, isProjectTrusted);
+  const payload = JSON.stringify({
+    trusted: isProjectTrusted, rigor, error: loaded.error ?? null,
+    rules: loaded.rules.map((r) => ({ id: r.id, c: r.command, w: r.when ?? null, t: r.timeoutSec })),
+    extra: [...new Set((extraCommands ?? []).map((c) => c.trim()).filter(Boolean))].sort(),
+  });
+  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
 }
 
 export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<FastVerifyOutcome> {

@@ -22,11 +22,12 @@ Read relevant local files, schemas, or tests first — especially `SPEC.md` or `
 - Do NOT ask the user to settle choices that a quick experiment or prototype can answer empirically — mark those as agent-owned verification steps to run after confirmation (or via read-only inspection) instead of asking the user to guess.
 
 ## 4. Lens C · Executable Contract ("Deeper, Not Bigger")
-Before locking a complex spec, check four probes:
+Before locking a complex or high-stakes spec, check five probes:
 1. What would a top specialist verify or address that wasn't asked for?
 2. What is the rawest primary source material / ground truth to start from?
 3. What objective external proof — other than the agent's or user's opinion — proves success?
-4. Restate the user's goal and underlying problem in your own words (never parroting), separating **Confirmed Facts** vs **Tentative Assumptions** vs **Success Criteria**.
+4. **Pre-Mortem**: Assume this delivery fails badly after handoff — what are the top 2–3 most likely root causes (irreversible side effects, wrong metric/unit, hidden edge cases, visual/structural defect, or scope drift)? Turn each into a concrete guardrail, low-cost prototype gate, or acceptance criterion.
+5. Restate the user's goal and underlying problem in your own words (never parroting), separating **Confirmed Facts** vs **Tentative Assumptions** vs **Success Criteria**.
 
 Emit a compact contract ready for handoff:
 - **Goal**: One measurable outcome sentence (describe *what*, avoid prescribing premature *how*).

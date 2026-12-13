@@ -8,7 +8,7 @@ const LOCK_FILE_REL = ".omp-rails/active-run.lock";
 const LOCK_STALE_MS = 10_000;
 const LOCK_WAIT_MS = 1_500;
 export const SAFE_RUN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
-export const RUN_SCHEMA_VERSION = 2;
+export const RUN_SCHEMA_VERSION = 3;
 
 export const LIVE_RUN_OWNERS = new Set<string>();
 const HELD_LOCKS = new Map<string, number>();

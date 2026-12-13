@@ -1,6 +1,8 @@
-import { appendLoopGuardNotice, StageLoopGuard } from "../core/loop-guard.ts";
+import path from "node:path";
+import { appendLoopGuardNotice, isReadOnlyInspectionBash, StageLoopGuard } from "../core/loop-guard.ts";
+import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
-import { LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
+import { isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
 import type { RailsSettings, StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
   appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
@@ -80,22 +82,24 @@ export function buildIsolatedChildSettings(pi: any): unknown {
   return undefined;
 }
 
-function getLastAssistantMessage(messages: readonly any[]): any | undefined {
-  for (let i = messages.length - 1; i >= 0; i -= 1) if (messages[i]?.role === "assistant") return messages[i];
-  return undefined;
-}
-
-function extractAssistantText(messages: readonly any[]): string {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const m = messages[i];
-    if (m?.role !== "assistant") continue;
-    if (typeof m.content === "string" && m.content.trim()) return m.content.trim();
-    if (Array.isArray(m.content)) {
-      const text = m.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n").trim();
-      if (text) return text;
-    }
+function extractMessageText(m: any): string {
+  if (!m) return "";
+  if (typeof m.content === "string") return m.content.trim();
+  if (Array.isArray(m.content)) {
+    return m.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n").trim();
   }
   return "";
+}
+
+function getLastMessageIndices(messages: readonly any[]): { lastAssistantIdx: number; lastToolResultIdx: number } {
+  let lastAssistantIdx = -1;
+  let lastToolResultIdx = -1;
+  for (let i = 0; i < messages.length; i += 1) {
+    const role = messages[i]?.role;
+    if (role === "assistant") lastAssistantIdx = i;
+    else if (role === "toolResult" || role === "tool") lastToolResultIdx = i;
+  }
+  return { lastAssistantIdx, lastToolResultIdx };
 }
 
 function sumSessionUsage(messages: readonly any[]): UsageSummary {
@@ -123,8 +127,12 @@ export async function applyChildToolScope(
     mode === "read"
       ? list.filter((t) => isHostReadOnlyTool(pi, t))
       : (mode === "action" ? list.filter((t) => !LOCAL_FILE_MUTATE_TOOLS.has(t.toLowerCase())) : [...list]);
-  const declared = agentSpec?.tools?.length ? agentSpec.tools.filter((t) => allMounted.has(t)) : [];
+  const declaredRaw = agentSpec?.tools;
+  const declared = declaredRaw?.length ? declaredRaw.filter((t) => allMounted.has(t)) : [];
   const scoped = declared.length > 0 ? filterMode(declared) : [];
+  if (declaredRaw?.length && scoped.length === 0) {
+    throw new Error(`专员 "${agentSpec!.name}" 声明的工具 [${declaredRaw.join(", ")}] 在当前 ${mode} 模式下均不可用，已拒绝静默回退开放其他工具。`);
+  }
   let desired = scoped.length > 0 ? scoped : filterMode(baseActive);
   if (allowDecision && allMounted.has("need_decision")) desired = [...new Set([...desired, "need_decision"])];
   await childSession.setActiveToolsByName(desired);
@@ -155,29 +163,51 @@ function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
   };
 }
 
-function buildLoopGuardExtension(rigor: RailsSettings["rigor"], mode: StepMode, onStop: (reason: string) => void) {
+function isExternalSideEffectTool(pi: any, rawName: string, args: unknown): boolean {
+  const low = rawName.toLowerCase();
+  return low !== "need_decision" && !isHostReadOnlyTool(pi, rawName) && !(low === "bash" && isReadOnlyInspectionBash("bash", args));
+}
+
+function observeChildToolSideEffects(
+  pi: any, mode: StepMode, workDir: string, ev: any, details: Record<string, unknown> | undefined,
+  onReadPath?: (rel: string) => void, onExternalSideEffect?: () => void,
+): void {
+  if (isUnexecutedToolResult(details)) return;
+  const rawName = String(ev?.toolName ?? ""), low = rawName.toLowerCase();
+  if (onReadPath && ev?.isError !== true && low === "read") {
+    const rawPath = typeof ev?.input?.path === "string" ? ev.input.path : (typeof ev?.input?.file_path === "string" ? ev.input.file_path : "");
+    if (rawPath.trim()) {
+      const safe = resolveSafeTargetRealpath(workDir, path.resolve(workDir, rawPath.trim()));
+      if (!safe.escapesWorkspace && safe.relPath) onReadPath(safe.relPath);
+    }
+  }
+  if (onExternalSideEffect && mode === "action" && isExternalSideEffectTool(pi, rawName, ev?.input)) onExternalSideEffect();
+}
+
+function buildLoopGuardExtension(
+  pi: any, rigor: RailsSettings["rigor"], mode: StepMode, workDir: string, readOnlyRepair: boolean,
+  onStop: (reason: string) => void, onReadPath?: (rel: string) => void, onExternalSideEffect?: () => void,
+) {
   const policy = getRigorPolicy(rigor);
   const loopGuard = new StageLoopGuard({ strict: rigor === "strict", repeatThreshold: policy.loopGuardRepeatThreshold });
   return (childPi: any) => {
     if (mode === "action") {
       childPi.on("tool_call", (ev: any) => {
-        const name = String(ev?.toolName ?? "").toLowerCase();
-        if (!LOCAL_FILE_MUTATE_TOOLS.has(name)) return undefined;
-        return { block: true, reason: `当前步骤为 mode="action"（不改本地文件），已阻止 ${ev.toolName}；如需改本地文件请改用 mode="write" 或在主会话修改。` };
+        const rawName = String(ev?.toolName ?? ""), name = rawName.toLowerCase();
+        if (LOCAL_FILE_MUTATE_TOOLS.has(name)) {
+          return { block: true, reason: `当前步骤为 mode="action"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write" 或在主会话修改。` };
+        }
+        if (readOnlyRepair && name !== "need_decision" && !isHostReadOnlyTool(pi, rawName)) {
+          return { block: true, reason: `上一轮已执行过外部工具，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。` };
+        }
+        return undefined;
       });
     }
     childPi.on("tool_result", (ev: any) => {
-      const res = loopGuard.observeToolResult({
-        toolName: ev?.toolName ?? "",
-        input: ev?.input,
-        content: ev?.content,
-        details: ev?.details,
-        isError: Boolean(ev?.isError),
-      });
-      if (res.severity === "stop") {
-        onStop(res.reason ?? "loop guard stopped repeated thrashing");
-        return undefined;
-      }
+      const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
+      observeChildToolSideEffects(pi, mode, workDir, ev, details, onReadPath, onExternalSideEffect);
+      const res = loopGuard.observeToolResult({ toolName: String(ev?.toolName ?? ""), input: ev?.input, content: ev?.content, details, isError: Boolean(ev?.isError) });
+      if (res.severity === "stop") { onStop(res.reason ?? "loop guard stopped repeated thrashing"); return undefined; }
       if ((res.severity === "nudge" || res.severity === "escalate") && res.notice) {
         const nextContent = appendLoopGuardNotice(ev?.content, res.notice);
         if (nextContent) return { content: nextContent };
@@ -189,30 +219,33 @@ function buildLoopGuardExtension(rigor: RailsSettings["rigor"], mode: StepMode, 
 
 export function classifyTurnOutcome(
   messages: readonly any[],
-  flags: { decision?: StepDecisionRequest; loopStopReason?: string; externalAborted: boolean; thrownErr?: unknown },
+  flags: { decision?: StepDecisionRequest; loopStopReason?: string; externalAborted: boolean; thrownErr?: unknown; readPaths?: string[]; hadExternalSideEffect?: boolean },
 ): ExecuteStepTurnResult {
   const usage = sumSessionUsage(messages);
-  const assistantText = extractAssistantText(messages);
-  if (flags.externalAborted) return { outcome: "aborted", assistantText, usage };
-  if (flags.decision) return { outcome: "needs_decision", assistantText, decision: flags.decision, usage };
-  if (flags.loopStopReason) return { outcome: "loop_stopped", assistantText, error: flags.loopStopReason, usage };
+  const { lastAssistantIdx, lastToolResultIdx } = getLastMessageIndices(messages);
+  const lastAssistant = lastAssistantIdx >= 0 ? messages[lastAssistantIdx] : undefined;
+  const hasUnansweredTool = lastToolResultIdx > lastAssistantIdx || lastAssistant?.stopReason === "toolUse";
+  const assistantText = hasUnansweredTool ? "" : extractMessageText(lastAssistant);
+  const meta = {
+    ...(flags.readPaths !== undefined ? { readPaths: flags.readPaths } : {}),
+    ...(flags.hadExternalSideEffect ? { hadExternalSideEffect: true } : {}),
+  };
+  if (flags.externalAborted) return { outcome: "aborted", assistantText, usage, ...meta };
+  if (flags.decision) return { outcome: "needs_decision", assistantText: extractMessageText(lastAssistant), decision: flags.decision, usage, ...meta };
+  if (flags.loopStopReason) return { outcome: "loop_stopped", assistantText, error: flags.loopStopReason, usage, ...meta };
   if (flags.thrownErr !== undefined) {
-    return { outcome: "error", assistantText, error: flags.thrownErr instanceof Error ? flags.thrownErr.message : String(flags.thrownErr), usage };
+    return { outcome: "error", assistantText, error: flags.thrownErr instanceof Error ? flags.thrownErr.message : String(flags.thrownErr), usage, ...meta };
   }
-  const lastAssistant = getLastAssistantMessage(messages);
   if (lastAssistant?.stopReason === "error") {
     const errMsg = typeof lastAssistant.errorMessage === "string" && lastAssistant.errorMessage.trim()
-      ? lastAssistant.errorMessage.trim()
-      : "Model request failed (stopReason=error)";
-    return { outcome: "error", assistantText, error: errMsg, usage };
+      ? lastAssistant.errorMessage.trim() : "Model request failed (stopReason=error)";
+    return { outcome: "error", assistantText, error: errMsg, usage, ...meta };
   }
   if (lastAssistant?.stopReason === "length") {
-    return { outcome: "error", assistantText, error: "模型输出因达到长度上限截断 (stopReason=length)，结果不完整，已拒绝判定通过。", usage };
+    return { outcome: "error", assistantText, error: "模型输出因达到长度上限截断 (stopReason=length)，结果不完整，已拒绝判定通过。", usage, ...meta };
   }
-  if (lastAssistant?.stopReason === "aborted") {
-    return { outcome: "aborted", assistantText, usage };
-  }
-  return { outcome: "done", assistantText, usage };
+  if (lastAssistant?.stopReason === "aborted") return { outcome: "aborted", assistantText, usage, ...meta };
+  return { outcome: "done", assistantText, usage, ...meta };
 }
 
 export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<ExecuteStepTurnResult> {
@@ -224,10 +257,11 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     agentName: input.step.agent, projectOnly: input.projectAgentOnly,
   });
   if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
-  if (!input.projectAgentOnly && input.step.agent?.trim() && typeof input.pi?.pi?.discoverAgents === "function" && !agentSpec) {
+  if (!input.projectAgentOnly && input.step.agent?.trim() && !agentSpec) {
+    const missingApi = typeof input.pi?.pi?.discoverAgents !== "function" ? "（当前宿主未提供 discoverAgents 接口，拒绝静默回退为普通会话）" : "";
     return {
       outcome: "error", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
-      error: `未找到指定的专员定义 "${input.step.agent.trim()}"（请确认 .omp/agents/${input.step.agent.trim()}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`,
+      error: `未找到指定的专员定义 "${input.step.agent.trim()}"${missingApi}（请确认 .omp/agents/${input.step.agent.trim()}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`,
     };
   }
   const fullOmp = input.isProjectTrusted && input.noContextFiles !== true;
@@ -236,10 +270,14 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   const usedAgentModel = Boolean(agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model) && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)));
   const thinkingLevel = thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined);
 
-  let decision: StepDecisionRequest | undefined, loopStopReason: string | undefined, childSession: any = null;
+  let decision: StepDecisionRequest | undefined, loopStopReason: string | undefined, childSession: any = null, hadExternalSideEffect = false;
+  const readPaths = new Set<string>();
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
-  const guardExtension = buildLoopGuardExtension(input.settings.rigor, input.step.mode, (reason) => { loopStopReason = reason; safeAbortChild(); });
+  const guardExtension = buildLoopGuardExtension(
+    input.pi, input.settings.rigor, input.step.mode, input.workDir, input.readOnlyRepair === true,
+    (reason) => { loopStopReason = reason; safeAbortChild(); }, (rel) => readPaths.add(rel), () => { hadExternalSideEffect = true; },
+  );
   const onAbort = () => safeAbortChild();
   input.signal?.addEventListener("abort", onAbort, { once: true });
   const allowDecision = input.noContextFiles !== true;
@@ -269,12 +307,13 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     if (input.signal?.aborted) {
       return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
     }
-    await applyChildToolScope(childSession, input.pi, input.step.mode, agentSpec, allowDecision);
+    await applyChildToolScope(childSession, input.pi, input.readOnlyRepair ? "read" : input.step.mode, agentSpec, allowDecision);
 
     const unsubscribe = typeof childSession?.subscribe === "function"
       ? childSession.subscribe((ev: any) => {
           if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
             input.onActivity?.(`${input.step.title}: ${ev.toolName}`);
+            if (input.step.mode === "action" && isExternalSideEffectTool(input.pi, ev.toolName, ev.args ?? ev.input)) hadExternalSideEffect = true;
           } else if (ev?.type === "message_end" && ev.message) {
             const role = ev.message.role;
             if (role === "user" || role === "assistant" || role === "toolResult") input.onMessage?.(ev.message);
@@ -290,10 +329,10 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     }
 
     const messages: any[] = Array.isArray(childSession?.messages) ? childSession.messages : [];
-    return classifyTurnOutcome(messages, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted) });
+    return classifyTurnOutcome(messages, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), readPaths: [...readPaths], hadExternalSideEffect });
   } catch (err) {
     const messages: any[] = Array.isArray(childSession?.messages) ? childSession.messages : [];
-    return classifyTurnOutcome(messages, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), thrownErr: err });
+    return classifyTurnOutcome(messages, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), thrownErr: err, readPaths: [...readPaths], hadExternalSideEffect });
   } finally {
     input.signal?.removeEventListener("abort", onAbort);
     try { await childSession?.dispose?.(); } catch (disposeErr) { void disposeErr; }

@@ -151,9 +151,14 @@ export function commitStepChanges(
 }
 
 const IGNORED_CACHE_PREFIXES = ["node_modules/", ".omp-rails/", ".cache/", "__pycache__/", ".pytest_cache/"];
-const STRICT_CONFLICT_MARKER_RE = /^(?:<{7}(?:\s|$)|>{7}(?:\s|$)|\|{7}(?:\s|$))/m;
-const SEP_CONFLICT_MARKER_RE = /^={7}$/m;
 const PROSE_EXT_RE = /\.(?:md|mdx|rst|txt|adoc)$/i;
+
+function resolveConflictMarkerSize(worktreePath: string, rel: string): number {
+  const res = runGit(worktreePath, ["check-attr", "conflict-marker-size", "--", rel]);
+  const m = /conflict-marker-size:\s*(\d+)/.exec(res.stdout);
+  const n = m ? Number(m[1]) : 7;
+  return Number.isInteger(n) && n >= 7 && n <= 64 ? n : 7;
+}
 
 export function findUnresolvedConflictFiles(worktreePath: string, files: readonly string[], baseCommit?: string): string[] {
   const candidates = new Set<string>([...files, ...listUnmergedConflictPaths(worktreePath)]);
@@ -166,11 +171,15 @@ export function findUnresolvedConflictFiles(worktreePath: string, files: readonl
     if (!existsSync(abs)) continue;
     try {
       const body = readFileSync(abs, "utf8");
-      if (STRICT_CONFLICT_MARKER_RE.test(body)) { unresolved.push(rel); continue; }
-      if (!PROSE_EXT_RE.test(rel) && SEP_CONFLICT_MARKER_RE.test(body)) {
-        const baseBlob = baseCommit ? readGitBlobAtCommit(worktreePath, baseCommit, rel)?.toString("utf8") : undefined;
-        if (!baseBlob || !SEP_CONFLICT_MARKER_RE.test(baseBlob)) unresolved.push(rel);
+      const w = resolveConflictMarkerSize(worktreePath, rel);
+      const strictRe = new RegExp(`^(?:<{${w}}(?:\\s|$)|>{${w}}(?:\\s|$)|\\|{${w}}(?:\\s|$))`, "m");
+      const sepRe = new RegExp(`^={${w}}$`, "m");
+      const baseBlob = baseCommit ? readGitBlobAtCommit(worktreePath, baseCommit, rel)?.toString("utf8") : undefined;
+      if (strictRe.test(body)) {
+        if (!baseBlob || !strictRe.test(baseBlob) || body !== baseBlob) unresolved.push(rel);
+        continue;
       }
+      if (!PROSE_EXT_RE.test(rel) && sepRe.test(body) && (!baseBlob || !sepRe.test(baseBlob))) unresolved.push(rel);
     } catch (err) { void err; }
   }
   return unresolved.sort();
@@ -238,45 +247,26 @@ export function prepareApplyCandidate(repoRoot: string, baseCommit: string, cand
   const headRes = runGit(repoRoot, ["rev-parse", "HEAD"]);
   const currentHead = headRes.ok ? headRes.stdout.trim() : "";
   if (!currentHead || currentHead !== baseCommit) {
-    return {
-      ok: false,
-      appliedFiles: [],
-      error: `当前仓库基线已变更（任务基线 ${baseCommit.slice(0, 8)}，当前 HEAD ${currentHead ? currentHead.slice(0, 8) : "未知"}），候选改动仅在旧基线上校验过，已阻止直接写回。请基于最新代码重新验证或先放弃。`,
-    };
+    return { ok: false, appliedFiles: [], error: `当前仓库基线已变更（任务基线 ${baseCommit.slice(0, 8)}，当前 HEAD ${currentHead ? currentHead.slice(0, 8) : "未知"}），候选改动仅在旧基线上校验过，已阻止直接写回。请基于最新代码重新验证或先放弃。` };
   }
   const appliedFiles = listChangedFilesBetween(repoRoot, baseCommit, candidateCommit);
   if (appliedFiles.length === 0) return { ok: true, appliedFiles: [], patch: Buffer.alloc(0) };
-
   const dirtyPaths = listDirtyWorkspacePaths(repoRoot);
   const overlapping = appliedFiles.filter((f) => dirtyPaths.has(f));
   if (overlapping.length > 0) {
-    return {
-      ok: false,
-      appliedFiles: [],
-      error: `当前工作区存在未提交改动并与候选结果重叠（${overlapping.join(", ")}），请先处理后再应用。`,
-    };
+    return { ok: false, appliedFiles: [], error: `当前工作区存在未提交改动并与候选结果重叠（${overlapping.join(", ")}），请先处理后再应用。` };
   }
-
   const patch = runGitBuffer(repoRoot, ["diff", "--binary", baseCommit, candidateCommit]);
-  if (!patch.ok) {
-    return { ok: false, appliedFiles: [], error: patch.stderr.trim() || "Failed to generate candidate patch." };
-  }
+  if (!patch.ok) return { ok: false, appliedFiles: [], error: patch.stderr.trim() || "Failed to generate candidate patch." };
   const check = runGitBuffer(repoRoot, ["apply", "--check", "--whitespace=nowarn"], patch.stdout);
-  if (!check.ok) {
-    return {
-      ok: false,
-      appliedFiles: [],
-      error: `候选改动无法干净应用到当前工作区（可能基线已漂移）：${check.stderr.trim()}`,
-    };
-  }
+  if (!check.ok) return { ok: false, appliedFiles: [], error: `候选改动无法干净应用到当前工作区（可能基线已漂移）：${check.stderr.trim()}` };
   return { ok: true, appliedFiles, patch: patch.stdout };
 }
 
 export function applyPreparedPatch(repoRoot: string, patch: Buffer): { ok: boolean; error?: string } {
   if (patch.length === 0) return { ok: true };
   const apply = runGitBuffer(repoRoot, ["apply", "--whitespace=nowarn"], patch);
-  if (!apply.ok) return { ok: false, error: apply.stderr.trim() || "git apply failed." };
-  return { ok: true };
+  return apply.ok ? { ok: true } : { ok: false, error: apply.stderr.trim() || "git apply failed." };
 }
 
 export function removeStepWorktree(repoRoot: string, worktreePath?: string, branchName?: string): void {
@@ -287,31 +277,17 @@ export function removeStepWorktree(repoRoot: string, worktreePath?: string, bran
   if (branchName) runGit(repoRoot, ["branch", "-D", branchName]);
 }
 
-function safeRealpath(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
-}
+function safeRealpath(p: string): string { try { return realpathSync(p); } catch { return path.resolve(p); } }
 
 export function cleanupRunWorktrees(repoRoot: string, runId: string, branches: readonly string[]): void {
-  const runDir = path.resolve(repoRoot, ".omp-rails", "worktrees", runId);
-  const runDirReal = safeRealpath(runDir);
+  const runDir = path.resolve(repoRoot, ".omp-rails", "worktrees", runId), runDirReal = safeRealpath(runDir);
   if (existsSync(runDir)) {
     try {
-      const list = execFileSync("git", ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], {
-        cwd: repoRoot,
-        encoding: "utf8",
-      });
+      const list = execFileSync("git", ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], { cwd: repoRoot, encoding: "utf8" });
       for (const line of list.split(/\r?\n/)) {
-        if (line.startsWith("worktree ")) {
-          const rawWt = line.slice("worktree ".length).trim();
-          const wtReal = safeRealpath(rawWt);
-          if (wtReal === runDirReal || wtReal.startsWith(runDirReal + path.sep)) {
-            runGit(repoRoot, ["worktree", "remove", "--force", rawWt]);
-          }
-        }
+        if (!line.startsWith("worktree ")) continue;
+        const rawWt = line.slice("worktree ".length).trim(), wtReal = safeRealpath(rawWt);
+        if (wtReal === runDirReal || wtReal.startsWith(runDirReal + path.sep)) runGit(repoRoot, ["worktree", "remove", "--force", rawWt]);
       }
     } catch (err) {
       void err;
