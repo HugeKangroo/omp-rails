@@ -4,7 +4,7 @@ import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { formatBudgetPauseQuestion, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
-import { inspectGitRepo } from "../runner/worktree.ts";
+import { probeWorkspace } from "../runner/workspace-driver.ts";
 import { formatFileList, resolveVerifiedBudgetAnswer } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
@@ -51,7 +51,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
       ["read", "action", "write"],
       "'read' for static read-only analysis (no bash/eval; supports need_decision); "
       + "'action' for full OMP native tools (browser/eval, MCP, LSP, bash, skills) without local file edits (non-Git ok & need_decision); "
-      + "'write' for isolated local file edits (requires Git worktree).",
+      + "'write' for isolated local file edits (Git worktree in Git repos, OS-native CoW isolation in non-Git directories).",
     ),
     dependsOn: kit.arr(kit.str(), "Upstream step ids that must finish first."),
     join: kit.en(["all", "first_pass"], "Join rule when dependsOn has multiple steps (default 'all')."),
@@ -175,7 +175,8 @@ function buildDagRunTool(
     description: "Start a background isolated task plan (Agent Hub) with deterministic verification & blind review — required for multi-step research/cross-checks (investigate/swarm_explore), external/browser/MCP work (action), multi-file edits, bugfixes, refactors, or protected docs (implement/refactor).",
     parameters: kit.obj({
       goal: kit.str("Clear overall task goal."),
-      template: kit.en(TEMPLATE_NAMES, "Optional preset template: implement, action, investigate, refactor, or swarm_explore (defaults to implement in Git repos, action in non-Git dirs)."),
+      template: kit.en(TEMPLATE_NAMES, "Optional preset template: implement, action, investigate, refactor, or swarm_explore (defaults to implement when workspace supports isolated writes, else action)."),
+      scopeDir: kit.str("Optional relative subdirectory to narrow isolation scope in huge asset/media folders."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template when provided)."),
       acceptance: kit.arr(kit.str(), "Optional plan-level acceptance criteria & non-negotiable constraints (attached to terminal deliverables, inherited by extended deliverables, and triggers blind review)."),
@@ -201,8 +202,9 @@ function buildDagRunTool(
       const parsedBranchMode = parseEnumParam(params?.branchMode, ["read", "action"] as const, " branchMode");
       if (!parsedBranchMode.ok) return textResult(`错误：${parsedBranchMode.error}`);
 
-      const repoInfo = inspectGitRepo(cwd);
-      const defaultTemplate: TemplateName = repoInfo.isGit && repoInfo.headSha ? "implement" : "action";
+      const scopeDir = typeof params?.scopeDir === "string" && params.scopeDir.trim() ? params.scopeDir.trim() : undefined;
+      const probe = probeWorkspace(cwd, scopeDir);
+      const defaultTemplate: TemplateName = probe.canWrite ? "implement" : "action";
       const template = parsedSteps.steps ? undefined : (parsedTemplate.value ?? defaultTemplate);
       const acceptance = cleanStringList(params?.acceptance);
       const verify = cleanStringList(params?.verify);
@@ -217,7 +219,7 @@ function buildDagRunTool(
               branchMode: parsedBranchMode.value, retryable,
             });
         const run = deps.getScheduler(cwd).startRun({
-          cwd, launchCwd: cwd, goal, context, acceptance, template, steps,
+          cwd, launchCwd: cwd, scopeDir, goal, context, acceptance, template, steps,
           runtime: buildRuntime(deps, ctx, settings, isTrusted, decisionTurns),
         });
         const asyncHint = run.status === "running" || run.status === "verifying"

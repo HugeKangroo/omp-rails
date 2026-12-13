@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { createAssistDelegationGuard, extractDirectWritePaths } from "./core/assist-guard.ts";
 import { findProjectSpecPath, isPathSensitiveInDir } from "./core/doc-governance.ts";
 import {
   auditProjectKnowledge, auditProjectKnowledgeCached, formatKnowledgeAuditReport,
@@ -7,67 +8,16 @@ import {
 } from "./core/knowledge-audit.ts";
 import { normalizeRelPath } from "./core/paths.ts";
 import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
-import { isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "./core/tool-observation.ts";
 import type { RailsSettings } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
 import { formatReadOnlyDagSummary, syncHostStatusUi } from "./host/status-ui.ts";
 import { registerHarnessTools } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
 import { isRecursiveExtensionReentry } from "./runner/step-executor.ts";
+import { probeWorkspace } from "./runner/workspace-driver.ts";
 import { inspectGitRepo } from "./runner/worktree.ts";
 
 const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
-const HARNESS_CLI_RE = /^\s*(?:dag_run|dag_control|dag_apply|project_audit)\b/;
-const COORD_NUDGE_TAG = "[omp-rails coordinator]";
-
-function appendCoordinatorNotice(content: unknown, notice: string): unknown[] | undefined {
-  if (typeof content === "string") {
-    return content.includes(COORD_NUDGE_TAG) ? undefined : [{ type: "text", text: content }, { type: "text", text: notice }];
-  }
-  if (!Array.isArray(content)) return undefined;
-  const last = content.at(-1) as { text?: unknown } | undefined;
-  if (typeof last?.text === "string" && last.text.includes(COORD_NUDGE_TAG)) return undefined;
-  return [...content, { type: "text", text: notice }];
-}
-
-function formatAssistNudgeNotice(escalate: boolean, editedCount: number, substantiveCalls: number): string {
-  const reason = editedCount >= 2 && !escalate ? `直接修改了 ${editedCount} 个本地文件` : `连续执行了 ${substantiveCalls} 次实质工具调用`;
-  if (escalate) {
-    return `⚠️ ${COORD_NUDGE_TAG} 再次提醒：你仍在主会话${reason}！后台 dag_run 完整继承联网搜索、浏览器、MCP 与项目技能；`
-      + '请立即停止在主会话代办，立刻把剩余核验与综合派入 dag_run（不改仓库跑脚本可设 mode="action", retryable=true）。';
-  }
-  return `${COORD_NUDGE_TAG} 你正在主会话${reason}（无流程编排与零历史盲审，且会膨胀主上下文）；`
-    + '后台步骤完整继承联网、浏览器、MCP 与技能，请优先派入 dag_run（研究/不改仓库跑脚本可用 mode="action", retryable=true）并附 acceptance。';
-}
-
-function isHarnessToolCall(toolName: string, ev: any): boolean {
-  if (HARNESS_TOOL_SET.has(toolName)) return true;
-  return toolName === "bash" && typeof ev?.input?.command === "string" && HARNESS_CLI_RE.test(ev.input.command);
-}
-
-function createAssistDelegationTracker(pi: any) {
-  let turnKey = "", usedHarness = false, nudgeCount = 0, totalCalls = 0, substantiveCalls = 0;
-  const editedPaths = new Set<string>();
-  return (currentTurnKey: string, ev: any, cwd: string): { content: unknown[] } | undefined => {
-    if (turnKey !== currentTurnKey) { turnKey = currentTurnKey; usedHarness = false; nudgeCount = 0; totalCalls = 0; substantiveCalls = 0; editedPaths.clear(); }
-    const toolName = String(ev?.toolName ?? "");
-    if (!toolName || isHarnessToolCall(toolName, ev)) { if (toolName) usedHarness = true; return undefined; }
-    const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
-    if (usedHarness || ev?.isError === true || isUnexecutedToolResult(details)) return undefined;
-    const low = toolName.toLowerCase();
-    totalCalls += 1;
-    const isMut = LOCAL_FILE_MUTATE_TOOLS.has(low);
-    if (isMut) for (const p of extractDirectWritePaths(ev)) editedPaths.add(path.resolve(cwd, p));
-    const isSub = isMut || !isHostReadOnlyTool(pi, toolName) || low === "web_search";
-    if (isSub) substantiveCalls += 1;
-    const firstHit = nudgeCount === 0 && (editedPaths.size >= 2 || substantiveCalls >= 6 || (totalCalls >= 14 && substantiveCalls >= 2));
-    const escalateHit = nudgeCount >= 1 && isSub && substantiveCalls >= 12 && substantiveCalls % 6 === 0;
-    if (!firstHit && !escalateHit) return undefined;
-    nudgeCount += 1;
-    const next = appendCoordinatorNotice(ev?.content, formatAssistNudgeNotice(escalateHit, editedPaths.size, substantiveCalls));
-    return next ? { content: next } : undefined;
-  };
-}
 
 function resolveProjectTrust(ctx: any, cwd: string): boolean {
   const raw = ctx?.isProjectTrusted;
@@ -80,28 +30,6 @@ function sameToolSet(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
   const setA = new Set(a);
   return setA.size === b.length && b.every((item) => setA.has(item));
-}
-
-function extractDirectWritePaths(ev: any): string[] {
-  const inp = ev?.input;
-  if (!inp || typeof inp !== "object") return [];
-  const out = new Set<string>();
-  const add = (raw: unknown): void => {
-    if (typeof raw !== "string") return;
-    const cleaned = raw.trim().replace(/^["']|["']$/g, "");
-    if (cleaned && cleaned !== "/dev/null") out.add(cleaned);
-  };
-  add(inp.path);
-  add(inp.file_path);
-  for (const list of [inp.paths, inp.files]) if (Array.isArray(list)) for (const p of list) add(p);
-  for (const blob of [inp.input, inp.patch, inp.diff]) {
-    if (typeof blob !== "string") continue;
-    for (const m of blob.matchAll(/^@@:(?:open|create|delete|move|rename|write)\s+(.+)$/gm)) {
-      for (const seg of m[1]!.split(/\s*->\s*/)) add(seg);
-    }
-    for (const m of blob.matchAll(/^\*\*\*\s+(?:Update|Add|Delete|Move to)\s+File:\s+(.+)$/gm)) add(m[1]);
-  }
-  return [...out];
 }
 
 function guardAssistSensitiveWrite(pi: any, ev: any, cwd: string, repoRoot: string): { block: true; reason: string } | undefined {
@@ -120,7 +48,7 @@ function guardAssistSensitiveWrite(pi: any, ev: any, cwd: string, repoRoot: stri
   if (blocked.length === 0) return undefined;
   return {
     block: true,
-    reason: `受保护的规范/需求/技能文件 (${blocked.join(", ")}) 不能在主会话直接修改，必须经后台隔离流水线并预览确认（独立 Git worktree 隔离执行，保留既有未提交改动）。请改用 dag_run（bash 中可直接执行：dag_run -j '{"goal":"...","template":"implement"}'），完成后用 dag_apply -j '{"action":"preview"}' 给用户确认；切勿改用 bash 直接覆写文件。`,
+    reason: `受保护的规范/需求/技能文件 (${blocked.join(", ")}) 不能在主会话直接修改，必须经后台隔离流水线并预览确认。请改用 dag_run（bash 中可直接执行：dag_run -j '{"goal":"...","template":"implement"}'），完成后用 dag_apply -j '{"action":"preview"}' 给用户确认；切勿改用 bash 直接覆写文件。`,
   };
 }
 
@@ -207,7 +135,16 @@ export default function railsExtension(pi: any): void {
   const shownMaintenanceHints = new Map<string, string>();
   const gitRootCache = new Map<string, string>();
   const toolSurface = createToolSurfaceManager(pi);
-  const trackAssistDelegation = createAssistDelegationTracker(pi);
+  const assistGuard = createAssistDelegationGuard(pi);
+  const canWriteCache = new Map<string, boolean>();
+  const canWriteInDir = (cwd: string): boolean => {
+    const abs = path.resolve(cwd);
+    const hit = canWriteCache.get(abs);
+    if (hit !== undefined) return hit;
+    const ok = probeWorkspace(abs).canWrite;
+    canWriteCache.set(abs, ok);
+    return ok;
+  };
   let humanTurn = 0;
   let lastHumanPromptAt = 0;
   let sessionEpoch = 0;
@@ -259,14 +196,17 @@ export default function railsExtension(pi: any): void {
     if (settings.mode === "off") return undefined;
     const waitBlock = guardActiveRunWaitPoll(ev, getScheduler(cwd));
     if (waitBlock) return waitBlock;
-    return settings.mode === "assist" ? guardAssistSensitiveWrite(pi, ev, cwd, resolveRepoKey(cwd)) : undefined;
+    if (settings.mode !== "assist") return undefined;
+    const sensBlock = guardAssistSensitiveWrite(pi, ev, cwd, resolveRepoKey(cwd));
+    if (sensBlock) return sensBlock;
+    return assistGuard.beforeToolCall(`${sessionEpoch}:${humanTurn}`, ev, cwd, canWriteInDir(cwd));
   });
 
   pi.on("tool_result", (ev: any, ctx: any) => {
     const cwd = ctx?.cwd ?? process.cwd();
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     if (settings.mode !== "assist") return undefined;
-    return trackAssistDelegation(`${sessionEpoch}:${humanTurn}`, ev, cwd);
+    return assistGuard.afterToolResult(`${sessionEpoch}:${humanTurn}`, ev, cwd, canWriteInDir(cwd));
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {

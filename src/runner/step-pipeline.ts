@@ -12,21 +12,21 @@ import {
   type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime, type StepGateOutcome,
 } from "./step-verify.ts";
 import {
-  createStepWorktree, listIgnoredUntrackedFiles, listUnmergedConflictPaths,
-  mergeCommitsIntoWorktree, removeStepWorktree,
-} from "./worktree.ts";
+  createStepWorkspace, listWorkspaceIgnoredFiles, listWorkspaceUnmergedPaths,
+  mergeWorkspaceSnapshots, removeWorkspaceHandle, resolveRunTargetDir,
+} from "./workspace-driver.ts";
 
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime };
 
 function prepareNonWriteWorkDir(run: RunState, step: StepState): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
   const up = collectUpstreamWriteSteps(step, run.steps);
-  if (up.length === 0) return { ok: true, workDir: run.cwd };
+  if (up.length === 0) return { ok: true, workDir: resolveRunTargetDir(run) };
   if (up.length === 1 && step.mode === "read" && up[0]?.worktreePath && existsSync(up[0].worktreePath)) return { ok: true, workDir: up[0].worktreePath };
   if (step.worktreePath && existsSync(step.worktreePath)) return { ok: true, workDir: step.worktreePath };
-  const wt = createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId: step.id, baseCommit: up[0]!.commitSha! });
+  const wt = createStepWorkspace(run, step.id, up[0]!.commitSha!);
   if (up.length > 1) {
-    const merged = mergeCommitsIntoWorktree(wt.worktreePath, up.slice(1).map((u) => u.commitSha!));
-    if (!merged.ok) { removeStepWorktree(run.cwd, wt.worktreePath, wt.branchName); return { ok: false, workDir: run.cwd, error: merged.error, conflictFiles: merged.conflictFiles }; }
+    const merged = mergeWorkspaceSnapshots(run, wt.worktreePath, run.baseCommit!, up.slice(1).map((u) => u.commitSha!));
+    if (!merged.ok) { removeWorkspaceHandle(run, wt.worktreePath, wt.branchName); return { ok: false, workDir: run.cwd, error: merged.error, conflictFiles: merged.conflictFiles }; }
     step.baseCommit = merged.headSha ?? wt.baseCommit;
   } else step.baseCommit = wt.baseCommit;
   step.worktreePath = wt.worktreePath; step.branchName = wt.branchName;
@@ -37,9 +37,9 @@ export function prepareStepWorkDir(
   run: RunState,
   step: StepState,
 ): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
-  if (!run.isGitRepo || !run.baseCommit) {
-    if (step.mode !== "write") return { ok: true, workDir: run.cwd };
-    return { ok: false, workDir: run.cwd, error: "当前目录不是已初始化首个提交的 Git 仓库，隔离写步骤已阻断（mode='read' 只读调研与 mode='action' 外部工具执行不受影响）。" };
+  if (!run.baseCommit || (!run.isGitRepo && !run.workspaceCacheDir)) {
+    if (step.mode !== "write") return { ok: true, workDir: resolveRunTargetDir(run) };
+    return { ok: false, workDir: run.cwd, error: "当前目录未初始化隔离写工作区，隔离写步骤已阻断（mode='read' 与 mode='action' 不受影响）。" };
   }
   if (step.mode !== "write") return prepareNonWriteWorkDir(run, step);
   if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
@@ -47,18 +47,20 @@ export function prepareStepWorkDir(
   }
   const upstreamWrites = collectUpstreamWriteSteps(step, run.steps);
   const baseSha = upstreamWrites[0]?.commitSha ?? run.baseCommit;
-  const wt = createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId: step.id, baseCommit: baseSha });
+  const wt = createStepWorkspace(run, step.id, baseSha);
   step.worktreePath = wt.worktreePath;
   step.branchName = wt.branchName;
   step.baseCommit = wt.baseCommit;
   if (upstreamWrites.length > 1) {
     if (step.allowConflictWorktree && upstreamWrites.length > 2) {
-      removeStepWorktree(run.cwd, wt.worktreePath, wt.branchName);
+      removeWorkspaceHandle(run, wt.worktreePath, wt.branchName);
       step.worktreePath = undefined; step.branchName = undefined; step.baseCommit = undefined;
       return { ok: false, workDir: run.cwd, error: "冲突解决步骤一次最多合并 2 个冲突上游分支，请分步合并。" };
     }
-    const merged = mergeCommitsIntoWorktree(
+    const merged = mergeWorkspaceSnapshots(
+      run,
       wt.worktreePath,
+      run.baseCommit,
       upstreamWrites.slice(1).map((u) => u.commitSha!),
       { keepConflicts: step.allowConflictWorktree === true },
     );
@@ -67,7 +69,7 @@ export function prepareStepWorkDir(
         step.conflictFiles = merged.conflictFiles;
         return { ok: true, workDir: wt.worktreePath };
       }
-      removeStepWorktree(run.cwd, wt.worktreePath, wt.branchName);
+      removeWorkspaceHandle(run, wt.worktreePath, wt.branchName);
       step.worktreePath = undefined; step.branchName = undefined; step.baseCommit = undefined;
       return { ok: false, workDir: run.cwd, error: merged.error, conflictFiles: merged.conflictFiles };
     }
@@ -220,7 +222,7 @@ export async function runStepPipeline(input: {
   const maxAttempts = hasGate ? policy.maxRepairRounds + 1 : 1;
   const upstreamSummaries = collectUpstreamDeliverables(run, step);
   if (step.mode === "write" && step.baselineIgnoredFiles === undefined) {
-    step.baselineIgnoredFiles = listIgnoredUntrackedFiles(workDir);
+    step.baselineIgnoredFiles = listWorkspaceIgnoredFiles(run, workDir);
   }
   const baselineIgnored = new Set<string>(step.baselineIgnoredFiles ?? []);
   let repairFeedback: string | undefined;
@@ -235,7 +237,7 @@ export async function runStepPipeline(input: {
     if (step.mode === "write") step.verifiedCommitSha = undefined;
     const preConflictFps = new Map<string, FileFingerprint>();
     if (step.mode === "write") {
-      for (const rel of listUnmergedConflictPaths(workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
+      for (const rel of listWorkspaceUnmergedPaths(run, workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
     }
     const readOnlyRepair = step.mode === "action" && step.hadExternalSideEffect === true && step.retryable !== true;
     if (step.mode === "action") persist();

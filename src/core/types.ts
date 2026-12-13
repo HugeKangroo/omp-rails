@@ -6,6 +6,7 @@ export const TEMPLATE_NAMES = ["implement", "action", "investigate", "refactor",
 export type TemplateName = (typeof TEMPLATE_NAMES)[number];
 
 export type StepMode = "read" | "action" | "write";
+export type WorkspaceDriverKind = "git" | "native_cow";
 export type JoinPolicy = "all" | "first_pass";
 export type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
 export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
@@ -109,6 +110,10 @@ export interface RunState {
   acceptance?: string[];
   template?: TemplateName;
   isGitRepo: boolean;
+  workspaceDriver?: WorkspaceDriverKind;
+  workspaceCacheDir?: string;
+  scopeDir?: string;
+  isCowVolume?: boolean;
   baseCommit?: string;
   candidateCommit?: string;
   verifiedCandidateCommit?: string;

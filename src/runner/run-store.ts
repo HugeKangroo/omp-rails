@@ -6,11 +6,11 @@ import {
   buildDagSteps, collectTerminalWriteSteps, extendDagSteps, findSupersededSiblings,
   isStepUnsatisfiable, projectRunStatus, selectFirstPassWinner,
 } from "../core/dag-graph.ts";
-import type { RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName } from "../core/types.ts";
+import type { RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import {
   isRunActive, isRunOwnerAlive, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE,
 } from "./run-lock.ts";
-import { cleanupRunWorktrees, removeStepWorktree } from "./worktree.ts";
+import { cleanupRunWorkspaces, removeWorkspaceHandle } from "./workspace-driver.ts";
 
 export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun,
@@ -59,7 +59,7 @@ export function offloadStepSummary(run: RunState, step: StepState, text: string)
 
 export function cleanupPriorRunArtifacts(prior: RunState | null): void {
   if (!prior || !SAFE_RUN_ID_RE.test(prior.runId) || !prior.cwd) return;
-  if (prior.isGitRepo) cleanupRunWorktrees(prior.cwd, prior.runId, collectRunBranches(prior));
+  cleanupRunWorkspaces(prior, collectRunBranches(prior));
   rmSync(path.join(prior.cwd, ".omp-rails", "reports", prior.runId), { recursive: true, force: true });
 }
 
@@ -80,7 +80,7 @@ export function computeSuggestedBudgetCap(run: RunState): number {
 }
 
 export function normalizeHydratedRun(loaded: RunState): RunState {
-  const hasTerminalWrites = loaded.isGitRepo && collectTerminalWriteSteps(loaded.steps).length > 0;
+  const hasTerminalWrites = Boolean(loaded.baseCommit) && collectTerminalWriteSteps(loaded.steps).length > 0;
   if (loaded.status === "ready_to_apply" && hasTerminalWrites && !isCandidateVerified(loaded)) {
     loaded.verifiedCandidateCommit = undefined; loaded.status = "paused"; return loaded;
   }
@@ -101,18 +101,24 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
 }
 
 export function createInitialRunState(params: {
-  repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
+  runId?: string; repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
+  workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
   goal: string; context?: string; acceptance?: readonly string[]; template?: TemplateName; steps: readonly StepInput[]; settings: RailsSettings;
 }): RunState {
   const now = Date.now();
   const planAcceptance = params.acceptance?.map((a) => a.trim()).filter(Boolean);
   return {
     schemaVersion: RUN_SCHEMA_VERSION, revision: 0, ownerPid: process.pid,
-    runId: `run-${randomUUID().slice(0, 8)}`, cwd: params.repoRoot, launchCwd: params.launchCwd, goal: params.goal.trim(),
+    runId: params.runId ?? `run-${randomUUID().slice(0, 8)}`, cwd: params.repoRoot, launchCwd: params.launchCwd, goal: params.goal.trim(),
     ...(params.context?.trim() ? { context: params.context.trim() } : {}),
     ...(planAcceptance?.length ? { acceptance: [...new Set(planAcceptance)] } : {}),
     ...(params.template ? { template: params.template } : {}),
-    isGitRepo: params.isGitRepo, ...(params.baseCommit ? { baseCommit: params.baseCommit } : {}),
+    isGitRepo: params.isGitRepo,
+    ...(params.workspaceDriver ? { workspaceDriver: params.workspaceDriver } : {}),
+    ...(params.workspaceCacheDir ? { workspaceCacheDir: params.workspaceCacheDir } : {}),
+    ...(params.scopeDir ? { scopeDir: params.scopeDir } : {}),
+    ...(typeof params.isCowVolume === "boolean" ? { isCowVolume: params.isCowVolume } : {}),
+    ...(params.baseCommit ? { baseCommit: params.baseCommit } : {}),
     status: "running", steps: buildDagSteps(params.steps), spentUsd: 0, maxCostUsd: params.settings.maxCostUsd,
     rigor: params.settings.rigor, createdAt: now, updatedAt: now,
   };
@@ -196,8 +202,8 @@ export function appendExtendedSteps(run: RunState, additions: readonly StepInput
     }
   }
   if (hadConflictError) markConflictResolveSteps(run, prevCount);
-  if (run.isGitRepo && run.status !== "verifying" && run.candidateBranch?.includes("/_internal/")) {
-    removeStepWorktree(run.cwd, run.candidateWorktree, run.candidateBranch);
+  if (run.status !== "verifying" && run.candidateBranch?.includes("_internal/")) {
+    removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
   }
   clearRunCandidate(run); run.error = undefined; run.ownerPid = process.pid; run.status = "running";
 }
@@ -272,7 +278,7 @@ export function applyStepDecisionAnswer(run: RunState, target: StepState, answer
 }
 
 export const needsCandidateVerificationOrRebuild = (run: RunState, expectedConfigHash?: string): boolean =>
-  run.isGitRepo && !run.steps.some((s) => s.status === "running" || s.status === "pending" || s.status === "paused" || s.status === "waiting_decision")
+  Boolean(run.baseCommit) && !run.steps.some((s) => s.status === "running" || s.status === "pending" || s.status === "paused" || s.status === "waiting_decision")
   && collectTerminalWriteSteps(run.steps).length > 0 && !isCandidateVerified(run, expectedConfigHash);
 
 export function collectRunUnverifiedNotes(run: RunState): string[] {
@@ -287,7 +293,7 @@ export function collectRunUnverifiedNotes(run: RunState): string[] {
 }
 
 export function resolveDisplayArtifactPaths(run: RunState, step: StepState, paths: readonly string[]): string[] {
-  if (!run.isGitRepo || run.status === "applied" || run.status === "completed") return [...paths];
+  if (!run.baseCommit || run.status === "applied" || run.status === "completed") return [...paths];
   const base = (run.candidateWorktree && existsSync(run.candidateWorktree)) ? run.candidateWorktree : (step.worktreePath && existsSync(step.worktreePath) ? step.worktreePath : "");
   if (!base) return [...paths];
   return paths.map((p) => { const abs = path.join(base, p); return existsSync(abs) ? `${p} (${abs})` : p; });
@@ -314,11 +320,10 @@ export const isRunTerminalOrStale = (current: RunState | null, expected: RunStat
   current !== expected || expected.status === "cancelled" || expected.status === "applied" || expected.status === "applying" || expected.status === "apply_failed" || expected.status === "completed";
 
 export function formatNonGitWriteBlockMsg(mode?: string): string {
-  const base = "当前目录不是已初始化首个提交的 Git 仓库，为防误删或无法可靠撤回，隔离写流水线暂不支持直接写入（若仅需浏览器/MCP/外部工具执行而不改本地文件，请改用 mode='action'；纯只读调研用 mode='read'，均不受非 Git 限制）。";
-  if (mode === "strict_coordinator") {
-    return `${base}当前处于严格总控模式（主会话只读），如需改本地文件请先询问用户：① 是否先检查大文件/.env/嵌套 .git 后初始化 Git 并做首个提交再重新派工；② 或在 /settings 中切换为 assist/off 模式后再直接修改。`;
-  }
-  return `${base}如需改本地文件请先询问用户：① 是否先检查大文件/.env/嵌套 .git 后初始化 Git 并做首个提交，再重新派工；② 或不建 Git、直接在主会话用原生工具修改（受保护规范文件除外）。`;
+  const base = "当前目录受隔离护栏限制，暂不可启用本地隔离写（如根目录/家目录/超限大目录；mode='read' 与 mode='action' 不受影响）。";
+  return mode === "strict_coordinator"
+    ? `${base}请切入具体任务子目录或通过 dag_run(scopeDir=...) 缩小隔离范围。`
+    : `${base}请切入具体任务子目录、传 scopeDir 缩小隔离范围，或按需直接在主会话操作。`;
 }
 export const NON_GIT_WRITE_BLOCK_MSG = formatNonGitWriteBlockMsg("assist");
 

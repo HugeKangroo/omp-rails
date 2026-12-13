@@ -304,31 +304,64 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       };
 
       const sWriteNg = new DagScheduler();
-      expect(() => sWriteNg.startRun({
-        cwd: dir, goal: "Write in non-git",
-        steps: [{ id: "edit", title: "Edit", goal: "Edit notes", mode: "write" }],
-        runtime: roRuntime,
-      })).toThrow(/不是已初始化首个提交的 Git 仓库/);
+      sWriteNg.startRun({
+        cwd: dir, goal: "Write in non-git via NativeCoW",
+        steps: [{ id: "edit", title: "Edit", goal: "Edit notes", mode: "write", review: false }],
+        runtime: {
+          ...roRuntime,
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "notes.md"), "updated-in-cow\n");
+            return { outcome: "done" as const, assistantText: "Updated notes", usage: { inputTokens: 3, outputTokens: 3, costUsd: 0 } };
+          },
+        },
+      });
+      await sWriteNg.waitForIdle();
+      expect(sWriteNg.getRun()!.workspaceDriver).toBe("native_cow");
+      expect(sWriteNg.getRun()!.status).toBe("ready_to_apply");
+      expect(existsSync(path.join(dir, ".git"))).toBe(false);
+      expect(readFileSync(path.join(dir, "notes.md"), "utf8")).toBe("initial\n");
+      expect(sWriteNg.applyChanges().ok).toBe(true);
+      expect(readFileSync(path.join(dir, "notes.md"), "utf8")).toBe("updated-in-cow\n");
+      expect(sWriteNg.undoLastApply(dir).ok).toBe(true);
       expect(readFileSync(path.join(dir, "notes.md"), "utf8")).toBe("initial\n");
 
       const sEmptyGit = new DagScheduler();
-      expect(() => sEmptyGit.startRun({
-        cwd: emptyGit, goal: "Write in zero-commit git",
-        steps: [{ id: "edit", title: "Edit", goal: "Edit", mode: "write" }],
-        runtime: roRuntime,
-      })).toThrow(/不是已初始化首个提交的 Git 仓库/);
+      sEmptyGit.startRun({
+        cwd: emptyGit, goal: "Write in zero-commit git via NativeCoW",
+        steps: [{ id: "edit", title: "Edit", goal: "Edit", mode: "write", review: false }],
+        runtime: {
+          ...roRuntime,
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "hello.txt"), "hi\n");
+            return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 2, outputTokens: 2, costUsd: 0 } };
+          },
+        },
+      });
+      await sEmptyGit.waitForIdle();
+      expect(sEmptyGit.getRun()!.workspaceDriver).toBe("native_cow");
+      expect(sEmptyGit.getRun()!.status).toBe("ready_to_apply");
+      await sEmptyGit.discardRun();
 
       const sReadNg = new DagScheduler();
       sReadNg.startRun({
-        cwd: dir, goal: "Read-only survey in non-git",
+        cwd: dir, goal: "Read-only survey in non-git then extend write",
         steps: [{ id: "inv", title: "Survey", goal: "Inspect notes.md", mode: "read" }],
         runtime: roRuntime,
       });
       await sReadNg.waitForIdle();
       expect(sReadNg.getRun()!.isGitRepo).toBe(false);
       expect(sReadNg.getRun()!.status).toBe("completed");
-      expect(() => sReadNg.extendRun([{ id: "w", title: "Write", goal: "Edit", mode: "write", dependsOn: ["inv"] }], roRuntime))
-        .toThrow(/不是已初始化首个提交的 Git 仓库/);
+      sReadNg.extendRun([{ id: "w", title: "Write", goal: "Edit", mode: "write", dependsOn: ["inv"], review: false }], {
+        ...roRuntime,
+        executeTurn: async ({ workDir }) => {
+          writeFileSync(path.join(workDir, "notes.md"), "extended-cow\n");
+          return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 2, outputTokens: 2, costUsd: 0 } };
+        },
+      });
+      await sReadNg.waitForIdle();
+      expect(sReadNg.getRun()!.workspaceDriver).toBe("native_cow");
+      expect(sReadNg.getRun()!.status).toBe("ready_to_apply");
+      await sReadNg.discardRun();
 
       // D02: Fingerprint-safe undo blocks overwriting human post-apply edits (both modified & newly added files):
       const sUndo = new DagScheduler();
@@ -1130,7 +1163,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       sV03.extendRun([{ id: "fix", title: "Fix", goal: "Resolve", mode: "write", dependsOn: ["c1", "c2"], review: false }], rtV03);
       await sV03.waitForIdle();
       expect(sV03.getRun()!.status).toBe("failed");
-      expect(sV03.getRun()!.steps.find((s) => s.id === "fix")?.error).toContain("未解决的 Git 冲突标记");
+      expect(sV03.getRun()!.steps.find((s) => s.id === "fix")?.error).toContain("未解决的冲突标记");
       await sV03.cancelRun();
 
       // V04: Verify command that mutates worktree files and exits 0 is caught & blocked:
@@ -1972,19 +2005,20 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sP2Bgt.getRun()!.budgetPaused).toBeFalsy();
       await sP2Bgt.discardRun();
 
-      // P2-2: Non-Git write block in strict_coordinator does NOT suggest editing directly in read-only main session:
+      // P2-2: Guardrailed home-dir write block in strict_coordinator does NOT suggest editing directly in read-only main session:
+      const { homedir } = await import("node:os");
       const sStrictNg = new DagScheduler();
       let strictErr = "";
       try {
         sStrictNg.startRun({
-          cwd: nonGitDir, goal: "Edit",
+          cwd: homedir(), goal: "Edit",
           steps: [{ id: "w", title: "W", goal: "Write", mode: "write" }],
           runtime: { isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, mode: "strict_coordinator" } },
         });
       } catch (err) {
         strictErr = err instanceof Error ? err.message : String(err);
       }
-      expect(strictErr).toContain("严格总控模式");
+      expect(strictErr).toContain("家目录");
       expect(strictErr).not.toContain("直接在主会话用原生工具修改");
     } finally {
       rmSync(repo, { recursive: true, force: true });

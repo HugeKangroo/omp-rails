@@ -14,8 +14,9 @@
  *   7. Clean-room `bun pm pack` tarball -> 0 broken relative Markdown links -> `omp plugin link` ->
  *      `omp plugin doctor` (0 errors) -> real OMP boot WITHOUT `-e` auto-discovery + skill visibility.
  *   8. mode="strict_coordinator" hides edit/write/bash in main session while keeping dag_run.
- *   9. Headless `--no-ui` fail-closed apply (V08) + non-Git read-only allowed / write fail-closed.
+ *   9. Headless `--no-ui` fail-closed apply (V08) + non-Git real `NativeCowDriver` isolated write (text+binary apply/undo, zero `.git`) & `read`/`action` R2 single-shot read-only repair + blind review.
  *  10. Integrated multi-branch fastVerify failure (V01) + real cross-process crash recovery (S07/S08).
+ *  11. Route A deterministic hard cut-off in `assist` mode (1st file allowed, 2nd file blocked at `tool_call` forcing `dag_run` in non-Git dir).
  *
  * Run: `bun run check:e2e`
  */
@@ -878,7 +879,8 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
     },
   });
 
-  let nonGitWriteBlocked = false;
+  let nonGitPreviewText = "";
+  let nonGitConfirmCalls = 0;
   let actionInitialToolNames: string[] = [];
   let actionRepairToolNames: string[] = [];
   let actionRepairSawReceipt = false;
@@ -887,18 +889,28 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
   let actionReviewCount = 0;
   const sideEffectCounterPath = path.join(tmpdir(), `omp-rails-s9-r2-${process.pid}-${Date.now()}.txt`);
   writeFileSync(sideEffectCounterPath, "", "utf8");
+  const origNonGitPdf = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x00, 0x01, 0x02]);
+  const newNonGitPdf = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x00, 0x09, 0x09, 0x09]);
   try {
   await runOmpScenario({
     name: "s9-nongit",
     mode: "assist",
     rigor: "balanced",
     initGit: false,
+    withUI: true,
+    onUiRequest() {
+      nonGitConfirmCalls += 1;
+      return { confirmed: true };
+    },
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
       if (isChildSession(msgs)) {
         const allText = msgs.map(msgText).join("\n");
         if (allText.includes("zero-history independent reviewer")) {
+          if (allText.includes("Edit non-git doc and binary")) {
+            return sseText("VERDICT: PASS\nNon-Git CoW deliverable verified cleanly.");
+          }
           actionReviewCount += 1;
           if (allText.includes("External non-git check")) actionReviewSawGoal = true;
           if (actionReviewCount >= 2 && allText.includes("Captured external execution receipt") && allText.includes("EXT-42")) actionReviewSawReceipt = true;
@@ -907,6 +919,12 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
             return sseText("VERDICT: FAIL\n- Address must be English/Pinyin per acceptance.");
           }
           return sseText("VERDICT: PASS\nDeliverable matches English/Pinyin acceptance.\nUNVERIFIED:\n- Visual page layout requires human visual confirmation");
+        }
+        if (allText.includes("Edit non-git doc and binary")) {
+          if (last?.role === "tool") return sseText("Updated notes.md and scan.pdf inside isolated CoW workspace.");
+          return sseToolCall("c-ng-write", "bash", {
+            command: `printf 'cow-updated\\n' > notes.md && node -e "require('fs').writeFileSync('scan.pdf', Buffer.from([0x25,0x50,0x44,0x46,0x2d,0x31,0x2e,0x34,0x00,0x09,0x09,0x09]))"`,
+          });
         }
         if (allText.includes("mode: action")) {
           const curTools = (body.tools ?? []).map((t: any) => String(t?.function?.name ?? t?.name ?? "")).filter(Boolean);
@@ -936,11 +954,15 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
       }
       if (isBgWakeup(last)) return sseText("非 Git 后台任务状态已更新。");
       if (last?.role === "tool") {
-        if (msgText(last).includes("不是已初始化首个提交的 Git 仓库") && msgText(last).includes("mode='action'")) nonGitWriteBlocked = true;
+        const txt = msgText(last);
+        if (txt.includes("改动文件 (2)")) nonGitPreviewText = txt;
         return sseText("收到。");
       }
       const prompt = msgText(last ?? {});
-      if (prompt.includes("改一下代码")) return sseToolCall("m-ng-w", "dag_run", { template: "implement", goal: "Edit non-git" });
+      if (prompt.includes("改一下本地文档")) return sseToolCall("m-ng-w", "dag_run", { template: "implement", goal: "Edit non-git doc and binary" });
+      if (prompt.includes("预览非Git改动")) return sseToolCall("m-ng-prev", "dag_apply", { action: "preview" });
+      if (prompt.includes("确认写回非Git")) return sseToolCall("m-ng-app", "dag_apply", { action: "apply" });
+      if (prompt.includes("撤回非Git改动")) return sseToolCall("m-ng-undo", "dag_apply", { action: "undo" });
       if (prompt.includes("只读调研一下")) return sseToolCall("m-ng-r", "dag_run", { template: "investigate", goal: "Read-only non-git survey" });
       if (prompt.includes("外部检查一下")) {
         return sseToolCall("m-ng-a", "dag_run", {
@@ -953,10 +975,41 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
       return sseText("收到。");
     },
     async drive({ send, waitForNext, waitForState, cwd }) {
-      const s1 = waitForNext((e) => e.type === "session_settled", "non-git write blocked");
-      await send({ type: "prompt", id: "p-ng-w", message: "改一下代码" });
-      await s1;
-      assert.equal(nonGitWriteBlocked, true, "non-Git write dag_run must fail closed with mode='action' hint");
+      writeFileSync(path.join(cwd, "notes.md"), "orig-notes\n");
+      writeFileSync(path.join(cwd, "scan.pdf"), origNonGitPdf);
+      const s1 = waitForNext((e) => e.type === "session_settled", "non-git cow write settled");
+      await send({ type: "prompt", id: "p-ng-w", message: "改一下本地文档" });
+      await Promise.all([
+        s1,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
+        }, "non-git cow write ready_to_apply"),
+      ]);
+      const cowState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
+      assert.equal(cowState.workspaceDriver, "native_cow", "non-Git write must run via native_cow driver");
+      assert.equal(existsSync(path.join(cwd, ".git")), false, "NativeCowDriver must never create .git in user dir");
+      assert.equal(readFileSync(path.join(cwd, "notes.md"), "utf8"), "orig-notes\n", "host notes.md untouched before apply");
+
+      const sp = waitForNext((e) => e.type === "session_settled", "non-git preview settled");
+      await send({ type: "prompt", id: "p-ng-prev", message: "预览非Git改动" });
+      await sp;
+      assert.ok(nonGitPreviewText.includes("notes.md") && nonGitPreviewText.includes("scan.pdf"), `non-git preview must show text & binary changes, got: ${nonGitPreviewText}`);
+
+      const sa = waitForNext((e) => e.type === "session_settled", "non-git apply settled");
+      await send({ type: "prompt", id: "p-ng-app", message: "确认写回非Git" });
+      await sa;
+      assert.equal(nonGitConfirmCalls, 1, "non-Git apply must require host confirm dialog");
+      assert.equal(readFileSync(path.join(cwd, "notes.md"), "utf8"), "cow-updated\n", "non-Git apply must land notes.md");
+      assert.equal(readFileSync(path.join(cwd, "scan.pdf")).equals(newNonGitPdf), true, "non-Git apply must land binary scan.pdf");
+      assert.equal(existsSync(path.join(cwd, ".git")), false, "non-Git apply must never create .git");
+
+      const su = waitForNext((e) => e.type === "session_settled", "non-git undo settled");
+      await send({ type: "prompt", id: "p-ng-undo", message: "撤回非Git改动" });
+      await su;
+      assert.equal(readFileSync(path.join(cwd, "notes.md"), "utf8"), "orig-notes\n", "non-Git undo must restore notes.md");
+      assert.equal(readFileSync(path.join(cwd, "scan.pdf")).equals(origNonGitPdf), true, "non-Git undo must restore binary scan.pdf");
+
       const s2 = waitForNext((e) => e.type === "session_settled", "non-git read turn settled");
       await send({ type: "prompt", id: "p-ng-r", message: "只读调研一下" });
       await Promise.all([
@@ -1022,7 +1075,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
   } finally {
     rmSync(sideEffectCounterPath, { force: true });
   }
-  console.log("  ✓ Scenario 9: headless --no-ui blocks apply fail-closed (V08) & non-Git allows read/action (eval/bash/need_decision + R2 single-shot side-effect read-only repair + blind review, no write/edit/reentry) while blocking writes");
+  console.log("  ✓ Scenario 9: headless --no-ui blocks apply (V08), non-Git runs real NativeCoW isolated write (text+binary apply/undo, zero .git) & read/action R2 single-shot repair + blind review");
 }
 
 // Scenario 10: Integrated candidate fastVerify failure + N01 verifying barrier & real cross-process crash recovery (S07/S08).
@@ -1244,6 +1297,65 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
   console.log("  ✓ Scenario 10: integrated fastVerify blocks incompatible merge (V01) & cross-process crash recovery resumes S07/S08 cleanly");
 }
 
+// Scenario 11: Route A deterministic hard cut-off in assist mode (1st file allowed, 2nd file blocked -> dag_run via NativeCowDriver).
+async function scenario11AssistRouteAHardCutOff(): Promise<void> {
+  let secondWriteBlocked = false;
+  let stepN = 0;
+  await runOmpScenario({
+    name: "s11-route-a",
+    mode: "assist",
+    rigor: "fast",
+    initGit: false,
+    onRequest(body) {
+      const msgs = body.messages ?? [];
+      const last = msgs.at(-1);
+      if (isChildSession(msgs)) {
+        if (last?.role === "tool") return sseText("Updated b.md in CoW workspace.");
+        return sseToolCall("c-s11-b", "write", { path: "b.md", content: "from-dag\n" });
+      }
+      if (isBgWakeup(last)) return sseText("收到后台任务完成通知。");
+      if (last?.role === "tool") {
+        const txt = msgText(last);
+        if (stepN === 1) {
+          stepN = 2;
+          return sseToolCall("m-s11-w2", "write", { path: "b.md", content: "direct-b\n" });
+        }
+        if (stepN === 2 && txt.includes("[omp-rails coordinator]") && txt.includes("dag_run")) {
+          secondWriteBlocked = true;
+          stepN = 3;
+          return sseToolCall("m-s11-dag", "dag_run", {
+            goal: "Update b.md via isolated pipeline",
+            steps: [{ id: "wb", title: "Write b", goal: "Write b.md", mode: "write", review: false }],
+          });
+        }
+        return sseText("已转入后台流水线。");
+      }
+      if (msgText(last ?? {}).includes("先改 a.md 再改 b.md")) {
+        stepN = 1;
+        return sseToolCall("m-s11-w1", "write", { path: "a.md", content: "direct-a\n" });
+      }
+      return sseText("收到。");
+    },
+    async drive({ send, waitForNext, waitForState, cwd }) {
+      const s1 = waitForNext((e) => e.type === "session_settled", "route-a cut-off settled");
+      await send({ type: "prompt", id: "p-s11", message: "先改 a.md 再改 b.md" });
+      await Promise.all([
+        s1,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
+        }, "route-a pivoted to dag_run ready_to_apply"),
+      ]);
+      assert.equal(secondWriteBlocked, true, "Route A must hard-block 2nd distinct direct local file write in assist mode");
+      assert.equal(readFileSync(path.join(cwd, "a.md"), "utf8"), "direct-a\n", "1st direct file write must remain fast & allowed");
+      assert.equal(existsSync(path.join(cwd, "b.md")), false, "blocked 2nd file must NOT be written directly to host before apply");
+      const st = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
+      assert.equal(st.workspaceDriver, "native_cow", "pivoted non-Git dag_run must execute via NativeCowDriver");
+    },
+  });
+  console.log("  ✓ Scenario 11: assist Route A allows 1st file edit, hard-blocks 2nd direct file edit & pivots cleanly into non-Git NativeCoW dag_run");
+}
+
 console.log(`Running v2 real OMP RPC release gate against ${ompBin} (${detectedOmpVersion})...`);
 await scenario1OffZeroIntrusion();
 await scenario2TemplateImplementAndApply();
@@ -1255,4 +1367,5 @@ await scenario7CleanRoomPackaging();
 await scenario8StrictCoordinator();
 await scenario9HeadlessAndNonGitFailClosed();
 await scenario10IntegrationVerifyAndCrashRecovery();
-console.log(`ALL 10 REAL OMP (${detectedOmpVersion}) RPC RELEASE GATES PASSED.`);
+await scenario11AssistRouteAHardCutOff();
+console.log(`ALL 11 REAL OMP (${detectedOmpVersion}) RPC RELEASE GATES PASSED.`);

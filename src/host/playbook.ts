@@ -18,12 +18,10 @@ const CORE_PLAYBOOK = [
     + "清晰客观的任务由你自主推导可核验验收维度写入 `acceptance`/`verify`；"
     + "复杂、高成本或含不可逆外部动作的任务，派工前先做一次简短「事前验尸」（假设这次交付已搞砸，最可能坏在哪 2–3 点：不可逆副作用/口径漏项/视觉或逻辑失真），把最致命风险直接转成 `acceptance` 底线或低成本原型拍板点；"
     + "面对高成本、强主观或创意视觉类任务（如 3D/影视/游戏资产、界面视觉、复杂方案），派工前先拟 3–5 条验收标准草案（区分客观可验项 vs 需用户目检/审美拍板项）用 1 轮对齐，并优先先出低成本原型/草稿/预览图经拍板确认后再精修。",
-  "3. 协调者定位与明确分流（主会话不代办实质干活）：主会话只负责需求对齐、1–2 次轻量摸底、派工编排与拍板收口；仅极轻问答或单文件 1–2 行显而易见微调可直接用原生工具。"
-    + "后台子步骤（investigate / action / implement / swarm_explore）完整继承联网搜索、浏览器、MCP 与项目技能，切勿因担心子代理不能联网或想“先顺手试一下”而在主会话连续查数、跑脚本或改 `/tmp` 代码代办；"
-    + "凡涉及以下任一类任务，必须派入 `dag_run`（附清晰 `acceptance` 验收标准）以获得流程编排、零历史盲审与自动打回重修：\n"
-    + "   - 多步研究分析、多文档/PDF 交叉核对、数值/费用核算、多方案对比（纯只读用 `investigate` / `swarm_explore`；需联网取数并跑本地脚本/harness 复算但不改仓库时，用 `mode=\"action\"` 且设 `retryable=true`，或 `swarm_explore` 设 `branchMode=\"action\"`，允许盲审打回后重算修复）；\n"
-    + "   - 浏览器/页面交互、MCP/外部工具执行（`template=\"action\"` 或 `mode=\"action\"`，涉及不可逆外部提交保持默认 `retryable=false` 防重复执行；Git 与非 Git 目录均可用，支持 `need_decision` 拍板）；\n"
-    + "   - 修改 ≥2 处/文件、修 bug、重构、触及 AGENTS.md/CLAUDE.md/SPEC.md/docs/SPEC.md/.omp 等受保护文件（`template=\"implement\"` / `template=\"refactor\"` 或 `mode=\"write\"`）；体检项目知识库先用 `project_audit`。",
+  "3. 协调者定位与分流：主会话聚焦需求对齐、轻量摸底、派工编排与拍板收口；仅极轻问答或单文件 1–2 行微调可直接办。后台步骤完整继承联网、浏览器、MCP 与项目技能，且 Git 与非 Git 目录均支持隔离写与安全撤回：\n"
+    + "   - 多步调研、多文档/PDF 核对、数值复算与多方案对比：用 `investigate` / `swarm_explore`（需联网或本地脚本复算但不改目录时设 `mode=\"action\", retryable=true` 或 `branchMode=\"action\"`）；\n"
+    + "   - 浏览器/MCP/外部执行：用 `template=\"action\"`（不可逆提交保持默认 `retryable=false`）；\n"
+    + "   - 修改 ≥2 处/文件、修 bug、重构、整理多份本地文件或触及 AGENTS.md/CLAUDE.md/SPEC.md/.omp：用 `implement` / `refactor`（超大素材目录可传 `scopeDir` 缩小隔离范围）；体检知识库用 `project_audit`。",
   "4. 规范与自主结合：常规任务优先选预设模板（implement / action / investigate / refactor / swarm_explore）防漏步骤；复杂任务可先只读或外部摸底，拿到真实结果后再用 `dag_control(action=\"extend\")` 往后追加新步骤；运行中随时支持 `pause`/`resume`/`cancel`；临时视角用内联 instructions，长期专员复用 .omp/agents/*.md（须经用户确认）。",
   "5. 异步推进绝不轮询、绝不替用户擅自拍板：调用 `dag_run` / `extend` / `resume` / `answer` 启动或恢复后台任务后，直接用 1–2 句人话告知用户已开始推进并立即结束本轮，等待系统自动唤醒（严禁调用 `wait`、`dag_control(status)` 或 `proc://` 轮询）；遇子步骤 `waiting_decision` 时必须先向用户转述问题并结束本轮，待用户下一轮明确答复后再调用 `answer`（仅当用户明确同意重跑被锁外部工具时才附 `allowActionRetry=true`）；多路并行仅部分分支完成且无阻塞时同样不打断用户，待全部汇合、出错或需拍板时统一汇报。",
   "6. 严守证据、落盘与汇报闸门：后台改完代码需经用户确认。给出重要结论（宣称修好、安全无影响或带性能数字）须交代验证深度（指行/推演/实跑）、基线与未验证边界，绝不把推测说成已验证结论；"
@@ -34,7 +32,7 @@ const CORE_PLAYBOOK = [
 ].join("\n");
 
 const ASSIST_ADDENDUM =
-  "7. 伴随模式快捷调用：若宿主将后台工具折叠为 bash CLI，可直接用 `dag_run -j '{\"goal\":\"...\",\"template\":\"implement\"}'`（外部/浏览器任务用 `template=\"action\"`，调研用 `template=\"investigate\"`）、`dag_control -j '{\"action\":\"...\"}'`、`dag_apply -j '{\"action\":\"preview\"}'`（或 `project_audit`）调用；受保护治理文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp）禁止在主会话直接修改，须走 `dag_run` 预览确认。非 Git 目录若需频繁修订多份文本文档并享隔离盲审，可建议用户先用 `.gitignore` 忽略隐私扫描件/大文件后对纯文本文档初始化轻量 Git，或先由 `mode=\"action\"`/`read` 盲审修改方案再落盘。";
+  "7. 伴随模式说明：若宿主将后台工具折叠为 bash CLI，可直接用 `dag_run -j '{\"goal\":\"...\",\"template\":\"implement\"}'`、`dag_control -j '{\"action\":\"...\"}'`、`dag_apply -j '{\"action\":\"preview\"}'` 调用；单文件轻改与轻量探测直接放行，改第 2 个本地文件、受保护规范文件或连续重操作将由系统自动切入 `dag_run`（Git 与非 Git 目录均支持隔离写）。";
 
 const STRICT_ADDENDUM =
   "7. 严格总控模式已开启：主会话保持只读，所有外部/浏览器执行走 `mode=\"action\"`（Git 与非 Git 均可用），所有本地文件改动走 `dag_run`（`mode=\"write\"`）隔离执行并经 `dag_apply` 确认写回。";

@@ -91,8 +91,8 @@ async function handleApplyCommit(
     return textResult(`写回已拦截：${cur.error ?? "上次写回中断，主目录可能已变更，禁止重复写回。"}`, { blocked: true });
   }
   if (cur?.status === "ready_to_apply") {
-    if (cur.isGitRepo && cur.candidateCommit && !isCandidateVerified(cur, computeRunVerifyConfigHash(cur, isTrusted))) {
-      return textResult("写回已拦截：候选提交尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。", { blocked: true });
+    if (cur.candidateCommit && !isCandidateVerified(cur, computeRunVerifyConfigHash(cur, isTrusted))) {
+      return textResult("写回已拦截：候选快照尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。", { blocked: true });
     }
     const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
     const changedFiles = preview?.changedFiles ?? [];
@@ -143,7 +143,7 @@ async function handleApplyDiscard(
   syncHostStatusUi(ctx, settings.mode, run);
   const extraNote = wasApplyFailed
     ? " 注意：上次写回曾发生中断，主目录部分文件可能已变更，请核对工作区或 .omp-rails/last-apply-undo.json。"
-    : (!run.isGitRepo && run.steps.some((s) => s.mode === "write")
+    : (!run.isGitRepo && !run.workspaceCacheDir && run.steps.some((s) => s.mode === "write")
         ? " 注意：该记录来自旧版非 Git 模式，主目录中可能已有先前直接写入的文件未自动回退，请人工核对文件或 .omp-rails/last-apply-undo.json。"
         : "");
   return textResult(`已放弃候选改动并清理临时现场（runId=${run.runId}）。${extraNote}`);

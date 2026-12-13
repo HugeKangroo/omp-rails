@@ -60,15 +60,15 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
-    expect(strictBlock).not.toContain("伴随模式快捷调用");
+    expect(strictBlock).not.toContain("伴随模式说明");
     expect(strictBlock).not.toContain("项目需求真源：");
     const specBlock = buildPlaybookBlock("assist", null, null, "docs/SPEC.md")!;
-    expect(specBlock).toContain("伴随模式快捷调用");
+    expect(specBlock).toContain("伴随模式说明");
     expect(specBlock).toContain("dag_run -j");
     expect(specBlock).toContain("skill://interrogate");
-    expect(specBlock).toContain("主会话不代办实质干活");
+    expect(specBlock).toContain("协调者定位与分流");
     expect(specBlock).toContain('template="action"');
-    expect(specBlock).toContain("零历史盲审");
+    expect(specBlock).toContain("自动切入 `dag_run`");
     expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
     expect(specBlock).toContain("SPEC.md / docs/SPEC.md");
 
@@ -349,6 +349,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(onToolCall({ toolName: "future_patch_tool", input: { path: "AGENTS.md" } }, { cwd: dir, isProjectTrusted: true })?.block).toBe(true);
       // Read-only tool reading protected path is allowed:
       expect(onToolCall({ toolName: "read", input: { path: "AGENTS.md" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
+      handlers.get("input")?.({ source: "user" }, { cwd: dir, isProjectTrusted: true });
       expect(onToolCall({ toolName: "write", input: { path: "/tmp/external-scratch.md" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "off" } } }));
       expect(onToolCall({ toolName: "edit", input: { path: "AGENTS.md" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
@@ -613,34 +614,46 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         setActiveTools: async () => undefined,
       });
       const inputHook = handlers.get("input")!;
+      const toolCallHook = handlers.get("tool_call")!;
       const toolResultHook = handlers.get("tool_result")!;
       const ctx = { cwd: nonGit, isProjectTrusted: true };
 
-      // Turn 1: blocked/error edits (P2-3) are ignored; 2 real edits (including ast_edit, P1-6) trigger one-shot nudge:
+      // Turn 1 (Route A): pure read is never blocked; 1st normal file edit passes, 2nd distinct file (incl. ast_edit) hard-blocks at tool_call:
       inputHook({ source: "user" }, ctx);
-      expect(toolResultHook({ toolName: "edit", input: { path: "AGENTS.md" }, isError: true, content: "blocked" }, ctx)).toBeUndefined();
-      expect(toolResultHook({ toolName: "edit", input: { path: "c.md" }, details: { __synthetic: true }, content: "skipped" }, ctx)).toBeUndefined();
-      expect(toolResultHook({ toolName: "edit", input: { path: "a.md" }, content: "ok" }, ctx)).toBeUndefined();
-      const nudge2 = toolResultHook({ toolName: "ast_edit", input: { path: "b.md" }, content: "ok" }, ctx);
-      expect(nudge2?.content?.[1]?.text).toContain("[omp-rails coordinator]");
-      expect(toolResultHook({ toolName: "edit", input: { path: "d.md" }, content: "ok" }, ctx)).toBeUndefined();
-
-      // Turn 2: 6 substantive direct calls (web_search/bash) trigger once on the 6th call:
-      inputHook({ source: "user" }, ctx);
-      for (let i = 0; i < 5; i += 1) {
-        expect(toolResultHook({ toolName: "web_search", input: { q: `q${i}` }, content: [{ type: "text", text: "res" }] }, ctx)).toBeUndefined();
+      for (let i = 0; i < 10; i += 1) {
+        expect(toolCallHook({ toolName: "read", input: { path: `f${i}.md` } }, ctx)).toBeUndefined();
+        expect(toolResultHook({ toolName: "read", input: { path: `f${i}.md` }, content: "ok" }, ctx)).toBeUndefined();
       }
-      const nudge6 = toolResultHook({ toolName: "bash", input: { command: "curl https://example.com" }, content: [{ type: "text", text: "ok" }] }, ctx);
-      expect(nudge6?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
-
-      // Turn 3: invoking dag_run via bash CLI suppresses coordinator nudge for the turn:
-      inputHook({ source: "user" }, ctx);
-      expect(toolResultHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' }, content: "started" }, ctx)).toBeUndefined();
+      expect(toolCallHook({ toolName: "edit", input: { path: "a.md" } }, ctx)).toBeUndefined();
       expect(toolResultHook({ toolName: "edit", input: { path: "a.md" }, content: "ok" }, ctx)).toBeUndefined();
-      expect(toolResultHook({ toolName: "edit", input: { path: "b.md" }, content: "ok" }, ctx)).toBeUndefined();
+      const hardBlock2 = toolCallHook({ toolName: "ast_edit", input: { path: "b.md" } }, ctx);
+      expect(hardBlock2?.block).toBe(true);
+      expect(hardBlock2?.reason).toContain("dag_run");
 
-      // Non-Git dag_run without template/steps automatically defaults to template='action' (does NOT fail with Git write block):
-      const res = await tools.get("dag_run")!.execute("d1", { goal: "Inspect live page without editing local files" }, undefined, undefined, ctx);
+      // Turn 2 (Route A): non-read-only bash calls 1-3 pass, 4th gives soft warning on tool_result, 6th hard-blocks at tool_call:
+      inputHook({ source: "user" }, ctx);
+      for (let i = 1; i <= 3; i += 1) {
+        expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
+        expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
+      }
+      expect(toolCallHook({ toolName: "bash", input: { command: "echo 4" } }, ctx)).toBeUndefined();
+      const softWarn4 = toolResultHook({ toolName: "bash", input: { command: "echo 4" }, content: [{ type: "text", text: "ok" }] }, ctx);
+      expect(softWarn4?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
+      expect(toolCallHook({ toolName: "bash", input: { command: "echo 5" } }, ctx)).toBeUndefined();
+      expect(toolResultHook({ toolName: "bash", input: { command: "echo 5" }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
+      const hardBlock6 = toolCallHook({ toolName: "bash", input: { command: "echo 6" } }, ctx);
+      expect(hardBlock6?.block).toBe(true);
+      expect(hardBlock6?.reason).toContain("dag_run");
+
+      // Turn 3: invoking dag_run via bash CLI suppresses hard cut-off for the turn:
+      inputHook({ source: "user" }, ctx);
+      expect(toolCallHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' } }, ctx)).toBeUndefined();
+      expect(toolResultHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' }, content: "started" }, ctx)).toBeUndefined();
+      expect(toolCallHook({ toolName: "edit", input: { path: "a.md" } }, ctx)).toBeUndefined();
+      expect(toolCallHook({ toolName: "edit", input: { path: "b.md" } }, ctx)).toBeUndefined();
+
+      // Non-Git dag_run without template/steps now defaults to template='implement' via NativeCowDriver:
+      const res = await tools.get("dag_run")!.execute("d1", { goal: "Update local notes safely in non-Git dir" }, undefined, undefined, ctx);
       expect(res.content[0].text).toContain("已启动后台计划");
       expect(res.content[0].text).not.toContain("不是已初始化首个提交的 Git 仓库");
       await tools.get("dag_control")!.execute("c1", { action: "cancel" }, undefined, undefined, ctx);
@@ -789,18 +802,32 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         const toolResultHook = handlers.get("tool_result")!;
         const beforeStartHook = handlers.get("before_agent_start")!;
 
-        // 1. Escalated assist nudge fires at 6 and again at 12 substantive calls:
-        inputHook({ source: "user" }, ctx);
+        // 1. Route A hard cut-off in writable dir + graceful soft-nudge fallback (6 & 12) in guardrailed home dir:
+        const { homedir } = await import("node:os");
+        const homeCtx = { cwd: homedir(), isProjectTrusted: true };
+        inputHook({ source: "user" }, homeCtx);
         for (let i = 1; i <= 5; i += 1) {
-          expect(toolResultHook({ toolName: "web_search", input: { q: `q${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
+          expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, homeCtx)).toBeUndefined();
+          expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: [{ type: "text", text: "ok" }] }, homeCtx)).toBeUndefined();
         }
-        const firstNudge = toolResultHook({ toolName: "web_search", input: { q: "q6" }, content: [{ type: "text", text: "ok" }] }, ctx);
+        expect(toolCallHook({ toolName: "bash", input: { command: "echo 6" } }, homeCtx)).toBeUndefined();
+        const firstNudge = toolResultHook({ toolName: "bash", input: { command: "echo 6" }, content: [{ type: "text", text: "ok" }] }, homeCtx);
         expect(firstNudge?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
         for (let i = 7; i <= 11; i += 1) {
-          expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
+          expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: [{ type: "text", text: "ok" }] }, homeCtx)).toBeUndefined();
         }
-        const secondNudge = toolResultHook({ toolName: "bash", input: { command: "echo 12" }, content: [{ type: "text", text: "ok" }] }, ctx);
+        const secondNudge = toolResultHook({ toolName: "bash", input: { command: "echo 12" }, content: [{ type: "text", text: "ok" }] }, homeCtx);
         expect(secondNudge?.content?.at(-1)?.text).toContain("再次提醒");
+
+        // Pure web_search never hard-blocks in writable dir, only soft-nudges at 6:
+        inputHook({ source: "user" }, ctx);
+        for (let i = 1; i <= 5; i += 1) {
+          expect(toolCallHook({ toolName: "web_search", input: { q: `q${i}` } }, ctx)).toBeUndefined();
+          expect(toolResultHook({ toolName: "web_search", input: { q: `q${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
+        }
+        expect(toolCallHook({ toolName: "web_search", input: { q: "q6" } }, ctx)).toBeUndefined();
+        const webNudge = toolResultHook({ toolName: "web_search", input: { q: "q6" }, content: [{ type: "text", text: "ok" }] }, ctx);
+        expect(webNudge?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
 
         // 2. swarm_explore with branchMode='action' marks action branches retryable=true by default:
         await tools.get("dag_run")!.execute("d-sw", {

@@ -1,10 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { findReadySteps, isLinearPlan } from "../core/dag-graph.ts";
 import type { RunState, StepInput, StepState, TemplateName } from "../core/types.ts";
 import type { RestoreUndoResult } from "./fs-diff.ts";
 import * as delivery from "./run-delivery.ts";
 import * as store from "./run-store.ts";
 import { prepareStepWorkDir, runStepPipeline, type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime } from "./step-pipeline.ts";
-import { ensureWorktreeExcluded, inspectGitRepo } from "./worktree.ts";
+import { ensureRunWorkspaceBaseline, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
 
 export type { ApplyPreviewResult } from "./run-delivery.ts";
 export { formatNonGitWriteBlockMsg, isRunActive, loadActiveRun, NON_GIT_WRITE_BLOCK_MSG, runNeedsDeliveryTools, runStateFilePath } from "./run-store.ts";
@@ -72,22 +73,25 @@ export class DagScheduler {
     if (stale) store.LIVE_RUN_OWNERS.delete(stale.runId);
   }
 
-  startRun(input: { cwd: string; launchCwd?: string; goal: string; context?: string; acceptance?: readonly string[]; template?: TemplateName; steps: StepInput[]; runtime: SchedulerRuntime }): RunState {
-    const repo = inspectGitRepo(input.cwd);
-    const hasGitHead = Boolean(repo.isGit && repo.headSha);
-    if (!hasGitHead && input.steps.some((s) => s.mode === "write")) throw new Error(store.formatNonGitWriteBlockMsg(input.runtime.settings.mode));
+  startRun(input: { cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string; acceptance?: readonly string[]; template?: TemplateName; steps: StepInput[]; runtime: SchedulerRuntime }): RunState {
+    const needsWrite = input.steps.some((s) => s.mode === "write");
+    const probe = probeWorkspace(input.cwd, input.scopeDir);
+    if (needsWrite && !probe.canWrite) throw new Error(probe.blockReason ?? store.formatNonGitWriteBlockMsg(input.runtime.settings.mode));
+    if (input.scopeDir?.trim() && !probe.scopeRel) throw new Error(probe.blockReason ?? `scopeDir "${input.scopeDir}" 无效。`);
     let prior: RunState | null = null;
-    const nextRun = store.withRunLock(repo.root, () => {
+    const nextRun = store.withRunLock(probe.root, () => {
       this.hydrate(input.cwd); store.assertCanStartNewRun(this.run); prior = this.run;
+      const runId = `run-${randomUUID().slice(0, 8)}`;
+      const ws = initializeRunWorkspace(probe, runId, needsWrite);
       const created = store.createInitialRunState({
-        repoRoot: repo.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: hasGitHead, baseCommit: repo.headSha,
+        runId, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
+        scopeDir: probe.scopeRel, ...ws,
         goal: input.goal, context: input.context, acceptance: input.acceptance, template: input.template, steps: input.steps, settings: input.runtime.settings,
       });
       this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true });
       return created;
     });
     store.cleanupPriorRunArtifacts(prior);
-    if (hasGitHead) ensureWorktreeExcluded(repo.root);
     this.kickSchedule();
     return nextRun;
   }
@@ -97,7 +101,7 @@ export class DagScheduler {
     const run = store.assertRunMutable(this.run, "追加步骤", false);
     this.assertNotOwnedElsewhere(run, "追加步骤");
     if (run.budgetPaused) throw new Error('当前计划因费用上限暂停，请先回答是否继续或停止后再追加步骤。');
-    if ((!run.isGitRepo || !run.baseCommit) && additions.some((s) => s.mode === "write")) throw new Error(store.formatNonGitWriteBlockMsg(runtime?.settings.mode ?? this.runtime?.settings.mode));
+    if (additions.some((s) => s.mode === "write")) ensureRunWorkspaceBaseline(run);
     if (runtime) this.runtime = runtime;
     store.appendExtendedSteps(run, additions);
     this.persist(); this.verifyAbort?.abort(); this.kickSchedule();
@@ -364,18 +368,12 @@ export class DagScheduler {
     if (!this.persist({ background: true })) return;
     try {
       const prep = prepareStepWorkDir(run, step);
-      if (!prep.ok) {
-        step.status = "failed"; step.conflictFiles = prep.conflictFiles; step.error = prep.error; step.finishedAt = Date.now();
-        this.persist({ background: true }); return;
-      }
+      if (!prep.ok) { step.status = "failed"; step.conflictFiles = prep.conflictFiles; step.error = prep.error; step.finishedAt = Date.now(); this.persist({ background: true }); return; }
       await runStepPipeline({ run, runtime, step, workDir: prep.workDir, signal: ctrl.signal, lane, persist: () => { this.persist({ background: true }); } });
     } catch (err) {
       if (err instanceof store.StaleRunStateError) { this.yieldStaleOwnership(); return; }
-      const curStatus = step.status as StepState["status"];
-      if (curStatus !== "paused" && curStatus !== "cancelled" && curStatus !== "skipped") {
-        step.status = "failed"; step.error = err instanceof Error ? err.message : String(err); step.finishedAt = Date.now();
-        this.persist({ background: true });
-      }
+      const st = step.status as StepState["status"];
+      if (st !== "paused" && st !== "cancelled" && st !== "skipped") { step.status = "failed"; step.error = err instanceof Error ? err.message : String(err); step.finishedAt = Date.now(); this.persist({ background: true }); }
     } finally {
       lane?.signal.removeEventListener("abort", onLaneAbort);
       if (this.controllers.get(step.id)?.token === token) this.controllers.delete(step.id);
@@ -386,7 +384,7 @@ export class DagScheduler {
     while (this.finalizing) await this.finalizing;
     const run = this.run;
     if (!run || run.steps.some((s) => s.status === "running")) return;
-    if (run.status === "applied" || run.status === "apply_failed" || run.status === "cancelled" || run.status === "completed" || run.status === "failed") return;
+    if (["applied", "apply_failed", "cancelled", "completed", "failed"].includes(run.status)) return;
     if (run.steps.some((s) => s.status === "pending")) {
       const next = store.projectSafeRunStatus(run);
       if ((next === "waiting_decision" || next === "paused") && run.status !== next) { run.status = next; this.persist({ background: true }); }
@@ -394,24 +392,21 @@ export class DagScheduler {
     }
     const expectedHash = delivery.computeRunVerifyConfigHash(run, this.runtime?.isProjectTrusted ?? false);
     if (run.status === "ready_to_apply" && store.isCandidateVerified(run, expectedHash)) return;
-    const task = (async () => {
-      delivery.integrateSettledRun(run, this.runtime?.isProjectTrusted ?? false);
-      if (!this.persist({ background: true })) return;
-      if (this.run !== run || run.status !== "verifying" || !run.candidateCommit || !this.runtime) return;
-      const expectedCandidate = run.candidateCommit, expectedRev = run.revision, ctrl = new AbortController();
-      this.verifyAbort = ctrl;
-      try {
-        const check = await delivery.verifyIntegratedCandidate(run, {
-          pi: this.runtime.pi, hostCtx: this.runtime.hostCtx, settings: this.runtime.settings,
-          isProjectTrusted: this.runtime.isProjectTrusted, verifyStep: this.runtime.verifyStep,
-          reviewStep: this.runtime.reviewStep, signal: ctrl.signal,
-        });
-        if (ctrl.signal.aborted || this.run !== run || run.status !== "verifying" || run.candidateCommit !== expectedCandidate || run.revision !== expectedRev) return;
-        delivery.applyIntegratedVerifyOutcome(run, expectedCandidate, check, this.runtime.isProjectTrusted);
-        this.persist({ background: true });
-      } finally { if (this.verifyAbort === ctrl) this.verifyAbort = null; }
-    })();
+    const task = this.runIntegrateAndVerify(run);
     this.finalizing = task; this.activeTasks.add(task); this.syncLiveOwner();
     try { await task; } finally { this.activeTasks.delete(task); if (this.finalizing === task) this.finalizing = null; this.syncLiveOwner(); }
+  }
+
+  private async runIntegrateAndVerify(run: RunState): Promise<void> {
+    delivery.integrateSettledRun(run, this.runtime?.isProjectTrusted ?? false);
+    if (!this.persist({ background: true }) || this.run !== run || run.status !== "verifying" || !run.candidateCommit || !this.runtime) return;
+    const expectedCandidate = run.candidateCommit, expectedRev = run.revision, ctrl = new AbortController();
+    this.verifyAbort = ctrl;
+    try {
+      const check = await delivery.verifyIntegratedCandidate(run, { ...this.runtime, signal: ctrl.signal });
+      if (ctrl.signal.aborted || this.run !== run || run.status !== "verifying" || run.candidateCommit !== expectedCandidate || run.revision !== expectedRev) return;
+      delivery.applyIntegratedVerifyOutcome(run, expectedCandidate, check, this.runtime.isProjectTrusted);
+      this.persist({ background: true });
+    } finally { if (this.verifyAbort === ctrl) this.verifyAbort = null; }
   }
 }

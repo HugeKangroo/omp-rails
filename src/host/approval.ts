@@ -2,7 +2,7 @@ import type { RunState } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
 import { computeSuggestedBudgetCap, isCandidateVerified, isStopAnswer, MAX_BUDGET_CAP_USD } from "../runner/run-store.ts";
-import { inspectGitRepo } from "../runner/worktree.ts";
+import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
 
 export interface HostApplyApprovalInput {
   repoKey: string; run: RunState; changedFiles: readonly string[]; sensitiveFiles: readonly string[];
@@ -144,12 +144,8 @@ export async function confirmCandidateApply(input: {
   docDriftSummary?: string; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
 }): Promise<{ ok: true } | { ok: false; message: string }> {
   const { ctx, repoKey, scheduler, cur, isTrusted, changedFiles, sensitiveFiles, sensitiveLinks, docDriftSummary, unrestorableFiles, unverified } = input;
-  if (cur.isGitRepo && cur.baseCommit) {
-    const headBefore = inspectGitRepo(cur.cwd).headSha;
-    if (headBefore !== cur.baseCommit) {
-      return { ok: false, message: "写回已中止：当前分支基线已相对任务启动时前进或切换，候选改动尚未基于最新基线复验，请基于最新代码重新验证后再写回。" };
-    }
-  }
+  const driftBefore = checkWorkspaceBaselineDrift(cur, changedFiles);
+  if (driftBefore) return { ok: false, message: `写回已中止：${driftBefore}` };
   const expectedSig = candidateApprovalSig(cur, sensitiveFiles, changedFiles);
   const expectedRev = cur.revision ?? 0;
   const approval = await verifyHostApplyApproval(ctx, {
@@ -160,10 +156,9 @@ export async function confirmCandidateApply(input: {
   if (!latest || latest.runId !== cur.runId || latest.status !== "ready_to_apply" || (latest.revision ?? 0) !== expectedRev) {
     return { ok: false, message: "写回已中止：确认期间计划状态或修订已变更，请重新 preview 后再确认。" };
   }
-  if (latest.isGitRepo && latest.baseCommit && inspectGitRepo(latest.cwd).headSha !== latest.baseCommit) {
-    return { ok: false, message: "写回已中止：确认期间仓库 HEAD 基线已变更，请基于最新基线重新验证后再确认。" };
-  }
-  if (latest.isGitRepo && latest.candidateCommit && !isCandidateVerified(latest, computeRunVerifyConfigHash(latest, isTrusted))) {
+  const driftAfter = checkWorkspaceBaselineDrift(latest, changedFiles);
+  if (driftAfter) return { ok: false, message: `写回已中止：确认期间工作区基线已变更（${driftAfter}）` };
+  if (latest.candidateCommit && !isCandidateVerified(latest, computeRunVerifyConfigHash(latest, isTrusted))) {
     return { ok: false, message: "写回已中止：确认期间项目校验规则已变更，请先执行 resume 按最新规则复验后再确认。" };
   }
   const recheck = scheduler.previewApply(isTrusted);

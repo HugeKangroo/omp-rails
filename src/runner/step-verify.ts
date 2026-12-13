@@ -6,9 +6,9 @@ import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } 
 import { offloadStepSummary } from "./run-store.ts";
 import type { ExecuteStepTurnResult, ExternalSideEffectEvent } from "./step-executor.ts";
 import {
-  buildCandidatePreview, commitStepChanges, createInternalWorktree, findUnresolvedConflictFiles,
-  isWorktreeCleanAt, listIgnoredUntrackedFiles, listUnmergedConflictPaths, removeStepWorktree,
-} from "./worktree.ts";
+  buildWorkspacePreview, createInternalWorkspace, findWorkspaceConflicts, isWorkspaceClean,
+  listWorkspaceIgnoredFiles, listWorkspaceUnmergedPaths, removeWorkspaceHandle, sealWorkspaceStep,
+} from "./workspace-driver.ts";
 
 export interface AgentLaneCallbacks { setActivity: (label: string) => void; appendMessage: (msg: unknown) => void; signal: AbortSignal; agentHubId?: string; }
 
@@ -49,18 +49,18 @@ export function isBudgetExceeded(run: RunState): boolean {
   return run.maxCostUsd > 0 && run.spentUsd >= run.maxCostUsd;
 }
 
-function checkWriteStepConflicts(step: StepState, workDir: string, preConflictFps: ReadonlyMap<string, FileFingerprint>): string | null {
+function checkWriteStepConflicts(run: RunState, step: StepState, workDir: string, preConflictFps: ReadonlyMap<string, FileFingerprint>): string | null {
   if (!step.conflictFiles?.length && !step.allowConflictWorktree && preConflictFps.size === 0) return null;
-  const unresolved = findUnresolvedConflictFiles(workDir, step.conflictFiles ?? [], step.baseCommit);
+  const unresolved = findWorkspaceConflicts(run, workDir, step.conflictFiles ?? [], step.baseCommit);
   if (unresolved.length > 0) {
-    return `冲突文件仍包含未解决的 Git 冲突标记（${unresolved.join(", ")}），请彻底清理冲突标记并保留正确合并代码后再完成。`;
+    return `冲突文件仍包含未解决的冲突标记（${unresolved.join(", ")}），请彻底清理冲突标记并保留正确合并内容后再完成。`;
   }
-  const untouched = listUnmergedConflictPaths(workDir).filter((rel) => {
+  const untouched = listWorkspaceUnmergedPaths(run, workDir).filter((rel) => {
     const prev = preConflictFps.get(rel);
     return Boolean(prev && fingerprintsEqual(captureWorkspaceFingerprint(workDir, rel), prev));
   });
   if (untouched.length > 0) {
-    return `冲突文件仍处于未处理的合并冲突状态（${untouched.join(", ")}，可能是删除/修改或二进制冲突），请明确编辑、删除或执行 git add/git rm 确认保留方案后再完成。`;
+    return `冲突文件仍处于未处理的合并冲突状态（${untouched.join(", ")}，可能是删除/修改或二进制冲突），请明确编辑、删除或确认保留方案后再完成。`;
   }
   return null;
 }
@@ -161,14 +161,15 @@ export async function verifyAndReviewWriteStep(
   workerOutput: string, upstreamDeliverables: readonly UpstreamDeliverable[], signal: AbortSignal, lane?: AgentLaneCallbacks,
 ): Promise<StepGateOutcome> {
   step.reviewResult = undefined; step.verifyRuns = []; step.verifiedCommitSha = undefined;
-  const conflictFeedback = checkWriteStepConflicts(step, workDir, preConflictFps);
+  const conflictFeedback = checkWriteStepConflicts(run, step, workDir, preConflictFps);
   if (conflictFeedback) return { passed: false, feedback: conflictFeedback };
-  const committed = commitStepChanges(workDir, step.id, step.title, step.baseCommit);
+  const isMergeRes = Boolean(step.allowConflictWorktree || step.conflictFiles?.length);
+  const committed = sealWorkspaceStep(run, workDir, step.id, step.title, step.baseCommit, isMergeRes);
   const changedFiles = committed.changedFiles;
   step.changedFiles = changedFiles;
   step.commitSha = (changedFiles.length > 0 || committed.isMergeCommit) ? committed.commitSha : undefined;
 
-  const newIgnored = listIgnoredUntrackedFiles(workDir).filter((f) => !baselineIgnored.has(f));
+  const newIgnored = listWorkspaceIgnoredFiles(run, workDir).filter((f) => !baselineIgnored.has(f));
   if (changedFiles.length === 0 && newIgnored.length > 0) {
     return {
       passed: false,
@@ -178,7 +179,7 @@ export async function verifyAndReviewWriteStep(
   let cleanWt: { worktreePath: string; branchName: string } | null = null;
   let verifyDir = workDir;
   if (changedFiles.length > 0 && step.commitSha) {
-    const wt = createInternalWorktree({ repoRoot: run.cwd, runId: run.runId, kind: "clean", tag: step.id, baseCommit: step.commitSha });
+    const wt = createInternalWorkspace(run, "clean", step.commitSha, step.id);
     cleanWt = { worktreePath: wt.worktreePath, branchName: wt.branchName };
     verifyDir = wt.worktreePath;
   }
@@ -191,14 +192,14 @@ export async function verifyAndReviewWriteStep(
       }
       return failed;
     }
-    if (!isWorktreeCleanAt(verifyDir, committed.commitSha ?? step.baseCommit)) {
+    if (!isWorkspaceClean(run, verifyDir, committed.commitSha ?? step.baseCommit)) {
       return { passed: false, feedback: "校验命令执行期间修改了工作树文件或提交，导致已校验版本与待交付快照不一致。请修复源码使校验在不改写文件的前提下通过，并重新验证。" };
     }
     step.artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
     let reviewPassed = false;
     if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles, workDir: verifyDir, repoRoot: run.cwd })) {
       const reviewDiff = step.baseCommit && step.commitSha
-        ? buildCandidatePreview(verifyDir, step.baseCommit, step.commitSha)
+        ? buildWorkspacePreview(run, step.baseCommit, step.commitSha)
         : { diffStat: "(no tracked file changes)", diffPatch: "(empty diff — zero tracked file modifications)", truncated: false };
       const revGate = await runStepBlindReviewGate({
         run, runtime, effectiveSettings, step, workDir: verifyDir, diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch,
@@ -215,6 +216,6 @@ export async function verifyAndReviewWriteStep(
     step.conflictFiles = undefined;
     return { passed: true, feedback: "" };
   } finally {
-    if (cleanWt) removeStepWorktree(run.cwd, cleanWt.worktreePath, cleanWt.branchName);
+    if (cleanWt) removeWorkspaceHandle(run, cleanWt.worktreePath, cleanWt.branchName);
   }
 }
