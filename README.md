@@ -55,7 +55,7 @@ omp
 ## 3. 自定义专员（两层按需）
 
 1. **临时即席专员（用完即焚、零落盘）**：单次任务需要特定视角（如“SQL 慢查询审计员”）时，总 Agent 直接在步骤内联 `instructions` 指定立场，跑完不留文件污染项目。
-2. **长期持久化专员（100% 兼容 OMP 原生）**：直接放在 `./.omp/agents/<name>.md`（项目级）或 `~/.omp/agent/agents/<name>.md`（用户级），与 OMP 原生 `task` 共用同一份定义；后台禁止未经你同意私自写入 `.omp/agents/`。
+2. **长期持久化专员（100% 兼容 OMP 原生）**：直接放在 `./.omp/agents/<name>.md`（项目级）或 `~/.omp/agent/agents/<name>.md`（用户级），与 OMP 原生 `task` 共用同一份定义；其中项目级 `./.omp/agents/reviewer.md` 会被零历史盲审自动优先采用（可用于按业务领域定制审核清单）；后台禁止未经你同意私自写入 `.omp/agents/`。
 
 ---
 

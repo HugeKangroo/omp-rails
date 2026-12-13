@@ -38,6 +38,7 @@ export interface StepInput {
   acceptance?: string[];
   verify?: string[];
   review?: boolean;
+  retryable?: boolean;
 }
 
 export interface StepDecisionRequest { question: string; options?: string[]; askedAt: number; }
@@ -61,6 +62,7 @@ export interface StepState {
   acceptance?: string[];
   verify?: string[];
   review?: boolean;
+  retryable?: boolean;
   status: StepStatus;
   attempt: number;
   worktreePath?: string;

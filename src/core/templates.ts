@@ -40,7 +40,7 @@ export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance
 
 export interface ExpandTemplateInput {
   template: TemplateName; goal: string; context?: string; rigor: RigorMode;
-  acceptance?: string[]; verify?: string[]; branches?: string[]; branchMode?: "read" | "action";
+  acceptance?: string[]; verify?: string[]; branches?: string[]; branchMode?: "read" | "action"; retryable?: boolean;
 }
 
 export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
@@ -58,6 +58,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
   if (input.template === "action") {
     return [{
       id: "action", title: "外部工具执行与核查", mode: "action", acceptance: input.acceptance, verify: input.verify, review,
+      ...(input.retryable ? { retryable: true } : {}),
       goal: `使用完整 OMP 原生外部/交互能力（浏览器/eval、MCP、LSP、命令等）完成以下目标，不修改本地项目文件；完成后逐项核对验收标准并汇报事实结果与未核实边界。\n\n目标：${fullGoal}`,
     }];
   }
@@ -98,6 +99,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
   const branchIds = specs.map((_, idx) => `explore-${idx + 1}`);
   const steps: StepInput[] = specs.map((goal, idx) => ({
     id: branchIds[idx]!, title: `并行探索 ${idx + 1}`, goal, mode: bMode,
+    ...(bMode === "action" ? { retryable: input.retryable !== false } : {}),
     ...(bMode === "action" && input.verify?.length ? { verify: input.verify } : {}),
   }));
   steps.push({

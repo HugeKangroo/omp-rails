@@ -107,7 +107,7 @@ async function invokeWorkerTurn(
   repairFeedback: string | undefined, readOnlyRepair: boolean, escalateModel: boolean, signal: AbortSignal,
   persist: () => void, lane?: AgentLaneCallbacks,
 ): Promise<ExecuteStepTurnResult> {
-  const onExternalSideEffect = (ev: ExternalSideEffectEvent) => recordExternalSideEffect(step, ev, persist);
+  const onExternalSideEffect = step.retryable === true ? undefined : (ev: ExternalSideEffectEvent) => recordExternalSideEffect(step, ev, persist);
   if (runtime.executeTurn) {
     return runtime.executeTurn({
       step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries,
@@ -237,7 +237,7 @@ export async function runStepPipeline(input: {
     if (step.mode === "write") {
       for (const rel of listUnmergedConflictPaths(workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
     }
-    const readOnlyRepair = step.mode === "action" && step.hadExternalSideEffect === true;
+    const readOnlyRepair = step.mode === "action" && step.hadExternalSideEffect === true && step.retryable !== true;
     if (step.mode === "action") persist();
     const turn = await invokeWorkerTurn(
       run, runtime, effectiveSettings, step, workDir, upstreamSummaries, repairFeedback,
@@ -245,7 +245,7 @@ export async function runStepPipeline(input: {
     );
     step.spentUsd += turn.usage.costUsd;
     run.spentUsd += turn.usage.costUsd;
-    if (turn.hadExternalSideEffect) step.hadExternalSideEffect = true;
+    if (turn.hadExternalSideEffect && step.retryable !== true) step.hadExternalSideEffect = true;
     if (step.mode === "action") { preserveActionReceipt(step, turn.assistantText, readOnlyRepair); persist(); }
     if (settleNonDoneTurn(run, step, turn, signal, persist)) return;
 

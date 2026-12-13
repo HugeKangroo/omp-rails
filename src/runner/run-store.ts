@@ -259,7 +259,7 @@ export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepS
   return target;
 }
 
-export function applyStepDecisionAnswer(run: RunState, target: StepState, answer: string): void {
+export function applyStepDecisionAnswer(run: RunState, target: StepState, answer: string, allowActionRetry?: boolean): void {
   const rec = {
     question: target.decision!.question,
     ...(target.decision!.options?.length ? { options: target.decision!.options } : {}),
@@ -267,6 +267,7 @@ export function applyStepDecisionAnswer(run: RunState, target: StepState, answer
   };
   target.decisionHistory = [...(target.decisionHistory ?? []), rec];
   target.answer = answer; target.decision = undefined; target.externalOutcomeUnconfirmed = false; target.status = "pending";
+  if (allowActionRetry) target.hadExternalSideEffect = false;
   run.ownerPid = process.pid; run.status = "running";
 }
 

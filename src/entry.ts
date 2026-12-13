@@ -30,33 +30,41 @@ function appendCoordinatorNotice(content: unknown, notice: string): unknown[] | 
   return [...content, { type: "text", text: notice }];
 }
 
+function formatAssistNudgeNotice(escalate: boolean, editedCount: number, substantiveCalls: number): string {
+  const reason = editedCount >= 2 && !escalate ? `直接修改了 ${editedCount} 个本地文件` : `连续执行了 ${substantiveCalls} 次实质工具调用`;
+  if (escalate) {
+    return `⚠️ ${COORD_NUDGE_TAG} 再次提醒：你仍在主会话${reason}！后台 dag_run 完整继承联网搜索、浏览器、MCP 与项目技能；`
+      + '请立即停止在主会话代办，立刻把剩余核验与综合派入 dag_run（不改仓库跑脚本可设 mode="action", retryable=true）。';
+  }
+  return `${COORD_NUDGE_TAG} 你正在主会话${reason}（无流程编排与零历史盲审，且会膨胀主上下文）；`
+    + '后台步骤完整继承联网、浏览器、MCP 与技能，请优先派入 dag_run（研究/不改仓库跑脚本可用 mode="action", retryable=true）并附 acceptance。';
+}
+
+function isHarnessToolCall(toolName: string, ev: any): boolean {
+  if (HARNESS_TOOL_SET.has(toolName)) return true;
+  return toolName === "bash" && typeof ev?.input?.command === "string" && HARNESS_CLI_RE.test(ev.input.command);
+}
+
 function createAssistDelegationTracker(pi: any) {
-  let turnKey = "";
-  let usedHarness = false;
-  let nudged = false;
-  let substantiveCalls = 0;
+  let turnKey = "", usedHarness = false, nudgeCount = 0, totalCalls = 0, substantiveCalls = 0;
   const editedPaths = new Set<string>();
   return (currentTurnKey: string, ev: any, cwd: string): { content: unknown[] } | undefined => {
-    if (turnKey !== currentTurnKey) { turnKey = currentTurnKey; usedHarness = false; nudged = false; substantiveCalls = 0; editedPaths.clear(); }
+    if (turnKey !== currentTurnKey) { turnKey = currentTurnKey; usedHarness = false; nudgeCount = 0; totalCalls = 0; substantiveCalls = 0; editedPaths.clear(); }
     const toolName = String(ev?.toolName ?? "");
-    if (!toolName) return undefined;
-    const bashCmd = toolName === "bash" && typeof ev?.input?.command === "string" ? ev.input.command : "";
-    if (HARNESS_TOOL_SET.has(toolName) || (bashCmd && HARNESS_CLI_RE.test(bashCmd))) { usedHarness = true; return undefined; }
-    if (usedHarness || nudged) return undefined;
-    const low = toolName.toLowerCase();
+    if (!toolName || isHarnessToolCall(toolName, ev)) { if (toolName) usedHarness = true; return undefined; }
     const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
-    if (ev?.isError === true || isUnexecutedToolResult(details)) return undefined;
-    if (LOCAL_FILE_MUTATE_TOOLS.has(low)) {
-      for (const p of extractDirectWritePaths(ev)) editedPaths.add(path.resolve(cwd, p));
-      substantiveCalls += 1;
-    } else if (!isHostReadOnlyTool(pi, toolName) || low === "web_search") {
-      substantiveCalls += 1;
-    }
-    if (editedPaths.size < 2 && substantiveCalls < 6) return undefined;
-    nudged = true;
-    const reason = editedPaths.size >= 2 ? `直接修改了 ${editedPaths.size} 个本地文件` : `连续执行了 ${substantiveCalls} 次实质工具调用`;
-    const notice = `${COORD_NUDGE_TAG} 你正在主会话${reason}（无流程编排与零历史盲审，且会快速膨胀主上下文）；后续研究核验、外部/浏览器操作或改多处文件请优先派入 dag_run（template="investigate" / "action" / "implement"）并附 acceptance 验收标准。`;
-    const next = appendCoordinatorNotice(ev?.content, notice);
+    if (usedHarness || ev?.isError === true || isUnexecutedToolResult(details)) return undefined;
+    const low = toolName.toLowerCase();
+    totalCalls += 1;
+    const isMut = LOCAL_FILE_MUTATE_TOOLS.has(low);
+    if (isMut) for (const p of extractDirectWritePaths(ev)) editedPaths.add(path.resolve(cwd, p));
+    const isSub = isMut || !isHostReadOnlyTool(pi, toolName) || low === "web_search";
+    if (isSub) substantiveCalls += 1;
+    const firstHit = nudgeCount === 0 && (editedPaths.size >= 2 || substantiveCalls >= 6 || (totalCalls >= 14 && substantiveCalls >= 2));
+    const escalateHit = nudgeCount >= 1 && isSub && substantiveCalls >= 12 && substantiveCalls % 6 === 0;
+    if (!firstHit && !escalateHit) return undefined;
+    nudgeCount += 1;
+    const next = appendCoordinatorNotice(ev?.content, formatAssistNudgeNotice(escalateHit, editedPaths.size, substantiveCalls));
     return next ? { content: next } : undefined;
   };
 }
@@ -129,7 +137,7 @@ function createToolSurfaceManager(pi: any) {
 
       if (mode === "strict_coordinator") {
         if (strictBaselineTools === null) strictBaselineTools = active.filter((t) => !HARNESS_TOOL_SET.has(t));
-        next = [...new Set([...active.filter((t) => !HARNESS_TOOL_SET.has(t) && isHostReadOnlyTool(pi, t)), ...HARNESS_TOOL_NAMES])];
+        next = [...new Set([...active.filter((t) => !HARNESS_TOOL_SET.has(t) && t !== "wait" && isHostReadOnlyTool(pi, t)), ...HARNESS_TOOL_NAMES])];
       } else {
         const baseNative = strictBaselineTools !== null
           ? [...new Set([...strictBaselineTools, ...active.filter((t) => !HARNESS_TOOL_SET.has(t))])]
@@ -180,6 +188,18 @@ function registerDiagnosticCommands(
   });
 }
 
+function guardActiveRunWaitPoll(ev: any, scheduler: DagScheduler): { block: true; reason: string } | undefined {
+  if (String(ev?.toolName ?? "").toLowerCase() !== "wait" || !scheduler.hasOwnedActiveRun()) return undefined;
+  const run = scheduler.getRun(), runId = run?.runId ?? "";
+  const hubIds = new Set<string>(run ? run.steps.flatMap((s) => (s.agentHubId ? [s.agentHubId] : [])) : []);
+  const ids = Array.isArray(ev?.input?.ids) ? ev.input.ids : (Array.isArray(ev?.input?.jobs) ? ev.input.jobs : []);
+  if (ids.length > 0 && !ids.some((id: unknown) => typeof id === "string" && (hubIds.has(id) || (Boolean(runId) && id.includes(runId))))) return undefined;
+  return {
+    block: true,
+    reason: "后台任务由 omp-rails 托管并会在完成或需要拍板时自动唤醒，禁止调用 wait 阻塞轮询；请用 1–2 句人话告知用户进展并立即结束本轮。",
+  };
+}
+
 export default function railsExtension(pi: any): void {
   if (isRecursiveExtensionReentry(pi)) return;
 
@@ -189,7 +209,9 @@ export default function railsExtension(pi: any): void {
   const toolSurface = createToolSurfaceManager(pi);
   const trackAssistDelegation = createAssistDelegationTracker(pi);
   let humanTurn = 0;
+  let lastHumanPromptAt = 0;
   let sessionEpoch = 0;
+  const markHumanTurn = (): void => { humanTurn += 1; lastHumanPromptAt = Date.now(); };
 
   const resolveRepoKey = (cwd: string): string => {
     const abs = path.resolve(cwd);
@@ -222,20 +244,22 @@ export default function railsExtension(pi: any): void {
 
   registerHarnessTools({
     pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveTrust: resolveProjectTrust,
-    loadSettings, getTurnState: () => ({ epoch: sessionEpoch, turn: humanTurn }),
+    loadSettings, getTurnState: () => ({ epoch: sessionEpoch, turn: humanTurn, lastPromptAt: lastHumanPromptAt }),
   });
   registerDiagnosticCommands(pi, getScheduler, resolveRepoKey);
 
   pi.on("session_start", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, false); });
   pi.on("session_switch", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
   pi.on("session_branch", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
-  pi.on("input", (ev: any) => { if (ev?.source !== "extension") humanTurn += 1; });
+  pi.on("input", (ev: any) => { if (ev?.source !== "extension") markHumanTurn(); });
 
   pi.on("tool_call", (ev: any, ctx: any) => {
     const cwd = ctx?.cwd ?? process.cwd();
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
-    if (settings.mode !== "assist") return undefined;
-    return guardAssistSensitiveWrite(pi, ev, cwd, resolveRepoKey(cwd));
+    if (settings.mode === "off") return undefined;
+    const waitBlock = guardActiveRunWaitPoll(ev, getScheduler(cwd));
+    if (waitBlock) return waitBlock;
+    return settings.mode === "assist" ? guardAssistSensitiveWrite(pi, ev, cwd, resolveRepoKey(cwd)) : undefined;
   });
 
   pi.on("tool_result", (ev: any, ctx: any) => {
@@ -246,7 +270,7 @@ export default function railsExtension(pi: any): void {
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
-    if (ev?.reason === "prompt") humanTurn += 1;
+    if (ev?.reason === "prompt") markHumanTurn();
     const cwd = ctx?.cwd ?? process.cwd();
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     const run = getScheduler(cwd).hydrate(cwd);

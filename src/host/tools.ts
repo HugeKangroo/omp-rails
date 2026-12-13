@@ -13,8 +13,10 @@ import { buildDagApplyTool } from "./tool-apply.ts";
 export interface ToolBindingDeps {
   pi: any; getScheduler: (cwd: string) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
   resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
-  getTurnState?: () => { epoch: number; turn: number };
+  getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number };
 }
+
+interface DecisionSeenRecord { epoch: number; turn: number; askedAt: number; }
 
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
@@ -59,16 +61,29 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
     verify: kit.arr(kit.str(), "Optional step-local shell checks run AFTER write/action completes (forbidden on mode='read'; avoid git status dirty checks)."),
     review: kit.bool("Optional: true forces zero-history blind review; false skips automatic review in fast/balanced except on protected governance files; strict always reviews."),
+    retryable: kit.bool("Optional (mode='action' only): true for idempotent fetch/local-compute steps safe to re-run on repair; default false locks read-only after side effects."),
   }, ["id", "title", "goal", "mode"]);
 }
 
 const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
 
-function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean): SchedulerRuntime {
+function recordWaitingDecisions(decisionTurns: Map<string, DecisionSeenRecord>, turnState: { epoch: number; turn: number } | undefined, run: RunState | null): void {
+  if (!turnState || !run) return;
+  for (const s of run.steps) {
+    if (s.status !== "waiting_decision" || !s.decision) continue;
+    const key = `${run.runId}:${s.id}`, prev = decisionTurns.get(key);
+    if (!prev || prev.epoch !== turnState.epoch || prev.askedAt !== s.decision.askedAt) decisionTurns.set(key, { epoch: turnState.epoch, turn: turnState.turn, askedAt: s.decision.askedAt });
+  }
+}
+
+function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean, decisionTurns: Map<string, DecisionSeenRecord>): SchedulerRuntime {
   const cwd = ctx?.cwd ?? process.cwd();
   return {
     pi: deps.pi, hostCtx: ctx, isProjectTrusted: isTrusted, settings, launcher: createSubagentBridge(ctx),
-    onStateChange: (run) => syncHostStatusUi(ctx, deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode, run),
+    onStateChange: (run) => {
+      recordWaitingDecisions(decisionTurns, deps.getTurnState?.(), run);
+      syncHostStatusUi(ctx, deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode, run);
+    },
   };
 }
 
@@ -105,7 +120,10 @@ function formatCompactStatus(run: RunState): string {
     }
     if (s.artifacts?.visual?.length) bits.push(`visual=[${formatFileList(s.artifacts.visual, 4)}]`);
     if (s.artifacts?.media3d?.length) bits.push(`media3d=[${formatFileList(s.artifacts.media3d, 4)}]`);
-    if (s.decision) bits.push(`question="${s.decision.question}"${s.decision.options?.length ? ` options=[${s.decision.options.join(" | ")}]` : ""}`);
+    if (s.decision) {
+      const retryNote = s.hadExternalSideEffect ? " (re-run needs user approval + allowActionRetry=true)" : "";
+      bits.push(`question="${s.decision.question}"${s.decision.options?.length ? ` options=[${s.decision.options.join(" | ")}]` : ""}${retryNote}`);
+    }
     if (s.conflictFiles?.length) bits.push(`conflicts=[${s.conflictFiles.join(", ")}]`);
     if (s.error) bits.push(`error="${s.error.slice(0, 240)}"`);
     if (s.reportPath) bits.push(`report="${s.reportPath}"${s.reportToc?.length ? ` toc=${s.reportToc.length}` : ""}`);
@@ -148,7 +166,9 @@ function formatStepDetail(run: RunState, step: StepState): string {
   return lines.join("\n");
 }
 
-function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown) {
+function buildDagRunTool(
+  deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown, decisionTurns: Map<string, DecisionSeenRecord>,
+) {
   return {
     name: "dag_run",
     label: "Run Background Plan",
@@ -165,6 +185,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
         ["read", "action"],
         "Optional branch mode for template='swarm_explore' ('read' default; 'action' for browser/MCP/command parallel exploration).",
       ),
+      retryable: kit.bool("Optional for action/swarm_explore: true for idempotent research/local-compute steps safe to re-run after blind review."),
     }, ["goal"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd();
@@ -188,15 +209,16 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       const branches = cleanStringList(params?.branches);
       const context = typeof params?.context === "string" ? params.context : undefined;
       try {
+        const retryable = typeof params?.retryable === "boolean" ? params.retryable : undefined;
         const steps = parsedSteps.steps
           ? normalizeCustomPlanSteps(parsedSteps.steps, acceptance, verify)
           : expandTemplateSteps({
               template: template!, goal, context, rigor: settings.rigor, acceptance, verify, branches,
-              branchMode: parsedBranchMode.value,
+              branchMode: parsedBranchMode.value, retryable,
             });
         const run = deps.getScheduler(cwd).startRun({
           cwd, launchCwd: cwd, goal, context, acceptance, template, steps,
-          runtime: buildRuntime(deps, ctx, settings, isTrusted),
+          runtime: buildRuntime(deps, ctx, settings, isTrusted, decisionTurns),
         });
         const asyncHint = run.status === "running" || run.status === "verifying"
           ? "\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。"
@@ -212,13 +234,26 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
   };
 }
 
+function checkDecisionTurnBarrier(
+  curRun: RunState | null, waitTarget: StepState | undefined,
+  turnState: { epoch: number; turn: number; lastPromptAt?: number } | undefined, decisionTurns: Map<string, DecisionSeenRecord>,
+): string | null {
+  if (!curRun || !waitTarget?.decision || !turnState) return null;
+  const rec = decisionTurns.get(`${curRun.runId}:${waitTarget.id}`);
+  const sameTurn = Boolean(rec && rec.epoch === turnState.epoch && rec.askedAt === waitTarget.decision.askedAt && turnState.turn <= rec.turn);
+  const beforeHuman = typeof turnState.lastPromptAt === "number" && turnState.lastPromptAt > 0 && waitTarget.decision.askedAt > turnState.lastPromptAt;
+  if (!sameTurn && !beforeHuman) return null;
+  return `拍板回复已拦截：步骤 "${waitTarget.id}" 的问题尚未经用户确认，严禁在后台唤醒同一轮替用户擅自拍板。`
+    + `请先用人话向用户转述问题（${waitTarget.decision.question}）并立即结束本轮，待用户下一轮明确回复后再调用 answer。`;
+}
+
 async function handleControlAnswer(
   deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean,
-  scheduler: DagScheduler, stepId: string | undefined, params: Record<string, unknown>,
+  scheduler: DagScheduler, stepId: string | undefined, params: Record<string, unknown>, decisionTurns: Map<string, DecisionSeenRecord>,
 ) {
   const ans = typeof params?.answer === "string" ? params.answer.trim() : "";
   if (!ans) return textResult("错误：action='answer' 必须提供用户的明确回复 answer。");
-  const runtime = buildRuntime(deps, ctx, settings, isTrusted);
+  const runtime = buildRuntime(deps, ctx, settings, isTrusted, decisionTurns);
   const curRun = scheduler.getRun();
   const explicitWaitStep = stepId ? curRun?.steps.find((s) => s.id === stepId && s.status === "waiting_decision") : undefined;
   if (curRun?.budgetPaused && !explicitWaitStep) {
@@ -226,7 +261,10 @@ async function handleControlAnswer(
     syncHostStatusUi(ctx, settings.mode, res.run);
     return textResult(`${res.heading}\n${formatCompactStatus(res.run)}`, res.blocked ? { blocked: true } : undefined);
   }
-  const run = await scheduler.answerDecision(stepId ?? "", ans, runtime);
+  const waitingSteps = curRun?.steps.filter((s) => s.status === "waiting_decision") ?? [];
+  const blocked = checkDecisionTurnBarrier(curRun, explicitWaitStep ?? (waitingSteps.length === 1 ? waitingSteps[0] : undefined), deps.getTurnState?.(), decisionTurns);
+  if (blocked) return textResult(blocked, { blocked: true });
+  const run = await scheduler.answerDecision(stepId ?? "", ans, runtime, params?.allowActionRetry === true ? { allowActionRetry: true } : undefined);
   syncHostStatusUi(ctx, settings.mode, run);
   const heading = run.status === "running"
     ? "已将用户拍板传回并在保留现场继续执行（请结束本轮等待自动唤醒，切勿轮询）。"
@@ -234,7 +272,9 @@ async function handleControlAnswer(
   return textResult(`${heading}\n${formatCompactStatus(run)}`);
 }
 
-function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown) {
+function buildDagControlTool(
+  deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown, decisionTurns: Map<string, DecisionSeenRecord>,
+) {
   return {
     name: "dag_control",
     label: "Control Background Plan",
@@ -243,6 +283,7 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
       action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel"]),
       stepId: kit.str("Target step id for 'status' detail, 'answer', single-step 'pause', or single-step 'cancel'."),
       answer: kit.str("User's plain-language decision when action='answer'."),
+      allowActionRetry: kit.bool("Optional for action='answer': true ONLY when the user explicitly approves re-running tools on a read-only-locked action step."),
       newMaxCostUsd: kit.num("Optional new total USD budget cap (> current spentUsd) when approving a budget-paused run."),
       steps: kit.arr(stepSchema, "New downstream steps to append when action='extend'."),
     }, ["action"]),
@@ -272,7 +313,7 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
           return textResult(`已暂停${stepId ? `步骤 ${stepId}` : "当前计划"}（保留现场，随时可恢复）。\n${formatCompactStatus(run)}`);
         }
         if (action === "resume") {
-          const run = await scheduler.resumeRun(buildRuntime(deps, ctx, settings, isTrusted), true);
+          const run = await scheduler.resumeRun(buildRuntime(deps, ctx, settings, isTrusted, decisionTurns), true);
           syncHostStatusUi(ctx, settings.mode, run);
           const wait = run.status === "running" || run.status === "verifying" ? "（请结束本轮等待自动唤醒，切勿轮询）" : `（当前状态：${run.status}）`;
           return textResult(`已从保留现场恢复${wait}。\n${formatCompactStatus(run)}`);
@@ -280,12 +321,12 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
         if (action === "extend") {
           const parsed = parseStepsParam(params?.steps);
           if (!parsed.steps) return textResult(`错误：${parsed.error ?? "action='extend' 必须提供至少 1 个新步骤 steps。"}`);
-          const run = scheduler.extendRun(parsed.steps, buildRuntime(deps, ctx, settings, isTrusted));
+          const run = scheduler.extendRun(parsed.steps, buildRuntime(deps, ctx, settings, isTrusted, decisionTurns));
           syncHostStatusUi(ctx, settings.mode, run);
           const wait = run.status === "running" || run.status === "verifying" ? "并继续调度（请结束本轮等待自动唤醒，切勿轮询）" : `（当前状态：${run.status}）`;
           return textResult(`已追加 ${parsed.steps.length} 个下游步骤${wait}。\n${formatCompactStatus(run)}`);
         }
-        if (action === "answer") return await handleControlAnswer(deps, ctx, settings, isTrusted, scheduler, stepId, params);
+        if (action === "answer") return await handleControlAnswer(deps, ctx, settings, isTrusted, scheduler, stepId, params, decisionTurns);
         if (action === "cancel") {
           const run = await scheduler.cancelRun(stepId);
           syncHostStatusUi(ctx, settings.mode, run);
@@ -318,8 +359,9 @@ function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof mak
 export function registerHarnessTools(deps: ToolBindingDeps): void {
   const kit = makeSchemaKit(deps.pi?.typebox);
   const stepSchema = buildStepSchema(kit);
-  deps.pi.registerTool(buildDagRunTool(deps, kit, stepSchema));
-  deps.pi.registerTool(buildDagControlTool(deps, kit, stepSchema));
+  const decisionTurns = new Map<string, DecisionSeenRecord>();
+  deps.pi.registerTool(buildDagRunTool(deps, kit, stepSchema, decisionTurns));
+  deps.pi.registerTool(buildDagControlTool(deps, kit, stepSchema, decisionTurns));
   deps.pi.registerTool(buildDagApplyTool({ ...deps, formatCompactStatus }, kit));
   deps.pi.registerTool(buildProjectAuditTool(deps, kit));
 }

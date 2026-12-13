@@ -4013,4 +4013,72 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       rmSync(d1Repo, { recursive: true, force: true });
     }
   });
+
+  test("supports retryable action steps without readOnlyRepair lock and explicit allowActionRetry unlock after need_decision", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-action-retry-"));
+    try {
+      // 1. retryable=true on mode='action' allows full-tool repair after blind-review rejection:
+      const sRetry = new DagScheduler();
+      const retryFlags: Array<boolean | undefined> = [];
+      let retryRev = 0;
+      const retryRt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+        executeTurn: async (inp: any) => {
+          retryFlags.push(inp.readOnlyRepair);
+          inp.onExternalSideEffect?.({ toolName: "bash", phase: "result", receipt: "python3 harness.py" });
+          return { outcome: "done" as const, assistantText: `attempt-${inp.step.attempt}`, hadExternalSideEffect: true, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        reviewStep: async () => {
+          retryRev += 1;
+          return { result: { passed: retryRev >= 2, verdict: retryRev >= 2 ? "PASS" : "FAIL", issues: retryRev >= 2 ? [] : ["fix calc"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sRetry.startRun({
+        cwd: dir, goal: "Idempotent compute",
+        steps: [{ id: "calc", title: "Calc", goal: "Run harness", mode: "action", retryable: true, review: true }],
+        runtime: retryRt,
+      });
+      await sRetry.waitForIdle();
+      expect(sRetry.getRun()!.status).toBe("completed");
+      expect(retryFlags).toEqual([undefined, undefined]);
+      expect(sRetry.getRun()!.steps[0]!.hadExternalSideEffect).toBeUndefined();
+
+      // 2. Non-retryable action step stays locked on repair, but explicit allowActionRetry=true in answerDecision unlocks next attempt:
+      const sUnlock = new DagScheduler();
+      const unlockFlags: Array<boolean | undefined> = [];
+      let unlockRev = 0;
+      const unlockRt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+        executeTurn: async (inp: any) => {
+          unlockFlags.push(inp.readOnlyRepair);
+          if (inp.step.attempt === 1) {
+            inp.onExternalSideEffect?.({ toolName: "bash", phase: "result", receipt: "fetched" });
+            return { outcome: "done" as const, assistantText: "bad draft", hadExternalSideEffect: true, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          if (inp.step.attempt === 2) {
+            return { outcome: "needs_decision" as const, assistantText: "locked", decision: { question: "Allow re-running script?", askedAt: Date.now() }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          return { outcome: "done" as const, assistantText: "fixed draft", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+        reviewStep: async () => {
+          unlockRev += 1;
+          return { result: { passed: unlockRev >= 2, verdict: unlockRev >= 2 ? "PASS" : "FAIL", issues: unlockRev >= 2 ? [] : ["wrong filing"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sUnlock.startRun({
+        cwd: dir, goal: "Re-auth action retry",
+        steps: [{ id: "collect", title: "Collect", goal: "Fetch filings", mode: "action", review: true }],
+        runtime: unlockRt,
+      });
+      await sUnlock.waitForIdle();
+      expect(sUnlock.getRun()!.status).toBe("waiting_decision");
+      expect(unlockFlags).toEqual([undefined, true]);
+      await sUnlock.answerDecision("collect", "Yes, rewrite /tmp files", unlockRt, { allowActionRetry: true });
+      await sUnlock.waitForIdle();
+      expect(sUnlock.getRun()!.status).toBe("completed");
+      expect(unlockFlags).toEqual([undefined, true, undefined]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

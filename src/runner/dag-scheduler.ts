@@ -10,7 +10,7 @@ export type { ApplyPreviewResult } from "./run-delivery.ts";
 export { formatNonGitWriteBlockMsg, isRunActive, loadActiveRun, NON_GIT_WRITE_BLOCK_MSG, runNeedsDeliveryTools, runStateFilePath } from "./run-store.ts";
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./step-pipeline.ts";
 
-export interface BudgetAnswerOptions { budgetDecision?: "stop" | "continue" | "keep_paused"; newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; }
+export interface BudgetAnswerOptions { budgetDecision?: "stop" | "continue" | "keep_paused"; newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; allowActionRetry?: boolean; }
 
 export class DagScheduler {
   private run: RunState | null = null;
@@ -139,7 +139,7 @@ export class DagScheduler {
     const target = explicitTarget ?? store.resolveWaitingDecisionStep(runRef, stepId);
     await this.waitForStepIdle(target.id);
     if (store.isRunTerminalOrStale(this.run, runRef) || target.status !== "waiting_decision") throw new Error("等待期间计划状态已变更，无法应用该拍板。");
-    store.applyStepDecisionAnswer(runRef, target, trimmed);
+    store.applyStepDecisionAnswer(runRef, target, trimmed, options?.allowActionRetry);
     this.persist(); this.kickSchedule();
     return runRef;
   }
@@ -330,6 +330,7 @@ export class DagScheduler {
       try {
         if (launcher) {
           const started = await launcher.launch({ agent, assignment, label }, (lane) => work(lane));
+          if (started.id && run && this.run === run) for (const st of run.steps) if (laneKeys.includes(st.id) && !st.agentHubId) st.agentHubId = started.id;
           cancelFn = started.cancel;
           if (cancelFn) for (const k of laneKeys) this.laneCancels.set(k, cancelFn);
           if (run && (this.run !== run || run.status === "paused" || run.status === "cancelled")) { try { void cancelFn?.(); } catch (e) { void e; } }

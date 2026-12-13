@@ -763,4 +763,127 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       rmSync(nonGit, { recursive: true, force: true });
     }
   });
+
+  test("blocks same-turn waiting_decision answer, blocks wait polling during active run, escalates assist nudge & defaults swarm_explore action branches to retryable", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-dogfood-fixes-"));
+    try {
+      const tools = new Map<string, any>();
+      const handlers = new Map<string, (...args: any[]) => any>();
+      let activeTools = ["read", "edit", "write", "bash", "web_search", "wait"];
+      const ctx = { cwd: dir, isProjectTrusted: true };
+      const lockFile = path.join(dir, "lock.json");
+      writeFileSync(lockFile, JSON.stringify({ settings: { "omp-rails": { mode: "assist", rigor: "balanced" } } }));
+      const prevLock = process.env.OMP_RAILS_PLUGIN_LOCK_PATH;
+      process.env.OMP_RAILS_PLUGIN_LOCK_PATH = lockFile;
+      try {
+        railsExtension({
+          registerTool: (t: any) => tools.set(t.name, t),
+          registerCommand: () => undefined,
+          on: (ev: string, fn: any) => handlers.set(ev, fn),
+          getActiveTools: () => activeTools,
+          setActiveTools: async (next: string[]) => { activeTools = next; },
+          pi: { isReadOnlyAgent: ({ tools: list }: { tools: string[] }) => list.every((t) => ["read", "web_search", "wait"].includes(t)) },
+        });
+        const inputHook = handlers.get("input")!;
+        const toolCallHook = handlers.get("tool_call")!;
+        const toolResultHook = handlers.get("tool_result")!;
+        const beforeStartHook = handlers.get("before_agent_start")!;
+
+        // 1. Escalated assist nudge fires at 6 and again at 12 substantive calls:
+        inputHook({ source: "user" }, ctx);
+        for (let i = 1; i <= 5; i += 1) {
+          expect(toolResultHook({ toolName: "web_search", input: { q: `q${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
+        }
+        const firstNudge = toolResultHook({ toolName: "web_search", input: { q: "q6" }, content: [{ type: "text", text: "ok" }] }, ctx);
+        expect(firstNudge?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
+        for (let i = 7; i <= 11; i += 1) {
+          expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
+        }
+        const secondNudge = toolResultHook({ toolName: "bash", input: { command: "echo 12" }, content: [{ type: "text", text: "ok" }] }, ctx);
+        expect(secondNudge?.content?.at(-1)?.text).toContain("再次提醒");
+
+        // 2. swarm_explore with branchMode='action' marks action branches retryable=true by default:
+        await tools.get("dag_run")!.execute("d-sw", {
+          goal: "Compare two filings", template: "swarm_explore", branchMode: "action",
+          branches: ["Branch A", "Branch B"],
+        }, undefined, undefined, ctx);
+        const swDisk = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
+        expect(swDisk.steps[0].retryable).toBe(true);
+        expect(swDisk.steps[1].retryable).toBe(true);
+        await tools.get("dag_control")!.execute("c-sw", { action: "cancel" }, undefined, undefined, ctx);
+
+        // 3. Same-turn waiting_decision -> answer is blocked until a new human turn arrives:
+        inputHook({ source: "user" }, ctx);
+        const futureAsk = Date.now() + 50;
+        mkdirSync(path.join(dir, ".omp-rails"), { recursive: true });
+        writeFileSync(runStateFilePath(dir), JSON.stringify({
+          schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "r-wait-turn", cwd: dir, goal: "G", isGitRepo: false,
+          status: "waiting_decision", spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+          steps: [{
+            id: "collect", title: "Collect", goal: "Collect", mode: "action", dependsOn: [], join: "all",
+            status: "waiting_decision", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0,
+            hadExternalSideEffect: true, decision: { question: "Allow retry?", askedAt: futureAsk },
+          }],
+        }));
+        const sameTurnAns = await tools.get("dag_control")!.execute(
+          "c-ans-blocked", { action: "answer", stepId: "collect", answer: "Allow", allowActionRetry: true }, undefined, undefined, ctx,
+        );
+        expect(sameTurnAns.details?.blocked).toBe(true);
+        expect(sameTurnAns.content[0].text).toContain("拍板回复已拦截");
+        await new Promise((r) => setTimeout(r, 70));
+        inputHook({ source: "user" }, ctx);
+        const nextTurnAns = await tools.get("dag_control")!.execute(
+          "c-ans-ok", { action: "answer", stepId: "collect", answer: "Allow", allowActionRetry: true }, undefined, undefined, ctx,
+        );
+        expect(nextTurnAns.details?.blocked).toBeUndefined();
+        expect(nextTurnAns.content[0].text).toContain("已将用户拍板传回");
+        await tools.get("dag_control")!.execute("c-ans-cancel", { action: "cancel" }, undefined, undefined, ctx);
+
+        // 4. strict_coordinator removes native 'wait' from active tools, and active owned run blocks wait polling:
+        writeFileSync(lockFile, JSON.stringify({ settings: { "omp-rails": { mode: "strict_coordinator", rigor: "balanced" } } }));
+        await beforeStartHook({ reason: "prompt", systemPrompt: "base" }, ctx);
+        expect(activeTools).not.toContain("wait");
+        expect(activeTools).toContain("dag_run");
+
+        writeFileSync(lockFile, JSON.stringify({ settings: { "omp-rails": { mode: "assist", rigor: "balanced" } } }));
+        await beforeStartHook({ reason: "prompt", systemPrompt: "base" }, ctx);
+        const slowRunRes = await tools.get("dag_run")!.execute("d-wait", {
+          goal: "Keep running briefly",
+          steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read" }],
+        }, undefined, undefined, {
+          ...ctx,
+          startAgent: () => ({ id: "bg-1", done: new Promise(() => undefined), cancel: () => undefined }),
+        });
+        expect(slowRunRes.content[0].text).toContain("已启动后台计划");
+        const activeRunId = slowRunRes.details?.runId as string;
+        await Promise.resolve();
+        const blockedWaitAll = toolCallHook({ toolName: "wait", input: {} }, ctx);
+        expect(blockedWaitAll?.block).toBe(true);
+        const blockedWaitOwn = toolCallHook({ toolName: "wait", input: { ids: [activeRunId] } }, ctx);
+        expect(blockedWaitOwn?.block).toBe(true);
+        const blockedWaitHub = toolCallHook({ toolName: "wait", input: { ids: ["bg-1"] } }, ctx);
+        expect(blockedWaitHub?.block).toBe(true);
+        expect(toolCallHook({ toolName: "wait", input: { ids: ["bg-10"] } }, ctx)).toBeUndefined();
+        expect(toolCallHook({ toolName: "wait", input: { ids: ["unrelated-job-9"] } }, ctx)).toBeUndefined();
+        await tools.get("dag_control")!.execute("c-wait-cancel", { action: "cancel" }, undefined, undefined, ctx);
+
+        let parSeq = 0;
+        await tools.get("dag_run")!.execute("d-wait-par", {
+          goal: "Parallel wait guard", template: "swarm_explore", branches: ["Branch A", "Branch B"],
+        }, undefined, undefined, {
+          ...ctx,
+          startAgent: () => ({ id: `par-hub-${++parSeq}`, done: new Promise(() => undefined), cancel: () => undefined }),
+        });
+        await Promise.resolve();
+        expect(toolCallHook({ toolName: "wait", input: { ids: ["par-hub-2"] } }, ctx)?.block).toBe(true);
+        expect(toolCallHook({ toolName: "wait", input: { ids: ["unrelated-job-9"] } }, ctx)).toBeUndefined();
+        await tools.get("dag_control")!.execute("c-wait-par-cancel", { action: "cancel" }, undefined, undefined, ctx);
+      } finally {
+        if (prevLock === undefined) delete process.env.OMP_RAILS_PLUGIN_LOCK_PATH;
+        else process.env.OMP_RAILS_PLUGIN_LOCK_PATH = prevLock;
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
