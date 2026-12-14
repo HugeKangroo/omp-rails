@@ -7,6 +7,7 @@ export type TemplateName = (typeof TEMPLATE_NAMES)[number];
 export type StepMode = "read" | "action" | "write";
 export type WorkspaceDriverKind = "git" | "native_cow";
 export type JoinPolicy = "all" | "first_pass";
+export type ApplyMode = "auto" | "confirm";
 export type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
 export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
 export interface RailsSettings { mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string; maxCostUsd: number; }
@@ -55,4 +56,5 @@ export interface RunState {
   spentUsd: number; maxCostUsd: number; rigor: RigorMode; createdAt: number; updatedAt: number;
   summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
   error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];
+  applyMode?: ApplyMode; authorizedSensitive?: string[]; autoApplied?: boolean; autoApplyHoldReason?: string;
 }

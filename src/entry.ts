@@ -48,21 +48,18 @@ function guardAssistSensitiveWrite(pi: any, ev: any, cwd: string, repoRoot: stri
   if (blocked.length === 0) return undefined;
   return {
     block: true,
-    reason: `受保护的规范/需求/技能文件 (${blocked.join(", ")}) 不能在主会话直接修改，必须经后台隔离流水线并预览确认。请改用 dag_run（bash 中可直接执行：dag_run -j '{"goal":"...","template":"implement"}'），完成后用 dag_apply -j '{"action":"preview"}' 给用户确认；切勿改用 bash 直接覆写文件。`,
+    reason: `受保护的规范/需求/技能文件 (${blocked.join(", ")}) 不能在主会话直接修改，请改用 dag_run 隔离校验后交付（bash 中可直接执行：dag_run -j '{"goal":"...","template":"implement"}'）；切勿改用 bash 直接覆写文件。`,
   };
 }
 
 function createToolSurfaceManager(pi: any) {
   let strictBaselineTools: string[] | null = null;
   const deliverySet = new Set<string>(DELIVERY_ONLY_TOOL_NAMES);
-
   const apply = async (mode: RailsSettings["mode"], keepDeliveryTools: boolean): Promise<boolean> => {
     if (typeof pi?.setActiveTools !== "function" || typeof pi?.getActiveTools !== "function") return false;
     try {
       const active: string[] = Array.isArray(pi.getActiveTools()) ? pi.getActiveTools() : [];
-      let next: string[];
-      let clearBaseline = false;
-
+      let next: string[], clearBaseline = false;
       if (mode === "strict_coordinator") {
         if (strictBaselineTools === null) strictBaselineTools = active.filter((t) => !HARNESS_TOOL_SET.has(t));
         next = [...new Set([...active.filter((t) => !HARNESS_TOOL_SET.has(t) && t !== "wait" && isHostReadOnlyTool(pi, t)), ...HARNESS_TOOL_NAMES])];
@@ -75,17 +72,11 @@ function createToolSurfaceManager(pi: any) {
           ? (keepDeliveryTools ? [...new Set([...baseNative, ...DELIVERY_ONLY_TOOL_NAMES])] : baseNative.filter((t) => !deliverySet.has(t)))
           : [...new Set([...baseNative, ...HARNESS_TOOL_NAMES])];
       }
-      if (sameToolSet(active, next)) {
-        if (clearBaseline) strictBaselineTools = null;
-        return false;
-      }
+      if (sameToolSet(active, next)) { if (clearBaseline) strictBaselineTools = null; return false; }
       await pi.setActiveTools(next);
       if (clearBaseline) strictBaselineTools = null;
       return true;
-    } catch (err) {
-      void err;
-      return false;
-    }
+    } catch (err) { void err; return false; }
   };
   return { apply, resetBaseline: () => { strictBaselineTools = null; } };
 }
@@ -157,11 +148,16 @@ export default function railsExtension(pi: any): void {
     canWriteCache.set(abs, ok);
     return ok;
   };
-  let humanTurn = 0;
-  let wakeupTurn = 0;
-  let lastHumanPromptAt = 0;
-  let sessionEpoch = 0;
-  const markHumanTurn = (): void => { humanTurn += 1; lastHumanPromptAt = Date.now(); };
+  let humanTurn = 0, wakeupTurn = 0, lastHumanPromptAt = 0, sessionEpoch = 0;
+  const recentHumanPrompts: string[] = [];
+  const markHumanTurn = (text?: unknown): void => {
+    humanTurn += 1; lastHumanPromptAt = Date.now();
+    const cleaned = typeof text === "string" ? text.trim() : "";
+    if (cleaned && recentHumanPrompts.at(-1) !== cleaned) {
+      recentHumanPrompts.push(cleaned);
+      if (recentHumanPrompts.length > 6) recentHumanPrompts.shift();
+    }
+  };
   const assistTurnKey = (): string => `${sessionEpoch}:${humanTurn}:${wakeupTurn}`;
 
   const resolveRepoKey = (cwd: string): string => {
@@ -185,7 +181,7 @@ export default function railsExtension(pi: any): void {
 
   const syncSessionSurface = async (ctx: any, resetHint: boolean) => {
     const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd);
-    if (resetHint) { shownMaintenanceHints.delete(repoKey); toolSurface.resetBaseline(); sessionEpoch += 1; }
+    if (resetHint) { shownMaintenanceHints.delete(repoKey); toolSurface.resetBaseline(); sessionEpoch += 1; recentHumanPrompts.length = 0; }
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     const run = getScheduler(cwd).hydrate(cwd);
     syncHostStatusUi(ctx, settings.mode, run);
@@ -196,13 +192,14 @@ export default function railsExtension(pi: any): void {
   registerHarnessTools({
     pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveTrust: resolveProjectTrust,
     loadSettings, getTurnState: () => ({ epoch: sessionEpoch, turn: humanTurn, lastPromptAt: lastHumanPromptAt }),
+    consumeHumanPrompts: () => recentHumanPrompts.splice(0),
   });
   registerDiagnosticCommands(pi, getScheduler, resolveRepoKey);
 
   pi.on("session_start", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, false); });
   pi.on("session_switch", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
   pi.on("session_branch", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
-  pi.on("input", (ev: any) => { if (ev?.source !== "extension") markHumanTurn(); });
+  pi.on("input", (ev: any) => { if (ev?.source !== "extension") markHumanTurn(ev?.text); });
 
   pi.on("tool_call", (ev: any, ctx: any) => {
     const cwd = ctx?.cwd ?? process.cwd();
@@ -224,7 +221,7 @@ export default function railsExtension(pi: any): void {
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
-    if (ev?.reason === "prompt") markHumanTurn(); else wakeupTurn += 1;
+    if (ev?.reason === "prompt") markHumanTurn(ev?.prompt); else wakeupTurn += 1;
     const { repoKey, settings, run } = await syncSessionSurface(ctx, false);
     if (settings.mode === "off") {
       const stripped = injectPlaybookOnce(ev?.systemPrompt, null);

@@ -51,6 +51,23 @@ export function isGovernanceSensitivePath(relPath: string): boolean {
     || /(?:^|\/)\.omp\/(?:skills|agents)(?:\/|$)/.test(norm)
     || /(?:^|\/)\.omp\/plugin-overrides\.json$/.test(norm);
 }
+const SENSITIVE_SCOPES: readonly [string, RegExp, (norm: string) => boolean][] = [
+  ["agents.md", /\bagents\.md\b/i, (n) => path.posix.basename(n) === "agents.md"],
+  ["claude.md", /\bclaude\.md\b/i, (n) => path.posix.basename(n) === "claude.md"],
+  ["spec", /\bspec\.md\b|docs\/spec\b|需求真源/i, isSpecDocPath],
+  [".omp/agents", /\.omp\/agents\b/i, (n) => /(?:^|\/)\.omp\/agents(?:\/|$)/.test(n)],
+  [".omp/skills", /\.omp\/skills\b/i, (n) => /(?:^|\/)\.omp\/skills(?:\/|$)/.test(n)],
+  [".omp/plugin-overrides.json", /plugin-overrides\.json\b/i, (n) => /(?:^|\/)\.omp\/plugin-overrides\.json$/.test(n)],
+];
+export function extractAuthorizedSensitiveScopes(humanPrompts: readonly string[]): string[] {
+  const joined = humanPrompts.join("\n").trim();
+  return joined ? SENSITIVE_SCOPES.filter(([, re]) => re.test(joined)).map(([scope]) => scope) : [];
+}
+export function isSensitiveFileAuthorized(relPath: string, scopes: readonly string[]): boolean {
+  if (scopes.length === 0) return false;
+  const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
+  return SENSITIVE_SCOPES.some(([scope, , match]) => scopes.includes(scope) && match(norm));
+}
 
 function parseRule(raw: unknown, cwd: string): DocSyncRule | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;

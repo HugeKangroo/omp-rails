@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { buildDagSteps, extendDagSteps, findReadySteps, isLinearPlan } from "../core/dag-graph.ts";
-import type { RunState, StepInput, StepState, TemplateName } from "../core/types.ts";
+import type { ApplyMode, RunState, StepInput, StepState, TemplateName } from "../core/types.ts";
 import type { RestoreUndoResult } from "./fs-diff.ts";
 import * as delivery from "./run-delivery.ts";
 import * as store from "./run-store.ts";
@@ -14,6 +14,11 @@ export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./
 
 export interface BudgetAnswerOptions { budgetDecision?: "stop" | "continue" | "keep_paused"; newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; allowActionRetry?: boolean; }
 
+export interface StartRunInput {
+  cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string;
+  acceptance?: readonly string[]; verify?: readonly string[]; template?: TemplateName;
+  applyMode?: ApplyMode; authorizedSensitive?: readonly string[]; steps: StepInput[]; runtime: SchedulerRuntime;
+}
 export class DagScheduler {
   private run: RunState | null = null;
   private readonly controllers = new Map<string, { token: number; ctrl: AbortController }>();
@@ -60,7 +65,7 @@ export class DagScheduler {
     this.closeLaneHandles(); if (stale) store.LIVE_RUN_OWNERS.delete(stale.runId);
   }
 
-  startRun(input: { cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[]; template?: TemplateName; steps: StepInput[]; runtime: SchedulerRuntime }): RunState {
+  startRun(input: StartRunInput): RunState {
     const needsWrite = input.steps.some((s) => s.mode === "write");
     buildDagSteps(input.steps);
     const probe = probeWorkspace(input.cwd, input.scopeDir);
@@ -69,23 +74,21 @@ export class DagScheduler {
     let prior: RunState | null = null;
     const nextRun = store.withRunLock(probe.root, () => {
       this.hydrate(input.cwd); store.assertCanStartNewRun(this.run); prior = this.run;
-      const runId = `run-${randomUUID().slice(0, 8)}`;
-      const ws = initializeRunWorkspace(probe, runId, needsWrite);
+      const runId = `run-${randomUUID().slice(0, 8)}`, ws = initializeRunWorkspace(probe, runId, needsWrite);
       const created = store.createInitialRunState({
         runId, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
-        scopeDir: probe.scopeRel, ...ws,
-        goal: input.goal, context: input.context, acceptance: input.acceptance, verify: input.verify, template: input.template, steps: input.steps, settings: input.runtime.settings,
+        scopeDir: probe.scopeRel, ...ws, applyMode: input.applyMode, authorizedSensitive: input.authorizedSensitive,
+        goal: input.goal, context: input.context, acceptance: input.acceptance, verify: input.verify,
+        template: input.template, steps: input.steps, settings: input.runtime.settings,
       });
       try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true }); }
       catch (err) { this.run = prior; cleanupRunWorkspaces(created, []); throw err; }
       return created;
     });
-    store.cleanupPriorRunArtifacts(prior);
-    this.kickSchedule();
-    return nextRun;
+    store.cleanupPriorRunArtifacts(prior); this.kickSchedule(); return nextRun;
   }
 
-  extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime): RunState {
+  extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime, extraAuthorizedSensitive?: readonly string[]): RunState {
     this.refreshIdleRun();
     const run = store.assertRunMutable(this.run, "追加步骤", false);
     this.assertNotOwnedElsewhere(run, "追加步骤");
@@ -93,6 +96,7 @@ export class DagScheduler {
     extendDagSteps(run.steps, additions);
     if (additions.some((s) => s.mode === "write")) ensureRunWorkspaceBaseline(run);
     if (runtime) this.runtime = runtime;
+    if (extraAuthorizedSensitive?.length) run.authorizedSensitive = [...new Set([...(run.authorizedSensitive ?? []), ...extraAuthorizedSensitive])];
     store.appendExtendedSteps(run, additions);
     this.persist(); this.verifyAbort?.abort(); this.kickSchedule();
     return run;
@@ -154,15 +158,13 @@ export class DagScheduler {
     this.persist(); delivery.cleanupStepWorktreeHandles(runRef, staleWts);
     await this.advanceAfterStep(runRef);
   }
-
   pauseRun(stepId?: string): RunState {
     this.refreshIdleRun();
     const run = store.assertRunMutable(this.run, "暂停");
     this.assertNotOwnedElsewhere(run, "暂停");
     if (run.status === "failed") throw new Error("当前计划已处于失败状态，无需暂停（可直接 resume 重试、extend 补修或 cancel 取消）。");
     if (stepId && run.status === "verifying") throw new Error("候选改动正在集成校验中，无法按单个步骤暂停；如需中止请暂停或取消整个计划。");
-    const pausingWholeVerify = !stepId && run.status === "verifying";
-    const pausedSteps = store.markTargetStepsPaused(run, stepId);
+    const pausingWholeVerify = !stepId && run.status === "verifying", pausedSteps = store.markTargetStepsPaused(run, stepId);
     if (pausedSteps.length === 0 && !pausingWholeVerify) throw new Error("当前计划没有处于运行中或等待中的步骤可暂停。");
     for (const step of pausedSteps) this.controllers.get(step.id)?.ctrl.abort();
     if (pausingWholeVerify) this.verifyAbort?.abort();
@@ -396,15 +398,21 @@ export class DagScheduler {
   }
 
   private async runIntegrateAndVerify(run: RunState): Promise<void> {
-    delivery.integrateSettledRun(run, this.runtime?.isProjectTrusted ?? false);
-    if (!this.persist({ background: true }) || this.run !== run || run.status !== "verifying" || !run.candidateCommit || !this.runtime) return;
-    const expectedCandidate = run.candidateCommit, expectedRev = run.revision, ctrl = new AbortController();
-    this.verifyAbort = ctrl;
-    try {
-      const check = await delivery.verifyIntegratedCandidate(run, { ...this.runtime, signal: ctrl.signal });
-      if (ctrl.signal.aborted || this.run !== run || run.status !== "verifying" || run.candidateCommit !== expectedCandidate || run.revision !== expectedRev) return;
-      delivery.applyIntegratedVerifyOutcome(run, expectedCandidate, check, this.runtime.isProjectTrusted);
-      this.persist({ background: true });
-    } finally { if (this.verifyAbort === ctrl) this.verifyAbort = null; }
+    const isTrusted = this.runtime?.isProjectTrusted ?? false;
+    delivery.integrateSettledRun(run, isTrusted);
+    if (!this.persist({ background: true }) || this.run !== run) return;
+    if (run.status === "verifying" && run.candidateCommit && this.runtime) {
+      const expectedCandidate = run.candidateCommit, expectedRev = run.revision, ctrl = new AbortController();
+      this.verifyAbort = ctrl;
+      try {
+        const check = await delivery.verifyIntegratedCandidate(run, { ...this.runtime, signal: ctrl.signal });
+        if (ctrl.signal.aborted || this.run !== run || run.status !== "verifying" || run.candidateCommit !== expectedCandidate || run.revision !== expectedRev) return;
+        delivery.applyIntegratedVerifyOutcome(run, expectedCandidate, check, isTrusted);
+        if (!this.persist({ background: true }) || this.run !== run) return;
+      } finally { if (this.verifyAbort === ctrl) this.verifyAbort = null; }
+    }
+    if (run.status === "ready_to_apply" && run.applyMode === "auto") {
+      delivery.tryAutoApplyCandidate(run, isTrusted, () => { this.persist({ background: true }); }, () => this.run === run);
+    }
   }
 }

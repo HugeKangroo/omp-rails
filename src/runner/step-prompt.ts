@@ -33,7 +33,7 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
   const customBody = (agentSpec?.systemPrompt ?? agentSpec?.prompt ?? "").trim();
   const decisionRule = input.noContextFiles === true
     ? ""
-    : " Only call `need_decision` if you hit a genuine ambiguity, missing preference, or creative/direction trade-off requiring the human user's decision.";
+    : " Run unattended without interrupting the user mid-task: for reversible choices or minor ambiguities, pick the best reasonable default consistent with the goal and list your assumptions in the final report. Call `need_decision` ONLY on a hard unresolvable blocker (missing credentials/access, direct contradiction in user requirements, or an unplanned irreversible external action) — your branch will be parked for the final consolidated handoff while other runnable work finishes.";
   const modeGuidance = input.readOnlyRepair
     ? (input.step.mode === "write"
       ? "You are in EXTERNAL-LOCKED repair mode because non-local external tools ALREADY ran in an earlier attempt. "

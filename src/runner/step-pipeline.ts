@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
-import { collectUpstreamWriteSteps } from "../core/dag-graph.ts";
+import { collectUpstreamWriteSteps, isStepRetryable } from "../core/dag-graph.ts";
 import { collectUpstreamDeliverables, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
 import { getRigorPolicy } from "../core/settings.ts";
@@ -112,7 +112,7 @@ function popInFlightCall(inFlight: string[], toolName: string, callId?: string):
   }
 }
 function recordExternalSideEffect(run: RunState, step: StepState, ev: ExternalSideEffectEvent, persist: () => void): void {
-  const nonRetryable = step.retryable !== true;
+  const nonRetryable = !isStepRetryable(step);
   if (nonRetryable) step.hadExternalSideEffect = true;
   const ledger = step.actionLedger ?? { inFlight: [], failedCalls: [], succeededCalls: 0, seq: 0 };
   step.actionLedger = ledger;
@@ -231,7 +231,7 @@ export async function runStepPipeline(input: {
   const effectiveSettings: RailsSettings = { ...runtime.settings, rigor: run.rigor };
   const policy = getRigorPolicy(run.rigor);
   const { isTerminalStep, deferToIntegratedReview } = getStepReviewTopology(run, step);
-  const hasGate = step.mode === "write" || Boolean(step.verify?.length)
+  const hasGate = step.mode === "write" || (step.mode === "action" && isStepRetryable(step)) || Boolean(step.verify?.length)
     || shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir, isTerminalStep, deferToIntegratedReview });
   const maxAttempts = hasGate ? policy.maxRepairRounds + 1 : 1;
   const upstreamSummaries = collectUpstreamDeliverables(run, step);
@@ -244,7 +244,7 @@ export async function runStepPipeline(input: {
     if (attempt > 1 && isBudgetExceeded(run)) { run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; persist(); return; }
     let assistantText: string;
     const pending = attempt === 1 ? step.pendingReview : undefined;
-    const readOnlyRepair = step.mode !== "read" && step.hadExternalSideEffect === true && step.retryable !== true;
+    const readOnlyRepair = step.mode !== "read" && step.hadExternalSideEffect === true && !isStepRetryable(step);
     const preConflictFps = new Map<string, FileFingerprint>();
     if (pending) {
       assistantText = pending.output; step.pendingReview = undefined; step.reviewResult = undefined; step.error = undefined;
@@ -261,7 +261,7 @@ export async function runStepPipeline(input: {
         readOnlyRepair, attempt > policy.escalateAfterFailures, signal, persist, lane,
       );
       step.spentUsd += turn.usage.costUsd; run.spentUsd += turn.usage.costUsd;
-      if (turn.hadExternalSideEffect && step.retryable !== true) step.hadExternalSideEffect = true;
+      if (turn.hadExternalSideEffect && !isStepRetryable(step)) step.hadExternalSideEffect = true;
       if (step.mode === "action") { preserveActionReceipt(step, turn.assistantText, readOnlyRepair); persist(); }
       if (settleNonDoneTurn(run, step, turn, signal, persist)) return;
       assistantText = turn.assistantText;

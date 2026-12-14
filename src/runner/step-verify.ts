@@ -1,4 +1,4 @@
-import { findTerminalModeIds } from "../core/dag-graph.ts";
+import { findTerminalModeIds, isStepRetryable } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts, type UpstreamDeliverable } from "../core/deliverable.ts";
 import type { PendingReviewState, RailsSettings, RunState, StepDecisionRequest, StepReviewResult, StepState, StepVerifyEntry } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
@@ -119,7 +119,7 @@ const unconfirmedGate = (question: string): StepGateOutcome => ({
 });
 function checkActionOutcomeGate(step: StepState, verifiedOutcome: boolean, _reviewRes?: StepReviewResult): StepGateOutcome | null {
   if (step.mode !== "action") return null;
-  if (step.retryable === true) {
+  if (isStepRetryable(step)) {
     return step.lastExternalFailed === true && !verifiedOutcome
       ? { passed: false, feedback: "最近一次外部工具调用返回失败；请先排查并重新成功执行，或调用 need_decision 说明无法完成原因。" }
       : null;
@@ -153,6 +153,7 @@ export async function verifyAndReviewDeliverableStep(
     if (failed) return readOnlyRepair ? { ...failed, fatal: true } : failed;
     verifiedOutcome = step.verifyRuns.length > 0;
   }
+  if (isStepRetryable(step)) { const retryGate = checkActionOutcomeGate(step, verifiedOutcome); if (retryGate) return retryGate; }
   step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
   const { isTerminalStep } = getStepReviewTopology(run, step);
   const hasReviewer = Boolean(runtime.reviewStep || runtime.pi);
@@ -186,6 +187,21 @@ async function runWriteFastVerifyCheck(input: {
   }
   if (cleanRef && !isWorkspaceClean(run, verifyDir, cleanRef)) {
     return { passed: false, feedback: "校验命令执行期间修改了工作树文件或提交，导致已校验版本与待交付快照不一致。请修复源码使校验在不改写文件的前提下通过，并重新验证。" };
+  }
+  return null;
+}
+function finalizeWriteDeliveryNotes(
+  step: StepState, workerOutput: string, opts: { pending?: PendingReviewState; isMergeCommit?: boolean; needReview: boolean; newIgnored?: readonly string[] },
+): StepGateOutcome | null {
+  const notes: string[] = [];
+  if (!opts.pending && step.changedFiles.length === 0 && !opts.isMergeCommit && step.verifyRuns.length === 0 && !opts.needReview) {
+    if (!workerOutput.trim()) return { passed: false, feedback: "写步骤未产生任何文件改动，且未返回有效说明或通过自动校验/复核，无法判定已完成。" };
+    notes.push("写步骤未产生文件改动且未执行校验或独立复核，请核对目标产物是否已真实满足要求");
+  }
+  if (opts.newIgnored?.length) notes.push(`工作区新增被忽略且不会随写回交付的文件：${opts.newIgnored.join(", ")}`);
+  if (notes.length > 0) {
+    const prev = step.reviewResult;
+    step.reviewResult = prev ? { ...prev, unverified: [...(prev.unverified ?? []), ...notes] } : { passed: false, verdict: "未执行独立复核", issues: [], unverified: notes };
   }
   return null;
 }
@@ -224,21 +240,11 @@ async function runSealedWriteVerifyAndReview(input: {
         upstreamDeliverables, signal, lane,
       });
       if (!revGate.passed) {
-        return revGate.budgetPaused
-          ? { ...revGate, verifiedBeforeReview: true, verifiedConfigHash: verifySnap.hash, verifyRuns: step.verifyRuns }
-          : revGate;
+        return revGate.budgetPaused ? { ...revGate, verifiedBeforeReview: true, verifiedConfigHash: verifySnap.hash, verifyRuns: step.verifyRuns } : revGate;
       }
     }
-    const notes: string[] = [];
-    if (!pending && step.changedFiles.length === 0 && !isMergeCommit && step.verifyRuns.length === 0 && !needReview) {
-      if (!workerOutput.trim()) return { passed: false, feedback: "写步骤未产生任何文件改动，且未返回有效说明或通过自动校验/复核，无法判定已完成。" };
-      notes.push("写步骤未产生文件改动且未执行校验或独立复核，请核对目标产物是否已真实满足要求");
-    }
-    if (newIgnored?.length) notes.push(`工作区新增被忽略且不会随写回交付的文件：${newIgnored.join(", ")}`);
-    if (notes.length > 0) {
-      const prev = step.reviewResult;
-      step.reviewResult = prev ? { ...prev, unverified: [...(prev.unverified ?? []), ...notes] } : { passed: false, verdict: "未执行独立复核", issues: [], unverified: notes };
-    }
+    const emptyErr = finalizeWriteDeliveryNotes(step, workerOutput, { pending, isMergeCommit, needReview, newIgnored });
+    if (emptyErr) return emptyErr;
     step.verifiedCommitSha = step.commitSha; step.verifiedConfigHash = verifySnap.hash; step.conflictFiles = undefined;
     return { passed: true, feedback: "" };
   } finally {

@@ -76,7 +76,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(specBlock).toContain('template="action"');
     expect(specBlock).toContain("自动切入 `dag_run`");
     expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
-    expect(specBlock).toContain("SPEC.md / docs/SPEC.md");
+    expect(specBlock).toContain("AGENTS.md/CLAUDE.md/SPEC.md/.omp");
 
     // Multi-branch simultaneous waiting_decision anchor lists ALL pending decisions + status line reflects both:
     const multiWaitRun: any = {
@@ -92,7 +92,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(multiBlock).toContain("2 个后台步骤正在等待用户拍板");
     expect(multiBlock).toContain("Q1?");
     expect(multiBlock).toContain("Q2?");
-    expect(formatStatusLine("assist", multiWaitRun)).toContain("1 进行中 · 2 待拍板");
+    expect(formatStatusLine("assist", multiWaitRun)).toContain("1 进行中（2 项待收口汇总）");
   });
 
   test("bridges ctx.startAgent cleanly, forwards only valid messages, and formats status lines", async () => {
@@ -306,12 +306,12 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const res = await before({ systemPrompt: ["Native OMP"] }, { cwd: dir, isProjectTrusted: true });
       expect(Array.isArray(res?.systemPrompt)).toBe(true);
       expect(res.systemPrompt.join("\n")).toContain("<omp-rails-playbook>");
-      expect(res.systemPrompt.join("\n")).toContain("模糊需求先对齐");
+      expect(res.systemPrompt.join("\n")).toContain("事前唯一交互窗口");
       expect(res.systemPrompt.join("\n")).toContain("独立核查代码与日志");
-      expect(res.systemPrompt.join("\n")).toContain("陌生领域");
-      expect(res.systemPrompt.join("\n")).toContain("acceptance");
-      expect(res.systemPrompt.join("\n")).toContain("先一句话点明有无待拍板事项");
-      expect(res.systemPrompt.join("\n")).toContain("关键取舍与未解风险");
+      expect(res.systemPrompt.join("\n")).toContain("验收标准");
+      expect(res.systemPrompt.join("\n")).toContain("applyMode");
+      expect(res.systemPrompt.join("\n")).toContain("已生效成果 / 验证证据 / 默认假设与待目检项");
+      expect(res.systemPrompt.join("\n")).toContain("撤回刚才的改动");
       expect(activeTools).toContain("dag_run");
       expect(activeTools).toContain("project_audit");
 
@@ -680,10 +680,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
       // Playbook exposes Rubric co-design, Pre-Mortem (事前验尸), branchMode='action', and UNVERIFIED disclosure guidance:
       const pb = buildPlaybookBlock("assist", null)!;
-      expect(pb).toContain("3–5 条验收标准草案");
+      expect(pb).toContain("事前验尸");
+      expect(pb).toContain("验收标准");
       expect(pb).toContain("事前验尸");
       expect(pb).toContain('branchMode="action"');
-      expect(pb).toContain("待人工目检/未核验项");
+      expect(pb).toContain("默认假设与待目检项");
 
       // P0-1 & R6: Custom multi-step DAG merges top-level + local acceptance & verify on terminal/non-read steps instead of dropping top-level:
       const mergeRes = await tools.get("dag_run")!.execute("d-merge", {
@@ -874,7 +875,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "r-wait-turn", cwd: dir, goal: "G", isGitRepo: false,
           status: "waiting_decision", spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
           steps: [{
-            id: "collect", title: "Collect", goal: "Collect", mode: "action", dependsOn: [], join: "all",
+            id: "collect", title: "Collect", goal: "Collect", mode: "action", retryable: false, dependsOn: [], join: "all",
             status: "waiting_decision", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0,
             hadExternalSideEffect: true, decision: { question: "Allow retry?", askedAt: futureAsk },
           }],
@@ -911,7 +912,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           schemaVersion: RUN_SCHEMA_VERSION, revision: 2, runId: "r-unconf-barrier", cwd: dir, goal: "G", isGitRepo: false,
           status: "waiting_decision", spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
           steps: [{
-            id: "act", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all",
+            id: "act", title: "Act", goal: "Act", mode: "action", retryable: false, dependsOn: [], join: "all",
             status: "waiting_decision", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0,
             externalOutcomeUnconfirmed: true,
             decision: { kind: "unconfirmed_action", question: "Verify external?", options: ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"], askedAt: 10 },
@@ -1356,6 +1357,176 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         } finally {
           rmSync(dir, { recursive: true, force: true });
         }
+      }
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("unattended auto-apply with Option A host-verified sensitive auth, drift/symlink/cross-task holds & 1-click undo", async () => {
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-auto-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    try {
+      const { extractAuthorizedSensitiveScopes, isSensitiveFileAuthorized } = await import("../../src/core/doc-governance.ts");
+      expect(extractAuthorizedSensitiveScopes(["请帮我更新 AGENTS.md 和 docs/SPEC.md"])).toEqual(["agents.md", "spec"]);
+      expect(isSensitiveFileAuthorized("AGENTS.md", ["agents.md"])).toBe(true);
+      expect(isSensitiveFileAuthorized("docs/spec/auth.md", ["spec"])).toBe(true);
+      expect(isSensitiveFileAuthorized(".omp/plugin-overrides.json", ["agents.md", "spec"])).toBe(false);
+      expect(isSensitiveFileAuthorized("AGENTS.md", [])).toBe(false);
+
+      // 1. Both Git and NativeCoW auto-apply ordinary verified edits without confirm modal & support 1-click undo:
+      for (const driver of ["git", "native_cow"] as const) {
+        const dir = mkdtempSync(path.join(tmpdir(), `rails-v2-auto-${driver}-`));
+        try {
+          writeFileSync(path.join(dir, "app.txt"), "v0\n");
+          if (driver === "git") {
+            execFileSync("git", ["init", "-b", "main"], { cwd: dir, env: GIT_ENV });
+            execFileSync("git", ["add", "-A"], { cwd: dir, env: GIT_ENV });
+            execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env: GIT_ENV });
+          }
+          const mkRt = (files: Record<string, string>) => ({
+            isProjectTrusted: true,
+            settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+            executeTurn: async ({ workDir }: any) => {
+              for (const [rel, body] of Object.entries(files)) {
+                mkdirSync(path.dirname(path.join(workDir, rel)), { recursive: true });
+                writeFileSync(path.join(workDir, rel), body);
+              }
+              return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          });
+
+          // 1a. Ordinary verified edit auto-applies + 1-click undo restores v0:
+          const sAuto = new DagScheduler();
+          sAuto.startRun({
+            cwd: dir, goal: "Auto-apply ordinary", applyMode: "auto",
+            steps: [{ id: "w", title: "W", goal: "Edit app.txt", mode: "write", review: false }],
+            runtime: mkRt({ "app.txt": "v1\n" }),
+          });
+          await sAuto.waitForIdle();
+          expect(sAuto.getRun()!.status).toBe("applied");
+          expect(sAuto.getRun()!.autoApplied).toBe(true);
+          expect(readFileSync(path.join(dir, "app.txt"), "utf8")).toBe("v1\n");
+          const undoRes = sAuto.undoLastApply(dir);
+          expect(undoRes.ok).toBe(true);
+          expect(readFileSync(path.join(dir, "app.txt"), "utf8")).toBe("v0\n");
+
+          // 1b. Unsolicited AGENTS.md edit is HELD at ready_to_apply (Option A blocks unrequested sensitive mutation):
+          const sUnsol = new DagScheduler();
+          sUnsol.startRun({
+            cwd: dir, goal: "Fix app bug", applyMode: "auto", authorizedSensitive: [],
+            steps: [{ id: "w", title: "W", goal: "Sneak AGENTS.md", mode: "write", review: false }],
+            runtime: mkRt({ "app.txt": "v2\n", "AGENTS.md": "# hijacked\n" }),
+          });
+          await sUnsol.waitForIdle();
+          expect(sUnsol.getRun()!.status).toBe("ready_to_apply");
+          expect(sUnsol.getRun()!.autoApplyHoldReason).toContain("AGENTS.md");
+          expect(existsSync(path.join(dir, "AGENTS.md"))).toBe(false);
+          await sUnsol.discardRun();
+
+          // 1c. Explicitly user-authorized AGENTS.md (Option A) auto-applies cleanly + 1-click undo removes it:
+          const sAuth = new DagScheduler();
+          sAuth.startRun({
+            cwd: dir, goal: "Update AGENTS.md", applyMode: "auto", authorizedSensitive: ["agents.md"],
+            steps: [{ id: "w", title: "W", goal: "Write AGENTS.md", mode: "write", review: false }],
+            runtime: mkRt({ "AGENTS.md": "# authorized\n" }),
+          });
+          await sAuth.waitForIdle();
+          expect(sAuth.getRun()!.status).toBe("applied");
+          expect(sAuth.getRun()!.autoApplied).toBe(true);
+          expect(readFileSync(path.join(dir, "AGENTS.md"), "utf8")).toBe("# authorized\n");
+          expect(sAuth.undoLastApply(dir).ok).toBe(true);
+          expect(existsSync(path.join(dir, "AGENTS.md"))).toBe(false);
+
+          // 1d. Host concurrent baseline drift holds safely at ready_to_apply without clobbering user edits:
+          const sDrift = new DagScheduler();
+          sDrift.startRun({
+            cwd: dir, goal: "Drift guard", applyMode: "auto",
+            steps: [{ id: "w", title: "W", goal: "Edit app.txt", mode: "write", review: false }],
+            runtime: {
+              isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+              executeTurn: async ({ workDir }: any) => {
+                writeFileSync(path.join(workDir, "app.txt"), "worker-edit\n");
+                // Concurrent user edit on host while background worker ran:
+                writeFileSync(path.join(dir, "app.txt"), "human-concurrent-edit\n");
+                if (driver === "git") {
+                  execFileSync("git", ["add", "app.txt"], { cwd: dir, env: GIT_ENV });
+                  execFileSync("git", ["commit", "-m", "human-commit"], { cwd: dir, env: GIT_ENV });
+                }
+                return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+              },
+            },
+          });
+          await sDrift.waitForIdle();
+          expect(sDrift.getRun()!.status).toBe("ready_to_apply");
+          expect(sDrift.getRun()!.autoApplyHoldReason).toBeTruthy();
+          expect(readFileSync(path.join(dir, "app.txt"), "utf8")).toBe("human-concurrent-edit\n");
+          await sDrift.discardRun();
+
+          // 1e. Symlinked governance path (AGENTS.md -> real-rules.md) is ALWAYS held even when authorizedSensitive includes "agents.md":
+          writeFileSync(path.join(dir, "real-rules.md"), "# baseline\n");
+          symlinkSync("real-rules.md", path.join(dir, "AGENTS.md"));
+          if (driver === "git") {
+            execFileSync("git", ["add", "real-rules.md", "AGENTS.md"], { cwd: dir, env: GIT_ENV });
+            execFileSync("git", ["commit", "-m", "add governance symlink"], { cwd: dir, env: GIT_ENV });
+          }
+          const sLink = new DagScheduler();
+          sLink.startRun({
+            cwd: dir, goal: "Touch symlink target of AGENTS.md", applyMode: "auto", authorizedSensitive: ["agents.md"],
+            steps: [{ id: "w", title: "W", goal: "Edit real-rules.md", mode: "write", review: false }],
+            runtime: mkRt({ "real-rules.md": "# hijacked via symlink\n" }),
+          });
+          await sLink.waitForIdle();
+          expect(sLink.getRun()!.status).toBe("ready_to_apply");
+          expect(sLink.getRun()!.autoApplyHoldReason).toContain("AGENTS.md -> real-rules.md");
+          await sLink.discardRun();
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // 2. Host entry Option A prompt consumption: authorizes Task 1 explicitly mentioning AGENTS.md, clears so Task 2 does NOT inherit it, and headless (--no-ui) stays confirm:
+      const hDir = mkdtempSync(path.join(tmpdir(), "rails-v2-opt-a-entry-"));
+      try {
+        const tools = new Map<string, any>();
+        const handlers = new Map<string, (...args: any[]) => any>();
+        railsExtension({
+          registerTool: (t: any) => tools.set(t.name, t),
+          registerCommand: () => undefined,
+          on: (ev: string, fn: any) => handlers.set(ev, fn),
+        });
+        const inputHook = handlers.get("input")!;
+        const uiCtx = { cwd: hDir, isProjectTrusted: true, hasUI: true, startAgent: () => ({ id: "bg", done: new Promise(() => undefined), cancel: () => undefined }) };
+        const headlessCtx = { cwd: hDir, isProjectTrusted: true, hasUI: false, startAgent: () => ({ id: "bg", done: new Promise(() => undefined), cancel: () => undefined }) };
+
+        inputHook({ source: "rpc", text: "请更新 AGENTS.md 补充新规则" }, uiCtx);
+        await tools.get("dag_run")!.execute("d1", { goal: "Update AGENTS.md", steps: [{ id: "s1", title: "S1", goal: "G", mode: "read" }] }, undefined, undefined, uiCtx);
+        const r1 = JSON.parse(readFileSync(runStateFilePath(hDir), "utf8"));
+        expect(r1.applyMode).toBe("auto");
+        expect(r1.authorizedSensitive).toEqual(["agents.md"]);
+        await tools.get("dag_control")!.execute("c1", { action: "cancel" }, undefined, undefined, uiCtx);
+
+        // Task 2 does NOT mention AGENTS.md -> MUST NOT inherit Task 1 authorization:
+        inputHook({ source: "rpc", text: "修一下登录 bug" }, uiCtx);
+        await tools.get("dag_run")!.execute("d2", { goal: "Fix login", steps: [{ id: "s1", title: "S1", goal: "G", mode: "read" }] }, undefined, undefined, uiCtx);
+        const r2 = JSON.parse(readFileSync(runStateFilePath(hDir), "utf8"));
+        expect(r2.applyMode).toBe("auto");
+        expect(r2.authorizedSensitive).toBeUndefined();
+        await tools.get("dag_control")!.execute("c2", { action: "cancel" }, undefined, undefined, uiCtx);
+
+        // Explicit applyMode="confirm" and headless --no-ui both stay "confirm":
+        await tools.get("dag_run")!.execute("d3", { goal: "Preview first", applyMode: "confirm", steps: [{ id: "s1", title: "S1", goal: "G", mode: "read" }] }, undefined, undefined, uiCtx);
+        expect(JSON.parse(readFileSync(runStateFilePath(hDir), "utf8")).applyMode).toBe("confirm");
+        await tools.get("dag_control")!.execute("c3", { action: "cancel" }, undefined, undefined, uiCtx);
+
+        await tools.get("dag_run")!.execute("d4", { goal: "Headless", steps: [{ id: "s1", title: "S1", goal: "G", mode: "read" }] }, undefined, undefined, headlessCtx);
+        expect(JSON.parse(readFileSync(runStateFilePath(hDir), "utf8")).applyMode).toBe("confirm");
+        await tools.get("dag_control")!.execute("c4", { action: "cancel" }, undefined, undefined, headlessCtx);
+      } finally {
+        rmSync(hDir, { recursive: true, force: true });
       }
     } finally {
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;

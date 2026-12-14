@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isStepRetryable } from "../core/dag-graph.ts";
 import { appendLoopGuardNotice, isReadOnlyInspectionBash, StageLoopGuard } from "../core/loop-guard.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
@@ -227,7 +228,7 @@ export function classifyTurnOutcome(
 }
 const ZERO_USAGE: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
 function resolveRepairLock(input: ExecuteStepTurnInput) {
-  const lockWriteExternal = input.step.mode === "write" && (input.readOnlyRepair === true || (input.step.hadExternalSideEffect === true && input.step.retryable !== true));
+  const lockWriteExternal = input.step.mode === "write" && (input.readOnlyRepair === true || (input.step.hadExternalSideEffect === true && !isStepRetryable(input.step)));
   const repairLock = input.readOnlyRepair === true || lockWriteExternal;
   const effectiveInput = repairLock && !input.readOnlyRepair ? { ...input, readOnlyRepair: true } : input;
   return { effectiveInput, repairLock, scopeMode: (repairLock && input.step.mode === "action" ? "read" : input.step.mode) as StepMode, lockWriteExternal };

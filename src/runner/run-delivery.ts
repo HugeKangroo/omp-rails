@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { collectTerminalWriteSteps, projectRunStatus } from "../core/dag-graph.ts";
-import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
+import { inspectChangedGovernance, isSensitiveFileAuthorized, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { invalidateKnowledgeAuditCache } from "../core/knowledge-audit.ts";
 import { resolveSafeScopeDir } from "../core/paths.ts";
 import type { RunState, StepState } from "../core/types.ts";
@@ -9,14 +9,14 @@ import {
   capturePreApplyBackups, listUnrestorableUndoFiles, parentEscapesWorkspace, readUndoRecordRaw,
   restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
-import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, isRunActive } from "./run-store.ts";
+import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, isRunActive, loadActiveRun, withRunLock } from "./run-store.ts";
 import {
   applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks,
   isAlreadyFullyVerifiedSingleStep, verifyIntegratedCandidate,
   type IntegratedVerifyOptions, type IntegratedVerifyResult,
 } from "./run-verify.ts";
 import {
-  applyPreparedWorkspace, buildWorkspacePreview, cleanupRunWorkspaces, createInternalWorkspace,
+  applyPreparedWorkspace, buildWorkspacePreview, checkWorkspaceBaselineDrift, cleanupRunWorkspaces, createInternalWorkspace,
   isCowRun, listWorkspaceChangedFiles, mergeStepsIntoWorkDir, prepareWorkspaceApply,
   removeWorkspaceHandle, resolveRunTargetDir, toProjectRelPaths, workspaceSnapshotExists,
 } from "./workspace-driver.ts";
@@ -203,6 +203,7 @@ export function executeRunApply(
     saveApplyUndoRecord(run.cwd, meta, preBackups, true);
     cleanupRunWorkspaces(run, collectRunBranches(run));
     clearRunCandidate(run); run.status = "applied"; run.appliedFiles = projectApplied;
+    run.autoApplied = undefined; run.autoApplyHoldReason = undefined;
     invalidateKnowledgeAuditCache(run.cwd);
     return { ok: true, appliedFiles: projectApplied, ...(projectUnrestorable.length > 0 ? { unrestorableFiles: projectUnrestorable } : {}) };
   } catch (err) {
@@ -212,6 +213,34 @@ export function executeRunApply(
     run.summary = formatDeliveryReport(run); invalidateKnowledgeAuditCache(run.cwd);
     return { ok: false, appliedFiles: projectApplied, error: run.error };
   }
+}
+export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, onPersist: () => void, isCurrent: () => boolean): void {
+  if (run.applyMode !== "auto" || run.status !== "ready_to_apply" || !run.candidateCommit) return;
+  withRunLock(run.cwd, () => {
+    const disk = loadActiveRun(run.cwd);
+    if (!disk || disk.runId !== run.runId || (disk.revision ?? 0) !== (run.revision ?? 0) || !isCurrent() || run.status !== "ready_to_apply") return;
+    const hold = (reason: string): void => { run.autoApplyHoldReason = reason; run.summary = formatDeliveryReport(run); onPersist(); };
+    if (!isCandidateVerified(run, computeRunVerifyConfigHash(run, isProjectTrusted))) return hold("候选快照尚未通过现行校验规则复验");
+    let previewRes: ApplyPreviewResult;
+    try { previewRes = buildRunApplyPreview(run, isProjectTrusted); }
+    catch (err) { return hold(err instanceof Error ? err.message : String(err)); }
+    const changed = previewRes.preview?.changedFiles ?? [], drift = checkWorkspaceBaselineDrift(run, changed);
+    if (drift) return hold(drift);
+    if (previewRes.unrestorableFiles.length > 0) return hold(`存在超出自动撤回备份范围的文件（${previewRes.unrestorableFiles.join(", ")}）`);
+    const auth = run.authorizedSensitive ?? [], sensLinks = previewRes.governance.sensitiveLinks ?? [];
+    const blockedSens = previewRes.governance.sensitiveFiles.filter((f) => !isSensitiveFileAuthorized(f, auth));
+    if (blockedSens.length > 0 || sensLinks.length > 0) {
+      return hold(`改动触及未事前约定的受保护规范/配置文件（${[...new Set([...blockedSens, ...sensLinks])].join(", ")}）`);
+    }
+    const approved: ApprovedApplyTarget = {
+      runId: run.runId, revision: run.revision ?? 0, baseCommit: run.baseCommit,
+      candidateCommit: run.candidateCommit, verifiedConfigHash: run.verifiedConfigHash, changedFiles: [...changed],
+    };
+    const res = executeRunApply(run, isProjectTrusted, onPersist, approved);
+    if (res.ok) { run.autoApplied = true; run.autoApplyHoldReason = undefined; run.summary = formatDeliveryReport(run); onPersist(); }
+    else if (run.status === "ready_to_apply") hold(res.error ?? "自动写回未能执行");
+    else onPersist();
+  });
 }
 export function executeRunUndo(run: RunState | null, cwd?: string): RestoreUndoResult {
   if (isRunActive(run)) return { ok: false, restoredFiles: [], skippedFiles: [], driftedFiles: [], error: "当前仍有进行中或暂停的任务计划，请先取消或放弃后再撤回。" };

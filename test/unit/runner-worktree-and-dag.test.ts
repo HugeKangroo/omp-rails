@@ -3287,7 +3287,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const sR2 = new DagScheduler();
       sR2.startRun({
         cwd: repo, goal: "Fetch receipt once",
-        steps: [{ id: "once", title: "Once", goal: "Obtain one receipt", mode: "action", review: true }],
+        steps: [{ id: "once", title: "Once", goal: "Obtain one receipt", mode: "action", retryable: false, review: true }],
         runtime: {
           isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
           executeTurn: async (inp) => {
@@ -3494,7 +3494,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["polish text"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
       };
-      sN2.startRun({ cwd: n2Dir, goal: "N2 durability", steps: [{ id: "act", title: "Act", goal: "Do once", mode: "action", review: true }], runtime: n2Rt });
+      sN2.startRun({ cwd: n2Dir, goal: "N2 durability", steps: [{ id: "act", title: "Act", goal: "Do once", mode: "action", retryable: false, review: true }], runtime: n2Rt });
       await sN2.waitForIdle();
       expect(sN2.getRun()!.status).toBe("waiting_decision");
       const diskAtDecision = loadActiveRun(n2Dir)!;
@@ -3918,7 +3918,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const sD3 = new DagScheduler();
       sD3.startRun({
         cwd: d4Dir, goal: "D3 unconfirmed",
-        steps: [{ id: "act", title: "Act", goal: "Run once", mode: "action" }],
+        steps: [{ id: "act", title: "Act", goal: "Run once", mode: "action", retryable: false }],
         runtime: {
           isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
           executeTurn: async (input) => {
@@ -4130,7 +4130,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       };
       sUnlock.startRun({
         cwd: dir, goal: "Re-auth action retry",
-        steps: [{ id: "collect", title: "Collect", goal: "Fetch filings", mode: "action", review: true }],
+        steps: [{ id: "collect", title: "Collect", goal: "Fetch filings", mode: "action", retryable: false, review: true }],
         runtime: unlockRt,
       });
       await sUnlock.waitForIdle();
@@ -4154,7 +4154,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       sUnconf.startRun({
         cwd: dir, goal: "Unconfirmed action safety",
         steps: [
-          { id: "x", title: "X", goal: "Register", mode: "action", review: false },
+          { id: "x", title: "X", goal: "Register", mode: "action", retryable: false, review: false },
           { id: "y", title: "Y", goal: "Follow-up", mode: "action", dependsOn: ["x"], review: false },
         ],
         runtime: {
@@ -4301,7 +4301,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       sP13.startRun({
         cwd: dir, goal: "Cancel unconfirmed cleans cache",
         steps: [
-          { id: "act", title: "Act", goal: "Act", mode: "action", review: false },
+          { id: "act", title: "Act", goal: "Act", mode: "action", retryable: false, review: false },
           { id: "w", title: "W", goal: "W", mode: "write", dependsOn: ["act"], review: false },
         ],
         runtime: rtP13,
@@ -4341,7 +4341,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         cwd: dir, goal: "Write then unconfirmed action",
         steps: [
           { id: "w1", title: "W1", goal: "W1", mode: "write", review: false },
-          { id: "act", title: "Act", goal: "Act", mode: "action", dependsOn: ["w1"], review: false },
+          { id: "act", title: "Act", goal: "Act", mode: "action", retryable: false, dependsOn: ["w1"], review: false },
         ],
         runtime: rtP13Part,
       });
@@ -4410,7 +4410,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           return { outcome: "done" as const, assistantText: "summary after confirm", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
       };
-      sP24.startRun({ cwd: dir, goal: "Concurrent tools", steps: [{ id: "act", title: "Act", goal: "Act", mode: "action", review: false }], runtime: rtP24 });
+      sP24.startRun({ cwd: dir, goal: "Concurrent tools", steps: [{ id: "act", title: "Act", goal: "Act", mode: "action", retryable: false, review: false }], runtime: rtP24 });
       await sP24.waitForIdle();
       expect(sP24.getRun()!.steps[0]!.externalOutcomeUnconfirmed).toBe(true);
       await sP24.resumeRun(rtP24);
@@ -4443,7 +4443,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       sF2.startRun({
         cwd: dir, goal: "Tool error gate",
         steps: [
-          { id: "a", title: "A", goal: "Register", mode: "action", review: false },
+          { id: "a", title: "A", goal: "Register", mode: "action", retryable: false, review: false },
           { id: "b", title: "B", goal: "Follow up", mode: "action", dependsOn: ["a"], review: false },
         ],
         runtime: {
@@ -4473,7 +4473,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         sU.startRun({
           cwd: dir, goal: variant,
           steps: [
-            { id: "x", title: "X", goal: "X", mode: "action", verify: [variant === "untrusted" ? "test -f result.txt" : "test -d ."], review: variant === "strictUnverified" ? true : false },
+            { id: "x", title: "X", goal: "X", mode: "action", retryable: false, verify: [variant === "untrusted" ? "test -f result.txt" : "test -d ."], review: variant === "strictUnverified" ? true : false },
             { id: "y", title: "Y", goal: "Y", mode: "action", dependsOn: ["x"], review: false },
           ],
           runtime: {
@@ -4512,7 +4512,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       };
       sT08.startRun({
         cwd: dir, goal: "T08 fail-closed",
-        steps: [{ id: "a", title: "A", goal: "A", mode: "action", review: false }, { id: "b", title: "B", goal: "B", mode: "action", dependsOn: ["a"], review: false }],
+        steps: [{ id: "a", title: "A", goal: "A", mode: "action", retryable: false, review: false }, { id: "b", title: "B", goal: "B", mode: "action", dependsOn: ["a"], review: false }],
         runtime: t08Rt,
       });
       await sT08.waitForIdle();
@@ -4550,7 +4550,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       sT09.startRun({
         cwd: dir, goal: "T09 whole-run cancel",
         steps: [
-          { id: "a", title: "A", goal: "A", mode: "action", review: false },
+          { id: "a", title: "A", goal: "A", mode: "action", retryable: false, review: false },
           { id: "b", title: "B", goal: "B", mode: "action", review: false },
           { id: "c", title: "C", goal: "C", mode: "action", dependsOn: ["b"], review: false },
         ],
@@ -4723,7 +4723,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         };
         s.startRun({
           cwd: dir, goal: `N01 ${reply}`,
-          steps: [{ id: "x", title: "X", goal: "X", mode: "action", review: false }, { id: "y", title: "Y", goal: "Y", mode: "action", dependsOn: ["x"], review: false }],
+          steps: [{ id: "x", title: "X", goal: "X", mode: "action", retryable: false, review: false }, { id: "y", title: "Y", goal: "Y", mode: "action", dependsOn: ["x"], review: false }],
           runtime: rt,
         });
         await s.waitForIdle();
@@ -4757,7 +4757,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       };
       sN02.startRun({
         cwd: dir, goal: "N02 sticky fail",
-        steps: [{ id: "x", title: "X", goal: "X", mode: "action" }, { id: "y", title: "Y", goal: "Y", mode: "action", dependsOn: ["x"] }],
+        steps: [{ id: "x", title: "X", goal: "X", mode: "action", retryable: false }, { id: "y", title: "Y", goal: "Y", mode: "action", dependsOn: ["x"] }],
         runtime: n02Rt,
       });
       await sN02.waitForIdle();
@@ -4790,7 +4790,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       sN03.startRun({
         cwd: dir, goal: "N03 compound cancel",
         steps: [
-          { id: "a", title: "A", goal: "A", mode: "action", review: false },
+          { id: "a", title: "A", goal: "A", mode: "action", retryable: false, review: false },
           { id: "b", title: "B", goal: "B", mode: "read", review: false },
           { id: "c", title: "C", goal: "C", mode: "action", dependsOn: ["b"], review: false },
         ],
@@ -4823,7 +4823,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       sN03b.startRun({
         cwd: dir, goal: "N03b compound cancel blocks C",
         steps: [
-          { id: "a", title: "A", goal: "A", mode: "action", review: false },
+          { id: "a", title: "A", goal: "A", mode: "action", retryable: false, review: false },
           { id: "b", title: "B", goal: "B", mode: "action", review: false },
           { id: "c", title: "C", goal: "C", mode: "action", dependsOn: ["b"], review: false },
         ],
@@ -4841,7 +4841,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const sN04 = new DagScheduler();
       sN04.startRun({
         cwd: dir, goal: "N04 overflow receipt",
-        steps: [{ id: "diag", title: "Diag", goal: "Run diagnostics", mode: "action", review: false }],
+        steps: [{ id: "diag", title: "Diag", goal: "Run diagnostics", mode: "action", retryable: false, review: false }],
         runtime: {
           isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
           executeTurn: async ({ onExternalSideEffect }: any) => {
@@ -5192,7 +5192,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const sPop = new DagScheduler();
       sPop.startRun({
         cwd: dir, goal: "Strict popInFlightCall",
-        steps: [{ id: "act", title: "Act", goal: "Run external", mode: "action", review: false }],
+        steps: [{ id: "act", title: "Act", goal: "Run external", mode: "action", retryable: false, review: false }],
         runtime: {
           isProjectTrusted: true,
           settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
@@ -5557,7 +5557,7 @@ if (mode === "crash") {
         sOpt.startRun({
           cwd: dir, goal: "E04 option1",
           steps: [
-            { id: "x", title: "X", goal: "Register", mode: "action", review: true },
+            { id: "x", title: "X", goal: "Register", mode: "action", retryable: false, review: true },
             { id: "y", title: "Y", goal: "Notify", mode: "action", dependsOn: ["x"], review: false },
           ],
           runtime: optRt,
@@ -5595,7 +5595,7 @@ if (mode === "crash") {
         sPart.startRun({
           cwd: dir, goal: "E04 partial",
           steps: [
-            { id: "x", title: "X", goal: "Register two items", mode: "action", review: true },
+            { id: "x", title: "X", goal: "Register two items", mode: "action", retryable: false, review: true },
             { id: "y", title: "Y", goal: "Notify", mode: "action", dependsOn: ["x"], review: false },
           ],
           runtime: partRt,
@@ -5637,7 +5637,7 @@ if (mode === "crash") {
         sVerify.startRun({
           cwd: dir, goal: `E04 fail-file ${kind}`,
           steps: [
-            { id: "x", title: "X", goal: "Register", mode: "action", verify: ["test -s ready.txt"], review: true },
+            { id: "x", title: "X", goal: "Register", mode: "action", retryable: false, verify: ["test -s ready.txt"], review: true },
             { id: "y", title: "Y", goal: "Notify", mode: "action", dependsOn: ["x"], review: false },
           ],
           runtime: verifyRt,
@@ -5876,6 +5876,67 @@ if (mode === "crash") {
       const capLog = readFileSync(capReceiptPath, "utf8");
       expect(capLog).toContain("[已截断：回执日志达到");
       expect(capLog).not.toContain("ITEM_79");
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("default mode='action' retries unattended on tool error/review fail without mid-run freeze, and formatStepLaneDelivery stays silent while siblings run", async () => {
+    const { formatStepLaneDelivery } = await import("../../src/runner/run-store.ts");
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-action-default-retry-"));
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-action-default-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    try {
+      const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
+      for (const rigor of ["fast", "balanced"] as const) {
+        let attempts = 0;
+        let revCalls = 0;
+        const sDef = new DagScheduler();
+        sDef.startRun({
+          cwd: dir, goal: `Default retryable action (${rigor})`,
+          steps: [{ id: "diag", title: "Diag", goal: "Probe service", mode: "action", review: rigor === "balanced" }],
+          runtime: {
+            isProjectTrusted: true,
+            settings: { ...DEFAULT_SETTINGS, rigor },
+            executeTurn: async ({ step, onExternalSideEffect }) => {
+              attempts += 1;
+              onExternalSideEffect?.({ toolName: "bash", callId: `c-${step.attempt}`, phase: "start" });
+              if (step.attempt === 1) {
+                onExternalSideEffect?.({ toolName: "bash", callId: `c-${step.attempt}`, phase: "result", isError: true, receipt: "transient exit 1" });
+                return { outcome: "done", assistantText: "first probe errored", usage };
+              }
+              onExternalSideEffect?.({ toolName: "bash", callId: `c-${step.attempt}`, phase: "result", isError: false, receipt: "probe ok" });
+              return { outcome: "done", assistantText: "probe succeeded", usage };
+            },
+            reviewStep: async () => {
+              revCalls += 1;
+              return { result: { passed: true, verdict: "PASS", issues: [] }, usage };
+            },
+          },
+        });
+        await sDef.waitForIdle();
+        expect(sDef.getRun()!.status).toBe("completed");
+        expect(attempts).toBe(2);
+        expect(sDef.getRun()!.steps[0]!.hadExternalSideEffect).toBeUndefined();
+        expect(sDef.getRun()!.steps[0]!.externalOutcomeUnconfirmed).toBeUndefined();
+        if (rigor === "balanced") expect(revCalls).toBe(1);
+      }
+
+      const midRun: any = {
+        runId: "r-mid", cwd: dir, goal: "Parallel quiet", isGitRepo: false, status: "running",
+        steps: [
+          { id: "a", title: "A", goal: "A", mode: "action", dependsOn: [], join: "all", status: "waiting_decision", decision: { question: "Q?", askedAt: 1 }, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+          { id: "b", title: "B", goal: "B", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        ],
+        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      };
+      const midMsg = formatStepLaneDelivery(midRun, midRun.steps[0]);
+      expect(midMsg).toContain("请勿提前打断用户");
+      expect(midMsg).not.toContain("待你拍板");
     } finally {
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;

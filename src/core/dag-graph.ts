@@ -23,7 +23,7 @@ export function toInitialStepState(input: StepInput): StepState {
     ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
     ...(acceptance ? { acceptance } : {}), ...(verify ? { verify } : {}),
     ...(typeof input.review === "boolean" ? { review: input.review } : {}),
-    ...(input.retryable === true && input.mode !== "read" ? { retryable: true } : {}),
+    ...(typeof input.retryable === "boolean" && input.mode !== "read" ? { retryable: input.retryable } : {}),
     status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
 }
@@ -60,6 +60,8 @@ function runKahnWaves(nodes: readonly StepState[], depsOf: (step: StepState) => 
 
 const ACTIVE_STEP_STATUSES = new Set<string>(["pending", "running", "paused", "waiting_decision"]);
 export const isStepActive = (step: Pick<StepState, "status">): boolean => ACTIVE_STEP_STATUSES.has(step.status);
+export const isStepRetryable = (step: Pick<StepState, "mode" | "retryable">): boolean =>
+  step.mode === "action" ? step.retryable !== false : step.retryable === true;
 
 function assertAcyclicAndBounded(steps: readonly StepState[], checkActiveFanoutOnly = false): void {
   if (steps.length === 0) throw new Error("Plan must contain at least 1 step.");

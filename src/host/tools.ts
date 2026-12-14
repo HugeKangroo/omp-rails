@@ -1,7 +1,8 @@
-import { cleanStringList } from "../core/dag-graph.ts";
+import { cleanStringList, isStepRetryable } from "../core/dag-graph.ts";
+import { extractAuthorizedSensitiveScopes } from "../core/doc-governance.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, hasParallelTerminalWrites, normalizeCustomPlanSteps } from "../core/templates.ts";
-import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
+import { TEMPLATE_NAMES, type ApplyMode, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { formatBudgetPauseQuestion, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 import { probeWorkspace } from "../runner/workspace-driver.ts";
@@ -14,6 +15,7 @@ export interface ToolBindingDeps {
   pi: any; getScheduler: (cwd: string) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
   resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
   getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number };
+  consumeHumanPrompts?: () => string[];
 }
 interface DecisionSeenRecord { epoch: number; turn: number; askedAt: number; }
 function makeSchemaKit(tb: any) {
@@ -58,7 +60,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
     verify: kit.arr(kit.str(), "Optional step-local shell checks run AFTER write/action completes (forbidden on mode='read'; avoid git status dirty checks)."),
     review: kit.bool("Optional: true forces zero-history blind review; false skips automatic review in fast/balanced except on protected governance files; strict always reviews."),
-    retryable: kit.bool("Optional (action/write): true if external tool calls are idempotent and safe to re-run on repair; default false locks external replay after side effects."),
+    retryable: kit.bool("Optional (action/write): action defaults true for diagnostics/queries; set false ONLY for one-time commits; write defaults false."),
   }, ["id", "title", "goal", "mode"]);
 }
 const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
@@ -76,7 +78,7 @@ function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, 
     pi: deps.pi, hostCtx: ctx, isProjectTrusted: isTrusted, settings, launcher: createSubagentBridge(ctx),
     onStateChange: (run) => {
       recordWaitingDecisions(decisionTurns, deps.getTurnState?.(), run);
-      syncHostStatusUi(ctx, deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode, run);
+      syncHostStatusUi(ctx, deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode, run, { liveTransition: true });
     },
   };
 }
@@ -98,33 +100,32 @@ function parseStepsParam(raw: unknown): { provided: boolean; steps?: StepInput[]
   if (invalidIdx >= 0) return { provided: true, error: `参数 steps[${invalidIdx}] 必须是步骤对象。` };
   return { provided: true, steps: raw as StepInput[] };
 }
+function formatCompactStep(s: StepState): string {
+  const bits = [`${s.id} (${s.title}): ${s.status}`];
+  if (s.changedFiles.length > 0) bits.push(`files=[${formatFileList(s.changedFiles, 6)}]`);
+  if (s.verifyRuns.length > 0) bits.push(`verify=${s.verifyRuns.map((v) => `${v.id}:${v.exitCode}`).join(",")}`);
+  if (s.reviewResult) bits.push(`review=${s.reviewResult.passed ? "PASS" : "FAIL"}${s.reviewResult.unverified?.length ? `(+${s.reviewResult.unverified.length} unverified)` : ""}`);
+  if (s.artifacts?.visual?.length) bits.push(`visual=[${formatFileList(s.artifacts.visual, 4)}]`);
+  if (s.artifacts?.media3d?.length) bits.push(`media3d=[${formatFileList(s.artifacts.media3d, 4)}]`);
+  if (s.decision) {
+    const retryNote = s.hadExternalSideEffect ? " (re-run needs user approval + allowActionRetry=true)" : "";
+    bits.push(`question="${s.decision.question}"${s.decision.options?.length ? ` options=[${s.decision.options.join(" | ")}]` : ""}${retryNote}`);
+  }
+  if (s.conflictFiles?.length) bits.push(`conflicts=[${s.conflictFiles.join(", ")}]`);
+  if (s.error) bits.push(`error="${s.error.slice(0, 240)}"`);
+  if (s.reportPath) bits.push(`report="${s.reportPath}"${s.reportToc?.length ? ` toc=${s.reportToc.length}` : ""}`);
+  if (s.summary && !s.decision && !s.error) bits.push(`summary="${s.summary.slice(0, 240)}"`);
+  return `- ${bits.join(" | ")}`;
+}
 function formatCompactStatus(run: RunState): string {
   const done = run.steps.filter((s) => s.status === "passed").length;
-  const lines = [`runId=${run.runId} status=${run.status} progress=${done}/${run.steps.length} spentUsd=${run.spentUsd.toFixed(4)}`];
-  for (const s of run.steps) {
-    const bits = [`${s.id} (${s.title}): ${s.status}`];
-    if (s.changedFiles.length > 0) bits.push(`files=[${formatFileList(s.changedFiles, 6)}]`);
-    if (s.verifyRuns.length > 0) bits.push(`verify=${s.verifyRuns.map((v) => `${v.id}:${v.exitCode}`).join(",")}`);
-    if (s.reviewResult) {
-      const unv = s.reviewResult.unverified?.length ? `(+${s.reviewResult.unverified.length} unverified)` : "";
-      bits.push(`review=${s.reviewResult.passed ? "PASS" : "FAIL"}${unv}`);
-    }
-    if (s.artifacts?.visual?.length) bits.push(`visual=[${formatFileList(s.artifacts.visual, 4)}]`);
-    if (s.artifacts?.media3d?.length) bits.push(`media3d=[${formatFileList(s.artifacts.media3d, 4)}]`);
-    if (s.decision) {
-      const retryNote = s.hadExternalSideEffect ? " (re-run needs user approval + allowActionRetry=true)" : "";
-      bits.push(`question="${s.decision.question}"${s.decision.options?.length ? ` options=[${s.decision.options.join(" | ")}]` : ""}${retryNote}`);
-    }
-    if (s.conflictFiles?.length) bits.push(`conflicts=[${s.conflictFiles.join(", ")}]`);
-    if (s.error) bits.push(`error="${s.error.slice(0, 240)}"`);
-    if (s.reportPath) bits.push(`report="${s.reportPath}"${s.reportToc?.length ? ` toc=${s.reportToc.length}` : ""}`);
-    if (s.summary && !s.decision && !s.error) bits.push(`summary="${s.summary.slice(0, 240)}"`);
-    lines.push(`- ${bits.join(" | ")}`);
-  }
+  const lines = [`runId=${run.runId} status=${run.status} progress=${done}/${run.steps.length} spentUsd=${run.spentUsd.toFixed(4)}`, ...run.steps.map(formatCompactStep)];
   if (run.integratedReview) {
     const unv = run.integratedReview.unverified?.length ? `(+${run.integratedReview.unverified.length} unverified)` : "";
     lines.push(`integratedReview=${run.integratedReview.passed ? "PASS" : "FAIL"}${unv}`);
   }
+  if (run.autoApplied) lines.push(`autoApplied=true appliedFiles=[${formatFileList(run.appliedFiles ?? [], 10)}]`);
+  if (run.autoApplyHoldReason) lines.push(`autoApplyHoldReason="${run.autoApplyHoldReason}"`);
   if (run.budgetPaused) lines.push(`budgetPaused: ${formatBudgetPauseQuestion(run)} [选项: 继续执行 / 停止并保留已完成结果]`);
   if (run.error) lines.push(`runError: ${run.error}`);
   return lines.join("\n");
@@ -155,71 +156,70 @@ function formatStepDetail(run: RunState, step: StepState): string {
   if (step.summary) lines.push(`summary:\n${step.summary}`);
   return lines.join("\n");
 }
+function parseDagRunOptions(params: Record<string, unknown>) {
+  const goal = typeof params?.goal === "string" ? params.goal.trim() : "";
+  if (!goal) return { error: "请提供清晰的 goal。" };
+  const parsedSteps = parseStepsParam(params?.steps);
+  if (parsedSteps.error) return { error: parsedSteps.error };
+  const tmpl = parseEnumParam(params?.template, TEMPLATE_NAMES, "模板");
+  if (!tmpl.ok) return { error: tmpl.error };
+  const bMode = parseEnumParam(params?.branchMode, ["read", "action"] as const, " branchMode");
+  if (!bMode.ok) return { error: bMode.error };
+  const aMode = parseEnumParam(params?.applyMode, ["auto", "confirm"] as const, " applyMode");
+  if (!aMode.ok) return { error: aMode.error };
+  const scopeDir = typeof params?.scopeDir === "string" && params.scopeDir.trim() ? params.scopeDir.trim() : undefined;
+  return {
+    goal, customSteps: parsedSteps.steps, templateOpt: tmpl.value, branchMode: bMode.value, applyModeOpt: aMode.value, scopeDir,
+    acceptance: cleanStringList(params?.acceptance), verify: cleanStringList(params?.verify), branches: cleanStringList(params?.branches),
+    context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
+  };
+}
 function buildDagRunTool(
   deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown, decisionTurns: Map<string, DecisionSeenRecord>,
 ) {
   return {
-    name: "dag_run",
-    label: "Run Background Plan",
-    description: "Start a background isolated task plan (Agent Hub) with deterministic verification & blind review — required for multi-step research/cross-checks (investigate/swarm_explore), external/browser/MCP work (action), multi-file edits, bugfixes, refactors, or protected docs (implement/refactor).",
+    name: "dag_run", label: "Run Background Plan",
+    description: "Start an isolated background plan (Agent Hub) with verification & blind review for research, external/browser/MCP ops, multi-file edits, or protected docs.",
     parameters: kit.obj({
       goal: kit.str("Clear overall task goal."),
-      template: kit.en(TEMPLATE_NAMES, "Optional preset template: implement, action, investigate, refactor, or swarm_explore (defaults to implement when workspace supports isolated writes, else action)."),
+      template: kit.en(TEMPLATE_NAMES, "Optional template: implement, action, investigate, refactor, or swarm_explore."),
       scopeDir: kit.str("Optional relative subdirectory to narrow isolation scope in huge asset/media folders."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template when provided)."),
-      acceptance: kit.arr(kit.str(), "Optional plan-level acceptance criteria & non-negotiable constraints (attached to terminal deliverables, inherited by extended deliverables, and triggers blind review)."),
-      verify: kit.arr(kit.str(), "Optional plan-level shell checks (attached to single terminal write/action step, or run after merge on parallel terminal writes; forbidden on pure read plans)."),
-      branches: kit.arr(kit.str(), "Optional 2–4 parallel branch goals for template='swarm_explore' (omit for default 2-branch comparison; 1 or >4 rejected)."),
-      branchMode: kit.en(
-        ["read", "action"],
-        "Optional branch mode for template='swarm_explore' ('read' default; 'action' for browser/MCP/command parallel exploration).",
-      ),
-      retryable: kit.bool("Optional for action/swarm_explore: true for idempotent research/local-compute steps safe to re-run after blind review."),
+      acceptance: kit.arr(kit.str(), "Optional plan-level acceptance criteria & non-negotiable constraints."),
+      verify: kit.arr(kit.str(), "Optional plan-level shell checks (single write/action or integrated merge; forbidden on pure read)."),
+      branches: kit.arr(kit.str(), "Optional 2–4 parallel branch goals for template='swarm_explore'."),
+      branchMode: kit.en(["read", "action"], "Optional branch mode for swarm_explore ('read' default; 'action' for external/command parallel work)."),
+      retryable: kit.bool("Optional for action/swarm_explore: action defaults true; set false ONLY for one-time commits."),
+      applyMode: kit.en(["auto", "confirm"], "Optional: 'auto' (default in interactive trusted sessions) lands verified undoable edits; 'confirm' holds for review."),
     }, ["goal"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
-      const cwd = ctx?.cwd ?? process.cwd();
-      const isTrusted = deps.resolveTrust(ctx, cwd);
-      const settings = deps.loadSettings(ctx, cwd, isTrusted);
-      const goal = typeof params?.goal === "string" ? params.goal.trim() : "";
-      if (!goal) return textResult("错误：请提供清晰的 goal。");
-      const parsedSteps = parseStepsParam(params?.steps);
-      if (parsedSteps.error) return textResult(`错误：${parsedSteps.error}`);
-      const parsedTemplate = parseEnumParam(params?.template, TEMPLATE_NAMES, "模板");
-      if (!parsedTemplate.ok) return textResult(`错误：${parsedTemplate.error}`);
-      const parsedBranchMode = parseEnumParam(params?.branchMode, ["read", "action"] as const, " branchMode");
-      if (!parsedBranchMode.ok) return textResult(`错误：${parsedBranchMode.error}`);
-      const scopeDir = typeof params?.scopeDir === "string" && params.scopeDir.trim() ? params.scopeDir.trim() : undefined;
-      const probe = probeWorkspace(cwd, scopeDir);
-      const defaultTemplate: TemplateName = probe.canWrite ? "implement" : "action";
-      const template = parsedSteps.steps ? undefined : (parsedTemplate.value ?? defaultTemplate);
-      const acceptance = cleanStringList(params?.acceptance);
-      const verify = cleanStringList(params?.verify);
-      const branches = cleanStringList(params?.branches);
-      const context = typeof params?.context === "string" ? params.context : undefined;
+      const cwd = ctx?.cwd ?? process.cwd(), isTrusted = deps.resolveTrust(ctx, cwd), settings = deps.loadSettings(ctx, cwd, isTrusted);
+      const opt = parseDagRunOptions(params);
+      if ("error" in opt) return textResult(`错误：${opt.error}`);
+      const defaultTemplate: TemplateName = probeWorkspace(cwd, opt.scopeDir).canWrite ? "implement" : "action";
+      const template = opt.customSteps ? undefined : (opt.templateOpt ?? defaultTemplate);
       try {
-        const retryable = typeof params?.retryable === "boolean" ? params.retryable : undefined;
-        const planVerify = parsedSteps.steps && verify?.length && hasParallelTerminalWrites(parsedSteps.steps) ? verify : undefined;
-        const steps = parsedSteps.steps
-          ? normalizeCustomPlanSteps(parsedSteps.steps, acceptance, verify)
+        const planVerify = opt.customSteps && opt.verify?.length && hasParallelTerminalWrites(opt.customSteps) ? opt.verify : undefined;
+        const steps = opt.customSteps
+          ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify)
           : expandTemplateSteps({
-              template: template!, goal, context, rigor: settings.rigor, acceptance, verify, branches,
-              branchMode: parsedBranchMode.value, retryable,
+              template: template!, goal: opt.goal, context: opt.context, rigor: settings.rigor,
+              acceptance: opt.acceptance, verify: opt.verify, branches: opt.branches, branchMode: opt.branchMode, retryable: opt.retryable,
             });
+        const applyMode: ApplyMode = ctx?.hasUI === true && isTrusted && opt.applyModeOpt !== "confirm" ? "auto" : "confirm";
+        const authorizedSensitive = extractAuthorizedSensitiveScopes(deps.consumeHumanPrompts?.() ?? []);
         const run = deps.getScheduler(cwd).startRun({
-          cwd, launchCwd: cwd, scopeDir, goal, context, acceptance, ...(planVerify ? { verify: planVerify } : {}), template, steps,
+          cwd, launchCwd: cwd, scopeDir: opt.scopeDir, goal: opt.goal, context: opt.context, acceptance: opt.acceptance,
+          ...(planVerify ? { verify: planVerify } : {}), template, applyMode, authorizedSensitive, steps,
           runtime: buildRuntime(deps, ctx, settings, isTrusted, decisionTurns),
         });
-        const asyncHint = run.status === "running" || run.status === "verifying"
-          ? "\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。"
-          : "";
+        const asyncHint = run.status === "running" || run.status === "verifying" ? "\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。" : "";
         return textResult(
           `已启动后台计划 ${run.runId}（共 ${run.steps.length} 步，状态：${run.status}）。${asyncHint}\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
-      } catch (err) {
-        return textResult(`启动失败：${err instanceof Error ? err.message : String(err)}`);
-      }
+      } catch (err) { return textResult(`启动失败：${err instanceof Error ? err.message : String(err)}`); }
     },
   };
 }
@@ -240,7 +240,7 @@ async function resolveActionRetryAnswerOpts(
 ): Promise<{ opts?: { allowActionRetry?: boolean; expectedRunId?: string; expectedRevision?: number }; blockedReason?: string }> {
   if (!allowRetry || !curRun) return {};
   const needsConfirm = Boolean(
-    waitTarget?.mode === "action" && waitTarget.retryable !== true
+    waitTarget?.mode === "action" && !isStepRetryable(waitTarget)
     && (waitTarget.hadExternalSideEffect === true || waitTarget.externalOutcomeUnconfirmed === true || waitTarget.lastExternalFailed === true),
   );
   if (!needsConfirm) return { opts: { expectedRunId: curRun.runId, expectedRevision: curRun.revision ?? 0 } };
@@ -293,11 +293,8 @@ function buildDagControlTool(
       steps: kit.arr(stepSchema, "New downstream steps to append when action='extend'."),
     }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
-      const cwd = ctx?.cwd ?? process.cwd();
-      const isTrusted = deps.resolveTrust(ctx, cwd);
-      const settings = deps.loadSettings(ctx, cwd, isTrusted);
-      const scheduler = deps.getScheduler(cwd);
-      scheduler.hydrate(cwd);
+      const cwd = ctx?.cwd ?? process.cwd(), isTrusted = deps.resolveTrust(ctx, cwd), settings = deps.loadSettings(ctx, cwd, isTrusted);
+      const scheduler = deps.getScheduler(cwd); scheduler.hydrate(cwd);
       const action = typeof params?.action === "string" ? params.action : "";
       const stepId = typeof params?.stepId === "string" && params.stepId.trim() ? params.stepId.trim() : undefined;
       try {
@@ -305,17 +302,10 @@ function buildDagControlTool(
           const run = scheduler.getRun();
           if (!run) return textResult("当前项目没有任务计划。");
           const waitHint = run.status === "running" ? "\n（后台仍在运行，请结束本轮等待自动唤醒，切勿反复轮询。）" : "";
-          if (stepId) {
-            const target = run.steps.find((s) => s.id === stepId);
-            return textResult(target ? `${formatStepDetail(run, target)}${waitHint}` : `未找到步骤 "${stepId}"。`);
-          }
+          if (stepId) { const t = run.steps.find((s) => s.id === stepId); return textResult(t ? `${formatStepDetail(run, t)}${waitHint}` : `未找到步骤 "${stepId}"。`); }
           return textResult(`${formatCompactStatus(run)}${waitHint}`);
         }
-        if (action === "pause") {
-          const run = scheduler.pauseRun(stepId);
-          syncHostStatusUi(ctx, settings.mode, run);
-          return textResult(`已暂停${stepId ? `步骤 ${stepId}` : "当前计划"}（保留现场，随时可恢复）。\n${formatCompactStatus(run)}`);
-        }
+        if (action === "pause") { const run = scheduler.pauseRun(stepId); syncHostStatusUi(ctx, settings.mode, run); return textResult(`已暂停${stepId ? `步骤 ${stepId}` : "当前计划"}（保留现场，随时可恢复）。\n${formatCompactStatus(run)}`); }
         if (action === "resume") {
           const run = await scheduler.resumeRun(buildRuntime(deps, ctx, settings, isTrusted, decisionTurns), true);
           syncHostStatusUi(ctx, settings.mode, run);
@@ -325,43 +315,34 @@ function buildDagControlTool(
         if (action === "extend") {
           const parsed = parseStepsParam(params?.steps);
           if (!parsed.steps) return textResult(`错误：${parsed.error ?? "action='extend' 必须提供至少 1 个新步骤 steps。"}`);
-          const run = scheduler.extendRun(parsed.steps, buildRuntime(deps, ctx, settings, isTrusted, decisionTurns));
+          const extraAuth = extractAuthorizedSensitiveScopes(deps.consumeHumanPrompts?.() ?? []);
+          const run = scheduler.extendRun(parsed.steps, buildRuntime(deps, ctx, settings, isTrusted, decisionTurns), extraAuth);
           syncHostStatusUi(ctx, settings.mode, run);
           const wait = run.status === "running" || run.status === "verifying" ? "并继续调度（请结束本轮等待自动唤醒，切勿轮询）" : `（当前状态：${run.status}）`;
           return textResult(`已追加 ${parsed.steps.length} 个下游步骤${wait}。\n${formatCompactStatus(run)}`);
         }
         if (action === "answer") return await handleControlAnswer(deps, ctx, settings, isTrusted, scheduler, stepId, params, decisionTurns);
-        if (action === "cancel") {
-          const run = await scheduler.cancelRun(stepId);
-          syncHostStatusUi(ctx, settings.mode, run);
-          return textResult(`已取消${stepId ? `步骤 ${stepId}` : "当前计划"}。\n${formatCompactStatus(run)}`);
-        }
+        if (action === "cancel") { const run = await scheduler.cancelRun(stepId); syncHostStatusUi(ctx, settings.mode, run); return textResult(`已取消${stepId ? `步骤 ${stepId}` : "当前计划"}。\n${formatCompactStatus(run)}`); }
         return textResult(`未知 action "${action}"。`);
-      } catch (err) {
-        return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`);
-      }
+      } catch (err) { return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`); }
     },
   };
 }
 function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>) {
   return {
-    name: "project_audit",
-    label: "Project Knowledge Audit",
-    description: "Zero-LLM-cost read-only audit of AGENTS.md, SPEC.md & 2-layer living-doc bloat, markdown links, root doc sprawl, .omp/skills, and .omp/agents hygiene.",
+    name: "project_audit", label: "Project Knowledge Audit",
+    description: "Zero-LLM-cost read-only audit of AGENTS.md, SPEC.md & living-doc bloat, markdown links, root doc sprawl, .omp/skills, and .omp/agents hygiene.",
     parameters: kit.obj({}, []),
     execute: async (_id: string, _params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const report = auditProjectKnowledge(deps.resolveRepoRoot(ctx?.cwd ?? process.cwd()));
       return textResult(formatKnowledgeAuditReport(report), {
-        checkedDocs: report.checkedDocs, checkedSkills: report.checkedSkills,
-        checkedAgents: report.checkedAgents, findingCount: report.findings.length,
+        checkedDocs: report.checkedDocs, checkedSkills: report.checkedSkills, checkedAgents: report.checkedAgents, findingCount: report.findings.length,
       });
     },
   };
 }
 export function registerHarnessTools(deps: ToolBindingDeps): void {
-  const kit = makeSchemaKit(deps.pi?.typebox);
-  const stepSchema = buildStepSchema(kit);
-  const decisionTurns = new Map<string, DecisionSeenRecord>();
+  const kit = makeSchemaKit(deps.pi?.typebox), stepSchema = buildStepSchema(kit), decisionTurns = new Map<string, DecisionSeenRecord>();
   deps.pi.registerTool(buildDagRunTool(deps, kit, stepSchema, decisionTurns));
   deps.pi.registerTool(buildDagControlTool(deps, kit, stepSchema, decisionTurns));
   deps.pi.registerTool(buildDagApplyTool({ ...deps, formatCompactStatus }, kit));

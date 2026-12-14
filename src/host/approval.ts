@@ -62,10 +62,7 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
     return ok ? { approved: true } : { approved: false, reason: "写回已取消：用户未确认本次写回，候选改动保留在隔离区，工作区未作任何修改。" };
   } catch { return { approved: false, reason: "写回已中止：宿主确认交互失败，工作区未作任何修改。" }; }
 }
-
-export async function verifyHostActionRetryApproval(
-  ctx: any, run: RunState, step: StepState, answer: string,
-): Promise<HostApplyApprovalResult> {
+export async function verifyHostActionRetryApproval(ctx: any, run: RunState, step: StepState, answer: string): Promise<HostApplyApprovalResult> {
   if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
     return { approved: false, reason: "重新开放外部操作已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实允许重做具有外部副作用的步骤；如需仅基于已有回执补证，请去掉 allowActionRetry 后重试。" };
   }
@@ -76,7 +73,6 @@ export async function verifyHostActionRetryApproval(
     return ok ? { approved: true } : { approved: false, reason: "重新开放外部操作已取消：用户未确认再次执行，步骤保持等待拍板状态。" };
   } catch { return { approved: false, reason: "重新开放外部操作已中止：宿主确认交互失败，步骤保持等待拍板状态。" }; }
 }
-
 export async function verifyHostBudgetApproval(ctx: any, run: RunState, targetCapUsd: number): Promise<HostBudgetApprovalResult> {
   if (ctx?.hasUI !== true) {
     return { decision: "keep_paused", reason: `预算续批已拦截：当前会话无宿主交互确认界面，无法核实将总预算上限提高至 $${targetCapUsd.toFixed(2)}。计划保持暂停，可回答“停止并保留已完成结果”结束任务。` };
@@ -87,9 +83,7 @@ export async function verifyHostBudgetApproval(ctx: any, run: RunState, targetCa
   try {
     if (typeof ctx?.ui?.select === "function") {
       const picked = await ctx.ui.select(title, [optContinue, optKeep, optStop]);
-      if (picked === optContinue) return { decision: "continue", newMaxCostUsd: targetCapUsd };
-      if (picked === optStop) return { decision: "stop" };
-      return kept();
+      return picked === optContinue ? { decision: "continue", newMaxCostUsd: targetCapUsd } : (picked === optStop ? { decision: "stop" } : kept());
     }
     if (typeof ctx?.ui?.confirm === "function") {
       const ok = (await ctx.ui.confirm("确认提高任务预算上限", `${title}\n是否确认将本次总预算上限提高至 $${targetCapUsd.toFixed(2)} 并继续？`)) === true;
@@ -98,12 +92,10 @@ export async function verifyHostBudgetApproval(ctx: any, run: RunState, targetCa
   } catch { return kept(`预算确认交互失败，已保持暂停（上限维持 $${run.maxCostUsd.toFixed(2)}）。`); }
   return kept(`当前宿主不支持预算确认交互，已保持暂停（上限维持 $${run.maxCostUsd.toFixed(2)}）。`);
 }
-
 export async function resolveVerifiedBudgetAnswer(input: {
   ctx: any; scheduler: DagScheduler; run: RunState; answer: string; rawNewCap: unknown; runtime: SchedulerRuntime;
 }): Promise<{ run: RunState; heading: string; blocked?: boolean }> {
-  const { ctx, scheduler, run, answer, rawNewCap, runtime } = input;
-  const guard = { expectedRunId: run.runId, expectedRevision: run.revision ?? 0 };
+  const { ctx, scheduler, run, answer, rawNewCap, runtime } = input, guard = { expectedRunId: run.runId, expectedRevision: run.revision ?? 0 };
   if (isStopAnswer(answer)) {
     const stopped = await scheduler.answerDecision("", answer, runtime, { budgetDecision: "stop", ...guard });
     return { run: stopped, heading: "已停止继续消耗预算并保留已完成结果。" };
@@ -124,7 +116,6 @@ export async function resolveVerifiedBudgetAnswer(input: {
     : "已按用户决定停止预算续批并更新当前计划状态。";
   return { run: updated, heading };
 }
-
 export async function confirmCandidateApply(input: {
   ctx: any; repoKey: string; scheduler: DagScheduler; cur: RunState; isTrusted: boolean;
   changedFiles: readonly string[]; sensitiveFiles: readonly string[]; sensitiveLinks?: readonly string[];
@@ -149,11 +140,9 @@ export async function confirmCandidateApply(input: {
   if (candidateApprovalSig(latest, recheck.governance.sensitiveFiles, recheckFiles) !== expectedSig) {
     return { ok: false, message: "写回已中止：确认期间候选改动内容已变化，请重新 preview 后再确认。" };
   }
-  return {
-    ok: true,
-    approved: {
-      runId: latest.runId, revision: latest.revision ?? 0, baseCommit: latest.baseCommit,
-      candidateCommit: latest.candidateCommit, verifiedConfigHash: latest.verifiedConfigHash, changedFiles: [...recheckFiles],
-    },
+  const approved: ApprovedApplyTarget = {
+    runId: latest.runId, revision: latest.revision ?? 0, baseCommit: latest.baseCommit,
+    candidateCommit: latest.candidateCommit, verifiedConfigHash: latest.verifiedConfigHash, changedFiles: [...recheckFiles],
   };
+  return { ok: true, approved };
 }

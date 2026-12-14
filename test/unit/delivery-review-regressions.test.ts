@@ -313,7 +313,7 @@ describe("F6-F11 delivery & review regressions", () => {
       ...overrides,
     });
 
-    // 1. Step flips to waiting_decision while run.status is still "running" -> notifies once:
+    // 1. Step flips to waiting_decision while sibling is STILL running -> NO mid-run nag notify:
     const q1StepOnly = mkRun({
       status: "running",
       steps: [
@@ -322,9 +322,9 @@ describe("F6-F11 delivery & review regressions", () => {
       ],
     });
     syncHostStatusUi({ ui }, "assist", q1StepOnly);
-    expect(notices).toHaveLength(1);
+    expect(notices).toHaveLength(0);
 
-    // 2. Sibling finishes and run.status flips to waiting_decision for the SAME question (askedAt: 1000) -> NO duplicate notify:
+    // 2. Sibling finishes and run settles to waiting_decision for the SAME question (askedAt: 1000) -> notifies ONCE:
     const q1RunFlipped = mkRun({
       status: "waiting_decision",
       steps: [
@@ -354,8 +354,12 @@ describe("F6-F11 delivery & review regressions", () => {
     syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", q2);
     expect(notices).toHaveLength(2);
 
-    // 4. Budget pause across running -> waiting_decision notifies once; higher cap hit again notifies again:
-    const b1 = mkRun({ status: "running", budgetPaused: true, spentUsd: 0.06, maxCostUsd: 0.05 });
+    // 4. Budget pause with no running steps notifies once across status syncs; higher cap hit again notifies again:
+    const settledSteps = [
+      { ...q1StepOnly.steps[0], status: "paused", decision: undefined },
+      { ...q1StepOnly.steps[1], status: "passed" },
+    ];
+    const b1 = mkRun({ status: "running", steps: settledSteps, budgetPaused: true, spentUsd: 0.06, maxCostUsd: 0.05 });
     syncHostStatusUi({ ui }, "assist", b1);
     syncHostStatusUi({ ui }, "assist", { ...b1, status: "waiting_decision" });
     expect(notices).toHaveLength(3);
@@ -363,12 +367,22 @@ describe("F6-F11 delivery & review regressions", () => {
     expect(notices).toHaveLength(4);
 
     // 5. Ready candidate notifies once per candidateCommit, again on new commit:
-    const r1 = mkRun({ status: "ready_to_apply", candidateCommit: "c1" });
+    const r1 = mkRun({ status: "ready_to_apply", steps: settledSteps, candidateCommit: "c1" });
     syncHostStatusUi({ ui }, "assist", r1);
     syncHostStatusUi({ ui }, "assist", { ...r1, steps: r1.steps.map((s: any) => ({ ...s, status: "passed" })) });
     expect(notices).toHaveLength(5);
     syncHostStatusUi({ ui }, "assist", { ...r1, candidateCommit: "c2" });
     expect(notices).toHaveLength(6);
+
+    // 6. Auto-applied notice fires ONLY on liveTransition, NEVER on cold restart sync:
+    const autoAppliedRun = mkRun({ status: "applied", autoApplied: true, appliedFiles: ["a.ts", "b.ts"], steps: settledSteps });
+    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", autoAppliedRun);
+    expect(notices).toHaveLength(6);
+    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", autoAppliedRun, { liveTransition: true });
+    expect(notices).toHaveLength(7);
+    expect(notices[6]!.msg).toContain("安全写回");
+    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", autoAppliedRun, { liveTransition: true });
+    expect(notices).toHaveLength(7);
   });
 
   test("F10: zero-change implement step claiming completion is caught under balanced, marked unverified under fast, while already-satisfied positive passes", async () => {
@@ -460,8 +474,9 @@ describe("F6-F11 delivery & review regressions", () => {
     const block = buildPlaybookBlock("assist", null)!;
     expect(block).toContain("review:false");
     expect(block).toContain("已证实/不符/未核实");
-    expect(block).toContain("retryable=true");
-    expect(block).toContain("一次性提交");
+    expect(block).toContain("默认可重试");
+    expect(block).toContain("retryable=false");
+    expect(block).toContain("一次性不可逆提交");
     const reviewPrompt = buildBlindReviewGoal({
       step: { goal: "Check action", mode: "action", receiptPath: "/tmp/r.receipt.log", priorReceipt: "[bash] ok" },
       verifyRuns: [],
