@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { resolveSafeTargetRealpath } from "./paths.ts";
+import { resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
 import {
   RAILS_MODES, RIGOR_MODES,
   type RailsMode, type RailsSettings, type RigorMode, type RigorPolicy, type UsageSummary,
@@ -112,19 +112,30 @@ function applyRawSettings(target: RailsSettings, raw: unknown): void {
 
 export interface LoadSettingsOptions { cwd: string; isProjectTrusted?: boolean; pluginLockPath?: string; profile?: string; onWarning?: (msg: string) => void; }
 
+export function forEachProjectOverride(
+  cwd: string, isProjectTrusted: boolean, label: string,
+  onWarning: ((msg: string) => void) | undefined, fn: (file: string, root: string) => void,
+): void {
+  if (!isProjectTrusted) return;
+  for (const file of collectProjectOverrideFiles(cwd)) {
+    if (!safeLstat(file)) continue;
+    const root = path.dirname(path.dirname(file));
+    if (resolveSafeTargetRealpath(root, file).escapesWorkspace || !safeLstat(file, true)?.isFile()) {
+      onWarning?.(`Ignored invalid ${label} file ${file}.`);
+      continue;
+    }
+    fn(file, root);
+  }
+}
+
 export function loadRailsSettings(options: LoadSettingsOptions): RailsSettings {
   const effective: RailsSettings = { ...DEFAULT_SETTINGS };
   const lockPath = options.pluginLockPath ?? resolveDefaultPluginLockPath(options.profile);
   const lock = readJsonRecord(lockPath, options.onWarning);
   applyRawSettings(effective, (lock?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME]);
-
-  if (options.isProjectTrusted !== true) return effective;
-  for (const overrideFile of collectProjectOverrideFiles(options.cwd)) {
-    const root = path.dirname(path.dirname(overrideFile));
-    if (resolveSafeTargetRealpath(root, overrideFile).escapesWorkspace) continue;
-    const proj = readJsonRecord(overrideFile, options.onWarning);
-    applyRawSettings(effective, (proj?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME]);
-  }
+  forEachProjectOverride(options.cwd, options.isProjectTrusted === true, "settings", options.onWarning, (file) => {
+    applyRawSettings(effective, (readJsonRecord(file, options.onWarning)?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME]);
+  });
   return effective;
 }
 

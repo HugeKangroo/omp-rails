@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { extractDirectWritePaths } from "../../src/core/assist-guard.ts";
 import { invalidateKnowledgeAuditCache } from "../../src/core/knowledge-audit.ts";
 import { isReadOnlyInspectionBash } from "../../src/core/loop-guard.ts";
 import railsExtension from "../../src/entry.ts";
@@ -646,19 +647,26 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(hardBlock6?.block).toBe(true);
       expect(hardBlock6?.reason).toContain("dag_run");
 
-      // Turn 3 (GPT R5): invoking dag_run lifts substantive cap, but STILL blocks editing a 2nd local file directly in assist mode:
+      // Turn 3 (GPT F9 / T14): invoking dag_run suppresses soft nudges, but STILL enforces BOTH the 6-call substantive cap AND multi-file direct-edit block with honest handoff copy:
       inputHook({ source: "user" }, ctx);
       expect(toolCallHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' } }, ctx)).toBeUndefined();
       expect(toolResultHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' }, content: "started" }, ctx)).toBeUndefined();
-      for (let i = 1; i <= 7; i += 1) {
+      for (let i = 1; i <= 5; i += 1) {
         expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
         expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: "ok" }, ctx)).toBeUndefined();
       }
+      const postDelBlock6 = toolCallHook({ toolName: "bash", input: { command: "echo 6" } }, ctx);
+      expect(postDelBlock6?.block).toBe(true);
+      expect(postDelBlock6?.reason).toContain("当前回合已启动后台计划");
+
+      inputHook({ source: "user" }, ctx);
+      expect(toolCallHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' } }, ctx)).toBeUndefined();
+      expect(toolResultHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' }, content: "started" }, ctx)).toBeUndefined();
       expect(toolCallHook({ toolName: "edit", input: { path: "a.md", input: "*** Add File: fake.md" } }, ctx)).toBeUndefined();
       expect(toolResultHook({ toolName: "edit", input: { path: "a.md", input: "*** Add File: fake.md" }, content: "ok" }, ctx)).toBeUndefined();
       const postInvestigateBlock = toolCallHook({ toolName: "edit", input: { path: "b.md" } }, ctx);
       expect(postInvestigateBlock?.block).toBe(true);
-      expect(postInvestigateBlock?.reason).toContain("尚未启动后台计划");
+      expect(postInvestigateBlock?.reason).toContain("当前回合已启动后台计划");
 
       // Non-Git dag_run without template/steps now defaults to template='implement' via NativeCowDriver:
       const res = await tools.get("dag_run")!.execute("d1", { goal: "Update local notes safely in non-Git dir" }, undefined, undefined, ctx);
@@ -893,6 +901,36 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         expect(nextTurnAns.content[0].text).toContain("已将用户拍板传回");
         await tools.get("dag_control")!.execute("c-ans-cancel", { action: "cancel" }, undefined, undefined, ctx);
 
+        // P2-3 & P2-5: externalOutcomeUnconfirmed requires host confirm on allowActionRetry, stale revision rejects TOCTOU bypass, and still_waiting re-arms same-turn barrier:
+        inputHook({ source: "user" }, ctx);
+        writeFileSync(runStateFilePath(dir), JSON.stringify({
+          schemaVersion: RUN_SCHEMA_VERSION, revision: 2, runId: "r-unconf-barrier", cwd: dir, goal: "G", isGitRepo: false,
+          status: "waiting_decision", spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+          steps: [{
+            id: "act", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all",
+            status: "waiting_decision", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0,
+            externalOutcomeUnconfirmed: true,
+            decision: { kind: "unconfirmed_action", question: "Verify external?", options: ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"], askedAt: 10 },
+          }],
+        }));
+        const unconfNoUi = await tools.get("dag_control")!.execute(
+          "c-p23-noui", { action: "answer", stepId: "act", answer: "Retry", allowActionRetry: true }, undefined, undefined, ctx,
+        );
+        expect(unconfNoUi.details?.blocked).toBe(true);
+        expect(unconfNoUi.content[0].text).toContain("重新开放外部操作已拦截");
+
+        const stillRes = await tools.get("dag_control")!.execute(
+          "c-p25-still", { action: "answer", stepId: "act", answer: "仍然无法核实" }, undefined, undefined, ctx,
+        );
+        expect(stillRes.content[0].text).toContain("仍处于待核实状态");
+        // Same-turn flip to "已人工核实完成" MUST be blocked by checkDecisionTurnBarrier because still_waiting refreshed askedAt:
+        const flipSameTurn = await tools.get("dag_control")!.execute(
+          "c-p25-flip", { action: "answer", stepId: "act", answer: "已人工核实完成" }, undefined, undefined, ctx,
+        );
+        expect(flipSameTurn.details?.blocked).toBe(true);
+        expect(flipSameTurn.content[0].text).toContain("拍板回复已拦截");
+        await tools.get("dag_control")!.execute("c-p25-cancel", { action: "cancel" }, undefined, undefined, ctx);
+
         // 4. strict_coordinator removes native 'wait' from active tools, and active owned run blocks wait polling:
         writeFileSync(lockFile, JSON.stringify({ settings: { "omp-rails": { mode: "strict_coordinator", rigor: "balanced" } } }));
         await beforeStartHook({ reason: "prompt", systemPrompt: "base" }, ctx);
@@ -992,19 +1030,26 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             }
             expect(toolCallHook({ toolCallId: "fb6", toolName: "bash", input: { command: "echo 6 >> log && exit 1" } }, roCtx)?.block).toBe(true);
 
-            // P2-1: isReadOnlyInspectionBash blocks quoting/whitespace/flag/escaped-&/rg--pre bypasses while allowing genuine read-only inspection:
+            // P2-2: patch/apply_patch with decoy path field STILL scans patch body (blocks sensitive AGENTS.md & multi-file bypass):
+            expect(extractDirectWritePaths({ toolName: "apply_patch", input: { path: "safe.ts", patch: "*** Update File: AGENTS.md\n" } })).toEqual(["safe.ts", "AGENTS.md"]);
+            expect(extractDirectWritePaths({ toolName: "patch", input: { path: "safe.ts", input: "*** Add File: other.ts\n" } })).toEqual(["safe.ts", "other.ts"]);
+            expect(toolCallHook({ toolCallId: "decoy-p", toolName: "apply_patch", input: { path: "safe.ts", patch: "*** Update File: AGENTS.md\n" } }, roCtx)?.block).toBe(true);
+
+            // P1-2 & P2-1: isReadOnlyInspectionBash blocks quoting/whitespace/flag/escaped-&/rg--pre/tree-o/ANSI-C/sort-prefix/uniq-- bypasses:
             for (const bad of [
               "ls 'a\\' && rm -rf /tmp/foo", "ls \"a\\\\\" && rm -rf /tmp/foo", "git  branch -D main",
-              "git branch \"--all --list\"", "git  diff --output=out.patch", "git log --output=out.txt",
-              "find . '-delete'", "find . \"-d\"\"elete\"", "find . -fprint evil.txt",
-              "sort -uo out.txt in.txt", "sort --compress-program=sh in.txt", "uniq in.txt out.txt",
-              "true a\\&& echo PWNED", "rg --pre ./evil.sh foo", "ls 'unclosed",
+              "git branch \"--all --list\"", "git  diff --output=out.patch", "git diff --out=pwn.txt", "git diff --$'\\x6f'utput=pwn.txt", "git log --output=out.txt",
+              "find . '-delete'", "find . \"-d\"\"elete\"", "find . -fprint evil.txt", "find . -$'\\x64'elete",
+              "sort -uo out.txt in.txt", "sort --compress-program=sh in.txt", "sort --out=pwn.txt in.txt", "sort --comp=sh in.txt", "sort --$'\\x63'ompress-program=sh in.txt",
+              "tree -o /tmp/pwn.txt", "uniq in.txt out.txt", "uniq -- -a out.txt", "uniq - out.txt",
+              "true a\\&& echo PWNED", "rg --pre ./evil.sh foo", "rg --$'\\x70're=./evil.sh foo", "cat ${EVIL}", "ls 'unclosed",
             ]) {
               expect(isReadOnlyInspectionBash("bash", { command: bad })).toBe(false);
             }
             for (const good of [
               "git status && git branch --show-current", "find . -name '*.ts' -type f",
               "rg -n \"foo|bar\" src/ | head -n 20", "sort -u in.txt | uniq -c",
+              "tree -L 2", "sort --check in.txt", "uniq -- -a",
             ]) {
               expect(isReadOnlyInspectionBash("bash", { command: good })).toBe(true);
             }

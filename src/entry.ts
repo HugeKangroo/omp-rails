@@ -183,14 +183,14 @@ export default function railsExtension(pi: any): void {
   const loadSettings = (_ctx: any, cwd: string, isTrusted: boolean): RailsSettings =>
     loadRailsSettings({ cwd, isProjectTrusted: isTrusted });
 
-  const syncSessionSurface = async (ctx: any, resetHint: boolean): Promise<void> => {
-    const cwd = ctx?.cwd ?? process.cwd();
-    const repoKey = resolveRepoKey(cwd);
+  const syncSessionSurface = async (ctx: any, resetHint: boolean) => {
+    const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd);
     if (resetHint) { shownMaintenanceHints.delete(repoKey); toolSurface.resetBaseline(); sessionEpoch += 1; }
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     const run = getScheduler(cwd).hydrate(cwd);
     syncHostStatusUi(ctx, settings.mode, run);
     await toolSurface.apply(settings.mode, runNeedsDeliveryTools(run));
+    return { cwd, repoKey, settings, run };
   };
 
   registerHarnessTools({
@@ -224,18 +224,12 @@ export default function railsExtension(pi: any): void {
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
-    if (ev?.reason === "prompt") markHumanTurn();
-    else wakeupTurn += 1;
-    const cwd = ctx?.cwd ?? process.cwd();
-    const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
-    const run = getScheduler(cwd).hydrate(cwd);
-    syncHostStatusUi(ctx, settings.mode, run);
-    await toolSurface.apply(settings.mode, runNeedsDeliveryTools(run));
+    if (ev?.reason === "prompt") markHumanTurn(); else wakeupTurn += 1;
+    const { repoKey, settings, run } = await syncSessionSurface(ctx, false);
     if (settings.mode === "off") {
       const stripped = injectPlaybookOnce(ev?.systemPrompt, null);
       return stripped !== ev?.systemPrompt ? { systemPrompt: stripped } : undefined;
     }
-    const repoKey = resolveRepoKey(cwd);
     let onceHint: string | null = null;
     try {
       const rawHint = summarizeKnowledgeMaintenanceHint(auditProjectKnowledgeCached(repoKey), { includeMissingAgents: false });

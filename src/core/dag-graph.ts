@@ -31,77 +31,50 @@ export function toInitialStepState(input: StepInput): StepState {
 function validateStepFields(step: StepState): void {
   if (!STEP_ID_RE.test(step.id)) throw new Error(`Invalid step id "${step.id}": use 1-48 alphanumeric, "-" or "_" characters.`);
   if (!step.goal) throw new Error(`Step "${step.id}" must provide a non-empty goal.`);
-  if (step.mode !== "read" && step.mode !== "action" && step.mode !== "write") {
-    throw new Error(`Step "${step.id}" has invalid mode "${String(step.mode)}"; expected "read", "action", or "write".`);
-  }
-  if (step.join !== "all" && step.join !== "first_pass") {
-    throw new Error(`Step "${step.id}" has invalid join "${String(step.join)}"; expected "all" or "first_pass".`);
-  }
+  if (step.mode !== "read" && step.mode !== "action" && step.mode !== "write") throw new Error(`Step "${step.id}" has invalid mode "${String(step.mode)}"; expected "read", "action", or "write".`);
+  if (step.join !== "all" && step.join !== "first_pass") throw new Error(`Step "${step.id}" has invalid join "${String(step.join)}"; expected "all" or "first_pass".`);
   if (step.dependsOn.includes(step.id)) throw new Error(`Step "${step.id}" cannot depend on itself.`);
   if (step.verify && step.verify.length > 5) throw new Error(`Step "${step.id}" has ${step.verify.length} verify commands (max 5).`);
-  if (step.mode === "read" && step.verify?.length) {
-    throw new Error(`Read-only step "${step.id}" cannot run shell verify commands; use mode="action" or "write" instead.`);
-  }
+  if (step.mode === "read" && step.verify?.length) throw new Error(`Read-only step "${step.id}" cannot run shell verify commands; use mode="action" or "write" instead.`);
 }
 
-function runKahnWaves(
-  nodes: readonly StepState[],
-  depsOf: (step: StepState) => readonly string[],
-  maxFanout?: number,
-): number {
-  const inDeg = new Map<string, number>();
-  const children = new Map<string, string[]>();
+function runKahnWaves(nodes: readonly StepState[], depsOf: (step: StepState) => readonly string[], maxFanout?: number): number {
+  const inDeg = new Map<string, number>(), children = new Map<string, string[]>();
   for (const s of nodes) {
     const deps = depsOf(s);
     inDeg.set(s.id, deps.length);
-    for (const d of deps) {
-      const list = children.get(d) ?? [];
-      list.push(s.id);
-      children.set(d, list);
-    }
+    for (const d of deps) { const list = children.get(d) ?? []; list.push(s.id); children.set(d, list); }
   }
-  let wave = nodes.filter((s) => (inDeg.get(s.id) ?? 0) === 0).map((s) => s.id);
-  let visited = 0;
+  let wave = nodes.filter((s) => (inDeg.get(s.id) ?? 0) === 0).map((s) => s.id), visited = 0;
   while (wave.length > 0) {
-    if (maxFanout !== undefined && wave.length > maxFanout) {
-      throw new Error(`Parallel wave has ${wave.length} concurrent steps (limit ${maxFanout}).`);
-    }
+    if (maxFanout !== undefined && wave.length > maxFanout) throw new Error(`Parallel wave has ${wave.length} concurrent steps (limit ${maxFanout}).`);
     const next: string[] = [];
     for (const id of wave) {
       visited += 1;
-      for (const ch of children.get(id) ?? []) {
-        const rem = (inDeg.get(ch) ?? 1) - 1;
-        inDeg.set(ch, rem);
-        if (rem === 0) next.push(ch);
-      }
+      for (const ch of children.get(id) ?? []) { const rem = (inDeg.get(ch) ?? 1) - 1; inDeg.set(ch, rem); if (rem === 0) next.push(ch); }
     }
     wave = next;
   }
   return visited;
 }
 
+const ACTIVE_STEP_STATUSES = new Set<string>(["pending", "running", "paused", "waiting_decision"]);
+export const isStepActive = (step: Pick<StepState, "status">): boolean => ACTIVE_STEP_STATUSES.has(step.status);
+
 function assertAcyclicAndBounded(steps: readonly StepState[], checkActiveFanoutOnly = false): void {
   if (steps.length === 0) throw new Error("Plan must contain at least 1 step.");
   if (steps.length > MAX_STEPS_PER_RUN) throw new Error(`Plan has ${steps.length} steps, exceeding max ${MAX_STEPS_PER_RUN}.`);
-  const byId = new Map<string, StepState>();
-  const byLower = new Set<string>();
+  const byId = new Map<string, StepState>(), byLower = new Set<string>();
   for (const step of steps) {
     validateStepFields(step);
     const lower = step.id.toLowerCase();
     if (byId.has(step.id) || byLower.has(lower)) throw new Error(`Duplicate or case-colliding step id "${step.id}".`);
-    byId.set(step.id, step);
-    byLower.add(lower);
+    byId.set(step.id, step); byLower.add(lower);
   }
-  for (const step of steps) {
-    for (const dep of step.dependsOn) {
-      if (!byId.has(dep)) throw new Error(`Step "${step.id}" depends on unknown step "${dep}".`);
-    }
-  }
-  if (runKahnWaves(steps, (s) => s.dependsOn, checkActiveFanoutOnly ? undefined : MAX_FANOUT_PER_WAVE) !== steps.length) {
-    throw new Error("Plan steps contain a dependency cycle.");
-  }
+  for (const step of steps) for (const dep of step.dependsOn) if (!byId.has(dep)) throw new Error(`Step "${step.id}" depends on unknown step "${dep}".`);
+  if (runKahnWaves(steps, (s) => s.dependsOn, checkActiveFanoutOnly ? undefined : MAX_FANOUT_PER_WAVE) !== steps.length) throw new Error("Plan steps contain a dependency cycle.");
   if (checkActiveFanoutOnly) {
-    const active = steps.filter((s) => s.status === "pending" || s.status === "running" || s.status === "paused" || s.status === "waiting_decision");
+    const active = steps.filter(isStepActive);
     const activeSet = new Set(active.map((s) => s.id));
     runKahnWaves(active, (s) => s.dependsOn.filter((d) => activeSet.has(d)), MAX_FANOUT_PER_WAVE);
   }

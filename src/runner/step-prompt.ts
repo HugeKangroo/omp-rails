@@ -7,7 +7,7 @@ export interface DiscoveredAgentSpec {
   name: string; source?: string; tools?: string[]; model?: string | string[];
   thinkingLevel?: string; systemPrompt?: string; prompt?: string;
 }
-export interface ExternalSideEffectEvent { toolName: string; phase: "start" | "result"; receipt?: string; }
+export interface ExternalSideEffectEvent { toolName: string; phase: "start" | "result"; receipt?: string; isError?: boolean; }
 export interface ExecuteStepTurnInput {
   pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
   isProjectTrusted: boolean; noContextFiles?: boolean; projectAgentOnly?: boolean;

@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { collectEffectiveAncestorIds, collectUpstreamWriteSteps } from "../core/dag-graph.ts";
 import type { UpstreamDeliverable } from "../core/deliverable.ts";
 import { getRigorPolicy } from "../core/settings.ts";
-import type { RailsSettings, RunState, StepState } from "../core/types.ts";
+import type { PendingReviewState, RailsSettings, RunState, StepState } from "../core/types.ts";
 import { shouldTriggerBlindReview } from "./blind-review.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
 import { offloadStepSummary } from "./run-store.ts";
@@ -72,30 +72,50 @@ export function prepareStepWorkDir(
   return { ok: true, workDir: wt.worktreePath };
 }
 
-function recordExternalSideEffect(step: StepState, ev: ExternalSideEffectEvent, persist: () => void): void {
-  step.hadExternalSideEffect = true;
-  const pendingLine = `[${ev.toolName}] started (outcome unconfirmed)`;
-  if (ev.phase === "start") {
-    step.externalOutcomeUnconfirmed = true;
-    if (!step.priorReceipt) step.priorReceipt = pendingLine;
-    else if (!step.priorReceipt.endsWith(pendingLine)) step.priorReceipt = `${step.priorReceipt}\n${pendingLine}`.slice(0, 6_000);
-  } else {
-    step.externalOutcomeUnconfirmed = false;
-    const line = ev.receipt ? `[${ev.toolName}] ${ev.receipt}` : `[${ev.toolName}] completed`;
-    const lines = (step.priorReceipt ?? "").split("\n").filter(Boolean);
-    if (lines.at(-1) === pendingLine) lines[lines.length - 1] = line;
-    else if (!lines.includes(line)) lines.push(line);
-    step.priorReceipt = lines.join("\n").slice(0, 6_000);
+function splitPriorReceipt(raw: string | undefined): { tools: string[]; summaries: string[] } {
+  const tools: string[] = [], summaries: string[] = [];
+  for (const line of (raw ?? "").split("\n").filter(Boolean)) {
+    if (line.startsWith("[assistant-summary] ")) summaries.push(line);
+    else tools.push(line);
   }
+  return { tools, summaries };
+}
+
+function joinStructuredReceipt(tools: string[], summaries: string[]): string {
+  while (tools.length > 1 && tools.join("\n").length > 4_400) tools.shift();
+  while (summaries.length > 1 && summaries.join("\n").length > 1_200) summaries.shift();
+  const sTrim = summaries.map((l) => (l.length > 1_200 ? `${l.slice(0, 1_200)}…` : l));
+  return [...tools, ...sTrim].join("\n").slice(0, 5_800);
+}
+
+function recordExternalSideEffect(step: StepState, ev: ExternalSideEffectEvent, persist: () => void): void {
+  const nonRetryable = step.retryable !== true;
+  if (nonRetryable) step.hadExternalSideEffect = true;
+  const pendingLine = `[${ev.toolName}] started (outcome unconfirmed)`;
+  const { tools, summaries } = splitPriorReceipt(step.priorReceipt);
+  if (ev.phase === "start") {
+    tools.push(pendingLine);
+  } else {
+    step.lastExternalFailed = ev.isError === true;
+    const line = ev.isError
+      ? `[${ev.toolName}] ERROR: ${ev.receipt ?? "failed"}`
+      : (ev.receipt ? `[${ev.toolName}] ${ev.receipt}` : `[${ev.toolName}] completed`);
+    const idx = tools.lastIndexOf(pendingLine);
+    if (idx >= 0) tools[idx] = line;
+    else if (!tools.includes(line)) tools.push(line);
+  }
+  step.priorReceipt = joinStructuredReceipt(tools, summaries);
+  if (nonRetryable) step.externalOutcomeUnconfirmed = tools.some((l) => l.endsWith(" started (outcome unconfirmed)"));
   persist();
 }
 
 function preserveActionReceipt(step: StepState, assistantText: string, readOnlyRepair: boolean): void {
-  const cleaned = sanitizeReceiptText(assistantText, 8_000);
+  const cleaned = sanitizeReceiptText(assistantText, 1_150);
   if (!cleaned || readOnlyRepair) return;
+  const { tools, summaries } = splitPriorReceipt(step.priorReceipt);
   const line = `[assistant-summary] ${cleaned}`;
-  if (!step.priorReceipt) { step.priorReceipt = line; return; }
-  if (!step.priorReceipt.includes(cleaned)) step.priorReceipt = `${step.priorReceipt}\n${line}`.slice(0, 8_000);
+  if (!summaries.includes(line)) summaries.push(line);
+  step.priorReceipt = joinStructuredReceipt(tools, summaries);
 }
 
 async function invokeWorkerTurn(
@@ -179,17 +199,23 @@ function settleNonDoneTurn(
 
 function settleGateOutcome(
   run: RunState, step: StepState, gate: StepGateOutcome, assistantText: string,
-  attempt: number, maxAttempts: number, signal: AbortSignal, persist: () => void,
+  attempt: number, maxAttempts: number, signal: AbortSignal, persist: () => void, prevPending?: PendingReviewState,
 ): boolean {
   if (gate.aborted || isStepAbortedOrStopped(step, signal)) {
     if (step.status !== "skipped" && step.status !== "paused") { step.status = "cancelled"; step.finishedAt = Date.now(); }
     persist(); return true;
   }
   if (gate.budgetPaused) {
-    run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; step.pendingReviewOutput = assistantText;
+    run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true;
+    step.pendingReview = {
+      output: assistantText,
+      ...(step.commitSha ? { commitSha: step.commitSha } : {}),
+      retriesUsed: (prevPending?.retriesUsed ?? 0) + (gate.reviewAttemptsUsed ?? 0),
+      ...(gate.verifiedBeforeReview || prevPending?.verified ? { verified: true } : {}),
+    };
     persist(); return true;
   }
-  step.pendingReviewOutput = undefined;
+  step.pendingReview = undefined;
   if (gate.needsDecision) {
     step.status = "waiting_decision"; step.decision = gate.needsDecision;
     step.summary = offloadStepSummary(run, step, assistantText || gate.needsDecision.question).summary;
@@ -199,7 +225,7 @@ function settleGateOutcome(
     const off = offloadStepSummary(run, step, assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);
     step.summary = off.summary;
     if (off.offloadError) { step.status = "failed"; step.error = `完整报告持久化失败，拒绝按截断摘要交付：${off.offloadError}`; }
-    else { step.status = "passed"; step.priorReceipt = undefined; step.externalOutcomeUnconfirmed = undefined; }
+    else { step.status = "passed"; step.priorReceipt = undefined; step.externalOutcomeUnconfirmed = undefined; step.lastExternalFailed = undefined; }
     step.finishedAt = Date.now(); persist(); return true;
   }
   if (gate.fatal || attempt >= maxAttempts) {
@@ -231,11 +257,12 @@ export async function runStepPipeline(input: {
       run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; persist(); return;
     }
     let assistantText: string;
+    const pending = attempt === 1 ? step.pendingReview : undefined;
     let readOnlyRepair = step.mode === "action" && step.hadExternalSideEffect === true && step.retryable !== true;
     const preConflictFps = new Map<string, FileFingerprint>();
-    if (attempt === 1 && step.pendingReviewOutput !== undefined) {
-      assistantText = step.pendingReviewOutput;
-      step.pendingReviewOutput = undefined;
+    if (pending) {
+      assistantText = pending.output;
+      step.pendingReview = undefined;
       step.reviewResult = undefined; step.error = undefined;
     } else {
       step.attempt += 1;
@@ -258,9 +285,9 @@ export async function runStepPipeline(input: {
       assistantText = turn.assistantText;
     }
     const gate = step.mode === "write"
-      ? await verifyAndReviewWriteStep(run, runtime, effectiveSettings, step, workDir, baselineIgnored, preConflictFps, assistantText, upstreamSummaries, signal, lane)
-      : await verifyAndReviewDeliverableStep(run, runtime, effectiveSettings, step, workDir, assistantText, upstreamSummaries, readOnlyRepair, signal, lane);
-    if (settleGateOutcome(run, step, gate, assistantText, attempt, maxAttempts, signal, persist)) return;
+      ? await verifyAndReviewWriteStep(run, runtime, effectiveSettings, step, workDir, baselineIgnored, preConflictFps, assistantText, upstreamSummaries, signal, lane, pending)
+      : await verifyAndReviewDeliverableStep(run, runtime, effectiveSettings, step, workDir, assistantText, upstreamSummaries, readOnlyRepair, signal, lane, pending);
+    if (settleGateOutcome(run, step, gate, assistantText, attempt, maxAttempts, signal, persist, pending)) return;
     repairFeedback = gate.feedback;
     lane?.setActivity(`${step.title}: 自动修复第 ${attempt}/${policy.maxRepairRounds} 轮`);
     persist();

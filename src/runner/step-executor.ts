@@ -173,7 +173,8 @@ function observeChildToolSideEffects(
   }
   if (onExternalSideEffect && mode === "action" && isExternalSideEffectTool(pi, rawName, ev?.input)) {
     const snippet = sanitizeReceiptText(extractRawContentText(ev?.content), 600);
-    onExternalSideEffect({ toolName: rawName, phase: "result", ...(snippet ? { receipt: snippet } : {}) });
+    const isErr = ev?.isError === true || (typeof details?.exitCode === "number" && details.exitCode !== 0);
+    onExternalSideEffect({ toolName: rawName, phase: "result", ...(isErr ? { isError: true } : {}), ...(snippet ? { receipt: snippet } : {}) });
   }
 }
 
@@ -226,34 +227,29 @@ export function classifyTurnOutcome(
   if (flags.externalAborted) return { outcome: "aborted", assistantText, usage, ...meta };
   if (flags.decision) return { outcome: "needs_decision", assistantText: extractMessageText(lastAssistant), decision: flags.decision, usage, ...meta };
   if (flags.loopStopReason) return { outcome: "loop_stopped", assistantText, error: flags.loopStopReason, usage, ...meta };
-  if (flags.thrownErr !== undefined) {
-    return { outcome: "error", assistantText, error: flags.thrownErr instanceof Error ? flags.thrownErr.message : String(flags.thrownErr), usage, ...meta };
-  }
+  if (flags.thrownErr !== undefined) return { outcome: "error", assistantText, error: flags.thrownErr instanceof Error ? flags.thrownErr.message : String(flags.thrownErr), usage, ...meta };
   if (lastAssistant?.stopReason === "error") {
-    const errMsg = typeof lastAssistant.errorMessage === "string" && lastAssistant.errorMessage.trim()
-      ? lastAssistant.errorMessage.trim() : "Model request failed (stopReason=error)";
+    const errMsg = typeof lastAssistant.errorMessage === "string" && lastAssistant.errorMessage.trim() ? lastAssistant.errorMessage.trim() : "Model request failed (stopReason=error)";
     return { outcome: "error", assistantText, error: errMsg, usage, ...meta };
   }
-  if (lastAssistant?.stopReason === "length") {
-    return { outcome: "error", assistantText, error: "模型输出因达到长度上限截断 (stopReason=length)，结果不完整，已拒绝判定通过。", usage, ...meta };
-  }
+  if (lastAssistant?.stopReason === "length") return { outcome: "error", assistantText, error: "模型输出因达到长度上限截断 (stopReason=length)，结果不完整，已拒绝判定通过。", usage, ...meta };
   if (lastAssistant?.stopReason === "aborted") return { outcome: "aborted", assistantText, usage, ...meta };
   return { outcome: "done", assistantText, usage, ...meta };
 }
 
+const ZERO_USAGE: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+
 export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<ExecuteStepTurnResult> {
-  if (input.signal?.aborted) {
-    return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
-  }
+  if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
   const agentSpec = await resolveNativeAgentSpec({
     pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted,
     agentName: input.step.agent, projectOnly: input.projectAgentOnly,
   });
-  if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
+  if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
   if (!input.projectAgentOnly && input.step.agent?.trim() && !agentSpec) {
     const missingApi = typeof input.pi?.pi?.discoverAgents !== "function" ? "（当前宿主未提供 discoverAgents 接口，拒绝静默回退为普通会话）" : "";
     return {
-      outcome: "error", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+      outcome: "error", assistantText: "", usage: ZERO_USAGE,
       error: `未找到指定的专员定义 "${input.step.agent.trim()}"${missingApi}（请确认 .omp/agents/${input.step.agent.trim()}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`,
     };
   }
@@ -262,13 +258,9 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx, input.pi?.pi?.settings);
   const usedAgentModel = Boolean(agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model) && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)));
   const thinkingLevel = thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined);
-
   let decision: StepDecisionRequest | undefined, loopStopReason: string | undefined, childSession: any = null, hadExternalSideEffect = false;
   const readPaths = new Set<string>();
-  const recordSideEffect = (ev: ExternalSideEffectEvent): void => {
-    hadExternalSideEffect = true;
-    input.onExternalSideEffect?.(ev);
-  };
+  const recordSideEffect = (ev: ExternalSideEffectEvent): void => { hadExternalSideEffect = true; input.onExternalSideEffect?.(ev); };
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
   const guardExtension = buildLoopGuardExtension(
@@ -277,33 +269,23 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   );
   const onAbort = () => safeAbortChild();
   input.signal?.addEventListener("abort", onAbort, { once: true });
-  const allowDecision = input.noContextFiles !== true;
-  const customTools = allowDecision ? [needDecisionTool] : [];
-
+  const allowDecision = input.noContextFiles !== true, customTools = allowDecision ? [needDecisionTool] : [];
   try {
     const inMem = input.pi?.pi?.SessionManager?.inMemory?.(input.workDir);
     const agentId = `rails-v2-${input.step.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
-    const childSettings = buildIsolatedChildSettings(input.pi);
-    const stepPromptBlock = buildStepSystemPrompt(input, agentSpec);
+    const childSettings = buildIsolatedChildSettings(input.pi), stepPromptBlock = buildStepSystemPrompt(input, agentSpec);
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
-      cwd: input.workDir, agentId, parentTaskPrefix: agentId, taskDepth: 1,
-      modelRegistry: input.hostCtx?.modelRegistry,
-      ...(inMem ? { sessionManager: inMem } : {}),
-      ...(model ? { model } : {}),
-      ...(thinkingLevel ? { thinkingLevel } : {}),
+      cwd: input.workDir, agentId, parentTaskPrefix: agentId, taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
+      ...(inMem ? { sessionManager: inMem } : {}), ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
       ...(childSettings ? { settings: childSettings } : {}),
-      hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false,
-      noContextFiles: input.noContextFiles === true,
+      hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false, noContextFiles: input.noContextFiles === true,
       enableMCP: fullOmp, enableLsp,
       ...(fullOmp ? {} : { disableExtensionDiscovery: true, skills: [], preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [] }),
-      systemPrompt: (base: unknown) => appendStepSystemPrompt(base, stepPromptBlock),
-      customTools,
+      systemPrompt: (base: unknown) => appendStepSystemPrompt(base, stepPromptBlock), customTools,
       preloadedPreparedExtensions: [{ path: "<omp-rails-guard>", resolvedPath: "<omp-rails-guard>", factory: guardExtension, error: null }],
     }));
     childSession = created.session;
-    if (input.signal?.aborted) {
-      return { outcome: "aborted", assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
-    }
+    if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
     await applyChildToolScope(childSession, input.pi, input.readOnlyRepair ? "read" : input.step.mode, agentSpec, allowDecision);
 
     const unsubscribe = typeof childSession?.subscribe === "function"

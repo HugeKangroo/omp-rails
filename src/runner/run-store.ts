@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { extractMarkdownToc } from "../core/deliverable.ts";
+import { hasSymlinkAncestor, isProtectedRepoRelPath, safeLstat } from "../core/paths.ts";
 import {
   buildDagSteps, collectTerminalWriteSteps, extendDagSteps, findSupersededSiblings,
-  findTerminalModeIds, isStepUnsatisfiable, projectRunStatus, selectFirstPassWinner,
+  findTerminalModeIds, isStepActive, isStepUnsatisfiable, projectRunStatus, selectFirstPassWinner,
 } from "../core/dag-graph.ts";
 import type { RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import {
@@ -21,7 +22,10 @@ const MAX_SUMMARY_CHARS = 600;
 export const MAX_BUDGET_CAP_USD = 1_000;
 export const STOP_ANSWER_RE = /(?:停止|停下|不继续|不用继续|不要加钱|不加钱|别加钱|不提高|不同意|拒绝|取消|算了|保留已完成|stop|cancel|abort|decline|reject|don'?t\s+continue|\bno\b)/i;
 const NEGATED_STOP_RE = /(?:不要|别|不用|不必|无须|切勿|do\s*not|don'?t)\s*(?:停止|停下|取消|放弃|中止|stop|cancel|abort)|\bno\s+problem\b/i;
-const STILL_UNCONFIRMED_RE = /(?:无法核实|尚未核实|仍未确认|未确认|不知道|不确定|无法确认|still\s+unconfirmed|cannot\s+verify|can'?t\s+verify|unable\s+to\s+verify|\bunknown\b|\bunsure\b)/i;
+const EXPLICIT_CONFIRMED_RE = /^(?:1|已人工核实完成|已核实完成|已确认完成|确认完成|已完成|confirmed(?:\s+complete)?|verified(?:\s+complete)?)$/i;
+const POSITIVE_CONFIRM_RE = /(?:已人工核实|已核实|已确认|核实完成|确认完成|confirmed|verified)/i;
+const NEGATIVE_OUTCOME_RE = /(?:未核实|未确认|没核实|没确认|未成功|没成功|失败|不成功|无法|不确定|不知道|尚未|还没|暂停|不要|别|取消|停止|unconfirmed|unverified|not\s+(?:verified|confirmed|succeeded|done)|failed|cannot|can'?t|unable|unsure|unknown|cancel|stop|abort)/i;
+const CANCEL_STEP_ONLY_RE = /(?:仅取消(?:此|该|本)步骤|已确认未成功|确认失败|未成功)/i;
 const WRITE_MODE_SET = new Set(["write"]);
 
 export const isStopAnswer = (text: string): boolean => !NEGATED_STOP_RE.test(text) && STOP_ANSWER_RE.test(text);
@@ -99,15 +103,18 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
 export function createInitialRunState(params: {
   runId?: string; repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
   workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
-  goal: string; context?: string; acceptance?: readonly string[]; template?: TemplateName; steps: readonly StepInput[]; settings: RailsSettings;
+  goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[];
+  template?: TemplateName; steps: readonly StepInput[]; settings: RailsSettings;
 }): RunState {
   const now = Date.now();
   const planAcceptance = params.acceptance?.map((a) => a.trim()).filter(Boolean);
+  const planVerify = params.verify?.map((v) => v.trim()).filter(Boolean);
   return {
     schemaVersion: RUN_SCHEMA_VERSION, revision: 0, ownerPid: process.pid,
     runId: params.runId ?? `run-${randomUUID().slice(0, 8)}`, cwd: params.repoRoot, launchCwd: params.launchCwd, goal: params.goal.trim(),
     ...(params.context?.trim() ? { context: params.context.trim() } : {}),
     ...(planAcceptance?.length ? { acceptance: [...new Set(planAcceptance)] } : {}),
+    ...(planVerify?.length ? { verify: [...new Set(planVerify)] } : {}),
     ...(params.template ? { template: params.template } : {}),
     isGitRepo: params.isGitRepo,
     ...(params.workspaceDriver ? { workspaceDriver: params.workspaceDriver } : {}),
@@ -161,9 +168,7 @@ export function markFirstPassSuperseded(run: RunState, readyStep: StepState): st
   const toAbort: string[] = [];
   for (const sib of findSupersededSiblings(readyStep, run.steps)) {
     sib.supersededByFirstPass = true;
-    if (sib.status === "running" || sib.status === "pending" || sib.status === "paused" || sib.status === "waiting_decision") {
-      sib.status = "skipped"; sib.finishedAt = Date.now(); toAbort.push(sib.id);
-    }
+    if (isStepActive(sib)) { sib.status = "skipped"; sib.finishedAt = Date.now(); toAbort.push(sib.id); }
   }
   return toAbort;
 }
@@ -189,8 +194,10 @@ export function appendExtendedSteps(run: RunState, additions: readonly StepInput
   if (run.acceptance?.length) {
     const appended = run.steps.slice(prevCount), depended = new Set(appended.flatMap((s) => s.dependsOn));
     const terminalWrites = findTerminalModeIds(appended, WRITE_MODE_SET);
+    const parallelWrites = terminalWrites.size >= 2;
     for (const s of appended) {
       if (depended.has(s.id) && !terminalWrites.has(s.id)) continue;
+      if (parallelWrites && terminalWrites.has(s.id)) continue;
       s.acceptance = [...new Set([...run.acceptance, ...(s.acceptance ?? [])])];
     }
   }
@@ -218,11 +225,7 @@ export function markTargetStepsCancelled(run: RunState, stepId?: string): StepSt
   const targets = stepId ? run.steps.filter((s) => s.id === stepId) : run.steps;
   if (stepId && targets.length === 0) throw new Error(`未找到步骤 "${stepId}"。`);
   const now = Date.now(), changed: StepState[] = [];
-  for (const step of targets) {
-    if (step.status === "running" || step.status === "pending" || step.status === "paused" || step.status === "waiting_decision") {
-      step.status = "cancelled"; step.finishedAt = now; changed.push(step);
-    }
-  }
+  for (const step of targets) if (isStepActive(step)) { step.status = "cancelled"; step.finishedAt = now; changed.push(step); }
   if (stepId && changed.length === 0) throw new Error(`步骤 "${stepId}" 已处于终态 (${targets[0]!.status})，无法取消，也不会改动既有候选成果。`);
   return changed;
 }
@@ -254,27 +257,41 @@ export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepS
 
 export function applyStepDecisionAnswer(
   run: RunState, target: StepState, answer: string, allowActionRetry?: boolean,
-): "resumed" | "cancelled" | "still_waiting" {
+): "resumed" | "cancelled" | "cancel_run" | "still_waiting" {
   const opts = target.decision!.options;
+  const record = () => {
+    target.decisionHistory = [...(target.decisionHistory ?? []), { question: target.decision!.question, ...(opts?.length ? { options: opts } : {}), answer, answeredAt: Date.now() }];
+  };
   const isUnconfirmed = target.decision?.kind === "unconfirmed_action" || target.externalOutcomeUnconfirmed === true;
   if (isUnconfirmed && !allowActionRetry) {
-    if (isStopAnswer(answer)) {
-      target.decisionHistory = [...(target.decisionHistory ?? []), { question: target.decision!.question, ...(opts?.length ? { options: opts } : {}), answer, answeredAt: Date.now() }];
-      target.decision = undefined; target.status = "cancelled"; target.finishedAt = Date.now();
+    if (CANCEL_STEP_ONLY_RE.test(answer)) {
+      record(); target.decision = undefined; target.status = "cancelled"; target.finishedAt = Date.now();
       markUnsatisfiableRunSteps(run); run.status = projectSafeRunStatus(run);
       return "cancelled";
     }
-    if (STILL_UNCONFIRMED_RE.test(answer)) return "still_waiting";
+    if (isStopAnswer(answer) || /^(?:3|取消本次任务)$/i.test(answer)) {
+      record(); target.decision = undefined;
+      return "cancel_run";
+    }
+    const confirmed = EXPLICIT_CONFIRMED_RE.test(answer) || (POSITIVE_CONFIRM_RE.test(answer) && !NEGATIVE_OUTCOME_RE.test(answer));
+    if (!confirmed) {
+      target.decision!.askedAt = Math.max(Date.now(), target.decision!.askedAt + 1);
+      return "still_waiting";
+    }
   }
-  target.decisionHistory = [...(target.decisionHistory ?? []), { question: target.decision!.question, ...(opts?.length ? { options: opts } : {}), answer, answeredAt: Date.now() }];
-  target.answer = answer; target.decision = undefined; target.externalOutcomeUnconfirmed = false; target.status = "pending";
+  record();
+  target.answer = answer; target.decision = undefined; target.externalOutcomeUnconfirmed = false; target.lastExternalFailed = undefined; target.status = "pending";
+  if (target.priorReceipt?.includes(" started (outcome unconfirmed)")) {
+    const tag = allowActionRetry ? " started (user approved retry)" : " started (user confirmed)";
+    target.priorReceipt = target.priorReceipt.replaceAll(" started (outcome unconfirmed)", tag);
+  }
   if (allowActionRetry) target.hadExternalSideEffect = false;
   run.ownerPid = process.pid; run.status = "running";
   return "resumed";
 }
 
 export const needsCandidateVerificationOrRebuild = (run: RunState, expectedConfigHash?: string): boolean =>
-  Boolean(run.baseCommit) && !run.steps.some((s) => s.status === "running" || s.status === "pending" || s.status === "paused" || s.status === "waiting_decision")
+  Boolean(run.baseCommit) && !run.steps.some(isStepActive)
   && collectTerminalWriteSteps(run.steps).length > 0 && !isCandidateVerified(run, expectedConfigHash);
 
 export function collectRunUnverifiedNotes(run: RunState): string[] {
@@ -291,8 +308,9 @@ export function resolveDisplayArtifactPaths(run: RunState, step: StepState, path
   return paths.map((p, i) => {
     const sealed = resolveSealedArtifactPath(run, step, p);
     if (sealed) return `${display[i]} (${sealed})`;
-    const abs = fallbackBase ? path.join(fallbackBase, p) : "";
-    return abs && existsSync(abs) ? `${display[i]} (${abs})` : display[i]!;
+    if (!fallbackBase || isProtectedRepoRelPath(p) || hasSymlinkAncestor(fallbackBase, p)) return display[i]!;
+    const abs = path.join(fallbackBase, p);
+    return safeLstat(abs)?.isFile() ? `${display[i]} (${abs})` : display[i]!;
   });
 }
 

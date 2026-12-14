@@ -1,6 +1,6 @@
 import { cleanStringList } from "../core/dag-graph.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
-import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
+import { expandTemplateSteps, hasParallelTerminalWrites, normalizeCustomPlanSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { formatBudgetPauseQuestion, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
@@ -180,7 +180,7 @@ function buildDagRunTool(
       context: kit.str("Optional constraints, user preferences, or background context."),
       steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template when provided)."),
       acceptance: kit.arr(kit.str(), "Optional plan-level acceptance criteria & non-negotiable constraints (attached to terminal deliverables, inherited by extended deliverables, and triggers blind review)."),
-      verify: kit.arr(kit.str(), "Optional plan-level shell checks attached to terminal write/action steps (forbidden on pure read plans; put intermediate checks in step.verify)."),
+      verify: kit.arr(kit.str(), "Optional plan-level shell checks (attached to single terminal write/action step, or run after merge on parallel terminal writes; forbidden on pure read plans)."),
       branches: kit.arr(kit.str(), "Optional 2–4 parallel branch goals for template='swarm_explore' (omit for default 2-branch comparison; 1 or >4 rejected)."),
       branchMode: kit.en(
         ["read", "action"],
@@ -212,6 +212,7 @@ function buildDagRunTool(
       const context = typeof params?.context === "string" ? params.context : undefined;
       try {
         const retryable = typeof params?.retryable === "boolean" ? params.retryable : undefined;
+        const planVerify = parsedSteps.steps && verify?.length && hasParallelTerminalWrites(parsedSteps.steps) ? verify : undefined;
         const steps = parsedSteps.steps
           ? normalizeCustomPlanSteps(parsedSteps.steps, acceptance, verify)
           : expandTemplateSteps({
@@ -219,7 +220,7 @@ function buildDagRunTool(
               branchMode: parsedBranchMode.value, retryable,
             });
         const run = deps.getScheduler(cwd).startRun({
-          cwd, launchCwd: cwd, scopeDir, goal, context, acceptance, template, steps,
+          cwd, launchCwd: cwd, scopeDir, goal, context, acceptance, ...(planVerify ? { verify: planVerify } : {}), template, steps,
           runtime: buildRuntime(deps, ctx, settings, isTrusted, decisionTurns),
         });
         const asyncHint = run.status === "running" || run.status === "verifying"
@@ -269,11 +270,17 @@ async function handleControlAnswer(
   if (blocked) return textResult(blocked, { blocked: true });
   let answerOpts: { allowActionRetry?: boolean; expectedRunId?: string; expectedRevision?: number } | undefined;
   if (params?.allowActionRetry === true) {
-    if (curRun && waitTarget?.mode === "action" && waitTarget.hadExternalSideEffect === true && waitTarget.retryable !== true) {
-      const approval = await verifyHostActionRetryApproval(ctx, curRun, waitTarget, ans);
+    const needsRetryConfirm = Boolean(
+      curRun && waitTarget?.mode === "action" && waitTarget.retryable !== true
+      && (waitTarget.hadExternalSideEffect === true || waitTarget.externalOutcomeUnconfirmed === true),
+    );
+    if (needsRetryConfirm) {
+      const approval = await verifyHostActionRetryApproval(ctx, curRun!, waitTarget!, ans);
       if (!approval.approved) return textResult(approval.reason ?? "重新开放外部操作已取消。", { blocked: true });
-      answerOpts = { allowActionRetry: true, expectedRunId: curRun.runId, expectedRevision: curRun.revision ?? 0 };
-    } else answerOpts = { allowActionRetry: true };
+      answerOpts = { allowActionRetry: true, expectedRunId: curRun!.runId, expectedRevision: curRun!.revision ?? 0 };
+    } else if (curRun) {
+      answerOpts = { expectedRunId: curRun.runId, expectedRevision: curRun.revision ?? 0 };
+    }
   }
   const run = await scheduler.answerDecision(stepId ?? "", ans, runtime, answerOpts);
   syncHostStatusUi(ctx, settings.mode, run);

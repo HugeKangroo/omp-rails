@@ -6,12 +6,7 @@ export type LoopGuardKind = "repeated_edit_failure" | "repeated_error_loop" | "r
 export type LoopGuardSeverity = "none" | "nudge" | "escalate" | "stop";
 
 export interface LoopGuardDecision {
-  severity: LoopGuardSeverity;
-  kind?: LoopGuardKind;
-  count: number;
-  target?: string;
-  notice?: string;
-  reason?: string;
+  severity: LoopGuardSeverity; kind?: LoopGuardKind; count: number; target?: string; notice?: string; reason?: string;
 }
 
 const STATIC_READ_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep", "web_search"]);
@@ -66,21 +61,29 @@ function isSafeReadOnlySegment(seg: string): boolean {
   if (cmd === "git") {
     if (!sub || !READONLY_GIT_SUBCMDS.has(sub)) return false;
     if (sub === "branch") return toks.slice(2).every((t) => READONLY_GIT_BRANCH_FLAG_RE.test(t));
-    if (sub === "diff" || sub === "log" || sub === "show") return !toks.slice(2).some((t) => /^--output(?:=|$)/.test(t));
+    if (sub === "diff" || sub === "log" || sub === "show") return !toks.slice(2).some((t) => /^--out/.test(t));
     return true;
   }
   if (!READONLY_CMD_SET.has(cmd!)) return false;
-  if (cmd === "sort") return !toks.slice(1).some((t) => /^-[a-zA-Z]*o/.test(t) || /^--(?:output|compress-program)(?:=|$)/.test(t));
+  if (cmd === "sort") return !toks.slice(1).some((t) => /^-[a-zA-Z]*o/.test(t) || /^--(?:o|co)/.test(t));
+  if (cmd === "tree") return !toks.slice(1).some((t) => /^-[a-zA-Z]*o/.test(t) || /^--out/.test(t));
   if (cmd === "rg") return !toks.slice(1).some((t) => /^--pre(?:=|$)/.test(t));
   if (cmd === "find") return !toks.slice(1).some((t) => FIND_WRITE_FLAG_RE.test(t));
-  if (cmd === "uniq") return toks.slice(1).filter((t) => !t.startsWith("-")).length < 2;
+  if (cmd === "uniq") {
+    let pos = 0, afterDd = false;
+    for (const t of toks.slice(1)) {
+      if (!afterDd && t === "--") { afterDd = true; continue; }
+      if (afterDd || t === "-" || !t.startsWith("-")) pos += 1;
+    }
+    return pos < 2;
+  }
   return true;
 }
 
 export function isReadOnlyInspectionBash(toolName: string, input: unknown): boolean {
   if (toolName !== "bash") return false;
   const cmd = String(asRecord(input)?.command ?? "").replace(/(?:^|\s)2>\/dev\/null(?=\s|$)/g, " ").trim();
-  if (!cmd || /[\n\r><`;]|\$\(|(?<!&)&(?!&)/.test(cmd)) return false;
+  if (!cmd || /[\n\r><`;]|\$['"({]|(?<!&)&(?!&)/.test(cmd)) return false;
   const segs = splitUnquotedShellSegments(cmd);
   return segs.length > 0 && segs.every(isSafeReadOnlySegment);
 }
@@ -173,9 +176,7 @@ export class StageLoopGuard {
   private errorHistory = new Map<string, number>();
   private lastReadCall: { key: string; count: number } | null = null;
   private recentReadKeys: string[] = [];
-  private totalToolCalls = 0;
-  private totalNudges = 0;
-  private totalEscalations = 0;
+  private totalToolCalls = 0; private totalNudges = 0; private totalEscalations = 0;
 
   constructor(options?: { strict?: boolean; repeatThreshold?: number; convergenceNudgeAt?: number }) {
     this.strict = options?.strict === true;
@@ -191,16 +192,12 @@ export class StageLoopGuard {
 
   private checkConvergenceBudget(toolName: string): LoopGuardDecision {
     if (this.totalToolCalls === this.convergenceNudgeAt) {
-      return {
-        severity: "nudge", kind: "high_tool_churn", count: this.totalToolCalls, target: toolName,
-        notice: `${LOOP_GUARD_MARKER} This step has executed ${this.totalToolCalls} tool calls. Batch remaining actions where possible, verify results, and converge cleanly — or call need_decision if blocked.`,
-      };
+      const notice = `${LOOP_GUARD_MARKER} This step has executed ${this.totalToolCalls} tool calls. Batch remaining actions where possible, verify results, and converge cleanly — or call need_decision if blocked.`;
+      return { severity: "nudge", kind: "high_tool_churn", count: this.totalToolCalls, target: toolName, notice };
     }
     if (this.totalToolCalls === this.convergenceNudgeAt + 20) {
-      return {
-        severity: "escalate", kind: "high_tool_churn", count: this.totalToolCalls, target: toolName,
-        notice: `${LOOP_GUARD_MARKER} High tool-call count (${this.totalToolCalls} calls in one step). Stop micro-stepping; summarize verified progress and finish now, or call need_decision to hand blockers back to the user.`,
-      };
+      const notice = `${LOOP_GUARD_MARKER} High tool-call count (${this.totalToolCalls} calls in one step). Stop micro-stepping; summarize verified progress and finish now, or call need_decision to hand blockers back to the user.`;
+      return { severity: "escalate", kind: "high_tool_churn", count: this.totalToolCalls, target: toolName, notice };
     }
     return { severity: "none", count: 0 };
   }

@@ -1,9 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, statSync, type Stats } from "node:fs";
-import path from "node:path";
-import { matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath, staticPrefixOfGlob } from "../core/paths.ts";
-import { collectProjectOverrideFiles, PLUGIN_NAME, readJsonRecord } from "../core/settings.ts";
+import { matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern } from "../core/paths.ts";
+import { forEachProjectOverride, PLUGIN_NAME, readJsonRecord } from "../core/settings.ts";
 import { cleanToolResultText } from "../core/tool-observation.ts";
 import type { StepVerifyEntry } from "../core/types.ts";
 
@@ -16,20 +14,13 @@ export interface FastVerifyOutcome { ok: boolean; aborted?: boolean; ran: StepVe
 const MAX_PROJECT_RULES = 5, MAX_EXTRA_RULES = 5, MAX_COMMAND_CHARS = 500, MAX_OUTPUT_TAIL_CHARS = 800;
 const MAX_CAPTURE_CHARS = 2 * 1024 * 1024, DEFAULT_TIMEOUT_SEC = 90, MIN_TIMEOUT_SEC = 5, MAX_TIMEOUT_SEC = 600;
 
-function pathStat(file: string, follow = false): Stats | undefined {
-  try { return (follow ? statSync : lstatSync)(file, { throwIfNoEntry: false }); } catch { return undefined; }
-}
-
 function parseWhenGlobs(raw: unknown, cwd: string): string[] | null {
   if (!Array.isArray(raw) || raw.length === 0) return null;
   const out = new Set<string>();
   for (const item of raw) {
-    if (typeof item !== "string") return null;
-    const trimmed = normalizeRelPath(item.trim());
-    if (!trimmed || /[\x00-\x1f]/.test(trimmed) || trimmed.startsWith("/") || /(?:^|\/)\.\.(?:\/|$)/.test(trimmed)) return null;
-    const prefix = staticPrefixOfGlob(trimmed);
-    if (prefix && resolveSafeTargetRealpath(cwd, prefix).escapesWorkspace) return null;
-    out.add(trimmed);
+    const norm = normalizeSafeGlobPattern(item, cwd);
+    if (!norm) return null;
+    out.add(norm);
   }
   return [...out];
 }
@@ -59,26 +50,16 @@ function parseRule(raw: unknown, index: number, cwd: string): FastVerifyRule | n
 }
 
 export function loadProjectFastVerifyRulesStrict(
-  cwd: string,
-  isProjectTrusted: boolean,
-  onWarning?: (msg: string) => void,
+  cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void,
 ): { rules: FastVerifyRule[]; error?: string } {
-  if (!isProjectTrusted) return { rules: [] };
-  let rules: FastVerifyRule[] | undefined;
-  let configError: string | undefined;
-  for (const file of collectProjectOverrideFiles(cwd)) {
-    if (!pathStat(file)) continue;
-    const root = path.dirname(path.dirname(file));
-    if (resolveSafeTargetRealpath(root, file).escapesWorkspace || !pathStat(file, true)?.isFile()) {
-      onWarning?.(`Ignored invalid fastVerifyCommands file ${file}.`);
-      continue;
-    }
+  let rules: FastVerifyRule[] | undefined, configError: string | undefined;
+  forEachProjectOverride(cwd, isProjectTrusted, "fastVerifyCommands", onWarning, (file, root) => {
     const json = readJsonRecord(file, onWarning);
-    if (!json) { configError = `项目配置 ${file} JSON 语法无效，已拒绝静默跳过 fastVerifyCommands。`; rules = []; continue; }
+    if (!json) { configError = `项目配置 ${file} JSON 语法无效，已拒绝静默跳过 fastVerifyCommands。`; rules = []; return; }
     const raw = (json.settings as Record<string, { fastVerifyCommands?: unknown } | undefined> | undefined)?.[PLUGIN_NAME]?.fastVerifyCommands;
-    if (raw === undefined) continue;
-    if (!Array.isArray(raw)) { configError = `项目配置 ${file} 中的 fastVerifyCommands 格式无效（须为数组）。`; rules = []; continue; }
-    if (raw.length > MAX_PROJECT_RULES) { configError = `项目配置 fastVerifyCommands 数量 (${raw.length}) 超过上限 (${MAX_PROJECT_RULES})，已拒绝静默跳过多余校验。`; rules = []; continue; }
+    if (raw === undefined) return;
+    if (!Array.isArray(raw)) { configError = `项目配置 ${file} 中的 fastVerifyCommands 格式无效（须为数组）。`; rules = []; return; }
+    if (raw.length > MAX_PROJECT_RULES) { configError = `项目配置 fastVerifyCommands 数量 (${raw.length}) 超过上限 (${MAX_PROJECT_RULES})，已拒绝静默跳过多余校验。`; rules = []; return; }
     const parsed: FastVerifyRule[] = [];
     configError = undefined;
     for (let idx = 0; idx < raw.length; idx += 1) {
@@ -87,7 +68,7 @@ export function loadProjectFastVerifyRulesStrict(
       parsed.push(item);
     }
     rules = parsed;
-  }
+  });
   return { rules: rules ?? [], ...(configError ? { error: configError } : {}) };
 }
 
@@ -149,7 +130,7 @@ export interface RunFastVerifyInput {
 
 export interface VerifyConfigSnapshot { hash: string; rules: FastVerifyRule[]; error?: string; }
 
-const VERIFY_ENGINE_VERSION = 2;
+const VERIFY_ENGINE_VERSION = 3;
 
 export function snapshotVerifyConfig(
   configCwd: string, isProjectTrusted: boolean, rigor: string, extraCommands?: readonly string[],

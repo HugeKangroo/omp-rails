@@ -1,7 +1,10 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { resolveCommonWriteAncestor } from "../core/dag-graph.ts";
-import { isProtectedRepoRelPath, normalizeRelPath, SAFE_RUN_ID_RE, safeRealpath } from "../core/paths.ts";
+import {
+  hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath, resolveSafeScopeDir,
+  SAFE_RUN_ID_RE, safeLstat, safeRealpath,
+} from "../core/paths.ts";
 import type { RunState, StepState, WorkspaceDriverKind } from "../core/types.ts";
 import {
   cowApplyPrepared, cowBuildPreview, cowCaptureBaseline, cowCheckBaselineDrift, cowCleanupRun,
@@ -79,7 +82,7 @@ export const createStepWorkspace = (run: RunState, stepId: string, baseRef: stri
   isCowRun(run) ? cowCreateWorkspace({ cacheDir: run.workspaceCacheDir!, kind: "step", id: stepId, baseRef })
     : createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId, baseCommit: baseRef });
 export const createInternalWorkspace = (run: RunState, kind: "clean" | "verify" | "integrate", baseRef: string, tag?: string): WorktreeHandle =>
-  isCowRun(run) ? cowCreateWorkspace({ cacheDir: run.workspaceCacheDir!, kind, id: tag ?? kind, baseRef, ...(run.scopeDir ? { scopeRel: run.scopeDir } : {}) })
+  isCowRun(run) ? cowCreateWorkspace({ cacheDir: run.workspaceCacheDir!, kind, id: tag ?? kind, baseRef, ...(run.scopeDir ? { scopeRel: run.scopeDir, repoRoot: run.cwd } : {}) })
     : createInternalWorktree({ repoRoot: run.cwd, runId: run.runId, kind, tag, baseCommit: baseRef });
 export const mergeWorkspaceSnapshots = (run: RunState, workDir: string, commonBaseRef: string, parentRefs: readonly string[], options?: { keepConflicts?: boolean }): MergeResult =>
   isCowRun(run) ? cowMergeSnapshots(run.workspaceCacheDir!, workDir, commonBaseRef, parentRefs, options) : mergeCommitsIntoWorktree(workDir, parentRefs, options);
@@ -92,7 +95,7 @@ export function mergeStepsIntoWorkDir(
   for (const nextStep of branchSteps.slice(1)) {
     const lcaRes = resolveCommonWriteAncestor(run.steps, mergedSteps, nextStep);
     if (isCowRun(run) && lcaRes.ambiguous) {
-      return { ok: false, conflictFiles: [], error: "并行分支存在多个不可比共同祖先，无法自动合并，请追加依赖这些分支的写步骤显式合并。" };
+      return { ok: false, conflictFiles: [], error: "并行分支存在多个不可比共同祖先，CoW 隔离模式无法自动三路合并；请改为串行写步骤或基于当前基线重新拆分执行。" };
     }
     const merged = mergeWorkspaceSnapshots(run, workDir, lcaRes.ref ?? run.baseCommit!, [nextStep.commitSha!], { keepConflicts });
     if (!merged.ok) return merged;
@@ -123,6 +126,9 @@ export const prepareWorkspaceApply = (run: RunState, baseRef: string, candidateR
 export function checkWorkspaceBaselineDrift(run: RunState, changedFiles: readonly string[]): string | null {
   if (!run.baseCommit) return null;
   if (isCowRun(run)) {
+    if (run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) {
+      return `隔离范围目录 "${run.scopeDir}" 已变为符号链接、缺失或越界项目目录，已阻止写回。`;
+    }
     const pfx = run.scopeDir ? `${run.scopeDir}/` : "";
     const targetRel = pfx ? changedFiles.map((f) => (f.startsWith(pfx) ? f.slice(pfx.length) : f)) : changedFiles;
     const drifted = cowCheckBaselineDrift(resolveRunTargetDir(run), run.workspaceCacheDir!, run.baseCommit, targetRel);
@@ -139,17 +145,21 @@ export function applyPreparedWorkspace(run: RunState, prepared: PreparedWorkspac
 }
 
 export function resolveSealedArtifactPath(run: RunState, step: StepState, rel: string): string | null {
-  if (isProtectedRepoRelPath(rel)) return null;
+  if (isProtectedRepoRelPath(rel) || !SAFE_RUN_ID_RE.test(run.runId)) return null;
   const ref = run.candidateCommit ?? step.commitSha;
   if (!ref) return null;
+  const out = path.join(run.cwd, ".omp-rails", "reports", run.runId, `preview-${ref.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12)}`, rel);
   if (isCowRun(run)) {
     if (!cowSnapshotExists(run.workspaceCacheDir!, ref)) return null;
-    const abs = path.join(cowSnapshotTreePath(run.workspaceCacheDir!, ref), rel);
-    return existsSync(abs) ? abs : null;
+    const snapTree = cowSnapshotTreePath(run.workspaceCacheDir!, ref);
+    if (hasSymlinkAncestor(snapTree, rel)) return null;
+    const abs = path.join(snapTree, rel), st = safeLstat(abs);
+    if (!st || !st.isFile() || st.size > 64 * 1024 * 1024) return null;
+    try { mkdirSync(path.dirname(out), { recursive: true }); rmSync(out, { force: true }); copyFileSync(abs, out); return out; }
+    catch (err) { void err; return null; }
   }
-  if (!run.isGitRepo || !SAFE_RUN_ID_RE.test(run.runId)) return null;
-  const out = path.join(run.cwd, ".omp-rails", "reports", run.runId, `preview-${ref.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12)}`, rel);
-  if (existsSync(out)) return out;
+  if (!run.isGitRepo) return null;
+  if (safeLstat(out)?.isFile()) return out;
   const blob = readGitBlobAtCommit(run.cwd, ref, rel);
   if (!blob) return null;
   try { mkdirSync(path.dirname(out), { recursive: true }); writeFileSync(out, blob); return out; }

@@ -1,16 +1,11 @@
-import { lstatSync, readdirSync, statSync, type Stats } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
-import { matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath, staticPrefixOfGlob } from "./paths.ts";
-import { collectProjectOverrideFiles, PLUGIN_NAME, readJsonRecord } from "./settings.ts";
+import { matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
+import { forEachProjectOverride, PLUGIN_NAME, readJsonRecord } from "./settings.ts";
 
 export const INSTRUCTION_BASENAMES = ["agents.md", "claude.md"] as const;
 
-export interface DocSyncRule {
-  when: readonly string[];
-  docs: readonly string[];
-  label?: string;
-  requireApproval?: boolean;
-}
+export interface DocSyncRule { when: readonly string[]; docs: readonly string[]; label?: string; requireApproval?: boolean; }
 
 export interface GovernanceHighlight {
   sensitiveFiles: string[]; sensitiveLinks?: string[]; docDriftSummary?: string; specHint?: string; suggestedDocs: string[];
@@ -42,7 +37,7 @@ export function isSpecDocPath(relPath: string): boolean {
 export function findProjectSpecPath(cwd: string): string | null {
   for (const rel of SPEC_CANDIDATES) {
     const abs = path.join(cwd, rel);
-    if (!pathStat(abs, true)?.isFile()) continue;
+    if (!safeLstat(abs, true)?.isFile()) continue;
     const safe = resolveSafeTargetRealpath(cwd, abs);
     if (!safe.escapesWorkspace && safe.relPath) return safe.relPath;
   }
@@ -57,56 +52,28 @@ export function isGovernanceSensitivePath(relPath: string): boolean {
     || /(?:^|\/)\.omp\/plugin-overrides\.json$/.test(norm);
 }
 
-function pathStat(file: string, follow = false): Stats | undefined {
-  try { return (follow ? statSync : lstatSync)(file, { throwIfNoEntry: false }); } catch { return undefined; }
-}
-
-function normalizeRulePattern(raw: unknown, cwd: string): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = normalizeRelPath(raw.trim());
-  if (!trimmed || /[\x00-\x1f]/.test(trimmed) || trimmed.startsWith("/") || /^[a-z]:\//i.test(trimmed)) return null;
-  if (/(?:^|\/)\.\.(?:\/|$)/.test(trimmed)) return null;
-  const prefix = staticPrefixOfGlob(trimmed);
-  if (prefix && resolveSafeTargetRealpath(cwd, prefix).escapesWorkspace) return null;
-  const normalized = path.posix.normalize(trimmed);
-  return normalized === "." || normalized === "./" ? null : normalized;
-}
-
 function parseRule(raw: unknown, cwd: string): DocSyncRule | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   if (!Array.isArray(rec.when) || !Array.isArray(rec.docs)) return null;
-  const when = [...new Set(rec.when.map((x) => normalizeRulePattern(x, cwd)).filter((x): x is string => x !== null))];
-  const docs = [...new Set(rec.docs.map((x) => normalizeRulePattern(x, cwd)).filter((x): x is string => x !== null))];
+  const when = [...new Set(rec.when.map((x) => normalizeSafeGlobPattern(x, cwd)).filter((x): x is string => x !== null))];
+  const docs = [...new Set(rec.docs.map((x) => normalizeSafeGlobPattern(x, cwd)).filter((x): x is string => x !== null))];
   if (!when.length || !docs.length) return null;
   return {
-    when,
-    docs,
+    when, docs,
     ...(typeof rec.label === "string" && rec.label.trim() ? { label: rec.label.trim() } : {}),
     ...(typeof rec.requireApproval === "boolean" ? { requireApproval: rec.requireApproval } : {}),
   };
 }
 
 export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void): DocSyncRule[] | undefined {
-  if (!isProjectTrusted) return undefined;
   let rules: DocSyncRule[] | undefined;
-  for (const file of collectProjectOverrideFiles(cwd)) {
-    if (!pathStat(file)) continue;
-    const root = path.dirname(path.dirname(file));
-    if (resolveSafeTargetRealpath(root, file).escapesWorkspace || !pathStat(file, true)?.isFile()) {
-      onWarning?.(`Ignored invalid docSyncRules file ${file}.`);
-      continue;
-    }
-    const json = readJsonRecord(file, onWarning);
-    const settings = json?.settings as Record<string, { docSyncRules?: unknown } | undefined> | undefined;
-    const raw = settings?.[PLUGIN_NAME]?.docSyncRules;
-    if (raw === undefined) continue;
-    if (!Array.isArray(raw)) {
-      onWarning?.(`Ignored docSyncRules in ${file}: expected an array.`);
-      continue;
-    }
+  forEachProjectOverride(cwd, isProjectTrusted, "docSyncRules", onWarning, (file, root) => {
+    const raw = (readJsonRecord(file, onWarning)?.settings as Record<string, { docSyncRules?: unknown } | undefined> | undefined)?.[PLUGIN_NAME]?.docSyncRules;
+    if (raw === undefined) return;
+    if (!Array.isArray(raw)) { onWarning?.(`Ignored docSyncRules in ${file}: expected an array.`); return; }
     rules = raw.map((item) => parseRule(item, root)).filter((r): r is DocSyncRule => r !== null);
-  }
+  });
   return rules;
 }
 
@@ -137,10 +104,7 @@ function scanNestedProtectedSymlinks(inspectDir: string): { rel: string; isDir: 
       if (++visited > 3_000) return;
       const rel = relDir ? `${relDir}/${ent.name}` : ent.name;
       if (ent.isSymbolicLink()) {
-        if (isGovernanceSensitivePath(rel)) {
-          const targetSt = pathStat(path.join(absDir, ent.name), true);
-          found.push({ rel, isDir: Boolean(targetSt?.isDirectory()) });
-        }
+        if (isGovernanceSensitivePath(rel)) found.push({ rel, isDir: Boolean(safeLstat(path.join(absDir, ent.name), true)?.isDirectory()) });
       } else if (ent.isDirectory() && !SKIP_SCAN_DIRS.has(ent.name)) {
         walk(path.join(absDir, ent.name), rel, depth + 1);
       }
@@ -158,7 +122,7 @@ export function collectGovernanceSymlinkLinks(inspectDir: string): GovernanceSym
     const safe = resolveSafeTargetRealpath(inspectDir, abs);
     if (safe.escapesWorkspace || !safe.relPath) continue;
     const targetRel = safe.relPath.replace(/\/+$/, "");
-    const isDirectLink = Boolean(pathStat(abs)?.isSymbolicLink());
+    const isDirectLink = Boolean(safeLstat(abs)?.isSymbolicLink());
     const isIntermediateLink = targetRel.toLowerCase() !== item.rel.toLowerCase();
     if (!isDirectLink && !isIntermediateLink) continue;
     const key = `${item.rel.toLowerCase()}->${targetRel.toLowerCase()}`;
@@ -239,8 +203,8 @@ export function inspectChangedGovernance(input: {
       for (const file of defaultCandidates) if (matchesGlobList(file, DEFAULT_CONTRACT_ENTRIES)) triggers.add(file);
       const docsTouched = changed.some((f) => matchesGlobList(f, ORDINARY_DOCS) && !isInstructionBasename(f));
       if (triggers.size > 0 && !docsTouched) {
-        if (pathStat(path.join(projectDir, "README.md"))?.isFile()) suggested.add("README.md");
-        if (pathStat(path.join(projectDir, "docs"))?.isDirectory()) suggested.add("docs/");
+        if (safeLstat(path.join(projectDir, "README.md"))?.isFile()) suggested.add("README.md");
+        if (safeLstat(path.join(projectDir, "docs"))?.isDirectory()) suggested.add("docs/");
       }
     } else {
       for (const rule of rules) {

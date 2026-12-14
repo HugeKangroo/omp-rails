@@ -4162,11 +4162,12 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sUnconf.getRun()!.status).toBe("waiting_decision");
       expect(sUnconf.getRun()!.steps[0]!.externalOutcomeUnconfirmed).toBe(true);
       expect(yRuns).toBe(0);
-      // "取消本次任务" via answer cancels x and skips downstream y:
+      // "取消本次任务" via answer triggers whole-run cancel (cancelling both x and pending downstream y):
       await sUnconf.answerDecision("x", "取消本次任务", unconfRt);
       await sUnconf.waitForIdle();
+      expect(sUnconf.getRun()!.status).toBe("cancelled");
       expect(sUnconf.getRun()!.steps[0]!.status).toBe("cancelled");
-      expect(sUnconf.getRun()!.steps[1]!.status).toBe("skipped");
+      expect(sUnconf.getRun()!.steps[1]!.status).toBe("cancelled");
       expect(yRuns).toBe(0);
 
       // 4. GPT R6: Review-stage budget pause resumes ONLY missing review without re-invoking worker, and parallel review retry reads LIVE run.spentUsd:
@@ -4255,6 +4256,430 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       } finally { rmSync(repoR7, { recursive: true, force: true }); }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("closes e55121c re-review state-machine findings: unconfirmed cancel cleanup/schedule (P1-3), retryable flag isolation (P1-4), concurrent tool receipts (P2-4) & still_waiting askedAt (P2-5)", async () => {
+    const { buildStepUserPrompt } = await import("../../src/runner/step-prompt.ts");
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-e551-sm-"));
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-e551-sm-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    try {
+      // P1-3 + P2-5: Cancelling unconfirmed_action cleans up CoW cache & populates run.summary; still_waiting bumps askedAt:
+      writeFileSync(path.join(dir, "a.txt"), "init\n");
+      const sP13 = new DagScheduler();
+      const rtP13 = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, onExternalSideEffect }: any) => {
+          if (step.attempt === 1) {
+            onExternalSideEffect?.({ toolName: "bash", phase: "start" });
+            return { outcome: "error" as const, assistantText: "", error: "aborted", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          return { outcome: "done" as const, assistantText: "unclear", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sP13.startRun({
+        cwd: dir, goal: "Cancel unconfirmed cleans cache",
+        steps: [
+          { id: "act", title: "Act", goal: "Act", mode: "action", review: false },
+          { id: "w", title: "W", goal: "W", mode: "write", dependsOn: ["act"], review: false },
+        ],
+        runtime: rtP13,
+      });
+      await sP13.waitForIdle();
+      const cacheDirBefore = sP13.getRun()!.workspaceCacheDir!;
+      expect(existsSync(cacheDirBefore)).toBe(true);
+      await sP13.resumeRun(rtP13);
+      await sP13.waitForIdle();
+      expect(sP13.getRun()!.status).toBe("waiting_decision");
+      const prevAskedAt = sP13.getRun()!.steps[0]!.decision!.askedAt;
+      await sP13.answerDecision("act", "仍然无法核实", rtP13);
+      expect(sP13.getRun()!.steps[0]!.decision!.askedAt).toBeGreaterThan(prevAskedAt);
+      await sP13.answerDecision("act", "取消本次任务", rtP13);
+      await sP13.waitForIdle();
+      expect(sP13.getRun()!.status).toBe("cancelled");
+      expect(sP13.getRun()!.summary).toBeTruthy();
+      expect(existsSync(cacheDirBefore)).toBe(false);
+
+      // P1-3 (partial step cancel with passed write): "仅取消此步骤" cancels only act and integrates passed upstream write:
+      const sP13Part = new DagScheduler();
+      const rtP13Part = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, workDir, onExternalSideEffect }: any) => {
+          if (step.id === "w1") {
+            writeFileSync(path.join(workDir, "a.txt"), "updated\n");
+            return { outcome: "done" as const, assistantText: "wrote", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          if (step.attempt === 1) {
+            onExternalSideEffect?.({ toolName: "bash", phase: "start" });
+            return { outcome: "error" as const, assistantText: "", error: "aborted", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          return { outcome: "done" as const, assistantText: "unclear", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sP13Part.startRun({
+        cwd: dir, goal: "Write then unconfirmed action",
+        steps: [
+          { id: "w1", title: "W1", goal: "W1", mode: "write", review: false },
+          { id: "act", title: "Act", goal: "Act", mode: "action", dependsOn: ["w1"], review: false },
+        ],
+        runtime: rtP13Part,
+      });
+      await sP13Part.waitForIdle();
+      await sP13Part.resumeRun(rtP13Part);
+      await sP13Part.waitForIdle();
+      expect(sP13Part.getRun()!.status).toBe("waiting_decision");
+      await sP13Part.answerDecision("act", "仅取消此步骤", rtP13Part);
+      await sP13Part.waitForIdle();
+      expect(sP13Part.getRun()!.status).toBe("ready_to_apply");
+      await sP13Part.discardRun();
+
+      // P1-4: retryable:true action step captures tool receipts WITHOUT setting hadExternalSideEffect / externalOutcomeUnconfirmed:
+      const sP14 = new DagScheduler();
+      let p14Rev = 0;
+      let secondAttemptPrompt = "";
+      let secondAttemptReadOnly: boolean | undefined;
+      let capturedReviewReceipt = "";
+      sP14.startRun({
+        cwd: dir, goal: "Retryable action stays retryable",
+        steps: [{ id: "fetch", title: "Fetch", goal: "Fetch price", mode: "action", retryable: true, review: true }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async (inp) => {
+            if (inp.step.attempt === 1) {
+              inp.onExternalSideEffect?.({ toolName: "web_fetch", phase: "start" });
+              inp.onExternalSideEffect?.({ toolName: "web_fetch", phase: "result", receipt: "HTTP 200 $99" });
+              return { outcome: "done", assistantText: "draft 1", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            }
+            secondAttemptReadOnly = inp.readOnlyRepair;
+            secondAttemptPrompt = buildStepUserPrompt({
+              runGoal: "Retryable action stays retryable", step: inp.step, upstreamSummaries: [],
+              repairFeedback: inp.repairFeedback, readOnlyRepair: inp.readOnlyRepair,
+            });
+            return { outcome: "done", assistantText: "draft 2", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async ({ step }) => {
+            p14Rev += 1;
+            capturedReviewReceipt = step.priorReceipt ?? "";
+            const passed = p14Rev >= 2;
+            return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["add source"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sP14.waitForIdle();
+      expect(sP14.getRun()!.status).toBe("completed");
+      expect(sP14.getRun()!.steps[0]!.hadExternalSideEffect).toBeUndefined();
+      expect(sP14.getRun()!.steps[0]!.externalOutcomeUnconfirmed).toBeUndefined();
+      expect(secondAttemptReadOnly).toBeUndefined();
+      expect(secondAttemptPrompt).not.toContain("do NOT repeat external");
+      expect(capturedReviewReceipt).toContain("[web_fetch] HTTP 200 $99");
+
+      // P2-4: Concurrent external tools (start A, start B, result A, abort before result B) keep externalOutcomeUnconfirmed=true:
+      const sP24 = new DagScheduler();
+      let seenReceiptAfterConfirm = "";
+      const rtP24 = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, onExternalSideEffect }: any) => {
+          if (step.attempt === 1) {
+            onExternalSideEffect?.({ toolName: "toolA", phase: "start" });
+            onExternalSideEffect?.({ toolName: "toolB", phase: "start" });
+            onExternalSideEffect?.({ toolName: "toolA", phase: "result", receipt: "A-ok" });
+            return { outcome: "error" as const, assistantText: "", error: "crash before B finished", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
+          if (step.answer) seenReceiptAfterConfirm = step.priorReceipt ?? "";
+          return { outcome: "done" as const, assistantText: "summary after confirm", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sP24.startRun({ cwd: dir, goal: "Concurrent tools", steps: [{ id: "act", title: "Act", goal: "Act", mode: "action", review: false }], runtime: rtP24 });
+      await sP24.waitForIdle();
+      expect(sP24.getRun()!.steps[0]!.externalOutcomeUnconfirmed).toBe(true);
+      await sP24.resumeRun(rtP24);
+      await sP24.waitForIdle();
+      expect(sP24.getRun()!.status).toBe("waiting_decision");
+      expect(sP24.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+      await sP24.answerDecision("act", "已人工核实完成", rtP24);
+      await sP24.waitForIdle();
+      expect(sP24.getRun()!.status).toBe("completed");
+      expect(seenReceiptAfterConfirm).toContain("[toolB] started (user confirmed)");
+      expect(seenReceiptAfterConfirm).not.toContain(" started (outcome unconfirmed)");
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("closes GPT e55121c F2/F3/F7/F8 invariants: tool failure & untrusted verify (T07/T10/T11), fail-closed & whole-run cancel (T08/T09), latest receipt (T13), parallel update acceptance (T17) & staged budget resume (T15/T16)", async () => {
+    const { normalizeCustomPlanSteps } = await import("../../src/core/templates.ts");
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-gptf2-"));
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-gptf2-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    try {
+      // F2 (T07): External tool error pauses non-retryable action step in unconfirmed_action (does NOT run B); subsequent success clears it:
+      let bRuns = 0;
+      const sF2 = new DagScheduler();
+      sF2.startRun({
+        cwd: dir, goal: "Tool error gate",
+        steps: [
+          { id: "a", title: "A", goal: "Register", mode: "action", review: false },
+          { id: "b", title: "B", goal: "Follow up", mode: "action", dependsOn: ["a"], review: false },
+        ],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async ({ step, onExternalSideEffect }) => {
+            if (step.id === "b") { bRuns += 1; return { outcome: "done", assistantText: "b", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; }
+            onExternalSideEffect?.({ toolName: "bash", phase: "start" });
+            onExternalSideEffect?.({ toolName: "bash", phase: "result", isError: true, receipt: "INCOMPLETE exit 1" });
+            return { outcome: "done", assistantText: "操作失败，请勿继续。", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sF2.waitForIdle();
+      expect(sF2.getRun()!.status).toBe("waiting_decision");
+      expect(sF2.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+      expect(bRuns).toBe(0);
+      await sF2.discardRun();
+
+      // F2 (T10 untrusted + T11 genericCheck + review UNVERIFIED): skipped untrusted verify & UNVERIFIED strict review keep unconfirmed_action locked:
+      for (const variant of ["untrusted", "strictUnverified"] as const) {
+        let down = 0;
+        const sU = new DagScheduler();
+        const baseRt = {
+          isProjectTrusted: variant !== "untrusted",
+          settings: { ...DEFAULT_SETTINGS, rigor: variant === "strictUnverified" ? ("strict" as const) : ("fast" as const) },
+        };
+        sU.startRun({
+          cwd: dir, goal: variant,
+          steps: [
+            { id: "x", title: "X", goal: "X", mode: "action", verify: [variant === "untrusted" ? "test -f result.txt" : "test -d ."], review: variant === "strictUnverified" ? true : false },
+            { id: "y", title: "Y", goal: "Y", mode: "action", dependsOn: ["x"], review: false },
+          ],
+          runtime: {
+            ...baseRt,
+            executeTurn: async ({ onExternalSideEffect }) => {
+              onExternalSideEffect?.({ toolName: "bash", phase: "start" });
+              return { outcome: "error", assistantText: "", error: "interrupted", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sU.waitForIdle();
+        await sU.resumeRun({
+          ...baseRt,
+          executeTurn: async ({ step }) => {
+            if (step.id === "y") down += 1;
+            return { outcome: "done", assistantText: "结果未知", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [], unverified: ["外部结果未知"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+        });
+        await sU.waitForIdle();
+        expect(sU.getRun()!.status).toBe("waiting_decision");
+        expect(down).toBe(0);
+        await sU.discardRun();
+      }
+
+      // F3 (T08 fail-closed + T09 whole-run cancel stops sibling B and never starts C):
+      const sT08 = new DagScheduler();
+      let t08Down = 0;
+      const t08Rt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, onExternalSideEffect }: any) => {
+          if (step.id === "b") { t08Down += 1; return { outcome: "done" as const, assistantText: "b", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; }
+          if (step.attempt === 1) { onExternalSideEffect?.({ toolName: "bash", phase: "start" }); return { outcome: "error" as const, assistantText: "", error: "crash", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; }
+          return { outcome: "done" as const, assistantText: "unknown", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      sT08.startRun({
+        cwd: dir, goal: "T08 fail-closed",
+        steps: [{ id: "a", title: "A", goal: "A", mode: "action", review: false }, { id: "b", title: "B", goal: "B", mode: "action", dependsOn: ["a"], review: false }],
+        runtime: t08Rt,
+      });
+      await sT08.waitForIdle();
+      await sT08.resumeRun(t08Rt);
+      await sT08.waitForIdle();
+      for (const ambiguous of ["未核实", "2", "还在查"]) {
+        await sT08.answerDecision("a", ambiguous, t08Rt);
+        expect(sT08.getRun()!.status).toBe("waiting_decision");
+        expect(t08Down).toBe(0);
+      }
+      await sT08.answerDecision("a", "已确认未成功", t08Rt);
+      await sT08.waitForIdle();
+      expect(sT08.getRun()!.status).toBe("cancelled");
+      expect(t08Down).toBe(0);
+
+      // T09: "取消本次任务" aborts running sibling B and NEVER dispatches C:
+      let bStarted!: () => void, releaseB!: () => void;
+      const bPresent = new Promise<void>((r) => { bStarted = r; });
+      const bDelay = new Promise<void>((r) => { releaseB = r; });
+      let t09Trace = "";
+      const sT09 = new DagScheduler();
+      const t09Rt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async ({ step, signal, onExternalSideEffect }: any) => {
+          if (step.id === "a") { t09Trace += "a"; onExternalSideEffect?.({ toolName: "bash", phase: "start" }); }
+          else if (step.id === "b") {
+            bStarted();
+            await Promise.race([bDelay, new Promise<void>((r) => signal.addEventListener("abort", () => r(), { once: true }))]);
+            if (signal.aborted) return { outcome: "aborted" as const, assistantText: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
+            t09Trace += "b";
+          } else t09Trace += "c";
+          return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } };
+        },
+      };
+      sT09.startRun({
+        cwd: dir, goal: "T09 whole-run cancel",
+        steps: [
+          { id: "a", title: "A", goal: "A", mode: "action", review: false },
+          { id: "b", title: "B", goal: "B", mode: "action", review: false },
+          { id: "c", title: "C", goal: "C", mode: "action", dependsOn: ["b"], review: false },
+        ],
+        runtime: t09Rt,
+      });
+      await bPresent;
+      for (let i = 0; i < 200 && sT09.getRun()!.steps[0]!.status !== "waiting_decision"; i += 1) await new Promise((r) => setTimeout(r, 5));
+      await sT09.answerDecision("a", "取消本次任务", t09Rt);
+      releaseB();
+      await sT09.waitForIdle();
+      expect(t09Trace).toBe("a");
+      expect(sT09.getRun()!.status).toBe("cancelled");
+
+      // F7a (T13): Long attempt-1 assistant summary NEVER crowds out attempt-2 tool receipt RECEIPT_2:
+      const sT13 = new DagScheduler();
+      let rev2Receipt = "";
+      let t13Rev = 0;
+      sT13.startRun({
+        cwd: dir, goal: "T13 receipt priority",
+        steps: [{ id: "q", title: "Q", goal: "Q", mode: "action", retryable: true, review: true }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" },
+          executeTurn: async ({ step, onExternalSideEffect }) => {
+            onExternalSideEffect?.({ toolName: "bash", phase: "start" });
+            onExternalSideEffect?.({ toolName: "bash", phase: "result", receipt: `RECEIPT_${step.attempt}` });
+            const longText = step.attempt === 1 ? Array.from({ length: 500 }, (_, i) => `item-${i}=ok`).join(" ") : "done";
+            return { outcome: "done", assistantText: longText, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async ({ step }) => {
+            t13Rev += 1;
+            if (t13Rev === 2) rev2Receipt = step.priorReceipt ?? "";
+            const passed = t13Rev >= 2;
+            return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["need detail"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sT13.waitForIdle();
+      expect(sT13.getRun()!.status).toBe("completed");
+      expect(rev2Receipt).toContain("RECEIPT_1");
+      expect(rev2Receipt).toContain("RECEIPT_2");
+
+      // F7b (T17): Parallel write updates of existing quote.txt & summary.txt (29 -> 31) pass via integrated review, while 31 vs 37 fails:
+      for (const variant of ["update-ok", "update-wrong"] as const) {
+        const pairDir = path.join(dir, variant);
+        mkdirSync(pairDir, { recursive: true });
+        writeFileSync(path.join(pairDir, "quote.txt"), "29");
+        writeFileSync(path.join(pairDir, "summary.txt"), "29");
+        const rule = "报价与摘要中的总价必须相同";
+        const sPair = new DagScheduler();
+        const normSteps = normalizeCustomPlanSteps(
+          [{ id: "quote", title: "Q", goal: "Q", mode: "write" }, { id: "summary", title: "S", goal: "S", mode: "write" }],
+          [rule], ["cmp -s quote.txt summary.txt"],
+        );
+        expect(normSteps[0]!.acceptance).toBeUndefined();
+        expect(normSteps[0]!.verify).toBeUndefined();
+        sPair.startRun({
+          cwd: pairDir, goal: rule, acceptance: [rule], verify: ["cmp -s quote.txt summary.txt"], steps: normSteps,
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+            executeTurn: async ({ step, workDir }) => {
+              writeFileSync(path.join(workDir, `${step.id}.txt`), variant === "update-wrong" && step.id === "summary" ? "37" : "31");
+              return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+            reviewStep: async ({ step, workDir }) => {
+              const q = readFileSync(path.join(workDir, "quote.txt"), "utf8"), s = readFileSync(path.join(workDir, "summary.txt"), "utf8");
+              const ok = !step.acceptance?.includes(rule) || q === s;
+              return { result: { passed: ok, verdict: ok ? "PASS" : "FAIL", issues: ok ? [] : ["mismatch"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sPair.waitForIdle();
+        expect(sPair.getRun()!.status).toBe(variant === "update-ok" ? "ready_to_apply" : "failed");
+        await sPair.discardRun();
+      }
+
+      // F8 (T15 + T16): Review budget pause does NOT grant extra review attempts, does NOT replay action.verify, and detects write workdir drift:
+      let t15Reviews = 0;
+      const sT15 = new DagScheduler();
+      const t15Pi = {
+        pi: {
+          createAgentSession: async () => ({
+            session: {
+              messages: [{
+                role: "assistant",
+                content: [{ type: "text", text: (++t15Reviews <= 2) ? "VERDICT: PASS\nFAIL: bad" : "VERDICT: PASS\nOK" }],
+                usage: { input: 1, output: 1, cost: { total: 0.03 } },
+              }],
+              setActiveToolsByName: async () => undefined,
+              prompt: async () => undefined,
+              dispose: async () => undefined,
+            },
+          }),
+        },
+      };
+      const t15Rt = {
+        pi: t15Pi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        executeTurn: async () => ({ outcome: "done" as const, assistantText: "OK1", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 } }),
+      };
+      sT15.startRun({ cwd: dir, goal: "T15 review retry cap", steps: [{ id: "a", title: "A", goal: "A", mode: "read", review: true }], runtime: t15Rt });
+      await sT15.waitForIdle();
+      expect(sT15.getRun()!.budgetPaused).toBe(true);
+      expect(t15Reviews).toBe(1);
+      await sT15.answerDecision("", "继续", t15Rt, { budgetDecision: "continue", newMaxCostUsd: 1 });
+      await sT15.waitForIdle();
+      expect(t15Reviews).toBe(2);
+      expect(sT15.getRun()!.status).toBe("failed");
+
+      // T16 verify (no replay of action.verify) & changed (write workdir drift detected):
+      const countFile = path.join(dir, "v-count.txt");
+      let t16v = 0;
+      const sT16v = new DagScheduler();
+      const t16vRt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        executeTurn: async () => ({ outcome: "done" as const, assistantText: "FIRST", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 } }),
+        reviewStep: async () => {
+          t16v += 1;
+          return { result: { passed: t16v > 1, verdict: t16v === 1 ? "invalid" : "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 }, budgetPaused: t16v === 1 };
+        },
+      };
+      sT16v.startRun({ cwd: dir, goal: "T16 verify", steps: [{ id: "a", title: "A", goal: "A", mode: "action", verify: [`printf v >> ${JSON.stringify(countFile)}`], review: true }], runtime: t16vRt });
+      await sT16v.waitForIdle();
+      expect(readFileSync(countFile, "utf8")).toBe("v");
+      await sT16v.answerDecision("", "继续", t16vRt, { budgetDecision: "continue", newMaxCostUsd: 1 });
+      await sT16v.waitForIdle();
+      expect(sT16v.getRun()!.status).toBe("completed");
+      expect(readFileSync(countFile, "utf8")).toBe("v");
+
+      const driftDir = path.join(dir, "t16-drift");
+      mkdirSync(driftDir, { recursive: true });
+      let driftFile = "", t16d = 0;
+      const sT16d = new DagScheduler();
+      const t16dRt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        executeTurn: async ({ workDir }: any) => { driftFile = path.join(workDir, "doc.txt"); writeFileSync(driftFile, "FIRST"); return { outcome: "done" as const, assistantText: "FIRST", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 } }; },
+        reviewStep: async () => { t16d += 1; return { result: { passed: t16d > 1, verdict: t16d === 1 ? "invalid" : "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 }, budgetPaused: t16d === 1 }; },
+      };
+      sT16d.startRun({ cwd: driftDir, goal: "T16 drift", steps: [{ id: "a", title: "A", goal: "A", mode: "write", review: true }], runtime: t16dRt });
+      await sT16d.waitForIdle();
+      writeFileSync(driftFile, "LATER");
+      await sT16d.answerDecision("", "继续", t16dRt, { budgetDecision: "continue", newMaxCostUsd: 1 });
+      await sT16d.waitForIdle();
+      expect(sT16d.getRun()!.status).toBe("failed");
+      expect(sT16d.getRun()!.steps[0]!.error).toContain("工作副本相对已核验快照发生变化");
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(cacheRoot, { recursive: true, force: true });
     }
   });
 });

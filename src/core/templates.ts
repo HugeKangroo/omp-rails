@@ -7,6 +7,11 @@ const mergeLists = (a?: readonly string[], b?: readonly string[]): string[] | un
 };
 
 const EXEC_MODES = new Set(["action", "write"]);
+const WRITE_MODES = new Set(["write"]);
+
+export function hasParallelTerminalWrites(steps: readonly StepInput[]): boolean {
+  return findTerminalModeIds(steps, WRITE_MODES).size >= 2;
+}
 
 export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance?: readonly string[], verify?: readonly string[]): StepInput[] {
   if (verify?.length && !steps.some((s) => s.mode !== "read")) {
@@ -14,9 +19,13 @@ export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance
   }
   const referenced = new Set(steps.flatMap((s) => s.dependsOn ?? []));
   const terminalExec = findTerminalModeIds(steps, EXEC_MODES);
+  const terminalWrites = findTerminalModeIds(steps, WRITE_MODES);
+  const parallelWrites = terminalWrites.size >= 2;
   return steps.map((s) => {
-    const mergedVerify = terminalExec.has(s.id) ? mergeLists(verify, cleanStringList(s.verify)) : cleanStringList(s.verify);
-    const mergedAcc = !referenced.has(s.id) ? mergeLists(acceptance, cleanStringList(s.acceptance)) : cleanStringList(s.acceptance);
+    const attachVerify = terminalExec.has(s.id) && !(parallelWrites && terminalWrites.has(s.id));
+    const attachAcc = !referenced.has(s.id) && !(parallelWrites && terminalWrites.has(s.id));
+    const mergedVerify = attachVerify ? mergeLists(verify, cleanStringList(s.verify)) : cleanStringList(s.verify);
+    const mergedAcc = attachAcc ? mergeLists(acceptance, cleanStringList(s.acceptance)) : cleanStringList(s.acceptance);
     return { ...s, ...(mergedVerify ? { verify: mergedVerify } : {}), ...(mergedAcc ? { acceptance: mergedAcc } : {}) };
   });
 }

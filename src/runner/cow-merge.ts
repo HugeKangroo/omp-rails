@@ -3,11 +3,11 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
-  findBlockingNonDirAncestor, hasSymlinkAncestor, isProtectedRepoRelPath, pruneEmptyParents, safeLstat,
+  findBlockingNonDirAncestor, hasSymlinkAncestor, isProtectedRepoRelPath, pruneEmptyParents, safeLstat, writeFileAtomic,
 } from "../core/paths.ts";
 import {
   captureCowManifest, cowEntriesEqual, cowSnapshotTreePath, diffCowManifests, isBinaryFile,
-  readCowSnapshotManifest, type CowManifest, type CowManifestEntry,
+  readCowSnapshotManifest, SMALL_EAGER_HASH_BYTES, type CowManifest, type CowManifestEntry,
 } from "./cow-manifest.ts";
 import type { CommitStepResult, MergeResult } from "./worktree.ts";
 
@@ -19,7 +19,6 @@ export interface CowMergeCallbacks {
   assertCache: (cacheDir: string) => void;
   readIgnoreGlobs: (cacheDir: string) => string[];
   copyEntry: (srcRoot: string, dstRoot: string, rel: string, entry: CowManifestEntry | undefined) => void;
-  writeJson: (dest: string, data: unknown) => void;
   sealStep: (cacheDir: string, workDir: string, baseRef: string, isMerge: boolean) => CommitStepResult;
 }
 
@@ -131,7 +130,7 @@ function mergeSingleRelPath(ctx: MergeStepCtx, rel: string): void {
     }
     return;
   }
-  if ((!oursEnt && !theirsEnt) || (oursEnt && theirsEnt && cowEntriesEqual(ctx.targetWorkDir, oursEnt, ctx.theirsTree, theirsEnt, rel))) return;
+  if ((!oursEnt && !theirsEnt) || (oursEnt && theirsEnt && cowEntriesEqual(ctx.targetWorkDir, oursEnt, ctx.theirsTree, theirsEnt, rel, true))) return;
   if (!oursEnt || !theirsEnt || oursEnt.kind !== "file" || theirsEnt.kind !== "file") { markNonText(); return; }
   mergeTextAndMode(ctx, rel, oursEnt, theirsEnt, baseEnt, markNonText);
 }
@@ -147,10 +146,11 @@ export function runCowMergeSnapshots(
   for (const theirsRef of parentRefs) {
     const theirsManifest = readCowSnapshotManifest(cacheDir, theirsRef), theirsTree = cowSnapshotTreePath(cacheDir, theirsRef);
     const oursManifest = captureCowManifest(targetWorkDir, { ignoreGlobs });
+    const oursForce = new Set(Object.entries(oursManifest.entries).filter(([, e]) => e.kind === "file" && (e.size ?? 0) > SMALL_EAGER_HASH_BYTES).map(([k]) => k));
     const ctx: MergeStepCtx = {
       cacheDir, targetWorkDir, baseTree, theirsTree, keepConflicts: options.keepConflicts === true,
       baseManifest, oursManifest, theirsManifest, oursPrefixes: collectDirPrefixes(oursManifest.entries),
-      oursChanged: new Set(diffCowManifests(baseTree, baseManifest, targetWorkDir, oursManifest).changedFiles),
+      oursChanged: new Set(diffCowManifests(baseTree, baseManifest, targetWorkDir, oursManifest, oursForce).changedFiles),
       conflictSet, nonTextMarkers, copyEntry: cb.copyEntry,
     };
     const theirsDiff = diffCowManifests(baseTree, baseManifest, theirsTree, theirsManifest);
@@ -159,7 +159,7 @@ export function runCowMergeSnapshots(
   }
   const conflictFiles = [...conflictSet].sort();
   if (conflictFiles.length > 0) {
-    if (options.keepConflicts && nonTextMarkers.length > 0) cb.writeJson(unmergedPath(targetWorkDir), { markers: nonTextMarkers });
+    if (options.keepConflicts && nonTextMarkers.length > 0) writeFileAtomic(unmergedPath(targetWorkDir), JSON.stringify({ markers: nonTextMarkers }));
     return { ok: false, conflictFiles, error: `Merge conflict on ${conflictFiles.join(", ")}` };
   }
   const sealed = cb.sealStep(cacheDir, targetWorkDir, commonBaseRef, true);

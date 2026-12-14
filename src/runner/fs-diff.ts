@@ -1,11 +1,11 @@
 import {
   chmodSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync,
-  readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  readlinkSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import {
   hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath, pruneEmptyParents,
-  resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath,
+  resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic,
 } from "../core/paths.ts";
 import { hashFileStreaming, MAX_STREAM_HASH_BYTES } from "./cow-manifest.ts";
 import { resolveCowProjectCacheBase } from "./native-cow.ts";
@@ -105,13 +105,7 @@ function gitBaseMatchesDiskBytes(cwd: string, baseCommit: string | undefined, re
   try { return blob.equals(readFileSync(abs)); } catch { return false; }
 }
 
-function writeUndoRaw(cwd: string, raw: string): void {
-  const dest = path.join(cwd, UNDO_FILE_REL);
-  mkdirSync(path.dirname(dest), { recursive: true });
-  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, raw, "utf8");
-  renameSync(tmp, dest);
-}
+const writeUndoRaw = (cwd: string, raw: string): void => writeFileAtomic(path.join(cwd, UNDO_FILE_REL), raw);
 
 export function readUndoRecordRaw(cwd: string): string | null {
   const file = path.join(cwd, UNDO_FILE_REL);
@@ -141,9 +135,7 @@ function backupLargeFileEntry(
   cwd: string, relPath: string, abs: string, size: number, mode: number, pre: FileFingerprint,
   options?: { baseCommit?: string; runId?: string; cowUndoCapBytes?: number }, blobIdx?: { n: number },
 ): UndoFileBackup {
-  if (size <= MAX_HASH_FILE_BYTES && gitBaseMatchesDiskBytes(cwd, options?.baseCommit, relPath, abs)) {
-    return { relPath, existed: true, mode, restoreFromGitBase: true, pre };
-  }
+  if (size <= MAX_HASH_FILE_BYTES && gitBaseMatchesDiskBytes(cwd, options?.baseCommit, relPath, abs)) return { relPath, existed: true, mode, restoreFromGitBase: true, pre };
   const cowCap = options?.cowUndoCapBytes ?? 0;
   if (cowCap > 0 && size <= cowCap && options?.runId) {
     try {
@@ -152,9 +144,7 @@ function backupLargeFileEntry(
       const blobPath = path.join(undoBlobDir, `${blobIdx ? blobIdx.n++ : 0}.blob`);
       copyFileSync(abs, blobPath, constants.COPYFILE_FICLONE);
       return { relPath, existed: true, mode, blobPath, pre };
-    } catch (err) {
-      void err;
-    }
+    } catch (err) { void err; }
   }
   return { relPath, existed: true, mode, skippedTooLarge: true, pre };
 }
@@ -354,12 +344,8 @@ export function restoreLastApplyUndo(cwd: string, expectedRunId?: string): Resto
   }
   if (check.skippedFiles.length > 0) {
     const list = [...check.skippedFiles].sort().join(", ");
-    return failUndo(
-      `撤回已中止：以下文件缺少完整恢复副本（${list}），无法保证完整一键还原。未修改任何文件，恢复材料已保留在 ${UNDO_FILE_REL}。`,
-      check.skippedFiles,
-    );
+    return failUndo(`撤回已中止：以下文件缺少完整恢复副本（${list}），无法保证完整一键还原。未修改任何文件，恢复材料已保留在 ${UNDO_FILE_REL}。`, check.skippedFiles);
   }
-
   const restoredFiles: string[] = [];
   for (const entry of check.safeEntries.filter((e) => !e.existed).sort((a, b) => b.relPath.length - a.relPath.length)) {
     if (hasSymlinkAncestor(targetRoot, entry.relPath)) continue;
@@ -372,18 +358,13 @@ export function restoreLastApplyUndo(cwd: string, expectedRunId?: string): Resto
     if (hasSymlinkAncestor(targetRoot, entry.relPath)) continue;
     const abs = path.join(targetRoot, entry.relPath), cur = safeLstat(abs);
     if (cur && !cur.isDirectory()) rmSync(abs, { force: true });
-    mkdirSync(abs, { recursive: true });
-    restoredFiles.push(entry.relPath);
+    mkdirSync(abs, { recursive: true }); restoredFiles.push(entry.relPath);
   }
   for (const entry of check.safeEntries.filter((e) => e.existed && !e.isDir)) {
     if (restoreSingleContentEntry(targetRoot, entry, check.gitBlobs)) restoredFiles.push(entry.relPath);
   }
-  const mismatched = check.safeEntries
-    .filter((e) => e.pre && !fingerprintsEqual(captureWorkspaceFingerprint(targetRoot, e.relPath), e.pre))
-    .map((e) => e.relPath);
-  if (mismatched.length > 0) {
-    return failUndo(`撤回校验未通过：恢复后的文件指纹与写前原件不一致（${mismatched.sort().join(", ")}），已保留 ${UNDO_FILE_REL} 供核对。`, mismatched);
-  }
+  const mismatched = check.safeEntries.filter((e) => e.pre && !fingerprintsEqual(captureWorkspaceFingerprint(targetRoot, e.relPath), e.pre)).map((e) => e.relPath);
+  if (mismatched.length > 0) return failUndo(`撤回校验未通过：恢复后的文件指纹与写前原件不一致（${mismatched.sort().join(", ")}），已保留 ${UNDO_FILE_REL} 供核对。`, mismatched);
   if (safeBlobDir && existsSync(safeBlobDir)) rmSync(safeBlobDir, { recursive: true, force: true });
   rmSync(undoFile, { force: true });
   return { ok: true, restoredFiles: restoredFiles.sort(), skippedFiles: [], driftedFiles: [] };

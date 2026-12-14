@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmSync, type Stats } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import path from "node:path";
 
 const MAX_GLOB_CACHE_SIZE = 1_024;
@@ -17,14 +17,8 @@ function getCompiledGlob(pattern: string): Bun.Glob | null {
     const oldest = compiledGlobCache.keys().next().value;
     if (oldest !== undefined) compiledGlobCache.delete(oldest);
   }
-  try {
-    const compiled = new Bun.Glob(pattern);
-    compiledGlobCache.set(pattern, compiled);
-    return compiled;
-  } catch {
-    compiledGlobCache.set(pattern, null);
-    return null;
-  }
+  try { const compiled = new Bun.Glob(pattern); compiledGlobCache.set(pattern, compiled); return compiled; }
+  catch { compiledGlobCache.set(pattern, null); return null; }
 }
 
 export function matchesGlobList(relPath: string, globs: readonly string[]): boolean {
@@ -48,20 +42,22 @@ export function staticPrefixOfGlob(pattern: string): string {
 }
 
 export const safeRealpath = (target: string): string => {
-  try {
-    return realpathSync(target);
-  } catch (err) {
-    void err;
-    return path.resolve(target);
-  }
+  try { return realpathSync(target); } catch (err) { void err; return path.resolve(target); }
 };
 
-export function safeLstat(absPath: string): Stats | undefined {
-  try { return lstatSync(absPath, { throwIfNoEntry: false }); }
-  catch (err: any) {
-    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return undefined;
-    throw err;
-  }
+export function safeLstat(absPath: string, follow = false): Stats | undefined {
+  try { return (follow ? statSync : lstatSync)(absPath, { throwIfNoEntry: false }); }
+  catch (err: any) { if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return undefined; if (follow) return undefined; throw err; }
+}
+
+export function normalizeSafeGlobPattern(raw: unknown, cwd: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = normalizeRelPath(raw.trim());
+  if (!trimmed || /[\x00-\x1f]/.test(trimmed) || trimmed.startsWith("/") || /^[a-z]:\//i.test(trimmed) || /(?:^|\/)\.\.(?:\/|$)/.test(trimmed)) return null;
+  const prefix = staticPrefixOfGlob(trimmed);
+  if (prefix && resolveSafeTargetRealpath(cwd, prefix).escapesWorkspace) return null;
+  const normalized = path.posix.normalize(trimmed);
+  return normalized === "." || normalized === "./" ? null : normalized;
 }
 
 export function isProtectedRepoRelPath(relPath: string): boolean {
@@ -103,66 +99,66 @@ export function pruneEmptyParents(rootDir: string, relPath: string, stopAtRel?: 
   let cur = path.posix.dirname(normalizeRelPath(relPath));
   while (cur && cur !== "." && cur !== "/" && cur !== stop) {
     const abs = path.join(rootDir, cur);
-    try {
-      if (readdirSync(abs).length > 0) break;
-      rmSync(abs, { recursive: true, force: true });
-    } catch (err) {
-      void err;
-      break;
-    }
+    try { if (readdirSync(abs).length > 0) break; rmSync(abs, { recursive: true, force: true }); }
+    catch (err) { void err; break; }
     cur = path.posix.dirname(cur);
   }
 }
 
-export interface SafeRealpathResult {
-  resolvedPath: string;
-  relPath: string;
-  escapesWorkspace: boolean;
-}
+export interface SafeRealpathResult { resolvedPath: string; relPath: string; escapesWorkspace: boolean; }
 
-export function resolveSafeTargetRealpath(
-  cwd: string,
-  targetPath: string,
-  preRealCwd?: string,
-): SafeRealpathResult {
+export function resolveSafeTargetRealpath(cwd: string, targetPath: string, preRealCwd?: string): SafeRealpathResult {
   const realCwd = preRealCwd ?? safeRealpath(path.resolve(cwd));
   const missing: string[] = [];
-  let probe = path.resolve(realCwd, targetPath);
-  let hops = 0;
-
+  let probe = path.resolve(realCwd, targetPath), hops = 0;
   for (;;) {
     let st: Stats | null = null;
-    try {
-      st = lstatSync(probe);
-    } catch (err: unknown) {
+    try { st = lstatSync(probe); } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") {
-        return { resolvedPath: probe, relPath: "", escapesWorkspace: true };
-      }
+      if (code !== "ENOENT" && code !== "ENOTDIR") return { resolvedPath: probe, relPath: "", escapesWorkspace: true };
     }
     if (st?.isSymbolicLink()) {
-      if (++hops > MAX_SYMLINK_HOPS) {
-        return { resolvedPath: probe, relPath: "", escapesWorkspace: true };
-      }
+      if (++hops > MAX_SYMLINK_HOPS) return { resolvedPath: probe, relPath: "", escapesWorkspace: true };
       try {
         const target = path.resolve(safeRealpath(path.dirname(probe)), readlinkSync(probe));
         probe = missing.length ? path.join(target, ...missing) : target;
         missing.length = 0;
-      } catch {
-        return { resolvedPath: probe, relPath: "", escapesWorkspace: true };
-      }
+      } catch { return { resolvedPath: probe, relPath: "", escapesWorkspace: true }; }
       continue;
     }
     if (st) break;
     const parent = path.dirname(probe);
     if (parent === probe) break;
-    missing.unshift(path.basename(probe));
-    probe = parent;
+    missing.unshift(path.basename(probe)); probe = parent;
   }
-
   const anchor = existsSync(probe) ? safeRealpath(probe) : probe;
   const resolvedPath = missing.length ? path.join(anchor, ...missing) : anchor;
   const rawRel = path.relative(realCwd, resolvedPath).replaceAll("\\", "/");
   const escapesWorkspace = rawRel === ".." || rawRel.startsWith("../") || path.isAbsolute(rawRel);
   return { resolvedPath, relPath: normalizeRelPath(rawRel), escapesWorkspace };
+}
+
+export function resolveSafeScopeDir(cwd: string, scopeDir: string): string | null {
+  const norm = normalizeRelPath(scopeDir).replace(/\/+$/, "");
+  if (!norm || isProtectedRepoRelPath(norm) || hasSymlinkAncestor(cwd, norm)) return null;
+  const abs = path.join(cwd, norm), st = safeLstat(abs);
+  if (!st || !st.isDirectory() || st.isSymbolicLink()) return null;
+  const safe = resolveSafeTargetRealpath(cwd, norm);
+  return safe.escapesWorkspace || !safe.relPath || isProtectedRepoRelPath(safe.relPath) ? null : abs;
+}
+
+export function writeFileAtomic(dest: string, content: string): void {
+  mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, content, "utf8");
+  renameSync(tmp, dest);
+}
+
+const PROSE_CONFLICT_EXT_RE = /\.(?:md|mdx|rst|txt|adoc)$/i;
+
+export function hasConflictMarkers(rel: string, body: string, baseBody?: string, width = 7): boolean {
+  const strictRe = new RegExp(`^(?:<{${width}}(?:\\s|$)|>{${width}}(?:\\s|$)|\\|{${width}}(?:\\s|$))`, "m");
+  if (strictRe.test(body)) return !baseBody || !strictRe.test(baseBody) || body !== baseBody;
+  const sepRe = new RegExp(`^={${width}}$`, "m");
+  return !PROSE_CONFLICT_EXT_RE.test(rel) && sepRe.test(body) && (!baseBody || !sepRe.test(baseBody));
 }

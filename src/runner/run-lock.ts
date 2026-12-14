@@ -1,6 +1,6 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { isProtectedRepoRelPath, SAFE_RUN_ID_RE, safeRealpath } from "../core/paths.ts";
+import { resolveSafeScopeDir, SAFE_RUN_ID_RE, safeRealpath, writeFileAtomic } from "../core/paths.ts";
 import type { RunState } from "../core/types.ts";
 import { isValidCowSnapRef } from "./cow-manifest.ts";
 import { isAllowedCowCacheDir } from "./native-cow.ts";
@@ -81,7 +81,7 @@ export function withRunLock<T>(repoRoot: string, fn: () => T): T {
 }
 
 function hasValidPersistedWorkspace(parsed: RunState): boolean {
-  if (parsed.scopeDir !== undefined && (typeof parsed.scopeDir !== "string" || isProtectedRepoRelPath(parsed.scopeDir))) return false;
+  if (parsed.scopeDir !== undefined && (typeof parsed.scopeDir !== "string" || !resolveSafeScopeDir(parsed.cwd, parsed.scopeDir))) return false;
   const checkPathIn = (raw: string | undefined, prefix: string): boolean => !raw || (path.isAbsolute(raw) && safeRealpath(raw).startsWith(prefix));
   if (parsed.workspaceCacheDir !== undefined) {
     if (typeof parsed.workspaceCacheDir !== "string" || !isAllowedCowCacheDir(parsed.workspaceCacheDir)) return false;
@@ -134,9 +134,6 @@ export function saveActiveRun(run: RunState, options?: { replaceExisting?: boole
     }
     run.schemaVersion = RUN_SCHEMA_VERSION;
     run.revision = (run.revision ?? 0) + 1;
-    mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmp, JSON.stringify(run, null, 2), "utf8");
-    renameSync(tmp, file);
+    writeFileAtomic(file, JSON.stringify(run, null, 2));
   });
 }

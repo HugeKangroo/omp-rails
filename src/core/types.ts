@@ -23,6 +23,7 @@ export interface StepDecisionRecord { question: string; options?: string[]; answ
 export interface StepVerifyEntry { id: string; command: string; exitCode: number; outputTail?: string; }
 export interface StepReviewResult { passed: boolean; verdict: string; issues: string[]; unverified?: string[]; }
 export interface StepArtifacts { visual?: string[]; media3d?: string[]; }
+export interface PendingReviewState { output: string; commitSha?: string; retriesUsed: number; verified?: boolean; }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
 export interface SnapshotEntry { sha256: string; byteSize: number; }
 
@@ -37,15 +38,15 @@ export interface StepState {
   decision?: StepDecisionRequest; answer?: string; decisionHistory?: StepDecisionRecord[];
   agentHubId?: string; verifyRuns: StepVerifyEntry[]; reviewResult?: StepReviewResult;
   supersededByFirstPass?: boolean; winnerStepId?: string; allowConflictWorktree?: boolean;
-  pausedByBudget?: boolean; pendingReviewOutput?: string; priorReceipt?: string;
-  hadExternalSideEffect?: boolean; externalOutcomeUnconfirmed?: boolean;
+  pausedByBudget?: boolean; pendingReview?: PendingReviewState; priorReceipt?: string;
+  hadExternalSideEffect?: boolean; externalOutcomeUnconfirmed?: boolean; lastExternalFailed?: boolean;
   spentUsd: number; startedAt?: number; finishedAt?: number;
 }
 
 export interface RunState {
   schemaVersion?: number; revision?: number; ownerPid?: number;
   runId: string; cwd: string; launchCwd?: string; goal: string; context?: string;
-  acceptance?: string[]; template?: TemplateName; isGitRepo: boolean;
+  acceptance?: string[]; verify?: string[]; template?: TemplateName; isGitRepo: boolean;
   workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
   baseCommit?: string; candidateCommit?: string; verifiedCandidateCommit?: string; verifiedConfigHash?: string;
   candidateWorktree?: string; candidateBranch?: string; status: RunStatus;

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { collectUpstreamWriteSteps, findCommonWriteAncestorRef, resolveCommonWriteAncestor } from "../../src/core/dag-graph.ts";
@@ -8,18 +8,17 @@ import { inspectChangedGovernance } from "../../src/core/doc-governance.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
-import {
-  captureCowManifest, COW_MAX_FILES, cowCheckBaselineDrift, cowFindUnresolvedConflicts,
-  cowSnapshotExists, isValidCowSnapRef, loadCowIgnoreGlobs, resolveCowTargetRoot,
-} from "../../src/runner/cow-manifest.ts";
+import { cowSnapshotTreePath, captureCowManifest, COW_MAX_FILES, cowCheckBaselineDrift, cowFindUnresolvedConflicts, cowSnapshotExists, isValidCowSnapRef, loadCowIgnoreGlobs, resolveCowTargetRoot } from "../../src/runner/cow-manifest.ts";
 import { capturePreApplyBackups, readUndoRecordRaw, restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
 import {
-  cowCaptureBaseline, cowCreateWorkspace, cowListPendingConflictMarkers, cowRemoveWorkspace,
+  cowBuildPreview, cowCaptureBaseline, cowCreateWorkspace, cowListPendingConflictMarkers,
+  cowMergeSnapshots, cowPrepareApply, cowRemoveWorkspace, cowSealStepChanges,
   isAllowedCowCacheDir, resolveCowProjectCacheBase,
 } from "../../src/runner/native-cow.ts";
+import { buildRunApplyPreview, executeRunApply } from "../../src/runner/run-delivery.ts";
 import { loadActiveRun, RUN_SCHEMA_VERSION, runStateFilePath } from "../../src/runner/run-lock.ts";
 import { resolveDisplayArtifactPaths } from "../../src/runner/run-store.ts";
-import { probeWorkspace } from "../../src/runner/workspace-driver.ts";
+import { mergeStepsIntoWorkDir, probeWorkspace, resolveSealedArtifactPath } from "../../src/runner/workspace-driver.ts";
 
 describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
   test("runs parallel writes, text 3-way auto-merge, conflict resolution extend, binary conflict block & zero-.git apply/undo", async () => {
@@ -1035,6 +1034,332 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
       rmSync(dir, { recursive: true, force: true });
       rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("closes e55121c re-review findings: root-self symlink, >2MB merge/seal, scopeDir swap, sealed preview symlink & multi-LCA wording", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-e551-"));
+    const outside = mkdtempSync(path.join(tmpdir(), "rails-v2-e551-out-"));
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-e551-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    try {
+      // P0-1: Absolute symlink pointing to targetRoot itself is rewritten to relative "." / ".." and cannot write to live host:
+      const realDir = realpathSync(dir);
+      mkdirSync(path.join(dir, "sub"), { recursive: true });
+      writeFileSync(path.join(dir, "host.txt"), "LIVE\n");
+      symlinkSync(realDir, path.join(dir, "self"));
+      symlinkSync(realDir, path.join(dir, "sub", "root"));
+      const baseSnap = cowCaptureBaseline(dir, "run-p01");
+      const wtP01 = cowCreateWorkspace({ cacheDir: baseSnap.cacheDir, kind: "step", id: "s1", baseRef: baseSnap.baseCommit });
+      expect(readlinkSync(path.join(wtP01.worktreePath, "self"))).toBe(".");
+      expect(readlinkSync(path.join(wtP01.worktreePath, "sub", "root"))).toBe("..");
+      writeFileSync(path.join(wtP01.worktreePath, "self", "host.txt"), "CLONE-ONLY\n");
+      expect(readFileSync(path.join(dir, "host.txt"), "utf8")).toBe("LIVE\n");
+
+      // P0-2: >2 MiB same-mtime edit on ours branch is NOT overwritten on conflict (Variant A) and NOT dropped when merging an unrelated branch (Variant B):
+      const bigDir = mkdtempSync(path.join(tmpdir(), "rails-v2-p02-"));
+      try {
+        const bigPath = path.join(bigDir, "big.bin");
+        const oldTime = new Date(Date.now() - 10_000);
+        const makeBig = (fill: number) => Buffer.alloc(2 * 1024 * 1024 + 1, fill);
+        writeFileSync(bigPath, makeBig(0x41));
+        utimesSync(bigPath, oldTime, oldTime);
+        const bSnap = cowCaptureBaseline(bigDir, "run-p02");
+        const wtA = cowCreateWorkspace({ cacheDir: bSnap.cacheDir, kind: "step", id: "a", baseRef: bSnap.baseCommit });
+        const wtB = cowCreateWorkspace({ cacheDir: bSnap.cacheDir, kind: "step", id: "b", baseRef: bSnap.baseCommit });
+        const wtC = cowCreateWorkspace({ cacheDir: bSnap.cacheDir, kind: "step", id: "c", baseRef: bSnap.baseCommit });
+        await new Promise((r) => setTimeout(r, 35));
+        writeFileSync(path.join(wtA.worktreePath, "big.bin"), makeBig(0x42));
+        utimesSync(path.join(wtA.worktreePath, "big.bin"), oldTime, oldTime);
+        const sealA = cowSealStepChanges(bSnap.cacheDir, wtA.worktreePath, bSnap.baseCommit);
+        expect(sealA.changedFiles).toEqual(["big.bin"]);
+
+        writeFileSync(path.join(wtB.worktreePath, "big.bin"), makeBig(0x43));
+        utimesSync(path.join(wtB.worktreePath, "big.bin"), oldTime, oldTime);
+        const sealB = cowSealStepChanges(bSnap.cacheDir, wtB.worktreePath, bSnap.baseCommit);
+        expect(sealB.changedFiles).toEqual(["big.bin"]);
+
+        writeFileSync(path.join(wtC.worktreePath, "other.txt"), "hello\n");
+        const sealC = cowSealStepChanges(bSnap.cacheDir, wtC.worktreePath, bSnap.baseCommit);
+        expect(sealC.changedFiles).toEqual(["other.txt"]);
+
+        // Variant A: merging snapB onto workdir cloned from snapA detects binary conflict (no silent overwrite):
+        const wtMergeConflict = cowCreateWorkspace({ cacheDir: bSnap.cacheDir, kind: "step", id: "mc", baseRef: sealA.commitSha! });
+        await new Promise((r) => setTimeout(r, 35));
+        const resConflict = cowMergeSnapshots(bSnap.cacheDir, wtMergeConflict.worktreePath, bSnap.baseCommit, [sealB.commitSha!]);
+        expect(resConflict.ok).toBe(false);
+        expect(resConflict.conflictFiles).toEqual(["big.bin"]);
+
+        // Variant B: merging unrelated snapC onto step workdir cloned from snapA keeps big.bin in preview & prepareApply:
+        const wtMergeClean = cowCreateWorkspace({ cacheDir: bSnap.cacheDir, kind: "step", id: "mok", baseRef: sealA.commitSha! });
+        await new Promise((r) => setTimeout(r, 35));
+        const resClean = cowMergeSnapshots(bSnap.cacheDir, wtMergeClean.worktreePath, bSnap.baseCommit, [sealC.commitSha!]);
+        expect(resClean.ok).toBe(true);
+        const preview = cowBuildPreview(bSnap.cacheDir, bSnap.baseCommit, resClean.headSha!);
+        expect(preview.changedFiles).toEqual(["big.bin", "other.txt"]);
+        const prep = cowPrepareApply(bigDir, bSnap.cacheDir, bSnap.baseCommit, resClean.headSha!);
+        expect(prep.ok).toBe(true);
+        expect(prep.appliedFiles).toEqual(["big.bin", "other.txt"]);
+      } finally { rmSync(bigDir, { recursive: true, force: true }); }
+
+      // P1-1: Swapping scopeDir to an outside symlink after startRun blocks loadActiveRun, previewApply, and applyChanges:
+      const scopeProj = mkdtempSync(path.join(tmpdir(), "rails-v2-p11-"));
+      try {
+        mkdirSync(path.join(scopeProj, "sub"), { recursive: true });
+        writeFileSync(path.join(scopeProj, "sub", "a.txt"), "v1\n");
+        const sP11 = new DagScheduler();
+        sP11.startRun({
+          cwd: scopeProj, scopeDir: "sub", goal: "Edit sub",
+          steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "new.txt"), "escaped?\n"); return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; },
+          },
+        });
+        await sP11.waitForIdle();
+        expect(sP11.getRun()!.status).toBe("ready_to_apply");
+        const inMemRun = structuredClone(sP11.getRun()!);
+        rmSync(path.join(scopeProj, "sub"), { recursive: true, force: true });
+        symlinkSync(outside, path.join(scopeProj, "sub"));
+        expect(loadActiveRun(scopeProj)).toBeNull();
+        expect(() => sP11.previewApply(true)).toThrow();
+        expect(sP11.applyChanges(true).ok).toBe(false);
+        expect(() => buildRunApplyPreview(inMemRun, true)).toThrow(/符号链接/);
+        const appliedDirect = executeRunApply(inMemRun, true);
+        expect(appliedDirect.ok).toBe(false);
+        expect(appliedDirect.error).toContain("符号链接");
+        expect(existsSync(path.join(outside, "new.txt"))).toBe(false);
+      } finally { rmSync(scopeProj, { recursive: true, force: true }); }
+
+      // P2-1 & P2-6: Sealed/fallback artifact preview rejects escaping symlinks; multi-LCA CoW error gives accurate guidance:
+      const artDir = mkdtempSync(path.join(tmpdir(), "rails-v2-p21-"));
+      try {
+        const secretPng = path.join(outside, "secret.png");
+        writeFileSync(secretPng, "SECRET-PNG");
+        const snap = cowCaptureBaseline(artDir, "run-p21");
+        const wtArt = cowCreateWorkspace({ cacheDir: snap.cacheDir, kind: "step", id: "s1", baseRef: snap.baseCommit });
+        symlinkSync(secretPng, path.join(wtArt.worktreePath, "evil.png"));
+        writeFileSync(path.join(wtArt.worktreePath, "ok.png"), "OK-PNG");
+        const sealed = cowSealStepChanges(snap.cacheDir, wtArt.worktreePath, snap.baseCommit);
+        const mkStep = (id: string, deps: string[], sha?: string): any => ({
+          id, title: id, goal: id, mode: "write", dependsOn: deps, join: "all", status: "passed", attempt: 1,
+          changedFiles: [], verifyRuns: [], spentUsd: 0, commitSha: sha, worktreePath: wtArt.worktreePath,
+        });
+        const fakeRun: any = {
+          runId: "run-p21", cwd: artDir, isGitRepo: false, workspaceDriver: "native_cow",
+          workspaceCacheDir: snap.cacheDir, baseCommit: snap.baseCommit, candidateCommit: sealed.commitSha,
+          candidateWorktree: wtArt.worktreePath, status: "ready_to_apply",
+          steps: [
+            mkStep("a", [], "cow-aaaaaaaa"), mkStep("b", [], "cow-bbbbbbbb"),
+            mkStep("x", ["a", "b"], "cow-cccccccc"), mkStep("y", ["a", "b"], "cow-dddddddd"),
+          ],
+        };
+        expect(resolveSealedArtifactPath(fakeRun, fakeRun.steps[0], "evil.png")).toBeNull();
+        expect(resolveSealedArtifactPath(fakeRun, fakeRun.steps[0], "ok.png")).toContain(sealed.commitSha!);
+        const shown = resolveDisplayArtifactPaths(fakeRun, fakeRun.steps[0], ["evil.png", "ok.png"]);
+        expect(shown[0]).toBe("evil.png");
+        expect(shown[1]).toContain(sealed.commitSha!);
+
+        const lcaErr = mergeStepsIntoWorkDir(fakeRun, wtArt.worktreePath, [fakeRun.steps[2], fakeRun.steps[3]]);
+        expect(lcaErr.ok).toBe(false);
+        expect(lcaErr.error).not.toContain("请追加依赖");
+        expect(lcaErr.error).toContain("串行");
+      } finally { rmSync(artDir, { recursive: true, force: true }); }
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("closes GPT e55121c F1/F4/F5/F6 invariants: isolated CoW preview + snapshot integrity (T01), >512MB streaming compare (T02), scopeDir root inputs & v3 hash (T05/T06), first-file fail preserves prior undo (T04)", async () => {
+    const { registerHarnessTools } = await import("../../src/host/tools.ts");
+    const { computeVerifyConfigHash } = await import("../../src/runner/fast-verify.ts");
+    const { runBlindReview } = await import("../../src/runner/blind-review.ts");
+    const temp = realpathSync(mkdtempSync(path.join(tmpdir(), "rails-v2-gptf-")));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = path.join(temp, "cache");
+    try {
+      // F1 (T01): Modifying preview SVG during confirm still delivers verified early; tampering with snapshot tree directly aborts apply:
+      const f1Cwd = path.join(temp, "f1");
+      mkdirSync(f1Cwd, { recursive: true });
+      const sF1 = new DagScheduler(), settings = { ...DEFAULT_SETTINGS, rigor: "fast" as const }, tools = new Map<string, any>();
+      registerHarnessTools({
+        pi: { registerTool: (t: any) => tools.set(t.name, t) }, getScheduler: () => sF1,
+        resolveRepoRoot: () => f1Cwd, resolveTrust: () => true, loadSettings: () => settings,
+      });
+      sF1.startRun({
+        cwd: f1Cwd, goal: "Preview isolation",
+        steps: [{ id: "edit", title: "edit", goal: "edit", mode: "write", verify: ["grep -q early draft.svg"] }],
+        runtime: {
+          settings, isProjectTrusted: true,
+          executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "draft.svg"), "<svg>early</svg>"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; },
+        },
+      });
+      await sF1.waitForIdle();
+      const ctxF1 = { cwd: f1Cwd, hasUI: true, ui: { confirm: async () => { writeFileSync(visualPath, "<svg>later</svg>"); return true; } } };
+      const preText = (await tools.get("dag_apply")!.execute("p1", { action: "preview" }, undefined, undefined, ctxF1)).content[0].text as string;
+      const visualPath = preText.match(/draft\.svg \(([^)]+draft\.svg)\)/)?.[1] ?? "";
+      expect(visualPath).toContain(".omp-rails/reports/");
+      expect(readFileSync(visualPath, "utf8")).toBe("<svg>early</svg>");
+      await tools.get("dag_apply")!.execute("a1", { action: "apply" }, undefined, undefined, ctxF1);
+      expect(readFileSync(path.join(f1Cwd, "draft.svg"), "utf8")).toBe("<svg>early</svg>");
+
+      // Tampering directly with sealed snapshot tree aborts apply with touchedAny=false:
+      const f1Tamper = path.join(temp, "f1-tamper");
+      mkdirSync(f1Tamper, { recursive: true });
+      const sTamp = new DagScheduler();
+      sTamp.startRun({
+        cwd: f1Tamper, goal: "Tamper check", steps: [{ id: "e", title: "e", goal: "e", mode: "write", review: false }],
+        runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "a.svg"), "<svg>early</svg>"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+      });
+      await sTamp.waitForIdle();
+      const runTamp = sTamp.getRun()!;
+      writeFileSync(path.join(cowSnapshotTreePath(runTamp.workspaceCacheDir!, runTamp.candidateCommit!), "a.svg"), "<svg>later</svg>");
+      const tampApply = sTamp.applyChanges(true);
+      expect(tampApply.ok).toBe(false);
+      expect(tampApply.error).toContain("校验后发生变化");
+      expect(existsSync(path.join(f1Tamper, "a.svg"))).toBe(false);
+
+      // F4 (T02): >512 MiB sparse file same-mtime edit is detected on seal AND drift check blocks overwriting host edit C:
+      for (const mode of ["big", "same"] as const) {
+        const cwd = path.join(temp, `f4-${mode}`);
+        mkdirSync(cwd, { recursive: true });
+        const setBig = (d: string, ch: string, delta = 0) => {
+          const f = path.join(d, "clip.mp4");
+          writeFileSync(f, ch); truncateSync(f, 512 * 1024 * 1024 + 1);
+          utimesSync(f, 1_700_000_000 + delta, 1_700_000_000 + delta);
+        };
+        setBig(cwd, "A");
+        const sBig = new DagScheduler(), bigTools = new Map<string, any>();
+        registerHarnessTools({
+          pi: { registerTool: (t: any) => bigTools.set(t.name, t) }, getScheduler: () => sBig,
+          resolveRepoRoot: () => cwd, resolveTrust: () => true, loadSettings: () => settings,
+        });
+        sBig.startRun({
+          cwd, goal: mode, steps: [{ id: "e", title: "e", goal: "e", mode: "write", review: false }],
+          runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { setBig(workDir, "B", mode === "same" ? 0 : 5); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+        });
+        await sBig.waitForIdle();
+        expect(sBig.getRun()!.status).toBe("ready_to_apply");
+        const ctxBig = { cwd, hasUI: true, ui: { confirm: async () => { setBig(cwd, "C", 0); return true; } } };
+        await bigTools.get("dag_apply")!.execute("p", { action: "preview" }, undefined, undefined, ctxBig);
+        const appRes = (await bigTools.get("dag_apply")!.execute("a", { action: "apply" }, undefined, undefined, ctxBig)).content[0].text as string;
+        expect(appRes).toContain("已中止");
+        const fd = openSync(path.join(cwd, "clip.mp4"), "r");
+        const b = Buffer.alloc(1); readSync(fd, b, 0, 1, 0); closeSync(fd);
+        expect(b.toString()).toBe("C");
+        await sBig.discardRun();
+      }
+
+      // F5 (T05 + T06): scopeDir stages root REQUIRE_HEADER so project fastVerify fails on missing HEADER, legacy hash blocks before confirm, and blind review gets readable abs root SPEC.md + local SPEC.md:
+      const f5Cwd = path.join(temp, "f5");
+      mkdirSync(path.join(f5Cwd, "assets"), { recursive: true });
+      mkdirSync(path.join(f5Cwd, ".omp"), { recursive: true });
+      writeFileSync(path.join(f5Cwd, "REQUIRE_HEADER"), "on");
+      writeFileSync(path.join(f5Cwd, "SPEC.md"), "Root rule 1704\n");
+      writeFileSync(path.join(f5Cwd, "assets", "SPEC.md"), "Local rule 2805\n");
+      writeFileSync(path.join(f5Cwd, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { fastVerifyCommands: [{ id: "hdr", when: ["assets/**/*.txt"], command: "test ! -f REQUIRE_HEADER || grep -q HEADER assets/guide.txt" }] } },
+      }));
+      const sF5Fail = new DagScheduler();
+      sF5Fail.startRun({
+        cwd: f5Cwd, scopeDir: "assets", goal: "scoped missing header",
+        steps: [{ id: "e", title: "e", goal: "e", mode: "write", review: false }],
+        runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "guide.txt"), "body\n"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+      });
+      await sF5Fail.waitForIdle();
+      expect(sF5Fail.getRun()!.status).toBe("failed");
+      await sF5Fail.discardRun();
+
+      // Stale legacy verify hash blocks dag_apply BEFORE ctx.ui.confirm:
+      const sF5Ok = new DagScheduler(), f5Tools = new Map<string, any>();
+      registerHarnessTools({
+        pi: { registerTool: (t: any) => f5Tools.set(t.name, t) }, getScheduler: () => sF5Ok,
+        resolveRepoRoot: () => f5Cwd, resolveTrust: () => true, loadSettings: () => settings,
+      });
+      sF5Ok.startRun({
+        cwd: f5Cwd, scopeDir: "assets", goal: "scoped ok header",
+        steps: [{ id: "e", title: "e", goal: "e", mode: "write", review: false }],
+        runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "guide.txt"), "HEADER\n"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+      });
+      await sF5Ok.waitForIdle();
+      expect(sF5Ok.getRun()!.status).toBe("ready_to_apply");
+      const currentV3Hash = computeVerifyConfigHash(f5Cwd, true, "fast", []);
+      expect(sF5Ok.getRun()!.verifiedConfigHash).toBe(currentV3Hash);
+      const staleDisk = JSON.parse(readFileSync(runStateFilePath(f5Cwd), "utf8"));
+      staleDisk.verifiedConfigHash = "legacy-v2-stale00";
+      writeFileSync(runStateFilePath(f5Cwd), JSON.stringify(staleDisk));
+      let legacyConfirms = 0;
+      const legacyCtx = { cwd: f5Cwd, hasUI: true, ui: { confirm: async () => { legacyConfirms += 1; return true; } } };
+      const legacyBlock = (await f5Tools.get("dag_apply")!.execute("a-leg", { action: "apply" }, undefined, undefined, legacyCtx)).content[0].text as string;
+      expect(legacyBlock).toContain("写回已拦截");
+      expect(legacyConfirms).toBe(0);
+      await sF5Ok.discardRun();
+
+      // T06: blind review on scoped workDir receives readable absolute path to root SPEC.md AND mentions local SPEC.md:
+      let seenReviewPrompt = "";
+      const mockPi = {
+        pi: {
+          createAgentSession: async () => ({
+            session: {
+              messages: [{ role: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nOK" }], usage: { input: 1, output: 1, cost: { total: 0 } } }],
+              setActiveToolsByName: async () => undefined,
+              prompt: async (p: string) => { seenReviewPrompt = p; },
+              dispose: async () => undefined,
+            },
+          }),
+        },
+      };
+      await runBlindReview({
+        pi: mockPi, hostCtx: {}, settings, isProjectTrusted: true, verifyRuns: [],
+        workDir: path.join(f5Cwd, "assets"), repoRoot: f5Cwd,
+        step: { id: "e", title: "e", goal: "edit", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: ["guide.txt"], verifyRuns: [], spentUsd: 0 },
+      });
+      const rootSpecMatch = seenReviewPrompt.match(/Project intent spec: (\S+)/)?.[1] ?? "";
+      expect(path.isAbsolute(rootSpecMatch)).toBe(true);
+      expect(readFileSync(rootSpecMatch, "utf8")).toContain("1704");
+      expect(seenReviewPrompt).toContain("local scope spec also present: SPEC.md");
+
+      // F6 (T04): First-file apply failure on read-only dir leaves touchedAny=false and preserves prior successful undo record for s.txt:
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const f6Cwd = path.join(temp, "f6"), lockedDir = path.join(f6Cwd, "locked");
+        mkdirSync(lockedDir, { recursive: true });
+        writeFileSync(path.join(f6Cwd, "s.txt"), "A");
+        const s1 = new DagScheduler();
+        s1.startRun({
+          cwd: f6Cwd, goal: "one", steps: [{ id: "one", title: "one", goal: "one", mode: "write", review: false }],
+          runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "s.txt"), "B"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+        });
+        await s1.waitForIdle();
+        expect(s1.applyChanges(true).ok).toBe(true);
+        expect(readFileSync(path.join(f6Cwd, "s.txt"), "utf8")).toBe("B");
+
+        const s2 = new DagScheduler();
+        s2.startRun({
+          cwd: f6Cwd, goal: "two", steps: [{ id: "two", title: "two", goal: "two", mode: "write", review: false }],
+          runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "locked", "new.txt"), "B"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+        });
+        await s2.waitForIdle();
+        chmodSync(lockedDir, 0o555);
+        try {
+          const failedApp = s2.applyChanges(true);
+          expect(failedApp.ok).toBe(false);
+          expect(s2.getRun()!.status).toBe("ready_to_apply");
+        } finally { chmodSync(lockedDir, 0o755); }
+        await s2.discardRun();
+        const undone = s2.undoLastApply(f6Cwd);
+        expect(undone.ok).toBe(true);
+        expect(undone.restoredFiles).toEqual(["s.txt"]);
+        expect(readFileSync(path.join(f6Cwd, "s.txt"), "utf8")).toBe("A");
+      }
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(temp, { recursive: true, force: true });
     }
   });
 });

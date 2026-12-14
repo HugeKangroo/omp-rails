@@ -1,5 +1,5 @@
 import { classifyDeliverableArtifacts, type UpstreamDeliverable } from "../core/deliverable.ts";
-import type { RailsSettings, RunState, StepArtifacts, StepDecisionRequest, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
+import type { PendingReviewState, RailsSettings, RunState, StepArtifacts, StepDecisionRequest, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
 import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
@@ -32,10 +32,13 @@ export interface SchedulerRuntime {
     truncated?: boolean; workerOutput?: string; reportPath?: string; reportToc?: readonly string[];
     artifacts?: StepArtifacts; runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
     signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
-  }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean }>;
+  }) => Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean; attemptsUsed?: number }>;
 }
 
-export interface StepGateOutcome { passed: boolean; feedback: string; aborted?: boolean; budgetPaused?: boolean; fatal?: boolean; needsDecision?: StepDecisionRequest; }
+export interface StepGateOutcome {
+  passed: boolean; feedback: string; aborted?: boolean; budgetPaused?: boolean; fatal?: boolean;
+  needsDecision?: StepDecisionRequest; reviewAttemptsUsed?: number; verifiedBeforeReview?: boolean;
+}
 
 export function isStepAbortedOrStopped(step: StepState, signal: AbortSignal): boolean {
   return signal.aborted
@@ -74,11 +77,11 @@ function checkWriteStepConflicts(run: RunState, step: StepState, workDir: string
 
 async function runStepBlindReviewGate(input: {
   run: RunState; runtime: SchedulerRuntime; effectiveSettings: RailsSettings; step: StepState; workDir: string;
-  diffStat: string; diffPatch: string; truncated?: boolean; workerOutput?: string;
+  diffStat: string; diffPatch: string; truncated?: boolean; workerOutput?: string; maxReviewAttempts?: number;
   upstreamDeliverables: readonly UpstreamDeliverable[]; signal: AbortSignal; lane?: AgentLaneCallbacks;
 }): Promise<StepGateOutcome> {
-  const { run, runtime, effectiveSettings, step, workDir, diffStat, diffPatch, truncated, workerOutput, upstreamDeliverables, signal, lane } = input;
-  if (isBudgetExceeded(run)) return { passed: false, feedback: "", budgetPaused: true };
+  const { run, runtime, effectiveSettings, step, workDir, diffStat, diffPatch, truncated, workerOutput, maxReviewAttempts, upstreamDeliverables, signal, lane } = input;
+  if (isBudgetExceeded(run)) return { passed: false, feedback: "", budgetPaused: true, reviewAttemptsUsed: 0 };
   if (workerOutput && workerOutput.trim().length > 8_000) {
     const off = offloadStepSummary(run, step, workerOutput);
     if (off.offloadError) return { passed: false, feedback: `完整报告落盘失败，盲审无法核对截断内容：${off.offloadError}`, fatal: true };
@@ -97,12 +100,12 @@ async function runStepBlindReviewGate(input: {
     : await runBlindReview({
         ...common, pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings,
         launchCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted, verifyRuns: step.verifyRuns,
-        isBudgetExhausted: () => isBudgetExceeded(run), onUsage,
+        maxReviewAttempts, isBudgetExhausted: () => isBudgetExceeded(run), onUsage,
       });
   step.reviewResult = rev.result;
   if (!billed) { step.spentUsd += rev.usage.costUsd; run.spentUsd += rev.usage.costUsd; }
   if (isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
-  if (rev.budgetPaused) return { passed: false, feedback: "", budgetPaused: true };
+  if (rev.budgetPaused) return { passed: false, feedback: "", budgetPaused: true, reviewAttemptsUsed: rev.attemptsUsed ?? 1 };
   if (!rev.result.passed) {
     return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, fatal: rev.infraError === true };
   }
@@ -131,45 +134,86 @@ async function runStepVerifyPhase(
   return null;
 }
 
+const UNCONFIRMED_OPTIONS = ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"];
+const unconfirmedGate = (question: string): StepGateOutcome => ({
+  passed: false, feedback: "", needsDecision: { kind: "unconfirmed_action", question, options: UNCONFIRMED_OPTIONS, askedAt: Date.now() },
+});
+
 export async function verifyAndReviewDeliverableStep(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState,
   workDir: string, workerOutput: string, upstreamDeliverables: readonly UpstreamDeliverable[],
-  readOnlyRepair: boolean, signal: AbortSignal, lane?: AgentLaneCallbacks,
+  readOnlyRepair: boolean, signal: AbortSignal, lane?: AgentLaneCallbacks, pending?: PendingReviewState,
 ): Promise<StepGateOutcome> {
-  step.reviewResult = undefined; step.verifyRuns = [];
+  step.reviewResult = undefined;
+  if (!pending?.verified) step.verifyRuns = [];
   if (step.mode === "read" && step.verify?.length) {
     return { passed: false, feedback: '只读步骤 (mode="read") 禁止执行 Shell verify 命令；请改用 mode="action" 或 "write"。', fatal: true };
   }
   if (!workerOutput.trim()) return { passed: false, feedback: "步骤返回了空内容，未产出有效结论。", fatal: true };
-  let verifiedOutcome = false;
-  if (step.verify?.length) {
+  let verifiedOutcome = Boolean(pending?.verified && step.verifyRuns.length > 0);
+  if (step.verify?.length && !pending?.verified) {
     const failed = await runStepVerifyPhase(run, runtime, step, workDir, [], false, signal, lane);
     if (failed) return readOnlyRepair ? { ...failed, fatal: true } : failed;
-    verifiedOutcome = true;
+    verifiedOutcome = step.verifyRuns.length > 0;
   }
   step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
   if (shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir, repoRoot: run.cwd })) {
-    const revGate = await runStepBlindReviewGate({ run, runtime, effectiveSettings, step, workDir, diffStat: "", diffPatch: "", workerOutput, upstreamDeliverables, signal, lane });
-    if (!revGate.passed) return revGate;
+    const maxReviewAttempts = pending ? Math.max(1, 2 - pending.retriesUsed) : 2;
+    const revGate = await runStepBlindReviewGate({ run, runtime, effectiveSettings, step, workDir, diffStat: "", diffPatch: "", workerOutput, maxReviewAttempts, upstreamDeliverables, signal, lane });
+    if (!revGate.passed) return revGate.budgetPaused ? { ...revGate, verifiedBeforeReview: Boolean(step.verify?.length) } : revGate;
   }
-  if (!verifiedOutcome && step.mode === "action" && step.externalOutcomeUnconfirmed === true) {
-    return {
-      passed: false, feedback: "",
-      needsDecision: {
-        kind: "unconfirmed_action",
-        question: "上一次外部操作在中途中断且结果尚未经自动校验确认，请先核对外部系统实际状态后再决定如何收尾。",
-        options: ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"], askedAt: Date.now(),
-      },
-    };
+  const reviewRes = step.reviewResult as StepReviewResult | undefined;
+  if (!verifiedOutcome && step.mode === "action" && step.lastExternalFailed === true) {
+    if (step.retryable === true) {
+      return { passed: false, feedback: "最近一次外部工具调用返回失败；请先排查并重新成功执行，或调用 need_decision 说明无法完成原因。" };
+    }
+    if (!reviewRes?.passed) {
+      return unconfirmedGate("外部操作调用返回失败且未经自动校验确认成功，请先核对外部系统实际状态后再决定继续、重试或取消。");
+    }
+  }
+  if ((!verifiedOutcome || Boolean(reviewRes?.unverified?.length)) && step.mode === "action" && step.externalOutcomeUnconfirmed === true) {
+    return unconfirmedGate("上一次外部操作在中途中断且结果尚未经自动校验确认，请先核对外部系统实际状态后再决定如何收尾。");
   }
   return { passed: true, feedback: "" };
+}
+
+async function resumePendingWriteReview(
+  run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState,
+  workDir: string, pending: PendingReviewState, upstreamDeliverables: readonly UpstreamDeliverable[],
+  signal: AbortSignal, lane?: AgentLaneCallbacks,
+): Promise<StepGateOutcome> {
+  if (!pending.commitSha || step.commitSha !== pending.commitSha || !isWorkspaceClean(run, workDir, pending.commitSha)) {
+    return { passed: false, fatal: true, feedback: "预算暂停期间工作副本相对已核验快照发生变化，已阻止沿用旧执行说明直接续审；请核对工作区并重新执行步骤。" };
+  }
+  const verifySnap = snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, step.verify);
+  const cleanWt = step.changedFiles.length > 0 ? createInternalWorkspace(run, "clean", pending.commitSha, step.id) : null;
+  const verifyDir = cleanWt?.worktreePath ?? workDir;
+  try {
+    const reviewDiff = step.baseCommit
+      ? buildWorkspacePreview(run, step.baseCommit, pending.commitSha)
+      : { diffStat: "(no tracked file changes)", diffPatch: "(empty diff — zero tracked file modifications)", truncated: false };
+    const revGate = await runStepBlindReviewGate({
+      run, runtime, effectiveSettings, step, workDir: verifyDir, diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch,
+      truncated: reviewDiff.truncated, workerOutput: pending.output, maxReviewAttempts: Math.max(1, 2 - pending.retriesUsed),
+      upstreamDeliverables, signal, lane,
+    });
+    if (!revGate.passed) return revGate.budgetPaused ? { ...revGate, verifiedBeforeReview: true } : revGate;
+    step.verifiedCommitSha = step.commitSha; step.verifiedConfigHash = verifySnap.hash; step.conflictFiles = undefined;
+    return { passed: true, feedback: "" };
+  } finally {
+    if (cleanWt) removeWorkspaceHandle(run, cleanWt.stageRoot ?? cleanWt.worktreePath, cleanWt.branchName);
+  }
 }
 
 export async function verifyAndReviewWriteStep(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState,
   workDir: string, baselineIgnored: ReadonlySet<string>, preConflictFps: ReadonlyMap<string, FileFingerprint>,
   workerOutput: string, upstreamDeliverables: readonly UpstreamDeliverable[], signal: AbortSignal, lane?: AgentLaneCallbacks,
+  pending?: PendingReviewState,
 ): Promise<StepGateOutcome> {
+  if (pending?.verified) {
+    return resumePendingWriteReview(run, runtime, effectiveSettings, step, workDir, pending, upstreamDeliverables, signal, lane);
+  }
   step.reviewResult = undefined; step.verifyRuns = []; step.verifiedCommitSha = undefined;
   const conflictFeedback = checkWriteStepConflicts(run, step, workDir, preConflictFps);
   if (conflictFeedback) return { passed: false, feedback: conflictFeedback };
@@ -215,7 +259,7 @@ export async function verifyAndReviewWriteStep(
         run, runtime, effectiveSettings, step, workDir: verifyDir, diffStat: reviewDiff.diffStat, diffPatch: reviewDiff.diffPatch,
         truncated: reviewDiff.truncated, workerOutput, upstreamDeliverables, signal, lane,
       });
-      if (!revGate.passed) return revGate;
+      if (!revGate.passed) return revGate.budgetPaused ? { ...revGate, verifiedBeforeReview: true } : revGate;
       reviewPassed = true;
     }
     if (changedFiles.length === 0 && !committed.isMergeCommit && !workerOutput.trim() && step.verifyRuns.length === 0 && !reviewPassed) {

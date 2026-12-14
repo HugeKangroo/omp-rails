@@ -1,5 +1,7 @@
+import path from "node:path";
 import { formatUpstreamDeliverable, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath } from "../core/doc-governance.ts";
+import { safeRealpath } from "../core/paths.ts";
 import { getRigorPolicy, modelSupportsImage, normalizeModelSpec, resolveExplicitModelSpec, resolveModelSpec } from "../core/settings.ts";
 import type { RailsSettings, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
@@ -96,7 +98,7 @@ export interface RunBlindReviewInput {
   isProjectTrusted: boolean; diffStat?: string; diffPatch?: string; truncated?: boolean;
   workerOutput?: string; reportPath?: string; reportToc?: readonly string[]; artifacts?: StepArtifacts;
   runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
-  verifyRuns: readonly StepVerifyEntry[]; remainingBudgetUsd?: number; isBudgetExhausted?: () => boolean;
+  verifyRuns: readonly StepVerifyEntry[]; maxReviewAttempts?: number; remainingBudgetUsd?: number; isBudgetExhausted?: () => boolean;
   onUsage?: (usage: UsageSummary) => void; signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }
 
@@ -144,7 +146,7 @@ export function buildBlindReviewGoal(input: {
   diffStat?: string; diffPatch?: string; truncated?: boolean; workerOutput?: string; reportPath?: string;
   reportToc?: readonly string[]; artifacts?: StepArtifacts; visionCapable?: boolean;
   runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
-  specPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
+  specPath?: string | null; localSpecPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
 }): string {
   const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
   const sections = [
@@ -159,7 +161,10 @@ export function buildBlindReviewGoal(input: {
       `Upstream completed deliverables & open gaps (cross-check consistency; read cited full reports when verifying numbers/claims, and preserve unresolved upstream gaps under UNVERIFIED:):\n${input.upstreamDeliverables.map(formatUpstreamDeliverable).join("\n\n")}`,
     );
   }
-  if (input.specPath) sections.push(`Project intent spec: ${input.specPath} — if this deliverable affects project goals or user-visible behavior, \`read\` it (if indexed, only global invariants + relevant docs/spec/*.md) and verify alignment.`);
+  if (input.specPath) {
+    const extra = input.localSpecPath ? ` (local scope spec also present: ${input.localSpecPath} — \`read\` both)` : "";
+    sections.push(`Project intent spec: ${input.specPath}${extra} — if this deliverable affects project goals or user-visible behavior, \`read\` it (if indexed, only global invariants + relevant docs/spec/*.md) and verify alignment.`);
+  }
   if (input.step.acceptance?.length) {
     sections.push(`Acceptance criteria (verify every item against the deliverable and workspace files; FAIL if any required item is unmet):\n- ${input.step.acceptance.join("\n- ")}`);
   } else {
@@ -170,7 +175,7 @@ export function buildBlindReviewGoal(input: {
     sections.push(`Confirmed human decisions during this step (verify the deliverable honors them):\n${qa}`);
   }
   if (input.step.priorReceipt?.trim()) {
-    sections.push(`Captured external execution receipt & prior step output (entries prefixed [assistant-summary] are worker prose, NOT raw tool receipts; FAIL if claims lack real tool evidence):\n~~~~\n${input.step.priorReceipt.trim().slice(0, 4_000)}\n~~~~`);
+    sections.push(`Captured external execution receipt & prior step output (entries prefixed [assistant-summary] are worker prose, NOT raw tool receipts; FAIL if claims lack real tool evidence):\n~~~~\n${input.step.priorReceipt.trim().slice(0, 5_800)}\n~~~~`);
   }
   appendDeliverableReviewSections(sections, { ...input, hasDiff });
   sections.push(
@@ -210,8 +215,16 @@ function appendUninspectedArtifactNotes(
   if (merged.length > 0) result.unverified = merged;
 }
 
-export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean }> {
-  const specPath = findProjectSpecPath(input.workDir) ?? (input.repoRoot !== input.workDir ? findProjectSpecPath(input.repoRoot) : null);
+function resolveReviewSpecPaths(workDir: string, repoRoot: string): { specPath: string | null; localSpecPath: string | null } {
+  const localSpec = findProjectSpecPath(workDir);
+  const rootSpecRel = repoRoot !== workDir ? findProjectSpecPath(repoRoot) : null;
+  const rootSpecAbs = rootSpecRel ? path.join(repoRoot, rootSpecRel) : null;
+  const sameSpec = Boolean(localSpec && rootSpecAbs && safeRealpath(path.join(workDir, localSpec)) === safeRealpath(rootSpecAbs));
+  return { specPath: rootSpecAbs ?? localSpec, localSpecPath: rootSpecAbs && localSpec && !sameSpec ? localSpec : null };
+}
+
+export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean; attemptsUsed?: number }> {
+  const { specPath, localSpecPath } = resolveReviewSpecPaths(input.workDir, input.repoRoot);
   const reviewerSpec = await resolveNativeAgentSpec({ pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: "reviewer", projectOnly: true });
   const rawCustomModel = reviewerSpec && reviewerSpec.source !== "bundled" ? (Array.isArray(reviewerSpec.model) ? reviewerSpec.model[0] : reviewerSpec.model) : undefined;
   const routing = selectBlindReviewModelSpec({
@@ -220,14 +233,17 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
   });
   const reviewStep: StepState = {
     id: `${input.step.id}-review`, title: `${input.step.title} 独立复核`,
-    goal: buildBlindReviewGoal({ ...input, specPath, visionCapable: routing.visionCapable }),
+    goal: buildBlindReviewGoal({ ...input, specPath, localSpecPath, visionCapable: routing.visionCapable }),
     mode: "read", dependsOn: [], join: "all", agent: "reviewer",
     ...(routing.modelSpec ? { model: routing.modelSpec } : {}),
     instructions: "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, visual artifacts, and any file diffs directly against the deliverable and workspace files. Never fake-PASS uninspected visual/media qualities; list them under UNVERIFIED:.",
     status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
   const totalUsage: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+  const maxAttempts = Math.max(1, input.maxReviewAttempts ?? 2);
+  let attemptsUsed = 0;
   const execReview = async (step: StepState) => {
+    attemptsUsed += 1;
     const out = await executeStepTurn({
       pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step, workDir: input.workDir,
       repoRoot: input.repoRoot, launchCwd: input.launchCwd, isProjectTrusted: input.isProjectTrusted,
@@ -240,23 +256,24 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<{ resu
   };
   let turn = await execReview(reviewStep);
   if (turn.outcome !== "done") {
-    return { result: { passed: false, verdict: `独立复核未完成 (${turn.outcome})`, issues: [turn.error ?? `Review ended with ${turn.outcome}`] }, usage: totalUsage, infraError: true };
+    return { result: { passed: false, verdict: `独立复核未完成 (${turn.outcome})`, issues: [turn.error ?? `Review ended with ${turn.outcome}`] }, usage: totalUsage, infraError: true, attemptsUsed };
   }
   let result = parseBlindReviewVerdict(turn.assistantText);
   if (isMalformedReviewVerdict(result) && !input.signal?.aborted) {
+    if (attemptsUsed >= maxAttempts) return { result, usage: totalUsage, infraError: true, attemptsUsed };
     const exhausted = input.isBudgetExhausted ? input.isBudgetExhausted() : (input.remainingBudgetUsd !== undefined && totalUsage.costUsd >= input.remainingBudgetUsd);
-    if (exhausted) return { result, usage: totalUsage, budgetPaused: true };
+    if (exhausted) return { result, usage: totalUsage, budgetPaused: true, attemptsUsed };
     const retry = await execReview({
       ...reviewStep,
       goal: `${reviewStep.goal}\n\nIMPORTANT: Your previous review response was empty or contained contradictory PASS/FAIL lines. Output exactly one clean verdict starting with "VERDICT: PASS" or "VERDICT: FAIL".`,
     });
     if (retry.outcome !== "done") {
-      return { result: { passed: false, verdict: `独立复核重试未完成 (${retry.outcome})`, issues: [retry.error ?? `Review retry ended with ${retry.outcome}`] }, usage: totalUsage, infraError: true };
+      return { result: { passed: false, verdict: `独立复核重试未完成 (${retry.outcome})`, issues: [retry.error ?? `Review retry ended with ${retry.outcome}`] }, usage: totalUsage, infraError: true, attemptsUsed };
     }
     turn = retry;
     result = parseBlindReviewVerdict(retry.assistantText);
-    if (isMalformedReviewVerdict(result)) return { result, usage: totalUsage, infraError: true };
+    if (isMalformedReviewVerdict(result)) return { result, usage: totalUsage, infraError: true, attemptsUsed };
   }
   appendUninspectedArtifactNotes(result, input.artifacts, routing.visionCapable, turn.readPaths);
-  return { result, usage: totalUsage };
+  return { result, usage: totalUsage, attemptsUsed };
 }

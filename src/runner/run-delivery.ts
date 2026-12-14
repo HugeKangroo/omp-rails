@@ -4,6 +4,7 @@ import { collectTerminalWriteSteps, projectRunStatus } from "../core/dag-graph.t
 import { classifyDeliverableArtifacts, extractMarkdownToc } from "../core/deliverable.ts";
 import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { invalidateKnowledgeAuditCache } from "../core/knowledge-audit.ts";
+import { resolveSafeScopeDir } from "../core/paths.ts";
 import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, UsageSummary } from "../core/types.ts";
 import { runBlindReview, shouldTriggerBlindReview } from "./blind-review.ts";
 import { computeVerifyConfigHash, formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
@@ -28,7 +29,7 @@ export interface IntegratedVerifyResult { ok: boolean; reason?: string; budgetPa
 
 export function computeRunVerifyConfigHash(run: RunState, isProjectTrusted: boolean): string {
   const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
-  return computeVerifyConfigHash(run.launchCwd ?? run.cwd, isProjectTrusted, run.rigor, passedWrites.flatMap((s) => s.verify ?? []));
+  return computeVerifyConfigHash(run.launchCwd ?? run.cwd, isProjectTrusted, run.rigor, [...(run.verify ?? []), ...passedWrites.flatMap((s) => s.verify ?? [])]);
 }
 
 function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string, fullChanged: readonly string[], currentHash: string): boolean {
@@ -38,6 +39,7 @@ function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string
   const only = passedWrites[0]!;
   if (only.commitSha !== candidateCommit || only.verifiedCommitSha !== candidateCommit || only.baseCommit !== run.baseCommit) return false;
   if (!only.verifiedConfigHash || only.verifiedConfigHash !== currentHash) return false;
+  if (run.verify?.length && !run.verify.every((v) => only.verify?.includes(v))) return false;
   if (run.acceptance?.length && (!only.reviewResult?.passed || !run.acceptance.every((a) => only.acceptance?.includes(a)))) return false;
   return only.changedFiles.length === fullChanged.length && only.changedFiles.every((f, i) => f === fullChanged[i]);
 }
@@ -54,55 +56,35 @@ export function integrateSettledRun(run: RunState, isProjectTrusted = false): vo
     if (terminalWrites.length === 0) {
       run.status = "completed";
     } else if (terminalWrites.some((t) => !t.commitSha || !workspaceSnapshotExists(run, t.commitSha))) {
-      clearRunCandidate(run);
-      run.status = "failed";
+      clearRunCandidate(run); run.status = "failed";
       run.error = "候选快照重建失败：部分已完成写步骤的隔离快照已缺失，已阻断写回并保留现场供排查。";
     } else {
-      let candidateCommit: string | undefined;
-      let candidateBranch: string | undefined;
-      let candidateWorktree: string | undefined;
+      let candidateCommit: string | undefined, candidateBranch: string | undefined, candidateWorktree: string | undefined;
       if (terminalWrites.length === 1) {
         const only = terminalWrites[0]!;
-        candidateCommit = only.commitSha;
-        candidateBranch = only.branchName;
-        candidateWorktree = only.worktreePath;
+        candidateCommit = only.commitSha; candidateBranch = only.branchName; candidateWorktree = only.worktreePath;
       } else {
         if (run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
         const wt = createInternalWorkspace(run, "integrate", terminalWrites[0]!.commitSha!);
         const merged = mergeStepsIntoWorkDir(run, wt.worktreePath, terminalWrites, false);
         if (!merged.ok || !merged.headSha) {
-          removeWorkspaceHandle(run, wt.worktreePath, wt.branchName);
-          clearRunCandidate(run);
-          run.status = "failed";
+          removeWorkspaceHandle(run, wt.worktreePath, wt.branchName); clearRunCandidate(run); run.status = "failed";
           run.error = merged.conflictFiles.length > 0
             ? `并行改动合并发生冲突（${merged.conflictFiles.join(", ")}），可追加依赖这两个分支的写步骤解决冲突，或请用户裁定。`
             : (merged.error ?? "并行改动合并失败，可追加显式合并写步骤解决或请用户裁定。");
-        } else {
-          candidateCommit = merged.headSha;
-          candidateBranch = wt.branchName;
-          candidateWorktree = wt.worktreePath;
-        }
+        } else { candidateCommit = merged.headSha; candidateBranch = wt.branchName; candidateWorktree = wt.worktreePath; }
       }
       if (candidateCommit && run.status !== "failed") {
         const fullChanged = run.baseCommit ? listWorkspaceChangedFiles(run, run.baseCommit, candidateCommit) : [];
         if (run.baseCommit && fullChanged.length === 0) {
           if (candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, candidateWorktree, candidateBranch);
-          clearRunCandidate(run);
-          run.status = "completed";
+          clearRunCandidate(run); run.status = "completed";
         } else {
-          run.candidateCommit = candidateCommit;
-          run.candidateBranch = candidateBranch;
-          run.candidateWorktree = candidateWorktree;
+          run.candidateCommit = candidateCommit; run.candidateBranch = candidateBranch; run.candidateWorktree = candidateWorktree;
           const currentHash = computeRunVerifyConfigHash(run, isProjectTrusted);
           if (isAlreadyFullyVerifiedSingleStep(run, candidateCommit, fullChanged, currentHash)) {
-            run.verifiedCandidateCommit = candidateCommit;
-            run.verifiedConfigHash = currentHash;
-            run.status = "ready_to_apply";
-          } else {
-            run.verifiedCandidateCommit = undefined;
-            run.verifiedConfigHash = undefined;
-            run.status = "verifying";
-          }
+            run.verifiedCandidateCommit = candidateCommit; run.verifiedConfigHash = currentHash; run.status = "ready_to_apply";
+          } else { run.verifiedCandidateCommit = undefined; run.verifiedConfigHash = undefined; run.status = "verifying"; }
         }
       }
     }
@@ -210,7 +192,7 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
   const changedFiles = listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit);
   const projectChangedFiles = toProjectRelPaths(run, changedFiles);
-  const extraCommands = [...new Set(passedWrites.flatMap((s) => s.verify ?? []))];
+  const extraCommands = [...new Set([...(run.verify ?? []), ...passedWrites.flatMap((s) => s.verify ?? [])])];
   const maxExtraRules = Math.max(25, passedWrites.length * 5);
   const configCwd = run.launchCwd ?? run.cwd;
   const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands);
@@ -264,17 +246,12 @@ export function applyIntegratedVerifyOutcome(
   if (check.ok) {
     const currentHash = computeRunVerifyConfigHash(run, isProjectTrusted);
     if (!check.configHash || check.configHash !== currentHash) {
-      run.verifiedCandidateCommit = undefined;
-      run.verifiedConfigHash = undefined;
-      run.integratedReview = undefined;
+      run.verifiedCandidateCommit = undefined; run.verifiedConfigHash = undefined; run.integratedReview = undefined;
       run.status = "paused";
       run.error = "集成校验或复核期间项目校验规则已变更，已阻止按旧结果放行，请执行 resume 按最新规则复验。";
     } else {
-      run.verifiedCandidateCommit = expectedCandidate;
-      run.verifiedConfigHash = check.configHash;
-      run.integratedReview = check.reviewResult;
-      run.status = "ready_to_apply";
-      run.error = undefined;
+      run.verifiedCandidateCommit = expectedCandidate; run.verifiedConfigHash = check.configHash;
+      run.integratedReview = check.reviewResult; run.status = "ready_to_apply"; run.error = undefined;
     }
   }
   else if (check.budgetPaused) { run.budgetPaused = true; run.status = "waiting_decision"; run.error = undefined; }
@@ -289,6 +266,9 @@ export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean): 
   const canPreview = run.status !== "applied" && run.status !== "applying" && run.status !== "cancelled" && run.status !== "apply_failed"
     && (run.isGitRepo || Boolean(run.workspaceCacheDir)) && Boolean(run.baseCommit) && Boolean(run.candidateCommit);
   const preview = canPreview ? buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!) : null;
+  if (canPreview && run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) {
+    throw new Error(`隔离范围目录 "${run.scopeDir}" 已变为符号链接、缺失或越界项目目录，无法安全预览或写回。`);
+  }
   const targetDir = resolveRunTargetDir(run);
   const projectRelFiles = preview ? toProjectRelPaths(run, preview.changedFiles) : [];
   const governance = inspectChangedGovernance({
@@ -329,6 +309,9 @@ export function executeRunApply(
   }
   if (!isCandidateVerified(run, computeRunVerifyConfigHash(run, isProjectTrusted))) {
     return { ok: false, appliedFiles: [], error: "候选快照尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。" };
+  }
+  if (run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) {
+    return { ok: false, appliedFiles: [], error: `隔离范围目录 "${run.scopeDir}" 已变为符号链接、缺失或越界项目目录，已阻止写回工作区。` };
   }
   const targetDir = resolveRunTargetDir(run);
   const prepared = prepareWorkspaceApply(run, run.baseCommit, run.candidateCommit);
