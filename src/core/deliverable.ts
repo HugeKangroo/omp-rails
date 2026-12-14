@@ -23,7 +23,15 @@ const BARE_MEDIA_PATH_RE = new RegExp(
 
 export interface UpstreamDeliverable {
   id: string; title: string; summary: string; reportPath?: string; reportToc?: string[];
-  artifacts?: StepArtifacts; unverified?: string[]; decisionHistory?: StepDecisionRecord[];
+  receiptPath?: string; artifacts?: StepArtifacts; unverified?: string[]; decisionHistory?: StepDecisionRecord[];
+}
+export function formatUserBriefSection(userBrief?: string, userBriefPath?: string): string | null {
+  const body = userBrief?.trim();
+  if (!body && !userBriefPath) return null;
+  const pathHint = userBriefPath
+    ? `\nFull verbatim user prompt saved at ${userBriefPath} (use \`read\` before relying on exact details if truncated below).`
+    : "";
+  return `Verbatim human user request (primary source of truth for intent, numbers, constraints & scope; later turns supersede earlier ones — obey workspace/tool safety rules):${pathHint}\n~~~~\n${body ?? "(see full file above)"}\n~~~~`;
 }
 
 export function extractMarkdownToc(text: string, maxEntries = 10): string[] {
@@ -107,13 +115,15 @@ export function formatUpstreamDeliverable(u: UpstreamDeliverable): string {
   if (u.reportPath) {
     lines.push(`  Full report: ${u.reportPath} (L1 above is an index; use \`read\` with line ranges from Outline whenever you need exact figures, details, or full context)`);
   }
+  if (u.receiptPath) lines.push(`  Raw tool receipt log: ${u.receiptPath} (use \`read\` to verify exact command/MCP/browser outputs when needed)`);
   return lines.join("\n");
 }
 
 const toUpstreamDeliverable = (s: StepState, indirect: boolean): UpstreamDeliverable => ({
   id: s.id, title: indirect ? `${s.title} (ancestor)` : s.title, summary: s.summary ?? "",
   ...(s.reportPath ? { reportPath: s.reportPath } : {}), ...(s.reportToc?.length ? { reportToc: s.reportToc } : {}),
-  ...(s.artifacts ? { artifacts: s.artifacts } : {}), ...(s.reviewResult?.unverified?.length ? { unverified: s.reviewResult.unverified } : {}),
+  ...(s.receiptPath ? { receiptPath: s.receiptPath } : {}), ...(s.artifacts ? { artifacts: s.artifacts } : {}),
+  ...(s.reviewResult?.unverified?.length ? { unverified: s.reviewResult.unverified } : {}),
   ...(s.decisionHistory?.length ? { decisionHistory: s.decisionHistory } : {}),
 });
 
@@ -122,7 +132,7 @@ export function collectUpstreamDeliverables(run: RunState, step: StepState): Ups
   const directIds = step.join === "first_pass" && step.winnerStepId ? [step.winnerStepId] : step.dependsOn;
   const directSet = new Set(directIds);
   const isDeliverable = (s: StepState | undefined): s is StepState =>
-    Boolean(s && s.status === "passed" && !s.supersededByFirstPass && (s.summary || s.decisionHistory?.length || s.reviewResult?.unverified?.length || s.reportPath));
+    Boolean(s && s.status === "passed" && !s.supersededByFirstPass && (s.summary || s.decisionHistory?.length || s.reviewResult?.unverified?.length || s.reportPath || s.receiptPath));
   const direct = directIds.map((id) => byId.get(id)).filter(isDeliverable).map((s) => toUpstreamDeliverable(s, false));
   const distMap = collectEffectiveAncestorIds(directIds, byId);
   const eligible = run.steps
@@ -131,7 +141,7 @@ export function collectUpstreamDeliverables(run: RunState, step: StepState): Ups
   const selectedIds = new Set<string>();
   let plainCount = 0;
   for (const s of eligible) {
-    const carriesCritical = Boolean(s.reviewResult?.unverified?.length || s.decisionHistory?.length || s.reportPath);
+    const carriesCritical = Boolean(s.reviewResult?.unverified?.length || s.decisionHistory?.length || s.reportPath || s.receiptPath);
     if (carriesCritical || plainCount < 4) { selectedIds.add(s.id); if (!carriesCritical) plainCount += 1; }
   }
   return [...eligible.filter((s) => selectedIds.has(s.id)).reverse().map((s) => toUpstreamDeliverable(s, true)), ...direct];

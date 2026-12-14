@@ -344,6 +344,8 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
   let reviewToolNames: string[] = [];
   let childSysPrompt = "";
   let reviewSysPrompt = "";
+  let childSawUserBrief = false;
+  let reviewSawUserBrief = false;
   let previewTurnNeedsSameTurnApply = false;
 
   await runOmpScenario({
@@ -363,6 +365,9 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       const last = msgs.at(-1);
       if (isBlindReviewSession(msgs)) {
         sawReview = true;
+        if (msgs.map(msgText).join("\n").includes("Verbatim human user request") && msgs.map(msgText).join("\n").includes("帮我生成 result.txt")) {
+          reviewSawUserBrief = true;
+        }
         if (reviewToolNames.length === 0) {
           reviewToolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
           reviewSysPrompt = msgText(msgs[0] ?? {});
@@ -370,6 +375,9 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         return sseText("VERDICT: PASS\nVerified result.txt and AGENTS.md cleanly.");
       }
       if (isChildSession(msgs)) {
+        if (msgs.map(msgText).join("\n").includes("Verbatim human user request") && msgs.map(msgText).join("\n").includes("帮我生成 result.txt")) {
+          childSawUserBrief = true;
+        }
         if (childToolNames.length === 0) {
           childToolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
           childSysPrompt = msgText(msgs[0] ?? {});
@@ -490,6 +498,8 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
       assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
       assert.equal(sawReview, true, "blind review must trigger on balanced rigor when AGENTS.md changes");
+      assert.equal(childSawUserBrief, true, "child worker must receive verbatim human user request");
+      assert.equal(reviewSawUserBrief, true, "zero-history blind review must receive verbatim human user request");
 
       writeFileSync(path.join(cwd, "result.txt"), "human edit\n");
       const driftUndoSettled = waitForNext((e) => e.type === "session_settled", "drift-undo settled");
@@ -597,6 +607,7 @@ async function scenario3ParallelMerge(): Promise<void> {
 // Scenario 4: Dynamic append-only extend after read-only investigate step -> unattended auto-apply.
 async function scenario4DynamicExtend(): Promise<void> {
   let confirmCalls = 0;
+  let extendedSawFollowUpBrief = false;
   await runOmpScenario({
     name: "s4-extend",
     mode: "assist",
@@ -609,6 +620,10 @@ async function scenario4DynamicExtend(): Promise<void> {
       if (isChildSession(msgs)) {
         if (last?.role === "tool") return sseText("Extended step finished.");
         if (msgText(msgs[0] ?? {}).includes("mode: read")) return sseText("Found target file README.md.");
+        const all = msgs.map(msgText).join("\n");
+        if (all.includes("先调研") && all.includes("Follow-up user input") && all.includes("追加实现步骤")) {
+          extendedSawFollowUpBrief = true;
+        }
         return sseToolCall("ce", "write", { path: "extended.txt", content: "from-extend\n" });
       }
       if (isBgWakeup(last)) return sseText("收到后台进度通知。");
@@ -647,6 +662,7 @@ async function scenario4DynamicExtend(): Promise<void> {
         }, "extended step auto-applied"),
       ]);
       assert.equal(confirmCalls, 0, "extended write step must auto-apply with 0 confirm modals");
+      assert.equal(extendedSawFollowUpBrief, true, "extended step must receive both initial & follow-up verbatim user brief");
       assert.equal(readFileSync(path.join(cwd, "extended.txt"), "utf8"), "from-extend\n");
     },
   });

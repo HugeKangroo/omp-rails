@@ -16,7 +16,7 @@ export interface BudgetAnswerOptions { budgetDecision?: "stop" | "continue" | "k
 
 export interface StartRunInput {
   cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string;
-  acceptance?: readonly string[]; verify?: readonly string[]; template?: TemplateName;
+  acceptance?: readonly string[]; verify?: readonly string[]; template?: TemplateName; humanPrompts?: readonly string[];
   applyMode?: ApplyMode; authorizedSensitive?: readonly string[]; steps: StepInput[]; runtime: SchedulerRuntime;
 }
 export class DagScheduler {
@@ -77,18 +77,18 @@ export class DagScheduler {
       const runId = `run-${randomUUID().slice(0, 8)}`, ws = initializeRunWorkspace(probe, runId, needsWrite);
       const created = store.createInitialRunState({
         runId, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
-        scopeDir: probe.scopeRel, ...ws, applyMode: input.applyMode, authorizedSensitive: input.authorizedSensitive,
+        scopeDir: probe.scopeRel, ...ws, applyMode: input.applyMode, authorizedSensitive: input.authorizedSensitive, humanPrompts: input.humanPrompts,
         goal: input.goal, context: input.context, acceptance: input.acceptance, verify: input.verify,
         template: input.template, steps: input.steps, settings: input.runtime.settings,
       });
       try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true }); }
-      catch (err) { this.run = prior; cleanupRunWorkspaces(created, []); throw err; }
+      catch (err) { this.run = prior; store.cleanupPriorRunArtifacts(created); throw err; }
       return created;
     });
     store.cleanupPriorRunArtifacts(prior); this.kickSchedule(); return nextRun;
   }
 
-  extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime, extraAuthorizedSensitive?: readonly string[]): RunState {
+  extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime, extraAuthorizedSensitive?: readonly string[], extraHumanPrompts?: readonly string[]): RunState {
     this.refreshIdleRun();
     const run = store.assertRunMutable(this.run, "追加步骤", false);
     this.assertNotOwnedElsewhere(run, "追加步骤");
@@ -97,7 +97,7 @@ export class DagScheduler {
     if (additions.some((s) => s.mode === "write")) ensureRunWorkspaceBaseline(run);
     if (runtime) this.runtime = runtime;
     if (extraAuthorizedSensitive?.length) run.authorizedSensitive = [...new Set([...(run.authorizedSensitive ?? []), ...extraAuthorizedSensitive])];
-    store.appendExtendedSteps(run, additions);
+    store.appendExtendedSteps(run, additions, extraHumanPrompts);
     this.persist(); this.verifyAbort?.abort(); this.kickSchedule();
     return run;
   }

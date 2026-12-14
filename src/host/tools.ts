@@ -151,6 +151,7 @@ function formatStepDetail(run: RunState, step: StepState): string {
   if (step.decision) lines.push(`decision: ${step.decision.question}${step.decision.options?.length ? ` | options=[${step.decision.options.join(" | ")}]` : ""}`);
   if (step.conflictFiles?.length) lines.push(`conflicts: ${step.conflictFiles.join(", ")}`);
   if (step.reportPath) lines.push(`reportPath: ${step.reportPath}`);
+  if (step.receiptPath) lines.push(`receiptPath: ${step.receiptPath}`);
   if (step.reportToc?.length) lines.push(`reportToc:\n- ${step.reportToc.join("\n- ")}`);
   if (step.error) lines.push(`error: ${step.error}`);
   if (step.summary) lines.push(`summary:\n${step.summary}`);
@@ -208,10 +209,10 @@ function buildDagRunTool(
               acceptance: opt.acceptance, verify: opt.verify, branches: opt.branches, branchMode: opt.branchMode, retryable: opt.retryable,
             });
         const applyMode: ApplyMode = ctx?.hasUI === true && isTrusted && opt.applyModeOpt !== "confirm" ? "auto" : "confirm";
-        const authorizedSensitive = extractAuthorizedSensitiveScopes(deps.consumeHumanPrompts?.() ?? []);
+        const humanPrompts = deps.consumeHumanPrompts?.() ?? [], authorizedSensitive = extractAuthorizedSensitiveScopes(humanPrompts);
         const run = deps.getScheduler(cwd).startRun({
           cwd, launchCwd: cwd, scopeDir: opt.scopeDir, goal: opt.goal, context: opt.context, acceptance: opt.acceptance,
-          ...(planVerify ? { verify: planVerify } : {}), template, applyMode, authorizedSensitive, steps,
+          ...(planVerify ? { verify: planVerify } : {}), template, applyMode, authorizedSensitive, humanPrompts, steps,
           runtime: buildRuntime(deps, ctx, settings, isTrusted, decisionTurns),
         });
         const asyncHint = run.status === "running" || run.status === "verifying" ? "\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。" : "";
@@ -315,8 +316,8 @@ function buildDagControlTool(
         if (action === "extend") {
           const parsed = parseStepsParam(params?.steps);
           if (!parsed.steps) return textResult(`错误：${parsed.error ?? "action='extend' 必须提供至少 1 个新步骤 steps。"}`);
-          const extraAuth = extractAuthorizedSensitiveScopes(deps.consumeHumanPrompts?.() ?? []);
-          const run = scheduler.extendRun(parsed.steps, buildRuntime(deps, ctx, settings, isTrusted, decisionTurns), extraAuth);
+          const extraPrompts = deps.consumeHumanPrompts?.() ?? [], extraAuth = extractAuthorizedSensitiveScopes(extraPrompts);
+          const run = scheduler.extendRun(parsed.steps, buildRuntime(deps, ctx, settings, isTrusted, decisionTurns), extraAuth, extraPrompts);
           syncHostStatusUi(ctx, settings.mode, run);
           const wait = run.status === "running" || run.status === "verifying" ? "并继续调度（请结束本轮等待自动唤醒，切勿轮询）" : `（当前状态：${run.status}）`;
           return textResult(`已追加 ${parsed.steps.length} 个下游步骤${wait}。\n${formatCompactStatus(run)}`);

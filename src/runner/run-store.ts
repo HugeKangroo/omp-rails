@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { extractMarkdownToc } from "../core/deliverable.ts";
 import { hasSymlinkAncestor, isProtectedRepoRelPath, safeLstat } from "../core/paths.ts";
@@ -15,7 +15,7 @@ export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun,
   RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
 } from "./run-lock.ts";
-const MAX_SUMMARY_CHARS = 600;
+const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_CHARS = 1_200;
 export const MAX_BUDGET_CAP_USD = 1_000;
 export const STOP_ANSWER_RE = /(?:停止|停下|不继续|不用继续|不要加钱|不加钱|别加钱|不提高|不同意|拒绝|取消|算了|保留已完成|stop|cancel|abort|decline|reject|don'?t\s+continue|\bno\b)/i;
 const NEGATED_STOP_RE = /(?:不要|别|不用|不必|无须|切勿|do\s*not|don'?t)\s*(?:停止|停下|取消|放弃|中止|stop|cancel|abort)|\bno\s+problem\b/i;
@@ -54,6 +54,21 @@ export function offloadMarkdownReport(
     const toc = extractMarkdownToc(text);
     return { reportPath: abs, ...(toc.length > 0 ? { reportToc: toc } : {}) };
   } catch (err) { return { offloadError: `无法写入完整报告 (${abs}): ${err instanceof Error ? err.message : String(err)}` }; }
+}
+export function applyUserBrief(run: RunState, humanPrompts?: readonly string[]): void {
+  const fresh = (humanPrompts ?? []).map((p) => p.trim()).filter(Boolean);
+  if (fresh.length === 0) return;
+  const block = fresh.length === 1 ? fresh[0]! : fresh.map((p, i) => `[${i + 1}] ${p}`).join("\n\n");
+  let prev = "";
+  if (run.userBriefPath && existsSync(run.userBriefPath)) {
+    try { prev = readFileSync(run.userBriefPath, "utf8").trim(); } catch { prev = run.userBrief?.trim() ?? ""; }
+  } else prev = run.userBrief?.trim() ?? "";
+  const combined = prev ? `${prev}\n\n--- Follow-up user input ---\n${block}` : block;
+  const off = offloadMarkdownReport(run.cwd, run.runId, "user-brief", combined, MAX_USER_BRIEF_CHARS);
+  if (off.reportPath) {
+    run.userBriefPath = off.reportPath;
+    run.userBrief = `${combined.slice(0, 600)}\n…(omitted ${combined.length - MAX_USER_BRIEF_CHARS} chars; read full verbatim file above)…\n${combined.slice(-600)}`;
+  } else { run.userBriefPath = undefined; run.userBrief = combined.slice(0, MAX_USER_BRIEF_CHARS); }
 }
 export function offloadStepSummary(run: RunState, step: StepState, text: string): { summary: string; offloadError?: string } {
   step.reportPath = undefined; step.reportToc = undefined;
@@ -98,11 +113,11 @@ export function createInitialRunState(params: {
   runId?: string; repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
   workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
   goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[];
-  template?: TemplateName; applyMode?: ApplyMode; authorizedSensitive?: readonly string[];
+  template?: TemplateName; applyMode?: ApplyMode; authorizedSensitive?: readonly string[]; humanPrompts?: readonly string[];
   steps: readonly StepInput[]; settings: RailsSettings;
 }): RunState {
   const now = Date.now(), planAcc = params.acceptance?.map((a) => a.trim()).filter(Boolean), planVer = params.verify?.map((v) => v.trim()).filter(Boolean);
-  return {
+  const run: RunState = {
     schemaVersion: RUN_SCHEMA_VERSION, revision: 0, ownerPid: process.pid,
     runId: params.runId ?? `run-${randomUUID().slice(0, 8)}`, cwd: params.repoRoot, launchCwd: params.launchCwd, goal: params.goal.trim(),
     ...(params.context?.trim() ? { context: params.context.trim() } : {}), ...(planAcc?.length ? { acceptance: [...new Set(planAcc)] } : {}),
@@ -115,6 +130,8 @@ export function createInitialRunState(params: {
     status: "running", steps: buildDagSteps(params.steps), spentUsd: 0, maxCostUsd: params.settings.maxCostUsd,
     rigor: params.settings.rigor, createdAt: now, updatedAt: now,
   };
+  applyUserBrief(run, params.humanPrompts);
+  return run;
 }
 export function reactivateStepsForResume(run: RunState, retryFailed: boolean, liveStepIds?: ReadonlySet<string>): number {
   let reactivated = 0;
@@ -163,10 +180,11 @@ export function failRunningSteps(run: RunState, message: string, targetStepIds?:
   for (const s of run.steps) if (s.status === "running" && (!scope || scope.has(s.id))) { s.status = "failed"; s.error = message; s.finishedAt = Date.now(); }
   if (!scope) run.error = message;
 }
-export function appendExtendedSteps(run: RunState, additions: readonly StepInput[]): void {
+export function appendExtendedSteps(run: RunState, additions: readonly StepInput[], extraHumanPrompts?: readonly string[]): void {
   const prevCount = run.steps.length;
   const hadConflictError = Boolean(run.error?.includes("冲突") || run.steps.some((s) => s.conflictFiles?.length));
   run.steps = extendDagSteps(run.steps, additions);
+  applyUserBrief(run, extraHumanPrompts);
   if (run.acceptance?.length) {
     const appended = run.steps.slice(prevCount), depended = new Set(appended.flatMap((s) => s.dependsOn));
     const terminalWrites = findTerminalModeIds(appended, WRITE_MODE_SET);
@@ -335,7 +353,7 @@ export function formatDeliveryReport(run: RunState): string {
   const lines = [`计划完成度 ${done}/${run.steps.length}（状态：${run.status}）`];
   for (const s of run.steps) {
     const files = s.changedFiles.length > 0 ? `，改 ${s.changedFiles.length} 个文件` : "";
-    const rep = s.reportPath ? `，完整报告：${s.reportPath}` : "";
+    const rep = `${s.reportPath ? `，完整报告：${s.reportPath}` : ""}${s.receiptPath ? `，回执日志：${s.receiptPath}` : ""}`;
     const note = s.decision ? ` — 待拍板：${s.decision.question}` : (s.error ? ` — 失败：${s.error}` : "");
     lines.push(`- ${s.title} [${s.status}${files}${rep}]${note}`);
     if (s.status !== "passed" || s.supersededByFirstPass || !s.summary) continue;

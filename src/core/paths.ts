@@ -1,15 +1,11 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import path from "node:path";
 
-const MAX_GLOB_CACHE_SIZE = 1_024;
-const MAX_SYMLINK_HOPS = 40;
+const MAX_GLOB_CACHE_SIZE = 1_024, MAX_SYMLINK_HOPS = 40;
 const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 const compiledGlobCache = new Map<string, Bun.Glob | null>();
 export const SAFE_RUN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
-
-export const normalizeRelPath = (value: string): string =>
-  value.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
-
+export const normalizeRelPath = (value: string): string => value.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
 function getCompiledGlob(pattern: string): Bun.Glob | null {
   const existing = compiledGlobCache.get(pattern);
   if (existing !== undefined) return existing;
@@ -20,7 +16,6 @@ function getCompiledGlob(pattern: string): Bun.Glob | null {
   try { const compiled = new Bun.Glob(pattern); compiledGlobCache.set(pattern, compiled); return compiled; }
   catch { compiledGlobCache.set(pattern, null); return null; }
 }
-
 export function matchesGlobList(relPath: string, globs: readonly string[]): boolean {
   if (!globs.length) return false;
   const norm = CASE_INSENSITIVE_FS ? normalizeRelPath(relPath).toLowerCase() : normalizeRelPath(relPath);
@@ -29,27 +24,21 @@ export function matchesGlobList(relPath: string, globs: readonly string[]): bool
     return Boolean(getCompiledGlob(CASE_INSENSITIVE_FS ? raw.toLowerCase() : raw)?.match(norm));
   });
 }
-
 export function staticPrefixOfGlob(pattern: string): string {
-  const norm = normalizeRelPath(pattern);
-  const parts = norm.split("/");
   const prefix: string[] = [];
-  for (const seg of parts) {
+  for (const seg of normalizeRelPath(pattern).split("/")) {
     if (!seg || /[*?[\]{}!]/.test(seg)) break;
     prefix.push(seg);
   }
   return prefix.join("/");
 }
-
 export const safeRealpath = (target: string): string => {
   try { return realpathSync(target); } catch (err) { void err; return path.resolve(target); }
 };
-
 export function safeLstat(absPath: string, follow = false): Stats | undefined {
   try { return (follow ? statSync : lstatSync)(absPath, { throwIfNoEntry: false }); }
   catch (err: any) { if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return undefined; if (follow) return undefined; throw err; }
 }
-
 export function normalizeSafeGlobPattern(raw: unknown, cwd: string): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = normalizeRelPath(raw.trim());
@@ -66,22 +55,19 @@ export function isProtectedRepoRelPath(relPath: string): boolean {
   const parts = norm.split("/"), head = parts[0]?.toLowerCase();
   return parts.some((s) => s === "" || s === "." || s === "..") || head === ".git" || head === ".omp-rails";
 }
-
 export function hasSymlinkAncestor(rootDir: string, relPath: string): boolean {
   const parts = normalizeRelPath(relPath).split("/").filter(Boolean);
   let cur = rootDir;
   for (let i = 0; i < parts.length - 1; i += 1) {
     cur = path.join(cur, parts[i]!);
     let st: Stats | undefined;
-    try { st = lstatSync(cur, { throwIfNoEntry: false }); }
-    catch (err: any) { return err?.code !== "ENOTDIR"; }
+    try { st = lstatSync(cur, { throwIfNoEntry: false }); } catch (err: any) { return err?.code !== "ENOTDIR"; }
     if (!st) return false;
     if (st.isSymbolicLink()) return true;
     if (!st.isDirectory()) return false;
   }
   return false;
 }
-
 export function findBlockingNonDirAncestor(rootDir: string, relPath: string): string | null {
   const parts = normalizeRelPath(relPath).split("/").filter(Boolean);
   let cur = rootDir;
@@ -93,7 +79,6 @@ export function findBlockingNonDirAncestor(rootDir: string, relPath: string): st
   }
   return null;
 }
-
 export function pruneEmptyParents(rootDir: string, relPath: string, stopAtRel?: string): void {
   const stop = stopAtRel ? normalizeRelPath(stopAtRel).replace(/\/+$/, "") : "";
   let cur = path.posix.dirname(normalizeRelPath(relPath));
@@ -104,9 +89,7 @@ export function pruneEmptyParents(rootDir: string, relPath: string, stopAtRel?: 
     cur = path.posix.dirname(cur);
   }
 }
-
 export interface SafeRealpathResult { resolvedPath: string; relPath: string; escapesWorkspace: boolean; }
-
 export function resolveSafeTargetRealpath(cwd: string, targetPath: string, preRealCwd?: string): SafeRealpathResult {
   const realCwd = preRealCwd ?? safeRealpath(path.resolve(cwd));
   const missing: string[] = [];
@@ -137,7 +120,6 @@ export function resolveSafeTargetRealpath(cwd: string, targetPath: string, preRe
   const escapesWorkspace = rawRel === ".." || rawRel.startsWith("../") || path.isAbsolute(rawRel);
   return { resolvedPath, relPath: normalizeRelPath(rawRel), escapesWorkspace };
 }
-
 export function resolveSafeScopeDir(cwd: string, scopeDir: string): string | null {
   const norm = normalizeRelPath(scopeDir).replace(/\/+$/, "");
   if (!norm || isProtectedRepoRelPath(norm) || hasSymlinkAncestor(cwd, norm)) return null;
@@ -146,16 +128,12 @@ export function resolveSafeScopeDir(cwd: string, scopeDir: string): string | nul
   const safe = resolveSafeTargetRealpath(cwd, norm);
   return safe.escapesWorkspace || !safe.relPath || isProtectedRepoRelPath(safe.relPath) ? null : abs;
 }
-
 export function writeFileAtomic(dest: string, content: string): void {
   mkdirSync(path.dirname(dest), { recursive: true });
   const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, content, "utf8");
-  renameSync(tmp, dest);
+  writeFileSync(tmp, content, "utf8"); renameSync(tmp, dest);
 }
-
 const PROSE_CONFLICT_EXT_RE = /\.(?:md|mdx|rst|txt|adoc)$/i;
-
 export function hasConflictMarkers(rel: string, body: string, baseBody?: string, width = 7): boolean {
   const strictRe = new RegExp(`^(?:<{${width}}(?:\\s|$)|>{${width}}(?:\\s|$)|\\|{${width}}(?:\\s|$))`, "m");
   if (strictRe.test(body)) return !baseBody || !strictRe.test(baseBody) || body !== baseBody;

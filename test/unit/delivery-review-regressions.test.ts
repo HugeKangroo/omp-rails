@@ -3,13 +3,16 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { collectUpstreamDeliverables } from "../../src/core/deliverable.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { expandTemplateSteps } from "../../src/core/templates.ts";
+import railsExtension from "../../src/entry.ts";
 import { buildPlaybookBlock } from "../../src/host/playbook.ts";
 import { syncHostStatusUi } from "../../src/host/status-ui.ts";
 import { buildBlindReviewGoal, parseBlindReviewVerdict } from "../../src/runner/blind-review.ts";
 import { DagScheduler, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 import { collectRunUnverifiedNotes, formatDeliveryReport } from "../../src/runner/run-store.ts";
+import { buildStepUserPrompt } from "../../src/runner/step-prompt.ts";
 
 const GIT_ENV = {
   ...process.env,
@@ -483,5 +486,172 @@ describe("F6-F11 delivery & review regressions", () => {
     });
     expect(reviewPrompt).toContain("Receipt log (may be truncated): /tmp/r.receipt.log");
     expect(reviewPrompt).not.toContain("Full receipt log:");
+  });
+
+  test("Handoff envelope: verbatim userBrief (with long offload head+tail & extend append) + upstream receiptPath reach workers, blind review, integrated review & host detail", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "rails-handoff-env-"));
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-handoff-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0.001 };
+    try {
+      // 1. Verbatim human brief survives paraphrased goal and flows into worker, downstream worker, single-step review, and integrated review alongside upstream receiptPath:
+      const dir = path.join(root, "flow");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "quote_cn.txt"), "old\n");
+      writeFileSync(path.join(dir, "quote_en.txt"), "old\n");
+
+      const seenWorkerPrompts: Record<string, string> = {};
+      let seenIntegratedReviewPrompt = "";
+      let capturedProbeReceiptPath = "";
+      const s = new DagScheduler();
+      const rt = {
+        isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+        executeTurn: async (inp: any) => {
+          seenWorkerPrompts[inp.step.id] = buildStepUserPrompt(inp);
+          if (inp.step.id === "probe") {
+            inp.onExternalSideEffect?.({ toolName: "bash", callId: "p1", phase: "start" });
+            inp.onExternalSideEffect?.({ toolName: "bash", callId: "p1", phase: "result", isError: false, receipt: "TAX_RATE=13% PORT=8443" });
+            capturedProbeReceiptPath = inp.step.receiptPath ?? "";
+            return { outcome: "done" as const, assistantText: "Checked server cleanly.", usage };
+          }
+          writeFileSync(path.join(inp.workDir, inp.step.id === "cn" ? "quote_cn.txt" : "quote_en.txt"), "USD 31 tax-included\n");
+          return { outcome: "done" as const, assistantText: `Updated ${inp.step.id}`, usage };
+        },
+        reviewStep: async (req: any) => {
+          const prompt = buildBlindReviewGoal({ ...req, verifyRuns: req.step.verifyRuns ?? [] });
+          if (req.step.id === "_integrate") seenIntegratedReviewPrompt = prompt;
+          return { result: parseBlindReviewVerdict("VERDICT: PASS\nMatches verbatim brief and receipt."), usage };
+        },
+      };
+      s.startRun({
+        cwd: dir,
+        goal: "修改报价单",
+        humanPrompts: ["把中英文两份报价的含税单价改成 USD 31，先别对外发送"],
+        steps: [
+          { id: "probe", title: "Probe", goal: "Check tax rate", mode: "action", review: false },
+          { id: "cn", title: "CN", goal: "Update quote_cn.txt", mode: "write", dependsOn: ["probe"] },
+          { id: "en", title: "EN", goal: "Update quote_en.txt", mode: "write", dependsOn: ["probe"] },
+        ],
+        runtime: rt,
+      });
+      await s.waitForIdle();
+      const run = s.getRun()!;
+      expect(run.status).toBe("ready_to_apply");
+      expect(run.userBrief).toBe("把中英文两份报价的含税单价改成 USD 31，先别对外发送");
+      expect(run.userBriefPath).toBeUndefined();
+      expect(capturedProbeReceiptPath).toBeTruthy();
+      expect(existsSync(capturedProbeReceiptPath)).toBe(true);
+      expect(seenWorkerPrompts.probe).toContain("Verbatim human user request");
+      expect(seenWorkerPrompts.probe).toContain("含税单价改成 USD 31，先别对外发送");
+      expect(seenWorkerPrompts.cn).toContain("含税单价改成 USD 31，先别对外发送");
+      expect(seenWorkerPrompts.cn).toContain(`Raw tool receipt log: ${capturedProbeReceiptPath}`);
+      expect(seenIntegratedReviewPrompt).toContain("含税单价改成 USD 31，先别对外发送");
+      expect(seenIntegratedReviewPrompt).toContain(`Raw tool receipt log: ${capturedProbeReceiptPath}`);
+      expect(formatDeliveryReport(run)).toContain(`回执日志：${capturedProbeReceiptPath}`);
+
+      // 2. Multi-hop ancestor with receiptPath is NEVER pruned even across >4 plain intermediate steps:
+      const deepRun: any = {
+        ...run,
+        steps: [
+          { ...run.steps[0]!, id: "a0", title: "Root probe", dependsOn: [], receiptPath: capturedProbeReceiptPath, summary: "short" },
+          { id: "p1", title: "P1", goal: "g", mode: "read", dependsOn: ["a0"], join: "all", status: "passed", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, summary: "ok1" },
+          { id: "p2", title: "P2", goal: "g", mode: "read", dependsOn: ["p1"], join: "all", status: "passed", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, summary: "ok2" },
+          { id: "p3", title: "P3", goal: "g", mode: "read", dependsOn: ["p2"], join: "all", status: "passed", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, summary: "ok3" },
+          { id: "p4", title: "P4", goal: "g", mode: "read", dependsOn: ["p3"], join: "all", status: "passed", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, summary: "ok4" },
+          { id: "p5", title: "P5", goal: "g", mode: "read", dependsOn: ["p4"], join: "all", status: "passed", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, summary: "ok5" },
+          { id: "leaf", title: "Leaf", goal: "g", mode: "read", dependsOn: ["p5"], join: "all", status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        ],
+      };
+      const deepUp = collectUpstreamDeliverables(deepRun, deepRun.steps[6]);
+      expect(deepUp.some((u) => u.id === "a0" && u.receiptPath === capturedProbeReceiptPath)).toBe(true);
+
+      // 3. Long (>1200 chars) userBrief offloads verbatim file & extendRun appends follow-up keeping BOTH head and tail visible inline:
+      const longMiddle = `MID_MARKER_999 ${"详情背景 ".repeat(350)}`;
+      const longPrompt = `HEAD_SPEC_001 请核对原始合同。\n${longMiddle}`;
+      const longDir = path.join(root, "long");
+      mkdirSync(longDir, { recursive: true });
+      let seenExtendedPrompt = "";
+      const sLong = new DagScheduler();
+      const longRt = {
+        isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+        executeTurn: async (inp: any) => {
+          if (inp.step.id === "ext") seenExtendedPrompt = buildStepUserPrompt(inp);
+          return { outcome: "done" as const, assistantText: "ok", usage };
+        },
+      };
+      sLong.startRun({
+        cwd: longDir,
+        goal: "Review contract",
+        humanPrompts: [longPrompt],
+        steps: [{ id: "r1", title: "R1", goal: "Initial read", mode: "read", review: false }],
+        runtime: longRt,
+      });
+      await sLong.waitForIdle();
+      const afterInit = sLong.getRun()!;
+      expect(afterInit.userBriefPath).toBeTruthy();
+      expect(existsSync(afterInit.userBriefPath!)).toBe(true);
+      expect(readFileSync(afterInit.userBriefPath!, "utf8")).toContain("MID_MARKER_999");
+
+      sLong.extendRun(
+        [{ id: "ext", title: "Ext", goal: "Apply follow-up", mode: "read", dependsOn: ["r1"], review: false }],
+        longRt,
+        undefined,
+        ["TAIL_CORRECTION_USD32 改为含税 32 美元"],
+      );
+      await sLong.waitForIdle();
+      const afterExt = sLong.getRun()!;
+      expect(afterExt.userBrief).toContain("HEAD_SPEC_001");
+      expect(afterExt.userBrief).toContain("TAIL_CORRECTION_USD32");
+      expect(readFileSync(afterExt.userBriefPath!, "utf8")).toContain("MID_MARKER_999");
+      expect(readFileSync(afterExt.userBriefPath!, "utf8")).toContain("TAIL_CORRECTION_USD32");
+      expect(seenExtendedPrompt).toContain("HEAD_SPEC_001");
+      expect(seenExtendedPrompt).toContain("TAIL_CORRECTION_USD32");
+      expect(seenExtendedPrompt).toContain(afterExt.userBriefPath!);
+
+      // 4. Host entry wires human input -> dag_run userBrief & dag_control(extend) follow-up & step detail receiptPath without cross-task leak:
+      const hDir = path.join(root, "entry");
+      mkdirSync(hDir, { recursive: true });
+      const tools = new Map<string, any>();
+      const handlers = new Map<string, (...args: any[]) => any>();
+      railsExtension({
+        registerTool: (t: any) => tools.set(t.name, t),
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+      });
+      const inputHook = handlers.get("input")!;
+      const uiCtx = { cwd: hDir, isProjectTrusted: true, hasUI: true, startAgent: () => ({ id: "bg", done: new Promise(() => undefined), cancel: () => undefined }) };
+
+      inputHook({ source: "rpc", text: "第一轮需求：含税 USD 31，禁止发送" }, uiCtx);
+      await tools.get("dag_run")!.execute("d1", { goal: "Update quote", steps: [{ id: "s1", title: "S1", goal: "Read", mode: "read" }] }, undefined, undefined, uiCtx);
+      expect(JSON.parse(readFileSync(runStateFilePath(hDir), "utf8")).userBrief).toBe("第一轮需求：含税 USD 31，禁止发送");
+
+      inputHook({ source: "rpc", text: "补充要求：追加检查并改成 USD 32" }, uiCtx);
+      await tools.get("dag_control")!.execute("e1", { action: "extend", steps: [{ id: "s2", title: "S2", goal: "Check", mode: "read", dependsOn: ["s1"] }] }, undefined, undefined, uiCtx);
+      const extDisk = JSON.parse(readFileSync(runStateFilePath(hDir), "utf8"));
+      expect(extDisk.userBrief).toContain("第一轮需求：含税 USD 31，禁止发送");
+      expect(extDisk.userBrief).toContain("补充要求：追加检查并改成 USD 32");
+      await tools.get("dag_control")!.execute("c1", { action: "cancel" }, undefined, undefined, uiCtx);
+
+      // Verify real probe step detail from the completed flow exposes receiptPath via dag_control(status, stepId):
+      const detailRes = await tools.get("dag_control")!.execute("st1", { action: "status", stepId: "probe" }, undefined, undefined, { ...uiCtx, cwd: dir });
+      expect(detailRes.content[0].text).toContain(`receiptPath: ${capturedProbeReceiptPath}`);
+
+      // Next task starts cleanly without leaking Task 1 userBrief:
+      inputHook({ source: "rpc", text: "全新任务：整理 README" }, uiCtx);
+      await tools.get("dag_run")!.execute("d2", { goal: "Tidy README", steps: [{ id: "s1", title: "S1", goal: "Read", mode: "read" }] }, undefined, undefined, uiCtx);
+      const t2Disk = JSON.parse(readFileSync(runStateFilePath(hDir), "utf8"));
+      expect(t2Disk.userBrief).toBe("全新任务：整理 README");
+      expect(t2Disk.userBrief).not.toContain("USD 31");
+      await tools.get("dag_control")!.execute("c2", { action: "cancel" }, undefined, undefined, uiCtx);
+      await s.discardRun();
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(root, { recursive: true, force: true });
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
   });
 });

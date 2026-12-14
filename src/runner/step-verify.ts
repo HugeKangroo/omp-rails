@@ -30,7 +30,7 @@ export interface SchedulerRuntime {
   executeTurn?: (input: {
     step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
     upstreamSummaries: readonly UpstreamDeliverable[];
-    runGoal?: string; runContext?: string; runAcceptance?: readonly string[]; runVerify?: readonly string[];
+    runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string; runAcceptance?: readonly string[]; runVerify?: readonly string[];
     repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean;
     signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
     onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
@@ -75,7 +75,7 @@ async function runStepBlindReviewGate(input: {
   const rev = await invokeBlindReviewWithBilling({
     step, workDir, repoRoot: run.cwd, diffStat, diffPatch, truncated, workerOutput,
     reportPath: step.reportPath, reportToc: step.reportToc, artifacts: step.artifacts,
-    runGoal: run.goal, runContext: run.context, upstreamDeliverables, signal,
+    runGoal: run.goal, runContext: run.context, userBrief: run.userBrief, userBriefPath: run.userBriefPath, upstreamDeliverables, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, reviewStep: runtime.reviewStep,
     pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, launchCwd: run.launchCwd,
     isProjectTrusted: runtime.isProjectTrusted, verifyRuns: step.verifyRuns, maxReviewAttempts,

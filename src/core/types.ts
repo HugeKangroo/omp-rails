@@ -47,7 +47,7 @@ export interface StepState {
 }
 export interface RunState {
   schemaVersion?: number; revision?: number; ownerPid?: number;
-  runId: string; cwd: string; launchCwd?: string; goal: string; context?: string;
+  runId: string; cwd: string; launchCwd?: string; goal: string; context?: string; userBrief?: string; userBriefPath?: string;
   acceptance?: string[]; verify?: string[]; template?: TemplateName; isGitRepo: boolean;
   workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
   baseCommit?: string; candidateCommit?: string; verifiedCandidateCommit?: string; verifiedConfigHash?: string;

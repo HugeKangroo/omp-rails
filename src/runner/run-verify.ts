@@ -105,6 +105,7 @@ async function maybeReviewIntegratedCandidate(
     step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch,
     truncated: diff.truncated, ...(workerOutput ? { workerOutput } : {}), ...offloaded, upstreamDeliverables,
     ...(run.context ? { runContext: run.context } : {}), ...(artifacts ? { artifacts } : {}),
+    ...(run.userBrief ? { userBrief: run.userBrief } : {}), ...(run.userBriefPath ? { userBriefPath: run.userBriefPath } : {}),
     signal: options.signal, reviewStep: options.reviewStep, pi: options.pi, hostCtx: options.hostCtx,
     settings: effectiveSettings, launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted,
     verifyRuns, maxReviewAttempts, isBudgetExhausted: () => run.maxCostUsd > 0 && run.spentUsd >= run.maxCostUsd,

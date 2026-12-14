@@ -1,4 +1,4 @@
-import { formatUpstreamDeliverable, type UpstreamDeliverable } from "../core/deliverable.ts";
+import { formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
 import { normalizeModelSpec } from "../core/settings.ts";
 import type { RailsSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
@@ -13,7 +13,7 @@ export interface ExternalSideEffectEvent {
 export interface ExecuteStepTurnInput {
   pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
   isProjectTrusted: boolean; noContextFiles?: boolean; projectAgentOnly?: boolean;
-  upstreamSummaries: readonly UpstreamDeliverable[]; runGoal?: string; runContext?: string;
+  upstreamSummaries: readonly UpstreamDeliverable[]; runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string;
   runAcceptance?: readonly string[]; runVerify?: readonly string[];
   repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; signal?: AbortSignal;
   onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
@@ -68,7 +68,7 @@ function formatReceiptPrompt(step: StepState): string | null {
   return `${head}${logHint}\n${body}`;
 }
 export function buildStepUserPrompt(
-  input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runGoal" | "runContext" | "runAcceptance" | "runVerify" | "repairFeedback" | "readOnlyRepair">,
+  input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runGoal" | "runContext" | "userBrief" | "userBriefPath" | "runAcceptance" | "runVerify" | "repairFeedback" | "readOnlyRepair">,
 ): string {
   const parts: string[] = [];
   if (input.readOnlyRepair) {
@@ -77,6 +77,8 @@ export function buildStepUserPrompt(
       : "[READ-ONLY REPAIR MODE: External tools already ran in an earlier attempt. Ignore any phrasing below requesting bash/eval/browser mutations; do not repeat external actions.]");
   }
   parts.push(`Task goal:\n${input.step.goal}`);
+  const brief = formatUserBriefSection(input.userBrief, input.userBriefPath);
+  if (brief) parts.push(brief);
   if (input.runGoal?.trim() && !input.step.goal.includes(input.runGoal.trim())) parts.push(`Overall plan goal:\n${input.runGoal.trim()}`);
   if (input.runContext?.trim() && !input.step.goal.includes(input.runContext.trim())) parts.push(`Background & constraints:\n${input.runContext.trim()}`);
   if (input.step.acceptance?.length) parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
@@ -86,7 +88,7 @@ export function buildStepUserPrompt(
   const extraPlanVerify = (input.runVerify ?? []).filter((v) => !input.step.verify?.includes(v));
   if (extraPlanVerify.length > 0) parts.push(`Overall plan automated checks (will run after all branches integrate):\n- ${extraPlanVerify.join("\n- ")}`);
   if (input.upstreamSummaries.length > 0) {
-    const hasProgressiveReport = input.upstreamSummaries.some((u) => Boolean(u.reportPath || u.artifacts?.visual?.length));
+    const hasProgressiveReport = input.upstreamSummaries.some((u) => Boolean(u.reportPath || u.receiptPath || u.artifacts?.visual?.length));
     const header = hasProgressiveReport
       ? "Upstream completed deliverables (L1 index below — progressively `read` cited full reports/sections or visual artifacts before synthesizing or relying on exact details):"
       : "Upstream completed steps:";

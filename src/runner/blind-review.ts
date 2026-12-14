@@ -1,5 +1,5 @@
 import path from "node:path";
-import { formatUpstreamDeliverable, type UpstreamDeliverable } from "../core/deliverable.ts";
+import { formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath } from "../core/doc-governance.ts";
 import { safeRealpath } from "../core/paths.ts";
 import { getRigorPolicy, modelSupportsImage, normalizeModelSpec, resolveExplicitModelSpec, resolveModelSpec } from "../core/settings.ts";
@@ -98,7 +98,7 @@ export interface BlindReviewExecutorResult {
 export type ReviewStepCallback = (req: {
   step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string;
   truncated?: boolean; workerOutput?: string; reportPath?: string; reportToc?: readonly string[];
-  artifacts?: StepArtifacts; runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
+  artifacts?: StepArtifacts; runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
   signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }) => Promise<BlindReviewExecutorResult>;
 export async function invokeBlindReviewWithBilling(
@@ -111,7 +111,7 @@ export async function invokeBlindReviewWithBilling(
         step: input.step, workDir: input.workDir, repoRoot: input.repoRoot, diffStat: input.diffStat ?? "",
         diffPatch: input.diffPatch ?? "", truncated: input.truncated, workerOutput: input.workerOutput,
         reportPath: input.reportPath, reportToc: input.reportToc, artifacts: input.artifacts,
-        runGoal: input.runGoal, runContext: input.runContext, upstreamDeliverables: input.upstreamDeliverables,
+        runGoal: input.runGoal, runContext: input.runContext, userBrief: input.userBrief, userBriefPath: input.userBriefPath, upstreamDeliverables: input.upstreamDeliverables,
         signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
       })
     : await runBlindReview({ ...input, onUsage });
@@ -122,7 +122,7 @@ export interface RunBlindReviewInput {
   pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
   isProjectTrusted: boolean; diffStat?: string; diffPatch?: string; truncated?: boolean;
   workerOutput?: string; reportPath?: string; reportToc?: readonly string[]; artifacts?: StepArtifacts;
-  runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
+  runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
   verifyRuns: readonly StepVerifyEntry[]; maxReviewAttempts?: number; remainingBudgetUsd?: number; isBudgetExhausted?: () => boolean;
   onUsage?: (usage: UsageSummary) => void; signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }
@@ -169,7 +169,7 @@ export function buildBlindReviewGoal(input: {
     & Partial<Pick<StepState, "mode" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
   diffStat?: string; diffPatch?: string; truncated?: boolean; workerOutput?: string; reportPath?: string;
   reportToc?: readonly string[]; artifacts?: StepArtifacts; visionCapable?: boolean;
-  runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
+  runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
   specPath?: string | null; localSpecPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
 }): string {
   const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
@@ -178,6 +178,8 @@ export function buildBlindReviewGoal(input: {
     "Check all applicable dimensions: (1) factual & numerical accuracy (cross-check numbers, dates, amounts, IDs, citations against workspace files via `read`), (2) claims, reasoning & internal consistency (flag unsupported leaps, speculation stated as fact, or self-contradictions), (3) full coverage of acceptance criteria, shared constraints & confirmed human decisions (including format/language/scope rules), and (4) file diff, structural, or visual/media artifact quality.",
     `Original goal:\n${input.step.goal}`,
   ];
+  const brief = formatUserBriefSection(input.userBrief, input.userBriefPath);
+  if (brief) sections.push(brief);
   if (input.runGoal?.trim() && !input.step.goal.includes(input.runGoal.trim())) sections.push(`Overall plan goal:\n${input.runGoal.trim()}`);
   if (input.runContext?.trim() && !input.step.goal.includes(input.runContext.trim())) sections.push(`Shared constraints & context (must be honored by this deliverable):\n${input.runContext.trim()}`);
   if (input.upstreamDeliverables?.length) {

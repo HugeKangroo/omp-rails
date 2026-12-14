@@ -14,7 +14,6 @@ function readSmallUtf8(absPath: string, entry: SnapshotEntry | undefined): strin
   if (!entry || entry.byteSize > MAX_MANIFEST_READ_BYTES) return null;
   try { return readFileSync(absPath, "utf8"); } catch { return null; }
 }
-
 function detectPackageScripts(cwd: string, baseline: ReadonlyMap<string, SnapshotEntry>): string | null {
   const raw = readSmallUtf8(path.join(cwd, "package.json"), baseline.get("package.json"));
   if (!raw) return null;
@@ -25,7 +24,6 @@ function detectPackageScripts(cwd: string, baseline: ReadonlyMap<string, Snapsho
     return `package.json scripts: [${shown.join(", ")}${names.length > shown.length ? `, +${names.length - shown.length} more` : ""}]`;
   } catch { return null; }
 }
-
 function detectMakefileTargets(cwd: string, baseline: ReadonlyMap<string, SnapshotEntry>): string | null {
   const raw = readSmallUtf8(path.join(cwd, "Makefile"), baseline.get("Makefile"));
   if (!raw) return null;
@@ -33,12 +31,10 @@ function detectMakefileTargets(cwd: string, baseline: ReadonlyMap<string, Snapsh
   for (const line of raw.split("\n")) {
     const name = /^([a-zA-Z0-9_.-]+)\s*:(?![=])/.exec(line)?.[1];
     if (!name || name.startsWith(".") || targets.includes(name)) continue;
-    targets.push(name);
-    if (targets.length >= 10) break;
+    targets.push(name); if (targets.length >= 10) break;
   }
   return targets.length > 0 ? `Makefile targets: [${targets.join(", ")}]` : null;
 }
-
 function detectPyprojectTools(cwd: string, baseline: ReadonlyMap<string, SnapshotEntry>): string | null {
   const raw = readSmallUtf8(path.join(cwd, "pyproject.toml"), baseline.get("pyproject.toml"));
   if (!raw) return null;
@@ -46,7 +42,6 @@ function detectPyprojectTools(cwd: string, baseline: ReadonlyMap<string, Snapsho
   for (const m of raw.matchAll(/^\s*\[tool\.([a-zA-Z0-9_-]+)/gm)) { tools.add(m[1]!); if (tools.size >= 8) break; }
   return tools.size > 0 ? `pyproject tools: [${[...tools].join(", ")}]` : null;
 }
-
 function readGitQuickStatus(cwd: string): string | null {
   if (!existsSync(path.join(cwd, ".git"))) return null;
   try {
@@ -87,9 +82,7 @@ export function buildWorkspaceOrientation(cwd: string, baseline: ReadonlyMap<str
   ].join("\n");
   return joined.length <= MAX_ORIENTATION_CHARS ? joined : `${joined.slice(0, MAX_ORIENTATION_CHARS - 16)}\n... (truncated)`;
 }
-
 const SCAN_SKIP_DIRS = new Set([".git", "node_modules", ".omp-rails", "dist", "build", ".next", "__pycache__", ".venv"]);
-
 export function buildProjectOrientation(cwd: string): string {
   const entries = new Map<string, SnapshotEntry>();
   const queue: Array<{ dir: string; relBase: string; depth: number }> = [{ dir: cwd, relBase: "", depth: 0 }];

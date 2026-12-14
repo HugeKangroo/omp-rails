@@ -154,7 +154,7 @@ async function invokeWorkerTurn(
   const onExternalSideEffect = step.mode !== "read" ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist) : undefined;
   const shared = {
     step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries,
-    runGoal: run.goal, runContext: run.context, runAcceptance: run.acceptance, runVerify: run.verify,
+    runGoal: run.goal, runContext: run.context, userBrief: run.userBrief, userBriefPath: run.userBriefPath, runAcceptance: run.acceptance, runVerify: run.verify,
     repairFeedback, ...(readOnlyRepair ? { readOnlyRepair: true } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onExternalSideEffect,
   };

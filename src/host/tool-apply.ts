@@ -21,7 +21,6 @@ function collectPreviewVisualPaths(run: RunState): string[] {
   }
   return [...out];
 }
-
 function handleApplyPreview(
   deps: ApplyToolDeps, repoKey: string, scheduler: DagScheduler, isTrusted: boolean,
   previewTurns: Map<string, SensitivePreviewRecord>,
@@ -49,7 +48,6 @@ function handleApplyPreview(
   else lines.push(run.status === "completed" ? "当前计划为只读或零文件改动任务，无需写回工作区。" : "当前计划无待应用的候选改动。");
   return textResult(lines.join("\n\n"), { sensitiveFiles: governance.sensitiveFiles, changedFiles: preview?.changedFiles ?? [], unrestorableFiles });
 }
-
 async function handleApplyCommit(
   deps: ApplyToolDeps, ctx: any, repoKey: string, scheduler: DagScheduler,
   isTrusted: boolean, settings: RailsSettings, previewTurns: Map<string, SensitivePreviewRecord>,
@@ -87,7 +85,6 @@ async function handleApplyCommit(
     : "；告知用户随时可说“撤回刚才的改动”一键还原";
   return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}${undoHint}，回复时勿提内部工具名）。`);
 }
-
 function handleApplyUndo(
   ctx: any, cwd: string, repoKey: string, scheduler: DagScheduler,
   settings: RailsSettings, previewTurns: Map<string, SensitivePreviewRecord>,
@@ -99,7 +96,6 @@ function handleApplyUndo(
   const skipNote = res.skippedFiles.length > 0 ? `（跳过超大或越界文件：${formatFileList(res.skippedFiles, 10)}）` : "";
   return textResult(`已撤回最近一次写回，恢复 ${res.restoredFiles.length} 个文件：${formatFileList(res.restoredFiles, 15)}${skipNote}。`);
 }
-
 async function handleApplyDiscard(
   ctx: any, repoKey: string, scheduler: DagScheduler,
   settings: RailsSettings, previewTurns: Map<string, SensitivePreviewRecord>,
@@ -115,23 +111,18 @@ async function handleApplyDiscard(
         : "");
   return textResult(`已放弃候选改动并清理临时现场（runId=${run.runId}）。${extraNote}`);
 }
-
 export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
   const previewTurns = new Map<string, SensitivePreviewRecord>();
   return {
-    name: "dag_apply",
-    label: "Preview, Apply, or Undo Changes",
+    name: "dag_apply", label: "Preview, Apply, or Undo Changes",
     description:
       "Preview isolated candidate changes (highlighting AGENTS.md, CLAUDE.md, SPEC.md, docs/SPEC.md, .omp/agents, "
       + ".omp/skills, .omp/plugin-overrides.json), apply after user confirmation, undo the last apply, or discard.",
     parameters: kit.obj({ action: kit.en(["preview", "apply", "undo", "discard"]) }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
-      const cwd = ctx?.cwd ?? process.cwd();
-      const repoKey = deps.resolveRepoRoot(cwd);
-      const isTrusted = deps.resolveTrust(ctx, cwd);
-      const settings = deps.loadSettings(ctx, cwd, isTrusted);
-      const scheduler = deps.getScheduler(cwd);
-      scheduler.hydrate(cwd);
+      const cwd = ctx?.cwd ?? process.cwd(), repoKey = deps.resolveRepoRoot(cwd);
+      const isTrusted = deps.resolveTrust(ctx, cwd), settings = deps.loadSettings(ctx, cwd, isTrusted);
+      const scheduler = deps.getScheduler(cwd); scheduler.hydrate(cwd);
       const action = typeof params?.action === "string" ? params.action : "";
       try {
         if (action === "preview") return handleApplyPreview(deps, repoKey, scheduler, isTrusted, previewTurns);
@@ -139,9 +130,7 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
         if (action === "undo") return handleApplyUndo(ctx, cwd, repoKey, scheduler, settings, previewTurns);
         if (action === "discard") return await handleApplyDiscard(ctx, repoKey, scheduler, settings, previewTurns);
         return textResult(`未知 action "${action}"。`);
-      } catch (err) {
-        return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`);
-      }
+      } catch (err) { return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`); }
     },
   };
 }
