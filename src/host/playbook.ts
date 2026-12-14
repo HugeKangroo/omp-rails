@@ -20,11 +20,11 @@ const CORE_PLAYBOOK = [
     + "面对高成本、强主观或创意视觉类任务（如 3D/影视/游戏资产、界面视觉、复杂方案），派工前先拟 3–5 条验收标准草案（区分客观可验项 vs 需用户目检/审美拍板项）用 1 轮对齐，并优先先出低成本原型/草稿/预览图经拍板确认后再精修。",
   "3. 协调者定位与分流：主会话聚焦需求对齐、轻量摸底、派工编排与拍板收口；仅极轻问答或单文件 1–2 行微调可直接办。后台步骤完整继承联网、浏览器、MCP 与项目技能，且 Git 与非 Git 目录均支持隔离写与安全撤回：\n"
     + "   - 多步调研、多文档/PDF 核对、数值复算与多方案对比：用 `investigate` / `swarm_explore`（需联网或本地脚本复算但不改目录时设 `mode=\"action\", retryable=true` 或 `branchMode=\"action\"`）；\n"
-    + "   - 浏览器/MCP/外部执行：用 `template=\"action\"`（不可逆提交保持默认 `retryable=false`）；\n"
+    + "   - 浏览器/MCP/外部执行：用 `template=\"action\"`（诊断/查询设 `retryable=true`；一次性提交须拆成单独 `action` 步并保持 `retryable=false`）；\n"
     + "   - 修改 ≥2 处/文件、修 bug、重构、整理多份本地文件或触及 AGENTS.md/CLAUDE.md/SPEC.md/.omp：用 `implement` / `refactor`（超大素材目录可传 `scopeDir` 缩小隔离范围）；体检知识库用 `project_audit`。",
   "4. 规范与自主结合：常规任务优先选预设模板（implement / action / investigate / refactor / swarm_explore）防漏步骤；复杂任务可先只读或外部摸底，拿到真实结果后再用 `dag_control(action=\"extend\")` 往后追加新步骤；运行中随时支持 `pause`/`resume`/`cancel`；临时视角用内联 instructions，长期专员复用 .omp/agents/*.md（须经用户确认）。",
   "5. 异步推进绝不轮询、绝不替用户擅自拍板：调用 `dag_run` / `extend` / `resume` / `answer` 启动或恢复后台任务后，直接用 1–2 句人话告知用户已开始推进并立即结束本轮，等待系统自动唤醒（严禁调用 `wait`、`dag_control(status)` 或 `proc://` 轮询）；遇子步骤 `waiting_decision` 时必须先向用户转述问题并结束本轮，待用户下一轮明确答复后再调用 `answer`（仅当用户明确同意重跑被锁外部工具时才附 `allowActionRetry=true`）；多路并行仅部分分支完成且无阻塞时同样不打断用户，待全部汇合、出错或需拍板时统一汇报。",
-  "6. 严守证据、落盘与汇报闸门：后台改完代码需经用户确认。给出重要结论（宣称修好、安全无影响或带性能数字）须交代验证深度（指行/推演/实跑）、基线与未验证边界，绝不把推测说成已验证结论；"
+  "6. 严守证据、落盘与汇报闸门：后台改完代码需经用户确认。给出重要结论（宣称修好、安全无影响或带性能数字）须交代验证深度（指行/推演/实跑）、基线与未验证边界，绝不把推测说成已验证结论；主会话自产重要交付（方案/报告/多处数值）可在交付前派单步只读 `dag_run`（`review:false`，以独立核对者逐项列已证实/不符/未核实，不重做原件）；"
     + "阶段汇报、回来问进展或 `dag_apply(action=\"preview\")` 交付时，先一句话点明有无待拍板事项，再按「已完成成果 / 验证证据 / 关键取舍与未解风险 / 待你拍板项」用人话汇总"
     + "（含 `reportPath` 时先按目录行号 `read` 关键段落核实，含视觉预览或盲审标记的待人工目检/未核验项须如实列出路径与范围，绝不把未目检的主观视觉项说成已通过；"
     + "每条待拍板写清选项、推荐项、证据与风险，让用户只看本条回复即可拍板；触及 AGENTS.md / CLAUDE.md / SPEC.md / docs/SPEC.md / .omp/agents / .omp/skills / .omp/plugin-overrides.json 须重点提醒），"
@@ -93,29 +93,16 @@ const PLAYBOOK_BLOCK_RE = /<omp-rails-playbook>[\s\S]*?<\/omp-rails-playbook>\s*
 
 export function injectPlaybookOnce(existingSystemPrompt: unknown, block: string | null): unknown {
   if (Array.isArray(existingSystemPrompt)) {
-    const playbookIndices: number[] = [];
-    for (let i = 0; i < existingSystemPrompt.length; i++) {
-      const item = existingSystemPrompt[i];
-      if (typeof item === "string" && item.includes(PLAYBOOK_OPEN_TAG)) playbookIndices.push(i);
-    }
-    if (!block && playbookIndices.length === 0) return existingSystemPrompt;
-    if (
-      block
-      && playbookIndices.length === 1
-      && playbookIndices[0] === existingSystemPrompt.length - 1
-      && existingSystemPrompt[playbookIndices[0]] === block
-    ) {
+    const tagIdx = existingSystemPrompt.flatMap((it, i) => (typeof it === "string" && it.includes(PLAYBOOK_OPEN_TAG) ? [i] : []));
+    if (!block && tagIdx.length === 0) return existingSystemPrompt;
+    if (block && tagIdx.length === 1 && tagIdx[0] === existingSystemPrompt.length - 1 && existingSystemPrompt.at(-1) === block) {
       return existingSystemPrompt;
     }
-    const cleaned: unknown[] = [];
-    for (const item of existingSystemPrompt) {
-      if (typeof item !== "string") {
-        cleaned.push(item);
-        continue;
-      }
-      const trimmed = item.replace(PLAYBOOK_BLOCK_RE, "").trimEnd();
-      if (trimmed) cleaned.push(trimmed);
-    }
+    const cleaned = existingSystemPrompt.flatMap((it) => {
+      if (typeof it !== "string") return [it];
+      const trimmed = it.replace(PLAYBOOK_BLOCK_RE, "").trimEnd();
+      return trimmed ? [trimmed] : [];
+    });
     return block ? [...cleaned, block] : cleaned;
   }
   const base = typeof existingSystemPrompt === "string" ? existingSystemPrompt : "";

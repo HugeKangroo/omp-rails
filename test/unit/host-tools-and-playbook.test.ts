@@ -12,8 +12,10 @@ import { confirmCandidateApply } from "../../src/host/approval.ts";
 import { buildPlaybookBlock, injectPlaybookOnce, PLAYBOOK_OPEN_TAG } from "../../src/host/playbook.ts";
 import { formatReadOnlyDagSummary, formatStatusLine, syncHostStatusUi } from "../../src/host/status-ui.ts";
 import { createSubagentBridge } from "../../src/host/subagent-bridge.ts";
+import { buildDagApplyTool } from "../../src/host/tool-apply.ts";
 import { DagScheduler, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 import { computeVerifyConfigHash } from "../../src/runner/fast-verify.ts";
+import { executeRunApply } from "../../src/runner/run-delivery.ts";
 import { RUN_SCHEMA_VERSION } from "../../src/runner/run-lock.ts";
 
 const GIT_ENV = {
@@ -1186,6 +1188,175 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       syncHostStatusUi({ ui: { setStatus: () => undefined, notify: (m: string) => offNotices.push(m) } }, "off", failedRun);
       expect(offNotices).toEqual([]);
       expect(statuses.length).toBeGreaterThan(0);
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("blocks dag_apply when run transitions from running to ready_to_apply before lock and rejects missing approval (E01)", async () => {
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-e01-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    const settings = { ...DEFAULT_SETTINGS, rigor: "fast" as const };
+    try {
+      for (const driver of ["git", "native_cow"] as const) {
+        const dir = mkdtempSync(path.join(tmpdir(), `rails-v2-e01-${driver}-`));
+        try {
+          writeFileSync(path.join(dir, "quote.txt"), "original");
+          if (driver === "git") {
+            execFileSync("git", ["init", "-b", "main"], { cwd: dir, env: GIT_ENV });
+            execFileSync("git", ["add", "-A"], { cwd: dir, env: GIT_ENV });
+            execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env: GIT_ENV });
+          }
+          const sWorker = new DagScheduler();
+          sWorker.startRun({
+            cwd: dir, goal: `E01 ${driver}`,
+            steps: [{ id: "A", title: "A", goal: "Write A", mode: "write", review: false }],
+            runtime: {
+              settings, isProjectTrusted: true,
+              executeTurn: async ({ workDir }) => {
+                writeFileSync(path.join(workDir, "quote.txt"), "A");
+                return { outcome: "done" as const, assistantText: "A", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+              },
+            },
+          });
+          await sWorker.waitForIdle();
+          expect(sWorker.getRun()!.status).toBe("ready_to_apply");
+
+          const stateFile = runStateFilePath(dir);
+          const readyRaw = readFileSync(stateFile, "utf8");
+          const readyObj = JSON.parse(readyRaw);
+          const runningObj = {
+            ...readyObj,
+            status: "running",
+            steps: readyObj.steps.map((st: any) => ({ ...st, status: "running" })),
+          };
+          writeFileSync(stateFile, JSON.stringify(runningObj, null, 2));
+
+          const sApply = new DagScheduler();
+          let confirmCalls = 0;
+          const tool = buildDagApplyTool({
+            getScheduler: () => sApply, resolveRepoRoot: () => dir, resolveTrust: () => true,
+            loadSettings: () => settings, getTurnState: () => ({ epoch: 1, turn: 1 }), formatCompactStatus: () => "",
+          }, { obj: () => ({}), en: () => ({}) });
+          const origApply = sApply.applyChanges.bind(sApply);
+          let applyInvoked = 0;
+          sApply.applyChanges = ((...args: any[]) => {
+            applyInvoked += 1;
+            writeFileSync(stateFile, readyRaw);
+            return (origApply as any)(...args);
+          }) as typeof sApply.applyChanges;
+
+          const denyCtx = { cwd: dir, hasUI: true, ui: { confirm: async () => { confirmCalls += 1; return false; }, setStatus: () => undefined } };
+          const raced = await tool.execute("e01-race", { action: "apply" }, undefined, undefined, denyCtx);
+          expect(raced.details?.blocked).toBe(true);
+          expect(confirmCalls).toBe(0);
+          expect(applyInvoked).toBe(0);
+          expect(readFileSync(path.join(dir, "quote.txt"), "utf8")).toBe("original");
+
+          // Runner-level guard: missing ApprovedApplyTarget is rejected before any backup/state change/write:
+          sApply.applyChanges = origApply;
+          writeFileSync(stateFile, readyRaw);
+          expect(sApply.hydrate(dir)!.status).toBe("ready_to_apply");
+          const missingOnSched = (sApply as any).applyChanges(true);
+          expect(missingOnSched.ok).toBe(false);
+          expect(missingOnSched.error).toContain("批准");
+          expect(readFileSync(path.join(dir, "quote.txt"), "utf8")).toBe("original");
+          expect(existsSync(path.join(dir, ".omp-rails", "last-apply-undo.json"))).toBe(false);
+
+          const directRun = structuredClone(sApply.getRun()!);
+          const missingOnExec = (executeRunApply as any)(directRun, true);
+          expect(missingOnExec.ok).toBe(false);
+          expect(missingOnExec.error).toContain("批准");
+          expect(directRun.status).toBe("ready_to_apply");
+          expect(readFileSync(path.join(dir, "quote.txt"), "utf8")).toBe("original");
+          expect(existsSync(path.join(dir, ".omp-rails", "last-apply-undo.json"))).toBe(false);
+
+          // Positive control: unchanged ready candidate applies cleanly with exactly 1 confirm:
+          let okConfirms = 0;
+          const allowCtx = { cwd: dir, hasUI: true, ui: { confirm: async () => { okConfirms += 1; return true; }, setStatus: () => undefined } };
+          const applied = await tool.execute("e01-ok", { action: "apply" }, undefined, undefined, allowCtx);
+          expect(applied.content[0]!.text).toContain("已成功写回工作区");
+          expect(okConfirms).toBe(1);
+          expect(readFileSync(path.join(dir, "quote.txt"), "utf8")).toBe("A");
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("blocks dag_apply after preview when candidate changes before apply and allows unchanged single-turn confirm (E03)", async () => {
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-e03-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    const settings = { ...DEFAULT_SETTINGS, rigor: "fast" as const };
+    const mkRt = () => ({
+      settings, isProjectTrusted: true,
+      executeTurn: async ({ workDir, step }: any) => {
+        writeFileSync(path.join(workDir, "quote.txt"), step.id);
+        return { outcome: "done" as const, assistantText: step.id, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    });
+    try {
+      for (const driver of ["git", "native_cow"] as const) {
+        const dir = mkdtempSync(path.join(tmpdir(), `rails-v2-e03-${driver}-`));
+        try {
+          writeFileSync(path.join(dir, "quote.txt"), "original");
+          if (driver === "git") {
+            execFileSync("git", ["init", "-b", "main"], { cwd: dir, env: GIT_ENV });
+            execFileSync("git", ["add", "-A"], { cwd: dir, env: GIT_ENV });
+            execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env: GIT_ENV });
+          }
+          const s = new DagScheduler();
+          s.startRun({ cwd: dir, goal: `E03 ${driver}`, steps: [{ id: "A", title: "A", goal: "Write A", mode: "write", review: false }], runtime: mkRt() });
+          await s.waitForIdle();
+          expect(s.getRun()!.status).toBe("ready_to_apply");
+
+          let confirms = 0;
+          const tool = buildDagApplyTool({
+            getScheduler: () => s, resolveRepoRoot: () => dir, resolveTrust: () => true,
+            loadSettings: () => settings, getTurnState: () => ({ epoch: 1, turn: 1 }), formatCompactStatus: () => "",
+          }, { obj: () => ({}), en: () => ({}) });
+          const ctx = { cwd: dir, hasUI: true, ui: { confirm: async () => { confirms += 1; return true; }, setStatus: () => undefined } };
+
+          const prevA = await tool.execute("pA", { action: "preview" }, undefined, undefined, ctx);
+          expect(prevA.content[0]!.text).toContain("+A");
+
+          // Extend to B changing quote.txt content while keeping the same filename:
+          const sExt = new DagScheduler();
+          sExt.hydrate(dir);
+          sExt.extendRun([{ id: "B", title: "B", goal: "Write B", mode: "write", dependsOn: ["A"], review: false }], mkRt());
+          await sExt.waitForIdle();
+          expect(sExt.getRun()!.status).toBe("ready_to_apply");
+
+          const staleApply = await tool.execute("a-stale", { action: "apply" }, undefined, undefined, ctx);
+          expect(staleApply.details?.blocked).toBe(true);
+          expect(staleApply.content[0]!.text).toContain("preview");
+          expect(confirms).toBe(0);
+          expect(readFileSync(path.join(dir, "quote.txt"), "utf8")).toBe("original");
+
+          // Re-previewing B and bumping volatile updatedAt still permits single-turn confirm for unchanged B:
+          const prevB = await tool.execute("pB", { action: "preview" }, undefined, undefined, ctx);
+          expect(prevB.content[0]!.text).toContain("+B");
+          const diskObj = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
+          diskObj.updatedAt = Number(diskObj.updatedAt ?? 0) + 5_000;
+          writeFileSync(runStateFilePath(dir), JSON.stringify(diskObj, null, 2));
+
+          const okApply = await tool.execute("a-ok", { action: "apply" }, undefined, undefined, ctx);
+          expect(okApply.content[0]!.text).toContain("已成功写回工作区");
+          expect(confirms).toBe(1);
+          expect(readFileSync(path.join(dir, "quote.txt"), "utf8")).toBe("B");
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
     } finally {
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;

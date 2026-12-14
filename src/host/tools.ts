@@ -58,7 +58,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
     verify: kit.arr(kit.str(), "Optional step-local shell checks run AFTER write/action completes (forbidden on mode='read'; avoid git status dirty checks)."),
     review: kit.bool("Optional: true forces zero-history blind review; false skips automatic review in fast/balanced except on protected governance files; strict always reviews."),
-    retryable: kit.bool("Optional (mode='action' only): true for idempotent fetch/local-compute steps safe to re-run on repair; default false locks read-only after side effects."),
+    retryable: kit.bool("Optional (action/write): true if external tool calls are idempotent and safe to re-run on repair; default false locks external replay after side effects."),
   }, ["id", "title", "goal", "mode"]);
 }
 const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });

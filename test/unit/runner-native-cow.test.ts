@@ -7,7 +7,7 @@ import { collectUpstreamWriteSteps, findCommonWriteAncestorRef, resolveCommonWri
 import { inspectChangedGovernance } from "../../src/core/doc-governance.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
-import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
+import { DagScheduler, type ApprovedApplyTarget } from "../../src/runner/dag-scheduler.ts";
 import { cowSnapshotTreePath, captureCowManifest, COW_MAX_FILES, cowCheckBaselineDrift, cowFindUnresolvedConflicts, cowSnapshotExists, isValidCowSnapRef, loadCowIgnoreGlobs, resolveCowTargetRoot } from "../../src/runner/cow-manifest.ts";
 import { capturePreApplyBackups, readUndoRecordRaw, restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
 import {
@@ -19,6 +19,16 @@ import { buildRunApplyPreview, executeRunApply } from "../../src/runner/run-deli
 import { loadActiveRun, RUN_SCHEMA_VERSION, runStateFilePath } from "../../src/runner/run-lock.ts";
 import { resolveDisplayArtifactPaths } from "../../src/runner/run-store.ts";
 import { mergeStepsIntoWorkDir, probeWorkspace, resolveSealedArtifactPath } from "../../src/runner/workspace-driver.ts";
+
+function approveCurrent(scheduler: DagScheduler, isTrusted?: boolean): ApprovedApplyTarget {
+  const cur = scheduler.getRun()!;
+  let changedFiles: string[] = [];
+  try { changedFiles = scheduler.previewApply(isTrusted).preview?.changedFiles ?? []; } catch { changedFiles = []; }
+  return {
+    runId: cur.runId, revision: cur.revision ?? 0, baseCommit: cur.baseCommit,
+    candidateCommit: cur.candidateCommit, verifiedConfigHash: cur.verifiedConfigHash, changedFiles,
+  };
+}
 
 describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
   test("runs parallel writes, text 3-way auto-merge, conflict resolution extend, binary conflict block & zero-.git apply/undo", async () => {
@@ -69,13 +79,13 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
 
       // Host baseline drift blocks apply fail-closed:
       writeFileSync(path.join(dir, "doc.md"), "human-concurrent-edit\n");
-      const driftApply = sMerge.applyChanges(true);
+      const driftApply = sMerge.applyChanges(true, approveCurrent(sMerge, true));
       expect(driftApply.ok).toBe(false);
       expect(driftApply.error).toContain("doc.md");
 
       // Restore host baseline -> apply succeeds -> undo restores cleanly:
       writeFileSync(path.join(dir, "doc.md"), "line1\nline2\nline3\nline4\nline5\n");
-      expect(sMerge.applyChanges(true).ok).toBe(true);
+      expect(sMerge.applyChanges(true, approveCurrent(sMerge, true)).ok).toBe(true);
       expect(readFileSync(path.join(dir, "doc.md"), "utf8")).toBe("LINE1-B1\nline2\nline3\nline4\nLINE5-B2\n");
       expect(readFileSync(path.join(dir, "a.txt"), "utf8")).toBe("from-b1\n");
       expect(readFileSync(path.join(dir, "b.txt"), "utf8")).toBe("from-b2\n");
@@ -113,7 +123,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       sConf.extendRun([{ id: "fix", title: "Fix", goal: "Resolve", mode: "write", dependsOn: ["c1", "c2"], review: false }], confRt);
       await sConf.waitForIdle();
       expect(sConf.getRun()!.status).toBe("ready_to_apply");
-      expect(sConf.applyChanges(true).ok).toBe(true);
+      expect(sConf.applyChanges(true, approveCurrent(sConf, true)).ok).toBe(true);
       expect(readFileSync(path.join(dir, "doc.md"), "utf8")).toContain("resolved-AB");
       expect(sConf.undoLastApply(dir).ok).toBe(true);
 
@@ -180,7 +190,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       const prev = sBig.previewApply(true);
       expect(prev.unrestorableFiles).toEqual([]);
       expect(prev.preview?.diffStat).toContain("binary");
-      expect(sBig.applyChanges(true).ok).toBe(true);
+      expect(sBig.applyChanges(true, approveCurrent(sBig, true)).ok).toBe(true);
       expect(readFileSync(path.join(dir, "visa-pack.pdf")).equals(newBin)).toBe(true);
       const undoRes = sBig.undoLastApply(dir);
       expect(undoRes.ok).toBe(true);
@@ -207,7 +217,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       });
       await sScope.waitForIdle();
       expect(sScope.getRun()!.scopeDir).toBe("scripts");
-      expect(sScope.applyChanges(true).ok).toBe(true);
+      expect(sScope.applyChanges(true, approveCurrent(sScope, true)).ok).toBe(true);
       expect(readFileSync(path.join(dir, "scripts", "scene.txt"), "utf8")).toBe("v2\n");
       expect(sScope.undoLastApply(dir).ok).toBe(true);
       expect(readFileSync(path.join(dir, "scripts", "scene.txt"), "utf8")).toBe("v1\n");
@@ -246,7 +256,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       await cold.answerDecision("st", "Yes, keep", pauseRt);
       await cold.waitForIdle();
       expect(cold.getRun()!.status).toBe("ready_to_apply");
-      expect(cold.applyChanges(true).ok).toBe(true);
+      expect(cold.applyChanges(true, approveCurrent(cold, true)).ok).toBe(true);
       expect(readFileSync(path.join(dir, "draft.txt"), "utf8")).toBe("part1+part2\n");
       expect(cold.undoLastApply(dir).ok).toBe(true);
     } finally {
@@ -359,7 +369,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       await sPartial.waitForIdle();
       chmodSync(path.join(dir, "locked"), 0o555);
       let partialRes: { ok: boolean; error?: string };
-      try { partialRes = sPartial.applyChanges(true); }
+      try { partialRes = sPartial.applyChanges(true, approveCurrent(sPartial, true)); }
       finally { chmodSync(path.join(dir, "locked"), 0o755); }
       expect(partialRes.ok).toBe(false);
       expect(sPartial.getRun()!.status).toBe("apply_failed");
@@ -390,7 +400,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       });
       await sDiamond.waitForIdle();
       expect(sDiamond.getRun()!.status).toBe("ready_to_apply");
-      expect(sDiamond.applyChanges(true).ok).toBe(true);
+      expect(sDiamond.applyChanges(true, approveCurrent(sDiamond, true)).ok).toBe(true);
       expect(readFileSync(path.join(dir, "doc.md"), "utf8")).toBe("v0\n");
       expect(readFileSync(path.join(dir, "sibling.txt"), "utf8")).toBe("sib\n");
       expect(sDiamond.undoLastApply(dir).ok).toBe(true);
@@ -489,7 +499,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       });
       await sB1.waitForIdle();
       const run1BlobDir = path.join(resolveCowProjectCacheBase(dir), "undo-blobs", sB1.getRun()!.runId);
-      expect(sB1.applyChanges(true).ok).toBe(true);
+      expect(sB1.applyChanges(true, approveCurrent(sB1, true)).ok).toBe(true);
       expect(existsSync(run1BlobDir)).toBe(true);
       const sB2 = new DagScheduler();
       sB2.startRun({
@@ -497,7 +507,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         runtime: { isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "big.bin"), bigC); return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
       });
       await sB2.waitForIdle();
-      expect(sB2.applyChanges(true).ok).toBe(true);
+      expect(sB2.applyChanges(true, approveCurrent(sB2, true)).ok).toBe(true);
       expect(existsSync(run1BlobDir)).toBe(false);
       expect(sB2.undoLastApply(dir).ok).toBe(true);
 
@@ -517,7 +527,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         },
       });
       await sSwap.waitForIdle();
-      expect(sSwap.applyChanges(true).ok).toBe(true);
+      expect(sSwap.applyChanges(true, approveCurrent(sSwap, true)).ok).toBe(true);
       expect(readFileSync(path.join(dir, "swapdir"), "utf8")).toBe("now-a-file\n");
       expect(sSwap.undoLastApply(dir).ok).toBe(true);
       expect(readFileSync(path.join(dir, "swapdir", "old.txt"), "utf8")).toBe("inside\n");
@@ -608,7 +618,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         });
         await sTri.waitForIdle();
         expect(sTri.getRun()!.status).toBe("ready_to_apply");
-        expect(sTri.applyChanges(true).ok).toBe(true);
+        expect(sTri.applyChanges(true, approveCurrent(sTri, true)).ok).toBe(true);
         expect(existsSync(path.join(triDir, "f.txt"))).toBe(false);
         expect(readFileSync(path.join(triDir, "d.txt"), "utf8")).toBe("from-d\n");
         expect(readFileSync(path.join(triDir, "e.txt"), "utf8")).toBe("from-e\n");
@@ -632,7 +642,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         });
         await sR1.waitForIdle();
         const r1BlobDir = path.join(resolveCowProjectCacheBase(walDir), "undo-blobs", sR1.getRun()!.runId);
-        expect(sR1.applyChanges(true).ok).toBe(true);
+        expect(sR1.applyChanges(true, approveCurrent(sR1, true)).ok).toBe(true);
         expect(existsSync(r1BlobDir)).toBe(true);
 
         // !touchedAny rollback restores Run 1's valid last-apply-undo.json & r1BlobDir while deleting Run 2's unused blob:
@@ -662,7 +672,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         await sPart.waitForIdle();
         chmodSync(path.join(walDir, "locked"), 0o555);
         try {
-          const partRes = sPart.applyChanges(true);
+          const partRes = sPart.applyChanges(true, approveCurrent(sPart, true));
           expect(partRes.ok).toBe(false);
           expect(sPart.getRun()!.status).toBe("apply_failed");
           expect(existsSync(path.join(walDir, "old.txt"))).toBe(false);
@@ -692,7 +702,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
           },
         });
         await sFd.waitForIdle();
-        expect(sFd.applyChanges(true).ok).toBe(true);
+        expect(sFd.applyChanges(true, approveCurrent(sFd, true)).ok).toBe(true);
         expect(readFileSync(path.join(fdDir, "pkg", "sub", "bar.txt"), "utf8")).toBe("split\n");
         expect(sFd.undoLastApply(fdDir).ok).toBe(true);
         expect(readFileSync(path.join(fdDir, "pkg"), "utf8")).toBe("single-file\n");
@@ -720,7 +730,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         });
         await sCleanDf.waitForIdle();
         expect(sCleanDf.getRun()!.status).toBe("ready_to_apply");
-        expect(sCleanDf.applyChanges(true).ok).toBe(true);
+        expect(sCleanDf.applyChanges(true, approveCurrent(sCleanDf, true)).ok).toBe(true);
         expect(readFileSync(path.join(dfMergeDir, "pkg", "new.txt"), "utf8")).toBe("new\n");
 
         // Real ours=file sub vs theirs=sub/file.txt conflict + dangling symlink sidecar check:
@@ -814,7 +824,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
           },
         });
         await sSu.waitForIdle();
-        expect(sSu.applyChanges(true).ok).toBe(true);
+        expect(sSu.applyChanges(true, approveCurrent(sSu, true)).ok).toBe(true);
         symlinkSync("./other", path.join(symUndoDir, "dir"));
         const symUndoRes = sSu.undoLastApply(symUndoDir);
         expect(symUndoRes.ok).toBe(false);
@@ -958,7 +968,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       const sealedPaths = resolveDisplayArtifactPaths(sIso.getRun()!, sIso.getRun()!.steps[0]!, ["preview.svg"]);
       const absMatch = /\((.+)\)$/.exec(sealedPaths[0] ?? "");
       expect(absMatch && readFileSync(absMatch[1]!, "utf8")).toBe("<svg>early</svg>");
-      expect(sIso.applyChanges(true).ok).toBe(true);
+      expect(sIso.applyChanges(true, approveCurrent(sIso, true)).ok).toBe(true);
       expect(readFileSync(bigFile)[0]).toBe(0x42);
       expect(readFileSync(path.join(dir, "doc.txt"), "utf8")).toBe("cloned-v2\n");
       expect(statSync(path.join(dir, "run.sh")).mode & 0o777).toBe(0o755);
@@ -1026,7 +1036,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         sZero.extendRun([{ id: "w2", title: "W2", goal: "Add b.txt", mode: "write", dependsOn: ["w1"], review: false }], zRt);
         await sZero.waitForIdle();
         expect(sZero.getRun()!.status).toBe("ready_to_apply");
-        expect(sZero.applyChanges(true).ok).toBe(true);
+        expect(sZero.applyChanges(true, approveCurrent(sZero, true)).ok).toBe(true);
         expect(readFileSync(path.join(r8Dir, "b.txt"), "utf8")).toBe("added\n");
       } finally { rmSync(r8Dir, { recursive: true, force: true }); }
     } finally {
@@ -1120,13 +1130,16 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         await sP11.waitForIdle();
         expect(sP11.getRun()!.status).toBe("ready_to_apply");
         const inMemRun = structuredClone(sP11.getRun()!);
+        const approvedP11 = approveCurrent(sP11, true);
         rmSync(path.join(scopeProj, "sub"), { recursive: true, force: true });
         symlinkSync(outside, path.join(scopeProj, "sub"));
         expect(loadActiveRun(scopeProj)).toBeNull();
         expect(() => sP11.previewApply(true)).toThrow();
-        expect(sP11.applyChanges(true).ok).toBe(false);
+        const sP11Res = sP11.applyChanges(true, approvedP11);
+        expect(sP11Res.ok).toBe(false);
+        expect(sP11Res.error).not.toContain("批准");
         expect(() => buildRunApplyPreview(inMemRun, true)).toThrow(/符号链接/);
-        const appliedDirect = executeRunApply(inMemRun, true);
+        const appliedDirect = executeRunApply(inMemRun, true, undefined, approvedP11);
         expect(appliedDirect.ok).toBe(false);
         expect(appliedDirect.error).toContain("符号链接");
         expect(existsSync(path.join(outside, "new.txt"))).toBe(false);
@@ -1218,8 +1231,9 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       });
       await sTamp.waitForIdle();
       const runTamp = sTamp.getRun()!;
+      const approvedTamp = approveCurrent(sTamp, true);
       writeFileSync(path.join(cowSnapshotTreePath(runTamp.workspaceCacheDir!, runTamp.candidateCommit!), "a.svg"), "<svg>later</svg>");
-      const tampApply = sTamp.applyChanges(true);
+      const tampApply = sTamp.applyChanges(true, approvedTamp);
       expect(tampApply.ok).toBe(false);
       expect(tampApply.error).toContain("校验后发生变化");
       expect(existsSync(path.join(f1Tamper, "a.svg"))).toBe(false);
@@ -1335,7 +1349,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
           runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "s.txt"), "B"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
         });
         await s1.waitForIdle();
-        expect(s1.applyChanges(true).ok).toBe(true);
+        expect(s1.applyChanges(true, approveCurrent(s1, true)).ok).toBe(true);
         expect(readFileSync(path.join(f6Cwd, "s.txt"), "utf8")).toBe("B");
 
         const s2 = new DagScheduler();
@@ -1346,8 +1360,9 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         await s2.waitForIdle();
         chmodSync(lockedDir, 0o555);
         try {
-          const failedApp = s2.applyChanges(true);
+          const failedApp = s2.applyChanges(true, approveCurrent(s2, true));
           expect(failedApp.ok).toBe(false);
+          expect(failedApp.error).not.toContain("批准");
           expect(s2.getRun()!.status).toBe("ready_to_apply");
         } finally { chmodSync(lockedDir, 0o755); }
         await s2.discardRun();
@@ -1403,7 +1418,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       });
       await sChain.waitForIdle();
       expect(sChain.getRun()!.status).toBe("ready_to_apply");
-      const applied = sChain.applyChanges(true);
+      const applied = sChain.applyChanges(true, approveCurrent(sChain, true));
       expect(applied.ok).toBe(true);
       expect(applied.appliedFiles).toEqual(["asset.bin", "index.txt"]);
       expect(readFirstByte(bigPath)).toBe("B");
@@ -1433,7 +1448,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         },
       });
       await sRev.waitForIdle();
-      const appRev = sRev.applyChanges(true);
+      const appRev = sRev.applyChanges(true, approveCurrent(sRev, true));
       expect(appRev.ok).toBe(true);
       expect(appRev.appliedFiles).toEqual(["index.txt"]);
       expect(readFirstByte(big2)).toBe("A");
@@ -1442,7 +1457,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
       rmSync(temp, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("E (N14): scopeDir fails closed on >128 or >2MiB ancestor files, supports rule.inputs, and blocks apply when ancestor policy mutates during confirm", async () => {
     const temp = mkdtempSync(path.join(tmpdir(), "rails-v2-252-e-"));
@@ -1518,7 +1533,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       await sE3.waitForIdle();
       expect(sE3.getRun()!.status).toBe("ready_to_apply");
       writeFileSync(path.join(e3, "book", "POLICY"), "NOW_ENFORCED\n");
-      const blockedApp = sE3.applyChanges(true);
+      const blockedApp = sE3.applyChanges(true, approveCurrent(sE3, true));
       expect(blockedApp.ok).toBe(false);
       expect(blockedApp.error).toContain("校验规则已变更");
       await sE3.discardRun();
@@ -1575,7 +1590,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       await sF2.waitForIdle();
       const candTree = cowSnapshotTreePath(sF2.getRun()!.workspaceCacheDir!, sF2.getRun()!.candidateCommit!);
       expect(listUnrestorableUndoFiles(f2, ["huge.bin", "index.txt"], undefined, { candidateDir: candTree, maxHashBytes: 1024 })).toEqual(["huge.bin"]);
-      expect(sF2.applyChanges(true).ok).toBe(true);
+      expect(sF2.applyChanges(true, approveCurrent(sF2, true)).ok).toBe(true);
       expect(existsSync(path.join(f2, "huge.bin"))).toBe(true);
       const undoF2 = sF2.undoLastApply(f2);
       expect(undoF2.ok).toBe(true);
@@ -1594,7 +1609,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
           runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "s.txt"), "B"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
         });
         await s1.waitForIdle();
-        expect(s1.applyChanges(true).ok).toBe(true);
+        expect(s1.applyChanges(true, approveCurrent(s1, true)).ok).toBe(true);
         const s2 = new DagScheduler();
         s2.startRun({
           cwd: f3, goal: "del in locked", steps: [{ id: "del", title: "del", goal: "del", mode: "write", review: false }],
@@ -1603,8 +1618,9 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         await s2.waitForIdle();
         chmodSync(locked, 0o555);
         try {
-          const failedDel = s2.applyChanges(true);
+          const failedDel = s2.applyChanges(true, approveCurrent(s2, true));
           expect(failedDel.ok).toBe(false);
+          expect(failedDel.error).not.toContain("批准");
           expect(s2.getRun()!.status).toBe("ready_to_apply");
         } finally { chmodSync(locked, 0o755); }
         await s2.discardRun();

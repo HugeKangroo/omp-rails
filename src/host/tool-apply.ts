@@ -2,10 +2,7 @@ import type { RailsSettings, RunState } from "../core/types.ts";
 import type { ApprovedApplyTarget, DagScheduler } from "../runner/dag-scheduler.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
 import { collectRunUnverifiedNotes, isCandidateVerified, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
-import {
-  checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview,
-  type SensitivePreviewRecord,
-} from "./approval.ts";
+import { checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview, type SensitivePreviewRecord } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 
 export interface ApplySchemaKit { en: (vals: readonly string[], d?: string) => any; obj: (props: Record<string, any>, required: string[]) => any; }
@@ -30,9 +27,7 @@ function handleApplyPreview(
   previewTurns: Map<string, SensitivePreviewRecord>,
 ) {
   const { run, preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
-  recordSensitivePreview(
-    previewTurns, deps.getTurnState?.(), repoKey, run, governance.sensitiveFiles, preview?.changedFiles ?? [],
-  );
+  recordSensitivePreview(previewTurns, deps.getTurnState?.(), repoKey, run, governance.sensitiveFiles, preview?.changedFiles ?? []);
   const lines = [deps.formatCompactStatus(run)];
   if (run.status === "verifying") lines.push("提示：候选改动正在执行集成校验，当前为草稿预览，校验完成前不可写回工作区。");
   if (governance.sensitiveFiles.length > 0) {
@@ -60,28 +55,28 @@ async function handleApplyCommit(
   isTrusted: boolean, settings: RailsSettings, previewTurns: Map<string, SensitivePreviewRecord>,
 ) {
   const cur = scheduler.getRun();
-  if (cur?.status === "completed") return textResult("当前计划为只读或零文件改动任务，无需写回工作区。");
-  if (cur?.status === "verifying") return textResult("写回已拦截：候选改动仍在集成校验中，校验完成前不可写回，请等待自动唤醒。", { blocked: true });
-  if (cur?.status === "apply_failed") return textResult(`写回已拦截：${cur.error ?? "上次写回中断，主目录可能已变更，禁止重复写回。"}`, { blocked: true });
-  let approved: ApprovedApplyTarget | undefined;
-  if (cur?.status === "ready_to_apply") {
-    if (cur.candidateCommit && !isCandidateVerified(cur, computeRunVerifyConfigHash(cur, isTrusted))) {
-      return textResult("写回已拦截：候选快照尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。", { blocked: true });
-    }
-    const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted), changedFiles = preview?.changedFiles ?? [];
-    const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), repoKey, cur, governance.sensitiveFiles, changedFiles, previewTurns);
-    if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
-    if (changedFiles.length > 0) {
-      const gate = await confirmCandidateApply({
-        ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles,
-        sensitiveFiles: governance.sensitiveFiles, sensitiveLinks: governance.sensitiveLinks,
-        docDriftSummary: governance.docDriftSummary, unverified: collectRunUnverifiedNotes(cur),
-      });
-      if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
-      approved = gate.approved;
-    } else {
-      approved = { runId: cur.runId, revision: cur.revision ?? 0, baseCommit: cur.baseCommit, candidateCommit: cur.candidateCommit, verifiedConfigHash: cur.verifiedConfigHash, changedFiles: [] };
-    }
+  if (!cur) return textResult("写回失败：当前项目没有可应用的任务计划。", { blocked: true });
+  if (cur.status === "completed") return textResult("当前计划为只读或零文件改动任务，无需写回工作区。");
+  if (cur.status === "verifying") return textResult("写回已拦截：候选改动仍在集成校验中，校验完成前不可写回，请等待自动唤醒。", { blocked: true });
+  if (cur.status === "apply_failed") return textResult(`写回已拦截：${cur.error ?? "上次写回中断，主目录可能已变更，禁止重复写回。"}`, { blocked: true });
+  if (cur.status !== "ready_to_apply") return textResult(`写回失败：当前计划状态为 ${cur.status}，尚未达到可应用状态，请待就绪后重新预览确认。`, { blocked: true });
+  if (cur.candidateCommit && !isCandidateVerified(cur, computeRunVerifyConfigHash(cur, isTrusted))) {
+    return textResult("写回已拦截：候选快照尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。", { blocked: true });
+  }
+  const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted), changedFiles = preview?.changedFiles ?? [];
+  const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), repoKey, cur, governance.sensitiveFiles, changedFiles, previewTurns);
+  if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
+  let approved: ApprovedApplyTarget;
+  if (changedFiles.length > 0) {
+    const gate = await confirmCandidateApply({
+      ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles,
+      sensitiveFiles: governance.sensitiveFiles, sensitiveLinks: governance.sensitiveLinks,
+      docDriftSummary: governance.docDriftSummary, unverified: collectRunUnverifiedNotes(cur),
+    });
+    if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
+    approved = gate.approved;
+  } else {
+    approved = { runId: cur.runId, revision: cur.revision ?? 0, baseCommit: cur.baseCommit, candidateCommit: cur.candidateCommit, verifiedConfigHash: cur.verifiedConfigHash, changedFiles: [] };
   }
   const res = scheduler.applyChanges(isTrusted, approved);
   if (!res.ok) return textResult(`写回失败：${res.error}`);
@@ -90,9 +85,7 @@ async function handleApplyCommit(
   const undoHint = res.unrestorableFiles?.length
     ? `；注意：${formatFileList(res.unrestorableFiles, 10)} 无法一键自动撤回`
     : "；告知用户随时可说“撤回刚才的改动”一键还原";
-  return textResult(
-    `已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}${undoHint}，回复时勿提内部工具名）。`,
-  );
+  return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}${undoHint}，回复时勿提内部工具名）。`);
 }
 
 function handleApplyUndo(

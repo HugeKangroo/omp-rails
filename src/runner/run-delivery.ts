@@ -9,9 +9,7 @@ import {
   capturePreApplyBackups, listUnrestorableUndoFiles, parentEscapesWorkspace, readUndoRecordRaw,
   restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
-import {
-  clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, isRunActive,
-} from "./run-store.ts";
+import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, isRunActive } from "./run-store.ts";
 import {
   applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks,
   isAlreadyFullyVerifiedSingleStep, verifyIntegratedCandidate,
@@ -24,10 +22,7 @@ import {
 } from "./workspace-driver.ts";
 import { inspectGitRepo, type CandidatePreview } from "./worktree.ts";
 
-export {
-  applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, verifyIntegratedCandidate,
-  type IntegratedVerifyOptions, type IntegratedVerifyResult,
-};
+export { applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, verifyIntegratedCandidate, type IntegratedVerifyOptions, type IntegratedVerifyResult };
 export interface ApplyPreviewResult { run: RunState; preview: CandidatePreview | null; governance: GovernanceHighlight; unrestorableFiles: string[]; }
 export interface ApprovedApplyTarget {
   runId: string; revision: number; baseCommit?: string; candidateCommit?: string;
@@ -143,6 +138,11 @@ export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean): 
   const displayPreview = preview && run.scopeDir ? { ...preview, changedFiles: projectRelFiles } : preview;
   return { run, preview: displayPreview, governance, unrestorableFiles };
 }
+export function isValidApprovedTarget(approved: unknown): approved is ApprovedApplyTarget {
+  if (!approved || typeof approved !== "object") return false;
+  const a = approved as Partial<ApprovedApplyTarget>;
+  return typeof a.runId === "string" && a.runId.length > 0 && typeof a.revision === "number" && Number.isInteger(a.revision) && Array.isArray(a.changedFiles);
+}
 function matchesApprovedApplyTarget(run: RunState, approved: ApprovedApplyTarget, appliedProjectFiles?: readonly string[]): boolean {
   if (run.runId !== approved.runId || (run.revision ?? 0) !== approved.revision) return false;
   if (run.baseCommit !== approved.baseCommit || run.candidateCommit !== approved.candidateCommit) return false;
@@ -152,12 +152,11 @@ function matchesApprovedApplyTarget(run: RunState, approved: ApprovedApplyTarget
   return exp.length === act.length && exp.every((f, i) => f === act[i]);
 }
 export function executeRunApply(
-  run: RunState, isProjectTrusted = false, onBeforePatch?: () => void, approved?: ApprovedApplyTarget,
+  run: RunState, isProjectTrusted: boolean, onBeforePatch: (() => void) | undefined, approved: ApprovedApplyTarget,
 ): { ok: boolean; appliedFiles: string[]; unrestorableFiles?: string[]; error?: string } {
   const fail = (error: string) => ({ ok: false, appliedFiles: [] as string[], error });
-  if (approved && !matchesApprovedApplyTarget(run, approved)) {
-    return fail("写回已中止：锁内复核发现计划版本、基线或候选快照已相对确认时发生变化，已保留最新候选供重新预览与确认。");
-  }
+  if (!isValidApprovedTarget(approved)) return fail("写回已拦截：缺少有效的写回批准对象，禁止未经确认直接写回。");
+  if (!matchesApprovedApplyTarget(run, approved)) return fail("写回已中止：锁内复核发现计划版本、基线或候选快照已相对确认时发生变化，已保留最新候选供重新预览与确认。");
   if (run.status === "completed") return { ok: true, appliedFiles: [] };
   if (run.status === "verifying") return fail("候选改动仍在集成校验中，校验完成前不可写回。");
   if (run.status === "apply_failed") return fail("上次写回过程中断，主目录可能已部分变更，请先核对文件状态，禁止重复写回。");
@@ -165,6 +164,7 @@ export function executeRunApply(
   if (!run.isGitRepo && !run.workspaceCacheDir) return fail("当前计划未启用隔离工作区，不支持后台候选写回。");
   if (!run.baseCommit || !run.candidateCommit) {
     if (collectTerminalWriteSteps(run.steps).length > 0) return fail("候选快照尚未完成集成重建，请先执行 resume 恢复并复验后再写回。");
+    if (!matchesApprovedApplyTarget(run, approved, [])) return fail("写回已中止：锁内复核发现拟写回文件清单已相对确认时发生变化，已保留最新候选供重新预览与确认。");
     cleanupRunWorkspaces(run, collectRunBranches(run)); clearRunCandidate(run);
     run.status = "applied"; run.appliedFiles = []; invalidateKnowledgeAuditCache(run.cwd);
     return { ok: true, appliedFiles: [] };
@@ -175,9 +175,7 @@ export function executeRunApply(
   if (run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) return fail(`隔离范围目录 "${run.scopeDir}" 已变为符号链接、缺失或越界项目目录，已阻止写回工作区。`);
   const targetDir = resolveRunTargetDir(run), prepared = prepareWorkspaceApply(run, run.baseCommit, run.candidateCommit);
   if (!prepared.ok) return fail(prepared.error ?? "候选写回准备失败。");
-  if (approved && !matchesApprovedApplyTarget(run, approved, toProjectRelPaths(run, prepared.appliedFiles))) {
-    return fail("写回已中止：锁内复核发现拟写回文件清单已相对确认时发生变化，已保留最新候选供重新预览与确认。");
-  }
+  if (!matchesApprovedApplyTarget(run, approved, toProjectRelPaths(run, prepared.appliedFiles))) return fail("写回已中止：锁内复核发现拟写回文件清单已相对确认时发生变化，已保留最新候选供重新预览与确认。");
   const escapingPaths = prepared.appliedFiles.filter((f) => parentEscapesWorkspace(targetDir, f));
   if (escapingPaths.length > 0) return fail(`候选改动包含越界或受保护内部路径（${escapingPaths.join(", ")}），已阻止写回工作区。`);
   const cowCap = cowUndoCapForRun(run), gitBase = run.isGitRepo ? run.baseCommit : undefined, candidateDir = resolveCandidateInspectDir(run);

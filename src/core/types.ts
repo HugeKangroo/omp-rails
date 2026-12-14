@@ -54,5 +54,5 @@ export interface RunState {
   budgetPaused?: boolean; budgetStopped?: boolean; steps: StepState[];
   spentUsd: number; maxCostUsd: number; rigor: RigorMode; createdAt: number; updatedAt: number;
   summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
-  error?: string; appliedFiles?: string[];
+  error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];
 }

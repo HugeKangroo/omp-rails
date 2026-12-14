@@ -2,7 +2,7 @@ import type { RailsMode, RunState } from "../core/types.ts";
 import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
 
 const STATUS_KEY = "omp-rails";
-const NOTIFIED_SIGNATURES = new WeakMap<object, string>();
+const NOTIFIED_SIGNATURES = new Map<string, string>();
 
 export function formatStatusLine(mode: RailsMode, run: RunState | null): string | undefined {
   if (mode === "off") return undefined;
@@ -28,12 +28,15 @@ export function formatStatusLine(mode: RailsMode, run: RunState | null): string 
 function pickAttentionNotice(run: RunState | null): { sig: string; msg: string; level: "info" | "warning" | "error" } | null {
   if (!run) return null;
   const done = run.steps.filter((s) => s.status === "passed").length, total = run.steps.length;
-  const waiting = run.steps.filter((s) => s.status === "waiting_decision").length;
-  const sig = `${run.runId}:${run.status}:${done}:${waiting}:${run.budgetPaused ? 1 : 0}`;
-  if (run.status === "failed") return { sig, level: "error", msg: `后台任务已失败停止（${done}/${total}），请在对话中回复查看原因或重试。` };
-  if (run.status === "apply_failed") return { sig, level: "error", msg: `改动写回中断（${done}/${total}），请核对工作区或回复撤回。` };
-  if (run.budgetPaused || run.status === "waiting_decision" || waiting > 0) return { sig, level: "warning", msg: `后台任务需要你拍板（${done}/${total}），请在对话中回复。` };
-  if (run.status === "ready_to_apply") return { sig, level: "info", msg: `后台改动已就绪（${done}/${total}），请在对话中回复确认写回或放弃。` };
+  const waiting = run.steps.filter((s) => s.status === "waiting_decision");
+  if (run.status === "failed") return { sig: `${run.runId}:failed`, level: "error", msg: `后台任务已失败停止（${done}/${total}），请在对话中回复查看原因或重试。` };
+  if (run.status === "apply_failed") return { sig: `${run.runId}:apply_failed`, level: "error", msg: `改动写回中断（${done}/${total}），请核对工作区或回复撤回。` };
+  if (run.budgetPaused || run.status === "waiting_decision" || waiting.length > 0) {
+    const waitKey = waiting.map((s) => `${s.id}@${s.decision?.askedAt ?? 0}`).sort().join(",");
+    const sig = run.budgetPaused ? `${run.runId}:budget:${run.spentUsd.toFixed(4)}/${run.maxCostUsd.toFixed(2)}${waitKey ? `:${waitKey}` : ""}` : `${run.runId}:waiting:${waitKey}`;
+    return { sig, level: "warning", msg: `后台任务需要你拍板（${done}/${total}），请在对话中回复。` };
+  }
+  if (run.status === "ready_to_apply") return { sig: `${run.runId}:ready:${run.candidateCommit ?? ""}`, level: "info", msg: `后台改动已就绪（${done}/${total}），请在对话中回复确认写回或放弃。` };
   return null;
 }
 export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null): void {
@@ -41,10 +44,12 @@ export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | 
   if (!ui) return;
   try { ui.setStatus?.(STATUS_KEY, formatStatusLine(mode, run)); } catch (err) { void err; }
   if (mode === "off") return;
-  const notice = pickAttentionNotice(run);
-  if (!notice || NOTIFIED_SIGNATURES.get(ui) === notice.sig) return;
-  NOTIFIED_SIGNATURES.set(ui, notice.sig);
-  try { ui.notify?.(notice.msg, notice.level); } catch (err) { void err; }
+  const key = run?.cwd ?? hostCtx?.cwd ?? "", notice = pickAttentionNotice(run);
+  if (!notice) { NOTIFIED_SIGNATURES.delete(key); return; }
+  if (typeof ui.notify !== "function" || NOTIFIED_SIGNATURES.get(key) === notice.sig) return;
+  if (NOTIFIED_SIGNATURES.size >= 64) NOTIFIED_SIGNATURES.clear();
+  NOTIFIED_SIGNATURES.set(key, notice.sig);
+  try { ui.notify(notice.msg, notice.level); } catch (err) { void err; }
 }
 
 export function formatReadOnlyDagSummary(run: RunState | null): string {

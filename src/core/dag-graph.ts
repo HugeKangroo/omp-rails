@@ -23,7 +23,7 @@ export function toInitialStepState(input: StepInput): StepState {
     ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
     ...(acceptance ? { acceptance } : {}), ...(verify ? { verify } : {}),
     ...(typeof input.review === "boolean" ? { review: input.review } : {}),
-    ...(input.retryable === true && input.mode === "action" ? { retryable: true } : {}),
+    ...(input.retryable === true && input.mode !== "read" ? { retryable: true } : {}),
     status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
 }

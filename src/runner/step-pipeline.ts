@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
-import { collectEffectiveAncestorIds, collectUpstreamWriteSteps } from "../core/dag-graph.ts";
-import type { UpstreamDeliverable } from "../core/deliverable.ts";
+import { collectUpstreamWriteSteps } from "../core/dag-graph.ts";
+import { collectUpstreamDeliverables, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
 import { getRigorPolicy } from "../core/settings.ts";
 import type { PendingReviewState, RailsSettings, RunState, StepState } from "../core/types.ts";
@@ -22,7 +22,6 @@ export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime };
 function prepareNonWriteWorkDir(run: RunState, step: StepState): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
   const up = collectUpstreamWriteSteps(step, run.steps);
   if (up.length === 0) return { ok: true, workDir: resolveRunTargetDir(run) };
-  if (up.length === 1 && step.mode === "read" && up[0]?.worktreePath && existsSync(up[0].worktreePath)) return { ok: true, workDir: up[0].worktreePath };
   if (step.worktreePath && existsSync(step.worktreePath)) return { ok: true, workDir: step.worktreePath };
   const wt = createStepWorkspace(run, step.id, up[0]!.commitSha!);
   if (up.length > 1) {
@@ -93,7 +92,11 @@ function appendStepReceiptLog(run: RunState, step: StepState, entry: string): vo
     const st = safeLstat(abs);
     if (st && st.size >= MAX_RECEIPT_LOG_BYTES) return;
     mkdirSync(path.dirname(abs), { recursive: true });
-    appendFileSync(abs, `${new Date().toISOString()} [attempt=${step.attempt}] ${entry}\n`, "utf8");
+    const ts = `${new Date().toISOString()} [attempt=${step.attempt}]`, line = `${ts} ${entry}\n`;
+    const cap = (st?.size ?? 0) + Buffer.byteLength(line) >= MAX_RECEIPT_LOG_BYTES
+      ? `${ts} [已截断：回执日志达到 ${MAX_RECEIPT_LOG_BYTES} 字节上限，后续条目已省略]\n`
+      : "";
+    appendFileSync(abs, `${line}${cap}`, "utf8");
     step.receiptPath = abs;
   } catch (err) { void err; }
 }
@@ -123,10 +126,13 @@ function recordExternalSideEffect(run: RunState, step: StepState, ev: ExternalSi
     popInFlightCall(ledger.inFlight, ev.toolName, ev.callId);
     if (ev.isError) { ledger.failedCalls.push(ev.callId ? `${ev.toolName}:${ev.callId}` : ev.toolName); step.lastExternalFailed = true; }
     else { ledger.succeededCalls += 1; if (!nonRetryable) step.lastExternalFailed = false; }
-    const line = ev.isError ? `[${ev.toolName}] ERROR: ${ev.receipt ?? "failed"}` : (ev.receipt ? `[${ev.toolName}] ${ev.receipt}` : `[${ev.toolName}] completed`);
+    const fallback = ev.isError ? "failed" : "completed";
+    const rec = ev.receipt ? sanitizeReceiptText(ev.receipt, 600) : "";
+    const full = ev.fullReceipt ? sanitizeReceiptText(ev.fullReceipt, 4_000) : rec;
+    const line = ev.isError ? `[${ev.toolName}] ERROR: ${rec || fallback}` : (rec ? `[${ev.toolName}] ${rec}` : `[${ev.toolName}] completed`);
     const idx = tools.lastIndexOf(pendingLine);
     if (idx >= 0) tools[idx] = line; else if (!tools.includes(line)) tools.push(line);
-    appendStepReceiptLog(run, step, `${ev.isError ? "ERROR" : "OK"} [${ev.toolName}]${tagId}: ${ev.fullReceipt ?? ev.receipt ?? (ev.isError ? "failed" : "completed")}`);
+    appendStepReceiptLog(run, step, `${ev.isError ? "ERROR" : "OK"} [${ev.toolName}]${tagId}: ${full || fallback}`);
   }
   step.priorReceipt = joinStructuredReceipt(tools, summaries);
   if (nonRetryable) step.externalOutcomeUnconfirmed = ledger.inFlight.length > 0;
@@ -145,7 +151,7 @@ async function invokeWorkerTurn(
   upstreamSummaries: readonly UpstreamDeliverable[], repairFeedback: string | undefined, readOnlyRepair: boolean,
   escalateModel: boolean, signal: AbortSignal, persist: () => void, lane?: AgentLaneCallbacks,
 ): Promise<ExecuteStepTurnResult> {
-  const onExternalSideEffect = step.mode === "action" ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist) : undefined;
+  const onExternalSideEffect = step.mode !== "read" ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist) : undefined;
   const shared = {
     step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries,
     runGoal: run.goal, runContext: run.context, runAcceptance: run.acceptance, runVerify: run.verify,
@@ -155,32 +161,6 @@ async function invokeWorkerTurn(
   return runtime.executeTurn
     ? runtime.executeTurn(shared)
     : executeStepTurn({ ...shared, pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, isProjectTrusted: runtime.isProjectTrusted, readOnlyRepair });
-}
-const toUpstreamDeliverable = (s: StepState, indirect: boolean): UpstreamDeliverable => ({
-  id: s.id, title: indirect ? `${s.title} (ancestor)` : s.title, summary: s.summary ?? "",
-  ...(s.reportPath ? { reportPath: s.reportPath } : {}), ...(s.reportToc?.length ? { reportToc: s.reportToc } : {}),
-  ...(s.artifacts ? { artifacts: s.artifacts } : {}), ...(s.reviewResult?.unverified?.length ? { unverified: s.reviewResult.unverified } : {}),
-  ...(s.decisionHistory?.length ? { decisionHistory: s.decisionHistory } : {}),
-});
-function collectUpstreamDeliverables(run: RunState, step: StepState): UpstreamDeliverable[] {
-  const byId = new Map(run.steps.map((s) => [s.id, s]));
-  const directIds = step.join === "first_pass" && step.winnerStepId ? [step.winnerStepId] : step.dependsOn;
-  const directSet = new Set(directIds);
-  const direct = directIds
-    .map((id) => byId.get(id))
-    .filter((s): s is StepState => Boolean(s && s.status === "passed" && !s.supersededByFirstPass && s.summary))
-    .map((s) => toUpstreamDeliverable(s, false));
-  const distMap = collectEffectiveAncestorIds(directIds, byId);
-  const eligible = run.steps
-    .filter((s) => distMap.has(s.id) && !directSet.has(s.id) && s.id !== step.id && s.status === "passed" && !s.supersededByFirstPass && Boolean(s.summary))
-    .sort((a, b) => (distMap.get(a.id)! - distMap.get(b.id)!) || a.id.localeCompare(b.id));
-  const selectedIds = new Set<string>();
-  let plainCount = 0;
-  for (const s of eligible) {
-    const carriesCritical = Boolean(s.reviewResult?.unverified?.length || s.decisionHistory?.length || s.reportPath);
-    if (carriesCritical || plainCount < 4) { selectedIds.add(s.id); if (!carriesCritical) plainCount += 1; }
-  }
-  return [...eligible.filter((s) => selectedIds.has(s.id)).reverse().map((s) => toUpstreamDeliverable(s, true)), ...direct];
 }
 function settleNonDoneTurn(
   run: RunState, step: StepState, turn: ExecuteStepTurnResult, signal: AbortSignal, persist: () => void,
@@ -264,7 +244,7 @@ export async function runStepPipeline(input: {
     if (attempt > 1 && isBudgetExceeded(run)) { run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; persist(); return; }
     let assistantText: string;
     const pending = attempt === 1 ? step.pendingReview : undefined;
-    const readOnlyRepair = step.mode === "action" && step.hadExternalSideEffect === true && step.retryable !== true;
+    const readOnlyRepair = step.mode !== "read" && step.hadExternalSideEffect === true && step.retryable !== true;
     const preConflictFps = new Map<string, FileFingerprint>();
     if (pending) {
       assistantText = pending.output; step.pendingReview = undefined; step.reviewResult = undefined; step.error = undefined;

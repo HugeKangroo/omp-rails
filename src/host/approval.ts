@@ -13,34 +13,32 @@ export interface HostBudgetApprovalResult { decision: "continue" | "stop" | "kee
 export const formatFileList = (files: readonly string[], max = 15): string =>
   files.length === 0 ? "(无)" : (files.length <= max ? files.join(", ") : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`);
 export interface SensitivePreviewRecord { epoch: number; runId: string; sig: string; turn: number; }
-export const previewSig = (run: RunState, sensitive: readonly string[], changed: readonly string[]): string =>
-  `${candidateApprovalSig(run, sensitive, changed)}|${run.updatedAt}`;
+export const candidateApprovalSig = (run: RunState, sensitive: readonly string[], changed: readonly string[]): string =>
+  [run.cwd, run.runId, run.baseCommit ?? "", run.candidateCommit ?? "", sensitive.join(","), changed.join(",")].join("|");
 export function recordSensitivePreview(
   previewTurns: Map<string, SensitivePreviewRecord>, turnState: { epoch: number; turn: number } | undefined,
   repoKey: string, run: RunState, sensitive: readonly string[], changed: readonly string[],
 ): void {
-  if (!turnState || run.status !== "ready_to_apply" || sensitive.length === 0) return;
-  const sig = previewSig(run, sensitive, changed), prev = previewTurns.get(repoKey);
-  if (!prev || prev.epoch !== turnState.epoch || prev.runId !== run.runId || prev.sig !== sig) {
-    previewTurns.set(repoKey, { epoch: turnState.epoch, runId: run.runId, sig, turn: turnState.turn });
+  if (run.status !== "ready_to_apply" || changed.length === 0) return;
+  const epoch = turnState?.epoch ?? 0, turn = turnState?.turn ?? 0;
+  const sig = candidateApprovalSig(run, sensitive, changed), prev = previewTurns.get(repoKey);
+  if (!prev || prev.epoch !== epoch || prev.runId !== run.runId || prev.sig !== sig) {
+    previewTurns.set(repoKey, { epoch, runId: run.runId, sig, turn });
   }
 }
 export function checkSensitiveApplyBarrier(
   turnState: { epoch: number; turn: number } | undefined, repoKey: string, run: RunState,
   sensitive: readonly string[], changed: readonly string[], previewTurns: Map<string, SensitivePreviewRecord>,
 ): string | null {
-  if (!turnState || sensitive.length === 0) return null;
-  const sig = previewSig(run, sensitive, changed), rec = previewTurns.get(repoKey), files = sensitive.join(", ");
-  if (!rec || rec.epoch !== turnState.epoch || rec.runId !== run.runId || rec.sig !== sig) {
-    return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，必须先执行 preview 并向用户逐项说明后结束本轮，等待用户下一轮明确同意再 apply。`;
-  }
-  if (turnState.turn <= rec.turn) {
-    return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，不可与 preview 在同一轮连续写回。请先向用户展示预览与敏感文件清单并结束本轮，待用户下一轮明确同意后再执行 apply。`;
-  }
+  const epoch = turnState?.epoch ?? 0, sig = candidateApprovalSig(run, sensitive, changed), rec = previewTurns.get(repoKey);
+  const sameRun = Boolean(rec && rec.epoch === epoch && rec.runId === run.runId);
+  if (sensitive.length > 0 && turnState) {
+    const files = sensitive.join(", ");
+    if (!sameRun || rec!.sig !== sig) return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，必须先执行 preview 并向用户逐项说明后结束本轮，等待用户下一轮明确同意再 apply。`;
+    if (turnState.turn <= rec!.turn) return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，不可与 preview 在同一轮连续写回。请先向用户展示预览与敏感文件清单并结束本轮，待用户下一轮明确同意后再执行 apply。`;
+  } else if (sameRun && rec!.sig !== sig) return "写回已拦截：自上次 preview 以来候选改动已变化，请先重新执行 preview 展示最新差异后再确认写回。";
   return null;
 }
-export const candidateApprovalSig = (run: RunState, sensitive: readonly string[], changed: readonly string[]): string =>
-  [run.cwd, run.runId, run.baseCommit ?? "", run.candidateCommit ?? "", sensitive.join(","), changed.join(",")].join("|");
 
 export async function verifyHostApplyApproval(ctx: any, input: HostApplyApprovalInput): Promise<HostApplyApprovalResult> {
   if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
@@ -69,10 +67,7 @@ export async function verifyHostActionRetryApproval(
   ctx: any, run: RunState, step: StepState, answer: string,
 ): Promise<HostApplyApprovalResult> {
   if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
-    return {
-      approved: false,
-      reason: "重新开放外部操作已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实允许重做具有外部副作用的步骤；如需仅基于已有回执补证，请去掉 allowActionRetry 后重试。",
-    };
+    return { approved: false, reason: "重新开放外部操作已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实允许重做具有外部副作用的步骤；如需仅基于已有回执补证，请去掉 allowActionRetry 后重试。" };
   }
   const receipt = step.priorReceipt?.trim() ? `\n已有回执摘要：${step.priorReceipt.trim().slice(0, 240)}` : "";
   const body = `任务：${run.goal}\n步骤：${step.title} (${step.id})\n用户答复：${answer}${receipt}\n\n确认重新开放外部/命令工具执行权限吗？（可能导致外部系统被再次操作）`;

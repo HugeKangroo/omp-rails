@@ -1,5 +1,5 @@
 import { collectTerminalWriteSteps } from "../core/dag-graph.ts";
-import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
+import { classifyDeliverableArtifacts, collectUpstreamDeliverables } from "../core/deliverable.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { computeVerifyConfigHash, formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
@@ -80,9 +80,11 @@ async function maybeReviewIntegratedCandidate(
   if ((!options.reviewStep && !options.pi) || !effectiveSettings) return { ok: true };
   const allOptedOut = passedWrites.length > 0 && passedWrites.every((s) => s.review === false);
   const acceptance = [...new Set([...(run.acceptance ?? []), ...passedWrites.flatMap((s) => s.acceptance ?? [])])];
-  const decisionHistory = passedWrites.flatMap((s) => s.decisionHistory ?? []);
+  const termWrites = collectTerminalWriteSteps(run.steps);
+  const depIds = (termWrites.length > 0 ? termWrites : passedWrites).map((s) => s.id);
+  const decisionHistory = run.steps.filter((s) => s.status === "passed" && !s.supersededByFirstPass).flatMap((s) => s.decisionHistory ?? []);
   const synthStep: StepState = {
-    id: "_integrate", title: "集成复核", goal: run.goal, mode: "write", dependsOn: [], join: "all",
+    id: "_integrate", title: "集成复核", goal: run.goal, mode: "write", dependsOn: depIds, join: "all",
     ...(allOptedOut ? { review: false } : {}),
     ...(acceptance.length > 0 ? { acceptance } : {}),
     ...(decisionHistory.length > 0 ? { decisionHistory } : {}),
@@ -98,9 +100,10 @@ async function maybeReviewIntegratedCandidate(
   if (offloaded.offloadError) return { ok: false, reason: `集成复核完整报告落盘失败：${offloaded.offloadError}` };
   const artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
   const diff = changedFiles.length > 0 ? buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!) : EMPTY_REVIEW_DIFF;
+  const upstreamDeliverables = collectUpstreamDeliverables(run, synthStep);
   const rev = await invokeBlindReviewWithBilling({
     step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch,
-    truncated: diff.truncated, ...(workerOutput ? { workerOutput } : {}), ...offloaded,
+    truncated: diff.truncated, ...(workerOutput ? { workerOutput } : {}), ...offloaded, upstreamDeliverables,
     ...(run.context ? { runContext: run.context } : {}), ...(artifacts ? { artifacts } : {}),
     signal: options.signal, reviewStep: options.reviewStep, pi: options.pi, hostCtx: options.hostCtx,
     settings: effectiveSettings, launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted,
@@ -143,21 +146,22 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
       if (!res.ok || dirtyAfterVerify) {
         const reason = dirtyAfterVerify ? "集成复验期间修改了工作树文件，验证内容与交付快照不一致，已阻止写回。"
           : `候选合并后的集成复验失败：${res.failed ? formatFastVerifyFailure(res.failed) : "验证未通过"}`;
-        return { ok: false, reason };
+        return { ok: false, reason, verifyRuns };
       }
     }
     const reviewOut = await maybeReviewIntegratedCandidate(run, passedWrites, verifyDir, changedFiles, verifyRuns, verifySnap.hash, maxReviewAttempts, options);
-    return reviewOut.ok ? { ...reviewOut, configHash: verifySnap.hash } : reviewOut;
+    return reviewOut.ok ? { ...reviewOut, configHash: verifySnap.hash, verifyRuns } : { ...reviewOut, verifyRuns };
   } finally { removeWorkspaceHandle(run, tempWt.stageRoot ?? tempWt.worktreePath, tempWt.branchName); }
 }
 export function applyIntegratedVerifyOutcome(
   run: RunState, expectedCandidate: string, check: IntegratedVerifyResult, isProjectTrusted = false,
 ): void {
+  const savedVerify = check.verifyRuns?.length ? check.verifyRuns : undefined;
   if (check.ok) {
     const currentHash = computeRunVerifyConfigHash(run, isProjectTrusted);
     if (!check.configHash || check.configHash !== currentHash) {
       run.verifiedCandidateCommit = undefined; run.verifiedConfigHash = undefined; run.integratedReview = undefined;
-      run.pendingIntegratedReview = undefined; run.status = "paused";
+      run.integratedVerifyRuns = undefined; run.pendingIntegratedReview = undefined; run.status = "paused";
       run.error = "集成校验或复核期间项目校验规则或校验输入已变更，已阻止按旧结果放行，请执行 resume 按最新规则复验。";
     } else {
       run.pendingIntegratedReview = undefined;
@@ -165,10 +169,10 @@ export function applyIntegratedVerifyOutcome(
       if (finalChanged.length === 0) {
         cleanupRunWorkspaces(run, collectRunBranches(run));
         clearRunCandidate(run);
-        run.integratedReview = check.reviewResult; run.status = "completed"; run.error = undefined;
+        run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "completed"; run.error = undefined;
       } else {
         run.verifiedCandidateCommit = expectedCandidate; run.verifiedConfigHash = check.configHash;
-        run.integratedReview = check.reviewResult; run.status = "ready_to_apply"; run.error = undefined;
+        run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "ready_to_apply"; run.error = undefined;
       }
     }
   } else if (check.budgetPaused) {
@@ -181,10 +185,10 @@ export function applyIntegratedVerifyOutcome(
       retriesUsed: (prev?.retriesUsed ?? 0) + (check.reviewAttemptsUsed ?? 0),
       verified: true,
     };
-    run.budgetPaused = true; run.status = "waiting_decision"; run.error = undefined;
+    run.integratedVerifyRuns = undefined; run.budgetPaused = true; run.status = "waiting_decision"; run.error = undefined;
   } else {
     if (run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
-    clearRunCandidate(run); run.integratedReview = check.reviewResult; run.status = "failed"; run.error = check.reason ?? "集成复验失败。";
+    clearRunCandidate(run); run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "failed"; run.error = check.reason ?? "集成复验失败。";
   }
   run.summary = formatDeliveryReport(run);
 }

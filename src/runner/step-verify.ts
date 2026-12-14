@@ -117,20 +117,18 @@ const UNCONFIRMED_OPTIONS = ["已人工核实完成", "仍然无法核实（保�
 const unconfirmedGate = (question: string): StepGateOutcome => ({
   passed: false, feedback: "", needsDecision: { kind: "unconfirmed_action", question, options: UNCONFIRMED_OPTIONS, askedAt: Date.now() },
 });
-function checkActionOutcomeGate(step: StepState, verifiedOutcome: boolean, reviewRes?: StepReviewResult): StepGateOutcome | null {
+function checkActionOutcomeGate(step: StepState, verifiedOutcome: boolean, _reviewRes?: StepReviewResult): StepGateOutcome | null {
   if (step.mode !== "action") return null;
-  const stickyFail = step.retryable !== true && (step.lastExternalFailed === true || Boolean(step.actionLedger?.failedCalls.length));
-  if (stickyFail || step.lastExternalFailed === true) {
-    if (step.retryable === true && !verifiedOutcome) {
-      return { passed: false, feedback: "最近一次外部工具调用返回失败；请先排查并重新成功执行，或调用 need_decision 说明无法完成原因。" };
-    }
-    if (step.retryable !== true && (!verifiedOutcome || Boolean(reviewRes?.unverified?.length))) {
-      return unconfirmedGate("外部操作调用返回失败且未经自动校验确认成功，请先核对外部系统实际状态后再决定继续、重试或取消。");
-    }
+  if (step.retryable === true) {
+    return step.lastExternalFailed === true && !verifiedOutcome
+      ? { passed: false, feedback: "最近一次外部工具调用返回失败；请先排查并重新成功执行，或调用 need_decision 说明无法完成原因。" }
+      : null;
   }
-  const inFlight = step.externalOutcomeUnconfirmed === true || (step.retryable !== true && Boolean(step.actionLedger?.inFlight.length));
-  if ((!verifiedOutcome || Boolean(reviewRes?.unverified?.length)) && inFlight) {
-    return unconfirmedGate("上一次外部操作在中途中断且结果尚未经自动校验确认，请先核对外部系统实际状态后再决定如何收尾。");
+  if (step.lastExternalFailed === true || Boolean(step.actionLedger?.failedCalls.length)) {
+    return unconfirmedGate("外部操作调用返回失败，请先人工核对外部系统实际状态后再决定继续、重试或取消。");
+  }
+  if (step.externalOutcomeUnconfirmed === true || Boolean(step.actionLedger?.inFlight.length)) {
+    return unconfirmedGate("上一次外部操作在中途中断且结果尚未确认，请先人工核对外部系统实际状态后再决定如何收尾。");
   }
   return null;
 }
@@ -231,8 +229,15 @@ async function runSealedWriteVerifyAndReview(input: {
           : revGate;
       }
     }
-    if (!pending && step.changedFiles.length === 0 && !isMergeCommit && !workerOutput.trim() && step.verifyRuns.length === 0 && !needReview) {
-      return { passed: false, feedback: "写步骤未产生任何文件改动，且未返回有效说明或通过自动校验/复核，无法判定已完成。" };
+    const notes: string[] = [];
+    if (!pending && step.changedFiles.length === 0 && !isMergeCommit && step.verifyRuns.length === 0 && !needReview) {
+      if (!workerOutput.trim()) return { passed: false, feedback: "写步骤未产生任何文件改动，且未返回有效说明或通过自动校验/复核，无法判定已完成。" };
+      notes.push("写步骤未产生文件改动且未执行校验或独立复核，请核对目标产物是否已真实满足要求");
+    }
+    if (newIgnored?.length) notes.push(`工作区新增被忽略且不会随写回交付的文件：${newIgnored.join(", ")}`);
+    if (notes.length > 0) {
+      const prev = step.reviewResult;
+      step.reviewResult = prev ? { ...prev, unverified: [...(prev.unverified ?? []), ...notes] } : { passed: false, verdict: "未执行独立复核", issues: [], unverified: notes };
     }
     step.verifiedCommitSha = step.commitSha; step.verifiedConfigHash = verifySnap.hash; step.conflictFiles = undefined;
     return { passed: true, feedback: "" };

@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { collectEffectiveAncestorIds } from "./dag-graph.ts";
 import { normalizeRelPath, resolveSafeTargetRealpath } from "./paths.ts";
-import type { StepArtifacts, StepDecisionRecord } from "./types.ts";
+import type { RunState, StepArtifacts, StepDecisionRecord, StepState } from "./types.ts";
 
 const VISUAL_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".pdf"]);
 const MEDIA_3D_EXTS = new Set([
@@ -107,4 +108,31 @@ export function formatUpstreamDeliverable(u: UpstreamDeliverable): string {
     lines.push(`  Full report: ${u.reportPath} (L1 above is an index; use \`read\` with line ranges from Outline whenever you need exact figures, details, or full context)`);
   }
   return lines.join("\n");
+}
+
+const toUpstreamDeliverable = (s: StepState, indirect: boolean): UpstreamDeliverable => ({
+  id: s.id, title: indirect ? `${s.title} (ancestor)` : s.title, summary: s.summary ?? "",
+  ...(s.reportPath ? { reportPath: s.reportPath } : {}), ...(s.reportToc?.length ? { reportToc: s.reportToc } : {}),
+  ...(s.artifacts ? { artifacts: s.artifacts } : {}), ...(s.reviewResult?.unverified?.length ? { unverified: s.reviewResult.unverified } : {}),
+  ...(s.decisionHistory?.length ? { decisionHistory: s.decisionHistory } : {}),
+});
+
+export function collectUpstreamDeliverables(run: RunState, step: StepState): UpstreamDeliverable[] {
+  const byId = new Map(run.steps.map((s) => [s.id, s]));
+  const directIds = step.join === "first_pass" && step.winnerStepId ? [step.winnerStepId] : step.dependsOn;
+  const directSet = new Set(directIds);
+  const isDeliverable = (s: StepState | undefined): s is StepState =>
+    Boolean(s && s.status === "passed" && !s.supersededByFirstPass && (s.summary || s.decisionHistory?.length || s.reviewResult?.unverified?.length || s.reportPath));
+  const direct = directIds.map((id) => byId.get(id)).filter(isDeliverable).map((s) => toUpstreamDeliverable(s, false));
+  const distMap = collectEffectiveAncestorIds(directIds, byId);
+  const eligible = run.steps
+    .filter((s) => distMap.has(s.id) && !directSet.has(s.id) && s.id !== step.id && isDeliverable(s))
+    .sort((a, b) => (distMap.get(a.id)! - distMap.get(b.id)!) || a.id.localeCompare(b.id));
+  const selectedIds = new Set<string>();
+  let plainCount = 0;
+  for (const s of eligible) {
+    const carriesCritical = Boolean(s.reviewResult?.unverified?.length || s.decisionHistory?.length || s.reportPath);
+    if (carriesCritical || plainCount < 4) { selectedIds.add(s.id); if (!carriesCritical) plainCount += 1; }
+  }
+  return [...eligible.filter((s) => selectedIds.has(s.id)).reverse().map((s) => toUpstreamDeliverable(s, true)), ...direct];
 }

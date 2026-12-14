@@ -35,7 +35,12 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
     ? ""
     : " Only call `need_decision` if you hit a genuine ambiguity, missing preference, or creative/direction trade-off requiring the human user's decision.";
   const modeGuidance = input.readOnlyRepair
-    ? `You are in READ-ONLY repair/reconciliation mode because an external side-effecting tool ALREADY ran in an earlier attempt. Non-read-only external tools (bash, eval, mutating calls) have been removed from your active tool list. Do NOT fabricate or claim a new external mutation — only revise the report/explanation based on the captured receipt, run read-only verification if available, or call \`need_decision\` if human reconciliation or explicit re-authorization is needed.`
+    ? (input.step.mode === "write"
+      ? "You are in EXTERNAL-LOCKED repair mode because non-local external tools ALREADY ran in an earlier attempt. "
+        + "External non-local tools have been locked to prevent duplicate submissions. Do NOT re-submit external operations "
+        + "(via MCP/browser or bash) — only fix local workspace files, run local verification, or add/revise explanation, "
+        + "or call `need_decision` if human reconciliation or re-authorization is required."
+      : `You are in READ-ONLY repair/reconciliation mode because an external side-effecting tool ALREADY ran in an earlier attempt. Non-read-only external tools (bash, eval, mutating calls) have been removed from your active tool list. Do NOT fabricate or claim a new external mutation — only revise the report/explanation based on the captured receipt, run read-only verification if available, or call \`need_decision\` if human reconciliation or explicit re-authorization is needed.`)
     : (input.step.mode === "read"
       ? `Stay strictly read-only. Separate verified facts (citing observed files/lines/sources) from inferences; explicitly flag unverified facts, gaps, or uncovered scope instead of guessing to pad your answer.${decisionRule} Finish with a concise, well-structured factual report.`
       : (input.step.mode === "action"
@@ -51,36 +56,35 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
   if (input.step.instructions) blocks.push(`<step-instructions>\n${input.step.instructions}\n</step-instructions>`);
   return blocks.join("\n\n");
 }
+function formatReceiptPrompt(step: StepState): string | null {
+  if (!step.priorReceipt?.trim() && !step.receiptPath && !step.hadExternalSideEffect) return null;
+  const head = step.hadExternalSideEffect
+    ? (step.mode === "write"
+      ? "Previous execution receipt (listed external operations ALREADY happened and must NOT be re-submitted — only fix local files or add explanation, or call need_decision):"
+      : "Previous execution output / receipt (external tools ALREADY ran; do NOT repeat external submissions, sends, or creates — revise the report, verify read-only, or call need_decision):")
+    : "Previous attempt output / receipt (avoid repeating already-completed external actions; revise or fill missing evidence based on this output):";
+  const logHint = step.receiptPath ? `\nCaptured receipt log (redacted; entries/log may be truncated): ${step.receiptPath} (use \`read\` for earlier entries omitted below)` : "";
+  const body = step.priorReceipt?.trim() ? `~~~~\n${step.priorReceipt.trim().slice(0, 6_000)}\n~~~~` : "(no text receipt captured before the earlier attempt ended)";
+  return `${head}${logHint}\n${body}`;
+}
 export function buildStepUserPrompt(
   input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runGoal" | "runContext" | "runAcceptance" | "runVerify" | "repairFeedback" | "readOnlyRepair">,
 ): string {
   const parts: string[] = [];
   if (input.readOnlyRepair) {
-    parts.push("[READ-ONLY REPAIR MODE: External tools already ran in an earlier attempt. Ignore any phrasing below requesting bash/eval/browser mutations; do not repeat external actions.]");
+    parts.push(input.step.mode === "write"
+      ? "[EXTERNAL-LOCKED REPAIR MODE: Listed external operations ALREADY happened in an earlier attempt and must NOT be re-submitted. Only fix local files or add explanation.]"
+      : "[READ-ONLY REPAIR MODE: External tools already ran in an earlier attempt. Ignore any phrasing below requesting bash/eval/browser mutations; do not repeat external actions.]");
   }
   parts.push(`Task goal:\n${input.step.goal}`);
-  if (input.runGoal?.trim() && !input.step.goal.includes(input.runGoal.trim())) {
-    parts.push(`Overall plan goal:\n${input.runGoal.trim()}`);
-  }
-  if (input.runContext?.trim() && !input.step.goal.includes(input.runContext.trim())) {
-    parts.push(`Background & constraints:\n${input.runContext.trim()}`);
-  }
-  if (input.step.acceptance?.length) {
-    parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
-  }
+  if (input.runGoal?.trim() && !input.step.goal.includes(input.runGoal.trim())) parts.push(`Overall plan goal:\n${input.runGoal.trim()}`);
+  if (input.runContext?.trim() && !input.step.goal.includes(input.runContext.trim())) parts.push(`Background & constraints:\n${input.runContext.trim()}`);
+  if (input.step.acceptance?.length) parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
   const extraPlanAcc = (input.runAcceptance ?? []).filter((a) => !input.step.acceptance?.includes(a));
-  if (extraPlanAcc.length > 0) {
-    parts.push(
-      `Overall plan acceptance criteria (final integrated deliverable must satisfy these; your step covers its assigned part without contradicting them):\n- ${extraPlanAcc.join("\n- ")}`,
-    );
-  }
-  if (input.step.verify?.length) {
-    parts.push(`Automated checks that will run after this step:\n- ${input.step.verify.join("\n- ")}`);
-  }
+  if (extraPlanAcc.length > 0) parts.push(`Overall plan acceptance criteria (final integrated deliverable must satisfy these; your step covers its assigned part):\n- ${extraPlanAcc.join("\n- ")}`);
+  if (input.step.verify?.length) parts.push(`Automated checks that will run after this step:\n- ${input.step.verify.join("\n- ")}`);
   const extraPlanVerify = (input.runVerify ?? []).filter((v) => !input.step.verify?.includes(v));
-  if (extraPlanVerify.length > 0) {
-    parts.push(`Overall plan automated checks (will run after all branches integrate):\n- ${extraPlanVerify.join("\n- ")}`);
-  }
+  if (extraPlanVerify.length > 0) parts.push(`Overall plan automated checks (will run after all branches integrate):\n- ${extraPlanVerify.join("\n- ")}`);
   if (input.upstreamSummaries.length > 0) {
     const hasProgressiveReport = input.upstreamSummaries.some((u) => Boolean(u.reportPath || u.artifacts?.visual?.length));
     const header = hasProgressiveReport
@@ -89,8 +93,7 @@ export function buildStepUserPrompt(
     parts.push(`${header}\n${input.upstreamSummaries.map(formatUpstreamDeliverable).join("\n\n")}`);
   }
   if (input.step.conflictFiles?.length) {
-    const note = "Merge conflicts present — resolve conflict markers (and delete *.omp-conflict-theirs / *.omp-conflict-theirs-deleted / .omp-conflicts/* sidecars) in:";
-    parts.push(`${note}\n- ${input.step.conflictFiles.join("\n- ")}`);
+    parts.push(`Merge conflicts present — resolve conflict markers (and delete *.omp-conflict-theirs* / .omp-conflicts/* sidecars) in:\n- ${input.step.conflictFiles.join("\n- ")}`);
   }
   if (input.step.decisionHistory?.length) {
     const qa = input.step.decisionHistory.map((d, i) => {
@@ -98,17 +101,8 @@ export function buildStepUserPrompt(
       return `${i + 1}. Q: ${d.question}${opts}\n   Human answer: ${d.answer}`;
     }).join("\n");
     parts.push(`Human user decisions for this step (satisfy all confirmed choices; later corrections supersede earlier ones):\n${qa}`);
-  } else if (input.step.answer) {
-    parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
-  }
-  if (input.step.priorReceipt?.trim() || input.step.receiptPath || input.step.hadExternalSideEffect) {
-    const head = input.step.hadExternalSideEffect
-      ? "Previous execution output / receipt (external tools ALREADY ran; do NOT repeat external submissions, sends, or creates — revise the report or verify read-only, or call need_decision if human reconciliation is required):"
-      : "Previous attempt output / receipt (avoid repeating already-completed external actions; revise or fill missing evidence based on this output):";
-    const logHint = input.step.receiptPath ? `\nFull receipt log: ${input.step.receiptPath} (use \`read\` for earlier tool outputs omitted below)` : "";
-    const body = input.step.priorReceipt?.trim() ? `~~~~\n${input.step.priorReceipt.trim().slice(0, 6_000)}\n~~~~` : "(no text receipt captured before the earlier attempt ended)";
-    parts.push(`${head}${logHint}\n${body}`);
-  }
+  } else if (input.step.answer) parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
+  const rec = formatReceiptPrompt(input.step); if (rec) parts.push(rec);
   if (input.repairFeedback) {
     const header = input.step.attempt >= 3
       ? `Previous check failed repeatedly (attempt ${input.step.attempt}) — stop patching on the same assumption; explicitly state and falsify your root-cause premise before retrying:`
@@ -117,16 +111,12 @@ export function buildStepUserPrompt(
   }
   return parts.join("\n\n");
 }
-export function pickModelSpec(
-  input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel">,
-  agentSpec: DiscoveredAgentSpec | null,
-): string | undefined {
+export function pickModelSpec(input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel">, agentSpec: DiscoveredAgentSpec | null): string | undefined {
   const stepModel = normalizeModelSpec(input.step.model);
   if (stepModel) return stepModel;
   if (input.escalateModel) return normalizeModelSpec(input.settings.brainModel);
   if (agentSpec && agentSpec.source !== "bundled") {
-    const rawCustom = Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model;
-    const customModel = normalizeModelSpec(rawCustom);
+    const customModel = normalizeModelSpec(Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model);
     if (customModel) return customModel;
   }
   return normalizeModelSpec(input.step.mode === "read" ? input.settings.brainModel : input.settings.workerModel);

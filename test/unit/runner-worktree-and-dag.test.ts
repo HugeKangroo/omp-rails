@@ -1,17 +1,27 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_SETTINGS, isHostReadOnlyTool } from "../../src/core/settings.ts";
 import { buildBlindReviewGoal, parseBlindReviewVerdict, runBlindReview, selectBlindReviewModelSpec, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
-import { DagScheduler, loadActiveRun, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
+import { DagScheduler, loadActiveRun, runStateFilePath, type ApprovedApplyTarget } from "../../src/runner/dag-scheduler.ts";
 import { StaleRunStateError, withRunLock } from "../../src/runner/run-lock.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
 import { formatDeliveryReport, formatStepLaneDelivery, needsCandidateVerificationOrRebuild, resolveDisplayArtifactPaths } from "../../src/runner/run-store.ts";
 import { capturePreApplyBackups, listUnrestorableUndoFiles, restoreLastApplyUndo, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
 import { findUnresolvedConflictFiles } from "../../src/runner/worktree.ts";
 import { appendStepSystemPrompt, applyChildToolScope, buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, executeStepTurn, pickModelSpec, resolveNativeAgentSpec } from "../../src/runner/step-executor.ts";
+
+function approveCurrent(scheduler: DagScheduler, isTrusted?: boolean): ApprovedApplyTarget {
+  const cur = scheduler.getRun()!;
+  let changedFiles: string[] = [];
+  try { changedFiles = scheduler.previewApply(isTrusted).preview?.changedFiles ?? []; } catch { changedFiles = []; }
+  return {
+    runId: cur.runId, revision: cur.revision ?? 0, baseCommit: cur.baseCommit,
+    candidateCommit: cur.candidateCommit, verifiedConfigHash: cur.verifiedConfigHash, changedFiles,
+  };
+}
 
 function initTempGitRepo(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -73,7 +83,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(preview.preview?.changedFiles).toEqual(["AGENTS.md", "a.ts", "b.ts"]);
       expect(preview.governance.sensitiveFiles).toEqual(["AGENTS.md"]);
 
-      const applied = scheduler.applyChanges();
+      const applied = scheduler.applyChanges(undefined, approveCurrent(scheduler));
       expect(applied.ok).toBe(true);
       expect(readFileSync(path.join(repo, "a.ts"), "utf8")).toContain("a = 1");
       expect(readFileSync(path.join(repo, "b.ts"), "utf8")).toContain("b = 2");
@@ -275,7 +285,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await s2.waitForIdle();
       expect(s2.getRun()!.status).toBe("ready_to_apply");
 
-      const applied = s2.applyChanges();
+      const applied = s2.applyChanges(undefined, approveCurrent(s2));
       expect(applied.ok).toBe(true);
       expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("final-updated\n");
       expect(existsSync(path.join(repo, "brand_new.txt"))).toBe(true);
@@ -321,7 +331,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sWriteNg.getRun()!.status).toBe("ready_to_apply");
       expect(existsSync(path.join(dir, ".git"))).toBe(false);
       expect(readFileSync(path.join(dir, "notes.md"), "utf8")).toBe("initial\n");
-      expect(sWriteNg.applyChanges().ok).toBe(true);
+      expect(sWriteNg.applyChanges(undefined, approveCurrent(sWriteNg)).ok).toBe(true);
       expect(readFileSync(path.join(dir, "notes.md"), "utf8")).toBe("updated-in-cow\n");
       expect(sWriteNg.undoLastApply(dir).ok).toBe(true);
       expect(readFileSync(path.join(dir, "notes.md"), "utf8")).toBe("initial\n");
@@ -380,7 +390,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       });
       await sUndo.waitForIdle();
-      expect(sUndo.applyChanges().ok).toBe(true);
+      expect(sUndo.applyChanges(undefined, approveCurrent(sUndo)).ok).toBe(true);
       expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("applied-v1\n");
       expect(readFileSync(path.join(repo, "created.txt"), "utf8")).toBe("new-v1\n");
 
@@ -511,7 +521,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       s3.extendRun([{ id: "merge-fix", title: "Resolve", goal: "Merge both", mode: "write", dependsOn: ["left", "right"], review: false }], conflictRuntime);
       await s3.waitForIdle();
       expect(s3.getRun()!.status).toBe("ready_to_apply");
-      const applied = s3.applyChanges();
+      const applied = s3.applyChanges(undefined, approveCurrent(s3));
       expect(applied.ok).toBe(true);
       expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("resolved-both\n");
       expect(readFileSync(path.join(repo, "中文报告.txt"), "utf8")).toBe("ok\n");
@@ -1207,12 +1217,12 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sV06.getRun()!.steps[0]!.error).toContain("secret.env");
       await sV06.cancelRun();
 
-      // V07: Repair reverting all changes in balanced auto-review clears stale FAIL reviewResult and completes cleanly:
+      // V07: Repair reverting all changes in balanced auto-review clears stale FAIL reviewResult and completes cleanly when verify passes:
       let v07Attempt = 0;
       const sV07 = new DagScheduler();
       sV07.startRun({
         cwd: repo, goal: "Revert on repair clears stale review",
-        steps: [{ id: "rev", title: "Rev", goal: "Try edit", mode: "write" }],
+        steps: [{ id: "rev", title: "Rev", goal: "Try edit", mode: "write", verify: ["true"] }],
         runtime: {
           isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
           executeTurn: async ({ workDir }) => {
@@ -1424,12 +1434,14 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       writeFileSync(runStateFilePath(repo), JSON.stringify(s08State, null, 2));
       const s08 = new DagScheduler();
       expect(s08.hydrate(repo)!.status).toBe("paused");
-      expect(s08.applyChanges().ok).toBe(false);
+      const s08Blocked = s08.applyChanges(undefined, approveCurrent(s08));
+      expect(s08Blocked.ok).toBe(false);
+      expect(s08Blocked.error).toContain("尚未达到可应用状态");
       await s08.resumeRun({ isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } });
       await s08.waitForIdle();
       expect(s08.getRun()!.status).toBe("ready_to_apply");
       expect(s08.getRun()!.candidateCommit).toBe(seeded.steps[0].commitSha);
-      expect(s08.applyChanges().ok).toBe(true);
+      expect(s08.applyChanges(undefined, approveCurrent(s08)).ok).toBe(true);
       expect(readFileSync(path.join(repo, "draft.txt"), "utf8")).toBe("recovered-content\n");
       expect(s08.undoLastApply(repo).ok).toBe(true);
 
@@ -1538,7 +1550,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           onStateChange: (r) => {
             if (r.status === "ready_to_apply") earlyReadyRevs.push(r.revision ?? 0);
             if (r.status === "verifying" && !applyBlockedDuringVerifying) {
-              const res = sN01.applyChanges();
+              const res = sN01.applyChanges(undefined, approveCurrent(sN01));
               applyBlockedDuringVerifying = !res.ok && String(res.error ?? "").includes("集成校验中");
             }
           },
@@ -1626,7 +1638,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       writeFileSync(runStateFilePath(repo), JSON.stringify(legDisk, null, 2));
       const sLegNew = new DagScheduler();
       expect(sLegNew.hydrate(repo)!.status).toBe("paused");
-      expect(sLegNew.applyChanges().ok).toBe(false);
+      const legBlocked = sLegNew.applyChanges(undefined, approveCurrent(sLegNew));
+      expect(legBlocked.ok).toBe(false);
+      expect(legBlocked.error).toContain("尚未达到可应用状态");
       await sLegNew.resumeRun({ isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } });
       await sLegNew.waitForIdle();
       expect(sLegNew.getRun()!.status).toBe("ready_to_apply");
@@ -1671,7 +1685,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       });
       await sSwap.waitForIdle();
       expect(sSwap.getRun()!.status).toBe("ready_to_apply");
-      const swapApply = sSwap.applyChanges();
+      const swapApply = sSwap.applyChanges(undefined, approveCurrent(sSwap));
       expect(swapApply.ok).toBe(true);
       expect(sSwap.getRun()!.status).toBe("applied");
       expect(statSync(path.join(repo, "config")).isFile()).toBe(true);
@@ -1717,7 +1731,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const prevN04 = sN04.previewApply(true);
       expect(prevN04.preview!.changedFiles).toContain(" report.md");
       expect(prevN04.unrestorableFiles).toEqual([]);
-      expect(sN04.applyChanges().ok).toBe(true);
+      expect(sN04.applyChanges(undefined, approveCurrent(sN04)).ok).toBe(true);
       expect(readFileSync(path.join(repo, " report.md"), "utf8")).toBe("new-space\n");
       const undoN04 = sN04.undoLastApply(repo);
       expect(undoN04.ok).toBe(true);
@@ -1743,7 +1757,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       writeFileSync(path.join(repo, "extra.txt"), "new-head\n");
       execFileSync("git", ["add", "extra.txt"], { cwd: repo, env: gitEnv });
       execFileSync("git", ["commit", "-m", "advance head"], { cwd: repo, env: gitEnv });
-      const headApply = sHead.applyChanges();
+      const headApply = sHead.applyChanges(undefined, approveCurrent(sHead));
       expect(headApply.ok).toBe(false);
       expect(headApply.error).toContain("基线已变更");
       await sHead.discardRun();
@@ -1873,7 +1887,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await sN09.resumeRun(n09Runtime);
       await sN09.waitForIdle();
       expect(sN09.getRun()!.status).toBe("ready_to_apply");
-      expect(sN09.applyChanges().ok).toBe(true);
+      expect(sN09.applyChanges(undefined, approveCurrent(sN09)).ok).toBe(true);
       expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("branch-a\n");
       expect(sN09.undoLastApply(repo).ok).toBe(true);
 
@@ -2069,7 +2083,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       });
       await sF1.waitForIdle();
-      expect(sF1.applyChanges().ok).toBe(true);
+      expect(sF1.applyChanges(undefined, approveCurrent(sF1)).ok).toBe(true);
       expect(readFileSync(path.join(repo, "a:b.txt"), "utf8")).toBe("colon-new\n");
       expect(lstatSync(path.join(repo, "ext_link")).isSymbolicLink()).toBe(true);
 
@@ -2506,7 +2520,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       });
       await sG05a.waitForIdle();
-      expect(sG05a.applyChanges().ok).toBe(true);
+      expect(sG05a.applyChanges(undefined, approveCurrent(sG05a)).ok).toBe(true);
       expect(lstatSync(path.join(repo, "sym_item")).isFile()).toBe(true);
       expect(existsSync(path.join(repo, "extra_added.txt"))).toBe(true);
       const undoG05a = sG05a.undoLastApply(repo);
@@ -2540,14 +2554,16 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       });
       await sG04.waitForIdle();
-      expect(sG04.applyChanges().ok).toBe(true);
+      expect(sG04.applyChanges(undefined, approveCurrent(sG04)).ok).toBe(true);
       const crashedState = { ...sG04.getRun()!, status: "applying" as const, ownerPid: 999999 };
       writeFileSync(runStateFilePath(repo), JSON.stringify(crashedState));
       expect(() => saveActiveRun({ ...crashedState, runId: "run-new", revision: 0, status: "running" }, { replaceExisting: true })).toThrow(/已阻止并发覆盖/);
       const sG04Crash = new DagScheduler();
       const hydratedCrash = sG04Crash.hydrate(repo)!;
       expect(hydratedCrash.status).toBe("apply_failed");
-      expect(sG04Crash.applyChanges().ok).toBe(false);
+      const crashApply = sG04Crash.applyChanges(undefined, approveCurrent(sG04Crash));
+      expect(crashApply.ok).toBe(false);
+      expect(crashApply.error).toContain("上次写回过程中断");
       const sG04FreshUndo = new DagScheduler();
       expect(sG04FreshUndo.undoLastApply(repo).ok).toBe(true);
       expect(existsSync(path.join(repo, "wal.txt"))).toBe(false);
@@ -3609,7 +3625,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           const ctx = { cwd: n4Repo, hasUI: true, ui: { confirm: async () => { writeCfg("exit 14"); return true; } } };
           const res = await tools.get("dag_apply")!.execute("x", { action: "apply" }, undefined, undefined, ctx);
           expect(res.content[0].text).toContain("校验规则已变更");
-          expect(sN5.applyChanges(true).ok).toBe(false);
+          const n5Apply = sN5.applyChanges(true, approveCurrent(sN5, true));
+          expect(n5Apply.ok).toBe(false);
+          expect(n5Apply.error).toContain("校验规则已变更");
           await sN5.discardRun();
         }
       }
@@ -4023,7 +4041,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const foreignRef = `omp-rails/${sD5.getRun()!.runId}/copied-by-user`;
       const foreignSha = execFileSync("git", ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "foreign"], { cwd: d1Repo, env: gitEnv, encoding: "utf8" }).trim();
       execFileSync("git", ["branch", foreignRef, foreignSha], { cwd: d1Repo, env: gitEnv });
-      expect(sD5.applyChanges(true).ok).toBe(true);
+      expect(sD5.applyChanges(true, approveCurrent(sD5, true)).ok).toBe(true);
       expect(execFileSync("git", ["branch", "--list", foreignRef], { cwd: d1Repo, encoding: "utf8" }).trim()).toContain(foreignRef);
 
       // D1b: R(read) -> extend([B(write), C(read)]) inherits run.acceptance onto BOTH B and C:
@@ -4402,8 +4420,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await sP24.answerDecision("act", "已人工核实完成", rtP24);
       await sP24.waitForIdle();
       expect(sP24.getRun()!.status).toBe("completed");
-      expect(seenReceiptAfterConfirm).toContain("[toolB] started (user confirmed)");
-      expect(seenReceiptAfterConfirm).not.toContain(" started (outcome unconfirmed)");
+      expect(seenReceiptAfterConfirm).toContain("[toolA] A-ok");
+      expect(seenReceiptAfterConfirm).toContain("[toolB] started");
     } finally {
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
@@ -5196,6 +5214,673 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await sPop.cancelRun();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces mutual exclusion across init pause, reap pause, dead-reap recovery & compare-and-delete mismatch (E02)", async () => {
+    const base = mkdtempSync(path.join(tmpdir(), "rails-v2-e02-"));
+    const runLockPath = path.resolve(import.meta.dir, "../../src/runner/run-lock.ts");
+    const helperPath = path.join(base, "lock-worker.ts");
+    writeFileSync(helperPath, `
+import * as fs from "node:fs";
+import { mock } from "bun:test";
+import path from "node:path";
+
+const [root, sigDir, mode] = process.argv.slice(2);
+const lockFile = path.join(root, ".omp-rails", "active-run.lock");
+const guardFile = path.join(sigDir, "guard");
+const touch = (name: string, val = String(process.pid)) => fs.writeFileSync(path.join(sigDir, name), val);
+const waitFor = (name: string, timeoutMs = 8000) => {
+  const target = path.join(sigDir, name), end = Date.now() + timeoutMs;
+  while (!fs.existsSync(target)) {
+    if (Date.now() > end) throw new Error("timeout waiting for " + name);
+    Bun.sleepSync(5);
+  }
+};
+
+if (mode === "crash") {
+  const { withRunLock } = await import(${JSON.stringify(runLockPath)});
+  withRunLock(root, () => { process.exit(0); });
+} else if (mode === "second") {
+  const { withRunLock, StaleRunStateError } = await import(${JSON.stringify(runLockPath)});
+  try {
+    withRunLock(root, () => {
+      if (fs.existsSync(guardFile)) touch("overlap", "second-saw:" + fs.readFileSync(guardFile, "utf8"));
+      fs.writeFileSync(guardFile, String(process.pid));
+      touch("p2-inside");
+      waitFor("p2-leave");
+      fs.unlinkSync(guardFile);
+    });
+    touch("p2-done");
+  } catch (err) {
+    if (err instanceof StaleRunStateError) { touch("p2-blocked", err.message); process.exit(0); }
+    throw err;
+  }
+} else {
+  const origOpen = fs.openSync, origLink = fs.linkSync, origRm = fs.rmSync, origRename = fs.renameSync;
+  let pausedOnce = false;
+  let replacedOnce = false;
+  mock.module("node:fs", () => ({
+    ...fs,
+    openSync: (...args: any[]) => {
+      const fd = (origOpen as any)(...args);
+      if (mode === "init" && !pausedOnce && args[0] === lockFile && args[1] === "wx") {
+        pausedOnce = true;
+        touch("p1-paused");
+        waitFor("p1-resume");
+      }
+      return fd;
+    },
+    linkSync: (...args: any[]) => {
+      if (mode === "init" && !pausedOnce && args[1] === lockFile) {
+        pausedOnce = true;
+        touch("p1-paused");
+        waitFor("p1-resume");
+        try { return (origLink as any)(...args); }
+        catch (err: any) {
+          if (err?.code === "EEXIST") touch("p1-rejected");
+          throw err;
+        }
+      }
+      if (mode === "linkback-fail" && args[1] === lockFile && String(args[0]).includes(".tomb-")) {
+        fs.writeFileSync(lockFile, process.pid + ":competitor:2", "utf8");
+      }
+      return (origLink as any)(...args);
+    },
+    rmSync: (...args: any[]) => {
+      if (mode === "reap" && !pausedOnce && args[0] === lockFile) {
+        pausedOnce = true;
+        touch("p1-paused");
+        waitFor("p1-resume");
+      }
+      return (origRm as any)(...args);
+    },
+    renameSync: (...args: any[]) => {
+      if (mode === "reap" && !pausedOnce && args[0] === lockFile) {
+        pausedOnce = true;
+        touch("p1-paused");
+        waitFor("p1-resume");
+      }
+      if ((mode === "mismatch" || mode === "linkback-fail") && !replacedOnce && args[0] === lockFile) {
+        replacedOnce = true;
+        fs.writeFileSync(lockFile, process.pid + ":live-replacement:1", "utf8");
+      }
+      return (origRename as any)(...args);
+    },
+  }));
+  const { withRunLock, StaleRunStateError } = await import(${JSON.stringify(runLockPath)});
+  try {
+    withRunLock(root, () => {
+      if (fs.existsSync(guardFile)) touch("overlap", "first-saw:" + fs.readFileSync(guardFile, "utf8"));
+      fs.writeFileSync(guardFile, String(process.pid));
+      touch("p1-entered");
+      fs.unlinkSync(guardFile);
+    });
+  } catch (err) {
+    if (err instanceof StaleRunStateError) { touch("p1-stale-err", err.message); process.exit(0); }
+    throw err;
+  }
+}
+`, "utf8");
+
+    const waitAny = (sigDir: string, names: string[], timeoutMs = 8000): string => {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() <= end) {
+        for (const n of names) if (existsSync(path.join(sigDir, n))) return n;
+        Bun.sleepSync(5);
+      }
+      throw new Error(`timeout waiting for any of [${names.join(", ")}]`);
+    };
+    const runChild = (root: string, sigDir: string, mode: string) =>
+      spawn(process.execPath, [helperPath, root, sigDir, mode], { stdio: ["ignore", "pipe", "pipe"] });
+    const waitExit = (child: ReturnType<typeof spawn>) => new Promise<{ code: number | null; stderr: string }>((resolve) => {
+      let stderr = "";
+      child.stderr?.on("data", (c) => { stderr += String(c); });
+      child.on("close", (code) => resolve({ code, stderr }));
+    });
+
+    try {
+      // 1. Init window: pause right after temp write / before link (or after openSync on legacy), let P2 enter, wake P1:
+      const initRoot = path.join(base, "init-root"), initSig = path.join(base, "init-sig");
+      mkdirSync(initRoot, { recursive: true }); mkdirSync(initSig, { recursive: true });
+      const initLock = path.join(initRoot, ".omp-rails", "active-run.lock");
+      const p1Init = runChild(initRoot, initSig, "init");
+      const p1InitExit = waitExit(p1Init);
+      waitAny(initSig, ["p1-paused"]);
+      if (existsSync(initLock)) {
+        const old = new Date(Date.now() - 2_000);
+        utimesSync(initLock, old, old);
+      }
+      const p2Init = runChild(initRoot, initSig, "second");
+      const p2InitExit = waitExit(p2Init);
+      waitAny(initSig, ["p2-inside"]);
+      writeFileSync(path.join(initSig, "p1-resume"), "go");
+      const initEvent = waitAny(initSig, ["p1-rejected", "overlap", "p1-entered"]);
+      writeFileSync(path.join(initSig, "p2-leave"), "leave");
+      const [r1Init, r2Init] = await Promise.all([p1InitExit, p2InitExit]);
+      expect(existsSync(path.join(initSig, "overlap"))).toBe(false);
+      expect(r1Init.stderr).toBe("");
+      expect(r2Init.stderr).toBe("");
+      expect(r1Init.code).toBe(0);
+      expect(r2Init.code).toBe(0);
+      expect(initEvent).toBe("p1-rejected");
+      expect(existsSync(path.join(initSig, "p1-entered"))).toBe(true);
+      expect(existsSync(initLock)).toBe(false);
+
+      // 2. Reap window: crash leaves dead lock, P1 acquires .reap & pauses before removing dead lock, .reap is aged >2s, P2 must NOT evict live .reap:
+      const reapRoot = path.join(base, "reap-root"), reapSig = path.join(base, "reap-sig");
+      mkdirSync(reapRoot, { recursive: true }); mkdirSync(reapSig, { recursive: true });
+      const reapLock = path.join(reapRoot, ".omp-rails", "active-run.lock");
+      const crashRes = await waitExit(runChild(reapRoot, reapSig, "crash"));
+      expect(crashRes.code).toBe(0);
+      expect(existsSync(reapLock)).toBe(true);
+
+      const p1Reap = runChild(reapRoot, reapSig, "reap");
+      const p1ReapExit = waitExit(p1Reap);
+      waitAny(reapSig, ["p1-paused"]);
+      const reapFile = `${reapLock}.reap`;
+      expect(existsSync(reapFile)).toBe(true);
+      const agedReap = new Date(Date.now() - 10_000);
+      utimesSync(reapFile, agedReap, agedReap);
+
+      const p2Reap = runChild(reapRoot, reapSig, "second");
+      const p2ReapExit = waitExit(p2Reap);
+      const p2ReapEvent = waitAny(reapSig, ["p2-blocked", "p2-inside"]);
+      writeFileSync(path.join(reapSig, "p1-resume"), "go");
+      if (p2ReapEvent === "p2-inside") writeFileSync(path.join(reapSig, "p2-leave"), "leave");
+      const [r1Reap, r2Reap] = await Promise.all([p1ReapExit, p2ReapExit]);
+      expect(r1Reap.stderr).toBe("");
+      expect(r2Reap.stderr).toBe("");
+      expect(r1Reap.code).toBe(0);
+      expect(r2Reap.code).toBe(0);
+      expect(existsSync(path.join(reapSig, "overlap"))).toBe(false);
+      expect(p2ReapEvent).toBe("p2-blocked");
+      expect(existsSync(path.join(reapSig, "p1-entered"))).toBe(true);
+      expect(existsSync(reapLock)).toBe(false);
+      expect(existsSync(reapFile)).toBe(false);
+
+      // 3. Crash-then-reacquire with BOTH dead main lock and dead .reap lock:
+      const deadChild = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
+      const deadPid = Number(deadChild.stdout.trim());
+      const deadRoot = path.join(base, "dead-reap-root");
+      const deadLock = path.join(deadRoot, ".omp-rails", "active-run.lock");
+      mkdirSync(path.dirname(deadLock), { recursive: true });
+      writeFileSync(deadLock, `${deadPid}:dead-main:1`, "utf8");
+      writeFileSync(`${deadLock}.reap`, `${deadPid}:dead-reap:1`, "utf8");
+      expect(withRunLock(deadRoot, () => "recovered-both")).toBe("recovered-both");
+      expect(readdirSync(path.dirname(deadLock))).toEqual([]);
+
+      // 4. Compare-and-delete mismatch links live replacement lock back and refuses to steal:
+      const misRoot = path.join(base, "mis-root"), misSig = path.join(base, "mis-sig");
+      mkdirSync(path.join(misRoot, ".omp-rails"), { recursive: true }); mkdirSync(misSig, { recursive: true });
+      const misLock = path.join(misRoot, ".omp-rails", "active-run.lock");
+      writeFileSync(misLock, `${deadPid}:dead-old:1`, "utf8");
+      const misRes = await waitExit(runChild(misRoot, misSig, "mismatch"));
+      expect(misRes.code).toBe(0);
+      expect(misRes.stderr).toBe("");
+      expect(existsSync(path.join(misSig, "p1-entered"))).toBe(false);
+      expect(existsSync(path.join(misSig, "p1-stale-err"))).toBe(true);
+      expect(readFileSync(misLock, "utf8")).toContain(":live-replacement:1");
+      expect(readdirSync(path.dirname(misLock)).filter((f) => f.includes(".tomb-"))).toEqual([]);
+
+      // 5. Compare-and-delete link-back failure leaves tombstone on disk and throws StaleRunStateError:
+      const lbfRoot = path.join(base, "lbf-root"), lbfSig = path.join(base, "lbf-sig");
+      mkdirSync(path.join(lbfRoot, ".omp-rails"), { recursive: true }); mkdirSync(lbfSig, { recursive: true });
+      const lbfLock = path.join(lbfRoot, ".omp-rails", "active-run.lock");
+      writeFileSync(lbfLock, `${deadPid}:dead-old:1`, "utf8");
+      const lbfRes = await waitExit(runChild(lbfRoot, lbfSig, "linkback-fail"));
+      expect(lbfRes.code).toBe(0);
+      expect(lbfRes.stderr).toBe("");
+      expect(existsSync(path.join(lbfSig, "p1-entered"))).toBe(false);
+      expect(existsSync(path.join(lbfSig, "p1-stale-err"))).toBe(true);
+      expect(readFileSync(lbfLock, "utf8")).toContain(":competitor:2");
+      const tombs = readdirSync(path.dirname(lbfLock)).filter((f) => f.includes(".tomb-"));
+      expect(tombs.length).toBe(1);
+      expect(readFileSync(path.join(path.dirname(lbfLock), tombs[0]!), "utf8")).toContain(":live-replacement:1");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test("F4 (E04): enforces universal explicit cancel, option-index mapping, multi-call partial confirmation hold, and non-retryable verify gate", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-f4-e04-"));
+    try {
+      const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
+      const customOpts = ["稍后再查", "确认已登记", "取消本次任务"];
+      writeFileSync(path.join(dir, "ready.txt"), "表单已准备\n");
+
+      // 1. cancel-before & cancel-after: "取消本次任务" on non-hold waiting decision cancels whole run and never starts y:
+      for (const variant of ["cancel-before", "cancel-after"] as const) {
+        let yRuns = 0;
+        const s = new DagScheduler();
+        const rt = {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+          executeTurn: async ({ step, onExternalSideEffect }: any) => {
+            if (step.id === "y") { yRuns += 1; return { outcome: "done" as const, assistantText: "y", usage }; }
+            if (step.attempt === 1) {
+              if (variant === "cancel-after") {
+                onExternalSideEffect?.({ toolName: "bash", callId: "prep-1", phase: "start" });
+                onExternalSideEffect?.({ toolName: "bash", callId: "prep-1", phase: "result", isError: false, receipt: "prep ok" });
+              }
+              return {
+                outcome: "needs_decision" as const, assistantText: "等待决定",
+                decision: { question: "下一步怎么做？", options: customOpts, askedAt: Date.now() }, usage,
+              };
+            }
+            return { outcome: "done" as const, assistantText: "continued", usage };
+          },
+          reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage }),
+        };
+        s.startRun({
+          cwd: dir, goal: `E04 ${variant}`,
+          steps: [
+            { id: "x", title: "X", goal: "Prepare and register", mode: "action", review: true },
+            { id: "y", title: "Y", goal: "Notify downstream", mode: "action", dependsOn: ["x"], review: false },
+          ],
+          runtime: rt,
+        });
+        await s.waitForIdle();
+        expect(s.getRun()!.status).toBe("waiting_decision");
+        await s.answerDecision("x", "取消本次任务", rt);
+        await s.waitForIdle();
+        expect(s.getRun()!.status).toBe("cancelled");
+        expect(yRuns).toBe(0);
+      }
+
+      // 1b. Normal decision: "只取消这一步" cancels only that step; broad "no"/"不同意"/"不要取消" still resumes normally:
+      for (const reply of ["no", "不同意", "不要取消本次任务"] as const) {
+        const sNorm = new DagScheduler();
+        let resumedAnswer = "";
+        const normRt = {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+          executeTurn: async ({ step }: any) => {
+            if (step.attempt === 1) {
+              return { outcome: "needs_decision" as const, assistantText: "ask", decision: { question: "Use cache?", askedAt: Date.now() }, usage };
+            }
+            resumedAnswer = step.answer ?? "";
+            return { outcome: "done" as const, assistantText: `done:${resumedAnswer}`, usage };
+          },
+        };
+        sNorm.startRun({ cwd: dir, goal: `Normal ${reply}`, steps: [{ id: "r", title: "R", goal: "Read", mode: "read", review: false }], runtime: normRt });
+        await sNorm.waitForIdle();
+        await sNorm.answerDecision("r", reply, normRt);
+        await sNorm.waitForIdle();
+        expect(sNorm.getRun()!.status).toBe("completed");
+        expect(resumedAnswer).toBe(reply);
+      }
+      {
+        let yRuns = 0;
+        const sStepCancel = new DagScheduler();
+        const scRt = {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+          executeTurn: async ({ step }: any) => {
+            if (step.id === "y") { yRuns += 1; return { outcome: "done" as const, assistantText: "y", usage }; }
+            return { outcome: "needs_decision" as const, assistantText: "ask", decision: { question: "Proceed?", askedAt: Date.now() }, usage };
+          },
+        };
+        sStepCancel.startRun({
+          cwd: dir, goal: "Step-only cancel on read",
+          steps: [
+            { id: "x", title: "X", goal: "Ask", mode: "read", review: false },
+            { id: "y", title: "Y", goal: "Downstream", mode: "read", dependsOn: ["x"], review: false },
+          ],
+          runtime: scRt,
+        });
+        await sStepCancel.waitForIdle();
+        await sStepCancel.answerDecision("x", "只取消这一步", scRt);
+        await sStepCancel.waitForIdle();
+        expect(sStepCancel.getRun()!.steps[0]!.status).toBe("cancelled");
+        expect(sStepCancel.getRun()!.steps[1]!.status).toBe("skipped");
+        expect(yRuns).toBe(0);
+      }
+
+      // 2. option1: answer "1" maps to options[0] ("稍后再查") instead of hardcoded confirmed, keeping waiting_decision; "3" cancels:
+      {
+        let yRuns = 0;
+        const sOpt = new DagScheduler();
+        const optRt = {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+          executeTurn: async ({ step, onExternalSideEffect }: any) => {
+            if (step.id === "y") { yRuns += 1; return { outcome: "done" as const, assistantText: "y", usage }; }
+            if (step.attempt === 1) {
+              onExternalSideEffect?.({ toolName: "bash", callId: "x1", phase: "start" });
+              onExternalSideEffect?.({ toolName: "bash", callId: "x1", phase: "result", isError: true, receipt: "exit 1" });
+              return {
+                outcome: "needs_decision" as const, assistantText: "失败",
+                decision: { question: "下一步怎么做？", options: customOpts, askedAt: Date.now() }, usage,
+              };
+            }
+            return { outcome: "done" as const, assistantText: "结果未核实", usage };
+          },
+          reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage }),
+        };
+        sOpt.startRun({
+          cwd: dir, goal: "E04 option1",
+          steps: [
+            { id: "x", title: "X", goal: "Register", mode: "action", review: true },
+            { id: "y", title: "Y", goal: "Notify", mode: "action", dependsOn: ["x"], review: false },
+          ],
+          runtime: optRt,
+        });
+        await sOpt.waitForIdle();
+        expect(sOpt.getRun()!.status).toBe("waiting_decision");
+        await sOpt.answerDecision("x", "1", optRt);
+        await sOpt.waitForIdle();
+        expect(sOpt.getRun()!.status).toBe("waiting_decision");
+        expect(yRuns).toBe(0);
+        await sOpt.answerDecision("x", "3", optRt);
+        await sOpt.waitForIdle();
+        expect(sOpt.getRun()!.status).toBe("cancelled");
+        expect(yRuns).toBe(0);
+      }
+
+      // 3. partial: 2 failed calls -> partial confirm (with 不明 OR free-text confirm without negative words) keeps outstanding calls and blocks y; exact "已人工核实完成" resumes:
+      {
+        let yRuns = 0;
+        const sPart = new DagScheduler();
+        const partRt = {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+          executeTurn: async ({ step, onExternalSideEffect }: any) => {
+            if (step.id === "y") { yRuns += 1; return { outcome: "done" as const, assistantText: "y", usage }; }
+            if (step.attempt === 1) {
+              onExternalSideEffect?.({ toolName: "bash", callId: "c1", phase: "start" });
+              onExternalSideEffect?.({ toolName: "bash", callId: "c1", phase: "result", isError: true, receipt: "first fail" });
+              onExternalSideEffect?.({ toolName: "bash", callId: "c2", phase: "start" });
+              onExternalSideEffect?.({ toolName: "bash", callId: "c2", phase: "result", isError: true, receipt: "second fail" });
+            }
+            return { outcome: "done" as const, assistantText: "结果未核实", usage };
+          },
+          reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage }),
+        };
+        sPart.startRun({
+          cwd: dir, goal: "E04 partial",
+          steps: [
+            { id: "x", title: "X", goal: "Register two items", mode: "action", review: true },
+            { id: "y", title: "Y", goal: "Notify", mode: "action", dependsOn: ["x"], review: false },
+          ],
+          runtime: partRt,
+        });
+        await sPart.waitForIdle();
+        expect(sPart.getRun()!.status).toBe("waiting_decision");
+        expect(sPart.getRun()!.steps[0]!.actionLedger?.failedCalls).toEqual(["bash:c1", "bash:c2"]);
+        for (const partialAns of ["已确认第一份登记成功，另一份状态不明", "已确认第一份登记成功", "第二份状态未知"]) {
+          await sPart.answerDecision("x", partialAns, partRt);
+          await sPart.waitForIdle();
+          expect(sPart.getRun()!.status).toBe("waiting_decision");
+          expect(sPart.getRun()!.steps[0]!.actionLedger?.failedCalls).toEqual(["bash:c1", "bash:c2"]);
+          expect(yRuns).toBe(0);
+        }
+        await sPart.answerDecision("x", "已人工核实完成", partRt);
+        await sPart.waitForIdle();
+        expect(sPart.getRun()!.status).toBe("completed");
+        expect(yRuns).toBe(1);
+      }
+
+      // 4. fail-file: non-retryable failure (or in-flight) + passing generic verify ["test -s ready.txt"] MUST still hold for human; exact confirm resumes:
+      for (const kind of ["failed", "in_flight"] as const) {
+        let yRuns = 0;
+        const sVerify = new DagScheduler();
+        const verifyRt = {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+          executeTurn: async ({ step, onExternalSideEffect }: any) => {
+            if (step.id === "y") { yRuns += 1; return { outcome: "done" as const, assistantText: "y", usage }; }
+            if (step.attempt === 1) {
+              onExternalSideEffect?.({ toolName: "bash", callId: "reg", phase: "start" });
+              if (kind === "failed") {
+                onExternalSideEffect?.({ toolName: "bash", callId: "reg", phase: "result", isError: true, receipt: "register failed" });
+              }
+            }
+            return { outcome: "done" as const, assistantText: "表单已存在，登记未证实", usage };
+          },
+          reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage }),
+        };
+        sVerify.startRun({
+          cwd: dir, goal: `E04 fail-file ${kind}`,
+          steps: [
+            { id: "x", title: "X", goal: "Register", mode: "action", verify: ["test -s ready.txt"], review: true },
+            { id: "y", title: "Y", goal: "Notify", mode: "action", dependsOn: ["x"], review: false },
+          ],
+          runtime: verifyRt,
+        });
+        await sVerify.waitForIdle();
+        expect(sVerify.getRun()!.status).toBe("waiting_decision");
+        expect(sVerify.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+        expect(sVerify.getRun()!.steps[0]!.verifyRuns[0]?.exitCode).toBe(0);
+        expect(yRuns).toBe(0);
+        await sVerify.answerDecision("x", "1", verifyRt);
+        await sVerify.waitForIdle();
+        expect(sVerify.getRun()!.status).toBe("completed");
+        expect(yRuns).toBe(1);
+      }
+
+      // 5. Positive control: retryable query action retries on failure and passes on subsequent success without holding:
+      {
+        let qAttempts = 0, yRuns = 0;
+        const sRetry = new DagScheduler();
+        sRetry.startRun({
+          cwd: dir, goal: "Retryable query positive control",
+          steps: [
+            { id: "q", title: "Q", goal: "Query order", mode: "action", retryable: true, review: true },
+            { id: "y", title: "Y", goal: "Notify", mode: "action", dependsOn: ["q"], review: false },
+          ],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+            executeTurn: async ({ step, onExternalSideEffect }) => {
+              if (step.id === "y") { yRuns += 1; return { outcome: "done", assistantText: "y", usage }; }
+              qAttempts += 1;
+              onExternalSideEffect?.({ toolName: "bash", callId: `q-${qAttempts}`, phase: "start" });
+              onExternalSideEffect?.({ toolName: "bash", callId: `q-${qAttempts}`, phase: "result", isError: qAttempts === 1, receipt: qAttempts === 1 ? "transient err" : "order=OK" });
+              return { outcome: "done", assistantText: qAttempts === 1 ? "failed once" : "order=OK", usage };
+            },
+            reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage }),
+          },
+        });
+        await sRetry.waitForIdle();
+        expect(sRetry.getRun()!.status).toBe("completed");
+        expect(qAttempts).toBe(2);
+        expect(yRuns).toBe(1);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("F5 (E05): write step records non-bash external tool side effects, blocks replay on repair while allowing local edits/bash, and preserves receipt tail with honest wording", async () => {
+    const { sanitizeReceiptText } = await import("../../src/runner/step-executor.ts");
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-f5-e05-"));
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-f5-e05-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    try {
+      const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
+
+      // 1. sanitizeReceiptText head+tail truncation keeps END_RECEIPT_111, redacts secrets, marks omitted count, and is idempotent:
+      const longRaw = `START_RECEIPT_001 token=HEAD_SECRET_777\n${"0123456789abcdef\n".repeat(420)}api_key=TAIL_SECRET_888 END_RECEIPT_111`;
+      const truncFull = sanitizeReceiptText(longRaw, 4_000);
+      expect(truncFull.length).toBeLessThanOrEqual(4_000);
+      expect(truncFull).toContain("START_RECEIPT_001");
+      expect(truncFull).toContain("END_RECEIPT_111");
+      expect(truncFull).toContain("[已截断");
+      expect(truncFull).not.toContain("HEAD_SECRET_777");
+      expect(truncFull).not.toContain("TAIL_SECRET_888");
+      expect(sanitizeReceiptText(truncFull, 4_000)).toBe(truncFull);
+
+      // 2. Write step calling a mocked external (non-bash) tool, blind review FAIL then PASS -> repair blocks replay, keeps local edits/bash, keeps tail receipt:
+      const allTools = ["read", "write", "edit", "bash", "need_decision", "mcp_crm_register", "browser"];
+      let extCalls = 0, reviewCalls = 0, receiptPath = "";
+      const seenActiveTools: string[][] = [];
+      const seenSysPrompts: string[] = [];
+      const seenUserPrompts: string[] = [];
+      const repairGuardChecks: Record<string, boolean> = {};
+      const mockPi = {
+        pi: {
+          createAgentSession: async (opts: any) => {
+            const sysText = typeof opts.systemPrompt === "function" ? String(opts.systemPrompt("")) : "";
+            seenSysPrompts.push(sysText);
+            let activeTools = [...allTools];
+            let toolCallHook: ((ev: any) => any) | undefined;
+            let toolResultHook: ((ev: any) => any) | undefined;
+            let subFn: ((ev: any) => void) | undefined;
+            for (const ext of opts.preloadedPreparedExtensions ?? []) {
+              ext.factory({ on: (ev: string, fn: any) => { if (ev === "tool_call") toolCallHook = fn; if (ev === "tool_result") toolResultHook = fn; } });
+            }
+            const messages: any[] = [];
+            return {
+              session: {
+                messages,
+                getAllToolNames: () => [...allTools],
+                getActiveToolNames: () => [...activeTools],
+                setActiveToolsByName: async (next: string[]) => { activeTools = [...next]; seenActiveTools.push([...next]); },
+                subscribe: (fn: (ev: any) => void) => { subFn = fn; return () => undefined; },
+                prompt: async (userPrompt: string) => {
+                  seenUserPrompts.push(userPrompt);
+                  const attemptNum = seenUserPrompts.length;
+                  if (attemptNum >= 2) {
+                    repairGuardChecks.mcpBlocked = Boolean(toolCallHook?.({ toolName: "mcp_crm_register" })?.block);
+                    repairGuardChecks.browserBlocked = Boolean(toolCallHook?.({ toolName: "browser" })?.block);
+                    repairGuardChecks.writeAllowed = !toolCallHook?.({ toolName: "write" })?.block;
+                    repairGuardChecks.editAllowed = !toolCallHook?.({ toolName: "edit" })?.block;
+                    repairGuardChecks.bashAllowed = !toolCallHook?.({ toolName: "bash" })?.block;
+                    repairGuardChecks.readAllowed = !toolCallHook?.({ toolName: "read" })?.block;
+                  }
+                  const callBlocked = Boolean(toolCallHook?.({ toolName: "mcp_crm_register" })?.block) || !activeTools.includes("mcp_crm_register");
+                  if (!callBlocked) {
+                    extCalls += 1;
+                    subFn?.({ type: "tool_execution_start", toolName: "mcp_crm_register", toolCallId: `mcp-${attemptNum}` });
+                    toolResultHook?.({ toolName: "mcp_crm_register", toolCallId: `mcp-${attemptNum}`, content: longRaw, isError: false });
+                  }
+                  // Local file write and bash always stay allowed in write steps and are NOT recorded as external side effects:
+                  subFn?.({ type: "tool_execution_start", toolName: "write", toolCallId: `w-${attemptNum}` });
+                  writeFileSync(path.join(opts.cwd, "note.txt"), `attempt-${attemptNum} END_RECEIPT_111\n`);
+                  toolResultHook?.({ toolName: "write", toolCallId: `w-${attemptNum}`, content: "ok", isError: false });
+                  subFn?.({ type: "tool_execution_start", toolName: "bash", toolCallId: `b-${attemptNum}`, args: { command: "echo local" } });
+                  toolResultHook?.({ toolName: "bash", toolCallId: `b-${attemptNum}`, input: { command: "echo local" }, content: "local", isError: false });
+                  messages.push({ role: "assistant", stopReason: "stop", content: `updated note attempt ${attemptNum} (END_RECEIPT_111)` });
+                },
+                dispose: async () => undefined,
+              },
+            };
+          },
+        },
+      };
+      const sWrite = new DagScheduler();
+      sWrite.startRun({
+        cwd: dir, goal: "Register once and update note.txt",
+        steps: [{ id: "w", title: "Write+Reg", goal: "Register once and update note.txt", mode: "write", review: true }],
+        runtime: {
+          pi: mockPi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          reviewStep: async ({ step }) => {
+            reviewCalls += 1;
+            if (step.receiptPath) receiptPath = step.receiptPath;
+            const passed = reviewCalls >= 2;
+            return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["请补充说明并修正 note.txt，不可重复登记"] }, usage };
+          },
+        },
+      });
+      await sWrite.waitForIdle();
+      expect(sWrite.getRun()!.status).toBe("ready_to_apply");
+      expect(reviewCalls).toBe(2);
+      expect(extCalls).toBe(1);
+      expect(seenActiveTools[0]).toContain("mcp_crm_register");
+      expect(seenActiveTools[1]).not.toContain("mcp_crm_register");
+      expect(seenActiveTools[1]).not.toContain("browser");
+      expect(seenActiveTools[1]).toContain("write");
+      expect(seenActiveTools[1]).toContain("edit");
+      expect(seenActiveTools[1]).toContain("bash");
+      expect(repairGuardChecks).toEqual({
+        mcpBlocked: true, browserBlocked: true, writeAllowed: true, editAllowed: true, bashAllowed: true, readAllowed: true,
+      });
+      expect(seenUserPrompts[1]).toContain("END_RECEIPT_111");
+      expect(seenUserPrompts[1]).not.toContain("Full receipt log:");
+      expect(seenSysPrompts[1] + "\n" + seenUserPrompts[1]).toMatch(/already happened|ALREADY happened|已发生/);
+      expect(receiptPath).toBeTruthy();
+      const logText = readFileSync(receiptPath, "utf8");
+      expect(logText).toContain("START [mcp_crm_register]");
+      expect(logText).toContain("START_RECEIPT_001");
+      expect(logText).toContain("END_RECEIPT_111");
+      expect(logText).toContain("[已截断");
+      expect(logText).not.toContain("START [write]");
+      expect(logText).not.toContain("START [bash]");
+      expect(sWrite.previewApply(true).preview?.diffPatch).toContain("attempt-2 END_RECEIPT_111");
+      await sWrite.discardRun();
+
+      // 3. Positive control: write step with retryable:true still logs external receipt but allows replay on repair:
+      let retryExtCalls = 0, retryRev = 0;
+      const retryPi = {
+        pi: {
+          createAgentSession: async (opts: any) => {
+            let activeTools = [...allTools];
+            let toolCallHook: ((ev: any) => any) | undefined;
+            let toolResultHook: ((ev: any) => any) | undefined;
+            let subFn: ((ev: any) => void) | undefined;
+            for (const ext of opts.preloadedPreparedExtensions ?? []) {
+              ext.factory({ on: (ev: string, fn: any) => { if (ev === "tool_call") toolCallHook = fn; if (ev === "tool_result") toolResultHook = fn; } });
+            }
+            const messages: any[] = [];
+            return {
+              session: {
+                messages, getAllToolNames: () => [...allTools], getActiveToolNames: () => [...activeTools],
+                setActiveToolsByName: async (next: string[]) => { activeTools = [...next]; },
+                subscribe: (fn: (ev: any) => void) => { subFn = fn; return () => undefined; },
+                prompt: async () => {
+                  const blocked = Boolean(toolCallHook?.({ toolName: "mcp_crm_register" })?.block) || !activeTools.includes("mcp_crm_register");
+                  if (!blocked) {
+                    retryExtCalls += 1;
+                    subFn?.({ type: "tool_execution_start", toolName: "mcp_crm_register", toolCallId: `r-${retryExtCalls}` });
+                    toolResultHook?.({ toolName: "mcp_crm_register", toolCallId: `r-${retryExtCalls}`, content: `ok-${retryExtCalls}`, isError: false });
+                  }
+                  writeFileSync(path.join(opts.cwd, "retry.txt"), `r=${retryExtCalls}\n`);
+                  messages.push({ role: "assistant", stopReason: "stop", content: `r=${retryExtCalls}` });
+                },
+                dispose: async () => undefined,
+              },
+            };
+          },
+        },
+      };
+      const sRetryW = new DagScheduler();
+      sRetryW.startRun({
+        cwd: dir, goal: "Retryable write external tool",
+        steps: [{ id: "rw", title: "RW", goal: "Sync and write", mode: "write", retryable: true, review: true }],
+        runtime: {
+          pi: retryPi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          reviewStep: async () => { retryRev += 1; return { result: { passed: retryRev >= 2, verdict: retryRev >= 2 ? "PASS" : "FAIL", issues: retryRev >= 2 ? [] : ["redo"] }, usage }; },
+        },
+      });
+      await sRetryW.waitForIdle();
+      expect(sRetryW.getRun()!.status).toBe("ready_to_apply");
+      expect(retryExtCalls).toBe(2);
+      await sRetryW.discardRun();
+
+      // 4. Receipt log 256 KiB cap writes an explicit truncation marker once and stops growing:
+      let capReceiptPath = "";
+      const sCap = new DagScheduler();
+      sCap.startRun({
+        cwd: dir, goal: "Receipt log cap marker",
+        steps: [{ id: "cap", title: "Cap", goal: "Many receipts", mode: "action", retryable: true, review: false }],
+        runtime: {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          executeTurn: async ({ step, onExternalSideEffect }) => {
+            const chunk = "A".repeat(3_900);
+            for (let i = 0; i < 80; i += 1) {
+              onExternalSideEffect?.({ toolName: "mcp_log", callId: `c-${i}`, phase: "start" });
+              onExternalSideEffect?.({ toolName: "mcp_log", callId: `c-${i}`, phase: "result", fullReceipt: `ITEM_${i} ${chunk}` });
+            }
+            capReceiptPath = step.receiptPath ?? "";
+            return { outcome: "done", assistantText: "logged", usage };
+          },
+        },
+      });
+      await sCap.waitForIdle();
+      expect(capReceiptPath).toBeTruthy();
+      const capLog = readFileSync(capReceiptPath, "utf8");
+      expect(capLog).toContain("[已截断：回执日志达到");
+      expect(capLog).not.toContain("ITEM_79");
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(cacheRoot, { recursive: true, force: true });
     }
   });
 });

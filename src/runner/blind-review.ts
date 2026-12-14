@@ -26,7 +26,7 @@ export function shouldTriggerBlindReview(input: {
   if (input.settings.rigor !== "balanced") return false;
   if (input.step.mode === "write") {
     return input.changedFiles.length >= 3
-      || (input.isTerminalStep === true && !input.deferToIntegratedReview && input.changedFiles.length > 0);
+      || (input.isTerminalStep === true && !input.deferToIntegratedReview && (input.changedFiles.length > 0 || (!input.step.verify?.length && !input.step.verifyRuns?.length)));
   }
   return input.isTerminalStep === true;
 }
@@ -205,7 +205,7 @@ export function buildBlindReviewGoal(input: {
       ? `\nStructured call ledger: succeeded=${ledger.succeededCalls}, failed=${ledger.failedCalls.length}${failedDetail}, inFlight=${ledger.inFlight.length}`
       : "";
     const logHint = input.step.receiptPath
-      ? `\nFull receipt log: ${input.step.receiptPath} (use \`read\` for earlier tool calls omitted below before concluding evidence is missing).`
+      ? `\nReceipt log (may be truncated): ${input.step.receiptPath} (use \`read\` for earlier tool calls omitted below before concluding evidence is missing).`
       : "";
     const body = input.step.priorReceipt?.trim() ? `\n~~~~\n${input.step.priorReceipt.trim().slice(0, 5_800)}\n~~~~` : "";
     sections.push(
