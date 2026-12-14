@@ -4,13 +4,11 @@ export const RIGOR_MODES = ["fast", "balanced", "strict"] as const;
 export type RigorMode = (typeof RIGOR_MODES)[number];
 export const TEMPLATE_NAMES = ["implement", "action", "investigate", "refactor", "swarm_explore"] as const;
 export type TemplateName = (typeof TEMPLATE_NAMES)[number];
-
 export type StepMode = "read" | "action" | "write";
 export type WorkspaceDriverKind = "git" | "native_cow";
 export type JoinPolicy = "all" | "first_pass";
 export type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
 export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
-
 export interface RailsSettings { mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string; maxCostUsd: number; }
 export interface RigorPolicy { maxRepairRounds: number; blindReviewMode: "auto" | "always"; escalateAfterFailures: number; loopGuardRepeatThreshold: number; }
 export interface StepInput {
@@ -23,10 +21,13 @@ export interface StepDecisionRecord { question: string; options?: string[]; answ
 export interface StepVerifyEntry { id: string; command: string; exitCode: number; outputTail?: string; }
 export interface StepReviewResult { passed: boolean; verdict: string; issues: string[]; unverified?: string[]; }
 export interface StepArtifacts { visual?: string[]; media3d?: string[]; }
-export interface PendingReviewState { output: string; commitSha?: string; retriesUsed: number; verified?: boolean; }
+export interface PendingReviewState {
+  output: string; commitSha?: string; baseCommit?: string; verifiedConfigHash?: string;
+  verifyRuns?: StepVerifyEntry[]; retriesUsed: number; verified?: boolean;
+}
+export interface ActionCallLedger { inFlight: string[]; failedCalls: string[]; succeededCalls: number; seq: number; }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
 export interface SnapshotEntry { sha256: string; byteSize: number; }
-
 export interface StepState {
   id: string; title: string; goal: string; mode: StepMode; dependsOn: string[]; join: JoinPolicy;
   agent?: string; instructions?: string; model?: string; acceptance?: string[]; verify?: string[];
@@ -39,10 +40,10 @@ export interface StepState {
   agentHubId?: string; verifyRuns: StepVerifyEntry[]; reviewResult?: StepReviewResult;
   supersededByFirstPass?: boolean; winnerStepId?: string; allowConflictWorktree?: boolean;
   pausedByBudget?: boolean; pendingReview?: PendingReviewState; priorReceipt?: string;
+  receiptPath?: string; actionLedger?: ActionCallLedger;
   hadExternalSideEffect?: boolean; externalOutcomeUnconfirmed?: boolean; lastExternalFailed?: boolean;
   spentUsd: number; startedAt?: number; finishedAt?: number;
 }
-
 export interface RunState {
   schemaVersion?: number; revision?: number; ownerPid?: number;
   runId: string; cwd: string; launchCwd?: string; goal: string; context?: string;
@@ -52,5 +53,6 @@ export interface RunState {
   candidateWorktree?: string; candidateBranch?: string; status: RunStatus;
   budgetPaused?: boolean; budgetStopped?: boolean; steps: StepState[];
   spentUsd: number; maxCostUsd: number; rigor: RigorMode; createdAt: number; updatedAt: number;
-  summary?: string; integratedReview?: StepReviewResult; error?: string; appliedFiles?: string[];
+  summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
+  error?: string; appliedFiles?: string[];
 }

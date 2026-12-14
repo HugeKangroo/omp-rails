@@ -911,6 +911,9 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           if (allText.includes("Edit non-git doc and binary")) {
             return sseText("VERDICT: PASS\nNon-Git CoW deliverable verified cleanly.");
           }
+          if (allText.includes("Read-only non-git survey")) {
+            return sseText("VERDICT: PASS\nRead-only survey verified cleanly.");
+          }
           actionReviewCount += 1;
           if (allText.includes("External non-git check")) actionReviewSawGoal = true;
           if (actionReviewCount >= 2 && allText.includes("Captured external execution receipt") && allText.includes("EXT-42")) actionReviewSawReceipt = true;

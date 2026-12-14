@@ -15,9 +15,7 @@ export interface ToolBindingDeps {
   resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
   getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number };
 }
-
 interface DecisionSeenRecord { epoch: number; turn: number; askedAt: number; }
-
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
   if (!T) {
@@ -41,7 +39,6 @@ function makeSchemaKit(tb: any) {
     },
   };
 }
-
 function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
   return kit.obj({
     id: kit.str("Unique short step id (alphanumeric, '-', '_')."),
@@ -64,9 +61,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     retryable: kit.bool("Optional (mode='action' only): true for idempotent fetch/local-compute steps safe to re-run on repair; default false locks read-only after side effects."),
   }, ["id", "title", "goal", "mode"]);
 }
-
 const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
-
 function recordWaitingDecisions(decisionTurns: Map<string, DecisionSeenRecord>, turnState: { epoch: number; turn: number } | undefined, run: RunState | null): void {
   if (!turnState || !run) return;
   for (const s of run.steps) {
@@ -75,7 +70,6 @@ function recordWaitingDecisions(decisionTurns: Map<string, DecisionSeenRecord>, 
     if (!prev || prev.epoch !== turnState.epoch || prev.askedAt !== s.decision.askedAt) decisionTurns.set(key, { epoch: turnState.epoch, turn: turnState.turn, askedAt: s.decision.askedAt });
   }
 }
-
 function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean, decisionTurns: Map<string, DecisionSeenRecord>): SchedulerRuntime {
   const cwd = ctx?.cwd ?? process.cwd();
   return {
@@ -86,7 +80,6 @@ function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, 
     },
   };
 }
-
 function parseEnumParam<T extends string>(
   raw: unknown, allowed: readonly T[], label: string,
 ): { ok: true; value?: T } | { ok: false; error: string } {
@@ -97,7 +90,6 @@ function parseEnumParam<T extends string>(
     ? { ok: true, value: trimmed as T }
     : { ok: false, error: `未知${label} "${raw}"，可选值：${allowed.join(", ")}。` };
 }
-
 function parseStepsParam(raw: unknown): { provided: boolean; steps?: StepInput[]; error?: string } {
   if (raw === undefined || raw === null) return { provided: false };
   if (!Array.isArray(raw)) return { provided: true, error: "参数 steps 必须是步骤数组。" };
@@ -106,7 +98,6 @@ function parseStepsParam(raw: unknown): { provided: boolean; steps?: StepInput[]
   if (invalidIdx >= 0) return { provided: true, error: `参数 steps[${invalidIdx}] 必须是步骤对象。` };
   return { provided: true, steps: raw as StepInput[] };
 }
-
 function formatCompactStatus(run: RunState): string {
   const done = run.steps.filter((s) => s.status === "passed").length;
   const lines = [`runId=${run.runId} status=${run.status} progress=${done}/${run.steps.length} spentUsd=${run.spentUsd.toFixed(4)}`];
@@ -138,7 +129,6 @@ function formatCompactStatus(run: RunState): string {
   if (run.error) lines.push(`runError: ${run.error}`);
   return lines.join("\n");
 }
-
 function formatStepDetail(run: RunState, step: StepState): string {
   const lines = [`runId=${run.runId} step=${step.id} (${step.title}) mode=${step.mode} status=${step.status} attempt=${step.attempt}`];
   if (step.acceptance?.length) lines.push(`acceptance:\n- ${step.acceptance.join("\n- ")}`);
@@ -165,7 +155,6 @@ function formatStepDetail(run: RunState, step: StepState): string {
   if (step.summary) lines.push(`summary:\n${step.summary}`);
   return lines.join("\n");
 }
-
 function buildDagRunTool(
   deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown, decisionTurns: Map<string, DecisionSeenRecord>,
 ) {
@@ -194,14 +183,12 @@ function buildDagRunTool(
       const settings = deps.loadSettings(ctx, cwd, isTrusted);
       const goal = typeof params?.goal === "string" ? params.goal.trim() : "";
       if (!goal) return textResult("错误：请提供清晰的 goal。");
-
       const parsedSteps = parseStepsParam(params?.steps);
       if (parsedSteps.error) return textResult(`错误：${parsedSteps.error}`);
       const parsedTemplate = parseEnumParam(params?.template, TEMPLATE_NAMES, "模板");
       if (!parsedTemplate.ok) return textResult(`错误：${parsedTemplate.error}`);
       const parsedBranchMode = parseEnumParam(params?.branchMode, ["read", "action"] as const, " branchMode");
       if (!parsedBranchMode.ok) return textResult(`错误：${parsedBranchMode.error}`);
-
       const scopeDir = typeof params?.scopeDir === "string" && params.scopeDir.trim() ? params.scopeDir.trim() : undefined;
       const probe = probeWorkspace(cwd, scopeDir);
       const defaultTemplate: TemplateName = probe.canWrite ? "implement" : "action";
@@ -236,7 +223,6 @@ function buildDagRunTool(
     },
   };
 }
-
 function checkDecisionTurnBarrier(
   curRun: RunState | null, waitTarget: StepState | undefined,
   turnState: { epoch: number; turn: number; lastPromptAt?: number } | undefined, decisionTurns: Map<string, DecisionSeenRecord>,
@@ -249,7 +235,19 @@ function checkDecisionTurnBarrier(
   return `拍板回复已拦截：步骤 "${waitTarget.id}" 的问题尚未经用户确认，严禁在后台唤醒同一轮替用户擅自拍板。`
     + `请先用人话向用户转述问题（${waitTarget.decision.question}）并立即结束本轮，待用户下一轮明确回复后再调用 answer。`;
 }
-
+async function resolveActionRetryAnswerOpts(
+  ctx: any, curRun: RunState | null, waitTarget: StepState | undefined, ans: string, allowRetry: boolean,
+): Promise<{ opts?: { allowActionRetry?: boolean; expectedRunId?: string; expectedRevision?: number }; blockedReason?: string }> {
+  if (!allowRetry || !curRun) return {};
+  const needsConfirm = Boolean(
+    waitTarget?.mode === "action" && waitTarget.retryable !== true
+    && (waitTarget.hadExternalSideEffect === true || waitTarget.externalOutcomeUnconfirmed === true || waitTarget.lastExternalFailed === true),
+  );
+  if (!needsConfirm) return { opts: { expectedRunId: curRun.runId, expectedRevision: curRun.revision ?? 0 } };
+  const approval = await verifyHostActionRetryApproval(ctx, curRun, waitTarget!, ans);
+  if (!approval.approved) return { blockedReason: approval.reason ?? "重新开放外部操作已取消。" };
+  return { opts: { allowActionRetry: true, expectedRunId: curRun.runId, expectedRevision: curRun.revision ?? 0 } };
+}
 async function handleControlAnswer(
   deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean,
   scheduler: DagScheduler, stepId: string | undefined, params: Record<string, unknown>, decisionTurns: Map<string, DecisionSeenRecord>,
@@ -268,21 +266,9 @@ async function handleControlAnswer(
   const waitTarget = explicitWaitStep ?? (waitingSteps.length === 1 ? waitingSteps[0] : undefined);
   const blocked = checkDecisionTurnBarrier(curRun, waitTarget, deps.getTurnState?.(), decisionTurns);
   if (blocked) return textResult(blocked, { blocked: true });
-  let answerOpts: { allowActionRetry?: boolean; expectedRunId?: string; expectedRevision?: number } | undefined;
-  if (params?.allowActionRetry === true) {
-    const needsRetryConfirm = Boolean(
-      curRun && waitTarget?.mode === "action" && waitTarget.retryable !== true
-      && (waitTarget.hadExternalSideEffect === true || waitTarget.externalOutcomeUnconfirmed === true),
-    );
-    if (needsRetryConfirm) {
-      const approval = await verifyHostActionRetryApproval(ctx, curRun!, waitTarget!, ans);
-      if (!approval.approved) return textResult(approval.reason ?? "重新开放外部操作已取消。", { blocked: true });
-      answerOpts = { allowActionRetry: true, expectedRunId: curRun!.runId, expectedRevision: curRun!.revision ?? 0 };
-    } else if (curRun) {
-      answerOpts = { expectedRunId: curRun.runId, expectedRevision: curRun.revision ?? 0 };
-    }
-  }
-  const run = await scheduler.answerDecision(stepId ?? "", ans, runtime, answerOpts);
+  const retryRes = await resolveActionRetryAnswerOpts(ctx, curRun, waitTarget, ans, params?.allowActionRetry === true);
+  if (retryRes.blockedReason) return textResult(retryRes.blockedReason, { blocked: true });
+  const run = await scheduler.answerDecision(stepId ?? "", ans, runtime, retryRes.opts);
   syncHostStatusUi(ctx, settings.mode, run);
   const heading = run.status === "running"
     ? "已将用户拍板传回并在保留现场继续执行（请结束本轮等待自动唤醒，切勿轮询）。"
@@ -291,7 +277,6 @@ async function handleControlAnswer(
       : "已按用户决定结束等待并更新当前计划状态。");
   return textResult(`${heading}\n${formatCompactStatus(run)}`);
 }
-
 function buildDagControlTool(
   deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown, decisionTurns: Map<string, DecisionSeenRecord>,
 ) {
@@ -315,7 +300,6 @@ function buildDagControlTool(
       scheduler.hydrate(cwd);
       const action = typeof params?.action === "string" ? params.action : "";
       const stepId = typeof params?.stepId === "string" && params.stepId.trim() ? params.stepId.trim() : undefined;
-
       try {
         if (action === "status") {
           const run = scheduler.getRun();
@@ -359,7 +343,6 @@ function buildDagControlTool(
     },
   };
 }
-
 function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>) {
   return {
     name: "project_audit",
@@ -375,7 +358,6 @@ function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof mak
     },
   };
 }
-
 export function registerHarnessTools(deps: ToolBindingDeps): void {
   const kit = makeSchemaKit(deps.pi?.typebox);
   const stepSchema = buildStepSchema(kit);

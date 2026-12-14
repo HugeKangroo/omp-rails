@@ -13,18 +13,14 @@ export {
   appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
   type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type ExternalSideEffectEvent,
 };
-
 export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
-
 let activeChildCreates = 0;
 let savedChildReentryEnv: string | undefined;
-
 export function isRecursiveExtensionReentry(rawPi: any): boolean {
   if (activeChildCreates > 0 || process.env[CHILD_REENTRY_ENV] === "1" || (typeof rawPi?.taskDepth === "number" && rawPi.taskDepth > 0)) return true;
   const agentId = typeof rawPi?.agentId === "string" ? rawPi.agentId : (typeof rawPi?.pi?.agentId === "string" ? rawPi.pi.agentId : "");
   return agentId.startsWith("rails-v2-");
 }
-
 async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
   if (activeChildCreates === 0) savedChildReentryEnv = process.env[CHILD_REENTRY_ENV];
   activeChildCreates += 1; process.env[CHILD_REENTRY_ENV] = "1";
@@ -53,7 +49,6 @@ export async function resolveNativeAgentSpec(input: { pi: any; cwd: string; isPr
     return match;
   } catch { return null; }
 }
-
 export function buildIsolatedChildSettings(pi: any): unknown {
   const base = pi?.pi?.settings;
   if (!base || typeof base !== "object") return undefined;
@@ -62,13 +57,11 @@ export function buildIsolatedChildSettings(pi: any): unknown {
   if (typeof base.overlay === "function") { try { return base.overlay(overrides, { derived: true }); } catch (err) { void err; } }
   return undefined;
 }
-
 function extractMessageText(m: any): string {
   if (!m) return "";
   if (typeof m.content === "string") return m.content.trim();
   return Array.isArray(m.content) ? m.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n").trim() : "";
 }
-
 function getLastMessageIndices(messages: readonly any[]): { lastAssistantIdx: number; lastToolResultIdx: number } {
   let lastAssistantIdx = -1, lastToolResultIdx = -1;
   for (let i = 0; i < messages.length; i += 1) {
@@ -77,7 +70,6 @@ function getLastMessageIndices(messages: readonly any[]): { lastAssistantIdx: nu
   }
   return { lastAssistantIdx, lastToolResultIdx };
 }
-
 function sumSessionUsage(messages: readonly any[]): UsageSummary {
   let inputTokens = 0, outputTokens = 0, costUsd = 0;
   for (const m of messages) {
@@ -108,56 +100,45 @@ export async function applyChildToolScope(
   await childSession.setActiveToolsByName(desired);
   return desired;
 }
-
 function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
   return {
-    name: "need_decision",
-    label: "Need Decision",
+    name: "need_decision", label: "Need Decision",
     description: "Pause this step and ask the human user to resolve a genuine ambiguity or creative/product trade-off.",
     parameters: {
-      type: "object",
+      type: "object", required: ["question"],
       properties: {
         question: { type: "string", description: "Clear plain-language question for the user." },
         options: { type: "array", items: { type: "string" }, description: "Optional short choices." },
       },
-      required: ["question"],
     },
     execute: async (_id: string, params: Record<string, unknown>) => {
       const q = typeof params?.question === "string" ? params.question.trim() : "";
-      const opts = Array.isArray(params?.options)
-        ? params.options.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-        : undefined;
+      const opts = Array.isArray(params?.options) ? params.options.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
       onDecision({ question: q || "需要你确认下一步做法。", ...(opts?.length ? { options: opts } : {}), askedAt: Date.now() });
       return { content: [{ type: "text", text: "Paused for user decision." }] };
     },
   };
 }
-
 const RECEIPT_SECRET_RE = /((?:authorization\s*:\s*bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|token)\s*[:=]\s*["']?))[^\s"',;}{]+/gi;
 const RECEIPT_JSON_SECRET_RE = /("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|token)"\s*:\s*")[^"]*(")/gi;
 const ELIDED_READ_RE = /\b\d+\s*ln\s+elided\b|\[\s*\d+\s+lines?\s+(?:omitted|elided|truncated)\s*\]|\.\.\.\s*\(truncated\)|\btruncated\s+to\s+\d+\s+chars?\b/i;
-
 function extractRawContentText(content: unknown): string {
   if (typeof content === "string") return content;
   return Array.isArray(content) ? content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n") : "";
 }
-
 export function sanitizeReceiptText(raw: string, maxChars = 600): string {
   const cleaned = cleanToolResultText(raw).replace(RECEIPT_JSON_SECRET_RE, "$1[REDACTED]$2").replace(RECEIPT_SECRET_RE, "$1[REDACTED]").trim();
   return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned;
 }
-
 function isFullCurrentRead(ev: any): boolean {
   const inp = ev?.input;
   if (inp && (inp.rev !== undefined || inp.offset !== undefined || inp.limit !== undefined)) return false;
   return !ELIDED_READ_RE.test(extractRawContentText(ev?.content));
 }
-
 function isExternalSideEffectTool(pi: any, rawName: string, args: unknown): boolean {
   const low = rawName.toLowerCase();
   return low !== "need_decision" && !isHostReadOnlyTool(pi, rawName) && !(low === "bash" && isReadOnlyInspectionBash("bash", args));
 }
-
 function observeChildToolSideEffects(
   pi: any, mode: StepMode, workDir: string, ev: any, details: Record<string, unknown> | undefined,
   onReadPath?: (rel: string) => void, onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void,
@@ -172,12 +153,17 @@ function observeChildToolSideEffects(
     }
   }
   if (onExternalSideEffect && mode === "action" && isExternalSideEffectTool(pi, rawName, ev?.input)) {
-    const snippet = sanitizeReceiptText(extractRawContentText(ev?.content), 600);
+    const rawText = extractRawContentText(ev?.content);
+    const snippet = sanitizeReceiptText(rawText, 600);
+    const fullReceipt = sanitizeReceiptText(rawText, 4_000);
+    const callId = typeof ev?.toolCallId === "string" && ev.toolCallId.trim() ? ev.toolCallId.trim() : undefined;
     const isErr = ev?.isError === true || (typeof details?.exitCode === "number" && details.exitCode !== 0);
-    onExternalSideEffect({ toolName: rawName, phase: "result", ...(isErr ? { isError: true } : {}), ...(snippet ? { receipt: snippet } : {}) });
+    onExternalSideEffect({
+      toolName: rawName, phase: "result", ...(callId ? { callId } : {}), ...(isErr ? { isError: true } : {}),
+      ...(snippet ? { receipt: snippet } : {}), ...(fullReceipt ? { fullReceipt } : {}),
+    });
   }
 }
-
 function buildLoopGuardExtension(
   pi: any, rigor: RailsSettings["rigor"], mode: StepMode, workDir: string, readOnlyRepair: boolean,
   onStop: (reason: string) => void, onReadPath?: (rel: string) => void, onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void,
@@ -188,9 +174,7 @@ function buildLoopGuardExtension(
     if (mode === "action") {
       childPi.on("tool_call", (ev: any) => {
         const rawName = String(ev?.toolName ?? ""), name = rawName.toLowerCase();
-        if (LOCAL_FILE_MUTATE_TOOLS.has(name)) {
-          return { block: true, reason: `当前步骤为 mode="action"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write" 或在主会话修改。` };
-        }
+        if (LOCAL_FILE_MUTATE_TOOLS.has(name)) return { block: true, reason: `当前步骤为 mode="action"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write" 或在主会话修改。` };
         if (readOnlyRepair && name !== "need_decision" && !isHostReadOnlyTool(pi, rawName)) {
           return { block: true, reason: `上一轮已执行过外部工具，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。` };
         }
@@ -210,7 +194,6 @@ function buildLoopGuardExtension(
     });
   };
 }
-
 export function classifyTurnOutcome(
   messages: readonly any[],
   flags: { decision?: StepDecisionRequest; loopStopReason?: string; externalAborted: boolean; thrownErr?: unknown; readPaths?: string[]; hadExternalSideEffect?: boolean },
@@ -236,7 +219,6 @@ export function classifyTurnOutcome(
   if (lastAssistant?.stopReason === "aborted") return { outcome: "aborted", assistantText, usage, ...meta };
   return { outcome: "done", assistantText, usage, ...meta };
 }
-
 const ZERO_USAGE: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
 
 export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<ExecuteStepTurnResult> {
@@ -287,13 +269,13 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     childSession = created.session;
     if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
     await applyChildToolScope(childSession, input.pi, input.readOnlyRepair ? "read" : input.step.mode, agentSpec, allowDecision);
-
     const unsubscribe = typeof childSession?.subscribe === "function"
       ? childSession.subscribe((ev: any) => {
           if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
             input.onActivity?.(`${input.step.title}: ${ev.toolName}`);
             if (input.step.mode === "action" && isExternalSideEffectTool(input.pi, ev.toolName, ev.args ?? ev.input)) {
-              recordSideEffect({ toolName: ev.toolName, phase: "start" });
+              const callId = typeof ev?.toolCallId === "string" && ev.toolCallId.trim() ? ev.toolCallId.trim() : undefined;
+              recordSideEffect({ toolName: ev.toolName, phase: "start", ...(callId ? { callId } : {}) });
             }
           } else if (ev?.type === "message_end" && ev.message) {
             const role = ev.message.role;
@@ -301,7 +283,6 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
           }
         })
       : undefined;
-
     try {
       input.onActivity?.(`${input.step.title}: 运行中`);
       await childSession.prompt(buildStepUserPrompt(input));

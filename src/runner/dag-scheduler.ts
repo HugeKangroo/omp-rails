@@ -7,7 +7,8 @@ import * as store from "./run-store.ts";
 import { prepareStepWorkDir, runStepPipeline, type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime } from "./step-pipeline.ts";
 import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
 
-export type { ApplyPreviewResult } from "./run-delivery.ts";
+import { inspectGitRepo } from "./worktree.ts";
+export type { ApplyPreviewResult, ApprovedApplyTarget } from "./run-delivery.ts";
 export { isRunActive, loadActiveRun, runNeedsDeliveryTools, runStateFilePath } from "./run-store.ts";
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./step-pipeline.ts";
 
@@ -27,14 +28,12 @@ export class DagScheduler {
 
   getRun(): RunState | null { return this.run; }
   hasOwnedActiveRun(): boolean { return this.activeTasks.size > 0 && Boolean(this.run && (this.run.status === "running" || this.run.status === "verifying" || this.run.status === "applying")); }
-
   hydrate(cwd: string): RunState | null {
     if (this.activeTasks.size > 0 && this.run) return this.run;
     const loaded = store.loadActiveRun(cwd);
     this.run = loaded ? store.normalizeHydratedRun(loaded) : null;
     return this.run;
   }
-
   private refreshIdleRun(): void { if (this.activeTasks.size === 0 && this.run) this.hydrate(this.run.cwd); }
   private assertNotOwnedElsewhere(run: RunState, verb: string): void {
     if (this.activeTasks.size === 0 && store.isActivelyOwnedElsewhere(run)) throw new Error(`当前计划 (${run.runId}) 正由另一执行者运行中，无法在当前窗口${verb}。`);
@@ -48,14 +47,12 @@ export class DagScheduler {
     while ((this.stepTasks.get(stepId)?.size ?? 0) > 0) await Promise.allSettled([...(this.stepTasks.get(stepId) ?? [])]);
     if (this.run && !this.run.steps.some((s) => s.status === "running")) await this.waitForIdle();
   }
-
   private persist(options?: { replaceExisting?: boolean; background?: boolean }): boolean {
     if (!this.run) return false;
     this.run.updatedAt = Date.now();
     try { store.saveActiveRun(this.run, options); this.runtime?.onStateChange?.(this.run); return true; }
     catch (err) { if (options?.background && err instanceof store.StaleRunStateError) { this.yieldStaleOwnership(); return false; } throw err; }
   }
-
   private yieldStaleOwnership(): void {
     const stale = this.run;
     this.run = null; this.verifyAbort?.abort();
@@ -220,8 +217,7 @@ export class DagScheduler {
     if (!this.run) throw new Error("当前项目没有可预览的任务计划。");
     return delivery.buildRunApplyPreview(this.run, isProjectTrusted ?? this.runtime?.isProjectTrusted ?? false);
   }
-
-  applyChanges(isProjectTrusted?: boolean): { ok: boolean; appliedFiles: string[]; unrestorableFiles?: string[]; error?: string } {
+  applyChanges(isProjectTrusted?: boolean, approved?: delivery.ApprovedApplyTarget): { ok: boolean; appliedFiles: string[]; unrestorableFiles?: string[]; error?: string } {
     this.refreshIdleRun();
     if (!this.run) return { ok: false, appliedFiles: [], error: "当前项目没有可应用的任务计划。" };
     return store.withRunLock(this.run.cwd, () => {
@@ -229,19 +225,20 @@ export class DagScheduler {
       const cur = this.run;
       if (!cur) return { ok: false, appliedFiles: [], error: "当前项目没有可应用的任务计划。" };
       if (this.activeTasks.size === 0 && store.isActivelyOwnedElsewhere(cur)) return { ok: false, appliedFiles: [], error: `当前计划 (${cur.runId}) 正由另一会话运行或校验中，请稍后再试。` };
-      const res = delivery.executeRunApply(cur, isProjectTrusted ?? this.runtime?.isProjectTrusted ?? false, () => { this.persist(); });
+      const res = delivery.executeRunApply(cur, isProjectTrusted ?? this.runtime?.isProjectTrusted ?? false, () => { this.persist(); }, approved);
       if (res.ok || cur.status === "apply_failed") this.persist();
       return res;
     });
   }
-
   undoLastApply(cwd?: string): RestoreUndoResult {
-    if (this.activeTasks.size === 0 && !this.run && cwd) this.hydrate(cwd); else this.refreshIdleRun();
-    const res = delivery.executeRunUndo(this.run, cwd);
-    if (res.ok && this.run) this.persist();
-    return res;
+    const lockRoot = this.run?.cwd ?? inspectGitRepo(cwd ?? process.cwd()).root;
+    return store.withRunLock(lockRoot, () => {
+      if (this.activeTasks.size === 0 && !this.run && cwd) this.hydrate(cwd); else this.refreshIdleRun();
+      const res = delivery.executeRunUndo(this.run, cwd);
+      if (res.ok && this.run) this.persist();
+      return res;
+    });
   }
-
   async discardRun(): Promise<RunState> {
     this.refreshIdleRun();
     if (!this.run) throw new Error("当前项目没有可放弃的任务计划。");
@@ -249,7 +246,6 @@ export class DagScheduler {
     if (this.run.status === "completed") throw new Error("当前计划为只读或零改动任务，无待放弃的改动。");
     return this.cancelRun();
   }
-
   private closeLaneHandles(stepId?: string): void {
     if (stepId) {
       const fn = this.laneCancels.get(stepId);
@@ -259,12 +255,10 @@ export class DagScheduler {
     }
     for (const close of new Set(this.laneCancels.values())) try { void close(); } catch (err) { void err; }
   }
-
   private checkBudgetExceeded(): boolean {
     if (!this.run || !store.applyBudgetExceededPause(this.run)) return false;
     this.persist({ background: true }); return true;
   }
-
   private async advanceAfterStep(run: RunState): Promise<void> {
     if (this.run !== run) return;
     store.markUnsatisfiableRunSteps(run);

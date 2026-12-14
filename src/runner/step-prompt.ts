@@ -7,11 +7,14 @@ export interface DiscoveredAgentSpec {
   name: string; source?: string; tools?: string[]; model?: string | string[];
   thinkingLevel?: string; systemPrompt?: string; prompt?: string;
 }
-export interface ExternalSideEffectEvent { toolName: string; phase: "start" | "result"; receipt?: string; isError?: boolean; }
+export interface ExternalSideEffectEvent {
+  toolName: string; phase: "start" | "result"; callId?: string; receipt?: string; fullReceipt?: string; isError?: boolean;
+}
 export interface ExecuteStepTurnInput {
   pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
   isProjectTrusted: boolean; noContextFiles?: boolean; projectAgentOnly?: boolean;
   upstreamSummaries: readonly UpstreamDeliverable[]; runGoal?: string; runContext?: string;
+  runAcceptance?: readonly string[]; runVerify?: readonly string[];
   repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; signal?: AbortSignal;
   onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
@@ -20,13 +23,11 @@ export interface ExecuteStepTurnResult {
   outcome: "done" | "needs_decision" | "loop_stopped" | "aborted" | "error"; assistantText: string;
   decision?: StepDecisionRequest; error?: string; readPaths?: string[]; hadExternalSideEffect?: boolean; usage: UsageSummary;
 }
-
 export function appendStepSystemPrompt(base: unknown, stepBlock: string): unknown {
   if (Array.isArray(base)) return [...base, stepBlock];
   if (typeof base === "string" && base.trim()) return `${base.trimEnd()}\n\n${stepBlock}`;
   return stepBlock;
 }
-
 export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): string {
   const orient = buildProjectOrientation(input.workDir);
   const customBody = (agentSpec?.systemPrompt ?? agentSpec?.prompt ?? "").trim();
@@ -50,9 +51,8 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
   if (input.step.instructions) blocks.push(`<step-instructions>\n${input.step.instructions}\n</step-instructions>`);
   return blocks.join("\n\n");
 }
-
 export function buildStepUserPrompt(
-  input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runGoal" | "runContext" | "repairFeedback" | "readOnlyRepair">,
+  input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runGoal" | "runContext" | "runAcceptance" | "runVerify" | "repairFeedback" | "readOnlyRepair">,
 ): string {
   const parts: string[] = [];
   if (input.readOnlyRepair) {
@@ -68,8 +68,18 @@ export function buildStepUserPrompt(
   if (input.step.acceptance?.length) {
     parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
   }
+  const extraPlanAcc = (input.runAcceptance ?? []).filter((a) => !input.step.acceptance?.includes(a));
+  if (extraPlanAcc.length > 0) {
+    parts.push(
+      `Overall plan acceptance criteria (final integrated deliverable must satisfy these; your step covers its assigned part without contradicting them):\n- ${extraPlanAcc.join("\n- ")}`,
+    );
+  }
   if (input.step.verify?.length) {
     parts.push(`Automated checks that will run after this step:\n- ${input.step.verify.join("\n- ")}`);
+  }
+  const extraPlanVerify = (input.runVerify ?? []).filter((v) => !input.step.verify?.includes(v));
+  if (extraPlanVerify.length > 0) {
+    parts.push(`Overall plan automated checks (will run after all branches integrate):\n- ${extraPlanVerify.join("\n- ")}`);
   }
   if (input.upstreamSummaries.length > 0) {
     const hasProgressiveReport = input.upstreamSummaries.some((u) => Boolean(u.reportPath || u.artifacts?.visual?.length));
@@ -91,12 +101,13 @@ export function buildStepUserPrompt(
   } else if (input.step.answer) {
     parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
   }
-  if (input.step.priorReceipt?.trim() || input.step.hadExternalSideEffect) {
+  if (input.step.priorReceipt?.trim() || input.step.receiptPath || input.step.hadExternalSideEffect) {
     const head = input.step.hadExternalSideEffect
       ? "Previous execution output / receipt (external tools ALREADY ran; do NOT repeat external submissions, sends, or creates — revise the report or verify read-only, or call need_decision if human reconciliation is required):"
       : "Previous attempt output / receipt (avoid repeating already-completed external actions; revise or fill missing evidence based on this output):";
+    const logHint = input.step.receiptPath ? `\nFull receipt log: ${input.step.receiptPath} (use \`read\` for earlier tool outputs omitted below)` : "";
     const body = input.step.priorReceipt?.trim() ? `~~~~\n${input.step.priorReceipt.trim().slice(0, 6_000)}\n~~~~` : "(no text receipt captured before the earlier attempt ended)";
-    parts.push(`${head}\n${body}`);
+    parts.push(`${head}${logHint}\n${body}`);
   }
   if (input.repairFeedback) {
     const header = input.step.attempt >= 3
@@ -106,7 +117,6 @@ export function buildStepUserPrompt(
   }
   return parts.join("\n\n");
 }
-
 export function pickModelSpec(
   input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel">,
   agentSpec: DiscoveredAgentSpec | null,

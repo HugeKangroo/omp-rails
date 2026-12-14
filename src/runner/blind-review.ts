@@ -5,18 +5,13 @@ import { safeRealpath } from "../core/paths.ts";
 import { getRigorPolicy, modelSupportsImage, normalizeModelSpec, resolveExplicitModelSpec, resolveModelSpec } from "../core/settings.ts";
 import type { RailsSettings, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
-
 const MAX_INLINE_WORKER_OUTPUT_CHARS = 8_000;
 const UNVERIFIED_NONE_RE = /^(?:none|n\/a|nil|nothing|无|没有|暂无|\(none\)|（无）)\.?$/i;
 const SECTION_RESET_RE = /^(?:VERDICT|ISSUES?|DEFECTS?|FINDINGS?|SUMMARY|NOTES?|PASS|FAIL)\s*[:：]/i;
-
 export function shouldTriggerBlindReview(input: {
-  settings: RailsSettings;
-  step: StepState;
-  changedFiles: readonly string[];
-  workDir?: string;
-  repoRoot?: string;
-  scopeDir?: string;
+  settings: RailsSettings; step: StepState; changedFiles: readonly string[];
+  workDir?: string; repoRoot?: string; scopeDir?: string;
+  isTerminalStep?: boolean; deferToIntegratedReview?: boolean;
 }): boolean {
   const policy = getRigorPolicy(input.settings.rigor);
   if (input.step.review === true || policy.blindReviewMode === "always") return true;
@@ -28,13 +23,16 @@ export function shouldTriggerBlindReview(input: {
   }
   if (input.step.review === false) return false;
   if (input.step.acceptance?.length) return true;
-  return input.step.mode === "write" && input.settings.rigor === "balanced" && input.changedFiles.length >= 3;
+  if (input.settings.rigor !== "balanced") return false;
+  if (input.step.mode === "write") {
+    return input.changedFiles.length >= 3
+      || (input.isTerminalStep === true && !input.deferToIntegratedReview && input.changedFiles.length > 0);
+  }
+  return input.isTerminalStep === true;
 }
-
 function stripMarkdownDecorators(line: string): string {
   return line.trim().replace(/^(?:[#>*\s`-]+|\d+[.)]\s+)+/, "").replace(/\*\*/g, "").replace(/[*`]+$/g, "").trim();
 }
-
 export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   const text = rawText.trim();
   if (!text) {
@@ -53,11 +51,9 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
     : (!hasAnyFail && !hasAnyPass
       ? "盲审未输出明确结论"
       : (explicitMatches.at(-1) ?? standaloneMatches.at(-1) ?? cleanedLines[0]!));
-
   const isExactPass = !hasAnyFail
     && /^(?:VERDICT\s*[:：]\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(verdictLine)
     && !/\bFAIL\b/i.test(verdictLine);
-
   const issues: string[] = [];
   const unverified: string[] = [];
   let inUnverified = false;
@@ -76,7 +72,6 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   if (isExactPass) return { passed: true, verdict: verdictLine, issues: [], ...unvField };
   return { passed: false, verdict: verdictLine, issues: issues.length > 0 ? issues : [text.slice(0, 400)], ...unvField };
 }
-
 export function selectBlindReviewModelSpec(input: {
   hasVisualArtifacts: boolean;
   settings: RailsSettings;
@@ -92,7 +87,37 @@ export function selectBlindReviewModelSpec(input: {
   if (vision && modelSupportsImage(vision.model) === true) return { modelSpec: "@vision", visionCapable: true };
   return { visionCapable: false };
 }
-
+export const EMPTY_REVIEW_DIFF = {
+  diffStat: "(no tracked file changes)",
+  diffPatch: "(empty diff — zero tracked file modifications)",
+  truncated: false,
+} as const;
+export interface BlindReviewExecutorResult {
+  result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean; attemptsUsed?: number;
+}
+export type ReviewStepCallback = (req: {
+  step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string;
+  truncated?: boolean; workerOutput?: string; reportPath?: string; reportToc?: readonly string[];
+  artifacts?: StepArtifacts; runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
+  signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
+}) => Promise<BlindReviewExecutorResult>;
+export async function invokeBlindReviewWithBilling(
+  input: RunBlindReviewInput & { reviewStep?: ReviewStepCallback; billUsage: (u: UsageSummary) => void },
+): Promise<BlindReviewExecutorResult> {
+  let billed = false;
+  const onUsage = (u: UsageSummary): void => { billed = true; input.billUsage(u); };
+  const rev = input.reviewStep
+    ? await input.reviewStep({
+        step: input.step, workDir: input.workDir, repoRoot: input.repoRoot, diffStat: input.diffStat ?? "",
+        diffPatch: input.diffPatch ?? "", truncated: input.truncated, workerOutput: input.workerOutput,
+        reportPath: input.reportPath, reportToc: input.reportToc, artifacts: input.artifacts,
+        runGoal: input.runGoal, runContext: input.runContext, upstreamDeliverables: input.upstreamDeliverables,
+        signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
+      })
+    : await runBlindReview({ ...input, onUsage });
+  if (!billed) input.billUsage(rev.usage);
+  return rev;
+}
 export interface RunBlindReviewInput {
   pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
   isProjectTrusted: boolean; diffStat?: string; diffPatch?: string; truncated?: boolean;
@@ -101,7 +126,6 @@ export interface RunBlindReviewInput {
   verifyRuns: readonly StepVerifyEntry[]; maxReviewAttempts?: number; remainingBudgetUsd?: number; isBudgetExhausted?: () => boolean;
   onUsage?: (usage: UsageSummary) => void; signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }
-
 function appendDeliverableReviewSections(
   sections: string[],
   input: {
@@ -140,9 +164,9 @@ function appendDeliverableReviewSections(
     sections.push(`Diff summary:\n${input.diffStat || "(no stat)"}${truncNote}`, `Diff patch:\n~~~~diff\n${input.diffPatch ?? ""}\n~~~~`);
   }
 }
-
 export function buildBlindReviewGoal(input: {
-  step: Pick<StepState, "goal" | "acceptance" | "decisionHistory"> & Partial<Pick<StepState, "mode" | "priorReceipt">>;
+  step: Pick<StepState, "goal" | "acceptance" | "decisionHistory">
+    & Partial<Pick<StepState, "mode" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
   diffStat?: string; diffPatch?: string; truncated?: boolean; workerOutput?: string; reportPath?: string;
   reportToc?: readonly string[]; artifacts?: StepArtifacts; visionCapable?: boolean;
   runGoal?: string; runContext?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
@@ -174,8 +198,20 @@ export function buildBlindReviewGoal(input: {
     const qa = input.step.decisionHistory.map((d, i) => `${i + 1}. Q: ${d.question}${d.options?.length ? ` [${d.options.join(" | ")}]` : ""} -> Answer: ${d.answer}`).join("\n");
     sections.push(`Confirmed human decisions during this step (verify the deliverable honors them):\n${qa}`);
   }
-  if (input.step.priorReceipt?.trim()) {
-    sections.push(`Captured external execution receipt & prior step output (entries prefixed [assistant-summary] are worker prose, NOT raw tool receipts; FAIL if claims lack real tool evidence):\n~~~~\n${input.step.priorReceipt.trim().slice(0, 5_800)}\n~~~~`);
+  if (input.step.priorReceipt?.trim() || input.step.receiptPath || input.step.actionLedger) {
+    const ledger = input.step.actionLedger;
+    const failedDetail = ledger?.failedCalls.length ? ` (${ledger.failedCalls.join(", ")})` : "";
+    const ledgerLine = ledger
+      ? `\nStructured call ledger: succeeded=${ledger.succeededCalls}, failed=${ledger.failedCalls.length}${failedDetail}, inFlight=${ledger.inFlight.length}`
+      : "";
+    const logHint = input.step.receiptPath
+      ? `\nFull receipt log: ${input.step.receiptPath} (use \`read\` for earlier tool calls omitted below before concluding evidence is missing).`
+      : "";
+    const body = input.step.priorReceipt?.trim() ? `\n~~~~\n${input.step.priorReceipt.trim().slice(0, 5_800)}\n~~~~` : "";
+    sections.push(
+      "Captured external execution receipt & prior output ([assistant-summary] is worker prose, NOT raw tool evidence; FAIL if claims lack real tool receipts):"
+        + `${ledgerLine}${logHint}${body}`,
+    );
   }
   appendDeliverableReviewSections(sections, { ...input, hasDiff });
   sections.push(
@@ -184,16 +220,13 @@ export function buildBlindReviewGoal(input: {
   );
   return sections.join("\n\n");
 }
-
 function isMalformedReviewVerdict(result: StepReviewResult): boolean {
   return !result.passed && (result.verdict === "盲审未输出明确结论" || result.verdict === "盲审结论存在矛盾 (PASS/FAIL)");
 }
-
 function hasExactPathMention(text: string, relPath: string): boolean {
   const esc = relPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?:^|[\\s\`"'(\\[（:：，,])${esc}(?=$|[\\s\`"')\\]）,:：。，])`).test(text);
 }
-
 function appendUninspectedArtifactNotes(
   result: StepReviewResult, artifacts: StepArtifacts | undefined, visionCapable: boolean | undefined, readPaths: readonly string[] | undefined,
 ): void {
@@ -214,7 +247,6 @@ function appendUninspectedArtifactNotes(
   }
   if (merged.length > 0) result.unverified = merged;
 }
-
 function resolveReviewSpecPaths(workDir: string, repoRoot: string): { specPath: string | null; localSpecPath: string | null } {
   const localSpec = findProjectSpecPath(workDir);
   const rootSpecRel = repoRoot !== workDir ? findProjectSpecPath(repoRoot) : null;

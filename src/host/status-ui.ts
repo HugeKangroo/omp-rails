@@ -2,6 +2,7 @@ import type { RailsMode, RunState } from "../core/types.ts";
 import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
 
 const STATUS_KEY = "omp-rails";
+const NOTIFIED_SIGNATURES = new WeakMap<object, string>();
 
 export function formatStatusLine(mode: RailsMode, run: RunState | null): string | undefined {
   if (mode === "off") return undefined;
@@ -14,23 +15,36 @@ export function formatStatusLine(mode: RailsMode, run: RunState | null): string 
   const total = run.steps.length;
   if (run.budgetPaused || run.status === "waiting_decision" || waiting > 0) {
     const waitLabel = run.budgetPaused ? (waiting > 0 ? `${waiting} 待拍板 + 预算确认` : "预算待确认") : `${waiting} 待拍板`;
-    return running > 0
-      ? `后台任务 ${running} 进行中 · ${waitLabel} · 请在对话中回复`
-      : `后台任务待拍板 (${done}/${total}) · 请在对话中回复`;
+    return running > 0 ? `后台任务 ${running} 进行中 · ${waitLabel} · 请在对话中回复` : `后台任务待拍板 (${done}/${total}) · 请在对话中回复`;
   }
   if (run.status === "paused") return `后台任务已暂停 (${done}/${total}) · 可随时继续`;
   if (run.status === "verifying") return `后台改动集成校验中 (${done}/${total}) · 请稍候`;
   if (run.status === "applying") return `后台改动写回中 (${done}/${total}) · 请稍候`;
   if (run.status === "ready_to_apply") return `后台改动已就绪 (${done}/${total}) · 请在对话中回复确认写回或放弃`;
   if (run.status === "apply_failed") return `写回中断需人工核对 (${done}/${total}) · 请检查工作区`;
-  if (run.status === "failed") return `后台任务有阻塞 (${done}/${total}) · 按 Alt+A 看详情`;
+  if (run.status === "failed") return `后台任务已失败停止 (${done}/${total}) · 请在对话中回复查看`;
   return `后台任务 ${done}/${total} 完成 · ${running} 进行中 · Alt+A 看详情`;
 }
-
+function pickAttentionNotice(run: RunState | null): { sig: string; msg: string; level: "info" | "warning" | "error" } | null {
+  if (!run) return null;
+  const done = run.steps.filter((s) => s.status === "passed").length, total = run.steps.length;
+  const waiting = run.steps.filter((s) => s.status === "waiting_decision").length;
+  const sig = `${run.runId}:${run.status}:${done}:${waiting}:${run.budgetPaused ? 1 : 0}`;
+  if (run.status === "failed") return { sig, level: "error", msg: `后台任务已失败停止（${done}/${total}），请在对话中回复查看原因或重试。` };
+  if (run.status === "apply_failed") return { sig, level: "error", msg: `改动写回中断（${done}/${total}），请核对工作区或回复撤回。` };
+  if (run.budgetPaused || run.status === "waiting_decision" || waiting > 0) return { sig, level: "warning", msg: `后台任务需要你拍板（${done}/${total}），请在对话中回复。` };
+  if (run.status === "ready_to_apply") return { sig, level: "info", msg: `后台改动已就绪（${done}/${total}），请在对话中回复确认写回或放弃。` };
+  return null;
+}
 export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null): void {
   const ui = hostCtx?.ui;
   if (!ui) return;
   try { ui.setStatus?.(STATUS_KEY, formatStatusLine(mode, run)); } catch (err) { void err; }
+  if (mode === "off") return;
+  const notice = pickAttentionNotice(run);
+  if (!notice || NOTIFIED_SIGNATURES.get(ui) === notice.sig) return;
+  NOTIFIED_SIGNATURES.set(ui, notice.sig);
+  try { ui.notify?.(notice.msg, notice.level); } catch (err) { void err; }
 }
 
 export function formatReadOnlyDagSummary(run: RunState | null): string {

@@ -1288,8 +1288,8 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       });
       await sF5Ok.waitForIdle();
       expect(sF5Ok.getRun()!.status).toBe("ready_to_apply");
-      const currentV3Hash = computeVerifyConfigHash(f5Cwd, true, "fast", []);
-      expect(sF5Ok.getRun()!.verifiedConfigHash).toBe(currentV3Hash);
+      const currentV4Hash = computeVerifyConfigHash(f5Cwd, true, "fast", [], { repoRoot: f5Cwd, scopeDir: "assets" });
+      expect(sF5Ok.getRun()!.verifiedConfigHash).toBe(currentV4Hash);
       const staleDisk = JSON.parse(readFileSync(runStateFilePath(f5Cwd), "utf8"));
       staleDisk.verifiedConfigHash = "legacy-v2-stale00";
       writeFileSync(runStateFilePath(f5Cwd), JSON.stringify(staleDisk));
@@ -1355,6 +1355,264 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         expect(undone.ok).toBe(true);
         expect(undone.restoredFiles).toEqual(["s.txt"]);
         expect(readFileSync(path.join(f6Cwd, "s.txt"), "utf8")).toBe("A");
+      }
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("D (N11): 2-step CoW chain preserves >512 MiB mtime-preserving mutation in final apply and drops reverted edits", async () => {
+    const temp = mkdtempSync(path.join(tmpdir(), "rails-v2-252-d-"));
+    const cacheRoot = path.join(temp, "cache");
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    const settings = { ...DEFAULT_SETTINGS, rigor: "fast" as const };
+    const BIG_SIZE = 512 * 1024 * 1024 + 1;
+    const readFirstByte = (p: string) => { const fd = openSync(p, "r"); const b = Buffer.alloc(1); readSync(fd, b, 0, 1, 0); closeSync(fd); return b.toString("utf8"); };
+    const writeFirstByteKeepMtime = (p: string, ch: string, origMtime: Date) => {
+      const fd = openSync(p, "r+"); const buf = Buffer.from(ch); writeFileSync;
+      const { writeSync } = require("node:fs") as typeof import("node:fs");
+      writeSync(fd, buf, 0, 1, 0); closeSync(fd); utimesSync(p, origMtime, origMtime);
+    };
+    try {
+      const cwd = path.join(temp, "proj");
+      mkdirSync(cwd, { recursive: true });
+      const bigPath = path.join(cwd, "asset.bin");
+      writeFileSync(bigPath, "A"); truncateSync(bigPath, BIG_SIZE);
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(bigPath, oldTime, oldTime);
+
+      const sChain = new DagScheduler();
+      sChain.startRun({
+        cwd, goal: "N11 2-step big file",
+        steps: [
+          { id: "s1", title: "S1", goal: "Mutate asset", mode: "write", review: false },
+          { id: "s2", title: "S2", goal: "Read asset and write index", mode: "write", dependsOn: ["s1"], review: false },
+        ],
+        runtime: {
+          settings, isProjectTrusted: true,
+          executeTurn: async ({ step, workDir }) => {
+            const p = path.join(workDir, "asset.bin");
+            if (step.id === "s1") writeFirstByteKeepMtime(p, "B", oldTime);
+            else writeFileSync(path.join(workDir, "index.txt"), readFirstByte(p));
+            return { outcome: "done", assistantText: step.id, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sChain.waitForIdle();
+      expect(sChain.getRun()!.status).toBe("ready_to_apply");
+      const applied = sChain.applyChanges(true);
+      expect(applied.ok).toBe(true);
+      expect(applied.appliedFiles).toEqual(["asset.bin", "index.txt"]);
+      expect(readFirstByte(bigPath)).toBe("B");
+      expect(readFileSync(path.join(cwd, "index.txt"), "utf8")).toBe("B");
+
+      // Anti-case: step 2 reverts step 1's >512 MiB edit preserving mtime -> only index.txt applied:
+      const cwd2 = path.join(temp, "proj-revert");
+      mkdirSync(cwd2, { recursive: true });
+      const big2 = path.join(cwd2, "asset.bin");
+      writeFileSync(big2, "A"); truncateSync(big2, BIG_SIZE);
+      utimesSync(big2, oldTime, oldTime);
+      const sRev = new DagScheduler();
+      sRev.startRun({
+        cwd: cwd2, goal: "N11 revert big file",
+        steps: [
+          { id: "s1", title: "S1", goal: "Mutate", mode: "write", review: false },
+          { id: "s2", title: "S2", goal: "Revert and write index", mode: "write", dependsOn: ["s1"], review: false },
+        ],
+        runtime: {
+          settings, isProjectTrusted: true,
+          executeTurn: async ({ step, workDir }) => {
+            const p = path.join(workDir, "asset.bin");
+            if (step.id === "s1") writeFirstByteKeepMtime(p, "B", oldTime);
+            else { writeFirstByteKeepMtime(p, "A", oldTime); writeFileSync(path.join(workDir, "index.txt"), "A"); }
+            return { outcome: "done", assistantText: step.id, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sRev.waitForIdle();
+      const appRev = sRev.applyChanges(true);
+      expect(appRev.ok).toBe(true);
+      expect(appRev.appliedFiles).toEqual(["index.txt"]);
+      expect(readFirstByte(big2)).toBe("A");
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("E (N14): scopeDir fails closed on >128 or >2MiB ancestor files, supports rule.inputs, and blocks apply when ancestor policy mutates during confirm", async () => {
+    const temp = mkdtempSync(path.join(tmpdir(), "rails-v2-252-e-"));
+    const cacheRoot = path.join(temp, "cache");
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    const settings = { ...DEFAULT_SETTINGS, rigor: "fast" as const };
+    try {
+      // 1. >2MiB ancestor POLICY fails closed instead of silently skipping:
+      const e1 = path.join(temp, "e1");
+      mkdirSync(path.join(e1, "book", "assets"), { recursive: true });
+      mkdirSync(path.join(e1, ".omp"), { recursive: true });
+      writeFileSync(path.join(e1, "book", "POLICY"), "on");
+      truncateSync(path.join(e1, "book", "POLICY"), 2 * 1024 * 1024 + 1);
+      writeFileSync(path.join(e1, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { fastVerifyCommands: [{ id: "pol", command: "test ! -s book/POLICY || grep -q HEADER book/assets/guide.txt" }] } },
+      }));
+      const sE1 = new DagScheduler();
+      sE1.startRun({
+        cwd: e1, scopeDir: "book/assets", goal: "big policy", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+        runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "guide.txt"), "BODY\n"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+      });
+      await sE1.waitForIdle();
+      expect(sE1.getRun()!.status).toBe("failed");
+      expect(sE1.getRun()!.steps[0]!.error).toContain("缺少项目校验所需完整上下文");
+      await sE1.discardRun();
+
+      // 2. 128 unrelated root files + book/POLICY fails closed without inputs, but succeeds cleanly when rule declares inputs: ["book/POLICY"]:
+      const e2 = path.join(temp, "e2");
+      mkdirSync(path.join(e2, "book", "assets"), { recursive: true });
+      mkdirSync(path.join(e2, ".omp"), { recursive: true });
+      for (let i = 0; i < 128; i += 1) writeFileSync(path.join(e2, `junk-${String(i).padStart(3, "0")}.txt`), "x");
+      writeFileSync(path.join(e2, "book", "POLICY"), "strict\n");
+      const ruleFile = path.join(e2, ".omp", "plugin-overrides.json");
+      writeFileSync(ruleFile, JSON.stringify({
+        settings: { "omp-rails": { fastVerifyCommands: [{ id: "pol", command: "test ! -s book/POLICY || grep -q HEADER book/assets/guide.txt" }] } },
+      }));
+      const sE2Fail = new DagScheduler();
+      sE2Fail.startRun({
+        cwd: e2, scopeDir: "book/assets", goal: "128 junk", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+        runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "guide.txt"), "BODY\n"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+      });
+      await sE2Fail.waitForIdle();
+      expect(sE2Fail.getRun()!.status).toBe("failed");
+      expect(sE2Fail.getRun()!.steps[0]!.error).toContain("缺少项目校验所需完整上下文");
+      await sE2Fail.discardRun();
+
+      writeFileSync(ruleFile, JSON.stringify({
+        settings: { "omp-rails": { fastVerifyCommands: [{ id: "pol", inputs: ["book/POLICY"], command: "test ! -s book/POLICY || grep -q HEADER book/assets/guide.txt" }] } },
+      }));
+      const sE2Decl = new DagScheduler();
+      sE2Decl.startRun({
+        cwd: e2, scopeDir: "book/assets", goal: "declared inputs", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+        runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "guide.txt"), "HEADER\n"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+      });
+      await sE2Decl.waitForIdle();
+      expect(sE2Decl.getRun()!.status).toBe("ready_to_apply");
+      await sE2Decl.discardRun();
+
+      // 3. POLICY starts empty (verify passes), then becomes non-empty before apply -> apply blocked by verifiedConfigHash drift:
+      const e3 = path.join(temp, "e3");
+      mkdirSync(path.join(e3, "book", "assets"), { recursive: true });
+      mkdirSync(path.join(e3, ".omp"), { recursive: true });
+      writeFileSync(path.join(e3, "book", "POLICY"), "");
+      writeFileSync(path.join(e3, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { fastVerifyCommands: [{ id: "pol", command: "test ! -s book/POLICY || grep -q HEADER book/assets/guide.txt" }] } },
+      }));
+      const sE3 = new DagScheduler();
+      sE3.startRun({
+        cwd: e3, scopeDir: "book/assets", goal: "policy flips during confirm", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+        runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "guide.txt"), "BODY\n"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+      });
+      await sE3.waitForIdle();
+      expect(sE3.getRun()!.status).toBe("ready_to_apply");
+      writeFileSync(path.join(e3, "book", "POLICY"), "NOW_ENFORCED\n");
+      const blockedApp = sE3.applyChanges(true);
+      expect(blockedApp.ok).toBe(false);
+      expect(blockedApp.error).toContain("校验规则已变更");
+      await sE3.discardRun();
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("F (N12-N13): >64 MiB preview never falls back to mutable worktree, >512 MiB new/grown undo succeeds (and >cap warns), and first-delete fail preserves prior undo", async () => {
+    const { listUnrestorableUndoFiles } = await import("../../src/runner/fs-diff.ts");
+    const temp = mkdtempSync(path.join(tmpdir(), "rails-v2-252-f-"));
+    const cacheRoot = path.join(temp, "cache");
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    const settings = { ...DEFAULT_SETTINGS, rigor: "fast" as const };
+    try {
+      // F-1: >64 MiB visual preview returns unavailable notice instead of mutable worktree path:
+      const f1 = path.join(temp, "f1");
+      mkdirSync(f1, { recursive: true });
+      const snap = cowCaptureBaseline(f1, "run-f1");
+      const wt = cowCreateWorkspace({ cacheDir: snap.cacheDir, kind: "step", id: "s1", baseRef: snap.baseCommit });
+      const bigPng = path.join(wt.worktreePath, "big.png");
+      writeFileSync(bigPng, "B"); truncateSync(bigPng, 64 * 1024 * 1024 + 1);
+      const sealed = cowSealStepChanges(snap.cacheDir, wt.worktreePath, snap.baseCommit);
+      writeFileSync(bigPng, "C");
+      const fakeRun: any = {
+        runId: "run-f1", cwd: f1, isGitRepo: false, workspaceDriver: "native_cow", workspaceCacheDir: snap.cacheDir,
+        baseCommit: snap.baseCommit, candidateCommit: sealed.commitSha, candidateWorktree: wt.worktreePath, status: "ready_to_apply",
+        steps: [{ id: "s1", title: "S1", goal: "S1", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["big.png"], verifyRuns: [], spentUsd: 0, commitSha: sealed.commitSha, worktreePath: wt.worktreePath }],
+      };
+      const shown = resolveDisplayArtifactPaths(fakeRun, fakeRun.steps[0], ["big.png"]);
+      expect(shown[0]).toContain("不可预览");
+      expect(shown[0]).not.toContain(wt.worktreePath);
+
+      // F-2: Newly added >512 MiB file + index.txt apply & immediate undo restores BOTH; candidate cap check warns upfront:
+      const f2 = path.join(temp, "f2");
+      mkdirSync(f2, { recursive: true });
+      writeFileSync(path.join(f2, "index.txt"), "orig\n");
+      const sF2 = new DagScheduler();
+      sF2.startRun({
+        cwd: f2, goal: "new >512MB + index", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+        runtime: {
+          settings, isProjectTrusted: true,
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "index.txt"), "updated\n");
+            const p = path.join(workDir, "huge.bin");
+            writeFileSync(p, "X"); truncateSync(p, 512 * 1024 * 1024 + 1);
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sF2.waitForIdle();
+      const candTree = cowSnapshotTreePath(sF2.getRun()!.workspaceCacheDir!, sF2.getRun()!.candidateCommit!);
+      expect(listUnrestorableUndoFiles(f2, ["huge.bin", "index.txt"], undefined, { candidateDir: candTree, maxHashBytes: 1024 })).toEqual(["huge.bin"]);
+      expect(sF2.applyChanges(true).ok).toBe(true);
+      expect(existsSync(path.join(f2, "huge.bin"))).toBe(true);
+      const undoF2 = sF2.undoLastApply(f2);
+      expect(undoF2.ok).toBe(true);
+      expect(existsSync(path.join(f2, "huge.bin"))).toBe(false);
+      expect(readFileSync(path.join(f2, "index.txt"), "utf8")).toBe("orig\n");
+
+      // F-3 (N13): First-delete failure inside read-only dir preserves prior undo record (restores s.txt to A):
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const f3 = path.join(temp, "f3"), locked = path.join(f3, "locked");
+        mkdirSync(locked, { recursive: true });
+        writeFileSync(path.join(f3, "s.txt"), "A");
+        writeFileSync(path.join(locked, "victim.txt"), "V");
+        const s1 = new DagScheduler();
+        s1.startRun({
+          cwd: f3, goal: "first", steps: [{ id: "one", title: "one", goal: "one", mode: "write", review: false }],
+          runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "s.txt"), "B"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+        });
+        await s1.waitForIdle();
+        expect(s1.applyChanges(true).ok).toBe(true);
+        const s2 = new DagScheduler();
+        s2.startRun({
+          cwd: f3, goal: "del in locked", steps: [{ id: "del", title: "del", goal: "del", mode: "write", review: false }],
+          runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { rmSync(path.join(workDir, "locked", "victim.txt")); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
+        });
+        await s2.waitForIdle();
+        chmodSync(locked, 0o555);
+        try {
+          const failedDel = s2.applyChanges(true);
+          expect(failedDel.ok).toBe(false);
+          expect(s2.getRun()!.status).toBe("ready_to_apply");
+        } finally { chmodSync(locked, 0o755); }
+        await s2.discardRun();
+        const restored = s2.undoLastApply(f3);
+        expect(restored.ok).toBe(true);
+        expect(restored.restoredFiles).toEqual(["s.txt"]);
+        expect(readFileSync(path.join(f3, "s.txt"), "utf8")).toBe("A");
+        expect(readFileSync(path.join(locked, "victim.txt"), "utf8")).toBe("V");
       }
     } finally {
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;

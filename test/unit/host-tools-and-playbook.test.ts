@@ -3,14 +3,16 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { extractDirectWritePaths } from "../../src/core/assist-guard.ts";
 import { invalidateKnowledgeAuditCache } from "../../src/core/knowledge-audit.ts";
 import { isReadOnlyInspectionBash } from "../../src/core/loop-guard.ts";
 import railsExtension from "../../src/entry.ts";
+import { confirmCandidateApply } from "../../src/host/approval.ts";
 import { buildPlaybookBlock, injectPlaybookOnce, PLAYBOOK_OPEN_TAG } from "../../src/host/playbook.ts";
-import { formatReadOnlyDagSummary, formatStatusLine } from "../../src/host/status-ui.ts";
+import { formatReadOnlyDagSummary, formatStatusLine, syncHostStatusUi } from "../../src/host/status-ui.ts";
 import { createSubagentBridge } from "../../src/host/subagent-bridge.ts";
-import { runStateFilePath } from "../../src/runner/dag-scheduler.ts";
+import { DagScheduler, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 import { computeVerifyConfigHash } from "../../src/runner/fast-verify.ts";
 import { RUN_SCHEMA_VERSION } from "../../src/runner/run-lock.ts";
 
@@ -1065,6 +1067,129 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("hardens apply TOCTOU lock-recheck on both Git & NativeCoW and emits deduplicated anti-silence UI notices", async () => {
+    const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-toctou-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    try {
+      for (const mode of ["git", "native_cow"] as const) {
+        const dir = mkdtempSync(path.join(tmpdir(), `rails-v2-toctou-${mode}-`));
+        try {
+          writeFileSync(path.join(dir, "target.txt"), "original\n");
+          if (mode === "git") {
+            execFileSync("git", ["init", "-b", "main"], { cwd: dir, env: GIT_ENV });
+            execFileSync("git", ["add", "-A"], { cwd: dir, env: GIT_ENV });
+            execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env: GIT_ENV });
+          }
+          const mkRt = (content: string) => ({
+            isProjectTrusted: true,
+            settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+            executeTurn: async ({ workDir }: any) => {
+              writeFileSync(path.join(workDir, "target.txt"), content);
+              return { outcome: "done" as const, assistantText: content.trim(), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          });
+          const s1 = new DagScheduler();
+          s1.startRun({
+            cwd: dir, goal: `TOCTOU ${mode}`,
+            steps: [{ id: "a", title: "A", goal: "Write A", mode: "write", review: false }],
+            runtime: mkRt("candidate-A\n"),
+          });
+          await s1.waitForIdle();
+          expect(s1.getRun()!.status).toBe("ready_to_apply");
+
+          const previewA = s1.previewApply(true);
+          const gateA = await confirmCandidateApply({
+            ctx: { cwd: dir, hasUI: true, ui: { confirm: async () => true } },
+            repoKey: dir, scheduler: s1, cur: s1.getRun()!, isTrusted: true,
+            changedFiles: previewA.preview!.changedFiles, sensitiveFiles: previewA.governance.sensitiveFiles,
+          });
+          expect(gateA.ok).toBe(true);
+          if (!gateA.ok) throw new Error("expected approved target");
+
+          // Simulate another session mutating & sealing candidate B AFTER confirmCandidateApply returned and BEFORE applyChanges acquires lock:
+          const sOther = new DagScheduler();
+          sOther.hydrate(dir);
+          sOther.extendRun([{ id: "b", title: "B", goal: "Swap B", mode: "write", dependsOn: ["a"], review: false }], mkRt("candidate-B\n"));
+          await sOther.waitForIdle();
+          expect(sOther.getRun()!.status).toBe("ready_to_apply");
+
+          const blockedRes = s1.applyChanges(true, gateA.approved);
+          expect(blockedRes.ok).toBe(false);
+          expect(blockedRes.error).toContain("锁内复核发现计划版本、基线或候选快照已相对确认时发生变化");
+          expect(readFileSync(path.join(dir, "target.txt"), "utf8")).toBe("original\n");
+          expect(s1.hydrate(dir)!.status).toBe("ready_to_apply");
+
+          // Re-previewing and re-confirming the latest candidate B succeeds cleanly:
+          const previewB = s1.previewApply(true);
+          const gateB = await confirmCandidateApply({
+            ctx: { cwd: dir, hasUI: true, ui: { confirm: async () => true } },
+            repoKey: dir, scheduler: s1, cur: s1.getRun()!, isTrusted: true,
+            changedFiles: previewB.preview!.changedFiles, sensitiveFiles: previewB.governance.sensitiveFiles,
+          });
+          expect(gateB.ok).toBe(true);
+          if (!gateB.ok) throw new Error("expected approved B");
+          const appliedB = s1.applyChanges(true, gateB.approved);
+          expect(appliedB.ok).toBe(true);
+          expect(readFileSync(path.join(dir, "target.txt"), "utf8")).toBe("candidate-B\n");
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // Anti-silence status bar text + deduplicated one-shot ui.notify transitions:
+      const baseRun: any = {
+        runId: "r-ui", cwd: "/tmp", goal: "g", isGitRepo: false, status: "running",
+        steps: [
+          { id: "s1", title: "S1", goal: "G1", mode: "action", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+          { id: "s2", title: "S2", goal: "G2", mode: "read", dependsOn: ["s1"], join: "all", status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        ],
+        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      };
+      const statuses: Array<string | undefined> = [];
+      const notices: Array<{ msg: string; level: string }> = [];
+      const ui = {
+        setStatus: (_k: string, text: string | undefined) => statuses.push(text),
+        notify: (msg: string, level: string) => notices.push({ msg, level }),
+      };
+      syncHostStatusUi({ ui }, "assist", baseRun);
+      expect(notices.length).toBe(0);
+
+      const failedRun = { ...baseRun, status: "failed", steps: [{ ...baseRun.steps[0], status: "failed" }, baseRun.steps[1]] };
+      expect(formatStatusLine("assist", failedRun)).toBe("后台任务已失败停止 (0/2) · 请在对话中回复查看");
+      syncHostStatusUi({ ui }, "assist", failedRun);
+      syncHostStatusUi({ ui }, "assist", failedRun);
+      expect(notices).toHaveLength(1);
+      expect(notices[0]!.level).toBe("error");
+      expect(notices[0]!.msg).toContain("已失败停止（0/2）");
+
+      const waitRun = { ...baseRun, status: "waiting_decision", steps: [{ ...baseRun.steps[0], status: "waiting_decision" }, baseRun.steps[1]] };
+      syncHostStatusUi({ ui }, "assist", waitRun);
+      expect(notices).toHaveLength(2);
+      expect(notices[1]!.level).toBe("warning");
+
+      const readyRun = { ...baseRun, status: "ready_to_apply", steps: [{ ...baseRun.steps[0], status: "passed" }, { ...baseRun.steps[1], status: "passed" }] };
+      syncHostStatusUi({ ui }, "assist", readyRun);
+      expect(notices).toHaveLength(3);
+      expect(notices[2]!.level).toBe("info");
+
+      const applyFailedRun = { ...readyRun, status: "apply_failed" };
+      syncHostStatusUi({ ui }, "assist", applyFailedRun);
+      expect(notices).toHaveLength(4);
+      expect(notices[3]!.level).toBe("error");
+
+      // Off mode stays silent on notify even for a failed run:
+      const offNotices: string[] = [];
+      syncHostStatusUi({ ui: { setStatus: () => undefined, notify: (m: string) => offNotices.push(m) } }, "off", failedRun);
+      expect(offNotices).toEqual([]);
+      expect(statuses.length).toBeGreaterThan(0);
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(cacheRoot, { recursive: true, force: true });
     }
   });
 });

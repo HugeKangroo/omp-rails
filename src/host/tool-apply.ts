@@ -1,5 +1,5 @@
 import type { RailsSettings, RunState } from "../core/types.ts";
-import type { DagScheduler } from "../runner/dag-scheduler.ts";
+import type { ApprovedApplyTarget, DagScheduler } from "../runner/dag-scheduler.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
 import { collectRunUnverifiedNotes, isCandidateVerified, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 import {
@@ -34,19 +34,12 @@ function handleApplyPreview(
     previewTurns, deps.getTurnState?.(), repoKey, run, governance.sensitiveFiles, preview?.changedFiles ?? [],
   );
   const lines = [deps.formatCompactStatus(run)];
-  if (run.status === "verifying") {
-    lines.push("提示：候选改动正在执行集成校验，当前为草稿预览，校验完成前不可写回工作区。");
-  }
+  if (run.status === "verifying") lines.push("提示：候选改动正在执行集成校验，当前为草稿预览，校验完成前不可写回工作区。");
   if (governance.sensitiveFiles.length > 0) {
     const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
-    lines.push(
-      `⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}，`
-      + "请向用户逐项说明后立即结束本轮，待用户下一轮明确同意后再 apply。",
-    );
+    lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}，请向用户逐项说明后立即结束本轮，待用户下一轮明确同意后再 apply。`);
   }
-  if (unrestorableFiles.length > 0) {
-    lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
-  }
+  if (unrestorableFiles.length > 0) lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
   const unverified = collectRunUnverifiedNotes(run);
   if (unverified.length > 0) lines.push(`⚠️ 待人工目检/未核验项（请如实转告用户，勿称已自动通过）：\n- ${unverified.join("\n- ")}`);
   const visualPreviews = collectPreviewVisualPaths(run);
@@ -57,14 +50,9 @@ function handleApplyPreview(
     lines.push(`改动文件 (${preview.changedFiles.length}): ${formatFileList(preview.changedFiles, 15)}`);
     if (preview.diffStat) lines.push(`变更统计:\n${preview.diffStat}`);
     if (preview.diffPatch) lines.push(`改动详情:\n${preview.diffPatch}`);
-  } else if (run.status === "apply_failed") {
-    lines.push(run.error ?? "上次写回工作区过程中断，请先核对主目录文件与 .omp-rails/last-apply-undo.json。");
-  } else {
-    lines.push(run.status === "completed" ? "当前计划为只读或零文件改动任务，无需写回工作区。" : "当前计划无待应用的候选改动。");
-  }
-  return textResult(lines.join("\n\n"), {
-    sensitiveFiles: governance.sensitiveFiles, changedFiles: preview?.changedFiles ?? [], unrestorableFiles,
-  });
+  } else if (run.status === "apply_failed") lines.push(run.error ?? "上次写回工作区过程中断，请先核对主目录文件与 .omp-rails/last-apply-undo.json。");
+  else lines.push(run.status === "completed" ? "当前计划为只读或零文件改动任务，无需写回工作区。" : "当前计划无待应用的候选改动。");
+  return textResult(lines.join("\n\n"), { sensitiveFiles: governance.sensitiveFiles, changedFiles: preview?.changedFiles ?? [], unrestorableFiles });
 }
 
 async function handleApplyCommit(
@@ -73,21 +61,15 @@ async function handleApplyCommit(
 ) {
   const cur = scheduler.getRun();
   if (cur?.status === "completed") return textResult("当前计划为只读或零文件改动任务，无需写回工作区。");
-  if (cur?.status === "verifying") {
-    return textResult("写回已拦截：候选改动仍在集成校验中，校验完成前不可写回，请等待自动唤醒。", { blocked: true });
-  }
-  if (cur?.status === "apply_failed") {
-    return textResult(`写回已拦截：${cur.error ?? "上次写回中断，主目录可能已变更，禁止重复写回。"}`, { blocked: true });
-  }
+  if (cur?.status === "verifying") return textResult("写回已拦截：候选改动仍在集成校验中，校验完成前不可写回，请等待自动唤醒。", { blocked: true });
+  if (cur?.status === "apply_failed") return textResult(`写回已拦截：${cur.error ?? "上次写回中断，主目录可能已变更，禁止重复写回。"}`, { blocked: true });
+  let approved: ApprovedApplyTarget | undefined;
   if (cur?.status === "ready_to_apply") {
     if (cur.candidateCommit && !isCandidateVerified(cur, computeRunVerifyConfigHash(cur, isTrusted))) {
       return textResult("写回已拦截：候选快照尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。", { blocked: true });
     }
-    const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
-    const changedFiles = preview?.changedFiles ?? [];
-    const blocked = checkSensitiveApplyBarrier(
-      deps.getTurnState?.(), repoKey, cur, governance.sensitiveFiles, changedFiles, previewTurns,
-    );
+    const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted), changedFiles = preview?.changedFiles ?? [];
+    const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), repoKey, cur, governance.sensitiveFiles, changedFiles, previewTurns);
     if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
     if (changedFiles.length > 0) {
       const gate = await confirmCandidateApply({
@@ -96,9 +78,12 @@ async function handleApplyCommit(
         docDriftSummary: governance.docDriftSummary, unverified: collectRunUnverifiedNotes(cur),
       });
       if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
+      approved = gate.approved;
+    } else {
+      approved = { runId: cur.runId, revision: cur.revision ?? 0, baseCommit: cur.baseCommit, candidateCommit: cur.candidateCommit, verifiedConfigHash: cur.verifiedConfigHash, changedFiles: [] };
     }
   }
-  const res = scheduler.applyChanges(isTrusted);
+  const res = scheduler.applyChanges(isTrusted, approved);
   if (!res.ok) return textResult(`写回失败：${res.error}`);
   previewTurns.delete(repoKey);
   syncHostStatusUi(ctx, settings.mode, scheduler.getRun());

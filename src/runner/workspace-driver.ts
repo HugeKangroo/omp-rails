@@ -28,14 +28,12 @@ export interface WorkspaceProbeResult {
 export interface PreparedWorkspaceApply {
   ok: boolean; appliedFiles: string[]; patch?: Buffer; cowApply?: CowPreparedApply; error?: string;
 }
-
 export const isCowRun = (run: Pick<RunState, "workspaceDriver" | "isGitRepo" | "workspaceCacheDir">): boolean =>
   (run.workspaceDriver ?? (run.isGitRepo ? "git" : "native_cow")) === "native_cow" && Boolean(run.workspaceCacheDir);
 export const resolveRunTargetDir = (run: Pick<RunState, "cwd" | "scopeDir">): string =>
   run.scopeDir ? path.join(run.cwd, run.scopeDir) : run.cwd;
 export const toProjectRelPaths = (run: Pick<RunState, "scopeDir">, files: readonly string[]): string[] =>
   run.scopeDir ? files.map((f) => `${run.scopeDir}/${f}`) : [...files];
-
 export function probeWorkspace(cwd: string, scopeDir?: string): WorkspaceProbeResult {
   const hasScope = Boolean(typeof scopeDir === "string" && scopeDir.trim());
   const git = inspectGitRepo(cwd);
@@ -52,7 +50,6 @@ export function probeWorkspace(cwd: string, scopeDir?: string): WorkspaceProbeRe
   }
   return { canWrite: true, driver: "native_cow", root: git.root, ...(scopeRel ? { scopeRel } : {}), isGitRepo: false, isCowVolume: cow.isCowVolume };
 }
-
 export function initializeRunWorkspace(
   probe: WorkspaceProbeResult, runId: string, needsWrite: boolean,
 ): { baseCommit?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; isCowVolume?: boolean } {
@@ -63,7 +60,6 @@ export function initializeRunWorkspace(
   }
   return {};
 }
-
 export function ensureRunWorkspaceBaseline(run: RunState): void {
   if (run.isGitRepo && run.baseCommit) return;
   if (run.workspaceCacheDir && run.baseCommit && cowSnapshotExists(run.workspaceCacheDir, run.baseCommit)) return;
@@ -77,16 +73,20 @@ export function ensureRunWorkspaceBaseline(run: RunState): void {
   for (const s of run.steps) if (s.worktreePath && !existsSync(s.worktreePath)) s.worktreePath = undefined;
   run.isGitRepo = false; run.workspaceDriver = "native_cow"; run.workspaceCacheDir = snap.cacheDir; run.isCowVolume = snap.isCowVolume; run.baseCommit = snap.baseCommit;
 }
-
 export const createStepWorkspace = (run: RunState, stepId: string, baseRef: string): WorktreeHandle =>
   isCowRun(run) ? cowCreateWorkspace({ cacheDir: run.workspaceCacheDir!, kind: "step", id: stepId, baseRef })
     : createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId, baseCommit: baseRef });
-export const createInternalWorkspace = (run: RunState, kind: "clean" | "verify" | "integrate", baseRef: string, tag?: string): WorktreeHandle =>
-  isCowRun(run) ? cowCreateWorkspace({ cacheDir: run.workspaceCacheDir!, kind, id: tag ?? kind, baseRef, ...(run.scopeDir ? { scopeRel: run.scopeDir, repoRoot: run.cwd } : {}) })
+export const createInternalWorkspace = (
+  run: RunState, kind: "clean" | "verify" | "integrate", baseRef: string, tag?: string, stageFiles?: readonly string[],
+): WorktreeHandle =>
+  isCowRun(run)
+    ? cowCreateWorkspace({
+        cacheDir: run.workspaceCacheDir!, kind, id: tag ?? kind, baseRef,
+        ...(run.scopeDir ? { scopeRel: run.scopeDir, repoRoot: run.cwd, ...(stageFiles ? { stageFiles } : {}) } : {}),
+      })
     : createInternalWorktree({ repoRoot: run.cwd, runId: run.runId, kind, tag, baseCommit: baseRef });
 export const mergeWorkspaceSnapshots = (run: RunState, workDir: string, commonBaseRef: string, parentRefs: readonly string[], options?: { keepConflicts?: boolean }): MergeResult =>
   isCowRun(run) ? cowMergeSnapshots(run.workspaceCacheDir!, workDir, commonBaseRef, parentRefs, options) : mergeCommitsIntoWorktree(workDir, parentRefs, options);
-
 export function mergeStepsIntoWorkDir(
   run: RunState, workDir: string, branchSteps: readonly StepState[], keepConflicts = false,
 ): { ok: boolean; headSha?: string; conflictFiles: string[]; error?: string } {
@@ -122,7 +122,6 @@ export const buildWorkspacePreview = (run: RunState, baseRef: string, candidateR
   isCowRun(run) ? cowBuildPreview(run.workspaceCacheDir!, baseRef, candidateRef) : buildCandidatePreview(run.cwd, baseRef, candidateRef);
 export const prepareWorkspaceApply = (run: RunState, baseRef: string, candidateRef: string): PreparedWorkspaceApply =>
   isCowRun(run) ? cowPrepareApply(resolveRunTargetDir(run), run.workspaceCacheDir!, baseRef, candidateRef) : prepareApplyCandidate(run.cwd, baseRef, candidateRef);
-
 export function checkWorkspaceBaselineDrift(run: RunState, changedFiles: readonly string[]): string | null {
   if (!run.baseCommit) return null;
   if (isCowRun(run)) {
@@ -137,40 +136,40 @@ export function checkWorkspaceBaselineDrift(run: RunState, changedFiles: readonl
   return run.isGitRepo && inspectGitRepo(run.cwd).headSha !== run.baseCommit
     ? "当前分支基线已相对任务启动时前进或切换，候选改动尚未基于最新基线复验，请基于最新代码重新验证后再写回。" : null;
 }
-
 export function applyPreparedWorkspace(run: RunState, prepared: PreparedWorkspaceApply): { ok: boolean; touchedAny?: boolean; error?: string } {
   if (isCowRun(run)) return prepared.cowApply ? cowApplyPrepared(resolveRunTargetDir(run), prepared.cowApply) : { ok: true, touchedAny: false };
   const res = applyPreparedPatch(run.cwd, prepared.patch ?? Buffer.alloc(0));
   return { ...res, touchedAny: res.ok && prepared.appliedFiles.length > 0 };
 }
-
-export function resolveSealedArtifactPath(run: RunState, step: StepState, rel: string): string | null {
+export interface SealedArtifactResolution { path?: string; unavailableReason?: string; }
+export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel: string): SealedArtifactResolution | null {
   if (isProtectedRepoRelPath(rel) || !SAFE_RUN_ID_RE.test(run.runId)) return null;
   const ref = run.candidateCommit ?? step.commitSha;
   if (!ref) return null;
   const out = path.join(run.cwd, ".omp-rails", "reports", run.runId, `preview-${ref.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12)}`, rel);
   if (isCowRun(run)) {
-    if (!cowSnapshotExists(run.workspaceCacheDir!, ref)) return null;
+    if (!cowSnapshotExists(run.workspaceCacheDir!, ref)) return { unavailableReason: "隔离快照已缺失" };
     const snapTree = cowSnapshotTreePath(run.workspaceCacheDir!, ref);
     if (hasSymlinkAncestor(snapTree, rel)) return null;
     const abs = path.join(snapTree, rel), st = safeLstat(abs);
-    if (!st || !st.isFile() || st.size > 64 * 1024 * 1024) return null;
-    try { mkdirSync(path.dirname(out), { recursive: true }); rmSync(out, { force: true }); copyFileSync(abs, out); return out; }
-    catch (err) { void err; return null; }
+    if (!st || !st.isFile()) return null;
+    if (st.size > 64 * 1024 * 1024) return { unavailableReason: "超过 64 MiB 预览上限" };
+    try { mkdirSync(path.dirname(out), { recursive: true }); rmSync(out, { force: true }); copyFileSync(abs, out); return { path: out }; }
+    catch (err) { void err; return { unavailableReason: "预览导出失败" }; }
   }
   if (!run.isGitRepo) return null;
-  if (safeLstat(out)?.isFile()) return out;
+  if (safeLstat(out)?.isFile()) return { path: out };
   const blob = readGitBlobAtCommit(run.cwd, ref, rel);
   if (!blob) return null;
-  try { mkdirSync(path.dirname(out), { recursive: true }); writeFileSync(out, blob); return out; }
-  catch (err) { void err; return null; }
+  try { mkdirSync(path.dirname(out), { recursive: true }); writeFileSync(out, blob); return { path: out }; }
+  catch (err) { void err; return { unavailableReason: "预览导出失败" }; }
 }
-
+export const resolveSealedArtifactPath = (run: RunState, step: StepState, rel: string): string | null =>
+  resolveSealedArtifactDetail(run, step, rel)?.path ?? null;
 export function removeWorkspaceHandle(run: RunState, workDir?: string, branchName?: string): void {
   if (isCowRun(run)) cowRemoveWorkspace(run.workspaceCacheDir!, workDir);
   else if (run.isGitRepo) removeStepWorktree(run.cwd, workDir, branchName);
 }
-
 export function cleanupRunWorkspaces(run: RunState, branches: readonly string[]): void {
   if (isCowRun(run)) cowCleanupRun(run.workspaceCacheDir);
   else if (run.isGitRepo) cleanupRunWorktrees(run.cwd, run.runId, branches);

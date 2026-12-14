@@ -11,74 +11,82 @@ import type { RailsSettings, RunState, RunStatus, StepInput, StepState, Template
 import {
   isRunActive, isRunOwnerAlive, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE,
 } from "./run-lock.ts";
-import { cleanupRunWorkspaces, removeWorkspaceHandle, resolveSealedArtifactPath, toProjectRelPaths } from "./workspace-driver.ts";
+import { cleanupRunWorkspaces, removeWorkspaceHandle, resolveSealedArtifactDetail, toProjectRelPaths } from "./workspace-driver.ts";
 
 export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun,
   RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
 } from "./run-lock.ts";
-
 const MAX_SUMMARY_CHARS = 600;
 export const MAX_BUDGET_CAP_USD = 1_000;
 export const STOP_ANSWER_RE = /(?:停止|停下|不继续|不用继续|不要加钱|不加钱|别加钱|不提高|不同意|拒绝|取消|算了|保留已完成|stop|cancel|abort|decline|reject|don'?t\s+continue|\bno\b)/i;
 const NEGATED_STOP_RE = /(?:不要|别|不用|不必|无须|切勿|do\s*not|don'?t)\s*(?:停止|停下|取消|放弃|中止|stop|cancel|abort)|\bno\s+problem\b/i;
+const WHOLE_RUN_CANCEL_RE = /(?:取消(?:本次|整个|全部|当前)?任务|取消整个计划|停止(?:本次|整个|当前)?任务|全部取消|cancel\s+(?:the\s+)?(?:whole\s+)?(?:run|plan|task)|abort\s+(?:run|plan|task)|^3$)/i;
+const ONLY_STEP_CANCEL_RE = /(?:仅取消(?:此|该|本)步骤|只取消(?:这|此|该|本)一步|cancel\s+(?:this\s+)?step\s+only)/i;
+const CONFIRMED_FAILED_RE = /^(?:已确认未成功|确认失败|未成功)$/i;
+const QUESTION_ANSWER_RE = /[?？]\s*$|(?:^|[\s，,。])(?:请问|是否|是不是|能否|能不能|did\s+it|is\s+it|has\s+it)\b|了吗[?？]?$/i;
+const IN_PROGRESS_RE = /(?:仍在|还在|正在|处理中|进行中|等待中|挂起|先等|稍等|等我|pending|in\s+progress|processing|still\s+(?:running|processing|pending)|hold|wait)/i;
 const EXPLICIT_CONFIRMED_RE = /^(?:1|已人工核实完成|已核实完成|已确认完成|确认完成|已完成|confirmed(?:\s+complete)?|verified(?:\s+complete)?)$/i;
 const POSITIVE_CONFIRM_RE = /(?:已人工核实|已核实|已确认|核实完成|确认完成|confirmed|verified)/i;
-const NEGATIVE_OUTCOME_RE = /(?:未核实|未确认|没核实|没确认|未成功|没成功|失败|不成功|无法|不确定|不知道|尚未|还没|暂停|不要|别|取消|停止|unconfirmed|unverified|not\s+(?:verified|confirmed|succeeded|done)|failed|cannot|can'?t|unable|unsure|unknown|cancel|stop|abort)/i;
-const CANCEL_STEP_ONLY_RE = /(?:仅取消(?:此|该|本)步骤|已确认未成功|确认失败|未成功)/i;
+const COMPLETION_WORD_RE = /(?:完成|成功|已生效|已落库|已登记|已提交|已执行|done|complete|completed|succeeded|success)/i;
+const NEGATIVE_OUTCOME_RE = new RegExp(
+  "(?:未核实|未确认|没核实|没确认|未成功|没成功|没有完成|没完成|未完成|失败|不成功|无法|不确定|不知道|尚未|还没|暂停|不要|别|取消|停止|"
+  + "unconfirmed|unverified|not\\s+(?:verified|confirmed|succeeded|done|completed)|failed|cannot|can'?t|unable|unsure|unknown|cancel|stop|abort)",
+  "i",
+);
 const WRITE_MODE_SET = new Set(["write"]);
-
 export const isStopAnswer = (text: string): boolean => !NEGATED_STOP_RE.test(text) && STOP_ANSWER_RE.test(text);
 export const trimSummary = (text: string): string => (text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text);
 export const isCandidateVerified = (run: RunState, expectedConfigHash?: string): boolean =>
   run.schemaVersion === RUN_SCHEMA_VERSION && Boolean(run.candidateCommit)
   && run.verifiedCandidateCommit === run.candidateCommit && Boolean(run.verifiedConfigHash)
   && (!expectedConfigHash || run.verifiedConfigHash === expectedConfigHash);
-
 export function projectSafeRunStatus(run: RunState): RunStatus {
   const projected = projectRunStatus(run.steps, run.budgetPaused === true);
   return projected === "ready_to_apply" && !isCandidateVerified(run) ? "paused" : projected;
 }
-
-export function offloadStepSummary(run: RunState, step: StepState, text: string): { summary: string; offloadError?: string } {
-  step.reportPath = undefined; step.reportToc = undefined;
-  if (text.length <= MAX_SUMMARY_CHARS) return { summary: trimSummary(text) };
-  if (!SAFE_RUN_ID_RE.test(run.runId)) return { summary: trimSummary(text), offloadError: `runId "${run.runId}" 非法，无法写入完整报告。` };
-  const abs = path.join(run.cwd, ".omp-rails", "reports", run.runId, `${step.id.replace(/[^a-zA-Z0-9_-]/g, "_")}.md`);
+export function offloadMarkdownReport(
+  cwd: string, runId: string, fileBase: string, text: string, threshold = MAX_SUMMARY_CHARS,
+): { reportPath?: string; reportToc?: string[]; offloadError?: string } {
+  if (text.length <= threshold) return {};
+  if (!SAFE_RUN_ID_RE.test(runId)) return { offloadError: `runId "${runId}" 非法，无法写入完整报告。` };
+  const abs = path.join(cwd, ".omp-rails", "reports", runId, `${fileBase}.md`);
   try {
     mkdirSync(path.dirname(abs), { recursive: true });
     writeFileSync(abs, text, "utf8");
-    step.reportPath = abs;
     const toc = extractMarkdownToc(text);
-    if (toc.length > 0) step.reportToc = toc;
-    return { summary: `${text.slice(0, MAX_SUMMARY_CHARS)}…\n[完整报告: ${abs}]` };
+    return { reportPath: abs, ...(toc.length > 0 ? { reportToc: toc } : {}) };
   } catch (err) {
-    return { summary: trimSummary(text), offloadError: `无法写入完整报告 (${abs}): ${err instanceof Error ? err.message : String(err)}` };
+    return { offloadError: `无法写入完整报告 (${abs}): ${err instanceof Error ? err.message : String(err)}` };
   }
 }
-
+export function offloadStepSummary(run: RunState, step: StepState, text: string): { summary: string; offloadError?: string } {
+  step.reportPath = undefined; step.reportToc = undefined;
+  const off = offloadMarkdownReport(run.cwd, run.runId, step.id.replace(/[^a-zA-Z0-9_-]/g, "_"), text, MAX_SUMMARY_CHARS);
+  if (off.reportPath) {
+    step.reportPath = off.reportPath; step.reportToc = off.reportToc;
+    return { summary: `${text.slice(0, MAX_SUMMARY_CHARS)}…\n[完整报告: ${off.reportPath}]` };
+  }
+  return { summary: trimSummary(text), ...(off.offloadError ? { offloadError: off.offloadError } : {}) };
+}
 export function cleanupPriorRunArtifacts(prior: RunState | null): void {
   if (!prior || !SAFE_RUN_ID_RE.test(prior.runId) || !prior.cwd) return;
   cleanupRunWorkspaces(prior, collectRunBranches(prior));
   rmSync(path.join(prior.cwd, ".omp-rails", "reports", prior.runId), { recursive: true, force: true });
 }
-
 export function collectRunBranches(run: RunState): string[] {
   const set = new Set<string>([`omp-rails/${run.runId}/_integrate`, `omp-rails/${run.runId}/_verify`]);
   for (const s of run.steps) if (s.branchName) set.add(s.branchName);
   if (run.candidateBranch) set.add(run.candidateBranch);
   return [...set];
 }
-
 export function runNeedsDeliveryTools(run: RunState | null): boolean {
   return Boolean(run && (isRunActive(run) || run.status === "ready_to_apply" || run.status === "apply_failed" || run.status === "failed"));
 }
-
 export function computeSuggestedBudgetCap(run: RunState): number {
   const raw = Math.max(Math.max(run.spentUsd, run.maxCostUsd) + Math.max(run.maxCostUsd, 0.05), run.spentUsd + 0.01);
   return Math.min(MAX_BUDGET_CAP_USD, Math.ceil(raw * 100) / 100);
 }
-
 export function normalizeHydratedRun(loaded: RunState): RunState {
   const hasTerminalWrites = Boolean(loaded.baseCommit) && collectTerminalWriteSteps(loaded.steps).length > 0;
   if (loaded.status === "ready_to_apply" && hasTerminalWrites && !isCandidateVerified(loaded)) {
@@ -99,34 +107,25 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
   }
   return loaded;
 }
-
 export function createInitialRunState(params: {
   runId?: string; repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
   workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
   goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[];
   template?: TemplateName; steps: readonly StepInput[]; settings: RailsSettings;
 }): RunState {
-  const now = Date.now();
-  const planAcceptance = params.acceptance?.map((a) => a.trim()).filter(Boolean);
-  const planVerify = params.verify?.map((v) => v.trim()).filter(Boolean);
+  const now = Date.now(), planAcc = params.acceptance?.map((a) => a.trim()).filter(Boolean), planVer = params.verify?.map((v) => v.trim()).filter(Boolean);
   return {
     schemaVersion: RUN_SCHEMA_VERSION, revision: 0, ownerPid: process.pid,
     runId: params.runId ?? `run-${randomUUID().slice(0, 8)}`, cwd: params.repoRoot, launchCwd: params.launchCwd, goal: params.goal.trim(),
-    ...(params.context?.trim() ? { context: params.context.trim() } : {}),
-    ...(planAcceptance?.length ? { acceptance: [...new Set(planAcceptance)] } : {}),
-    ...(planVerify?.length ? { verify: [...new Set(planVerify)] } : {}),
-    ...(params.template ? { template: params.template } : {}),
-    isGitRepo: params.isGitRepo,
-    ...(params.workspaceDriver ? { workspaceDriver: params.workspaceDriver } : {}),
-    ...(params.workspaceCacheDir ? { workspaceCacheDir: params.workspaceCacheDir } : {}),
-    ...(params.scopeDir ? { scopeDir: params.scopeDir } : {}),
-    ...(typeof params.isCowVolume === "boolean" ? { isCowVolume: params.isCowVolume } : {}),
-    ...(params.baseCommit ? { baseCommit: params.baseCommit } : {}),
+    ...(params.context?.trim() ? { context: params.context.trim() } : {}), ...(planAcc?.length ? { acceptance: [...new Set(planAcc)] } : {}),
+    ...(planVer?.length ? { verify: [...new Set(planVer)] } : {}), ...(params.template ? { template: params.template } : {}),
+    isGitRepo: params.isGitRepo, ...(params.workspaceDriver ? { workspaceDriver: params.workspaceDriver } : {}),
+    ...(params.workspaceCacheDir ? { workspaceCacheDir: params.workspaceCacheDir } : {}), ...(params.scopeDir ? { scopeDir: params.scopeDir } : {}),
+    ...(typeof params.isCowVolume === "boolean" ? { isCowVolume: params.isCowVolume } : {}), ...(params.baseCommit ? { baseCommit: params.baseCommit } : {}),
     status: "running", steps: buildDagSteps(params.steps), spentUsd: 0, maxCostUsd: params.settings.maxCostUsd,
     rigor: params.settings.rigor, createdAt: now, updatedAt: now,
   };
 }
-
 export function reactivateStepsForResume(run: RunState, retryFailed: boolean, liveStepIds?: ReadonlySet<string>): number {
   let reactivated = 0;
   for (const step of run.steps) {
@@ -140,7 +139,6 @@ export function reactivateStepsForResume(run: RunState, retryFailed: boolean, li
   }
   return reactivated;
 }
-
 export function markUnsatisfiableRunSteps(run: RunState): void {
   const byId = new Map(run.steps.map((s) => [s.id, s]));
   let changed = true;
@@ -149,9 +147,7 @@ export function markUnsatisfiableRunSteps(run: RunState): void {
     for (const step of run.steps) if (isStepUnsatisfiable(step, byId)) { step.status = "skipped"; step.finishedAt = Date.now(); changed = true; }
   }
 }
-
 export const selectLaunchableSteps = (_run: RunState, ready: readonly StepState[]): StepState[] => [...ready];
-
 export function applyBudgetExceededPause(run: RunState): boolean {
   if (run.maxCostUsd <= 0 || run.spentUsd < run.maxCostUsd || !run.steps.some((s) => s.status === "pending")) return false;
   run.budgetPaused = true;
@@ -159,7 +155,6 @@ export function applyBudgetExceededPause(run: RunState): boolean {
   run.status = projectRunStatus(run.steps, true);
   return true;
 }
-
 export function markFirstPassSuperseded(run: RunState, readyStep: StepState): string[] {
   if (readyStep.join !== "first_pass") return [];
   const winner = selectFirstPassWinner(readyStep, run.steps);
@@ -172,13 +167,11 @@ export function markFirstPassSuperseded(run: RunState, readyStep: StepState): st
   }
   return toAbort;
 }
-
 export function markBudgetStoppedSteps(run: RunState): void {
   for (const s of run.steps) {
     if (s.status === "paused" || s.status === "pending") { s.status = "skipped"; s.pausedByBudget = undefined; s.finishedAt = Date.now(); }
   }
 }
-
 export function failRunningSteps(run: RunState, message: string, targetStepIds?: readonly string[]): void {
   const scope = targetStepIds?.length ? new Set(targetStepIds) : null;
   for (const s of run.steps) {
@@ -186,7 +179,6 @@ export function failRunningSteps(run: RunState, message: string, targetStepIds?:
   }
   if (!scope) run.error = message;
 }
-
 export function appendExtendedSteps(run: RunState, additions: readonly StepInput[]): void {
   const prevCount = run.steps.length;
   const hadConflictError = Boolean(run.error?.includes("冲突") || run.steps.some((s) => s.conflictFiles?.length));
@@ -205,7 +197,6 @@ export function appendExtendedSteps(run: RunState, additions: readonly StepInput
   if (run.status !== "verifying" && run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
   clearRunCandidate(run); run.error = undefined; run.ownerPid = process.pid; run.status = "running";
 }
-
 export function markTargetStepsPaused(run: RunState, stepId?: string): StepState[] {
   const targets = stepId ? run.steps.filter((s) => s.id === stepId) : run.steps;
   if (stepId && targets.length === 0) throw new Error(`未找到步骤 "${stepId}"。`);
@@ -213,14 +204,12 @@ export function markTargetStepsPaused(run: RunState, stepId?: string): StepState
   for (const step of targets) if (step.status === "running" || step.status === "pending") { step.status = "paused"; step.pausedByBudget = false; paused.push(step); }
   return paused;
 }
-
 export function assertCancellableRun(run: RunState | null, stepId?: string): RunState {
   if (!run) throw new Error("当前项目没有可取消的任务计划。");
   const s = run.status;
   if (s === "applied" || s === "applying" || s === "completed" || s === "cancelled" || (stepId && s === "apply_failed")) throw new Error(`任务计划已处于终态 (${s})，无法取消。`);
   return run;
 }
-
 export function markTargetStepsCancelled(run: RunState, stepId?: string): StepState[] {
   const targets = stepId ? run.steps.filter((s) => s.id === stepId) : run.steps;
   if (stepId && targets.length === 0) throw new Error(`未找到步骤 "${stepId}"。`);
@@ -229,24 +218,21 @@ export function markTargetStepsCancelled(run: RunState, stepId?: string): StepSt
   if (stepId && changed.length === 0) throw new Error(`步骤 "${stepId}" 已处于终态 (${targets[0]!.status})，无法取消，也不会改动既有候选成果。`);
   return changed;
 }
-
 export function markConflictResolveSteps(run: RunState, fromIndex: number): void {
   let enabled = false;
   for (const s of run.steps.slice(fromIndex)) if (s.mode === "write" && s.dependsOn.length >= 2) { s.allowConflictWorktree = true; enabled = true; }
   if (enabled) for (const p of run.steps.slice(0, fromIndex)) if (p.status === "failed" && p.conflictFiles?.length) p.supersededByFirstPass = true;
 }
-
 export function clearRunCandidate(run: RunState): void {
   run.candidateCommit = undefined; run.verifiedCandidateCommit = undefined; run.verifiedConfigHash = undefined;
   run.candidateBranch = undefined; run.candidateWorktree = undefined; run.integratedReview = undefined;
+  run.pendingIntegratedReview = undefined;
 }
-
 export function assertCanStartNewRun(existing: RunState | null): void {
   if (isRunActive(existing)) throw new Error(`当前项目已有进行中的任务计划 (${existing!.runId})，请先查看、回答、恢复或取消后再启动新计划。`);
   if (existing?.status === "ready_to_apply") throw new Error(`当前项目有待确认写回的成果 (${existing.runId})，请先 preview/apply 落盘或 discard 放弃后再启动新计划，避免丢失未应用改动。`);
   if (existing?.status === "apply_failed") throw new Error(`当前项目上次写回中断 (${existing.runId})，请先核对主目录改动状态或撤回/取消后再启动新计划。`);
 }
-
 export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepState {
   const waiting = run.steps.filter((s) => s.status === "waiting_decision");
   if (!stepId && waiting.length > 1) throw new Error(`当前有 ${waiting.length} 个步骤同时等待拍板（${waiting.map((s) => s.id).join(", ")}），请指定 stepId。`);
@@ -254,7 +240,19 @@ export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepS
   if (!target || target.status !== "waiting_decision") throw new Error(`未找到等待拍板的步骤 "${stepId || "(default)"}"。`);
   return target;
 }
-
+function isStepActionHold(target: StepState): boolean {
+  return target.mode === "action" && target.retryable !== true && (
+    target.decision?.kind === "unconfirmed_action" || target.externalOutcomeUnconfirmed === true
+    || target.lastExternalFailed === true || Boolean(target.actionLedger?.inFlight.length) || Boolean(target.actionLedger?.failedCalls.length)
+  );
+}
+function classifyActionHoldAnswer(answer: string): "cancelled" | "cancel_run" | "still_waiting" | "confirmed" {
+  const notNegated = !NEGATED_STOP_RE.test(answer);
+  if (notNegated && ONLY_STEP_CANCEL_RE.test(answer) && !WHOLE_RUN_CANCEL_RE.test(answer)) return "cancelled";
+  if ((notNegated && WHOLE_RUN_CANCEL_RE.test(answer)) || isStopAnswer(answer) || CONFIRMED_FAILED_RE.test(answer)) return "cancel_run";
+  if (QUESTION_ANSWER_RE.test(answer) || IN_PROGRESS_RE.test(answer) || NEGATIVE_OUTCOME_RE.test(answer)) return "still_waiting";
+  return EXPLICIT_CONFIRMED_RE.test(answer) || (POSITIVE_CONFIRM_RE.test(answer) && COMPLETION_WORD_RE.test(answer)) ? "confirmed" : "still_waiting";
+}
 export function applyStepDecisionAnswer(
   run: RunState, target: StepState, answer: string, allowActionRetry?: boolean,
 ): "resumed" | "cancelled" | "cancel_run" | "still_waiting" {
@@ -262,25 +260,20 @@ export function applyStepDecisionAnswer(
   const record = () => {
     target.decisionHistory = [...(target.decisionHistory ?? []), { question: target.decision!.question, ...(opts?.length ? { options: opts } : {}), answer, answeredAt: Date.now() }];
   };
-  const isUnconfirmed = target.decision?.kind === "unconfirmed_action" || target.externalOutcomeUnconfirmed === true;
-  if (isUnconfirmed && !allowActionRetry) {
-    if (CANCEL_STEP_ONLY_RE.test(answer)) {
+  if (isStepActionHold(target) && !allowActionRetry) {
+    const kind = classifyActionHoldAnswer(answer);
+    if (kind === "cancelled") {
       record(); target.decision = undefined; target.status = "cancelled"; target.finishedAt = Date.now();
       markUnsatisfiableRunSteps(run); run.status = projectSafeRunStatus(run);
       return "cancelled";
     }
-    if (isStopAnswer(answer) || /^(?:3|取消本次任务)$/i.test(answer)) {
-      record(); target.decision = undefined;
-      return "cancel_run";
-    }
-    const confirmed = EXPLICIT_CONFIRMED_RE.test(answer) || (POSITIVE_CONFIRM_RE.test(answer) && !NEGATIVE_OUTCOME_RE.test(answer));
-    if (!confirmed) {
-      target.decision!.askedAt = Math.max(Date.now(), target.decision!.askedAt + 1);
-      return "still_waiting";
-    }
+    if (kind === "cancel_run") { record(); target.decision = undefined; return "cancel_run"; }
+    if (kind === "still_waiting") { target.decision!.askedAt = Math.max(Date.now(), target.decision!.askedAt + 1); return "still_waiting"; }
   }
   record();
-  target.answer = answer; target.decision = undefined; target.externalOutcomeUnconfirmed = false; target.lastExternalFailed = undefined; target.status = "pending";
+  target.answer = answer; target.decision = undefined; target.externalOutcomeUnconfirmed = false; target.lastExternalFailed = undefined;
+  if (target.actionLedger) { target.actionLedger.inFlight = []; target.actionLedger.failedCalls = []; }
+  target.status = "pending";
   if (target.priorReceipt?.includes(" started (outcome unconfirmed)")) {
     const tag = allowActionRetry ? " started (user approved retry)" : " started (user confirmed)";
     target.priorReceipt = target.priorReceipt.replaceAll(" started (outcome unconfirmed)", tag);
@@ -289,31 +282,34 @@ export function applyStepDecisionAnswer(
   run.ownerPid = process.pid; run.status = "running";
   return "resumed";
 }
-
-export const needsCandidateVerificationOrRebuild = (run: RunState, expectedConfigHash?: string): boolean =>
-  Boolean(run.baseCommit) && !run.steps.some(isStepActive)
-  && collectTerminalWriteSteps(run.steps).length > 0 && !isCandidateVerified(run, expectedConfigHash);
-
+export const needsCandidateVerificationOrRebuild = (run: RunState, expectedConfigHash?: string): boolean => {
+  if (!run.baseCommit || run.steps.some(isStepActive)) return false;
+  if (collectTerminalWriteSteps(run.steps).length > 0 && !isCandidateVerified(run, expectedConfigHash)) return true;
+  const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
+  return passedWrites.length > 0 && Boolean(run.verify?.length || run.acceptance?.length || run.rigor === "strict") && run.status === "paused";
+};
 export function collectRunUnverifiedNotes(run: RunState): string[] {
   const out: string[] = [];
   for (const s of run.steps) if (s.status === "passed" && !s.supersededByFirstPass && s.reviewResult?.unverified?.length) for (const item of s.reviewResult.unverified) out.push(`[${s.title}] ${item}`);
   for (const item of run.integratedReview?.unverified ?? []) out.push(`[集成复核] ${item}`);
   return out;
 }
-
 export function resolveDisplayArtifactPaths(run: RunState, step: StepState, paths: readonly string[]): string[] {
   const display = toProjectRelPaths(run, paths);
   if (!run.baseCommit || run.status === "applied" || run.status === "completed") return display;
-  const fallbackBase = (run.candidateWorktree && existsSync(run.candidateWorktree)) ? run.candidateWorktree : (step.worktreePath && existsSync(step.worktreePath) ? step.worktreePath : "");
+  const hasSealedRef = Boolean(run.candidateCommit ?? step.commitSha);
+  const candWt = run.candidateWorktree && existsSync(run.candidateWorktree) ? run.candidateWorktree : "";
+  const fallbackBase = hasSealedRef ? "" : (candWt || (step.worktreePath && existsSync(step.worktreePath) ? step.worktreePath : ""));
   return paths.map((p, i) => {
-    const sealed = resolveSealedArtifactPath(run, step, p);
-    if (sealed) return `${display[i]} (${sealed})`;
+    if (hasSealedRef) {
+      const sealed = resolveSealedArtifactDetail(run, step, p);
+      return sealed?.path ? `${display[i]} (${sealed.path})` : (sealed?.unavailableReason ? `${display[i]}（不可预览：${sealed.unavailableReason}）` : display[i]!);
+    }
     if (!fallbackBase || isProtectedRepoRelPath(p) || hasSymlinkAncestor(fallbackBase, p)) return display[i]!;
     const abs = path.join(fallbackBase, p);
     return safeLstat(abs)?.isFile() ? `${display[i]} (${abs})` : display[i]!;
   });
 }
-
 export function assertRunMutable(run: RunState | null, verb: string, blockCompleted = true): RunState {
   if (!run) throw new Error(`当前项目没有可${verb}的任务计划。`);
   if (run.status === "applied" || run.status === "applying" || run.status === "apply_failed" || run.status === "cancelled" || (blockCompleted && run.status === "completed")) {
@@ -321,7 +317,6 @@ export function assertRunMutable(run: RunState | null, verb: string, blockComple
   }
   return run;
 }
-
 export function applyBudgetContinue(run: RunState, newMaxCostUsd: number): void {
   if (!Number.isFinite(newMaxCostUsd) || newMaxCostUsd <= run.spentUsd || newMaxCostUsd > MAX_BUDGET_CAP_USD) {
     throw new Error(`新的总预算上限无效（须大于已用 $${run.spentUsd.toFixed(3)} 且不超过 $${MAX_BUDGET_CAP_USD}）。`);
@@ -330,15 +325,12 @@ export function applyBudgetContinue(run: RunState, newMaxCostUsd: number): void 
   for (const s of run.steps) if (s.status === "paused" && s.pausedByBudget !== false) { s.status = "pending"; s.pausedByBudget = undefined; }
   run.status = "running";
 }
-
 export const isRunTerminalOrStale = (current: RunState | null, expected: RunState): boolean =>
   current !== expected || expected.status === "cancelled" || expected.status === "applied" || expected.status === "applying" || expected.status === "apply_failed" || expected.status === "completed";
-
 export function formatBudgetPauseQuestion(run: RunState): string {
   const nextCap = computeSuggestedBudgetCap(run);
   return `本次任务累计费用已达约 $${run.spentUsd.toFixed(3)}（原上限 $${run.maxCostUsd.toFixed(2)}），是否将本次总预算上限提高到 $${nextCap.toFixed(2)} 继续（已在途调用仍可能产生费用）？`;
 }
-
 export function formatDeliveryReport(run: RunState): string {
   const done = run.steps.filter((s) => s.status === "passed").length;
   const lines = [`计划完成度 ${done}/${run.steps.length}（状态：${run.status}）`];
@@ -367,7 +359,6 @@ export function formatDeliveryReport(run: RunState): string {
   else if (run.status === "completed") lines.push("本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。");
   return lines.join("\n");
 }
-
 export function formatStepLaneDelivery(run: RunState, step: StepState): string {
   const done = run.steps.filter((s) => s.status === "passed").length;
   const running = run.steps.filter((s) => s.status === "running").length;
